@@ -22,6 +22,22 @@ const BUILTIN: &str = "builtin";
 // 避免首启 builtin 快照在后台核对时因 header 字符串格式漂移误触发无意义落盘。
 const DEFAULT_HEADERS: &str = elves_assets::DEFAULT_SECURITY_HEADERS_RAW;
 
+// 兼容旧服务页面的 PWA 检测：此 WebView 已由原生接管资源，不再注册另一套 Service Worker。
+// 所有 frame（含同源子 frame）统一移除 Service Worker API，防止子 frame 绕过并注册面向远程 PWA 的 /sw.js
+// 导致本机独立预览页 /file-preview.html 被 SW 拦截为 403；顶层窗口额外暴露原生缓存标记。
+// Cookie、localStorage、IndexedDB 及已登录设备保持原状。
+// 由 WebviewBuilder::initialization_script 在建窗阶段前置注入，Windows 与 macOS 共用同一真相源。
+pub const CACHE_BOOTSTRAP: &str = r#"(() => {
+  try { delete Navigator.prototype.serviceWorker; } catch {}
+  if ("serviceWorker" in navigator) {
+    try {
+      Object.defineProperty(Navigator.prototype, "serviceWorker", { value: undefined, configurable: true });
+    } catch {}
+  }
+  if (window.top !== window) return;
+  Object.defineProperty(window, "__ELVES_NATIVE_RESOURCES__", {value: Object.freeze({version:1})});
+})();"#;
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Manifest {
@@ -552,6 +568,9 @@ impl ResourceCache {
     pub fn set_busy(&self, value: bool) {
         self.busy.store(value, Ordering::SeqCst);
     }
+    pub fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::SeqCst)
+    }
     fn origin_root(&self, origin: &str) -> PathBuf {
         self.directory.join(hex(origin.as_bytes()))
     }
@@ -1011,6 +1030,14 @@ impl ResourceCache {
         Self::host_matches_tunnel(host)
     }
     pub fn response(&self, url: &Url, method: &str) -> Option<CachedResponse> {
+        self.response_with_preview_port(url, method, url.port())
+    }
+    pub fn response_with_preview_port(
+        &self,
+        url: &Url,
+        method: &str,
+        preview_port: Option<u16>,
+    ) -> Option<CachedResponse> {
         if !matches!(method, "GET" | "HEAD") || !valid_path(url.path()) {
             return None;
         }
@@ -1025,7 +1052,7 @@ impl ResourceCache {
         // 仅对本机回环主文档（`/` 与 `/file-preview.html`）补齐 IPC 与隔离预览 frame-src 来源；
         // 在响应时处理，覆盖内置资源及既有磁盘缓存；不改远程来源、其他资源或原生命令授权。
         let headers = if matches!(url.path(), "/" | "/file-preview.html") && loopback(url) {
-            desktop_workspace_headers(&session.current.headers, url.port())
+            desktop_workspace_headers(&session.current.headers, preview_port)
         } else {
             session.current.headers.clone()
         };
@@ -1095,7 +1122,14 @@ impl ResourceCache {
             } else if self.update_failed.load(Ordering::SeqCst) {
                 "正在使用本地网页资源，更新检查暂未完成"
             } else {
-                "网页资源已在 Windows 客户端缓存"
+                #[cfg(target_os = "macos")]
+                {
+                    "网页资源已在 macOS 客户端缓存"
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    "网页资源已在 Windows 客户端缓存"
+                }
             },
         }
     }
@@ -1110,6 +1144,40 @@ impl ResourceCache {
             .context("尚未连接此服务")?;
         self.update(url, epoch, None).await?;
         Ok(self.info())
+    }
+    #[cfg(test)]
+    pub(crate) fn install_test_pending_snapshot(
+        &self,
+        url: &Url,
+        current_html: &str,
+        next_html: &str,
+    ) {
+        let build = |revision: u64, text: &str| {
+            let bytes = CachedBytes::from(text.as_bytes().to_vec());
+            let files = vec![Resource {
+                path: "/".into(),
+                content_type: "text/html; charset=utf-8".into(),
+                size: bytes.len() as u64,
+                sha256: hex(&bytes),
+            }];
+            Arc::new(Snapshot::new(
+                Manifest {
+                    schema_version: 1,
+                    min_shell_version: 1,
+                    revision,
+                    version: manifest_version(&files),
+                    files,
+                },
+                HashMap::from([("/".into(), bytes)]),
+                DEFAULT_HEADERS.into(),
+            ))
+        };
+        *self.session.write().unwrap() = Some(Session {
+            origin: url.origin().ascii_serialization(),
+            epoch: 1,
+            current: build(1, current_html),
+            next: Arc::new(RwLock::new(build(2, next_html))),
+        });
     }
 }
 
@@ -1328,8 +1396,35 @@ mod tests {
         for source in ["ipc:", "http://ipc.localhost", "https://ipc.localhost"] {
             assert!(response.headers.contains(source));
         }
+        assert!(response.headers.contains("script-src 'self';"));
         assert!(response.headers.contains("style-src 'self';"));
-        assert!(!response.headers.contains("'unsafe-inline'"));
+        assert!(
+            response
+                .headers
+                .contains("style-src-attr 'unsafe-inline'; style-src-elem 'self' 'unsafe-inline';")
+        );
+        // 核验 D8 选项 A 仅在 style-src-attr / style-src-elem 放行 'unsafe-inline'，脚本等其余指令严格禁止。
+        let csp_line = response
+            .headers
+            .lines()
+            .find(|line| {
+                line.to_ascii_lowercase()
+                    .starts_with("content-security-policy:")
+            })
+            .expect("必须包含 content-security-policy 响应头");
+        let csp_value = csp_line.split_once(':').unwrap().1;
+        for directive in csp_value.split(';').map(str::trim) {
+            if directive.is_empty()
+                || directive.starts_with("style-src-attr ")
+                || directive.starts_with("style-src-elem ")
+            {
+                continue;
+            }
+            assert!(
+                !directive.contains("'unsafe-inline'"),
+                "非 style-src-attr/style-src-elem 指令禁止包含 'unsafe-inline'：{directive}"
+            );
+        }
         assert_eq!(
             cache
                 .session
@@ -1489,5 +1584,36 @@ mod tests {
         assert!(cache.may_intercept_uri("http://127.0.0.1:45223/api/%2e%2e/app.js"));
         set_origin("http://[::1]:45223");
         assert!(cache.may_intercept_uri("http://[0:0:0:0:0:0:0:1]:45223/app.js"));
+    }
+
+    #[test]
+    fn response_with_preview_port_overrides_loopback_document_frame_src_and_tracks_busy() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = ResourceCache::new(directory.path().into()).unwrap();
+        let url = Url::parse("http://127.0.0.1:45223/").unwrap();
+        cache.install_test_pending_snapshot(&url, "v1", "v2");
+
+        assert!(!cache.is_busy());
+        cache.set_busy(true);
+        assert!(cache.is_busy());
+
+        // 默认 response 仍使用上游端口（保持 Windows 行为完全不变）。
+        let default_resp = cache.response(&url, "GET").unwrap();
+        assert!(
+            default_resp
+                .headers
+                .contains("frame-src 'self' http://*.localhost:45223")
+        );
+
+        // 指定 gateway preview_port 时，主文档 frame-src 指向网关端口，不残留上游端口。
+        let gateway_resp = cache
+            .response_with_preview_port(&url, "GET", Some(45224))
+            .unwrap();
+        assert!(
+            gateway_resp
+                .headers
+                .contains("frame-src 'self' http://*.localhost:45224")
+        );
+        assert!(!gateway_resp.headers.contains("http://*.localhost:45223"));
     }
 }

@@ -1,10 +1,7 @@
 /* Harness 样式分层入口（ARCH-007）：
  * 保持 /style.css 路由与全部 <link rel="stylesheet" href="/style.css"> 100% 兼容，
- * 显式声明 7 层级联顺序并按固定顺序导入 5 份物理分层样式表。 */
+ * 显式声明 7 层级联顺序并导入核心令牌与启动壳样式表；主工作区与独立预览组件样式由 /app/workspace-islands.css 提供。 */
 @layer reset, tokens, base, components, layout, features, overrides;
 
 @import "./styles/tokens.css";
-@import "./styles/shared-ui.css" layer(components);
-@import "./styles/layout.css";
-@import "./styles/conversation.css";
-@import "./styles/features.css";
+@import "./styles/boot.css";

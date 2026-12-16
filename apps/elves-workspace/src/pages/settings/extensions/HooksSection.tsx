@@ -1,0 +1,567 @@
+// 设置 → 扩展 → 钩子管理页（对齐 instance-settings.js section="hooks"）：
+// - 使用 InstanceSelectField 选择已安装实例（未安装实例禁用并提示先去「会话实例」页安装）；
+// - Codex / Claude 顶部展示「钩子设置」卡片与「开启钩子」三态总开关（支持原生默认 null）；Antigravity 无总开关；
+// - 钩子条目列表支持独立开关即时保存（含回执核对与失败锁写回滚）、只读原因/状态展示，复用 instanceAdapter 60s 热缓存与 60ms IDB 持久快照竞速。
+
+import { Button, Icon, RevalidatingContainer, SkeletonBox, StateBlock, Switch, Tooltip, cn, showToast } from "@elves/ui";
+import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { isAbortError } from "../adapter/httpClient";
+import {
+  type InstanceFingerprint,
+  type InstanceSettingsAdapter,
+  applySharedPreferencesToInstances,
+  extractInstanceDisplayPreferences,
+} from "../adapter/instanceAdapter";
+import type { InstanceInventoryRow, InstanceSettingsPayload, SettingsInstanceRecord } from "../model/instanceSettingsModel";
+import type { SettingsRuntimeBridge } from "../runtimeBridge";
+import { InstanceSelectField } from "../shared/InstanceSelectField";
+import { SettingReadonlyValue, SettingRow, SettingsCard, SettingsPageFooter, SettingsSection } from "../shared/SettingRow";
+
+export interface HooksSectionProps {
+  bridge: SettingsRuntimeBridge;
+  adapter: InstanceSettingsAdapter;
+  instances?: readonly SettingsInstanceRecord[];
+  selectedInstanceId?: string;
+  onSelectedInstanceChange?: (instanceId: string) => void;
+  active?: boolean;
+  className?: string;
+}
+
+const FS_SM = "text-[length:var(--control-font-size-sm,12px)]";
+const FS_XS = "text-[length:var(--menu-description-font-size,11px)]";
+
+function toFingerprint(inst: SettingsInstanceRecord | undefined): InstanceFingerprint | null {
+  if (!inst) return null;
+  return {
+    id: inst.id,
+    backend: inst.backend,
+    environmentId: inst.environmentId,
+    distribution: inst.distribution,
+    user: inst.user,
+    home: inst.home,
+    executable: inst.executable,
+    installed: inst.installed,
+    error: inst.error,
+  };
+}
+
+function pickDefaultHookInstance(list: readonly SettingsInstanceRecord[]): string {
+  const ready = list.find(i => i.installed && !i.error && i.ready);
+  if (ready) return ready.id;
+  const installed = list.find(i => i.installed && !i.error);
+  return installed ? installed.id : "";
+}
+
+function TriStateSwitch({
+  label,
+  value,
+  disabled,
+  loading = false,
+  onChange,
+}: {
+  label: string;
+  value: boolean | null | undefined;
+  disabled: boolean;
+  loading?: boolean;
+  onChange: (next: boolean) => void;
+}) {
+  // 缺少显式值时使用原生默认：直接交由 @elves/ui Switch 的 indeterminate 第三态输出 role="checkbox" + aria-checked="mixed" 与居中滑块，不读成“关闭”。
+  const isDefault = value == null;
+  const node = (
+    <Switch
+      checked={value === true}
+      indeterminate={isDefault}
+      disabled={disabled}
+      loading={loading}
+      aria-label={isDefault ? `${label}，使用原生默认` : label}
+      onCheckedChange={next => onChange(Boolean(next))}
+    />
+  );
+  return isDefault ? <Tooltip content="当前使用原生默认，点击切换为显式开启">{node}</Tooltip> : node;
+}
+
+function HooksSkeleton() {
+  return (
+    <div aria-hidden="true" className="flex flex-col gap-3">
+      <SettingsCard>
+        {[140, 175, 130, 155].map((w, idx) => (
+          <div key={idx} className="flex items-center justify-between gap-4 border-b border-line px-4 py-3 last:border-b-0">
+            <div className="flex flex-col gap-1.5">
+              <SkeletonBox width={w} height={14} />
+              <SkeletonBox width={w + 68} height={12} />
+            </div>
+            <SkeletonBox width={34} height={20} rounded="pill" />
+          </div>
+        ))}
+      </SettingsCard>
+    </div>
+  );
+}
+
+function HooksInventoryBody({
+  record,
+  disabled,
+  busyKey,
+  onToggleGlobal,
+  onToggleRow,
+}: {
+  record: InstanceSettingsPayload;
+  disabled: boolean;
+  busyKey: string;
+  onToggleGlobal: (next: boolean) => void;
+  onToggleRow: (row: InstanceInventoryRow, next: boolean) => void;
+}) {
+  const inventory = record.inventory ?? { data: [] };
+  const rows = Array.isArray(inventory.data) ? inventory.data : [];
+  // Antigravity 的 hooks.json 按具名钩子单独声明 enabled，无全局总开关。
+  const showGlobalSwitch = record.backend !== "antigravity";
+
+  return (
+    <div className="flex flex-col gap-4">
+      {showGlobalSwitch ? (
+        <SettingsSection title="钩子设置">
+          <SettingsCard>
+            <SettingRow
+              title="开启钩子"
+              description="按所选实例的原生钩子配置执行。"
+              control={
+                <TriStateSwitch label="开启钩子" value={inventory.enabled} disabled={disabled} loading={busyKey === "__global__"} onChange={onToggleGlobal} />
+              }
+            />
+          </SettingsCard>
+        </SettingsSection>
+      ) : null}
+
+      {inventory.message ? <p className={cn("m-0 px-0.5 leading-[1.5] text-muted", FS_XS)}>{inventory.message}</p> : null}
+
+      {rows.length === 0 ? (
+        <SettingsCard>
+          <StateBlock
+            kind={inventory.error ? "error" : "empty"}
+            density="compact"
+            className="border-0 rounded-none"
+            title={inventory.error ? "无法读取钩子" : "暂无钩子"}
+            description={inventory.error || "所选实例尚未返回钩子。"}
+          />
+        </SettingsCard>
+      ) : (
+        <SettingsSection title="所选实例的 钩子">
+          <SettingsCard>
+            {rows.map((row, index) => {
+              const rowId = row.id || row.name || row.path || `hook-${index}`;
+              const label = row.name || row.id || row.path || "未命名钩子";
+              const desc = row.description || row.transport || undefined;
+              const inherited = row.enabled == null && (row.canToggle === true || Object.prototype.hasOwnProperty.call(row, "enabled"));
+              let control: ReactNode = null;
+              if (row.canToggle === true) {
+                control = (
+                  <TriStateSwitch label={label} value={row.enabled} disabled={disabled} loading={busyKey === rowId} onChange={next => onToggleRow(row, next)} />
+                );
+              } else if (row.readOnlyReason) {
+                control = <SettingReadonlyValue>{row.readOnlyReason}</SettingReadonlyValue>;
+              } else if (typeof row.enabled === "boolean") {
+                control = <SettingReadonlyValue>{row.enabled ? "已开启" : "已关闭"}</SettingReadonlyValue>;
+              } else if (inherited) {
+                control = <SettingReadonlyValue>使用原生默认</SettingReadonlyValue>;
+              }
+              return <SettingRow key={rowId} title={label} description={desc} control={control} />;
+            })}
+          </SettingsCard>
+        </SettingsSection>
+      )}
+    </div>
+  );
+}
+
+/* ---------- 钩子数据加载、60s 热缓存 + IDB 持久快照竞速与双版本锁保存引擎 ---------- */
+
+interface HooksEngineState {
+  instances: SettingsInstanceRecord[];
+  selectedId: string;
+  record: InstanceSettingsPayload | null;
+  detecting: boolean;
+  loading: boolean;
+  revalidating: boolean;
+  saving: boolean;
+  busyKey: string;
+  needsRead: boolean;
+  message: string;
+  error: string;
+}
+
+function assertHookSaveMatches(settings: Record<string, unknown>, res: InstanceSettingsPayload) {
+  // 核对保存回执中的实际值与提交目标一致，防止外部并发覆盖导致静默漂移。
+  for (const [k, v] of Object.entries(settings)) {
+    const actual =
+      k === "enabled"
+        ? res.inventory?.enabled
+        : k === "hook" && v && typeof v === "object"
+          ? res.inventory?.data?.find(row => row.id === (v as { id: string }).id)?.enabled
+          : undefined;
+    const expectedVal = k === "hook" && v && typeof v === "object" ? (v as { enabled: boolean }).enabled : v;
+    if (actual !== expectedVal) throw new Error("保存结果与所选设置不一致，请重新读取核对。");
+  }
+}
+
+interface HooksRuntimeRef {
+  disposed: boolean;
+  gen: number;
+  abort: AbortController | null;
+  saving: boolean;
+  selectedId: string;
+  record: InstanceSettingsPayload | null;
+  instances: SettingsInstanceRecord[];
+}
+
+async function performHookSave(args: {
+  rt: HooksRuntimeRef;
+  bridge: SettingsRuntimeBridge;
+  adapter: InstanceSettingsAdapter;
+  needsRead: boolean;
+  settings: Record<string, unknown>;
+  busyKey: string;
+  setState: (fn: (prev: HooksEngineState) => HooksEngineState) => void;
+}) {
+  const { rt, bridge, adapter, needsRead, settings, busyKey, setState } = args;
+  const targetId = rt.selectedId;
+  const expected = rt.record;
+  const targetInst = rt.instances.find(i => i.id === targetId);
+  const isReadOnly = !bridge.platform.isConnected() || bridge.platform.readOnly() || Boolean(expected?.readOnly);
+  if (rt.disposed || rt.saving || !expected || !targetId || !targetInst || isReadOnly || needsRead) return;
+
+  const fp = toFingerprint(targetInst);
+  const expectedIdentity = adapter.getInstanceSettingsIdentity(targetId, "hooks", fp);
+  rt.abort?.abort();
+  rt.gen += 1;
+  adapter.abortInstanceSettingsRead(targetId, "hooks", fp);
+  adapter.invalidateInstanceSettings(targetId);
+  rt.saving = true;
+  setState(p => ({ ...p, saving: true, busyKey, message: "", error: "" }));
+
+  try {
+    const res = await adapter.saveInstanceSettings({
+      instanceId: targetId,
+      section: "hooks",
+      settings,
+      expectedRevision: expected.revision,
+      expectedPreferenceRevision: expected.preferenceRevision,
+      instance: fp,
+    });
+    if (rt.disposed || rt.selectedId !== targetId) return;
+    if (expectedIdentity !== adapter.getInstanceSettingsIdentity(targetId, "hooks", fp)) {
+      throw new Error("实例或服务已变化，请重新读取核对保存结果。");
+    }
+    assertHookSaveMatches(settings, res);
+    const stored = adapter.storeInstanceSettings(targetId, "hooks", res, fp);
+    const blocked = adapter.peekInstanceSettings(targetId, "hooks", fp)?.blocked === true;
+    rt.record = stored;
+    setState(p => ({ ...p, record: stored, saving: false, busyKey: "", needsRead: blocked }));
+  } catch (err) {
+    if (rt.disposed || rt.selectedId !== targetId) return;
+    const msg = err instanceof Error && err.message ? err.message : "保存钩子设置失败，未自动重复保存，请重新读取核对。";
+    rt.record = expected;
+    setState(p => ({ ...p, record: expected, saving: false, busyKey: "", needsRead: true, message: msg }));
+    showToast(msg, { variant: "danger" });
+  } finally {
+    rt.saving = false;
+  }
+}
+
+function useHooksSettings(props: HooksSectionProps) {
+  const { bridge, adapter, instances: externalInstances, selectedInstanceId, onSelectedInstanceChange, active = true } = props;
+  const [state, setState] = useState<HooksEngineState>({
+    instances: externalInstances ? [...externalInstances] : [],
+    selectedId: selectedInstanceId ?? "",
+    record: null,
+    detecting: false,
+    loading: false,
+    revalidating: false,
+    saving: false,
+    busyKey: "",
+    needsRead: false,
+    message: "",
+    error: "",
+  });
+
+  const rtRef = useRef<HooksRuntimeRef>({
+    disposed: false,
+    gen: 0,
+    abort: null,
+    saving: false,
+    selectedId: selectedInstanceId ?? "",
+    record: null,
+    instances: externalInstances ? [...externalInstances] : [],
+  });
+  const rt = rtRef.current;
+
+  const currentInstances = externalInstances && externalInstances.length > 0 ? externalInstances : state.instances;
+  const effectiveSelectedId = selectedInstanceId !== undefined ? selectedInstanceId : state.selectedId;
+  rt.instances = [...currentInstances];
+  rt.selectedId = effectiveSelectedId;
+
+  const setSelected = useCallback(
+    (nextId: string) => {
+      rt.selectedId = nextId;
+      onSelectedInstanceChange?.(nextId);
+      setState(p => (p.selectedId === nextId ? p : { ...p, selectedId: nextId }));
+    },
+    [onSelectedInstanceChange, rt],
+  );
+
+  const loadHooks = useCallback(
+    async (
+      targetId: string,
+      list: readonly SettingsInstanceRecord[],
+      { force = false, bypassFresh = false }: { force?: boolean; bypassFresh?: boolean } = {},
+    ) => {
+      if (rt.disposed || rt.saving) return;
+      rt.abort?.abort();
+      const ac = new AbortController();
+      rt.abort = ac;
+      const version = ++rt.gen;
+
+      const target = list.find(i => i.id === targetId);
+      if (!targetId || !target || target.error) {
+        rt.record = null;
+        setState(p => ({
+          ...p,
+          record: null,
+          loading: false,
+          revalidating: false,
+          needsRead: false,
+          error: "",
+          message: list.length ? "所选实例暂不可用，请等待实例目录更新或明确选择其他实例。" : "尚未检测到可配置的会话实例。",
+        }));
+        return;
+      }
+      if (target.installed === false) {
+        rt.record = null;
+        setState(p => ({
+          ...p,
+          record: null,
+          loading: false,
+          revalidating: false,
+          needsRead: false,
+          error: "",
+          message: "所选实例尚未安装，请先在「会话实例」页完成安装。",
+        }));
+        return;
+      }
+      if (!bridge.platform.isConnected()) {
+        rt.record = null;
+        setState(p => ({ ...p, record: null, loading: false, revalidating: false, needsRead: false, error: "", message: "连接远程服务后可读取实例设置。" }));
+        return;
+      }
+
+      const fp = toFingerprint(target);
+      const cached = !force ? adapter.peekInstanceSettings(targetId, "hooks", fp) : null;
+      const keepRec = cached?.value ?? (rt.record?.instanceId === targetId ? rt.record : null);
+      if (cached?.value) rt.record = cached.value;
+      const skipFresh = force || bypassFresh;
+      if (!skipFresh && cached?.fresh && cached.value) {
+        setState(p => ({ ...p, record: cached.value, loading: false, revalidating: false, needsRead: cached.blocked, message: "", error: "" }));
+        return;
+      }
+
+      setState(p => ({
+        ...p,
+        record: keepRec,
+        loading: !keepRec,
+        revalidating: Boolean(keepRec),
+        needsRead: force || cached?.blocked === true,
+        message: "",
+        error: "",
+      }));
+      try {
+        const result = await adapter.readInstanceSettings(targetId, "hooks", {
+          force,
+          bypassFresh: skipFresh && !force,
+          background: Boolean(keepRec),
+          signal: ac.signal,
+          instance: fp,
+          onHydratedSnapshot: hit => {
+            if (rt.disposed || version !== rt.gen || rt.selectedId !== targetId) return;
+            rt.record = hit.value;
+            // IDB 持久快照仅用于零闪现展示，后台核对完成前按 blocked=true 锁定写入。
+            setState(p => ({ ...p, record: hit.value, loading: false, revalidating: true, needsRead: hit.blocked }));
+          },
+        });
+        if (rt.disposed || version !== rt.gen || rt.selectedId !== targetId) return;
+        rt.record = result;
+        setState(p => ({ ...p, record: result, loading: false, revalidating: false, needsRead: false, message: "", error: "" }));
+      } catch (err) {
+        if (rt.disposed || version !== rt.gen || rt.selectedId !== targetId || isAbortError(err)) return;
+        const msg = err instanceof Error && err.message ? err.message : "读取钩子配置失败，请重新读取核对。";
+        setState(p => ({
+          ...p,
+          loading: false,
+          revalidating: false,
+          needsRead: true,
+          error: p.record ? "" : msg,
+          message: p.record ? `后台核对失败，保留上次设置；重新读取后可继续修改。${msg}` : "",
+        }));
+      }
+    },
+    [adapter, bridge, rt],
+  );
+
+  const syncCatalogAndLoad = useCallback(
+    async (force = false) => {
+      if (rt.disposed || rt.saving) return;
+      if (!bridge.platform.isConnected()) {
+        rt.record = null;
+        setState(p => ({ ...p, record: null, detecting: false, loading: false, revalidating: false, message: "连接远程服务后可读取实例设置。", error: "" }));
+        return;
+      }
+      let list = rt.instances;
+      if (force || !list.length) {
+        setState(p => ({ ...p, detecting: !p.record, revalidating: Boolean(p.record), error: "" }));
+        try {
+          const prefs = extractInstanceDisplayPreferences(bridge.sharedSettings.getSnapshot());
+          const envRes = await adapter.readEnvironments(force, undefined, prefs);
+          if (rt.disposed) return;
+          list = applySharedPreferencesToInstances(envRes.instances, bridge.sharedSettings.getSnapshot());
+          rt.instances = list;
+          setState(p => ({ ...p, instances: list, detecting: false }));
+        } catch (err) {
+          if (rt.disposed || isAbortError(err)) return;
+          const msg = err instanceof Error && err.message ? err.message : "无法读取会话实例目录。";
+          setState(p => ({ ...p, detecting: false, loading: false, revalidating: false, error: p.record ? "" : msg, message: p.record ? msg : "" }));
+          return;
+        }
+      }
+      const nextId = rt.selectedId || pickDefaultHookInstance(list);
+      if (nextId !== rt.selectedId) setSelected(nextId);
+      await loadHooks(nextId, list, { force });
+    },
+    [adapter, bridge, loadHooks, rt, setSelected],
+  );
+
+  const saveHooks = useCallback(
+    (settings: Record<string, unknown>, busyKey: string) => performHookSave({ rt, bridge, adapter, needsRead: state.needsRead, settings, busyKey, setState }),
+    [adapter, bridge, rt, state.needsRead],
+  );
+
+  useEffect(() => {
+    rt.disposed = false;
+    return () => {
+      rt.disposed = true;
+      rt.abort?.abort();
+    };
+  }, [rt]);
+
+  useEffect(() => {
+    if (active) void syncCatalogAndLoad(false);
+  }, [active, effectiveSelectedId, externalInstances, syncCatalogAndLoad]);
+
+  useEffect(
+    () =>
+      bridge.sharedSettings.subscribe(change => {
+        if (rt.disposed || !change || rt.saving) return;
+        if (change.readOnlyChanged || change.instance) {
+          adapter.invalidateInstanceSettings(rt.selectedId || undefined);
+          if (active) void syncCatalogAndLoad(false);
+        }
+      }),
+    [active, adapter, bridge, rt, syncCatalogAndLoad],
+  );
+
+  return { state, currentInstances, effectiveSelectedId, setSelected, syncCatalogAndLoad, saveHooks };
+}
+
+/* ---------- HooksSection 主组件 ---------- */
+
+export function HooksSection(props: HooksSectionProps) {
+  const { bridge, className } = props;
+  const { state, currentInstances, effectiveSelectedId, setSelected, syncCatalogAndLoad, saveHooks } = useHooksSettings(props);
+  const isReadOnly = !bridge.platform.isConnected() || bridge.platform.readOnly() || Boolean(state.record?.readOnly);
+  const writeLocked = isReadOnly || state.needsRead || state.saving || state.loading || state.detecting;
+  const loadingInitial = (state.detecting || state.loading) && !state.record;
+
+  const footerStatus = state.message ? (
+    <span className="inline-flex items-center gap-1.5 text-warning-text">
+      <Icon name="alertTriangle" size={14} className="shrink-0" />
+      <span>{state.message}</span>
+    </span>
+  ) : isReadOnly && state.record ? (
+    <span className="text-warning-text">{state.record.readOnlyReason || "当前为只读访问，仅可查看原生钩子配置。"}</span>
+  ) : (
+    "修改所选实例的原生钩子配置并立即生效；如需核对外部文件变更，请点击右侧「重新读取」。"
+  );
+
+  return (
+    <div data-testid="settings-section-hooks" className={cn("flex flex-col gap-4", className)}>
+      <header className="flex flex-col gap-1">
+        <h3 className="m-0 text-[length:var(--control-font-size-lg,14px)] font-semibold leading-[1.35] text-fg">钩子</h3>
+        <p className={cn("m-0 leading-[1.45] text-muted", FS_SM)}>查看和管理所选实例的原生钩子。</p>
+      </header>
+
+      <SettingsCard>
+        <SettingRow
+          title="会话实例"
+          description="选择需要查看与管理的已安装会话实例；未安装实例需先在「会话实例」页安装。"
+          control={
+            <InstanceSelectField
+              instances={currentInstances}
+              value={effectiveSelectedId}
+              allowUninstalled={false}
+              disabled={state.saving || state.detecting}
+              placeholder={state.detecting ? "正在检测实例…" : "选择会话实例"}
+              ariaLabel="选择钩子所属会话实例"
+              onValueChange={nextId => {
+                if (nextId !== effectiveSelectedId) setSelected(nextId);
+              }}
+            />
+          }
+        />
+      </SettingsCard>
+
+      <RevalidatingContainer revalidating={state.revalidating && Boolean(state.record)}>
+        {loadingInitial ? (
+          <HooksSkeleton />
+        ) : state.error && !state.record ? (
+          <SettingsCard>
+            <StateBlock
+              kind="error"
+              density="compact"
+              className="border-0 rounded-none"
+              title="无法读取钩子配置"
+              description={state.error}
+              actions={
+                <Button variant="secondary" size="sm" leadingIcon={<Icon name="refresh" size={14} />} onClick={() => void syncCatalogAndLoad(true)}>
+                  重新读取
+                </Button>
+              }
+            />
+          </SettingsCard>
+        ) : state.record ? (
+          <HooksInventoryBody
+            record={state.record}
+            disabled={writeLocked}
+            busyKey={state.busyKey}
+            onToggleGlobal={next => void saveHooks({ enabled: next }, "__global__")}
+            onToggleRow={(row, next) => {
+              if (row.id) void saveHooks({ hook: { id: row.id, enabled: next } }, row.id);
+            }}
+          />
+        ) : (
+          <SettingsCard>
+            <StateBlock
+              kind="empty"
+              density="compact"
+              className="border-0 rounded-none"
+              title="暂不可配置钩子"
+              description={state.message || "请选择一个已安装且可用的会话实例。"}
+            />
+          </SettingsCard>
+        )}
+      </RevalidatingContainer>
+
+      <SettingsPageFooter
+        status={footerStatus}
+        reloading={state.loading || state.revalidating || state.detecting}
+        onReload={() => void syncCatalogAndLoad(true)}
+      />
+    </div>
+  );
+}

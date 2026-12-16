@@ -1479,7 +1479,7 @@ pub(super) async fn session(
         "sendText":native_write_available || service_connected,
         "sideThreads":true,"serviceSideThreads":true,"subagents":true,"serviceSubagents":true,
         // 用户要求仅本机开放宿主机应用启动；远程 PC、手机与 Android 不声明此能力。
-        "sessionMetrics":true,"workspaceOpenIn":cfg!(windows) && open_in::available(&state, &device),
+        "sessionMetrics":true,"workspaceOpenIn":open_in::available(&state, &device),
         "claudeSessions":true,"claudeProjectTrust":true,"claudeSubscriptionUsage":true}});
     response["capabilities"]["queuedDraftEditing"] = json!(native_write_available);
     response["capabilities"]["conversationNamingMessages"] = json!(true);

@@ -3,7 +3,6 @@
 # 只登记明显不是重复实现的簇；拿不准的不要登记。登记规则见 docs/agent-rules/duplicate-code.md。
 
 03e9fe1c6c42 # I1 前者校验用量时间戳落在轮次开始后 120 秒内且未越过下一轮（正向窗口），后者校验时间戳早于轮次开始但在 10 秒回拨容差内且不越过前后轮边界（逆向容差）。
-05261159a16d # I1 （原哈希 `f1d1dcd5ae0d`，随 `0b7b05168` 正文微调）前者处理轮次结束事件，记录 `lastTurnOutcome`、计算未读与失败态并将 `priority.active` 置 `false`；后者处理轮次开始事件，防同轮终态回退、清空 `lastTurnOutcome` 并置 `active: true`；均由 `assets/harness/features/conversation/events.js::receive` 调用。
 07fd8fc9299a # I1 前者（由 `native_windows_sink_command_for_with_short` 与 `onboarding_display_command` 调用）校验 Windows `cmd.exe` 未加引号 token 安全（拒空、拒空白与 `(),=` 等）；后者（由 `onboarding_display_command` 调用）扫描宿主机可粘贴命令中的 shell 注入元字符（拦 `$` 但允许空白与 `(),=` 且布尔语义相反），两者目标解释器与安全边界不同
 1656f965fbb3 # I1 前者为三层引导晋升匹配第 2 层的 `find` 目标谓词（仅匹配非斜杠文本 `Fallback`），后者为第 3 层的 `find` 兜底谓词（匹配纯媒体或斜杠 `Fallback` 及 `/` 开头 `Exact`）；均位于 `inspect_steering_promotion`，由 `antigravity/steering.rs::run_steering_promotion_step` 调用。
 17ad31f5d3e6 # I1 前者判断未删除会话是否为任意侧边会话，后者仅判断是否为临时（ephemeral）侧边会话，属不同粒度的会话属性查询接口。
@@ -20,7 +19,6 @@
 39ad0bf37dc6 # I1 前者更新轮次缓存的脏标记 `dirty` 并结合 `active` 同步 pin 状态，后者更新活跃标记 `active` 并结合 `dirty` 同步 pin 状态，各自维护不同原子状态位。
 3a618f6ab0f0 # I1 同一三层优先级匹配链中，前者为第 2 层（仅匹配非斜杠文本 `Fallback` 目标），后者为第 3 层（兜底匹配纯媒体或斜杠 `Fallback` 与 `/` 开头展开的 `Exact` 命令）；均在 `inspect_steering_promotion` 内，由 `antigravity/steering.rs::run_steering_promotion_step` 调用。
 4466e27a5bd9 # I1 前者在 `TurnList` 中正向查找首个匹配谓词的轮次可变引用（`position`），后者反向查找末个匹配谓词的轮次可变引用（`rposition`），属对称但方向不同的容器 API。
-4593674b2632 # I1 前者在面板注册表中按可选 `threadId` 与 `includeMain` 枚举已订阅会话面板，后者在队列更新时优先定向到传入的有效单面板、否则回退至该会话全部面板。
 4820e6b34f63 # I1 前者按 Anthropic 协议将 `ImageSource` 编码为 `base64`/`url` 结构，后者按 Gemini 协议编码为 `inlineData`/`fileData` 结构（URL 附带 `mimeType: "image/jpeg"`），属不同协议 schema。
 4937f012a184 # I1 三者同操作 `completed_enqueue_fence` 条件变量栅栏，但分别负责递减待入队计数并唤醒、清除刷盘中标记并唤醒、以及阻塞等待栅栏空闲后置位刷盘标记。
 4a8b57ec0e27 # I1 分别解码 Responses 流式协议的三个不同事件：`output_item.added` 负责注册新工具调用并发送非终态增量，`output_item.done` 负责复用或补注册工具调用并收尾关闭，`function_call_arguments.done` 仅查已有工具并发送终态参数与关闭事件，三者事件职责各异
@@ -37,14 +35,11 @@
 64a1ff3b6392 # I1 前者计算单实例 Skills 目录快照版本号（哈希 `id`、`enabled`、`is_link`、`has_local_copy`、`content_hash`），后者计算全局唯一源注册表版本号（哈希 `id`、`content_hash`、`is_external_link`），输入类型与哈希布局均不同。
 64ca7f24221a # I1 前者仅在 `force_fresh: true` 时返回需排除脏状态的原生会话 ID，后者对任意非空 `ResumeSession` 返回需避开已附着宿主的原生会话 ID，约束条件与用途不同。
 6551aba24b20 # I1 前者向会话指标写入原始 `session_billing_parts` 并清除 `session_fee_book`，后者向会话指标写入汇总 `FeeBook`（仅当 `complete && !self.invalid`）并清除旧 `session_billing_parts`。
-68e94141859e # I1 分别为两条 1 行功能守卫：前者依据 `!lastQuotesDisabled` 判定当前是否允许添加引用，后者依据 `!prompt.disabled` 判定当前是否允许插入文件提及，门控维度不同
 6f39e209e165 # I1 前者（由 `audit_provider_sync` 与 `run_provider_sync_with_target` 预检阶段调用）以只读连接执行 `SELECT COUNT(*)` 统计待更新与待插入行数；后者（由 `run_provider_sync_with_target` 执行阶段调用）以读写事务执行 `UPDATE` 与 `insert_thread_index` 落库提交，读写职责明显不同，仅针对同一张 `threads` 表各列条件结构对称
 79824be4d8d9 # I1 前者判断模型是否属于 OpenAI Responses API 家族（覆盖全部 `gpt`/`chatgpt`/`codex`/`oN`），后者判断模型是否具备推理能力（限定 `gpt-5`/`gpt-6`/`codex-`/`oN`），为两个独立公开能力谓词。
 79b9f1360458 # I1 前者判断会话可用性是否进入硬终止态（`expired`/`idle_released`/`closed`），后者判断会话当前是否允许读取历史（`unknown`/`active`/`expired`/`idle_released`），业务谓词不同。
 80778fd30a55 # I1 前者在无搜索词时按分组、深度、目录优先及小写路径升序排列提及项，后者在有搜索词时按匹配得分降序及次级权重、小写路径升序排列，元组类型与主排序方向均不同。
 86829a166ef3 # I1 前者判断路径为非符号链接与非重解析点的真实目录，后者判断为非符号链接与非重解析点的真实文件，目标文件系统对象类型不同。
-97b0b8d1de47 # I1 前者取消会话流式输出节拍器的 `requestAnimationFrame` 循环并清零 `lastFrameAt`，后者取消面板推拉动效合并器的待执行帧并清空 `pending` 与 `pendingArgs`。
-9f7b55ba20bb # I1 前者响应 `visibilitychange` 在页面隐藏时暂停登录状态查询、恢复可见且未处 `pagehide` 时补查，后者响应 `pageshow` 重置 `pageHidden` 标记并在文档未隐藏时补查登录状态。
 ad46cbeb3a9b # I1 前者在手动升级前收集指定实例下可安全回收的空闲 `(id, Arc<ActiveRuntime>)` 候选列表，后者在定时回收中收集存在未落定原生等待、需保护的会话 ID 列表，目的与产出类型均相反。
 af3243749dab # I1 前者判断 Claude 模型是否支持自适应思考（4.6 及以上），后者判断 Claude 模型是否禁止传递采样参数（4.7 及以上），属两种独立模型能力判定且均为独立公开接口。
 b3c2042bea46 # I1 前者在 `pruneAbandonedCandidates` 中跳过已完成版本，仅清理未完成的废弃候选缓存并保留最近一个；后者在 Service Worker `activate` 阶段仅清理早于上一版本的已完成正式缓存。
@@ -52,13 +47,10 @@ bd0233fea95d # I1 前者负责将普通诊断日志非阻塞入队并在通道�
 bd07ea11fb3e # I1 前者在轮次结束判定中检测内容块是否为 `tool_use` 块，后者在工具结果提取中过滤出 `tool_result` 块，仅写法同为检查 JSON `type` 字段。
 c3d8ef8162b9 # I1 前者校验工作区身份查询接口请求体的允许键集合（含 `ifRevision`/`query`/`allRepositories`/`live`/`fresh`），后者校验文件能力探测接口请求体的允许键集合（含 `kind`/`pathBase`）。
 c960aeb8189e # I1 前者判断路径存在性检查是否已有明确结果（存在与不存在均返回 `true`），后者判断路径检查结果是否为明确存在的正向结果，业务谓词不同。
-cad75cd3b301 # I1 四者分别承担本地编辑回退状态机的四个不同阶段：发起编辑重置记录（`submitMessageEdit` 调用）、标记已见回退事件（`receiveClaudeHistory` 与 `prepareMainHistoryEditHandoff` 调用）、应用编辑后按是否见过回退执行删除或记完成时间戳（`receiveClaudeHistory`、`prepareHistoryPageEditHandoff`、`applyAcceptedMessageEdit` 调用）、消费回退回声并按 TTL 与 `inFlight` 返回匹配结果（`events.js::receive` 调用），仅共用同一 Map 查找与修剪写法
-d59c593d2062 # I1 前者在虚拟滚动转录中二分查找底部超过视口上沿的首个可见轮次（向左收缩），后者二分查找顶部未超过视口下沿的末个可见轮次（向右收缩），比较条件、偏移索引与收缩方向相反。
 d6c1de69a5a8 # I1 前者向原生删除器发送 `action: "delete"` 请求（附带 `deferTrashCleanup` 标志执行实际删除），后者发送 `action: "verify"` 请求校验删除结果，均已复用 `native_delete_call`。
 e029a362abfe # I1 三者同在命名信号模块内，但分别判定三种不同状态集合：异常/失败终态（含 `declined`）、轮次已结束终态（含 `completed`）及含进行中/未知态的非成功态。
 e8ed48da8a1f # I1 前者从 Codex 请求计时表解码 `(turn, response, output, micros)` 四列（末列为 `i64`），后者从 Harness 存储表解码文档记录四列（末列为 `String`），属不同表结构映射。
 fc3e6f5606dc # I1 前者构造 `status: "ok"` 的管理器成功命令返回包，后者构造 `status: "failed"` 的失败命令返回包，为语义相反的两个响应构造器。
-17d386eadb02 # I2 正文仅 1 行，纯 DOM `event.touches` 单指坐标读取，不含业务常量、业务判断或错误文案
 209416cadedd # I2 4 行以内纯标准库 SystemTime 转 UNIX_EPOCH 毫秒调用链，不含业务常量、业务判断或错误文案
 2459f66a0c68 # I2 单条 URL_SAFE base64 解码转 Option 的标准调用链，不含业务常量或业务判断
 2634131d1049 # I2 单行标准库与 serde_json 调用链（v.as_str().and_then(parse::<u32>)），无业务常量、判断或错误文案（外层 PID 解析见簇 b82bfd8766f5）
@@ -184,22 +176,10 @@ c5ef781c1c22 # I2 同文件连续 11 行内的三个单行具名包装函数，�
 5ff74be6e1cc # I2 仅此 4 行闭包属 `tokio::time::Instant` 计算距截止时间剩余时长（下限 1ms 防零超时）的通用公式，不含业务常量、业务判断或文案（注：其外层 ACP 三步握手流程与 `runtime_host.rs::handshake_client_once` 重复，但本簇单元本身只是通用时间公式）（2026-12-14 21:58 用户批准小簇盲审方案 A）
 34a5fdb2927b # I2 纯 `WslHostIdentity` 结构体字面量字段克隆构造，不含业务常量、复杂判断或文案；结构体增删字段由编译器静态保障，三类价值均不成立（2026-12-14 21:58 用户批准小簇盲审方案 A）
 c572c72bf5b5 # I2 纯 `Application` 结构体字面量初始化（其中 1156 行处为单元测试假数据桩），不含业务常量、判断或文案，字段变更由编译器静态检查，三类价值均不成立（2026-12-14 21:58 用户批准小簇盲审方案 A）
-cb2c12784118 # I2 标准 DOM `document.createElement` + 设置 `className`/`textContent` 的惯用调用链，不含业务常量、业务判断或用户可见文案（2026-12-14 21:58 用户批准小簇盲审方案 A）
 92a5729f3813 # I2 通用数值类型/边界校验与回退公式，且 4 处数学谓词各异（正实数、强转非负实数、非负整数、正整数），不含业务常量、业务判断或用户可见文案（2026-12-14 21:58 用户批准小簇盲审方案 A）
-ede0d7f829f3 # I2 DOM 直接子节点标签名小写匹配 `"input"` 的单行惯用谓词，不含业务常量、业务判断或用户可见文案（2026-12-14 21:58 用户批准小簇盲审方案 A）
-d5049e705634 # I2 标准 DOM 创建 `button`、设置 `type="button"`/`aria-label` 与绑定 `click` 事件的惯用调用链，不含业务常量、业务判断或用户可见文案（2026-12-14 21:58 用户批准小簇盲审方案 A）
-87771e5c2267 # I2 触摸移动计算纵向位移与纵横轴向比较的通用手势公式，不含业务常量、业务判断或用户可见文案（2026-12-14 21:58 用户批准小簇盲审方案 A）
-6d12d3d7515d # I2 块级遍历延迟换行去重（`if (hasContent && !str.endsWith("\n"))`）的局部闭包惯用写法，各自操作本地纯文本/富文本累加状态，不含业务常量、业务判断或用户可见文案（2026-12-14 21:58 用户批准小簇盲审方案 A）
-7ab15d539362 # I2 标准 DOM `HTMLCanvasElement.toBlob(..., "image/png")` 的 Promise 包装惯用写法；`attachments.js`（附件上传引导文案）与 `ui/clipboard.js`（剪贴板图片转 PNG）出于独立目的转 PNG 且错误文案有意不同，不存在跨调用方一致性规则（2026-12-14 21:58 用户批准小簇盲审方案 A）
 fc99ccf46d9a # I2 通用闭区间/边界范围比较公式（检查 `[start, end]` 或 `target` 与 `[minMs, maxMs]` 是否相交），不含业务常量、业务判断或用户可见文案（2026-12-14 21:58 用户批准小簇盲审方案 A）
-fbfabb075135 # I2 通用延迟加载定时器取消与布尔状态复位惯用模式（`clearTimeout`、置空句柄、仅在可见态变化时触发局部重绘），两处分别管理灯箱预览与文件预览面板的局部闭包状态，无跨调用方业务规则（2026-12-14 21:58 用户批准小簇盲审方案 A）
-91993f9feaf9 # I1 三处职责与媒体查询阈值各有不同：`prompt-editor.js`（`shouldAutoFocusEmptyPrompt`）判定切会话时是否自动聚焦空输入框（无 `matchMedia` 默认 `true`，仅排除 Android 与纯触屏 `hover: none` 且 `pointer: coarse`）；`quotes/toolbar.js`（`isTouchMobileMode`）判定划词引用是否走触屏底部条模式（额外包含 `max-width: 760px` 且 `pointer: coarse` 且不按 `isElvesClient()` 豁免）；`scheduled-tasks.js`（`selectFocusSearch`）判定下拉框展开时是否自动聚焦搜索框（要求非 Android 且为 Elves 桌面端或具 `hover: hover` 且 `pointer: fine` 精细指针）（2026-12-14 21:58 用户批准小簇盲审方案 A）
 3dcaa57fbad5 # I2 标准 `Map` 在途 Promise 身份校验清理惯用写法（仅当 `map.get(key)?.promise === promise` 时执行 `delete`），在同一函数内分别挂在 `.finally` 与 `abort` 事件上，不含业务常量、业务判断或用户可见文案（2026-12-14 21:58 用户批准小簇盲审方案 A）
-a7a044251390 # I2 浏览器端非安全上下文兼容的唯一 ID 生成惯用写法（优先 `crypto.randomUUID()`，局域网 HTTP 等无 `randomUUID` 环境回退至时间戳与 `Math.random().toString(36)`，无法直接省去回退）；两处分别生成定时任务幂等请求 ID 与恢复存储代次号，彼此无跨调用方格式一致性要求（2026-12-14 21:58 用户批准小簇盲审方案 A）
-609b9a7b9356 # I2 标准 DOM 指针事件保焦惯用写法（主指针左键按下且当前焦点在 `prompt` 时调用 `event.preventDefault()` 防止按钮抢焦），不含业务常量、业务判断或用户可见文案（2026-12-14 21:58 用户批准小簇盲审方案 A）
 1fa845108a6b # I2 标准 `Map` 在途 Promise 身份校验清理惯用写法（仅当 `map.get(key)?.promise === promise` 时执行 `delete`），在同一函数内分别挂在 `.finally` 与 `abort` 事件上，不含业务常量、业务判断或用户可见文案（2026-12-14 21:58 用户批准小簇盲审方案 A）
-d39dafdec05c # I1 `ended` 监听器负责视频播放结束后的停止收尾（校验 `video.ended` 并置 `wantsPlayback = false`），`video.onplaying` 负责起播/恢复出帧时的播放态同步（校验 `wantsPlayback` 并置 `hasVideoFrame = true`）；两者为不同媒体生命周期事件处理器，后半段仅按序复用已抽出的清理与同步原语（2026-12-14 21:58 用户批准小簇盲审方案 A）
-cd3f57059713 # I1 `formatInputValue` 负责输出符合表单与 `onChange` 契约的 ISO 本地时间字符串（`YYYY-MM-DDTHH:mm`），`formatDisplayValue` 负责输出面向用户的界面展示文案（`YYYY-MM-DD HH:mm`，并支持 `date-range` 仅日期模式）；两者面向机器契约与 UI 文案，演进独立（2026-12-14 21:58 用户批准小簇盲审方案 A）
 1ea757e6c967 # I1 `chat.rs:204-209` 解析 Chat `tool_choice.allowed_tools.tools`（优先取 Chat 嵌套 `/function/name`，回退 `name`）以构建 `IrToolChoice::AllowedTools`；`responses.rs:1012-1017` 解析 Responses `tool_search_output.tools`（优先取 Responses 扁平 `name`，回退 `/function/name`）以拼接 `"Loaded tools: ..."` 文本摘要；两者分属不同协议结构且优先字段顺序相反、演进独立（2026-12-14 21:58 用户批准小簇盲审方案 A）
 6eba02f9f8cb # I2 惯用字段提取回调：`mcp/transport.rs:527-533` 与 `skills/transport.rs:1732-1738` 均已复用统一实现 `extension_store::transport::build_wsl_batch_targets`，此处闭包仅将两种不同结构体（`InstanceTarget` 与 `SkillTarget`）的同名字段投射为三元组，不含业务常量、判断或错误文案，签名变更由编译器强制约束所有调用方（2026-12-14 21:58 用户批准小簇盲审方案 A）
 1e0a55836182 # I2 标准库惯用排序调用链：`to_ascii_lowercase().cmp(...)` 加原串 `.then_with` 稳定兜底，不含业务常量、业务判断或错误文案；且 `mcp/reconcile.rs` 按 `id` 排序、`skills/reconcile.rs` 按 `name` 再按 `id` 排序，各自服务列表展示，无跨调用方强一致约束（2026-12-14 21:58 用户批准小簇盲审方案 A）
@@ -237,20 +217,7 @@ d1e7c8b2860c # I3 gateway/chat.rs 与 gateway/responses.rs 已共用 encode_open
 d0cecb084331 # I3 删除转发壳后 codex/sides.rs 与 session_metrics.rs 测试各自直连唯一实现 observe_non_round_usage 并传入 MissingBaselineDecision 策略闭包的调用样板（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
 0812af9cb399 # I1 gateway/ir.rs::join_non_empty_text_parts 过滤空白文本供 system/thinking 拼接，gateway/responses.rs::join_text_parts 保留全部 IrPart::Text 供 Responses 文本段还原，职责与过滤边界不同（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
 7d91624d25ca # I2 单行 serde 惯用字段判断 .get("type").and_then(Value::as_str) == Some("text")，跨 gateway/chat.rs 与 claude_local/* 无合并价值三类（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
-f173b0a89884 # I3 assets/harness/session-tools/changes-protocol.js::validRepository（前端 JS）与 crates/elves-core/src/paths.rs（后端 Rust）跨语言对称路径校验，无法共享代码模块（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
 b49fca0ff05b # I2 assets/harness/recovery-store.js 两处 3 行 .then(removedKeys => ...) 清理 accessedAtOverlay 的惯用短闭包，无跨调用方规则（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
-7f53ba267627 # I1 features/scheduled-tasks.js::scheduledSelectTriggerContent 按 selected?.icon 恒带 chevron 渲染定时任务模式下拉，ui/select.js::renderSelectIconLabel 按固定 iconName 与可选 showChevron 渲染项目选择器，职责与触发条件不同（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
-1f1a5447f67b # I3 session-files.js 与 changes-store.js 已统一调用 readJsonOverWsOrFallback，仅外层传入各自 action/afterRpc/isOkBody/报错文案的配置样板（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
-1ccd1e88d9b5 # I3 1f1a5447f67b 的内嵌 1 行 buildError 回调配置样板（读取失败 vs 请求失败文案不同，已共用 readJsonOverWsOrFallback）（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
-d799aa50b43d # I1 session-menu.js 带 !event.isComposing IME 保护并调用本地 open()，ui/popup.js::createPopupArrowOpenKeyHandler 为通用无 IME 过滤的弹窗键盘处理器工厂（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
-d2718f5447cc # I1 features/settings/instance-settings.js 结合 runtimeById 计算「暂不可用/未安装」与常规页禁用策略，permissions.js::buildSettingsInstanceOption 为基础权限页选项构造（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
-ba82f540a1fc # I3 search-auto-close.js::onContextMenu 与 onFocusIn 已统一调用 closeSearchIfExternalTarget，仅外层传入各自布尔开关的 8 行调用样板（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
-299c8a43533b # I3 ui/datetime.js::prevBtn.onclick 与 nextBtn.onclick 已统一调用 stepCalendarMonth(..., -1/1) + sync() 的 2 行事件绑定样板（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
-aec03a73680f # I3 features/local-files.js::buildReferenceMenuOptions 与 features/sidebar/actions.js 已统一调用 buildWorkspaceFileMenuOptions，仅外层传入各自预览/浏览器打开/引用插入回调的参数对象样板（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
-4bb26374ff8e # I2 subagent-views.js::schedule 与 task-views.js::schedule 均为 3 行 clearTimeout + owned() setTimeout 惯用定时器调度片段（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
-eef503d93fc3 # I3 features/remote-access.js 两处 input 监听已统一调用 patchFrpConfigWithAutoOrigin，分别为 serverAddr 与 remotePort 绑定重绘的 3 行事件样板（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
-248d8526d923 # I3 features/session/page-lifecycle.js 宽限到期回调与传输在线立即离线分支已共用 beginOfflineConnectionGrace，保留不同生命周期时机的退役顺序样板（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
-158c7a63287d # I3 features/composer/skill-catalog.js::skillCatalogFresh 与 skillCatalogUsable 已统一调用 catalogWithinMaxAge，分别按 catalogCacheMs（含 epoch/失效校验）与 catalogFallbackMs 做新鲜度与可用性判定（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
 a274998d0da5 # I4 全部单元位于 crates/elves-core/src/windows_integration.rs 的 #[cfg(all(test, windows))] mod tests（L1747 起）内的 terminate_process_verified_table 测试子进程构造样板（协调者逐行核对确认）
 fa530dcef85b # I4 全部单元位于 crates/elves-harness/src/antigravity/wsl_lifecycle.rs:1020-1029（#[cfg(test)] L1016 后）与 wsl_python.rs:1254-1267（#[cfg(test)] L386 后）的测试用 UTF-16LE 编码辅助（协调者逐行核对确认）
 a4173d3c716b # I3 原 d0cecb084331 在 65e1d1777 拆分 SideThread::observe_token_usage 后的复扫重哈希：codex/sides.rs 与 session_metrics.rs 已共用 observe_non_round_usage，仅外层传入各自 MissingBaselineDecision 策略闭包（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）

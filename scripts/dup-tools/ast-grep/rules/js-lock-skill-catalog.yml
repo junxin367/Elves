@@ -1,8 +1,8 @@
-# ARCH-R45：目录缓存时效窗口判定，唯一实现位于 assets/harness/features/composer/skill-catalog.js。
+# 协议层技能目录缓存保鲜期校验（原 features/composer/skill-catalog.js 原样迁移），唯一实现位于 apps/elves-workspace/src/protocol/composer/skill-catalog.ts。
 id: js-lock-skill-catalog
 language: JavaScript
 severity: error
-message: 这个函数已合并为唯一实现（assets/harness/features/composer/skill-catalog.js），不得在此重新定义或重导出，请直接从唯一实现文件导入。
+message: 这个函数已合并为唯一实现（apps/elves-workspace/src/protocol/composer/skill-catalog.ts），不得在此重新定义或重导出，请直接从唯一实现文件导入。
 note: |
   唯一实现位置见 docs/agent-rules/duplicate-code.md「唯一实现归属表」。
   确实需要不同行为时，给唯一实现加参数，不要另写一份同名副本或重导出壳。
@@ -12,14 +12,78 @@ files:
 ignores:
   - "assets/harness/vendor/**"
   - "assets/harness/management/**"
-  - "assets/harness/features/composer/skill-catalog.js"
+  - "apps/elves-workspace/src/protocol/composer/skill-catalog.ts"
 rule:
   any:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(?:catalogWithinMaxAge)$
+        regex: ^(catalogWithinMaxAge)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(?:catalogWithinMaxAge)$
+        regex: ^(catalogWithinMaxAge)$
+---
+id: ts-lock-skill-catalog
+language: TypeScript
+severity: error
+message: 这个函数已合并为唯一实现（apps/elves-workspace/src/protocol/composer/skill-catalog.ts），不得在 TypeScript 模块重新定义或重导出，请直接从唯一实现文件导入。
+note: |
+  唯一实现位置见 docs/agent-rules/duplicate-code.md「唯一实现归属表」。
+  确实需要不同行为时，给唯一实现加参数，不要另写一份同名副本或重导出壳。
+files:
+  - "apps/elves-workspace/src/**/*.ts"
+  - "packages/elves-ui/src/**/*.ts"
+ignores:
+  - "assets/harness/vendor/**"
+  - "assets/harness/management/**"
+  - "apps/elves-workspace/src/protocol/composer/skill-catalog.ts"
+rule:
+  any:
+    - matches: ts-function-definition
+      has:
+        field: name
+        regex: ^(catalogWithinMaxAge)$
+    - kind: export_specifier
+      has:
+        kind: identifier
+        regex: ^(catalogWithinMaxAge)$
+      not:
+        any:
+          - regex: "^type\\s"
+          - inside:
+              stopBy: end
+              kind: export_statement
+              regex: "^export\\s+type\\b"
+---
+id: tsx-lock-skill-catalog
+language: Tsx
+severity: error
+message: 这个函数已合并为唯一实现（apps/elves-workspace/src/protocol/composer/skill-catalog.ts），不得在 Tsx 模块重新定义或重导出，请直接从唯一实现文件导入。
+note: |
+  唯一实现位置见 docs/agent-rules/duplicate-code.md「唯一实现归属表」。
+  确实需要不同行为时，给唯一实现加参数，不要另写一份同名副本或重导出壳。
+files:
+  - "apps/elves-workspace/src/**/*.tsx"
+  - "packages/elves-ui/src/**/*.tsx"
+ignores:
+  - "assets/harness/vendor/**"
+  - "assets/harness/management/**"
+  - "apps/elves-workspace/src/protocol/composer/skill-catalog.ts"
+rule:
+  any:
+    - matches: tsx-function-definition
+      has:
+        field: name
+        regex: ^(catalogWithinMaxAge)$
+    - kind: export_specifier
+      has:
+        kind: identifier
+        regex: ^(catalogWithinMaxAge)$
+      not:
+        any:
+          - regex: "^type\\s"
+          - inside:
+              stopBy: end
+              kind: export_statement
+              regex: "^export\\s+type\\b"

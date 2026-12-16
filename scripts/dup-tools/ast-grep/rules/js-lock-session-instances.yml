@@ -1,8 +1,8 @@
-# ARCH-R45：会话实例下拉选项与列表构造，唯一实现位于 assets/harness/features/session/instances.js。
+# 协议层会话实例选项枚举规则（原 features/session/instances.js 原样迁移），唯一实现位于 apps/elves-workspace/src/protocol/session/instances.ts。
 id: js-lock-session-instances
 language: JavaScript
 severity: error
-message: 这个函数已合并为唯一实现（assets/harness/features/session/instances.js），不得在此重新定义或重导出，请直接从唯一实现文件导入。
+message: 这个函数已合并为唯一实现（apps/elves-workspace/src/protocol/session/instances.ts），不得在此重新定义或重导出，请直接从唯一实现文件导入。
 note: |
   唯一实现位置见 docs/agent-rules/duplicate-code.md「唯一实现归属表」。
   确实需要不同行为时，给唯一实现加参数，不要另写一份同名副本或重导出壳。
@@ -12,14 +12,78 @@ files:
 ignores:
   - "assets/harness/vendor/**"
   - "assets/harness/management/**"
-  - "assets/harness/features/session/instances.js"
+  - "apps/elves-workspace/src/protocol/session/instances.ts"
 rule:
   any:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(?:listSessionInstanceOptions)$
+        regex: ^(listSessionInstanceOptions)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(?:listSessionInstanceOptions)$
+        regex: ^(listSessionInstanceOptions)$
+---
+id: ts-lock-session-instances
+language: TypeScript
+severity: error
+message: 这个函数已合并为唯一实现（apps/elves-workspace/src/protocol/session/instances.ts），不得在 TypeScript 模块重新定义或重导出，请直接从唯一实现文件导入。
+note: |
+  唯一实现位置见 docs/agent-rules/duplicate-code.md「唯一实现归属表」。
+  确实需要不同行为时，给唯一实现加参数，不要另写一份同名副本或重导出壳。
+files:
+  - "apps/elves-workspace/src/**/*.ts"
+  - "packages/elves-ui/src/**/*.ts"
+ignores:
+  - "assets/harness/vendor/**"
+  - "assets/harness/management/**"
+  - "apps/elves-workspace/src/protocol/session/instances.ts"
+rule:
+  any:
+    - matches: ts-function-definition
+      has:
+        field: name
+        regex: ^(listSessionInstanceOptions)$
+    - kind: export_specifier
+      has:
+        kind: identifier
+        regex: ^(listSessionInstanceOptions)$
+      not:
+        any:
+          - regex: "^type\\s"
+          - inside:
+              stopBy: end
+              kind: export_statement
+              regex: "^export\\s+type\\b"
+---
+id: tsx-lock-session-instances
+language: Tsx
+severity: error
+message: 这个函数已合并为唯一实现（apps/elves-workspace/src/protocol/session/instances.ts），不得在 Tsx 模块重新定义或重导出，请直接从唯一实现文件导入。
+note: |
+  唯一实现位置见 docs/agent-rules/duplicate-code.md「唯一实现归属表」。
+  确实需要不同行为时，给唯一实现加参数，不要另写一份同名副本或重导出壳。
+files:
+  - "apps/elves-workspace/src/**/*.tsx"
+  - "packages/elves-ui/src/**/*.tsx"
+ignores:
+  - "assets/harness/vendor/**"
+  - "assets/harness/management/**"
+  - "apps/elves-workspace/src/protocol/session/instances.ts"
+rule:
+  any:
+    - matches: tsx-function-definition
+      has:
+        field: name
+        regex: ^(listSessionInstanceOptions)$
+    - kind: export_specifier
+      has:
+        kind: identifier
+        regex: ^(listSessionInstanceOptions)$
+      not:
+        any:
+          - regex: "^type\\s"
+          - inside:
+              stopBy: end
+              kind: export_statement
+              regex: "^export\\s+type\\b"

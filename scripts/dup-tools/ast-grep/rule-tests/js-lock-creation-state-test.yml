@@ -1,13 +1,36 @@
 id: js-lock-creation-state
 valid:
-  - 'import { buildWorkspaceProjectOptions } from "./composer/creation-state.js";'
-  - 'const options = buildWorkspaceProjectOptions(projects, { nonePosition: "header", selectedId });'
-  - 'const helper = { buildWorkspaceProjectOptions(projects) { return projects; } };'
-  - 'function buildWorkspaceProjectOptionsList(projects) { return projects; }'
-  - 'export { buildWorkspaceProjectOptionsList } from "./other.js";'
+  - 'import { buildWorkspaceProjectOptions } from "./canonical";'
+  - 'const result = buildWorkspaceProjectOptions(input);'
+  - 'const buildWorkspaceProjectOptions = 1;'
+  - 'const api = { buildWorkspaceProjectOptions() { return true; } };'
+  - 'function buildWorkspaceProjectOptionsHelper(v) { return v; }'
 invalid:
-  - 'function buildWorkspaceProjectOptions(projects) { return projects; }'
-  - 'const buildWorkspaceProjectOptions = projects => projects;'
-  - 'export { buildWorkspaceProjectOptions } from "./composer/creation-state.js";'
-  - 'export { build as buildWorkspaceProjectOptions };'
-  - 'export { build as buildWorkspaceProjectOptions } from "./composer/creation-state.js";'
+  - 'function buildWorkspaceProjectOptions(v) { return v; }'
+  - 'export { buildWorkspaceProjectOptions } from "./other.js";'
+  - 'export { alias as buildWorkspaceProjectOptions };'
+---
+id: ts-lock-creation-state
+valid:
+  - 'import { buildWorkspaceProjectOptions } from "./canonical";'
+  - 'const result = buildWorkspaceProjectOptions(input);'
+  - 'declare function buildWorkspaceProjectOptions(v: unknown): unknown;'
+  - 'export type { buildWorkspaceProjectOptions } from "./types";'
+  - 'export { type buildWorkspaceProjectOptions } from "./types";'
+  - 'function buildWorkspaceProjectOptionsHelper(v: unknown): unknown { return v; }'
+invalid:
+  - 'export function buildWorkspaceProjectOptions(v: unknown): unknown { return v; }'
+  - 'const buildWorkspaceProjectOptions = ((v: unknown) => v) as (x: unknown) => unknown;'
+  - 'export { buildWorkspaceProjectOptions } from "./other";'
+  - 'export { alias as buildWorkspaceProjectOptions };'
+---
+id: tsx-lock-creation-state
+valid:
+  - 'import { buildWorkspaceProjectOptions } from "./canonical";'
+  - 'export function Demo() { return <div>{String(buildWorkspaceProjectOptions(1))}</div>; }'
+  - 'export type { buildWorkspaceProjectOptions } from "./types";'
+invalid:
+  - 'export function buildWorkspaceProjectOptions(v: unknown) { return v; }'
+  - 'export const buildWorkspaceProjectOptions = (v: unknown) => v;'
+  - 'export { buildWorkspaceProjectOptions } from "./other";'
+  - 'export { alias as buildWorkspaceProjectOptions };'

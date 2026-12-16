@@ -17,6 +17,11 @@ $cargo = Get-Command "cargo.exe" -CommandType Application -ErrorAction Stop | Se
 $npm = Get-Command "npm.cmd" -CommandType Application -ErrorAction Stop | Select-Object -First 1
 Push-Location $RepoRoot
 try {
+    $workspaceClock = [Diagnostics.Stopwatch]::StartNew()
+    & $npm.Path run workspace:build
+    if ($LASTEXITCODE -ne 0) { throw "Workspace frontend build failed: $LASTEXITCODE" }
+    Write-Output "[TIME] Workspace build: $([math]::Round($workspaceClock.Elapsed.TotalSeconds, 2)) s"
+
     $checkClock = [Diagnostics.Stopwatch]::StartNew()
     & $npm.Path --prefix apps/elves-management run check:harness
     if ($LASTEXITCODE -ne 0) { throw "Harness resource check failed: $LASTEXITCODE" }

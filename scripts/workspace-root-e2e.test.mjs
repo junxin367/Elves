@@ -1,0 +1,1420 @@
+import "./harness-test-safety.mjs";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import test from "node:test";
+import { CdpClient } from "./harness-browser-cdp.mjs";
+import { findHeadlessBrowserExecutable, launchHeadlessBrowserProcess } from "./harness-browser-launcher.mjs";
+import { harnessResourceContentTypes } from "./harness-resources.mjs";
+
+const REPO_ROOT = path.resolve(import.meta.dirname, "..");
+const HARNESS_ROOT = path.join(REPO_ROOT, "assets", "harness");
+const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const PREVIEW_LEASE_HOST = `elves-preview-${"a".repeat(40)}.localhost`;
+const VALID_ACCESS_KEY = "Elves-E2E-Secret-Key-2026!";
+
+const ONE_PIXEL_PNG_DATA_URL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
+
+function encodeWsFrame(opcode, payloadBuf) {
+  const payload = Buffer.isBuffer(payloadBuf) ? payloadBuf : Buffer.from(String(payloadBuf), "utf8");
+  const len = payload.length;
+  let header;
+  if (len < 126) {
+    header = Buffer.from([0x80 | opcode, len]);
+  } else if (len < 65536) {
+    header = Buffer.alloc(4);
+    header[0] = 0x80 | opcode;
+    header[1] = 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 0x80 | opcode;
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+  return Buffer.concat([header, payload]);
+}
+
+function attachSimpleWs(socket, head, { onMessage, onClose }) {
+  let buffer = Buffer.isBuffer(head) && head.length ? Buffer.from(head) : Buffer.alloc(0);
+  const sendText = text => {
+    if (!socket.destroyed) socket.write(encodeWsFrame(0x1, Buffer.from(text, "utf8")));
+  };
+  socket.on("data", chunk => {
+    buffer = Buffer.concat([buffer, chunk]);
+    while (buffer.length >= 2) {
+      const first = buffer[0];
+      const second = buffer[1];
+      const opcode = first & 0x0f;
+      const masked = (second & 0x80) !== 0;
+      let payloadLen = second & 0x7f;
+      let offset = 2;
+      if (payloadLen === 126) {
+        if (buffer.length < 4) return;
+        payloadLen = buffer.readUInt16BE(2);
+        offset = 4;
+      } else if (payloadLen === 127) {
+        if (buffer.length < 10) return;
+        payloadLen = Number(buffer.readBigUInt64BE(2));
+        offset = 10;
+      }
+      const maskLen = masked ? 4 : 0;
+      if (buffer.length < offset + maskLen + payloadLen) return;
+      const maskKey = masked ? buffer.subarray(offset, offset + 4) : null;
+      offset += maskLen;
+      const data = Buffer.from(buffer.subarray(offset, offset + payloadLen));
+      buffer = buffer.subarray(offset + payloadLen);
+      if (maskKey) {
+        for (let i = 0; i < data.length; i++) data[i] ^= maskKey[i % 4];
+      }
+      if (opcode === 0x8) {
+        try {
+          socket.write(encodeWsFrame(0x8, Buffer.alloc(0)));
+        } catch {}
+        socket.end();
+        return;
+      }
+      if (opcode === 0x9) {
+        socket.write(encodeWsFrame(0x0a, data));
+        continue;
+      }
+      if (opcode === 0x1) onMessage?.(data.toString("utf8"), sendText);
+    }
+  });
+  socket.on("close", () => onClose?.());
+  socket.on("error", () => onClose?.());
+  return { sendText, close: () => socket.destroy() };
+}
+
+function resolveMime(relPath) {
+  const ext = path.extname(relPath).toLowerCase();
+  return harnessResourceContentTypes[ext] || "application/octet-stream";
+}
+
+function readJsonBody(req) {
+  return new Promise(resolve => {
+    let raw = "";
+    req.setEncoding("utf8");
+    req.on("data", chunk => {
+      raw += chunk;
+    });
+    req.on("end", () => {
+      try {
+        resolve(raw ? JSON.parse(raw) : {});
+      } catch {
+        resolve({});
+      }
+    });
+  });
+}
+
+function buildStrictCsp(port, { desktop = true } = {}) {
+  const frameSrc = desktop ? `'self' http://*.localhost:${port}` : "'self'";
+  return [
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self'",
+    "style-src-attr 'unsafe-inline'",
+    "style-src-elem 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob:",
+    "font-src 'self' data:",
+    "connect-src 'self' ws: wss:",
+    `frame-src ${frameSrc}`,
+    "object-src 'none'",
+    "base-uri 'self'",
+  ].join("; ");
+}
+
+async function startMockHarnessServer() {
+  const wsClients = new Set();
+  const state = {
+    mode: "desktop",
+    authenticated: true,
+    loginLocked: false,
+    sendDelayMs: 0,
+    apiLog: [],
+    sendCalls: [],
+    approveCalls: [],
+    answerCalls: [],
+    logoutCalls: 0,
+    revokedLeases: [],
+    activeLeases: new Map(),
+    pendingRequests: [],
+    threads: {
+      "th-e2e-1": {
+        id: "th-e2e-1",
+        nativeId: "codex-native-1",
+        title: "重构验收对话",
+        backend: "codex",
+        instanceId: "codex:local",
+        projectId: "elves-project-e2e-alpha",
+        cwd: "E:/code/elves-alpha",
+        updatedAt: Math.floor(Date.now() / 1000) - 60,
+        status: { type: "idle" },
+        hasUnreadTurn: false,
+      },
+      "th-e2e-2": {
+        id: "th-e2e-2",
+        nativeId: "claude-native-2",
+        title: "安全审计记录",
+        backend: "claude",
+        instanceId: "claude:local",
+        projectId: "elves-project-e2e-beta",
+        cwd: "E:/code/elves-beta",
+        updatedAt: Math.floor(Date.now() / 1000) - 300,
+        status: { type: "idle" },
+        hasUnreadTurn: false,
+      },
+    },
+    historyByThread: {
+      "th-e2e-1": [
+        {
+          id: "turn-init-1",
+          status: "completed",
+          items: [
+            { id: "msg-u-1", type: "userMessage", text: "请简要总结本次生产切流的核心变更" },
+            { id: "msg-a-1", type: "agentMessage", status: "completed", text: "已完成 React 19 生产切流与旧命令式视图清场。" },
+          ],
+        },
+      ],
+      "th-e2e-2": [
+        {
+          id: "turn-b-1",
+          status: "completed",
+          items: [{ id: "msg-u-b1", type: "userMessage", text: "检查严格 CSP 策略" }],
+        },
+      ],
+    },
+  };
+
+  let port = 0;
+
+  const pushEvent = event => {
+    const text = JSON.stringify(event);
+    for (const client of wsClients) client.sendText(text);
+  };
+
+  const handleReadApi = (pathname, body = {}) => {
+    if (pathname === "/api/channels") return { status: 200, data: { version: 1, channels: [] } };
+    if (pathname === "/api/read/instances") {
+      return {
+        status: 200,
+        data: {
+          instances: [
+            { id: "codex:local", backend: "codex", name: "Codex 本机", label: "Codex 本机", enabled: true, connected: true },
+            { id: "claude:local", backend: "claude", name: "Claude 本机", label: "Claude 本机", enabled: true, connected: true },
+          ],
+        },
+      };
+    }
+    if (pathname === "/api/read/sidebar") {
+      const t1 = state.threads["th-e2e-1"];
+      const t2 = state.threads["th-e2e-2"];
+      return {
+        status: 200,
+        data: {
+          projects: [
+            { id: "elves-project-e2e-alpha", name: "Elves Alpha", path: "E:/code/elves-alpha", cwd: "E:/code/elves-alpha", threads: [t1] },
+            { id: "elves-project-e2e-beta", name: "Elves Beta", path: "E:/code/elves-beta", cwd: "E:/code/elves-beta", threads: [t2] },
+          ],
+          recent: [t1, t2],
+          threads: [t1, t2],
+          pinnedThreads: [],
+          hasMore: false,
+          nextCursor: null,
+        },
+      };
+    }
+    if (pathname === "/api/read/models") {
+      return {
+        status: 200,
+        data: {
+          data: [
+            {
+              model: "gpt-5.4",
+              displayName: "GPT-5.4",
+              supportedReasoningEfforts: [{ reasoningEffort: "medium" }, { reasoningEffort: "high" }],
+              defaultReasoningEffort: "medium",
+            },
+          ],
+          defaultModel: "gpt-5.4",
+          defaultReasoningEffort: "medium",
+          ultraReasoningEnabled: true,
+        },
+      };
+    }
+    if (pathname === "/api/read/thread") {
+      const tid = String(body.threadId || "th-e2e-1");
+      const thread = state.threads[tid] || state.threads["th-e2e-1"];
+      return {
+        status: 200,
+        data: {
+          thread: {
+            ...thread,
+            requests: state.pendingRequests.filter(r => r.threadId === tid),
+            requestsEpoch: "e2e-req-1",
+            requestsRevision: state.pendingRequests.length,
+            queuedMessages: [],
+          },
+        },
+      };
+    }
+    if (pathname === "/api/read/history") {
+      const tid = String(body.threadId || "th-e2e-1");
+      const turns = state.historyByThread[tid] || [];
+      return { status: 200, data: { threadId: tid, data: turns, nextCursor: null, totalTurns: turns.length } };
+    }
+    if (pathname === "/api/read/queue") {
+      return { status: 200, data: { queuedMessages: [], queuedEdits: [], queueEpoch: "q-1", queueRevision: 0 } };
+    }
+    if (pathname === "/api/read/scheduledTasks") {
+      return {
+        status: 200,
+        data: {
+          tasks: [
+            {
+              id: "sched-1",
+              name: "每日健康巡检",
+              enabled: true,
+              prompt: "检查服务健康状态",
+              projectId: "elves-project-e2e-alpha",
+              instanceId: "codex:local",
+              schedule: { kind: "daily", time: "09:00" },
+              nextRunAtMs: Date.now() + 3600_000,
+            },
+          ],
+        },
+      };
+    }
+    if (pathname === "/api/read/relatedThreads") {
+      return { status: 200, data: { subagents: [], completedSubagents: [], sideThreads: [], subagentsComplete: true, sideThreadsComplete: true } };
+    }
+    if (pathname === "/api/read/backgroundTasks" || pathname === "/api/read/backgroundTaskRecords") {
+      return { status: 200, data: { tasks: [], records: [] } };
+    }
+    if (pathname === "/api/settings/shared") {
+      return {
+        status: 200,
+        data: {
+          ok: true,
+          snapshot: {
+            revision: 1,
+            epoch: "shared-e2e",
+            instanceRevision: 1,
+            settings: {
+              conversationWidth: 950,
+              projectThreadLimit: 10,
+              sendShortcut: "enter",
+              sessionSendMode: "direct",
+              conversationNaming: {
+                enabled: true,
+                instanceId: "codex:local",
+                model: "gpt-5.4",
+                systemPrompt: "请简短命名",
+                maxTitleChars: 36,
+                refreshEnabled: true,
+              },
+            },
+          },
+        },
+      };
+    }
+    if (pathname === "/api/workspace/files") {
+      return {
+        status: 200,
+        data: {
+          ok: true,
+          files: [
+            { path: "README.md", name: "README.md", kind: "file", size: 128 },
+            { path: "demo.html", name: "demo.html", kind: "file", size: 96 },
+            { path: "src/app.ts", name: "app.ts", kind: "file", size: 256 },
+          ],
+        },
+      };
+    }
+    if (pathname === "/api/workspace/file" || pathname === "/api/workspace/preview") {
+      const targetPath = String(body.path || "README.md");
+      if (targetPath === "demo.html") {
+        return {
+          status: 200,
+          data: {
+            ok: true,
+            kind: "text",
+            path: "demo.html",
+            text: "<!doctype html><html><body><h1>Demo HTML</h1></body></html>",
+            size: 60,
+            revision: "rev-demo-1",
+          },
+        };
+      }
+      return {
+        status: 200,
+        data: {
+          ok: true,
+          kind: "text",
+          path: targetPath,
+          text: `# Elves Workspace E2E\n\nStandalone preview loaded for \`${targetPath}\`.\n`,
+          size: 72,
+          revision: "rev-readme-1",
+        },
+      };
+    }
+    if (pathname === "/api/workspace/changes") {
+      return {
+        status: 200,
+        data: {
+          ok: true,
+          revision: "chg-rev-1",
+          files: [{ path: "src/app.ts", section: "unstaged", status: "M", additions: 2, deletions: 1, repository: "" }],
+        },
+      };
+    }
+    if (pathname === "/api/workspace/change") {
+      return {
+        status: 200,
+        data: {
+          ok: true,
+          path: String(body.path || "src/app.ts"),
+          section: String(body.section || "unstaged"),
+          repository: String(body.repository || ""),
+          diff: [
+            "diff --git a/src/app.ts b/src/app.ts",
+            "--- a/src/app.ts",
+            "+++ b/src/app.ts",
+            "@@ -1,3 +1,4 @@",
+            " export function boot() {",
+            "-  return 'legacy';",
+            "+  return 'elves-react-19';",
+            "+  // OPT-011 diff verified",
+            " }",
+          ].join("\n"),
+        },
+      };
+    }
+    if (pathname === "/api/workspace/open-in-targets") {
+      return { status: 200, data: { ok: true, root: "E:/code/elves-alpha", targets: [] } };
+    }
+    return null;
+  };
+
+  const resolveWsRpcPath = action => {
+    const clean = String(action || "").trim();
+    if (clean === "settings/shared") return "/api/settings/shared";
+    if (clean.startsWith("workspace/")) return `/api/${clean}`;
+    return `/api/read/${clean}`;
+  };
+
+  const server = http.createServer(async (req, res) => {
+    const reqUrl = new URL(req.url || "/", `http://127.0.0.1:${port || 80}`);
+    const pathname = reqUrl.pathname;
+    const method = req.method || "GET";
+
+    if (pathname.startsWith("/preview/")) {
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Content-Security-Policy": "default-src 'self' 'unsafe-inline'; frame-src 'none'; object-src 'none'",
+      });
+      res.end("<!doctype html><html><body><h1 id='preview-heading'>Elves Sandboxed HTML OK</h1></body></html>");
+      return;
+    }
+
+    if (pathname.startsWith("/api/")) {
+      const sendJson = (status, data) => {
+        state.apiLog.push(`${method} ${pathname} -> ${status}`);
+        if (state.apiLog.length > 40) state.apiLog.shift();
+        res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+        res.end(JSON.stringify(data));
+      };
+
+      if (pathname === "/api/login-status") {
+        sendJson(200, { loginLocked: state.loginLocked });
+        return;
+      }
+
+      if (pathname === "/api/connect" && method === "POST") {
+        const body = await readJsonBody(req);
+        if (String(body.key || "").trim() === VALID_ACCESS_KEY) {
+          state.authenticated = true;
+          sendJson(200, { ok: true });
+        } else {
+          sendJson(401, { ok: false, message: "访问密钥不正确，请核对后重试。" });
+        }
+        return;
+      }
+
+      if (pathname === "/api/logout" && method === "POST") {
+        state.logoutCalls += 1;
+        state.authenticated = false;
+        sendJson(200, { ok: true });
+        return;
+      }
+
+      if (pathname === "/api/session") {
+        if (!state.authenticated) {
+          sendJson(401, { ok: false, message: "需要输入访问密钥" });
+          return;
+        }
+        const isDesktop = state.mode === "desktop";
+        sendJson(200, {
+          ok: true,
+          transport: isDesktop ? "desktop" : "remote",
+          readOnly: false,
+          serverVersion: "1.9.0-e2e",
+          appVersion: "1.9.0-e2e",
+          device: { id: isDesktop ? "dev-desktop-local" : "dev-remote-web", createdAtMs: 1734000000000 },
+          capabilities: {
+            desktopRemoteAccess: isDesktop,
+            sharedSettings: true,
+            nativePermanentDeletion: true,
+            conversationNaming: true,
+            workspaceFilePreview: true,
+            workspaceHtmlPreview: isDesktop,
+            workspaceChangesLive: true,
+            workspaceOpenIn: isDesktop,
+          },
+        });
+        return;
+      }
+
+      if (!state.authenticated) {
+        sendJson(401, { ok: false, message: "授权已失效" });
+        return;
+      }
+
+      const body = method === "POST" ? await readJsonBody(req) : {};
+
+      const readHandled = handleReadApi(pathname, body);
+      if (readHandled) {
+        sendJson(readHandled.status, readHandled.data);
+        return;
+      }
+
+      if (pathname === "/api/settings/environments") {
+        sendJson(200, {
+          instances: [
+            { id: "codex:local", backend: "codex", name: "Codex 本机", installed: true, enabled: true, displayed: true, wsl: false },
+            { id: "claude:local", backend: "claude", name: "Claude 本机", installed: true, enabled: true, displayed: true, wsl: false },
+          ],
+        });
+        return;
+      }
+
+      if (pathname === "/api/settings/conversation-naming") {
+        sendJson(200, {
+          defaults: { enabled: true, instanceId: "codex:local", model: "gpt-5.4", systemPrompt: "请简短命名", maxTitleChars: 36, refreshEnabled: true },
+          status: { ready: true },
+        });
+        return;
+      }
+
+      if (pathname === "/api/settings/permissions" || pathname === "/api/settings/instructions") {
+        sendJson(200, { ok: true, mode: "default", content: "", revision: 1 });
+        return;
+      }
+
+      if (pathname === "/api/settings/mcp" || pathname === "/api/settings/skills" || pathname === "/api/settings/hooks") {
+        sendJson(200, { ok: true, items: [], servers: [], skills: [], hooks: [], instances: [] });
+        return;
+      }
+
+      if (pathname.startsWith("/api/desktop/remote-access/")) {
+        const sub = pathname.slice("/api/desktop/remote-access/".length);
+        if (sub === "credentials") {
+          sendJson(200, {
+            status: "ok",
+            hasAccessKey: true,
+            maskedKey: "Elves-***-2026!",
+            devices: [{ id: "dev-desktop-local", label: "本机", current: true }],
+          });
+          return;
+        }
+        sendJson(200, {
+          status: "ok",
+          enabled: false,
+          running: false,
+          listenPort: 45222,
+          readOnly: false,
+          devices: [{ id: "dev-desktop-local", label: "本机", current: true }],
+          settings: { enabled: false, port: 45222, readOnly: false },
+        });
+        return;
+      }
+
+      if (pathname === "/api/workspace/html-preview-session" && method === "POST") {
+        const leaseId = `lease-e2e-${Date.now().toString(36)}`;
+        const url = `http://${PREVIEW_LEASE_HOST}:${port}/preview/${leaseId}/${encodeURIComponent(String(body.path || "demo.html"))}`;
+        state.activeLeases.set(leaseId, { path: body.path, url });
+        sendJson(200, { ok: true, leaseId, url });
+        return;
+      }
+
+      if (pathname.startsWith("/api/workspace/html-preview-session/") && method === "DELETE") {
+        const leaseId = decodeURIComponent(pathname.slice("/api/workspace/html-preview-session/".length));
+        state.activeLeases.delete(leaseId);
+        state.revokedLeases.push(leaseId);
+        sendJson(200, { ok: true });
+        return;
+      }
+
+      if (pathname === "/api/action/send" && method === "POST") {
+        const receiptId = String(req.headers["idempotency-key"] || `send-${Date.now()}`);
+        state.sendCalls.push({ receiptId, body });
+        if (state.sendDelayMs > 0) await new Promise(r => setTimeout(r, state.sendDelayMs));
+        const tid = String(body.threadId || "th-e2e-1");
+        const turnId = `turn-sent-${state.sendCalls.length}`;
+        const messageId = `msg-user-sent-${state.sendCalls.length}`;
+        const promptText = String(body.prompt || body.text || "");
+        const turnRecord = { id: turnId, status: "completed", items: [{ id: messageId, type: "userMessage", text: promptText }] };
+        state.historyByThread[tid] = [...(state.historyByThread[tid] || []), turnRecord];
+        sendJson(200, {
+          requestId: receiptId,
+          state: "completed",
+          result: { ok: true, threadId: tid, turnId, messageId, deliveryState: "accepted" },
+        });
+        pushEvent({
+          method: "item/completed",
+          params: { threadId: tid, turnId, item: { id: messageId, type: "userMessage", text: promptText } },
+        });
+        return;
+      }
+
+      if (pathname === "/api/action/approve" && method === "POST") {
+        const receiptId = String(req.headers["idempotency-key"] || `apr-${Date.now()}`);
+        state.approveCalls.push(body);
+        state.pendingRequests = state.pendingRequests.filter(r => r.id !== body.requestId);
+        sendJson(200, { requestId: receiptId, state: "completed", result: { ok: true } });
+        pushEvent({ method: "serverRequest/resolved", params: { threadId: body.threadId || "th-e2e-1", requestId: body.requestId } });
+        return;
+      }
+
+      if (pathname === "/api/action/answer" && method === "POST") {
+        const receiptId = String(req.headers["idempotency-key"] || `ans-${Date.now()}`);
+        state.answerCalls.push(body);
+        state.pendingRequests = state.pendingRequests.filter(r => r.id !== body.requestId);
+        sendJson(200, { requestId: receiptId, state: "completed", result: { ok: true } });
+        pushEvent({ method: "serverRequest/resolved", params: { threadId: body.threadId || "th-e2e-1", requestId: body.requestId } });
+        return;
+      }
+
+      if (pathname.startsWith("/api/action/")) {
+        const receiptId = String(req.headers["idempotency-key"] || `act-${Date.now()}`);
+        sendJson(200, { requestId: receiptId, state: "completed", result: { ok: true } });
+        return;
+      }
+
+      sendJson(200, { ok: true });
+      return;
+    }
+
+    if (pathname === "/app-resources.json") {
+      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(JSON.stringify({ schemaVersion: 1, minShellVersion: 1, version: "0".repeat(64), files: [] }));
+      return;
+    }
+
+    if (pathname === "/favicon.ico") {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+    const abs = path.resolve(HARNESS_ROOT, rel);
+    if (!abs.startsWith(HARNESS_ROOT) || !existsSync(abs)) {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Not Found");
+      return;
+    }
+    const content = readFileSync(abs);
+    const headers = {
+      "Content-Type": resolveMime(rel),
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    };
+    if (rel === "index.html" || rel === "file-preview.html") {
+      headers["Content-Security-Policy"] = buildStrictCsp(port, { desktop: state.mode === "desktop" });
+    }
+    res.writeHead(200, headers);
+    res.end(content);
+  });
+
+  server.on("upgrade", (req, socket, head) => {
+    const reqUrl = new URL(req.url || "/", `http://127.0.0.1:${port || 80}`);
+    if (reqUrl.pathname !== "/api/events/ws" || !state.authenticated) {
+      socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    const key = req.headers["sec-websocket-key"];
+    if (!key) {
+      socket.destroy();
+      return;
+    }
+    const accept = createHash("sha1").update(`${key}${WS_GUID}`).digest("base64");
+    socket.write(["HTTP/1.1 101 Switching Protocols", "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Accept: ${accept}`, "\r\n"].join("\r\n"));
+    const client = attachSimpleWs(socket, head, {
+      onMessage: (raw, sendText) => {
+        try {
+          const msg = JSON.parse(raw);
+          if (msg?.type === "ping") {
+            sendText(JSON.stringify({ method: "remote/pong", id: msg.id ?? null }));
+            return;
+          }
+          if (msg?.type === "rpc" && typeof msg.id === "string" && typeof msg.action === "string") {
+            const rpcPath = resolveWsRpcPath(msg.action);
+            const result = handleReadApi(rpcPath, msg.payload || {});
+            state.apiLog.push(`WS ${msg.action} -> ${result ? result.status : 404}`);
+            if (state.apiLog.length > 40) state.apiLog.shift();
+            sendText(
+              JSON.stringify({
+                method: "remote/rpcResult",
+                id: msg.id,
+                status: result ? result.status : 404,
+                body: result ? result.data : { ok: false, message: `Unsupported WS action: ${msg.action}` },
+              }),
+            );
+          }
+        } catch {}
+      },
+      onClose: () => wsClients.delete(client),
+    });
+    wsClients.add(client);
+  });
+
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  port = server.address().port;
+
+  return {
+    server,
+    port,
+    baseUrl: `http://127.0.0.1:${port}`,
+    state,
+    pushEvent,
+    wsClients,
+    async close() {
+      for (const client of wsClients) client.close();
+      wsClients.clear();
+      await new Promise(resolve => server.close(resolve));
+    },
+  };
+}
+
+async function waitFor(cdp, expr, { timeoutMs = 10000, intervalMs = 50, label = expr, mock = null } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let lastError = null;
+  while (Date.now() < deadline) {
+    try {
+      const value = await cdp.eval(expr);
+      if (value) return value;
+    } catch (err) {
+      lastError = err;
+    }
+    await new Promise(r => setTimeout(r, intervalMs));
+  }
+  const snap = await cdp
+    .eval(`({
+      text: (document.body?.innerText || "").slice(0, 300),
+      dialogs: document.querySelectorAll('[role="dialog"], [role="alertdialog"]').length,
+      paneHtmlLen: (document.querySelector('[data-role="conversation-pane"]')?.innerHTML || "").length,
+      paneText: (document.querySelector('[data-role="conversation-pane"]')?.innerText || "").slice(0, 200),
+    })`)
+    .catch(() => ({}));
+  throw new Error(
+    `等待条件超时（${timeoutMs}ms）：${label}；snap=${JSON.stringify(snap)}；apiLog=${JSON.stringify(mock?.state?.apiLog?.slice(-12) || [])}${lastError ? `；最后错误：${lastError.message}` : ""}`,
+  );
+}
+
+function attachErrorCollectors(cdp) {
+  const consoleErrors = [];
+  const cspErrors = [];
+  cdp.on("Runtime.consoleAPICalled", params => {
+    if (params.type === "error") {
+      const text = (params.args || []).map(a => a.value ?? a.description ?? "").join(" ");
+      consoleErrors.push(text);
+    }
+  });
+  cdp.on("Log.entryAdded", params => {
+    const entry = params.entry || {};
+    if (entry.level === "error") {
+      const text = `${entry.source || ""}: ${entry.text || ""}${entry.url ? ` (${entry.url})` : ""}`;
+      if (/Content Security Policy|CSP/i.test(text)) cspErrors.push(text);
+      else if (!/401|Unauthorized/i.test(text)) consoleErrors.push(text);
+    }
+  });
+  return {
+    consoleErrors,
+    cspErrors,
+    assertZeroErrors(context) {
+      assert.deepEqual(cspErrors, [], `${context} 不得触发任何 CSP 报错`);
+      assert.deepEqual(cdp.exceptions, [], `${context} 不得抛出未捕获运行时异常`);
+      assert.deepEqual(consoleErrors, [], `${context} 不得输出控制台错误`);
+    },
+  };
+}
+
+async function openTrackedPage(browser, { injectDesktop = false, viewport = { width: 1366, height: 768 } } = {}) {
+  const page = await browser.openIsolatedPage();
+  const cdp = new CdpClient(page.pageWsUrl);
+  await cdp.send("Page.enable");
+  await cdp.send("Runtime.enable");
+  await cdp.send("Log.enable");
+  await cdp.send("Emulation.setDeviceMetricsOverride", {
+    width: viewport.width,
+    height: viewport.height,
+    deviceScaleFactor: 1,
+    mobile: viewport.width <= 480,
+  });
+  if (injectDesktop) {
+    await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: `window.__ELVES_CLIENT__ = {
+        open: () => Promise.resolve(),
+        openPreview: () => Promise.resolve(),
+        openExternal: () => Promise.resolve(),
+        addProject: () => Promise.resolve(),
+        recoverAuthentication: () => Promise.resolve(),
+        getSystemTheme: () => "light",
+      };`,
+    });
+  }
+  const errors = attachErrorCollectors(cdp);
+  return {
+    page,
+    cdp,
+    errors,
+    async close() {
+      cdp.close();
+      await page.close();
+    },
+  };
+}
+
+test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、端到端主工作区流与独立预览页", async t => {
+  const executable = await findHeadlessBrowserExecutable();
+  if (!executable) {
+    t.skip("本机未检测到可用无头 Chromium/Edge，跳过整壳 E2E 验证");
+    return;
+  }
+
+  const mock = await startMockHarnessServer();
+  const browser = await launchHeadlessBrowserProcess({
+    executablePath: executable,
+    prefix: "elves-workspace-root-e2e-",
+  });
+
+  try {
+    // -------------------------------------------------------------------------
+    // 场景 1：桌面本机直连（无远程登录页）× PC 1366×768 / 手机 390×844 × 浅/深主题 + 自定义背景图
+    // -------------------------------------------------------------------------
+    await t.test("1. 桌面本机直连：无登录页、52px 主导航、PC/手机与浅/深主题及自定义背景图 0 报错", async () => {
+      mock.state.mode = "desktop";
+      mock.state.authenticated = true;
+      const ctx = await openTrackedPage(browser, { injectDesktop: true, viewport: { width: 1366, height: 768 } });
+      try {
+        await ctx.cdp.navigateAndWaitLoad(`${mock.baseUrl}/`);
+        await waitFor(ctx.cdp, `Boolean(document.querySelector('[data-slot="elves-workspace-app"]'))`, { label: "挂载 WorkspaceRootApp" });
+
+        const desktopInfo = await ctx.cdp.eval(`(() => {
+          const nav = document.querySelector('[data-main-navigation="true"]');
+          const navRect = nav ? nav.getBoundingClientRect() : null;
+          const routes = Array.from(document.querySelectorAll('[data-main-navigation="true"] [data-nav-route]')).map(el => el.getAttribute("data-nav-route"));
+          const loginEl = document.querySelector('[data-slot="elves-login-root"]');
+          const logoutBtn = document.querySelector('[aria-label="退出登录"]');
+          return {
+            hasLogin: Boolean(loginEl),
+            navWidth: navRect ? Math.round(navRect.width) : 0,
+            routes,
+            hasLogout: Boolean(logoutBtn),
+          };
+        })()`);
+
+        assert.equal(desktopInfo.hasLogin, false, "桌面本机端绝不显示远程登录页");
+        assert.equal(desktopInfo.navWidth, 52, "桌面端左侧主导航固定宽 52px");
+        assert.deepEqual(desktopInfo.routes, ["sessions", "scheduled-tasks", "remote-access", "settings"]);
+        assert.equal(desktopInfo.hasLogout, false, "桌面本机端不显示退出登录按钮");
+
+        // 切换深色主题 + 自定义背景图验证透明背景层与零报错
+        const bgCheck = await ctx.cdp.eval(`(() => {
+          document.documentElement.dataset.theme = "dark";
+          document.documentElement.style.colorScheme = "dark";
+          document.documentElement.dataset.hasBackground = "true";
+          const img = document.getElementById("remote-background");
+          if (img) {
+            img.src = ${JSON.stringify(ONE_PIXEL_PNG_DATA_URL)};
+            img.hidden = false;
+            img.style.opacity = "0.2";
+          }
+          const appBg = getComputedStyle(document.querySelector('[data-slot="elves-workspace-app"]')).backgroundColor;
+          return { theme: document.documentElement.dataset.theme, hasBg: document.documentElement.dataset.hasBackground, imgHidden: img?.hidden, appBg };
+        })()`);
+        assert.equal(bgCheck.theme, "dark");
+        assert.equal(bgCheck.hasBg, "true");
+        assert.equal(bgCheck.imgHidden, false);
+        assert.equal(bgCheck.appBg, "rgba(0, 0, 0, 0)", "启用自定义背景图后主工作区容器应透明以透出底图");
+
+        // 切回浅色主题并切到手机 390×844 视口验证响应式渲染无溢出/报错
+        await ctx.cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+        await ctx.cdp.eval(`(() => {
+          document.documentElement.dataset.theme = "light";
+          document.documentElement.style.colorScheme = "light";
+        })()`);
+        await new Promise(r => setTimeout(r, 150));
+        const mobileMetrics = await ctx.cdp.eval(`(() => {
+          const app = document.querySelector('[data-slot="elves-workspace-app"]');
+          const rect = app?.getBoundingClientRect();
+          return { width: Math.round(rect?.width || 0), height: Math.round(rect?.height || 0), overflowX: document.documentElement.scrollWidth > window.innerWidth + 2 };
+        })()`);
+        assert.equal(mobileMetrics.width, 390);
+        assert.equal(mobileMetrics.overflowX, false, "手机 390×844 视口不得产生横向溢出");
+
+        ctx.errors.assertZeroErrors("场景 1（桌面直连/主题/响应式）");
+      } finally {
+        await ctx.close();
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // 场景 2：远程登录页与授权隔离（401 → 错密报错 → 离线设置保留状态 → 登录隔离 → 退出回登录页）
+    // -------------------------------------------------------------------------
+    await t.test("2. 远程登录页与授权隔离：错误提示、离线设置状态保留、Web 仅会话+设置、登出清态", async () => {
+      mock.state.mode = "remote";
+      mock.state.authenticated = false;
+      mock.state.logoutCalls = 0;
+      const ctx = await openTrackedPage(browser, { injectDesktop: false, viewport: { width: 1366, height: 768 } });
+      try {
+        await ctx.cdp.navigateAndWaitLoad(`${mock.baseUrl}/`);
+        await waitFor(ctx.cdp, `Boolean(document.querySelector('[data-slot="elves-login-root"] #elves-access-key'))`, { label: "渲染远程登录页" });
+
+        // 1) 输入错误密钥提交 -> 显示错误提示
+        await ctx.cdp.clickSelector("#elves-access-key");
+        await ctx.cdp.send("Input.insertText", { text: "Wrong-Access-Key-0000" });
+        await ctx.cdp.clickSelector("#elves-login-submit");
+        const errHint = await waitFor(
+          ctx.cdp,
+          `(() => { const p = document.getElementById("elves-login-hint"); return p && !p.hidden && p.textContent.trim() ? p.textContent.trim() : ""; })()`,
+          { label: "等待错误密钥提示" },
+        );
+        assert.match(errHint, /不正确|密钥/);
+
+        // 2) 进入离线设置（fromLogin）并返回 -> 保留已输入密钥与表单状态
+        await ctx.cdp.eval(`(() => {
+          const btn = Array.from(document.querySelectorAll('[data-slot="elves-login-root"] button')).find(b => b.textContent.trim() === "设置");
+          btn?.click();
+        })()`);
+        await waitFor(ctx.cdp, `Boolean(document.querySelector('[data-slot="login-offline-settings"] [data-testid="settings-page"]'))`, {
+          label: "挂载离线设置页",
+        });
+        await ctx.cdp.clickSelector('[data-testid="settings-login-return"]');
+        await waitFor(ctx.cdp, `Boolean(document.querySelector('#elves-access-key') && !document.querySelector('[data-slot="login-offline-settings"]'))`, {
+          label: "从离线设置返回登录页",
+        });
+        const preservedKey = await ctx.cdp.eval(`document.getElementById("elves-access-key").value`);
+        assert.equal(preservedKey, "Wrong-Access-Key-0000", "从离线设置返回后必须保留原表单输入状态");
+
+        // 3) 填入正确访问密钥登录 -> 直进工作区且严格隔离远程不可见入口
+        await ctx.cdp.eval(`(() => {
+          const input = document.getElementById("elves-access-key");
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+          setter.call(input, ${JSON.stringify(VALID_ACCESS_KEY)});
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+        })()`);
+        await ctx.cdp.clickSelector("#elves-login-submit");
+        await waitFor(ctx.cdp, `Boolean(document.querySelector('[data-slot="elves-workspace-app"]'))`, { label: "远程登录成功进入工作区" });
+
+        const remoteNav = await ctx.cdp.eval(`(() => {
+          const routes = Array.from(document.querySelectorAll('[data-main-navigation="true"] [data-nav-route]')).map(el => el.getAttribute("data-nav-route"));
+          return { routes };
+        })()`);
+        assert.deepEqual(remoteNav.routes, ["sessions", "settings"], "远程网页主导航严禁开放定时任务、远程会话或代理管理器");
+
+        // 4) 点击底部设置按钮弹出远程菜单（含「设置」与「退出登录」），选择「退出登录」并确认 -> 清空状态返回登录页
+        await ctx.cdp.clickSelector('[data-main-navigation="true"] [data-nav-route="settings"]');
+        const menuLabels = await waitFor(
+          ctx.cdp,
+          `(() => {
+            const items = Array.from(document.querySelectorAll('[role="menu"] [role="menuitem"]')).map(el => el.textContent.trim());
+            return items.length ? items : null;
+          })()`,
+          { label: "弹出远程设置/退出菜单" },
+        );
+        assert.ok(
+          menuLabels.some(l => l.includes("设置")),
+          "远程菜单应包含「设置」",
+        );
+        assert.ok(
+          menuLabels.some(l => l.includes("退出登录")),
+          "远程网页必须提供「退出登录」入口",
+        );
+        await ctx.cdp.eval(`(() => {
+          const item = Array.from(document.querySelectorAll('[role="menu"] [role="menuitem"]')).find(el => el.textContent.includes("退出登录"));
+          item?.click();
+        })()`);
+        await waitFor(
+          ctx.cdp,
+          `Array.from(document.querySelectorAll('[role="alertdialog"] button, [role="dialog"] button')).some(b => b.textContent?.trim() === "退出登录")`,
+          { label: "弹出退出确认弹窗", mock },
+        );
+        await new Promise(r => setTimeout(r, 260));
+        const confirmClickInfo = await ctx.cdp.eval(`(() => {
+          const btns = Array.from(document.querySelectorAll('[role="alertdialog"] button, [role="dialog"] button'));
+          const btn = btns.find(b => b.textContent?.trim() === "退出登录");
+          if (!btn) return null;
+          const r = btn.getBoundingClientRect();
+          const cx = r.left + r.width / 2;
+          const cy = r.top + r.height / 2;
+          const topEl = document.elementFromPoint(cx, cy);
+          return { x: cx, y: cy, hitSelf: Boolean(topEl && (topEl === btn || btn.contains(topEl))), topTag: topEl?.outerHTML?.slice(0, 120) || "", disabled: btn.disabled };
+        })()`);
+        assert.ok(confirmClickInfo && !confirmClickInfo.disabled, `退出确认按钮应可点击：${JSON.stringify(confirmClickInfo)}`);
+        assert.equal(confirmClickInfo.hitSelf, true, `退出确认按钮不得被遮挡：${JSON.stringify(confirmClickInfo)}`);
+        await ctx.cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: confirmClickInfo.x, y: confirmClickInfo.y, button: "none" });
+        await ctx.cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: confirmClickInfo.x, y: confirmClickInfo.y, button: "left", clickCount: 1 });
+        await ctx.cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: confirmClickInfo.x, y: confirmClickInfo.y, button: "left", clickCount: 1 });
+        await waitFor(ctx.cdp, `Boolean(document.querySelector('[data-slot="elves-login-root"] #elves-access-key'))`, {
+          timeoutMs: 6000,
+          label: "退出后返回登录页",
+          mock,
+        });
+        assert.equal(mock.state.logoutCalls, 1, "退出必须调用 /api/logout 撤销设备授权");
+
+        ctx.errors.assertZeroErrors("场景 2（远程登录与授权隔离）");
+      } finally {
+        await ctx.close();
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // 场景 3：主工作区端到端全流（侧栏搜索、WS 流式 Markdown+LaTeX、ProseMirror 发送铁律、审批/问答/Elicitation、Reader 多标签+HTML 撤租约、导航保活）
+    // -------------------------------------------------------------------------
+    await t.test("3. 主工作区端到端全流：侧栏/流式 Markdown+LaTeX/ProseMirror 发送铁律/审批问答表单/Reader 多标签与状态保活", async () => {
+      mock.state.mode = "desktop";
+      mock.state.authenticated = true;
+      mock.state.sendDelayMs = 250;
+      mock.state.sendCalls.length = 0;
+      mock.state.approveCalls.length = 0;
+      mock.state.answerCalls.length = 0;
+      mock.state.revokedLeases.length = 0;
+      mock.state.pendingRequests.length = 0;
+
+      const ctx = await openTrackedPage(browser, { injectDesktop: true, viewport: { width: 1366, height: 768 } });
+      try {
+        await ctx.cdp.navigateAndWaitLoad(`${mock.baseUrl}/`);
+        await waitFor(ctx.cdp, `document.body.textContent.includes("重构验收对话")`, { label: "侧栏会话列表渲染完成" });
+
+        // 1) 侧栏项目/最近视图切换 + 搜索筛选
+        const initialMode = await ctx.cdp.eval(`document.querySelector('[data-workspace-sidebar="true"]')?.getAttribute("data-sidebar-mode")`);
+        await ctx.cdp.clickSelector('[data-sidebar-view-toggle="true"]');
+        await waitFor(
+          ctx.cdp,
+          `document.querySelector('[data-workspace-sidebar="true"]')?.getAttribute("data-sidebar-mode") !== ${JSON.stringify(initialMode)}`,
+          { label: "侧栏切换项目/最近视图" },
+        );
+        await ctx.cdp.clickSelector('[data-sidebar-search-toggle="true"]');
+        await waitFor(ctx.cdp, `Boolean(document.querySelector('[data-sidebar-search-control="true"] input'))`, { label: "展开侧栏搜索框" });
+        await ctx.cdp.clickSelector('[data-sidebar-search-control="true"] input');
+        await ctx.cdp.send("Input.insertText", { text: "重构验收" });
+        await waitFor(
+          ctx.cdp,
+          `(() => {
+            const side = document.querySelector('[data-workspace-sidebar="true"]')?.textContent || "";
+            return side.includes("重构验收对话") && !side.includes("安全审计记录");
+          })()`,
+          { label: "侧栏关键词过滤生效" },
+        );
+
+        // 2) 点击会话加载历史 + WS 推送流式增量 Markdown（代码高亮 + LaTeX）
+        await ctx.cdp.eval(`(() => {
+          const side = document.querySelector('[data-workspace-sidebar="true"]');
+          const label = Array.from(side.querySelectorAll("span")).find(el => el.textContent?.trim() === "重构验收对话");
+          const target = label?.closest('[role="treeitem"], [role="option"], [role="button"], button, li') || label;
+          target?.click();
+        })()`);
+        await waitFor(ctx.cdp, `document.getElementById("thread-title")?.textContent?.includes("重构验收对话")`, { label: "加载选中会话历史" });
+        await waitFor(ctx.cdp, `document.querySelector('[data-role="conversation-pane"]')?.textContent?.includes("已完成 React 19 生产切流")`, {
+          timeoutMs: 4000,
+          label: "历史消息正文渲染",
+          mock,
+        });
+
+        // 等待实时事件 WebSocket 建立
+        await new Promise(resolve => {
+          const check = () => (mock.wsClients.size > 0 ? resolve() : setTimeout(check, 40));
+          check();
+        });
+
+        mock.pushEvent({ method: "turn/started", params: { threadId: "th-e2e-1", turn: { id: "turn-stream-1", status: "inProgress" } } });
+        mock.pushEvent({
+          method: "item/agentMessage/delta",
+          params: {
+            threadId: "th-e2e-1",
+            turnId: "turn-stream-1",
+            itemId: "msg-stream-1",
+            delta: "流式回复测试：\n\n```ts\nconst answer: number = 42;\n```\n\n质能方程：$E = mc^2$\n",
+          },
+        });
+        mock.pushEvent({
+          method: "item/completed",
+          params: {
+            threadId: "th-e2e-1",
+            turnId: "turn-stream-1",
+            item: {
+              id: "msg-stream-1",
+              type: "agentMessage",
+              status: "completed",
+              text: "流式回复测试：\n\n```ts\nconst answer: number = 42;\n```\n\n质能方程：$E = mc^2$\n",
+            },
+          },
+        });
+        mock.pushEvent({ method: "turn/completed", params: { threadId: "th-e2e-1", turn: { id: "turn-stream-1", status: "completed" } } });
+
+        const renderedRich = await waitFor(
+          ctx.cdp,
+          `(() => {
+            const pane = document.querySelector('[data-role="conversation-pane"]');
+            if (!pane) return null;
+            const hasCode = Boolean(pane.querySelector("pre code"));
+            const hasMath = Boolean(pane.querySelector('.md-math-inline[data-math-source]'));
+            const hasText = pane.textContent.includes("const answer: number = 42;");
+            return hasCode && hasMath && hasText ? { hasCode, hasMath } : null;
+          })()`,
+          { label: "WS 流式 Markdown 代码高亮与 LaTeX 公式渲染", mock },
+        );
+        assert.equal(renderedRich.hasCode, true);
+        assert.equal(renderedRich.hasMath, true);
+
+        // 3) ProseMirror 单实例输入 + 发送铁律校验（在途未确认前不提前插正文）
+        await waitFor(
+          ctx.cdp,
+          `document.querySelectorAll('[data-role="prosemirror-host"].ProseMirror').length === 1 && document.querySelectorAll('.ProseMirror').length === 1`,
+          { label: "挂载唯一 ProseMirror 编辑器实例", mock },
+        );
+        await ctx.cdp.clickSelector('[data-role="prosemirror-host"].ProseMirror');
+        const sentProbeText = "E2E_PROSEMIRROR_NO_OPTIMISTIC_INSERT";
+        await ctx.cdp.send("Input.insertText", { text: sentProbeText });
+        await waitFor(ctx.cdp, `document.querySelector('[data-role="composer-send-button"]')?.disabled === false`, { label: "发送按钮激活" });
+        await ctx.cdp.clickSelector('[data-role="composer-send-button"]');
+
+        // 立即检查（250ms 延迟内）：正文区严禁提前插入未确认用户消息
+        await new Promise(r => setTimeout(r, 60));
+        const prematureInBody = await ctx.cdp.eval(`(() => {
+          const transcript = document.querySelector('[data-role="conversation-pane"]');
+          const editor = document.querySelector('[data-role="prosemirror-host"]');
+          const bodyText = (transcript?.textContent || "").replace(editor?.textContent || "", "");
+          return bodyText.includes(${JSON.stringify(sentProbeText)});
+        })()`);
+        assert.equal(prematureInBody, false, "发送铁律：在收到成功回执/原生事件前严禁提前插入会话正文");
+
+        // 等待服务端回执 + 原生 userMessage 事件到达后正文展示
+        await waitFor(
+          ctx.cdp,
+          `(() => {
+            const transcript = document.querySelector('[data-role="conversation-pane"]');
+            const editor = document.querySelector('[data-role="prosemirror-host"]');
+            const bodyText = (transcript?.textContent || "").replace(editor?.textContent || "", "");
+            return bodyText.includes(${JSON.stringify(sentProbeText)});
+          })()`,
+          { label: "收到原生确认后会话正文展示已发送消息" },
+        );
+        assert.equal(mock.state.sendCalls.length, 1);
+
+        // 4) 审批 / 三段式问答 / MCP Elicitation 停靠交互
+        mock.state.pendingRequests = [
+          {
+            id: "req-apr-1",
+            threadId: "th-e2e-1",
+            method: "item/commandExecution/requestApproval",
+            params: { title: "执行构建验证", command: "npm run workspace:check", allowAlways: true },
+          },
+          {
+            id: "req-q-1",
+            threadId: "th-e2e-1",
+            method: "item/tool/requestUserInput",
+            params: {
+              title: "选择发布策略",
+              questions: [
+                {
+                  id: "q1",
+                  header: "目标环境",
+                  question: "请选择验收目标环境",
+                  options: [
+                    { label: "本机回环", description: "127.0.0.1 独立服务" },
+                    { label: "测试环境", description: "隔离验证集群" },
+                  ],
+                },
+              ],
+            },
+          },
+          {
+            id: "req-elic-1",
+            threadId: "th-e2e-1",
+            method: "mcpServer/elicitation/request",
+            params: {
+              serverName: "demo-mcp",
+              message: "请提供验收标签名",
+              requestedSchema: {
+                type: "object",
+                properties: { tag: { type: "string", title: "标签名", default: "wave4b" } },
+                required: ["tag"],
+              },
+            },
+          },
+        ];
+        mock.pushEvent({
+          method: "remote/requestsChanged",
+          params: {
+            threadId: "th-e2e-1",
+            requests: mock.state.pendingRequests,
+            requestsEpoch: "e2e-req-2",
+            requestsRevision: 3,
+          },
+        });
+
+        // 4a) 三段式问答卡（栈顶最高优先级：question > elicitation > approval）：点选选项并提交
+        await waitFor(ctx.cdp, `document.querySelector('[data-role="approval-dock"]')?.getAttribute("data-dock-layer") === "question"`, {
+          label: "问答卡停靠显示（question 优先于 elicitation/approval）",
+          mock,
+        });
+        await ctx.cdp.eval(`(() => {
+          const opt = Array.from(document.querySelectorAll('[data-role="approval-dock"] button')).find(b => b.textContent.includes("本机回环"));
+          opt?.click();
+        })()`);
+        await ctx.cdp.eval(`(() => {
+          const submit = Array.from(document.querySelectorAll('[data-role="approval-dock"] button')).find(b => /提交回答/.test(b.textContent));
+          submit?.click();
+        })()`);
+        await waitFor(ctx.cdp, `document.querySelector('[data-role="approval-dock"]')?.getAttribute("data-dock-layer") === "elicitation"`, {
+          label: "问答完成后切入 MCP Elicitation 表单",
+          mock,
+        });
+        assert.equal(mock.state.answerCalls.length, 1);
+
+        // 4b) MCP Elicitation 表单：提交接受
+        await ctx.cdp.eval(`(() => {
+          const submit = Array.from(document.querySelectorAll('[data-role="approval-dock"] button')).find(b => /提交|确认|接受/.test(b.textContent));
+          submit?.click();
+        })()`);
+        await waitFor(ctx.cdp, `document.querySelector('[data-role="approval-dock"]')?.getAttribute("data-dock-layer") === "approval"`, {
+          label: "Elicitation 完成后切入审批卡",
+          mock,
+        });
+        assert.equal(mock.state.answerCalls.length, 2);
+
+        // 4c) 审批卡：批准执行并清空停靠区
+        await ctx.cdp.eval(`(() => {
+          const btn = Array.from(document.querySelectorAll('[data-role="approval-dock"] button')).find(b => /批准|允许|同意/.test(b.textContent));
+          btn?.click();
+        })()`);
+        await waitFor(ctx.cdp, `!document.querySelector('[data-role="approval-dock"]')`, { label: "审批完成后清空停靠区", mock });
+        assert.equal(mock.state.approveCalls.length, 1);
+
+        // 5) 右侧 WorkspaceReader 多标签：文件树 -> demo.html -> HTML 沙箱预览 -> 变更 Diff（单/双栏 OPT-011）-> 关闭 HTML 预览撤租约
+        await ctx.cdp.clickSelector('[data-action="open-reader-files"]');
+        await waitFor(ctx.cdp, `document.querySelector('[data-workspace-reader="desktop"]')?.getAttribute("data-open") === "true"`, {
+          label: "打开右侧文件树阅读面板",
+        });
+        await waitFor(ctx.cdp, `document.querySelector('[data-workspace-reader="desktop"]')?.textContent?.includes("demo.html")`, {
+          label: "文件树列表加载完成",
+        });
+
+        await ctx.cdp.eval(`(() => {
+          const item = Array.from(document.querySelectorAll('[data-workspace-reader="desktop"] button')).find(b => b.textContent?.includes("README.md"));
+          item?.click();
+        })()`);
+        await waitFor(ctx.cdp, `Boolean(document.querySelector('[data-reader-view="file"][data-file-path="README.md"]'))`, {
+          label: "打开 README.md 文件详情标签",
+          mock,
+        });
+
+        // 切回文件树并点击 demo.html 直接触发受控 HTML 沙盒预览
+        await ctx.cdp.clickSelector('[data-action="open-reader-files"]');
+        await waitFor(ctx.cdp, `document.querySelector('[data-workspace-reader="desktop"]')?.textContent?.includes("demo.html")`, {
+          label: "切回文件树",
+          mock,
+        });
+        await ctx.cdp.eval(`(() => {
+          const item = Array.from(document.querySelectorAll('[data-workspace-reader="desktop"] button')).find(b => b.textContent?.includes("demo.html"));
+          item?.click();
+        })()`);
+        const iframePolicy = await waitFor(
+          ctx.cdp,
+          `document.querySelector('[data-workspace-reader="desktop"] iframe[data-sandbox-policy]')?.getAttribute("sandbox") || ""`,
+          { label: "挂载受控 HTML 沙盒 iframe", mock },
+        );
+        assert.match(iframePolicy, /allow-scripts/, "隔离源 HTML 预览 iframe 必须带 sandbox 策略");
+
+        // 打开变更标签并查看 Diff + 切换双栏（OPT-011）
+        await ctx.cdp.clickSelector('[data-action="open-reader-changes"]');
+        await waitFor(ctx.cdp, `document.querySelector('[data-workspace-reader="desktop"]')?.textContent?.includes("app.ts")`, {
+          label: "打开变更列表标签",
+          mock,
+        });
+        await ctx.cdp.eval(`(() => {
+          const item = Array.from(document.querySelectorAll('[data-workspace-reader="desktop"] button')).find(b => b.textContent?.includes("app.ts"));
+          item?.click();
+        })()`);
+        await waitFor(ctx.cdp, `Boolean(document.querySelector('[data-reader-view="diff"][data-file-path="src/app.ts"]'))`, {
+          label: "打开 Diff 详情标签",
+          mock,
+        });
+        await ctx.cdp.eval(`(() => {
+          const splitBtn = Array.from(document.querySelectorAll('[data-reader-view="diff"] button, [data-reader-view="diff"] [role="radio"]')).find(
+            el => el.textContent?.trim() === "双栏",
+          );
+          splitBtn?.click();
+        })()`);
+        await waitFor(ctx.cdp, `document.querySelector('[data-reader-view="diff"]')?.textContent?.includes("elves-react-19")`, {
+          label: "Diff 内容与双栏渲染正常",
+          mock,
+        });
+
+        // 切回 HTML 预览标签并关闭，验证调用 DELETE 撤销隔离预览租约
+        await ctx.cdp.eval(`(() => {
+          const tab = Array.from(document.querySelectorAll('[data-workspace-reader="desktop"] [role="tab"]')).find(t => t.textContent?.includes("demo.html"));
+          tab?.click();
+        })()`);
+        await waitFor(ctx.cdp, `Boolean(document.querySelector('[aria-label="关闭 HTML 预览"]'))`, { label: "切回 HTML 预览标签", mock });
+        await ctx.cdp.clickSelector('[aria-label="关闭 HTML 预览"]');
+        await new Promise(r => setTimeout(r, 150));
+        assert.ok(mock.state.revokedLeases.length >= 1, "关闭 HTML 预览必须调用 DELETE /api/workspace/html-preview-session/:leaseId 撤销租约");
+
+        // 切回 Diff 标签，便于验证切换主导航后切回会话时右侧 Diff 标签完整保活
+        await ctx.cdp.eval(`(() => {
+          const tab = Array.from(document.querySelectorAll('[data-workspace-reader="desktop"] [role="tab"]')).find(t => t.textContent?.includes("app.ts"));
+          tab?.click();
+        })()`);
+        await waitFor(ctx.cdp, `Boolean(document.querySelector('[data-reader-view="diff"]'))`, { label: "切回 Diff 标签", mock });
+
+        // 6) 切换主导航：设置（全分组与子页）、定时任务、远程会话 -> 切回会话验证状态保活
+        await ctx.cdp.clickSelector('[data-nav-route="settings"]');
+        await waitFor(ctx.cdp, `Boolean(document.querySelector('[data-testid="settings-page"]'))`, { label: "切入设置页" });
+        const settingsGroups = await ctx.cdp.eval(`Array.from(document.querySelectorAll('[data-nav-group]')).map(el => el.getAttribute("data-nav-group"))`);
+        assert.deepEqual(settingsGroups, ["personal", "agent", "extensions"], "桌面端设置页应展示个人/智能体/扩展分组");
+        for (const subId of ["appearance", "shortcuts", "instances", "naming", "permissions", "instructions", "skills", "mcp", "hooks"]) {
+          await ctx.cdp.clickSelector(`[data-testid="settings-nav-${subId}"]`);
+        }
+
+        await ctx.cdp.clickSelector('[data-nav-route="scheduled-tasks"]');
+        await waitFor(ctx.cdp, `Boolean(document.querySelector('[data-testid="scheduled-tasks-page"]'))`, { label: "切入定时任务页" });
+
+        await ctx.cdp.clickSelector('[data-nav-route="remote-access"]');
+        await waitFor(ctx.cdp, `Boolean(document.querySelector('[data-testid="remote-access-page"]'))`, { label: "切入远程会话页" });
+
+        await ctx.cdp.clickSelector('[data-nav-route="sessions"]');
+        const preservedSession = await waitFor(
+          ctx.cdp,
+          `(() => {
+            const title = document.getElementById("thread-title")?.textContent || "";
+            const readerOpen = document.querySelector('[data-workspace-reader="desktop"]')?.getAttribute("data-open");
+            const hasDiff = Boolean(document.querySelector('[data-reader-view="diff"]'));
+            return title.includes("重构验收对话") && readerOpen === "true" && hasDiff ? { title, readerOpen, hasDiff } : null;
+          })()`,
+          { label: "切回会话后状态与右侧阅读面板完整保活" },
+        );
+        assert.equal(preservedSession.hasDiff, true);
+
+        ctx.errors.assertZeroErrors("场景 3（主工作区端到端全流）");
+      } finally {
+        await ctx.close();
+      }
+
+      // 补充：Android 宿主模式下验证设置页完整 4 组 12 子页（含设备工具：通知事件 + 诊断日志）均正常渲染 0 报错
+      mock.state.mode = "remote";
+      mock.state.authenticated = true;
+      const androidPage = await browser.openIsolatedPage();
+      const androidCdp = new CdpClient(androidPage.pageWsUrl);
+      await androidCdp.send("Page.enable");
+      await androidCdp.send("Runtime.enable");
+      await androidCdp.send("Log.enable");
+      await androidCdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+      await androidCdp.send("Page.addScriptToEvaluateOnNewDocument", {
+        source: `window.ElvesAndroid = { postMessage: () => {} };`,
+      });
+      const androidErrors = attachErrorCollectors(androidCdp);
+      try {
+        await androidCdp.navigateAndWaitLoad(`${mock.baseUrl}/`);
+        await waitFor(androidCdp, `Boolean(document.querySelector('[data-mobile-bottom-nav="true"] [aria-label="设置"]'))`, {
+          label: "Android 底部导航展示设置入口",
+          mock,
+        });
+        await androidCdp.clickSelector('[data-mobile-bottom-nav="true"] [aria-label="设置"]');
+        await waitFor(androidCdp, `Boolean(document.querySelector('[data-testid="settings-page"]'))`, { label: "Android 切入设置页", mock });
+        const allGroups = await androidCdp.eval(`Array.from(document.querySelectorAll('[data-nav-group]')).map(el => el.getAttribute("data-nav-group"))`);
+        const allSubIds = await androidCdp.eval(
+          `Array.from(document.querySelectorAll('[data-testid^="settings-nav-"]')).map(el => el.getAttribute("data-testid"))`,
+        );
+        assert.deepEqual(allGroups, ["personal", "agent", "extensions", "device"], "Android 端设置页应完整展示 4 个分组");
+        assert.equal(allSubIds.length, 12, `设置页应完整包含 12 个子页入口，实际：${JSON.stringify(allSubIds)}`);
+        await androidCdp.clickSelector('[data-testid="settings-nav-notifications"]');
+        await androidCdp.clickSelector('[data-testid="settings-nav-diagnostics"]');
+        androidErrors.assertZeroErrors("场景 3b（设置页 4 组 12 子页 Android 全覆盖）");
+      } finally {
+        androidCdp.close();
+        await androidPage.close();
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // 场景 4：全局快捷键（F5 拦截 / Ctrl+F5 放行 / Esc 逐层收起浮层）与独立文件预览页
+    // -------------------------------------------------------------------------
+    await t.test("4. 全局快捷键拦截与独立文件预览页 /file-preview.html 零报错", async () => {
+      mock.state.mode = "desktop";
+      mock.state.authenticated = true;
+
+      // 4a) 主页面 F5 vs Ctrl+F5 与 Esc 收起浮层
+      const mainCtx = await openTrackedPage(browser, { injectDesktop: true, viewport: { width: 1366, height: 768 } });
+      try {
+        await mainCtx.cdp.navigateAndWaitLoad(`${mock.baseUrl}/`);
+        await waitFor(mainCtx.cdp, `Boolean(document.querySelector('[data-slot="elves-workspace-app"]'))`, { label: "快捷键测试主工作区就绪" });
+
+        const f5Results = await mainCtx.cdp.eval(`(() => {
+          const plain = new KeyboardEvent("keydown", { key: "F5", code: "F5", keyCode: 116, bubbles: true, cancelable: true });
+          window.dispatchEvent(plain);
+          const ctrlShift = new KeyboardEvent("keydown", { key: "F5", code: "F5", keyCode: 116, ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true });
+          window.dispatchEvent(ctrlShift);
+          const pureCtrl = new KeyboardEvent("keydown", { key: "F5", code: "F5", keyCode: 116, ctrlKey: true, bubbles: true, cancelable: true });
+          window.dispatchEvent(pureCtrl);
+          return { plainBlocked: plain.defaultPrevented, ctrlShiftBlocked: ctrlShift.defaultPrevented, pureCtrlAllowed: !pureCtrl.defaultPrevented };
+        })()`);
+        assert.equal(f5Results.plainBlocked, true, "普通 F5 必须被全局拦截");
+        assert.equal(f5Results.ctrlShiftBlocked, true, "Ctrl+Shift+F5 必须被全局拦截");
+        assert.equal(f5Results.pureCtrlAllowed, true, "纯 Ctrl+F5 必须放行强制刷新");
+
+        // 打开实例筛选或会话菜单浮层并验证 Esc 收起
+        await waitFor(mainCtx.cdp, `Boolean(document.querySelector('[data-sidebar-instance-filter="true"]'))`, { label: "实例筛选按钮就绪" });
+        await mainCtx.cdp.clickSelector('[data-sidebar-instance-filter="true"]');
+        await waitFor(mainCtx.cdp, `Boolean(document.querySelector('[role="menu"]'))`, { label: "浮层菜单展开" });
+        await mainCtx.cdp.pressEscape();
+        await waitFor(mainCtx.cdp, `!document.querySelector('[role="menu"]')`, { label: "按 Esc 收起浮层菜单" });
+
+        mainCtx.errors.assertZeroErrors("场景 4a（全局快捷键与 Esc 浮层仲裁）");
+      } finally {
+        await mainCtx.close();
+      }
+
+      // 4b) 独立桌面文件预览页 /file-preview.html
+      const previewCtx = await openTrackedPage(browser, { injectDesktop: true, viewport: { width: 1024, height: 720 } });
+      try {
+        await previewCtx.cdp.navigateAndWaitLoad(`${mock.baseUrl}/file-preview.html#kind=file&path=README.md&threadId=th-e2e-1`);
+        const previewState = await waitFor(
+          previewCtx.cdp,
+          `(() => {
+            const root = document.querySelector('[data-slot="elves-file-preview-standalone"]');
+            const text = root?.textContent || "";
+            return text.includes("Elves Workspace E2E") ? { title: document.title, hasContent: true } : null;
+          })()`,
+          { label: "独立文件预览页渲染 README.md" },
+        );
+        assert.equal(previewState.hasContent, true);
+        assert.match(previewState.title, /README\.md/);
+
+        previewCtx.errors.assertZeroErrors("场景 4b（独立文件预览页）");
+      } finally {
+        await previewCtx.close();
+      }
+    });
+  } finally {
+    await browser.close();
+    await mock.close();
+  }
+});

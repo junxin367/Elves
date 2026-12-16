@@ -2858,9 +2858,13 @@ public final class MainActivity extends Activity {
         headers.put("Referrer-Policy", "no-referrer");
         headers.put("X-Frame-Options", "DENY");
         headers.put("Strict-Transport-Security", "max-age=31536000");
+        // 用户要求（2026-12-16 经 D8 确认选择选项 A）：与 crates/elves-assets/src/lib.rs 同步放开
+        // style-src-attr 'unsafe-inline' 与 style-src-elem 'self' 'unsafe-inline' 以兼容 @pierre/diffs@1.7.3，
+        // script-src 'self' 等其余安全指令保持严格不变。
         headers.put(
             "Content-Security-Policy",
             "default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self'; "
+                + "style-src-attr 'unsafe-inline'; style-src-elem 'self' 'unsafe-inline'; "
                 + "img-src 'self' data: " + ServiceOrigin.CHANNEL_MEDIA_SOURCES + "; "
                 + "media-src 'self' " + ServiceOrigin.CHANNEL_MEDIA_SOURCES + "; "
                 + "connect-src 'self' " + ServiceOrigin.CHANNEL_CONNECT_SOURCES + "; object-src 'none'; "

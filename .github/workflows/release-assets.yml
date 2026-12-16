@@ -146,12 +146,19 @@ jobs:
         run: choco install nsis -y
 
       - name: Install frontend dependencies
-        working-directory: apps/elves-management
         run: npm ci
 
-      - name: Build frontend
-        working-directory: apps/elves-management
-        run: npm run check && npm run build:manager
+      - name: Build workspace frontend
+        run: npm run workspace:build
+
+      - name: Check workspace frontend
+        run: npm run workspace:check
+
+      - name: Check management frontend
+        run: npm --prefix apps/elves-management run check
+
+      - name: Build manager frontend
+        run: npm --prefix apps/elves-management run build:manager
 
       - name: Build binaries
         # Harness 与独立代理管理器分别构建，elves-unpack 仅用于安装阶段解压载荷；不恢复 Codex App 注入、launcher 或任务看板。

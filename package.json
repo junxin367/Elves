@@ -1,0 +1,55 @@
+{
+  "name": "elves-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/elves-workspace",
+    "apps/elves-management"
+  ],
+  "scripts": {
+    "assets:brand": "node scripts/generate-brand-assets.mjs",
+    "workspace:dev": "npm --workspace @elves/workspace run dev",
+    "workspace:check": "npm --workspace @elves/ui run check && npm --workspace @elves/workspace run check",
+    "workspace:build": "npm --workspace @elves/workspace run build",
+    "workspace:vite:build": "npm --workspace @elves/workspace run vite:build",
+    "manager:check": "npm --workspace elves-management run check",
+    "manager:build": "npm --workspace elves-management run build:manager",
+    "check:harness": "node scripts/check-harness-assets.mjs",
+    "check:core-types": "node scripts/check-harness-core-types.mjs",
+    "check:ratchets": "node scripts/check-arch-ratchets.mjs",
+    "format": "biome format --write assets/harness scripts packages apps/elves-workspace/src",
+    "format:check": "biome ci assets/harness scripts packages apps/elves-workspace/src",
+    "format:changed": "lefthook run format-changed --no-auto-install"
+  },
+  "dependencies": {
+    "@pierre/diffs": "1.7.3",
+    "dompurify": "3.4.17",
+    "marked": "18.1.1",
+    "shiki": "4.6.1"
+  },
+  "devDependencies": {
+    "@ast-grep/cli": "0.51.4",
+    "@babel/core": "^7.29.0",
+    "@biomejs/biome": "2.6.11",
+    "@resvg/resvg-js": "2.6.2",
+    "@rolldown/plugin-babel": "^0.3.2",
+    "@tailwindcss/vite": "^4.3.5",
+    "@testing-library/dom": "10.4.2",
+    "@testing-library/react": "16.3.3",
+    "@types/node": "^22.10.0",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "babel-plugin-react-compiler": "1.0.0",
+    "jscpd": "4.3.0",
+    "lefthook": "2.3.2",
+    "oxc-parser": "0.163.0",
+    "postcss": "8.5.15",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.4",
+    "ws": "8.23.2"
+  }
+}

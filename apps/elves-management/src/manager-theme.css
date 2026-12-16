@@ -1,0 +1,346 @@
+/* 代理管理器与 @elves/ui 共享组件主题变量映射层：
+ * 共享组件与动效样式本体直连 @elves/ui/styles/workspace.css 单一真源；
+ * 本文件在同层 @layer components 尾部完成浅/深色 HSL 令牌映射、360px～760px 窄屏连续线性收缩令牌、
+ * 独占缺省 4:6 舞台（.ui-state-stage）、滚动条色板与宿主容器适配，
+ * 并在未分层尾段保留 Segmented 双主题轨道对比度修正与指针模式焦点抑制。 */
+
+@layer reset, tokens, theme, base, components, utilities;
+
+@layer components {
+  :root,
+  .dark {
+    /* 代理管理器 styles.css 将根字号设为 14px，而 @elves/ui 的 Tailwind v4 控件按标准 16px 基准（1 spacing = 4px）
+     * 定义 32/36/40px 高度与 34×20px 开关等尺寸；显式锁定 --spacing: 4px，使全部 @elves/ui 组件与 6072e9be6 shared-ui.css 像素一致。 */
+    --spacing: 4px;
+    --safe-area-top: 0px;
+    --ui-font-family: Inter, "Segoe UI", "Microsoft YaHei", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+    --ui-font-weight: 400;
+    --radius-control: 8px;
+    --radius-popup: 12px;
+    --control-icon-size: 32px;
+    /* 对齐 6072e9be6 shared-ui.css 360px～760px 连续线性收缩算法：
+     * >= 760px 时解析为 1px / 10px / 6px / 8px；<= 360px 锁定 0.75px / 5px / 4px / 4px。 */
+    --ui-narrow-unit: calc(0.75px + (clamp(360px, 100vw, 760px) - 360px) / 1600);
+    --ui-control-pad-x: calc(5px + (clamp(360px, 100vw, 760px) - 360px) / 80);
+    --ui-control-gap-tight: calc(4px + (clamp(360px, 100vw, 760px) - 360px) / 200);
+    --ui-select-gap: calc(4px + (clamp(360px, 100vw, 760px) - 360px) / 100);
+    --control-font-size-sm: 12px;
+    --control-font-size-md: 13px;
+    --control-font-size-lg: 14px;
+    --menu-font-size: 13px;
+    --menu-description-font-size: 11px;
+    --menu-padding: 4px;
+    --menu-item-height: 32px;
+    --menu-item-described-height: 52px;
+    --menu-item-gap: 8px;
+    --menu-item-padding-inline: 10px;
+    --menu-item-padding-block: 5px;
+    --menu-label-gap: 4px;
+    --code-font-size: 12px;
+    /* 对齐 styles.css 中的层级：顶栏 200 < 弹窗遮罩 19999 < 弹窗 20000 < 菜单/日期浮层 20050 < Tooltip 20100 < Toast 2147483647。
+     * 显式声明字面量避免与 @elves/ui theme.css 间的 --layer-modal <-> --z-modal 潜在循环引用，
+     * 并确保弹窗内 Select / DateTimePicker / Popover / Tooltip 稳居 20050+ > 20000。 */
+    --layer-overlay: 19999;
+    --z-overlay: 19999;
+    --layer-modal: 20000;
+    --layer-menu: 20050;
+    --z-menu: 20050;
+    --z-modal-menu: 20050;
+    --z-modal-tooltip: 20100;
+    --layer-toast: 2147483647;
+    --popup-max-height: 80dvh;
+    --duration-popup: var(--motion-enter-ms, 220ms);
+
+    --bg: hsl(var(--background));
+    --side: hsl(var(--popover));
+    --side-tint: hsl(var(--popover));
+    --appearance-card-bg: hsl(var(--card));
+    --code: hsl(var(--surface-sunken));
+    --composer-bg: hsl(var(--surface-sunken));
+    --composer-hover: hsl(var(--secondary));
+    --control-bg: hsl(var(--secondary));
+    --control-hover: hsl(var(--accent));
+    --hover: hsl(var(--accent));
+    --line: hsl(var(--border));
+    /* 与 Harness theme.js（参考 Codex App 默认对比度：深色 60 -> 0.084 / 0.156）保持一致的全系统滚动条色板。 */
+    --line-heavy: hsl(var(--foreground) / 0.156);
+    --scrollbar-thumb: hsl(var(--foreground) / 0.084);
+    --scrollbar-thumb-hover: hsl(var(--foreground) / 0.156);
+    --menu-divider: hsl(var(--border));
+    --text: hsl(var(--foreground));
+    --text-secondary: color-mix(in srgb, hsl(var(--foreground)) 78%, hsl(var(--muted-foreground)));
+    /* 独立语义色（合法 <color>），专供 @elves/ui 消费；代理管理器背景三元组已改用 --surface-muted。 */
+    --muted: hsl(var(--muted-foreground));
+    --focus-ring: hsl(var(--ring));
+    --tooltip-bg: #1e222a;
+    --tooltip-text: #f3f4f6;
+    --danger: hsl(var(--destructive));
+    --danger-text: #f87171;
+    --on-danger: hsl(var(--destructive-foreground));
+    --danger-solid: #dc2626;
+    --danger-solid-hover: #e53535;
+    --danger-solid-active: #c81e1e;
+    --on-danger-solid: #ffffff;
+    --confirmation-danger-bg: rgba(239, 68, 68, 0.13);
+    --confirmation-danger-border: rgba(248, 113, 113, 0.24);
+    --confirmation-danger-icon: #f87171;
+    --confirmation-shadow: 0 24px 56px -12px rgb(0 0 0 / 0.62), 0 8px 20px -6px rgb(0 0 0 / 0.42), inset 0 1px 0 rgb(255 255 255 / 0.06);
+    --green: #34d399;
+    --green-text: #34d399;
+    --warning: #fbbf24;
+    --warning-text: #fbbf24;
+    --info: #75b7ef;
+    --overlay: rgba(0, 0, 0, 0.56);
+    --duration-control: 160ms;
+    --code-font-family: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+
+    --accent-text: hsl(var(--primary));
+    --accent-solid: hsl(var(--primary));
+    --accent-solid-hover: color-mix(in srgb, hsl(var(--primary)) 90%, hsl(var(--primary-foreground)));
+    --accent-solid-active: color-mix(in srgb, hsl(var(--primary)) 82%, hsl(var(--primary-foreground)));
+    --on-accent: hsl(var(--primary-foreground));
+
+    --primary-bg: hsl(var(--primary));
+    --primary-text: hsl(var(--primary-foreground));
+    --primary-hover: color-mix(in srgb, hsl(var(--primary)) 90%, hsl(var(--primary-foreground)));
+    --primary-active: color-mix(in srgb, hsl(var(--primary)) 82%, hsl(var(--primary-foreground)));
+
+    --button-bg: hsl(var(--primary));
+    --button-text: hsl(var(--primary-foreground));
+    --button-hover: color-mix(in srgb, hsl(var(--primary)) 90%, hsl(var(--primary-foreground)));
+    --button-active: color-mix(in srgb, hsl(var(--primary)) 82%, hsl(var(--primary-foreground)));
+    --button-outline: transparent;
+
+    /* 顶部 Toast（#notice）对齐 product-behavior.md：普通提示由当前背景与强调色派生，错误提示使用独立语义红。 */
+    --notice-bg: color-mix(in srgb, hsl(var(--primary)) 12%, hsl(var(--popover)));
+    --notice-text: hsl(var(--foreground));
+    --notice-border: color-mix(in srgb, hsl(var(--primary)) 45%, hsl(var(--border)));
+    --notice-error-bg: color-mix(in srgb, #dc2626 24%, hsl(var(--popover)));
+    --notice-error-text: #fecaca;
+    --notice-error-border: #ef4444;
+
+    --menu-shadow: 0 12px 32px rgb(0 0 0 / 0.44), 0 2px 8px rgb(0 0 0 / 0.28);
+  }
+
+  .light {
+    --bg: hsl(var(--background));
+    --side: hsl(var(--popover));
+    --side-tint: hsl(var(--popover));
+    --appearance-card-bg: hsl(var(--card));
+    --code: hsl(var(--surface-sunken));
+    --composer-bg: hsl(var(--card));
+    --composer-hover: hsl(var(--secondary));
+    --control-bg: hsl(var(--card));
+    --control-hover: hsl(var(--secondary));
+    --hover: hsl(var(--accent));
+    --line: hsl(var(--border));
+    /* 与 Harness theme.js（参考 Codex App 默认对比度：浅色 45 -> 0.078 / 0.117）保持一致的全系统滚动条色板。 */
+    --line-heavy: hsl(var(--foreground) / 0.117);
+    --scrollbar-thumb: hsl(var(--foreground) / 0.078);
+    --scrollbar-thumb-hover: hsl(var(--foreground) / 0.117);
+    --menu-divider: hsl(var(--border));
+    --text: hsl(var(--foreground));
+    --text-secondary: color-mix(in srgb, hsl(var(--foreground)) 74%, hsl(var(--muted-foreground)));
+    /* 同上：浅色主题下 --muted 保持合法 <color>，与 @layer theme 的 --surface-muted 三元组解耦。 */
+    --muted: hsl(var(--muted-foreground));
+    --focus-ring: hsl(var(--ring));
+    --tooltip-bg: #1f2430;
+    --tooltip-text: #f8fafc;
+    --danger: hsl(var(--destructive));
+    --danger-text: #b91c1c;
+    --on-danger: hsl(var(--destructive-foreground));
+    --danger-solid: #c81e1e;
+    --danger-solid-hover: #b41a1a;
+    --danger-solid-active: #9b1616;
+    --on-danger-solid: #ffffff;
+    --confirmation-danger-bg: rgba(220, 38, 38, 0.08);
+    --confirmation-danger-border: rgba(220, 38, 38, 0.18);
+    --confirmation-danger-icon: #c81e1e;
+    --confirmation-shadow: 0 24px 52px -14px rgb(15 23 42 / 0.22), 0 6px 16px -4px rgb(15 23 42 / 0.10), 0 0 0 1px rgb(15 23 42 / 0.04);
+    --green: #16a34a;
+    --green-text: #15803d;
+    --warning: #b45309;
+    --warning-text: #a16207;
+    --info: #2563eb;
+    --overlay: rgba(0, 0, 0, 0.45);
+    --duration-control: 160ms;
+    --code-font-family: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+
+    --accent-text: hsl(var(--primary));
+    --accent-solid: hsl(var(--primary));
+    --accent-solid-hover: color-mix(in srgb, hsl(var(--primary)) 90%, hsl(var(--primary-foreground)));
+    --accent-solid-active: color-mix(in srgb, hsl(var(--primary)) 82%, hsl(var(--primary-foreground)));
+    --on-accent: hsl(var(--primary-foreground));
+
+    --primary-bg: hsl(var(--primary));
+    --primary-text: hsl(var(--primary-foreground));
+    --primary-hover: color-mix(in srgb, hsl(var(--primary)) 90%, hsl(var(--primary-foreground)));
+    --primary-active: color-mix(in srgb, hsl(var(--primary)) 82%, hsl(var(--primary-foreground)));
+
+    --button-bg: hsl(var(--primary));
+    --button-text: hsl(var(--primary-foreground));
+    --button-hover: color-mix(in srgb, hsl(var(--primary)) 90%, hsl(var(--primary-foreground)));
+    --button-active: color-mix(in srgb, hsl(var(--primary)) 82%, hsl(var(--primary-foreground)));
+    --button-outline: transparent;
+
+    --notice-bg: color-mix(in srgb, hsl(var(--primary)) 10%, hsl(var(--popover)));
+    --notice-text: hsl(var(--foreground));
+    --notice-border: color-mix(in srgb, hsl(var(--primary)) 45%, hsl(var(--border)));
+    --notice-error-bg: color-mix(in srgb, #ef4444 10%, hsl(var(--popover)));
+    --notice-error-text: #991b1b;
+    --notice-error-border: #dc2626;
+
+    --menu-shadow: 0 10px 28px rgb(15 23 42 / 0.12), 0 2px 6px rgb(15 23 42 / 0.06);
+  }
+
+  /* 全系统滚动条配色对齐 Codex App 边框色逻辑，轨道透明，以 :where(*) 保持 0 特指度允许局部覆盖。 */
+  :where(*) {
+    scrollbar-color: var(--scrollbar-thumb, var(--line)) transparent;
+  }
+  :where(*:hover, *:active) {
+    scrollbar-color: var(--scrollbar-thumb-hover, var(--line-heavy, var(--line))) transparent;
+  }
+  @media (prefers-contrast: more) {
+    :where(*),
+    :where(*:hover, *:active) {
+      scrollbar-color: CanvasText Canvas;
+    }
+  }
+  ::-webkit-scrollbar-track,
+  ::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+
+  /* 独占主内容区缺省态 4:6 视觉重心舞台（DESIGN.md 第 9 节）：不依赖 :has() 以兼容旧版 WebView。 */
+  .ui-state-stage {
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+  }
+  .ui-state-stage::before {
+    content: "";
+    display: block;
+    flex: 4 0 0;
+  }
+  .ui-state-stage::after {
+    content: "";
+    display: block;
+    flex: 6 0 0;
+  }
+  .ui-state-stage > * {
+    flex-shrink: 0;
+  }
+
+  /* 弹层与日期浮层表面与管理页 popover 保持一致，避免与底层卡片混色。 */
+  .elves-menu-popup {
+    background: var(--side);
+  }
+
+  /* 弹窗打开时锁定主内容区背景滚动并阻止遮罩滚轮穿透，遵循 DESIGN.md 第 86 条。 */
+  body.modal-open .screen {
+    overflow: hidden;
+  }
+
+  .elves-dialog-backdrop {
+    overscroll-behavior: contain;
+  }
+
+  /* 代理管理器键盘模态零权重兜底：使用 :where(...) 零优先级确保 .nav-item / .proxy-iq-ratio-item / .json-viewer-content 等
+   * 统一采用 1px 内描边，避免退化为浏览器默认粗外描边并在 overflow:hidden 容器内被裁切，同时不覆盖任何专用焦点样式；
+   * 程序管理焦点的非交互 tabindex="-1" 语义容器单独零权重去框，避免亮出面板外壳。 */
+  :where(
+    :root:not([data-input-modality="pointer"])
+      :is(button, a, summary, [tabindex]:not([tabindex="-1"])):not(
+        input,
+        textarea,
+        .elves-search-input
+      ):focus-visible
+  ) {
+    outline: 1px solid var(--focus-ring);
+    outline-offset: -1px;
+  }
+
+  :where(
+    [tabindex="-1"]:not(
+      button,
+      a,
+      summary,
+      input,
+      textarea,
+      select,
+      [contenteditable],
+      [role="button"],
+      [role="tab"],
+      [role="menuitem"],
+      [role="menuitemcheckbox"],
+      [role="menuitemradio"],
+      [role="option"],
+      [role="treeitem"]
+    ):is(:focus, :focus-visible)
+  ) {
+    outline: none;
+  }
+}
+
+/* 代理管理器分段切换器（@elves/ui Segmented）主题对比度修正：
+ * 置于未分层尾段（优先级高于 Tailwind @layer utilities 的 bg-side / bg-control），并同步覆写局部语义变量；
+ * 浅色模式下以 --surface-sunken 作轨道、--card 作激活滑块，深色模式下以 --surface-sunken 作轨道、--secondary 作激活滑块，
+ * 避免浅色主题下 --side 与 --control-bg 均接近纯白导致分段器对比度失效。 */
+[role="tablist"] {
+  --side: hsl(var(--surface-sunken));
+  --control-bg: hsl(var(--secondary));
+  background: hsl(var(--surface-sunken));
+}
+
+[role="tablist"] > [role="tab"][aria-selected="true"] {
+  background: hsl(var(--secondary));
+  color: hsl(var(--foreground));
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.24);
+}
+
+.light [role="tablist"] {
+  --side: hsl(var(--surface-sunken));
+  --control-bg: hsl(var(--card));
+  background: hsl(var(--surface-sunken));
+}
+
+.light [role="tablist"] > [role="tab"][aria-selected="true"] {
+  background: hsl(var(--card));
+  color: hsl(var(--foreground));
+  box-shadow: 0 1px 2px rgb(15 23 42 / 0.12);
+}
+
+/* 显式锁定弹窗遮罩引用运行时 --overlay（浅色 0.45 / 深色 0.56），防止构建期静态折叠。 */
+.elves-dialog-backdrop {
+  background: var(--overlay);
+}
+
+/* 代理管理页指针模式下保留弹窗关闭后的真实 DOM 回焦顺序（DESIGN.md 86/112），
+ * 同时抑制非文本控件因弹窗内按 Enter/Esc 误触发的 :focus-visible 蓝框；保留输入框与展开态下拉/日期触发器描边。 */
+:root[data-input-modality="pointer"]
+  :is(
+    button,
+    a,
+    summary,
+    [role="button"],
+    [role="tab"],
+    [role="menuitem"],
+    [role="menuitemcheckbox"],
+    [role="menuitemradio"],
+    [role="option"],
+    [role="switch"],
+    [role="checkbox"],
+    input[type="checkbox"],
+    input[type="radio"],
+    input[type="range"],
+    select,
+    [tabindex]
+  ):not(
+    [aria-expanded="true"],
+    [data-trigger-mode="icon"],
+    textarea,
+    [contenteditable],
+    input:not([type="checkbox"], [type="radio"], [type="range"], [type="button"], [type="submit"], [type="reset"])
+  ):focus-visible {
+  outline: none;
+}

@@ -15,7 +15,31 @@ import {
   RotateCcw,
   Save,
   Trash2,
+  X,
 } from "lucide-react";
+import {
+  ActionInput,
+  ActionInputButton,
+  Badge,
+  Button,
+  Checkbox,
+  ContainerDialog,
+  DialogBackdrop,
+  DialogClose,
+  DialogPopup,
+  DialogPortal,
+  DialogRoot,
+  DialogTitle,
+  DialogViewport,
+  Input,
+  Segmented,
+  Select,
+  StateBlock,
+  Switch,
+  Textarea,
+  UnitInput,
+  type SelectOption,
+} from "@elves/ui";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type {
   AggregateRelayMember,
@@ -33,28 +57,37 @@ import {
   formatExactTokenCount,
   formatTokenCount,
 } from "@/lib/format";
-import { JsonViewer } from "@/components/JsonViewer";
-import { defaultRemoteAccessSettings, type RemoteAccessSettings } from "@/remote-access-types";
 import {
-  HarnessActionInput,
-  HarnessBadge,
-  HarnessButton,
-  HarnessCheckbox,
-  HarnessIconButton,
-  HarnessInput,
-  HarnessInputActionButton,
-  HarnessModalDialog,
-  HarnessSegmented,
-  HarnessSelect,
-  HarnessStateBlock,
-  HarnessSwitch,
-  HarnessTextarea,
-  HarnessUnitInput,
-  confirmAction,
-  type HarnessSelectOption,
-} from "@/components/harness";
+  focusDialogOnMount,
+  requestConfirm,
+  shouldDeferEscapeToTooltip,
+} from "@/lib/manager-runtime";
+import { JsonViewer } from "@/components/JsonViewer";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
+
+/** 透传保留远程会话配置，代理管理器不编辑该区块，保存设置时必须原样保留不得丢失。 */
+export type RemoteAccessSettings = {
+  enabled: boolean;
+  ngrokEnabled: boolean;
+  bindHost: string;
+  port: number;
+  zrokSetupValue: string;
+  deviceSessionHours: number;
+  readOnly: boolean;
+  allowApprovals: boolean;
+};
+
+const defaultRemoteAccessSettings: RemoteAccessSettings = {
+  enabled: false,
+  ngrokEnabled: false,
+  bindHost: "127.0.0.1",
+  port: 45222,
+  zrokSetupValue: "",
+  deviceSessionHours: 0,
+  readOnly: false,
+  allowApprovals: true,
+};
 
 export type Status = "ok" | "failed" | "not_implemented" | "not_checked" | string;
 
@@ -574,7 +607,7 @@ export function RelayScreen({
 
   const deleteChannel = async (profile: RelayProfile) => {
     if (
-      !(await confirmAction(
+      !(await requestConfirm(
         "删除上游渠道",
         `将删除「${profile.name || profile.id}」，聚合组中的相关成员会同步移除。`,
         "删除渠道",
@@ -604,7 +637,7 @@ export function RelayScreen({
 
   const deleteAggregate = async (group: AggregateRelayProfile) => {
     if (
-      !(await confirmAction(
+      !(await requestConfirm(
         "删除聚合路由组",
         `将删除「${group.name || group.id}」，成员渠道不受影响。`,
         "删除路由组",
@@ -726,14 +759,14 @@ export function RelayScreen({
           detail="自动识别同协议直通与跨协议 IR 翻译（Responses / Chat / Anthropic / Gemini），出站 GPT 流式自动启用上游 WS 加速"
           actions={
             ccsCount > 0 ? (
-              <HarnessButton
+              <Button
+                leadingIcon={<Download className="h-[1em] w-[1em]" aria-hidden="true" />}
                 onClick={() => void actions.importCcsProviders()}
                 size="sm"
                 variant="secondary"
               >
-                <Download aria-hidden="true" />
                 导入 cc-switch（{ccsCount}）
-              </HarnessButton>
+              </Button>
             ) : undefined
           }
         />
@@ -800,7 +833,8 @@ export function RelayScreen({
           title={`上游渠道池（${form.relayProfiles.length}）`}
           detail="只需填写 Base URL 与 API Key，无需逐模型维护协议列表；点击「探测协议」可一次检测四协议可用性"
           actions={
-            <HarnessButton
+            <Button
+              leadingIcon={<Plus className="h-[1em] w-[1em]" aria-hidden="true" />}
               onClick={() =>
                 setEditingChannel({
                   profile: createEmptyRelayProfile(form.relayProfiles),
@@ -810,20 +844,20 @@ export function RelayScreen({
               size="sm"
               variant="primary"
             >
-              <Plus aria-hidden="true" />
               新建上游渠道
-            </HarnessButton>
+            </Button>
           }
         />
         <CardContent>
           {form.relayProfiles.length === 0 ? (
-            <HarnessStateBlock
+            <StateBlock
               kind="empty"
               density="default"
               title="还没有配置上游 API 渠道"
               description="添加上游 Base URL 与 API Key 后，本地多协议网关即可开始自动路由与协议翻译。"
               actions={
-                <HarnessButton
+                <Button
+                  leadingIcon={<Plus className="h-[1em] w-[1em]" aria-hidden="true" />}
                   onClick={() =>
                     setEditingChannel({
                       profile: createEmptyRelayProfile(form.relayProfiles),
@@ -833,9 +867,8 @@ export function RelayScreen({
                   size="sm"
                   variant="primary"
                 >
-                  <Plus aria-hidden="true" />
                   新建第一个上游渠道
-                </HarnessButton>
+                </Button>
               }
             />
           ) : (
@@ -855,12 +888,12 @@ export function RelayScreen({
                       <div className="gateway-channel-title-row">
                         <strong>{profile.name || profile.id}</strong>
                         {isActive ? (
-                          <HarnessBadge size="sm" variant="primary" dot>当前生效</HarnessBadge>
+                          <Badge size="sm" variant="accent" dot>当前生效</Badge>
                         ) : null}
                         {!profile.enabled ? (
-                          <HarnessBadge size="sm" variant="neutral">已停用</HarnessBadge>
+                          <Badge size="sm" variant="neutral">已停用</Badge>
                         ) : null}
-                        <HarnessBadge size="sm" variant="neutral">权重 {profile.weight}</HarnessBadge>
+                        <Badge size="sm" variant="neutral">权重 {profile.weight}</Badge>
                       </div>
                       <div className="gateway-channel-url" title={profile.baseUrl}>
                         {profile.baseUrl || "未填写 Base URL"}
@@ -901,7 +934,7 @@ export function RelayScreen({
                     </div>
                     <div className="gateway-channel-actions">
                       <label className="gateway-switch-inline" data-tooltip="停用后不会参与单渠道转发或聚合路由">
-                        <HarnessSwitch
+                        <Switch
                           aria-label={`启用渠道 ${profile.name || profile.id}`}
                           checked={profile.enabled}
                           onCheckedChange={(checked) =>
@@ -911,44 +944,46 @@ export function RelayScreen({
                         <span>启用</span>
                       </label>
                       {!isActive ? (
-                        <HarnessButton
+                        <Button
                           disabled={!profile.enabled || !profile.baseUrl.trim()}
+                          leadingIcon={<CheckCircle2 className="h-[1em] w-[1em]" aria-hidden="true" />}
                           onClick={() => activateSingle(profile.id)}
                           size="sm"
                           variant="secondary"
                         >
-                          <CheckCircle2 aria-hidden="true" />
                           设为生效
-                        </HarnessButton>
+                        </Button>
                       ) : null}
-                      <HarnessButton
-                        busyLabel="正在探测协议"
+                      <Button
+                        aria-label={isProbing ? "正在探测协议" : undefined}
                         disabled={Boolean(probingId && !isProbing) || !profile.baseUrl.trim()}
+                        leadingIcon={<Radar className="h-[1em] w-[1em]" aria-hidden="true" />}
                         loading={isProbing}
                         onClick={() => void probeChannelAndSave(profile)}
                         size="sm"
                         variant="secondary"
                       >
-                        <Radar aria-hidden="true" />
                         探测协议
-                      </HarnessButton>
-                      <HarnessButton
+                      </Button>
+                      <Button
+                        leadingIcon={<Edit3 className="h-[1em] w-[1em]" aria-hidden="true" />}
                         onClick={() => setEditingChannel({ profile: { ...profile }, isNew: false })}
                         size="sm"
                         variant="secondary"
                       >
-                        <Edit3 aria-hidden="true" />
                         编辑
-                      </HarnessButton>
-                      <HarnessIconButton
+                      </Button>
+                      <Button
                         aria-label={`删除渠道 ${profile.name}`}
+                        className="text-[16px]"
+                        data-tooltip="删除渠道"
+                        iconOnly
                         onClick={() => void deleteChannel(profile)}
                         size="sm"
-                        title="删除渠道"
                         variant="ghost"
                       >
                         <Trash2 aria-hidden="true" />
-                      </HarnessIconButton>
+                      </Button>
                     </div>
                   </div>
                 );
@@ -964,8 +999,9 @@ export function RelayScreen({
           title={`聚合路由组（${form.aggregateRelayProfiles.length}）`}
           detail="将多个上游渠道组合为单一路由入口，支持故障转移、会话粘性、请求轮询与权重分配；429 限流原样透传不静默冷却"
           actions={
-            <HarnessButton
+            <Button
               disabled={form.relayProfiles.length === 0}
+              leadingIcon={<Layers className="h-[1em] w-[1em]" aria-hidden="true" />}
               onClick={() =>
                 setEditingAggregate({
                   group: createEmptyAggregateProfile(form.aggregateRelayProfiles),
@@ -975,14 +1011,13 @@ export function RelayScreen({
               size="sm"
               variant="secondary"
             >
-              <Layers aria-hidden="true" />
               新建聚合路由
-            </HarnessButton>
+            </Button>
           }
         />
         <CardContent>
           {form.aggregateRelayProfiles.length === 0 ? (
-            <HarnessStateBlock
+            <StateBlock
               kind="empty"
               density="compact"
               title="暂无聚合路由组"
@@ -1008,14 +1043,14 @@ export function RelayScreen({
                       <div className="gateway-channel-title-row">
                         <strong>{group.name || group.id}</strong>
                         {isActive ? (
-                          <HarnessBadge size="sm" variant="primary" dot>当前生效</HarnessBadge>
+                          <Badge size="sm" variant="accent" dot>当前生效</Badge>
                         ) : null}
-                        <HarnessBadge size="sm" variant="info">
+                        <Badge size="sm" variant="info">
                           {aggregateStrategyLabel(group.strategy)}
-                        </HarnessBadge>
-                        <HarnessBadge size="sm" variant="neutral">
+                        </Badge>
+                        <Badge size="sm" variant="neutral">
                           可用 {usableCount} / {group.members.length}
-                        </HarnessBadge>
+                        </Badge>
                       </div>
                       <div className="gateway-member-chips">
                         {memberDetails.length === 0 ? (
@@ -1037,17 +1072,18 @@ export function RelayScreen({
                     </div>
                     <div className="gateway-channel-actions">
                       {!isActive ? (
-                        <HarnessButton
+                        <Button
                           disabled={usableCount === 0}
+                          leadingIcon={<CheckCircle2 className="h-[1em] w-[1em]" aria-hidden="true" />}
                           onClick={() => activateAggregate(group.id)}
                           size="sm"
                           variant="secondary"
                         >
-                          <CheckCircle2 aria-hidden="true" />
                           设为生效
-                        </HarnessButton>
+                        </Button>
                       ) : null}
-                      <HarnessButton
+                      <Button
+                        leadingIcon={<Edit3 className="h-[1em] w-[1em]" aria-hidden="true" />}
                         onClick={() =>
                           setEditingAggregate({
                             group: { ...group, members: group.members.map((m) => ({ ...m })) },
@@ -1057,18 +1093,19 @@ export function RelayScreen({
                         size="sm"
                         variant="secondary"
                       >
-                        <Edit3 aria-hidden="true" />
                         编辑
-                      </HarnessButton>
-                      <HarnessIconButton
+                      </Button>
+                      <Button
                         aria-label={`删除聚合路由 ${group.name}`}
+                        className="text-[16px]"
+                        data-tooltip="删除聚合路由"
+                        iconOnly
                         onClick={() => void deleteAggregate(group)}
                         size="sm"
-                        title="删除聚合路由"
                         variant="ghost"
                       >
                         <Trash2 aria-hidden="true" />
-                      </HarnessIconButton>
+                      </Button>
                     </div>
                   </div>
                 );
@@ -1141,7 +1178,7 @@ function GatewayChannelEditor({
     if (saving) return;
     if (
       isDirty &&
-      !(await confirmAction(
+      !(await requestConfirm(
         "放弃渠道编辑",
         "当前渠道表单有尚未保存的修改，返回列表会放弃这些修改，继续？",
         "放弃修改",
@@ -1237,17 +1274,22 @@ function GatewayChannelEditor({
         title={isNew ? "新建上游渠道" : `编辑渠道 · ${initial.name || initial.id}`}
         detail="只保存连接凭据与协议探测结果，不修改本地 Codex / Claude 配置文件"
         actions={
-          <HarnessButton disabled={saving} onClick={() => void handleCancel()} size="sm" variant="secondary">
-            <ArrowLeft aria-hidden="true" />
+          <Button
+            disabled={saving}
+            leadingIcon={<ArrowLeft className="h-[1em] w-[1em]" aria-hidden="true" />}
+            onClick={() => void handleCancel()}
+            size="sm"
+            variant="secondary"
+          >
             返回列表
-          </HarnessButton>
+          </Button>
         }
       />
       <CardContent>
         <div className="gateway-form-grid">
           <div className="gateway-field">
             <Label htmlFor="gw-channel-name">渠道名称 *</Label>
-            <HarnessInput
+            <Input
               id="gw-channel-name"
               placeholder="例如：主中转 / OpenRouter / 自建网关"
               value={draft.name}
@@ -1256,11 +1298,11 @@ function GatewayChannelEditor({
           </div>
           <div className="gateway-field">
             <Label htmlFor="gw-channel-weight">默认权重</Label>
-            <HarnessInput
+            <Input
               aria-describedby={weightError ? "gw-channel-weight-error" : undefined}
-              aria-invalid={weightError ? true : undefined}
               id="gw-channel-weight"
               inputMode="numeric"
+              invalid={Boolean(weightError)}
               placeholder=">= 1 的整数"
               type="text"
               value={weightInput}
@@ -1282,7 +1324,7 @@ function GatewayChannelEditor({
           </div>
           <div className="gateway-field full">
             <Label htmlFor="gw-channel-url">上游 Base URL *</Label>
-            <HarnessInput
+            <Input
               id="gw-channel-url"
               placeholder="https://api.example.com 或 https://api.example.com/v1"
               value={draft.baseUrl}
@@ -1308,27 +1350,29 @@ function GatewayChannelEditor({
           </div>
           <div className="gateway-field full">
             <Label htmlFor="gw-channel-key">API Key</Label>
-            <HarnessActionInput
+            <ActionInput
               id="gw-channel-key"
               placeholder="sk-..."
               type={showKey ? "text" : "password"}
               value={draft.apiKey}
               onChange={(event) => setDraft({ ...draft, apiKey: event.currentTarget.value })}
               actions={
-                <HarnessInputActionButton
-                  aria-label={showKey ? "隐藏 API Key" : "显示 API Key"}
+                <ActionInputButton
                   aria-pressed={showKey}
+                  className="[&>svg]:h-4 [&>svg]:w-4"
+                  data-tooltip={showKey ? "隐藏 API Key" : "显示 API Key"}
+                  label={showKey ? "隐藏 API Key" : "显示 API Key"}
                   onClick={() => setShowKey((v) => !v)}
-                  title={showKey ? "隐藏 API Key" : "显示 API Key"}
+                  title=""
                 >
                   {showKey ? <EyeOff aria-hidden="true" /> : <Eye aria-hidden="true" />}
-                </HarnessInputActionButton>
+                </ActionInputButton>
               }
             />
           </div>
           <div className="gateway-field">
             <Label htmlFor="gw-channel-ua">自定义 User-Agent（可选）</Label>
-            <HarnessInput
+            <Input
               id="gw-channel-ua"
               placeholder="留空则沿用客户端默认 User-Agent"
               value={draft.userAgent}
@@ -1338,7 +1382,7 @@ function GatewayChannelEditor({
           <div className="gateway-field gateway-field-toggle">
             <Label>渠道状态</Label>
             <label className="proxy-inline-toggle">
-              <HarnessSwitch
+              <Switch
                 aria-label="渠道启用状态"
                 checked={draft.enabled}
                 onCheckedChange={(checked) => setDraft({ ...draft, enabled: checked })}
@@ -1355,23 +1399,23 @@ function GatewayChannelEditor({
               <p>并发检测 Responses、Chat Completions、Anthropic 与 Gemini 端点可用性并自动修正 /v1 路径。</p>
             </div>
             <div className="gateway-probe-controls">
-              <HarnessInput
+              <Input
                 aria-label="可选探测测试模型"
                 placeholder="测试模型（留空自动挑选）"
                 value={testModel}
-                width={200}
+                widthPreset="200"
                 onChange={(event) => setTestModel(event.currentTarget.value)}
               />
-              <HarnessButton
-                busyLabel="正在探测协议"
+              <Button
+                aria-label={probing ? "正在探测协议" : undefined}
                 disabled={!draft.baseUrl.trim()}
+                leadingIcon={<Radar className="h-[1em] w-[1em]" aria-hidden="true" />}
                 loading={probing}
                 onClick={() => void handleProbe()}
                 variant="secondary"
               >
-                <Radar aria-hidden="true" />
                 探测协议
-              </HarnessButton>
+              </Button>
             </div>
           </div>
           {draft.detectedProtocols.length > 0 ? (
@@ -1403,13 +1447,18 @@ function GatewayChannelEditor({
         ) : null}
 
         <div className="gateway-form-footer">
-          <HarnessButton disabled={saving} onClick={() => void handleCancel()} variant="secondary">
+          <Button disabled={saving} onClick={() => void handleCancel()} variant="secondary">
             取消
-          </HarnessButton>
-          <HarnessButton busyLabel="正在保存渠道" loading={saving} onClick={() => void handleSave()} variant="primary">
-            <Save aria-hidden="true" />
+          </Button>
+          <Button
+            aria-label={saving ? "正在保存渠道" : undefined}
+            leadingIcon={<Save className="h-[1em] w-[1em]" aria-hidden="true" />}
+            loading={saving}
+            onClick={() => void handleSave()}
+            variant="primary"
+          >
             保存渠道
-          </HarnessButton>
+          </Button>
         </div>
       </CardContent>
     </Panel>
@@ -1463,7 +1512,7 @@ function AggregateGroupEditor({
     if (saving) return;
     if (
       isDirty &&
-      !(await confirmAction(
+      !(await requestConfirm(
         "放弃聚合路由编辑",
         "当前聚合路由组有尚未保存的修改，返回列表会放弃这些修改，继续？",
         "放弃修改",
@@ -1613,17 +1662,22 @@ function AggregateGroupEditor({
         title={isNew ? "新建聚合路由组" : `编辑聚合路由 · ${initial.name || initial.id}`}
         detail="组合多个上游渠道，按选定策略进行分发与故障转移"
         actions={
-          <HarnessButton disabled={saving} onClick={() => void handleCancel()} size="sm" variant="secondary">
-            <ArrowLeft aria-hidden="true" />
+          <Button
+            disabled={saving}
+            leadingIcon={<ArrowLeft className="h-[1em] w-[1em]" aria-hidden="true" />}
+            onClick={() => void handleCancel()}
+            size="sm"
+            variant="secondary"
+          >
             返回列表
-          </HarnessButton>
+          </Button>
         }
       />
       <CardContent>
         <div className="gateway-form-grid">
           <div className="gateway-field">
             <Label htmlFor="gw-agg-name">路由组名称 *</Label>
-            <HarnessInput
+            <Input
               id="gw-agg-name"
               placeholder="例如：主力容灾池 / 均衡分发组"
               value={draft.name}
@@ -1632,12 +1686,14 @@ function AggregateGroupEditor({
           </div>
           <div className="gateway-field">
             <span className="text-sm font-medium leading-none">调度策略</span>
-            <HarnessSelect<AggregateRelayStrategy>
+            <Select<AggregateRelayStrategy>
               id="gw-agg-strategy"
               ariaLabel="选择聚合调度策略"
+              menuWidth="trigger"
               options={strategyOptions}
               value={draft.strategy}
-              onChange={(strategy) => {
+              width="full"
+              onValueChange={(strategy) => {
                 setDraft((prev) => ({ ...prev, strategy }));
                 if (strategy !== "weightedRoundRobin") {
                   // 切离权重轮询时将非法权重文本复位为当前合法成员权重并清错，避免隐藏字段阻塞保存。
@@ -1681,7 +1737,7 @@ function AggregateGroupEditor({
               return (
                 <div className="gateway-member-row" key={ch.id}>
                   <label className="gateway-member-check">
-                    <HarnessCheckbox
+                    <Checkbox
                       aria-label={`选择成员渠道 ${ch.name || ch.id}`}
                       checked={Boolean(member)}
                       onCheckedChange={(checked) => toggleMember(ch.id, checked)}
@@ -1697,15 +1753,16 @@ function AggregateGroupEditor({
                         <div className="gateway-weight-cell">
                           <label className="gateway-weight-inline">
                             <span>权重</span>
-                            <HarnessInput
-                              aria-invalid={memberWeightError ? true : undefined}
+                            <Input
                               aria-label={`${ch.name || ch.id} 权重`}
                               compact
                               inputMode="numeric"
+                              invalid={Boolean(memberWeightError)}
                               size="sm"
+                              style={{ width: "calc(68 * var(--ui-narrow-unit, 1px))" }}
                               type="text"
                               value={memberWeightText}
-                              width={68}
+                              widthPreset="full"
                               onBlur={() => commitMemberWeight(ch.id)}
                               onChange={(event) => {
                                 const nextText = event.currentTarget.value;
@@ -1727,22 +1784,22 @@ function AggregateGroupEditor({
                           ) : null}
                         </div>
                       ) : null}
-                      <HarnessButton
+                      <Button
                         disabled={memberIdx <= 0}
                         onClick={() => moveMember(memberIdx, -1)}
                         size="sm"
                         variant="secondary"
                       >
                         上移
-                      </HarnessButton>
-                      <HarnessButton
+                      </Button>
+                      <Button
                         disabled={memberIdx >= draft.members.length - 1}
                         onClick={() => moveMember(memberIdx, 1)}
                         size="sm"
                         variant="secondary"
                       >
                         下移
-                      </HarnessButton>
+                      </Button>
                     </div>
                   ) : null}
                 </div>
@@ -1758,13 +1815,18 @@ function AggregateGroupEditor({
         ) : null}
 
         <div className="gateway-form-footer">
-          <HarnessButton disabled={saving} onClick={() => void handleCancel()} variant="secondary">
+          <Button disabled={saving} onClick={() => void handleCancel()} variant="secondary">
             取消
-          </HarnessButton>
-          <HarnessButton busyLabel="正在保存聚合路由" loading={saving} onClick={() => void handleSave()} variant="primary">
-            <Save aria-hidden="true" />
+          </Button>
+          <Button
+            aria-label={saving ? "正在保存聚合路由" : undefined}
+            leadingIcon={<Save className="h-[1em] w-[1em]" aria-hidden="true" />}
+            loading={saving}
+            onClick={() => void handleSave()}
+            variant="primary"
+          >
             保存聚合路由
-          </HarnessButton>
+          </Button>
         </div>
       </CardContent>
     </Panel>
@@ -1879,7 +1941,7 @@ export function LocalProxyScreen({
     if (modelFilter && !modelOptions.includes(modelFilter)) setModelFilter("");
   }, [modelFilter, modelOptions]);
 
-  const modelSelectOptions = useMemo<HarnessSelectOption[]>(
+  const modelSelectOptions = useMemo<SelectOption[]>(
     () => [
       { value: "", label: "全部模型" },
       ...modelOptions.map((model) => ({ value: model, label: model })),
@@ -1899,27 +1961,27 @@ export function LocalProxyScreen({
                 className="proxy-inline-toggle"
                 data-tooltip="开启后，Elves 启动时会同步拉起独立本地代理进程。"
               >
-                <HarnessSwitch
+                <Switch
                   aria-label="随 Elves 启动"
-                  busy={Boolean(pendingProxyToggles?.localProxyStartupEnabled)}
                   checked={form.localProxyStartupEnabled}
                   disabled={savingProxyConfig}
+                  loading={Boolean(pendingProxyToggles?.localProxyStartupEnabled)}
                   onCheckedChange={(checked) =>
                     toggleProxyOption({ localProxyStartupEnabled: checked })
                   }
                 />
                 <span>随 Elves 启动</span>
               </label>
-              {/* 用户要求将“启用本地代理”开关从渠道管理页调整到本页“局域网代理”左侧，统一采用 HarnessSwitch。 */}
+              {/* 用户要求将“启用本地代理”开关从渠道管理页调整到本页“局域网代理”左侧，统一采用 @elves/ui Switch。 */}
               <label
                 className="proxy-inline-toggle"
                 data-tooltip="开启后，127.0.0.1:45221 按当前生效的上游渠道或聚合路由转发请求。"
               >
-                <HarnessSwitch
+                <Switch
                   aria-label="启用本地代理"
-                  busy={Boolean(pendingProxyToggles?.relayProfilesEnabled)}
                   checked={form.relayProfilesEnabled}
                   disabled={savingProxyConfig}
+                  loading={Boolean(pendingProxyToggles?.relayProfilesEnabled)}
                   onCheckedChange={(checked) =>
                     toggleProxyOption({ relayProfilesEnabled: checked })
                   }
@@ -1930,18 +1992,19 @@ export function LocalProxyScreen({
                 className="proxy-inline-toggle"
                 data-tooltip="开启后允许同局域网设备访问模型代理端点（Responses / Chat / Anthropic / Models）。"
               >
-                <HarnessSwitch
+                <Switch
                   aria-label="局域网代理"
-                  busy={Boolean(pendingProxyToggles?.lanProxyEnabled)}
                   checked={form.lanProxyEnabled}
                   disabled={savingProxyConfig}
+                  loading={Boolean(pendingProxyToggles?.lanProxyEnabled)}
                   onCheckedChange={(checked) =>
                     toggleProxyOption({ lanProxyEnabled: checked })
                   }
                 />
                 <span>局域网代理</span>
               </label>
-              <HarnessButton
+              <Button
+                leadingIcon={<RefreshCw className="h-[1em] w-[1em]" aria-hidden="true" />}
                 onClick={() => {
                   void Promise.all([
                     actions.refreshLocalProxyStatus(),
@@ -1951,9 +2014,8 @@ export function LocalProxyScreen({
                 size="sm"
                 variant="primary"
               >
-                <RefreshCw aria-hidden="true" />
                 刷新
-              </HarnessButton>
+              </Button>
             </>
           }
         />
@@ -2047,18 +2109,19 @@ export function LocalProxyScreen({
           detail={logs?.path ?? "记录命中渠道、协议流向、上游传输方式与完整请求/返回正文"}
           actions={
             <div className="proxy-log-filters" aria-label="请求日志筛选">
-              <HarnessSelect
+              <Select
                 id="proxy-log-model-filter"
                 ariaLabel="按模型筛选"
                 className="proxy-log-filter-select"
-                modelMenu
+                menuWidth={320}
                 options={modelSelectOptions}
                 searchLabel="搜索日志模型"
                 searchMode="auto"
                 searchPlaceholder="搜索模型名称…"
                 size="sm"
                 value={modelFilter}
-                onChange={(next) => setModelFilter(next)}
+                width="full"
+                onValueChange={(next) => setModelFilter(next)}
               />
               <div aria-label="请求高推理比例" className="proxy-iq-ratio">
                 <button
@@ -2075,7 +2138,7 @@ export function LocalProxyScreen({
         />
         <CardContent>
           {logsError ? (
-            <HarnessStateBlock
+            <StateBlock
               className="mb-3"
               density="compact"
               kind="error"
@@ -2118,22 +2181,22 @@ export function LocalProxyScreen({
                           {formatUpstreamTransportLabel(entry)}
                         </span>
                         {entry.layeredCompactionTriggered ? (
-                          <HarnessBadge size="sm" variant="info">
+                          <Badge size="sm" variant="info">
                             分层压缩
-                          </HarnessBadge>
+                          </Badge>
                         ) : entry.compactionRequested ? (
-                          <HarnessBadge size="sm" variant="neutral">
+                          <Badge size="sm" variant="neutral">
                             上下文压缩
-                          </HarnessBadge>
+                          </Badge>
                         ) : null}
                         {entry.independentCompactionModel ? (
-                          <HarnessBadge
+                          <Badge
+                            data-tooltip={`本次压缩由独立模型 ${entry.independentCompactionModel} 执行`}
                             size="sm"
-                            variant="primary"
-                            title={`本次压缩由独立模型 ${entry.independentCompactionModel} 执行`}
+                            variant="accent"
                           >
                             压缩模型 · {entry.independentCompactionModel}
-                          </HarnessBadge>
+                          </Badge>
                         ) : null}
                         {typeof entry.fallbackCount === "number" && entry.fallbackCount > 0 ? (
                           <span className="gateway-fallback-tag">
@@ -2182,8 +2245,8 @@ export function LocalProxyScreen({
                         {formatOptionalRequestDurationMs(entry.durationMs)}
                       </span>
                     </span>
-                    <HarnessButton
-                      busyLabel="正在读取日志详情"
+                    <Button
+                      aria-label={loadingDetailId === entry.id ? "正在读取日志详情" : undefined}
                       loading={loadingDetailId === entry.id}
                       size="sm"
                       variant={selectedId === entry.id ? "primary" : "secondary"}
@@ -2194,12 +2257,12 @@ export function LocalProxyScreen({
                       }}
                     >
                       查看
-                    </HarnessButton>
+                    </Button>
                   </div>
                 ))}
               </>
             ) : (
-              <HarnessStateBlock
+              <StateBlock
                 density="default"
                 kind={entries.length ? "no-results" : logsError ? "error" : "empty"}
                 title={
@@ -2218,7 +2281,7 @@ export function LocalProxyScreen({
                 }
                 actions={
                   entries.length ? (
-                    <HarnessButton
+                    <Button
                       size="sm"
                       variant="secondary"
                       onClick={() => {
@@ -2228,15 +2291,15 @@ export function LocalProxyScreen({
                       }}
                     >
                       清除筛选条件
-                    </HarnessButton>
+                    </Button>
                   ) : logsError ? (
-                    <HarnessButton
+                    <Button
                       size="sm"
                       variant="primary"
                       onClick={() => void actions.refreshLocalProxyLogs()}
                     >
                       重试读取
-                    </HarnessButton>
+                    </Button>
                   ) : undefined
                 }
               />
@@ -2244,36 +2307,42 @@ export function LocalProxyScreen({
           </div>
           <div className="proxy-log-footer">
             <div className="proxy-log-pagination" aria-label="请求日志分页">
-              <HarnessButton disabled={page <= 1} onClick={() => setPage(1)} size="sm" variant="secondary">
+              <Button disabled={page <= 1} onClick={() => setPage(1)} size="sm" variant="secondary">
                 首页
-              </HarnessButton>
-              <HarnessButton
+              </Button>
+              <Button
                 disabled={page <= 1}
                 onClick={() => setPage((c) => Math.max(1, c - 1))}
                 size="sm"
                 variant="secondary"
               >
                 上一页
-              </HarnessButton>
+              </Button>
               <span>{`第 ${page} / ${totalPages} 页`}</span>
-              <HarnessButton
+              <Button
                 disabled={page >= totalPages}
                 onClick={() => setPage((c) => Math.min(totalPages, c + 1))}
                 size="sm"
                 variant="secondary"
               >
                 下一页
-              </HarnessButton>
+              </Button>
             </div>
             <Toolbar>
-              <HarnessButton onClick={() => void actions.refreshLocalProxyLogs()} variant="primary">
-                <RefreshCw aria-hidden="true" />
+              <Button
+                leadingIcon={<RefreshCw className="h-[1em] w-[1em]" aria-hidden="true" />}
+                onClick={() => void actions.refreshLocalProxyLogs()}
+                variant="primary"
+              >
                 刷新日志
-              </HarnessButton>
-              <HarnessButton variant="secondary" onClick={() => void actions.clearLocalProxyLogs()}>
-                <Trash2 aria-hidden="true" />
+              </Button>
+              <Button
+                leadingIcon={<Trash2 className="h-[1em] w-[1em]" aria-hidden="true" />}
+                variant="secondary"
+                onClick={() => void actions.clearLocalProxyLogs()}
+              >
                 清空日志
-              </HarnessButton>
+              </Button>
             </Toolbar>
           </div>
         </CardContent>
@@ -2356,29 +2425,65 @@ export function LocalProxyLogDetailDialog({
   ];
 
   return (
-    <HarnessModalDialog
-      titleId="proxy-log-detail-title"
-      closeLabel="关闭请求详情"
-      closeOnBackdrop
-      returnFocus={returnFocus}
-      className="proxy-log-detail-modal"
-      headClassName="proxy-log-detail-head"
-      bodyClassName="proxy-log-detail-body"
-      onClose={onClose}
-      headerContent={
-        <div className="proxy-detail-title-block">
-          <div className="proxy-detail-title-row">
-            <h2 id="proxy-log-detail-title">请求详情</h2>
-            <span className={localProxyStatusCodeClass(entry)}>
-              {formatLocalProxyStatusCode(entry)}
-            </span>
-            <span className="proxy-detail-endpoint" data-tooltip={entry.endpoint || entry.path}>
-              {entry.endpoint || entry.path}
-            </span>
-          </div>
-        </div>
-      }
+    <DialogRoot
+      open
+      disablePointerDismissal={false}
+      onOpenChange={(nextOpen, eventDetails) => {
+        if (nextOpen) return;
+        if (shouldDeferEscapeToTooltip(eventDetails)) {
+          eventDetails.cancel();
+          return;
+        }
+        onClose();
+      }}
     >
+      <DialogPortal>
+        <DialogBackdrop />
+        <DialogViewport>
+          <DialogPopup
+            ref={focusDialogOnMount}
+            aria-labelledby="proxy-log-detail-title"
+            finalFocus={() => {
+              const target =
+                returnFocus && typeof returnFocus === "object" && "current" in returnFocus
+                  ? returnFocus.current
+                  : returnFocus;
+              return target && target.isConnected ? target : true;
+            }}
+            className="flex w-[min(560px,calc(100vw-32px))] max-h-[min(84dvh,720px)] flex-col overflow-hidden proxy-log-detail-modal"
+          >
+            <header className="flex shrink-0 items-center justify-between gap-3 border-b border-line px-[18px] py-3.5 proxy-log-detail-head">
+              <div className="min-w-0 flex-1">
+                <div className="proxy-detail-title-block">
+                  <div className="proxy-detail-title-row">
+                    <DialogTitle id="proxy-log-detail-title" className="m-0 text-[15px] font-semibold leading-[1.35] text-fg">
+                      请求详情
+                    </DialogTitle>
+                    <span className={localProxyStatusCodeClass(entry)}>
+                      {formatLocalProxyStatusCode(entry)}
+                    </span>
+                    <span className="proxy-detail-endpoint" data-tooltip={entry.endpoint || entry.path}>
+                      {entry.endpoint || entry.path}
+                    </span>
+                  </div>
+                </div>
+              </div>
+              <DialogClose
+                render={
+                  <Button
+                    aria-label="关闭请求详情"
+                    className="text-[16px]"
+                    data-tooltip="关闭请求详情"
+                    iconOnly
+                    size="sm"
+                    variant="ghost"
+                  />
+                }
+              >
+                <X aria-hidden="true" />
+              </DialogClose>
+            </header>
+            <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto overscroll-contain px-[18px] py-4 proxy-log-detail-body">
       <div className="proxy-detail-summary">
           <div className="proxy-detail-head">
             <div>
@@ -2477,15 +2582,15 @@ export function LocalProxyLogDetailDialog({
               <div className="proxy-detail-pane-head">
                 <span>完整请求</span>
                 <div className="proxy-detail-pane-actions">
-                  <HarnessButton
+                  <Button
                     aria-label="复制请求"
+                    leadingIcon={<Copy className="h-[1em] w-[1em]" aria-hidden="true" />}
                     size="sm"
                     variant="secondary"
                     onClick={() => void onCopyRequest(formattedRequestViewBody)}
                   >
-                    <Copy aria-hidden="true" />
                     复制
-                  </HarnessButton>
+                  </Button>
                 </div>
               </div>
               <JsonViewer text={formattedRequestViewBody} label="请求 JSON 查看器" onCopy={onCopyRequest} />
@@ -2495,7 +2600,7 @@ export function LocalProxyLogDetailDialog({
                 <span>完整返回</span>
                 <div className="proxy-detail-pane-actions">
                   {hasLayeredCompactionView ? (
-                    <HarnessSegmented
+                    <Segmented
                       ariaLabel="分层压缩前后对比"
                       options={[
                         { value: "full", label: "最终返回" },
@@ -2503,11 +2608,11 @@ export function LocalProxyLogDetailDialog({
                       ]}
                       size="sm"
                       value={responseView}
-                      onChange={setResponseView}
+                      onValueChange={setResponseView}
                     />
                   ) : null}
                   {responseBodyView.summary ? (
-                    <HarnessSegmented
+                    <Segmented
                       ariaLabel="返回展示方式"
                       options={[
                         { value: "summary", label: "汇总" },
@@ -2515,29 +2620,33 @@ export function LocalProxyLogDetailDialog({
                       ]}
                       size="sm"
                       value={responseFormat}
-                      onChange={setResponseFormat}
+                      onValueChange={setResponseFormat}
                     />
                   ) : null}
-                  <HarnessButton
+                  <Button
                     aria-label="复制返回"
+                    leadingIcon={<Copy className="h-[1em] w-[1em]" aria-hidden="true" />}
                     size="sm"
                     variant="secondary"
                     onClick={() => void onCopyResponse(displayedResponseBody)}
                   >
-                    <Copy aria-hidden="true" />
                     复制
-                  </HarnessButton>
+                  </Button>
                 </div>
               </div>
               <JsonViewer text={displayedResponseBody} label="返回 JSON 查看器" onCopy={onCopyResponse} />
             </div>
           </div>
         </div>
-    </HarnessModalDialog>
+            </div>
+          </DialogPopup>
+        </DialogViewport>
+      </DialogPortal>
+    </DialogRoot>
   );
 }
 
-// ---------- 上下文压缩（恢复旧代理管理器自定义上下文压缩，全面采用 Harness 公共组件） ----------
+// ---------- 上下文压缩（恢复旧代理管理器自定义上下文压缩，全面采用 @elves/ui 公共组件） ----------
 
 const COMPACTION_MODEL_FAMILIES: ReadonlyArray<{
   value: LayeredCompactionModelFamily;
@@ -2855,7 +2964,7 @@ export function CompactionScreen({
   const resetPromptToDefault = async () => {
     if (savingPrompt || (!usingCustomPrompt && !promptDraft)) return;
     if (
-      !(await confirmAction(
+      !(await requestConfirm(
         "恢复默认压缩提示词",
         "清空当前自定义提示词并恢复使用 Elves 内置默认上下文压缩提示词？",
         "恢复默认",
@@ -2890,7 +2999,7 @@ export function CompactionScreen({
       promptDirty &&
       promptTrimmed &&
       promptDraft !== defaultPrompt &&
-      !(await confirmAction(
+      !(await requestConfirm(
         "覆盖当前未保存草稿",
         "编辑器中已有尚未保存的自定义提示词，载入内置默认提示词会覆盖当前草稿，继续？",
         "继续载入",
@@ -2903,7 +3012,7 @@ export function CompactionScreen({
     setShowDefaultPrompt(false);
   };
 
-  const selectOptions = useMemo<HarnessSelectOption[]>(
+  const selectOptions = useMemo<SelectOption[]>(
     () => [
       { value: "", label: "使用会话原模型（不覆盖）" },
       ...channelModels.map((model) => ({ value: model, label: model })),
@@ -2923,18 +3032,18 @@ export function CompactionScreen({
           detail="通过本地协议代理接管摘要生成与格式校验，支持保留最近一轮原始记录，避免长对话压缩后丢失近期工具配对与指代"
           actions={
             <>
-              <HarnessBadge
+              <Badge
                 dot={compactionEnabled}
                 size="sm"
                 variant={compactionEnabled ? "success" : "neutral"}
               >
                 {compactionEnabled ? "已启用" : "未启用"}
-              </HarnessBadge>
+              </Badge>
               <label
                 className="proxy-inline-toggle"
                 data-tooltip="开启后，本地代理拦截传统 Codex 压缩及跨协议压缩请求，应用自定义提示词、摘要校验与可选分层保留。"
               >
-                <HarnessSwitch
+                <Switch
                   aria-label="启用本地上下文压缩"
                   checked={compactionEnabled}
                   onCheckedChange={(checked) =>
@@ -2956,7 +3065,7 @@ export function CompactionScreen({
                 </small>
               </div>
               <div className="compaction-option-control">
-                <HarnessSwitch
+                <Switch
                   aria-label="保留最近一轮原始记录"
                   checked={form.layeredCompactionRetainRecentRoundEnabled}
                   disabled={!compactionEnabled}
@@ -2977,11 +3086,11 @@ export function CompactionScreen({
                   </small>
                 </div>
                 <div className="compaction-option-control compaction-option-control--stack">
-                  <HarnessUnitInput
+                  <UnitInput
                     aria-describedby={retainTokensError ? "compaction-retain-tokens-error" : undefined}
-                    aria-invalid={retainTokensError ? true : undefined}
                     aria-label="保留最近一轮目标 token 数"
                     inputMode="numeric"
+                    invalid={Boolean(retainTokensError)}
                     type="text"
                     unit="token"
                     value={retainTokensInput}
@@ -3032,7 +3141,7 @@ export function CompactionScreen({
               className="proxy-inline-toggle"
               data-tooltip="开启后，可为不同模型家族指定更轻量或高性价比的独立模型执行上下文压缩摘要。"
             >
-              <HarnessSwitch
+              <Switch
                 aria-label="使用独立压缩模型"
                 checked={form.layeredCompactionModelOverrideEnabled}
                 disabled={!compactionEnabled}
@@ -3046,14 +3155,14 @@ export function CompactionScreen({
         />
         <CardContent>
           {!compactionEnabled ? (
-            <HarnessStateBlock
+            <StateBlock
               density="compact"
               kind="empty"
               title="尚未启用本地上下文压缩"
               description="先开启上方「启用本地上下文压缩」总开关，再配置独立压缩模型与生效方式。"
             />
           ) : !form.layeredCompactionModelOverrideEnabled ? (
-            <HarnessStateBlock
+            <StateBlock
               density="compact"
               kind="empty"
               title="当前使用会话原模型执行压缩"
@@ -3071,14 +3180,14 @@ export function CompactionScreen({
                   </small>
                 </div>
                 <div className="compaction-option-control">
-                  <HarnessSegmented
+                  <Segmented
                     ariaLabel="独立压缩模型生效方式"
                     options={[
                       { value: "cacheMiss", label: "缓存失效时使用" },
                       { value: "default", label: "默认使用" },
                     ]}
                     value={form.layeredCompactionModelUsage}
-                    onChange={(usage) => persistPatch({ layeredCompactionModelUsage: usage })}
+                    onValueChange={(usage) => persistPatch({ layeredCompactionModelUsage: usage })}
                   />
                 </div>
               </div>
@@ -3087,7 +3196,7 @@ export function CompactionScreen({
                 <div className="compaction-route-bar-meta">
                   <span>当前生效路由：</span>
                   <strong>{activeRouteName || "尚未配置可用上游渠道"}</strong>
-                  <HarnessBadge
+                  <Badge
                     size="sm"
                     variant={
                       loadingRelayModels
@@ -3106,18 +3215,18 @@ export function CompactionScreen({
                         : channelModels.length
                           ? `已读取 ${channelModels.length} 个模型`
                           : "未拉取到模型列表，可直接手填"}
-                  </HarnessBadge>
+                  </Badge>
                 </div>
-                <HarnessButton
-                  busyLabel="正在刷新渠道模型"
+                <Button
+                  aria-label={loadingRelayModels ? "正在刷新渠道模型" : undefined}
+                  leadingIcon={<RefreshCw className="h-[1em] w-[1em]" aria-hidden="true" />}
                   loading={loadingRelayModels}
                   size="sm"
                   variant="secondary"
                   onClick={() => void actions.refreshActiveRelayModels(true)}
                 >
-                  <RefreshCw aria-hidden="true" />
                   刷新渠道模型
-                </HarnessButton>
+                </Button>
               </div>
               {relayModelsError && !loadingRelayModels ? (
                 <p className="compaction-route-error" role="alert">
@@ -3152,26 +3261,27 @@ export function CompactionScreen({
                       <div className="compaction-family-label">
                         <span>{label}</span>
                         {currentValue ? (
-                          <HarnessBadge size="sm" variant="primary">
+                          <Badge size="sm" variant="accent">
                             已覆盖
-                          </HarnessBadge>
+                          </Badge>
                         ) : (
-                          <HarnessBadge size="sm" variant="neutral">
+                          <Badge size="sm" variant="neutral">
                             跟随原模型
-                          </HarnessBadge>
+                          </Badge>
                         )}
                       </div>
                       <span className="gateway-field-hint">{hint}</span>
                       {channelModels.length > 0 ? (
-                        <HarnessSelect
+                        <Select
                           ariaLabel={`${label}独立压缩模型`}
-                          modelMenu
+                          menuWidth={320}
                           options={selectOptions}
                           searchLabel={`搜索 ${label} 独立压缩模型`}
                           searchMode="auto"
                           searchPlaceholder="搜索模型名称…"
                           value={selectValue}
-                          onChange={(next) => {
+                          width="full"
+                          onValueChange={(next) => {
                             if (next === COMPACTION_CUSTOM_MODEL_OPTION) {
                               setCustomMode((prev) => ({ ...prev, [family]: true }));
                               return;
@@ -3183,7 +3293,7 @@ export function CompactionScreen({
                         />
                       ) : null}
                       {showCustomInput ? (
-                        <HarnessInput
+                        <Input
                           aria-label={`手动输入${label}独立压缩模型`}
                           placeholder="留空表示使用会话原模型，例如 gpt-5.4-mini"
                           value={draftValue}
@@ -3221,45 +3331,45 @@ export function CompactionScreen({
           detail="留空时自动使用 Elves 内置默认交接提示词；本地代理会自动附加固定交接前缀与 <summary></summary> 输出格式约束"
           actions={
             <>
-              <HarnessBadge size="sm" variant={usingCustomPrompt ? "primary" : "neutral"}>
+              <Badge size="sm" variant={usingCustomPrompt ? "accent" : "neutral"}>
                 {usingCustomPrompt ? "已自定义" : "使用内置默认"}
-              </HarnessBadge>
+              </Badge>
               {defaultPrompt ? (
-                <HarnessButton
+                <Button
+                  leadingIcon={<FileText className="h-[1em] w-[1em]" aria-hidden="true" />}
                   size="sm"
                   variant="secondary"
                   onClick={() => setShowDefaultPrompt(true)}
                 >
-                  <FileText aria-hidden="true" />
                   查看默认提示词
-                </HarnessButton>
+                </Button>
               ) : null}
-              <HarnessButton
+              <Button
                 disabled={savingPrompt || (!usingCustomPrompt && !promptDraft)}
+                leadingIcon={<RotateCcw className="h-[1em] w-[1em]" aria-hidden="true" />}
                 size="sm"
                 variant="secondary"
                 onClick={() => void resetPromptToDefault()}
               >
-                <RotateCcw aria-hidden="true" />
                 恢复默认
-              </HarnessButton>
-              <HarnessButton
-                busyLabel="正在保存提示词"
+              </Button>
+              <Button
+                aria-label={savingPrompt ? "正在保存提示词" : undefined}
                 disabled={!promptDirty}
+                leadingIcon={<Save className="h-[1em] w-[1em]" aria-hidden="true" />}
                 loading={savingPrompt}
                 size="sm"
                 variant="primary"
                 onClick={() => void savePromptOverride()}
               >
-                <Save aria-hidden="true" />
                 保存提示词
-              </HarnessButton>
+              </Button>
             </>
           }
         />
         <CardContent>
           <div className="compaction-prompt-stack">
-            <HarnessTextarea
+            <Textarea
               aria-label="自定义上下文压缩提示词"
               className="compaction-prompt-textarea"
               mono
@@ -3286,35 +3396,42 @@ export function CompactionScreen({
       </Panel>
 
       {showDefaultPrompt ? (
-        <HarnessModalDialog
+        <ContainerDialog
+          open
           className="compaction-default-prompt-modal"
           closeLabel="关闭默认提示词弹窗"
-          closeOnBackdrop
+          closeOnBackdropClick
           title="Elves 内置默认上下文压缩提示词"
-          titleId="compaction-default-prompt-title"
           footer={
             <>
-              <HarnessButton
+              <Button
                 disabled={savingPrompt}
                 size="sm"
                 variant="secondary"
                 onClick={() => void loadDefaultPromptToEditor()}
               >
                 载入到编辑器作为起点
-              </HarnessButton>
-              <HarnessButton
+              </Button>
+              <Button
                 size="sm"
                 variant="primary"
                 onClick={() => setShowDefaultPrompt(false)}
               >
                 关闭
-              </HarnessButton>
+              </Button>
             </>
           }
-          onClose={() => setShowDefaultPrompt(false)}
+          onOpenChange={(nextOpen, eventDetails) => {
+            if (nextOpen) return;
+            if (shouldDeferEscapeToTooltip(eventDetails)) {
+              eventDetails.cancel();
+              return;
+            }
+            setShowDefaultPrompt(false);
+          }}
         >
           <pre className="compaction-default-prompt-pre">{defaultPrompt}</pre>
-        </HarnessModalDialog>
+        </ContainerDialog>
       ) : null}
     </>
   );

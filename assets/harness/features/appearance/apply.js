@@ -1,35 +1,32 @@
 // 外观应用：把主题、字体与背景应用到页面，自动主题的光感切换与设置挂载，以及外观启动；外观状态、默认值与背景存储在 theme.js。
 
 import { isAndroidContainer, subscribeAndroidAmbientLight, syncAndroidSystemBars } from "../../platform.js";
-import { $, element } from "../../ui/dom.js";
-import { syncProductLogos } from "../../ui/icons.js";
-import { notice } from "../../ui/notice.js";
 import {
   ambientLightStatus,
   appearance,
   appearanceButtonColor,
+  appearanceRuntime,
   appearanceThemeColors,
   automaticAppearanceTheme,
   automaticThemeAtNight,
-  automaticThemeCandidate,
-  automaticThemeLightDrop,
   automaticThemeLightLuxMax,
   automaticThemeLightLuxMin,
-  automaticThemeLuxShift,
-  automaticThemeShiftProbe,
   automaticThemeStableMs,
   beginThemeDiagnosticTransition,
-  builtinThemesLoaded,
   clearThemeDiagnosticTimers,
   consumeRepairedThemeFallback,
   currentAutomaticThemeLightLux,
   currentFileReadingFontSize,
+  defaultAppearance,
   defaultCodeFont,
   defaultUiFont,
+  deleteRemoteBackground,
   finishThemeDiagnosticTransition,
   fontStack,
   hasKnownCustomRemoteBackground,
   hasSavedAppearancePalette,
+  isBuiltinThemesLoaded,
+  listAppearanceThemes,
   loadBuiltinThemes,
   localAppearance,
   observeAutomaticThemeShift,
@@ -37,13 +34,16 @@ import {
   persistLegacyPaletteOverrideMigration,
   readRemoteBackground,
   reconcileAppearanceWithThemes,
+  recordAppearanceColorOverride,
   recordThemeDiagnostic,
   rememberCustomRemoteBackgroundPresence,
   remoteBackground,
   remoteBackgroundDataPattern,
-  remoteBackgroundOperation,
   resetAutomaticThemeCompensation,
+  resolveThemePalette,
+  selectAppearanceThemePreset,
   setAmbientLightStatus,
+  setAppearance,
   setAutomaticThemeCandidate,
   setAutomaticThemeLightDrop,
   setAutomaticThemeLuxShift,
@@ -51,16 +51,36 @@ import {
   setRemoteBackground,
   setRemoteBackgroundError,
   setRemoteBackgroundOperation,
-  syncAppearanceThemeControls,
+  writeRemoteBackground,
 } from "./theme.js";
 import { hydrateCachedBuiltinThemes } from "./theme-files.js";
-import { refitComposerMenus } from "../composer/composer-menus.js";
-import { invalidateEditorHeightCache, resizeComposerInput, resizeEditorInput } from "../composer/prompt-editor.js";
-import { scheduleMermaidBlocks } from "../messages/media-state.js";
-import { editingMessage } from "../messages/message-edit.js";
-import { notifySidePanesThemeOrLayoutChanged } from "../../core/pane-registry.js";
 
 let appearanceTransition = null;
+
+function queryNode(selector) {
+  return typeof document !== "undefined" && typeof document.querySelector === "function" ? document.querySelector(selector) : null;
+}
+
+function createEl(tag, className = "", text = null) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text != null) node.textContent = text;
+  return node;
+}
+
+function syncProductLogos(theme) {
+  if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return;
+  const href = theme === "light" ? "/icons/elves-logo-light.svg" : "/icons/elves-logo.svg";
+  for (const node of document.querySelectorAll("img.brand-mark[data-brand-theme-sync='true']")) {
+    if (node.getAttribute("src") !== href) node.setAttribute("src", href);
+  }
+}
+
+function emitAppearanceNotice(message, error = false) {
+  if (typeof globalThis.dispatchEvent === "function" && typeof CustomEvent === "function") {
+    globalThis.dispatchEvent(new CustomEvent("elves-notice", { detail: { message, error: Boolean(error) } }));
+  }
+}
 
 function isLightHexColor(hex) {
   if (typeof hex !== "string" || !/^#[0-9a-f]{6}$/i.test(hex.trim())) return true;
@@ -91,7 +111,7 @@ function readSafeAreaPx(name, fallback) {
 
 // 按当前主题底色、背景图片、铺法（cover/contain）与透明度在离屏小画布合成顶部状态栏与底部导航栏采样带，
 // 分别计算真实可见亮度以决定 Android 系统栏图标明暗；无图片或图片未就绪时回退纯底色亮度。
-export function computeAndroidSystemBarLights(background, image = $("#remote-background")) {
+export function computeAndroidSystemBarLights(background, image = queryNode("#remote-background")) {
   const baseLight = isLightHexColor(background);
   if (!remoteBackground.dataUrl || !image || !image.complete || !(image.naturalWidth > 0) || !(image.naturalHeight > 0)) {
     return { statusBarLight: baseLight, navigationBarLight: baseLight };
@@ -147,7 +167,7 @@ function syncCurrentAndroidSystemBars(background = appearance.colors[appearance.
 // 移动端固定抽屉（#session-sidebar）、关联会话整页（.workspace.related-session-view>.conversation）及独立工具整页（.session-tools-screen）
 // 须保留不透明 var(--bg) 遮挡底层页面，因此按需在其内部镜像挂载 .remote-background-layer 同步底图、铺法与透明度（桌面端 CSS 隐藏不绘制）。
 export function syncRemoteBackground() {
-  const image = $("#remote-background");
+  const image = queryNode("#remote-background");
   if (!image) return;
   const hasBackground = Boolean(remoteBackground.dataUrl);
   const opacity = String(appearance.backgroundOpacity / 100);
@@ -253,29 +273,31 @@ function applyAutomaticAppearance(save = false, { immediate = false, reason = "t
   const android = isAndroidContainer();
   // 用户要求 PC 端与独立 Harness 网页按系统颜色即时切换自动主题，仅 Android App 使用时间、光照偏移补偿与 5 秒稳定防抖。
   const night = android && automaticThemeAtNight();
-  if (!night && (automaticThemeShiftProbe || automaticThemeLuxShift || automaticThemeLightDrop)) resetAutomaticThemeCompensation();
+  if (!night && (appearanceRuntime.automaticThemeShiftProbe || appearanceRuntime.automaticThemeLuxShift || appearanceRuntime.automaticThemeLightDrop)) {
+    resetAutomaticThemeCompensation();
+  }
   if (android) observeAutomaticThemeShift(now, reason);
   const next = automaticAppearanceTheme();
   if (next === appearance.theme) {
-    if (automaticThemeCandidate)
+    if (appearanceRuntime.automaticThemeCandidate)
       recordThemeDiagnostic("theme.decision", {
-        targetTheme: automaticThemeCandidate.theme,
+        targetTheme: appearanceRuntime.automaticThemeCandidate.theme,
         decision: "cancelled",
         reason,
-        durationMs: Math.max(0, now - automaticThemeCandidate.since),
+        durationMs: Math.max(0, now - appearanceRuntime.automaticThemeCandidate.since),
       });
     setAutomaticThemeCandidate(null);
     return false;
   }
   if (android && !immediate) {
-    if (automaticThemeCandidate?.theme !== next) {
+    if (appearanceRuntime.automaticThemeCandidate?.theme !== next) {
       setAutomaticThemeCandidate({ theme: next, since: now, reason });
       recordThemeDiagnostic("theme.decision", { targetTheme: next, decision: "pending", reason, stableMs: automaticThemeStableMs });
       return false;
     }
-    if (now - automaticThemeCandidate.since < automaticThemeStableMs) return false;
+    if (now - appearanceRuntime.automaticThemeCandidate.since < automaticThemeStableMs) return false;
   }
-  const stableDurationMs = automaticThemeCandidate ? Math.max(0, now - automaticThemeCandidate.since) : 0;
+  const stableDurationMs = appearanceRuntime.automaticThemeCandidate ? Math.max(0, now - appearanceRuntime.automaticThemeCandidate.since) : 0;
   const previousTheme = appearance.theme;
   const transition = beginThemeDiagnosticTransition(next, reason);
   setAutomaticThemeCandidate(null);
@@ -298,7 +320,7 @@ function applyAutomaticAppearance(save = false, { immediate = false, reason = "t
     );
   }
   applyAppearance(save);
-  syncAppearanceThemeControls?.();
+  appearanceRuntime.syncAppearanceThemeControls?.();
   recordThemeDiagnostic("theme.decision", {
     targetTheme: next,
     decision: "applied",
@@ -324,11 +346,11 @@ export function setAppearanceThemeMode(mode, { theme = null } = {}) {
       ? beginThemeDiagnosticTransition(appearance.theme, "manual", { previousTheme, previousMode })
       : null;
   applyAppearance(true);
-  syncAppearanceThemeControls?.();
+  appearanceRuntime.syncAppearanceThemeControls?.();
   finishThemeDiagnosticTransition(transition);
   recordThemeDiagnostic("theme.snapshot", { reason: "manual" });
 }
-function setAutomaticThemeLightLux(value) {
+export function setAutomaticThemeLightLux(value) {
   if (!Number.isInteger(value) || value < automaticThemeLightLuxMin || value > automaticThemeLightLuxMax) return false;
   if (appearance.automaticThemeLightLux === value) return true;
   appearance.automaticThemeLightLux = value;
@@ -336,7 +358,7 @@ function setAutomaticThemeLightLux(value) {
   resetAutomaticThemeCompensation();
   applyAutomaticAppearance(false, { reason: "manual" });
   applyAppearance(true);
-  syncAppearanceThemeControls?.();
+  appearanceRuntime.syncAppearanceThemeControls?.();
   recordThemeDiagnostic("theme.snapshot", { reason: "manual" });
   return true;
 }
@@ -352,10 +374,10 @@ export function mountAutomaticThemeLightSetting(host) {
     return sync;
   }
   // 用户要求设置行统一使用非交互 div 容器，避免点击左侧标题误触右侧滑块；无障碍名称由 input aria-label 提供。
-  const row = element("div", "appearance-field"),
-    controls = element("span", "appearance-font");
-  const input = element("input"),
-    output = element("output");
+  const row = createEl("div", "appearance-field"),
+    controls = createEl("span", "appearance-font");
+  const input = createEl("input"),
+    output = createEl("output");
   input.id = "appearance-auto-light-lux";
   input.type = "range";
   input.min = String(automaticThemeLightLuxMin);
@@ -365,8 +387,8 @@ export function mountAutomaticThemeLightSetting(host) {
   input.setAttribute("aria-describedby", "appearance-auto-light-hint");
   output.setAttribute("for", input.id);
   controls.append(input, output);
-  row.append(element("span", "", "光照阈值"), controls);
-  const hint = element("p", "appearance-reading-font-hint");
+  row.append(createEl("span", "", "光照阈值"), controls);
+  const hint = createEl("p", "appearance-reading-font-hint");
   hint.id = "appearance-auto-light-hint";
   host.append(row, hint);
   const lightReading = () => {
@@ -441,10 +463,9 @@ export function applyAppearance(save = false) {
   if (!unchanged) {
     for (const [name, value] of Object.entries(values)) root.style.setProperty(`--${name}`, value);
     root.__elvesLastAppearanceSignature = signature;
-    invalidateEditorHeightCache();
   }
   if (themeChanged || appearanceTransition) settleAppearanceTransition(root);
-  $('meta[name="theme-color"]')?.setAttribute("content", background);
+  queryNode('meta[name="theme-color"]')?.setAttribute("content", background);
   syncProductLogos(appearance.theme);
   syncRemoteBackground();
   syncCurrentAndroidSystemBars(background);
@@ -452,15 +473,11 @@ export function applyAppearance(save = false) {
     try {
       localStorage.setItem("elves-web-appearance", JSON.stringify(localAppearance()));
     } catch {
-      notice("外观已应用，但浏览器不允许保存；重新打开页面后将恢复默认。", true);
+      emitAppearanceNotice("外观已应用，但浏览器不允许保存；重新打开页面后将恢复默认。", true);
     }
   }
-  if (!unchanged) {
-    resizeComposerInput();
-    resizeEditorInput(editingMessage?.input);
-    refitComposerMenus();
-    notifySidePanesThemeOrLayoutChanged();
-    if ($("#messages")) scheduleMermaidBlocks();
+  if (!unchanged && typeof globalThis.dispatchEvent === "function" && typeof CustomEvent === "function") {
+    globalThis.dispatchEvent(new CustomEvent("elves-appearance-changed", { detail: { theme: appearance.theme, themeMode: appearance.themeMode } }));
   }
 }
 
@@ -483,7 +500,7 @@ export function applyLoadedBuiltinThemes(result) {
   reconcileAppearanceWithThemes();
   applyAppearance(consumeRepairedThemeFallback());
   if (!result.failed?.length) persistLegacyPaletteOverrideMigration();
-  syncAppearanceThemeControls?.();
+  appearanceRuntime.syncAppearanceThemeControls?.();
   return true;
 }
 
@@ -493,7 +510,7 @@ export function startAppearance() {
   const hydratedFromCache = hydrateCachedBuiltinThemes();
   if (hydratedFromCache) reconcileAppearanceWithThemes();
   applyAutomaticAppearance(false, { immediate: true, reason: "startup" });
-  const waitingFirstLoad = !builtinThemesLoaded && !hasSavedAppearancePalette();
+  const waitingFirstLoad = !isBuiltinThemesLoaded() && !hasSavedAppearancePalette();
   if (waitingFirstLoad) {
     // 首次无本地色板缓存时先同步明暗模式，待内置主题文件就绪后一次性应用默认主题，避免先闪中性兜底色再切 Elver。
     const root = document.documentElement;
@@ -505,7 +522,7 @@ export function startAppearance() {
     applyAppearance(consumeRepairedThemeFallback());
     if (hydratedFromCache) persistLegacyPaletteOverrideMigration();
   }
-  if (!builtinThemesLoaded) {
+  if (!isBuiltinThemesLoaded()) {
     void loadBuiltinThemes().then(applyLoadedBuiltinThemes);
   } else if (hydratedFromCache) {
     // 命中本地主题缓存后延后 4s 后台静默核对内置主题更新，避免与首屏 API 抢占带宽和连接槽。
@@ -515,10 +532,10 @@ export function startAppearance() {
   }
   recordThemeDiagnostic("theme.snapshot", { reason: "startup" });
   if (hasKnownCustomRemoteBackground() !== "0") {
-    const initialRemoteBackgroundOperation = setRemoteBackgroundOperation(remoteBackgroundOperation + 1);
+    const initialRemoteBackgroundOperation = setRemoteBackgroundOperation(appearanceRuntime.remoteBackgroundOperation + 1);
     void readRemoteBackground()
       .then(record => {
-        if (initialRemoteBackgroundOperation !== remoteBackgroundOperation) return;
+        if (initialRemoteBackgroundOperation !== appearanceRuntime.remoteBackgroundOperation) return;
         if (record && typeof record.dataUrl === "string" && remoteBackgroundDataPattern.test(record.dataUrl)) {
           rememberCustomRemoteBackgroundPresence(true);
           setRemoteBackground({ dataUrl: record.dataUrl, name: String(record.name || "背景图片") });
@@ -526,12 +543,12 @@ export function startAppearance() {
           rememberCustomRemoteBackgroundPresence(false);
         }
         syncRemoteBackground();
-        syncAppearanceThemeControls?.();
+        appearanceRuntime.syncAppearanceThemeControls?.();
       })
       .catch(() => {
-        if (initialRemoteBackgroundOperation !== remoteBackgroundOperation) return;
+        if (initialRemoteBackgroundOperation !== appearanceRuntime.remoteBackgroundOperation) return;
         setRemoteBackgroundError("无法读取已保存的背景图片。");
-        syncAppearanceThemeControls?.();
+        appearanceRuntime.syncAppearanceThemeControls?.();
       });
   }
   setInterval(() => {
@@ -546,7 +563,6 @@ export function startAppearance() {
   });
   globalThis.addEventListener("pagehide", () => {
     clearThemeDiagnosticTimers();
-    if (typeof disconnectOverlayBackgroundObserver === "function") disconnectOverlayBackgroundObserver();
   });
   globalThis.addEventListener("pageshow", () => {
     if (remoteBackground.dataUrl && typeof syncRemoteBackground === "function") syncRemoteBackground();
@@ -587,6 +603,52 @@ export function startAppearance() {
     observeThemeLight(status);
     recordThemeDiagnostic("theme.ambient", { reason: "sensor" });
     applyAutomaticAppearance(true, { reason: "sensor" });
-    syncAppearanceThemeControls?.lightReading?.();
+    appearanceRuntime.syncAppearanceThemeControls?.lightReading?.();
   });
+}
+
+// 供 React 工作区设置中心消费的统一外观桥接对象，避免入口重复拼装底层主题接口。
+export function createAppearanceRuntimeBridge() {
+  return {
+    getState: () => ({ ...appearance, remoteBackground: { ...remoteBackground } }),
+    updateState: patch => {
+      if (patch && typeof patch === "object") {
+        const { remoteBackground: nextBg, ...rest } = patch;
+        Object.assign(appearance, rest);
+        if (nextBg && typeof nextBg === "object") setRemoteBackground(nextBg);
+      }
+      return { ...appearance, remoteBackground: { ...remoteBackground } };
+    },
+    applyAppearance: (save = false) => applyAppearance(save),
+    listAppearanceThemes,
+    resolveThemePalette,
+    appearanceThemeColors,
+    appearanceButtonColor,
+    readRemoteBackground,
+    saveRemoteBackground: async record => {
+      await writeRemoteBackground(record);
+      setRemoteBackground(record);
+      rememberCustomRemoteBackgroundPresence(true);
+      syncRemoteBackground();
+    },
+    clearRemoteBackground: async () => {
+      await deleteRemoteBackground();
+      setRemoteBackground({ dataUrl: "", name: "" });
+      rememberCustomRemoteBackgroundPresence(false);
+      syncRemoteBackground();
+    },
+    setAppearanceThemeMode,
+    resetAppearanceToDefaults: async () => {
+      setAppearance(defaultAppearance());
+      await deleteRemoteBackground().catch(() => {});
+      setRemoteBackground({ dataUrl: "", name: "" });
+      rememberCustomRemoteBackgroundPresence(false);
+      applyAppearance(true);
+    },
+    subscribeAndroidAmbientLight,
+    currentAutomaticThemeLightLux,
+    setAutomaticThemeLightLux,
+    selectAppearanceThemePreset,
+    recordAppearanceColorOverride,
+  };
 }

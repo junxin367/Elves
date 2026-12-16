@@ -41,11 +41,7 @@ import {
   skillPathAllowedForBackend,
   skillVisibleName,
 } from "../../skill-path.js";
-import { element, renderFileMentionNameElement } from "../../ui/dom.js";
-import { icon } from "../../ui/icons.js";
-import { compareInlineAtoms, sanitizeDisplayName } from "./composer-rules.js";
-import { goalComposerIcon } from "./skill-catalog.js";
-import { scheduledTimeLabel } from "./scheduled-state.js";
+import { sessionScheduledTimeLabel } from "../../session-status.js";
 import {
   MAX_FILE_MENTIONS,
   computeFileMentionDisplayMap,
@@ -71,6 +67,82 @@ const ATOM_NODE_NAMES = new Set(["skillMention", "fileMention", "inlineQuote", "
 const META_SYNC_SOURCE = "elvesSyncSource";
 const META_IS_UNDO_REDO = "history$";
 
+// 自包含内联原子 DOM 与纯规则辅助：彻底解耦旧命令式 ui/dom.js、ui/icons.js、composer-rules.js 与 skill-catalog.js，
+// 使 React PromptComposer 运行期按需加载本内核时零旧壳传递依赖，同时保持 SVG 路径与 DOM 结构 100% 像素一致。
+const ATOM_ICON_PATHS = Object.freeze({
+  // 用户确认方案 J（双层技能卡）+ 动效 J1（星辉柔呼吸）：双层错位技能卡 + 中央四芒星柔光晕。
+  skillCard:
+    '<path d="M8.5 6V5a2 2 0 0 1 2-2h7.5a2 2 0 0 1 2 2v10.5a2 2 0 0 1-2 2h-1"/><rect x="4.5" y="6.5" width="12" height="14.5" rx="2.2"/><path class="skill-card-glow" d="M10.5 10.6c.25 1.85 1 2.6 2.85 2.85-1.85.25-2.6 1-2.85 2.85-.25-1.85-1-2.6-2.85-2.85 1.85-.25 2.6-1 2.85-2.85Z" fill="currentColor" stroke="none"/><path class="skill-card-star" d="M10.5 10.6c.25 1.85 1 2.6 2.85 2.85-1.85.25-2.6 1-2.85 2.85-.25-1.85-1-2.6-2.85-2.85 1.85-.25 2.6-1 2.85-2.85Z"/>',
+  folder: '<path d="M3 9V5a2 2 0 0 1 2-2h4l2 3h8a2 2 0 0 1 2 2v2"/><path d="M3 10h18l-3 10H3a1 1 0 0 1-1-1Z"/>',
+  folderClosed: '<path d="M20 20H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2Z"/><path d="M2 10h20"/>',
+  document: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/>',
+  fileChange: '<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Z"/><path d="M14 3v6h6M8 14h8m-4-4v8"/>',
+  code: '<path d="m8 7-5 5 5 5m8-10 5 5-5 5m-3-12-2 14"/>',
+  // OPT-011：多源内容引用图标；用户选定方案 F（对话气泡引号）。
+  quote: '<path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-6l-4 3v-3H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z"/><path d="M10.2 9.2 8.8 13M15.2 9.2 13.8 13"/>',
+  recent: '<path d="M8 3a5 5 0 1 1-4.4 2.6"/><path d="M1.5 3.5v3h3"/><path d="M8 5v3l2 1.5"/>',
+});
+
+function createPromptEl(tag, className, text, doc = document) {
+  const node = doc.createElement(tag);
+  if (className) node.className = className;
+  if (text != null) node.textContent = text;
+  return node;
+}
+
+function createAtomIcon(name) {
+  const node = createPromptEl("span", "ui-icon");
+  node.setAttribute("aria-hidden", "true");
+  const recent = name === "recent";
+  const viewBox = recent ? "0 0 16 16" : "0 0 24 24";
+  node.innerHTML = `<svg viewBox="${viewBox}" fill="none" stroke="currentColor" stroke-width="${recent ? "1.3" : "1.6"}" stroke-linecap="round" stroke-linejoin="round">${ATOM_ICON_PATHS[name] || ""}</svg>`;
+  return node;
+}
+
+function createGoalBadgeIcon() {
+  const node = createPromptEl("span", "ui-icon slash-command-icon");
+  node.setAttribute("aria-hidden", "true");
+  node.innerHTML =
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.15"><circle cx="8" cy="8" r="6.25"/><circle cx="8" cy="8" r="3.25"/><circle cx="8" cy="8" r=".7" fill="currentColor" stroke="none"/></svg>';
+  return node;
+}
+
+// 按 `${prefix}\0${base}` 比对 dataset.displayKey 去重渲染行内文件提及的弱化父目录与文件名，
+// 保持编辑区与已发送消息气泡的 .inline-file-dir-prefix 渲染一致。
+function updateFileMentionNameDom(nameEl, display) {
+  if (!nameEl) return;
+  const prefix = display?.prefix || "";
+  const base = display?.base || "";
+  const expectedKey = `${prefix}\0${base}`;
+  if (nameEl.dataset?.displayKey === expectedKey) return;
+  if (nameEl.dataset) nameEl.dataset.displayKey = expectedKey;
+  nameEl.textContent = "";
+  if (prefix) {
+    nameEl.append(createPromptEl("span", "inline-file-dir-prefix", prefix));
+  }
+  if (base) {
+    nameEl.append(document.createTextNode(base));
+  }
+}
+
+function cleanAtomDisplayName(value) {
+  return String(value ?? "")
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .trim()
+    .slice(0, 256);
+}
+
+function comparePromptInlineAtoms(a, b) {
+  if (a.offset !== b.offset) return a.offset - b.offset;
+  if (a.order != null && b.order != null) {
+    if (a.order !== b.order) return a.order - b.order;
+  } else if (a.kindOrder !== b.kindOrder) {
+    return a.kindOrder - b.kindOrder;
+  }
+  if (a.kindOrder !== b.kindOrder) return a.kindOrder - b.kindOrder;
+  return a.index - b.index;
+}
+
 export function pmSkillNodeKey(skill) {
   return encodeURIComponent(skillIdentity(skill));
 }
@@ -95,13 +167,13 @@ function generateInlineQuoteId() {
 
 function createSkillIconElement() {
   // 用户要求编辑框与消息气泡中的内联 Skill 标签统一使用最新双层技能卡图标（skillCard），与会话技能行和设置页保持一致。
-  const node = icon("skillCard");
+  const node = createAtomIcon("skillCard");
   node.className = "inline-skill-icon";
   return node;
 }
 
 export function createSkillChipElement(skill) {
-  const node = element("span", "inline-skill");
+  const node = createPromptEl("span", "inline-skill");
   const label = skillVisibleName(skill);
   const rawName = String(skill?.name || "").trim();
   const rawPath = typeof skill?.path === "string" ? skill.path.trim() : "";
@@ -128,7 +200,7 @@ export function createSkillChipElement(skill) {
   }
   node.setAttribute("aria-label", `Skill：${label}`);
   node.title = label;
-  node.append(createSkillIconElement(), element("span", "inline-skill-name", label));
+  node.append(createSkillIconElement(), createPromptEl("span", "inline-skill-name", label));
   return node;
 }
 
@@ -156,7 +228,7 @@ function createInlineAtomRecord(kind, kindOrder, item, index, sourceLength, rawS
 }
 
 function createFileMentionIconElement(isDir) {
-  const node = icon(isDir ? "folderClosed" : "document");
+  const node = createAtomIcon(isDir ? "folderClosed" : "document");
   node.className = "inline-file-icon";
   return node;
 }
@@ -174,7 +246,7 @@ export function createFileMentionChipElement(fileMention, displayInfo = null) {
   const baseFallback = path ? `${path.split("/").at(-1) || path}${isDir ? "/" : ""}` : "";
   const display = displayInfo || { prefix: "", base: baseFallback, fullText: baseFallback };
 
-  const node = element("span", "inline-file");
+  const node = createPromptEl("span", "inline-file");
   node.contentEditable = "false";
   node.dataset.elvesFileMention = "1";
   if (path) {
@@ -186,8 +258,8 @@ export function createFileMentionChipElement(fileMention, displayInfo = null) {
   if (unresolved) node.dataset.fileMentionUnresolved = "true";
   node.setAttribute("aria-label", `${isDir ? "目录" : "文件"}：${displayPath}`);
   node.title = displayPath;
-  const nameEl = element("span", "inline-file-name");
-  renderFileMentionNameElement(nameEl, display);
+  const nameEl = createPromptEl("span", "inline-file-name");
+  updateFileMentionNameDom(nameEl, display);
   node.append(createFileMentionIconElement(isDir), nameEl);
   return node;
 }
@@ -199,7 +271,7 @@ export function createInlineQuoteChipElement(quote) {
   const role = typeof quote?.role === "string" ? quote.role.trim() : "";
   const id = String(quote?.id || "").trim() || generateInlineQuoteId();
   const text = String(quote?.text || "").trim();
-  const node = element("span", "inline-quote");
+  const node = createPromptEl("span", "inline-quote");
   node.contentEditable = "false";
   node.dataset.elvesInlineQuote = "1";
   node.dataset.quoteId = id;
@@ -213,29 +285,29 @@ export function createInlineQuoteChipElement(quote) {
   node.setAttribute("role", "button");
   node.setAttribute("aria-label", `预览引用：${text}`);
   node.title = text;
-  const ico = icon(quoteIconName({ kind, role }));
+  const ico = createAtomIcon(quoteIconName({ kind, role }));
   ico.className = "inline-quote-icon";
-  const labelEl = element("span", `inline-quote-label${kind === "code" ? " is-mono" : ""}`, text);
+  const labelEl = createPromptEl("span", `inline-quote-label${kind === "code" ? " is-mono" : ""}`, text);
   node.append(ico, labelEl);
   return node;
 }
 
 export function createGoalChipElement() {
-  const node = element("span", "inline-goal");
-  const glyph = goalComposerIcon();
+  const node = createPromptEl("span", "inline-goal");
+  const glyph = createGoalBadgeIcon();
   node.contentEditable = "false";
   node.setAttribute("aria-label", "目标模式");
   node.title = "目标模式：删除此标签可取消，保留正文、Skill 和图片";
   glyph.className = "inline-skill-icon";
-  node.append(glyph, element("span", "inline-skill-name", "目标"));
+  node.append(glyph, createPromptEl("span", "inline-skill-name", "目标"));
   return node;
 }
 
 // 用户确认编辑框标记为“时钟图标 + 定时发送 · 今天 HH:mm”，点击打开时间选择器且保留原光标。
 export function createScheduledChipElement(sendAtMs) {
-  const node = element("span", "inline-scheduled");
-  const glyph = icon("recent");
-  const label = `定时发送 · ${scheduledTimeLabel(sendAtMs)}`;
+  const node = createPromptEl("span", "inline-scheduled");
+  const glyph = createAtomIcon("recent");
+  const label = `定时发送 · ${sessionScheduledTimeLabel(sendAtMs)}`;
   node.contentEditable = "false";
   node.setAttribute("role", "button");
   node.setAttribute("aria-label", label);
@@ -244,7 +316,7 @@ export function createScheduledChipElement(sendAtMs) {
     if (event.isPrimary && event.button === 0) event.preventDefault();
   };
   glyph.className = "inline-skill-icon";
-  node.append(glyph, element("span", "inline-skill-name", label));
+  node.append(glyph, createPromptEl("span", "inline-skill-name", label));
   return node;
 }
 
@@ -288,8 +360,8 @@ export const promptSchema = new Schema({
             const isCmdSkill = isCommandSkillPath(rawPath);
             const validName = isCmdSkill ? COMMAND_SKILL_NAME_RE.test(rawName) : SKILL_NAME_RE.test(rawName);
             if (!rawName || !validName || (!isCmdSkill && !isOpenableSkillPath(rawPath))) return false;
-            const attrDisplay = sanitizeDisplayName(dom.getAttribute?.("data-skill-display-name") || "");
-            const textContent = sanitizeDisplayName(dom.textContent || "");
+            const attrDisplay = cleanAtomDisplayName(dom.getAttribute?.("data-skill-display-name") || "");
+            const textContent = cleanAtomDisplayName(dom.textContent || "");
             if (!textContent) return false;
             const isPartial = !!attrDisplay && textContent !== attrDisplay && textContent !== rawName;
             if (isPartial) return false;
@@ -417,8 +489,8 @@ export const promptSchema = new Schema({
               text: rawText,
             });
             if (!normalized || !isInlineQuoteCandidate(normalized)) return false;
-            const visibleText = sanitizeDisplayName(dom.querySelector?.(".inline-quote-label")?.textContent || dom.textContent || "");
-            if (!visibleText || visibleText !== sanitizeDisplayName(normalized.text)) return false;
+            const visibleText = cleanAtomDisplayName(dom.querySelector?.(".inline-quote-label")?.textContent || dom.textContent || "");
+            if (!visibleText || visibleText !== cleanAtomDisplayName(normalized.text)) return false;
             return buildInlineQuoteAttrs(normalized);
           },
         },
@@ -467,7 +539,7 @@ export const promptSchema = new Schema({
         return "";
       },
       toDOM(node) {
-        const label = `定时发送 · ${scheduledTimeLabel(node.attrs.sendAtMs)}`;
+        const label = `定时发送 · ${sessionScheduledTimeLabel(node.attrs.sendAtMs)}`;
         return ["span", { class: "inline-scheduled", contenteditable: "false", role: "button", "aria-label": label }, label];
       },
     },
@@ -770,7 +842,7 @@ export function buildDocFromParts(text = "", skills = [], goalMode = false, sche
     seenQuoteIds.add(id);
     inlineAtoms.push(createInlineAtomRecord("inlineQuote", 2, buildInlineQuoteAttrs(normalized, id), quoteCount++, source.length, item));
   }
-  inlineAtoms.sort(compareInlineAtoms);
+  inlineAtoms.sort(comparePromptInlineAtoms);
 
   const lines = source.split("\n");
   const paragraphs = [];
@@ -1244,7 +1316,7 @@ function createDecorationPlugin(getPlaceholder) {
                 Decoration.widget(
                   widgetPos,
                   () => {
-                    const span = element("span", "prompt-inline-placeholder", placeholder);
+                    const span = createPromptEl("span", "prompt-inline-placeholder", placeholder);
                     span.setAttribute("aria-hidden", "true");
                     span.contentEditable = "false";
                     return span;
@@ -1328,7 +1400,7 @@ function syncFileMentionDisplays(editorView, hooks = null) {
     if (!dom || dom.nodeType !== 1) continue;
     const nameEl = dom.querySelector?.(".inline-file-name");
     const display = displayMap.get(fileMentionDisplayKey(entry.path, entry.projectId)) || displayMap.get(entry.path);
-    if (nameEl && display) renderFileMentionNameElement(nameEl, display);
+    if (nameEl && display) updateFileMentionNameDom(nameEl, display);
     const displayPath = entry.path ? (entry.isDir ? `${entry.path}/` : entry.path) : "";
     const showProjectLabel = Boolean(entry.projectName && (distinctProjects.size > 1 || (entry.projectId && entry.projectId !== currentProjectId)));
     const fullTitle = showProjectLabel ? `${entry.projectName} · ${displayPath}` : displayPath;
@@ -2177,7 +2249,7 @@ export function pastePmInlineMentions(prompt, parsedInline, knownById, { rangeOv
   for (const [index, item] of (Array.isArray(parsedInline.inlineQuotes) ? parsedInline.inlineQuotes : []).entries()) {
     atoms.push(createInlineAtomRecord("inlineQuote", 2, item, index, sourceText.length));
   }
-  atoms.sort(compareInlineAtoms);
+  atoms.sort(comparePromptInlineAtoms);
 
   let srcCursor = 0;
   let duplicateCount = 0;

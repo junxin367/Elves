@@ -1,0 +1,615 @@
+import { Badge, Button, DateTimePicker, Icon, cn } from "@elves/ui";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  type ElicitationFieldSpec,
+  type ElicitationRequestItem,
+  type ElicitationSubmissionPayload,
+  buildInitialElicitationDraft,
+  pairElicitationFields,
+  resolveElicitationFields,
+  validateElicitationDraft,
+} from "./approvalElicitationModel";
+
+export interface QuestionOptionDisplay {
+  readonly label: string;
+  readonly description: string;
+  readonly recommended: boolean;
+  readonly recommendedPosition: "prefix" | "suffix" | null;
+}
+
+// 用户确认三实例问答的“推荐”标记须按对应实例原文位置展示（如 AGY 前置 `(Recommended) ` 显示在文案前，
+// Claude / Codex 后置 `(Recommended)` / `（推荐）` 显示在文案后），且提问卡片与已回答用户气泡共用同一规则；
+// 温和拆分推荐标记与无显式说明时的 “ — ” 说明，不改动原生提交值。
+export function splitQuestionOptionDisplay(rawLabel: string, explicitDescription = ""): QuestionOptionDisplay {
+  const prefixRecRe = /^(?:\(Recommended\)|（推荐）|\(推荐\))\s*/i;
+  const suffixRecRe = /\s*(?:\(Recommended\)|（推荐）|\(推荐\))$/i;
+  const original = String(rawLabel ?? "");
+  let text = original.trim();
+  let recommendedPosition: "prefix" | "suffix" | null = null;
+  if (prefixRecRe.test(text)) {
+    recommendedPosition = "prefix";
+    text = text.replace(prefixRecRe, "").trim();
+  } else if (suffixRecRe.test(text)) {
+    recommendedPosition = "suffix";
+    text = text.replace(suffixRecRe, "").trim();
+  }
+  if (!text) {
+    recommendedPosition = null;
+    text = original;
+  }
+  let description = typeof explicitDescription === "string" ? explicitDescription.trim() : "";
+  if (description && (description === original.trim() || description === text.trim())) {
+    description = "";
+  }
+  let label = text;
+  if (!description) {
+    const separator = text.indexOf(" — ");
+    if (separator > 0) {
+      label = text.slice(0, separator).trim();
+      description = text.slice(separator + 3).trim();
+      if (!recommendedPosition && suffixRecRe.test(label)) {
+        const stripped = label.replace(suffixRecRe, "").trim();
+        if (stripped) {
+          recommendedPosition = "suffix";
+          label = stripped;
+        }
+      }
+    }
+  }
+  if (description && description === label) {
+    description = "";
+  }
+  return {
+    label: label || original,
+    description,
+    recommended: recommendedPosition !== null,
+    recommendedPosition,
+  };
+}
+
+export function QuestionOptionLabelContent({ label, description = "" }: { readonly label: string; readonly description?: string }) {
+  const display = splitQuestionOptionDisplay(label, description);
+  const badge = display.recommended ? (
+    <span
+      data-role="question-rec-badge"
+      data-rec-position={display.recommendedPosition ?? "suffix"}
+      className={cn(
+        "question-rec-badge inline-flex shrink-0 items-center rounded-full bg-accent-solid/14 px-1.5 py-[1px] text-[10px] font-medium leading-[1.35] text-accent-text",
+        display.recommendedPosition === "prefix" ? "question-rec-badge--prefix mr-1.5" : "ml-1.5",
+      )}
+    >
+      推荐
+    </span>
+  ) : null;
+
+  return (
+    <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+      <span className="inline-flex flex-wrap items-center font-medium">
+        {display.recommendedPosition === "prefix" ? badge : null}
+        <span className="question-option-label-text break-words">{display.label}</span>
+        {display.recommendedPosition === "suffix" ? badge : null}
+      </span>
+      {display.description ? (
+        <span className="question-option-desc text-[length:var(--menu-description-font-size,11px)] leading-[1.4] text-muted">{display.description}</span>
+      ) : null}
+    </span>
+  );
+}
+
+export interface ElicitationFormCardProps {
+  readonly request: ElicitationRequestItem;
+  readonly allRequests?: readonly ElicitationRequestItem[];
+  readonly activeRequestIndex?: number;
+  readonly onSelectRequest?: (requestId: string) => void;
+  readonly backgroundApprovalCount?: number;
+  readonly onCollapse: () => void;
+  readonly onSubmit?: (payload: ElicitationSubmissionPayload) => void;
+  readonly isMobile?: boolean;
+  readonly readOnly?: boolean;
+}
+
+function ElicitationChoiceOptions({
+  field,
+  isMulti,
+  disabled,
+  isSelected,
+  onToggle,
+}: {
+  readonly field: ElicitationFieldSpec;
+  readonly isMulti: boolean;
+  readonly disabled: boolean;
+  readonly isSelected: (optionValue: string) => boolean;
+  readonly onToggle: (optionValue: string) => void;
+}) {
+  if (!field.options || field.options.length === 0) return null;
+  return (
+    <div className={cn("flex gap-1", field.kind === "boolean" ? "flex-row" : "flex-col")}>
+      {field.options.map((opt, idx) => {
+        const selected = isSelected(opt.value);
+        return (
+          <button
+            key={opt.value}
+            type="button"
+            disabled={disabled}
+            aria-pressed={selected}
+            onClick={() => onToggle(opt.value)}
+            className={cn(
+              // 用户要求（T-D6 / conversation.css:1305）：等待回答时整行可点击选项禁止文字拖选（三实例统一为 button.question-option）；
+              // 问题正文、说明及选项之外的自定义回答输入框继续保留原生选择与编辑能力。
+              "question-option elves-focus-ring flex items-start gap-2 rounded-[8px] border px-2.5 py-1.5 text-left text-[length:var(--control-font-size-md,13px)] cursor-pointer select-none [-webkit-user-select:none]",
+              field.kind === "boolean" ? "flex-1 justify-center" : "w-full",
+              selected ? "border-accent-solid bg-accent-solid/12 text-fg" : "border-line/70 bg-transparent text-fg hover:bg-hover",
+              disabled && "cursor-not-allowed opacity-45",
+            )}
+          >
+            <span
+              aria-hidden="true"
+              className={cn(
+                "mt-0.5 inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center border text-[11px] font-medium tabular-nums",
+                isMulti ? "rounded-[5px]" : "rounded-full",
+                selected ? "border-accent-solid bg-accent-solid text-on-accent" : "border-line bg-bg text-muted",
+              )}
+            >
+              {selected ? <Icon name="check" size={11} /> : isMulti ? null : idx + 1}
+            </span>
+            <QuestionOptionLabelContent label={opt.label} description={opt.description} />
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function ElicitationOtherInput({
+  questionLabel,
+  otherValue,
+  otherExpanded,
+  disabled,
+  exclusiveWithOther,
+  triggerLabel,
+  onClearMainChoice,
+  onOtherChange,
+  setOtherExpanded,
+}: {
+  readonly questionLabel: string;
+  readonly otherValue: string;
+  readonly otherExpanded: boolean;
+  readonly disabled: boolean;
+  readonly exclusiveWithOther: boolean;
+  readonly triggerLabel: string;
+  readonly onClearMainChoice: () => void;
+  readonly onOtherChange?: (nextOther: string) => void;
+  readonly setOtherExpanded: (expanded: boolean) => void;
+}) {
+  const collapseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (collapseTimerRef.current !== null) clearTimeout(collapseTimerRef.current);
+    },
+    [],
+  );
+
+  if (otherExpanded || otherValue.trim().length > 0) {
+    return (
+      <div className="flex items-start gap-1.5">
+        <textarea
+          rows={1}
+          disabled={disabled}
+          value={otherValue}
+          placeholder={triggerLabel}
+          aria-label={`${questionLabel}：其他回答`}
+          onFocus={() => {
+            if (collapseTimerRef.current !== null) {
+              clearTimeout(collapseTimerRef.current);
+              collapseTimerRef.current = null;
+            }
+          }}
+          onChange={event => {
+            const raw = event.target.value;
+            onOtherChange?.(raw);
+            if (exclusiveWithOther && raw.trim()) onClearMainChoice();
+          }}
+          onBlur={() => {
+            if (!otherValue.trim()) {
+              collapseTimerRef.current = setTimeout(() => {
+                collapseTimerRef.current = null;
+                setOtherExpanded(false);
+              }, 120);
+            }
+          }}
+          className="question-other-input elves-focus-ring min-h-[34px] max-h-[120px] min-w-0 flex-1 resize-y rounded-[8px] border border-line bg-bg px-2.5 py-1.5 text-[length:var(--control-font-size-sm,12px)] leading-[1.45] text-fg outline-none select-text placeholder:text-muted"
+        />
+        <button
+          type="button"
+          disabled={disabled}
+          aria-label="收起并清空其他回答"
+          onClick={() => {
+            if (collapseTimerRef.current !== null) {
+              clearTimeout(collapseTimerRef.current);
+              collapseTimerRef.current = null;
+            }
+            onOtherChange?.("");
+            setOtherExpanded(false);
+          }}
+          className="elves-focus-ring mt-0.5 inline-grid h-7 w-7 shrink-0 cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent text-muted select-none hover:bg-hover hover:text-fg"
+        >
+          <Icon name="close" size={14} />
+        </button>
+      </div>
+    );
+  }
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      onClick={() => setOtherExpanded(true)}
+      className="elves-focus-ring flex h-8 w-full cursor-pointer items-center rounded-[8px] border border-dashed border-line bg-transparent px-2.5 text-left text-[length:var(--control-font-size-sm,12px)] text-muted select-none [-webkit-user-select:none] hover:border-muted hover:text-fg"
+    >
+      {triggerLabel}
+    </button>
+  );
+}
+
+function ElicitationFieldControl({
+  field,
+  otherField,
+  value,
+  otherValue,
+  errorText,
+  disabled,
+  onChange,
+  onOtherChange,
+}: {
+  readonly field: ElicitationFieldSpec;
+  readonly otherField: ElicitationFieldSpec | null;
+  readonly value: unknown;
+  readonly otherValue: string;
+  readonly errorText?: string;
+  readonly disabled: boolean;
+  readonly onChange: (nextValue: unknown) => void;
+  readonly onOtherChange?: (nextOther: string) => void;
+}) {
+  const [secretVisible, setSecretVisible] = useState(false);
+  const [otherExpanded, setOtherExpanded] = useState(() => otherValue.trim().length > 0);
+  const normalizedFormat = field.format?.toLowerCase() ?? "";
+  const isSecret = normalizedFormat === "password";
+  const isDateOnly = normalizedFormat === "date";
+  const isDateTime = normalizedFormat === "date-time";
+  const isChoice = field.kind === "singleSelect" || field.kind === "multiSelect" || field.kind === "boolean";
+  const isMulti = field.kind === "multiSelect";
+  const exclusiveWithOther = !isMulti && !field.required;
+  const requiresChoice = field.required || (isMulti && Number(field.minItems) >= 1);
+  const otherTriggerLabel = requiresChoice ? "补充其他说明（选填）…" : isMulti ? "补充其他说明…（可与多选共存）" : "输入其他回答…";
+
+  const isSelected = (optionValue: string): boolean => {
+    if (field.kind === "boolean") {
+      return value === (optionValue === "true");
+    }
+    if (isMulti) {
+      return Array.isArray(value) && value.includes(optionValue);
+    }
+    return value === optionValue;
+  };
+
+  const handleToggleOption = (optionValue: string) => {
+    if (disabled) return;
+    if (field.kind === "boolean") {
+      const boolVal = optionValue === "true";
+      onChange(value === boolVal ? undefined : boolVal);
+      return;
+    }
+    if (isMulti) {
+      const existing = Array.isArray(value) ? [...value] : [];
+      const next = existing.includes(optionValue) ? existing.filter(v => v !== optionValue) : [...existing, optionValue];
+      onChange(next);
+      return;
+    }
+    if (value === optionValue) {
+      onChange(undefined);
+    } else {
+      onChange(optionValue);
+      if (exclusiveWithOther && otherField) {
+        onOtherChange?.("");
+        setOtherExpanded(false);
+      }
+    }
+  };
+
+  // 用户要求（W-28，workspace-architecture-and-components.md）：
+  // 工作区日期/时间表单控件统一复用公共组件 @elves/ui DateTimePicker（mode="date" / "datetime"），
+  // 严禁在业务模块内使用原生 <input type="date"> 或 <input type="datetime-local">。
+  const htmlInputType =
+    normalizedFormat === "email"
+      ? "email"
+      : normalizedFormat === "uri" || normalizedFormat === "url"
+        ? "url"
+        : isSecret
+          ? secretVisible
+            ? "text"
+            : "password"
+          : "text";
+  const stringValue = value === undefined || value === null ? "" : String(value);
+
+  return (
+    <div role="group" aria-label={field.question} data-elicitation-field={field.id} className="flex flex-col gap-1.5">
+      <div className="flex flex-wrap items-center gap-1.5 text-[length:var(--control-font-size-md,13px)] leading-[1.45] text-fg select-text">
+        {isMulti ? (
+          <Badge variant="info" size="sm">
+            多选
+          </Badge>
+        ) : null}
+        {field.required ? (
+          <Badge variant="warning" size="sm">
+            必填
+          </Badge>
+        ) : null}
+        <span className="font-medium">{field.question}</span>
+      </div>
+
+      {field.description ? (
+        <p className="m-0 text-[length:var(--menu-description-font-size,11px)] leading-[1.45] text-muted select-text">{field.description}</p>
+      ) : null}
+
+      {isChoice ? <ElicitationChoiceOptions field={field} isMulti={isMulti} disabled={disabled} isSelected={isSelected} onToggle={handleToggleOption} /> : null}
+
+      {isChoice && otherField ? (
+        <ElicitationOtherInput
+          questionLabel={field.question}
+          otherValue={otherValue}
+          otherExpanded={otherExpanded}
+          disabled={disabled}
+          exclusiveWithOther={exclusiveWithOther}
+          triggerLabel={otherTriggerLabel}
+          onClearMainChoice={() => onChange(undefined)}
+          onOtherChange={onOtherChange}
+          setOtherExpanded={setOtherExpanded}
+        />
+      ) : null}
+
+      {!isChoice && (isDateOnly || isDateTime) ? (
+        <div data-role="elicitation-datetime-field" data-format={normalizedFormat} className="w-full">
+          <DateTimePicker
+            mode={isDateOnly ? "date" : "datetime"}
+            size="sm"
+            value={stringValue || null}
+            disabled={disabled}
+            invalid={Boolean(errorText)}
+            ariaLabel={field.question}
+            placeholder={isDateOnly ? (field.required ? "YYYY-MM-DD" : "选择日期（可留空）") : field.required ? "YYYY-MM-DD HH:mm" : "选择日期时间（可留空）"}
+            onChange={(ms, formatted) => {
+              if (isDateOnly) {
+                onChange(formatted || "");
+                return;
+              }
+              if (ms != null && Number.isFinite(ms)) {
+                onChange(new Date(ms).toISOString());
+              } else {
+                onChange(formatted || "");
+              }
+            }}
+            className="w-full"
+          />
+        </div>
+      ) : !isChoice ? (
+        <div className="relative flex items-center">
+          <input
+            type={htmlInputType}
+            inputMode={field.kind === "integer" ? "numeric" : field.kind === "number" ? "decimal" : undefined}
+            disabled={disabled}
+            aria-label={field.question}
+            aria-required={field.required || undefined}
+            aria-invalid={Boolean(errorText) || undefined}
+            value={stringValue}
+            placeholder={field.required ? "填写回答…" : "可留空"}
+            onChange={event => onChange(event.target.value)}
+            className={cn(
+              "elves-focus-ring h-8 w-full rounded-[8px] border bg-bg px-2.5 text-[length:var(--control-font-size-sm,12px)] text-fg outline-none select-text placeholder:text-muted",
+              isSecret && "pr-8",
+              errorText ? "border-danger-solid" : "border-line",
+            )}
+          />
+          {isSecret ? (
+            <button
+              type="button"
+              disabled={disabled}
+              aria-label={secretVisible ? "隐藏内容" : "显示内容"}
+              aria-pressed={secretVisible}
+              onClick={() => setSecretVisible(prev => !prev)}
+              className="elves-focus-ring absolute right-1 inline-grid h-6 w-6 cursor-pointer place-items-center rounded-[5px] border-0 bg-transparent text-muted select-none hover:bg-hover hover:text-fg"
+            >
+              <Icon name={secretVisible ? "eyeOff" : "eye"} size={14} />
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {errorText ? (
+        <span role="alert" className="text-[length:var(--menu-description-font-size,11px)] text-danger-text select-text">
+          {errorText}
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * MCP Elicitation 动态表单卡片（对齐 elicitation-form.js）：
+ * - 按 JSON Schema 声明式渲染 string / number / integer / boolean / enum / array / format / required / default 字段；
+ * - 日期与日期时间字段统一复用 @elves/ui DateTimePicker（W-28），严禁使用原生 date / datetime-local；
+ * - 实时字段校验与错误定位，提供取消问答 / 拒绝回答 / 提交回答三态操作。
+ */
+export function ElicitationFormCard({
+  request,
+  allRequests = [],
+  activeRequestIndex = 0,
+  onSelectRequest,
+  backgroundApprovalCount = 0,
+  onCollapse,
+  onSubmit,
+  isMobile = false,
+  readOnly = false,
+}: ElicitationFormCardProps) {
+  const fields = useMemo(() => resolveElicitationFields(request), [request]);
+  const pairedEntries = useMemo(() => pairElicitationFields(fields), [fields]);
+  const [draft, setDraft] = useState<Map<string, unknown>>(() => buildInitialElicitationDraft(fields));
+  const [fieldErrors, setFieldErrors] = useState<Readonly<Record<string, string>>>({});
+  const [formStatus, setFormStatus] = useState("");
+
+  useEffect(() => {
+    setDraft(buildInitialElicitationDraft(fields));
+    setFieldErrors({});
+    setFormStatus("");
+  }, [request.id, fields]);
+
+  const locked = readOnly || request.status === "submitting" || request.status === "confirming";
+
+  const updateFieldValue = (fieldId: string, nextValue: unknown) => {
+    setDraft(prev => {
+      const next = new Map(prev);
+      next.set(fieldId, nextValue);
+      return next;
+    });
+    if (fieldErrors[fieldId]) {
+      setFieldErrors(prev => {
+        const next = { ...prev };
+        delete next[fieldId];
+        return next;
+      });
+    }
+    if (formStatus) setFormStatus("");
+  };
+
+  const handleAccept = () => {
+    if (locked) return;
+    const validation = validateElicitationDraft(fields, draft);
+    if (!validation.ok) {
+      setFieldErrors(validation.errors);
+      setFormStatus(validation.firstErrorMessage);
+      return;
+    }
+    setFieldErrors({});
+    setFormStatus("");
+    onSubmit?.({ requestId: request.id, action: "accept", content: validation.content });
+  };
+
+  return (
+    <section
+      data-role="approval-dock-card"
+      data-dock-layer="elicitation"
+      aria-label={request.title || "MCP 工具表单请求"}
+      className={cn(
+        "approval-card elicitation-card flex w-full min-w-0 flex-col overflow-hidden rounded-[12px] border border-line bg-composer text-fg",
+        isMobile ? "max-h-[min(430px,60dvh)]" : "max-h-[min(460px,56dvh)]",
+      )}
+    >
+      {allRequests.length > 1 ? (
+        <div className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-line px-3 py-1.5">
+          {allRequests.map((req, idx) => (
+            <button
+              key={req.id}
+              type="button"
+              onClick={() => onSelectRequest?.(req.id)}
+              className={cn(
+                "elves-focus-ring shrink-0 cursor-pointer rounded-full border px-2.5 py-0.5 text-[length:var(--menu-description-font-size,11px)] select-none [-webkit-user-select:none]",
+                idx === activeRequestIndex ? "border-accent-solid bg-accent-solid/15 text-accent-text" : "border-line bg-transparent text-muted hover:bg-hover",
+              )}
+            >
+              表单 {idx + 1}
+            </button>
+          ))}
+        </div>
+      ) : null}
+
+      <header className="flex shrink-0 items-center justify-between gap-2 border-b border-line px-3 py-2">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <Icon name="settings" size={14} className="shrink-0 text-info" />
+          <strong className="truncate text-[length:var(--control-font-size-md,13px)] font-semibold text-fg select-text">
+            {request.title || (request.serverName ? `${request.serverName} 请求补充信息` : "工具请求补充信息")}
+          </strong>
+          {pairedEntries.length > 1 ? (
+            <Badge variant="neutral" size="sm">
+              共 {pairedEntries.length} 项
+            </Badge>
+          ) : null}
+          {backgroundApprovalCount > 0 ? (
+            <Badge variant="warning" size="sm">
+              待审批 {backgroundApprovalCount}
+            </Badge>
+          ) : null}
+        </div>
+        <button
+          type="button"
+          aria-label="收起表单卡片"
+          onClick={onCollapse}
+          className="elves-focus-ring inline-grid h-6 w-6 shrink-0 cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent text-muted select-none hover:bg-hover hover:text-fg"
+        >
+          <Icon name="chevronDown" size={14} />
+        </button>
+      </header>
+
+      <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-3 py-2.5">
+        {request.message ? <p className="m-0 text-[length:var(--control-font-size-sm,12px)] text-muted select-text">{request.message}</p> : null}
+
+        {pairedEntries.map(({ question, otherQuestion }) => (
+          <ElicitationFieldControl
+            key={question.id}
+            field={question}
+            otherField={otherQuestion}
+            value={draft.get(question.id)}
+            otherValue={otherQuestion ? String(draft.get(otherQuestion.id) ?? "") : ""}
+            errorText={fieldErrors[question.id] || (otherQuestion ? fieldErrors[otherQuestion.id] : undefined)}
+            disabled={locked}
+            onChange={nextVal => updateFieldValue(question.id, nextVal)}
+            onOtherChange={otherQuestion ? nextOther => updateFieldValue(otherQuestion.id, nextOther) : undefined}
+          />
+        ))}
+      </div>
+
+      {/* 用户确认三实例问答底部统一右对齐：次操作（取消问答、拒绝回答）在左，唯一主按钮（提交回答）固定在最右，均为 32px（sm）等高（elicitation-form.js:607）。 */}
+      <footer className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-line px-3 py-2">
+        <div className="min-w-0 flex-1">
+          {formStatus ? (
+            <span role="status" className="text-[length:var(--control-font-size-sm,12px)] text-danger-text select-text">
+              {formStatus}
+            </span>
+          ) : null}
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {request.allowCancel !== false ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              aria-label="取消本次问题表单"
+              disabled={locked}
+              onClick={() => onSubmit?.({ requestId: request.id, action: "cancel" })}
+            >
+              取消问答
+            </Button>
+          ) : null}
+          {request.allowDeny !== false ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              aria-label="拒绝本次问题表单"
+              disabled={locked}
+              onClick={() => onSubmit?.({ requestId: request.id, action: "decline" })}
+            >
+              拒绝回答
+            </Button>
+          ) : null}
+          <Button
+            variant="primary"
+            size="sm"
+            aria-label="按每个问题提交回答"
+            disabled={locked}
+            loading={request.status === "submitting"}
+            onClick={handleAccept}
+          >
+            提交回答
+          </Button>
+        </div>
+      </footer>
+    </section>
+  );
+}

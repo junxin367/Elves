@@ -11,6 +11,20 @@ fn main() {
     let root = Path::new(&manifest).join("../../assets/harness");
     println!("cargo:rerun-if-changed=../../assets/harness");
     println!("cargo:rerun-if-changed=../../assets/harness/resource-revision.txt");
+    println!("cargo:rerun-if-changed=../../assets/harness/app");
+    println!("cargo:rerun-if-changed=../../assets/harness/app/chunks");
+    let workspace_islands_entry = root.join("app/workspace-islands.js");
+    assert!(
+        workspace_islands_entry.is_file(),
+        "缺少工作区前端构建产物 {}，请先在仓库根目录执行 `npm run workspace:build`",
+        workspace_islands_entry.display()
+    );
+    let workspace_islands_css = root.join("app/workspace-islands.css");
+    assert!(
+        workspace_islands_css.is_file(),
+        "缺少工作区前端构建产物 {}，请先在仓库根目录执行 `npm run workspace:build`",
+        workspace_islands_css.display()
+    );
     let revision = std::fs::read_to_string(root.join("resource-revision.txt"))
         .expect("missing web resource revision")
         .trim()
@@ -83,13 +97,14 @@ fn walk(
             continue;
         }
         if path.is_dir() {
+            println!("cargo:rerun-if-changed=../../assets/harness/{relative}");
             walk(root, &path, resources);
             continue;
         }
-        // 缓存恢复页及脚本独立提供（no-store），不进入版本壳清单。
+        // 缓存恢复页及脚本独立提供（no-store），不进入版本壳清单；同时排除构建期元数据 app/manifest.json。
         if matches!(
             relative.as_str(),
-            "cache-recovery.html" | "cache-recovery.js"
+            "cache-recovery.html" | "cache-recovery.js" | "app/manifest.json"
         ) {
             continue;
         }

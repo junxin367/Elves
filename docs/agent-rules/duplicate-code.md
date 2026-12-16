@@ -1,21 +1,21 @@
 # 重复实现防控规则（ARCH-R32）
 
-适用范围：新增、修改或评审 `crates/`、`apps/*/src-tauri/src`、`assets/harness`（不含 `vendor/`、`management/`）的生产代码；新增函数、组件、样式块或后端能力；登记、盘点、合并重复实现。纯文档、测试夹具不适用。
+适用范围：新增、修改或评审 `crates/`、`apps/*/src-tauri/src`、`assets/harness`（不含 `vendor/`、`management/`、`app/`）、`apps/elves-workspace/src`、`packages/elves-ui/src` 的生产代码；新增函数、组件、样式块或后端能力；登记、盘点、合并重复实现。纯文档、测试夹具不适用。
 
 **唯一判定规则：同一职责在仓库里只有一份实现。** 第二份实现（含复制后改名、改参数名、小改几行）一律算重复。处理只有三种：复用已有实现；给已有实现加参数后复用；两份行为确实不同时，停下问用户（见第 7 节）。
 
 ## 1. 动手前（必做）
 
-1. **先搜再写。** 新增函数、组件或一组 CSS 类之前，用 `rg` 在 `crates/`、`assets/harness` 搜职责关键词（业务词、字符串字面量、CSS 类名），并核对第 3 节归属表。命中同职责实现就复用。
+1. **先搜再写。** 新增函数、组件或一组 CSS 类之前，用 `rg` 在 `crates/`、`assets/harness`、`apps/elves-workspace/src`、`packages/elves-ui/src` 搜职责关键词（业务词、字符串字面量、CSS 类名），并核对第 3 节归属表。命中同职责实现就复用。
 2. **三后端能力先看另外两个后端。** 会话队列、会话存储、额度、删除、发现、命名、命令分发：在 Claude、Antigravity（AGY）、Codex 任一处新增或修改前，先查另外两处有没有同职责函数。有就抽到共享模块，后端只传差异参数；不得复制另一个后端的函数再改名。
-3. **前端第二处相同结构就抽组件。** 同一组 DOM 结构或 class 组合出现第二次，抽成 `assets/harness/ui/` 下的组件或所属功能的共用函数；不得手写 `ui-button`、`ui-skel`、对话框骨架等已有组件的 class 串。
+3. **前端第二处相同结构就抽组件。** 同一组 UI 结构或样式组合出现第二次，抽成 `packages/elves-ui/` 共享组件或 `apps/elves-workspace/` 所属模块的共用组件/函数；不得重复手写已有组件骨架。
 4. **通用小工具不另写。** `now_ms`、`sha256_hex`、`isPlainObject`、`escapeHtml` 等见归属表，直接导入。
 
 ## 2. 工具分工
 
 | 工具（固定版本） | 职责 | 性质 | 何时用 |
 | --- | --- | --- | --- |
-| jscpd 4.3.0 | 逐字复制与改名复制，四范围重复行数只降不升 | 硬门禁 | 每次提交前、CI：`node scripts/check-arch-ratchets.mjs` |
+| jscpd 4.3.0 | 逐字复制与改名复制，五范围（含 `frontend-ts-prod`）重复行数只降不升 | 硬门禁 | 每次提交前、CI：`node scripts/check-arch-ratchets.mjs` |
 | ast-grep 0.51.4 | 锁定已合并的共用函数，禁止在原位置重新定义 | 硬门禁：命中数必须为 0，规则单测必须通过 | 同上；单独检查：`npm --prefix apps/elves-management run dup:lock` |
 | slopo 0.9.1 | 发现“同职责各写一套”，含前端没抽成组件；盘点存量，审查新改动 | 报告，不做硬门禁（向量相似度会随语料波动） | 第 4 节 |
 | code-maat 1.0.4 | 按共同修改比例排合并先后 | 排序参考 | 开始一批合并前 |
@@ -24,7 +24,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 
 ## 3. 唯一实现归属表（已合并，由 ast-grep 一文件一规则锁定）
 
-每个唯一实现文件在 `scripts/dup-tools/ast-grep/rules/` 下对应**单独一条规则**（前端 `js-lock-*.yml`、Rust `rust-lock-*.yml`），每条规则的 `ignores` 只豁免该规则对应的 1 个唯一实现文件（前端另豁免 `assets/harness/vendor/**` 与 `assets/harness/management/**`，Rust 仅 `rust-lock-elves-core` 另豁免 `**/build.rs`），彻底杜绝跨唯一实现文件互相免疫。前端规则同时拦截函数定义与 `export { ... }` / `export { x as ... }` 重导出绕过。重新定义或重导出下表函数，`ast-grep` 规则会让 `node scripts/check-arch-ratchets.mjs` 失败。
+每个唯一实现文件在 `scripts/dup-tools/ast-grep/rules/` 下对应**单独一个规则文件**（前端 `js-lock-*.yml` 内用 `---` 承载同模块 `JavaScript` / `TypeScript` / `Tsx` 三语言规则文档，ID 分别为 `js-lock-<mod>`、`ts-lock-<mod>`、`tsx-lock-<mod>`；Rust 为 `rust-lock-*.yml`）。每条规则的 `ignores` 只豁免该规则对应的 1 个唯一实现文件（前端另豁免 `assets/harness/vendor/**` 与 `assets/harness/management/**`，构建产物 `assets/harness/app/**` 由 `.gitignore` 排除；Rust 仅 `rust-lock-elves-core` 另豁免 `**/build.rs`），彻底杜绝跨唯一实现文件互相免疫。前端规则同时拦截函数定义与值级 `export { ... }` / `export { x as ... }` 重导出绕过（排除纯类型 `export type`）。重新定义或重导出下表函数，`ast-grep` 规则会让 `node scripts/check-arch-ratchets.mjs` 失败。
 
 | 职责 | 锁定规则 ID | 唯一实现位置与锁定函数 |
 | --- | --- | --- |
@@ -56,35 +56,30 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 协议网关跨协议非空文本/工具结果拼接、图片 URL 提取、工具调用分片构造、已发出允许工具解析、Base64 Data URI 解析、跨协议图片 Data URI/URL 序列化、apply_patch 动作别名注册、补丁文件头解析、结构化输出格式编解码、OpenAI 文档文件块编码、缓存写入 5m/1h TTL 解析、OpenAI function 工具解码、OpenAI tool_choice 编码与流解码器幂等收尾守卫 | `rust-lock-gateway-ir` | `crates/elves-core/src/gateway/ir.rs`：`join_non_empty_text_parts`、`join_tool_result_text`、`extract_image_url_value`、`build_tool_call_part`、`resolve_emitted_allowed_tools`、`decode_json_schema_response_format`、`decode_response_format`、`encode_response_format`、`encode_openai_file_block`、`to_data_uri_or_url`、`decode_cache_creation_ttl_tokens`、`decode_openai_function_tool`、`encode_openai_tool_choice`、`finish_stream_tail` |
 | 协议网关 Gemini 未完结调用冲刷与 candidates.finishReason 判定 | `rust-lock-gateway-gemini` | `crates/elves-core/src/gateway/gemini.rs`：`payload_has_finish_reason` |
 | 协议网关 beta 查询参数判定、assistant 角色消息判定、Anthropic 鉴权头设置、流式 SSE/IR 事件转发与 Chat Completions `choices[].finish_reason` 终态判定 | `rust-lock-gateway` | `crates/elves-core/src/gateway/mod.rs`：`path_has_beta_query`、`is_assistant_role_message`、`apply_anthropic_auth_headers`、`choices_has_finish_reason` |
-| MCP 与 Skills 设置页外壳 | `js-lock-extension-settings-shell` | `assets/harness/features/settings/extension-settings-shell.js`：`createExtensionHotCacheStore`、`currentScopeKey`、`formatSyncReportSuffix`、`isPauseWriteError`、`mountExtensionMatrixSettings` |
-| MCP 与 Skills 弹窗公共组件与字段工具 | `js-lock-extension-modals-common` | `assets/harness/features/settings/extension-modals-common.js`：`bindInputValue`、`clearFieldError`、`createDynamicError`、`createExtensionAsyncDetailModal`、`createExtensionFormModal`、`createExtensionImportModal`、`createFieldSlot`、`createImportSelectionCheckbox`、`createInstanceSourceChips`、`createReservedError`、`createTargetInstancesField`、`initialEnabledInstanceSet`、`serializeDraftSignature`、`setDynamicError` |
-| 动效判定与等待 | `js-lock-ui-motion` | `assets/harness/ui/motion.js`：`canAnimateMotion`、`prefersReducedMotion`、`waitForMotionEnd` |
-| UI 组件 DOM 辅助、骨架块与骨架行构造、元素 CSS 像素值读取、原位子节点对账、行内文件提及名称渲染与长按指针手势 | `js-lock-ui-dom` | `assets/harness/ui/dom.js`：`bindLongPressPointerGesture`、`createSkeletonBox`、`createSkeletonLine`、`element`、`mergeClassList`、`normalizeSize`、`readCssPx`、`reconcileDomChildren`、`renderFileMentionNameElement`、`setAttr` |
-| 弹出层键盘右键判定、方向键展开监听与菜单选项基础展示签名 | `js-lock-ui-popup` | `assets/harness/ui/popup.js`：`createPopupArrowOpenKeyHandler`、`isKeyboardContextMenuEvent`、`resolveContextMenuPopupOptions` |
 | 格式化、类型判断、HTML 实体转义、PNG 图标校验、邮箱脱敏、字符计数、Base64 编码、字节大小格式化、Unix 秒/毫秒时间戳归一化、定时时间解析与媒体时长格式化 | `js-lock-format` | `assets/harness/format.js`：`countChar`、`encodeBase64Bytes`、`escapeHtml`、`finiteTime`、`formatByteSize`、`formatMediaTime`、`isPlainObject`、`isValidNonNegativeNumber`、`maskAccountEmail`、`nativePngIconData`、`normalizeUnixTimestampMs`、`parseDateTimeLocalInputMs`、`resolveTomorrowLocalTimeMs` |
-| 移动端独立整页 `history.state` 归属路由清理与全屏可见性扫描 | `js-lock-ui-mobile-screen` | `assets/harness/ui/mobile-screen.js`：`clearOwnedMobileHistoryRoute`、`hasVisibleMobileFullScreen` |
 | 会话状态类型 | `js-lock-session-status` | `assets/harness/session-status.js`：`isActiveStatusType`、`statusTypeOf` |
 | UTF-8 字节长度计算、工作区目标复制类右键菜单项构造与消息发送时间戳提取 | `js-lock-object-capabilities` | `assets/harness/core/object-capabilities.js`：`utf8ByteLength`、`resolveMessageSentAtMs` |
-| 消息分片文本提取 | `js-lock-windowed-transcript` | `assets/harness/features/conversation/windowed-transcript.js`：`textFromParts` |
 | 工作区相对路径单源规范化、可执行文件引用解析与双引号行内提及扫描 | `js-lock-file-reference` | `assets/harness/file-reference.js`：`normalizeWorkspaceRelativePath`、`resolveActionableFileReference`、`scanQuotedStringEnd` |
 | 工作区相对路径提及归属匹配、引用胶囊栏签名元组投影与可选内联引用数组校验 | `js-lock-quotes-model` | `assets/harness/features/quotes/model.js`：`matchesWorkspaceRelativeMentionPath`、`quoteRenderSignatureTuple`、`validOptionalInlineQuotes` |
 | 文件提及选择数组校验、引号文件提及扫描与行内文件提及主扫描循环 | `js-lock-file-mentions` | `assets/harness/features/composer/file-mentions.js`：`validFileMentionSelection` |
-| 排队快照版本号判定、面板队列快照应用与兜底重拉、触达版本递增与可见排队消息键提取 | `js-lock-session-model` | `assets/harness/features/conversation/session-model.js`：`applyPaneQueueSnapshotOrReload`、`isVersionedQueueSnapshot`、`bumpStateTouchedVersions`、`visibleQueueMessageKey` |
 | 排除指定故障源的通道测量快照、统一 AbortError 构造、1500ms 保护窗防抖联网通知、侧栏轮询视图暂停收口与上下文键序列化及 WS 只读 JSON RPC 回退编排 | `js-lock-channels` | `assets/harness/channels.js`：`abortError`、`measurementsExcludingOrigin`、`notifyStreamOnlineIfNotGuarded`、`pausePollingState`、`readJsonOverWsOrFallback`、`serializeViewContextKey` |
-| 输入区展示名控制字符清理截断与内联原子排序比较器 | `js-lock-composer-rules` | `assets/harness/features/composer/composer-rules.js`：`sanitizeDisplayName`、`compareInlineAtoms` |
-| 会话与侧栏筛选实例下拉选项及列表构造 | `js-lock-session-instances` | `assets/harness/features/session/instances.js`：`listSessionInstanceOptions` |
-| 审批与异步问答请求数组按半区分区替换及阻塞审批参数归一化 | `js-lock-approval-state` | `assets/harness/features/approval-state.js`：`replaceApprovalRequests` |
-| 模型目录 Ultra 思考深度选项过滤 | `js-lock-catalog-resource` | `assets/harness/features/composer/catalog-resource.js`：`filterModelUltraReasoningEfforts` |
-| 侧栏已读抑制窗口延迟后台刷新与抑制令牌执行协调器 | `js-lock-sidebar-list-state` | `assets/harness/features/sidebar/list-state.js`：`runWithSidebarReadSuppression` |
-| 已初始化主会话面板正文重绘门控调度 | `js-lock-pane-registry` | `assets/harness/core/pane-registry.js`：`scheduleInitializedMainPaneMessages` |
-| Skill 展示名统一格式化、唯一比较身份键与 Codex 发送载荷技能判定 | `js-lock-skill-path` | `assets/harness/skill-path.js`：`isCodexPayloadSkill`、`skillIdentity`、`skillVisibleName` |
-| Select 触发器图标与文本内容渲染 | `js-lock-ui-select` | `assets/harness/ui/select.js`：`renderSelectIconLabel` |
-| 目录缓存时效窗口判定（新鲜/可用统一有限正数时间戳校验） | `js-lock-skill-catalog` | `assets/harness/features/composer/skill-catalog.js`：`catalogWithinMaxAge` |
-| 工作区项目选择器选项列表构造（过滤合成/无效项、重名路径描述、`searchLabelOnly` 与顶部/底部无项目项及缺失项目兜底） | `js-lock-creation-state` | `assets/harness/features/composer/creation-state.js`：`buildWorkspaceProjectOptions` |
-| Promise 与 AbortSignal 竞态等待及监听清理 | `js-lock-core-util` | `assets/harness/core/util.js`：`awaitWithAbort` |
+| Skill 展示名统一格式化、唯一比较身份键与 Codex 发送载荷技能判定 | `js-lock-skill-path`（含 `ts`/`tsx`） | `assets/harness/skill-path.js`：`isCodexPayloadSkill`、`skillIdentity`、`skillVisibleName` |
+| 协议层审批请求分区替换规则（原 `features/approval-state.js` 原样迁移） | `js-lock-approval-state`（含 `ts`/`tsx`） | `apps/elves-workspace/src/protocol/approval-state.ts`：`replaceApprovalRequests` |
+| 协议层会话队列版本门控、可见队列键与快照合并规则（原 `features/conversation/session-model.js` 原样迁移） | `js-lock-session-model`（含 `ts`/`tsx`） | `apps/elves-workspace/src/protocol/conversation/session-model.ts`：`applyPaneQueueSnapshotOrReload`、`isVersionedQueueSnapshot`、`bumpStateTouchedVersions`、`visibleQueueMessageKey` |
+| 协议层侧栏手动未读抑制守卫（原 `features/sidebar/list-state.js` 原样迁移） | `js-lock-sidebar-list-state`（含 `ts`/`tsx`） | `apps/elves-workspace/src/protocol/sidebar/list-state.ts`：`runWithSidebarReadSuppression` |
+| 协议层窗口化对话文本块拼接规则（原 `features/conversation/windowed-transcript.js` 原样迁移） | `js-lock-windowed-transcript`（含 `ts`/`tsx`） | `apps/elves-workspace/src/protocol/conversation/windowed-transcript.ts`：`textFromParts` |
+| 协议层输入区行内原子排序与展示名归一化规则（原 `features/composer/composer-rules.js` 原样迁移） | `js-lock-composer-rules`（含 `ts`/`tsx`） | `apps/elves-workspace/src/protocol/composer/composer-rules.ts`：`sanitizeDisplayName`、`compareInlineAtoms` |
+| 协议层模型目录 Ultra 思考深度过滤规则（原 `features/composer/catalog-resource.js` 原样迁移） | `js-lock-catalog-resource`（含 `ts`/`tsx`） | `apps/elves-workspace/src/protocol/composer/catalog-resource.ts`：`filterModelUltraReasoningEfforts` |
+| 协议层技能目录缓存保鲜期校验（原 `features/composer/skill-catalog.js` 原样迁移） | `js-lock-skill-catalog`（含 `ts`/`tsx`） | `apps/elves-workspace/src/protocol/composer/skill-catalog.ts`：`catalogWithinMaxAge` |
+| 协议层新建会话与定时任务共用工作区项目选项构造（原 `features/composer/creation-state.js` 原样迁移） | `js-lock-creation-state`（含 `ts`/`tsx`） | `apps/elves-workspace/src/protocol/composer/creation-state.ts`：`buildWorkspaceProjectOptions` |
+| 协议层会话实例选项枚举规则（原 `features/session/instances.js` 原样迁移） | `js-lock-session-instances`（含 `ts`/`tsx`） | `apps/elves-workspace/src/protocol/session/instances.ts`：`listSessionInstanceOptions` |
+| 协议层 AbortSignal 竞态等待原语（原 `core/util.js` 原样迁移） | `js-lock-core-util`（含 `ts`/`tsx`） | `apps/elves-workspace/src/protocol/core/util.ts`：`awaitWithAbort` |
+| MCP / Skills 矩阵共用暂停写错误判定与同步报告后缀格式化 | `js-lock-extension-settings-shell`（含 `ts`/`tsx`） | `apps/elves-workspace/src/pages/settings/model/extensionMutationScheduler.ts`：`formatSyncReportSuffix`、`isPauseWriteError` |
+| MCP / Skills 弹窗共用初始启用实例集合与草稿签名序列化 | `js-lock-extension-modals-common`（含 `ts`/`tsx`） | `apps/elves-workspace/src/pages/settings/extensions/McpModals.tsx`：`initialEnabledInstanceSet`、`serializeDraftSignature` |
+| 全站统一动效减弱偏好探测与一次性过渡等待原语 | `js-lock-ui-motion`（含 `ts`/`tsx`） | `packages/elves-ui/src/lib/motion.ts`：`canAnimateMotion`、`prefersReducedMotion`、`waitForMotionEnd` |
+| PC 三列工作区离屏冻结真宽推栏控制器（含防旧名 `planWorkspacePushTransition` 回流） | `js-lock-panel-push-motion`（含 `ts`/`tsx`） | `apps/elves-workspace/src/engines/panel/panelPushController.ts`：`createPanelPushController`、`planWorkspacePushTransition` |
 | Windows 存活进程身份（创建时间与完整镜像路径）防 PID 复用校验、ToolHelp 子孙进程树枚举与同步子进程超时等待 | `rust-lock-elves-core-process` | `crates/elves-core/src/process.rs`：`process_identity`、`descendant_process_ids`、`wait_child_with_timeout` |
 | Windows 终端 cmd/POSIX 危险字符校验、盘符信号路径规范化与 WSL `/mnt` 映射、信号目录可写探针校验与本机/WSL 终端 `LaunchRequest` 组装 | `rust-lock-terminal-launch` | `crates/elves-harness/src/terminal_launch.rs`：`has_unsafe_cmd_chars`、`safe_windows_shell_signal_path`、`windows_path_to_wsl_mnt`、`pick_windows_signal_dir`、`build_windows_terminal_launch_request` |
-| PC 三列工作区左右推栏规划 | `js-lock-panel-push-motion` | `assets/harness/ui/panel-push-motion.js`：`planWorkspacePushTransition` |
 | MCP 活态仓库与实例快照实时加载（可控缓存回写） | `rust-lock-mcp-mod` | `crates/elves-harness/src/mcp/mod.rs`：`load_live_state` |
 | 远程设备内存有效性校验（按需核对密钥 ID 与令牌哈希） | `rust-lock-auth-runtime` | `crates/elves-harness/src/auth_runtime.rs`：`is_remote_device_valid` |
 | 访问密钥快照同步加锁加载与远程访问凭据状态聚合 | `rust-lock-credentials` | `crates/elves-harness/src/credentials.rs`：`load_access_key_snapshot_sync`、`remote_access_credentials_status` |

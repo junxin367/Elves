@@ -1,12 +1,36 @@
 id: js-lock-approval-state
 valid:
-  - 'import { replaceApprovalRequests } from "./approval-state.js";'
-  - 'replaceApprovalRequests(target, requests, "blocking");'
-  - 'replaceApprovalRequests(target, requests, "async");'
-  - 'const helper = { replaceApprovalRequests(target, requests, partition) {} };'
-  - 'function replaceApprovalRequestsLater(target, requests) {}'
-  - 'export { replaceApprovalRequestsLater } from "./other.js";'
+  - 'import { replaceApprovalRequests } from "./canonical";'
+  - 'const result = replaceApprovalRequests(input);'
+  - 'const replaceApprovalRequests = 1;'
+  - 'const api = { replaceApprovalRequests() { return true; } };'
+  - 'function replaceApprovalRequestsHelper(v) { return v; }'
 invalid:
-  - 'function replaceApprovalRequests(target, requests, partition) {}'
-  - 'export const replaceApprovalRequests = (target, requests, partition) => {};'
-  - 'export { replaceApprovalRequests } from "./approval-state.js";'
+  - 'function replaceApprovalRequests(v) { return v; }'
+  - 'export { replaceApprovalRequests } from "./other.js";'
+  - 'export { alias as replaceApprovalRequests };'
+---
+id: ts-lock-approval-state
+valid:
+  - 'import { replaceApprovalRequests } from "./canonical";'
+  - 'const result = replaceApprovalRequests(input);'
+  - 'declare function replaceApprovalRequests(v: unknown): unknown;'
+  - 'export type { replaceApprovalRequests } from "./types";'
+  - 'export { type replaceApprovalRequests } from "./types";'
+  - 'function replaceApprovalRequestsHelper(v: unknown): unknown { return v; }'
+invalid:
+  - 'export function replaceApprovalRequests(v: unknown): unknown { return v; }'
+  - 'const replaceApprovalRequests = ((v: unknown) => v) as (x: unknown) => unknown;'
+  - 'export { replaceApprovalRequests } from "./other";'
+  - 'export { alias as replaceApprovalRequests };'
+---
+id: tsx-lock-approval-state
+valid:
+  - 'import { replaceApprovalRequests } from "./canonical";'
+  - 'export function Demo() { return <div>{String(replaceApprovalRequests(1))}</div>; }'
+  - 'export type { replaceApprovalRequests } from "./types";'
+invalid:
+  - 'export function replaceApprovalRequests(v: unknown) { return v; }'
+  - 'export const replaceApprovalRequests = (v: unknown) => v;'
+  - 'export { replaceApprovalRequests } from "./other";'
+  - 'export { alias as replaceApprovalRequests };'

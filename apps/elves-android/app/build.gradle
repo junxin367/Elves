@@ -170,6 +170,14 @@ abstract class PrepareBundledWebAssetsTask extends DefaultTask {
             throw new GradleException("Android 网页资源 revision 无效：${resourceRevisionText}")
         }
         long resourceRevision = resourceRevisionText.toLong()
+        File workspaceIslandsEntry = new File(remoteAssets, "app/workspace-islands.js")
+        if (!workspaceIslandsEntry.isFile()) {
+            throw new GradleException("缺少 Android 工作区前端构建产物：${workspaceIslandsEntry}，请先在仓库根目录执行 `npm run workspace:build`")
+        }
+        File workspaceIslandsCss = new File(remoteAssets, "app/workspace-islands.css")
+        if (!workspaceIslandsCss.isFile()) {
+            throw new GradleException("缺少 Android 工作区前端构建产物：${workspaceIslandsCss}，请先在仓库根目录执行 `npm run workspace:build`")
+        }
 
         List<Map<String, String>> resources = []
         def remoteRootPath = remoteAssets.toPath()
@@ -177,9 +185,9 @@ abstract class PrepareBundledWebAssetsTask extends DefaultTask {
             String source = remoteRootPath.relativize(file.toPath()).toString().replace(File.separatorChar, '/' as char)
             int dot = source.lastIndexOf('.')
             String contentType = dot > source.lastIndexOf('/') ? HARNESS_RESOURCE_CONTENT_TYPES[source.substring(dot + 1)] : null
-            // Android 不提供管理页面和本机独立预览窗口；与服务端远程资源清单及缓存拦截保持一致。
+            // Android 不提供管理页面和本机独立预览窗口，且不打包构建期元数据 app/manifest.json；与服务端远程资源清单及缓存拦截保持一致。
             if (contentType == null || SEPARATELY_SERVED_RESOURCES.contains(source)
-                    || source.startsWith("management/") || source == "file-preview.html") return
+                    || source.startsWith("management/") || source == "file-preview.html" || source == "app/manifest.json") return
             resources << [source: source, path: source == "index.html" ? "/" : "/" + source, contentType: contentType]
         }
         resources.sort { a, b -> a.path <=> b.path }

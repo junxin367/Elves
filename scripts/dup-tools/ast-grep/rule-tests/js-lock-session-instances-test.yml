@@ -1,10 +1,36 @@
 id: js-lock-session-instances
 valid:
-  - 'import { buildInstanceSelectOption, listSessionInstanceOptions } from "../session/instances.js";'
-  - 'const options = listSessionInstanceOptions({ requireReady: true, includeBackend: true });'
-  - 'function buildInstanceSelectOptionList(items) { return items; }'
-  - 'export { buildInstanceSelectOptionList } from "./other.js";'
+  - 'import { listSessionInstanceOptions } from "./canonical";'
+  - 'const result = listSessionInstanceOptions(input);'
+  - 'const listSessionInstanceOptions = 1;'
+  - 'const api = { listSessionInstanceOptions() { return true; } };'
+  - 'function listSessionInstanceOptionsHelper(v) { return v; }'
 invalid:
-  - 'function listSessionInstanceOptions(opts) { return opts; }'
-  - 'const listSessionInstanceOptions = opts => opts;'
-  - 'export { listSessionInstanceOptions } from "../session/instances.js";'
+  - 'function listSessionInstanceOptions(v) { return v; }'
+  - 'export { listSessionInstanceOptions } from "./other.js";'
+  - 'export { alias as listSessionInstanceOptions };'
+---
+id: ts-lock-session-instances
+valid:
+  - 'import { listSessionInstanceOptions } from "./canonical";'
+  - 'const result = listSessionInstanceOptions(input);'
+  - 'declare function listSessionInstanceOptions(v: unknown): unknown;'
+  - 'export type { listSessionInstanceOptions } from "./types";'
+  - 'export { type listSessionInstanceOptions } from "./types";'
+  - 'function listSessionInstanceOptionsHelper(v: unknown): unknown { return v; }'
+invalid:
+  - 'export function listSessionInstanceOptions(v: unknown): unknown { return v; }'
+  - 'const listSessionInstanceOptions = ((v: unknown) => v) as (x: unknown) => unknown;'
+  - 'export { listSessionInstanceOptions } from "./other";'
+  - 'export { alias as listSessionInstanceOptions };'
+---
+id: tsx-lock-session-instances
+valid:
+  - 'import { listSessionInstanceOptions } from "./canonical";'
+  - 'export function Demo() { return <div>{String(listSessionInstanceOptions(1))}</div>; }'
+  - 'export type { listSessionInstanceOptions } from "./types";'
+invalid:
+  - 'export function listSessionInstanceOptions(v: unknown) { return v; }'
+  - 'export const listSessionInstanceOptions = (v: unknown) => v;'
+  - 'export { listSessionInstanceOptions } from "./other";'
+  - 'export { alias as listSessionInstanceOptions };'

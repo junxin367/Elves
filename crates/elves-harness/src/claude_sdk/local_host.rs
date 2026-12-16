@@ -1631,7 +1631,15 @@ pub(crate) fn terminate_process_tree(root: u32, expected_created: Option<u64>) {
 }
 
 #[cfg(not(windows))]
-pub(crate) fn terminate_process_tree(_root: u32, _expected_created: Option<u64>) {}
+pub(crate) fn terminate_process_tree(root: u32, expected_created: Option<u64>) {
+    // 非 Windows（含 macOS）统一委托 elves_core::process 递归优雅终止进程树：
+    // 先校验根进程启动指纹并快照后代，发送 SIGTERM 等待宽限期，超时后再按身份复验执行 SIGKILL 兜底。
+    let _ = elves_core::process::terminate_unix_process_tree(
+        root,
+        expected_created,
+        std::time::Duration::from_secs(2),
+    );
+}
 
 #[cfg(test)]
 mod tests {

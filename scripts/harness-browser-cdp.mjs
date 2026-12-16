@@ -3,6 +3,7 @@
  */
 
 import assert from "node:assert/strict";
+import { launchHeadlessBrowserProcess } from "./harness-browser-launcher.mjs";
 import "./harness-test-safety.mjs";
 
 export class CdpClient {
@@ -258,4 +259,68 @@ export class CdpClient {
       this.ws.close();
     } catch {}
   }
+}
+
+async function connectCdpSession(pageWsUrl, onClose, viewport = null) {
+  const cdp = new CdpClient(pageWsUrl);
+  try {
+    await cdp.send("Page.enable");
+    await cdp.send("Runtime.enable");
+    if (viewport) {
+      await cdp.send("Emulation.setDeviceMetricsOverride", {
+        width: viewport.width,
+        height: viewport.height,
+        deviceScaleFactor: viewport.deviceScaleFactor ?? 1,
+        mobile: viewport.mobile ?? false,
+      });
+    }
+  } catch (err) {
+    cdp.close();
+    await onClose();
+    throw err;
+  }
+
+  return {
+    cdp,
+    async close() {
+      cdp.close();
+      await onClose();
+    },
+  };
+}
+
+export async function openIsolatedCdpPage(launched, viewport = null) {
+  const page = await launched.openIsolatedPage();
+  return connectCdpSession(page.pageWsUrl, () => page.close(), viewport);
+}
+
+export async function launchHeadlessBrowser(exePath, { prefix = "elves-browser-", windowSize = "1280,860" } = {}) {
+  const launched = await launchHeadlessBrowserProcess({
+    executablePath: exePath,
+    prefix,
+    windowSize,
+  });
+  const session = await connectCdpSession(launched.pageWsUrl, () => launched.close());
+
+  return {
+    cdp: session.cdp,
+    openIsolatedPage(viewport = null) {
+      return openIsolatedCdpPage(launched, viewport);
+    },
+    close: session.close,
+  };
+}
+
+export async function waitForPageCondition(cdp, condition, { timeoutMs = 7000, intervalMs = 15, onTimeout = null } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const value = typeof condition === "function" ? await condition() : await cdp.eval(condition);
+    if (value) return value;
+    await new Promise(resolve => setTimeout(resolve, intervalMs));
+  }
+  if (typeof onTimeout === "function") {
+    throw new Error(await onTimeout());
+  }
+  const label = typeof condition === "function" ? condition.toString() : String(condition);
+  throw new Error(`等待真实页面条件超时：${label}\nexceptions=${JSON.stringify(cdp.exceptions)}`);
 }

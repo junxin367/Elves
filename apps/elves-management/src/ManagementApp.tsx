@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Button,
+  ConfirmDialog,
+  StateBlock,
+  ToastProvider,
+  ToastViewport,
+  showToast,
+} from "@elves/ui";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   KeyRound,
   Minimize2,
@@ -7,15 +16,15 @@ import {
   RefreshCw,
   Sun,
 } from "lucide-react";
-import {
-  HarnessButton,
-  HarnessIconButton,
-  HarnessStateBlock,
-  confirmAction,
-  installHarnessOverlayBridge,
-  showHarnessNotice,
-} from "@/components/harness";
 import { TooltipLayer } from "@/components/ui/tooltip-layer";
+import {
+  installManagerRuntime,
+  registerConfirmHost,
+  requestConfirm,
+  settleConfirmRequest,
+  shouldDeferEscapeToTooltip,
+  useConfirmQueue,
+} from "@/lib/manager-runtime";
 import { copyToClipboard } from "@/lib/utils";
 import {
   CompactionScreen,
@@ -35,14 +44,14 @@ import {
   type SettingsResult,
   type Status,
 } from "./management-screens";
-// 样式加载顺序与 Tailwind v4 层序（@layer theme, base, components, utilities）严格对齐：
+// 样式加载顺序与 Tailwind v4 层序（@layer tokens, theme, base, components, utilities）严格对齐：
 // 1) styles.css 声明层序与 Tailwind theme/base/utilities；
-// 2) virtual:harness-ui-components.css 将 Harness shared-ui.css 纳入 @layer components（位于 utilities 之前）；
-// 3) harness-bridge.css 在 @layer components 尾部映射主题变量与组件桥接，并在未分层尾段保留指针焦点抑制；
+// 2) @elves/ui/styles/workspace.css 提供共享组件与动效唯一真源；
+// 3) manager-theme.css 在 @layer components 尾部映射浅/深色 HSL 变量、4:6 缺省舞台与滚动条色板，并在未分层尾段保留指针焦点抑制；
 // 4) management.css 承载管理页未分层业务覆写。
 import "./styles.css";
-import "virtual:harness-ui-components.css";
-import "./components/harness/harness-bridge.css";
+import "@elves/ui/styles/workspace.css";
+import "./manager-theme.css";
 import "./management.css";
 import elvesLogoUrl from "../../../assets/harness/icons/elves-logo.svg";
 import elvesLogoLightUrl from "../../../assets/harness/icons/elves-logo-light.svg";
@@ -153,6 +162,17 @@ function standaloneInvoke() {
   return current.__TAURI__?.core?.invoke || current.__TAURI_INTERNALS__?.invoke || null;
 }
 
+function resolveNoticeHost(): HTMLElement | null {
+  if (typeof document === "undefined" || !document.body) return null;
+  const existing = document.getElementById("notice");
+  if (existing) return existing;
+  const host = document.createElement("div");
+  host.id = "notice";
+  host.className = "contents";
+  document.body.append(host);
+  return host;
+}
+
 function stringifyError(value: unknown): string {
   return value instanceof Error ? value.message : String(value);
 }
@@ -180,6 +200,9 @@ export function App() {
   const [pendingProxyToggles, setPendingProxyToggles] = useState<Partial<Record<ProxyToggleKey, boolean>>>({});
   const [savingProxyConfig, setSavingProxyConfig] = useState(false);
   const [reloadEpoch, setReloadEpoch] = useState(0);
+  const [noticeHost, setNoticeHost] = useState<HTMLElement | null>(() => resolveNoticeHost());
+  const confirmQueue = useConfirmQueue();
+  const activeConfirm = confirmQueue[0] ?? null;
 
   const revision = useRef("");
   const persisted = useRef<BackendSettings>(defaultSettings);
@@ -231,13 +254,16 @@ export function App() {
     });
   };
 
-  // 统一复用 Harness ui/notice.js 顶部通知条（#notice），废弃管理器独立 NoticeToast。
+  // 统一复用 @elves/ui Toast（顶部居中浮动）呈现通知，彻底移除旧原生 DOM 提示条。
   const showNotice = (title: string, value: unknown, failed = false) => {
     if (!alive.current) return;
     const text = stringifyError(value).trim();
     if (!text) return;
     if (failed && !initialized) setLoadFailed(true);
-    showHarnessNotice(title, text, failed);
+    const cleanTitle = title.trim();
+    const combined =
+      cleanTitle && text && !text.startsWith(cleanTitle) ? `${cleanTitle}：${text}` : text || cleanTitle;
+    showToast(combined, { variant: failed ? "error" : "default" });
   };
 
   const noteEdit = () => {
@@ -251,7 +277,8 @@ export function App() {
     setForm(value);
   };
 
-  useEffect(() => {
+  // 在首次绘制前同步 <html>.light / .dark 类名，消除浅色模式下 Portal（弹窗/浮层/Toast）首帧闪暗。
+  useLayoutEffect(() => {
     document.documentElement.classList.toggle("dark", theme === "dark");
     document.documentElement.classList.toggle("light", theme === "light");
     try {
@@ -543,7 +570,7 @@ export function App() {
     if (
       initialized &&
       hasUnsavedChanges() &&
-      !(await confirmAction(
+      !(await requestConfirm(
         "切换页面",
         "当前页面有尚未保存的修改，切换页面会放弃这些未保存修改，继续？",
         "放弃并切换",
@@ -597,7 +624,7 @@ export function App() {
     if (
       initialized &&
       hasUnsavedChanges() &&
-      !(await confirmAction(
+      !(await requestConfirm(
         "刷新配置",
         "刷新会重新读取最新配置，并放弃当前尚未保存的修改，继续？",
         "继续刷新",
@@ -696,7 +723,7 @@ export function App() {
     },
     clearLocalProxyLogs: async () => {
       if (
-        !(await confirmAction(
+        !(await requestConfirm(
           "清空代理日志",
           "将清空全部代理请求日志及报文内容，不可恢复。",
           "清空日志",
@@ -742,8 +769,19 @@ export function App() {
   };
 
   useEffect(() => {
-    return installHarnessOverlayBridge();
+    const cleanupRuntime = installManagerRuntime();
+    const cleanupConfirmHost = registerConfirmHost();
+    return () => {
+      cleanupConfirmHost();
+      cleanupRuntime();
+    };
   }, []);
+
+  useEffect(() => {
+    if (!noticeHost || !noticeHost.isConnected) {
+      setNoticeHost(resolveNoticeHost());
+    }
+  }, [noticeHost]);
 
   useEffect(() => {
     alive.current = true;
@@ -849,7 +887,8 @@ export function App() {
             : "代理未就绪";
 
   return (
-    <div className={`shell ${theme}`}>
+    <ToastProvider renderViewport={false} clearOnUnmount>
+      <div className={`shell ${theme}`}>
       <aside className="sidebar">
         <div className="brand">
           {/* 用户指定双主题品牌 Logo：浅色用 A2 晴空琉璃，深色用方案 A 主版。 */}
@@ -879,7 +918,7 @@ export function App() {
                       type="button"
                     >
                       <span className="nav-icon">
-                        <Icon className="h-4 w-4" aria-hidden="true" />
+                        <Icon className="h-[14px] w-[14px]" aria-hidden="true" />
                       </span>
                       <span className="nav-label">{label}</span>
                     </button>
@@ -919,42 +958,45 @@ export function App() {
                 </span>
               )
             ) : null}
-            <HarnessIconButton
+            <Button
               aria-label={theme === "dark" ? "切换到浅色主题" : "切换到深色主题"}
+              className="text-[16px]"
+              data-tooltip={theme === "dark" ? "切换到浅色" : "切换到深色"}
+              iconOnly
               onClick={() => setTheme((current) => (current === "dark" ? "light" : "dark"))}
               size="md"
-              title={theme === "dark" ? "切换到浅色" : "切换到深色"}
-              variant="outline"
+              variant="secondary"
             >
               {theme === "dark" ? <Sun aria-hidden="true" /> : <Moon aria-hidden="true" />}
-            </HarnessIconButton>
-            <HarnessButton
+            </Button>
+            <Button
               aria-label="刷新当前页面"
+              leadingIcon={<RefreshCw className="h-[1em] w-[1em]" aria-hidden="true" />}
               onClick={() => void run(refresh, "刷新失败")}
               variant="secondary"
             >
-              <RefreshCw aria-hidden="true" />
               刷新
-            </HarnessButton>
+            </Button>
           </div>
         </header>
-        {/* 用户要求整页独占缺省态（首次读取/配置读取失败）复用 Harness 共享 .ui-state-stage 置于主内容区 4/6 线，卡片内嵌缺省态保持原位。 */}
+        {/* 用户要求整页独占缺省态（首次读取/配置读取失败）复用共享 .ui-state-stage 置于主内容区 4/6 线，卡片内嵌缺省态保持原位。 */}
         <section className={initialized ? "screen" : "screen ui-state-stage"} key={`${page}-${reloadEpoch}`}>
           {!initialized ? (
-            <HarnessStateBlock
+            <StateBlock
+              className="ui-state-block"
               density="default"
               kind={loadFailed ? "error" : "loading"}
               title={loadFailed ? "配置读取失败" : "正在读取本地配置…"}
               description={loadFailed ? "请刷新后重试，或检查本地配置文件完整性。" : undefined}
               actions={
                 loadFailed ? (
-                  <HarnessButton
+                  <Button
                     size="sm"
                     variant="primary"
                     onClick={() => void run(refresh, "刷新失败")}
                   >
                     重试读取
-                  </HarnessButton>
+                  </Button>
                 ) : undefined
               }
             />
@@ -1001,7 +1043,31 @@ export function App() {
           )}
         </section>
       </main>
-      <TooltipLayer theme={theme} />
-    </div>
+        <TooltipLayer theme={theme} />
+        {activeConfirm ? (
+          <ConfirmDialog
+            key={activeConfirm.id}
+            open
+            title={activeConfirm.title}
+            description={activeConfirm.message}
+            tone={activeConfirm.danger ? "danger" : "info"}
+            confirmLabel={activeConfirm.action}
+            cancelLabel="取消"
+            className={activeConfirm.className}
+            onConfirm={() => settleConfirmRequest(activeConfirm.id, true)}
+            onCancel={() => settleConfirmRequest(activeConfirm.id, false)}
+            onOpenChange={(nextOpen, eventDetails) => {
+              if (nextOpen) return;
+              if (shouldDeferEscapeToTooltip(eventDetails)) {
+                eventDetails.cancel();
+                return;
+              }
+              settleConfirmRequest(activeConfirm.id, false);
+            }}
+          />
+        ) : null}
+        {noticeHost ? createPortal(<ToastViewport portal={false} />, noticeHost) : null}
+      </div>
+    </ToastProvider>
   );
 }

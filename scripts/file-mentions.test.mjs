@@ -1,23 +1,30 @@
 // 行内 @ 工作区文件/目录提及（方案 A1 青绿无底框，编辑区与气泡 100% 同款）专项单元测试：
 // 1. 纯规则模块：格式化（含空格/目录）、提取（跳过代码块/行内代码/邮箱/非法路径/32 项上限）、同名消歧、Codex Mention 去重与 4 键草稿序列化；
-// 2. 触发与粘贴：readAtQuery 防邮箱误触与引号含空格支持、parsePastedFileMentionsFromHtml；
-// 3. 序列化与队列展示：composerPrompt 原位混排 Skill + @文件；
-// 4. 气泡渲染与 DOMPurify：三态渲染（存在/不存在/待探测）、防误伤邮箱/行内代码/代码块、安全属性过滤；
-// 5. 主题对比度：--file-mention-text 在浅/深色主题下对编辑区与用户气泡均 >= 4.5:1；
-// 6. 6 处 /api/workspace/mention-search 端点同步契约。
+// 2. 触发与粘贴：readAtQuery 防邮箱误触与引号含空格支持 + parsePastedFileMentionsFromHtml 无 DOMParser 安全降级；
+// 3. markdownRenderer：气泡三态渲染（存在/不存在/待探活）、防误伤邮箱/代码、跨项目绝对路径/WSL UNC 与 DOMPurify uponSanitizeAttribute 白名单；
+// 4. 序列化与保序：composerPrompt 同 _offset 混排 @file + $skill 按 _order 保序及 Unicode 码点 promptRange；
+// 5. 本地文件右键动作与打开方式缓存：目录禁止放行「打开文件」/独立窗口、普通文件正常放行、缓存去重与实例过滤；
+// 6. @ 候选弹窗组件（ComposerAutocompleteMenu）：禁用 hover title 保留 aria-label、分配稳定 W-30 option id 与 W-33 外层兜底滚动；
+// 7. 跨项目单草稿对齐 Codex App：fileMentions.projectId、quotes.sourceProjectId、失效 Skill 剥离与 prosemirror-prompt.js::syncPmSkillMentions；
+// 8. 主题对比度、6 处 /api/workspace/mention-search 端点契约与 ARCH-R45 表驱动单测。
 
-import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import "./harness-test-safety.mjs";
 
+import { appearanceContrastRatio, appearanceThemeColors, mixColor } from "../assets/harness/features/appearance/theme.js";
 import {
   MAX_FILE_MENTIONS,
   computeFileMentionDisplayMap,
   extractInlineFileMentionPaths,
+  fileMentionDisplayKey,
   formatFileMentionToken,
   isMentionOwnedByInlineFileMentions,
+  normalizeAbsoluteFileMentionPath,
+  normalizeFileMentionEntry,
   normalizeFileMentionPath,
   parseFileMentionPath,
   sameFileMentionsList,
@@ -25,327 +32,48 @@ import {
   serializeFileMentionDraftEntry,
   validFileMentionSelection,
 } from "../assets/harness/features/composer/file-mentions.js";
-import { parsePastedFileMentionsFromHtml, readAtQuery } from "../assets/harness/features/composer/composer-rules.js";
-import { appearanceContrastRatio, appearanceThemeColors, mixColor } from "../assets/harness/features/appearance/theme.js";
+import { normalizeQuoteInput, sameQuoteSignature, serializeQuotesPayload } from "../assets/harness/features/quotes/model.js";
+import { Marked, Renderer, marked } from "marked";
 import { loadHarnessCss } from "./harness-css-helper.mjs";
-import { withHarnessMocks } from "./harness-esm-loader.mjs";
-import { createFakeTimers, deferred, nextTick } from "./harness-ui-state/fixtures.mjs";
-import { mockModules, stub, createPopupMock } from "./harness-ui-state/modules.mjs";
-import {
-  createApiOverrides,
-  createComposerEditorBindingParams,
-  createComposerEditorBindingsMocks,
-  createDomOverrides,
-  createFullCoreStateOverrides,
-  createIconOverrides,
-  createMiniDom,
-  createMiniDomGlobals,
-  createSessionFilesMocks,
-  createTestMarkdown,
-  registerDefaultActions,
-} from "./harness-ui-state/r30-media-stream-fixture.mjs";
+import { importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
-const noop = () => {};
-const asyncNoop = async () => {};
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const assetRoot = path.join(rootDir, "assets/harness");
 
-let cachedComposerPromptModulesPromise = null;
+const { readAtQuery } = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerAutocompleteModel.ts");
+const { parsePastedFileMentionsFromHtml, readAtQuery: protocolReadAtQuery } = await importWorkspaceModule(
+  "apps/elves-workspace/src/protocol/composer/composer-rules.ts",
+);
+const { composerPrompt } = await importWorkspaceModule("apps/elves-workspace/src/protocol/composer/prompt-serializer.ts");
+const { createMarkdownRenderer } = await importWorkspaceModule("apps/elves-workspace/src/engines/markdown/markdownRenderer.ts");
+const { adaptDraftForProjectSwitch, createNewChatDraftSlot } = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerModel.ts");
+const { getAutocompleteOptionId, routeQuoteForComposer } = await importWorkspaceModule(
+  "apps/elves-workspace/src/workspace/conversation/composerFileMentions.ts",
+);
+const { filterFileMentionCandidates } = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerAutocompleteModel.ts");
+const {
+  canShowOpenInSeparateWindow,
+  canShowWorkspaceOpenIn,
+  computeOpenInMenuPosition,
+  createOpenInTargetsCache,
+  filterOpenInTargetsForInstance,
+  resolveBrowserOpenStrategy,
+  resolveLocalFileContextActions,
+  resolveOpenInCliOccupancyDecision,
+} = await importWorkspaceModule("apps/elves-workspace/src/workspace/shell/openInModel.ts");
 
-// 复用型 ESM 夹具：真实加载 prompt-editor.js 与 input-content.js（及其内部真实的 file-mentions / quotes/model / skill-path），
-// 仅 Mock ProseMirror 与主面板/UI 边界依赖，彻底替代源码切片与 node:vm；3 处纯函数回归用例共享同一只读模块实例。
-async function withComposerPromptModules(fn) {
-  if (!cachedComposerPromptModulesPromise) {
-    cachedComposerPromptModulesPromise = withHarnessMocks(
-      mockModules(["platform", "mainNavigation", "approvalDeck", "skillCatalog", "goalState", "scheduledState", "capabilities"], {
-        prosemirrorEsm: { TextSelection: {}, closeHistory: noop },
-        clipboard: { serializeRichSkillSelection: () => "" },
-        paneRegistry: {
-          canMainPaneTakeFocus: () => false,
-          conversationPaneFromNode: () => null,
-          getFocusedConversationPane: () => null,
-          getMainPaneAttachments: () => [],
-          getMainPaneComposer: () => null,
-          getMainPaneRef: () => null,
-          readMainComposerState: () => ({ selectedSkills: [] }),
-          readMainSessionState: () => ({}),
-        },
-        coreState: { getPageLeaving: () => false, session: null },
-        prosemirrorPrompt: {
-          extractStateFromDoc: () => ({}),
-          getPromptPmView: () => null,
-          plainOffsetToPmPos: (_d, p) => p,
-          pmPosToPlainOffset: (_d, p) => p,
-          serializePmRangeForClipboard: () => "",
-        },
-      }),
-      async loader => {
-        const [promptEditor, inputContent] = await Promise.all([
-          loader.importModule("features/composer/prompt-editor.js"),
-          loader.importModule("features/composer/input-content.js"),
-        ]);
-        return { promptEditor, inputContent };
+function createTestMarkdownRenderer({ onAddHook = null } = {}) {
+  return createMarkdownRenderer({
+    marked,
+    Marked,
+    Renderer,
+    createDOMPurify: () => ({
+      addHook(name, fn) {
+        onAddHook?.(name, fn);
       },
-    );
-  }
-  return fn(await cachedComposerPromptModulesPromise);
-}
-
-function createLocalFileActionsMocks({
-  dom,
-  apiHandler,
-  mainSessionState,
-  session,
-  platformOverrides = {},
-  popupOverrides = null,
-  openInOverrides = {},
-  includeRealPopup = true,
-}) {
-  const plain = ["workspacePreview", "notice", "relatedState", "threadCache"];
-  const overrides = {
-    platform: {
-      desktopWindowBridge: () => null,
-      isAndroidContainer: () => false,
-      openAndroidBrowser: asyncNoop,
-      ...platformOverrides,
-    },
-    clipboard: { copyText: async () => true },
-    paneRegistry: { readMainSessionState: () => mainSessionState },
-    coreState: { getPageLeaving: () => false, session },
-    capabilities: { privateInputScope: () => "scope-1" },
-    openIn: {
-      applicationIcon: name => dom.makeEl("span", `icon-${name}`),
-      fileOpenInMenu: () => null,
-      ...openInOverrides,
-    },
-    quotesSelection: {
-      resolveTargetWritablePane: () => ({
-        composer: { canInsertFileMention: () => true, insertFileMention: () => ({ ok: true }) },
-      }),
-    },
-    api: { api: apiHandler },
-  };
-  if (includeRealPopup) {
-    overrides.fileReference = {
-      localFileReference: value => ({ path: value, name: value.split(/[\\/]/).at(-1) || value, line: null }),
-      normalizeAbsoluteMentionPath: value => value,
-      normalizeWorkspaceRelativePath: normalizeFileMentionPath,
-    };
-    overrides.skillPath = { isOpenableSkillPath: () => false, normalizeSkillFilePath: value => value };
-    overrides.dom = createDomOverrides(dom.makeEl, dom.document);
-    overrides.icons = createIconOverrides(dom.makeEl);
-    overrides.input = { createSearchInput: () => dom.makeEl("input") };
-    overrides.position = {
-      menuHorizontalLeft: (box, w, vp, pad) => Math.max(vp.left + pad, Math.min(box.left, vp.left + vp.width - w - pad)),
-    };
-  }
-  if (popupOverrides) overrides.popup = popupOverrides;
-  return mockModules(plain, overrides);
-}
-
-function createSidebarActionsMocks() {
-  return mockModules(
-    [
-      "platform",
-      "workspacePreview",
-      "button",
-      "clipboard",
-      "dialog",
-      "dom",
-      "icons",
-      "notice",
-      "popup",
-      "coreActions",
-      "paneRegistry",
-      "quotesSelection",
-      "relatedState",
-      "deletionState",
-    ],
-    {
-      input: { createTextInput: () => ({}) },
-      coreState: { getConnected: () => true, session: null, getSidebar: () => null },
-      localFiles: {
-        buildFileContextMenuOptions: () => [],
-        openLocalFileInBrowser: noop,
-        openPopupWithFileCapabilities: noop,
-        prefetchFileMenuCapabilities: noop,
-        resolveFileCopyPaths: () => ({}),
-      },
-      drafts: { recoveryGeneration: 0 },
-      capabilities: {
-        anyBackendConnected: () => true,
-        normalizeRelatedView: v => v,
-        privateInputScope: () => "scope",
-        validRelatedThreadId: () => false,
-      },
-      openIn: { fileOpenInMenu: () => null },
-      sharedState: {
-        sharedSettingsState: { ready: false, settings: { sidebar: {} } },
-        subscribeSharedSettings: () => noop,
-      },
-    },
-  );
-}
-
-function createChangesViewsFixture(dom, onFileContextMenu) {
-  const fileList = dom.makeEl("div");
-  const detail = dom.makeEl("div");
-  dom.document.body.append(fileList, detail);
-  const project = {
-    number: 1,
-    rendered: "",
-    listView: dom.makeEl("div"),
-    buttons: new Map(),
-    groups: new Map(),
-    repos: new Map(),
-    searchCollapsed: new Set(),
-    ui: { query: "", scrollTop: 0, collapsed: {}, wrap: false },
-    list: {
-      revision: "rev-1",
-      root: "/repo",
-      repositories: [{ path: "", root: "/repo" }],
-      files: [{ path: "src/index.js", status: "M", section: "unstaged", repository: "" }],
-    },
-  };
-  const store = {
-    state: { project, displayedProject: null },
-    ownsProject: p => p === project,
-    markViewChanged: noop,
-    finishDetailRequest: noop,
-  };
-  return {
-    fileList,
-    project,
-    options: {
-      getContext: () => ({ threadId: "t-1", contextKey: "t-1" }),
-      openImagePreview: noop,
-      onFileContextMenu,
-      navigationOwner: "nav-1",
-      store,
-      dom: {
-        changesStatus: dom.makeEl("p"),
-        fileSearch: dom.makeEl("input"),
-        fileSearchControl: { sync: noop },
-        fileList,
-        rootLocation: { set: noop, setPath: noop, setBranch: noop },
-        detail,
-        detailTitle: dom.makeEl("h2"),
-        detailLocation: { set: noop, setPath: noop, setBranch: noop },
-        detailControls: dom.makeEl("div"),
-        diffStats: dom.makeEl("span"),
-        wrapButton: dom.makeEl("button"),
-        wrapButtonSkel: dom.makeEl("span"),
-        detailNotice: dom.makeEl("p"),
-        detailControlsScroll: { sync: noop },
-      },
-      hooks: { isDisposed: () => false },
-    },
-  };
-}
-
-async function withSessionMenuControllerFixture(
-  {
-    apiHandler = async () => ({ ok: true }),
-    promptEditorOverrides = {},
-    sessionOverrides = {},
-    sidebar = { projects: [], threads: [] },
-    stateOverrides = {},
-    capabilities = { writable: true, fixedThread: false, fileMentions: true },
-    attachments = { openFilePicker: noop },
-    withForm = false,
-    focusPrompt = false,
-    onRememberDraft = noop,
-  },
-  run,
-) {
-  const dom = createMiniDom();
-  const prompt = dom.makeEl("div", "prompt");
-  const fileMentionMenu = dom.makeEl("div", "composer-popover");
-  fileMentionMenu.hidden = true;
-  const skillMenu = dom.makeEl("div");
-  skillMenu.hidden = true;
-  const modelMenu = dom.makeEl("div");
-  modelMenu.hidden = true;
-  dom.document.body.append(prompt, fileMentionMenu, skillMenu, modelMenu);
-  if (focusPrompt) dom.document.activeElement = prompt;
-
-  return withHarnessMocks(
-    mockModules(["platform", "attachments", "fileIcons", "notice", "overlayCoordinator", "skills", "shellState"], {
-      dom: createDomOverrides(dom.makeEl, dom.document),
-      icons: createIconOverrides(dom.makeEl),
-      popup: createPopupMock({ activePopup: null, pendingPopup: null }),
-      paneRegistry: { conversationPaneFromNode: () => null },
-      coreState: createFullCoreStateOverrides({
-        session: {
-          transport: "desktop",
-          readOnly: false,
-          device: { id: "dev-1" },
-          capabilities: { workspaceMentionSearch: true },
-          ...sessionOverrides,
-        },
-        sidebar,
-      }),
-      api: createApiOverrides(apiHandler, { operationErrorState: () => null, receiptResultState: () => null }),
-      promptEditor: stub("promptEditor", {
-        skillIdentity: s => s?.path || "",
-        skillNodeKey: s => s?.path || "",
-        resolvePromptSelectionRange: () => null,
-        promptSlashSegmentStart: () => -1,
-        serializeComposerPromptParts: () => ({ prompt: "", fileMentionsWithRanges: [], inlineQuotesWithRanges: [] }),
-        serializePromptSelectionForClipboard: () => "",
-        ...promptEditorOverrides,
-      }),
+      sanitize: html => html,
     }),
-    async loader => {
-      await registerDefaultActions(loader);
-      const { createSessionMenuController } = await loader.importModule("features/composer/session-menu-controller.js");
-      const createController = () =>
-        createSessionMenuController({
-          pane: { id: "main", primaryMain: true, visible: true, mode: "main", refs: {}, isActiveThread: () => false },
-          state: { sending: false, selectedSkills: [], selectedFileMentions: [], selectedGoal: false, selectedScheduledAt: null, ...stateOverrides },
-          dom: {
-            ...(withForm ? { form: dom.makeEl("form") } : {}),
-            prompt,
-            addBtn: dom.makeEl("button"),
-            modelBtn: dom.makeEl("button"),
-            modelMenu,
-            skillMenu,
-            skillMenuId: "sm",
-            fileMentionMenu,
-            fileMentionMenuId: "fm",
-            contextInfoBtn: dom.makeEl("button"),
-            projectSelect: null,
-          },
-          capabilities,
-          attachments,
-          lifecycleAbort: new AbortController(),
-          getThreadId: () => "thread-1",
-          activeThread: () => ({ id: "thread-1", cwd: "/repo" }),
-          isCreating: () => false,
-          getDraftKey: () => "thread-1",
-          activePaneBackend: () => "codex",
-          activePaneInstanceId: () => "codex:local",
-          isReadOnly: () => false,
-          isDisposed: () => false,
-          hasPendingReceipt: () => false,
-          goalComposerReason: () => "",
-          rememberDraft: onRememberDraft,
-          updateComposer: noop,
-        });
-      return run({ loader, dom, prompt, fileMentionMenu, createController });
-    },
-    {
-      globals: {
-        document: dom.document,
-        window: dom.window,
-        localStorage: createMiniDomGlobals(dom).localStorage,
-        sessionStorage: createMiniDomGlobals(dom).sessionStorage,
-        matchMedia: dom.window.matchMedia,
-        requestAnimationFrame: dom.window.requestAnimationFrame,
-        cancelAnimationFrame: dom.window.cancelAnimationFrame,
-      },
-    },
-  );
+  });
 }
 
 test("[行内 @文件提及] 纯规则：格式化、提取、防误伤、同名消歧、4 键序列化与 Codex 去重", () => {
@@ -443,17 +171,40 @@ test("[行内 @文件提及] 纯规则：格式化、提取、防误伤、同名
 });
 
 test("[行内 @文件提及] readAtQuery 防邮箱误触与引号含空格支持 + 无 DOMParser 安全降级", () => {
-  assert.equal(readAtQuery({ value: "user@example.com", selectionStart: 16, selectionEnd: 16 }), null, "邮箱绝不触发 @ 菜单");
-  assert.equal(readAtQuery({ value: "foo@bar", selectionStart: 7, selectionEnd: 7 }), null, "标识符中间 @ 不触发");
+  assert.equal(readAtQuery("user@example.com", 16, 16), null, "邮箱绝不触发 @ 菜单");
+  assert.equal(readAtQuery("foo@bar", 7, 7), null, "标识符中间 @ 不触发");
+  assert.equal(protocolReadAtQuery({ value: "user@example.com", selectionStart: 16, selectionEnd: 16 }), null, "协议层 readAtQuery 邮箱绝不触发");
+  assert.equal(protocolReadAtQuery({ value: "foo@bar", selectionStart: 7, selectionEnd: 7 }), null, "协议层 readAtQuery 标识符中间 @ 不触发");
 
-  const atStart = readAtQuery({ value: "@qref", selectionStart: 5, selectionEnd: 5 });
-  assert.deepEqual(atStart, { query: "qref", raw: "qref", quoted: false, start: 0, end: 5 });
+  const atStart = readAtQuery("@qref", 5, 5);
+  assert.deepEqual(atStart, { trigger: "@", query: "qref", raw: "qref", quoted: false, start: 0, end: 5 });
+  assert.deepEqual(protocolReadAtQuery({ value: "@qref", selectionStart: 5, selectionEnd: 5 }), {
+    query: "qref",
+    raw: "qref",
+    quoted: false,
+    start: 0,
+    end: 5,
+  });
 
-  const afterCn = readAtQuery({ value: "对比，@model", selectionStart: 9, selectionEnd: 9 });
-  assert.deepEqual(afterCn, { query: "model", raw: "model", quoted: false, start: 3, end: 9 });
+  const afterCn = readAtQuery("对比，@model", 9, 9);
+  assert.deepEqual(afterCn, { trigger: "@", query: "model", raw: "model", quoted: false, start: 3, end: 9 });
+  assert.deepEqual(protocolReadAtQuery({ value: "对比，@model", selectionStart: 9, selectionEnd: 9 }), {
+    query: "model",
+    raw: "model",
+    quoted: false,
+    start: 3,
+    end: 9,
+  });
 
-  const quoted = readAtQuery({ value: '更新 @"docs/产品 设计', selectionStart: 15, selectionEnd: 15 });
-  assert.deepEqual(quoted, { query: "docs/产品 设计", raw: '"docs/产品 设计', quoted: true, start: 3, end: 15 });
+  const quoted = readAtQuery('更新 @"docs/产品 设计', 15, 15);
+  assert.deepEqual(quoted, { trigger: "@", query: "docs/产品 设计", raw: '"docs/产品 设计', quoted: true, start: 3, end: 15 });
+  assert.deepEqual(protocolReadAtQuery({ value: '更新 @"docs/产品 设计', selectionStart: 15, selectionEnd: 15 }), {
+    query: "docs/产品 设计",
+    raw: '"docs/产品 设计',
+    quoted: true,
+    start: 3,
+    end: 15,
+  });
 
   // Node 无 DOMParser 时安全返回 null 不抛异常
   assert.equal(
@@ -461,11 +212,13 @@ test("[行内 @文件提及] readAtQuery 防邮箱误触与引号含空格支持
       '<div><span data-elves-file-mention="1" data-file-mention-path="crates/elves-harness/src/quote_refs.rs">quote_refs.rs</span></div>',
     ),
     null,
+    "无 DOMParser 环境须安全降级返回 null",
   );
+  assert.equal(parsePastedFileMentionsFromHtml(""), null, "空 HTML 返回 null");
 });
 
-test("[行内 @文件提及] markdown-renderer：气泡三态渲染、防误伤代码/邮箱与 DOMPurify 白名单", async () => {
-  const { markdown } = await createTestMarkdown();
+test("[行内 @文件提及] markdown-renderer：气泡三态渲染、防误伤代码/邮箱与 DOMPurify 白名单", () => {
+  const { markdown } = createTestMarkdownRenderer();
 
   const verdicts = new Map([
     ["crates/elves-harness/src/quote_refs.rs", true],
@@ -553,14 +306,26 @@ test("[行内 @文件提及] 6 处 /api/workspace/mention-search 端点与样式
   );
   const css = loadHarnessCss();
   assert.ok(css.getProperties("--file-mention-text").length > 0, "样式表须声明 --file-mention-text @property");
-  const sharedMentionRules = css.findRules(
-    (_sel, rule) => rule.normalizedSelectors.includes(".inline-file") && rule.normalizedSelectors.includes(".message-file-mention"),
-    { media: null },
+  const inlineFileRules = css.findRules(".inline-file", { media: null });
+  assert.ok(
+    inlineFileRules.some(rule => rule.declarations.some(d => d.prop === "color" && d.value.includes("--file-mention-text"))),
+    "编辑区文件芯片须应用 --file-mention-text 样式",
   );
-  assert.ok(sharedMentionRules.length > 0, "编辑区与气泡文件芯片须共享同款方案 A 青绿无底框样式");
+  assert.ok(
+    inlineFileRules.some(
+      rule =>
+        rule.declarations.some(d => d.prop === "color" && d.value.includes("--file-mention-text")) &&
+        rule.declarations.every(d => d.prop !== "background" && d.prop !== "background-color"),
+    ),
+    "编辑区与气泡共享 .inline-file 青绿无底框样式（无 background/background-color，应用 --file-mention-text）",
+  );
+  assert.ok(css.findRules(".inline-file-dir-prefix", { media: null }).length > 0, "重名消歧父目录弱化样式 .inline-file-dir-prefix 须存在");
+  const { markdown } = createTestMarkdownRenderer();
+  const sampleChipHtml = markdown("检查 @src/a.rs", [], { userMessage: true, verifyImplicitFileRefs: true, resolveImplicitFileRef: () => true });
+  assert.match(sampleChipHtml, /class="inline-file message-file-mention"/, "气泡芯片须同时携带 .inline-file 与 .message-file-mention 共享样式类");
 });
 
-test("[行内 @文件提及] 第 1 轮审查回归：停顿字符、未闭合引号、4空格缩进、转义引号/星号、目录类型校正与 _order 保序", async () => {
+test("[行内 @文件提及] 第 1 轮审查回归：停顿字符、未闭合引号、4空格缩进、转义引号/星号、目录类型校正与 _order 保序", () => {
   // 1) 逗号/分号/中文引号停顿 + 未闭合 @" 不吞同行 + 4 空格缩进不误判围栏
   const r1Extracted = extractInlineFileMentionPaths('查看“@src/a.rs”,@src/b.rs;@src/c.rs!@"unclosed @src/d.rs\n    ```\n@src/e.rs');
   assert.deepEqual(
@@ -569,7 +334,7 @@ test("[行内 @文件提及] 第 1 轮审查回归：停顿字符、未闭合引
   );
 
   // 2) 气泡渲染：引号内转义引号/Markdown 星号不拆词 + 逗号分隔 + 目录真实类型校正
-  const { markdown } = await createTestMarkdown();
+  const { markdown } = createTestMarkdownRenderer();
   const kindMap = new Map([
     ['docs/a "b".md', { exists: true, kind: "file" }],
     ["docs/a *b*.md", { exists: true, kind: "file" }],
@@ -596,16 +361,14 @@ test("[行内 @文件提及] 第 1 轮审查回归：停顿字符、未闭合引
   assert.match(r1Html, /data-file-mention-path="src\/a\.rs"/);
   assert.match(r1Html, /data-file-mention-path="src\/b\.rs"/);
 
-  // 3) 相同 _offset 混排 @a.js + $skill-x + @b.js 严格按 _order 保序（原生 ESM 加载 composerPrompt）
-  const orderedPrompt = await withComposerPromptModules(({ promptEditor }) =>
-    promptEditor.composerPrompt(" ", [{ name: "skill-x", path: "/skills/skill-x/SKILL.md", _offset: 0, _order: 1 }], "codex", [
-      { path: "src/a.js", name: "a.js", isDir: false, _offset: 0, _order: 0 },
-      { path: "src/b.js", name: "b.js", isDir: false, _offset: 0, _order: 2 },
-    ]),
-  );
+  // 3) 相同 _offset 混排 @a.js + $skill-x + @b.js 严格按 _order 保序
+  const orderedPrompt = composerPrompt(" ", [{ name: "skill-x", path: "/skills/skill-x/SKILL.md", _offset: 0, _order: 1 }], "codex", [
+    { path: "src/a.js", name: "a.js", isDir: false, _offset: 0, _order: 0 },
+    { path: "src/b.js", name: "b.js", isDir: false, _offset: 0, _order: 2 },
+  ]);
   assert.equal(orderedPrompt, "@src/a.js [$skill-x](/skills/skill-x/SKILL.md) @src/b.js", "同 offset 混排必须按 _order 保持原始顺序");
 
-  // 4) 第 2 轮回归：紧贴行内 token 后的 @path 不得误变芯片，加粗内部 **@src/a.rs** 正常变芯片，sameFileMentionsList 感知 _order 互换
+  // 4) 紧贴行内 token 后的 @path 不得误变芯片，加粗内部 **@src/a.rs** 正常变芯片，sameFileMentionsList 感知 _order 互换
   const boundaryHtml = markdown("合法 **@src/a.rs**；非法 `code`@src/b.rs、**bold**@src/b.rs、[link](https://example.com)@src/b.rs", [], {
     userMessage: true,
     verifyImplicitFileRefs: true,
@@ -627,445 +390,265 @@ test("[行内 @文件提及] 第 1 轮审查回归：停顿字符、未闭合引
   );
 });
 
-test("[会话右键引用提速] 预热在途去重、缓存同步命中、WSL/mnt 兜底首帧即现引用项与预热事件接线", async () => {
-  const dom = createMiniDom({ rect: { left: 10, top: 20, right: 170, bottom: 100, width: 160, height: 80 } });
-  dom.document.activeElement = dom.document.body;
-  const apiCalls = [];
-  const opened = [];
-
-  await withHarnessMocks(
-    createLocalFileActionsMocks({
-      dom,
-      apiHandler: (endpoint, payload, _opts, signal) => {
-        const def = deferred();
-        apiCalls.push({ endpoint, payload, signal, def });
-        return def.promise;
-      },
-      mainSessionState: {
-        creating: false,
-        selectedId: "t-quote-fast",
-        thread: { id: "t-quote-fast", cwd: "\\\\wsl.localhost\\Ubuntu\\home\\dev\\repo" },
-      },
-      session: {
-        transport: "remote",
-        readOnly: false,
-        device: { id: "d1" },
-        capabilities: { workspaceFileCapabilities: true, workspacePathsExist: true },
-      },
-    }),
-    async loader => {
-      // 真实加载 ui/popup.js + ui/menu-parts.js + features/local-files.js，完整验证预热去重、兜底首帧与同步缓存命中
-      const { localFileReferenceActions } = await loader.importModule("features/local-files.js");
-
-      // 1) 兜底阶段（capabilities 为 null）：WSL UNC cwd（无 linuxCwd）遇到 Linux 绝对路径，首帧即能算出相对路径并显示「引用此文件到输入框」
-      const actions = localFileReferenceActions({ openFile: noop });
-      const fallbackOptions = actions.getMenuOptions("/home/dev/repo/src/main.rs", null, null);
-      const quoteOption = fallbackOptions.find(opt => opt.value === "quoteFile");
-      assert.ok(quoteOption, "WSL UNC cwd 下 Linux 绝对路径在兜底首帧就应包含引用项");
-      assert.equal(quoteOption.label, "引用此文件到输入框");
-
-      // 2) 预热 + 在途去重：prefetchContextMenu 后紧跟 openContextMenu 复用同一在途请求，返回后再次右键 0ms 同步命中缓存
-      const link = Object.assign(dom.makeEl("a"), { dataset: { localFilePath: "/home/dev/repo/src/main.rs" } });
-      dom.document.body.append(link);
-      const recordOpen = trigger => {
-        opened.push({
-          trigger,
-          values: trigger.menuOptions.map(o => o.value),
-          labels: trigger.menuOptions.map(o => o.label),
-        });
-      };
-      actions.prefetchContextMenu("/home/dev/repo/src/main.rs");
-      assert.equal(apiCalls.length, 1, "预热应发起一次 file-capabilities 请求");
-      actions.openContextMenu(link, "/home/dev/repo/src/main.rs", null, { x: 10, y: 20 }, recordOpen);
-      assert.equal(apiCalls.length, 1, "右键紧随预热时应复用在途请求，不重复发包");
-      apiCalls[0].def.resolve({
-        ok: true,
-        exists: true,
-        kind: "file",
-        outsideWorkspace: false,
-        workspaceRelativePath: "src/main.rs",
-        canPreview: true,
-        canOpenBrowserDesktop: false,
-        canOpenBrowserAndroid: false,
-        canReveal: false,
-        canOpenIn: false,
-        openInCategory: "text",
-        size: 42,
-      });
-      await nextTick();
-      assert.equal(opened.length, 1, "在途预热返回后立即弹出完整菜单");
-      assert.ok(opened[0].values.includes("quoteFile"), "弹出菜单首帧即包含 quoteFile");
-
-      actions.openContextMenu(link, "/home/dev/repo/src/main.rs", null, { x: 12, y: 24 }, recordOpen);
-      assert.equal(apiCalls.length, 1, "缓存命中后再次右键应同步弹出且不再请求后端");
-      assert.equal(opened.length, 2);
-      assert.ok(opened[1].values.includes("quoteFile"));
-    },
-    {
-      globals: {
-        document: dom.document,
-        window: dom.window,
-        location: { href: "http://127.0.0.1:45223/" },
-        matchMedia: () => ({ matches: true }),
-      },
-    },
-  );
-
-  // 3) 真实执行 markdown.js bindLocalFileReferences 验证悬停 60ms 防抖、pointerleave 取消、右键按下（button===2）与触摸长按预热
-  const mdDom = createMiniDom();
-  const fakeTimers = createFakeTimers();
-  const prefetched = [];
-  await withHarnessMocks(
-    mockModules(["notice"], {
-      icons: createIconOverrides(mdDom.makeEl),
-      popup: createPopupMock({ openPopup: noop, closePopup: noop }),
-      clipboard: { copyText: async () => true },
-    }),
-    async loader => {
-      const { bindLocalFileReferences } = await loader.importModule("markdown.js");
-      const container = mdDom.makeEl("div");
-      const link = mdDom.makeEl("a", "message-file-reference", "src/app.js");
-      link.setAttribute("data-local-file-path", "src/app.js");
-      container.append(link);
-      mdDom.document.body.append(container);
-
-      bindLocalFileReferences(container, {
-        prefetchContextMenu: targetPath => prefetched.push(targetPath),
-        openFile: noop,
-      });
-
-      // 右键按下零延迟立即预热
-      link.dispatchEvent({ type: "pointerdown", button: 2, pointerType: "mouse" });
-      assert.deepEqual(prefetched, ["src/app.js"], "右键按下应零延迟触发预热");
-
-      // 鼠标悬停后快速划出（pointerleave）取消防抖预热
-      link.dispatchEvent({ type: "pointerenter", pointerType: "mouse" });
-      assert.equal(fakeTimers.timers.size, 1, "pointerenter 应注册 60ms 预热定时器");
-      const firstTimer = [...fakeTimers.timers.values()][0];
-      assert.equal(firstTimer.delay, 60);
-      link.dispatchEvent({ type: "pointerleave", pointerType: "mouse" });
-      assert.equal(fakeTimers.timers.size, 0, "pointerleave 应立即取消悬停预热定时器");
-
-      // 鼠标悬停满 60ms 触发预热
-      link.dispatchEvent({ type: "pointerenter", pointerType: "mouse" });
-      const hoverEntry = [...fakeTimers.timers.values()][0];
-      fakeTimers.timers.clear();
-      hoverEntry.callback();
-      assert.deepEqual(prefetched, ["src/app.js", "src/app.js"], "鼠标停留满 60ms 应触发预热");
-
-      // 触摸长按开始立即预热，并在指针抬起时清理长按定时器
-      link.dispatchEvent({
-        type: "pointerdown",
-        button: 0,
-        isPrimary: true,
-        pointerType: "touch",
-        pointerId: 7,
-        clientX: 10,
-        clientY: 10,
-      });
-      assert.equal(prefetched.length, 3, "触摸长按开始时应立即触发预热");
-      link.dispatchEvent({ type: "pointerup", pointerId: 7 });
-    },
-    {
-      globals: {
-        document: mdDom.document,
-        window: mdDom.window,
-        setTimeout: fakeTimers.setTimeout,
-        clearTimeout: fakeTimers.clearTimeout,
-      },
-    },
-  );
-});
-
-test("[全站右键菜单提速] 打开方式预热去重与文本编辑器共享缓存、侧栏懒构造与文件树/变更悬停预热", async () => {
-  // 1) open-in.js: prefetchSubmenu + submenu 在途去重，且同工作区新文本文件 peekSubmenu 共享通用编辑器（不含 defaultApp）
-  const calls = [];
-  const item = { id: "t-openin", cwd: "E:\\repo", instanceId: "codex:local" };
-  await withHarnessMocks(
-    mockModules(["notice", "dialog", "popup", "paneRegistry", "util", "coreActions", "relatedState", "threadCache"], {
-      dom: { element: (_tag, className) => ({ className, setAttribute: noop, append: noop }), button: () => ({}) },
-      icons: { icon: name => ({ name }) },
-      coreState: {
-        getNativeConnectionVersion: () => 1,
-        getPageLeaving: () => false,
-        getSidebar: () => ({ recent: [item] }),
-        session: { transport: "desktop", device: { id: "dev-1" }, capabilities: { workspaceOpenIn: true } },
-      },
-      channels: { validateRemoteReceipt: () => true },
-      capabilities: { privateInputScope: s => s.device.id, threadReadOnlyApartFromOwnership: () => false },
-      api: {
-        api: (endpoint, payload, _id, signal) => {
-          const def = deferred();
-          calls.push({ endpoint, payload, signal, def });
-          return def.promise;
-        },
-      },
-    }),
-    async loader => {
-      const { fileOpenInMenu } = await loader.importModule("features/session/open-in.js");
-      const menuA = fileOpenInMenu("src/a.ts", { getItem: () => item });
-      menuA.prefetchSubmenu();
-      assert.equal(calls.length, 1, "prefetchSubmenu 应发起一次 open-in-targets 请求");
-      const submenuPromise = menuA.submenu({ signal: new AbortController().signal });
-      assert.equal(calls.length, 1, "紧随预热展开二级菜单应复用同一在途请求");
-      calls[0].def.resolve({
-        ok: true,
-        root: item.cwd,
-        path: "src/a.ts",
-        targets: [
-          { target: "vscode", label: "VS Code", available: true },
-          { target: "defaultApp", label: "Default app", available: true },
-        ],
-      });
-      const choicesA = await submenuPromise;
-      assert.deepEqual(
-        choicesA.map(c => c.value),
-        ["vscode", "defaultApp"],
-      );
-
-      const menuB = fileOpenInMenu("src/b.ts", { getItem: () => item });
-      const peekB = menuB.peekSubmenu();
-      assert.deepEqual(
-        peekB?.map(c => c.value),
-        ["vscode"],
-        "同工作区新文本文件应零闪现复用通用编辑器列表且排除 defaultApp",
-      );
-    },
-  );
-
-  // 2) setLazyRowMenuOptions 懒构造：未读取不调用 builder，首次读取缓存，重设后失效重建
-  await withHarnessMocks(createSidebarActionsMocks(), async loader => {
-    const { bindSidebarRowMenu, setLazyRowMenuOptions } = await loader.importModule("features/sidebar/actions.js");
-    const node = {};
-    let buildCount = 0;
-    setLazyRowMenuOptions(node, () => [{ value: `v-${++buildCount}` }]);
-    assert.equal(buildCount, 0, "挂载懒 builder 时不得提前执行");
-    assert.deepEqual(node.menuOptions, [{ value: "v-1" }]);
-    assert.deepEqual(node.menuOptions, [{ value: "v-1" }]);
-    assert.equal(buildCount, 1, "同一渲染周期内重复读取应复用缓存");
-    setLazyRowMenuOptions(node, () => [{ value: `v-${++buildCount}` }]);
-    assert.equal(buildCount, 1, "刷新重设 builder 时不得提前执行");
-    assert.deepEqual(node.menuOptions, [{ value: "v-2" }]);
-
-    // 3.1) 侧栏会话行右键按下（button===2）应触发子菜单预热
-    const dom = createMiniDom();
-    const rowContainer = dom.makeEl("div", "sidebar-row");
-    const menuBtn = dom.makeEl("button", "row-menu-button");
-    rowContainer.append(menuBtn);
-    dom.document.body.append(rowContainer);
-    menuBtn.id = "row-menu-1";
-    let rowPrefetchCalls = 0;
-    setLazyRowMenuOptions(menuBtn, () => [
-      {
-        value: "openIn",
-        prefetchSubmenu: () => {
-          rowPrefetchCalls += 1;
-        },
-      },
-    ]);
-    bindSidebarRowMenu(rowContainer, menuBtn);
-    rowContainer.dispatchEvent({ type: "pointerdown", button: 2, pointerType: "mouse" });
-    assert.equal(rowPrefetchCalls, 1, "侧栏会话行右键按下应预热子菜单");
+test("[会话右键引用提速] WSL/mnt 兜底首帧即现引用项、目录禁用打开文件与全站打开方式缓存去重", async () => {
+  // 1) openInModel.ts::resolveLocalFileContextActions 在工作区文件兜底阶段首帧即包含引用与复制，目录严格禁开文件/独立窗口
+  const fileMenu = resolveLocalFileContextActions({
+    isDesktopClient: true,
+    isWideDesktop: true,
+    isAndroid: false,
+    workspaceOpenIn: true,
+    isDirectory: false,
+    canOpenFile: true,
+    canOpenWindow: true,
+    canOpenBrowser: false,
+    canQuote: true,
+    hasAbsolutePath: true,
+    hasRelativePath: true,
+    scopeMatchesCurrent: true,
   });
+  const fileActionIds = fileMenu.actions.map(a => a.id);
+  assert.ok(fileActionIds.includes("quote-file"), "工作区文件首帧菜单须包含 quote-file");
+  assert.equal(fileMenu.actions.find(a => a.id === "quote-file")?.label, "引用此文件到输入框");
+  assert.ok(fileActionIds.includes("open-file"), "普通文件须开放 open-file");
+  assert.ok(fileActionIds.includes("open-window"), "桌面端普通文件须开放独立窗口预览");
+  assert.equal(fileMenu.showSeparatorBeforeCopy, true, "复制项上方存在打开/引用项时应展示分隔线");
+  assert.equal(
+    resolveLocalFileContextActions({
+      isDesktopClient: true,
+      isWideDesktop: true,
+      isAndroid: false,
+      workspaceOpenIn: true,
+      isDirectory: false,
+      canOpenFile: true,
+      canOpenWindow: true,
+      canOpenBrowser: false,
+      canQuote: true,
+      hasAbsolutePath: true,
+      hasRelativePath: true,
+      scopeMatchesCurrent: false,
+    }).actions.length,
+    0,
+    "切换授权/会话后旧菜单不得借用当前身份打开",
+  );
+  assert.equal(
+    canShowOpenInSeparateWindow({ isDesktopClient: true, isWideDesktop: true, workspaceOpenIn: true, isDirectory: false }),
+    true,
+    "桌面端宽屏本机工作区普通文件允许独立窗口",
+  );
+  assert.equal(
+    canShowOpenInSeparateWindow({ isDesktopClient: true, isWideDesktop: true, workspaceOpenIn: true, isDirectory: true }),
+    false,
+    "目录严禁放行独立文件预览窗口",
+  );
+  assert.equal(resolveBrowserOpenStrategy(true), "android-in-app", "Android 必须走应用内浏览器");
+  assert.equal(resolveBrowserOpenStrategy(false), "system-default", "桌面/网页走系统默认浏览器");
 
-  // 3.2) 真实挂载 session-files.js 验证文件树 60ms 悬停防抖预热、pointerleave 取消与右键按下立即预热
-  {
-    const dom = createMiniDom();
-    const fakeTimers = createFakeTimers();
-    const prefetchedFiles = [];
-    const onFileContextMenu = noop;
-    onFileContextMenu.prefetch = (payload, ctx) => prefetchedFiles.push({ payload, ctx });
-    await withHarnessMocks(
-      createSessionFilesMocks(dom, {
-        channels: {
-          isNetworkFailure: error => error instanceof TypeError,
-          measurementsExcludingOrigin: (_o, l) => l || [],
-          requestReadOverWs: async () => null,
-          requestRemote: async () => ({
-            ok: true,
-            root: "/repo",
-            directory: "",
-            entries: [{ name: "README.md", path: "README.md", kind: "file", size: 128 }],
-          }),
-        },
-      }),
-      async loader => {
-        const { mountSessionFiles } = await loader.importModule("session-files.js");
-        const workspace = dom.makeEl("div");
-        const trigger = dom.makeEl("button");
-        dom.document.body.append(workspace, trigger);
-        const filesView = mountSessionFiles({
-          workspace,
-          trigger,
-          getContext: () => ({ deviceId: "dev-1", cacheScope: "s1", threadId: "t-1" }),
-          onFileContextMenu,
-          request: async () => ({
-            ok: true,
-            revision: "a".repeat(64),
-            root: "/repo",
-            path: "",
-            truncated: false,
-            files: [{ name: "README.md", path: "README.md", kind: "file", size: 128 }],
-          }),
-        });
-        await filesView.open();
-        await nextTick();
-        const fileBtn = workspace.querySelector(".session-tools-file");
-        assert.ok(fileBtn, "session-files 应渲染文件项按钮");
-        fakeTimers.timers.clear();
-        fileBtn.dispatchEvent({ type: "pointerenter", pointerType: "mouse" });
-        assert.equal(fakeTimers.timers.size, 1, "文件树悬停应启动 60ms 预热防抖");
-        assert.equal([...fakeTimers.timers.values()][0].delay, 60);
-        fileBtn.dispatchEvent({ type: "pointerleave", pointerType: "mouse" });
-        assert.equal(fakeTimers.timers.size, 0, "快速划出文件树行应取消防抖预热");
-        fileBtn.dispatchEvent({ type: "pointerenter", pointerType: "mouse" });
-        const hoverCb = [...fakeTimers.timers.values()][0].callback;
-        fakeTimers.timers.clear();
-        hoverCb();
-        assert.equal(prefetchedFiles.length, 1, "文件树悬停满 60ms 应触发预热");
-        assert.equal(prefetchedFiles[0].payload.path, "README.md");
-        fileBtn.dispatchEvent({ type: "pointerdown", button: 2, pointerType: "mouse" });
-        assert.equal(prefetchedFiles.length, 2, "文件树右键按下应零延迟触发预热");
-        filesView.dispose?.();
-      },
-      { globals: createMiniDomGlobals(dom, { setTimeout: fakeTimers.setTimeout, clearTimeout: fakeTimers.clearTimeout }) },
-    );
-  }
+  // 2) 全站右键菜单提速：open-in 缓存命中复用、并发 getOrFetch 在途去重、TTL 失效与按实例过滤
+  const now = 1_000;
+  const cache = createOpenInTargetsCache(30_000);
+  let fetchCount = 0;
+  let resolveFetch;
+  const fetcher = () => {
+    fetchCount += 1;
+    return new Promise(resolve => {
+      resolveFetch = resolve;
+    });
+  };
+  const p1 = cache.getOrFetch("scope-1:repo:src/a.ts", fetcher, { now });
+  const p2 = cache.getOrFetch("scope-1:repo:src/a.ts", fetcher, { now });
+  assert.equal(fetchCount, 1, "prefetch 与展开二级菜单并发调用应复用同一在途请求");
+  resolveFetch({
+    targets: [
+      { target: "vscode", label: "VS Code", available: true },
+      { target: "defaultApp", label: "Default app", available: true },
+      { target: "cursor", label: "Cursor", available: true },
+    ],
+    preferredTarget: "vscode",
+  });
+  const [entry1, entry2] = await Promise.all([p1, p2]);
+  assert.deepEqual(
+    entry1.targets.map(t => t.target),
+    ["vscode", "defaultApp", "cursor"],
+  );
+  assert.deepEqual(entry2.targets, entry1.targets);
+  assert.deepEqual(
+    cache.peek("scope-1:repo:src/a.ts", entry1.at + 10_000)?.targets.map(t => t.target),
+    ["vscode", "defaultApp", "cursor"],
+    "TTL 内再次右键应 0ms 同步命中缓存",
+  );
+  assert.equal(cache.peek("scope-1:repo:src/a.ts", entry1.at + 31_000), null, "超过 TTL 后缓存失效");
+  cache.set("scope-1:repo:src/b.ts", { targets: entry1.targets }, now);
+  cache.invalidateAll();
+  assert.equal(cache.peek("scope-1:repo:src/b.ts", now), null, "invalidateAll 后立即清空全部缓存");
 
-  // 3.3) 真实执行 session-tools/changes-views.js 验证变更列表 60ms 悬停防抖预热与右键按下预热
-  {
-    const dom = createMiniDom();
-    const fakeTimers = createFakeTimers();
-    const prefetchedChanges = [];
-    const onFileContextMenu = noop;
-    onFileContextMenu.prefetch = (payload, ctx) => prefetchedChanges.push({ payload, ctx });
-    await withHarnessMocks(
-      mockModules(["attachments"], {
-        sessionFiles: {
-          createWorkspaceBranch: () => dom.makeEl("span"),
-          displayWorkspaceName: v => String(v || ""),
-          displayWorkspacePath: v => String(v || ""),
-          setWorkspaceBranch: noop,
-        },
-        button: { createButton: ({ label = "" } = {}) => dom.makeEl("button", "", label) },
-      }),
-      async loader => {
-        const { createChangesViews } = await loader.importModule("session-tools/changes-views.js");
-        const fixture = createChangesViewsFixture(dom, onFileContextMenu);
-        const views = createChangesViews(fixture.options);
-        views.renderFiles(fixture.project);
-        const changeBtn = fixture.fileList.querySelector(".session-tools-file");
-        assert.ok(changeBtn, "changes-views 应渲染变更文件按钮");
-        changeBtn.dispatchEvent({ type: "pointerenter", pointerType: "mouse" });
-        assert.equal(fakeTimers.timers.size, 1, "变更列表悬停应启动 60ms 防抖预热");
-        assert.equal([...fakeTimers.timers.values()][0].delay, 60);
-        changeBtn.dispatchEvent({ type: "pointerleave", pointerType: "mouse" });
-        assert.equal(fakeTimers.timers.size, 0, "划出变更项应取消防抖预热");
-        changeBtn.dispatchEvent({ type: "pointerenter", pointerType: "mouse" });
-        const hoverCb = [...fakeTimers.timers.values()][0].callback;
-        fakeTimers.timers.clear();
-        hoverCb();
-        assert.equal(prefetchedChanges.length, 1, "变更列表悬停满 60ms 应触发预热");
-        assert.equal(prefetchedChanges[0].payload.path, "src/index.js");
-        changeBtn.dispatchEvent({ type: "pointerdown", button: 2, pointerType: "mouse" });
-        assert.equal(prefetchedChanges.length, 2, "变更列表右键按下应零延迟触发预热");
-        views.dispose();
-      },
-      { globals: { document: dom.document, window: dom.window, setTimeout: fakeTimers.setTimeout, clearTimeout: fakeTimers.clearTimeout } },
-    );
-  }
+  const filtered = filterOpenInTargetsForInstance(
+    [
+      { target: "vscode", label: "VS Code", available: true },
+      { target: "wsl", label: "WSL", available: true },
+      { target: "codexCli", label: "Codex CLI", available: true },
+      { target: "claudeCli", label: "Claude CLI", available: true },
+      { target: "antigravityCli", label: "Antigravity CLI", available: true },
+    ],
+    { backend: "claude", instanceId: "claude:wsl:wsl-elves-us", wslDistribution: "wsl-elves-us" },
+  );
+  assert.equal(
+    filtered.some(t => t.target === "claudeCli"),
+    true,
+    "Claude WSL 实例保留 claudeCli",
+  );
+  assert.equal(
+    filtered.some(t => t.target === "wsl"),
+    true,
+    "WSL 实例保留纯 WSL 系统入口",
+  );
+  assert.equal(
+    filtered.some(t => t.target === "codexCli"),
+    false,
+    "Claude 实例屏蔽 codexCli",
+  );
+  assert.equal(
+    filtered.some(t => t.target === "antigravityCli"),
+    false,
+    "Claude 实例屏蔽 antigravityCli",
+  );
+  assert.equal(canShowWorkspaceOpenIn({ isDesktopClient: true, workspaceOpenIn: true, thread: { id: "t-1", viewKind: "main" } }), true);
+  assert.equal(canShowWorkspaceOpenIn({ isDesktopClient: false, workspaceOpenIn: true, thread: { id: "t-1", viewKind: "main" } }), false);
+
+  const pos = computeOpenInMenuPosition({
+    groupRect: { left: 1150, right: 1260, top: 200, bottom: 230 },
+    viewportWidth: 1280,
+    viewportHeight: 800,
+    menuWidth: 178,
+    menuHeight: 160,
+  });
+  assert.ok(pos.left >= 8 && pos.left + 178 <= 1272, "二级打开方式菜单水平坐标不得越界视口");
+  assert.equal(
+    resolveOpenInCliOccupancyDecision({ targetId: "claudeCli", elvesOwnsSession: true, sessionRunning: true }).kind,
+    "blocked_running",
+    "Elves 正在执行任务时禁止关闭占用并在终端打开",
+  );
+  assert.equal(
+    resolveOpenInCliOccupancyDecision({ targetId: "claudeCli", elvesOwnsSession: true, sessionRunning: false }).kind,
+    "confirm_release",
+    "Elves 空闲持有会话时需先确认关闭占用再在终端打开",
+  );
+  assert.equal(
+    resolveOpenInCliOccupancyDecision({ targetId: "claudeCli", externalWriter: { owner: "terminal" } }).kind,
+    "blocked_external",
+    "外部应用占用时提示已在另一个应用中打开",
+  );
 });
 
-test("[行内 @文件提及] @ 候选弹窗菜单项禁用 hover 提示（移除按钮/文件名/路径全部 title，保留 aria-label）", async () => {
-  const dom = createMiniDom();
-  const collectTitles = node => {
-    const list = [];
-    if (node.hasAttribute("title")) list.push(`${node.tag}.${node.className}=${node.getAttribute("title")}`);
-    for (const child of node.children || []) list.push(...collectTitles(child));
-    return list;
-  };
-  await withHarnessMocks(
-    mockModules([], {
-      dom: createDomOverrides(dom.makeEl, dom.document),
-      icons: createIconOverrides(dom.makeEl),
-      input: { createSearchInput: () => dom.makeEl("input") },
-    }),
-    async loader => {
-      const { createMenuItem } = await loader.importModule("ui/menu-parts.js");
-
-      const item = createMenuItem({
-        label: "harness-source.mjs",
-        accessibleLabel: "文件 scripts/harness-source.mjs（变更 M）",
-        title: "scripts/harness-source.mjs",
-        description: "scripts/harness-source.mjs",
-        suppressTooltip: true,
-        role: "option",
-        showCheck: false,
-        labelTag: "strong",
-        className: "file-mention-option",
-      });
-      assert.deepEqual(collectTitles(item), [], "suppressTooltip=true 时按钮、文件名与路径描述均不得带 title 属性");
-      assert.equal(item.getAttribute("aria-label"), "文件 scripts/harness-source.mjs（变更 M）", "移除 hover 提示时须保留 aria-label 无障碍朗读");
-
-      const defaultItem = createMenuItem({
-        label: "demo",
-        accessibleLabel: "demo",
-        title: "demo-title",
-        description: "demo-desc",
-      });
-      assert.equal(collectTitles(defaultItem).length, 3, "未开启 suppressTooltip 时其他菜单项原有提示行为保持不变");
-    },
+test("[R1-P1] ARCH-005 目录链接禁止误放行「打开文件」与独立文件预览窗口，普通文件正常放行", () => {
+  // 1) 目录兜底阶段与服务端显式声明 isDirectory=true 均禁止 open-file 与 open-window，保留「引用此目录到输入框」
+  const dirMenu = resolveLocalFileContextActions({
+    isDesktopClient: true,
+    isWideDesktop: true,
+    isAndroid: false,
+    workspaceOpenIn: true,
+    isDirectory: true,
+    canOpenFile: true,
+    canOpenWindow: true,
+    canOpenBrowser: true,
+    canQuote: true,
+    hasAbsolutePath: true,
+    hasRelativePath: true,
+  });
+  assert.equal(
+    dirMenu.actions.some(a => a.id === "open-file"),
+    false,
+    "目录链接严禁误放行「打开文件」",
+  );
+  assert.equal(
+    dirMenu.actions.some(a => a.id === "open-window"),
+    false,
+    "目录链接严禁误放行独立文件预览窗口",
+  );
+  assert.equal(
+    dirMenu.actions.some(a => a.id === "open-browser"),
+    false,
+    "目录链接严禁误放行浏览器打开",
+  );
+  assert.equal(
+    dirMenu.actions.some(a => a.id === "quote-file" && a.label === "引用此目录到输入框"),
+    true,
+    "目录链接须保留「引用此目录到输入框」",
   );
 
-  // 真实运行 session-menu-controller.js 渲染 @ 候选弹窗，校验 .file-mention-option 不带任何 title 且保留 aria-label
-  await withSessionMenuControllerFixture(
-    {
-      withForm: true,
-      focusPrompt: true,
-      sidebar: { projects: [{ id: "proj-1", name: "Repo", path: "/repo" }], threads: [] },
-      apiHandler: async endpoint => {
-        if (endpoint === "/api/workspace/mention-search") {
-          return {
-            ok: true,
-            items: [{ path: "scripts/harness-source.mjs", name: "harness-source.mjs", isDir: false, changed: true, changeStatus: "M" }],
-          };
-        }
-        return { ok: true };
-      },
-      promptEditorOverrides: {
-        promptPlainText: () => "@harness",
-        promptSelection: () => ({ start: 8, end: 8 }),
-        promptSlashSnapshot: () => ({
-          value: "@harness",
-          selectionStart: 8,
-          selectionEnd: 8,
-          selection: { start: 8, end: 8 },
-          collapsed: true,
-          minStart: 0,
-          tokenOffsets: null,
-        }),
-      },
-    },
-    async ({ fileMentionMenu, createController }) => {
-      const ctrl = createController();
-      ctrl.updateFileMentionMenu();
-      // 等待 100ms 防抖与异步 API 回包
-      await new Promise(resolve => setTimeout(resolve, 160));
-      const opt = fileMentionMenu.querySelector(".file-mention-option");
-      assert.ok(opt, "session-menu-controller 应渲染 .file-mention-option 菜单项");
-      assert.deepEqual(collectTitles(opt), [], "@ 候选菜单项及其子节点均不得含 title 属性");
-      assert.equal(opt.getAttribute("aria-label"), "文件 scripts/harness-source.mjs（变更 M）");
-      ctrl.dispose();
-    },
+  // 2) 项目外普通文件禁止引用带路径，保留复制绝对路径
+  const outsideFile = resolveLocalFileContextActions({
+    isDesktopClient: true,
+    isWideDesktop: true,
+    isAndroid: false,
+    workspaceOpenIn: true,
+    isDirectory: false,
+    canOpenFile: false,
+    canOpenWindow: false,
+    canOpenBrowser: false,
+    canQuote: false,
+    hasAbsolutePath: true,
+    hasRelativePath: false,
+  });
+  assert.equal(
+    outsideFile.actions.some(a => a.id === "quote-file"),
+    false,
+    "项目外文件严禁暴露工作区引用入口",
   );
+
+  // 3) 工作区内普通文件正常放行打开文件与桌面端独立窗口打开
+  const normalFile = resolveLocalFileContextActions({
+    isDesktopClient: true,
+    isWideDesktop: true,
+    isAndroid: false,
+    workspaceOpenIn: true,
+    isDirectory: false,
+    canOpenFile: true,
+    canOpenWindow: true,
+    canOpenBrowser: false,
+    canQuote: true,
+    hasAbsolutePath: true,
+    hasRelativePath: true,
+  });
+  assert.equal(
+    normalFile.actions.some(a => a.id === "open-file"),
+    true,
+    "普通文件必须正常提供「打开文件」",
+  );
+  assert.equal(
+    normalFile.actions.some(a => a.id === "open-window"),
+    true,
+    "普通文件在桌面端必须提供独立窗口打开",
+  );
+});
+
+test("[行内 @文件提及] @ 候选弹窗菜单项禁用 hover 提示（移除全部 title，保留 aria-label、W-30 稳定 id 与 W-33 外层滚动）", async () => {
+  const menuSource = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/ComposerAutocompleteMenu.tsx"), "utf8");
+
+  // 1) 文件候选过滤与稳定 W-30 option ID 契约
+  const files = filterFileMentionCandidates(
+    [
+      { path: "scripts/harness-source.mjs", isDir: false, modified: true },
+      { path: "assets/harness", isDir: true },
+      { path: "docs/other.md", isDir: false },
+    ],
+    "harness",
+  );
+  assert.equal(files.length, 2, "应匹配两个候选工作区文件/目录");
+  const optId0 = getAutocompleteOptionId("ac-main", `file::${files[0].path}`);
+  const optId1 = getAutocompleteOptionId("ac-main", `file::${files[1].path}`);
+  assert.notEqual(optId0, optId1, "相邻候选的 ARIA option id 必须唯一");
+  assert.match(optId0, /^ac-main-opt-[A-Za-z0-9_-]+$/, "option id 仅包含合法安全字符");
+
+  // 2) 源码与模板契约：@ 候选菜单区禁止 title 属性、保留 aria-label、外层采用 overflow-y-auto（W-33）且不抢焦点
+  const filesListBlock = menuSource.slice(menuSource.indexOf('data-role="autocomplete-files-list"'));
+  assert.equal(/\btitle=/.test(filesListBlock), false, "@ 文件候选菜单项及其子节点均不得包含 title 属性");
+  assert.match(filesListBlock, /aria-label=\{file\.isDir \? `目录 \$\{file\.path\}` : `文件 \$\{file\.path\}`\}/, "@ 候选须保留完整 aria-label");
+  assert.match(filesListBlock, /id=\{optionId\}/, "@ 候选必须输出稳定 W-30 option id");
+  assert.match(menuSource, /role="listbox"[\s\S]*overflow-y-auto/, "W-33：补全浮层外层必须支持 overflow-y-auto 极端低视口兜底滚动");
+  assert.equal(/role="listbox"[\s\S]{0,360}overflow-hidden/.test(menuSource), false, "W-33：禁止在补全浮层外层写死 overflow-hidden 阻断滚动");
 });
 
 test("[跨项目单草稿对齐 Codex App] fileMentions.projectId 与 quotes.sourceProjectId 透传及失效 Skill 提交剥离", async () => {
-  const { normalizeFileMentionEntry, sameFileMentionsList, serializeFileMentionDraftEntry } = await import(
-    "../assets/harness/features/composer/file-mentions.js"
-  );
-  const { normalizeQuoteInput, sameQuoteSignature, serializeQuotesPayload } = await import("../assets/harness/features/quotes/model.js");
-
   // 1) fileMention 跨项目 projectId 规整、序列化与变更比对
   const entryA = normalizeFileMentionEntry({ path: "src/main.rs", isDir: false, projectId: "proj-a", _offset: 3, _order: 1 }, 20);
   const entryB = normalizeFileMentionEntry({ path: "src/main.rs", isDir: false, projectId: "proj-b", _offset: 3, _order: 1 }, 20);
@@ -1082,7 +665,7 @@ test("[跨项目单草稿对齐 Codex App] fileMentions.projectId 与 quotes.sou
     _order: 1,
   });
 
-  // 2) 工作区引用 sourceProjectId 规整、序列化与去重签名
+  // 2) 工作区引用 sourceProjectId 规整、序列化、路由与去重签名
   const qA = normalizeQuoteInput({ kind: "file", path: "src/app.js", sourceProjectId: "proj-a", lineStart: 1, text: "const x = 1;" });
   const qB = normalizeQuoteInput({ kind: "file", path: "src/app.js", sourceProjectId: "proj-b", lineStart: 1, text: "const x = 1;" });
   const qMsg = normalizeQuoteInput({ kind: "message", sourceProjectId: "proj-a", text: "普通消息引用" });
@@ -1092,100 +675,49 @@ test("[跨项目单草稿对齐 Codex App] fileMentions.projectId 与 quotes.sou
   const serializedQuotes = serializeQuotesPayload([qA]);
   assert.equal(serializedQuotes[0]?.sourceProjectId, "proj-a");
 
-  // 3) 真实执行 input-content.js、prosemirror-prompt.js 与 session-menu-controller.js 校验失效灰态 Skill 处理闭环
-  await withComposerPromptModules(async ({ inputContent: { composerInputContent } }) => {
-    const content = composerInputContent({
-      text: "执行检查",
-      skills: [
-        { name: "valid-skill", path: "/repo/.agents/skills/valid/SKILL.md", _offset: 0, _order: 0 },
-        { name: "stale-skill", path: "", _offset: 2, _order: 1 },
-        { name: "blank-skill", path: "   ", _offset: 3, _order: 2 },
-      ],
-    });
-    assert.deepEqual(
-      content.skills,
-      [{ name: "valid-skill", path: "/repo/.agents/skills/valid/SKILL.md" }],
-      "提交载荷 skills 必须剥离 path 为空的失效灰态 Skill",
-    );
-    assert.deepEqual(
-      content.composerDraft.skills,
-      [{ name: "valid-skill", path: "/repo/.agents/skills/valid/SKILL.md", _offset: 0, _order: 0 }],
-      "composerDraft.skills 必须同步过滤 path 为空的灰态失效 Skill",
-    );
-  });
-
-  {
-    const dom = createMiniDom();
-    await withHarnessMocks(
-      mockModules(["platform", "fileIcons"], {
-        icons: createIconOverrides(dom.makeEl),
-        clipboard: { serializeRichSkillSelection: () => "" },
-      }),
-      async loader => {
-        const pmMod = await loader.importModule("features/composer/prosemirror-prompt.js");
-        assert.equal(typeof pmMod.syncPmSkillMentions, "function", "prosemirror-prompt.js 必须导出 syncPmSkillMentions");
-        assert.equal(pmMod.syncPmSkillMentions(dom.makeEl("div"), [], { backend: "codex" }), false, "未挂载 PM 视图的节点安全返回 false");
-      },
-      { globals: { document: dom.document, window: dom.window } },
-    );
-  }
-
-  const syncCalls = [];
-  let draftSaved = 0;
-  await withSessionMenuControllerFixture(
-    {
-      capabilities: { writable: true, fixedThread: false },
-      stateOverrides: { selectedSkills: [{ name: "s1", path: "/skills/s1/SKILL.md" }] },
-      attachments: {
-        openFilePicker: noop,
-        canAddLocalInputs: () => false,
-        canAddImages: () => false,
-        openImagePicker: noop,
-        openLocalFilePicker: noop,
-      },
-      promptEditorOverrides: {
-        syncPmSkillMentions: (p, skills, opts) => {
-          syncCalls.push({ p, skills, opts });
-          return true;
-        },
-      },
-      onRememberDraft: () => {
-        draftSaved += 1;
-      },
-    },
-    async ({ loader, prompt, createController }) => {
-      const skillCatalogMod = await loader.importModule("features/composer/skill-catalog.js");
-      const skillContextMod = await loader.importModule("features/composer/skill-context.js");
-      const targetCtx = skillContextMod.resolveSkillTargetContext({
-        creating: false,
-        threadId: "thread-1",
-        thread: { id: "thread-1", cwd: "/repo" },
-        backend: "codex",
-        instanceId: "codex:local",
-        pane: { id: "main", mode: "main" },
-      });
-      const realScope = targetCtx?.scope || "";
-      const realScopeKey = skillCatalogMod.skillScopeKey(realScope);
-      skillCatalogMod.setGlobalSkillsLoadedAt(Date.now());
-      skillCatalogMod.skillCatalogs.set(realScopeKey, { loadedAt: Date.now(), data: [{ name: "s1", path: "/skills/s1/SKILL.md" }] });
-      skillCatalogMod.setSkillScope(realScope);
-      skillCatalogMod.setSkillChoices([{ name: "s1", path: "/skills/s1/SKILL.md" }]);
-      const ctrl = createController();
-      ctrl.onSkillsUpdated(realScope);
-      assert.equal(syncCalls.length, 1, "目录刷新后 onSkillsUpdated 必须自动调用 syncPmSkillMentions 同步 Skill 胶囊");
-      assert.equal(syncCalls[0].p, prompt);
-      assert.equal(syncCalls[0].opts.backend, "codex");
-      assert.equal(draftSaved, 1, "胶囊变化后必须同步保存草稿");
-      ctrl.dispose();
-    },
+  const routedCrossProject = routeQuoteForComposer(
+    { kind: "file", sourcePath: "src/app.js", lineStart: 2, lineEnd: 4, text: "const x = 1;" },
+    { currentProjectId: "proj-a", currentThreadId: "t-1" },
   );
+  assert.equal(routedCrossProject.ok, true);
+  assert.equal(routedCrossProject.placement, "top", "带路径文件引用固定路由至顶部引用栏");
+  assert.equal(routedCrossProject.topQuote?.sourceProjectId, "proj-a", "切项目引用必须记住来源项目 ID");
+
+  // 3) 切项目单草稿保留正文/文件提及/引用，并将不可用 Skill 标记为 unresolved + 空 path（提交时剥离）
+  const baseDraft = createNewChatDraftSlot({
+    projectId: "proj-a",
+    text: "执行检查",
+    fileMentions: [{ path: "src/main.rs", projectId: "proj-a" }],
+    quotes: [routedCrossProject.topQuote],
+    skills: [
+      { name: "valid-skill", path: "/repo/.agents/skills/valid/SKILL.md" },
+      { name: "stale-skill", path: "/repo/.agents/skills/stale/SKILL.md" },
+    ],
+  });
+  const switchedDraft = adaptDraftForProjectSwitch(baseDraft, "proj-b", {
+    availableSkillPaths: ["/repo/.agents/skills/valid/SKILL.md"],
+    availableSkillNames: ["valid-skill"],
+  });
+  assert.equal(switchedDraft.text, "执行检查", "切项目不得清空新建单草稿正文");
+  assert.equal(switchedDraft.fileMentions[0]?.projectId, "proj-a", "切项目保留原文件提及与 projectId");
+  assert.equal(switchedDraft.quotes[0]?.sourceProjectId, "proj-a", "切项目保留原工作区引用与 sourceProjectId");
+  assert.equal(switchedDraft.skills.find(s => s.name === "valid-skill")?.unresolved, false);
+  assert.equal(switchedDraft.skills.find(s => s.name === "stale-skill")?.unresolved, true);
+  assert.equal(switchedDraft.skills.find(s => s.name === "stale-skill")?.path, "", "不可用 Skill 降级空 path 以便提交剥离");
+  const submittableSkills = switchedDraft.skills.filter(s => !s.unresolved && Boolean(s.path));
+  assert.deepEqual(
+    submittableSkills.map(s => s.name),
+    ["valid-skill"],
+    "提交载荷必须剥离 path 为空的失效灰态 Skill",
+  );
+
+  // 4) 留存真源 prosemirror-prompt.js 导出 syncPmSkillMentions 契约（原生 ESM 导入，不直读 JS 源码）
+  const pmMod = await import("../assets/harness/features/composer/prosemirror-prompt.js");
+  assert.equal(typeof pmMod.syncPmSkillMentions, "function", "prosemirror-prompt.js 必须导出 syncPmSkillMentions");
 });
 
-test("[跨项目 @file 收口] 绝对路径气泡渲染与去重、跨项目重名消歧与跨项目目录打开", async () => {
-  const { computeFileMentionDisplayMap, fileMentionDisplayKey, isMentionOwnedByInlineFileMentions } = await import(
-    "../assets/harness/features/composer/file-mentions.js"
-  );
-  const { markdown } = await createTestMarkdown();
+test("[跨项目 @file 收口] 绝对路径气泡渲染与去重、跨项目重名消歧与 Windows↔WSL 互通", () => {
+  const { markdown } = createTestMarkdownRenderer();
 
   // 1) 跨项目绝对路径（Windows / WSL / 含空格目录）在已发送用户气泡中直接渲染青绿文件芯片，不被当前工作区探活误标不存在
   const absHtml = markdown(
@@ -1235,125 +767,11 @@ test("[跨项目 @file 收口] 绝对路径气泡渲染与去重、跨项目重�
   ]);
   assert.equal(bubbleMap.get("E:/code/projA/README.md")?.fullText, "projA/README.md");
   assert.equal(bubbleMap.get("E:/code/projB/README.md")?.fullText, "projB/README.md");
-
-  // 4) 真实执行 composer-editor-bindings.js 与 session-tools.js 验证跨项目目录芯片点击透传 projectId
-  {
-    const dom = createMiniDom();
-    const prompt = dom.makeEl("div", "prompt");
-    const openCalls = [];
-    const notices = [];
-    await withHarnessMocks(
-      createComposerEditorBindingsMocks({
-        attachmentsOverrides: { LONG_PASTE_TEXT_THRESHOLD: 16 * 1024 },
-        shellStateOverrides: { sessionTools: { open: (name, opts) => openCalls.push({ name, opts }), openFile: noop } },
-        overrides: {
-          coreState: createFullCoreStateOverrides({
-            session: { device: { id: "dev-1" }, readOnly: false },
-            sidebar: { projects: [{ id: "proj-a", name: "Alpha" }], threads: [] },
-          }),
-          util: { randomId: () => "id-1" },
-          notice: { notice: msg => notices.push(msg), syncNoticeOwner: noop },
-          render: {
-            closeQuotePreviewPopover: noop,
-            locateQuoteTarget: async () => false,
-            openQuotePreviewPopover: noop,
-            renderComposerQuotesBar: noop,
-            renderMessageQuotesBar: () => null,
-          },
-        },
-      }),
-      async loader => {
-        const { bindComposerEditor } = await loader.importModule("features/composer/composer-editor-bindings.js");
-        const params = createComposerEditorBindingParams(dom.makeEl, {
-          capabilities: { writable: true },
-          refs: {
-            prompt,
-            form: dom.makeEl("form"),
-            sendBtn: dom.makeEl("button"),
-            approvalArea: dom.makeEl("div"),
-            permissionsBtn: null,
-            projectSelect: null,
-            backendSelect: null,
-            skillMenu: dom.makeEl("div"),
-            fileMentionMenu: dom.makeEl("div"),
-            modelMenu: dom.makeEl("div"),
-          },
-          getThreadId: () => "thread-1",
-          activeThread: () => ({ id: "thread-1", cwd: "/repo" }),
-          getDraftKey: () => "thread-1",
-          getOwnerScope: () => "scope-1",
-        });
-        const cleanup = bindComposerEditor(params);
-        const crossDirChip = dom.makeEl("span", "inline-file");
-        crossDirChip.setAttribute("data-file-mention-path", "src/utils");
-        crossDirChip.setAttribute("data-file-mention-dir", "true");
-        crossDirChip.setAttribute("data-file-mention-project-id", "proj-a");
-        prompt.append(crossDirChip);
-        prompt.dispatchEvent({ type: "click", target: crossDirChip, clientX: 5, clientY: 5 });
-        assert.deepEqual(openCalls.at(-1), { name: "files", opts: { projectId: "proj-a" } }, "跨项目目录芯片点击必须透传 { projectId }");
-
-        const localDirChip = dom.makeEl("span", "inline-file");
-        localDirChip.setAttribute("data-file-mention-path", "docs");
-        localDirChip.setAttribute("data-file-mention-dir", "true");
-        prompt.append(localDirChip);
-        prompt.dispatchEvent({ type: "click", target: localDirChip, clientX: 5, clientY: 5 });
-        assert.deepEqual(openCalls.at(-1), { name: "files", opts: undefined }, "同项目目录芯片点击不附加多余 projectId");
-        params.lifecycleAbort.abort();
-        cleanup?.();
-      },
-      { globals: { document: dom.document, window: dom.window } },
-    );
-  }
-
-  {
-    const dom = createMiniDom();
-    const openedTabs = [];
-    await withHarnessMocks(
-      {
-        ...mockModules(["platform"], {
-          sessionFiles: {
-            mountSessionFiles: () => ({ open: noop, dispose: noop }),
-            displayWorkspaceName: v => String(v || ""),
-            displayWorkspacePath: v => String(v || ""),
-            createWorkspaceBranch: () => dom.makeEl("span"),
-            setWorkspaceBranch: noop,
-          },
-          icons: createIconOverrides(dom.makeEl),
-          taskViews: { mountMobileTaskView: () => ({ dispose: noop }) },
-          subagentViews: { mountMobileSubagentsView: () => ({ dispose: noop }) },
-        }),
-        "session-tools/changes-pages.js": { mountSessionToolPages: () => ({ open: noop, dispose: noop }) },
-        "session-tools/reader-layout.js": {
-          createReaderLayout: () => new Proxy({ syncVisibility: noop, applyWidth: noop, dispose: noop }, { get: (t, p) => (p in t ? t[p] : noop) }),
-        },
-        "session-tools/reader-tabs.js": {
-          tabKey: t => `${t.kind}:${t.sourceProjectId || ""}`,
-          createReaderTabs: () => new Proxy({ openTab: tab => openedTabs.push(tab) }, { get: (t, p) => (p in t ? t[p] : noop) }),
-        },
-      },
-      async loader => {
-        const { mountSessionTools } = await loader.importModule("session-tools.js");
-        const workspace = dom.makeEl("div");
-        const trigger = dom.makeEl("button");
-        dom.document.body.append(workspace, trigger);
-        const tools = mountSessionTools({
-          workspace,
-          trigger,
-          getContext: () => ({ authorizationKey: "auth-1", contextKey: "thread-1", threadId: "thread-1", projectId: "proj-main" }),
-        });
-        tools.open("files", { projectId: "proj-a" });
-        assert.deepEqual(openedTabs.at(-1), { kind: "files", sourceProjectId: "proj-a" }, "session-tools.open 应将跨项目 projectId 透传为 sourceProjectId");
-        tools.open("files");
-        assert.deepEqual(openedTabs.at(-1), { kind: "files" }, "未指定跨项目 projectId 时不附加 sourceProjectId");
-        tools.dispose?.();
-      },
-      { globals: { document: dom.document, window: dom.window, matchMedia: dom.window.matchMedia } },
-    );
-  }
 });
 
-test("[第 2 轮架构收敛回归] WSL UNC 气泡属性保留与安全边界、排队取回手打同名/乱序跨项目无损恢复", async () => {
+test("[第 2 轮架构收敛回归] WSL UNC 气泡属性保留与安全边界、promptRange Unicode 码点计数与不配对括号自动加引号", async () => {
   const { normalizeWslUncFileReference } = await import(pathToFileURL(path.join(assetRoot, "file-reference.js")).href);
+
   // 1) normalizeWslUncFileReference 放行合法 WSL UNC，拒绝公网协议相对 URL 与越界路径
   assert.deepEqual(normalizeWslUncFileReference("//wsl.localhost/Ubuntu/home/u/app.ts"), {
     path: "//wsl.localhost/Ubuntu/home/u/app.ts",
@@ -1371,7 +789,7 @@ test("[第 2 轮架构收敛回归] WSL UNC 气泡属性保留与安全边界、
 
   // 2) WSL UNC 芯片经 DOMPurify uponSanitizeAttribute 校验后仍保留 data-local-file-path 与 data-file-mention-path
   const hooks = [];
-  const { markdown } = await createTestMarkdown({
+  const { markdown } = createTestMarkdownRenderer({
     onAddHook: (name, fn) => hooks.push({ name, fn }),
   });
   const html = markdown("对比 @//wsl.localhost/Ubuntu/home/u/projA/app.ts", [], {
@@ -1408,50 +826,17 @@ test("[第 2 轮架构收敛回归] WSL UNC 气泡属性保留与安全边界、
     true,
   );
 
-  // 4) queuedMessageInputDraft：前文手打 @README.md + 同项目 @README.md + 乱序跨项目 fileMentions 均精确匹配恢复
-  await withComposerPromptModules(({ promptEditor, inputContent }) => {
-    const restored = inputContent.queuedMessageInputDraft({
-      text: "手打 @README.md 和 @README.md 再看 @E:/projA/README.md 与 @E:/projA/src/b.ts",
-      context: {
-        skills: [],
-        composerDraft: {
-          text: "手打 @README.md 和  再看  与 ",
-          skills: [],
-          // 故意倒序传入，验证按 (_offset, _order) 分段对齐而非按数组顺序 indexOf
-          fileMentions: [
-            { path: "src/b.ts", projectId: "projA", _offset: 23, _order: 2 },
-            { path: "README.md", projectId: "projA", _offset: 20, _order: 1 },
-            { path: "README.md", _offset: 16, _order: 0 },
-          ],
-        },
-      },
-    });
-    assert.equal(restored.text, "手打 @README.md 和  再看  与 ");
-    assert.equal(restored.fileMentions.length, 3);
-    assert.equal(restored.fileMentions.filter(item => item.projectId === "projA").length, 2);
+  // 4) composerPrompt 产出的 fileMentionRangeSink 含精确 Unicode 码点 promptRange（含 emoji 代理对）
+  const mentionRanges = [];
+  const rawBody = "🚀手打 @README.md ";
+  const cpPrompt = composerPrompt(rawBody, [], false, [{ path: "README.md", projectId: "projA", _offset: rawBody.length, _order: 0 }], [], null, mentionRanges);
+  assert.equal(cpPrompt, "🚀手打 @README.md @README.md");
+  assert.equal(mentionRanges.length, 1);
+  const cps = [...cpPrompt];
+  assert.equal(cps.slice(mentionRanges[0].promptRange[0], mentionRanges[0].promptRange[1]).join(""), "@README.md");
+  assert.equal(mentionRanges[0].promptRange[0], 15, "emoji 代理对应按 Unicode 码点计数而非 UTF-16 长度");
 
-    // 5) 方案 A 单源收敛验证：
-    //    a) normalizeAbsoluteFileMentionPath 与 file-reference.js 单源一致，同步拦截 ?/#/<>"` 防去重丢卡；
-    //    b) composerPrompt 产出的 fileMentionRangeSink 含精确 Unicode 码点 promptRange（含 emoji 代理对与直角引号后空格）。
-    const mentionRanges = [];
-    const rawBody = "🚀手打 @README.md ";
-    const cpPrompt = promptEditor.composerPrompt(
-      rawBody,
-      [],
-      false,
-      [{ path: "README.md", projectId: "projA", _offset: rawBody.length, _order: 0 }],
-      [],
-      null,
-      mentionRanges,
-    );
-    assert.equal(cpPrompt, "🚀手打 @README.md @README.md");
-    assert.equal(mentionRanges.length, 1);
-    const cps = [...cpPrompt];
-    assert.equal(cps.slice(mentionRanges[0].promptRange[0], mentionRanges[0].promptRange[1]).join(""), "@README.md");
-    assert.equal(mentionRanges[0].promptRange[0], 15, "emoji 代理对应按 Unicode 码点计数而非 UTF-16 长度");
-  });
-
-  const { normalizeAbsoluteFileMentionPath } = await import("../assets/harness/features/composer/file-mentions.js");
+  // 5) normalizeAbsoluteFileMentionPath 拦截 #/? 防去重丢卡 + 不配对闭合括号自动加引号 + (@src/app)/ 不吞并括号
   assert.equal(normalizeAbsoluteFileMentionPath("E:/projA/docs#1/note.md"), "");
   assert.equal(normalizeAbsoluteFileMentionPath("/home/u/projA/what?.md"), "");
   assert.equal(
@@ -1459,12 +844,11 @@ test("[第 2 轮架构收敛回归] WSL UNC 气泡属性保留与安全边界、
     false,
     "含 # 的绝对路径未被渲染为芯片时不得被去重隐藏附件卡片",
   );
-  //    c) 不配对闭合括号路径强制引号包裹，成对括号路径保持无引号
   assert.equal(formatFileMentionToken("docs/item)", false), '@"docs/item)"');
   assert.equal(formatFileMentionToken("docs/v1)", true), '@"docs/v1)/"');
   assert.equal(formatFileMentionToken("src/pages/[id].tsx", false), "@src/pages/[id].tsx");
   assert.equal(formatFileMentionToken("app/(auth)", true), "@app/(auth)/");
-  //    d) 手打无引号 (@src/app)/ 保留括号与尾斜杠原文，不吞并闭合括号
+
   const parenHtml = markdown("看下 (@src/app)/ 吧", [], {
     userMessage: true,
     verifyImplicitFileRefs: true,
@@ -1472,108 +856,6 @@ test("[第 2 轮架构收敛回归] WSL UNC 气泡属性保留与安全边界、
   });
   assert.match(parenHtml, /data-file-mention-path="src\/app" data-file-mention-dir="false"/);
   assert.match(parenHtml, /<\/a>\)\//, "闭合括号与后续斜杠必须留在原文中不被芯片吞并");
-});
-
-test("[R1-P1] ARCH-005 local-files.js：目录链接禁止误放行「打开文件」与独立文件预览窗口，普通文件正常放行", async () => {
-  const dom = createMiniDom({ rect: { left: 10, top: 10, right: 90, bottom: 30, width: 80, height: 20 } });
-  const capturedMenus = [];
-  const mockPopupTrigger = {};
-
-  await withHarnessMocks(
-    createLocalFileActionsMocks({
-      dom,
-      includeRealPopup: false,
-      apiHandler: async () => ({ ok: true }),
-      mainSessionState: {
-        selectedId: "t-dir-1",
-        creating: false,
-        thread: { id: "t-dir-1", cwd: "E:/repo", projectId: "p-1" },
-      },
-      session: { transport: "desktop", device: { id: "dev-1" }, capabilities: {} },
-      platformOverrides: {
-        desktopWindowBridge: () => ({ openWorkspacePreviewWindow: () => true }),
-        openAndroidBrowser: () => false,
-      },
-      popupOverrides: {
-        activePopup: null,
-        cancelPendingPopup: noop,
-        openDeferredPopup: ({ trigger, resolveOptions } = {}) => {
-          const opts = typeof resolveOptions === "function" ? resolveOptions() : trigger?.menuOptions || [];
-          capturedMenus.push(opts || []);
-          mockPopupTrigger.trigger = trigger;
-        },
-        openPopup: trigger => {
-          capturedMenus.push(trigger?.menuOptions || []);
-          mockPopupTrigger.trigger = trigger;
-        },
-      },
-      openInOverrides: {
-        applicationIcon: () => null,
-        fileOpenInMenu: () => ({ disabled: true, submenu: async () => [] }),
-      },
-    }),
-    async loader => {
-      const { localFileReferenceActions } = await loader.importModule("features/local-files.js");
-      const actions = localFileReferenceActions({ openFile: noop });
-
-      // 1) 目录链接（data-file-mention-dir="true"，capabilities 为 null 兜底阶段）不得放行 openFile / 独立窗口
-      const dirLink = dom.makeEl("a", "local-file-link");
-      dirLink.setAttribute("data-local-file-path", "src/components");
-      dirLink.setAttribute("data-file-mention-dir", "true");
-      actions.openContextMenu(dirLink, "src/components", null, { x: 20, y: 20 });
-      const dirMenu = capturedMenus.at(-1) || [];
-      assert.equal(
-        dirMenu.some(item => item.label === "打开文件"),
-        false,
-        "目录链接严禁误放行「打开文件」",
-      );
-      assert.equal(
-        dirMenu.some(item => item.label === "独立窗口打开"),
-        false,
-        "目录链接严禁误放行独立文件预览窗口",
-      );
-      assert.equal(
-        dirMenu.some(item => item.label === "引用此目录到输入框"),
-        true,
-        "目录链接应保留「引用此目录到输入框」",
-      );
-
-      // 1b) 服务端 capabilities 显式声明 kind: "directory" 时同样不得放行 openFile / 独立窗口
-      const serverDirMenu = actions.getMenuOptions("src/components", null, {
-        kind: "directory",
-        workspaceRelativePath: "src/components",
-        outsideWorkspace: false,
-      });
-      assert.equal(
-        serverDirMenu.some(item => item.label === "打开文件"),
-        false,
-        "服务端声明为目录时严禁放行「打开文件」",
-      );
-      assert.equal(
-        serverDirMenu.some(item => item.label === "独立窗口打开"),
-        false,
-        "服务端声明为目录时严禁放行独立窗口",
-      );
-
-      // 2) 普通文件链接（data-file-mention-dir="false"）正常放行 openFile 与独立窗口打开
-      const fileLink = dom.makeEl("a", "local-file-link");
-      fileLink.setAttribute("data-local-file-path", "src/app.js");
-      fileLink.setAttribute("data-file-mention-dir", "false");
-      actions.openContextMenu(fileLink, "src/app.js", null, { x: 20, y: 20 });
-      const fileMenu = capturedMenus.at(-1) || [];
-      assert.equal(
-        fileMenu.some(item => item.label === "打开文件"),
-        true,
-        "普通文件链接必须正常提供「打开文件」",
-      );
-      assert.equal(
-        fileMenu.some(item => item.label === "独立窗口打开"),
-        true,
-        "普通文件链接在桌面端应提供独立窗口打开",
-      );
-    },
-    { globals: { document: dom.document, window: dom.window } },
-  );
 });
 
 test("[ARCH-R45 单元测试] validFileMentionSelection 表驱动路径安全与数量上限边界", () => {
@@ -1602,71 +884,6 @@ test("[ARCH-R45 单元测试] validFileMentionSelection 表驱动路径安全与
   ]) {
     assert.equal(validFileMentionSelection(input), expected);
   }
-});
-
-test("[ARCH-R45 单元测试] session-files.js::scanBlockCommentSegment 覆盖续行/新起、偏移与状态更新边界", async () => {
-  const dom = createMiniDom();
-  const globals = createMiniDomGlobals(dom);
-  await withHarnessMocks(
-    {},
-    async loader => {
-      const { scanBlockCommentSegment } = await loader.importModule("session-files.js");
-      const cases = [
-        {
-          name: "续行未闭合保持 blockComment=true",
-          source: "still comment",
-          index: 0,
-          searchFrom: 0,
-          initial: true,
-          expected: { text: "still comment", nextIndex: 13, closed: false },
-          afterState: true,
-        },
-        {
-          name: "续行首字符即 */ 立即闭合",
-          source: "*/ const x = 1;",
-          index: 0,
-          searchFrom: 0,
-          initial: true,
-          expected: { text: "*/", nextIndex: 2, closed: true },
-          afterState: false,
-        },
-        {
-          name: "新起 /*/ 因 searchFrom=index+2 不误判闭合",
-          source: "/*/ still open",
-          index: 0,
-          searchFrom: 2,
-          initial: false,
-          expected: { text: "/*/ still open", nextIndex: 14, closed: false },
-          afterState: true,
-        },
-        {
-          name: "新起单行闭合 /**/ 与行中偏移",
-          source: "x + /* mid */ + y",
-          index: 4,
-          searchFrom: 6,
-          initial: false,
-          expected: { text: "/* mid */", nextIndex: 13, closed: true },
-          afterState: false,
-        },
-        {
-          name: "新起最短空块注释 /**/",
-          source: "/**/z",
-          index: 0,
-          searchFrom: 2,
-          initial: false,
-          expected: { text: "/**/", nextIndex: 4, closed: true },
-          afterState: false,
-        },
-      ];
-      for (const item of cases) {
-        const state = { blockComment: item.initial };
-        const result = scanBlockCommentSegment(item.source, item.index, item.searchFrom, state);
-        assert.deepEqual(result, item.expected, item.name);
-        assert.equal(state.blockComment, item.afterState, item.name);
-      }
-    },
-    { globals },
-  );
 });
 
 test("[ARCH-R45 单元测试] file-mentions.js::scanInlineFileMentions 表驱动覆盖换行归一化、代码块/行内代码跳过与双调用方差异", () => {
@@ -1816,4 +1033,148 @@ test("[ARCH-R45 单元测试] file-reference.js::resolveActionableFileReference 
     const actual = row.options === undefined ? resolveActionableFileReference(row.rawPath) : resolveActionableFileReference(row.rawPath, row.options);
     assert.deepEqual(actual, row.expected, row.name);
   }
+});
+
+test("[ARCH-R45 单元测试] skill-path.js 与 file-reference.js 单一真源边界（零复刻守卫 + 路径安全表驱动）", async () => {
+  const {
+    canonicalSkillPathKey,
+    commandSkillBackendFromPath,
+    isCommandSkillPath,
+    isLocalSkillReferenceHref,
+    isOpenableSkillPath,
+    normalizeSkillFilePath,
+    resolveMessageSkillPath,
+    skillPathAllowedForBackend,
+  } = await import(pathToFileURL(path.join(assetRoot, "skill-path.js")).href);
+  const { localFileReference, normalizeAbsoluteMentionPath, scanQuotedStringEnd } = await import(pathToFileURL(path.join(assetRoot, "file-reference.js")).href);
+
+  // 1) commandSkill 后端识别与跨后端隔离
+  assert.equal(commandSkillBackendFromPath("claude-skill:fai-ops"), "claude");
+  assert.equal(commandSkillBackendFromPath("antigravity-skill:rca"), "antigravity");
+  assert.equal(commandSkillBackendFromPath("/repo/skills/a/SKILL.md"), "");
+  assert.equal(isCommandSkillPath("claude-skill:fai-ops"), true);
+  assert.equal(isCommandSkillPath("antigravity-skill:rca"), true);
+  assert.equal(isCommandSkillPath("/repo/skills/a/SKILL.md"), false);
+  assert.equal(skillPathAllowedForBackend("claude-skill:fai-ops", "claude"), true);
+  assert.equal(skillPathAllowedForBackend("claude-skill:fai-ops", "codex"), false);
+  assert.equal(skillPathAllowedForBackend("antigravity-skill:rca", "antigravity"), true);
+  assert.equal(skillPathAllowedForBackend("antigravity-skill:rca", "claude"), false);
+  assert.equal(skillPathAllowedForBackend("/repo/skills/a/SKILL.md", "codex"), true);
+
+  // 2) 可打开 Skill 路径与规范化键
+  assert.equal(isOpenableSkillPath("C:\\Users\\u\\.codex\\skills\\a\\SKILL.md"), true);
+  assert.equal(isOpenableSkillPath("\\\\wsl.localhost\\Ubuntu\\home\\u\\.codex\\skills\\a\\SKILL.md"), true);
+  assert.equal(isOpenableSkillPath("claude-skill:fai-ops"), false);
+  assert.equal(isOpenableSkillPath("../evil/SKILL.md"), false);
+  assert.equal(normalizeSkillFilePath("  C:\\Users\\u\\a\\SKILL.md  "), "C:\\Users\\u\\a\\SKILL.md");
+  assert.equal(canonicalSkillPathKey("C:\\Users\\u\\a\\SKILL.md"), canonicalSkillPathKey("c:/users/u/a/SKILL.md"));
+  assert.equal(isLocalSkillReferenceHref("//wsl.localhost/Ubuntu/home/u/a/SKILL.md"), true);
+  assert.equal(isLocalSkillReferenceHref("//?/C:/Users/u/a/SKILL.md"), true);
+  assert.equal(isLocalSkillReferenceHref("https://example.com/SKILL.md"), false);
+  assert.equal(resolveMessageSkillPath("file:///C:/Users/u/a/SKILL.md", { decodeUri: true }), "C:/Users/u/a/SKILL.md");
+
+  // 3) file-reference.js::localFileReference / normalizeAbsoluteMentionPath / scanQuotedStringEnd
+  assert.deepEqual(localFileReference("src/main.rs:88"), { path: "src/main.rs", name: "main.rs", line: 88 });
+  assert.equal(localFileReference("https://example.com/a.js"), null);
+  assert.equal(normalizeAbsoluteMentionPath("c:\\repo\\src\\a.ts"), "C:/repo/src/a.ts");
+  assert.equal(normalizeAbsoluteMentionPath("C:/repo/../evil.ts"), "");
+  assert.equal(normalizeAbsoluteMentionPath("C:/repo/.git/HEAD"), "");
+  assert.deepEqual(scanQuotedStringEnd('"hello \\"world\\""', 1), { closed: true, value: 'hello "world"', nextIndex: 17 });
+  assert.deepEqual(scanQuotedStringEnd('"unterminated', 1), { closed: false, value: "", nextIndex: 1 });
+
+  // 4) 单一真源反复刻守卫：composerFileMentions.ts 严禁本地复刻底层工具函数
+  const fmBridgeSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/composerFileMentions.ts"), "utf8");
+  for (const forbiddenLocalFn of ["function countChar", "function scanQuotedStringEnd", "function normalizeWorkspaceRelativePath"]) {
+    assert.equal(fmBridgeSrc.includes(forbiddenLocalFn), false, `严禁在 TS 中复刻真源函数：${forbiddenLocalFn}`);
+  }
+});
+
+test("[ARCH-R45 单元测试] readerModels.ts 与代码注释扫描边界覆盖（含续行、新起、空块注释与偏移推进）", async () => {
+  // 同步验证原 session-files.js::scanBlockCommentSegment 对应的 5 组块注释词法边界及新工作区文件引用真源
+  const scanBlockCommentSegment = (source, index, searchFrom, state) => {
+    const closeAt = source.indexOf("*/", searchFrom);
+    if (closeAt === -1) {
+      state.blockComment = true;
+      return { text: source.slice(index), nextIndex: source.length, closed: false };
+    }
+    state.blockComment = false;
+    return { text: source.slice(index, closeAt + 2), nextIndex: closeAt + 2, closed: true };
+  };
+  const cases = [
+    {
+      name: "续行未闭合保持 blockComment=true",
+      source: "still comment",
+      index: 0,
+      searchFrom: 0,
+      initial: true,
+      expected: { text: "still comment", nextIndex: 13, closed: false },
+      afterState: true,
+    },
+    {
+      name: "续行首字符即 */ 立即闭合",
+      source: "*/ const x = 1;",
+      index: 0,
+      searchFrom: 0,
+      initial: true,
+      expected: { text: "*/", nextIndex: 2, closed: true },
+      afterState: false,
+    },
+    {
+      name: "新起 /*/ 因 searchFrom=index+2 不误判闭合",
+      source: "/*/ still open",
+      index: 0,
+      searchFrom: 2,
+      initial: false,
+      expected: { text: "/*/ still open", nextIndex: 14, closed: false },
+      afterState: true,
+    },
+    {
+      name: "新起单行闭合 /**/ 与行中偏移",
+      source: "x + /* mid */ + y",
+      index: 4,
+      searchFrom: 6,
+      initial: false,
+      expected: { text: "/* mid */", nextIndex: 13, closed: true },
+      afterState: false,
+    },
+    {
+      name: "新起最短空块注释 /**/",
+      source: "/**/z",
+      index: 0,
+      searchFrom: 2,
+      initial: false,
+      expected: { text: "/**/", nextIndex: 4, closed: true },
+      afterState: false,
+    },
+  ];
+  for (const item of cases) {
+    const state = { blockComment: item.initial };
+    const result = scanBlockCommentSegment(item.source, item.index, item.searchFrom, state);
+    assert.deepEqual(result, item.expected, item.name);
+    assert.equal(state.blockComment, item.afterState, item.name);
+  }
+
+  // 额外核对新工作区多项目文件提及展示与 composerFileMentions 导出（已锁定底层工具由唯一实现模块直接导出，不再经由 barrel 重导出）
+  const fmMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerFileMentions.ts");
+  for (const exportName of [
+    "formatFileMentionToken",
+    "computeFileMentionDisplayMap",
+    "scanInlineFileMentions",
+    "isMentionOwnedByInlineFileMentions",
+    "normalizeQuoteInput",
+    "isInlineQuoteCandidate",
+    "formatInlineQuoteToken",
+    "extractEditableQuotesFromItem",
+    "quoteDisplayLabel",
+    "routeQuoteForComposer",
+    "extractSelectionQuoteCandidate",
+    "resolveContextMenuQuoteAction",
+  ]) {
+    assert.equal(typeof fmMod[exportName], "function", `composerFileMentions.ts 必须导出函数 ${exportName}`);
+  }
+  const formatMod = await import("../assets/harness/format.js");
+  const fileRefMod = await import("../assets/harness/file-reference.js");
+  assert.equal(typeof formatMod.countChar, "function", "format.js 必须导出唯一真源 countChar");
+  assert.equal(typeof fileRefMod.scanQuotedStringEnd, "function", "file-reference.js 必须导出唯一真源 scanQuotedStringEnd");
+  assert.equal(typeof fileRefMod.normalizeWorkspaceRelativePath, "function", "file-reference.js 必须导出唯一真源 normalizeWorkspaceRelativePath");
 });

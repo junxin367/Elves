@@ -1,0 +1,179 @@
+import { cn } from "@elves/ui";
+import { type CSSProperties, useEffect, useState } from "react";
+import { APPEARANCE_BOUNDS, clampAutomaticThemeLightLux } from "../model/appearanceModel";
+import type { AndroidAmbientLightStatus, SettingsAppearanceRuntimeState, SettingsRuntimeBridge } from "../runtimeBridge";
+import { SettingRow, SettingsCard } from "../shared/SettingRow";
+
+export interface ThemeModeCardsProps {
+  bridge: SettingsRuntimeBridge;
+  /** 当前外观状态快照（实时驱动双色预览与选中态） */
+  appearanceState: SettingsAppearanceRuntimeState;
+  /** 主题模式或 Android 自动光照阈值变更后通知父级刷新外观快照 */
+  onAppearanceUpdated: () => void;
+  className?: string;
+}
+
+type ThemeModeCardId = "auto" | "light" | "dark";
+
+const THEME_MODE_ITEMS: ReadonlyArray<{ readonly id: ThemeModeCardId; readonly label: string }> = [
+  { id: "auto", label: "自动" },
+  { id: "light", label: "浅色" },
+  { id: "dark", label: "深色" },
+];
+
+function formatAmbientLux(status: AndroidAmbientLightStatus): string {
+  // 用户要求：展示当前光照最多保留两位小数，不套用阈值 5～40 范围；无传感器读数时显示 "--"，绝不伪装成 0 lux。
+  const lux = status.lux;
+  if (status.supported && typeof lux === "number" && Number.isFinite(lux) && lux >= 0) {
+    return String(Number(lux.toFixed(2)));
+  }
+  return "--";
+}
+
+/**
+ * 外观设置：主题模式三卡双色预览（自动 / 浅色 / 深色）+ Android 自动光照阈值（5～40 lux）。
+ * 用户要求将设置→外观中的“模式”改为“主题模式”；下方光照阈值仅在 Android App 自动模式下挂载与显示。
+ * 用户要求现有外观逻辑统一：模式缩略图实时调用 bridge.appearance.appearanceThemeColors 反映所选主题的独立明暗调色，不能仍显示固定黑白示意。
+ */
+export function ThemeModeCards({ bridge, appearanceState, onAppearanceUpdated, className }: ThemeModeCardsProps) {
+  const isAndroid = bridge.platform.isAndroidContainer;
+  const [ambientStatus, setAmbientStatus] = useState<AndroidAmbientLightStatus>({ supported: false, lux: null });
+
+  useEffect(() => {
+    if (!isAndroid) return;
+    return bridge.appearance.subscribeAndroidAmbientLight(status => {
+      setAmbientStatus(status);
+    });
+  }, [bridge, isAndroid]);
+
+  const presetPalette = appearanceState.palettes[appearanceState.themePreset] ?? appearanceState.colors;
+  const lightColors = bridge.appearance.appearanceThemeColors("light", presetPalette.light);
+  const darkColors = bridge.appearance.appearanceThemeColors("dark", presetPalette.dark);
+
+  const selectedMode: ThemeModeCardId = appearanceState.themeMode === "auto" ? "auto" : appearanceState.theme;
+  const showAndroidLuxRow = isAndroid && appearanceState.themeMode === "auto";
+  const luxBounds = APPEARANCE_BOUNDS.automaticThemeLightLux;
+  const currentLightLux = clampAutomaticThemeLightLux(bridge.appearance.currentAutomaticThemeLightLux());
+
+  const handleSelectMode = (mode: ThemeModeCardId) => {
+    bridge.appearance.setAppearanceThemeMode(mode === "auto" ? "auto" : "manual", {
+      theme: mode === "auto" ? null : mode,
+    });
+    onAppearanceUpdated();
+  };
+
+  const handleLuxChange = (rawValue: string) => {
+    const parsed = Number(rawValue);
+    if (!Number.isInteger(parsed)) return;
+    if (bridge.appearance.setAutomaticThemeLightLux(parsed)) {
+      onAppearanceUpdated();
+    }
+  };
+
+  const buildPreviewStyles = (mode: ThemeModeCardId): { container: CSSProperties; sidebar: CSSProperties } => {
+    const lightBg = lightColors.bg ?? presetPalette.light.background;
+    const darkBg = darkColors.bg ?? presetPalette.dark.background;
+    const lightSide = lightColors.side ?? presetPalette.light.background;
+    const darkSide = darkColors.side ?? presetPalette.dark.background;
+    const lightText = lightColors.text ?? presetPalette.light.foreground;
+    const darkText = darkColors.text ?? presetPalette.dark.foreground;
+
+    if (mode === "auto") {
+      return {
+        container: {
+          background: `linear-gradient(to right, ${lightBg} 50%, ${darkBg} 50%)`,
+          color: appearanceState.theme === "dark" ? darkText : lightText,
+        },
+        sidebar: {
+          background: `linear-gradient(to right, ${lightSide} 50%, ${darkSide} 50%)`,
+        },
+      };
+    }
+
+    const isDark = mode === "dark";
+    return {
+      container: {
+        background: isDark ? darkBg : lightBg,
+        color: isDark ? darkText : lightText,
+      },
+      sidebar: {
+        background: isDark ? darkSide : lightSide,
+      },
+    };
+  };
+
+  return (
+    <SettingsCard className={className}>
+      <SettingRow
+        title={<span id="appearance-theme-label">主题模式</span>}
+        control={
+          <div id="appearance-theme-slot" role="group" aria-labelledby="appearance-theme-label" className="flex flex-wrap items-center gap-2.5">
+            {THEME_MODE_ITEMS.map(item => {
+              const pressed = selectedMode === item.id;
+              const previewStyles = buildPreviewStyles(item.id);
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  aria-label={`${item.label}模式`}
+                  aria-pressed={pressed}
+                  data-theme-mode={item.id}
+                  onClick={() => handleSelectMode(item.id)}
+                  className={cn(
+                    "elves-focus-ring appearance-none m-0 flex min-w-0 flex-col items-center gap-[5px] rounded-[10px] border p-1",
+                    "bg-transparent font-sans cursor-pointer select-none touch-manipulation",
+                    "transition-[border-color,background-color,color] duration-150 motion-reduce:transition-none",
+                    pressed ? "border-focus-ring text-fg" : "border-transparent text-muted hover:bg-hover/60 hover:text-fg",
+                  )}
+                >
+                  <span
+                    aria-hidden="true"
+                    style={previewStyles.container}
+                    className="relative block h-[44px] w-[68px] overflow-hidden rounded-[6px] border border-[#8885] shadow-[0_1px_5px_rgba(0,0,0,0.06)]"
+                  >
+                    <span style={previewStyles.sidebar} className="absolute inset-y-0 left-0 w-[17%]" />
+                    <span
+                      className="absolute top-[9px] right-[9px] bottom-[9px] left-[25%] opacity-60"
+                      style={{ background: "repeating-linear-gradient(to bottom, currentColor 0 2px, transparent 2px 7px)" }}
+                    />
+                  </span>
+                  <span className="text-[length:var(--menu-description-font-size,11px)] leading-[1.2]">{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        }
+      />
+
+      {/* 用户要求：光照阈值设置仅在 Android App 自动模式下展示，PC 端与独立网页跟随系统颜色不渲染此行。 */}
+      {showAndroidLuxRow ? (
+        <SettingRow
+          title="光照阈值"
+          description={`光线达到此数值后切换为浅色，当前 ${formatAmbientLux(ambientStatus)} lux`}
+          control={
+            <div className="inline-flex items-center gap-2.5">
+              <input
+                id="appearance-auto-light-lux"
+                type="range"
+                min={luxBounds.min}
+                max={luxBounds.max}
+                step={1}
+                value={currentLightLux}
+                aria-label="切换浅色的光照阈值"
+                onChange={event => handleLuxChange(event.target.value)}
+                className="h-1.5 w-32 cursor-pointer accent-accent-solid"
+              />
+              <output
+                htmlFor="appearance-auto-light-lux"
+                aria-hidden="true"
+                className="min-w-[46px] text-right font-mono text-[length:var(--control-font-size-sm,12px)] text-fg-secondary tabular-nums"
+              >
+                {currentLightLux} lux
+              </output>
+            </div>
+          }
+        />
+      ) : null}
+    </SettingsCard>
+  );
+}

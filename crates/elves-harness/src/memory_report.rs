@@ -122,6 +122,7 @@ mod platform {
 mod tests {
     use super::*;
 
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn process_memory_reports_nonzero_working_set_and_private_bytes() {
         let memory = process_memory();
@@ -135,6 +136,12 @@ mod tests {
                 .as_u64()
                 .is_some_and(|bytes| bytes > 0)
         );
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    #[test]
+    fn process_memory_returns_null_when_platform_unsupported() {
+        assert!(process_memory().is_null());
     }
 
     #[test]

@@ -1,12 +1,416 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { registerHooks } from "node:module";
+import { resolve } from "node:path";
 import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import "./harness-test-safety.mjs";
+import { notifyStreamOnlineIfNotGuarded } from "../assets/harness/channels.js";
+import { ACTION_GUARD_CODES, canQueueMessage, canScheduleMessage, canSendMessage, evaluateComposerGuards } from "../assets/harness/core/action-guards.js";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
-import { flushMicrotasks } from "./harness-ui-state/fixtures.mjs";
-import { mockModules } from "./harness-ui-state/modules.mjs";
+import { ensureWorkspaceTsHooks, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
+
+ensureWorkspaceTsHooks();
+const REPO_ROOT = resolve(import.meta.dirname, "..");
+
+const TS_EXT_HOOK_SYMBOL = Symbol.for("elves.test.tsFileExtResolveHook");
+if (!globalThis[TS_EXT_HOOK_SYMBOL]) {
+  globalThis[TS_EXT_HOOK_SYMBOL] = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      try {
+        return nextResolve(specifier, context);
+      } catch (error) {
+        if (specifier.startsWith("file:") && !/\.(?:m?js|cjs|ts|tsx|json)(?:[?#]|$)/.test(specifier)) {
+          const parsed = new URL(specifier);
+          const fsPath = fileURLToPath(parsed);
+          for (const candidate of [`${fsPath}.ts`, `${fsPath}/index.ts`]) {
+            if (existsSync(candidate)) {
+              const nextUrl = pathToFileURL(candidate);
+              nextUrl.search = parsed.search;
+              nextUrl.hash = parsed.hash;
+              return nextResolve(nextUrl.href, context);
+            }
+          }
+        }
+        throw error;
+      }
+    },
+  });
+}
+
+function createFakeElement(tagName = "button") {
+  const classes = new Set();
+  const attrs = new Map();
+  const el = {
+    tagName: String(tagName).toUpperCase(),
+    textContent: "",
+    title: "",
+    disabled: false,
+    children: [],
+    get className() {
+      return [...classes].join(" ");
+    },
+    set className(val) {
+      classes.clear();
+      for (const token of String(val || "")
+        .split(/\s+/)
+        .filter(Boolean)) {
+        classes.add(token);
+      }
+    },
+    classList: {
+      add: (...names) => names.forEach(n => classes.add(n)),
+      remove: (...names) => names.forEach(n => classes.delete(n)),
+      contains: name => classes.has(name),
+      toggle(name, force) {
+        if (force === undefined) {
+          if (classes.has(name)) {
+            classes.delete(name);
+            return false;
+          }
+          classes.add(name);
+          return true;
+        }
+        if (force) classes.add(name);
+        else classes.delete(name);
+        return Boolean(force);
+      },
+    },
+    setAttribute(name, value) {
+      attrs.set(name, String(value));
+    },
+    getAttribute(name) {
+      return attrs.has(name) ? attrs.get(name) : null;
+    },
+    replaceChildren(...nodes) {
+      el.children = [...nodes];
+      el.textContent = nodes.map(n => n.textContent || "").join("");
+    },
+  };
+  return el;
+}
+
+function createMemoryStorage() {
+  const map = new Map();
+  return {
+    map,
+    getItem(k) {
+      return map.has(k) ? map.get(k) : null;
+    },
+    setItem(k, v) {
+      map.set(k, String(v));
+    },
+    removeItem(k) {
+      map.delete(k);
+    },
+    clear() {
+      map.clear();
+    },
+  };
+}
+
+function createAbortablePendingApi(capturedSignals) {
+  return async (_path, _body, _id, signal) =>
+    new Promise((_res, rej) => {
+      capturedSignals.push(signal);
+      const onAbort = () => rej(Object.assign(new Error("aborted"), { name: "AbortError" }));
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener?.("abort", onAbort, { once: true });
+    });
+}
+
+// 真实 ESM 加载迁移后的 protocol/session/{connection-state,connection,lifecycle,page-lifecycle}.ts，
+// 按用例完全隔离状态、DOM 指示器、网络事件监听与虚拟时钟。
+async function withConnectionStateHarness(
+  {
+    connected = true,
+    nativeVersion = 1,
+    pageLeaving = false,
+    deviceId = "dev-1",
+    createdAtMs = 1700000000000,
+    routes = [{ name: "zrok", origin: "https://mobile.shares.zrok.io" }],
+    onLine = true,
+    hidden = false,
+    isElvesClient = false,
+    selectedId = null,
+    creating = false,
+    hash = "",
+    browserConn = null,
+    loadSidebarImpl = async () => {},
+    reloadThreadImpl = async () => {},
+    selectThreadImpl = async () => {},
+    api = async () => ({ device: { id: deviceId, createdAtMs }, serviceConnected: true }),
+    onRetireScheduledMessageRead = () => {},
+    onCatalogRefresh = () => {},
+    onNotifySidePanesConnectionChanged = () => {},
+    loadConnection = false,
+    loadLifecycle = false,
+    loadPageLifecycle = false,
+  } = {},
+  fn,
+) {
+  const fullStack = Boolean(loadConnection || loadLifecycle || loadPageLifecycle);
+  const clock = createFakeClock();
+  const indicator = createFakeElement("button");
+  const winHub = createListenerHub();
+  const docHub = createListenerHub();
+  const nav = { onLine, ...(browserConn ? { connection: browserConn } : {}) };
+  const doc = {
+    hidden,
+    activeElement: null,
+    body: createFakeElement("body"),
+    documentElement: { dataset: {} },
+    createElement: tag => createFakeElement(tag),
+    addEventListener: docHub.addEventListener,
+    removeEventListener: docHub.removeEventListener,
+    querySelector: () => null,
+    hasFocus: () => true,
+  };
+  const win = {
+    addEventListener: winHub.addEventListener,
+    removeEventListener: winHub.removeEventListener,
+  };
+  const sessStorage = createMemoryStorage();
+  const locStorage = createMemoryStorage();
+  const diagnostics = [];
+  const publishedMeasurements = [];
+  const notices = [];
+  let apiImpl = api;
+  const state = {
+    connected,
+    nativeVersion,
+    pageLeaving,
+    isElvesClient,
+    routes: [...routes],
+    selectedId: fullStack && selectedId === null ? "t1" : selectedId,
+    creating,
+    session: deviceId ? { device: { id: deviceId, createdAtMs }, serviceConnected: true } : null,
+  };
+  const loc = { hash };
+
+  const mocks = {
+    "assets/harness/channels.js": {
+      isNetworkFailure: err => Boolean(err?.networkFailure || err?.name === "TypeError"),
+      remoteChannelRoutes: () => state.routes,
+      setRemoteChannelMeasurements: list => {
+        publishedMeasurements.push(list);
+      },
+      observeChannelConfiguration: () => () => {},
+      clearRemoteChannels: () => {},
+      abortError: () => Object.assign(new Error("aborted"), { name: "AbortError" }),
+      notifyStreamOnlineIfNotGuarded,
+      setReadOverWsBridge: () => () => {},
+      createChannelEventStream: () => ({
+        transport: "fallback",
+        readyState: 1,
+        hasContinuousCursor: true,
+        networkChanges: 0,
+        noteNetworkChange() {
+          this.networkChanges++;
+        },
+        close() {
+          this.readyState = 2;
+        },
+      }),
+    },
+    "assets/harness/diagnostics.js": {
+      recordDiagnostic: (name, fields) => diagnostics.push({ name, fields }),
+      newDiagnosticRequestId: () => "diag-1",
+    },
+    "apps/elves-workspace/src/protocol/ui/host-hooks": {
+      $: selector => (selector === "#connection-state" ? indicator : null),
+      isElvesClient: () => state.isElvesClient,
+      notice: (msg, err) => notices.push({ msg, err }),
+      syncNoticeOwner: noop,
+      confirmAction: async () => false,
+      registerProtocolUiHooks: noop,
+      MODEL_MENU_MIN_WIDTH: 250,
+      MODEL_MENU_MAX_WIDTH: 350,
+    },
+    "apps/elves-workspace/src/protocol/core/pane-registry": {
+      readMainSessionState: () => ({
+        selectedId: state.selectedId,
+        thread: state.selectedId ? { id: state.selectedId, requests: [] } : null,
+        creating: state.creating,
+        selectionToken: 1,
+      }),
+      readMainComposerState: () => ({}),
+      getMainConversationPane: () => ({ setThreadReadState: noop, setHistoryState: noop, bumpBinding: noop, clearBinding: noop }),
+      getMainPaneRef: () => null,
+      getMainPaneComposer: () => null,
+      getConversationPanesForThread: () => [],
+      getSubscribedConversationPanes: () => [],
+      isWorkspaceVisible: () => !doc.hidden,
+      isProtectedLiveThread: () => false,
+      notifySidePanesConnectionChanged: (...args) => onNotifySidePanesConnectionChanged(...args),
+      notifySidePanesVisibilityChanged: noop,
+      notifySidePanesReceiptChanged: noop,
+      notifySidePanesModelsUpdated: noop,
+      dispatchToSubscribedPanes: noop,
+      scheduleInitializedMainPaneMessages: () => false,
+      abortAllPaneReads: noop,
+      disposeAllConversationPanes: noop,
+      canMainPaneTakeFocus: () => false,
+    },
+  };
+
+  if (fullStack) {
+    Object.assign(mocks, {
+      "apps/elves-workspace/src/protocol/api": {
+        api: (...args) => apiImpl(...args),
+        promoteReadPriority: noop,
+      },
+      "apps/elves-workspace/src/protocol/core/stores": {
+        recoveryStore: { observe: async () => null },
+        readCache: { get: async () => null, set: async () => {}, remove: async () => {} },
+        transcriptCache: { get: () => null, set: noop, remove: noop },
+      },
+      "apps/elves-workspace/src/protocol/composer/skills": {
+        refreshCachedCatalogs: opts => onCatalogRefresh(opts),
+        refreshSkillCatalog: async () => {},
+      },
+      "apps/elves-workspace/src/protocol/approval-requests": {
+        recoverQuestionReceipts: async () => {},
+      },
+      "apps/elves-workspace/src/protocol/conversation/compaction": {
+        checkPendingCompactionReceipt: noop,
+      },
+      "apps/elves-workspace/src/protocol/sidebar/list": {
+        startClientUnreadBadgePolling: noop,
+        stopClientUnreadBadgePolling: noop,
+        syncClientUnreadBadge: noop,
+      },
+    });
+  } else {
+    Object.assign(mocks, {
+      "apps/elves-workspace/src/protocol/core/actions": {
+        loadSidebar: (...args) => loadSidebarImpl(...args),
+        reloadThread: (...args) => reloadThreadImpl(...args),
+        selectThread: (...args) => selectThreadImpl(...args),
+      },
+      "apps/elves-workspace/src/protocol/core/state": {
+        getConnected: () => state.connected,
+        getNativeConnectionVersion: () => state.nativeVersion,
+        getPageLeaving: () => state.pageLeaving,
+        get session() {
+          return state.session;
+        },
+      },
+      "apps/elves-workspace/src/protocol/session/capabilities": {
+        privateInputScope: s => (s?.device?.id ? `${s.device.id}:${s.device.createdAtMs ?? ""}` : ""),
+      },
+    });
+  }
+
+  return withHarnessMocks(
+    mocks,
+    async loader => {
+      let coreState = null;
+      let coreActions = null;
+      let lifecycleHooks = null;
+      if (fullStack) {
+        coreState = await loader.importModule("apps/elves-workspace/src/protocol/core/state.ts");
+        coreActions = await loader.importModule("apps/elves-workspace/src/protocol/core/actions.ts");
+        lifecycleHooks = await loader.importModule("apps/elves-workspace/src/protocol/session/session-lifecycle-hooks.ts");
+        coreState.setConnected(connected);
+        coreState.setTransportConnected(connected);
+        coreState.setNativeConnectionVersion(nativeVersion);
+        coreState.setPageLeaving(pageLeaving);
+        coreState.setSession(state.session);
+        coreActions.registerActions({
+          loadSidebar: (...args) => loadSidebarImpl(...args),
+          reloadThread: (...args) => reloadThreadImpl(...args),
+          selectThread: (...args) => selectThreadImpl(...args),
+          loadModels: async () => {},
+          refreshSkillCatalog: async () => {},
+          receive: noop,
+          reconnectChangedAuthorization: async () => {},
+          renderApprovals: noop,
+          renderSidebar: noop,
+          resolvePending: async () => {},
+          scheduleMessages: noop,
+          shell: noop,
+          showWelcome: noop,
+          syncSharedSettings: noop,
+          updateComposer: noop,
+        });
+        lifecycleHooks.registerSessionLifecycleHooks({
+          retireScheduledMessageRead: (...args) => onRetireScheduledMessageRead(...args),
+          syncAppearanceThemeControls: noop,
+        });
+      }
+      const cs = await loader.importModule("apps/elves-workspace/src/protocol/session/connection-state.ts");
+      const connection = fullStack ? await loader.importModule("apps/elves-workspace/src/protocol/session/connection.ts") : null;
+      const lifecycle = loadLifecycle || loadPageLifecycle ? await loader.importModule("apps/elves-workspace/src/protocol/session/lifecycle.ts") : null;
+      const pageLifecycle = loadPageLifecycle ? await loader.importModule("apps/elves-workspace/src/protocol/session/page-lifecycle.ts") : null;
+      try {
+        return await fn({
+          cs,
+          connState: cs,
+          coreState,
+          connection,
+          lifecycle,
+          pageLifecycle,
+          clock,
+          state,
+          indicator,
+          navigator: nav,
+          document: doc,
+          window: win,
+          winListeners: winHub.listeners,
+          docListeners: docHub.listeners,
+          location: loc,
+          sessionStorage: sessStorage,
+          localStorage: locStorage,
+          diagnostics,
+          publishedMeasurements,
+          notices,
+          setApi(next) {
+            apiImpl = next;
+          },
+        });
+      } finally {
+        pageLifecycle?.uninstallPageLifecycle?.();
+        lifecycle?.stopConnectionPoll?.();
+        cs.cancelConnectionProbe();
+        cs.cancelPendingNetworkProbeTimer();
+        connection?.clearConnectionGrace?.({ render: false });
+      }
+    },
+    {
+      assetRoot: REPO_ROOT,
+      globals: {
+        Date: clock.Date,
+        performance: clock.performance,
+        setTimeout: clock.setTimeout,
+        clearTimeout: clock.clearTimeout,
+        setInterval: clock.setInterval,
+        clearInterval: clock.clearInterval,
+        navigator: nav,
+        document: doc,
+        window: win,
+        location: loc,
+        sessionStorage: sessStorage,
+        localStorage: locStorage,
+        EventSource: { CONNECTING: 0, OPEN: 1, CLOSED: 2 },
+      },
+    },
+  );
+}
+
+function withConnectionLifecycleHarness(options, fn) {
+  return withConnectionStateHarness({ ...options, loadConnection: true }, fn);
+}
 
 const noop = () => {};
-const asyncNoop = async () => {};
+
+async function flushMicrotasks(rounds = 20) {
+  for (let i = 0; i < rounds; i++) await Promise.resolve();
+}
 
 function createListenerHub() {
   const listeners = new Map();
@@ -50,83 +454,6 @@ async function openReadyStream(h, { channelEpoch = "epoch-1", cursor = 1, reset 
   ws.emitJson(readyPayload);
   return { stream, ws };
 }
-
-function createAbortablePendingApi(signals) {
-  return async (_path, _body, _method, signal) => {
-    signals.push(signal);
-    return new Promise((_res, rej) => {
-      signal?.addEventListener("abort", () => rej(new DOMException("aborted", "AbortError")), { once: true });
-    });
-  };
-}
-
-function createOfflinePromptEditorOverrides(makeNode, onCapture = noop) {
-  return {
-    promptPlainText: node => String(node?.value ?? ""),
-    focusPromptEditor: () => true,
-    skillIdentity: () => "",
-    skillNodeKey: () => "",
-    skillVisibleName: () => "",
-    composerPrompt: (_node, cfg) => {
-      if (cfg) onCapture(cfg);
-      return makeNode("div");
-    },
-    serializeComposerPromptParts: () => ({ text: "" }),
-    clampInlinePos: (_d, p) => p,
-    createFileMentionChipElement: () => makeNode("span"),
-    createInlineQuoteChipElement: () => makeNode("span"),
-    createSkillChipElement: () => makeNode("span"),
-    insertPmFileMentionAtCaret: () => null,
-    insertPmFileMentionAtRange: () => null,
-    insertPmGoalAtSlash: () => false,
-    insertPmInlineQuoteAtCaret: () => null,
-    insertPmInlineQuoteAtRange: () => null,
-    insertPmSkillAtSlash: () => null,
-    mountProseMirrorPrompt: (_node, cfg) => {
-      if (cfg) onCapture(cfg);
-      return null;
-    },
-    pastePmCodexSkills: () => false,
-    pastePmInlineMentions: () => false,
-    removePmInlineQuoteById: () => false,
-    promptDomText: () => "",
-    promptHasContent: () => false,
-    skillToken: () => "",
-    serializePromptSelectionForClipboard: () => null,
-    resolvePromptSelectionRange: () => null,
-    promptTokensBeforeBoundary: () => new Set(),
-  };
-}
-
-function createOfflineComposerGlobals(makeNode, windowExtra = {}, extraGlobals = {}) {
-  return {
-    document: {
-      hidden: false,
-      documentElement: { style: {} },
-      createElement: makeNode,
-      createTextNode: t => ({ textContent: String(t ?? "") }),
-      querySelector: () => null,
-      querySelectorAll: () => [],
-      getElementById: () => null,
-      head: makeNode("head"),
-      addEventListener: noop,
-      removeEventListener: noop,
-    },
-    window: {
-      addEventListener: noop,
-      removeEventListener: noop,
-      dispatchEvent: () => true,
-      ...windowExtra,
-    },
-    location: { href: "http://127.0.0.1/", origin: "http://127.0.0.1", pathname: "/", search: "", hash: "" },
-    history: { state: {} },
-    localStorage: { getItem: () => null, setItem: noop, removeItem: noop },
-    sessionStorage: { getItem: () => null, setItem: noop, removeItem: noop },
-    navigator: { onLine: false, userAgent: "" },
-    ...extraGlobals,
-  };
-}
-
 const mainActivitySource = await readFile(new URL("../apps/elves-android/app/src/main/java/com/junxin367/elves/MainActivity.java", import.meta.url), "utf8");
 const notificationServiceSource = await readFile(
   new URL("../apps/elves-android/app/src/main/java/com/junxin367/elves/NotificationService.java", import.meta.url),
@@ -193,35 +520,6 @@ function createFakeClock() {
     performance: { now: () => now },
   };
 }
-
-function createIndicatorStub() {
-  const classes = new Set();
-  const attrs = new Map();
-  return {
-    textContent: "",
-    disabled: false,
-    title: "",
-    children: [],
-    attrs,
-    classes,
-    setAttribute(k, v) {
-      attrs.set(k, String(v));
-    },
-    replaceChildren(...children) {
-      this.children = children;
-    },
-    classList: {
-      toggle(name, force) {
-        if (force) classes.add(name);
-        else classes.delete(name);
-      },
-      contains(name) {
-        return classes.has(name);
-      },
-    },
-  };
-}
-
 // 真实 ESM 加载 channels.js，按用例隔离模块级状态与时钟/WebSocket 全局对象。
 async function withChannelsHarness(fn) {
   const clock = createFakeClock();
@@ -271,15 +569,15 @@ async function withChannelsHarness(fn) {
   };
 
   return withHarnessMocks(
-    mockModules([], {
-      platform: { getAndroidAppInfo: async () => ({}) },
-      diagnostics: {
+    {
+      "platform.js": { getAndroidAppInfo: async () => ({}), isAndroidContainer: () => false },
+      "diagnostics.js": {
         diagnosticLocation: () => ({}),
         newDiagnosticRequestId: () => "ws-diag",
         recordDiagnostic: (name, fields) => diagnostics.push({ name, fields }),
         traceDiagnosticRequest: () => ({ response: noop, finish: noop }),
       },
-    }),
+    },
     async loader => {
       const channels = await loader.importModule("channels.js");
       return await fn({
@@ -356,23 +654,26 @@ async function withEventsClientHarness({ hidden = false, onLine = true, createCh
   };
 
   return withHarnessMocks(
-    mockModules([], {
-      channels: {
+    {
+      "channels.js": {
+        abortError: () => Object.assign(new Error("aborted"), { name: "AbortError" }),
         createChannelEventStream: (...args) => {
           fallbacks++;
           if (typeof createChannelEventStream === "function") return createChannelEventStream(...args);
           return { readyState: 1, hasContinuousCursor: false, close: noop };
         },
+        notifyStreamOnlineIfNotGuarded,
+        observeChannelConfiguration: () => noop,
         setReadOverWsBridge: bridgeFn => {
           rpcBridge = bridgeFn;
           return noop;
         },
       },
-      diagnostics: {
+      "diagnostics.js": {
         newDiagnosticRequestId: () => "w-test",
         recordDiagnostic: (name, fields) => logs.push({ name, fields }),
       },
-    }),
+    },
     async loader => {
       const client = await loader.importModule("events-client.js");
       return await fn({
@@ -418,9 +719,14 @@ async function withEventsClientHarness({ hidden = false, onLine = true, createCh
 async function withEventsWorkerHarness({ createChannelEventStream, clock = null } = {}, fn) {
   const workerSelf = { onconnect: null };
   return withHarnessMocks(
-    mockModules(["diagnostics"], {
-      channels: { createChannelEventStream },
-    }),
+    {
+      "diagnostics.js": { setDiagnosticSink: noop },
+      "channels.js": {
+        applyChannelConfiguration: noop,
+        createChannelEventStream,
+        requestReadOverWs: async () => null,
+      },
+    },
     async loader => {
       await loader.importModule("events-worker.js");
       return await fn({ workerSelf });
@@ -429,189 +735,6 @@ async function withEventsWorkerHarness({ createChannelEventStream, clock = null 
       globals: {
         self: workerSelf,
         ...(clock ? { Date: clock.Date } : {}),
-      },
-    },
-  );
-}
-
-// 真实 ESM 联调 core/state + connection-state + connection（及可选 lifecycle / page-lifecycle）。
-async function withConnectionHarness(
-  {
-    deviceId = "dev-1",
-    routes = [{ origin: "https://example.test", name: "主通道" }],
-    api = async () => ({ device: { id: deviceId, createdAtMs: 1 }, serviceConnected: true }),
-    browserConn = null,
-    loadLifecycle = false,
-    loadPageLifecycle = false,
-    onCatalogRefresh = noop,
-    onRetireScheduledMessageRead = noop,
-    onNotifySidePanesConnectionChanged = noop,
-  } = {},
-  fn,
-) {
-  const clock = createFakeClock();
-  const indicator = createIndicatorStub();
-  const winHub = createListenerHub();
-  const docHub = createListenerHub();
-  let apiImpl = api;
-
-  const nav = browserConn ? { onLine: true, connection: browserConn } : { onLine: true };
-  const doc = {
-    hidden: false,
-    visibilityState: "visible",
-    activeElement: null,
-    hasFocus: () => true,
-    documentElement: { setAttribute: noop, removeAttribute: noop, getAttribute: () => null },
-    createElement: () => ({ className: "", textContent: "" }),
-    querySelector: () => null,
-    addEventListener: docHub.addEventListener,
-    removeEventListener: docHub.removeEventListener,
-  };
-  const win = {
-    addEventListener: winHub.addEventListener,
-    removeEventListener: winHub.removeEventListener,
-    dispatchEvent: noop,
-  };
-
-  return withHarnessMocks(
-    mockModules(
-      [
-        "attachments",
-        "diagnostics",
-        "markdown",
-        "platform",
-        "icons",
-        "notice",
-        "stores",
-        "theme",
-        "approvalDeck",
-        "approvalRequests",
-        "approvalState",
-        "claudeUsage",
-        "composerComposer",
-        "draftRestore",
-        "drafts",
-        "metrics",
-        "sendState",
-        "compaction",
-        "historyState",
-        "liveStore",
-        "receiptRegistry",
-        "conversationSelection",
-        "transcript",
-        "goalComposer",
-        "goalState",
-        "status",
-        "localFiles",
-        "mainNavigation",
-        "activityState",
-        "mediaState",
-        "notifications",
-        "queue",
-        "instanceCatalog",
-        "instances",
-        "login",
-        "related",
-        "sidePanel",
-        "threadCache",
-        "threadDisplay",
-        "shellState",
-        "sidebarActions",
-        "deletionState",
-        "list",
-        "threadDeletion",
-      ],
-      {
-        channels: { remoteChannelRoutes: () => routes },
-        eventsClient: {
-          createRemoteEventStream: () => ({
-            transport: "fallback",
-            readyState: 1,
-            hasContinuousCursor: true,
-            networkChanges: 0,
-            noteNetworkChange() {
-              this.networkChanges++;
-            },
-            close() {
-              this.readyState = 2;
-            },
-          }),
-        },
-        format: { formatDurationMs: ms => `${Math.round(ms)}ms` },
-        recoveryStore: { recoveryStorageMessage: e => String(e?.message || e || "") },
-        dom: { $: sel => (sel === "#connection-state" ? indicator : null) },
-        coreActions: { reconnectChangedAuthorization: asyncNoop, syncSharedSettings: noop },
-        paneRegistry: {
-          getMainConversationPane: () => ({ setThreadReadState: noop, setHistoryState: noop }),
-          notifySidePanesConnectionChanged: (...args) => onNotifySidePanesConnectionChanged(...args),
-          readMainSessionState: () => ({ selectedId: "t1", thread: { id: "t1", requests: [] }, creating: false }),
-        },
-        api: { api: (...args) => apiImpl(...args) },
-        promptEditor: { promptSelection: () => null },
-        scheduledMessage: { retireScheduledMessageRead: (...args) => onRetireScheduledMessageRead(...args) },
-        skillCatalog: { skillLoading: null },
-        skills: { refreshCachedCatalogs: opts => onCatalogRefresh(opts), refreshSkillCatalog: noop },
-        selectionState: { suppressAutomaticNewChat: noop },
-        capabilities: {
-          backendAvailable: s => s?.serviceConnected === true,
-          normalizeRelatedView: () => null,
-          privateInputScope: s => s?.device?.id || null,
-        },
-        relatedState: { relatedHistoryKey: () => "" },
-        listState: { sidebarReadRefreshSuppressions: new Map(), sidebarVersion: 0 },
-      },
-    ),
-    async loader => {
-      // 真实加载 core/state + connection-state + connection (+ lifecycle / page-lifecycle)，共享原生 ESM 活绑定。
-      const coreState = await loader.importModule("core/state.js");
-      coreState.setConnected(true);
-      coreState.setTransportConnected(true);
-      coreState.setNativeConnectionVersion(1);
-      coreState.setPageLeaving(false);
-      coreState.setSession({ device: { id: deviceId, createdAtMs: 1 }, serviceConnected: true });
-
-      const connState = await loader.importModule("features/session/connection-state.js");
-      const connection = await loader.importModule("features/session/connection.js");
-      const lifecycle = loadLifecycle || loadPageLifecycle ? await loader.importModule("features/session/lifecycle.js") : null;
-      const pageLifecycle = loadPageLifecycle ? await loader.importModule("features/session/page-lifecycle.js") : null;
-
-      try {
-        return await fn({
-          clock,
-          indicator,
-          navigator: nav,
-          document: doc,
-          window: win,
-          winListeners: winHub.listeners,
-          docListeners: docHub.listeners,
-          coreState,
-          connState,
-          connection,
-          lifecycle,
-          pageLifecycle,
-          setApi(next) {
-            apiImpl = next;
-          },
-        });
-      } finally {
-        lifecycle?.stopConnectionPoll?.();
-        connState.cancelConnectionProbe();
-        connState.cancelPendingNetworkProbeTimer();
-        connection.clearConnectionGrace({ render: false });
-      }
-    },
-    {
-      globals: {
-        EventSource: { CONNECTING: 0, OPEN: 1, CLOSED: 2 },
-        Date: clock.Date,
-        performance: clock.performance,
-        setTimeout: clock.setTimeout,
-        clearTimeout: clock.clearTimeout,
-        setInterval: clock.setInterval,
-        clearInterval: clock.clearInterval,
-        navigator: nav,
-        document: doc,
-        window: win,
       },
     },
   );
@@ -746,252 +869,6 @@ test("兼容旧版服务端（未宣告 pingSupported）：切网和慢查询绝
     stream.close();
   });
 });
-
-test("软重连宽限态：已在线遇短波动保持 connected=true、顶栏柔和显示重连中、快速复探恢复或超时降级硬离线", async () => {
-  let retiredCount = 0;
-  let scheduledRetiredCount = 0;
-  let sessionProbeCalls = 0;
-  let nextProbeShouldFail = true;
-
-  await withConnectionHarness(
-    {
-      deviceId: "dev-1",
-      routes: [{ origin: "https://mobile.shares.zrok.io", name: "zrok" }],
-      onRetireScheduledMessageRead: () => {
-        scheduledRetiredCount++;
-      },
-      api: async reqPath => {
-        if (reqPath === "/api/session") {
-          sessionProbeCalls++;
-          if (nextProbeShouldFail) throw new TypeError("transient route switch");
-          return { device: { id: "dev-1", createdAtMs: 1 }, serviceConnected: true };
-        }
-        return { ok: true };
-      },
-    },
-    async ({ clock, indicator, navigator, coreState, connState, connection }) => {
-      const mockStream = {
-        transport: "fallback",
-        readyState: 1,
-        hasContinuousCursor: true,
-        networkChanges: 0,
-        noteNetworkChange() {
-          this.networkChanges++;
-        },
-        close() {
-          this.readyState = 2;
-        },
-      };
-      connState.setStream(mockStream);
-      connState.setConnectionRtt({
-        deviceId: "dev-1",
-        nativeVersion: 1,
-        connectionVersion: connState.connectionCycleVersion,
-        milliseconds: 48,
-      });
-      connState.renderConnectionIndicator();
-      assert.equal(indicator.textContent, "48ms");
-      assert.equal(indicator.classes.has("online"), true);
-
-      // 1) 发生短暂波动进入宽限态：connected 保持 true，顶栏柔和显示“重连中…”且按钮可点击
-      mockStream.readyState = 0;
-      const entered = connection.beginConnectionGrace({
-        reason: "offline",
-        graceMs: 4500,
-        onExpire: () => {
-          retiredCount++;
-          connection.setConnection(false);
-        },
-      });
-      assert.equal(entered, true);
-      assert.equal(coreState.getConnected(), true, "宽限期内不得把 connected 置为 false");
-      assert.equal(connState.connectionReconnecting, true);
-      assert.equal(indicator.textContent, "重连中…");
-      assert.equal(indicator.classes.has("pending"), true);
-      assert.equal(indicator.classes.has("online"), false);
-      assert.equal(indicator.disabled, false);
-      assert.equal(scheduledRetiredCount, 0, "进入宽限期不触发硬离线副作用");
-
-      // 2) 宽限期内探测返回失败且 preserveGrace=true 时，仍不提前降级硬离线
-      await assert.rejects(connection.syncConnectionState(mockStream, { recoveryProbe: true, preserveGrace: true }));
-      assert.equal(coreState.getConnected(), true);
-      assert.equal(scheduledRetiredCount, 0);
-
-      // 3) 2 秒后网络恢复、WS 打开且探测成功：立即无缝恢复在线，且宽限到期后不再误触发硬离线
-      await clock.advance(2000);
-      nextProbeShouldFail = false;
-      mockStream.readyState = 1;
-      const synced = await connection.syncConnectionState(mockStream, { recoveryProbe: true, preserveGrace: true });
-      assert.equal(synced, true);
-      assert.equal(coreState.getConnected(), true);
-      assert.equal(connState.connectionReconnecting, false);
-      await clock.advance(5000);
-      assert.equal(retiredCount, 0, "恢复后旧宽限计时器必须已撤销");
-      assert.equal(coreState.getConnected(), true);
-
-      // 4) 再次进入宽限态且持续断网超过 4500ms：到期正式降级硬离线并退役读取
-      mockStream.readyState = 0;
-      navigator.onLine = false;
-      connection.beginConnectionGrace({
-        reason: "offline",
-        graceMs: 4500,
-        onExpire: () => {
-          retiredCount++;
-          connection.setConnection(false);
-        },
-      });
-      await clock.advance(4499);
-      assert.equal(coreState.getConnected(), true);
-      await clock.advance(1);
-      assert.equal(retiredCount, 1);
-      assert.equal(scheduledRetiredCount, 1);
-      assert.equal(coreState.getConnected(), false, "持续断网超过宽限期必须正式降级为硬离线");
-      assert.equal(indicator.textContent, "连接中断");
-      assert.ok(sessionProbeCalls >= 2);
-    },
-  );
-});
-
-test("编辑器绑定区分业务只读与硬离线，并阻止定时修改", async () => {
-  const makeNode = (tag = "div") => {
-    const classes = new Set();
-    const attrs = new Map();
-    const listeners = new Map();
-    const node = {
-      tagName: String(tag).toUpperCase(),
-      value: "",
-      textContent: "",
-      title: "",
-      hidden: false,
-      disabled: false,
-      isConnected: true,
-      dataset: {},
-      style: { setProperty() {}, removeProperty() {} },
-      children: [],
-      classList: {
-        add: (...xs) => xs.forEach(x => x && classes.add(x)),
-        remove: (...xs) => xs.forEach(x => classes.delete(x)),
-        contains: x => classes.has(x),
-        toggle: (x, f) => {
-          const on = f === undefined ? !classes.has(x) : Boolean(f);
-          if (on) classes.add(x);
-          else classes.delete(x);
-          return on;
-        },
-      },
-      setAttribute(k, v) {
-        attrs.set(k, String(v));
-      },
-      getAttribute(k) {
-        return attrs.has(k) ? attrs.get(k) : null;
-      },
-      removeAttribute(k) {
-        attrs.delete(k);
-      },
-      addEventListener(type, fn) {
-        if (!listeners.has(type)) listeners.set(type, []);
-        listeners.get(type).push(fn);
-      },
-      removeEventListener(type, fn) {
-        const arr = listeners.get(type);
-        if (arr) {
-          const i = arr.indexOf(fn);
-          if (i >= 0) arr.splice(i, 1);
-        }
-      },
-      dispatch(type, evt = {}) {
-        for (const fn of [...(listeners.get(type) || [])]) fn(evt);
-      },
-      append(...xs) {
-        this.children.push(...xs);
-      },
-      replaceChildren(...xs) {
-        this.children = [...xs];
-      },
-      closest: () => null,
-      contains: target => target === node,
-      querySelector: () => null,
-      querySelectorAll: () => [],
-      focus() {},
-      blur() {},
-    };
-    return node;
-  };
-
-  // 1) 真实加载 composer-editor-bindings.js：验证硬离线时 isReadOnly 仍由业务权限决定，定时编辑显示离线提示。
-  const bindingNotices = [];
-  let capturedPromptConfig = null;
-  let schedulePickerCalls = 0;
-  await withHarnessMocks(
-    mockModules([], {
-      notice: { notice: (msg, err) => bindingNotices.push({ msg, err }) },
-      textContextMenu: { installTextContextMenu: () => noop },
-      promptEditHistory: {
-        configurePromptEditor: (_node, cfg) => {
-          capturedPromptConfig = cfg?.pmHooks || null;
-        },
-      },
-      promptEditor: createOfflinePromptEditorOverrides(makeNode, cfg => {
-        capturedPromptConfig = cfg;
-      }),
-    }),
-    async loader => {
-      const bindMod = await loader.importModule("features/composer/composer-editor-bindings.js");
-      const prompt = makeNode("div");
-      const form = makeNode("form");
-      const lifecycleAbort = new AbortController();
-      let paneConnected = false;
-      let promptReadOnly = false;
-      bindMod.bindComposerEditor({
-        pane: { id: "main", primaryMain: true, bindingEpoch: 1, visible: true },
-        capabilities: { allowEdit: true, queuedEdit: true },
-        refs: { form, prompt, sendBtn: makeNode("button") },
-        state: { selectedSkills: [], selectedFileMentions: [], selectedInlineQuotes: [], selectedGoal: null, selectedScheduledAt: null },
-        attachments: { list: () => [] },
-        lifecycleAbort,
-        isDisposed: () => false,
-        isPaneConnected: () => paneConnected,
-        isPromptReadOnly: () => promptReadOnly,
-        isReadOnly: () => !paneConnected || promptReadOnly,
-        getOwnerScope: () => "d1",
-        getDraftKey: () => "t-offline",
-        getThreadId: () => "t-offline",
-        isCreating: () => false,
-        activeEditingQueued: () => null,
-        activePaneBackend: () => "codex",
-        currentSendShortcutMode: () => "enter",
-        sendController: { rememberDraft() {}, submit: async () => {} },
-        menuController: { updateSkillMenu() {}, updateFileMentionMenu() {}, handleKeydown: () => false, closeOwnedOverlays() {} },
-        auxController: {
-          openSchedulePicker: () => {
-            schedulePickerCalls += 1;
-          },
-        },
-        approvalFocus: { notifyEditing() {} },
-        updateSessionComposer() {},
-      });
-      assert.equal(capturedPromptConfig.isReadOnly(), false, "硬离线但非业务只读时 composerPrompt.isReadOnly() 应返回 false");
-      promptReadOnly = true;
-      assert.equal(capturedPromptConfig.isReadOnly(), true, "业务只读时 composerPrompt.isReadOnly() 应返回 true");
-      promptReadOnly = false;
-      prompt.dispatch("click", {
-        target: { closest: sel => (sel === ".inline-scheduled" ? {} : null) },
-        clientX: 0,
-        clientY: 0,
-      });
-      assert.equal(schedulePickerCalls, 0, "硬离线时点击定时标签不得打开定时选择器");
-      assert.ok(
-        bindingNotices.some(n => n.msg === "连接已中断，恢复连接后可修改定时发送" && n.err === true),
-        "硬离线时点击定时标签须提示明确离线原因",
-      );
-      lifecycleAbort.abort();
-    },
-    {
-      globals: createOfflineComposerGlobals(makeNode, { getSelection: () => ({ isCollapsed: true }) }),
-    },
-  );
-});
-
 test("第 1 轮回归：Read-Over-WS 收到无关帧后自重挂 5s 探活、watch send 抛错不双 fail、原生显式断网不被滞后 onLine 反转、同 epoch reset 清连续游标", async () => {
   await withChannelsHarness(async h => {
     // 1) Read-Over-WS 在前 5s 收到无关帧后切网进入半开，自重挂 5s ping 仍能在 ~8s 切出（不退化到 24s）
@@ -1131,76 +1008,6 @@ test("第 1 轮回归：SharedWorker 离线防抖不假在线死锁、旧 worker
     },
   );
 });
-
-test("第 1 轮回归：在线直接切网首探失败自动入宽限态、宽限期切会话不击穿宽限态、双通道宽限期柔和显示重连中", async () => {
-  const routes = [
-    { origin: "https://a.shares.zrok.io", name: "zrok" },
-    { origin: "https://b.ngrok-free.app", name: "ngrok" },
-  ];
-  await withConnectionHarness(
-    {
-      deviceId: "dev-2",
-      routes,
-      api: async () => {
-        throw new TypeError("5g dns warming up");
-      },
-    },
-    async ({ clock, indicator, coreState, connState, connection }) => {
-      const mockStream = { readyState: 0, noteNetworkChange() {} };
-      connState.setStream(mockStream);
-      // 写入已有双通道绿色 RTT，验证进入软重连宽限态时双通道统一转为柔和“重连中…”
-      const cycle = connState.connectionCycleVersion;
-      const latVer = connState.connectionLatencyVersion;
-      for (const r of routes) {
-        connState.channelRtts.set(r.origin, {
-          origin: r.origin,
-          name: r.name,
-          status: "ready",
-          milliseconds: 32,
-          deviceId: "dev-2",
-          nativeVersion: 1,
-          connectionVersion: cycle,
-          latencyVersion: latVer,
-        });
-      }
-
-      // 1) 在线态直接 Wi-Fi↔5G 切网（未先入宽限态）发起 preserveGrace:true 探测失败：应自动进入宽限态而非硬离线
-      await assert.rejects(connection.syncConnectionState(mockStream, { recoveryProbe: true, preserveGrace: true, reason: "route-change" }));
-      assert.equal(coreState.getConnected(), true, "在线直接切网首探失败必须自动进入宽限态，不得直接打入硬离线");
-      assert.equal(connState.connectionReconnecting, true);
-      assert.deepEqual(
-        indicator.children.map(c => c.textContent),
-        ["zrok 重连中…", "ngrok 重连中…"],
-      );
-      assert.deepEqual(
-        indicator.children.map(c => c.className),
-        ["connection-route pending", "connection-route pending"],
-      );
-
-      // 2) 宽限期内切换会话调用 syncConnectionForActiveBackend：保持宽限态且不递增 connectionCycleVersion
-      connection.syncConnectionForActiveBackend();
-      assert.equal(coreState.getConnected(), true, "宽限期切换会话不得击穿宽限态");
-      assert.equal(connState.connectionReconnecting, true);
-      assert.equal(connState.connectionCycleVersion, cycle, "宽限期切换会话不得递增 connectionCycleVersion 废掉在途探测");
-
-      // 3) 重复进入 beginConnectionGrace 且传入更短 4500ms + onExpire：必须保留最新 onExpire 并按更早时间到期
-      let expiredCalled = 0;
-      connState.setConnectionOfflinePending(true);
-      connection.beginConnectionGrace({
-        reason: "offline",
-        graceMs: 4500,
-        onExpire: () => {
-          expiredCalled++;
-          connection.setConnection(false);
-        },
-      });
-      await clock.advance(4500);
-      assert.equal(expiredCalled, 1, "后传入的 onExpire 与更短截止时间必须生效");
-      assert.equal(coreState.getConnected(), false);
-    },
-  );
-});
-
 test("第 2 轮回归：显式离线后滞后 onLine=false 仍可恢复、1000ms ping 防节流误杀、oncursor/SharedWorker 游标同步、poll 不破坏防抖、宽限态半开防闪绿", async () => {
   await withChannelsHarness(async h => {
     // 1) Android 显式离线 + 滞后 navigator.onLine=false，经 deferOpen + resume-open 成功清死锁重建连接
@@ -1291,28 +1098,395 @@ test("第 2 轮回归：显式离线后滞后 onLine=false 仍可恢复、1000ms
     },
   );
 });
+test("软重连宽限态：已在线遇短波动保持 connected=true、顶栏柔和显示重连中、快速复探恢复或超时降级硬离线", async () => {
+  let retiredCount = 0;
+  let scheduledRetiredCount = 0;
+  let sessionProbeCalls = 0;
+  let nextProbeShouldFail = true;
 
-test("第 2 轮回归：半开 OPEN 宽限期切会话不误清宽限、重复 onExpire 单次幂等、宽限到期不先闪绿、切网替换陈旧探测", async () => {
+  await withConnectionLifecycleHarness(
+    {
+      deviceId: "dev-1",
+      createdAtMs: 1,
+      routes: [{ origin: "https://mobile.shares.zrok.io", name: "zrok" }],
+      onRetireScheduledMessageRead: () => {
+        scheduledRetiredCount++;
+      },
+      api: async reqPath => {
+        if (reqPath === "/api/session") {
+          sessionProbeCalls++;
+          if (nextProbeShouldFail) throw new TypeError("transient route switch");
+          return { device: { id: "dev-1", createdAtMs: 1 }, serviceConnected: true };
+        }
+        return { ok: true };
+      },
+    },
+    async ({ clock, indicator, navigator, coreState, connState, connection, publishedMeasurements }) => {
+      const snapshots = [];
+      const unsubIndicator = connState.subscribeConnectionIndicator(snap => snapshots.push(snap));
+      const mockStream = {
+        transport: "fallback",
+        readyState: 1,
+        hasContinuousCursor: true,
+        networkChanges: 0,
+        noteNetworkChange() {
+          this.networkChanges++;
+        },
+        close() {
+          this.readyState = 2;
+        },
+      };
+      connState.setStream(mockStream);
+      connState.setConnectionRtt({
+        deviceId: "dev-1",
+        nativeVersion: 1,
+        connectionVersion: connState.connectionCycleVersion,
+        milliseconds: 48,
+      });
+      connState.renderConnectionIndicator();
+      assert.equal(indicator.textContent, "48ms", "已在线稳态单通道应显示实时延迟");
+      assert.equal(indicator.classList.contains("online"), true);
+      assert.equal(indicator.classList.contains("pending"), false);
+      assert.equal(indicator.disabled, false);
+      assert.equal(indicator.getAttribute("aria-busy"), "false");
+      assert.equal(snapshots.at(-1)?.rttMs, 48);
+      assert.equal(snapshots.at(-1)?.reconnecting, false);
+
+      // 1) 发生短暂波动进入宽限态：connected 保持 true，顶栏柔和显示“重连中…”且按钮可点击
+      mockStream.readyState = 0;
+      const entered = connection.beginConnectionGrace({
+        reason: "offline",
+        graceMs: 4500,
+        onExpire: () => {
+          retiredCount++;
+          connection.setConnection(false);
+        },
+      });
+      assert.equal(entered, true);
+      assert.equal(coreState.getConnected(), true, "宽限期内不得把 connected 置为 false");
+      assert.equal(connState.connectionReconnecting, true);
+      assert.equal(connState.foregroundReadsRetired, false, "宽限期不得提前退役前台读取");
+      assert.equal(indicator.textContent, "重连中…", "软重连宽限期单通道顶栏应柔和显示重连中…");
+      assert.equal(indicator.classList.contains("pending"), true);
+      assert.equal(indicator.classList.contains("online"), false);
+      assert.equal(indicator.disabled, false);
+      assert.equal(scheduledRetiredCount, 0, "进入宽限期不触发硬离线副作用");
+      assert.equal(snapshots.at(-1)?.reconnecting, true);
+      assert.equal(snapshots.at(-1)?.connected, true);
+
+      // 2) 宽限期内探测返回失败且 preserveGrace=true 时，仍不提前降级硬离线
+      await assert.rejects(connection.syncConnectionState(mockStream, { recoveryProbe: true, preserveGrace: true }));
+      assert.equal(coreState.getConnected(), true);
+      assert.equal(scheduledRetiredCount, 0);
+
+      // 3) 2 秒后网络恢复、WS 打开且探测成功：立即无缝恢复在线，且宽限到期后不再误触发硬离线
+      await clock.advance(2000);
+      nextProbeShouldFail = false;
+      mockStream.readyState = 1;
+      const synced = await connection.syncConnectionState(mockStream, { recoveryProbe: true, preserveGrace: true });
+      assert.equal(synced, true);
+      assert.equal(coreState.getConnected(), true);
+      assert.equal(connState.connectionReconnecting, false);
+      await clock.advance(5000);
+      assert.equal(retiredCount, 0, "恢复后旧宽限计时器必须已撤销");
+      assert.equal(coreState.getConnected(), true);
+
+      // 4) 再次进入宽限态且持续断网超过 4500ms：到期正式降级硬离线并退役读取
+      mockStream.readyState = 0;
+      navigator.onLine = false;
+      connection.beginConnectionGrace({
+        reason: "offline",
+        graceMs: 4500,
+        onExpire: () => {
+          retiredCount++;
+          connection.setConnection(false);
+        },
+      });
+      await clock.advance(4499);
+      assert.equal(coreState.getConnected(), true);
+      await clock.advance(1);
+      assert.equal(retiredCount, 1);
+      assert.equal(scheduledRetiredCount, 1);
+      assert.equal(coreState.getConnected(), false, "持续断网超过宽限期必须正式降级为硬离线");
+      assert.equal(indicator.textContent, "连接中断", "硬离线必须显示短描述「连接中断」");
+      assert.equal(indicator.classList.contains("online"), false);
+      assert.equal(indicator.classList.contains("pending"), false);
+      assert.equal(snapshots.at(-1)?.connected, false);
+      const latestMeasurements = publishedMeasurements.at(-1);
+      assert.equal(latestMeasurements.length, 1);
+      assert.equal(latestMeasurements[0].status, "unknown", "硬离线后广播给 channels 的测量状态必须回归 unknown");
+      assert.ok(sessionProbeCalls >= 2);
+      unsubIndicator();
+    },
+  );
+});
+
+test("编辑器与门禁区分业务只读与硬离线：硬离线允许继续编辑草稿但拦截定时发送/修改，业务只读才锁编辑器", async () => {
+  const pmModule = await import("../assets/harness/features/composer/prosemirror-prompt.js");
+  const { createProseMirrorPromptBridge } = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/prosemirrorPromptBridge.ts");
+
+  // 1) 硬离线 + 非业务只读：action-guards 以 OFFLINE 拦截定时与即时发送
+  const offlineBase = {
+    connected: false,
+    readOnly: false,
+    hasThread: true,
+    supportsScheduled: true,
+    hasDraft: true,
+    nowMs: 1_000_000,
+    scheduledAtMs: 1_060_000,
+  };
+  const offlineSchedule = canScheduleMessage(offlineBase);
+  assert.equal(offlineSchedule.allowed, false, "硬离线必须阻止定时发送/修改");
+  assert.equal(offlineSchedule.code, ACTION_GUARD_CODES.OFFLINE);
+  assert.match(offlineSchedule.reason, /离线|断开|连接/);
+  const offlineSend = canSendMessage(offlineBase);
+  assert.equal(offlineSend.allowed, false);
+  assert.equal(offlineSend.code, ACTION_GUARD_CODES.OFFLINE);
+  const offlineQueue = canQueueMessage({ ...offlineBase, running: true, supportsQueue: true });
+  assert.equal(offlineQueue.allowed, false);
+  assert.equal(offlineQueue.code, ACTION_GUARD_CODES.OFFLINE);
+  const offlineAll = evaluateComposerGuards(offlineBase);
+  assert.equal(offlineAll.schedule.code, ACTION_GUARD_CODES.OFFLINE);
+  assert.equal(offlineAll.send.code, ACTION_GUARD_CODES.OFFLINE);
+  assert.equal(offlineAll.startGoal.code, ACTION_GUARD_CODES.SCHEDULE_MODE_CONFLICT, "含定时时间时目标模式优先报定时冲突");
+  const offlineGoal = evaluateComposerGuards({ ...offlineBase, scheduledAtMs: null });
+  assert.equal(offlineGoal.startGoal.code, ACTION_GUARD_CODES.OFFLINE, "无定时冲突时硬离线拦截目标模式");
+
+  // 2) 业务只读（即使在线）：action-guards 以 READ_ONLY 拦截（与 OFFLINE 语义严格区分）
+  const readOnlySchedule = canScheduleMessage({ ...offlineBase, connected: true, readOnly: true });
+  assert.equal(readOnlySchedule.allowed, false);
+  assert.equal(readOnlySchedule.code, ACTION_GUARD_CODES.READ_ONLY);
+  assert.notEqual(readOnlySchedule.code, ACTION_GUARD_CODES.OFFLINE);
+
+  // 3) 在线可写（含软重连宽限态 connected=true）：允许合法未来定时，拦截过期时间
+  const onlineSchedule = canScheduleMessage({ ...offlineBase, connected: true, readOnly: false });
+  assert.equal(onlineSchedule.allowed, true);
+  assert.equal(onlineSchedule.code, ACTION_GUARD_CODES.ALLOWED);
+  const pastSchedule = canScheduleMessage({ ...offlineBase, connected: true, readOnly: false, scheduledAtMs: 999_000 });
+  assert.equal(pastSchedule.allowed, false);
+  assert.equal(pastSchedule.code, ACTION_GUARD_CODES.INVALID_SCHEDULE_TIME);
+
+  // 4) ProseMirror 桥接器仅受业务 readOnly 约束，硬离线非业务只读保持可编辑，并完整保留 .inline-scheduled 节点
+  let capturedReadOnlyFn = null;
+  let capturedDoc = null;
+  const fakePmModule = {
+    ...pmModule,
+    mountProseMirrorPrompt(_el, hooks) {
+      capturedReadOnlyFn = hooks.isReadOnly;
+      capturedDoc = pmModule.buildDocFromParts("", [], false, null);
+      return {
+        view: { isDestroyed: false, focus() {} },
+        getExtracted: () => pmModule.extractStateFromDoc(capturedDoc),
+        resetState: doc => {
+          capturedDoc = doc;
+        },
+        setDisabled() {},
+        focus() {},
+        insertText() {},
+        destroy() {},
+      };
+    },
+  };
+  const bridge = createProseMirrorPromptBridge(fakePmModule);
+  const makePromptEl = () => ({ dataset: {}, addEventListener: noop, removeEventListener: noop });
+  const initialSnapshot = {
+    text: "离线保留草稿",
+    skills: [],
+    fileMentions: [],
+    inlineQuotes: [],
+    hasGoal: false,
+    scheduledAtMs: 1_060_000,
+  };
+  const writableHandle = bridge.createPromptEditor({
+    element: makePromptEl(),
+    initialSnapshot,
+    readOnly: false,
+    allowSkills: true,
+    allowedSkillBackend: "codex",
+    sendShortcut: "ctrl_enter",
+    onDocChanged() {},
+  });
+  assert.equal(capturedReadOnlyFn(), false, "硬离线但非业务只读时编辑器 isReadOnly() 必须为 false");
+  const extracted = pmModule.extractStateFromDoc(capturedDoc);
+  assert.equal(extracted.text, "离线保留草稿");
+  assert.equal(extracted.scheduledAtMs, 1_060_000, "ProseMirror 文档模型必须完整保留定时发送节点");
+  writableHandle.destroy();
+
+  const readOnlyHandle = bridge.createPromptEditor({
+    element: makePromptEl(),
+    initialSnapshot,
+    readOnly: true,
+    allowSkills: false,
+    allowedSkillBackend: "",
+    sendShortcut: "ctrl_enter",
+    onDocChanged() {},
+  });
+  assert.equal(capturedReadOnlyFn(), true, "业务只读时编辑器 isReadOnly() 必须为 true");
+  readOnlyHandle.destroy();
+});
+
+test("第 1 轮回归：在线直接切网首探失败自动入宽限态、宽限期切会话不击穿宽限态、双通道宽限期柔和显示重连中", async () => {
+  const dualRoutes = [
+    { name: "zrok", origin: "https://mobile.shares.zrok.io" },
+    { name: "ngrok", origin: "https://backup.ngrok-free.app" },
+  ];
+  // 1) 真实加载 connection.ts：在线直接切网首探失败自动进入宽限态、双通道柔和重连中、切会话不击穿宽限态、更短 4500ms + onExpire 生效
+  await withConnectionLifecycleHarness(
+    {
+      deviceId: "dev-2",
+      routes: dualRoutes,
+      api: async () => {
+        throw new TypeError("5g dns warming up");
+      },
+    },
+    async ({ clock, indicator, coreState, connState, connection }) => {
+      const mockStream = { readyState: 0, noteNetworkChange() {} };
+      connState.setStream(mockStream);
+      const cycle = connState.connectionCycleVersion;
+      const latVer = connState.connectionLatencyVersion;
+      for (const r of dualRoutes) {
+        connState.channelRtts.set(r.origin, {
+          origin: r.origin,
+          name: r.name,
+          status: "ready",
+          milliseconds: 32,
+          deviceId: "dev-2",
+          nativeVersion: 1,
+          connectionVersion: cycle,
+          latencyVersion: latVer,
+        });
+      }
+
+      // 在线态直接 Wi-Fi↔5G 切网（未先入宽限态）发起 preserveGrace:true 探测失败：自动进入宽限态而非硬离线
+      await assert.rejects(connection.syncConnectionState(mockStream, { recoveryProbe: true, preserveGrace: true, reason: "route-change" }));
+      assert.equal(coreState.getConnected(), true, "在线直接切网首探失败必须自动进入宽限态，不得直接打入硬离线");
+      assert.equal(connState.connectionReconnecting, true);
+      assert.deepEqual(
+        indicator.children.map(c => c.textContent),
+        ["zrok 重连中…", "ngrok 重连中…"],
+      );
+      assert.deepEqual(
+        indicator.children.map(c => c.className),
+        ["connection-route pending", "connection-route pending"],
+      );
+
+      // 宽限期内切换会话调用 syncConnectionForActiveBackend：保持宽限态且不递增 connectionCycleVersion
+      connection.syncConnectionForActiveBackend();
+      assert.equal(coreState.getConnected(), true, "宽限期切换会话不得击穿宽限态");
+      assert.equal(connState.connectionReconnecting, true);
+      assert.equal(connState.connectionCycleVersion, cycle, "宽限期切换会话不得递增 connectionCycleVersion 废掉在途探测");
+
+      // 重复进入 beginConnectionGrace 且传入更短 4500ms + onExpire：保留最新 onExpire 并按更早时间到期
+      let expiredCalled = 0;
+      connState.setConnectionOfflinePending(true);
+      connection.beginConnectionGrace({
+        reason: "offline",
+        graceMs: 4500,
+        onExpire: () => {
+          expiredCalled++;
+          connection.setConnection(false);
+        },
+      });
+      await clock.advance(4500);
+      assert.equal(expiredCalled, 1, "后传入的 onExpire 与更短截止时间必须生效");
+      assert.equal(coreState.getConnected(), false);
+    },
+  );
+
+  // 2) connection-state.ts 双通道单路不可用标记、四重防污染、cancelConnectionProbe 与 isCurrentConnectionContext
+  await withConnectionStateHarness({ connected: true, deviceId: "dev-dual", routes: dualRoutes }, async h => {
+    const { cs, state, indicator } = h;
+    const baseMeta = {
+      deviceId: "dev-dual",
+      nativeVersion: 1,
+      connectionVersion: cs.connectionCycleVersion,
+      latencyVersion: cs.connectionLatencyVersion,
+    };
+    cs.channelRtts.set(dualRoutes[0].origin, { ...dualRoutes[0], ...baseMeta, status: "ready", milliseconds: 15 });
+    cs.channelRtts.set(dualRoutes[1].origin, { ...dualRoutes[1], ...baseMeta, status: "ready", milliseconds: 28 });
+    cs.renderConnectionIndicator();
+
+    assert.equal(indicator.classList.contains("dual-channel"), true);
+    assert.equal(indicator.classList.contains("online"), true);
+    assert.equal(indicator.classList.contains("pending"), false);
+    assert.equal(indicator.children.length, 2);
+    assert.equal(indicator.children[0].textContent, "zrok 15ms");
+    assert.equal(indicator.children[0].className, "connection-route online");
+    assert.equal(indicator.children[1].textContent, "ngrok 28ms");
+    assert.equal(indicator.children[1].className, "connection-route online");
+
+    const observedNow = cs.currentChannelMeasurements();
+    cs.markMessageChannelUnavailable(dualRoutes[1].origin, observedNow);
+    assert.equal(indicator.children[0].textContent, "zrok 15ms");
+    assert.equal(indicator.children[1].textContent, "ngrok 暂不可用");
+    assert.equal(indicator.children[1].className, "connection-route unavailable");
+    assert.equal(indicator.classList.contains("online"), true, "另一条通道仍就绪时整体保持 online");
+
+    const freshAfterFail = { ...dualRoutes[1], ...baseMeta, status: "ready", milliseconds: 19, latencyVersion: cs.connectionLatencyVersion + 1 };
+    cs.setConnectionLatencyVersion(cs.connectionLatencyVersion + 1);
+    cs.channelRtts.set(dualRoutes[1].origin, freshAfterFail);
+    cs.renderConnectionIndicator();
+    assert.equal(indicator.children[1].textContent, "ngrok 19ms");
+    cs.markMessageChannelUnavailable(dualRoutes[1].origin, observedNow);
+    assert.equal(indicator.children[1].textContent, "ngrok 19ms", "旧观测结果不得覆盖后续已完成的连接测量");
+    cs.markMessageChannelUnavailable(dualRoutes[0].origin, [{ ...observedNow[0], deviceId: "other-dev" }]);
+    assert.equal(indicator.children[0].textContent, "zrok 15ms", "跨设备旧观测不得污染当前设备");
+
+    const ac1 = new AbortController();
+    cs.setSessionRequest({ controller: ac1 });
+    cs.setConnectionRtt({ milliseconds: 22, deviceId: "dev-dual", nativeVersion: 1, connectionVersion: cs.connectionCycleVersion });
+    cs.cancelConnectionProbe({ preserveDisplay: true });
+    assert.equal(ac1.signal.aborted, true, "preserveDisplay=true 仍须中止旧探测请求");
+    assert.equal(cs.sessionRequest, null);
+    assert.equal(cs.connectionRtt.milliseconds, 22, "preserveDisplay=true 必须保留当前延迟展示");
+    assert.equal(cs.channelRtts.size, 2, "preserveDisplay=true 必须保留双通道测量缓存");
+
+    const ac2 = new AbortController();
+    const prevLatVer = cs.connectionLatencyVersion;
+    cs.setSessionRequest({ controller: ac2 });
+    cs.cancelConnectionProbe({ preserveDisplay: false });
+    assert.equal(ac2.signal.aborted, true);
+    assert.equal(cs.connectionRtt, null, "preserveDisplay=false 必须清空延迟缓存");
+    assert.equal(cs.channelRtts.size, 0, "preserveDisplay=false 必须清空通道 RTT Map");
+    assert.equal(cs.connectionLatencyVersion, prevLatVer + 1);
+    assert.equal(cs.connectionLatencyFloor, prevLatVer + 1);
+
+    const fakeStream = { readyState: 1 };
+    cs.setStream(fakeStream);
+    const validCtx = {
+      source: fakeStream,
+      deviceId: "dev-dual",
+      nativeVersion: 1,
+      connectionVersion: cs.connectionCycleVersion,
+      pollVersion: cs.connectionPollVersion,
+    };
+    assert.equal(cs.isCurrentConnectionContext(validCtx), true);
+    assert.equal(cs.isCurrentConnectionContext({ ...validCtx, source: {} }), false);
+    assert.equal(cs.isCurrentConnectionContext({ ...validCtx, deviceId: "other" }), false);
+    assert.equal(cs.isCurrentConnectionContext({ ...validCtx, nativeVersion: 2 }), false);
+    assert.equal(cs.isCurrentConnectionContext({ ...validCtx, connectionVersion: cs.connectionCycleVersion + 1 }), false);
+    assert.equal(cs.isCurrentConnectionContext({ ...validCtx, pollVersion: cs.connectionPollVersion + 1 }), false);
+    state.pageLeaving = true;
+    assert.equal(cs.isCurrentConnectionContext(validCtx), false, "页面离开时上下文必须判失效");
+  });
+});
+
+test("第 2 轮回归：半开 OPEN 宽限期切会话不误清宽限、重复 onExpire 单次幂等、宽限到期不先闪绿、refreshAll 合流与半开流切断", async () => {
+  // 0) 真实加载 connection.ts：半开 OPEN 宽限期切会话不误清宽限、到期最终核对不先闪绿、重复 onExpire 单次幂等
   let sessionCallCount = 0;
   let pendingResolve = null;
-  let failFinalCheck = true;
-
-  await withConnectionHarness(
+  await withConnectionLifecycleHarness(
     {
       deviceId: "dev-r2",
       api: async (_p, _o, _m, signal) => {
         sessionCallCount++;
-        if (failFinalCheck) {
-          return new Promise((_res, rej) => {
-            pendingResolve = () => rej(new TypeError("half-open dead"));
-            signal?.addEventListener("abort", () => rej(new DOMException("aborted", "AbortError")), { once: true });
-          });
-        }
-        return { device: { id: "dev-r2", createdAtMs: 1 }, serviceConnected: true };
+        return new Promise((_res, rej) => {
+          pendingResolve = () => rej(new TypeError("half-open dead"));
+          signal?.addEventListener("abort", () => rej(new DOMException("aborted", "AbortError")), { once: true });
+        });
       },
     },
     async ({ clock, indicator, coreState, connState, connection }) => {
-      // 1) 半开假 OPEN（stream.readyState === 1）处于宽限态时，切会话调用 syncConnectionForActiveBackend 不得误清宽限闪绿
       const halfOpenStream = { readyState: 1, noteNetworkChange() {} };
       connState.setStream(halfOpenStream);
       let expireCount = 0;
@@ -1324,7 +1498,6 @@ test("第 2 轮回归：半开 OPEN 宽限期切会话不误清宽限、重复 o
           connection.setConnection(false);
         },
       });
-      // 重复设置 onExpire 只保留最后一次单次幂等回调，绝不嵌套翻倍执行
       connection.beginConnectionGrace({
         reason: "offline",
         graceMs: 4500,
@@ -1335,19 +1508,17 @@ test("第 2 轮回归：半开 OPEN 宽限期切会话不误清宽限、重复 o
       });
       connection.syncConnectionForActiveBackend();
       assert.equal(connState.connectionReconnecting, true, "半开 OPEN 宽限期切会话必须维持软重连宽限态");
-      assert.equal(indicator.classes.has("online"), false);
+      assert.equal(indicator.classList.contains("online"), false);
 
-      // 2) 宽限到期且流看似 OPEN、无 connectionOfflinePending 时：发起最终核对，在核对完成前不得提前闪绿，核对失败才切硬离线
       await clock.advance(4500);
       assert.equal(sessionCallCount, 1, "到期流为 OPEN 时应发起最终核对");
       assert.equal(connState.connectionReconnecting, true, "核对完成前不得提前清宽限闪绿");
-      assert.equal(indicator.classes.has("online"), false, "核对完成前指示器绝不能闪绿");
+      assert.equal(indicator.classList.contains("online"), false, "核对完成前指示器绝不能闪绿");
       pendingResolve();
       await clock.flushMicrotasks();
       assert.equal(coreState.getConnected(), false, "最终核对失败后应正式转硬离线");
       assert.equal(expireCount, 0);
 
-      // 3) 若离线态到期走 expireHandler：只执行最新 1 次回调（expireCount === 1 而非 11）
       connection.setConnection(true);
       connState.setConnectionOfflinePending(true);
       connection.beginConnectionGrace({
@@ -1370,6 +1541,125 @@ test("第 2 轮回归：半开 OPEN 宽限期切会话不误清宽限、重复 o
       assert.equal(expireCount, 1, "重复注册 onExpire 仅执行一次幂等清理，不嵌套翻倍");
     },
   );
+
+  // 1) connection-state.ts: refreshAll 并发合流、fresh 升级补拉、跨 foregroundReadGeneration 隔离
+  const sidebarCalls = [];
+  const reloadCalls = [];
+  const selectCalls = [];
+  let releaseFirstReload = null;
+  await withConnectionStateHarness(
+    {
+      connected: true,
+      deviceId: "dev-ref",
+      selectedId: "t-1",
+      loadSidebarImpl: async (_arg, opts) => {
+        sidebarCalls.push(opts);
+      },
+      reloadThreadImpl: async () => {
+        reloadCalls.push("reload");
+        if (reloadCalls.length === 1) {
+          await new Promise(resolve => {
+            releaseFirstReload = resolve;
+          });
+        }
+      },
+      selectThreadImpl: async (id, opts) => {
+        selectCalls.push({ id, opts });
+      },
+    },
+    async h => {
+      const { cs, state, sessionStorage, localStorage } = h;
+      const p1 = cs.refreshAll({ fresh: false });
+      const p2 = cs.refreshAll({ fresh: true });
+      await flushMicrotasks();
+      assert.equal(sidebarCalls.length, 1, "同设备同代次并发 refreshAll 必须合并为单一在途请求不并发重入");
+      assert.equal(reloadCalls.length, 1);
+      releaseFirstReload();
+      await Promise.all([p1, p2]);
+      assert.equal(sidebarCalls.length, 2, "合并期间收到 fresh=true 应在首轮完成后再补拉一轮");
+      assert.equal(sidebarCalls[0].fresh, false);
+      assert.equal(sidebarCalls[1].fresh, true);
+      assert.equal(reloadCalls.length, 2);
+
+      // 未选中会话但 hash 携带 thread 时经 selectThread 恢复
+      state.selectedId = null;
+      h.location.hash = "#thread=t-hash";
+      await cs.refreshAll({ fresh: false });
+      assert.deepEqual(selectCalls, [{ id: "t-hash", opts: { closeSidebar: false } }]);
+
+      // 页面隐藏或无会话时跳过 refreshAll
+      h.document.hidden = true;
+      await cs.refreshAll({ fresh: true });
+      assert.equal(sidebarCalls.length, 3, "document.hidden=true 时 refreshAll 必须跳过");
+      h.document.hidden = false;
+
+      // 2) restoreAuthenticationRequirement / setAuthenticationRequired：远程持久化，本机 Elves 客户端强制清除（AGENTS.md）
+      cs.setAuthenticationRequired(true);
+      assert.equal(cs.initialAuthenticationRequired, true);
+      assert.equal(sessionStorage.getItem("elves-auth-required"), "1");
+      cs.setAuthenticationRequired(false);
+      assert.equal(sessionStorage.getItem("elves-auth-required"), null);
+      sessionStorage.setItem("elves-auth-required", "1");
+      cs.restoreAuthenticationRequirement();
+      assert.equal(cs.initialAuthenticationRequired, true, "远程端必须从 sessionStorage 恢复 401 标记");
+
+      state.isElvesClient = true;
+      cs.restoreAuthenticationRequirement();
+      assert.equal(cs.initialAuthenticationRequired, false, "本机 Elves 客户端绝不进入远程密码页，须清除历史 401 标记");
+      assert.equal(sessionStorage.getItem("elves-auth-required"), null);
+      cs.setAuthenticationRequired(true);
+      assert.equal(cs.initialAuthenticationRequired, false, "本机 Elves 客户端禁止置位 initialAuthenticationRequired");
+
+      // 3) remoteLoginClientId 生成稳定 UUID v4 并持久化去重
+      const cid1 = cs.remoteLoginClientId();
+      const cid2 = cs.remoteLoginClientId();
+      assert.match(cid1, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
+      assert.equal(cid1, cid2, "同一浏览器重复读取 remoteLoginClientId 必须返回稳定标识");
+      assert.equal(localStorage.getItem("elves-login-client-id"), cid1);
+
+      // 4) connectionErrorMessage 与 withRecoveryErrorSilence 嵌套及异常安全
+      assert.match(cs.connectionErrorMessage({ networkFailure: true }), /无法连接服务/);
+      assert.equal(cs.connectionErrorMessage(new Error("上游繁忙")), "上游繁忙");
+      assert.equal(cs.recoveryErrorSilenceDepth, 0);
+      await cs.withRecoveryErrorSilence(async () => {
+        assert.equal(cs.recoveryErrorSilenceDepth, 1);
+        await assert.rejects(
+          cs.withRecoveryErrorSilence(async () => {
+            assert.equal(cs.recoveryErrorSilenceDepth, 2);
+            throw new Error("boom");
+          }),
+          /boom/,
+        );
+        assert.equal(cs.recoveryErrorSilenceDepth, 1, "内层抛错后静默深度必须准确回退");
+      });
+      assert.equal(cs.recoveryErrorSilenceDepth, 0, "外层结束后静默深度必须归零");
+    },
+  );
+
+  // 5) 半开 readyState=1 的事件流在切网 route-change 后主动 ping 探活，超时无回包切断死链并重连
+  await withChannelsHarness(async h => {
+    let errors = 0;
+    const { stream, ws: wsHalfOpen } = await openReadyStream(h, {
+      channelEpoch: "ep-halfopen",
+      handlers: {
+        onerror: () => {
+          errors += 1;
+        },
+      },
+    });
+    assert.equal(stream.readyState, 1);
+    stream.noteNetworkChange({ reason: "route-change", online: true });
+    assert.ok(
+      wsHalfOpen.sent.some(frame => frame.type === "ping"),
+      "半开流遇到切网必须立即主动 ping 核对存活",
+    );
+    await h.clock.advance(2500);
+    assert.equal(wsHalfOpen.closed, true, "半开死链 2.5s 未回 pong 必须切断防止假复活");
+    assert.equal(errors, 1);
+    await h.clock.advance(1000);
+    assert.ok(h.sockets.length >= 2, "切断死链后应按退避重建新连接");
+    stream.close();
+  });
 });
 
 test("方案 A / 第 3 轮回归：单一网络事实源消除 300ms 延迟快照反杀、回前台离线拆除防切会话假复活、原生联网穿透快探与宽限核对、SharedWorker 先建流再投递、Android backoff 锁序无死锁", async () => {
@@ -1400,7 +1690,7 @@ test("方案 A / 第 3 轮回归：单一网络事实源消除 300ms 延迟快�
     stream.close();
   });
 
-  // 2) P1-1 + P1-2 (L3) + P2-1: 真实联调 connection-state + connection + lifecycle + page-lifecycle
+  // 2) P1-1 + P1-2 (L3) + P2-1: 真实联调迁移落地的 protocol/session/{connection-state,connection,lifecycle,page-lifecycle}.ts
   const connListeners = new Map();
   const browserConn = {
     type: "wifi",
@@ -1409,6 +1699,9 @@ test("方案 A / 第 3 轮回归：单一网络事实源消除 300ms 延迟快�
     addEventListener(type, cb) {
       if (!connListeners.has(type)) connListeners.set(type, new Set());
       connListeners.get(type).add(cb);
+    },
+    removeEventListener(type, cb) {
+      connListeners.get(type)?.delete(cb);
     },
   };
   const streamCalls = [];
@@ -1423,9 +1716,10 @@ test("方案 A / 第 3 轮回归：单一网络事实源消除 300ms 延迟快�
   let probeCalls = 0;
   let apiShouldFail = false;
 
-  await withConnectionHarness(
+  await withConnectionLifecycleHarness(
     {
       deviceId: "dev-a",
+      createdAtMs: 1,
       browserConn,
       loadLifecycle: true,
       loadPageLifecycle: true,
@@ -1453,7 +1747,7 @@ test("方案 A / 第 3 轮回归：单一网络事实源消除 300ms 延迟快�
       await clock.flushMicrotasks();
       assert.equal(coreState.getConnected(), true);
       assert.equal(connState.connectionReconnecting, false, "online 恢复后应已退出宽限态");
-      await clock.advance(500); // 跨过原 300ms 定时器到期点
+      await clock.advance(500);
       assert.equal(coreState.getConnected(), true, "t=300ms 陈旧 navigator.connection 快照绝不能反杀已恢复的在线连接");
       assert.equal(connState.connectionReconnecting, false);
       assert.equal(
@@ -1481,11 +1775,10 @@ test("方案 A / 第 3 轮回归：单一网络事实源消除 300ms 延迟快�
         cb({ detail: { transport: "cellular", connected: true, changed: true, reason: "route-change" } });
       }
       assert.equal(connState.isNetworkOnline(), true, "收到原生 connected:true 瞬间，单一事实源 isNetworkOnline() 必须立即为 true");
-      await clock.advance(250); // 触发首探（失败）-> 调度 800ms 快探
+      await clock.advance(250);
       assert.equal(probeCalls, 1);
-      await clock.advance(800); // 即使 navigator.onLine 仍滞后为 false，800ms 快探也必须触发！
+      await clock.advance(800);
       assert.equal(probeCalls, 2, "原生权威联网遇滞后 navigator.onLine=false 时，800ms 快探绝不能被吞掉");
-      // 随后网络完全就绪但 navigator.onLine 依然滞后为 false：宽限到期时流已 OPEN，必须执行最终核对恢复在线而非直接硬离线
       apiShouldFail = false;
       fakeStream.readyState = 1;
       await clock.advance(3500);
@@ -1493,6 +1786,48 @@ test("方案 A / 第 3 轮回归：单一网络事实源消除 300ms 延迟快�
       assert.equal(connState.connectionReconnecting, false);
     },
   );
+
+  // 2d) 单一网络环境权威事实源（protocol/session/connection-state.ts）细节保护窗与对齐单测
+  await withConnectionStateHarness({ connected: true, onLine: true }, async h => {
+    const { cs, clock } = h;
+    let cancelCalledWith = null;
+    cs.setPendingNetworkProbeCancel(minPriority => {
+      cancelCalledWith = minPriority;
+    });
+    cs.cancelPendingNetworkProbeTimer({ minPriority: 3 });
+    assert.equal(cancelCalledWith, 3, "cancelPendingNetworkProbeTimer 必须透传 minPriority 给已注册取消器");
+
+    // 2a) 原生切网联网（priority=3, online=true）遭遇 WebView 滞后 navigator.onLine=false：
+    //     权威判定穿透滞后返回 true，并设置 overrideOnline=true；300ms 后低优浏览器 offline 快照不得反杀
+    h.navigator.onLine = false;
+    const genOnline = cs.setNetworkAuthority({ online: true, priority: 3, reason: "native-online" });
+    assert.equal(cs.isNativeAuthorityProtected(clock.now), true);
+    assert.equal(cs.isNetworkOnline(), true, "原生联网必须穿透滞后 navigator.onLine=false 返回 true");
+    assert.equal(cs.networkAuthority.overrideOnline, true);
+    assert.equal(cs.networkAuthority.nativeHoldOnline, true);
+
+    await clock.advance(300);
+    const genBlocked = cs.setNetworkAuthority({ online: false, priority: 1, reason: "navigator-connection-stale" });
+    assert.equal(genBlocked, genOnline, "1500ms 原生保护窗内低优先级反向快照不得推进 generation");
+    assert.equal(cs.isNetworkOnline(), true, "300ms 滞后 navigator.connection 快照绝不得反杀原生在线态");
+    assert.equal(cs.networkAuthority.reason, "native-online");
+
+    // 2b) 原生断网（priority=3, online=false）切入保护窗：滞后 300ms 的浏览器 online 事件同样被屏蔽
+    h.navigator.onLine = true;
+    const genOffline = cs.setNetworkAuthority({ online: false, priority: 3, reason: "native-offline" });
+    assert.equal(genOffline, genOnline + 1);
+    assert.equal(cs.isNetworkOnline(), false, "原生断网必须立即压过滞后 navigator.onLine=true");
+    assert.equal(cs.networkAuthority.overrideOnline, false);
+    await clock.advance(300);
+    const genBlockedOnline = cs.setNetworkAuthority({ online: true, priority: 2, reason: "window-online-lag" });
+    assert.equal(genBlockedOnline, genOffline, "原生断网保护窗内滞后 window.online 不得反杀离线态");
+    assert.equal(cs.isNetworkOnline(), false);
+
+    // 2c) syncNativeHoldOverride 双向精确对齐：navigator.onLine 追平后立刻清零 overrideOnline，杜绝退后台脑裂
+    h.navigator.onLine = false;
+    cs.syncNativeHoldOverride(clock.now);
+    assert.equal(cs.networkAuthority.overrideOnline, null, "navigator.onLine 追平原生离线后 overrideOnline 必须立即清零");
+  });
 
   // 3) P2-2: SharedWorker 全标签离线销毁流后，收到 online:true network-change 必须先 update() 建流再投递 noteNetworkChange
   const workerNoteCalls = [];
@@ -1600,452 +1935,6 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
     },
   );
 
-  // 3) Bug 1 + Bug 2 + Bug 3(路径 A/B) + Bug 4 + Bug 6 及后续回归联合联调（真实加载完整 connection-state + connection + lifecycle + page-lifecycle）
-  const streamCalls = [];
-  const fakeStream = {
-    readyState: 1,
-    hasContinuousCursor: true,
-    noteNetworkChange(opts) {
-      streamCalls.push(opts);
-      if (opts?.online === false && opts?.immediate) this.readyState = 0;
-    },
-    close() {},
-  };
-  let apiMode = "ok"; // "ok" | "fail" | "manual-pending"
-  let resolvePendingApi = null;
-  let apiCount = 0;
-
-  await withConnectionHarness(
-    {
-      deviceId: "dev-r4",
-      loadLifecycle: true,
-      loadPageLifecycle: true,
-      api: async () => {
-        apiCount++;
-        if (apiMode === "fail") throw new TypeError("dns warming");
-        if (apiMode === "manual-pending") {
-          return new Promise(res => {
-            resolvePendingApi = () => res({ device: { id: "dev-r4", createdAtMs: 1 }, serviceConnected: true });
-          });
-        }
-        return { device: { id: "dev-r4", createdAtMs: 1 }, serviceConnected: true };
-      },
-    },
-    async ({ clock, navigator, document, winListeners, docListeners, coreState, connState, connection, lifecycle, pageLifecycle, setApi }) => {
-      connState.setStream(fakeStream);
-      pageLifecycle.installPageLifecycle();
-
-      // (3a) Bug 1 [P0]: 断网宽限尾段（t=4200ms）恢复在线且新 WS 仍在握手（readyState=0），
-      //      跨过原 t=4500ms 倒计时时绝不执行旧离线 onExpire 反杀新 WS 或打入硬离线
-      navigator.onLine = false;
-      for (const cb of winListeners.get("offline")) cb();
-      fakeStream.readyState = 0; // 模拟 1.2s 后旧 WS 拆断
-      await clock.advance(4200);
-      assert.equal(coreState.getConnected(), true);
-      streamCalls.length = 0;
-      navigator.onLine = true;
-      // 新 WS 仍在握手（readyState=0），HTTP 探测正常返回
-      for (const cb of winListeners.get("online")) cb();
-      await clock.flushMicrotasks();
-      await clock.advance(500); // 跨过原 t=4500ms 截止点（t=4700ms）
-      assert.equal(coreState.getConnected(), true, "宽限尾段恢复在线后，原 4500ms 旧离线倒计时绝不能把正在握手的新连接反杀为硬离线");
-      assert.equal(
-        streamCalls.some(c => c.online === false && c.immediate),
-        false,
-        "恢复在线后绝不得再执行旧离线 immediate 拆流",
-      );
-      assert.equal(
-        streamCalls.some(c => c.reason === "resume-open" && c.online === true),
-        true,
-      );
-
-      // (3b) Bug 2 [P1]: 硬离线恢复遇首探 HTTP 失败，probeConnectionRecovery 必须在 catch 中补调 resume-open 启动内层退避重连
-      connection.setConnection(false);
-      fakeStream.readyState = 0;
-      streamCalls.length = 0;
-      apiMode = "fail";
-      await assert.rejects(lifecycle.probeConnectionRecovery({ quiet: false, preserveGrace: false, reason: "route-change" }));
-      assert.equal(
-        streamCalls.some(c => c.reason === "resume-open" && c.online === true),
-        true,
-        "硬离线首次 HTTP 探测失败后必须补调 resume-open 启动内层 500ms 退避重连，绝不干等 15s",
-      );
-
-      // (3c) Bug 3 路径 A [P1]: 原生 5G 联网（priority=3）后 80ms 滞后旧 Wi-Fi window.offline 到达，
-      //      1500ms 保护窗内绝不取消原生 250ms 探测，也不抹除 isNetworkOnline()=true
-      apiMode = "ok";
-      connection.setConnection(true);
-      fakeStream.readyState = 1;
-      navigator.onLine = true;
-      apiCount = 0;
-      streamCalls.length = 0;
-      for (const cb of winListeners.get("elves-network-changed")) {
-        cb({ detail: { transport: "cellular", connected: true, changed: true, reason: "route-change" } });
-      }
-      await clock.advance(80);
-      navigator.onLine = false;
-      for (const cb of winListeners.get("offline")) cb();
-      assert.equal(connState.isNetworkOnline(), true, "原生保护窗内滞后 window.offline 绝不能抹除原生 5G 在线权威");
-      assert.equal(connState.connectionOfflinePending, false, "滞后 window.offline 不得挂起离线待确认态");
-      await clock.advance(200); // t=280ms 跨过 250ms 原生探测点
-      assert.ok(apiCount >= 1, "原生 250ms 探测定时器绝不能被滞后 window.offline 取消");
-
-      // (3d) Bug 3 路径 B [P1]: 在途旧 HTTP 响应在原生宣告断网后迟到返回，syncConnectionState 直接丢弃且绝不反杀原生断网态或清空宽限
-      connState.clearNetworkAuthority();
-      navigator.onLine = false;
-      connection.setConnection(true);
-      fakeStream.readyState = 1;
-      connection.beginConnectionGrace({ reason: "offline", graceMs: 4500, onExpire: () => connection.setConnection(false) });
-      connState.setConnectionOfflinePending(true);
-      apiMode = "manual-pending";
-      const inFlightSync = connection.syncConnectionState(fakeStream, { recoveryProbe: true, preserveGrace: true });
-      await clock.flushMicrotasks();
-      for (const cb of winListeners.get("elves-network-changed")) {
-        cb({ detail: { transport: "none", connected: false, changed: true, reason: "offline" } });
-      }
-      assert.equal(connState.isNetworkOnline(), false);
-      const offlineGen = connState.networkAuthority.generation;
-      resolvePendingApi(); // 断网前发出的旧 HTTP 响应迟到返回
-      const syncApplied = await inFlightSync;
-      assert.equal(syncApplied, false, "断网前发出的旧 HTTP 迟到响应必须被 syncConnectionState 直接丢弃");
-      assert.equal(connState.isNetworkOnline(), false, "断网前发出的陈旧 HTTP 响应绝不得反杀原生断网态");
-      assert.equal(connState.connectionReconnecting, true, "旧 HTTP 迟到响应绝不得清空刚建立的断网宽限态");
-      assert.equal(connState.networkAuthority.generation, offlineGen, "陈旧 HTTP 响应不得递增 generation 吞掉待执行的原生离线回调");
-
-      // (3d-2) 收尾 Bug 1 路径 A: 普通浏览器 window.offline 后旧 HTTP 迟到返回同样被丢弃，不写入粘滞 overrideOnline=true
-      connState.clearNetworkAuthority();
-      navigator.onLine = true;
-      connection.setConnection(true);
-      fakeStream.readyState = 1;
-      apiMode = "manual-pending";
-      const browserInFlight = connection.syncConnectionState(fakeStream, { recoveryProbe: false });
-      await clock.flushMicrotasks();
-      navigator.onLine = false;
-      for (const cb of winListeners.get("offline")) cb();
-      resolvePendingApi();
-      assert.equal(await browserInFlight, false, "window.offline 后迟到的旧 HTTP 必须直接丢弃");
-      assert.equal(connState.isNetworkOnline(), false, "不得因断网前旧 HTTP 写入粘滞 overrideOnline=true");
-      assert.equal(connState.connectionReconnecting, true, "必须保留 window.offline 建立的 4.5s 断网宽限");
-
-      // (3d-3) 收尾 Bug 2: 正常 navigator.onLine=true 下 Android 原生切 5G，保护窗到期后退后台断网回前台必须识别离线进入 4.5s 宽限（绝不脑裂）
-      connState.clearNetworkAuthority();
-      connection.setConnection(true);
-      fakeStream.readyState = 1;
-      navigator.onLine = true;
-      apiMode = "ok";
-      for (const cb of winListeners.get("elves-network-changed")) {
-        cb({ detail: { transport: "cellular", connected: true, changed: true, reason: "route-change" } });
-      }
-      assert.equal(connState.networkAuthority.overrideOnline, null, "navigator.onLine=true 无滞后时不得写入粘滞 overrideOnline");
-      await clock.advance(2000); // 跨过 1500ms 保护窗
-      document.hidden = true;
-      for (const cb of docListeners.get("visibilitychange")) cb();
-      navigator.onLine = false;
-      await clock.advance(2000);
-      document.hidden = false;
-      for (const cb of docListeners.get("visibilitychange")) cb();
-      assert.equal(connState.isNetworkOnline(), false, "无滞后正常切 5G 后退后台断网回前台必须准确识别离线");
-      assert.equal(coreState.getConnected(), true, "首次后台断网回前台应进入 4.5s 软重连宽限而非瞬间硬离线");
-      assert.equal(connState.connectionReconnecting, true);
-
-      // (3d-4) 收尾 Bug 3: 断网宽限尾段 [4250ms, 4500ms] 收到原生 5G 恢复，同步撤销旧离线 onExpire，跨过 4500ms 绝不反杀硬离线
-      connState.clearNetworkAuthority();
-      connection.setConnection(true);
-      fakeStream.readyState = 0;
-      navigator.onLine = false;
-      for (const cb of winListeners.get("offline")) cb();
-      await clock.advance(4350); // 距 4500ms 到期仅剩 150ms
-      streamCalls.length = 0;
-      for (const cb of winListeners.get("elves-network-changed")) {
-        cb({ detail: { transport: "cellular", connected: true, changed: true, reason: "route-change" } });
-      }
-      await clock.advance(200); // 跨过原 t=4500ms（到达 t=4550ms，尚在 250ms 防抖前）
-      assert.equal(coreState.getConnected(), true, "宽限尾段收到原生 5G 恢复必须同步延长宽限并撤销旧离线 onExpire，绝不提前反杀硬离线");
-      assert.equal(
-        streamCalls.some(c => c.online === false && c.immediate),
-        false,
-      );
-
-      // (3e) Bug 4 [P1]: 5G 在线（原生 overrideOnline=true + 滞后 navigator.onLine=false）退后台 2 秒未切网再回前台，
-      //      不得抹除权威在线而当场拆毁健康 WS
-      apiMode = "ok";
-      connection.setConnection(true);
-      fakeStream.readyState = 1;
-      navigator.onLine = false;
-      for (const cb of winListeners.get("elves-network-changed")) {
-        cb({ detail: { transport: "cellular", connected: true, changed: true, reason: "route-change" } });
-      }
-      await clock.advance(300);
-      streamCalls.length = 0;
-      document.hidden = true;
-      for (const cb of docListeners.get("visibilitychange")) cb();
-      await clock.advance(2000);
-      document.hidden = false;
-      for (const cb of docListeners.get("visibilitychange")) cb();
-      await clock.flushMicrotasks();
-      assert.equal(connState.isNetworkOnline(), true, "退后台不得无条件清除原生在线权威态");
-      assert.equal(
-        streamCalls.some(c => c.online === false && c.immediate),
-        false,
-        "网络未变切回前台绝不得当场拆毁健康 5G 连接",
-      );
-      assert.equal(coreState.getConnected(), true);
-
-      // (3f) Bug 6 [P2]: startConnectionPoll 15s 轮询在滞后 navigator.onLine=false 下恢复在线后，
-      //      必须校准 noteHttpNetworkReachable，随后切会话调用 syncConnectionForActiveBackend 绝不掉回硬离线
-      connState.clearNetworkAuthority();
-      navigator.onLine = false;
-      connection.setConnection(false);
-      fakeStream.readyState = 1;
-      lifecycle.startConnectionPoll("dev-r4");
-      await clock.advance(15000);
-      assert.equal(coreState.getConnected(), true, "15s 轮询证实服务与流在线后应恢复在线");
-      assert.equal(connState.isNetworkOnline(), true, "15s 轮询恢复在线必须同步校准网络事实源");
-      connection.syncConnectionForActiveBackend();
-      assert.equal(coreState.getConnected(), true, "轮询恢复在线后切会话绝不得因滞后 navigator.onLine=false 掉回硬离线");
-      lifecycle.stopConnectionPoll();
-
-      //     (6b) Bug 2: 断网后触发的新 readConnectionSession/startConnectionPoll 绝不复用断网前在途 sessionRequest 冒领新代次
-      connState.clearNetworkAuthority();
-      navigator.onLine = true;
-      connection.setConnection(true);
-      fakeStream.readyState = 1;
-      let pollCalls = 0;
-      let resolveOldInFlight = null;
-      setApi(async () => {
-        pollCalls++;
-        if (pollCalls === 1) {
-          return new Promise(res => {
-            resolveOldInFlight = () => res({ device: { id: "dev-r4", createdAtMs: 1 }, serviceConnected: true });
-          });
-        }
-        throw new TypeError("offline real failure");
-      });
-      const oldSync = connection.syncConnectionState(fakeStream, { recoveryProbe: false });
-      await clock.flushMicrotasks();
-      assert.equal(pollCalls, 1);
-      // T+100ms 断网（generation 0 -> 1）
-      navigator.onLine = false;
-      for (const cb of winListeners.get("offline")) cb();
-      // T+200ms 15s 轮询或新的 syncConnectionState 发起：绝不复用断网前在途 sessionRequest
-      lifecycle.startConnectionPoll("dev-r4");
-      await clock.advance(15000);
-      assert.ok(pollCalls >= 2, "断网后的轮询必须发起独立请求，绝不得复用断网前旧 generation 的 sessionRequest");
-      resolveOldInFlight();
-      assert.equal(await oldSync, false, "断网前发出的旧请求迟到返回必须被丢弃");
-      assert.equal(connState.isNetworkOnline(), false, "绝不得冒领新代次写入粘滞 overrideOnline=true");
-      lifecycle.stopConnectionPoll();
-
-      //     (6c) Bug 3: 原生 1500ms 保护窗内滞后反向 window.offline/online 翻转 navigator.onLine 时同步补写 overrideOnline，
-      //          跨过 1500ms 保护窗后不反转脑裂，且后续 navigator.onLine 追平仍自动卸载
-      connState.clearNetworkAuthority();
-      connection.setConnection(true);
-      fakeStream.readyState = 1;
-      navigator.onLine = true;
-      setApi(async () => ({ device: { id: "dev-r4", createdAtMs: 1 }, serviceConnected: true }));
-      for (const cb of winListeners.get("elves-network-changed")) {
-        cb({ detail: { transport: "cellular", connected: true, changed: true, reason: "route-change" } });
-      }
-      await clock.advance(400);
-      // 保护窗内旧 Wi-Fi 滞后 window.offline 将 navigator.onLine 翻为 false
-      navigator.onLine = false;
-      for (const cb of winListeners.get("offline")) cb();
-      await clock.advance(1500); // 跨过 1500ms 原生保护窗
-      assert.equal(connState.isNetworkOnline(), true, "保护窗内被拦截的滞后 window.offline 必须同步补写 overrideOnline=true，到期绝不脑裂翻为 false");
-      connection.syncConnectionForActiveBackend();
-      assert.equal(coreState.getConnected(), true, "跨过 1500ms 后切会话不得误掉回硬离线");
-      // 一旦 WebView navigator.onLine 追平回 true，isNetworkOnline() 立刻自动卸载 overrideOnline
-      navigator.onLine = true;
-      assert.equal(connState.isNetworkOnline(), true);
-      assert.equal(connState.networkAuthority.overrideOnline, null, "navigator.onLine 追平后必须自动卸载 overrideOnline");
-
-      //     对称：原生断网（navOnline=false）后 400ms 滞后 window.online 翻 navOnline=true，跨过 1500ms 仍稳定为 false
-      connState.clearNetworkAuthority();
-      navigator.onLine = false;
-      for (const cb of winListeners.get("elves-network-changed")) {
-        cb({ detail: { transport: "none", connected: false, changed: true, reason: "offline" } });
-      }
-      await clock.advance(400);
-      navigator.onLine = true;
-      for (const cb of winListeners.get("online")) cb();
-      await clock.advance(1500);
-      assert.equal(connState.isNetworkOnline(), false, "原生断网保护窗内被拦截的滞后 window.online 必须补写 overrideOnline=false，到期绝不翻回假在线");
-
-      // (7) 签收门禁最后 3 项边界回归：
-      //     (7a) 纯离线/飞行模式下手动点击顶部“连接中断”失败，绝不提前调 noteNetworkChange 写脏 explicitOnlineOverride 或触发 resume-open
-      connState.clearNetworkAuthority();
-      navigator.onLine = false;
-      connection.setConnection(false);
-      fakeStream.readyState = 0;
-      streamCalls.length = 0;
-      setApi(async () => {
-        throw new TypeError("airplane mode offline");
-      });
-      await assert.rejects(lifecycle.probeConnectionRecovery({ reason: "manual", replacePending: true }));
-      assert.equal(streamCalls.length, 0, "离线态手动点击重连失败前/后绝不得向底层发 noteNetworkChange 写脏 explicitOnlineOverride");
-      // 若离线滞后但网络实已通，手动点击 HTTP 成功后再经 resume-open 拉起建连
-      setApi(async () => ({ device: { id: "dev-r4", createdAtMs: 1 }, serviceConnected: true }));
-      assert.equal(await lifecycle.probeConnectionRecovery({ reason: "manual", replacePending: true }), true);
-      assert.equal(
-        streamCalls.some(c => c.reason === "resume-open" && c.online === true),
-        true,
-        "离线滞后下手动探测 HTTP 成功后必须经 resume-open 拉起 WS",
-      );
-
-      //     (7b) readConnectionSession 代次变更放弃复用旧 sessionRequest 时必须同步 abort 旧 controller（杜绝孤儿 probe）
-      connState.clearNetworkAuthority();
-      navigator.onLine = true;
-      connection.setConnection(true);
-      fakeStream.readyState = 1;
-      const capturedSignals = [];
-      setApi(createAbortablePendingApi(capturedSignals));
-      const req0 = connection.readConnectionSession(undefined, null).catch(() => "aborted-0");
-      await clock.flushMicrotasks();
-      assert.equal(capturedSignals.length, 1);
-      assert.equal(capturedSignals[0].aborted, false);
-      // 断网升代次后发起新 readConnectionSession：旧 req0 必须同步 abort，绝不沦为孤儿占用 connectionProbes
-      navigator.onLine = false;
-      for (const cb of winListeners.get("offline")) cb();
-      const req1 = connection.readConnectionSession(undefined, null).catch(() => "aborted-1");
-      await clock.flushMicrotasks();
-      assert.equal(capturedSignals[0].aborted, true, "代次变更覆写 sessionRequest 前必须同步 abort 旧请求防止孤儿 probe 污染");
-      connState.cancelConnectionProbe();
-      await Promise.all([req0, req1]);
-
-      //     (7c) 保护窗内 navigator.onLine 追平（含事件追平与静默追平后退后台）必须立即清零 overrideOnline，防退后台切网双向脑裂
-      //     路径 A：原生 5G(navOnline=false -> overrideOnline=true) -> 600ms 追平 window.online(navOnline=true) -> 800ms 退后台断网 -> 2500ms 回前台判 false
-      connState.clearNetworkAuthority();
-      navigator.onLine = false;
-      for (const cb of winListeners.get("elves-network-changed")) {
-        cb({ detail: { transport: "cellular", connected: true, changed: true, reason: "route-change" } });
-      }
-      assert.equal(connState.networkAuthority.overrideOnline, true);
-      await clock.advance(600);
-      navigator.onLine = true;
-      for (const cb of winListeners.get("online")) cb();
-      assert.equal(connState.networkAuthority.overrideOnline, null, "保护窗内 window.online 追平后必须立即清零 overrideOnline");
-      await clock.advance(200);
-      document.hidden = true;
-      for (const cb of docListeners.get("visibilitychange")) cb();
-      navigator.onLine = false;
-      await clock.advance(1700);
-      document.hidden = false;
-      assert.equal(connState.isNetworkOnline(), false, "追平后退后台断网再回前台必须准确判定离线，绝不残留假在线");
-
-      //     路径 B：原生断网(navOnline=true -> overrideOnline=false) -> 300ms 静默追平(navOnline=false) -> 500ms 退后台联网 -> 2500ms 回前台判 true
-      connState.clearNetworkAuthority();
-      navigator.onLine = true;
-      for (const cb of winListeners.get("elves-network-changed")) {
-        cb({ detail: { transport: "none", connected: false, changed: true, reason: "offline" } });
-      }
-      assert.equal(connState.networkAuthority.overrideOnline, false);
-      await clock.advance(300);
-      navigator.onLine = false; // 静默追平无事件
-      await clock.advance(200);
-      document.hidden = true;
-      for (const cb of docListeners.get("visibilitychange")) cb();
-      assert.equal(connState.networkAuthority.overrideOnline, null, "切后台前静默追平也必须清零 overrideOnline");
-      navigator.onLine = true;
-      await clock.advance(2000);
-      document.hidden = false;
-      assert.equal(connState.isNetworkOnline(), true, "追平后退后台恢复联网再回前台必须准确判定在线，绝不残留假离线");
-
-      // (8) 终审签收 2 项 P1 回归：
-      //     (8a) 离线 1.2s 防抖期内 stream.readyState===OPEN 时手点顶部指示器，探测前不碰底层流
-      connState.clearNetworkAuthority();
-      connection.setConnection(true);
-      fakeStream.readyState = 1;
-      navigator.onLine = false;
-      for (const cb of winListeners.get("offline")) cb();
-      streamCalls.length = 0;
-      setApi(async () => {
-        throw new TypeError("offline during debounce");
-      });
-      await assert.rejects(lifecycle.probeConnectionRecovery({ reason: "manual", replacePending: true }));
-      assert.equal(streamCalls.length, 0, "离线 1.2s 防抖期 stream=OPEN 时手点重连不得提前调 noteNetworkChange 撤销防抖或写脏 explicitOnlineOverride");
-
-      //     (8b) 正常切 5G 或离线 4.5s 宽限期内，在途 syncConnectionState / startConnectionPoll 被跨 networkGeneration 的
-      //          readConnectionSession 同步 abort() 时必须静默退役，不打硬离线、不抛错、不击穿 4.5s 宽限、不误报 poll 失败
-      connState.clearNetworkAuthority();
-      navigator.onLine = true;
-      connection.setConnection(true);
-      fakeStream.readyState = 1;
-      const abortedSignals = [];
-      setApi(createAbortablePendingApi(abortedSignals));
-      const syncInFlight = connection.syncConnectionState(fakeStream, { preserveGrace: false });
-      await clock.flushMicrotasks();
-      // T=50ms 离线建立 4.5s 宽限（generation 递增）
-      navigator.onLine = false;
-      for (const cb of winListeners.get("offline")) cb();
-      assert.equal(connState.connectionReconnecting, true);
-      // T=110ms 新代次 readConnectionSession 触发同步 abort 旧请求
-      const newerRead = connection.readConnectionSession(undefined, null).catch(() => "aborted");
-      await clock.flushMicrotasks();
-      assert.equal(abortedSignals[0].aborted, true);
-      const oldResult = await syncInFlight; // 必须静默 resolve false，绝不 reject 弹红错也不调用 setConnection(false)
-      assert.equal(oldResult, false, "跨 networkGeneration 被主动中止的旧 syncConnectionState 必须静默返回 false");
-      assert.equal(coreState.getConnected(), true, "跨代次主动中止旧请求绝不得击穿 4.5s 软重连宽限或将正常切网打入硬离线");
-      assert.equal(connState.connectionReconnecting, true);
-      connState.cancelConnectionProbe();
-      await newerRead;
-
-      // (9) 最终 2 项精准 P1 回归：
-      //     (9a) 1.2s 离线防抖期内 stream.readyState===OPEN 时手点顶栏重连 HTTP 成功，必须通知底层发 route-change 撤防抖并 ping 验活，
-      //          且在 Android 原生离线保护窗内手动实测 200 OK 必须解除滞后 nativeHoldOnline=false
-      connState.clearNetworkAuthority();
-      connection.setConnection(true);
-      fakeStream.readyState = 1;
-      navigator.onLine = false;
-      const emitNativeOffline = () => {
-        for (const cb of winListeners.get("elves-network-changed")) {
-          cb({ detail: { transport: "none", connected: false, changed: true, reason: "offline" } });
-        }
-      };
-      emitNativeOffline();
-      await clock.advance(300); // 仍在 1500ms 原生离线保护窗与 1.2s 底层防抖期内，readyState===1
-      streamCalls.length = 0;
-      setApi(async () => ({ device: { id: "dev-r4", createdAtMs: 1 }, serviceConnected: true }));
-      assert.equal(await lifecycle.probeConnectionRecovery({ reason: "manual", replacePending: true }), true);
-      assert.equal(connState.isNetworkOnline(), true, "当前代次手动实测 HTTP 200 OK 必须解除过时的原生离线保护窗");
-      assert.equal(
-        streamCalls.some(c => c.reason === "route-change" && c.online === true),
-        true,
-        "防抖期内 readyState===OPEN 手点重连成功后必须补发 route-change 撤防抖并触发 2.5s ping 验活",
-      );
-
-      //     (9b) route-change 后 200ms window.online 合并复用探测遇真实 DNS TypeError（非 abort 且仍在线）绝不能被跨 generation 静默吞错
-      connState.clearNetworkAuthority();
-      connection.setConnection(true);
-      fakeStream.readyState = 0;
-      navigator.onLine = true;
-      connection.beginConnectionGrace({ reason: "route-change", graceMs: 6000 });
-      streamCalls.length = 0;
-      let rejectDnsError = null;
-      setApi(
-        async () =>
-          new Promise((_res, rej) => {
-            rejectDnsError = () => rej(new TypeError("dns warmup fail"));
-          }),
-      );
-      const mergedProbe = lifecycle.probeConnectionRecovery({
-        quiet: true,
-        preserveGrace: true,
-        reason: "route-change",
-        replacePending: true,
-      });
-      await clock.flushMicrotasks();
-      await clock.advance(200); // <400ms 合并窗内触发 window.online 递增 generation
-      for (const cb of winListeners.get("online")) cb();
-      rejectDnsError();
-      await assert.rejects(mergedProbe, TypeError, "同在线态合并复用探测遇真实 DNS TypeError 必须正常抛错，绝不得被跨 generation 静默吞错");
-      assert.equal(
-        streamCalls.some(c => c.reason === "resume-open" && c.online === true),
-        true,
-        "真实 DNS 失败抛错后 probeConnectionRecovery catch 必须补调 resume-open",
-      );
-    },
-  );
-
   // (4) 收尾 Bug 5 + Bug 6: 直连 channels.js 单次 online 后微任务 deferOpen + resume-open 不自杀刚建握手；
   //     原生 explicitOffline 1500ms 保护窗内滞后 window.online 不提前撤销 1.2s 拆流防抖
   await withChannelsHarness(async h56 => {
@@ -2139,11 +2028,430 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
     assert.equal(hMan.sockets.length, socketsAfterManOff, "纯离线防抖期手点重连后绝不得陷入无限重建 WS 循环");
     sMan.close();
   });
+
+  // (3) 终审联合回归：真实加载迁移落地的 protocol/session/{connection-state,connection,lifecycle,page-lifecycle}.ts
+  const r4StreamCalls = [];
+  const r4FakeStream = {
+    readyState: 1,
+    hasContinuousCursor: true,
+    noteNetworkChange(opts) {
+      r4StreamCalls.push(opts);
+      if (opts?.online === false && opts?.immediate) this.readyState = 0;
+    },
+    close() {},
+  };
+  let apiMode = "ok";
+  let resolvePendingApi = null;
+  let apiCount = 0;
+
+  await withConnectionLifecycleHarness(
+    {
+      deviceId: "dev-r4",
+      createdAtMs: 1,
+      loadLifecycle: true,
+      loadPageLifecycle: true,
+      api: async () => {
+        apiCount++;
+        if (apiMode === "fail") throw new TypeError("dns warming");
+        if (apiMode === "manual-pending") {
+          return new Promise(res => {
+            resolvePendingApi = () => res({ device: { id: "dev-r4", createdAtMs: 1 }, serviceConnected: true });
+          });
+        }
+        return { device: { id: "dev-r4", createdAtMs: 1 }, serviceConnected: true };
+      },
+    },
+    async ({ clock, navigator, document, winListeners, docListeners, coreState, connState, connection, lifecycle, pageLifecycle, setApi }) => {
+      connState.setStream(r4FakeStream);
+      pageLifecycle.installPageLifecycle();
+
+      // (3a) Bug 1 [P0]: 断网宽限尾段（t=4200ms）恢复在线且新 WS 仍在握手（readyState=0），跨过原 t=4500ms 绝不反杀硬离线
+      navigator.onLine = false;
+      for (const cb of winListeners.get("offline")) cb();
+      r4FakeStream.readyState = 0;
+      await clock.advance(4200);
+      assert.equal(coreState.getConnected(), true);
+      r4StreamCalls.length = 0;
+      navigator.onLine = true;
+      for (const cb of winListeners.get("online")) cb();
+      await clock.flushMicrotasks();
+      await clock.advance(500);
+      assert.equal(coreState.getConnected(), true, "宽限尾段恢复在线后，原 4500ms 旧离线倒计时绝不能把正在握手的新连接反杀为硬离线");
+      assert.equal(
+        r4StreamCalls.some(c => c.online === false && c.immediate),
+        false,
+        "恢复在线后绝不得再执行旧离线 immediate 拆流",
+      );
+      assert.equal(
+        r4StreamCalls.some(c => c.reason === "resume-open" && c.online === true),
+        true,
+      );
+
+      // (3b) Bug 2 [P1]: 硬离线恢复遇首探 HTTP 失败，probeConnectionRecovery 补调 resume-open 启动内层退避重连
+      connection.setConnection(false);
+      r4FakeStream.readyState = 0;
+      r4StreamCalls.length = 0;
+      apiMode = "fail";
+      await assert.rejects(lifecycle.probeConnectionRecovery({ quiet: false, preserveGrace: false, reason: "route-change" }));
+      assert.equal(
+        r4StreamCalls.some(c => c.reason === "resume-open" && c.online === true),
+        true,
+        "硬离线首次 HTTP 探测失败后必须补调 resume-open 启动内层 500ms 退避重连，绝不干等 15s",
+      );
+
+      // (3c) Bug 3 路径 A [P1]: 原生 5G 联网后 80ms 滞后旧 Wi-Fi window.offline 到达，1500ms 保护窗内绝不取消 250ms 探测
+      apiMode = "ok";
+      connection.setConnection(true);
+      r4FakeStream.readyState = 1;
+      navigator.onLine = true;
+      apiCount = 0;
+      r4StreamCalls.length = 0;
+      for (const cb of winListeners.get("elves-network-changed")) {
+        cb({ detail: { transport: "cellular", connected: true, changed: true, reason: "route-change" } });
+      }
+      await clock.advance(80);
+      navigator.onLine = false;
+      for (const cb of winListeners.get("offline")) cb();
+      assert.equal(connState.isNetworkOnline(), true, "原生保护窗内滞后 window.offline 绝不能抹除原生 5G 在线权威");
+      assert.equal(connState.connectionOfflinePending, false, "滞后 window.offline 不得挂起离线待确认态");
+      await clock.advance(200);
+      assert.ok(apiCount >= 1, "原生 250ms 探测定时器绝不能被滞后 window.offline 取消");
+
+      // (3d) Bug 3 路径 B [P1]: 在途旧 HTTP 响应在原生宣告断网后迟到返回，syncConnectionState 直接丢弃
+      connState.clearNetworkAuthority();
+      navigator.onLine = false;
+      connection.setConnection(true);
+      r4FakeStream.readyState = 1;
+      connection.beginConnectionGrace({ reason: "offline", graceMs: 4500, onExpire: () => connection.setConnection(false) });
+      connState.setConnectionOfflinePending(true);
+      apiMode = "manual-pending";
+      const inFlightSync = connection.syncConnectionState(r4FakeStream, { recoveryProbe: true, preserveGrace: true });
+      await clock.flushMicrotasks();
+      for (const cb of winListeners.get("elves-network-changed")) {
+        cb({ detail: { transport: "none", connected: false, changed: true, reason: "offline" } });
+      }
+      assert.equal(connState.isNetworkOnline(), false);
+      const offlineGen = connState.networkAuthority.generation;
+      resolvePendingApi();
+      const syncApplied = await inFlightSync;
+      assert.equal(syncApplied, false, "断网前发出的旧 HTTP 迟到响应必须被 syncConnectionState 直接丢弃");
+      assert.equal(connState.isNetworkOnline(), false);
+      assert.equal(connState.connectionReconnecting, true);
+      assert.equal(connState.networkAuthority.generation, offlineGen);
+
+      // (3d-2) 普通浏览器 window.offline 后旧 HTTP 迟到返回同样被丢弃
+      connState.clearNetworkAuthority();
+      navigator.onLine = true;
+      connection.setConnection(true);
+      r4FakeStream.readyState = 1;
+      apiMode = "manual-pending";
+      const browserInFlight = connection.syncConnectionState(r4FakeStream, { recoveryProbe: false });
+      await clock.flushMicrotasks();
+      navigator.onLine = false;
+      for (const cb of winListeners.get("offline")) cb();
+      resolvePendingApi();
+      assert.equal(await browserInFlight, false, "window.offline 后迟到的旧 HTTP 必须直接丢弃");
+      assert.equal(connState.isNetworkOnline(), false);
+      assert.equal(connState.connectionReconnecting, true);
+
+      // (3d-3) 正常 navigator.onLine=true 下原生切 5G，过保护窗后退后台断网回前台识别离线进 4.5s 宽限
+      connState.clearNetworkAuthority();
+      connection.setConnection(true);
+      r4FakeStream.readyState = 1;
+      navigator.onLine = true;
+      apiMode = "ok";
+      for (const cb of winListeners.get("elves-network-changed")) {
+        cb({ detail: { transport: "cellular", connected: true, changed: true, reason: "route-change" } });
+      }
+      assert.equal(connState.networkAuthority.overrideOnline, null);
+      await clock.advance(2000);
+      document.hidden = true;
+      for (const cb of docListeners.get("visibilitychange")) cb();
+      navigator.onLine = false;
+      await clock.advance(2000);
+      document.hidden = false;
+      for (const cb of docListeners.get("visibilitychange")) cb();
+      assert.equal(connState.isNetworkOnline(), false);
+      assert.equal(coreState.getConnected(), true);
+      assert.equal(connState.connectionReconnecting, true);
+
+      // (3d-4) 断网宽限尾段 [4250ms, 4500ms] 收到原生 5G 恢复，同步撤销旧离线 onExpire
+      connState.clearNetworkAuthority();
+      connection.setConnection(true);
+      r4FakeStream.readyState = 0;
+      navigator.onLine = false;
+      for (const cb of winListeners.get("offline")) cb();
+      await clock.advance(4350);
+      r4StreamCalls.length = 0;
+      for (const cb of winListeners.get("elves-network-changed")) {
+        cb({ detail: { transport: "cellular", connected: true, changed: true, reason: "route-change" } });
+      }
+      await clock.advance(200);
+      assert.equal(coreState.getConnected(), true);
+      assert.equal(
+        r4StreamCalls.some(c => c.online === false && c.immediate),
+        false,
+      );
+
+      // (3e) 5G 在线（overrideOnline=true + 滞后 navigator.onLine=false）退后台 2s 回前台不拆毁健康 WS
+      apiMode = "ok";
+      connection.setConnection(true);
+      r4FakeStream.readyState = 1;
+      navigator.onLine = false;
+      for (const cb of winListeners.get("elves-network-changed")) {
+        cb({ detail: { transport: "cellular", connected: true, changed: true, reason: "route-change" } });
+      }
+      await clock.advance(300);
+      r4StreamCalls.length = 0;
+      document.hidden = true;
+      for (const cb of docListeners.get("visibilitychange")) cb();
+      await clock.advance(2000);
+      document.hidden = false;
+      for (const cb of docListeners.get("visibilitychange")) cb();
+      await clock.flushMicrotasks();
+      assert.equal(connState.isNetworkOnline(), true);
+      assert.equal(
+        r4StreamCalls.some(c => c.online === false && c.immediate),
+        false,
+      );
+      assert.equal(coreState.getConnected(), true);
+
+      // (3f) startConnectionPoll 15s 轮询在滞后 navigator.onLine=false 下恢复在线后校准网络事实源
+      connState.clearNetworkAuthority();
+      navigator.onLine = false;
+      connection.setConnection(false);
+      r4FakeStream.readyState = 1;
+      lifecycle.startConnectionPoll("dev-r4");
+      await clock.advance(15000);
+      assert.equal(coreState.getConnected(), true);
+      assert.equal(connState.isNetworkOnline(), true);
+      connection.syncConnectionForActiveBackend();
+      assert.equal(coreState.getConnected(), true);
+      lifecycle.stopConnectionPoll();
+
+      // (6b) 断网后触发的新 startConnectionPoll 绝不复用断网前旧代次 sessionRequest
+      connState.clearNetworkAuthority();
+      navigator.onLine = true;
+      connection.setConnection(true);
+      r4FakeStream.readyState = 1;
+      let pollCalls = 0;
+      let resolveOldInFlight = null;
+      setApi(async () => {
+        pollCalls++;
+        if (pollCalls === 1) {
+          return new Promise(res => {
+            resolveOldInFlight = () => res({ device: { id: "dev-r4", createdAtMs: 1 }, serviceConnected: true });
+          });
+        }
+        throw new TypeError("offline real failure");
+      });
+      const oldSync = connection.syncConnectionState(r4FakeStream, { recoveryProbe: false });
+      await clock.flushMicrotasks();
+      assert.equal(pollCalls, 1);
+      navigator.onLine = false;
+      for (const cb of winListeners.get("offline")) cb();
+      lifecycle.startConnectionPoll("dev-r4");
+      await clock.advance(15000);
+      assert.ok(pollCalls >= 2, "断网后的轮询必须发起独立请求，绝不得复用断网前旧 generation 的 sessionRequest");
+      resolveOldInFlight();
+      assert.equal(await oldSync, false);
+      assert.equal(connState.isNetworkOnline(), false);
+      lifecycle.stopConnectionPoll();
+
+      // (7a) 纯离线手点顶部重连失败不碰底层流，成功后经 resume-open 拉起 WS
+      connState.clearNetworkAuthority();
+      navigator.onLine = false;
+      connection.setConnection(false);
+      r4FakeStream.readyState = 0;
+      r4StreamCalls.length = 0;
+      setApi(async () => {
+        throw new TypeError("airplane mode offline");
+      });
+      await assert.rejects(lifecycle.probeConnectionRecovery({ reason: "manual", replacePending: true }));
+      assert.equal(r4StreamCalls.length, 0);
+      setApi(async () => ({ device: { id: "dev-r4", createdAtMs: 1 }, serviceConnected: true }));
+      assert.equal(await lifecycle.probeConnectionRecovery({ reason: "manual", replacePending: true }), true);
+      assert.equal(
+        r4StreamCalls.some(c => c.reason === "resume-open" && c.online === true),
+        true,
+      );
+
+      // (7b) readConnectionSession 代次变更放弃复用旧 sessionRequest 时同步 abort 旧 controller
+      connState.clearNetworkAuthority();
+      navigator.onLine = true;
+      connection.setConnection(true);
+      r4FakeStream.readyState = 1;
+      const capturedSignals = [];
+      setApi(createAbortablePendingApi(capturedSignals));
+      const req0 = connection.readConnectionSession(undefined, null).catch(() => "aborted-0");
+      await clock.flushMicrotasks();
+      assert.equal(capturedSignals.length, 1);
+      assert.equal(capturedSignals[0].aborted, false);
+      navigator.onLine = false;
+      for (const cb of winListeners.get("offline")) cb();
+      const req1 = connection.readConnectionSession(undefined, null).catch(() => "aborted-1");
+      await clock.flushMicrotasks();
+      assert.equal(capturedSignals[0].aborted, true);
+      connState.cancelConnectionProbe();
+      await Promise.all([req0, req1]);
+
+      // (8b) 跨 networkGeneration 主动 abort 旧 syncConnectionState 静默返回 false 不击穿 4.5s 宽限
+      connState.clearNetworkAuthority();
+      navigator.onLine = true;
+      connection.setConnection(true);
+      r4FakeStream.readyState = 1;
+      const abortedSignals = [];
+      setApi(createAbortablePendingApi(abortedSignals));
+      const syncInFlight = connection.syncConnectionState(r4FakeStream, { preserveGrace: false });
+      await clock.flushMicrotasks();
+      navigator.onLine = false;
+      for (const cb of winListeners.get("offline")) cb();
+      assert.equal(connState.connectionReconnecting, true);
+      const newerRead = connection.readConnectionSession(undefined, null).catch(() => "aborted");
+      await clock.flushMicrotasks();
+      assert.equal(abortedSignals[0].aborted, true);
+      assert.equal(await syncInFlight, false);
+      assert.equal(coreState.getConnected(), true);
+      assert.equal(connState.connectionReconnecting, true);
+      connState.cancelConnectionProbe();
+      await newerRead;
+
+      // (9a) 1.2s 离线防抖期内 stream=OPEN 手点重连 HTTP 200 OK 解除原生离线保护窗并补发 route-change
+      connState.clearNetworkAuthority();
+      connection.setConnection(true);
+      r4FakeStream.readyState = 1;
+      navigator.onLine = false;
+      for (const cb of winListeners.get("elves-network-changed")) {
+        cb({ detail: { transport: "none", connected: false, changed: true, reason: "offline" } });
+      }
+      await clock.advance(300);
+      r4StreamCalls.length = 0;
+      setApi(async () => ({ device: { id: "dev-r4", createdAtMs: 1 }, serviceConnected: true }));
+      assert.equal(await lifecycle.probeConnectionRecovery({ reason: "manual", replacePending: true }), true);
+      assert.equal(connState.isNetworkOnline(), true);
+      assert.equal(
+        r4StreamCalls.some(c => c.reason === "route-change" && c.online === true),
+        true,
+      );
+
+      // (9b) 400ms 合并窗内 window.online 合并复用探测遇真实 DNS TypeError 不吞错且补调 resume-open
+      connState.clearNetworkAuthority();
+      connection.setConnection(true);
+      r4FakeStream.readyState = 0;
+      navigator.onLine = true;
+      connection.beginConnectionGrace({ reason: "route-change", graceMs: 6000 });
+      r4StreamCalls.length = 0;
+      let rejectDnsError = null;
+      setApi(
+        async () =>
+          new Promise((_res, rej) => {
+            rejectDnsError = () => rej(new TypeError("dns warmup fail"));
+          }),
+      );
+      const mergedProbe = lifecycle.probeConnectionRecovery({
+        quiet: true,
+        preserveGrace: true,
+        reason: "route-change",
+        replacePending: true,
+      });
+      await clock.flushMicrotasks();
+      await clock.advance(200);
+      for (const cb of winListeners.get("online")) cb();
+      rejectDnsError();
+      await assert.rejects(mergedProbe, TypeError);
+      assert.equal(
+        r4StreamCalls.some(c => c.reason === "resume-open" && c.online === true),
+        true,
+      );
+    },
+  );
+
+  // (3') 终审核心回归（protocol/session/connection-state.ts 单一权威事实源）：
+  //     原生 1500ms 保护窗防滞后反向事件与旧在途 HTTP 反杀、手动探测 HTTP 200 解锁过时原生离线窗、
+  //     navigator.onLine 追平自动卸载 overrideOnline 杜绝退后台脑裂，以及 clearNetworkAuthority 强制重置。
+  await withConnectionStateHarness({ connected: true, onLine: true }, async hAuth => {
+    const { cs, clock } = hAuth;
+
+    // (3a) 旧在途 HTTP 请求跨代次返回不得反杀离线态
+    const genBeforeOffline = cs.networkAuthority.generation;
+    hAuth.navigator.onLine = false;
+    const genOffline = cs.setNetworkAuthority({ online: false, priority: 2, reason: "window-offline" });
+    assert.equal(genOffline, genBeforeOffline + 1);
+    assert.equal(cs.isNetworkOnline(), false);
+    cs.noteHttpNetworkReachable(genBeforeOffline);
+    assert.equal(cs.isNetworkOnline(), false, "断网前发出的旧代次 HTTP 响应绝不得反杀离线态");
+    assert.equal(cs.networkAuthority.overrideOnline, null, "旧代次 HTTP 响应不得写入滞后 overrideOnline");
+
+    // (3b) 原生 1500ms 离线保护窗内，后台/自动 HTTP（manual:false）尊重保护窗，但用户手点探测（manual:true）收到 200 OK 可解锁防死锁
+    const genNativeOff = cs.setNetworkAuthority({ online: false, priority: 3, reason: "native-offline" });
+    assert.equal(cs.isNativeAuthorityProtected(clock.now), true);
+    cs.noteHttpNetworkReachable(genNativeOff, { manual: false });
+    assert.equal(cs.isNetworkOnline(), false, "自动 HTTP 响应必须尊重 1500ms 原生离线保护窗");
+    assert.equal(cs.networkAuthority.nativeHoldOnline, false);
+
+    cs.noteHttpNetworkReachable(genNativeOff, { manual: true });
+    assert.equal(cs.networkAuthority.nativeHoldOnline, null, "手动探测真实收到 HTTP 200 OK 必须解除过时原生离线保护窗避免死锁");
+    assert.equal(cs.networkAuthority.nativeHoldUntil, 0);
+    assert.equal(cs.networkAuthority.overrideOnline, true, "navigator.onLine 仍滞后 false 时手动探测成功应写入 overrideOnline=true");
+    assert.equal(cs.networkAuthority.reason, "http-ok");
+    assert.equal(cs.isNetworkOnline(), true);
+
+    // (3c) 一旦 navigator.onLine 追平 true，isNetworkOnline() 立刻卸载 overrideOnline=null，避免后续静默断网脑裂
+    hAuth.navigator.onLine = true;
+    assert.equal(cs.isNetworkOnline(), true);
+    assert.equal(cs.networkAuthority.overrideOnline, null, "navigator.onLine 追平后 overrideOnline 必须自动卸载防粘滞");
+    hAuth.navigator.onLine = false;
+    assert.equal(cs.isNetworkOnline(), false, "卸载冗余覆盖后后续退后台静默断网可被立刻感知");
+
+    // (3d) 原生 1500ms 保护窗到期后自动失效，允许普通浏览器事件重新生效
+    hAuth.navigator.onLine = true;
+    const genHold = cs.setNetworkAuthority({ online: false, priority: 3, reason: "native-offline-hold" });
+    assert.equal(cs.isNativeAuthorityProtected(clock.now), true);
+    await clock.advance(1499);
+    assert.equal(cs.isNativeAuthorityProtected(clock.now), true, "1499ms 仍在 1500ms 保护窗内");
+    assert.equal(cs.setNetworkAuthority({ online: true, priority: 1, reason: "browser-early" }), genHold);
+    await clock.advance(2);
+    assert.equal(cs.isNativeAuthorityProtected(clock.now), false, "超过 1500ms 保护窗自动失效");
+    const genAfterHold = cs.setNetworkAuthority({ online: true, priority: 1, reason: "browser-after-hold" });
+    assert.equal(genAfterHold, genHold + 1);
+    assert.equal(cs.isNetworkOnline(), true);
+
+    // (3e) clearNetworkAuthority 强制清除保护窗与覆盖回归浏览器实时态
+    cs.setNetworkAuthority({ online: false, priority: 3, reason: "native-lock" });
+    const genCleared = cs.clearNetworkAuthority();
+    assert.equal(genCleared, genAfterHold + 2);
+    assert.equal(cs.networkAuthority.nativeHoldOnline, null);
+    assert.equal(cs.networkAuthority.nativeHoldUntil, 0);
+    assert.equal(cs.networkAuthority.overrideOnline, null);
+    assert.equal(cs.networkAuthority.reason, "reset");
+    assert.equal(cs.isNetworkOnline(), true);
+  });
+
+  // (9) channels.js 恢复探测遇真实网络/DNS 错误不吞错、直接抛出供上层裁决
+  await withChannelsHarness(async hErr => {
+    hErr.setFetch(async () => {
+      throw new TypeError("Failed to fetch (DNS error)");
+    });
+    await assert.rejects(
+      hErr.channels.raceRemoteRead(
+        "/api/session",
+        { method: "GET" },
+        r => r.json(),
+        () => {},
+        { recoveryProbe: true },
+      ),
+      err => {
+        assert.match(String(err?.message || err), /Failed to fetch/);
+        return true;
+      },
+      "恢复探测遇到真实 DNS/网络错误不得吞错",
+    );
+  });
 });
 
-test("page-lifecycle.js 与 Android 原生层接入统一网络切换感知、去重与无自旋并发约束", async () => {
-  // 1) 真实加载 page-lifecycle.js：验证 navigator.connection change 与 window elves-network-changed 事件监听与触发
-  await withConnectionHarness({ loadPageLifecycle: true }, async h => {
+test("page-lifecycle.ts 与 Android 原生层接入统一网络切换感知、去重与无自旋并发约束", async () => {
+  // 1) 真实加载迁移落地的 protocol/session/page-lifecycle.ts：验证 navigator.connection change 与 window elves-network-changed 监听、触发探测与卸载防重
+  await withConnectionLifecycleHarness({ loadPageLifecycle: true, createdAtMs: 1 }, async h => {
     const connListeners = new Map();
     h.navigator.connection = {
       type: "wifi",
@@ -2164,11 +2472,16 @@ test("page-lifecycle.js 与 Android 原生层接入统一网络切换感知、�
       }
       return { ok: true };
     });
-    h.pageLifecycle.installPageLifecycle();
-    assert.ok(connListeners.get("change")?.size >= 1, "page-lifecycle.js 须监听 navigator.connection change 事件");
-    assert.ok(h.winListeners.get("elves-network-changed")?.size >= 1, "page-lifecycle.js 须监听 window elves-network-changed 事件");
+    const dispose = h.pageLifecycle.installPageLifecycle();
+    assert.ok(connListeners.get("change")?.size >= 1, "page-lifecycle.ts 须监听 navigator.connection change 事件");
+    assert.ok(h.winListeners.get("elves-network-changed")?.size >= 1, "page-lifecycle.ts 须监听 window elves-network-changed 事件");
 
-    // 触发网络类型切换与原生 elves-network-changed 事件均能驱动连接探测
+    // 重复安装应自动卸载旧监听，绝不叠加重复回调
+    const dispose2 = h.pageLifecycle.installPageLifecycle();
+    assert.equal(connListeners.get("change")?.size, 1, "重复 installPageLifecycle 不得叠加 navigator.connection 监听");
+    assert.equal(h.winListeners.get("elves-network-changed")?.size, 1, "重复 installPageLifecycle 不得叠加 elves-network-changed 监听");
+    assert.equal(typeof dispose, "function");
+
     h.connection.beginConnectionGrace();
     h.navigator.connection.type = "cellular";
     for (const cb of connListeners.get("change")) cb();
@@ -2179,19 +2492,18 @@ test("page-lifecycle.js 与 Android 原生层接入统一网络切换感知、�
     for (const cb of h.winListeners.get("elves-network-changed")) cb({ detail: { connected: true, handle: 42 } });
     await h.clock.advance(400);
     assert.ok(probeCalls > callsBeforeNative, "window elves-network-changed 应触发连接恢复探测");
+
+    dispose2();
+    assert.equal(connListeners.get("change")?.size, 0, "uninstallPageLifecycle 后必须清理 navigator.connection 监听");
+    assert.equal(h.winListeners.get("elves-network-changed")?.size, 0, "uninstallPageLifecycle 后必须清理 elves-network-changed 监听");
   });
 
-  // 2) 真实加载 lifecycle.js：验证快速恢复探活按 [800, 1600, 2600] ms 步进，且滞留 >= 400ms 的同 scope 探测可被 route-change 替换
-  await withConnectionHarness({ loadLifecycle: true }, async h => {
+  // 2) 真实加载迁移落地的 protocol/session/lifecycle.ts：验证快速恢复探活按 [800, 1600, 2600] ms 步进
+  await withConnectionLifecycleHarness({ loadLifecycle: true, createdAtMs: 1 }, async h => {
     const probeTimes = [];
-    const pendingResolvers = [];
-    let holdRequests = false;
     h.setApi(async path => {
       if (path === "/api/session") {
         probeTimes.push(h.clock.now);
-        if (holdRequests) {
-          return new Promise(resolve => pendingResolvers.push(resolve));
-        }
         throw new Error("network down");
       }
       return { ok: true };
@@ -2220,7 +2532,7 @@ test("page-lifecycle.js 与 Android 原生层接入统一网络切换感知、�
   });
 
   // 2b) 滞留替换：400ms 内合并为同一请求，>=400ms 后 route-change 主动替换过期探活，>=1000ms 发起新的 /api/session
-  await withConnectionHarness({ loadLifecycle: true }, async h => {
+  await withConnectionLifecycleHarness({ loadLifecycle: true, createdAtMs: 1 }, async h => {
     const probeTimes = [];
     const pendingResolvers = [];
     h.setApi(async (path, _body, _id, signal) => {
@@ -2243,11 +2555,11 @@ test("page-lifecycle.js 与 Android 原生层接入统一网络切换感知、�
     const pMerged = h.lifecycle.probeConnectionRecovery({ quiet: true, reason: "route-change" });
     assert.equal(pMerged, p1, "400ms 内的并发触发应合并为同一探测 Promise");
     assert.equal(probeTimes.length, 1);
-    await h.clock.advance(250); // 累计 450ms >= 400ms
+    await h.clock.advance(250);
     const pReplaced = h.lifecycle.probeConnectionRecovery({ quiet: true, reason: "route-change" });
     await h.clock.flushMicrotasks();
     assert.notEqual(pReplaced, p1, "滞留 >=400ms 的过期探测须被 route-change 替换");
-    await h.clock.advance(700); // 累计 1150ms >= 1000ms，退役旧在途 /api/session 并发起新探测
+    await h.clock.advance(700);
     const pReplacedFresh = h.lifecycle.probeConnectionRecovery({ quiet: true, reason: "route-change" });
     await h.clock.flushMicrotasks();
     assert.notEqual(pReplacedFresh, pReplaced);
@@ -2256,6 +2568,72 @@ test("page-lifecycle.js 与 Android 原生层接入统一网络切换感知、�
       pendingResolvers.shift()({ device: { id: "dev-1", createdAtMs: 1 }, serviceConnected: true });
     }
     await Promise.allSettled([p1, pReplaced, pReplacedFresh]);
+  });
+
+  // 3) events-client.js：window online/offline 与 visibilitychange 统一驱动 SharedWorker 网络感知与显式去重
+  await withEventsClientHarness({ onLine: true }, async ec => {
+    const stream = ec.client.createRemoteEventStream();
+    ec.worker.port.onmessage({ data: { type: "ready", rpc: true, networkChange: true } });
+    ec.sent.length = 0;
+
+    // 显式切网路由通知转发至 SharedWorker
+    stream.noteNetworkChange({ reason: "route-change", online: true });
+    assert.equal(
+      ec.sent.some(m => m.type === "network-change" && m.reason === "route-change" && m.online === true),
+      true,
+      "events-client 必须将 route-change 转发给 SharedWorker",
+    );
+
+    // 浏览器 offline 经过 1200ms 防抖落地后同步向 SharedWorker 报告离线，online 立即上报恢复
+    ec.navigator.onLine = false;
+    ec.fireWindow("offline");
+    await ec.clock.advance(400);
+    assert.equal(
+      ec.sent.some(m => m.type === "network" && m.online === false),
+      false,
+      "window.offline 在 1200ms 防抖窗口内不得提前上报离线",
+    );
+    await ec.clock.advance(800);
+    assert.equal(
+      ec.sent.some(m => (m.type === "network" || m.type === "network-change") && m.online === false),
+      true,
+      "window.offline 满 1200ms 防抖后必须同步向 SharedWorker 报告离线",
+    );
+    ec.sent.length = 0;
+    ec.navigator.onLine = true;
+    ec.fireWindow("online");
+    assert.equal(
+      ec.sent.some(m => (m.type === "network" || m.type === "network-change") && m.online === true),
+      true,
+      "window.online 必须同步向 SharedWorker 报告联网",
+    );
+    stream.close();
+  });
+
+  // 2) channels.js：持续断连时重连退避按 500ms -> 1000ms -> 2000ms 指数递增（封顶 10s），无紧密自旋
+  await withChannelsHarness(async hSpin => {
+    const s = hSpin.channels.createChannelEventStream();
+    await hSpin.clock.flushMicrotasks();
+    assert.equal(hSpin.sockets.length, 1);
+    const ws1 = hSpin.sockets[0];
+    ws1.onclose?.({ code: 1006 });
+    await hSpin.clock.advance(499);
+    assert.equal(hSpin.sockets.length, 1, "首次断连 500ms 退避期内不得自旋立刻重连");
+    await hSpin.clock.advance(1);
+    assert.equal(hSpin.sockets.length, 2, "满 500ms 初始退避后触发第 2 次建连");
+    const ws2 = hSpin.sockets[1];
+    ws2.onclose?.({ code: 1006 });
+    await hSpin.clock.advance(999);
+    assert.equal(hSpin.sockets.length, 2, "第 2 次失败后退避时间必须翻倍至 1000ms，禁止紧密自旋");
+    await hSpin.clock.advance(1);
+    assert.equal(hSpin.sockets.length, 3, "满 1000ms 翻倍退避后才发起第 3 次建连");
+    const ws3 = hSpin.sockets[2];
+    ws3.onclose?.({ code: 1006 });
+    await hSpin.clock.advance(1999);
+    assert.equal(hSpin.sockets.length, 3, "第 3 次失败后退避时间必须翻倍至 2000ms");
+    await hSpin.clock.advance(1);
+    assert.equal(hSpin.sockets.length, 4);
+    s.close();
   });
 
   // 3) Android 原生 Java 源码约束（非 assets/harness JS）
@@ -2271,6 +2649,177 @@ test("page-lifecycle.js 与 Android 原生层接入统一网络切换感知、�
   assert.match(notificationStreamClientSource, /private int networkResetEpoch;/);
   assert.match(notificationStreamClientSource, /private volatile long nextDiscoveryAt;/);
   assert.doesNotMatch(notificationStreamClientSource, /networkResetRequested/);
+});
+
+test("probeConnectionRecovery 复用同网新鲜在途 /api/session 不重复取消，跨代次/滞留仍替换并错峰刷新目录", async () => {
+  // 0) 真实加载迁移落地的 protocol/session/{connection,lifecycle}.ts：300ms 复用、1000ms 替换、跨代次立即 abort 与 1200ms 错峰刷新目录
+  const pendingApiCalls = [];
+  const catalogRefreshCalls = [];
+  await withConnectionLifecycleHarness(
+    {
+      deviceId: "dev-reuse",
+      createdAtMs: 1,
+      loadLifecycle: true,
+      onCatalogRefresh: opts => catalogRefreshCalls.push(opts),
+      api: (reqPath, _body, _id, signal) => {
+        assert.equal(reqPath, "/api/session");
+        let resolve;
+        let reject;
+        const promise = new Promise((res, rej) => {
+          resolve = res;
+          reject = rej;
+        });
+        const entry = { resolve, reject, aborted: false };
+        signal?.addEventListener(
+          "abort",
+          () => {
+            entry.aborted = true;
+            reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+          },
+          { once: true },
+        );
+        pendingApiCalls.push(entry);
+        return promise;
+      },
+    },
+    async ({ clock, connState, connection, lifecycle }) => {
+      connState.setStream({ readyState: 1, hasContinuousCursor: true, noteNetworkChange() {} });
+
+      // 同网络代次下刚发出 300ms 的在途 /api/session，被 probeConnectionRecovery 重叠触发时直接复用不 abort 不重发
+      const p1 = connection.readConnectionSession();
+      await clock.flushMicrotasks();
+      assert.equal(pendingApiCalls.length, 1);
+      await clock.advance(300);
+      const rec1 = lifecycle.probeConnectionRecovery({ reason: "manual", replacePending: true });
+      await clock.flushMicrotasks();
+      assert.equal(pendingApiCalls[0].aborted, false, "同网 300ms 新鲜在途 /api/session 不得被无故 abort");
+      assert.equal(pendingApiCalls.length, 1, "应直接复用同网在途 /api/session 而不重发第二条请求");
+      pendingApiCalls[0].resolve({ device: { id: "dev-reuse", createdAtMs: 1 }, serviceConnected: true });
+      assert.equal(await rec1, true);
+      await p1;
+      assert.equal(catalogRefreshCalls.length, 1, "恢复后应触发一次目录错峰刷新");
+      assert.equal(catalogRefreshCalls[0]?.deferMs, 1200, "恢复后目录刷新必须错峰延后 1200ms");
+
+      // 在途 /api/session 已滞留 >= 1000ms 时，probeConnectionRecovery 必须 abort 旧请求并重发
+      const p2 = connection.readConnectionSession().catch(() => "aborted");
+      await clock.flushMicrotasks();
+      assert.equal(pendingApiCalls.length, 2);
+      await clock.advance(1100);
+      const rec2 = lifecycle.probeConnectionRecovery({ reason: "manual", replacePending: true });
+      await clock.flushMicrotasks();
+      assert.equal(pendingApiCalls[1].aborted, true, "滞留 >=1000ms 的旧 /api/session 必须被 abort 替换");
+      assert.equal(pendingApiCalls.length, 3);
+      pendingApiCalls[2].resolve({ device: { id: "dev-reuse", createdAtMs: 1 }, serviceConnected: true });
+      assert.equal(await rec2, true);
+      await p2;
+
+      // 真实跨网络代次（networkAuthority.generation 变更）即使 <300ms 也必须 abort 旧网请求重发
+      const p3 = connection.readConnectionSession().catch(() => "aborted");
+      await clock.flushMicrotasks();
+      assert.equal(pendingApiCalls.length, 4);
+      await clock.advance(100);
+      connState.setNetworkAuthority({ online: true, priority: 3, reason: "route-change", force: true });
+      const rec3 = lifecycle.probeConnectionRecovery({ reason: "route-change", replacePending: true });
+      await clock.flushMicrotasks();
+      assert.equal(pendingApiCalls[3].aborted, true, "跨网络代次后旧网卡上的在途探测必须立即 abort");
+      assert.equal(pendingApiCalls.length, 5);
+      pendingApiCalls[4].resolve({ device: { id: "dev-reuse", createdAtMs: 1 }, serviceConnected: true });
+      assert.equal(await rec3, true);
+      await p3;
+      lifecycle.stopConnectionPoll();
+    },
+  );
+
+  // 1) channels.js::raceRemoteRead({ recoveryProbe: true }) 双通道竞速与胜出通路回调
+  await withChannelsHarness(async h => {
+    const primaryOrigin = "https://mobile.shares.zrok.io";
+    const secondaryOrigin = "https://backup.ngrok-free.app";
+    let secondaryCalls = 0;
+    let primaryCalls = 0;
+    h.setFetch(async (url, init) => {
+      const target = String(url);
+      if (target.includes("/api/channels")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            schemaVersion: 1,
+            deviceId: "dev-race",
+            serverId: "22222222-2222-2222-2222-222222222222",
+            token: "b".repeat(64),
+            expiresAtMs: h.clock.now + 3600_000,
+            secondaryEnabled: true,
+            origins: [primaryOrigin, secondaryOrigin],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (target.startsWith(secondaryOrigin)) {
+        secondaryCalls += 1;
+        return new Response(JSON.stringify({ ok: true, from: "secondary" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      primaryCalls += 1;
+      return await new Promise((resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })), { once: true });
+        h.clock.setTimeout(() => {
+          resolve(new Response(JSON.stringify({ ok: true, from: "primary" }), { status: 200, headers: { "content-type": "application/json" } }));
+        }, 2500);
+      });
+    });
+
+    h.channels.activateRemoteChannels("dev-race");
+    await h.clock.flushMicrotasks();
+    const settledOrigins = [];
+    const probePromise = h.channels.raceRemoteRead(
+      "/api/session",
+      { method: "GET" },
+      r => r.json(),
+      info => settledOrigins.push(info),
+      { recoveryProbe: true },
+    );
+    await h.clock.advance(3000);
+    const result = await probePromise;
+    assert.equal(result.ok, true);
+    assert.ok(primaryCalls >= 1, "恢复探测必须向主通道发起请求");
+    assert.ok(secondaryCalls >= 0);
+    assert.ok(settledOrigins.length >= 1, "恢复探测完成后必须回调胜出线路元信息");
+
+    // 外部 AbortController 取消恢复探测必须立刻透传 AbortError
+    const ac = new AbortController();
+    ac.abort(Object.assign(new Error("cancelled"), { name: "AbortError" }));
+    await assert.rejects(
+      h.channels.raceRemoteRead(
+        "/api/session",
+        { method: "GET", signal: ac.signal },
+        r => r.json(),
+        () => {},
+        { recoveryProbe: true },
+      ),
+      err => err?.name === "AbortError",
+      "已取消的恢复探测必须直接抛出 AbortError",
+    );
+    h.channels.clearRemoteChannels();
+  });
+
+  // 2) connection-state.ts：跨 networkAuthority.generation 切换后旧在途会话探测可被立即 abort 替换，且旧代次响应不污染权威态
+  await withConnectionStateHarness({ connected: true, onLine: true }, async h => {
+    const { cs } = h;
+    const oldCtrl = new AbortController();
+    const gen1 = cs.setNetworkAuthority({ online: true, priority: 3, reason: "wifi-a" });
+    cs.setSessionRequest({ controller: oldCtrl, generation: gen1, startedAt: h.clock.now });
+    // 切换网络到新代次并取消旧探测
+    h.navigator.onLine = false;
+    const gen2 = cs.setNetworkAuthority({ online: false, priority: 3, reason: "cell-offline" });
+    assert.equal(gen2, gen1 + 1);
+    cs.cancelConnectionProbe({ preserveDisplay: true });
+    assert.equal(oldCtrl.signal.aborted, true, "跨代次切网取消旧探测必须立即 abort 旧 controller");
+    assert.equal(cs.sessionRequest, null);
+    // 即使旧网请求迟到回包调用 noteHttpNetworkReachable(gen1)，也不得污染新代次离线态
+    cs.noteHttpNetworkReachable(gen1);
+    assert.equal(cs.isNetworkOnline(), false, "旧代次 gen1 迟到响应不得污染新代次 gen2 离线状态");
+  });
 });
 
 test("SharedWorker 僵死时不被周期性 noteNetworkChange(resume-open) 饿死降级，且后台隐藏仅顺延暂停时长", async () => {
@@ -2379,90 +2928,13 @@ test("高延迟可达线路：ping 探活按实测 RTT 自适应放宽（封顶 
   });
 });
 
-test("probeConnectionRecovery 复用同网新鲜在途 /api/session 不重复取消，跨代次/滞留仍替换并错峰刷新目录", async () => {
-  const pendingApiCalls = [];
-  const catalogRefreshCalls = [];
-
-  await withConnectionHarness(
-    {
-      deviceId: "dev-reuse",
-      loadLifecycle: true,
-      onCatalogRefresh: opts => catalogRefreshCalls.push(opts || {}),
-      api: (reqPath, _body, _method, signal) => {
-        assert.equal(reqPath, "/api/session");
-        let resolve, reject;
-        const promise = new Promise((res, rej) => {
-          resolve = res;
-          reject = rej;
-        });
-        const entry = { aborted: false, resolve, reject };
-        signal?.addEventListener(
-          "abort",
-          () => {
-            entry.aborted = true;
-            reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
-          },
-          { once: true },
-        );
-        pendingApiCalls.push(entry);
-        return promise;
-      },
-    },
-    async ({ clock, connState, connection, lifecycle }) => {
-      connState.setStream({ readyState: 1, hasContinuousCursor: true, noteNetworkChange() {} });
-
-      // 1) 同网络代次下刚发出 300ms 的在途 /api/session，被 probeConnectionRecovery 重叠触发时直接复用不 abort 不重发
-      const p1 = connection.readConnectionSession();
-      await clock.flushMicrotasks();
-      assert.equal(pendingApiCalls.length, 1);
-      await clock.advance(300);
-      const rec1 = lifecycle.probeConnectionRecovery({ reason: "manual", replacePending: true });
-      await clock.flushMicrotasks();
-      assert.equal(pendingApiCalls[0].aborted, false, "同网 300ms 新鲜在途 /api/session 不得被无故 abort");
-      assert.equal(pendingApiCalls.length, 1, "应直接复用同网在途 /api/session 而不重发第二条请求");
-      pendingApiCalls[0].resolve({ device: { id: "dev-reuse", createdAtMs: 1 }, serviceConnected: true });
-      assert.equal(await rec1, true);
-      await p1;
-      assert.equal(catalogRefreshCalls.length, 1, "恢复后应触发一次目录错峰刷新");
-      assert.equal(catalogRefreshCalls[0]?.deferMs, 1200, "恢复后目录刷新必须错峰延后 1200ms");
-
-      // 2) 在途 /api/session 已滞留 >= 1000ms 时，probeConnectionRecovery 必须 abort 旧请求并重发
-      const p2 = connection.readConnectionSession().catch(() => "aborted");
-      await clock.flushMicrotasks();
-      assert.equal(pendingApiCalls.length, 2);
-      await clock.advance(1100);
-      const rec2 = lifecycle.probeConnectionRecovery({ reason: "manual", replacePending: true });
-      await clock.flushMicrotasks();
-      assert.equal(pendingApiCalls[1].aborted, true, "滞留 >=1000ms 的旧 /api/session 必须被 abort 替换");
-      assert.equal(pendingApiCalls.length, 3);
-      pendingApiCalls[2].resolve({ device: { id: "dev-reuse", createdAtMs: 1 }, serviceConnected: true });
-      assert.equal(await rec2, true);
-      await p2;
-
-      // 3) 真实跨网络代次（networkAuthority.generation 变更）即使 <300ms 也必须 abort 旧网请求重发
-      const p3 = connection.readConnectionSession().catch(() => "aborted");
-      await clock.flushMicrotasks();
-      assert.equal(pendingApiCalls.length, 4);
-      await clock.advance(100);
-      connState.setNetworkAuthority({ online: true, priority: 3, reason: "route-change", force: true });
-      const rec3 = lifecycle.probeConnectionRecovery({ reason: "route-change", replacePending: true });
-      await clock.flushMicrotasks();
-      assert.equal(pendingApiCalls[3].aborted, true, "跨网络代次后旧网卡上的在途探测必须立即 abort");
-      assert.equal(pendingApiCalls.length, 5);
-      pendingApiCalls[4].resolve({ device: { id: "dev-reuse", createdAtMs: 1 }, serviceConnected: true });
-      assert.equal(await rec3, true);
-      await p3;
-      lifecycle.stopConnectionPoll();
-    },
-  );
-});
-
-test("WS 活跃期 /api/session 降频至 45s、单通道 /api/channels 降频至 5m 且同会话 relatedThreads 不自取消", async () => {
-  // 1) WS 活跃期 /api/session 降频至 45s；WS 超过 30s 无帧或断开后立即恢复 15s 兜底
+test("WS 活跃期 /api/session 降频至 45s、单通道 /api/channels 降频至 5m 且同会话 relatedThreads 复用不自取消", async () => {
+  // 0) 真实加载迁移落地的 protocol/session/lifecycle.ts::startConnectionPoll：WS 活跃期 /api/session 降频至 45s，断开后 15s 恢复兜底
   let sessionPollCount = 0;
-  await withConnectionHarness(
+  await withConnectionLifecycleHarness(
     {
       deviceId: "dev-poll",
+      createdAtMs: 1,
       loadLifecycle: true,
       api: async reqPath => {
         assert.equal(reqPath, "/api/session");
@@ -2475,16 +2947,13 @@ test("WS 活跃期 /api/session 降频至 45s、单通道 /api/channels 降频�
       connState.setStream(fakeStream);
       lifecycle.startConnectionPoll("dev-poll");
 
-      // 15s / 30s 时 WS 均在近期收到心跳，应跳过 HTTP /api/session
       await clock.advance(15000);
       fakeStream.lastActivityAt = clock.now;
       await clock.advance(15000);
       assert.equal(sessionPollCount, 0, "WS 持续活跃时 15s/30s 应跳过背景 /api/session 轮询");
-      // 45s 达到降频阈值，应触发一次 /api/session
       fakeStream.lastActivityAt = clock.now;
       await clock.advance(15000);
       assert.equal(sessionPollCount, 1, "达到 45s 后必须执行一次 /api/session 校准");
-      // 若 WS 断开，15s 后必须立即恢复轮询
       fakeStream.readyState = 0;
       await clock.advance(15000);
       assert.equal(sessionPollCount, 2, "WS 断开后必须立即恢复 15s /api/session 轮询");
@@ -2492,7 +2961,7 @@ test("WS 活跃期 /api/session 降频至 45s、单通道 /api/channels 降频�
     },
   );
 
-  // 2) 单通道稳态下 /api/channels 从 60s 降频至 5 分钟（300s）
+  // 1) 单通道稳态下 /api/channels 降频至 300s
   let channelDiscoverCalls = 0;
   await withChannelsHarness(async hCh => {
     hCh.setFetch(async url => {
@@ -2526,122 +2995,127 @@ test("WS 活跃期 /api/session 降频至 45s、单通道 /api/channels 降频�
     hCh.channels.clearRemoteChannels();
   });
 
-  // 3) session-menu.js：同会话重复 updateContext 与能力位收敛不得取消在途 relatedThreads，切其他会话仍立即取消
-  const makeMiniEl = tag => ({
-    tagName: String(tag || "div").toUpperCase(),
-    dataset: {},
-    style: {},
-    hidden: false,
-    disabled: false,
-    isConnected: true,
-    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
-    setAttribute() {},
-    getAttribute: () => null,
-    removeAttribute() {},
-    hasAttribute: () => false,
-    addEventListener() {},
-    removeEventListener() {},
-    append() {},
-    prepend() {},
-    replaceChildren() {},
-    remove() {},
-    closest: () => null,
-    querySelectorAll: () => [],
-    getBoundingClientRect: () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }),
-  });
-  const received = [];
-  let activeThread = "thread-1";
-  let sideEnabled = false;
-  const miniDoc = {
-    body: makeMiniEl("body"),
-    createElement: makeMiniEl,
-    addEventListener() {},
-    removeEventListener() {},
-    hidden: false,
-  };
-  const miniWin = {
-    innerWidth: 400,
-    innerHeight: 800,
-    addEventListener() {},
-    removeEventListener() {},
-    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
-  };
-
-  await withHarnessMocks(
-    mockModules(["platform", "position", "sessionStatus", "backgroundTasks"], {
-      icons: { icon: () => makeMiniEl("span") },
-      format: { formatDurationMs: () => "0s" },
-    }),
-    async loader => {
-      const { mountSessionMenu } = await loader.importModule("session-menu.js");
-      const menuApi = mountSessionMenu({
-        trigger: makeMiniEl("button"),
-        getContext: () => ({
-          deviceId: "dev",
-          cacheScope: "scope",
-          threadId: activeThread,
-          connected: true,
-          subagentsEnabled: true,
-          sideThreadsEnabled: sideEnabled,
-          relatedScope: "dev:1",
-        }),
-        load: (tid, signal) =>
-          new Promise(() => {
-            received.push({ tid, signal });
+  // 2) 双通道启用时保持 60s 巡检刷新（与单通道 300s 降频形成对比）
+  let dualDiscoverCalls = 0;
+  await withChannelsHarness(async hDual => {
+    hDual.setFetch(async url => {
+      if (String(url).includes("/api/channels")) {
+        dualDiscoverCalls++;
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          json: async () => ({
+            ok: true,
+            schemaVersion: 1,
+            deviceId: "dev-dual-poll",
+            serverId: "33333333-3333-3333-3333-333333333333",
+            token: "c".repeat(64),
+            expiresAtMs: hDual.clock.now + 3600_000,
+            secondaryEnabled: true,
+            origins: ["https://mobile.shares.zrok.io", "https://backup.ngrok-free.app"],
           }),
-        openChanges() {},
-        openFiles() {},
-        openBrowser() {},
-      });
-      menuApi.updateContext();
-      await Promise.resolve();
-      assert.equal(received.length, 1);
-      // 同 owner 再次 updateContext 不得自杀
-      menuApi.updateContext();
-      await Promise.resolve();
-      assert.equal(received[0].signal.aborted, false, "同一会话重复 updateContext 绝不得取消自身在途 relatedThreads");
-      assert.equal(received.length, 1);
-      // 同 threadId 能力位收敛（sideThreadsEnabled false -> true）应无缝过户复用，不取消不重发
-      sideEnabled = true;
-      menuApi.updateContext();
-      await Promise.resolve();
-      assert.equal(received[0].signal.aborted, false, "同一 threadId 能力位收敛必须过户复用在途请求");
-      assert.equal(received.length, 1);
-      // 切换到不同 threadId 必须立即取消旧会话请求
-      activeThread = "thread-2";
-      menuApi.updateContext();
-      await Promise.resolve();
-      assert.equal(received[0].signal.aborted, true, "切换到其他主会话仍必须立即取消旧会话在途请求");
-      assert.equal(received.length, 2);
-      menuApi.dispose();
-    },
-    {
-      globals: {
-        document: miniDoc,
-        window: miniWin,
-        matchMedia: miniWin.matchMedia,
-        requestAnimationFrame: fn => {
-          fn();
-          return 1;
-        },
-        cancelAnimationFrame: () => {},
-      },
-    },
-  );
+        };
+      }
+      return { ok: true, status: 200, headers: new Headers(), json: async () => ({ ok: true }) };
+    });
+    hDual.channels.activateRemoteChannels("dev-dual-poll");
+    await hDual.clock.flushMicrotasks();
+    assert.equal(dualDiscoverCalls, 1);
+    await hDual.clock.advance(60_000);
+    assert.equal(dualDiscoverCalls, 2, "双通道活跃时应按 60s 刷新 /api/channels");
+    hDual.channels.clearRemoteChannels();
+  });
 
-  // 4) Android MainActivity 翻滚防抖逻辑约束
-  assert.match(mainActivitySource, /NETWORK_FLAP_WINDOW_MS = 5000L/);
-  assert.match(mainActivitySource, /private long networkDispatchDelayMs\(long nowElapsedMs\)/);
-  assert.match(mainActivitySource, /mainHandler\.postDelayed\(task, delayMs\)/);
+  // 3) 真实加载生产 workspace/runtime/readerController.ts（Node 22 原生 strip-only 直载）：
+  //    同会话 relatedThreads 在途请求复用与去重（不自取消、不发重复请求），切换不同会话并行独立，销毁会话或换授权立即 abort
+  const { createReaderStore } = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/readerStore.ts");
+  const { createReaderController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/readerController.ts");
+  const readerStore = createReaderStore();
+  const relatedRequests = [];
+  const readerCtrl = createReaderController({
+    readerStore,
+    now: () => 50_000,
+    transport: {
+      request: (path, opts = {}) => {
+        if (path !== "/api/read/relatedThreads") return Promise.resolve({ ok: true });
+        let resolve;
+        let reject;
+        const promise = new Promise((res, rej) => {
+          resolve = res;
+          reject = rej;
+        });
+        const entry = { threadId: opts.body?.threadId, signal: opts.signal, aborted: false, resolve, reject };
+        opts.signal?.addEventListener(
+          "abort",
+          () => {
+            entry.aborted = true;
+            reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+          },
+          { once: true },
+        );
+        relatedRequests.push(entry);
+        return promise;
+      },
+      action: async () => ({ ok: true }),
+      readReceipt: async () => ({ state: "completed" }),
+    },
+  });
+
+  // 同会话短时间并发两次 refreshRelatedSnapshot：严格复用同一在途 Promise，仅发出 1 次 /api/read/relatedThreads 且不自取消
+  const relP1 = readerCtrl.refreshRelatedSnapshot("t-keep");
+  const relP2 = readerCtrl.refreshRelatedSnapshot("t-keep");
+  assert.equal(relP2, relP1, "同会话并发 refreshRelatedSnapshot 必须直接复用同一在途 Promise");
+  assert.equal(relatedRequests.length, 1, "同会话短时间并发加载不得发出重复 /api/read/relatedThreads 请求");
+  assert.equal(relatedRequests[0].signal.aborted, false, "同会话在途 relatedThreads 绝不得因重复刷新自取消");
+
+  // 另一会话 t-cancel 并行发起请求互不干扰
+  const relCancelP = readerCtrl.refreshRelatedSnapshot("t-cancel");
+  assert.equal(relatedRequests.length, 2);
+  assert.equal(relatedRequests[1].threadId, "t-cancel");
+  assert.equal(relatedRequests[0].signal.aborted, false);
+
+  // 销毁 t-cancel 会话作用域：立即 abort t-cancel 在途请求，不影响 t-keep
+  readerCtrl.disposeSession("thread:t-cancel");
+  assert.equal(relatedRequests[1].aborted, true, "销毁/切离原会话作用域必须立即 abort 在途 relatedThreads 请求");
+  assert.equal(relatedRequests[0].aborted, false, "销毁会话 B 不得误取消会话 A 的在途请求");
+  await relCancelP;
+
+  // t-keep 在途请求返回后合并快照并释放槽位，后续刷新可发新一轮请求
+  relatedRequests[0].resolve({
+    subagents: [{ id: "sub-1", name: "worker-1", status: "running" }],
+    completedSubagents: [],
+    sideThreads: [{ id: "side-1", parentThreadId: "t-keep", title: "侧边排查", running: false, hasUnreadTurn: true }],
+  });
+  const snapKeep = await relP1;
+  assert.equal(snapKeep?.threadId, "t-keep");
+  assert.equal(snapKeep?.sideThreads.length, 1);
+  assert.equal(snapKeep?.sideThreads[0].unread, true);
+  assert.equal(readerCtrl.getCachedRelatedSnapshot("t-keep")?.sideThreads[0].threadId, "side-1");
+
+  // 换授权必须立即取消全部在途 relatedThreads 并清空缓存
+  const relAfterAuth = readerCtrl.refreshRelatedSnapshot("t-keep");
+  assert.equal(relatedRequests.length, 3, "上一轮完成后再次刷新应发起新一轮请求");
+  readerCtrl.handleAuthChanged(2);
+  assert.equal(relatedRequests[2].aborted, true, "换授权必须立即取消全部旧会话在途请求");
+  assert.equal(readerCtrl.getCachedRelatedSnapshot("t-keep"), null);
+  await relAfterAuth;
+  readerCtrl.dispose();
+
+  // 4) Android MainActivity 5000ms 翻滚防抖源码契约
+  assert.match(mainActivitySource, /NETWORK_FLAP_WINDOW_MS\s*=\s*5000L/, "Android MainActivity 必须保留 5000ms 网络翻滚防抖窗口常量");
+  assert.match(mainActivitySource, /private long networkDispatchDelayMs\(long nowElapsedMs\)/, "Android MainActivity 必须保留翻滚延迟计算方法");
+  assert.match(mainActivitySource, /mainHandler\.postDelayed\(task,\s*delayMs\)/, "Android MainActivity 必须在翻滚窗口内经 postDelayed 延后派发网络事件");
 });
 
 test("右上角连接指示器静默探测：11ms 在线点击探测保持 11ms 不切换状态显示，后台探测完成后更新，硬断连显示短描述“连接中断”", async () => {
+  // 0) 真实加载迁移落地的 protocol/session/{connection,lifecycle}.ts::probeConnectionRecovery 全链路静默探测
   let pendingResolve = null;
   let apiCalls = 0;
-
-  await withConnectionHarness(
+  await withConnectionLifecycleHarness(
     {
       deviceId: "dev-silent",
+      createdAtMs: 1,
       routes: [{ origin: "https://example.test", name: "FRP" }],
       loadLifecycle: true,
       api: reqPath => {
@@ -2657,22 +3131,19 @@ test("右上角连接指示器静默探测：11ms 在线点击探测保持 11ms 
       connState.setConnectionRtt({ deviceId: "dev-silent", nativeVersion: 1, connectionVersion: 0, milliseconds: 11 });
       connState.renderConnectionIndicator();
       assert.equal(indicator.textContent, "11ms");
-      assert.equal(indicator.classes.has("online"), true);
+      assert.equal(indicator.classList.contains("online"), true);
 
-      // 手动触发探测：后台已发出 /api/session，但界面稳稳保持 "11ms" 和 online 绿态，绝不切换为 "正在探测…" 或 "连接中…"
       const probePromise = lifecycle.probeConnectionRecovery({ reason: "manual", replacePending: true });
       await clock.flushMicrotasks();
       assert.equal(apiCalls, 1, "后台必须照常发起 /api/session 探测");
       assert.equal(indicator.textContent, "11ms", "静默探测期间必须保持 11ms 显示不变");
-      assert.equal(indicator.classes.has("online"), true, "静默探测期间必须保持在线绿态");
+      assert.equal(indicator.classList.contains("online"), true, "静默探测期间必须保持在线绿态");
 
-      // 24ms 后探测返回：无缝刷新为最新延迟 24ms
       await clock.advance(24);
       pendingResolve({ device: { id: "dev-silent", createdAtMs: 1 }, serviceConnected: true });
       assert.equal(await probePromise, true);
-      assert.equal(indicator.textContent, "24ms");
+      assert.equal(indicator.textContent, "24ms", "后台静默探测完成后应无缝更新为最新延迟 24ms");
 
-      // 硬断连显示短描述 "连接中断"，静默探测期间仍保持 "连接中断"
       connection.setConnection(false);
       assert.equal(indicator.textContent, "连接中断");
       const offlineProbe = lifecycle.probeConnectionRecovery({ reason: "manual", replacePending: true });
@@ -2684,6 +3155,104 @@ test("右上角连接指示器静默探测：11ms 在线点击探测保持 11ms 
       lifecycle.stopConnectionPoll();
     },
   );
+
+  // 1) 单通道静默探测全链路（protocol/session/connection-state.ts）
+  await withConnectionStateHarness({ connected: true, deviceId: "dev-quiet", createdAtMs: 1700000000000 }, async h => {
+    const { cs, state, indicator } = h;
+    const scope = "dev-quiet:1700000000000";
+
+    // 已在线 11ms
+    cs.setConnectionRtt({
+      milliseconds: 11,
+      deviceId: "dev-quiet",
+      nativeVersion: 1,
+      connectionVersion: cs.connectionCycleVersion,
+    });
+    cs.renderConnectionIndicator();
+    assert.equal(indicator.textContent, "11ms");
+    assert.equal(indicator.classList.contains("online"), true);
+    assert.equal(indicator.classList.contains("pending"), false);
+    assert.equal(indicator.disabled, false);
+    assert.equal(indicator.getAttribute("aria-busy"), "false");
+
+    // 点击静默探测（quiet: true）：取消旧请求保留展示，不闪「正在探测…」，按钮不 disabled，保持 11ms 与 .online
+    const prevReq = new AbortController();
+    cs.setSessionRequest({ controller: prevReq });
+    cs.cancelConnectionProbe({ preserveDisplay: true });
+    assert.equal(prevReq.signal.aborted, true);
+    cs.setConnectionRecoveryRequest({ scope, quiet: true });
+    cs.renderConnectionIndicator();
+    assert.equal(indicator.textContent, "11ms", "静默探测期间必须保持 11ms，严禁切为「正在探测…」");
+    assert.equal(indicator.classList.contains("online"), true, "静默探测期间必须保持 .online 态");
+    assert.equal(indicator.classList.contains("pending"), false);
+    assert.equal(indicator.disabled, false, "静默探测期间按钮不得 disabled 闪灰");
+    assert.equal(indicator.getAttribute("aria-busy"), "false");
+
+    // 后台探测返回新 RTT 24ms：无缝更新为 24ms
+    cs.setConnectionRtt({
+      milliseconds: 24,
+      deviceId: "dev-quiet",
+      nativeVersion: 1,
+      connectionVersion: cs.connectionCycleVersion,
+    });
+    cs.setConnectionRecoveryRequest(null);
+    cs.renderConnectionIndicator();
+    assert.equal(indicator.textContent, "24ms", "后台静默探测完成后应无缝更新为新延迟 24ms");
+    assert.equal(indicator.classList.contains("online"), true);
+
+    // 非静默探测（quiet: false）：置 disabled/aria-busy 但文案仍不闪「正在探测…」
+    cs.setConnectionRecoveryRequest({ scope, quiet: false });
+    cs.renderConnectionIndicator();
+    assert.equal(indicator.disabled, true);
+    assert.equal(indicator.getAttribute("aria-busy"), "true");
+    assert.equal(indicator.textContent, "24ms");
+    cs.setConnectionRecoveryRequest(null);
+
+    // 硬断连：显示短描述「连接中断」，静默探测期间同样保持「连接中断」不置灰
+    state.connected = false;
+    cs.setConnectionReconnecting(false);
+    cs.renderConnectionIndicator();
+    assert.equal(indicator.textContent, "连接中断", "单通道硬断连必须显示短描述「连接中断」");
+    assert.equal(indicator.classList.contains("online"), false);
+    assert.equal(indicator.classList.contains("pending"), false);
+
+    cs.setConnectionRecoveryRequest({ scope, quiet: true });
+    cs.renderConnectionIndicator();
+    assert.equal(indicator.textContent, "连接中断", "硬断连静默探测期间必须继续保持「连接中断」");
+    assert.equal(indicator.disabled, false);
+    assert.equal(indicator.getAttribute("aria-busy"), "false");
+  });
+
+  // 2) 双通道静默探测同样保持各自延迟不闪「正在探测…」，完成后更新
+  const dualRoutes = [
+    { name: "zrok", origin: "https://mobile.shares.zrok.io" },
+    { name: "ngrok", origin: "https://backup.ngrok-free.app" },
+  ];
+  await withConnectionStateHarness({ connected: true, deviceId: "dev-quiet-dual", createdAtMs: 1700000000000, routes: dualRoutes }, async h => {
+    const { cs, indicator } = h;
+    const scope = "dev-quiet-dual:1700000000000";
+    const meta = {
+      deviceId: "dev-quiet-dual",
+      nativeVersion: 1,
+      connectionVersion: cs.connectionCycleVersion,
+      latencyVersion: cs.connectionLatencyVersion,
+    };
+    cs.channelRtts.set(dualRoutes[0].origin, { ...dualRoutes[0], ...meta, status: "ready", milliseconds: 11 });
+    cs.channelRtts.set(dualRoutes[1].origin, { ...dualRoutes[1], ...meta, status: "ready", milliseconds: 19 });
+    cs.setConnectionRecoveryRequest({ scope, quiet: true });
+    cs.renderConnectionIndicator();
+    assert.equal(indicator.children[0].textContent, "zrok 11ms");
+    assert.equal(indicator.children[1].textContent, "ngrok 19ms");
+    assert.equal(indicator.classList.contains("online"), true);
+    assert.equal(indicator.disabled, false);
+
+    cs.channelRtts.set(dualRoutes[0].origin, { ...dualRoutes[0], ...meta, status: "ready", milliseconds: 24 });
+    cs.channelRtts.set(dualRoutes[1].origin, { ...dualRoutes[1], ...meta, status: "ready", milliseconds: 31 });
+    cs.setConnectionRecoveryRequest(null);
+    cs.renderConnectionIndicator();
+    assert.equal(indicator.children[0].textContent, "zrok 24ms");
+    assert.equal(indicator.children[1].textContent, "ngrok 31ms");
+  });
 });
 
 test("[ARCH-R45 单元测试] channels.js::readJsonOverWsOrFallback 覆盖 2xx 校验、401 backendAuthRequired 保护、次通道故障与异常回落", async () => {
@@ -2798,4 +3367,81 @@ test("[ARCH-R45 单元测试] channels.js::readJsonOverWsOrFallback 覆盖 2xx �
       assert.deepEqual(failedOrigins, row.expect.failedOrigins, row.name);
     }
   }
+});
+
+test("Runtime Lifecycle 集成：eventsBridge 软重连宽限与活跃时间戳联动 + connection-state 订阅快照直驱 ConnectionStateButton", async () => {
+  const { createWorkspaceEventsBridge } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/eventsBridge.ts");
+  const { formatConnectionIndicatorText } = await importWorkspaceModule("apps/elves-workspace/src/workspace/shell/openInModel.ts");
+  const { useSessionStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/sessionStore.ts");
+
+  await withConnectionLifecycleHarness(
+    {
+      deviceId: "dev-bridge",
+      createdAtMs: 1,
+      loadLifecycle: true,
+      api: async () => {
+        throw new TypeError("transient");
+      },
+    },
+    async ({ clock, indicator, coreState, connState, connection, lifecycle }) => {
+      // 模拟 React ConnectionStateButton（带 data-slot="connection-state"）：验证 renderConnectionIndicator 走订阅快照且不篡改 React DOM
+      indicator.setAttribute("data-slot", "connection-state");
+      indicator.textContent = "react-owned";
+      const snapshots = [];
+      const unsub = connState.subscribeConnectionIndicator(snap => snapshots.push(snap));
+
+      const bridgeStream = { readyState: 1, lastActivityAt: 0, hasContinuousCursor: true, noteNetworkChange() {} };
+      connState.setStream(bridgeStream);
+      useSessionStore.getState().syncFromCoreState({ connected: true, transportConnected: true });
+
+      const bridge = createWorkspaceEventsBridge({
+        sessionStore: useSessionStore,
+        now: () => clock.now,
+        onStreamActivity: atMs => {
+          bridgeStream.lastActivityAt = atMs;
+          bridgeStream.readyState = 1;
+        },
+        onConnectionFluctuation: reason => {
+          const graceMs = reason === "offline" ? connection.CONNECTION_OFFLINE_GRACE_MS : connection.CONNECTION_FLUCTUATION_GRACE_MS;
+          const entered = connection.beginConnectionGrace({ reason, graceMs });
+          if (entered && connState.isNetworkOnline()) lifecycle.scheduleFastRecoveryProbe({ reason });
+          return entered;
+        },
+        onDisconnected: reason => {
+          bridgeStream.readyState = 0;
+          const graceMs = reason === "offline" ? connection.CONNECTION_OFFLINE_GRACE_MS : connection.CONNECTION_FLUCTUATION_GRACE_MS;
+          const entered = coreState.getConnected() && connection.beginConnectionGrace({ reason, graceMs });
+          if (entered) {
+            if (connState.isNetworkOnline()) lifecycle.scheduleFastRecoveryProbe({ reason });
+            return true;
+          }
+          connection.setConnection(false);
+          return false;
+        },
+      });
+
+      // 1) 普通实时事件驱动 onStreamActivity 刷新 lastActivityAt，支撑 45s 降频判定
+      bridge.receive({ method: "thread/status/changed", params: { threadId: "t-1", status: { type: "active" } } });
+      assert.equal(bridgeStream.lastActivityAt, clock.now, "eventsBridge 收到业务事件帧必须刷新 bridgeStream.lastActivityAt");
+
+      // 2) remote/disconnected 经由迁移后的 beginConnectionGrace 接管进入软重连宽限态：不打硬离线，订阅快照直接驱动 ConnectionStateButton 文案
+      bridge.receive({ method: "remote/disconnected", params: { reason: "offline" } });
+      assert.equal(coreState.getConnected(), true, "软重连宽限期 coreState.connected 必须保持 true");
+      assert.equal(useSessionStore.getState().connected, true, "软重连宽限期 sessionStore.connected 不得瞬间打成 false");
+      assert.equal(connState.connectionReconnecting, true);
+      assert.equal(indicator.textContent, "react-owned", '带 data-slot="connection-state" 的 React 按钮不得被命令式 DOM 覆写');
+      const snap = snapshots.at(-1);
+      assert.equal(snap?.connected, true);
+      assert.equal(snap?.reconnecting, true);
+      assert.deepEqual(formatConnectionIndicatorText(snap), { text: "重连中…", tone: "pending" });
+
+      // 3) 恢复连接并测量 16ms 延迟：快照直驱单通道 16ms 绿态
+      connState.setConnectionRtt({ deviceId: "dev-bridge", nativeVersion: 1, connectionVersion: connState.connectionCycleVersion, milliseconds: 16 });
+      connection.setConnection(true, { transport: true });
+      const onlineSnap = connState.readConnectionIndicatorSnapshot();
+      assert.deepEqual(formatConnectionIndicatorText(onlineSnap), { text: "16ms", tone: "online" });
+      unsub();
+      bridge.dispose();
+    },
+  );
 });

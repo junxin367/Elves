@@ -1,0 +1,111 @@
+import { Button, ConfirmDialog, cn, showToast } from "@elves/ui";
+import { useCallback, useEffect, useState } from "react";
+import type { SettingsAppearanceRuntimeState, SettingsRuntimeBridge } from "../runtimeBridge";
+import { SettingsSection } from "../shared/SettingRow";
+import { BackgroundImageCard } from "./BackgroundImageCard";
+import { ColorOverrideList } from "./ColorOverrideList";
+import { ThemeModeCards } from "./ThemeModeCards";
+import { TypographyAdvancedCard } from "./TypographyAdvancedCard";
+
+export interface AppearanceSectionProps {
+  bridge: SettingsRuntimeBridge;
+  className?: string;
+}
+
+/**
+ * 设置子页：个人 → 外观（改动即生效，仅保存于当前客户端）。
+ * - 视觉风格：自动/浅色/深色三卡双色预览（含 Android 光照阈值）+ 主题预设 + 四色自定义 + 对比度滑块；
+ * - 背景图片：图片上传/移除/预览 + 透明度 + 铺法；
+ * - 高级折叠区：界面/代码字体字重字号与实时预览 + 文件阅读字号；
+ * - 页头「恢复默认外观」经 ConfirmDialog 二次确认后仅重置当前客户端外观与 IDB 背景图，保留全部共享设置。
+ */
+export function AppearanceSection({ bridge, className }: AppearanceSectionProps) {
+  const [appearanceState, setAppearanceState] = useState<SettingsAppearanceRuntimeState>(() => bridge.appearance.getState());
+  const [backgroundBusy, setBackgroundBusy] = useState<boolean>(false);
+  const [resetConfirmOpen, setResetConfirmOpen] = useState<boolean>(false);
+  const [resetting, setResetting] = useState<boolean>(false);
+
+  const refreshAppearanceState = useCallback(() => {
+    setAppearanceState({ ...bridge.appearance.getState() });
+  }, [bridge]);
+
+  useEffect(() => {
+    refreshAppearanceState();
+    let cancelled = false;
+    // 若宿主尚未把已保存背景图同步进内存快照，挂载时按需补读一次确保缩略图与控件启用态准确。
+    if (!bridge.appearance.getState().remoteBackground.dataUrl) {
+      void bridge.appearance
+        .readRemoteBackground()
+        .then(record => {
+          if (cancelled || !record?.dataUrl) return;
+          bridge.appearance.updateState({ remoteBackground: record });
+          refreshAppearanceState();
+        })
+        .catch(() => {
+          // 读取失败保持当前快照，不阻断其余外观项交互
+        });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [bridge, refreshAppearanceState]);
+
+  const handleConfirmReset = async () => {
+    if (backgroundBusy || resetting) return;
+    setResetting(true);
+    try {
+      // 用户要求：恢复默认外观仅清空当前客户端配色/字体/字号与背景图，不重置任何服务端共享设置。
+      await bridge.appearance.resetAppearanceToDefaults();
+      bridge.appearance.applyAppearance(true);
+      refreshAppearanceState();
+      bridge.hostActions.renderSidebar();
+      bridge.hostActions.updateComposer();
+      setResetConfirmOpen(false);
+    } catch (error) {
+      showToast(error instanceof Error && error.message ? error.message : "恢复默认外观失败。", { variant: "danger" });
+    } finally {
+      setResetting(false);
+    }
+  };
+
+  return (
+    <div data-testid="settings-section-appearance" className={cn("flex flex-col gap-6", className)}>
+      <header className="flex flex-wrap items-start justify-between gap-2">
+        <div className="flex min-w-0 flex-1 flex-col gap-1">
+          <h2 className="m-0 text-[1.4rem] font-semibold leading-[1.3] text-fg">外观</h2>
+          <p className="m-0 text-[length:var(--control-font-size-sm,12px)] leading-[1.45] text-muted">外观设置仅保存在当前客户端。</p>
+        </div>
+        <Button id="appearance-reset" variant="secondary" size="md" disabled={backgroundBusy || resetting} onClick={() => setResetConfirmOpen(true)}>
+          恢复默认外观
+        </Button>
+      </header>
+
+      <SettingsSection title="视觉风格">
+        <ThemeModeCards bridge={bridge} appearanceState={appearanceState} onAppearanceUpdated={refreshAppearanceState} />
+        <ColorOverrideList bridge={bridge} appearanceState={appearanceState} onAppearanceUpdated={refreshAppearanceState} />
+      </SettingsSection>
+
+      <BackgroundImageCard
+        bridge={bridge}
+        appearanceState={appearanceState}
+        externalBusy={resetting}
+        onBusyChange={setBackgroundBusy}
+        onAppearanceUpdated={refreshAppearanceState}
+      />
+
+      <TypographyAdvancedCard bridge={bridge} appearanceState={appearanceState} onAppearanceUpdated={refreshAppearanceState} />
+
+      <ConfirmDialog
+        open={resetConfirmOpen}
+        onOpenChange={setResetConfirmOpen}
+        title="恢复默认外观"
+        description="将恢复当前客户端的默认配色、字体和字号，并移除背景图片。是否继续？"
+        tone="danger"
+        confirmLabel="恢复默认外观"
+        cancelLabel="取消"
+        confirmLoading={resetting}
+        onConfirm={handleConfirmReset}
+      />
+    </div>
+  );
+}

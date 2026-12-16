@@ -78,15 +78,19 @@ pub const INSTALLER_ELEVATION_REQUIRED_EXIT_CODE: i32 = 740;
 /// 安装器关闭客户端时写入用户状态目录的短期随机鉴权令牌文件（有效 10 秒，用完即清理）。
 pub const INSTALLER_CLOSE_TOKEN_FILE: &str = "installer-close.token";
 pub const INSTALLER_CLOSE_TOKEN_TTL_MS: u64 = 10_000;
+#[cfg(windows)]
 const INSTALLER_CLOSE_TOKEN_CLOCK_SKEW_MS: u64 = 2_000;
+#[cfg(windows)]
 const INSTALLER_CLOSE_TOKEN_MAX_BYTES: u64 = 1024;
 
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x08000000;
 // 持久 Codex daemon 必须脱离 Harness 的 Job；proxy 仍留在 Job 内，随 Harness 一起回收。
+#[cfg(windows)]
 pub const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x01000000;
 // DETACHED_PROCESS makes Windows ignore CREATE_NO_WINDOW. A detached shell can
 // then create a visible console when it starts the actual CLI process.
+#[cfg(windows)]
 pub const HIDDEN_PROCESS_FLAGS: u32 = CREATE_NO_WINDOW;
 
 #[cfg(windows)]

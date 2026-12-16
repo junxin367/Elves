@@ -1,11 +1,36 @@
 id: js-lock-core-util
 valid:
-  - 'import { awaitWithAbort } from "../core/util.js";'
-  - 'const result = await awaitWithAbort(promise, signal);'
-  - 'const helper = { awaitWithAbort(promise) { return promise; } };'
-  - 'function awaitWithAbortTimeout(promise) { return promise; }'
-  - 'export { awaitWithAbortTimeout } from "./other.js";'
+  - 'import { awaitWithAbort } from "./canonical";'
+  - 'const result = awaitWithAbort(input);'
+  - 'const awaitWithAbort = 1;'
+  - 'const api = { awaitWithAbort() { return true; } };'
+  - 'function awaitWithAbortHelper(v) { return v; }'
 invalid:
-  - 'function awaitWithAbort(promise, signal) { return promise; }'
-  - 'const awaitWithAbort = (promise, signal) => promise;'
-  - 'export { awaitWithAbort } from "../core/util.js";'
+  - 'function awaitWithAbort(v) { return v; }'
+  - 'export { awaitWithAbort } from "./other.js";'
+  - 'export { alias as awaitWithAbort };'
+---
+id: ts-lock-core-util
+valid:
+  - 'import { awaitWithAbort } from "./canonical";'
+  - 'const result = awaitWithAbort(input);'
+  - 'declare function awaitWithAbort(v: unknown): unknown;'
+  - 'export type { awaitWithAbort } from "./types";'
+  - 'export { type awaitWithAbort } from "./types";'
+  - 'function awaitWithAbortHelper(v: unknown): unknown { return v; }'
+invalid:
+  - 'export function awaitWithAbort(v: unknown): unknown { return v; }'
+  - 'const awaitWithAbort = ((v: unknown) => v) as (x: unknown) => unknown;'
+  - 'export { awaitWithAbort } from "./other";'
+  - 'export { alias as awaitWithAbort };'
+---
+id: tsx-lock-core-util
+valid:
+  - 'import { awaitWithAbort } from "./canonical";'
+  - 'export function Demo() { return <div>{String(awaitWithAbort(1))}</div>; }'
+  - 'export type { awaitWithAbort } from "./types";'
+invalid:
+  - 'export function awaitWithAbort(v: unknown) { return v; }'
+  - 'export const awaitWithAbort = (v: unknown) => v;'
+  - 'export { awaitWithAbort } from "./other";'
+  - 'export { alias as awaitWithAbort };'

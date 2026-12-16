@@ -1,12 +1,36 @@
 id: js-lock-catalog-resource
 valid:
-  - 'import { filterModelUltraReasoningEfforts } from "./catalog-resource.js";'
-  - 'const models = filterModelUltraReasoningEfforts(list, { allowUltra: false, defaultEmptyArray: true });'
-  - 'const helper = { filterModelUltraReasoningEfforts(list) { return list; } };'
-  - 'function filterModelUltraReasoningEffortsLater(list) { return list; }'
-  - 'export { filterModelUltraReasoningEffortsLater } from "./other.js";'
+  - 'import { filterModelUltraReasoningEfforts } from "./canonical";'
+  - 'const result = filterModelUltraReasoningEfforts(input);'
+  - 'const filterModelUltraReasoningEfforts = 1;'
+  - 'const api = { filterModelUltraReasoningEfforts() { return true; } };'
+  - 'function filterModelUltraReasoningEffortsHelper(v) { return v; }'
 invalid:
-  - 'function filterModelUltraReasoningEfforts(models, options) { return models; }'
-  - 'export const filterModelUltraReasoningEfforts = models => models;'
-  - 'export { filterModelUltraReasoningEfforts } from "./catalog-resource.js";'
-  - 'export { filterUltra as filterModelUltraReasoningEfforts } from "./catalog-resource.js";'
+  - 'function filterModelUltraReasoningEfforts(v) { return v; }'
+  - 'export { filterModelUltraReasoningEfforts } from "./other.js";'
+  - 'export { alias as filterModelUltraReasoningEfforts };'
+---
+id: ts-lock-catalog-resource
+valid:
+  - 'import { filterModelUltraReasoningEfforts } from "./canonical";'
+  - 'const result = filterModelUltraReasoningEfforts(input);'
+  - 'declare function filterModelUltraReasoningEfforts(v: unknown): unknown;'
+  - 'export type { filterModelUltraReasoningEfforts } from "./types";'
+  - 'export { type filterModelUltraReasoningEfforts } from "./types";'
+  - 'function filterModelUltraReasoningEffortsHelper(v: unknown): unknown { return v; }'
+invalid:
+  - 'export function filterModelUltraReasoningEfforts(v: unknown): unknown { return v; }'
+  - 'const filterModelUltraReasoningEfforts = ((v: unknown) => v) as (x: unknown) => unknown;'
+  - 'export { filterModelUltraReasoningEfforts } from "./other";'
+  - 'export { alias as filterModelUltraReasoningEfforts };'
+---
+id: tsx-lock-catalog-resource
+valid:
+  - 'import { filterModelUltraReasoningEfforts } from "./canonical";'
+  - 'export function Demo() { return <div>{String(filterModelUltraReasoningEfforts(1))}</div>; }'
+  - 'export type { filterModelUltraReasoningEfforts } from "./types";'
+invalid:
+  - 'export function filterModelUltraReasoningEfforts(v: unknown) { return v; }'
+  - 'export const filterModelUltraReasoningEfforts = (v: unknown) => v;'
+  - 'export { filterModelUltraReasoningEfforts } from "./other";'
+  - 'export { alias as filterModelUltraReasoningEfforts };'

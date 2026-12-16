@@ -1,13 +1,36 @@
 id: js-lock-skill-catalog
 valid:
-  - 'import { catalogCacheMs, catalogFallbackMs, catalogWithinMaxAge } from "./skill-catalog.js";'
-  - 'const ok = catalogWithinMaxAge({ loadedAt }, catalogFallbackMs);'
-  - 'const helper = { catalogWithinMaxAge(value, maxAgeMs) { return Boolean(value && maxAgeMs); } };'
-  - 'function catalogWithinMaxAgeCheck(value) { return Boolean(value); }'
-  - 'export { catalogWithinMaxAgeCheck } from "./other.js";'
+  - 'import { catalogWithinMaxAge } from "./canonical";'
+  - 'const result = catalogWithinMaxAge(input);'
+  - 'const catalogWithinMaxAge = 1;'
+  - 'const api = { catalogWithinMaxAge() { return true; } };'
+  - 'function catalogWithinMaxAgeHelper(v) { return v; }'
 invalid:
-  - 'function catalogWithinMaxAge(value, maxAgeMs) { return Boolean(value && maxAgeMs); }'
-  - 'const catalogWithinMaxAge = (value, maxAgeMs) => Boolean(value && maxAgeMs);'
-  - 'export { catalogWithinMaxAge } from "./skill-catalog.js";'
-  - 'export { check as catalogWithinMaxAge };'
-  - 'export { check as catalogWithinMaxAge } from "./skill-catalog.js";'
+  - 'function catalogWithinMaxAge(v) { return v; }'
+  - 'export { catalogWithinMaxAge } from "./other.js";'
+  - 'export { alias as catalogWithinMaxAge };'
+---
+id: ts-lock-skill-catalog
+valid:
+  - 'import { catalogWithinMaxAge } from "./canonical";'
+  - 'const result = catalogWithinMaxAge(input);'
+  - 'declare function catalogWithinMaxAge(v: unknown): unknown;'
+  - 'export type { catalogWithinMaxAge } from "./types";'
+  - 'export { type catalogWithinMaxAge } from "./types";'
+  - 'function catalogWithinMaxAgeHelper(v: unknown): unknown { return v; }'
+invalid:
+  - 'export function catalogWithinMaxAge(v: unknown): unknown { return v; }'
+  - 'const catalogWithinMaxAge = ((v: unknown) => v) as (x: unknown) => unknown;'
+  - 'export { catalogWithinMaxAge } from "./other";'
+  - 'export { alias as catalogWithinMaxAge };'
+---
+id: tsx-lock-skill-catalog
+valid:
+  - 'import { catalogWithinMaxAge } from "./canonical";'
+  - 'export function Demo() { return <div>{String(catalogWithinMaxAge(1))}</div>; }'
+  - 'export type { catalogWithinMaxAge } from "./types";'
+invalid:
+  - 'export function catalogWithinMaxAge(v: unknown) { return v; }'
+  - 'export const catalogWithinMaxAge = (v: unknown) => v;'
+  - 'export { catalogWithinMaxAge } from "./other";'
+  - 'export { alias as catalogWithinMaxAge };'

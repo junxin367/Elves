@@ -16,11 +16,9 @@ html,body,#app{width:100%;height:100%;min-width:0;margin:0;overflow:hidden}
 
 /* 用户要求请求详情返回操作区分段切换器与同行 size="sm" 复制按钮保持 32px 等高对齐
  * （外框 32px = 上下边框 2px + 上下内边距 4px + 选项高度 26px）；置于最后加载的 management.css
- * 并覆盖 .ui-segmented--sm > .ui-segmented-item，避免被 virtual:harness-ui-components.css 压回 22px。 */
-.proxy-detail-pane-actions .ui-segmented,
-.proxy-detail-pane-actions .ui-segmented--sm{height:32px;padding:2px;border-radius:8px}
-.proxy-detail-pane-actions .ui-segmented>.ui-segmented-item,
-.proxy-detail-pane-actions .ui-segmented--sm>.ui-segmented-item{height:26px;padding:0 10px;font-size:12px;border-radius:6px}
+ * 并覆盖 @elves/ui Segmented 的 sm 22px 高度。 */
+.proxy-detail-pane-actions [role="tablist"]{height:32px;padding:2px;border-radius:8px}
+.proxy-detail-pane-actions [role="tablist"]>[role="tab"]{height:26px;padding:0 10px;font-size:12px;border-radius:6px}
 
 /* 纯多协议聚合网关渠道管理与日志徽标样式（遵循 DESIGN.md：36px 控件、1px 内描边焦点环、弱装饰分隔）。 */
 .gateway-overview-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
@@ -40,7 +38,7 @@ html,body,#app{width:100%;height:100%;min-width:0;margin:0;overflow:hidden}
 .gateway-channel-url{font-size:12px;color:hsl(var(--muted-foreground));white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .gateway-channel-actions{display:flex;align-items:center;gap:8px;flex-shrink:0;flex-wrap:wrap}
 .gateway-switch-inline{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:hsl(var(--muted-foreground));cursor:pointer;padding:0 4px}
-.gateway-switch-inline:has(.ui-switch:disabled){cursor:not-allowed}
+.gateway-switch-inline:has([role="switch"]:is(:disabled,[data-disabled],[aria-disabled="true"])){cursor:not-allowed}
 .gateway-proto-strip,.gateway-member-chips{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
 .gateway-proto-badge{display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 8px;border-radius:6px;font-size:11px;font-weight:500;border:1px solid hsl(var(--border))}
 .gateway-proto-badge.supported{border-color:hsl(var(--brand-accent) / .38);background:hsl(var(--brand-accent) / .09);color:hsl(var(--brand-accent))}
@@ -81,7 +79,7 @@ html,body,#app{width:100%;height:100%;min-width:0;margin:0;overflow:hidden}
 .gateway-transport-tag.ws_delta,.gateway-transport-tag.ws{border-color:hsl(var(--brand-accent) / .4);color:hsl(var(--brand-accent));background:hsl(var(--brand-accent) / .08)}
 .gateway-fallback-tag{display:inline-flex;align-items:center;height:18px;padding:0 6px;margin-left:6px;border-radius:5px;font-size:10.5px;font-weight:600;background:hsl(var(--accent));color:hsl(var(--foreground))}
 
-/* 上下文压缩独立页面布局（用户要求删除会话管理并单独增加上下文压缩页面，全面采用 Harness 公共组件）。 */
+/* 上下文压缩独立页面布局（用户要求删除会话管理并单独增加上下文压缩页面，全面采用 @elves/ui 公共组件）。 */
 .compaction-option-list{display:flex;flex-direction:column;gap:12px}
 .compaction-option-row{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:12px 14px;border:1px solid hsl(var(--border));border-radius:10px;background:hsl(var(--surface-raised))}
 .compaction-option-row.disabled{opacity:.62}

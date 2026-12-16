@@ -1,8 +1,8 @@
-# ARCH-R45：侧栏已读抑制窗口延迟后台刷新与抑制令牌执行协调器，唯一实现位于 assets/harness/features/sidebar/list-state.js。
+# 协议层侧栏手动未读抑制守卫（原 features/sidebar/list-state.js 原样迁移），唯一实现位于 apps/elves-workspace/src/protocol/sidebar/list-state.ts。
 id: js-lock-sidebar-list-state
 language: JavaScript
 severity: error
-message: 这些函数已合并为唯一实现（assets/harness/features/sidebar/list-state.js），不得在此重新定义或重导出，请直接从唯一实现文件导入。
+message: 这个函数已合并为唯一实现（apps/elves-workspace/src/protocol/sidebar/list-state.ts），不得在此重新定义或重导出，请直接从唯一实现文件导入。
 note: |
   唯一实现位置见 docs/agent-rules/duplicate-code.md「唯一实现归属表」。
   确实需要不同行为时，给唯一实现加参数，不要另写一份同名副本或重导出壳。
@@ -12,14 +12,78 @@ files:
 ignores:
   - "assets/harness/vendor/**"
   - "assets/harness/management/**"
-  - "assets/harness/features/sidebar/list-state.js"
+  - "apps/elves-workspace/src/protocol/sidebar/list-state.ts"
 rule:
   any:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(?:runWithSidebarReadSuppression)$
+        regex: ^(runWithSidebarReadSuppression)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(?:runWithSidebarReadSuppression)$
+        regex: ^(runWithSidebarReadSuppression)$
+---
+id: ts-lock-sidebar-list-state
+language: TypeScript
+severity: error
+message: 这个函数已合并为唯一实现（apps/elves-workspace/src/protocol/sidebar/list-state.ts），不得在 TypeScript 模块重新定义或重导出，请直接从唯一实现文件导入。
+note: |
+  唯一实现位置见 docs/agent-rules/duplicate-code.md「唯一实现归属表」。
+  确实需要不同行为时，给唯一实现加参数，不要另写一份同名副本或重导出壳。
+files:
+  - "apps/elves-workspace/src/**/*.ts"
+  - "packages/elves-ui/src/**/*.ts"
+ignores:
+  - "assets/harness/vendor/**"
+  - "assets/harness/management/**"
+  - "apps/elves-workspace/src/protocol/sidebar/list-state.ts"
+rule:
+  any:
+    - matches: ts-function-definition
+      has:
+        field: name
+        regex: ^(runWithSidebarReadSuppression)$
+    - kind: export_specifier
+      has:
+        kind: identifier
+        regex: ^(runWithSidebarReadSuppression)$
+      not:
+        any:
+          - regex: "^type\\s"
+          - inside:
+              stopBy: end
+              kind: export_statement
+              regex: "^export\\s+type\\b"
+---
+id: tsx-lock-sidebar-list-state
+language: Tsx
+severity: error
+message: 这个函数已合并为唯一实现（apps/elves-workspace/src/protocol/sidebar/list-state.ts），不得在 Tsx 模块重新定义或重导出，请直接从唯一实现文件导入。
+note: |
+  唯一实现位置见 docs/agent-rules/duplicate-code.md「唯一实现归属表」。
+  确实需要不同行为时，给唯一实现加参数，不要另写一份同名副本或重导出壳。
+files:
+  - "apps/elves-workspace/src/**/*.tsx"
+  - "packages/elves-ui/src/**/*.tsx"
+ignores:
+  - "assets/harness/vendor/**"
+  - "assets/harness/management/**"
+  - "apps/elves-workspace/src/protocol/sidebar/list-state.ts"
+rule:
+  any:
+    - matches: tsx-function-definition
+      has:
+        field: name
+        regex: ^(runWithSidebarReadSuppression)$
+    - kind: export_specifier
+      has:
+        kind: identifier
+        regex: ^(runWithSidebarReadSuppression)$
+      not:
+        any:
+          - regex: "^type\\s"
+          - inside:
+              stopBy: end
+              kind: export_statement
+              regex: "^export\\s+type\\b"

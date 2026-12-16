@@ -1,3 +1,23 @@
+#[cfg(any(windows, target_os = "macos"))]
+const DESKTOP_TAURI_COMMANDS: &[&str] = &[
+    "client_startup_state",
+    "client_retry_startup",
+    "client_recover_authentication",
+    "client_titlebar_theme",
+    "client_unread_badge",
+    "client_cache_status",
+    "client_cache_refresh",
+    "client_cache_activity",
+    "client_open_session_window",
+    "client_choose_inputs",
+    "client_paste_inputs",
+    "client_project_navigation",
+    "client_update_state",
+    "client_update_action",
+    "client_update_check",
+    "client_close_about",
+];
+
 fn main() {
     emit_desktop_build_number();
     #[cfg(windows)]
@@ -16,25 +36,17 @@ fn main() {
         }
         let attributes = tauri_build::Attributes::new()
             .windows_attributes(windows)
-            .app_manifest(tauri_build::AppManifest::new().commands(&[
-                "client_startup_state",
-                "client_retry_startup",
-                "client_recover_authentication",
-                "client_titlebar_theme",
-                "client_unread_badge",
-                "client_cache_status",
-                "client_cache_refresh",
-                "client_cache_activity",
-                "client_open_session_window",
-                "client_choose_inputs",
-                "client_paste_inputs",
-                "client_project_navigation",
-                "client_update_state",
-                "client_update_action",
-                "client_update_check",
-                "client_close_about",
-            ]));
+            .app_manifest(tauri_build::AppManifest::new().commands(DESKTOP_TAURI_COMMANDS));
         tauri_build::try_build(attributes).expect("failed to build Elves");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        println!("cargo:rerun-if-changed=tauri.macos.conf.json");
+        println!("cargo:rerun-if-changed=Info.plist");
+        println!("cargo:rerun-if-changed=Entitlements.plist");
+        let attributes = tauri_build::Attributes::new()
+            .app_manifest(tauri_build::AppManifest::new().commands(DESKTOP_TAURI_COMMANDS));
+        tauri_build::try_build(attributes).expect("failed to build Elves for macOS");
     }
 }
 

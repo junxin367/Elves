@@ -130,6 +130,20 @@ if ($LASTEXITCODE -ne 0) {
     throw "JDK smoke test 失败，退出码：$LASTEXITCODE"
 }
 
+# 在采样 Android 构建输入与执行 Gradle 打包前先确保工作区前端产物为最新（命中内容缓存时直接复用）。
+$npm = Get-Command "npm.cmd" -CommandType Application -ErrorAction Stop | Select-Object -First 1
+Push-Location $repositoryRoot
+try {
+    $workspaceClock = [Diagnostics.Stopwatch]::StartNew()
+    & $npm.Path run workspace:build
+    if ($LASTEXITCODE -ne 0) {
+        throw "Workspace frontend build failed，退出码：$LASTEXITCODE"
+    }
+    Write-Output "[TIME] Workspace build: $([math]::Round($workspaceClock.Elapsed.TotalSeconds, 2)) s"
+} finally {
+    Pop-Location
+}
+
 $inputState = Get-AndroidBuildInputs -RepositoryRoot $repositoryRoot
 
 $tasks = [System.Collections.Generic.List[string]]::new()

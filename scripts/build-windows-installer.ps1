@@ -178,8 +178,9 @@ $PayloadPacker = Join-Path $RepoRoot "scripts\pack-installer-payload.mjs"
 # 用户要求已修复功能不能因构建基线回退；编译前核对服务协议及压缩恢复，复制前后再核对完整资源。
 Invoke-Checked -FilePath $NodePath -Arguments @($BuildInputVerifier, $RepoRoot, "--source-only") -WorkingDirectory $RepoRoot
 Invoke-Checked -FilePath $NodePath -Arguments @($ToolRuntimeVerifier, $RepoRoot, "--source-only") -WorkingDirectory $RepoRoot
-# Harness 资源校验与独立管理器前端准备（内容缓存命中时跳过完整 Vite 构建）统一在 Cargo 之前完成。
+# 工作区前端构建、Harness 资源校验与独立管理器前端准备（内容缓存命中时跳过完整 Vite 构建）统一在 Cargo 之前完成。
 $frontendClock = [Diagnostics.Stopwatch]::StartNew()
+Invoke-Checked -FilePath $NpmPath -Arguments @("run", "workspace:build") -WorkingDirectory $RepoRoot
 Invoke-Checked -FilePath $NpmPath -Arguments @("--prefix", "apps/elves-management", "run", "check:harness") -WorkingDirectory $RepoRoot
 Invoke-Checked -FilePath $NpmPath -Arguments @("--prefix", "apps/elves-management", "run", "build:manager") -WorkingDirectory $RepoRoot
 Write-Output "[TIME] Frontend & harness check: $([math]::Round($frontendClock.Elapsed.TotalSeconds, 2)) s"

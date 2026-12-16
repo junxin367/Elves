@@ -11,33 +11,36 @@
 
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { posix, relative, resolve } from "node:path";
+import { getStaticStringValue, parseJsAst, unwrapParens, walkAst } from "./harness-ast.mjs";
 import { loadTypeScript } from "./harness-undeclared-names.mjs";
 
-const DEFAULT_TS_PACKAGE_JSON = resolve(import.meta.dirname, "..", "apps/elves-management/package.json");
+const DEFAULT_TS_PACKAGE_JSON = resolve(import.meta.dirname, "..", "package.json");
+const FALLBACK_TS_PACKAGE_JSON = resolve(import.meta.dirname, "..", "apps/elves-management/package.json");
 const tsModuleCache = new Map();
 
-// 复用 scripts/check-harness-assets.mjs 的 TypeScript 解析路径与兜底策略：
+// 复用 scripts/check-harness-assets.mjs 的 TypeScript + oxc-parser 解析路径与兜底策略：
 // 1. 优先读取显式传入的 tsPackageJson 或环境变量 HARNESS_TS_PACKAGE_JSON（显式指定时不做静默回退，便于缺失依赖门禁稳定报错）；
-// 2. 默认解析仓库内 apps/elves-management/package.json，失败时兜底尝试当前脚本依赖树；
-// 3. 环境中缺少 typescript 时明确抛错，严禁静默放行直接 CSS 读取检查。
+// 2. 默认解析仓库根 package.json，失败时依次兜底管理端与当前脚本依赖树；
+// 3. 环境中缺少必需解析依赖时明确抛错，严禁静默放行直接 CSS 读取检查。
 function requireTypeScript(explicitPackageJson = "") {
   const configured = explicitPackageJson || process.env.HARNESS_TS_PACKAGE_JSON || "";
   const cacheKey = configured || DEFAULT_TS_PACKAGE_JSON;
   if (tsModuleCache.has(cacheKey)) return tsModuleCache.get(cacheKey);
 
-  let ts = loadTypeScript(cacheKey);
-  if (!ts && !configured) {
-    ts = loadTypeScript(import.meta.url);
+  let runtime = loadTypeScript(cacheKey);
+  if (!runtime && !configured) {
+    runtime = loadTypeScript(FALLBACK_TS_PACKAGE_JSON) || loadTypeScript(import.meta.url);
   }
-  if (!ts) {
-    throw new Error(`未找到 TypeScript（解析路径：${cacheKey}），无法执行前端测试卫生 CSS 直接读取 AST 检查（请先在 apps/elves-management 执行 npm ci）。`);
+  if (!runtime) {
+    throw new Error(`未找到 TypeScript（解析路径：${cacheKey}），无法执行前端测试卫生 CSS 直接读取 AST 检查（请在仓库根目录执行 npm ci）。`);
   }
-  tsModuleCache.set(cacheKey, ts);
-  return ts;
+  tsModuleCache.set(cacheKey, runtime);
+  return runtime;
 }
 
 // 基础设施与门禁脚本白名单（相对于仓库根目录的 POSIX 路径）
 export const HYGIENE_INFRA_WHITELIST = new Set([
+  "scripts/harness-ast.mjs",
   "scripts/harness-browser-launcher.mjs",
   "scripts/harness-css-helper.mjs",
   "scripts/harness-esm-loader.mjs",
@@ -50,15 +53,7 @@ export const HYGIENE_INFRA_WHITELIST = new Set([
   "scripts/harness-undeclared-names.mjs",
 ]);
 
-// 既有 harness-source.mjs 导入与 vm.runInContext / vm.createContext 调用上限基线：
-// 全仓 32 个独立测试与 20 个 harness-ui-state/*.case.mjs 均已 100% 迁至原生 ESM，
-// 且 harness-source.mjs 与共享 VM 夹具已永久删除；
-// 永久锁死为空对象，严禁任何测试脚本回潮引入 harness-source.mjs 或 vm.runInContext / vm.createContext。
 export const LEGACY_VM_AND_HARNESS_SOURCE_CEILINGS = Object.freeze({});
-
-// 既有直接读取 style.css / styles/*.css 源码做文本/正则断言的上限基线：
-// 全仓 26 个文件（96 处直接读取）已在 ARCH-006 P0-A + ARCH-007 彻底清零；
-// 永久锁死为空对象，严禁任何测试脚本重新直接读取 assets/harness/style.css 或 styles/*.css 做文本/正则断言。
 export const LEGACY_DIRECT_STYLE_CSS_READ_CEILINGS = Object.freeze({});
 
 const CONTROL_PAREN_KEYWORDS = new Set(["if", "while", "for", "with"]);
@@ -80,11 +75,8 @@ const REGEX_PREV_KEYWORDS = new Set([
   "export",
   "default",
 ]);
-// 双字符 ++ / -- 刻意不纳入此集合，避免 count++ / 2 被误判为正则字面量起点；
-// "control)" 代表 if/while/for/with 条件括号闭合，其后紧跟 `/` 属于新语句正则字面量。
 const REGEX_PREV_PUNCT = new Set(["(", "[", "{", ",", ";", ":", "=", "!", "&", "|", "?", "+", "-", "*", "%", "^", "~", "<", ">", "\n", "...", "control)"]);
 
-// 前瞻检查从 slashIdx 开始在本行是否存在合法正则字面量闭合 `/`（排除跨行除法撞上行尾 // 或 /* 注释）
 function hasValidRegexEndOnLine(src, slashIdx) {
   const n = src.length;
   let j = slashIdx + 1;
@@ -108,8 +100,6 @@ function hasValidRegexEndOnLine(src, slashIdx) {
   return false;
 }
 
-// 精确剥离 JS 单行/块级注释，保留字符串、模板字符串（含 ${...} 嵌套）与正则字面量，
-// 防止注释文字误报，也防止正则字面量内的 /* 或引号破坏状态机。
 export function stripJsComments(source) {
   const src = String(source || "");
   const n = src.length;
@@ -271,7 +261,6 @@ export function stripJsComments(source) {
       let j = i + 1;
       while (j < n && /[A-Za-z0-9_$]/.test(src[j])) j++;
       const word = src.slice(i, j);
-      // 成员访问 `.`（含 `?.`）之后的属性名（如 obj.return / 2）归为普通成员，不命中关键字正则前驱
       lastToken = lastToken === "." ? "member" : word;
       seenNewline = false;
       i = j;
@@ -315,19 +304,15 @@ export function stripJsComments(source) {
   return parts.join("");
 }
 
-// 匹配静态/动态导入 harness-source.mjs（避免误报 UI 补全样本中的普通文件名字符串）
 const HARNESS_SOURCE_IMPORT_RE = /(?:\b(?:from|import)\s*|\b(?:import|require)\s*\(\s*)["'`][^"'`]*harness-source\.mjs["'`]/g;
-// 匹配 vm.runInContext / vm.createContext（含别名如 rawVm.runInContext 与解构调用）
 const VM_CONTEXT_CALL_RE = /\b(?:[A-Za-z_$][\w$]*\.)?(?:runInContext|createContext)\s*\(/g;
 const VM_DEBT_HINT_RE = /harness-source\.mjs|runInContext|createContext/;
-// 直接读取或构造 assets/harness/style.css 与 styles/*.css 磁盘路径的目标路径正则（含多参数 join/resolve 拼接结果）
 const DIRECT_STYLE_CSS_TARGET_RE = /(?:^|\/)(?:style\.css|styles\/(?:[^"'`\s/]+\/)*[^"'`\s/]+\.css)$/;
 
 const FILE_READ_CALL_NAMES = new Set(["readFile", "readFileSync"]);
 const PATH_JOIN_CALL_NAMES = new Set(["join", "resolve"]);
 const SAFE_ASSERT_GUARD_SELF_PATH = "scripts/harness-test-safety.mjs";
 const SAFE_ASSERT_GUARD_TARGETS = new Set(["scripts/harness-test-safety.mjs", "scripts/harness-esm-loader.mjs"]);
-// TEST-001 浏览器启动收口守卫：仅允许统一启动原语自身与门禁/基建自测文件包含原始浏览器路径或启动参数字面量。
 export const BROWSER_LAUNCHER_GUARD_EXEMPT_PATHS = new Set([
   "scripts/harness-browser-launcher.mjs",
   "scripts/harness-test-hygiene.mjs",
@@ -336,8 +321,6 @@ export const BROWSER_LAUNCHER_GUARD_EXEMPT_PATHS = new Set([
 const DIRECT_BROWSER_LAUNCH_RE =
   /(?:(?:^|[\\/])(?:chrome|msedge|chrome-headless-shell|headless_shell)\.exe(?=$|[\s"'`])|Google\\Chrome\\Application|Microsoft\\Edge\\Application|\/usr\/bin\/(?:chromium|chromium-browser|google-chrome)\b|--user-data-dir(?:=|$)|--headless=(?:new|old)\b|--remote-debugging-port(?:=|$))/i;
 const NODE_ASSERT_SPECIFIERS = new Set(["node:assert", "node:assert/strict", "assert", "assert/strict"]);
-// 路径模块接收者白名单规则：仅放行 path / posix / win32 / *Path（大小写不敏感，如 nodePath / filePath），
-// 明确排除 Promise / deferred / deferredLists[1] / arr / filePaths 等非路径对象，消除 .resolve/.join 误报。
 const PATH_RECEIVER_RE = /(?:^posix$|^win32$|path$)/i;
 
 function isNodeAssertSpecifier(rawSpec) {
@@ -346,8 +329,6 @@ function isNodeAssertSpecifier(rawSpec) {
   return NODE_ASSERT_SPECIFIERS.has(clean);
 }
 
-// 结合当前文件仓库相对路径严格校验安全守卫静态导入目标，先剥离 ?query / #hash 再经 posix.normalize 精确匹配，
-// 放行合法带查询串路径，拒绝 ./fake/harness-test-safety.mjs 等伪路径或层级错误路径。
 function resolveSafeAssertGuardTarget(currentRelPath, rawSpec) {
   if (typeof rawSpec !== "string") return null;
   const cleanSpec = rawSpec.trim().split(/[?#]/)[0];
@@ -358,278 +339,256 @@ function resolveSafeAssertGuardTarget(currentRelPath, rawSpec) {
   return SAFE_ASSERT_GUARD_TARGETS.has(resolvedTarget) ? resolvedTarget : null;
 }
 
-function getConstantStringValue(ts, expr) {
-  const node = unwrapParens(ts, expr);
+function getConstantStringValue(expr) {
+  const node = unwrapParens(expr);
   if (!node) return null;
-  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
-    return node.text;
-  }
-  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
-    const left = getConstantStringValue(ts, node.left);
-    const right = getConstantStringValue(ts, node.right);
+  const direct = getStaticStringValue(node);
+  if (direct !== null) return direct;
+  if (node.type === "BinaryExpression" && node.operator === "+") {
+    const left = getConstantStringValue(node.left);
+    const right = getConstantStringValue(node.right);
     if (left !== null && right !== null) return left + right;
   }
   return null;
 }
 
-function isCreateRequireInvocation(ts, expr, createRequireAliases) {
-  const node = unwrapParens(ts, expr);
-  if (!node || !ts.isCallExpression(node)) return false;
-  const callee = unwrapParens(ts, node.expression);
+function getMemberAccess(expr) {
+  let node = unwrapParens(expr);
+  if (node?.type === "ChainExpression") node = unwrapParens(node.expression);
+  if (!node || node.type !== "MemberExpression") return null;
+  if (!node.computed && node.property?.type === "Identifier") {
+    return { receiver: unwrapParens(node.object), name: node.property.name };
+  }
+  if (node.computed) {
+    const propStr = getStaticStringValue(node.property);
+    if (propStr !== null) {
+      return { receiver: unwrapParens(node.object), name: propStr };
+    }
+  }
+  return null;
+}
+
+function isCreateRequireInvocation(expr, createRequireAliases) {
+  let node = unwrapParens(expr);
+  if (node?.type === "ChainExpression") node = unwrapParens(node.expression);
+  if (!node || node.type !== "CallExpression") return false;
+  const callee = unwrapParens(node.callee);
   if (!callee) return false;
-  if (ts.isIdentifier(callee)) return createRequireAliases.has(callee.text);
-  const member = getMemberAccess(ts, callee);
+  if (callee.type === "Identifier") return createRequireAliases.has(callee.name);
+  const member = getMemberAccess(callee);
   return Boolean(member && member.name === "createRequire");
 }
 
-function collectAssertLoaderAliases(ts, sourceFile) {
+function collectAssertLoaderAliases(program) {
   const createRequireAliases = new Set(["createRequire"]);
   const requireAliases = new Set(["require"]);
   const builtinModuleAliases = new Set(["getBuiltinModule"]);
 
   function recordDirectAlias(targetName, rhsExpr) {
-    const rhs = unwrapParens(ts, rhsExpr);
+    const rhs = unwrapParens(rhsExpr);
     if (!rhs) return;
-    if (ts.isIdentifier(rhs)) {
-      if (createRequireAliases.has(rhs.text)) createRequireAliases.add(targetName);
-      if (requireAliases.has(rhs.text)) requireAliases.add(targetName);
-      if (builtinModuleAliases.has(rhs.text)) builtinModuleAliases.add(targetName);
+    if (rhs.type === "Identifier") {
+      if (createRequireAliases.has(rhs.name)) createRequireAliases.add(targetName);
+      if (requireAliases.has(rhs.name)) requireAliases.add(targetName);
+      if (builtinModuleAliases.has(rhs.name)) builtinModuleAliases.add(targetName);
       return;
     }
-    const member = getMemberAccess(ts, rhs);
+    const member = getMemberAccess(rhs);
     if (!member) return;
     if (member.name === "createRequire") createRequireAliases.add(targetName);
     else if (member.name === "require") requireAliases.add(targetName);
     else if (member.name === "getBuiltinModule") builtinModuleAliases.add(targetName);
   }
 
-  // 第一轮：收集 import / 解构 / 属性别名绑定的 createRequire、require 与 getBuiltinModule
-  function pass1(node) {
-    if (ts.isImportDeclaration(node) && node.importClause?.namedBindings && ts.isNamedImports(node.importClause.namedBindings)) {
-      for (const spec of node.importClause.namedBindings.elements) {
-        const importedName = spec.propertyName ? spec.propertyName.text : spec.name.text;
-        if (importedName === "createRequire") createRequireAliases.add(spec.name.text);
-      }
-    } else if (ts.isVariableDeclaration(node) && node.initializer) {
-      if (ts.isIdentifier(node.name)) {
-        recordDirectAlias(node.name.text, node.initializer);
-      } else if (ts.isObjectBindingPattern(node.name)) {
-        for (const el of node.name.elements) {
-          if (!ts.isIdentifier(el.name)) continue;
-          const propName = el.propertyName
-            ? ts.isIdentifier(el.propertyName) || ts.isStringLiteral(el.propertyName)
-              ? el.propertyName.text
-              : ""
-            : el.name.text;
-          if (propName === "createRequire") createRequireAliases.add(el.name.text);
-          else if (propName === "require") requireAliases.add(el.name.text);
-          else if (propName === "getBuiltinModule") builtinModuleAliases.add(el.name.text);
+  walkAst(program, node => {
+    if (node.type === "ImportDeclaration") {
+      for (const spec of node.specifiers || []) {
+        if (spec.type === "ImportSpecifier") {
+          const importedName = spec.imported?.name || spec.imported?.value;
+          if (importedName === "createRequire" && spec.local?.name) createRequireAliases.add(spec.local.name);
         }
       }
-    } else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(node.left)) {
-      recordDirectAlias(node.left.text, node.right);
-    }
-    ts.forEachChild(node, pass1);
-  }
-
-  // 第二轮：收集通过 createRequire(...) 构造并赋值给变量的 require 函数别名（含二次赋值传递）
-  function pass2(node) {
-    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
-      const rhs = unwrapParens(ts, node.initializer);
-      if (isCreateRequireInvocation(ts, rhs, createRequireAliases) || (rhs && ts.isIdentifier(rhs) && requireAliases.has(rhs.text))) {
-        requireAliases.add(node.name.text);
+    } else if (node.type === "VariableDeclarator" && node.init) {
+      if (node.id?.type === "Identifier") {
+        recordDirectAlias(node.id.name, node.init);
+      } else if (node.id?.type === "ObjectPattern") {
+        for (const prop of node.id.properties || []) {
+          if (prop.type !== "Property" || prop.value?.type !== "Identifier") continue;
+          const propName =
+            !prop.computed && prop.key?.type === "Identifier"
+              ? prop.key.name
+              : !prop.computed && prop.key?.type === "Literal" && typeof prop.key.value === "string"
+                ? prop.key.value
+                : getStaticStringValue(prop.key) || "";
+          if (propName === "createRequire") createRequireAliases.add(prop.value.name);
+          else if (propName === "require") requireAliases.add(prop.value.name);
+          else if (propName === "getBuiltinModule") builtinModuleAliases.add(prop.value.name);
+        }
       }
-    } else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(node.left)) {
-      const rhs = unwrapParens(ts, node.right);
-      if (isCreateRequireInvocation(ts, rhs, createRequireAliases) || (rhs && ts.isIdentifier(rhs) && requireAliases.has(rhs.text))) {
-        requireAliases.add(node.left.text);
+    } else if (node.type === "AssignmentExpression" && node.operator === "=" && node.left?.type === "Identifier") {
+      recordDirectAlias(node.left.name, node.right);
+    }
+  });
+
+  walkAst(program, node => {
+    if (node.type === "VariableDeclarator" && node.id?.type === "Identifier" && node.init) {
+      const rhs = unwrapParens(node.init);
+      if (isCreateRequireInvocation(rhs, createRequireAliases) || (rhs?.type === "Identifier" && requireAliases.has(rhs.name))) {
+        requireAliases.add(node.id.name);
+      }
+    } else if (node.type === "AssignmentExpression" && node.operator === "=" && node.left?.type === "Identifier") {
+      const rhs = unwrapParens(node.right);
+      if (isCreateRequireInvocation(rhs, createRequireAliases) || (rhs?.type === "Identifier" && requireAliases.has(rhs.name))) {
+        requireAliases.add(node.left.name);
       }
     }
-    ts.forEachChild(node, pass2);
-  }
+  });
 
-  pass1(sourceFile);
-  pass2(sourceFile);
   return { createRequireAliases, requireAliases, builtinModuleAliases };
 }
 
-function isNodeAssertLoadCall(ts, callExpr, aliases) {
+function isNodeAssertLoadCall(callExpr, aliases) {
   if (!callExpr.arguments || callExpr.arguments.length < 1) return false;
-  const firstArg = getConstantStringValue(ts, callExpr.arguments[0]);
+  const firstArg = getConstantStringValue(callExpr.arguments[0]);
   if (!isNodeAssertSpecifier(firstArg)) return false;
 
-  const callee = unwrapParens(ts, callExpr.expression);
+  const callee = unwrapParens(callExpr.callee);
   if (!callee) return false;
 
-  // 3) 动态 import("node:assert...")
-  if (callee.kind === ts.SyntaxKind.ImportKeyword) return true;
+  if (isCreateRequireInvocation(callee, aliases.createRequireAliases)) return true;
 
-  // 4a) 立即调用 createRequire(...)("node:assert...")
-  if (isCreateRequireInvocation(ts, callee, aliases.createRequireAliases)) return true;
-
-  // 4b) require("node:assert...") 或 createRequire 赋值变量；5b) 解构/别名 getBuiltinModule("node:assert...")
-  if (ts.isIdentifier(callee)) {
-    return aliases.requireAliases.has(callee.text) || aliases.builtinModuleAliases.has(callee.text);
+  if (callee.type === "Identifier") {
+    return aliases.requireAliases.has(callee.name) || aliases.builtinModuleAliases.has(callee.name);
   }
 
-  // 4c) globalThis.require / module.require；5a) process.getBuiltinModule("node:assert...")
-  const member = getMemberAccess(ts, callee);
+  const member = getMemberAccess(callee);
   return Boolean(member && (member.name === "require" || member.name === "getBuiltinModule"));
 }
 
-function unwrapParens(ts, expr) {
-  let current = expr;
-  while (current && ts.isParenthesizedExpression(current)) {
-    current = current.expression;
-  }
-  return current;
-}
-
-function getMemberAccess(ts, expr) {
-  const node = unwrapParens(ts, expr);
-  if (!node) return null;
-  if (ts.isPropertyAccessExpression(node)) {
-    return { receiver: unwrapParens(ts, node.expression), name: node.name.text };
-  }
-  if (ts.isElementAccessExpression(node) && node.argumentExpression) {
-    const arg = unwrapParens(ts, node.argumentExpression);
-    if (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) {
-      return { receiver: unwrapParens(ts, node.expression), name: arg.text };
-    }
-  }
-  return null;
-}
-
-function isPathLikeReceiver(ts, expr) {
-  const node = unwrapParens(ts, expr);
+function isPathLikeReceiver(expr) {
+  const node = unwrapParens(expr);
   if (!node) return false;
-  if (ts.isIdentifier(node)) {
-    return PATH_RECEIVER_RE.test(node.text);
+  if (node.type === "Identifier") {
+    return PATH_RECEIVER_RE.test(node.name);
   }
-  const member = getMemberAccess(ts, node);
+  const member = getMemberAccess(node);
   if (!member) return false;
   if (member.name === "posix" || member.name === "win32") {
-    return isPathLikeReceiver(ts, member.receiver);
+    return isPathLikeReceiver(member.receiver);
   }
   return /path$/i.test(member.name);
 }
 
-// 仅识别两类直接 CSS 源码读取/路径构造调用：
-// 1. 文件读取调用：裸调用 readFile / readFileSync，或属性调用 *.readFile / *.readFileSync；
-// 2. 路径拼接调用：裸调用 join / resolve，或路径相关接收者（path / posix / win32 / path.posix / *Path）的 .join / .resolve。
-function classifyStyleCssCall(ts, callExpr) {
-  const callee = unwrapParens(ts, callExpr.expression);
+function classifyStyleCssCall(callExpr) {
+  const callee = unwrapParens(callExpr.callee);
   if (!callee) return null;
 
-  if (ts.isIdentifier(callee)) {
-    if (FILE_READ_CALL_NAMES.has(callee.text)) return { kind: "readFile", bare: true };
-    if (PATH_JOIN_CALL_NAMES.has(callee.text)) return { kind: "pathJoin", bare: true };
+  if (callee.type === "Identifier") {
+    if (FILE_READ_CALL_NAMES.has(callee.name)) return { kind: "readFile", bare: true };
+    if (PATH_JOIN_CALL_NAMES.has(callee.name)) return { kind: "pathJoin", bare: true };
     return null;
   }
 
-  const member = getMemberAccess(ts, callee);
+  const member = getMemberAccess(callee);
   if (!member) return null;
   if (FILE_READ_CALL_NAMES.has(member.name)) return { kind: "readFile", bare: false };
-  if (PATH_JOIN_CALL_NAMES.has(member.name) && isPathLikeReceiver(ts, member.receiver)) {
+  if (PATH_JOIN_CALL_NAMES.has(member.name) && isPathLikeReceiver(member.receiver)) {
     return { kind: "pathJoin", bare: false };
   }
   return null;
 }
 
-function isFileUrlToPathCall(ts, callExpr) {
-  const callee = unwrapParens(ts, callExpr.expression);
+function isFileUrlToPathCall(callExpr) {
+  const callee = unwrapParens(callExpr.callee);
   if (!callee) return false;
-  if (ts.isIdentifier(callee)) return callee.text === "fileURLToPath";
-  const member = getMemberAccess(ts, callee);
+  if (callee.type === "Identifier") return callee.name === "fileURLToPath";
+  const member = getMemberAccess(callee);
   return Boolean(member && member.name === "fileURLToPath");
 }
 
-function isUrlNewExpression(ts, expr) {
-  const node = unwrapParens(ts, expr);
-  if (!node || !ts.isNewExpression(node)) return false;
-  const ctor = unwrapParens(ts, node.expression);
+function isUrlNewExpression(expr) {
+  const node = unwrapParens(expr);
+  if (!node || node.type !== "NewExpression") return false;
+  const ctor = unwrapParens(node.callee);
   if (!ctor) return false;
-  if (ts.isIdentifier(ctor)) return ctor.text === "URL";
-  const member = getMemberAccess(ts, ctor);
+  if (ctor.type === "Identifier") return ctor.name === "URL";
+  const member = getMemberAccess(ctor);
   return Boolean(member && member.name === "URL");
 }
 
-function isImportMetaUrlExpr(ts, expr) {
-  const member = getMemberAccess(ts, expr);
+function isImportMetaUrlExpr(expr) {
+  const member = getMemberAccess(expr);
   if (!member || member.name !== "url") return false;
-  const recv = unwrapParens(ts, member.receiver);
-  return Boolean(recv && ts.isMetaProperty(recv) && recv.keywordToken === ts.SyntaxKind.ImportKeyword && recv.name.text === "meta");
+  const recv = unwrapParens(member.receiver);
+  return Boolean(recv && recv.type === "MetaProperty" && recv.meta?.name === "import" && recv.property?.name === "meta");
 }
 
-// 判断节点是否属于明显非路径字面量（对象/数组/函数/类/布尔/数字/正则等），
-// 用于排除裸 resolve({...}) / resolve([...]) 等非 node:path 调用，并防止穿透对象字面量字段。
-function isNonPathLiteralExpr(ts, expr) {
-  const node = unwrapParens(ts, expr);
+function isNonPathLiteralExpr(expr) {
+  const node = unwrapParens(expr);
   if (!node) return true;
-  return (
-    ts.isObjectLiteralExpression(node) ||
-    ts.isArrayLiteralExpression(node) ||
-    ts.isFunctionExpression(node) ||
-    ts.isArrowFunction(node) ||
-    ts.isClassExpression(node) ||
-    ts.isNumericLiteral(node) ||
-    ts.isBigIntLiteral(node) ||
-    ts.isRegularExpressionLiteral(node) ||
-    node.kind === ts.SyntaxKind.TrueKeyword ||
-    node.kind === ts.SyntaxKind.FalseKeyword ||
-    node.kind === ts.SyntaxKind.NullKeyword
-  );
+  if (
+    node.type === "ObjectExpression" ||
+    node.type === "ArrayExpression" ||
+    node.type === "FunctionExpression" ||
+    node.type === "ArrowFunctionExpression" ||
+    node.type === "ClassExpression"
+  ) {
+    return true;
+  }
+  if (node.type === "Literal") {
+    return typeof node.value !== "string";
+  }
+  return false;
 }
 
-function hasDisallowedBarePathArg(ts, args) {
-  for (const arg of args) {
-    const unwrapped = unwrapParens(ts, arg);
-    if (unwrapped && (ts.isObjectLiteralExpression(unwrapped) || ts.isArrayLiteralExpression(unwrapped))) {
+function hasDisallowedBarePathArg(args) {
+  for (const arg of args || []) {
+    const unwrapped = unwrapParens(arg);
+    if (unwrapped && (unwrapped.type === "ObjectExpression" || unwrapped.type === "ArrayExpression")) {
       return true;
     }
   }
   return false;
 }
 
-// 归约字符串字面量、模板字面量（插值用 __expr__ 占位）与 `+` 二元拼接表达式；
-// 仅当至少含有一处字面量或内嵌路径表达式时返回字符串，不穿透对象字面量或不相关函数调用。
-function evaluateStringishExpr(ts, expr, consumedNodes) {
-  const node = unwrapParens(ts, expr);
+function evaluateStringishExpr(expr, consumedNodes) {
+  const node = unwrapParens(expr);
   if (!node) return null;
-  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
-    return node.text;
-  }
-  if (ts.isTemplateExpression(node)) {
-    let text = node.head.text;
-    for (const span of node.templateSpans) {
-      const inner = evaluateStringishExpr(ts, span.expression, consumedNodes);
+  const direct = getStaticStringValue(node);
+  if (direct !== null) return direct;
+
+  if (node.type === "TemplateLiteral") {
+    let text = node.quasis[0]?.value?.cooked ?? node.quasis[0]?.value?.raw ?? "";
+    for (let i = 0; i < (node.expressions || []).length; i++) {
+      const inner = evaluateStringishExpr(node.expressions[i], consumedNodes);
       if (inner !== null) {
         text += inner;
       } else {
-        const nested = extractPathSegmentsFromExpr(ts, span.expression, consumedNodes);
+        const nested = extractPathSegmentsFromExpr(node.expressions[i], consumedNodes);
         text += nested.length > 0 ? nested.join("/") : "__expr__";
       }
-      text += span.literal.text;
+      text += node.quasis[i + 1]?.value?.cooked ?? node.quasis[i + 1]?.value?.raw ?? "";
     }
     return text;
   }
-  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+
+  if (node.type === "BinaryExpression" && node.operator === "+") {
     const parts = [];
     let hasLiteral = false;
     const collectPlus = current => {
-      const unwrapped = unwrapParens(ts, current);
+      const unwrapped = unwrapParens(current);
       if (!unwrapped) return;
-      if (ts.isBinaryExpression(unwrapped) && unwrapped.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+      if (unwrapped.type === "BinaryExpression" && unwrapped.operator === "+") {
         collectPlus(unwrapped.left);
         collectPlus(unwrapped.right);
         return;
       }
-      const lit = evaluateStringishExpr(ts, unwrapped, consumedNodes);
+      const lit = evaluateStringishExpr(unwrapped, consumedNodes);
       if (lit !== null) {
         hasLiteral = true;
         parts.push(lit);
       } else {
-        const nested = extractPathSegmentsFromExpr(ts, unwrapped, consumedNodes);
+        const nested = extractPathSegmentsFromExpr(unwrapped, consumedNodes);
         if (nested.length > 0) {
           hasLiteral = true;
           parts.push(nested.join("/"));
@@ -644,51 +603,50 @@ function evaluateStringishExpr(ts, expr, consumedNodes) {
   return null;
 }
 
-// 从单个直接路径参数提取路径片段：支持字符串/模板/`+` 拼接、内嵌 path.join/path.resolve、fileURLToPath 与 new URL；
-// 严禁穿透对象字面量 { path: "..." }、数组字面量或不相关调用（如 p.replace(...) / Promise.resolve(...) / readFile(...)）。
-function extractPathSegmentsFromExpr(ts, expr, consumedNodes) {
-  const node = unwrapParens(ts, expr);
-  if (!node || isNonPathLiteralExpr(ts, node)) return [];
+function extractPathSegmentsFromExpr(expr, consumedNodes) {
+  let node = unwrapParens(expr);
+  if (node?.type === "ChainExpression") node = unwrapParens(node.expression);
+  if (!node || isNonPathLiteralExpr(node)) return [];
 
-  const str = evaluateStringishExpr(ts, node, consumedNodes);
+  const str = evaluateStringishExpr(node, consumedNodes);
   if (str !== null) return [str];
 
-  if (ts.isCallExpression(node)) {
-    const callInfo = classifyStyleCssCall(ts, node);
+  if (node.type === "CallExpression") {
+    const callInfo = classifyStyleCssCall(node);
     if (callInfo && callInfo.kind === "pathJoin") {
-      if (callInfo.bare && hasDisallowedBarePathArg(ts, node.arguments)) {
+      if (callInfo.bare && hasDisallowedBarePathArg(node.arguments)) {
         return [];
       }
       consumedNodes.push(node);
-      return extractPathSegmentsFromArgs(ts, node.arguments, consumedNodes);
+      return extractPathSegmentsFromArgs(node.arguments, consumedNodes);
     }
-    if (isFileUrlToPathCall(ts, node) && node.arguments.length >= 1) {
-      return extractPathSegmentsFromExpr(ts, node.arguments[0], consumedNodes);
+    if (isFileUrlToPathCall(node) && node.arguments?.length >= 1) {
+      return extractPathSegmentsFromExpr(node.arguments[0], consumedNodes);
     }
     return [];
   }
 
-  if (isUrlNewExpression(ts, node)) {
+  if (isUrlNewExpression(node)) {
     if (node.arguments && node.arguments.length >= 1) {
       consumedNodes.push(node);
-      return extractPathSegmentsFromExpr(ts, node.arguments[0], consumedNodes);
+      return extractPathSegmentsFromExpr(node.arguments[0], consumedNodes);
     }
     return [];
   }
 
-  const member = getMemberAccess(ts, node);
-  if (member && (member.name === "pathname" || member.name === "href") && isUrlNewExpression(ts, member.receiver)) {
-    return extractPathSegmentsFromExpr(ts, member.receiver, consumedNodes);
+  const member = getMemberAccess(node);
+  if (member && (member.name === "pathname" || member.name === "href") && isUrlNewExpression(member.receiver)) {
+    return extractPathSegmentsFromExpr(member.receiver, consumedNodes);
   }
 
   return [];
 }
 
-function extractPathSegmentsFromArgs(ts, args, consumedNodes) {
+function extractPathSegmentsFromArgs(args, consumedNodes) {
   const segments = [];
   let hasRealSegment = false;
-  for (const arg of args) {
-    const extracted = extractPathSegmentsFromExpr(ts, arg, consumedNodes);
+  for (const arg of args || []) {
+    const extracted = extractPathSegmentsFromExpr(arg, consumedNodes);
     if (extracted.length > 0) {
       hasRealSegment = true;
       for (const seg of extracted) segments.push(seg);
@@ -707,13 +665,11 @@ function matchDirectStyleCssTarget(literals) {
       .trim(),
   );
 
-  // 1) 单参数完整路径（如 "assets/harness/style.css"、"../assets/harness/styles/features.css"）
   for (const item of normalized) {
     const clean = item.split(/[?#]/)[0];
     if (DIRECT_STYLE_CSS_TARGET_RE.test(clean)) return clean;
   }
 
-  // 2) 多参数分段拼接（如 path.join(root, "assets", "harness", "styles", "features.css")、resolve(root, "assets/harness/styles", "features.css")）
   let lastCssIdx = -1;
   for (let idx = normalized.length - 1; idx >= 0; idx--) {
     const clean = normalized[idx].split(/[?#]/)[0];
@@ -734,21 +690,18 @@ function matchDirectStyleCssTarget(literals) {
   return null;
 }
 
-// 使用 TypeScript JS AST 精确遍历识别直接读取/构造 style.css 与 styles/*.css 磁盘路径的调用：
-// - 天然 immune 于正则字面量（如 /closeOthers:\s*'<path /、/[\s"'=<>`]/）、注释、字符串与模板插值嵌套，彻底消除手写扫描器失明；
-// - 外层 readFile/readFileSync 或外层 path.join/resolve 命中时仅抑制其直接包裹的内层路径构造节点（避免一次读取重复记 2 次），
-//   但仍继续递归遍历全部子节点，确保绝不吞掉 Promise.resolve([readFile(...), readFile(...)]) 等外层调用内部嵌套的 readFile 调用。
-function scanDirectStyleCssReadsAst(ts, raw, filePath = "inline.mjs") {
+function scanDirectStyleCssReadsAst(runtime, raw, filePath = "inline.mjs") {
   let directStyleCssReads = 0;
   if (!raw) {
     return {
       directStyleCssReads,
       importsNodeAssert: false,
       importsSafeAssertGuard: false,
+      directBrowserLaunchCount: 0,
     };
   }
 
-  const sourceFile = ts.createSourceFile(filePath, raw, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  const { program } = parseJsAst(runtime, filePath, raw, { lang: "js", sourceType: "module", preserveParens: true });
   const suppressedPathNodes = new Set();
 
   function recordHit(consumedNodes) {
@@ -761,47 +714,48 @@ function scanDirectStyleCssReadsAst(ts, raw, filePath = "inline.mjs") {
   let importsNodeAssert = false;
   let importsSafeAssertGuard = false;
   let directBrowserLaunchCount = 0;
-  const assertLoaderAliases = collectAssertLoaderAliases(ts, sourceFile);
+  const assertLoaderAliases = collectAssertLoaderAliases(program);
 
-  function visit(node) {
-    if (
-      ts.isStringLiteral(node) ||
-      ts.isNoSubstitutionTemplateLiteral(node) ||
-      ts.isTemplateHead(node) ||
-      ts.isTemplateMiddle(node) ||
-      ts.isTemplateTail(node)
-    ) {
-      if (DIRECT_BROWSER_LAUNCH_RE.test(node.text)) {
+  walkAst(program, (node, parent) => {
+    if (node.type === "Literal" && typeof node.value === "string") {
+      if (DIRECT_BROWSER_LAUNCH_RE.test(node.value)) {
+        directBrowserLaunchCount++;
+      }
+    } else if (node.type === "TemplateElement") {
+      const val = node.value?.cooked ?? node.value?.raw ?? "";
+      if (DIRECT_BROWSER_LAUNCH_RE.test(val)) {
         directBrowserLaunchCount++;
       }
     }
 
-    if (ts.isImportDeclaration(node) && node.moduleSpecifier) {
-      // 1) 静态 ImportDeclaration（同时严格校验安全守卫静态导入的仓库相对路径）
-      const spec = getConstantStringValue(ts, node.moduleSpecifier);
+    if (node.type === "ImportDeclaration" && node.source) {
+      const spec = getConstantStringValue(node.source);
       if (isNodeAssertSpecifier(spec)) {
         importsNodeAssert = true;
-      } else if (node.parent === sourceFile && !node.importClause?.isTypeOnly && resolveSafeAssertGuardTarget(filePath, spec)) {
+      } else if (parent === program && node.importKind !== "type" && resolveSafeAssertGuardTarget(filePath, spec)) {
         importsSafeAssertGuard = true;
       }
-    } else if (ts.isExportDeclaration(node) && node.moduleSpecifier) {
-      // 2) ExportDeclaration（export ... from "node:assert..."）
-      const spec = getConstantStringValue(ts, node.moduleSpecifier);
+    } else if ((node.type === "ExportNamedDeclaration" || node.type === "ExportAllDeclaration") && node.source) {
+      const spec = getConstantStringValue(node.source);
       if (isNodeAssertSpecifier(spec)) {
         importsNodeAssert = true;
       }
-    } else if (ts.isCallExpression(node)) {
-      // 3/4/5) 动态 import() / require() / createRequire()() / process.getBuiltinModule()
-      if (!importsNodeAssert && isNodeAssertLoadCall(ts, node, assertLoaderAliases)) {
+    } else if (node.type === "ImportExpression" && node.source) {
+      const spec = getConstantStringValue(node.source);
+      if (isNodeAssertSpecifier(spec)) {
+        importsNodeAssert = true;
+      }
+    } else if (node.type === "CallExpression") {
+      if (!importsNodeAssert && isNodeAssertLoadCall(node, assertLoaderAliases)) {
         importsNodeAssert = true;
       }
       if (!suppressedPathNodes.has(node)) {
-        const callInfo = classifyStyleCssCall(ts, node);
+        const callInfo = classifyStyleCssCall(node);
         if (callInfo) {
           if (callInfo.kind === "readFile") {
-            for (const arg of node.arguments) {
+            for (const arg of node.arguments || []) {
               const consumed = [];
-              const segments = extractPathSegmentsFromExpr(ts, arg, consumed);
+              const segments = extractPathSegmentsFromExpr(arg, consumed);
               const target = matchDirectStyleCssTarget(segments);
               if (target) {
                 recordHit(consumed);
@@ -809,9 +763,9 @@ function scanDirectStyleCssReadsAst(ts, raw, filePath = "inline.mjs") {
               }
             }
           } else if (callInfo.kind === "pathJoin") {
-            if (!callInfo.bare || !hasDisallowedBarePathArg(ts, node.arguments)) {
+            if (!callInfo.bare || !hasDisallowedBarePathArg(node.arguments)) {
               const consumed = [];
-              const segments = extractPathSegmentsFromArgs(ts, node.arguments, consumed);
+              const segments = extractPathSegmentsFromArgs(node.arguments, consumed);
               const target = matchDirectStyleCssTarget(segments);
               if (target) {
                 recordHit(consumed);
@@ -821,26 +775,22 @@ function scanDirectStyleCssReadsAst(ts, raw, filePath = "inline.mjs") {
         }
       }
     } else if (
-      ts.isNewExpression(node) &&
+      node.type === "NewExpression" &&
       !suppressedPathNodes.has(node) &&
-      isUrlNewExpression(ts, node) &&
+      isUrlNewExpression(node) &&
       node.arguments &&
       node.arguments.length >= 2 &&
-      isImportMetaUrlExpr(ts, node.arguments[1])
+      isImportMetaUrlExpr(node.arguments[1])
     ) {
-      // 独立构造基于 import.meta.url 的本地 CSS 文件 URL（排除浏览器 HTTP 夹具 new URL("/style.css", baseUrl)）
       const consumed = [];
-      const segments = extractPathSegmentsFromExpr(ts, node.arguments[0], consumed);
+      const segments = extractPathSegmentsFromExpr(node.arguments[0], consumed);
       const target = matchDirectStyleCssTarget(segments);
       if (target) {
         recordHit(consumed);
       }
     }
+  });
 
-    ts.forEachChild(node, visit);
-  }
-
-  visit(sourceFile);
   return {
     directStyleCssReads,
     importsNodeAssert,
@@ -853,7 +803,7 @@ export function countTestHygieneDebt(source, options = {}) {
   const raw = String(source || "");
   const filePath = typeof options === "string" ? options : options.filePath || "inline.mjs";
   const tsPackageJson = typeof options === "object" && options ? options.tsPackageJson || "" : "";
-  const ts = requireTypeScript(tsPackageJson);
+  const runtime = requireTypeScript(tsPackageJson);
 
   let harnessSourceImports = 0;
   let vmContextCalls = 0;
@@ -863,7 +813,7 @@ export function countTestHygieneDebt(source, options = {}) {
     vmContextCalls = (stripped.match(VM_CONTEXT_CALL_RE) || []).length;
   }
 
-  const { directStyleCssReads, importsNodeAssert, importsSafeAssertGuard, directBrowserLaunchCount } = scanDirectStyleCssReadsAst(ts, raw, filePath);
+  const { directStyleCssReads, importsNodeAssert, importsSafeAssertGuard, directBrowserLaunchCount } = scanDirectStyleCssReadsAst(runtime, raw, filePath);
   return {
     harnessSourceImports,
     vmContextCalls,
@@ -922,15 +872,12 @@ export function checkTestHygieneEntries(
       { filePath: relPath, tsPackageJson },
     );
 
-    // node:assert 安全守卫检查覆盖全仓 scripts/**/*.{mjs,js}，从 HYGIENE_INFRA_WHITELIST 解耦，仅豁免 harness-test-safety.mjs 自身。
     if (!isSafetySelf && importsNodeAssert && !importsSafeAssertGuard) {
       errors.push(
         `${relPath}: 使用 node:assert 的脚本必须静态导入 scripts/harness-test-safety.mjs（或经由 scripts/harness-esm-loader.mjs 自动接入），以防 Node 22 myersDiff 触发 O(N²) 堆外 OOM`,
       );
     }
 
-    // TEST-001 浏览器启动收口守卫：同样从 HYGIENE_INFRA_WHITELIST 解耦，防止任何脚本绕过 harness-browser-launcher.mjs
-    // 直接启动系统 Chrome + 空白 --user-data-dir 触发 Windows 4625/4740 本地账户锁定。
     if (!isBrowserLauncherExempt && directBrowserLaunchCount > 0) {
       errors.push(
         `${relPath}: 禁止绕过 scripts/harness-browser-launcher.mjs 直接声明浏览器可执行路径或 --user-data-dir / --headless / --remote-debugging-port 参数（检测到 ${directBrowserLaunchCount} 处），请统一复用 findHeadlessBrowserExecutable / launchHeadlessBrowserProcess（TEST-001 防 Windows 账户锁定守卫）`,

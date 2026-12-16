@@ -1,13 +1,29 @@
+import "./harness-test-safety.mjs";
 import assert from "node:assert/strict";
-import { createHarnessModuleLoader } from "./harness-esm-loader.mjs";
-import { mockModules } from "./harness-ui-state/modules.mjs";
 
-export { flushMicrotasks } from "./harness-ui-state/fixtures.mjs";
+export async function flushMicrotasks(rounds = 20) {
+  for (let i = 0; i < rounds; i++) await Promise.resolve();
+}
+
+export const LOCAL_3 = [
+  { id: "codex:local", backend: "codex", name: "Codex", distribution: "", isWsl: false, available: true },
+  { id: "claude:local", backend: "claude", name: "Claude", distribution: "", isWsl: false, available: true },
+  { id: "antigravity:local", backend: "antigravity", name: "Antigravity", distribution: "", isWsl: false, available: true },
+];
+
+export const VALID_TEST_PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+export const MULTI_5 = [
+  ...LOCAL_3,
+  { id: "claude:wsl:u", backend: "claude", name: "Claude", distribution: "Ubuntu", isWsl: true, available: true },
+  { id: "antigravity:wsl:d", backend: "antigravity", name: "Antigravity", distribution: "Debian", isWsl: true, available: false },
+];
 
 export function makeSettingsSnapshot({ listKey, items = [], instances = LOCAL_3, snapshotSeq = 1, withRevisions = false, revisionSuffix = "", ...extra }) {
   return {
     ok: true,
     snapshotSeq,
+    registryRevision: `reg-${snapshotSeq}`,
     desktopManagement: true,
     remoteMasked: false,
     readOnly: false,
@@ -29,84 +45,22 @@ export function assertMulti5EnvGroups(groups) {
   );
 }
 
-export function openRowMoreMenu(host, popupTriggers, id) {
-  const btn = host.querySelector(`[data-mcp-focus="more:${id}"]`);
-  assert.ok(btn, `应渲染 ${id} 的更多操作按钮`);
-  if (typeof btn.onclick === "function") btn.onclick();
-  else btn.dispatch("click");
-  return popupTriggers.at(-1).menuOptions;
-}
-
-export function toggleCellCheckbox(host, itemId, instanceId, checked) {
-  const cb = host.querySelector(`[data-mcp-focus="cell:${itemId}::${instanceId}"]`);
-  cb.checked = checked === undefined ? !cb.checked : checked;
-  cb.dispatch("change");
-  return cb;
-}
-
-export function clickRowMenuAction(host, popupTriggers, itemId, label) {
-  const item = openRowMoreMenu(host, popupTriggers, itemId).find(entry => entry.label === label);
-  assert.ok(item, `更多菜单应包含「${label}」`);
-  item.action();
-}
-
-export function assertBulkMoreMenuStates(openMenuFor, { partialId, allOnId, allOffId }) {
-  const partialItems = openMenuFor(partialId);
-  const enableIdx = partialItems.findIndex(item => item.label === "在全部实例开启");
-  const disableIdx = partialItems.findIndex(item => item.label === "从全部实例关闭");
-  assert.ok(enableIdx >= 0 && disableIdx >= 0, "更多菜单必须同时提供全开与全关选项");
-  assert.ok(enableIdx < disableIdx, "「在全部实例开启」应排在「从全部实例关闭」上方");
-  assert.equal(partialItems[enableIdx].icon, "check");
-  assert.equal(partialItems[disableIdx].icon, "close");
-  assert.equal(partialItems[enableIdx].disabled, false);
-  assert.equal(partialItems[disableIdx].disabled, false);
-
-  const allOnItems = openMenuFor(allOnId);
-  assert.equal(allOnItems.find(i => i.label === "在全部实例开启").disabled, true);
-  assert.equal(allOnItems.find(i => i.label === "从全部实例关闭").disabled, false);
-
-  const allOffItems = openMenuFor(allOffId);
-  assert.equal(allOffItems.find(i => i.label === "在全部实例开启").disabled, false);
-  assert.equal(allOffItems.find(i => i.label === "从全部实例关闭").disabled, true);
-
-  return { partialItems, enableIdx, disableIdx };
-}
-
-export const LOCAL_3 = [
-  { id: "codex:local", backend: "codex", name: "Codex", distribution: "", isWsl: false, available: true },
-  { id: "claude:local", backend: "claude", name: "Claude", distribution: "", isWsl: false, available: true },
-  { id: "antigravity:local", backend: "antigravity", name: "Antigravity", distribution: "", isWsl: false, available: true },
-];
-
-export const MULTI_5 = [
-  ...LOCAL_3,
-  { id: "claude:wsl:u", backend: "claude", name: "Claude", distribution: "Ubuntu", isWsl: true, available: true },
-  { id: "antigravity:wsl:d", backend: "antigravity", name: "Antigravity", distribution: "Debian", isWsl: true, available: false },
-];
-
-function addEventListenerEntry(map, type, fn) {
-  let list = map.get(type);
-  if (!list) {
-    list = [];
-    map.set(type, list);
-  }
-  list.push(fn);
-}
-
-function removeEventListenerEntry(map, type, fn) {
-  const list = map.get(type);
-  if (!list) return;
-  const idx = list.indexOf(fn);
-  if (idx >= 0) list.splice(idx, 1);
-}
-
-function emitEventListenerEntries(map, type, event) {
-  const list = map.get(type);
-  if (!list) return;
-  for (const fn of [...list]) fn(event);
-}
-
+/** 轻量虚拟 DOM，仅用于不依赖 React 渲染器的单文件模块测试（如 ui/icons.js 与 prosemirror-prompt.js）。 */
 export function createModalTestDom({ defaultRect = null, windowWidth = 1200, windowHeight = 800 } = {}) {
+  const addEntry = (map, type, fn) => {
+    const list = map.get(type) ?? [];
+    list.push(fn);
+    map.set(type, list);
+  };
+  const removeEntry = (map, type, fn) => {
+    const list = map.get(type);
+    if (!list) return;
+    const idx = list.indexOf(fn);
+    if (idx >= 0) list.splice(idx, 1);
+  };
+  const emitEntry = (map, type, event) => {
+    for (const fn of [...(map.get(type) ?? [])]) fn(event);
+  };
   class MiniElement {
     constructor(tagName) {
       this.tagName = String(tagName).toUpperCase();
@@ -122,8 +76,6 @@ export function createModalTestDom({ defaultRect = null, windowWidth = 1200, win
       this.value = "";
       this.hidden = false;
       this.disabled = false;
-      this.open = false;
-      this.returnValue = "";
       this.id = "";
       this.classList = {
         add: (...tokens) => {
@@ -140,8 +92,7 @@ export function createModalTestDom({ defaultRect = null, windowWidth = 1200, win
         },
         contains: token => this._className.split(/\s+/).includes(token),
         toggle: (token, force) => {
-          const has = this.classList.contains(token);
-          const next = force === undefined ? !has : Boolean(force);
+          const next = force === undefined ? !this.classList.contains(token) : Boolean(force);
           if (next) this.classList.add(token);
           else this.classList.remove(token);
           return next;
@@ -153,15 +104,6 @@ export function createModalTestDom({ defaultRect = null, windowWidth = 1200, win
     }
     set className(v) {
       this._className = String(v ?? "");
-    }
-    get childElementCount() {
-      return this.children.length;
-    }
-    get firstElementChild() {
-      return this.children[0] || null;
-    }
-    get lastElementChild() {
-      return this.children[this.children.length - 1] || null;
     }
     get isConnected() {
       let cur = this;
@@ -179,20 +121,6 @@ export function createModalTestDom({ defaultRect = null, windowWidth = 1200, win
         this.children.push(node);
       }
     }
-    prepend(node) {
-      if (!node) return;
-      if (node.parentElement) node.remove();
-      node.parentElement = this;
-      this.children.unshift(node);
-    }
-    insertBefore(node, ref) {
-      if (!node) return;
-      if (node.parentElement) node.remove();
-      const idx = this.children.indexOf(ref);
-      node.parentElement = this;
-      if (idx >= 0) this.children.splice(idx, 0, node);
-      else this.children.push(node);
-    }
     replaceChildren(...nodes) {
       for (const child of this.children) child.parentElement = null;
       this.children = [];
@@ -200,9 +128,8 @@ export function createModalTestDom({ defaultRect = null, windowWidth = 1200, win
     }
     remove() {
       if (!this.parentElement) return;
-      const list = this.parentElement.children;
-      const idx = list.indexOf(this);
-      if (idx >= 0) list.splice(idx, 1);
+      const idx = this.parentElement.children.indexOf(this);
+      if (idx >= 0) this.parentElement.children.splice(idx, 1);
       this.parentElement = null;
     }
     setAttribute(name, value) {
@@ -217,99 +144,17 @@ export function createModalTestDom({ defaultRect = null, windowWidth = 1200, win
       this.attributes.delete(name);
     }
     addEventListener(type, fn) {
-      addEventListenerEntry(this.listeners, type, fn);
+      addEntry(this.listeners, type, fn);
     }
     removeEventListener(type, fn) {
-      removeEventListenerEntry(this.listeners, type, fn);
+      removeEntry(this.listeners, type, fn);
     }
     dispatch(type, extra = {}) {
-      const event = { target: this, preventDefault() {}, ...extra };
-      emitEventListenerEntries(this.listeners, type, event);
+      emitEntry(this.listeners, type, { target: this, preventDefault() {}, ...extra });
     }
     focus() {
       doc.activeElement = this;
     }
-    scrollIntoView() {}
-    closest(selector) {
-      let cur = this;
-      while (cur) {
-        if (matches(cur, selector)) return cur;
-        cur = cur.parentElement;
-      }
-      return null;
-    }
-    contains(node) {
-      let cur = node;
-      while (cur) {
-        if (cur === this) return true;
-        cur = cur.parentElement;
-      }
-      return false;
-    }
-    querySelectorAll(selector) {
-      const out = [];
-      const walk = node => {
-        for (const child of node.children) {
-          if (matches(child, selector)) out.push(child);
-          walk(child);
-        }
-      };
-      walk(this);
-      return out;
-    }
-    querySelector(selector) {
-      return this.querySelectorAll(selector)[0] || null;
-    }
-    showModal() {
-      this.open = true;
-    }
-    close(val = "") {
-      this.returnValue = val;
-      this.open = false;
-      this.dispatch("close");
-    }
-  }
-  function collectText(node) {
-    if (!node) return "";
-    let out = node.textContent || "";
-    for (const child of node.children || []) out += collectText(child);
-    return out;
-  }
-
-  function matches(node, selector) {
-    return selector.split(",").some(raw => {
-      const s = raw.trim();
-      if (!s) return false;
-      if (s === "dialog[open]") return node.tagName === "DIALOG" && node.open;
-      if (s === "[aria-invalid='true']") return node.getAttribute("aria-invalid") === "true";
-      const attrMatch = s.match(/^([A-Za-z0-9_.-]*)\[([A-Za-z0-9_-]+)(?:=["']?([^"'\]]+)["']?)?\]$/);
-      if (attrMatch) {
-        const [, prefix, attrName, attrVal] = attrMatch;
-        if (prefix) {
-          if (prefix.startsWith(".")) {
-            if (
-              !prefix
-                .slice(1)
-                .split(".")
-                .every(cls => node.classList.contains(cls))
-            )
-              return false;
-          } else if (node.tagName.toLowerCase() !== prefix.toLowerCase()) {
-            return false;
-          }
-        }
-        const actual = attrName.startsWith("data-")
-          ? (node.getAttribute(attrName) ?? node.dataset?.[attrName.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())])
-          : node.getAttribute(attrName);
-        return attrVal === undefined ? actual != null : String(actual) === attrVal;
-      }
-      if (s.startsWith("."))
-        return s
-          .slice(1)
-          .split(".")
-          .every(cls => node.classList.contains(cls));
-      return node.tagName.toLowerCase() === s.toLowerCase();
-    });
   }
   if (defaultRect) {
     MiniElement.prototype.getBoundingClientRect = () => ({ ...defaultRect });
@@ -321,8 +166,8 @@ export function createModalTestDom({ defaultRect = null, windowWidth = 1200, win
     activeElement: body,
     createElement: tag => new MiniElement(tag),
     createElementNS: (_ns, tag) => new MiniElement(tag),
-    querySelector: sel => body.querySelector(sel),
-    querySelectorAll: sel => body.querySelectorAll(sel),
+    querySelector: () => null,
+    querySelectorAll: () => [],
     addEventListener() {},
     removeEventListener() {},
   };
@@ -330,15 +175,9 @@ export function createModalTestDom({ defaultRect = null, windowWidth = 1200, win
   const win = {
     innerWidth: windowWidth,
     innerHeight: windowHeight,
-    addEventListener(type, fn) {
-      addEventListenerEntry(winListeners, type, fn);
-    },
-    removeEventListener(type, fn) {
-      removeEventListenerEntry(winListeners, type, fn);
-    },
-    dispatchEvent(event) {
-      emitEventListenerEntries(winListeners, event.type, event);
-    },
+    addEventListener: (type, fn) => addEntry(winListeners, type, fn),
+    removeEventListener: (type, fn) => removeEntry(winListeners, type, fn),
+    dispatchEvent: event => emitEntry(winListeners, event.type, event),
     matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
   };
   const prevDoc = globalThis.document;
@@ -351,87 +190,366 @@ export function createModalTestDom({ defaultRect = null, windowWidth = 1200, win
   };
   restore.doc = doc;
   restore.win = win;
-  restore.collectText = collectText;
   return restore;
 }
 
-export async function mountRealSettingsPageHarness({
-  modulePath = "features/settings/skills-settings.js",
-  exportName = "mountSkillsSettings",
-  sessionConfig = {},
-  apiHandler,
-  sharedSubscribers = [],
-  popupTriggers = [],
-  stateBlockCalls = [],
-} = {}) {
-  const restore = createModalTestDom();
-  const notices = [];
-  const realDialog = await import("../assets/harness/ui/dialog.js");
-  const realStateBlock = await import("../assets/harness/ui/state-block.js");
-  const loader = createHarnessModuleLoader({
-    globals: {
-      document: restore.doc,
-      window: restore.win,
-      requestAnimationFrame: fn => {
-        fn();
-        return 1;
-      },
-      cancelAnimationFrame() {},
+/**
+ * 在真实无头 Chromium（workspace-ts-test-loader.mjs）中挂载生产构建的 settings-page Island，
+ * 并注入可编程的 window.__SETTINGS_TEST__ 宿主桥接控制器。
+ */
+export async function mountSettingsIslandInBrowser(
+  browser,
+  {
+    initialPage = "general",
+    fromLogin = false,
+    desktop = true,
+    mobile = false,
+    android = false,
+    readOnly = false,
+    connected = true,
+    wslIcon = null,
+    capabilities = {},
+    sharedSettings = {},
+    apiHandlerSource = "async () => ({ ok: true })",
+  } = {},
+) {
+  await browser.reset();
+  const configJson = JSON.stringify({
+    initialPage,
+    fromLogin,
+    desktop,
+    mobile,
+    android,
+    readOnly,
+    connected,
+    wslIcon,
+    capabilities: {
+      unifiedMcp: true,
+      desktopMcpManagement: desktop,
+      unifiedSkills: true,
+      desktopSkillsManagement: desktop,
+      desktopInstanceApiSettings: desktop,
+      instanceSettings: true,
+      instancePermissions: true,
+      conversationNaming: true,
+      instructions: true,
+      claudeRecap: true,
+      ...capabilities,
     },
-    mocks: mockModules([], {
-      tooltip: { installRichHoverTooltip: () => ({ close() {}, dispose() {} }) },
-      notice: { notice: (msg, err = false) => notices.push({ msg, err }) },
-      popup: {
-        activePopup: null,
-        closePopup() {},
-        togglePopup(trigger) {
-          popupTriggers.push(trigger);
-        },
-      },
-      dialog: { ...realDialog, confirmAction: async () => true },
-      stateBlock: {
-        ...realStateBlock,
-        createStateBlock: opts => {
-          stateBlockCalls.push(opts);
-          return realStateBlock.createStateBlock(opts);
-        },
-      },
-      coreState: {
-        getConnected: () => true,
-        session: {
-          transport: "desktop",
-          readOnly: false,
-          device: { id: "dev-local", createdAtMs: 1 },
-          capabilities: { unifiedMcp: true, desktopMcpManagement: true, unifiedSkills: true, desktopSkillsManagement: true },
-          ...sessionConfig,
-        },
-      },
-      api: { api: (...args) => apiHandler(...args) },
-      capabilities: { privateInputScope: s => s?.device?.id || "dev-local" },
-      sharedState: {
-        subscribeSharedSettings: fn => {
-          sharedSubscribers.push(fn);
-          return () => {
-            const idx = sharedSubscribers.indexOf(fn);
-            if (idx >= 0) sharedSubscribers.splice(idx, 1);
-          };
-        },
-      },
-    }),
+    sharedSettings,
   });
-  const host = restore.doc.createElement("div");
-  restore.doc.body.append(host);
-  const mod = await loader.importModule(modulePath);
-  const handle = mod[exportName](host);
-  return {
-    host,
-    handle,
-    notices,
-    collectText: restore.collectText,
-    dispose() {
-      handle.dispose();
-      loader.dispose();
-      restore();
-    },
-  };
+
+  await browser.cdp.eval(`(async () => {
+    const cfg = ${configJson};
+    const apiHandler = (${apiHandlerSource});
+    const requests = [];
+    const sharedSubscribers = new Set();
+    const hostCalls = [];
+    const sharedState = {
+      scope: "dev-test-scope",
+      ready: true,
+      saving: false,
+      notificationsReady: false,
+      error: "",
+      revision: 1,
+      epoch: "test-epoch",
+      instanceRevision: 1,
+      settings: {
+        conversationWidth: 950,
+        projectThreadLimit: 10,
+        sendShortcut: "enter",
+        sessionSendMode: "queue",
+        sessionInstances: null,
+        sessionTypes: { codex: true, claude: true, antigravity: true },
+        conversationNaming: null,
+        ...cfg.sharedSettings,
+      },
+      stored: {},
+    };
+    const defaultPalettes = {
+      elver: {
+        light: { background: "#ffffff", foreground: "#1a1c1f", accent: "#0078d4", button: "#16a34a", contrast: 45 },
+        dark: { background: "#222222", foreground: "#d4d4d4", accent: "#0078d4", button: "#16a34a", contrast: 60 },
+      },
+      chatgpt: {
+        light: { background: "#ffffff", foreground: "#0d0d0d", accent: "#0169cc", button: "#0d0d0d", contrast: 45 },
+        dark: { background: "#171717", foreground: "#ededed", accent: "#60a5fa", button: "#ededed", contrast: 60 },
+      },
+      "vscode-plus": {
+        light: { background: "#ffffff", foreground: "#1f1f1f", accent: "#005fb8", button: "#005fb8", contrast: 45 },
+        dark: { background: "#1f1f1f", foreground: "#cccccc", accent: "#0078d4", button: "#0078d4", contrast: 60 },
+      },
+    };
+    const appearanceState = {
+      theme: "light",
+      themeMode: "manual",
+      automaticThemeLightLux: 20,
+      fontSize: 14,
+      codeFontSize: 12,
+      fileReadingFontSize: 13,
+      uiFont: "",
+      codeFont: "",
+      uiFontWeight: 400,
+      codeFontWeight: 400,
+      themePreset: "elver",
+      palettes: structuredClone(defaultPalettes),
+      colors: structuredClone(defaultPalettes.elver),
+      conversationWidth: 950,
+      projectThreadLimit: 10,
+      liveThreadCacheLimit: 4,
+      backgroundOpacity: 5,
+      backgroundFit: "cover",
+      remoteBackground: { dataUrl: "", name: "" },
+    };
+    const bridge = {
+      async request(path, body = null, methodOrNull = null, signal = undefined, options = {}) {
+        const entry = { path, body: body ? structuredClone(body) : null, method: methodOrNull || (body ? "POST" : "GET") };
+        requests.push(entry);
+        const fn = window.__SETTINGS_TEST__?.apiHandler || apiHandler;
+        return fn(path, body, { method: entry.method, signal, ...options });
+      },
+      appearance: {
+        getState: () => structuredClone(appearanceState),
+        updateState(patch) {
+          if (patch && typeof patch === "object") Object.assign(appearanceState, patch);
+          return structuredClone(appearanceState);
+        },
+        applyAppearance(save = true) {
+          hostCalls.push({ kind: "applyAppearance", save });
+        },
+        listAppearanceThemes: () => [
+          { id: "elver", label: "Elver", colors: structuredClone(defaultPalettes.elver) },
+          { id: "chatgpt", label: "ChatGPT", colors: structuredClone(defaultPalettes.chatgpt) },
+          { id: "vscode-plus", label: "VS Code Plus", colors: structuredClone(defaultPalettes["vscode-plus"]) },
+        ],
+        resolveThemePalette: id => structuredClone(defaultPalettes[id] || defaultPalettes.elver),
+        appearanceThemeColors: () => ({}),
+        appearanceButtonColor: palette => palette?.button || null,
+        readRemoteBackground: async () => (appearanceState.remoteBackground.dataUrl ? structuredClone(appearanceState.remoteBackground) : null),
+        saveRemoteBackground: async rec => {
+          appearanceState.remoteBackground = { dataUrl: String(rec?.dataUrl || ""), name: String(rec?.name || "") };
+        },
+        clearRemoteBackground: async () => {
+          appearanceState.remoteBackground = { dataUrl: "", name: "" };
+        },
+        setAppearanceThemeMode(mode, opts = {}) {
+          appearanceState.themeMode = mode;
+          if (opts?.theme) appearanceState.theme = opts.theme;
+        },
+        resetAppearanceToDefaults: async () => {
+          appearanceState.remoteBackground = { dataUrl: "", name: "" };
+        },
+        subscribeAndroidAmbientLight: () => () => {},
+        currentAutomaticThemeLightLux: () => appearanceState.automaticThemeLightLux,
+        setAutomaticThemeLightLux(v) {
+          appearanceState.automaticThemeLightLux = v;
+          return true;
+        },
+        selectAppearanceThemePreset(id) {
+          appearanceState.themePreset = id;
+          return true;
+        },
+        recordAppearanceColorOverride() {},
+      },
+      sharedSettings: {
+        getSnapshot: () => structuredClone(sharedState),
+        subscribe(listener) {
+          sharedSubscribers.add(listener);
+          return () => sharedSubscribers.delete(listener);
+        },
+        async saveSharedSettings(patch) {
+          hostCalls.push({ kind: "saveSharedSettings", patch: structuredClone(patch) });
+          if (window.__SETTINGS_TEST__?.failNextSharedSave) {
+            window.__SETTINGS_TEST__.failNextSharedSave = false;
+            throw new Error("模拟保存失败");
+          }
+          Object.assign(sharedState.settings, patch);
+          sharedState.revision += 1;
+          const snap = structuredClone(sharedState);
+          for (const listener of [...sharedSubscribers]) listener(snap);
+          return snap;
+        },
+        async refreshSharedSettings() {
+          return structuredClone(sharedState);
+        },
+        sharedSettingsWritable: () => !cfg.readOnly && cfg.connected,
+      },
+      platform: {
+        isDesktopClient: Boolean(cfg.desktop),
+        isAndroidContainer: Boolean(cfg.android),
+        isMobileViewport: () => Boolean(cfg.mobile),
+        isConnected: () => Boolean(cfg.connected),
+        readOnly: () => Boolean(cfg.readOnly),
+        authorizationScope: () => "dev-test-scope",
+        nativeConnectionVersion: () => 1,
+        capabilities: cfg.capabilities,
+        wslIcon: cfg.wslIcon,
+        pwaState: () => ({ status: "ready", message: "", retryable: false }),
+        subscribePwaState: () => () => {},
+        retryPwaCache: async () => {},
+        androidNotifications: {
+          read: async () => ({
+            supported: false,
+            permission: "prompt",
+            delivery: "unsupported",
+            settings: { enabled: false, waitingApproval: true, replyCompleted: true, replyFailed: true, scheduledTask: true },
+          }),
+          requestPermission: async () => ({
+            supported: false,
+            permission: "prompt",
+            delivery: "unsupported",
+            settings: { enabled: false, waitingApproval: true, replyCompleted: true, replyFailed: true, scheduledTask: true },
+          }),
+          openSystemSettings: async () => ({
+            supported: false,
+            permission: "prompt",
+            delivery: "unsupported",
+            settings: { enabled: false, waitingApproval: true, replyCompleted: true, replyFailed: true, scheduledTask: true },
+          }),
+          subscribe: () => () => {},
+        },
+        androidDiagnostics: {
+          diagnosticsVersion: async () => null,
+          exportDiagnostics: async () => {},
+          sendDiagnostics: async () => {},
+        },
+      },
+      hostActions: {
+        updateComposer: () => hostCalls.push({ kind: "updateComposer" }),
+        loadModels: async (...args) => {
+          hostCalls.push({ kind: "loadModels", args });
+        },
+        refreshSkillCatalog: async opts => {
+          hostCalls.push({ kind: "refreshSkillCatalog", opts });
+        },
+        pruneLiveThreadStores: (...args) => hostCalls.push({ kind: "pruneLiveThreadStores", args }),
+        rememberInstancePermissionCatalog: (id, result) => hostCalls.push({ kind: "rememberInstancePermissionCatalog", id, result }),
+        invalidateModelCatalog: async (scope, opts) => {
+          hostCalls.push({ kind: "invalidateModelCatalog", scope, opts });
+        },
+        syncInstanceCatalog: async force => {
+          hostCalls.push({ kind: "syncInstanceCatalog", force });
+          return [];
+        },
+        renderSidebar: () => hostCalls.push({ kind: "renderSidebar" }),
+        copyText: async text => {
+          hostCalls.push({ kind: "copyText", text });
+          return true;
+        },
+        openExternalHelp: url => hostCalls.push({ kind: "openExternalHelp", url }),
+        setInstanceDisplay: async (id, displayed) => {
+          hostCalls.push({ kind: "setInstanceDisplay", id, displayed });
+        },
+        getActiveInstanceId: () => "codex:local",
+        clearUltraEffortInPanes: () => hostCalls.push({ kind: "clearUltraEffortInPanes" }),
+        onBeforeBack: () => hostCalls.push({ kind: "onBeforeBack" }),
+        onBack: () => hostCalls.push({ kind: "onBack" }),
+      },
+    };
+    window.__SETTINGS_TEST__ = {
+      requests,
+      hostCalls,
+      sharedState,
+      appearanceState,
+      apiHandler,
+      pendingResolvers: {},
+      emitSharedChange(change) {
+        for (const fn of [...sharedSubscribers]) fn(change);
+      },
+      getToasts() {
+        return [...document.querySelectorAll("[data-toast-id]")].map(el => ({
+          id: el.getAttribute("data-toast-id"),
+          variant: el.getAttribute("data-variant"),
+          text: (el.textContent || "").trim(),
+        }));
+      },
+      clearToasts() {
+        const root = document.getElementById("elves-workspace-toast-root");
+        if (root) {
+          for (const btn of root.querySelectorAll("button")) btn.click();
+        }
+      },
+    };
+    await window.__ISLAND__.mount(
+      "settings-page",
+      {
+        initialPage: cfg.initialPage,
+        fromLogin: cfg.fromLogin,
+        runtimeBridge: bridge,
+        onBeforeBack: () => hostCalls.push({ kind: "onBeforeBack" }),
+        onBack: () => hostCalls.push({ kind: "onBack" }),
+      },
+      "appearance-screen",
+    );
+  })()`);
+  await browser.waitFor("Boolean(document.querySelector('[data-testid=\"settings-page\"]'))");
+}
+
+export async function browserOpenRowMoreMenu(browser, rowLabel) {
+  await browser.cdp.eval(`(() => {
+    const btn = document.querySelector(${JSON.stringify(`button[aria-label="${rowLabel} 更多操作"]`)});
+    if (!btn) throw new Error("未找到更多操作按钮: " + ${JSON.stringify(rowLabel)});
+    btn.click();
+  })()`);
+  await browser.waitFor(`Boolean(document.querySelector(${JSON.stringify(`[role="menu"][aria-label="${rowLabel} 操作菜单"]`)}))`);
+  return browser.cdp.eval(`(() => {
+    const menu = document.querySelector(${JSON.stringify(`[role="menu"][aria-label="${rowLabel} 操作菜单"]`)});
+    return [...menu.querySelectorAll('[role="menuitem"]')].map(item => ({
+      label: (item.textContent || "").trim(),
+      disabled: item.hasAttribute("disabled") || item.getAttribute("aria-disabled") === "true",
+    }));
+  })()`);
+}
+
+export async function browserClickRowMenuAction(browser, rowLabel, actionLabel) {
+  await browserOpenRowMoreMenu(browser, rowLabel);
+  await browser.cdp.eval(`(() => {
+    const menu = document.querySelector(${JSON.stringify(`[role="menu"][aria-label="${rowLabel} 操作菜单"]`)});
+    const item = [...menu.querySelectorAll('[role="menuitem"]')].find(el => (el.textContent || "").trim() === ${JSON.stringify(actionLabel)});
+    if (!item) throw new Error("未找到菜单项: " + ${JSON.stringify(actionLabel)});
+    item.click();
+  })()`);
+}
+
+export async function browserCloseOpenMenu(browser) {
+  await browser.cdp.eval(`(() => {
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  })()`);
+  await browser.waitFor("!document.querySelector('[role=\"menu\"]')");
+}
+
+export async function browserAssertBulkMoreMenuStates(browser, { partialLabel, allOnLabel, allOffLabel }) {
+  const partialItems = await browserOpenRowMoreMenu(browser, partialLabel);
+  const enableIdx = partialItems.findIndex(item => item.label === "在全部实例开启");
+  const disableIdx = partialItems.findIndex(item => item.label === "从全部实例关闭");
+  assert.ok(enableIdx >= 0 && disableIdx >= 0, "更多菜单必须同时提供全开与全关选项");
+  assert.ok(enableIdx < disableIdx, "「在全部实例开启」应排在「从全部实例关闭」上方");
+  assert.equal(partialItems[enableIdx].disabled, false);
+  assert.equal(partialItems[disableIdx].disabled, false);
+  await browserCloseOpenMenu(browser);
+
+  const allOnItems = await browserOpenRowMoreMenu(browser, allOnLabel);
+  assert.equal(allOnItems.find(i => i.label === "在全部实例开启")?.disabled, true);
+  assert.equal(allOnItems.find(i => i.label === "从全部实例关闭")?.disabled, false);
+  await browserCloseOpenMenu(browser);
+
+  const allOffItems = await browserOpenRowMoreMenu(browser, allOffLabel);
+  assert.equal(allOffItems.find(i => i.label === "在全部实例开启")?.disabled, false);
+  assert.equal(allOffItems.find(i => i.label === "从全部实例关闭")?.disabled, true);
+  await browserCloseOpenMenu(browser);
+  return { partialItems, enableIdx, disableIdx };
+}
+
+export async function browserClickMatrixCheckbox(browser, matchTerms) {
+  const terms = Array.isArray(matchTerms) ? matchTerms : [matchTerms];
+  await browser.cdp.eval(`(() => {
+    const terms = ${JSON.stringify(terms)};
+    const list = [...document.querySelectorAll('[role="checkbox"]')];
+    const target = list.find(el => {
+      const label = el.getAttribute("aria-label") || "";
+      return terms.every(t => label.includes(t));
+    });
+    if (!target) throw new Error("未找到复选框: " + terms.join(" & "));
+    target.click();
+  })()`);
 }

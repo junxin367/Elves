@@ -1,12 +1,43 @@
 id: js-lock-panel-push-motion
 valid:
-  - 'import { planWorkspacePushTransition } from "../ui/panel-push-motion.js";'
-  - 'const plan = planWorkspacePushTransition(workspace, { sidebarOpenBefore: false, sidebarOpenAfter: true });'
-  - 'const helper = { planWorkspacePushTransition() {} };'
-  - 'function planWorkspacePushTransitionExtra() {}'
-  - 'export { planWorkspacePushTransitionExtra } from "./other.js";'
+  - 'import { createPanelPushController, planWorkspacePushTransition } from "./canonical";'
+  - 'const result = createPanelPushController(input);'
+  - 'const createPanelPushController = 1;'
+  - 'const api = { createPanelPushController() { return true; } };'
+  - 'function createPanelPushControllerHelper(v) { return v; }'
 invalid:
-  - 'function planWorkspacePushTransition(workspace) { return workspace; }'
-  - 'const planWorkspacePushTransition = workspace => workspace;'
-  - 'export { planWorkspacePushTransition } from "../ui/panel-push-motion.js";'
-  - 'export { plan as planWorkspacePushTransition };'
+  - 'function createPanelPushController(v) { return v; }'
+  - 'export { createPanelPushController } from "./other.js";'
+  - 'export { alias as createPanelPushController };'
+  - 'function planWorkspacePushTransition(v) { return v; }'
+  - 'export { planWorkspacePushTransition } from "./other.js";'
+  - 'export { alias as planWorkspacePushTransition };'
+---
+id: ts-lock-panel-push-motion
+valid:
+  - 'import { createPanelPushController, planWorkspacePushTransition } from "./canonical";'
+  - 'const result = createPanelPushController(input);'
+  - 'declare function createPanelPushController(v: unknown): unknown;'
+  - 'export type { createPanelPushController } from "./types";'
+  - 'export { type createPanelPushController } from "./types";'
+  - 'function createPanelPushControllerHelper(v: unknown): unknown { return v; }'
+invalid:
+  - 'export function createPanelPushController(v: unknown): unknown { return v; }'
+  - 'const createPanelPushController = ((v: unknown) => v) as (x: unknown) => unknown;'
+  - 'export { createPanelPushController } from "./other";'
+  - 'export { alias as createPanelPushController };'
+  - 'export function planWorkspacePushTransition(v: unknown): unknown { return v; }'
+  - 'const planWorkspacePushTransition = ((v: unknown) => v) as (x: unknown) => unknown;'
+  - 'export { planWorkspacePushTransition } from "./other";'
+  - 'export { alias as planWorkspacePushTransition };'
+---
+id: tsx-lock-panel-push-motion
+valid:
+  - 'import { createPanelPushController, planWorkspacePushTransition } from "./canonical";'
+  - 'export function Demo() { return <div>{String(createPanelPushController(1))}</div>; }'
+  - 'export type { createPanelPushController } from "./types";'
+invalid:
+  - 'export function createPanelPushController(v: unknown) { return v; }'
+  - 'export const createPanelPushController = (v: unknown) => v;'
+  - 'export { createPanelPushController } from "./other";'
+  - 'export { alias as createPanelPushController };'

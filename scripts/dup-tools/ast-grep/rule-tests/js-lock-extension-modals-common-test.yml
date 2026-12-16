@@ -1,14 +1,43 @@
 id: js-lock-extension-modals-common
 valid:
-  - 'import { bindInputValue, createFieldSlot, serializeDraftSignature } from "./extension-modals-common.js";'
-  - 'const slot = createFieldSlot({ label: "名称", control });'
-  - 'const helpers = { createReservedError() { return null; } };'
-  - 'function createFieldSlotHelper(target) { return target; }'
-  - 'export { createFieldSlotHelper } from "./other.js";'
+  - 'import { initialEnabledInstanceSet, serializeDraftSignature } from "./canonical";'
+  - 'const result = initialEnabledInstanceSet(input);'
+  - 'const initialEnabledInstanceSet = 1;'
+  - 'const api = { initialEnabledInstanceSet() { return true; } };'
+  - 'function initialEnabledInstanceSetHelper(v) { return v; }'
 invalid:
-  - 'export function createFieldSlot(options) { return options; }'
-  - 'const bindInputValue = function (el, cb) { return [el, cb]; };'
-  - 'const createExtensionFormModal = opts => opts;'
-  - 'export { createFieldSlot } from "./extension-modals-common.js";'
-  - 'export { localSlot as createFieldSlot };'
-  - 'export { localFn as bindInputValue } from "./extension-modals-common.js";'
+  - 'function initialEnabledInstanceSet(v) { return v; }'
+  - 'export { initialEnabledInstanceSet } from "./other.js";'
+  - 'export { alias as initialEnabledInstanceSet };'
+  - 'function serializeDraftSignature(v) { return v; }'
+  - 'export { serializeDraftSignature } from "./other.js";'
+  - 'export { alias as serializeDraftSignature };'
+---
+id: ts-lock-extension-modals-common
+valid:
+  - 'import { initialEnabledInstanceSet, serializeDraftSignature } from "./canonical";'
+  - 'const result = initialEnabledInstanceSet(input);'
+  - 'declare function initialEnabledInstanceSet(v: unknown): unknown;'
+  - 'export type { initialEnabledInstanceSet } from "./types";'
+  - 'export { type initialEnabledInstanceSet } from "./types";'
+  - 'function initialEnabledInstanceSetHelper(v: unknown): unknown { return v; }'
+invalid:
+  - 'export function initialEnabledInstanceSet(v: unknown): unknown { return v; }'
+  - 'const initialEnabledInstanceSet = ((v: unknown) => v) as (x: unknown) => unknown;'
+  - 'export { initialEnabledInstanceSet } from "./other";'
+  - 'export { alias as initialEnabledInstanceSet };'
+  - 'export function serializeDraftSignature(v: unknown): unknown { return v; }'
+  - 'const serializeDraftSignature = ((v: unknown) => v) as (x: unknown) => unknown;'
+  - 'export { serializeDraftSignature } from "./other";'
+  - 'export { alias as serializeDraftSignature };'
+---
+id: tsx-lock-extension-modals-common
+valid:
+  - 'import { initialEnabledInstanceSet, serializeDraftSignature } from "./canonical";'
+  - 'export function Demo() { return <div>{String(initialEnabledInstanceSet(1))}</div>; }'
+  - 'export type { initialEnabledInstanceSet } from "./types";'
+invalid:
+  - 'export function initialEnabledInstanceSet(v: unknown) { return v; }'
+  - 'export const initialEnabledInstanceSet = (v: unknown) => v;'
+  - 'export { initialEnabledInstanceSet } from "./other";'
+  - 'export { alias as initialEnabledInstanceSet };'

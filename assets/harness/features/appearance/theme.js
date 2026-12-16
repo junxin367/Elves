@@ -7,10 +7,10 @@ import {
   appearanceContrastMax,
   appearanceContrastMin,
   appearanceThemes,
-  builtinThemesLoaded,
   cloneThemeColors,
-  defaultThemePresetId,
   fallbackThemePalette,
+  getDefaultThemePresetId,
+  isBuiltinThemesLoaded,
   listAppearanceThemes,
   loadBuiltinThemes,
   parseThemeDocument,
@@ -20,6 +20,7 @@ import {
   resetAppearanceThemeRegistry,
   resolveThemePalette,
   serializeThemeDocument,
+  themeRegistryState,
   upsertAppearanceTheme,
 } from "./theme-files.js";
 
@@ -30,10 +31,10 @@ export {
   appearanceContrastMax,
   appearanceContrastMin,
   appearanceThemes,
-  builtinThemesLoaded,
   cloneThemeColors,
-  defaultThemePresetId,
   fallbackThemePalette,
+  getDefaultThemePresetId,
+  isBuiltinThemesLoaded,
   listAppearanceThemes,
   loadBuiltinThemes,
   parseThemeDocument,
@@ -43,6 +44,7 @@ export {
   resetAppearanceThemeRegistry,
   resolveThemePalette,
   serializeThemeDocument,
+  themeRegistryState,
   upsertAppearanceTheme,
 };
 const APPEARANCE_COLOR_FIELDS = ["background", "foreground", "accent", "button"];
@@ -120,7 +122,7 @@ export function consumeRepairedThemeFallback() {
 // - 不经由 applyAppearance(true) 整条覆写，保留尚未迁移至共享设置的 conversationWidth/projectThreadLimit/sessionTypes/sessionInstances/sessionFilter 等旧字段；
 // - 仅在无 partial failure（全部内置主题就绪）时执行，防止弱网单文件失败永久抹除用户原选中主题与配色。
 export function persistLegacyPaletteOverrideMigration() {
-  if (!builtinThemesLoaded || !pendingLegacyPaletteOverrideMigration || !lastHydratedBuiltinPalettes) return false;
+  if (!isBuiltinThemesLoaded() || !pendingLegacyPaletteOverrideMigration || !lastHydratedBuiltinPalettes) return false;
   pendingLegacyPaletteOverrideMigration = false;
   try {
     const raw = localStorage.getItem("elves-web-appearance");
@@ -252,15 +254,16 @@ function applyPaletteOverrides(palettes, overrides, { allowUnregistered = false 
 function buildRegisteredPalettes() {
   const registeredIds = Object.keys(appearanceThemes);
   if (!registeredIds.length) {
-    return { [defaultThemePresetId]: cloneThemeColors(fallbackThemePalette) };
+    return { [getDefaultThemePresetId()]: cloneThemeColors(fallbackThemePalette) };
   }
   return Object.fromEntries(registeredIds.map(key => [key, cloneThemeColors(appearanceThemes[key].colors)]));
 }
 
 function activeDefaultThemeId() {
   const registeredIds = Object.keys(appearanceThemes);
-  if (Object.hasOwn(appearanceThemes, defaultThemePresetId)) return defaultThemePresetId;
-  return registeredIds[0] || defaultThemePresetId;
+  const presetId = getDefaultThemePresetId();
+  if (Object.hasOwn(appearanceThemes, presetId)) return presetId;
+  return registeredIds[0] || presetId;
 }
 
 export function hasSavedAppearancePalette() {
@@ -269,13 +272,14 @@ export function hasSavedAppearancePalette() {
 
 export function clearPendingThemeOverrides() {
   // 内置主题 JSON 尚未加载完成时保留空覆盖哨兵，防止后续 reconcile 把临时 fallbackThemePalette 误当用户自定义合并进默认主题。
-  pendingThemeHydration = builtinThemesLoaded ? null : emptyPendingThemeHydration();
-  appearancePalettesHydrated = builtinThemesLoaded;
-  lastHydratedBuiltinPalettes = builtinThemesLoaded ? buildRegisteredPalettes() : null;
+  const loaded = isBuiltinThemesLoaded();
+  pendingThemeHydration = loaded ? null : emptyPendingThemeHydration();
+  appearancePalettesHydrated = loaded;
+  lastHydratedBuiltinPalettes = loaded ? buildRegisteredPalettes() : null;
 }
 
 export function recordAppearanceColorOverride(presetId, mode, field, fieldValue) {
-  if (builtinThemesLoaded || !THEME_ID_PATTERN.test(String(presetId || "")) || !["light", "dark"].includes(mode)) return;
+  if (isBuiltinThemesLoaded() || !THEME_ID_PATTERN.test(String(presetId || "")) || !["light", "dark"].includes(mode)) return;
   if (!pendingThemeHydration) pendingThemeHydration = { savedPreset: presetId, overrides: {}, hasSavedPalette: true };
   pendingThemeHydration.hasSavedPalette = true;
   if (!pendingThemeHydration.overrides[presetId]) pendingThemeHydration.overrides[presetId] = {};
@@ -285,14 +289,15 @@ export function recordAppearanceColorOverride(presetId, mode, field, fieldValue)
 
 export function selectAppearanceThemePreset(presetId) {
   if (!THEME_ID_PATTERN.test(String(presetId || ""))) return false;
-  if (builtinThemesLoaded && !Object.hasOwn(appearanceThemes, presetId)) return false;
+  const loaded = isBuiltinThemesLoaded();
+  if (loaded && !Object.hasOwn(appearanceThemes, presetId)) return false;
   if (!appearance.palettes[presetId]) appearance.palettes[presetId] = resolveThemePalette(presetId);
-  if (builtinThemesLoaded && lastHydratedBuiltinPalettes && !lastHydratedBuiltinPalettes[presetId] && Object.hasOwn(appearanceThemes, presetId)) {
+  if (loaded && lastHydratedBuiltinPalettes && !lastHydratedBuiltinPalettes[presetId] && Object.hasOwn(appearanceThemes, presetId)) {
     lastHydratedBuiltinPalettes[presetId] = cloneThemeColors(appearanceThemes[presetId].colors);
   }
   appearance.themePreset = presetId;
   appearance.colors = appearance.palettes[presetId];
-  if (!builtinThemesLoaded) {
+  if (!loaded) {
     if (!pendingThemeHydration) pendingThemeHydration = { savedPreset: presetId, overrides: {}, hasSavedPalette: true };
     else {
       pendingThemeHydration.savedPreset = presetId;
@@ -403,10 +408,11 @@ export function defaultAppearance(theme = systemAppearanceTheme()) {
 }
 export function readAppearance() {
   const value = defaultAppearance();
+  const loaded = isBuiltinThemesLoaded();
   // 首次启动无本地存档时也必须显式记录空覆盖哨兵，避免主题 JSON 就绪后把临时 fallbackThemePalette 合并覆盖掉 Elver 真实配色。
-  pendingThemeHydration = builtinThemesLoaded ? null : emptyPendingThemeHydration();
-  appearancePalettesHydrated = builtinThemesLoaded;
-  lastHydratedBuiltinPalettes = builtinThemesLoaded ? buildRegisteredPalettes() : null;
+  pendingThemeHydration = loaded ? null : emptyPendingThemeHydration();
+  appearancePalettesHydrated = loaded;
+  lastHydratedBuiltinPalettes = loaded ? buildRegisteredPalettes() : null;
   repairedFallbackPollutedPalette = false;
   pendingLegacyPaletteOverrideMigration = false;
   try {
@@ -418,8 +424,8 @@ export function readAppearance() {
     if (["light", "dark"].includes(saved.theme)) value.theme = saved.theme;
     if (["auto", "manual"].includes(saved.themeMode)) value.themeMode = saved.themeMode;
     const extracted = extractSavedPaletteOverrides(saved);
-    if (!builtinThemesLoaded) pendingThemeHydration = extracted;
-    if (extracted.savedPreset && (Object.hasOwn(appearanceThemes, extracted.savedPreset) || !builtinThemesLoaded)) {
+    if (!loaded) pendingThemeHydration = extracted;
+    if (extracted.savedPreset && (Object.hasOwn(appearanceThemes, extracted.savedPreset) || !loaded)) {
       value.themePreset = extracted.savedPreset;
     }
     // 用户要求除外观外跨端共用；旧字段仅由迁移流程读取，不能在连接新服务前恢复成设备独有配置。
@@ -435,8 +441,8 @@ export function readAppearance() {
       value.fileReadingFontSize = Math.min(fileReadingFontMax, Math.max(fileReadingFontMin, saved.fileReadingFontSize));
     if (Number.isInteger(saved.liveThreadCacheLimit))
       value.liveThreadCacheLimit = Math.min(liveThreadCacheMax, Math.max(liveThreadCacheMin, saved.liveThreadCacheLimit));
-    const overridesToApply = builtinThemesLoaded ? sanitizeFallbackPollutedOverrides(extracted.overrides) : extracted.overrides;
-    applyPaletteOverrides(value.palettes, overridesToApply, { allowUnregistered: !builtinThemesLoaded });
+    const overridesToApply = loaded ? sanitizeFallbackPollutedOverrides(extracted.overrides) : extracted.overrides;
+    applyPaletteOverrides(value.palettes, overridesToApply, { allowUnregistered: !loaded });
     if (!value.palettes[value.themePreset]) value.palettes[value.themePreset] = resolveThemePalette(value.themePreset);
     value.colors = value.palettes[value.themePreset];
   } catch {}
@@ -462,8 +468,9 @@ export function localAppearance(value = appearance) {
     "backgroundFit",
   ];
   const record = Object.fromEntries(keys.map(key => [key, value[key]]));
+  const loaded = isBuiltinThemesLoaded();
   // 内置主题 JSON 尚未加载完成时，不把临时兜底色板固化写入 localStorage，仅持久化用户真实保存/修改过的配色覆盖。
-  if (!builtinThemesLoaded && value === appearance) {
+  if (!loaded && value === appearance) {
     record.palettes = pendingThemeHydration?.overrides || {};
     record.colors = pendingThemeHydration?.overrides?.[value.themePreset] || {};
     // 旧版存档在内置主题尚未加载前（pendingLegacyPaletteOverrideMigration === true）不写入未求差的全量色板到 customPaletteOverrides，
@@ -472,7 +479,7 @@ export function localAppearance(value = appearance) {
       record.customPaletteOverrides = pendingThemeHydration?.overrides || {};
     }
   } else if (
-    builtinThemesLoaded &&
+    loaded &&
     value === appearance &&
     typeof lastHydratedBuiltinPalettes !== "undefined" &&
     lastHydratedBuiltinPalettes &&
@@ -514,36 +521,68 @@ export function currentFileReadingFontSize() {
 export function currentAutomaticThemeLightLux() {
   return normalizeAutomaticThemeLightLux(appearance.automaticThemeLightLux);
 }
-export let ambientLightStatus = { supported: false, lux: null };
+export const ambientLightStatus = { supported: false, lux: null };
 export function setAmbientLightStatus(value) {
-  return (ambientLightStatus = value);
+  if (value && typeof value === "object") {
+    for (const key of Object.keys(ambientLightStatus)) {
+      if (!Object.hasOwn(value, key)) delete ambientLightStatus[key];
+    }
+    Object.assign(ambientLightStatus, value);
+  }
+  return ambientLightStatus;
 }
-export let syncAppearanceThemeControls = null;
+export const appearanceRuntime = {
+  syncAppearanceThemeControls: null,
+  remoteBackgroundOperation: 0,
+  remoteBackgroundBusy: false,
+  remoteBackgroundError: "",
+  automaticThemeCandidate: null,
+  automaticThemeLuxShift: 0,
+  automaticThemeLightDrop: 0,
+  automaticThemeShiftProbe: null,
+};
+export function getSyncAppearanceThemeControls() {
+  return appearanceRuntime.syncAppearanceThemeControls;
+}
 export function setSyncAppearanceThemeControls(value) {
-  return (syncAppearanceThemeControls = value);
+  return (appearanceRuntime.syncAppearanceThemeControls = value);
 }
-export let appearance = readAppearance();
+export const appearance = readAppearance();
 export function setAppearance(value) {
-  return (appearance = value);
+  if (value && typeof value === "object") {
+    for (const key of Object.keys(appearance)) {
+      if (!Object.hasOwn(value, key)) delete appearance[key];
+    }
+    Object.assign(appearance, value);
+  }
+  return appearance;
 }
 const remoteBackgroundKey = "remote-session";
 const remoteBackgroundMimes = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 export const remoteBackgroundDataPattern = /^data:image\/(?:png|jpeg|webp|gif);base64,[a-z0-9+/=]+$/i;
-export let remoteBackground = { dataUrl: "", name: "" };
+export const remoteBackground = { dataUrl: "", name: "" };
 export function setRemoteBackground(value) {
-  return (remoteBackground = value);
+  remoteBackground.dataUrl = typeof value?.dataUrl === "string" ? value.dataUrl : "";
+  remoteBackground.name = typeof value?.name === "string" ? value.name : "";
+  return remoteBackground;
 }
-export let remoteBackgroundOperation = 0;
+export function getRemoteBackgroundOperation() {
+  return appearanceRuntime.remoteBackgroundOperation;
+}
 export function setRemoteBackgroundOperation(value) {
-  return (remoteBackgroundOperation = value);
+  return (appearanceRuntime.remoteBackgroundOperation = value);
 }
-export let remoteBackgroundBusy = false;
+export function isRemoteBackgroundBusy() {
+  return appearanceRuntime.remoteBackgroundBusy;
+}
 export function setRemoteBackgroundBusy(value) {
-  return (remoteBackgroundBusy = value);
+  return (appearanceRuntime.remoteBackgroundBusy = value);
 }
-export let remoteBackgroundError = "";
+export function getRemoteBackgroundError() {
+  return appearanceRuntime.remoteBackgroundError;
+}
 export function setRemoteBackgroundError(value) {
-  return (remoteBackgroundError = value);
+  return (appearanceRuntime.remoteBackgroundError = value);
 }
 function openRemoteBackgroundDatabase() {
   return new Promise((resolve, reject) => {
@@ -634,21 +673,29 @@ const automaticThemeDarkLux = 10;
 // 单次正向屏幕补偿上限 20 lux（覆盖实测 8～14 lux 屏下过扣，避免手移开或开灯造成的大幅真实环境变化把阈值锁死）。
 const automaticThemeShiftWindowMs = 3000;
 const automaticThemeShiftMaxLux = 20;
-export let automaticThemeCandidate = null;
+export function getAutomaticThemeCandidate() {
+  return appearanceRuntime.automaticThemeCandidate;
+}
 export function setAutomaticThemeCandidate(value) {
-  return (automaticThemeCandidate = value);
+  return (appearanceRuntime.automaticThemeCandidate = value);
 }
-export let automaticThemeLuxShift = 0;
+export function getAutomaticThemeLuxShift() {
+  return appearanceRuntime.automaticThemeLuxShift;
+}
 export function setAutomaticThemeLuxShift(value) {
-  return (automaticThemeLuxShift = value);
+  return (appearanceRuntime.automaticThemeLuxShift = value);
 }
-export let automaticThemeLightDrop = 0;
+export function getAutomaticThemeLightDrop() {
+  return appearanceRuntime.automaticThemeLightDrop;
+}
 export function setAutomaticThemeLightDrop(value) {
-  return (automaticThemeLightDrop = value);
+  return (appearanceRuntime.automaticThemeLightDrop = value);
 }
-export let automaticThemeShiftProbe = null;
+export function getAutomaticThemeShiftProbe() {
+  return appearanceRuntime.automaticThemeShiftProbe;
+}
 export function setAutomaticThemeShiftProbe(value) {
-  return (automaticThemeShiftProbe = value);
+  return (appearanceRuntime.automaticThemeShiftProbe = value);
 }
 function automaticThemeThresholds() {
   const lightLux = currentAutomaticThemeLightLux();
@@ -656,14 +703,14 @@ function automaticThemeThresholds() {
   return {
     lightLux,
     darkLux: Math.min(automaticThemeDarkLux, lightLux - 1),
-    effectiveLightLux: lightLux + (appearance.theme === "dark" ? automaticThemeLuxShift : 0),
+    effectiveLightLux: lightLux + (appearance.theme === "dark" ? appearanceRuntime.automaticThemeLuxShift : 0),
   };
 }
 export function resetAutomaticThemeCompensation() {
-  automaticThemeCandidate = null;
-  automaticThemeLuxShift = 0;
-  automaticThemeLightDrop = 0;
-  automaticThemeShiftProbe = null;
+  appearanceRuntime.automaticThemeCandidate = null;
+  appearanceRuntime.automaticThemeLuxShift = 0;
+  appearanceRuntime.automaticThemeLightDrop = 0;
+  appearanceRuntime.automaticThemeShiftProbe = null;
 }
 export function automaticThemeAtNight(date = new Date()) {
   // 用户要求夜间按设备本地时间从 21:00（含）到次日 08:00（不含），21:00 前不按光照切换深色；白天不保留夜间采样补偿。
@@ -671,12 +718,12 @@ export function automaticThemeAtNight(date = new Date()) {
   return hour < 8 || hour >= 21;
 }
 export function observeAutomaticThemeShift(now, reason) {
-  const probe = automaticThemeShiftProbe;
+  const probe = appearanceRuntime.automaticThemeShiftProbe;
   if (!probe) return;
   const durationMs = Math.max(0, now - probe.since);
   const expectedTheme = probe.target === "light" ? "light" : "dark";
   if (appearance.theme !== expectedTheme || durationMs > automaticThemeShiftWindowMs) {
-    automaticThemeShiftProbe = null;
+    appearanceRuntime.automaticThemeShiftProbe = null;
     return;
   }
   if (reason !== "sensor" || !ambientLightStatus.supported || !Number.isFinite(ambientLightStatus.lux)) return;
@@ -686,17 +733,17 @@ export function observeAutomaticThemeShift(now, reason) {
     // 切浅色后若读数因屏下白屏扣光骤降但仍 > 0（未饱和归零），记录压低量供浅色态还原；
     // 若读数直接跌至 0（饱和截断），不盲目补偿，避免真正关灯时卡死浅色。
     const drop = ambientLightStatus.lux > 0 ? Math.min(automaticThemeShiftMaxLux, Math.max(0, probe.lux - ambientLightStatus.lux)) : 0;
-    if (probe.observed && drop === automaticThemeLightDrop) return;
+    if (probe.observed && drop === appearanceRuntime.automaticThemeLightDrop) return;
     probe.observed = true;
-    automaticThemeLightDrop = drop;
+    appearanceRuntime.automaticThemeLightDrop = drop;
     recordThemeDiagnostic("theme.calibration", { reason, phase: "after", previousLux: probe.lux, durationMs });
     return;
   }
   const rawShift = ambientLightStatus.lux - probe.lux;
   const shift = rawShift > 0 ? Math.min(automaticThemeShiftMaxLux, rawShift) : rawShift;
-  if (probe.observed && shift === automaticThemeLuxShift) return;
+  if (probe.observed && shift === appearanceRuntime.automaticThemeLuxShift) return;
   probe.observed = true;
-  automaticThemeLuxShift = shift;
+  appearanceRuntime.automaticThemeLuxShift = shift;
   recordThemeDiagnostic("theme.calibration", { reason, phase: "after", previousLux: probe.lux, durationMs });
 }
 // 切换诊断只观测、不推进主题判断。最多留 8 个观测点，回看最近 30 秒；无近期点时标注旧读数年龄。
@@ -713,7 +760,12 @@ function themeDiagnosticFields(extra = {}, sample = themeLightSamples.at(-1)) {
     themeMode: appearance.themeMode,
     themeSequence: themeDiagnosticSequence,
     ...automaticThemeThresholds(),
-    themeLuxShift: appearance.theme === "dark" ? automaticThemeLuxShift : automaticThemeLightDrop > 0 ? -automaticThemeLightDrop : 0,
+    themeLuxShift:
+      appearance.theme === "dark"
+        ? appearanceRuntime.automaticThemeLuxShift
+        : appearanceRuntime.automaticThemeLightDrop > 0
+          ? -appearanceRuntime.automaticThemeLightDrop
+          : 0,
     supported: sample?.supported ?? ambientLightStatus.supported,
     lux: sample ? sample.lux : ambientLightStatus.lux,
     previousLux: sample?.previousLux,
@@ -788,11 +840,11 @@ export function automaticAppearanceTheme(date = new Date(), currentTheme = appea
     const { lightLux, darkLux } = automaticThemeThresholds();
     let lux = ambientLightStatus.lux;
     if (currentTheme === "dark") {
-      lux = Math.max(0, lux - automaticThemeLuxShift);
-    } else if (currentTheme === "light" && lux > 0 && automaticThemeLightDrop > 0) {
+      lux = Math.max(0, lux - appearanceRuntime.automaticThemeLuxShift);
+    } else if (currentTheme === "light" && lux > 0 && appearanceRuntime.automaticThemeLightDrop > 0) {
       // 浅色非零读数补回切浅色后实测的白屏压低量，避免室内灯光下刚切浅色就误弹回深色；
       // 读数跌至 0（饱和暗区）时直接按 0 判定，确保关灯仍可切回深色。
-      lux += automaticThemeLightDrop;
+      lux += appearanceRuntime.automaticThemeLightDrop;
     }
     if (lux <= darkLux) return "dark";
     if (lux >= lightLux) return "light";

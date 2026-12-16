@@ -11,9 +11,12 @@ pre-commit:
       glob:
         - "assets/harness/**/*.js"
         - "scripts/**/*.{js,mjs}"
+        - "packages/**/*.{ts,tsx}"
+        - "apps/elves-workspace/src/**/*.{ts,tsx}"
       exclude:
         - "assets/harness/vendor/**"
         - "assets/harness/management/**"
+        - "assets/harness/app/**"
       run: npm --prefix apps/elves-management run format:staged
       fail_text: "存在未格式化的前端 JS 或脚本文件，请运行 `npm --prefix apps/elves-management run format:changed` 修复后重新暂存再提交。"
 
@@ -29,9 +32,12 @@ format-changed:
       glob:
         - "assets/harness/**/*.js"
         - "scripts/**/*.{js,mjs}"
+        - "packages/**/*.{ts,tsx}"
+        - "apps/elves-workspace/src/**/*.{ts,tsx}"
       exclude:
         - "assets/harness/vendor/**"
         - "assets/harness/management/**"
+        - "assets/harness/app/**"
       run: npm --prefix apps/elves-management run format:files -- {files}
 
     - name: biome-format-untracked
@@ -39,9 +45,12 @@ format-changed:
       glob:
         - "assets/harness/**/*.js"
         - "scripts/**/*.{js,mjs}"
+        - "packages/**/*.{ts,tsx}"
+        - "apps/elves-workspace/src/**/*.{ts,tsx}"
       exclude:
         - "assets/harness/vendor/**"
         - "assets/harness/management/**"
+        - "assets/harness/app/**"
       run: npm --prefix apps/elves-management run format:files -- {files}
 
     - name: rustfmt-tracked

@@ -821,6 +821,20 @@ export function clearHarnessCssCache() {
   defaultSheetCache = null;
 }
 
+const UI_STYLESHEET_PATHS = Object.freeze({
+  "ui-theme": resolve(import.meta.dirname, "../packages/elves-ui/src/styles/theme.css"),
+  "ui-workspace": resolve(import.meta.dirname, "../packages/elves-ui/src/styles/workspace.css"),
+  "app-workspace": resolve(import.meta.dirname, "../apps/elves-workspace/src/styles/workspace-app.css"),
+});
+
+export function loadUiStylesheet(name) {
+  const target = UI_STYLESHEET_PATHS[name];
+  if (!target) {
+    throw new Error(`未知工作区样式表标识：${name}`);
+  }
+  return loadHarnessCss(target);
+}
+
 export function loadHarnessCss(assetRoot = DEFAULT_ASSET_ROOT) {
   const target = resolve(assetRoot);
   const useDefaultCache = target === DEFAULT_ASSET_ROOT;

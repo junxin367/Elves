@@ -23,56 +23,38 @@ const activityLeaseMs = 30000;
 const optionalRetryMs = 5 * 60 * 1000;
 const maximumOptionalInterruptions = 2;
 const deferredResourcePaths = new Set([
-  "/markdown-renderer.js",
-  "/vendor/marked.esm.js",
-  "/vendor/dompurify.esm.js",
   "/vendor/mermaid.esm.js",
+  "/vendor/prosemirror.esm.js",
+  "/features/composer/prosemirror-prompt.js",
+  "/features/composer/file-mentions.js",
+  "/features/quotes/model.js",
+  "/file-reference.js",
+  "/skill-path.js",
+  "/session-status.js",
+  "/background-tasks.js",
   "/manifest.webmanifest",
   "/icons/elves-pwa-192.png",
   "/icons/elves-pwa-512.png",
   "/icons/elves-apple-touch-icon.png",
   "/icons/elves-login-logo.png",
-  "/features/appearance/dialog.js",
-  "/features/scheduled-tasks.js",
-  "/features/remote-access.js",
-  "/features/desktop-update.js",
-  "/features/approval-deck-render.js",
-  "/ui/image-zoom.js",
-  "/features/composer/prompt-optimization.js",
-  "/features/settings/conversation-naming.js",
-  "/features/settings/remote-settings.js",
-  "/features/settings/instance-api-settings.js",
-  "/features/settings/instance-settings-cache.js",
-  "/features/settings/instance-settings.js",
-  "/features/settings/extension-matrix-model.js",
-  "/features/settings/extension-modals-common.js",
-  "/features/settings/extension-settings-shell.js",
-  "/features/settings/mcp-header-model.js",
-  "/features/settings/mcp-modals.js",
-  "/features/settings/mcp-settings.js",
-  "/features/settings/skills-header-model.js",
-  "/features/settings/skills-modals.js",
-  "/features/settings/skills-settings.js",
-  "/ui/checkbox.js",
 ]);
+// 工作区 React 整壳产物（/app/workspace-islands.* 与 /app/chunks/*.js）随业务动态加载，
+// 全部归为延迟资源，避免阻塞远程网页/PWA 首屏 Service Worker 安装，同时保留首次访问与空闲后台缓存。
+function isDeferredResourcePath(path) {
+  return deferredResourcePaths.has(path) || path.startsWith("/app/");
+}
 const criticalResourceOrder = [
   "/",
   "/style.css",
   "/platform.js",
   "/pwa.js",
-  "/markdown.js",
   "/app.js",
   "/events-client.js",
   "/recovery-store.js",
-  "/attachments.js",
-  "/features/messages/message-actions.js",
   "/events-worker.js",
   "/channels.js",
   "/diagnostics.js",
-  "/session-tools.js",
-  "/session-files.js",
   "/workspace-preview.js",
-  "/session-menu.js",
 ];
 const recoveryPaths = new Set(["/cache-recovery.html", "/cache-recovery.js"]);
 const metadataPath = "/sw.js?__elves_cache_metadata=manifest";
@@ -499,10 +481,10 @@ async function notifyRecovery(path, error) {
   await notifyClients("recovery-required", `当前版本资源暂不可用，请保留输入内容后重试或重新打开页面。${error.message}`, path);
 }
 
-// 入口 app.js 拆分出的 ui/core/features/session-tools 模块与 themes/ 主题 JSON 同属首屏资源，按目录紧随入口下载，新增文件无需在此登记；
+// 入口 app.js 拆分出的 core/features 模块与 themes/ 主题 JSON 同属首屏资源，按目录紧随入口下载，新增文件无需在此登记；
 // styles/ 分层样式表由 /style.css 通过 @import 引入，按目录紧随 /style.css 优先下载；
 // 排序只影响后台安装的下载先后，清单中的非延后资源仍全部下载并校验。
-const criticalModuleDirectories = ["/ui/", "/core/", "/features/", "/themes/", "/session-tools/"];
+const criticalModuleDirectories = ["/core/", "/features/", "/themes/"];
 
 function requiredResources(manifest) {
   const styleRank = criticalResourceOrder.indexOf("/style.css");
@@ -513,7 +495,7 @@ function requiredResources(manifest) {
     if (path.startsWith("/styles/")) return styleRank + 0.5;
     return criticalModuleDirectories.some(directory => path.startsWith(directory)) ? entryRank + 0.5 : criticalResourceOrder.length;
   };
-  return manifest.files.filter(file => !deferredResourcePaths.has(file.path)).sort((first, second) => rank(first.path) - rank(second.path));
+  return manifest.files.filter(file => !isDeferredResourcePath(file.path)).sort((first, second) => rank(first.path) - rank(second.path));
 }
 
 async function installResources() {
@@ -640,7 +622,7 @@ async function cachedManifestResource(file, priority = "foreground") {
       const recovered = reused?.response || (await fetchVerifiedResource(file, resource.priority));
       try {
         await cache.put(file.path, recovered.clone());
-        if (deferredResourcePaths.has(file.path)) preparedOptionalPaths.add(file.path);
+        if (isDeferredResourcePath(file.path)) preparedOptionalPaths.add(file.path);
       } catch (error) {
         if (resource.priority === "foreground") await notifyClients("failed", `资源已校验，但无法保存离线缓存：${error.message}`, file.path);
       }
@@ -697,7 +679,7 @@ async function warmupRequiredResources() {
 
 async function prepareOptionalResources() {
   const manifest = await storedManifest();
-  const files = manifest.files.filter(file => deferredResourcePaths.has(file.path)).sort((first, second) => first.size - second.size);
+  const files = manifest.files.filter(file => isDeferredResourcePath(file.path)).sort((first, second) => first.size - second.size);
   for (const file of files) {
     if (preparedOptionalPaths.has(file.path) || Date.now() < (optionalRetryAt.get(file.path) || 0)) continue;
     try {

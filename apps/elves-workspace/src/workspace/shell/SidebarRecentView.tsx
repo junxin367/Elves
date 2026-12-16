@@ -1,0 +1,362 @@
+import { Button, type ContextMenuPoint, Icon, PopoverMenu, type PopoverMenuItem, Tooltip, cn } from "@elves/ui";
+import { type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import type { PreparedRecentSidebarView } from "../../stores/sidebarStore";
+import { EraserIcon, InstanceBackendIcon, SlidersHorizontalIcon } from "./ShellIcons";
+import { SidebarRowBadges } from "./SidebarRowBadges";
+import {
+  formatSidebarRelativeTime,
+  resolveSessionStatus,
+  resolveThreadProjectName,
+  resolveThreadSecondaryBadges,
+  type SidebarThreadEntry,
+  type ThreadDeletionRecord,
+} from "./shellModel";
+
+export interface SidebarRecentViewProps {
+  readonly view: PreparedRecentSidebarView;
+  readonly selectedThreadId: string | null;
+  readonly collapsedSectionIds: ReadonlySet<string>;
+  readonly searchActive: boolean;
+  readonly showPinned: boolean;
+  readonly showMultiInstanceBadge: boolean;
+  readonly readOnly: boolean;
+  /** W-02：侧栏行菜单按钮全局禁用态（readOnly || sidebarBusy || !anyBackendConnected），不受主会话局部只读连坐禁用 */
+  readonly rowMenuDisabled?: boolean;
+  readonly priorityClearing: boolean;
+  readonly priorityOptionsMenuOpen: boolean;
+  readonly priorityMenuItems: readonly PopoverMenuItem[];
+  readonly loadingMore: boolean;
+  readonly emptyState: ReactNode;
+  readonly getThreadDeletion: (threadId: string) => ThreadDeletionRecord | null;
+  readonly onToggleSection: (sectionKey: string) => void;
+  readonly onClearPriorityRead: (ids: readonly string[]) => void;
+  readonly onPriorityOptionsMenuOpenChange: (open: boolean) => void;
+  readonly onPriorityAreaHoverChange: (hovering: boolean, pointerType?: string) => void;
+  readonly onSidebarPressChange: (pressing: boolean) => void;
+  readonly onSelectThread: (thread: SidebarThreadEntry) => void;
+  readonly onOpenThreadContextMenu: (thread: SidebarThreadEntry, inPrioritySection: boolean, point: ContextMenuPoint) => void;
+  readonly onRowPointerDown: (event: ReactPointerEvent<HTMLElement>, openMenu: (point: ContextMenuPoint) => void, rowKey: string) => void;
+  readonly consumeSwallowedLongPressClick: (rowKey: string) => boolean;
+  readonly onShowMoreLocalRecent: () => void;
+  readonly onLoadMoreServer?: () => void;
+}
+
+interface RecentSectionHeaderProps {
+  readonly sectionKey: string;
+  readonly label: string;
+  readonly count: number;
+  readonly expanded: boolean;
+  readonly isPriority?: boolean;
+  readonly actions?: ReactNode;
+  readonly onToggle: () => void;
+}
+
+function RecentSectionHeader({ sectionKey, label, count, expanded, isPriority = false, actions, onToggle }: RecentSectionHeaderProps) {
+  return (
+    <div
+      data-section-header={sectionKey}
+      className={cn("flex min-h-[30px] items-center justify-between gap-1.5 px-1.5 pt-2 pb-1 select-none [-webkit-user-select:none]", isPriority && "pt-1")}
+    >
+      <button
+        type="button"
+        aria-expanded={expanded}
+        aria-label={`${label}分组`}
+        onClick={onToggle}
+        className="elves-focus-ring inline-flex min-w-0 flex-1 cursor-pointer items-center gap-1 rounded-[6px] border-0 bg-transparent px-1 py-0.5 text-left text-[length:var(--menu-description-font-size,11px)] font-medium text-muted hover:bg-[var(--sidebar-row-highlight,var(--hover))] hover:text-fg"
+      >
+        <Icon
+          name={expanded ? "chevronDown" : "chevronRight"}
+          size={11}
+          className="text-muted transition-transform duration-150 motion-reduce:transition-none"
+        />
+        <span className="truncate">{label}</span>
+        {count > 0 ? <span className="shrink-0 tabular-nums opacity-75">{count}</span> : null}
+      </button>
+      {actions ? <div className="flex shrink-0 items-center gap-0.5">{actions}</div> : null}
+    </div>
+  );
+}
+
+/**
+ * 侧栏「最近」视图渲染器：
+ * - 用户要求独立客户端、网页和 Android 共用优先事项。冷启动/恢复只投影服务名单；旧服务没有名单时只显示当前待处理会话，不伪造可写的共享状态。
+ * - 用户要求双滑杆图标固定在优先事项最右侧，清除已读紧邻其左侧；操作区不伸缩、不换行，标题可省略，清除按钮出现/消失时不能挪动最右侧入口；
+ * - 用户要求设置图标固定在最右侧，清除已读在其左侧；空优先事项也保留标题和入口。内部分组键沿用 list:priority，改名不清除已有折叠及优先事项状态。
+ * - 用户要求（2026-12-10）：在“状态优先”保护期（当前聚焦保位或切离/防抖宽限期，尚未沉至执行中/待处理会话之后）内，“移出分组”与“清除已读会话”同步保持不可用；正式下沉至已消除层时立即解锁。
+ * - 用户要求移出分组与清除已读会话响应快捷：服务端已核对并返回最新权威名单时直接应用到本地侧栏，跳过关键路径上的二次串行全量 loadSidebar。
+ * - 用户要求侧栏参考原版 Codex：悬停、当前选中和菜单展开共用文字基色的透明覆盖层，不重复叠加。
+ * - 用户要求选中会话时标题不额外加粗：最近、项目和置顶列表共用选中底色，文字继续继承原程序字重。
+ * - 用户要求项目名与日期分组参考 Codex 的辅助文字层级：共用前景色和对比度派生的 muted，禁止固定灰色。
+ * - 用户要求 Codex、Claude 与 Antigravity 列表均显示对应品牌，置顶不再用通用聊天图标；最近列表仅在标题行放图标，与项目/置顶列表共用 1em 尺寸、3px 间距和文字居中对齐规则。
+ * - 用户要求最近会话图标只占标题行；项目名与标题行同起点，不因图标预留额外一列。
+ * - 用户要求 PC 会话行仅 hover 时显示“…”；选中行或标题获得焦点不常显；键盘聚焦按钮（仅非 pointer 模态）、菜单已展开时保留入口，并与右侧执行/未读图标互斥。
+ */
+export function SidebarRecentView({
+  view,
+  selectedThreadId,
+  collapsedSectionIds,
+  searchActive,
+  showPinned,
+  showMultiInstanceBadge,
+  readOnly,
+  rowMenuDisabled = false,
+  priorityClearing,
+  priorityOptionsMenuOpen,
+  priorityMenuItems,
+  loadingMore,
+  emptyState,
+  getThreadDeletion,
+  onToggleSection,
+  onClearPriorityRead,
+  onPriorityOptionsMenuOpenChange,
+  onPriorityAreaHoverChange,
+  onSidebarPressChange,
+  onSelectThread,
+  onOpenThreadContextMenu,
+  onRowPointerDown,
+  consumeSwallowedLongPressClick,
+  onShowMoreLocalRecent,
+  onLoadMoreServer,
+}: SidebarRecentViewProps) {
+  const isSectionExpanded = (sectionKey: string) => searchActive || !collapsedSectionIds.has(sectionKey);
+
+  const renderRecentThreadRow = (thread: SidebarThreadEntry, scopeKey: string, inPrioritySection: boolean) => {
+    const rowKey = `${scopeKey}:${thread.id}`;
+    const status = resolveSessionStatus(thread);
+    const deletion = getThreadDeletion(thread.id);
+    const badges = resolveThreadSecondaryBadges(thread, { deletion });
+    const titleText = thread.title?.trim() || thread.id;
+    const projectName = resolveThreadProjectName(thread, view.projectNameById);
+    const timeText = formatSidebarRelativeTime(thread.recencyAt ?? thread.updatedAtMs ?? thread.updatedAt);
+    const isSelected = selectedThreadId === thread.id;
+    const openMenuAt = (point: ContextMenuPoint) => onOpenThreadContextMenu(thread, inPrioritySection, point);
+
+    const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+        event.preventDefault();
+        const rect = event.currentTarget.getBoundingClientRect();
+        openMenuAt({ x: Math.round(rect.right), y: Math.round(rect.bottom) });
+        return;
+      }
+      if (event.key === "Enter" || event.key === " ") {
+        if (event.target !== event.currentTarget) return;
+        event.preventDefault();
+        if (!badges.isDeletionLocked) onSelectThread(thread);
+      }
+    };
+
+    return (
+      <div
+        key={rowKey}
+        role="option"
+        tabIndex={0}
+        aria-selected={isSelected}
+        aria-current={isSelected ? "page" : undefined}
+        aria-disabled={badges.isDeletionLocked || undefined}
+        data-row-kind="thread"
+        data-thread-id={thread.id}
+        data-priority-row={inPrioritySection ? "true" : undefined}
+        data-deletion-locked={badges.isDeletionLocked ? "true" : undefined}
+        onClick={() => {
+          if (consumeSwallowedLongPressClick(rowKey)) return;
+          if (badges.isDeletionLocked) return;
+          onSelectThread(thread);
+        }}
+        onKeyDown={handleKeyDown}
+        onPointerDown={event => {
+          if (event.button === 0 && event.isPrimary) onSidebarPressChange(true);
+          onRowPointerDown(event, openMenuAt, rowKey);
+        }}
+        onPointerUp={() => onSidebarPressChange(false)}
+        onPointerCancel={() => onSidebarPressChange(false)}
+        onContextMenu={(event: ReactMouseEvent<HTMLDivElement>) => {
+          event.preventDefault();
+          event.stopPropagation();
+          openMenuAt({ x: event.clientX, y: event.clientY });
+        }}
+        className={cn(
+          "elves-focus-ring group/thread flex min-h-[46px] w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--radius-control,8px)] px-2 py-1.5 text-left text-[length:var(--control-font-size-sm,12px)] leading-[1.35] text-fg select-none [-webkit-user-select:none]",
+          "hover:bg-[var(--sidebar-row-highlight,var(--hover))]",
+          isSelected && "bg-[var(--sidebar-row-highlight,var(--hover))]",
+          badges.isDeletionLocked && "opacity-60",
+        )}
+      >
+        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <div className="flex min-w-0 items-center gap-[3px]">
+            {showMultiInstanceBadge && thread.backend ? (
+              <InstanceBackendIcon backend={thread.backend} size={12} className="size-[1em] text-muted opacity-80" />
+            ) : null}
+            <span className="min-w-0 flex-1 truncate">{titleText}</span>
+          </div>
+          <span className="truncate text-[length:var(--menu-description-font-size,11px)] leading-[1.2] text-muted">{projectName}</span>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          <SidebarRowBadges status={status} badges={badges} />
+          <div className="relative flex items-center justify-end">
+            {timeText ? (
+              <span className="text-[length:var(--menu-description-font-size,11px)] tabular-nums text-muted transition-opacity duration-150 group-hover/thread:opacity-0 group-focus-within/thread:opacity-0">
+                {timeText}
+              </span>
+            ) : null}
+            <button
+              type="button"
+              data-row-menu-button="true"
+              disabled={rowMenuDisabled}
+              aria-label={`会话「${titleText}」更多操作`}
+              onClick={event => {
+                event.preventDefault();
+                event.stopPropagation();
+                if (rowMenuDisabled) return;
+                const rect = event.currentTarget.getBoundingClientRect();
+                openMenuAt({ x: Math.round(rect.right), y: Math.round(rect.bottom) });
+              }}
+              className={cn(
+                "elves-focus-ring inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent p-0 text-muted opacity-0 transition-opacity duration-150 hover:bg-hover hover:text-fg focus-visible:opacity-100 group-hover/thread:opacity-100 disabled:cursor-not-allowed disabled:opacity-45",
+                timeText && "absolute right-0",
+              )}
+            >
+              <Icon name="moreHorizontal" size={14} />
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  const priorityExpanded = isSectionExpanded("list:priority");
+  const pinnedExpanded = isSectionExpanded("list:pinned");
+  const hasVisibleClearable = view.priorityThreads.some(thread => view.clearablePriorityIds.includes(thread.id));
+  const hasAnyRows = view.priorityThreads.length > 0 || view.pinnedThreads.length > 0 || view.dateGroups.length > 0;
+
+  return (
+    <div role="listbox" aria-label="最近会话列表" data-sidebar-view="recent" className="min-h-0 flex-1 overflow-y-auto px-1.5 py-1.5 [scrollbar-width:thin]">
+      {/* 1. 优先事项分组（list:priority）：空态仍保留标题与右侧工具入口；指针悬停保护延迟下沉 */}
+      <section
+        data-section-id="list:priority"
+        onPointerEnter={event => onPriorityAreaHoverChange(true, event.pointerType)}
+        onPointerMove={event => onPriorityAreaHoverChange(true, event.pointerType)}
+        onPointerLeave={event => onPriorityAreaHoverChange(false, event.pointerType)}
+      >
+        <RecentSectionHeader
+          sectionKey="list:priority"
+          label="优先事项"
+          count={view.priorityThreads.length}
+          expanded={priorityExpanded}
+          isPriority
+          onToggle={() => onToggleSection("list:priority")}
+          actions={
+            <>
+              {hasVisibleClearable ? (
+                <Tooltip content={priorityClearing ? "正在清除已读会话" : "清除已读会话"} side="bottom">
+                  <button
+                    type="button"
+                    data-priority-clear="true"
+                    disabled={priorityClearing || readOnly}
+                    aria-label={priorityClearing ? "正在清除已读会话" : "清除已读会话"}
+                    onClick={() => onClearPriorityRead(view.clearablePriorityIds)}
+                    className="elves-focus-ring inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent p-0 text-muted hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    <EraserIcon size={13} />
+                  </button>
+                </Tooltip>
+              ) : null}
+
+              <PopoverMenu
+                open={priorityOptionsMenuOpen}
+                onOpenChange={onPriorityOptionsMenuOpenChange}
+                items={priorityMenuItems}
+                searchMode="off"
+                menuLabel="优先事项更多功能"
+                side="bottom"
+                align="end"
+                className="min-w-[176px] sidebar-priority-options-popup"
+                trigger={
+                  <button
+                    type="button"
+                    data-priority-options="true"
+                    aria-label="优先事项更多功能"
+                    title="优先事项更多功能"
+                    className="elves-focus-ring inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent p-0 text-muted hover:bg-hover hover:text-fg"
+                  >
+                    <SlidersHorizontalIcon size={13} />
+                  </button>
+                }
+              />
+            </>
+          }
+        />
+        {priorityExpanded && view.priorityThreads.length > 0 ? (
+          <div className="flex flex-col gap-0.5">{view.priorityThreads.map(thread => renderRecentThreadRow(thread, "priority", true))}</div>
+        ) : null}
+      </section>
+
+      {/* 2. 可选置顶分组（list:pinned）：开启「显示置顶」时始终保留分组标题 */}
+      {showPinned ? (
+        <section data-section-id="list:pinned">
+          <RecentSectionHeader
+            sectionKey="list:pinned"
+            label="置顶"
+            count={view.pinnedThreads.length}
+            expanded={pinnedExpanded}
+            onToggle={() => onToggleSection("list:pinned")}
+          />
+          {pinnedExpanded && view.pinnedThreads.length > 0 ? (
+            <div className="flex flex-col gap-0.5">{view.pinnedThreads.map(thread => renderRecentThreadRow(thread, "pinned", false))}</div>
+          ) : null}
+        </section>
+      ) : null}
+
+      {/* 3. 日期分组（今天 / 昨天 / 前天 / 星期X / 历史） */}
+      {view.dateGroups.map(group => {
+        const sectionKey = `list:${group.key}`;
+        const expanded = isSectionExpanded(sectionKey);
+        return (
+          <section key={sectionKey} data-section-id={sectionKey}>
+            <RecentSectionHeader
+              sectionKey={sectionKey}
+              label={group.label}
+              count={group.items.length}
+              expanded={expanded}
+              onToggle={() => onToggleSection(sectionKey)}
+            />
+            {expanded ? <div className="flex flex-col gap-0.5">{group.items.map(thread => renderRecentThreadRow(thread, group.key, false))}</div> : null}
+          </section>
+        );
+      })}
+
+      {/* 4. 本地 +40 展开 / 服务端分页「加载更多会话」 */}
+      {view.hasMoreLocalRecent ? (
+        <div className="flex justify-center py-2">
+          <Button
+            variant="ghost"
+            size="sm"
+            compact
+            data-sidebar-show-more-recent="true"
+            onClick={onShowMoreLocalRecent}
+            className="border-0 text-[length:var(--control-font-size-sm,12px)] text-muted hover:bg-hover hover:text-fg"
+          >
+            显示更多会话
+          </Button>
+        </div>
+      ) : view.hasMoreServer && onLoadMoreServer ? (
+        <div className="flex justify-center py-2">
+          <Button
+            variant="ghost"
+            size="sm"
+            compact
+            loading={loadingMore}
+            disabled={loadingMore}
+            data-sidebar-load-more="true"
+            onClick={onLoadMoreServer}
+            className="border-0 text-[length:var(--control-font-size-sm,12px)] text-muted hover:bg-hover hover:text-fg"
+          >
+            加载更多会话
+          </Button>
+        </div>
+      ) : null}
+
+      {!hasAnyRows ? emptyState : null}
+    </div>
+  );
+}

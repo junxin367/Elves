@@ -2,7 +2,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import "./harness-test-safety.mjs";
-import { OWNERSHIP_RETRY_DELAY_MS, createSelectedThreadReconciler } from "../assets/harness/features/sidebar/selected-thread-reconcile.js";
+import { importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
+const { OWNERSHIP_RETRY_DELAY_MS, createSelectedThreadReconciler } = await importWorkspaceModule(
+  "apps/elves-workspace/src/protocol/sidebar/selected-thread-reconcile.ts",
+);
 
 const ID = "antigravity-a";
 

@@ -3,6 +3,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import "./harness-test-safety.mjs";
+import { runFrontendFormatCheck } from "./check-arch-ratchets.mjs";
 import { spawnHiddenSync } from "./hidden-process.mjs";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
@@ -10,16 +11,27 @@ const TEMP_ROOT = join(REPO_ROOT, "temp");
 const ROOT_BIOME_JSON = join(REPO_ROOT, "biome.json");
 
 function resolveBiomeCommand() {
+  const bases = ["node_modules", "apps/elves-management/node_modules"];
   if (process.platform === "win32") {
-    const nativeExe = join(REPO_ROOT, "apps/elves-management/node_modules/@biomejs/cli-win32-x64/biome.exe");
-    if (existsSync(nativeExe)) return { command: nativeExe, prefixArgs: [] };
+    for (const base of bases) {
+      const nativeExe = join(REPO_ROOT, base, "@biomejs/cli-win32-x64/biome.exe");
+      if (existsSync(nativeExe)) return { command: nativeExe, prefixArgs: [] };
+    }
+    for (const base of bases) {
+      const cmdBin = join(REPO_ROOT, base, ".bin/biome.cmd");
+      if (existsSync(cmdBin)) return { command: cmdBin, prefixArgs: [] };
+    }
     return {
-      command: join(REPO_ROOT, "apps/elves-management/node_modules/.bin/biome.cmd"),
+      command: join(REPO_ROOT, "node_modules/.bin/biome.cmd"),
       prefixArgs: [],
     };
   }
+  for (const base of bases) {
+    const bin = join(REPO_ROOT, base, ".bin/biome");
+    if (existsSync(bin)) return { command: bin, prefixArgs: [] };
+  }
   return {
-    command: join(REPO_ROOT, "apps/elves-management/node_modules/.bin/biome"),
+    command: join(REPO_ROOT, "node_modules/.bin/biome"),
     prefixArgs: [],
   };
 }
@@ -124,5 +136,46 @@ test("ARCH-R18: 仓库根目录 biome.json 可在真实 Git 副本中直接解�
     assert.equal(res.status, 0, `带 vcs 配置的 biome.json 应通过：${res.stdout}\n${res.stderr}`);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ARCH-R18: packages/ 与 apps/elves-workspace/src/ 已纳入 Biome 配置、脚本与棘轮门禁范围", () => {
+  const mgmtPkg = JSON.parse(readFileSync(join(REPO_ROOT, "apps/elves-management/package.json"), "utf8"));
+  for (const scriptKey of ["format", "format:check", "format:staged"]) {
+    const cmd = mgmtPkg.scripts?.[scriptKey] || "";
+    assert.ok(cmd.includes("packages"), `apps/elves-management/package.json scripts.${scriptKey} 必须包含 packages`);
+    assert.ok(cmd.includes("apps/elves-workspace/src"), `apps/elves-management/package.json scripts.${scriptKey} 必须包含 apps/elves-workspace/src`);
+  }
+
+  const workDir = createTempBiomeWorkspace();
+  try {
+    writeRel(workDir, "packages/elves-ui/src/sample-multi-stmt.ts", "const a: number = 1; const b: number = 2;\nexport { a, b };\n");
+    writeRel(workDir, "apps/elves-workspace/src/sample-multi-stmt.tsx", "export const Demo = () => { const a = 1; const b = 2; return a + b; };\n");
+
+    const checkRes = runBiome(["ci", "assets/harness", "scripts", "packages", "apps/elves-workspace/src"], workDir);
+    assert.notEqual(checkRes.status, 0, "packages/ 与 apps/elves-workspace/src/ 下的一行多语句必须被 biome ci 拦截");
+
+    const ratchetRes = runFrontendFormatCheck(workDir);
+    assert.equal(ratchetRes.ok, false, "runFrontendFormatCheck 必须拦截 packages/ 与 apps/elves-workspace/src/ 的未格式化文件");
+    assert.ok(
+      ratchetRes.unformattedFiles.includes("packages/elves-ui/src/sample-multi-stmt.ts"),
+      `应报告 packages 下的未格式化文件，实得：${ratchetRes.unformattedFiles.join(", ")}`,
+    );
+    assert.ok(
+      ratchetRes.unformattedFiles.includes("apps/elves-workspace/src/sample-multi-stmt.tsx"),
+      `应报告 apps/elves-workspace/src 下的未格式化文件，实得：${ratchetRes.unformattedFiles.join(", ")}`,
+    );
+
+    const writeRes = runBiome(["format", "--write", "assets/harness", "scripts", "packages", "apps/elves-workspace/src"], workDir);
+    assert.equal(writeRes.status, 0, `格式化应成功：${writeRes.stderr}`);
+
+    const cleanRatchetRes = runFrontendFormatCheck(workDir);
+    assert.equal(
+      cleanRatchetRes.ok,
+      true,
+      `格式化后 runFrontendFormatCheck 应通过：${cleanRatchetRes.toolError || cleanRatchetRes.unformattedFiles.join(", ")}`,
+    );
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
   }
 });

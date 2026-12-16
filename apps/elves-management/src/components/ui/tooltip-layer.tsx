@@ -225,7 +225,8 @@ export function TooltipLayer({ theme }: { theme: "dark" | "light" }) {
     document.addEventListener("focusin", handleFocusIn);
     document.addEventListener("focusout", handleFocusOut);
     document.addEventListener("pointerdown", handlePointerDown, true);
-    document.addEventListener("keydown", handleKeyDown);
+    // 捕获期监听 Escape，确保先于 Base UI Dialog 消费本次 Esc，避免单次 Esc 同时关闭 Tooltip 与模态弹窗（DESIGN.md 第 86 条）。
+    document.addEventListener("keydown", handleKeyDown, true);
     window.addEventListener("blur", hide);
     window.addEventListener("resize", updatePosition);
     window.addEventListener("scroll", updatePosition, true);
@@ -236,7 +237,7 @@ export function TooltipLayer({ theme }: { theme: "dark" | "light" }) {
       document.removeEventListener("focusin", handleFocusIn);
       document.removeEventListener("focusout", handleFocusOut);
       document.removeEventListener("pointerdown", handlePointerDown, true);
-      document.removeEventListener("keydown", handleKeyDown);
+      document.removeEventListener("keydown", handleKeyDown, true);
       window.removeEventListener("blur", hide);
       window.removeEventListener("resize", updatePosition);
       window.removeEventListener("scroll", updatePosition, true);

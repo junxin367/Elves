@@ -13,15 +13,17 @@ import { join, resolve } from "node:path";
 import { spawnHiddenSync } from "./hidden-process.mjs";
 
 const MAIN_REPO_ROOT = resolve(import.meta.dirname, "..");
-const AST_GREP_ENTRY_REL_PATH = "apps/elves-management/node_modules/@ast-grep/cli/ast-grep";
+const AST_GREP_ENTRY_CANDIDATES = ["node_modules/@ast-grep/cli/ast-grep", "apps/elves-management/node_modules/@ast-grep/cli/ast-grep"];
 
 export const DUPLICATE_LOCK_CONFIG_REL_PATH = "sgconfig.yml";
 
 export function resolveAstGrepEntry(repoRoot, options = {}) {
   if (options.astGrepEntry) return options.astGrepEntry;
   for (const rootDir of [resolve(repoRoot), MAIN_REPO_ROOT]) {
-    const candidate = join(rootDir, AST_GREP_ENTRY_REL_PATH);
-    if (existsSync(candidate)) return candidate;
+    for (const relPath of AST_GREP_ENTRY_CANDIDATES) {
+      const candidate = join(rootDir, relPath);
+      if (existsSync(candidate)) return candidate;
+    }
   }
   return null;
 }

@@ -5,7 +5,7 @@
  * 1. directInternalKeyAccess：动态解析 `crates/elves-protocol-types/src/internal_keys.rs` 中全部
  *    `pub const KEY_*: &str = "..."` 的常量名与键值，在 Rust 生产代码（排除测试、`#[cfg(test)]` 块
  *    及 5 个明确豁免模块）中统计两类出现：① 任意位置出现的常量名；② 与常量值相同的字符串字面量（含内嵌 JSON 键），目标 0；
- * 2. importFallbackChecks：统计 `assets/harness`（排除 `vendor/`、`management/`）中对相对路径模块导入
+ * 2. importFallbackChecks：统计 `assets/harness`（排除 `vendor/`、`management/`、`app/`）中对相对路径模块导入
  *    （命名导入、默认导入或 `import * as` 命名空间成员）做 `typeof … === "function"` / `!== "function"`
  *    或可选调用 `?.(` 的兜底写法，目标 0；
  * 3. retirementDeadlines：校验源码注释与 `docs/待跟进/架构优化方向索引.md` 退役清理台账中的退役期限
@@ -771,7 +771,7 @@ export function checkRetirementLedgerMarkdown(markdownText, fileRel, today, curr
   return { checkedRows, violations };
 }
 
-function walkSourceFiles(dir, predicate, ignored = new Set(["node_modules", "target", ".git", "dist", "vendor", "management"])) {
+function walkSourceFiles(dir, predicate, ignored = new Set(["node_modules", "target", ".git", "dist", "vendor", "management", "app"])) {
   const out = [];
   if (!existsSync(dir)) return out;
   const stack = [dir];

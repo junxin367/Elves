@@ -40,6 +40,8 @@ jobs:
                 !/(?:^|\/)(?:build|\.gradle|\.idea)\//.test(path) &&
                 !path.endsWith("/local.properties")) ||
               path.startsWith("assets/harness/") ||
+              path.startsWith("packages/elves-ui/") ||
+              path.startsWith("apps/elves-workspace/") ||
               /^scripts\/[^/]*android[^/]*\.ps1$/.test(path) ||
               path === "build.ps1" ||
               path === ".github/workflows/android-apk.yml" ||
@@ -59,6 +61,14 @@ jobs:
         uses: actions/checkout@v5
         with:
           persist-credentials: false
+      - name: Setup Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+      - name: Install frontend dependencies
+        run: npm ci
+      - name: Build workspace frontend
+        run: npm run workspace:build
       - name: Setup Java
         uses: actions/setup-java@v6
         with:
@@ -99,16 +109,20 @@ jobs:
         run: choco install nsis -y
 
       - name: Install frontend dependencies
-        working-directory: apps/elves-management
         run: npm ci
+
+      - name: Build workspace frontend
+        run: npm run workspace:build
 
       - name: 架构棘轮与格式门禁
         # 用户拍板 D4（2026-12-11 选项 A）与 ARCH-R18（D10）：在安装前端依赖后执行，随现有门禁步骤统一拦截 Rust 与前端格式回归；与 main-tests.yml 同步维护。
         run: node scripts/check-arch-ratchets.mjs
 
-      - name: TypeScript check
-        working-directory: apps/elves-management
-        run: npm run check
+      - name: Workspace TypeScript check
+        run: npm run workspace:check
+
+      - name: Management TypeScript check
+        run: npm --prefix apps/elves-management run check
 
       - name: Build frontend
         working-directory: apps/elves-management
@@ -131,13 +145,9 @@ jobs:
           cargo test -p elves-harness --lib
 
       - name: Harness 回归与证据校验测试
-        # 用户要求拆分后的前端测试并行执行：子文件命名 *.case.mjs 避免递归 *.test.mjs 默认发现双跑；
-        # CI 使用带引号的 glob 交由 Node 22 原生展开 20 个子文件（不可与总入口 harness-ui-state.test.mjs 同传）；
-        # ARCH-R29 将原 conversation-pane-parity.test.mjs 按业务场景拆为 5 个文件、单文件单浏览器复用并收敛真实等待后，
-        # 空载 20 线程实测扫频：conc=4 耗时 60.31s（峰值 4030MB）、conc=6 耗时 51.42s（峰值 5033MB）、conc=8 耗时 45.11s（峰值 5175MB）、conc=10 耗时 44.43s（峰值 6222MB），
-        # conc=8 位于耗时与内存拐点（较 conc=10 省约 1GB 内存且耗时仅差 0.7s，兼顾 16GB CI 主机余量）；与 main-tests.yml 同步维护。
-        # ARCH-R35 按最慢文件优先（LPT）排布清单顺序，让 8 个并发槽位从 t=0s 立刻启动最长耗时文件，消除队尾长尾波动；文件集合与 --test-concurrency=8 保持不变。
-        run: node --test --test-concurrency=8 scripts/conversation-pane-dom.test.mjs scripts/conversation-pane-parity-streaming.test.mjs scripts/conversation-pane-parity-lifecycle.test.mjs scripts/conversation-pane-parity-subagents.test.mjs scripts/conversation-pane-parity-receipts.test.mjs scripts/check-arch-ratchets.test.mjs scripts/conversation-pane-parity-composer.test.mjs scripts/html-preview.test.mjs scripts/harness-e2e-evidence.test.mjs scripts/dup-tools.test.mjs scripts/format-config.test.mjs scripts/harness-e2e-environment.test.mjs scripts/harness-e2e-receipt-driver.test.mjs "scripts/harness-ui-state/*.case.mjs" scripts/workspace-tabs.test.mjs scripts/harness-undeclared-names.test.mjs scripts/harness-test-infra.test.mjs scripts/harness-core-primitives.test.mjs scripts/sync-harness-preloads.test.mjs scripts/windows-remote-titlebar.test.mjs scripts/windows-remote-cache.test.mjs scripts/session-model.test.mjs scripts/selected-thread-reconcile.test.mjs scripts/conversation-pane.test.mjs scripts/hidden-process.test.mjs scripts/windowed-transcript.test.mjs scripts/user-message-nav.test.mjs scripts/desktop-update.test.mjs scripts/goal-completed-event.test.mjs scripts/extension-settings-shared.test.mjs scripts/mcp-settings.test.mjs scripts/menu-search-ime.test.mjs scripts/send-preferences.test.mjs scripts/sidebar-search-auto-close.test.mjs scripts/skills-settings.test.mjs scripts/file-mentions.test.mjs scripts/quote-references.test.mjs scripts/antigravity-pending-steering.test.mjs scripts/cross-device-recovery-audit.test.mjs scripts/network-probe.test.mjs scripts/object-capabilities.test.mjs scripts/priority-sort.test.mjs scripts/remote-access-primary-order.test.mjs scripts/send-timing.test.mjs scripts/session-active-sync.test.mjs scripts/manual-unread.test.mjs
+        # 前端测试统一使用 --test-concurrency=8 并按最慢文件优先（LPT）排布清单顺序（浏览器 E2E/DOM 回归优先占满 8 槽、纯单测填尾），
+        # 覆盖 React 19 工作区整壳与 Phase 0–5 全部模块、独立代理管理器 9 条真实 Chromium 行为回归、设置与协议/基建/门禁单测；与 main-tests.yml 同步维护。
+        run: node --test --test-concurrency=8 scripts/workspace-root-e2e.test.mjs scripts/manager-behavior-dom.test.mjs scripts/session-active-sync.test.mjs scripts/phase0-visual-baseline.test.mjs scripts/phase4-conversation-composer.test.mjs scripts/phase4-shell-sidebar.test.mjs scripts/phase4-workspace-reader.test.mjs scripts/phase3-settings.test.mjs scripts/phase3-scheduled-tasks.test.mjs scripts/phase3-remote-access.test.mjs scripts/phase2-datetime-contextmenu.test.mjs scripts/phase1-diff-and-panel.test.mjs scripts/phase1-incremental-markdown.test.mjs scripts/phase1-virtualization.test.mjs scripts/phase5-manager-unification.test.mjs scripts/workspace-tabs.test.mjs scripts/conversation-pane-dom.test.mjs scripts/conversation-pane.test.mjs scripts/windowed-transcript.test.mjs scripts/session-model.test.mjs scripts/mcp-settings.test.mjs scripts/skills-settings.test.mjs scripts/remote-access-primary-order.test.mjs scripts/send-preferences.test.mjs scripts/check-arch-ratchets.test.mjs scripts/harness-e2e-evidence.test.mjs scripts/dup-tools.test.mjs scripts/format-config.test.mjs scripts/harness-e2e-environment.test.mjs scripts/harness-e2e-receipt-driver.test.mjs scripts/harness-undeclared-names.test.mjs scripts/harness-test-infra.test.mjs scripts/sync-harness-preloads.test.mjs scripts/phase4-protocol-stores.test.mjs scripts/harness-core-primitives.test.mjs scripts/extension-settings-shared.test.mjs scripts/file-mentions.test.mjs scripts/quote-references.test.mjs scripts/object-capabilities.test.mjs scripts/network-probe.test.mjs scripts/windows-remote-titlebar.test.mjs scripts/windows-remote-cache.test.mjs scripts/hidden-process.test.mjs scripts/send-timing.test.mjs scripts/antigravity-pending-steering.test.mjs scripts/cross-device-recovery-audit.test.mjs scripts/desktop-update.test.mjs scripts/goal-completed-event.test.mjs scripts/html-preview.test.mjs scripts/manual-unread.test.mjs scripts/menu-search-ime.test.mjs scripts/priority-sort.test.mjs scripts/selected-thread-reconcile.test.mjs scripts/sidebar-search-auto-close.test.mjs scripts/user-message-nav.test.mjs
 
       - name: Build release binaries
         # Harness 与独立代理管理器分别构建，elves-unpack 仅用于安装阶段解压载荷；不再生成或上传便携版。

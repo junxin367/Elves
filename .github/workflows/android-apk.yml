@@ -11,6 +11,8 @@ on:
       - "!apps/elves-android/.gradle/**"
       - "!apps/elves-android/local.properties"
       - "assets/harness/**"
+      - "packages/elves-ui/**"
+      - "apps/elves-workspace/**"
       - "scripts/*android*.ps1"
       - "build.ps1"
       - ".github/workflows/android-apk.yml"
@@ -47,6 +49,14 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref }}
           persist-credentials: false
+      - name: Setup Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+      - name: Install frontend dependencies
+        run: npm ci
+      - name: Build workspace frontend
+        run: npm run workspace:build
       - name: Setup Java
         uses: actions/setup-java@v6
         with:
@@ -105,6 +115,14 @@ jobs:
           if ($missingSecrets.Count -gt 0) {
             throw "Release 构建缺少必需的 Actions secrets：$($missingSecrets -join ', ')"
           }
+      - name: Setup Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+      - name: Install frontend dependencies
+        run: npm ci
+      - name: Build workspace frontend
+        run: npm run workspace:build
       - name: Setup Java
         uses: actions/setup-java@v6
         with:

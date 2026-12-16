@@ -1,0 +1,124 @@
+/*
+ * Elves 现代设计系统语义令牌（Tailwind v4 @theme inline）。
+ * 直接映射运行时由 assets/harness/styles/tokens.css 与 features/appearance/apply.js 写入的 CSS 变量，
+ * 保证浅色、深色、自定义主题 JSON 及 300ms 整页主题过渡与现有工作区 100% 同帧一致。
+ */
+@theme inline {
+  --color-bg: var(--bg);
+  --color-side: var(--side);
+  --color-side-tint: var(--side-tint);
+  --color-composer: var(--composer-bg);
+  --color-composer-hover: var(--composer-hover);
+  --color-control: var(--control-bg);
+  --color-control-hover: var(--control-hover);
+  --color-surface: var(--control-bg);
+  --color-card: var(--appearance-card-bg);
+  --color-selected: var(--appearance-nav-selection);
+  --color-code: var(--code);
+  --color-hover: var(--hover);
+  --color-fg: var(--text);
+  --color-fg-secondary: var(--text-secondary);
+  --color-muted: var(--muted);
+  --color-line: var(--line);
+  --color-line-heavy: var(--line-heavy);
+  --color-menu-divider: var(--menu-divider);
+  --color-tooltip-bg: var(--tooltip-bg);
+  --color-tooltip-fg: var(--tooltip-text);
+
+  --color-accent: var(--accent);
+  --color-on-accent: var(--on-accent);
+  --color-accent-text: var(--accent-text);
+  --color-accent-solid: var(--accent-solid);
+  --color-accent-solid-hover: var(--accent-solid-hover);
+  --color-accent-solid-active: var(--accent-solid-active);
+  --color-accent-soft: var(--accent-soft);
+  --color-accent-soft-hover: var(--accent-soft-hover);
+  --color-accent-soft-active: var(--accent-soft-active);
+
+  --color-primary-bg: var(--primary-bg);
+  --color-primary-fg: var(--primary-text);
+  --color-primary-hover: var(--primary-hover);
+  --color-primary-active: var(--primary-active);
+
+  --color-button-bg: var(--surface-button-bg, var(--button-bg));
+  --color-button-fg: var(--surface-button-text, var(--button-text));
+  --color-button-hover: var(--surface-button-hover, var(--button-hover));
+  --color-button-active: var(--surface-button-active, var(--button-active));
+
+  --color-focus-ring: var(--focus-ring);
+  --color-selection-bg: var(--selection-bg);
+  --color-selection-fg: var(--selection-text);
+
+  --color-danger: var(--danger);
+  --color-danger-text: var(--danger-text);
+  --color-danger-solid: var(--danger-solid);
+  --color-danger-solid-hover: var(--danger-solid-hover);
+  --color-danger-solid-active: var(--danger-solid-active);
+  --color-on-danger-solid: var(--on-danger-solid);
+
+  --color-warning: var(--warning);
+  --color-warning-text: var(--warning-text);
+  --color-success: var(--green);
+  --color-success-text: var(--green-text);
+  --color-ok: var(--green-text);
+  --color-info: var(--info);
+  --color-skill: var(--skill);
+  --color-skill-text: var(--skill-text);
+  --color-file-mention: var(--file-mention-text);
+
+  --color-status-active: var(--session-status-active);
+  --color-status-occupied: var(--session-status-occupied);
+  --color-status-reply: var(--session-status-reply);
+  --color-status-scheduled: var(--session-status-scheduled);
+  --color-status-background: var(--session-status-background);
+
+  /* 显式锁定 Tailwind v4 间距步进为 4px（与 manager-theme.css 对齐）：
+   * 工作区 tokens.css 将 html 根字号设为 var(--font-size)（默认 14px 且随外观字号缩放），
+   * 若沿用 Tailwind 默认 --spacing: 0.25rem，全站按钮高度（32/36/40px）与间距将缩水 12.5%（变 28/31.5/35px）并随字号变形。 */
+  --spacing: 4px;
+
+  /* 与 assets/harness/styles/tokens.css 保持一致字面量，严禁写 --radius-control: var(--radius-control, 8px) 造成 CSS 自定义属性自引用失效。 */
+  --radius-control: 8px;
+  --radius-popup: 12px;
+  --radius-dialog: 14px;
+
+  --shadow-menu: var(--menu-shadow);
+  --shadow-confirmation: var(--confirmation-shadow);
+
+  --font-sans: var(--ui-font-family, Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif);
+  --font-mono: var(--code-font-family, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+
+  --z-sidebar: var(--layer-sidebar, 20);
+  --z-menu: var(--layer-menu, 200);
+  --z-tooltip: 300;
+  --z-overlay: var(--layer-overlay, 400);
+  --z-modal: var(--layer-modal, 500);
+  /* 弹窗 / 手机独立整页内部 Portal 浮层层级：基于 --z-modal 自动派生，兼顾主工作区(500)与代理管理器(20000)且低于 --z-toast */
+  --z-modal-menu: calc(var(--z-modal, 500) + 20);
+  --z-modal-tooltip: calc(var(--z-modal, 500) + 40);
+  --z-toast: var(--layer-toast, 600);
+}
+
+/* 脱离 tokens.css 独立挂载 @elves/ui 时为主按钮提供零特异性亮/暗色兜底，绝不覆写主题引擎与 tokens.css 声明 */
+:where(:root) {
+  --button-bg: var(--primary-bg, #1f1f1f);
+  --button-text: var(--primary-text, #ffffff);
+  --button-hover: var(--primary-hover, #333333);
+  --button-active: var(--primary-active, #404040);
+}
+
+@media (prefers-color-scheme: dark) {
+  :where(:root:not([data-theme="light"])) {
+    --button-bg: var(--primary-bg, #ededed);
+    --button-text: var(--primary-text, #171717);
+    --button-hover: var(--primary-hover, #dcdcdc);
+    --button-active: var(--primary-active, #cccccc);
+  }
+}
+
+:where(:root[data-theme="dark"]) {
+  --button-bg: var(--primary-bg, #ededed);
+  --button-text: var(--primary-text, #171717);
+  --button-hover: var(--primary-hover, #dcdcdc);
+  --button-active: var(--primary-active, #cccccc);
+}

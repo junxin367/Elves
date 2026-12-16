@@ -7,7 +7,7 @@ import { resolve } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
-import { mockModules } from "./harness-ui-state/modules.mjs";
+import { importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
 const base = new URL("../apps/elves/", import.meta.url);
 const WEB_ROOT = resolve(import.meta.dirname, "../apps/elves/web");
@@ -109,73 +109,108 @@ test("独立窗口的原生标题跟随页面标题，主窗口保持程序标�
 });
 
 test("会话窗口页面标题同步顶部会话标题，重命名、切换和重建界面后继续有效", async () => {
-  const withTitleSync = async ({ sessionWindow, heading }, fn) => {
-    const observers = [];
-    class FakeObserver {
-      constructor(callback) {
-        this.callback = callback;
-        this.target = null;
-        observers.push(this);
-      }
-      observe(target) {
-        this.target = target;
-      }
-      disconnect() {
-        this.target = null;
-      }
-    }
-    const host = {};
-    let current = heading;
-    const document = {
-      title: "Elves · 远程会话",
-      documentElement: { dataset: sessionWindow ? { sessionWindow: "true" } : {} },
-      getElementById: id => (id === "app" ? host : id === "thread-title" ? current : null),
-    };
-    return withHarnessMocks(
-      mockModules(["coreState", "paneRegistry", "util", "platform", "api", "capabilities", "promptEditor"]),
-      async loader => {
-        const { installSessionWindowTitleSync } = await loader.importModule("features/session/side-panel.js");
-        installSessionWindowTitleSync();
-        const fire = target => observers.filter(observer => observer.target === target).forEach(observer => observer.callback());
-        return fn({
-          document,
-          host,
-          fire,
-          replace: next => {
-            current = next;
-            fire(host);
-          },
-        });
-      },
-      { globals: { document, MutationObserver: FakeObserver } },
-    );
-  };
+  const { resolveSessionWindowDocumentTitle } = await importWorkspaceModule("apps/elves-workspace/src/workspace/workspaceViewProjectors.ts");
+  const fallbackTitle = "Elves · 远程会话";
 
   // 普通网页或 PC 主页面不是独立会话窗口，不改页面标题。
-  await withTitleSync({ sessionWindow: false, heading: { textContent: "不应显示" } }, normal => {
-    assert.equal(normal.document.title, "Elves · 远程会话");
-  });
+  assert.equal(resolveSessionWindowDocumentTitle({ isSessionWindow: false, authenticated: true, title: "不应显示", fallbackTitle }), fallbackTitle);
 
-  const heading = { textContent: "远程会话" };
-  await withTitleSync({ sessionWindow: true, heading }, page => {
-    assert.equal(page.document.title, "Elves · 远程会话", "默认标题保留页面原标题");
-    heading.textContent = "  修复登录 ";
-    page.fire(heading);
-    assert.equal(page.document.title, "修复登录 · Elves");
-    heading.textContent = "重命名后的会话";
-    page.fire(heading);
-    assert.equal(page.document.title, "重命名后的会话 · Elves");
-    // shell() 重建 #app 后重新绑定新的标题元素，旧元素的变化不再影响页面标题。
-    const rebuilt = { textContent: "另一会话" };
-    page.replace(rebuilt);
-    assert.equal(page.document.title, "另一会话 · Elves");
-    heading.textContent = "旧元素";
-    page.fire(heading);
-    assert.equal(page.document.title, "另一会话 · Elves");
-    // 退出登录或标题元素消失时回到页面原标题。
-    page.replace(null);
-    assert.equal(page.document.title, "Elves · 远程会话");
-  });
+  // 独立会话窗口下：默认占位保留页面原标题，具体会话标题与重命名/切换实时同步，退出登录或无标题时回到原标题。
+  assert.equal(
+    resolveSessionWindowDocumentTitle({ isSessionWindow: true, authenticated: true, title: "远程会话", fallbackTitle }),
+    fallbackTitle,
+    "默认标题保留页面原标题",
+  );
+  assert.equal(resolveSessionWindowDocumentTitle({ isSessionWindow: true, authenticated: true, title: "  修复登录 ", fallbackTitle }), "修复登录 · Elves");
+  assert.equal(
+    resolveSessionWindowDocumentTitle({ isSessionWindow: true, authenticated: true, title: "重命名后的会话", fallbackTitle }),
+    "重命名后的会话 · Elves",
+  );
+  assert.equal(resolveSessionWindowDocumentTitle({ isSessionWindow: true, authenticated: true, title: "另一会话", fallbackTitle }), "另一会话 · Elves");
+  assert.equal(
+    resolveSessionWindowDocumentTitle({ isSessionWindow: true, authenticated: false, title: "另一会话", fallbackTitle }),
+    fallbackTitle,
+    "退出登录时回到页面原标题",
+  );
+  assert.equal(
+    resolveSessionWindowDocumentTitle({ isSessionWindow: true, authenticated: true, title: null, fallbackTitle }),
+    fallbackTitle,
+    "无会话标题时回到页面原标题",
+  );
+
+  // 校验生产根组件 WorkspaceRootApp 已接入 resolveSessionWindowDocumentTitle 同步 document.title，
+  // 并通过真实加载 assets/harness/app.js 验证独立会话窗口参数解析与 dataset.sessionWindow 标记行为。
+  const rootAppSrc = await readFile(new URL("../apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx", import.meta.url), "utf8");
+  assert.match(rootAppSrc, /resolveSessionWindowDocumentTitle\(/);
+  assert.match(rootAppSrc, /document\.title\s*=\s*resolveSessionWindowDocumentTitle\(/);
+
+  let mountedDeps = null;
+  const nativeSetTimeout = globalThis.setTimeout;
+  const nativeSetInterval = globalThis.setInterval;
+  const scheduledTimers = new Set();
+  const trackTimer = id => {
+    id?.unref?.();
+    scheduledTimers.add(id);
+    return id;
+  };
+  const docEl = { dataset: {}, style: { setProperty() {}, removeProperty() {} }, classList: { add() {}, remove() {}, toggle() {} } };
+  const fakeWindow = {
+    location: { search: "?sessionWindow=1&thread=thread-win-1", origin: "http://127.0.0.1:45223", protocol: "http:" },
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {},
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    __ELVES_CLIENT__: { open() {} },
+  };
+  fakeWindow.top = fakeWindow;
+  const fakeDocument = {
+    documentElement: docEl,
+    head: { appendChild() {}, querySelector: () => null },
+    body: { classList: { add() {}, remove() {}, toggle() {} } },
+    getElementById: id => (id === "app" ? { replaceChildren() {} } : null),
+    querySelector: () => null,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  try {
+    await withHarnessMocks(
+      {
+        "app/workspace-islands.js": {
+          createProseMirrorPromptEditor: () => null,
+          mountWorkspaceRoot: (_root, deps) => {
+            mountedDeps = deps;
+          },
+        },
+      },
+      async loader => {
+        await loader.importModule("app.js");
+        await nextTurn();
+      },
+      {
+        globals: {
+          window: fakeWindow,
+          document: fakeDocument,
+          location: fakeWindow.location,
+          addEventListener: () => {},
+          removeEventListener: () => {},
+          matchMedia: fakeWindow.matchMedia,
+          localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+          sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+          __ELVES_CLIENT__: fakeWindow.__ELVES_CLIENT__,
+          setTimeout: (fn, ms, ...args) => trackTimer(nativeSetTimeout(fn, ms, ...args)),
+          setInterval: (fn, ms, ...args) => trackTimer(nativeSetInterval(fn, ms, ...args)),
+        },
+      },
+    );
+  } finally {
+    for (const id of scheduledTimers) {
+      clearTimeout(id);
+      clearInterval(id);
+    }
+  }
+  assert.equal(docEl.dataset.sessionWindow, "true", "独立会话窗口启动时必须设置 dataset.sessionWindow=true");
+  assert.equal(mountedDeps?.isSessionWindow, true, "app.js 必须向 WorkspaceRootApp 透传 isSessionWindow=true");
+  assert.equal(mountedDeps?.initialThreadId, "thread-win-1", "app.js 必须向 WorkspaceRootApp 透传 initialThreadId");
 });
 
 test("外观连续变化合并为最新颜色并串行同步，模式来自实际页面", async () => {

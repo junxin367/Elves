@@ -1,0 +1,492 @@
+import { formatDuration, formatDurationMs, formatExactTokenCount, formatTokenCount, isValidNonNegativeNumber } from "../../../../../assets/harness/format.js";
+import { readMainSessionState } from "../core/pane-registry";
+import { getNativeConnectionVersion, getPageLeaving, session } from "../core/state";
+import { activeBackend, privateInputScope } from "../session/capabilities";
+import { activeInstanceId } from "../session/instances";
+import { currentThreadDisplay } from "../session/thread-cache";
+
+export let contextUsageTip: any = null;
+let contextUsageHover: any = null;
+export let composerMetricsState: any = null;
+export function setComposerMetricsState(value?: any): any {
+  return (composerMetricsState = value);
+}
+export function composerMetricsHasTurn(value?: any): any {
+  return ["tokensPerSecond", "steps", "turnTokens"].some((key: any) => isValidNonNegativeNumber(value?.[key]));
+}
+// 用户要求（2026-12-09）：「模型耗时」卡片只显示纯耗时数值，不附带括号内的计步或来源说明，避免撑宽卡片或折行。
+export function composerRequestDuration(metrics?: any): any {
+  if (!(metrics?.requestDurationMs > 0) || !(metrics.timedRequests > 0)) return null;
+  return formatDurationMs(metrics.requestDurationMs);
+}
+// 计步覆盖范围与代理/客户端计时来源仅保留在无障碍说明中（与工具耗时规范一致）。
+export function composerRequestDurationDetail(metrics?: any): any {
+  if (!(metrics?.requestDurationMs > 0) || !(metrics.timedRequests > 0)) return null;
+  const detail: any = [];
+  if (!Number.isSafeInteger(metrics.steps)) detail.push(`已计 ${metrics.timedRequests} 笔，总步数未知，${formatTokenCount(metrics.timedOutputTokens)} 输出`);
+  else if (metrics.steps > metrics.timedRequests)
+    detail.push(`${metrics.timedRequests}/${metrics.steps}步，${formatTokenCount(metrics.timedOutputTokens)} 输出`);
+  const source: any = ({ client: "客户端计时", proxy: "代理计时", mixed: "代理与客户端计时" } as any)[metrics.requestTimingSource];
+  if (source) detail.push(source);
+  return detail.length ? `模型耗时 ${formatDurationMs(metrics.requestDurationMs)}（${detail.join("；")}）` : null;
+}
+function normalizeComposerBilling(value?: any): any {
+  if (!value || !Array.isArray(value.rows) || value.rows.length > 6) return null;
+  const kinds: any = ["input", "output", "cacheRead", "cacheWrite5m", "cacheWrite1h", "cacheWrite"];
+  const rows: any = [],
+    seen = new Set<any>();
+  for (const row of value.rows) {
+    if (!kinds.includes(row?.kind) || seen.has(row.kind) || !Number.isSafeInteger(row.tokens) || row.tokens < 0) return null;
+    seen.add(row.kind);
+    rows.push({ kind: row.kind, tokens: row.tokens, costUsd: isValidNonNegativeNumber(row.costUsd) ? row.costUsd : null });
+  }
+  const totalTokens: any = Number.isSafeInteger(value.totalTokens) && value.totalTokens >= 0 ? value.totalTokens : null;
+  const complete: any =
+    totalTokens != null && rows.reduce((sum: any, row: any) => sum + row.tokens, 0) === totalTokens && rows.every((row: any) => row.costUsd != null);
+  return {
+    models: Array.isArray(value.models)
+      ? [...new Set<any>(value.models.filter((model: any) => typeof model === "string" && model.trim() && model.length <= 256))].slice(0, 16)
+      : [],
+    rows,
+    totalTokens,
+    totalCostUsd: complete && isValidNonNegativeNumber(value.totalCostUsd) ? value.totalCostUsd : null,
+    sessionTotalCostUsd: isValidNonNegativeNumber(value.sessionTotalCostUsd) ? value.sessionTotalCostUsd : null,
+  };
+}
+export function normalizeComposerMetrics(value?: any, previous: any = null): any {
+  if (
+    !value ||
+    !["codex-rollout", "codex-side", "claude-native", "antigravity-acp"].includes(value.source) ||
+    typeof value.turnId !== "string" ||
+    value.turnId.length > 120
+  )
+    return null;
+  const result: any = { source: value.source, turnId: value.turnId };
+  if (value.totalIncomplete === true) result.totalIncomplete = true;
+  for (const key of [
+    "inputTokens",
+    "outputTokens",
+    "cachedInputTokens",
+    "turnTokens",
+    "steps",
+    "totalTokens",
+    "durationMs",
+    "generationDurationMs",
+    "requestDurationMs",
+    "timedOutputTokens",
+    "timedRequests",
+    "avgFirstTokenMs",
+    "firstTokenMs",
+    "cacheExpiresAtMs",
+    "cacheObservedAtMs",
+    "cacheTtlMs",
+  ])
+    result[key] = isValidNonNegativeNumber(value[key]) && (key === "requestDurationMs" || Number.isSafeInteger(value[key])) ? value[key] : null;
+  // 只恢复能对账的请求速度；旧缓存即使有 tokensPerSecond，也可能来自不完整的可见输出区间。
+  const isCodex: any = result.source === "codex-rollout" || result.source === "codex-side";
+  // 代理耗时一直来自上游；旧客户端缓存可能含超时后积压的钩子，只有带往返确认的 v3 才可恢复。
+  const validSource: any =
+    value.requestTimingSource === "proxy" || (value.requestTimingVersion === 3 && ["client", "mixed"].includes(value.requestTimingSource));
+  const rate = (result.timedOutputTokens * 1000) / result.requestDurationMs;
+  result.tokensPerSecond =
+    result.turnId &&
+    result.requestDurationMs > 0 &&
+    result.timedRequests > 0 &&
+    result.timedOutputTokens != null &&
+    (!isCodex || validSource) &&
+    isValidNonNegativeNumber(rate)
+      ? rate
+      : null;
+  if (result.tokensPerSecond != null && isCodex) {
+    result.requestTimingSource = value.requestTimingSource;
+    if (value.requestTimingVersion === 3) result.requestTimingVersion = 3;
+  }
+  if (result.tokensPerSecond == null) {
+    result.requestDurationMs = result.timedRequests = result.timedOutputTokens = result.avgFirstTokenMs = null;
+  }
+  // 用户要求（2026-12-10）：保留后端按会话内各有效轮次输出速度算术平均计算出的平均速度与参与轮数（单轮有效时同样显示；排除 0 速度）。
+  const avgSpeedTurns: any = Number.isSafeInteger(value.avgSpeedTurns) && value.avgSpeedTurns > 0 ? value.avgSpeedTurns : null;
+  result.avgTokensPerSecond =
+    avgSpeedTurns != null && isValidNonNegativeNumber(value.avgTokensPerSecond) && value.avgTokensPerSecond > 0 ? value.avgTokensPerSecond : null;
+  result.avgSpeedTurns = result.avgTokensPerSecond != null ? avgSpeedTurns : null;
+  // 后端瞬态读库失败（如 WAL/SHM 切换瞬间、跨提交放弃或 WSL 探针超时）不等于“已确认无计时”：
+  // 仅当后端显式标记 requestTimingUnavailable、同来源同轮次且未发生步数/用量回退时，沿用上次已确认的速度与耗时，
+  // 避免速度在瞬态波动期闪隐；新轮次、回退或后端已确认空计时（无该标记）均不沿用。
+  if (value.requestTimingUnavailable === true && previous?.source === result.source && result.turnId && previous.turnId === result.turnId) {
+    const noTurnRewind: any =
+      (result.steps == null || previous.steps == null || result.steps >= previous.steps) &&
+      (result.turnTokens == null || previous.turnTokens == null || result.turnTokens >= previous.turnTokens) &&
+      (result.totalTokens == null || previous.totalTokens == null || result.totalTokens >= previous.totalTokens);
+    if (noTurnRewind) {
+      if (
+        result.tokensPerSecond == null &&
+        isValidNonNegativeNumber(previous.tokensPerSecond) &&
+        previous.requestDurationMs > 0 &&
+        previous.timedRequests > 0 &&
+        previous.timedOutputTokens != null
+      ) {
+        result.tokensPerSecond = previous.tokensPerSecond;
+        result.requestDurationMs = previous.requestDurationMs;
+        result.timedRequests = previous.timedRequests;
+        result.timedOutputTokens = previous.timedOutputTokens;
+        if (isValidNonNegativeNumber(previous.avgFirstTokenMs)) result.avgFirstTokenMs = previous.avgFirstTokenMs;
+        if (isCodex && previous.requestTimingSource) {
+          result.requestTimingSource = previous.requestTimingSource;
+          if (previous.requestTimingVersion === 3) result.requestTimingVersion = 3;
+        }
+      }
+      if (
+        result.avgTokensPerSecond == null &&
+        result.totalIncomplete !== true &&
+        isValidNonNegativeNumber(previous.avgTokensPerSecond) &&
+        previous.avgTokensPerSecond > 0 &&
+        Number.isSafeInteger(previous.avgSpeedTurns) &&
+        previous.avgSpeedTurns > 0 &&
+        Number.isSafeInteger(result.totalTokens) &&
+        Number.isSafeInteger(previous.totalTokens) &&
+        result.totalTokens >= previous.totalTokens
+      ) {
+        result.avgTokensPerSecond = previous.avgTokensPerSecond;
+        result.avgSpeedTurns = previous.avgSpeedTurns;
+      }
+    }
+  }
+  result.cacheHitRate = isValidNonNegativeNumber(value.cacheHitRate) && value.cacheHitRate <= 1 ? value.cacheHitRate : null;
+  result.billing = normalizeComposerBilling(value.billing);
+  // 整会话累计 Token 未知或不完整时，禁止保留孤立的整会话累计费用。
+  if (result.billing && (result.totalIncomplete === true || !Number.isSafeInteger(result.totalTokens))) {
+    result.billing.sessionTotalCostUsd = null;
+  }
+  // 用户要求（2026-12-09）：累计金额不因当前数据暂未落地而置空。后端暂时算不出整会话金额（如价格表尚未就绪或短暂缺项）时，
+  // 沿用同一会话上一次已算出的累计金额，等后端重新算出后再更新；仅同来源、累计 Token 未下降（未发生回退）且总量完整时沿用。
+  // 本次后端已返回金额则始终以新值为准。调用点传入的 previous 均为同一会话同一来源的当前快照，换会话时已被重置。
+  if (
+    result.billing &&
+    result.billing.sessionTotalCostUsd == null &&
+    result.totalIncomplete !== true &&
+    previous?.source === result.source &&
+    isValidNonNegativeNumber(previous.billing?.sessionTotalCostUsd) &&
+    Number.isSafeInteger(result.totalTokens) &&
+    Number.isSafeInteger(previous.totalTokens) &&
+    result.totalTokens >= previous.totalTokens
+  )
+    result.billing.sessionTotalCostUsd = previous.billing.sessionTotalCostUsd;
+  result.cacheExpirySource = ["response", "request", "model-default"].includes(value.cacheExpirySource) ? value.cacheExpirySource : null;
+  if (Object.hasOwn(value, "cacheRemainingMs")) {
+    // 允许最长 24h 的已知 TTL；接收时折算为本机截止时间，避免手机与服务端时钟偏差，存档仅保留截止时间。
+    result.cacheExpiresAtMs =
+      Number.isSafeInteger(value.cacheRemainingMs) && value.cacheRemainingMs >= 0 && value.cacheRemainingMs <= 86_400_000
+        ? Date.now() + value.cacheRemainingMs
+        : null;
+    // 同一次缓存观察不会因统计轮询或网络延迟重新续期；只有实际的新模型请求才能延长倒计时。
+    if (
+      result.cacheObservedAtMs != null &&
+      result.cacheObservedAtMs === previous?.cacheObservedAtMs &&
+      result.cacheTtlMs === previous.cacheTtlMs &&
+      result.cacheExpirySource === previous.cacheExpirySource &&
+      Number.isSafeInteger(previous.cacheExpiresAtMs) &&
+      result.cacheExpiresAtMs != null
+    )
+      result.cacheExpiresAtMs = Math.min(result.cacheExpiresAtMs, previous.cacheExpiresAtMs);
+  }
+  // 用户要求（2026-12-09）：尚无数据时不显示统计底栏；仅凭 turnId 不能视为已有数据，
+  // 只有实际返回的可展示底栏数值（速度/步数/本轮或累计用量）或明确缺口标记才返回快照。
+  return composerMetricsHasTurn(result) || isValidNonNegativeNumber(result.totalTokens) || result.totalIncomplete ? result : null;
+}
+// 用户要求底栏、Token 详情与上下文用量共用统一 Token 简写（k / M / B，至多 1 位小数去尾零，边界自动进位）。
+export function composerMetricsCompact(value?: any): any {
+  return formatTokenCount(value);
+}
+export function composerMetricsDuration(value?: any): any {
+  return formatDurationMs(value);
+}
+export function composerMetricsCacheCountdown(value?: any, now: any = Date.now()): any {
+  if (!Number.isSafeInteger(value?.cacheExpiresAtMs) || value.cacheExpiresAtMs < 0) return null;
+  const remaining = value.cacheExpiresAtMs - now;
+  if (remaining <= 0) return null;
+  const seconds: any = Math.ceil(remaining / 1000),
+    minutes = remaining >= 60_000;
+  // 用户要求“总”之后显示缓存倒计时：60 秒起只显示分钟，不足 60 秒才显示秒，到期隐藏。
+  const unit: any = minutes ? "分" : "秒",
+    amount: any = minutes ? Math.floor(remaining / 60_000) : seconds;
+  return {
+    seconds,
+    unit,
+    amount,
+    label: `缓存 ${amount}${unit}`,
+    // 分钟展示只在下一次分钟变化时重绘，秒展示按秒更新；不能通过增加统计请求来驱动倒计时。
+    nextUpdateMs: Math.max(1, minutes ? remaining - amount * 60_000 + 1 : remaining - (seconds - 1) * 1000),
+  };
+}
+// 复用逐位滚动数字组件：供输入区底栏统计、底栏额度百分比与额度预测弹层共用；支持纯数字、$ 金额前缀、k/M/B/T 单位及 " Token" 后缀。
+export function composerMetricsContext(): any {
+  const owner: any = privateInputScope(session),
+    instanceId: any = activeInstanceId();
+  if (
+    !owner ||
+    !instanceId ||
+    readMainSessionState().creating ||
+    !readMainSessionState().selectedId ||
+    readMainSessionState().thread?.id !== readMainSessionState().selectedId ||
+    readMainSessionState().thread.viewKind === "subagent" ||
+    readMainSessionState().thread.sideThreadClosed ||
+    getPageLeaving() ||
+    document.hidden ||
+    session?.capabilities?.sessionMetrics !== true
+  )
+    return null;
+  const backend: any = activeBackend();
+  // 侧边只承认对应实例的独立统计源；Antigravity 侧边沿用 `antigravity-acp`，Codex 侧边使用 `codex-side`。
+  const source: any =
+    backend === "claude"
+      ? "claude-native"
+      : backend === "antigravity"
+        ? "antigravity-acp"
+        : readMainSessionState().thread.viewKind === "side" || readMainSessionState().thread.serviceSide === true
+          ? "codex-side"
+          : "codex-rollout";
+  return {
+    key: JSON.stringify([owner, instanceId, readMainSessionState().selectedId, source, readMainSessionState().selectionVersion, getNativeConnectionVersion()]),
+    source,
+    payload: { threadId: readMainSessionState().selectedId, instanceId, backend },
+  };
+}
+export function composerMetricsLatestTurn(state?: any): any {
+  if (
+    state.turnsReference !== readMainSessionState().turns ||
+    state.turnsSize !== readMainSessionState().turns.size ||
+    state.messageVersion !== readMainSessionState().messageVersion
+  ) {
+    state.turnsReference = readMainSessionState().turns;
+    state.turnsSize = readMainSessionState().turns.size;
+    state.messageVersion = readMainSessionState().messageVersion;
+    state.latestTurn = [...readMainSessionState().turns.values()].at(-1);
+  }
+  return state.latestTurn;
+}
+export function composerMetricsTurnTimings(turn?: any, source?: any): any {
+  const intervals: any = [],
+    compactions = new Map<any, any>();
+  if (!Array.isArray(turn?.items) || turn.itemsComplete === false || turn.itemsNextCursor) return { tool: null, compaction: null };
+  const milliseconds = (value: any) => Number.isSafeInteger(value) && value > 0;
+  const bound = (exact: any, legacy: any, end: any = false) =>
+    milliseconds(exact)
+      ? exact
+      : // Codex 旧轮次字段是秒级时间戳，结束边界包含最后一秒内的毫秒；新版毫秒边界直接使用。
+        !milliseconds(legacy)
+        ? null
+        : legacy >= 100_000_000_000
+          ? legacy
+          : legacy * 1000 + (end ? 999 : 0);
+  const lower: any = bound(turn.turnStartedAtMs, turn.startedAt);
+  const upper: any = bound(turn.turnCompletedAtMs, turn.completedAt, true);
+  const inTurn = (value: any) => milliseconds(value) && (lower == null || value >= lower) && (upper == null || value <= upper);
+  const pair = (start: any, end: any, valid: any = inTurn) => (valid(start) && valid(end) && end >= start ? [start, end] : null);
+  const claude = source === "claude-native";
+  let toolObserved: any = false;
+  for (const item of turn.items) {
+    if (!item || typeof item.id !== "string" || !item.id) continue;
+    const status: any = item.status?.type ?? item.status;
+    if (["inProgress", "pending", "running", "unknown", "declined", "denied"].includes(status)) continue;
+    // 原生时间和服务收帧时间分别成对；收帧可能晚于原生轮次结束，只按同一轮次/条目的身份归属。
+    const observed: any = claude ? null : pair(item.hoverObservedStartedAtMs, item.hoverObservedCompletedAtMs, milliseconds);
+    if (item.type === "contextCompaction") {
+      // 用户要求只统计本轮压缩；附在正文末尾供阅读的手动压缩和未执行的压缩不计入。
+      if (
+        item.source === "manual" ||
+        item.outcome === "noop" ||
+        (item.completed !== true && status !== "completed" && !observed && !inTurn(item.completedAtMs))
+      )
+        continue;
+      if ((milliseconds(item.startedAtMs) && !inTurn(item.startedAtMs)) || (milliseconds(item.completedAtMs) && !inTurn(item.completedAtMs))) continue;
+      const duration: any = Number.isSafeInteger(item.durationMs) && item.durationMs >= 0 ? item.durationMs : null;
+      // Claude 历史的两个展示时间可能分别来自 SDK 接收和转录，不是原生时间对；详情气泡与统计沿用同一条显式耗时。
+      const native: any = claude ? null : pair(item.startedAtMs, item.completedAtMs),
+        interval: any = native ?? observed;
+      const elapsed: any = duration ?? (interval ? interval[1] - interval[0] : null);
+      const key: any = item.nativeId || item.id,
+        evidence: any = duration != null ? 2 : native ? 1 : 0;
+      if (
+        elapsed != null &&
+        (!milliseconds(item.completedAtMs) || lower == null || item.completedAtMs - elapsed >= lower) &&
+        evidence > (compactions.get(key)?.evidence ?? -1)
+      )
+        compactions.set(key, { elapsed, evidence });
+      continue;
+    }
+    if (
+      [
+        "commandExecution",
+        "fileChange",
+        "mcpToolCall",
+        "dynamicToolCall",
+        "webSearch",
+        "imageView",
+        "imageGeneration",
+        "collabAgentToolCall",
+        "collabToolCall",
+        "sleep",
+      ].includes(item.type) &&
+      !["AskUserQuestion", "ExitPlanMode", "request_user_input", "request_user_input_async", "request_permissions"].includes(item.tool)
+    ) {
+      const native: any = claude ? pair(item.toolCallAtMs, item.toolResultAtMs) : pair(item.startedAtMs, item.completedAtMs);
+      if (native || observed) intervals.push(native ?? observed);
+      if (!native && observed) toolObserved = true;
+    }
+  }
+  // 同轮并行工具计算墙钟区间的并集，重叠部分不重复计时；缺少起止的调用不推算。
+  intervals.sort((a: any, b: any) => a[0] - b[0]);
+  let tool: any = 0,
+    through: any = 0;
+  for (const [start, end] of intervals) {
+    tool += Math.max(0, end - Math.max(start, through));
+    through = Math.max(through, end);
+  }
+  const compaction: any = [...compactions.values()].reduce((sum: any, entry: any) => sum + entry.elapsed, 0);
+  return {
+    tool: intervals.length ? tool : null,
+    toolObserved,
+    compaction: compactions.size && Number.isSafeInteger(compaction) ? compaction : null,
+    compactionObserved: [...compactions.values()].some((entry: any) => entry.evidence === 0),
+  };
+}
+// 用户要求“本轮耗时”与正文“已处理 / 用时”统一口径：
+// 运行中按已知轮次起点（含 AGY 被动唤醒起点）实时计算墙钟 now - start，不再停滞在末次模型响应时刻；
+// 结束后冻结为终态耗时（优先原生 turn.durationMs，其次后端 metrics.durationMs，再其次可靠起止时间），缺失起点时保留后端数据绝不隐藏。
+export function composerMetricsTurnDuration(
+  turn?: any,
+  metrics?: any,
+  { running = false, passiveActive = false, passiveStartedAtMs = null, now = Date.now() }: any = {},
+): any {
+  const ts = (value: any, ms: any = false) =>
+    typeof value === "number" && Number.isFinite(value) && value > 0 ? (ms || value >= 100_000_000_000 ? value : value * 1000) : null;
+  const hasFinalText = (item: any) =>
+    (typeof item?.text === "string" && item.text.trim().length > 0) ||
+    (Array.isArray(item?.content) && item.content.some((part: any) => typeof part?.text === "string" && part.text.trim().length > 0));
+  const final: any = Array.isArray(turn?.items)
+    ? turn.items.findLast(
+        (item: any) =>
+          item?.type === "agentMessage" &&
+          item.phase === "final_answer" &&
+          item.delivery !== "async" &&
+          item.requestUserInputAsync == null &&
+          hasFinalText(item),
+      )
+    : null;
+  // 仅明确命中 AGY 被动唤醒（passiveActive === true）时才按被动唤醒起点计时；
+  // 防止普通会话发送新轮或触发压缩时，把上一条已完成末轮误判为被动唤醒导致耗时消失或倒退。
+  const passiveRunning: any = Boolean(running && turn && turn.status !== "inProgress" && passiveActive);
+  const completedAt: any = turn ? (ts(turn.turnCompletedAtMs, true) ?? ts(turn.completedAt)) : null;
+  const live: any = Boolean(running && turn && !final && (passiveRunning || (turn.status === "inProgress" && completedAt == null)));
+  if (live) {
+    const started: any = passiveRunning ? ts(passiveStartedAtMs, true) : (ts(turn.turnStartedAtMs, true) ?? ts(turn.startedAt));
+    if (started != null) return { durationMs: Math.max(now - started, 0), live: true };
+    if (isValidNonNegativeNumber(metrics?.durationMs)) return { durationMs: metrics.durationMs, live: false };
+    return null;
+  }
+  if (isValidNonNegativeNumber(turn?.durationMs)) return { durationMs: turn.durationMs, live: false };
+  // 与正文 activityPresentation 一致：终态或已开始输出 final_answer 时优先取精确毫秒起止，
+  // 防止 Codex 流式输出 final_answer 期间回跳到滞后的 metrics.durationMs。
+  const exactStart: any = turn ? ts(turn.turnStartedAtMs, true) : null;
+  const exactEnd: any = turn ? (ts(turn.turnCompletedAtMs, true) ?? ts(final?.startedAtMs ?? final?.sentAtMs ?? final?.messageMetadata?.sentAtMs, true)) : null;
+  if (exactStart != null && exactEnd != null && exactEnd >= exactStart) {
+    return { durationMs: exactEnd - exactStart, live: false };
+  }
+  if (isValidNonNegativeNumber(metrics?.durationMs)) return { durationMs: metrics.durationMs, live: false };
+  if (turn) {
+    const started: any = exactStart ?? ts(turn.startedAt);
+    const completed: any = completedAt ?? ts(final?.startedAtMs ?? final?.sentAtMs ?? final?.messageMetadata?.sentAtMs, true);
+    if (started != null && completed != null && completed >= started) {
+      return { durationMs: completed - started, live: false };
+    }
+  }
+  return null;
+}
+const composerMetricsUsd = new Intl.NumberFormat("en-US", {
+  style: "currency",
+  currency: "USD",
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+function composerMetricsFee(value?: any): any {
+  if (!isValidNonNegativeNumber(value)) return "—";
+  return value > 0 && value < 0.005 ? "<$0.01" : composerMetricsUsd.format(value);
+}
+export function composerMetricsTimingSummary(value?: any, { showSnapshot = false, turnDuration = null, timings = null }: any = {}): any {
+  const timingData: any = [],
+    details: any = [];
+  const detailSpeed: any = showSnapshot ? value?.tokensPerSecond : null;
+  const avgSpeed: any = showSnapshot ? value?.avgTokensPerSecond : null;
+  const avgSpeedText: any = isValidNonNegativeNumber(avgSpeed) && avgSpeed > 0 ? `${Math.round(avgSpeed)}tk/s` : null;
+  // 平均首字优先采用同批已结算多步请求的均值（avgFirstTokenMs），缺失逐笔拆分时回退本轮首字耗时（firstTokenMs）。
+  const avgFirstTokenMs: any = showSnapshot ? (isValidNonNegativeNumber(value?.avgFirstTokenMs) ? value.avgFirstTokenMs : value?.firstTokenMs) : null;
+  if (isValidNonNegativeNumber(avgFirstTokenMs)) timingData.push(["平均首字", formatDurationMs(avgFirstTokenMs)]);
+  if (showSnapshot && isValidNonNegativeNumber(turnDuration?.durationMs)) timingData.push(["本轮耗时", formatDuration(turnDuration.durationMs / 1000)]);
+  if (showSnapshot && isValidNonNegativeNumber(value?.cacheHitRate)) timingData.push(["缓存命中", `${Number((value.cacheHitRate * 100).toFixed(1))}%`]);
+  if (isValidNonNegativeNumber(detailSpeed)) timingData.push(["输出速度", `${Math.round(detailSpeed)}tk/s`]);
+  if (avgSpeedText) timingData.push(["平均速度", avgSpeedText]);
+  // 模型耗时为本轮已配对模型请求的完整耗时总和（含首字，直接作为输出速度分母）；卡片只显示纯耗时数值。
+  const modelDuration: any = isValidNonNegativeNumber(detailSpeed) && composerRequestDuration(value);
+  const modelDurationDetail: any = isValidNonNegativeNumber(detailSpeed) ? composerRequestDurationDetail(value) : null;
+  if (modelDuration) timingData.push(["模型耗时", modelDuration]);
+  if (avgSpeedText) {
+    details.push(
+      Number.isSafeInteger(value?.avgSpeedTurns) && value.avgSpeedTurns > 0
+        ? `平均速度 ${avgSpeedText}（${value.avgSpeedTurns}轮均值）`
+        : `平均速度 ${avgSpeedText}`,
+    );
+  }
+  if (isValidNonNegativeNumber(avgFirstTokenMs)) details.push(`平均首字 ${composerMetricsDuration(avgFirstTokenMs)}`);
+  if (showSnapshot && isValidNonNegativeNumber(turnDuration?.durationMs)) details.push(`本轮耗时 ${formatDuration(turnDuration.durationMs / 1000)}`);
+  if (showSnapshot && isValidNonNegativeNumber(value?.cacheHitRate)) details.push(`缓存命中率 ${Number((value.cacheHitRate * 100).toFixed(1))}%`);
+  if (timings?.tool != null) {
+    const basis: any = value?.source === "claude-native" ? "（调用至结果）" : timings.toolObserved ? "（按事件计时）" : "";
+    const formatted: any = formatDurationMs(timings.tool);
+    details.push(`工具耗时 ${formatted}${basis}`);
+    timingData.push(["工具耗时", formatted]);
+  }
+  if (timings?.compaction != null) {
+    const formatted: any = formatDurationMs(timings.compaction);
+    details.push(`上下文压缩耗时 ${formatted}${timings.compactionObserved ? "（按事件计时）" : ""}`);
+    timingData.push(["压缩耗时", formatted]);
+  }
+  return { timingData, details, modelDurationDetail };
+}
+// 主面板与侧边面板共用的底栏 Token 指标渲染器（含数字滚动动画、缓存倒计时、点击详情弹窗与实时读秒定时器）。
+export function tokenCount(value?: any): any {
+  return formatTokenCount(value);
+}
+export function contextUsage(info?: any): any {
+  const modelWindow: any = info?.modelContextWindow,
+    value: any = info?.last?.totalTokens;
+  const hasModelWindow: any = typeof modelWindow === "number" && Number.isFinite(modelWindow) && modelWindow > 0;
+  // 用户要求所有实例共用 Codex 显示：模型容量优先，缺失时直接采用配置压缩窗口，不按提前压缩比例额外折算。
+  const total: any = hasModelWindow ? modelWindow : info?.compaction?.windowTokens;
+  if (typeof total !== "number" || !Number.isFinite(total) || total <= 0 || typeof value !== "number" || !Number.isFinite(value) || value < 0) return null;
+  const used: any = Math.min(value, total);
+  // 用户要求沿用 Codex 原有百分比：统一按用量除以所用容量四舍五入，不另用实例特有的原生百分比。
+  return { used, total, percent: Math.round((used / total) * 100) };
+}
+// 精简用量提示，保留上次请求的统计口径及容量未知状态。
+function contextUsageText(info: any = currentThreadDisplay()?.tokenUsage): any {
+  const usage: any = contextUsage(info);
+  if (usage) {
+    return {
+      value: `${tokenCount(usage.used)} / ${usage.percent}%，${tokenCount(usage.total)}`,
+      description: `上次请求占用 ${formatExactTokenCount(usage.used)} / ${formatExactTokenCount(usage.total)} Token。`,
+    };
+  }
+  // 用户允许容量未知时诚实降级：显示原生已知用量，但不估算容量或百分比；环形指示仍保持“—”。
+  const value: any = info?.last?.totalTokens;
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? { value: `${tokenCount(value)} Token，容量尚未提供`, description: `上次请求占用 ${formatExactTokenCount(value)} Token；容量未知。` }
+    : { value: "上下文信息尚未提供", description: "暂无上下文用量数据。" };
+}
+function clearContextUsageHover(): any {
+  if (typeof contextUsageHover === "undefined" || !contextUsageHover) return;
+  clearTimeout(contextUsageHover.timer);
+  contextUsageHover = null;
+}
+export function compactUsageDescription(usage?: any): any {
+  return usage ? `（已使用${usage.percent}%/${tokenCount(usage.total)}）` : "";
+}

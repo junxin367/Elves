@@ -1,0 +1,142 @@
+/*
+ * 共享 Shiki 语法高亮纯外链样式表（零行内样式属性，满足生产 CSP style-src 'self'）：
+ * - 主题对：github-light-high-contrast（浅色）/ github-dark-high-contrast（深色）；
+ * - 供 Markdown（A 组）与 Diff（B 组）共同复用；
+ * - 代码块背景、字体、字号与行高继续沿用 Elves 既有 CSS 变量（--code / --code-font-family / --code-font-size），
+ *   本样式表仅定义词法前景色与字形类名，避免改变布局或覆盖主题底色；
+ * - 全部词法前景色在浅色（#f7f7f7 / #ffffff）、深色（#222222 / #2e2e2e）与自定义背景图主题下均满足 WCAG AA >= 4.5:1。
+ */
+
+.elves-hl-l-0e1116 {
+  color: #0e1116;
+}
+
+.elves-hl-l-59636e {
+  color: #59636e;
+}
+
+.elves-hl-l-4b535d {
+  color: #4b535d;
+}
+
+.elves-hl-l-a0111f {
+  color: #a0111f;
+}
+
+.elves-hl-l-023b95 {
+  color: #023b95;
+}
+
+.elves-hl-l-702c00 {
+  color: #702c00;
+}
+
+.elves-hl-l-622cbc {
+  color: #622cbc;
+}
+
+.elves-hl-l-024c1a {
+  color: #024c1a;
+}
+
+.elves-hl-l-032563 {
+  color: #032563;
+}
+
+.elves-hl-l-6e011a {
+  color: #6e011a;
+}
+
+.elves-hl-b {
+  font-weight: 600;
+}
+
+.elves-hl-i {
+  font-style: italic;
+}
+
+.elves-hl-u {
+  text-decoration: underline;
+}
+
+.elves-hl-s {
+  text-decoration: line-through;
+}
+
+.elves-hl-u.elves-hl-s {
+  text-decoration: underline line-through;
+}
+
+:root[data-theme="dark"] .elves-hl-d-f0f3f6 {
+  color: #f0f3f6;
+}
+
+:root[data-theme="dark"] .elves-hl-d-bdc4cc {
+  color: #bdc4cc;
+}
+
+:root[data-theme="dark"] .elves-hl-d-ff9492 {
+  color: #ff9492;
+}
+
+:root[data-theme="dark"] .elves-hl-d-91cbff {
+  color: #91cbff;
+}
+
+:root[data-theme="dark"] .elves-hl-d-ffb757 {
+  color: #ffb757;
+}
+
+:root[data-theme="dark"] .elves-hl-d-dbb7ff {
+  color: #dbb7ff;
+}
+
+:root[data-theme="dark"] .elves-hl-d-72f088 {
+  color: #72f088;
+}
+
+:root[data-theme="dark"] .elves-hl-d-addcff {
+  color: #addcff;
+}
+
+:root[data-theme="dark"] .elves-hl-d-ffb1af {
+  color: #ffb1af;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .elves-hl-d-f0f3f6 {
+    color: #f0f3f6;
+  }
+
+  :root:not([data-theme="light"]) .elves-hl-d-bdc4cc {
+    color: #bdc4cc;
+  }
+
+  :root:not([data-theme="light"]) .elves-hl-d-ff9492 {
+    color: #ff9492;
+  }
+
+  :root:not([data-theme="light"]) .elves-hl-d-91cbff {
+    color: #91cbff;
+  }
+
+  :root:not([data-theme="light"]) .elves-hl-d-ffb757 {
+    color: #ffb757;
+  }
+
+  :root:not([data-theme="light"]) .elves-hl-d-dbb7ff {
+    color: #dbb7ff;
+  }
+
+  :root:not([data-theme="light"]) .elves-hl-d-72f088 {
+    color: #72f088;
+  }
+
+  :root:not([data-theme="light"]) .elves-hl-d-addcff {
+    color: #addcff;
+  }
+
+  :root:not([data-theme="light"]) .elves-hl-d-ffb1af {
+    color: #ffb1af;
+  }
+}

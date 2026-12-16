@@ -27,8 +27,78 @@ const RELEASE_KILL_WAIT: Duration = Duration::from_secs(3);
 const RELEASE_STOP_TIMEOUT: Duration = Duration::from_secs(20);
 const WINDOWS_TO_UNIX_EPOCH_MS: u64 = 11_644_473_600_000;
 
+#[cfg(any(windows, test))]
 fn filetime_to_unix_ms(ft: u64) -> u64 {
     (ft / 10_000).saturating_sub(WINDOWS_TO_UNIX_EPOCH_MS)
+}
+
+fn is_elves_executable_name(exe: &str) -> bool {
+    let base = Path::new(exe)
+        .file_name()
+        .and_then(|part| part.to_str())
+        .unwrap_or(exe);
+    base.eq_ignore_ascii_case("elves.exe")
+        || base.eq_ignore_ascii_case("elves-debug.exe")
+        || base.eq_ignore_ascii_case("elves")
+        || base.eq_ignore_ascii_case("elves-debug")
+}
+
+#[cfg(any(not(windows), test))]
+fn parse_unix_process_table(output: &str) -> HashMap<u32, (u32, String, u32)> {
+    let mut table = HashMap::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.splitn(3, char::is_whitespace);
+        let Some(pid_raw) = parts.next() else {
+            continue;
+        };
+        let rest = trimmed[pid_raw.len()..].trim_start();
+        let Some(ppid_end) = rest.find(char::is_whitespace) else {
+            continue;
+        };
+        let ppid_raw = &rest[..ppid_end];
+        let comm = rest[ppid_end..].trim();
+        if comm.is_empty() {
+            continue;
+        }
+        if let (Ok(pid), Ok(ppid)) = (pid_raw.parse::<u32>(), ppid_raw.parse::<u32>()) {
+            // 非 Windows 通过 `ps -eo pid=,ppid=,comm=` 仅列出存活进程，默认线程数按 1 处理。
+            table.insert(pid, (ppid, comm.to_owned(), 1));
+        }
+    }
+    table
+}
+
+#[cfg(not(windows))]
+fn query_unix_process_command_line(pid: u32) -> Option<String> {
+    if pid <= 1 {
+        return None;
+    }
+    let output = crate::process::hidden_command("ps")
+        .env("LC_ALL", "C")
+        .args(["-p", &pid.to_string(), "-o", "args="])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!line.is_empty()).then_some(line)
+}
+
+fn query_process_command_line(pid: u32) -> Option<String> {
+    #[cfg(windows)]
+    {
+        elves_core::windows_integration::query_process_command_line(pid)
+    }
+    #[cfg(not(windows))]
+    {
+        query_unix_process_command_line(pid)
+    }
 }
 
 fn is_valid_job_id(value: &str) -> bool {
@@ -53,14 +123,29 @@ fn process_table() -> HashMap<u32, (u32, String, u32)> {
 
 #[cfg(not(windows))]
 fn process_table() -> HashMap<u32, (u32, String, u32)> {
-    HashMap::new()
+    let Ok(output) = crate::process::hidden_command("ps")
+        .env("LC_ALL", "C")
+        .args(["-eo", "pid=,ppid=,comm="])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return HashMap::new();
+    };
+    if !output.status.success() {
+        return HashMap::new();
+    }
+    parse_unix_process_table(&String::from_utf8_lossy(&output.stdout))
 }
 
-fn owned_by_markers(
+fn owned_by_markers_with<FQuery>(
     mut pid: u32,
     markers: &[String],
     table: &HashMap<u32, (u32, String, u32)>,
-) -> bool {
+    mut query_cmd: FQuery,
+) -> bool
+where
+    FQuery: FnMut(u32) -> Option<String>,
+{
     if markers.is_empty() {
         return false;
     }
@@ -82,14 +167,13 @@ fn owned_by_markers(
         if pid_markers.contains(&pid) {
             return true;
         }
-        #[cfg(windows)]
         if !text_markers.is_empty()
-            && let Some(cmd) = elves_core::windows_integration::query_process_command_line(pid)
+            && let Some(cmd) = query_cmd(pid)
         {
             let tokens = elves_core::command_line_tokens(&cmd);
             let exe_is_elves = table
                 .get(&pid)
-                .is_some_and(|(_, exe, _)| exe.eq_ignore_ascii_case("elves.exe"));
+                .is_some_and(|(_, exe, _)| is_elves_executable_name(exe));
             for marker in &text_markers {
                 if *marker == CLAUDE_HOST_ARG {
                     if exe_is_elves && tokens.iter().skip(1).any(|t| t == CLAUDE_HOST_ARG) {
@@ -109,6 +193,14 @@ fn owned_by_markers(
         pid = parent_pid;
     }
     false
+}
+
+fn owned_by_markers(
+    pid: u32,
+    markers: &[String],
+    table: &HashMap<u32, (u32, String, u32)>,
+) -> bool {
+    owned_by_markers_with(pid, markers, table, query_process_command_line)
 }
 
 /// 枚举仍在运行并登记为目标原生会话集合的本机 CLI 进程。
@@ -176,9 +268,16 @@ pub(super) fn native_session_holders_by_id(
                         continue;
                     }
                 } else if let Some(started_at_ms) = obj.get("startedAt").and_then(Value::as_u64) {
-                    let proc_ms = filetime_to_unix_ms(created_ft);
-                    // 若该 PID 的实际进程创建时间明显晚于会话登记时间，说明原进程已退出且 PID 被复用。
-                    if proc_ms > started_at_ms.saturating_add(60_000) {
+                    // Windows 下 `created_ft` 是 FILETIME，直接换算 Unix 毫秒；
+                    // 非 Windows 下 `created_ft` 是 `lstart` 的 FNV-1a 指纹，必须经 `ps -o etime=` 反推启动毫秒，
+                    // 避免把哈希值当 FILETIME 误判所有存活 Claude 持有者已退出。
+                    #[cfg(windows)]
+                    let proc_ms = Some(filetime_to_unix_ms(created_ft));
+                    #[cfg(not(windows))]
+                    let proc_ms = elves_core::process::process_start_unix_ms(pid);
+                    if let Some(proc_ms) = proc_ms
+                        && proc_ms > started_at_ms.saturating_add(60_000)
+                    {
                         continue;
                     }
                 }
@@ -409,5 +508,53 @@ pub(super) fn wait_for_external_holders(
             return others;
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unix_process_table_and_marker_ownership_recognize_macos_elves_host() {
+        let raw = "\
+  PID  PPID COMM
+  100     1 /Applications/Elves.app/Contents/MacOS/elves
+  200   100 /Applications/Elves.app/Contents/MacOS/elves
+  300   200 /usr/local/bin/claude
+  400     1 /usr/local/bin/claude
+";
+        let table = parse_unix_process_table(raw);
+        assert_eq!(table.len(), 4);
+        assert_eq!(table[&300].0, 200);
+        assert!(is_elves_executable_name(
+            "/Applications/Elves.app/Contents/MacOS/elves"
+        ));
+        assert!(is_elves_executable_name("elves.exe"));
+        assert!(is_elves_executable_name("elves-debug"));
+        assert!(!is_elves_executable_name("/usr/local/bin/claude"));
+
+        let markers = vec![CLAUDE_HOST_ARG.to_owned()];
+        let is_own = owned_by_markers_with(300, &markers, &table, |pid| match pid {
+            200 => Some(
+                "\"/Applications/Elves.app/Contents/MacOS/elves\" --claude-host --session abc"
+                    .to_owned(),
+            ),
+            300 => Some("/usr/local/bin/claude --resume abc".to_owned()),
+            _ => None,
+        });
+        assert!(
+            is_own,
+            "由 Elves --claude-host 派生的子进程应被识别为自有占用"
+        );
+
+        let is_external = owned_by_markers_with(400, &markers, &table, |pid| match pid {
+            400 => Some("/usr/local/bin/claude --resume abc".to_owned()),
+            _ => None,
+        });
+        assert!(
+            !is_external,
+            "外部终端启动的 claude 不得被误判为 Elves 自有"
+        );
     }
 }

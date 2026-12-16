@@ -14,7 +14,34 @@
 // - 任意输出段含内部空白/控制字符，或缺少会话 ID / 实例名称，或已确认属于 WSL 却缺少真实发行版名称时返回空串，避免复制不完整 ID。
 // - 未来如对子智能体列表项（可能不含 `instanceId`/`wslDistribution`）接入复制，调用方须先补齐所属主会话的实例元数据。
 
-import { copyText } from "./ui/clipboard.js";
+// 零 ui/ 依赖纯剪贴板写入默认实现，保持根目录独立模块自包含。
+/**
+ * @param {string} text
+ * @returns {Promise<boolean>}
+ */
+async function defaultWriteClipboardText(text) {
+  try {
+    if (typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function") {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+    if (typeof document !== "undefined" && typeof document.createElement === "function" && document.body) {
+      const field = document.createElement("textarea");
+      field.value = text;
+      field.readOnly = true;
+      field.style.position = "fixed";
+      field.style.opacity = "0";
+      document.body.append(field);
+      try {
+        field.select();
+        return document.execCommand("copy");
+      } finally {
+        field.remove();
+      }
+    }
+  } catch {}
+  return false;
+}
 
 /**
  * @typedef {Object} SessionIdCopyItem
@@ -130,7 +157,7 @@ export async function copySessionId(item, options = {}) {
   /** @type {CopySessionIdOptions} */
   const opts = options && typeof options === "object" ? options : {};
   const silent = opts.silent === true;
-  const writer = opts.writeText !== undefined ? opts.writeText : copyText;
+  const writer = opts.writeText !== undefined ? opts.writeText : defaultWriteClipboardText;
   if (typeof writer !== "function") return false;
   try {
     const result = silent ? await writer(text, { silent: true }) : await writer(text);

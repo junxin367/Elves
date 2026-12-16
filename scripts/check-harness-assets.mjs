@@ -3,6 +3,7 @@ import { dirname, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseThemeDocument, parseThemeManifest } from "../assets/harness/features/appearance/theme-files.js";
 import { checkHarnessCoreTypes } from "./check-harness-core-types.mjs";
+import { collectPatternIdentifiers, getPropertyKeyName, getStaticStringValue, parseJsAst, unwrapParens, walkAst } from "./harness-ast.mjs";
 import { clearHarnessCssCache, loadHarnessCss, parseCss, stripCssComments } from "./harness-css-helper.mjs";
 import { listHarnessUiResources, harnessResourceContentTypes, separatelyServedResources } from "./harness-resources.mjs";
 import { checkTestHygiene } from "./harness-test-hygiene.mjs";
@@ -214,141 +215,112 @@ export function validateLayeredCssRules(allRules, expectedStyleLayers = EXPECTED
 
 let cachedCheckAssetsTs = null;
 
+function isBuiltWorkspaceAppFile(file) {
+  const rel = String(file || "").replaceAll("\\", "/");
+  return rel === "app" || rel.startsWith("app/");
+}
+
 function getCheckAssetsTypeScript(explicitTs = null) {
   if (explicitTs) return explicitTs;
   const configured = process.env.HARNESS_TS_PACKAGE_JSON || "";
   if (!configured && cachedCheckAssetsTs) return cachedCheckAssetsTs;
-  const tsPackageJson = configured || resolve(import.meta.dirname, "..", "apps/elves-management/package.json");
-  let ts = loadTypeScript(tsPackageJson);
-  if (!ts && !configured) {
-    ts = loadTypeScript(import.meta.url);
+  const tsPackageJson = configured || resolve(import.meta.dirname, "..", "package.json");
+  let runtime = loadTypeScript(tsPackageJson);
+  if (!runtime && !configured) {
+    runtime = loadTypeScript(resolve(import.meta.dirname, "..", "apps/elves-management/package.json")) || loadTypeScript(import.meta.url);
   }
-  if (!ts) {
-    throw new Error("未找到 TypeScript，无法执行前端静态架构规则 AST 校验（请先在 apps/elves-management 执行 npm ci）。");
+  if (!runtime) {
+    throw new Error("未找到 TypeScript，无法执行前端静态架构规则 AST 校验（请在仓库根目录执行 npm ci）。");
   }
-  if (!configured) cachedCheckAssetsTs = ts;
-  return ts;
+  if (!configured) cachedCheckAssetsTs = runtime;
+  return runtime;
 }
 
-function parseHarnessJsAst(ts, fileName, sourceText) {
-  return ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+function parseHarnessJsAst(runtime, fileName, sourceText) {
+  return parseJsAst(runtime, fileName, sourceText, { lang: "js", sourceType: "module", preserveParens: true }).program;
 }
 
-function unwrapParens(ts, node) {
-  let cur = node;
-  while (cur && ts.isParenthesizedExpression(cur)) cur = cur.expression;
-  return cur;
+function readStaticString(node) {
+  return getStaticStringValue(node);
 }
 
-function readStaticString(ts, node) {
-  const cur = unwrapParens(ts, node);
-  if (!cur) return null;
-  if (ts.isStringLiteral(cur) || ts.isNoSubstitutionTemplateLiteral(cur)) return cur.text;
-  return null;
-}
-
-function isStringLikeLiteral(ts, node) {
-  const cur = unwrapParens(ts, node);
+function isStringLikeLiteral(node) {
+  const cur = unwrapParens(node);
   if (!cur) return false;
-  return ts.isStringLiteral(cur) || ts.isNoSubstitutionTemplateLiteral(cur) || ts.isTemplateExpression(cur);
+  return (cur.type === "Literal" && typeof cur.value === "string") || cur.type === "TemplateLiteral";
 }
 
-function collectStringsInExpr(ts, node, out) {
-  if (!node) return;
-  const staticStr = readStaticString(ts, node);
+function collectStringsInExpr(node, out) {
+  const cur = unwrapParens(node);
+  if (!cur) return;
+  const staticStr = readStaticString(cur);
   if (staticStr !== null) {
     out.push(staticStr);
     return;
   }
-  if (ts.isTemplateExpression(node)) {
-    if (node.head.text) out.push(node.head.text);
-    for (const span of node.templateSpans) {
-      collectStringsInExpr(ts, span.expression, out);
-      if (span.literal.text) out.push(span.literal.text);
+  if (cur.type === "TemplateLiteral") {
+    for (let i = 0; i < (cur.quasis || []).length; i++) {
+      const q = cur.quasis[i]?.value?.cooked ?? cur.quasis[i]?.value?.raw ?? "";
+      if (q) out.push(q);
+      if (i < (cur.expressions || []).length) collectStringsInExpr(cur.expressions[i], out);
     }
     return;
   }
-  if (ts.isConditionalExpression(node)) {
-    collectStringsInExpr(ts, node.whenTrue, out);
-    collectStringsInExpr(ts, node.whenFalse, out);
+  if (cur.type === "ConditionalExpression") {
+    collectStringsInExpr(cur.consequent, out);
+    collectStringsInExpr(cur.alternate, out);
     return;
   }
-  if (ts.isBinaryExpression(node)) {
-    collectStringsInExpr(ts, node.left, out);
-    collectStringsInExpr(ts, node.right, out);
-    return;
-  }
-  if (ts.isParenthesizedExpression(node)) {
-    collectStringsInExpr(ts, node.expression, out);
+  if (cur.type === "BinaryExpression" || cur.type === "LogicalExpression") {
+    collectStringsInExpr(cur.left, out);
+    collectStringsInExpr(cur.right, out);
   }
 }
 
-function getPropertyNameText(ts, nameNode) {
-  if (!nameNode) return null;
-  if (ts.isIdentifier(nameNode) || ts.isStringLiteral(nameNode) || ts.isNumericLiteral(nameNode)) {
-    return nameNode.text;
-  }
-  if (ts.isComputedPropertyName(nameNode)) {
-    return readStaticString(ts, nameNode.expression);
-  }
-  return null;
+function getPropertyNameText(prop) {
+  if (!prop) return null;
+  return getPropertyKeyName(prop.key, Boolean(prop.computed), true);
 }
 
-function hasExportModifier(ts, node) {
-  const modifiers = typeof ts.canHaveModifiers === "function" && ts.canHaveModifiers(node) ? ts.getModifiers(node) : node.modifiers;
-  return Boolean(modifiers?.some(mod => mod.kind === ts.SyntaxKind.ExportKeyword));
+function isIconCallExpression(node) {
+  const cur = unwrapParens(node);
+  if (!cur || cur.type !== "CallExpression") return false;
+  const callee = unwrapParens(cur.callee);
+  return Boolean(callee && callee.type === "Identifier" && callee.name === "icon");
 }
 
-function collectBindingIdentifiers(ts, nameNode, out) {
-  if (!nameNode) return;
-  if (ts.isIdentifier(nameNode)) {
-    out.push(nameNode.text);
-    return;
-  }
-  if (ts.isObjectBindingPattern(nameNode) || ts.isArrayBindingPattern(nameNode)) {
-    for (const el of nameNode.elements) {
-      if (ts.isBindingElement(el)) collectBindingIdentifiers(ts, el.name, out);
-    }
-  }
-}
-
-function isIconCallExpression(ts, node) {
-  const cur = unwrapParens(ts, node);
-  if (!cur || !ts.isCallExpression(cur)) return false;
-  const callee = unwrapParens(ts, cur.expression);
-  return Boolean(callee && ts.isIdentifier(callee) && callee.text === "icon");
-}
-
-function isAstScopeNode(ts, node) {
-  return (
-    ts.isSourceFile(node) ||
-    ts.isBlock(node) ||
-    ts.isCaseClause(node) ||
-    ts.isDefaultClause(node) ||
-    ts.isFunctionDeclaration(node) ||
-    ts.isFunctionExpression(node) ||
-    ts.isArrowFunction(node) ||
-    ts.isMethodDeclaration(node) ||
-    ts.isConstructorDeclaration(node) ||
-    ts.isGetAccessorDeclaration(node) ||
-    ts.isSetAccessorDeclaration(node) ||
-    ts.isForStatement(node) ||
-    ts.isForInStatement(node) ||
-    ts.isForOfStatement(node)
+function isAstScopeNode(node) {
+  return Boolean(
+    node &&
+      (node.type === "Program" ||
+        node.type === "BlockStatement" ||
+        node.type === "SwitchCase" ||
+        node.type === "FunctionDeclaration" ||
+        node.type === "FunctionExpression" ||
+        node.type === "ArrowFunctionExpression" ||
+        node.type === "ForStatement" ||
+        node.type === "ForInStatement" ||
+        node.type === "ForOfStatement"),
   );
 }
 
 // 静态架构规则（DESIGN.md 第 12.1 / 56.1 条）：
-// 经 TypeScript AST 按作用域收集 assets/harness 下所有附加在 icon() 节点上的扩展图标类（不受多行折行、尾逗号或长表达式影响），
+// 经 oxc-parser ESTree AST 按作用域收集 assets/harness 下所有附加在 icon() 节点上的扩展图标类（不受多行折行、尾逗号或长表达式影响），
 // 供全仓 CSS 图标规范门禁禁止在 .ui-icon 及扩展图标类上使用非零 padding/margin 承担布局职责。
 export function collectIconExtensionClasses(sources, tsOverride = null) {
   const iconClasses = new Set(["ui-icon"]);
   const entries = sources instanceof Map ? sources.entries() : Object.entries(sources || {});
-  const ts = getCheckAssetsTypeScript(tsOverride);
+  const runtime = getCheckAssetsTypeScript(tsOverride);
 
   for (const [file, src] of entries) {
-    if (String(file).startsWith("vendor/") || typeof src !== "string") continue;
-    const sf = parseHarnessJsAst(ts, String(file), src);
+    if (String(file).startsWith("vendor/") || isBuiltWorkspaceAppFile(file) || typeof src !== "string") continue;
+    let program;
+    try {
+      program = parseHarnessJsAst(runtime, String(file), src);
+    } catch {
+      // 语法错误已由主流程链接与静态分析汇总上报，此处跳过损坏文件避免阻断后续检查。
+      continue;
+    }
     const scopeStack = [];
 
     const lookupIconVar = name => {
@@ -360,53 +332,71 @@ export function collectIconExtensionClasses(sources, tsOverride = null) {
 
     const recordClasses = expr => {
       const strs = [];
-      collectStringsInExpr(ts, expr, strs);
+      collectStringsInExpr(expr, strs);
       for (const s of strs) {
         for (const cls of s.split(/\s+/).filter(Boolean)) iconClasses.add(cls);
       }
     };
 
     const visit = node => {
-      const pushed = isAstScopeNode(ts, node);
+      if (!node || typeof node !== "object" || typeof node.type !== "string") return;
+      const pushed = isAstScopeNode(node);
       if (pushed) scopeStack.push(new Map());
 
       const currentScope = scopeStack[scopeStack.length - 1];
-      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
-        currentScope.set(node.name.text, Boolean(node.initializer && isIconCallExpression(ts, node.initializer)));
-      } else if (ts.isBinaryExpression(node)) {
-        const op = node.operatorToken.kind;
-        const left = unwrapParens(ts, node.left);
-        if (op === ts.SyntaxKind.EqualsToken && left && ts.isIdentifier(left) && isIconCallExpression(ts, node.right)) {
-          currentScope.set(left.text, true);
+      if (node.type === "VariableDeclarator" && node.id?.type === "Identifier") {
+        currentScope.set(node.id.name, Boolean(node.init && isIconCallExpression(node.init)));
+      } else if (node.type === "AssignmentExpression") {
+        const op = node.operator;
+        const left = unwrapParens(node.left);
+        if (op === "=" && left?.type === "Identifier" && isIconCallExpression(node.right)) {
+          currentScope.set(left.name, true);
         } else if (
-          (op === ts.SyntaxKind.EqualsToken || op === ts.SyntaxKind.PlusEqualsToken) &&
-          left &&
-          ts.isPropertyAccessExpression(left) &&
-          left.name.text === "className"
+          (op === "=" || op === "+=") &&
+          left?.type === "MemberExpression" &&
+          !left.computed &&
+          left.property?.type === "Identifier" &&
+          left.property.name === "className"
         ) {
-          const recv = unwrapParens(ts, left.expression);
-          if (recv && ts.isIdentifier(recv) && lookupIconVar(recv.text)) {
+          const recv = unwrapParens(left.object);
+          if (recv?.type === "Identifier" && lookupIconVar(recv.name)) {
             recordClasses(node.right);
           }
         }
-      } else if (ts.isCallExpression(node)) {
-        const callee = unwrapParens(ts, node.expression);
-        if (callee && ts.isPropertyAccessExpression(callee) && callee.name.text === "add") {
-          const classListExpr = unwrapParens(ts, callee.expression);
-          if (classListExpr && ts.isPropertyAccessExpression(classListExpr) && classListExpr.name.text === "classList") {
-            const recv = unwrapParens(ts, classListExpr.expression);
-            if (recv && ts.isIdentifier(recv) && lookupIconVar(recv.text)) {
-              for (const arg of node.arguments) recordClasses(arg);
+      } else if (node.type === "CallExpression") {
+        const callee = unwrapParens(node.callee);
+        if (callee?.type === "MemberExpression" && !callee.computed && callee.property?.type === "Identifier" && callee.property.name === "add") {
+          const classListExpr = unwrapParens(callee.object);
+          if (
+            classListExpr?.type === "MemberExpression" &&
+            !classListExpr.computed &&
+            classListExpr.property?.type === "Identifier" &&
+            classListExpr.property.name === "classList"
+          ) {
+            const recv = unwrapParens(classListExpr.object);
+            if (recv?.type === "Identifier" && lookupIconVar(recv.name)) {
+              for (const arg of node.arguments || []) recordClasses(arg);
             }
           }
         }
       }
 
-      ts.forEachChild(node, visit);
+      for (const key of Object.keys(node)) {
+        if (key === "type" || key === "start" || key === "end") continue;
+        const child = node[key];
+        if (!child || typeof child !== "object") continue;
+        if (Array.isArray(child)) {
+          for (const item of child) {
+            if (item && typeof item === "object" && typeof item.type === "string") visit(item);
+          }
+        } else if (typeof child.type === "string") {
+          visit(child);
+        }
+      }
       if (pushed) scopeStack.pop();
     };
 
-    visit(sf);
+    visit(program);
   }
   return iconClasses;
 }
@@ -523,22 +513,27 @@ const LEGACY_MIRROR_EXPORT_NAMES = new Set([
   "setNotifiedPassiveState",
 ]);
 
-function isRootedInReadMainSessionState(ts, expr) {
-  let cur = unwrapParens(ts, expr);
+function isRootedInReadMainSessionState(expr) {
+  let cur = unwrapParens(expr);
+  if (cur?.type === "ChainExpression") cur = unwrapParens(cur.expression);
   let hasMemberAccess = false;
   while (cur) {
-    if (ts.isPropertyAccessExpression(cur) || ts.isElementAccessExpression(cur)) {
-      hasMemberAccess = true;
-      cur = unwrapParens(ts, cur.expression);
+    if (cur.type === "ChainExpression") {
+      cur = unwrapParens(cur.expression);
       continue;
     }
-    if (ts.isCallExpression(cur)) {
-      const callee = unwrapParens(ts, cur.expression);
-      if (hasMemberAccess && callee && ts.isIdentifier(callee) && callee.text === "readMainSessionState") {
+    if (cur.type === "MemberExpression") {
+      hasMemberAccess = true;
+      cur = unwrapParens(cur.object);
+      continue;
+    }
+    if (cur.type === "CallExpression") {
+      const callee = unwrapParens(cur.callee);
+      if (hasMemberAccess && callee?.type === "Identifier" && callee.name === "readMainSessionState") {
         return true;
       }
-      if (hasMemberAccess && callee && (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee))) {
-        cur = unwrapParens(ts, callee.expression);
+      if (hasMemberAccess && callee?.type === "MemberExpression") {
+        cur = unwrapParens(callee.object);
         continue;
       }
     }
@@ -551,17 +546,17 @@ function isRootedInReadMainSessionState(ts, expr) {
 // 1. 全仓禁止通过 readMainSessionState() 原地写入属性，也禁止回流已删除的 core/main-session-bridge.js 与旧双轨平行副本 features/conversation/pane-composer.js；
 // 2. features/ 下所有模块禁止从 core/state.js 导入主会话写接口，features/shell.js 禁止从 core/state.js 导入主会话全局状态；
 // 3. 全仓禁止重新导出已迁入面板实例的模块级主会话副本状态或镜像 setter。
-// 全部结构规则均走 TypeScript AST，不受多行折行、注释换行、链式调用或初始化器影响。
+// 全部结构规则均走 oxc-parser ESTree AST，不受多行折行、注释换行、链式调用或初始化器影响。
 export function validateSingleSourceMainSessionBoundary(sources, tsOverride = null) {
   const findings = [];
   const legacyBridgeMarkerRe =
     /\b(isMainHost|hostMode|hostComposerDom|syncHostMirrors|syncMainSessionGlobals|syncMainGlobals|main-session-bridge|mainHandler|hasMainState|hasPaneState)\b/;
   const entries = sources instanceof Map ? sources.entries() : Object.entries(sources || {});
-  const ts = getCheckAssetsTypeScript(tsOverride);
+  const runtime = getCheckAssetsTypeScript(tsOverride);
 
   for (const [file, text] of entries) {
     const rel = String(file);
-    if (rel.startsWith("vendor/") || typeof text !== "string") continue;
+    if (rel.startsWith("vendor/") || isBuiltWorkspaceAppFile(rel) || typeof text !== "string") continue;
     if (rel === "core/main-session-bridge.js" || rel === "features/conversation/pane-composer.js") {
       findings.push(`assets/harness/${rel}: 禁止恢复已归零删除的旧主会话过渡桥接或平行副本模块`);
     }
@@ -569,63 +564,63 @@ export function validateSingleSourceMainSessionBoundary(sources, tsOverride = nu
       findings.push(`assets/harness/${rel}: 禁止回流旧双轨主会话桥接、mainHandler 或镜像同步标记`);
     }
 
-    const sf = parseHarnessJsAst(ts, rel, text);
+    let program;
+    try {
+      program = parseHarnessJsAst(runtime, rel, text);
+    } catch (error) {
+      findings.push(`assets/harness/${rel}: 静态语法分析失败：${error?.message || String(error)}`);
+      continue;
+    }
     let hasReadMainWrite = false;
     let hasLegacyMirrorExport = false;
     let hasDirectSetterImport = false;
     let hasShellMainStateImport = false;
 
-    const visit = node => {
-      if (ts.isBinaryExpression(node)) {
-        const op = node.operatorToken.kind;
-        if (op >= ts.SyntaxKind.FirstAssignment && op <= ts.SyntaxKind.LastAssignment && isRootedInReadMainSessionState(ts, node.left)) {
-          hasReadMainWrite = true;
-        }
-      } else if (
-        (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
-        (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken) &&
-        isRootedInReadMainSessionState(ts, node.operand)
-      ) {
+    walkAst(program, node => {
+      if (node.type === "AssignmentExpression" && isRootedInReadMainSessionState(node.left)) {
         hasReadMainWrite = true;
-      } else if (ts.isVariableStatement(node) && hasExportModifier(ts, node)) {
-        for (const decl of node.declarationList.declarations) {
-          const bound = [];
-          collectBindingIdentifiers(ts, decl.name, bound);
-          if (bound.some(name => LEGACY_MIRROR_EXPORT_NAMES.has(name))) {
+      } else if (node.type === "UpdateExpression" && (node.operator === "++" || node.operator === "--") && isRootedInReadMainSessionState(node.argument)) {
+        hasReadMainWrite = true;
+      } else if (node.type === "ExportNamedDeclaration") {
+        if (node.declaration?.type === "VariableDeclaration") {
+          for (const decl of node.declaration.declarations || []) {
+            const bound = [];
+            collectPatternIdentifiers(decl.id, bound);
+            if (bound.some(id => LEGACY_MIRROR_EXPORT_NAMES.has(id.name))) {
+              hasLegacyMirrorExport = true;
+            }
+          }
+        } else if (node.declaration?.type === "FunctionDeclaration" && node.declaration.id && LEGACY_MIRROR_EXPORT_NAMES.has(node.declaration.id.name)) {
+          hasLegacyMirrorExport = true;
+        }
+        for (const spec of node.specifiers || []) {
+          const exportedName = spec.exported?.name || spec.exported?.value || spec.local?.name;
+          if (LEGACY_MIRROR_EXPORT_NAMES.has(exportedName)) {
             hasLegacyMirrorExport = true;
           }
         }
-      } else if (ts.isFunctionDeclaration(node) && hasExportModifier(ts, node) && node.name && LEGACY_MIRROR_EXPORT_NAMES.has(node.name.text)) {
-        hasLegacyMirrorExport = true;
-      } else if (ts.isExportDeclaration(node) && node.exportClause && ts.isNamedExports(node.exportClause)) {
-        for (const spec of node.exportClause.elements) {
-          if (LEGACY_MIRROR_EXPORT_NAMES.has(spec.name.text)) {
-            hasLegacyMirrorExport = true;
-          }
-        }
-      } else if (ts.isImportDeclaration(node) && node.importClause?.namedBindings && ts.isNamedImports(node.importClause.namedBindings)) {
-        const spec = readStaticString(ts, node.moduleSpecifier) || "";
+      } else if (node.type === "ImportDeclaration") {
+        const spec = readStaticString(node.source) || "";
         if (rel.startsWith("features/") && /core\/state\.js$/.test(spec)) {
-          for (const el of node.importClause.namedBindings.elements) {
-            const importedName = el.propertyName ? el.propertyName.text : el.name.text;
+          for (const el of node.specifiers || []) {
+            if (el.type !== "ImportSpecifier") continue;
+            const importedName = el.imported?.name || el.imported?.value || el.local?.name;
             if (DIRECT_STATE_SETTER_IMPORTS.has(importedName)) {
               hasDirectSetterImport = true;
             }
           }
         }
         if (rel === "features/shell.js" && spec === "../core/state.js") {
-          for (const el of node.importClause.namedBindings.elements) {
-            const importedName = el.propertyName ? el.propertyName.text : el.name.text;
+          for (const el of node.specifiers || []) {
+            if (el.type !== "ImportSpecifier") continue;
+            const importedName = el.imported?.name || el.imported?.value || el.local?.name;
             if (SHELL_MAIN_STATE_IMPORTS.has(importedName)) {
               hasShellMainStateImport = true;
             }
           }
         }
       }
-      ts.forEachChild(node, visit);
-    };
-
-    visit(sf);
+    });
 
     if (hasReadMainWrite) {
       findings.push(`assets/harness/${rel}: 禁止经 readMainSessionState() 原地写入只读状态属性`);
@@ -648,26 +643,27 @@ const ENGLISH_EFFORT_LABELS = new Set(["Minimal", "Low", "Medium", "High", "Xhig
 const DUPLICATE_EFFORT_SECONDARY_KEYS = new Set(["low", "medium", "high"]);
 const PROMPT_EDITOR_IDENT_NAMES = new Set(["prompt", "mainPrompt", "promptEl"]);
 
-function isPromptEditorFocusTarget(ts, recvNode) {
-  const recv = unwrapParens(ts, recvNode);
+function isPromptEditorFocusTarget(recvNode) {
+  let recv = unwrapParens(recvNode);
+  if (recv?.type === "ChainExpression") recv = unwrapParens(recv.expression);
   if (!recv) return false;
-  if (ts.isIdentifier(recv) && PROMPT_EDITOR_IDENT_NAMES.has(recv.text)) {
+  if (recv.type === "Identifier" && PROMPT_EDITOR_IDENT_NAMES.has(recv.name)) {
     return true;
   }
-  if (ts.isCallExpression(recv)) {
-    const callee = unwrapParens(ts, recv.expression);
-    if (callee && ts.isIdentifier(callee)) {
-      if (PROMPT_EDITOR_IDENT_NAMES.has(callee.text) && recv.arguments.length === 0) {
+  if (recv.type === "CallExpression") {
+    const callee = unwrapParens(recv.callee);
+    if (callee?.type === "Identifier") {
+      if (PROMPT_EDITOR_IDENT_NAMES.has(callee.name) && (recv.arguments || []).length === 0) {
         return true;
       }
-      if (callee.text === "getMainPaneRef" && recv.arguments.length >= 1 && readStaticString(ts, recv.arguments[0]) === "prompt") {
+      if (callee.name === "getMainPaneRef" && (recv.arguments || []).length >= 1 && readStaticString(recv.arguments[0]) === "prompt") {
         return true;
       }
     }
   }
-  if (ts.isPropertyAccessExpression(recv) && recv.name.text === "prompt") {
-    const obj = unwrapParens(ts, recv.expression);
-    if (obj && ts.isIdentifier(obj) && obj.text === "refs") {
+  if (recv.type === "MemberExpression" && !recv.computed && recv.property?.type === "Identifier" && recv.property.name === "prompt") {
+    const obj = unwrapParens(recv.object);
+    if (obj?.type === "Identifier" && obj.name === "refs") {
       return true;
     }
   }
@@ -680,15 +676,15 @@ function isPromptEditorFocusTarget(ts, recvNode) {
 // 3. 禁止已废弃幽灵选择器 .workspace-reader-dock 回归；
 // 4. 禁止在 display-labels.js 之外重复定义 effortLabels、英文思考深度选项表或思考深度映射字典，禁止回流旧称（UI-004）；
 // 5. 业务模块禁止绕过 focusPromptEditor 裸调编辑器 .focus()。
-// 全部结构规则经 TypeScript AST 解析，不受 Biome 多行折行、尾逗号或超长对象属性展开影响。
+// 全部结构规则经 oxc-parser ESTree AST 解析，不受 Biome 多行折行、尾逗号或超长对象属性展开影响。
 export function validateStaticArchitectureContracts(sources, { registeredIcons = new Set(), allowedActions = new Set(), ts: tsOverride = null } = {}) {
   const findings = [];
   const entries = sources instanceof Map ? sources.entries() : Object.entries(sources || {});
-  const ts = getCheckAssetsTypeScript(tsOverride);
+  const runtime = getCheckAssetsTypeScript(tsOverride);
 
   for (const [rawFile, text] of entries) {
     const file = String(rawFile);
-    if (file.startsWith("vendor/") || typeof text !== "string") continue;
+    if (file.startsWith("vendor/") || isBuiltWorkspaceAppFile(file) || typeof text !== "string") continue;
     const stripped = text.replace(/\/\*[\s\S]*?\*\//g, match => match.replace(/[^\n]/g, "")).replace(/(^|[^:\\])\/\/.*$/gm, "$1");
 
     if (allowedActions.size) {
@@ -705,34 +701,42 @@ export function validateStaticArchitectureContracts(sources, { registeredIcons =
       findings.push(`assets/harness/${file}: 界面文案禁止使用旧称“推理等级/推理强度/思路深度/思考等级”，请统一使用“思考深度”`);
     }
 
-    const sf = parseHarnessJsAst(ts, file, text);
+    let program;
+    try {
+      program = parseHarnessJsAst(runtime, file, text);
+    } catch (error) {
+      findings.push(`assets/harness/${file}: 静态语法分析失败：${error?.message || String(error)}`);
+      continue;
+    }
     let hasDuplicateEffortLabelsVar = false;
     let hasEnglishEffortOption = false;
     let hasDuplicateEffortMap = false;
     let hasBarePromptFocus = false;
 
-    const visit = node => {
-      if (ts.isCallExpression(node)) {
-        const callee = unwrapParens(ts, node.expression);
+    walkAst(program, node => {
+      if (node.type === "CallExpression") {
+        let callee = unwrapParens(node.callee);
+        if (callee?.type === "ChainExpression") callee = unwrapParens(callee.expression);
 
-        if (registeredIcons.size && file !== "ui/icons.js") {
-          if (callee && ts.isIdentifier(callee) && callee.text === "icon" && node.arguments.length >= 1) {
-            const iconName = readStaticString(ts, node.arguments[0]);
+        if (file !== "ui/icons.js") {
+          if (callee?.type === "Identifier" && callee.name === "icon" && (node.arguments || []).length >= 1) {
+            const iconName = readStaticString(node.arguments[0]);
             if (iconName !== null && /^[A-Za-z0-9_]+$/.test(iconName) && !registeredIcons.has(iconName)) {
-              findings.push(`assets/harness/${file}: 调用了 ui/icons.js 未注册的图标名 icon("${iconName}")`);
+              findings.push(`assets/harness/${file}: 调用了未注册的图标名 icon("${iconName}")`);
             }
           }
           const isCreateMenuItem =
             callee &&
-            ((ts.isIdentifier(callee) && callee.text === "createMenuItem") || (ts.isPropertyAccessExpression(callee) && callee.name.text === "createMenuItem"));
+            ((callee.type === "Identifier" && callee.name === "createMenuItem") ||
+              (callee.type === "MemberExpression" && !callee.computed && callee.property?.type === "Identifier" && callee.property.name === "createMenuItem"));
           if (isCreateMenuItem) {
-            for (const arg of node.arguments) {
-              const obj = unwrapParens(ts, arg);
-              if (!obj || !ts.isObjectLiteralExpression(obj)) continue;
-              for (const prop of obj.properties) {
-                if (!ts.isPropertyAssignment(prop)) continue;
-                if (getPropertyNameText(ts, prop.name) !== "icon") continue;
-                const iconName = readStaticString(ts, prop.initializer);
+            for (const arg of node.arguments || []) {
+              const obj = unwrapParens(arg);
+              if (!obj || obj.type !== "ObjectExpression") continue;
+              for (const prop of obj.properties || []) {
+                if (prop.type !== "Property" || prop.kind !== "init") continue;
+                if (getPropertyNameText(prop) !== "icon") continue;
+                const iconName = readStaticString(prop.value);
                 if (iconName !== null && /^[A-Za-z0-9_]+$/.test(iconName) && !registeredIcons.has(iconName)) {
                   findings.push(`assets/harness/${file}: createMenuItem 使用了未注册图标名 "${iconName}"`);
                 }
@@ -741,8 +745,8 @@ export function validateStaticArchitectureContracts(sources, { registeredIcons =
           }
         }
 
-        if (allowedActions.size && callee && ts.isIdentifier(callee) && callee.text === "mutate" && node.arguments.length >= 1) {
-          const actionName = readStaticString(ts, node.arguments[0]);
+        if (allowedActions.size && callee?.type === "Identifier" && callee.name === "mutate" && (node.arguments || []).length >= 1) {
+          const actionName = readStaticString(node.arguments[0]);
           if (actionName !== null && /^[a-zA-Z0-9_]+$/.test(actionName) && !allowedActions.has(actionName)) {
             findings.push(`assets/harness/${file}: mutate("${actionName}") 不在后端 http_api.rs 白名单内`);
           }
@@ -751,35 +755,36 @@ export function validateStaticArchitectureContracts(sources, { registeredIcons =
         if (
           file.startsWith("features/") &&
           file !== "features/composer/prompt-editor.js" &&
-          callee &&
-          ts.isPropertyAccessExpression(callee) &&
-          callee.name.text === "focus" &&
-          isPromptEditorFocusTarget(ts, callee.expression)
+          callee?.type === "MemberExpression" &&
+          !callee.computed &&
+          callee.property?.type === "Identifier" &&
+          callee.property.name === "focus" &&
+          isPromptEditorFocusTarget(callee.object)
         ) {
           hasBarePromptFocus = true;
         }
       } else if (file !== "display-labels.js") {
-        if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "effortLabels" && node.initializer) {
+        if (node.type === "VariableDeclarator" && node.id?.type === "Identifier" && node.id.name === "effortLabels" && node.init) {
           hasDuplicateEffortLabelsVar = true;
-        } else if (ts.isObjectLiteralExpression(node)) {
+        } else if (node.type === "ObjectExpression") {
           let englishValue = null;
           let englishLabel = null;
           let hasXhighString = false;
           let hasSecondaryEffortString = false;
-          for (const prop of node.properties) {
-            if (!ts.isPropertyAssignment(prop)) continue;
-            const key = getPropertyNameText(ts, prop.name);
+          for (const prop of node.properties || []) {
+            if (prop.type !== "Property" || prop.kind !== "init") continue;
+            const key = getPropertyNameText(prop);
             if (!key) continue;
             if (key === "value") {
-              const val = readStaticString(ts, prop.initializer);
+              const val = readStaticString(prop.value);
               if (val !== null && ENGLISH_EFFORT_VALUES.has(val)) englishValue = val;
             } else if (key === "label") {
-              const val = readStaticString(ts, prop.initializer);
+              const val = readStaticString(prop.value);
               if (val !== null && ENGLISH_EFFORT_LABELS.has(val)) englishLabel = val;
             }
-            if (key === "xhigh" && isStringLikeLiteral(ts, prop.initializer)) {
+            if (key === "xhigh" && isStringLikeLiteral(prop.value)) {
               hasXhighString = true;
-            } else if (DUPLICATE_EFFORT_SECONDARY_KEYS.has(key) && isStringLikeLiteral(ts, prop.initializer)) {
+            } else if (DUPLICATE_EFFORT_SECONDARY_KEYS.has(key) && isStringLikeLiteral(prop.value)) {
               hasSecondaryEffortString = true;
             }
           }
@@ -787,11 +792,7 @@ export function validateStaticArchitectureContracts(sources, { registeredIcons =
           if (hasXhighString && hasSecondaryEffortString) hasDuplicateEffortMap = true;
         }
       }
-
-      ts.forEachChild(node, visit);
-    };
-
-    visit(sf);
+    });
 
     if (hasDuplicateEffortLabelsVar) {
       findings.push(`assets/harness/${file}: 禁止在 display-labels.js 之外重复定义 effortLabels，请直接从 display-labels.js 导入`);
@@ -825,13 +826,14 @@ async function runCheckHarnessAssets() {
   function layer(file) {
     if (file === "app.js") return "entry";
     const top = file.split("/")[0];
-    return ["ui", "core", "features"].includes(top) ? top : "root";
+    return ["ui", "core", "features", "app"].includes(top) ? top : "root";
   }
   const forbiddenLayers = {
     root: ["core", "features", "entry"],
     ui: ["core", "features", "entry"],
     core: ["features", "entry"],
     features: ["entry"],
+    app: ["core", "features", "entry"],
     entry: [],
   };
 
@@ -992,18 +994,29 @@ async function runCheckHarnessAssets() {
   // 链接检查只核对“导入了但对方没导出”；用了却没导入的名字要到运行时才暴露，页面里有同名 id 的元素时还会被浏览器
   // 变成同名全局变量，表现为“notice is not a function”。因此再用 TypeScript 的名称解析核对一遍（约 3 秒，不含 vendor）。
   // TypeScript 随管理端前端安装（CI 均先在 apps/elves-management 执行 npm ci）；缺少必需依赖时必须以非零状态失败，禁止静默跳过并输出“均有效”。
-  const tsPackageJson = process.env.HARNESS_TS_PACKAGE_JSON || resolve(root, "apps/elves-management/package.json");
-  const loadedTs = loadTypeScript(tsPackageJson);
+  const tsPackageJson = process.env.HARNESS_TS_PACKAGE_JSON || resolve(root, "package.json");
+  let loadedTs = loadTypeScript(tsPackageJson);
+  if (!loadedTs && !process.env.HARNESS_TS_PACKAGE_JSON) {
+    loadedTs = loadTypeScript(resolve(root, "apps/elves-management/package.json"));
+  }
   if (!loadedTs) {
-    errors.push("未找到 TypeScript，无法执行网页模块的未声明名字、重复属性键、重复声明与未使用变量/导入检查（请先在 apps/elves-management 执行 npm ci）。");
+    errors.push("未找到 TypeScript，无法执行网页模块的未声明名字、重复属性键、重复声明与未使用变量/导入检查（请在仓库根目录执行 npm ci）。");
   } else {
-    const checked = new Map([...sources].filter(([file]) => !file.startsWith("vendor/")).map(([file, text]) => [resolve(assetRoot, file), text]));
-    const { undeclared, duplicates, redeclared, unused } = analyzeHarnessModules(loadedTs, checked);
+    const checked = new Map(
+      [...sources].filter(([file]) => !file.startsWith("vendor/") && !isBuiltWorkspaceAppFile(file)).map(([file, text]) => [resolve(assetRoot, file), text]),
+    );
     const fmt = finding => (finding.file.includes(":") ? finding.file : relative(root, finding.file));
-    for (const finding of undeclared) errors.push(`${fmt(finding)}:${finding.line}: 使用了没有导入也没有声明的名字 ${finding.name}`);
-    for (const finding of duplicates) errors.push(`${fmt(finding)}:${finding.line}: 对象字面量存在重复属性键 ${finding.name}`);
-    for (const finding of redeclared) errors.push(`${fmt(finding)}:${finding.line}: 存在重复声明 ${finding.name}`);
-    for (const finding of unused) errors.push(`${fmt(finding)}:${finding.line}: 存在未使用的声明或导入 ${finding.name}`);
+    for (const [absFile, text] of checked) {
+      try {
+        const { undeclared, duplicates, redeclared, unused } = analyzeHarnessModules(loadedTs, new Map([[absFile, text]]));
+        for (const finding of undeclared) errors.push(`${fmt(finding)}:${finding.line}: 使用了没有导入也没有声明的名字 ${finding.name}`);
+        for (const finding of duplicates) errors.push(`${fmt(finding)}:${finding.line}: 对象字面量存在重复属性键 ${finding.name}`);
+        for (const finding of redeclared) errors.push(`${fmt(finding)}:${finding.line}: 存在重复声明 ${finding.name}`);
+        for (const finding of unused) errors.push(`${fmt(finding)}:${finding.line}: 存在未使用的声明或导入 ${finding.name}`);
+      } catch (error) {
+        errors.push(`${relative(root, absFile)}: 静态语法分析失败：${error?.message || String(error)}`);
+      }
+    }
   }
 
   // 静态架构契约门禁：
@@ -1012,10 +1025,11 @@ async function runCheckHarnessAssets() {
   // 3. 禁止已废弃幽灵选择器 .workspace-reader-dock 回归；
   // 4. 禁止在 display-labels.js 之外重复定义思考深度字典或英文思考深度选项表，禁止回流旧称“推理等级”“推理强度”“思路深度”“思考等级”（UI-004）。
   if (loadedTs) {
+    const hasLegacyIconsFile = sources.has("ui/icons.js");
     const iconsSource = sources.get("ui/icons.js") || "";
     const iconsPathsBlock = iconsSource.match(/const paths = \{([\s\S]*?)\n\s*\};/)?.[1] || iconsSource;
-    const registeredIcons = new Set([...iconsPathsBlock.matchAll(/(?:^|[{,\s])([a-zA-Z0-9_]+)\s*:\s*['"`]/gm)].map(m => m[1]));
-    if (!registeredIcons.size) {
+    const registeredIcons = hasLegacyIconsFile ? new Set([...iconsPathsBlock.matchAll(/(?:^|[{,\s])([a-zA-Z0-9_]+)\s*:\s*['"`]/gm)].map(m => m[1])) : new Set();
+    if (hasLegacyIconsFile && !registeredIcons.size) {
       errors.push("未能从 assets/harness/ui/icons.js 提取已注册图标列表，无法校验前端图标名");
     }
     const httpApiRs = await readFile(resolve(root, "crates/elves-harness/src/http_api.rs"), "utf8");
@@ -1043,19 +1057,24 @@ async function runCheckHarnessAssets() {
   }
 
   // 校验延迟按需模块依赖闭包：
-  // 1. 设置页、正文 Markdown 渲染器、Mermaid、审批/问答卡片交互渲染器等 8 个动态入口的“非首屏静态依赖闭包”必须与 core/lazy-page.js 的 preloadDeps 及 sw.js deferredResourcePaths 严格对齐；
-  // 2. 防止后续向延迟子模块新增静态 import 后漏配预检或 SW 列表，导致离线/弱网下首次进入污染 ES Module Map。
+  // 1. ProseMirror 编辑器叶子闭包与 Mermaid 均必须独立于 app.js 首屏静态闭包，并与 sw.js deferredResourcePaths 严格对齐；
+  // 2. 防止后续向延迟子模块新增静态 import 后漏配 SW 延迟清单或意外拖入首屏 modulepreload。
   {
     const deferredEntries = [
-      { entry: "features/appearance/dialog.js", preloadConst: "SETTINGS_PAGE_PRELOAD_DEPS" },
-      { entry: "features/scheduled-tasks.js", preloadConst: null },
-      { entry: "features/remote-access.js", preloadConst: null },
-      { entry: "features/composer/prompt-optimization.js", preloadConst: null },
-      { entry: "features/desktop-update.js", preloadConst: null },
-      { entry: "features/approval-deck-render.js", preloadConst: null },
-      { entry: "ui/image-zoom.js", preloadConst: null },
-      { entry: "markdown-renderer.js", preloadConst: null },
-      { entry: "vendor/mermaid.esm.js", preloadConst: null },
+      {
+        entry: "features/composer/prosemirror-prompt.js",
+        expectedDeps: [
+          "/features/composer/prosemirror-prompt.js",
+          "/vendor/prosemirror.esm.js",
+          "/skill-path.js",
+          "/features/composer/file-mentions.js",
+          "/features/quotes/model.js",
+          "/file-reference.js",
+          "/session-status.js",
+          "/background-tasks.js",
+        ],
+      },
+      { entry: "vendor/mermaid.esm.js" },
     ];
     const deferredClosureOf = entry => {
       const visited = new Set();
@@ -1068,12 +1087,6 @@ async function runCheckHarnessAssets() {
       })(entry);
       return new Set([...visited].map(file => `/${file}`));
     };
-    const lazyPageSource = sources.get("core/lazy-page.js") || "";
-    const settingsDepsMatch = lazyPageSource.match(/export const SETTINGS_PAGE_PRELOAD_DEPS = Object\.freeze\(\[([\s\S]*?)\]\);/);
-    if (!settingsDepsMatch) {
-      errors.push("assets/harness/core/lazy-page.js: 未找到 SETTINGS_PAGE_PRELOAD_DEPS 声明，无法校验设置页延迟依赖闭包");
-    }
-    const declaredSettingsDeps = settingsDepsMatch ? new Set([...settingsDepsMatch[1].matchAll(/"(\/[^"]+)"/g)].map(m => m[1])) : new Set();
 
     const swSource = sources.get("sw.js") || "";
     const swDeferredMatch = swSource.match(/const deferredResourcePaths = new Set\(\[([\s\S]*?)\]\);/);
@@ -1083,31 +1096,29 @@ async function runCheckHarnessAssets() {
     const swDeferredPaths = swDeferredMatch ? new Set([...swDeferredMatch[1].matchAll(/"(\/[^"]+)"/g)].map(m => m[1])) : new Set();
 
     const allDeferredModulePaths = new Set();
-    for (const { entry, preloadConst } of deferredEntries) {
+    for (const { entry, expectedDeps } of deferredEntries) {
       if (closure.has(entry)) {
         errors.push(`assets/harness/${entry}: 延迟入口被 app.js 静态导入，破坏首屏按需拆分`);
         continue;
       }
       const deps = deferredClosureOf(entry);
       for (const path of deps) allDeferredModulePaths.add(path);
-      if (preloadConst === "SETTINGS_PAGE_PRELOAD_DEPS" && settingsDepsMatch) {
+      if (Array.isArray(expectedDeps)) {
+        const expectedSet = new Set(expectedDeps);
         for (const path of [...deps].sort()) {
-          if (!declaredSettingsDeps.has(path)) {
-            errors.push(`assets/harness/core/lazy-page.js: SETTINGS_PAGE_PRELOAD_DEPS 缺少设置页延迟依赖 ${path}`);
+          if (!expectedSet.has(path)) {
+            errors.push(`assets/harness/${entry}: 新增独占延迟依赖 ${path}，请同步更新 sw.js 与 check-harness-assets.mjs expectedDeps`);
           }
         }
-        for (const path of [...declaredSettingsDeps].sort()) {
+        for (const path of [...expectedSet].sort()) {
           if (!deps.has(path)) {
-            errors.push(`assets/harness/core/lazy-page.js: SETTINGS_PAGE_PRELOAD_DEPS 包含设置页不再独占依赖的陈旧条目 ${path}`);
+            errors.push(`assets/harness/${entry}: expectedDeps 包含不再独占的陈旧条目 ${path}`);
           }
         }
-      } else if (!preloadConst) {
-        // 其余 7 个延迟入口当前无额外独占子模块；若未来新增独占静态依赖，须同步补充 preloadDeps 并在门禁登记。
+      } else {
         const extra = [...deps].filter(path => path !== `/${entry}`).sort();
         if (extra.length) {
-          errors.push(
-            `assets/harness/${entry}: 新增独占延迟依赖 ${extra.join("、")}，请为其 loadDeferredModule/mountLazyPage 调用补充 preloadDeps 并在 check-harness-assets.mjs 登记`,
-          );
+          errors.push(`assets/harness/${entry}: 新增独占延迟依赖 ${extra.join("、")}，请在 check-harness-assets.mjs 登记`);
         }
       }
     }
@@ -1174,13 +1185,13 @@ async function runCheckHarnessAssets() {
   }
 
   // 样式分层静态架构门禁（ARCH-007）：
-  // 1. 校验 5 份物理分层 CSS（tokens / shared-ui / layout / conversation / features）均在网页资源清单中；
+  // 1. 校验核心物理分层 CSS（tokens / boot）均在网页资源清单中；
   // 2. 校验 style.css 首个 @import 之前仅允许 @charset 与唯一的 7 层 @layer 顺序声明语句（禁止多余 @layer、@layer {} 块或普通规则）；
-  // 3. 校验 style.css 导入 styles/shared-ui.css 必须显式带 layer(components)，且递归 @import 零悬空、零越界、零循环，styles/*.css 零孤立未引用文件；
-  // 4. 校验 @property 全部置于顶层（不包在 @layer 内），styles/shared-ui.css 自身不含外层 @layer，且全量 fullSheet.allRules 全部归属 7 层白名单（零未分层、零匿名 @layer {}、零拼错层名）。
+  // 3. 校验递归 @import 零悬空、零越界、零循环，styles/*.css 零孤立未引用文件；
+  // 4. 校验 @property 全部置于顶层（不包在 @layer 内），且全量 fullSheet.allRules 全部归属 7 层白名单（零未分层、零匿名 @layer {}、零拼错层名）。
   {
     const expectedStyleLayers = EXPECTED_STYLE_LAYERS;
-    const expectedLayeredCssFiles = ["styles/tokens.css", "styles/shared-ui.css", "styles/layout.css", "styles/conversation.css", "styles/features.css"];
+    const expectedLayeredCssFiles = ["styles/tokens.css", "styles/boot.css"];
     const resourceFileSet = new Set(resources.map(resource => resource.file));
 
     for (const relCss of ["style.css", ...expectedLayeredCssFiles]) {
@@ -1198,32 +1209,8 @@ async function runCheckHarnessAssets() {
     }
 
     if (entryStyleText) {
-      const entryParsed = parseCss(entryStyleText, { source: "style.css" });
       for (const msg of validateStyleEntryLayerPrelude(entryStyleText, expectedStyleLayers)) {
         errors.push(msg);
-      }
-
-      // 校验 style.css 导入 styles/shared-ui.css 必须显式带 layer(components)，防止退化为未分层样式反压全部 @layer
-      const entryImports = entryParsed.getAtRules("import");
-      let foundSharedUiImport = false;
-      for (const atRule of entryImports) {
-        const href = String(atRule.href || "")
-          .trim()
-          .split(/[?#]/)[0];
-        if (!href) continue;
-        const targetPath = href.startsWith("/") ? resolve(assetRoot, href.replace(/^\/+/, "")) : resolve(assetRoot, href);
-        const targetRel = relative(assetRoot, targetPath).split(sep).join("/");
-        if (targetRel === "styles/shared-ui.css") {
-          foundSharedUiImport = true;
-          // 剥离开头 URL 字面量后再匹配 layer(components)，避免文件名误匹配
-          const conditionsText = String(atRule.prelude || "").replace(/^(?:url\(\s*(?:"[^"]*"|'[^']*'|[^)]*)\s*\)|"[^"]*"|'[^']*')\s*/i, "");
-          if (!/\blayer\s*\(\s*components\s*\)/i.test(conditionsText)) {
-            errors.push(`assets/harness/style.css: @import "${atRule.href}" 必须显式携带 layer(components)（当前：@import ${atRule.prelude};）`);
-          }
-        }
-      }
-      if (!foundSharedUiImport) {
-        errors.push("assets/harness/style.css: 缺少对 styles/shared-ui.css 的显式 @import ... layer(components); 导入");
       }
 
       // 递归校验 @import 闭包：零悬空、零越界、零循环
@@ -1296,24 +1283,10 @@ async function runCheckHarnessAssets() {
         errors.push(`assets/harness/styles/: 无法扫描分层样式目录：${error.message}`);
       }
 
-      // 校验 shared-ui.css 自身不含 @layer 块（确保管理端直连无分层反压），且全量 @property 均位于顶层
-      if (resourceFileSet.has("styles/shared-ui.css")) {
-        const sharedText = await readFile(resolve(assetRoot, "styles/shared-ui.css"), "utf8");
-        const sharedParsed = parseCss(sharedText, { source: "styles/shared-ui.css" });
-        if (sharedParsed.getAtRules("layer").length > 0) {
-          errors.push(
-            "assets/harness/styles/shared-ui.css: 共享组件样式自身禁止包裹 @layer（须由 style.css 通过 @import ... layer(components) 纳入分层，以兼容代理管理器未分层样式）",
-          );
-        }
-        const { blocks, errors: sharedBlockErrors } = sharedParsed.listSharedUiBlocks();
-        for (const msg of sharedBlockErrors) errors.push(msg);
-        if (blocks.length < 6) {
-          errors.push(`assets/harness/styles/shared-ui.css: @harness-shared-ui 共享区块数量异常（实得 ${blocks.length}）`);
-        }
-      }
-
       clearHarnessCssCache();
-      const fullSheet = loadHarnessCss(assetRoot);
+      // 仅对手写分层样式入口 style.css（含递归 @import 的 styles/*.css）执行 7 层与 @property 门禁；
+      // /app/workspace-islands.css 是 Tailwind v4 编译产物（自带 theme/utilities/properties 层），不混入手写 7 层校验。
+      const fullSheet = loadHarnessCss(entryStylePath);
       const layeredProperties = fullSheet.getProperties().filter(prop => prop.layer.length > 0);
       if (layeredProperties.length > 0) {
         errors.push(

@@ -1,8 +1,8 @@
-# ARCH-R24 / ARCH-R39：MCP 与 Skills 弹窗共用组件与字段工具，唯一实现位于 extension-modals-common.js。
+# MCP / Skills 弹窗共用初始启用实例集合与草稿签名序列化，唯一实现位于 apps/elves-workspace/src/pages/settings/extensions/McpModals.tsx。
 id: js-lock-extension-modals-common
 language: JavaScript
 severity: error
-message: 这个函数已合并为唯一实现（assets/harness/features/settings/extension-modals-common.js），不得在此重新定义或重导出，请直接从唯一实现文件导入。
+message: 这个函数已合并为唯一实现（apps/elves-workspace/src/pages/settings/extensions/McpModals.tsx），不得在此重新定义或重导出，请直接从唯一实现文件导入。
 note: |
   唯一实现位置见 docs/agent-rules/duplicate-code.md「唯一实现归属表」。
   确实需要不同行为时，给唯一实现加参数，不要另写一份同名副本或重导出壳。
@@ -12,14 +12,78 @@ files:
 ignores:
   - "assets/harness/vendor/**"
   - "assets/harness/management/**"
-  - "assets/harness/features/settings/extension-modals-common.js"
+  - "apps/elves-workspace/src/pages/settings/extensions/McpModals.tsx"
 rule:
   any:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(bindInputValue|clearFieldError|createDynamicError|createExtensionAsyncDetailModal|createExtensionFormModal|createExtensionImportModal|createFieldSlot|createImportSelectionCheckbox|createInstanceSourceChips|createReservedError|createTargetInstancesField|initialEnabledInstanceSet|serializeDraftSignature|setDynamicError)$
+        regex: ^(initialEnabledInstanceSet|serializeDraftSignature)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(bindInputValue|clearFieldError|createDynamicError|createExtensionAsyncDetailModal|createExtensionFormModal|createExtensionImportModal|createFieldSlot|createImportSelectionCheckbox|createInstanceSourceChips|createReservedError|createTargetInstancesField|initialEnabledInstanceSet|serializeDraftSignature|setDynamicError)$
+        regex: ^(initialEnabledInstanceSet|serializeDraftSignature)$
+---
+id: ts-lock-extension-modals-common
+language: TypeScript
+severity: error
+message: 这个函数已合并为唯一实现（apps/elves-workspace/src/pages/settings/extensions/McpModals.tsx），不得在 TypeScript 模块重新定义或重导出，请直接从唯一实现文件导入。
+note: |
+  唯一实现位置见 docs/agent-rules/duplicate-code.md「唯一实现归属表」。
+  确实需要不同行为时，给唯一实现加参数，不要另写一份同名副本或重导出壳。
+files:
+  - "apps/elves-workspace/src/**/*.ts"
+  - "packages/elves-ui/src/**/*.ts"
+ignores:
+  - "assets/harness/vendor/**"
+  - "assets/harness/management/**"
+  - "apps/elves-workspace/src/pages/settings/extensions/McpModals.tsx"
+rule:
+  any:
+    - matches: ts-function-definition
+      has:
+        field: name
+        regex: ^(initialEnabledInstanceSet|serializeDraftSignature)$
+    - kind: export_specifier
+      has:
+        kind: identifier
+        regex: ^(initialEnabledInstanceSet|serializeDraftSignature)$
+      not:
+        any:
+          - regex: "^type\\s"
+          - inside:
+              stopBy: end
+              kind: export_statement
+              regex: "^export\\s+type\\b"
+---
+id: tsx-lock-extension-modals-common
+language: Tsx
+severity: error
+message: 这个函数已合并为唯一实现（apps/elves-workspace/src/pages/settings/extensions/McpModals.tsx），不得在 Tsx 模块重新定义或重导出，请直接从唯一实现文件导入。
+note: |
+  唯一实现位置见 docs/agent-rules/duplicate-code.md「唯一实现归属表」。
+  确实需要不同行为时，给唯一实现加参数，不要另写一份同名副本或重导出壳。
+files:
+  - "apps/elves-workspace/src/**/*.tsx"
+  - "packages/elves-ui/src/**/*.tsx"
+ignores:
+  - "assets/harness/vendor/**"
+  - "assets/harness/management/**"
+  - "apps/elves-workspace/src/pages/settings/extensions/McpModals.tsx"
+rule:
+  any:
+    - matches: tsx-function-definition
+      has:
+        field: name
+        regex: ^(initialEnabledInstanceSet|serializeDraftSignature)$
+    - kind: export_specifier
+      has:
+        kind: identifier
+        regex: ^(initialEnabledInstanceSet|serializeDraftSignature)$
+      not:
+        any:
+          - regex: "^type\\s"
+          - inside:
+              stopBy: end
+              kind: export_statement
+              regex: "^export\\s+type\\b"

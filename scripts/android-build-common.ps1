@@ -43,7 +43,7 @@ function Get-AndroidBuildInputs {
     $root = [System.IO.Path]::GetFullPath($RepositoryRoot)
     $files = [System.Collections.Generic.List[string]]::new()
     $excludedDirectories = @("build", ".gradle", ".idea", ".git", "node_modules", ".pnpm", "target", "dist", "temp", "test-results", "toolchains")
-    foreach ($relativeDirectory in @("apps/elves-android", "assets/harness")) {
+    foreach ($relativeDirectory in @("apps/elves-android", "assets/harness", "packages/elves-ui", "apps/elves-workspace")) {
         $directory = Join-Path $root $relativeDirectory
         if (-not (Test-Path -LiteralPath $directory -PathType Container)) {
             throw "Android 构建输入目录不存在：$relativeDirectory"

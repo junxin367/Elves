@@ -5,6 +5,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 use tauri::{Manager, WindowEvent};
@@ -346,7 +348,32 @@ fn report_already_open() {
 struct ManagerWindowMemory {
     path: PathBuf,
     state: Mutex<WindowState>,
+    #[cfg(target_os = "macos")]
+    exiting: AtomicBool,
 }
+
+#[cfg(any(target_os = "macos", test))]
+fn should_intercept_manager_close(is_macos: bool, exiting: bool) -> bool {
+    is_macos && !exiting
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn manager_background_for_theme(dark: bool) -> (u8, u8, u8, u8) {
+    if dark {
+        (24, 24, 24, 255)
+    } else {
+        (248, 250, 252, 255)
+    }
+}
+
+#[cfg(target_os = "macos")]
+const MANAGER_TRAY_ID: &str = "elves-manager";
+#[cfg(target_os = "macos")]
+const MANAGER_MENU_SHOW_ID: &str = "manager_show_main";
+#[cfg(target_os = "macos")]
+const MANAGER_MENU_RELOAD_ID: &str = "manager_reload";
+#[cfg(target_os = "macos")]
+const MANAGER_MENU_QUIT_ID: &str = "manager_quit";
 
 fn default_manager_window_state() -> WindowState {
     WindowState::with_default_size(
@@ -427,7 +454,157 @@ fn restore_manager_window(window: &tauri::WebviewWindow, state: &WindowState) ->
     )
 }
 
+#[cfg(target_os = "macos")]
+fn sync_macos_manager_appearance(window: &tauri::WebviewWindow, theme: tauri::Theme) {
+    let dark = matches!(theme, tauri::Theme::Dark);
+    let (r, g, b, a) = manager_background_for_theme(dark);
+    let _ = window.set_background_color(Some(tauri::window::Color(r, g, b, a)));
+}
+
+fn mark_manager_exiting_and_remember(app: &tauri::AppHandle) {
+    #[cfg(target_os = "macos")]
+    if let Some(memory) = app.try_state::<ManagerWindowMemory>() {
+        memory.exiting.store(true, Ordering::Release);
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        remember_manager_window(&window, true);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn quit_macos_manager(app: &tauri::AppHandle) {
+    mark_manager_exiting_and_remember(app);
+    app.exit(0);
+}
+
+#[cfg(target_os = "macos")]
+fn build_macos_manager_menu(app: &tauri::App) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+
+    let app_submenu = Submenu::with_items(
+        app,
+        "Elves 代理管理器",
+        true,
+        &[
+            &PredefinedMenuItem::about(app, Some("关于 Elves 代理管理器"), None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::hide(app, Some("隐藏 Elves 代理管理器"))?,
+            &PredefinedMenuItem::hide_others(app, Some("隐藏其他"))?,
+            &PredefinedMenuItem::show_all(app, Some("全部显示"))?,
+            &PredefinedMenuItem::separator(app)?,
+            &MenuItem::with_id(
+                app,
+                MANAGER_MENU_QUIT_ID,
+                "退出 Elves 代理管理器",
+                true,
+                Some("CmdOrCtrl+Q"),
+            )?,
+        ],
+    )?;
+
+    // 标准 macOS 编辑菜单是 WKWebView 内 ⌘C / ⌘V / ⌘X / ⌘Z / ⌘⇧Z / ⌘A 快捷键正常工作的必需条件。
+    let edit_submenu = Submenu::with_items(
+        app,
+        "编辑",
+        true,
+        &[
+            &PredefinedMenuItem::undo(app, Some("撤销"))?,
+            &PredefinedMenuItem::redo(app, Some("重做"))?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::cut(app, Some("剪切"))?,
+            &PredefinedMenuItem::copy(app, Some("拷贝"))?,
+            &PredefinedMenuItem::paste(app, Some("粘贴"))?,
+            &PredefinedMenuItem::select_all(app, Some("全选"))?,
+        ],
+    )?;
+
+    let view_submenu = Submenu::with_items(
+        app,
+        "显示",
+        true,
+        &[
+            &MenuItem::with_id(
+                app,
+                MANAGER_MENU_RELOAD_ID,
+                "重新加载",
+                true,
+                Some("CmdOrCtrl+R"),
+            )?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::fullscreen(app, Some("切换全屏"))?,
+        ],
+    )?;
+
+    let window_submenu = Submenu::with_items(
+        app,
+        "窗口",
+        true,
+        &[
+            &PredefinedMenuItem::minimize(app, Some("最小化"))?,
+            &PredefinedMenuItem::maximize(app, Some("缩放"))?,
+            &PredefinedMenuItem::bring_all_to_front(app, Some("前置全部窗口"))?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::close_window(app, Some("关闭窗口"))?,
+        ],
+    )?;
+
+    Menu::with_items(
+        app,
+        &[&app_submenu, &edit_submenu, &view_submenu, &window_submenu],
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn build_macos_manager_tray(app: &tauri::App) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    let show_item = MenuItem::with_id(
+        app,
+        MANAGER_MENU_SHOW_ID,
+        "显示 Elves 代理管理器",
+        true,
+        None::<&str>,
+    )?;
+    let reload_item =
+        MenuItem::with_id(app, MANAGER_MENU_RELOAD_ID, "重新加载", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(
+        app,
+        MANAGER_MENU_QUIT_ID,
+        "退出 Elves 代理管理器",
+        true,
+        None::<&str>,
+    )?;
+    let tray_menu = Menu::with_items(app, &[&show_item, &reload_item, &quit_item])?;
+
+    let mut builder = TrayIconBuilder::with_id(MANAGER_TRAY_ID)
+        .menu(&tray_menu)
+        .tooltip("Elves 代理管理器")
+        .icon_as_template(true)
+        .show_menu_on_left_click(false)
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                focus_main_window(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+    let _ = builder.build(app)?;
+    Ok(())
+}
+
 fn focus_main_window(app: &tauri::AppHandle) {
+    #[cfg(target_os = "macos")]
+    {
+        // 先解除 macOS `Cmd+H` 应用级隐藏（NSApplication.unhide），否则单窗 `show`/`set_focus` 无法恢复显示。
+        let _ = app.show();
+    }
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
@@ -446,15 +623,37 @@ pub fn run() {
             ensure_proxy_service
         ])
         .setup(|app| {
+            #[cfg(target_os = "macos")]
+            {
+                let menu = build_macos_manager_menu(app)?;
+                app.set_menu(menu)?;
+                app.on_menu_event(|app_handle, event| match event.id().as_ref() {
+                    MANAGER_MENU_SHOW_ID => focus_main_window(app_handle),
+                    MANAGER_MENU_RELOAD_ID => {
+                        if let Some(window) = app_handle.get_webview_window("main") {
+                            let _ = window.reload();
+                        }
+                    }
+                    MANAGER_MENU_QUIT_ID => quit_macos_manager(app_handle),
+                    _ => {}
+                });
+                build_macos_manager_tray(app)?;
+            }
             let state_path = manager_window_state_path();
             let saved = load_manager_window_state(&state_path);
             app.manage(ManagerWindowMemory {
                 path: state_path,
                 state: Mutex::new(saved.clone()),
+                #[cfg(target_os = "macos")]
+                exiting: AtomicBool::new(false),
             });
             let window = app
                 .get_webview_window("main")
                 .ok_or(tauri::Error::WindowNotFound)?;
+            #[cfg(target_os = "macos")]
+            if let Ok(theme) = window.theme() {
+                sync_macos_manager_appearance(&window, theme);
+            }
             let _ = restore_manager_window(&window, &saved);
             let event_window = window.clone();
             window.on_window_event(move |event| match event {
@@ -463,8 +662,26 @@ pub fn run() {
                 | WindowEvent::ScaleFactorChanged { .. } => {
                     remember_manager_window(&event_window, false);
                 }
-                WindowEvent::CloseRequested { .. } => {
+                #[cfg(target_os = "macos")]
+                WindowEvent::ThemeChanged(theme) => {
+                    sync_macos_manager_appearance(&event_window, *theme);
+                }
+                WindowEvent::CloseRequested { api, .. } => {
                     remember_manager_window(&event_window, true);
+                    #[cfg(target_os = "macos")]
+                    {
+                        let exiting = event_window
+                            .app_handle()
+                            .try_state::<ManagerWindowMemory>()
+                            .is_some_and(|memory| memory.exiting.load(Ordering::Acquire));
+                        if should_intercept_manager_close(true, exiting) {
+                            // 对齐 Elves 主客户端：macOS 点击关闭按钮或 Cmd+W 时隐藏收进托盘/Dock，保留上次几何尺寸。
+                            api.prevent_close();
+                            let _ = event_window.hide();
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = api;
                 }
                 _ => {}
             });
@@ -475,12 +692,18 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("Elves 代理管理器启动失败");
-    app.run(|app, event| {
-        if matches!(event, tauri::RunEvent::ExitRequested { .. })
-            && let Some(window) = app.get_webview_window("main")
-        {
-            remember_manager_window(&window, true);
+    app.run(|app, event| match event {
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::Reopen {
+            has_visible_windows: false,
+            ..
+        } => {
+            focus_main_window(app);
         }
+        tauri::RunEvent::ExitRequested { .. } => {
+            mark_manager_exiting_and_remember(app);
+        }
+        _ => {}
     });
 }
 
@@ -543,5 +766,14 @@ mod tests {
         let recovered = load_manager_window_state(&path);
         assert_eq!((recovered.width, recovered.height), (1180.0, 820.0));
         assert_eq!(fs::read(&path).unwrap(), b"corrupted");
+    }
+
+    #[test]
+    fn macos_manager_close_policy_and_theme_background_match_contract() {
+        assert!(should_intercept_manager_close(true, false));
+        assert!(!should_intercept_manager_close(true, true));
+        assert!(!should_intercept_manager_close(false, false));
+        assert_eq!(manager_background_for_theme(true), (24, 24, 24, 255));
+        assert_eq!(manager_background_for_theme(false), (248, 250, 252, 255));
     }
 }

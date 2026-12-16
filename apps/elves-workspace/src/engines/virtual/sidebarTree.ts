@@ -1,0 +1,396 @@
+import type { SidebarThreadSummary } from "../../stores/sessionStore";
+
+/**
+ * 侧栏树扁平化纯函数模块（零 DOM / React 依赖，保证 1,000+ 会话 < 3ms 确定性扁平化）。
+ *
+ * 将置顶分组、项目分组标题行与会话行展平为 `@tanstack/react-virtual` 可直接消费的确定性虚拟行序列，
+ * 支持置顶优先、每项目独立折叠/展开、多条件搜索与实例筛选。
+ */
+
+export const SIDEBAR_SECTION_ROW_HEIGHT_PX = 30;
+export const SIDEBAR_PROJECT_ROW_HEIGHT_PX = 36;
+export const SIDEBAR_THREAD_ROW_HEIGHT_PX = 34;
+
+export interface VirtualSidebarThread extends SidebarThreadSummary {
+  readonly id: string;
+  readonly projectId?: string | null;
+  readonly pinned?: boolean;
+  readonly subtitle?: string;
+}
+
+export interface VirtualSidebarProjectGroup {
+  readonly id: string;
+  readonly name?: string;
+  readonly path?: string;
+  readonly cwd?: string;
+  readonly pinned?: boolean;
+  readonly instanceId?: string;
+  readonly backend?: string;
+  readonly threads?: readonly VirtualSidebarThread[];
+}
+
+export interface SidebarTreeFilter {
+  /** 搜索关键词（忽略首尾空白与大小写，匹配会话标题、ID、nativeId、工作目录） */
+  readonly query?: string;
+  /** 允许的会话实例 ID：`"all"` 或集合/数组 */
+  readonly instanceIds?: "all" | ReadonlySet<string> | readonly string[] | null;
+  /** 允许的后端类型：`"all"` 或集合/数组 */
+  readonly backends?: "all" | ReadonlySet<string> | readonly string[] | null;
+  /** 自定义会话过滤谓词 */
+  readonly predicate?: (thread: VirtualSidebarThread, group: VirtualSidebarProjectGroup | null) => boolean;
+  /**
+   * 过滤后项目下无匹配会话时是否仍保留该项目标题行：
+   * - 未指定时：无搜索关键词且无自定义谓词/后端/实例收敛掉全部会话时默认保留空项目（遵循产品规范第 25 行“全部 Codex 项目均可见，包括空项目”）；
+   * - 输入搜索关键词时默认隐藏无匹配会话的项目，避免检索结果被大量空项目淹没。
+   */
+  readonly keepEmptyProjects?: boolean;
+}
+
+export interface FlattenSidebarTreeOptions {
+  /** 外部置顶会话列表（优先于分组顺序输出，并自动合并分组中 `pinned: true` 的会话去重） */
+  readonly pinnedThreads?: readonly VirtualSidebarThread[];
+  /** 折叠的项目 ID 集合 */
+  readonly collapsedProjectIds?: ReadonlySet<string> | readonly string[] | null;
+  /** 搜索关键词字符串或完整筛选条件对象 */
+  readonly filter?: string | SidebarTreeFilter | null;
+  /** 置顶分区标题，默认“置顶” */
+  readonly pinnedSectionLabel?: string;
+  /** 是否折叠置顶分区，默认 `false` */
+  readonly pinnedSectionCollapsed?: boolean;
+  /** 置顶会话是否从所属项目行下去重隐藏（默认 `true`，保证唯一焦点与 `aria-current`） */
+  readonly deduplicatePinnedFromProjects?: boolean;
+}
+
+export interface FlattenedSidebarSectionRow {
+  readonly kind: "section";
+  readonly key: string;
+  readonly sectionId: "pinned";
+  readonly label: string;
+  readonly count: number;
+  readonly collapsed: boolean;
+  readonly estimatedHeight: number;
+}
+
+export interface FlattenedSidebarProjectRow {
+  readonly kind: "project";
+  readonly key: string;
+  readonly projectId: string;
+  readonly group: VirtualSidebarProjectGroup;
+  readonly label: string;
+  readonly threadCount: number;
+  readonly collapsed: boolean;
+  readonly pinned: boolean;
+  readonly estimatedHeight: number;
+}
+
+export interface FlattenedSidebarThreadRow {
+  readonly kind: "thread";
+  readonly key: string;
+  readonly threadId: string;
+  readonly thread: VirtualSidebarThread;
+  readonly projectId: string | null;
+  readonly projectName: string | null;
+  readonly isPinnedSection: boolean;
+  readonly depth: 0 | 1;
+  readonly estimatedHeight: number;
+}
+
+export type FlattenedSidebarItem = FlattenedSidebarSectionRow | FlattenedSidebarProjectRow | FlattenedSidebarThreadRow;
+
+interface NormalizedFilter {
+  readonly queryLower: string;
+  readonly hasActiveFilter: boolean;
+  readonly instanceIdSet: ReadonlySet<string> | null;
+  readonly backendSet: ReadonlySet<string> | null;
+  readonly predicate: ((thread: VirtualSidebarThread, group: VirtualSidebarProjectGroup | null) => boolean) | null;
+  readonly keepEmptyProjects: boolean;
+}
+
+function toStringSet(source: "all" | ReadonlySet<string> | readonly string[] | null | undefined): ReadonlySet<string> | null {
+  if (!source || source === "all") return null;
+  if (source instanceof Set) {
+    return source.size > 0 ? source : null;
+  }
+  const arr = source as readonly string[];
+  if (arr.length === 0) return null;
+  return new Set(arr);
+}
+
+function toCollapsedSet(source: ReadonlySet<string> | readonly string[] | null | undefined): ReadonlySet<string> | null {
+  if (!source) return null;
+  if (source instanceof Set) {
+    return source.size > 0 ? source : null;
+  }
+  const arr = source as readonly string[];
+  return arr.length > 0 ? new Set(arr) : null;
+}
+
+function normalizeFilter(raw: string | SidebarTreeFilter | null | undefined): NormalizedFilter {
+  if (typeof raw === "string") {
+    const queryLower = raw.trim().toLowerCase();
+    return {
+      queryLower,
+      hasActiveFilter: queryLower.length > 0,
+      instanceIdSet: null,
+      backendSet: null,
+      predicate: null,
+      keepEmptyProjects: queryLower.length === 0,
+    };
+  }
+  if (!raw) {
+    return {
+      queryLower: "",
+      hasActiveFilter: false,
+      instanceIdSet: null,
+      backendSet: null,
+      predicate: null,
+      keepEmptyProjects: true,
+    };
+  }
+  const queryLower = typeof raw.query === "string" ? raw.query.trim().toLowerCase() : "";
+  const instanceIdSet = toStringSet(raw.instanceIds);
+  const backendSet = toStringSet(raw.backends);
+  const predicate = typeof raw.predicate === "function" ? raw.predicate : null;
+  const hasActiveFilter = queryLower.length > 0 || instanceIdSet !== null || backendSet !== null || predicate !== null;
+  const keepEmptyProjects = typeof raw.keepEmptyProjects === "boolean" ? raw.keepEmptyProjects : queryLower.length === 0 && predicate === null;
+
+  return {
+    queryLower,
+    hasActiveFilter,
+    instanceIdSet,
+    backendSet,
+    predicate,
+    keepEmptyProjects,
+  };
+}
+
+function matchesThreadFilter(thread: VirtualSidebarThread, group: VirtualSidebarProjectGroup | null, filter: NormalizedFilter): boolean {
+  if (!filter.hasActiveFilter) return true;
+
+  if (filter.instanceIdSet !== null) {
+    const instanceId = thread.instanceId ?? group?.instanceId;
+    if (!instanceId || !filter.instanceIdSet.has(instanceId)) return false;
+  }
+
+  if (filter.backendSet !== null) {
+    const backend = thread.backend ?? group?.backend;
+    if (!backend || !filter.backendSet.has(backend)) return false;
+  }
+
+  if (filter.queryLower.length > 0) {
+    const q = filter.queryLower;
+    const titleMatch = typeof thread.title === "string" && thread.title.toLowerCase().includes(q);
+    if (!titleMatch) {
+      const idMatch = thread.id.toLowerCase().includes(q);
+      const nativeMatch = typeof thread.nativeId === "string" && thread.nativeId.toLowerCase().includes(q);
+      const cwdMatch = typeof thread.cwd === "string" && thread.cwd.toLowerCase().includes(q);
+      if (!idMatch && !nativeMatch && !cwdMatch) {
+        return false;
+      }
+    }
+  }
+
+  if (filter.predicate && !filter.predicate(thread, group)) {
+    return false;
+  }
+
+  return true;
+}
+
+function matchesProjectScopeFilter(group: VirtualSidebarProjectGroup, filter: NormalizedFilter): boolean {
+  if (filter.instanceIdSet !== null) {
+    if (!group.instanceId || !filter.instanceIdSet.has(group.instanceId)) return false;
+  }
+  if (filter.backendSet !== null) {
+    if (!group.backend || !filter.backendSet.has(group.backend)) return false;
+  }
+  return true;
+}
+
+function resolveProjectLabel(group: VirtualSidebarProjectGroup): string {
+  const name = group.name?.trim();
+  if (name) return name;
+  const path = group.path?.trim() || group.cwd?.trim();
+  if (path) return path;
+  return group.id;
+}
+
+/**
+ * 将置顶分组、项目分组标题行与会话行扁平化为确定性虚拟条目列表。
+ *
+ * 顺序规则：
+ * 1. 置顶分区（存在至少 1 条匹配过滤条件的置顶会话时输出分区标题行；未折叠时按序输出置顶会话行）；
+ * 2. 项目分组（置顶项目排在普通项目之前，各自保持原输入顺序）：
+ *    - 输出项目标题行；
+ *    - 若项目未折叠，紧随输出该项目下匹配过滤条件的会话行（默认排除已显示在置顶区的会话以保证唯一行键）。
+ */
+export function flattenSidebarTree(groups: readonly VirtualSidebarProjectGroup[], options: FlattenSidebarTreeOptions = {}): FlattenedSidebarItem[] {
+  const filter = normalizeFilter(options.filter);
+  const collapsedSet = toCollapsedSet(options.collapsedProjectIds);
+  const pinnedSectionLabel = options.pinnedSectionLabel ?? "置顶";
+  const pinnedSectionCollapsed = options.pinnedSectionCollapsed === true;
+  const deduplicatePinned = options.deduplicatePinnedFromProjects !== false;
+
+  // 建立项目索引表以便为置顶会话回填所属项目名称
+  const groupCount = groups.length;
+  const groupById = groupCount > 0 ? new Map<string, VirtualSidebarProjectGroup>() : null;
+  const orderedPinnedGroups: VirtualSidebarProjectGroup[] = [];
+  const orderedRegularGroups: VirtualSidebarProjectGroup[] = [];
+
+  for (let i = 0; i < groupCount; i++) {
+    const group = groups[i];
+    if (!group) continue;
+    groupById?.set(group.id, group);
+    if (group.pinned) {
+      orderedPinnedGroups.push(group);
+    } else {
+      orderedRegularGroups.push(group);
+    }
+  }
+
+  // 1. 收集并去重全部置顶会话（显式 pinnedThreads 优先，其次分组内标记 pinned: true 的会话）
+  const seenPinnedIds = new Set<string>();
+  const matchedPinnedRows: FlattenedSidebarThreadRow[] = [];
+  const explicitPinned = options.pinnedThreads;
+
+  if (explicitPinned && explicitPinned.length > 0) {
+    for (let i = 0; i < explicitPinned.length; i++) {
+      const thread = explicitPinned[i];
+      if (!thread || seenPinnedIds.has(thread.id)) continue;
+      seenPinnedIds.add(thread.id);
+      const ownerGroup = thread.projectId ? (groupById?.get(thread.projectId) ?? null) : null;
+      if (!matchesThreadFilter(thread, ownerGroup, filter)) continue;
+      matchedPinnedRows.push({
+        kind: "thread",
+        key: `pinned:${thread.id}`,
+        threadId: thread.id,
+        thread,
+        projectId: ownerGroup?.id ?? thread.projectId ?? null,
+        projectName: ownerGroup ? resolveProjectLabel(ownerGroup) : null,
+        isPinnedSection: true,
+        depth: 0,
+        estimatedHeight: SIDEBAR_THREAD_ROW_HEIGHT_PX,
+      });
+    }
+  }
+
+  // 扫描分组内标记 pinned: true 的会话并补齐到置顶区
+  const scanGroupsForPinned = (list: readonly VirtualSidebarProjectGroup[]) => {
+    for (let i = 0; i < list.length; i++) {
+      const group = list[i];
+      if (!group) continue;
+      const threads = group.threads;
+      if (!threads || threads.length === 0) continue;
+      for (let j = 0; j < threads.length; j++) {
+        const thread = threads[j];
+        if (!thread || thread.pinned !== true || seenPinnedIds.has(thread.id)) continue;
+        seenPinnedIds.add(thread.id);
+        if (!matchesThreadFilter(thread, group, filter)) continue;
+        matchedPinnedRows.push({
+          kind: "thread",
+          key: `pinned:${thread.id}`,
+          threadId: thread.id,
+          thread,
+          projectId: group.id,
+          projectName: resolveProjectLabel(group),
+          isPinnedSection: true,
+          depth: 0,
+          estimatedHeight: SIDEBAR_THREAD_ROW_HEIGHT_PX,
+        });
+      }
+    }
+  };
+  scanGroupsForPinned(orderedPinnedGroups);
+  scanGroupsForPinned(orderedRegularGroups);
+
+  const result: FlattenedSidebarItem[] = [];
+
+  if (matchedPinnedRows.length > 0) {
+    result.push({
+      kind: "section",
+      key: "section:pinned",
+      sectionId: "pinned",
+      label: pinnedSectionLabel,
+      count: matchedPinnedRows.length,
+      collapsed: pinnedSectionCollapsed,
+      estimatedHeight: SIDEBAR_SECTION_ROW_HEIGHT_PX,
+    });
+    if (!pinnedSectionCollapsed) {
+      for (let i = 0; i < matchedPinnedRows.length; i++) {
+        const row = matchedPinnedRows[i];
+        if (row) result.push(row);
+      }
+    }
+  }
+
+  // 2. 扁平化项目分组（置顶项目优先，随后普通项目，各自保持输入顺序）
+  const appendProjectGroups = (list: readonly VirtualSidebarProjectGroup[]) => {
+    for (let i = 0; i < list.length; i++) {
+      const group = list[i];
+      if (!group) continue;
+      const threads = group.threads;
+      const isCollapsed = collapsedSet !== null && collapsedSet.has(group.id);
+      const label = resolveProjectLabel(group);
+
+      let visibleThreads: VirtualSidebarThread[] | null = null;
+      let visibleCount = 0;
+
+      if (threads && threads.length > 0) {
+        if (!isCollapsed) {
+          visibleThreads = [];
+        }
+        for (let j = 0; j < threads.length; j++) {
+          const thread = threads[j];
+          if (!thread) continue;
+          if (deduplicatePinned && seenPinnedIds.has(thread.id)) continue;
+          if (!matchesThreadFilter(thread, group, filter)) continue;
+          visibleCount += 1;
+          if (visibleThreads !== null) {
+            visibleThreads.push(thread);
+          }
+        }
+      }
+
+      if (visibleCount === 0) {
+        if (!filter.keepEmptyProjects || !matchesProjectScopeFilter(group, filter)) {
+          continue;
+        }
+      }
+
+      result.push({
+        kind: "project",
+        key: `project:${group.id}`,
+        projectId: group.id,
+        group,
+        label,
+        threadCount: visibleCount,
+        collapsed: isCollapsed,
+        pinned: group.pinned === true,
+        estimatedHeight: SIDEBAR_PROJECT_ROW_HEIGHT_PX,
+      });
+
+      if (visibleThreads !== null && visibleThreads.length > 0) {
+        for (let j = 0; j < visibleThreads.length; j++) {
+          const thread = visibleThreads[j];
+          if (!thread) continue;
+          result.push({
+            kind: "thread",
+            key: `thread:${group.id}:${thread.id}`,
+            threadId: thread.id,
+            thread,
+            projectId: group.id,
+            projectName: label,
+            isPinnedSection: false,
+            depth: 1,
+            estimatedHeight: SIDEBAR_THREAD_ROW_HEIGHT_PX,
+          });
+        }
+      }
+    }
+  };
+
+  appendProjectGroups(orderedPinnedGroups);
+  appendProjectGroups(orderedRegularGroups);
+
+  return result;
+}

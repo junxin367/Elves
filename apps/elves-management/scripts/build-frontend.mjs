@@ -4,10 +4,10 @@ import { dirname, join, relative, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
 const output = resolve(root, "../../assets/harness/management");
-const harnessUiDir = resolve(root, "../../assets/harness/ui");
-// ARCH-007：独立代理管理器直连共享样式真源 assets/harness/styles/shared-ui.css（不再从 style.css 切片），
-// 增量构建指纹必须追踪 shared-ui.css，避免仅修改共享组件样式时误复用旧构建缓存。
-const harnessSharedStyleFile = resolve(root, "../../assets/harness/styles/shared-ui.css");
+// Phase 5：独立代理管理器全面统一至 @elves/ui 单一组件与样式真源，
+// 增量构建指纹追踪 packages/elves-ui/src 与 package.json，避免修改共享原语或样式时误复用旧缓存。
+const elvesUiSrcDir = resolve(root, "../../packages/elves-ui/src");
+const elvesUiPackageFile = resolve(root, "../../packages/elves-ui/package.json");
 const cacheFile = join(root, "node_modules/.cache/elves/frontend-build.json");
 // 产物在项目目录外；除依赖和 Git 元数据外完整扫描，新增 src/build 等业务目录也必须使缓存失效。
 const excluded = new Set(["node_modules", ".git"]);
@@ -41,16 +41,18 @@ async function fingerprint(directory, ignore = new Set()) {
 }
 
 async function inputFingerprint() {
-  const installed = await readOptional(join(root, "node_modules/.package-lock.json"));
-  const harnessSharedStyle = await readOptional(harnessSharedStyleFile);
+  const installed =
+    (await readOptional(join(root, "../../node_modules/.package-lock.json"))) ||
+    (await readOptional(join(root, "node_modules/.package-lock.json")));
+  const elvesUiPackage = await readOptional(elvesUiPackageFile);
   const environment = Object.entries(process.env)
     .filter(([key]) => key === "NODE_ENV" || key.startsWith("VITE_") && key !== "VITE_USER_NODE_ENV")
     .sort(([left], [right]) => left.localeCompare(right));
   return createHash("sha256")
-    .update(JSON.stringify([3, process.version, process.platform, process.arch, environment]))
+    .update(JSON.stringify([4, process.version, process.platform, process.arch, environment]))
     .update(await fingerprint(root, excluded))
-    .update((await fingerprint(harnessUiDir)) || "missing-harness-ui")
-    .update(harnessSharedStyle || "missing-harness-shared-style")
+    .update((await fingerprint(elvesUiSrcDir)) || "missing-elves-ui-src")
+    .update(elvesUiPackage || "missing-elves-ui-package")
     .update(installed || "missing-installed-lock")
     .digest("hex");
 }

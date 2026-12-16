@@ -2,8 +2,364 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import "./harness-test-safety.mjs";
-import { createMemoryStorage, flushMicrotasks, localPage } from "./harness-ui-state/fixtures.mjs";
-import { createHistoryState } from "./harness-ui-state/history-fixture.mjs";
+import { ensureWorkspaceTsHooks } from "./workspace-ts-test-loader.mjs";
+ensureWorkspaceTsHooks();
+const noop = () => {};
+function createMemoryStorage(initial = {}) {
+  const records = new Map(Object.entries(initial));
+  return {
+    records,
+    get length() {
+      return records.size;
+    },
+    key(index) {
+      return [...records.keys()][index] ?? null;
+    },
+    getItem(key) {
+      return records.has(String(key)) ? records.get(String(key)) : null;
+    },
+    setItem(key, value) {
+      records.set(String(key), String(value));
+    },
+    removeItem(key) {
+      records.delete(String(key));
+    },
+    clear() {
+      records.clear();
+    },
+  };
+}
+async function flushMicrotasks(rounds = 20) {
+  for (let i = 0; i < rounds; i++) await Promise.resolve();
+}
+function localPage(windowOverrides = {}) {
+  const document = {
+    documentElement: { dataset: {}, style: {} },
+    head: { append: noop },
+    getElementById: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: noop,
+    removeEventListener: noop,
+  };
+  const win = {
+    location: new URL("http://127.0.0.1:45222/"),
+    matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
+    addEventListener: noop,
+    removeEventListener: noop,
+    ...windowOverrides,
+  };
+  return { document, window: win };
+}
+
+function transcriptEventMerger(...types) {
+  return (targetMap, entry) => {
+    if (!targetMap || typeof entry?.turnId !== "string" || typeof entry?.item?.id !== "string") return false;
+    if (!types.includes(entry.item.type)) return false;
+    targetMap.set(`${entry.turnId}:${entry.item.id}`, {
+      turnId: entry.turnId,
+      item: entry.item,
+      beforeItemId: entry.beforeItemId ?? null,
+    });
+    return true;
+  };
+}
+
+// 每次创建独立的历史版本、渲染缓存和生命周期。选择与绑定共用同一份可写状态，不能展开成值快照。
+function createHistoryState(sessionModel, { threadId, thread, turns, ephemeral, relatedView = null }) {
+  return {
+    threadId,
+    get selectedId() {
+      return this.threadId;
+    },
+    set selectedId(value) {
+      this.threadId = value;
+    },
+    bindingEpoch: 1,
+    get selectionVersion() {
+      return this.bindingEpoch;
+    },
+    set selectionVersion(value) {
+      this.bindingEpoch = value;
+    },
+    bindingToken: "main-token",
+    get selectionToken() {
+      return this.bindingToken;
+    },
+    set selectionToken(value) {
+      this.bindingToken = value;
+    },
+    creating: false,
+    relatedView,
+    thread,
+    turns,
+    renderedItems: new Map(),
+    renderedTurns: new Map(),
+    renderedActivities: new Map(),
+    turnPlanNodes: new Map(),
+    transcriptEvents: new Map(),
+    turnVersions: new Map(),
+    itemVersions: new Map(),
+    turnFieldVersions: new Map(),
+    partialItems: new Set(),
+    sessionPlan: null,
+    claudeOrder: null,
+    get claudeHistoryOrder() {
+      return this.claudeOrder;
+    },
+    set claudeHistoryOrder(value) {
+      this.claudeOrder = value;
+    },
+    claudeOrderVersion: 0,
+    lifecycle: sessionModel.createSessionLifecycleState({ ephemeral }),
+    get historyInitialized() {
+      return this.lifecycle.historyFetch.initialized;
+    },
+    get historyError() {
+      return this.lifecycle.historyFetch.error;
+    },
+    get transcriptChecking() {
+      return this.lifecycle.freshness === "stale";
+    },
+    get threadMissing() {
+      return sessionModel.isSessionMissing(this.lifecycle);
+    },
+    get threadMissingChecking() {
+      return sessionModel.isSessionMissingChecking(this.lifecycle);
+    },
+    get threadMissingReason() {
+      return this.lifecycle.missingReason;
+    },
+    historyLoading: false,
+    historyLoadingOlder: false,
+    historyLoadingTurnId: null,
+    historyLoadingVersion: -1,
+    historyAutoFailed: false,
+    latestHistoryReadFailed: false,
+    knownTurnCount: null,
+    sideHistoryVersion: null,
+    followMessages: true,
+    historyScrollTop: 0,
+    messageVersion: 0,
+    threadReadVersion: 0,
+    threadReadFailed: false,
+    statusVersion: 0,
+    tokenUsageVersion: 0,
+    goalVersion: 0,
+    queueVersion: 0,
+    questionVersion: 0,
+    fastModeVersion: 0,
+    readMarkVersion: 0,
+    eventVersion: 0,
+    passiveReadPending: false,
+    notifiedStatus: null,
+    notifiedPassiveTurnId: undefined,
+    notifiedPassiveStartedAtMs: null,
+    notifiedTokenUsage: undefined,
+    notifiedGoal: undefined,
+    notifiedQueue: null,
+    notifiedQueueEdits: null,
+    notifiedQueueRevision: null,
+    notifiedQueueVersion: 0,
+    notifiedQueueSnapshot: null,
+    queueSnapshotVersion: null,
+    retiredQueueEpochs: new Set(),
+    notifiedQuestions: null,
+    notifiedFastMode: undefined,
+    pendingRenderDirty: false,
+    pendingScrollKeep: true,
+  };
+}
+
+function transcriptActions(state) {
+  return {
+    setFollowMessages(value) {
+      state.followMessages = value !== false;
+    },
+    setHistoryScrollTop(value) {
+      state.historyScrollTop = Number.isFinite(value) ? value : 0;
+    },
+    setSessionPlan(value) {
+      state.sessionPlan = value ?? null;
+    },
+    setClaudeOrder(ids) {
+      state.claudeOrder = Array.isArray(ids) ? [...ids] : null;
+    },
+    bumpMessageVersion(version = null) {
+      state.messageVersion = Number.isFinite(version) ? version : state.messageVersion + 1;
+      return state.messageVersion;
+    },
+    setThread(next) {
+      state.thread = next ?? null;
+      return state.thread;
+    },
+  };
+}
+
+// 编辑交接与历史刷新共用读写接口，但由各自的面板处理回退、切换和历史生命周期。
+function historyActions(state, getController) {
+  return {
+    ...transcriptActions(state),
+    setThreadReadState({ version, failed, bumpVersion = false } = {}) {
+      if (bumpVersion) state.threadReadVersion += 1;
+      else if (Number.isFinite(version)) state.threadReadVersion = version;
+      if (typeof failed === "boolean") state.threadReadFailed = failed;
+    },
+    setTurns(next) {
+      state.turns = next;
+      return state.turns;
+    },
+    applyQueueSnapshot: (messages, edits, snapshot = null, opts = undefined) => getController().applyQueueSnapshot(messages, edits, snapshot, opts),
+    reloadQueue: () => getController().reloadQueue(),
+    abortReads: reason => getController().abortReads(reason),
+    hasInFlightRead: () => getController().hasInFlightRead(),
+    getInFlightReadState: () => getController().getInFlightReadState(),
+    reloadThread: opts => getController().reloadThread(opts),
+    loadHistory: (older = false, itemsTurnId = null, opts = undefined) => getController().loadHistory(older, itemsTurnId, opts),
+    scheduleReload: delay => getController().scheduleReload(delay),
+    syncLiveStore: opts => getController().syncLiveStore(opts),
+  };
+}
+
+function forwardPaneEvent(controller, packet) {
+  controller.handleEvent(packet.event, packet.params, {
+    nativeError: packet.nativeError ?? null,
+    ingestResult: packet.ingestResult ?? null,
+    editHandoff: packet.editHandoff ?? null,
+  });
+}
+
+function mainReaderOptions(pane, getOwnerScope) {
+  return {
+    paneId: pane.id,
+    paneMode: "main",
+    fixedThreadId: null,
+    getThreadId: () => pane.threadId,
+    getBindingEpoch: () => pane.bindingEpoch,
+    ownerScope: getOwnerScope(),
+    getOwnerScope,
+    allowPoll: false,
+    recordDiagnostics: false,
+    streamKeyPrefix: pane.streamKeyPrefix,
+    state: pane.state,
+    windowController: pane.windowController,
+    getMessagesEl: () => null,
+    isDisposed: () => pane.disposed,
+    isVisible: () => true,
+    isScopeValid: () => true,
+    isActiveThread: () => false,
+    onRenderMessages: noop,
+    onScheduleMessages: noop,
+    onStreamItemUpdate: noop,
+    onSyncHistoryButtons: noop,
+    onSyncTabState: noop,
+    onSyncPresence: noop,
+    onSyncSubagentMetaBar: noop,
+    onThreadLoaded: noop,
+    onUpdateComposer: noop,
+    onUpdateContextUsage: noop,
+    onRenderGoalStatus: noop,
+    onRenderQueueArea: noop,
+    onRequestsChanged: noop,
+    onAsyncQuestionsChanged: noop,
+  };
+}
+
+// 只接入原场景声明的回调，不能因真实模块新增导出而改变模拟边界。
+function historyCallbacks(pane, callbacks) {
+  return {
+    onBeforeApplyHistoryPage: callbacks.onBeforeApplyHistoryPage || null,
+    getProtectedTurnIds: callbacks.getProtectedTurnIds || null,
+    onEphemeral: callbacks.onEphemeral || null,
+    onLatestPageSnapshot: callbacks.onLatestPageSnapshot || null,
+    onAfterHistoryPage: callbacks.onAfterHistoryPage || null,
+    onMissingThread: callbacks.onMissingThread || null,
+    isRecoverySilent: callbacks.isRecoverySilent || null,
+    onHistoryReadFailed: callbacks.onHistoryReadFailed || null,
+    onReconcileThread: callbacks.onReconcileThread || null,
+    onThreadReadCommitted: callbacks.onThreadReadCommitted || null,
+    onThreadReadError: callbacks.onThreadReadError || null,
+    onAfterThreadAndHistory: callbacks.onAfterThreadAndHistory || null,
+    onQueueChanged: callbacks.onQueueChanged || null,
+    onEventApplied: callbacks.onEventApplied ? (event, params, detail) => callbacks.onEventApplied(event, params, detail, pane) : null,
+  };
+}
+
+function mountHistoryPane({
+  id,
+  primaryMain,
+  state,
+  windowController,
+  history,
+  sessionReader,
+  registry,
+  registerCleanup,
+  isActiveThread = () => false,
+  scheduleMessages = noop,
+  onMarkVisibleRead = noop,
+}) {
+  let controller = null;
+  const callbacks = history.createMainSessionPanelCallbacks();
+  const pane = {
+    id,
+    mode: "main",
+    ...(primaryMain === undefined ? {} : { primaryMain }),
+    disposed: false,
+    streamKeyPrefix: "pane:main:",
+    state,
+    windowController,
+    composer: { state: { selectedModel: "", selectedEffort: "" } },
+    get threadId() {
+      return state.threadId || "";
+    },
+    get bindingEpoch() {
+      return state.bindingEpoch;
+    },
+    get bindingToken() {
+      return state.bindingToken;
+    },
+    isVisible: () => true,
+    ...historyActions(state, () => controller),
+    patchThread(patch, { threadId, syncLive = true, broadcast = true } = {}) {
+      const targetId = threadId || state.threadId || "";
+      if (!patch || typeof patch !== "object" || !state.thread || state.thread.id !== targetId) return false;
+      state.thread = { ...state.thread, ...patch };
+      if (syncLive) controller?.mirrorThreadMetaToLiveStore?.({ broadcast });
+      return true;
+    },
+    setHistoryState(patch = {}) {
+      if (patch.cursor !== undefined) windowController.setOlderCursor(patch.cursor ?? null);
+      if (typeof patch.loading === "boolean") state.historyLoading = patch.loading;
+      if (typeof patch.loadingOlder === "boolean") state.historyLoadingOlder = patch.loadingOlder;
+      if (patch.loadingTurnId !== undefined) state.historyLoadingTurnId = patch.loadingTurnId ?? null;
+      if (Number.isFinite(patch.loadingVersion)) state.historyLoadingVersion = patch.loadingVersion;
+    },
+    renderMessages: noop,
+    scheduleMessages,
+    updateComposer: noop,
+    handleBusEvent(packet) {
+      if (packet && typeof packet === "object" && packet.kind === "event") forwardPaneEvent(controller, packet);
+    },
+    dispose() {
+      controller?.dispose?.();
+    },
+  };
+
+  controller = sessionReader.createSessionDataController({
+    ...mainReaderOptions(pane, () => "scope"),
+    ...historyCallbacks(pane, callbacks),
+    isActiveThread,
+    onScheduleMessages: scheduleMessages,
+    onStreamItemUpdate: scheduleMessages,
+    onMarkVisibleRead,
+  });
+  registry.registerMainConversationPane(pane);
+  registerCleanup(() => {
+    pane.dispose();
+    registry.unregisterMainConversationPane(pane);
+  });
+  return pane;
+}
 
 const defaultBrowser = localPage({
   innerWidth: 1280,
@@ -28,7 +384,7 @@ if (typeof globalThis.document === "undefined") {
   };
 }
 
-import {
+const {
   acquireSessionLease,
   applySideIdleReleasedToThread,
   canSessionAcceptEvents,
@@ -51,7 +407,7 @@ import {
   resolveSessionBodyPlaceholder,
   resolveSessionComposerMode,
   subscribeSessionStore,
-} from "../assets/harness/features/conversation/session-model.js";
+} = await import("../apps/elves-workspace/src/protocol/conversation/session-model.ts");
 
 test("正交生命周期：缺失态重查期间 availability 保持 missing，500/410/200 分支零分裂", () => {
   let lc = createSessionLifecycleState({ ephemeral: true });
@@ -213,7 +569,7 @@ const {
   parseGoalPrefix,
   resolveSessionSkillContext,
   supportsSessionGoalComposer,
-} = await import("../assets/harness/features/composer/composer-rules.js");
+} = await import("../apps/elves-workspace/src/protocol/composer/composer-rules.ts");
 
 test("参数化读契约（main / side / subagent）：三种模式共享正交状态机，subagent 恒为只读", () => {
   for (const mode of ["main", "side", "subagent"]) {
@@ -302,9 +658,9 @@ test("主侧共享输入区业务规则契约（composer-rules.js）：Fast、�
   assert.equal(addItems.find(i => i.value === "compact").icon, "compactContext");
 });
 
-const { applyHistoryPageToState, pruneCachedHistory } = await import("../assets/harness/features/conversation/history.js");
-const { claudeHistoryCursor, orderClaudeHistoryTurns } = await import("../assets/harness/features/conversation/history-state.js");
-const { createWindowedTranscriptController } = await import("../assets/harness/features/conversation/windowed-transcript.js");
+const { applyHistoryPageToState, pruneCachedHistory } = await import("../apps/elves-workspace/src/protocol/conversation/history.ts");
+const { claudeHistoryCursor, orderClaudeHistoryTurns } = await import("../apps/elves-workspace/src/protocol/conversation/history-state.ts");
+const { createWindowedTranscriptController } = await import("../apps/elves-workspace/src/protocol/conversation/windowed-transcript.ts");
 
 function makePanelHistoryState(threadId, initialTurns = []) {
   return {
@@ -501,12 +857,12 @@ test("[A1] 参数化 pruneCachedHistory 与 orderClaudeHistoryTurns：支持 pro
   assert.equal(winCtrl.hasOlder, true);
 });
 
-const { createSessionDataController } = await import("../assets/harness/features/conversation/session-reader.js");
-const stateMod = await import("../assets/harness/core/state.js");
-const connStateMod = await import("../assets/harness/features/session/connection-state.js");
-const deletionStateMod = await import("../assets/harness/features/sidebar/deletion-state.js");
-const liveStoreMod = await import("../assets/harness/features/conversation/live-store.js");
-const { privateInputScope } = await import("../assets/harness/features/session/capabilities.js");
+const { createSessionDataController } = await import("../apps/elves-workspace/src/protocol/conversation/session-reader.ts");
+const stateMod = await import("../apps/elves-workspace/src/protocol/core/state.ts");
+const connStateMod = await import("../apps/elves-workspace/src/protocol/session/connection-state.ts");
+const deletionStateMod = await import("../apps/elves-workspace/src/protocol/sidebar/deletion-state.ts");
+const liveStoreMod = await import("../apps/elves-workspace/src/protocol/conversation/live-store.ts");
+const { privateInputScope } = await import("../apps/elves-workspace/src/protocol/session/capabilities.ts");
 
 function makeDeferred() {
   let resolve, reject;
@@ -858,7 +1214,7 @@ test("[M1] 单源 reloadSessionThread：失效场景迟到回包/错误静默丢
 });
 
 test("[M1] 单源 abortReads：取消显示读取（详情与历史）且不干扰并行写请求，旧请求收尾不清理新会话读取", async () => {
-  const apiMod = await import("../assets/harness/features/api.js");
+  const apiMod = await import("../apps/elves-workspace/src/protocol/api.ts");
   const threadReads = [];
   const historyReads = [];
   const writeRequests = [];
@@ -1355,15 +1711,15 @@ test("[M1] 单源侧边过期与缺失错误归属矩阵：中文404/503 119 进
 });
 
 test("[M1 审查回归] 4A/4B/4C P0-P1 防线：只读空容器防污染、liveStore 触达保留与水位同步、未 hydrate 防白屏、单源版本同步与侧边轮询隔离", async () => {
-  const paneReg = await import("../assets/harness/core/pane-registry.js");
-  const apiMod = await import("../assets/harness/features/api.js");
-  const goalState = await import("../assets/harness/features/goal/state.js");
-  const approvalState = await import("../assets/harness/features/approval-state.js");
-  const queueState = await import("../assets/harness/features/queue/state.js");
-  const optionsState = await import("../assets/harness/features/composer/options-state.js");
-  const modelCatalog = await import("../assets/harness/features/composer/model-catalog.js");
-  const liveIngest = await import("../assets/harness/features/conversation/live-ingest.js");
-  const sessionModel = await import("../assets/harness/features/conversation/session-model.js");
+  const paneReg = await import("../apps/elves-workspace/src/protocol/core/pane-registry.ts");
+  const apiMod = await import("../apps/elves-workspace/src/protocol/api.ts");
+  const goalState = await import("../apps/elves-workspace/src/protocol/goal/state.ts");
+  const approvalState = await import("../apps/elves-workspace/src/protocol/approval-state.ts");
+  const queueState = await import("../apps/elves-workspace/src/protocol/queue/state.ts");
+  const optionsState = await import("../apps/elves-workspace/src/protocol/composer/options-state.ts");
+  const modelCatalog = await import("../apps/elves-workspace/src/protocol/composer/model-catalog.ts");
+  const liveIngest = await import("../apps/elves-workspace/src/protocol/conversation/live-ingest.ts");
+  const sessionModel = await import("../apps/elves-workspace/src/protocol/conversation/session-model.ts");
   const { registerMainConversationPane, unregisterMainConversationPane, readMainSessionState } = paneReg;
 
   // 1) [4A-P1-1] 无主面板时 EMPTY_READONLY_MAP / EMPTY_READONLY_SET 拒绝任何写入污染
@@ -1659,11 +2015,11 @@ test("[M1 审查回归] 4A/4B/4C P0-P1 防线：只读空容器防污染、liveS
 });
 
 test("[M4 审查回归] liveStore 单调保护、claude/history/updated 队列过滤、reconcileThreadReadSnapshot 保护、定时补读与无父关系隔离", async t => {
-  const sessionModel = await import("../assets/harness/features/conversation/session-model.js");
-  const liveStoreMod = await import("../assets/harness/features/conversation/live-store.js");
-  const liveIngest = await import("../assets/harness/features/conversation/live-ingest.js");
-  const capMod = await import("../assets/harness/features/session/capabilities.js");
-  const stateMod = await import("../assets/harness/core/state.js");
+  const sessionModel = await import("../apps/elves-workspace/src/protocol/conversation/session-model.ts");
+  const liveStoreMod = await import("../apps/elves-workspace/src/protocol/conversation/live-store.ts");
+  const liveIngest = await import("../apps/elves-workspace/src/protocol/conversation/live-ingest.ts");
+  const capMod = await import("../apps/elves-workspace/src/protocol/session/capabilities.ts");
+  const stateMod = await import("../apps/elves-workspace/src/protocol/core/state.ts");
 
   const scope = JSON.stringify(["dev-m4-rev", 1]);
   liveStoreMod.clearLiveThreadStores(scope);
@@ -1889,11 +2245,11 @@ test("[M4 审查回归] liveStore 单调保护、claude/history/updated 队列�
 });
 
 test("[AGY-003] 非首次重载（initialSelection=false）历史与详情双序返回时，onThreadReadCommitted 均能同步可编辑元数据并补调 scheduleMessages", async () => {
-  const { createMainSessionPanelCallbacks } = await import("../assets/harness/features/conversation/history.js");
-  const { registerMainConversationPane, unregisterMainConversationPane } = await import("../assets/harness/core/pane-registry.js");
-  const { registerActions } = await import("../assets/harness/core/actions.js");
-  const { messageActionState } = await import("../assets/harness/features/messages/message-actions.js");
-  const { threadSentMessageEditAllowed } = await import("../assets/harness/features/session/action-capabilities.js");
+  const { createMainSessionPanelCallbacks } = await import("../apps/elves-workspace/src/protocol/conversation/history.ts");
+  const { registerMainConversationPane, unregisterMainConversationPane } = await import("../apps/elves-workspace/src/protocol/core/pane-registry.ts");
+  const { registerActions } = await import("../apps/elves-workspace/src/protocol/core/actions.ts");
+  const { messageActionState } = await import("../apps/elves-workspace/src/protocol/messages/message-actions.ts");
+  const { threadSentMessageEditAllowed } = await import("../apps/elves-workspace/src/protocol/session/action-capabilities.ts");
 
   let onScheduleMessagesHook = null;
   registerActions({
@@ -2140,10 +2496,10 @@ test("[AGY-003] 非首次重载（initialSelection=false）历史与详情双序
 });
 
 test("[AGY-003 审查回归] busy/stopping、pending 与 editingQueuedMessage 解除阻塞时自动调度主面板重绘，切会话未初始化/空正文时不误触发", async () => {
-  const { registerMainConversationPane, unregisterMainConversationPane } = await import("../assets/harness/core/pane-registry.js");
-  const { beginReceiptActivity, clearReceiptActivity } = await import("../assets/harness/features/conversation/receipt-context.js");
-  const { clearReceiptRegistry, installReceipt, removeReceipt } = await import("../assets/harness/features/conversation/receipt-registry.js");
-  const { setEditingQueuedMessage } = await import("../assets/harness/features/queue/state.js");
+  const { registerMainConversationPane, unregisterMainConversationPane } = await import("../apps/elves-workspace/src/protocol/core/pane-registry.ts");
+  const { beginReceiptActivity, clearReceiptActivity } = await import("../apps/elves-workspace/src/protocol/conversation/receipt-context.ts");
+  const { clearReceiptRegistry, installReceipt, removeReceipt } = await import("../apps/elves-workspace/src/protocol/conversation/receipt-registry.ts");
+  const { setEditingQueuedMessage } = await import("../apps/elves-workspace/src/protocol/queue/state.ts");
 
   const prevSession = stateMod.session;
   const threadId = "antigravity-unlock-repaint-1";
@@ -2226,7 +2582,7 @@ test("[AGY-003 审查回归] busy/stopping、pending 与 editingQueuedMessage �
 });
 
 test("[AGY 分支到新聊天] thread/settings/updated 携带 nativeCapabilities.fork 时，session-model 与 live-ingest 同步更新 capabilities.forkThread", async () => {
-  const { ingestBackgroundThreadEvent } = await import("../assets/harness/features/conversation/live-ingest.js");
+  const { ingestBackgroundThreadEvent } = await import("../apps/elves-workspace/src/protocol/conversation/live-ingest.ts");
   const baseThread = {
     id: "antigravity-fork-meta-1",
     nativeId: "native-fork-1",
@@ -2288,18 +2644,18 @@ test("[AGY 分支到新聊天] thread/settings/updated 携带 nativeCapabilities
 });
 
 test("[AGY 分支 R1/R2 审查回归] syncAntigravityForkCapability 经 patchThread 同步 liveStore 防 SSE 覆写，且 skills/models 缓存短路后均补同步", async () => {
-  const { registerMainConversationPane, unregisterMainConversationPane } = await import("../assets/harness/core/pane-registry.js");
-  const { syncAntigravityForkCapability, threadForkAllowed } = await import("../assets/harness/features/session/capabilities.js");
-  const { ingestBackgroundThreadEvent } = await import("../assets/harness/features/conversation/live-ingest.js");
-  const { ensureAntigravityCommandCatalog } = await import("../assets/harness/features/composer/skills.js");
-  const { loadModels } = await import("../assets/harness/features/composer/models.js");
+  const { registerMainConversationPane, unregisterMainConversationPane } = await import("../apps/elves-workspace/src/protocol/core/pane-registry.ts");
+  const { syncAntigravityForkCapability, threadForkAllowed } = await import("../apps/elves-workspace/src/protocol/session/capabilities.ts");
+  const { ingestBackgroundThreadEvent } = await import("../apps/elves-workspace/src/protocol/conversation/live-ingest.ts");
+  const { ensureAntigravityCommandCatalog } = await import("../apps/elves-workspace/src/protocol/composer/skills.ts");
+  const { loadModels } = await import("../apps/elves-workspace/src/protocol/composer/models.ts");
   const { appearance } = await import("../assets/harness/features/appearance/theme.js");
-  const { sessionInstances, setSessionInstances } = await import("../assets/harness/features/session/instances.js");
-  const optionsState = await import("../assets/harness/features/composer/options-state.js");
+  const { sessionInstances, setSessionInstances } = await import("../apps/elves-workspace/src/protocol/session/instances.ts");
+  const optionsState = await import("../apps/elves-workspace/src/protocol/composer/options-state.ts");
   const { skillCatalogs, skillScopeKey, setSkillScope, setAppliedSkillCatalog, stopCatalogRefresh } = await import(
-    "../assets/harness/features/composer/skill-catalog.js"
+    "../apps/elves-workspace/src/protocol/composer/skill-catalog.ts"
   );
-  const { registerActions } = await import("../assets/harness/core/actions.js");
+  const { registerActions } = await import("../apps/elves-workspace/src/protocol/core/actions.ts");
 
   const prevSession = stateMod.session;
   const prevConnected = stateMod.getConnected();
@@ -2484,14 +2840,14 @@ test("[AGY 分支 R1/R2 审查回归] syncAntigravityForkCapability 经 patchThr
 
 test("[AGY 侧边 R1 审查回归] 404 缺失识别、闲置退订收敛、持久侧边动态同步 /goal 与临时侧边 goal 隔离", async () => {
   const { registerMainConversationPane, unregisterMainConversationPane, registerConversationPane, unregisterConversationPane } = await import(
-    "../assets/harness/core/pane-registry.js"
+    "../apps/elves-workspace/src/protocol/core/pane-registry.ts"
   );
-  const stateMod = await import("../assets/harness/core/state.js");
-  const liveStoreMod = await import("../assets/harness/features/conversation/live-store.js");
-  const { ingestBackgroundThreadEvent } = await import("../assets/harness/features/conversation/live-ingest.js");
-  const { syncAntigravityGoalCapability } = await import("../assets/harness/features/session/capabilities.js");
-  const { antigravityCommandSupported } = await import("../assets/harness/features/session/action-capabilities.js");
-  const { skillCatalogs, skillScopeKey, skillCwdKey } = await import("../assets/harness/features/composer/skill-catalog.js");
+  const stateMod = await import("../apps/elves-workspace/src/protocol/core/state.ts");
+  const liveStoreMod = await import("../apps/elves-workspace/src/protocol/conversation/live-store.ts");
+  const { ingestBackgroundThreadEvent } = await import("../apps/elves-workspace/src/protocol/conversation/live-ingest.ts");
+  const { syncAntigravityGoalCapability } = await import("../apps/elves-workspace/src/protocol/session/capabilities.ts");
+  const { antigravityCommandSupported } = await import("../apps/elves-workspace/src/protocol/session/action-capabilities.ts");
+  const { skillCatalogs, skillScopeKey, skillCwdKey } = await import("../apps/elves-workspace/src/protocol/composer/skill-catalog.ts");
 
   const prevSession = stateMod.session;
   const prevConnected = stateMod.getConnected();
@@ -2693,10 +3049,10 @@ test("[AGY 侧边 R1 审查回归] 404 缺失识别、闲置退订收敛、持�
 });
 
 test("队列原地切入 sending/outcome-unknown、退回 paused 或隐藏 direct-unknown 推高版本时，同步收敛 messageEditReady 与重读", async () => {
-  const stateMod = await import("../assets/harness/core/state.js");
-  const liveStoreMod = await import("../assets/harness/features/conversation/live-store.js");
-  const { ingestBackgroundThreadEvent } = await import("../assets/harness/features/conversation/live-ingest.js");
-  const { createSessionDataController } = await import("../assets/harness/features/conversation/session-reader.js");
+  const stateMod = await import("../apps/elves-workspace/src/protocol/core/state.ts");
+  const liveStoreMod = await import("../apps/elves-workspace/src/protocol/conversation/live-store.ts");
+  const { ingestBackgroundThreadEvent } = await import("../apps/elves-workspace/src/protocol/conversation/live-ingest.ts");
+  const { createSessionDataController } = await import("../apps/elves-workspace/src/protocol/conversation/session-reader.ts");
 
   const prevSession = stateMod.session;
   const prevConnected = stateMod.getConnected();

@@ -1,13 +1,36 @@
 id: js-lock-file-mentions
 valid:
-  - 'import { validFileMentionSelection } from "./file-mentions.js";'
-  - 'const ok = validFileMentionSelection(draft.fileMentions);'
-  - 'function validFileMentionSelectionLike(value) { return Array.isArray(value); }'
-  - 'export { validFileMentionSelectionLike } from "./other.js";'
+  - 'import { validFileMentionSelection } from "./canonical";'
+  - 'const result = validFileMentionSelection(input);'
+  - 'const validFileMentionSelection = 1;'
+  - 'const api = { validFileMentionSelection() { return true; } };'
+  - 'function validFileMentionSelectionHelper(v) { return v; }'
 invalid:
-  - 'function validFileMentionSelection(value) { return Array.isArray(value); }'
-  - 'export function validFileMentionSelection(value) { return Array.isArray(value); }'
-  - 'const validFileMentionSelection = value => value == null;'
-  - 'export { validFileMentionSelection } from "./file-mentions.js";'
-  - 'export { validFileMentionSelection };'
-  - 'export { helper as validFileMentionSelection };'
+  - 'function validFileMentionSelection(v) { return v; }'
+  - 'export { validFileMentionSelection } from "./other.js";'
+  - 'export { alias as validFileMentionSelection };'
+---
+id: ts-lock-file-mentions
+valid:
+  - 'import { validFileMentionSelection } from "./canonical";'
+  - 'const result = validFileMentionSelection(input);'
+  - 'declare function validFileMentionSelection(v: unknown): unknown;'
+  - 'export type { validFileMentionSelection } from "./types";'
+  - 'export { type validFileMentionSelection } from "./types";'
+  - 'function validFileMentionSelectionHelper(v: unknown): unknown { return v; }'
+invalid:
+  - 'export function validFileMentionSelection(v: unknown): unknown { return v; }'
+  - 'const validFileMentionSelection = ((v: unknown) => v) as (x: unknown) => unknown;'
+  - 'export { validFileMentionSelection } from "./other";'
+  - 'export { alias as validFileMentionSelection };'
+---
+id: tsx-lock-file-mentions
+valid:
+  - 'import { validFileMentionSelection } from "./canonical";'
+  - 'export function Demo() { return <div>{String(validFileMentionSelection(1))}</div>; }'
+  - 'export type { validFileMentionSelection } from "./types";'
+invalid:
+  - 'export function validFileMentionSelection(v: unknown) { return v; }'
+  - 'export const validFileMentionSelection = (v: unknown) => v;'
+  - 'export { validFileMentionSelection } from "./other";'
+  - 'export { alias as validFileMentionSelection };'

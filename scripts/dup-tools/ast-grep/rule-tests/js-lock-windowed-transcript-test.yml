@@ -1,13 +1,36 @@
 id: js-lock-windowed-transcript
 valid:
-  - 'import { textFromParts } from "./features/conversation/windowed-transcript.js";'
-  - 'const text = textFromParts(parts);'
-  - 'const helper = { textFromParts() { return ""; } };'
-  - 'function textFromPartsPreview(parts) { return String(parts); }'
-  - 'export { textFromPartsPreview } from "./other.js";'
+  - 'import { textFromParts } from "./canonical";'
+  - 'const result = textFromParts(input);'
+  - 'const textFromParts = 1;'
+  - 'const api = { textFromParts() { return true; } };'
+  - 'function textFromPartsHelper(v) { return v; }'
 invalid:
-  - 'function textFromParts(parts) { return parts.join(""); }'
-  - 'const textFromParts = parts => parts.join("");'
-  - 'export { textFromParts } from "./features/conversation/windowed-transcript.js";'
-  - 'export { joinParts as textFromParts };'
-  - 'export { joinParts as textFromParts } from "./features/conversation/windowed-transcript.js";'
+  - 'function textFromParts(v) { return v; }'
+  - 'export { textFromParts } from "./other.js";'
+  - 'export { alias as textFromParts };'
+---
+id: ts-lock-windowed-transcript
+valid:
+  - 'import { textFromParts } from "./canonical";'
+  - 'const result = textFromParts(input);'
+  - 'declare function textFromParts(v: unknown): unknown;'
+  - 'export type { textFromParts } from "./types";'
+  - 'export { type textFromParts } from "./types";'
+  - 'function textFromPartsHelper(v: unknown): unknown { return v; }'
+invalid:
+  - 'export function textFromParts(v: unknown): unknown { return v; }'
+  - 'const textFromParts = ((v: unknown) => v) as (x: unknown) => unknown;'
+  - 'export { textFromParts } from "./other";'
+  - 'export { alias as textFromParts };'
+---
+id: tsx-lock-windowed-transcript
+valid:
+  - 'import { textFromParts } from "./canonical";'
+  - 'export function Demo() { return <div>{String(textFromParts(1))}</div>; }'
+  - 'export type { textFromParts } from "./types";'
+invalid:
+  - 'export function textFromParts(v: unknown) { return v; }'
+  - 'export const textFromParts = (v: unknown) => v;'
+  - 'export { textFromParts } from "./other";'
+  - 'export { alias as textFromParts };'

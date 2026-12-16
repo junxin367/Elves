@@ -4,8 +4,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { inspect } from "node:util";
 
 import {
@@ -17,7 +19,7 @@ import {
   validateStyleEntryLayerPrelude,
 } from "./check-harness-assets.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "./harness-esm-loader.mjs";
-import { missingTypeScriptPackage } from "./harness-ui-state/fixtures.mjs";
+import { missingTypeScriptPackage } from "./workspace-ts-test-loader.mjs";
 import {
   buildSafeErrorMirror,
   exceedsAssertDiffBudget,
@@ -51,6 +53,32 @@ import { extractLocalImports } from "./sync-harness-preloads.mjs";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
 const ASSET_ROOT = resolve(REPO_ROOT, "assets/harness");
+const PROTOCOL_ROOT = resolve(REPO_ROOT, "apps/elves-workspace/src/protocol");
+
+const TS_EXT_HOOK_SYMBOL = Symbol.for("elves.test.tsFileExtResolveHook");
+if (!globalThis[TS_EXT_HOOK_SYMBOL]) {
+  globalThis[TS_EXT_HOOK_SYMBOL] = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      try {
+        return nextResolve(specifier, context);
+      } catch (error) {
+        if (specifier.startsWith("file:") && !/\.(?:m?js|cjs|ts|tsx|json)(?:[?#]|$)/.test(specifier)) {
+          const parsed = new URL(specifier);
+          const fsPath = fileURLToPath(parsed);
+          for (const candidate of [`${fsPath}.ts`, `${fsPath}/index.ts`]) {
+            if (existsSync(candidate)) {
+              const nextUrl = pathToFileURL(candidate);
+              nextUrl.search = parsed.search;
+              nextUrl.hash = parsed.hash;
+              return nextResolve(nextUrl.href, context);
+            }
+          }
+        }
+        throw error;
+      }
+    },
+  });
+}
 
 function createMemoryStorage() {
   const store = new Map();
@@ -70,25 +98,69 @@ function createMemoryStorage() {
   };
 }
 
-function createMiniElement(tag, className = "", text = "") {
-  return {
-    tag,
-    className,
-    text,
-    open: false,
-    isConnected: true,
-    children: [],
-    append(...items) {
-      this.children.push(...items);
-    },
-  };
-}
-
 // ---------------------------------------------------------------------------
 // 1. harness-esm-loader.mjs 测试
 // ---------------------------------------------------------------------------
 
-test("harness-esm-loader：真实导入 features/sidebar/deletion-state.js 与 features/api.js，支持多形态 Mock 键名与零序列化透传", async () => {
+test("harness-esm-loader：真实导入核心存活模块与迁移后 protocol/sidebar/deletion-state.ts + protocol/api.ts，支持多形态 Mock 键名与零序列化透传", async () => {
+  let activeErrorText = "alpha-abort";
+  const recordedDiags = [];
+  const dynamicChannels = {
+    get abortError() {
+      return () => Object.assign(new Error(activeErrorText), { name: "AbortError" });
+    },
+    createChannelEventStream: () => ({ readyState: 1, hasContinuousCursor: false, close() {} }),
+    notifyStreamOnlineIfNotGuarded() {},
+    observeChannelConfiguration() {},
+    setReadOverWsBridge: () => () => {},
+  };
+
+  await withHarnessMocks(
+    {
+      // 验证四种键名写法：无前缀相对路径、./ 前缀、/ 根前缀、绝对路径
+      "channels.js": dynamicChannels,
+      "./diagnostics.js": {
+        newDiagnosticRequestId: () => "diag-loader-1",
+        recordDiagnostic: (name, fields) => recordedDiags.push({ name, fields }),
+      },
+      "/platform.js": {
+        getAndroidAppInfo: async () => ({ diagnosticsVersion: "1" }),
+        isAndroidContainer: () => false,
+      },
+      [resolve(ASSET_ROOT, "core/object-capabilities.js")]: {
+        __probeToken: "abs-path-ok",
+      },
+    },
+    async loader => {
+      const [schedulerMod, eventsClientMod, capMod] = await Promise.all([
+        loader.importModule("core/request-scheduler.js"),
+        loader.importModule("events-client.js"),
+        loader.importModule("core/object-capabilities.js"),
+      ]);
+
+      assert.equal(capMod.__probeToken, "abs-path-ok");
+      assert.equal(typeof eventsClientMod.createRemoteEventStream, "function");
+
+      // 带 getter 的 Mock 对象零序列化透传：切换 activeErrorText 实时反映在被导入模块中
+      const ac1 = new AbortController();
+      ac1.abort();
+      await assert.rejects(
+        () => schedulerMod.runScheduledRequest({ priority: schedulerMod.REQUEST_PRIORITY.P0, signal: ac1.signal, run: async () => "never" }),
+        err => err.name === "AbortError" && err.message === "alpha-abort",
+      );
+
+      activeErrorText = "beta-abort";
+      const ac2 = new AbortController();
+      ac2.abort();
+      await assert.rejects(
+        () => schedulerMod.runScheduledRequest({ priority: schedulerMod.REQUEST_PRIORITY.P0, signal: ac2.signal, run: async () => "never" }),
+        err => err.name === "AbortError" && err.message === "beta-abort",
+      );
+    },
+  );
+
+  // 完整恢复基线：同 loader 跨模块共享 protocol/sidebar/deletion-state.ts 与 protocol/api.ts 删除锁定状态、
+  // api() 409/403 notSubmitted 拦截、动态 getter 切换设备视角与 sessionStorage 持久化校验
   let activeDeviceId = "dev-alpha";
   const fakeSession = {
     get device() {
@@ -100,15 +172,23 @@ test("harness-esm-loader：真实导入 features/sidebar/deletion-state.js 与 f
 
   await withHarnessMocks(
     {
-      // 验证四种键名写法：无前缀相对路径、./ 前缀、/ 根前缀、绝对路径
-      "core/state.js": { session: fakeSession },
-      "./core/pane-registry.js": {
+      // 同样验证四种键名写法：无前缀相对路径、./ 前缀、/ 根前缀、绝对路径
+      "core/state": { session: fakeSession },
+      "./core/pane-registry": {
         readMainSessionState: () => {
           readMainCalls.push(activeDeviceId);
           return { selectedId: "thread-101" };
         },
       },
-      "/channels.js": {
+      "/core/actions": { requireAuthentication() {} },
+      [resolve(PROTOCOL_ROOT, "session/capabilities")]: {
+        threadActionReadOnly: (_action, threadId) => threadId === "thread-readonly",
+      },
+      "session/connection-state": {
+        currentChannelMeasurements: () => ({}),
+        markMessageChannelUnavailable() {},
+      },
+      [resolve(ASSET_ROOT, "channels.js")]: {
         WORKSPACE_READ_ENDPOINT_BY_PATH: new Map(),
         activateRemoteChannels() {},
         measurementsExcludingOrigin: (_origin, base = []) => base,
@@ -118,13 +198,8 @@ test("harness-esm-loader：真实导入 features/sidebar/deletion-state.js 与 f
         requestRemote: async () => ({ status: 200, ok: true }),
         validateRemoteReceipt: () => true,
       },
-      [resolve(ASSET_ROOT, "features/session/capabilities.js")]: {
-        threadActionReadOnly: (_action, threadId) => threadId === "thread-readonly",
-      },
-      "pwa.js": { beginPwaForegroundWork: () => () => {} },
-      "diagnostics.js": { receiveDiagnosticRequest() {} },
-      "core/actions.js": { requireAuthentication() {} },
-      "core/request-scheduler.js": {
+      [resolve(ASSET_ROOT, "diagnostics.js")]: { receiveDiagnosticRequest() {} },
+      [resolve(ASSET_ROOT, "core/request-scheduler.js")]: {
         bumpReadMutationEpoch() {},
         classifyApiPriority: () => 0,
         getReadMutationEpoch: () => 0,
@@ -132,14 +207,10 @@ test("harness-esm-loader：真实导入 features/sidebar/deletion-state.js 与 f
         REQUEST_PRIORITY: { foreground: 0 },
         runScheduledRequest: fn => fn(),
       },
-      "features/session/connection-state.js": {
-        currentChannelMeasurements: () => ({}),
-        markMessageChannelUnavailable() {},
-      },
     },
     async loader => {
-      const deletionMod = await loader.importModule("features/sidebar/deletion-state.js");
-      const apiMod = await loader.importModule("features/api.js");
+      const deletionMod = await loader.importModule("sidebar/deletion-state.ts");
+      const apiMod = await loader.importModule("api.ts");
 
       // 带 getter 的 session 对象零序列化透传：切换 activeDeviceId 实时反映
       const keyAlpha = deletionMod.threadDeletionKey("thread-101");
@@ -149,7 +220,7 @@ test("harness-esm-loader：真实导入 features/sidebar/deletion-state.js 与 f
       assert.equal(deletionMod.threadDeletionLocked(), true, "未传参时应通过 Mock 的 readMainSessionState 锁定 selectedId");
       assert.ok(readMainCalls.length >= 1);
 
-      // 同一 loader 实例内的 features/api.js 与 deletion-state.js 共享该实例的模块状态，拦截删除中会话写操作
+      // 同一 loader 实例内的 protocol/api.ts 与 deletion-state.ts 共享该实例的模块状态，拦截删除中会话写操作
       await assert.rejects(
         () => apiMod.api("/api/action/sendMessage", { threadId: "thread-101" }),
         err => err.code === 409 && err.notSubmitted === true,
@@ -166,20 +237,18 @@ test("harness-esm-loader：真实导入 features/sidebar/deletion-state.js 与 f
       assert.equal(deletionMod.threadDeletionLocked("thread-101"), false);
       assert.ok(fakeStorage.getItem(deletionMod.threadDeletionStorageKey)?.includes("thread-101"));
     },
-    { globals: { sessionStorage: fakeStorage } },
+    { assetRoot: PROTOCOL_ROOT, globals: { sessionStorage: fakeStorage } },
   );
 });
 
 test("harness-esm-loader：两次独立 loader 实例之间模块级状态完全隔离，支持函数与 default 导出 Mock", async () => {
-  const mkMocks = noticeText => ({
-    "ui/dom.js": { element: createMiniElement },
-    "core/pane-registry.js": {
-      readMainSessionState: () => ({ selectedId: "t-iso", thread: { goalNotice: noticeText } }),
+  const mkMocks = () => ({
+    "channels.js": {
+      abortError: () => Object.assign(new Error("aborted"), { name: "AbortError" }),
     },
-    "core/state.js": { session: { device: { id: "dev-iso" } } },
-    "features/session/capabilities.js": {
-      isClaude: () => true,
-      privateInputScope: () => "scope-iso",
+    "platform.js": {
+      getAndroidAppInfo: async () => ({}),
+      isAndroidContainer: () => false,
     },
     // 验证纯函数 default 导出及自定义具名属性透传
     "__virtual__/fn-mock.js": Object.assign(
@@ -191,14 +260,14 @@ test("harness-esm-loader：两次独立 loader 实例之间模块级状态完全
     "__virtual__/explicit-default.js": { default: "explicit-default-value", helper: () => "ok" },
   });
 
-  const loaderA = createHarnessModuleLoader({ mocks: mkMocks("Goal paused: waiting") });
-  const loaderB = createHarnessModuleLoader({ mocks: mkMocks("Goal paused: waiting") });
+  const loaderA = createHarnessModuleLoader({ mocks: mkMocks() });
+  const loaderB = createHarnessModuleLoader({ mocks: mkMocks() });
   try {
-    const [modA, modB, actionsA, actionsB, fnMod, defMod] = await Promise.all([
-      loaderA.importModule("features/claude-notices.js"),
-      loaderB.importModule("features/claude-notices.js"),
-      loaderA.importModule("core/actions.js"),
-      loaderB.importModule("core/actions.js"),
+    const [schedA, schedB, diagA, diagB, fnMod, defMod] = await Promise.all([
+      loaderA.importModule("core/request-scheduler.js"),
+      loaderB.importModule("core/request-scheduler.js"),
+      loaderA.importModule("diagnostics.js"),
+      loaderB.importModule("diagnostics.js"),
       loaderA.importModule("__virtual__/fn-mock.js"),
       loaderA.importModule("__virtual__/explicit-default.js"),
     ]);
@@ -208,28 +277,33 @@ test("harness-esm-loader：两次独立 loader 实例之间模块级状态完全
     assert.equal(defMod.default, "explicit-default-value");
     assert.equal(defMod.helper(), "ok");
 
-    // 1) core/actions.js 内部 implementations Map 在 loaderA / loaderB 间完全隔离
-    actionsA.registerActions({ shell: () => "from-A" });
-    assert.equal(actionsA.shell(), "from-A");
-    assert.throws(() => actionsB.shell(), /上层动作尚未注册：shell/, "loaderB 不得看到 loaderA 注册的动作");
+    // 1) core/request-scheduler.js 模块级 readMutationEpoch 在 loaderA / loaderB 间完全隔离
+    assert.equal(schedA.getReadMutationEpoch(), 0);
+    assert.equal(schedB.getReadMutationEpoch(), 0);
+    schedA.bumpReadMutationEpoch();
+    schedA.bumpReadMutationEpoch();
+    assert.equal(schedA.getReadMutationEpoch(), 2);
+    assert.equal(schedB.getReadMutationEpoch(), 0, "loaderB 不得受到 loaderA 模块级 epoch 变更污染");
 
-    // 2) features/claude-notices.js 模块级 expandedClaudeGoalNotice 变量完全隔离
-    const rootA1 = createMiniElement("div");
-    modA.renderClaudeControlNotices(rootA1);
-    assert.equal(rootA1.children[0].open, false);
-    rootA1.children[0].open = true;
-    rootA1.children[0].ontoggle();
-
-    const rootA2 = createMiniElement("div");
-    modA.renderClaudeControlNotices(rootA2);
-    assert.equal(rootA2.children[0].open, true, "loaderA 内部重渲染应记住展开状态");
-
-    const rootB = createMiniElement("div");
-    modB.renderClaudeControlNotices(rootB);
-    assert.equal(rootB.children[0].open, false, "loaderB 不得受到 loaderA 模块级展开状态污染");
+    // 2) diagnostics.js 模块级事件缓存亦完全隔离
+    diagA.recordDiagnostic("loader.a.event", { status: 200 });
+    assert.notEqual(diagA, diagB, "两次独立 loader 导入的同一模块必须拥有独立模块实例");
   } finally {
     loaderA.dispose();
     loaderB.dispose();
+  }
+
+  // 3) 迁移后的 protocol/core/actions.ts 内部 implementations Map 在独立 loader 间同样完全隔离
+  const protoLoaderA = createHarnessModuleLoader({ assetRoot: PROTOCOL_ROOT });
+  const protoLoaderB = createHarnessModuleLoader({ assetRoot: PROTOCOL_ROOT });
+  try {
+    const [actionsA, actionsB] = await Promise.all([protoLoaderA.importModule("core/actions.ts"), protoLoaderB.importModule("core/actions.ts")]);
+    actionsA.registerActions({ shell: () => "from-A" });
+    assert.equal(actionsA.shell(), "from-A");
+    assert.throws(() => actionsB.shell(), /上层动作尚未注册：shell/, "loaderB 不得看到 loaderA 注册的动作");
+  } finally {
+    protoLoaderA.dispose();
+    protoLoaderB.dispose();
   }
 });
 
@@ -450,13 +524,17 @@ test("harness-css-helper：支持 index.html 多 <link> 顺序加载、@import �
   }
 });
 
-test("harness-css-helper：真实解析 assets/harness/style.css（5000+ 行）零畸形且可精准查询真实规则", () => {
+test("harness-css-helper：真实解析 assets/harness 入口样式表零畸形且可精准查询真实规则", () => {
   const sheet = loadHarnessCss(ASSET_ROOT);
   assert.ok(sheet.files.includes("style.css"));
-  assert.ok(sheet.allRules.length > 3000, `真实 style.css 规则数应大于 3000，实得 ${sheet.allRules.length}`);
+  assert.ok(sheet.files.includes("styles/tokens.css"));
+  assert.ok(sheet.files.includes("styles/boot.css"));
+  assert.ok(sheet.files.includes("app/workspace-islands.css"));
+  // 当前样式架构由 style.css（tokens + boot）与 Tailwind v4 产出的 app/workspace-islands.css 组成（约 1515 条规则）
+  assert.ok(sheet.allRules.length > 1400, `真实入口样式表规则数应大于 1400，实得 ${sheet.allRules.length}`);
 
   const rootTokens = sheet.getCustomProperties(":root", { media: null });
-  assert.ok(rootTokens.size > 50, `应解析出大量 :root tokens，实得 ${rootTokens.size}`);
+  assert.ok(rootTokens.size > 100, `应解析出大量 :root tokens，实得 ${rootTokens.size}`);
   assert.ok(rootTokens.has("--bg") && rootTokens.has("--file-mention-text"));
 
   const fileMentionProp = sheet.getProperties("--file-mention-text");
@@ -465,18 +543,50 @@ test("harness-css-helper：真实解析 assets/harness/style.css（5000+ 行）�
   assert.equal(fileMentionProp[0].declarations.get("inherits"), "true");
   assert.ok(fileMentionProp[0].declarations.get("initial-value"));
 
+  // 恢复基线 > 10 门槛：覆盖 style.css 与 workspace-islands.css 全部减动效规则
   const reducedRules = sheet.findRules(null, { media: "prefers-reduced-motion: reduce" });
   assert.ok(reducedRules.length > 10, `应解析出 @media (prefers-reduced-motion: reduce) 规则，实得 ${reducedRules.length}`);
 
-  const mobileRules = sheet.findRules(null, { media: "max-width: 760px" });
-  assert.ok(mobileRules.length > 50, `应解析出移动端断点规则，实得 ${mobileRules.length}`);
+  // 移动端 760px 断点规则：同时覆盖传统 max-width: 760px 与 Tailwind v4 range 写法（width<=760px / not all and (width>=760px)）
+  const legacyMobileRules = sheet.findRules(null, { media: "max-width: 760px" });
+  const tailwindMobileRules = sheet.allRules.filter(rule => (rule.media || []).some(m => /760px/.test(m)));
+  assert.ok(legacyMobileRules.length >= 1, `应解析出 tokens.css max-width: 760px 规则，实得 ${legacyMobileRules.length}`);
+  assert.ok(tailwindMobileRules.length >= 40, `应解析出全部 760px 移动端断点规则，实得 ${tailwindMobileRules.length}`);
 
-  assert.ok(sheet.getKeyframes().length >= 30, `应解析出多个 @keyframes，实得 ${sheet.getKeyframes().length}`);
-  // 规则顺序号、同名属性回退链、@harness-shared-ui 区块与去注释文本校验
+  const keyframes = sheet.getKeyframes();
+  assert.ok(keyframes.length >= 7, `应解析出核心 @keyframes 动画，实得 ${keyframes.length}`);
+  const keyframeNames = new Set(keyframes.map(item => item.name));
+  for (const requiredKf of ["elves-spinner-orbit", "elves-shimmer", "elves-scanbar"]) {
+    assert.ok(keyframeNames.has(requiredKf), `真实样式表必须保留核心动画 @keyframes ${requiredKf}`);
+  }
+
+  // 规则顺序号、同名属性回退链、@harness-shared-ui 多区块解析与去注释文本校验
   const shared = sheet.listSharedUiBlocks();
-  assert.deepEqual(shared.errors, [], "真实 style.css 的 @harness-shared-ui 标记必须成对闭合");
-  assert.ok(shared.blocks.length >= 6, `应解析出全部 @harness-shared-ui 区块，实得 ${shared.blocks.length}`);
-  const noticeBlock = sheet.getSharedUiBlock("notice");
+  assert.deepEqual(shared.errors, [], "真实样式表的 @harness-shared-ui 标记必须成对闭合");
+  const syntheticSharedSheet = parseCss(`
+    /* @harness-shared-ui:start notice */
+    #notice { opacity: 0; }
+    /* @harness-shared-ui:end notice */
+    /* @harness-shared-ui:start button */
+    .ui-button { display: inline-flex; }
+    /* @harness-shared-ui:end button */
+    /* @harness-shared-ui:start dialog */
+    .ui-dialog { border-radius: 14px; }
+    /* @harness-shared-ui:end dialog */
+    /* @harness-shared-ui:start menu */
+    .ui-menu { min-width: 180px; }
+    /* @harness-shared-ui:end menu */
+    /* @harness-shared-ui:start select */
+    .ui-select { height: 32px; }
+    /* @harness-shared-ui:end select */
+    /* @harness-shared-ui:start tooltip */
+    .ui-tooltip { z-index: 300; }
+    /* @harness-shared-ui:end tooltip */
+  `);
+  const syntheticShared = syntheticSharedSheet.listSharedUiBlocks();
+  assert.deepEqual(syntheticShared.errors, []);
+  assert.ok(syntheticShared.blocks.length >= 6, `应解析出全部 6 个 @harness-shared-ui 区块，实得 ${syntheticShared.blocks.length}`);
+  const noticeBlock = syntheticSharedSheet.getSharedUiBlock("notice");
   assert.ok(noticeBlock && noticeBlock.findRules("#notice").length >= 1, "getSharedUiBlock('notice') 应返回可查询的 CssSheet");
   const fallbackSheet = parseCss(`
     .first { color: red; }
@@ -844,7 +954,15 @@ test("check-harness-assets CSS 分层门禁：严格校验 style.css 前导层�
     { source: "good.css" },
   );
   assert.deepEqual(validateLayeredCssRules(goodSubLayerSheet.allRules), []);
-  assert.deepEqual(validateLayeredCssRules(loadHarnessCss(ASSET_ROOT).allRules), []);
+  // 1) 手写入口 style.css（含递归 @import 的 styles/tokens.css 与 styles/boot.css）严格满足 7 层白名单零违规
+  assert.deepEqual(validateLayeredCssRules(loadHarnessCss(resolve(ASSET_ROOT, "style.css")).allRules), []);
+  // 2) 全量入口样式表（含 Tailwind v4 产物 app/workspace-islands.css）：
+  //    app/workspace-islands.css 内所有带 @layer 声明的规则均须属于 Tailwind v4 合法顶层白名单，不得存在匿名空层名或未知拼写错误层名
+  const fullHarnessSheet = loadHarnessCss(ASSET_ROOT);
+  const islandLayeredRules = fullHarnessSheet.allRules.filter(rule => rule.source === "app/workspace-islands.css" && rule.layer.length > 0);
+  assert.ok(islandLayeredRules.length > 500, `app/workspace-islands.css 应包含 Tailwind v4 分层规则，实得 ${islandLayeredRules.length}`);
+  const tailwindAllowedLayers = ["properties", "tokens", "theme", "base", "components", "utilities"];
+  assert.deepEqual(validateLayeredCssRules(islandLayeredRules, tailwindAllowedLayers), []);
 });
 
 // ---------------------------------------------------------------------------
@@ -1140,12 +1258,16 @@ test("harness-esm-loader：单例路由、非 LIFO 并发 globals 栈恢复、�
   }
 });
 
-test("harness-ui-state.test.mjs：兼容 --test-name-pattern 单条定向筛选执行", async () => {
+test("phase4-shell-sidebar.test.mjs：兼容 --test-name-pattern 单条定向筛选执行", async () => {
   const childEnv = { ...process.env };
   delete childEnv.NODE_TEST_CONTEXT;
   const { stdout } = await execFileHidden(
     process.execPath,
-    ["--test", "--test-name-pattern=独立客户端角标按未读主会话去重", resolve(REPO_ROOT, "scripts/harness-ui-state.test.mjs")],
+    [
+      "--test",
+      "--test-name-pattern=桌面未读角标汇总、5s 已读刷新抑制与 OPT-017 对称未读/已读保护",
+      resolve(REPO_ROOT, "scripts/phase4-shell-sidebar.test.mjs"),
+    ],
     { cwd: REPO_ROOT, env: childEnv, maxBuffer: 4 * 1024 * 1024 },
   );
   assert.match(stdout, /# tests 1\b/, `应精确命中 1 条筛选用例，实际输出：\n${stdout.slice(-1000)}`);
@@ -1606,16 +1728,17 @@ test("harness-esm-loader：vendor 有状态第三方库严格按 loader 实例�
   const loaderA = createHarnessModuleLoader();
   const loaderB = createHarnessModuleLoader();
   const loaderMock = createHarnessModuleLoader({
-    mocks: { "vendor/marked.esm.js": { marked: { parse: () => "<mocked>" } } },
+    mocks: { "vendor/prosemirror.esm.js": { EditorState: { create: () => "<mocked>" } } },
   });
   try {
     const [modA, modB, modMock] = await Promise.all([
-      loaderA.importModule("vendor/marked.esm.js"),
-      loaderB.importModule("vendor/marked.esm.js"),
-      loaderMock.importModule("vendor/marked.esm.js"),
+      loaderA.importModule("vendor/prosemirror.esm.js"),
+      loaderB.importModule("vendor/prosemirror.esm.js"),
+      loaderMock.importModule("vendor/prosemirror.esm.js"),
     ]);
     assert.notEqual(modA, modB, "vendor 库含模块顶层状态/全局快照，必须跨 loader 严格隔离");
-    assert.equal(modMock.marked.parse(), "<mocked>", "显式 mock vendor 库时仍须按实例完全隔离");
+    assert.equal(typeof modA.EditorState, "function", "真实 vendor/prosemirror.esm.js 应正常导出 EditorState");
+    assert.equal(modMock.EditorState.create(), "<mocked>", "显式 mock vendor 库时仍须按实例完全隔离");
   } finally {
     loaderA.dispose();
     loaderB.dispose();

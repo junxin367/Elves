@@ -1,16 +1,43 @@
 id: js-lock-object-capabilities
 valid:
-  - 'import { utf8ByteLength, buildCopyPathMenuItem, resolveMessageSentAtMs } from "./core/object-capabilities.js";'
-  - 'const size = utf8ByteLength(text);'
-  - 'const sentAt = resolveMessageSentAtMs(item);'
-  - 'const helper = { utf8ByteLength() { return 0; }, buildCopyPathMenuItem() { return null; } };'
-  - 'function utf8ByteLengthLimit(text) { return text.length; }'
-  - 'export { utf8ByteLengthLimit } from "./other.js";'
+  - 'import { utf8ByteLength, resolveMessageSentAtMs } from "./canonical";'
+  - 'const result = utf8ByteLength(input);'
+  - 'const utf8ByteLength = 1;'
+  - 'const api = { utf8ByteLength() { return true; } };'
+  - 'function utf8ByteLengthHelper(v) { return v; }'
 invalid:
-  - 'function utf8ByteLength(value) { return String(value).length; }'
-  - 'const utf8ByteLength = value => String(value).length;'
-  - 'export { utf8ByteLength } from "./core/object-capabilities.js";'
-  - 'export { byteLen as utf8ByteLength };'
-  - 'export { byteLen as utf8ByteLength } from "./core/object-capabilities.js";'
-  - 'function resolveMessageSentAtMs(message) { return message?.sentAtMs ?? null; }'
-  - 'export { resolveMessageSentAtMs } from "./core/object-capabilities.js";'
+  - 'function utf8ByteLength(v) { return v; }'
+  - 'export { utf8ByteLength } from "./other.js";'
+  - 'export { alias as utf8ByteLength };'
+  - 'function resolveMessageSentAtMs(v) { return v; }'
+  - 'export { resolveMessageSentAtMs } from "./other.js";'
+  - 'export { alias as resolveMessageSentAtMs };'
+---
+id: ts-lock-object-capabilities
+valid:
+  - 'import { utf8ByteLength, resolveMessageSentAtMs } from "./canonical";'
+  - 'const result = utf8ByteLength(input);'
+  - 'declare function utf8ByteLength(v: unknown): unknown;'
+  - 'export type { utf8ByteLength } from "./types";'
+  - 'export { type utf8ByteLength } from "./types";'
+  - 'function utf8ByteLengthHelper(v: unknown): unknown { return v; }'
+invalid:
+  - 'export function utf8ByteLength(v: unknown): unknown { return v; }'
+  - 'const utf8ByteLength = ((v: unknown) => v) as (x: unknown) => unknown;'
+  - 'export { utf8ByteLength } from "./other";'
+  - 'export { alias as utf8ByteLength };'
+  - 'export function resolveMessageSentAtMs(v: unknown): unknown { return v; }'
+  - 'const resolveMessageSentAtMs = ((v: unknown) => v) as (x: unknown) => unknown;'
+  - 'export { resolveMessageSentAtMs } from "./other";'
+  - 'export { alias as resolveMessageSentAtMs };'
+---
+id: tsx-lock-object-capabilities
+valid:
+  - 'import { utf8ByteLength, resolveMessageSentAtMs } from "./canonical";'
+  - 'export function Demo() { return <div>{String(utf8ByteLength(1))}</div>; }'
+  - 'export type { utf8ByteLength } from "./types";'
+invalid:
+  - 'export function utf8ByteLength(v: unknown) { return v; }'
+  - 'export const utf8ByteLength = (v: unknown) => v;'
+  - 'export { utf8ByteLength } from "./other";'
+  - 'export { alias as utf8ByteLength };'

@@ -1,0 +1,122 @@
+/* Harness 首帧加载壳、恢复入口与独立预览兜底通知样式（全部归属 components / layout 层，零 !important）。 */
+
+@layer components {
+  .ui-button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 36px;
+    padding: 0 14px;
+    border-radius: var(--radius-control, 8px);
+    border: 1px solid var(--line);
+    background: var(--control-bg, var(--bg));
+    color: var(--text);
+    cursor: pointer;
+    font-size: 0.875rem;
+    line-height: 1.2;
+  }
+
+  .ui-button--secondary:hover:not(:disabled) {
+    background: var(--control-hover, var(--hover));
+  }
+
+  .ui-button:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .error-text {
+    color: var(--danger-text, var(--danger));
+  }
+
+  #notice,
+  .file-preview-notice {
+    position: fixed;
+    left: 50%;
+    bottom: calc(20px + var(--safe-area-bottom, 0px));
+    transform: translate(-50%, 10px);
+    max-width: min(480px, calc(100vw - 32px));
+    padding: 10px 14px;
+    border-radius: 10px;
+    border: 1px solid var(--notice-border, var(--line));
+    background: var(--notice-bg, var(--bg));
+    color: var(--notice-text, var(--text));
+    box-shadow: var(--menu-shadow);
+    font-size: 0.875rem;
+    line-height: 1.45;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 160ms ease, transform 160ms ease;
+    z-index: var(--layer-toast, 600);
+  }
+
+  #notice.visible,
+  .file-preview-notice.visible {
+    opacity: 1;
+    transform: translate(-50%, 0);
+    pointer-events: auto;
+  }
+
+  #notice.error,
+  .file-preview-notice.error {
+    background: var(--notice-error-bg);
+    color: var(--notice-error-text);
+    border-color: var(--notice-error-border);
+  }
+}
+
+@layer layout {
+  .initial-loading {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    min-height: 100dvh;
+    padding: 24px;
+    text-align: center;
+    color: var(--muted);
+  }
+
+  #initial-loading-status {
+    margin: 0;
+    font-size: 0.9375rem;
+    color: var(--text);
+  }
+
+  #initial-loading-recovery {
+    max-width: 440px;
+    text-align: left;
+    font-size: 0.875rem;
+    line-height: 1.55;
+    padding: 10px 14px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--side);
+  }
+
+  #initial-loading-recovery > summary {
+    cursor: pointer;
+    color: var(--text);
+  }
+
+  #initial-loading-recovery a {
+    color: var(--accent-text, var(--accent));
+  }
+
+  .standalone-file-preview {
+    display: flex;
+    flex-direction: column;
+    min-height: 100dvh;
+    width: 100%;
+  }
+
+  .session-tools-status {
+    margin: auto;
+    padding: 24px;
+    font-size: 0.9375rem;
+    color: var(--muted);
+    text-align: center;
+  }
+}

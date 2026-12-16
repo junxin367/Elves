@@ -1,0 +1,194 @@
+import { useMemo } from "react";
+import { Select, type SelectOption, type SelectWidth, cn } from "@elves/ui";
+import { InstanceBackendIcon } from "../../../workspace/shell/ShellIcons";
+import type { ExtensionBackend } from "../model/extensionTypes";
+import { type SettingsInstanceRecord, formatPathTailPreview } from "../model/instanceSettingsModel";
+
+export interface InstanceBrandIconProps {
+  backend: ExtensionBackend | string;
+  size?: number;
+  className?: string;
+}
+
+/**
+ * 实例品牌图标（复用工作区 ShellIcons 官方路径，遵循 1em/指定尺寸且 0 边距）：
+ * 用户要求保留现有 Codex 结形、Claude 橙色星芒（#D97757），实例选择器和页标题均直接复用统一图标。
+ */
+export function InstanceBrandIcon({ backend, size = 14, className }: InstanceBrandIconProps) {
+  const normalized = String(backend || "").toLowerCase();
+  return <InstanceBackendIcon backend={normalized} size={size} className={cn(normalized === "claude" && "text-[#D97757]", className)} />;
+}
+
+export interface InstanceSelectItem {
+  id: string;
+  label?: string;
+  name?: string;
+  backend: ExtensionBackend;
+  installed?: boolean;
+  ready?: boolean;
+  available?: boolean;
+  distribution?: string;
+  error?: string;
+}
+
+export interface InstanceSelectFieldProps {
+  id?: string;
+  instances: readonly (SettingsInstanceRecord | InstanceSelectItem)[];
+  value: string;
+  onValueChange: (instanceId: string) => void;
+  /** 左侧标题（path-middle 布局时展示） */
+  label?: string;
+  /** 右侧/中间显示的文件路径（如 ~/.codex/AGENTS.md 或权限配置文件路径） */
+  filePath?: string;
+  /** 路径槽占位文案（当 filePath 为空且需要展示时） */
+  emptyFilePathText?: string;
+  /**
+   * 布局模式：
+   * - inline-right（默认）：左侧实例选择框 + 右侧文件路径（自定义指令页）；
+   * - path-middle：左侧标签 + 中间单行保尾截断文件路径 + 右侧实例选择框（权限页，<=760px 自动堆叠）。
+   */
+  layout?: "inline-right" | "path-middle";
+  /** Select 触发器宽度：按产品规范会话实例选择框默认 200px。 */
+  width?: SelectWidth | number;
+  size?: "sm" | "md" | "lg";
+  placeholder?: string;
+  ariaLabel?: string;
+  disabled?: boolean;
+  /** 允许选择未安装实例（默认 false：未安装项置灰禁用并展示「未安装」说明）。 */
+  allowUninstalled?: boolean;
+  /** 允许选择未就绪/异常实例（默认 true：除未安装或显式 available===false 外可选，以便用户排查与登录）。 */
+  allowUnavailable?: boolean;
+  className?: string;
+}
+
+function resolveInstanceDisplayName(item: SettingsInstanceRecord | InstanceSelectItem): string {
+  const label = typeof item.label === "string" && item.label.trim() ? item.label.trim() : "";
+  if (label) return label;
+  const name = typeof item.name === "string" && item.name.trim() ? item.name.trim() : item.id;
+  return item.distribution ? `${name} · ${item.distribution}` : name;
+}
+
+// 用户要求（2026-12-07）：「设置 → 会话实例」下拉列表不显示版本号、新版本提示或“选中后查看版本”，
+// 版本与升级信息统一由页面内的「版本与升级」卡片展示；下拉项仅在实例异常或未安装时附带状态说明。
+// 用户要求（2026-12-06）：会话实例常规页始终允许选中本机未安装的 Codex / Claude / Antigravity 以触发一键安装（allowUninstalled=true）；
+// 扩展页（Skills / MCP / 钩子）与权限/指令页仅允许选择已安装实例（allowUninstalled=false）。
+function resolveInstanceDisabledState(
+  item: SettingsInstanceRecord | InstanceSelectItem,
+  allowUninstalled: boolean,
+  allowUnavailable: boolean,
+): { disabled: boolean; description?: string } {
+  const installed = "installed" in item ? item.installed !== false : true;
+  if (!installed) {
+    return { disabled: !allowUninstalled, description: "未安装" };
+  }
+  const available = "available" in item && typeof item.available === "boolean" ? item.available : true;
+  if (!available) {
+    return { disabled: !allowUnavailable, description: item.error || "暂不可用" };
+  }
+  if (item.error) {
+    return { disabled: !allowUnavailable, description: item.error };
+  }
+  return { disabled: false, description: undefined };
+}
+
+/**
+ * 统一会话实例选择栏（带品牌图标、未安装/不可用禁选态、过期选中项保留与右侧文件路径槽）。
+ */
+export function InstanceSelectField({
+  id,
+  instances,
+  value,
+  onValueChange,
+  label,
+  filePath,
+  emptyFilePathText = "",
+  layout = "inline-right",
+  width = 200,
+  size = "md",
+  placeholder = "选择会话实例",
+  ariaLabel = "选择会话实例",
+  disabled = false,
+  allowUninstalled = false,
+  allowUnavailable = true,
+  className,
+}: InstanceSelectFieldProps) {
+  const options = useMemo<SelectOption<string>[]>(() => {
+    const mapped: SelectOption<string>[] = instances.map(item => {
+      const displayName = resolveInstanceDisplayName(item);
+      const { disabled: itemDisabled, description } = resolveInstanceDisabledState(item, allowUninstalled, allowUnavailable);
+      return {
+        value: item.id,
+        label: displayName,
+        description,
+        disabled: itemDisabled,
+        icon: <InstanceBrandIcon backend={item.backend} size={14} />,
+      };
+    });
+
+    // 若外部传入的当前实例已不在目录中，保留原值禁用选项，避免静默切换目标实例。
+    if (value && !mapped.some(opt => opt.value === value)) {
+      mapped.unshift({
+        value,
+        label: value,
+        description: "当前实例不可用",
+        disabled: true,
+      });
+    }
+    return mapped;
+  }, [instances, value, allowUninstalled, allowUnavailable]);
+
+  const selectNode = (
+    <Select
+      id={id}
+      options={options}
+      value={value}
+      onValueChange={onValueChange}
+      width={width}
+      size={size}
+      allowEmpty
+      disabled={disabled || options.length === 0}
+      placeholder={placeholder}
+      ariaLabel={ariaLabel}
+      renderValue={selected =>
+        selected ? (
+          <span className="inline-flex min-w-0 items-center gap-1.5">
+            {selected.icon ? <span className="inline-flex shrink-0 items-center">{selected.icon}</span> : null}
+            <span className="truncate">{selected.label}</span>
+          </span>
+        ) : (
+          <span className="truncate text-muted">{placeholder}</span>
+        )
+      }
+    />
+  );
+
+  const pathText = filePath?.trim() || emptyFilePathText;
+  const pathSlot = pathText ? (
+    <span
+      title={filePath?.trim() || pathText}
+      className="min-w-0 truncate font-mono text-[length:var(--code-font-size,12px)] leading-[1.4] text-muted select-text"
+    >
+      {filePath?.trim() ? formatPathTailPreview(filePath, 64) : pathText}
+    </span>
+  ) : null;
+
+  if (layout === "path-middle") {
+    return (
+      <div className={cn("flex items-center gap-3", "max-[760px]:flex-col max-[760px]:items-stretch max-[760px]:gap-2", className)}>
+        {label ? <span className="shrink-0 text-[length:var(--control-font-size-md,13px)] font-medium leading-[1.4] text-fg">{label}</span> : null}
+        <div className="min-w-0 flex-1">{pathSlot}</div>
+        <div className="shrink-0">{selectNode}</div>
+      </div>
+    );
+  }
+
+  return (
+    <div className={cn("flex flex-wrap items-center justify-between gap-3", "max-[760px]:flex-col max-[760px]:items-stretch max-[760px]:gap-2", className)}>
+      <div className="flex shrink-0 items-center gap-2.5">
+        {label ? <span className="shrink-0 text-[length:var(--control-font-size-md,13px)] font-medium leading-[1.4] text-fg">{label}</span> : null}
+        {selectNode}
+      </div>
+      {pathSlot ? <div className="flex min-w-0 flex-1 justify-end max-[760px]:justify-start">{pathSlot}</div> : null}
+    </div>
+  );
+}

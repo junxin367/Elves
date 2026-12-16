@@ -1,17 +1,43 @@
 id: js-lock-composer-rules
 valid:
-  - 'import { compareInlineAtoms, sanitizeDisplayName } from "./composer-rules.js";'
-  - 'const label = sanitizeDisplayName(value);'
-  - 'items.sort(compareInlineAtoms);'
-  - 'const helper = { sanitizeDisplayName(v) { return v; } };'
-  - 'function sanitizeDisplayNameForTooltip(v) { return v; }'
-  - 'export { sanitizeDisplayNameForTooltip } from "./other.js";'
+  - 'import { sanitizeDisplayName, compareInlineAtoms } from "./canonical";'
+  - 'const result = sanitizeDisplayName(input);'
+  - 'const sanitizeDisplayName = 1;'
+  - 'const api = { sanitizeDisplayName() { return true; } };'
+  - 'function sanitizeDisplayNameHelper(v) { return v; }'
 invalid:
-  - 'function sanitizeDisplayName(value) { return String(value ?? ""); }'
-  - 'const sanitizeDisplayName = value => String(value ?? "");'
-  - 'export { sanitizeDisplayName } from "./composer-rules.js";'
-  - 'export { fn as sanitizeDisplayName } from "./composer-rules.js";'
-  - 'function compareInlineAtoms(a, b) { return a.offset - b.offset; }'
-  - 'const compareInlineAtoms = (a, b) => a.offset - b.offset;'
-  - 'export { compareInlineAtoms } from "./composer-rules.js";'
-  - 'export { cmp as compareInlineAtoms };'
+  - 'function sanitizeDisplayName(v) { return v; }'
+  - 'export { sanitizeDisplayName } from "./other.js";'
+  - 'export { alias as sanitizeDisplayName };'
+  - 'function compareInlineAtoms(v) { return v; }'
+  - 'export { compareInlineAtoms } from "./other.js";'
+  - 'export { alias as compareInlineAtoms };'
+---
+id: ts-lock-composer-rules
+valid:
+  - 'import { sanitizeDisplayName, compareInlineAtoms } from "./canonical";'
+  - 'const result = sanitizeDisplayName(input);'
+  - 'declare function sanitizeDisplayName(v: unknown): unknown;'
+  - 'export type { sanitizeDisplayName } from "./types";'
+  - 'export { type sanitizeDisplayName } from "./types";'
+  - 'function sanitizeDisplayNameHelper(v: unknown): unknown { return v; }'
+invalid:
+  - 'export function sanitizeDisplayName(v: unknown): unknown { return v; }'
+  - 'const sanitizeDisplayName = ((v: unknown) => v) as (x: unknown) => unknown;'
+  - 'export { sanitizeDisplayName } from "./other";'
+  - 'export { alias as sanitizeDisplayName };'
+  - 'export function compareInlineAtoms(v: unknown): unknown { return v; }'
+  - 'const compareInlineAtoms = ((v: unknown) => v) as (x: unknown) => unknown;'
+  - 'export { compareInlineAtoms } from "./other";'
+  - 'export { alias as compareInlineAtoms };'
+---
+id: tsx-lock-composer-rules
+valid:
+  - 'import { sanitizeDisplayName, compareInlineAtoms } from "./canonical";'
+  - 'export function Demo() { return <div>{String(sanitizeDisplayName(1))}</div>; }'
+  - 'export type { sanitizeDisplayName } from "./types";'
+invalid:
+  - 'export function sanitizeDisplayName(v: unknown) { return v; }'
+  - 'export const sanitizeDisplayName = (v: unknown) => v;'
+  - 'export { sanitizeDisplayName } from "./other";'
+  - 'export { alias as sanitizeDisplayName };'

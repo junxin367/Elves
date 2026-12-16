@@ -1,0 +1,77 @@
+import { Button, cn } from "@elves/ui";
+import { useEffect, useMemo, useState } from "react";
+import { type SendShortcutMode, buildEditorShortcutEntries, isMacShortcutPlatform, normalizeSendShortcut } from "../model/sharedSettingsModel";
+import type { SettingsRuntimeBridge } from "../runtimeBridge";
+import { SettingRow, SettingsCard, SettingsSection } from "../shared/SettingRow";
+
+export interface ShortcutsSectionProps {
+  /** 运行时宿主桥接：未显式传入 sendShortcut 时自动订阅共享设置实时联动发送/换行键位 */
+  bridge?: SettingsRuntimeBridge;
+  /** 可选受控发送快捷键；传入时优先使用该值 */
+  sendShortcut?: SendShortcutMode;
+  /** 点击右上角「修改发送快捷键」按钮回调：切回常规页并聚焦发送快捷键分段器 */
+  onJumpToSendShortcut?: () => void;
+  /** 平台覆写（用于测试与跨平台预览确定性展示 ⌘ 或 Ctrl） */
+  isMacPlatform?: boolean;
+  className?: string;
+}
+
+/**
+ * 设置子页：个人 → 快捷键。
+ * - 页头右上角提供「修改发送快捷键」直达按钮；
+ * - 用户要求只显示快捷键，且发送/换行两行随「常规 → 会话发送 → 发送快捷键」共享设置实时联动；
+ *   列表逐项对应输入区已有按键处理，不增加未实现的全局快捷键。
+ */
+export function ShortcutsSection({ bridge, sendShortcut: controlledShortcut, onJumpToSendShortcut, isMacPlatform, className }: ShortcutsSectionProps) {
+  const isMac = isMacPlatform ?? isMacShortcutPlatform();
+
+  const [bridgeShortcut, setBridgeShortcut] = useState<SendShortcutMode>(() =>
+    normalizeSendShortcut(bridge?.sharedSettings.getSnapshot().settings.sendShortcut),
+  );
+
+  useEffect(() => {
+    if (!bridge || controlledShortcut !== undefined) return;
+    const readLatest = () => {
+      setBridgeShortcut(normalizeSendShortcut(bridge.sharedSettings.getSnapshot().settings.sendShortcut));
+    };
+    readLatest();
+    return bridge.sharedSettings.subscribe(readLatest);
+  }, [bridge, controlledShortcut]);
+
+  const effectiveShortcut = controlledShortcut !== undefined ? normalizeSendShortcut(controlledShortcut) : bridgeShortcut;
+  const entries = useMemo(() => buildEditorShortcutEntries(effectiveShortcut, { isMac }), [effectiveShortcut, isMac]);
+
+  return (
+    <div data-testid="settings-section-shortcuts" className={cn("flex flex-col gap-6", className)}>
+      <header className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="m-0 text-[1.4rem] font-semibold leading-[1.3] text-fg">快捷键</h2>
+        <Button id="appearance-shortcuts-edit-send" variant="secondary" size="md" disabled={!onJumpToSendShortcut} onClick={() => onJumpToSendShortcut?.()}>
+          修改发送快捷键
+        </Button>
+      </header>
+
+      <SettingsSection title="会话编辑区">
+        <SettingsCard>
+          {entries.map(entry => (
+            <div key={entry.id} data-shortcut-row={entry.dynamicKind} className="border-b border-line last:border-b-0">
+              <SettingRow
+                title={entry.label}
+                stackOnNarrow={false}
+                className="border-b-0"
+                control={
+                  <kbd className="inline-flex items-center rounded-[6px] border border-line bg-side px-2 py-[3px] font-sans text-[length:var(--control-font-size-sm,12px)] leading-[1.35] whitespace-nowrap text-fg select-none">
+                    {entry.keys}
+                  </kbd>
+                }
+              />
+            </div>
+          ))}
+        </SettingsCard>
+
+        <p className="m-0 px-0.5 text-[length:var(--control-font-size-sm,12px)] leading-[1.5] text-muted">
+          编辑快捷键在输入框获得焦点时生效；命令菜单中的 Enter / Tab 用于选择当前项。
+        </p>
+      </SettingsSection>
+    </div>
+  );
+}

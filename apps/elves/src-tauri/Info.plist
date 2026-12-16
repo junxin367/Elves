@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDisplayName</key>
+  <string>Elves</string>
+  <key>CFBundleName</key>
+  <string>Elves</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>13.0</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Elves 需要访问本机回环服务（127.0.0.1）以运行本地 Harness 工作区与协议代理。</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>Elves 仅在您主动点击「在外部应用打开」时通过 macOS 系统服务打开所选编辑器、终端或 Finder。</string>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsLocalNetworking</key>
+    <true/>
+  </dict>
+</dict>
+</plist>

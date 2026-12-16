@@ -17,6 +17,7 @@ pub fn detect_system_proxy() -> Option<String> {
     platform_system_proxy()
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 fn normalize_proxy_url(value: &str) -> Option<String> {
     let value = value.trim();
     if value.is_empty() {
@@ -28,6 +29,7 @@ fn normalize_proxy_url(value: &str) -> Option<String> {
     Some(format!("http://{value}"))
 }
 
+#[cfg(windows)]
 fn parse_windows_proxy_server(value: &str) -> Option<String> {
     let value = value.trim();
     if value.is_empty() {

@@ -1,0 +1,1243 @@
+import { Popover as BasePopover } from "@base-ui/react/popover";
+import { Select as BaseSelect } from "@base-ui/react/select";
+import { type ChangeEvent, type FocusEvent, type KeyboardEvent, type Ref, type RefObject, useEffect, useId, useMemo, useRef, useState } from "react";
+import { cn } from "../lib/cn";
+import { Button } from "../primitives/Button";
+import { useOverlayRegistration, useOverlayZIndex } from "../primitives/OverlayLayerContext";
+import {
+  CALENDAR_WEEKDAY_LABELS_MONDAY,
+  CALENDAR_WEEKDAY_LABELS_SUNDAY,
+  type CalendarWeekStart,
+  type DateTimeInput,
+  type DateTimeMode,
+  type DateTimeSize,
+  type DateTimeTriggerMode,
+  buildCalendarMonthGrid,
+  clampToBounds,
+  formatDisplayValue,
+  formatRangeDisplay,
+  isDayAllowed,
+  isHourAllowed,
+  isMinuteAllowed,
+  normalizeDateTimeMode,
+  normalizeDateTimeSize,
+  normalizeDateTimeTriggerMode,
+  normalizeTimestamp,
+  pad2,
+  parseDateTimeMs,
+  stepCalendarMonth,
+} from "./dateTimeUtils";
+
+/*
+ * 统一日期时间选择组件（方案 C 变体）：
+ * 用户要求 Harness 日期时间选择统一收口到公共组件 DateTimePicker：
+ * 1. 触发器高度档位与 Button / 单行 Input / Select 保持一致（sm=32 / md=36 默认 / lg=40px），最小宽 60px，
+ *    左右内边距与间距在 360px～760px 视口连续线性收缩（10px→5px、8px→4px；紧凑模式固定 5px），右侧 1em 主题线性日历图标，
+ *    单圈 1px 内描边与错误态（DESIGN.md 第 42.1 / 42.2 条）；
+ * 2. 用户要求支持两种触发方式并默认采用 icon 触发方式：
+ *    - triggerMode="icon"（默认）：仅点击右侧日历图标按钮展开浮层，左侧显示区域支持直接编辑时间文本；
+ *    - triggerMode="trigger"：点击整个触发器即可展开浮层；
+ * 3. 浮层采用用户确认的方案 C 变体：左侧无标题快捷选择列（118px，无预设自动隐藏），右侧单月日历（326×273px，
+ *    日期格 38×28px 宽大于高，列距 6px > 行距 3px，固定 6×7 = 42 格零跳动）；日期时间模式的「时间双公共 Select（左对齐）+ 确定按钮（固定右侧）」
+ *    位于日历列底栏同一行（32px 等高），不超出到左侧快捷区，且不展示冗长格式/时区/范围文案；
+ * 4. 用户要求（OPT-002 & DESIGN.md 第 99.5 条）：日期时间浮层属于高频效率菜单，打开 0ms 即时显示，
+ *    与菜单组件统一使用 120ms 关闭淡出（Ease-In 微缩放 + 透明度），逻辑态立即关闭，视觉节点淡出后卸载。
+ */
+
+export interface DateTimePresetRange {
+  start?: DateTimeInput;
+  end?: DateTimeInput;
+  startMs?: number | null;
+  endMs?: number | null;
+}
+
+export interface DateTimePreset {
+  id?: string;
+  label: string;
+  value?: DateTimeInput;
+  start?: DateTimeInput;
+  end?: DateTimeInput;
+  startMs?: number | null;
+  endMs?: number | null;
+  resolve?: () => DateTimeInput | DateTimePresetRange;
+}
+
+export interface DateTimePickerProps {
+  id?: string;
+  /** 模式：datetime（日期时间）/ date（单日期）/ date-range（日期区间） */
+  mode?: DateTimeMode;
+  /** 触发方式：icon（默认：左侧文本直接编辑、仅点右侧日历图标展开浮层）/ trigger（点击整块展开）；date-range 固定为 trigger */
+  triggerMode?: DateTimeTriggerMode;
+  /** 高度档位：sm=32px / md=36px（默认）/ lg=40px */
+  size?: DateTimeSize;
+  /** 紧凑水平内边距（5px） */
+  compact?: boolean;
+  /** 单值模式受控值（支持 Date / 时间戳 / 格式化字符串） */
+  value?: DateTimeInput;
+  /** 单值模式非受控初始值 */
+  defaultValue?: DateTimeInput;
+  /** 单值变更回调 */
+  onChange?: (valueMs: number | null, formatted: string) => void;
+  /** 日期范围模式受控起始时间戳 */
+  startMs?: number | null;
+  /** 日期范围模式受控结束时间戳 */
+  endMs?: number | null;
+  /** 日期范围模式非受控起始时间戳 */
+  defaultStartMs?: number | null;
+  /** 日期范围模式非受控结束时间戳 */
+  defaultEndMs?: number | null;
+  /** 日期范围变更回调 */
+  onRangeChange?: (startMs: number | null, endMs: number | null) => void;
+  /** 可选下限时间戳（毫秒） */
+  minMs?: number | null;
+  /** 可选上限时间戳（毫秒） */
+  maxMs?: number | null;
+  /** 左侧无标题快捷预设列 */
+  presets?: ReadonlyArray<DateTimePreset>;
+  placeholder?: string;
+  label?: string;
+  ariaLabel?: string;
+  disabled?: boolean;
+  /** 校验无效态：失焦显示错误边框，聚焦或展开时改为错误色单圈 1px 内描边（DESIGN.md 第 42.1 条） */
+  invalid?: boolean;
+  open?: boolean;
+  defaultOpen?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  side?: BasePopover.Positioner.Props["side"];
+  align?: BasePopover.Positioner.Props["align"];
+  /** 周起始日：1 为周一（默认，对齐既有 Harness 规范），0 为周日 */
+  weekStartsOn?: CalendarWeekStart;
+  className?: string;
+  popoverClassName?: string;
+  ref?: Ref<HTMLDivElement>;
+}
+
+const triggerSizeClasses: Record<DateTimeSize, string> = {
+  sm: "h-8 min-h-8 text-[length:var(--control-font-size-sm,12px)]",
+  md: "h-9 min-h-9 text-[length:var(--control-font-size-md,13px)]",
+  lg: "h-10 min-h-10 text-[length:var(--control-font-size-lg,14px)]",
+};
+
+function CalendarIcon({ className }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.75}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className={cn("h-[1em] w-[1em] shrink-0", className)}
+    >
+      <rect x={3} y={4.5} width={18} height={16.5} rx={2.5} />
+      <path d="M8 2.5v4M16 2.5v4M3 9.5h18" />
+    </svg>
+  );
+}
+
+function ClockIcon({ className }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.75}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className={cn("h-[1em] w-[1em] shrink-0", className)}
+    >
+      <circle cx={12} cy={12} r={9} />
+      <path d="M12 7v5l3 2" />
+    </svg>
+  );
+}
+
+function ChevronIcon({ direction, className }: { direction: "left" | "right" | "down"; className?: string }) {
+  const path = direction === "left" ? "m15 18-6-6 6-6" : direction === "right" ? "m9 6 6 6-6 6" : "m6 9 6 6 6-6";
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.8}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className={cn("h-4 w-4 shrink-0", className)}
+    >
+      <path d={path} />
+    </svg>
+  );
+}
+
+interface TimeUnitOption {
+  value: string;
+  label: string;
+  disabled: boolean;
+}
+
+/**
+ * 日历底栏专用的小时/分钟公共 Select（基于 Base UI Select，禁用原生 <select>），
+ * 固定 32px 高度与底栏「确定」按钮严格等高对齐，单列紧凑宽度确保 326px 日历列内不越界。
+ */
+function TimeUnitSelect({
+  ariaLabel,
+  value,
+  options,
+  onValueChange,
+}: {
+  ariaLabel: string;
+  value: string;
+  options: ReadonlyArray<TimeUnitOption>;
+  onValueChange: (nextValue: string) => void;
+}) {
+  const overlayZ = useOverlayZIndex();
+  const [unitOpen, setUnitOpen] = useState(false);
+  const unitTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const unitPopupRef = useRef<HTMLDivElement | null>(null);
+  const activeOption = options.find(opt => opt.value === value);
+
+  useOverlayRegistration(
+    unitOpen,
+    () => {
+      setUnitOpen(false);
+    },
+    {
+      kind: "menu",
+      containsNode: node => Boolean(unitPopupRef.current?.contains(node) || unitTriggerRef.current?.contains(node)),
+    },
+  );
+
+  return (
+    <BaseSelect.Root
+      open={unitOpen}
+      onOpenChange={setUnitOpen}
+      value={value}
+      onValueChange={next => {
+        if (typeof next === "string") onValueChange(next);
+      }}
+      modal={false}
+    >
+      <BaseSelect.Trigger
+        ref={unitTriggerRef}
+        aria-label={ariaLabel}
+        className={cn(
+          "elves-focus-ring inline-flex h-8 min-h-8 w-[72px] min-w-[64px] shrink-0 items-center justify-between gap-1",
+          "rounded-[var(--radius-control,8px)] border border-line bg-composer px-2 py-0 text-left text-fg",
+          "text-[length:var(--control-font-size-sm,12px)] leading-[1.2] tabular-nums whitespace-nowrap select-none cursor-pointer",
+          "transition-[background-color,border-color] duration-150 hover:bg-composer-hover",
+          "data-[popup-open]:outline data-[popup-open]:outline-1 data-[popup-open]:-outline-offset-1 data-[popup-open]:outline-focus-ring data-[popup-open]:border-transparent data-[popup-open]:bg-composer-hover",
+        )}
+      >
+        <BaseSelect.Value className="min-w-0 truncate">{activeOption ? activeOption.label : value}</BaseSelect.Value>
+        <BaseSelect.Icon className="inline-flex shrink-0 items-center justify-center text-muted">
+          <ChevronIcon direction="down" className="h-[13px] w-[13px]" />
+        </BaseSelect.Icon>
+      </BaseSelect.Trigger>
+      <BaseSelect.Portal>
+        <BaseSelect.Positioner side="bottom" align="start" sideOffset={4} collisionPadding={8} alignItemWithTrigger={false} className={overlayZ.nestedSelect}>
+          <BaseSelect.Popup
+            ref={unitPopupRef}
+            data-datetime-time-popup="true"
+            className={cn(
+              "elves-menu-popup flex max-h-[224px] w-[96px] flex-col overflow-hidden outline-none tabular-nums",
+              "font-sans text-[length:var(--menu-font-size,13px)] leading-[1.4]",
+            )}
+          >
+            <BaseSelect.List className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain">
+              {options.map(option => (
+                <BaseSelect.Item
+                  key={option.value}
+                  value={option.value}
+                  disabled={option.disabled}
+                  className={cn(
+                    "flex min-h-8 w-full shrink-0 items-center justify-between gap-1 rounded-[var(--radius-control,8px)] px-2 py-1",
+                    "text-left text-[length:var(--control-font-size-sm,12px)] text-fg select-none cursor-pointer outline-none",
+                    "data-[highlighted]:bg-hover data-[disabled]:opacity-35 data-[disabled]:cursor-not-allowed",
+                  )}
+                >
+                  <BaseSelect.ItemText className="truncate">{option.label}</BaseSelect.ItemText>
+                  <BaseSelect.ItemIndicator className="shrink-0 text-[11px] text-fg">✓</BaseSelect.ItemIndicator>
+                </BaseSelect.Item>
+              ))}
+            </BaseSelect.List>
+          </BaseSelect.Popup>
+        </BaseSelect.Positioner>
+      </BaseSelect.Portal>
+    </BaseSelect.Root>
+  );
+}
+
+function resolveSinglePresetMs(preset: DateTimePreset, mode: DateTimeMode): number | null {
+  const raw = typeof preset.resolve === "function" ? preset.resolve() : preset.value;
+  if (raw && typeof raw === "object" && !(raw instanceof Date)) return null;
+  return parseDateTimeMs(raw as DateTimeInput, mode);
+}
+
+function resolveRangePreset(preset: DateTimePreset): { startMs: number | null; endMs: number | null } {
+  const raw = typeof preset.resolve === "function" ? preset.resolve() : preset;
+  if (!raw || typeof raw !== "object" || raw instanceof Date) return { startMs: null, endMs: null };
+  const rangeLike = raw as DateTimePresetRange;
+  return {
+    startMs: parseDateTimeMs(rangeLike.start ?? rangeLike.startMs ?? null, "date"),
+    endMs: parseDateTimeMs(rangeLike.end ?? rangeLike.endMs ?? null, "date"),
+  };
+}
+
+function isRangeOutOfBounds(startMs: number | null, endMs: number | null, minMs?: number | null, maxMs?: number | null): boolean {
+  const startOut =
+    startMs != null && ((minMs != null && Number.isFinite(minMs) && startMs < minMs) || (maxMs != null && Number.isFinite(maxMs) && startMs > maxMs));
+  const endOut = endMs != null && ((minMs != null && Number.isFinite(minMs) && endMs < minMs) || (maxMs != null && Number.isFinite(maxMs) && endMs > maxMs));
+  return Boolean(startOut || endOut);
+}
+
+const presetItemClass = cn(
+  "elves-focus-ring flex min-h-8 w-full items-center rounded-[var(--radius-control,8px)] border-0 bg-transparent px-2 py-[5px]",
+  "text-left text-[length:var(--control-font-size-md,13px)] leading-[1.3] text-fg whitespace-nowrap select-none cursor-pointer",
+  "hover:enabled:bg-control-hover disabled:opacity-35 disabled:cursor-not-allowed",
+  "max-[760px]:min-h-[26px] max-[760px]:w-auto max-[760px]:border max-[760px]:border-line max-[760px]:bg-bg max-[760px]:py-0 max-[760px]:text-[length:var(--control-font-size-sm,12px)]",
+);
+
+/** 用户要求（方案 C）：快捷按钮放在日历左侧（宽 118px），不显示“快捷选择”标题；无预设时自动隐藏左侧栏。 */
+function DateTimePresetRail({
+  presets,
+  mode,
+  placeholder,
+  minMs,
+  maxMs,
+  onSelectSingle,
+  onSelectRange,
+}: {
+  presets: ReadonlyArray<DateTimePreset>;
+  mode: DateTimeMode;
+  placeholder: string;
+  minMs: number | null;
+  maxMs: number | null;
+  onSelectSingle: (ms: number) => void;
+  onSelectRange: (startMs: number | null, endMs: number | null) => void;
+}) {
+  if (presets.length === 0) return null;
+  const isRange = mode === "date-range";
+
+  return (
+    <div
+      data-datetime-presets="true"
+      className={cn(
+        "flex w-[118px] shrink-0 flex-col gap-[3px] border-r border-line px-2 py-3",
+        "bg-[color-mix(in_srgb,var(--side)_60%,var(--bg))]",
+        "max-[760px]:w-full max-[760px]:flex-row max-[760px]:flex-wrap max-[760px]:items-center max-[760px]:gap-[6px] max-[760px]:border-r-0 max-[760px]:border-b max-[760px]:px-3 max-[760px]:py-2",
+      )}
+    >
+      {presets.map((preset, index) => {
+        const key = preset.id || `${preset.label}-${index}`;
+        if (isRange) {
+          const range = resolveRangePreset(preset);
+          const presetDisabled = isRangeOutOfBounds(range.startMs, range.endMs, minMs, maxMs);
+          return (
+            <button
+              key={key}
+              type="button"
+              disabled={presetDisabled}
+              title={`${preset.label}（${formatRangeDisplay(range.startMs, range.endMs, placeholder)}）`}
+              onClick={() => {
+                if (!presetDisabled) onSelectRange(range.startMs, range.endMs);
+              }}
+              className={presetItemClass}
+            >
+              <span className="truncate">{preset.label}</span>
+            </button>
+          );
+        }
+
+        const targetMs = resolveSinglePresetMs(preset, mode);
+        const presetDisabled =
+          targetMs == null || (minMs != null && Number.isFinite(minMs) && targetMs < minMs) || (maxMs != null && Number.isFinite(maxMs) && targetMs > maxMs);
+        return (
+          <button
+            key={key}
+            type="button"
+            disabled={presetDisabled}
+            title={targetMs != null ? `${preset.label}（${formatDisplayValue(targetMs, mode)}）` : preset.label}
+            onClick={() => {
+              if (!presetDisabled && targetMs != null) onSelectSingle(targetMs);
+            }}
+            className={presetItemClass}
+          >
+            <span className="truncate">{preset.label}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/** DESIGN.md 第 55 条：326×273px 单月日历面板，日期格 38×28px（宽大于高），水平列距 6px > 垂直行距 3px。 */
+function DateTimeCalendarPanel({
+  viewYear,
+  viewMonth,
+  weekStartsOn,
+  mode,
+  currentValueMs,
+  currentStartMs,
+  currentEndMs,
+  selectedYear,
+  selectedMonth,
+  selectedDay,
+  minMs,
+  maxMs,
+  dayButtonRefs,
+  onStepMonth,
+  onSelectDay,
+  onNavigateDay,
+}: {
+  viewYear: number;
+  viewMonth: number;
+  weekStartsOn: CalendarWeekStart;
+  mode: DateTimeMode;
+  currentValueMs: number | null;
+  currentStartMs: number | null;
+  currentEndMs: number | null;
+  selectedYear: number;
+  selectedMonth: number;
+  selectedDay: number;
+  minMs: number | null;
+  maxMs: number | null;
+  dayButtonRefs: RefObject<Map<string, HTMLButtonElement>>;
+  onStepMonth: (delta: number) => void;
+  onSelectDay: (year: number, month: number, day: number, dayMs: number) => void;
+  onNavigateDay: (nextDate: Date) => void;
+}) {
+  const isRange = mode === "date-range";
+  const today = new Date();
+  const todayYear = today.getFullYear();
+  const todayMonth = today.getMonth();
+  const todayDay = today.getDate();
+
+  const weekdayLabels = weekStartsOn === 1 ? CALENDAR_WEEKDAY_LABELS_MONDAY : CALENDAR_WEEKDAY_LABELS_SUNDAY;
+  const calendarCells = useMemo(() => buildCalendarMonthGrid(viewYear, viewMonth, weekStartsOn), [viewYear, viewMonth, weekStartsOn]);
+  const calendarWeeks = useMemo(() => Array.from({ length: 6 }, (_, rowIdx) => calendarCells.slice(rowIdx * 7, rowIdx * 7 + 7)), [calendarCells]);
+
+  const handleDayKeyDown = (event: KeyboardEvent<HTMLButtonElement>, cellYear: number, cellMonth: number, cellDay: number, cellWeekday: number) => {
+    if (event.nativeEvent.isComposing) return;
+    let nextDate: Date | null = null;
+    if (event.key === "ArrowLeft") nextDate = new Date(cellYear, cellMonth, cellDay - 1);
+    else if (event.key === "ArrowRight") nextDate = new Date(cellYear, cellMonth, cellDay + 1);
+    else if (event.key === "ArrowUp") nextDate = new Date(cellYear, cellMonth, cellDay - 7);
+    else if (event.key === "ArrowDown") nextDate = new Date(cellYear, cellMonth, cellDay + 7);
+    else if (event.key === "PageUp") nextDate = new Date(cellYear, cellMonth - 1, cellDay);
+    else if (event.key === "PageDown") nextDate = new Date(cellYear, cellMonth + 1, cellDay);
+    else if (event.key === "Home") {
+      const offset = weekStartsOn === 1 ? (cellWeekday + 6) % 7 : cellWeekday;
+      nextDate = new Date(cellYear, cellMonth, cellDay - offset);
+    } else if (event.key === "End") {
+      const offset = weekStartsOn === 1 ? 6 - ((cellWeekday + 6) % 7) : 6 - cellWeekday;
+      nextDate = new Date(cellYear, cellMonth, cellDay + offset);
+    }
+    if (!nextDate) return;
+    event.preventDefault();
+    onNavigateDay(nextDate);
+  };
+
+  return (
+    <div className="flex w-[326px] flex-col p-3 max-[760px]:w-full">
+      <div className="mb-2 flex h-[30px] items-center justify-between gap-[6px]">
+        <button
+          type="button"
+          aria-label="上个月"
+          onClick={() => onStepMonth(-1)}
+          className="elves-focus-ring inline-grid h-[30px] w-[30px] place-items-center rounded-[6px] border-0 bg-transparent p-0 text-muted cursor-pointer select-none hover:bg-control-hover hover:text-fg"
+        >
+          <ChevronIcon direction="left" />
+        </button>
+        <span className="text-[length:var(--control-font-size-md,13px)] font-semibold text-fg select-none">
+          {viewYear} 年 {viewMonth + 1} 月
+        </span>
+        <button
+          type="button"
+          aria-label="下个月"
+          onClick={() => onStepMonth(1)}
+          className="elves-focus-ring inline-grid h-[30px] w-[30px] place-items-center rounded-[6px] border-0 bg-transparent p-0 text-muted cursor-pointer select-none hover:bg-control-hover hover:text-fg"
+        >
+          <ChevronIcon direction="right" />
+        </button>
+      </div>
+
+      {/* 响应式 7 列网格：在 326px 日历列内每格精确 38×28px，超窄屏（<342px）等比收缩不裁切周日列；遵循 ARIA grid/row/gridcell 语义 */}
+      <div role="grid" aria-label={`${viewYear} 年 ${viewMonth + 1} 月`} className="flex flex-col">
+        <div role="row" className="mb-[6px] grid grid-cols-7 gap-x-[6px]">
+          {weekdayLabels.map(dayName => (
+            <span
+              key={dayName}
+              role="columnheader"
+              className="grid h-5 min-w-0 place-items-center text-[length:var(--menu-description-font-size,11px)] font-medium text-muted select-none"
+            >
+              {dayName}
+            </span>
+          ))}
+        </div>
+
+        <div className="flex flex-col gap-y-[3px]">
+          {calendarWeeks.map((week, weekIdx) => (
+            <div key={week[0]?.dateKey ?? `week-${weekIdx}`} role="row" className="grid grid-cols-7 gap-x-[6px]">
+              {week.map(cell => {
+                const isToday = cell.year === todayYear && cell.month === todayMonth && cell.day === todayDay;
+                const isSelected = isRange
+                  ? (currentStartMs != null && cell.dayMs === currentStartMs) || (currentEndMs != null && cell.dayMs === currentEndMs)
+                  : currentValueMs != null && cell.year === selectedYear && cell.month === selectedMonth && cell.day === selectedDay;
+                const isInRange = isRange && currentStartMs != null && currentEndMs != null && cell.dayMs > currentStartMs && cell.dayMs < currentEndMs;
+                const allowed = isDayAllowed(cell.year, cell.month, cell.day, minMs, maxMs);
+
+                return (
+                  <div key={cell.dateKey} role="gridcell" className="flex min-w-0 items-center justify-center">
+                    <button
+                      ref={node => {
+                        if (node) dayButtonRefs.current.set(cell.dateKey, node);
+                        else dayButtonRefs.current.delete(cell.dateKey);
+                      }}
+                      type="button"
+                      disabled={!allowed}
+                      data-date={cell.dateKey}
+                      data-outside={cell.outside ? "true" : undefined}
+                      data-today={isToday ? "true" : undefined}
+                      data-selected={isSelected ? "true" : undefined}
+                      data-in-range={isInRange ? "true" : undefined}
+                      aria-label={`${cell.year}年${cell.month + 1}月${cell.day}日`}
+                      aria-pressed={isSelected}
+                      onClick={() => {
+                        if (allowed) onSelectDay(cell.year, cell.month, cell.day, cell.dayMs);
+                      }}
+                      onKeyDown={event => handleDayKeyDown(event, cell.year, cell.month, cell.day, cell.weekday)}
+                      className={cn(
+                        "elves-focus-ring inline-flex h-[28px] w-full max-w-[38px] min-w-0 items-center justify-center rounded-[6px] border-0 bg-transparent p-0",
+                        "text-[length:var(--control-font-size-sm,12px)] leading-none text-fg select-none cursor-pointer",
+                        cell.outside && !isSelected && "text-muted opacity-55",
+                        !isSelected && allowed && "hover:bg-control-hover",
+                        isToday && !isSelected && "font-semibold shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--focus-ring)_65%,transparent)]",
+                        isInRange && !isSelected && "bg-[color-mix(in_srgb,var(--accent-solid,var(--focus-ring))_16%,transparent)] text-fg",
+                        isSelected && "bg-button-bg text-button-fg font-semibold opacity-100 hover:bg-button-hover",
+                        !allowed && "opacity-28 cursor-not-allowed",
+                      )}
+                    >
+                      {cell.day}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** 日历列底栏（严格位于右侧 326px 日历列内部，绝不侵入左侧快捷列，双时间 Select 与确定按钮均 32px 等高）。 */
+/*
+ * 用户要求：时间选择使用公共 Select 组件（禁用原生 <select>），与“确定”按钮同一底栏且严格限定在日历列宽内，
+ * 时间左对齐、确定按钮固定右侧，全部 32px 等高，不展示冗长格式/时区/范围文案。
+ */
+function DateTimePopoverFooter({
+  mode,
+  selectedHour,
+  selectedMinute,
+  hourOptions,
+  minuteOptions,
+  currentStartMs,
+  currentEndMs,
+  placeholder,
+  onHourChange,
+  onMinuteChange,
+  onClearRange,
+  onConfirm,
+}: {
+  mode: DateTimeMode;
+  selectedHour: number;
+  selectedMinute: number;
+  hourOptions: ReadonlyArray<TimeUnitOption>;
+  minuteOptions: ReadonlyArray<TimeUnitOption>;
+  currentStartMs: number | null;
+  currentEndMs: number | null;
+  placeholder: string;
+  onHourChange: (nextHour: number) => void;
+  onMinuteChange: (nextMinute: number) => void;
+  onClearRange: () => void;
+  onConfirm: () => void;
+}) {
+  if (mode === "datetime") {
+    return (
+      <div className="flex items-center justify-between gap-2 border-t border-line bg-[color-mix(in_srgb,var(--side)_45%,var(--bg))] px-3 py-[10px]">
+        <div className="inline-flex min-w-0 items-center gap-[6px]">
+          <span className="inline-flex shrink-0 items-center gap-1 text-[length:var(--control-font-size-sm,12px)] font-medium text-muted whitespace-nowrap select-none">
+            <ClockIcon />
+            <span>时间</span>
+          </span>
+          <div className="inline-flex items-center gap-1">
+            <TimeUnitSelect
+              ariaLabel="选择小时"
+              value={String(selectedHour)}
+              options={hourOptions}
+              onValueChange={nextStr => {
+                const nextHour = Number(nextStr);
+                if (Number.isInteger(nextHour)) onHourChange(nextHour);
+              }}
+            />
+            <span aria-hidden="true" className="text-[length:var(--control-font-size-md,13px)] font-semibold text-muted select-none">
+              :
+            </span>
+            <TimeUnitSelect
+              ariaLabel="选择分钟"
+              value={String(selectedMinute)}
+              options={minuteOptions}
+              onValueChange={nextStr => {
+                const nextMinute = Number(nextStr);
+                if (Number.isInteger(nextMinute)) onMinuteChange(nextMinute);
+              }}
+            />
+          </div>
+        </div>
+        <Button variant="primary" size="sm" aria-label="确定选择的时间" onClick={onConfirm}>
+          确定
+        </Button>
+      </div>
+    );
+  }
+
+  if (mode === "date-range") {
+    const summary = formatRangeDisplay(currentStartMs, currentEndMs, placeholder);
+    return (
+      <div className="flex items-center justify-between gap-[10px] border-t border-line bg-[color-mix(in_srgb,var(--side)_45%,var(--bg))] px-3 py-[10px]">
+        <span title={summary} className="min-w-0 flex-1 truncate text-[length:var(--control-font-size-sm,12px)] text-muted">
+          {summary}
+        </span>
+        <div className="inline-flex shrink-0 items-center gap-[6px]">
+          <Button variant="secondary" size="sm" aria-label="清空日期范围" disabled={currentStartMs == null && currentEndMs == null} onClick={onClearRange}>
+            清空
+          </Button>
+          <Button variant="primary" size="sm" aria-label="确定选择的日期范围" onClick={onConfirm}>
+            确定
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
+  return null;
+}
+
+/** 统一日期时间触发器（icon 模式：左侧文本直接编辑 + 右侧方案 C 透明日历按钮；trigger 模式：整块按钮触发）。 */
+function DateTimeTrigger({
+  id,
+  controlId,
+  triggerMode,
+  size,
+  compact,
+  disabled,
+  isInvalid,
+  isOpen,
+  inputFocused,
+  inputText,
+  displayText,
+  placeholder,
+  ariaLabel,
+  className,
+  setContainerRef,
+  iconButtonRef,
+  triggerButtonRef,
+  onInputFocus,
+  onInputBlur,
+  onInputChange,
+  onInputKeyDown,
+  onTriggerArrowOpen,
+}: {
+  id?: string;
+  controlId: string;
+  triggerMode: DateTimeTriggerMode;
+  size: DateTimeSize;
+  compact: boolean;
+  disabled: boolean;
+  isInvalid: boolean;
+  isOpen: boolean;
+  inputFocused: boolean;
+  inputText: string;
+  displayText: string;
+  placeholder: string;
+  ariaLabel: string;
+  className?: string;
+  setContainerRef: (node: HTMLDivElement | null) => void;
+  iconButtonRef: RefObject<HTMLButtonElement | null>;
+  triggerButtonRef: RefObject<HTMLButtonElement | null>;
+  onInputFocus: () => void;
+  onInputBlur: (event: FocusEvent<HTMLInputElement>) => void;
+  onInputChange: (event: ChangeEvent<HTMLInputElement>) => void;
+  onInputKeyDown: (event: KeyboardEvent<HTMLInputElement>) => void;
+  onTriggerArrowOpen: (event: KeyboardEvent<HTMLButtonElement>) => void;
+}) {
+  const triggerActiveRing = isOpen || inputFocused;
+  const padX = compact ? "5px" : "var(--ui-control-pad-x, 10px)";
+  const isEmpty = !displayText;
+
+  // DESIGN.md 第 42.1 / 42.2 条：外框统一承接单一 1px 内描边，错误态聚焦改用错误色单圈描边且绝不双框
+  const triggerOutlineClass = isInvalid
+    ? triggerActiveRing
+      ? "outline outline-1 -outline-offset-1 outline-danger border-transparent"
+      : "border-danger"
+    : triggerActiveRing
+      ? "outline outline-1 -outline-offset-1 outline-focus-ring border-transparent"
+      : "border-line";
+
+  if (triggerMode === "icon") {
+    return (
+      <div
+        ref={setContainerRef}
+        id={id}
+        data-trigger-mode="icon"
+        data-size={size}
+        data-disabled={disabled ? "true" : undefined}
+        data-invalid={isInvalid ? "true" : undefined}
+        data-empty={!inputText.trim() ? "true" : "false"}
+        className={cn(
+          "relative inline-flex w-full min-w-[60px] max-w-full items-center",
+          "rounded-[var(--radius-control,8px)] border bg-composer text-fg font-sans leading-[1.2] tabular-nums",
+          "transition-[background-color,border-color,opacity] duration-150",
+          !disabled && !triggerActiveRing && "hover:bg-composer-hover",
+          disabled && "opacity-45 cursor-not-allowed",
+          triggerSizeClasses[size],
+          triggerOutlineClass,
+          className,
+        )}
+      >
+        <input
+          id={`${controlId}-input`}
+          type="text"
+          value={inputText}
+          placeholder={placeholder}
+          disabled={disabled}
+          autoComplete="off"
+          spellCheck={false}
+          aria-label={ariaLabel}
+          aria-invalid={isInvalid || undefined}
+          onFocus={onInputFocus}
+          onBlur={onInputBlur}
+          onChange={onInputChange}
+          onKeyDown={onInputKeyDown}
+          style={{ paddingLeft: padX }}
+          className={cn(
+            "h-full min-h-0 min-w-0 flex-1 border-0 bg-transparent pr-0 text-inherit font-inherit text-[length:inherit]",
+            "leading-[1.2] tabular-nums outline-none shadow-none placeholder:text-muted disabled:cursor-not-allowed",
+          )}
+        />
+        {/* 方案 C 纯净透明无底框日历图标按钮，保持 ≥32px × 全高透明热区 */}
+        <BasePopover.Trigger
+          ref={iconButtonRef}
+          type="button"
+          disabled={disabled}
+          aria-label={`打开${ariaLabel}选择器`}
+          aria-haspopup="dialog"
+          onKeyDown={onTriggerArrowOpen}
+          style={{ paddingRight: padX }}
+          className={cn(
+            "elves-focus-ring relative inline-flex h-full min-w-8 shrink-0 items-center justify-center py-0 pl-2",
+            "border-0 bg-transparent text-muted cursor-pointer select-none touch-manipulation",
+            "transition-[color,opacity] duration-150 hover:enabled:text-fg active:enabled:opacity-70",
+            isOpen && "text-fg",
+            "disabled:cursor-not-allowed",
+          )}
+        >
+          <CalendarIcon />
+        </BasePopover.Trigger>
+      </div>
+    );
+  }
+
+  return (
+    <div ref={setContainerRef} className={cn("inline-flex w-full min-w-[60px] max-w-full", className)}>
+      <BasePopover.Trigger
+        ref={triggerButtonRef}
+        id={id}
+        type="button"
+        disabled={disabled}
+        aria-label={ariaLabel}
+        aria-haspopup="dialog"
+        aria-invalid={isInvalid || undefined}
+        data-trigger-mode="trigger"
+        data-size={size}
+        data-empty={isEmpty ? "true" : "false"}
+        onKeyDown={onTriggerArrowOpen}
+        style={{ paddingLeft: padX, paddingRight: padX }}
+        className={cn(
+          "elves-focus-ring relative inline-flex w-full min-w-[60px] max-w-full items-center justify-between gap-[var(--ui-select-gap,8px)]",
+          "rounded-[var(--radius-control,8px)] border bg-composer py-0 text-left text-fg font-sans leading-[1.2] tabular-nums whitespace-nowrap",
+          "select-none touch-manipulation cursor-pointer transition-[background-color,border-color,opacity] duration-150",
+          !disabled && !isOpen && "hover:bg-composer-hover",
+          isOpen && "bg-composer-hover",
+          disabled && "opacity-45 cursor-not-allowed",
+          triggerSizeClasses[size],
+          triggerOutlineClass,
+        )}
+      >
+        <span className={cn("min-w-0 flex-1 truncate leading-[1.2]", isEmpty && "text-muted")}>{isEmpty ? placeholder : displayText}</span>
+        <CalendarIcon className={cn("text-muted", isOpen && "text-fg")} />
+      </BasePopover.Trigger>
+    </div>
+  );
+}
+
+interface SnapshotState {
+  valueMs: number | null;
+  startMs: number | null;
+  endMs: number | null;
+  inputText: string;
+}
+
+export function DateTimePicker({
+  id,
+  mode = "datetime",
+  // 用户要求默认采用 icon 触发模式：左侧支持直接键入修改时间，仅点击右侧图标按钮打开浮层。
+  triggerMode = "icon",
+  size = "md",
+  compact = false,
+  value,
+  defaultValue = null,
+  onChange,
+  startMs,
+  endMs,
+  defaultStartMs = null,
+  defaultEndMs = null,
+  onRangeChange,
+  minMs = null,
+  maxMs = null,
+  presets = [],
+  placeholder,
+  label = "选择日期时间",
+  ariaLabel,
+  disabled = false,
+  invalid = false,
+  open,
+  defaultOpen = false,
+  onOpenChange,
+  side = "bottom",
+  align = "start",
+  weekStartsOn = 1,
+  className,
+  popoverClassName,
+  ref,
+}: DateTimePickerProps) {
+  const overlayZ = useOverlayZIndex();
+  const safeMode = normalizeDateTimeMode(mode);
+  const isRange = safeMode === "date-range";
+  // 日期范围模式以整块触发器展示区间摘要，固定使用 trigger 模式展开浮层（对齐 assets/harness/ui/datetime.js）。
+  const safeTriggerMode: DateTimeTriggerMode = isRange ? "trigger" : normalizeDateTimeTriggerMode(triggerMode);
+  const safeSize = normalizeDateTimeSize(size);
+  const resolvedAria = ariaLabel ?? label;
+  const resolvedPlaceholder = placeholder || (isRange ? "全部时间" : safeMode === "date" ? "YYYY-MM-DD" : "YYYY-MM-DD HH:mm");
+  const generatedId = useId();
+  const controlId = id || generatedId;
+  const effectiveGranularity: "date" | "datetime" = isRange || safeMode === "date" ? "date" : "datetime";
+
+  const isSingleControlled = value !== undefined;
+  const isRangeControlled = startMs !== undefined || endMs !== undefined;
+  const isOpenControlled = open !== undefined;
+
+  const parsedControlledValue = useMemo(
+    () => (isSingleControlled ? parseDateTimeMs(value, effectiveGranularity) : null),
+    [isSingleControlled, value, effectiveGranularity],
+  );
+  const [uncontrolledValueMs, setUncontrolledValueMs] = useState<number | null>(() => parseDateTimeMs(defaultValue, effectiveGranularity));
+  const currentValueMs = isSingleControlled ? parsedControlledValue : uncontrolledValueMs;
+
+  const parsedControlledStart = useMemo(() => (startMs === undefined ? null : parseDateTimeMs(startMs, "date")), [startMs]);
+  const parsedControlledEnd = useMemo(() => (endMs === undefined ? null : parseDateTimeMs(endMs, "date")), [endMs]);
+  const [uncontrolledStartMs, setUncontrolledStartMs] = useState<number | null>(() => parseDateTimeMs(defaultStartMs, "date"));
+  const [uncontrolledEndMs, setUncontrolledEndMs] = useState<number | null>(() => parseDateTimeMs(defaultEndMs, "date"));
+  const currentStartMs = isRangeControlled ? parsedControlledStart : uncontrolledStartMs;
+  const currentEndMs = isRangeControlled ? parsedControlledEnd : uncontrolledEndMs;
+
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(defaultOpen);
+  const currentOpen = isOpenControlled ? Boolean(open) : uncontrolledOpen;
+  const [inputText, setInputText] = useState<string>(() => formatDisplayValue(currentValueMs, safeMode));
+  const [inputFocused, setInputFocused] = useState(false);
+  const [textParseInvalid, setTextParseInvalid] = useState(false);
+
+  const initialAnchorMs = useMemo(() => {
+    const base = isRange ? (currentEndMs ?? currentStartMs) : currentValueMs;
+    if (base != null) return base;
+    return clampToBounds(Date.now(), minMs, maxMs, effectiveGranularity) ?? normalizeTimestamp(Date.now(), effectiveGranularity) ?? Date.now();
+  }, [isRange, currentEndMs, currentStartMs, currentValueMs, minMs, maxMs, effectiveGranularity]);
+
+  const initialDate = new Date(initialAnchorMs);
+  const [viewYear, setViewYear] = useState(initialDate.getFullYear());
+  const [viewMonth, setViewMonth] = useState(initialDate.getMonth());
+  const [pendingFocusDayKey, setPendingFocusDayKey] = useState("");
+
+  const triggerContainerRef = useRef<HTMLDivElement | null>(null);
+  const popupRef = useRef<HTMLDivElement | null>(null);
+  const iconButtonRef = useRef<HTMLButtonElement | null>(null);
+  const triggerButtonRef = useRef<HTMLButtonElement | null>(null);
+  const dayButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const snapshotRef = useRef<SnapshotState>({ valueMs: currentValueMs, startMs: currentStartMs, endMs: currentEndMs, inputText });
+  const prevOpenRef = useRef(currentOpen);
+
+  useEffect(() => {
+    if (!inputFocused) {
+      setInputText(formatDisplayValue(currentValueMs, safeMode));
+      setTextParseInvalid(false);
+    }
+  }, [currentValueMs, safeMode, inputFocused]);
+
+  // 受控 open 由外部置为 true 时同步当前视口月份与打开前草稿快照，防止停留在旧月份
+  useEffect(() => {
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = currentOpen;
+    if (!wasOpen && currentOpen) {
+      const syncedInputText = inputFocused ? inputText : formatDisplayValue(currentValueMs, safeMode);
+      snapshotRef.current = {
+        valueMs: currentValueMs,
+        startMs: currentStartMs,
+        endMs: currentEndMs,
+        inputText: syncedInputText,
+      };
+      if (!inputFocused) {
+        setInputText(syncedInputText);
+        setTextParseInvalid(false);
+      }
+      const targetMs =
+        (isRange ? (currentEndMs ?? currentStartMs) : currentValueMs) ?? clampToBounds(Date.now(), minMs, maxMs, effectiveGranularity) ?? Date.now();
+      const targetDate = new Date(targetMs);
+      setViewYear(targetDate.getFullYear());
+      setViewMonth(targetDate.getMonth());
+    }
+  }, [currentOpen, currentValueMs, currentStartMs, currentEndMs, effectiveGranularity, inputFocused, inputText, isRange, maxMs, minMs, safeMode]);
+
+  useEffect(() => {
+    if (!currentOpen || !pendingFocusDayKey) return;
+    const node = dayButtonRefs.current.get(pendingFocusDayKey);
+    if (node && !node.disabled) node.focus({ preventScroll: true });
+    setPendingFocusDayKey("");
+  }, [currentOpen, pendingFocusDayKey, viewYear, viewMonth]);
+
+  const setOpenState = (nextOpen: boolean) => {
+    if (!isOpenControlled) setUncontrolledOpen(nextOpen);
+    onOpenChange?.(nextOpen);
+  };
+
+  const restoreTriggerFocus = () => {
+    const target = safeTriggerMode === "icon" ? iconButtonRef.current : triggerButtonRef.current;
+    target?.focus({ preventScroll: true });
+  };
+
+  const emitSingleChange = (nextMs: number | null) => {
+    if (!isSingleControlled) setUncontrolledValueMs(nextMs);
+    onChange?.(nextMs, formatDisplayValue(nextMs, safeMode));
+  };
+
+  const emitRangeChange = (nextStart: number | null, nextEnd: number | null) => {
+    if (!isRangeControlled) {
+      setUncontrolledStartMs(nextStart);
+      setUncontrolledEndMs(nextEnd);
+    }
+    onRangeChange?.(nextStart, nextEnd);
+  };
+
+  const commitSingleMs = (candidateMs: number, { closeAfter = false }: { closeAfter?: boolean } = {}) => {
+    const clamped = clampToBounds(candidateMs, minMs, maxMs, safeMode);
+    if (clamped == null) return;
+    const nextDate = new Date(clamped);
+    setViewYear(nextDate.getFullYear());
+    setViewMonth(nextDate.getMonth());
+    setInputText(formatDisplayValue(clamped, safeMode));
+    setTextParseInvalid(false);
+    if (clamped !== currentValueMs) emitSingleChange(clamped);
+    if (closeAfter) {
+      setOpenState(false);
+      restoreTriggerFocus();
+    }
+  };
+
+  const commitRange = (nextStart: number | null, nextEnd: number | null, { syncView = false }: { syncView?: boolean } = {}) => {
+    const normalizedStart = nextStart == null ? null : clampToBounds(nextStart, minMs, maxMs, "date");
+    const normalizedEnd = nextEnd == null ? null : clampToBounds(nextEnd, minMs, maxMs, "date");
+    if (syncView && (normalizedEnd != null || normalizedStart != null)) {
+      const anchor = new Date((normalizedEnd ?? normalizedStart) as number);
+      setViewYear(anchor.getFullYear());
+      setViewMonth(anchor.getMonth());
+    }
+    if (normalizedStart !== currentStartMs || normalizedEnd !== currentEndMs) emitRangeChange(normalizedStart, normalizedEnd);
+  };
+
+  const handleOpenChange = (nextOpen: boolean, eventDetails?: BasePopover.Root.ChangeEventDetails) => {
+    if (disabled && nextOpen) return;
+    if (nextOpen) {
+      snapshotRef.current = { valueMs: currentValueMs, startMs: currentStartMs, endMs: currentEndMs, inputText };
+      const targetMs =
+        (isRange ? (currentEndMs ?? currentStartMs) : currentValueMs) ?? clampToBounds(Date.now(), minMs, maxMs, effectiveGranularity) ?? Date.now();
+      const targetDate = new Date(targetMs);
+      setViewYear(targetDate.getFullYear());
+      setViewMonth(targetDate.getMonth());
+      setOpenState(true);
+      return;
+    }
+
+    // DESIGN.md 第 113 条：按 Esc 关闭时恢复打开前快照并回焦触发器
+    if (eventDetails?.reason === "escape-key") {
+      const snap = snapshotRef.current;
+      if (isRange) {
+        if (snap.startMs !== currentStartMs || snap.endMs !== currentEndMs) emitRangeChange(snap.startMs, snap.endMs);
+      } else {
+        if (snap.valueMs !== currentValueMs) emitSingleChange(snap.valueMs);
+        setInputText(snap.inputText);
+        setTextParseInvalid(false);
+      }
+      setOpenState(false);
+      restoreTriggerFocus();
+      return;
+    }
+
+    setOpenState(false);
+  };
+
+  useOverlayRegistration(
+    currentOpen,
+    reason => {
+      if (reason === "escape" || reason === "escape-key") {
+        handleOpenChange(false, { reason: "escape-key" } as BasePopover.Root.ChangeEventDetails);
+      } else {
+        handleOpenChange(false);
+      }
+    },
+    {
+      kind: "popover",
+      containsNode: node => {
+        if (popupRef.current?.contains(node) || triggerContainerRef.current?.contains(node)) return true;
+        if (node instanceof Element && node.closest('[data-datetime-time-popup="true"]')) return true;
+        return false;
+      },
+    },
+  );
+
+  const applyDirectText = (rawText: string, normalizeOnValid: boolean) => {
+    if (disabled) return;
+    const raw = rawText.trim();
+    if (!raw) {
+      setTextParseInvalid(false);
+      if (currentValueMs !== null) emitSingleChange(null);
+      if (normalizeOnValid) setInputText("");
+      return;
+    }
+    const parsed = parseDateTimeMs(raw, safeMode);
+    if (parsed == null) {
+      if (normalizeOnValid) setTextParseInvalid(true);
+      return;
+    }
+    const clamped = clampToBounds(parsed, minMs, maxMs, safeMode);
+    if (clamped == null) return;
+    setTextParseInvalid(false);
+    const nextDate = new Date(clamped);
+    setViewYear(nextDate.getFullYear());
+    setViewMonth(nextDate.getMonth());
+    if (normalizeOnValid) setInputText(formatDisplayValue(clamped, safeMode));
+    if (clamped !== currentValueMs) emitSingleChange(clamped);
+  };
+
+  const handleInputChange = (event: ChangeEvent<HTMLInputElement>) => {
+    setInputText(event.target.value);
+    applyDirectText(event.target.value, false);
+  };
+
+  const handleInputBlur = (_event: FocusEvent<HTMLInputElement>) => {
+    setInputFocused(false);
+    applyDirectText(inputText, true);
+  };
+
+  const handleInputKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (disabled || event.nativeEvent.isComposing) return;
+    if (event.key === "Enter") {
+      event.preventDefault();
+      applyDirectText(inputText, true);
+    } else if (event.altKey && event.key === "ArrowDown") {
+      event.preventDefault();
+      if (!currentOpen) handleOpenChange(true);
+    }
+  };
+
+  const handleTriggerArrowOpen = (event: KeyboardEvent<HTMLButtonElement>) => {
+    if (disabled || event.nativeEvent.isComposing) return;
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      if (!currentOpen) handleOpenChange(true);
+    }
+  };
+
+  const selectedDate = new Date((isRange ? (currentEndMs ?? currentStartMs) : currentValueMs) ?? initialAnchorMs);
+  const selectedYear = selectedDate.getFullYear();
+  const selectedMonth = selectedDate.getMonth();
+  const selectedDay = selectedDate.getDate();
+  const selectedHour = selectedDate.getHours();
+  const selectedMinute = selectedDate.getMinutes();
+
+  const hourOptions = useMemo<TimeUnitOption[]>(
+    () =>
+      safeMode !== "datetime"
+        ? []
+        : Array.from({ length: 24 }, (_, hour) => ({
+            value: String(hour),
+            label: `${pad2(hour)} 时`,
+            disabled: !isHourAllowed(selectedYear, selectedMonth, selectedDay, hour, minMs, maxMs),
+          })),
+    [safeMode, selectedYear, selectedMonth, selectedDay, minMs, maxMs],
+  );
+
+  const minuteOptions = useMemo<TimeUnitOption[]>(
+    () =>
+      safeMode !== "datetime"
+        ? []
+        : Array.from({ length: 60 }, (_, minute) => ({
+            value: String(minute),
+            label: `${pad2(minute)} 分`,
+            disabled: !isMinuteAllowed(selectedYear, selectedMonth, selectedDay, selectedHour, minute, minMs, maxMs),
+          })),
+    [safeMode, selectedYear, selectedMonth, selectedDay, selectedHour, minMs, maxMs],
+  );
+
+  const isInvalid = Boolean(invalid || textParseInvalid);
+  const displayText = isRange
+    ? currentStartMs == null && currentEndMs == null
+      ? ""
+      : formatRangeDisplay(currentStartMs, currentEndMs, resolvedPlaceholder)
+    : formatDisplayValue(currentValueMs, safeMode);
+
+  const setContainerRef = (node: HTMLDivElement | null) => {
+    triggerContainerRef.current = node;
+    if (typeof ref === "function") ref(node);
+    else if (ref) ref.current = node;
+  };
+
+  return (
+    <BasePopover.Root open={currentOpen} onOpenChange={handleOpenChange} modal={false}>
+      <DateTimeTrigger
+        id={id}
+        controlId={controlId}
+        triggerMode={safeTriggerMode}
+        size={safeSize}
+        compact={compact}
+        disabled={disabled}
+        isInvalid={isInvalid}
+        isOpen={currentOpen}
+        inputFocused={inputFocused}
+        inputText={inputText}
+        displayText={displayText}
+        placeholder={resolvedPlaceholder}
+        ariaLabel={resolvedAria}
+        className={className}
+        setContainerRef={setContainerRef}
+        iconButtonRef={iconButtonRef}
+        triggerButtonRef={triggerButtonRef}
+        onInputFocus={() => setInputFocused(true)}
+        onInputBlur={handleInputBlur}
+        onInputChange={handleInputChange}
+        onInputKeyDown={handleInputKeyDown}
+        onTriggerArrowOpen={handleTriggerArrowOpen}
+      />
+
+      <BasePopover.Portal>
+        <BasePopover.Positioner anchor={triggerContainerRef} side={side} align={align} sideOffset={4} collisionPadding={8} className={overlayZ.menu}>
+          {/*
+           * 用户要求（OPT-002 & DESIGN.md 99.5）：日期时间浮层属于高频效率菜单，复用 .elves-menu-popup 实现
+           * 打开 0ms 即时显示，与菜单组件统一使用 120ms 关闭淡出（Ease-In 微缩放 + 透明度）；
+           * 逻辑态立即关闭，视觉节点淡出后卸载；覆盖内边距为 0 以对齐方案 C 贴边分栏分隔线。
+           */}
+          <BasePopover.Popup
+            ref={popupRef}
+            role="dialog"
+            aria-label={isRange ? "选择日期范围" : safeMode === "date" ? "选择日期" : "选择日期与时间"}
+            className={cn(
+              "elves-menu-popup flex w-max max-w-[calc(100vw-16px)] flex-col overflow-hidden p-0 outline-none tabular-nums",
+              "font-sans text-[length:var(--menu-font-size,13px)] leading-[1.4]",
+              popoverClassName,
+            )}
+          >
+            <div className="flex items-stretch max-[760px]:flex-col">
+              <DateTimePresetRail
+                presets={presets}
+                mode={safeMode}
+                placeholder={resolvedPlaceholder}
+                minMs={minMs}
+                maxMs={maxMs}
+                onSelectSingle={ms => commitSingleMs(ms, { closeAfter: safeMode === "date" })}
+                onSelectRange={(nextStart, nextEnd) => commitRange(nextStart, nextEnd, { syncView: true })}
+              />
+
+              <div className="flex w-[326px] flex-col max-[760px]:w-[min(326px,calc(100vw-16px))]">
+                <DateTimeCalendarPanel
+                  viewYear={viewYear}
+                  viewMonth={viewMonth}
+                  weekStartsOn={weekStartsOn}
+                  mode={safeMode}
+                  currentValueMs={currentValueMs}
+                  currentStartMs={currentStartMs}
+                  currentEndMs={currentEndMs}
+                  selectedYear={selectedYear}
+                  selectedMonth={selectedMonth}
+                  selectedDay={selectedDay}
+                  minMs={minMs}
+                  maxMs={maxMs}
+                  dayButtonRefs={dayButtonRefs}
+                  onStepMonth={delta => {
+                    const next = stepCalendarMonth(viewYear, viewMonth, delta);
+                    setViewYear(next.year);
+                    setViewMonth(next.month);
+                  }}
+                  onSelectDay={(year, month, day, dayMs) => {
+                    if (isRange) {
+                      if (currentStartMs == null || currentEndMs != null) commitRange(dayMs, null);
+                      else if (dayMs < currentStartMs) commitRange(dayMs, currentStartMs);
+                      else commitRange(currentStartMs, dayMs);
+                      return;
+                    }
+                    const candidate = new Date(
+                      year,
+                      month,
+                      day,
+                      safeMode === "date" ? 0 : selectedHour,
+                      safeMode === "date" ? 0 : selectedMinute,
+                      0,
+                      0,
+                    ).getTime();
+                    commitSingleMs(candidate, { closeAfter: safeMode === "date" });
+                  }}
+                  onNavigateDay={nextDate => {
+                    const ny = nextDate.getFullYear();
+                    const nm = nextDate.getMonth();
+                    const nd = nextDate.getDate();
+                    setViewYear(ny);
+                    setViewMonth(nm);
+                    setPendingFocusDayKey(`${ny}-${pad2(nm + 1)}-${pad2(nd)}`);
+                  }}
+                />
+
+                <DateTimePopoverFooter
+                  mode={safeMode}
+                  selectedHour={selectedHour}
+                  selectedMinute={selectedMinute}
+                  hourOptions={hourOptions}
+                  minuteOptions={minuteOptions}
+                  currentStartMs={currentStartMs}
+                  currentEndMs={currentEndMs}
+                  placeholder={resolvedPlaceholder}
+                  onHourChange={nextHour => commitSingleMs(new Date(selectedYear, selectedMonth, selectedDay, nextHour, selectedMinute, 0, 0).getTime())}
+                  onMinuteChange={nextMinute => commitSingleMs(new Date(selectedYear, selectedMonth, selectedDay, selectedHour, nextMinute, 0, 0).getTime())}
+                  onClearRange={() => commitRange(null, null)}
+                  onConfirm={() => {
+                    setOpenState(false);
+                    restoreTriggerFocus();
+                  }}
+                />
+              </div>
+            </div>
+          </BasePopover.Popup>
+        </BasePopover.Positioner>
+      </BasePopover.Portal>
+    </BasePopover.Root>
+  );
+}

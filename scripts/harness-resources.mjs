@@ -33,8 +33,11 @@ function extension(file) {
 
 export function harnessResourceForFile(file) {
   const contentType = harnessResourceContentTypes[extension(file)];
-  // 代理管理器拥有独立 Tauri 资源（dist/manager/），与 crates/elves-assets/build.rs 一致排除遗留的 management/ 目录。
-  if (!contentType || separatelyServedResources.includes(file) || file === "management" || file.startsWith("management/")) return null;
+  // 代理管理器拥有独立 Tauri 资源（dist/manager/），与 crates/elves-assets/build.rs 一致排除遗留的 management/ 目录；
+  // 同时排除构建期元数据 app/manifest.json，避免污染公开网页资源清单。
+  if (!contentType || separatelyServedResources.includes(file) || file === "management" || file.startsWith("management/") || file === "app/manifest.json") {
+    return null;
+  }
   return { route: file === "index.html" ? "/" : `/${file}`, file, contentType };
 }
 

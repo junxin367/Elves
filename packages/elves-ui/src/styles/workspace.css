@@ -1,0 +1,554 @@
+/*
+ * Elves 主工作区 React Island 样式入口（业界标准 Tailwind v4 + Base UI data-* 驱动）。
+ *
+ * 共存期零回归约束：
+ * 1. 按 Tailwind v4 模块化方式仅导入 theme.css 与 utilities.css，刻意跳过 tailwindcss/preflight.css，
+ *    避免覆盖 assets/harness/styles/tokens.css 的 @layer reset / @layer base，确保零像素偏移；
+ * 2. 严格落实 DESIGN.md 第 8.1 节（弹窗 220ms 弹入 / 165ms 弹出、高频效率菜单 OPT-002 0ms 开 / 120ms 退场）、
+ *    第 42.2 条（1px 内描边 Inside Stroke）与 UI-003（data-input-modality="pointer" 焦点规则）；
+ * 3. 全文件严格保持零强制覆盖声明，通过标准级联层序（@layer 与未分层覆盖区）解决优先级。
+ */
+/* 显式声明全站统一级联层序，确保 reset 永远最低、utilities 永远高于 reset 与 components，防止跨入口导入时 reset 反压 utilities。 */
+@layer reset, tokens, theme, base, components, layout, features, utilities, overrides;
+@import "tailwindcss/theme.css" layer(tokens);
+@import "tailwindcss/utilities.css" layer(utilities);
+@import "./theme.css";
+@source "..";
+
+@layer reset {
+  /* 跳过 Tailwind Preflight 后补齐按钮与排版标签基础重置（位于最低 @layer reset，不覆盖显式 border/bg/margin 工具类及 @layer components 下的 .markdown 排版） */
+  button {
+    border: 0 solid transparent;
+    background-color: transparent;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4,
+  h5,
+  h6,
+  p,
+  figure,
+  blockquote,
+  dl,
+  dd {
+    margin: 0;
+  }
+
+  ul,
+  ol {
+    margin: 0;
+    padding: 0;
+  }
+
+  hr {
+    border: 0;
+  }
+}
+
+@layer tokens {
+  /* 用户要求全部公共组件（Input / 带单位 Input / Select / Button / DateTime 等）统一采用 360px～760px 视口连续线性收缩算法：
+   * - 视口 >= 760px：--ui-narrow-unit = 1px（100% 桌面目标宽）、--ui-control-pad-x = 10px、紧凑间距 6px、Select 间距 8px；
+   * - 视口 360px～760px：无断点跳变，定宽控件从 100% 平滑线性收缩至 75%（下限仍由各自 min-width 兜底），水平内边距从 10px 平滑收缩至 5px；
+   * - 视口 <= 360px：锁定 0.75px（75%）与 5px 内边距，所有组件不缩小字号与高度并受 max-width:100% 约束；共享区块同时供代理管理器复用。 */
+  /* 用户要求（2026-12-09）：弹窗、遮罩层与顶部 Toast 统一引用 --motion-* 动效 Token（220ms 先快后慢弹入 / 165ms 先慢后快弹出）；
+   * 弹窗同步微缩放（0.96↔1）与透明度（0%↔100%），遮罩层仅纯透明度过渡防露底。 */
+  /* 用户要求控件与九类弹出菜单视觉层级对齐 Codex App；常驻分组菜单、额度、用量及取色器不接入弹出菜单规范。
+   * 默认字号对应界面 14px；实际整数结果由 appearance/apply.js 按 100% / 92.86% / 85.71% / 78.57% 一次四舍五入写入，
+   * --control-font-size-md 与 --menu-font-size 同档（92.86%），--control-font-size-sm 与 --menu-search-font-size 同档（85.71%）。
+   * 菜单行使用独立变量 --menu-item-height（桌面、窄窗与触屏统一 32px，满足 32×32px 触摸底线）与 5px 10px 内边距，
+   * 避免改动 --control-menu-height 影响菜单外按钮；大字号与多行说明仍允许自然撑高。 */
+  /* 用户要求同一菜单组内菜单项高度保持统一：无描述项可留空但不得缩小高度；
+   * --menu-item-described-height 按当前菜单主字号（1.4 行高）、主副间距（4px）、说明字号（1.5 行高）与上下内边距（各 5px）动态同步。 */
+  :where(:root) {
+    --motion-enter-ms: 220ms;
+    --motion-exit-ms: 165ms;
+    --motion-ease-enter: cubic-bezier(0.22, 1, 0.36, 1);
+    --motion-ease-exit: cubic-bezier(0.4, 0, 1, 1);
+    --motion-scale-from: 0.96;
+    --motion-shift-panel: 14px;
+    --duration-menu-exit: 120ms;
+    --ui-narrow-unit: calc(0.75px + (clamp(360px, 100vw, 760px) - 360px) / 1600);
+    --ui-control-pad-x: calc(5px + (clamp(360px, 100vw, 760px) - 360px) / 80);
+    --ui-control-gap-tight: calc(4px + (clamp(360px, 100vw, 760px) - 360px) / 200);
+    --ui-select-gap: calc(4px + (clamp(360px, 100vw, 760px) - 360px) / 100);
+    --control-font-size-lg: 14px;
+    --control-font-size-md: 13px;
+    --control-font-size-sm: 12px;
+    --menu-font-size: 13px;
+    --menu-description-font-size: 11px;
+    --menu-search-font-size: 12px;
+    --menu-padding: 4px;
+    --menu-item-height: 32px;
+    --menu-item-padding-block: 5px;
+    --menu-item-padding-inline: 10px;
+    --menu-item-gap: 8px;
+    --menu-label-gap: 4px;
+    --menu-item-described-height: calc(
+      var(--menu-font-size) * 1.4 + var(--menu-label-gap) + var(--menu-description-font-size) * 1.5 + var(--menu-item-padding-block) * 2
+    );
+    --overlay: rgba(0, 0, 0, 0.48);
+  }
+}
+
+@layer components {
+  /* 用户要求全系统统一参考 Codex App 滚动条颜色逻辑：
+   * 1) 默认态使用弱边框色 --scrollbar-thumb（对应 Codex --color-border / Elves --line，前景色 0.06+0.04*contrast 透明叠色）；
+   * 2) 悬停与拖拽激活态使用重边框色 --scrollbar-thumb-hover（对应 Codex --color-border-strong / Elves --line-heavy，
+   *    浅色 0.09+0.06*contrast、深色 0.12+0.06*contrast），轨道透明；
+   * 3) 高对比度辅助模式回退系统 CanvasText/Canvas；以 :where(*) 保持 0 特指度，避免子容器继承祖先 :hover 并允许局部覆盖。 */
+  :where(*) {
+    scrollbar-color: var(--scrollbar-thumb, var(--line)) transparent;
+  }
+
+  :where(*:hover, *:active) {
+    scrollbar-color: var(--scrollbar-thumb-hover, var(--line-heavy, var(--line))) transparent;
+  }
+
+  @media (prefers-contrast: more) {
+    :where(*),
+    :where(*:hover, *:active) {
+      scrollbar-color: CanvasText Canvas;
+    }
+  }
+
+  ::-webkit-scrollbar-track,
+  ::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+
+  /* 用户要求所有实例 Select 的入口和下拉项统一“彩色品牌图标 + 名称”；1em 与当前字号等大，箭头仍用原来的 12px。
+   * Claude 使用原品牌橙色，Codex 深色纯白、浅色跟随前景保证可见；颜色只作用于图标，不染名称、箭头或选中勾号。 */
+  [data-backend="claude"] {
+    color: #d97757;
+  }
+
+  [data-backend="antigravity"] {
+    color: #3186ff;
+  }
+
+  [data-backend="codex"] {
+    color: var(--text);
+  }
+
+  :root[data-theme="dark"] [data-backend="codex"],
+  .dark [data-backend="codex"] {
+    color: #ffffff;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]):not(.light) [data-backend="codex"] {
+      color: #ffffff;
+    }
+  }
+
+  /* 共用文件类型图标浅深主题自动配色（供 FileIcon 在文件列表与普通文件标签复用） */
+  .elves-file-icon {
+    color: var(--file-icon-light, currentColor);
+  }
+
+  :root[data-theme="dark"] .elves-file-icon,
+  .dark .elves-file-icon {
+    color: var(--file-icon-dark, var(--file-icon-light, currentColor));
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]):not(.light) .elves-file-icon {
+      color: var(--file-icon-dark, var(--file-icon-light, currentColor));
+    }
+  }
+
+  /* 用户要求（OPT-002 & DESIGN.md 99.5）：菜单属于高频使用效率功能，触发打开必须 0ms 零延迟即时显示（不播放入场动画），
+   * 仅关闭时保持 120ms 快速退场（--duration-menu-exit: 120ms），采用先慢后快 Ease-In（--motion-ease-exit）同步微缩放（1→0.96）、
+   * 沿触发方向轻位移（--menu-exit-shift）与透明度（100%→0%），退场期间立即 pointer-events: none 不阻塞后续操作；
+   * 遵循 prefers-reduced-motion: reduce 立即关闭不等待动画。 */
+  .elves-menu-popup {
+    background: var(--control-bg, var(--bg));
+    color: var(--text);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-popup, 12px);
+    box-shadow: var(--menu-shadow);
+    padding: var(--menu-padding, 4px);
+    transform-origin: center top;
+    --menu-exit-shift: -4px;
+    opacity: 1;
+    transform: scale(1) translateY(0);
+    transition: none;
+    will-change: opacity, transform;
+  }
+
+  .elves-menu-popup[data-side="top"],
+  .elves-menu-popup[data-direction="up"] {
+    transform-origin: center bottom;
+    --menu-exit-shift: 4px;
+  }
+
+  .elves-menu-popup[data-direction="right"] {
+    transform-origin: left top;
+  }
+
+  .elves-menu-popup[data-direction="left"] {
+    transform-origin: right top;
+  }
+
+  .elves-menu-popup[data-ending-style],
+  .elves-menu-popup.ui-menu-closing[data-menu-closing="true"] {
+    opacity: 0;
+    transform: scale(var(--motion-scale-from, 0.96)) translateY(var(--menu-exit-shift, -4px));
+    pointer-events: none;
+    transition:
+      opacity var(--duration-menu-exit, 120ms) var(--motion-ease-exit, cubic-bezier(0.4, 0, 1, 1)),
+      transform var(--duration-menu-exit, 120ms) var(--motion-ease-exit, cubic-bezier(0.4, 0, 1, 1));
+  }
+
+  /* DESIGN.md 第 99.1-99.3 条：模态弹窗 220ms Ease-Out 弹入、165ms Ease-In 弹出，遮罩层仅纯透明度过渡。
+   * 直接引用运行时变量 var(--overlay)（已在 @layer tokens 兜底），禁止写 inline fallback 防止 Vite/Tailwind 编译期将其静态折叠为硬编码色值而覆盖 manager-theme.css 的浅/深色遮罩。 */
+  .elves-dialog-backdrop {
+    background: var(--overlay);
+    opacity: 1;
+    transition: opacity var(--motion-enter-ms, 220ms) var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  .elves-dialog-backdrop[data-starting-style] {
+    opacity: 0;
+  }
+
+  .elves-dialog-backdrop[data-ending-style] {
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity var(--motion-exit-ms, 165ms) var(--motion-ease-exit, cubic-bezier(0.4, 0, 1, 1));
+  }
+
+  .elves-dialog-popup {
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    box-shadow: var(--confirmation-shadow);
+    opacity: 1;
+    transform: scale(1);
+    transition:
+      opacity var(--motion-enter-ms, 220ms) var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1)),
+      transform var(--motion-enter-ms, 220ms) var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  .elves-dialog-popup[data-starting-style] {
+    opacity: 0;
+    transform: scale(var(--motion-scale-from, 0.96));
+  }
+
+  .elves-dialog-popup[data-ending-style] {
+    opacity: 0;
+    transform: scale(var(--motion-scale-from, 0.96));
+    pointer-events: none;
+    transition:
+      opacity var(--motion-exit-ms, 165ms) var(--motion-ease-exit, cubic-bezier(0.4, 0, 1, 1)),
+      transform var(--motion-exit-ms, 165ms) var(--motion-ease-exit, cubic-bezier(0.4, 0, 1, 1));
+  }
+
+  /* DESIGN.md 第 57 条：Tooltip 主题色浮层 */
+  .elves-tooltip-popup {
+    background: var(--tooltip-bg);
+    color: var(--tooltip-text);
+    border-radius: 6px;
+    padding: 4px 8px;
+    font-size: var(--menu-description-font-size, 11px);
+    line-height: 1.4;
+    box-shadow: var(--menu-shadow);
+    opacity: 1;
+    transform: scale(1);
+    transition:
+      opacity 150ms var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1)),
+      transform 150ms var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  .elves-tooltip-popup[data-starting-style],
+  .elves-tooltip-popup[data-ending-style] {
+    opacity: 0;
+    transform: scale(var(--motion-scale-from, 0.96));
+  }
+
+  /* DESIGN.md 普通 Input 规则：数字输入框统一隐藏浏览器原生上下微调按钮（spin button） */
+  .elves-number-input {
+    font-variant-numeric: tabular-nums;
+    appearance: textfield;
+    -moz-appearance: textfield;
+  }
+
+  .elves-number-input::-webkit-inner-spin-button,
+  .elves-number-input::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    appearance: none;
+    margin: 0;
+  }
+
+  /* 搜索输入框隐藏浏览器原生清除按钮，统一由纯净透明清除按钮承接 */
+  .elves-search-input::-webkit-search-cancel-button {
+    -webkit-appearance: none;
+    appearance: none;
+  }
+
+  .elves-search-input::-ms-clear,
+  .elves-search-input::-ms-reveal {
+    display: none;
+  }
+
+  /* 用户要求全站加载与发送中指示统一采用方案 B 星轨彗星（sessionActive），彻底移除旧版 CSS 边框圆环转圈；
+   * 统一维护星轨基础动画与容器规则，使工作区与独立代理管理器自动共享同一星轨图形与相位动画。 */
+  .elves-spinner-track {
+    stroke: currentColor;
+    stroke-opacity: 0.22;
+  }
+
+  .elves-spinner-rotor {
+    transform-origin: 8px 8px;
+    animation: elves-spinner-orbit 1.15s cubic-bezier(0.42, 0.08, 0.58, 0.92) infinite;
+  }
+
+  .elves-spinner-halo {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: elves-spinner-halo 1.15s ease-in-out infinite;
+  }
+
+  :root[data-page-hidden="true"] .elves-spinner-rotor,
+  :root[data-page-hidden="true"] .elves-spinner-halo {
+    animation-play-state: paused;
+  }
+
+  @keyframes elves-spinner-orbit {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  @keyframes elves-spinner-halo {
+    0%,
+    100% {
+      opacity: 0.2;
+      transform: scale(0.92);
+    }
+    50% {
+      opacity: 0.36;
+      transform: scale(1.12);
+    }
+  }
+
+  /* StateBlock 细腻径向点阵底纹（方案 D+E） */
+  .elves-state-block-dots::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -2;
+    pointer-events: none;
+    background-image: radial-gradient(color-mix(in srgb, var(--text) 11%, transparent) 1px, transparent 1px);
+    background-size: 14px 14px;
+    mask-image: radial-gradient(ellipse 75% 75% at 50% 42%, #000 30%, transparent 100%);
+    -webkit-mask-image: radial-gradient(ellipse 75% 75% at 50% 42%, #000 30%, transparent 100%);
+  }
+
+  .elves-state-block-dots[data-density="compact"]::before {
+    mask-image: linear-gradient(90deg, rgba(0, 0, 0, 0.72) 0%, rgba(0, 0, 0, 0.14) 55%, transparent 100%);
+    -webkit-mask-image: linear-gradient(90deg, rgba(0, 0, 0, 0.72) 0%, rgba(0, 0, 0, 0.14) 55%, transparent 100%);
+  }
+
+  /* 用户要求顶部 Toast（#notice / .elves-toast-item）四边边框粗细统一为 1px，不再加粗左侧边框；
+   * 内间距按左右:上下 1.3:1 比例计算并保持四舍五入整数像素：桌面端保持上下 12px、左右 16px（round(12×1.3)=16），
+   * 手机端（max-width:760px）使用紧凑间距上下 8px、左右 10px（round(8×1.3)=10），工作区与代理管理器共同复用，
+   * 同步核对 docs/product-standards/core/product-behavior.md；
+   * 统一引用 --motion-* 动效 Token（220ms 先快后慢微缩放轻落弹入 / 165ms 先慢后快微缩上收弹出）；
+   * 使用独立 translate/scale 属性，保留视口容器水平居中；退场期保留语义底色并禁用交互。 */
+  .elves-toast-item {
+    opacity: 1;
+    translate: 0 0;
+    scale: 1;
+    transform-origin: center top;
+    transition:
+      opacity var(--motion-enter-ms, 220ms) var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1)),
+      translate var(--motion-enter-ms, 220ms) var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1)),
+      scale var(--motion-enter-ms, 220ms) var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1));
+    will-change: opacity, translate, scale;
+  }
+
+  .elves-toast-item[data-state="entering"] {
+    opacity: 0;
+    translate: 0 -6px;
+    scale: var(--motion-scale-from, 0.96);
+  }
+
+  .elves-toast-item[data-state="exiting"] {
+    opacity: 0;
+    translate: 0 -6px;
+    scale: var(--motion-scale-from, 0.96);
+    pointer-events: none;
+    transition:
+      opacity var(--motion-exit-ms, 165ms) var(--motion-ease-exit, cubic-bezier(0.4, 0, 1, 1)),
+      translate var(--motion-exit-ms, 165ms) var(--motion-ease-exit, cubic-bezier(0.4, 0, 1, 1)),
+      scale var(--motion-exit-ms, 165ms) var(--motion-ease-exit, cubic-bezier(0.4, 0, 1, 1));
+  }
+
+  /* 用户要求全站加载与读取态遵循 DESIGN.md 第 26～31.1 / 49 / 101～102 条：
+   * 1) 待加载区域使用与最终结构 1:1 等高的整行纯骨架（绝不在同一行混搭实字/实控件与骨架）；
+   * 2) 已有骨架屏或锁宽按钮 Loading 时，不再重复显示“正在读取…”等冗余文案；
+   * 3) 已有数据刷新时保留原列表与滚动位置，通过 0px 占高的顶部 2px 扫描线与轻度透明表达后台刷新。 */
+  .elves-skeleton-shimmer {
+    background: linear-gradient(
+      90deg,
+      color-mix(in srgb, var(--text) 7%, transparent) 25%,
+      color-mix(in srgb, var(--text) 14%, transparent) 50%,
+      color-mix(in srgb, var(--text) 7%, transparent) 75%
+    );
+    background-size: 200% 100%;
+    animation: elves-shimmer 1.4s ease-in-out infinite;
+  }
+
+  @keyframes elves-shimmer {
+    0% {
+      background-position: 200% 0;
+    }
+    100% {
+      background-position: -200% 0;
+    }
+  }
+
+  .elves-revalidating-bar {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 2px;
+    overflow: hidden;
+    border-radius: 2px;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 150ms ease;
+    z-index: 5;
+  }
+
+  .elves-revalidating-bar[data-active="true"] {
+    opacity: 1;
+  }
+
+  .elves-revalidating-bar::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: 35%;
+    transform: translateX(-100%);
+    background: linear-gradient(90deg, transparent, var(--accent-solid, var(--primary-bg)), transparent);
+    animation: elves-scanbar 1.1s ease-in-out infinite;
+  }
+
+  @keyframes elves-scanbar {
+    0% {
+      transform: translateX(-100%);
+    }
+    100% {
+      transform: translateX(300%);
+    }
+  }
+
+  /* DESIGN.md 第 99.1-99.3 条：手机端独立整页 220ms Ease-Out 弹入 / 165ms Ease-In 弹出，锚点靠右贴合推入来源 */
+  .elves-mobile-screen {
+    opacity: 1;
+    translate: 0 0;
+    scale: 1;
+    transform-origin: right center;
+    transition:
+      opacity var(--motion-enter-ms, 220ms) var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1)),
+      translate var(--motion-enter-ms, 220ms) var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1)),
+      scale var(--motion-enter-ms, 220ms) var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1));
+    will-change: opacity, translate, scale;
+  }
+
+  .elves-mobile-screen[data-state="entering"] {
+    opacity: 0;
+    translate: var(--motion-shift-panel, 14px) 0;
+    scale: var(--motion-scale-from, 0.96);
+  }
+
+  .elves-mobile-screen[data-state="exiting"] {
+    opacity: 0;
+    translate: var(--motion-shift-panel, 14px) 0;
+    scale: var(--motion-scale-from, 0.96);
+    pointer-events: none;
+    transition:
+      opacity var(--motion-exit-ms, 165ms) var(--motion-ease-exit, cubic-bezier(0.4, 0, 1, 1)),
+      translate var(--motion-exit-ms, 165ms) var(--motion-ease-exit, cubic-bezier(0.4, 0, 1, 1)),
+      scale var(--motion-exit-ms, 165ms) var(--motion-ease-exit, cubic-bezier(0.4, 0, 1, 1));
+  }
+
+  /* macOS 原生壳（TitleBarStyle::Overlay）红黄绿交通灯安全留白令牌，与 MainNavigation.tsx 联动 */
+  [data-platform="macos"] {
+    --macos-titlebar-inset-left: 76px;
+    --macos-titlebar-height: 36px;
+  }
+}
+
+/* ---------- 未分层高优先级规则区（优先于全部 @layer，零强制声明） ---------- */
+
+/* DESIGN.md 第 42.2 条 & UI-003：1px 内描边焦点，鼠标/触屏指针操作（data-input-modality="pointer"）后不残留焦点环，仅键盘导航显示焦点环 */
+:root:not([data-input-modality="pointer"]) .elves-focus-ring:focus-visible {
+  outline: 1px solid var(--focus-ring);
+  outline-offset: -1px;
+  border-color: transparent;
+}
+
+:root:not([data-input-modality="pointer"]) .elves-focus-ring[aria-invalid="true"]:focus-visible {
+  outline: 1px solid var(--danger);
+  outline-offset: -1px;
+  border-color: transparent;
+}
+
+/* 指针模式下抑制非展开控件焦点环（覆盖浏览器对点击/回焦派发的 :focus 与 :focus-visible），
+ * 排除已展开下拉/日期触发器（保留单圈 1px 展开内描边），且不清除选中态投影（保留 Segmented 与今日日期阴影）。 */
+:root[data-input-modality="pointer"]
+  .elves-focus-ring:not([aria-expanded="true"], [data-popup-open]):is(:focus, :focus-visible) {
+  outline: none;
+}
+
+/* 用户要求菜单键盘焦点保留 1px 内描边；原生 focus-visible 判定不能被全局 pointer 模式的清除规则覆盖
+ * （菜单搜索框外框由外层容器统一承接单圈焦点描边）。 */
+:root
+  .elves-menu-popup
+  :is(.elves-focus-ring, [role="menuitem"], [role="option"], [role="menuitemcheckbox"], [role="menuitemradio"], .menu-button, .menu-help):focus-visible {
+  outline: 1px solid var(--focus-ring);
+  outline-offset: -1px;
+}
+
+/* 严格遵守 DESIGN.md 第 99 / 99.7 条：减少动态效果时全部改为同步即时切换；
+ * 置于未分层尾段天然压过 @layer components / @layer utilities，无需使用强制声明。 */
+@media (prefers-reduced-motion: reduce) {
+  .elves-menu-popup,
+  .elves-menu-popup[data-ending-style],
+  .elves-dialog-backdrop,
+  .elves-dialog-backdrop[data-starting-style],
+  .elves-dialog-backdrop[data-ending-style],
+  .elves-dialog-popup,
+  .elves-dialog-popup[data-starting-style],
+  .elves-dialog-popup[data-ending-style],
+  .elves-tooltip-popup,
+  .elves-tooltip-popup[data-starting-style],
+  .elves-tooltip-popup[data-ending-style],
+  .elves-toast-item,
+  .elves-toast-item[data-state="entering"],
+  .elves-toast-item[data-state="exiting"],
+  .elves-mobile-screen,
+  .elves-mobile-screen[data-state="entering"],
+  .elves-mobile-screen[data-state="exiting"] {
+    transition: none;
+    transform: none;
+    translate: none;
+    scale: none;
+  }
+
+  .elves-spinner-rotor,
+  .elves-spinner-halo,
+  .elves-skeleton-shimmer,
+  .elves-revalidating-bar::after {
+    animation: none;
+  }
+}

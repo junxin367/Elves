@@ -1,29 +1,65 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { registerHooks } from "node:module";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { analyzeSendTimingLines, parseDurationMs } from "./analyze-send-timing.mjs";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
-import { mockModules } from "./harness-ui-state/modules.mjs";
+
+const REPO_ROOT = path.resolve(import.meta.dirname, "..");
+const PROTOCOL_ROOT = path.join(REPO_ROOT, "apps/elves-workspace/src/protocol");
+const HARNESS_ROOT = path.join(REPO_ROOT, "assets/harness");
+
+let protocolTsHookReady = false;
+function ensureProtocolTsHook() {
+  if (protocolTsHookReady) return;
+  protocolTsHookReady = true;
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      try {
+        return nextResolve(specifier, context);
+      } catch (err) {
+        if (specifier.startsWith("file:")) {
+          const u = new URL(specifier);
+          const cleanPath = fileURLToPath(u);
+          if (!cleanPath.endsWith(".ts") && !cleanPath.endsWith(".js") && existsSync(cleanPath + ".ts")) {
+            const nextUrl = pathToFileURL(cleanPath + ".ts");
+            nextUrl.search = u.search;
+            nextUrl.hash = u.hash;
+            return nextResolve(nextUrl.href, context);
+          }
+        }
+        throw err;
+      }
+    },
+  });
+}
 
 async function withSendTimingModule({ desktop = false, android = false, now = 1000, failReport = false } = {}, fn) {
+  ensureProtocolTsHook();
   const reports = [];
   const frames = [];
   const timers = new Set();
   let time = now;
   const document = { visibilityState: "visible" };
-  return withHarnessMocks(
-    mockModules([], {
-      platform: { isAndroidContainer: () => android },
-      connectionState: { currentChannelMeasurements: () => null },
-      channels: {
-        requestRemote: async (path, options) => {
-          if (failReport) throw new Error("network down");
-          reports.push({ path, options, body: JSON.parse(options.body) });
-          return { ok: true };
-        },
+  const connMock = { currentChannelMeasurements: () => null };
+  const mocks = {
+    [path.join(HARNESS_ROOT, "platform.js")]: { isAndroidContainer: () => android },
+    [path.join(HARNESS_ROOT, "channels.js")]: {
+      requestRemote: async (reqPath, options) => {
+        if (failReport) throw new Error("network down");
+        reports.push({ path: reqPath, options, body: JSON.parse(options.body) });
+        return { ok: true };
       },
-    }),
+    },
+    "session/connection-state": connMock,
+    "session/connection-state.ts": connMock,
+  };
+  return withHarnessMocks(
+    mocks,
     async loader => {
-      const context = await loader.importModule("features/composer/send-timing.js");
+      const context = await loader.importModule("composer/send-timing.ts");
       const setNow = value => {
         for (;;) {
           const timer = [...timers].filter(timer => timer.at <= value).sort((a, b) => a.at - b.at)[0];
@@ -46,6 +82,7 @@ async function withSendTimingModule({ desktop = false, android = false, now = 10
       }
     },
     {
+      assetRoot: PROTOCOL_ROOT,
       globals: {
         setTimeout: (callback, delay) => {
           const timer = { at: time + delay, callback, unref() {} };

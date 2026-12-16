@@ -168,7 +168,277 @@ impl OwnedServiceJobState {
 
 #[cfg(windows)]
 static OWNED_SERVICE_JOB: OnceLock<Mutex<OwnedServiceJobState>> = OnceLock::new();
+/// 非 Windows（macOS / Linux）下记录当前客户端拉起或接管的 `--harness-service` 归属状态，
+/// 结合进程身份指纹（启动时间 + 可执行路径）与解绑标记防止 PID 复用误判、锁竞争误接管及退出竞态。
+#[cfg(any(not(windows), test))]
+#[derive(Debug, Default)]
+struct OwnedUnixServiceState {
+    pid: Option<u32>,
+    identity: Option<(u64, std::path::PathBuf)>,
+    detached: bool,
+    relaunch_detached: bool,
+}
+
+#[cfg(any(not(windows), test))]
+impl OwnedUnixServiceState {
+    fn can_claim(&self) -> bool {
+        !self.detached && !self.relaunch_detached
+    }
+
+    fn register_spawned(
+        &mut self,
+        pid: u32,
+        identity: Option<(u64, std::path::PathBuf)>,
+        self_pid: u32,
+    ) -> bool {
+        if !self.can_claim() || pid == 0 || pid == self_pid {
+            return false;
+        }
+        self.pid = Some(pid);
+        self.identity = identity;
+        true
+    }
+
+    fn adopt_running(
+        &mut self,
+        pid: u32,
+        identity: Option<(u64, std::path::PathBuf)>,
+        self_pid: u32,
+        current_owned_alive: bool,
+    ) -> bool {
+        if !self.can_claim() || pid == 0 || pid == self_pid {
+            return false;
+        }
+        if self.pid.is_some() && current_owned_alive {
+            return false;
+        }
+        self.pid = Some(pid);
+        self.identity = identity;
+        true
+    }
+
+    fn clear_if_matches(&mut self, expected_pid: Option<u32>) {
+        match expected_pid {
+            Some(pid) if pid != 0 => {
+                if self.pid == Some(pid) {
+                    self.pid = None;
+                    self.identity = None;
+                }
+            }
+            _ => {
+                self.pid = None;
+                self.identity = None;
+            }
+        }
+    }
+
+    fn clear_stale_if_unchanged(
+        &mut self,
+        pid: u32,
+        expected_identity: &Option<(u64, std::path::PathBuf)>,
+    ) {
+        if self.pid == Some(pid) && &self.identity == expected_identity {
+            self.pid = None;
+            self.identity = None;
+        }
+    }
+
+    fn detach(&mut self) -> bool {
+        self.pid = None;
+        self.identity = None;
+        self.detached = true;
+        self.relaunch_detached = false;
+        true
+    }
+
+    fn prepare_relaunch_detach(&mut self) -> bool {
+        if !self.detached {
+            self.relaunch_detached = true;
+        }
+        true
+    }
+
+    fn rollback_relaunch_detach(&mut self) {
+        if !self.detached {
+            self.relaunch_detached = false;
+        }
+    }
+
+    fn commit_relaunch_detach(&mut self) {
+        self.pid = None;
+        self.identity = None;
+        self.detached = true;
+        self.relaunch_detached = false;
+    }
+
+    fn snapshot_for_verification(
+        &self,
+        self_pid: u32,
+    ) -> Option<(u32, Option<(u64, std::path::PathBuf)>)> {
+        if self.detached || self.relaunch_detached {
+            return None;
+        }
+        let pid = self.pid?;
+        if pid == 0 || pid == self_pid {
+            return None;
+        }
+        Some((pid, self.identity.clone()))
+    }
+
+    fn verify_identity_match(
+        recorded_identity: &Option<(u64, std::path::PathBuf)>,
+        live_identity: Option<&(u64, std::path::PathBuf)>,
+    ) -> bool {
+        match (recorded_identity.as_ref(), live_identity) {
+            (Some(expected), Some(actual)) => expected == actual,
+            (Some(_), None) => false,
+            (None, Some(_)) => true,
+            (None, None) => false,
+        }
+    }
+}
+
+/// 非 Windows 下守护尚未就绪的 `--harness-service` 子进程：
+/// 若启动轮询中途报错、超时或异步 Future 被取消，Drop 时自动终止并 `wait()` 回收，杜绝孤儿和僵尸进程。
+#[cfg(any(not(windows), test))]
+struct StartupOwnedPidGuard {
+    child: Option<std::process::Child>,
+}
+
+#[cfg(any(not(windows), test))]
+impl StartupOwnedPidGuard {
+    fn new(child: Option<std::process::Child>) -> Self {
+        Self { child }
+    }
+
+    #[cfg(not(windows))]
+    fn child_mut(&mut self) -> Option<&mut std::process::Child> {
+        self.child.as_mut()
+    }
+
+    fn take_child(&mut self) -> Option<std::process::Child> {
+        self.child.take()
+    }
+}
+
+#[cfg(any(not(windows), test))]
+impl Drop for StartupOwnedPidGuard {
+    fn drop(&mut self) {
+        if let Some(mut spawned) = self.child.take()
+            && matches!(spawned.try_wait(), Ok(None) | Err(_))
+        {
+            #[cfg(not(windows))]
+            {
+                let pid = spawned.id();
+                let _ = elves_core::process::send_unix_signal(pid, "TERM");
+                let deadline = Instant::now() + Duration::from_millis(300);
+                while Instant::now() < deadline {
+                    if matches!(spawned.try_wait(), Ok(Some(_))) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+            let _ = spawned.kill();
+            let _ = spawned.wait();
+        }
+    }
+}
+
+#[cfg(not(windows))]
+static OWNED_UNIX_SERVICE: OnceLock<Mutex<OwnedUnixServiceState>> = OnceLock::new();
 static SERVICE_EXECUTABLE: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+#[cfg(not(windows))]
+fn owned_unix_service_slot() -> &'static Mutex<OwnedUnixServiceState> {
+    OWNED_UNIX_SERVICE.get_or_init(|| Mutex::new(OwnedUnixServiceState::default()))
+}
+
+#[cfg(not(windows))]
+fn unix_pid_matches_recorded(
+    pid: u32,
+    recorded_identity: &Option<(u64, std::path::PathBuf)>,
+) -> bool {
+    if pid == 0 || pid == std::process::id() || !elves_core::process::process_id_is_running(pid) {
+        return false;
+    }
+    let live_identity = elves_core::process::process_identity(pid);
+    OwnedUnixServiceState::verify_identity_match(recorded_identity, live_identity.as_ref())
+}
+
+#[cfg(not(windows))]
+fn register_owned_unix_service_pid(pid: u32) {
+    let self_pid = std::process::id();
+    if pid == 0 || pid == self_pid {
+        return;
+    }
+    // 锁外采集启动时间与可执行路径指纹，避免持全局互斥锁执行外部 `ps` 查询。
+    let identity = elves_core::process::process_identity(pid);
+    owned_unix_service_slot()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .register_spawned(pid, identity, self_pid);
+}
+
+#[cfg(not(windows))]
+fn adopt_running_service_pid(pid: u32) {
+    let self_pid = std::process::id();
+    if pid == 0 || pid == self_pid {
+        return;
+    }
+    let existing = {
+        let guard = owned_unix_service_slot()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !guard.can_claim() {
+            return;
+        }
+        guard
+            .pid
+            .map(|current_pid| (current_pid, guard.identity.clone()))
+    };
+    let current_alive = existing
+        .as_ref()
+        .is_some_and(|(current_pid, current_identity)| {
+            unix_pid_matches_recorded(*current_pid, current_identity)
+        });
+    if current_alive {
+        return;
+    }
+    let identity = elves_core::process::process_identity(pid);
+    let mut guard = owned_unix_service_slot()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let changed_concurrently = guard.pid != existing.as_ref().map(|(current_pid, _)| *current_pid);
+    guard.adopt_running(pid, identity, self_pid, changed_concurrently);
+}
+
+#[cfg(not(windows))]
+fn clear_owned_service_pid(expected_pid: Option<u32>) {
+    owned_unix_service_slot()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear_if_matches(expected_pid);
+}
+
+/// 将已就绪的 Unix 子进程移交轻量后台 reaper 线程阻塞 `wait()`，
+/// 及时回收退出后的 `<defunct>` 僵尸进程，防止 `kill -0` 误判存活导致退出卡满 15 秒超时。
+#[cfg(not(windows))]
+fn spawn_child_reaper(mut child: std::process::Child) {
+    let pid = child.id();
+    if let Err(error) = std::thread::Builder::new()
+        .name(format!("elves-harness-reaper-{pid}"))
+        .spawn(move || {
+            let _ = child.wait();
+            clear_owned_service_pid(Some(pid));
+        })
+    {
+        let _ = elves_core::diagnostic_log::append_diagnostic_log(
+            "harness.reaper_thread_spawn_failed",
+            json!({ "servicePid": pid, "error": error.to_string() }),
+        );
+    }
+}
 
 #[cfg(windows)]
 fn owned_service_job_slot() -> &'static Mutex<OwnedServiceJobState> {
@@ -194,13 +464,65 @@ pub fn owns_service() -> bool {
     }
     #[cfg(not(windows))]
     {
-        false
+        let Some(slot) = OWNED_UNIX_SERVICE.get() else {
+            return false;
+        };
+        let self_pid = std::process::id();
+        let snapshot = slot
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .snapshot_for_verification(self_pid);
+        let Some((pid, recorded_identity)) = snapshot else {
+            return false;
+        };
+        if unix_pid_matches_recorded(pid, &recorded_identity) {
+            true
+        } else {
+            slot.lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clear_stale_if_unchanged(pid, &recorded_identity);
+            false
+        }
     }
 }
 
 /// 解除本客户端对 `--harness-service` 的 `KILL_ON_JOB_CLOSE` 强回收绑定。
 /// 用户要求（2026-12-01）：安装和卸载必须先关闭 Harness 客户端，再优雅关闭服务端，避免客户端界面先变成连接失败；
 /// 正常运行时客户端仍持有 `OWNED_SERVICE_JOB` 防止崩溃留孤儿，仅在收到安装器先关客户端指令时解除绑定后再退出客户端进程。
+#[cfg(not(windows))]
+pub fn stop_owned_unix_service_fallback() -> bool {
+    let Some(slot) = OWNED_UNIX_SERVICE.get() else {
+        return true;
+    };
+    let self_pid = std::process::id();
+    let snapshot = slot
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .snapshot_for_verification(self_pid);
+    let Some((pid, recorded_identity)) = snapshot else {
+        return true;
+    };
+    let expected_fp = recorded_identity.as_ref().map(|(fp, _)| *fp);
+    let outcome = elves_core::process::terminate_unix_process_gracefully(
+        pid,
+        expected_fp,
+        Duration::from_secs(3),
+    );
+    let stopped = matches!(
+        outcome,
+        elves_core::process::UnixTerminateOutcome::AlreadyExited
+            | elves_core::process::UnixTerminateOutcome::TerminatedGracefully
+            | elves_core::process::UnixTerminateOutcome::KilledAfterTimeout
+            | elves_core::process::UnixTerminateOutcome::IdentityMismatch
+    );
+    if stopped {
+        slot.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear_stale_if_unchanged(pid, &recorded_identity);
+    }
+    stopped
+}
+
 pub fn detach_owned_service_job() -> bool {
     #[cfg(windows)]
     {
@@ -211,7 +533,10 @@ pub fn detach_owned_service_job() -> bool {
     }
     #[cfg(not(windows))]
     {
-        true
+        owned_unix_service_slot()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .detach()
     }
 }
 
@@ -227,7 +552,10 @@ pub fn prepare_relaunch_service_detach() -> bool {
     }
     #[cfg(not(windows))]
     {
-        true
+        owned_unix_service_slot()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .prepare_relaunch_detach()
     }
 }
 
@@ -239,12 +567,26 @@ pub fn rollback_relaunch_service_detach() {
             .unwrap_or_else(|error| error.into_inner())
             .rollback_relaunch_detach();
     }
+    #[cfg(not(windows))]
+    {
+        owned_unix_service_slot()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .rollback_relaunch_detach();
+    }
 }
 
 pub fn commit_relaunch_service_detach() {
     #[cfg(windows)]
     {
         owned_service_job_slot()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .commit_relaunch_detach();
+    }
+    #[cfg(not(windows))]
+    {
+        owned_unix_service_slot()
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .commit_relaunch_detach();
@@ -968,7 +1310,7 @@ fn load_endpoint(directory: &Path) -> anyhow::Result<Option<Endpoint>> {
 async fn endpoint_is_active(endpoint: &Endpoint) -> anyhow::Result<bool> {
     // 残留旧 harness-service.json 时先 O(1) 检查 PID 存活，避免对死端口触发 1 秒 HTTP 超时；
     // 单测中常使用 mock 服务与 u32::MAX 伪 PID 验证 /health 退服链路，因此测试构建直连 /health。
-    #[cfg(all(windows, not(test)))]
+    #[cfg(not(test))]
     if endpoint.process_id != 0 && !endpoint_process_running(endpoint.process_id) {
         return Ok(false);
     }
@@ -1002,8 +1344,7 @@ fn endpoint_process_running(process_id: u32) -> bool {
     }
     #[cfg(not(windows))]
     {
-        let _ = process_id;
-        false
+        elves_core::process::process_id_is_running(process_id)
     }
 }
 
@@ -1023,6 +1364,8 @@ async fn request_and_wait_for_shutdown(endpoint: &Endpoint, reason: &str) -> any
     let value = request(endpoint, "prepareShutdown", &json!({"reason":reason})).await?;
     if shutdown_response_is_safe(&value) {
         wait_for_endpoint_stop(endpoint).await?;
+        #[cfg(not(windows))]
+        clear_owned_service_pid(Some(endpoint.process_id));
     }
     Ok(value)
 }
@@ -1079,7 +1422,33 @@ async fn retire_obsolete_service(directory: &Path) -> anyhow::Result<()> {
         anyhow::bail!("旧版Harness 后台未能停止，请退出 Elves 后重试");
     }
     #[cfg(not(windows))]
-    anyhow::bail!("旧版Harness 后台仍在运行，请退出 Elves 后重试")
+    {
+        // 非 Windows 旧版后台服务优雅停服：校验非非法 PID 后发送 SIGTERM + 等待 + SIGKILL 兜底，
+        // 再确认端点已释放并清理陈旧端点文件。
+        let outcome = elves_core::process::terminate_unix_process_gracefully(
+            endpoint.process_id,
+            None,
+            Duration::from_secs(3),
+        );
+        anyhow::ensure!(
+            matches!(
+                outcome,
+                elves_core::process::UnixTerminateOutcome::AlreadyExited
+                    | elves_core::process::UnixTerminateOutcome::TerminatedGracefully
+                    | elves_core::process::UnixTerminateOutcome::KilledAfterTimeout
+            ),
+            "旧版Harness 后台仍在运行，请退出 Elves 后重试"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if !endpoint_is_active(&endpoint).await.unwrap_or(false) {
+                let _ = std::fs::remove_file(directory.join(ENDPOINT_FILE));
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        anyhow::bail!("旧版Harness 后台未能停止，请退出 Elves 后重试")
+    }
 }
 
 pub async fn ensure_running() -> anyhow::Result<()> {
@@ -1093,9 +1462,12 @@ async fn ensure_running_endpoint() -> anyhow::Result<Endpoint> {
     if let Some(endpoint) = active_endpoint(&directory).await? {
         #[cfg(windows)]
         adopt_running_service(&endpoint);
+        #[cfg(not(windows))]
+        adopt_running_service_pid(endpoint.process_id);
         return Ok(endpoint);
     }
     let available = acquire_service_lock(&directory)?;
+    #[allow(unused_mut)]
     let mut child = if available.is_some() {
         drop(available);
         // 用户要求单客户端安装，独立后台由客户端自身承载，不再依赖管理器程序。
@@ -1113,6 +1485,8 @@ async fn ensure_running_endpoint() -> anyhow::Result<Endpoint> {
     } else {
         None
     };
+    #[cfg(not(windows))]
+    let mut startup_pid_guard = StartupOwnedPidGuard::new(child);
     #[cfg(windows)]
     struct StartupOwnedJobGuard {
         armed: bool,
@@ -1161,13 +1535,44 @@ async fn ensure_running_endpoint() -> anyhow::Result<Endpoint> {
             if let Some(guard) = startup_job_guard.as_mut() {
                 guard.armed = false;
             }
+            #[cfg(not(windows))]
+            if let Some(mut spawned) = startup_pid_guard.take_child() {
+                let child_pid = spawned.id();
+                match spawned.try_wait() {
+                    Ok(None) => {
+                        // 仅在本次亲手拉起的子进程尚未退出且活跃端点 PID 与其一致时写入所有权，
+                        // 消除并发锁竞争下误接管外部进程；同时移交轻量 reaper 线程回收退出后的僵尸进程。
+                        if endpoint.process_id == child_pid {
+                            register_owned_unix_service_pid(child_pid);
+                        }
+                        spawn_child_reaper(spawned);
+                    }
+                    Ok(Some(_)) => {
+                        // 子进程已退出并被 try_wait 回收，不得写入所有权。
+                    }
+                    Err(_) => {
+                        spawn_child_reaper(spawned);
+                    }
+                }
+            }
             return Ok(endpoint);
         }
+        #[cfg(windows)]
         if let Some(child) = child.as_mut()
             && let Some(status) = child.try_wait()?
             && !status.success()
         {
             anyhow::bail!("Harness 后台启动失败（{status}），请查看诊断日志");
+        }
+        #[cfg(not(windows))]
+        if let Some(child) = startup_pid_guard.child_mut()
+            && let Some(status) = child.try_wait()?
+        {
+            // 子进程已退出并被 try_wait 回收；解除 guard 持有，避免锁竞争正常退出后误判归属。
+            let _ = startup_pid_guard.take_child();
+            if !status.success() {
+                anyhow::bail!("Harness 后台启动失败（{status}），请查看诊断日志");
+            }
         }
         tokio::time::sleep(Duration::from_millis(poll_ms)).await;
         poll_ms = match poll_ms {
@@ -1176,6 +1581,7 @@ async fn ensure_running_endpoint() -> anyhow::Result<Endpoint> {
             _ => 100,
         };
     }
+    // 非 Windows 超时退出时由 `startup_pid_guard` Drop 统一终止并 `wait()` 回收未就绪子进程。
     anyhow::bail!("Harness 后台尚未就绪，请稍后重试；现有隧道未被重启")
 }
 
@@ -2482,5 +2888,142 @@ mod tests {
             );
             let _ = child.wait();
         }
+    }
+
+    #[test]
+    fn owned_unix_service_state_enforces_detach_self_pid_and_identity_guards() {
+        let self_pid = 1000;
+        let id_a = Some((
+            111u64,
+            std::path::PathBuf::from("/Applications/Elves.app/Contents/MacOS/elves"),
+        ));
+        let id_b = Some((222u64, std::path::PathBuf::from("/usr/bin/other")));
+
+        let mut state = OwnedUnixServiceState::default();
+        // 拒绝 PID 0 与自身 PID。
+        assert!(!state.register_spawned(0, id_a.clone(), self_pid));
+        assert!(!state.register_spawned(self_pid, id_a.clone(), self_pid));
+        assert!(!state.adopt_running(self_pid, id_a.clone(), self_pid, false));
+        assert!(state.snapshot_for_verification(self_pid).is_none());
+
+        // 正常登记子进程并校验身份防 PID 复用。
+        assert!(state.register_spawned(2001, id_a.clone(), self_pid));
+        assert_eq!(
+            state.snapshot_for_verification(self_pid),
+            Some((2001, id_a.clone()))
+        );
+        assert!(OwnedUnixServiceState::verify_identity_match(
+            &id_a,
+            id_a.as_ref()
+        ));
+        assert!(!OwnedUnixServiceState::verify_identity_match(
+            &id_a,
+            id_b.as_ref()
+        ));
+        assert!(!OwnedUnixServiceState::verify_identity_match(&id_a, None));
+        assert!(OwnedUnixServiceState::verify_identity_match(
+            &None,
+            id_a.as_ref()
+        ));
+        assert!(!OwnedUnixServiceState::verify_identity_match(&None, None));
+
+        // 已有存活归属时，adopt 不得覆盖；失活时允许接管新 PID。
+        assert!(!state.adopt_running(2002, id_b.clone(), self_pid, true));
+        assert_eq!(state.pid, Some(2001));
+        assert!(state.adopt_running(2002, id_b.clone(), self_pid, false));
+        assert_eq!(state.pid, Some(2002));
+
+        // 仅当 PID 与身份均未变化时才清理 stale 记录；不匹配 PID 不得误清。
+        state.clear_if_matches(Some(2001));
+        assert_eq!(state.pid, Some(2002));
+        state.clear_stale_if_unchanged(2002, &id_a);
+        assert_eq!(state.pid, Some(2002));
+        state.clear_stale_if_unchanged(2002, &id_b);
+        assert!(state.pid.is_none());
+
+        // relaunch_detach 支持暂停接管与回滚恢复，提交后永久解绑。
+        assert!(state.register_spawned(2003, id_a.clone(), self_pid));
+        assert!(state.prepare_relaunch_detach());
+        assert!(state.snapshot_for_verification(self_pid).is_none());
+        assert!(!state.adopt_running(2004, id_b.clone(), self_pid, false));
+        state.rollback_relaunch_detach();
+        assert_eq!(
+            state.snapshot_for_verification(self_pid),
+            Some((2003, id_a.clone()))
+        );
+        state.commit_relaunch_detach();
+        assert!(state.detached);
+        assert!(state.pid.is_none());
+        assert!(!state.register_spawned(2005, id_a.clone(), self_pid));
+        assert!(!state.adopt_running(2005, id_a.clone(), self_pid, false));
+
+        // detach 后永久禁止后续并发任务重新接管。
+        let mut detached_state = OwnedUnixServiceState::default();
+        assert!(detached_state.register_spawned(3001, id_a.clone(), self_pid));
+        assert!(detached_state.detach());
+        assert!(detached_state.detached);
+        assert!(detached_state.pid.is_none());
+        assert!(!detached_state.register_spawned(3002, id_a.clone(), self_pid));
+        assert!(!detached_state.adopt_running(3002, id_a, self_pid, false));
+        detached_state.clear_if_matches(None);
+        assert!(detached_state.detached);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn startup_owned_pid_guard_reaps_unready_child_on_drop_and_releases_when_taken() {
+        let child = spawn_sleeping_powershell_child();
+        let pid = child.id();
+        {
+            let _guard = StartupOwnedPidGuard::new(Some(child));
+        }
+        assert!(
+            !elves_core::windows_integration::is_process_running(pid),
+            "StartupOwnedPidGuard Drop 必须自动终止并回收未就绪子进程"
+        );
+
+        let mut guard = StartupOwnedPidGuard::new(Some(spawn_sleeping_powershell_child()));
+        let mut taken = guard.take_child().expect("应能取出子进程移交 reaper");
+        drop(guard);
+        assert!(
+            taken.try_wait().unwrap().is_none(),
+            "take_child 后 Drop 不得误杀已就绪子进程"
+        );
+        let _ = taken.kill();
+        let _ = taken.wait();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn startup_owned_pid_guard_reaps_unready_unix_child_on_drop_and_releases_when_taken() {
+        let spawn_sleeping_unix_child = || {
+            elves_core::process::hidden_command("/bin/sleep")
+                .arg("60")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("应能通过 elves_core::process 启动 /bin/sleep 测试子进程")
+        };
+
+        let child = spawn_sleeping_unix_child();
+        let pid = child.id();
+        {
+            let _guard = StartupOwnedPidGuard::new(Some(child));
+        }
+        assert!(
+            !elves_core::process::process_id_is_running(pid),
+            "Unix 下 StartupOwnedPidGuard Drop 必须通过 SIGTERM/SIGKILL 终止并 wait 回收未就绪子进程"
+        );
+
+        let mut guard = StartupOwnedPidGuard::new(Some(spawn_sleeping_unix_child()));
+        let mut taken = guard.take_child().expect("应能取出子进程移交 reaper");
+        drop(guard);
+        assert!(
+            taken.try_wait().unwrap().is_none(),
+            "Unix 下 take_child 后 Drop 不得误杀已就绪子进程"
+        );
+        let _ = taken.kill();
+        let _ = taken.wait();
     }
 }

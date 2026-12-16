@@ -1,0 +1,216 @@
+import { Button, ContainerDialog, Icon, Input } from "@elves/ui";
+import { type FormEvent, useEffect, useId, useRef, useState } from "react";
+import { type SidebarThreadEntry, THREAD_RENAME_MAX_LENGTH, validateThreadRenameTitle } from "./shellModel";
+
+export type ThreadAutoNamingMode = "regenerate" | "resume";
+
+export interface SidebarRenameDialogProps {
+  readonly open: boolean;
+  readonly thread: SidebarThreadEntry | null;
+  readonly readOnly?: boolean;
+  readonly online?: boolean;
+  readonly deletionLocked?: boolean;
+  /** 是否允许展示「重新生成标题 / 恢复自动命名」入口（对齐 actions.js:671） */
+  readonly canAutoName?: boolean;
+  readonly onOpenChange: (open: boolean) => void;
+  readonly onSubmitRename: (thread: SidebarThreadEntry, nextTitle: string) => void | Promise<void>;
+  readonly onAutoName?: (thread: SidebarThreadEntry, mode: ThreadAutoNamingMode) => void | Promise<void>;
+}
+
+/**
+ * 侧栏会话重命名弹窗（1:1 对齐 assets/harness/features/sidebar/actions.js:608-789 与 DESIGN.md 第 87 / 92.1 条）：
+ * - 表单弹窗禁止点击遮罩关闭（closeOnBackdropClick={false}），提交中锁定所有控件防重入；
+ * - 沿用后端 1–200 字符校验与无变化短路，行内展示明确错误；
+ * - 支持可选自动命名入口：「重新生成标题」（不解除手动保护）与「恢复自动命名」（显式解除手动保护）。
+ */
+export function SidebarRenameDialog({
+  open,
+  thread,
+  readOnly = false,
+  online = true,
+  deletionLocked = false,
+  canAutoName = false,
+  onOpenChange,
+  onSubmitRename,
+  onAutoName,
+}: SidebarRenameDialogProps) {
+  const inputId = useId();
+  const errorId = useId();
+  const formId = useId();
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const mountedRef = useRef(true);
+
+  const [value, setValue] = useState("");
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    setValue(thread?.title ?? "");
+    setErrorMessage(null);
+    setSaving(false);
+    const frame = requestAnimationFrame(() => {
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [open, thread?.id, thread?.title]);
+
+  const controlsDisabled = saving || readOnly || !online || deletionLocked;
+  const showAutoNameRow = Boolean(canAutoName && onAutoName && thread);
+
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen && saving) return;
+    onOpenChange(nextOpen);
+  };
+
+  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (saving || !thread) return;
+
+    const validation = validateThreadRenameTitle(value, thread.title ?? "");
+    if (!validation.valid) {
+      setErrorMessage(validation.error);
+      inputRef.current?.focus();
+      return;
+    }
+
+    if (readOnly || !online || deletionLocked) {
+      setErrorMessage("当前无法修改此会话名称，请检查连接和授权后重试。");
+      return;
+    }
+
+    if (validation.unchanged) {
+      onOpenChange(false);
+      return;
+    }
+
+    setSaving(true);
+    setErrorMessage(null);
+    try {
+      await onSubmitRename(thread, validation.trimmed);
+      if (mountedRef.current) {
+        onOpenChange(false);
+      }
+    } catch (error) {
+      if (mountedRef.current) {
+        const message = error instanceof Error && error.message ? error.message : "重命名失败，请重试。";
+        setErrorMessage(message);
+        inputRef.current?.focus();
+      }
+    } finally {
+      if (mountedRef.current) {
+        setSaving(false);
+      }
+    }
+  };
+
+  const handleAutoName = async (mode: ThreadAutoNamingMode) => {
+    if (controlsDisabled || !thread || !onAutoName) return;
+    setSaving(true);
+    setErrorMessage(null);
+    try {
+      await onAutoName(thread, mode);
+      if (mountedRef.current) {
+        onOpenChange(false);
+      }
+    } catch (error) {
+      if (mountedRef.current) {
+        const message = error instanceof Error && error.message ? error.message : "命名请求尚未确认，请稍后核对。";
+        setErrorMessage(message);
+      }
+    } finally {
+      if (mountedRef.current) {
+        setSaving(false);
+      }
+    }
+  };
+
+  return (
+    <ContainerDialog
+      open={open && Boolean(thread)}
+      onOpenChange={handleOpenChange}
+      title="重命名会话"
+      closeLabel="关闭重命名会话"
+      closeOnBackdropClick={false}
+      showCloseButton={!saving}
+      className="w-[min(420px,calc(100vw-32px))]"
+      footer={
+        <>
+          <Button variant="secondary" size="md" disabled={saving} aria-label="取消重命名" onClick={() => handleOpenChange(false)}>
+            取消
+          </Button>
+          <Button variant="primary" size="md" type="submit" form={formId} loading={saving} disabled={controlsDisabled}>
+            {saving ? "保存中…" : "保存"}
+          </Button>
+        </>
+      }
+    >
+      <form id={formId} onSubmit={handleSubmit} aria-busy={saving || undefined} className="flex flex-col gap-3">
+        <div className="flex flex-col gap-1.5">
+          <label htmlFor={inputId} className="text-[length:var(--control-font-size,13px)] font-medium text-fg select-none [-webkit-user-select:none]">
+            会话名称
+          </label>
+          <Input
+            ref={inputRef}
+            id={inputId}
+            type="text"
+            value={value}
+            maxLength={THREAD_RENAME_MAX_LENGTH}
+            autoComplete="off"
+            disabled={saving}
+            invalid={Boolean(errorMessage)}
+            aria-describedby={errorMessage ? errorId : undefined}
+            placeholder="请输入 1–200 个字符的会话名称"
+            onChange={event => {
+              setValue(event.currentTarget.value);
+              if (errorMessage) setErrorMessage(null);
+            }}
+            className="w-full"
+          />
+        </div>
+
+        {/* 用户确认自动命名入口：普通「重新生成标题」不自动解除手动保护；「恢复自动命名」显式解除手动保护并重新生成 */}
+        {showAutoNameRow ? (
+          <div data-rename-automatic-actions="true" className="flex flex-wrap items-center gap-2 pt-0.5">
+            <Button
+              variant="text"
+              size="sm"
+              compact
+              type="button"
+              disabled={controlsDisabled}
+              leadingIcon={<Icon name="sparkles" size={13} />}
+              onClick={() => void handleAutoName("regenerate")}
+            >
+              重新生成标题
+            </Button>
+            <Button
+              variant="text"
+              size="sm"
+              compact
+              type="button"
+              disabled={controlsDisabled}
+              leadingIcon={<Icon name="refresh" size={13} />}
+              onClick={() => void handleAutoName("resume")}
+            >
+              恢复自动命名
+            </Button>
+          </div>
+        ) : null}
+
+        {errorMessage ? (
+          <p id={errorId} role="alert" className="m-0 text-[length:var(--control-font-size-sm,12px)] leading-[1.45] text-danger">
+            {errorMessage}
+          </p>
+        ) : null}
+      </form>
+    </ContainerDialog>
+  );
+}

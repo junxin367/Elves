@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 
 use super::{ApiError, WebState};
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod macos;
 #[cfg(windows)]
 pub(crate) mod windows;
 
@@ -17,8 +19,10 @@ const DESKTOP_ONLY: &str = "仅 Elves 本机客户端支持打开工作区应用
 const DEFAULT_FILE_APP: &str = "defaultApp";
 
 pub(super) fn available(state: &WebState, device: &super::Device) -> bool {
-    // 用户要求远程 PC 和手机屏蔽宿主机应用入口；必须同时核对真实本机监听与本机授权，不能相信客户端标记。
-    state.desktop && device.key_id == super::desktop::DEVICE_KEY_ID
+    // 用户要求远程 PC 和手机屏蔽宿主机应用入口；必须同时核对受支持的本机平台、真实本机监听与本机授权，不能相信客户端标记。
+    (cfg!(windows) || cfg!(target_os = "macos"))
+        && state.desktop
+        && device.key_id == super::desktop::DEVICE_KEY_ID
 }
 
 // 用户确认 UI-005 精简口径：将全部工作区应用收敛为单一声明式能力表，
@@ -355,7 +359,52 @@ fn response(value: Value) -> Response {
     ([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn application_for(
+    _: &Path,
+    target: &str,
+    _: Option<&WslShellContext>,
+    cli_session: Option<&CliSession>,
+) -> Option<Application> {
+    let spec = target_spec(target)?;
+    match spec.kind {
+        // macOS 不存在 WSL 环境，严禁进入任何 WSL 分支。
+        TargetKind::WslShell => None,
+        TargetKind::SessionCli(backend) => {
+            let session = cli_session.filter(|session| session.backend == backend)?;
+            match &session.launch {
+                CliSessionLaunch::Wsl { .. } => None,
+                CliSessionLaunch::Local { executable } => {
+                    if !executable.is_absolute() || !executable.is_file() {
+                        return None;
+                    }
+                    let terminal_app = macos::find_terminal_app()?;
+                    Some(Application {
+                        target: spec.id,
+                        label: spec.label,
+                        executable: terminal_app,
+                        wsl_shell: None,
+                        cli_session: Some(session.clone()),
+                        file: None,
+                    })
+                }
+            }
+        }
+        TargetKind::Standard => macos::find_application(spec.id).map(|executable| {
+            let label = macos::display_label(spec.id, &executable, spec.label);
+            Application {
+                target: spec.id,
+                label,
+                executable,
+                wsl_shell: None,
+                cli_session: None,
+                file: None,
+            }
+        }),
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn application_for(
     _: &Path,
     _: &str,
@@ -419,7 +468,19 @@ fn application_for(
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn applications(
+    root: &Path,
+    wsl_shell: Option<&WslShellContext>,
+    cli_session: Option<&CliSession>,
+) -> Vec<Application> {
+    TARGET_SPECS
+        .iter()
+        .filter_map(|spec| application_for(root, spec.id, wsl_shell, cli_session))
+        .collect()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn applications(_: &Path, _: Option<&WslShellContext>, _: Option<&CliSession>) -> Vec<Application> {
     Vec::new()
 }
@@ -630,7 +691,7 @@ pub(super) async fn targets_value(
             build_file_target_entries(
                 applications(&root, None, None),
                 is_text_like,
-                cfg!(windows).then_some(path.as_path()),
+                (cfg!(windows) || cfg!(target_os = "macos")).then_some(path.as_path()),
             )
         } else {
             applications(&root, wsl_shell.as_ref(), cli_session.as_ref())
@@ -785,7 +846,23 @@ pub(super) async fn open_agy_onboarding(
             "message": format!("已在终端启动 Antigravity CLI（{instance_label}），请完成首次引导并关闭终端后点击发送重试。")
         })))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let (foreground, instance_label) = macos::launch_agy_onboarding(
+            &config,
+            &state.controller.state_dir,
+            state.controller.engines.antigravity().clone(),
+        )
+        .await?;
+        Ok(response(json!({
+            "ok": true,
+            "launched": true,
+            "foreground": foreground,
+            "instanceLabel": instance_label,
+            "message": format!("已在终端启动 Antigravity CLI（{instance_label}），请完成首次引导并关闭终端后点击发送重试。")
+        })))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = config;
         Err(ApiError::new(
@@ -987,7 +1064,15 @@ fn start_launch(
     windows::start_launch(application, root)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn start_launch(
+    application: &Application,
+    root: &Path,
+) -> Result<crate::desktop_launch::PendingForeground, ApiError> {
+    macos::start_launch(application, root)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn start_launch(
     _: &Application,
     _: &Path,
@@ -1003,15 +1088,20 @@ fn start_default_file(
     windows::start_default_file(root, file)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn start_default_file(
+    root: &Path,
+    file: &FileTarget,
+) -> Result<crate::desktop_launch::PendingForeground, ApiError> {
+    macos::start_default_file(root, file)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn start_default_file(
     _: &Path,
     _: &FileTarget,
 ) -> Result<crate::desktop_launch::PendingForeground, ApiError> {
-    Err(ApiError::new(
-        422,
-        "仅 Windows 支持使用系统默认应用打开文件",
-    ))
+    Err(ApiError::new(422, "当前系统不支持使用系统默认应用打开文件"))
 }
 
 #[cfg(test)]

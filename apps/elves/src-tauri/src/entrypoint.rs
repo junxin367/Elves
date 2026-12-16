@@ -434,8 +434,14 @@ pub fn run() {
         std::process::exit(1);
     }
 
-    #[cfg(not(windows))]
-    eprintln!("Elves currently supports Windows.");
+    #[cfg(target_os = "macos")]
+    if let Err(error) = crate::macos::run() {
+        eprintln!("Elves macOS 客户端启动失败：{error:#}");
+        std::process::exit(1);
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    eprintln!("Elves currently supports Windows and macOS.");
 }
 
 /// 用户要求（2026-11-21）：安装器只做一次关停检查，不再轮询 150 次，并把 Harness 返回的状态、每条说明
@@ -483,7 +489,9 @@ fn report_installer_shutdown(response: &serde_json::Value) {
 /// NSIS 的 nsExec::ExecToLog 按系统 ANSI 代码页解码子进程输出，直接写 UTF-8 会出现
 /// “鍏冲仠璇婃柇”这类乱码；输出到管道时先转换为 CP_ACP，在终端运行时保持 UTF-8。
 fn installer_output(line: &str) {
-    use std::io::{IsTerminal, Write};
+    #[cfg(windows)]
+    use std::io::IsTerminal;
+    use std::io::Write;
     let mut stderr = std::io::stderr();
     #[cfg(windows)]
     if !stderr.is_terminal() {

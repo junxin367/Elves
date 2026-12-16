@@ -380,6 +380,25 @@ pub(crate) fn stop(server: &PrivateServer) -> anyhow::Result<()> {
             }
         }
     }
+    #[cfg(not(windows))]
+    {
+        let outcome = elves_core::process::terminate_unix_process_tree(
+            server.process_id,
+            Some(server.process_created),
+            Duration::from_secs(3),
+        );
+        anyhow::ensure!(
+            matches!(
+                outcome,
+                elves_core::process::UnixTerminateOutcome::AlreadyExited
+                    | elves_core::process::UnixTerminateOutcome::IdentityMismatch
+                    | elves_core::process::UnixTerminateOutcome::TerminatedGracefully
+                    | elves_core::process::UnixTerminateOutcome::KilledAfterTimeout
+            ),
+            "无法停止 Elves 私有 Codex 服务（进程 {}）",
+            server.process_id
+        );
+    }
     let manifest = manifest_path(&server.codex_home);
     if std::fs::read(&manifest)
         .ok()
@@ -823,8 +842,7 @@ pub(crate) fn non_conhost_descendant_count(root: u32) -> usize {
     }
     #[cfg(not(windows))]
     {
-        let _ = root;
-        0
+        elves_core::process::descendant_process_ids(root).len()
     }
 }
 

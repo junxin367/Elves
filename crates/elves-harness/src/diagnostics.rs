@@ -110,12 +110,7 @@ fn path(value: &str) -> Option<String> {
     let value = value
         .strip_prefix("/files/")
         .map_or_else(|| value.to_owned(), |name| format!("/{name}"));
-    if is_static_web_asset_path(&value)
-        || matches!(
-            value.as_str(),
-            "/index.html" | "/session-tools.js" | "/session-menu.js"
-        )
-    {
+    if is_static_web_asset_path(&value) || value == "/index.html" {
         return Some(value);
     }
     if value == "<other>" {

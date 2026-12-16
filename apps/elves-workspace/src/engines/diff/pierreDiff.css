@@ -1,0 +1,166 @@
+/*
+ * Elves @pierre/diffs@1.7.3 宿主样式变量映射表：
+ * 1. 用户要求（2026-12-16）：对齐 6072e9be6 线上效果，Diff 渲染、语法高亮与行内词级对比只用 @pierre/diffs，
+ *    通过宿主元素 CSS 变量映射至 Elves 语义变量（覆盖浅色、深色与自定义背景图主题），不写任何行内样式属性；
+ * 2. 字体、字号（--file-reading-font-size，默认 13px）、行高（1.75）与 tab-size（4）严格对齐旧版 .session-tools-diff；
+ * 3. 增删行基准色、选中背景、行号色与分隔条底色全部经宿主自定义属性穿透开放 Shadow DOM，无需 unsafeCSS。
+ */
+
+.elves-pierre-diff-scroller {
+  position: relative;
+  height: 100%;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background-color: var(--code, #f7f7f7);
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  color: var(--text);
+  outline: none;
+  scrollbar-width: thin;
+}
+
+.elves-pierre-diff-scroller:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--focus-ring, var(--accent));
+}
+
+.elves-pierre-diff-content {
+  min-width: 100%;
+  width: 100%;
+}
+
+.elves-pierre-diff-host {
+  display: block;
+  width: 100%;
+  --diffs-font-family: var(--code-font-family, monospace);
+  --diffs-header-font-family: var(--font-sans, system-ui, -apple-system, "Segoe UI", sans-serif);
+  --diffs-font-size: var(--file-reading-font-size, 13px);
+  --diffs-line-height: calc(var(--file-reading-font-size, 13px) * 1.75);
+  --diffs-tab-size: 4;
+  --diffs-min-number-column-width: 3ch;
+  --diffs-light-bg: var(--code, #f7f7f7);
+  --diffs-dark-bg: var(--code, #222222);
+  --diffs-bg: var(--code, #f7f7f7);
+  --diffs-light: #0e1116;
+  --diffs-dark: #f0f3f6;
+  --diffs-fg: var(--text, #0e1116);
+  --diffs-fg-number-override: var(--muted, #66707b);
+  --diffs-bg-context-override: var(--code, #f7f7f7);
+  --diffs-bg-context-gutter-override: color-mix(in srgb, var(--side, #f4f4f5) 70%, var(--code, #f7f7f7));
+  --diffs-bg-buffer-override: var(--side, #f4f4f5);
+  --diffs-bg-separator-override: light-dark(#e8f0ff, #223851);
+  --diffs-addition-color-override: var(--green, #168350);
+  --diffs-deletion-color-override: var(--danger, #b42318);
+  /* 精确映射 6072e9be6 features.css 增删行底色，避免 @pierre/diffs 默认低透明度混色导致深色主题发灰与计算样式失配。 */
+  --diffs-bg-addition-override: light-dark(#daf3df, #163f2b);
+  --diffs-bg-addition-number-override: light-dark(#daf3df, #163f2b);
+  --diffs-bg-deletion-override: light-dark(#ffe0dd, #492826);
+  --diffs-bg-deletion-number-override: light-dark(#ffe0dd, #492826);
+  --diffs-bg-selection-override: var(--accent, #2563eb);
+}
+
+:root[data-theme="light"] .elves-pierre-diff-host {
+  --diffs-bg: var(--code, #f7f7f7);
+  --diffs-fg: var(--text, #0e1116);
+  --diffs-bg-separator-override: #e8f0ff;
+  --diffs-bg-addition-override: #daf3df;
+  --diffs-bg-addition-number-override: #daf3df;
+  --diffs-bg-deletion-override: #ffe0dd;
+  --diffs-bg-deletion-number-override: #ffe0dd;
+}
+
+:root[data-theme="dark"] .elves-pierre-diff-host {
+  --diffs-bg: var(--code, #222222);
+  --diffs-fg: var(--text, #f0f3f6);
+  --diffs-bg-separator-override: #223851;
+  --diffs-bg-addition-override: #163f2b;
+  --diffs-bg-addition-number-override: #163f2b;
+  --diffs-bg-deletion-override: #492826;
+  --diffs-bg-deletion-number-override: #492826;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .elves-pierre-diff-host {
+    --diffs-bg: var(--code, #222222);
+    --diffs-fg: var(--text, #f0f3f6);
+    --diffs-bg-separator-override: #223851;
+    --diffs-bg-addition-override: #163f2b;
+    --diffs-bg-addition-number-override: #163f2b;
+    --diffs-bg-deletion-override: #492826;
+    --diffs-bg-deletion-number-override: #492826;
+  }
+}
+
+:root[data-has-background="true"] .elves-pierre-diff-scroller {
+  background-color: var(--code);
+}
+
+:root[data-has-background="true"] .elves-pierre-diff-host {
+  --diffs-bg: var(--code);
+  --diffs-light-bg: var(--code);
+  --diffs-dark-bg: var(--code);
+  --diffs-bg-context-override: var(--code);
+  --diffs-bg-context-gutter-override: color-mix(in srgb, var(--side) 70%, var(--code));
+}
+
+/* 对齐 6072e9be6 changes-views.js 增删计数与首次加载纯骨架占位样式 */
+.session-tools-diff-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.session-tools-additions {
+  color: var(--green-text, var(--green));
+}
+
+.session-tools-deletions {
+  color: var(--danger-text, var(--danger));
+}
+
+.session-tools-diff-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+}
+
+.session-tools-diff-skeleton-stat {
+  display: inline-block;
+  width: 56px;
+  height: 13px;
+}
+
+.session-tools-diff-skeleton-action {
+  display: inline-block;
+  width: 52px;
+  height: 24px;
+}
+
+.session-tools-diff-skeleton-line {
+  display: block;
+  height: 12px;
+}
+
+.session-tools-diff-skeleton-line-65 {
+  width: 65%;
+}
+
+.session-tools-diff-skeleton-line-48 {
+  width: 48%;
+}
+
+.session-tools-diff-skeleton-line-86 {
+  width: 86%;
+}
+
+.session-tools-diff-skeleton-line-92 {
+  width: 92%;
+}
+
+.session-tools-diff-skeleton-line-54 {
+  width: 54%;
+}

@@ -1329,7 +1329,8 @@ async fn app_resource_manifest_matches_public_routes_and_preserves_api_boundary(
     assert!(!paths.contains(&"/side-thread"));
     assert!(!paths.contains(&PREVIEW_WINDOW_PATH));
     assert!(paths.iter().all(|path| !path.starts_with("/api/")));
-    assert!(paths.contains(&"/session-files.js"));
+    assert!(paths.contains(&"/app/workspace-islands.js"));
+    assert!(paths.contains(&"/app/workspace-islands.css"));
     let desktop_manifest = build_app_resources_manifest(web_assets(), true);
     assert!(
         !web_assets()

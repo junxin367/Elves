@@ -22,6 +22,12 @@ export const DUPLICATION_SCOPES = Object.freeze([
     reportRelPath: "temp/jscpd/frontend-prod/jscpd-report.json",
   }),
   Object.freeze({
+    id: "frontend-ts-prod",
+    label: "前端 TS/TSX 生产",
+    scriptName: "dup:report:frontend-ts-prod",
+    reportRelPath: "temp/jscpd/frontend-ts-prod/jscpd-report.json",
+  }),
+  Object.freeze({
     id: "frontend-test",
     label: "前端测试",
     scriptName: "dup:report:frontend-test",
@@ -45,8 +51,10 @@ export function resolveJscpdEntry(repoRoot, options = {}) {
   if (options.jscpdEntry) return options.jscpdEntry;
   const candidateRoots = [resolve(repoRoot), MAIN_REPO_ROOT];
   for (const rootDir of candidateRoots) {
-    const candidate = join(rootDir, "apps/elves-management/node_modules/jscpd/bin/jscpd");
-    if (existsSync(candidate)) return candidate;
+    for (const relBase of ["node_modules", "apps/elves-management/node_modules"]) {
+      const candidate = join(rootDir, relBase, "jscpd/bin/jscpd");
+      if (existsSync(candidate)) return candidate;
+    }
   }
   return null;
 }
@@ -190,9 +198,9 @@ export function runDuplicationCheck(repoRoot, options = {}) {
   }
 
   const localPkgPath = join(root, "apps/elves-management/package.json");
-  const localJscpdEntry = join(root, "apps/elves-management/node_modules/jscpd/bin/jscpd");
+  const hasLocalJscpd = existsSync(join(root, "node_modules/jscpd/bin/jscpd")) || existsSync(join(root, "apps/elves-management/node_modules/jscpd/bin/jscpd"));
 
-  if (!options.jscpdEntry && existsSync(localPkgPath) && existsSync(localJscpdEntry)) {
+  if (!options.jscpdEntry && existsSync(localPkgPath) && hasLocalJscpd) {
     const res = runNpmDupReport(root);
     if (res.error) {
       return {

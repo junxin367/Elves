@@ -52,6 +52,7 @@ pub(crate) struct RunningService {
     pub(crate) child: Child,
     // 仅 stdio 主会话兜底持有 Windows KILL_ON_JOB_CLOSE 作业对象（Drop 时同步 TerminateJobObject 终结包装器后代树，
     // 避免孤儿 stdio 进程残留并持续占用 thread-writer-locks）；私有服务脱离作业存活，隔离推理由调用方自行托管。
+    #[cfg(windows)]
     pub(crate) process_job: Option<elves_core::windows_integration::ProcessJob>,
     // 占用检查绑定实际启动的实例目录，不能借用后来切换的设置或其他 Codex Home。
     pub(crate) codex_home: Option<PathBuf>,
@@ -80,6 +81,7 @@ impl RunningService {
             Box::new(child.stdout.take().context("missing stdout")?);
         Ok(Self {
             child,
+            #[cfg(windows)]
             process_job: None,
             codex_home: None,
             transport,
@@ -322,6 +324,7 @@ async fn private_service(
             let connection = crate::codex_server::connect_running(&server, REQUEST_TIMEOUT).await?;
             return Ok(RunningService {
                 child: connection.child,
+                #[cfg(windows)]
                 process_job: None,
                 codex_home: Some(codex_home.to_path_buf()),
                 transport: ServiceTransport::PrivateServer,
@@ -377,6 +380,7 @@ async fn private_service(
         crate::codex_server::connect(proxy_command(&server.socket), REQUEST_TIMEOUT).await?;
     Ok(RunningService {
         child: connection.child,
+        #[cfg(windows)]
         process_job: None,
         codex_home: Some(codex_home.to_path_buf()),
         transport: ServiceTransport::PrivateServer,
@@ -406,8 +410,6 @@ fn stdio_service(candidate: &Candidate, codex_home: &Path) -> anyhow::Result<Run
     let process_job = child
         .raw_handle()
         .and_then(|handle| elves_core::windows_integration::ProcessJob::attach(handle, true).ok());
-    #[cfg(not(windows))]
-    let process_job = None;
     let stdin = child
         .stdin
         .take()
@@ -427,6 +429,7 @@ fn stdio_service(candidate: &Candidate, codex_home: &Path) -> anyhow::Result<Run
     let stdout: Box<dyn AsyncRead + Send + Sync + Unpin> = Box::new(stdout);
     Ok(RunningService {
         child,
+        #[cfg(windows)]
         process_job,
         codex_home: Some(codex_home.to_path_buf()),
         transport: ServiceTransport::Stdio,
@@ -474,6 +477,7 @@ fn stdio_isolated_service(
     let stdout: Box<dyn AsyncRead + Send + Sync + Unpin> = Box::new(stdout);
     Ok(RunningService {
         child,
+        #[cfg(windows)]
         process_job: None,
         codex_home: Some(codex_home.to_path_buf()),
         transport: ServiceTransport::Stdio,

@@ -224,9 +224,9 @@ test("ast-grep 锁定规则端到端回归：禁止跨唯一实现文件互免�
     // 正向基线：每个唯一实现文件只定义自身归属的函数，其余文件仅导入调用。
     await writeText(
       "assets/harness/format.js",
-      'import { canAnimateMotion } from "./ui/motion.js";\nexport function escapeHtml(v) { return String(v ?? ""); }\nexport const animated = () => canAnimateMotion();\n',
+      'import { abortError } from "./channels.js";\nexport function escapeHtml(v) { return String(v ?? ""); }\nexport const makeAbort = () => abortError();\n',
     );
-    await writeText("assets/harness/ui/motion.js", "export function canAnimateMotion() { return true; }\n");
+    await writeText("assets/harness/channels.js", 'export function abortError() { return new Error("aborted"); }\n');
     await writeText("crates/elves-core/src/lib.rs", "pub fn now_ms() -> u64 {\n    0\n}\n");
     await writeText("crates/elves-harness/src/instances.rs", "pub(super) fn append_known_backend_instances() {\n    let _ = elves_core::now_ms();\n}\n");
 
@@ -235,15 +235,15 @@ test("ast-grep 锁定规则端到端回归：禁止跨唯一实现文件互免�
     assert.equal(clean.ruleTests.ok, true, clean.ruleTests.summary);
     assert.deepEqual(clean.violations, []);
 
-    // a) 跨 canonical 文件互相免疫回归：format.js 重新定义 ui/motion.js 的 canAnimateMotion。
+    // a) 跨 canonical 文件互相免疫回归：format.js 重新定义 channels.js 的 abortError。
     await writeText(
       "assets/harness/format.js",
-      'export function escapeHtml(v) { return String(v ?? ""); }\nexport function canAnimateMotion() { return true; }\n',
+      'export function escapeHtml(v) { return String(v ?? ""); }\nexport function abortError() { return new Error("dup"); }\n',
     );
     // b) 重导出绕过回归：demo.js 通过 export { ... } / export { x as ... } 转发已锁定函数。
     await writeText(
       "assets/harness/features/demo.js",
-      'export { canAnimateMotion } from "../ui/motion.js";\nconst foo = () => true;\nexport { foo as isPlainObject };\nexport { escapeHtml };\nexport { foo as formatByteSize } from "../format.js";\n',
+      'export { abortError } from "../channels.js";\nconst foo = () => true;\nexport { foo as isPlainObject };\nexport { escapeHtml };\nexport { foo as formatByteSize } from "../format.js";\n',
     );
     // c) Rust 跨 canonical 文件互相免疫回归：instances.rs 重新定义 elves-core 的 now_ms。
     await writeText("crates/elves-harness/src/instances.rs", "pub(super) fn append_known_backend_instances() {}\nfn now_ms() -> u64 {\n    1\n}\n");
@@ -251,11 +251,11 @@ test("ast-grep 锁定规则端到端回归：禁止跨唯一实现文件互免�
     const dirty = runDuplicateLockCheck(tempRoot);
     assert.equal(dirty.ok, true, dirty.toolError || "dirty 扫描失败");
     assert.deepEqual(dirty.violations.map(v => `${v.ruleId} ${v.file}:${v.line}`).sort(), [
+      "js-lock-channels assets/harness/features/demo.js:1",
+      "js-lock-channels assets/harness/format.js:2",
       "js-lock-format assets/harness/features/demo.js:3",
       "js-lock-format assets/harness/features/demo.js:4",
       "js-lock-format assets/harness/features/demo.js:5",
-      "js-lock-ui-motion assets/harness/features/demo.js:1",
-      "js-lock-ui-motion assets/harness/format.js:2",
       "rust-lock-elves-core crates/elves-harness/src/instances.rs:2",
     ]);
   } finally {

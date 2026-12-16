@@ -1,0 +1,351 @@
+/*
+ * Elves Markdown 与 Mermaid 渲染视图外链样式（对齐 6072e9be6 线上排版与交互；零行内样式属性，满足生产 CSP）：
+ * - 代码块背景、字体、字号与行高沿用 Elves 现有 CSS 变量（--code / --code-font-family / --code-font-size / --line）；
+ * - 大 Markdown 文件（fileDocument: true）的按视口挂载块占位与 Mermaid 图表/放大预览样式。
+ */
+
+@layer components {
+.markdown p {
+  margin: 0 0 14px;
+}
+
+.markdown h1,
+.markdown h2,
+.markdown h3 {
+  line-height: 1.5;
+  margin: 22px 0 12px;
+  font-size: 1.35714rem;
+}
+
+.markdown h1 {
+  font-size: 1.71429rem;
+}
+
+.markdown h3 {
+  font-size: 1.14286rem;
+}
+
+.markdown ul,
+.markdown ol {
+  padding-left: 24px;
+  margin: 8px 0 16px;
+}
+
+.markdown li {
+  padding: 2px 0;
+}
+
+.markdown blockquote {
+  margin: 14px 0;
+  padding: 4px 14px;
+  border-left: 3px solid var(--line);
+  color: var(--muted);
+}
+
+.markdown a {
+  color: var(--accent-text);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.markdown a:hover {
+  color: var(--accent-text-hover);
+}
+
+.markdown a.message-file-reference,
+.markdown a.local-file-reference {
+  text-decoration: none;
+}
+
+.markdown code {
+  font-family: var(--code-font-family, "JetBrains Mono", Consolas, monospace);
+  font-size: var(--code-font-size, 12px);
+  background: var(--code);
+  padding: 2px 5px;
+  border-radius: 4px;
+}
+
+.markdown hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+  margin: 20px 0;
+}
+
+.code-block {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--code);
+  overflow: hidden;
+  margin: 16px 0;
+}
+
+.markdown .code-block {
+  margin-block: 1.25em;
+}
+
+.code-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--line);
+  font-size: 0.78571rem;
+  color: var(--muted);
+}
+
+.copy-code {
+  border: 0;
+  padding: 2px 5px;
+  font-size: 0.78571rem;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.code-block pre {
+  margin: 0;
+  padding: 16px;
+  overflow: auto;
+  font-family: var(--code-font-family, "JetBrains Mono", Consolas, monospace);
+  font-size: var(--code-font-size, 12px);
+  line-height: 1.65;
+}
+
+.code-block pre code {
+  background: none;
+  padding: 0;
+  font-size: inherit;
+  line-height: inherit;
+}
+
+.table-scroll {
+  overflow: auto;
+  margin: 16px 0;
+}
+
+.markdown table {
+  border-collapse: collapse;
+  min-width: 60%;
+  font-size: 0.85714rem;
+}
+
+.markdown th,
+.markdown td {
+  border: 1px solid var(--line);
+  padding: 7px 12px;
+  text-align: left;
+}
+
+.markdown th {
+  background: var(--side);
+}
+
+/* 仅作用于 .markdown 正文内图片，严禁裸写 .message-image 击穿用户附件缩略图（80×80 / 50×50）的工具类宽高。 */
+.markdown .message-image-link {
+  display: block;
+  width: fit-content;
+  max-width: min(100%, 150px);
+  margin: 16px 0;
+  text-decoration: none;
+}
+
+.markdown .message-image {
+  display: block;
+  max-width: min(100%, 150px);
+  max-height: 150px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+@media (max-width: 760px) {
+  .markdown .message-image-link,
+  .markdown .message-image {
+    max-width: min(100%, 120px);
+  }
+
+  .markdown .message-image {
+    max-height: 120px;
+  }
+}
+
+.markdown .message-image-loading {
+  position: relative;
+  min-width: 1px;
+  min-height: 1.6em;
+}
+
+.markdown .message-image-loading::before {
+  content: "正在加载图片…";
+  display: block;
+  color: var(--muted);
+  font-size: 0.85714rem;
+  line-height: 1.6;
+}
+
+.markdown .message-image.message-image-pending {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  max-width: 1px;
+  max-height: 1px;
+  border: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* Mermaid 离屏测绘与交互态（对齐 6072e9be6） */
+.mermaid-render-stage {
+  position: fixed;
+  left: -100000px;
+  top: 0;
+  width: 800px;
+  visibility: hidden;
+  pointer-events: none;
+  font-size: 16px;
+}
+
+.mermaid-block .code-header {
+  gap: 8px;
+  flex-wrap: nowrap;
+}
+
+.mermaid-block .code-header > :first-child {
+  margin-right: auto;
+}
+
+.mermaid-source-toggle {
+  border: 0;
+  padding: 2px 5px;
+  font-size: inherit;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.mermaid-status {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: inherit;
+  color: var(--muted);
+}
+
+.mermaid-diagram-trigger {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  margin: 16px auto;
+  padding: 4px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  cursor: zoom-in;
+  line-height: 0;
+  transition: background-color var(--duration-control-color, var(--duration-control, 150ms));
+}
+
+.mermaid-diagram-trigger[hidden] {
+  display: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .mermaid-diagram-trigger:hover:not(:disabled) {
+    background: var(--hover);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mermaid-diagram-trigger {
+    transition: none;
+  }
+}
+
+.mermaid-diagram-trigger:focus-visible {
+  outline: 1px solid var(--focus-ring);
+  outline-offset: -1px;
+}
+
+.mermaid-diagram {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  margin: 16px auto;
+}
+
+.mermaid-diagram-trigger > .mermaid-diagram {
+  margin: 0;
+}
+
+.mermaid-ready {
+  border-color: transparent;
+  background: transparent;
+}
+
+.mermaid-ready .code-header {
+  border: 0;
+  padding-inline: 0;
+}
+
+.mermaid-ready .code-header > :first-child {
+  visibility: hidden;
+}
+
+/* 文件查看器 Markdown 相对字号（保留 6072e9be6 features.css:975-979,1070-1075 需求注释与规则） */
+.markdown.session-files-markdown {
+  font-size: var(--file-reading-font-size, 13px);
+}
+
+.markdown.session-files-markdown h1 {
+  font-size: 1.5em;
+}
+
+.markdown.session-files-markdown h2 {
+  font-size: 1.25em;
+}
+
+.markdown.session-files-markdown h3 {
+  font-size: 1.1em;
+}
+
+.markdown.session-files-markdown code,
+.markdown.session-files-markdown .code-block pre,
+.markdown.session-files-markdown a.message-file-reference.message-file-reference--code {
+  font-size: 0.92em;
+}
+
+.markdown.session-files-markdown .code-block pre code {
+  font-size: inherit;
+}
+
+.markdown.session-files-markdown .code-header {
+  font-size: 0.85em;
+}
+
+/* 大 Markdown 文件预览（OPT-029 fileDocument:true）按视口挂载槽位 */
+.md-viewport-slot {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 72px;
+}
+
+.md-viewport-placeholder {
+  min-height: 44px;
+}
+
+/* Mermaid / 正文图片放大预览弹层 */
+.md-media-preview-image {
+  display: block;
+  max-width: min(92vw, 1280px);
+  max-height: 82dvh;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: 8px;
+}
+}

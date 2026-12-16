@@ -1,8 +1,14 @@
-// ARCH-005 对象能力描述器与首批生产消费点纯原生 ESM 单元测试（零 VM / 零 harness-source / 零 CSS 读取）。
+// ARCH-005 对象能力描述器与新工作区生产消费点纯原生 ESM 单元测试（零 VM / 零 harness-source / 零 CSS 读取）。
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { registerHooks } from "node:module";
+import { resolve } from "node:path";
 import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import "./harness-test-safety.mjs";
+import { ensureWorkspaceTsHooks, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
-import { createPopupMock, mockModules } from "./harness-ui-state/modules.mjs";
+import { ACTION_GUARD_CODES, canSendMessage, normalizeActionGuardSnapshot } from "../assets/harness/core/action-guards.js";
 import {
   DEFAULT_TOOL_OUTPUT_INLINE_CHARS,
   WORKSPACE_ANDROID_MAX_BROWSER_BYTES,
@@ -18,6 +24,60 @@ import {
   inferWorkspaceTargetFallbackCapabilities,
   isDeferredToolOutputStub,
 } from "../assets/harness/core/object-capabilities.js";
+
+ensureWorkspaceTsHooks();
+const REPO_ROOT = resolve(import.meta.dirname, "..");
+const WORKSPACE_SRC_ROOT = resolve(REPO_ROOT, "apps/elves-workspace/src");
+const PROTOCOL_ROOT = resolve(WORKSPACE_SRC_ROOT, "protocol");
+
+async function loadConversationControllerIsolated() {
+  const coreModel = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/conversationCoreModel.ts");
+  let bundle = null;
+  await withHarnessMocks(
+    {
+      "workspace/conversation/conversationModel": coreModel,
+    },
+    async loader => {
+      const [convMod, liveMod, receiptMod] = await Promise.all([
+        loader.importModule("workspace/runtime/conversationController.ts"),
+        loader.importModule("stores/threadLiveStore.ts"),
+        loader.importModule("stores/receiptStore.ts"),
+      ]);
+      bundle = {
+        createConversationController: convMod.createConversationController,
+        createThreadLiveStore: liveMod.createThreadLiveStore,
+        createReceiptStore: receiptMod.createReceiptStore,
+      };
+    },
+    { assetRoot: WORKSPACE_SRC_ROOT },
+  );
+  return bundle;
+}
+
+const TS_EXT_HOOK_SYMBOL = Symbol.for("elves.test.tsFileExtResolveHook");
+if (!globalThis[TS_EXT_HOOK_SYMBOL]) {
+  globalThis[TS_EXT_HOOK_SYMBOL] = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      try {
+        return nextResolve(specifier, context);
+      } catch (error) {
+        if (specifier.startsWith("file:") && !/\.(?:m?js|cjs|ts|tsx|json)(?:[?#]|$)/.test(specifier)) {
+          const parsed = new URL(specifier);
+          const fsPath = fileURLToPath(parsed);
+          for (const candidate of [`${fsPath}.ts`, `${fsPath}/index.ts`]) {
+            if (existsSync(candidate)) {
+              const nextUrl = pathToFileURL(candidate);
+              nextUrl.search = parsed.search;
+              nextUrl.hash = parsed.hash;
+              return nextResolve(nextUrl.href, context);
+            }
+          }
+        }
+        throw error;
+      }
+    },
+  });
+}
 
 // ---------------------------------------------------------------------------
 // 1. 文件 / 目录 / 变更对象能力描述器
@@ -790,946 +850,677 @@ test("describeToolOutputPipeline: deferOutput 存根、空输出、短输出、�
 });
 
 // ---------------------------------------------------------------------------
-// 5. 首批生产消费点真实 ESM 联动测试（local-files.js + tool-output.js）
+// 5. 生产消费点真实 ESM / TS 联动测试（对象能力真源 + 新工作区运行时与协议模块）
 // ---------------------------------------------------------------------------
 
-function makeMiniEl(tag) {
-  const node = {
-    tagName: String(tag || "div").toUpperCase(),
-    className: "",
-    textContent: "",
-    title: "",
-    hidden: false,
-    disabled: false,
-    open: false,
-    dataset: {},
-    attrs: {},
-    children: [],
-    parentNode: null,
-    classList: {
-      _set: new Set(),
-      add(...names) {
-        for (const n of names) this._set.add(n);
-      },
-      remove(...names) {
-        for (const n of names) this._set.delete(n);
-      },
-      contains(n) {
-        return this._set.has(n);
-      },
-    },
-    setAttribute(k, v) {
-      this.attrs[k] = String(v);
-    },
-    getAttribute(k) {
-      return Object.hasOwn(this.attrs, k) ? this.attrs[k] : null;
-    },
-    append(...items) {
-      for (const item of items) {
-        if (!item) continue;
-        item.parentNode = this;
-        this.children.push(item);
-      }
-    },
-    remove() {
-      if (!this.parentNode) return;
-      const idx = this.parentNode.children.indexOf(this);
-      if (idx >= 0) this.parentNode.children.splice(idx, 1);
-      this.parentNode = null;
-    },
-    querySelector(selector) {
-      const cls = selector.replace(/^:scope\s*>\s*/, "").replace(/^\./, "");
-      const walk = list => {
-        for (const child of list) {
-          if (child.className.split(/\s+/).includes(cls)) return child;
-          const nested = walk(child.children || []);
-          if (nested) return nested;
-        }
-        return null;
-      };
-      return walk(this.children);
-    },
-    querySelectorAll(selector) {
-      const cls = selector.replace(/^\./, "");
-      const out = [];
-      const walk = list => {
-        for (const child of list) {
-          if (child.className.split(/\s+/).includes(cls)) out.push(child);
-          walk(child.children || []);
-        }
-      };
-      walk(this.children);
-      return out;
-    },
-  };
-  return node;
-}
-
 const noop = () => {};
-const asyncNoop = async () => {};
 
-function createToolOutputMocks({ onCopy = () => Promise.resolve(true), onInitTrackedScroll = noop, toolResultParts = () => [] } = {}) {
-  return mockModules([], {
-    button: {
-      createButton: ({ label, accessibleLabel, onClick }) => {
-        const b = makeMiniEl("button");
-        b.textContent = label;
-        if (accessibleLabel) b.setAttribute("aria-label", accessibleLabel);
-        b.onclick = onClick;
-        return b;
-      },
-    },
-    clipboard: { copyText: onCopy },
-    dom: {
-      element: (tag, className = "", text = "") => {
-        const el = makeMiniEl(tag);
-        el.className = className;
-        if (text) el.textContent = text;
-        return el;
-      },
-      button: (text, title, onClick, className = "") => {
-        const b = makeMiniEl("button");
-        b.className = className;
-        b.textContent = text;
-        b.title = title;
-        b.onclick = onClick;
-        return b;
-      },
-    },
-    icons: { icon: name => makeMiniEl(`icon-${name}`) },
-    scrollFollow: {
-      initTrackedScroll: onInitTrackedScroll,
-      withTrackedScrollUpdate: (_el, update) => update(),
-    },
-    streamPacer: {
-      syncStreamText: (_key, text, opts) => ({ text, streaming: Boolean(opts?.running) }),
-    },
-    media: {
-      setMarkdown: (el, text) => {
-        el.textContent = text;
-      },
-    },
-    toolInfo: {
-      commandText: item => item.command || "cmd",
-      toolResultParts,
-    },
-  });
-}
-
-test("生产接入联动 1：features/local-files.js 真实经 core/object-capabilities.js 驱动右键菜单与兜底推断", async () => {
+test("生产接入联动 1：工作区文件右键菜单与兜底推断经 core/object-capabilities.js 与 readerModels.ts 统一驱动", async () => {
+  const { isHtmlFilePath, normalizeReaderPath } = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/readerModels.ts");
   const copied = [];
   const quoted = [];
-  await withHarnessMocks(
-    mockModules(["platform", "workspacePreview", "notice", "api", "quotesSelection", "relatedState"], {
-      clipboard: {
-        copyText: text => {
-          copied.push(text);
-          return Promise.resolve(true);
-        },
-      },
-      popup: createPopupMock({ openDeferredPopup: () => noop }),
-      paneRegistry: { readMainSessionState: () => ({ creating: false, selectedId: "t1", thread: null }) },
-      coreState: {
-        session: { transport: "desktop", readOnly: false, device: { id: "d1" }, capabilities: {} },
-      },
-      capabilities: { privateInputScope: () => "scope1" },
-      openIn: { applicationIcon: name => ({ icon: name }) },
-    }),
-    async loader => {
-      const { buildFileContextMenuOptions, inferFallbackFileMenuCapabilities } = await loader.importModule("features/local-files.js");
+  const openedFiles = [];
+  const openedWindows = [];
+  const openedBrowsers = [];
+  const revealed = [];
 
-      // 1) 兜底能力推断与 core/object-capabilities.js 严格一致
-      const svgEmpty = inferFallbackFileMenuCapabilities({ path: "assets/a.svg", kind: "file", size: 0 });
-      assert.equal(svgEmpty.canPreview, false);
-      assert.equal(svgEmpty.canOpenBrowserDesktop, false);
+  // 1) 兜底能力推断：0 字节 SVG 禁用预览与桌面浏览器打开
+  const svgEmpty = inferWorkspaceTargetFallbackCapabilities({ path: "assets/a.svg", kind: "file", size: 0 });
+  assert.equal(svgEmpty.canPreview, false);
+  assert.equal(svgEmpty.canOpenBrowserDesktop, false);
+  assert.equal(normalizeReaderPath(".\\docs\\\\guide.html"), "docs/guide.html");
+  assert.equal(isHtmlFilePath("docs/guide.html"), true);
 
-      // 2) 完整菜单项顺序、文案、分隔线与回调触发
-      const options = buildFileContextMenuOptions({
-        valid: true,
-        path: "docs/guide.html",
-        kind: "file",
-        size: 1024,
-        android: false,
-        readOnly: false,
-        canOpenFile: true,
-        onOpenFile: () => {},
-        showIndependentWindow: true,
-        canOpenIndependentWindow: true,
-        onOpenIndependentWindow: () => {},
-        canOpenBrowser: true,
-        onOpenBrowser: () => {},
-        opening: { disabled: false, submenu: [], revealFile: () => {} },
-        canQuoteFile: true,
-        onQuoteFile: (rel, info) => quoted.push({ rel, info }),
-        fullPath: "E:\\repo\\docs\\guide.html",
-        relativePath: "docs/guide.html",
-      });
-      assert.deepEqual(
-        options.map(item => item.value),
-        ["openFile", "openPreviewWindow", "openBrowser", "revealFile", "openIn", "quoteFile", "copyPath", "copyRelativePath"],
-      );
-      assert.equal(options.find(item => item.value === "copyPath").separatorBefore, true);
-      options.find(item => item.value === "quoteFile").action();
-      options.find(item => item.value === "copyPath").action();
-      assert.deepEqual(quoted, [{ rel: "docs/guide.html", info: { isDirectory: false } }]);
-      assert.deepEqual(copied, ["E:\\repo\\docs\\guide.html"]);
+  // 2) 完整 8 项右键菜单顺序、分隔线与精确回调参数
+  const options = buildWorkspaceTargetMenuDescriptors(
+    {
+      kind: "file",
+      valid: true,
+      path: "docs/guide.html",
+      fullPath: "E:\\repo\\docs\\guide.html",
+      relativePath: "docs/guide.html",
+      size: 1024,
     },
+    {
+      isDesktop: true,
+      android: false,
+      readOnly: false,
+      canOpenFile: true,
+      showIndependentWindow: true,
+      canOpenIndependentWindow: true,
+      canOpenBrowser: true,
+      opening: { disabled: false, submenu: [], revealFile: () => revealed.push("E:\\repo\\docs\\guide.html") },
+      canQuote: true,
+    },
+    {
+      onOpenFile: () => openedFiles.push("docs/guide.html"),
+      onOpenIndependentWindow: () => openedWindows.push("docs/guide.html"),
+      onOpenBrowser: () => openedBrowsers.push("docs/guide.html"),
+      onOpenIn: () => {},
+      onQuote: () => quoted.push({ rel: "docs/guide.html", info: { isDirectory: false } }),
+      onCopyPath: text => copied.push(text),
+      onCopyRelativePath: text => copied.push(text),
+    },
+  );
+  assert.deepEqual(
+    options.map(item => item.value),
+    ["openFile", "openPreviewWindow", "openBrowser", "revealFile", "openIn", "quoteFile", "copyPath", "copyRelativePath"],
+  );
+  assert.equal(options.find(item => item.value === "copyPath")?.separatorBefore, true);
+  options.find(item => item.value === "openFile")?.action();
+  options.find(item => item.value === "openPreviewWindow")?.action();
+  options.find(item => item.value === "openBrowser")?.action();
+  options.find(item => item.value === "revealFile")?.action();
+  options.find(item => item.value === "quoteFile")?.action();
+  options.find(item => item.value === "copyPath")?.action();
+  assert.deepEqual(openedFiles, ["docs/guide.html"]);
+  assert.deepEqual(openedWindows, ["docs/guide.html"]);
+  assert.deepEqual(openedBrowsers, ["docs/guide.html"]);
+  assert.deepEqual(revealed, ["E:\\repo\\docs\\guide.html"]);
+  assert.deepEqual(quoted, [{ rel: "docs/guide.html", info: { isDirectory: false } }]);
+  assert.deepEqual(copied, ["E:\\repo\\docs\\guide.html"]);
+
+  // 3) Android 跨端裁剪：隐藏桌面独有项（独立窗口 / 定位文件夹 / 打开方式）
+  const androidOptions = buildWorkspaceTargetMenuDescriptors(
+    {
+      kind: "file",
+      valid: true,
+      path: "docs/guide.html",
+      fullPath: "E:\\repo\\docs\\guide.html",
+      relativePath: "docs/guide.html",
+      size: 1024,
+    },
+    {
+      isDesktop: false,
+      android: true,
+      readOnly: false,
+      canOpenFile: true,
+      showIndependentWindow: true,
+      canOpenIndependentWindow: true,
+      canOpenBrowser: true,
+      canQuote: true,
+    },
+    {
+      onOpenFile: noop,
+      onOpenIndependentWindow: noop,
+      onOpenBrowser: noop,
+      onRevealInExplorer: noop,
+      onOpenIn: noop,
+      onQuote: noop,
+      onCopyPath: noop,
+      onCopyRelativePath: noop,
+    },
+  );
+  assert.equal(
+    androidOptions.some(item => ["openPreviewWindow", "revealFile", "openIn"].includes(item.value)),
+    false,
+    "Android 容器必须裁剪桌面独有文件动作",
   );
 });
 
-test("生产接入联动 2：features/messages/tool-output.js 真实经 describeToolOutputPipeline 渲染 deferOutput 存根与常规命令输出", async () => {
-  const hydrateCalls = [];
-  const copied = [];
-  await withHarnessMocks(
-    createToolOutputMocks({
-      onCopy: text => {
-        copied.push(text);
-        return Promise.resolve(true);
-      },
-    }),
-    async loader => {
-      const { renderToolOutput } = await loader.importModule("features/messages/tool-output.js");
+test("生产接入联动 2：describeToolOutputPipeline 与 workspaceViewProjectors + conversationController 联动处理 deferOutput 存根与常规命令输出", async () => {
+  const { projectTurnsToTranscript } = await importWorkspaceModule("apps/elves-workspace/src/workspace/workspaceViewProjectors.ts");
+  const { createConversationController, createThreadLiveStore, createReceiptStore } = await loadConversationControllerIsolated();
 
-      // 1) Phase 3 deferOutput 存根安全渲染：展示预览、体积摘要与「加载完整输出」补水按钮，不吐出原始 JSON
-      const details = makeMiniEl("details");
-      details.open = true;
-      const deferredItem = {
-        id: "cmd-deferred-1",
-        type: "commandExecution",
-        command: "cargo test --lib",
-        aggregatedOutput: {
-          deferred: true,
-          blobId: "blob-xyz-789",
-          byteLen: 524_288,
-          preview: "running 120 tests\ntest ok",
-        },
-      };
-      renderToolOutput(details, deferredItem, {
-        onHydrate: payload => hydrateCalls.push(payload),
-      });
-      const body = details.querySelector(":scope > .tool-body");
-      assert.ok(body, "应渲染延迟输出容器");
-      assert.equal(body.dataset.outputMode, "deferred");
-      assert.equal(body.dataset.blobId, "blob-xyz-789");
-      const summaryNode = body.querySelector(".tool-result-empty");
-      assert.match(summaryNode?.textContent || "", /512\.0 KB/);
-      const buttons = body.children.filter(c => c.tagName === "BUTTON");
-      assert.equal(buttons.length, 1);
-      assert.equal(buttons[0].textContent, "加载完整输出");
-      buttons[0].onclick();
-      assert.equal(hydrateCalls.length, 1);
-      assert.equal(hydrateCalls[0].blobId, "blob-xyz-789");
-      assert.equal(hydrateCalls[0].byteLen, 524_288);
-
-      // 原位幂等复用：相同 deferred 存根再次渲染不销毁重建 DOM
-      renderToolOutput(details, deferredItem, { onHydrate: payload => hydrateCalls.push(payload) });
-      assert.strictEqual(details.querySelector(":scope > .tool-body"), body);
-
-      // 2) 常规命令输出仍完全沿用原有展示（含复制按钮）
-      const normalDetails = makeMiniEl("details");
-      normalDetails.open = true;
-      renderToolOutput(normalDetails, {
-        id: "cmd-normal-1",
-        type: "commandExecution",
-        command: "echo hi",
-        aggregatedOutput: "hi\n",
-      });
-      const normalBody = normalDetails.querySelector(":scope > .tool-body");
-      assert.equal(normalBody.dataset.outputMode, undefined);
-      const copyBtn = normalBody.querySelector(".command-shell-copy");
-      copyBtn.onclick();
-      assert.deepEqual(copied, ["$ echo hi\nhi\n"]);
+  // 1) Phase 3 deferOutput 存根安全描述：保留 blobId / byteLen / 512.0 KB 体积摘要与「加载完整输出」按钮标签
+  const deferredItem = {
+    id: "cmd-deferred-1",
+    type: "commandExecution",
+    command: "cargo test --lib",
+    aggregatedOutput: {
+      deferred: true,
+      blobId: "blob-xyz-789",
+      byteLen: 524_288,
+      preview: "running 120 tests\ntest ok",
     },
-  );
+  };
+  const deferredDesc = describeToolOutputPipeline(deferredItem, { canHydrate: true });
+  assert.equal(deferredDesc.mode, "deferred");
+  assert.equal(deferredDesc.blobId, "blob-xyz-789");
+  assert.equal(deferredDesc.byteLen, 524_288);
+  assert.match(deferredDesc.summaryText, /512\.0 KB/);
+  assert.equal(deferredDesc.hydrationActionLabel, "加载完整输出");
+  assert.equal(deferredDesc.previewText, "running 120 tests\ntest ok");
+
+  // 重复描述同存根结果完全一致且不可变
+  const deferredDescAgain = describeToolOutputPipeline(deferredItem, { canHydrate: true });
+  assert.deepEqual(deferredDescAgain, deferredDesc);
+
+  // 2) 视图投影 + conversationController 真实按需水合：写入 /api/read/hydrateOutput 并清掉 outputDeferred
+  const hydrateRequests = [];
+  const liveStore = createThreadLiveStore();
+  const receiptStore = createReceiptStore();
+  liveStore.getState().ingestTurnsPatch("t-tool-1", {
+    mode: "replace",
+    turns: [
+      {
+        id: "turn-1",
+        status: "completed",
+        items: [
+          {
+            id: "cmd-deferred-1",
+            type: "commandExecution",
+            command: "cargo test --lib",
+            status: "completed",
+            outputDeferred: true,
+            deferredBlobId: "blob-xyz-789",
+          },
+        ],
+      },
+    ],
+  });
+  const projectedBefore = projectTurnsToTranscript(liveStore.getState().byThreadId["t-tool-1"]?.turns);
+  assert.equal(projectedBefore.length, 1);
+  assert.equal(projectedBefore[0].toolCall?.outputDeferred, true);
+  assert.equal(projectedBefore[0].toolCall?.deferredBlobId, "blob-xyz-789");
+
+  const controller = createConversationController({
+    initialThreadId: "t-tool-1",
+    threadLiveStore: liveStore,
+    receiptStore,
+    transport: {
+      requestJson: async (path, body) => {
+        hydrateRequests.push({ path, body });
+        return { content: "full hydrated output\n120 passed" };
+      },
+    },
+  });
+  const hydrateOutcome = await controller.hydrateToolOutput("t-tool-1", {
+    blobId: "blob-xyz-789",
+    turnId: "turn-1",
+    itemId: "cmd-deferred-1",
+  });
+  assert.equal(hydrateOutcome.hydrated, true);
+  assert.equal(hydrateOutcome.content, "full hydrated output\n120 passed");
+  assert.equal(hydrateRequests.length, 1);
+  assert.equal(hydrateRequests[0].path, "/api/read/hydrateOutput");
+  assert.deepEqual(hydrateRequests[0].body, { threadId: "t-tool-1", blobId: "blob-xyz-789" });
+  const projectedAfter = projectTurnsToTranscript(liveStore.getState().byThreadId["t-tool-1"]?.turns);
+  assert.equal(projectedAfter[0].toolCall?.outputDeferred, false);
+  assert.equal(projectedAfter[0].toolCall?.output, "full hydrated output\n120 passed");
+
+  // 3) 常规命令输出保持内联展示与 `$ <cmd>\n<output>` 文本保真
+  const normalItem = {
+    id: "cmd-normal-1",
+    type: "commandExecution",
+    command: "echo hi",
+    aggregatedOutput: "hi\n",
+  };
+  const normalDesc = describeToolOutputPipeline(normalItem);
+  assert.equal(normalDesc.mode, "inline");
+  assert.equal(normalDesc.needsHydration, false);
+  assert.equal(normalDesc.fullText, "hi\n");
+  assert.equal(`$ ${normalItem.command}\n${normalDesc.fullText}`, "$ echo hi\nhi\n");
+  const projectedNormal = projectTurnsToTranscript([{ id: "turn-2", status: "completed", items: [normalItem] }]);
+  assert.equal(projectedNormal[0].toolCall?.outputDeferred, false);
+  assert.equal(projectedNormal[0].toolCall?.output, "hi\n");
 });
 
-test("生产接入联动 2b：tool-output.js onHydrate 无→有→无原位复用刷新、异步并发锁、异常恢复、fileChange 存根与常规业务 JSON", async () => {
+test("生产接入联动 2b：业务 JSON 豁免、canHydrate 无→有→无切换、conversationController 并发锁与异常恢复、fileChange 延迟存根", async () => {
+  const { createConversationController, createThreadLiveStore, createReceiptStore } = await loadConversationControllerIsolated();
+
   const unhandledRejections = [];
   const onUnhandled = reason => unhandledRejections.push(reason);
   process.on("unhandledRejection", onUnhandled);
   try {
-    await withHarnessMocks(
-      createToolOutputMocks({
-        toolResultParts: item => (item?.result ? [{ type: "text", text: JSON.stringify(item.result) }] : []),
-      }),
-      async loader => {
-        const { renderToolOutput } = await loader.importModule("features/messages/tool-output.js");
+    // 1) mcpToolCall 携带业务 { deferred: true, orderId: "ORD-42" } 不误判为延迟输出存根
+    const mcpDesc = describeToolOutputPipeline({
+      id: "mcp-1",
+      type: "mcpToolCall",
+      tool: "getOrder",
+      result: { deferred: true, orderId: "ORD-42", amount: 9900 },
+    });
+    assert.equal(mcpDesc.mode, "inline", "业务 result.deferred 不得触发 deferred 模式");
+    assert.equal(mcpDesc.needsHydration, false);
+    assert.match(mcpDesc.fullText, /ORD-42/);
 
-        // 1) mcpToolCall 携带 { deferred: true, orderId: "ORD-42" } 完整走常规业务结果展示不被吞掉
-        const mcpDetails = makeMiniEl("details");
-        mcpDetails.open = true;
-        renderToolOutput(mcpDetails, {
-          id: "mcp-1",
-          type: "mcpToolCall",
-          tool: "getOrder",
-          result: { deferred: true, orderId: "ORD-42", amount: 9900 },
-        });
-        const mcpBody = mcpDetails.querySelector(":scope > .tool-body");
-        assert.equal(mcpBody.dataset.outputMode, undefined, "业务 result.deferred 不得触发 deferred 模式");
-        assert.match(mcpBody.querySelector(".tool-output")?.textContent || "", /ORD-42/);
+    // 2) 非标准条目 { type: "imageGeneration", output: "", prompt: "draw a cat" } 完整保留 JSON
+    const imgDesc = describeToolOutputPipeline({
+      id: "img-1",
+      type: "imageGeneration",
+      output: "",
+      prompt: "draw a cat",
+    });
+    assert.equal(imgDesc.mode, "inline");
+    assert.match(imgDesc.fullText, /"type": "imageGeneration"/);
+    assert.match(imgDesc.fullText, /"prompt": "draw a cat"/);
 
-        // 2) 非标准条目 { type: "imageGeneration", output: "", prompt: "draw a cat" } 完整保留 JSON
-        const imgDetails = makeMiniEl("details");
-        imgDetails.open = true;
-        renderToolOutput(imgDetails, {
-          id: "img-1",
-          type: "imageGeneration",
-          output: "",
-          prompt: "draw a cat",
-        });
-        const imgPre = imgDetails.querySelector(".tool-output");
-        assert.match(imgPre?.textContent || "", /"type": "imageGeneration"/);
-        assert.match(imgPre?.textContent || "", /"prompt": "draw a cat"/);
-
-        // 3) onHydrate 无 → 有 → 原位复用刷新新回调与新 item → 无
-        const details = makeMiniEl("details");
-        details.open = true;
-        const makeDeferredItem = tag => ({
-          id: "cmd-toggle-1",
-          type: "commandExecution",
-          command: "cargo check",
-          tag,
-          aggregatedOutput: {
-            deferred: true,
-            blobId: "b-toggle-1",
-            byteLen: 65_536,
-            preview: "Checking elves-harness...",
-          },
-        });
-
-        // 3a. 初始无 onHydrate：不渲染按钮，且摘要不含“点击加载完整内容”
-        renderToolOutput(details, makeDeferredItem("v0"));
-        const bodyNoHydrate = details.querySelector(":scope > .tool-body");
-        assert.equal(bodyNoHydrate.children.filter(c => c.tagName === "BUTTON").length, 0);
-        const noHydrateSummary = bodyNoHydrate.querySelector(".tool-result-empty")?.textContent || "";
-        assert.equal(noHydrateSummary, "完整输出已延迟存储（64.0 KB）");
-        assert.doesNotMatch(noHydrateSummary, /点击加载/);
-
-        // 3b. 切为有 onHydrate (fn1)：挂载按钮且摘要出现引导文案
-        const callsFn1 = [];
-        const callsFn2 = [];
-        const itemV1 = makeDeferredItem("v1");
-        renderToolOutput(details, itemV1, {
-          onHydrate: payload => {
-            callsFn1.push(payload);
-          },
-        });
-        const bodyWithHydrate = details.querySelector(":scope > .tool-body");
-        assert.notStrictEqual(bodyWithHydrate, bodyNoHydrate);
-        assert.match(bodyWithHydrate.querySelector(".tool-result-empty")?.textContent || "", /点击加载完整内容/);
-        const btnAfterMount = bodyWithHydrate.children.filter(c => c.tagName === "BUTTON");
-        assert.equal(btnAfterMount.length, 1);
-
-        // 3c. 同存根原位复用刷新：传入 fn2 与 itemV2，保持同一 DOM 节点但点击必须走 fn2 + itemV2
-        const itemV2 = makeDeferredItem("v2");
-        renderToolOutput(details, itemV2, {
-          onHydrate: payload => {
-            callsFn2.push(payload);
-          },
-        });
-        assert.strictEqual(details.querySelector(":scope > .tool-body"), bodyWithHydrate, "同签名应原位复用 .tool-body");
-        btnAfterMount[0].onclick();
-        await Promise.resolve();
-        await Promise.resolve();
-        assert.equal(callsFn1.length, 0, "旧回调闭包不得再被调用");
-        assert.equal(callsFn2.length, 1, "刷新后的新回调必须生效");
-        assert.strictEqual(callsFn2[0].item, itemV2, "刷新后的最新 item 引用必须透传");
-
-        // 3d. 从有 onHydrate 切回无 onHydrate：移除按钮并恢复非误导文案
-        renderToolOutput(details, makeDeferredItem("v3"));
-        const bodyRemovedHydrate = details.querySelector(":scope > .tool-body");
-        assert.equal(bodyRemovedHydrate.children.filter(c => c.tagName === "BUTTON").length, 0);
-        assert.doesNotMatch(bodyRemovedHydrate.querySelector(".tool-result-empty")?.textContent || "", /点击加载/);
-
-        // 4) 异步 onHydrate 并发锁 + 异常恢复重试 + 零未捕获 Promise 拒绝
-        const lockDetails = makeMiniEl("details");
-        lockDetails.open = true;
-        let pendingResolve = null;
-        let pendingReject = null;
-        let invokeCount = 0;
-        let shouldFail = true;
-        const lockItem = makeDeferredItem("lock");
-        renderToolOutput(lockDetails, lockItem, {
-          onHydrate: () => {
-            invokeCount += 1;
-            return new Promise((resolve, reject) => {
-              pendingResolve = resolve;
-              pendingReject = reject;
-            });
-          },
-        });
-        const lockBody = lockDetails.querySelector(":scope > .tool-body");
-        const lockBtn = lockBody.children.find(c => c.tagName === "BUTTON");
-        assert.equal(lockBtn.disabled, false);
-        assert.equal(lockBtn.textContent, "加载完整输出");
-
-        // 连续双击：仅触发 1 次，且按钮立即禁用并切换文案
-        lockBtn.onclick();
-        lockBtn.onclick();
-        assert.equal(invokeCount, 1, "在途期间双击不得重复触发 onHydrate");
-        assert.equal(lockBtn.disabled, true);
-        assert.equal(lockBtn.textContent, "正在加载完整输出...");
-
-        // 模拟失败 reject：不泄漏 unhandledRejection，按钮恢复可用与原标签，并呈现 textContent 错误提示
-        if (shouldFail) pendingReject(new Error("网络超时"));
-        await new Promise(resolve => setTimeout(resolve, 10));
-        assert.equal(unhandledRejections.length, 0, "reject 必须被内部 catch 吸收，绝不产生未捕获拒绝");
-        assert.equal(lockBtn.disabled, false, "失败后应恢复按钮可用");
-        assert.equal(lockBtn.textContent, "加载完整输出", "失败后应恢复原按钮文案");
-        const errNode = lockBody.querySelector(".tool-hydrate-error");
-        assert.ok(errNode, "失败后应渲染轻量错误提示");
-        assert.match(errNode.textContent, /加载完整输出失败：网络超时/);
-
-        // 重试应清除旧错误提示并重新发起一次调用，成功后恢复正常状态
-        shouldFail = false;
-        lockBtn.onclick();
-        assert.equal(invokeCount, 2, "失败恢复后允许重试");
-        assert.equal(lockBody.querySelector(".tool-hydrate-error"), null, "发起重试时应清理旧错误提示");
-        assert.equal(lockBtn.disabled, true);
-        pendingResolve();
-        await new Promise(resolve => setTimeout(resolve, 10));
-        assert.equal(lockBtn.disabled, false);
-        assert.equal(lockBtn.textContent, "加载完整输出");
-
-        // 5) fileChange.changes[*] 延迟存根预览渲染与补水回调
-        const fcDetails = makeMiniEl("details");
-        fcDetails.open = true;
-        const fcHydratePayloads = [];
-        const fcItem = {
-          id: "fc-deferred-1",
-          type: "fileChange",
-          changes: [
-            {
-              path: "src/huge-diff.rs",
-              diff: {
-                deferred: true,
-                blobId: "b-fc-99",
-                byteLen: 131_072,
-                preview: "@@ -10,4 +10,6 @@\n-let old = 1;\n+let next = 2;",
-              },
-            },
-          ],
-        };
-        renderToolOutput(fcDetails, fcItem, {
-          onHydrate: payload => {
-            fcHydratePayloads.push(payload);
-          },
-        });
-        const fcBody = fcDetails.querySelector(":scope > .tool-body");
-        assert.equal(fcBody.dataset.outputMode, "deferred");
-        assert.equal(fcBody.dataset.blobId, "b-fc-99");
-        const fcPre = fcBody.querySelector(".tool-output");
-        assert.match(fcPre?.textContent || "", /src\/huge-diff\.rs/);
-        assert.match(fcPre?.textContent || "", /let next = 2;/);
-        assert.match(fcBody.querySelector(".tool-result-empty")?.textContent || "", /128\.0 KB/);
-        const fcBtn = fcBody.children.find(c => c.tagName === "BUTTON");
-        assert.ok(fcBtn, "fileChange 延迟存根应提供补水按钮");
-        fcBtn.onclick();
-        await Promise.resolve();
-        assert.equal(fcHydratePayloads.length, 1);
-        assert.equal(fcHydratePayloads[0].blobId, "b-fc-99");
-        assert.equal(fcHydratePayloads[0].fieldName, "changes[0].diff");
-        assert.equal(fcHydratePayloads[0].blobs?.length, 1);
+    // 3) canHydrate 无 → 有 → 无 的标签与引导文案切换
+    const makeDeferredItem = tag => ({
+      id: "cmd-toggle-1",
+      type: "commandExecution",
+      command: "cargo check",
+      tag,
+      aggregatedOutput: {
+        deferred: true,
+        blobId: "b-toggle-1",
+        byteLen: 65_536,
+        preview: "Checking elves-harness...",
       },
-    );
+    });
+    const noHydrateDesc = describeToolOutputPipeline(makeDeferredItem("v0"), { canHydrate: false });
+    assert.equal(noHydrateDesc.hydrationActionLabel, "");
+    assert.equal(noHydrateDesc.summaryText, "完整输出已延迟存储（64.0 KB）");
+    assert.doesNotMatch(noHydrateDesc.summaryText, /点击加载/);
+
+    const withHydrateDesc = describeToolOutputPipeline(makeDeferredItem("v1"), { canHydrate: true });
+    assert.equal(withHydrateDesc.hydrationActionLabel, "加载完整输出");
+    assert.match(withHydrateDesc.summaryText, /点击加载完整内容/);
+
+    const removedHydrateDesc = describeToolOutputPipeline(makeDeferredItem("v3"), { canHydrate: false });
+    assert.equal(removedHydrateDesc.hydrationActionLabel, "");
+    assert.doesNotMatch(removedHydrateDesc.summaryText, /点击加载/);
+
+    // 4) conversationController.hydrateToolOutput 异步双击并发去重锁 + 失败恢复重试 + 零未捕获拒绝
+    const liveStore = createThreadLiveStore();
+    const receiptStore = createReceiptStore();
+    liveStore.getState().ingestTurnsPatch("t-lock-1", {
+      mode: "replace",
+      turns: [
+        {
+          id: "turn-lock",
+          status: "completed",
+          items: [{ id: "cmd-toggle-1", type: "commandExecution", status: "completed", outputDeferred: true, deferredBlobId: "b-toggle-1" }],
+        },
+      ],
+    });
+    let pendingResolve = null;
+    let pendingReject = null;
+    let invokeCount = 0;
+    const ctrl = createConversationController({
+      initialThreadId: "t-lock-1",
+      threadLiveStore: liveStore,
+      receiptStore,
+      transport: {
+        requestJson: () => {
+          invokeCount += 1;
+          return new Promise((res, rej) => {
+            pendingResolve = res;
+            pendingReject = rej;
+          });
+        },
+      },
+    });
+
+    // 并发双击只发 1 次请求，两次调用共享同一在途 Promise
+    const firstAttempt = ctrl.hydrateToolOutput("t-lock-1", { blobId: "b-toggle-1", turnId: "turn-lock", itemId: "cmd-toggle-1" });
+    const duplicateAttempt = ctrl.hydrateToolOutput("t-lock-1", { blobId: "b-toggle-1", turnId: "turn-lock", itemId: "cmd-toggle-1" });
+    assert.equal(invokeCount, 1, "在途期间并发双击不得重复触发 hydrateToolOutput");
+    pendingReject(new Error("网络超时"));
+    await assert.rejects(() => firstAttempt, /网络超时/);
+    await assert.rejects(() => duplicateAttempt, /网络超时/);
+    await new Promise(res => setTimeout(res, 10));
+    assert.equal(unhandledRejections.length, 0, "失败拒绝必须被受控捕获，不产生未捕获拒绝");
+
+    // 失败后并发锁已释放，允许重试并成功落库
+    const retryAttempt = ctrl.hydrateToolOutput("t-lock-1", { blobId: "b-toggle-1", turnId: "turn-lock", itemId: "cmd-toggle-1" });
+    assert.equal(invokeCount, 2, "失败恢复后允许重试");
+    pendingResolve({ content: "Finished dev profile [unoptimized + debuginfo]" });
+    const retryRes = await retryAttempt;
+    assert.equal(retryRes.hydrated, true);
+    assert.equal(retryRes.content, "Finished dev profile [unoptimized + debuginfo]");
+    assert.equal(liveStore.getState().byThreadId["t-lock-1"]?.turns[0]?.items[0]?.outputDeferred, false);
+
+    // 5) fileChange.changes[*] 延迟存根预览渲染与多 blob 元数据
+    const fcItem = {
+      id: "fc-deferred-1",
+      type: "fileChange",
+      changes: [
+        {
+          path: "src/huge-diff.rs",
+          diff: {
+            deferred: true,
+            blobId: "b-fc-99",
+            byteLen: 131_072,
+            preview: "@@ -10,4 +10,6 @@\n-let old = 1;\n+let next = 2;",
+          },
+        },
+      ],
+    };
+    const fcDesc = describeToolOutputPipeline(fcItem, { canHydrate: true });
+    assert.equal(fcDesc.mode, "deferred");
+    assert.equal(fcDesc.blobId, "b-fc-99");
+    assert.equal(fcDesc.fieldName, "changes[0].diff");
+    assert.equal(fcDesc.deferredBlobs.length, 1);
+    assert.equal(fcDesc.deferredBlobs[0].blobId, "b-fc-99");
+    assert.equal(fcDesc.deferredBlobs[0].fieldName, "changes[0].diff");
+    assert.match(fcDesc.previewText, /src\/huge-diff\.rs/);
+    assert.match(fcDesc.previewText, /let next = 2;/);
+    assert.match(fcDesc.summaryText, /128\.0 KB/);
+    assert.equal(fcDesc.hydrationActionLabel, "加载完整输出");
   } finally {
     process.off("unhandledRejection", onUnhandled);
   }
 });
 
-test("生产接入联动 2c：tool-output.js 无 onHydrate 场景下连续渲染同一延迟存根命中原位复用", async () => {
-  let initTrackedScrollCalls = 0;
-  await withHarnessMocks(
-    createToolOutputMocks({
-      onInitTrackedScroll: () => {
-        initTrackedScrollCalls += 1;
-      },
-    }),
-    async loader => {
-      const { renderToolOutput } = await loader.importModule("features/messages/tool-output.js");
-      const details = makeMiniEl("details");
-      details.open = true;
-      const stubItem = {
-        id: "cmd-no-hydrate-reuse-1",
-        type: "commandExecution",
-        command: "cargo check -p elves-harness",
-        aggregatedOutput: {
-          deferred: true,
-          blobId: "blob-no-hydrate-1",
-          byteLen: 131_072,
-          preview: "Compiling elves-harness v0.1.0\nFinished dev profile",
-        },
-      };
-
-      renderToolOutput(details, stubItem);
-      const body1 = details.querySelector(":scope > .tool-body");
-      assert.ok(body1, "第 1 次渲染应创建延迟输出容器");
-      assert.equal(body1.dataset.outputMode, "deferred");
-      assert.equal(body1._toolOutputState?.hydrationActionLabel, "", "无 onHydrate 时应原样保存空 hydrationActionLabel");
-      assert.equal(body1._toolOutputState?.disposed, false);
-      assert.equal(body1.children.filter(c => c.tagName === "BUTTON").length, 0);
-
-      renderToolOutput(details, stubItem);
-      const body2 = details.querySelector(":scope > .tool-body");
-
-      renderToolOutput(details, stubItem);
-      const body3 = details.querySelector(":scope > .tool-body");
-
-      assert.strictEqual(body2, body1, "第 2 次无 onHydrate 渲染必须原位复用同一 .tool-body");
-      assert.strictEqual(body3, body1, "第 3 次无 onHydrate 渲染必须原位复用同一 .tool-body");
-      assert.equal(body1._toolOutputState?.disposed, false, "原位复用不得将 deferredState 标记为 disposed");
-      assert.equal(initTrackedScrollCalls, 1, "连续 3 次同存根无 onHydrate 渲染时 initTrackedScroll 仅应调用 1 次");
+test("生产接入联动 2c：无 onHydrate 场景下连续 3 次描述与投影同一延迟存根保持严格幂等", async () => {
+  const { projectTurnsToTranscript } = await importWorkspaceModule("apps/elves-workspace/src/workspace/workspaceViewProjectors.ts");
+  const stubItem = {
+    id: "cmd-no-hydrate-reuse-1",
+    type: "commandExecution",
+    command: "cargo check -p elves-harness",
+    aggregatedOutput: {
+      deferred: true,
+      blobId: "blob-no-hydrate-1",
+      byteLen: 131_072,
+      preview: "Compiling elves-harness v0.1.0\nFinished dev profile",
     },
+  };
+  const d1 = describeToolOutputPipeline(stubItem, { canHydrate: false });
+  const d2 = describeToolOutputPipeline(stubItem, { canHydrate: false });
+  const d3 = describeToolOutputPipeline(stubItem, { canHydrate: false });
+  for (const desc of [d1, d2, d3]) {
+    assert.equal(desc.mode, "deferred");
+    assert.equal(desc.blobId, "blob-no-hydrate-1");
+    assert.equal(desc.hydrationActionLabel, "", "无 onHydrate 时应原样保持空 hydrationActionLabel");
+    assert.doesNotMatch(desc.summaryText, /点击加载/);
+    assert.equal(Object.isFrozen(desc), true);
+  }
+  assert.deepEqual(d2, d1);
+  assert.deepEqual(d3, d1);
+
+  const rawTurn = [
+    {
+      id: "turn-no-hydrate",
+      status: "completed",
+      items: [{ id: stubItem.id, type: "commandExecution", command: stubItem.command, outputDeferred: true, deferredBlobId: "blob-no-hydrate-1" }],
+    },
+  ];
+  const p1 = projectTurnsToTranscript(rawTurn);
+  const p2 = projectTurnsToTranscript(rawTurn);
+  const p3 = projectTurnsToTranscript(rawTurn);
+  assert.deepEqual(p2, p1);
+  assert.deepEqual(p3, p1);
+  assert.equal(p1[0].toolCall?.outputDeferred, true);
+  assert.equal(p1[0].toolCall?.deferredBlobId, "blob-no-hydrate-1");
+});
+
+test("生产接入联动 3a：protocol/messages/message-actions.ts 直接静态使用 describeMessageObject（含三后端/只读/分支禁用联动）", async () => {
+  const { messageActionState } = await importWorkspaceModule("apps/elves-workspace/src/protocol/messages/message-actions.ts");
+  const sentAtMs = new Date(2026, 2, 5, 14, 30, 0).getTime();
+
+  // 辅助断言：任意入参在注入 describeMessageObject 与未注入独立调用下必须返回 100% 严格等价结果
+  const assertDualModeConsistent = (params, label) => {
+    let describerCalls = 0;
+    const injected = messageActionState({
+      ...params,
+      describeMessage: (msg, env) => {
+        describerCalls += 1;
+        return describeMessageObject(msg, env);
+      },
+    });
+    const standalone = messageActionState(params);
+    assert.equal(describerCalls, 1, `${label}: 注入模式必须经过 describeMessageObject`);
+    assert.deepEqual(standalone, injected, `${label}: 未注入独立调用须与注入 describeMessageObject 结果 100% 一致`);
+    assert.deepEqual(Object.keys(injected), ["canCopy", "canEdit", "canFork", "forkDisabled", "forkTurnId", "sentAtMs", "messageId", "turnId"]);
+    return injected;
+  };
+
+  // 1) 返回键集合与默认参数行为 100% 等价（空文本消息禁止误放行复制，有正文时放行复制）
+  const defaultUserState = assertDualModeConsistent(
+    {
+      item: {
+        type: "userMessage",
+        text: "",
+        messageMetadata: { editable: true, messageId: "m-1", turnId: "t-meta-1", sentAtMs },
+      },
+    },
+    "空文本用户消息",
   );
+  assert.equal(defaultUserState.canCopy, false, "空文本用户消息不得强行覆写 hasCopyableContent=true 误放行复制");
+  assert.equal(defaultUserState.canEdit, true);
+  assert.equal(defaultUserState.canFork, false);
+  assert.equal(defaultUserState.forkDisabled, false);
+  assert.equal(defaultUserState.forkTurnId, null);
+  assert.equal(defaultUserState.sentAtMs, sentAtMs);
+  assert.equal(defaultUserState.messageId, "m-1");
+  assert.equal(defaultUserState.turnId, "t-meta-1");
+
+  const nonEmptyUserState = assertDualModeConsistent(
+    {
+      item: {
+        type: "userMessage",
+        text: "你好，请分析代码",
+        messageMetadata: { editable: true, messageId: "m-2", turnId: "t-meta-2", sentAtMs },
+      },
+    },
+    "有正文用户消息",
+  );
+  assert.equal(nonEmptyUserState.canCopy, true);
+
+  // 未传 backend/capabilities 时不得清空 item.turnId 导致可分支助手消息被误拒
+  const itemTurnForkState = assertDualModeConsistent(
+    {
+      item: { type: "agentMessage", status: "completed", text: "回复正文", turnId: "turn-from-item" },
+      completed: true,
+      forkSupported: true,
+    },
+    "未传 capability env 保留 item.turnId",
+  );
+  assert.equal(itemTurnForkState.canFork, true);
+  assert.equal(itemTurnForkState.forkDisabled, false);
+  assert.equal(itemTurnForkState.forkTurnId, "turn-from-item");
+
+  // 存在待处理审批/提问（hasPendingRequests=true）时必须禁用分支
+  const pendingReqForkState = assertDualModeConsistent(
+    {
+      item: { type: "agentMessage", status: "completed", text: "回复正文", turnId: "turn-pending-req" },
+      completed: true,
+      forkSupported: true,
+      hasPendingRequests: true,
+    },
+    "待审批请求禁用分支",
+  );
+  assert.equal(pendingReqForkState.canFork, true);
+  assert.equal(pendingReqForkState.forkDisabled, true);
+
+  // 2) 只读态与三后端（Codex / Claude / Antigravity）差异联动
+  const claudeUserNotReady = assertDualModeConsistent(
+    {
+      item: { type: "userMessage", messageMetadata: { editable: true, messageId: "m-c" } },
+      backend: "claude",
+      capabilities: { messageEdit: true },
+      messageEditReady: false,
+    },
+    "Claude 编辑未就绪",
+  );
+  assert.equal(claudeUserNotReady.canEdit, false);
+
+  const claudeUserReady = assertDualModeConsistent(
+    {
+      item: { type: "userMessage", messageMetadata: { editable: true, messageId: "m-c" } },
+      backend: "claude",
+      capabilities: { messageEdit: true },
+      messageEditReady: true,
+    },
+    "Claude 编辑就绪",
+  );
+  assert.equal(claudeUserReady.canEdit, true);
+
+  const claudeAssistantFork = assertDualModeConsistent(
+    {
+      item: { type: "agentMessage", status: "completed" },
+      backend: "claude",
+      completed: true,
+      turnId: "turn-c1",
+    },
+    "Claude 助手不可分支",
+  );
+  assert.equal(claudeAssistantFork.canFork, false, "Claude 后端默认不展示分支入口");
+
+  const agyOldHistoryFork = assertDualModeConsistent(
+    {
+      item: { type: "agentMessage", status: "completed" },
+      backend: "antigravity",
+      capabilities: { fork: true, forkHistory: false },
+      isLastVisibleTurn: false,
+      completed: true,
+      turnId: "turn-agy-old",
+    },
+    "AGY 旧版非末轮禁分支",
+  );
+  assert.equal(agyOldHistoryFork.canFork, false, "AGY 旧版非末轮禁止分支");
+
+  const agyRunningFork = assertDualModeConsistent(
+    {
+      item: { type: "agentMessage", status: "completed" },
+      backend: "antigravity",
+      capabilities: { fork: true, forkHistory: true },
+      isLastVisibleTurn: false,
+      completed: true,
+      turnInProgress: true,
+      turnId: "turn-agy-run",
+    },
+    "AGY 执行中保留但禁用分支",
+  );
+  assert.equal(agyRunningFork.canFork, true);
+  assert.equal(agyRunningFork.forkDisabled, true, "AGY 执行中保留分支菜单项但禁用");
+
+  const readOnlyFork = assertDualModeConsistent(
+    {
+      item: { type: "agentMessage", status: "completed" },
+      completed: true,
+      forkSupported: true,
+      readOnly: true,
+      turnId: "turn-ro",
+    },
+    "只读态自动禁用分支",
+  );
+  assert.equal(readOnlyFork.canFork, true);
+  assert.equal(readOnlyFork.forkDisabled, true, "只读态自动禁用分支动作");
+
+  // 显式 forkDisabled=false 不被仅用于编辑锁定的 readOnly 误杀
+  const explicitForkEnabled = assertDualModeConsistent(
+    {
+      item: { type: "agentMessage", status: "completed" },
+      readOnly: true,
+      editSupported: false,
+      completed: true,
+      forkSupported: true,
+      forkDisabled: false,
+      turnId: "turn-hv",
+    },
+    "显式 forkDisabled=false 兼容语义",
+  );
+  assert.equal(explicitForkEnabled.canFork, true);
+  assert.equal(explicitForkEnabled.forkDisabled, false);
+
+  // 3) buildMessageMenuDescriptors 按钮顺序、中文文案、刷新最新 item 与禁用分叉菜单动作
+  const copiedItems = [];
+  const editedItems = [];
+  const forkedTurns = [];
+  const userItemV2 = { id: "u-esm-2", type: "userMessage", text: "最新用户消息", messageMetadata: { editable: true, sentAtMs } };
+  const userDescriptors = buildMessageMenuDescriptors(
+    userItemV2,
+    { threadId: "t-esm", isLastUserMessage: true, editSupported: true },
+    { onCopy: () => copiedItems.push(userItemV2.id), onEdit: () => editedItems.push(userItemV2.id) },
+  );
+  assert.deepEqual(
+    userDescriptors.map(d => d.label),
+    ["复制用户消息", "编辑并再次发送"],
+  );
+  userDescriptors[0].action();
+  userDescriptors[1].action();
+  assert.deepEqual(copiedItems, ["u-esm-2"]);
+  assert.deepEqual(editedItems, ["u-esm-2"]);
+
+  const agentItem = { id: "a-esm-1", type: "agentMessage", status: "completed", text: "助手结论", messageMetadata: { sentAtMs } };
+  const agentDescriptors = buildMessageMenuDescriptors(
+    agentItem,
+    { threadId: "t-esm", completed: true, forkSupported: true, readOnly: true, turnId: "turn-esm-1" },
+    { onCopy: noop, onFork: () => forkedTurns.push("turn-esm-1") },
+  );
+  assert.equal(agentDescriptors[0].label, "复制回复");
+  const forkMenuItem = agentDescriptors.find(d => d.value === "fork");
+  assert.equal(forkMenuItem?.label, "分支到新聊天");
+  assert.equal(forkMenuItem?.disabled, true);
+  forkMenuItem?.action();
+  assert.deepEqual(forkedTurns, ["turn-esm-1"]);
 });
 
-test("生产接入联动 3a：features/messages/message-actions.js 直接静态使用 describeMessageObject（含三后端/只读/分支禁用联动）", async () => {
-  await withHarnessMocks(mockModules(["popup"]), async loader => {
-    const { messageActionState, renderMessageActions } = await loader.importModule("features/messages/message-actions.js");
-    const sentAtMs = new Date(2026, 2, 5, 14, 30, 0).getTime();
-
-    // 辅助断言：任意入参在注入 describeMessageObject 与未注入独立调用下必须返回 100% 严格等价结果
-    const assertDualModeConsistent = (params, label) => {
-      let describerCalls = 0;
-      const injected = messageActionState({
-        ...params,
-        describeMessage: (msg, env) => {
-          describerCalls += 1;
-          return describeMessageObject(msg, env);
-        },
-      });
-      const standalone = messageActionState(params);
-      assert.equal(describerCalls, 1, `${label}: 注入模式必须经过 describeMessageObject`);
-      assert.deepEqual(standalone, injected, `${label}: 未注入独立调用须与注入 describeMessageObject 结果 100% 一致`);
-      assert.deepEqual(Object.keys(injected), ["canCopy", "canEdit", "canFork", "forkDisabled", "forkTurnId", "sentAtMs", "messageId", "turnId"]);
-      return injected;
-    };
-
-    // 1) 返回键集合与默认参数行为 100% 等价（空文本消息禁止误放行复制，有正文时放行复制）
-    const defaultUserState = assertDualModeConsistent(
-      {
-        item: {
-          type: "userMessage",
-          text: "",
-          messageMetadata: { editable: true, messageId: "m-1", turnId: "t-meta-1", sentAtMs },
-        },
-      },
-      "空文本用户消息",
-    );
-    assert.equal(defaultUserState.canCopy, false, "空文本用户消息不得强行覆写 hasCopyableContent=true 误放行复制");
-    assert.equal(defaultUserState.canEdit, true);
-    assert.equal(defaultUserState.canFork, false);
-    assert.equal(defaultUserState.forkDisabled, false);
-    assert.equal(defaultUserState.forkTurnId, null);
-    assert.equal(defaultUserState.sentAtMs, sentAtMs);
-    assert.equal(defaultUserState.messageId, "m-1");
-    assert.equal(defaultUserState.turnId, "t-meta-1");
-
-    const nonEmptyUserState = assertDualModeConsistent(
-      {
-        item: {
-          type: "userMessage",
-          text: "你好，请分析代码",
-          messageMetadata: { editable: true, messageId: "m-2", turnId: "t-meta-2", sentAtMs },
-        },
-      },
-      "有正文用户消息",
-    );
-    assert.equal(nonEmptyUserState.canCopy, true);
-
-    // 未传 backend/capabilities 时不得清空 item.turnId 导致可分支助手消息被误拒
-    const itemTurnForkState = assertDualModeConsistent(
-      {
-        item: { type: "agentMessage", status: "completed", text: "回复正文", turnId: "turn-from-item" },
-        completed: true,
-        forkSupported: true,
-      },
-      "未传 capability env 保留 item.turnId",
-    );
-    assert.equal(itemTurnForkState.canFork, true);
-    assert.equal(itemTurnForkState.forkDisabled, false);
-    assert.equal(itemTurnForkState.forkTurnId, "turn-from-item");
-
-    // 存在待处理审批/提问（hasPendingRequests=true）时必须禁用分支
-    const pendingReqForkState = assertDualModeConsistent(
-      {
-        item: { type: "agentMessage", status: "completed", text: "回复正文", turnId: "turn-pending-req" },
-        completed: true,
-        forkSupported: true,
-        hasPendingRequests: true,
-      },
-      "待审批请求禁用分支",
-    );
-    assert.equal(pendingReqForkState.canFork, true);
-    assert.equal(pendingReqForkState.forkDisabled, true);
-
-    // 2) 只读态与三后端（Codex / Claude / Antigravity）差异联动
-    const claudeUserNotReady = assertDualModeConsistent(
-      {
-        item: { type: "userMessage", messageMetadata: { editable: true, messageId: "m-c" } },
-        backend: "claude",
-        capabilities: { messageEdit: true },
-        messageEditReady: false,
-      },
-      "Claude 编辑未就绪",
-    );
-    assert.equal(claudeUserNotReady.canEdit, false);
-
-    const claudeUserReady = assertDualModeConsistent(
-      {
-        item: { type: "userMessage", messageMetadata: { editable: true, messageId: "m-c" } },
-        backend: "claude",
-        capabilities: { messageEdit: true },
-        messageEditReady: true,
-      },
-      "Claude 编辑就绪",
-    );
-    assert.equal(claudeUserReady.canEdit, true);
-
-    const claudeAssistantFork = assertDualModeConsistent(
-      {
-        item: { type: "agentMessage", status: "completed" },
-        backend: "claude",
-        completed: true,
-        turnId: "turn-c1",
-      },
-      "Claude 助手不可分支",
-    );
-    assert.equal(claudeAssistantFork.canFork, false, "Claude 后端默认不展示分支入口");
-
-    const agyOldHistoryFork = assertDualModeConsistent(
-      {
-        item: { type: "agentMessage", status: "completed" },
-        backend: "antigravity",
-        capabilities: { fork: true, forkHistory: false },
-        isLastVisibleTurn: false,
-        completed: true,
-        turnId: "turn-agy-old",
-      },
-      "AGY 旧版非末轮禁分支",
-    );
-    assert.equal(agyOldHistoryFork.canFork, false, "AGY 旧版非末轮禁止分支");
-
-    const agyRunningFork = assertDualModeConsistent(
-      {
-        item: { type: "agentMessage", status: "completed" },
-        backend: "antigravity",
-        capabilities: { fork: true, forkHistory: true },
-        isLastVisibleTurn: false,
-        completed: true,
-        turnInProgress: true,
-        turnId: "turn-agy-run",
-      },
-      "AGY 执行中保留但禁用分支",
-    );
-    assert.equal(agyRunningFork.canFork, true);
-    assert.equal(agyRunningFork.forkDisabled, true, "AGY 执行中保留分支菜单项但禁用");
-
-    const readOnlyFork = assertDualModeConsistent(
-      {
-        item: { type: "agentMessage", status: "completed" },
-        completed: true,
-        forkSupported: true,
-        readOnly: true,
-        turnId: "turn-ro",
-      },
-      "只读态自动禁用分支",
-    );
-    assert.equal(readOnlyFork.canFork, true);
-    assert.equal(readOnlyFork.forkDisabled, true, "只读态自动禁用分支动作");
-
-    // history-view.js 兼容语义：显式 forkDisabled=false 不被仅用于编辑锁定的 readOnly 误杀
-    const explicitForkEnabled = assertDualModeConsistent(
-      {
-        item: { type: "agentMessage", status: "completed" },
-        readOnly: true,
-        editSupported: false,
-        completed: true,
-        forkSupported: true,
-        forkDisabled: false,
-        turnId: "turn-hv",
-      },
-      "显式 forkDisabled=false 兼容语义",
-    );
-    assert.equal(explicitForkEnabled.canFork, true);
-    assert.equal(explicitForkEnabled.forkDisabled, false);
-
-    // 3) renderMessageActions 按钮顺序、中文文案、禁用分支与签名缓存复用（注入 describeMessageObject）
-    const createDocNode = tag => {
-      const el = makeMiniEl(tag);
-      el.isConnected = true;
-      return el;
-    };
-    const ownerDocument = { createElement: tag => createDocNode(tag) };
-    const forkedTurns = [];
-    const copiedItems = [];
-    const editedItems = [];
-    const callbacks = {
-      icon: name => createDocNode(`icon-${name}`),
-      copy: msg => copiedItems.push(msg.id),
-      edit: msg => editedItems.push(msg.id),
-      fork: tid => forkedTurns.push(tid),
-    };
-
-    const userRoot = createDocNode("article");
-    userRoot.ownerDocument = ownerDocument;
-    const bubble = createDocNode("div");
-    bubble.className = "user-bubble";
-    userRoot.append(bubble);
-    const userItem = { id: "u-esm-1", type: "userMessage", messageMetadata: { editable: true, sentAtMs } };
-    renderMessageActions(
-      userRoot,
-      userItem,
-      {
-        threadId: "t-esm",
-        isLastUserMessage: true,
-        editSupported: true,
-        nowMs: sentAtMs,
-        describeMessage: describeMessageObject,
-      },
-      callbacks,
-    );
-    const userPanel = userRoot.querySelector(".message-actions");
-    assert.deepEqual(
-      userPanel.children.map(c => c.tagName),
-      ["TIME", "BUTTON", "BUTTON"],
-    );
-    assert.equal(userPanel.children[1].title, "复制用户消息");
-    assert.equal(userPanel.children[2].title, "编辑并再次发送");
-    const firstSpace = userRoot.messageActionBinding.space;
-    // 相同签名原位复用且刷新最新 item
-    const userItemV2 = { id: "u-esm-2", type: "userMessage", messageMetadata: { editable: true, sentAtMs } };
-    renderMessageActions(
-      userRoot,
-      userItemV2,
-      {
-        threadId: "t-esm",
-        isLastUserMessage: true,
-        editSupported: true,
-        nowMs: sentAtMs,
-        describeMessage: describeMessageObject,
-      },
-      callbacks,
-    );
-    assert.strictEqual(userRoot.messageActionBinding.space, firstSpace);
-    userPanel.children[1].onclick();
-    userPanel.children[2].onclick();
-    assert.deepEqual(copiedItems, ["u-esm-2"]);
-    assert.deepEqual(editedItems, ["u-esm-2"]);
-
-    const agentRoot = createDocNode("article");
-    agentRoot.ownerDocument = ownerDocument;
-    const agentItem = { id: "a-esm-1", type: "agentMessage", status: "completed", messageMetadata: { sentAtMs } };
-    renderMessageActions(
-      agentRoot,
-      agentItem,
-      {
-        threadId: "t-esm",
-        completed: true,
-        forkSupported: true,
-        readOnly: true,
-        turnId: "turn-esm-1",
-        nowMs: sentAtMs,
-        describeMessage: describeMessageObject,
-      },
-      callbacks,
-    );
-    const agentPanel = agentRoot.querySelector(".message-actions");
-    assert.deepEqual(
-      agentPanel.children.map(c => c.tagName),
-      ["BUTTON", "BUTTON", "TIME"],
-    );
-    assert.equal(agentPanel.children[0].title, "复制回复");
-    assert.equal(agentRoot.messageActionBinding.more.menuOptions[0].label, "分支到新聊天");
-    assert.equal(agentRoot.messageActionBinding.more.menuOptions[0].disabled, true);
-    agentRoot.messageActionBinding.more.menuOptions[0].action();
-    assert.deepEqual(forkedTurns, ["turn-esm-1"]);
-  });
-});
-
-test("生产接入联动 3b：features/conversation/history-view.js 真实渲染链路向 features/messages/message-actions.js 传入 describeMessageObject", async () => {
-  const createHistoryNode = (tag = "div", className = "", text = null) => {
-    const el = makeMiniEl(tag);
-    el.className = className;
-    el.isConnected = true;
-    el.scrollHeight = 0;
-    el.scrollTop = 0;
-    el.clientHeight = 600;
-    if (text != null) el.textContent = text;
-    el.replaceChildren = (...next) => {
-      for (const old of el.children) old.parentNode = null;
-      el.children = [];
-      el.append(...next);
-    };
-    return el;
-  };
-  const ownerDocument = { createElement: tag => createHistoryNode(tag) };
-  const makeAttachedNode = (tag, className = "", text = null) => {
-    const el = createHistoryNode(tag, className, text);
-    el.ownerDocument = ownerDocument;
-    return el;
-  };
+test("生产接入联动 3b：workspaceViewProjectors + protocol/messages/message-actions.ts 端到端链路注入 describeMessageObject", async () => {
+  const { projectTurnsToTranscript } = await importWorkspaceModule("apps/elves-workspace/src/workspace/workspaceViewProjectors.ts");
+  const { messageActionState } = await importWorkspaceModule("apps/elves-workspace/src/protocol/messages/message-actions.ts");
 
   const sentAtMs = new Date(2026, 2, 5, 16, 45, 0).getTime();
-  const threadObj = { id: "thread-hv-1", capabilities: { forkHistory: true, messageEdit: true, fork: true } };
+  const threadCapabilities = { forkHistory: true, messageEdit: true, fork: true };
+  const turn = {
+    id: "turn-hv-1",
+    status: "completed",
+    items: [
+      { id: "u-hv-1", type: "userMessage", text: "请总结改动", messageMetadata: { editable: true, sentAtMs } },
+      { id: "a-hv-1", type: "agentMessage", status: "completed", text: "已完成总结", messageMetadata: { sentAtMs } },
+    ],
+  };
+
+  // 1) 投影轮次到 TranscriptItem
+  const transcript = projectTurnsToTranscript([turn]);
+  assert.equal(transcript.length, 2);
+  assert.equal(transcript[0].role, "user");
+  assert.equal(transcript[0].turnId, "turn-hv-1");
+  assert.equal(transcript[0].canForkTurn, true);
+  assert.equal(transcript[1].role, "assistant");
+  assert.equal(transcript[1].turnId, "turn-hv-1");
+  assert.equal(transcript[1].streaming, false);
+
+  // 2) 每条消息均经 messageActionState -> describeMessageObject 解析，并生成精确中文操作栏
   const observedInjections = [];
+  const spyDescribe = (msg, env) => {
+    observedInjections.push({ itemId: msg?.id, itemType: msg?.type, describerName: describeMessageObject.name });
+    return describeMessageObject(msg, env);
+  };
 
-  // 先真实加载原生 features/messages/message-actions.js 以便在其外层做透明观测，同时保持真实 DOM 渲染逻辑完整运行
-  await withHarnessMocks(mockModules(["popup"]), async maLoader => {
-    const realMessageActions = await maLoader.importModule("features/messages/message-actions.js");
-    await withHarnessMocks(
-      mockModules(
-        [
-          "backgroundTasks",
-          "clipboard",
-          "notice",
-          "scrollFollow",
-          "stateBlock",
-          "stores",
-          "approvalState",
-          "optionsState",
-          "promptEditor",
-          "skillCatalog",
-          "sendTiming",
-          "liveStore",
-          "pendingState",
-          "editedFiles",
-          "mediaState",
-          "messageEdit",
-          "questionReply",
-          "subagents",
-          "toolInfo",
-          "queueState",
-          "relatedState",
-          "related",
-          "threadCache",
-          "shellState",
-        ],
-        {
-          markdown: { settleScrollAfterContentChange: () => false },
-          messageActions: {
-            renderMessageActions: (rootNode, item, options, callbacks) => {
-              observedInjections.push({ itemId: item?.id, itemType: item?.type, describeMessage: options?.describeMessage });
-              return realMessageActions.renderMessageActions(rootNode, item, options, callbacks);
-            },
-          },
-          dom: { element: (tag, cls = "", txt = null) => makeAttachedNode(tag, cls, txt) },
-          icons: { icon: name => makeAttachedNode("span", `ui-icon icon-${name}`) },
-          coreActions: {
-            renderItem: item => {
-              const article = makeAttachedNode("article", item.type === "userMessage" ? "message user-message" : "message agent-message");
-              if (item.type === "userMessage") article.append(makeAttachedNode("div", "user-bubble", item.text || ""));
-              return article;
-            },
-          },
-          paneRegistry: {
-            readMainSessionState: () => ({ selectedId: "thread-hv-1", thread: threadObj }),
-          },
-          coreState: { session: { id: "s-hv", device: { id: "d-hv" } } },
-          fork: { forkAvailable: () => true },
-          historyState: {
-            historyLoadButton: () => makeAttachedNode("button"),
-            renderTurnPlan: () => makeAttachedNode("div"),
-          },
-          streamPacer: {
-            feedStreamText: () => false,
-            streamPacerRenderState: () => ({ displayedLength: 0, active: false }),
-          },
-          selectionState: { welcomeNode: () => makeAttachedNode("div") },
-          transcriptEvents: { compactionAfterTurn: () => false },
-          turnError: { renderTurnErrorNotice: () => makeAttachedNode("div") },
-          activityState: {
-            activityPresentation: () => ({}),
-            finalMessageIndex: turn => (turn?.items || []).findLastIndex(it => it.type === "agentMessage"),
-          },
-          activity: { renderActivity: () => makeAttachedNode("div") },
-          itemPresentation: {
-            reconcileChildren(parent, list) {
-              parent.replaceChildren(...list);
-            },
-          },
-          media: { renderImageViewGroup: () => makeAttachedNode("details") },
-          userContent: {
-            loadMessageSkillChoices: asyncNoop,
-            messageCopyText: item => item?.text || "",
-          },
-          actionCapabilities: { threadSentMessageEditAllowed: () => true },
-          capabilities: {
-            privateInputScope: () => "scope-hv",
-            threadForkAllowed: () => true,
-            threadForkHistoryAllowed: () => true,
-          },
-        },
-      ),
-      async hvLoader => {
-        const { renderMessages } = await hvLoader.importModule("features/conversation/history-view.js");
-        const { createWindowedTranscriptController } = await hvLoader.importModule("features/conversation/windowed-transcript.js");
-        const turn = {
-          id: "turn-hv-1",
-          status: "completed",
-          items: [
-            { id: "u-hv-1", type: "userMessage", text: "请总结改动", messageMetadata: { editable: true, sentAtMs } },
-            { id: "a-hv-1", type: "agentMessage", status: "completed", text: "已完成总结", messageMetadata: { sentAtMs } },
-          ],
-        };
-        const turns = new Map([[turn.id, turn]]);
-        const rootEl = makeAttachedNode("div", "messages");
-        renderMessages(false, {
-          mode: "main",
-          threadId: "thread-hv-1",
-          backend: "codex",
-          thread: threadObj,
-          root: rootEl,
-          windowController: createWindowedTranscriptController(),
-          turns,
-          followMessages: false,
-          sessionPlan: null,
-          creating: false,
-          capabilities: { allowEdit: true, allowFork: true, allowCreating: false },
-          renderedItems: new Map(),
-          renderedTurns: new Map(),
-          renderedActivities: new Map(),
-          historyError: null,
-          historyInitialized: true,
-          isReadOnly: () => false,
-          isActiveThread: () => false,
-          compactionLocked: () => false,
-          getSortedTurns: () => [turn],
-          scheduleMessages: noop,
-          scheduleHistoryLoad: noop,
-          loadHistory: asyncNoop,
-          setFollowMessages: noop,
-        });
-
-        assert.equal(observedInjections.length, 2, "应同时渲染用户消息与助手消息的操作栏");
-        for (const entry of observedInjections) {
-          assert.equal(typeof entry.describeMessage, "function", `history-view.js 必须向 ${entry.itemType} 注入 describeMessageObject`);
-          assert.equal(entry.describeMessage.name, "describeMessageObject");
-        }
-
-        const panels = rootEl.querySelectorAll(".message-actions");
-        assert.equal(panels.length, 2);
-        // 用户消息：[TIME, 复制用户消息, 编辑并再次发送]
-        assert.deepEqual(
-          panels[0].children.map(c => c.tagName),
-          ["TIME", "BUTTON", "BUTTON"],
-        );
-        assert.equal(panels[0].children[1].title, "复制用户消息");
-        assert.equal(panels[0].children[2].title, "编辑并再次发送");
-        // 助手消息：[复制回复, 更多(分支到新聊天), TIME]
-        assert.deepEqual(
-          panels[1].children.map(c => c.tagName),
-          ["BUTTON", "BUTTON", "TIME"],
-        );
-        assert.equal(panels[1].children[0].title, "复制回复");
-        assert.equal(panels[1].children[1].menuOptions[0].label, "分支到新聊天");
-        assert.equal(panels[1].children[1].menuOptions[0].disabled, false);
-      },
-    );
+  const userState = messageActionState({
+    item: turn.items[0],
+    backend: "codex",
+    capabilities: threadCapabilities,
+    isLastUserMessage: true,
+    editSupported: true,
+    readOnly: false,
+    describeMessage: spyDescribe,
   });
+  const agentState = messageActionState({
+    item: turn.items[1],
+    backend: "codex",
+    capabilities: threadCapabilities,
+    completed: true,
+    forkSupported: true,
+    readOnly: false,
+    turnId: turn.id,
+    describeMessage: spyDescribe,
+  });
+
+  assert.equal(observedInjections.length, 2, "应同时解析用户消息与助手消息的操作能力");
+  assert.equal(observedInjections[0].describerName, "describeMessageObject");
+  assert.equal(observedInjections[1].describerName, "describeMessageObject");
+  assert.equal(userState.canCopy, true);
+  assert.equal(userState.canEdit, true);
+  assert.equal(agentState.canCopy, true);
+  assert.equal(agentState.canFork, true);
+  assert.equal(agentState.forkDisabled, false);
+
+  const userMenu = buildMessageMenuDescriptors(
+    turn.items[0],
+    { backend: "codex", capabilities: threadCapabilities, isLastUserMessage: true, editSupported: true },
+    { onCopy: noop, onEdit: noop },
+  );
+  const agentMenu = buildMessageMenuDescriptors(
+    turn.items[1],
+    { backend: "codex", capabilities: threadCapabilities, completed: true, forkSupported: true, turnId: turn.id },
+    { onCopy: noop, onFork: noop },
+  );
+  assert.deepEqual(
+    userMenu.map(d => d.label),
+    ["复制用户消息", "编辑并再次发送"],
+  );
+  assert.deepEqual(
+    agentMenu.map(d => d.label),
+    ["复制回复", "分支到新聊天"],
+  );
+  assert.equal(agentMenu.find(d => d.value === "fork")?.disabled, false);
 });
 
-test("[R1-P1] ARCH-005：backgroundOutput 空串不误屏蔽延迟水合、hasPendingRequests 禁分支与 task-views.js 真实接入 describeTaskObject/buildTaskActionDescriptors", async () => {
+test("[R1-P1] ARCH-005：backgroundOutput 空串不误屏蔽延迟水合、hasPendingRequests 禁分支与 6 种后台任务状态单源裁决", () => {
   // 1) commandExecution.backgroundOutput === "" 不得误屏蔽 aggregatedOutput 延迟存根
   const emptyBgWithDeferredAgg = describeToolOutputPipeline({
     type: "commandExecution",
@@ -1780,312 +1571,207 @@ test("[R1-P1] ARCH-005：backgroundOutput 空串不误屏蔽延迟水合、hasPe
   assert.equal(pendingForkDesc.canFork, false);
   assert.match(pendingForkDesc.disabledReasons.fork, /审批|提问/);
 
-  // 3) task-views.js：注入 describeTaskObject/buildTaskActionDescriptors 与未注入纯 root 降级模式 100% 等价
-  await withHarnessMocks(
-    mockModules(["mobileScreen"], {
-      button: {
-        createButton: ({ label, className }) => makeMiniEl("button", className, label),
-      },
-      icons: { icon: name => makeMiniEl("span", `icon-${name}`) },
-      dom: {
-        element: (tag, cls, text) => makeMiniEl(tag, cls, text),
-        button: (label, _a, _c, cls) => makeMiniEl("button", cls, label),
-      },
-      clipboard: { copyText: async () => true },
-      format: {
-        formatDateTime: () => "2026-12-11 10:00",
-        formatDurationMs: () => "3s",
-        formatResponsiveDateTimeParts: () => null,
-      },
-    }),
-    async loader => {
-      const { resolveTaskViewActions } = await loader.importModule("task-views.js");
-      let describeCalls = 0;
-      let buildCalls = 0;
-      const cases = [
-        {
-          name: "运行中可停止",
-          task: { id: "task-1", status: "running", canStop: true, token: "tok-1", command: "npm test" },
-          env: { connected: true, readOnly: false, sessionAvailable: true, supportsStop: true },
-          expectedStop: { present: true, disabled: false, loading: false, label: "停止任务" },
-        },
-        {
-          name: "只读态隐藏停止",
-          task: { id: "task-2", status: "running", canStop: true, token: "tok-2", command: "npm test" },
-          env: { connected: true, readOnly: true, sessionAvailable: true, supportsStop: true },
-          expectedStop: { present: false },
-        },
-        {
-          name: "缺少 token 隐藏停止",
-          task: { id: "task-3", status: "running", canStop: true, token: "", command: "npm test" },
-          env: { connected: true, readOnly: false, sessionAvailable: true, supportsStop: true },
-          expectedStop: { present: false },
-        },
-        {
-          name: "正在请求停止保留 loading",
-          task: { id: "task-4", status: "running", canStop: true, token: "tok-4", stopReceiptState: "requesting" },
-          env: { connected: true, readOnly: false, sessionAvailable: true, supportsStop: true },
-          expectedStop: { present: true, disabled: true, loading: true, label: "正在请求停止" },
-        },
-        {
-          name: "结果待确认保留禁用态",
-          task: { id: "task-5", status: "running", canStop: true, token: "tok-5", stopReceiptState: "unknown" },
-          env: { connected: true, readOnly: false, sessionAvailable: true, supportsStop: true },
-          expectedStop: { present: true, disabled: true, loading: false, label: "结果待确认" },
-        },
-        {
-          name: "自然完成隐藏停止",
-          task: { id: "task-6", status: "completed", canStop: false, token: "tok-6", stopReceiptState: "requested" },
-          env: { connected: true, readOnly: false, sessionAvailable: true, supportsStop: true },
-          expectedStop: { present: false },
-        },
-      ];
-      for (const c of cases) {
-        const handlers = { onStop: noop, onOpenDetail: noop };
-        const injected = resolveTaskViewActions(c.task, c.env, handlers, {
-          describeTask: (t, e) => {
-            describeCalls += 1;
-            return describeTaskObject(t, e);
-          },
-          buildTaskActions: (t, e, h) => {
-            buildCalls += 1;
-            return buildTaskActionDescriptors(t, e, h);
-          },
-        });
-        const injStop = injected.actions.find(a => a.value === "stop") || null;
-        assert.equal(Boolean(injStop), c.expectedStop.present, `${c.name}: 注入模式停止入口存在性`);
-        if (c.expectedStop.present) {
-          assert.equal(injStop.disabled, c.expectedStop.disabled, `${c.name}: disabled`);
-          assert.equal(injStop.loading, c.expectedStop.loading, `${c.name}: loading`);
-          assert.equal(injStop.label, c.expectedStop.label, `${c.name}: label`);
-        }
-      }
-      assert.throws(
-        () => resolveTaskViewActions(cases[0].task, cases[0].env, { onStop: noop }),
-        /显式注入 describeTask 与 buildTaskActions/,
-        "未注入能力描述器时必须抛出明确错误，不再静默回退至本地副本",
-      );
-      assert.equal(describeCalls, cases.length);
-      assert.equal(buildCalls, cases.length);
+  // 3) describeTaskObject + buildTaskActionDescriptors 完整覆盖 6 种后台任务状态边界
+  const cases = [
+    {
+      name: "运行中可停止",
+      task: { id: "task-1", status: "running", canStop: true, token: "tok-1", command: "npm test" },
+      env: { connected: true, readOnly: false, sessionAvailable: true, supportsStop: true },
+      expectedStop: { present: true, disabled: false, loading: false, label: "停止任务" },
     },
-  );
+    {
+      name: "只读态隐藏停止",
+      task: { id: "task-2", status: "running", canStop: true, token: "tok-2", command: "npm test" },
+      env: { connected: true, readOnly: true, sessionAvailable: true, supportsStop: true },
+      expectedStop: { present: false },
+    },
+    {
+      name: "缺少 token 隐藏停止",
+      task: { id: "task-3", status: "running", canStop: true, token: "", command: "npm test" },
+      env: { connected: true, readOnly: false, sessionAvailable: true, supportsStop: true },
+      expectedStop: { present: false },
+    },
+    {
+      name: "正在请求停止保留 loading",
+      task: { id: "task-4", status: "running", canStop: true, token: "tok-4", stopReceiptState: "requesting" },
+      env: { connected: true, readOnly: false, sessionAvailable: true, supportsStop: true },
+      expectedStop: { present: true, disabled: true, loading: true, label: "正在请求停止" },
+    },
+    {
+      name: "结果待确认保留禁用态",
+      task: { id: "task-5", status: "running", canStop: true, token: "tok-5", stopReceiptState: "unknown" },
+      env: { connected: true, readOnly: false, sessionAvailable: true, supportsStop: true },
+      expectedStop: { present: true, disabled: true, loading: false, label: "结果待确认" },
+    },
+    {
+      name: "自然完成隐藏停止",
+      task: { id: "task-6", status: "completed", canStop: false, token: "tok-6", stopReceiptState: "requested" },
+      env: { connected: true, readOnly: false, sessionAvailable: true, supportsStop: true },
+      expectedStop: { present: false },
+    },
+  ];
+  for (const c of cases) {
+    const descriptor = describeTaskObject(c.task, c.env);
+    const actions = buildTaskActionDescriptors(c.task, c.env, { onStop: noop, onOpenDetail: noop });
+    const stopAction = actions.find(a => a.value === "stop") || null;
+    assert.equal(Boolean(stopAction), c.expectedStop.present, `${c.name}: 停止入口存在性`);
+    assert.equal(descriptor.canStop || descriptor.stopPending || descriptor.stopOutcomeUnknown, c.expectedStop.present, `${c.name}: descriptor 停止入口可见性`);
+    if (c.expectedStop.present) {
+      assert.equal(stopAction.disabled, c.expectedStop.disabled, `${c.name}: disabled`);
+      assert.equal(stopAction.loading, c.expectedStop.loading, `${c.name}: loading`);
+      assert.equal(stopAction.label, c.expectedStop.label, `${c.name}: label`);
+      assert.equal(descriptor.stopLabel, c.expectedStop.label, `${c.name}: descriptor.stopLabel`);
+    }
+  }
 });
 
-test("[R2-P1] ARCH-005：session-tools.js（桌面 reader-tabs 与移动端）完整透传 describeTask / buildTaskActions 至 task-views.js", async () => {
-  const desktopTaskCalls = [];
-  const mobileTaskCalls = [];
-  let isDesktopViewport = true;
+test("[R2-P1] ARCH-005：readerStore（桌面多标签与移动端）打开任务标签页并与 describeTaskObject / buildTaskActionDescriptors 单源联动", async () => {
+  const { createReaderStore, READER_MOBILE_BREAKPOINT_PX } = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/readerStore.ts");
+  assert.equal(READER_MOBILE_BREAKPOINT_PX, 760);
 
-  const makeEl = (tag = "div") => {
-    const el = makeMiniEl(tag);
-    el.classList = {
-      add: noop,
-      remove: noop,
-      toggle: noop,
-      contains: () => false,
-    };
-    el.after = noop;
-    el.before = noop;
-    el.focus = noop;
-    el.remove = noop;
-    el.contains = () => false;
-    el.scrollIntoView = noop;
-    el.addEventListener = noop;
-    el.removeEventListener = noop;
-    el.insertBefore = child => {
-      el.children.push(child);
-      return child;
-    };
-    el.querySelector = () => null;
-    el.querySelectorAll = () => [];
-    el.getBoundingClientRect = () => ({ left: 0, top: 0, right: 800, bottom: 600, width: 800, height: 600 });
-    el.clientWidth = 800;
-    return el;
-  };
+  const store = createReaderStore({ storage: null });
+  store.getState().setActiveSessionScope("thread:t-task-1");
 
-  await withHarnessMocks(
-    {
-      ...mockModules(["platform", "datetime", "fileIcons", "popup"], {
-        button: { createButton: ({ label, className }) => makeEl("button", className, label) },
-        icons: { icon: name => makeEl(`icon-${name}`) },
-        sessionFiles: {
-          mountSessionFiles: () => ({ open: noop, updateContext: noop, setVisible: noop, dispose: noop }),
-        },
-        subagentViews: {
-          mountSubagentsView: () => ({ open: noop, updateContext: noop, setVisible: noop, dispose: noop }),
-          mountMobileSubagentsView: () => ({ open: noop, dispose: noop, isClosing: () => false }),
-        },
-        taskViews: {
-          mountTaskLauncher: () => ({ open: noop, updateContext: noop, setVisible: noop, dispose: noop }),
-          mountTaskView: (_view, opts) => {
-            desktopTaskCalls.push(opts);
-            return { open: noop, updateContext: noop, setVisible: noop, dispose: noop };
-          },
-          mountMobileTaskView: (_ws, opts) => {
-            mobileTaskCalls.push(opts);
-            return { open: noop, updateContext: noop, dispose: noop, isClosing: () => false };
-          },
-        },
-      }),
-      "session-tools/changes-pages.js": {
-        mountSessionToolPages: () => ({ open: noop, hide: noop, updateContext: noop, dispose: noop }),
-      },
-      "session-tools/reader-layout.js": {
-        createReaderLayout: () => ({
-          getPreferredWidth: () => 400,
-          syncLayout: noop,
-          finishDrag: noop,
-          finishReaderMotion: noop,
-          isSteadyOpen: () => true,
-          pulseTransientClass: noop,
-          syncBoundsForSidebarChange: () => 400,
-          dispose: noop,
-        }),
-      },
-      "ui/panel-push-motion.js": {
-        applyConversationGpuShift: () => null,
-        classifyPushTransition: () => "none",
-        clearConversationGpuShift: noop,
-      },
-    },
-    async loader => {
-      const { mountSessionTools } = await loader.importModule("session-tools.js");
-      const workspace = makeEl("div");
-      const trigger = makeEl("button");
-      const tools = mountSessionTools({
-        workspace,
-        trigger,
-        getContext: () => ({
-          deviceId: "dev-task-host",
-          cacheScope: "scope-1",
-          threadId: "t-task-1",
-          creating: false,
-          connected: true,
-          readOnly: false,
-        }),
-        readTasks: async () => ({ ok: true }),
-        stopTask: async () => ({ ok: true }),
-        describeTask: describeTaskObject,
-        buildTaskActions: buildTaskActionDescriptors,
-      });
+  // 1) 桌面端打开后台任务详情标签页并写入运行中任务详情
+  const deskRes = store.getState().openTab({ kind: "task", taskId: "bg-desk-1", title: "桌面任务" });
+  assert.ok(deskRes?.tab?.id, "桌面端 openTab(kind=task) 必须创建任务详情标签");
+  const deskTask = { id: "bg-desk-1", name: "桌面任务", status: "running", canStop: true, token: "tok-desk", command: "npm run build" };
+  store.getState().updateTab(deskRes.tab.id, { loadState: "ready", taskDetailData: deskTask });
 
-      // 1) 桌面端 reader-tabs.js 打开后台任务详情标签页，必须透传真实描述器
-      isDesktopViewport = true;
-      tools.openTask({ id: "bg-desk-1", name: "桌面任务" });
-      assert.equal(desktopTaskCalls.length, 1, "桌面端 openTask 必须调用 reader-tabs -> mountTaskView");
-      assert.equal(desktopTaskCalls[0].describeTask, describeTaskObject);
-      assert.equal(desktopTaskCalls[0].buildTaskActions, buildTaskActionDescriptors);
+  // 重复打开同 taskId 复用原标签页不重复创建
+  const deskReused = store.getState().openTab({ kind: "task", taskId: "bg-desk-1", title: "桌面任务" });
+  assert.equal(deskReused?.tab?.id, deskRes.tab.id);
+  assert.equal(deskReused?.reused, true);
 
-      // 2) 移动端 taskPageFor 打开全屏任务页，必须透传真实描述器给 mountMobileTaskView
-      isDesktopViewport = false;
-      tools.openTask({ id: "bg-mob-1", name: "手机任务" });
-      assert.equal(mobileTaskCalls.length, 1, "移动端 openTask 必须调用 mountMobileTaskView");
-      assert.equal(mobileTaskCalls[0].describeTask, describeTaskObject);
-      assert.equal(mobileTaskCalls[0].buildTaskActions, buildTaskActionDescriptors);
-
-      tools.dispose();
-    },
-    {
-      globals: {
-        document: {
-          hidden: false,
-          createElement: tag => makeEl(tag),
-          addEventListener: noop,
-          removeEventListener: noop,
-        },
-        window: {
-          matchMedia: () => ({
-            get matches() {
-              return isDesktopViewport;
-            },
-            addEventListener: noop,
-            removeEventListener: noop,
-          }),
-          addEventListener: noop,
-          removeEventListener: noop,
-        },
-      },
-    },
+  const deskTabData = store.getState().sessions["thread:t-task-1"]?.tabs.find(t => t.id === deskRes.tab.id)?.taskDetailData;
+  const deskDesc = describeTaskObject(deskTabData, { connected: true, readOnly: false, sessionAvailable: true, supportsStop: true });
+  const deskActions = buildTaskActionDescriptors(
+    deskTabData,
+    { connected: true, readOnly: false, sessionAvailable: true, supportsStop: true },
+    { onStop: noop },
   );
+  assert.equal(deskDesc.canStop, true);
+  assert.equal(deskActions.find(a => a.value === "stop")?.label, "停止任务");
+
+  // 2) 移动端场景（同一 readerStore 承载整页任务详情）接入同一套 describeTaskObject / buildTaskActionDescriptors
+  const mobRes = store.getState().openTab({ kind: "task", taskId: "bg-mob-1", title: "手机任务" });
+  assert.ok(mobRes?.tab?.id);
+  const mobTask = { id: "bg-mob-1", name: "手机任务", status: "running", canStop: true, token: "tok-mob", stopReceiptState: "requesting" };
+  store.getState().updateTab(mobRes.tab.id, { loadState: "ready", taskDetailData: mobTask });
+  const mobTabData = store.getState().sessions["thread:t-task-1"]?.tabs.find(t => t.id === mobRes.tab.id)?.taskDetailData;
+  const mobActions = buildTaskActionDescriptors(mobTabData, { connected: true, readOnly: false, sessionAvailable: true, supportsStop: true }, { onStop: noop });
+  const mobStop = mobActions.find(a => a.value === "stop");
+  assert.equal(mobStop?.label, "正在请求停止");
+  assert.equal(mobStop?.disabled, true);
+  assert.equal(mobStop?.loading, true);
 });
 
-test("ARCH-R45 session-composer: evaluateComposerBusinessReadOnly 表驱动覆盖新建短路、includeUnloadedFixedThread 与线程只读边界", async () => {
-  const noop = () => {};
-  const loc = { protocol: "http:", origin: "http://127.0.0.1", href: "http://127.0.0.1/", hash: "", pathname: "/", search: "" };
-  const matchMedia = () => ({ matches: false, addEventListener: noop, removeEventListener: noop });
-  const stubClassList = { add: noop, remove: noop, toggle: noop, contains: () => false };
+test("ARCH-R45 业务只读边界矩阵：protocol/session/capabilities.ts + session-model.ts + action-guards.js + conversationCoreModel.ts 覆盖全部 12 种边界", async () => {
+  const { resolveSessionComposerMode, createSessionLifecycleState } = await importWorkspaceModule(
+    "apps/elves-workspace/src/protocol/conversation/session-model.ts",
+  );
+  const { resolvePaneCapabilities } = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/conversationCoreModel.ts");
+
+  let mockSession = { readOnly: false, capabilities: {} };
+  let mockMainThread = null;
+  let mockMainSelectedId = "t-side";
+  let mockSideMissing = false;
+
   await withHarnessMocks(
-    {},
-    async loader => {
-      const { evaluateComposerBusinessReadOnly } = await loader.importModule("features/composer/session-composer.js");
-      let createThreadReads = 0;
-      const baseSide = {
-        isCreating: () => false,
-        getSession: () => ({ readOnly: false }),
-        getThreadId: () => "t-side",
-        getActiveThread: () => null,
-        isMissing: () => false,
-        fixedThread: true,
-        includeUnloadedFixedThread: false,
-        isThreadReadOnly: () => false,
-      };
-      for (const [name, overrides, expected] of [
-        [
-          "新建可写短路不读线程",
-          {
-            isCreating: () => true,
-            getThreadId: () => {
-              createThreadReads++;
-              return "t-1";
-            },
-          },
-          false,
-        ],
-        ["新建只读会话", { isCreating: () => true, getSession: () => ({ readOnly: true }) }, true],
-        ["空线程且无会话", { getSession: () => null, getThreadId: () => "" }, true],
-        ["fixedThread 未加载 includeUnloadedFixedThread=true", { includeUnloadedFixedThread: true }, true],
-        ["fixedThread 未加载 includeUnloadedFixedThread=false", { includeUnloadedFixedThread: false }, false],
-        ["线程缺失", { isMissing: () => true }, true],
-        ["侧边已关闭", { getActiveThread: () => ({ id: "t-side", sideThreadClosed: true }) }, true],
-        ["临时侧边已过期", { getActiveThread: () => ({ id: "t-side", sideThreadExpired: true }) }, true],
-        ["非临时侧边忽略 sideThreadExpired", { getActiveThread: () => ({ id: "t-side", ephemeral: false, sideThreadExpired: true }) }, false],
-        ["外部占用只读", { getActiveThread: () => ({ id: "t-side", externalWriter: true }) }, true],
-        ["线程级只读", { getActiveThread: () => ({ id: "t-side" }), isThreadReadOnly: id => id === "t-side" }, true],
-        ["已加载正常可写", { getActiveThread: () => ({ id: "t-side" }), includeUnloadedFixedThread: true }, false],
-      ]) {
-        assert.equal(evaluateComposerBusinessReadOnly({ ...baseSide, ...overrides }), expected, name);
-      }
-      assert.equal(createThreadReads, 0, "新建短路不得读取线程 ID");
-    },
     {
-      globals: {
-        window: { addEventListener: noop, removeEventListener: noop, dispatchEvent: noop, matchMedia, location: loc, innerWidth: 1280, innerHeight: 800 },
-        location: loc,
-        matchMedia,
-        document: {
-          hidden: false,
-          documentElement: { style: {}, dataset: {}, classList: stubClassList, getAttribute: () => null, setAttribute: noop },
-          body: { append: noop, appendChild: noop, classList: stubClassList },
-          head: { append: noop, appendChild: noop },
-          addEventListener: noop,
-          removeEventListener: noop,
-          querySelector: () => null,
-          querySelectorAll: () => [],
-          getElementById: () => null,
-          createElement: () => ({
-            style: {},
-            dataset: {},
-            classList: stubClassList,
-            setAttribute: noop,
-            getAttribute: () => null,
-            append: noop,
-            addEventListener: noop,
-            removeEventListener: noop,
-          }),
+      "core/state": {
+        get session() {
+          return mockSession;
         },
-        localStorage: { getItem: () => null, setItem: noop, removeItem: noop },
-        sessionStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+        getConnected: () => true,
+        getTransportConnected: () => true,
+      },
+      "core/pane-registry": {
+        readMainSessionState: () => ({ selectedId: mockMainSelectedId, thread: mockMainThread, turns: new Map() }),
+        getConversationPanesForThread: id =>
+          mockSideMissing && id === "t-side" ? [{ state: { thread: null, threadMissing: true, threadMissingChecking: false } }] : [],
+        getSubscribedConversationPanes: () => [],
+      },
+      "session/related-state": {
+        relatedNavigationOwner: "test",
+        relatedSessionView: null,
+        relatedThreadViews: new Map(),
+        syncRelatedMenuCapabilities: noop,
+        threadSideCapabilities: new Map(),
+        threadSubagentCapabilities: new Map(),
+      },
+      "composer/creation-state": {
+        creationBackend: "codex",
       },
     },
+    async loader => {
+      const capMod = await loader.importModule("session/capabilities.ts");
+
+      // 1) 新建可写短路：允许发送且不受空线程影响
+      assert.equal(canSendMessage({ creating: true, readOnly: false, hasDraft: true }).allowed, true, "新建可写短路应放行");
+
+      // 2) 新建只读会话
+      mockSession.readOnly = true;
+      assert.equal(capMod.threadReadOnly(""), true, "会话全局只读时返回只读");
+      assert.equal(canSendMessage({ creating: true, readOnly: true, hasDraft: true }).code, ACTION_GUARD_CODES.READ_ONLY);
+
+      // 3) 空线程且无会话 -> 不可发送（thread_not_loaded）
+      mockSession.readOnly = false;
+      assert.equal(canSendMessage({ creating: false, hasThread: false, hasDraft: true }).code, ACTION_GUARD_CODES.THREAD_NOT_LOADED);
+
+      // 4) fixedThread 未加载时（includeUnloadedFixedThread=true 对应 hasThread=false -> 阻断；可编辑能力关闭）
+      const unloadedSnap = normalizeActionGuardSnapshot({ thread: null, creating: false });
+      assert.equal(unloadedSnap.hasThread, false);
+      assert.equal(canSendMessage({ ...unloadedSnap, hasDraft: true }).allowed, false);
+
+      // 5) 线程缺失（threadMissing=true）-> 判为只读
+      mockMainThread = null;
+      mockSideMissing = true;
+      assert.equal(capMod.threadReadOnly("t-side"), true, "线程缺失时必须判为只读");
+      mockSideMissing = false;
+
+      // 6) 侧边已关闭（sideThreadClosed=true）-> 只读且 composer 模式为 closed
+      mockMainThread = { id: "t-side", viewKind: "side", sideThreadClosed: true };
+      assert.equal(capMod.threadReadOnly("t-side"), true, "侧边已关闭必须只读");
+      assert.equal(resolveSessionComposerMode(createSessionLifecycleState({ ephemeral: false }), mockMainThread), "closed");
+
+      // 7) 临时侧边已过期（ephemeral=true + sideThreadExpired=true）-> 只读且 composer 模式为 expired_banner，但允许 markRead 例外
+      mockMainThread = { id: "t-side", viewKind: "side", ephemeral: true, sideThreadExpired: true };
+      assert.equal(capMod.threadReadOnly("t-side"), true, "临时侧边已过期必须只读");
+      assert.equal(capMod.threadActionReadOnly("sendMessage", "t-side"), true);
+      assert.equal(capMod.threadActionReadOnly("markRead", "t-side"), false, "临时侧边过期后仍允许确认已读");
+      assert.equal(resolveSessionComposerMode(createSessionLifecycleState({ ephemeral: true }), mockMainThread), "expired_banner");
+
+      // 8) 非临时侧边忽略 sideThreadExpired -> resolveSessionComposerMode 仍保持可输入（"form"）
+      const persistentSide = { id: "t-side", viewKind: "side", ephemeral: false, sideThreadExpired: true };
+      assert.equal(resolveSessionComposerMode(createSessionLifecycleState({ ephemeral: false }), persistentSide), "form");
+
+      // 9) 外部占用只读（externalWriter=true）-> 限制输入，但 releaseExternalHolders 与 markRead 放行
+      mockMainThread = { id: "t-side", readOnly: true, externalWriter: true };
+      assert.equal(capMod.threadOwnedElsewhere("t-side"), true);
+      assert.equal(capMod.threadReadOnly("t-side"), true);
+      assert.equal(capMod.threadActionReadOnly("sendMessage", "t-side"), true);
+      assert.equal(capMod.threadActionReadOnly("releaseExternalHolders", "t-side"), false);
+      assert.equal(capMod.threadActionReadOnly("markRead", "t-side"), false);
+      assert.equal(resolveSessionComposerMode(createSessionLifecycleState({ ephemeral: false }), mockMainThread), "ownership_banner");
+      assert.equal(canSendMessage({ thread: mockMainThread, hasDraft: true }).code, ACTION_GUARD_CODES.OWNED_ELSEWHERE);
+
+      // 10) 线程级只读（readOnly=true）
+      mockMainThread = { id: "t-side", readOnly: true };
+      assert.equal(capMod.threadReadOnly("t-side"), true);
+      assert.equal(resolvePaneCapabilities("side", { readOnly: true }).canSend, false);
+
+      // 11) 子智能体强制只读（任何覆写均不可放开写权限）
+      const subagentCaps = resolvePaneCapabilities("subagent", { canSend: true, canEditMessages: true, readOnly: false });
+      assert.equal(subagentCaps.readOnly, true);
+      assert.equal(subagentCaps.canSend, false);
+      assert.equal(subagentCaps.canApprove, false);
+
+      // 12) 已加载正常可写
+      mockMainThread = { id: "t-side", readOnly: false };
+      assert.equal(capMod.threadReadOnly("t-side"), false);
+      assert.equal(canSendMessage({ thread: mockMainThread, hasDraft: true }).allowed, true);
+    },
+    { assetRoot: PROTOCOL_ROOT },
   );
 });

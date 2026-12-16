@@ -93,9 +93,16 @@ pub struct PendingForeground {
     title_hint: String,
     #[cfg(windows)]
     policy: ForegroundPolicy,
+    #[cfg(not(windows))]
+    foreground: bool,
 }
 
 impl PendingForeground {
+    /// 非 Windows 平台（如 macOS `open` 命令直接切前台）立即构造完成句柄。
+    #[cfg(not(windows))]
+    pub fn immediate(foreground: bool) -> Self {
+        Self { foreground }
+    }
     /// 同步等待并将已启动的目标程序窗口激活到前台。
     pub fn wait_foreground(self) -> LaunchOutcome {
         self.wait_foreground_while(|| true)
@@ -147,7 +154,9 @@ impl PendingForeground {
 
     #[cfg(not(windows))]
     pub fn wait_foreground_while(self, _keep_waiting: impl Fn() -> bool) -> LaunchOutcome {
-        LaunchOutcome { foreground: false }
+        LaunchOutcome {
+            foreground: self.foreground,
+        }
     }
 
     #[cfg(not(windows))]
@@ -156,7 +165,9 @@ impl PendingForeground {
         _timeout: Duration,
         _keep_waiting: impl Fn() -> bool,
     ) -> LaunchOutcome {
-        LaunchOutcome { foreground: false }
+        LaunchOutcome {
+            foreground: self.foreground,
+        }
     }
 }
 
@@ -190,7 +201,7 @@ impl fmt::Display for LaunchError {
 impl std::error::Error for LaunchError {}
 
 /// 校验允许交给默认浏览器打开的 URL 协议与字符边界（纵深防御，阻止非预期协议与控制字符）。
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn validate_browser_url(raw: &str) -> Result<&str, LaunchError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -397,7 +408,108 @@ pub fn start_visible_app(request: &LaunchRequest) -> Result<PendingForeground, L
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn run_macos_open(args: &[&std::ffi::OsStr]) -> Result<LaunchOutcome, LaunchError> {
+    let status = crate::process::hidden_command("/usr/bin/open")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|error| LaunchError::LaunchFailed(format!("启动 macOS open 失败：{error}")))?;
+    if !status.success() {
+        return Err(LaunchError::LaunchFailed(
+            "macOS open 未能打开目标地址或路径".into(),
+        ));
+    }
+    Ok(LaunchOutcome { foreground: true })
+}
+
+/// macOS 专用：经 `/usr/bin/open` 使用系统默认浏览器打开已校验的 `http://`、`https://` 或 `file://` 地址。
+#[cfg(target_os = "macos")]
+pub fn open_browser_url(raw_url: &str) -> Result<LaunchOutcome, LaunchError> {
+    let url = validate_browser_url(raw_url)?;
+    run_macos_open(&[std::ffi::OsStr::new(url)])
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_open_directory_args(path: &Path) -> [&std::ffi::OsStr; 3] {
+    // 显式指定 `-a Finder` 打开目录，防止名称以 `.app` 等包扩展名结尾的目录被 LaunchServices 当作应用误启动。
+    [
+        std::ffi::OsStr::new("-a"),
+        std::ffi::OsStr::new("Finder"),
+        path.as_os_str(),
+    ]
+}
+
+/// macOS 专用：经 `/usr/bin/open -a Finder` 在 Finder 中打开已校验的绝对目录路径
+/// （拒绝相对路径以防选项注入，并显式指定 Finder 防止 `.app` 等 bundle 目录被误启动）。
+#[cfg(target_os = "macos")]
+pub fn open_directory(path: &Path) -> Result<LaunchOutcome, LaunchError> {
+    if !path.is_absolute() || !path.is_dir() {
+        return Err(LaunchError::LaunchFailed(
+            "目标目录必须是已存在的绝对路径".into(),
+        ));
+    }
+    let args = macos_open_directory_args(path);
+    run_macos_open(&args)
+}
+
+/// macOS 专用：经 `/usr/bin/open` 使用系统默认应用打开已校验的绝对文件路径（拒绝相对路径以防选项注入）。
+#[cfg(target_os = "macos")]
+pub fn open_with_default_app(path: &Path) -> Result<LaunchOutcome, LaunchError> {
+    if !path.is_absolute() || !path.exists() {
+        return Err(LaunchError::LaunchFailed(
+            "目标文件必须是已存在的绝对路径".into(),
+        ));
+    }
+    run_macos_open(&[path.as_os_str()])
+}
+
+#[cfg(target_os = "macos")]
+pub fn start_visible_app(request: &LaunchRequest) -> Result<PendingForeground, LaunchError> {
+    let outcome = match &request.action {
+        LaunchAction::DefaultBrowserUrl { url } => open_browser_url(url)?,
+        LaunchAction::DefaultFileAssociation { path } => open_with_default_app(path)?,
+        LaunchAction::OpenDirectoryInExplorer { path } => open_directory(path)?,
+        LaunchAction::RevealFileInExplorer { path } => {
+            if !path.is_absolute() || !path.exists() {
+                return Err(LaunchError::LaunchFailed(
+                    "目标文件必须是已存在的绝对路径".into(),
+                ));
+            }
+            run_macos_open(&[std::ffi::OsStr::new("-R"), path.as_os_str()])?
+        }
+        LaunchAction::Executable {
+            program,
+            args,
+            current_dir,
+            ..
+        } => {
+            if !program.is_absolute() {
+                return Err(LaunchError::LaunchFailed(
+                    "目标可执行程序必须是绝对路径".into(),
+                ));
+            }
+            let mut command = crate::process::hidden_command(program);
+            command
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            if let Some(dir) = current_dir {
+                command.current_dir(dir);
+            }
+            command
+                .spawn()
+                .map_err(|error| LaunchError::LaunchFailed(format!("启动外部应用失败：{error}")))?;
+            LaunchOutcome { foreground: true }
+        }
+    };
+    Ok(PendingForeground::immediate(outcome.foreground))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn start_visible_app(request: &LaunchRequest) -> Result<PendingForeground, LaunchError> {
     let message = match &request.action {
         LaunchAction::DefaultBrowserUrl { .. } => {
@@ -460,6 +572,19 @@ mod tests {
         assert_eq!(
             path_title_hint(Path::new(r"\\fileserver\Projects\")),
             "projects"
+        );
+    }
+
+    #[test]
+    fn macos_open_directory_args_always_targets_finder() {
+        let args = macos_open_directory_args(Path::new("/Users/test/MyBundle.app"));
+        assert_eq!(
+            args,
+            [
+                std::ffi::OsStr::new("-a"),
+                std::ffi::OsStr::new("Finder"),
+                std::ffi::OsStr::new("/Users/test/MyBundle.app"),
+            ]
         );
     }
 }

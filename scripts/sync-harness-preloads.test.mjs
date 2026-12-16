@@ -30,14 +30,14 @@ test("当前仓库执行 sync-harness-preloads --check 返回 0 差异且排除�
   assert.deepEqual(result.duplicates, []);
   assert.deepEqual(result.stray, []);
   assert.equal(result.orderOrFormatMismatch, false);
-  assert.ok(result.closureCount > 100);
+  assert.ok(result.closureCount > 0 && result.closureCount <= 30, `切流后首屏核心闭包应大幅精简，实际 ${result.closureCount}`);
   assert.equal(result.preloadCount, result.closureCount - result.scripts.length);
   assert.ok(result.closureBytes > result.preloadBytes && result.preloadBytes > 0);
   assert.equal(result.preloads.includes("app.js"), false, "入口 app.js 自身不应出现在 modulepreload 中");
   assert.equal(result.preloads.includes("pwa.js"), false, '已由 <script type="module"> 加载的 pwa.js 不应重复预加载');
-  assert.equal(result.preloads.includes("features/appearance/dialog.js"), false, "动态导入的设置页入口不应进入首屏 modulepreload");
-  assert.equal(result.preloads.includes("features/settings/conversation-naming.js"), false, "解耦后的会话命名设置模块不应进入首屏 modulepreload");
-  assert.equal(result.preloads.includes("features/settings/instance-settings-cache.js"), false, "解耦后的实例设置缓存模块不应进入首屏 modulepreload");
+  assert.equal(result.preloads.includes("vendor/mermaid.esm.js"), false, "按需动态加载的 Mermaid 引擎不应进入首屏 modulepreload");
+  assert.equal(result.preloads.includes("vendor/prosemirror.esm.js"), false, "按需动态加载的 ProseMirror 运行时不应进入首屏 modulepreload");
+  assert.equal(result.preloads.includes("features/composer/prosemirror-prompt.js"), false, "按需加载的 ProseMirror 输入框模块不应进入首屏 modulepreload");
 
   const cli = spawnHiddenSync(process.execPath, [syncScriptPath, "--check"], {
     cwd: repoRoot,

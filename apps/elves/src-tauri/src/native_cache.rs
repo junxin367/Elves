@@ -14,21 +14,7 @@ use windows::core::{HSTRING, Interface, PWSTR};
 
 use crate::resource_cache::ResourceCache;
 
-// 兼容旧服务页面的 PWA 检测：此 WebView 已由原生接管资源，不再注册另一套 Service Worker。
-// 所有 frame（含同源子 frame）统一移除 Service Worker API，防止子 frame 绕过并注册面向远程 PWA 的 /sw.js
-// 导致本机独立预览页 /file-preview.html 被 SW 拦截为 403；顶层窗口额外暴露原生缓存标记。
-// Cookie、localStorage、IndexedDB 及已登录设备保持原状。
-// 由 WebviewBuilder::initialization_script 在建窗阶段前置注入，免去额外一次异步 AddScriptToExecuteOnDocumentCreated 往返。
-pub const CACHE_BOOTSTRAP: &str = r#"(() => {
-  try { delete Navigator.prototype.serviceWorker; } catch {}
-  if ("serviceWorker" in navigator) {
-    try {
-      Object.defineProperty(Navigator.prototype, "serviceWorker", { value: undefined, configurable: true });
-    } catch {}
-  }
-  if (window.top !== window) return;
-  Object.defineProperty(window, "__ELVES_NATIVE_RESOURCES__", {value: Object.freeze({version:1})});
-})();"#;
+pub use crate::resource_cache::CACHE_BOOTSTRAP;
 
 #[cfg(debug_assertions)]
 fn test_log(event: &str) {

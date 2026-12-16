@@ -151,8 +151,18 @@ export function parseThemeManifest(input) {
 
 // 已注册主题表（按清单与注册顺序维护，原位更新以保持所有引用方同步）。
 export const appearanceThemes = {};
-export let defaultThemePresetId = FALLBACK_DEFAULT_THEME_ID;
-export let builtinThemesLoaded = false;
+export const themeRegistryState = {
+  defaultThemePresetId: FALLBACK_DEFAULT_THEME_ID,
+  builtinThemesLoaded: false,
+};
+
+export function getDefaultThemePresetId() {
+  return themeRegistryState.defaultThemePresetId;
+}
+
+export function isBuiltinThemesLoaded() {
+  return themeRegistryState.builtinThemesLoaded;
+}
 
 let builtinThemesLoadPromise = null;
 
@@ -184,11 +194,11 @@ export function registerAppearanceThemes(themes, { defaultTheme = null, replaceB
     for (const item of normalized) appearanceThemes[item.id] = item;
   }
   if (typeof defaultTheme === "string" && Object.hasOwn(appearanceThemes, defaultTheme)) {
-    defaultThemePresetId = defaultTheme;
-  } else if (!Object.hasOwn(appearanceThemes, defaultThemePresetId)) {
-    defaultThemePresetId = Object.keys(appearanceThemes)[0] || FALLBACK_DEFAULT_THEME_ID;
+    themeRegistryState.defaultThemePresetId = defaultTheme;
+  } else if (!Object.hasOwn(appearanceThemes, themeRegistryState.defaultThemePresetId)) {
+    themeRegistryState.defaultThemePresetId = Object.keys(appearanceThemes)[0] || FALLBACK_DEFAULT_THEME_ID;
   }
-  if (source === "builtin" && normalized.length > 0) builtinThemesLoaded = true;
+  if (source === "builtin" && normalized.length > 0) themeRegistryState.builtinThemesLoaded = true;
   return appearanceThemes;
 }
 
@@ -209,8 +219,8 @@ export function removeAppearanceTheme(id) {
 
 export function resetAppearanceThemeRegistry() {
   for (const key of Object.keys(appearanceThemes)) delete appearanceThemes[key];
-  defaultThemePresetId = FALLBACK_DEFAULT_THEME_ID;
-  builtinThemesLoaded = false;
+  themeRegistryState.defaultThemePresetId = FALLBACK_DEFAULT_THEME_ID;
+  themeRegistryState.builtinThemesLoaded = false;
   builtinThemesLoadPromise = null;
 }
 
@@ -270,7 +280,7 @@ function writeCachedBuiltinThemes(themes, defaultTheme) {
 
 /** 同步尝试从本机缓存预热内置主题，免除首屏 2-RTT 4 次主题 JSON 请求与首帧默认色闪切。 */
 export function hydrateCachedBuiltinThemes() {
-  if (builtinThemesLoaded) return true;
+  if (themeRegistryState.builtinThemesLoaded) return true;
   const cached = readCachedBuiltinThemes();
   if (!cached) return false;
   registerAppearanceThemes(cached.themes, {
@@ -288,11 +298,11 @@ export async function loadBuiltinThemes({
   timeoutMs = THEME_LOAD_TIMEOUT_MS,
   force = false,
 } = {}) {
-  if (builtinThemesLoaded && !force) {
+  if (themeRegistryState.builtinThemesLoaded && !force) {
     return {
       ok: true,
       themes: listAppearanceThemes().filter(item => item.source === "builtin"),
-      defaultTheme: defaultThemePresetId,
+      defaultTheme: themeRegistryState.defaultThemePresetId,
       failed: [],
     };
   }
@@ -302,7 +312,7 @@ export async function loadBuiltinThemes({
       ok: false,
       error: new Error("当前运行环境不支持加载主题文件。"),
       themes: [],
-      defaultTheme: defaultThemePresetId,
+      defaultTheme: themeRegistryState.defaultThemePresetId,
       failed: [],
     };
   }
@@ -331,17 +341,17 @@ export async function loadBuiltinThemes({
           ok: false,
           error: failed[0]?.error || new Error("未能加载任何有效主题文件。"),
           themes: [],
-          defaultTheme: defaultThemePresetId,
+          defaultTheme: themeRegistryState.defaultThemePresetId,
           failed,
         };
       }
       // 若内存中已有完整的内置主题（例如缓存预热或先前成功加载），后台刷新仅部分成功时绝不用残缺列表清空既有主题，
       // 防止拉取失败的内置主题被删除进而强行重置用户当前选中的主题和自定义配色。
-      const replaceExistingBuiltins = !builtinThemesLoaded || failed.length === 0;
+      const replaceExistingBuiltins = !themeRegistryState.builtinThemesLoaded || failed.length === 0;
       const nextDefaultTheme =
         !failed.length || Object.hasOwn(appearanceThemes, manifest.defaultTheme) || loaded.some(theme => theme.id === manifest.defaultTheme)
           ? manifest.defaultTheme
-          : defaultThemePresetId;
+          : themeRegistryState.defaultThemePresetId;
       registerAppearanceThemes(loaded, {
         defaultTheme: nextDefaultTheme,
         replaceBuiltins: replaceExistingBuiltins,
@@ -353,7 +363,7 @@ export async function loadBuiltinThemes({
       return {
         ok: true,
         themes: loaded,
-        defaultTheme: defaultThemePresetId,
+        defaultTheme: themeRegistryState.defaultThemePresetId,
         failed,
       };
     } catch (error) {
@@ -361,7 +371,7 @@ export async function loadBuiltinThemes({
         ok: false,
         error,
         themes: [],
-        defaultTheme: defaultThemePresetId,
+        defaultTheme: themeRegistryState.defaultThemePresetId,
         failed: [],
       };
     } finally {

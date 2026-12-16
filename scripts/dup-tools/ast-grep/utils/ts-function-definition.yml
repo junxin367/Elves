@@ -1,0 +1,26 @@
+# TypeScript 函数定义：function 声明，或把箭头函数/函数表达式（含 as / satisfies 类型断言包裹）赋给变量。
+# declare function（function_signature）、对象/类方法、普通变量赋值与导入语句不算，避免误判 .d.ts 或同名局部变量。
+# 重新导出绕过（export { ... } / export { x as ... }，排除纯类型 export type）由各规则叠加 export_specifier 拦截。
+id: ts-function-definition
+language: TypeScript
+rule:
+  any:
+    - kind: function_declaration
+    - kind: variable_declarator
+      has:
+        field: value
+        any:
+          - kind: arrow_function
+          - kind: function_expression
+          - kind: as_expression
+            has:
+              stopBy: end
+              any:
+                - kind: arrow_function
+                - kind: function_expression
+          - kind: satisfies_expression
+            has:
+              stopBy: end
+              any:
+                - kind: arrow_function
+                - kind: function_expression

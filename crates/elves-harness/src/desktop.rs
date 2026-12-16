@@ -557,7 +557,7 @@ mod tests {
         assert_eq!(local_session["transport"], "desktop");
         assert_eq!(
             local_session["capabilities"]["workspaceOpenIn"],
-            cfg!(windows)
+            cfg!(windows) || cfg!(target_os = "macos")
         );
         #[cfg(windows)]
         assert!(

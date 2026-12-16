@@ -1,5 +1,5 @@
 {
-  "$schema": "./apps/elves-management/node_modules/@biomejs/biome/configuration_schema.json",
+  "$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
   "vcs": {
     "enabled": true,
     "clientKind": "git",
@@ -12,8 +12,11 @@
       "assets/harness/**/*.js",
       "!assets/harness/vendor/**",
       "!assets/harness/management/**",
+      "!assets/harness/app/**",
       "scripts/**/*.js",
-      "scripts/**/*.mjs"
+      "scripts/**/*.mjs",
+      "packages/**/*.{ts,tsx}",
+      "apps/elves-workspace/src/**/*.{ts,tsx}"
     ]
   },
   "formatter": {

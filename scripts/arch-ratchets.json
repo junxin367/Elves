@@ -2,8 +2,8 @@
   "schemaVersion": 2,
   "baselineCommit": "6c45b15f0733d411ed0d8c26db322ee405f8ac7a",
   "measuredOnCleanArchive": true,
-  "measuredAt": "2026-12-15",
-  "notes": "架构棘轮只降不升基线（首次基线源自 git archive 66e30e05519f622aa75a89a0e97b3596a83699fd，后续随各整改阶段严格单调收紧）。禁止调高任何基线值，仅允许经 --update 严格单调收紧；退役期限合规为强通过项（不设豁免名单）。ARCH-R19 重口径 directInternalKeyAccess（按 internal_keys.rs 常量全量计数已清零至 0）；ARCH-R20 新增 rustProductionTestCfgForks；ARCH-R23 新增 duplicatedLines（jscpd 4.3.0 四范围重复行数）；ARCH-R32 新增 duplicateLock（ast-grep 0.51.4 锁定跨模块共用唯一实现，命中数为 0）；ARCH-R30/R39 新增 frontendTestInlineMocks（含 mockModules 与 moduleLoader 派生重度覆盖监控）。已下线过时/重复/离线门禁：legacyWindowStateFields、internalUnderscoreKeys、runtimeContextsPubCrateFields、frontendLargeFileLines、testRuntimeHarnessJsSourceReads。",
+  "measuredAt": "2026-12-16",
+  "notes": "架构棘轮只降不升基线（首次基线源自 git archive 66e30e05519f622aa75a89a0e97b3596a83699fd，后续随各整改阶段严格单调收紧）。禁止调高任何基线值，仅允许经 --update 严格单调收紧；退役期限合规为强通过项（不设豁免名单）。ARCH-R19 重口径 directInternalKeyAccess（按 internal_keys.rs 常量全量计数已清零至 0）；ARCH-R20 新增 rustProductionTestCfgForks；ARCH-R23 新增 duplicatedLines（jscpd 4.3.0 五范围重复行数，含独立 frontend-ts-prod 覆盖 apps/elves-workspace/src 与 packages/elves-ui/src）；新增 tsFunctionsGte300 覆盖前端 TS/TSX 生产函数长度；ARCH-R32 新增 duplicateLock（ast-grep 0.51.4 锁定跨模块共用唯一实现，覆盖 JS/TS/TSX/Rust，命中数为 0）；ARCH-R30/R39 新增 frontendTestInlineMocks（本轮恢复 17 份历史测试文件后按 6072e9be6 原值上限重新收紧：frontend-test 2165->1377、内联模拟 31->22）。已下线过时/重复/离线门禁：legacyWindowStateFields、internalUnderscoreKeys、runtimeContextsPubCrateFields、frontendLargeFileLines、testRuntimeHarnessJsSourceReads。",
   "metrics": {
     "wslPythonStdin": {
       "requiredScripts": [
@@ -31,6 +31,10 @@
     "rustFunctionsGte300": {
       "maxCount": 27
     },
+    "tsFunctionsGte300": {
+      "maxCount": 42,
+      "metricSpec": "扫描 apps/elves-workspace/src 与 packages/elves-ui/src 下全部 .ts/.tsx 生产代码，使用 oxc-parser 统计 >=300 行的函数/箭头函数/方法个数，只降不升"
+    },
     "mutUnwrapOrExpect": {
       "maxCount": 0,
       "target": 0
@@ -47,14 +51,14 @@
       "maxByFile": {}
     },
     "frontendExportLet": {
-      "maxCount": 113
+      "maxCount": 0
     },
     "modulepreload": {
-      "maxEntries": 193,
-      "maxBytes": 5114281
+      "maxEntries": 10,
+      "maxBytes": 352944
     },
     "cssImportant": {
-      "maxCount": 51
+      "maxCount": 0
     },
     "directInternalKeyAccess": {
       "maxCount": 0,
@@ -73,13 +77,14 @@
     },
     "duplicatedLines": {
       "maxByScope": {
-        "frontend-prod": 603,
-        "frontend-test": 2165,
-        "rust-prod": 6140,
-        "rust-test": 797
+        "frontend-prod": 53,
+        "frontend-ts-prod": 2297,
+        "frontend-test": 1377,
+        "rust-prod": 5964,
+        "rust-test": 729
       },
       "metricCommit": "2f2eec95b",
-      "metricSpec": "ARCH-R23/ARCH-R37(D19=A): jscpd 4.3.0 四范围重复行数（--min-tokens 50 --min-lines 5 --max-lines 200000 --max-size 20mb，Rust 生产口径按 jscpd 行为包含生产文件内联 #[cfg(test)] 模块）；ARCH-R37 按 D19=A 将 frontend-test 口径由原 {**/*.test.mjs,**/*.case.mjs,harness-ui-state/**/*.mjs}（旧口径基线 2,234 行）扩展至 scripts/**/*.mjs（排除 **/fixtures/**,**/node_modules/**,**/dup-tools/**），扩口径初测 2,979 行经去重收紧至 2,165 行（<=2,456 且 conversation-pane-parity-helpers.mjs、harness-browser-launcher.mjs 文件内重复为 0）；各范围单独设基线只降不升"
+      "metricSpec": "ARCH-R23/ARCH-R37(D19=A): jscpd 4.3.0 五范围重复行数（--min-tokens 50 --min-lines 5 --max-lines 200000 --max-size 20mb，Rust 生产口径按 jscpd 行为包含生产文件内联 #[cfg(test)] 模块）；新增独立 frontend-ts-prod 范围扫描 apps/elves-workspace/src 与 packages/elves-ui/src 的 TS/TSX 生产代码（不并入 frontend-prod，保留 frontend-prod=53 基线）；frontend-test 在恢复历史测试后按 6072e9be6 原值 2,165 上限重新收紧至 1,377；各范围单独设基线只降不升"
     },
     "duplicateLock": {
       "maxViolations": 0,
@@ -88,12 +93,12 @@
       "metricSpec": "ARCH-R32: ast-grep 0.51.4 按根目录 sgconfig.yml 扫描 scripts/dup-tools/ast-grep/rules 的锁定规则，命中数必须为 0，且 ast-grep test --skip-snapshot-tests 全部通过；新增锁定规则的流程见 docs/agent-rules/duplicate-code.md"
     },
     "frontendTestInlineMocks": {
-      "maxTotal": 31,
-      "maxTop10Total": 11,
-      "maxHeavyOverrideTotal": 234,
-      "maxHeavyOverrideTop10Total": 87,
-      "maxLoaderHeavyOverrideTotal": 311,
-      "maxLoaderHeavyOverrideTop10Total": 122,
+      "maxTotal": 22,
+      "maxTop10Total": 7,
+      "maxHeavyOverrideTotal": 0,
+      "maxHeavyOverrideTop10Total": 0,
+      "maxLoaderHeavyOverrideTotal": 0,
+      "maxLoaderHeavyOverrideTop10Total": 0,
       "top10Modules": [
         "ui/dom.js",
         "ui/icons.js",

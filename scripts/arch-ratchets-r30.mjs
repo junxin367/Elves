@@ -3,13 +3,13 @@
  *
  * 统计口径：
  * 1. R30（见 `docs/待跟进/2026-12-12-测试精简与并行提速执行提示词.md` R30 第 6 步）：
- *    - 使用 TypeScript AST 扫描 `scripts/*.test.mjs` 与 `scripts/harness-ui-state/*.mjs`；
- *    - 统计所有对象属性赋值（`PropertyAssignment`），其属性键为以 `.js` 结尾的字符串字面量（或无插值模板字面量），
- *      且属性值为对象字面量（`ObjectLiteralExpression`）；
+ *    - 使用 oxc-parser ESTree AST 扫描 `scripts/*.test.mjs` 与 `scripts/harness-ui-state/*.mjs`；
+ *    - 统计所有对象属性赋值（`Property` 且非 shorthand/method），其属性键为以 `.js` 结尾的字符串字面量（或无插值模板字面量），
+ *      且属性值为对象字面量（`ObjectExpression`）；
  *    - 属性键去掉前导 `./`、`../`（以及多余前导 `/`）后按模块归并计数；
  *    - 在 `HEAD 5892eebad` 上按此口径为 3,253 处（前 10 高频模块合计 789 处）；基线只降不升。
  * 2. ARCH-R39 S2-2（防止通过 `mockModules(..., overrides)` 大块内联覆盖变相绕过 R30）：
- *    - 复用同一批测试文件的 TypeScript AST，识别所有 `mockModules(list, overrides)` 调用且第二参为对象字面量；
+ *    - 复用同一批测试文件的 ESTree AST，识别所有 `mockModules(list, overrides)` 调用且第二参为对象字面量；
  *    - 遍历 `overrides` 中值为对象字面量的每个单模块属性赋值，按 `scripts/harness-ui-state/modules.mjs` 短名映射
  *      或归一化模块路径（兼容带/省略 `.js`）归并模块键；
  *    - 当该单模块覆盖对象满足源码跨越行数 `>= 8` 行（`endLine - startLine + 1 >= 8`）或顶层属性数 `>= 4` 个
@@ -17,11 +17,10 @@
  */
 
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
+import { getPropertyKeyName, lineOfOffset, parseJsAst, resolveHarnessAstRuntime, unwrapParens, walkAst } from "./harness-ast.mjs";
 
 const MAIN_REPO_ROOT = resolve(import.meta.dirname, "..");
-const require = createRequire(import.meta.url);
 
 export const HEAVY_MOCK_OVERRIDE_MIN_LINES = 8;
 export const HEAVY_MOCK_OVERRIDE_MIN_PROPS = 4;
@@ -63,80 +62,79 @@ export function normalizeInlineMockModuleKey(rawKey) {
     .replace(/^\/+/, "");
 }
 
-function resolveTypeScript(repoRoot) {
+function resolveAstRuntime(repoRoot) {
   const candidates = [
-    join(resolve(repoRoot), "apps/elves-management/node_modules/typescript"),
-    join(MAIN_REPO_ROOT, "apps/elves-management/node_modules/typescript"),
+    join(resolve(repoRoot), "package.json"),
+    join(resolve(repoRoot), "apps/elves-management/package.json"),
+    join(MAIN_REPO_ROOT, "package.json"),
+    join(MAIN_REPO_ROOT, "apps/elves-management/package.json"),
   ];
   for (const candidate of candidates) {
-    if (existsSync(candidate)) {
-      return require(candidate);
-    }
+    if (!existsSync(candidate)) continue;
+    const runtime = resolveHarnessAstRuntime(candidate);
+    if (runtime) return runtime;
   }
   return null;
 }
 
-function unwrapParenthesized(node, ts) {
-  let current = node;
-  while (current && ts.isParenthesizedExpression(current)) {
-    current = current.expression;
+function extractStaticPropertyKey(prop, allowIdentifier = false) {
+  if (!prop || prop.type !== "Property") return null;
+  if (!prop.computed) {
+    if (prop.key?.type === "Literal" && typeof prop.key.value === "string") return prop.key.value;
+    if (allowIdentifier && prop.key?.type === "Identifier") return prop.key.name;
+    return null;
   }
-  return current;
-}
-
-function extractStaticPropertyKey(nameNode, ts, allowIdentifier = false) {
-  if (!nameNode) return null;
-  if (ts.isStringLiteral(nameNode) || ts.isNoSubstitutionTemplateLiteral(nameNode)) {
-    return nameNode.text;
-  }
-  if (allowIdentifier && ts.isIdentifier(nameNode)) {
-    return nameNode.text;
-  }
-  if (ts.isComputedPropertyName(nameNode) && (ts.isStringLiteral(nameNode.expression) || ts.isNoSubstitutionTemplateLiteral(nameNode.expression))) {
-    return nameNode.expression.text;
-  }
-  return null;
+  return getPropertyKeyName(prop.key, true, false);
 }
 
 function buildFallbackAliasMap() {
   return new Map(FALLBACK_MODULE_ALIAS_ENTRIES);
 }
 
+function ensureParsedAst(relPath, sourceText, runtime, parsedAst = null) {
+  if (parsedAst && parsedAst.program) return parsedAst;
+  return parseJsAst(runtime, relPath, sourceText, { lang: "js", sourceType: "module", preserveParens: true });
+}
+
 /**
  * 从 `scripts/harness-ui-state/modules.mjs` 的 `const modules = { ... }` 解析短名到模块路径映射。
  */
-export function parseModuleRegistryAliases(sourceText, ts, relPath = "scripts/harness-ui-state/modules.mjs") {
+export function parseModuleRegistryAliases(sourceText, runtime, relPath = "scripts/harness-ui-state/modules.mjs") {
   const aliasMap = buildFallbackAliasMap();
-  if (!sourceText || !ts) return aliasMap;
-  const sf = ts.createSourceFile(relPath, sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
-  function visit(node) {
-    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "modules" && node.initializer) {
-      const obj = unwrapParenthesized(node.initializer, ts);
-      if (ts.isObjectLiteralExpression(obj)) {
-        for (const prop of obj.properties) {
-          if (!ts.isPropertyAssignment(prop)) continue;
-          const shortKey = extractStaticPropertyKey(prop.name, ts, true);
-          const init = unwrapParenthesized(prop.initializer, ts);
-          if (!shortKey || !ts.isArrayLiteralExpression(init) || init.elements.length === 0) continue;
-          const first = unwrapParenthesized(init.elements[0], ts);
-          if (ts.isStringLiteral(first) || ts.isNoSubstitutionTemplateLiteral(first)) {
-            const modPath = normalizeInlineMockModuleKey(first.text);
+  if (!sourceText || !runtime) return aliasMap;
+  const parsed = parseJsAst(runtime, relPath, sourceText, { lang: "js", sourceType: "module", preserveParens: true });
+  walkAst(parsed.program, node => {
+    if (node.type === "VariableDeclarator" && node.id?.type === "Identifier" && node.id.name === "modules" && node.init) {
+      const obj = unwrapParens(node.init);
+      if (obj?.type === "ObjectExpression") {
+        for (const prop of obj.properties || []) {
+          if (prop.type !== "Property" || prop.kind !== "init") continue;
+          const shortKey = extractStaticPropertyKey(prop, true);
+          const init = unwrapParens(prop.value);
+          if (!shortKey || init?.type !== "ArrayExpression" || !init.elements?.length) continue;
+          const first = unwrapParens(init.elements[0]);
+          const firstStr =
+            first?.type === "Literal" && typeof first.value === "string"
+              ? first.value
+              : first?.type === "TemplateLiteral" && first.expressions.length === 0
+                ? (first.quasis[0]?.value?.cooked ?? "")
+                : null;
+          if (firstStr !== null) {
+            const modPath = normalizeInlineMockModuleKey(firstStr);
             if (modPath) aliasMap.set(shortKey, modPath);
           }
         }
       }
     }
-    ts.forEachChild(node, visit);
-  }
-  visit(sf);
+  });
   return aliasMap;
 }
 
-export function loadModuleRegistryAliases(repoRoot, ts) {
+export function loadModuleRegistryAliases(repoRoot, runtime) {
   const candidates = [join(resolve(repoRoot), "scripts/harness-ui-state/modules.mjs"), join(MAIN_REPO_ROOT, "scripts/harness-ui-state/modules.mjs")];
   for (const candidate of candidates) {
     if (existsSync(candidate)) {
-      return parseModuleRegistryAliases(readFileSync(candidate, "utf8"), ts, candidate);
+      return parseModuleRegistryAliases(readFileSync(candidate, "utf8"), runtime, candidate);
     }
   }
   return buildFallbackAliasMap();
@@ -182,14 +180,14 @@ export function listInlineMockScanFiles(repoRoot) {
 /**
  * 统计单个 JS/MJS 源码中符合 R30 口径的内联模块模拟属性。
  */
-export function countInlineMocksInSource(relPath, sourceText, ts, sourceFile = null) {
-  const sf = sourceFile || ts.createSourceFile(relPath, sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+export function countInlineMocksInSource(relPath, sourceText, runtime, parsedAst = null) {
+  const parsed = ensureParsedAst(relPath, sourceText, runtime, parsedAst);
   const byModule = Object.create(null);
   let total = 0;
 
-  function visit(node) {
-    if (ts.isPropertyAssignment(node) && ts.isObjectLiteralExpression(node.initializer)) {
-      const keyText = extractStaticPropertyKey(node.name, ts, false);
+  walkAst(parsed.program, node => {
+    if (node.type === "Property" && node.kind === "init" && !node.shorthand && !node.method && unwrapParens(node.value)?.type === "ObjectExpression") {
+      const keyText = extractStaticPropertyKey(node, false);
       if (keyText && keyText.endsWith(".js")) {
         const mod = normalizeInlineMockModuleKey(keyText);
         if (mod) {
@@ -198,63 +196,136 @@ export function countInlineMocksInSource(relPath, sourceText, ts, sourceFile = n
         }
       }
     }
-    ts.forEachChild(node, visit);
-  }
+  });
 
-  visit(sf);
   return { total, byModule };
 }
 
-function isCalleeNamed(expr, targetNames, ts) {
-  const callee = unwrapParenthesized(expr, ts);
-  if (ts.isIdentifier(callee)) return targetNames.has(callee.text);
-  if (ts.isPropertyAccessExpression(callee)) return targetNames.has(callee.name.text);
+const MOCK_MODULES_MEMBER_NAMES = new Set(["mockModules"]);
+const MODULE_LOADER_MEMBER_NAMES = new Set(["moduleLoader"]);
+
+function unwrapCallTarget(expr) {
+  let current = unwrapParens(expr);
+  while (current?.type === "ChainExpression") {
+    current = unwrapParens(current.expression);
+  }
+  return current;
+}
+
+function addBindingName(set, name) {
+  if (!name || set.has(name)) return false;
+  set.add(name);
+  return true;
+}
+
+function isCalleeNamed(expr, localNames, memberNames) {
+  const callee = unwrapCallTarget(expr);
+  if (!callee) return false;
+  if (callee.type === "Identifier") return localNames.has(callee.name);
+  if (callee.type === "MemberExpression" && memberNames) {
+    const propName = getPropertyKeyName(callee.property, Boolean(callee.computed), true);
+    return propName !== null && memberNames.has(propName);
+  }
   return false;
 }
 
-function collectModuleLoaderBindings(sf, ts) {
-  const loaderFactoryNames = new Set(["moduleLoader"]);
-  const loaderCallNames = new Set();
-
-  function collectImports(node) {
-    if (ts.isImportDeclaration(node) && node.importClause?.namedBindings && ts.isNamedImports(node.importClause.namedBindings)) {
-      for (const spec of node.importClause.namedBindings.elements) {
-        const imported = spec.propertyName ? spec.propertyName.text : spec.name.text;
-        if (imported === "moduleLoader") loaderFactoryNames.add(spec.name.text);
-      }
+function collectObjectPatternAliases(pattern, onMockModules, onLoaderFactory) {
+  let changed = false;
+  if (!pattern || pattern.type !== "ObjectPattern") return changed;
+  for (const prop of pattern.properties || []) {
+    if (!prop || prop.type !== "Property") continue;
+    const keyName = getPropertyKeyName(prop.key, Boolean(prop.computed), true);
+    let target = prop.value;
+    while (target?.type === "AssignmentPattern") {
+      target = target.left;
     }
-    ts.forEachChild(node, collectImports);
-  }
-  collectImports(sf);
-
-  function collectBindings(node) {
-    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
-      const init = unwrapParenthesized(node.initializer, ts);
-      if (ts.isCallExpression(init) && isCalleeNamed(init.expression, loaderFactoryNames, ts)) {
-        loaderCallNames.add(node.name.text);
+    if (target?.type === "Identifier") {
+      if (keyName !== null && MOCK_MODULES_MEMBER_NAMES.has(keyName)) {
+        changed = onMockModules(target.name) || changed;
       }
+      if (keyName !== null && MODULE_LOADER_MEMBER_NAMES.has(keyName)) {
+        changed = onLoaderFactory(target.name) || changed;
+      }
+    } else if (target?.type === "ObjectPattern") {
+      changed = collectObjectPatternAliases(target, onMockModules, onLoaderFactory) || changed;
     }
-    ts.forEachChild(node, collectBindings);
   }
-  collectBindings(sf);
-
-  return { loaderFactoryNames, loaderCallNames };
+  return changed;
 }
 
-function countHeavyEntriesInOverridesObject(overridesArg, sf, ts, aliasMap, knownPaths, byModule) {
+function collectModuleLoaderBindings(program) {
+  const loaderFactoryNames = new Set(["moduleLoader"]);
+  const mockModulesNames = new Set(["mockModules"]);
+  const loaderCallNames = new Set();
+  const assignments = [];
+
+  walkAst(program, node => {
+    if (node.type === "ImportDeclaration") {
+      for (const spec of node.specifiers || []) {
+        if (spec.type === "ImportSpecifier") {
+          const imported = spec.imported?.name || spec.imported?.value;
+          if (imported === "moduleLoader" && spec.local?.name) loaderFactoryNames.add(spec.local.name);
+          if (imported === "mockModules" && spec.local?.name) mockModulesNames.add(spec.local.name);
+        }
+      }
+    } else if (node.type === "VariableDeclarator" && node.id && node.init) {
+      assignments.push({ left: node.id, right: node.init });
+    } else if (node.type === "AssignmentExpression" && node.operator === "=" && node.left && node.right) {
+      assignments.push({ left: unwrapParens(node.left), right: node.right });
+    }
+  });
+
+  // 不动点迭代传播：支持二次别名、后置声明、MemberExpression 别名与 ObjectPattern 解构别名。
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const { left, right } of assignments) {
+      if (!left || !right) continue;
+      if (left.type === "Identifier") {
+        const init = unwrapCallTarget(right);
+        if (init?.type === "CallExpression" && isCalleeNamed(init.callee, loaderFactoryNames, MODULE_LOADER_MEMBER_NAMES)) {
+          changed = addBindingName(loaderCallNames, left.name) || changed;
+        } else if (init?.type === "Identifier") {
+          if (mockModulesNames.has(init.name)) changed = addBindingName(mockModulesNames, left.name) || changed;
+          if (loaderFactoryNames.has(init.name)) changed = addBindingName(loaderFactoryNames, left.name) || changed;
+          if (loaderCallNames.has(init.name)) changed = addBindingName(loaderCallNames, left.name) || changed;
+        } else if (init?.type === "MemberExpression") {
+          const propName = getPropertyKeyName(init.property, Boolean(init.computed), true);
+          if (propName !== null && MOCK_MODULES_MEMBER_NAMES.has(propName)) {
+            changed = addBindingName(mockModulesNames, left.name) || changed;
+          }
+          if (propName !== null && MODULE_LOADER_MEMBER_NAMES.has(propName)) {
+            changed = addBindingName(loaderFactoryNames, left.name) || changed;
+          }
+        }
+      } else if (left.type === "ObjectPattern") {
+        changed =
+          collectObjectPatternAliases(
+            left,
+            name => addBindingName(mockModulesNames, name),
+            name => addBindingName(loaderFactoryNames, name),
+          ) || changed;
+      }
+    }
+  }
+
+  return { loaderFactoryNames, loaderCallNames, mockModulesNames };
+}
+
+function countHeavyEntriesInOverridesObject(overridesArg, lineStarts, aliasMap, knownPaths, byModule) {
   let count = 0;
-  if (!ts.isObjectLiteralExpression(overridesArg)) return count;
-  for (const prop of overridesArg.properties) {
-    if (!ts.isPropertyAssignment(prop)) continue;
-    const overrideObj = unwrapParenthesized(prop.initializer, ts);
-    if (!ts.isObjectLiteralExpression(overrideObj)) continue;
-    const rawKey = extractStaticPropertyKey(prop.name, ts, true);
+  if (!overridesArg || overridesArg.type !== "ObjectExpression") return count;
+  for (const prop of overridesArg.properties || []) {
+    if (prop.type !== "Property" || prop.kind !== "init" || prop.shorthand || prop.method) continue;
+    const overrideObj = unwrapParens(prop.value);
+    if (!overrideObj || overrideObj.type !== "ObjectExpression") continue;
+    const rawKey = extractStaticPropertyKey(prop, true);
     const mod = resolveMockOverrideModuleKey(rawKey, aliasMap, knownPaths);
     if (!mod) continue;
-    const startPos = overrideObj.getStart(sf);
-    const endPos = Math.max(startPos, overrideObj.getEnd() - 1);
-    const lineSpan = sf.getLineAndCharacterOfPosition(endPos).line - sf.getLineAndCharacterOfPosition(startPos).line + 1;
-    const propCount = overrideObj.properties.length;
+    const startPos = overrideObj.start;
+    const endPos = Math.max(startPos, overrideObj.end - 1);
+    const lineSpan = lineOfOffset(lineStarts, endPos) - lineOfOffset(lineStarts, startPos) + 1;
+    const propCount = (overrideObj.properties || []).length;
     if (lineSpan >= HEAVY_MOCK_OVERRIDE_MIN_LINES || propCount >= HEAVY_MOCK_OVERRIDE_MIN_PROPS) {
       count += 1;
       byModule[mod] = (byModule[mod] || 0) + 1;
@@ -266,34 +337,31 @@ function countHeavyEntriesInOverridesObject(overridesArg, sf, ts, aliasMap, know
 /**
  * 统计单个 JS/MJS 源码中 `mockModules(..., overrides)` 与 `moduleLoader(...)` 派生调用内的重度单模块覆盖（>= 8 行或 >= 4 个顶层属性）。
  */
-export function countHeavyMockOverridesInSource(relPath, sourceText, ts, options = {}) {
-  const sf = options.sourceFile || ts.createSourceFile(relPath, sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+export function countHeavyMockOverridesInSource(relPath, sourceText, runtime, options = {}) {
+  const parsed = ensureParsedAst(relPath, sourceText, runtime, options.sourceFile || null);
   const aliasMap = options.aliasMap || buildFallbackAliasMap();
   const knownPaths = options.knownPaths || new Set([...aliasMap.values(), ...TOP10_INLINE_MOCK_MODULES]);
-  const { loaderFactoryNames, loaderCallNames } = collectModuleLoaderBindings(sf, ts);
-  const mockModulesNames = new Set(["mockModules"]);
+  const { loaderFactoryNames, loaderCallNames, mockModulesNames } = collectModuleLoaderBindings(parsed.program);
   const byModule = Object.create(null);
   const loaderByModule = Object.create(null);
   let total = 0;
   let loaderTotal = 0;
 
-  function visit(node) {
-    if (ts.isCallExpression(node) && node.arguments.length >= 2) {
-      const callee = unwrapParenthesized(node.expression, ts);
-      const isDirectMockModules = isCalleeNamed(callee, mockModulesNames, ts);
+  walkAst(parsed.program, node => {
+    if (node.type === "CallExpression" && (node.arguments || []).length >= 2) {
+      const callee = unwrapCallTarget(node.callee);
+      const isDirectMockModules = isCalleeNamed(callee, mockModulesNames, MOCK_MODULES_MEMBER_NAMES);
       const isDerivedLoader =
-        (ts.isIdentifier(callee) && loaderCallNames.has(callee.text)) ||
-        (ts.isCallExpression(callee) && isCalleeNamed(callee.expression, loaderFactoryNames, ts));
+        (callee?.type === "Identifier" && loaderCallNames.has(callee.name)) ||
+        (callee?.type === "CallExpression" && isCalleeNamed(callee.callee, loaderFactoryNames, MODULE_LOADER_MEMBER_NAMES));
       if (isDirectMockModules) {
-        total += countHeavyEntriesInOverridesObject(unwrapParenthesized(node.arguments[1], ts), sf, ts, aliasMap, knownPaths, byModule);
+        total += countHeavyEntriesInOverridesObject(unwrapParens(node.arguments[1]), parsed.lineStarts, aliasMap, knownPaths, byModule);
       } else if (isDerivedLoader) {
-        loaderTotal += countHeavyEntriesInOverridesObject(unwrapParenthesized(node.arguments[1], ts), sf, ts, aliasMap, knownPaths, loaderByModule);
+        loaderTotal += countHeavyEntriesInOverridesObject(unwrapParens(node.arguments[1]), parsed.lineStarts, aliasMap, knownPaths, loaderByModule);
       }
     }
-    ts.forEachChild(node, visit);
-  }
+  });
 
-  visit(sf);
   return { total, byModule, loaderTotal, loaderByModule };
 }
 
@@ -316,6 +384,31 @@ function summarizeTop10(byModuleMap, trackedTop10) {
   return { top10Total, top10ByModule };
 }
 
+function buildInlineMocksErrorResult(toolError) {
+  return {
+    ok: false,
+    toolError,
+    total: 0,
+    uniqueModules: 0,
+    byModule: {},
+    byFile: {},
+    top10Total: 0,
+    top10ByModule: {},
+    heavyOverrideTotal: 0,
+    heavyOverrideUniqueModules: 0,
+    heavyOverrideByModule: {},
+    heavyOverrideByFile: {},
+    heavyOverrideTop10Total: 0,
+    heavyOverrideTop10ByModule: {},
+    loaderHeavyOverrideTotal: 0,
+    loaderHeavyOverrideUniqueModules: 0,
+    loaderHeavyOverrideByModule: {},
+    loaderHeavyOverrideByFile: {},
+    loaderHeavyOverrideTop10Total: 0,
+    loaderHeavyOverrideTop10ByModule: {},
+  };
+}
+
 /**
  * 扫描仓库内全部前端测试文件，统计 R30 内联模拟数与 R39 S2-2 `mockModules` 重度覆盖数。
  */
@@ -324,34 +417,18 @@ export function measureFrontendTestInlineMocks(repoRoot, options = {}) {
     return options.inlineMockRunner(repoRoot);
   }
   const root = resolve(repoRoot);
-  const ts = options.ts || resolveTypeScript(root);
-  if (!ts) {
-    return {
-      ok: false,
-      toolError: "未找到 TypeScript 解析器（请先执行 npm --prefix apps/elves-management ci）",
-      total: 0,
-      uniqueModules: 0,
-      byModule: {},
-      byFile: {},
-      top10Total: 0,
-      top10ByModule: {},
-      heavyOverrideTotal: 0,
-      heavyOverrideUniqueModules: 0,
-      heavyOverrideByModule: {},
-      heavyOverrideByFile: {},
-      heavyOverrideTop10Total: 0,
-      heavyOverrideTop10ByModule: {},
-      loaderHeavyOverrideTotal: 0,
-      loaderHeavyOverrideUniqueModules: 0,
-      loaderHeavyOverrideByModule: {},
-      loaderHeavyOverrideByFile: {},
-      loaderHeavyOverrideTop10Total: 0,
-      loaderHeavyOverrideTop10ByModule: {},
-    };
+  const runtime = options.ts || resolveAstRuntime(root);
+  if (!runtime) {
+    return buildInlineMocksErrorResult("未找到 JS/TS 解析器（请在仓库根目录执行 npm ci）");
   }
 
   const trackedTop10 = Array.isArray(options.top10Modules) && options.top10Modules.length > 0 ? options.top10Modules : TOP10_INLINE_MOCK_MODULES;
-  const aliasMap = options.moduleAliasMap instanceof Map ? options.moduleAliasMap : loadModuleRegistryAliases(root, ts);
+  let aliasMap;
+  try {
+    aliasMap = options.moduleAliasMap instanceof Map ? options.moduleAliasMap : loadModuleRegistryAliases(root, runtime);
+  } catch (error) {
+    return buildInlineMocksErrorResult(error?.message || String(error));
+  }
   const knownPaths = new Set([...aliasMap.values(), ...trackedTop10]);
   const files = listInlineMockScanFiles(root);
   const byModuleMap = new Map();
@@ -363,12 +440,19 @@ export function measureFrontendTestInlineMocks(repoRoot, options = {}) {
   const loaderHeavyByModuleMap = new Map();
   const loaderHeavyOverrideByFile = {};
   let loaderHeavyOverrideTotal = 0;
+  const parseErrors = [];
 
   for (const relPath of files) {
     const absPath = join(root, relPath);
     const sourceText = readFileSync(absPath, "utf8");
-    const sf = ts.createSourceFile(relPath, sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
-    const res = countInlineMocksInSource(relPath, sourceText, ts, sf);
+    let parsed;
+    try {
+      parsed = parseJsAst(runtime, relPath, sourceText, { lang: "js", sourceType: "module", preserveParens: true });
+    } catch (error) {
+      parseErrors.push(error?.message || `JS/MJS AST 解析失败（${relPath}）`);
+      continue;
+    }
+    const res = countInlineMocksInSource(relPath, sourceText, runtime, parsed);
     if (res.total > 0) {
       byFile[relPath] = res.total;
       total += res.total;
@@ -376,7 +460,7 @@ export function measureFrontendTestInlineMocks(repoRoot, options = {}) {
         byModuleMap.set(mod, (byModuleMap.get(mod) || 0) + count);
       }
     }
-    const heavyRes = countHeavyMockOverridesInSource(relPath, sourceText, ts, { aliasMap, knownPaths, sourceFile: sf });
+    const heavyRes = countHeavyMockOverridesInSource(relPath, sourceText, runtime, { aliasMap, knownPaths, sourceFile: parsed });
     if (heavyRes.total > 0) {
       heavyOverrideByFile[relPath] = heavyRes.total;
       heavyOverrideTotal += heavyRes.total;
@@ -391,6 +475,10 @@ export function measureFrontendTestInlineMocks(repoRoot, options = {}) {
         loaderHeavyByModuleMap.set(mod, (loaderHeavyByModuleMap.get(mod) || 0) + count);
       }
     }
+  }
+
+  if (parseErrors.length > 0) {
+    return buildInlineMocksErrorResult(parseErrors.slice(0, 5).join("；"));
   }
 
   const { top10Total, top10ByModule } = summarizeTop10(byModuleMap, trackedTop10);

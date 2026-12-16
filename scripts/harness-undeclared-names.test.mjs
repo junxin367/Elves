@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import "./harness-test-safety.mjs";
 import { spawnHiddenSync } from "./hidden-process.mjs";
-import { missingTypeScriptPackage } from "./harness-ui-state/fixtures.mjs";
+import { missingTypeScriptPackage } from "./workspace-ts-test-loader.mjs";
 import { resolve } from "node:path";
 import { findDuplicateObjectKeys, findRedeclaredNames, findUndeclaredNames, findUnusedNames, loadTypeScript } from "./harness-undeclared-names.mjs";
 
@@ -246,4 +246,86 @@ test("第 2 轮对抗边界：参数默认值与计算方法名不误报、重�
   assert.ok(redeclared.includes("edge-redecl.js:3:e2"), `应捕获 catch({e}) 内同名函数声明: ${redeclared}`);
   assert.ok(redeclared.includes("edge-redecl.js:4:e3"), `应捕获 catch(e) 内同名类声明: ${redeclared}`);
   assert.ok(redeclared.includes("edge-redecl.js:5:e4"), `应捕获 catch({e}) 内同名类声明: ${redeclared}`);
+});
+
+test("using / await using 词法作用域、重声明与副作用免报未使用，以及类/成员/accessor 装饰器解析", () => {
+  const usingSources = new Map([
+    [
+      "/virtual/using-sample.js",
+      [
+        'import { acquireSync, acquireAsync, listSync, listAsync } from "./res.js";',
+        "export async function run() {",
+        "  {",
+        "    using syncGuard = acquireSync();",
+        "    await using asyncGuard = acquireAsync();",
+        "    using usedGuard = acquireSync();",
+        "    usedGuard.touch();",
+        "  }",
+        "  for (using item of listSync()) {",
+        "    item.step();",
+        "  }",
+        "  for (await using item of listAsync()) {",
+        "    item.step();",
+        "  }",
+        "  using badInit = missingAcquire();",
+        "  return syncGuard;",
+        "}",
+      ].join("\n"),
+    ],
+  ]);
+  const usingUndeclared = findUndeclaredNames(requireTs(), usingSources).map(({ file, line, name }) => `${file.slice("/virtual/".length)}:${line}:${name}`);
+  const usingUnused = findUnusedNames(requireTs(), usingSources).map(({ file, line, name }) => `${file.slice("/virtual/".length)}:${line}:${name}`);
+  assert.deepEqual(usingUndeclared, ["using-sample.js:15:missingAcquire", "using-sample.js:16:syncGuard"]);
+  assert.deepEqual(usingUnused, [], "using / await using 副作用绑定不得误报 unused");
+
+  const usingRedeclSources = new Map([
+    [
+      "/virtual/using-redecl.js",
+      [
+        "export async function f(make) {",
+        "  using dup = make();",
+        "  const dup = 1;",
+        "  await using dupAsync = make();",
+        "  await using dupAsync = make();",
+        "  return [dup, dupAsync];",
+        "}",
+      ].join("\n"),
+    ],
+  ]);
+  const usingRedecl = findRedeclaredNames(requireTs(), usingRedeclSources).map(({ file, line, name }) => `${file.slice("/virtual/".length)}:${line}:${name}`);
+  assert.ok(usingRedecl.includes("using-redecl.js:3:dup"), `应捕获 using 与同作用域 const 重声明: ${usingRedecl}`);
+  assert.ok(usingRedecl.includes("using-redecl.js:5:dupAsync"), `应捕获同作用域重复 await using 声明: ${usingRedecl}`);
+
+  const decoratorSources = new Map([
+    [
+      "/virtual/decorators-sample.js",
+      [
+        'import { classDec, methodDec, fieldDec, accessorDec, unusedDec } from "./decs.js";',
+        "@classDec",
+        "@missingClassDec",
+        "export class Widget {",
+        "  @fieldDec",
+        "  @missingFieldDec",
+        "  title = 'ok';",
+        "  @accessorDec",
+        "  @missingAccessorDec",
+        "  accessor count = 0;",
+        "  @methodDec",
+        "  @missingMethodDec",
+        "  render() {",
+        "    return this.title + this.count;",
+        "  }",
+        "}",
+      ].join("\n"),
+    ],
+  ]);
+  const decUndeclared = findUndeclaredNames(requireTs(), decoratorSources).map(({ file, line, name }) => `${file.slice("/virtual/".length)}:${line}:${name}`);
+  const decUnused = findUnusedNames(requireTs(), decoratorSources).map(({ file, line, name }) => `${file.slice("/virtual/".length)}:${line}:${name}`);
+  assert.deepEqual(decUndeclared, [
+    "decorators-sample.js:3:missingClassDec",
+    "decorators-sample.js:6:missingFieldDec",
+    "decorators-sample.js:9:missingAccessorDec",
+    "decorators-sample.js:12:missingMethodDec",
+  ]);
+  assert.deepEqual(decUnused, ["decorators-sample.js:1:unusedDec"], "被装饰器引用的导入应记为已使用，仅真正未用的 unusedDec 报错");
 });

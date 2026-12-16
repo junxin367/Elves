@@ -4,6 +4,8 @@ import "./harness-test-safety.mjs";
 import { copyFile, cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { validateStaticArchitectureContracts } from "./check-harness-assets.mjs";
+import { parseJsAst, resolveHarnessAstRuntime } from "./harness-ast.mjs";
 import { spawnHiddenSync } from "./hidden-process.mjs";
 import {
   MODULEPRELOAD_END_MARKER,
@@ -662,6 +664,7 @@ test("ARCH-R14 退役期限校验：过期日期、不高于当前版本与台�
       ].join("\n") + "\n",
     );
     await writeText(tempRoot, "assets/harness/demo.js", "// 计划退役：2027-06-30 或 v0.4.0 前移除\nexport const ok = 1;\n");
+    await writeText(tempRoot, "assets/harness/app/workspace-islands.js", "// 计划退役：2020-01-01 或 v0.0.1 前移除\nexport const built = 1;\n");
     await writeText(
       tempRoot,
       "docs/待跟进/架构优化方向索引.md",
@@ -882,14 +885,39 @@ test("ARCH-R23 重复行数门禁：temp 临时目录放两份相同 10 行块�
     await writeText(tempRoot, "assets/harness/core/dup-b.js", `${duplicatedTenLines}\n`);
     await writeText(
       tempRoot,
+      "apps/elves-workspace/src/unique-ts.ts",
+      [
+        "export function uniqueWorkspaceHelper(seed: number): number {",
+        "  const step1 = seed * 3 + 7;",
+        "  const step2 = step1 - 5;",
+        "  const step3 = step2 * 2;",
+        "  return step3 + 1;",
+        "}",
+      ].join("\n") + "\n",
+    );
+    await writeText(
+      tempRoot,
+      "packages/elves-ui/src/unique-ui.tsx",
+      [
+        "export function UniqueUiBox(props: { label: string }): string {",
+        "  const trimmed = props.label.trim();",
+        "  const prefix = trimmed.length > 0 ? trimmed : 'empty';",
+        "  const suffix = String(prefix.length);",
+        "  return `${prefix}:${suffix}`;",
+        "}",
+      ].join("\n") + "\n",
+    );
+    await writeText(
+      tempRoot,
       "assets/harness/index.html",
       `<!doctype html><head>${MODULEPRELOAD_START_MARKER}<link rel="modulepreload" href="/core/dup-a.js">${MODULEPRELOAD_END_MARKER}</head>\n`,
     );
 
     const dupInit = runDuplicationCheck(tempRoot);
-    assert.equal(dupInit.ok, true, `首次四范围 jscpd 应成功：${dupInit.toolError}`);
+    assert.equal(dupInit.ok, true, `首次五范围 jscpd 应成功：${dupInit.toolError}`);
     const initialFrontendDup = dupInit.byScope["frontend-prod"].duplicatedLines;
     assert.ok(initialFrontendDup >= 9, `两份相同 10 行代码块必须计入前端生产重复行数，实得 ${initialFrontendDup}`);
+    assert.equal(dupInit.byScope["frontend-ts-prod"].duplicatedLines, 0);
     assert.equal(dupInit.byScope["frontend-test"].duplicatedLines, 0);
     assert.equal(dupInit.byScope["rust-prod"].duplicatedLines, 0);
     assert.equal(dupInit.byScope["rust-test"].duplicatedLines, 0);
@@ -903,6 +931,7 @@ test("ARCH-R23 重复行数门禁：temp 临时目录放两份相同 10 行块�
       duplicatedLines: {
         maxByScope: {
           "frontend-prod": initialFrontendDup,
+          "frontend-ts-prod": 0,
           "frontend-test": 0,
           "rust-prod": 0,
           "rust-test": 0,
@@ -993,17 +1022,25 @@ test("ARCH-R32 重复实现锁定：真实 ast-grep 命中被重新定义的共�
     );
 
     const jsCopy = "assets/harness/features/copy.js";
+    const tsCopy = "apps/elves-workspace/src/copy.ts";
     const rustCopy = "crates/elves-harness/src/copy.rs";
     await writeText(tempRoot, jsCopy, 'export function escapeHtml(value) {\n  return String(value ?? "");\n}\n');
+    await writeText(tempRoot, tsCopy, 'export function escapeHtml(value: string): string {\n  return String(value ?? "");\n}\n');
     await writeText(tempRoot, rustCopy, "fn now_ms() -> u64 {\n    1\n}\n");
     const dirty = runDuplicateLockCheck(tempRoot);
-    assert.deepEqual(dirty.violations.map(v => `${v.ruleId} ${v.file}:${v.line}`).sort(), [`js-lock-format ${jsCopy}:1`, `rust-lock-elves-core ${rustCopy}:1`]);
+    assert.deepEqual(dirty.violations.map(v => `${v.ruleId} ${v.file}:${v.line}`).sort(), [
+      `js-lock-format ${jsCopy}:1`,
+      `rust-lock-elves-core ${rustCopy}:1`,
+      `ts-lock-format ${tsCopy}:1`,
+    ]);
     const [violationItem, ruleTestItem] = evaluateDuplicateLockItems(tempRoot);
     assert.equal(violationItem.ok, false);
     assert.ok(violationItem.details.some(line => line.includes(jsCopy)));
+    assert.ok(violationItem.details.some(line => line.includes(tsCopy)));
     assert.equal(ruleTestItem.ok, true);
 
     await rm(join(tempRoot, jsCopy));
+    await rm(join(tempRoot, tsCopy));
     await rm(join(tempRoot, rustCopy));
     assert.equal(runDuplicateLockCheck(tempRoot).violations.length, 0);
   } finally {
@@ -1272,6 +1309,151 @@ test("ARCH-R39 S2-2 mockModules 重度单模块覆盖监控：按 >=8 行或 >=4
     const tightenedLoader = JSON.parse(await readFile(baselinePath, "utf8"));
     assert.equal(tightenedLoader.metrics.frontendTestInlineMocks.maxLoaderHeavyOverrideTotal, 1);
     assert.equal(tightenedLoader.metrics.frontendTestInlineMocks.maxLoaderHeavyOverrideTop10Total, 0);
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("walkAst 必须遍历对象属性值与类方法体：检出嵌套违规、嵌套/括号内联 mock、mockModules 别名与可选链调用，且 parseJsAst 不吞语法错", async () => {
+  const runtime = resolveHarnessAstRuntime(resolve(import.meta.dirname, "../package.json"));
+  assert.ok(runtime, "应成功加载 harness AST 运行时");
+
+  // 1) parseJsAst 遇真实语法错误必须默认抛错，不得静默吞错
+  assert.throws(() => parseJsAst(runtime, "broken.mjs", "export const x = ;"), /JS\/MJS AST 解析失败/);
+  const tolerated = parseJsAst(runtime, "broken.mjs", "export const x = ;", { allowErrors: true });
+  assert.ok(tolerated.errors.length > 0, "allowErrors: true 时应完整暴露 errors");
+
+  // 2) 嵌套在对象属性值、对象方法与类方法体/类字段中的架构违规必须被 walkAst 检出
+  const nestedViolationSource = [
+    "export const host = {",
+    '  renderIcon: () => icon("missing_nested_icon"),',
+    "  run() {",
+    '    return mutate("forged_nested_action");',
+    "  },",
+    "};",
+    "export class PanelHost {",
+    "  focusNow() {",
+    "    prompt.focus();",
+    "  }",
+    "}",
+  ].join("\n");
+  const contractFindings = validateStaticArchitectureContracts(new Map([["features/nested-violation.js", nestedViolationSource]]), {
+    registeredIcons: new Set(["check"]),
+    allowedActions: new Set(["sendMessage"]),
+    ts: runtime,
+  });
+  assert.ok(
+    contractFindings.some(msg => msg.includes('icon("missing_nested_icon")')),
+    `应检出对象属性值内的未注册图标调用：${contractFindings.join(" | ")}`,
+  );
+  assert.ok(
+    contractFindings.some(msg => msg.includes('mutate("forged_nested_action")')),
+    `应检出对象方法体内的非法 mutate 动作：${contractFindings.join(" | ")}`,
+  );
+  assert.ok(
+    contractFindings.some(msg => msg.includes("focusPromptEditor")),
+    `应检出类方法体内的裸 prompt.focus() 调用：${contractFindings.join(" | ")}`,
+  );
+
+  // 3) 嵌套在对象属性值 / 类方法体 / 类字段中的 R30 括号包裹内联 mock、mockModules 别名与可选链调用必须全部计入
+  const tempRoot = await mkdtemp(join(tmpdir(), "elves-walkast-value-"));
+  try {
+    await writeText(
+      tempRoot,
+      "scripts/nested-mocks.test.mjs",
+      [
+        "import { mockModules as mm, moduleLoader as makeLoader } from './modules.mjs';",
+        "const loadFixture = makeLoader?.(create, reg);",
+        "export const container = {",
+        '  nested: { "ui/dom.js": ({ el: () => null }) },',
+        "  makeHeavy() {",
+        "    return mm?.(['icons'], { api: { a: 1, b: 2, c: 3, d: 4 } });",
+        "  },",
+        "};",
+        "export class MockSuite {",
+        "  fieldMocks = mockModules?.(['notice'], { dom: { a: 1, b: 2, c: 3, d: 4 } });",
+        "  build() {",
+        '    const inline = { "features/api.js": { api: async () => ({}) } };',
+        "    const derived = loadFixture?.([], { popup: { a: 1, b: 2, c: 3, d: 4 } });",
+        "    return { inline, derived };",
+        "  }",
+        "}",
+      ].join("\n") + "\n",
+    );
+
+    const measured = measureFrontendTestInlineMocks(tempRoot);
+    assert.equal(measured.ok, true);
+    assert.equal(measured.total, 2, `嵌套在对象属性值（含括号）与类方法体内的内联 mock 应计为 2，实得 ${measured.total}`);
+    assert.equal(measured.byModule["ui/dom.js"], 1);
+    assert.equal(measured.byModule["features/api.js"], 1);
+    assert.equal(measured.heavyOverrideTotal, 2, `对象方法体内 mm?.(...) 与类字段内 mockModules?.(...) 应计为 2，实得 ${measured.heavyOverrideTotal}`);
+    assert.equal(measured.heavyOverrideByModule["features/api.js"], 1);
+    assert.equal(measured.heavyOverrideByModule["ui/dom.js"], 1);
+    assert.equal(measured.loaderHeavyOverrideTotal, 1, `类方法体内 loadFixture?.(...) 应计为 1，实得 ${measured.loaderHeavyOverrideTotal}`);
+    assert.equal(measured.loaderHeavyOverrideByModule["ui/popup.js"], 1);
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("ARCH-R30 成员别名不误判与派生别名不动点传播：obj.mm 不误判，二次别名/成员别名/解构别名/后置声明可检出，非法语法返回结构化 toolError", async () => {
+  const tempRoot = await mkdtemp(join(tmpdir(), "elves-r30-alias-fixpoint-"));
+  try {
+    await writeText(
+      tempRoot,
+      "scripts/alias-propagation.test.mjs",
+      [
+        "import { mockModules as mm, moduleLoader as ml } from './modules.mjs';",
+        "const unrelated = { mm: () => {}, ml: () => () => {} };",
+        "export const ignoredMemberAlias = unrelated.mm([], { dom: { a: 1, b: 2, c: 3, d: 4 } });",
+        "const unrelatedCopy = unrelated.mm;",
+        "export const ignoredCopiedMemberAlias = unrelatedCopy([], { icons: { a: 1, b: 2, c: 3, d: 4 } });",
+        "const unrelatedLoader = unrelated.ml(create, reg);",
+        "export const ignoredMemberLoader = unrelatedLoader([], { notice: { a: 1, b: 2, c: 3, d: 4 } });",
+        "export function runBeforeDeclaration() {",
+        "  return lateLoadAlias([], { popup: { a: 1, b: 2, c: 3, d: 4 } });",
+        "}",
+        "const lateLoadAlias = lateLoader;",
+        "const lateLoader = lateFactory(create, reg);",
+        "const lateFactory = helpers.moduleLoader;",
+        "const memberMock = helpers.mockModules;",
+        "const { mockModules: destructuredMock, moduleLoader: destructuredFactory } = helpers;",
+        "const destructuredLoader = destructuredFactory(create, reg);",
+        "export const a = mm([], { dom: { a: 1, b: 2, c: 3, d: 4 } });",
+        "export const b = memberMock([], { api: { a: 1, b: 2, c: 3, d: 4 } });",
+        "export const c = destructuredMock([], { button: { a: 1, b: 2, c: 3, d: 4 } });",
+        "export const d = destructuredLoader([], { coreState: { a: 1, b: 2, c: 3, d: 4 } });",
+        "const directLoader = ml(create, reg);",
+        "const chainedLoader = directLoader;",
+        "export const e = chainedLoader([], { platform: { a: 1, b: 2, c: 3, d: 4 } });",
+      ].join("\n") + "\n",
+    );
+
+    const measured = measureFrontendTestInlineMocks(tempRoot);
+    assert.equal(measured.ok, true, `正常测试文件不应报 toolError：${measured.toolError}`);
+    assert.equal(
+      measured.heavyOverrideTotal,
+      3,
+      `应仅统计 mm / memberMock / destructuredMock 三处重度覆盖并排除 unrelated.mm，实得 ${measured.heavyOverrideTotal}`,
+    );
+    assert.equal(measured.heavyOverrideByModule["ui/dom.js"], 1);
+    assert.equal(measured.heavyOverrideByModule["features/api.js"], 1);
+    assert.equal(measured.heavyOverrideByModule["ui/button.js"], 1);
+    assert.equal(measured.heavyOverrideByModule["ui/icons.js"], undefined);
+    assert.equal(
+      measured.loaderHeavyOverrideTotal,
+      3,
+      `应统计后置声明 lateLoadAlias、解构 destructuredLoader 与二次别名 chainedLoader 三处并排除 unrelated.ml，实得 ${measured.loaderHeavyOverrideTotal}`,
+    );
+    assert.equal(measured.loaderHeavyOverrideByModule["ui/popup.js"], 1);
+    assert.equal(measured.loaderHeavyOverrideByModule["core/state.js"], 1);
+    assert.equal(measured.loaderHeavyOverrideByModule["platform.js"], 1);
+    assert.equal(measured.loaderHeavyOverrideByModule["ui/notice.js"], undefined);
+
+    await writeText(tempRoot, "scripts/syntax-broken.test.mjs", "export const broken = ;\n");
+    const broken = measureFrontendTestInlineMocks(tempRoot);
+    assert.equal(broken.ok, false, "遇非法语法文件必须返回结构化 ok=false");
+    assert.match(broken.toolError || "", /syntax-broken\.test\.mjs/, `toolError 应指出损坏文件，实得：${broken.toolError}`);
   } finally {
     await rm(tempRoot, { recursive: true, force: true });
   }

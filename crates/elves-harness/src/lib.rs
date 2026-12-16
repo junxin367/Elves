@@ -161,6 +161,8 @@ use credentials::lock_access_key_store;
 use credentials::{AccessKey, AccessKeyStore};
 pub use credentials::{access_credentials_status, configure_access_key};
 pub use frp_tunnel::program_directory as frp_program_directory;
+#[cfg(not(windows))]
+pub use service::stop_owned_unix_service_fallback;
 pub use service::{
     ClientShutdownReport, commit_relaunch_service_detach, detach_owned_service_job,
     ensure_running as ensure_service_running, owns_service, prepare_relaunch_service_detach,

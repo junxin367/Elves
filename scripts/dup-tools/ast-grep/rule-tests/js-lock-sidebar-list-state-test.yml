@@ -1,10 +1,36 @@
 id: js-lock-sidebar-list-state
 valid:
-  - 'import { createDeferredSidebarReload, runWithSidebarReadSuppression } from "./list-state.js";'
-  - 'await runWithSidebarReadSuppression(id, { run });'
-  - 'function createDeferredSidebarReloadLocal() {}'
-  - 'export { createDeferredSidebarReloadLocal } from "./other.js";'
+  - 'import { runWithSidebarReadSuppression } from "./canonical";'
+  - 'const result = runWithSidebarReadSuppression(input);'
+  - 'const runWithSidebarReadSuppression = 1;'
+  - 'const api = { runWithSidebarReadSuppression() { return true; } };'
+  - 'function runWithSidebarReadSuppressionHelper(v) { return v; }'
 invalid:
-  - 'export async function runWithSidebarReadSuppression(id, opts) { return opts; }'
-  - 'export const runWithSidebarReadSuppression = async () => {};'
-  - 'export { helper as runWithSidebarReadSuppression };'
+  - 'function runWithSidebarReadSuppression(v) { return v; }'
+  - 'export { runWithSidebarReadSuppression } from "./other.js";'
+  - 'export { alias as runWithSidebarReadSuppression };'
+---
+id: ts-lock-sidebar-list-state
+valid:
+  - 'import { runWithSidebarReadSuppression } from "./canonical";'
+  - 'const result = runWithSidebarReadSuppression(input);'
+  - 'declare function runWithSidebarReadSuppression(v: unknown): unknown;'
+  - 'export type { runWithSidebarReadSuppression } from "./types";'
+  - 'export { type runWithSidebarReadSuppression } from "./types";'
+  - 'function runWithSidebarReadSuppressionHelper(v: unknown): unknown { return v; }'
+invalid:
+  - 'export function runWithSidebarReadSuppression(v: unknown): unknown { return v; }'
+  - 'const runWithSidebarReadSuppression = ((v: unknown) => v) as (x: unknown) => unknown;'
+  - 'export { runWithSidebarReadSuppression } from "./other";'
+  - 'export { alias as runWithSidebarReadSuppression };'
+---
+id: tsx-lock-sidebar-list-state
+valid:
+  - 'import { runWithSidebarReadSuppression } from "./canonical";'
+  - 'export function Demo() { return <div>{String(runWithSidebarReadSuppression(1))}</div>; }'
+  - 'export type { runWithSidebarReadSuppression } from "./types";'
+invalid:
+  - 'export function runWithSidebarReadSuppression(v: unknown) { return v; }'
+  - 'export const runWithSidebarReadSuppression = (v: unknown) => v;'
+  - 'export { runWithSidebarReadSuppression } from "./other";'
+  - 'export { alias as runWithSidebarReadSuppression };'

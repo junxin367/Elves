@@ -15,10 +15,10 @@
     "isolatedModules": true,
     "noEmit": true,
     "jsx": "react-jsx",
-    "baseUrl": ".",
     "paths": {
       "@/*": ["./src/*"],
-      "@harness-ui/*": ["../../assets/harness/ui/*"]
+      "@elves/ui": ["../../packages/elves-ui/src/index.ts"],
+      "@elves/ui/*": ["../../packages/elves-ui/src/*"]
     }
   },
   "include": ["src"],

@@ -1,122 +1,167 @@
-// 远程会话网页入口：只负责按固定顺序装配各模块并启动连接。
-// 各功能模块只做声明，不在加载时产生副作用；页面级事件监听、会话存储恢复等副作用
-// 均由下方按原有执行顺序显式调用，调整顺序前须核对监听注册次序与恢复依赖。
+// Elves 生产工作区引导入口（React 19 + @elves/ui + Zustand 整壳装配）：
+// 仅保留宿主底层协议/外观/PWA 注入与失败重试壳；Service Worker 守卫由 /pwa.js 负责。
 
-import { configureAndroidDiagnostics } from "./diagnostics.js";
-import { installAndroidClickHapticFeedback, postPlatformMessage } from "./platform.js";
-import { installSessionActiveAnimationSync } from "./ui/icons.js";
-import { registerAppMenuCloser } from "./ui/popup.js";
-import { installTextContextMenu } from "./ui/text-context-menu.js";
-import { registerActions } from "./core/actions.js";
-import { session } from "./core/state.js";
-import { api } from "./features/api.js";
-import { startAppearance } from "./features/appearance/apply.js";
-import { restoreQuestionReceipts } from "./features/approval-state.js";
-import { renderApprovals } from "./features/approvals.js";
-import { closeComposerMenus, installComposerMenuViewportListeners } from "./features/composer/composer-menus.js";
-import { updateComposer } from "./features/composer/composer.js";
-import { loadModels } from "./features/composer/models.js";
-import { loadPaneSkillChoices, loadSkillChoices, refreshSkillCatalog } from "./features/composer/skills.js";
-import { restoreCompactions } from "./features/conversation/compaction.js";
-import { receive } from "./features/conversation/events.js";
-import { flushStreamingTick, renderMessages, scheduleMessages, scheduleStreamItemUpdate } from "./features/conversation/history-view.js";
-import { reloadThread } from "./features/conversation/history.js";
-import { installStreamPacer } from "./features/conversation/stream-pacer.js";
-import { restoreStoredPending } from "./features/conversation/pending-store.js";
-import { mutate, resolvePending } from "./features/conversation/pending.js";
-import { selectThread, showWelcome, startNewChat } from "./features/conversation/selection.js";
-import { installBackNavigationHandlers, installGlobalInputHandlers } from "./features/global-input.js";
-import { restoreGoalComposerRecoveries } from "./features/goal/composer.js";
-import { installLocalFileOpenListener } from "./features/local-files.js";
-import { renderItem } from "./features/messages/items.js";
-import { installMarkdownRefresh } from "./features/messages/media.js";
-import { messageEditor } from "./features/messages/message-edit.js";
-import { installNotificationOpenListener } from "./features/notifications.js";
-import { installQuoteSelectionController, resolveContextMenuQuoteAction } from "./features/quotes/toolbar.js";
-import { receiveSharedSettings, refreshSharedSettings, saveSharedSettings, syncSharedSettings } from "./features/settings/shared.js";
-import { applyQueuedSendResult, renderQueueArea } from "./features/queue/queue.js";
-import { renderQueuedEditRecoveryControls } from "./features/queue/queued-edit-recovery.js";
-import { restoreQueuedEdits } from "./features/queue/state.js";
-import { initialAuthenticationRequired, restoreAuthenticationRequirement } from "./features/session/connection-state.js";
-import { installChannelConfigurationObserver } from "./features/session/connection.js";
-import { connect, reconnectChangedAuthorization } from "./features/session/lifecycle.js";
-import { installNativeProjectListener, openPendingNativeProject } from "./features/session/native-projects.js";
-import { handleInitialConnectionError, requireAuthentication, showLogin } from "./features/session/login.js";
-import { installPageLifecycle, retryConnectionRecovery } from "./features/session/page-lifecycle.js";
-import { applyWorkspaceWindowMode, installSidePanelLifecycle } from "./features/session/side-panel.js";
-import { shell } from "./features/shell.js";
-import { installSidebarPreferenceSync } from "./features/sidebar/actions.js";
-import { restoreThreadDeletions } from "./features/sidebar/deletion-state.js";
-import { installSidebarPrioritySortSync, loadSidebar, renderSidebar } from "./features/sidebar/list.js";
+import { activateRemoteChannels, clearRemoteChannels, handleRemoteChannelEvent, readJsonOverWsOrFallback } from "./channels.js";
+import { classifyApiPriority, runScheduledRequest } from "./core/request-scheduler.js";
+import { configureAndroidDiagnostics, exportAndroidDiagnostics, sendAndroidDiagnostics } from "./diagnostics.js";
+import { createRemoteEventStream } from "./events-client.js";
+import { createAppearanceRuntimeBridge, startAppearance } from "./features/appearance/apply.js";
+import {
+  desktopWindowBridge,
+  getAndroidAppInfo,
+  getAndroidNotificationSettings,
+  installAndroidClickHapticFeedback,
+  isAndroidContainer,
+  openAndroidNotificationSystemSettings,
+  postPlatformMessage,
+  requestAndroidNotificationPermission,
+  subscribeAndroidAmbientLight,
+  subscribeAndroidNotificationSettings,
+} from "./platform.js";
+import { getPwaCacheState, retryPwaCache } from "./pwa.js";
+import { createReadCache } from "./recovery-store.js";
 
-// 上层动作须在任何安装函数运行前注册：下层模块经 core/actions.js 调用这些实现，见 docs/harness-web-architecture.md。
-registerActions({
-  applyQueuedSendResult,
-  closeComposerMenus,
-  loadModels,
-  loadPaneSkillChoices,
-  loadSidebar,
-  loadSkillChoices,
-  refreshSkillCatalog,
-  receiveSharedSettings,
-  refreshSharedSettings,
-  saveSharedSettings,
-  syncSharedSettings,
-  messageEditor,
-  mutate,
-  receive,
-  reconnectChangedAuthorization,
-  reloadThread,
-  renderApprovals,
-  renderItem,
-  renderMessages,
-  renderQueueArea,
-  renderQueuedEditRecoveryControls,
-  renderSidebar,
-  requireAuthentication,
-  resolvePending,
-  retryConnectionRecovery,
-  scheduleMessages,
-  scheduleStreamItemUpdate,
-  selectThread,
-  shell,
-  showWelcome,
-  startNewChat,
-  updateComposer,
-});
+const readCache = createReadCache();
+let activeDeviceId = "";
+let noticeTimer = null;
 
+function showFallbackNotice(message, isError = false) {
+  const node = document.getElementById("notice");
+  if (!node || !message) return;
+  node.textContent = String(message);
+  node.className = `visible${isError ? " error" : ""}`;
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => {
+    node.className = "";
+  }, 5000);
+}
+
+function resolveSessionWindowOptions() {
+  const hasDesktopBridge = Boolean(desktopWindowBridge("open") || (!isAndroidContainer() && typeof globalThis.__ELVES_CLIENT__?.open === "function"));
+  const searchParams = new URLSearchParams(location.search);
+  const hashParams = new URLSearchParams(location.hash.slice(1));
+  const queryThread = searchParams.get("thread")?.trim() || null;
+  const hashThread = hashParams.get("thread")?.trim() || null;
+  const isSessionWindow = hasDesktopBridge && searchParams.get("sessionWindow") === "1" && Boolean(queryThread);
+  if (isSessionWindow) document.documentElement.dataset.sessionWindow = "true";
+  return { isSessionWindow, initialThreadId: queryThread || hashThread };
+}
+
+function subscribeWorkspaceEvents(listener) {
+  const stream = createRemoteEventStream();
+  let openedOnce = false;
+  stream.onopen = () => {
+    if (openedOnce) listener({ method: "remote/reconnected", params: { serviceConnected: true } });
+    openedOnce = true;
+  };
+  stream.onmessage = event => {
+    try {
+      const payload = typeof event?.data === "string" ? JSON.parse(event.data) : event?.data;
+      if (!payload || typeof payload !== "object") return;
+      if (handleRemoteChannelEvent(payload)) return;
+      listener(payload);
+    } catch {
+      /* 忽略无法解析的事件帧 */
+    }
+  };
+  stream.onerror = event => {
+    listener({ method: "remote/disconnected", params: { reason: event?.reason || "" } });
+  };
+  return () => stream.close();
+}
+
+function buildHostDeps(createPromptEditor) {
+  const { isSessionWindow, initialThreadId } = resolveSessionWindowOptions();
+  return {
+    readOverWs: ({ action, payload, signal }) => readJsonOverWsOrFallback({ action, payload, signal }),
+    scheduleRequest: ({ path, priority, signal, isSidePanel, run }) =>
+      runScheduledRequest({ priority: classifyApiPriority(path, { resourcePriority: priority }), signal, isSidePanel, run }),
+    activateRemoteChannels: deviceId => {
+      activeDeviceId = deviceId || "";
+      activateRemoteChannels(deviceId);
+      window.dispatchEvent(new Event("elves-app-ready"));
+    },
+    clearRemoteChannels: () => {
+      activeDeviceId = "";
+      clearRemoteChannels();
+    },
+    subscribeEvents: subscribeWorkspaceEvents,
+    platform: {
+      isAndroidContainer,
+      postPlatformMessage,
+      subscribeAndroidAmbientLight,
+      androidNotifications: {
+        read: getAndroidNotificationSettings,
+        requestPermission: requestAndroidNotificationPermission,
+        openSystemSettings: openAndroidNotificationSystemSettings,
+        subscribe: subscribeAndroidNotificationSettings,
+      },
+      androidDiagnostics: {
+        diagnosticsVersion: async () => (await getAndroidAppInfo())?.diagnosticsVersion ?? null,
+        exportDiagnostics: exportAndroidDiagnostics,
+        sendDiagnostics: sendAndroidDiagnostics,
+      },
+    },
+    pwa: {
+      pwaState: getPwaCacheState,
+      subscribePwaState: listener => {
+        const handler = event => listener(event.detail || getPwaCacheState());
+        window.addEventListener("elves-pwa-state", handler);
+        return () => window.removeEventListener("elves-pwa-state", handler);
+      },
+      retryPwaCache: () => retryPwaCache().then(() => undefined),
+    },
+    appearance: createAppearanceRuntimeBridge(),
+    readCache,
+    isSessionWindow,
+    initialThreadId,
+    createPromptEditor,
+  };
+}
+
+function renderBootError(root, error) {
+  const main = document.createElement("main");
+  main.className = "initial-loading";
+  main.setAttribute("role", "alert");
+  const title = document.createElement("p");
+  title.className = "error-text";
+  title.textContent = `工作区加载失败：${error?.message || String(error)}`;
+  const retry = document.createElement("button");
+  retry.type = "button";
+  retry.className = "ui-button ui-button--secondary ui-button--md";
+  retry.textContent = "重试";
+  retry.addEventListener("click", () => void bootWorkspace());
+  main.append(title, retry);
+  root.replaceChildren(main);
+}
+
+async function bootWorkspace() {
+  const root = document.getElementById("app");
+  if (!root) return;
+  try {
+    const mod = await import("./app/workspace-islands.js");
+    mod.mountWorkspaceRoot(root, buildHostDeps(mod.createProseMirrorPromptEditor));
+  } catch (error) {
+    renderBootError(root, error);
+  }
+}
+
+window.addEventListener("elves-notice", event => showFallbackNotice(event.detail?.message, event.detail?.error === true));
 installAndroidClickHapticFeedback();
-installSessionActiveAnimationSync();
 document.documentElement.dataset.inputModality = "pointer";
-restoreAuthenticationRequirement();
-restoreThreadDeletions();
-installSidebarPreferenceSync();
-installSidebarPrioritySortSync();
-restoreQuestionReceipts();
-restoreStoredPending();
-restoreGoalComposerRecoveries();
-restoreQueuedEdits();
-restoreCompactions();
-applyWorkspaceWindowMode();
 startAppearance();
-installLocalFileOpenListener();
-installComposerMenuViewportListeners();
-installGlobalInputHandlers();
-installQuoteSelectionController();
-installTextContextMenu({ getQuoteAction: resolveContextMenuQuoteAction });
-installBackNavigationHandlers();
-registerAppMenuCloser(closeComposerMenus);
-installMarkdownRefresh();
-installStreamPacer({ onTick: flushStreamingTick });
-installNotificationOpenListener();
-installSidePanelLifecycle();
-installPageLifecycle();
-installNativeProjectListener();
 postPlatformMessage("ready");
 configureAndroidDiagnostics({
-  getSession: () => session,
-  upload: (requestId, bundle) => api("/api/diagnostics", { requestId, bundle }, undefined, undefined, { resourcePriority: "background" }),
+  getSession: () => ({ deviceId: activeDeviceId }),
+  upload: async (requestId, bundle) => {
+    const response = await fetch("/api/diagnostics", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ requestId, bundle }),
+    });
+    if (!response.ok) throw new Error(`诊断上传失败（HTTP ${response.status}）`);
+    return response.json().catch(() => ({}));
+  },
 });
-installChannelConfigurationObserver();
-if (initialAuthenticationRequired) showLogin();
-else connect().then(openPendingNativeProject).catch(handleInitialConnectionError);
+void bootWorkspace();

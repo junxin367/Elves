@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import "./harness-test-safety.mjs";
 import { createModalTestDom } from "./extension-settings-test-helper.mjs";
+import { importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
-import {
+const {
   UPDATE_RING_CIRCUMFERENCE,
   computeRingDashOffset,
   formatDesktopUpdateBadge,
@@ -13,13 +14,69 @@ import {
   isSameVersionPatchUpdate,
   mountDesktopUpdateControl,
   shouldShowDesktopUpdateButton,
-} from "../assets/harness/features/desktop-update.js";
+} = await importWorkspaceModule("apps/elves-workspace/src/workspace/shell/desktopUpdateModel.ts");
+
+function matchesSimpleSelector(node, selector) {
+  if (!node || typeof node !== "object") return false;
+  if (selector.startsWith(".")) {
+    return node.classList?.contains?.(selector.slice(1)) === true;
+  }
+  if (selector.startsWith("#")) {
+    return node.id === selector.slice(1);
+  }
+  return String(node.tagName || "").toLowerCase() === selector.toLowerCase();
+}
+
+function enhanceMiniDomNode(node) {
+  if (!node || typeof node !== "object") return node;
+  if (typeof node.insertBefore !== "function") {
+    node.insertBefore = (child, ref) => {
+      if (child.parentElement) child.remove();
+      const idx = ref ? node.children.indexOf(ref) : -1;
+      if (idx >= 0) node.children.splice(idx, 0, child);
+      else node.children.push(child);
+      child.parentElement = node;
+      return child;
+    };
+  }
+  if (typeof node.prepend !== "function") {
+    node.prepend = (...nodes) => {
+      for (let i = nodes.length - 1; i >= 0; i -= 1) {
+        node.insertBefore(nodes[i], node.children[0] ?? null);
+      }
+    };
+  }
+  if (typeof node.querySelector !== "function") {
+    node.querySelector = selector => {
+      for (const child of node.children ?? []) {
+        if (matchesSimpleSelector(child, selector)) return child;
+        const found = child.querySelector?.(selector);
+        if (found) return found;
+      }
+      return null;
+    };
+  }
+  if (typeof node.dispatch !== "function") {
+    node.dispatch = (type, extra = {}) => {
+      const ev = typeof type === "string" ? { type, target: node, currentTarget: node, ...extra } : type;
+      const list = [...(node.listeners?.get?.(ev.type) ?? [])];
+      for (const fn of list) fn(ev);
+      return ev;
+    };
+  }
+  return node;
+}
 
 function createDomEnv() {
   const restore = createModalTestDom({
     defaultRect: { left: 8, top: 600, right: 44, bottom: 636, width: 36, height: 36 },
   });
   restore.doc.documentElement.dataset.inputModality = "keyboard";
+  const rawCreateElement = restore.doc.createElement.bind(restore.doc);
+  restore.doc.createElement = tag => enhanceMiniDomNode(rawCreateElement(tag));
+  const rawCreateElementNS = restore.doc.createElementNS?.bind(restore.doc);
+  restore.doc.createElementNS = (ns, tag) => enhanceMiniDomNode(rawCreateElementNS ? rawCreateElementNS(ns, tag) : rawCreateElement(tag));
+  enhanceMiniDomNode(restore.doc.body);
   return {
     body: restore.doc.body,
     documentElement: restore.doc.documentElement,
@@ -249,13 +306,9 @@ test("主导航更新按钮插入设置上方、持久 SVG 零重建、按状态
     assert.equal(settingsArea.children.length, 1);
     assert.equal(env.body.querySelector(".desktop-update-tooltip"), null);
   } finally {
-    restoreEnv(env);
+    env.restore();
   }
 });
-
-function restoreEnv(env) {
-  env.restore();
-}
 
 test("迟到的初始 getUpdateState 不覆盖已先到的实时事件，且按 stateSeq 忽略乱序旧帧", async () => {
   const env = createDomEnv();

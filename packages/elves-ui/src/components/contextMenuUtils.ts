@@ -1,0 +1,245 @@
+/*
+ * 紧凑右键菜单（方案 B）纯函数工具模块（零 DOM / React 依赖）：
+ * 覆盖平台快捷键映射（macOS ⌘ vs Windows/Linux Ctrl+）、
+ * 移动端/Android/触屏退让判定（保留系统原生长按选字与复制粘贴气泡）
+ * 以及视口四边防溢出自动翻转定位计算。
+ */
+
+export const CONTEXT_MENU_MIN_WIDTH = 176;
+// 用户选定右键/复制菜单方案 B：紧凑上下文菜单（图片复制、纯文本复制等）按内容自适应下限 112px，消除 4 字文案右侧空白。
+export const COMPACT_CONTEXT_MENU_MIN_WIDTH = 112;
+export const CONTEXT_MENU_VIEWPORT_MARGIN = 8;
+export const CONTEXT_SUBMENU_OFFSET = 4;
+
+export interface ContextShortcuts {
+  cut: string;
+  copy: string;
+  paste: string;
+  selectAll: string;
+  cutAria: string;
+  copyAria: string;
+  pasteAria: string;
+  selectAllAria: string;
+}
+
+export interface PlatformNavigatorLike {
+  platform?: string;
+  userAgentData?: {
+    platform?: string;
+  };
+}
+
+/**
+ * 按平台返回右键菜单右侧快捷键提示文案与对应 aria-keyshortcuts 值。
+ * 对齐 assets/harness/ui/text-context-menu.js（macOS 使用 ⌘/Meta+，其余平台使用 Ctrl+/Control+）。
+ */
+export function platformContextShortcuts(platformInput?: string | PlatformNavigatorLike | null): ContextShortcuts {
+  let resolved = "";
+  if (typeof platformInput === "string") {
+    resolved = platformInput;
+  } else if (platformInput && typeof platformInput === "object") {
+    resolved = platformInput.userAgentData?.platform || platformInput.platform || "";
+  } else if (platformInput === undefined && typeof globalThis !== "undefined") {
+    const nav = (globalThis as { navigator?: PlatformNavigatorLike }).navigator;
+    resolved = nav?.userAgentData?.platform || nav?.platform || "";
+  }
+
+  const isMac = /Mac/i.test(resolved);
+  return isMac
+    ? {
+        cut: "⌘X",
+        copy: "⌘C",
+        paste: "⌘V",
+        selectAll: "⌘A",
+        cutAria: "Meta+X",
+        copyAria: "Meta+C",
+        pasteAria: "Meta+V",
+        selectAllAria: "Meta+A",
+      }
+    : {
+        cut: "Ctrl+X",
+        copy: "Ctrl+C",
+        paste: "Ctrl+V",
+        selectAll: "Ctrl+A",
+        cutAria: "Control+X",
+        copyAria: "Control+C",
+        pasteAria: "Control+V",
+        selectAllAria: "Control+A",
+      };
+}
+
+export interface NativeTouchMenuCheck {
+  isAndroidContainer?: boolean;
+  pointerType?: string | null;
+  isDesktopClient?: boolean;
+  coarseNoHover?: boolean;
+}
+
+/**
+ * 手机 / Android / 触屏环境退让给系统原生长按选字与复制粘贴气泡，避免干扰移动端原生文本选择。
+ * 对齐 assets/harness/ui/text-context-menu.js 中 isTouchOnlyContext 的优先级判定。
+ */
+export function shouldYieldToNativeTouchMenu({
+  isAndroidContainer = false,
+  pointerType = null,
+  isDesktopClient = false,
+  coarseNoHover = false,
+}: NativeTouchMenuCheck = {}): boolean {
+  if (isAndroidContainer) return true;
+  if (pointerType === "touch") return true;
+  if (isDesktopClient) return false;
+  return Boolean(coarseNoHover);
+}
+
+export interface ContextMenuPositionParams {
+  anchorX: number;
+  anchorY: number;
+  menuWidth: number;
+  menuHeight: number;
+  viewportWidth: number;
+  viewportHeight: number;
+  margin?: number;
+}
+
+export interface ContextMenuPositionResult {
+  left: number;
+  top: number;
+  flippedX: boolean;
+  flippedY: boolean;
+  maxHeight: number;
+}
+
+function clampAxis(value: number, min: number, max: number): number {
+  if (max < min) return min;
+  return Math.max(min, Math.min(value, max));
+}
+
+/**
+ * 计算右键菜单防溢出视口四边自动翻转坐标：
+ * - 水平默认向右展开；触及右边缘时向左翻转，并始终受 [margin, viewportWidth - margin - menuWidth] 夹紧；
+ * - 垂直默认向下展开；触及底边缘时向上翻转，并始终受 [margin, viewportHeight - margin - menuHeight] 夹紧；
+ * - 视口不足时确保左/顶边不越出安全边距，并返回可用 maxHeight 供菜单内部滚动。
+ */
+export function computeContextMenuPosition({
+  anchorX,
+  anchorY,
+  menuWidth,
+  menuHeight,
+  viewportWidth,
+  viewportHeight,
+  margin = CONTEXT_MENU_VIEWPORT_MARGIN,
+}: ContextMenuPositionParams): ContextMenuPositionResult {
+  const safeMargin = Math.max(0, Number.isFinite(margin) ? margin : CONTEXT_MENU_VIEWPORT_MARGIN);
+  const vw = Math.max(0, Number.isFinite(viewportWidth) ? viewportWidth : 0);
+  const vh = Math.max(0, Number.isFinite(viewportHeight) ? viewportHeight : 0);
+  const mw = Math.max(0, Number.isFinite(menuWidth) ? menuWidth : 0);
+  const mh = Math.max(0, Number.isFinite(menuHeight) ? menuHeight : 0);
+  const ax = Number.isFinite(anchorX) ? anchorX : safeMargin;
+  const ay = Number.isFinite(anchorY) ? anchorY : safeMargin;
+
+  const maxLeft = Math.max(safeMargin, vw - safeMargin - mw);
+  const maxTop = Math.max(safeMargin, vh - safeMargin - mh);
+
+  let left = ax;
+  let flippedX = false;
+  if (ax + mw > vw - safeMargin) {
+    const candidateLeft = ax - mw;
+    const spaceLeft = ax - safeMargin;
+    const spaceRight = vw - safeMargin - ax;
+    if (candidateLeft >= safeMargin || spaceLeft > spaceRight) {
+      flippedX = true;
+      left = candidateLeft;
+    }
+  }
+  left = clampAxis(left, safeMargin, maxLeft);
+
+  let top = ay;
+  let flippedY = false;
+  if (ay + mh > vh - safeMargin) {
+    const candidateTop = ay - mh;
+    const spaceAbove = ay - safeMargin;
+    const spaceBelow = vh - safeMargin - ay;
+    if (candidateTop >= safeMargin || spaceAbove > spaceBelow) {
+      flippedY = true;
+      top = candidateTop;
+    }
+  }
+  top = clampAxis(top, safeMargin, maxTop);
+
+  const maxHeight = Math.max(0, Math.floor(vh - safeMargin * 2));
+  return {
+    left: Math.round(left),
+    top: Math.round(top),
+    flippedX,
+    flippedY,
+    maxHeight,
+  };
+}
+
+export interface SubmenuPositionParams {
+  parentRect: { left: number; right: number; top: number; bottom: number };
+  submenuWidth: number;
+  submenuHeight: number;
+  viewportWidth: number;
+  viewportHeight: number;
+  margin?: number;
+  offset?: number;
+}
+
+export interface SubmenuPositionResult {
+  left: number;
+  top: number;
+  direction: "right" | "left" | "overlap";
+  maxHeight: number;
+}
+
+/**
+ * 用户要求会话右键使用两级菜单；子菜单贴父菜单优先向右，空间不足向左，窄屏无法并排时重叠展示且不额外显示返回按钮。
+ * 四边沿用通用弹层的 8px 留白，父子间的间隔配合悬停延迟，便于移入子菜单；
+ * 开启紧凑自适应宽度时按内容紧凑撑开（默认下限 112px，与 COMPACT_CONTEXT_MENU_MIN_WIDTH 一致）。
+ */
+export function computeSubmenuPosition({
+  parentRect,
+  submenuWidth,
+  submenuHeight,
+  viewportWidth,
+  viewportHeight,
+  margin = CONTEXT_MENU_VIEWPORT_MARGIN,
+  offset = CONTEXT_SUBMENU_OFFSET,
+}: SubmenuPositionParams): SubmenuPositionResult {
+  const safeMargin = Math.max(0, Number.isFinite(margin) ? margin : CONTEXT_MENU_VIEWPORT_MARGIN);
+  const safeOffset = Number.isFinite(offset) ? offset : CONTEXT_SUBMENU_OFFSET;
+  const vw = Math.max(0, Number.isFinite(viewportWidth) ? viewportWidth : 0);
+  const vh = Math.max(0, Number.isFinite(viewportHeight) ? viewportHeight : 0);
+  const sw = Math.max(0, Number.isFinite(submenuWidth) ? submenuWidth : 0);
+  const sh = Math.max(0, Number.isFinite(submenuHeight) ? submenuHeight : 0);
+
+  const rightCandidate = parentRect.right - safeOffset;
+  const leftCandidate = parentRect.left - sw + safeOffset;
+  const rightSpace = vw - safeMargin - rightCandidate;
+  const leftSpace = parentRect.left + safeOffset - safeMargin;
+  const fitsRight = rightSpace >= sw;
+  const fitsLeft = leftSpace >= sw;
+
+  let direction: "right" | "left" | "overlap" = "right";
+  let rawLeft = rightCandidate;
+  if (!fitsRight && !fitsLeft && Math.max(rightSpace, leftSpace) < sw) {
+    direction = "overlap";
+    rawLeft = parentRect.left;
+  } else if (!fitsRight && (fitsLeft || leftSpace > rightSpace)) {
+    direction = "left";
+    rawLeft = leftCandidate;
+  }
+
+  const maxLeft = Math.max(safeMargin, vw - safeMargin - sw);
+  const maxTop = Math.max(safeMargin, vh - safeMargin - sh);
+  const left = clampAxis(rawLeft, safeMargin, maxLeft);
+  const top = clampAxis(parentRect.top - safeOffset, safeMargin, maxTop);
+
+  return {
+    left: Math.round(left),
+    top: Math.round(top),
+    direction,
+    maxHeight: Math.max(0, Math.floor(vh - safeMargin * 2)),
+  };
+}

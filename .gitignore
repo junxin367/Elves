@@ -18,6 +18,8 @@ temp/
 /docs/功能规划/
 # 用户要求管理页仅跟踪源码：HTML 与带哈希的 JS/CSS 均由前端构建生成，客户端构建前须先准备。
 /assets/harness/management/
+# 工作区现代 React/Vite 构建产物目录（由 apps/elves-workspace 输出到 assets/harness/app/）：仅跟踪源码，构建前按指纹增量生成。
+/assets/harness/app/
 jdk-17.0.20.1+1/
 apps/elves-management/src-tauri/gen/
 apps/elves-manager/src-tauri/gen/

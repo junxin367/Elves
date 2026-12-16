@@ -1,7 +1,6 @@
-/* 显式锁定 Tailwind v4 与共享组件桥接的 4 层级联顺序：确保 @layer components 始终位于 @layer base 之后、@layer utilities 之前。 */
-@layer theme, base, components, utilities;
+/* 显式锁定 Tailwind v4 与 @elves/ui 共享组件桥接的层级顺序：确保 reset < tokens < theme < base < components < utilities。 */
+@layer reset, tokens, theme, base, components, utilities;
 @import "tailwindcss";
-@import "./remote-access.css";
 
 @theme inline {
   --color-background: hsl(var(--background));
@@ -26,7 +25,7 @@
 }
 
 /* 代理管理器原始 HSL 三元组主题变量位于 Tailwind v4 @layer theme；
- * 表面弱背景三元组独立命名为 --surface-muted，避免与 harness-bridge.css（@layer components）提供给 shared-ui.css 的合法 <color> 令牌 --muted 冲突。 */
+ * 表面弱背景三元组独立命名为 --surface-muted，避免与 manager-theme.css（@layer components）提供给 @elves/ui 的合法 <color> 令牌 --muted 冲突。 */
 @layer theme {
   :root,
   .dark {
@@ -3351,18 +3350,18 @@ body {
     background-color var(--motion-normal) var(--motion-ease);
 }
 
-.proxy-inline-toggle:hover:not(:has(.ui-switch:disabled)) {
+.proxy-inline-toggle:hover:not(:has([role="switch"]:is(:disabled, [data-disabled], [aria-disabled="true"]))) {
   border-color: hsl(var(--primary) / 0.32);
   background: hsl(var(--accent) / 0.45);
 }
 
 /* 遵循 DESIGN.md 第 44/46 条：内部开关禁用或保存加载期间，外层标签同步禁用光标并取消悬停变色。 */
-.proxy-inline-toggle:has(.ui-switch:disabled) {
+.proxy-inline-toggle:has([role="switch"]:is(:disabled, [data-disabled], [aria-disabled="true"])) {
   cursor: not-allowed;
   color: hsl(var(--muted-foreground));
 }
 
-.proxy-inline-toggle input:not(.ui-switch):not(.ui-checkbox) {
+.proxy-inline-toggle input:not([role="switch"]):not([role="checkbox"]) {
   width: 14px;
   height: 14px;
   cursor: pointer;
@@ -3380,7 +3379,7 @@ body {
   white-space: nowrap;
 }
 
-.remote-switch-label:has(.ui-switch:disabled) {
+.remote-switch-label:has([role="switch"]:is(:disabled, [data-disabled], [aria-disabled="true"])) {
   cursor: not-allowed;
   color: hsl(var(--muted-foreground));
 }
@@ -4807,7 +4806,7 @@ body {
 }
 
 /* 用户要求修复请求详情返回操作区按钮样式：清除旧绿底绿字与 26px 强压高度规则，
- * 让 HarnessSegmented 与 size="sm" 复制按钮在 32px 行高下统一对齐、清晰可读。 */
+ * 让 @elves/ui Segmented 与 size="sm" 复制按钮在 32px 行高下统一对齐、清晰可读。 */
 .proxy-detail-pane-head {
   display: flex;
   align-items: center;

@@ -1,17 +1,50 @@
 id: js-lock-ui-motion
 valid:
-  - 'import { canAnimateMotion, prefersReducedMotion, waitForMotionEnd } from "./ui/motion.js";'
-  - 'const animated = canAnimateMotion();'
-  # 非函数同名局部变量不误报
-  - 'const canAnimateMotion = Boolean(raw.canAnimateMotion);'
-  - 'const motion = { canAnimateMotion() { return true; } };'
-  - 'function canAnimateMotionLabel() { return ""; }'
-  - 'export { canAnimateMotionLabel } from "./other.js";'
+  - 'import { canAnimateMotion, prefersReducedMotion, waitForMotionEnd } from "./canonical";'
+  - 'const result = canAnimateMotion(input);'
+  - 'const canAnimateMotion = 1;'
+  - 'const api = { canAnimateMotion() { return true; } };'
+  - 'function canAnimateMotionHelper(v) { return v; }'
 invalid:
-  - 'function canAnimateMotion() { return true; }'
-  - 'const prefersReducedMotion = () => false;'
-  - 'export function waitForMotionEnd(node) { return Promise.resolve(node); }'
-  - 'export { canAnimateMotion } from "./ui/motion.js";'
-  - 'export { canAnimateMotion };'
-  - 'export { checkMotion as prefersReducedMotion };'
-  - 'export { checkMotion as canAnimateMotion } from "./ui/motion.js";'
+  - 'function canAnimateMotion(v) { return v; }'
+  - 'export { canAnimateMotion } from "./other.js";'
+  - 'export { alias as canAnimateMotion };'
+  - 'function prefersReducedMotion(v) { return v; }'
+  - 'export { prefersReducedMotion } from "./other.js";'
+  - 'export { alias as prefersReducedMotion };'
+  - 'function waitForMotionEnd(v) { return v; }'
+  - 'export { waitForMotionEnd } from "./other.js";'
+  - 'export { alias as waitForMotionEnd };'
+---
+id: ts-lock-ui-motion
+valid:
+  - 'import { canAnimateMotion, prefersReducedMotion, waitForMotionEnd } from "./canonical";'
+  - 'const result = canAnimateMotion(input);'
+  - 'declare function canAnimateMotion(v: unknown): unknown;'
+  - 'export type { canAnimateMotion } from "./types";'
+  - 'export { type canAnimateMotion } from "./types";'
+  - 'function canAnimateMotionHelper(v: unknown): unknown { return v; }'
+invalid:
+  - 'export function canAnimateMotion(v: unknown): unknown { return v; }'
+  - 'const canAnimateMotion = ((v: unknown) => v) as (x: unknown) => unknown;'
+  - 'export { canAnimateMotion } from "./other";'
+  - 'export { alias as canAnimateMotion };'
+  - 'export function prefersReducedMotion(v: unknown): unknown { return v; }'
+  - 'const prefersReducedMotion = ((v: unknown) => v) as (x: unknown) => unknown;'
+  - 'export { prefersReducedMotion } from "./other";'
+  - 'export { alias as prefersReducedMotion };'
+  - 'export function waitForMotionEnd(v: unknown): unknown { return v; }'
+  - 'const waitForMotionEnd = ((v: unknown) => v) as (x: unknown) => unknown;'
+  - 'export { waitForMotionEnd } from "./other";'
+  - 'export { alias as waitForMotionEnd };'
+---
+id: tsx-lock-ui-motion
+valid:
+  - 'import { canAnimateMotion, prefersReducedMotion, waitForMotionEnd } from "./canonical";'
+  - 'export function Demo() { return <div>{String(canAnimateMotion(1))}</div>; }'
+  - 'export type { canAnimateMotion } from "./types";'
+invalid:
+  - 'export function canAnimateMotion(v: unknown) { return v; }'
+  - 'export const canAnimateMotion = (v: unknown) => v;'
+  - 'export { canAnimateMotion } from "./other";'
+  - 'export { alias as canAnimateMotion };'

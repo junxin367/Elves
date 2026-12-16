@@ -1,0 +1,630 @@
+import { Badge, Button, FileIcon, Icon, StateBlock, StateStage, cn } from "@elves/ui";
+import { type CSSProperties, useEffect, useMemo, useState } from "react";
+import { formatByteSize } from "../../../../../assets/harness/format.js";
+import { type ArchiveTreeNode, buildArchiveTree, formatCompressionRatio, isSafeImageSourceUrl } from "./readerModels";
+import type { ReaderFileContent, ReaderFileFormatRequest, ReaderSpreadsheetSheet, ReaderSpreadsheetStyle } from "./readerTypes";
+
+/*
+ * 结构化文档 / 多 Sheet 表格 / 压缩包树预览器，并统一 re-export 媒体、图片与大文件分窗预览器。
+ */
+
+export {
+  IMAGE_PREVIEW_LOAD_DELAY_MS,
+  ImageDiffPreviewer,
+  type ImageDiffPreviewerProps,
+  ImageFilePreviewer,
+  type ImageFilePreviewerProps,
+  ImageLightboxDialog,
+  type ImageLightboxDialogProps,
+  MEDIA_LOAD_TIMEOUT_MS,
+  MediaFilePreviewer,
+  type MediaFilePreviewerProps,
+  TextWindowToolbar,
+  type TextWindowToolbarProps,
+  UnavailableFileCard,
+  type UnavailableFileCardProps,
+  VideoLightboxDialog,
+  type VideoLightboxDialogProps,
+  closeActiveMediaPreviews,
+} from "./MediaAndImagePreviewers";
+
+const SHEET_PAGE_SIZE = 100;
+const HEX_COLOR_RE = /^#[0-9a-f]{6}$/i;
+
+function spreadsheetColumnLabel(index: number): string {
+  let label = "";
+  for (let value = index + 1; value > 0; value = Math.floor((value - 1) / 26)) {
+    label = String.fromCharCode(65 + ((value - 1) % 26)) + label;
+  }
+  return label;
+}
+
+function resolveSafeCellStyle(style: ReaderSpreadsheetStyle | undefined, wrap: boolean): CSSProperties {
+  if (!style) return { whiteSpace: wrap ? "pre-wrap" : "pre" };
+  const result: CSSProperties = {
+    whiteSpace: wrap || style.wrap ? "pre-wrap" : "pre",
+    fontWeight: style.bold ? 700 : 400,
+    fontStyle: style.italic ? "italic" : "normal",
+    textAlign: style.horizontal ?? "left",
+    verticalAlign: style.vertical ?? "top",
+  };
+  if (style.color && HEX_COLOR_RE.test(style.color)) result.color = style.color;
+  if (style.background && HEX_COLOR_RE.test(style.background)) result.backgroundColor = style.background;
+  if (typeof style.fontSize === "number" && Number.isFinite(style.fontSize) && style.fontSize >= 6 && style.fontSize <= 72) {
+    result.fontSize = `${Math.round((style.fontSize * 4) / 3)}px`;
+  }
+  const decorations = [style.underline && "underline", style.strike && "line-through"].filter(Boolean);
+  if (decorations.length > 0) result.textDecoration = decorations.join(" ");
+  return result;
+}
+
+/* ---------- 1. 富文档 / PDF 预览 ---------- */
+
+export interface RichDocumentPreviewerProps {
+  readonly filePath: string;
+  readonly fileData: ReaderFileContent;
+  readonly onRequestFormat?: (request: ReaderFileFormatRequest) => void;
+}
+
+export function RichDocumentPreviewer({ filePath, fileData, onRequestFormat }: RichDocumentPreviewerProps) {
+  const doc = fileData.document;
+  const sections = doc?.sections ?? [];
+  const totalPages = doc?.totalPages ?? (sections.length > 0 ? sections.length : 1);
+  const currentPage = Math.max(0, Math.min(Math.max(0, totalPages - 1), doc?.page ?? 0));
+  const [localSectionPage, setLocalSectionPage] = useState(0);
+  const safePageImage = doc?.pageImageUrl && isSafeImageSourceUrl(doc.pageImageUrl) ? doc.pageImageUrl.trim() : null;
+
+  const computedWordCount = useMemo(() => {
+    if (typeof doc?.wordCount === "number" && Number.isFinite(doc.wordCount)) return doc.wordCount;
+    let total = 0;
+    for (const section of sections) {
+      for (const block of section.blocks) {
+        if (block.kind === "table") {
+          for (const row of block.rows) {
+            for (const cell of row) total += cell.trim().length;
+          }
+        } else {
+          total += block.text.trim().length;
+        }
+      }
+    }
+    return total;
+  }, [doc?.wordCount, sections]);
+
+  const useServerPaging = Boolean(onRequestFormat && (doc?.totalPages ?? 0) > 1);
+  const pageIdx = useServerPaging ? currentPage : Math.min(localSectionPage, Math.max(0, sections.length - 1));
+  const visibleSections = useServerPaging ? sections : sections.length > 1 && doc?.format === "pdf" ? sections.slice(pageIdx, pageIdx + 1) : sections;
+  const displayPageCount = useServerPaging ? totalPages : doc?.format === "pdf" && sections.length > 1 ? sections.length : totalPages;
+
+  const goPage = (nextPage: number) => {
+    const clamped = Math.max(0, Math.min(displayPageCount - 1, nextPage));
+    if (useServerPaging) {
+      onRequestFormat?.({ page: clamped });
+    } else {
+      setLocalSectionPage(clamped);
+    }
+  };
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col" data-reader-preview="document">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-side/60 px-3 py-1.5 text-[length:var(--control-font-size-sm,12px)] text-fg-secondary">
+        <div className="flex items-center gap-2">
+          <Badge variant="neutral" size="sm">
+            {(doc?.format || "文档").toUpperCase()}
+          </Badge>
+          {displayPageCount > 0 ? <span className="tabular-nums">共 {displayPageCount} 页</span> : null}
+          {computedWordCount > 0 ? <span className="text-muted tabular-nums">约 {computedWordCount.toLocaleString()} 字</span> : null}
+          {doc?.truncated ? (
+            <Badge variant="warning" size="sm">
+              仅展示限额内正文
+            </Badge>
+          ) : null}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          {displayPageCount > 1 ? (
+            <>
+              <Button variant="secondary" size="sm" compact disabled={pageIdx <= 0} onClick={() => goPage(pageIdx - 1)} className="h-6 min-h-6 min-w-0 px-2">
+                上一页
+              </Button>
+              <span className="font-mono text-[length:var(--menu-description-font-size,11px)] tabular-nums">
+                {pageIdx + 1} / {displayPageCount}
+              </span>
+              <Button
+                variant="secondary"
+                size="sm"
+                compact
+                disabled={pageIdx + 1 >= displayPageCount}
+                onClick={() => goPage(pageIdx + 1)}
+                className="h-6 min-h-6 min-w-0 px-2"
+              >
+                下一页
+              </Button>
+            </>
+          ) : null}
+          {doc?.pdfTextMode && onRequestFormat ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              compact
+              onClick={() => onRequestFormat({ page: 0, representation: "default" })}
+              className="h-6 min-h-6 min-w-0 px-2"
+            >
+              查看原页
+            </Button>
+          ) : (doc?.pdfTextAvailable || fileData.pdfTextAvailable) && onRequestFormat ? (
+            <Button variant="secondary" size="sm" compact onClick={() => onRequestFormat({ representation: "text" })} className="h-6 min-h-6 min-w-0 px-2">
+              提取文字
+            </Button>
+          ) : null}
+        </div>
+      </div>
+
+      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4">
+        {safePageImage ? (
+          <div className="flex flex-col items-center gap-3">
+            <img src={safePageImage} alt={`${filePath} 第 ${pageIdx + 1} 页`} className="max-w-full rounded-[6px] border border-line bg-white shadow-sm" />
+          </div>
+        ) : visibleSections.length === 0 ? (
+          <StateStage className="px-4">
+            <StateBlock kind="empty" title="此文档没有可读取的正文" description="文档可能为空白页、纯扫描图片或受密码保护。" />
+          </StateStage>
+        ) : (
+          <div className="mx-auto flex max-w-[780px] flex-col gap-5">
+            {visibleSections.map((section, sIdx) => (
+              <section key={`${section.title ?? "sec"}-${sIdx}`} className="flex flex-col gap-2.5">
+                {section.title ? <h2 className="m-0 border-b border-line pb-1 text-[16px] font-semibold text-fg">{section.title}</h2> : null}
+                {section.blocks.map((block, bIdx) => {
+                  if (block.kind === "heading") {
+                    return (
+                      <h3 key={bIdx} className="m-0 pt-1 text-[14px] font-semibold text-fg">
+                        {block.text}
+                      </h3>
+                    );
+                  }
+                  if (block.kind === "table") {
+                    const maxCols = Math.max(0, ...block.rows.map(row => row.length));
+                    return (
+                      <div key={bIdx} className="overflow-x-auto rounded-[6px] border border-line">
+                        <table className="w-full border-collapse text-left text-[length:var(--control-font-size-sm,12px)]">
+                          <tbody>
+                            {block.rows.map((row, rIdx) => (
+                              <tr key={rIdx} className="border-b border-line/70 last:border-b-0">
+                                {Array.from({ length: maxCols }, (_, cIdx) => (
+                                  <td key={cIdx} className="border-r border-line/60 px-2.5 py-1.5 align-top text-fg last:border-r-0">
+                                    {row[cIdx] ?? ""}
+                                  </td>
+                                ))}
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    );
+                  }
+                  return (
+                    <p key={bIdx} className="m-0 whitespace-pre-wrap text-[14px] leading-[1.65] text-fg">
+                      {block.text}
+                    </p>
+                  );
+                })}
+              </section>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ---------- 2. 多 Sheet 电子表格预览（CSV / XLSX） ---------- */
+
+export interface SpreadsheetPreviewerProps {
+  readonly fileData: ReaderFileContent;
+  readonly wrapLines?: boolean;
+  /** 表格布局模式（默认 compact 紧凑布局，支持切换 original 原始列宽固定网格） */
+  readonly layout?: "compact" | "original";
+  readonly onRequestFormat?: (request: ReaderFileFormatRequest) => void;
+}
+
+function SpreadsheetGrid({ sheet, page, wrap, layout }: { sheet: ReaderSpreadsheetSheet; page: number; wrap: boolean; layout: "compact" | "original" }) {
+  const start = page * SHEET_PAGE_SIZE;
+  const visibleRows = sheet.rows.slice(start, start + SHEET_PAGE_SIZE);
+  const styles = sheet.styles ?? [];
+  const merges = sheet.merges ?? [];
+
+  // 用户要求手机行号栏紧凑：实际宽度交给 CSS；总宽与行号 col 共用变量，旋转后不挤压数据列。
+  // 按整张工作表最大行号的位数预留空间，长行号完整显示，翻页时宽度不跳变。
+  const maxRowNumber = sheet.rows.reduce((acc, row) => Math.max(acc, row.number), sheet.rows.length || 1);
+  const rowNumberDigits = String(Math.max(1, maxRowNumber)).length;
+
+  const { covered, anchors, mergedColumns } = useMemo(() => {
+    const nextCovered = new Set<string>();
+    const nextAnchors = new Map<string, { rows: number; cols: number; text: string; styleId?: number }>();
+    const nextMergedCols = new Set<string>();
+    const byNumber = new Map(sheet.rows.map(row => [row.number, row]));
+    for (const merge of merges) {
+      const included = visibleRows.filter(row => row.number >= merge.startRow && row.number <= merge.endRow);
+      if (included.length === 0) continue;
+      const firstRowNum = included[0]?.number ?? merge.startRow;
+      const anchorKey = `${firstRowNum}:${merge.startColumn}`;
+      const originRow = byNumber.get(merge.startRow);
+      nextAnchors.set(anchorKey, {
+        rows: included.length,
+        cols: merge.endColumn - merge.startColumn + 1,
+        text: originRow?.cells[merge.startColumn] ?? "",
+        styleId: originRow?.styleIds?.[merge.startColumn],
+      });
+      for (const row of included) {
+        for (let col = merge.startColumn; col <= merge.endColumn; col += 1) {
+          const cellKey = `${row.number}:${col}`;
+          if (merge.endColumn > merge.startColumn) nextMergedCols.add(cellKey);
+          if (cellKey !== anchorKey) nextCovered.add(cellKey);
+        }
+      }
+    }
+    return { covered: nextCovered, anchors: nextAnchors, mergedColumns: nextMergedCols };
+  }, [merges, sheet.rows, visibleRows]);
+
+  // 用户要求合并单元格与稳定首列：按原文件列宽固定网格，合并标题不参与单列自动撑宽。
+  const colWidths = useMemo(() => {
+    return Array.from({ length: sheet.columnCount }, (_, colIdx) => {
+      const declared = sheet.columnWidths?.[colIdx];
+      if (layout === "original" && typeof declared === "number" && Number.isFinite(declared) && declared >= 24) {
+        return Math.min(480, Math.max(48, Math.round(declared)));
+      }
+      let maxChars = 4;
+      for (const row of visibleRows.slice(0, 60)) {
+        if (mergedColumns.has(`${row.number}:${colIdx}`)) continue;
+        const len = (row.cells[colIdx] ?? "").length;
+        if (len > maxChars) maxChars = len;
+      }
+      const upper = layout === "compact" ? 280 : 480;
+      return Math.min(upper, Math.max(48, maxChars * 9 + 20));
+    });
+  }, [layout, mergedColumns, sheet.columnCount, sheet.columnWidths, visibleRows]);
+
+  if (sheet.rows.length === 0 || sheet.columnCount === 0) {
+    return (
+      <StateStage className="px-4">
+        <StateBlock kind="empty" title="此工作表为空" />
+      </StateStage>
+    );
+  }
+
+  const gridStyle: CSSProperties = {
+    ["--sheet-row-number-digits" as string]: String(rowNumberDigits),
+  };
+
+  return (
+    <div
+      role="region"
+      tabIndex={0}
+      aria-label={`${sheet.name} 表格内容，可横向滚动`}
+      style={gridStyle}
+      className="min-h-0 flex-1 overflow-auto overscroll-contain"
+    >
+      <table
+        style={{ tableLayout: layout === "original" ? "fixed" : "auto" }}
+        className="border-collapse text-left font-mono text-[length:var(--control-font-size-sm,12px)] text-fg"
+      >
+        <colgroup>
+          <col style={{ width: "calc(var(--sheet-row-number-digits, 2) * 1ch + 20px)" }} />
+          {colWidths.map((w, idx) => (
+            <col key={idx} style={{ width: `${w}px` }} />
+          ))}
+        </colgroup>
+        <thead className="sticky top-0 z-10 bg-side">
+          <tr className="border-b border-line">
+            <th scope="col" className="border-r border-line px-2 py-1.5 text-center font-medium text-muted select-none">
+              #
+            </th>
+            {Array.from({ length: sheet.columnCount }, (_, colIdx) => (
+              <th key={colIdx} scope="col" className="border-r border-line px-2 py-1.5 font-semibold text-fg-secondary last:border-r-0">
+                {spreadsheetColumnLabel(colIdx)}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {visibleRows.map(row => (
+            <tr key={row.number} className="border-b border-line/70 hover:bg-hover/50">
+              <th scope="row" className="border-r border-line bg-side/60 px-2 py-1 text-right font-normal text-muted tabular-nums select-none">
+                {row.number}
+              </th>
+              {Array.from({ length: sheet.columnCount }, (_, colIdx) => {
+                const cellKey = `${row.number}:${colIdx}`;
+                if (covered.has(cellKey)) return null;
+                const merge = anchors.get(cellKey);
+                const text = merge ? merge.text : (row.cells[colIdx] ?? "");
+                const styleId = merge ? merge.styleId : row.styleIds?.[colIdx];
+                return (
+                  <td
+                    key={colIdx}
+                    rowSpan={merge?.rows}
+                    colSpan={merge?.cols}
+                    data-row={row.number}
+                    data-column={spreadsheetColumnLabel(colIdx)}
+                    style={resolveSafeCellStyle(styleId !== undefined ? styles[styleId] : undefined, wrap)}
+                    className={cn("border-r border-line/60 px-2 py-1 align-top last:border-r-0", layout === "compact" ? "max-w-[280px]" : "max-w-[480px]")}
+                  >
+                    {text}
+                  </td>
+                );
+              })}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+export function SpreadsheetPreviewer({ fileData, wrapLines = false, layout = "compact", onRequestFormat }: SpreadsheetPreviewerProps) {
+  const spreadsheet = fileData.spreadsheet;
+  const sheets = spreadsheet?.sheets ?? [];
+  const [activeSheetIdx, setActiveSheetIdx] = useState(() => spreadsheet?.activeSheetIndex ?? 0);
+  // 按工作表索引分别记住当前页码，切回原工作表时保留原页码
+  const [pageBySheet, setPageBySheet] = useState<Readonly<Record<number, number>>>({});
+
+  useEffect(() => {
+    setActiveSheetIdx(prev => Math.max(0, Math.min(Math.max(0, sheets.length - 1), spreadsheet?.activeSheetIndex ?? prev)));
+  }, [sheets.length, spreadsheet?.activeSheetIndex]);
+
+  if (sheets.length === 0) {
+    return (
+      <StateStage className="px-4">
+        <StateBlock kind="empty" title="此文件没有可读取的工作表" />
+      </StateStage>
+    );
+  }
+
+  const safeSheetIdx = Math.min(activeSheetIdx, sheets.length - 1);
+  const currentSheet = sheets[safeSheetIdx] as ReaderSpreadsheetSheet;
+  const pageCount = Math.max(1, Math.ceil(currentSheet.rows.length / SHEET_PAGE_SIZE));
+  const safePage = Math.max(0, Math.min(pageCount - 1, pageBySheet[safeSheetIdx] ?? 0));
+  const setCurrentSheetPage = (updater: (prev: number) => number) => {
+    setPageBySheet(prev => {
+      const curr = prev[safeSheetIdx] ?? 0;
+      const next = Math.max(0, Math.min(pageCount - 1, updater(curr)));
+      return { ...prev, [safeSheetIdx]: next };
+    });
+  };
+  const rangeStart = currentSheet.rows.length === 0 ? 0 : safePage * SHEET_PAGE_SIZE + 1;
+  const rangeEnd = Math.min(currentSheet.rows.length, (safePage + 1) * SHEET_PAGE_SIZE);
+
+  return (
+    <div
+      className="flex min-h-0 flex-1 flex-col"
+      data-reader-preview="spreadsheet"
+      data-layout={layout}
+      data-wrap={wrapLines ? "true" : "false"}
+      data-quote-sheet-name={currentSheet.name}
+    >
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-side/60 px-3 py-1.5">
+        <div role="tablist" aria-label="工作表切换" className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+          {sheets.map((sheet, idx) => {
+            const active = idx === safeSheetIdx;
+            return (
+              <button
+                key={`${sheet.name}-${idx}`}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => {
+                  setActiveSheetIdx(idx);
+                  const savedPage = pageBySheet[idx] ?? 0;
+                  onRequestFormat?.({ sheet: idx, page: savedPage });
+                }}
+                className={cn(
+                  "elves-focus-ring shrink-0 rounded-[6px] border px-2 py-1 text-[length:var(--control-font-size-sm,12px)] leading-none cursor-pointer transition-colors duration-150",
+                  active ? "border-accent-solid bg-bg font-semibold text-fg" : "border-transparent bg-transparent text-muted hover:bg-hover hover:text-fg",
+                )}
+              >
+                {sheet.name || `工作表 ${idx + 1}`}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* 用户要求行数与文件大小同一行；文档的小表不再另占一行，长表翻页控件仍可用。 */}
+        <div className="flex shrink-0 items-center gap-1.5 text-[length:var(--menu-description-font-size,11px)] text-muted tabular-nums">
+          <span>
+            {rangeStart}–{rangeEnd} / {currentSheet.rows.length} 行 · {currentSheet.columnCount} 列
+            {typeof fileData.size === "number" ? ` · ${formatByteSize(fileData.size)}` : ""}
+          </span>
+          {currentSheet.truncated ? (
+            <Badge variant="warning" size="sm">
+              限额内
+            </Badge>
+          ) : null}
+          {pageCount > 1 ? (
+            <>
+              <Button
+                variant="secondary"
+                size="sm"
+                compact
+                disabled={safePage <= 0}
+                onClick={() => setCurrentSheetPage(p => p - 1)}
+                className="h-6 min-h-6 min-w-0 px-2"
+              >
+                上一页
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                compact
+                disabled={safePage + 1 >= pageCount}
+                onClick={() => setCurrentSheetPage(p => p + 1)}
+                className="h-6 min-h-6 min-w-0 px-2"
+              >
+                下一页
+              </Button>
+            </>
+          ) : null}
+          {(spreadsheet?.tableTextAvailable || fileData.tableTextAvailable) && onRequestFormat ? (
+            <Button variant="secondary" size="sm" compact onClick={() => onRequestFormat({ representation: "text" })} className="h-6 min-h-6 min-w-0 px-2">
+              按文本查看
+            </Button>
+          ) : null}
+        </div>
+      </div>
+
+      <SpreadsheetGrid sheet={currentSheet} page={safePage} wrap={wrapLines} layout={layout} />
+    </div>
+  );
+}
+
+/* ---------- 3. 压缩包树预览（ZIP / TAR） ---------- */
+
+function ArchiveTreeBranch({
+  nodes,
+  depth,
+  collapsed,
+  onToggle,
+}: {
+  nodes: ReadonlyArray<ArchiveTreeNode>;
+  depth: number;
+  collapsed: ReadonlySet<string>;
+  onToggle: (dirPath: string) => void;
+}) {
+  return (
+    <>
+      {nodes.map(node => {
+        const isCollapsed = collapsed.has(node.path);
+        const padLeft = 12 + depth * 16;
+        if (node.isDirectory) {
+          return (
+            <div key={node.path}>
+              <button
+                type="button"
+                aria-expanded={!isCollapsed}
+                onClick={() => onToggle(node.path)}
+                style={{ paddingLeft: `${padLeft}px` }}
+                className="elves-focus-ring flex h-8 w-full items-center justify-between gap-2 border-0 bg-transparent pr-3 text-left text-[length:var(--control-font-size-md,13px)] text-fg cursor-pointer hover:bg-hover"
+              >
+                <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                  <Icon name={isCollapsed ? "chevronRight" : "chevronDown"} size={14} className="text-muted" />
+                  <FileIcon folder expanded={!isCollapsed} />
+                  <span className="truncate font-medium">{node.name}</span>
+                </span>
+                <span className="shrink-0 font-mono text-[length:var(--menu-description-font-size,11px)] text-muted tabular-nums">
+                  {formatByteSize(node.size)}
+                </span>
+              </button>
+              {!isCollapsed && node.children.length > 0 ? (
+                <ArchiveTreeBranch nodes={node.children} depth={depth + 1} collapsed={collapsed} onToggle={onToggle} />
+              ) : null}
+            </div>
+          );
+        }
+        return (
+          <div
+            key={node.path}
+            style={{ paddingLeft: `${padLeft + 18}px` }}
+            className="flex h-8 items-center justify-between gap-2 pr-3 text-[length:var(--control-font-size-md,13px)] text-fg hover:bg-hover/60"
+          >
+            <span className="flex min-w-0 flex-1 items-center gap-1.5">
+              <FileIcon path={node.path} size={14} />
+              <span className="truncate" title={node.path}>
+                {node.name}
+              </span>
+            </span>
+            <span className="flex shrink-0 items-center gap-2 font-mono text-[length:var(--menu-description-font-size,11px)] text-muted tabular-nums">
+              <span>{formatByteSize(node.size)}</span>
+              {typeof node.compressedSize === "number" ? (
+                <Badge variant="neutral" size="sm">
+                  {formatCompressionRatio(node.size, node.compressedSize)}
+                </Badge>
+              ) : null}
+            </span>
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
+export interface ArchiveTreePreviewerProps {
+  readonly fileData: ReaderFileContent;
+  readonly onRequestFormat?: (request: ReaderFileFormatRequest) => void;
+}
+
+export function ArchiveTreePreviewer({ fileData, onRequestFormat }: ArchiveTreePreviewerProps) {
+  const archive = fileData.archive;
+  const [collapsedDirs, setCollapsedDirs] = useState<ReadonlySet<string>>(() => new Set());
+  const tree = useMemo(() => buildArchiveTree(archive?.items ?? []), [archive?.items]);
+
+  const toggleDir = (dirPath: string) => {
+    setCollapsedDirs(prev => {
+      const next = new Set(prev);
+      if (next.has(dirPath)) next.delete(dirPath);
+      else next.add(dirPath);
+      return next;
+    });
+  };
+
+  if (!archive || archive.count === 0) {
+    return (
+      <StateStage className="px-4">
+        <StateBlock kind="empty" title="空压缩包" description="该归档文件中不包含任何条目。" />
+      </StateStage>
+    );
+  }
+
+  const totalUncompressed = archive.totalUncompressedBytes ?? archive.items.reduce((sum, item) => sum + (item.directory ? 0 : item.size), 0);
+  const hasCompressed = typeof archive.totalCompressedBytes === "number" || archive.items.some(item => typeof item.compressedSize === "number");
+  const totalCompressed =
+    archive.totalCompressedBytes ?? (hasCompressed ? archive.items.reduce((sum, item) => sum + (item.compressedSize ?? 0), 0) : undefined);
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col" data-reader-preview="archive">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-side/60 px-3 py-1.5 text-[length:var(--control-font-size-sm,12px)] text-fg-secondary">
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge variant="neutral" size="sm">
+            {(archive.format || "归档").toUpperCase()}
+          </Badge>
+          <span className="tabular-nums">共 {archive.count} 项</span>
+          <span className="text-muted tabular-nums">原体积 {formatByteSize(totalUncompressed)}</span>
+          {typeof totalCompressed === "number" ? (
+            <span className="text-muted tabular-nums">
+              压缩后 {formatByteSize(totalCompressed)} ({formatCompressionRatio(totalUncompressed, totalCompressed)})
+            </span>
+          ) : null}
+        </div>
+
+        {typeof archive.pages === "number" && archive.pages > 1 && onRequestFormat ? (
+          <div className="flex items-center gap-1">
+            <Button
+              variant="secondary"
+              size="sm"
+              compact
+              disabled={(archive.page ?? 0) <= 0}
+              onClick={() => onRequestFormat({ page: Math.max(0, (archive.page ?? 0) - 1) })}
+              className="h-6 min-h-6 min-w-0 px-2"
+            >
+              上一页
+            </Button>
+            <span className="font-mono text-[length:var(--menu-description-font-size,11px)] tabular-nums">
+              {(archive.page ?? 0) + 1} / {archive.pages}
+            </span>
+            <Button
+              variant="secondary"
+              size="sm"
+              compact
+              disabled={(archive.page ?? 0) + 1 >= archive.pages}
+              onClick={() => onRequestFormat({ page: (archive.page ?? 0) + 1 })}
+              className="h-6 min-h-6 min-w-0 px-2"
+            >
+              下一页
+            </Button>
+          </div>
+        ) : null}
+      </div>
+
+      <div role="tree" aria-label="压缩包目录树" className="min-h-0 flex-1 overflow-y-auto overscroll-contain py-1.5">
+        <ArchiveTreeBranch nodes={tree} depth={0} collapsed={collapsedDirs} onToggle={toggleDir} />
+      </div>
+    </div>
+  );
+}

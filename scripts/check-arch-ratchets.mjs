@@ -25,6 +25,7 @@ import {
 import { DUPLICATION_SCOPES, runDuplicationCheck } from "./arch-ratchets-r23.mjs";
 import { TOP10_INLINE_MOCK_MODULES, measureFrontendTestInlineMocks } from "./arch-ratchets-r30.mjs";
 import { runDuplicateLockCheck } from "./arch-ratchets-r32.mjs";
+import { collectTsFunctionsGte300 } from "./arch-ratchets-ts-fn.mjs";
 
 export {
   collectDirectInternalKeyAccess,
@@ -815,8 +816,10 @@ export function resolveBiomeBinary(repoRoot, options = {}) {
   const candidateRoots = [resolve(repoRoot), resolve(import.meta.dirname, "..")];
   if (relPkg) {
     for (const rootDir of candidateRoots) {
-      const candidate = join(rootDir, "apps/elves-management/node_modules", relPkg);
-      if (existsSync(candidate)) return candidate;
+      for (const relBase of ["node_modules", "apps/elves-management/node_modules"]) {
+        const candidate = join(rootDir, relBase, relPkg);
+        if (existsSync(candidate)) return candidate;
+      }
     }
   }
   return null;
@@ -846,15 +849,19 @@ export function runFrontendFormatCheck(repoRoot, options = {}) {
       unformattedFiles: [],
     };
   }
-  const res = spawnHiddenSync(
-    biomeBin,
-    ["ci", "--colors=off", "--reporter=json", "--max-diagnostics=none", "--no-errors-on-unmatched", "assets/harness", "scripts"],
-    {
-      cwd: repoRoot,
-      encoding: "utf8",
-      maxBuffer: 16 * 1024 * 1024,
-    },
-  );
+  const formatTargets = ["assets/harness", "scripts", "packages", "apps/elves-workspace/src"].filter(rel => existsSync(join(repoRoot, rel)));
+  if (formatTargets.length === 0) {
+    return {
+      ok: false,
+      toolError: "未找到任何前端格式化检查目标目录（assets/harness / scripts / packages / apps/elves-workspace/src）",
+      unformattedFiles: [],
+    };
+  }
+  const res = spawnHiddenSync(biomeBin, ["ci", "--colors=off", "--reporter=json", "--max-diagnostics=none", "--no-errors-on-unmatched", ...formatTargets], {
+    cwd: repoRoot,
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
   if (res.error) {
     return {
       ok: false,
@@ -1988,6 +1995,8 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
   const duplicateLock = options.collectDuplicateLock === true ? runDuplicateLockCheck(root, options) : null;
   // ARCH-R30：前端测试内联模拟数（TypeScript AST 扫描 scripts/*.test.mjs 与 scripts/harness-ui-state/*.mjs）。
   const frontendTestInlineMocks = options.collectInlineMocks === false ? null : measureFrontendTestInlineMocks(root, options);
+  // 前端 TS/TSX 生产函数长度统计（≥300 行函数数）。
+  const tsFunctionsGte300 = collectTsFunctionsGte300(root, options);
 
   // Rust 生产代码指标
   const rustFiles = collectRustProductionFiles(root);
@@ -2059,9 +2068,9 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
     }
   }
 
-  // 9) export let（assets/harness/**/*.js，排除 vendor/ 与构建产物 management/，与 harness-resources.mjs 一致）
+  // 9) export let（assets/harness/**/*.js，排除 vendor/ 与构建产物 management/、app/，与 harness-resources.mjs 一致）
   const harnessDir = join(root, "assets/harness");
-  const isHarnessSourceRel = rel => !rel.startsWith("assets/harness/management/");
+  const isHarnessSourceRel = rel => !rel.startsWith("assets/harness/management/") && !rel.startsWith("assets/harness/app/");
   const frontendJsFiles = walkFiles(harnessDir, p => {
     if (!p.endsWith(".js")) return false;
     const rel = normalizeRelPath(relative(root, p));
@@ -2132,6 +2141,7 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
       count: functionsGte300.length,
       functions: functionsGte300,
     },
+    tsFunctionsGte300,
     directInternalKeyAccess: {
       count: directInternalKeyHits.length,
       byKind: directInternalKeyByKind,
@@ -2216,7 +2226,7 @@ export function evaluateArchRatchets(metrics, baselineDoc, { quick = false } = {
     // 快检只把四项存量规模改为观察值。资源丢失或标记解析失败仍须拦截。
     if (
       quick &&
-      ["rustFunctionsGte300", "frontendExportLet", "cssImportant", "modulepreload"].includes(id) &&
+      ["rustFunctionsGte300", "tsFunctionsGte300", "frontendExportLet", "cssImportant", "modulepreload"].includes(id) &&
       !(id === "modulepreload" && metrics.modulepreload.error)
     ) {
       observations.push({ id, label, current: currentDisplay, baseline: baselineDisplay, exceeds: !ok });
@@ -2284,7 +2294,7 @@ export function evaluateArchRatchets(metrics, baselineDoc, { quick = false } = {
     const conclusion = !ok ? "违规（出现未格式化回归或工具失败）" : currentFiles.length === 0 ? "通过" : "通过（未超基线；目标 0）";
     pushItem(
       "frontendFormat",
-      "biome ci assets/harness scripts",
+      "biome ci assets/harness scripts packages apps/elves-workspace/src",
       fm.toolError ? "执行异常" : `${currentFiles.length} 个未格式化文件`,
       `≤ ${bm.maxUnformattedFiles} 个（目标 0）`,
       ok,
@@ -2329,6 +2339,27 @@ export function evaluateArchRatchets(metrics, baselineDoc, { quick = false } = {
       `≤ ${bm.maxCount}`,
       ok,
       ok ? "通过" : "违规（≥300 行生产函数数量上升）",
+      details,
+    );
+  }
+
+  // 3b) ≥300 行 TS/TSX 生产函数
+  if (b.tsFunctionsGte300) {
+    const bm = b.tsFunctionsGte300;
+    const cur = metrics.tsFunctionsGte300 || { count: 0, functions: [], toolError: "未采集 tsFunctionsGte300" };
+    const ok = !cur.toolError && cur.count <= bm.maxCount;
+    const details = [];
+    if (cur.toolError) details.push(cur.toolError);
+    if (cur.count > bm.maxCount) {
+      details.push(`数量超基线：${cur.count} > ${bm.maxCount}`);
+    }
+    pushItem(
+      "tsFunctionsGte300",
+      "≥300 行 TS/TSX 生产函数",
+      cur.toolError ? "执行异常" : `${cur.count}`,
+      `≤ ${bm.maxCount}`,
+      ok,
+      ok ? "通过" : "违规（≥300 行 TS/TSX 生产函数数量上升）",
       details,
     );
   }
@@ -2688,6 +2719,17 @@ export function buildTightenedBaseline(metrics, baselineDoc, meta = {}) {
   // 3) ≥300 行生产函数
   if (metrics.rustFunctionsGte300.count < prev.rustFunctionsGte300.maxCount) {
     nextMetrics.rustFunctionsGte300.maxCount = metrics.rustFunctionsGte300.count;
+    changed = true;
+  }
+
+  // 3b) ≥300 行 TS/TSX 生产函数
+  if (
+    prev.tsFunctionsGte300 &&
+    metrics.tsFunctionsGte300 &&
+    !metrics.tsFunctionsGte300.toolError &&
+    metrics.tsFunctionsGte300.count < prev.tsFunctionsGte300.maxCount
+  ) {
+    nextMetrics.tsFunctionsGte300.maxCount = metrics.tsFunctionsGte300.count;
     changed = true;
   }
 
