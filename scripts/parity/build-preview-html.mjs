@@ -12,6 +12,10 @@ import path from "node:path";
 const REPO_ROOT = path.resolve(import.meta.dirname, "..", "..");
 const PARITY_ROOT = path.join(REPO_ROOT, "temp", "parity");
 const OUTPUT_HTML = path.join(REPO_ROOT, "temp", "parity-compare-preview.html");
+// 用户要求（2026-12-16）：对比稿中去除「远程会话页（remote-access）」与「代理管理器（proxy-manager）」，两者视为默认通过，不计入对比列表与统计。
+const DEFAULT_PASSED_EXCLUDED_DOMAINS = new Set(["remote-access", "proxy-manager"]);
+// 用户要求（2026-12-16）：在「总场景对」右侧展示像素差异严格大于 3% 的场景数量。
+const DIFF_RATIO_OVER_3PCT_THRESHOLD = 0.03;
 
 function escapeHtml(value) {
   return String(value ?? "")
@@ -32,10 +36,12 @@ export function buildParityPreviewHtml({ parityRoot = PARITY_ROOT, outputPath = 
   if (existsSync(parityRoot)) {
     for (const entry of readdirSync(parityRoot, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
       if (!entry.isDirectory()) continue;
+      if (DEFAULT_PASSED_EXCLUDED_DOMAINS.has(entry.name)) continue;
       const reportPath = path.join(parityRoot, entry.name, "report.json");
       if (!existsSync(reportPath)) continue;
       try {
         const parsed = JSON.parse(readFileSync(reportPath, "utf8"));
+        if (DEFAULT_PASSED_EXCLUDED_DOMAINS.has(parsed?.domain)) continue;
         reports.push(parsed);
       } catch {
         /* 跳过未完成的报告 */
@@ -44,6 +50,7 @@ export function buildParityPreviewHtml({ parityRoot = PARITY_ROOT, outputPath = 
   }
 
   let totalCases = 0;
+  let over3PctCount = 0;
   let identicalCount = 0;
   let highlightCount = 0;
   let minorPendingCount = 0;
@@ -52,30 +59,35 @@ export function buildParityPreviewHtml({ parityRoot = PARITY_ROOT, outputPath = 
   const domainSummaries = reports.map(rep => {
     const cases = Array.isArray(rep.cases) ? rep.cases : [];
     totalCases += cases.length;
+    let over3Pct = 0;
     let identical = 0;
     let highlight = 0;
     let minor = 0;
     let defect = 0;
     for (const item of cases) {
+      if (Number(item.diffRatio) > DIFF_RATIO_OVER_3PCT_THRESHOLD) over3Pct++;
       const v = item.verdict;
       if (v === "identical") identical++;
       else if (v === "highlight-consistent" || v === "equivalent") highlight++;
       else if (v === "minor-pending-user-confirm") minor++;
       else defect++;
     }
+    over3PctCount += over3Pct;
     identicalCount += identical;
     highlightCount += highlight;
     minorPendingCount += minor;
     defectCount += defect;
-    return { domain: rep.domain, total: cases.length, identical, highlight, minor, defect, cases };
+    return { domain: rep.domain, total: cases.length, over3Pct, identical, highlight, minor, defect, cases };
   });
 
   const payloadJson = JSON.stringify(
     {
       generatedAt: new Date().toISOString(),
+      excludedDefaultPassDomains: [...DEFAULT_PASSED_EXCLUDED_DOMAINS],
       totals: {
         domains: domainSummaries.length,
         totalCases,
+        over3PctCount,
         identicalCount,
         highlightCount,
         minorPendingCount,
@@ -84,6 +96,7 @@ export function buildParityPreviewHtml({ parityRoot = PARITY_ROOT, outputPath = 
       domains: domainSummaries.map(d => ({
         domain: d.domain,
         total: d.total,
+        over3Pct: d.over3Pct,
         identical: d.identical,
         highlight: d.highlight,
         minor: d.minor,
@@ -179,7 +192,7 @@ export function buildParityPreviewHtml({ parityRoot = PARITY_ROOT, outputPath = 
       </select>
       <select id="viewportFilter">
         <option value="all">全部视口</option>
-        <option value="pc">桌面端 (1366×768)</option>
+        <option value="pc" selected>桌面端 (1366×768)</option>
         <option value="mobile">手机端 (390×844)</option>
       </select>
       <select id="themeFilter" aria-label="按主题筛选">
@@ -233,6 +246,7 @@ export function buildParityPreviewHtml({ parityRoot = PARITY_ROOT, outputPath = 
     statsEl.innerHTML = [
       '<span class="pill">域数：' + t.domains + '</span>',
       '<span class="pill">总场景对：' + t.totalCases + '</span>',
+      '<span class="pill ' + (t.over3PctCount > 0 ? 'err' : 'ok') + '">差异 &gt; 3%：' + t.over3PctCount + '</span>',
       '<span class="pill ok">0 像素一致：' + t.identicalCount + '</span>',
       '<span class="pill ok">高亮/等价一致：' + t.highlightCount + '</span>',
       '<span class="pill warn">轻微差异待确认：' + t.minorPendingCount + '</span>',
@@ -292,6 +306,11 @@ export function buildParityPreviewHtml({ parityRoot = PARITY_ROOT, outputPath = 
       opt.value = th;
       opt.textContent = (THEME_LABELS[th] || th) + " (" + themeCounts.get(th) + ")";
       themeFilter.appendChild(opt);
+    }
+    // 用户要求（2026-12-16）：对比稿默认显示黑色主题（dark）PC 端窗口（pc）；如数据中存在对应选项则初始化默认选中。
+    viewportFilter.value = "pc";
+    if (themeCounts.has("dark")) {
+      themeFilter.value = "dark";
     }
 
     function verdictBadge(v) {
@@ -456,7 +475,17 @@ export function buildParityPreviewHtml({ parityRoot = PARITY_ROOT, outputPath = 
 </html>
 `;
   writeFileSync(outputPath, html, "utf8");
-  return { outputPath, domains: domainSummaries.length, totalCases, identicalCount, highlightCount, minorPendingCount, defectCount };
+  return {
+    outputPath,
+    domains: domainSummaries.length,
+    excludedDefaultPassDomains: [...DEFAULT_PASSED_EXCLUDED_DOMAINS],
+    totalCases,
+    over3PctCount,
+    identicalCount,
+    highlightCount,
+    minorPendingCount,
+    defectCount,
+  };
 }
 
 if (import.meta.url === `file:///${process.argv[1]?.replaceAll("\\", "/")}` || process.argv[1]?.endsWith("build-preview-html.mjs")) {
