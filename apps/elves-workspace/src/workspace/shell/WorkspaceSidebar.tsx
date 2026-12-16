@@ -6,6 +6,8 @@ import {
   type ContextMenuPoint,
   Icon,
   MENU_EXIT_DURATION_MS,
+  MOTION_ENTER_FALLBACK_MS,
+  MOTION_EXIT_FALLBACK_MS,
   PRODUCT_LOGO_SRC,
   PopoverMenu,
   type PopoverMenuItem,
@@ -16,6 +18,7 @@ import {
   Tooltip,
   cn,
   copyText,
+  pulseEnteringAttribute,
 } from "@elves/ui";
 import {
   type KeyboardEvent as ReactKeyboardEvent,
@@ -24,10 +27,12 @@ import {
   type RefObject,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
+import { prefersReducedMotion, waitForMotionEnd } from "../../../../../packages/elves-ui/src/lib/motion";
 import { DEFAULT_LEFT_PANEL_WIDTH_PX, type PanelPushController, type PanelSideSnapshot } from "../../engines/panel/index";
 import { type FlattenedSidebarProjectRow, type FlattenedSidebarThreadRow, VirtualizedSidebarList } from "../../engines/virtual/index";
 import type { WorkspaceInstanceSummary } from "../../stores/sessionStore";
@@ -718,6 +723,35 @@ function SidebarToolbar({
 }: SidebarToolbarProps) {
   const viewSwitchLabel = viewMode === "projects" ? "切换到最近会话" : "切换到项目视图";
 
+  // 用户要求（2026-12-09 / DESIGN.md 99.4）：搜索框与“新建会话”按钮在同一 36px 槽位原地互斥，开合时交叉过渡并保持恒高、不引发下方列表跳动。
+  // 对齐 6072e9be6 features/shell.js:566-632：展开时搜索框 220ms 微缩放淡入（sidebar-search-in）；收起时搜索框 165ms 淡出（sidebar-search-out，
+  // 期间保持挂载并 inert），“新建会话”同时 220ms 淡入（sidebar-new-chat-in）。时长曲线由 motion-shell.css 引用 --motion-* 变量；
+  // 首次挂载（含带关键词恢复的已展开状态）与 prefers-reduced-motion: reduce 下不播过渡、直接切换。
+  const [searchSwap, setSearchSwap] = useState<{ readonly prevOpen: boolean; readonly closing: boolean }>({ prevOpen: searchOpen, closing: false });
+  if (searchSwap.prevOpen !== searchOpen) {
+    setSearchSwap({ prevOpen: searchOpen, closing: !searchOpen && !prefersReducedMotion() });
+  }
+  const searchClosing = searchSwap.closing;
+  const newSessionRef = useRef<HTMLButtonElement | null>(null);
+  const searchSwapMountedRef = useRef(false);
+  useLayoutEffect(() => {
+    if (!searchSwapMountedRef.current) {
+      searchSwapMountedRef.current = true;
+      return;
+    }
+    pulseEnteringAttribute(searchOpen ? searchControlRef.current : newSessionRef.current, MOTION_ENTER_FALLBACK_MS);
+  }, [searchOpen, searchControlRef]);
+  useEffect(() => {
+    if (!searchClosing) return undefined;
+    const handle = waitForMotionEnd(searchControlRef.current, {
+      type: "animation",
+      name: "sidebar-search-out",
+      fallbackMs: MOTION_EXIT_FALLBACK_MS,
+      onFinish: () => setSearchSwap(prev => (prev.closing ? { prevOpen: prev.prevOpen, closing: false } : prev)),
+    });
+    return () => handle.cancel();
+  }, [searchClosing, searchControlRef]);
+
   return (
     /* 对齐旧基线 layout.css:173-195 与 shell.js:159-160：顶栏无多余底部边框线，右侧仅保留实例筛选/视图切换/搜索 3 个图标按钮。 */
     <div className="flex shrink-0 flex-col gap-1.5 px-2.5 pt-2 pb-1" data-slot="sidebar-header-block">
@@ -800,13 +834,15 @@ function SidebarToolbar({
         </div>
       </div>
 
-      {/* sidebar-action：36px 恒高新建会话 / 搜索框原地互斥，杜绝切换跳动 */}
-      <div className="sidebar-action flex h-9 min-h-[36px] min-w-0 items-center" data-slot="sidebar-action">
-        {searchOpen ? (
+      {/* sidebar-action：36px 恒高新建会话 / 搜索框原地互斥，杜绝切换跳动；两者叠放同一网格单元，收起期间交叉过渡（6072e9be6 layout.css:190-192） */}
+      <div className="sidebar-action grid h-9 min-h-[36px] min-w-0 grid-cols-1 items-center [&>*]:col-start-1 [&>*]:row-start-1" data-slot="sidebar-action">
+        {searchOpen || searchClosing ? (
           <div
             ref={searchControlRef}
             data-sidebar-search-control="true"
-            className="w-full min-w-0 transition-[opacity,transform] duration-[var(--motion-enter,220ms)] ease-[var(--motion-ease-enter,cubic-bezier(0.22,1,0.36,1))]"
+            data-closing={!searchOpen ? "true" : undefined}
+            inert={!searchOpen}
+            className="w-full min-w-0"
           >
             <SearchInput
               ref={searchInputRef}
@@ -835,8 +871,10 @@ function SidebarToolbar({
               }}
             />
           </div>
-        ) : (
+        ) : null}
+        {!searchOpen ? (
           <Button
+            ref={newSessionRef}
             variant="ghost"
             size="sm"
             compact
@@ -848,7 +886,7 @@ function SidebarToolbar({
           >
             新建会话
           </Button>
-        )}
+        ) : null}
       </div>
     </div>
   );
@@ -1020,12 +1058,13 @@ export function WorkspaceSidebar({
   );
   const leftFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const leftCommitRafRef = useRef<number | null>(null);
+  const leftCommitRaf2Ref = useRef<number | null>(null);
   const leftActiveTokenRef = useRef<number | null>(null);
   const prevSidebarVisibleRef = useRef<boolean>(sidebarVisible);
   const prevLeftPushControllerRef = useRef<PanelPushController | undefined>(activeLeftPushController);
 
-  // T-09：接入共享 panelPushController 时启用 twoPhase: true 双阶段推栏与下一帧 commitTransitionFrame，同步超时兜底安全释放
-  useEffect(() => {
+  // T-09 + 2026-12-16 动效对齐：useLayoutEffect 同步落位准备态 + 双 rAF 提交目标过渡，避免收起首帧瞬隐跳变
+  useLayoutEffect(() => {
     const controllerSwitched = prevLeftPushControllerRef.current !== activeLeftPushController;
     prevLeftPushControllerRef.current = activeLeftPushController;
     if (!activeLeftPushController) {
@@ -1036,6 +1075,10 @@ export function WorkspaceSidebar({
     if (leftCommitRafRef.current !== null && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(leftCommitRafRef.current);
       leftCommitRafRef.current = null;
+    }
+    if (leftCommitRaf2Ref.current !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(leftCommitRaf2Ref.current);
+      leftCommitRaf2Ref.current = null;
     }
     if (leftFallbackTimerRef.current !== null) {
       clearTimeout(leftFallbackTimerRef.current);
@@ -1053,29 +1096,49 @@ export function WorkspaceSidebar({
     setLeftPanelSnapshot(snap);
 
     const boundToken = snap.anchorToken;
-    if (snap.isPreparing && typeof requestAnimationFrame === "function") {
-      leftCommitRafRef.current = requestAnimationFrame(() => {
-        leftCommitRafRef.current = null;
-        setLeftPanelSnapshot(activeLeftPushController.commitTransitionFrame("left", boundToken));
-      });
-    } else if (snap.isPreparing) {
-      setLeftPanelSnapshot(activeLeftPushController.commitTransitionFrame("left", boundToken));
-    }
-
-    if (snap.isTransitioning && snap.fallbackMs > 0) {
+    const scheduleLeftFallback = (fallbackMs: number) => {
+      if (fallbackMs <= 0) return;
       leftFallbackTimerRef.current = setTimeout(() => {
         leftFallbackTimerRef.current = null;
         if (leftActiveTokenRef.current === boundToken) {
           leftActiveTokenRef.current = null;
         }
         setLeftPanelSnapshot(activeLeftPushController.completeTransition("left", boundToken));
-      }, snap.fallbackMs);
+      }, fallbackMs);
+    };
+
+    if (snap.isPreparing && typeof requestAnimationFrame === "function") {
+      leftCommitRafRef.current = requestAnimationFrame(() => {
+        leftCommitRafRef.current = null;
+        if (leftActiveTokenRef.current !== boundToken) return;
+        leftCommitRaf2Ref.current = requestAnimationFrame(() => {
+          leftCommitRaf2Ref.current = null;
+          if (leftActiveTokenRef.current !== boundToken) return;
+          const committed = activeLeftPushController.commitTransitionFrame("left", boundToken);
+          setLeftPanelSnapshot(committed);
+          if (committed.isTransitioning) {
+            scheduleLeftFallback(committed.fallbackMs);
+          }
+        });
+      });
+    } else if (snap.isPreparing) {
+      const committed = activeLeftPushController.commitTransitionFrame("left", boundToken);
+      setLeftPanelSnapshot(committed);
+      if (committed.isTransitioning) {
+        scheduleLeftFallback(committed.fallbackMs);
+      }
+    } else if (snap.isTransitioning) {
+      scheduleLeftFallback(snap.fallbackMs);
     }
 
     return () => {
       if (leftCommitRafRef.current !== null && typeof cancelAnimationFrame === "function") {
         cancelAnimationFrame(leftCommitRafRef.current);
         leftCommitRafRef.current = null;
+      }
+      if (leftCommitRaf2Ref.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(leftCommitRaf2Ref.current);
+        leftCommitRaf2Ref.current = null;
       }
       if (leftFallbackTimerRef.current !== null) {
         clearTimeout(leftFallbackTimerRef.current);
@@ -1838,7 +1901,7 @@ export function WorkspaceSidebar({
   );
 
   const isLeftPushManaged = Boolean(activeLeftPushController && leftPanelSnapshot);
-  const isLeftPushVisible = !isLeftPushManaged || sidebarVisible || leftPanelSnapshot?.isTransitioning === true;
+  const isLeftPushVisible = !isLeftPushManaged || sidebarVisible || leftPanelSnapshot?.open === true || leftPanelSnapshot?.isTransitioning === true;
   const leftLockedInnerWidth = leftPanelSnapshot?.lockedInnerWidthPx ?? sidebarWidthPx;
   const projectsSectionCollapsed = collapsedSectionSet.has("project:projects");
 

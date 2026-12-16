@@ -1,5 +1,5 @@
-import { Badge, Button, type ContextMenuPoint, Icon, MobileScreen, cn } from "@elves/ui";
-import { type KeyboardEvent, type MouseEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Badge, Button, type ContextMenuPoint, Icon, MobileScreen, cn, pulseEnteringAttribute } from "@elves/ui";
+import { type KeyboardEvent, type MouseEvent, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { DiffSelectionQuotePayload } from "../../engines/diff";
 import type { PanelPushController } from "../../engines/panel";
 import { closeActiveMediaPreviews } from "../media";
@@ -31,6 +31,9 @@ import {
   useReaderStore,
 } from "./readerStore";
 import { type ReaderTabLoaders, useEffectiveMobile, useMobileReaderHistoryBack, useReaderPanelPush, useScopedTabLoader } from "./useReaderHooks";
+
+/** 标签页切换视图淡入的兜底超时（6072e9be6 reader-tabs.js:151：140ms 动画 + 40ms）。 */
+const READER_VIEW_ENTER_FALLBACK_MS = 180;
 
 export interface WorkspaceReaderProps extends ReaderTabLoaders {
   store?: ReaderStoreHook;
@@ -500,19 +503,38 @@ export function WorkspaceReader({
   };
 
   const effectiveMaxWidth = maxAvailableWidth ? Math.max(READER_MIN_WIDTH, Math.floor(maxAvailableWidth)) : Math.max(READER_MAX_WIDTH, sessionWidth);
-  const isDesktopVisible = !effectiveIsMobile && (sessionOpen || panelSnapshot.isTransitioning);
+  // 收起首帧在 useLayoutEffect 写入过渡前 panelSnapshot.open 仍为 true，保持可见避免 1 帧归零跳变
+  const isDesktopVisible = !effectiveIsMobile && (sessionOpen || panelSnapshot.open || panelSnapshot.isTransitioning);
   const lockedInnerWidth = panelSnapshot.lockedInnerWidthPx ?? sessionWidth;
-  // OPT-025 双阶段真宽平滑推栏（T-09）：展开 0 -> sessionWidth，收起 lockedInnerWidth -> 0，内层锁宽禁止折行抖动，零留白跳帧
-  const animatedAsideWidthPx = !isDesktopVisible
-    ? 0
+  // 用户要求（OPT-013 方案 A & 6072e9be6 layout.css:364-383）：桌面右侧阅读面板展开/收起采用纯 GPU 合成层推栏，
+  // 保持面板锁定宽度不变（避免逐帧重排与半宽裁切），以 right center 锚点播放 scale(0.96) translate3d(14px, 0, 0) ↔ scale(1) 与 opacity 0 ↔ 1；
+  // 收起过渡期脱离文档流叠于右缘（absolute inset-y-0 right-0 z-[12]），令左侧主会话一次平滑释放宽度。
+  const isActivelyAnimating = panelSnapshot.isTransitioning && !panelSnapshot.isPreparing;
+  const isClosingOverlay = !sessionOpen && isDesktopVisible;
+  const hiddenTransform = "scale(var(--motion-scale-from, 0.96)) translate3d(var(--motion-shift-panel, 14px), 0, 0)";
+  const shownTransform = "scale(1) translate3d(0, 0, 0)";
+  const readerTransform = !isDesktopVisible
+    ? hiddenTransform
     : panelSnapshot.isPreparing
       ? panelSnapshot.open
-        ? 0
-        : lockedInnerWidth
+        ? hiddenTransform
+        : shownTransform
       : panelSnapshot.open
-        ? sessionWidth
-        : 0;
-  const isActivelyAnimating = panelSnapshot.isTransitioning && !panelSnapshot.isPreparing;
+        ? shownTransform
+        : hiddenTransform;
+  const readerOpacity = !isDesktopVisible ? 0 : panelSnapshot.isPreparing ? (panelSnapshot.open ? 0 : 1) : panelSnapshot.open ? 1 : 0;
+
+  // 用户要求（workspace-tools-and-side-sessions.md 第 35 行）：PC 右侧标签面板附带 140ms 标签页切换淡入（workspace-reader-view-in，样式见 motion-reader.css）。
+  // 仅“同一会话、面板上一帧已展开、从一个已有标签切到另一个标签”时播放；切换会话、首次打开面板、减少动态效果均不播（对齐 6072e9be6 reader-tabs.js:149-151）。
+  const readerStageRef = useRef<HTMLDivElement | null>(null);
+  const previousReaderViewRef = useRef<{ readonly scopeKey: string | null; readonly tabId: string | null; readonly open: boolean } | null>(null);
+  useLayoutEffect(() => {
+    const previous = previousReaderViewRef.current;
+    previousReaderViewRef.current = { scopeKey: activeScopeKey, tabId: activeTabId, open: sessionOpen };
+    if (!previous || previous.scopeKey !== activeScopeKey || !previous.open || !sessionOpen) return;
+    if (!previous.tabId || !activeTabId || previous.tabId === activeTabId) return;
+    pulseEnteringAttribute(readerStageRef.current, READER_VIEW_ENTER_FALLBACK_MS);
+  }, [activeScopeKey, activeTabId, sessionOpen]);
 
   const canMobileRefresh = Boolean(
     activeScopeKey &&
@@ -590,16 +612,19 @@ export function WorkspaceReader({
             }
           }}
           style={{
-            width: `${animatedAsideWidthPx}px`,
-            opacity: panelSnapshot.isPreparing ? (panelSnapshot.open ? 0.01 : 1) : panelSnapshot.styles.opacity,
-            transitionProperty: isActivelyAnimating ? "width, opacity" : "none",
+            width: isDesktopVisible ? `${lockedInnerWidth}px` : "0px",
+            opacity: readerOpacity,
+            transform: isDesktopVisible && panelSnapshot.isTransitioning ? readerTransform : undefined,
+            transformOrigin: "right center",
+            transitionProperty: isActivelyAnimating ? "transform, opacity" : "none",
             transitionDuration: panelSnapshot.styles.transitionDuration,
             transitionTimingFunction: panelSnapshot.styles.transitionTimingFunction,
-            willChange: panelSnapshot.isTransitioning ? "width, opacity" : "auto",
+            willChange: panelSnapshot.isTransitioning ? "transform, opacity" : "auto",
           }}
           className={cn(
-            // 不铺硬编码 bg-bg，保持透明透出自定义背景图；推栏过渡期 overflow-hidden 令外边线随真宽平滑推进
-            "workspace-reader relative flex h-full shrink-0 flex-row border-l border-line bg-transparent text-fg",
+            // 不铺硬编码 bg-bg，保持透明透出自定义背景图；收起过渡期绝对定位于右缘避免挤压主会话
+            "workspace-reader flex h-full shrink-0 flex-row border-l border-line bg-transparent text-fg",
+            isClosingOverlay ? "pointer-events-none absolute inset-y-0 right-0 z-[12] overflow-hidden" : "relative",
             (panelSnapshot.isTransitioning || !isDesktopVisible) && "overflow-hidden",
             !isDesktopVisible && "pointer-events-none border-l-0",
             className,
@@ -642,6 +667,7 @@ export function WorkspaceReader({
                 isDesktopClient={isDesktopClient}
                 isAndroidContainer={isAndroidContainer}
                 toggleDetached={toggleDetached}
+                panelOpen={sessionOpen}
                 onSelectTab={tabId => store.getState().selectTab(tabId, activeScopeKey)}
                 onCloseTab={tabId => store.getState().closeTab(tabId, activeScopeKey)}
                 onCloseOtherTabs={tabId => store.getState().closeOtherTabs(tabId, activeScopeKey)}
@@ -658,7 +684,7 @@ export function WorkspaceReader({
               />
             ) : null}
 
-            <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+            <div ref={readerStageRef} className="workspace-reader-view relative flex min-h-0 flex-1 flex-col overflow-hidden">
               {activeScopeKey && activeTab && activeTab.kind !== "html-preview" && activeTab.kind !== "side" && activeTab.kind !== "subagent" ? (
                 <div className="flex min-h-0 flex-1 flex-col">{renderDispatchedView(activeScopeKey, activeTab, isDesktopVisible && sessionOpen)}</div>
               ) : !activeTab && isDesktopVisible && activeScopeKey ? (

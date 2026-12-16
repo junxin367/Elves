@@ -4,6 +4,9 @@
  * 避免独立代理管理器（apps/elves-management）因导入 @elves/ui/styles/workspace.css 而误扫主工作区全量样式类。
  */
 @import "@elves/ui/styles/workspace.css";
+@import "./motion-reader.css";
+@import "./motion-shell.css";
+@import "./motion-conversation.css";
 @source "..";
 
 /*
@@ -40,6 +43,12 @@
   background: var(--appearance-card-translucent);
 }
 
+/* 对齐 6072e9be6 features.css:2201：存在背景图片时设置子导航选中项改用文字色 8% 半透明底，透出底图，
+   不沿用以不透明 --side 混色得到的 --appearance-nav-selection（否则选中块呈灰白实色、与底图色调脱节）。 */
+:root[data-has-background="true"] [data-testid="settings-page"] > aside [aria-current="page"] {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+
 :root[data-has-background="true"] [data-slot="workspace-conversation-header"] {
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
@@ -59,6 +68,59 @@
   height: 100%;
   min-height: 0;
   width: 100%;
+}
+
+/*
+ * 用户要求（2026-12-09）：手机网页 / Android 进入设置页 220ms 从右侧滑入、返回 165ms 向右滑出，期间底层原页面（会话 / 侧栏或登录页）
+ * 保持可见、不得露出空白。对齐 6072e9be6 features.css:509-513 与 layout.css:81-82：
+ * - 覆盖层 z-index 高于 --layer-sidebar=20、低于 --layer-menu=200，isolation 隔离内部镜像底图（z-index:-1）；
+ * - 宿主与时序见 workspace/shell/SettingsStage.tsx（滑入结束后隐藏底层），滑出由 SettingsPage executeBack 写入 data-settings-leaving；
+ * - 时长、曲线与缩放复用 @elves/ui workspace.css 的 --motion-enter-ms / --motion-exit-ms / --motion-ease-* / --motion-scale-from，
+ *   与 MOTION_ENTER_MS=220、MOTION_EXIT_MS=165 及 SettingsPage 的 "related-session-exit" 动画名校验同步修改。
+ */
+[data-settings-overlay][data-settings-mobile="true"] {
+  z-index: calc(var(--layer-sidebar, 20) + 10);
+  isolation: isolate;
+  background: var(--bg);
+}
+
+/* 存在背景图片时仍保持不透明 var(--bg)，由覆盖层内部镜像底图绘制同一背景，防止滑动期间底层文字透出（features.css:2241）。 */
+:root[data-has-background="true"] [data-settings-overlay][data-settings-mobile="true"] {
+  background: var(--bg);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  [data-settings-overlay][data-settings-mobile="true"] {
+    transform-origin: right center;
+    animation: related-session-enter var(--motion-enter-ms, 220ms) var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1));
+    will-change: transform, opacity;
+  }
+
+  [data-settings-overlay][data-settings-mobile="true"][data-settings-leaving="true"] {
+    animation: related-session-exit var(--motion-exit-ms, 165ms) var(--motion-ease-exit, cubic-bezier(0.4, 0, 1, 1)) forwards;
+  }
+}
+
+@keyframes related-session-enter {
+  from {
+    transform: translate3d(100%, 0, 0) scale(var(--motion-scale-from, 0.96));
+    opacity: 0;
+  }
+  to {
+    transform: translate3d(0, 0, 0) scale(1);
+    opacity: 1;
+  }
+}
+
+@keyframes related-session-exit {
+  from {
+    transform: translate3d(0, 0, 0) scale(1);
+    opacity: 1;
+  }
+  to {
+    transform: translate3d(100%, 0, 0) scale(var(--motion-scale-from, 0.96));
+    opacity: 0;
+  }
 }
 
 :root[data-has-background="true"] [data-workspace-surface="card"],

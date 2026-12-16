@@ -159,3 +159,30 @@ export function dismissMenuNode(node: HTMLElement | null | undefined, { immediat
     onFinish: () => finalizeDismissedMenuNode(node),
   });
 }
+
+const pendingEnteringPulses = new WeakMap<HTMLElement, MotionEndHandle>();
+
+/*
+ * 用户要求（2026-12-16，补齐整个 UI 的动画）：一次性“入场脉冲”原语，对齐 6072e9be6 reader-layout.js 的 pulseTransientClass。
+ * 短暂给元素写入 data-entering="true"，由对应样式（motion-reader.css、motion-shell.css）按该属性播放入场关键帧；
+ * 动画结束或兜底超时（fallbackMs）后移除标记。用属性而不是类名：React 不管理该属性，组件重新渲染改 className 时不会冲掉进行中的入场动画。
+ * 同一元素再次触发时先结算上一次并强制回流，保证每次都从头播放；减少动态效果或不支持动画时直接返回，不播入场（DESIGN.md 99.7）。
+ * 动画时长与曲线只在样式里引用 --motion-* 变量，这里不写任何数值。
+ */
+export function pulseEnteringAttribute(element: HTMLElement | null | undefined, fallbackMs: number): void {
+  if (!element || !canAnimateMotion(element)) return;
+  pendingEnteringPulses.get(element)?.cancel();
+  element.removeAttribute("data-entering");
+  // 强制回流：同名动画在同一元素上连续触发时才会重新开始。
+  void element.getBoundingClientRect();
+  element.setAttribute("data-entering", "true");
+  const handle = waitForMotionEnd(element, {
+    type: "animation",
+    fallbackMs,
+    onFinish: () => {
+      if (pendingEnteringPulses.get(element) === handle) pendingEnteringPulses.delete(element);
+      element.removeAttribute("data-entering");
+    },
+  });
+  pendingEnteringPulses.set(element, handle);
+}

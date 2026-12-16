@@ -1,0 +1,52 @@
+/*
+ * 阅读器标签页动效：PC 右侧标签面板“新增标签 160ms 微入场”与“标签页切换 140ms 淡入”。
+ * 对齐 6072e9be6 assets/harness/styles/layout.css:404-412 的 workspace-reader-tab-in / workspace-reader-view-in，由 workspace-app.css 导入。
+ *
+ * 用户要求（2026-12-16，补齐整个 UI 的动画，标签页是明确点名项）：
+ * 1. 仅 PC 布局（min-width: 761px）；手机整页导航沿用 MobileScreen 的 220ms/165ms 整页过渡，不在此处重复；
+ * 2. 入场标记由 readerMotion.ts 的 pulseEnteringAttribute 写入 data-entering="true"，动画结束或兜底超时后移除；
+ *    触发条件见 ReaderTabBar（面板已展开期间新增的标签）与 WorkspaceReader（同一会话内从已有标签切到另一个标签）；
+ * 3. 时长曲线：标签入场 160ms 引用 --motion-ease-enter（先快后慢），视图淡入 140ms ease-out；prefers-reduced-motion: reduce 下关闭。
+ * 面板整体推栏（220ms 弹入 / 165ms 弹出）由 engines/panel/panelPushController.ts 输出的内联过渡负责，不在此文件。
+ */
+
+@layer features {
+  @keyframes workspace-reader-tab-in {
+    from {
+      opacity: 0;
+      transform: translate3d(-6px, 0, 0) scale(0.96);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1);
+    }
+  }
+
+  @keyframes workspace-reader-view-in {
+    from {
+      opacity: 0;
+      transform: translate3d(4px, 0, 0);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0);
+    }
+  }
+
+  @media (min-width: 761px) {
+    .workspace-reader-tab[data-entering="true"] {
+      animation: workspace-reader-tab-in 160ms var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1)) both;
+    }
+
+    .workspace-reader-view[data-entering="true"] {
+      animation: workspace-reader-view-in 140ms ease-out;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .workspace-reader-tab[data-entering="true"],
+    .workspace-reader-view[data-entering="true"] {
+      animation: none;
+    }
+  }
+}

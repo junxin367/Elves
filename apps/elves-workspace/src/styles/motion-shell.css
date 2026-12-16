@@ -1,0 +1,230 @@
+/*
+ * 壳层动效（侧栏搜索/新建会话原地互斥、定时任务状态点脉冲等）：对齐 6072e9be6 assets/harness/styles 中
+ * layout.css:190-202（sidebar-search-in / sidebar-search-out / sidebar-new-chat-in）与 features.css:46-47（scheduled-dot-pulse）等规则。
+ * 由 workspace-app.css 导入。
+ *
+ * 用户要求（2026-12-09 / 2026-12-16）：
+ * 1. 单击搜索展开/收起搜索输入框统一接入 --motion-* 微缩放（0.96↔1）与透明度（0%↔100%）动效，与“新建会话”按钮同格叠放、保持 36px 恒高零跳动
+ *    （DESIGN.md 99.3、99.4）；展开 220ms 先快后慢，收起 165ms 先慢后快，时长曲线只引用 workspace.css 的 --motion-* 变量；
+ * 2. 入场标记由 @elves/ui/lib/motion 的 pulseEnteringAttribute 写入 data-entering="true"，收起标记 data-closing="true" 由 WorkspaceSidebar 的
+ *    SidebarToolbar 在收起期间保持挂载时写入；
+ * 3. 手机设置覆盖层 220ms 滑入 / 165ms 滑出已在 workspace-app.css 的 [data-settings-overlay] 规则实现，此处不重复；
+ * 4. 全部动画在 prefers-reduced-motion: reduce 下关闭（DESIGN.md 99.7）。
+ */
+
+@layer features {
+  [data-sidebar-search-control="true"][data-entering="true"] {
+    transform-origin: right center;
+    animation: sidebar-search-in var(--motion-enter-ms, 220ms) var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1)) both;
+    will-change: opacity, translate, scale;
+  }
+
+  [data-sidebar-search-control="true"][data-closing="true"] {
+    transform-origin: right center;
+    animation: sidebar-search-out var(--motion-exit-ms, 165ms) var(--motion-ease-exit, cubic-bezier(0.4, 0, 1, 1)) forwards;
+    pointer-events: none;
+    will-change: opacity, translate, scale;
+  }
+
+  .sidebar-action > [data-sidebar-new-session="true"][data-entering="true"] {
+    transform-origin: left center;
+    animation: sidebar-new-chat-in var(--motion-enter-ms, 220ms) var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1)) both;
+  }
+
+  @keyframes sidebar-search-in {
+    from {
+      opacity: 0;
+      translate: 0 -4px;
+      scale: var(--motion-scale-from, 0.96);
+    }
+    to {
+      opacity: 1;
+      translate: 0 0;
+      scale: 1;
+    }
+  }
+
+  @keyframes sidebar-search-out {
+    from {
+      opacity: 1;
+      translate: 0 0;
+      scale: 1;
+    }
+    to {
+      opacity: 0;
+      translate: 0 -4px;
+      scale: var(--motion-scale-from, 0.96);
+    }
+  }
+
+  @keyframes sidebar-new-chat-in {
+    from {
+      opacity: 0;
+      scale: var(--motion-scale-from, 0.96);
+    }
+    to {
+      opacity: 1;
+      scale: 1;
+    }
+  }
+
+  /* 定时任务状态徽标运行中圆点脉冲（6072e9be6 features.css:46-47）：1.6s，透明度 1→0.4 并缩放 1→0.82；由 ScheduledTaskCard 的 data-pulse 驱动。 */
+  [data-pulse="true"] > span:first-child {
+    animation: scheduled-dot-pulse 1.6s ease-in-out infinite;
+  }
+
+  @keyframes scheduled-dot-pulse {
+    0%,
+    100% {
+      opacity: 1;
+      transform: scale(1);
+    }
+    50% {
+      opacity: 0.4;
+      transform: scale(0.82);
+    }
+  }
+
+  /*
+   * 用户要求（2026-12-16，对齐 6072e9be6 layout.css:318 与 DESIGN.md 第 99.1~99.3 条）：
+   * 手机/窄窗侧栏抽屉采用统一非对称时长（220ms Ease-Out 展开 / 165ms Ease-In 收起），
+   * 配套遮罩层保持常驻并以纯透明度 0↔1 过渡（绝不叠加缩放防边缘露底），减少动态效果时即时切换。
+   */
+  .mobile-sidebar-backdrop {
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity var(--motion-exit-ms, 165ms) var(--motion-ease-exit, cubic-bezier(0.4, 0, 1, 1));
+    will-change: opacity;
+  }
+
+  .mobile-sidebar-backdrop[data-open="true"] {
+    opacity: 1;
+    pointer-events: auto;
+    transition: opacity var(--motion-enter-ms, 220ms) var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  .mobile-sidebar-drawer {
+    transform: translate3d(-100%, 0, 0);
+    pointer-events: none;
+    transition: transform var(--motion-exit-ms, 165ms) var(--motion-ease-exit, cubic-bezier(0.4, 0, 1, 1));
+    will-change: transform;
+  }
+
+  .mobile-sidebar-drawer[data-open="true"] {
+    transform: translate3d(0, 0, 0);
+    pointer-events: auto;
+    transition: transform var(--motion-enter-ms, 220ms) var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  /*
+   * 用户要求（6072e9be6 features.css:593-596）：会话菜单四宫格图标默认隐藏后台命令终端角标；
+   * 当存在活跃后台任务（[data-has-background-tasks="true"]）时隐藏右上普通格，显示终端角标并以 2s 柔和呼吸。
+   */
+  .session-tools-background-task {
+    display: none;
+  }
+
+  #open-session-tools[data-has-background-tasks="true"] .session-tools-upper-right {
+    display: none;
+  }
+
+  #open-session-tools[data-has-background-tasks="true"] .session-tools-background-task {
+    display: inline;
+    color: var(--accent-indicator);
+    animation: session-background-breathe 2s ease-in-out infinite;
+  }
+
+  @keyframes session-background-breathe {
+    0%,
+    100% {
+      opacity: 0.58;
+    }
+    50% {
+      opacity: 1;
+    }
+  }
+
+  /*
+   * 用户要求（6072e9be6 features.css:493, 495, 546）：设置页切换子分类时右侧内容区播放 150ms（--duration-control）右移淡入。
+   */
+  .appearance-subpage {
+    animation: appearance-page-enter var(--duration-control, 150ms) ease-out;
+  }
+
+  @keyframes appearance-page-enter {
+    from {
+      opacity: 0;
+      transform: translateX(6px);
+    }
+    to {
+      opacity: 1;
+      transform: translateX(0);
+    }
+  }
+
+  /*
+   * 用户要求（6072e9be6 layout.css:28-50）：桌面端主导航自动更新进度环与状态过渡，
+   * checking/launching 态 0.9s 线性旋转，verifying 态 1.1s 脉冲，进度弧线 160ms 平滑推进。
+   */
+  [data-desktop-update="true"] .upd-ring-spinner {
+    transform-box: view-box;
+    transform-origin: 12px 12px;
+  }
+
+  [data-desktop-update="true"][data-state="checking"] .upd-ring-spinner,
+  [data-desktop-update="true"][data-state="launching"] .upd-ring-spinner {
+    animation: desktop-update-spin 0.9s linear infinite;
+  }
+
+  [data-desktop-update="true"] .upd-ring-arc {
+    transition:
+      stroke-dashoffset 160ms linear,
+      stroke 200ms ease,
+      opacity 180ms ease;
+  }
+
+  [data-desktop-update="true"][data-state="verifying"] .upd-ring-arc {
+    animation: desktop-update-pulse 1.1s ease-in-out infinite;
+  }
+
+  @keyframes desktop-update-spin {
+    from {
+      transform: rotate(0deg);
+    }
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  @keyframes desktop-update-pulse {
+    0%,
+    100% {
+      opacity: 1;
+    }
+    50% {
+      opacity: 0.45;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    [data-sidebar-search-control="true"][data-entering="true"],
+    [data-sidebar-search-control="true"][data-closing="true"],
+    .sidebar-action > [data-sidebar-new-session="true"][data-entering="true"],
+    [data-pulse="true"] > span:first-child,
+    #open-session-tools[data-has-background-tasks="true"] .session-tools-background-task,
+    .appearance-subpage,
+    [data-desktop-update="true"][data-state="checking"] .upd-ring-spinner,
+    [data-desktop-update="true"][data-state="launching"] .upd-ring-spinner,
+    [data-desktop-update="true"][data-state="verifying"] .upd-ring-arc {
+      animation: none;
+    }
+
+    .mobile-sidebar-backdrop,
+    .mobile-sidebar-backdrop[data-open="true"],
+    .mobile-sidebar-drawer,
+    .mobile-sidebar-drawer[data-open="true"],
+    [data-desktop-update="true"] .upd-ring-arc {
+      transition: none;
+    }
+  }
+}

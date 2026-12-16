@@ -13,6 +13,7 @@ export {
   computePanelExitDurationMs,
   dismissMenuNode,
   nowMs,
+  pulseEnteringAttribute,
   type CanAnimateMotionOptions,
   type MotionEndHandle,
   type WaitForMotionEndOptions,

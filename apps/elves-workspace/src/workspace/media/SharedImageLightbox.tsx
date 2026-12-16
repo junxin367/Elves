@@ -231,7 +231,7 @@ export function SharedImageLightbox({
       imageContextMenu.close();
       return;
     }
-    const unregister = registerActiveMediaCloser(() => onOpenChangeRef.current(false));
+    const unregister = registerActiveMediaCloser(() => onOpenChangeRef.current(false), dialogRef.current);
     setDiagramSurfaceBg(readLockedSurfaceBg(isDiagram));
     setPhase("loading");
     setShowLoadingIndicator(false);

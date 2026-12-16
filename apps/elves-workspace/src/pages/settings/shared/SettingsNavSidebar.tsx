@@ -13,6 +13,8 @@ export interface SettingsNavSidebarProps {
   navContext: SettingsNavigationContext;
   fromLogin: boolean;
   showBackAction: boolean;
+  /** 手机独立覆盖层（对齐 6072e9be6 `.appearance-screen[data-settings-mobile=true]`），决定是否显示顶部关闭按钮。 */
+  mobileOverlay: boolean;
   onSelectPage: (pageId: SettingsPageId) => void;
   onPreloadPage: (pageId: SettingsPageId) => void;
   onRequestBack: () => void;
@@ -36,30 +38,28 @@ export function SettingsNavSidebar({
   navContext,
   fromLogin,
   showBackAction,
+  mobileOverlay,
   onSelectPage,
   onPreloadPage,
   onRequestBack,
 }: SettingsNavSidebarProps) {
   return (
     <aside aria-label="设置分类" className={cn("flex w-[222px] shrink-0 flex-col border-r border-line bg-side", "max-[760px]:w-[max(104px,7.42857rem)]")}>
-      {/* 用户要求手机独立覆盖层（[data-settings-mobile=true]）顶部保留关闭按钮，不提供返回箭头；桌面窄窗依靠左侧主导航，不重复显示关闭按钮。 */}
+      {/* 用户要求手机独立覆盖层（mobileOverlay，对应基线 [data-settings-mobile=true]）顶部保留「设置」标题与关闭按钮，不提供返回箭头、也不显示「返回登录」；
+          桌面窄窗依靠左侧主导航，不重复显示关闭按钮。标题行高两端统一 32px（基线 .appearance-heading h2 line-height:32px），与 32px 关闭按钮等高。 */}
       <div className="flex items-center justify-between gap-2 pt-5 pr-3 pb-2 pl-5 max-[760px]:pt-3 max-[760px]:pr-1.5 max-[760px]:pb-1 max-[760px]:pl-2.5">
-        {fromLogin ? (
+        {fromLogin && !mobileOverlay ? (
           <Button variant="ghost" size="md" leadingIcon={<Icon name="chevronLeft" size="1em" />} data-testid="settings-login-return" onClick={onRequestBack}>
             返回登录
           </Button>
         ) : (
           <div className="flex min-w-0 items-center gap-2">
-            <h1
-              id="appearance-title"
-              tabIndex={-1}
-              className="m-0 text-[1.07143rem] font-semibold leading-[32px] text-fg outline-none max-[760px]:leading-[28px]"
-            >
+            <h1 id="appearance-title" tabIndex={-1} className="m-0 text-[1.07143rem] font-semibold leading-[32px] text-fg outline-none">
               设置
             </h1>
           </div>
         )}
-        {showBackAction ? (
+        {showBackAction && mobileOverlay ? (
           <Button
             variant="ghost"
             size="sm"
@@ -68,7 +68,7 @@ export function SettingsNavSidebar({
             aria-label="关闭"
             data-testid="settings-close-button"
             onClick={onRequestBack}
-            className="appearance-close hidden [.appearance-screen[data-settings-mobile=true]_&]:inline-flex"
+            className="appearance-close"
           >
             <Icon name="close" size={16} />
           </Button>
@@ -83,7 +83,8 @@ export function SettingsNavSidebar({
         )}
       >
         {groups.map(group => (
-          <div key={group.id} data-nav-group={group.id} className="flex flex-col gap-0.5">
+          // 基线 .appearance-nav-group 内导航项紧密相连、无额外间隙：桌面行高 34px、手机 44px，标题下间距 7px / 5px，不得再加 gap。
+          <div key={group.id} data-nav-group={group.id} className="flex flex-col">
             <div className="mb-[7px] px-2.5 text-[0.92857rem] font-medium leading-[1.53846] text-muted select-none max-[760px]:mb-[5px] max-[760px]:px-1.5 max-[760px]:text-[0.78571rem] max-[760px]:leading-[1.81818]">
               {group.label}
             </div>

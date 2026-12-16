@@ -1,0 +1,78 @@
+/*
+ * 共享动效补充（工作区与独立代理管理器共用，由 workspace.css 导入）：全站控件基础过渡与页面隐藏时的动画暂停。
+ * 浮层本体的进出动效（模态弹窗、遮罩、菜单、提示、Toast、手机整页）仍维护在 workspace.css 的 .elves-* 规则中，
+ * 由 Base UI 的 data-starting-style / data-ending-style 驱动，时长曲线引用 --motion-* 变量（DESIGN.md 第 8.1 节）。
+ *
+ * 用户要求（2026-12-16，补齐整个 UI 的动画）：对齐 6072e9be6 assets/harness/styles/tokens.css:208 与 features.css:2283。
+ */
+
+@layer base {
+  /*
+   * 用户要求（6072e9be6 tokens.css:208）：全站按钮、输入框、文本域与提示词编辑器统一 150ms（--duration-control）背景色、边框色与透明度过渡，
+   * 悬停、按下、聚焦、禁用状态切换不再瞬时跳变。放在 base 层：组件上的 Tailwind transition-* 工具类（utilities 层）可按需覆盖；
+   * 主题切换期间（html.theme-transition，见 assets/harness/styles/tokens.css）--duration-control-color 置 0s，
+   * 由根节点统一 300ms 渐变接管，避免控件自己的颜色动效叠加。
+   */
+  button,
+  input,
+  textarea,
+  .prompt-editor {
+    transition:
+      background-color var(--duration-control-color, var(--duration-control, 150ms)),
+      border-color var(--duration-control-color, var(--duration-control, 150ms)),
+      opacity var(--duration-control, 150ms);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    button,
+    input,
+    textarea,
+    .prompt-editor {
+      transition: none;
+    }
+  }
+}
+
+@layer components {
+  /*
+   * 用户要求（2026-12-16，补齐媒体灯箱入场动画）：对齐 6072e9be6 conversation.css:862-863，
+   * 图片与视频全屏透明灯箱及其原生 ::backdrop 在呈现时播放 220ms（--motion-enter-ms）先快后慢淡入，
+   * 减少动态效果时关闭动画同步显示。
+   */
+  #image-preview-dialog::backdrop,
+  #video-preview-dialog::backdrop,
+  .image-preview-dialog.image-preview-presented,
+  .video-preview-dialog[open] {
+    animation: image-preview-appear var(--motion-enter-ms, 220ms) var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1)) both;
+  }
+
+  @keyframes image-preview-appear {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    #image-preview-dialog::backdrop,
+    #video-preview-dialog::backdrop,
+    .image-preview-dialog.image-preview-presented,
+    .video-preview-dialog[open] {
+      animation: none;
+    }
+  }
+}
+
+@layer overrides {
+  /*
+   * 页面不可见（data-page-hidden="true"，配合桌面端 SetIsVisible(false) 与浏览器切后台）兜底暂停全部 CSS 动画，
+   * 防止流光文字、图标呼吸等循环动画在后台持续占用合成线程（6072e9be6 features.css:2262-2283）。放在最高的 overrides 层，不使用 !important。
+   */
+  :root[data-page-hidden="true"] *,
+  :root[data-page-hidden="true"] *::before,
+  :root[data-page-hidden="true"] *::after {
+    animation-play-state: paused;
+  }
+}

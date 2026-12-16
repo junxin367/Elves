@@ -547,7 +547,14 @@ export function ContextMenu({
     }
   }, []);
 
-  const { entries: mainEntries, actions: mainActions } = useMemo(() => normalizeEntries(items), [items]);
+  // 用户要求（2026-12-16 动效对齐）：120ms 退场期间调用方可能立即清空 target/items，
+  // 冻结退场前最后一份非空菜单项快照，防止菜单在淡出首帧塌陷为空白条（对齐 6072e9be6 ui/menu-parts.js）。
+  const frozenItemsRef = useRef<ReadonlyArray<ContextMenuItem>>(items);
+  if (currentOpen && items.length > 0) {
+    frozenItemsRef.current = items;
+  }
+  const effectiveItems = !currentOpen && items.length === 0 ? frozenItemsRef.current : items;
+  const { entries: mainEntries, actions: mainActions } = useMemo(() => normalizeEntries(effectiveItems), [effectiveItems]);
   const mainShowCheck = useMemo(() => mainActions.some(item => item.selected !== undefined), [mainActions]);
 
   // 用户要求右键菜单的「打开方式」等异步二级菜单在父菜单打开时提前预加载，

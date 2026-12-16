@@ -695,7 +695,7 @@ export function InstanceApiSubpage(props: InstanceApiSubpageProps) {
   };
 
   return (
-    <section aria-label="API 设置" className="flex flex-col gap-4">
+    <section aria-label="API 设置" className="appearance-subpage flex flex-col gap-4">
       <nav
         aria-label="面包屑"
         className="flex flex-wrap items-center gap-1.5 border-b border-line pb-3 text-[length:var(--control-font-size-sm,12px)] text-muted"

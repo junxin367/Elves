@@ -1,5 +1,5 @@
-import { Button, GlobalTextContextMenu, Icon, MOTION_ENTER_MS, SkeletonLine, Tooltip, cn } from "@elves/ui";
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Button, GlobalTextContextMenu, Icon, SkeletonLine, Tooltip, cn } from "@elves/ui";
+import { type ComponentType, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPanelPushController } from "../engines/panel/panelPushController";
 import type { ScrollAnchorController } from "../engines/virtual/index";
 import type { RemoteAccessPageProps } from "../pages/remote-access/index";
@@ -28,14 +28,33 @@ import {
   type WorkspaceSessionToolsState,
   type WorkspaceSidebarProps,
 } from "./shell/index";
+import { SettingsStage, useSettingsStageTransition } from "./shell/SettingsStage";
 
 const LazyScheduledTasksPage = lazy(() => import("../pages/scheduled-tasks/index").then(mod => ({ default: mod.ScheduledTasksPage })));
 const LazyRemoteAccessPage = lazy(() => import("../pages/remote-access/index").then(mod => ({ default: mod.RemoteAccessPage })));
-const LazySettingsPage = lazy(() => import("../pages/settings/index").then(mod => ({ default: mod.SettingsPage })));
+// 用户要求（2026-12-16 动效对齐）：手机端打开侧栏抽屉时提前预加载并同步缓存 SettingsPage 组件，
+// 消除 React.lazy 首次挂载必挂起一帧导致的 220ms 滑入白屏骨架闪现。
+let resolvedSettingsPage: ComponentType<SettingsPageProps> | null = null;
+let settingsModulePromise: Promise<typeof import("../pages/settings/index")> | null = null;
+function preloadSettingsModule(): Promise<typeof import("../pages/settings/index")> {
+  if (!settingsModulePromise) {
+    settingsModulePromise = import("../pages/settings/index").then(mod => {
+      resolvedSettingsPage = mod.SettingsPage;
+      return mod;
+    });
+  }
+  return settingsModulePromise;
+}
+const LazySettingsPage = lazy(() => preloadSettingsModule().then(mod => ({ default: mod.SettingsPage })));
 
 // 用户要求遮罩在展开 100ms 后即可关闭，不再等待完整滑入动画；
 // 仍只接受保护期后在遮罩开始并结束的独立手势，避免展开时的同一次触摸误关。
+// 使用单调时钟 performance.now() 计算保护期，避免系统时钟回调或确定性测试冻结 Date.now() 导致遮罩无法关闭。
 export const MOBILE_SIDEBAR_BACKDROP_GUARD_MS = 100;
+
+function readMonotonicNowMs(): number {
+  return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
+}
 
 function WorkspaceRouteSkeleton() {
   return (
@@ -265,10 +284,9 @@ export function WorkspaceApp({
   const [internalRoute, setInternalRoute] = useState<MainNavRouteId>("sessions");
   const [desktopSidebarOpen, setDesktopSidebarOpen] = useState(!sidebarCollapsed);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
-  const [mobileSettingsEntering, setMobileSettingsEntering] = useState(false);
+  const settingsStage = useSettingsStageTransition();
   const mobileDrawerOpenedAtRef = useRef<number>(0);
   const backdropPointerDownRef = useRef<boolean>(false);
-  const mobileSettingsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const openSidebarBtnRef = useRef<HTMLButtonElement | null>(null);
   const centerWorkspaceRef = useRef<HTMLDivElement | null>(null);
   const conversationScrollAnchorRef = useRef<ScrollAnchorController | null>(null);
@@ -320,9 +338,6 @@ export function WorkspaceApp({
   useEffect(() => {
     return () => {
       panelPushController.dispose();
-      if (mobileSettingsTimerRef.current != null) {
-        clearTimeout(mobileSettingsTimerRef.current);
-      }
     };
   }, [panelPushController]);
 
@@ -336,9 +351,9 @@ export function WorkspaceApp({
   useEffect(() => {
     if (!useSidebarDrawer) {
       setMobileDrawerOpen(false);
-      setMobileSettingsEntering(false);
+      settingsStage.settle();
     }
-  }, [useSidebarDrawer]);
+  }, [settingsStage.settle, useSidebarDrawer]);
 
   const rawRoute = controlledRoute ?? internalRoute;
   const safeRoute = resolveSafeNavRoute(navigation.platform, rawRoute, {
@@ -348,8 +363,9 @@ export function WorkspaceApp({
   const effectiveSidebarVisible = isSessionsActive && !navigation.isSessionWindow && (useSidebarDrawer ? mobileDrawerOpen : desktopSidebarOpen);
 
   const openMobileDrawer = useCallback(() => {
-    mobileDrawerOpenedAtRef.current = Date.now();
+    mobileDrawerOpenedAtRef.current = readMonotonicNowMs();
     backdropPointerDownRef.current = false;
+    void preloadSettingsModule();
     setMobileDrawerOpen(true);
   }, []);
 
@@ -366,19 +382,12 @@ export function WorkspaceApp({
       const resolved = resolveSafeNavRoute(navigation.platform, nextRoute, {
         desktopRemoteAccess: navigation.desktopRemoteAccess,
       });
-      // 用户要求（2026-12-09）：手机端进入设置页 220ms 滑入期间保留底层原工作区可见（置 inert 禁交互），避免左侧露出空白区域；入场动画结束后再隐藏底层工作区。
-      if (mobileSettingsTimerRef.current != null) {
-        clearTimeout(mobileSettingsTimerRef.current);
-        mobileSettingsTimerRef.current = null;
-      }
+      // 用户要求（2026-12-09）：手机端进入设置页 220ms 滑入期间保留底层原工作区可见（置 inert 禁交互），避免左侧露出空白区域；
+      // 入场动画结束（SettingsStage animationend 或 280ms 兜底）后再隐藏底层工作区。
       if (useMobileBottomNav && resolved === "settings" && isSessionsActive) {
-        setMobileSettingsEntering(true);
-        mobileSettingsTimerRef.current = setTimeout(() => {
-          mobileSettingsTimerRef.current = null;
-          setMobileSettingsEntering(false);
-        }, MOTION_ENTER_MS);
+        settingsStage.beginEnter();
       } else {
-        setMobileSettingsEntering(false);
+        settingsStage.settle();
       }
 
       if (controlledRoute === undefined) {
@@ -390,7 +399,16 @@ export function WorkspaceApp({
       }
       onSelectRoute?.(resolved);
     },
-    [controlledRoute, isSessionsActive, navigation.desktopRemoteAccess, navigation.platform, onSelectRoute, useMobileBottomNav],
+    [
+      controlledRoute,
+      isSessionsActive,
+      navigation.desktopRemoteAccess,
+      navigation.platform,
+      onSelectRoute,
+      settingsStage.beginEnter,
+      settingsStage.settle,
+      useMobileBottomNav,
+    ],
   );
 
   const handleToggleSidebar = useCallback(() => {
@@ -474,7 +492,16 @@ export function WorkspaceApp({
       threadOpenInTargets: sidebar.threadOpenInTargets ?? openIn?.targets,
       onLoadThreadOpenInTargets: bridgedLoadThreadOpenInTargets,
       onOpenThreadInTarget: bridgedOpenThreadInTarget,
-      onOpenSettings: sidebar.onOpenSettings ?? (() => handleSelectRoute("settings")),
+      onOpenSettings: () => {
+        if (useMobileBottomNav && isSessionsActive) {
+          settingsStage.beginEnter();
+        }
+        if (sidebar.onOpenSettings) {
+          sidebar.onOpenSettings();
+        } else {
+          handleSelectRoute("settings");
+        }
+      },
       onLogout: sidebar.onLogout ?? navigation.onLogout,
       loggingOut: sidebar.loggingOut ?? navigation.loggingOut,
       onSelectThread: (thread: Parameters<NonNullable<WorkspaceSidebarProps["onSelectThread"]>>[0]) => {
@@ -498,9 +525,11 @@ export function WorkspaceApp({
       bridgedLoadThreadOpenInTargets,
       bridgedOpenThreadInTarget,
       handleSelectRoute,
+      isSessionsActive,
       navigation.loggingOut,
       navigation.onLogout,
       openIn?.targets,
+      settingsStage.beginEnter,
       sidebar,
       useMobileBottomNav,
       useSidebarDrawer,
@@ -509,7 +538,9 @@ export function WorkspaceApp({
 
   // 用户要求当前会话存在后台任务时同步更新编辑框强调色发光描边、提示文字前缀与侧栏后台终端图标（shell.js:782）。
   const hasActiveBackgroundTasks = Boolean(sessionTools?.hasActiveBackgroundTasks || (sessionTools?.backgroundTasks?.length ?? 0) > 0);
-  const showSessionsStageVisually = isSessionsActive || mobileSettingsEntering;
+  // 手机设置覆盖层滑入 / 滑出期间底层会话工作区保持可见（inert），静止后再隐藏。
+  const showSessionsStageVisually = isSessionsActive || settingsStage.transition !== null;
+  const mobileSettingsOverlay = useMobileBottomNav && safeRoute === "settings";
   const showConversationHeader = Boolean(
     reader || conversationTitle || connectionIndicator || openIn || sessionTools || relatedHeader || !navigation.isSessionWindow,
   );
@@ -536,7 +567,7 @@ export function WorkspaceApp({
 
   return (
     <div
-      className={cn("flex h-full min-h-0 w-full flex-row overflow-hidden bg-[var(--bg)] text-[var(--text)]", className)}
+      className={cn("relative flex h-full min-h-0 w-full flex-row overflow-hidden bg-[var(--bg)] text-[var(--text)]", className)}
       data-platform={navigation.osPlatform}
       data-mobile-nav={useMobileBottomNav ? "true" : "false"}
       data-mobile-navigation={useMobileBottomNav ? "true" : "false"}
@@ -564,43 +595,46 @@ export function WorkspaceApp({
         data-slot="workspace-sessions-stage"
         data-sidebar-open={useSidebarDrawer && mobileDrawerOpen ? "true" : "false"}
       >
-        {useSidebarDrawer && mobileDrawerOpen ? (
+        {useSidebarDrawer ? (
           <div
             role="presentation"
             aria-hidden="true"
             data-slot="mobile-sidebar-backdrop"
+            data-open={mobileDrawerOpen ? "true" : "false"}
             onPointerDown={event => {
-              if (event.target !== event.currentTarget) return;
-              if (Date.now() - mobileDrawerOpenedAtRef.current < MOBILE_SIDEBAR_BACKDROP_GUARD_MS) {
+              if (!mobileDrawerOpen || event.target !== event.currentTarget) return;
+              if (readMonotonicNowMs() - mobileDrawerOpenedAtRef.current < MOBILE_SIDEBAR_BACKDROP_GUARD_MS) {
                 backdropPointerDownRef.current = false;
                 return;
               }
               backdropPointerDownRef.current = true;
             }}
             onPointerUp={event => {
-              if (event.target !== event.currentTarget) return;
+              if (!mobileDrawerOpen || event.target !== event.currentTarget) return;
               if (!backdropPointerDownRef.current) return;
               backdropPointerDownRef.current = false;
               closeMobileDrawer({ focus: false });
             }}
             onClick={() => {
-              if (Date.now() - mobileDrawerOpenedAtRef.current < MOBILE_SIDEBAR_BACKDROP_GUARD_MS) return;
+              if (!mobileDrawerOpen) return;
+              if (readMonotonicNowMs() - mobileDrawerOpenedAtRef.current < MOBILE_SIDEBAR_BACKDROP_GUARD_MS) return;
               closeMobileDrawer({ focus: false });
             }}
-            className={cn("fixed inset-y-0 right-0 z-[19] bg-black/40", useMobileBottomNav ? "left-0" : "left-[52px]")}
+            className={cn("mobile-sidebar-backdrop fixed inset-y-0 right-0 z-[19] bg-black/40", useMobileBottomNav ? "left-0" : "left-[52px]")}
           />
         ) : null}
 
         {!navigation.isSessionWindow ? (
           <div
+            data-slot="mobile-sidebar-drawer"
+            data-open={useSidebarDrawer && mobileDrawerOpen ? "true" : "false"}
             className={cn(
-              // 用户要求 <= 760px 全平台（含窄窗桌面端）切入抽屉模式，宽 w-[min(80vw,320px)] 并尊重减少动效偏好；
+              // 用户要求 <= 760px 全平台（含窄窗桌面端）切入抽屉模式，宽 w-[min(80vw,320px)] 并接入 motion-shell.css 220ms/165ms 非对称动效；
               // 桌面窄窗保留 52px 左主导航，抽屉与遮罩从 left-[52px] 开始不遮盖主导航。
               useSidebarDrawer
                 ? cn(
-                    "fixed inset-y-0 z-[20] flex w-[min(80vw,320px)] shadow-xl transition-transform duration-200 motion-reduce:transition-none",
+                    "mobile-sidebar-drawer fixed inset-y-0 z-[20] flex w-[min(80vw,320px)] shadow-xl",
                     useMobileBottomNav ? "left-0" : "left-[52px] max-w-[calc(100vw-52px)]",
-                    mobileDrawerOpen ? "translate-x-0" : "pointer-events-none -translate-x-full",
                   )
                 : "flex min-h-0 shrink-0",
             )}
@@ -615,7 +649,7 @@ export function WorkspaceApp({
           </div>
         ) : null}
 
-        <div ref={centerWorkspaceRef} className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+        <div ref={centerWorkspaceRef} className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
           <div className="conversation flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
             {showConversationHeader ? (
               <header
@@ -719,21 +753,38 @@ export function WorkspaceApp({
       </div>
 
       {!isSessionsActive ? (
-        <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg)]" data-slot="workspace-feature-stage">
+        <SettingsStage
+          className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg)]"
+          data-slot="workspace-feature-stage"
+          mobile={mobileSettingsOverlay}
+          entering={settingsStage.transition === "entering"}
+          onEnterSettled={settingsStage.settle}
+        >
           <Suspense fallback={<WorkspaceRouteSkeleton />}>
             {safeRoute === "scheduled-tasks" ? <LazyScheduledTasksPage {...scheduledTasksProps} /> : null}
             {safeRoute === "remote-access" ? <LazyRemoteAccessPage {...remoteAccessProps} /> : null}
-            {safeRoute === "settings" ? (
-              <LazySettingsPage
-                {...settingsProps}
-                onBack={() => {
-                  settingsProps?.onBack?.();
-                  handleSelectRoute("sessions");
-                }}
-              />
-            ) : null}
+            {safeRoute === "settings"
+              ? (() => {
+                  const SettingsComponent = resolvedSettingsPage ?? LazySettingsPage;
+                  return (
+                    <SettingsComponent
+                      {...settingsProps}
+                      // 用户要求手机网页 / Android 设置页顶部保留关闭按钮：与基线 main-navigation.js:288 同口径，复用 useMobileBottomNav 判定。
+                      mobileOverlay={settingsProps?.mobileOverlay ?? useMobileBottomNav}
+                      onBeforeBack={() => {
+                        settingsProps?.onBeforeBack?.();
+                        if (mobileSettingsOverlay) settingsStage.beginLeave();
+                      }}
+                      onBack={() => {
+                        settingsProps?.onBack?.();
+                        handleSelectRoute("sessions");
+                      }}
+                    />
+                  );
+                })()
+              : null}
           </Suspense>
-        </main>
+        </SettingsStage>
       ) : null}
     </div>
   );

@@ -9,8 +9,8 @@ export const MEDIA_LOAD_TIMEOUT_MS = 15_000;
 
 export const activeMediaDialogClosers = new Set<() => void>();
 
-/** 互斥关闭全部在途媒体灯箱（图片与视频），可选跳过当前正要打开的 closer。 */
-export function closeActiveMediaPreviews(except?: () => void): void {
+/** 互斥关闭全部在途媒体灯箱（图片与视频），可选跳过当前正要打开的 closer 及其所属原生 dialog。 */
+export function closeActiveMediaPreviews(except?: () => void, exceptDialog?: HTMLDialogElement | null): void {
   for (const closer of [...activeMediaDialogClosers]) {
     if (closer === except) continue;
     try {
@@ -26,6 +26,7 @@ export function closeActiveMediaPreviews(except?: () => void): void {
             document.querySelector<HTMLDialogElement>("#video-preview-dialog[open]"),
           ].filter(Boolean) as HTMLDialogElement[]);
     for (const dialog of openDialogs) {
+      if (exceptDialog && dialog === exceptDialog) continue;
       try {
         if (typeof dialog.close === "function") dialog.close();
         else dialog.removeAttribute("open");
@@ -36,10 +37,10 @@ export function closeActiveMediaPreviews(except?: () => void): void {
 
 /**
  * 登记当前活跃媒体灯箱关闭器，并在登记前自动关闭其他全部已开启的媒体预览弹窗；
- * 返回反注册函数供组件清理阶段调用。
+ * 传入 ownerDialog 防止 useLayoutEffect 刚 showModal() 的当前灯箱在随后的 useEffect 登记阶段被自己误关。
  */
-export function registerActiveMediaCloser(closer: () => void): () => void {
-  closeActiveMediaPreviews(closer);
+export function registerActiveMediaCloser(closer: () => void, ownerDialog?: HTMLDialogElement | null): () => void {
+  closeActiveMediaPreviews(closer, ownerDialog);
   activeMediaDialogClosers.add(closer);
   return () => {
     activeMediaDialogClosers.delete(closer);

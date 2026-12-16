@@ -44,6 +44,11 @@ export interface SettingsPageProps {
   adapters?: WorkspaceSettingsAdapters;
   /** 登录前设置页模式：顶部展示「返回登录」，隐藏/禁用需连接服务端的页面，允许离线调整外观 */
   fromLogin?: boolean;
+  /**
+   * 手机独立覆盖层模式（对齐 6072e9be6 main-navigation.js / dialog.js 写入的 data-settings-mobile，现由宿主 SettingsStage 写在外层节点）：
+   * 控制顶部关闭按钮显隐。工作区由宿主按「非桌面客户端且（<=760px 或粗指针无悬停或 Android 容器）」传入，登录页离线设置按「Android 容器或同一媒体查询」传入。
+   */
+  mobileOverlay?: boolean;
   /** 平台快捷键覆写（用于跨平台预览与确定性测试） */
   isMacPlatform?: boolean;
   /** 手机端滑出退场开始前回调，通知宿主提前恢复底层原页面可见（防右滑露白） */
@@ -172,8 +177,9 @@ function useSettingsBackTransition({
   // 避免右滑期间底部露出空白区域，再置 settingsLeaving="true"。
   const executeBack = useCallback(() => {
     if (leavingRef.current) return;
-    const screen = rootRef.current?.closest?.(".appearance-screen") as HTMLElement | null;
-    if (screen?.dataset?.settingsMobile !== "true" || isReducedMotionPreferred()) {
+    // 滑出动画作用于宿主 SettingsStage（[data-settings-overlay][data-settings-mobile="true"]，规则见 workspace-app.css）；桌面端无该节点直接返回。
+    const screen = rootRef.current?.closest?.('[data-settings-overlay][data-settings-mobile="true"]') as HTMLElement | null;
+    if (!screen || isReducedMotionPreferred()) {
       onBack?.();
       return;
     }
@@ -267,6 +273,7 @@ export function SettingsPage({
   runtimeBridge: providedBridge,
   adapters: providedAdapters,
   fromLogin = false,
+  mobileOverlay = false,
   isMacPlatform,
   onBeforeBack,
   onBack,
@@ -462,6 +469,7 @@ export function SettingsPage({
           navContext={navContext}
           fromLogin={fromLogin}
           showBackAction={fromLogin || Boolean(effectiveOnBack)}
+          mobileOverlay={mobileOverlay}
           onSelectPage={handleSelectPage}
           onPreloadPage={preloadPageOnIntent}
           onRequestBack={requestBack}
@@ -486,6 +494,7 @@ export function SettingsPage({
               apiSubpageHeader={apiSubpageHeader}
               onCloseApiSubpage={() => void apiSubpageControllerRef.current?.requestClose()}
             />
+            {/* 对齐 6072e9be6 dialog.js:585-625：左侧一级分类切换直接切换不加滑入动画；仅二级钻取子页（如实例 API 子页/Android 通知子页）使用 .appearance-subpage */}
             {renderActiveSection()}
           </div>
         </div>

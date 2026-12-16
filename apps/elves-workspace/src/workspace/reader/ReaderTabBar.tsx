@@ -1,7 +1,10 @@
-import { ContextMenu, type ContextMenuItem, type ContextMenuPoint, FileIcon, Icon, type IconName, Spinner, cn } from "@elves/ui";
-import { type KeyboardEvent, type MouseEvent, type ReactNode, type WheelEvent, useEffect, useMemo, useRef, useState } from "react";
+import { ContextMenu, type ContextMenuItem, type ContextMenuPoint, FileIcon, Icon, type IconName, Spinner, cn, pulseEnteringAttribute } from "@elves/ui";
+import { type KeyboardEvent, type MouseEvent, type ReactNode, type WheelEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { resolveSideThreadStatusBadge } from "./changesModels";
 import type { ReaderSessionDisplayState, ReaderTab, ReaderTabKind } from "./readerStore";
+
+/** 新增标签入场兜底超时（6072e9be6 reader-tabs.js:291：160ms 入场动画 + 40ms）。 */
+const READER_TAB_ENTER_FALLBACK_MS = 200;
 
 export interface ReaderTabBarProps {
   scopeKey: string;
@@ -12,6 +15,8 @@ export interface ReaderTabBarProps {
   isAndroidContainer?: boolean;
   /** 推栏入场过渡中显隐开关仍由主会话页头托管时传 true，预留右侧 59px 占位避免按钮跳动（T-08） */
   toggleDetached?: boolean;
+  /** 右侧标签面板是否已展开：仅在面板已展开期间新增的标签才播 160ms 微入场，随面板一起打开的首个标签不重复播放（对齐 6072e9be6 reader-tabs.js:290） */
+  panelOpen?: boolean;
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
   onCloseOtherTabs: (tabId: string) => void;
@@ -299,6 +304,7 @@ export function ReaderTabBar({
   isDesktopClient = false,
   isAndroidContainer = false,
   toggleDetached = false,
+  panelOpen = true,
   onSelectTab,
   onCloseTab,
   onCloseOtherTabs,
@@ -313,11 +319,23 @@ export function ReaderTabBar({
   const tabItemRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const tabButtonRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const contextTriggerIdxRef = useRef<number>(-1);
+  const knownTabsRef = useRef<{ readonly scopeKey: string; readonly ids: ReadonlySet<string>; readonly panelOpen: boolean } | null>(null);
   const [contextMenu, setContextMenu] = useState<TabContextMenuState>({
     open: false,
     tabId: null,
     point: null,
   });
+
+  // 用户要求（workspace-tools-and-side-sessions.md 第 35 行）：PC 右侧标签面板附带 160ms 新增标签微入场（workspace-reader-tab-in，样式见 motion-reader.css）。
+  // 仅在“同一会话、上一帧面板已展开”时新增的标签播放；切换会话整批换标签、随面板一起首次打开的标签、减少动态效果均不播（瞬时收敛）。
+  useLayoutEffect(() => {
+    const known = knownTabsRef.current;
+    knownTabsRef.current = { scopeKey, ids: new Set(tabs.map(tab => tab.id)), panelOpen };
+    if (!known || known.scopeKey !== scopeKey || !known.panelOpen) return;
+    for (const tab of tabs) {
+      if (!known.ids.has(tab.id)) pulseEnteringAttribute(tabItemRefs.current.get(tab.id), READER_TAB_ENTER_FALLBACK_MS);
+    }
+  }, [scopeKey, tabs, panelOpen]);
 
   // 切回会话时原地恢复该会话标签栏的横向滚动位置
   useEffect(() => {

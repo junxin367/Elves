@@ -1,7 +1,8 @@
 import { ActionInput, ActionInputButton, Button, ConfirmDialog, Icon, Spinner, StateBlock, StateStage, cn } from "@elves/ui";
-import { type ClipboardEvent, type FormEvent, type ReactNode, Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
+import { type ClipboardEvent, type FormEvent, type ReactNode, type RefObject, Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import type { SettingsRuntimeBridge } from "../pages/settings/runtimeBridge";
 import { ACCESS_KEY_PATTERN, type AuthControllerState } from "./runtime/authController";
+import { SettingsStage, useSettingsStageTransition } from "./shell/SettingsStage";
 
 const LazySettingsPage = lazy(() => import("../pages/settings/index").then(mod => ({ default: mod.SettingsPage })));
 const LOGIN_LOCKED_POLL_MS = 5_000;
@@ -44,6 +45,45 @@ function LoginCard({ description, children }: { readonly description?: string; r
   );
 }
 
+/** 登录页离线设置的手机覆盖层判定：与基线 dialog.js:557 同口径（Android 容器，或 <=760px / 粗指针无悬停），媒体变化时同步。 */
+const LOGIN_SETTINGS_MOBILE_MEDIA = "(max-width: 760px), (hover: none) and (pointer: coarse)";
+
+function useLoginSettingsMobileOverlay(isAndroidContainer: boolean): boolean {
+  const [mediaMatches, setMediaMatches] = useState(() => typeof window !== "undefined" && window.matchMedia?.(LOGIN_SETTINGS_MOBILE_MEDIA)?.matches === true);
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const media = window.matchMedia?.(LOGIN_SETTINGS_MOBILE_MEDIA);
+    if (!media) return;
+    const sync = () => setMediaMatches(media.matches);
+    sync();
+    media.addEventListener?.("change", sync);
+    return () => media.removeEventListener?.("change", sync);
+  }, []);
+  return isAndroidContainer || mediaMatches;
+}
+
+/**
+ * 登录页离线设置开关与手机滑入 / 滑出过渡（对齐基线 login.js:494-535）：
+ * 用户要求手机端进入设置 220ms 滑入期间登录页保持可见（inert），滑入结束后再隐藏；返回滑出开始时立即恢复登录页可见，避免露出空白。
+ */
+function useLoginOfflineSettings(isAndroidContainer: boolean, settingsBtnRef: RefObject<HTMLButtonElement | null>) {
+  const [open, setOpen] = useState(false);
+  const mobile = useLoginSettingsMobileOverlay(isAndroidContainer);
+  const stage = useSettingsStageTransition();
+  const { beginEnter, settle } = stage;
+  const openSettings = useCallback(() => {
+    setOpen(true);
+    if (mobile) beginEnter();
+    else settle();
+  }, [beginEnter, mobile, settle]);
+  const closeSettings = useCallback(() => {
+    setOpen(false);
+    settle();
+    queueMicrotask(() => settingsBtnRef.current?.focus({ preventScroll: true }));
+  }, [settingsBtnRef, settle]);
+  return { open, mobile, stage, openSettings, closeSettings, loginHidden: open && stage.transition === null };
+}
+
 /**
  * Elves 登录与连接恢复根视图：
  * - 桌面本机端（isDesktopClient）严格禁止展示远程访问密钥或远程地址表单，仅在初始化/恢复失败时展示具体原因与「重试」；
@@ -52,6 +92,7 @@ function LoginCard({ description, children }: { readonly description?: string; r
 export function LoginScreen({
   authState,
   isDesktopClient,
+  isAndroidContainer = false,
   settingsRuntimeBridge,
   onSubmitAccessKey,
   onCheckLoginStatus,
@@ -65,10 +106,11 @@ export function LoginScreen({
   const [fieldError, setFieldError] = useState("");
   const [busyAction, setBusyAction] = useState<"retry" | "logout" | null>(null);
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
 
   const keyInputRef = useRef<HTMLInputElement | null>(null);
   const settingsBtnRef = useRef<HTMLButtonElement | null>(null);
+  const offlineSettings = useLoginOfflineSettings(isAndroidContainer, settingsBtnRef);
+  const settingsOpen = offlineSettings.open;
 
   const isNative = isDesktopClient || authState.mode === "native";
   const isLocked = !isNative && (authState.loginLocked || authState.phase === "locked");
@@ -116,11 +158,6 @@ export function LoginScreen({
       document.removeEventListener("visibilitychange", onVis);
     };
   }, [authState.authenticated, isLocked, isNative, onCheckLoginStatus]);
-
-  const handleCloseSettings = useCallback(() => {
-    setSettingsOpen(false);
-    queueMicrotask(() => settingsBtnRef.current?.focus({ preventScroll: true }));
-  }, []);
 
   const handleKeyPaste = (event: ClipboardEvent<HTMLInputElement>) => {
     if (isAuthenticating || isLocked || authState.authenticated) return;
@@ -200,10 +237,10 @@ export function LoginScreen({
   return (
     <div data-slot="elves-login-root" className={cn("relative flex h-full min-h-screen w-full bg-[var(--bg)] text-[var(--text)]", className)}>
       <div
-        hidden={settingsOpen}
+        hidden={offlineSettings.loginHidden}
         inert={settingsOpen ? true : undefined}
         aria-hidden={settingsOpen ? "true" : undefined}
-        className={cn("flex min-h-full w-full items-center justify-center px-4 py-8", settingsOpen ? "hidden" : "flex")}
+        className={cn("flex min-h-full w-full items-center justify-center px-4 py-8", offlineSettings.loginHidden ? "hidden" : "flex")}
       >
         {isRemoteReconnect ? (
           <LoginCard description="当前无法连接远程服务。">
@@ -307,7 +344,7 @@ export function LoginScreen({
                 size="sm"
                 // 对齐 6072e9be6 features.css:375：底部设置按钮图标随按钮文字 1em 等大缩放。
                 leadingIcon={<Icon name="settings" size="1em" />}
-                onClick={() => setSettingsOpen(true)}
+                onClick={offlineSettings.openSettings}
                 className="border-0 text-fg-secondary hover:bg-hover hover:text-fg"
               >
                 设置
@@ -318,7 +355,13 @@ export function LoginScreen({
       </div>
 
       {settingsOpen ? (
-        <main className="min-h-0 min-w-0 flex-1 overflow-y-auto bg-[var(--bg)]" data-slot="login-offline-settings">
+        <SettingsStage
+          className="min-h-0 min-w-0 flex-1 overflow-y-auto bg-[var(--bg)]"
+          data-slot="login-offline-settings"
+          mobile={offlineSettings.mobile}
+          entering={offlineSettings.stage.transition === "entering"}
+          onEnterSettled={offlineSettings.stage.settle}
+        >
           <Suspense
             fallback={
               <StateStage className="px-4">
@@ -326,9 +369,15 @@ export function LoginScreen({
               </StateStage>
             }
           >
-            <LazySettingsPage fromLogin={true} runtimeBridge={settingsRuntimeBridge} onBack={handleCloseSettings} />
+            <LazySettingsPage
+              fromLogin={true}
+              mobileOverlay={offlineSettings.mobile}
+              runtimeBridge={settingsRuntimeBridge}
+              onBeforeBack={offlineSettings.stage.beginLeave}
+              onBack={offlineSettings.closeSettings}
+            />
           </Suspense>
-        </main>
+        </SettingsStage>
       ) : null}
 
       <ConfirmDialog

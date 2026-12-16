@@ -73,9 +73,12 @@ const ICON_GLYPHS = {
   chevronDown: <path d="m6 9 6 6 6-6" />,
   chevronRight: <path d="m9 6 6 6-6 6" />,
   chevronLeft: <path d="m15 18-6-6 6-6" />,
+  // 用户确认过程行运行态微动效（6072e9be6 ui/icons.js:64）：柔焦放大镜内芯微光 .search-lens-glint 静态与终态隐藏（opacity=0），
+  // 仅在 .command-group[data-running="true"] 期间由 motion-conversation.css 的 search-lens-glint 关键帧呼吸；隐藏写成属性，管理器等未导入会话样式的入口也保持静态外观不变。
   search: (
     <>
       <circle cx={10.5} cy={10.5} r={6.5} />
+      <circle className="search-lens-glint" cx={10.5} cy={10.5} r={2.6} fill="currentColor" stroke="none" opacity={0} />
       <path d="m16 16 5 5" />
     </>
   ),
@@ -150,11 +153,12 @@ const ICON_GLYPHS = {
     </>
   ),
   gitBranch: GIT_BRANCH_GLYPH,
+  // 用户确认过程行运行态微动效（6072e9be6 ui/icons.js:155）：终端光标 .terminal-cursor 在运行态呼吸，静态外观不变。
   terminal: (
     <>
       <rect x={3} y={4} width={18} height={16} rx={3} />
       <path d="m7 9 3 3-3 3" />
-      <path d="M13 15h4" />
+      <path className="terminal-cursor" d="M13 15h4" />
     </>
   ),
   sparkles: (
@@ -163,11 +167,12 @@ const ICON_GLYPHS = {
       <path d="M5 3v4M3 5h4M19 17v4M17 19h4" />
     </>
   ),
+  // 用户确认过程行运行态微动效（6072e9be6 ui/icons.js:160）：赤道线 0.68 不透明度、经线 .globe-meridian 在运行态扫光呼吸。
   globe: (
     <>
       <circle cx={12} cy={12} r={9} />
-      <path d="M3 12h18" />
-      <path d="M12 3c5 5 5 13 0 18-5-5-5-13 0-18Z" />
+      <path d="M3 12h18" opacity={0.68} />
+      <path className="globe-meridian" d="M12 3c5 5 5 13 0 18-5-5-5-13 0-18Z" />
     </>
   ),
   shield: (
@@ -561,10 +566,11 @@ const ICON_GLYPHS = {
   retry: REFRESH_GLYPH,
   thinking: (
     <>
-      <circle className="thinking-bulb-core" cx={12} cy={10} r={3.6} fill="currentColor" stroke="none" />
+      {/* 用户确认方案 A（过程行）+ 柔光呼吸思考灯泡：静态态隐藏内芯微光（opacity=0），仅运行态由 motion-conversation.css 呼吸。 */}
+      <circle className="thinking-bulb-core" cx={12} cy={10} r={3.6} fill="currentColor" stroke="none" opacity={0} />
       <path d="M12 3.5a6.5 6.5 0 0 0-3.8 11.77c.53.4.8.95.8 1.56V17.5h6v-.67c0-.61.27-1.16.8-1.56A6.5 6.5 0 0 0 12 3.5Z" />
       <path d="M9.5 20.5h5" />
-      <path className="thinking-bulb-spark" d="M12 8.2v3.6M10.2 10h3.6" strokeWidth={1.5} />
+      <path className="thinking-bulb-spark" d="M12 8.2v3.6M10.2 10h3.6" strokeWidth={1.5} opacity={0} />
     </>
   ),
   toolModules: (
@@ -578,7 +584,8 @@ const ICON_GLYPHS = {
     <>
       <path d="M8.5 6V5a2 2 0 0 1 2-2h7.5a2 2 0 0 1 2 2v10.5a2 2 0 0 1-2 2h-1" />
       <rect x={4.5} y={6.5} width={12} height={14.5} rx={2.2} />
-      <path className="skill-card-glow" d={SKILL_STAR_D} fill="currentColor" stroke="none" />
+      {/* 用户确认方案 J1：静态与终态隐藏中央柔光晕（opacity=0），仅运行态星辉柔呼吸。 */}
+      <path className="skill-card-glow" d={SKILL_STAR_D} fill="currentColor" stroke="none" opacity={0} />
       <path className="skill-card-star" d={SKILL_STAR_D} />
     </>
   ),

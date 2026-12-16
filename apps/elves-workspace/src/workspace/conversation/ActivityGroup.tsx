@@ -192,7 +192,14 @@ function ActivityStepItemDetails({
         </span>
         <strong className="shrink-0 font-medium text-fg">{summaryPrefix}</strong>
         {summaryMeta ? (
-          <span className={cn("min-w-0 flex-1 truncate text-muted", kind === "command" && "font-mono text-[length:var(--code-font-size,12px)]")}>
+          // 6072e9be6 items.js:252：运行中的工具描述带 working-label 文字流光（样式见 motion-conversation.css），完成后恢复静态弱色。
+          <span
+            className={cn(
+              "min-w-0 flex-1 truncate text-muted",
+              kind === "command" && "font-mono text-[length:var(--code-font-size,12px)]",
+              isRunning && "working-label",
+            )}
+          >
             {summaryMeta}
           </span>
         ) : (
@@ -413,6 +420,32 @@ function useActivitySmoothedDisplay({
   return { committed: displayState.committed ?? targetPresentation, exitingGhost, enteringActive };
 }
 
+// 用户确认方案 A（折叠过程行渐缓与柔和过渡，6072e9be6 activity.js COMMAND_GROUP_ICON_CLEANUP_MS=160）：
+// 摘要行图标变化时，旧图标以 command-group-icon-out（130ms 缩小淡出）退场，新图标以 command-group-icon-in（170ms 放大淡入）入场，
+// 两者叠放在同一 16px 槽位；160ms 后清理旧图标。减少动态效果或页面在后台时直接替换，不播放过渡（与标题交叉淡入的降级条件一致）。
+const COMMAND_GROUP_ICON_CLEANUP_MS = 160;
+
+function CommandGroupStateIcon({ name, reducedMotion }: { readonly name: IconName; readonly reducedMotion: boolean }) {
+  const [state, setState] = useState<{ readonly current: IconName; readonly ghost: IconName | null }>({ current: name, ghost: null });
+  if (state.current !== name) {
+    // 渲染期同步派生：新旧图标在同一帧并存，避免先出现新图标、再补播放动画造成闪一下。
+    const animate = !reducedMotion && !(typeof document !== "undefined" && document.hidden);
+    setState({ current: name, ghost: animate ? state.current : null });
+  }
+  const ghost = state.current === name ? state.ghost : null;
+  useEffect(() => {
+    if (!ghost) return undefined;
+    const timer = setTimeout(() => setState(prev => (prev.ghost ? { current: prev.current, ghost: null } : prev)), COMMAND_GROUP_ICON_CLEANUP_MS);
+    return () => clearTimeout(timer);
+  }, [ghost]);
+  return (
+    <>
+      {ghost ? <Icon key={`ghost:${ghost}`} name={ghost} size={16} className="is-exiting pointer-events-none" /> : null}
+      <Icon key={`current:${name}`} name={name} size={16} className={ghost ? "is-entering" : undefined} />
+    </>
+  );
+}
+
 /** 第 2 层过程步级分组折叠容器（<details class="command-group">，保留 420ms/320ms/180ms 节流与 T-D6 选区边界）。 */
 function CommandGroupBlock({
   steps,
@@ -472,9 +505,14 @@ function CommandGroupBlock({
           "select-none [-webkit-user-select:none] hover:bg-hover/60 [&::-webkit-details-marker]:hidden",
         )}
       >
-        <span className="command-group-state inline-flex h-4 w-4 shrink-0 items-center justify-center text-muted" aria-hidden="true">
-          {/* 对齐 6072e9be6 conversation.css:620,623：命令组运行态 Spinner 12px，非运行态图标 16px。 */}
-          {committed.active ? <Spinner size={12} data-icon="sessionActive" /> : <Icon name={mapPresentationIcon(committed.icon)} size={16} />}
+        {/* 用户确认正文过程图标运行态微动效（6072e9be6 activity.js:105-135）：摘要行始终显示当前步骤的语义图标，运行中由
+            motion-conversation.css 的 .command-group[data-running="true"] 规则让灯泡、终端光标、地球、技能卡等克制呼吸，结束态回归静态线框；
+            不再用 12px 星轨彗星替代语义图标（星轨彗星只属于第 3 层工具明细的 .tool-state）。新旧图标叠放同一 16px 槽位交叉淡入淡出。 */}
+        <span
+          className="command-group-state relative grid h-4 w-4 shrink-0 place-items-center text-muted [&>*]:col-start-1 [&>*]:row-start-1"
+          aria-hidden="true"
+        >
+          <CommandGroupStateIcon name={mapPresentationIcon(committed.icon)} reducedMotion={reducedMotion} />
         </span>
 
         <span className="command-group-title-stage relative flex min-w-0 flex-1 items-center overflow-hidden">
@@ -503,7 +541,8 @@ function CommandGroupBlock({
             className={cn(
               "command-group-title block min-w-0 truncate transition-opacity ease-out motion-reduce:transition-none",
               enteringActive ? "opacity-0" : "opacity-100",
-              committed.active ? "text-fg" : "text-fg-secondary",
+              // 运行中标题使用 working-label 文字流光（6072e9be6 activity.js:143），底色 var(--muted)，减少动态效果时由样式回退为继承色。
+              committed.active ? "working-label" : "text-fg-secondary",
             )}
           >
             {committed.text}
@@ -626,6 +665,8 @@ export function ActivityGroup({
                     key={block.id}
                     data-step-id={block.step.id}
                     data-step-kind="skill"
+                    // 技能读取行运行态由 data-running 驱动星辉柔呼吸（6072e9be6 conversation.css:650-651 的 .skill-read-item.running），终态静态。
+                    data-running={block.step.status === "running" || block.step.status === "inProgress" ? "true" : "false"}
                     className="skill-read-item flex items-center gap-1.5 px-1.5 py-1 text-[length:var(--control-font-size-sm,12px)] text-fg-secondary"
                   >
                     {/* 对齐 6072e9be6 conversation.css:686-687：技能读取行双层技能卡图标固定 16px。 */}

@@ -1,0 +1,632 @@
+/*
+ * 会话正文与输入区动效（流式文字、思考/工作中指示、命令分组切换、运行态图标微动效、压缩、滚动加载点等）：
+ * 对齐 6072e9be6 assets/harness/styles/conversation.css 中 working-shimmer / command-group-* / thinking-bulb-* / compaction-converge-* 等规则，
+ * 由 workspace-app.css 导入。
+ *
+ * 用户要求（2026-12-16）：检查并补齐整个 UI 的动画规则，新旧动画口径以基线 6072e9be6 为准；产品规范见
+ * docs/product-standards/core/product-behavior.md 第 66 行（过程行渐缓与柔和淡换）、第 92 行（过程运行态克制微动效）与 DESIGN.md 第 8 章。
+ * 必须保留的约束：
+ * 1. 运行态微动效只在 .command-group[data-running="true"] / .skill-read-item[data-running="true"] 期间呈现，结束态立即回归纯净静态线框；
+ * 2. 全部动画在 prefers-reduced-motion: reduce 下关闭（流光文字回退为继承色，技能卡保留静态柔光）；
+ * 3. 运行中图标颜色规则放在 overrides 层，才能压过组件上的 text-muted 等工具类（utilities 层）而不使用 !important。
+ */
+
+/* 流光所需的 @property --working-shimmer-progress 已由 assets/harness/styles/tokens.css:36 顶层注册（随 /style.css 加载），此处不重复注册。 */
+
+@layer features {
+  /*
+   * 用户要求会话内容流光每行统一只显示单个流光，长行首尾呼应、短行避免过于频繁（6072e9be6 conversation.css:560-575）：
+   * 1. 保留底色 var(--muted) + 经明暗可读性校正的 var(--accent-text, var(--accent)) 轻主题微光 9 色标钟形波束；
+   * 2. 以 @property --working-shimmer-progress (0 -> 1, 2.5s linear) 驱动双层 no-repeat 固定宽度光束（--working-shimmer-beam: 11em），
+   *    动态波长 P = max(元素宽度 W = 100% + 11em, 最小周期 --working-shimmer-min-cycle = 40em)：短行与常规中等行（W <= 29em）副层始终处于视口外，
+   *    整行严格单流光并保留最小休止间隔；长行主段 84%+ 仅显示单个流光，仅在行尾淡出瞬间由行首无缝淡入；
+   * 3. 102deg 倾角左右各留 8%（0.88em）纯透明缓冲避免边缘硬切；保持 color: var(--muted) + -webkit-text-fill-color: transparent 防止 WebKit 省略号隐形。
+   */
+  .working-label {
+    --working-shimmer-beam: 11em;
+    --working-shimmer-min-cycle: 40em;
+    --working-shimmer-peak: color-mix(in srgb, color-mix(in srgb, var(--text) 72%, #000) 80%, var(--accent-text, var(--accent)));
+    --working-shimmer-mid: color-mix(
+      in srgb,
+      color-mix(in srgb, var(--text) 56%, transparent) 66%,
+      color-mix(in srgb, var(--accent-text, var(--accent)) 44%, transparent)
+    );
+    --working-shimmer-soft: color-mix(in srgb, var(--accent-text, var(--accent)) 18%, transparent);
+    --working-shimmer-wave: linear-gradient(
+      102deg,
+      transparent 0%,
+      transparent 8%,
+      var(--working-shimmer-soft) 22%,
+      var(--working-shimmer-mid) 36%,
+      var(--working-shimmer-peak) 50%,
+      var(--working-shimmer-mid) 64%,
+      var(--working-shimmer-soft) 78%,
+      transparent 92%,
+      transparent 100%
+    );
+    background-color: var(--muted);
+    background-image: var(--working-shimmer-wave), var(--working-shimmer-wave);
+    background-size:
+      var(--working-shimmer-beam) 100%,
+      var(--working-shimmer-beam) 100%;
+    background-repeat: no-repeat, no-repeat;
+    background-position:
+      calc(var(--working-shimmer-progress) * max(100% + var(--working-shimmer-beam), var(--working-shimmer-min-cycle)) - var(--working-shimmer-beam)) 0,
+      calc((var(--working-shimmer-progress) + 1) * max(100% + var(--working-shimmer-beam), var(--working-shimmer-min-cycle)) - var(--working-shimmer-beam)) 0;
+    background-clip: text;
+    -webkit-background-clip: text;
+    color: var(--muted);
+    -webkit-text-fill-color: transparent;
+    animation: working-shimmer 2.5s linear infinite;
+  }
+
+  /* 渲染性能隔离（6072e9be6 features.css:2263-2264）：单行流光限制在独立小合成/绘制边界，防止每帧污染整个消息滚动纹理层；
+   * 事件行标签只提升合成层，不加 contain:paint，避免裁切双侧渐变横线的内联布局。 */
+  :is(.command-group-title, .thinking-status, .tool-description).working-label {
+    contain: style paint;
+    transform: translateZ(0);
+  }
+
+  .transcript-event-label.working-label {
+    transform: translateZ(0);
+  }
+
+  .working-label::selection,
+  .working-label *::selection {
+    -webkit-text-fill-color: var(--selection-text);
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]):not(.light) .working-label {
+      --working-shimmer-peak: color-mix(in srgb, color-mix(in srgb, var(--text) 35%, #fff) 84%, var(--accent-text, var(--accent)));
+      --working-shimmer-mid: color-mix(
+        in srgb,
+        color-mix(in srgb, #fff 54%, transparent) 68%,
+        color-mix(in srgb, var(--accent-text, var(--accent)) 44%, transparent)
+      );
+      --working-shimmer-soft: color-mix(in srgb, var(--accent-text, var(--accent)) 22%, transparent);
+    }
+  }
+
+  :root[data-theme="dark"] .working-label,
+  .dark .working-label {
+    --working-shimmer-peak: color-mix(in srgb, color-mix(in srgb, var(--text) 35%, #fff) 84%, var(--accent-text, var(--accent)));
+    --working-shimmer-mid: color-mix(
+      in srgb,
+      color-mix(in srgb, #fff 54%, transparent) 68%,
+      color-mix(in srgb, var(--accent-text, var(--accent)) 44%, transparent)
+    );
+    --working-shimmer-soft: color-mix(in srgb, var(--accent-text, var(--accent)) 22%, transparent);
+  }
+
+  @keyframes working-shimmer {
+    from {
+      --working-shimmer-progress: 0;
+    }
+    to {
+      --working-shimmer-progress: 1;
+    }
+  }
+
+  /*
+   * 用户确认方案 A（折叠过程行渐缓与柔和过渡，6072e9be6 conversation.css:620-630,666-669）：
+   * 摘要行图标变化时旧图标 130ms 缩小淡出、新图标 170ms 放大淡入，叠放在同一 16px 槽位；标题交叉淡入淡出由 ActivityGroup 的 opacity 过渡承担。
+   */
+  .command-group-state > svg.is-entering {
+    animation: command-group-icon-in 170ms ease-out both;
+  }
+
+  .command-group-state > svg.is-exiting {
+    pointer-events: none;
+    animation: command-group-icon-out 130ms ease-out forwards;
+  }
+
+  @keyframes command-group-icon-in {
+    from {
+      opacity: 0;
+      transform: scale(0.92);
+    }
+    to {
+      opacity: 1;
+      transform: scale(1);
+    }
+  }
+
+  @keyframes command-group-icon-out {
+    from {
+      opacity: 0.85;
+      transform: scale(1);
+    }
+    to {
+      opacity: 0;
+      transform: scale(0.92);
+    }
+  }
+
+  /*
+   * 用户确认正文过程图标运行态微动效（6072e9be6 conversation.css:640-662）：#3 柔光思考灯泡 / #5 呼吸终端光标 / #6 扫光地球与柔焦放大镜 /
+   * #7 工具模块呼吸 / 方案 J 双层技能卡 J1 星辉柔呼吸。内芯微光静态与终态隐藏（Icon.tsx 以 opacity=0 属性实现），
+   * 仅在 .command-group[data-running="true"] 或 .skill-read-item[data-running="true"] 期间呈现克制微呼吸；
+   * 运行态颜色统一取 --session-status-active，新版以 data-running 取代旧版 .running 类。
+   */
+  .command-group[data-running="true"] .thinking-bulb-core {
+    fill: var(--session-status-active);
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: thinking-bulb-core 1.85s ease-in-out infinite;
+  }
+
+  .command-group[data-running="true"] .thinking-bulb-spark {
+    stroke: var(--session-status-active);
+    animation: thinking-bulb-spark 1.85s ease-in-out infinite;
+  }
+
+  .command-group[data-running="true"] .terminal-cursor {
+    stroke: var(--session-status-active);
+    stroke-width: 1.85;
+    animation: terminal-cursor-pulse 1.05s ease-in-out infinite;
+  }
+
+  .command-group[data-running="true"] .globe-meridian {
+    stroke: var(--session-status-active);
+    stroke-dasharray: 14 14;
+    animation: globe-meridian-scan 1.75s linear infinite;
+  }
+
+  .command-group[data-running="true"] .search-lens-glint {
+    fill: var(--session-status-active);
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: search-lens-glint 1.4s ease-in-out infinite;
+  }
+
+  .command-group[data-running="true"] .tool-mod-a {
+    stroke: var(--session-status-active);
+    animation: tool-mod-pulse-a 1.25s ease-in-out infinite;
+  }
+
+  .command-group[data-running="true"] .tool-mod-b {
+    animation: tool-mod-pulse-b 1.25s ease-in-out infinite;
+  }
+
+  :is(.command-group, .skill-read-item)[data-running="true"] .skill-card-glow {
+    fill: var(--session-status-active);
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: skill-card-glow 1.75s ease-in-out infinite;
+  }
+
+  :is(.command-group, .skill-read-item)[data-running="true"] .skill-card-star {
+    stroke: var(--session-status-active);
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: skill-card-star 1.75s ease-in-out infinite;
+  }
+
+  @keyframes thinking-bulb-core {
+    0%,
+    100% {
+      opacity: 0.16;
+      transform: scale(0.86);
+    }
+    50% {
+      opacity: 0.56;
+      transform: scale(1.06);
+    }
+  }
+
+  @keyframes thinking-bulb-spark {
+    0%,
+    100% {
+      opacity: 0.24;
+    }
+    50% {
+      opacity: 0.95;
+    }
+  }
+
+  @keyframes terminal-cursor-pulse {
+    0%,
+    100% {
+      opacity: 0.16;
+    }
+    45%,
+    65% {
+      opacity: 1;
+    }
+  }
+
+  /* 避免动画 stroke-dashoffset 触发每帧主线程 SVG 路径重光栅化，保留虚线造型并改为纯 opacity 合成器呼吸（6072e9be6 conversation.css:655）。 */
+  @keyframes globe-meridian-scan {
+    0%,
+    100% {
+      opacity: 0.38;
+    }
+    50% {
+      opacity: 1;
+    }
+  }
+
+  @keyframes search-lens-glint {
+    0%,
+    100% {
+      opacity: 0.24;
+      transform: scale(0.82);
+    }
+    50% {
+      opacity: 0.96;
+      transform: scale(1.08);
+    }
+  }
+
+  @keyframes tool-mod-pulse-a {
+    0%,
+    100% {
+      opacity: 0.4;
+    }
+    50% {
+      opacity: 1;
+    }
+  }
+
+  @keyframes tool-mod-pulse-b {
+    0%,
+    100% {
+      opacity: 1;
+    }
+    50% {
+      opacity: 0.4;
+    }
+  }
+
+  @keyframes skill-card-glow {
+    0%,
+    100% {
+      opacity: 0.14;
+      transform: scale(0.82);
+    }
+    50% {
+      opacity: 0.55;
+      transform: scale(1.16);
+    }
+  }
+
+  @keyframes skill-card-star {
+    0%,
+    100% {
+      opacity: 0.42;
+      transform: scale(0.92);
+    }
+    50% {
+      opacity: 1;
+      transform: scale(1.06);
+    }
+  }
+
+  /* 用户确认上下文压缩采用上下收敛箭头 + 中央摘要线，进行中向中央轻盈收拢呼吸，结束后回归静态 muted（6072e9be6 conversation.css:545-552）。 */
+  .context-compaction[role="status"] .compaction-arrow-top {
+    animation: compaction-converge-top 1.35s ease-in-out infinite;
+  }
+
+  .context-compaction[role="status"] .compaction-arrow-bottom {
+    animation: compaction-converge-bottom 1.35s ease-in-out infinite;
+  }
+
+  .context-compaction[role="status"] .compaction-mid-bar {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: compaction-converge-mid 1.35s ease-in-out infinite;
+  }
+
+  @keyframes compaction-converge-top {
+    0%,
+    100% {
+      transform: translateY(-0.8px);
+      opacity: 0.55;
+    }
+    50% {
+      transform: translateY(1.4px);
+      opacity: 1;
+    }
+  }
+
+  @keyframes compaction-converge-bottom {
+    0%,
+    100% {
+      transform: translateY(0.8px);
+      opacity: 0.55;
+    }
+    50% {
+      transform: translateY(-1.4px);
+      opacity: 1;
+    }
+  }
+
+  @keyframes compaction-converge-mid {
+    0%,
+    100% {
+      opacity: 0.55;
+      transform: scaleX(0.9);
+    }
+    50% {
+      opacity: 1;
+      transform: scaleX(1.04);
+    }
+  }
+
+  /*
+   * 用户确认优化 A（流体弹性波浪三点，6072e9be6 conversation.css:484-489）：消息区「回到底部」圆钮在会话运行中显示三点，
+   * 保留 3.5px 匀称比例，弹性抛物线位移与 0.84↔1.16 呼吸缩放，三点依次错峰 0.15s。
+   */
+  .scroll-working-dots > span {
+    animation: scroll-working-dot 1.32s cubic-bezier(0.36, 0.07, 0.19, 0.97) infinite;
+  }
+
+  .scroll-working-dots > span:nth-child(2) {
+    animation-delay: 0.15s;
+  }
+
+  .scroll-working-dots > span:nth-child(3) {
+    animation-delay: 0.3s;
+  }
+
+  @keyframes scroll-working-dot {
+    0%,
+    68%,
+    100% {
+      opacity: 0.3;
+      transform: translateY(0.6px) scale(0.84);
+    }
+    30% {
+      opacity: 1;
+      transform: translateY(-2.8px) scale(1.16);
+    }
+    52% {
+      opacity: 0.56;
+      transform: translateY(0.9px) scale(0.94);
+    }
+  }
+
+  /*
+   * 用户要求（2026-12-16，补齐用户消息导航、输入区、审批、引用定位与流式淡入动效）：
+   * 对齐 6072e9be6 features.css:2120,2128,2152-2153 与 conversation.css:76,100,1421-1423,1442-1587,1646-1766。
+   * 注意 .user-msg-nav-preview 本身通过 Tailwind -translate-y-1/2 使用独立 translate 属性居中，
+   * 按 DESIGN.md 99.3 使用独立 scale 属性避免覆写垂直居中。
+   */
+  .user-msg-nav-bar {
+    transition:
+      width 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      height 160ms ease,
+      background-color 160ms ease;
+  }
+
+  .user-msg-nav-preview {
+    transform-origin: left center;
+    animation: user-msg-nav-preview-in var(--motion-enter-ms, 220ms) var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1)) both;
+  }
+
+  .user-msg-nav-flash {
+    animation: user-msg-nav-flash-pulse 1.4s ease-out;
+  }
+
+  @keyframes user-msg-nav-preview-in {
+    from {
+      opacity: 0;
+      scale: var(--motion-scale-from, 0.96);
+    }
+    to {
+      opacity: 1;
+      scale: 1;
+    }
+  }
+
+  @keyframes user-msg-nav-flash-pulse {
+    0% {
+      box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent-indicator, var(--accent)) 0%, transparent);
+    }
+    18% {
+      box-shadow:
+        0 0 0 2px color-mix(in srgb, var(--accent-indicator, var(--accent)) 72%, transparent),
+        0 0 14px color-mix(in srgb, var(--accent-indicator, var(--accent)) 28%, transparent);
+    }
+    100% {
+      box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent-indicator, var(--accent)) 0%, transparent);
+    }
+  }
+
+  .composer {
+    transition:
+      border-color 200ms ease-out,
+      box-shadow 200ms ease-out;
+  }
+
+  .composer .prompt-editor {
+    transition:
+      height 240ms cubic-bezier(0.22, 1, 0.36, 1),
+      min-height 240ms cubic-bezier(0.22, 1, 0.36, 1),
+      max-height 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .composer-dock-stage.is-qa-overlap > .composer-context > * {
+    transition: opacity 150ms ease;
+  }
+
+  .approval-expanded-wrap,
+  .approval-pill-wrap {
+    transition:
+      grid-template-rows 240ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 180ms ease,
+      margin-bottom 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .approval-collapsed-pill {
+    transition:
+      background-color 140ms ease,
+      border-color 140ms ease;
+  }
+
+  .approval-step-auto-bar {
+    transform-origin: left center;
+    animation: approval-step-auto-shrink 3s linear forwards;
+  }
+
+  @keyframes approval-step-auto-shrink {
+    from {
+      transform: scaleX(1);
+    }
+    to {
+      transform: scaleX(0);
+    }
+  }
+
+  .inline-quote,
+  .message-inline-quote,
+  .quote-pill,
+  .message-quote-line,
+  .message-quote-chip {
+    transition:
+      border-color 120ms ease,
+      background-color 120ms ease;
+  }
+
+  .quote-selection-toolbar,
+  .quote-preview-popover {
+    transition:
+      opacity 120ms ease,
+      transform 120ms ease;
+  }
+
+  .quote-locate-pulse {
+    animation: quote-locate-highlight 1.5s ease-out;
+  }
+
+  @keyframes quote-locate-highlight {
+    0% {
+      box-shadow: 0 0 0 2px var(--accent-indicator);
+      background-color: color-mix(in srgb, var(--accent-soft) 75%, transparent);
+    }
+    100% {
+      box-shadow: 0 0 0 0 transparent;
+      background-color: transparent;
+    }
+  }
+
+  .stream-token-fade {
+    display: inline;
+    animation: stream-token-fade-in var(--duration-stream-fade, 350ms) cubic-bezier(0.37, 0.55, 0.86, 0.88) both;
+  }
+
+  @keyframes stream-token-fade-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  .subagent-pulse-dot {
+    animation: subagent-pulse-dot 1.6s ease-in-out infinite;
+  }
+
+  @keyframes subagent-pulse-dot {
+    0%,
+    100% {
+      opacity: 1;
+    }
+    50% {
+      opacity: 0.35;
+    }
+  }
+
+  @keyframes mcp-scan {
+    0% {
+      transform: translateX(-120%);
+    }
+    100% {
+      transform: translateX(360%);
+    }
+  }
+
+  /* 减少动态效果：流光文字回退为继承色，图标微动效全部关闭，技能卡保留静态柔光（6072e9be6 conversation.css:608,662,682）。 */
+  @media (prefers-reduced-motion: reduce) {
+    .working-label {
+      background: none;
+      background-clip: border-box;
+      -webkit-background-clip: border-box;
+      color: var(--muted);
+      -webkit-text-fill-color: currentColor;
+      animation: none;
+    }
+
+    .command-group-title.working-label {
+      color: inherit;
+    }
+
+    .command-group-state > svg.is-entering,
+    .command-group-state > svg.is-exiting,
+    .command-group[data-running="true"] :is(.thinking-bulb-core, .thinking-bulb-spark, .terminal-cursor, .globe-meridian, .search-lens-glint, .tool-mod-a, .tool-mod-b),
+    .context-compaction[role="status"] :is(.compaction-arrow-top, .compaction-arrow-bottom, .compaction-mid-bar),
+    .scroll-working-dots > span,
+    .user-msg-nav-preview,
+    .user-msg-nav-flash,
+    .quote-locate-pulse,
+    .subagent-pulse-dot {
+      animation: none;
+    }
+
+    .stream-token-fade {
+      animation: none;
+      opacity: 1;
+    }
+
+    .approval-step-auto-bar {
+      animation: none;
+      display: none;
+    }
+
+    .user-msg-nav-bar,
+    .composer,
+    .composer .prompt-editor,
+    .composer-dock-stage.is-qa-overlap > .composer-context > *,
+    .approval-expanded-wrap,
+    .approval-pill-wrap,
+    .approval-collapsed-pill,
+    .inline-quote,
+    .message-inline-quote,
+    .quote-pill,
+    .message-quote-line,
+    .message-quote-chip,
+    .quote-selection-toolbar,
+    .quote-preview-popover {
+      transition: none;
+    }
+
+    .command-group-state > svg.is-exiting {
+      display: none;
+    }
+
+    :is(.command-group, .skill-read-item)[data-running="true"] .skill-card-glow {
+      animation: none;
+      opacity: 0.28;
+    }
+
+    :is(.command-group, .skill-read-item)[data-running="true"] .skill-card-star {
+      animation: none;
+      opacity: 1;
+    }
+  }
+}
+
+@layer overrides {
+  /* 压缩进行中图标取运行态状态色（6072e9be6 conversation.css:545）；放在 overrides 层才能压过组件上的 text-muted 工具类。 */
+  .context-compaction[role="status"] .transcript-event-icon {
+    color: var(--session-status-active);
+    opacity: 1;
+  }
+
+  /* 技能读取行运行中卡片本体提亮至次主色（6072e9be6 conversation.css:679），由中央四芒星触发 J1 星辉柔呼吸。 */
+  .skill-read-item[data-running="true"] > svg {
+    color: var(--text-secondary, var(--text));
+  }
+}

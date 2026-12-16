@@ -937,10 +937,16 @@ test("源码守卫：SettingsPage 满足 4 组 12 子页架构、1000px 上限�
     }
   }
 
-  // 手机端保留顶部关闭按钮 .appearance-close，不提供返回箭头
+  // 手机端保留顶部关闭按钮 .appearance-close，不提供返回箭头；显示条件改由 mobileOverlay 显式传入（基线 data-settings-mobile 由宿主写入）
   assert.match(navSidebarSource, /appearance-close/, "手机端顶部必须保留 .appearance-close 关闭按钮");
   assert.match(navSidebarSource, /aria-label="关闭"/, "关闭按钮无障碍名称须对齐基线「关闭」");
   assert.equal(navSidebarSource.includes("settings-back-button"), false, "手机端设置页不得提供返回箭头按钮");
+  assert.match(navSidebarSource, /showBackAction && mobileOverlay \?/, "关闭按钮须仅在手机覆盖层显示，不得依赖无人写入的祖先选择器");
+  assert.match(navSidebarSource, /fromLogin && !mobileOverlay \?/, "手机覆盖层从登录进入时须显示「设置」标题与关闭按钮，不显示「返回登录」");
+  assert.match(pageSource, /closest\?\.\('\[data-settings-overlay\]\[data-settings-mobile="true"\]'\)/, "手机返回滑出须作用于宿主 SettingsStage 覆盖层节点");
+  // 基线 .appearance-nav-group 内导航项无额外间隙（桌面 34px / 手机 44px 行距），标题行高两端统一 32px
+  assert.equal(/data-nav-group=\{group\.id\} className="[^"]*\bgap-/.test(navSidebarSource), false, "导航分组内不得追加 gap，避免行距比基线多 2px");
+  assert.equal(navSidebarSource.includes("max-[760px]:leading-[28px]"), false, "手机端标题行高须保持基线 32px");
 
   // SettingReadonlyValue 36px 等高、自动压缩阈值隐藏左侧 cliPreview、权限迟到选择绑定 revision
   assert.match(settingRowSource, /min-h-9/, "SettingReadonlyValue 须对齐 36px 控件高度防止切换实例跳动");

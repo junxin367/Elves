@@ -281,7 +281,9 @@ function renderEventSymbol(kind: TranscriptEventLinePresentation["iconKind"]) {
   // 对齐 6072e9be6 conversation.css:534：会话时间线事件图标固定 14px。
   if (kind === "goalComplete") return <Icon name="check" size={14} className="transcript-event-icon shrink-0 text-success-text" />;
   if (kind === "closeCircle") return <Icon name="close" size={14} className="transcript-event-icon shrink-0 text-muted" />;
-  if (kind === "compaction") return <Icon name="sparkles" size={14} className="transcript-event-icon shrink-0 text-muted" />;
+  // 用户确认上下文压缩图标采用上下收敛箭头 + 中央摘要线（6072e9be6 ui/icons.js compaction）：压缩进行中（.context-compaction[role=status]）
+  // 由 motion-conversation.css 让上下箭头向中央轻盈收拢呼吸，结束后回归静态 muted；不再用 sparkles 代替。
+  if (kind === "compaction") return <Icon name="compaction" size={14} className="transcript-event-icon shrink-0 text-muted" />;
   if (kind === "play") return <Icon name="play" size={14} className="transcript-event-icon shrink-0 text-muted" />;
   if (kind === "terminal") return <Icon name="terminal" size={14} className="transcript-event-icon shrink-0 text-muted" />;
   return <Icon name="info" size={14} className="transcript-event-icon shrink-0 text-muted" />;
@@ -377,9 +379,8 @@ export function TranscriptEventLine({
       <span aria-hidden="true" className={cn("h-px flex-1 bg-gradient-to-r from-transparent", isGoalCompleted ? "to-success-text/40" : "to-line")} />
       <span className="relative inline-flex max-w-[80%] items-center gap-1.5">
         {renderEventSymbol(resolvedIcon)}
-        <span className={cn("transcript-event-label truncate", resolvedWorking && "working-label animate-pulse motion-reduce:animate-none")}>
-          {resolvedLabel}
-        </span>
+        {/* 6072e9be6 item-presentation.js:63：进行中事件标签使用 working-label 文字流光（motion-conversation.css），不再用整行 opacity 脉冲替代。 */}
+        <span className={cn("transcript-event-label truncate", resolvedWorking && "working-label")}>{resolvedLabel}</span>
         {resolvedDescription ? (
           <button
             type="button"

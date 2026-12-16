@@ -92,12 +92,8 @@ export function ScheduledTaskCard({
             <ScheduledBrandIcon backend={backend} size={14} />
           </span>
           <strong className={cn("min-w-0 break-words text-[0.96rem] font-semibold leading-[1.35]", isMuted ? "text-muted" : "text-fg")}>{task.name}</strong>
-          <Badge
-            variant={statusInfo.variant}
-            size="md"
-            dot
-            className={cn(statusInfo.pulse && "[&>span:first-child]:animate-pulse motion-reduce:[&>span:first-child]:animate-none")}
-          >
+          {/* 运行中圆点脉冲对齐 6072e9be6 features.css:46-47 的 scheduled-dot-pulse（1.6s 透明度 1→0.4 + 缩放 1→0.82，样式见 motion-shell.css），不再用 Tailwind animate-pulse 近似。 */}
+          <Badge variant={statusInfo.variant} size="md" dot data-pulse={statusInfo.pulse ? "true" : undefined}>
             {statusInfo.label}
           </Badge>
         </div>

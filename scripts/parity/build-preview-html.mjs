@@ -2,7 +2,7 @@
  * 生成/更新 `temp/parity-compare-preview.html`（零外部依赖，浏览器离线直开）。
  *
  * 读取 `temp/parity/<域>/report.json`，将全部对拍场景的旧版基准图（6072e9be6）、
- * 新版截图、红色差异图、差异像素数、占比与判读状态汇总到单一可交互 HTML 预览页，
+ * 新版截图、双色像素差异图（绿=旧版，红=新版）、差异像素数、占比与判读状态汇总到单一可交互 HTML 预览页，
  * 供用户在收尾时一次性快速核验所有「轻微差异待用户确认」及高亮/Diff 布局项。
  */
 
@@ -414,7 +414,8 @@ export function buildParityPreviewHtml({ parityRoot = PARITY_ROOT, outputPath = 
             '<div class="grid">' +
               '<figure><figcaption><span>基线 6072e9be6</span></figcaption><img loading="lazy" src="' + c.baselineSrc + '" alt="baseline" /></figure>' +
               '<figure><figcaption><span>新版实现</span></figcaption><img loading="lazy" src="' + c.candidateSrc + '" alt="candidate" /></figure>' +
-              '<figure><figcaption><span>像素差异图（红=差异，蓝=遮罩）</span></figcaption><img loading="lazy" src="' + (c.diffSrc || c.candidateSrc) + '" alt="diff" /></figure>' +
+              '<!-- 用户要求（2026-12-16）：像素差异图采用绿=旧版、红=新版双色标示 -->' +
+              '<figure><figcaption><span>像素差异图（<span style="color:#4ade80">绿=旧版</span>，<span style="color:#f87171">红=新版</span>，蓝=遮罩）</span></figcaption><img loading="lazy" src="' + (c.diffSrc || c.candidateSrc) + '" alt="diff" /></figure>' +
             '</div>' +
             renderStyleProbesHtml(c);
           sec.appendChild(card);

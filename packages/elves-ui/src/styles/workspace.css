@@ -13,6 +13,7 @@
 @import "tailwindcss/theme.css" layer(tokens);
 @import "tailwindcss/utilities.css" layer(utilities);
 @import "./theme.css";
+@import "./motion-overlays.css";
 @source "..";
 
 @layer reset {
@@ -220,6 +221,9 @@
     transition: opacity var(--motion-exit-ms, 165ms) var(--motion-ease-exit, cubic-bezier(0.4, 0, 1, 1));
   }
 
+  /* 对齐 6072e9be6 shared-ui.css:527-528（ui-modal-in / ui-modal-out）：
+   * 弹入 220ms Ease-Out（opacity 0→1，scale 0.96→1，translate 0 8px→0），
+   * 弹出 165ms Ease-In（opacity 1→0，scale 1→0.96，translate 0→0 6px）；采用独立 scale/translate 属性。 */
   .elves-dialog-popup {
     background: var(--bg);
     color: var(--text);
@@ -227,24 +231,29 @@
     border-radius: 14px;
     box-shadow: var(--confirmation-shadow);
     opacity: 1;
-    transform: scale(1);
+    scale: 1;
+    translate: 0 0;
     transition:
       opacity var(--motion-enter-ms, 220ms) var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1)),
-      transform var(--motion-enter-ms, 220ms) var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1));
+      scale var(--motion-enter-ms, 220ms) var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1)),
+      translate var(--motion-enter-ms, 220ms) var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1));
   }
 
   .elves-dialog-popup[data-starting-style] {
     opacity: 0;
-    transform: scale(var(--motion-scale-from, 0.96));
+    scale: var(--motion-scale-from, 0.96);
+    translate: 0 8px;
   }
 
   .elves-dialog-popup[data-ending-style] {
     opacity: 0;
-    transform: scale(var(--motion-scale-from, 0.96));
+    scale: var(--motion-scale-from, 0.96);
+    translate: 0 6px;
     pointer-events: none;
     transition:
       opacity var(--motion-exit-ms, 165ms) var(--motion-ease-exit, cubic-bezier(0.4, 0, 1, 1)),
-      transform var(--motion-exit-ms, 165ms) var(--motion-ease-exit, cubic-bezier(0.4, 0, 1, 1));
+      scale var(--motion-exit-ms, 165ms) var(--motion-ease-exit, cubic-bezier(0.4, 0, 1, 1)),
+      translate var(--motion-exit-ms, 165ms) var(--motion-ease-exit, cubic-bezier(0.4, 0, 1, 1));
   }
 
   /* DESIGN.md 第 57 条：Tooltip 主题色浮层 */

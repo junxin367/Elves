@@ -4,7 +4,7 @@
  * 能力（对齐执行提示词第 5.3 节）：
  * 1. 在同一个无头 Chromium 进程中通过离屏 Canvas `getImageData` 逐像素比对两张 PNG；
  * 2. 支持按外接矩形数组 `masks` 做遮罩比对（遮罩外须为 0 像素差异，遮罩内统计独立计数并自动核对计算样式）；
- * 3. 输出红色高亮差异像素的差异 PNG 图（遮罩区以浅蓝半透标示）；
+ * 3. 输出双色差异 PNG 图（绿=旧版基线像素，红=新版实现像素，浅蓝=遮罩区），自动适配浅色/深色/自定义背景主题；
  * 4. 提供单图健康度检测（防空白页/纯色失败截图）与按域输出 `temp/parity/<域>/report.json`。
  */
 
@@ -114,6 +114,47 @@ window.__PARITY_COMPARE_PNGS__ = async (baselineDataUrl, candidateDataUrl, masks
     diffData = diffImgData.data;
   }
 
+  // 用户要求（2026-12-16）：像素差异图以绿色标示旧版（6072e9be6）像素、红色标示新版像素；
+  // 通过稀疏采样估算画面主背景色，并结合 4 邻域局部对比度（识别浅/深底与按钮内文字/图标偏移）与背景色距（识别色块/卡片增删）判定归属。
+  const sampleBgColor = (data, w, h) => {
+    const rs = [], gs = [], bs = [];
+    const stepX = Math.max(1, Math.floor(w / 64));
+    const stepY = Math.max(1, Math.floor(h / 64));
+    for (let sy = 0; sy < h; sy += stepY) {
+      const row = sy * w;
+      for (let sx = 0; sx < w; sx += stepX) {
+        const i = (row + sx) * 4;
+        rs.push(data[i]);
+        gs.push(data[i + 1]);
+        bs.push(data[i + 2]);
+      }
+    }
+    const med = arr => {
+      if (!arr.length) return 255;
+      arr.sort((a, b) => a - b);
+      return arr[arr.length >> 1];
+    };
+    return [med(rs), med(gs), med(bs)];
+  };
+  const [bgR, bgG, bgB] = generateDiff ? sampleBgColor(dataA, wA, hA) : [255, 255, 255];
+
+  const localContrast = (data, x, y, w, h) => {
+    const c = (y * w + x) * 4;
+    const r0 = data[c], g0 = data[c + 1], b0 = data[c + 2];
+    let sum = 0;
+    let cnt = 0;
+    const offsets = [[-2, 0], [2, 0], [0, -2], [0, 2]];
+    for (let k = 0; k < 4; k++) {
+      const nx = x + offsets[k][0];
+      const ny = y + offsets[k][1];
+      if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+      const ni = (ny * w + nx) * 4;
+      sum += Math.abs(r0 - data[ni]) + Math.abs(g0 - data[ni + 1]) + Math.abs(b0 - data[ni + 2]);
+      cnt += 1;
+    }
+    return cnt > 0 ? sum / (cnt * 3) : 0;
+  };
+
   let outsideDiffPixels = 0;
   let insideMaskDiffPixels = 0;
   const totalPixels = width * height;
@@ -138,10 +179,33 @@ window.__PARITY_COMPARE_PNGS__ = async (baselineDataUrl, candidateDataUrl, masks
       }
       if (diffData) {
         if (differs && !masked) {
-          diffData[idx] = 255;
-          diffData[idx + 1] = 32;
-          diffData[idx + 2] = 32;
-          diffData[idx + 3] = 255;
+          let isBaselinePixel = false;
+          if (!inB && inA) {
+            isBaselinePixel = true;
+          } else if (inA && inB) {
+            const salA = localContrast(dataA, x, y, width, height);
+            const salB = localContrast(dataB, x, y, width, height);
+            if (Math.abs(salA - salB) > 10) {
+              isBaselinePixel = salA > salB;
+            } else {
+              const distA = (Math.abs(dataA[idx] - bgR) + Math.abs(dataA[idx + 1] - bgG) + Math.abs(dataA[idx + 2] - bgB)) / 3;
+              const distB = (Math.abs(dataB[idx] - bgR) + Math.abs(dataB[idx + 1] - bgG) + Math.abs(dataB[idx + 2] - bgB)) / 3;
+              isBaselinePixel = distA > distB + 4;
+            }
+          }
+          if (isBaselinePixel) {
+            // 绿色：旧版（baseline 6072e9be6）像素
+            diffData[idx] = 22;
+            diffData[idx + 1] = 185;
+            diffData[idx + 2] = 72;
+            diffData[idx + 3] = 255;
+          } else {
+            // 红色：新版（candidate）像素
+            diffData[idx] = 245;
+            diffData[idx + 1] = 42;
+            diffData[idx + 2] = 42;
+            diffData[idx + 3] = 255;
+          }
         } else if (masked) {
           const lum = Math.round(dataA[idx] * 0.299 + dataA[idx + 1] * 0.587 + dataA[idx + 2] * 0.114);
           diffData[idx] = Math.round(lum * 0.55 + 30);

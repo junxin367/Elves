@@ -378,7 +378,7 @@ export function AndroidNotificationsSection({ bridge, fromLogin = false, classNa
   const summaryText = feedback.text || (androidState?.supported ? buildNotificationSummary(androidState, effectiveSettings) : "");
 
   return (
-    <div data-testid="settings-section-android-notifications" className={cn("flex flex-col gap-6", className)}>
+    <div data-testid="settings-section-android-notifications" className={cn("appearance-subpage flex flex-col gap-6", className)}>
       <header className="mb-3.5 flex flex-col max-[760px]:mb-2.5">
         <h2 className="m-0 text-[1.65rem] font-semibold leading-[1.35] text-fg max-[760px]:text-[1.4rem]">通知事件</h2>
         <p className="mt-1 mb-0 text-[0.85714rem] leading-[1.5] text-fg-secondary">

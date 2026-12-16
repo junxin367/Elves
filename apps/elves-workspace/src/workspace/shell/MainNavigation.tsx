@@ -175,18 +175,21 @@ function DesktopUpdateNavButton({ snapshot, onTrigger }: DesktopUpdateNavButtonP
                 stroke={isDownloading || isVerifying || isLaunching ? "color-mix(in srgb, var(--text) 18%, transparent)" : "currentColor"}
                 strokeWidth={1.75}
               />
-              {isDownloading || isVerifying || isLaunching ? (
-                <g transform="rotate(-90 12 12)">
-                  <circle
-                    cx={12}
-                    cy={12}
-                    r={UPDATE_RING_RADIUS}
-                    stroke={isDownloading ? "var(--accent-solid)" : "var(--green)"}
-                    strokeWidth={1.85}
-                    strokeLinecap="round"
-                    strokeDasharray={UPDATE_RING_CIRCUMFERENCE.toFixed(4)}
-                    strokeDashoffset={dashOffset.toFixed(2)}
-                  />
+              {status === "checking" || isDownloading || isVerifying || isLaunching ? (
+                <g className="upd-ring-spinner">
+                  <g transform="rotate(-90 12 12)">
+                    <circle
+                      className="upd-ring-arc"
+                      cx={12}
+                      cy={12}
+                      r={UPDATE_RING_RADIUS}
+                      stroke={status === "checking" ? "var(--muted)" : isDownloading ? "var(--accent-solid)" : "var(--green)"}
+                      strokeWidth={1.85}
+                      strokeLinecap="round"
+                      strokeDasharray={UPDATE_RING_CIRCUMFERENCE.toFixed(4)}
+                      strokeDashoffset={(status === "checking" ? 46 : dashOffset).toFixed(2)}
+                    />
+                  </g>
                 </g>
               ) : null}
               {isAvailable ? (

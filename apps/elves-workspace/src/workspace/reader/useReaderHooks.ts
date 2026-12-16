@@ -1,4 +1,4 @@
-import { type KeyboardEvent, type PointerEvent, useCallback, useEffect, useRef, useState } from "react";
+import { type KeyboardEvent, type PointerEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { type PanelPushController, type PanelSideSnapshot, createPanelPushController } from "../../engines/panel/panelPushController";
 import { closeActiveMediaPreviews } from "../media";
 import {
@@ -343,6 +343,7 @@ export function useReaderPanelPush({
   const dragSessionRef = useRef<DragResizeSession | null>(null);
   const fallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const commitRafRef = useRef<number | null>(null);
+  const commitRaf2Ref = useRef<number | null>(null);
   const activeTransitionTokenRef = useRef<number | null>(null);
   const sessionWidthRef = useRef<number>(sessionWidth);
   const prevScopeRef = useRef<string | null>(activeScopeKey);
@@ -358,6 +359,10 @@ export function useReaderPanelPush({
       if (commitRafRef.current !== null) {
         cancelAnimationFrame(commitRafRef.current);
         commitRafRef.current = null;
+      }
+      if (commitRaf2Ref.current !== null) {
+        cancelAnimationFrame(commitRaf2Ref.current);
+        commitRaf2Ref.current = null;
       }
       if (fallbackTimerRef.current !== null) {
         clearTimeout(fallbackTimerRef.current);
@@ -376,10 +381,16 @@ export function useReaderPanelPush({
     };
   }, [controller, internalController]);
 
-  useEffect(() => {
+  // 用户要求（2026-12-16 动效对齐）：使用 useLayoutEffect 同步落位推栏准备态，避免收起首帧在绘制前瞬隐为 hidden/width:0；
+  // 配合双 rAF 确保起点帧（480px 或 0px）真正提交样式后再切到目标宽与过渡，杜绝收起跳变（对齐 DESIGN.md 第 99.1/99.4 条）。
+  useLayoutEffect(() => {
     if (commitRafRef.current !== null) {
       cancelAnimationFrame(commitRafRef.current);
       commitRafRef.current = null;
+    }
+    if (commitRaf2Ref.current !== null) {
+      cancelAnimationFrame(commitRaf2Ref.current);
+      commitRaf2Ref.current = null;
     }
     if (fallbackTimerRef.current !== null) {
       clearTimeout(fallbackTimerRef.current);
@@ -400,7 +411,7 @@ export function useReaderPanelPush({
     } else if (scopeChanged) {
       nextSnap = controller.convergeInstant("right", "context-switch", { open: desktopTargetOpen, widthPx: currentWidth });
     } else {
-      // 启用 twoPhase: true，首帧落定起点，下一动画帧 commitTransitionFrame 触发平滑推栏（T-09）
+      // 启用 twoPhase: true，首帧落定起点，次帧 commitTransitionFrame 触发平滑推栏（T-09）
       nextSnap = controller.transition({ side: "right", open: desktopTargetOpen, widthPx: currentWidth, reason: "toggle", twoPhase: true });
     }
 
@@ -409,28 +420,47 @@ export function useReaderPanelPush({
     setPanelSnapshot(nextSnap);
     onOpenChangeRef.current?.(sessionOpen);
 
-    if (nextSnap.isPreparing && typeof requestAnimationFrame === "function") {
-      commitRafRef.current = requestAnimationFrame(() => {
-        commitRafRef.current = null;
-        if (activeTransitionTokenRef.current !== boundToken) return;
-        setPanelSnapshot(controller.commitTransitionFrame("right", boundToken));
-      });
-    } else if (nextSnap.isPreparing) {
-      setPanelSnapshot(controller.commitTransitionFrame("right", boundToken));
-    }
-
-    if (nextSnap.isTransitioning && nextSnap.fallbackMs > 0) {
+    const scheduleFallback = (fallbackMs: number) => {
+      if (fallbackMs <= 0) return;
       fallbackTimerRef.current = setTimeout(() => {
         fallbackTimerRef.current = null;
         if (activeTransitionTokenRef.current === boundToken) activeTransitionTokenRef.current = null;
         setPanelSnapshot(controller.completeTransition("right", boundToken));
-      }, nextSnap.fallbackMs);
+      }, fallbackMs);
+    };
+
+    if (nextSnap.isPreparing && typeof requestAnimationFrame === "function") {
+      commitRafRef.current = requestAnimationFrame(() => {
+        commitRafRef.current = null;
+        if (activeTransitionTokenRef.current !== boundToken) return;
+        commitRaf2Ref.current = requestAnimationFrame(() => {
+          commitRaf2Ref.current = null;
+          if (activeTransitionTokenRef.current !== boundToken) return;
+          const committed = controller.commitTransitionFrame("right", boundToken);
+          setPanelSnapshot(committed);
+          if (committed.isTransitioning) {
+            scheduleFallback(committed.fallbackMs);
+          }
+        });
+      });
+    } else if (nextSnap.isPreparing) {
+      const committed = controller.commitTransitionFrame("right", boundToken);
+      setPanelSnapshot(committed);
+      if (committed.isTransitioning) {
+        scheduleFallback(committed.fallbackMs);
+      }
+    } else if (nextSnap.isTransitioning) {
+      scheduleFallback(nextSnap.fallbackMs);
     }
 
     return () => {
       if (commitRafRef.current !== null) {
         cancelAnimationFrame(commitRafRef.current);
         commitRafRef.current = null;
+      }
+      if (commitRaf2Ref.current !== null) {
+        cancelAnimationFrame(commitRaf2Ref.current);
+        commitRaf2Ref.current = null;
       }
       if (fallbackTimerRef.current !== null) {
         clearTimeout(fallbackTimerRef.current);

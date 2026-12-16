@@ -76,7 +76,8 @@ function useSharedVideoLifecycle({
   useEffect(() => {
     if (!open || safeRoutes.length === 0) return;
     onResetState();
-    const unregister = registerActiveMediaCloser(stopAndClose);
+    const ownerDialog = videoRef.current?.closest?.("dialog") ?? null;
+    const unregister = registerActiveMediaCloser(stopAndClose, ownerDialog);
     let coverImg: HTMLImageElement | null = null;
     if (safePoster && typeof Image === "function") {
       coverImg = new Image();
