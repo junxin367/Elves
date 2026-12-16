@@ -1,8 +1,9 @@
 import { Badge, Button, Icon, Spinner, cn } from "@elves/ui";
-import { type ReactNode, useState } from "react";
+import { useState } from "react";
 import { formatByteSize } from "../../../../../assets/harness/format.js";
 import type { TranscriptEditedFileEntry, TranscriptErrorPayload, TranscriptSubagentInfo, TranscriptToolCallInfo } from "./conversationCoreModel";
 import { CommandShellBlock } from "./ConversationPaneHelpers";
+import { SUBAGENT_VARIANT_COLORS, SubagentAvatarIcon, hashSubagentVariant } from "./SubagentAvatarIcon";
 import {
   type CompactionStateSnapshot,
   isRetryableTurnError,
@@ -10,6 +11,8 @@ import {
   resolveCompactionBannerState,
   splitErrorLinkedSegments,
 } from "./transcriptFeaturesModel";
+
+export { SUBAGENT_VARIANT_COLORS, SubagentAvatarIcon, hashSubagentVariant };
 
 function splitEditedFilePath(pathValue: string): { readonly dir: string; readonly name: string } {
   const normalized = String(pathValue || "").replace(/\\/g, "/");
@@ -217,27 +220,28 @@ export function EditedFilesSummaryCard({ files, incomplete = false, onOpenDiff, 
 
   const visibleFiles = expanded ? files : files.slice(0, 3);
   const hiddenCount = Math.max(0, files.length - visibleFiles.length);
-  const hasAnyStats = files.some(f => typeof f.additions === "number" || typeof f.deletions === "number");
-  const totalAdditions = hasAnyStats ? files.reduce((sum, f) => sum + (typeof f.additions === "number" ? f.additions : 0), 0) : null;
-  const totalDeletions = hasAnyStats ? files.reduce((sum, f) => sum + (typeof f.deletions === "number" ? f.deletions : 0), 0) : null;
+  const hasAllStats = files.every(f => typeof f.additions === "number" && typeof f.deletions === "number");
+  const totalAdditions = hasAllStats ? files.reduce((sum, f) => sum + (f.additions ?? 0), 0) : null;
+  const totalDeletions = hasAllStats ? files.reduce((sum, f) => sum + (f.deletions ?? 0), 0) : null;
 
   return (
     <section
       data-role="edited-files-summary-card"
       aria-label="已编辑文件汇总"
+      // 对齐 6072e9be6 conversation.css:1059-1084：底边距 20px（手机 16px），行间无分隔线，行内边距 7px 14px，文件名常规字重。
       className={cn(
-        "edited-files-card mb-2 flex w-full min-w-0 flex-col overflow-hidden rounded-[12px] border border-line bg-side text-[length:var(--font-size,14px)] text-fg",
+        "edited-files-card mb-5 max-[760px]:mb-4 flex w-full min-w-0 flex-col overflow-hidden rounded-[12px] border border-line bg-side text-[1rem] text-fg",
         className,
       )}
     >
-      <div className="edited-files-heading flex items-center gap-3 px-3.5 py-3 leading-[1.5]">
+      <div className="edited-files-heading flex items-center gap-3 px-3.5 max-[760px]:px-3 py-3 leading-[1.5]">
         <span className="edited-files-icon inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[10px] bg-bg text-muted" aria-hidden="true">
           <Icon name="fileChange" size={20} />
         </span>
         <div className="edited-files-title grid min-w-0 flex-1 gap-[3px]">
           <span className="truncate font-semibold text-fg">{incomplete ? `已加载 ${files.length} 个文件的修改` : `已编辑 ${files.length} 个文件`}</span>
           {totalAdditions !== null && totalDeletions !== null ? (
-            <span className="edited-files-counts flex items-center gap-2 text-[0.85714rem] font-normal tabular-nums">
+            <span className="edited-files-counts inline-flex items-center gap-1 whitespace-nowrap text-[0.85714rem] font-normal tabular-nums">
               <span className="diff-added text-success-text">+{totalAdditions}</span>
               <span className="diff-deleted text-danger-text">-{totalDeletions}</span>
             </span>
@@ -251,15 +255,15 @@ export function EditedFilesSummaryCard({ files, incomplete = false, onOpenDiff, 
           const { dir, name } = splitEditedFilePath(label);
           const inlineDiff = resolveEditedFileInlineDiff(file);
           const statsNode = (
-            <span className="edited-files-stats flex shrink-0 items-center gap-1.5 text-[0.85714rem] tabular-nums">
+            <span className="edited-files-counts inline-flex shrink-0 items-center gap-1 pl-3 whitespace-nowrap text-[0.85714rem] font-normal tabular-nums">
               {typeof file.additions === "number" ? <span className="diff-added text-success-text">+{file.additions}</span> : null}
               {typeof file.deletions === "number" ? <span className="diff-deleted text-danger-text">-{file.deletions}</span> : null}
             </span>
           );
           const pathNode = (
-            <span className="edited-files-path min-w-0 flex-1 truncate text-[0.92857rem]" title={label}>
-              {dir ? <span className="text-muted">{dir}</span> : null}
-              <span className="edited-files-name font-medium text-fg">{name}</span>
+            <span className="edited-files-path min-w-0 flex-1 truncate text-[0.92857rem] text-muted" title={label}>
+              {dir ? <span>{dir}</span> : null}
+              <span className="edited-files-name text-fg">{name}</span>
             </span>
           );
 
@@ -271,7 +275,7 @@ export function EditedFilesSummaryCard({ files, incomplete = false, onOpenDiff, 
                 data-role="edited-file-row"
                 data-file-path={file.path}
                 onClick={() => onOpenDiff(file.path)}
-                className="edited-files-item-summary elves-focus-ring flex w-full min-w-0 cursor-pointer items-center justify-between gap-2.5 border-0 border-b border-line bg-transparent px-3.5 py-2 text-left leading-[1.45] text-fg select-none [-webkit-user-select:none] last:border-b-0 hover:bg-hover"
+                className="edited-files-summary elves-focus-ring flex w-full min-w-0 cursor-pointer items-center justify-between border-0 bg-transparent px-3.5 max-[760px]:px-3 py-[7px] text-left leading-[1.5] text-fg select-none [-webkit-user-select:none] hover:bg-hover"
               >
                 {pathNode}
                 {statsNode}
@@ -281,18 +285,13 @@ export function EditedFilesSummaryCard({ files, incomplete = false, onOpenDiff, 
 
           if (inlineDiff) {
             return (
-              <details
-                key={file.path}
-                data-role="edited-file-row"
-                data-file-path={file.path}
-                className="edited-files-item border-b border-line last:border-b-0"
-              >
-                <summary className="edited-files-item-summary flex w-full min-w-0 cursor-pointer list-none items-center justify-between gap-2.5 px-3.5 py-2 leading-[1.45] text-fg select-none [-webkit-user-select:none] hover:bg-hover [&::-webkit-details-marker]:hidden">
+              <details key={file.path} data-role="edited-file-row" data-file-path={file.path} className="edited-files-row min-w-0">
+                <summary className="edited-files-summary flex w-full min-w-0 cursor-pointer list-none items-center justify-between px-3.5 max-[760px]:px-3 py-[7px] leading-[1.5] text-fg select-none [-webkit-user-select:none] hover:bg-hover [&::-webkit-details-marker]:hidden">
                   {pathNode}
                   {statsNode}
                 </summary>
-                <div className="edited-files-detail border-t border-line bg-code px-3.5 py-2 select-text">
-                  <pre className="edited-files-diff m-0 max-h-64 overflow-auto font-mono text-[length:var(--file-reading-font-size,13px)] leading-[1.5] text-fg-secondary select-text">
+                <div className="edited-files-detail min-w-0 px-3.5 max-[760px]:px-3 pb-3 select-text">
+                  <pre className="edited-files-diff m-0 max-h-[300px] overflow-auto rounded-[8px] bg-code px-3 py-2.5 font-mono text-[length:var(--file-reading-font-size,13px)] leading-[1.65] text-fg-secondary select-text">
                     <code>{inlineDiff}</code>
                   </pre>
                 </div>
@@ -305,7 +304,7 @@ export function EditedFilesSummaryCard({ files, incomplete = false, onOpenDiff, 
               key={file.path}
               data-role="edited-file-row"
               data-file-path={file.path}
-              className="edited-files-item-summary flex w-full min-w-0 items-center justify-between gap-2.5 border-b border-line px-3.5 py-2 leading-[1.45] text-fg last:border-b-0"
+              className="edited-files-summary flex w-full min-w-0 items-center justify-between px-3.5 max-[760px]:px-3 py-[7px] leading-[1.5] text-fg"
             >
               {pathNode}
               {statsNode}
@@ -319,7 +318,7 @@ export function EditedFilesSummaryCard({ files, incomplete = false, onOpenDiff, 
           type="button"
           data-role="edited-files-toggle-more"
           onClick={() => setExpanded(prev => !prev)}
-          className="edited-files-more elves-focus-ring flex min-h-9 w-full cursor-pointer items-center justify-between gap-2 border-0 border-t border-line bg-transparent px-3.5 py-2 text-left text-[0.92857rem] font-medium text-muted select-none [-webkit-user-select:none] hover:bg-hover hover:text-fg"
+          className="edited-files-more elves-focus-ring flex min-h-9 w-full cursor-pointer items-center gap-1.5 border-0 bg-transparent px-3.5 py-2 text-left text-[0.92857rem] font-medium text-muted select-none [-webkit-user-select:none] hover:bg-hover hover:text-fg"
         >
           <span>{expanded ? "收起" : `再显示 ${hiddenCount} 个文件`}</span>
           <Icon name="chevronDown" size={14} className={cn("shrink-0 transition-transform duration-150", expanded && "rotate-180")} />
@@ -331,106 +330,6 @@ export function EditedFilesSummaryCard({ files, incomplete = false, onOpenDiff, 
 
 /* ---------- 3. 子智能体卡片（12 套独立几何图形与 12 色 + 运行态轻缓自旋） ---------- */
 
-// 用户要求（subagents.js:157 & conversation.css:1096）：
-// 子智能体内置图标扩展为 12 套独立几何图形与 12 色（0～5 保留原色，6～11 新增且浅深背景均满足非文本 >= 3:1），
-// 按显示名称 FNV-1a 哈希稳定映射，保持正文卡片、关联菜单与子智能体列表同源一致。
-export const SUBAGENT_VARIANT_COLORS: readonly string[] = [
-  "#35aa87",
-  "#df8c4f",
-  "#8a70dc",
-  "#d96591",
-  "#4a91d1",
-  "#9a9b3c",
-  "#2699b0",
-  "#d8645a",
-  "#6278df",
-  "#3d9b4d",
-  "#be68c9",
-  "#b68422",
-];
-
-export function hashSubagentVariant(name: string | null | undefined): number {
-  const normalized = typeof name === "string" ? name : String(name ?? "");
-  let hash = 2166136261;
-  for (const ch of normalized) {
-    hash ^= ch.codePointAt(0) ?? 0;
-    hash = Math.imul(hash, 16777619);
-  }
-  return (hash >>> 0) % 12;
-}
-
-const SUNBURST_ANGLES = Array.from({ length: 16 }, (_, idx) => idx * 22.5);
-
-function SubagentGeometricGlyph({ variant }: { readonly variant: number }): ReactNode {
-  switch (variant % 12) {
-    case 0:
-      return (
-        <>
-          <circle cx={10} cy={5} r={3} />
-          <circle cx={14.33} cy={7.5} r={3} />
-          <circle cx={14.33} cy={12.5} r={3} />
-          <circle cx={10} cy={15} r={3} />
-          <circle cx={5.67} cy={12.5} r={3} />
-          <circle cx={5.67} cy={7.5} r={3} />
-          <circle cx={10} cy={10} r={3} />
-        </>
-      );
-    case 1:
-      return (
-        <path d="M10 10C3 10 1 5 5 3 9 1 10 6 10 10ZM10 10C10 3 15 1 17 5 19 9 14 10 10 10ZM10 10C17 10 19 15 15 17 11 19 10 14 10 10ZM10 10C10 17 5 19 3 15 1 11 6 10 10 10Z" />
-      );
-    case 2:
-      return <path d="M10 1.5 12.5 7.5 18.5 10 12.5 12.5 10 18.5 7.5 12.5 1.5 10 7.5 7.5Z" />;
-    case 3:
-      return <path d="M10 2v16M2 10h16M4.35 4.35l11.3 11.3M4.35 15.65l11.3-11.3" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" />;
-    case 4:
-      return <path d="M10 2 18 10 10 18 2 10Z" />;
-    case 5:
-      return (
-        <>
-          {SUNBURST_ANGLES.map(angle => (
-            <path key={angle} d="M10 2v5.5" transform={`rotate(${angle} 10 10)`} />
-          ))}
-        </>
-      );
-    case 6:
-      return <path d="M10 2 16.93 6v8L10 18 3.07 14V6Z" />;
-    case 7:
-      return (
-        <>
-          <circle cx={10} cy={6.2} r={3.6} />
-          <circle cx={6.7} cy={12.2} r={3.6} />
-          <circle cx={13.3} cy={12.2} r={3.6} />
-        </>
-      );
-    case 8:
-      return (
-        <>
-          <circle cx={10} cy={10} r={6.8} fill="none" strokeWidth={2} />
-          <circle cx={10} cy={10} r={2.6} />
-        </>
-      );
-    case 9:
-      return <path d="M10 1.8 12.1 6.3 17.1 5.9 14.2 10 17.1 14.1 12.1 13.7 10 18.2 7.9 13.7 2.9 14.1 5.8 10 2.9 5.9 7.9 6.3Z" />;
-    case 10:
-      return (
-        <>
-          <rect x={7.5} y={2.2} width={5} height={15.6} rx={2.5} />
-          <rect x={2.2} y={7.5} width={15.6} height={5} rx={2.5} />
-        </>
-      );
-    default:
-      return (
-        <>
-          <circle cx={6.2} cy={6.2} r={2.8} />
-          <circle cx={13.8} cy={6.2} r={2.8} />
-          <circle cx={6.2} cy={13.8} r={2.8} />
-          <circle cx={13.8} cy={13.8} r={2.8} />
-        </>
-      );
-  }
-}
-
 export interface SubagentCardProps {
   readonly subagent: TranscriptSubagentInfo;
   readonly canOpenInSidePanel?: boolean;
@@ -439,11 +338,12 @@ export interface SubagentCardProps {
 }
 
 /**
- * 子智能体卡片（AGY-011 & subagents.js:157,195,234 & conversation.css:1086,1094,1096）：
- * - 用户要求主会话正文的子智能体卡片保持可点击进入对应子智能体页面，并提供 hover / active / focus-visible 反馈；
+ * 子智能体卡片（AGY-011 & subagents.js:157,195,234 & conversation.css:1085-1114）：
+ * - 对齐基线极简紧凑行内网格（无外框、无灰底、无右侧箭头，width:fit-content，0.85714rem / 1.5 行高）；
+ * - 主会话正文卡片支持点击进入子智能体页面，并提供 hover（变主色）/ active（0.75）/ focus-visible 反馈；
  * - 同文档侧边/子智能体面板（canOpenInSidePanel === false）与关联会话整页内禁止嵌套再打开且本身不可点击；
- * - 用户要求运行态保留 12 套彩色图形与轻缓自旋（6s linear infinite），去除外扩波纹环，完成态立即定格；
- * - 用户要求减少会话正文非必要默认 hover，子智能体卡片可点击语义改由 aria-label 与光标承载，不设原生 title。
+ * - 运行态保留 12 套彩色图形与 6s 匀速轻缓自旋（由 motion-conversation.css 驱动，无外扩波纹环），完成态立即定格；
+ * - 减少正文默认 hover，可点击语义由 aria-label 与光标承载，不设原生 title。
  */
 export function SubagentCard({ subagent, canOpenInSidePanel = true, onOpenSubagent, className }: SubagentCardProps) {
   const rawStatus = String(subagent.status ?? "");
@@ -451,8 +351,6 @@ export function SubagentCard({ subagent, canOpenInSidePanel = true, onOpenSubage
   const isFailed = subagent.status === "failed";
   const isDisabled = canOpenInSidePanel && subagent.disabled === true;
   const canClick = canOpenInSidePanel && !isDisabled && Boolean(onOpenSubagent && subagent.subagentId);
-  const variant = hashSubagentVariant(subagent.name || subagent.subagentId);
-  const variantColor = SUBAGENT_VARIANT_COLORS[variant] ?? SUBAGENT_VARIANT_COLORS[0];
   const statusLabel =
     subagent.statusLabel ||
     (isRunning
@@ -481,45 +379,25 @@ export function SubagentCard({ subagent, canOpenInSidePanel = true, onOpenSubage
         if (canClick) onOpenSubagent?.(subagent.subagentId);
       }}
       className={cn(
-        "subagent-item elves-focus-ring flex w-full min-w-0 items-center justify-between gap-2.5 rounded-[10px] border border-line bg-side/60 px-3 py-2 text-left text-[length:var(--control-font-size-md,13px)] text-fg select-none [-webkit-user-select:none]",
+        "subagent-item elves-focus-ring grid w-fit max-w-full min-w-0 grid-cols-[1.14286rem_minmax(0,1fr)_auto] items-center gap-x-2 m-0 border-0 bg-transparent px-0 py-0.5 text-left text-[0.85714rem] leading-[1.5] text-muted select-none [-webkit-user-select:none] transition-[color,opacity] duration-150 motion-reduce:transition-none",
         isRunning && "running",
-        isFailed && "failed border-danger-solid/35",
-        isDisabled && "subagent-item-disabled opacity-60",
-        canClick ? "cursor-pointer hover:bg-hover/75 active:opacity-75" : "cursor-default opacity-80",
+        isFailed && "failed text-danger-text",
+        isDisabled && "subagent-item-disabled opacity-45 cursor-default",
+        canClick && !isFailed && "cursor-pointer rounded-[4px] hover:text-fg active:opacity-75",
+        canClick && isFailed && "cursor-pointer rounded-[4px] hover:opacity-85 active:opacity-75",
+        !canClick && !isDisabled && "cursor-default",
         className,
       )}
     >
-      <span className="flex min-w-0 flex-1 items-center gap-2">
-        {/* 对齐 6072e9be6 conversation.css:1092：子智能体图标容器固定 1.14286rem（默认 16px 并随界面字号缩放）。 */}
-        <span
-          data-variant={variant}
-          aria-hidden="true"
-          style={{ color: variantColor }}
-          className="subagent-icon inline-flex h-[1.14286rem] w-[1.14286rem] shrink-0 items-center justify-center leading-none"
-        >
-          <svg
-            viewBox="0 0 20 20"
-            width={16}
-            height={16}
-            fill="currentColor"
-            stroke="currentColor"
-            strokeWidth={1.2}
-            strokeLinecap="round"
-            aria-hidden="true"
-            focusable="false"
-            className={cn("block h-full w-full overflow-visible", isRunning && "animate-[spin_6s_linear_infinite] motion-reduce:animate-none")}
-          >
-            <SubagentGeometricGlyph variant={variant} />
-          </svg>
-        </span>
-        <strong className="subagent-title truncate font-medium text-fg">{subagent.name}</strong>
-      </span>
-
-      <span className="subagent-state flex shrink-0 items-center gap-1.5">
-        <span className={cn("text-[length:var(--control-font-size-sm,12px)]", isFailed ? "text-danger-text" : isRunning ? "text-accent-text" : "text-muted")}>
-          {statusLabel}
-        </span>
-        {canClick ? <Icon name="chevronRight" size={13} className="text-muted" /> : null}
+      <SubagentAvatarIcon name={subagent.name || subagent.subagentId} running={isRunning} />
+      <strong className="subagent-title min-w-0 truncate font-normal text-inherit">{subagent.name}</strong>
+      <span
+        className={cn(
+          "subagent-state flex items-center whitespace-nowrap",
+          isFailed ? "text-danger-text" : subagent.status === "completed" || isRunning ? "text-inherit" : "text-muted",
+        )}
+      >
+        {statusLabel}
       </span>
     </button>
   );

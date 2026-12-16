@@ -15,7 +15,9 @@ import {
   computeActivityDisplayTransition,
   createInitialActivityDisplayState,
   flushPendingActivityTransition,
-  formatMcpStepTitle,
+  formatFileChangeBasenames,
+  formatReadableToolTitle,
+  isBrowserToolStep,
   normalizeActivityStepKind,
   resolveActivityCrossfadeMs,
   resolveReasoningStepTitle,
@@ -47,66 +49,69 @@ interface ExitingTitleGhost {
   readonly fading: boolean;
 }
 
+const PRESENTATION_ICON_MAP: Record<ActivityPresentation["icon"], IconName> = {
+  thinking: "thinking",
+  terminal: "terminal",
+  file: "fileChange",
+  globe: "globe",
+  image: "image",
+  sparkles: "skillCard",
+  settings: "toolModules",
+};
+
 function mapPresentationIcon(icon: ActivityPresentation["icon"]): IconName {
-  switch (icon) {
-    case "thinking":
-      return "thinking";
-    case "terminal":
-      return "terminal";
-    case "file":
-      return "fileChange";
-    case "globe":
-      return "globe";
-    case "image":
-      return "image";
-    case "sparkles":
-      return "skillCard";
-    case "settings":
-      return "toolModules";
-  }
+  return PRESENTATION_ICON_MAP[icon];
 }
 
-// 用户要求（activity-state.js:116）：会话活动耗时从 1 秒开始显示，并通过统一耗时工具 format.js::formatDurationMs
-// 显式使用中文格式（如“已处理 3分35秒”“用时 1秒”）；只调整展示秒数下限与中英文单位，保留原始毫秒耗时，绝不另造格式化副本。
+// 用户要求（activity-state.js:116）：会话活动耗时从 1 秒开始显示，显式使用中文格式（如“已处理 3分35秒”“用时 1秒”）。
 function formatActivityDuration(durationMs: number | null | undefined, running: boolean): string {
-  if (typeof durationMs !== "number" || !Number.isFinite(durationMs) || durationMs < 0) {
-    return "";
-  }
+  if (typeof durationMs !== "number" || !Number.isFinite(durationMs) || durationMs < 0) return "";
   const formatted = formatDurationMs(durationMs, { precision: "seconds", minSeconds: 1, locale: "zh", fallback: "" });
-  if (!formatted) return "";
-  const prefix = running ? "已处理" : "用时";
-  return `${prefix} ${formatted}`;
+  return formatted ? `${running ? "已处理" : "用时"} ${formatted}` : "";
 }
 
-function nowTimestampMs(): number {
-  if (typeof performance !== "undefined" && typeof performance.now === "function") {
-    return performance.now();
+const nowTimestampMs = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
+
+// 用户要求（6072e9be6 items.js:244,328-337 & conversation.css:556-563,679）：
+// 1. 通用工具（mcpToolCall / dynamicToolCall）失败用 warning 三角（alertTriangle），中断用 stop，其余用语义图标（toolModules / globe）；
+// 2. 命令/文件修改成功态用 terminal / fileChange（14px muted），网页搜索成功态用 toolDone（✓ 14px muted），思考非运行态隐藏图标；
+// 3. 非通用工具运行态使用 12px 同源星轨彗星（sessionActive），非运行态终态图标统一 14px。
+function StepStateGlyph({
+  step,
+  kind,
+  status,
+  isGenericTool,
+}: {
+  readonly step: ActivityStepItem;
+  readonly kind: ReturnType<typeof normalizeActivityStepKind>;
+  readonly status: ActivityStepStatus;
+  readonly isGenericTool: boolean;
+}) {
+  if (isGenericTool) {
+    if (status === "failed") return <Icon name="alertTriangle" size={14} className="shrink-0 text-danger-text" aria-label="失败" />;
+    if (status === "interrupted") return <Icon name="stop" size={14} className="shrink-0 text-muted" aria-label="已中断" />;
+    const iconName: IconName = isBrowserToolStep(step) ? "globe" : "toolModules";
+    return <Icon name={iconName} size={14} className="shrink-0 text-muted" aria-hidden="true" />;
   }
-  return Date.now();
-}
-
-function StepStateGlyph({ kind, status }: { readonly kind: ReturnType<typeof normalizeActivityStepKind>; readonly status: ActivityStepStatus }) {
-  // 对齐 6072e9be6 conversation.css:556-563：第 3 层单步工具运行中 Spinner 12px，非运行态状态图标统一 14px。
   if (status === "running" || status === "inProgress") {
-    return <Spinner size={12} data-icon="sessionActive" className="tool-state is-active text-muted" />;
+    return <Spinner size={12} data-icon="sessionActive" className="tool-state is-active text-session-active" />;
   }
   if (status === "failed") {
     return <Icon name="toolFailed" size={14} className="tool-state is-failed text-danger-text" aria-label="失败" />;
   }
   if (status === "interrupted") {
-    return <Icon name="toolInterrupted" size={14} className="tool-state is-interrupted text-warning-text" aria-label="已中断" />;
+    return <Icon name="toolInterrupted" size={14} className="tool-state is-interrupted text-muted opacity-[0.78]" aria-label="已中断" />;
   }
   if (status === "unknown") {
-    return <Icon name="toolUnknown" size={14} className="tool-state is-unknown text-muted" aria-label="状态未知" />;
+    return <Icon name="toolUnknown" size={14} className="tool-state is-unknown text-warning-text" aria-label="状态未知" />;
   }
-  if (kind === "command") return <Icon name="terminal" size={14} className="tool-state is-done text-muted" aria-hidden="true" />;
-  if (kind === "fileChange") return <Icon name="fileChange" size={14} className="tool-state is-done text-muted" aria-hidden="true" />;
-  if (kind === "webSearch") return <Icon name="globe" size={14} className="tool-state is-done text-muted" aria-hidden="true" />;
-  if (kind === "reasoning") return <Icon name="thinking" size={14} className="tool-state is-done text-muted" aria-hidden="true" />;
-  return <Icon name="toolDone" size={14} className="tool-state is-done text-success-text" aria-label="已完成" />;
+  if (kind === "command") return <Icon name="terminal" size={14} className="shrink-0 text-muted" aria-hidden="true" />;
+  if (kind === "fileChange") return <Icon name="fileChange" size={14} className="shrink-0 text-muted" aria-hidden="true" />;
+  if (kind === "reasoning") return null;
+  return <Icon name="toolDone" size={14} className="tool-state is-done text-muted" aria-hidden="true" />;
 }
 
-/** 第 3 层单步工具/思考折叠项（<details class="tool-item" data-command-group-item>）。 */
+/** 第 3 层单步工具/思考折叠项（<details class="tool-item" data-command-group-item>，对齐 6072e9be6 items.js & conversation.css:671-679,792-816）。 */
 function ActivityStepItemDetails({
   step,
   onOpenFileLink,
@@ -120,7 +125,13 @@ function ActivityStepItemDetails({
 }) {
   const [open, setOpen] = useState(false);
   const kind = normalizeActivityStepKind(step.kind);
+  const isGenericTool = kind === "tool" || kind === "dynamicToolCall";
   const isRunning = step.status === "running" || step.status === "inProgress";
+  const isFailed = step.status === "failed";
+  const isInterrupted = step.status === "interrupted";
+  const isCompactSummary = isGenericTool || kind === "reasoning";
+  const showChevron = isGenericTool || kind === "command" || kind === "reasoning";
+  const hideReasoningGlyph = kind === "reasoning" && !isRunning;
   const stepDuration =
     typeof step.durationMs === "number" && Number.isFinite(step.durationMs) && step.durationMs >= 0
       ? formatDurationMs(step.durationMs, { precision: "seconds", minSeconds: 1, fallback: "" })
@@ -137,6 +148,8 @@ function ActivityStepItemDetails({
     return rawDetail || (isDefaultReasoningLabel ? "" : rawTitle);
   }, [kind, step.detail, step.title]);
 
+  const genericToolTitle = isGenericTool ? formatReadableToolTitle(step) : "";
+
   const summaryPrefix =
     kind === "reasoning"
       ? resolveReasoningStepTitle(step.status)
@@ -149,8 +162,8 @@ function ActivityStepItemDetails({
         : kind === "webSearch"
           ? "搜索网页"
           : kind === "fileChange"
-            ? "文件变更"
-            : formatMcpStepTitle(step);
+            ? "修改文件"
+            : genericToolTitle;
 
   const summaryMeta =
     kind === "command"
@@ -158,19 +171,19 @@ function ActivityStepItemDetails({
       : kind === "webSearch"
         ? resolveWebSearchQuery(step)
         : kind === "fileChange"
-          ? step.paths?.length
-            ? step.paths.join(", ")
-            : step.title.replace(/^文件变更\s*[·:/-]\s*/u, "").trim()
+          ? formatFileChangeBasenames(step)
           : "";
 
   const statusTag =
     kind === "command" && typeof step.exitCode === "number" && step.exitCode !== 0
       ? `退出码 ${step.exitCode}`
-      : step.status === "failed"
+      : isFailed
         ? "失败"
-        : step.status === "interrupted"
+        : isInterrupted
           ? "已中断"
-          : "";
+          : step.status === "unknown"
+            ? "状态未知"
+            : "";
 
   return (
     <details
@@ -178,45 +191,72 @@ function ActivityStepItemDetails({
       data-command-group-item={step.id}
       data-step-id={step.id}
       data-step-kind={kind}
-      className={cn("tool-item min-w-0 rounded-[8px]", step.status === "failed" && "is-failed")}
+      data-running={isRunning ? "true" : "false"}
+      className={cn(
+        // 对齐 6072e9be6 conversation.css:15,671,791：保留 1px 透明边框以与基线行高逐像素一致（含 2px 上下边框盒高）。
+        "tool-item min-w-0 rounded-[4px] border border-transparent text-muted",
+        isGenericTool && "generic-tool-item",
+        kind === "command" && "command-item",
+        kind === "reasoning" && "reasoning-item",
+        isRunning && "running",
+        isFailed && "failed is-failed text-danger-text",
+        isInterrupted && "interrupted opacity-[0.72]",
+      )}
     >
       <summary
         onClick={event => {
           event.preventDefault();
           setOpen(prev => !prev);
         }}
-        className="flex cursor-pointer list-none items-center gap-1.5 rounded-[6px] px-1.5 py-1 text-[length:var(--control-font-size-sm,12px)] leading-[1.45] text-fg-secondary select-none [-webkit-user-select:none] hover:bg-hover/60 [&::-webkit-details-marker]:hidden"
-      >
-        <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center">
-          <StepStateGlyph kind={kind} status={step.status} />
-        </span>
-        <strong className="shrink-0 font-medium text-fg">{summaryPrefix}</strong>
-        {summaryMeta ? (
-          // 6072e9be6 items.js:252：运行中的工具描述带 working-label 文字流光（样式见 motion-conversation.css），完成后恢复静态弱色。
-          <span
-            className={cn(
-              "min-w-0 flex-1 truncate text-muted",
-              kind === "command" && "font-mono text-[length:var(--code-font-size,12px)]",
-              isRunning && "working-label",
-            )}
-          >
-            {summaryMeta}
-          </span>
-        ) : (
-          <span className="min-w-0 flex-1" />
+        className={cn(
+          "flex cursor-pointer list-none items-center gap-[6px] min-h-[28px] py-[3px] px-0 text-[1rem] leading-[1.45] text-inherit select-none [-webkit-user-select:none] [&::-webkit-details-marker]:hidden",
+          isCompactSummary ? "w-fit max-w-full" : "w-full min-w-0",
         )}
-        {statusTag ? (
-          <span
-            className={cn(
-              "shrink-0 text-[length:var(--menu-description-font-size,11px)]",
-              step.status === "failed" || (typeof step.exitCode === "number" && step.exitCode !== 0) ? "text-danger-text" : "text-warning-text",
-            )}
-          >
-            {statusTag}
+      >
+        {!hideReasoningGlyph ? (
+          <span className="inline-flex h-[14px] w-[14px] shrink-0 items-center justify-center">
+            <StepStateGlyph step={step} kind={kind} status={step.status} isGenericTool={isGenericTool} />
           </span>
         ) : null}
-        {stepDuration ? <span className="shrink-0 text-[length:var(--menu-description-font-size,11px)] tabular-nums text-muted">{stepDuration}</span> : null}
-        <Icon name="chevronDown" size={12} className={cn("shrink-0 text-muted transition-transform duration-150", !open && "-rotate-90")} />
+
+        {isGenericTool ? (
+          <>
+            <span className={cn("tool-description min-w-0 truncate text-[1rem]", isRunning && "working-label")}>{genericToolTitle}</span>
+            {statusTag ? <small className="tool-status-label shrink-0 text-[0.78571rem] text-muted">{statusTag}</small> : null}
+          </>
+        ) : (
+          <>
+            <strong className="shrink-0 font-normal text-inherit">{summaryPrefix}</strong>
+            {summaryMeta ? (
+              // 6072e9be6 items.js:252 & conversation.css:677-678：命令参数用 0.92857rem 等宽字体，运行中工具描述带 working-label 流光。
+              <span
+                className={cn(
+                  "tool-description min-w-0 flex-1 truncate text-inherit",
+                  kind === "command" && "font-mono text-[0.92857rem]",
+                  isRunning && "working-label",
+                )}
+              >
+                {summaryMeta}
+              </span>
+            ) : !isCompactSummary ? (
+              <span className="min-w-0 flex-1" />
+            ) : null}
+            {statusTag ? <small className="shrink-0 text-[0.78571rem] text-muted">{statusTag}</small> : null}
+          </>
+        )}
+
+        {stepDuration ? <span className="shrink-0 text-[0.78571rem] tabular-nums text-muted">{stepDuration}</span> : null}
+        {showChevron ? (
+          <Icon
+            name="chevronDown"
+            size={12}
+            className={cn(
+              kind === "command" ? "command-chevron" : "tool-chevron",
+              "shrink-0 opacity-70 transition-transform duration-150 motion-reduce:transition-none",
+              !open && "-rotate-90",
+            )}
+          />
+        ) : null}
       </summary>
 
       {open ? (
@@ -487,7 +527,7 @@ function CommandGroupBlock({
       data-running={committed.active ? "true" : "false"}
       data-thinking={committed.thinking ? "true" : "false"}
       data-reduced-motion={reducedMotion ? "true" : "false"}
-      className="command-group min-w-0 rounded-[8px] text-fg"
+      className={cn("command-group min-w-0 mt-[2px] mb-2 text-muted [overflow-x:clip]", committed.active && "running", committed.thinking && "thinking-group")}
     >
       <summary
         aria-label={summaryAriaLabel}
@@ -500,9 +540,10 @@ function CommandGroupBlock({
           });
         }}
         className={cn(
-          "command-group-summary elves-focus-ring flex w-full min-w-0 cursor-pointer list-none items-center gap-1.5 rounded-[8px] px-1.5 py-1",
-          "text-left text-[length:var(--control-font-size-md,13px)] leading-[1.45] text-fg-secondary",
-          "select-none [-webkit-user-select:none] hover:bg-hover/60 [&::-webkit-details-marker]:hidden",
+          // 对齐 6072e9be6 conversation.css:615-616：width:fit-content 三列网格（16px 图标 + 自适应标题 + 12px 箭头紧随文案），悬停文字提亮无灰底。
+          "command-group-summary elves-focus-ring grid w-fit max-w-full min-w-0 min-h-[26px] max-[760px]:min-h-[32px] grid-cols-[16px_minmax(0,1fr)_12px] cursor-pointer list-none items-center gap-1.5 rounded-[6px] px-0 py-[3px]",
+          "text-left text-[1rem] leading-[1.4] text-inherit",
+          "select-none [-webkit-user-select:none] hover:text-fg [&::-webkit-details-marker]:hidden",
         )}
       >
         {/* 用户确认正文过程图标运行态微动效（6072e9be6 activity.js:105-135）：摘要行始终显示当前步骤的语义图标，运行中由
@@ -515,7 +556,7 @@ function CommandGroupBlock({
           <CommandGroupStateIcon name={mapPresentationIcon(committed.icon)} reducedMotion={reducedMotion} />
         </span>
 
-        <span className="command-group-title-stage relative flex min-w-0 flex-1 items-center overflow-hidden">
+        <span className="command-group-title-stage relative flex min-w-0 items-center overflow-hidden">
           {exitingGhost ? (
             <span
               aria-hidden="true"
@@ -539,28 +580,29 @@ function CommandGroupBlock({
             aria-live="polite"
             style={{ transitionDuration: `${crossfadeDurationMs}ms` }}
             className={cn(
-              "command-group-title block min-w-0 truncate transition-opacity ease-out motion-reduce:transition-none",
+              "command-group-title block min-w-0 truncate font-normal transition-opacity ease-out motion-reduce:transition-none",
               enteringActive ? "opacity-0" : "opacity-100",
               // 运行中标题使用 working-label 文字流光（6072e9be6 activity.js:143），底色 var(--muted)，减少动态效果时由样式回退为继承色。
-              committed.active ? "working-label" : "text-fg-secondary",
+              committed.active ? "working-label" : "text-inherit",
             )}
           >
             {committed.text}
           </span>
         </span>
 
-        {/* 对齐 6072e9be6 conversation.css:664：命令组折叠箭头固定 12px。 */}
+        {/* 对齐 6072e9be6 conversation.css:664：命令组折叠箭头固定 12px，紧随标题右侧 6px。 */}
         <Icon
           name="chevronDown"
           size={12}
-          className={cn("command-group-chevron shrink-0 text-muted transition-transform duration-150 motion-reduce:transition-none", !open && "-rotate-90")}
+          className={cn("command-group-chevron shrink-0 opacity-70 transition-transform duration-150 motion-reduce:transition-none", !open && "-rotate-90")}
         />
       </summary>
 
       {open ? (
         <div
           data-role="activity-group-panel"
-          className="command-group-panel mt-1 ml-2 flex flex-col gap-1 border-l border-line pl-2.5 text-[length:var(--control-font-size-sm,12px)] select-text"
+          // 对齐 6072e9be6 conversation.css:670：展开明细无左边框缩进，紧贴内容左缘排布。
+          className="command-group-panel mt-[2px] mb-[6px] flex min-w-0 flex-col p-0 text-[1rem] select-text"
         >
           {steps.length === 0 ? (
             <div className="py-1 text-muted">暂无详细步骤记录</div>
@@ -608,7 +650,8 @@ export function ActivityGroup({
   const blocks = useMemo<readonly ActivityBlockEntry[]>(() => splitActivityBlocks(steps), [steps]);
   const outerLabel = useMemo(() => summarizeOuterActivityLabel(steps, running), [steps, running]);
   const durationLabel = formatActivityDuration(durationMs, running);
-  const outerTitle = durationLabel ? `${outerLabel} · ${durationLabel}` : outerLabel;
+  // 对齐 6072e9be6 activity-state.js:114-119：有耗时时直接展示“已处理 X秒 / 用时 X秒”，无耗时时展示“活动”。
+  const outerTitle = durationLabel || outerLabel;
 
   return (
     <details
@@ -616,7 +659,8 @@ export function ActivityGroup({
       data-activity-group-id={groupId}
       data-running={running ? "true" : "false"}
       aria-busy={running || undefined}
-      className={cn("activity-group collapsible min-w-0 text-fg", className)}
+      // 对齐 6072e9be6 conversation.css:691-698：外层 margin 8px 0 16px，1rem muted，summary 全宽底部分隔线，body 上边距 8px 无左缩进。
+      className={cn("activity-group collapsible min-w-0 my-2 mb-4 text-[1rem] text-muted", className)}
     >
       <summary
         aria-label={outerTitle}
@@ -628,11 +672,11 @@ export function ActivityGroup({
             return next;
           });
         }}
-        className="activity-summary elves-focus-ring inline-flex max-w-full cursor-pointer list-none items-center gap-1.5 rounded-[8px] px-1 py-1 text-[length:var(--control-font-size-md,13px)] leading-[1.45] text-muted select-none [-webkit-user-select:none] hover:text-fg [&::-webkit-details-marker]:hidden"
+        className="activity-summary elves-focus-ring flex w-full max-w-full min-h-[28px] cursor-pointer list-none items-center gap-2 border-b border-line pt-1 pb-2 text-[1rem] leading-[1.5] text-muted select-none [-webkit-user-select:none] hover:text-fg [&::-webkit-details-marker]:hidden"
       >
         {running ? <Spinner size={12} data-icon="sessionActive" className="shrink-0" /> : null}
-        <span className="truncate font-medium">{outerTitle}</span>
-        {/* 对齐 6072e9be6 conversation.css:695：活动外层折叠箭头固定 12px。 */}
+        <span className="truncate font-normal">{outerTitle}</span>
+        {/* 对齐 6072e9be6 conversation.css:695：活动外层折叠箭头固定 12px，紧随文案。 */}
         <Icon
           name="chevronDown"
           size={12}
@@ -641,7 +685,7 @@ export function ActivityGroup({
       </summary>
 
       {outerOpen ? (
-        <div className="activity-body mt-1 flex flex-col gap-1.5 pl-1">
+        <div className="activity-body pt-2 flex min-w-0 flex-col">
           {blocks.length === 0 ? (
             <CommandGroupBlock
               steps={[]}

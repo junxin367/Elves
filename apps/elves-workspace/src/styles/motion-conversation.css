@@ -161,42 +161,42 @@
     animation: thinking-bulb-spark 1.85s ease-in-out infinite;
   }
 
-  .command-group[data-running="true"] .terminal-cursor {
+  :is(.command-group, .tool-item)[data-running="true"] .terminal-cursor {
     stroke: var(--session-status-active);
     stroke-width: 1.85;
     animation: terminal-cursor-pulse 1.05s ease-in-out infinite;
   }
 
-  .command-group[data-running="true"] .globe-meridian {
+  :is(.command-group, .tool-item)[data-running="true"] .globe-meridian {
     stroke: var(--session-status-active);
     stroke-dasharray: 14 14;
     animation: globe-meridian-scan 1.75s linear infinite;
   }
 
-  .command-group[data-running="true"] .search-lens-glint {
+  :is(.command-group, .tool-item)[data-running="true"] .search-lens-glint {
     fill: var(--session-status-active);
     transform-box: fill-box;
     transform-origin: center;
     animation: search-lens-glint 1.4s ease-in-out infinite;
   }
 
-  .command-group[data-running="true"] .tool-mod-a {
+  :is(.command-group, .tool-item)[data-running="true"] .tool-mod-a {
     stroke: var(--session-status-active);
     animation: tool-mod-pulse-a 1.25s ease-in-out infinite;
   }
 
-  .command-group[data-running="true"] .tool-mod-b {
+  :is(.command-group, .tool-item)[data-running="true"] .tool-mod-b {
     animation: tool-mod-pulse-b 1.25s ease-in-out infinite;
   }
 
-  :is(.command-group, .skill-read-item)[data-running="true"] .skill-card-glow {
+  :is(.command-group, .tool-item, .skill-read-item)[data-running="true"] .skill-card-glow {
     fill: var(--session-status-active);
     transform-box: fill-box;
     transform-origin: center;
     animation: skill-card-glow 1.75s ease-in-out infinite;
   }
 
-  :is(.command-group, .skill-read-item)[data-running="true"] .skill-card-star {
+  :is(.command-group, .tool-item, .skill-read-item)[data-running="true"] .skill-card-star {
     stroke: var(--session-status-active);
     transform-box: fill-box;
     transform-origin: center;
@@ -525,7 +525,33 @@
     }
   }
 
-  .subagent-pulse-dot {
+  /*
+   * 用户要求（6072e9be6 conversation.css:1094-1095 & features.css:668-670,2269）：
+   * 子智能体运行态保留 12 套彩色几何图形与 6s 匀速轻缓自旋（严禁外扩波纹环），并提升合成层隔离；完成态立即定格；
+   * 子智能体列表页执行中状态圆点保留 1.6s 柔和脉冲呼吸。
+   */
+  .subagent-item.running > .subagent-icon,
+  .subagent-icon[data-running="true"] {
+    transform: translateZ(0);
+    isolation: isolate;
+  }
+
+  .subagent-item.running > .subagent-icon > svg,
+  .subagent-icon[data-running="true"] > svg {
+    animation: subagent-icon-spin 6s linear infinite;
+  }
+
+  @keyframes subagent-icon-spin {
+    from {
+      transform: rotate(0deg);
+    }
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  .subagent-pulse-dot,
+  .subagent-list-row-status.is-active > .subagent-status-dot {
     animation: subagent-pulse-dot 1.6s ease-in-out infinite;
   }
 
@@ -565,13 +591,16 @@
 
     .command-group-state > svg.is-entering,
     .command-group-state > svg.is-exiting,
-    .command-group[data-running="true"] :is(.thinking-bulb-core, .thinking-bulb-spark, .terminal-cursor, .globe-meridian, .search-lens-glint, .tool-mod-a, .tool-mod-b),
+    :is(.command-group, .tool-item)[data-running="true"] :is(.thinking-bulb-core, .thinking-bulb-spark, .terminal-cursor, .globe-meridian, .search-lens-glint, .tool-mod-a, .tool-mod-b),
     .context-compaction[role="status"] :is(.compaction-arrow-top, .compaction-arrow-bottom, .compaction-mid-bar),
     .scroll-working-dots > span,
     .user-msg-nav-preview,
     .user-msg-nav-flash,
     .quote-locate-pulse,
-    .subagent-pulse-dot {
+    .subagent-item.running > .subagent-icon > svg,
+    .subagent-icon[data-running="true"] > svg,
+    .subagent-pulse-dot,
+    .subagent-list-row-status.is-active > .subagent-status-dot {
       animation: none;
     }
 
@@ -606,12 +635,12 @@
       display: none;
     }
 
-    :is(.command-group, .skill-read-item)[data-running="true"] .skill-card-glow {
+    :is(.command-group, .tool-item, .skill-read-item)[data-running="true"] .skill-card-glow {
       animation: none;
       opacity: 0.28;
     }
 
-    :is(.command-group, .skill-read-item)[data-running="true"] .skill-card-star {
+    :is(.command-group, .tool-item, .skill-read-item)[data-running="true"] .skill-card-star {
       animation: none;
       opacity: 1;
     }

@@ -320,7 +320,7 @@ export function UserFileAttachmentsStrip({
           </>
         );
         const pillClass =
-          "message-file-attachment elves-focus-ring inline-flex min-h-8 max-w-[min(100%,200px)] max-[760px]:max-w-[168px] flex-none items-center gap-1.5 rounded-[16px] border border-line bg-side px-2.5 py-[5px] text-[length:var(--control-font-size-sm,12px)] text-fg select-none [-webkit-user-select:none]";
+          "message-file-attachment elves-focus-ring inline-flex min-h-8 max-w-[min(100%,200px)] max-[760px]:max-w-[168px] flex-none items-center gap-1.5 rounded-[16px] border border-line bg-[color-mix(in_srgb,var(--text)_6%,var(--side))] px-2.5 py-[5px] text-[0.85714rem] leading-[20px] text-fg select-none [-webkit-user-select:none]";
         if (onOpenFileLink && !entry.isDir) {
           return (
             <button
@@ -392,27 +392,33 @@ export function MessageActionBar({
       ]
     : [];
 
+  // 用户要求（6072e9be6:conversation.css:4,988-1058）：
+  // - 按钮宽 26px（移动/触屏 28px）、高跟随 --control-inline-size（桌面 28px / 移动 32px），gap:0，按下 opacity 0.65，无悬停灰底；
+  // - 相邻图标可见图形净距视觉对齐“图标到日期”的净距：紧邻按钮一侧的 .message-time 补齐单侧留白 7px（移动/触屏 8px）；
+  // - PC 端助手回复底部复制按钮常显，⋯ 与时间随整条消息悬停/菜单展开/键盘焦点显现；用户操作栏随悬停/键盘焦点显现；触屏与 <=760px 均常显。
   const actionBtnClass =
-    "message-action-button elves-focus-ring inline-grid h-7 w-[26px] max-[760px]:w-[28px] cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent p-0 text-muted hover:bg-hover hover:text-fg focus-visible:opacity-100";
+    "message-action-button elves-focus-ring inline-grid h-[var(--control-inline-size,28px)] w-[26px] max-[760px]:w-[28px] [@media(hover:none)]:w-[28px] [@media(pointer:coarse)]:w-[28px] cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent p-0 text-muted hover:text-fg active:opacity-65 focus-visible:opacity-100";
 
   const hoverRevealClass =
-    "transition-opacity duration-150 motion-reduce:transition-none opacity-0 group-hover/msg:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100";
+    "transition-opacity duration-150 motion-reduce:transition-none opacity-0 group-hover/msg:opacity-100 group-has-[:focus-visible]/msg:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100 [@media(pointer:coarse)]:opacity-100 max-[760px]:opacity-100";
 
-  // 用户要求（6072e9be6:conversation.css:998-1013）：
-  // - PC 端助手消息底部复制按钮常显（外层 .message-actions 不默认隐藏），仅 ⋯ 更多按钮与时间戳按悬停/菜单展开/键盘焦点显现；
-  // - 用户消息整条操作栏（.user-message-action）在悬停或键盘导航态显现，触屏常显。
   return (
-    <div data-role="message-action-space" className={cn("message-action-space flex min-h-7 w-full items-center", isUser ? "justify-end" : "justify-start")}>
+    <div
+      data-role="message-action-space"
+      className={cn("message-action-space flex min-h-[var(--control-inline-size,28px)] w-full items-center", isUser ? "justify-end" : "justify-start")}
+    >
       <div
         data-role="message-actions"
         data-menu-open={menuOpen ? "true" : "false"}
         aria-label="消息操作"
         className={cn(
-          "message-actions inline-flex items-center gap-0 select-none [-webkit-user-select:none] transition-opacity duration-150 motion-reduce:transition-none",
+          "message-actions inline-flex min-h-[var(--control-inline-size,28px)] items-center gap-0 text-[0.78571rem] text-muted select-none [-webkit-user-select:none] transition-opacity duration-150 motion-reduce:transition-none",
           isUser &&
             cn(
-              "user-message-action",
-              menuOpen ? "opacity-100" : "opacity-0 group-hover/msg:opacity-100 has-[:focus-visible]:opacity-100 [@media(hover:none)]:opacity-100",
+              "user-message-action justify-end",
+              menuOpen
+                ? "opacity-100"
+                : "opacity-0 group-hover/msg:opacity-100 group-has-[:focus-visible]/msg:opacity-100 [@media(hover:none)]:opacity-100 [@media(pointer:coarse)]:opacity-100 max-[760px]:opacity-100",
             ),
         )}
       >
@@ -421,8 +427,8 @@ export function MessageActionBar({
             dateTime={timestamp.iso}
             title={timestamp.title}
             className={cn(
-              "message-time text-[length:var(--menu-description-font-size,11px)] tabular-nums text-muted",
-              hasButtons && "mr-[7px] max-[760px]:mr-2",
+              "message-time whitespace-nowrap tabular-nums text-muted",
+              hasButtons && "mr-[7px] max-[760px]:mr-2 [@media(hover:none)]:mr-2 [@media(pointer:coarse)]:mr-2",
             )}
           >
             {timestamp.text}
@@ -480,8 +486,8 @@ export function MessageActionBar({
             dateTime={timestamp.iso}
             title={timestamp.title}
             className={cn(
-              "message-time text-[length:var(--menu-description-font-size,11px)] tabular-nums text-muted",
-              hasButtons && "ml-[7px] max-[760px]:ml-2",
+              "message-time whitespace-nowrap tabular-nums text-muted",
+              hasButtons && "ml-[7px] max-[760px]:ml-2 [@media(hover:none)]:ml-2 [@media(pointer:coarse)]:ml-2",
               menuOpen ? "opacity-100" : hoverRevealClass,
             )}
           >

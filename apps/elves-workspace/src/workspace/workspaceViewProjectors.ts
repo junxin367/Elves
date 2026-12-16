@@ -38,6 +38,7 @@ import type {
   TranscriptEditedFileEntry,
   TranscriptItem,
   TranscriptMediaAsset,
+  TranscriptSubagentInfo,
 } from "./conversation/index";
 import type { ReaderBackgroundTaskItem, ReaderScopedLoadContext, ReaderTabLoaders, ReaderTaskRecordsSnapshot } from "./reader/index";
 import { useReaderStore } from "./reader/readerStore";
@@ -141,15 +142,61 @@ function readRecordArray(value: unknown): Record<string, unknown>[] {
   return value.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object" && !Array.isArray(item)));
 }
 
-function countDiffLineStats(diff: string | undefined): { additions: number; deletions: number } {
-  if (!diff) return { additions: 0, deletions: 0 };
+function countDiffLineStats(diff: string | undefined): { additions: number; deletions: number } | null {
+  if (!diff) return null;
+  const lines = diff.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
   let additions = 0;
   let deletions = 0;
-  for (const line of diff.split(/\r?\n/)) {
-    if (line.startsWith("+") && !line.startsWith("+++")) additions += 1;
-    else if (line.startsWith("-") && !line.startsWith("---")) deletions += 1;
+  let hasHunk = false;
+  let inHunk = false;
+  let oldExpected = 0;
+  let newExpected = 0;
+  let oldSeen = 0;
+  let newSeen = 0;
+  const finishHunk = () => {
+    if (!inHunk) return true;
+    const valid = oldSeen === oldExpected && newSeen === newExpected;
+    inHunk = false;
+    return valid;
+  };
+  for (const line of lines) {
+    const hunkMatch = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    if (hunkMatch) {
+      if (!finishHunk()) return null;
+      hasHunk = true;
+      inHunk = true;
+      oldExpected = hunkMatch[2] == null ? 1 : Number(hunkMatch[2]);
+      newExpected = hunkMatch[4] == null ? 1 : Number(hunkMatch[4]);
+      oldSeen = 0;
+      newSeen = 0;
+      continue;
+    }
+    if (!inHunk) continue;
+    if (line.startsWith("\\")) continue;
+    if (line.startsWith(" ")) {
+      oldSeen += 1;
+      newSeen += 1;
+    } else if (line.startsWith("+")) {
+      newSeen += 1;
+      additions += 1;
+    } else if (line.startsWith("-")) {
+      oldSeen += 1;
+      deletions += 1;
+    } else if (oldSeen === oldExpected && newSeen === newExpected) {
+      inHunk = false;
+    } else {
+      return null;
+    }
   }
-  return { additions, deletions };
+  if (!finishHunk()) return null;
+  return hasHunk ? { additions, deletions } : null;
+}
+
+function resolveProjectedMessageSentAtMs(raw: ThreadTurnItem): number | undefined {
+  const rec = raw as Record<string, unknown>;
+  const metadata = rec.messageMetadata && typeof rec.messageMetadata === "object" ? (rec.messageMetadata as Record<string, unknown>) : null;
+  const candidate = rec.sentAtMs ?? metadata?.sentAtMs ?? rec.createdAtMs ?? metadata?.createdAtMs;
+  return typeof candidate === "number" && Number.isFinite(candidate) && candidate > 0 ? candidate : undefined;
 }
 
 function normalizeEditedFileKind(raw: unknown): TranscriptEditedFileEntry["kind"] {
@@ -167,8 +214,9 @@ function collectTurnFileChanges(
     {
       path: string;
       kind: TranscriptEditedFileEntry["kind"];
-      additions: number;
-      deletions: number;
+      additions?: number;
+      deletions?: number;
+      statsValid: boolean;
       diffs: string[];
       records: Array<{ readonly kind?: string; readonly diff?: string }>;
     }
@@ -182,20 +230,29 @@ function collectTurnFileChanges(
     const kind = normalizeEditedFileKind(change.kind);
     const diff = readNonEmptyString(change.diff);
     const diffStats = countDiffLineStats(diff);
-    const additions = typeof change.additions === "number" ? change.additions : diffStats.additions;
-    const deletions = typeof change.deletions === "number" ? change.deletions : diffStats.deletions;
+    const hasExplicitStats = typeof change.additions === "number" && typeof change.deletions === "number";
+    const statsValid = hasExplicitStats || diffStats !== null;
+    const additions = hasExplicitStats ? (change.additions as number) : diffStats?.additions;
+    const deletions = hasExplicitStats ? (change.deletions as number) : diffStats?.deletions;
     const existing = target.get(filePath);
     if (existing) {
-      existing.additions += additions;
-      existing.deletions += deletions;
+      if (existing.statsValid && statsValid && typeof additions === "number" && typeof deletions === "number") {
+        existing.additions = (existing.additions ?? 0) + additions;
+        existing.deletions = (existing.deletions ?? 0) + deletions;
+      } else {
+        existing.statsValid = false;
+        existing.additions = undefined;
+        existing.deletions = undefined;
+      }
       if (diff) existing.diffs.push(diff);
       existing.records.push({ kind, diff });
     } else {
       target.set(filePath, {
         path: filePath,
         kind,
-        additions,
-        deletions,
+        additions: statsValid ? additions : undefined,
+        deletions: statsValid ? deletions : undefined,
+        statsValid,
         diffs: diff ? [diff] : [],
         records: [{ kind, diff }],
       });
@@ -405,6 +462,59 @@ function projectActivityStep(raw: ThreadTurnItem): ActivityStepItem | null {
   return null;
 }
 
+/** 对齐 6072e9be6:features/messages/subagents.js，识别并投影主会话流中的子代理条目。 */
+function normalizeSubagentToken(value: unknown): string {
+  return String(value ?? "")
+    .replace(/([a-z\d])([A-Z])/gu, "$1_$2")
+    .replace(/[\s-]+/gu, "_")
+    .toLowerCase();
+}
+
+function projectSubagentInfo(raw: ThreadTurnItem): TranscriptSubagentInfo | null {
+  const token = normalizeSubagentToken(raw.type);
+  if (token !== "sub_agent_activity" && token !== "collab_agent_tool_call" && token !== "multi_agent_action") {
+    return null;
+  }
+  const rec = raw as Record<string, unknown>;
+  const receiverIds = Array.isArray(rec.receiverThreadIds) ? rec.receiverThreadIds : Array.isArray(rec.receiver_thread_ids) ? rec.receiver_thread_ids : [];
+  const subagentId = readNonEmptyString(rec.agentThreadId) ?? readNonEmptyString(rec.agent_thread_id) ?? readNonEmptyString(receiverIds[0]) ?? raw.id;
+  const agentPathLast = readNonEmptyString(rec.agentPath ?? rec.agent_path)
+    ?.split("/")
+    .map(part => part.trim())
+    .filter(part => part && part !== "root")
+    .at(-1)
+    ?.replace(/[_-]+/gu, " ");
+  const name =
+    readNonEmptyString(rec.displayName) ??
+    (agentPathLast ? (agentPathLast[0] ?? "").toLocaleUpperCase() + agentPathLast.slice(1).toLocaleLowerCase() : undefined) ??
+    readNonEmptyString(rec.agentNickname) ??
+    "子代理";
+  const displayToken = normalizeSubagentToken(rec.displayStatus ?? rec.kind ?? raw.status);
+  const statusMap: Record<string, { readonly status: TranscriptSubagentInfo["status"]; readonly label: string; readonly running: boolean }> = {
+    active: { status: "active", label: "开始工作", running: true },
+    started: { status: "active", label: "开始工作", running: true },
+    running: { status: "active", label: "执行中", running: true },
+    in_progress: { status: "active", label: "执行中", running: true },
+    updated: { status: "updated", label: "已更新", running: false },
+    interacted: { status: "updated", label: "已更新", running: false },
+    interrupted: { status: "interrupted", label: "已中断", running: false },
+    completed: { status: "completed", label: "已完成", running: false },
+    closed: { status: "closed", label: "已关闭", running: false },
+    failed: { status: "failed", label: "执行失败", running: false },
+    errored: { status: "failed", label: "执行失败", running: false },
+    error: { status: "failed", label: "执行失败", running: false },
+    not_found: { status: "failed", label: "执行失败", running: false },
+  };
+  const resolved = statusMap[displayToken] ?? { status: "unknown" as const, label: "状态未知", running: false };
+  return {
+    subagentId,
+    name,
+    status: resolved.status,
+    statusLabel: resolved.label,
+    running: resolved.running,
+  };
+}
+
 export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | undefined): TranscriptItem[] {
   const items: TranscriptItem[] = [];
   for (const turn of turns ?? []) {
@@ -415,8 +525,9 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
       {
         path: string;
         kind: TranscriptEditedFileEntry["kind"];
-        additions: number;
-        deletions: number;
+        additions?: number;
+        deletions?: number;
+        statsValid: boolean;
         diffs: string[];
         records: Array<{ readonly kind?: string; readonly diff?: string }>;
       }
@@ -450,7 +561,8 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
       flushPendingSteps();
 
       const text = readItemText(raw);
-      const base = { id: raw.id, text, turnId: turn.id };
+      const createdAtMs = resolveProjectedMessageSentAtMs(raw);
+      const base = { id: raw.id, text, turnId: turn.id, ...(createdAtMs !== undefined ? { createdAtMs } : {}) };
       if (raw.type === "userMessage") {
         const media = projectUserMedia(raw);
         const attachments = projectUserFileAttachments(raw);
@@ -489,6 +601,11 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
         items.push({ ...base, role: "compaction", compactionLabel: raw.completed ? "已压缩上下文" : "正在压缩上下文" });
       } else if (raw.type === "error") {
         items.push({ ...base, role: "error", errorMessage: text || "执行出错" });
+      } else {
+        const subagent = projectSubagentInfo(raw);
+        if (subagent) {
+          items.push({ ...base, role: "subagent", subagent });
+        }
       }
     }
     flushPendingSteps();

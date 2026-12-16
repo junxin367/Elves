@@ -41,15 +41,19 @@ export {
   CompactionDivider,
   CompactionStatusBanner,
   EditedFilesSummaryCard,
+  SUBAGENT_VARIANT_COLORS,
+  SubagentAvatarIcon,
   SubagentCard,
   ToolCallDetailCard,
   TurnErrorNotice,
+  hashSubagentVariant,
   type CompactionStatusBannerProps,
   type EditedFilesSummaryCardProps,
   type SubagentCardProps,
   type ToolCallDetailCardProps,
   type TurnErrorNoticeProps,
 } from "./MessageItemViews";
+export type { SubagentAvatarIconProps } from "./SubagentAvatarIcon";
 export {
   PromptComposer,
   serializePromptDocSignature,

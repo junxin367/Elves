@@ -78,13 +78,14 @@ function StaticUserQuotesBar({
         const displayLabel = resolveStaticQuoteDisplayText(quote);
         const canJump = Boolean(onJumpToQuoteSource);
         const pillClass = cn(
-          "message-quote-pill elves-focus-ring inline-flex min-h-[28px] max-w-[min(100%,200px)] max-[760px]:max-w-[140px] items-center gap-1.5 rounded-[8px] border border-line bg-side px-2 py-1 text-[length:var(--control-font-size-sm,12px)] text-fg-secondary select-none [-webkit-user-select:none]",
-          canJump && "cursor-pointer hover:bg-hover hover:text-fg",
+          "message-quote-pill message-quote-chip elves-focus-ring inline-flex min-h-[28px] max-w-[min(100%,200px)] max-[760px]:max-w-[140px] items-center gap-1.5 rounded-[8px] border border-line bg-[color-mix(in_srgb,var(--text)_4%,var(--composer-bg,var(--side)))] px-2 py-1 text-left text-[length:var(--control-font-size-sm,12px)] leading-[1.35] text-fg select-none [-webkit-user-select:none]",
+          canJump &&
+            "cursor-pointer hover:border-[color-mix(in_srgb,var(--text)_24%,var(--line))] hover:bg-[color-mix(in_srgb,var(--text)_7%,var(--composer-bg,var(--side)))]",
         );
         const inner = (
           <>
-            <Icon name={iconMeta.name} size={14} className={cn("shrink-0", iconMeta.colorClass)} />
-            <span className={cn("min-w-0 truncate", quote.sourcePath && "font-mono text-[length:var(--code-font-size,11px)]")}>{displayLabel}</span>
+            <Icon name={iconMeta.name} size={14} className={cn("message-quote-icon shrink-0", iconMeta.colorClass)} />
+            <span className={cn("message-quote-label min-w-0 truncate font-medium text-fg", quote.sourcePath && "is-mono font-mono")}>{displayLabel}</span>
           </>
         );
         if (canJump) {
@@ -139,10 +140,12 @@ function MessageTextBubble({ rowProps, isUser }: { readonly rowProps: MessageRow
       onClick={handleBubbleClick}
       className={cn(
         "min-w-0 max-w-full text-[length:var(--font-size,14px)] text-fg select-text",
-        // 用户要求（6072e9be6:conversation.css:15,842）：用户消息气泡无边框，使用主题 --user-message-bg / --user-message-text、18px 圆角、12px 18px 内边距
+        // 用户要求（6072e9be6:conversation.css:14,18,381,839,943）：
+        // 用户气泡无边框，桌面 max-w 85%、手机 95%，18px 圆角、12px 18px 内边距、whitespace-pre-wrap 与 1.625 行高；
+        // 助手正文行高 1.625，手机端 0.92857rem，且末段由 markdown.css 清零下边距，确保操作栏紧贴正文无偏移。
         isUser
-          ? "user-bubble max-w-[85%] rounded-[18px] bg-[var(--user-message-bg)] px-[18px] py-[12px] leading-[1.625] text-[color:var(--user-message-text)]"
-          : "markdown w-full leading-[1.6]",
+          ? "user-bubble max-w-[85%] max-[760px]:max-w-[95%] rounded-[18px] bg-[var(--user-message-bg)] px-[18px] py-[12px] whitespace-pre-wrap break-words leading-[1.625] text-[color:var(--user-message-text)]"
+          : "markdown w-full break-words leading-[1.625] max-[760px]:text-[0.92857rem]",
       )}
     >
       {/* 用户要求（user-content.js:212 & conversation.css:31）：无底框行内 Skill 标签统一到三端用户气泡；有效路径支持点击打开 SKILL.md */}
@@ -367,8 +370,8 @@ function MessageRow(props: MessageRowProps) {
   const hasQuotesLayer = isUser && !isEditing && (item.quotes?.length ?? 0) > 0;
 
   return (
-    <div className="w-full pt-[6px] pb-[20px] max-[760px]:pb-[14px]">
-      {/* 用户要求（items.js:59 & conversation.css:846,1674）：已发送用户消息严格采用「1. 图片/视频 → 2. 文件胶囊 → 3. 静态引用条 → 4. 正文气泡」四层独立兄弟结构 */}
+    <div className={cn("w-full pt-[6px] pb-[20px]", isUser && "max-[760px]:pb-[14px]")}>
+      {/* 用户要求（items.js:59 & conversation.css:838,846,1674）：已发送用户消息采用「图片 → 文件 → 引用 → 正文气泡」四层独立兄弟结构（gap 8px）；助手消息正文与操作栏之间零额外 gap。 */}
       <article
         ref={rowRef}
         data-message-id={item.id}
@@ -379,8 +382,8 @@ function MessageRow(props: MessageRowProps) {
         data-highlighted={isHighlighted ? "true" : "false"}
         onContextMenu={handleArticleContextMenu}
         className={cn(
-          "message group/msg flex w-full min-w-0 flex-col gap-1.5 rounded-[12px] transition-colors duration-300 motion-reduce:transition-none",
-          isUser ? "user-message items-end" : "agent-message items-start",
+          "message group/msg flex w-full min-w-0 flex-col rounded-[12px] transition-colors duration-300 motion-reduce:transition-none",
+          isUser ? "user-message items-end gap-2" : "agent-message items-start gap-0",
           isHighlighted && "user-msg-nav-flash bg-accent-solid/10 ring-1 ring-accent-solid/45",
         )}
       >
@@ -522,20 +525,26 @@ function ConversationTranscriptStage({
           /* 用户要求（S5 & history-view.js:289 & conversation.css:471）：无边框默认空态/欢迎页/加载失败态，置于 StateStage 4/6 线 */
           emptyState ?? <ConversationDefaultEmptyState pane={pane} creating={creating} historyError={historyError} onRetryHistory={onRetryHistory} />
         }
-        renderItem={(item, idx) => (
-          <MessageRow
-            {...buildMessageRowProps({
-              props,
-              item,
-              isLastItem: idx === visibleItems.length - 1,
-              isRunning,
-              hasActiveDock,
-              collapsedRetryCount: retryChainSummary.latestErrorItemId === item.id ? retryChainSummary.collapsedCount : 0,
-              interactions,
-              onToggleActivity,
-            })}
-          />
-        )}
+        renderItem={(item, idx) => {
+          const nextItem = visibleItems[idx + 1];
+          // 对齐 6072e9be6 conversation.css:14：每轮（.turn）底部保留 24px 间隔，避免贴底滚动与轮次边界出现约 24px 垂直错位。
+          const isTurnBoundary = Boolean(item.turnId) && (!nextItem || nextItem.turnId !== item.turnId);
+          const row = (
+            <MessageRow
+              {...buildMessageRowProps({
+                props,
+                item,
+                isLastItem: idx === visibleItems.length - 1,
+                isRunning,
+                hasActiveDock,
+                collapsedRetryCount: retryChainSummary.latestErrorItemId === item.id ? retryChainSummary.collapsedCount : 0,
+                interactions,
+                onToggleActivity,
+              })}
+            />
+          );
+          return isTurnBoundary ? <div className="w-full pb-6">{row}</div> : row;
+        }}
       />
 
       {windowMode === "detached" ? (

@@ -213,11 +213,76 @@ export function splitActivityBlocks(steps: readonly ActivityStepItem[]): readonl
   return blocks;
 }
 
-/** 计算外层 `<details class="activity-group">` 的总览摘要文案（对齐 6072e9be6:activity-state.js）。 */
+/** 对齐 6072e9be6:item-presentation.js::readableToolName，将工具/服务器名转为可读中点标题（如 context7 · resolve library id、workspace lint check）。 */
+export function formatReadableToolTitle(step: ActivityStepItem): string {
+  const words = (value: string | undefined) =>
+    String(value || "")
+      .replace(/^mcp__/u, "")
+      .replace(/([a-z\d])([A-Z])/gu, "$1 $2")
+      .replace(/[._/-]+/gu, " ")
+      .replace(/\s+/gu, " ")
+      .trim();
+  const server = words(step.server);
+  const tool = words(step.tool);
+  if (server && tool) return `${server} · ${tool}`;
+  if (tool) return tool;
+  if (server) return server;
+  const raw = (step.title || "").trim();
+  if (!raw) return step.kind === "dynamicToolCall" ? "动态工具" : "MCP 工具";
+  if (raw.includes(" · ")) {
+    return raw
+      .split(/\s*·\s*/u)
+      .map(words)
+      .filter(Boolean)
+      .join(" · ");
+  }
+  if (raw.includes(" / ") && !/^[a-zA-Z]:[\\/]|^\/|^\.\.?\//u.test(raw)) {
+    return raw
+      .split(/\s+\/\s+/u)
+      .map(words)
+      .filter(Boolean)
+      .join(" · ");
+  }
+  return words(raw) || raw;
+}
+
+/** 对齐 6072e9be6:item-presentation.js::genericToolPresentation，判定是否为浏览器类工具。 */
+export function isBrowserToolStep(step: ActivityStepItem): boolean {
+  return /(?:^|[\s_-])(?:browser|chrome|cua)(?:$|[\s_-])/iu.test(`${step.server || ""} ${step.tool || ""} ${step.title || ""}`);
+}
+
+/** 对齐 6072e9be6:items.js:290-297，文件修改步骤行仅展示文件名基名，以中文顿号分隔。 */
+export function formatFileChangeBasenames(step: ActivityStepItem): string {
+  if (step.paths && step.paths.length > 0) {
+    return step.paths
+      .map(
+        p =>
+          String(p || "")
+            .split(/[\\/]/u)
+            .at(-1) || p,
+      )
+      .filter(Boolean)
+      .join("、");
+  }
+  const fallback = (step.title || "").replace(/^(?:文件变更|修改文件)\s*[·:/-]\s*/u, "").trim();
+  if (!fallback) return "";
+  return fallback
+    .split(/[,，、]\s*/u)
+    .map(
+      p =>
+        String(p || "")
+          .split(/[\\/]/u)
+          .at(-1) || p,
+    )
+    .filter(Boolean)
+    .join("、");
+}
+
+/** 计算外层 `<details class="activity-group">` 的总览摘要文案（对齐 6072e9be6:activity-state.js:114，无计时统一显示“活动”）。 */
 export function summarizeOuterActivityLabel(steps: readonly ActivityStepItem[], running: boolean): string {
   if (running) {
     const activeStep = [...steps].reverse().find(step => isStepInProgress(step.status));
-    if (!activeStep) return "正在处理";
+    if (!activeStep) return "活动";
     const kind = normalizeActivityStepKind(activeStep.kind);
     if (kind === "reasoning") return "正在思考";
     if (kind === "command") return "正在运行命令";
@@ -227,10 +292,7 @@ export function summarizeOuterActivityLabel(steps: readonly ActivityStepItem[], 
     if (kind === "skill") return "正在使用技能";
     return "正在调用工具";
   }
-  const normalizedKinds = steps.map(step => normalizeActivityStepKind(step.kind));
-  const onlyReasoning = normalizedKinds.length > 0 && normalizedKinds.every(kind => kind === "reasoning");
-  if (onlyReasoning) return "已思考";
-  return "已完成操作";
+  return "活动";
 }
 
 /** 将过程步骤列表归约为折叠摘要行展示模型（含运行态当前步骤、空窗思考兜底与结束态汇总）。 */
@@ -313,27 +375,41 @@ export function summarizeActivitySteps(steps: readonly ActivityStepItem[], runni
     };
   }
 
-  const summaryParts: string[] = [];
-  if (toolCount) summaryParts.push("使用了工具");
-  if (skillCount) summaryParts.push("使用了技能");
-  if (searchCount) summaryParts.push("搜索了网页");
-  if (imageCount) summaryParts.push("查看了图像");
-  if (fileCount) summaryParts.push("编辑了文件");
-  if (commandCount) summaryParts.push("运行了命令");
-  const text = summaryParts.join("，") || (reasoningCount ? "已完成思考" : "已完成操作");
-  const icon: ActivityPresentation["icon"] = searchCount
-    ? "globe"
-    : skillCount
-      ? "sparkles"
-      : imageCount
-        ? "image"
-        : fileCount
-          ? "file"
-          : commandCount
-            ? "terminal"
-            : reasoningCount
-              ? "thinking"
-              : "settings";
+  // 对齐 6072e9be6:activity-state.js:180-285：汇总工具集成名并按「浏览器 / 纯搜索 -> globe，工具 -> toolModules(settings)，技能 -> skillCard，文件 -> fileChange，命令 -> terminal，思考 -> thinking」定图标。
+  const toolSteps = steps.filter(s => {
+    const k = normalizeActivityStepKind(s.kind);
+    return k === "tool" || k === "dynamicToolCall";
+  });
+  const integrationNames = [
+    ...new Set(
+      toolSteps.map(s => {
+        if (isBrowserToolStep(s)) return "浏览器";
+        return (s.server || s.tool || "工具").trim();
+      }),
+    ),
+  ];
+  const joinedIntegrationName =
+    integrationNames.length > 1 ? `${integrationNames.slice(0, -1).join("、")}和${integrationNames.at(-1)}` : (integrationNames[0] ?? "");
+  const isIntegration = integrationNames.length > 0 && !integrationNames.includes("浏览器");
+  const text =
+    `${joinedIntegrationName ? `已使用 ${joinedIntegrationName}${isIntegration ? " 集成" : ""}` : ""}${skillCount ? "使用了技能" : ""}${searchCount ? "搜索了网页" : ""}${imageCount ? "查看了图像" : ""}${fileCount ? "编辑了多个文件" : ""}${commandCount ? "运行了命令" : ""}` ||
+    (reasoningCount ? "思考" : "已完成操作");
+  const icon: ActivityPresentation["icon"] =
+    (integrationNames.length === 1 && ["Chrome", "Edge", "浏览器"].includes(joinedIntegrationName)) || (toolCount === 0 && searchCount > 0)
+      ? "globe"
+      : toolCount > 0
+        ? "settings"
+        : skillCount > 0
+          ? "sparkles"
+          : imageCount > 0
+            ? "image"
+            : fileCount > 0
+              ? "file"
+              : commandCount > 0
+                ? "terminal"
+                : reasoningCount > 0
+                  ? "thinking"
+                  : "terminal";
 
   return { text, kind: "summary", itemId: "summary", active: false, thinking: false, icon, description };
 }

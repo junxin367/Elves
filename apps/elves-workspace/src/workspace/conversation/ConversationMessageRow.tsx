@@ -57,7 +57,7 @@ export function renderSpecialRoleRow(props: MessageRowProps): ReactNode | null {
   const { item, pane, pausedForApproval } = props;
   if (item.role === "activity") {
     return (
-      <div className="w-full py-1.5">
+      <div className="w-full">
         <ActivityGroup
           groupId={item.activityGroupId || item.id}
           steps={item.activitySteps ?? []}
@@ -83,14 +83,14 @@ export function renderSpecialRoleRow(props: MessageRowProps): ReactNode | null {
   }
   if ((item.role === "edited_files" || item.kind === "editedFilesSummary") && (item.editedFiles?.length ?? 0) > 0) {
     return (
-      <div className="w-full py-1.5">
+      <div className="w-full">
         <EditedFilesSummaryCard files={item.editedFiles!} incomplete={item.editedFilesIncomplete === true} onOpenDiff={props.onOpenDiff} />
       </div>
     );
   }
   if (item.role === "subagent" && item.subagent) {
     return (
-      <div className="w-full py-1.5">
+      <div className="w-full mb-1">
         <SubagentCard subagent={item.subagent} canOpenInSidePanel={pane.paneKind === "main"} onOpenSubagent={props.onOpenSubagent} />
       </div>
     );

@@ -14,6 +14,7 @@ import {
 } from "@elves/ui";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { formatDateTime } from "../../../../../assets/harness/format.js";
+import { SubagentAvatarIcon } from "../conversation/SubagentAvatarIcon";
 import { computeLiveElapsedMs, formatSubagentStatusText, resolveSideThreadStatusBadge } from "./changesModels";
 import { formatDurationCompact } from "./readerModels";
 import type { ReaderBackgroundTaskItem, ReaderBackgroundTaskStatus, ReaderLauncherCapabilities, ReaderSubagentItem, ReaderTab } from "./readerTypes";
@@ -231,70 +232,88 @@ export function SubagentsListView({ tab, onOpenSubagent, onRefresh }: SubagentsL
         ) : (
           <div className="flex flex-col gap-4">
             {activeItems.length > 0 ? (
-              <section aria-label="执行中" className="flex flex-col gap-1">
-                <div className="flex items-center justify-between px-1 pb-1">
-                  <span className="text-[length:var(--control-font-size-sm,12px)] font-semibold text-fg-secondary">执行中</span>
-                  <Badge variant="info" size="sm">
-                    {activeItems.length}
-                  </Badge>
+              <section aria-label="执行中" className="subagents-section flex flex-col gap-0.5 min-w-0">
+                <div className="subagents-section-head flex items-center justify-between gap-2 px-1 pb-1.5 text-[length:var(--menu-description-font-size,11px)] font-medium text-muted tabular-nums">
+                  <span>执行中</span>
+                  <span>{activeItems.length}</span>
                 </div>
-                {activeItems.map(agent => {
-                  const st = formatSubagentStatusText(agent, false, nowMs, loadedAtMs);
-                  return (
-                    <button
-                      key={agent.id}
-                      type="button"
-                      onClick={() => onOpenSubagent?.(agent)}
-                      className="elves-focus-ring flex h-10 w-full items-center justify-between gap-2 rounded-[8px] border border-line bg-bg px-3 text-left cursor-pointer hover:bg-hover"
-                    >
-                      <span className="flex min-w-0 flex-1 items-center gap-2">
-                        <span aria-hidden="true" className="inline-flex shrink-0" style={agent.colorToken ? { color: agent.colorToken } : undefined}>
-                          <Icon name="subagents" size={16} className={agent.colorToken ? undefined : "text-accent-solid"} />
+                <div className="subagents-list flex flex-col min-w-0 border-t border-line">
+                  {activeItems.map(agent => {
+                    const st = formatSubagentStatusText(agent, false, nowMs, loadedAtMs);
+                    const isWaiting = st.tone === "warning";
+                    return (
+                      <button
+                        key={agent.id}
+                        type="button"
+                        onClick={() => onOpenSubagent?.(agent)}
+                        className="subagent-list-row elves-focus-ring flex min-h-[44px] w-full min-w-0 items-center gap-2.5 border-0 border-b border-line rounded-none bg-transparent px-1.5 py-[9px] text-left text-[length:var(--menu-font-size,13px)] leading-[1.4] text-fg cursor-pointer transition-colors duration-150 hover:rounded-[6px] hover:bg-hover"
+                      >
+                        {/* 用户要求（6072e9be6 features.css:658-669）：左侧复用同源 12 色子智能体几何图标，右侧展示状态与 1.6s 脉冲圆点。 */}
+                        <span className="subagent-list-row-icon inline-flex h-4 w-4 shrink-0 items-center justify-center">
+                          <SubagentAvatarIcon
+                            name={agent.name || agent.title || agent.id}
+                            running={st.pulsing}
+                            colorOverride={agent.colorToken}
+                            className="h-4 w-4"
+                          />
                         </span>
-                        <span className="truncate text-[length:var(--control-font-size-md,13px)] font-medium text-fg">
-                          {agent.name || agent.title || "子智能体"}
+                        <span className="subagent-list-row-name min-w-0 flex-1 truncate font-medium">{agent.name || agent.title || "子智能体"}</span>
+                        <span
+                          className={cn(
+                            "subagent-list-row-status inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[length:var(--control-font-size-sm,12px)] tabular-nums",
+                            isWaiting ? "is-waiting text-warning-text" : "is-active text-success-text",
+                          )}
+                        >
+                          <span
+                            className={cn("subagent-status-dot h-1.5 w-1.5 shrink-0 rounded-full bg-current", st.pulsing && "subagent-pulse-dot")}
+                            aria-hidden="true"
+                          />
+                          <span>{st.label}</span>
                         </span>
-                      </span>
-                      <Badge variant={st.tone} size="sm" dot={st.pulsing}>
-                        {st.label}
-                      </Badge>
-                    </button>
-                  );
-                })}
+                      </button>
+                    );
+                  })}
+                </div>
               </section>
             ) : null}
 
             {completedItems.length > 0 ? (
-              <section aria-label="已完成" className="flex flex-col gap-1">
-                <div className="flex items-center justify-between px-1 pb-1">
-                  <span className="text-[length:var(--control-font-size-sm,12px)] font-semibold text-fg-secondary">已完成</span>
-                  <Badge variant="neutral" size="sm">
-                    {completedItems.length}
-                  </Badge>
+              <section aria-label="已完成" className="subagents-section flex flex-col gap-0.5 min-w-0">
+                <div className="subagents-section-head flex items-center justify-between gap-2 px-1 pb-1.5 text-[length:var(--menu-description-font-size,11px)] font-medium text-muted tabular-nums">
+                  <span>已完成</span>
+                  <span>{completedItems.length}</span>
                 </div>
-                {completedItems.map(agent => {
-                  const st = formatSubagentStatusText(agent, true, nowMs, loadedAtMs);
-                  return (
-                    <button
-                      key={agent.id}
-                      type="button"
-                      onClick={() => onOpenSubagent?.(agent)}
-                      className="elves-focus-ring flex h-10 w-full items-center justify-between gap-2 rounded-[8px] border border-line bg-bg px-3 text-left cursor-pointer hover:bg-hover"
-                    >
-                      <span className="flex min-w-0 flex-1 items-center gap-2">
-                        <span aria-hidden="true" className="inline-flex shrink-0" style={agent.colorToken ? { color: agent.colorToken } : undefined}>
-                          <Icon name="subagents" size={16} className={agent.colorToken ? undefined : "text-muted"} />
+                <div className="subagents-list flex flex-col min-w-0 border-t border-line">
+                  {completedItems.map(agent => {
+                    const st = formatSubagentStatusText(agent, true, nowMs, loadedAtMs);
+                    return (
+                      <button
+                        key={agent.id}
+                        type="button"
+                        onClick={() => onOpenSubagent?.(agent)}
+                        className="subagent-list-row elves-focus-ring flex min-h-[44px] w-full min-w-0 items-center gap-2.5 border-0 border-b border-line rounded-none bg-transparent px-1.5 py-[9px] text-left text-[length:var(--menu-font-size,13px)] leading-[1.4] text-fg cursor-pointer transition-colors duration-150 hover:rounded-[6px] hover:bg-hover"
+                      >
+                        <span className="subagent-list-row-icon inline-flex h-4 w-4 shrink-0 items-center justify-center">
+                          <SubagentAvatarIcon
+                            name={agent.name || agent.title || agent.id}
+                            running={false}
+                            colorOverride={agent.colorToken}
+                            className="h-4 w-4"
+                          />
                         </span>
-                        <span className="truncate text-[length:var(--control-font-size-md,13px)] font-medium text-fg">
-                          {agent.name || agent.title || "子智能体"}
+                        <span className="subagent-list-row-name min-w-0 flex-1 truncate font-medium">{agent.name || agent.title || "子智能体"}</span>
+                        <span
+                          className={cn(
+                            "subagent-list-row-status inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[length:var(--control-font-size-sm,12px)] tabular-nums",
+                            st.tone === "danger" ? "is-failed text-danger-text" : "is-completed text-muted",
+                          )}
+                        >
+                          <span>{st.label}</span>
                         </span>
-                      </span>
-                      <Badge variant={st.tone} size="sm">
-                        {st.label}
-                      </Badge>
-                    </button>
-                  );
-                })}
+                      </button>
+                    );
+                  })}
+                </div>
               </section>
             ) : null}
           </div>

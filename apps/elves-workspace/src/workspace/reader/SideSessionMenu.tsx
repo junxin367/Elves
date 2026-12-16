@@ -1,5 +1,6 @@
 import { Badge, Button, ContextMenu, type ContextMenuItem, type ContextMenuPoint, Icon, PopoverContent, PopoverRoot, PopoverTrigger, cn } from "@elves/ui";
 import { type MouseEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { SubagentAvatarIcon } from "../conversation/SubagentAvatarIcon";
 import {
   type SideSessionMenuSnapshot,
   computeLiveElapsedMs,
@@ -546,14 +547,13 @@ export function SideSessionMenu({
                         onClick={() => handleMenuSubpageNavigate(() => onOpenSubagent?.(agent))}
                         className={SIDE_MENU_ITEM_CLASS}
                       >
-                        {/* 用户要求在会话菜单运行中子智能体行前显示与正文同源的彩色图标。 */}
-                        <span
-                          aria-hidden="true"
-                          className="inline-flex shrink-0 items-center justify-center"
-                          style={agent.colorToken ? { color: agent.colorToken } : undefined}
-                        >
-                          <Icon name="subagents" size="1.1em" className={agent.colorToken ? undefined : "text-accent-solid"} />
-                        </span>
+                        {/* 用户要求（6072e9be6 shell.js:808,957）：会话菜单运行中子智能体行前复用与正文卡片同源的 12 色几何图标，并带 6s 轻缓自旋。 */}
+                        <SubagentAvatarIcon
+                          name={agent.name || agent.title || agent.id}
+                          running={st.pulsing || agent.status === "active"}
+                          colorOverride={agent.colorToken}
+                          className="h-4 w-4"
+                        />
                         <span className="min-w-0 flex-1 truncate" title={agent.name || agent.title || "子智能体"}>
                           {agent.name || agent.title || "子智能体"}
                         </span>
