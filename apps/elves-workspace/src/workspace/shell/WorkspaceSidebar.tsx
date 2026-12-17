@@ -684,6 +684,8 @@ interface SidebarToolbarProps {
   readonly viewToggleRef: RefObject<HTMLButtonElement | null>;
   readonly instanceFilterTriggerRef: RefObject<HTMLButtonElement | null>;
   readonly autoCloseMachineRef: RefObject<SidebarSearchAutoCloseMachine | null>;
+  /** OPT-025：桌面三列 Grid 模式下在侧栏顶栏最右预留 32px 占位槽承接全局唯一 sidebar-toggle-floater */
+  readonly reserveToggleSlot?: boolean;
   readonly onToggleViewMode: () => void;
   readonly onQueryChange: (nextValue: string) => void;
   readonly onCloseSearch: () => void;
@@ -717,6 +719,7 @@ function SidebarToolbar({
   viewToggleRef,
   instanceFilterTriggerRef,
   autoCloseMachineRef,
+  reserveToggleSlot = false,
   onToggleViewMode,
   onQueryChange,
   onCloseSearch,
@@ -759,7 +762,7 @@ function SidebarToolbar({
     /* 对齐旧基线 layout.css:170-203 与 shell.js:157-160：由父级 .sidebar 提供 16px 12px 外边距；
        顶栏 .sidebar-header 内边距 0 8px 16px（高 48px）、品牌 7px 间距 24px 行高、右侧 3 个按钮固定 28×32px 零间距，下方紧接 36px 恒高新建会话/搜索槽。 */
     <div className="flex shrink-0 flex-col" data-slot="sidebar-header-block">
-      <div className="sidebar-header flex items-center justify-between gap-2 px-2 pb-4">
+      <div className={cn("sidebar-header flex items-center justify-between gap-2 px-2", reserveToggleSlot ? "min-h-[52px] py-[10px] mb-[6px]" : "pb-4")}>
         <div className="sidebar-brand flex min-w-0 items-center gap-[7px]" data-slot="sidebar-brand">
           <img src={PRODUCT_LOGO_SRC} alt="Elves" width={24} height={24} className="block size-6 shrink-0 object-contain" />
           <span className="truncate text-[1.14286rem] font-semibold leading-[24px] text-fg">Elves</span>
@@ -835,6 +838,8 @@ function SidebarToolbar({
               <Icon name="search" size={16} />
             </Button>
           </Tooltip>
+          {/* OPT-025：桌面宽屏下在侧栏顶栏最右端预留 32×32 槽位承接工作区层唯一共享按钮 sidebar-toggle-floater，绝不渲染第二枚重复按钮 */}
+          {reserveToggleSlot ? <span aria-hidden="true" data-slot="sidebar-toggle-slot" className="inline-block size-8 shrink-0" /> : null}
         </div>
       </div>
 
@@ -1067,6 +1072,21 @@ export function WorkspaceSidebar({
   const leftActiveTokenRef = useRef<number | null>(null);
   const prevSidebarVisibleRef = useRef<boolean>(sidebarVisible);
   const prevLeftPushControllerRef = useRef<PanelPushController | undefined>(activeLeftPushController);
+
+  // 订阅共享 panelPushController，桌面三列网格宿主触发 transitionend 收尾时同帧收敛本侧状态并清理兜底定时器
+  useEffect(() => {
+    if (!activeLeftPushController) return undefined;
+    return activeLeftPushController.subscribe(state => {
+      setLeftPanelSnapshot(state.left);
+      if (!state.left.isTransitioning && leftFallbackTimerRef.current !== null) {
+        clearTimeout(leftFallbackTimerRef.current);
+        leftFallbackTimerRef.current = null;
+      }
+      if (!state.left.isTransitioning && leftActiveTokenRef.current !== null && state.left.anchorToken === null) {
+        leftActiveTokenRef.current = null;
+      }
+    });
+  }, [activeLeftPushController]);
 
   // T-09 + 2026-12-16 动效对齐：useLayoutEffect 同步落位准备态 + 双 rAF 提交目标过渡，避免收起首帧瞬隐跳变
   useLayoutEffect(() => {
@@ -1982,32 +2002,21 @@ export function WorkspaceSidebar({
           setLeftPanelSnapshot(activeLeftPushController.completeTransition("left", token));
         }
       }}
-      style={
-        isLeftPushManaged && leftPanelSnapshot
-          ? {
-              width: isLeftPushVisible ? `${sidebarWidthPx}px` : "0px",
-              transform: leftPanelSnapshot.styles.transform,
-              opacity: leftPanelSnapshot.styles.opacity,
-              transitionProperty: leftPanelSnapshot.styles.transitionProperty,
-              transitionDuration: leftPanelSnapshot.styles.transitionDuration,
-              transitionTimingFunction: leftPanelSnapshot.styles.transitionTimingFunction,
-              transformOrigin: leftPanelSnapshot.styles.transformOrigin,
-              willChange: leftPanelSnapshot.styles.willChange,
-            }
-          : undefined
-      }
       className={cn(
+        // OPT-025：桌面三列网格模式下外层随 --sidebar-layout-width 真实列宽过渡，全程保留在文档流第 1 列；
         // 对齐 6072e9be6 layout.css:163,305：侧栏统一保留右侧 1px 分隔线，外边距由内部锁定宽容器承载；移动端底栏启用时底部内边距归零由底栏独占。
-        "sidebar flex h-full min-h-0 flex-col border-r border-line bg-side text-fg select-none [-webkit-user-select:none]",
-        isLeftPushManaged ? "shrink-0" : "w-full",
-        isLeftPushManaged && !isLeftPushVisible && "pointer-events-none overflow-hidden border-r-0",
+        "sidebar flex h-full min-h-0 w-full flex-col border-r border-line bg-side text-fg select-none [-webkit-user-select:none]",
+        isLeftPushManaged && "min-w-0 overflow-hidden",
+        isLeftPushManaged && !isLeftPushVisible && "pointer-events-none border-r-0",
         className,
       )}
     >
       <div
-        style={isLeftPushManaged ? { width: `${leftLockedInnerWidth - 1}px` } : undefined}
+        data-role="workspace-sidebar-inner"
+        style={isLeftPushManaged ? { width: `${Math.max(0, leftLockedInnerWidth - 1)}px`, minWidth: `${Math.max(0, leftLockedInnerWidth - 1)}px` } : undefined}
         className={cn(
-          "flex h-full min-h-0 w-full flex-1 flex-col pt-[calc(16px+var(--safe-area-top,0px))] pr-[12px] pl-[calc(12px+var(--safe-area-left,0px))]",
+          "flex h-full min-h-0 w-full flex-1 flex-col pr-[12px] pl-[calc(12px+var(--safe-area-left,0px))]",
+          isLeftPushManaged ? "pt-[var(--safe-area-top,0px)]" : "pt-[calc(16px+var(--safe-area-top,0px))]",
           showMobileBottomNav ? "pb-0" : "pb-[12px]",
         )}
       >
@@ -2026,6 +2035,7 @@ export function WorkspaceSidebar({
           viewToggleRef={viewToggleRef}
           instanceFilterTriggerRef={instanceFilterTriggerRef}
           autoCloseMachineRef={autoCloseMachineRef}
+          reserveToggleSlot={isLeftPushManaged}
           onToggleViewMode={handleToggleViewMode}
           onQueryChange={updateSearchQuery}
           onCloseSearch={() => setSearchOpen(false)}

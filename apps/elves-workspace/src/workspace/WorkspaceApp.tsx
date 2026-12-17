@@ -1,12 +1,21 @@
 import { Button, GlobalTextContextMenu, Icon, SkeletonLine, Tooltip, cn } from "@elves/ui";
-import { type ComponentType, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type CSSProperties, type ComponentType, Suspense, type TransitionEvent, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type CenterReadingAnchor,
+  DEFAULT_LEFT_PANEL_WIDTH_PX,
+  type PanelPushControllerState,
+  alignCenterReadingAnchor,
+  captureCenterReadingAnchor,
+  createOffscreenFreezeController,
+  resolveMainTranscriptElements,
+} from "../engines/panel/index";
 import { createPanelPushController } from "../engines/panel/panelPushController";
 import type { ScrollAnchorController } from "../engines/virtual/index";
 import type { RemoteAccessPageProps } from "../pages/remote-access/index";
 import type { ScheduledTasksPageProps } from "../pages/scheduled-tasks/index";
 import type { SettingsPageProps } from "../pages/settings/index";
 import { ConversationPane, type ConversationPaneProps } from "./conversation/index";
-import { WorkspaceReader, type WorkspaceReaderProps, useReaderStore } from "./reader/index";
+import { READER_DEFAULT_WIDTH, WorkspaceReader, type WorkspaceReaderProps, resolveEffectiveReaderWidth, useReaderStore } from "./reader/index";
 import {
   ConnectionStateButton,
   InstanceBackendIcon,
@@ -161,13 +170,30 @@ function useWorkspaceResponsiveModes(navigation: WorkspaceAppProps["navigation"]
   };
 }
 
-interface LockedScrollSnapshot {
-  readonly element: HTMLElement;
-  readonly wasAtBottom: boolean;
-  readonly scrollTop: number;
+/**
+ * OPT-025：侧栏面板开关图标（带平滑淡入/淡出的 .sidebar-toggle-pane 侧栏填充面，对齐已确认原型与 DESIGN.md）。
+ */
+function SidebarToggleGlyph() {
+  return (
+    <svg
+      viewBox="0 0 18 18"
+      width={18}
+      height={18}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.5}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect className="sidebar-toggle-pane" x="2.25" y="3" width="4.5" height="12" rx="1.2" stroke="none" />
+      <rect x="2.25" y="3" width="13.5" height="12" rx="2.2" />
+      <line x1="6.75" y1="3" x2="6.75" y2="15" />
+    </svg>
+  );
 }
 
-/** T-07：实测中间工作区（主会话 + 阅读器）容器宽度，供右侧阅读器按 `Math.max(320, Math.floor(width - 360))` 约束最大宽度。 */
+/** 实测容器实时宽度，供桌面三列 Grid 按 `Math.max(320, Math.floor(available - 360))` 约束右侧阅读器最大宽度（T-07）。 */
 function useElementClientWidth(ref: { readonly current: HTMLElement | null }): number {
   const [width, setWidth] = useState<number>(0);
 
@@ -192,48 +218,113 @@ function useElementClientWidth(ref: { readonly current: HTMLElement | null }): n
   return width;
 }
 
-/** T-09：构造推栏控制器用的主会话滚动锚点锁定/解锁回调，推栏过渡与调宽期间保持主会话贴底或当前阅读位置不跳动。 */
-function createPanelScrollAnchorHandlers(refs: {
-  readonly centerWorkspaceRef: { readonly current: HTMLDivElement | null };
+/**
+ * OPT-025 离屏严格冻结与视口正中心阅读锚定协调器：
+ * - 任一侧推栏或拖拽调宽获取首个锚点令牌（0 -> 1）时：捕获视口正中心字符级阅读锚点 -> O(log N) 冻结屏外消息项 -> 启动 rAF 逐帧锚定；
+ * - 用户在过渡期间主动滚轮或指针操作滚动区时，立即失效旧锚点，不与用户抢控；
+ * - 全部活跃令牌释放（1 -> 0）时：停止 rAF、彻底解冻（0 残留冻结类），执行终态与次帧重测后锚点校准（漂移 < 1px）。
+ */
+function createPanelMotionAnchorOrchestrator(refs: {
+  readonly workspaceStageRef: { readonly current: HTMLDivElement | null };
   readonly conversationScrollAnchorRef: { readonly current: ScrollAnchorController | null };
-  readonly lockedScrollSnapshotRef: { current: LockedScrollSnapshot | null };
   readonly readerLockAnchorRef: { readonly current: ((token: number) => void) | undefined };
   readonly readerUnlockAnchorRef: { readonly current: ((lastToken: number) => void) | undefined };
 }) {
+  const offscreenFreeze = createOffscreenFreezeController();
+  let activeAnchor: CenterReadingAnchor | null = null;
+  let activeScrollEl: HTMLElement | null = null;
+  let syncRafId: number | null = null;
+  let postUnlockRafId: number | null = null;
+  let removeUserScrollListeners: (() => void) | null = null;
+
+  const stopRafLoops = () => {
+    if (syncRafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(syncRafId);
+      syncRafId = null;
+    }
+    if (postUnlockRafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(postUnlockRafId);
+      postUnlockRafId = null;
+    }
+  };
+
+  const detachUserScrollListeners = () => {
+    if (removeUserScrollListeners) {
+      removeUserScrollListeners();
+      removeUserScrollListeners = null;
+    }
+  };
+
   return {
     onLockAnchor: (token: number) => {
-      const anchor = refs.conversationScrollAnchorRef.current;
-      const scroller = refs.centerWorkspaceRef.current?.querySelector<HTMLElement>("#messages") ?? null;
-      if (scroller) {
-        const distanceFromBottom = Math.max(0, scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight);
-        const wasAtBottom = anchor ? anchor.getState().autoFollow : distanceFromBottom <= 24;
-        refs.lockedScrollSnapshotRef.current = {
-          element: scroller,
-          wasAtBottom,
-          scrollTop: scroller.scrollTop,
+      stopRafLoops();
+      detachUserScrollListeners();
+      const anchorController = refs.conversationScrollAnchorRef.current;
+      const { scrollEl, listEl } = resolveMainTranscriptElements(refs.workspaceStageRef.current);
+      activeScrollEl = scrollEl;
+      if (scrollEl) {
+        const isAutoFollowing = anchorController ? anchorController.getState().autoFollow : false;
+        activeAnchor = captureCenterReadingAnchor(scrollEl, listEl, { isAutoFollowing });
+        offscreenFreeze.freeze(listEl, scrollEl, { anchorEl: activeAnchor?.msgEl ?? null, pad: 3 });
+        alignCenterReadingAnchor(scrollEl, activeAnchor, anchorController);
+
+        const invalidateByUser = () => {
+          activeAnchor = null;
         };
+        scrollEl.addEventListener("wheel", invalidateByUser, { passive: true });
+        scrollEl.addEventListener("pointerdown", invalidateByUser, { passive: true });
+        removeUserScrollListeners = () => {
+          scrollEl.removeEventListener("wheel", invalidateByUser);
+          scrollEl.removeEventListener("pointerdown", invalidateByUser);
+        };
+
+        if (typeof requestAnimationFrame === "function") {
+          const tick = () => {
+            if (!activeScrollEl || !activeAnchor) {
+              syncRafId = null;
+              return;
+            }
+            alignCenterReadingAnchor(activeScrollEl, activeAnchor, refs.conversationScrollAnchorRef.current);
+            syncRafId = requestAnimationFrame(tick);
+          };
+          syncRafId = requestAnimationFrame(tick);
+        }
       } else {
-        refs.lockedScrollSnapshotRef.current = null;
+        activeAnchor = null;
+        offscreenFreeze.unfreeze();
       }
-      anchor?.markProgrammaticScroll();
+      anchorController?.markProgrammaticScroll();
       refs.readerLockAnchorRef.current?.(token);
     },
     onUnlockAnchor: (lastToken: number) => {
-      const snapshot = refs.lockedScrollSnapshotRef.current;
-      refs.lockedScrollSnapshotRef.current = null;
-      const anchor = refs.conversationScrollAnchorRef.current;
-      if (snapshot && snapshot.element.isConnected) {
-        const scroller = snapshot.element;
-        const targetTop = snapshot.wasAtBottom
-          ? Math.max(0, scroller.scrollHeight - scroller.clientHeight)
-          : Math.min(snapshot.scrollTop, Math.max(0, scroller.scrollHeight - scroller.clientHeight));
-        if (!anchor || anchor.shouldWriteScrollTop(scroller.scrollTop, targetTop)) {
-          anchor?.markProgrammaticScroll();
-          scroller.scrollTop = targetTop;
+      stopRafLoops();
+      detachUserScrollListeners();
+      offscreenFreeze.unfreeze();
+      const scrollEl = activeScrollEl;
+      const anchorSnapshot = activeAnchor;
+      const anchorController = refs.conversationScrollAnchorRef.current;
+      if (scrollEl && scrollEl.isConnected && anchorSnapshot) {
+        alignCenterReadingAnchor(scrollEl, anchorSnapshot, anchorController);
+        // 解冻后为虚拟列表留出 1 帧重测缓冲并再执行一次终态对齐，杜绝次帧微偏
+        if (typeof requestAnimationFrame === "function") {
+          postUnlockRafId = requestAnimationFrame(() => {
+            postUnlockRafId = null;
+            if (scrollEl.isConnected) {
+              alignCenterReadingAnchor(scrollEl, anchorSnapshot, refs.conversationScrollAnchorRef.current);
+            }
+          });
         }
-        anchor?.syncScrollTop(scroller.scrollTop);
       }
+      activeAnchor = null;
+      activeScrollEl = null;
       refs.readerUnlockAnchorRef.current?.(lastToken);
+    },
+    dispose: () => {
+      stopRafLoops();
+      detachUserScrollListeners();
+      offscreenFreeze.unfreeze();
+      activeAnchor = null;
+      activeScrollEl = null;
     },
   };
 }
@@ -284,13 +375,13 @@ export function WorkspaceApp({
   const [internalRoute, setInternalRoute] = useState<MainNavRouteId>("sessions");
   const [desktopSidebarOpen, setDesktopSidebarOpen] = useState(!sidebarCollapsed);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [readerResizing, setReaderResizing] = useState(false);
   const settingsStage = useSettingsStageTransition();
   const mobileDrawerOpenedAtRef = useRef<number>(0);
   const backdropPointerDownRef = useRef<boolean>(false);
   const openSidebarBtnRef = useRef<HTMLButtonElement | null>(null);
-  const centerWorkspaceRef = useRef<HTMLDivElement | null>(null);
+  const workspaceStageRef = useRef<HTMLDivElement | null>(null);
   const conversationScrollAnchorRef = useRef<ScrollAnchorController | null>(null);
-  const lockedScrollSnapshotRef = useRef<LockedScrollSnapshot | null>(null);
   const readerLockAnchorRef = useRef(reader?.onLockScrollAnchor);
   const readerUnlockAnchorRef = useRef(reader?.onUnlockScrollAnchor);
 
@@ -299,24 +390,28 @@ export function WorkspaceApp({
     readerUnlockAnchorRef.current = reader?.onUnlockScrollAnchor;
   }, [reader?.onLockScrollAnchor, reader?.onUnlockScrollAnchor]);
 
-  const centerWorkspaceWidth = useElementClientWidth(centerWorkspaceRef);
+  const workspaceStageWidth = useElementClientWidth(workspaceStageRef);
 
-  // T-09：将主会话滚动锚点回调接入共享 panelPushController，推栏过渡与拖拽调宽期间锁定并恢复主会话滚动位置。
-  const panelPushController = useMemo(
-    () =>
-      createPanelPushController({
-        initialLeftOpen: !sidebarCollapsed,
-        ...createPanelScrollAnchorHandlers({
-          centerWorkspaceRef,
-          conversationScrollAnchorRef,
-          lockedScrollSnapshotRef,
-          readerLockAnchorRef,
-          readerUnlockAnchorRef,
-        }),
-      }),
+  // OPT-025：将 O(log N) 离屏冻结与视口正中心阅读锚定协调器接入共享 panelPushController。
+  const panelMotionBundle = useMemo(() => {
+    const orchestrator = createPanelMotionAnchorOrchestrator({
+      workspaceStageRef,
+      conversationScrollAnchorRef,
+      readerLockAnchorRef,
+      readerUnlockAnchorRef,
+    });
+    const controller = createPanelPushController({
+      initialLeftOpen: !sidebarCollapsed,
+      onLockAnchor: orchestrator.onLockAnchor,
+      onUnlockAnchor: orchestrator.onUnlockAnchor,
+    });
+    return { controller, orchestrator };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [],
-  );
+  }, []);
+  const panelPushController = panelMotionBundle.controller;
+  const [pushState, setPushState] = useState<PanelPushControllerState>(() => panelPushController.getState());
+
+  useEffect(() => panelPushController.subscribe(setPushState), [panelPushController]);
 
   const externalConversationAnchorRef = conversation.scrollAnchorRef;
   const handleConversationScrollAnchorRef = useCallback(
@@ -337,16 +432,25 @@ export function WorkspaceApp({
 
   useEffect(() => {
     return () => {
+      panelMotionBundle.orchestrator.dispose();
       panelPushController.dispose();
     };
-  }, [panelPushController]);
+  }, [panelMotionBundle, panelPushController]);
 
   const { useMobileBottomNav, useSidebarDrawer } = useWorkspaceResponsiveModes(navigation);
+  const isDesktopGrid = !useSidebarDrawer && !useMobileBottomNav;
+  const sidebarExpandedWidthPx = sidebar.sidebarWidthPx ?? DEFAULT_LEFT_PANEL_WIDTH_PX;
   const readerStoreHook = reader?.store ?? useReaderStore;
   const activeScopeKey = reader?.sessionScopeKey ?? null;
   const readerOpen = readerStoreHook(s => (activeScopeKey ? s.sessions[activeScopeKey]?.open === true : false));
+  const rawReaderWidth = readerStoreHook(s => (activeScopeKey ? (s.sessions[activeScopeKey]?.width ?? s.preferredWidth) : s.preferredWidth));
   const isDesktopReaderMode = !useSidebarDrawer && !useMobileBottomNav && navigation.platform !== "android" && reader?.isMobile !== true;
-  const computedReaderMaxWidth = centerWorkspaceWidth > 0 ? Math.max(320, Math.floor(centerWorkspaceWidth - 360)) : undefined;
+  const availableMainAndReaderWidth =
+    workspaceStageWidth > 0
+      ? Math.max(0, workspaceStageWidth - (isDesktopGrid && !navigation.isSessionWindow && desktopSidebarOpen ? sidebarExpandedWidthPx : 0))
+      : 0;
+  const computedReaderMaxWidth = availableMainAndReaderWidth > 0 ? Math.max(320, Math.floor(availableMainAndReaderWidth - 360)) : undefined;
+  const effectiveReaderWidth = resolveEffectiveReaderWidth(rawReaderWidth ?? READER_DEFAULT_WIDTH, reader?.maxAvailableWidth ?? computedReaderMaxWidth);
 
   useEffect(() => {
     if (!useSidebarDrawer) {
@@ -548,10 +652,54 @@ export function WorkspaceApp({
   const showConversationHeader = Boolean(
     reader || conversationTitle || connectionIndicator || openIn || sessionTools || relatedHeader || !navigation.isSessionWindow,
   );
-  // 对齐 6072e9be6 layout.css:334-336,467：主窗口桌面端与移动端均展示 #open-sidebar 开关按钮用于展开/收起左侧栏，仅独立会话窗口隐藏。
-  const showOpenSidebarButton = !navigation.isSessionWindow;
-  // T-08：界面上永远只留唯一一个阅读器显隐开关；移动端/窄窗移除，桌面展开态由右侧阅读器工具栏接管，此处仅桌面收起态显示。
-  const showHeaderReaderToggle = Boolean(reader && activeScopeKey) && isDesktopReaderMode && !readerOpen;
+  // OPT-025：桌面三列 Grid 模式下侧栏开关收敛为工作区层全局唯一悬浮按钮 sidebar-toggle-floater（在侧栏顶栏最右与主会话顶栏最左间双向滑行）；
+  // 手机与窄窗抽屉模式仍保留主会话顶栏左侧的 #open-sidebar 汉堡按钮；独立会话窗口隐藏全部侧栏入口。
+  const showDesktopSidebarFloater = isDesktopGrid && !navigation.isSessionWindow;
+  const showHeaderSidebarButton = useSidebarDrawer && !navigation.isSessionWindow;
+
+  const leftPushSnap = pushState.left;
+  const rightPushSnap = pushState.right;
+  const isLeftVisuallyCollapsed =
+    navigation.isSessionWindow === true ? true : isDesktopGrid ? (leftPushSnap.isPreparing ? leftPushSnap.open : !leftPushSnap.open) : false;
+  const isLeftEntering = isDesktopGrid && !navigation.isSessionWindow && leftPushSnap.phase === "entering";
+  const isLeftClosing = isDesktopGrid && !navigation.isSessionWindow && leftPushSnap.phase === "closing";
+
+  const isRightEntering = isDesktopReaderMode && rightPushSnap.phase === "entering";
+  const isRightClosingActive = isDesktopReaderMode && rightPushSnap.phase === "closing" && !rightPushSnap.isPreparing;
+  const isRightVisuallyOpen = isDesktopReaderMode && (rightPushSnap.isPreparing ? !rightPushSnap.open : rightPushSnap.open);
+  const isDesktopReaderTransitioning = isDesktopReaderMode && rightPushSnap.isTransitioning;
+
+  // T-08 + OPT-025：界面上永远只留唯一一个阅读器显隐开关：
+  // 静态打开归属右侧阅读器工具栏、静态关闭归属主会话顶栏、推栏过渡期间由工作区右上角固定钉住（workspace-reader-toggle-pinned）零漂移。
+  const showPinnedReaderToggle = Boolean(reader && activeScopeKey) && isDesktopReaderTransitioning;
+  const showHeaderReaderToggle = Boolean(reader && activeScopeKey) && isDesktopReaderMode && !readerOpen && !showPinnedReaderToggle;
+
+  const handleWorkspaceGridTransitionEnd = useCallback(
+    (event: TransitionEvent<HTMLDivElement>) => {
+      if (!isDesktopGrid || event.target !== event.currentTarget) return;
+      if (event.propertyName === "--workspace-reader-track") {
+        const right = panelPushController.getSideState("right");
+        if (right.isTransitioning && !right.isPreparing) {
+          panelPushController.completeTransition("right", right.anchorToken);
+        }
+      } else if (event.propertyName === "--sidebar-layout-width") {
+        const left = panelPushController.getSideState("left");
+        if (left.isTransitioning && !left.isPreparing) {
+          panelPushController.completeTransition("left", left.anchorToken);
+        }
+      }
+    },
+    [isDesktopGrid, panelPushController],
+  );
+
+  const desktopWorkspaceStyle = useMemo<CSSProperties | undefined>(() => {
+    if (!isDesktopGrid) return undefined;
+    return {
+      "--workspace-reader-width": `${effectiveReaderWidth}px`,
+      "--sidebar-expanded-width": `${sidebarExpandedWidthPx}px`,
+      "--main-nav-width": useMobileBottomNav ? "0px" : "52px",
+    } as CSSProperties;
+  }, [effectiveReaderWidth, isDesktopGrid, sidebarExpandedWidthPx, useMobileBottomNav]);
 
   // 合并会话菜单回调：欢迎页按旧基线 shell.js:164 保持 #open-session-tools 可见，仅在关联会话整页（relatedHeader）隐藏。
   const effectiveSessionTools: WorkspaceSessionToolsState | undefined = useMemo(() => {
@@ -588,18 +736,29 @@ export function WorkspaceApp({
 
       {/* 会话工作区层常驻挂载：切往定时任务/远程会话/设置时仅 hidden + inert 隐藏，严禁卸载草稿与保活 HTML iframe */}
       <div
+        ref={workspaceStageRef}
         hidden={!showSessionsStageVisually}
         inert={!isSessionsActive ? true : undefined}
         aria-hidden={!isSessionsActive ? "true" : undefined}
+        style={desktopWorkspaceStyle}
+        onTransitionEnd={handleWorkspaceGridTransitionEnd}
         className={cn(
           "workspace relative min-h-0 min-w-0 flex-1 overflow-hidden",
+          isDesktopGrid && "workspace-desktop-grid",
+          isDesktopGrid && isLeftVisuallyCollapsed && "sidebar-collapsed",
+          isLeftEntering && "sidebar-entering",
+          isLeftClosing && "sidebar-closing",
           useSidebarDrawer && mobileDrawerOpen && "sidebar-open",
-          isDesktopReaderMode && readerOpen && "workspace-reader-open",
+          isRightVisuallyOpen && "workspace-reader-open",
+          isRightEntering && "workspace-reader-entering",
+          isRightClosingActive && "workspace-reader-closing",
           showSessionsStageVisually ? "flex" : "hidden",
         )}
         data-slot="workspace-sessions-stage"
-        data-sidebar-open={useSidebarDrawer && mobileDrawerOpen ? "true" : "false"}
+        data-session-window={navigation.isSessionWindow ? "true" : undefined}
+        data-sidebar-open={useSidebarDrawer ? (mobileDrawerOpen ? "true" : "false") : desktopSidebarOpen ? "true" : "false"}
         data-reader-open={isDesktopReaderMode && readerOpen ? "true" : "false"}
+        data-reader-resizing={readerResizing ? "true" : "false"}
       >
         {useSidebarDrawer ? (
           <div
@@ -633,17 +792,17 @@ export function WorkspaceApp({
 
         {!navigation.isSessionWindow ? (
           <div
-            data-slot="mobile-sidebar-drawer"
+            data-slot={useSidebarDrawer ? "mobile-sidebar-drawer" : "desktop-sidebar-column"}
             data-open={useSidebarDrawer && mobileDrawerOpen ? "true" : "false"}
             className={cn(
               // 用户要求 <= 760px 全平台（含窄窗桌面端）切入抽屉模式，宽 w-[min(80vw,320px)] 并接入 motion-shell.css 220ms/165ms 非对称动效；
-              // 桌面窄窗保留 52px 左主导航，抽屉与遮罩从 left-[52px] 开始不遮盖主导航。
+              // 桌面宽屏使用三列 Grid 第 1 列（--sidebar-layout-width）真实列宽过渡，全程留在文档流内。
               useSidebarDrawer
                 ? cn(
                     "mobile-sidebar-drawer fixed inset-y-0 z-[20] flex w-[min(80vw,320px)] shadow-xl",
                     useMobileBottomNav ? "left-0" : "left-[52px] max-w-[calc(100vw-52px)]",
                   )
-                : "flex min-h-0 shrink-0",
+                : "flex h-full min-h-0 min-w-0 overflow-hidden",
             )}
           >
             <WorkspaceSidebar
@@ -656,110 +815,155 @@ export function WorkspaceApp({
           </div>
         ) : null}
 
-        <div ref={centerWorkspaceRef} className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
-          <div className="conversation flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-            {showConversationHeader ? (
-              <header
-                data-slot="workspace-conversation-header"
-                className={cn(
-                  // 对齐旧基线 layout.css:90,161,334-336,480-489：桌面 52px 最小高度、左右留白 8px/24px（独立窗口无侧栏按钮时左 24px）与 12px 间距；窄屏 48px、4px/12px 留白与 8px 间距。
-                  "conversation-header flex min-h-[calc(52px+var(--safe-area-top,0px))] shrink-0 items-center justify-between gap-3 border-b border-line bg-bg/90 pt-[calc(6px+var(--safe-area-top,0px))] pr-[calc(24px+var(--safe-area-right,0px))] pb-[6px]",
-                  showOpenSidebarButton ? "pl-[calc(8px+var(--safe-area-left,0px))]" : "pl-[calc(24px+var(--safe-area-left,0px))]",
-                  "max-[760px]:min-h-[calc(48px+var(--safe-area-top,0px))] max-[760px]:gap-2 max-[760px]:pt-[calc(3px+var(--safe-area-top,0px))] max-[760px]:pr-[calc(12px+var(--safe-area-right,0px))] max-[760px]:pb-[3px] max-[760px]:pl-[calc(4px+var(--safe-area-left,0px))]",
-                )}
-              >
-                <div className="flex min-w-0 flex-1 items-center gap-3 max-[760px]:gap-2">
-                  {showOpenSidebarButton ? (
-                    <Tooltip content={effectiveSidebarVisible ? "收起侧栏" : "打开侧边栏"}>
-                      <Button
-                        ref={openSidebarBtnRef}
-                        id="open-sidebar"
-                        variant="ghost"
-                        size="sm"
-                        iconOnly
-                        aria-label={effectiveSidebarVisible ? "收起侧栏" : "打开侧边栏"}
-                        aria-controls="session-sidebar"
-                        aria-expanded={effectiveSidebarVisible}
-                        data-action="toggle-sidebar"
-                        onClick={handleToggleSidebar}
-                        className="size-8 min-h-8 min-w-8 shrink-0 border-0 text-muted hover:bg-hover hover:text-fg max-[760px]:size-9 max-[760px]:min-h-9 max-[760px]:min-w-9"
-                      >
-                        {/* 对齐旧基线 shell.js:170：使用 18px menu 汉堡图标。 */}
-                        <Icon name="menu" size={18} />
-                      </Button>
-                    </Tooltip>
-                  ) : null}
+        <div className="conversation flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+          {showConversationHeader ? (
+            <header
+              data-slot="workspace-conversation-header"
+              className={cn(
+                // 对齐旧基线 layout.css:90,161,334-336,480-489：桌面 52px 最小高度、左右留白与 12px 间距；
+                // OPT-025 桌面三列 Grid 模式下左内边距由 workspace-app.css 随侧栏开合在 20px ↔ 52px 间平滑过渡，配合唯一共享按钮避让标题。
+                "conversation-header flex min-h-[calc(52px+var(--safe-area-top,0px))] shrink-0 items-center justify-between gap-3 border-b border-line bg-bg/90 pt-[calc(6px+var(--safe-area-top,0px))] pr-[calc(24px+var(--safe-area-right,0px))] pb-[6px]",
+                showHeaderSidebarButton ? "pl-[calc(8px+var(--safe-area-left,0px))]" : "pl-[calc(24px+var(--safe-area-left,0px))]",
+                "max-[760px]:min-h-[calc(48px+var(--safe-area-top,0px))] max-[760px]:gap-2 max-[760px]:pt-[calc(3px+var(--safe-area-top,0px))] max-[760px]:pr-[calc(12px+var(--safe-area-right,0px))] max-[760px]:pb-[3px] max-[760px]:pl-[calc(4px+var(--safe-area-left,0px))]",
+              )}
+            >
+              <div className="flex min-w-0 flex-1 items-center gap-3 max-[760px]:gap-2">
+                {showHeaderSidebarButton ? (
+                  <Tooltip content={effectiveSidebarVisible ? "收起侧栏" : "打开侧边栏"}>
+                    <Button
+                      ref={openSidebarBtnRef}
+                      id="open-sidebar"
+                      variant="ghost"
+                      size="sm"
+                      iconOnly
+                      aria-label={effectiveSidebarVisible ? "收起侧栏" : "打开侧边栏"}
+                      aria-controls="session-sidebar"
+                      aria-expanded={effectiveSidebarVisible}
+                      data-action="toggle-sidebar"
+                      onClick={handleToggleSidebar}
+                      className="size-8 min-h-8 min-w-8 shrink-0 border-0 text-muted hover:bg-hover hover:text-fg max-[760px]:size-9 max-[760px]:min-h-9 max-[760px]:min-w-9"
+                    >
+                      {/* 对齐旧基线 shell.js:170：移动端与窄窗抽屉使用 18px menu 汉堡图标。 */}
+                      <Icon name="menu" size={18} />
+                    </Button>
+                  </Tooltip>
+                ) : null}
 
-                  {/* 用户要求（UI-001）：去除会话标题区状态图标（原 #thread-state 圆圈感叹号）与顶部 CLI 连接按钮；
-                      用户要求已选会话顶部显示对应品牌；图标独立于标题文字，新建/欢迎页不残留旧品牌；
-                      用户要求新建会话顶部说明按所选实例的本机/WSL 环境动态切换。 */}
-                  <div className="thread-heading flex min-w-0 flex-1 flex-col justify-center gap-[5px]">
-                    <div className="flex min-w-0 items-center gap-[3px]">
-                      {!creatingConversation && conversationBackend ? (
-                        // 对齐 6072e9be6 conversation.css:421-422：标题栏品牌图标按 1em 与标题字号联动（PC 14px / Mobile 12px，随 --font-size 缩放）。
-                        <span
-                          id="thread-backend-icon"
-                          data-backend={conversationBackend}
-                          className="inline-flex shrink-0 items-center justify-center text-[1rem] leading-none max-[760px]:text-[0.85714rem]"
-                        >
-                          <InstanceBackendIcon backend={conversationBackend} size="1em" />
-                        </span>
-                      ) : null}
-                      <h2
-                        id="thread-title"
-                        className="m-0 min-w-0 truncate text-[1rem] font-semibold [line-height:normal] text-fg max-[760px]:text-[0.85714rem]"
-                      >
-                        {conversationTitle || "Elves"}
-                      </h2>
-                    </div>
-                    {conversationSubtitle ? (
+                {/* 用户要求（UI-001）：去除会话标题区状态图标（原 #thread-state 圆圈感叹号）与顶部 CLI 连接按钮；
+                    用户要求已选会话顶部显示对应品牌；图标独立于标题文字，新建/欢迎页不残留旧品牌；
+                    用户要求新建会话顶部说明按所选实例的本机/WSL 环境动态切换。 */}
+                <div className="thread-heading flex min-w-0 flex-1 flex-col justify-center gap-[5px]">
+                  <div className="flex min-w-0 items-center gap-[3px]">
+                    {!creatingConversation && conversationBackend ? (
+                      // 对齐 6072e9be6 conversation.css:421-422：标题栏品牌图标按 1em 与标题字号联动（PC 14px / Mobile 12px，随 --font-size 缩放）。
                       <span
-                        id="thread-path"
-                        title={conversationSubtitle}
-                        className="truncate text-[0.71429rem] [line-height:normal] text-muted max-[760px]:text-[0.64286rem]"
+                        id="thread-backend-icon"
+                        data-backend={conversationBackend}
+                        className="inline-flex shrink-0 items-center justify-center text-[1rem] leading-none max-[760px]:text-[0.85714rem]"
                       >
-                        {conversationSubtitle}
+                        <InstanceBackendIcon backend={conversationBackend} size="1em" />
                       </span>
                     ) : null}
+                    <h2 id="thread-title" className="m-0 min-w-0 truncate text-[1rem] font-semibold [line-height:normal] text-fg max-[760px]:text-[0.85714rem]">
+                      {conversationTitle || "Elves"}
+                    </h2>
                   </div>
+                  {conversationSubtitle ? (
+                    <span
+                      id="thread-path"
+                      title={conversationSubtitle}
+                      className="truncate text-[0.71429rem] [line-height:normal] text-muted max-[760px]:text-[0.64286rem]"
+                    >
+                      {conversationSubtitle}
+                    </span>
+                  ) : null}
                 </div>
+              </div>
 
-                {/* 顶栏右侧完整基线排列：关联会话附加项 -> 网络延迟探测指示 -> Open in 拆分按钮组 -> 会话菜单 -> 右上角唯一阅读器开关 */}
-                <div className="flex shrink-0 items-center gap-3 max-[760px]:gap-2" data-slot="workspace-header-right">
-                  {relatedHeader ? <RelatedSessionHeaderExtras state={relatedHeader} /> : null}
-                  {connectionIndicator ? <ConnectionStateButton state={connectionIndicator} /> : null}
-                  {openIn ? <WorkspaceOpenInControl state={openIn} /> : null}
-                  <WorkspaceSessionToolsTrigger
-                    state={effectiveSessionTools}
-                    onOpenReaderFiles={reader && activeScopeKey ? () => handleOpenReaderKind("files") : undefined}
-                    onOpenReaderChanges={reader && activeScopeKey ? () => handleOpenReaderKind("changes") : undefined}
-                    readerOpen={readerOpen}
-                    showReaderToggle={showHeaderReaderToggle}
-                    showEmptyTrigger={!relatedHeader}
-                    onToggleReader={handleToggleReader}
-                  />
-                </div>
-              </header>
-            ) : null}
-
-            <ConversationPane
-              {...conversation}
-              scrollAnchorRef={handleConversationScrollAnchorRef}
-              className={cn("min-h-0 min-w-0 flex-1", conversation.className)}
-            />
-          </div>
-          {/* T-07：移除多余的 .workspace-reader 外层 div 包装，只保留 WorkspaceReader 自身单一 .workspace-reader 节点，并透传实测 maxAvailableWidth。 */}
-          {reader ? (
-            <WorkspaceReader
-              {...reader}
-              isMobile={reader.isMobile ?? !isDesktopReaderMode}
-              maxAvailableWidth={reader.maxAvailableWidth ?? computedReaderMaxWidth}
-              isAndroidContainer={reader.isAndroidContainer ?? navigation.platform === "android"}
-              isDesktopClient={reader.isDesktopClient ?? navigation.platform === "desktop"}
-              panelPushController={panelPushController}
-            />
+              {/* 顶栏右侧完整基线排列：关联会话附加项 -> 网络延迟探测指示 -> Open in 拆分按钮组 -> 会话菜单 -> 右上角唯一阅读器开关 */}
+              <div className="flex shrink-0 items-center gap-3 max-[760px]:gap-2" data-slot="workspace-header-right">
+                {relatedHeader ? <RelatedSessionHeaderExtras state={relatedHeader} /> : null}
+                {connectionIndicator ? <ConnectionStateButton state={connectionIndicator} /> : null}
+                {openIn ? <WorkspaceOpenInControl state={openIn} /> : null}
+                <WorkspaceSessionToolsTrigger
+                  state={effectiveSessionTools}
+                  onOpenReaderFiles={reader && activeScopeKey ? () => handleOpenReaderKind("files") : undefined}
+                  onOpenReaderChanges={reader && activeScopeKey ? () => handleOpenReaderKind("changes") : undefined}
+                  readerOpen={readerOpen}
+                  showReaderToggle={showHeaderReaderToggle}
+                  showEmptyTrigger={!relatedHeader}
+                  onToggleReader={handleToggleReader}
+                />
+              </div>
+            </header>
           ) : null}
+
+          <ConversationPane
+            {...conversation}
+            scrollAnchorRef={handleConversationScrollAnchorRef}
+            className={cn("min-h-0 min-w-0 flex-1", conversation.className)}
+          />
         </div>
+
+        {/* T-07 + OPT-025：桌面三列 Grid 第 3 列直接挂载单一 WorkspaceReader，全程留在文档流内与原生垂直滚动条 0px 紧贴 */}
+        {reader ? (
+          <WorkspaceReader
+            {...reader}
+            isMobile={reader.isMobile ?? !isDesktopReaderMode}
+            desktopGridManaged={isDesktopGrid && isDesktopReaderMode}
+            toggleDetached={showPinnedReaderToggle}
+            onResizingChange={setReaderResizing}
+            maxAvailableWidth={reader.maxAvailableWidth ?? computedReaderMaxWidth}
+            isAndroidContainer={reader.isAndroidContainer ?? navigation.platform === "android"}
+            isDesktopClient={reader.isDesktopClient ?? navigation.platform === "desktop"}
+            panelPushController={panelPushController}
+          />
+        ) : null}
+
+        {/* OPT-025：桌面三列网格全局唯一左侧栏切换悬浮按钮（sidebar-toggle-floater），在侧栏右上槽位与主会话左上槽位间双向平滑滑行 */}
+        {showDesktopSidebarFloater ? (
+          <Tooltip content={effectiveSidebarVisible ? "收起侧栏" : "打开侧边栏"} side="bottom">
+            <Button
+              ref={openSidebarBtnRef}
+              id="open-sidebar"
+              variant="ghost"
+              size="sm"
+              iconOnly
+              aria-label={effectiveSidebarVisible ? "收起侧栏" : "打开侧边栏"}
+              aria-controls="session-sidebar"
+              aria-expanded={effectiveSidebarVisible}
+              data-action="toggle-sidebar"
+              data-slot="sidebar-toggle-floater"
+              onClick={handleToggleSidebar}
+              className={cn(
+                "sidebar-toggle-floater size-8 min-h-8 min-w-8 shrink-0 border-0 text-muted hover:bg-hover hover:text-fg",
+                !isLeftVisuallyCollapsed && "sidebar-toggle-expanded",
+              )}
+            >
+              <SidebarToggleGlyph />
+            </Button>
+          </Tooltip>
+        ) : null}
+
+        {/* OPT-025：右侧标签页推栏过渡期将唯一显隐开关固定钉在窗口右上角（right:24px, top:10px），避免随轨道漂移或出现双按钮 */}
+        {showPinnedReaderToggle ? (
+          <Tooltip content={readerOpen ? "隐藏标签页" : "打开标签页"} delay={300}>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              iconOnly
+              data-action="toggle-reader"
+              data-slot="workspace-reader-toggle-pinned"
+              aria-label={readerOpen ? "隐藏标签页" : "打开标签页"}
+              aria-expanded={readerOpen}
+              onClick={handleToggleReader}
+              className="workspace-reader-toggle workspace-reader-toggle-pinned size-8 shrink-0 border-0 text-muted hover:text-fg"
+            >
+              <Icon name={readerOpen ? "readerToggleExpanded" : "readerToggle"} size={18} />
+            </Button>
+          </Tooltip>
+        ) : null}
       </div>
 
       {!isSessionsActive ? (

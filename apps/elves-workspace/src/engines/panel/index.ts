@@ -21,3 +21,23 @@ export {
   type PanelTransitionReason,
   type PanelTransitionStyles,
 } from "./panelPushController";
+export {
+  LAYOUT_MOTION_FREEZE_CLASS,
+  LAYOUT_MOTION_VISIBLE_CLASS,
+  OFFSCREEN_VIEWPORT_BUFFER_PX,
+  OFFSCREEN_VISIBLE_PAD_ITEMS,
+  alignCenterReadingAnchor,
+  captureCenterReadingAnchor,
+  computeCenterlineOuterEdgeLayout,
+  createOffscreenFreezeController,
+  findVisibleItemRange,
+  resolveMainTranscriptElements,
+  type CenterReadingAnchor,
+  type CenterlineLayoutPhase,
+  type CenterlineOuterEdgeInput,
+  type CenterlineOuterEdgeResult,
+  type OffscreenFreezeController,
+  type OffscreenFreezeStats,
+  type VerticalBounds,
+  type VisibleRangeResult,
+} from "./offscreenFreeze";

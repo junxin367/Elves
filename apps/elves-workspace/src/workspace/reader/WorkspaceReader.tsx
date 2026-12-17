@@ -49,6 +49,10 @@ export interface WorkspaceReaderProps extends ReaderTabLoaders {
   maxAvailableWidth?: number;
   /** 桌面推栏入场期间显隐开关仍由主会话页头托管时可传 true，预留右侧 59px 占位防按钮跳动（T-08） */
   toggleDetached?: boolean;
+  /** OPT-025：由外层桌面三列 Grid 的 --workspace-reader-track 真实轨道驱动推栏时传 true，面板全程保持在文档流中 */
+  desktopGridManaged?: boolean;
+  /** 拖拽调宽开始/结束状态同步回调（供外层桌面网格切换 0ms 跟手响应） */
+  onResizingChange?: (resizing: boolean) => void;
   onRevokeHtmlPreviewLease?: HtmlPreviewLeaseRevokeHandler;
   onQuoteDiffSelection?: (quote: DiffSelectionQuotePayload | null) => void;
   onQuoteFileCode?: (quote: ReaderCodeQuotePayload) => void;
@@ -202,6 +206,8 @@ export function WorkspaceReader({
   disposeOnPageHide = true,
   maxAvailableWidth,
   toggleDetached = false,
+  desktopGridManaged = false,
+  onResizingChange,
   onRevokeHtmlPreviewLease,
   onLoadFiles,
   onLoadChanges,
@@ -339,6 +345,7 @@ export function WorkspaceReader({
     maxAvailableWidth,
     onWidthChange,
     onOpenChange,
+    onResizingChange,
     onLockScrollAnchor,
     onUnlockScrollAnchor,
   });
@@ -506,23 +513,15 @@ export function WorkspaceReader({
   // 收起首帧在 useLayoutEffect 写入过渡前 panelSnapshot.open 仍为 true，保持可见避免 1 帧归零跳变
   const isDesktopVisible = !effectiveIsMobile && (sessionOpen || panelSnapshot.open || panelSnapshot.isTransitioning);
   const lockedInnerWidth = panelSnapshot.lockedInnerWidthPx ?? sessionWidth;
-  // 用户要求（OPT-013 方案 A & 6072e9be6 layout.css:364-383）：桌面右侧阅读面板展开/收起采用纯 GPU 合成层推栏，
-  // 保持面板锁定宽度不变（避免逐帧重排与半宽裁切），以 right center 锚点播放 scale(0.96) translate3d(14px, 0, 0) ↔ scale(1) 与 opacity 0 ↔ 1；
-  // 收起过渡期脱离文档流叠于右缘（absolute inset-y-0 right-0 z-[12]），令左侧主会话一次平滑释放宽度。
-  const isActivelyAnimating = panelSnapshot.isTransitioning && !panelSnapshot.isPreparing;
-  const isClosingOverlay = !sessionOpen && isDesktopVisible;
-  const hiddenTransform = "scale(var(--motion-scale-from, 0.96)) translate3d(var(--motion-shift-panel, 14px), 0, 0)";
-  const shownTransform = "scale(1) translate3d(0, 0, 0)";
-  const readerTransform = !isDesktopVisible
-    ? hiddenTransform
-    : panelSnapshot.isPreparing
-      ? panelSnapshot.open
-        ? hiddenTransform
-        : shownTransform
-      : panelSnapshot.open
-        ? shownTransform
-        : hiddenTransform;
-  const readerOpacity = !isDesktopVisible ? 0 : panelSnapshot.isPreparing ? (panelSnapshot.open ? 0 : 1) : panelSnapshot.open ? 1 : 0;
+  // OPT-025（2026-12-16）：桌面三列 Grid 模式下右侧阅读器全程留在第 3 列文档流中，
+  // 由外层 @property --workspace-reader-track 驱动真实列宽过渡（220ms 弹入 / 165ms 弹出，拖拽 0ms 跟手），
+  // 1px 左分隔线紧贴主会话原生垂直滚动条 0px，工具栏与内容区 1:1 保留 v0.1.3 淡入淡出与微缩放质感（样式见 workspace-app.css）。
+  // 独立挂载（desktopGridManaged=false，如单测或独立预览）保留直接宽度样式作为无网格回退。
+  const standaloneAsideStyle = desktopGridManaged
+    ? undefined
+    : {
+        width: isDesktopVisible ? `${lockedInnerWidth}px` : "0px",
+      };
 
   // 用户要求（workspace-tools-and-side-sessions.md 第 35 行）：PC 右侧标签面板附带 140ms 标签页切换淡入（workspace-reader-view-in，样式见 motion-reader.css）。
   // 仅“同一会话、面板上一帧已展开、从一个已有标签切到另一个标签”时播放；切换会话、首次打开面板、减少动态效果均不播（对齐 6072e9be6 reader-tabs.js:149-151）。
@@ -607,24 +606,14 @@ export function WorkspaceReader({
           hidden={!isDesktopVisible}
           onKeyDown={handleDesktopAsideKeyDown}
           onTransitionEnd={event => {
-            if (event.target === event.currentTarget && (event.propertyName === "width" || event.propertyName === "transform")) {
+            if (!desktopGridManaged && event.target === event.currentTarget && (event.propertyName === "width" || event.propertyName === "transform")) {
               completePanelTransition();
             }
           }}
-          style={{
-            width: isDesktopVisible ? `${lockedInnerWidth}px` : "0px",
-            opacity: readerOpacity,
-            transform: isDesktopVisible && panelSnapshot.isTransitioning ? readerTransform : undefined,
-            transformOrigin: "right center",
-            transitionProperty: isActivelyAnimating ? "transform, opacity" : "none",
-            transitionDuration: panelSnapshot.styles.transitionDuration,
-            transitionTimingFunction: panelSnapshot.styles.transitionTimingFunction,
-            willChange: panelSnapshot.isTransitioning ? "transform, opacity" : "auto",
-          }}
+          style={standaloneAsideStyle}
           className={cn(
-            // 不铺硬编码 bg-bg，保持透明透出自定义背景图；收起过渡期绝对定位于右缘避免挤压主会话
-            "workspace-reader flex h-full shrink-0 flex-row border-l border-line bg-transparent text-fg",
-            isClosingOverlay ? "pointer-events-none absolute inset-y-0 right-0 z-[12] overflow-hidden" : "relative",
+            // 不铺硬编码 bg-bg，保持透明透出自定义背景图；全程位于文档流内，1px 左边框紧贴主会话原生垂直滚动条 0px
+            "workspace-reader relative flex h-full min-w-0 shrink-0 flex-row border-l border-line bg-transparent text-fg",
             (panelSnapshot.isTransitioning || !isDesktopVisible) && "overflow-hidden",
             !isDesktopVisible && "pointer-events-none border-l-0",
             className,
@@ -659,6 +648,7 @@ export function WorkspaceReader({
 
           {/* 外层 aside 含 border-l 1px，内层锁定宽减 1px 以保证右侧 24px 内边距及右上角开关与主会话顶栏零像素偏移对齐。 */}
           <div
+            data-role="workspace-reader-inner"
             style={{ width: `${Math.max(0, lockedInnerWidth - 1)}px`, minWidth: `${Math.max(0, lockedInnerWidth - 1)}px` }}
             className="flex h-full min-h-0 shrink-0 flex-col"
           >

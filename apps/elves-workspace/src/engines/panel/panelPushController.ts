@@ -20,9 +20,9 @@ export const PANEL_MOTION_ENTER_MS = 220;
 export const PANEL_MOTION_EXIT_MIN_MS = 150;
 export const PANEL_MOTION_EXIT_RATIO = 0.75;
 export const PANEL_MOTION_EXIT_MS = Math.max(PANEL_MOTION_EXIT_MIN_MS, Math.round(PANEL_MOTION_ENTER_MS * PANEL_MOTION_EXIT_RATIO)); // 165
-/** 过渡结束事件超时兜底：入场 +60ms（280ms），退场 +40ms（205ms） */
-export const PANEL_MOTION_ENTER_FALLBACK_MS = PANEL_MOTION_ENTER_MS + 60; // 280
-export const PANEL_MOTION_EXIT_FALLBACK_MS = PANEL_MOTION_EXIT_MS + 40; // 205
+/** 过渡结束事件超时兜底（OPT-025 建议 duration + 80ms，确保不抢在 transitionend 前切断且防止异常卡死） */
+export const PANEL_MOTION_ENTER_FALLBACK_MS = PANEL_MOTION_ENTER_MS + 80; // 300
+export const PANEL_MOTION_EXIT_FALLBACK_MS = PANEL_MOTION_EXIT_MS + 80; // 245
 
 /** DESIGN.md 第 99.2 条：方向匹配的缓动曲线 */
 export const PANEL_EASE_ENTER = "cubic-bezier(0.22, 1, 0.36, 1)";
@@ -128,6 +128,8 @@ export interface PanelPushController {
   getActiveAnchorTokens: () => readonly number[];
   getSideState: (side: PanelSide) => PanelSideSnapshot;
   getState: () => PanelPushControllerState;
+  /** 订阅左右推栏与锚点锁状态变化，返回取消订阅函数（便于桌面三列网格宿主与两侧面板同帧同步） */
+  subscribe: (listener: (state: PanelPushControllerState) => void) => () => void;
   dispose: () => void;
 }
 
@@ -210,6 +212,7 @@ export function createPanelPushController(options: PanelPushControllerOptions = 
 
   let nextAnchorToken = 1;
   const activeAnchorTokens = new Map<number, PanelSide>();
+  const subscribers = new Set<(state: PanelPushControllerState) => void>();
 
   const buildControllerState = (): PanelPushControllerState => ({
     left: cloneSideSnapshot(sides.left),
@@ -219,7 +222,12 @@ export function createPanelPushController(options: PanelPushControllerOptions = 
   });
 
   const notifyStateChange = () => {
-    options.onStateChange?.(buildControllerState());
+    if (!options.onStateChange && subscribers.size === 0) return;
+    const nextState = buildControllerState();
+    options.onStateChange?.(nextState);
+    for (const listener of subscribers) {
+      listener(nextState);
+    }
   };
 
   const acquireAnchorTokenInternal = (side: PanelSide, notify: boolean): number => {
@@ -423,6 +431,7 @@ export function createPanelPushController(options: PanelPushControllerOptions = 
       releaseAnchorTokenInternal(token, false);
     }
     notifyStateChange();
+    subscribers.clear();
   };
 
   return {
@@ -436,6 +445,12 @@ export function createPanelPushController(options: PanelPushControllerOptions = 
     getActiveAnchorTokens: () => [...activeAnchorTokens.keys()],
     getSideState: side => cloneSideSnapshot(sides[side]),
     getState: buildControllerState,
+    subscribe: listener => {
+      subscribers.add(listener);
+      return () => {
+        subscribers.delete(listener);
+      };
+    },
     dispose,
   };
 }

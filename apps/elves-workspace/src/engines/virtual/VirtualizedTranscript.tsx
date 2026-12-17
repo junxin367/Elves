@@ -562,14 +562,21 @@ export function VirtualizedTranscript<T extends TranscriptRowItem = TranscriptRo
         aria-live="off"
         tabIndex={0}
         onKeyDown={handleKeyDown}
-        className={cn("relative min-h-0 flex-1 overflow-y-auto [overflow-anchor:none] [scrollbar-width:thin] outline-none", scrollContainerClassName)}
+        className={cn(
+          "relative min-h-0 flex-1 overflow-x-hidden overflow-y-auto [overflow-anchor:none] [scrollbar-width:thin] outline-none",
+          scrollContainerClassName,
+        )}
       >
         {header}
 
         {items.length === 0 ? (
           (emptyState ?? null)
         ) : (
-          <div data-role="virtual-transcript-list" className={cn("relative w-full", contentClassName)} style={{ height: `${totalSize}px` }}>
+          <div
+            data-role="virtual-transcript-list"
+            className={cn("messages-virtual-list relative w-full", contentClassName)}
+            style={{ height: `${totalSize}px` }}
+          >
             {virtualItems.map(virtualRow => {
               const item = items[virtualRow.index];
               if (!item) return null;
@@ -579,7 +586,7 @@ export function VirtualizedTranscript<T extends TranscriptRowItem = TranscriptRo
                   data-index={virtualRow.index}
                   data-row-id={item.id}
                   ref={virtualizer.measureElement}
-                  className="absolute top-0 left-0 w-full"
+                  className="message-turn-item absolute top-0 left-0 w-full"
                   style={{ transform: `translateY(${virtualRow.start}px)` }}
                 >
                   {renderItem(item, virtualRow.index)}

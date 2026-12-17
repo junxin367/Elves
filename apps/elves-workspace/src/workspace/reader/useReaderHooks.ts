@@ -300,6 +300,7 @@ export function useReaderPanelPush({
   maxAvailableWidth,
   onWidthChange,
   onOpenChange,
+  onResizingChange,
   onLockScrollAnchor,
   onUnlockScrollAnchor,
 }: {
@@ -312,18 +313,21 @@ export function useReaderPanelPush({
   maxAvailableWidth?: number;
   onWidthChange?: (widthPx: number) => void;
   onOpenChange?: (open: boolean) => void;
+  onResizingChange?: (resizing: boolean) => void;
   onLockScrollAnchor?: (token: number) => void;
   onUnlockScrollAnchor?: (lastToken: number) => void;
 }) {
   const onLockRef = useRef(onLockScrollAnchor);
   const onUnlockRef = useRef(onUnlockScrollAnchor);
   const onOpenChangeRef = useRef(onOpenChange);
+  const onResizingChangeRef = useRef(onResizingChange);
 
   useEffect(() => {
     onLockRef.current = onLockScrollAnchor;
     onUnlockRef.current = onUnlockScrollAnchor;
     onOpenChangeRef.current = onOpenChange;
-  }, [onLockScrollAnchor, onUnlockScrollAnchor, onOpenChange]);
+    onResizingChangeRef.current = onResizingChange;
+  }, [onLockScrollAnchor, onUnlockScrollAnchor, onOpenChange, onResizingChange]);
 
   const [internalController] = useState<PanelPushController | null>(() =>
     externalController
@@ -353,9 +357,24 @@ export function useReaderPanelPush({
     sessionWidthRef.current = sessionWidth;
   }, [sessionWidth]);
 
+  // 订阅共享 panelPushController，确保桌面三列网格宿主触发 transitionend 收尾时本侧快照与兜底定时器同帧收敛
+  useEffect(() => {
+    return controller.subscribe(state => {
+      setPanelSnapshot(state.right);
+      if (!state.right.isTransitioning && fallbackTimerRef.current !== null) {
+        clearTimeout(fallbackTimerRef.current);
+        fallbackTimerRef.current = null;
+      }
+      if (!state.right.isTransitioning && activeTransitionTokenRef.current !== null && state.right.anchorToken === null) {
+        activeTransitionTokenRef.current = null;
+      }
+    });
+  }, [controller]);
+
   useEffect(() => {
     return () => {
       setGlobalReaderResizingFlag(false);
+      onResizingChangeRef.current?.(false);
       if (commitRafRef.current !== null) {
         cancelAnimationFrame(commitRafRef.current);
         commitRafRef.current = null;
@@ -488,6 +507,7 @@ export function useReaderPanelPush({
       dragSessionRef.current = null;
       setIsResizing(false);
       setGlobalReaderResizingFlag(false);
+      onResizingChangeRef.current?.(false);
 
       const targetWidth = restoreOriginal ? drag.startWidth : drag.pendingWidth;
       if (targetWidth !== null) {
@@ -513,6 +533,7 @@ export function useReaderPanelPush({
     dragSessionRef.current = { pointerId: event.pointerId, startX: event.clientX, startWidth: sessionWidth, anchorToken, rafId: null, pendingWidth: null };
     setIsResizing(true);
     setGlobalReaderResizingFlag(true);
+    onResizingChangeRef.current?.(true);
   };
 
   const handleResizePointerMove = (event: PointerEvent<HTMLDivElement>) => {
