@@ -138,6 +138,11 @@ async function startMockHarnessServer() {
     apiLog: [],
     sendCalls: [],
     createCalls: [],
+    apiModels: null,
+    claudeModels: null,
+    rejectApiSave: false,
+    sharedEpoch: "shared-e2e",
+    modelReads: [],
     agyOnly: false,
     displayedInstances: { "codex:local": true, "claude:local": true },
     sidebarInstances: null,
@@ -223,6 +228,13 @@ async function startMockHarnessServer() {
       };
     }
     if (pathname === "/api/read/models") {
+      state.modelReads.push(body);
+      if (state.apiModels && body.instanceId === "codex:local") {
+        return { status: 200, data: { data: state.apiModels, defaultModel: "gpt-test" } };
+      }
+      if (state.claudeModels && body.instanceId === "claude:local") {
+        return { status: 200, data: { data: state.claudeModels, defaultModel: "default-test" } };
+      }
       return {
         status: 200,
         data: {
@@ -297,7 +309,7 @@ async function startMockHarnessServer() {
           ok: true,
           snapshot: {
             revision: 1,
-            epoch: "shared-e2e",
+            epoch: state.sharedEpoch,
             instanceRevision: 1,
             settings: {
               sessionInstances: state.displayedInstances,
@@ -465,6 +477,7 @@ async function startMockHarnessServer() {
           device: { id: isDesktop ? "dev-desktop-local" : "dev-remote-web", createdAtMs: 1734000000000 },
           capabilities: {
             desktopRemoteAccess: isDesktop,
+            desktopInstanceApiSettings: isDesktop,
             claudeSessions: true,
             antigravitySessions: true,
             sharedSettings: true,
@@ -509,8 +522,36 @@ async function startMockHarnessServer() {
         });
         return;
       }
+      if (pathname === "/api/settings/instance-api" && state.apiModels && body.instanceId === "codex:local") {
+        if (body.operation === "save") {
+          if (state.rejectApiSave) {
+            sendJson(409, { ok: false, message: "实例版本已变化" });
+            return;
+          }
+          state.apiModels = body.models.map(row => ({
+            model: row.request,
+            displayName: row.alias || row.request,
+            hiddenByInstance: row.request === "hidden-test",
+          }));
+        }
+        sendJson(200, {
+          ok: true,
+          revision: "inst-rev-1",
+          preferenceRevision: "pref-rev-1",
+          url: "https://example.invalid/v1",
+          key: "test-only",
+          models: state.apiModels.map(row => ({ request: row.model, alias: row.displayName, context: 200000 })),
+        });
+        return;
+      }
       if (pathname === "/api/settings/instance") {
-        sendJson(200, buildInstanceSettingsRecord(body.instanceId, body.section));
+        const record = buildInstanceSettingsRecord(body.instanceId, body.section);
+        if (state.apiModels && body.instanceId === "codex:local" && record.connection) {
+          record.connection.mode = "api";
+          record.models = state.apiModels;
+          Object.assign(record.settings, { todo: true, memories: true, multiAgent: true, goals: true, hiddenModelIds: ["hidden-test"] });
+        }
+        sendJson(200, record);
         return;
       }
 
@@ -818,6 +859,144 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
   });
 
   try {
+    await t.test("API 模型：保存后同一会话立即更新，实例广播不覆盖已选项或恢复隐藏模型", async () => {
+      mock.state.apiModels = [
+        { model: "gpt-test", displayName: "Old" },
+        { model: "hidden-test", displayName: "Hidden", hiddenByInstance: true },
+      ];
+      const ctx = await openTrackedPage(browser, { injectDesktop: true });
+      const { cdp } = ctx;
+      const trigger = '[data-role="composer-model-effort-trigger"]';
+      const menu = '[data-role="composer-model-effort-menu"]';
+      const button = text => `Array.from(document.querySelectorAll("button")).find(b => b.textContent.trim() === ${JSON.stringify(text)})`;
+      const fill = async (label, value) => {
+        const selector = `input[aria-label="${label}"]`;
+        await waitFor(cdp, `Boolean(document.querySelector('${selector}'))`, { label, mock });
+        await cdp.eval(`document.querySelector('${selector}').select()`);
+        await cdp.send("Input.insertText", { text: value });
+      };
+      try {
+        await cdp.navigateAndWaitLoad(`${mock.baseUrl}/`);
+        await waitFor(cdp, `document.querySelector('${trigger}')?.textContent.includes("Old")`, { label: "初始目录", mock });
+        await cdp.clickSelector('[data-nav-route="settings"]');
+        await waitFor(cdp, `Boolean(${button("会话实例")})`);
+        await cdp.eval(`(${button("会话实例")}).click()`);
+        await waitFor(cdp, `Boolean(document.querySelector('[aria-label="打开 API 设置"]:enabled'))`, { label: "本机 API 设置", mock });
+        await cdp.clickSelector('[aria-label="打开 API 设置"]');
+        await fill("第 1 行菜单显示名", "Renamed");
+        await cdp.eval(`(${button("手动添加")}).click()`);
+        await fill("第 3 行实际请求模型", "added-test");
+        const readsBeforeSave = mock.state.modelReads.length;
+        mock.state.rejectApiSave = true;
+        await cdp.clickSelector('section[aria-label="API 设置"] button[type="submit"]');
+        await waitFor(cdp, `document.body.innerText.includes("实例版本已变化")`, { label: "冲突时保留编辑内容", mock });
+        assert.equal(mock.state.modelReads.length, readsBeforeSave);
+        mock.state.rejectApiSave = false;
+        await cdp.clickSelector('section[aria-label="API 设置"] button[type="submit"]');
+        await waitFor(cdp, `Boolean(document.querySelector('button[aria-label="显示模型"]:enabled'))`, { label: "保存后回到会话实例", mock });
+        assert.equal(mock.state.apiModels[2]?.model, "added-test");
+        await cdp.clickSelector('button[aria-label="显示模型"]');
+        const checked = `Array.from(document.querySelectorAll('[aria-label="可选模型列表"] [role="menuitemcheckbox"]')).map(item => item.getAttribute("aria-checked"))`;
+        await waitFor(cdp, `(${checked}).length === 3`, { label: "设置已读取新增模型", mock });
+        assert.deepEqual(await cdp.eval(checked), ["true", "false", "true"]);
+        await cdp.clickSelector('button[aria-label="显示模型"]');
+        await cdp.clickSelector('[data-nav-route="sessions"]');
+        await waitFor(cdp, `document.querySelector('${trigger}')?.textContent.includes("Renamed")`, { label: "未点全部显示，当前模型已改名", mock });
+        await cdp.clickSelector(trigger);
+        await waitFor(cdp, `document.querySelector('${menu}')?.textContent.includes("added-test")`, { label: "新增项可选", mock });
+        assert.doesNotMatch(await cdp.eval(`document.querySelector('${menu}').textContent`), /Hidden/);
+        await cdp.eval(`Array.from(document.querySelectorAll('${menu} button')).find(b => b.textContent.includes("added-test")).click()`);
+        await waitFor(cdp, `document.querySelector('${trigger}')?.textContent.includes("added-test")`);
+        mock.state.apiModels[2].displayName = "Updated";
+        mock.pushEvent({
+          method: "remote/settingsChanged",
+          params: { kind: "instance", instanceId: "codex:local", modelCatalogChanged: true, instanceRevision: 2 },
+        });
+        await waitFor(cdp, `document.querySelector('${trigger}')?.textContent.includes("Updated")`, { label: "其他页面保存后仍选择同一个模型", mock });
+        assert.ok(mock.state.modelReads.some(row => row.instanceId === "codex:local" && row.forceReload && row.includeAvailable));
+        mock.state.sharedEpoch = "shared-restarted";
+        mock.state.apiModels[2].displayName = "Restarted";
+        mock.pushEvent({ method: "remote/settingsChanged", params: { kind: "preferences" } });
+        await waitFor(cdp, `document.querySelector('${trigger}')?.textContent.includes("Restarted")`, { label: "同授权服务换代后不复用旧目录", mock });
+      } finally {
+        await ctx.close();
+        mock.state.sharedEpoch = "shared-e2e";
+        mock.state.apiModels = null;
+        mock.state.rejectApiSave = false;
+        mock.state.modelReads = [];
+      }
+    });
+
+    await t.test("API 模型：非当前 Claude 实例按需刷新，保留已有会话的隐藏及已移除模型", async () => {
+      mock.state.claudeModels = [
+        { model: "default-test", displayName: "Default" },
+        { model: "selected[1m]", displayName: "Selected" },
+      ];
+      const thread = mock.state.threads["th-e2e-2"];
+      thread.model = "selected[1m]";
+      const ctx = await openTrackedPage(browser, { injectDesktop: true });
+      const { cdp } = ctx;
+      const trigger = '[data-role="composer-model-effort-trigger"]';
+      const currentIs = name => `document.querySelector('${trigger}')?.textContent.includes(${JSON.stringify(name)})`;
+      const selectThread = async title => {
+        await cdp.eval(
+          `Array.from(document.querySelectorAll('[data-workspace-sidebar="true"] span')).find(el => el.textContent.trim() === ${JSON.stringify(title)}).click()`,
+        );
+        await waitFor(cdp, `document.getElementById("thread-title")?.textContent.includes(${JSON.stringify(title)})`, { label: title, mock });
+      };
+      const changed = (instanceId, modelCatalogChanged) =>
+        mock.pushEvent({
+          method: "remote/settingsChanged",
+          params: { kind: "instance", instanceId, modelCatalogChanged },
+        });
+      try {
+        await cdp.navigateAndWaitLoad(`${mock.baseUrl}/`);
+        await waitFor(cdp, `document.body.textContent.includes("安全审计记录") && ${currentIs("GPT-5.4")}`);
+        await selectThread("安全审计记录");
+        await waitFor(cdp, currentIs("Selected"), { label: "已有会话优先使用实际模型", mock });
+        await selectThread("重构验收对话");
+        await waitFor(cdp, currentIs("GPT-5.4"));
+        mock.state.modelReads = [];
+        mock.state.claudeModels[1] = { model: "selected[1m]", displayName: "Kept", hiddenByInstance: true };
+        mock.state.claudeModels.push({ model: "new-test", displayName: "Visible" });
+        changed("claude:local", true);
+        changed("codex:local", false);
+        mock.pushEvent({
+          method: "remote/settingsChanged",
+          params: { kind: "instance", instanceId: "codex:local", modelCatalogChanged: true, epoch: "stale-epoch" },
+        });
+        mock.state.apiModels = [{ model: "gpt-5.4", displayName: "Confirmed" }];
+        changed("codex:local", true);
+        await waitFor(cdp, currentIs("Confirmed"), { label: "本实例只有影响目录的通知触发刷新", mock });
+        assert.deepEqual(
+          mock.state.modelReads.map(row => row.instanceId),
+          ["codex:local"],
+        );
+        mock.state.modelReads = [];
+        await selectThread("安全审计记录");
+        await waitFor(cdp, currentIs("Kept"), { label: "被隐藏的当前模型不自动切换", mock });
+        assert.deepEqual(
+          mock.state.modelReads.map(row => [row.instanceId, row.forceReload]),
+          [["claude:local", true]],
+        );
+        await cdp.clickSelector(trigger);
+        const group = '[data-role="model-options-group"]';
+        await waitFor(cdp, `document.querySelector('${group}')?.innerText.includes("Visible")`);
+        assert.match(await cdp.eval(`document.querySelector('${group} [aria-checked="true"]:disabled')?.textContent`), /Kept|selected\[1m\]/);
+        mock.state.claudeModels.splice(1, 1);
+        mock.state.claudeModels[1].displayName = "After removal";
+        changed("claude:local", true);
+        await waitFor(cdp, `document.querySelector('${group}')?.innerText.includes("After removal")`, { label: "打开的菜单同步替换", mock });
+        assert.equal(await cdp.eval(currentIs("selected[1m]")), true);
+      } finally {
+        await ctx.close();
+        delete thread.model;
+        mock.state.apiModels = null;
+        mock.state.claudeModels = null;
+        mock.state.modelReads = [];
+      }
+    });
+
     await t.test("只安装 AGY：未启用时可读设置，启用后回环离线仍向 AGY 创建会话", async () => {
       mock.state.agyOnly = true;
       mock.state.displayedInstances = {};

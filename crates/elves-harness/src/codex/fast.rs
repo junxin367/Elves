@@ -69,6 +69,9 @@ fn is_gpt_model(name: &str) -> bool {
 
 pub(super) fn service_model(raw: &Value, aliases: &Map<String, Value>) -> Option<Value> {
     let mut normalized = crate::codex_service::normalize_model(raw)?;
+    if let Some(window) = raw["contextWindow"].as_u64() {
+        normalized["contextWindow"] = json!(window);
+    }
     let name = normalized["model"].as_str()?;
     let actual = alias_target(aliases, name)
         .or_else(|| normalized["requestModel"].as_str())

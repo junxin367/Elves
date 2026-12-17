@@ -11,6 +11,43 @@ use crate::codex_service::{attached_parent_id, normalize_session_response, norma
 // 40 只限制一次引擎读取的条数；执行中的轮次必须读取全部分页，不能因此隐藏“继续”等开头输入。
 const HISTORY_ITEM_PAGE_LIMIT: usize = 40;
 
+fn read_api_model_rows(path: &std::path::Path) -> anyhow::Result<Vec<Value>> {
+    // API 设置最多 128 项（见 instance_settings_api::MAX_API_MODELS），每项含内嵌指令和能力，
+    // 按每项 128 KiB 留出目录空间；只向会话返回模型字段，不传递指令或配置正文。
+    const MAX_API_CATALOG_BYTES: usize = 128 * 128 * 1024;
+    let catalog = crate::instance_settings::read_codex_catalog_file(path, MAX_API_CATALOG_BYTES)
+        .context("无法读取当前实例的 API 模型目录")?;
+    let entries = catalog["models"]
+        .as_array()
+        .context("API 模型目录格式无效")?;
+    let mut rows = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if entry["visibility"] != "list" || entry["supported_in_api"] != true {
+            continue;
+        }
+        let slug = entry["slug"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .context("API 模型缺少标识")?;
+        let efforts: Vec<_> = entry["supported_reasoning_levels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|level| {
+                let effort = level["effort"].as_str()?;
+                Some(json!({"reasoningEffort":effort, "description":level["description"]}))
+            })
+            .collect();
+        rows.push(json!({
+            "id":slug, "model":slug, "displayName":entry["display_name"],
+            "contextWindow":elves_core::relay_config::catalog_entry_context_window(entry),
+            "defaultReasoningEffort":entry["default_reasoning_level"],
+            "supportedReasoningEfforts":efforts
+        }));
+    }
+    Ok(rows)
+}
+
 pub(super) struct HistoryItems {
     items: Vec<Value>,
     next_cursor: Option<String>,
@@ -1119,6 +1156,28 @@ impl CodexHarness {
         })
     }
 
+    pub(super) async fn current_model_rows(&self, config: &Value) -> anyhow::Result<Vec<Value>> {
+        use elves_core::relay_config::INSTANCE_MODEL_CATALOG_FILENAME;
+
+        // UI-014：运行中的 app-server 会保留启动时的 model/list。只有当前 API 配置
+        // 明确引用本实例生成的目录时，设置、会话和新建默认值才共同以该文件为准。
+        let effective = &config["config"];
+        if let Some(path) = effective["model_catalog_json"].as_str()
+            && effective["model_provider"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty() && !id.eq_ignore_ascii_case("openai"))
+        {
+            let home = self.codex_home_dir().await;
+            let generated = home.join(INSTANCE_MODEL_CATALOG_FILENAME);
+            if home.join(path) == generated {
+                return tokio::task::spawn_blocking(move || read_api_model_rows(&generated))
+                    .await?;
+            }
+        }
+        self.list_all("model/list", json!({"limit":100,"includeHidden":false}))
+            .await
+    }
+
     pub(super) async fn models(&self, payload: &Value) -> anyhow::Result<Value> {
         if payload["forceReload"] == true {
             self.runtime.invalidate_read("model/list").await;
@@ -1128,20 +1187,20 @@ impl CodexHarness {
                 .invalidate_read("configRequirements/read")
                 .await;
         }
-        let (model_rows, config) = tokio::try_join!(
-            self.list_all("model/list", json!({"limit":100,"includeHidden":false})),
-            self.runtime
-                .read("config/read", json!({"cwd":null,"includeLayers":true}))
-        )?;
+        let config = self
+            .runtime
+            .read("config/read", json!({"cwd":null,"includeLayers":true}))
+            .await?;
+        let (model_rows, fast_availability) = tokio::join!(
+            self.current_model_rows(&config),
+            self.fast_availability(&config, payload["forceReload"] == true)
+        );
         // 本地代理已解耦为纯协议网关，不再向 Codex 目录注入快速别名；直接保留空映射。
         let aliases = serde_json::Map::new();
-        let models: Vec<_> = model_rows
+        let models: Vec<_> = model_rows?
             .iter()
             .filter_map(|row| super::fast::service_model(row, &aliases))
             .collect();
-        let fast_availability = self
-            .fast_availability(&config, payload["forceReload"] == true)
-            .await;
         Ok(
             json!({"ok":true,"data":models,"ultraReasoningEnabled":models.iter().any(|m|
             m["supportedReasoningEfforts"].as_array().is_some_and(|efforts|

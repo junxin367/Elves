@@ -455,7 +455,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
    if(fs.existsSync(__dirname+'/models-fail'))output({id:q.id,error:{code:-32601,message:'isolated model failure'}});
    else output({id:q.id,result:{data:[{id:'gpt-test',model:'gpt-test'}],nextCursor:null}});return;
  }
- if(q.method==='config/read'){output({id:q.id,result:{config:{model:'gpt-test'}}});return;}
+  if(q.method==='config/read'){output({id:q.id,result:{config:catalog?.config||{model:'gpt-test'}}});return;}
  if(q.method==='account/read'){output({id:q.id,result:{account:{type:'apiKey'}}});return;}
  if(q.method==='configRequirements/read'){output({id:q.id,result:{requirements:null}});return;}
  if(q.method==='thread/turns/list'){
@@ -957,6 +957,86 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
             catalog.state.lock().await.rows["thread-a"]["projectId"],
             "project-b"
         );
+    }
+
+    #[tokio::test]
+    async fn api_model_catalog_follows_saved_file_even_when_native_list_is_stale() {
+        use elves_core::relay_config::{
+            INSTANCE_MODEL_CATALOG_FILENAME, InstanceApiModelSpec,
+            write_instance_model_catalog_to_home,
+        };
+
+        let (directory, mut process) = engine_fixture().await;
+        let home = directory.path();
+        process.codex_home = Some(home.to_owned());
+        let service = super::super::CodexHarness::new(home).unwrap();
+        service.install_test_process(process).await;
+        let force = json!({"forceReload":true});
+        assert_eq!(
+            service.models(&force).await.unwrap()["data"][0]["model"],
+            "gpt-test"
+        );
+        let config = json!({"model_provider":"api-test","model":"new-test","model_catalog_json":INSTANCE_MODEL_CATALOG_FILENAME});
+        std::fs::write(
+            home.join("catalog.json"),
+            json!({"config":config}).to_string(),
+        )
+        .unwrap();
+        let spec = |model: &str, name: &str| InstanceApiModelSpec {
+            request_model: model.to_owned(),
+            alias: name.to_owned(),
+            context_window: 200_000,
+        };
+        let save = |rows: &[InstanceApiModelSpec]| {
+            write_instance_model_catalog_to_home(home, "", rows, false).unwrap();
+        };
+        save(&[spec("gpt-test", "Renamed"), spec("new-test", "New")]);
+        let result = service.models(&force).await.unwrap();
+        assert_eq!(result["data"][0]["displayName"], "Renamed");
+        assert_eq!(result["data"][1]["model"], "new-test");
+        assert_eq!(result["data"][1]["contextWindow"], 200_000);
+        assert!(
+            !result["data"][1]["supportedReasoningEfforts"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let (defaults, _) = service.creation_defaults(&json!({})).await.unwrap();
+        assert_eq!(defaults["model"], "new-test");
+        save(&[spec("new-test", "Updated")]);
+        let updated = service.models(&force).await.unwrap();
+        assert_eq!(updated["data"].as_array().unwrap().len(), 1);
+        assert_eq!(updated["data"][0]["displayName"], "Updated");
+        let absolute = home.join(INSTANCE_MODEL_CATALOG_FILENAME);
+        let absolute_config =
+            json!({"config":{"model_provider":"api-test","model_catalog_json":absolute}});
+        let full: Vec<_> = (0..128)
+            .map(|index| spec(&format!("custom-{index}"), ""))
+            .collect();
+        save(&full);
+        let rows = service.current_model_rows(&absolute_config).await.unwrap();
+        assert_eq!(rows.len(), 128);
+        assert_eq!(rows[127]["model"], "custom-127");
+        assert!(rows[0].get("base_instructions").is_none());
+        std::fs::write(&absolute, "{").unwrap();
+        assert!(service.current_model_rows(&absolute_config).await.is_err());
+        for other in [
+            json!({"model_provider":"openai","model_catalog_json":absolute}),
+            json!({"model_provider":"api-test","model_catalog_json":"other.json"}),
+        ] {
+            let native = service
+                .current_model_rows(&json!({"config":other}))
+                .await
+                .unwrap();
+            assert_eq!(native[0]["model"], "gpt-test");
+        }
+        // 不再引用 Elves 目录时，即使旧文件还在也必须使用原生目录。
+        std::fs::remove_file(home.join("catalog.json")).unwrap();
+        assert_eq!(
+            service.models(&force).await.unwrap()["data"][0]["model"],
+            "gpt-test"
+        );
+        service.stop_preparation().await;
     }
 
     #[tokio::test]

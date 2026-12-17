@@ -96,6 +96,21 @@ fn format_tokens_with_commas(tokens: u64) -> String {
     out
 }
 
+pub(crate) fn read_codex_catalog_file(path: &Path, max_bytes: usize) -> anyhow::Result<Value> {
+    use std::io::Read;
+    let metadata = std::fs::metadata(path)?;
+    anyhow::ensure!(
+        metadata.is_file() && metadata.len() <= max_bytes as u64,
+        "Codex 模型目录不是普通文件或超过大小限制"
+    );
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() <= max_bytes, "Codex 模型目录超过大小限制");
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
 fn read_codex_catalog_entries(codex_home: &Path, config: &Value) -> Vec<(String, u64)> {
     let effective = config.get("config").unwrap_or(config);
     let override_window = effective["model_context_window"]
@@ -116,16 +131,7 @@ fn read_codex_catalog_entries(codex_home: &Path, config: &Value) -> Vec<(String,
     }
     candidates.push(codex_home.join("models_cache.json"));
     for candidate in candidates {
-        let Ok(metadata) = std::fs::metadata(&candidate) else {
-            continue;
-        };
-        if !metadata.is_file() || metadata.len() as usize > MAX_CODEX_CATALOG_BYTES {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(&candidate) else {
-            continue;
-        };
-        let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) else {
+        let Ok(parsed) = read_codex_catalog_file(&candidate, MAX_CODEX_CATALOG_BYTES) else {
             continue;
         };
         let Some(models) = parsed["models"].as_array() else {

@@ -35,7 +35,8 @@ pub(crate) use catalog_visibility::{disabled_auto_update_instances, validate_sto
 use catalog_visibility::{preferences, save_preferences_patch};
 
 pub(crate) use compaction_and_context::{
-    AUTO_COMPACT_DEFAULT_PERCENT, compaction_model_preference, resolve_manual_compaction_model,
+    AUTO_COMPACT_DEFAULT_PERCENT, compaction_model_preference, read_codex_catalog_file,
+    resolve_manual_compaction_model,
 };
 #[cfg(test)]
 pub(crate) use compaction_and_context::{CompactionModelMode, CompactionModelPreference};

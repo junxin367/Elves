@@ -443,6 +443,12 @@ class ComposerControllerRuntime {
   get loadModels() {
     return this.catalog.loadModels;
   }
+  get invalidateModelCatalog() {
+    return this.catalog.invalidateModelCatalog;
+  }
+  get subscribeModelCatalog() {
+    return this.catalog.subscribeModelCatalog;
+  }
   get resolveReasoningEfforts() {
     return this.catalog.resolveReasoningEfforts;
   }

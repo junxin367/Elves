@@ -136,6 +136,8 @@ class ComposerCatalogControllerRuntime {
   private readonly opts: ComposerCatalogControllerOptions;
   private readonly modelCache = new Map<string, ModelCatalogSnapshot>();
   private readonly inFlightModels = new Map<string, Promise<ModelCatalogSnapshot>>();
+  private readonly dirtyModels = new Set<string>();
+  private readonly modelListeners = new Set<(instanceId: string | null, hard: boolean) => void>();
   private readonly skillCache = new Map<string, SkillCatalogSnapshot>();
   private readonly inFlightSkills = new Map<string, Promise<SkillCatalogSnapshot>>();
   private readonly quotaCache = new Map<string, QuotaUsageSnapshot>();
@@ -160,7 +162,8 @@ class ComposerCatalogControllerRuntime {
     const existing = inflight.get(key);
     if (existing && !forceReload) return existing;
     const req = fetcher().then(({ value, cacheable }) => {
-      if (cacheable) cache.set(key, value);
+      // 刷新或切换授权后，旧请求即便最后返回也不能重新填充已失效的目录。
+      if (cacheable && inflight.get(key) === req) cache.set(key, value);
       return value;
     });
     inflight.set(key, req);
@@ -171,10 +174,29 @@ class ComposerCatalogControllerRuntime {
     }
   }
 
+  subscribeModelCatalog = (listener: (instanceId: string | null, hard: boolean) => void) => {
+    this.modelListeners.add(listener);
+    return () => this.modelListeners.delete(listener);
+  };
+
+  invalidateModelCatalog = (instanceId: string | null = null, hard = true) => {
+    // API 设置和可见性按实例生效：只刷新正在展示的目标，其余实例下次打开时再强读。
+    const ids = instanceId ? [instanceId] : new Set([...this.modelCache.keys(), ...this.inFlightModels.keys()]);
+    for (const id of ids) {
+      this.modelCache.delete(id);
+      this.inFlightModels.delete(id);
+      this.dirtyModels.add(id);
+    }
+    for (const listener of this.modelListeners) listener(instanceId, hard);
+  };
+
   loadModels = (params: LoadModelsParams): Promise<ModelCatalogSnapshot> => {
-    const { backend, instanceId, threadId, forceReload = false, includeAvailable = false, signal } = params;
+    const { backend, instanceId, threadId, signal } = params;
+    const dirty = this.dirtyModels.has(instanceId);
+    const forceReload = params.forceReload === true || (dirty && !this.inFlightModels.has(instanceId));
+    const includeAvailable = dirty || params.includeAvailable === true;
     const ttl = this.opts.modelCacheTtlMs ?? 300_000;
-    return this.singleFlightCached(this.modelCache, this.inFlightModels, `${backend}:${instanceId}`, ttl, forceReload, async () => {
+    return this.singleFlightCached(this.modelCache, this.inFlightModels, instanceId, ttl, forceReload, async () => {
       const body = { backend, instanceId, forceReload, includeAvailable, ...compactFields({ threadId }) };
       const res = await this.deps.callJson<Record<string, unknown>>("/api/read/models", body, { signal });
       if (!Array.isArray(res?.data)) throw new Error("模型列表返回格式无效");
@@ -186,6 +208,8 @@ class ComposerCatalogControllerRuntime {
           ...item,
           id: rawId,
           model: rawModel,
+          hidden: item.hidden === true || item.hiddenByInstance === true,
+          contextWindowTokens: item.contextWindowTokens ?? item.contextWindow,
         } as unknown as ComposerModelCapability;
       });
       const value: ModelCatalogSnapshot = {
@@ -200,6 +224,9 @@ class ComposerCatalogControllerRuntime {
         loadedAt: this.deps.now(),
       };
       return { value, cacheable: res.catalogComplete !== false };
+    }).then(snapshot => {
+      if (this.modelCache.get(instanceId) === snapshot) this.dirtyModels.delete(instanceId);
+      return snapshot;
     });
   };
 
@@ -368,12 +395,15 @@ class ComposerCatalogControllerRuntime {
 
   clearCaches = (): void => {
     this.modelCache.clear();
+    this.inFlightModels.clear();
+    this.dirtyModels.clear();
     this.skillCache.clear();
     this.quotaCache.clear();
   };
 
   dispose = (): void => {
     this.disposed = true;
+    this.modelListeners.clear();
     this.inFlightModels.clear();
     this.inFlightSkills.clear();
   };

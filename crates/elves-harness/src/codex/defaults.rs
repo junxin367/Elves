@@ -132,10 +132,9 @@ impl CodexHarness {
             Value::Null
         };
         // 模型目录仍由实例共享；项目只影响生效配置，不能因切换项目重建模型目录。
-        let (config, mut models, requirements) = tokio::try_join!(
+        let (config, requirements) = tokio::try_join!(
             self.runtime
                 .request("config/read", json!({"cwd":cwd,"includeLayers":true}), None),
-            self.list_all("model/list", json!({"limit":100,"includeHidden":false})),
             async {
                 match self
                     .runtime
@@ -153,6 +152,7 @@ impl CodexHarness {
         if !config["config"].is_object() {
             return Err(error(503, "无法确认 Codex 新会话的生效配置"));
         }
+        let mut models = self.current_model_rows(&config).await?;
         let mut effective = config["config"].clone();
         let ultra = self
             .controller

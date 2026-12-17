@@ -701,6 +701,19 @@ export function useWorkspaceRuntime(hostDeps: WorkspaceHostDeps = {}) {
   useEffect(() => {
     const unsubAuth = controllers.auth.subscribe(setAuthState);
     const unsubInstances = controllers.instanceCatalog.subscribe();
+    let previousSettings = controllers.sharedSettings.getSnapshot();
+    const unsubModels = controllers.sharedSettings.subscribe(change => {
+      const snapshot = controllers.sharedSettings.getSnapshot();
+      const sameScope = snapshot.scope && previousSettings.scope === snapshot.scope;
+      const restarted = sameScope && previousSettings.epoch && snapshot.epoch && previousSettings.epoch !== snapshot.epoch;
+      previousSettings = snapshot;
+      if (change.instance && change.modelCatalogChanged !== false) {
+        controllers.composer.invalidateModelCatalog(change.instanceId);
+      } else if (restarted) {
+        // 同一授权的服务换代只软失效，核对新目录期间保留可用菜单。
+        controllers.composer.invalidateModelCatalog(null, false);
+      }
+    });
     const unsubIndicator = subscribeConnectionIndicator(setIndicatorSnapshot);
     setIndicatorSnapshot(readConnectionIndicatorSnapshot());
     // 仅将 protocol/core/state 的连接态变化单向投影至 useSessionStore（不覆盖 sidebar/instances），保证协议层与 React 视图单一真相源一致。
@@ -730,6 +743,7 @@ export function useWorkspaceRuntime(hostDeps: WorkspaceHostDeps = {}) {
       if (typeof window !== "undefined") window.removeEventListener("elves-appearance-changed", onAppearanceChanged);
       unsubAuth();
       unsubInstances();
+      unsubModels();
       controllers.instanceCatalog.reset();
       unsubIndicator();
       unsubCoreConnection();
@@ -852,7 +866,9 @@ export function useWorkspaceRuntime(hostDeps: WorkspaceHostDeps = {}) {
       hostActions: {
         loadModels: async force => (force ? clearCaches() : undefined),
         refreshSkillCatalog: clearCaches,
-        invalidateModelCatalog: clearCaches,
+        invalidateModelCatalog: async (_scope, options) => {
+          controllers.composer.invalidateModelCatalog(options?.instanceId, options?.mode !== "soft");
+        },
         syncInstanceCatalog: force => refreshInstances(Boolean(force)),
         renderSidebar: () => swallow(controllers.sidebar.loadSidebar({ fresh: true })),
         openExternalHelp: url => {

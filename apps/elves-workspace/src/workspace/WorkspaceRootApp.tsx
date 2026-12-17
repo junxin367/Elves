@@ -14,7 +14,7 @@ import {
 import { LoginScreen } from "./LoginScreen";
 import { useLocalFileContextMenu } from "./localFileMenuController";
 import { useReaderStore } from "./reader/index";
-import type { ComposerDraftPayload } from "./runtime/composerController";
+import type { ComposerController, ComposerDraftPayload } from "./runtime/composerController";
 import { type WorkspaceHostDeps, useWorkspaceRuntime } from "./runtime/useWorkspaceRuntime";
 import { OPEN_IN_INSTANCE_CLI_IDS, type MainNavRouteId, type SidebarThreadEntry } from "./shell/index";
 import { useWorkspaceRootAux } from "./useWorkspaceRootAux";
@@ -42,7 +42,57 @@ export interface WorkspaceRootAppProps {
 }
 
 type ConfirmActionState = { readonly kind: "delete"; readonly thread: SidebarThreadEntry } | { readonly kind: "logout" } | null;
-type ModelState = { list: readonly ComposerModelCapability[]; selectedId: string; effort: string; allowUltra: boolean };
+type ModelState = { owner: string; list: readonly ComposerModelCapability[]; selectedId: string; effort: string; allowUltra: boolean };
+
+function useComposerModels(
+  composer: ComposerController,
+  scope: string | null,
+  backend: ConversationBackend,
+  instanceId: string,
+  threadId: string | undefined,
+  threadModel: string | undefined,
+  threadEffort: string | undefined,
+) {
+  const owner = JSON.stringify([scope, instanceId, threadId, threadModel]);
+  const [state, setState] = useState<ModelState>({ owner: "", list: [], selectedId: "", effort: "", allowUltra: true });
+  useEffect(() => {
+    if (!scope || !instanceId) return;
+    let generation = 0;
+    const load = (hard: boolean) => {
+      const request = ++generation;
+      if (hard) setState(prev => ({ ...prev, list: [], allowUltra: false }));
+      void composer
+        .loadModels({ backend, instanceId, threadId })
+        .then(snap => {
+          if (request !== generation) return;
+          setState(prev => {
+            // API 保存只替换可选目录。已有会话即使正在使用隐藏或刚移除的模型，也不能被切到第一项。
+            const selected = prev.owner === owner ? prev.selectedId : threadModel;
+            const current = selected ? snap.models.find(m => m.id === selected || m.model === selected) : undefined;
+            const first = snap.models.find(m => !m.hidden && (m.id === snap.defaultModel || m.model === snap.defaultModel)) ?? snap.models.find(m => !m.hidden);
+            return {
+              owner,
+              list: snap.models,
+              allowUltra: snap.ultraReasoningEnabled,
+              selectedId: threadId && selected ? (current?.id ?? selected) : current && !current.hidden ? current.id : (first?.id ?? ""),
+              effort: (prev.owner === owner ? prev.effort : threadEffort) || snap.defaultReasoningEffort,
+            };
+          });
+        })
+        .catch(() => {});
+    };
+    const unsubscribe = composer.subscribeModelCatalog((id, hard) => {
+      if (!id || id === instanceId) load(hard);
+    });
+    load(false);
+    return () => {
+      generation++;
+      unsubscribe();
+    };
+  }, [backend, composer, instanceId, owner, scope, threadEffort, threadId, threadModel]);
+  const current = state.owner === owner ? state : { owner, list: [], selectedId: threadModel ?? "", effort: threadEffort ?? "", allowUltra: false };
+  return [current, setState] as const;
+}
 type InlineOpState = { editId: string | null; editBusy: boolean; retryId: string | null };
 
 const OWNER = MAIN_RECEIPT_OWNER_KEY;
@@ -69,7 +119,6 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [selectedInstanceId, setSelectedInstanceId] = useState("");
   const [draft, setDraft] = useState<ComposerDraftPayload>(EMPTY_COMPOSER_DRAFT);
-  const [modelState, setModelState] = useState<ModelState>({ list: [], selectedId: "", effort: "", allowUltra: true });
   const [permissionMode, setPermissionMode] = useState("configured");
   const [fileSearch, setFileSearch] = useState<{ list: readonly WorkspaceFileCandidate[]; loading: boolean }>({ list: [], loading: false });
   const [inlineOp, setInlineOp] = useState<InlineOpState>({ editId: null, editBusy: false, retryId: null });
@@ -118,6 +167,15 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       ? inferConversationBackend(readNonEmptyString(threadSlice?.thread?.backend), selectedThreadId)
       : (creationInstance?.backend ?? "codex");
   const activeInstanceId = creating ? (creationInstance?.id ?? "") : (threadInst ?? enabledInstances.find(item => item.backend === activeBackend)?.id ?? "");
+  const [modelState, setModelState] = useComposerModels(
+    composer,
+    authState.authenticated ? authState.authScope || "local" : null,
+    activeBackend,
+    activeInstanceId,
+    creating ? undefined : (selectedThreadId ?? undefined),
+    creating ? undefined : threadSlice?.thread?.model,
+    creating ? undefined : threadSlice?.thread?.reasoningEffort,
+  );
   const transportConnected = sessionState.transportConnected === true;
   const activeConnected = (!creating || creationInstance?.ready === true) && resolveBackendConnected(activeBackend, { transportConnected });
   const activeScopeKey = creating ? (selectedProjectId ? `new:${selectedProjectId}` : null) : selectedThreadId ? `thread:${selectedThreadId}` : null;
@@ -166,26 +224,6 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     }, 300);
     return () => clearTimeout(timer);
   }, [authState.authenticated, composer, creating, draft, selectedThreadId]);
-
-  useEffect(() => {
-    if (!authState.authenticated || !activeInstanceId) return;
-    let cancelled = false;
-    void composer
-      .loadModels({ backend: activeBackend, instanceId: activeInstanceId, threadId: creating ? undefined : (selectedThreadId ?? undefined) })
-      .then(snap => {
-        if (cancelled) return;
-        setModelState(prev => ({
-          list: snap.models,
-          allowUltra: snap.ultraReasoningEnabled,
-          selectedId: prev.selectedId && snap.models.some(m => m.id === prev.selectedId) ? prev.selectedId : snap.defaultModel || snap.models[0]?.id || "",
-          effort: prev.effort || snap.defaultReasoningEffort,
-        }));
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [activeBackend, activeInstanceId, authState.authenticated, composer, creating, selectedThreadId]);
 
   const switchSessionView = useCallback(
     async (opts: { readonly thread?: SidebarThreadEntry; readonly projectId?: string | null }) => {

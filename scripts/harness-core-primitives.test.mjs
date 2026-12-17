@@ -1529,6 +1529,43 @@ test("UI-010 真实模块集成：额度受限 + 排队消息 / 队列暂停 / �
   assert.equal(canScheduleMessage(goalSnap).code, ACTION_GUARD_CODES.GOAL_MODE_CONFLICT);
 });
 
+test("UI-014 模型目录：新请求先返回时旧请求不能覆盖；隐藏项保留身份但不可选", async () => {
+  const { createComposerController } = await loadComposerControllerIsolated();
+  const calls = [];
+  const ctrl = createComposerController({
+    transport: { requestJson: (_path, body) => new Promise((resolve, reject) => calls.push({ body, resolve, reject })) },
+  });
+  const target = { backend: "claude", instanceId: "claude:wsl:api" };
+  const old = ctrl.loadModels(target);
+  const current = ctrl.loadModels({ ...target, forceReload: true });
+  calls[1].resolve({
+    data: [
+      { model: "added[1m]", displayName: "New", contextWindow: 1000000 },
+      { model: "other", hiddenByInstance: true },
+    ],
+  });
+  await current;
+  calls[0].resolve({ data: [{ model: "obsolete" }] });
+  await old;
+  const snapshot = await ctrl.loadModels(target);
+  assert.equal(snapshot.models[0].id, "added[1m]");
+  assert.equal(snapshot.models[0].contextWindowTokens, 1000000);
+  assert.equal(snapshot.models[1].hidden, true);
+  assert.equal(calls.length, 2);
+  ctrl.invalidateModelCatalog(target.instanceId);
+  const failed = ctrl.loadModels(target);
+  calls[2].reject(new Error("模型目录不可用"));
+  await assert.rejects(failed, /模型目录不可用/);
+  const next = ctrl.loadModels(target);
+  const concurrent = ctrl.loadModels(target);
+  assert.equal(calls.length, 4);
+  assert.equal(calls[3].body.forceReload, true);
+  calls[3].resolve({ data: [{ model: "other", hiddenByInstance: true }, { model: "latest" }] });
+  assert.equal((await next).models[0].hidden, true);
+  assert.equal((await concurrent).models[1].id, "latest");
+  ctrl.dispose();
+});
+
 test("UI-010 真实模块集成：composerController 与侧边面板定时发送提交、目标原因单源驱动及队列编辑态解锁一致", async () => {
   const { createComposerController, createThreadLiveStore, createReceiptStore, useSessionStore } = await loadComposerControllerIsolated();
   useSessionStore.getState().reset();
