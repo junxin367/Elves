@@ -79,6 +79,62 @@
     color: var(--muted);
   }
 
+  /* 用户要求首屏加载星轨彗星与提示文案同行居中显示，避免图标独立占行。 */
+  .initial-loading-head {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+  }
+
+  .initial-loading-spinner {
+    display: block;
+    flex-shrink: 0;
+    overflow: visible;
+    color: var(--accent-solid, var(--text));
+  }
+
+  .initial-loading-spinner .elves-spinner-track {
+    stroke: currentColor;
+    stroke-opacity: 0.22;
+  }
+
+  .initial-loading-spinner .elves-spinner-rotor {
+    transform-origin: 8px 8px;
+    animation: elves-spinner-orbit 1.15s cubic-bezier(0.42, 0.08, 0.58, 0.92) infinite;
+  }
+
+  .initial-loading-spinner .elves-spinner-halo {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: elves-spinner-halo 1.15s ease-in-out infinite;
+  }
+
+  @keyframes elves-spinner-orbit {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  @keyframes elves-spinner-halo {
+    0%,
+    100% {
+      opacity: 0.18;
+      transform: scale(0.92);
+    }
+    50% {
+      opacity: 0.36;
+      transform: scale(1.12);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .initial-loading-spinner .elves-spinner-rotor,
+    .initial-loading-spinner .elves-spinner-halo {
+      animation: none;
+    }
+  }
+
   #initial-loading-status {
     margin: 0;
     font-size: 0.92857rem;

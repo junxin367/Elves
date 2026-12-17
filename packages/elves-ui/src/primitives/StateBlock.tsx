@@ -18,7 +18,7 @@ export interface StateBlockProps extends Omit<HTMLAttributes<HTMLDivElement>, "t
 }
 
 function DefaultStateIcon({ kind, compact }: { kind: Exclude<StateBlockKind, "loading">; compact: boolean }) {
-  const size = compact ? 15 : 18;
+  const size = compact ? 15 : 17;
   switch (kind) {
     case "error":
       return (
@@ -94,11 +94,11 @@ function DefaultStateIcon({ kind, compact }: { kind: Exclude<StateBlockKind, "lo
 }
 
 /*
- * 统一双密度状态缺省块（DESIGN.md 第 9 节 + Elves 方案 D+E 定稿）：
+ * 统一双密度状态缺省块（DESIGN.md 第 9 节 + Elves 方案 D+E 融合定稿 + 用户确认同行图标改版）：
  * - 覆盖 empty / no-results / error / permission / loading 五态 × default / compact 双密度；
- * - default 用于独立主区纵向居中（40×40px 图标盒 + 细腻径向点阵底纹）；
- * - compact 用于卡片/表格/侧栏横向紧凑（30×30px 图标盒 + 右侧操作槽），避免小容器大空块；
- * - error / permission 仅在图标背后叠加柔和局部光晕，不整块铺红。
+ * - 用户要求 default 密度不再让图标在顶部独占一行，改为无底框图标（17px 语义线性图标 / 16px 星轨彗星 Spinner）与标题同行居中（7px 间距），说明文字与操作按钮在下方居中；仅传 description 无 title 时图标与正文首行同行对齐；
+ * - compact 用于卡片/表格/侧栏横向紧凑（30×30px 图标盒 + 右侧操作槽），保持既有横向结构；
+ * - error / permission 仅在局部叠加柔和光晕，不整块铺红。
  */
 export function StateBlock({ kind, density = "default", title, description, icon, actions, role, className, ref, ...props }: StateBlockProps) {
   const isCompact = density === "compact";
@@ -106,6 +106,21 @@ export function StateBlock({ kind, density = "default", title, description, icon
   const isError = kind === "error";
   const isPermission = kind === "permission";
   const resolvedRole = role ?? (isError ? "alert" : isLoading ? "status" : undefined);
+
+  // 用户要求全站加载指示统一采用方案 B 星轨彗星（sessionActive），default 密度改为无底框轻盈图标与标题同行。
+  const defaultInlineIcon = isLoading ? (
+    <span className="inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center text-accent-solid">{icon ?? <Spinner size={16} />}</span>
+  ) : (
+    <span
+      className={cn(
+        "inline-grid h-[18px] w-[18px] shrink-0 place-items-center text-fg-secondary [&>svg]:h-[17px] [&>svg]:w-[17px]",
+        isError && "text-danger",
+        isPermission && "text-warning",
+      )}
+    >
+      {icon ?? <DefaultStateIcon kind={kind} compact={false} />}
+    </span>
+  );
 
   return (
     <div
@@ -122,19 +137,19 @@ export function StateBlock({ kind, density = "default", title, description, icon
         isCompact
           ? "flex flex-row flex-wrap items-center justify-between gap-x-3 gap-y-2.5 rounded-[var(--radius-control,8px)] px-3.5 py-3 text-left"
           : isLoading
-            ? "flex flex-col items-center justify-center gap-2 p-4 text-center"
-            : "flex flex-col items-center justify-center gap-2.5 px-[18px] pt-6 pb-5 text-center",
+            ? "flex flex-col items-center justify-center gap-1.5 p-4 text-center"
+            : "flex flex-col items-center justify-center gap-2 px-[18px] pt-5 pb-[18px] text-center",
         className,
       )}
       {...props}
     >
-      {/* error / permission 图标后局部柔和光晕，避免大面积染色造成视觉疲劳 */}
+      {/* error / permission 局部柔和光晕，避免大面积染色造成视觉疲劳 */}
       {isError || isPermission ? (
         <span
           aria-hidden="true"
           className={cn(
             "pointer-events-none absolute -z-10 rounded-full blur-[24px]",
-            isCompact ? "top-1/2 -left-[18px] h-[92px] w-[132px] -translate-y-1/2" : "-top-[18px] left-1/2 h-[112px] w-[220px] -translate-x-1/2",
+            isCompact ? "top-1/2 -left-[18px] h-[92px] w-[132px] -translate-y-1/2" : "-top-[18px] left-1/2 h-[104px] w-[220px] -translate-x-1/2",
             isError
               ? "opacity-72 bg-[radial-gradient(circle,color-mix(in_srgb,var(--danger)_22%,transparent)_0%,transparent_72%)]"
               : "opacity-68 bg-[radial-gradient(circle,color-mix(in_srgb,var(--warning,#a56200)_20%,transparent)_0%,transparent_72%)]",
@@ -142,51 +157,52 @@ export function StateBlock({ kind, density = "default", title, description, icon
         />
       ) : null}
 
-      <div className={cn("flex min-w-0 items-center", isCompact ? "flex-1 basis-[180px] flex-row gap-2.5" : "flex-col gap-1.5")}>
-        {/* 用户要求全站加载指示统一采用方案 B 星轨彗星（sessionActive），替代旧 CSS 边框圆环。 */}
-        {isLoading ? (
-          <span className="inline-flex shrink-0 items-center justify-center text-accent-solid">{icon ?? <Spinner size={16} />}</span>
-        ) : (
-          <span
-            className={cn(
-              "inline-grid shrink-0 place-items-center border border-line bg-bg text-fg",
-              "shadow-[0_1px_2px_rgba(0,0,0,0.08),0_4px_10px_rgba(0,0,0,0.06)]",
-              isCompact
-                ? "h-[30px] w-[30px] rounded-[8px] [&>svg]:h-[15px] [&>svg]:w-[15px]"
-                : "mb-1 h-10 w-10 rounded-[10px] [&>svg]:h-[18px] [&>svg]:w-[18px]",
-              isError && "border-[color-mix(in_srgb,var(--danger)_30%,var(--line))] text-danger",
-              isPermission && "border-[color-mix(in_srgb,var(--warning,#a56200)_30%,var(--line))] text-warning",
-            )}
-          >
-            {icon ?? <DefaultStateIcon kind={kind} compact={isCompact} />}
-          </span>
-        )}
+      {isCompact ? (
+        <div className="flex min-w-0 flex-1 basis-[180px] flex-row items-center gap-2.5">
+          {isLoading ? (
+            <span className="inline-flex shrink-0 items-center justify-center text-accent-solid">{icon ?? <Spinner size={16} />}</span>
+          ) : (
+            <span
+              className={cn(
+                "inline-grid h-[30px] w-[30px] shrink-0 place-items-center rounded-[8px] border border-line bg-bg text-fg [&>svg]:h-[15px] [&>svg]:w-[15px]",
+                "shadow-[0_1px_2px_rgba(0,0,0,0.08),0_4px_10px_rgba(0,0,0,0.06)]",
+                isError && "border-[color-mix(in_srgb,var(--danger)_30%,var(--line))] text-danger",
+                isPermission && "border-[color-mix(in_srgb,var(--warning,#a56200)_30%,var(--line))] text-warning",
+              )}
+            >
+              {icon ?? <DefaultStateIcon kind={kind} compact />}
+            </span>
+          )}
 
-        <div className={cn("flex min-w-0 flex-col", isCompact ? "flex-1 items-start gap-0.5" : "items-center gap-1")}>
-          {title ? (
-            <div
-              className={cn(
-                "font-semibold text-fg",
-                isCompact ? "text-[length:var(--control-font-size-md,13px)] leading-[1.35]" : "text-[length:var(--control-font-size-lg,14px)] leading-[1.4]",
-              )}
-            >
-              {title}
-            </div>
-          ) : null}
-          {description ? (
-            <p
-              className={cn(
-                "m-0 text-[length:var(--control-font-size-sm,12px)] text-muted break-words",
-                isCompact ? "leading-[1.45]" : "max-w-[360px] leading-[1.5]",
-              )}
-            >
-              {description}
-            </p>
-          ) : null}
+          <div className="flex min-w-0 flex-1 flex-col items-start gap-0.5">
+            {title ? <div className="font-semibold text-fg text-[length:var(--control-font-size-md,13px)] leading-[1.35]">{title}</div> : null}
+            {description ? <p className="m-0 text-[length:var(--control-font-size-sm,12px)] leading-[1.45] text-muted break-words">{description}</p> : null}
+          </div>
         </div>
-      </div>
+      ) : (
+        <div className="flex max-w-[380px] min-w-0 flex-col items-center gap-1.5">
+          {title ? (
+            <>
+              <div data-slot="state-block-head" className="inline-flex min-w-0 items-center justify-center gap-[7px]">
+                {defaultInlineIcon}
+                <div className="font-semibold text-fg text-[length:var(--control-font-size-lg,14px)] leading-[1.4]">{title}</div>
+              </div>
+              {description ? (
+                <p className="m-0 max-w-[380px] text-[length:var(--control-font-size-sm,12px)] leading-[1.55] text-muted break-words">{description}</p>
+              ) : null}
+            </>
+          ) : description ? (
+            <div data-slot="state-block-head" className="inline-flex max-w-[380px] min-w-0 items-start justify-center gap-[7px] text-left">
+              <span className="inline-flex h-[1.55em] shrink-0 items-center justify-center">{defaultInlineIcon}</span>
+              <p className="m-0 text-[length:var(--control-font-size-sm,12px)] leading-[1.55] text-muted break-words">{description}</p>
+            </div>
+          ) : (
+            defaultInlineIcon
+          )}
+        </div>
+      )}
 
-      {actions ? <div className={cn("flex flex-wrap items-center gap-2", isCompact ? "shrink-0 justify-end" : "mt-0.5 justify-center")}>{actions}</div> : null}
+      {actions ? <div className={cn("flex flex-wrap items-center gap-2", isCompact ? "shrink-0 justify-end" : "mt-1 justify-center")}>{actions}</div> : null}
     </div>
   );
 }

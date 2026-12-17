@@ -86,7 +86,7 @@ flowchart TB
 | `primitives/Checkbox.tsx` | `Checkbox` | 统一纯复选框控件（不内置描述文字）：`16×16px`、`4px` 圆角、支持已选 / 未选 / 半选（`indeterminate`）与禁用态 |
 | `primitives/Badge.tsx` | `Badge`、`badgeVariants` | 统一状态徽章：6 种语义变体（`neutral`/`info`/`success`/`warning`/`danger`/`accent`）、`md`（22px）/`sm`（20px）两档高度与可选 `6px` 状态圆点 |
 | `primitives/Segmented.tsx` | `Segmented` | 统一分段切换器：`md`（28px）/`sm`（22px）两档、`tablist`/`tab` 语义、漫游 `tabIndex` 与 `ArrowLeft`/`ArrowRight`/`Home`/`End` 键盘切换（自动跳过禁用项） |
-| `primitives/StateBlock.tsx` | `StateBlock`、`StateStage` | 统一双密度状态缺省块（D+E 融合定稿）：支持 `empty`/`no-results`/`error`/`permission`/`loading` 五类与 `default`/`compact` 双密度、径向点阵底纹与局部光晕 |
+| `primitives/StateBlock.tsx` | `StateBlock`、`StateStage` | 统一双密度状态缺省块：支持 `empty`/`no-results`/`error`/`permission`/`loading` 五类与 `default`（无底框图标与标题同行居中，说明与操作在下方居中）/`compact`（横向紧凑 `30px` 图标盒）双密度、径向点阵底纹与局部光晕 |
 | `primitives/Icon.tsx`、`Spinner.tsx` | `Icon`、`Spinner`、星轨相位同步原语 | 统一线性 SVG 图标（图标自身零内外边距）与全站星轨彗星加载指示器，包含**全站星轨彗星相位同步（`animationstart` 与后台恢复精准重对齐）** |
 | `primitives/FileIcon.tsx` | `FileIcon`、`resolveFileIconSpec`、`fileIconBadge` | **文件列表与普通文件标签共用的文件类型图形、浅深配色及文件夹展开/收起状态**；不参与语法高亮或预览能力判断 |
 | `lib/motion.ts` | `MOTION_EXIT_RATIO`、`MOTION_EXIT_MIN_MS`、`MOTION_ENTER_MS`、`MOTION_EXIT_MS`、`MOTION_ENTER_FALLBACK_MS`、`MOTION_EXIT_FALLBACK_MS`、`computePanelExitDurationMs`、`prefersReducedMotion`、`canAnimateMotion`、`waitForMotionEnd`、`pulseEnteringAttribute` | 落地 [DESIGN.md 第 8.1 节](../../../DESIGN.md#81-统一进出动效规范) 的全站统一动效参数（弹入 `220ms`、弹出 `max(150ms, round(弹入×75%))=165ms`、超时兜底 `+60ms`/`+40ms`）与一次性过渡等待/入场脉冲原语（由 `js-lock-ui-motion` 三语言锁保护，须从 `@elves/ui/lib/motion` 或本文件直接导入），供手机整页、PC 左右推栏、阅读器标签/视图、侧栏搜索框、弹窗、遮罩层与顶部 Toast 共用 |

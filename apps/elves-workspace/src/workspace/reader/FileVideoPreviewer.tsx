@@ -110,9 +110,14 @@ function FileVideoOverlays({
           showError ? "is-visible pointer-events-auto visible opacity-100" : "pointer-events-none invisible opacity-0",
         )}
       >
-        <div className="file-video-error-card flex max-h-full max-w-[min(260px,100%)] flex-col items-center gap-2 overflow-auto rounded-[10px] border border-white/15 bg-[#181a20e0] px-4 py-3.5 text-center text-[#f3f4f6] shadow-[0_8px_24px_rgba(0,0,0,0.42)]">
-          <Icon name="errorCircle" size={24} className="text-[#f97066]" />
-          <p className="m-0 text-[0.75rem] leading-[1.5] text-[#e5e7eb] [overflow-wrap:anywhere]">{failedMessage}</p>
+        <div className="file-video-error-card flex max-h-full max-w-[min(280px,100%)] flex-col items-center gap-2.5 overflow-auto rounded-[10px] border border-white/15 bg-[#181a20e0] px-4 py-3.5 text-center text-[#f3f4f6] shadow-[0_8px_24px_rgba(0,0,0,0.42)]">
+          {/* 用户要求错误图标与提示文案同行对齐，不再在顶部独占一行。 */}
+          <div className="inline-flex min-w-0 items-start justify-center gap-1.5 text-left">
+            <span aria-hidden="true" className="inline-flex h-[1.5em] shrink-0 items-center justify-center text-[#f97066]">
+              <Icon name="errorCircle" size={16} />
+            </span>
+            <p className="m-0 text-[0.75rem] leading-[1.5] text-[#e5e7eb] [overflow-wrap:anywhere]">{failedMessage}</p>
+          </div>
           <button
             type="button"
             disabled={!showError}

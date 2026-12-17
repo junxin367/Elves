@@ -55,9 +55,14 @@ export function ConversationDefaultEmptyState({
   if (historyError) {
     return (
       <StateStage data-role="ui-state-stage" className="h-full min-h-[220px] items-center">
+        {/* 用户要求错误/缺省图标不再在顶部独占一行，改为与错误文案同行对齐（图标按 1.55em 首行行高垂直居中），重试按钮居中在下方。 */}
         <div role="alert" data-role="conversation-history-error" className="mx-auto flex max-w-[440px] flex-col items-center gap-2.5 text-center">
-          <Icon name="errorCircle" size={28} className="text-danger-text" aria-hidden="true" />
-          <p className="m-0 text-[length:var(--font-size,14px)] leading-[1.6] text-fg-secondary select-text">{historyError}</p>
+          <div data-slot="history-error-head" className="inline-flex max-w-[420px] items-start justify-center gap-2 text-left">
+            <span aria-hidden="true" className="inline-flex h-[1.55em] shrink-0 items-center justify-center text-danger-text">
+              <Icon name="errorCircle" size={18} />
+            </span>
+            <p className="m-0 text-[length:var(--font-size,14px)] leading-[1.55] text-fg-secondary select-text">{historyError}</p>
+          </div>
           {onRetryHistory ? (
             <Button variant="text" size="sm" onClick={onRetryHistory}>
               重试

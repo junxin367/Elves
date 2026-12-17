@@ -667,7 +667,7 @@ export function SideCreationStatusView({ tab, onConfirmClear }: SideCreationStat
       <div role="status" className="w-full">
         <StateBlock
           kind={isUnknown ? "empty" : "loading"}
-          icon={isUnknown ? <Icon name="info" size={18} /> : <Spinner size={18} />}
+          icon={isUnknown ? <Icon name="info" size={17} /> : <Spinner size={16} />}
           title={isUnknown ? "侧边会话创建状态待核对" : "正在创建侧边会话…"}
           description={message}
           actions={
