@@ -4,6 +4,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import path from "node:path";
 import test from "node:test";
+import { loadHarnessCss } from "./harness-css-helper.mjs";
 import { REPO_ROOT, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
 const shellModel = await importWorkspaceModule("apps/elves-workspace/src/workspace/shell/shellModel.ts");
@@ -957,35 +958,82 @@ test("双视图模式（项目 ↔ 最近）、共享偏好同步与日期分组
     ],
   );
 
-  // prepareRecentSidebarView：开启 showPinned 时置顶会话不在日期分组重复，仍可进入优先事项
-  const prepared = prepareRecentSidebarView({
+  // prepareRecentSidebarView：开启 showPinned 时置顶会话不在日期分组重复、仍可进入优先事项，
+  // 且默认（manual）严格保持服务端 pinnedThreads 原序（即使 recentThreads 时间更晚也不得覆盖），pinnedSort="updated_at" 时才按时间降序
+  const pinOldManualFirst = { id: "t-pin-codex-old", title: "置顶 Codex 较早", projectId: "p1", pinned: true, recencyAt: fixedNow - 9000 };
+  const pinMidIdle = { id: "t-pin-idle", title: "置顶空闲", projectId: "p1", pinned: true, recencyAt: fixedNow - 2000 };
+  const pinNewRun = { id: "t-pin-run", title: "置顶运行中", projectId: "p1", pinned: true, running: true, recencyAt: fixedNow - 1000 };
+  const normalThread = { id: "t-normal", title: "普通会话", projectId: "p1", recencyAt: fixedNow - 3000 };
+  const serverPinnedOrder = [pinOldManualFirst, pinMidIdle, pinNewRun];
+  const recentOrder = [pinNewRun, pinMidIdle, normalThread, pinOldManualFirst];
+
+  const preparedManual = prepareRecentSidebarView({
     groups: [{ id: "p1", name: "Core", threads: [] }],
-    recentThreads: [
-      { id: "t-pin-run", title: "置顶运行中", projectId: "p1", pinned: true, running: true, recencyAt: fixedNow - 1000 },
-      { id: "t-pin-idle", title: "置顶空闲", projectId: "p1", pinned: true, recencyAt: fixedNow - 2000 },
-      { id: "t-normal", title: "普通会话", projectId: "p1", recencyAt: fixedNow - 3000 },
-    ],
-    pinnedThreads: [
-      { id: "t-pin-run", title: "置顶运行中", projectId: "p1", pinned: true, running: true, recencyAt: fixedNow - 1000 },
-      { id: "t-pin-idle", title: "置顶空闲", projectId: "p1", pinned: true, recencyAt: fixedNow - 2000 },
-    ],
+    recentThreads: recentOrder,
+    pinnedThreads: serverPinnedOrder,
     recentPriorityIds: ["t-pin-run"],
     recentPriorityClearableIds: [],
     showPinned: true,
     nowMs: fixedNow,
   });
   assert.deepEqual(
-    prepared.priorityThreads.map(t => t.id),
+    preparedManual.priorityThreads.map(t => t.id),
     ["t-pin-run"],
   );
   assert.deepEqual(
-    prepared.pinnedThreads.map(t => t.id),
-    ["t-pin-run", "t-pin-idle"],
+    preparedManual.pinnedThreads.map(t => t.id),
+    ["t-pin-codex-old", "t-pin-idle", "t-pin-run"],
+    "最近视图默认（manual）必须严格保留服务端 pinnedThreads 原序，不得被 recentThreads 时间序覆盖",
   );
   assert.deepEqual(
-    prepared.dateGroups.flatMap(g => g.items.map(t => t.id)),
+    preparedManual.dateGroups.flatMap(g => g.items.map(t => t.id)),
     ["t-normal"],
   );
+
+  const preparedUpdatedAt = prepareRecentSidebarView({
+    groups: [{ id: "p1", name: "Core", threads: [] }],
+    recentThreads: recentOrder,
+    pinnedThreads: serverPinnedOrder,
+    recentPriorityIds: ["t-pin-run"],
+    recentPriorityClearableIds: [],
+    showPinned: true,
+    pinnedSort: "updated_at",
+    nowMs: fixedNow,
+  });
+  assert.deepEqual(
+    preparedUpdatedAt.pinnedThreads.map(t => t.id),
+    ["t-pin-run", "t-pin-idle", "t-pin-codex-old"],
+    "最近视图 pinnedSort='updated_at' 时应按最近活动时间降序排列",
+  );
+
+  // 项目视图 filterAndFlattenSidebar 与最近视图共用同一置顶排序规则（默认 manual 保序，updated_at 按时间降序）
+  const treeManual = filterAndFlattenSidebar({
+    groups: [{ id: "p1", name: "Core", threads: [normalThread] }],
+    pinnedThreads: serverPinnedOrder,
+  });
+  assert.deepEqual(
+    treeManual.pinnedThreads.map(t => t.id),
+    ["t-pin-codex-old", "t-pin-idle", "t-pin-run"],
+  );
+  const treeUpdatedAt = filterAndFlattenSidebar({
+    groups: [{ id: "p1", name: "Core", threads: [normalThread] }],
+    pinnedThreads: serverPinnedOrder,
+    pinnedSort: "updated_at",
+  });
+  assert.deepEqual(
+    treeUpdatedAt.pinnedThreads.map(t => t.id),
+    ["t-pin-run", "t-pin-idle", "t-pin-codex-old"],
+  );
+
+  // sidebarStore 默认 pinnedSort 对齐后端默认 "manual"，共享设置为 null 时保持 "manual"，显式设置时同步
+  const pinnedStore = createSidebarStore();
+  assert.equal(pinnedStore.getState().pinnedSort, "manual");
+  pinnedStore.getState().syncSharedPreferences({ scope: "s1", ready: true, sidebar: { pinned: null } });
+  assert.equal(pinnedStore.getState().pinnedSort, "manual");
+  pinnedStore.getState().syncSharedPreferences({ scope: "s1", ready: true, sidebar: { pinned: "updated_at" } });
+  assert.equal(pinnedStore.getState().pinnedSort, "updated_at");
+  pinnedStore.getState().syncSharedPreferences({ scope: "s2", ready: true, sidebar: { pinned: null } });
+  assert.equal(pinnedStore.getState().pinnedSort, "manual");
 });
 
 test("优先事项并发防闪灰锁（priorityEpoch / priorityRevision）与状态优先悬停/按压延迟下沉保护", () => {
@@ -2443,19 +2491,58 @@ test("priority-sort 12 项侧栏视图回归：方案 B 菜单结构、九态分
   store.getState().dispose();
 });
 
-test("会话菜单顶部固定包含后台任务入口：无运行中任务时也允许手机端打开后台任务列表与详情", () => {
-  const headerControlsSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/WorkspaceHeaderControls.tsx"), "utf8");
+test("会话菜单对齐基线 SideSessionMenu 与侧栏实例筛选单行紧凑展示", () => {
+  const sidebarSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/WorkspaceSidebar.tsx"), "utf8");
+  const recentSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/SidebarRecentView.tsx"), "utf8");
+  const rowBadgesSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/SidebarRowBadges.tsx"), "utf8");
+  const shellIconsSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/ShellIcons.tsx"), "utf8");
+  const sideMenuSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionMenu.tsx"), "utf8");
+  const sideMenuHooksSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/sideSessionMenuHooks.ts"), "utf8");
+  const appSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceApp.tsx"), "utf8");
   const rootAppSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
 
   assert.doesNotMatch(
-    headerControlsSource,
-    /state\?\.backgroundTasks\s*&&\s*state\.backgroundTasks\.length\s*>\s*0\s*&&\s*state\.onOpenBackgroundTasks/,
-    "会话菜单的后台任务入口不得仅在存在运行中任务时显示，否则手机端无法查看已完成/失败的历史后台任务",
+    sidebarSource,
+    /description:\s*instance\.wslDistribution\s*\?\s*`WSL ·/,
+    "侧栏会话实例筛选菜单不得附加冗余第二行 WSL 副标题，避免同组拉高成双行空白",
   );
-  assert.match(headerControlsSource, /if\s*\(state\?\.onOpenBackgroundTasks\)/);
-  assert.match(headerControlsSource, /id:\s*"session-tool-bg-tasks"/);
-  assert.match(
-    rootAppSource,
-    /onOpenBackgroundTasks:\s*!creating && Boolean\(selectedThreadId\)\s*\?\s*\(\)\s*=>\s*openReaderTab\("records"\)\s*:\s*undefined/,
+  assert.match(appSource, /<SideSessionMenu\b/, "WorkspaceApp 顶栏必须接入基线级 SideSessionMenu");
+  assert.match(rootAppSource, /sideSessionMenu=\{\{/, "WorkspaceRootApp 必须向顶栏传入完整 sideSessionMenu 快照与操作回调");
+  assert.match(sideMenuSource, /id="open-session-tools"/, "SideSessionMenu 触发器必须保留 #open-session-tools");
+  assert.match(sideMenuSource, /<Icon name="tools"/, "SideSessionMenu 触发器必须使用旧基线四宫格 tools 图标");
+  assert.match(sideMenuSource, /showMobileTaskRecordsItem/, "窄屏保留后台任务入口，桌面端顶部仅展示变更与文件");
+
+  const sheet = loadHarnessCss();
+  const hasRule = (selMatcher, prop, value) =>
+    sheet.allRules.some(rule => selMatcher(rule.selectorText) && rule.declarations.some(d => d.prop === prop && d.value === value));
+  assert.equal(
+    hasRule(sel => sel.includes(".session-tools-unread-dot") && !sel.includes("has-unread-side-thread"), "display", "none"),
+    true,
+    "四宫格左下未读蓝点必须默认隐藏，防止无未读时露出多余圆圈",
   );
+  assert.equal(
+    hasRule(sel => sel.includes("has-unread-side-thread") && sel.includes(".session-tools-unread-dot"), "display", "block"),
+    true,
+    "存在未读侧边会话时四宫格左下蓝点必须显示",
+  );
+  assert.equal(
+    hasRule(sel => sel.includes(".elves-menu-popup.session-related-menu"), "background", "var(--bg)"),
+    true,
+    "常驻会话主菜单背景色必须对齐基线 var(--bg)，不能被普通浮层 --control-bg 覆盖",
+  );
+  assert.match(sideMenuSource, /eventDetails\?\.cancel\?\.\(\)/, "SideSessionMenu 必须拦截 Base UI 自动 outside-press 关闭");
+  assert.match(sideMenuSource, /useMobileSideMenuDismiss/, "SideSessionMenu 必须接入抽离后的手机外点关闭 Hook");
+  assert.match(sideMenuHooksSource, /canDismissOutside/, "手机端会话菜单必须通过主会话区外点/滑动判定关闭");
+
+  // 会话栏间距、收起/展开按钮位置图标、状态图标与更多按钮同槽位互斥对齐旧基线
+  assert.match(appSource, /const showHeaderSidebarButton = !navigation\.isSessionWindow;/, "桌面与手机/窄窗统一在主会话顶栏最左显示 #open-sidebar");
+  assert.doesNotMatch(appSource, /SidebarToggleGlyph/, "不得残留桌面悬浮分栏图标 SidebarToggleGlyph");
+  assert.match(sidebarSource, /sidebar-header flex items-center justify-between gap-2 px-2 pb-4/, "侧栏顶栏须对齐旧基线 0 8px 16px 内边距");
+  assert.match(recentSource, /min-h-\[36px\]/, "最近视图分组头须对齐旧基线 36px 高度");
+  assert.match(recentSource, /min-h-\[48px\]/, "最近视图会话行须对齐旧基线 48px 高度");
+  assert.match(recentSource, /<SidebarThreadActionSlot\b/, "最近视图会话行须复用 SidebarThreadActionSlot 实现状态图标与「…」同槽位互斥");
+  assert.match(sidebarSource, /<SidebarThreadActionSlot\b/, "项目视图会话行须复用 SidebarThreadActionSlot 实现状态图标与「…」同槽位互斥");
+  assert.match(rowBadgesSource, /data-thread-action-slot="true"/, "右侧状态与更多按钮必须共用同一 34px/42px 网格槽位");
+  assert.match(rowBadgesSource, /group-hover\/thread:opacity-0/, "PC 悬停会话行时主状态图标必须原地隐藏，避免与「…」并排挤位");
+  assert.match(shellIconsSource, /text-\[#3076df\]/, "侧栏未读状态点必须固定旧基线蓝点 #3076df");
 });

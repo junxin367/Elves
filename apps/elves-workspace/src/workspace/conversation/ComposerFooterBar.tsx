@@ -125,8 +125,9 @@ export function ContextUsageRingButton({ contextWindowInfo, tokenUsage, classNam
               setOpen(next);
             }}
             className={cn(
+              // 用户要求（2026-12-17）：编辑器中上下文进度圆圈悬停时不显示 hover 背景。
               "context-info context-usage-btn elves-focus-ring relative flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent p-0 text-muted select-none",
-              "hover:bg-hover aria-expanded:text-fg max-[760px]:h-9 max-[760px]:w-8",
+              "aria-expanded:text-fg max-[760px]:h-9 max-[760px]:w-8",
               className,
             )}
           >

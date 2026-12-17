@@ -20,7 +20,7 @@ export interface BackgroundPresetDefinition {
 
 export const BACKGROUND_PRESET_NONE = "none" as const;
 export const BACKGROUND_PRESET_CUSTOM = "custom" as const;
-// 用户特定要求（2026-12-17）：默认选中内置背景「晴雾波纹」（parity-mist），默认透明度 40%。
+// 用户特定要求（2026-12-17）：默认选中内置背景「晴雾波纹」（parity-mist），默认透明度 30%。
 export const DEFAULT_BACKGROUND_PRESET_ID: BuiltinBackgroundPresetId = "parity-mist";
 
 // 与 assets/harness/features/appearance/background-presets.js 保持同构内置背景图清单。
@@ -84,7 +84,7 @@ export const FONT_WEIGHT_CHOICES: readonly FontWeightChoice[] = Object.freeze([4
 // 用户特定要求（同步 assets/harness/features/appearance/theme.js 与产品规范）：
 // - 默认字号为界面 14px（10～32px）、代码 12px（8～32px）、文件阅读 13px（6～32px）；
 // - 对比度范围 0～100%（浅色默认 45、深色默认 60）；
-// - 背景图片默认选中内置「晴雾波纹」（parity-mist），默认透明度 40%（范围 1～100%）；
+// - 背景图片默认选中内置「晴雾波纹」（parity-mist），默认透明度 30%（范围 1～100%）；
 // - 会话正文宽度上限默认 950px（范围 320～3840px）；
 // - 实时会话缓存数默认 4 个（范围 1～20 个，仅保存于当前客户端）；
 // - Android 自动主题光照阈值默认 10 lux（范围 5～40 lux）。
@@ -93,7 +93,7 @@ export const APPEARANCE_BOUNDS = Object.freeze({
   codeFontSize: Object.freeze({ min: 8, max: 32, default: 12 }),
   fileReadingFontSize: Object.freeze({ min: 6, max: 32, default: 13 }),
   contrast: Object.freeze({ min: 0, max: 100, lightDefault: 45, darkDefault: 60 }),
-  backgroundOpacity: Object.freeze({ min: 1, max: 100, default: 40 }),
+  backgroundOpacity: Object.freeze({ min: 1, max: 100, default: 30 }),
   conversationWidth: Object.freeze({ min: 320, max: 3840, default: 950 }),
   liveThreadCacheLimit: Object.freeze({ min: 1, max: 20, default: 4 }),
   automaticThemeLightLux: Object.freeze({ min: 5, max: 40, default: 10 }),

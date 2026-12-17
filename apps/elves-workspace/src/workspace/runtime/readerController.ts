@@ -966,6 +966,55 @@ class ReaderRuntimeController {
       receiptId: opts.receiptId,
     });
 
+  createSideThread = async (
+    parentThreadId: string,
+    opts: { readonly receiptId?: string; readonly scopeKey?: string } = {},
+  ): Promise<ReaderSideSessionData | null> => {
+    const safeParent = parentThreadId.trim();
+    if (!safeParent || this.disposed) return null;
+    const raw = await this.options.transport.action<Record<string, unknown>>("createSideThread", { threadId: safeParent }, { receiptId: opts.receiptId });
+    const result = asRecord(raw?.result ?? raw);
+    const threadObj = asRecord(result.sideThread ?? result.thread ?? result);
+    const threadId = asOptionalString(threadObj.threadId) ?? asOptionalString(threadObj.id) ?? asOptionalString(result.threadId) ?? "";
+    const snapshot = await this.refreshRelatedSnapshot(safeParent, { scopeKey: opts.scopeKey, force: true, quiet: true });
+    if (threadId) {
+      const fromSnapshot = snapshot?.sideThreads.find(item => item.threadId === threadId);
+      if (fromSnapshot) return fromSnapshot;
+      return {
+        threadId,
+        parentThreadId: safeParent,
+        title: asOptionalString(threadObj.title) ?? "新建侧边会话",
+        status: asOptionalString(threadObj.status) ?? "idle",
+        ephemeral: asBoolean(threadObj.ephemeral),
+      };
+    }
+    return snapshot?.sideThreads[0] ?? null;
+  };
+
+  closeSideThread = async (
+    sideThreadId: string,
+    parentThreadId: string,
+    opts: { readonly receiptId?: string; readonly scopeKey?: string } = {},
+  ): Promise<boolean> => {
+    const safeSide = sideThreadId.trim();
+    const safeParent = parentThreadId.trim();
+    if (!safeSide || !safeParent || this.disposed) return false;
+    await this.options.transport.action<Record<string, unknown>>(
+      "closeSideThread",
+      { threadId: safeSide, parentThreadId: safeParent },
+      { receiptId: opts.receiptId },
+    );
+    const scopeKey = opts.scopeKey?.trim() || `thread:${safeParent}`;
+    const existingTab = this.store.sessions[scopeKey]?.tabs.find(
+      tab => tab.kind === "side" && (tab.threadId === safeSide || tab.sideSessionData?.threadId === safeSide),
+    );
+    if (existingTab) {
+      this.store.closeTab(existingTab.id, scopeKey);
+    }
+    await this.refreshRelatedSnapshot(safeParent, { scopeKey, force: true, quiet: true });
+    return true;
+  };
+
   startLiveRefresh = () => this.live.start();
   handleWorkspaceChanged = (watchId?: string) => this.live.notify(watchId ? { method: "workspace/changed", params: { watchId } } : { method: "remote/resync" });
   handleReaderEvent = (event: RuntimeServerEvent) => this.live.notify(event);

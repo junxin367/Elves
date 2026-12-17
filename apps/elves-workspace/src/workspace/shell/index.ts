@@ -53,6 +53,7 @@ export {
   shouldShowDesktopUpdateButton,
   shouldUseMobileBottomNav,
   sidebarRecencyTimestamp,
+  sortSidebarThreads,
   toggleInstanceFilterSelection,
   validateThreadRenameTitle,
   type BuildProjectMenuParams,
@@ -109,7 +110,12 @@ export { MainNavigation, type MainNavigationProps } from "./MainNavigation";
 export { MobileBottomNav, type MobileBottomNavProps } from "./MobileBottomNav";
 export { SidebarRecentView, type SidebarRecentViewProps } from "./SidebarRecentView";
 export { SidebarRenameDialog, type SidebarRenameDialogProps, type ThreadAutoNamingMode } from "./SidebarRenameDialog";
-export { SidebarRowBadges, type SidebarRowBadgesProps } from "./SidebarRowBadges";
+export {
+  SidebarRowBadges,
+  type SidebarRowBadgesProps,
+  SidebarThreadActionSlot,
+  type SidebarThreadActionSlotProps,
+} from "./SidebarRowBadges";
 export { WorkspaceSidebar, type WorkspaceSidebarProps } from "./WorkspaceSidebar";
 export {
   AllSessionsFilterIcon,

@@ -298,7 +298,7 @@ export async function mountSettingsIslandInBrowser(
       projectThreadLimit: 10,
       liveThreadCacheLimit: 4,
       backgroundPreset: "parity-mist",
-      backgroundOpacity: 40,
+      backgroundOpacity: 30,
       backgroundFit: "cover",
       remoteBackground: { dataUrl: "", name: "" },
     };
@@ -341,7 +341,7 @@ export async function mountSettingsIslandInBrowser(
         },
         resetAppearanceToDefaults: async () => {
           appearanceState.backgroundPreset = "parity-mist";
-          appearanceState.backgroundOpacity = 40;
+          appearanceState.backgroundOpacity = 30;
           appearanceState.remoteBackground = { dataUrl: "", name: "" };
         },
         subscribeAndroidAmbientLight: () => () => {},

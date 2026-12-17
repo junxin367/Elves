@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { loadHarnessCss } from "./harness-css-helper.mjs";
 import { REPO_ROOT, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 import { formatExactTokenCount, formatQuotaResetCompact, formatQuotaResetDetailed, formatTokenCount, maskAccountEmail } from "../assets/harness/format.js";
 
@@ -1809,4 +1810,43 @@ test("提示词优化实例过滤：Claude 账号登录方式不出现在实例�
 
   const rootAppSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
   assert.match(rootAppSource, /connectionMode:\s*i\.connectionMode/, "WorkspaceRootApp 须向编辑区透传 connectionMode");
+});
+
+test("权限菜单警示色对齐明暗主题，提示词优化与上下文圆圈悬停无 hover 背景", () => {
+  const sheet = loadHarnessCss();
+  const elevatedDecls = sheet.allRules.flatMap(rule =>
+    rule.declarations.filter(d => d.prop === "--permission-elevated-color").map(d => ({ selector: rule.selectorText, value: d.value })),
+  );
+  assert.equal(
+    elevatedDecls.some(entry => entry.value === "#9d690a"),
+    true,
+    "浅色主题必须定义 --permission-elevated-color: #9d690a",
+  );
+  assert.equal(
+    elevatedDecls.some(entry => entry.value === "#e3b35e"),
+    true,
+    "深色主题必须定义 --permission-elevated-color: #e3b35e",
+  );
+  assert.equal(
+    elevatedDecls.some(entry => entry.value.includes("lightningcss")),
+    false,
+    "禁止 light-dark() 经 LightningCSS 降级生成缺失变量的无效颜色拼接",
+  );
+
+  const toolbarMenusSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerToolbarMenus.tsx"), "utf8");
+  assert.match(
+    toolbarMenusSource,
+    /aria-\[expanded=true\]:text-\[color:var\(--permission-elevated-color\)\]/,
+    "提权权限按钮在菜单展开态必须保持警示色，不被 toolbar-ghost 刷白",
+  );
+
+  const auxBarsSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerAuxBars.tsx"), "utf8");
+  const optBtnMatch = auxBarsSource.match(/data-role="prompt-optimize-btn"[\s\S]*?<\/button>/);
+  assert.ok(optBtnMatch, "应能定位提示词优化按钮源码");
+  assert.doesNotMatch(optBtnMatch[0], /hover:enabled:bg-hover|hover:bg-hover/, "提示词优化按钮悬停不得附加 hover 背景");
+
+  const footerBarSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerFooterBar.tsx"), "utf8");
+  const contextBtnMatch = footerBarSource.match(/data-role="context-usage-ring"[\s\S]*?<\/button>/);
+  assert.ok(contextBtnMatch, "应能定位上下文进度圆圈按钮源码");
+  assert.doesNotMatch(contextBtnMatch[0], /hover:bg-hover/, "上下文进度圆圈悬停不得附加 hover 背景");
 });

@@ -3,6 +3,7 @@ import { type KeyboardEvent, type MouseEvent, type ReactNode, useCallback, useEf
 import type { DiffSelectionQuotePayload } from "../../engines/diff";
 import type { PanelPushController } from "../../engines/panel";
 import { closeActiveMediaPreviews } from "../media";
+import { RemoteBackgroundMirrorLayer } from "../shell/RemoteBackgroundMirrorLayer";
 import { HtmlPreviewView, type ReaderCodeQuotePayload } from "./ReaderContentViews";
 import { type LauncherActionId, LauncherTabView, type ReaderSessionSlotContext, SessionSlotView } from "./ReaderExtensionViews";
 import { ReaderFileContextMenu, useOpenInAppsPrefetch } from "./ReaderFileContextMenu";
@@ -126,9 +127,21 @@ function MobileReaderOverlay({
         : "";
 
   return (
-    <MobileScreen open={open} onClose={onBack} showBackButton={false} ariaLabel={headingTitle} bodyClassName="overflow-hidden">
+    <MobileScreen
+      open={open}
+      onClose={onBack}
+      showBackButton={false}
+      ariaLabel={headingTitle}
+      className="isolate overflow-hidden"
+      bodyClassName="overflow-hidden"
+    >
+      {/* 手机独立工具/阅读器全屏覆盖层保留不透明 var(--bg) 阻隔底层会话，并在隔离层叠上下文内镜像同一背景图 */}
+      <RemoteBackgroundMirrorLayer dataSlot="mobile-reader-background" />
       {/* 手机整页头栏（T-12 / D-Read ④）：高度收紧为 min-h-[48px]，左标题/路径/分支，右刷新 + “返回”文本钮，无多余 × */}
-      <header className="session-tools-heading flex min-h-[48px] shrink-0 items-center justify-between gap-2 border-b border-line bg-bg px-3 py-1.5">
+      <header
+        data-slot="mobile-reader-header"
+        className="session-tools-heading flex min-h-[48px] shrink-0 items-center justify-between gap-2 border-b border-line bg-bg px-3 py-1.5"
+      >
         <div className="flex min-w-0 flex-1 flex-col">
           <div className="flex min-w-0 items-center gap-1.5">
             <strong className="truncate text-[1rem] max-[760px]:text-[0.85714rem] font-semibold leading-[1.3] text-fg">{headingTitle}</strong>

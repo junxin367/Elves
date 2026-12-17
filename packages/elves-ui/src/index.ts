@@ -19,10 +19,21 @@ export {
   type WaitForMotionEndOptions,
 } from "./lib/motion";
 export {
+  MENU_HORIZONTAL_BOUNDARY_RATIO,
+  MENU_VIEWPORT_PADDING_PX,
+  getVisualViewportHorizontalRect,
+  menuHorizontalAlign,
   menuHorizontalLeft,
   type HorizontalAnchorRect,
   type HorizontalViewportRect,
+  type MenuHorizontalAlign,
 } from "./lib/position";
+export {
+  useAutoMenuHorizontalAlign,
+  type PositionerAlign,
+  type PositionerSide,
+  type UseAutoMenuHorizontalAlignOptions,
+} from "./lib/useAutoMenuAlign";
 export {
   copyImage,
   copyRichContent,

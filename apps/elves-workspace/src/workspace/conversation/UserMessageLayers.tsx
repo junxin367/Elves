@@ -462,7 +462,6 @@ export function MessageActionBar({
             open={menuOpen}
             onOpenChange={setMenuOpen}
             side="bottom"
-            align="start"
             menuLabel="回复更多操作"
             trigger={
               <button

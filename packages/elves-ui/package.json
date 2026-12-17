@@ -6,6 +6,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./lib/motion": "./src/lib/motion.ts",
+    "./lib/position": "./src/lib/position.ts",
     "./styles/workspace.css": "./src/styles/workspace.css",
     "./styles/theme.css": "./src/styles/theme.css"
   },

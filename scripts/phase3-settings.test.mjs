@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import { maskAccountEmail } from "../assets/harness/format.js";
 import * as harnessBgPresets from "../assets/harness/features/appearance/background-presets.js";
 import { loadHarnessCss } from "./harness-css-helper.mjs";
@@ -69,7 +70,7 @@ test("clampAppearanceSettings：默认字号与外观边界严格对齐产品规
   assert.equal(defaults.fileReadingFontSize, 13);
   assert.equal(defaults.contrast, 45);
   assert.equal(defaults.backgroundPreset, "parity-mist");
-  assert.equal(defaults.backgroundOpacity, 40);
+  assert.equal(defaults.backgroundOpacity, 30);
   assert.equal(defaults.backgroundFit, "cover");
   assert.equal(defaults.conversationWidth, 950);
   assert.equal(defaults.liveThreadCacheLimit, 4);
@@ -158,7 +159,7 @@ test("clampAppearanceSettings：上下越界、小数、字符串与非法输入
   assert.equal(patched.fileReadingFontSize, 13);
   assert.equal(patched.contrast, 62);
   assert.equal(patched.backgroundPreset, "parity-mist");
-  assert.equal(patched.backgroundOpacity, 40);
+  assert.equal(patched.backgroundOpacity, 30);
   assert.equal(patched.backgroundFit, "contain");
   assert.equal(patched.conversationWidth, 1100);
   assert.equal(patched.liveThreadCacheLimit, 9);
@@ -1575,11 +1576,13 @@ test("会话命名实例过滤：Claude 账号登录方式禁用且不出现在�
   assert.match(namingSource, /Claude 账号登录实例暂不支持用于会话命名/);
 });
 
-test("内置背景图片预设与方案 A 融合卡片：默认晴雾波纹 + 40% 透明度、资源同步与自定义上传删除链路", async () => {
+test("内置背景图片预设与方案 A 融合卡片：默认晴雾波纹 + 30% 透明度、资源同步与自定义上传删除链路", async () => {
   const { BUILTIN_BACKGROUND_PRESETS, DEFAULT_BACKGROUND_PRESET_ID, normalizeBackgroundPreset, resolveActiveBackground } = appearanceModelMod;
   const runtimeBridgeMod = await importWorkspaceModule("apps/elves-workspace/src/pages/settings/runtimeBridge.ts");
 
-  // 1. 前后端内置背景预设清单严格同构，默认选中「晴雾波纹」，且所有静态资源文件真实存在于 assets/harness/backgrounds/
+  // 1. 前后端内置背景预设清单严格同构，默认选中「晴雾波纹」与 30% 默认透明度，且所有静态资源文件真实存在于 assets/harness/backgrounds/
+  const harnessThemeSource = readFileSync(path.join(REPO_ROOT, "assets/harness/features/appearance/theme.js"), "utf8");
+  assert.match(harnessThemeSource, /export const backgroundOpacityDefault = 30;/);
   assert.equal(DEFAULT_BACKGROUND_PRESET_ID, "parity-mist");
   assert.equal(harnessBgPresets.DEFAULT_BACKGROUND_PRESET_ID, "parity-mist");
   assert.deepEqual(
@@ -1613,10 +1616,10 @@ test("内置背景图片预设与方案 A 融合卡片：默认晴雾波纹 + 40
     name: "my.png",
   });
 
-  // 3. 运行时桥接状态联动：默认晴雾波纹 + 40%、上传自动切 custom、删除在 custom 态切 none / 在自带态保留原预设、恢复默认回晴雾波纹
+  // 3. 运行时桥接状态联动：默认晴雾波纹 + 30%、上传自动切 custom、删除在 custom 态切 none / 在自带态保留原预设、恢复默认回晴雾波纹
   const bridge = runtimeBridgeMod.createNoopSettingsRuntimeBridge();
   assert.equal(bridge.appearance.getState().backgroundPreset, "parity-mist");
-  assert.equal(bridge.appearance.getState().backgroundOpacity, 40);
+  assert.equal(bridge.appearance.getState().backgroundOpacity, 30);
   await bridge.appearance.saveRemoteBackground({ dataUrl: "data:image/png;base64,AA==", name: "custom.png" });
   assert.equal(bridge.appearance.getState().backgroundPreset, "custom");
   assert.equal(bridge.appearance.getState().remoteBackground.name, "custom.png");
@@ -1633,11 +1636,11 @@ test("内置背景图片预设与方案 A 融合卡片：默认晴雾波纹 + 40
   await bridge.appearance.clearRemoteBackground();
   assert.equal(bridge.appearance.getState().backgroundPreset, "none");
 
-  // 恢复默认外观回到「晴雾波纹」与 40% 透明度
+  // 恢复默认外观回到「晴雾波纹」与 30% 透明度
   bridge.appearance.updateState({ backgroundOpacity: 18 });
   await bridge.appearance.resetAppearanceToDefaults();
   assert.equal(bridge.appearance.getState().backgroundPreset, "parity-mist");
-  assert.equal(bridge.appearance.getState().backgroundOpacity, 40);
+  assert.equal(bridge.appearance.getState().backgroundOpacity, 30);
 
   // 4. BackgroundImageCard 方案 A 融合结构核对（无重复独立移除按钮行、包含画廊网格与独立兄弟删除按钮）
   const bgCardSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/appearance/BackgroundImageCard.tsx"), "utf8");
@@ -1716,4 +1719,130 @@ test("内置背景图片预设与方案 A 融合卡片：默认晴雾波纹 + 40
     true,
     "开启背景图时，后台任务卡片悬停应保留基于半透明卡片层的抬升反馈",
   );
+  assert.equal(
+    hasRule(sel => sel.includes("data-has-background") && sel.includes("mobile-sidebar-drawer"), "background", "var(--bg)"),
+    true,
+    "开启背景图时，移动端侧栏抽屉外层须保留不透明 var(--bg) 阻隔底层聊天正文",
+  );
+  assert.equal(
+    hasRule(sel => sel.includes("data-has-background") && sel.includes("mobile-reader-header"), "background", "var(--side-tint)"),
+    true,
+    "开启背景图时，移动端全屏阅读器顶栏应采用 --side-tint 保持底图连续性",
+  );
+});
+
+test("Phase 3 外观背景同步：syncRemoteBackground 仅维护 #remote-background，严禁向 React 容器注入 .remote-background-layer", async () => {
+  const prevDocument = globalThis.document;
+  const prevWindow = globalThis.window;
+  const prevLocalStorage = globalThis.localStorage;
+  const prevMutationObserver = globalThis.MutationObserver;
+
+  const createStubNode = (tagName, id = "", className = "") => {
+    const attrs = new Map();
+    const children = [];
+    const node = {
+      tagName: tagName.toUpperCase(),
+      nodeType: 1,
+      id,
+      className,
+      hidden: true,
+      style: {},
+      dataset: {},
+      children,
+      firstChild: null,
+      getAttribute(name) {
+        return attrs.has(name) ? attrs.get(name) : null;
+      },
+      setAttribute(name, value) {
+        attrs.set(name, String(value));
+      },
+      removeAttribute(name) {
+        attrs.delete(name);
+      },
+      set src(value) {
+        attrs.set("src", String(value));
+      },
+      get src() {
+        return attrs.get("src") || "";
+      },
+      prepend(child) {
+        children.unshift(child);
+        node.firstChild = children[0] || null;
+      },
+      insertBefore(child) {
+        children.unshift(child);
+        node.firstChild = children[0] || null;
+      },
+      append(child) {
+        children.push(child);
+        node.firstChild = children[0] || null;
+      },
+      addEventListener() {},
+    };
+    return node;
+  };
+
+  const remoteBg = createStubNode("img", "remote-background");
+  const sidebar = createStubNode("aside", "session-sidebar", "sidebar");
+  const conversation = createStubNode("div", "", "conversation");
+  const docEl = createStubNode("html");
+  let createdOverlayImgs = 0;
+
+  globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+  globalThis.window = { matchMedia: () => ({ matches: false, addEventListener() {} }), localStorage: globalThis.localStorage };
+  globalThis.MutationObserver = class {
+    observe() {}
+    disconnect() {}
+  };
+  globalThis.document = {
+    documentElement: docEl,
+    querySelector(sel) {
+      if (sel === "#remote-background") return remoteBg;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel.includes("#session-sidebar")) return [sidebar, conversation];
+      return [];
+    },
+    getElementById(id) {
+      if (id === "remote-background") return remoteBg;
+      return null;
+    },
+    createElement(tag) {
+      createdOverlayImgs += 1;
+      return createStubNode(tag);
+    },
+  };
+
+  try {
+    const themeMod = await import(pathToFileURL(path.join(REPO_ROOT, "assets/harness/features/appearance/theme.js")).href);
+    const applyMod = await import(pathToFileURL(path.join(REPO_ROOT, "assets/harness/features/appearance/apply.js")).href);
+    const prevPreset = themeMod.appearance.backgroundPreset;
+    const prevOpacity = themeMod.appearance.backgroundOpacity;
+    try {
+      themeMod.appearance.backgroundPreset = "misty-peaks";
+      themeMod.appearance.backgroundOpacity = 30;
+      applyMod.syncRemoteBackground();
+      assert.equal(docEl.dataset.hasBackground, "true");
+      assert.equal(remoteBg.hidden, false);
+      assert.equal(remoteBg.getAttribute("src"), "/backgrounds/misty-peaks.svg");
+      assert.equal(sidebar.children.length, 0, "桌面/侧栏容器不得被命令式插入 .remote-background-layer");
+      assert.equal(conversation.children.length, 0, "主会话容器不得被命令式插入 .remote-background-layer");
+      assert.equal(createdOverlayImgs, 0, "syncRemoteBackground 不应创建任何遗留镜像 <img>");
+
+      themeMod.appearance.backgroundPreset = "none";
+      applyMod.syncRemoteBackground();
+      assert.equal(docEl.dataset.hasBackground, "false");
+      assert.equal(remoteBg.hidden, true);
+      assert.equal(remoteBg.getAttribute("src"), null);
+    } finally {
+      themeMod.appearance.backgroundPreset = prevPreset;
+      themeMod.appearance.backgroundOpacity = prevOpacity;
+    }
+  } finally {
+    globalThis.document = prevDocument;
+    globalThis.window = prevWindow;
+    globalThis.localStorage = prevLocalStorage;
+    globalThis.MutationObserver = prevMutationObserver;
+  }
 });

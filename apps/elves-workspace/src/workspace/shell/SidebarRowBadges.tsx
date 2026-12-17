@@ -1,4 +1,4 @@
-import { Badge, Icon, Tooltip, cn } from "@elves/ui";
+import { Badge, type ContextMenuPoint, Icon, Tooltip, cn } from "@elves/ui";
 import { SessionStatusIndicator } from "./ShellIcons";
 import type { ResolvedSessionStatus, ThreadSecondaryBadges } from "./shellModel";
 
@@ -7,6 +7,8 @@ export interface SidebarRowBadgesProps {
   readonly status: ResolvedSessionStatus;
   /** 会话副态聚合信息（后台任务数、定时发送数、等待类型、外部占用、删除事务态） */
   readonly badges: ThreadSecondaryBadges;
+  /** 是否渲染主状态图标（与 SidebarThreadActionSlot 配合时可仅渲染副态徽章，由右侧固定 34px 槽位单独承接主状态与「…」互斥） */
+  readonly includePrimaryStatus?: boolean;
   readonly className?: string;
 }
 
@@ -14,15 +16,14 @@ export interface SidebarRowBadgesProps {
  * 侧栏会话行主状态与完整副态指示簇：
  * - 用户要求（UI-001）：去除会话标题区与子智能体元信息条的状态图标（原 .thread-state-header 圆圈感叹号），仅保留列表与侧边标签状态图标。
  * - 用户要求异常会话图标使用危险语义红色；错误图标同时属于通用 ui-icon 时，不能被侧栏 muted 规则覆盖。
- * - 非空闲主状态图标（9 态，含外部占用闭锁、等待审批/回复、星轨彗星运行中、异常、未读蓝点等）在 hover 时保持可见不隐藏；
  * - 后台任务计数徽章（backgroundTaskCount）、待定时发送标签（scheduledMessageCount）在并存或计数 > 0 时紧凑展示；
  * - 删除中（submitting / pending）与结果待核对（unknown）通过语义徽章明确反馈并配合行级灰显锁定写操作。
  */
-export function SidebarRowBadges({ status, badges, className }: SidebarRowBadgesProps) {
+export function SidebarRowBadges({ status, badges, includePrimaryStatus = true, className }: SidebarRowBadgesProps) {
   const showBgBadge = badges.backgroundTaskCount > 0;
   const showScheduledBadge = badges.scheduledMessageCount > 0;
   const showDeletionBadge = badges.deletionState !== null && badges.deletionLabel.length > 0;
-  const showPrimaryStatus = status.state !== "idle";
+  const showPrimaryStatus = includePrimaryStatus && status.state !== "idle";
 
   if (!showPrimaryStatus && !showBgBadge && !showScheduledBadge && !showDeletionBadge) {
     return null;
@@ -99,8 +100,93 @@ export function SidebarRowBadges({ status, badges, className }: SidebarRowBadges
         </Tooltip>
       ) : null}
 
-      {/* 主 9 态状态图标：hover 时始终保持可见不隐藏 */}
       {showPrimaryStatus ? <SessionStatusIndicator status={status} /> : null}
     </span>
+  );
+}
+
+export interface SidebarThreadActionSlotProps {
+  readonly titleText: string;
+  readonly status: ResolvedSessionStatus;
+  readonly badges: ThreadSecondaryBadges;
+  readonly disabled?: boolean;
+  /** 手机/触屏抽屉态下隐藏「…」按钮（保留 42px 布局占位与长按菜单），对齐 6072e9be6 layout.css:321-325 */
+  readonly hideMenuOnTouch?: boolean;
+  /** 当前会话行的上下文菜单是否处于展开态 */
+  readonly menuOpen?: boolean;
+  readonly onOpenMenu: (point: ContextMenuPoint) => void;
+}
+
+/**
+ * 用户要求（2026-12-17）对齐旧基线 layout.css:220-224,286-325：
+ * - 最近视图与项目视图共用同一右侧操作槽：主状态图标与「…」更多按钮叠放于行尾固定 34px（手机/触屏 42px）同格中轴，
+ *   垂直与下方行状态图标严格同列对齐；
+ * - PC 悬停该行、当前行菜单展开或键盘聚焦「…」按钮时，状态图标原地隐藏（opacity-0），「…」以透明底原地显现，
+ *   仅指针直接移到「…」按钮上才显示 hover 背景；
+ * - 手机/触屏隐藏「…」按钮（visibility: hidden + pointer-events: none），保留占位和长按菜单，状态图标保持可见。
+ */
+export function SidebarThreadActionSlot({
+  titleText,
+  status,
+  badges,
+  disabled = false,
+  hideMenuOnTouch = false,
+  menuOpen = false,
+  onOpenMenu,
+}: SidebarThreadActionSlotProps) {
+  const canSwapWithMenu = !disabled && !hideMenuOnTouch;
+  const hasSecondaryBadges =
+    badges.backgroundTaskCount > 0 ||
+    badges.scheduledMessageCount > 0 ||
+    (badges.deletionState !== null && badges.deletionLabel.length > 0) ||
+    (status.state === "occupied" && Boolean(badges.waitingKind));
+
+  return (
+    <div className="flex shrink-0 items-center">
+      {hasSecondaryBadges ? <SidebarRowBadges status={status} badges={badges} includePrimaryStatus={false} className="mr-1" /> : null}
+      <div
+        data-thread-action-slot="true"
+        className="grid h-8 w-[34px] shrink-0 place-items-center max-[760px]:w-[42px] [@media(hover:none)]:w-[42px] [@media(pointer:coarse)]:w-[42px] [&>*]:col-start-1 [&>*]:row-start-1"
+      >
+        <span
+          data-thread-state-slot="true"
+          className={cn(
+            "pointer-events-none z-[1] inline-flex items-center justify-center transition-opacity duration-150",
+            canSwapWithMenu &&
+              (menuOpen
+                ? "opacity-0"
+                : "[@media(hover:hover)_and_(pointer:fine)]:group-hover/thread:opacity-0 group-has-[button[data-row-menu-button]:focus-visible]/thread:opacity-0"),
+          )}
+        >
+          {status.state !== "idle" ? <SessionStatusIndicator status={status} /> : null}
+        </span>
+        <button
+          type="button"
+          data-row-menu-button="true"
+          disabled={disabled}
+          aria-expanded={menuOpen}
+          aria-label={`会话「${titleText}」更多操作`}
+          onClick={event => {
+            event.preventDefault();
+            event.stopPropagation();
+            if (disabled) return;
+            const rect = event.currentTarget.getBoundingClientRect();
+            onOpenMenu({ x: Math.round(rect.right), y: Math.round(rect.bottom) });
+          }}
+          className={cn(
+            "elves-focus-ring z-[2] inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-[var(--radius-control,8px)] border-0 bg-transparent p-0 text-muted transition-opacity duration-150 hover:bg-hover hover:text-fg focus-visible:opacity-100 disabled:cursor-not-allowed disabled:opacity-0",
+            hideMenuOnTouch
+              ? "invisible pointer-events-none"
+              : cn(
+                  menuOpen ? "opacity-100" : "opacity-0 [@media(hover:hover)_and_(pointer:fine)]:group-hover/thread:opacity-100",
+                  "max-[760px]:invisible max-[760px]:pointer-events-none [@media(hover:none)]:invisible [@media(hover:none)]:pointer-events-none [@media(pointer:coarse)]:invisible [@media(pointer:coarse)]:pointer-events-none",
+                ),
+          )}
+        >
+          {/* 对齐 6072e9be6 shared-ui.css:352：侧栏会话行「…」操作按钮图标保持 16px。 */}
+          <Icon name="moreHorizontal" size={16} />
+        </button>
+      </div>
+    </div>
   );
 }

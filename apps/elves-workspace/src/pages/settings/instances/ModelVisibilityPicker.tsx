@@ -359,7 +359,8 @@ export function ModelVisibilityPicker({
 
               <PopoverContent
                 ref={popupRef}
-                align="end"
+                open={open}
+                anchorRef={triggerRef}
                 initialFocus={searchVisible ? searchInputRef : true}
                 style={{ minWidth: `${MODEL_MENU_MIN_WIDTH}px`, maxWidth: `min(${MODEL_MENU_MAX_WIDTH}px, calc(100vw - 16px))` }}
                 className="w-[min(320px,calc(100vw-16px))]"

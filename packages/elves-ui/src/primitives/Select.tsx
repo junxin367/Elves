@@ -12,6 +12,7 @@ import {
   useState,
 } from "react";
 import { cn } from "../lib/cn";
+import { useAutoMenuHorizontalAlign } from "../lib/useAutoMenuAlign";
 import { Icon } from "./Icon";
 import { SearchInput } from "./Input";
 import { useOverlayRegistration, useOverlayZIndex } from "./OverlayLayerContext";
@@ -237,8 +238,6 @@ export function Select<T extends string = string>({
   // 对齐 6072e9be6 ui/popup.js：鼠标指针点击初开时不给已选项刷灰底 hover 背景（仅显示 ✓），
   // 仅当键盘展开、键盘导航或鼠标真正滑入选项时才激活高亮底色。
   const [highlightVisualActive, setHighlightVisualActive] = useState(false);
-  // 对齐 6072e9be6 ui/position.js 65%/35% 分界规则：触发器中心 >= 视口宽 65% 时右对齐向左展开，否则左对齐向右展开。
-  const [autoAlign, setAutoAlign] = useState<"start" | "end">("start");
   const [openedByKeyboard, setOpenedByKeyboard] = useState(false);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -252,6 +251,14 @@ export function Select<T extends string = string>({
   const highlightedValueRef = useRef<string | null>(null);
   const savedScrollTopRef = useRef(0);
   const prevOpenRef = useRef(currentOpen);
+
+  // 对齐 6072e9be6 ui/position.js 与产品规范 65%/35% 分界规则（含 visualViewport 偏移与缩放/分栏动态重算）。
+  const { align: resolvedAlign, syncNow: syncAutoAlign } = useAutoMenuHorizontalAlign({
+    open: currentOpen,
+    explicitAlign: align,
+    triggerRef: triggerElRef,
+    side,
+  });
 
   const setCombinedTriggerRef = (node: HTMLButtonElement | null) => {
     triggerElRef.current = node;
@@ -365,12 +372,7 @@ export function Select<T extends string = string>({
       const fromKb = Boolean(openOptions?.fromKeyboard);
       setOpenedByKeyboard(fromKb);
       setHighlightVisualActive(fromKb);
-      if (!align && triggerElRef.current && typeof window !== "undefined") {
-        const rect = triggerElRef.current.getBoundingClientRect();
-        const centerX = rect.left + rect.width / 2;
-        const viewportW = window.innerWidth || 1366;
-        setAutoAlign(centerX >= viewportW * 0.65 ? "end" : "start");
-      }
+      syncAutoAlign();
       savedScrollTopRef.current = 0;
       const initialIdx = computeInitialHighlight(openOptions?.initialEdge ?? "selected");
       const baseList = [...pinnedHeaderOptions, ...regularOptions, ...pinnedFooterOptions];
@@ -832,7 +834,7 @@ export function Select<T extends string = string>({
       </BasePopover.Trigger>
 
       <BasePopover.Portal>
-        <BasePopover.Positioner side={side} align={align ?? autoAlign} sideOffset={sideOffset} collisionPadding={8} className={overlayZ.menu}>
+        <BasePopover.Positioner side={side} align={resolvedAlign} sideOffset={sideOffset} collisionPadding={8} className={overlayZ.menu}>
           <BasePopover.Popup
             ref={popupRef}
             initialFocus={shouldAutoFocusSearch ? searchInputRef : true}

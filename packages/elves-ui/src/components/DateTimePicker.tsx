@@ -2,6 +2,7 @@ import { Popover as BasePopover } from "@base-ui/react/popover";
 import { Select as BaseSelect } from "@base-ui/react/select";
 import { type ChangeEvent, type FocusEvent, type KeyboardEvent, type Ref, type RefObject, useEffect, useId, useMemo, useRef, useState } from "react";
 import { cn } from "../lib/cn";
+import { useAutoMenuHorizontalAlign } from "../lib/useAutoMenuAlign";
 import { Button } from "../primitives/Button";
 import { useOverlayRegistration, useOverlayZIndex } from "../primitives/OverlayLayerContext";
 import {
@@ -819,7 +820,7 @@ export function DateTimePicker({
   defaultOpen = false,
   onOpenChange,
   side = "bottom",
-  align = "start",
+  align,
   weekStartsOn = 1,
   className,
   popoverClassName,
@@ -879,6 +880,14 @@ export function DateTimePicker({
   const dayButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const snapshotRef = useRef<SnapshotState>({ valueMs: currentValueMs, startMs: currentStartMs, endMs: currentEndMs, inputText });
   const prevOpenRef = useRef(currentOpen);
+
+  // 通用日期时间浮层未显式指定 align 时遵循可视区域 65%/35% 水平展开方向（管理器等显式传 align 的例外保持不变）。
+  const { align: resolvedAlign, syncNow: syncAutoAlign } = useAutoMenuHorizontalAlign({
+    open: currentOpen,
+    explicitAlign: align,
+    triggerRef: triggerContainerRef,
+    side,
+  });
 
   useEffect(() => {
     if (!inputFocused) {
@@ -970,6 +979,7 @@ export function DateTimePicker({
   const handleOpenChange = (nextOpen: boolean, eventDetails?: BasePopover.Root.ChangeEventDetails) => {
     if (disabled && nextOpen) return;
     if (nextOpen) {
+      syncAutoAlign();
       snapshotRef.current = { valueMs: currentValueMs, startMs: currentStartMs, endMs: currentEndMs, inputText };
       const targetMs =
         (isRange ? (currentEndMs ?? currentStartMs) : currentValueMs) ?? clampToBounds(Date.now(), minMs, maxMs, effectiveGranularity) ?? Date.now();
@@ -1142,7 +1152,7 @@ export function DateTimePicker({
       />
 
       <BasePopover.Portal>
-        <BasePopover.Positioner anchor={triggerContainerRef} side={side} align={align} sideOffset={4} collisionPadding={8} className={overlayZ.menu}>
+        <BasePopover.Positioner anchor={triggerContainerRef} side={side} align={resolvedAlign} sideOffset={4} collisionPadding={8} className={overlayZ.menu}>
           {/*
            * 用户要求（OPT-002 & DESIGN.md 99.5）：日期时间浮层属于高频效率菜单，复用 .elves-menu-popup 实现
            * 打开 0ms 即时显示，与菜单组件统一使用 120ms 关闭淡出（Ease-In 微缩放 + 透明度）；

@@ -689,6 +689,7 @@ export function WorkspaceOpenInControl({ state, className }: { state: WorkspaceO
  */
 export function WorkspaceSessionToolsTrigger({
   state,
+  sessionMenuNode,
   onOpenReaderFiles,
   onOpenReaderChanges,
   readerOpen,
@@ -697,6 +698,8 @@ export function WorkspaceSessionToolsTrigger({
   onToggleReader,
 }: {
   state?: WorkspaceSessionToolsState;
+  /** 对齐基线 session-menu.js：接入完整 SideSessionMenu 时直接替代兜底 PopoverMenu */
+  sessionMenuNode?: ReactNode;
   onOpenReaderFiles?: () => void;
   onOpenReaderChanges?: () => void;
   readerOpen?: boolean;
@@ -811,7 +814,11 @@ export function WorkspaceSessionToolsTrigger({
 
   return (
     <div className="flex shrink-0 items-center gap-3 max-[760px]:gap-2" data-slot="workspace-header-tools">
-      {hasToolsTrigger ? (
+      {sessionMenuNode ? (
+        !state?.hidden ? (
+          sessionMenuNode
+        ) : null
+      ) : hasToolsTrigger ? (
         <PopoverMenu
           open={open}
           onOpenChange={next => {

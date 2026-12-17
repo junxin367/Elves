@@ -14,7 +14,15 @@ import type { ScrollAnchorController } from "../engines/virtual/index";
 import type { RemoteAccessPageProps } from "../pages/remote-access/index";
 import type { SettingsPageProps } from "../pages/settings/index";
 import { ConversationPane, type ConversationPaneProps } from "./conversation/index";
-import { READER_DEFAULT_WIDTH, WorkspaceReader, type WorkspaceReaderProps, resolveEffectiveReaderWidth, useReaderStore } from "./reader/index";
+import {
+  READER_DEFAULT_WIDTH,
+  SideSessionMenu,
+  type SideSessionMenuProps,
+  WorkspaceReader,
+  type WorkspaceReaderProps,
+  resolveEffectiveReaderWidth,
+  useReaderStore,
+} from "./reader/index";
 import {
   ConnectionStateButton,
   InstanceBackendIcon,
@@ -36,6 +44,7 @@ import {
   type WorkspaceSessionToolsState,
   type WorkspaceSidebarProps,
 } from "./shell/index";
+import { RemoteBackgroundMirrorLayer } from "./shell/RemoteBackgroundMirrorLayer";
 import { SettingsStage, useSettingsStageTransition } from "./shell/SettingsStage";
 
 const LazyRemoteAccessPage = lazy(() => import("../pages/remote-access/index").then(mod => ({ default: mod.RemoteAccessPage })));
@@ -104,6 +113,8 @@ export interface WorkspaceAppProps {
   readonly openIn?: WorkspaceOpenInState;
   /** 顶栏会话菜单状态（#open-session-tools） */
   readonly sessionTools?: WorkspaceSessionToolsState;
+  /** 顶栏完整会话主菜单（SideSessionMenu，对齐 6072e9be6 session-menu.js） */
+  readonly sideSessionMenu?: SideSessionMenuProps;
   /** 关联会话整页顶栏附加项（思考深度 UI-004 / 只读子智能体徽章 / 返回） */
   readonly relatedHeader?: RelatedSessionHeaderState | null;
   /** 全局键盘/返回键仲裁扩展钩子（G-1～G-6 / computer-use / 引用浮层 / UI-008 popstate / 前台聚焦） */
@@ -165,29 +176,6 @@ function useWorkspaceResponsiveModes(navigation: WorkspaceAppProps["navigation"]
     useMobileBottomNav: plan.useMobileBottomNav,
     useSidebarDrawer: plan.useSidebarDrawer,
   };
-}
-
-/**
- * OPT-025：侧栏面板开关图标（带平滑淡入/淡出的 .sidebar-toggle-pane 侧栏填充面，对齐已确认原型与 DESIGN.md）。
- */
-function SidebarToggleGlyph() {
-  return (
-    <svg
-      viewBox="0 0 18 18"
-      width={18}
-      height={18}
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.5}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <rect className="sidebar-toggle-pane" x="2.25" y="3" width="4.5" height="12" rx="1.2" stroke="none" />
-      <rect x="2.25" y="3" width="13.5" height="12" rx="2.2" />
-      <line x1="6.75" y1="3" x2="6.75" y2="15" />
-    </svg>
-  );
 }
 
 /** 实测容器实时宽度，供桌面三列 Grid 按 `Math.max(320, Math.floor(available - 360))` 约束右侧阅读器最大宽度（T-07）。 */
@@ -364,6 +352,7 @@ export function WorkspaceApp({
   connectionIndicator,
   openIn,
   sessionTools,
+  sideSessionMenu,
   relatedHeader,
   globalInputHooks,
   className,
@@ -648,10 +637,10 @@ export function WorkspaceApp({
   const showConversationHeader = Boolean(
     reader || conversationTitle || connectionIndicator || openIn || sessionTools || relatedHeader || !navigation.isSessionWindow,
   );
-  // OPT-025：桌面三列 Grid 模式下侧栏开关收敛为工作区层全局唯一悬浮按钮 sidebar-toggle-floater（在侧栏顶栏最右与主会话顶栏最左间双向滑行）；
-  // 手机与窄窗抽屉模式仍保留主会话顶栏左侧的 #open-sidebar 汉堡按钮；独立会话窗口隐藏全部侧栏入口。
-  const showDesktopSidebarFloater = isDesktopGrid && !navigation.isSessionWindow;
-  const showHeaderSidebarButton = useSidebarDrawer && !navigation.isSessionWindow;
+  // 用户要求（2026-12-17）对齐 6072e9be6 shell.js:161,167 与 layout.css:334-336：
+  // 桌面端与手机/窄窗统一在主会话顶栏最左侧渲染 #open-sidebar 汉堡图标（18px menu）控制会话栏收起/展开，
+  // 侧栏顶栏右侧仅保留实例筛选、视图切换与搜索 3 枚图标；独立会话窗口隐藏侧栏开关入口。
+  const showHeaderSidebarButton = !navigation.isSessionWindow;
 
   const leftPushSnap = pushState.left;
   const rightPushSnap = pushState.right;
@@ -792,15 +781,22 @@ export function WorkspaceApp({
             data-open={useSidebarDrawer && mobileDrawerOpen ? "true" : "false"}
             className={cn(
               // 用户要求 <= 760px 全平台（含窄窗桌面端）切入抽屉模式，宽 w-[min(80vw,320px)] 并接入 motion-shell.css 220ms/165ms 非对称动效；
+              // 抽屉覆盖聊天正文与遮罩，开启背景图时由 isolate + var(--bg) 阻隔底层文字并在内部镜像整窗底图；
               // 桌面宽屏使用三列 Grid 第 1 列（--sidebar-layout-width）真实列宽过渡，全程留在文档流内。
               useSidebarDrawer
                 ? cn(
-                    "mobile-sidebar-drawer fixed inset-y-0 z-[20] flex w-[min(80vw,320px)] shadow-xl",
+                    "mobile-sidebar-drawer fixed inset-y-0 z-[20] isolate flex w-[min(80vw,320px)] overflow-hidden shadow-xl",
                     useMobileBottomNav ? "left-0" : "left-[52px] max-w-[calc(100vw-52px)]",
                   )
                 : "flex h-full min-h-0 min-w-0 overflow-hidden",
             )}
           >
+            {useSidebarDrawer ? (
+              <RemoteBackgroundMirrorLayer
+                dataSlot="mobile-sidebar-background"
+                className={useMobileBottomNav ? "inset-y-0 left-0 right-auto w-[100vw] max-w-none" : "inset-y-0 left-[-52px] right-auto w-[100vw] max-w-none"}
+              />
+            ) : null}
             <WorkspaceSidebar
               {...wrappedSidebarProps}
               activeRoute={safeRoute}
@@ -816,8 +812,7 @@ export function WorkspaceApp({
             <header
               data-slot="workspace-conversation-header"
               className={cn(
-                // 对齐旧基线 layout.css:90,161,334-336,480-489：桌面 52px 最小高度、左右留白与 12px 间距；
-                // OPT-025 桌面三列 Grid 模式下左内边距由 workspace-app.css 随侧栏开合在 20px ↔ 52px 间平滑过渡，配合唯一共享按钮避让标题。
+                // 对齐旧基线 layout.css:90,161,334-336,480-489：桌面 52px 最小高度、左 8px（无侧栏按钮的独立窗口 24px）右 24px 留白与 12px 间距。
                 "conversation-header flex min-h-[calc(52px+var(--safe-area-top,0px))] shrink-0 items-center justify-between gap-3 border-b border-line bg-bg/90 pt-[calc(6px+var(--safe-area-top,0px))] pr-[calc(24px+var(--safe-area-right,0px))] pb-[6px]",
                 showHeaderSidebarButton ? "pl-[calc(8px+var(--safe-area-left,0px))]" : "pl-[calc(24px+var(--safe-area-left,0px))]",
                 "max-[760px]:min-h-[calc(48px+var(--safe-area-top,0px))] max-[760px]:gap-2 max-[760px]:pt-[calc(3px+var(--safe-area-top,0px))] max-[760px]:pr-[calc(12px+var(--safe-area-right,0px))] max-[760px]:pb-[3px] max-[760px]:pl-[calc(4px+var(--safe-area-left,0px))]",
@@ -839,7 +834,7 @@ export function WorkspaceApp({
                       onClick={handleToggleSidebar}
                       className="size-8 min-h-8 min-w-8 shrink-0 border-0 text-muted hover:bg-hover hover:text-fg max-[760px]:size-9 max-[760px]:min-h-9 max-[760px]:min-w-9"
                     >
-                      {/* 对齐旧基线 shell.js:170：移动端与窄窗抽屉使用 18px menu 汉堡图标。 */}
+                      {/* 对齐旧基线 shell.js:167：桌面与移动端统一使用主会话顶栏最左侧 18px menu 汉堡图标控制会话栏收起/展开。 */}
                       <Icon name="menu" size={18} />
                     </Button>
                   </Tooltip>
@@ -883,6 +878,20 @@ export function WorkspaceApp({
                 {openIn ? <WorkspaceOpenInControl state={openIn} /> : null}
                 <WorkspaceSessionToolsTrigger
                   state={effectiveSessionTools}
+                  sessionMenuNode={
+                    sideSessionMenu && !relatedHeader ? (
+                      <SideSessionMenu
+                        {...sideSessionMenu}
+                        isMobileLayout={useMobileBottomNav || useSidebarDrawer}
+                        onOpenFiles={sideSessionMenu.onOpenFiles ?? (reader && activeScopeKey ? () => handleOpenReaderKind("files") : undefined)}
+                        onOpenChanges={sideSessionMenu.onOpenChanges ?? (reader && activeScopeKey ? () => handleOpenReaderKind("changes") : undefined)}
+                        onOpenChange={next => {
+                          if (next && useSidebarDrawer && mobileDrawerOpen) closeMobileDrawer({ focus: false });
+                          sideSessionMenu.onOpenChange?.(next);
+                        }}
+                      />
+                    ) : undefined
+                  }
                   onOpenReaderFiles={reader && activeScopeKey ? () => handleOpenReaderKind("files") : undefined}
                   onOpenReaderChanges={reader && activeScopeKey ? () => handleOpenReaderKind("changes") : undefined}
                   readerOpen={readerOpen}
@@ -914,31 +923,6 @@ export function WorkspaceApp({
             isDesktopClient={reader.isDesktopClient ?? navigation.platform === "desktop"}
             panelPushController={panelPushController}
           />
-        ) : null}
-
-        {/* OPT-025：桌面三列网格全局唯一左侧栏切换悬浮按钮（sidebar-toggle-floater），在侧栏右上槽位与主会话左上槽位间双向平滑滑行 */}
-        {showDesktopSidebarFloater ? (
-          <Tooltip content={effectiveSidebarVisible ? "收起侧栏" : "打开侧边栏"} side="bottom">
-            <Button
-              ref={openSidebarBtnRef}
-              id="open-sidebar"
-              variant="ghost"
-              size="sm"
-              iconOnly
-              aria-label={effectiveSidebarVisible ? "收起侧栏" : "打开侧边栏"}
-              aria-controls="session-sidebar"
-              aria-expanded={effectiveSidebarVisible}
-              data-action="toggle-sidebar"
-              data-slot="sidebar-toggle-floater"
-              onClick={handleToggleSidebar}
-              className={cn(
-                "sidebar-toggle-floater size-8 min-h-8 min-w-8 shrink-0 border-0 text-muted hover:bg-hover hover:text-fg",
-                !isLeftVisuallyCollapsed && "sidebar-toggle-expanded",
-              )}
-            >
-              <SidebarToggleGlyph />
-            </Button>
-          </Tooltip>
         ) : null}
 
         {/* OPT-025：右侧标签页推栏过渡期将唯一显隐开关固定钉在窗口右上角（right:24px, top:10px），避免随轨道漂移或出现双按钮 */}

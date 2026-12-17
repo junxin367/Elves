@@ -219,7 +219,6 @@ export function ScheduledMessagesListBar({
                 <PopoverMenu
                   items={menuItems}
                   side="top"
-                  align="end"
                   menuWidth={112}
                   popupAutoWidth
                   trigger={
@@ -449,10 +448,9 @@ export function PromptOptimizationControls({
           else if (hasPromptText) onTrigger?.();
         }}
         className={cn(
+          // 用户要求（2026-12-17）：编辑器中提示词优化按钮悬停时不显示 hover 背景，完成态仅保留静态淡绿底。
           "prompt-optimize-button elves-focus-ring grid h-7 w-6 shrink-0 cursor-pointer place-items-center rounded-[6px] border-0 p-0 text-fg select-none",
-          buttonState === "optimized"
-            ? "bg-[color-mix(in_srgb,var(--green)_14%,transparent)] hover:enabled:bg-[color-mix(in_srgb,var(--green)_20%,transparent)]"
-            : "bg-transparent hover:enabled:bg-hover",
+          buttonState === "optimized" ? "bg-[color-mix(in_srgb,var(--green)_14%,transparent)]" : "bg-transparent",
           buttonState === "loading" && "animate-pulse motion-reduce:animate-none",
           "disabled:cursor-not-allowed disabled:opacity-45",
         )}

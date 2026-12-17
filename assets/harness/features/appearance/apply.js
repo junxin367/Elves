@@ -1,4 +1,4 @@
-// 外观应用：把主题、字体与背景应用到页面，自动主题的光感切换与设置挂载，以及外观启动；外观状态、默认值与背景存储在 theme.js。
+// 外观应用：把主题、字体与背景应用到页面，自动主题的光感切换以及外观启动；外观状态、默认值与背景存储在 theme.js。
 
 import { isAndroidContainer, subscribeAndroidAmbientLight, syncAndroidSystemBars } from "../../platform.js";
 import {
@@ -63,13 +63,6 @@ let appearanceTransition = null;
 
 function queryNode(selector) {
   return typeof document !== "undefined" && typeof document.querySelector === "function" ? document.querySelector(selector) : null;
-}
-
-function createEl(tag, className = "", text = null) {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text != null) node.textContent = text;
-  return node;
 }
 
 function syncProductLogos(theme) {
@@ -168,9 +161,9 @@ function syncCurrentAndroidSystemBars(background = appearance.colors[appearance.
 }
 
 // 用户要求背景图片覆盖整个工作区（含设置页、远程会话等功能页及会话栏）：
-// 桌面端全部非叠层容器透过透明底或 --side-tint 共用顶层 #remote-background（仅绘制一次）；
-// 移动端固定抽屉（#session-sidebar）、关联会话整页（.workspace.related-session-view>.conversation）及独立工具整页（.session-tools-screen）
-// 须保留不透明 var(--bg) 遮挡底层页面，因此按需在其内部镜像挂载 .remote-background-layer 同步底图、铺法与透明度（桌面端 CSS 隐藏不绘制）。
+// - 桌面端全部非叠层容器透过透明底或 --side-tint 共用顶层 #remote-background（仅绘制一次）；
+// - 移动端需遮挡底层页面的独立叠层（设置覆盖层、侧栏抽屉、阅读器全屏覆盖层）由 React 共用组件
+//   RemoteBackgroundMirrorLayer 监听 #remote-background 属性镜像渲染，本模块不再向 React 托管 DOM 命令式注入 <img>。
 export function syncRemoteBackground() {
   const image = queryNode("#remote-background");
   if (!image) return;
@@ -192,82 +185,7 @@ export function syncRemoteBackground() {
     }
     if (image.getAttribute("src") !== activeSrc) image.src = activeSrc;
   } else image.removeAttribute("src");
-  syncOverlayBackgroundLayers(hasBackground, activeSrc, opacity, fit);
-  syncOverlayBackgroundObserver(hasBackground);
   if (typeof syncCurrentAndroidSystemBars === "function") syncCurrentAndroidSystemBars();
-}
-function overlayBackgroundHosts() {
-  if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return [];
-  const hosts = [];
-  for (const node of document.querySelectorAll("#session-sidebar, .workspace > .conversation, .session-tools-screen, .appearance-screen")) {
-    if (node.classList?.contains?.("session-tools-screen") && node.closest?.(".workspace-reader-view")) continue;
-    hosts.push(node);
-  }
-  return hosts;
-}
-function syncOverlayBackgroundLayers(hasBackground, dataUrl, opacity, fit) {
-  if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return;
-  if (!hasBackground) {
-    for (const layer of document.querySelectorAll("img.remote-background-layer")) layer.remove();
-    return;
-  }
-  for (const host of overlayBackgroundHosts()) {
-    let layer = null;
-    for (const child of host.children || []) {
-      if (child.tagName === "IMG" && child.classList?.contains?.("remote-background-layer")) {
-        layer = child;
-        break;
-      }
-    }
-    if (!layer && typeof document.createElement === "function") {
-      layer = document.createElement("img");
-      layer.className = "remote-background-layer";
-      layer.alt = "";
-      layer.setAttribute?.("aria-hidden", "true");
-      if (typeof host.prepend === "function") host.prepend(layer);
-      else if (typeof host.insertBefore === "function") host.insertBefore(layer, host.firstChild || null);
-      else host.append?.(layer);
-    }
-    if (!layer) continue;
-    layer.hidden = false;
-    layer.style.opacity = opacity;
-    layer.style.objectFit = fit;
-    if (layer.getAttribute?.("src") !== dataUrl) layer.src = dataUrl;
-  }
-}
-function mayContainOverlayBackgroundHost(node) {
-  if (!node || node.nodeType !== 1) return false;
-  if (node.id === "session-sidebar") return true;
-  const classes = node.classList;
-  if (!classes?.contains) return false;
-  return classes.contains("session-tools-screen") || classes.contains("appearance-screen") || classes.contains("workspace") || classes.contains("remote-shell");
-}
-function disconnectOverlayBackgroundObserver() {
-  syncRemoteBackground._overlayObserver?.disconnect?.();
-  syncRemoteBackground._overlayObserver = null;
-}
-function syncOverlayBackgroundObserver(hasBackground) {
-  if (!hasBackground || typeof document === "undefined" || typeof MutationObserver !== "function") {
-    disconnectOverlayBackgroundObserver();
-    return;
-  }
-  if (syncRemoteBackground._overlayObserver) return;
-  const root = document.getElementById?.("app") || document.querySelector?.("#app");
-  if (!root) return;
-  const observer = new MutationObserver(records => {
-    for (const record of records) {
-      for (const node of record.addedNodes || []) {
-        if (mayContainOverlayBackgroundHost(node)) {
-          const activeBackground = resolveActiveBackground(appearance.backgroundPreset, remoteBackground);
-          const activeSrc = activeBackground?.src || "";
-          syncOverlayBackgroundLayers(Boolean(activeSrc), activeSrc, String(appearance.backgroundOpacity / 100), appearance.backgroundFit);
-          return;
-        }
-      }
-    }
-  });
-  observer.observe(root, { childList: true, subtree: true });
-  syncRemoteBackground._overlayObserver = observer;
 }
 function applyAutomaticAppearance(save = false, { immediate = false, reason = "timer", now = Date.now() } = {}) {
   if (appearance.themeMode !== "auto") {
@@ -365,57 +283,6 @@ export function setAutomaticThemeLightLux(value) {
   appearanceRuntime.syncAppearanceThemeControls?.();
   recordThemeDiagnostic("theme.snapshot", { reason: "manual" });
   return true;
-}
-export function mountAutomaticThemeLightSetting(host) {
-  // 用户要求光照阈值设置仅在 Android App 自动模式下显示；PC 端与独立 Harness 网页跟随系统颜色，不挂载此行。
-  if (!isAndroidContainer()) {
-    host.hidden = true;
-    host.replaceChildren?.();
-    const sync = () => {
-      host.hidden = true;
-    };
-    sync.lightReading = () => {};
-    return sync;
-  }
-  // 用户要求设置行统一使用非交互 div 容器，避免点击左侧标题误触右侧滑块；无障碍名称由 input aria-label 提供。
-  const row = createEl("div", "appearance-field"),
-    controls = createEl("span", "appearance-font");
-  const input = createEl("input"),
-    output = createEl("output");
-  input.id = "appearance-auto-light-lux";
-  input.type = "range";
-  input.min = String(automaticThemeLightLuxMin);
-  input.max = String(automaticThemeLightLuxMax);
-  input.step = "1";
-  input.setAttribute("aria-label", "切换浅色的光照阈值");
-  input.setAttribute("aria-describedby", "appearance-auto-light-hint");
-  output.setAttribute("for", input.id);
-  controls.append(input, output);
-  row.append(createEl("span", "", "光照阈值"), controls);
-  const hint = createEl("p", "appearance-reading-font-hint");
-  hint.id = "appearance-auto-light-hint";
-  host.append(row, hint);
-  const lightReading = () => {
-    // 用户要求展示当前光照：保留最多两位小数，不套用阈值的 5～40 范围；缺少读数时不伪装成 0 lux。
-    const lux = ambientLightStatus.lux;
-    const current = ambientLightStatus.supported && Number.isFinite(lux) && lux >= 0 ? Number(lux.toFixed(2)) : "--";
-    const text = `光线达到此数值后切换为浅色，当前 ${current} lux`;
-    if (hint.textContent !== text) hint.textContent = text;
-  };
-  const sync = () => {
-    const automatic = appearance.themeMode === "auto",
-      value = currentAutomaticThemeLightLux();
-    host.hidden = !automatic;
-    input.disabled = !automatic;
-    input.value = String(value);
-    output.textContent = `${value} lux`;
-    input.style.setProperty("--range-fill", `${((value - automaticThemeLightLuxMin) / (automaticThemeLightLuxMax - automaticThemeLightLuxMin)) * 100}%`);
-    lightReading();
-  };
-  sync.lightReading = lightReading;
-  input.oninput = () => setAutomaticThemeLightLux(Number(input.value));
-  sync();
-  return sync;
 }
 function systemPrefersHighContrast() {
   // 遵循系统 prefers-contrast: more（对齐 Apple Increase Contrast）：开启时主按钮自动升格为纯黑白 >= 4.5:1。

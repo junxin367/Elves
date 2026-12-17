@@ -308,13 +308,16 @@ test("OPT-025 测试 4：PostCSS 样式契约与组件架构守卫（零 !import
     "严禁保留旧的 .workspace.workspace-reader-open .conversation 强切居中规则",
   );
 
-  // 3. OPT-025 离屏冻结与唯一共享侧栏图标规则严格零 !important
+  // 3. OPT-025 离屏冻结与过渡期右上角固定阅读器开关规则严格零 !important；侧栏开关已对齐基线移回主会话顶栏 #open-sidebar
   const freezeEntries = sheet.getDeclarationEntries(".layout-motion-freeze-offscreen > .message-turn-item:not(.layout-motion-visible)");
   assert.ok(freezeEntries.some(e => e.prop === "content-visibility" && e.value === "hidden" && e.important === false));
   const visibleEntries = sheet.getDeclarationEntries(".layout-motion-freeze-offscreen > .layout-motion-visible");
   assert.ok(visibleEntries.some(e => e.prop === "content-visibility" && e.value === "visible" && e.important === false));
-  const floaterEntries = sheet.getDeclarationEntries(".workspace.workspace-desktop-grid .sidebar-toggle-floater");
-  assert.ok(floaterEntries.some(e => e.prop === "transform" && e.important === false));
+  assert.equal(
+    sheet.getDeclarationEntries(".workspace.workspace-desktop-grid .sidebar-toggle-floater").length,
+    0,
+    "桌面端侧栏开关已对齐旧基线由主会话顶栏 #open-sidebar 承载，不再保留悬浮分栏图标规则",
+  );
   const pinnedEntries = sheet.getDeclarationEntries(".workspace.workspace-desktop-grid .workspace-reader-toggle-pinned");
   assert.ok(pinnedEntries.some(e => e.prop === "position" && e.value === "absolute" && e.important === false));
 
@@ -323,17 +326,19 @@ test("OPT-025 测试 4：PostCSS 样式契约与组件架构守卫（零 !import
   assert.match(readerSource, /desktopGridManaged/);
   assert.match(readerSource, /data-role="workspace-reader-inner"/);
 
-  // 5. WorkspaceApp 接入三列网格、离屏冻结协调器、唯一共享侧栏悬浮图标与过渡期右上角固定阅读器开关
+  // 5. WorkspaceApp 接入三列网格、离屏冻结协调器、主会话顶栏 #open-sidebar 汉堡开关与过渡期右上角固定阅读器开关
   assert.match(appSource, /workspace-desktop-grid/);
   assert.match(appSource, /createOffscreenFreezeController/);
   assert.match(appSource, /captureCenterReadingAnchor/);
   assert.match(appSource, /alignCenterReadingAnchor/);
-  assert.match(appSource, /data-slot="sidebar-toggle-floater"/);
+  assert.doesNotMatch(appSource, /data-slot="sidebar-toggle-floater"/);
+  assert.match(appSource, /id="open-sidebar"/);
+  assert.match(appSource, /<Icon name="menu" size=\{18\} \/>/);
   assert.match(appSource, /data-slot="workspace-reader-toggle-pinned"/);
   assert.match(appSource, /propertyName === "--workspace-reader-track"/);
   assert.match(appSource, /propertyName === "--sidebar-layout-width"/);
 
-  // 6. WorkspaceSidebar 接入顶栏占位槽与内层锁宽容器
-  assert.match(sidebarSource, /data-slot="sidebar-toggle-slot"/);
+  // 6. WorkspaceSidebar 接入内层锁宽容器，顶栏右侧仅保留基线 3 枚图标且无悬浮按钮占位槽
+  assert.doesNotMatch(sidebarSource, /data-slot="sidebar-toggle-slot"/);
   assert.match(sidebarSource, /data-role="workspace-sidebar-inner"/);
 });

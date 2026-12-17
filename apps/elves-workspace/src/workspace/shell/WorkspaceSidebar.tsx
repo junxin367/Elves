@@ -60,7 +60,7 @@ import {
 } from "./ShellIcons";
 import { SidebarRecentView } from "./SidebarRecentView";
 import { SidebarRenameDialog, type ThreadAutoNamingMode } from "./SidebarRenameDialog";
-import { SidebarRowBadges } from "./SidebarRowBadges";
+import { SidebarThreadActionSlot } from "./SidebarRowBadges";
 import { renderOpenInTargetIcon } from "./WorkspaceHeaderControls";
 import {
   OPEN_IN_SUBMENU_CACHE_TTL_MS,
@@ -95,6 +95,7 @@ import {
   SIDEBAR_SEARCH_AUTO_CLOSE_MS,
   type SidebarProjectEntry,
   type SidebarSearchAutoCloseMachine,
+  type SidebarSortOrder,
   type SidebarThreadEntry,
   type SidebarViewMode,
   type ThreadContextActionId,
@@ -152,6 +153,8 @@ export interface WorkspaceSidebarProps {
   readonly recentPriorityClearableIds?: readonly string[];
   /** 最近视图是否展示「置顶」分组（受控；未传时接入 sidebarStore） */
   readonly showPinnedInRecent?: boolean;
+  /** 置顶分组排序模式（manual=保持服务端原序 | updated_at=按最近活动时间降序；未传时接入 sidebarStore） */
+  readonly pinnedSort?: SidebarSortOrder;
   /** 优先事项排序模式（default=加入顺序 | status=状态优先；未传时接入 sidebarStore） */
   readonly prioritySort?: PrioritySortMode;
   /** 优先事项一键清除/移出请求进行中 */
@@ -684,8 +687,6 @@ interface SidebarToolbarProps {
   readonly viewToggleRef: RefObject<HTMLButtonElement | null>;
   readonly instanceFilterTriggerRef: RefObject<HTMLButtonElement | null>;
   readonly autoCloseMachineRef: RefObject<SidebarSearchAutoCloseMachine | null>;
-  /** OPT-025：桌面三列 Grid 模式下在侧栏顶栏最右预留 32px 占位槽承接全局唯一 sidebar-toggle-floater */
-  readonly reserveToggleSlot?: boolean;
   readonly onToggleViewMode: () => void;
   readonly onQueryChange: (nextValue: string) => void;
   readonly onCloseSearch: () => void;
@@ -719,7 +720,6 @@ function SidebarToolbar({
   viewToggleRef,
   instanceFilterTriggerRef,
   autoCloseMachineRef,
-  reserveToggleSlot = false,
   onToggleViewMode,
   onQueryChange,
   onCloseSearch,
@@ -762,7 +762,7 @@ function SidebarToolbar({
     /* 对齐旧基线 layout.css:170-203 与 shell.js:157-160：由父级 .sidebar 提供 16px 12px 外边距；
        顶栏 .sidebar-header 内边距 0 8px 16px（高 48px）、品牌 7px 间距 24px 行高、右侧 3 个按钮固定 28×32px 零间距，下方紧接 36px 恒高新建会话/搜索槽。 */
     <div className="flex shrink-0 flex-col" data-slot="sidebar-header-block">
-      <div className={cn("sidebar-header flex items-center justify-between gap-2 px-2", reserveToggleSlot ? "min-h-[52px] py-[10px] mb-[6px]" : "pb-4")}>
+      <div className="sidebar-header flex items-center justify-between gap-2 px-2 pb-4">
         <div className="sidebar-brand flex min-w-0 items-center gap-[7px]" data-slot="sidebar-brand">
           <img src={PRODUCT_LOGO_SRC} alt="Elves" width={24} height={24} className="block size-6 shrink-0 object-contain" />
           <span className="truncate text-[1.14286rem] font-semibold leading-[24px] text-fg">Elves</span>
@@ -777,8 +777,7 @@ function SidebarToolbar({
               searchMode="off"
               menuLabel="会话实例多选筛选"
               side="bottom"
-              align="end"
-              className="w-[240px] sidebar-instance-filter-popup"
+              className="w-max min-w-[180px] max-w-[min(220px,calc(100vw-16px))] sidebar-instance-filter-popup"
               trigger={
                 <Button
                   ref={instanceFilterTriggerRef}
@@ -838,8 +837,6 @@ function SidebarToolbar({
               <Icon name="search" size={16} />
             </Button>
           </Tooltip>
-          {/* OPT-025：桌面宽屏下在侧栏顶栏最右端预留 32×32 槽位承接工作区层唯一共享按钮 sidebar-toggle-floater，绝不渲染第二枚重复按钮 */}
-          {reserveToggleSlot ? <span aria-hidden="true" data-slot="sidebar-toggle-slot" className="inline-block size-8 shrink-0" /> : null}
         </div>
       </div>
 
@@ -936,6 +933,7 @@ export function WorkspaceSidebar({
   recentPriorityIds: controlledPriorityIds,
   recentPriorityClearableIds: controlledClearableIds,
   showPinnedInRecent: controlledShowPinned,
+  pinnedSort: controlledPinnedSort,
   prioritySort: controlledPrioritySort,
   priorityClearing = false,
   canRemoveThreadFromPriority,
@@ -1006,6 +1004,7 @@ export function WorkspaceSidebar({
 }: WorkspaceSidebarProps) {
   const storeViewMode = sidebarStore(state => state.viewMode);
   const storeShowPinned = sidebarStore(state => state.showPinned);
+  const storePinnedSort = sidebarStore(state => state.pinnedSort);
   const storePrioritySort = sidebarStore(state => state.prioritySort);
   const storeRecentLimit = sidebarStore(state => state.recentLimit);
   const storeExpandedProjectLimits = sidebarStore(state => state.expandedProjectLimits);
@@ -1024,6 +1023,7 @@ export function WorkspaceSidebar({
 
   const effectiveViewMode: SidebarViewMode = controlledViewMode ?? storeViewMode;
   const effectiveShowPinned = controlledShowPinned ?? storeShowPinned;
+  const effectivePinnedSort: SidebarSortOrder = controlledPinnedSort ?? storePinnedSort;
   const effectivePrioritySort: PrioritySortMode = controlledPrioritySort ?? storePrioritySort;
   const effectiveNextCursor = controlledNextCursor !== undefined ? controlledNextCursor : storeNextCursor;
   const effectiveHasMore = controlledHasMore !== undefined ? controlledHasMore : storeHasMore;
@@ -1314,7 +1314,6 @@ export function WorkspaceSidebar({
       ...enabledInstances.map(instance => ({
         id: instance.id,
         label: resolveInstanceDisplayName(instance),
-        description: instance.wslDistribution ? `WSL · ${instance.wslDistribution}` : undefined,
         icon: <InstanceBackendIcon backend={instance.backend} size={14} />,
         selected: !isAllSelected && effectiveInstanceFilter.includes(instance.id),
         keywords: [instance.id, instance.backend ?? "", instance.wslDistribution ?? ""].filter(Boolean),
@@ -1401,8 +1400,9 @@ export function WorkspaceSidebar({
         query: effectiveQuery,
         collapsedProjectIds: effectiveCollapsed,
         pinnedSectionCollapsed: effectivePinnedCollapsed,
+        pinnedSort: effectivePinnedSort,
       }),
-    [effectiveCollapsed, effectiveInstanceFilter, effectivePinnedCollapsed, effectiveQuery, instances, liveGroups, livePinnedThreads],
+    [effectiveCollapsed, effectiveInstanceFilter, effectivePinnedCollapsed, effectivePinnedSort, effectiveQuery, instances, liveGroups, livePinnedThreads],
   );
 
   // 项目视图单组展开上限：仅在显式启用 projectThreadLimit 且无搜索词时截断并追加「显示更多会话」虚拟行
@@ -1497,6 +1497,7 @@ export function WorkspaceSidebar({
         orderedPriorityIds,
         protectedPriorityIds,
         showPinned: effectiveShowPinned,
+        pinnedSort: effectivePinnedSort,
         recentLimit: storeRecentLimit || DEFAULT_RECENT_LIMIT,
         nextCursor: effectiveNextCursor,
         hasMore: effectiveHasMore,
@@ -1510,6 +1511,7 @@ export function WorkspaceSidebar({
       effectiveHasMore,
       effectiveInstanceFilter,
       effectiveNextCursor,
+      effectivePinnedSort,
       effectivePriorityIdsList,
       effectiveQuery,
       effectiveShowPinned,
@@ -1762,6 +1764,7 @@ export function WorkspaceSidebar({
     (row: FlattenedSidebarProjectRow) => {
       const project = row.group as SidebarProjectEntry;
       const rowKey = `project:${project.id}`;
+      const isProjectMenuOpen = contextMenuOpen && contextMenuTarget?.kind === "project" && contextMenuTarget.project.id === project.id;
       const openMenuAt = (point: ContextMenuPoint) => {
         setContextMenuTarget({ kind: "project", project, point });
         setContextMenuOpen(true);
@@ -1793,6 +1796,7 @@ export function WorkspaceSidebar({
             type="button"
             data-row-menu-button="true"
             disabled={rowMenuDisabled}
+            aria-expanded={isProjectMenuOpen}
             aria-label={`项目「${row.label}」更多操作`}
             onClick={event => {
               event.preventDefault();
@@ -1802,8 +1806,10 @@ export function WorkspaceSidebar({
               openMenuAt({ x: Math.round(rect.right), y: Math.round(rect.bottom) });
             }}
             className={cn(
-              "elves-focus-ring inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent p-0 text-muted transition-opacity duration-150 hover:bg-hover hover:text-fg focus-visible:opacity-100 disabled:cursor-not-allowed disabled:opacity-45",
-              showRowMenuAlways ? "opacity-100" : "opacity-0 group-hover/project:opacity-100 max-[760px]:opacity-100 [@media(hover:none)]:opacity-100",
+              "elves-focus-ring mr-[1px] inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--radius-control,8px)] border-0 bg-transparent p-0 text-muted transition-opacity duration-150 hover:bg-hover hover:text-fg focus-visible:opacity-100 disabled:cursor-not-allowed disabled:opacity-45",
+              showRowMenuAlways || isProjectMenuOpen
+                ? "opacity-100"
+                : "opacity-0 group-hover/project:opacity-100 max-[760px]:opacity-100 [@media(hover:none)]:opacity-100",
             )}
           >
             {/* 对齐 6072e9be6 shared-ui.css:352：侧栏项目行「…」操作按钮图标保持 16px。 */}
@@ -1812,7 +1818,7 @@ export function WorkspaceSidebar({
         </div>
       );
     },
-    [handleRowPointerDown, rowMenuDisabled, showRowMenuAlways],
+    [contextMenuOpen, contextMenuTarget, handleRowPointerDown, rowMenuDisabled, showRowMenuAlways],
   );
 
   const renderThreadRow = useCallback(
@@ -1868,44 +1874,31 @@ export function WorkspaceSidebar({
             <span className="min-w-0 flex-1 truncate">{titleText}</span>
           </div>
 
-          {/* 对齐旧基线 layout.css:220-224,291-292,321-325：状态图标与「…」按钮叠放于最右侧 34px（手机 42px）同一槽位；
-              PC 悬停时隐藏状态图标并显现「…」，手机/触屏隐藏会话行「…」按钮（保留占位与长按菜单）。 */}
-          <div className="grid h-8 w-[34px] shrink-0 place-items-center max-[760px]:w-[42px] [&>*]:col-start-1 [&>*]:row-start-1">
-            <span
-              className={cn(
-                "pointer-events-none inline-flex items-center justify-center transition-opacity duration-150",
-                !rowMenuDisabled && !showRowMenuAlways && "group-hover/thread:opacity-0",
-              )}
-            >
-              <SidebarRowBadges status={status} badges={badges} />
-            </span>
-            <button
-              type="button"
-              data-row-menu-button="true"
-              disabled={rowMenuDisabled}
-              aria-label={`会话「${titleText}」更多操作`}
-              onClick={event => {
-                event.preventDefault();
-                event.stopPropagation();
-                if (rowMenuDisabled) return;
-                const rect = event.currentTarget.getBoundingClientRect();
-                openMenuAt({ x: Math.round(rect.right), y: Math.round(rect.bottom) });
-              }}
-              className={cn(
-                "elves-focus-ring inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-[var(--radius-control,8px)] border-0 bg-transparent p-0 text-muted transition-opacity duration-150 hover:bg-hover hover:text-fg focus-visible:opacity-100 disabled:cursor-not-allowed disabled:opacity-0",
-                showRowMenuAlways
-                  ? "invisible pointer-events-none"
-                  : "opacity-0 group-hover/thread:opacity-100 max-[760px]:invisible max-[760px]:pointer-events-none [@media(hover:none)]:invisible [@media(hover:none)]:pointer-events-none",
-              )}
-            >
-              {/* 对齐 6072e9be6 shared-ui.css:352：侧栏会话行「…」操作按钮图标保持 16px。 */}
-              <Icon name="moreHorizontal" size={16} />
-            </button>
-          </div>
+          {/* 对齐旧基线 layout.css:220-224,286-325：状态图标与「…」按钮叠放于最右侧 34px（手机 42px）同一槽位；
+              PC 悬停/菜单展开/聚焦时隐藏状态图标并原地显现「…」，手机/触屏隐藏会话行「…」按钮（保留占位与长按菜单）。 */}
+          <SidebarThreadActionSlot
+            titleText={titleText}
+            status={status}
+            badges={badges}
+            disabled={rowMenuDisabled}
+            hideMenuOnTouch={showRowMenuAlways}
+            menuOpen={contextMenuOpen && contextMenuTarget?.kind === "thread" && contextMenuTarget.thread.id === thread.id}
+            onOpenMenu={openMenuAt}
+          />
         </div>
       );
     },
-    [getThreadDeletion, handleExpandProject, handleRowPointerDown, openThreadContextMenu, rowMenuDisabled, showMultiInstanceBadge, showRowMenuAlways],
+    [
+      contextMenuOpen,
+      contextMenuTarget,
+      getThreadDeletion,
+      handleExpandProject,
+      handleRowPointerDown,
+      openThreadContextMenu,
+      rowMenuDisabled,
+      showMultiInstanceBadge,
+      showRowMenuAlways,
+    ],
   );
 
   const hasActiveFilter = effectiveViewMode === "recent" ? recentView.hasActiveFilter : preparedTree.hasActiveFilter;
@@ -2015,8 +2008,8 @@ export function WorkspaceSidebar({
         data-role="workspace-sidebar-inner"
         style={isLeftPushManaged ? { width: `${Math.max(0, leftLockedInnerWidth - 1)}px`, minWidth: `${Math.max(0, leftLockedInnerWidth - 1)}px` } : undefined}
         className={cn(
-          "flex h-full min-h-0 w-full flex-1 flex-col pr-[12px] pl-[calc(12px+var(--safe-area-left,0px))]",
-          isLeftPushManaged ? "pt-[var(--safe-area-top,0px)]" : "pt-[calc(16px+var(--safe-area-top,0px))]",
+          // 对齐 6072e9be6 layout.css:163：桌面与移动端统一顶部 16px 安全留白、左右 12px 内边距，不再因悬浮收起按钮压扁顶栏。
+          "flex h-full min-h-0 w-full flex-1 flex-col pt-[calc(16px+var(--safe-area-top,0px))] pr-[12px] pl-[calc(12px+var(--safe-area-left,0px))]",
           showMobileBottomNav ? "pb-0" : "pb-[12px]",
         )}
       >
@@ -2035,7 +2028,6 @@ export function WorkspaceSidebar({
           viewToggleRef={viewToggleRef}
           instanceFilterTriggerRef={instanceFilterTriggerRef}
           autoCloseMachineRef={autoCloseMachineRef}
-          reserveToggleSlot={isLeftPushManaged}
           onToggleViewMode={handleToggleViewMode}
           onQueryChange={updateSearchQuery}
           onCloseSearch={() => setSearchOpen(false)}
@@ -2096,6 +2088,7 @@ export function WorkspaceSidebar({
                   readOnly={readOnly}
                   rowMenuDisabled={rowMenuDisabled}
                   showRowMenuAlways={showRowMenuAlways}
+                  activeMenuThreadId={contextMenuOpen && contextMenuTarget?.kind === "thread" ? contextMenuTarget.thread.id : null}
                   priorityClearing={priorityClearing}
                   priorityOptionsMenuOpen={priorityOptionsMenuOpen}
                   priorityMenuItems={priorityMenuItems}

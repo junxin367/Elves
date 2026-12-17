@@ -1,7 +1,7 @@
 // 内置背景图片预设注册表（零 DOM 依赖，与 apps/elves-workspace/src/pages/settings/model/appearanceModel.ts 同步）：
 // 用户特定要求（2026-12-17）：
 // - 默认选中内置背景「晴雾波纹」（parity-mist，复刻 parity-compare-preview.html 自定义背景图算法）；
-// - 默认背景透明度为 40%（见 theme.js backgroundOpacityDefault）；
+// - 默认背景透明度为 30%（见 theme.js backgroundOpacityDefault）；
 // - 同时提供多张轻量离线自带背景图供用户选择，并与「无背景」（none）及用户本地上传图片（custom）互斥切换。
 
 export const BACKGROUND_PRESET_NONE = "none";

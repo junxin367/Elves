@@ -549,12 +549,40 @@ test("W-18 / OPT-002 统一动效模块（lib/motion.ts）：时长常量、幂�
   }
 });
 
-test("lib/position.ts 与 contextMenuUtils：65%/35% 水平展开、112px 紧凑下限与窄屏重叠子菜单", () => {
+test("lib/position.ts 与 contextMenuUtils：65%/35% 水平展开、visualViewport 偏移、动态接入与窄屏重叠子菜单", () => {
   assert.equal(COMPACT_CONTEXT_MENU_MIN_WIDTH, 112);
-  // 按钮中心在视口 65% 分界以内 -> 左对齐向右展开
+  // 入口中心位于 50%~65% 区间（600px < 650px）-> 向右展开（start）
+  assert.equal(positionLib.menuHorizontalAlign({ left: 550, right: 650 }, { left: 0, width: 1000 }), "start");
   assert.equal(positionLib.menuHorizontalLeft({ left: 200, right: 300 }, 240, { left: 0, width: 1000 }), 200);
-  // 按钮中心达到 65% 分界（650px）-> 右对齐向左展开
+  // 入口中心恰好到达 65% 分界（650px）-> 归入右侧 35%，向左展开（end）
+  assert.equal(positionLib.menuHorizontalAlign({ left: 600, right: 700 }, { left: 0, width: 1000 }), "end");
   assert.equal(positionLib.menuHorizontalLeft({ left: 600, right: 700 }, 240, { left: 0, width: 1000 }), 460);
+  // 视口存在水平平移偏移（left=200, width=1000 -> 分界=850）
+  assert.equal(positionLib.menuHorizontalAlign({ left: 790, right: 890 }, { left: 200, width: 1000 }), "start");
+  assert.equal(positionLib.menuHorizontalAlign({ left: 800, right: 900 }, { left: 200, width: 1000 }), "end");
+  // 右边缘 8px 避让
+  assert.equal(positionLib.menuHorizontalLeft({ left: 950, right: 998 }, 240, { left: 0, width: 1000 }), 752);
+
+  // 验证 getVisualViewportHorizontalRect 读取 visualViewport.offsetLeft / width
+  const prevWindow = globalThis.window;
+  try {
+    globalThis.window = { innerWidth: 1200, visualViewport: { offsetLeft: 120, width: 800 } };
+    assert.deepEqual(positionLib.getVisualViewportHorizontalRect(), { left: 120, width: 800 });
+    globalThis.window = { innerWidth: 1200 };
+    assert.deepEqual(positionLib.getVisualViewportHorizontalRect(), { left: 0, width: 1200 });
+  } finally {
+    globalThis.window = prevWindow;
+  }
+
+  // 通用菜单组件均须接入 useAutoMenuHorizontalAlign，不得把默认 align 写死为 "start"
+  for (const rel of [
+    "packages/elves-ui/src/primitives/PopoverMenu.tsx",
+    "packages/elves-ui/src/primitives/Select.tsx",
+    "packages/elves-ui/src/components/DateTimePicker.tsx",
+  ]) {
+    const src = readFileSync(path.join(REPO_ROOT, rel), "utf8");
+    assert.match(src, /useAutoMenuHorizontalAlign/, `${rel} 必须接入统一的 65%/35% 自动水平展开方向 Hook`);
+  }
 
   // 窄屏两侧都放不下 200px 子菜单时返回 overlap 重叠方向并钳在 8px 留白内
   const overlap = computeSubmenuPosition({

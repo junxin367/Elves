@@ -276,7 +276,6 @@ function ApprovalActionFooter({
       <PopoverMenu
         items={splitMenuItems}
         side="top"
-        align="end"
         menuLabel="更多审批操作"
         trigger={
           <Button variant="secondary" size="md" data-role="approval-more-button" disabled={locked} aria-label="更多审批操作" className="text-muted">
@@ -302,7 +301,6 @@ function ApprovalActionFooter({
         <PopoverMenu
           items={splitMenuItems}
           side="top"
-          align="end"
           menuLabel="更多审批选项"
           trigger={
             <Button

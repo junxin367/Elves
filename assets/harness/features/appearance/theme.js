@@ -362,9 +362,9 @@ export const fontStack = (family, fallback) => (family ? `${JSON.stringify(famil
 export const projectThreadLimits = [5, 10, 20, 50];
 export const backgroundOpacityMin = 1,
   backgroundOpacityMax = 100;
-// 用户特定要求（2026-12-17）：默认选中自带背景「晴雾波纹」（parity-mist），背景图片默认透明度调整为 40%（范围 1～100%），
+// 用户特定要求（2026-12-17）：默认选中自带背景「晴雾波纹」（parity-mist），背景图片默认透明度调整为 30%（范围 1～100%），
 // 已保存的自定义透明度与自定义背景继续保留；同步核对 appearanceModel.ts、BackgroundImageCard.tsx 及产品规范。
-export const backgroundOpacityDefault = 40;
+export const backgroundOpacityDefault = 30;
 const LEGACY_BACKGROUND_OPACITY_DEFAULT = 5;
 // 用户要求界面、代码、文件阅读三项字号的最大值统一为 32px（最小值与默认值：界面 10/14、代码 8/12、阅读 6/13）；
 // 设置页输入超过 32 时按 32 填入（见 dialog.js bindAppearanceNumberValue 的 clampToMax），已保存的旧值同样以此上限读取。
@@ -422,7 +422,7 @@ export function defaultAppearance(theme = systemAppearanceTheme()) {
     fileReadingFontSize: fileReadingFontDefault,
     projectThreadLimit: 5,
     liveThreadCacheLimit: liveThreadCacheDefault,
-    // 用户特定要求（2026-12-17）：首次使用与「恢复默认外观」默认选中自带背景「晴雾波纹」并配 40% 透明度。
+    // 用户特定要求（2026-12-17）：首次使用与「恢复默认外观」默认选中自带背景「晴雾波纹」并配 30% 透明度。
     backgroundPreset: DEFAULT_BACKGROUND_PRESET_ID,
     backgroundOpacity: backgroundOpacityDefault,
     backgroundFit: "cover",
@@ -470,7 +470,7 @@ export function readAppearance() {
       }
     } else {
       // 老版本存档升级：此前未启用背景图且未记录 backgroundPreset，升级后默认启用「晴雾波纹」；
-      // 若存档仅残留旧版不可编辑默认值 5%，自动切至新默认 40%，避免默认底图几乎不可见。
+      // 若存档仅残留旧版不可编辑默认值 5%，自动切至新默认 30%，避免默认底图几乎不可见。
       value.backgroundPreset = DEFAULT_BACKGROUND_PRESET_ID;
       if (Number.isInteger(saved.backgroundOpacity) && saved.backgroundOpacity !== LEGACY_BACKGROUND_OPACITY_DEFAULT) {
         value.backgroundOpacity = Math.min(backgroundOpacityMax, Math.max(backgroundOpacityMin, saved.backgroundOpacity));

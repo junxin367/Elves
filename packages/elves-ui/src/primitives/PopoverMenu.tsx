@@ -16,6 +16,7 @@ import {
   useState,
 } from "react";
 import { cn } from "../lib/cn";
+import { useAutoMenuHorizontalAlign } from "../lib/useAutoMenuAlign";
 import { Icon } from "./Icon";
 import { SearchInput } from "./Input";
 import { useOverlayRegistration, useOverlayZIndex } from "./OverlayLayerContext";
@@ -373,6 +374,12 @@ export const PopoverClose = BasePopover.Close;
 export interface PopoverContentProps extends Omit<BasePopover.Popup.Props, "className"> {
   side?: BasePopover.Positioner.Props["side"];
   align?: BasePopover.Positioner.Props["align"];
+  /** 自定义定位锚点（含虚拟 DOMRect 锚点，如会话主菜单按主会话区域边界定位）。 */
+  positionerAnchor?: BasePopover.Positioner.Props["anchor"];
+  /** 复合菜单（如模型菜单、显示模型多选）未显式传 align 时传入触发器 ref，共享 65%/35% 水平展开方向与动态重算。 */
+  anchorRef?: RefObject<HTMLElement | null>;
+  /** 配合 anchorRef 使用：控制展开期间的动态重定位监听（未传时随挂载态默认生效）。 */
+  open?: boolean;
   sideOffset?: number;
   collisionPadding?: number;
   positionerClassName?: string;
@@ -382,7 +389,10 @@ export interface PopoverContentProps extends Omit<BasePopover.Popup.Props, "clas
 
 export function PopoverContent({
   side = "bottom",
-  align = "start",
+  align,
+  positionerAnchor,
+  anchorRef,
+  open = true,
   sideOffset = 4,
   collisionPadding = 8,
   positionerClassName,
@@ -392,11 +402,19 @@ export function PopoverContent({
   ...props
 }: PopoverContentProps) {
   const overlayZ = useOverlayZIndex();
+  const fallbackAnchorRef = useRef<HTMLElement | null>(null);
+  const { align: resolvedAlign } = useAutoMenuHorizontalAlign({
+    open: Boolean(anchorRef) && open,
+    explicitAlign: align ?? (anchorRef ? undefined : "start"),
+    triggerRef: anchorRef ?? fallbackAnchorRef,
+    side,
+  });
   return (
     <BasePopover.Portal>
       <BasePopover.Positioner
+        anchor={positionerAnchor}
         side={side}
-        align={align}
+        align={resolvedAlign}
         sideOffset={sideOffset}
         collisionPadding={collisionPadding}
         className={cn(overlayZ.menu, positionerClassName)}
@@ -526,7 +544,7 @@ export function PopoverMenu({
   menuMaxWidth,
   popupAutoWidth,
   side = "bottom",
-  align = "start",
+  align,
   sideOffset = 4,
   open,
   defaultOpen = false,
@@ -559,6 +577,15 @@ export function PopoverMenu({
   const highlightedIdRef = useRef<string | null>(null);
   const savedScrollTopRef = useRef(0);
   const prevOpenRef = useRef(currentOpen);
+
+  // 对齐产品规范（docs/product-standards/core/product-behavior.md#弹出菜单的水平展开方向）：
+  // 通用菜单默认按可视区域左 65% / 右 35% 决定水平展开方向并动态重定位；调用方显式传 align（如 Open in 固定向左）时锁定不覆写。
+  const { align: resolvedAlign, syncNow: syncAutoAlign } = useAutoMenuHorizontalAlign({
+    open: currentOpen,
+    explicitAlign: align,
+    triggerRef: triggerElRef,
+    side,
+  });
 
   const eligibleCount = items.reduce((count, item) => (item.disabled ? count : count + 1), 0);
   const searchVisible = shouldShowMenuSearch(searchMode, eligibleCount, stickySearchVisible);
@@ -617,6 +644,7 @@ export function PopoverMenu({
       setUncontrolledOpen(nextOpen);
     }
     if (nextOpen) {
+      syncAutoAlign();
       const openWithSearch = shouldShowMenuSearch(searchMode, eligibleCount, false);
       setStickySearchVisible(openWithSearch);
       setHighlightVisualActive(false);
@@ -863,8 +891,8 @@ export function PopoverMenu({
         </BasePopover.Trigger>
       )}
       <BasePopover.Portal>
-        {/* 用户要求 Open in 固定向左：调用方可通过 align="end" / side 显式锁定展开方向，不被通用规则覆写。 */}
-        <BasePopover.Positioner side={side} align={align} sideOffset={sideOffset} collisionPadding={8} className={overlayZ.menu}>
+        {/* 通用菜单遵循可视区域 65%/35% 展开方向；业务例外（如 Open in 固定向左）可通过显式 align / side 锁定不被覆写。 */}
+        <BasePopover.Positioner side={side} align={resolvedAlign} sideOffset={sideOffset} collisionPadding={8} className={overlayZ.menu}>
           <BasePopover.Popup
             ref={popupRef}
             initialFocus={searchVisible ? searchInputRef : true}
@@ -998,7 +1026,7 @@ export function PopoverMenu({
                                 : "flex-col gap-[var(--menu-label-gap,4px)]",
                             )}
                           >
-                            <span className={cn("menu-item-name", isInlineDesc ? "shrink-0" : "truncate")}>{item.label}</span>
+                            <span className={cn("menu-item-name", isInlineDesc ? "shrink-0" : "min-w-0 [overflow-wrap:anywhere]")}>{item.label}</span>
                             {item.description ? (
                               /* 用户要求菜单项中的描述文本保持单行、不换行，超出显示范围的部分隐藏（省略号截断，完整内容保留在 title 提示中）；
                                * 仅约束菜单项描述，保留 .popup-note 与空状态等独立说明块多行可读。 */

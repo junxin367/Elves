@@ -10,7 +10,6 @@
 // - `protocol/sidebar/search-auto-close.ts`（SIDEBAR_SEARCH_AUTO_CLOSE_DELAY_MS）
 
 import { create, type StoreApi, type UseBoundStore } from "zustand";
-import { normalizeUnixTimestampMs } from "../../../../assets/harness/format.js";
 import {
   parseRestoredThreadDeletionRecords as protocolParseRestoredThreadDeletionRecords,
   threadDeletionKey as protocolThreadDeletionKey,
@@ -67,6 +66,7 @@ import {
   createSidebarSearchAutoCloseMachine,
   normalizeInstanceFilter,
   sidebarRecencyTimestamp,
+  sortSidebarThreads,
 } from "../workspace/shell/shellModel";
 import type { WorkspaceInstanceSummary } from "./sessionStore";
 
@@ -492,6 +492,7 @@ export interface PrepareRecentSidebarViewParams {
   readonly orderedPriorityIds?: readonly string[];
   readonly protectedPriorityIds?: ReadonlySet<string>;
   readonly showPinned?: boolean;
+  readonly pinnedSort?: SidebarSortOrder;
   readonly recentLimit?: number;
   readonly nextCursor?: string | null;
   readonly hasMore?: boolean;
@@ -542,6 +543,7 @@ export function prepareRecentSidebarView(params: PrepareRecentSidebarViewParams)
     orderedPriorityIds,
     protectedPriorityIds,
     showPinned = false,
+    pinnedSort = "manual",
     recentLimit = DEFAULT_RECENT_LIMIT,
     nextCursor = null,
     hasMore = false,
@@ -612,16 +614,9 @@ export function prepareRecentSidebarView(params: PrepareRecentSidebarViewParams)
   const effectiveOrderedPriorityIds = orderedPriorityIds && orderedPriorityIds.length > 0 ? orderedPriorityIds : basePriorityIds;
   const priorityIdSet = new Set(basePriorityIds);
 
-  const sortByRecencyDesc = (list: readonly SidebarThreadEntry[]): SidebarThreadEntry[] =>
-    [...list].sort(
-      (left, right) =>
-        sidebarRecencyTimestamp(right) - sidebarRecencyTimestamp(left) ||
-        normalizeUnixTimestampMs(right.createdAt, 0) - normalizeUnixTimestampMs(left.createdAt, 0) ||
-        left.id.localeCompare(right.id),
-    );
-
-  const filteredRecent = sortByRecencyDesc(
+  const filteredRecent = sortSidebarThreads(
     mergedRecent.filter(item => isVisibleByInstance(item) && matchesSearchInRecent(normalizedQuery, item, projectNameById)),
+    "updated_at",
   );
   const filteredById = new Map(filteredRecent.map(item => [item.id, item]));
 
@@ -636,9 +631,27 @@ export function prepareRecentSidebarView(params: PrepareRecentSidebarViewParams)
     .filter(item => priorityIdSet.has(item.id) && knownClearable.has(item.id) && !isRecentPriorityPendingState(item) && !protectedPriorityIds?.has(item.id))
     .map(item => item.id);
 
+  // 对齐旧基线 list.js:2028：以服务端 pinnedThreads 原序为主序（再补齐仅在 groups/recent 中标记 pinned: true 的兜底项），
+  // 再按 pinnedSort（默认 manual 保序，updated_at 按最近活动时间降序）排序，避免被 recentThreads 时间序覆盖。
+  const orderedPinnedCandidates: SidebarThreadEntry[] = [];
+  const seenPinnedIds = new Set<string>();
+  for (const item of pinnedThreads) {
+    if (!item?.id || seenPinnedIds.has(item.id)) continue;
+    const resolved = mergedById.get(item.id);
+    if (!resolved) continue;
+    seenPinnedIds.add(item.id);
+    orderedPinnedCandidates.push(resolved);
+  }
+  for (const item of mergedRecent) {
+    if (!pinnedIdSet.has(item.id) || seenPinnedIds.has(item.id)) continue;
+    seenPinnedIds.add(item.id);
+    orderedPinnedCandidates.push(item);
+  }
+
   const visiblePinnedThreads = showPinned
-    ? sortByRecencyDesc(
-        mergedRecent.filter(item => pinnedIdSet.has(item.id) && isVisibleByInstance(item) && matchesSearchInRecent(normalizedQuery, item, projectNameById)),
+    ? sortSidebarThreads(
+        orderedPinnedCandidates.filter(item => isVisibleByInstance(item) && matchesSearchInRecent(normalizedQuery, item, projectNameById)),
+        pinnedSort,
       )
     : [];
 
@@ -962,7 +975,8 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
     viewMode: "projects" as SidebarViewMode,
     chatsSort: "updated_at" as SidebarSortOrder,
     projectsSort: "updated_at" as SidebarSortOrder,
-    pinnedSort: "updated_at" as SidebarSortOrder,
+    // 对齐后端默认 preferences.pinned = "manual" 与旧基线 list.js:1471，默认保持服务端置顶原序
+    pinnedSort: "manual" as SidebarSortOrder,
     showPinned: false,
     prioritySort: "default" as PrioritySortMode,
     sharedPreferencesReady: false,
@@ -1127,9 +1141,15 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
           sharedPreferencesError: error,
           pendingTargets: nextPendingTargets,
           viewMode: nextViewMode,
-          chatsSort: sidebar?.chats !== undefined ? normalizeSortOrder(sidebar.chats, state.chatsSort) : state.chatsSort,
-          projectsSort: sidebar?.projects !== undefined ? normalizeSortOrder(sidebar.projects, state.projectsSort) : state.projectsSort,
-          pinnedSort: sidebar?.pinned !== undefined ? normalizeSortOrder(sidebar.pinned, state.pinnedSort) : state.pinnedSort,
+          chatsSort: sidebar?.chats !== undefined ? normalizeSortOrder(sidebar.chats, scopeChanged ? "updated_at" : state.chatsSort) : state.chatsSort,
+          projectsSort:
+            sidebar?.projects !== undefined ? normalizeSortOrder(sidebar.projects, scopeChanged ? "updated_at" : state.projectsSort) : state.projectsSort,
+          pinnedSort:
+            sidebar?.pinned !== undefined
+              ? normalizeSortOrder(sidebar.pinned, scopeChanged ? "manual" : state.pinnedSort)
+              : scopeChanged
+                ? "manual"
+                : state.pinnedSort,
           showPinned: nextShowPinned,
           prioritySort: nextPrioritySort,
           ...(ready && nextPrioritySort !== "status"

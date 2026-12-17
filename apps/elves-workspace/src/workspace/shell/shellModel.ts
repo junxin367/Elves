@@ -803,6 +803,7 @@ export interface FilterSidebarTreeParams {
   readonly collapsedProjectIds?: ReadonlySet<string> | readonly string[] | null;
   readonly pinnedSectionCollapsed?: boolean;
   readonly pinnedSectionLabel?: string;
+  readonly pinnedSort?: SidebarSortOrder;
   readonly deduplicatePinnedFromProjects?: boolean;
 }
 
@@ -872,6 +873,7 @@ export function filterAndFlattenSidebar(params: FilterSidebarTreeParams): Prepar
     collapsedProjectIds,
     pinnedSectionCollapsed = false,
     pinnedSectionLabel = "置顶",
+    pinnedSort = "manual",
     deduplicatePinnedFromProjects = true,
   } = params;
 
@@ -886,15 +888,16 @@ export function filterAndFlattenSidebar(params: FilterSidebarTreeParams): Prepar
     groupById.set(group.id, group);
   }
 
-  // 1. 过滤显式置顶会话（严格保序）
-  const scopedPinnedThreads: SidebarThreadEntry[] = [];
+  // 1. 过滤显式置顶会话，再按 preferences.pinned（默认 manual 保持后端顺序，updated_at 按最近活动时间降序）排序
+  const matchedPinnedThreads: SidebarThreadEntry[] = [];
   for (const thread of pinnedThreads) {
     const ownerGroup = thread.projectId ? (groupById.get(thread.projectId) ?? null) : null;
     const effectiveInstanceId = thread.instanceId ?? ownerGroup?.instanceId;
     if (!isInstanceAllowed(effectiveInstanceId, enabledInstanceIds, selectedInstanceIds)) continue;
     if (!matchesSidebarTitleQuery(queryLower, thread, ownerGroup)) continue;
-    scopedPinnedThreads.push(thread);
+    matchedPinnedThreads.push(thread);
   }
+  const scopedPinnedThreads = sortSidebarThreads(matchedPinnedThreads, pinnedSort);
 
   // 2. 过滤各项目分组与子会话（严格保留置顶项目与普通项目顺序）
   const scopedGroups: SidebarProjectEntry[] = [];
@@ -1786,6 +1789,21 @@ export function sidebarRecencyTimestamp(item: Pick<SidebarThreadEntry, "recencyA
     normalizeUnixTimestampMs(item.updatedAtMs, 0) ||
     normalizeUnixTimestampMs(item.updatedAt, 0) ||
     normalizeUnixTimestampMs(item.createdAt, 0)
+  );
+}
+
+/**
+ * 对齐旧基线 list.js:1506-1513（`sortThreads(items, mode)`）：
+ * - `"updated_at"`：按最近活动时间降序（`sidebarRecencyTimestamp` → `createdAt` → `id`）；
+ * - `"manual"`（默认）：严格保持服务端 `pinnedThreads` 原顺序（Codex 原生置顶顺序 → Claude → Antigravity）。
+ */
+export function sortSidebarThreads<T extends SidebarThreadEntry>(items: readonly T[], mode: SidebarSortOrder = "manual"): T[] {
+  if (mode !== "updated_at") return [...items];
+  return [...items].sort(
+    (left, right) =>
+      sidebarRecencyTimestamp(right) - sidebarRecencyTimestamp(left) ||
+      normalizeUnixTimestampMs(right.createdAt, 0) - normalizeUnixTimestampMs(left.createdAt, 0) ||
+      left.id.localeCompare(right.id),
   );
 }
 

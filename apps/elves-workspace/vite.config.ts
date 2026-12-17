@@ -213,6 +213,7 @@ export default defineConfig({
     alias: [
       { find: "@", replacement: resolve(WORKSPACE_ROOT, "./src") },
       { find: /^@elves\/ui\/styles\/(.*)$/, replacement: `${resolve(UI_PACKAGE_SRC, "styles")}/$1` },
+      { find: /^@elves\/ui\/lib\/(.*)$/, replacement: `${resolve(UI_PACKAGE_SRC, "lib")}/$1` },
       { find: "@elves/ui", replacement: resolve(UI_PACKAGE_SRC, "index.ts") },
     ],
   },

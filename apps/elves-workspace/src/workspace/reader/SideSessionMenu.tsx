@@ -1,4 +1,4 @@
-import { Badge, Button, ContextMenu, type ContextMenuItem, type ContextMenuPoint, Icon, PopoverContent, PopoverRoot, PopoverTrigger, cn } from "@elves/ui";
+import { ContextMenu, type ContextMenuItem, type ContextMenuPoint, Icon, PopoverContent, PopoverRoot, PopoverTrigger, Spinner, cn } from "@elves/ui";
 import { type MouseEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { SubagentAvatarIcon } from "../conversation/SubagentAvatarIcon";
 import {
@@ -11,6 +11,18 @@ import {
 } from "./changesModels";
 import { READER_MOBILE_BREAKPOINT_PX, formatDurationCompact } from "./readerModels";
 import type { ReaderBackgroundTaskItem, ReaderSideSessionData, ReaderSubagentItem } from "./readerTypes";
+import {
+  SIDE_MENU_EDGE_GAP_PX,
+  type SideMenuBoundsResult,
+  type SideMenuLayoutBounds,
+  type SideMenuVirtualAnchor,
+  computeSideMenuBounds,
+  detectMobileMenuDismissMode,
+  useMobileSideMenuDismiss,
+  useSideMenuBoundsPosition,
+} from "./sideSessionMenuHooks";
+
+export { SIDE_MENU_EDGE_GAP_PX, type SideMenuBoundsResult, computeSideMenuBounds };
 
 /*
  * 顶栏关联会话 / 子智能体 / 后台任务悬浮入口菜单（对齐 assets/harness/session-menu.js）：
@@ -23,30 +35,6 @@ import type { ReaderBackgroundTaskItem, ReaderSideSessionData, ReaderSubagentIte
 // 用户要求 Codex 仅使用服务模式：每秒检查一次，快照最多复用 2 秒，与正文补读同步覆盖状态变化。
 export const CODEX_SERVICE_POLL_INTERVAL_MS = 1000;
 export const CODEX_SERVICE_SNAPSHOT_TTL_MS = 2000;
-
-/** 与主会话区域及标题栏底部统一保持的 12px 间距常量 */
-export const SIDE_MENU_EDGE_GAP_PX = 12;
-
-export interface SideMenuBoundsResult {
-  readonly top: number;
-  readonly right: number;
-  readonly maxHeight: number;
-}
-
-// 用户要求菜单在主会话区域内，与标题栏底部、会话右边缘统一各距 12px；
-// 侧边标签开关只改变会话实际边界，不能改用整个窗口或按钮右边缘定位。
-export function computeSideMenuBounds(
-  mainRect: { readonly right: number; readonly bottom: number },
-  headerRect: { readonly bottom: number },
-  viewportWidth: number,
-  viewportHeight: number,
-): SideMenuBoundsResult {
-  const top = Math.max(SIDE_MENU_EDGE_GAP_PX, Math.round(headerRect.bottom + SIDE_MENU_EDGE_GAP_PX));
-  const right = Math.max(SIDE_MENU_EDGE_GAP_PX, Math.round(viewportWidth - mainRect.right + SIDE_MENU_EDGE_GAP_PX));
-  const bottomLimit = Math.min(viewportHeight, mainRect.bottom);
-  const maxHeight = Math.max(120, Math.round(bottomLimit - top - SIDE_MENU_EDGE_GAP_PX));
-  return { top, right, maxHeight };
-}
 
 // 用户要求编辑框发光描边及提示前缀与会话实时后台任务严格同步：
 // 主视图直接复用菜单同源列表，covered 侧边视图读取当前可见会话。
@@ -61,9 +49,12 @@ export function resolveVisibleBackgroundTasks(
   return primaryTasks.filter(item => item.status === "running");
 }
 
-// 统一复用 --menu-* 菜单项变量（对齐 tokens.css，避免硬编码 h-8/px-2/gap-2）
+// 统一复用 --menu-* 菜单项变量（对齐 tokens.css 与 6072e9be6 features.css:894，避免硬编码 h-8/px-2/gap-2）
 const SIDE_MENU_ITEM_CLASS =
-  "elves-focus-ring flex min-h-[var(--menu-item-height,32px)] w-full items-center gap-[var(--menu-item-gap,8px)] rounded-[6px] border-0 bg-transparent px-[var(--menu-item-padding-inline,10px)] py-[var(--menu-item-padding-block,5px)] text-left text-[length:var(--menu-font-size,13px)] text-fg cursor-pointer hover:bg-hover disabled:cursor-not-allowed disabled:opacity-50";
+  "elves-focus-ring flex min-h-[var(--menu-item-height,32px)] w-full items-center justify-between gap-[var(--menu-item-gap,8px)] rounded-[var(--radius-control,8px)] border-0 bg-transparent px-[var(--menu-item-padding-inline,10px)] py-[var(--menu-item-padding-block,5px)] text-left text-[length:var(--menu-font-size,13px)] leading-[1.4] text-fg cursor-pointer hover:bg-hover disabled:cursor-not-allowed disabled:opacity-45";
+
+const SIDE_MENU_GROUP_HEADER_CLASS =
+  "flex items-center justify-between gap-[var(--menu-item-gap,8px)] px-[var(--menu-item-padding-inline,10px)] py-[var(--menu-item-padding-block,5px)]";
 
 export interface SideSessionMenuProps {
   readonly snapshot?: SideSessionMenuSnapshot | null;
@@ -102,20 +93,6 @@ export interface SideSessionMenuProps {
   readonly onCloseSideThread?: (side: ReaderSideSessionData) => void;
   readonly onBackgroundTasksSync?: (runningTasks: ReadonlyArray<ReaderBackgroundTaskItem>) => void;
   readonly triggerClassName?: string;
-}
-
-function detectMobileMenuDismissMode(isDesktopClient: boolean, isAndroidContainer: boolean, explicitMobile?: boolean): boolean {
-  // 用户要求（2026-12-09）：手机端打开会话菜单后，点击、滑动或滚动主会话区域中菜单以外的位置均关闭会话菜单，
-  // 且不得影响从会话菜单进入子页面后返回时的原有行为，也不得因流式自动滚动、长按、双指缩放或菜单内滚动误关；
-  // PC（含缩窄的 Windows 独立客户端）保持原固定展开行为。
-  // 手机端判定与主导航一致：非独立客户端，且为 <=760px 窄屏、粗指针无悬停（兼顾手机横屏）或 Android 容器。
-  if (isDesktopClient) return false;
-  if (isAndroidContainer) return true;
-  if (typeof explicitMobile === "boolean") return explicitMobile;
-  if (typeof window === "undefined") return false;
-  const narrow = window.innerWidth <= READER_MOBILE_BREAKPOINT_PX;
-  const coarseNoHover = typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse) and (hover: none)").matches;
-  return narrow || coarseNoHover;
 }
 
 export function SideSessionMenu({
@@ -170,6 +147,15 @@ export function SideSessionMenu({
   });
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const restoreFocusOnCloseRef = useRef(false);
+  const [menuBoundsState, setMenuBoundsState] = useState<SideMenuLayoutBounds | null>(null);
+  const virtualAnchorRef = useRef<SideMenuVirtualAnchor>({
+    getBoundingClientRect: () => {
+      const triggerRect = triggerRef.current?.getBoundingClientRect();
+      if (!triggerRect) return new DOMRect(0, 0, 0, 0);
+      return new DOMRect(triggerRect.left, triggerRect.bottom, triggerRect.width, 0);
+    },
+  });
   // 用户要求进入关联页再返回仍保留菜单；按所属会话保存阅读位置，重绘和切回不能把原列表拉回顶部。
   const scrollTopByThreadRef = useRef<Map<string, number>>(new Map());
   // 用户要求关联整页叠在原菜单上；被覆盖时保留主会话身份，不能改成子页菜单，授权变化仍立即清理。
@@ -181,6 +167,16 @@ export function SideSessionMenu({
     scrollTopByThreadRef.current.clear();
     frozenSnapshotRef.current = null;
   }
+
+  // 更换授权时强制关闭常驻会话菜单，防止旧授权菜单跨身份残留。
+  const prevAuthEpochEffectRef = useRef(authEpoch);
+  useEffect(() => {
+    if (prevAuthEpochEffectRef.current !== authEpoch) {
+      prevAuthEpochEffectRef.current = authEpoch;
+      restoreFocusOnCloseRef.current = false;
+      setOpen(false);
+    }
+  }, [authEpoch, setOpen]);
 
   const effectiveSnapshot = useMemo(() => {
     if (covered && frozenSnapshotRef.current) {
@@ -222,8 +218,13 @@ export function SideSessionMenu({
     () => (subagentsEnabled ? sortSubagentsByRecent(effectiveSnapshot?.subagents ?? []) : []),
     [effectiveSnapshot?.subagents, subagentsEnabled],
   );
+  const completedSubagents = useMemo(
+    () => (subagentsEnabled ? sortSubagentsByRecent(effectiveSnapshot?.completedSubagents ?? []) : []),
+    [effectiveSnapshot?.completedSubagents, subagentsEnabled],
+  );
   const completedSubagentCount = subagentsEnabled ? (effectiveSnapshot?.completedSubagentCount ?? 0) : 0;
   const sideThreads = sideThreadsEnabled ? (effectiveSnapshot?.sideThreads ?? []) : [];
+  const hasUnreadSideThread = useMemo(() => sideThreads.some(item => resolveSideThreadStatusBadge(item).state === "unread"), [sideThreads]);
   const hasLiveTimers = isOpen && !covered && connected && (activeSubagents.length > 0 || runningTasks.length > 0);
 
   // 菜单展开且存在运行中子智能体或后台任务时，每秒更新实时耗时
@@ -248,97 +249,31 @@ export function SideSessionMenu({
     }
   }, [isOpen, snapshotThreadId]);
 
-  // 用户要求主会话区域变化后仍保持 12px 间距；分栏、标题换行及动画不一定产生窗口 resize，
-  // 因此可见时同时跟踪按钮、主会话和标题栏边界；静止不写样式，关闭、挂起及后台时取消跟踪。
-  useEffect(() => {
-    if (!isOpen || covered || typeof window === "undefined") return;
-    let rafId: number | null = null;
-    let lastKey = "";
-    const syncPosition = () => {
-      rafId = null;
-      const panel = scrollContainerRef.current?.closest?.("[data-side-session-menu-panel]") as HTMLElement | null;
-      const mainEl = triggerRef.current?.closest?.(".conversation, main") as HTMLElement | null;
-      const headerEl = triggerRef.current?.closest?.("header, .chat-header") as HTMLElement | null;
-      if (!panel || !mainEl || !headerEl) return;
-      const bounds = computeSideMenuBounds(mainEl.getBoundingClientRect(), headerEl.getBoundingClientRect(), window.innerWidth, window.innerHeight);
-      const nextKey = `${bounds.top}:${bounds.right}:${bounds.maxHeight}`;
-      if (nextKey === lastKey) return;
-      lastKey = nextKey;
-      panel.style.setProperty("--side-menu-max-height", `${bounds.maxHeight}px`);
-    };
-    const schedule = () => {
-      if (rafId !== null) return;
-      rafId = window.requestAnimationFrame(syncPosition);
-    };
-    schedule();
-    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(schedule) : null;
-    const mainEl = triggerRef.current?.closest?.(".conversation, main");
-    const headerEl = triggerRef.current?.closest?.("header, .chat-header");
-    if (observer && mainEl) observer.observe(mainEl);
-    if (observer && headerEl) observer.observe(headerEl);
-    window.addEventListener("resize", schedule, { passive: true });
-    return () => {
-      if (rafId !== null) window.cancelAnimationFrame(rafId);
-      observer?.disconnect();
-      window.removeEventListener("resize", schedule);
-    };
-  }, [covered, isOpen]);
+  useSideMenuBoundsPosition({
+    isOpen,
+    covered,
+    isDesktopClient,
+    isNarrowViewport,
+    triggerRef,
+    scrollContainerRef,
+    virtualAnchorRef,
+    onBoundsChange: setMenuBoundsState,
+  });
 
-  // 手机端：点击、滑动或滚动主会话区域中菜单以外的位置关闭会话菜单，不因流式自动滚动、长按、双指缩放、菜单内滚动或覆盖工具页误关
-  useEffect(() => {
-    if (!isOpen || !mobileDismissMode || covered || hasVisibleFullscreenTool || typeof document === "undefined") return;
-    let touchStartX = 0;
-    let touchStartY = 0;
-    let touchStartAt = 0;
-    let multiTouch = false;
+  const handleMobileDismiss = useCallback(() => {
+    setOpen(false);
+  }, [setOpen]);
 
-    const isInsideMenuOrTrigger = (target: EventTarget | null): boolean => {
-      if (!(target instanceof Node)) return false;
-      if (scrollContainerRef.current?.contains(target)) return true;
-      if (triggerRef.current?.contains(target)) return true;
-      return false;
-    };
-
-    const handlePointerDown = (event: PointerEvent) => {
-      if (hasVisibleFullscreenTool) return;
-      if (isInsideMenuOrTrigger(event.target)) return;
-      touchStartX = event.clientX;
-      touchStartY = event.clientY;
-      touchStartAt = Date.now();
-      multiTouch = false;
-    };
-
-    const handlePointerUp = (event: PointerEvent) => {
-      if (hasVisibleFullscreenTool || multiTouch) return;
-      if (isInsideMenuOrTrigger(event.target)) return;
-      const elapsed = Date.now() - touchStartAt;
-      const moved = Math.hypot(event.clientX - touchStartX, event.clientY - touchStartY);
-      // 忽略长按（>=450ms 且未明显滑动）
-      if (elapsed >= 450 && moved < 10) return;
-      setOpen(false);
-    };
-
-    const handleTouchStart = (event: TouchEvent) => {
-      if (event.touches.length > 1) multiTouch = true;
-    };
-
-    const handleWheel = (event: WheelEvent) => {
-      if (event.ctrlKey || hasVisibleFullscreenTool) return;
-      if (isInsideMenuOrTrigger(event.target)) return;
-      setOpen(false);
-    };
-
-    document.addEventListener("pointerdown", handlePointerDown, true);
-    document.addEventListener("pointerup", handlePointerUp, true);
-    document.addEventListener("touchstart", handleTouchStart, { capture: true, passive: true });
-    document.addEventListener("wheel", handleWheel, { capture: true, passive: true });
-    return () => {
-      document.removeEventListener("pointerdown", handlePointerDown, true);
-      document.removeEventListener("pointerup", handlePointerUp, true);
-      document.removeEventListener("touchstart", handleTouchStart, true);
-      document.removeEventListener("wheel", handleWheel, true);
-    };
-  }, [covered, hasVisibleFullscreenTool, isOpen, mobileDismissMode, setOpen]);
+  useMobileSideMenuDismiss({
+    isOpen,
+    mobileDismissMode,
+    covered,
+    hasVisibleFullscreenTool,
+    triggerRef,
+    scrollContainerRef,
+    restoreFocusOnCloseRef,
+    onDismiss: handleMobileDismiss,
+  });
 
   // 用户要求 PC 保持常驻展开；手机端从菜单进入子页面及返回同样保持展开，但点击、滑动或滚动主会话区域中菜单以外的位置应关闭。
   const handleMenuSubpageNavigate = (action?: () => void) => {
@@ -402,98 +337,128 @@ export function SideSessionMenu({
         : "持久侧边列表尚未完整，请重新读取。"
       : null;
 
-  // 用户要求 PC 布局（宽于 760px）不显示浏览器；手机保留，跨断点缩放时由现有 resize 重渲染同步。
+  // 用户要求 PC 布局（宽于 760px）顶部只展示变更与文件（无浏览器与固定后台任务行，运行中后台任务独立成组）；
+  // 手机窄屏（<=760px）保留浏览器与后台任务入口（对齐 6072e9be6 session-menu.js:775-783）。
   const showMobileBrowserItem = Boolean(onOpenBrowser && !isDesktopClient && isNarrowViewport);
+  const showMobileTaskRecordsItem = Boolean(onOpenTaskRecords && isNarrowViewport && hasSelectedThread);
+  const isMacPlatform =
+    typeof navigator !== "undefined" &&
+    /Mac/i.test((navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData?.platform || navigator.platform || "");
+  const createSideTitle = !isNarrowViewport ? `新建侧边会话（${isMacPlatform ? "⌘⌥S" : "Ctrl+Alt+S"}）` : "新建侧边会话";
 
   return (
     <>
       <PopoverRoot
         open={isOpen}
-        onOpenChange={nextOpen => {
-          // PC 保持常驻展开（仅允许由触发按钮显式切换或受控外部同步关闭）；手机端由主区域外点监听与触发按钮控制
-          if (!nextOpen && !mobileDismissMode && controlledOpen === undefined) {
-            setUncontrolledOpen(false);
-            onOpenChange?.(false);
+        modal={false}
+        onOpenChange={(nextOpen, eventDetails) => {
+          if (nextOpen) {
+            restoreFocusOnCloseRef.current = false;
+            setOpen(true);
             return;
           }
-          setOpen(nextOpen);
+          // 用户要求（product-behavior.md#会话菜单的展开状态）：
+          // - PC 保持常驻展开：点击工具、正文、侧栏、右侧标签页或页面空白均不自动收起，也不拦截原操作；
+          // - 手机端进入全屏子页及点击子页内容/返回按钮同样保持展开，仅在主会话未被覆盖时由上方外点/滑动监听关闭；
+          // - Base UI 自动触发的 outside-press / focus-out 一律拦截，仅放行再次点击四宫格图标或菜单内按 Esc。
+          const reason = eventDetails?.reason;
+          if (reason === "trigger-press") {
+            restoreFocusOnCloseRef.current = false;
+            setOpen(false);
+            return;
+          }
+          if (reason === "escape-key") {
+            const panel = scrollContainerRef.current?.closest?.("[data-side-session-menu-panel]");
+            const active = typeof document !== "undefined" ? document.activeElement : null;
+            const focusInside = Boolean(active && (panel?.contains(active) || triggerRef.current?.contains(active)));
+            if (focusInside && !sideCtxMenu.open) {
+              restoreFocusOnCloseRef.current = true;
+              setOpen(false);
+              return;
+            }
+          }
+          eventDetails?.cancel?.();
         }}
       >
         <PopoverTrigger
           render={
-            <Button
+            <button
               ref={triggerRef}
-              variant="ghost"
-              size="sm"
-              compact
+              id="open-session-tools"
+              type="button"
+              data-action="open-session-tools"
+              data-has-background-tasks={runningTasks.length > 0 ? "true" : "false"}
+              data-has-unread-side-thread={hasUnreadSideThread ? "true" : "false"}
               aria-label={activeBadgeCount > 0 ? `会话菜单（${activeBadgeCount} 项进行中）` : "会话菜单"}
-              title="关联会话、子智能体与后台任务"
-              className={cn("relative h-7 min-h-7 min-w-7 px-1.5", triggerClassName)}
+              aria-haspopup="menu"
+              aria-expanded={isOpen}
+              title="会话菜单"
+              className={cn(
+                "session-tools-trigger elves-focus-ring relative inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-[8px] border-0 bg-transparent p-0 text-muted transition-colors hover:bg-hover hover:text-fg aria-[expanded=true]:bg-hover aria-[expanded=true]:text-fg",
+                hasUnreadSideThread && "has-unread-side-thread",
+                runningTasks.length > 0 && "has-background-tasks",
+                triggerClassName,
+              )}
             >
-              <Icon name="menu" size={18} />
-              {activeBadgeCount > 0 ? (
-                <Badge variant="accent" size="sm" className="ml-0.5 h-4 px-1 text-[0.71429rem]">
-                  {activeBadgeCount}
-                </Badge>
-              ) : null}
-            </Button>
+              {/* 用户要求 #open-session-tools 固定使用旧基线四宫格 tools 图标（18px），未读侧边会话在左下角显示蓝点、活跃后台任务在右上角显示呼吸角标。 */}
+              <Icon name="tools" className="size-[18px]" />
+            </button>
           }
         />
 
         <PopoverContent
+          positionerAnchor={virtualAnchorRef.current}
           side="bottom"
           align="end"
           sideOffset={SIDE_MENU_EDGE_GAP_PX}
+          initialFocus={false}
+          finalFocus={() => restoreFocusOnCloseRef.current}
           data-side-session-menu-panel="true"
-          className="w-[300px] p-[var(--menu-padding,4px)]"
+          style={menuBoundsState ? { width: `${menuBoundsState.width}px` } : undefined}
+          className="session-related-menu w-[300px] max-w-[calc(100vw-16px)] rounded-[var(--radius-popup,12px)] border border-line bg-bg p-[var(--menu-padding,4px)]"
         >
           <div
             ref={scrollContainerRef}
             onScroll={event => {
               scrollTopByThreadRef.current.set(snapshotThreadId, event.currentTarget.scrollTop);
             }}
-            className="flex max-h-[var(--side-menu-max-height,min(480px,78dvh))] flex-col gap-1 overflow-y-auto overscroll-contain"
+            style={menuBoundsState ? { maxHeight: `${menuBoundsState.maxHeight}px` } : undefined}
+            className="flex max-h-[var(--side-menu-max-height,min(480px,78dvh))] flex-col overflow-y-auto overscroll-contain"
             data-side-session-menu="true"
           >
-            {/* 1. 顶部快捷工具区 */}
-            {onOpenChanges || onOpenFiles || showMobileBrowserItem || onOpenTaskRecords ? (
-              <div className="flex flex-col gap-0.5 border-b border-line pb-1">
+            {/* 1. 顶部快捷工具区（对齐 6072e9be6 session-menu.js:775-784：纯文字左对齐无左侧图标） */}
+            {onOpenChanges || onOpenFiles || showMobileBrowserItem || showMobileTaskRecordsItem ? (
+              <div className="flex flex-col">
                 {onOpenChanges ? (
                   <button type="button" data-menu-key="changes" onClick={() => handleMenuSubpageNavigate(onOpenChanges)} className={SIDE_MENU_ITEM_CLASS}>
-                    <Icon name="gitBranch" size="1em" className="text-muted" />
-                    <span className="flex-1 truncate">变更</span>
+                    <span className="min-w-0 flex-1 truncate">变更</span>
                   </button>
                 ) : null}
                 {onOpenFiles ? (
                   <button type="button" data-menu-key="files" onClick={() => handleMenuSubpageNavigate(onOpenFiles)} className={SIDE_MENU_ITEM_CLASS}>
-                    <Icon name="folder" size="1em" className="text-muted" />
-                    <span className="flex-1 truncate">文件</span>
+                    <span className="min-w-0 flex-1 truncate">文件</span>
                   </button>
                 ) : null}
                 {showMobileBrowserItem ? (
                   <button type="button" data-menu-key="browser" onClick={() => handleMenuSubpageNavigate(onOpenBrowser)} className={SIDE_MENU_ITEM_CLASS}>
-                    <Icon name="globe" size="1em" className="text-muted" />
-                    <span className="flex-1 truncate">浏览器</span>
+                    <span className="min-w-0 flex-1 truncate">浏览器</span>
                   </button>
                 ) : null}
                 {/* 用户要求窄屏会话菜单的原“任务记录”统一改名为“后台任务”，紧随“浏览器”并保留原有会话与能力条件（menuKey 保留兼容）。 */}
-                {onOpenTaskRecords ? (
+                {showMobileTaskRecordsItem ? (
                   <button type="button" data-menu-key="records" onClick={() => handleMenuSubpageNavigate(onOpenTaskRecords)} className={SIDE_MENU_ITEM_CLASS}>
-                    <Icon name="clock" size="1em" className="text-muted" />
-                    <span className="flex-1 truncate">后台任务</span>
+                    <span className="min-w-0 flex-1 truncate">后台任务</span>
                   </button>
                 ) : null}
               </div>
             ) : null}
 
-            {/* 2. 运行中后台任务分组 */}
+            {/* 2. 运行中后台任务分组（仅存在运行中后台任务时展示） */}
             {runningTasks.length > 0 ? (
-              <section aria-label="后台任务" className="flex flex-col gap-0.5 border-b border-line pb-1">
-                <div className="flex items-center justify-between px-[var(--menu-item-padding-inline,10px)] py-0.5">
-                  <span className="text-[length:var(--menu-description-font-size,11px)] font-semibold text-muted">后台任务</span>
-                  <Badge variant="info" size="sm">
-                    {runningTasks.length}
-                  </Badge>
+              <section aria-label="后台任务" className="mt-[var(--menu-padding,4px)] flex flex-col border-t border-line pt-[var(--menu-padding,4px)]">
+                <div className={SIDE_MENU_GROUP_HEADER_CLASS}>
+                  <span className="text-[length:var(--menu-description-font-size,11px)] font-medium text-muted">后台任务</span>
+                  <span className="font-mono text-[length:var(--menu-description-font-size,11px)] text-muted tabular-nums">{runningTasks.length}</span>
                 </div>
                 {runningTasks.map(task => {
                   const elapsed = computeLiveElapsedMs(task, nowMs, loadedAtMs);
@@ -505,7 +470,6 @@ export function SideSessionMenu({
                       onClick={() => handleMenuSubpageNavigate(() => onOpenTask?.(task))}
                       className={SIDE_MENU_ITEM_CLASS}
                     >
-                      <Icon name="terminal" size="1em" className="text-info" />
                       <span className="min-w-0 flex-1 truncate" title={task.name || task.command || "后台任务"}>
                         {task.name || task.command || "后台任务"}
                       </span>
@@ -523,19 +487,32 @@ export function SideSessionMenu({
             <section
               aria-label="子智能体"
               aria-disabled={!subagentsEnabled ? "true" : undefined}
-              className={cn("flex flex-col gap-0.5 border-b border-line pb-1", !subagentsEnabled && "opacity-50")}
+              className={cn("mt-[var(--menu-padding,4px)] flex flex-col border-t border-line pt-[var(--menu-padding,4px)]", !subagentsEnabled && "opacity-45")}
             >
-              <div className="flex items-center justify-between px-[var(--menu-item-padding-inline,10px)] py-0.5">
-                <span className="text-[length:var(--menu-description-font-size,11px)] font-semibold text-muted">子智能体</span>
+              <div
+                onClick={
+                  subagentsEnabled
+                    ? () => {
+                        setSubagentsExpanded(v => !v);
+                      }
+                    : undefined
+                }
+                className={cn(SIDE_MENU_GROUP_HEADER_CLASS, subagentsEnabled && "cursor-pointer")}
+              >
+                <span className="text-[length:var(--menu-description-font-size,11px)] font-medium text-muted">子智能体</span>
                 {subagentsEnabled ? (
                   <button
                     type="button"
                     aria-expanded={subagentsExpanded}
                     aria-label={subagentsExpanded ? "收起子智能体" : "展开子智能体"}
-                    onClick={() => setSubagentsExpanded(v => !v)}
-                    className="elves-focus-ring inline-grid h-5 w-5 place-items-center rounded-[4px] border-0 bg-transparent text-muted cursor-pointer hover:bg-hover hover:text-fg"
+                    title={subagentsExpanded ? "收起子智能体" : "展开子智能体"}
+                    onClick={event => {
+                      event.stopPropagation();
+                      setSubagentsExpanded(v => !v);
+                    }}
+                    className="elves-focus-ring inline-grid size-[1.25em] place-items-center border-0 bg-transparent p-0 text-[length:var(--menu-description-font-size,11px)] text-muted cursor-pointer"
                   >
-                    <Icon name={subagentsExpanded ? "chevronDown" : "chevronRight"} size="1em" />
+                    <Icon name="chevronDown" size="1em" className={cn("transition-transform duration-120", !subagentsExpanded && "-rotate-90")} />
                   </button>
                 ) : null}
               </div>
@@ -552,15 +529,17 @@ export function SideSessionMenu({
                         onClick={() => handleMenuSubpageNavigate(() => onOpenSubagent?.(agent))}
                         className={SIDE_MENU_ITEM_CLASS}
                       >
-                        {/* 用户要求（6072e9be6 shell.js:808,957）：会话菜单运行中子智能体行前复用与正文卡片同源的 12 色几何图标，并带 6s 轻缓自旋。 */}
-                        <SubagentAvatarIcon
-                          name={agent.name || agent.title || agent.id}
-                          running={st.pulsing || agent.status === "active"}
-                          colorOverride={agent.colorToken}
-                          className="h-4 w-4"
-                        />
-                        <span className="min-w-0 flex-1 truncate" title={agent.name || agent.title || "子智能体"}>
-                          {agent.name || agent.title || "子智能体"}
+                        <span className="flex min-w-0 flex-1 items-center gap-[var(--menu-item-gap,8px)]">
+                          {/* 用户要求（6072e9be6 shell.js:808,957）：会话菜单运行中子智能体行前复用与正文卡片同源的 12 色几何图标，并带 6s 轻缓自旋。 */}
+                          <SubagentAvatarIcon
+                            name={agent.name || agent.title || agent.id}
+                            running={st.pulsing || agent.status === "active"}
+                            colorOverride={agent.colorToken}
+                            className="h-4 w-4"
+                          />
+                          <span className="min-w-0 flex-1 truncate" title={agent.name || agent.title || "子智能体"}>
+                            {agent.name || agent.title || "子智能体"}
+                          </span>
                         </span>
                         <span className="shrink-0 font-mono text-[length:var(--menu-description-font-size,11px)] text-muted tabular-nums">{st.label}</span>
                       </button>
@@ -574,9 +553,20 @@ export function SideSessionMenu({
                       disabled={!onOpenSubagentsList}
                       aria-label={`查看子智能体列表（${completedSubagentCount} 完成）`}
                       onClick={() => handleMenuSubpageNavigate(onOpenSubagentsList)}
-                      className={cn(SIDE_MENU_ITEM_CLASS, "text-fg-secondary")}
+                      className={cn(SIDE_MENU_ITEM_CLASS, "justify-start text-fg-secondary")}
                     >
-                      <Icon name="check" size="1em" className="text-success-text" />
+                      {completedSubagents.length > 0 ? (
+                        <span aria-hidden="true" className="inline-flex shrink-0 items-center gap-0.5">
+                          {completedSubagents.slice(0, 4).map(item => (
+                            <SubagentAvatarIcon
+                              key={item.id}
+                              name={item.name || item.title || item.id}
+                              colorOverride={item.colorToken}
+                              className="h-3.5 w-3.5"
+                            />
+                          ))}
+                        </span>
+                      ) : null}
                       <span className="flex-1 truncate">{completedSubagentCount} 完成</span>
                     </button>
                   ) : null}
@@ -588,10 +578,6 @@ export function SideSessionMenu({
                     >
                       {subagentDegradedMessage}
                     </p>
-                  ) : activeSubagents.length === 0 && completedSubagentCount === 0 && hasSelectedThread ? (
-                    <p className="m-0 px-[var(--menu-item-padding-inline,10px)] py-1 text-[length:var(--menu-description-font-size,11px)] text-muted">
-                      暂无子智能体
-                    </p>
                   ) : null}
                 </>
               ) : null}
@@ -602,20 +588,23 @@ export function SideSessionMenu({
             <section
               aria-label="侧边会话"
               aria-disabled={!sideThreadsEnabled ? "true" : undefined}
-              className={cn("flex flex-col gap-0.5", !sideThreadsEnabled && "opacity-50")}
+              className={cn(
+                "mt-[var(--menu-padding,4px)] flex flex-col border-t border-line pt-[var(--menu-padding,4px)]",
+                !sideThreadsEnabled && "opacity-45",
+              )}
             >
-              <div className="flex items-center justify-between px-[var(--menu-item-padding-inline,10px)] py-0.5">
-                <span className="text-[length:var(--menu-description-font-size,11px)] font-semibold text-muted">侧边会话</span>
+              <div className={SIDE_MENU_GROUP_HEADER_CLASS}>
+                <span className="text-[length:var(--menu-description-font-size,11px)] font-medium text-muted">侧边会话</span>
                 <button
                   type="button"
                   disabled={!canCreateSide}
                   aria-label="新建侧边会话"
-                  title="新建侧边会话（Ctrl+Alt+S）"
+                  title={createSideTitle}
                   onClick={() => {
                     if (!canCreateSide) return;
                     handleMenuSubpageNavigate(onCreateSideThread);
                   }}
-                  className="elves-focus-ring inline-grid h-6 w-6 place-items-center rounded-[5px] border-0 bg-transparent text-muted cursor-pointer hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-45"
+                  className="elves-focus-ring inline-grid size-[1.25em] place-items-center border-0 bg-transparent p-0 text-[length:var(--menu-description-font-size,11px)] text-muted cursor-pointer hover:text-fg disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   <Icon name="plus" size="1em" />
                 </button>
@@ -625,23 +614,46 @@ export function SideSessionMenu({
                 <>
                   {sideThreads.map(item => {
                     const badge = resolveSideThreadStatusBadge(item);
+                    const sideTitle = item.title || "新建侧边会话";
                     return (
                       <button
                         key={item.threadId}
                         type="button"
                         data-state={badge.state}
+                        aria-label={badge.state !== "idle" ? `${sideTitle}，${badge.label}` : sideTitle}
+                        title={badge.state !== "idle" ? `${sideTitle}，${badge.label}` : sideTitle}
                         onContextMenu={event => openSideContext(event, item)}
                         onClick={() => handleMenuSubpageNavigate(() => onOpenSideThread?.(item))}
                         className={SIDE_MENU_ITEM_CLASS}
                       >
-                        <Icon name="sidebar" size="1em" className="text-muted" />
-                        <span className="min-w-0 flex-1 truncate" title={item.title || "侧边会话"}>
-                          {item.title || "侧边会话"}
-                        </span>
-                        {badge.state !== "idle" ? (
-                          <Badge variant={badge.tone} size="sm" dot={badge.state === "active" || badge.state === "unread"}>
-                            {badge.label}
-                          </Badge>
+                        <span className="min-w-0 flex-1 truncate">{sideTitle}</span>
+                        {badge.state === "unread" ? (
+                          <span
+                            role="img"
+                            aria-label={badge.label}
+                            title={badge.label}
+                            className="h-[6px] w-[6px] shrink-0 rounded-full bg-[var(--accent-indicator)]"
+                          />
+                        ) : badge.state === "active" ? (
+                          <Spinner size={12} aria-label={badge.label} className="shrink-0 text-[color:var(--session-status-active,var(--accent-indicator))]" />
+                        ) : badge.state === "error" ? (
+                          <Icon name="errorCircle" size={14} className="shrink-0 text-danger" />
+                        ) : badge.state !== "idle" ? (
+                          <span
+                            role="img"
+                            aria-label={badge.label}
+                            title={badge.label}
+                            className={cn(
+                              "h-[6px] w-[6px] shrink-0 rounded-full",
+                              badge.tone === "warning"
+                                ? "bg-warning-text"
+                                : badge.tone === "danger"
+                                  ? "bg-danger"
+                                  : badge.tone === "info"
+                                    ? "bg-[var(--session-status-scheduled,var(--accent-indicator))]"
+                                    : "bg-[var(--session-status-reply,var(--text-secondary))]",
+                            )}
+                          />
                         ) : null}
                       </button>
                     );
@@ -653,10 +665,6 @@ export function SideSessionMenu({
                       className="m-0 px-[var(--menu-item-padding-inline,10px)] py-1 text-[length:var(--menu-description-font-size,11px)] text-warning-text"
                     >
                       {sideDegradedMessage}
-                    </p>
-                  ) : sideThreads.length === 0 && hasSelectedThread ? (
-                    <p className="m-0 px-[var(--menu-item-padding-inline,10px)] py-1 text-[length:var(--menu-description-font-size,11px)] text-muted">
-                      暂无侧边会话
                     </p>
                   ) : null}
                 </>

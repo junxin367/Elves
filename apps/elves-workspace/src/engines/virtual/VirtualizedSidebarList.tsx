@@ -683,8 +683,8 @@ export function VirtualizedSidebarList({
                   onClick={event => handleRowActivateClick(event, () => onToggleProject?.(item.projectId, !item.collapsed, item))}
                   onKeyDown={event => handleRowKeyDown(event, virtualRow.index, item)}
                   className={cn(
-                    // 对齐 6072e9be6 layout.css:267：项目行固定 32px 高、内边距左右 8px、12px/20px 常规字重。
-                    "elves-focus-ring flex h-[32px] min-h-[32px] w-full cursor-pointer select-none [-webkit-user-select:none] items-center justify-between gap-2 rounded-[var(--radius-control,8px)] border-0 bg-transparent px-2 py-0 text-left text-[length:var(--control-font-size-sm,12px)] font-normal leading-[20px] text-fg hover:bg-[var(--sidebar-row-highlight,var(--hover))]",
+                    // 对齐 6072e9be6 layout.css:267：项目行固定 32px 高、左 8px 右 0（行尾 34px 槽位与下方会话行对齐）、12px/20px 常规字重。
+                    "elves-focus-ring flex h-[32px] min-h-[32px] w-full cursor-pointer select-none [-webkit-user-select:none] items-center justify-between gap-2 rounded-[var(--radius-control,8px)] border-0 bg-transparent py-0 pl-2 pr-0 text-left text-[length:var(--control-font-size-sm,12px)] font-normal leading-[20px] text-fg hover:bg-[var(--sidebar-row-highlight,var(--hover))]",
                     isSelected && "bg-[var(--sidebar-row-highlight,var(--hover))]",
                   )}
                 >
@@ -742,9 +742,7 @@ export function VirtualizedSidebarList({
                 ) : (
                   <>
                     <span className="min-w-0 flex-1 truncate">{resolveThreadTitle(item.thread)}</span>
-                    {isUnread ? (
-                      <span aria-label="未读" className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent-indicator,var(--accent-solid))]" />
-                    ) : null}
+                    {isUnread ? <span aria-label="未读" className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#3076df]" /> : null}
                   </>
                 )}
               </div>

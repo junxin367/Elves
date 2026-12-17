@@ -429,7 +429,6 @@ function QueuedMessageRow({
               onOpenChange={setMoreMenuOpen}
               items={menuItems}
               side="top"
-              align="end"
               menuWidth={112}
               popupAutoWidth
               trigger={

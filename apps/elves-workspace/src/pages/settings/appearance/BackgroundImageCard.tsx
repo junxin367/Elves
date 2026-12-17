@@ -98,7 +98,7 @@ function SelectedCheckBadge({ visible }: { visible: boolean }) {
   );
 }
 
-// 用户特定要求（2026-12-17）：背景图片透明度为纯数字输入（不显示滑块），默认 40%（范围 1～100%），
+// 用户特定要求（2026-12-17）：背景图片透明度为纯数字输入（不显示滑块），默认 30%（范围 1～100%），
 // 统一接入 120px 带单位数字框并在「无背景」时禁用，配合 0 位移预留错误槽防止挤压。
 function BackgroundOpacityRow({ value, disabled, onChange }: { value: number; disabled: boolean; onChange: (nextOpacity: number) => void }) {
   const bounds = APPEARANCE_BOUNDS.backgroundOpacity;
@@ -208,7 +208,7 @@ function useBackgroundFileActions(
  * - 「图片」与自带背景画廊融合为单一区块，移除重复的「上传 / 移除」行：首格「无背景」一键关闭底图，中间为内置自带背景（默认选中「晴雾波纹」），
  *   末尾为本地图片槽（未上传时点击上传 PNG/JPG/WebP/GIF，上传后原地展示缩略图、文件名与右上角独立删除按钮，删除后恢复上传入口）；
  * - 选中态统一使用 1px 单线内描边（对齐 ThemeModeCards 与 DESIGN.md 第 42.2 条），自定义卡片采用兄弟按钮结构避免点击歧义（DESIGN.md 第 61 条）；
- * - 下方保留透明度数字框（默认 40%）与图片铺法 Select，以及卡片外 0 位移预留错误槽。
+ * - 下方保留透明度数字框（默认 30%）与图片铺法 Select，以及卡片外 0 位移预留错误槽。
  */
 export function BackgroundImageCard({ bridge, appearanceState, externalBusy = false, onBusyChange, onAppearanceUpdated, className }: BackgroundImageCardProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);

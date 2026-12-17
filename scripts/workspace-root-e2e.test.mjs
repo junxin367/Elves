@@ -1401,26 +1401,149 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
         assert.deepEqual(desktopInfo.routes, ["sessions", "remote-access", "settings"]);
         assert.equal(desktopInfo.hasLogout, false, "桌面本机端不显示退出登录按钮");
 
-        // 切换深色主题 + 自定义背景图验证透明背景层与零报错
+        // 选中一条真实项目会话以便同时验证对话正文、桌面会话主菜单与手机端全屏阅读器覆盖层
+        await waitFor(
+          ctx.cdp,
+          `Array.from(document.querySelectorAll('[data-workspace-sidebar="true"] span')).some(el => el.textContent?.trim() === "重构验收对话")`,
+          { label: "侧栏会话列表就绪" },
+        );
+        await ctx.cdp.eval(
+          `Array.from(document.querySelectorAll('[data-workspace-sidebar="true"] span')).find(el => el.textContent?.trim() === "重构验收对话")?.click()`,
+        );
+        await waitFor(ctx.cdp, `document.getElementById("thread-title")?.textContent?.includes("重构验收对话")`, { label: "打开已选会话" });
+
+        // 验证真实启动背景预设与布局几何（防止遗留命令式 .remote-background-layer 把顶栏和正文挤出视口）
         const bgCheck = await ctx.cdp.eval(`(() => {
           document.documentElement.dataset.theme = "dark";
           document.documentElement.style.colorScheme = "dark";
-          document.documentElement.dataset.hasBackground = "true";
           const img = document.getElementById("remote-background");
-          if (img) {
-            img.src = ${JSON.stringify(ONE_PIXEL_PNG_DATA_URL)};
-            img.hidden = false;
-            img.style.opacity = "0.2";
-          }
           const appBg = getComputedStyle(document.querySelector('[data-slot="elves-workspace-app"]')).backgroundColor;
-          return { theme: document.documentElement.dataset.theme, hasBg: document.documentElement.dataset.hasBackground, imgHidden: img?.hidden, appBg };
+          const headerRect = document.querySelector(".conversation-header")?.getBoundingClientRect();
+          const paneRect = document.querySelector(".conversation-pane")?.getBoundingClientRect();
+          const sidebarFirst = document.querySelector("#session-sidebar")?.firstElementChild?.getBoundingClientRect();
+          const legacyLayers = document.querySelectorAll("img.remote-background-layer").length;
+          return {
+            theme: document.documentElement.dataset.theme,
+            hasBg: document.documentElement.dataset.hasBackground,
+            imgHidden: img?.hidden,
+            imgSrc: img?.getAttribute("src") || "",
+            appBg,
+            legacyLayers,
+            headerTop: Math.round(headerRect?.top ?? -1),
+            paneHeight: Math.round(paneRect?.height ?? 0),
+            sidebarFirstTop: Math.round(sidebarFirst?.top ?? -1),
+          };
         })()`);
         assert.equal(bgCheck.theme, "dark");
-        assert.equal(bgCheck.hasBg, "true");
+        assert.equal(bgCheck.hasBg, "true", "默认内置背景应经真实 syncRemoteBackground 生效");
         assert.equal(bgCheck.imgHidden, false);
-        assert.equal(bgCheck.appBg, "rgba(0, 0, 0, 0)", "启用自定义背景图后主工作区容器应透明以透出底图");
+        assert.ok(bgCheck.imgSrc.includes("/backgrounds/"), `顶层背景图应指向内置背景资源，实际为: ${bgCheck.imgSrc}`);
+        assert.equal(bgCheck.appBg, "rgba(0, 0, 0, 0)", "启用背景图后主工作区容器应透明以透出底图");
+        assert.equal(bgCheck.legacyLayers, 0, "桌面端容器内不得存在遗留 img.remote-background-layer");
+        assert.ok(bgCheck.headerTop >= 0 && bgCheck.headerTop < 40, `会话顶栏应位于顶部而非被挤到底部，实际 top=${bgCheck.headerTop}`);
+        assert.ok(bgCheck.paneHeight > 400, `会话正文区应占据主内容高度，实际 height=${bgCheck.paneHeight}`);
+        assert.ok(bgCheck.sidebarFirstTop >= 0 && bgCheck.sidebarFirstTop < 40, `侧边栏内容应贴顶排布，实际 top=${bgCheck.sidebarFirstTop}`);
 
-        // 切回浅色主题并切到手机 390×844 视口验证响应式渲染无溢出/报错
+        // 验证通用菜单 65% / 35% 水平展开方向及动态重算（含模型菜单与侧栏筛选菜单）
+        const modelBtnExists = await ctx.cdp.eval(`Boolean(document.querySelector('#model-button'))`);
+        if (modelBtnExists) {
+          await ctx.cdp.clickSelector("#model-button");
+          await waitFor(ctx.cdp, `Boolean(document.querySelector('[data-role="composer-model-effort-menu"]'))`, { label: "打开模型菜单" });
+          const modelMenuAlign = await ctx.cdp.eval(`(() => {
+            const btn = document.querySelector("#model-button");
+            const popup = document.querySelector('[data-role="composer-model-effort-menu"]');
+            const positioner = popup?.parentElement;
+            const rect = btn?.getBoundingClientRect();
+            const vv = window.visualViewport;
+            const viewLeft = vv ? vv.offsetLeft : 0;
+            const viewWidth = vv ? vv.width : window.innerWidth;
+            const centerX = rect ? (rect.left + rect.right) / 2 : 0;
+            const expectedAlign = centerX < viewLeft + viewWidth * 0.65 ? "start" : "end";
+            return { align: positioner?.getAttribute("data-align") || "", expectedAlign, centerX: Math.round(centerX), boundary: Math.round(viewLeft + viewWidth * 0.65) };
+          })()`);
+          assert.equal(
+            modelMenuAlign.align,
+            modelMenuAlign.expectedAlign,
+            `模型菜单应遵循 65%/35% 水平展开方向（centerX=${modelMenuAlign.centerX}, boundary=${modelMenuAlign.boundary}）`,
+          );
+          await ctx.cdp.clickSelector("#model-button");
+          await waitFor(ctx.cdp, `!document.querySelector('[data-role="composer-model-effort-menu"]')`, { label: "关闭模型菜单" });
+        }
+
+        // 桌面端打开顶栏会话菜单，验证基线 SideSessionMenu 颜色（var(--bg)）、300px/12px 定位与 PC 常驻不自动收起逻辑
+        await ctx.cdp.clickSelector("#open-session-tools");
+        await waitFor(ctx.cdp, `Boolean(document.querySelector('[data-side-session-menu-panel="true"]'))`, { label: "打开桌面会话主菜单" });
+        await new Promise(r => setTimeout(r, 80));
+        const desktopSideMenu = await ctx.cdp.eval(`(() => {
+          const panel = document.querySelector('[data-side-session-menu-panel="true"]');
+          const conv = document.querySelector(".conversation");
+          const header = document.querySelector(".conversation-header");
+          const pr = panel?.getBoundingClientRect();
+          const cr = conv?.getBoundingClientRect();
+          const hr = header?.getBoundingClientRect();
+          const panelBg = panel ? getComputedStyle(panel).backgroundColor : "";
+          const bodyBg = getComputedStyle(document.body).backgroundColor;
+          return {
+            width: Math.round(pr?.width ?? 0),
+            rightGap: pr && cr ? Math.round(cr.right - pr.right) : -1,
+            topGap: pr && hr ? Math.round(pr.top - hr.bottom) : -1,
+            panelBg,
+            bodyBg,
+            hasChanges: Boolean(panel?.querySelector('[data-menu-key="changes"]')),
+            hasFiles: Boolean(panel?.querySelector('[data-menu-key="files"]')),
+            hasDesktopRecordsRow: Boolean(panel?.querySelector('[data-menu-key="records"]')),
+            hasSubagentsSection: Boolean(panel?.querySelector('section[aria-label="子智能体"]')),
+            hasSideSection: Boolean(panel?.querySelector('section[aria-label="侧边会话"]')),
+            hasCreateSideBtn: Boolean(panel?.querySelector('button[aria-label="新建侧边会话"]')),
+          };
+        })()`);
+        assert.equal(desktopSideMenu.width, 300, `桌面端会话主菜单默认宽 300px，实际=${desktopSideMenu.width}`);
+        assert.ok(Math.abs(desktopSideMenu.rightGap - 12) <= 2, `会话主菜单右边缘应距主会话右边缘 12px，实际=${desktopSideMenu.rightGap}`);
+        assert.ok(Math.abs(desktopSideMenu.topGap - 12) <= 2, `会话主菜单顶部应距标题栏底边 12px，实际=${desktopSideMenu.topGap}`);
+        assert.equal(
+          desktopSideMenu.panelBg,
+          desktopSideMenu.bodyBg,
+          `会话主菜单背景色应与主画布 var(--bg) 一致（body=${desktopSideMenu.bodyBg}），实际=${desktopSideMenu.panelBg}`,
+        );
+        assert.equal(desktopSideMenu.hasChanges, true);
+        assert.equal(desktopSideMenu.hasFiles, true);
+        assert.equal(desktopSideMenu.hasDesktopRecordsRow, false, "桌面端会话菜单顶部不展示手机专用后台任务行");
+        assert.equal(desktopSideMenu.hasSubagentsSection, true);
+        assert.equal(desktopSideMenu.hasSideSection, true);
+        assert.equal(desktopSideMenu.hasCreateSideBtn, true);
+        // PC 点击菜单项「文件」与正文区空白后，常驻会话菜单必须保持展开（仅再次点击四宫格图标才关闭）
+        // 桌面端核验：主会话顶栏 #open-sidebar 汉堡开关可见且无悬浮分栏图标，深色主题 --permission-elevated-color 生效
+        const desktopSidebarAndTokenCheck = await ctx.cdp.eval(`(() => {
+          const openBtn = document.querySelector(".conversation-header #open-sidebar");
+          const openRect = openBtn?.getBoundingClientRect();
+          const floater = document.querySelector('[data-slot="sidebar-toggle-floater"]');
+          const elevatedDark = getComputedStyle(document.documentElement).getPropertyValue("--permission-elevated-color").trim();
+          return {
+            hasOpenSidebarInHeader: Boolean(openBtn && openRect && openRect.width >= 30 && openRect.height >= 30),
+            hasFloater: Boolean(floater),
+            elevatedDark,
+          };
+        })()`);
+        assert.equal(desktopSidebarAndTokenCheck.hasOpenSidebarInHeader, true, "桌面端主会话顶栏最左必须渲染 #open-sidebar 按钮");
+        assert.equal(desktopSidebarAndTokenCheck.hasFloater, false, "桌面端不得再渲染悬浮分栏图标 sidebar-toggle-floater");
+        assert.ok(
+          ["#e3b35e", "rgb(227, 179, 94)"].includes(desktopSidebarAndTokenCheck.elevatedDark.toLowerCase()),
+          `深色主题下 --permission-elevated-color 应为 #e3b35e / rgb(227, 179, 94)，实际为 ${desktopSidebarAndTokenCheck.elevatedDark}`,
+        );
+
+        await ctx.cdp.clickSelector('[data-side-session-menu="true"] [data-menu-key="files"]');
+        await new Promise(r => setTimeout(r, 80));
+        await ctx.cdp.clickSelector(".conversation-pane");
+        await new Promise(r => setTimeout(r, 80));
+        const stillOpenOnDesktop = await ctx.cdp.eval(`Boolean(document.querySelector('[data-side-session-menu-panel="true"]'))`);
+        assert.equal(stillOpenOnDesktop, true, "PC 端点击会话菜单项与正文区域后，常驻会话菜单不得自动收起");
+        await ctx.cdp.clickSelector("#open-session-tools");
+        await waitFor(ctx.cdp, `!document.querySelector('[data-side-session-menu-panel="true"]')`, { label: "关闭桌面会话主菜单" });
+        // 收起桌面端刚才通过「文件」打开的右侧阅读器，避免切入手机视口时直接覆盖主会话顶栏
+        await ctx.cdp.eval(`document.querySelector('button[aria-label="隐藏标签页"]')?.click()`);
+        await new Promise(r => setTimeout(r, 240));
+
+        // 切回浅色主题并切到手机 390×844 视口验证响应式渲染、抽屉镜像底图定位与无溢出/报错
         await ctx.cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
         await ctx.cdp.eval(`(() => {
           document.documentElement.dataset.theme = "light";
@@ -1430,10 +1553,75 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
         const mobileMetrics = await ctx.cdp.eval(`(() => {
           const app = document.querySelector('[data-slot="elves-workspace-app"]');
           const rect = app?.getBoundingClientRect();
-          return { width: Math.round(rect?.width || 0), height: Math.round(rect?.height || 0), overflowX: document.documentElement.scrollWidth > window.innerWidth + 2 };
+          const headerRect = document.querySelector(".conversation-header")?.getBoundingClientRect();
+          const paneRect = document.querySelector(".conversation-pane")?.getBoundingClientRect();
+          const drawer = document.querySelector('[data-slot="mobile-sidebar-drawer"]');
+          const drawerCs = drawer ? getComputedStyle(drawer) : null;
+          const drawerMirror = drawer?.querySelector('[data-remote-background-mirror="true"]');
+          const drawerMirrorCs = drawerMirror ? getComputedStyle(drawerMirror) : null;
+          const drawerMirrorRect = drawerMirror ? drawerMirror.getBoundingClientRect() : null;
+          return {
+            width: Math.round(rect?.width || 0),
+            height: Math.round(rect?.height || 0),
+            overflowX: document.documentElement.scrollWidth > window.innerWidth + 2,
+            headerTop: Math.round(headerRect?.top ?? -1),
+            paneHeight: Math.round(paneRect?.height ?? 0),
+            legacyLayers: document.querySelectorAll("img.remote-background-layer").length,
+            drawerBg: drawerCs?.backgroundColor || "",
+            drawerIsolation: drawerCs?.isolation || "",
+            drawerMirrorPos: drawerMirrorCs?.position || "",
+            drawerMirrorWidth: Math.round(drawerMirrorRect?.width ?? 0),
+          };
         })()`);
         assert.equal(mobileMetrics.width, 390);
         assert.equal(mobileMetrics.overflowX, false, "手机 390×844 视口不得产生横向溢出");
+        assert.equal(mobileMetrics.legacyLayers, 0, "手机端不得存在遗留 img.remote-background-layer");
+        assert.ok(mobileMetrics.headerTop >= 0 && mobileMetrics.headerTop < 40, `手机端会话顶栏应位于顶部，实际 top=${mobileMetrics.headerTop}`);
+        assert.ok(mobileMetrics.paneHeight > 400, `手机端会话正文区高度应正常，实际 height=${mobileMetrics.paneHeight}`);
+        assert.notEqual(mobileMetrics.drawerBg, "rgba(0, 0, 0, 0)", "开启背景图时手机侧栏抽屉须保留不透明 var(--bg) 遮挡底层文字");
+        assert.equal(mobileMetrics.drawerIsolation, "isolate", "手机侧栏抽屉须建立独立层叠上下文容纳 z-[-1] 镜像底图");
+        assert.equal(mobileMetrics.drawerMirrorPos, "absolute", "手机端侧栏抽屉镜像底图必须绝对定位脱流");
+        assert.equal(mobileMetrics.drawerMirrorWidth, 390, "手机端侧栏抽屉镜像底图应按 100vw 对齐整窗宽度");
+
+        // 手机端打开会话菜单 -> 文件，验证基线 SideSessionMenu 与 MobileReaderOverlay 全屏覆盖层的隔离镜像背景与顶栏
+        await ctx.cdp.clickSelector("#open-session-tools");
+        await waitFor(ctx.cdp, `Boolean(document.querySelector('[data-side-session-menu="true"] [data-menu-key="files"]'))`, {
+          label: "打开手机会话主菜单",
+        });
+        await ctx.cdp.clickSelector('[data-side-session-menu="true"] [data-menu-key="files"]');
+        await waitFor(ctx.cdp, `Boolean(document.querySelector('.elves-mobile-screen [data-slot="mobile-reader-header"]'))`, {
+          label: "打开手机端全屏阅读器覆盖层",
+        });
+        const mobileReaderBg = await ctx.cdp.eval(`(() => {
+          const screen = document.querySelector(".elves-mobile-screen");
+          const screenCs = screen ? getComputedStyle(screen) : null;
+          const mirror = screen?.querySelector('[data-slot="mobile-reader-background"]');
+          const mirrorCs = mirror ? getComputedStyle(mirror) : null;
+          const header = screen?.querySelector('[data-slot="mobile-reader-header"]');
+          const headerRect = header?.getBoundingClientRect();
+          return {
+            isolation: screenCs?.isolation || "",
+            screenBg: screenCs?.backgroundColor || "",
+            mirrorPos: mirrorCs?.position || "",
+            mirrorZ: mirrorCs?.zIndex || "",
+            headerTop: Math.round(headerRect?.top ?? -1),
+            legacyLayers: document.querySelectorAll("img.remote-background-layer").length,
+          };
+        })()`);
+        assert.equal(mobileReaderBg.isolation, "isolate");
+        assert.notEqual(mobileReaderBg.screenBg, "rgba(0, 0, 0, 0)", "手机全屏阅读器须保留不透明底色遮挡底层会话");
+        assert.equal(mobileReaderBg.mirrorPos, "absolute");
+        assert.equal(mobileReaderBg.mirrorZ, "-1");
+        assert.ok(mobileReaderBg.headerTop >= 0 && mobileReaderBg.headerTop < 40, `手机全屏阅读器顶栏应贴顶，实际 top=${mobileReaderBg.headerTop}`);
+        assert.equal(mobileReaderBg.legacyLayers, 0);
+        // 点击手机全屏阅读器「返回」后，下层原会话主菜单应仍保持展开
+        await ctx.cdp.eval(`(() => {
+          const btn = Array.from(document.querySelectorAll('.elves-mobile-screen button')).find(el => el.textContent?.trim() === "返回");
+          btn?.click();
+        })()`);
+        await waitFor(ctx.cdp, `!document.querySelector('.elves-mobile-screen')`, { label: "关闭手机端全屏阅读器覆盖层" });
+        const menuKeptAfterReturn = await ctx.cdp.eval(`Boolean(document.querySelector('[data-side-session-menu-panel="true"]'))`);
+        assert.equal(menuKeptAfterReturn, true, "手机端从会话菜单进入子页再返回时，原会话菜单应保持展开");
 
         ctx.errors.assertZeroErrors("场景 1（桌面直连/主题/响应式）");
       } finally {

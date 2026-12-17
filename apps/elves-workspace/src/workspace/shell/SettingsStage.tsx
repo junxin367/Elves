@@ -1,5 +1,6 @@
 import { MOTION_ENTER_FALLBACK_MS, cn } from "@elves/ui";
-import { type AnimationEvent, type CSSProperties, type ReactNode, useCallback, useEffect, useState } from "react";
+import { type AnimationEvent, type ReactNode, useCallback, useEffect, useState } from "react";
+import { RemoteBackgroundMirrorLayer } from "./RemoteBackgroundMirrorLayer";
 
 /**
  * 手机设置覆盖层过渡阶段：
@@ -15,57 +16,6 @@ export function useSettingsStageTransition() {
   const beginLeave = useCallback(() => setTransition("leaving"), []);
   const settle = useCallback(() => setTransition(null), []);
   return { transition, beginEnter, beginLeave, settle };
-}
-
-interface RemoteBackgroundMirror {
-  readonly src: string;
-  readonly opacity: string;
-  readonly fit: string;
-}
-
-function readRemoteBackground(): RemoteBackgroundMirror | null {
-  if (typeof document === "undefined") return null;
-  const image = document.getElementById("remote-background") as HTMLImageElement | null;
-  const src = image && !image.hidden ? image.getAttribute("src") : null;
-  if (!image || !src) return null;
-  return { src, opacity: image.style.opacity || "1", fit: image.style.objectFit || "cover" };
-}
-
-function sameMirror(a: RemoteBackgroundMirror | null, b: RemoteBackgroundMirror | null): boolean {
-  return a?.src === b?.src && a?.opacity === b?.opacity && a?.fit === b?.fit;
-}
-
-/**
- * 对齐 6072e9be6 features.css:2241-2242：手机设置覆盖层滑动期间底层原页面可见，覆盖层须保持不透明 var(--bg) 阻隔底层文字，
- * 并在内部镜像绘制与顶层 #remote-background 相同的底图、铺法与透明度（由 apply.js syncRemoteBackground 维护）。
- * 不复用旧 .remote-background-layer 类名，避免 apply.js 往 React 节点内额外插入无样式图片。
- */
-function RemoteBackgroundMirrorLayer() {
-  const [mirror, setMirror] = useState<RemoteBackgroundMirror | null>(readRemoteBackground);
-  useEffect(() => {
-    const image = typeof document === "undefined" ? null : document.getElementById("remote-background");
-    const sync = () =>
-      setMirror(prev => {
-        const next = readRemoteBackground();
-        return sameMirror(prev, next) ? prev : next;
-      });
-    sync();
-    if (!image || typeof MutationObserver !== "function") return;
-    const observer = new MutationObserver(sync);
-    observer.observe(image, { attributes: true, attributeFilter: ["src", "style", "hidden"] });
-    return () => observer.disconnect();
-  }, []);
-  if (!mirror) return null;
-  return (
-    <img
-      src={mirror.src}
-      alt=""
-      aria-hidden="true"
-      data-settings-overlay-background="true"
-      className="pointer-events-none absolute inset-0 z-[-1] h-full w-full select-none object-center"
-      style={{ opacity: mirror.opacity, objectFit: mirror.fit as CSSProperties["objectFit"] }}
-    />
-  );
 }
 
 export interface SettingsStageProps {
@@ -106,7 +56,7 @@ export function SettingsStage({ mobile, entering, onEnterSettled, className, chi
       onAnimationEnd={mobile ? handleAnimationEnd : undefined}
       className={cn(className, mobile && "absolute inset-0")}
     >
-      {mobile ? <RemoteBackgroundMirrorLayer /> : null}
+      {mobile ? <RemoteBackgroundMirrorLayer dataSlot="settings-overlay-background" dataSettingsOverlayBackground="true" /> : null}
       {children}
     </main>
   );

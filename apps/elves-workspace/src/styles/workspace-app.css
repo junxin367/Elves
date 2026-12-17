@@ -29,7 +29,7 @@
  *    两边留白压至最小安全边距（24px）后再同步收缩主会话正文、用户气泡、宽表格与底部输入区宽度；
  * 3. 收起标签页时：沿同一纯 CSS 函数 100% 镜像逆向复原（先扩回原宽 -> 等距右移 -> 越过外边线停稳原中线）；
  * 4. 独立会话窗口（data-session-window="true"）左侧栏宽度归零，公式自动连续退化无跳变；移动端（<= 760px）保留整页导航不受影响；
- * 5. 需同步核对：WorkspaceApp.tsx（桌面三列 Grid、sidebar-toggle-floater、过渡类）、WorkspaceSidebar.tsx、WorkspaceReader.tsx、
+ * 5. 需同步核对：WorkspaceApp.tsx（桌面三列 Grid、主会话顶栏 #open-sidebar 开关、过渡类）、WorkspaceSidebar.tsx、WorkspaceReader.tsx、
  *    ConversationPane.tsx、ConversationDockStage.tsx、VirtualizedTranscript.tsx 及 engines/panel/offscreenFreeze.ts。
  */
 @media (min-width: 761px) {
@@ -40,8 +40,6 @@
     --sidebar-expanded-width: 280px;
     --sidebar-layout-width: var(--sidebar-expanded-width);
     --workspace-reader-track: 0px;
-    /* 侧栏展开态共享图标槽位左坐标 = 展开宽(280) - 右边框(1) - 内层右距(12) - 头栏右距(8) - 按钮宽(32) = 227px */
-    --sidebar-toggle-open-x: calc(var(--sidebar-expanded-width, 280px) - 53px);
   }
 
   [data-mobile-nav="true"] .workspace {
@@ -232,45 +230,6 @@
       opacity var(--motion-exit-ms, 165ms) var(--motion-ease-exit, cubic-bezier(0.4, 0, 1, 1));
   }
 
-  /* 用户要求（OPT-025）：左侧栏唯一共享开关图标在 52px 顶栏中轴水平滑行于「侧栏右上槽位」与「主会话左上槽位」之间，
-     展开 220ms Ease-Out、收起 165ms Ease-In；主会话顶栏左内边距同步过渡避让标题，绝不叠字或瞬移。 */
-  .workspace.workspace-desktop-grid .sidebar-toggle-floater {
-    position: absolute;
-    left: 0;
-    top: calc(10px + var(--safe-area-top, 0px));
-    z-index: 32;
-    transform: translate3d(var(--sidebar-toggle-open-x, 228px), 0, 0);
-    will-change: transform;
-  }
-
-  .workspace.workspace-desktop-grid.sidebar-collapsed .sidebar-toggle-floater {
-    transform: translate3d(12px, 0, 0);
-  }
-
-  .workspace.workspace-desktop-grid.sidebar-entering .sidebar-toggle-floater {
-    transition: transform var(--motion-enter-ms, 220ms) var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1));
-  }
-
-  .workspace.workspace-desktop-grid.sidebar-closing .sidebar-toggle-floater {
-    transition: transform var(--motion-exit-ms, 165ms) var(--motion-ease-exit, cubic-bezier(0.4, 0, 1, 1));
-  }
-
-  .workspace.workspace-desktop-grid:not([data-session-window="true"]) .conversation-header {
-    padding-left: calc(20px + var(--safe-area-left, 0px));
-  }
-
-  .workspace.workspace-desktop-grid.sidebar-collapsed:not([data-session-window="true"]) .conversation-header {
-    padding-left: calc(52px + var(--safe-area-left, 0px));
-  }
-
-  .workspace.workspace-desktop-grid.sidebar-entering:not([data-session-window="true"]) .conversation-header {
-    transition: padding-left var(--motion-enter-ms, 220ms) var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1));
-  }
-
-  .workspace.workspace-desktop-grid.sidebar-closing:not([data-session-window="true"]) .conversation-header {
-    transition: padding-left var(--motion-exit-ms, 165ms) var(--motion-ease-exit, cubic-bezier(0.4, 0, 1, 1));
-  }
-
   /* 桌面右侧标签页推栏过渡期间将唯一显隐开关固定在窗口右上角（距右缘 24px、顶 10px），零漂移不跳动 */
   .workspace.workspace-desktop-grid .workspace-reader-toggle-pinned {
     position: absolute;
@@ -294,16 +253,6 @@
   }
 }
 
-.sidebar-toggle-pane {
-  fill: currentColor;
-  fill-opacity: 0;
-  transition: fill-opacity 180ms ease;
-}
-
-.sidebar-toggle-expanded .sidebar-toggle-pane {
-  fill-opacity: 0.16;
-}
-
 /* OPT-025 离屏严格冻结规则（未分层确保优先级，严格零 !important）：仅冻结屏外消息项，不冻结哨兵与流式容器 */
 .messages-virtual-list > .message-turn-item {
   contain: layout style;
@@ -320,14 +269,11 @@
 
 @media (prefers-reduced-motion: reduce) {
   .workspace.workspace-desktop-grid,
-  .workspace.workspace-desktop-grid .sidebar-toggle-floater,
-  .workspace.workspace-desktop-grid:not([data-session-window="true"]) .conversation-header,
   .workspace.workspace-desktop-grid > .workspace-reader .workspace-reader-toolbar,
   .workspace.workspace-desktop-grid > .workspace-reader .workspace-reader-view,
   .workspace.workspace-desktop-grid > .workspace-reader .workspace-reader-tabs,
   .workspace.workspace-desktop-grid > .workspace-reader .workspace-reader-new-tab,
-  .workspace.workspace-desktop-grid [data-role="workspace-sidebar-inner"],
-  .sidebar-toggle-pane {
+  .workspace.workspace-desktop-grid [data-role="workspace-sidebar-inner"] {
     transition: none;
   }
 }
@@ -367,9 +313,16 @@
 :root[data-has-background="true"] [data-slot="workspace-sidebar"],
 :root[data-has-background="true"] [data-workspace-sidebar="true"],
 :root[data-has-background="true"] [data-slot="workspace-conversation-header"],
+:root[data-has-background="true"] [data-slot="mobile-reader-header"],
 :root[data-has-background="true"] .workspace-reader-toolbar,
 :root[data-has-background="true"] [data-testid="settings-page"] > aside {
   background: var(--side-tint);
+}
+
+/* 移动端/窄屏侧栏抽屉浮于聊天正文之上，开启背景图时须保留不透明 var(--bg) 阻隔底层文字，
+   由内部 RemoteBackgroundMirrorLayer 按整窗坐标镜像底图，再叠加上层侧栏的 --side-tint。 */
+:root[data-has-background="true"] [data-slot="mobile-sidebar-drawer"] {
+  background: var(--bg);
 }
 
 :root[data-has-background="true"] .workspace-reader-tab.selected {
@@ -803,8 +756,20 @@
 }
 
 /* ── 以下对齐 6072e9be6 核心交互动画与共享媒体灯箱 / 权限 / 推栏 / 叠压基础规则 ── */
+/* Codex“完全访问”、Claude“绕过权限”与 Antigravity“无限制模式”共用警示色；
+ * 使用显式明暗主题声明替代 light-dark()，避免 Tailwind/LightningCSS 降级生成缺失变量的无效颜色拼接导致警示色失效。 */
 :root {
-  --permission-elevated-color: light-dark(#9d690a, #e3b35e);
+  --permission-elevated-color: #9d690a;
+}
+
+:root[data-theme="dark"] {
+  --permission-elevated-color: #e3b35e;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --permission-elevated-color: #e3b35e;
+  }
 }
 
 /* 用户要求代码字重（--code-font-weight）作用于代码、工具输出、差异与文件源码等全部等宽代码表面，不覆写显式 font-medium/font-semibold。 */

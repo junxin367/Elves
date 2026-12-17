@@ -1,4 +1,4 @@
-import { ConfirmDialog, copyText as copyTextToClipboard } from "@elves/ui";
+import { Button, ConfirmDialog, ContainerDialog, Input, copyText as copyTextToClipboard } from "@elves/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { MAIN_RECEIPT_OWNER_KEY, isThreadSliceActive, workspaceStores } from "../stores";
 import {
@@ -13,7 +13,13 @@ import {
 } from "./conversation/index";
 import { LoginScreen } from "./LoginScreen";
 import { useLocalFileContextMenu } from "./localFileMenuController";
-import { useReaderStore } from "./reader/index";
+import {
+  type ReaderBackgroundTaskItem,
+  type ReaderSideSessionData,
+  type ReaderSubagentItem,
+  type SideSessionMenuSnapshot,
+  useReaderStore,
+} from "./reader/index";
 import { SubagentSessionView } from "./reader/SubagentSessionView";
 import type { ComposerController, ComposerDraftPayload } from "./runtime/composerController";
 import { type WorkspaceHostDeps, useWorkspaceRuntime } from "./runtime/useWorkspaceRuntime";
@@ -447,6 +453,146 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     [activeScopeKey],
   );
 
+  const [sideMenuSnapshot, setSideMenuSnapshot] = useState<SideSessionMenuSnapshot | null>(null);
+  const [sideMenuPrevSnapshot, setSideMenuPrevSnapshot] = useState<SideSessionMenuSnapshot | null>(null);
+  const [createSidePending, setCreateSidePending] = useState(false);
+  const [renameSideTarget, setRenameSideTarget] = useState<{ readonly item: ReaderSideSessionData; readonly draft: string; readonly busy: boolean } | null>(
+    null,
+  );
+
+  const refreshSideMenuData = useCallback(
+    async (threadId: string, scopeKey: string | null, opts: { readonly force?: boolean; readonly quiet?: boolean } = {}) => {
+      const safeId = threadId.trim();
+      if (!safeId) return;
+      const [related, tasks] = await Promise.all([
+        reader.refreshRelatedSnapshot(safeId, { scopeKey: scopeKey ?? undefined, force: opts.force, quiet: opts.quiet ?? true }),
+        reader.refreshBackgroundTasks(safeId).catch(() => [] as readonly ReaderBackgroundTaskItem[]),
+      ]);
+      if (workspaceStores.session.getState().selectedThreadId !== safeId) return;
+      setSideMenuSnapshot(prev => {
+        if (prev && prev.threadId === safeId) setSideMenuPrevSnapshot(prev);
+        if (!related) {
+          return prev && prev.threadId === safeId ? { ...prev, backgroundTasks: tasks } : prev;
+        }
+        return { ...related, backgroundTasks: tasks.length > 0 ? tasks : related.backgroundTasks };
+      });
+    },
+    [reader],
+  );
+
+  useEffect(() => {
+    if (creating || !selectedThreadId || !authState.authenticated || authState.phase !== "connected") {
+      setSideMenuSnapshot(null);
+      setSideMenuPrevSnapshot(null);
+      return;
+    }
+    const cached = reader.getCachedRelatedSnapshot(selectedThreadId);
+    setSideMenuPrevSnapshot(cached);
+    setSideMenuSnapshot(cached);
+    if (transportConnected) {
+      void refreshSideMenuData(selectedThreadId, activeScopeKey, { quiet: true });
+    }
+  }, [activeScopeKey, authState.authenticated, authState.phase, creating, reader, refreshSideMenuData, selectedThreadId, transportConnected]);
+
+  const openSubagentTab = useCallback(
+    (agent: ReaderSubagentItem) => {
+      if (!activeScopeKey) return;
+      const store = useReaderStore.getState();
+      store.openTab(
+        {
+          kind: "subagent",
+          threadId: agent.id,
+          title: agent.name || agent.title || "子智能体",
+          subagentData: {
+            threadId: agent.id,
+            name: agent.name || agent.title,
+            status: agent.status,
+            outcome: agent.outcome,
+            elapsedMs: agent.elapsedMs,
+            startedAtMs: agent.startedAtMs,
+            ephemeral: agent.ephemeral,
+            colorToken: agent.colorToken,
+          },
+        },
+        activeScopeKey,
+      );
+      store.setPanelOpen(true, activeScopeKey);
+    },
+    [activeScopeKey],
+  );
+
+  const openTaskTab = useCallback(
+    (task: ReaderBackgroundTaskItem) => {
+      if (!activeScopeKey) return;
+      const store = useReaderStore.getState();
+      store.openTab({ kind: "task", taskId: task.id, title: "任务详情", taskDetailData: task }, activeScopeKey);
+      store.setPanelOpen(true, activeScopeKey);
+    },
+    [activeScopeKey],
+  );
+
+  const openSideTab = useCallback(
+    (side: ReaderSideSessionData) => {
+      if (!activeScopeKey || !side.threadId) return;
+      const store = useReaderStore.getState();
+      store.openTab(
+        {
+          kind: "side",
+          threadId: side.threadId,
+          title: side.title || "侧边会话",
+          sideSessionData: side,
+        },
+        activeScopeKey,
+      );
+      store.setPanelOpen(true, activeScopeKey);
+    },
+    [activeScopeKey],
+  );
+
+  const handleCreateSideThread = useCallback(async () => {
+    if (creating || !selectedThreadId || !activeScopeKey || createSidePending) return;
+    setCreateSidePending(true);
+    try {
+      const created = await reader.createSideThread(selectedThreadId, { scopeKey: activeScopeKey });
+      await refreshSideMenuData(selectedThreadId, activeScopeKey, { force: true, quiet: true });
+      if (created?.threadId) openSideTab(created);
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : "新建侧边会话失败", true);
+    } finally {
+      setCreateSidePending(false);
+    }
+  }, [activeScopeKey, createSidePending, creating, openSideTab, reader, refreshSideMenuData, selectedThreadId, showNotice]);
+
+  const handleCloseSideThread = useCallback(
+    async (side: ReaderSideSessionData) => {
+      if (creating || !selectedThreadId || !activeScopeKey || !side.threadId) return;
+      try {
+        await reader.closeSideThread(side.threadId, selectedThreadId, { scopeKey: activeScopeKey });
+        await refreshSideMenuData(selectedThreadId, activeScopeKey, { force: true, quiet: true });
+      } catch (error) {
+        showNotice(error instanceof Error ? error.message : "关闭侧边会话失败", true);
+      }
+    },
+    [activeScopeKey, creating, reader, refreshSideMenuData, selectedThreadId, showNotice],
+  );
+
+  const handleSubmitRenameSideThread = useCallback(async () => {
+    if (!renameSideTarget || renameSideTarget.busy) return;
+    const nextTitle = renameSideTarget.draft.trim();
+    if (!nextTitle) return;
+    setRenameSideTarget(prev => (prev ? { ...prev, busy: true } : null));
+    try {
+      const ok = await sidebar.renameThread(renameSideTarget.item.threadId, nextTitle);
+      if (ok && selectedThreadId) {
+        await refreshSideMenuData(selectedThreadId, activeScopeKey, { force: true, quiet: true });
+      }
+      setRenameSideTarget(null);
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : "重命名侧边会话失败", true);
+      setRenameSideTarget(prev => (prev ? { ...prev, busy: false } : null));
+    }
+  }, [activeScopeKey, refreshSideMenuData, renameSideTarget, selectedThreadId, showNotice, sidebar]);
+
   if (!authState.authenticated || authState.phase !== "connected") {
     return (
       <LoginScreen
@@ -499,6 +645,34 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           subagentsEnabled: !creating && Boolean(selectedThreadId),
           sideThreadsEnabled: !creating && Boolean(selectedThreadId),
           canCreateSideThread: !creating && Boolean(selectedThreadId) && !authState.readOnly,
+        }}
+        sideSessionMenu={{
+          snapshot: sideMenuSnapshot,
+          previousSnapshot: sideMenuPrevSnapshot,
+          connected: transportConnected,
+          readOnly: authState.readOnly,
+          hasSelectedThread: !creating && Boolean(selectedThreadId),
+          authEpoch: readerAuthEpoch,
+          isDesktopClient,
+          isAndroidContainer,
+          subagentsEnabled: !creating && Boolean(selectedThreadId),
+          sideThreadsEnabled: !creating && Boolean(selectedThreadId),
+          createSidePending,
+          onOpenChange: nextOpen => {
+            if (nextOpen && !creating && selectedThreadId && transportConnected) {
+              void refreshSideMenuData(selectedThreadId, activeScopeKey, { force: true, quiet: true });
+            }
+          },
+          onOpenChanges: () => openReaderTab("changes"),
+          onOpenFiles: () => openReaderTab("files"),
+          onOpenTaskRecords: !creating && Boolean(selectedThreadId) ? () => openReaderTab("records") : undefined,
+          onOpenTask: openTaskTab,
+          onOpenSubagent: openSubagentTab,
+          onOpenSubagentsList: () => openReaderTab("subagents"),
+          onOpenSideThread: openSideTab,
+          onCreateSideThread: () => void handleCreateSideThread(),
+          onRenameSideThread: side => setRenameSideTarget({ item: side, draft: side.title || "", busy: false }),
+          onCloseSideThread: side => void handleCloseSideThread(side),
         }}
         openIn={
           isDesktopClient
@@ -833,6 +1007,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             ? target => void runtime.openPreviewInWindow(buildPreviewWindowTarget(target, { creating, selectedThreadId, selectedProjectId }))
             : undefined,
           onStopBackgroundTask: withThread((tid, task) => reader.stopBackgroundTask(tid, task.id)),
+          onCreateSideThread: () => void handleCreateSideThread(),
           renderSubagent: ctx => (
             <SubagentSessionView
               context={ctx}
@@ -889,6 +1064,44 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           void task.then(() => setConfirmState(null)).finally(() => setConfirmBusy(false));
         }}
       />
+      <ContainerDialog
+        open={Boolean(renameSideTarget)}
+        onOpenChange={next => {
+          if (!next && !renameSideTarget?.busy) setRenameSideTarget(null);
+        }}
+        title="重命名侧边会话"
+        footer={
+          <div className="flex items-center justify-end gap-2">
+            <Button variant="secondary" size="sm" disabled={Boolean(renameSideTarget?.busy)} onClick={() => setRenameSideTarget(null)}>
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              loading={Boolean(renameSideTarget?.busy)}
+              disabled={!renameSideTarget?.draft.trim() || Boolean(renameSideTarget?.busy)}
+              onClick={() => void handleSubmitRenameSideThread()}
+            >
+              保存
+            </Button>
+          </div>
+        }
+      >
+        <form
+          onSubmit={event => {
+            event.preventDefault();
+            void handleSubmitRenameSideThread();
+          }}
+        >
+          <Input
+            autoFocus
+            value={renameSideTarget?.draft ?? ""}
+            onChange={event => setRenameSideTarget(prev => (prev ? { ...prev, draft: event.target.value } : null))}
+            placeholder="输入侧边会话名称"
+            aria-label="侧边会话名称"
+          />
+        </form>
+      </ContainerDialog>
     </>
   );
 }

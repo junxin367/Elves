@@ -128,7 +128,6 @@ export function NewChatCreationBar({
           size="sm"
           width="auto"
           side="top"
-          align="start"
           searchMode="auto"
           focusSearchOnOpen
           searchLabelOnly
@@ -205,7 +204,6 @@ export function NewChatCreationBar({
           size="sm"
           width="auto"
           side="top"
-          align="start"
           searchMode="off"
           menuWidth={200}
           menuMinWidth={200}

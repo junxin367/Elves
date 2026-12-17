@@ -583,7 +583,6 @@ function RowActions({ row, view }: { row: PreparedRow; view: MatrixViewProps }) 
         </span>
       </Tooltip>
       <PopoverMenu
-        align="end"
         menuLabel={`${row.label} 操作菜单`}
         widthClassName="min-w-[184px]"
         items={items}

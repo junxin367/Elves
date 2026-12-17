@@ -15,7 +15,7 @@ import {
   resolveMenuPopupWidthStyle,
   shouldShowMenuSearch,
 } from "@elves/ui";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { compactUsageDescription, contextUsage } from "../../protocol/composer/metrics";
 import type { ContextWindowUsageInput } from "./ComposerFooterBar";
 import {
@@ -162,7 +162,6 @@ export function ComposerAddMenuButton({
     <PopoverMenu
       items={items}
       side="top"
-      align="start"
       menuWidth={300}
       popupAutoWidth={false}
       className="composer-add-popup"
@@ -253,6 +252,7 @@ export function ComposerModelEffortMenu({
     [models],
   );
 
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
   const visibleModels = useMemo(() => normalizedModels.filter(m => m.raw.hidden !== true), [normalizedModels]);
   const activeEntry = useMemo(
     () => (selectedModelId ? normalizedModels.find(m => m.id === selectedModelId) : visibleModels[0]) ?? null,
@@ -331,6 +331,7 @@ export function ComposerModelEffortMenu({
       }}
     >
       <PopoverTrigger
+        ref={triggerRef}
         render={
           <button
             id={isMainPane ? "model-button" : undefined}
@@ -349,8 +350,9 @@ export function ComposerModelEffortMenu({
 
       <PopoverContent
         id={isMainPane ? "model-settings" : undefined}
+        open={open}
+        anchorRef={triggerRef}
         side="top"
-        align="end"
         initialFocus={false}
         aria-label={`模型与${REASONING_EFFORT_FIELD_LABEL}`}
         data-role="composer-model-effort-menu"
@@ -635,13 +637,15 @@ export function ComposerPermissionSelect({
       notePosition={isCodex ? "bottom" : "top"}
       noteClassName={isCodex ? "mt-[var(--menu-padding,4px)] border-t border-menu-divider" : "mx-2 mb-1 border-b border-menu-divider"}
       side="top"
-      align="start"
       disabled={disabled}
       menuClassName={cn("composer-permissions-popup", `composer-${backend}-permissions-popup`)}
       className={cn(
         "permission-button min-h-[30px] max-w-[150px] gap-[5px] rounded-[7px] px-1.5 py-1 text-[length:var(--control-font-size-md,13px)] whitespace-nowrap",
         "max-[760px]:h-9 max-[760px]:w-7 max-[760px]:max-w-7 max-[760px]:gap-0 max-[760px]:px-0",
-        elevatedActive ? "text-[color:var(--permission-elevated-color)]" : "text-muted aria-expanded:text-fg",
+        // 提权模式在常态、悬停与菜单展开态（aria-expanded=true）均保持警示色，不被 toolbar-ghost 的 text-fg 覆盖。
+        elevatedActive
+          ? "text-[color:var(--permission-elevated-color)] hover:not-disabled:text-[color:var(--permission-elevated-color)] aria-[expanded=true]:text-[color:var(--permission-elevated-color)]"
+          : "text-muted aria-[expanded=true]:text-fg",
       )}
       renderValue={() => (
         <span className="inline-flex min-w-0 items-center gap-[5px] max-[760px]:gap-0">

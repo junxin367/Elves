@@ -292,7 +292,7 @@ export function buildStorageSeedScript({ theme = "light", customBackgroundDataUr
           },
         }
       : {}),
-    backgroundOpacity: 40,
+    backgroundOpacity: 30,
     backgroundFit: "cover",
     conversationWidth: 950,
     projectThreadLimit: 10,

@@ -56,6 +56,7 @@
 @property --notice-error-border { syntax: "<color>"; inherits: true; initial-value: #dc2626; }
 @property --warning { syntax: "<color>"; inherits: true; initial-value: #a56200; }
 @property --warning-text { syntax: "<color>"; inherits: true; initial-value: #8a5000; }
+@property --permission-elevated-color { syntax: "<color>"; inherits: true; initial-value: #9d690a; }
 @property --danger { syntax: "<color>"; inherits: true; initial-value: #b42318; }
 @property --danger-text { syntax: "<color>"; inherits: true; initial-value: #b42318; }
 @property --green { syntax: "<color>"; inherits: true; initial-value: #168350; }
@@ -134,7 +135,7 @@
       --accent-soft-hover, --accent-soft-active, --accent-indicator, --focus-ring, --selection-bg, --selection-text,
       --primary-bg, --primary-text, --primary-hover, --primary-active, --user-message-bg, --user-message-text,
       --notice-bg, --notice-text, --notice-border, --notice-accent, --notice-error-bg, --notice-error-text,
-      --notice-error-border, --warning, --warning-text, --danger, --danger-text, --green, --green-text, --info,
+      --notice-error-border, --warning, --warning-text, --permission-elevated-color, --danger, --danger-text, --green, --green-text, --info,
       --skill, --skill-text, --skill-mention-text, --file-mention-text, --session-status-occupied,
       --session-status-reply, --session-status-active, --session-status-scheduled, --session-status-background;
     transition-duration: 300ms;
@@ -231,6 +232,8 @@
      * 方案 A 浅色默认 --menu-shadow 归位 @layer tokens 浅色 :root（位于下方深色覆写之前），防止被 shared-ui.css（layer(components)）反压深色模式。 */
     --warning: #a56200;
     --warning-text: #8a5000;
+    /* Codex“完全访问”、Claude“绕过权限”与 Antigravity“无限制模式”共用警示色；入口、菜单标题和图标随明暗主题同步。 */
+    --permission-elevated-color: #9d690a;
     --danger-text: #b42318;
     --danger-solid: #c81e1e;
     --danger-solid-hover: #b41a1a;
@@ -298,6 +301,7 @@
         inset 0 1px 0 rgba(255, 255, 255, 0.06);
       --warning: #f4bb4f;
       --warning-text: #f4bb4f;
+      --permission-elevated-color: #e3b35e;
       --danger: #ff9c97;
       --danger-text: #ff9c97;
       --danger-solid: #dc2626;
@@ -327,6 +331,7 @@
     --session-status-active: #3d9be4;
     --warning: #f4bb4f;
     --warning-text: #f4bb4f;
+    --permission-elevated-color: #e3b35e;
     --danger: #ff9c97;
     --danger-text: #ff9c97;
     --danger-solid: #dc2626;

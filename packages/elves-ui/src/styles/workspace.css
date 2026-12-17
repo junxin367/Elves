@@ -167,8 +167,6 @@
    * 对齐 6072e9be6 features.css:1171-1172 & shared-ui.css:396：弹层背景统一复用 --control-bg（回退 --side），
    * 内部 --hover 映射为弹层专用 --control-hover，确保深浅主题与自定义背景图下菜单底色与悬停态一致。 */
   .elves-menu-popup {
-    --hover: var(--control-hover);
-    background: var(--control-bg, var(--side));
     color: var(--text);
     border: 1px solid var(--line);
     border-radius: var(--radius-popup, 12px);
@@ -181,6 +179,16 @@
     transform: scale(1) translateY(0);
     transition: none;
     will-change: opacity, transform;
+  }
+
+  .elves-menu-popup:not(.session-related-menu) {
+    --hover: var(--control-hover);
+    background: var(--control-bg, var(--side));
+  }
+
+  /* 对齐 6072e9be6 features.css:889：常驻会话主菜单使用主画布底色 var(--bg) 并继承根级原生 --hover。 */
+  .elves-menu-popup.session-related-menu {
+    background: var(--bg);
   }
 
   /* 触屏设备不保留悬停高亮底色（对齐 6072e9be6 shared-ui.css:435） */

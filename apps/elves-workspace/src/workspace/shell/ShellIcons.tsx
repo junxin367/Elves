@@ -75,7 +75,8 @@ export function SessionStatusIndicator({ status, className }: SessionStatusIndic
       glyph = <Icon name="alertTriangle" size={14} />;
       break;
     case "unread":
-      colorClass = "text-[color:var(--accent-indicator,var(--accent-solid))]";
+      // 对齐 6072e9be6 layout.css:235：侧栏未读指示固定 6px 蓝点 #3076df，不随黑白强调色变灰/变白。
+      colorClass = "text-[#3076df]";
       glyph = <span aria-hidden="true" data-icon="unreadDot" className="block h-1.5 w-1.5 shrink-0 rounded-full bg-current p-0 m-0" />;
       break;
     case "background":

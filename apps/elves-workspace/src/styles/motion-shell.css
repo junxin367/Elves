@@ -100,9 +100,26 @@
   }
 
   /*
-   * 用户要求（6072e9be6 features.css:593-596）：会话菜单四宫格图标默认隐藏后台命令终端角标；
-   * 当存在活跃后台任务（[data-has-background-tasks="true"]）时隐藏右上普通格，显示终端角标并以 2s 柔和呼吸。
+   * 用户要求（6072e9be6 features.css:586-596）：
+   * - 会话菜单四宫格图标默认隐藏左下侧边未读蓝点（.session-tools-unread-dot）与右上后台命令终端角标；
+   * - 存在未读侧边会话时隐藏左下普通格、显示蓝色圆点；存在活跃后台任务时隐藏右上普通格、显示终端角标并以 2s 柔和呼吸。
    */
+  .session-tools-unread-dot {
+    display: none;
+    fill: var(--accent-indicator);
+    stroke: none;
+  }
+
+  #open-session-tools[data-has-unread-side-thread="true"] .session-tools-lower-left,
+  #open-session-tools.has-unread-side-thread .session-tools-lower-left {
+    display: none;
+  }
+
+  #open-session-tools[data-has-unread-side-thread="true"] .session-tools-unread-dot,
+  #open-session-tools.has-unread-side-thread .session-tools-unread-dot {
+    display: block;
+  }
+
   .session-tools-background-task {
     display: none;
   }
