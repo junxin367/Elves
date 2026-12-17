@@ -1561,7 +1561,7 @@ async fn project_files_read_content_and_revalidate_without_git_changes() {
         files(
             State(state.clone()),
             headers.clone(),
-            Json(json!({"threadId":"thread-1","path":""})),
+            Json(json!({"threadId":"thread-1","path":"","live":true})),
         )
         .await
         .unwrap(),
@@ -1570,7 +1570,26 @@ async fn project_files_read_content_and_revalidate_without_git_changes() {
     assert_eq!(directory["files"][0]["kind"], "directory");
     assert_eq!(directory["files"][0]["name"], "docs");
     assert_eq!(directory["files"].as_array().unwrap().len(), 2);
-    let payload = json!({"threadId":"thread-1","path":"docs/说明.md"});
+    assert!(directory["watchId"].is_string());
+    let payload = json!({"threadId":"thread-1","path":"docs/说明.md","live":true});
+    let preview = fixture_response_json(
+        preview::read(State(state.clone()), headers.clone(), Json(payload.clone()))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(preview["watchId"], directory["watchId"]);
+    let mut probe = payload.clone();
+    probe["ifFileVersion"] = preview["fileVersion"].clone();
+    let same = fixture_response_json(
+        preview::read(State(state.clone()), headers.clone(), Json(probe.clone()))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(same["notModified"], true);
+    assert_eq!(same["watchId"], directory["watchId"]);
+    assert!(same.get("text").is_none());
     let first = fixture_response_json(
         file(State(state.clone()), headers.clone(), Json(payload.clone()))
             .await
@@ -1592,8 +1611,17 @@ async fn project_files_read_content_and_revalidate_without_git_changes() {
     )
     .await;
     assert_eq!(unchanged["notModified"], true);
+    assert_eq!(unchanged["watchId"], directory["watchId"]);
     assert!(unchanged.get("text").is_none());
     std::fs::write(repo.root.join("docs/说明.md"), "修改后的内容").unwrap();
+    let next = fixture_response_json(
+        preview::read(State(state.clone()), headers.clone(), Json(probe))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(next["text"], "修改后的内容");
+    assert_ne!(next["fileVersion"], preview["fileVersion"]);
     let changed = fixture_response_json(
         file(State(state.clone()), headers.clone(), Json(conditional))
             .await

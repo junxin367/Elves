@@ -475,7 +475,13 @@ pub(crate) fn probe_disk_file(
     })
 }
 
-fn inspect(root: &Path, path: &str, w: &Window, desktop: bool) -> Result<Value, ApiError> {
+fn inspect(
+    root: &Path,
+    path: &str,
+    w: &Window,
+    desktop: bool,
+    if_version: Option<&str>,
+) -> Result<Value, ApiError> {
     // 用户要求直接预览目录路径（含符号链接目录）时展示目录列表，不再返回 422 拒绝。
     if let Some(directory) = project_directory_preview(root, path)? {
         if w.version
@@ -490,6 +496,10 @@ fn inspect(root: &Path, path: &str, w: &Window, desktop: bool) -> Result<Value, 
         open_local(root, path)?.ok_or_else(|| ApiError::new(404, "文件不存在或已被删除"))?;
     let size = file.metadata().map_err(io_error)?.len();
     let ver = version(&file)?;
+    // 静默核对使用已授权文件句柄的身份、长度和修改时间，不重复解析文档或重建媒体地址。
+    if if_version == Some(ver.as_str()) {
+        return Ok(json!({"ok":true, "notModified":true, "fileVersion":ver}));
+    }
     if w.version.as_ref().is_some_and(|v| v != &ver) {
         return Err(changed());
     }
@@ -631,7 +641,7 @@ pub(super) fn inspect_default_for_test(
     path: &str,
     desktop: bool,
 ) -> Result<Value, ApiError> {
-    inspect(root, path, &Window::default(), desktop)
+    inspect(root, path, &Window::default(), desktop, None)
 }
 
 async fn resolve_with_scope(
@@ -676,12 +686,21 @@ pub(crate) async fn read_value(
     let obj = base
         .as_object_mut()
         .ok_or_else(|| ApiError::new(400, "文件查看请求无效"))?;
+    let if_version = match obj.remove("ifFileVersion") {
+        None => None,
+        Some(Value::String(v))
+            if elves_core::is_hex_len(&v, 64, false) && !obj.contains_key("window") =>
+        {
+            Some(v)
+        }
+        _ => return Err(ApiError::new(400, "文件预览参数或版本无效")),
+    };
     let w: Window = serde_json::from_value(obj.remove("window").unwrap_or(json!({})))
         .map_err(|_| ApiError::new(400, "文件预览范围无效"))?;
     if obj.keys().any(|k| {
         !matches!(
             k.as_str(),
-            "path" | "pathBase" | "threadId" | "projectId" | "ifRevision"
+            "path" | "pathBase" | "threadId" | "projectId" | "ifRevision" | "live"
         )
     }) || w
         .direction
@@ -706,6 +725,7 @@ pub(crate) async fn read_value(
     let revision = requested_revision(&base)?;
     let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
         let (root, path, outside_workspace) = resolve_with_scope(state, &base, &auth).await?;
+        let watch = live::FileWatch::start(state, &base, &root, outside_workspace).await?;
         let scope = (root.clone(), path.clone());
         // 取消等待不会杀掉已进入阻塞线程的解析；将许可随解析任务持有，避免远程反复取消堆积解码。
         let permit = state
@@ -715,7 +735,7 @@ pub(crate) async fn read_value(
         let desktop = state.desktop;
         let (mut value, branch_dir) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let mut value = inspect(&root, &path, &w, desktop)?;
+            let mut value = inspect(&root, &path, &w, desktop, if_version.as_deref())?;
             if let Some(obj) = value.as_object_mut() {
                 // OPT-011 隐私边界：由后端权威告知前端目标是否位于当前项目工作区外。
                 obj.insert("outsideWorkspace".into(), json!(outside_workspace));
@@ -725,6 +745,9 @@ pub(crate) async fn read_value(
         })
         .await
         .map_err(|_| ApiError::new(503, "文件预览任务失败"))??;
+        if value["notModified"] == true {
+            return Ok(watch.attach(value));
+        }
         if matches!(value["kind"].as_str(), Some("media" | "picture")) {
             let id = media::register(state, &auth, &base, scope, &value)?;
             value["resource"] = json!(format!("/api/workspace/media/{id}"));
@@ -737,12 +760,15 @@ pub(crate) async fn read_value(
             }
         }
         value["git"] = branch_metadata(&branch_dir, &auth).await;
-        Ok::<_, ApiError>(value)
+        Ok::<_, ApiError>(watch.attach(value))
     })
     .await
     .map_err(|_| ApiError::new(504, "文件读取超时"))??;
     auth.check().await.map_err(crate::authorization_error)?;
-    revision_payload(result, revision)
+    if result["notModified"] == true {
+        return Ok(result);
+    }
+    live_revision_payload(result, revision)
 }
 
 pub(crate) async fn read(

@@ -271,7 +271,8 @@ export function upsertSessionTab(
   replacedHtmlPreview: ReaderHtmlPreviewContent | null;
   removedLauncherId: string | null;
 } | null {
-  const normalizedPath = isPathBearingKind(input.kind) ? normalizeReaderPath(input.path) : "";
+  // 从正文打开子目录时，静默复核仍读该目录，不能跳回工作区根。
+  const normalizedPath = isPathBearingKind(input.kind) || input.kind === "files" ? normalizeReaderPath(input.path) : "";
   // 越界路径（如 ../outside）或空白目标一律拒绝创建文件/变更/HTML 预览标签
   if (isPathBearingKind(input.kind) && !normalizedPath) {
     return null;
@@ -325,6 +326,7 @@ export function upsertSessionTab(
 
     const updatedTab: ReaderTab = {
       ...prevTab,
+      ...(input.kind === "files" && input.path !== undefined ? { path: normalizedPath } : {}),
       title: input.kind === "task" ? "任务详情" : input.title !== undefined ? deriveTabTitle(input.kind, normalizedPath, input.title) : prevTab.title,
       line: nextLine,
       viewMode: nextViewMode,

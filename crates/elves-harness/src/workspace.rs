@@ -1588,6 +1588,7 @@ async fn browse_workspace_value(
             &authorization,
         )
         .await?;
+        let watch = live::FileWatch::start(state, &payload, &root, outside_workspace).await?;
         let (mut value, root, branch_directory) = tokio::task::spawn_blocking(move || {
             let mut value = if content {
                 project_file_content(&root, &path)?
@@ -1613,7 +1614,7 @@ async fn browse_workspace_value(
             populate_directory_branches(&mut value, &root, &authorization),
         );
         value["git"] = git;
-        Ok::<_, ApiError>(value)
+        Ok::<_, ApiError>(watch.attach(value))
     })
     .await
     .map_err(|_| ApiError::new(504, "读取项目文件超时，请重试"))??;
@@ -1621,7 +1622,7 @@ async fn browse_workspace_value(
         .check()
         .await
         .map_err(super::authorization_error)?;
-    revision_payload(result, revision)
+    live_revision_payload(result, revision)
 }
 
 // 统一校验本机磁盘路径与同一 WSL 发行版 UNC 路径，禁止普通 SMB/网络路径或跨发行版越界。

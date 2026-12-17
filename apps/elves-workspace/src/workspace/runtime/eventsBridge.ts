@@ -90,6 +90,7 @@ export interface WorkspaceEventsBridgeOptions {
   readonly resolveOwnerKeysForThread?: (threadId: string) => readonly ReceiptOwnerKey[];
   readonly onUnauthorized?: () => void;
   readonly onScheduleSidebarRefresh?: (reason: string) => void;
+  readonly onReaderEvent?: (event: RuntimeServerEvent) => void;
   readonly onWorkspaceChanged?: (watchId?: string) => void;
   readonly onSettingsChanged?: (params: Readonly<Record<string, unknown>>) => void;
   readonly onRelatedThreadsChanged?: (parentThreadId: string | null, closedIds: readonly string[], params: Readonly<Record<string, unknown>>) => void;
@@ -699,6 +700,7 @@ class WorkspaceEventsBridgeImpl {
     if (!event || typeof event.method !== "string" || !event.method) return this.result("", null, touched, false, true);
     const method = event.method;
     const params = asRecord(event.params);
+    if (method !== "workspace/changed" && (method !== "remote/resync" || params.threadId)) this.options.onReaderEvent?.(event);
     if (method !== "remote/disconnected" && method !== "remote/unauthorized" && method !== "remote/fluctuation" && method !== "remote/reconnected") {
       this.options.onStreamActivity?.(this.now(), method);
     }

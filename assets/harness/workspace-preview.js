@@ -1,8 +1,31 @@
 // Elves 独立桌面文件/变更预览引导入口（薄型壳，挂载 FilePreviewStandaloneApp）。
 
-import { activateRemoteChannels, clearRemoteChannels, readJsonOverWsOrFallback } from "./channels.js";
+import { activateRemoteChannels, clearRemoteChannels, handleRemoteChannelEvent, readJsonOverWsOrFallback } from "./channels.js";
+import { createRemoteEventStream } from "./events-client.js";
 
 const appearanceKey = "elves-preview-appearance";
+
+// 独立预览只消费刷新信号，不挂载聊天、恢复回执或读取其他会话。
+function subscribePreviewEvents(notify) {
+  const stream = createRemoteEventStream();
+  let initial = true;
+  stream.onopen = () => {
+    notify({ method: "remote/reconnected", params: { initial } });
+    initial = false;
+  };
+  stream.onerror = () => notify({ method: "remote/disconnected" });
+  stream.onmessage = ({ data }) => {
+    let payload;
+    try {
+      payload = typeof data === "string" ? JSON.parse(data) : data;
+    } catch {
+      notify({ method: "remote/resync" });
+      return;
+    }
+    if (typeof payload?.method === "string" && !handleRemoteChannelEvent(payload)) notify(payload);
+  };
+  return () => stream.close();
+}
 
 export function normalizeWorkspacePreview(value) {
   if (
@@ -61,6 +84,7 @@ async function bootPreviewPage() {
       readOverWs: ({ action, payload, signal }) => readJsonOverWsOrFallback({ action, payload, signal }),
       activateRemoteChannels,
       clearRemoteChannels,
+      subscribeEvents: subscribePreviewEvents,
     });
   } catch (error) {
     const status = document.createElement("p");

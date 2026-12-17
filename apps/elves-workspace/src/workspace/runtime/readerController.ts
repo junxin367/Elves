@@ -20,9 +20,11 @@ import {
   isSafeImageSourceUrl,
   isSafeMediaStreamUrl,
   isSafeNativePngIconUrl,
+  mergeTextWindowSegment,
   normalizeReaderPath,
 } from "../reader/readerModels";
 import { useReaderStore } from "../reader/readerStore";
+import { createReaderLiveRefresh } from "./readerLiveRefresh";
 import type {
   HtmlPreviewLeaseRevokeReason,
   OpenInAppTarget,
@@ -41,6 +43,7 @@ import type {
   ReaderStoreHook,
   ReaderSubagentItem,
   ReaderSubagentsSnapshot,
+  ReaderTab,
   ReaderTabPatch,
   ReaderTaskRecordsSnapshot,
   ScopedRequestToken,
@@ -48,6 +51,7 @@ import type {
 import {
   type RuntimeRequestOptions,
   type RuntimeTransport,
+  type RuntimeServerEvent,
   asArray,
   asBoolean,
   asOptionalNumber,
@@ -78,6 +82,7 @@ export interface ReaderCapabilities {
   readonly workspaceFilePreview?: boolean;
   readonly workspaceHtmlPreview?: boolean;
   readonly workspaceChangesLive?: boolean;
+  readonly workspaceFilesLive?: boolean;
   readonly workspaceOpenIn?: boolean;
 }
 
@@ -111,11 +116,16 @@ const splitChanges = (p: ReaderChangesPayload) => {
   return { files, meta };
 };
 
+// 只比较小型列表快照；本地采样时间不代表内容变化，不能让周期核对重置计时或重建列表。
+function sameListSnapshot<T extends ReaderSubagentsSnapshot | ReaderTaskRecordsSnapshot>(previous: T | null | undefined, next: T) {
+  return previous && JSON.stringify({ ...previous, loadedAtMs: 0 }) === JSON.stringify({ ...next, loadedAtMs: 0 });
+}
+
 function resolveScopeTarget(target: ReaderTargetIdentity): ResolvedScope | null {
   const scopeKey = target.scopeKey?.trim() || buildSessionScopeKey({ threadId: target.threadId, projectId: target.projectId });
   if (!scopeKey) return null;
   // 侧边正文文件与跨项目引用固定使用显式来源身份，严禁借用当前活动会话。
-  const effectiveThreadId = target.sourceThreadId?.trim() || target.threadId?.trim() || "";
+  const effectiveThreadId = target.sourceThreadId?.trim() || (!target.sourceProjectId && target.threadId?.trim()) || "";
   const effectiveProjectId = target.sourceProjectId?.trim() || (!effectiveThreadId ? target.projectId?.trim() || "" : "");
   if (effectiveThreadId) return { scopeKey, payload: { threadId: effectiveThreadId }, projectCacheKey: `thread:${effectiveThreadId}` };
   if (effectiveProjectId) return { scopeKey, payload: { projectId: effectiveProjectId }, projectCacheKey: `project:${effectiveProjectId}` };
@@ -143,16 +153,6 @@ function normalizeDirectoryEntries(rawFiles: unknown): ReaderFileEntry[] {
   );
 }
 
-function mergeDirectoryChildren(tree: readonly ReaderFileEntry[], dirPath: string, children: readonly ReaderFileEntry[]): readonly ReaderFileEntry[] {
-  if (!dirPath) return children;
-  const targetNorm = normalizeReaderPath(dirPath);
-  const visit = (nodes: readonly ReaderFileEntry[]): readonly ReaderFileEntry[] =>
-    nodes.map(n =>
-      normalizeReaderPath(n.path) === targetNorm ? { ...n, isDirectory: true, children } : n.children?.length ? { ...n, children: visit(n.children) } : n,
-    );
-  return visit(tree);
-}
-
 function normalizeFilePreview(raw: Record<string, unknown>, requestedPath: string): ReaderFileContent {
   const kind = asString(raw.kind) ?? "text";
   const base: ReaderFileContent = {
@@ -161,18 +161,22 @@ function normalizeFilePreview(raw: Record<string, unknown>, requestedPath: strin
     size: asOptionalNumber(raw.size),
     truncated: asBoolean(raw.truncated),
     revision: asString(raw.revision),
+    fileVersion: kind === "directory" ? undefined : asOptionalString(raw.fileVersion),
     outsideWorkspace: asBoolean(raw.outsideWorkspace),
     absolutePath: asString(raw.absolutePath),
     pdfTextAvailable: asBoolean(raw.pdfTextAvailable),
     tableTextAvailable: asBoolean(raw.tableTextAvailable),
   };
   if (kind === "textWindow") {
+    const start = asOptionalNumber(raw.start) ?? 0;
+    const end = asOptionalNumber(raw.end) ?? 0;
     return {
       ...base,
       previewKind: "text-window",
-      windowStart: asOptionalNumber(raw.start) ?? 0,
-      windowEnd: asOptionalNumber(raw.end) ?? 0,
+      windowStart: start,
+      windowEnd: end,
       windowFirst: asOptionalNumber(raw.first) ?? 0,
+      windowChunks: [{ start, end, text: base.text }],
       totalBytes: asOptionalNumber(raw.size) ?? 0,
     };
   }
@@ -307,11 +311,13 @@ function normalizeRelatedSnapshot(raw: Record<string, unknown>, threadId: string
 
 class ReaderRuntimeController {
   private readonly options: ReaderControllerOptions;
+  private readonly live: ReturnType<typeof createReaderLiveRefresh>;
   private readonly changesCache: ChangesLruCache;
   private disposed = false;
   private legacyChangesUntil = 0;
   private openInCacheEpoch = 0;
   private readonly fileCache = new Map<string, { readonly value: Record<string, unknown>; readonly bytes: number }>();
+  private readonly directoryRevisions = new WeakMap<readonly ReaderFileEntry[], string>();
   private readonly openInCache = new Map<string, { readonly result: OpenInTargetsResult; readonly at: number }>();
   private readonly openInInFlight = new Map<string, { readonly epoch: number; readonly promise: Promise<OpenInTargetsResult> }>();
   private readonly relatedSnapshots = new Map<string, SideSessionMenuSnapshot>();
@@ -329,6 +335,7 @@ class ReaderRuntimeController {
 
   constructor(options: ReaderControllerOptions) {
     this.options = options;
+    this.live = createReaderLiveRefresh(options.readerStore ?? useReaderStore, this.refreshVisible);
     this.changesCache = options.changesCache ?? createChangesLruCache();
     // 自动绑定 HTML 预览租约撤销回调：单关/批量关/替换/换授权/卸载均自动撤销服务端租约。
     this.store.setRevokeHtmlPreviewLeaseHandler((leaseId: string, _url?: string, reason?: HtmlPreviewLeaseRevokeReason) => {
@@ -350,7 +357,8 @@ class ReaderRuntimeController {
       ...extra,
       live: live ? true : undefined,
       fresh: live && fresh ? true : undefined,
-      ifRevision: revision && !fresh ? revision : undefined,
+      // fresh 强制服务核对磁盘；ifRevision 同时避免相同内容再次传输和渲染。
+      ifRevision: revision,
     });
   }
 
@@ -369,12 +377,15 @@ class ReaderRuntimeController {
   private async fetchWithFileCache(
     cacheKey: string,
     useCache: boolean,
+    token: ScopedRequestToken,
     fetcher: (ifRevision?: string) => Promise<Record<string, unknown>>,
   ): Promise<Record<string, unknown>> {
     const cached = useCache ? this.fileCache.get(cacheKey)?.value : undefined;
     const raw = await fetcher(asString(cached?.revision));
-    const eff = raw?.notModified === true && cached ? cached : raw;
-    if (useCache && eff !== cached && eff) this.retainFileResponse(cacheKey, eff);
+    if (!this.store.isScopedRequestValid(token)) throw new DOMException("读取已取消", "AbortError");
+    if (token.tabId) this.live.observe(token.tabId, raw);
+    const eff = raw?.notModified === true && cached && raw.revision === cached.revision ? cached : raw;
+    if (useCache && eff !== cached && eff && !eff.notModified) this.retainFileResponse(cacheKey, eff);
     return asRecord(eff);
   }
 
@@ -398,6 +409,7 @@ class ReaderRuntimeController {
     tabId: string,
     params: {
       readonly initialPatch?: ReaderTabPatch;
+      readonly quiet?: AbortSignal;
       readonly fallbackError: string;
       readonly keepReadyOnError?: boolean;
       readonly onError?: (error: unknown) => ReaderTabPatch | null;
@@ -405,22 +417,32 @@ class ReaderRuntimeController {
     },
   ): Promise<T | null> {
     const token = this.store.beginScopedRequest(scopeKey, undefined, tabId);
-    this.store.updateTab(tabId, params.initialPatch ?? { loadState: "loading", errorMessage: null }, scopeKey, token);
+    const abort = () => token.controller.abort();
+    if (params.quiet?.aborted) abort();
+    params.quiet?.addEventListener("abort", abort, { once: true });
+    if (!params.quiet) this.store.updateTab(tabId, params.initialPatch ?? { loadState: "loading", errorMessage: null }, scopeKey, token);
     try {
+      if (!this.store.isScopedRequestValid(token)) return null;
       const result = await params.execute(token);
       if (!result || !this.store.isScopedRequestValid(token)) return null;
+      const previous = this.store.sessions[scopeKey]?.tabs.find(t => t.id === tabId);
+      if (params.quiet && previous?.loadState === "ready" && !previous.errorMessage && Object.keys(result.patch).length === 0) return result.value;
       this.store.updateTab(tabId, { loadState: "ready", errorMessage: null, ...result.patch }, scopeKey, token);
       return result.value;
     } catch (error) {
       if (!isAbortError(error) && this.store.isScopedRequestValid(token)) {
         const patch = params.onError?.(error) ?? {
-          loadState: params.keepReadyOnError ? "ready" : "error",
+          loadState:
+            params.keepReadyOnError || (params.quiet && this.store.sessions[scopeKey]?.tabs.find(t => t.id === tabId)?.loadState === "ready")
+              ? "ready"
+              : "error",
           errorMessage: toRuntimeApiError(error, params.fallbackError).message,
         };
         this.store.updateTab(tabId, patch, scopeKey, token);
       }
       return null;
     } finally {
+      params.quiet?.removeEventListener("abort", abort);
       this.store.completeScopedRequest(token);
     }
   }
@@ -450,60 +472,130 @@ class ReaderRuntimeController {
     target: ReaderTargetIdentity,
     tabId: string,
     path = "",
-    opts: { readonly query?: string } = {},
+    opts: { readonly query?: string; readonly quiet?: AbortSignal } = {},
   ): Promise<readonly ReaderFileEntry[] | null> => {
     const resolved = resolveScopeTarget(target);
     if (!resolved || this.disposed) return null;
     const query = (opts.query ?? "").trim();
-    const cacheKey = `files:${resolved.projectCacheKey}:${path}:${query}`;
     return this.runScopedTabLoad(resolved.scopeKey, tabId, {
+      quiet: opts.quiet,
       fallbackError: "读取工作区文件列表失败。",
       execute: async token => {
-        const eff = await this.fetchWithFileCache(cacheKey, true, ifRevision =>
-          this.postJson("/api/workspace/files", { ...resolved.payload, path, query: query || undefined, ifRevision }, { signal: token.signal }),
-        );
-        const entries = normalizeDirectoryEntries(eff.files);
-        const prevData = this.store.sessions[resolved.scopeKey]?.tabs.find(t => t.id === tabId)?.filesData;
-        const filesData = !query && path && prevData ? mergeDirectoryChildren(prevData, path, entries) : entries;
-        return { value: filesData, patch: { filesData } };
+        const tab = this.store.sessions[resolved.scopeKey]?.tabs.find(t => t.id === tabId);
+        const expanded = new Set(tab?.expandedDirs);
+        // 仅沿展开的目录逐级核对，父目录删除后不再读取其子级；全部就绪后一次替换。
+        const read = async (directory: string, prev?: readonly ReaderFileEntry[]): Promise<readonly ReaderFileEntry[]> => {
+          const cacheKey = JSON.stringify(["files", resolved.projectCacheKey, directory, query]);
+          const eff = await this.fetchWithFileCache(cacheKey, true, token, ifRevision =>
+            this.postJson(
+              "/api/workspace/files",
+              {
+                ...resolved.payload,
+                path: directory,
+                query: query || undefined,
+                ifRevision,
+                live: this.options.getCapabilities?.().workspaceFilesLive || undefined,
+              },
+              { signal: token.signal },
+            ),
+          );
+          // 同一来源可在多个会话打开，缓存版本不一定等于当前标签正在显示的版本。
+          const version = asOptionalString(eff.revision);
+          const entries = version && prev && this.directoryRevisions.get(prev) === version ? prev : normalizeDirectoryEntries(eff.files);
+          let next: ReaderFileEntry[] | undefined;
+          for (const [index, entry] of entries.entries()) {
+            if (query || !entry.isDirectory || !expanded.delete(entry.path) || directory === entry.path) continue;
+            const old = entry.children ?? prev?.find(item => item.path === entry.path)?.children;
+            const children = await read(entry.path, old);
+            if (children === entry.children) continue;
+            next ??= entries.slice();
+            next[index] = { ...entry, children };
+          }
+          const result = next ?? entries;
+          if (version) this.directoryRevisions.set(result, version);
+          return result;
+        };
+        const filesData = await read(path, tab?.filesData);
+        return { value: filesData, patch: tab?.filesData === filesData ? {} : { filesData } };
       },
     });
   };
 
   openFilesTab = (target: ReaderTargetIdentity, opts: { readonly path?: string; readonly query?: string } = {}): Promise<string | null> =>
-    this.openScopedTab(target, { kind: "files", filterQuery: opts.query ?? "" }, (_r, tabId) =>
-      this.loadDirectory(target, tabId, opts.path ?? "", { query: opts.query }),
+    this.openScopedTab(
+      target,
+      { kind: "files", path: opts.path, filterQuery: opts.query ?? "" },
+      (_r, tabId) => this.loadDirectory(target, tabId, opts.path ?? "", { query: opts.query }),
+      { includeSourceThread: true },
     );
 
   loadFile = async (
     target: ReaderTargetIdentity,
     tabId: string,
     path: string,
-    opts: { readonly window?: ReaderFileWindowRequest; readonly format?: ReaderFileFormatRequest } = {},
+    opts: { readonly window?: ReaderFileWindowRequest; readonly format?: ReaderFileFormatRequest; readonly quiet?: AbortSignal } = {},
   ): Promise<ReaderFileContent | null> => {
     const resolved = resolveScopeTarget(target);
     if (!resolved || this.disposed || !path) return null;
     const enhanced = this.options.getCapabilities?.().workspaceFilePreview !== false;
+    const live = this.options.getCapabilities?.().workspaceFilesLive === true;
+    const isIncrementalWindow = Boolean(opts.window && (opts.window.mode === "append" || opts.window.mode === "prepend"));
     const cacheKey = `file:${resolved.projectCacheKey}:${path}:${JSON.stringify([opts.window ?? null, opts.format ?? null])}`;
     return this.runScopedTabLoad(resolved.scopeKey, tabId, {
+      quiet: opts.quiet,
+      keepReadyOnError: isIncrementalWindow,
       fallbackError: "读取文件内容失败。",
+      onError: error => {
+        const failure = toRuntimeApiError(error, "读取文件内容失败。");
+        return failure.status === 404 || failure.status === 403 ? { loadState: "error", fileData: null, errorMessage: failure.message } : null;
+      },
       execute: async token => {
-        const eff = await this.fetchWithFileCache(cacheKey, !opts.window && !opts.format, ifRevision =>
-          this.postJson(
-            enhanced ? "/api/workspace/preview" : "/api/workspace/file",
-            {
-              ...resolved.payload,
-              path,
-              ifRevision,
-              window: enhanced ? opts.window : undefined,
-              page: enhanced ? opts.format?.page : undefined,
-              sheet: enhanced ? opts.format?.sheet : undefined,
-              representation: enhanced ? opts.format?.representation : undefined,
-            },
-            { signal: token.signal },
-          ),
-        );
-        const fileData = normalizeFilePreview(eff, path);
+        const previous = this.store.sessions[resolved.scopeKey]?.tabs.find(t => t.id === tabId)?.fileData;
+        // 遵守后端 Window #[serde(deny_unknown_fields)]：仅传白名单字段 direction / offset / version，不透传前端 mode
+        const windowPayload =
+          enhanced && opts.window
+            ? {
+                direction: opts.window.direction,
+                ...(opts.window.offset !== undefined ? { offset: opts.window.offset } : {}),
+                ...((opts.window.version ?? previous?.fileVersion) ? { version: opts.window.version ?? previous?.fileVersion } : {}),
+              }
+            : undefined;
+        let eff: Record<string, unknown>;
+        try {
+          eff = await this.fetchWithFileCache(cacheKey, !opts.window && !opts.format, token, ifRevision =>
+            this.postJson(
+              enhanced ? "/api/workspace/preview" : "/api/workspace/file",
+              {
+                ...resolved.payload,
+                path,
+                live: live || undefined,
+                ifRevision: opts.quiet ? previous?.revision : ifRevision,
+                ifFileVersion: enhanced && live && opts.quiet ? previous?.fileVersion : undefined,
+                window: windowPayload,
+                page: enhanced ? opts.format?.page : undefined,
+                sheet: enhanced ? opts.format?.sheet : undefined,
+                representation: enhanced ? opts.format?.representation : undefined,
+              },
+              { signal: token.signal },
+            ),
+          );
+        } catch (error) {
+          // 大文件滚动自动加载若遇 409 文件版本已变化，自动回退重读最新默认窗口避免卡死
+          const failure = toRuntimeApiError(error, "读取文件内容失败。");
+          if (isIncrementalWindow && failure.status === 409) {
+            eff = await this.postJson(
+              enhanced ? "/api/workspace/preview" : "/api/workspace/file",
+              { ...resolved.payload, path, live: live || undefined },
+              { signal: token.signal },
+            );
+            const refreshed = normalizeFilePreview(eff, path);
+            return { value: refreshed, patch: { fileData: refreshed } };
+          }
+          throw error;
+        }
+        if (opts.quiet && previous && (eff.notModified || (previous.revision && previous.revision === eff.revision))) return { value: previous, patch: {} };
+        const incoming = normalizeFilePreview(eff, path);
+        const fileData = isIncrementalWindow && opts.window ? mergeTextWindowSegment(previous, incoming, opts.window.direction) : incoming;
         return { value: fileData, patch: { fileData } };
       },
     });
@@ -535,12 +627,17 @@ class ReaderRuntimeController {
     }
   }
 
-  loadChanges = async (target: ReaderTargetIdentity, tabId: string, opts: { readonly fresh?: boolean } = {}): Promise<ReaderChangesPayload | null> => {
+  loadChanges = async (
+    target: ReaderTargetIdentity,
+    tabId: string,
+    opts: { readonly fresh?: boolean; readonly quiet?: AbortSignal } = {},
+  ): Promise<ReaderChangesPayload | null> => {
     const resolved = resolveScopeTarget(target);
     if (!resolved || this.disposed) return null;
     const cached = this.changesCache.getList(resolved.projectCacheKey);
     const cachedParts = cached ? splitChanges(cached) : null;
     return this.runScopedTabLoad(resolved.scopeKey, tabId, {
+      quiet: opts.quiet,
       initialPatch: cachedParts
         ? { changesData: cachedParts.files, changesMeta: cachedParts.meta, errorMessage: null }
         : { loadState: "loading", errorMessage: null },
@@ -548,6 +645,8 @@ class ReaderRuntimeController {
       keepReadyOnError: Boolean(cached),
       execute: async token => {
         const raw = await this.requestChangesRaw(this.buildLiveBody(resolved, {}, opts.fresh === true, cached?.revision), token.signal);
+        if (!this.store.isScopedRequestValid(token)) return null;
+        this.live.observe(tabId, raw);
         const payload: ReaderChangesPayload =
           raw?.notModified === true && cached
             ? cached
@@ -561,6 +660,13 @@ class ReaderRuntimeController {
                 files: asArray<ReaderChangeEntry>(raw.files),
               };
         if (payload !== cached) this.changesCache.setList(resolved.projectCacheKey, payload);
+        if (
+          opts.quiet &&
+          payload.revision &&
+          this.store.sessions[resolved.scopeKey]?.tabs.find(t => t.id === tabId)?.changesMeta?.revision === payload.revision
+        ) {
+          return { value: payload, patch: {} };
+        }
         const { files, meta } = splitChanges(payload);
         return { value: payload, patch: { changesData: files, changesMeta: meta } };
       },
@@ -568,13 +674,13 @@ class ReaderRuntimeController {
   };
 
   openChangesTab = (target: ReaderTargetIdentity, opts: { readonly fresh?: boolean } = {}): Promise<string | null> =>
-    this.openScopedTab(target, { kind: "changes" }, (_r, tabId) => this.loadChanges(target, tabId, opts));
+    this.openScopedTab(target, { kind: "changes" }, (_r, tabId) => this.loadChanges(target, tabId, opts), { includeSourceThread: true });
 
   loadDiff = async (
     target: ReaderTargetIdentity,
     tabId: string,
     change: ReaderDiffTarget,
-    opts: { readonly fresh?: boolean } = {},
+    opts: { readonly fresh?: boolean; readonly quiet?: AbortSignal } = {},
   ): Promise<ReaderDiffContent | null> => {
     const resolved = resolveScopeTarget(target);
     if (!resolved || this.disposed || !change.path) return null;
@@ -582,6 +688,7 @@ class ReaderRuntimeController {
     this.changesCache.pinActiveDetail(resolved.projectCacheKey, detailKey);
     const cached = this.changesCache.getDetail(resolved.projectCacheKey, detailKey);
     return this.runScopedTabLoad(resolved.scopeKey, tabId, {
+      quiet: opts.quiet,
       initialPatch: cached ? { diffData: cached, errorMessage: null } : { loadState: "loading", errorMessage: null },
       fallbackError: "读取文件差异失败。",
       keepReadyOnError: Boolean(cached),
@@ -589,7 +696,11 @@ class ReaderRuntimeController {
         const apiErr = toRuntimeApiError(error, "读取文件差异失败。");
         if (apiErr.status !== 409) return null;
         this.changesCache.invalidateProject(resolved.projectCacheKey);
-        return { loadState: "error", errorMessage: formatMissingChangeMessage(this.changesCache.getList(resolved.projectCacheKey), change) || apiErr.message };
+        return {
+          loadState: "error",
+          diffData: null,
+          errorMessage: formatMissingChangeMessage(this.changesCache.getList(resolved.projectCacheKey), change) || apiErr.message,
+        };
       },
       execute: async token => {
         const raw = await this.postJson(
@@ -597,6 +708,8 @@ class ReaderRuntimeController {
           this.buildLiveBody(resolved, { path: change.path, section: change.section, repository: change.repository }, opts.fresh === true, cached?.revision),
           { signal: token.signal },
         );
+        if (!this.store.isScopedRequestValid(token)) return null;
+        this.live.observe(tabId, raw);
         const detail: ReaderDiffContent =
           raw?.notModified === true && cached
             ? cached
@@ -616,6 +729,9 @@ class ReaderRuntimeController {
                 git: (raw.git as ReaderDiffContent["git"]) ?? null,
               };
         if (detail !== cached) this.changesCache.setDetail(resolved.projectCacheKey, detailKey, detail);
+        if (opts.quiet && detail.revision && this.store.sessions[resolved.scopeKey]?.tabs.find(t => t.id === tabId)?.diffData?.revision === detail.revision) {
+          return { value: detail, patch: {} };
+        }
         return { value: detail, patch: { diffData: detail } };
       },
     });
@@ -634,33 +750,52 @@ class ReaderRuntimeController {
     );
 
   openHtmlPreviewTab = (target: ReaderTargetIdentity, path: string, opts: { readonly reloadSeq?: number } = {}): Promise<string | null> =>
-    this.openScopedTab(
-      target,
-      { kind: "html-preview", path },
-      (resolved, tabId) =>
-        this.runScopedTabLoad(resolved.scopeKey, tabId, {
-          fallbackError: "无法初始化 HTML 隔离预览。",
-          execute: async token => {
-            const result = await this.postJson(
-              "/api/workspace/html-preview-session",
-              { ...resolved.payload, path },
-              { signal: token.signal, preferWsRead: false },
-            );
-            const leaseId = asOptionalString(result?.leaseId) ?? "";
-            const previewUrl = asOptionalString(result?.url) ?? "";
-            // 标签中途关闭或授权切换、或地址非法时立即撤销孤儿租约，杜绝服务端泄漏。
-            const valid = this.store.isScopedRequestValid(token);
-            if (!valid || result?.ok !== true || !leaseId || !isSafeHtmlPreviewUrl(previewUrl)) {
-              if (leaseId) void this.revokeHtmlPreviewLease(leaseId);
-              if (!valid) return null;
-              throw new Error("服务端返回的 HTML 隔离预览地址无效。");
-            }
-            const htmlPreviewData: ReaderHtmlPreviewContent = { path, leaseId, previewUrl, reloadSeq: opts.reloadSeq ?? 0 };
-            return { value: htmlPreviewData, patch: { htmlPreviewData } };
+    this.openScopedTab(target, { kind: "html-preview", path }, (resolved, tabId) => this.loadHtmlPreview(resolved, tabId, path, opts), {
+      includeSourceThread: true,
+      requireLoadResult: true,
+      guard: Boolean(path),
+    });
+
+  private loadHtmlPreview(resolved: ResolvedScope, tabId: string, path: string, opts: { reloadSeq?: number; quiet?: AbortSignal }) {
+    const previous = opts.quiet ? this.store.sessions[resolved.scopeKey]?.tabs.find(t => t.id === tabId)?.htmlPreviewData : null;
+    const live = this.options.getCapabilities?.().workspaceFilesLive;
+    return this.runScopedTabLoad(resolved.scopeKey, tabId, {
+      quiet: opts.quiet,
+      fallbackError: "无法初始化 HTML 隔离预览。",
+      execute: async token => {
+        const result = await this.postJson(
+          "/api/workspace/html-preview-session",
+          {
+            ...resolved.payload,
+            path,
+            live: live || undefined,
+            leaseId: live ? previous?.leaseId : undefined,
+            ifRevision: live ? previous?.revision : undefined,
           },
-        }),
-      { includeSourceThread: true, requireLoadResult: true, guard: Boolean(path) },
-    );
+          { signal: token.signal, preferWsRead: false },
+        );
+        if (this.store.isScopedRequestValid(token)) this.live.observe(tabId, result);
+        if (result.notModified === true && previous) return { value: previous, patch: {} };
+        const leaseId = asOptionalString(result?.leaseId) ?? "";
+        const previewUrl = asOptionalString(result?.url) ?? "";
+        // 标签中途关闭或授权切换、或地址非法时立即撤销孤儿租约，杜绝服务端泄漏。
+        const valid = this.store.isScopedRequestValid(token);
+        if (!valid || result?.ok !== true || !leaseId || !isSafeHtmlPreviewUrl(previewUrl)) {
+          if (leaseId) void this.revokeHtmlPreviewLease(leaseId);
+          if (!valid) return null;
+          throw new Error("服务端返回的 HTML 隔离预览地址无效。");
+        }
+        const htmlPreviewData: ReaderHtmlPreviewContent = {
+          path,
+          leaseId,
+          previewUrl,
+          revision: asOptionalString(result.revision),
+          reloadSeq: opts.reloadSeq ?? (previous ? (previous.reloadSeq ?? 0) + 1 : 0),
+        };
+        return { value: htmlPreviewData, patch: { htmlPreviewData } };
+      },
+    });
+  }
 
   loadOpenInTargets = async (target: ReaderTargetIdentity, path?: string, opts: { readonly force?: boolean } = {}): Promise<OpenInTargetsResult> => {
     const resolved = resolveScopeTarget(target);
@@ -719,7 +854,7 @@ class ReaderRuntimeController {
 
   refreshRelatedSnapshot = (
     threadId: string,
-    opts: { readonly scopeKey?: string; readonly signal?: AbortSignal; readonly force?: boolean } = {},
+    opts: { readonly scopeKey?: string; readonly signal?: AbortSignal; readonly force?: boolean; readonly quiet?: boolean; readonly tabId?: string } = {},
   ): Promise<SideSessionMenuSnapshot | null> => {
     const safeId = threadId.trim();
     if (!safeId || this.disposed) return Promise.resolve(null);
@@ -753,20 +888,17 @@ class ReaderRuntimeController {
         const latestPrev = this.relatedSnapshots.get(safeId) ?? prev;
         const merged = mergeSideSessionMenuSnapshot(latestPrev, normalizeRelatedSnapshot(asRecord(raw), safeId, this.now()));
         this.relatedSnapshots.set(safeId, merged);
-        const subTab = this.store.sessions[scopeKey]?.tabs.find(tab => tab.kind === "subagents");
+        const subTab = this.store.sessions[scopeKey]?.tabs.find(tab => tab.kind === "subagents" && (!opts.tabId || tab.id === opts.tabId));
         if (subTab) {
           const { sideThreads: _a, sideThreadsComplete: _b, sideThreadsError: _c, canCreateSideThread: _d, ...subagentsData } = merged;
-          this.store.updateTab(
-            subTab.id,
-            { loadState: "ready", errorMessage: null, subagentsData: subagentsData satisfies ReaderSubagentsSnapshot },
-            scopeKey,
-            token,
-          );
+          if (!opts.quiet || subTab.loadState !== "ready" || !sameListSnapshot(subTab.subagentsData, subagentsData)) {
+            this.store.updateTab(subTab.id, { loadState: "ready", errorMessage: null, subagentsData }, scopeKey, token);
+          }
         }
         for (const side of merged.sideThreads) this.store.updateSideTabState(side.threadId, side, scopeKey);
         return merged;
       } catch (error) {
-        if (!isAbortError(error)) this.options.onNotice?.(toRuntimeApiError(error, "读取关联会话失败。").message, true);
+        if (!opts.quiet && !isAbortError(error)) this.options.onNotice?.(toRuntimeApiError(error, "读取关联会话失败。").message, true);
         return this.relatedSnapshots.get(safeId) ?? prev;
       } finally {
         token.signal.removeEventListener("abort", abortRequest);
@@ -790,44 +922,24 @@ class ReaderRuntimeController {
     );
   };
 
-  private openTaskTab(
-    target: ReaderTargetIdentity,
-    tabInput: OpenReaderTabInput,
-    endpoint: string,
-    extraBody: Record<string, unknown>,
-    fallbackError: string,
-    toPatch: (raw: Record<string, unknown>, threadId: string) => ReaderTabPatch,
-  ): Promise<string | null> {
-    const threadId = target.sourceThreadId?.trim() || target.threadId?.trim() || "";
-    if (!threadId) return Promise.resolve(null);
-    return this.openScopedTab(target, tabInput, (resolved, tabId) =>
-      this.runScopedTabLoad(resolved.scopeKey, tabId, {
-        fallbackError,
-        execute: async token => {
-          const patch = toPatch(await this.postJson(endpoint, { threadId, ...extraBody }, { signal: token.signal }), threadId);
-          return { value: patch, patch };
-        },
-      }),
-    );
+  async readTaskRecords(threadId: string, signal: AbortSignal): Promise<ReaderTaskRecordsSnapshot> {
+    const raw = await this.postJson("/api/read/backgroundTaskRecords", { threadId }, { signal });
+    if (raw.threadId && raw.threadId !== threadId) throw new Error("读取后台任务列表失败。");
+    return {
+      threadId,
+      records: asArray<ReaderBackgroundTaskItem>(raw.records ?? raw.items ?? raw.tasks),
+      supported: raw.supported !== false,
+      reason: asString(raw.reason) ?? null,
+      loadedAtMs: this.now(),
+    };
   }
 
-  openTaskRecordsTab = (target: ReaderTargetIdentity): Promise<string | null> =>
-    this.openTaskTab(target, { kind: "records" }, "/api/read/backgroundTaskRecords", {}, "读取后台任务列表失败。", (raw, threadId) => ({
-      taskRecordsData: {
-        threadId,
-        records: asArray<ReaderBackgroundTaskItem>(raw?.records ?? raw?.items),
-        supported: raw?.supported !== false,
-        reason: asString(raw?.reason) ?? null,
-        loadedAtMs: this.now(),
-      } satisfies ReaderTaskRecordsSnapshot,
-    }));
-
-  openTaskDetailTab = (target: ReaderTargetIdentity, taskId: string, title?: string): Promise<string | null> =>
-    taskId
-      ? this.openTaskTab(target, { kind: "task", taskId, title }, "/api/read/backgroundTaskDetail", { taskId }, "读取任务详情失败。", raw => ({
-          taskDetailData: (raw?.task && typeof raw.task === "object" ? raw.task : raw) as ReaderBackgroundTaskItem,
-        }))
-      : Promise.resolve(null);
+  async readTaskDetail(threadId: string, taskId: string, signal: AbortSignal): Promise<ReaderBackgroundTaskItem> {
+    const raw = await this.postJson("/api/read/backgroundTaskDetail", { threadId, taskId }, { signal });
+    const task = (raw.task ?? raw.record ?? raw) as ReaderBackgroundTaskItem;
+    if ((raw.threadId && raw.threadId !== threadId) || task.id !== taskId) throw new Error("无法读取后台任务详情");
+    return task;
+  }
 
   stopBackgroundTask = (
     threadId: string,
@@ -838,26 +950,44 @@ class ReaderRuntimeController {
       receiptId: opts.receiptId,
     });
 
-  handleWorkspaceChanged = (_watchId?: string): void => {
-    const { activeScopeKey: activeScope, sessions } = this.store;
-    const session = activeScope ? sessions[activeScope] : undefined;
-    if (!activeScope || !session?.open) return;
+  startLiveRefresh = () => this.live.start();
+  handleWorkspaceChanged = (watchId?: string) => this.live.notify(watchId ? { method: "workspace/changed", params: { watchId } } : { method: "remote/resync" });
+  handleReaderEvent = (event: RuntimeServerEvent) => this.live.notify(event);
+
+  private refreshVisible = async (scopeKey: string, tab: ReaderTab, quiet: AbortSignal, fresh: boolean) => {
     const target: ReaderTargetIdentity = {
-      scopeKey: activeScope,
-      threadId: activeScope.startsWith("thread:") ? activeScope.slice(7) : undefined,
-      projectId: activeScope.startsWith("new:") ? activeScope.slice(4) : undefined,
+      scopeKey,
+      threadId: scopeKey.startsWith("thread:") ? scopeKey.slice(7) : undefined,
+      projectId: scopeKey.startsWith("new:") ? scopeKey.slice(4) : undefined,
+      sourceThreadId: tab.sourceThreadId,
+      sourceProjectId: tab.sourceProjectId,
     };
-    for (const tab of session.tabs) {
-      if (tab.kind === "changes") void this.loadChanges({ ...target, sourceProjectId: tab.sourceProjectId }, tab.id, { fresh: true });
-      else if (tab.kind === "diff" && tab.id === session.activeTabId && tab.path && tab.section) {
-        void this.loadDiff(
-          { ...target, sourceThreadId: tab.sourceThreadId, sourceProjectId: tab.sourceProjectId },
-          tab.id,
-          { path: tab.path, section: tab.section, repository: tab.repository },
-          { fresh: true },
-        );
-      }
+    const resolved = resolveScopeTarget(target);
+    if (!resolved || this.disposed || quiet.aborted) return;
+    if (tab.kind === "changes") return this.loadChanges(target, tab.id, { fresh, quiet });
+    if (tab.kind === "diff" && tab.section)
+      return this.loadDiff(target, tab.id, { path: tab.path, section: tab.section, repository: tab.repository }, { fresh, quiet });
+    if (tab.kind === "files") return this.loadDirectory(target, tab.id, tab.path, { quiet });
+    if (tab.kind === "file") return this.loadFile(target, tab.id, tab.path, { quiet });
+    if (tab.kind === "html-preview" && this.options.getCapabilities?.().workspaceFilesLive) {
+      return this.loadHtmlPreview(resolved, tab.id, tab.path, { quiet });
     }
+    if (!("threadId" in resolved.payload)) return;
+    const { threadId } = resolved.payload;
+    if (tab.kind === "subagents") return this.refreshRelatedSnapshot(threadId, { scopeKey, tabId: tab.id, signal: quiet, quiet: true });
+    if (tab.kind !== "records" && tab.kind !== "task") return;
+    return this.runScopedTabLoad(scopeKey, tab.id, {
+      quiet,
+      fallbackError: "读取后台任务失败。",
+      execute: async token => {
+        if (tab.kind === "task" && tab.taskId) {
+          const taskDetailData = await this.readTaskDetail(threadId, tab.taskId, token.signal);
+          return { value: true, patch: { taskDetailData } };
+        }
+        const taskRecordsData = await this.readTaskRecords(threadId, token.signal);
+        return { value: true, patch: sameListSnapshot(tab.taskRecordsData, taskRecordsData) ? {} : { taskRecordsData } };
+      },
+    });
   };
 
   private clearLocalCaches(): void {
@@ -889,6 +1019,7 @@ class ReaderRuntimeController {
   };
 
   dispose = (): void => {
+    this.live.stop();
     this.disposed = true;
     this.clearLocalCaches();
     this.store.disposeAllSessions();

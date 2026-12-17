@@ -25,6 +25,16 @@ export type ReaderTextWindowDirection = "head" | "prev" | "next" | "tail";
 export interface ReaderFileWindowRequest {
   readonly direction: ReaderTextWindowDirection;
   readonly offset?: number;
+  /** 文件版本指纹（由 controller 自动补齐，供服务端校验防读串） */
+  readonly version?: string;
+  /** 滚动自动加载模式：append 向下拼接、prepend 向上前置拼接、replace 整窗替换 */
+  readonly mode?: "append" | "prepend" | "replace";
+}
+
+export interface ReaderTextWindowChunk {
+  readonly start: number;
+  readonly end: number;
+  readonly text: string;
 }
 
 export interface ReaderFileFormatRequest {
@@ -186,6 +196,8 @@ export interface ReaderFileContent {
   windowStart?: number;
   windowEnd?: number;
   windowFirst?: number;
+  /** 滚动自动加载保留的有序字节分段（按字节滑动裁剪，上限 2 MiB） */
+  windowChunks?: readonly ReaderTextWindowChunk[];
   totalBytes?: number;
   /** 图片预览字段 */
   imageUrl?: string;
@@ -247,6 +259,7 @@ export interface ReaderDiffContent {
 
 export interface ReaderHtmlPreviewContent {
   path: string;
+  revision?: string;
   /** 内联 HTML 源码，经严格沙盒 iframe srcDoc 隔离渲染 */
   html?: string;
   /** 可选受检本机隔离预览地址（必须通过 isSafeHtmlPreviewUrl 校验） */
@@ -422,7 +435,7 @@ export interface ReaderTab {
   scopeKey: string;
   dedupeKey: string;
   title: string;
-  /** 标准化路径；列表/会话/任务/启动器标签为空字符串 */
+  /** 标准化路径；文件列表可绑定子目录，其他列表、会话、任务和启动器标签为空字符串 */
   path: string;
   /** 归属来源会话 ID（从侧边/子智能体会话打开文件或 Diff 时绑定原会话，绝不误借主会话身份） */
   sourceThreadId?: string;

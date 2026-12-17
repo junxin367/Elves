@@ -7,6 +7,8 @@ import { REPO_ROOT, importWorkspaceModule } from "./workspace-ts-test-loader.mjs
 
 const READER_DIR = path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader");
 const readerStoreMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/readerStore.ts");
+const pierreDiffMod = await importWorkspaceModule("apps/elves-workspace/src/engines/diff/pierreDiff.ts");
+const { createReaderController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/readerController.ts");
 const {
   CHANGES_CACHE_MEMORY_LIMIT_BYTES,
   HTML_PREVIEW_ISOLATED_ORIGIN_SANDBOX,
@@ -17,6 +19,7 @@ const {
   READER_MIN_WIDTH,
   READER_MOBILE_BREAKPOINT_PX,
   READER_PANEL_WIDTH_STORAGE_KEY,
+  TEXT_WINDOW_MAX_RETAINED_BYTES,
   buildArchiveTree,
   buildSessionScopeKey,
   buildTabDedupeKey,
@@ -38,11 +41,189 @@ const {
   isSafeImageSourceUrl,
   isSafeMediaStreamUrl,
   mergeSideSessionMenuSnapshot,
+  mergeTextWindowSegment,
   normalizeReaderPath,
   resolveFilePreviewKind,
   resolveSideThreadStatusBadge,
   sortSubagentsByRecent,
 } = readerStoreMod;
+
+function liveFixture(t, request) {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 10000 });
+  const store = createReaderStore({ storage: null });
+  const calls = [];
+  const reader = createReaderController({
+    readerStore: store,
+    getCapabilities: () => ({ workspaceChangesLive: true, workspaceFilesLive: true }),
+    transport: {
+      request: async (path, opts) => {
+        calls.push({ path, ...opts });
+        return request(path, opts.body, calls.length);
+      },
+    },
+  });
+  const api = store.getState();
+  api.setActiveSessionScope("thread:a");
+  const stop = reader.startLiveRefresh();
+  t.after(() => {
+    stop();
+    reader.dispose();
+  });
+  const tick = async ms => {
+    t.mock.timers.tick(ms);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  const notify = watchId => reader.handleReaderEvent({ method: "workspace/changed", params: { watchId } });
+  const tab = id => store.getState().sessions["thread:a"].tabs.find(item => item.id === id);
+  return { reader, api, calls, tick, notify, tab };
+}
+
+test("阅读器静默复核：按目录过滤通知、续订超过 45 秒、隐藏停读和切回补读", async t => {
+  const { reader, api, calls, tick, notify, tab } = liveFixture(t, (_path, _body, n) => ({
+    watchId: "root",
+    watchIntervalMs: 15000,
+    revision: "v1",
+    files: [{ path: "foo" }],
+    notModified: n !== 1,
+  }));
+  const id = await reader.openChangesTab({ threadId: "a" });
+  const initial = tab(id);
+  notify("other");
+  await tick(1000);
+  assert.equal(calls.length, 1);
+  for (let i = 0; i < 4; i++) await tick(15000);
+  assert.equal(calls.length, 5);
+  assert.equal(calls.at(-1).body.ifRevision, "v1");
+  assert.strictEqual(tab(id), initial);
+  api.setPanelOpen(false);
+  notify("root");
+  await tick(60000);
+  assert.equal(calls.length, 5);
+  api.setPanelOpen(true);
+  await tick(500);
+  assert.equal(calls.length, 6);
+  assert.equal(calls.at(-1).body.fresh, true);
+  notify("root");
+  notify("root");
+  await tick(500);
+  assert.equal(calls.length, 7);
+});
+
+test("阅读器静默复核：文件按原始来源读取，切走中止，迟到响应不能回写", async t => {
+  let finish;
+  const { api, reader, notify, tick, calls, tab } = liveFixture(t, (_path, _body, n) =>
+    n === 2
+      ? new Promise(resolve => {
+          finish = resolve;
+        })
+      : { watchId: "dir", watchIntervalMs: 5000, path: "a.txt", text: String(n), kind: "text", fileVersion: "version" },
+  );
+  const id = await reader.openFileTab({ threadId: "a", sourceThreadId: "child" }, "a.txt");
+  await tick(5000);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].body.threadId, "child");
+  assert.equal(calls[1].body.ifFileVersion, "version");
+  assert.equal(tab(id).loadState, "ready");
+  api.openTab({ kind: "launcher" });
+  assert.equal(calls[1].signal.aborted, true);
+  finish({ kind: "text", text: "late" });
+  notify("dir");
+  await tick(500);
+  assert.equal(tab(id).fileData.text, "1");
+  api.selectTab(id);
+  await tick(500);
+  assert.equal(tab(id).fileData.text, "3");
+  reader.handleReaderEvent({ method: "turn/completed", params: { threadId: "other" } });
+  await tick(500);
+  assert.equal(calls.length, 3);
+  reader.handleReaderEvent({ method: "item/completed", params: { threadId: "child", item: { type: "commandExecution" } } });
+  await tick(500);
+  assert.equal(tab(id).fileData.text, "4");
+});
+
+test("阅读器静默复核：展开目录独立核对，收起后停止，跨项目不借用主会话", async t => {
+  const { api, reader, tick, tab, notify, calls } = liveFixture(t, (_, body, n) => {
+    if (!body.path && body.ifRevision === "root") return { watchId: "dir", notModified: true, revision: "root" };
+    const item = body.path ? { path: `src/${n}.ts`, name: `${n}.ts`, kind: "file" } : { path: "src", name: "src", kind: "directory" };
+    return { watchId: "dir", revision: body.path ? String(n) : "root", files: [item] };
+  });
+  const id = await reader.openFilesTab({ threadId: "a", sourceProjectId: "project-x" });
+  api.updateTab(id, { expandedDirs: ["src"], scrollTop: 100, filterQuery: "ts" });
+  await tick(500);
+  assert.deepEqual(
+    calls.map(call => call.body.path),
+    ["", "", "src"],
+  );
+  assert.ok(calls.every(call => call.body.projectId === "project-x" && !call.body.threadId));
+  assert.equal(tab(id).filesData[0].children[0].path, "src/3.ts");
+  notify("dir");
+  await tick(500);
+  assert.equal(tab(id).filesData[0].children[0].path, "src/5.ts");
+  assert.equal(tab(id).scrollTop, 100);
+  assert.equal(tab(id).filterQuery, "ts");
+  api.updateTab(id, { expandedDirs: [] });
+  notify("dir");
+  await tick(500);
+  assert.equal(calls.filter(call => call.body.path === "src").length, 2);
+});
+
+test("阅读器静默复核：只刷新当前 Diff，在途事件只追加一次核对，换授权释放", async t => {
+  let finish;
+  const { reader, api, calls, tick, notify, tab } = liveFixture(t, (_, body, n) => {
+    if (n === 3)
+      return new Promise(resolve => {
+        finish = resolve;
+      });
+    return { watchId: "git", watchIntervalMs: 15000, revision: `v${n}`, diff: `line-${n}`, path: body.path, files: [] };
+  });
+  const list = await reader.openChangesTab({ threadId: "a" });
+  const diff = await reader.openDiffTab({ threadId: "a" }, { path: "test.ts", section: "staged", repository: "lib" });
+  notify("git");
+  await tick(500);
+  notify("git");
+  notify("git");
+  await tick(500);
+  assert.equal(calls.length, 3);
+  finish({ watchId: "git", watchDirty: true, revision: "v3", diff: "before" });
+  await tick(0);
+  await tick(500);
+  assert.equal(calls.length, 4);
+  assert.equal(calls[3].body.repository, "lib");
+  assert.equal(calls[3].body.section, "staged");
+  assert.equal(tab(diff).diffData.diffText, "line-4");
+  assert.equal(tab(list).changesMeta.revision, "v1");
+  api.selectTab(list);
+  await tick(500);
+  assert.equal(tab(list).changesMeta.revision, "v5");
+  reader.handleAuthChanged(10);
+  await tick(60000);
+  assert.equal(calls.length, 5);
+});
+
+test("阅读器静默复核：关联通知更新子智能体，任务详情跟进原生输出，结束后降频", async t => {
+  const { reader, api, calls, tick, tab } = liveFixture(t, (url, body, n) => {
+    if (url.endsWith("relatedThreads")) return { subagents: [], completedSubagents: [{ id: "child", status: "completed" }] };
+    if (url.endsWith("backgroundTaskRecords")) return { threadId: "a", records: [{ id: "cmd", status: "completed" }] };
+    return { threadId: body.threadId, task: { id: body.taskId, status: n === 4 ? "completed" : "running", output: `result-${n}` } };
+  });
+  const agents = api.openTab({
+    kind: "subagents",
+    subagentsData: { threadId: "a", subagents: [{ id: "child", status: "active" }], completedSubagents: [], loadedAtMs: 0 },
+  });
+  reader.handleReaderEvent({ method: "remote/relatedThreadsChanged", params: { threadId: "a" } });
+  await tick(500);
+  assert.equal(tab(agents.tab.id).subagentsData.completedSubagents[0].id, "child");
+  const records = api.openTab({ kind: "records", taskRecordsData: { threadId: "a", records: [] } });
+  await tick(500);
+  assert.equal(tab(records.tab.id).taskRecordsData.records[0].id, "cmd");
+  const detail = api.openTab({ kind: "task", taskId: "cmd", taskDetailData: { id: "cmd", status: "running" } });
+  await tick(500);
+  assert.equal(tab(detail.tab.id).taskDetailData.output, "result-3");
+  await tick(2000);
+  assert.equal(tab(detail.tab.id).taskDetailData.status, "completed");
+  await tick(3000);
+  assert.equal(calls.length, 4);
+});
 
 test("测试 1：按会话与新建项目独立保留标签、选中项、显隐、宽度、标签栏滚动及阅读位置", () => {
   const store = createReaderStore();
@@ -719,13 +900,15 @@ test("测试 9：sourceThreadId / sourceProjectId 作用域归属隔离（侧边
   const crossProjDiff = store.getState().openTab({ kind: "diff", path: "src/app.ts", section: "unstaged", sourceProjectId: "proj-ext" });
   const mainFilesList = store.getState().openTab({ kind: "files" });
   const crossProjFilesList = store.getState().openTab({ kind: "files", sourceProjectId: "proj-ext" });
+  const childFilesList = store.getState().openTab({ kind: "files", sourceThreadId: "child" });
 
-  assert.equal(store.getState().sessions["thread:main"].tabs.length, 7, "不同来源归属的同名文件/Diff/列表必须严格隔离");
+  assert.equal(store.getState().sessions["thread:main"].tabs.length, 8, "不同来源归属的同名文件/Diff/列表必须严格隔离");
   assert.notEqual(mainFile.tab.id, sideFile.tab.id);
   assert.notEqual(mainFile.tab.id, crossProjFile.tab.id);
   assert.notEqual(sideFile.tab.id, crossProjFile.tab.id);
   assert.notEqual(mainDiff.tab.id, crossProjDiff.tab.id);
   assert.notEqual(mainFilesList.tab.id, crossProjFilesList.tab.id);
+  assert.notEqual(mainFilesList.tab.id, childFilesList.tab.id);
 
   assert.equal(mainFile.tab.sourceThreadId, undefined);
   assert.equal(sideFile.tab.sourceThreadId, "side-42");
@@ -1150,4 +1333,151 @@ test("子智能体排序：分组内按最近执行时间倒序排列（updatedA
   assert.match(extensionViewsSrc, /sortSubagentsByRecent\(snapshot\?\.subagents \?\? \[\]\)/);
   assert.match(extensionViewsSrc, /sortSubagentsByRecent\(snapshot\?\.completedSubagents \?\? \[\]\)/);
   assert.match(sideMenuSrc, /sortSubagentsByRecent\(effectiveSnapshot\?\.subagents \?\? \[\]\)/);
+});
+
+test("mergeTextWindowSegment 支持双向无缝拼接、2 MiB 滑动窗口淘汰、版本切换重置与双层调用幂等", () => {
+  const CHUNK = 256 * 1024;
+  const TOTAL = 6 * 1024 * 1024;
+  assert.equal(TEXT_WINDOW_MAX_RETAINED_BYTES, 2 * 1024 * 1024);
+
+  // 1. 向下顺向拼接与超过 2 MiB 自动淘汰最早头部段
+  let cur = {
+    path: "logs/huge.log",
+    text: "chunk-0|",
+    size: TOTAL,
+    totalBytes: TOTAL,
+    windowStart: 0,
+    windowEnd: CHUNK,
+    windowFirst: 0,
+    fileVersion: "v1",
+    truncated: true,
+    windowChunks: [{ start: 0, end: CHUNK, text: "chunk-0|" }],
+  };
+  for (let i = 1; i <= 9; i += 1) {
+    cur = mergeTextWindowSegment(
+      cur,
+      {
+        path: "logs/huge.log",
+        text: `chunk-${i}|`,
+        size: TOTAL,
+        totalBytes: TOTAL,
+        windowStart: i * CHUNK,
+        windowEnd: (i + 1) * CHUNK,
+        windowFirst: 0,
+        fileVersion: "v1",
+        truncated: true,
+      },
+      "next",
+    );
+  }
+  // 10 段共 2.5 MiB -> 淘汰前 2 段，保留 chunk-2..chunk-9（正好 2 MiB = 8 段）
+  assert.equal(cur.windowChunks.length, 8);
+  assert.equal(cur.windowStart, 2 * CHUNK);
+  assert.equal(cur.windowEnd, 10 * CHUNK);
+  assert.equal(cur.text.startsWith("chunk-2|"), true);
+  assert.equal(cur.text.endsWith("chunk-9|"), true);
+  assert.equal(cur.truncated, true);
+
+  // 2. 幂等保护：controller 已合并并淘汰后，hook 再次用旧 prev 调用不会重复拼接或压扁 windowChunks
+  const stalePrev = {
+    path: "logs/huge.log",
+    text: "chunk-0|chunk-1|",
+    size: TOTAL,
+    totalBytes: TOTAL,
+    windowStart: 0,
+    windowEnd: 2 * CHUNK,
+    windowFirst: 0,
+    fileVersion: "v1",
+    truncated: true,
+  };
+  const idempotent = mergeTextWindowSegment(stalePrev, cur, "next");
+  assert.equal(idempotent, cur);
+  assert.equal(idempotent.windowChunks.length, 8);
+
+  // 3. 向上前置拼接与超过 maxRetainedBytes 自动淘汰最远尾部段
+  let up = {
+    path: "logs/huge.log",
+    text: "tail-3",
+    size: TOTAL,
+    totalBytes: TOTAL,
+    windowStart: 3 * CHUNK,
+    windowEnd: 4 * CHUNK,
+    windowFirst: 0,
+    fileVersion: "v1",
+    truncated: true,
+    windowChunks: [{ start: 3 * CHUNK, end: 4 * CHUNK, text: "tail-3" }],
+  };
+  up = mergeTextWindowSegment(
+    up,
+    {
+      path: "logs/huge.log",
+      text: "tail-2|",
+      size: TOTAL,
+      totalBytes: TOTAL,
+      windowStart: 2 * CHUNK,
+      windowEnd: 3 * CHUNK,
+      windowFirst: 0,
+      fileVersion: "v1",
+      truncated: true,
+    },
+    "prev",
+    2 * CHUNK,
+  );
+  up = mergeTextWindowSegment(
+    up,
+    {
+      path: "logs/huge.log",
+      text: "tail-1|",
+      size: TOTAL,
+      totalBytes: TOTAL,
+      windowStart: CHUNK,
+      windowEnd: 2 * CHUNK,
+      windowFirst: 0,
+      fileVersion: "v1",
+      truncated: true,
+    },
+    "prev",
+    2 * CHUNK,
+  );
+  assert.equal(up.windowChunks.length, 2);
+  assert.equal(up.windowStart, CHUNK);
+  assert.equal(up.windowEnd, 3 * CHUNK);
+  assert.equal(up.text, "tail-1|tail-2|");
+
+  // 4. 文件版本变化或偏移不连续时回退整窗替换，防止跨字符拼接错位
+  const versionReset = mergeTextWindowSegment(
+    up,
+    {
+      path: "logs/huge.log",
+      text: "new-version",
+      size: TOTAL,
+      totalBytes: TOTAL,
+      windowStart: 3 * CHUNK,
+      windowEnd: 4 * CHUNK,
+      windowFirst: 0,
+      fileVersion: "v2",
+      truncated: true,
+    },
+    "next",
+  );
+  assert.equal(versionReset.text, "new-version");
+  assert.equal(versionReset.windowChunks.length, 1);
+
+  const nonAdjacentReset = mergeTextWindowSegment(
+    up,
+    {
+      path: "logs/huge.log",
+      text: "jumped",
+      size: TOTAL,
+      totalBytes: TOTAL,
+      windowStart: 5 * CHUNK,
+      windowEnd: 6 * CHUNK,
+      windowFirst: 0,
+      fileVersion: "v1",
+      truncated: true,
+    },
+    "next",
+  );
+  assert.equal(nonAdjacentReset.text, "jumped");
+  assert.equal(nonAdjacentReset.windowChunks.length, 1);
 });

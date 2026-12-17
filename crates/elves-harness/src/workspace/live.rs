@@ -21,6 +21,37 @@ pub(crate) struct Registry {
     inner: Arc<RegistryInner>,
 }
 
+// 文件和变更共用工作目录监听，文件正文不进入 Git 缓存；读取期间再次变化时由可见页补读。
+pub(super) struct FileWatch(Option<(Arc<Entry>, u64)>);
+
+impl FileWatch {
+    pub(super) async fn start(
+        state: &WebState,
+        payload: &Value,
+        root: &Path,
+        outside_workspace: bool,
+    ) -> Result<Self, ApiError> {
+        if !live_options(payload)?.0 || outside_workspace {
+            return Ok(Self(None));
+        }
+        let entry = state
+            .controller
+            .workspace
+            .changes()
+            .retain(root.to_path_buf(), Arc::downgrade(&state.controller))
+            .await;
+        let generation = entry.generation.load(Ordering::Acquire);
+        Ok(Self(Some((entry, generation))))
+    }
+
+    pub(super) fn attach(self, mut value: Value) -> Value {
+        if let Some((entry, generation)) = self.0 {
+            entry.attach(&mut value, generation);
+        }
+        value
+    }
+}
+
 #[derive(Default)]
 struct RegistryInner {
     entries: Mutex<HashMap<PathBuf, Arc<Entry>>>,
@@ -132,18 +163,11 @@ impl Registry {
         }
     }
 
-    pub(super) async fn read<F, Fut>(
+    async fn retain(
         &self,
         root: PathBuf,
-        key: String,
-        fresh: bool,
         controller: std::sync::Weak<crate::HarnessController>,
-        load: F,
-    ) -> Result<Value, ApiError>
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<Value, ApiError>>,
-    {
+    ) -> Arc<Entry> {
         if !self.inner.sweeping.swap(true, Ordering::Relaxed) {
             let weak = Arc::downgrade(&self.inner);
             tokio::spawn(async move {
@@ -192,6 +216,22 @@ impl Registry {
         };
         entry.last_used.store(now(), Ordering::Relaxed);
         entry.start_watch();
+        entry
+    }
+
+    pub(super) async fn read<F, Fut>(
+        &self,
+        root: PathBuf,
+        key: String,
+        fresh: bool,
+        controller: std::sync::Weak<crate::HarnessController>,
+        load: F,
+    ) -> Result<Value, ApiError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Value, ApiError>>,
+    {
+        let entry = self.retain(root, controller).await;
         // 同目录同 key 细粒度单飞合并；不同 key（如 list 与单文件 diff）并行不互斥，且不跨 load().await 持有 cache 锁。
         let requested_at = Instant::now();
         let key_lock = {
@@ -209,11 +249,7 @@ impl Registry {
         };
         let _key_guard = key_lock.lock().await;
         let generation = entry.generation.load(Ordering::Acquire);
-        let interval = if entry.watch_ready.load(Ordering::Acquire) {
-            CHECK_MS
-        } else {
-            FALLBACK_MS
-        };
+        let interval = entry.interval();
         let reusable = {
             let cache = entry.cache.lock().await;
             cache
@@ -257,15 +293,27 @@ impl Registry {
             }
             value
         };
-        value["watchId"] = json!(entry.id);
-        value["watchVersion"] = json!(generation);
-        value["watchDirty"] = json!(generation != entry.generation.load(Ordering::Acquire));
-        value["watchIntervalMs"] = json!(interval);
+        entry.attach(&mut value, generation);
         Ok(value)
     }
 }
 
 impl Entry {
+    fn interval(&self) -> u64 {
+        if self.watch_ready.load(Ordering::Acquire) {
+            CHECK_MS
+        } else {
+            FALLBACK_MS
+        }
+    }
+
+    fn attach(&self, value: &mut Value, generation: u64) {
+        value["watchId"] = json!(self.id);
+        value["watchVersion"] = json!(generation);
+        value["watchDirty"] = json!(generation != self.generation.load(Ordering::Acquire));
+        value["watchIntervalMs"] = json!(self.interval());
+    }
+
     fn changed(self: &Arc<Self>, topology: bool) {
         if topology {
             self.watch_dirty.store(true, Ordering::Release);

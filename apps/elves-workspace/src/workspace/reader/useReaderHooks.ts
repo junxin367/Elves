@@ -23,6 +23,7 @@ import {
   type ReaderTaskRecordsSnapshot,
   clampReaderWidth,
   createChangesLruCache,
+  mergeTextWindowSegment,
   normalizeReaderPath,
 } from "./readerStore";
 
@@ -49,6 +50,7 @@ export function useFileLineHeight() {
 
 export interface ReaderScopedLoadContext {
   readonly scopeKey: string;
+  readonly force?: boolean;
   readonly authEpoch: number;
   readonly signal: AbortSignal;
   readonly tab: ReaderTab;
@@ -206,6 +208,7 @@ export function useScopedTabLoader({
 
       const loadCtx: ReaderScopedLoadContext = {
         scopeKey: token.scopeKey,
+        force: options?.force,
         authEpoch: token.authEpoch,
         signal: token.signal,
         tab,
@@ -227,7 +230,11 @@ export function useScopedTabLoader({
         }
       }
 
-      api.updateTab(tab.id, { loadState: "loading", errorMessage: null }, token.scopeKey, token);
+      const isIncrementalWindowLoad =
+        tab.kind === "file" && Boolean(options?.window && (options.window.mode === "append" || options.window.mode === "prepend") && tab.fileData);
+      if (!isIncrementalWindowLoad) {
+        api.updateTab(tab.id, { loadState: "loading", errorMessage: null }, token.scopeKey, token);
+      }
 
       try {
         if (tab.kind === "files" && onLoadFiles) {
@@ -243,7 +250,7 @@ export function useScopedTabLoader({
             store.getState().updateTab(tab.id, { changesData: files, changesMeta: meta, loadState: "ready", errorMessage: null }, token.scopeKey, token);
           }
         } else if (tab.kind === "file" && onLoadFile) {
-          const fileData = await onLoadFile({
+          const rawFileData = await onLoadFile({
             ...loadCtx,
             path: tab.path,
             line: tab.line,
@@ -251,6 +258,9 @@ export function useScopedTabLoader({
             ...(options?.format ? { format: options.format } : {}),
           });
           if (store.getState().isScopedRequestValid(token)) {
+            const latestPrev = store.getState().sessions[token.scopeKey]?.tabs.find(t => t.id === tab.id)?.fileData ?? tab.fileData;
+            const fileData =
+              isIncrementalWindowLoad && options?.window ? mergeTextWindowSegment(latestPrev, rawFileData, options.window.direction) : rawFileData;
             store.getState().updateTab(tab.id, { fileData, loadState: "ready", errorMessage: null }, token.scopeKey, token);
           }
         } else if (tab.kind === "diff" && onLoadDiff) {
@@ -283,6 +293,7 @@ export function useScopedTabLoader({
         }
       } catch (error) {
         if (token.signal.aborted || !store.getState().isScopedRequestValid(token)) return;
+        if (isIncrementalWindowLoad) return;
         const message = error instanceof Error ? error.message : String(error || "读取失败");
         store.getState().updateTab(tab.id, { loadState: "error", errorMessage: message }, token.scopeKey, token);
       } finally {

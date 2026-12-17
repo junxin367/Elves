@@ -338,7 +338,10 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     [activeBackend, activeInstanceId, authState.readOnly, creating, selectedThreadId, sessionPermissionsSupported],
   );
 
-  const readerLoaders = useMemo(() => createWorkspaceReaderLoaders(reader, transport), [reader, transport]);
+  const readerLoaders = useMemo(() => createWorkspaceReaderLoaders(reader), [reader]);
+  useEffect(() => {
+    if (activeRoute === "sessions" && authState.authenticated && transportConnected) return reader.startLiveRefresh();
+  }, [activeRoute, authState.authenticated, transportConnected, reader]);
 
   const activeConversationTitle = useMemo(() => {
     if (creating) {

@@ -1496,6 +1496,7 @@ pub(super) async fn session(
     // 用户选择方案 2：显式声明正文隐式文件引用批量存在性校验接口，兼容连接旧后端时前端回退静态规则。
     response["capabilities"]["workspacePathsExist"] = json!(true);
     response["capabilities"]["workspaceChangesLive"] = json!(true);
+    response["capabilities"]["workspaceFilesLive"] = json!(true);
     // 用户要求 Antigravity 右下角 5h/7d 自动监控，数据经所属实例后台官方 TUI 的 /usage 与 statusLine 获取。
     response["capabilities"]["antigravityUsage"] = json!(true);
     response["capabilities"]["desktopCodexImageInput"] =

@@ -42,12 +42,11 @@ import type {
   TurnPlanStep,
   TurnPlanStepStatus,
 } from "./conversation/index";
-import type { ReaderBackgroundTaskItem, ReaderScopedLoadContext, ReaderTabLoaders, ReaderTaskRecordsSnapshot } from "./reader/index";
+import type { ReaderScopedLoadContext, ReaderTabLoaders } from "./reader/index";
 import { useReaderStore } from "./reader/readerStore";
 import type { QuestionAnswerMap } from "./runtime/approvalController";
 import type { ComposerDraftPayload } from "./runtime/composerController";
 import type { ReaderController } from "./runtime/readerController";
-import type { RuntimeTransport } from "./runtime/runtimeTransport";
 import type { DesktopPreviewTarget } from "./runtime/useWorkspaceRuntime";
 import type { SidebarProjectEntry, SidebarThreadEntry } from "./shell/index";
 
@@ -991,16 +990,21 @@ function requireLoaded<T>(value: T | null | undefined, message: string): T {
   return value;
 }
 
-export function createWorkspaceReaderLoaders(reader: ReaderController, transport?: RuntimeTransport): ReaderTabLoaders {
+export function createWorkspaceReaderLoaders(reader: ReaderController): ReaderTabLoaders {
   return {
-    onLoadFiles: async ctx => (await reader.loadDirectory(ctxIdentity(ctx), ctx.tab.id)) ?? [],
-    onLoadChanges: async ctx => (await reader.loadChanges(ctxIdentity(ctx), ctx.tab.id)) ?? { files: [] },
+    onLoadFiles: async ctx => requireLoaded(await reader.loadDirectory(ctxIdentity(ctx), ctx.tab.id, ctx.tab.path), "读取工作区文件列表失败。"),
+    onLoadChanges: async ctx => requireLoaded(await reader.loadChanges(ctxIdentity(ctx), ctx.tab.id, { fresh: ctx.force }), "读取变更列表失败。"),
     onLoadFile: async ctx => {
       const res = await reader.loadFile(ctxIdentity(ctx), ctx.tab.id, ctx.path, { window: ctx.window, format: ctx.format });
       return requireLoaded(res, "无法读取文件内容");
     },
     onLoadDiff: async ctx => {
-      const res = await reader.loadDiff(ctxIdentity(ctx), ctx.tab.id, { path: ctx.path, section: ctx.section, repository: ctx.repository });
+      const res = await reader.loadDiff(
+        ctxIdentity(ctx),
+        ctx.tab.id,
+        { path: ctx.path, section: ctx.section, repository: ctx.repository },
+        { fresh: ctx.force },
+      );
       return requireLoaded(res, "无法读取文件差异");
     },
     onLoadHtmlPreview: async ctx => {
@@ -1010,7 +1014,7 @@ export function createWorkspaceReaderLoaders(reader: ReaderController, transport
     },
     onLoadSubagents: async ctx => {
       const tid = ctx.sourceThreadId || (ctx.scopeKey.startsWith("thread:") ? ctx.scopeKey.slice(7) : "");
-      const s = tid ? await reader.refreshRelatedSnapshot(tid, { scopeKey: ctx.scopeKey, signal: ctx.signal }) : null;
+      const s = tid ? await reader.refreshRelatedSnapshot(tid, { scopeKey: ctx.scopeKey, signal: ctx.signal, tabId: ctx.tab.id }) : null;
       return {
         threadId: tid,
         loadedAtMs: s?.loadedAtMs ?? Date.now(),
@@ -1022,32 +1026,13 @@ export function createWorkspaceReaderLoaders(reader: ReaderController, transport
     },
     onLoadTaskRecords: async ctx => {
       const tid = ctx.sourceThreadId || (ctx.scopeKey.startsWith("thread:") ? ctx.scopeKey.slice(7) : "");
-      if (!tid || !transport) return { threadId: tid, supported: false, records: [], reason: "当前会话暂无后台任务记录" };
-      const res = await transport.request<Record<string, unknown>>("/api/read/backgroundTaskRecords", {
-        method: "POST",
-        body: { threadId: tid },
-        signal: ctx.signal,
-      });
-      const rawItems = Array.isArray(res?.records) ? res.records : Array.isArray(res?.items) ? res.items : Array.isArray(res?.tasks) ? res.tasks : [];
-      const snapshot: ReaderTaskRecordsSnapshot = {
-        threadId: tid,
-        supported: res?.supported !== false,
-        records: rawItems as ReaderBackgroundTaskItem[],
-        reason: readNonEmptyString(res?.reason),
-        loadedAtMs: Date.now(),
-      };
-      return snapshot;
+      if (!tid) return { threadId: tid, supported: false, records: [], reason: "当前会话暂无后台任务记录" };
+      return reader.readTaskRecords(tid, ctx.signal);
     },
     onLoadTaskDetail: async ctx => {
       const tid = ctx.sourceThreadId || (ctx.scopeKey.startsWith("thread:") ? ctx.scopeKey.slice(7) : "");
-      if (!tid || !transport) throw new Error("无法读取后台任务详情");
-      const res = await transport.request<Record<string, unknown>>("/api/read/backgroundTaskDetail", {
-        method: "POST",
-        body: { threadId: tid, taskId: ctx.taskId },
-        signal: ctx.signal,
-      });
-      const task = (res?.task ?? res?.record ?? res) as ReaderBackgroundTaskItem | null | undefined;
-      return requireLoaded(task, "无法读取后台任务详情");
+      if (!tid) throw new Error("无法读取后台任务详情");
+      return reader.readTaskDetail(tid, ctx.taskId, ctx.signal);
     },
   };
 }

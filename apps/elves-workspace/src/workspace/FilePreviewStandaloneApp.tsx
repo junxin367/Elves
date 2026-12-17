@@ -159,7 +159,7 @@ export function FilePreviewStandaloneApp({ hostDeps = {}, initialTarget, classNa
   const [allowHtmlPreview, setAllowHtmlPreview] = useState(true);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
   const [htmlPreviewTabId, setHtmlPreviewTabId] = useState<string | null>(null);
-  const capabilitiesRef = useRef({ workspaceFilePreview: true, workspaceHtmlPreview: true, workspaceChangesLive: false });
+  const capabilitiesRef = useRef({ workspaceFilePreview: true, workspaceHtmlPreview: true, workspaceChangesLive: false, workspaceFilesLive: false });
   const hostDepsRef = useRef(hostDeps);
   hostDepsRef.current = hostDeps;
 
@@ -233,6 +233,7 @@ export function FilePreviewStandaloneApp({ hostDeps = {}, initialTarget, classNa
         workspaceFilePreview: session.capabilities?.workspaceFilePreview !== false,
         workspaceHtmlPreview: session.capabilities?.workspaceHtmlPreview !== false,
         workspaceChangesLive: session.capabilities?.workspaceChangesLive === true,
+        workspaceFilesLive: session.capabilities?.workspaceFilesLive === true,
       };
       setAllowHtmlPreview(capabilitiesRef.current.workspaceHtmlPreview);
       store.getState().setActiveSessionScope(scopeKey);
@@ -258,6 +259,28 @@ export function FilePreviewStandaloneApp({ hostDeps = {}, initialTarget, classNa
       setRetryable(true);
     }
   }, [controller, scopeKey, store, target, transport]);
+
+  useEffect(() => {
+    if (bootState !== "ready") return;
+    let stop = controller.startLiveRefresh();
+    const unsubscribe = hostDepsRef.current.subscribeEvents?.(
+      event => {
+        if (event.method === "remote/disconnected" && event.params?.serviceConnected !== false) stop();
+        else if (event.method === "remote/reconnected" && !event.params?.initial) stop = controller.startLiveRefresh();
+        else if (event.method === "remote/unauthorized" || event.method === "remote/authorizationChanged") {
+          stop();
+          controller.handleAuthChanged();
+          setBootState("error");
+          setBootError("访问授权已失效，请在原会话窗口重新登录后重试。");
+        } else controller.handleReaderEvent(event);
+      },
+      () => {},
+    );
+    return () => {
+      stop();
+      unsubscribe?.();
+    };
+  }, [bootState, controller]);
 
   useEffect(() => {
     applyStoredPreviewAppearance();

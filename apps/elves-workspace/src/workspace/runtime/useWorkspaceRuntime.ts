@@ -516,6 +516,7 @@ function createRuntimeAssembly(
       workspaceFilePreview: caps().workspaceFilePreview !== false,
       workspaceHtmlPreview: caps().workspaceHtmlPreview !== false,
       workspaceChangesLive: caps().workspaceChangesLive === true,
+      workspaceFilesLive: caps().workspaceFilesLive === true,
       workspaceOpenIn: caps().workspaceOpenIn !== false,
     }),
     onNotice: showNotice,
@@ -532,7 +533,8 @@ function createRuntimeAssembly(
     streamPacerStore: workspaceStores.streamPacer,
     onUnauthorized: () => swallow(bundle.auth.handleUnauthorized()),
     onScheduleSidebarRefresh: () => sidebar.scheduleRefresh(),
-    onWorkspaceChanged: watchId => reader.handleWorkspaceChanged(watchId),
+    onReaderEvent: reader.handleReaderEvent,
+    onWorkspaceChanged: reader.handleWorkspaceChanged,
     onSettingsChanged: params => {
       late.sharedSettings?.handleSettingsEvent(params);
       swallow(sidebar.syncSharedPreferences());

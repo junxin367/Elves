@@ -11,6 +11,8 @@ import type {
   ReaderFilePreviewKind,
   ReaderSessionState,
   ReaderTabKind,
+  ReaderTextWindowChunk,
+  ReaderTextWindowDirection,
 } from "./readerTypes";
 
 /*
@@ -182,7 +184,7 @@ export function buildSessionScopeKey(params: { threadId?: string | null; project
 
 /**
  * 计算标签稳定去重键（支持全 10 类槽位 + sourceThreadId / sourceProjectId 来源归属隔离）：
- * - files / changes 无跨项目来源时按作用域唯一，携带 sourceProjectId 时隔离不同项目视图；
+ * - files / changes 以作用域和显式来源隔离，静默刷新不能把子会话目录读到主会话标签；
  * - file 与 html-preview 按路径独立，携带 sourceThreadId / sourceProjectId 时不与主会话同名文件串用；
  * - diff 额外包含 repository 与 section，并隔离跨会话/跨项目来源；
  * - side / subagent 按 threadId 复用；side-creation 按 requestId；task 按 taskId；launcher 按 launcherNonce 独立；
@@ -207,6 +209,7 @@ export function buildTabDedupeKey(input: {
   const sourceSuffix = srcThread || srcProject ? `::src:${srcThread}:${srcProject}` : "";
 
   if (input.kind === "files" || input.kind === "changes") {
+    if (srcThread) return `${input.kind}::${scope}${sourceSuffix}`;
     return srcProject ? `${input.kind}::${scope}::proj:${srcProject}` : `${input.kind}::${scope}`;
   }
   if (input.kind === "subagents" || input.kind === "records") {
@@ -597,6 +600,94 @@ export function computeTextWindowNavigation(fileData: ReaderFileContent | null |
     isAtStart: clampedStart === safeFirst,
     progressPercent,
     rangeLabel: `${clampedStart.toLocaleString()}–${clampedEnd.toLocaleString()} / ${totalBytes.toLocaleString()} 字节`,
+  };
+}
+
+/** 滚动自动加载大文本滑动窗口内存上限（2 MiB，约 8 段 256 KiB 分块，防止超大日志无限增长 OOM）。 */
+export const TEXT_WINDOW_MAX_RETAINED_BYTES = 2 * 1024 * 1024;
+/** HTML 独立隔离源预览体积上限（4 MiB）；超出后直接以大文本源码流滚动加载查看。 */
+export const HTML_PREVIEW_MAX_BYTES = 4 * 1024 * 1024;
+
+function normalizeWindowChunks(fileData: ReaderFileContent): ReaderTextWindowChunk[] {
+  if (Array.isArray(fileData.windowChunks) && fileData.windowChunks.length > 0) {
+    return [...fileData.windowChunks];
+  }
+  const start = typeof fileData.windowStart === "number" ? fileData.windowStart : 0;
+  const end = typeof fileData.windowEnd === "number" ? fileData.windowEnd : start;
+  return [{ start, end, text: fileData.text }];
+}
+
+/**
+ * 合并大文本滚动自动加载返回的新分段（用户要求：超过 4 MiB 大文本改为滚动自动加载，去除手动翻段按钮与提示条）：
+ * - 幂等保护：若 incoming 已覆盖 previous 区间则直接返回，避免 controller 与 hook 双层调用重复拼接；
+ * - 向下（next）追加新段并按 2 MiB 上限从头部淘汰最旧段，向上（prev）前置新段并从尾部淘汰最远段；
+ * - 文件版本变化或偏移不连续时回退整窗替换，防止跨字符错位。
+ */
+export function mergeTextWindowSegment(
+  previous: ReaderFileContent | null | undefined,
+  incoming: ReaderFileContent,
+  direction: ReaderTextWindowDirection,
+  maxRetainedBytes: number = TEXT_WINDOW_MAX_RETAINED_BYTES,
+): ReaderFileContent {
+  const incStart = incoming.windowStart;
+  const incEnd = incoming.windowEnd;
+  if (typeof incStart !== "number" || typeof incEnd !== "number" || incEnd <= incStart) {
+    return incoming;
+  }
+  const incomingChunk: ReaderTextWindowChunk = { start: incStart, end: incEnd, text: incoming.text };
+  if (
+    !previous ||
+    typeof previous.windowStart !== "number" ||
+    typeof previous.windowEnd !== "number" ||
+    (direction !== "next" && direction !== "prev") ||
+    (previous.fileVersion && incoming.fileVersion && previous.fileVersion !== incoming.fileVersion)
+  ) {
+    return { ...incoming, windowChunks: [incomingChunk] };
+  }
+
+  // 幂等保护：若 incoming 已经由上游（如 readerController）完成多段合并，或已完整覆盖 previous 区间，则直接返回 incoming，避免重复拼接或压扁 windowChunks
+  if (
+    Array.isArray(incoming.windowChunks) &&
+    incoming.windowChunks.length > 0 &&
+    (incoming.windowChunks.length > 1 || (incStart <= previous.windowStart && incEnd >= previous.windowEnd))
+  ) {
+    return incoming;
+  }
+
+  const prevChunks = normalizeWindowChunks(previous);
+  let mergedChunks: ReaderTextWindowChunk[];
+  if (direction === "next") {
+    if (incStart !== previous.windowEnd) {
+      return { ...incoming, windowChunks: [incomingChunk] };
+    }
+    mergedChunks = [...prevChunks, incomingChunk];
+    while (mergedChunks.length > 2 && mergedChunks.reduce((sum, c) => sum + (c.end - c.start), 0) > maxRetainedBytes) {
+      mergedChunks.shift();
+    }
+  } else {
+    if (incEnd !== previous.windowStart) {
+      return { ...incoming, windowChunks: [incomingChunk] };
+    }
+    mergedChunks = [incomingChunk, ...prevChunks];
+    while (mergedChunks.length > 2 && mergedChunks.reduce((sum, c) => sum + (c.end - c.start), 0) > maxRetainedBytes) {
+      mergedChunks.pop();
+    }
+  }
+
+  const nextStart = mergedChunks[0]!.start;
+  const nextEnd = mergedChunks[mergedChunks.length - 1]!.end;
+  const first = typeof incoming.windowFirst === "number" ? incoming.windowFirst : (previous.windowFirst ?? 0);
+  const totalBytes = typeof incoming.totalBytes === "number" ? incoming.totalBytes : (previous.totalBytes ?? incoming.size ?? nextEnd);
+  return {
+    ...incoming,
+    previewKind: "text-window",
+    text: mergedChunks.map(c => c.text).join(""),
+    windowStart: nextStart,
+    windowEnd: nextEnd,
+    windowFirst: first,
+    windowChunks: mergedChunks,
+    totalBytes,
+    truncated: nextStart > first || nextEnd < totalBytes,
   };
 }
 

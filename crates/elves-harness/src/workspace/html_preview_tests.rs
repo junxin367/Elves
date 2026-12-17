@@ -339,13 +339,31 @@ async fn desktop_html_preview_end_to_end_isolation_assets_and_revocation() {
         .post(format!("{local_base}/api/workspace/html-preview-session"))
         .header(header::ORIGIN, &local_base)
         .header(header::COOKIE, &desktop_cookie)
-        .json(&json!({"threadId": "thread-html", "path": "temp/演示.html"}))
+        .json(&json!({"threadId": "thread-html", "path": "temp/演示.html", "live":true}))
         .send()
         .await
         .unwrap();
     assert_eq!(create_resp.status(), StatusCode::OK);
     let created: Value = create_resp.json().await.unwrap();
     let lease_id = created["leaseId"].as_str().unwrap().to_owned();
+    assert!(created["watchId"].is_string());
+    let unchanged: Value = client
+        .post(format!("{local_base}/api/workspace/html-preview-session"))
+        .header(header::ORIGIN, &local_base)
+        .header(header::COOKIE, &desktop_cookie)
+        .json(
+            &json!({"threadId":"thread-html", "path":"temp/演示.html", "live":true,
+            "ifRevision":created["revision"], "leaseId":lease_id}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(unchanged["notModified"], true);
+    assert_eq!(unchanged["watchId"], created["watchId"]);
+    assert!(unchanged.get("url").is_none());
     let preview_url = reqwest::Url::parse(created["url"].as_str().unwrap()).unwrap();
     let preview_host = format!(
         "{}:{}",

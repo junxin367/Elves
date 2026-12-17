@@ -15,6 +15,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use elves_core::strip_verbatim_prefix;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use super::{
     ApiError, PathBase, REQUEST_TIMEOUT, WebState, apply_no_store_safe_headers, browser_file_mime,
@@ -419,11 +420,14 @@ pub(crate) fn preview_error_response(error: ApiError) -> Response {
 pub(crate) async fn create_session(
     State(state): State<WebState>,
     headers: HeaderMap,
-    Json(payload): Json<Value>,
+    Json(mut payload): Json<Value>,
 ) -> Result<Response, ApiError> {
     if !state.desktop {
         return Err(ApiError::new(403, "HTML 预览仅可在 Elves 本机客户端使用"));
     }
+    let previous = payload
+        .as_object_mut()
+        .and_then(|obj| obj.remove("leaseId"));
     let requested = payload.get("path").and_then(Value::as_str).unwrap_or("");
     if requested.is_empty() || requested.len() > MAX_PREVIEW_PATH_BYTES {
         return Err(ApiError::new(400, "文件路径无效"));
@@ -435,7 +439,7 @@ pub(crate) async fn create_session(
         .await
         .map_err(crate::authorization_error)?;
     let (cwd, context) = crate::workspace_file_context(&state, &payload, &authorization).await?;
-    let (resolved_root, resolved_path, outside_workspace) =
+    let (resolved_root, resolved_path, outside_workspace, revision, watch) =
         tokio::time::timeout(REQUEST_TIMEOUT, async {
             let (root, path, outside) = resolve_file_target_with_registered_projects(
                 &state,
@@ -450,13 +454,14 @@ pub(crate) async fn create_session(
             if !is_html_extension(&path) {
                 return Err(ApiError::new(422, "仅支持预览 .html / .htm / .xhtml 文件"));
             }
+            let watch = super::live::FileWatch::start(&state, &payload, &root, outside).await?;
             let (narrow_root, narrow_rel) = narrow_preview_scope(root, path, outside)?;
             for segment in narrow_rel.split('/') {
                 validate_decoded_segment(segment)?;
             }
             let check_root = narrow_root.clone();
             let check_rel = narrow_rel.clone();
-            tokio::task::spawn_blocking(move || {
+            let revision = tokio::task::spawn_blocking(move || {
                 ensure_strict_root_containment(&check_root, &check_rel)?;
                 let side = read_local(&check_root, &check_rel)?;
                 if !side.exists() {
@@ -471,11 +476,11 @@ pub(crate) async fn create_session(
                         "HTML 文件超过 4 MiB，暂不支持标签页内预览，请查看源码或在浏览器打开",
                     ));
                 }
-                Ok::<_, ApiError>(())
+                Ok::<_, ApiError>(format!("{:x}", Sha256::digest(side.into_bytes())))
             })
             .await
             .map_err(|_| ApiError::new(503, "读取 HTML 文件失败"))??;
-            Ok::<_, ApiError>((narrow_root, narrow_rel, outside))
+            Ok::<_, ApiError>((narrow_root, narrow_rel, outside, revision, watch))
         })
         .await
         .map_err(|_| ApiError::new(504, "准备 HTML 预览超时，请重试"))??;
@@ -486,6 +491,31 @@ pub(crate) async fn create_session(
 
     let owner = super::preview_owner_key(&authorization);
     let port = state.settings.port;
+    // 静默复核不重建未变化的 iframe；只续用当前设备、端口和授权目录下仍有效的租约。
+    if super::requested_revision(&payload)? == Some(&revision)
+        && let Some(Value::String(previous)) = previous
+    {
+        let mut guard = state
+            .controller
+            .workspace
+            .html_previews()
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        prune_expired_leases(&mut guard, now);
+        if let Some((_, lease)) = guard.leases.iter_mut().find(|(id, lease)| {
+            *id == previous
+                && lease.owner == owner
+                && lease.desktop_port == port
+                && lease.root == resolved_root
+        }) {
+            lease.last_used_at = now;
+            return Ok(no_store(watch.attach(
+                json!({"ok":true,"notModified":true,"revision":revision}),
+            )));
+        }
+    }
     let (lease_id, origin_id) = register_lease(
         state.controller.workspace.html_previews(),
         owner,
@@ -496,14 +526,15 @@ pub(crate) async fn create_session(
     let origin = format!("http://{PREVIEW_HOST_PREFIX}{origin_id}.localhost:{port}");
     let encoded_entry = encode_relative_uri_path(&resolved_path);
     let url = format!("{origin}{PREVIEW_PATH_PREFIX}{lease_id}/{encoded_entry}");
-    Ok(no_store(json!({
+    Ok(no_store(watch.attach(json!({
         "ok": true,
+        "revision": revision,
         "leaseId": lease_id,
         "origin": origin,
         "url": url,
         "path": resolved_path,
         "outsideWorkspace": outside_workspace,
-    })))
+    }))))
 }
 
 /// 撤销本机桌面端 HTML 预览租约：`DELETE /api/workspace/html-preview-session/{id}`。
