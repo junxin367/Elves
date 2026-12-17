@@ -5,7 +5,7 @@ const root = resolve(process.argv[2] || resolve(import.meta.dirname, ".."));
 const sourceOnly = process.argv[3] === "--source-only";
 const binaryDirectory = resolve(sourceOnly ? resolve(root, "target/release-fast") : process.argv[3] || resolve(root, "target/release-fast"));
 const read = path => readFileSync(resolve(root, path), "utf8");
-const backend = read("crates/elves-harness/src/controller_dispatch.rs"),
+const backend = read("crates/elves-harness/src/controller_dispatch/backend_sidebar.rs"),
   service = read("crates/elves-harness/src/service.rs"),
   proxy = read("crates/elves-core/src/local_proxy_service.rs"),
   client = read("apps/elves/src-tauri/src/desktop.rs"),
@@ -22,7 +22,8 @@ for (const file of [
   if (existsSync(resolve(root, file))) throw Error(`不应恢复 Codex App 注入代码：${file}`);
 if (!client.includes("open_workspace(startup_app)") || client.includes("async fn connect_remote(") || client.includes("saved.remote_access.enabled"))
   throw Error("Elves 启动不能依赖远程会话连接或开关。");
-if (!/\bself\s*\.harness\s*\.call\s*\(action,\s*payload,\s*Some\(authorization\)\)/.test(backend)) throw Error("Harness 必须通过独立原生执行引擎处理会话。");
+if (!/\bself\s*\.engines\s*\.codex\(\)\s*\.call\s*\(\s*action,\s*payload,\s*Some\(authorization\),?\s*\)/.test(backend))
+  throw Error("Harness 必须通过独立原生执行引擎处理会话。");
 const resources = await listHarnessUiResources(resolve(root, "assets/harness"));
 const id = read("crates/elves-core/src/assets.rs").match(/DIAGNOSTIC_BUILD_ID:\s*&str\s*=\s*"([^"]+)"/)?.[1];
 if (!id) throw Error("Elves 构建标识缺失。");
