@@ -41,6 +41,7 @@ const {
   normalizeReaderPath,
   resolveFilePreviewKind,
   resolveSideThreadStatusBadge,
+  sortSubagentsByRecent,
 } = readerStoreMod;
 
 test("测试 1：按会话与新建项目独立保留标签、选中项、显隐、宽度、标签栏滚动及阅读位置", () => {
@@ -1118,4 +1119,35 @@ test("测试 15：Reader 域收口守卫（清理 diffMode / 单一真源导入 
     }),
     false,
   );
+});
+
+test("子智能体排序：分组内按最近执行时间倒序排列（updatedAtMs / completedAtMs / startedAtMs）并接入控制器、列表页与会话菜单", () => {
+  const input = [
+    { id: "no-ts", name: "无时间" },
+    { id: "early-start-late-update", name: "早启动晚更新", startedAtMs: 1_000, updatedAtMs: 5_000 },
+    { id: "late-start-only", name: "仅启动时间", startedAtMs: 4_000 },
+    { id: "completed-latest", name: "最近完成", startedAtMs: 2_000, completedAtMs: 6_000 },
+    { id: "tie-b", name: "同时间 B", startedAtMs: 3_000, updatedAtMs: 5_000 },
+    { id: "tie-a", name: "同时间 A", startedAtMs: 3_000, updatedAtMs: 5_000 },
+  ];
+  const snapshotBefore = input.map(item => item.id);
+  const sorted = sortSubagentsByRecent(input);
+  assert.deepEqual(
+    sorted.map(item => item.id),
+    ["completed-latest", "tie-a", "tie-b", "early-start-late-update", "late-start-only", "no-ts"],
+  );
+  assert.deepEqual(
+    input.map(item => item.id),
+    snapshotBefore,
+    "sortSubagentsByRecent 不得原地修改入参数组",
+  );
+
+  const controllerSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime/readerController.ts"), "utf8");
+  const extensionViewsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/ReaderExtensionViews.tsx"), "utf8");
+  const sideMenuSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionMenu.tsx"), "utf8");
+  assert.match(controllerSrc, /sortSubagentsByRecent\(asArray<ReaderSubagentItem>\(raw\.subagents\)\)/);
+  assert.match(controllerSrc, /sortSubagentsByRecent\(asArray<ReaderSubagentItem>\(raw\.completedSubagents\)\)/);
+  assert.match(extensionViewsSrc, /sortSubagentsByRecent\(snapshot\?\.subagents \?\? \[\]\)/);
+  assert.match(extensionViewsSrc, /sortSubagentsByRecent\(snapshot\?\.completedSubagents \?\? \[\]\)/);
+  assert.match(sideMenuSrc, /sortSubagentsByRecent\(effectiveSnapshot\?\.subagents \?\? \[\]\)/);
 });

@@ -7,6 +7,7 @@ import {
   formatSubagentStatusText,
   mergeSideSessionMenuSnapshot,
   resolveSideThreadStatusBadge,
+  sortSubagentsByRecent,
 } from "./changesModels";
 import { READER_MOBILE_BREAKPOINT_PX, formatDurationCompact } from "./readerModels";
 import type { ReaderBackgroundTaskItem, ReaderSideSessionData, ReaderSubagentItem } from "./readerTypes";
@@ -216,7 +217,11 @@ export function SideSessionMenu({
     onBackgroundTasksSync?.(syncedTasks);
   }, [onBackgroundTasksSync, syncedTasks]);
 
-  const activeSubagents = subagentsEnabled ? (effectiveSnapshot?.subagents ?? []) : [];
+  // 用户要求（2026-12-17）：会话菜单内子智能体分组按最近执行时间倒序排列。
+  const activeSubagents = useMemo(
+    () => (subagentsEnabled ? sortSubagentsByRecent(effectiveSnapshot?.subagents ?? []) : []),
+    [effectiveSnapshot?.subagents, subagentsEnabled],
+  );
   const completedSubagentCount = subagentsEnabled ? (effectiveSnapshot?.completedSubagentCount ?? 0) : 0;
   const sideThreads = sideThreadsEnabled ? (effectiveSnapshot?.sideThreads ?? []) : [];
   const hasLiveTimers = isOpen && !covered && connected && (activeSubagents.length > 0 || runningTasks.length > 0);

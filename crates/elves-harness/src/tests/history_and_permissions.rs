@@ -1597,6 +1597,14 @@ async fn harness_subagents_restore_nested_archived_and_ephemeral_children_read_o
     assert_eq!(list["subagents"][0]["id"], "agent-live");
     assert_eq!(list["subagents"][0]["status"], "active");
     assert_eq!(list["completedSubagentCount"], 2);
+    // 已完成分组按最近执行时间倒序：agent-nested (startedAt=2s) 排在 agent-done (startedAt=1s) 之前。
+    let completed_ids: Vec<&str> = list["completedSubagents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    assert_eq!(completed_ids, vec!["agent-nested", "agent-done"]);
     assert_eq!(list["subagentsComplete"], true);
     assert_eq!(list["sideThreads"], json!([]));
     assert_eq!(list["canCreateSideThread"], true);

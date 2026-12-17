@@ -182,6 +182,8 @@ export {
   resolveFilePreviewKind,
   resolveRelativeFileLink,
   resolveSideThreadStatusBadge,
+  resolveSubagentRecentExecutionMs,
+  sortSubagentsByRecent,
   useReaderStore,
   validRichFilePreview,
   validWorkspaceMediaPath,

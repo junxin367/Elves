@@ -15,7 +15,7 @@ import {
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { formatDateTime } from "../../../../../assets/harness/format.js";
 import { SubagentAvatarIcon } from "../conversation/SubagentAvatarIcon";
-import { computeLiveElapsedMs, formatSubagentStatusText, resolveSideThreadStatusBadge } from "./changesModels";
+import { computeLiveElapsedMs, formatSubagentStatusText, resolveSideThreadStatusBadge, sortSubagentsByRecent } from "./changesModels";
 import { formatDurationCompact } from "./readerModels";
 import type { ReaderBackgroundTaskItem, ReaderBackgroundTaskStatus, ReaderLauncherCapabilities, ReaderSubagentItem, ReaderTab } from "./readerTypes";
 
@@ -140,8 +140,9 @@ export interface SubagentsListViewProps {
 
 export function SubagentsListView({ tab, onOpenSubagent, onRefresh }: SubagentsListViewProps) {
   const snapshot = tab.subagentsData;
-  const activeItems = snapshot?.subagents ?? [];
-  const completedItems = snapshot?.completedSubagents ?? [];
+  // 用户要求（2026-12-17）：执行中与已完成分组各自按最近执行时间倒序排列。
+  const activeItems = useMemo(() => sortSubagentsByRecent(snapshot?.subagents ?? []), [snapshot?.subagents]);
+  const completedItems = useMemo(() => sortSubagentsByRecent(snapshot?.completedSubagents ?? []), [snapshot?.completedSubagents]);
   const completedCount = Math.max(completedItems.length, snapshot?.completedSubagentCount ?? 0);
   const [nowMs, setNowMs] = useState(() => Date.now());
 

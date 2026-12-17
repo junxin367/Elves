@@ -699,13 +699,31 @@ impl CodexHarness {
                 else if waiting { "waiting" } else if status == "active" || turn["status"] == "inProgress" { "active" }
                 else if terminal { "done" } else { "unknown" };
             let normalized = normalize_subagent_thread(&raw)?;
-            let started = turn["turnStartedAtMs"].as_u64().or_else(|| turn["startedAt"].as_u64().map(|s| s.saturating_mul(1000)));
-            Ok::<_, anyhow::Error>((raw.clone(), json!({
+            let started = crate::service_history::timestamp_ms(&turn["turnStartedAtMs"])
+                .or_else(|| crate::service_history::timestamp_ms(&turn["startedAt"]));
+            let completed = crate::service_history::timestamp_ms(&turn["completedAtMs"])
+                .or_else(|| crate::service_history::timestamp_ms(&turn["completedAt"]));
+            let updated = [
+                crate::service_history::timestamp_ms(&turn["updatedAtMs"]),
+                crate::service_history::timestamp_ms(&turn["updatedAt"]),
+                completed,
+                started,
+                crate::service_history::timestamp_ms(&normalized["updatedAt"]),
+                crate::service_history::timestamp_ms(&normalized["createdAt"]),
+            ]
+            .into_iter()
+            .flatten()
+            .max();
+            let mut summary = json!({
                 "id":id,"name":normalized["agentName"],"parentThreadId":subagent_parent_id(&raw),
                 "ephemeral":raw["ephemeral"].as_bool().unwrap_or(false),"status":state,
-                "outcome":turn["status"],"startedAtMs":started,
+                "outcome":turn["status"],"startedAtMs":started,"updatedAtMs":updated,
                 "elapsedMs":started.map(|time| elves_core::now_ms().saturating_sub(time))
-            }), state != "unknown"))
+            });
+            if let Some(done_at) = completed {
+                summary["completedAtMs"] = json!(done_at);
+            }
+            Ok::<_, anyhow::Error>((raw.clone(), summary, state != "unknown"))
         }).buffer_unordered(READ_CONCURRENCY).collect::<Vec<_>>().await;
         let mut active = Vec::new();
         let mut finished = Vec::new();
@@ -734,13 +752,9 @@ impl CodexHarness {
                 }
             }
         }
+        // 用户要求（2026-12-17）：子智能体分组内按最近执行时间倒序排列（三端后端共用排序口径）。
         for items in [&mut active, &mut finished] {
-            items.sort_by(|a, b| {
-                a["startedAtMs"]
-                    .as_u64()
-                    .cmp(&b["startedAtMs"].as_u64())
-                    .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
-            });
+            crate::service_history::sort_subagent_list_by_recent(items);
         }
         anyhow::ensure!(
             self.runtime.connection().await?.generation == generation,

@@ -2410,12 +2410,19 @@ fn finalize_scanned_subagents(
             } else {
                 entry.summary.first_step_ts_ms
             };
-            let updated_at_ms = completed_at_ms
+            // 优先使用真实转录/回执语义时间戳（含续发消息激活时间），仅当语义时间全部缺失时才回退文件 mtime，
+            // 避免文件拷贝/重刷盘时间覆盖真实执行顺序导致“按最近执行排序”失真。
+            let semantic_updated = completed_at_ms
                 .unwrap_or(0)
                 .max(entry.summary.last_step_ts_ms)
-                .max(entry.summary.mtime_ms)
+                .max(entry.rec.last_activation_ms)
                 .max(started_at_ms)
                 .max(entry.rec.fallback_updated_at_ms);
+            let updated_at_ms = if semantic_updated > 0 {
+                semantic_updated
+            } else {
+                entry.summary.mtime_ms
+            };
             let end_for_elapsed = completed_at_ms.unwrap_or(now);
             let elapsed_ms = if started_at_ms > 0 {
                 end_for_elapsed.saturating_sub(started_at_ms)
@@ -3001,6 +3008,9 @@ impl Antigravity {
                 active.push(item.to_list_item());
             }
         }
+        // 用户要求（2026-12-17）：子智能体分组内按最近执行时间倒序排列（三端后端共用排序口径）。
+        crate::service_history::sort_subagent_list_by_recent(&mut active);
+        crate::service_history::sort_subagent_list_by_recent(&mut completed);
         let (side_threads, can_create_side_thread) = self.collect_side_threads_for_parent(&c).await;
         let mut response = json!({
             "ok": true,

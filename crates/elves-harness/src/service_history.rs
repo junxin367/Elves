@@ -9,7 +9,7 @@ fn lifecycle_status(value: &Value) -> Option<&str> {
 
 const UNIX_SECONDS_LIMIT: u64 = 100_000_000_000;
 
-fn timestamp_ms(value: &Value) -> Option<u64> {
+pub(crate) fn timestamp_ms(value: &Value) -> Option<u64> {
     if let Some(value) = value.as_u64().filter(|value| *value > 0) {
         return Some(if value < UNIX_SECONDS_LIMIT {
             value.saturating_mul(1000)
@@ -997,6 +997,33 @@ pub(crate) fn build_goal_completed_item(spec: GoalCompletedSpec<'_>) -> Value {
     item
 }
 
+/// 计算子智能体列表条目的最近执行毫秒时间戳（取 `updatedAtMs` / `completedAtMs` / `startedAtMs` 的最大值）。
+/// 用户要求（2026-12-17）：子智能体各分组（「执行中」「已完成」）内统一按最近执行的倒序排列，
+/// 后端 Codex / Claude / Antigravity 与前端 `sortSubagentsByRecent` 共用同一比较口径。
+pub(crate) fn subagent_recent_execution_ms(item: &Value) -> Option<u64> {
+    [
+        timestamp_ms(&item["updatedAtMs"]),
+        timestamp_ms(&item["completedAtMs"]),
+        timestamp_ms(&item["startedAtMs"]),
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+}
+
+/// 将子智能体单个分组内的条目按最近执行时间倒序排列：
+/// 1. `subagent_recent_execution_ms` 降序（有时间戳排在无时间戳之前）；
+/// 2. 同时间按 `startedAtMs` 降序（后启动的排前）；
+/// 3. 最后按 `id` 字典序升序兜底，保证刷新结果稳定不抖动。
+pub(crate) fn sort_subagent_list_by_recent(items: &mut [Value]) {
+    items.sort_by(|a, b| {
+        subagent_recent_execution_ms(b)
+            .cmp(&subagent_recent_execution_ms(a))
+            .then_with(|| timestamp_ms(&b["startedAtMs"]).cmp(&timestamp_ms(&a["startedAtMs"])))
+            .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1840,5 +1867,35 @@ mod tests {
                 "unexpected parse_api_error_http_status result for {raw:?}"
             );
         }
+    }
+
+    #[test]
+    fn sort_subagent_list_by_recent_orders_latest_execution_first_with_stable_tie_breakers() {
+        let mut items = vec![
+            json!({"id": "no-ts", "name": "无时间"}),
+            json!({"id": "early-start-late-update", "startedAtMs": 1_000, "updatedAtMs": 5_000}),
+            json!({"id": "late-start-no-update", "startedAtMs": 4_000}),
+            json!({"id": "completed-latest", "startedAtMs": 2_000, "completedAtMs": 6_000}),
+            json!({"id": "same-recency-older-start", "startedAtMs": 3_000, "updatedAtMs": 5_000}),
+            json!({"id": "same-recency-tie-b", "startedAtMs": 3_000, "updatedAtMs": 5_000}),
+            json!({"id": "same-recency-tie-a", "startedAtMs": 3_000, "updatedAtMs": 5_000}),
+        ];
+        sort_subagent_list_by_recent(&mut items);
+        let ids: Vec<&str> = items
+            .iter()
+            .map(|item| item["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "completed-latest",
+                "same-recency-older-start",
+                "same-recency-tie-a",
+                "same-recency-tie-b",
+                "early-start-late-update",
+                "late-start-no-update",
+                "no-ts",
+            ]
+        );
     }
 }

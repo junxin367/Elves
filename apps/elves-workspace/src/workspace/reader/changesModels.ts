@@ -664,6 +664,55 @@ export function mergeSideSessionMenuSnapshot(previous: SideSessionMenuSnapshot |
   };
 }
 
+const SUBAGENT_UNIX_SECONDS_LIMIT = 100_000_000_000;
+
+function normalizeSubagentTimestampMs(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null;
+  return value < SUBAGENT_UNIX_SECONDS_LIMIT ? Math.round(value * 1000) : Math.round(value);
+}
+
+/**
+ * 计算子智能体条目的最近执行毫秒时间戳（取 updatedAtMs / completedAtMs / startedAtMs 中的最大值）。
+ * 用户要求（2026-12-17）：子智能体分组内统一按最近执行的倒序排列，与后端 service_history.rs 保持同一口径。
+ */
+export function resolveSubagentRecentExecutionMs(item: Pick<ReaderSubagentItem, "startedAtMs" | "updatedAtMs" | "completedAtMs">): number | null {
+  let latest: number | null = null;
+  for (const raw of [item.updatedAtMs, item.completedAtMs, item.startedAtMs]) {
+    const ms = normalizeSubagentTimestampMs(raw);
+    if (ms !== null && (latest === null || ms > latest)) latest = ms;
+  }
+  return latest;
+}
+
+/**
+ * 将单个子智能体分组（执行中 / 已完成）内的条目按最近执行时间倒序排列：
+ * 1. 最近执行时间戳（max(updatedAtMs, completedAtMs, startedAtMs)）降序，无时间戳排在末尾；
+ * 2. 同时间按 startedAtMs 降序；
+ * 3. 最后按 id 字典序升序兜底，保证刷新结果稳定不抖动且不原地修改入参。
+ */
+export function sortSubagentsByRecent<T extends ReaderSubagentItem>(items: readonly T[]): T[] {
+  if (items.length <= 1) return [...items];
+  return [...items].sort((a, b) => {
+    const recencyA = resolveSubagentRecentExecutionMs(a);
+    const recencyB = resolveSubagentRecentExecutionMs(b);
+    if (recencyA !== recencyB) {
+      if (recencyB === null) return -1;
+      if (recencyA === null) return 1;
+      return recencyB - recencyA;
+    }
+    const startA = normalizeSubagentTimestampMs(a.startedAtMs);
+    const startB = normalizeSubagentTimestampMs(b.startedAtMs);
+    if (startA !== startB) {
+      if (startB === null) return -1;
+      if (startA === null) return 1;
+      return startB - startA;
+    }
+    const idA = a.id ?? "";
+    const idB = b.id ?? "";
+    return idA < idB ? -1 : idA > idB ? 1 : 0;
+  });
+}
+
 /** 计算运行中子智能体或后台任务的实时经过毫秒数 */
 export function computeLiveElapsedMs(
   item: { elapsedMs?: number; startedAtMs?: number; completedAtMs?: number },

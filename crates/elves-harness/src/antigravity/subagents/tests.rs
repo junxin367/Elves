@@ -488,6 +488,15 @@ async fn related_detail_and_history_project_parent_children_grandchild_and_rejec
     assert_eq!(related["subagents"][0]["status"], "active");
     assert_eq!(related["completedSubagentCount"], 3);
     let completed = related["completedSubagents"].as_array().unwrap();
+    // 已完成分组按最近执行时间倒序：done_child (12:41:49Z) > grandchild (12:37:00Z) > killed_child (12:35:21Z)
+    let completed_native_ids: Vec<&str> = completed
+        .iter()
+        .filter_map(|it| it["nativeId"].as_str())
+        .collect();
+    assert_eq!(
+        completed_native_ids,
+        vec![done_child, grandchild, killed_child]
+    );
     let by_native = |n: &str| completed.iter().find(|it| it["nativeId"] == n).unwrap();
     assert_eq!(by_native(done_child)["outcome"], "completed");
     assert_eq!(by_native(done_child)["model"], "gemini-4-neon");
@@ -2244,8 +2253,15 @@ async fn agy_014_default_limits_discover_63_64_65_and_100_subagents_without_trun
             .iter()
             .map(|item| item["nativeId"].as_str().unwrap())
             .collect();
-        let expected_ids: Vec<&str> = children.iter().map(|(id, _, _, _)| id.as_str()).collect();
-        assert_eq!(actual_ids, expected_ids, "未超限时应保持原生发现顺序");
+        let expected_ids: Vec<&str> = children
+            .iter()
+            .rev()
+            .map(|(id, _, _, _)| id.as_str())
+            .collect();
+        assert_eq!(
+            actual_ids, expected_ids,
+            "未超限时已完成分组应按最近执行时间倒序排列"
+        );
     }
 }
 
@@ -2636,7 +2652,7 @@ async fn agy_014_count_guardrail_protects_active_subagent_over_older_completed_e
             .iter()
             .map(|item| item["nativeId"].as_str().unwrap())
             .collect();
-        assert_eq!(completed_ids, vec![c3_done.as_str(), c4_done.as_str()]);
+        assert_eq!(completed_ids, vec![c4_done.as_str(), c3_done.as_str()]);
     }
 }
 

@@ -102,7 +102,7 @@ WSL 配置通过所属用户的原生文件操作原子更新，保留原文件�
 
 - 从原生子智能体后代快照读取关系，沿父链核对成员属于当前会话；不仅限于直接子节点。
 - 识别依据包括原生父会话、`subAgent/subagent.thread_spawn` 和子智能体来源标记。普通 fork 或工具输出中的任意文本不构成子智能体身份。
-- 使用原生排序结果，将 `active`、`waiting` 放在活动列表，将 `done` 放在已完成列表；各列表保持原生排序后的相对顺序。
+- 将 `active`、`waiting`（及未确认终态项）放在活动（执行中）分组，将终态（`completed`、`failed`、`interrupted`、`stopped` 等）放在已完成分组；**各分组内统一按最近执行时间倒序排列**（取 `updatedAtMs` / `completedAtMs` / `startedAtMs` 中的最新有效毫秒时间戳降序，同时间按 `startedAtMs` 降序、再按 `id` 字典序升序稳定兜底，缺失时间戳项排在末尾；Codex、Claude、Antigravity 三端后端与前端列表页/会话菜单共用同一口径）。
 - 活动条目在行前显示与正文同源的彩色图标、名称和经过时间。菜单打开时用本地计时更新时间，不为每秒数字变化请求列表。
 - 子智能体分组默认展开；点击标题或右侧折叠按钮可整体收起，已完成入口行也随之隐藏。
 - 有完成项时显示最多四个彩色图标和“数量 完成”按钮（不加右箭头）。点击该行不再在会话菜单内原地展开，而是打开“子智能体”列表（PC 为右侧标签页，手机和 Android 为独立列表整页；手机/Android 侧边会话整页中禁用该入口，不嵌套打开子智能体列表）；桌面新标签页同步提供“子智能体”入口。
@@ -118,7 +118,7 @@ WSL 配置通过所属用户的原生文件操作原子更新，保留原文件�
 
 Antigravity 子智能体同样复用上述只读列表、正文入口和右侧标签面板（实现见 [`antigravity/subagents.rs`](../../../crates/elves-harness/src/antigravity/subagents.rs) 与 [`antigravity/subagents/discovery.rs`](../../../crates/elves-harness/src/antigravity/subagents/discovery.rs)）：身份绑定到所属主会话与实例（`antigravity-agent-<parent>__<child>`），识别仅依据父会话原生 `invoke_subagent` 创建回执或子转录 Step 0 的 `sender=<父会话ID>` 归属信封，不扫描普通文本里的任意 UUID。查看详情与分页历史只读本地已落盘转录，将父会话派发/追问的 `<SYSTEM_MESSAGE>` 投影为只读用户轮次；全部写操作入口返回 `403`。
 
-Antigravity 后代列表扫描默认安全护栏为单会话最多 `2048` 个子智能体、最大嵌套深度 `16` 层（配合已访问集合防环；本机与 WSL 的 `run_workflow` 摘要库子会话查询同步采用同一 `2048` 条 / `16` 层安全护栏，WSL 摘要树输出上限为 `4 MiB`）；仅在去重、合法性校验与已回退/无盘幽灵 Workflow 过滤之后仍存在真实有效新候选触及数量、深度或输出字节上限时，必须将响应 `subagentsComplete` 置为 `false` 并填写明确的 `subagentsError` 中文提示（严禁静默截断伪报完整），同时不将该不完整快照写入完整发现缓存并驱逐同会话已过时的旧完整缓存；极端触及数量上限时优先保留父侧未见终态的活跃项及最新激活项，并通过有界抢救置换防止旧已完成项挤出正在运行的子智能体（当置换淘汰旧终态中间父节点时，返回结果仍保持平铺列表可用且不误弃活跃后代），未超限时按原生发现相对顺序全量返回。`completedSubagentCount` 始终与实际返回的 `completedSubagents.length` 保持严格一致。
+Antigravity 后代列表扫描默认安全护栏为单会话最多 `2048` 个子智能体、最大嵌套深度 `16` 层（配合已访问集合防环；本机与 WSL 的 `run_workflow` 摘要库子会话查询同步采用同一 `2048` 条 / `16` 层安全护栏，WSL 摘要树输出上限为 `4 MiB`）；仅在去重、合法性校验与已回退/无盘幽灵 Workflow 过滤之后仍存在真实有效新候选触及数量、深度或输出字节上限时，必须将响应 `subagentsComplete` 置为 `false` 并填写明确的 `subagentsError` 中文提示（严禁静默截断伪报完整），同时不将该不完整快照写入完整发现缓存并驱逐同会话已过时的旧完整缓存；极端触及数量上限时优先保留父侧未见终态的活跃项及最新激活项，并通过有界抢救置换防止旧已完成项挤出正在运行的子智能体（当置换淘汰旧终态中间父节点时，返回结果仍保持平铺列表可用且不误弃活跃后代），底层扫描未超限时按确定性树路径全量收集，对外返回 `subagents` 与 `completedSubagents` 分组时统一按最近执行时间倒序排列。`completedSubagentCount` 始终与实际返回的 `completedSubagents.length` 保持严格一致。
 
 ## 侧边会话
 

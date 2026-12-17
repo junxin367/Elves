@@ -392,7 +392,7 @@ export function WorkspaceReader({
 
   const openSubagentInScope = useCallback(
     (scopeKey: string, agent: ReaderSubagentItem) => {
-      if (effectiveIsMobile) return;
+      // 用户要求 PC 右侧标签页与手机独立整页均可从子智能体列表进入只读子智能体详情（手机沿 MOBILE_PARENT_BY_KIND.subagent="subagents" 返回列表）。
       store.getState().openTab(
         {
           kind: "subagent",
@@ -412,7 +412,7 @@ export function WorkspaceReader({
         scopeKey,
       );
     },
-    [effectiveIsMobile, store],
+    [store],
   );
 
   const openTaskInScope = useCallback(
@@ -481,13 +481,7 @@ export function WorkspaceReader({
   }, [activeScopeKey, activeTab, mobileParentListTab, store]);
 
   const isMobileScreenOpen = Boolean(
-    effectiveIsMobile &&
-      activeScopeKey &&
-      sessionOpen &&
-      activeTab &&
-      activeTab.kind !== "side" &&
-      activeTab.kind !== "subagent" &&
-      activeTab.kind !== "side-creation",
+    effectiveIsMobile && activeScopeKey && sessionOpen && activeTab && activeTab.kind !== "side" && activeTab.kind !== "side-creation",
   );
   const mobileStackDepth = isMobileScreenOpen ? (mobileParentListTab ? 2 : 1) : 0;
 
@@ -754,6 +748,7 @@ export function WorkspaceReader({
           renderHtmlPreview={(sKey, tab) => (
             <HtmlPreviewView
               tab={tab}
+              hideDetailHeader
               showCloseButton={false}
               onOpenSource={filePath => openFileInScope(sKey, filePath, null, { sourceThreadId: tab.sourceThreadId, sourceProjectId: tab.sourceProjectId })}
               onOpenExternal={onOpenExternalHtml}

@@ -14,6 +14,7 @@ import {
 import { LoginScreen } from "./LoginScreen";
 import { useLocalFileContextMenu } from "./localFileMenuController";
 import { useReaderStore } from "./reader/index";
+import { SubagentSessionView } from "./reader/SubagentSessionView";
 import type { ComposerController, ComposerDraftPayload } from "./runtime/composerController";
 import { type WorkspaceHostDeps, useWorkspaceRuntime } from "./runtime/useWorkspaceRuntime";
 import { OPEN_IN_INSTANCE_CLI_IDS, type MainNavRouteId, type SidebarProjectEntry, type SidebarThreadEntry } from "./shell/index";
@@ -829,6 +830,21 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             ? target => void runtime.openPreviewInWindow(buildPreviewWindowTarget(target, { creating, selectedThreadId, selectedProjectId }))
             : undefined,
           onStopBackgroundTask: withThread((tid, task) => reader.stopBackgroundTask(tid, task.id)),
+          renderSubagent: ctx => (
+            <SubagentSessionView
+              context={ctx}
+              transport={transport}
+              fallbackBackend={activeBackend}
+              fallbackInstanceId={activeInstanceId}
+              fallbackInstanceLabel={enabledInstances.find(item => item.id === activeInstanceId)?.label || activeBackend}
+              fallbackModelId={modelState.selectedId}
+              fallbackReasoningEffort={modelState.effort}
+              models={modelState.list}
+              isDesktopClient={isDesktopClient}
+              isAndroidContainer={isAndroidContainer}
+              onCopyText={copyText}
+            />
+          ),
         }}
         remoteAccessProps={{ isDesktopClient, onNavigateBack: () => void handleSelectRoute("sessions") }}
         settingsProps={{ runtimeBridge: runtime.settingsRuntimeBridge, isMacPlatform: osPlatform === "macos", onRegisterLeaveGuard: registerLeaveGuard }}

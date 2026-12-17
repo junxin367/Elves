@@ -311,6 +311,8 @@ export interface ReaderSubagentItem {
   outcome?: ReaderSubagentOutcome;
   elapsedMs?: number;
   startedAtMs?: number;
+  updatedAtMs?: number;
+  completedAtMs?: number;
   ephemeral?: boolean;
   colorToken?: string;
 }
@@ -323,6 +325,8 @@ export interface ReaderSubagentData {
   outcome?: ReaderSubagentOutcome;
   elapsedMs?: number;
   startedAtMs?: number;
+  updatedAtMs?: number;
+  completedAtMs?: number;
   ephemeral?: boolean;
   colorToken?: string;
 }

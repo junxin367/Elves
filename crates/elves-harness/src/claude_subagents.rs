@@ -158,6 +158,9 @@ impl Claude {
                 active.push(item);
             }
         }
+        // 用户要求（2026-12-17）：子智能体分组内按最近执行时间倒序排列（三端后端共用排序口径）。
+        crate::service_history::sort_subagent_list_by_recent(&mut active);
+        crate::service_history::sort_subagent_list_by_recent(&mut completed);
         Ok(json!({"ok":true,"threadId":parent,"subagents":active,
             "completedSubagentCount":completed.len(),"completedSubagents":completed,
             "subagentsComplete":true,"subagentsLoading":false,"sideThreads":[],"canCreateSideThread":false}))

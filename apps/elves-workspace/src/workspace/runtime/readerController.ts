@@ -11,6 +11,7 @@ import {
   createChangesLruCache,
   formatMissingChangeMessage,
   mergeSideSessionMenuSnapshot,
+  sortSubagentsByRecent,
 } from "../reader/changesModels";
 import {
   buildSessionScopeKey,
@@ -269,7 +270,9 @@ function normalizeFilePreview(raw: Record<string, unknown>, requestedPath: strin
 }
 
 function normalizeRelatedSnapshot(raw: Record<string, unknown>, threadId: string, loadedAtMs: number): SideSessionMenuSnapshot {
-  const completedSubagents = asArray<ReaderSubagentItem>(raw.completedSubagents);
+  // 用户要求（2026-12-17）：子智能体分组内统一按最近执行的倒序排列（兼容旧服务端或本地快照）。
+  const subagents = sortSubagentsByRecent(asArray<ReaderSubagentItem>(raw.subagents));
+  const completedSubagents = sortSubagentsByRecent(asArray<ReaderSubagentItem>(raw.completedSubagents));
   const sideThreads: ReaderSideSessionData[] = [];
   for (const entry of asArray(raw.sideThreads)) {
     const rec = asRecord(entry);
@@ -288,7 +291,7 @@ function normalizeRelatedSnapshot(raw: Record<string, unknown>, threadId: string
   }
   return {
     threadId,
-    subagents: asArray<ReaderSubagentItem>(raw.subagents),
+    subagents,
     completedSubagents,
     sideThreads,
     completedSubagentCount: asOptionalNumber(raw.completedSubagentCount) ?? completedSubagents.length,
