@@ -757,6 +757,43 @@ async fn set_permissions_response_includes_instance_id_and_applies_to() {
 }
 
 #[tokio::test]
+async fn open_in_agy_resumes_with_only_the_selected_session_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
+    let id = "antigravity-perm-test-open";
+    let mut config = default_local_env_config();
+    config.executable = std::env::current_exe()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let _lease = ag
+        .acquire_owned_session_lease(&config.instance_id(), "native-id", Some(id), "test")
+        .unwrap();
+    for (mode, expected) in [
+        ("auto", vec!["--mode", "auto"]),
+        ("bypassPermissions", vec!["--dangerously-skip-permissions"]),
+        ("accept-edits", vec!["--mode", "accept-edits"]),
+        ("default", vec![]),
+    ] {
+        let mut c = test_conversation(id, "native-id", config.clone());
+        c.permission_mode = Some(mode.into());
+        ag.saved.lock().await.conversations.insert(id.into(), c);
+        let (session, _) = ag.open_in_session(id, true).await.unwrap().unwrap();
+        assert_eq!(&session.arguments[..2], ["--resume", "native-id"]);
+        assert_eq!(&session.arguments[2..], expected, "{mode}");
+    }
+    let mut invalid = test_conversation(id, "native-id", config);
+    invalid.permission_mode = Some("plan".into());
+    ag.saved
+        .lock()
+        .await
+        .conversations
+        .insert(id.into(), invalid);
+    assert!(ag.open_in_session(id, false).await.unwrap().is_some());
+    assert!(ag.open_in_session(id, true).await.is_err());
+}
+
+#[tokio::test]
 async fn naming_context_and_rename_expected_name_support_antigravity() {
     let dir = tempfile::tempdir().unwrap();
     let ag = Antigravity::open_for_test(dir.path()).unwrap();

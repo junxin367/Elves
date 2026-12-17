@@ -1286,6 +1286,7 @@ IDEA 检查 App Paths、PATH 和常见 JetBrains 安装目录。PowerShell 优�
 
 实例相关 Open in 入口按服务端保存的实际执行实例归属统一分发：
 - **实例 CLI 会话入口（`codexCli` / `claudeCli` / `antigravityCli`）**：无论会话运行在本机 Windows 还是 WSL（当前覆盖本机 Codex、本机/WSL Claude、本机/WSL Antigravity），均归入对应实例入口，图标遵循上述原图优先规则。点击后使用同一实例的 CLI 与原生会话 ID 直接进入当前已有对话（Codex 经 `codex resume <id>`，Claude 与 Antigravity 经 `--resume <id>`），不另建对话或重复执行当前任务；WSL 启动继承该 WSL 用户的登录环境和时区，不借用其他实例。
+- **恢复时的权限**：顶部和右键入口均在点击时读取目标会话已保存的权限，不使用菜单缓存或其他会话的选择。Codex 同步沙盒、批准策略和审核人；Claude 使用所属 CLI 支持的权限模式；Antigravity 的自动编辑、自动模式和无限制模式分别传入对应启动参数，默认模式不传覆盖。未单独选择或跟随配置时沿用原生 CLI 配置，不改写全局设置。发现实例不匹配或权限无法映射时，在释放 Elves 占用前终止打开。
 - **纯 WSL 系统入口（`wsl`）**：仅对实际由 WSL 实例执行的会话显示（目录是 Windows 盘符、`/mnt/` 挂载还是 WSL UNC 不改变实例归属；本机实例不因项目位于 WSL 目录而获得 WSL 入口），使用 WSL 企鹅图标；点击后直接进入对应 WSL 发行版、用户与 Linux 工作目录的交互式系统终端（`wsl.exe --distribution <dist> [--user <user>] --cd <linux_cwd>`），不启动 CLI 会话，也不参与会话占用锁定。
 
 会话被其他应用占用只限制输入，不影响 Open in：占用时会话虽然是只读的，顶部 Open in 入口和会话右键菜单里的“打开方式”都照常显示，实例 CLI 项在点击时再按占用状态处理，纯 WSL 系统入口始终可直接打开；只有设备只读授权、子代理阅读页等其他只读原因才隐藏入口。

@@ -1698,6 +1698,21 @@ pub(super) async fn supported_permission_mode(
     Ok(selected.to_owned())
 }
 
+// Open in 和后台会话必须使用同一实例实际支持的模式名称，包括 manual/default 的版本差异。
+pub(super) async fn cli_permission_args(
+    config: &WslConfig,
+    mode: &str,
+) -> anyhow::Result<Vec<String>> {
+    let mode = supported_permission_mode(config, mode).await?;
+    let bypass = mode == "bypassPermissions";
+    let mut args = vec!["--permission-mode".to_owned(), mode];
+    if bypass {
+        // 只有用户为此会话明确选择完全访问时，才允许原生 CLI 提供绕过审批能力。
+        args.push("--allow-dangerously-skip-permissions".to_owned());
+    }
+    Ok(args)
+}
+
 pub(super) async fn apply_permissions(
     process: &Process,
     c: &mut Conversation,

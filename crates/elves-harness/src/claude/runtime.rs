@@ -51,12 +51,7 @@ impl Claude {
                 .as_deref()
                 .filter(|mode| *mode != "configured")
         {
-            let mode = supported_permission_mode(&c.config, mode).await?;
-            command.args(["--permission-mode", &mode]);
-            if mode == "bypassPermissions" {
-                // 只有用户为此会话明确选择完全访问时，才允许原生 CLI 提供绕过审批能力。
-                command.arg("--allow-dangerously-skip-permissions");
-            }
+            command.args(cli_permission_args(&c.config, mode).await?);
         }
         self.launch(c, command, None).await
     }

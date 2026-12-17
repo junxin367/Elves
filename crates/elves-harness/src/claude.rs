@@ -2833,6 +2833,7 @@ impl Claude {
     pub(super) async fn open_in_session(
         self: &Arc<Self>,
         id: &str,
+        prepare_launch: bool,
     ) -> anyhow::Result<Option<(super::open_in::CliSession, super::open_in::Occupancy)>> {
         if Self::is_subagent_id(id) {
             return Ok(None);
@@ -2859,6 +2860,16 @@ impl Claude {
         let window_title =
             super::open_in::format_cli_window_title("Claude CLI", &c.title, &c.native_id);
         let occupancy = self.occupancy(&c).await?;
+        // 用户要求终端直接恢复同一原生会话和权限；菜单预读不能因此启动 CLI 探测。
+        let mut arguments = vec!["--resume".into(), c.native_id];
+        if prepare_launch
+            && let Some(mode) = c
+                .permission_mode
+                .as_deref()
+                .filter(|mode| *mode != "configured")
+        {
+            arguments.extend(cli_permission_args(&c.config, mode).await?);
+        }
         Ok(Some((
             super::open_in::CliSession {
                 backend: "claude",
@@ -2866,7 +2877,7 @@ impl Claude {
                 launch,
                 // 用户要求终端直接进入同一个对话：Claude 会话不再有可 attach 的后台任务，
                 // 一律用原生会话 ID resume；打开前由用户确认并关闭 Elves 自己的占用，不能两个进程同时写同一份记录。
-                arguments: vec!["--resume".into(), c.native_id],
+                arguments,
                 window_title,
             },
             occupancy,

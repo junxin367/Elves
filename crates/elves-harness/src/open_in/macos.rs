@@ -554,7 +554,12 @@ mod tests {
             launch: CliSessionLaunch::Local {
                 executable: PathBuf::from("/usr/local/bin/agy"),
             },
-            arguments: vec!["--resume".to_owned(), "thread'1".to_owned()],
+            arguments: vec![
+                "--resume".to_owned(),
+                "thread'1".to_owned(),
+                "--mode".to_owned(),
+                "auto".to_owned(),
+            ],
             window_title: "Antigravity · Demo".to_owned(),
         };
         let script =
@@ -566,7 +571,9 @@ mod tests {
             "Antigravity 启动脚本必须强制禁用 CLI 自更新"
         );
         assert!(script.contains("cd -- '/Users/dev/my repo' || exit 1"));
-        assert!(script.contains("exec '/usr/local/bin/agy' '--resume' 'thread'\\''1'"));
+        assert!(
+            script.contains("exec '/usr/local/bin/agy' '--resume' 'thread'\\''1' '--mode' 'auto'")
+        );
 
         let onboarding = render_agy_onboarding_command_script(
             "/usr/local/bin/agy",

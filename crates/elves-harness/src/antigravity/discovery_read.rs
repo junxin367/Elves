@@ -1997,6 +1997,7 @@ impl Antigravity {
     pub(crate) async fn open_in_session(
         self: &Arc<Self>,
         id: &str,
+        prepare_launch: bool,
     ) -> anyhow::Result<Option<(crate::open_in::CliSession, crate::open_in::Occupancy)>> {
         use crate::open_in::{CliSession, Occupancy};
         if Self::is_subagent_id(id) {
@@ -2066,12 +2067,27 @@ impl Antigravity {
                 }
             }
         };
+        let mut arguments = vec!["--resume".into(), c.native_id];
+        if prepare_launch {
+            // 用户要求恢复当前会话权限。交互式 agy 的默认模式不传 --mode，
+            // 只有明确选择无限制才跳过审批，不能把 auto 当作无限制。
+            match c.permission_mode.as_deref() {
+                None | Some("default") => {}
+                Some(mode @ ("accept-edits" | "auto")) => {
+                    arguments.extend(["--mode".into(), mode.to_owned()])
+                }
+                Some("bypassPermissions") => {
+                    arguments.push("--dangerously-skip-permissions".into())
+                }
+                Some(_) => return Err(error(409, "Antigravity 会话权限模式无效")),
+            }
+        }
         Ok(Some((
             CliSession {
                 backend: "antigravity",
                 instance_id: inst_id,
                 launch,
-                arguments: vec!["--resume".into(), c.native_id],
+                arguments,
                 window_title,
             },
             occupancy,

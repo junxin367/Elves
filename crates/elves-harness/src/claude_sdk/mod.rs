@@ -117,12 +117,7 @@ async fn build_cli_arguments(config: &WslConfig, spec: &CliSpec) -> anyhow::Resu
         argv.extend(["--session-id".to_owned(), spec.native_id.clone()]);
     }
     if let Some(mode) = spec.permission_mode.as_deref() {
-        let mode = super::supported_permission_mode(config, mode).await?;
-        argv.extend(["--permission-mode".to_owned(), mode.clone()]);
-        if mode == "bypassPermissions" {
-            // 只有用户为此会话明确选择完全访问时，才允许原生 CLI 提供绕过审批能力。
-            argv.push("--allow-dangerously-skip-permissions".to_owned());
-        }
+        argv.extend(super::cli_permission_args(config, mode).await?);
     }
     Ok(argv)
 }

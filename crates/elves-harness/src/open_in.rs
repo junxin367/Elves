@@ -569,24 +569,30 @@ async fn cli_session(
     state: &WebState,
     identity: &Value,
     metadata: &Value,
+    launch_backend: Option<&str>,
 ) -> Result<Option<(CliSession, Occupancy)>, ApiError> {
     let Some(thread_id) = identity["threadId"].as_str() else {
         return Ok(None);
     };
     let backend = metadata["backend"].as_str().unwrap_or("codex");
-    let session = match backend {
+    // 用户要求 Open in 继承被打开会话的权限。菜单预读不探测权限，点击时按服务端身份重读，
+    // 在释放原会话占用前拒绝错投的 CLI 和无法确认的权限，不接受网页传入的启动参数。
+    if launch_backend.is_some_and(|requested| requested != backend) {
+        return Err(ApiError::new(409, "会话实例已变化，请重新打开菜单"));
+    }
+    let mut session = match backend {
         "claude" => state
             .controller
             .engines
             .claude()
-            .open_in_session(thread_id)
+            .open_in_session(thread_id, launch_backend.is_some())
             .await
             .map_err(|error| ApiError::new(409, &format!("无法确认 Claude 会话：{error}")))?,
         "antigravity" => state
             .controller
             .engines
             .antigravity()
-            .open_in_session(thread_id)
+            .open_in_session(thread_id, launch_backend.is_some())
             .await
             .map_err(|error| ApiError::new(409, &format!("无法确认 Antigravity 会话：{error}")))?,
         "codex" => state
@@ -598,7 +604,7 @@ async fn cli_session(
             .map_err(|error| ApiError::new(409, &format!("无法确认 Codex 会话：{error}")))?,
         _ => None,
     };
-    if let Some((session, _)) = &session {
+    if let Some((session, _)) = &mut session {
         if let Some(meta_instance) = metadata["instanceId"].as_str()
             && meta_instance != session.instance_id
         {
@@ -615,6 +621,15 @@ async fn cli_session(
                 || metadata["linuxCwd"] != *linux_cwd)
         {
             return Err(ApiError::new(409, "WSL 会话实例已变化，请重新打开菜单"));
+        }
+        if launch_backend == Some("codex") {
+            let selection = state.controller.engines.permissions().get(thread_id).await;
+            session
+                .arguments
+                .extend(super::permissions::codex_cli_permissions(
+                    &session.instance_id,
+                    selection.as_ref(),
+                )?);
         }
     }
     Ok(session)
@@ -674,7 +689,7 @@ pub(super) async fn targets_value(
         None
     };
     let (cli_session, occupancy) = if file.is_none() {
-        match cli_session(state, &identity, &metadata).await? {
+        match cli_session(state, &identity, &metadata, None).await? {
             Some((session, occupancy)) => (Some(session), Some(occupancy)),
             None => (None, None),
         }
@@ -926,15 +941,17 @@ pub(super) async fn dispatch(
     } else {
         // 仅实例 CLI 会话目标探测会话身份与外部占用；纯 WSL 入口只进入 WSL 系统目录，不探测或拦截 CLI 占用。
         let target_spec_ref = target_spec(target);
-        let needs_cli_session =
-            target_spec_ref.is_some_and(|spec| matches!(spec.kind, TargetKind::SessionCli(_)));
+        let cli_backend = target_spec_ref.and_then(|spec| match spec.kind {
+            TargetKind::SessionCli(backend) => Some(backend),
+            _ => None,
+        });
         let needs_wsl_shell = target_spec_ref.is_some_and(|spec| spec.kind == TargetKind::WslShell);
         let target_label = target_spec_ref.map_or("终端", |spec| spec.label);
         let wsl_shell = needs_wsl_shell
             .then(|| wsl_shell_context(&identity, &metadata))
             .flatten();
-        let (cli_session, occupancy) = if needs_cli_session {
-            match cli_session(&state, &identity, &metadata).await? {
+        let (cli_session, occupancy) = if cli_backend.is_some() {
+            match cli_session(&state, &identity, &metadata, cli_backend).await? {
                 Some((session, occupancy)) => (Some(session), Some(occupancy)),
                 None => (None, None),
             }
@@ -942,7 +959,7 @@ pub(super) async fn dispatch(
             (None, None)
         };
         let mut release = false;
-        if needs_cli_session && let Some(occupancy) = occupancy {
+        if let Some(occupancy) = occupancy {
             // 用户要求：已被其他应用打开的会话不能抢占；Elves 自己占用时必须先经用户确认再关闭，旧网页不带确认也不会被静默释放。
             let is_claude = cli_session
                 .as_ref()
@@ -1109,6 +1126,26 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn open_in_rejects_wrong_cli_before_loading_or_releasing_the_session() {
+        let (_dir, auth) = crate::tests::service_dispatch_fixture().await;
+        let state = WebState {
+            desktop: true,
+            controller: auth.controller.clone(),
+            settings: Default::default(),
+        };
+        let error = cli_session(
+            &state,
+            &json!({"threadId":"other"}),
+            &json!({"backend":"claude"}),
+            Some("codex"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.status_code(), 409);
+        assert_eq!(error.message, "会话实例已变化，请重新打开菜单");
+    }
+
+    #[tokio::test]
     async fn remote_open_workspace_action_is_rejected_before_engine_lookup() {
         let (_directory, authorization) = crate::tests::service_dispatch_fixture().await;
         for payload in [
@@ -1138,6 +1175,7 @@ mod tests {
             json!({"threadId":"main","path":"src/app.ts","target":"unknown"}),
             json!({"threadId":"main","path":"src/app.ts","target":"vscode","cwd":"E:/other"}),
             json!({"threadId":"main","path":"src/app.ts","target":"vscode","arguments":["--execute"]}),
+            json!({"threadId":"main","target":"codexCli","permissionMode":"full-access"}),
         ] {
             assert!(validate_open(&payload).is_err(), "{payload}");
         }

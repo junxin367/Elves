@@ -75,6 +75,17 @@ pub(super) async fn config_write_lock() -> OwnedRwLockWriteGuard<()> {
 type ModeCache = BTreeMap<String, (Instant, Vec<String>)>;
 static CLAUDE_MODE_CACHE: OnceLock<Mutex<ModeCache>> = OnceLock::new();
 
+#[cfg(test)]
+pub(crate) async fn cache_test_claude_modes(config: &crate::claude::WslConfig, modes: &[&str]) {
+    let key = format!("{}:{}", config.instance_id(), config.executable);
+    let modes = modes.iter().map(|mode| mode.to_string()).collect();
+    CLAUDE_MODE_CACHE
+        .get_or_init(|| Mutex::new(BTreeMap::new()))
+        .lock()
+        .await
+        .insert(key, (Instant::now(), modes));
+}
+
 // 用户要求菜单只提供 App 的四种选择；read-only 仅兼容旧会话已保存的权限，不再作为网页菜单项。
 pub(super) const CODEX_MODES: &[&str] = &[
     "configured",
@@ -1143,24 +1154,78 @@ pub(super) async fn claude_recap_settings(
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response())
 }
 
-/// 用户要求与 Codex App 权限行为保持一致；“帮我批准”交给原生自动审核，不能退化为人工审批或完全访问。
-pub(super) fn codex_preset(mode: &str, cwd: &str) -> Result<Value, ApiError> {
-    let (approval, sandbox) = match mode {
-        "read-only" => ("on-request", json!({"type":"readOnly"})),
-        "auto" | "guardian-approvals" => (
-            "on-request",
-            json!({"type":"workspaceWrite","writableRoots":[cwd],
-            "networkAccess":false,"excludeTmpdirEnvVar":false,"excludeSlashTmp":false}),
-        ),
-        "full-access" => ("never", json!({"type":"dangerFullAccess"})),
+pub(super) struct CodexPolicy {
+    pub approval: &'static str,
+    pub reviewer: &'static str,
+    pub sandbox: &'static str,
+    pub profile: &'static str,
+}
+
+/// 权限菜单、会话执行和 Open in 共用预设。“帮我批准”交给原生自动审核，不能退化为人工审批或完全访问。
+pub(super) fn codex_policy(mode: &str) -> Result<CodexPolicy, ApiError> {
+    let (approval, reviewer, sandbox, profile) = match mode {
+        "auto" => ("on-request", "user", "workspace-write", ":workspace"),
+        "guardian-approvals" => ("on-request", "auto_review", "workspace-write", ":workspace"),
+        "read-only" => ("on-request", "user", "read-only", ":read-only"),
+        "full-access" => ("never", "user", "danger-full-access", ":danger-full-access"),
         _ => return Err(ApiError::new(400, "Codex 会话权限模式无效")),
     };
-    let reviewer = if mode == "guardian-approvals" {
-        "auto_review"
-    } else {
-        "user"
+    Ok(CodexPolicy {
+        approval,
+        reviewer,
+        sandbox,
+        profile,
+    })
+}
+
+pub(super) fn codex_cli_permissions(
+    instance: &str,
+    selection: Option<&Selection>,
+) -> Result<Vec<String>, ApiError> {
+    let Some(selection) = selection else {
+        return Ok(Vec::new());
     };
-    Ok(json!({"approvalPolicy":approval,"approvalsReviewer":reviewer,"sandboxPolicy":sandbox}))
+    if selection.instance_id != instance {
+        return Err(ApiError::new(409, "会话权限所属实例已变化"));
+    }
+    if selection.mode == "configured" {
+        return Ok(Vec::new());
+    }
+    let policy = codex_policy(&selection.mode)?;
+    let mut args = vec![
+        "--sandbox".into(),
+        policy.sandbox.into(),
+        "--ask-for-approval".into(),
+        policy.approval.into(),
+        "-c".into(),
+        format!("approvals_reviewer={}", policy.reviewer),
+    ];
+    if policy.sandbox == "workspace-write" {
+        // CLI 自动包含当前工作目录；清空配置里的额外可写目录，避免继承与会话预设不同的网络或临时目录权限。
+        for setting in [
+            "sandbox_workspace_write.writable_roots=[]",
+            "sandbox_workspace_write.network_access=false",
+            "sandbox_workspace_write.exclude_tmpdir_env_var=false",
+            "sandbox_workspace_write.exclude_slash_tmp=false",
+        ] {
+            args.extend(["-c".into(), setting.into()]);
+        }
+    }
+    Ok(args)
+}
+
+pub(super) fn codex_preset(mode: &str, cwd: &str) -> Result<Value, ApiError> {
+    let policy = codex_policy(mode)?;
+    let sandbox = match policy.sandbox {
+        "read-only" => json!({"type":"readOnly"}),
+        "workspace-write" => json!({"type":"workspaceWrite","writableRoots":[cwd],
+            "networkAccess":false,"excludeTmpdirEnvVar":false,"excludeSlashTmp":false}),
+        "danger-full-access" => json!({"type":"dangerFullAccess"}),
+        _ => return Err(ApiError::new(409, "不支持此会话沙盒")),
+    };
+    Ok(
+        json!({"approvalPolicy":policy.approval,"approvalsReviewer":policy.reviewer,"sandboxPolicy":sandbox}),
+    )
 }
 
 pub(super) fn codex_config_preset(config: &Value) -> Result<Value, ApiError> {
@@ -1493,6 +1558,60 @@ sandbox_mode = \"workspace-write\" # 沙盒说明\nmodel = \"fixture\"\n\n\
         let latest = read_file(&path).unwrap().1;
         save_file(&path, "approval_policy = \"on-request\"\n", &latest).unwrap();
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn open_in_codex_permissions_match_presets_and_reject_foreign_selections() {
+        let instance = "codex:local";
+        let args = |instance_id: &str, mode: &str| {
+            codex_cli_permissions(
+                instance,
+                Some(&Selection {
+                    instance_id: instance_id.into(),
+                    mode: mode.into(),
+                    revision: 1,
+                }),
+            )
+        };
+        assert!(codex_cli_permissions(instance, None).unwrap().is_empty());
+        assert!(args(instance, "configured").unwrap().is_empty());
+        assert!(args("codex:other", "full-access").is_err());
+        assert!(args(instance, "--dangerously-bypass-approvals-and-sandbox").is_err());
+        for (mode, sandbox, approval, reviewer) in [
+            ("read-only", "read-only", "on-request", "user"),
+            ("full-access", "danger-full-access", "never", "user"),
+            ("auto", "workspace-write", "on-request", "user"),
+            (
+                "guardian-approvals",
+                "workspace-write",
+                "on-request",
+                "auto_review",
+            ),
+        ] {
+            let actual = args(instance, mode).unwrap();
+            assert_eq!(
+                &actual[..5],
+                ["--sandbox", sandbox, "--ask-for-approval", approval, "-c"]
+            );
+            assert_eq!(actual[5], format!("approvals_reviewer={reviewer}"));
+            if sandbox == "workspace-write" {
+                assert_eq!(
+                    &actual[6..],
+                    [
+                        "-c",
+                        "sandbox_workspace_write.writable_roots=[]",
+                        "-c",
+                        "sandbox_workspace_write.network_access=false",
+                        "-c",
+                        "sandbox_workspace_write.exclude_tmpdir_env_var=false",
+                        "-c",
+                        "sandbox_workspace_write.exclude_slash_tmp=false",
+                    ]
+                );
+            } else {
+                assert_eq!(actual.len(), 6);
+            }
+        }
     }
 
     #[test]

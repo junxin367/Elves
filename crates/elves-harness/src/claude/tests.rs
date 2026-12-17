@@ -399,12 +399,69 @@ async fn scripted_process(
 }
 
 #[tokio::test]
+async fn open_in_claude_uses_current_mode_and_target_cli_capabilities() {
+    let (_directory, service, mut c) = fixture();
+    c.config.executable = format!("/tmp/{}/claude", c.native_id);
+    crate::permissions::cache_test_claude_modes(
+        &c.config,
+        &[
+            "manual",
+            "plan",
+            "bypassPermissions",
+            "acceptEdits",
+            "auto",
+            "dontAsk",
+        ],
+    )
+    .await;
+    for (mode, expected) in [
+        ("default", vec!["--permission-mode", "manual"]),
+        ("manual", vec!["--permission-mode", "manual"]),
+        ("acceptEdits", vec!["--permission-mode", "acceptEdits"]),
+        ("auto", vec!["--permission-mode", "auto"]),
+        ("dontAsk", vec!["--permission-mode", "dontAsk"]),
+        (
+            "bypassPermissions",
+            vec![
+                "--permission-mode",
+                "bypassPermissions",
+                "--allow-dangerously-skip-permissions",
+            ],
+        ),
+        ("plan", vec!["--permission-mode", "plan"]),
+        ("configured", vec![]),
+    ] {
+        c.permission_mode = Some(mode.into());
+        put_saved_conversation(&service, &c).await;
+        let (selected, _) = service.open_in_session(&c.id, true).await.unwrap().unwrap();
+        assert_eq!(&selected.arguments[..2], ["--resume", c.native_id.as_str()]);
+        assert_eq!(&selected.arguments[2..], expected, "{mode}");
+    }
+
+    crate::permissions::cache_test_claude_modes(&c.config, &["default"]).await;
+    c.permission_mode = Some("manual".into());
+    put_saved_conversation(&service, &c).await;
+    let (selected, _) = service.open_in_session(&c.id, true).await.unwrap().unwrap();
+    assert_eq!(&selected.arguments[2..], ["--permission-mode", "default"]);
+    c.permission_mode = Some("bypassPermissions".into());
+    put_saved_conversation(&service, &c).await;
+    assert!(
+        service
+            .open_in_session(&c.id, false)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(service.open_in_session(&c.id, true).await.is_err());
+}
+
+#[tokio::test]
 async fn open_in_wsl_session_resumes_exact_history_and_reports_who_holds_it() {
     use super::super::open_in::Occupancy;
     let (_directory, service, mut c, _calls) = shared_discovery_fixture(None).await;
 
     // 没有任何进程持有：直接可打开；Claude 会话不再有可 attach 的后台任务，一律按原生会话 ID resume。
-    let (session, occupancy) = service.open_in_session(&c.id).await.unwrap().unwrap();
+    let (session, occupancy) = service.open_in_session(&c.id, true).await.unwrap().unwrap();
     assert_eq!(session.backend, "claude");
     assert_eq!(session.instance_id, c.config.instance_id());
     match &session.launch {
@@ -472,7 +529,11 @@ async fn open_in_wsl_session_resumes_exact_history_and_reports_who_holds_it() {
             .conversations
             .insert(c.id.clone(), c.clone());
         *service.test_holders.lock().unwrap() = holders.clone();
-        let (_, occupancy) = service.open_in_session(&c.id).await.unwrap().unwrap();
+        let (_, occupancy) = service
+            .open_in_session(&c.id, false)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(occupancy, expected, "{status}");
     }
     assert!(
@@ -491,7 +552,11 @@ async fn open_in_wsl_session_resumes_exact_history_and_reports_who_holds_it() {
         .await
         .conversations
         .insert(c.id.clone(), c.clone());
-    let (_, occupancy) = service.open_in_session(&c.id).await.unwrap().unwrap();
+    let (_, occupancy) = service
+        .open_in_session(&c.id, false)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(occupancy, Occupancy::HarnessBusy);
     let process_calls = scripted_process(&service, &c.id, json!({})).await;
 
@@ -499,7 +564,11 @@ async fn open_in_wsl_session_resumes_exact_history_and_reports_who_holds_it() {
     c.native_status = json!({"tempo":"idle","sessionAlive":true,"sessionStatus":"idle"});
     put_saved_conversation(&service, &c).await;
     *service.test_holders.lock().unwrap() = vec![json!({"pid":4242,"mine":false})];
-    let (_, occupancy) = service.open_in_session(&c.id).await.unwrap().unwrap();
+    let (_, occupancy) = service
+        .open_in_session(&c.id, false)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(occupancy, Occupancy::External);
     assert!(process_calls.lock().await.is_empty());
 }

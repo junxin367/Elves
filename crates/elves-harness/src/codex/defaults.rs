@@ -21,26 +21,24 @@ pub(super) fn model_effort(model: &Value, preferred: Option<&str>) -> Option<Str
 }
 
 fn permission_allowed(mode: &str, requirements: &Value) -> bool {
-    let (approval, reviewer, sandbox, profile) = match mode {
-        "auto" => ("on-request", "user", "workspace-write", ":workspace"),
-        "guardian-approvals" => ("on-request", "auto_review", "workspace-write", ":workspace"),
-        "read-only" => ("on-request", "user", "read-only", ":read-only"),
-        "full-access" => ("never", "user", "danger-full-access", ":danger-full-access"),
-        // 自定义配置交给原生配置解析和执行引擎校验，不能擅自转换成更宽松的预设。
-        "configured" => return true,
-        _ => return false,
+    // 自定义配置交给原生配置解析和执行引擎校验，不能擅自转换成更宽松的预设。
+    if mode == "configured" {
+        return true;
+    }
+    let Ok(policy) = crate::permissions::codex_policy(mode) else {
+        return false;
     };
     let allowed = |key: &str, value: &str| {
         requirements[key]
             .as_array()
             .is_none_or(|values| values.iter().any(|item| item == value))
     };
-    allowed("allowedApprovalPolicies", approval)
-        && allowed("allowedApprovalsReviewers", reviewer)
-        && allowed("allowedSandboxModes", sandbox)
+    allowed("allowedApprovalPolicies", policy.approval)
+        && allowed("allowedApprovalsReviewers", policy.reviewer)
+        && allowed("allowedSandboxModes", policy.sandbox)
         && requirements["allowedPermissionProfiles"]
             .as_object()
-            .is_none_or(|profiles| profiles.get(profile) == Some(&json!(true)))
+            .is_none_or(|profiles| profiles.get(policy.profile) == Some(&json!(true)))
 }
 
 fn configured_permission(config: &Value) -> &str {

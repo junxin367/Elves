@@ -1389,7 +1389,12 @@ mod tests {
                 linux_cwd: "/mnt/e/项目".into(),
                 executable: "/home/elves-test/.local/bin/claude".into(),
             },
-            arguments: vec!["--resume".into(), "native-id".into()],
+            arguments: vec![
+                "--resume".into(),
+                "native-id".into(),
+                "--permission-mode".into(),
+                "plan".into(),
+            ],
             window_title: "Claude CLI · fixture [native-id]".into(),
         });
         // 2) 纯 WSL 入口仅进入对应 WSL 系统目录
@@ -1420,7 +1425,9 @@ mod tests {
                     "--",
                     "/home/elves-test/.local/bin/claude",
                     "--resume",
-                    "native-id"
+                    "native-id",
+                    "--permission-mode",
+                    "plan"
                 ]
             );
             assert!(
@@ -1437,7 +1444,12 @@ mod tests {
                     linux_cwd: "/mnt/e/项目".into(),
                     executable: "/home/elves-test/.local/bin/agy".into(),
                 },
-                arguments: vec!["--resume".into(), "native-id".into()],
+                arguments: vec![
+                    "--resume".into(),
+                    "native-id".into(),
+                    "--mode".into(),
+                    "accept-edits".into(),
+                ],
                 window_title: "Antigravity CLI · fixture [native-id]".into(),
             });
             let agy_cli_spec = command_spec(
@@ -1447,6 +1459,10 @@ mod tests {
                 None,
             );
             let agy_args = args(&agy_cli_spec);
+            assert_eq!(
+                &agy_args[agy_args.len() - 4..],
+                ["--resume", "native-id", "--mode", "accept-edits"]
+            );
             assert!(agy_args.iter().all(|arg| !arg.contains('"')));
             assert!(
                 agy_args
@@ -1481,6 +1497,8 @@ mod tests {
             arguments: vec![
                 "--resume".into(),
                 "11111111-1111-4111-8111-111111111111".into(),
+                "--permission-mode".into(),
+                "manual".into(),
             ],
             window_title: "Claude CLI · demo [11111111]".into(),
         });
@@ -1500,6 +1518,8 @@ mod tests {
                 r"C:\Users\me\.local\bin\claude.exe",
                 "--resume",
                 "11111111-1111-4111-8111-111111111111",
+                "--permission-mode",
+                "manual",
             ]
         );
 
@@ -1510,7 +1530,16 @@ mod tests {
             launch: CliSessionLaunch::Local {
                 executable: PathBuf::from(r"C:\nvm4w\nodejs\codex.cmd"),
             },
-            arguments: vec!["resume".into(), "thread-abc12345".into()],
+            arguments: vec![
+                "resume".into(),
+                "thread-abc12345".into(),
+                "--sandbox".into(),
+                "read-only".into(),
+                "--ask-for-approval".into(),
+                "on-request".into(),
+                "-c".into(),
+                "approvals_reviewer=user".into(),
+            ],
             window_title: "Codex CLI · demo [thread-a]".into(),
         });
         let spec_cmd = command_spec(&codex_cmd, root, Some(Path::new(r"C:\Apps\wt.exe")), None);
@@ -1525,7 +1554,13 @@ mod tests {
                 "/c",
                 r"C:\nvm4w\nodejs\codex.cmd",
                 "resume",
-                "thread-abc12345"
+                "thread-abc12345",
+                "--sandbox",
+                "read-only",
+                "--ask-for-approval",
+                "on-request",
+                "-c",
+                "approvals_reviewer=user"
             ]
         );
 
@@ -1539,7 +1574,11 @@ mod tests {
             launch: CliSessionLaunch::Local {
                 executable: PathBuf::from(r"C:\Users\me\AppData\Local\agy\bin\agy.exe"),
             },
-            arguments: vec!["--resume".into(), "conv-98765432".into()],
+            arguments: vec![
+                "--resume".into(),
+                "conv-98765432".into(),
+                "--dangerously-skip-permissions".into(),
+            ],
             window_title: "Antigravity CLI · demo [conv-987]".into(),
         });
         let spec_agy = command_spec(&agy_app, root, None, None);
@@ -1547,7 +1586,14 @@ mod tests {
             spec_agy.program,
             PathBuf::from(r"C:\Users\me\AppData\Local\agy\bin\agy.exe")
         );
-        assert_eq!(args(&spec_agy), ["--resume", "conv-98765432"]);
+        assert_eq!(
+            args(&spec_agy),
+            [
+                "--resume",
+                "conv-98765432",
+                "--dangerously-skip-permissions"
+            ]
+        );
         assert_eq!(spec_agy.current_dir.as_path(), root);
     }
 
