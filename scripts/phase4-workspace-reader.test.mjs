@@ -1335,6 +1335,32 @@ test("子智能体排序：分组内按最近执行时间倒序排列（updatedA
   assert.match(sideMenuSrc, /sortSubagentsByRecent\(effectiveSnapshot\?\.subagents \?\? \[\]\)/);
 });
 
+test("变更详情页正文容器不保留四周外边距，文本 Diff 平铺贴边且不叠加重复上下边线", () => {
+  const diffViewSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/DiffDetailView.tsx"), "utf8");
+  const pierreCss = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/diff/pierreDiff.css"), "utf8");
+  assert.doesNotMatch(diffViewSrc, /<div className="flex min-h-0 flex-1 flex-col p-2">/, "DiffDetailView 正文外层容器不得带有 p-2 四周内边距");
+  assert.match(diffViewSrc, /<div className="flex min-h-0 flex-1 flex-col">/);
+  const scrollerBlock = pierreCss.match(/\.elves-pierre-diff-scroller\s*\{[\s\S]*?\}/)?.[0] ?? "";
+  assert.ok(scrollerBlock.length > 0, "应存在 .elves-pierre-diff-scroller 样式块");
+  assert.doesNotMatch(scrollerBlock, /border-top:|border-bottom:/, "变更详情控制栏已有底边框，Diff 滚动容器不得叠加多余上下边框");
+  assert.doesNotMatch(
+    diffViewSrc,
+    /\(isImageDiff \|\| isBinaryOrUnsupported\)\s*&&\s*\(diffData\?\.truncated \|\| diffData\?\.message\)/,
+    "二进制/不支持类型的原因已在下方 StateBlock 展示，顶部不得渲染重复描述横幅",
+  );
+  assert.match(diffViewSrc, /guardedText\?\.noticeMessage \|\| \(isImageDiff && \(diffData\?\.truncated \|\| diffData\?\.message\)\)/);
+  const diffViewCodeOnly = diffViewSrc.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
+  assert.doesNotMatch(diffViewCodeOnly, /复制路径/, "DiffDetailView 不得保留复制路径按钮");
+  assert.match(diffViewCodeOnly, />\s*换行\s*<\/Button>/, "DiffDetailView 换行按钮文案应统一为「换行」");
+  // 方案 A Diff 骨架回归：移除失效 .ui-skel 与控制栏骨架，正文复用 .elves-skeleton-shimmer + 单列 44px 行号槽 + Hunk/增删微色带
+  assert.doesNotMatch(diffViewCodeOnly, /ui-skel|session-tools-diff-skeleton-stat|session-tools-diff-skeleton-action/);
+  assert.match(diffViewCodeOnly, /session-tools-detail-controls flex min-h-\[37px\]/);
+  assert.match(diffViewCodeOnly, /<DiffDetailSkeleton \/>/);
+  assert.match(diffViewCodeOnly, /elves-skeleton-shimmer/);
+  assert.match(pierreCss, /\.session-tools-diff-skeleton-gutter\s*\{[\s\S]*?width:\s*44px;/);
+  assert.match(pierreCss, /\.session-tools-diff-skeleton-hunk\s*\{[\s\S]*?height:\s*26px;/);
+});
+
 test("mergeTextWindowSegment 支持双向无缝拼接、2 MiB 滑动窗口淘汰、版本切换重置与双层调用幂等", () => {
   const CHUNK = 256 * 1024;
   const TOTAL = 6 * 1024 * 1024;
@@ -1480,4 +1506,85 @@ test("mergeTextWindowSegment 支持双向无缝拼接、2 MiB 滑动窗口淘汰
   );
   assert.equal(nonAdjacentReset.text, "jumped");
   assert.equal(nonAdjacentReset.windowChunks.length, 1);
+});
+
+test("Diff 内容去除头信息显示：stripDiffFileHeaders 与主 Diff 引擎均不渲染 diff --git / index / --- / +++ 头行", async () => {
+  const { stripDiffFileHeaders, createElvesPierreDiffOptions, parsePierreFileDiff, countPierreDiffStats } = pierreDiffMod;
+  const { DiffHunksRenderer } = await import("@pierre/diffs");
+
+  const sampleGitDiff = [
+    "diff --git a/apps/elves-workspace/src/pages/settings/adapter/instanceAdapter.ts b/apps/elves-workspace/src/pages/settings/adapter/instanceAdapter.ts",
+    "index e84c263cd..37cdcd658 100644",
+    "--- a/apps/elves-workspace/src/pages/settings/adapter/instanceAdapter.ts",
+    "+++ b/apps/elves-workspace/src/pages/settings/adapter/instanceAdapter.ts",
+    "@@ -214,3 +214,4 @@ export function normalizeEnvironmentInstances(",
+    "       const linkedError = directError;",
+    "       const legacyDefault = false;",
+    "+      const connectionMode = obj.connectionMode;",
+    "       const record = {};",
+  ].join("\n");
+
+  // 1. stripDiffFileHeaders 剥离标准 git diff 文件头并保留 @@ 块头与缩进上下文行
+  const stripped = stripDiffFileHeaders(sampleGitDiff);
+  assert.equal(stripped.startsWith("@@ -214,3 +214,4 @@ export function normalizeEnvironmentInstances("), true);
+  assert.doesNotMatch(stripped, /^diff --git /m);
+  assert.doesNotMatch(stripped, /^index e84c263cd/m);
+  assert.doesNotMatch(stripped, /^--- a\//m);
+  assert.doesNotMatch(stripped, /^\+\+\+ b\//m);
+  assert.match(stripped, /^       const linkedError = directError;$/m, "上下文行首空格不得被 trim 误删");
+
+  // 2. 覆盖新增/重命名扩展头、多文件 patch、CRLF 换行，且不误删 hunk 正文内以 --- / +++ 开头的变更行
+  const trickyDiff = [
+    "diff --git a/docs/a.md b/docs/b.md",
+    "old mode 100644",
+    "new mode 100755",
+    "similarity index 85%",
+    "rename from docs/a.md",
+    "rename to docs/b.md",
+    "index 1111111..2222222",
+    "--- a/docs/a.md",
+    "+++ b/docs/b.md",
+    "@@ -1,3 +1,3 @@",
+    " # Title",
+    "--- old hr",
+    "+++ new hr",
+    "diff --git a/src/new.ts b/src/new.ts",
+    "new file mode 100644",
+    "index 0000000..abcdef1",
+    "--- /dev/null",
+    "+++ b/src/new.ts",
+    "@@ -0,0 +1,1 @@",
+    "+export const ok = true;",
+  ].join("\r\n");
+  const strippedTricky = stripDiffFileHeaders(trickyDiff);
+  assert.equal(
+    strippedTricky,
+    ["@@ -1,3 +1,3 @@", " # Title", "--- old hr", "+++ new hr", "@@ -0,0 +1,1 @@", "+export const ok = true;"].join("\n"),
+    "必须跳过所有扩展文件头并完整保留 hunk 正文内的 --- / +++ 代码变更行",
+  );
+
+  // 3. 裸 --- / +++ 头剥离；纯正文无头信息保持原样
+  assert.equal(stripDiffFileHeaders("--- a/x.ts\n+++ b/x.ts\n@@ -1,1 +1,1 @@\n-old\n+new"), "@@ -1,1 +1,1 @@\n-old\n+new");
+  assert.equal(stripDiffFileHeaders("--- standalone\nkeep"), "--- standalone\nkeep");
+
+  // 4. 主 Diff 详情引擎（@pierre/diffs）在 disableFileHeader: true 下渲染标准 git diff 也不输出文件头
+  const options = createElvesPierreDiffOptions({ wrapLines: false, themeType: "dark" });
+  assert.equal(options.disableFileHeader, true);
+  const fileDiff = parsePierreFileDiff(sampleGitDiff, "apps/elves-workspace/src/pages/settings/adapter/instanceAdapter.ts");
+  assert.ok(fileDiff);
+  const stats = countPierreDiffStats([fileDiff]);
+  assert.deepEqual(stats, { additions: 1, deletions: 0 });
+  const renderer = new DiffHunksRenderer(options);
+  const rendered = await renderer.asyncRender(fileDiff);
+  const html = renderer.renderFullHTML(rendered);
+  assert.equal(html.includes("diff --git"), false, "主 Diff 渲染不得包含 diff --git 头");
+  assert.equal(html.includes("index e84c263cd"), false, "主 Diff 渲染不得包含 index 头");
+  assert.equal(html.includes("--- a/"), false, "主 Diff 渲染不得包含 --- 文件头");
+  assert.equal(html.includes("+++ b/"), false, "主 Diff 渲染不得包含 +++ 文件头");
+  assert.equal(html.includes("data-diffs-header"), false, "主 Diff 渲染不得包含库内置文件头节点");
+  assert.equal(html.includes("@@ -214,3 +214,4 @@"), true, "主 Diff 渲染必须保留 @@ 差异块头");
+
+  // 5. 会话内联编辑差异回退路径必须调用 stripDiffFileHeaders
+  const msgViewsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/MessageItemViews.tsx"), "utf8");
+  assert.match(msgViewsSrc, /stripDiffFileHeaders\(file\.diff\)/, "EditedFilesSummaryCard 内联 diff 必须剥离文件头信息");
 });

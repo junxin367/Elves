@@ -1115,7 +1115,9 @@ test("测试 4：Elves 侧 Diff 保留能力（4 MiB 上限、切文件/工作�
   assert.match(viewsSrc, /ImageDiffPreviewer/);
   assert.match(viewsSrc, /guardDiffTextLimit/);
   assert.match(viewsSrc, /isDiffContentMatchingTab/);
-  assert.match(viewsSrc, /首次读取文件差异时保持工具栏占位高度并渲染纯骨架/, "必须保留 changes-views.js:365 用户需求注释");
+  assert.match(viewsSrc, /首次加载中不渲染统计或按钮骨架块/, "保留当前加载态的用户需求注释");
+  assert.match(viewsSrc, /session-tools-detail-controls[^"]*min-h-\[37px\]/, "首次加载与显示统计时保持相同工具栏高度");
+  assert.match(viewsSrc, /!isInitialLoading && computedStats/);
   assert.doesNotMatch(viewsSrc, /切换差异视图模式|ReaderDiffDisplayMode|onChangeDiffMode|value=\{tab\.diffMode\}/, "必须彻底移除超范围新增的 Split 分栏切换器");
 
   const dispatcherSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/ReaderTabContentDispatcher.tsx"), "utf8");

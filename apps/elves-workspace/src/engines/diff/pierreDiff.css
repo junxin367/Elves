@@ -16,8 +16,6 @@
   overflow: auto;
   overscroll-behavior: contain;
   background-color: var(--code, #f7f7f7);
-  border-top: 1px solid var(--line);
-  border-bottom: 1px solid var(--line);
   color: var(--text);
   outline: none;
   scrollbar-width: thin;
@@ -123,46 +121,157 @@
   color: var(--danger-text, var(--danger));
 }
 
+/*
+ * 用户确认方案 A（2026-12-17）：高保真 Diff 结构骨架（单列 44px 行号槽 + +/- 标记位 + 26px Hunk 分隔条 + 柔和红/绿增删微色带）。
+ * 1. 行高跟随 --file-reading-font-size * 1.75（默认约 23px），与真实 @pierre/diffs unified 视图 1:1 对齐，加载完成后 0px 跳动；
+ * 2. 全部占位条复用 @elves/ui 的 .elves-skeleton-shimmer 扫光动画与减少动态效果规则，移除已失效的旧 .ui-skel 类名；
+ * 3. 开启背景图时采用柔和半透明容器底色，无背景图时使用实色 var(--code)，浅色/深色主题自适应语义色。
+ */
 .session-tools-diff-skeleton {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 14px 16px;
+  width: 100%;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background-color: var(--code, #f7f7f7);
+  --diff-skel-gutter: color-mix(in srgb, var(--side, #f4f4f5) 70%, var(--code, #f7f7f7));
+  --diff-skel-hunk-bg: color-mix(in srgb, #e8f0ff 72%, transparent);
+  --diff-skel-add-bg: color-mix(in srgb, #daf3df 56%, transparent);
+  --diff-skel-del-bg: color-mix(in srgb, #ffe0dd 56%, transparent);
+  --diff-skel-hunk-bar: color-mix(in srgb, var(--accent, #0078d4) 24%, transparent);
+  --diff-skel-add-bar: color-mix(in srgb, var(--green, #168350) 24%, transparent);
+  --diff-skel-del-bar: color-mix(in srgb, var(--danger, #b42318) 22%, transparent);
 }
 
-.session-tools-diff-skeleton-stat {
-  display: inline-block;
-  width: 56px;
-  height: 13px;
+:root[data-theme="dark"] .session-tools-diff-skeleton {
+  --diff-skel-hunk-bg: color-mix(in srgb, #223851 64%, transparent);
+  --diff-skel-add-bg: color-mix(in srgb, #163f2b 48%, transparent);
+  --diff-skel-del-bg: color-mix(in srgb, #492826 48%, transparent);
+  --diff-skel-hunk-bar: color-mix(in srgb, #93c5fd 26%, transparent);
+  --diff-skel-add-bar: color-mix(in srgb, #77c7a0 26%, transparent);
+  --diff-skel-del-bar: color-mix(in srgb, #ff9c97 26%, transparent);
 }
 
-.session-tools-diff-skeleton-action {
-  display: inline-block;
-  width: 52px;
-  height: 24px;
+:root[data-has-background="true"] .session-tools-diff-skeleton {
+  background-color: color-mix(in srgb, var(--code, #f7f7f7) 64%, transparent);
+  --diff-skel-gutter: color-mix(in srgb, var(--side, #f4f4f5) 54%, transparent);
 }
 
-.session-tools-diff-skeleton-line {
+.session-tools-diff-skeleton-hunk {
+  display: flex;
+  align-items: center;
+  height: 26px;
+  flex-shrink: 0;
+  background-color: var(--diff-skel-hunk-bg);
+  border-bottom: 1px solid var(--line);
+}
+
+.session-tools-diff-skeleton-hunk-gutter {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  width: 44px;
+  flex-shrink: 0;
+  padding: 0 8px;
+}
+
+.session-tools-diff-skeleton-hunk-code {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  padding: 0 12px;
+}
+
+.session-tools-diff-skeleton-row {
+  display: flex;
+  align-items: center;
+  height: calc(var(--file-reading-font-size, 13px) * 1.75);
+  min-height: 22px;
+  flex-shrink: 0;
+}
+
+.session-tools-diff-skeleton-row--add {
+  background-color: var(--diff-skel-add-bg);
+}
+
+.session-tools-diff-skeleton-row--del {
+  background-color: var(--diff-skel-del-bg);
+}
+
+.session-tools-diff-skeleton-gutter {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  width: 44px;
+  height: 100%;
+  flex-shrink: 0;
+  padding: 0 8px;
+  background-color: var(--diff-skel-gutter);
+}
+
+.session-tools-diff-skeleton-row--add .session-tools-diff-skeleton-gutter {
+  background-color: var(--diff-skel-add-bg);
+}
+
+.session-tools-diff-skeleton-row--del .session-tools-diff-skeleton-gutter {
+  background-color: var(--diff-skel-del-bg);
+}
+
+.session-tools-diff-skeleton-num {
   display: block;
-  height: 12px;
+  width: 18px;
+  height: 9px;
+  border-radius: 4px;
+  opacity: 0.72;
 }
 
-.session-tools-diff-skeleton-line-65 {
-  width: 65%;
+.session-tools-diff-skeleton-sign {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 100%;
+  flex-shrink: 0;
 }
 
-.session-tools-diff-skeleton-line-48 {
-  width: 48%;
+.session-tools-diff-skeleton-sign-dot {
+  display: block;
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
 }
 
-.session-tools-diff-skeleton-line-86 {
-  width: 86%;
+.session-tools-diff-skeleton-code {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  gap: 8px;
+  padding-right: 16px;
 }
 
-.session-tools-diff-skeleton-line-92 {
-  width: 92%;
+.session-tools-diff-skeleton-bar {
+  display: block;
+  height: 10px;
+  border-radius: 4px;
 }
 
-.session-tools-diff-skeleton-line-54 {
-  width: 54%;
+.session-tools-diff-skeleton-bar--secondary {
+  opacity: 0.7;
+}
+
+.session-tools-diff-skeleton-bar--hunk {
+  --skeleton-base: var(--diff-skel-hunk-bar);
+  background-color: var(--diff-skel-hunk-bar);
+}
+
+.session-tools-diff-skeleton-bar--add {
+  --skeleton-base: var(--diff-skel-add-bar);
+  background-color: var(--diff-skel-add-bar);
+}
+
+.session-tools-diff-skeleton-bar--del {
+  --skeleton-base: var(--diff-skel-del-bar);
+  background-color: var(--diff-skel-del-bar);
 }

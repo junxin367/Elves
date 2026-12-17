@@ -28,5 +28,6 @@ export {
   parsePierreFileDiff,
   parsePierrePatchFiles,
   preparePatchTextForPierre,
+  stripDiffFileHeaders,
 } from "./pierreDiff";
 export { VirtualizedDiffView, type VirtualizedDiffViewProps } from "./VirtualizedDiffView";

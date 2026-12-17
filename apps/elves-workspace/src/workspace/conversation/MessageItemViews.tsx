@@ -1,6 +1,7 @@
 import { Badge, Button, Icon, Spinner, cn } from "@elves/ui";
 import { useState } from "react";
 import { formatByteSize } from "../../../../../assets/harness/format.js";
+import { stripDiffFileHeaders } from "../../engines/diff/pierreDiff";
 import type { TranscriptEditedFileEntry, TranscriptErrorPayload, TranscriptSubagentInfo, TranscriptToolCallInfo } from "./conversationCoreModel";
 import { CommandShellBlock } from "./ConversationPaneHelpers";
 import { SUBAGENT_VARIANT_COLORS, SubagentAvatarIcon, hashSubagentVariant } from "./SubagentAvatarIcon";
@@ -21,12 +22,13 @@ function splitEditedFilePath(pathValue: string): { readonly dir: string; readonl
   return { dir: normalized.slice(0, idx + 1), name: normalized.slice(idx + 1) };
 }
 
+// 用户要求（2026-12-17）：会话内联 Diff 展示同样去除 diff --git / index / --- / +++ 等文件头信息，仅保留差异块与代码正文。
 function resolveEditedFileInlineDiff(file: TranscriptEditedFileEntry): string {
-  if (typeof file.diff === "string" && file.diff.trim()) return file.diff;
+  if (typeof file.diff === "string" && file.diff.trim()) return stripDiffFileHeaders(file.diff);
   if (Array.isArray(file.records) && file.records.length > 0) {
     return file.records
-      .map(record => (typeof record.diff === "string" ? record.diff.trim() : ""))
-      .filter(Boolean)
+      .map(record => (typeof record.diff === "string" ? stripDiffFileHeaders(record.diff) : ""))
+      .filter(text => text.trim().length > 0)
       .join("\n\n");
   }
   return "";

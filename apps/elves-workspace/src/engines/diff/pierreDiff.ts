@@ -94,6 +94,7 @@ export function createElvesPierreDiffOptions({ wrapLines, themeType }: CreateElv
     lineDiffType: "word-alt",
     diffIndicators: "classic",
     hunkSeparators: "metadata",
+    // 用户要求（2026-12-17）：Diff 内容不显示 diff --git / index / --- / +++ 等文件头信息，仅保留 Elves 侧标题栏与 @@ 差异块头。
     disableFileHeader: true,
     disableLineNumbers: false,
     disableBackground: false,
@@ -131,6 +132,50 @@ function hasPatchFileHeader(diffText: string): boolean {
     }
   }
   return false;
+}
+
+const GIT_DIFF_SECTION_HEADER_RE = /^diff --(?:git|cc|combined) /;
+const GIT_DIFF_EXTENDED_HEADER_RE =
+  /^(?:index [0-9a-f]+\.\.[0-9a-f]+|old mode |new mode |deleted file mode |new file mode |copy from |copy to |rename from |rename to |similarity index |dissimilarity index )/;
+
+/**
+ * 用户要求（2026-12-17）：Diff 内容去除 git / unified 文件头信息显示（diff --git、index、mode/rename/similarity、--- / +++），
+ * 仅保留 @@ 差异块头与实际增删/上下文代码行；供会话内联差异等纯文本展示入口复用（主 Diff 详情页另由 @pierre/diffs 的 disableFileHeader: true 保障）。
+ * 注意：仅在文件头阶段跳过 --- / +++ 成对头行，进入 @@ 差异块正文后绝不误删以 --- 或 +++ 开头的代码变更行。
+ */
+export function stripDiffFileHeaders(diffText: string): string {
+  if (!diffText || !diffText.trim()) return "";
+  const rawLines = diffText.split("\n");
+  const output: string[] = [];
+  let inFileHeader = true;
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const rawLine = rawLines[i] ?? "";
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+
+    if (GIT_DIFF_SECTION_HEADER_RE.test(line)) {
+      inFileHeader = true;
+      continue;
+    }
+
+    if (inFileHeader) {
+      if (GIT_DIFF_EXTENDED_HEADER_RE.test(line)) {
+        continue;
+      }
+      const nextRaw = rawLines[i + 1];
+      const nextLine = nextRaw !== undefined && nextRaw.endsWith("\r") ? nextRaw.slice(0, -1) : nextRaw;
+      if (line.startsWith("--- ") && typeof nextLine === "string" && nextLine.startsWith("+++ ")) {
+        i += 1;
+        inFileHeader = false;
+        continue;
+      }
+      inFileHeader = false;
+    }
+
+    output.push(line);
+  }
+
+  return output.join("\n").replace(/\n+$/, "");
 }
 
 /**

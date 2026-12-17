@@ -1,5 +1,5 @@
-import { Badge, Button, Icon, StateBlock, StateStage, cn, copyText as copyClipboardText } from "@elves/ui";
-import { useMemo, useState } from "react";
+import { Badge, Button, Icon, StateBlock, StateStage, cn } from "@elves/ui";
+import { useMemo } from "react";
 import { formatByteSize } from "../../../../../assets/harness/format.js";
 import { type DiffSelectionQuotePayload, VirtualizedDiffView, countPierreDiffStats, parsePierrePatchFiles } from "../../engines/diff";
 import { guardDiffTextLimit, isDiffContentMatchingTab } from "./changesModels";
@@ -13,14 +13,6 @@ import {
   formatMissingChangeMessage,
   normalizeReaderPath,
 } from "./readerStore";
-
-function copyTextFallback(value: string, onCopyText?: (text: string) => void) {
-  if (onCopyText) {
-    onCopyText(value);
-    return;
-  }
-  void copyClipboardText(value);
-}
 
 export interface DiffDetailViewProps {
   tab: ReaderTab;
@@ -43,6 +35,79 @@ export interface DiffDetailViewProps {
  *   图片前后并排对比（透传 visible 切签关灯箱）、二进制/不支持类型元数据展示及过期回包守卫；
  * - 文本差异将 data-quote-file-path / data-quote-diff-section / data-quote-diff-repo / data-quote-source-thread-id 挂载于宿主元素。
  */
+type DiffSkeletonRow =
+  | { readonly kind: "hunk"; readonly width: number }
+  | { readonly kind: "ctx" | "del" | "add"; readonly indent: number; readonly primary: number; readonly secondary?: number };
+
+// 用户确认方案 A（2026-12-17）：高保真单列行号 Diff 结构骨架，1:1 对齐 @pierre/diffs 统一视图（44px 单列行号 + +/- 标记位 + Hunk 蓝条 + 克制红/绿微透增删色带）。
+const DIFF_SKELETON_ROWS: readonly DiffSkeletonRow[] = [
+  { kind: "hunk", width: 170 },
+  { kind: "ctx", indent: 0, primary: 42, secondary: 18 },
+  { kind: "ctx", indent: 14, primary: 58 },
+  { kind: "del", indent: 14, primary: 64, secondary: 14 },
+  { kind: "del", indent: 28, primary: 46 },
+  { kind: "add", indent: 14, primary: 72, secondary: 12 },
+  { kind: "add", indent: 28, primary: 54, secondary: 20 },
+  { kind: "add", indent: 28, primary: 38 },
+  { kind: "ctx", indent: 14, primary: 34 },
+  { kind: "ctx", indent: 0, primary: 16 },
+  { kind: "hunk", width: 148 },
+  { kind: "ctx", indent: 0, primary: 52, secondary: 16 },
+  { kind: "ctx", indent: 14, primary: 62 },
+  { kind: "del", indent: 28, primary: 50 },
+  { kind: "add", indent: 28, primary: 68, secondary: 14 },
+  { kind: "ctx", indent: 14, primary: 44 },
+  { kind: "ctx", indent: 0, primary: 22 },
+];
+
+function DiffDetailSkeleton() {
+  return (
+    <div className="session-tools-diff-skeleton" aria-hidden="true" data-diff-skeleton="true">
+      {DIFF_SKELETON_ROWS.map((row, idx) => {
+        if (row.kind === "hunk") {
+          return (
+            <div key={idx} className="session-tools-diff-skeleton-hunk">
+              <span className="session-tools-diff-skeleton-hunk-gutter">
+                <span
+                  className="elves-skeleton-shimmer session-tools-diff-skeleton-bar session-tools-diff-skeleton-bar--hunk"
+                  style={{ width: 22, height: 9 }}
+                />
+              </span>
+              <span className="session-tools-diff-skeleton-hunk-code">
+                <span
+                  className="elves-skeleton-shimmer session-tools-diff-skeleton-bar session-tools-diff-skeleton-bar--hunk"
+                  style={{ width: row.width, height: 10 }}
+                />
+              </span>
+            </div>
+          );
+        }
+        const toneClass = row.kind === "add" ? "session-tools-diff-skeleton-row--add" : row.kind === "del" ? "session-tools-diff-skeleton-row--del" : "";
+        const barToneClass = row.kind === "add" ? "session-tools-diff-skeleton-bar--add" : row.kind === "del" ? "session-tools-diff-skeleton-bar--del" : "";
+        return (
+          <div key={idx} className={cn("session-tools-diff-skeleton-row", toneClass)}>
+            <span className="session-tools-diff-skeleton-gutter">
+              <span className="elves-skeleton-shimmer session-tools-diff-skeleton-num" />
+            </span>
+            <span className="session-tools-diff-skeleton-sign">
+              {row.kind !== "ctx" ? <span className={cn("elves-skeleton-shimmer session-tools-diff-skeleton-sign-dot", barToneClass)} /> : null}
+            </span>
+            <span className="session-tools-diff-skeleton-code" style={{ paddingLeft: row.indent }}>
+              <span className={cn("elves-skeleton-shimmer session-tools-diff-skeleton-bar", barToneClass)} style={{ width: `${row.primary}%` }} />
+              {row.secondary ? (
+                <span
+                  className={cn("elves-skeleton-shimmer session-tools-diff-skeleton-bar session-tools-diff-skeleton-bar--secondary", barToneClass)}
+                  style={{ width: `${row.secondary}%` }}
+                />
+              ) : null}
+            </span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 export function DiffDetailView({
   tab,
   visible = true,
@@ -50,11 +115,9 @@ export function DiffDetailView({
   isDesktopClient = false,
   isAndroidContainer = false,
   onToggleWrapLines,
-  onCopyText,
   onQuoteSelection,
   onRefresh,
 }: DiffDetailViewProps) {
-  const [copiedPath, setCopiedPath] = useState(false);
   const rawDiffData = tab.diffData;
   const diffData = rawDiffData && isDiffContentMatchingTab(tab, rawDiffData) ? rawDiffData : null;
   const section = tab.section ?? diffData?.section ?? "unstaged";
@@ -83,13 +146,6 @@ export function DiffDetailView({
     }
     return countPierreDiffStats(files);
   }, [diffData, files, isBinaryOrUnsupported, isImageDiff]);
-
-  const handleCopyPath = () => {
-    if (!effectiveFilePath) return;
-    copyTextFallback(effectiveFilePath, onCopyText);
-    setCopiedPath(true);
-    window.setTimeout(() => setCopiedPath(false), 1500);
-  };
 
   const renderNonTextMetadata = (data: NonNullable<typeof diffData>) => {
     const sides = [
@@ -154,10 +210,9 @@ export function DiffDetailView({
         </div>
       ) : null}
 
-      {/* 遵循 DESIGN.md 第 26/28/101 条与用户要求（迁自 6072e9be6 changes-views.js:365）：
-          首次读取文件差异时保持工具栏占位高度并渲染纯骨架（右侧换行按钮同步以骨架块占位，不同行混搭），
-          避免先隐藏工具栏再突然弹出顶推代码正文，也不在上方重复显示“正在读取文件差异…”。 */}
-      <div className="session-tools-detail-controls flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-side/40 px-3 py-1">
+      {/* 用户要求（2026-12-17）：变更控制栏已有确定的状态徽章，首次加载中不渲染统计或按钮骨架块；
+          通过固定 min-h-[37px] 锁定行高，加载完成后平滑补入增删统计与换行按钮，保持 0px 纵向跳动。 */}
+      <div className="session-tools-detail-controls flex min-h-[37px] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-side/40 px-3 py-1">
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
           <Badge variant={section === "staged" ? "success" : section === "untracked" ? "info" : "warning"} size="sm">
             {formatDiffSectionLabel(section)}
@@ -167,11 +222,7 @@ export function DiffDetailView({
               {tab.repository}
             </Badge>
           ) : null}
-          {isInitialLoading ? (
-            <span className="session-tools-diff-stats" aria-hidden="true">
-              <span className="ui-skel session-tools-diff-skeleton-stat" />
-            </span>
-          ) : computedStats ? (
+          {!isInitialLoading && computedStats ? (
             <span className="session-tools-diff-stats font-mono text-[0.78571rem] tabular-nums">
               <span className="session-tools-additions text-success-text">+{computedStats.additions}</span>
               <span className="session-tools-deletions text-danger-text">−{computedStats.deletions}</span>
@@ -179,10 +230,9 @@ export function DiffDetailView({
           ) : null}
         </div>
 
+        {/* 用户要求：标签页打开的文件与变更详情统一去除「复制路径」按钮，变更控制栏右侧仅保留换行按钮（与 v0.1.3 基线一致）。 */}
         <div className="flex shrink-0 items-center gap-1.5">
-          {isInitialLoading ? (
-            <span className="ui-skel session-tools-diff-skeleton-action" aria-hidden="true" />
-          ) : !isImageDiff && !isBinaryOrUnsupported ? (
+          {!isInitialLoading && !isImageDiff && !isBinaryOrUnsupported ? (
             <Button
               variant="secondary"
               size="sm"
@@ -191,25 +241,14 @@ export function DiffDetailView({
               onClick={onToggleWrapLines}
               className={cn("h-7 min-h-7 min-w-0 px-2", tab.wrapLines && "border-line-heavy bg-hover text-fg")}
             >
-              自动换行
-            </Button>
-          ) : null}
-          {!isInitialLoading ? (
-            <Button
-              variant="secondary"
-              size="sm"
-              compact
-              leadingIcon={<Icon name={copiedPath ? "check" : "copy"} size="1em" />}
-              onClick={handleCopyPath}
-              className="h-7 min-h-7 min-w-0 px-2"
-            >
-              {copiedPath ? "已复制" : "复制路径"}
+              换行
             </Button>
           ) : null}
         </div>
       </div>
 
-      {guardedText?.noticeMessage || ((isImageDiff || isBinaryOrUnsupported) && (diffData?.truncated || diffData?.message)) ? (
+      {/* 用户要求：二进制/不支持类型已在下方 StateBlock 展示完整原因，此处不再渲染重复的顶部描述横幅；仅文本截断与图片差异提示保留顶部告警条。 */}
+      {guardedText?.noticeMessage || (isImageDiff && (diffData?.truncated || diffData?.message)) ? (
         <div
           role="status"
           data-diff-truncated={guardedText?.truncated || diffData?.truncated ? "true" : undefined}
@@ -219,15 +258,10 @@ export function DiffDetailView({
         </div>
       ) : null}
 
-      <div className="flex min-h-0 flex-1 flex-col p-2">
+      {/* 用户要求：变更详情正文区不保留四周外边距，文本 Diff 平铺贴边；骨架屏、图片对比与空态/错误态各自维护自身内边距。 */}
+      <div className="flex min-h-0 flex-1 flex-col">
         {isInitialLoading ? (
-          <div className="session-tools-diff-skeleton" aria-hidden="true" data-diff-skeleton="true">
-            <span className="ui-skel session-tools-diff-skeleton-line session-tools-diff-skeleton-line-65" />
-            <span className="ui-skel session-tools-diff-skeleton-line session-tools-diff-skeleton-line-48" />
-            <span className="ui-skel session-tools-diff-skeleton-line session-tools-diff-skeleton-line-86" />
-            <span className="ui-skel session-tools-diff-skeleton-line session-tools-diff-skeleton-line-92" />
-            <span className="ui-skel session-tools-diff-skeleton-line session-tools-diff-skeleton-line-54" />
-          </div>
+          <DiffDetailSkeleton />
         ) : tab.loadState === "error" && !diffData ? (
           <StateStage className="px-4">
             <StateBlock
@@ -264,7 +298,7 @@ export function DiffDetailView({
             <StateBlock
               kind="empty"
               title={diffData.kind === "unsupported" ? "该文件类型暂不支持预览。" : "二进制文件，无法进行文本比较。"}
-              description={diffData.message || undefined}
+              description={diffData.message || (diffData.truncated ? "文件较大，差异或预览已截断。" : undefined)}
             />
             {renderNonTextMetadata(diffData)}
           </StateStage>
