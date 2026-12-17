@@ -331,6 +331,41 @@ const FALLBACK_SKELETON_INSTANCES: ReadonlyArray<ExtensionMatrixInstance> = Obje
   { id: "antigravity:local", name: "Antigravity", backend: "antigravity", available: true, isWsl: false, distribution: "" },
 ]);
 
+// 监听扩展矩阵横向滚动容器的真实溢出/滚动位置：
+// 仅当左侧或右侧存在未滚出内容（发生遮挡）时标记对应侧 stuck，供 workspace-app.css 在有背景图片时按需将固定首末列恢复实底，
+// 未横向滚动时整张 MCP / Skills 卡片与常规/外观等设置卡片保持一致的 52% 半透明透出（对齐 product-behavior.md 背景图片规范）。
+function useMatrixHorizontalScrollState(depKey: string) {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const [stuck, setStuck] = useState<{ left: boolean; right: boolean }>({ left: false, right: false });
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const sync = () => {
+      const overflow = el.scrollWidth - el.clientWidth > 1;
+      const nextLeft = overflow && el.scrollLeft > 1;
+      const nextRight = overflow && el.scrollWidth - el.clientWidth - el.scrollLeft > 1;
+      setStuck(prev => (prev.left === nextLeft && prev.right === nextRight ? prev : { left: nextLeft, right: nextRight }));
+    };
+    sync();
+    el.addEventListener("scroll", sync, { passive: true });
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver === "function") {
+      observer = new ResizeObserver(sync);
+      observer.observe(el);
+      if (el.firstElementChild) observer.observe(el.firstElementChild);
+    }
+    if (typeof window !== "undefined") window.addEventListener("resize", sync);
+    return () => {
+      el.removeEventListener("scroll", sync);
+      observer?.disconnect();
+      if (typeof window !== "undefined") window.removeEventListener("resize", sync);
+    };
+  }, [depKey]);
+
+  return { scrollRef, leftStuck: stuck.left, rightStuck: stuck.right };
+}
+
 /**
  * 遵循 DESIGN.md 第 28/102 条与旧版 extension-settings-shell.js（方案 B+）：
  * 骨架屏复用完全相同的双层 48px 表头（顶层环境分组条 + 下层实例列头）、colgroup 列宽、
@@ -353,10 +388,17 @@ function MatrixSkeleton({
   const groups = groupInstancesByEnv(instances);
   const groupStarts = new Set(groups.slice(1).map(g => g.items[0]?.id));
   const minW = Math.max(520, 260 + instances.reduce((sum, inst) => sum + instanceColumnWidth(inst, iconOnly), 0) + (showActions ? 88 : 0));
+  const { scrollRef, leftStuck, rightStuck } = useMatrixHorizontalScrollState(`${instances.length}:${minW}:${showActions}`);
 
   return (
     <div aria-hidden="true">
-      <div className="block w-full overflow-x-auto max-[760px]:hidden">
+      <div
+        ref={scrollRef}
+        data-extension-matrix-scroll="true"
+        data-scroll-left-stuck={leftStuck ? "true" : "false"}
+        data-scroll-right-stuck={rightStuck ? "true" : "false"}
+        className="block w-full overflow-x-auto max-[760px]:hidden"
+      >
         <table className="w-full table-fixed border-collapse" style={{ minWidth: minW }}>
           <colgroup>
             <col className="w-auto" />
@@ -367,20 +409,31 @@ function MatrixSkeleton({
           </colgroup>
           <thead>
             <tr>
-              <th rowSpan={2} className={cn("sticky left-0 z-[3] border-b border-line px-4 py-2.5 text-left align-middle", TH_BG)}>
+              <th
+                rowSpan={2}
+                data-matrix-cell="header"
+                data-matrix-sticky="left"
+                className={cn("sticky left-0 z-[3] border-b border-line px-4 py-2.5 text-left align-middle", TH_BG)}
+              >
                 <SkeletonBox width={32} height={12} />
               </th>
               {groups.map((group, idx) => (
                 <th
                   key={group.key}
                   colSpan={group.items.length}
+                  data-matrix-cell="header"
                   className={cn("h-[21px] px-[5px] pt-1 pb-[1px] text-center align-middle leading-none", TH_BG, idx > 0 && "border-l border-line")}
                 >
                   <SkeletonBox width="100%" height={16} rounded="sm" className="block" />
                 </th>
               ))}
               {showActions ? (
-                <th rowSpan={2} className={cn("sticky right-0 z-[3] border-b border-line py-2.5 pr-3 pl-4 text-left align-middle", TH_BG)}>
+                <th
+                  rowSpan={2}
+                  data-matrix-cell="header"
+                  data-matrix-sticky="right"
+                  className={cn("sticky right-0 z-[3] border-b border-line py-2.5 pr-3 pl-4 text-left align-middle", TH_BG)}
+                >
                   <SkeletonBox width={32} height={12} />
                 </th>
               ) : null}
@@ -389,6 +442,7 @@ function MatrixSkeleton({
               {instances.map(inst => (
                 <th
                   key={inst.id}
+                  data-matrix-cell="header"
                   className={cn(
                     "h-[27px] border-b border-line px-1 pt-[1px] pb-[5px] text-center align-middle leading-none",
                     TH_BG,
@@ -407,7 +461,7 @@ function MatrixSkeleton({
           <tbody>
             {[148, 176, 124, 162, 138].map((w, idx) => (
               <tr key={idx}>
-                <td className={cn("sticky left-0 z-[2] bg-card px-4 py-[11px] align-middle", TD_LINE)}>
+                <td data-matrix-sticky="left" className={cn("sticky left-0 z-[2] bg-card px-4 py-[11px] align-middle", TD_LINE)}>
                   <div className="flex items-center gap-2">
                     <SkeletonBox width={6} height={6} rounded="pill" className="shrink-0" />
                     <SkeletonBox width={w} height={14} />
@@ -423,7 +477,7 @@ function MatrixSkeleton({
                   </td>
                 ))}
                 {showActions ? (
-                  <td className={cn("sticky right-0 z-[2] bg-card px-3 py-1.5 text-right align-middle", TD_LINE)}>
+                  <td data-matrix-sticky="right" className={cn("sticky right-0 z-[2] bg-card px-3 py-1.5 text-right align-middle", TD_LINE)}>
                     <div className="inline-flex items-center justify-end gap-1.5">
                       <SkeletonBox width={28} height={28} rounded="control" className="border-0" />
                       <SkeletonBox width={28} height={28} rounded="control" className="border-0" />
@@ -559,9 +613,16 @@ function MatrixDesktopTable({ view }: { view: MatrixViewProps }) {
   const showActions = !remote;
   const groupStarts = useMemo(() => new Set(groups.slice(1).map(g => g.items[0]?.id ?? "")), [groups]);
   const minWidth = 240 + instances.reduce((s, inst) => s + instanceColumnWidth(inst, iconOnly), 0) + (showActions ? 88 : 0);
+  const { scrollRef, leftStuck, rightStuck } = useMatrixHorizontalScrollState(`${instances.length}:${minWidth}:${rows.length}:${showActions}`);
 
   return (
-    <div className="w-full overflow-x-auto max-[760px]:hidden">
+    <div
+      ref={scrollRef}
+      data-extension-matrix-scroll="true"
+      data-scroll-left-stuck={leftStuck ? "true" : "false"}
+      data-scroll-right-stuck={rightStuck ? "true" : "false"}
+      className="w-full overflow-x-auto max-[760px]:hidden"
+    >
       <table className="w-full border-separate border-spacing-0 table-fixed" style={{ minWidth }}>
         <colgroup>
           <col className="w-auto" />
@@ -574,6 +635,8 @@ function MatrixDesktopTable({ view }: { view: MatrixViewProps }) {
           <tr>
             <th
               rowSpan={2}
+              data-matrix-cell="header"
+              data-matrix-sticky="left"
               className={cn(
                 "sticky left-0 z-[3] border-b border-line px-4 py-2.5 text-left font-medium text-muted select-none whitespace-nowrap",
                 FS_SM,
@@ -586,6 +649,7 @@ function MatrixDesktopTable({ view }: { view: MatrixViewProps }) {
               <th
                 key={group.key}
                 colSpan={group.items.length}
+                data-matrix-cell="header"
                 className={cn("h-[21px] px-[5px] pt-1 pb-[1px] text-center align-middle leading-none select-none", TH_BG, idx > 0 && "border-l border-line")}
               >
                 <Tooltip
@@ -607,6 +671,8 @@ function MatrixDesktopTable({ view }: { view: MatrixViewProps }) {
             {showActions ? (
               <th
                 rowSpan={2}
+                data-matrix-cell="header"
+                data-matrix-sticky="right"
                 className={cn(
                   "sticky right-0 z-[3] border-b border-line py-2.5 pr-3 pl-4 text-left font-medium text-muted select-none whitespace-nowrap",
                   FS_SM,
@@ -629,6 +695,7 @@ function MatrixDesktopTable({ view }: { view: MatrixViewProps }) {
               return (
                 <th
                   key={inst.id}
+                  data-matrix-cell="header"
                   className={cn(
                     "h-[27px] border-b border-line px-1 pt-[1px] pb-[5px] text-center align-middle leading-none select-none",
                     TH_BG,
@@ -673,7 +740,7 @@ function MatrixDesktopTable({ view }: { view: MatrixViewProps }) {
         <tbody>
           {rows.map(row => (
             <tr key={row.item.id} className="group hover:bg-hover/50">
-              <td className={cn("sticky left-0 z-[2] bg-card px-4 py-[11px] align-middle group-hover:bg-hover/50", TD_LINE)}>
+              <td data-matrix-sticky="left" className={cn("sticky left-0 z-[2] bg-card px-4 py-[11px] align-middle group-hover:bg-hover/50", TD_LINE)}>
                 <RowTitle row={row} view={view} isMobile={false} />
               </td>
               {instances.map(inst => {
@@ -699,7 +766,10 @@ function MatrixDesktopTable({ view }: { view: MatrixViewProps }) {
                 );
               })}
               {showActions ? (
-                <td className={cn("sticky right-0 z-[2] bg-card px-3 py-1.5 text-right align-middle group-hover:bg-hover/50", TD_LINE)}>
+                <td
+                  data-matrix-sticky="right"
+                  className={cn("sticky right-0 z-[2] bg-card px-3 py-1.5 text-right align-middle group-hover:bg-hover/50", TD_LINE)}
+                >
                   <RowActions row={row} view={view} />
                 </td>
               ) : null}
