@@ -143,6 +143,8 @@ async function startMockHarnessServer() {
     rejectApiSave: false,
     sharedEpoch: "shared-e2e",
     modelReads: [],
+    contextProbe: false,
+    metricsReads: [],
     agyOnly: false,
     displayedInstances: { "codex:local": true, "claude:local": true },
     sidebarInstances: null,
@@ -251,6 +253,10 @@ async function startMockHarnessServer() {
           ultraReasoningEnabled: true,
         },
       };
+    }
+    if (pathname === "/api/read/sessionMetrics") {
+      state.metricsReads.push(body);
+      return { status: 200, data: { ok: true, threadId: body.threadId, backend: body.backend, metrics: { totalTokens: 450000 } } };
     }
     if (pathname === "/api/read/thread") {
       const tid = String(body.threadId || "th-e2e-1");
@@ -477,6 +483,7 @@ async function startMockHarnessServer() {
           device: { id: isDesktop ? "dev-desktop-local" : "dev-remote-web", createdAtMs: 1734000000000 },
           capabilities: {
             desktopRemoteAccess: isDesktop,
+            sessionMetrics: state.contextProbe,
             desktopInstanceApiSettings: isDesktop,
             claudeSessions: true,
             antigravitySessions: true,
@@ -514,8 +521,8 @@ async function startMockHarnessServer() {
               id: "antigravity:local",
               backend: "antigravity",
               label: "Antigravity 本机",
-              installed: state.agyOnly,
-              ready: state.agyOnly,
+              installed: state.agyOnly || state.contextProbe,
+              ready: state.agyOnly || state.contextProbe,
               legacyDefault: false,
             },
           ],
@@ -859,6 +866,83 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
   });
 
   try {
+    for (const backend of ["antigravity", "claude", "codex"]) {
+      await t.test(`UI-011 ${backend}：上下文圆环跟随会话快照及压缩后的用量事件`, async () => {
+        const threadId = "th-e2e-1";
+        const original = mock.state.threads[threadId];
+        const other = mock.state.threads["th-e2e-2"];
+        const displayed = mock.state.displayedInstances;
+        mock.state.displayedInstances = { ...displayed, "antigravity:local": true };
+        const usage = n => ({ modelContextWindow: 200000, last: n == null ? null : { totalTokens: n }, total: { totalTokens: 450000 } });
+        mock.state.contextProbe = true;
+        mock.state.metricsReads.length = 0;
+        mock.state.threads["th-e2e-2"] = { ...other, tokenUsage: usage(120000) };
+        mock.state.threads[threadId] = { ...original, backend, instanceId: `${backend}:local`, tokenUsage: usage(18420) };
+        const ctx = await openTrackedPage(browser, { injectDesktop: true });
+        const { cdp } = ctx;
+        const ring = `document.querySelector('[data-role="context-usage-ring"]')`;
+        const expectRing = (percent, tokens) =>
+          waitFor(cdp, `${ring}?.dataset.usagePercent === "${percent}" && ${ring}.ariaLabel.includes("${tokens}")`, {
+            label: `${backend} ${percent} ${tokens}`,
+            mock,
+          });
+        const push = (method, params) => mock.pushEvent({ method, params: { threadId, ...params } });
+        try {
+          await cdp.navigateAndWaitLoad(`${mock.baseUrl}/`);
+          await waitFor(cdp, `document.body.innerText.includes("重构验收对话")`);
+          await cdp.eval(
+            `Array.from(document.querySelectorAll('[data-workspace-sidebar="true"] span')).find(el => el.textContent.trim() === "重构验收对话").click()`,
+          );
+          await expectRing(9, "18,420");
+          const compact = { turnId: "turn-compact", item: { type: "contextCompaction", id: "compact" } };
+          push("turn/started", { turn: { id: compact.turnId, status: "inProgress" } });
+          push("item/started", compact);
+          if (backend === "antigravity") {
+            // 初读、执行开始、执行中增量采集；后台仅从本会话的转录发现自动压缩。
+            const until = Date.now() + 6000;
+            while (mock.state.metricsReads.length < 3 && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 50));
+            assert.ok(mock.state.metricsReads.length >= 3, "执行中须继续读取统计");
+            assert.ok(mock.state.metricsReads.every(r => r.threadId === threadId && r.instanceId === `${backend}:local` && r.backend === backend));
+          }
+          push("item/completed", compact);
+          push("thread/tokenUsage/updated", { tokenUsage: usage(null) });
+          await expectRing("unknown", "暂无上下文用量");
+          push("thread/tokenUsage/updated", { tokenUsage: usage(4000) });
+          await expectRing(2, "4,000");
+          await cdp.clickSelector('[data-role="context-usage-ring"]');
+          const popover = `document.querySelector('[data-role="context-usage-popover"]')`;
+          await waitFor(cdp, `${popover}?.innerText.includes("4k")`);
+          push("thread/tokenUsage/updated", { tokenUsage: usage(3700) });
+          await expectRing(2, "3,700");
+          await waitFor(cdp, `${popover}?.innerText.includes("3.7k")`);
+          await cdp.clickSelector('[data-role="context-usage-ring"]');
+          push("thread/tokenUsage/updated", { threadId: "th-e2e-2", tokenUsage: usage(120000) });
+          push("item/completed", compact);
+          push("turn/completed", { turn: { id: compact.turnId, status: "completed" } });
+          await waitFor(cdp, `!document.querySelector('[data-role="context-usage-popover"]')`);
+          await expectRing(2, "3,700");
+          push("thread/tokenUsage/updated", { tokenUsage: usage(0) });
+          await expectRing(0, "0 / 200,000");
+          push("thread/tokenUsage/updated", { tokenUsage: null });
+          await expectRing("unknown", "暂无上下文用量");
+          await cdp.eval(
+            `Array.from(document.querySelectorAll('[data-workspace-sidebar="true"] span')).find(el => el.textContent.trim() === "安全审计记录").click()`,
+          );
+          await expectRing(60, "120,000");
+          mock.state.threads[threadId].tokenUsage = usage(3700);
+          await cdp.eval(
+            `Array.from(document.querySelectorAll('[data-workspace-sidebar="true"] span')).find(el => el.textContent.trim() === "重构验收对话").click()`,
+          );
+          await expectRing(2, "3,700");
+        } finally {
+          await ctx.close();
+          mock.state.threads[threadId] = original;
+          mock.state.threads["th-e2e-2"] = other;
+          mock.state.displayedInstances = displayed;
+          mock.state.contextProbe = false;
+        }
+      });
+    }
     await t.test("API 模型：保存后同一会话立即更新，实例广播不覆盖已选项或恢复隐藏模型", async () => {
       mock.state.apiModels = [
         { model: "gpt-test", displayName: "Old" },

@@ -1218,7 +1218,7 @@ impl Claude {
                 .finish(id, failure.as_deref(), false, Some(generation))
                 .await;
         }
-        let usage = if frame["type"] == "assistant" {
+        let mut usage = if frame["type"] == "assistant" {
             let initialization = self
                 .processes
                 .lock()
@@ -1254,6 +1254,10 @@ impl Claude {
         let turn_id = turn["id"].clone();
         let previous_plan = turn["plan"].clone();
         let changed = project_frame(turn, &frame);
+        if frame["type"] == "system" && frame["subtype"] == "compact_boundary" {
+            usage = c.token_usage.clone();
+            super::projection::apply_compact_boundary(&mut usage, &frame);
+        }
         // 任务清单合成的计划沿用 Codex 计划事件推送，网页按轮次字段版本合并。
         let plan = (turn["plan"] != previous_plan).then(|| turn["plan"].clone());
         c.updated_at = now_ms();

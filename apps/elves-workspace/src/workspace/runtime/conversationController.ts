@@ -288,6 +288,7 @@ class ConversationControllerRuntime {
     const fetchHistory = opts.skipHistory !== true && this.deps.liveStore.getState().byThreadId[threadId]?.windowMode !== "detached";
     return this.withExclusiveRead("thread", threadId, opts.signal, async ({ signal, isStale }) => {
       try {
+        const usageAtStart = this.deps.liveStore.getState().byThreadId[threadId]?.thread?.tokenUsage;
         const histReq = fetchHistory
           ? this.deps.callJson<HistoryReadResponse>("/api/read/history", this.latestHistoryBody(threadId), { signal })
           : Promise.resolve(null);
@@ -295,7 +296,9 @@ class ConversationControllerRuntime {
         if (isStale()) return { ok: false, stale: true };
         const latest = threadResp?.thread;
         if (!latest || latest.id !== threadId) throw new Error("会话返回内容与当前会话不一致");
-        this.applyThreadMetadata(threadId, latest);
+        // 压缩完成或新的用量通知可能先于旧快照返回；仅保留期间变化的用量，其余元数据正常合并。
+        const usageNow = this.deps.liveStore.getState().byThreadId[threadId]?.thread?.tokenUsage;
+        this.applyThreadMetadata(threadId, usageNow === usageAtStart ? latest : { ...latest, tokenUsage: usageNow });
         const historyResp = await histReq;
         if (isStale()) return { ok: false, stale: true };
         if (historyResp && Array.isArray(historyResp.data)) this.commitLiveTailHistory(threadId, historyResp, false);

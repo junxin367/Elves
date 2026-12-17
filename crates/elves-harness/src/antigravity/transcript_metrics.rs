@@ -1,7 +1,7 @@
 //! AGY 会话统计只读当前原生转录；最小调用账本与有界费用明细分离。
 //! 不启动 CLI、不改写会话正文，按原生 step_index 去重模型调用，并旁路提取同一份追加记录中的压缩检查点。
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -18,14 +18,15 @@ use crate::session_metrics_cost as billing;
 
 const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
 const CACHE_CAPACITY: usize = 64;
-const LEDGER_VERSION: u32 = 3;
+const LEDGER_VERSION: u32 = 4;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Ledger {
     users: BTreeMap<u64, (u64, String)>,
     checkpoint_origin: super::checkpoints::Origin,
     checkpoints: BTreeMap<u64, super::checkpoints::Checkpoint>,
-    manual_checkpoints: BTreeSet<u64>,
+    // 回退时需要恢复保留分支上最后一个手动检查点的原生时间，不能只保存末次时间。
+    manual_checkpoints: BTreeMap<u64, u64>,
     latest_checkpoint_step: Option<u64>,
     calls: BTreeMap<u64, (Option<u64>, Value)>,
     complete: bool,
@@ -39,6 +40,7 @@ pub(crate) struct Snapshot {
     pub usage: Value,
     pub unassigned_usage: Value,
     pub last_context_usage: Option<(u64, Value)>,
+    pub context_checkpoint: Option<(u64, u64)>,
     pub complete: bool,
 }
 
@@ -342,7 +344,7 @@ impl Ledger {
                     let _ = self.manual_checkpoints.split_off(&step);
                     self.latest_checkpoint_step = [
                         self.checkpoints.keys().next_back().copied(),
-                        self.manual_checkpoints.iter().next_back().copied(),
+                        self.manual_checkpoints.keys().next_back().copied(),
                     ]
                     .into_iter()
                     .flatten()
@@ -360,7 +362,8 @@ impl Ledger {
             }
             Some(super::checkpoints::Boundary::Manual) => {
                 if let Some(step) = entry["step_index"].as_u64() {
-                    self.manual_checkpoints.insert(step);
+                    self.manual_checkpoints
+                        .insert(step, timestamp(&entry["created_at"]));
                     self.latest_checkpoint_step =
                         Some(self.latest_checkpoint_step.unwrap_or(0).max(step));
                 }
@@ -518,6 +521,12 @@ impl Ledger {
                 .collect(),
             usage,
             unassigned_usage: combine(&unassigned),
+            context_checkpoint: latest_checkpoint_step.and_then(|step| {
+                self.checkpoints
+                    .get(&step)
+                    .map(|cp| (step, cp.at))
+                    .or_else(|| self.manual_checkpoints.get(&step).map(|at| (step, *at)))
+            }),
             last_context_usage,
             complete,
         }
@@ -1081,6 +1090,7 @@ mod tests {
         std::fs::write(&path, &content).unwrap();
         let mid = read_file(&path).unwrap();
         assert!(mid.checkpoints.is_empty());
+        assert_eq!(mid.context_checkpoint.map(|(step, _)| step), Some(3));
         assert!(
             mid.last_context_usage.is_none(),
             "step 3 手动检查点仍晚于 step 1，不能回显压缩前上下文"

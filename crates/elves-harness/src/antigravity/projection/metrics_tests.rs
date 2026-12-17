@@ -183,6 +183,10 @@ fn agy_metrics_explicit_zero_context_replaces_the_previous_usage() {
     assert_eq!(merge_token_usage(&old, &zero, "")["last"]["totalTokens"], 0);
     let window_only = normalize_usage_update(&json!({"size":20000})).unwrap();
     assert_eq!(
+        merge_token_usage(&zero, &window_only, "")["last"]["totalTokens"],
+        0
+    );
+    assert_eq!(
         merge_token_usage(&old, &window_only, "")["last"]["totalTokens"],
         1200
     );

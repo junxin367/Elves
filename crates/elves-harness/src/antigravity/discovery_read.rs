@@ -351,6 +351,7 @@ impl Antigravity {
                 local_projection_version: 0,
                 observed_checkpoint_step: None,
                 observed_usage_step: None,
+                context_updated_at_ms: 0,
                 edit_history_head: "agy-head-0".into(),
                 token_usage: Value::Null,
                 goal: Value::Null,
@@ -1830,22 +1831,33 @@ impl Antigravity {
             // 空闲、外部进程运行中，或当前尚未建立上下文基线（如原位 `/rewind` 截断老格式轮次后新轮尚无实时 `usage_update`）时，
             // 若增量尾读发现更新的末步 PLANNER_RESPONSE（且其后无更新的自动压缩），同步更新单步上下文占用并在显示口径变化时立即广播；
             // Elves 托管执行/压缩期间且已有有效 `token_usage` 时不回写，防止迟落盘的旧步骤覆盖实时 ACP usage_update。
-            if ((!current.active() && !current.compacting()) || current.token_usage.is_null())
-                && let Some((step, lu)) = snapshot
-                    .as_ref()
-                    .and_then(|s| s.last_context_usage.as_ref())
-                && (current.observed_usage_step.is_none_or(|prev| *step > prev)
-                    || current.token_usage.is_null())
+            if let Some(snapshot) = &snapshot
+                && !current.compacting()
             {
                 let before = current.token_usage.clone();
-                let merged = projection::merge_token_usage(&before, lu, &current.model);
-                current.observed_usage_step = Some(*step);
-                if merged != before {
-                    current.token_usage = merged.clone();
-                    c.token_usage = merged.clone();
+                // 同一批转录可同时包含检查点和后续请求，按步骤顺序处理后只发布一次最终值。
+                if let Some((step, at_ms)) = snapshot.context_checkpoint {
+                    current.apply_context_checkpoint(step, at_ms);
+                }
+                let at = snapshot.usage["lastObservedAtMs"]
+                    .as_u64()
+                    .unwrap_or_default();
+                if (!current.active() || current.token_usage["last"]["totalTokens"].is_null())
+                    && let Some((step, lu)) = &snapshot.last_context_usage
+                    && at >= current.context_updated_at_ms
+                    && (current.observed_usage_step.is_none_or(|prev| *step > prev)
+                        || current.token_usage.is_null())
+                {
+                    current.token_usage =
+                        projection::merge_token_usage(&current.token_usage, lu, &current.model);
+                    current.observed_usage_step = Some(*step);
+                    current.context_updated_at_ms = at;
+                }
+                c.token_usage = current.token_usage.clone();
+                if c.token_usage != before {
                     usage_broadcast = Some((
                         before,
-                        merged,
+                        c.token_usage.clone(),
                         current.model.clone(),
                         current.config.instance_id(),
                     ));

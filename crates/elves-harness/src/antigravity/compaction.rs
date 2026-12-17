@@ -607,7 +607,7 @@ impl Antigravity {
             ),
         };
 
-        let token_usage_event = {
+        let standalone_compaction_id = {
             let mut saved = self.saved.lock().await;
             let Some(c) = saved
                 .conversations
@@ -619,30 +619,38 @@ impl Antigravity {
             if restored_cleanly {
                 c.compaction_model_restore = None;
             }
-            if c.active_turn_id.as_deref() == Some(turn_id) {
+            let owns_turn = c.active_turn_id.as_deref() == Some(turn_id);
+            if owns_turn {
                 c.active_turn_id = None;
             }
             c.compaction = json!({ "state": "idle" });
-            let mut usage_ev = None;
-            // 手动 `/compact` 的 PromptResponse.usage 是压缩摘要调用本身的输入输出（压缩前规模），
-            // 不能覆写上下文占用；仅当原生明确携带单次上下文占用（used）或窗口容量（size）时才合并。
-            if let Some(ref u) = prompt_usage
-                && let Some(normalized) = projection::normalize_context_usage_from_prompt(u)
-            {
-                let mut merged =
-                    projection::merge_token_usage(&c.token_usage, &normalized, &c.model);
-                if restore.is_some() && !c.token_usage["modelContextWindow"].is_null() {
-                    merged["modelContextWindow"] = c.token_usage["modelContextWindow"].clone();
-                    merged["modelContextWindowSource"] =
-                        c.token_usage["modelContextWindowSource"].clone();
-                }
-                c.token_usage = merged.clone();
-                usage_ev = Some((merged, c.model.clone(), c.config.instance_id()));
-            }
+            let before = c.token_usage.clone();
             let mut item_snapshot = Value::Null;
             let mut turn_snapshot = Value::Null;
             let mut stop_requested = false;
             if let Some(turn) = c.turns.find_mut(|t| t["id"] == turn_id) {
+                if owns_turn && !failed && !interrupted {
+                    // 手动压缩只接受本次回执或同一压缩轮 ACP 通知里的 used。摘要的累计
+                    // Token 不是剩余上下文；若用独立压缩模型，继续使用会话模型的窗口。
+                    let used = prompt_usage
+                        .as_ref()
+                        .and_then(|u| u["used"].as_u64())
+                        .or_else(|| {
+                            elves_protocol_types::TurnRef::new(turn)
+                                .acp_usage_observations()
+                                .and_then(Value::as_array)?
+                                .last()?["tokens"]
+                                .as_u64()
+                        });
+                    projection::merge_compaction_window(
+                        &mut c.token_usage,
+                        prompt_usage.as_ref().unwrap_or(&Value::Null),
+                        &c.model,
+                        restore.is_some(),
+                    );
+                    crate::compaction_facts::update_context(&mut c.token_usage, used);
+                    c.context_updated_at_ms = now;
+                }
                 stop_requested = elves_protocol_types::TurnRef::new(turn).stop_requested();
                 elves_protocol_types::TurnMut::new(turn).set_stop_requested(false);
                 turn["status"] = json!(status);
@@ -695,6 +703,9 @@ impl Antigravity {
                     .pause_for_error(turn_id, "压缩未确认完成，后续操作已暂停；请核对后手动重试");
             }
             let is_side = c.is_side();
+            let usage = c.token_usage.clone();
+            let model = c.model.clone();
+            let instance_id = c.config.instance_id();
             let displayed = if turn_snapshot.is_object() {
                 c.displayed_turn(&turn_snapshot)
             } else {
@@ -703,6 +714,13 @@ impl Antigravity {
             let _ = self.persist_locked(&mut saved, Some(thread_id)).await;
             // 在释放 saved 写锁前同步发布快照与压缩完成事件，确保紧随其后的被动唤醒 thread/status/changed(active) 绝不抢先到达。
             saved.publish_now();
+            self.publish_token_usage_if_display_changed(
+                thread_id,
+                &before,
+                &usage,
+                &model,
+                &instance_id,
+            );
             if item_snapshot.is_object() {
                 self.publish(json!({
                     "method": "item/completed",
@@ -724,16 +742,14 @@ impl Antigravity {
                     }
                 }));
             }
-            let standalone_compaction_id = (!failed
+            (!failed
                 && !interrupted
                 && !is_side
                 && crate::conversation_naming::signals::item_is_completed_compaction(
                     &item_snapshot,
                 ))
-            .then(|| crate::conversation_naming::compaction_item_id(&item_snapshot, turn_id));
-            (usage_ev, standalone_compaction_id)
+            .then(|| crate::conversation_naming::compaction_item_id(&item_snapshot, turn_id))
         };
-        let (token_usage_event, standalone_compaction_id) = token_usage_event;
         if let Some(compaction_id) = standalone_compaction_id
             && let Some(controller) = self.controller.get().and_then(Weak::upgrade)
         {
@@ -743,17 +759,6 @@ impl Antigravity {
                 .on_standalone_compaction(thread_id, &compaction_id);
         }
 
-        if let Some((usage, model, inst_id)) = token_usage_event {
-            let effective = projection::apply_configured_context_window(
-                &usage,
-                &model,
-                self.configured_context_window(&inst_id),
-            );
-            self.publish(json!({
-                "method": "thread/tokenUsage/updated",
-                "params": { "threadId": thread_id, "tokenUsage": effective }
-            }));
-        }
         self.spawn_capture_idle_transcript_tail(thread_id);
         publish_queue_changed(self.queue(thread_id), |event| self.publish(event)).await;
     }

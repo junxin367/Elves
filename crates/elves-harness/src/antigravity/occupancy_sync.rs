@@ -661,17 +661,22 @@ impl Antigravity {
                         conv.effort = parsed.effort;
                     }
                     let mut usage_ev = None;
-                    if !parsed.token_usage.is_null() {
-                        let before = conv.token_usage.clone();
-                        let merged = projection::merge_token_usage(
-                            &before,
+                    let before = conv.token_usage.clone();
+                    if let Some((step, at_ms)) = parsed.context_checkpoint {
+                        conv.apply_context_checkpoint(step, at_ms);
+                    }
+                    if !parsed.token_usage.is_null()
+                        && (parsed.context_checkpoint.is_some()
+                            || parsed.context_request_at_ms.is_none_or(|at| at >= conv.context_updated_at_ms))
+                    {
+                        conv.token_usage = projection::merge_token_usage(
+                            &conv.token_usage,
                             &parsed.token_usage,
                             &conv.model,
                         );
-                        if merged != before {
-                            conv.token_usage = merged.clone();
-                            usage_ev = Some((before, merged, conv.model.clone(), conv.config.instance_id()));
-                        }
+                    }
+                    if conv.token_usage != before {
+                        usage_ev = Some((before, conv.token_usage.clone(), conv.model.clone(), conv.config.instance_id()));
                     }
                     let release_idle = outcome.tail_changed && !conv.active() && !conv.compacting()
                         && !conv.has_pending_native_wait();

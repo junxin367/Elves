@@ -5,6 +5,7 @@ import { MAIN_RECEIPT_OWNER_KEY, isThreadSliceActive, workspaceStores } from "..
 import {
   type ApprovalDockMode,
   type ComposerModelCapability,
+  type ContextWindowUsageInput,
   type ConversationBackend,
   type PromptSubmitPayload,
   type QueueDisplayItem,
@@ -194,9 +195,12 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     }
   }, [activeBackend, creating, selectedThreadId, threadPermissionMode]);
 
+  const isRunning = isThreadSliceActive(threadSlice);
   const aux = useWorkspaceRootAux({
     ownerKey: OWNER,
     authenticated: authState.authenticated,
+    metricsActive: activeRoute === "sessions" && transportConnected,
+    isRunning,
     creating,
     selectedThreadId,
     selectedProjectId,
@@ -210,7 +214,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     transport,
     showNotice,
     saveSharedSettings: patch => transport.request("/api/settings/shared", { method: "POST", body: { patch } }),
+    authScope: authState.authScope || "local",
     threadFastMode: (threadSlice?.thread as Record<string, unknown> | undefined)?.fastMode === true,
+    threadMeta: (threadSlice?.thread as Record<string, unknown> | undefined) ?? null,
   });
 
   useEffect(() => useReaderStore.getState().setActiveSessionScope(activeScopeKey), [activeScopeKey]);
@@ -309,7 +315,6 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   );
   const queuedMessages = useMemo(() => projectQueuedMessages(threadSlice?.queue.messages), [threadSlice?.queue.messages]);
   const pendingReceipts = useMemo(() => projectPendingReceipts(receiptOwner?.pending), [receiptOwner?.pending]);
-  const isRunning = isThreadSliceActive(threadSlice);
   const sessionPermissionsSupported = authState.capabilities.sessionPermissions === true;
   const paneIdentity = useMemo(
     () =>
@@ -677,7 +682,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           onCancelPromptOptimization: aux.onCancelPromptOptimization,
           onUndoPromptOptimization: aux.onUndoPromptOptimization,
           onSavePromptOptimizationSettings: aux.onSavePromptOptimizationSettings,
-          contextWindowInfo: aux.contextWindowInfo,
+          // UI-011：三个实例共用当前会话的单次上下文，压缩后的未知值和显式 0 均须立即反映到圆环。
+          contextWindowInfo: creating ? null : ((threadSlice?.thread?.tokenUsage as ContextWindowUsageInput | null | undefined) ?? null),
           composerMetrics: aux.composerMetrics,
           quotaSummary: aux.quotaSummary,
           onQuotaRefresh: aux.onQuotaRefresh,

@@ -86,6 +86,7 @@ pub(super) fn test_conversation(
         local_projection_version: TRANSCRIPT_PROJECTION_VERSION,
         observed_checkpoint_step: None,
         observed_usage_step: None,
+        context_updated_at_ms: 0,
         edit_history_head: String::new(),
         token_usage: Value::Null,
         goal: Value::Null,

@@ -491,17 +491,20 @@ impl Antigravity {
                 {
                     wake_steering_turn_id = Some(tid.to_owned());
                 }
-                let mut merged = projection::merge_token_usage(&c.token_usage, &usage, &c.model);
-                // 临时切换到独立压缩模型执行 /compact 期间，保留原会话模型的上下文窗口容量，避免容量环跳变。
-                if c.compacting()
-                    && c.compaction_model_restore.is_some()
-                    && !c.token_usage["modelContextWindow"].is_null()
-                {
-                    merged["modelContextWindow"] = c.token_usage["modelContextWindow"].clone();
-                    merged["modelContextWindowSource"] =
-                        c.token_usage["modelContextWindowSource"].clone();
+                if c.compacting() {
+                    // 原生 used 可能先于 /compact 成功到达，先留在本轮观察记录中；失败时仍显示原占用。
+                    projection::merge_compaction_window(
+                        &mut c.token_usage,
+                        update,
+                        &c.model,
+                        c.compaction_model_restore.is_some(),
+                    );
+                } else {
+                    c.token_usage = projection::merge_token_usage(&c.token_usage, &usage, &c.model);
+                    if update["used"].is_u64() {
+                        c.context_updated_at_ms = now;
+                    }
                 }
-                c.token_usage = merged.clone();
                 // 仅当通知携带真实输入/输出 Token 明细时更新 `_acpUsage`；纯上下文窗口通知（`{used, size}`）不得将轮次 Token 置零。
                 if let Some(used) = update["used"].as_u64() {
                     let turn = &mut c.turns[idx];
@@ -526,7 +529,11 @@ impl Antigravity {
                     // 原生缺少缓存字段时保留未知；不能把 normalizer 的占位零写入计费明细。
                     TurnMut::new(&mut c.turns[idx]).set_acp_usage(actual);
                 }
-                usage_context = Some((c.model.clone(), c.config.instance_id(), merged));
+                usage_context = Some((
+                    c.model.clone(),
+                    c.config.instance_id(),
+                    c.token_usage.clone(),
+                ));
             }
             let should_persist_idle_turn = c.active_turn_id.is_none()
                 && !c.passive_wakeup.is_active()

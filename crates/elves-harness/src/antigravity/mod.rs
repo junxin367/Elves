@@ -67,7 +67,8 @@ const TURNS_DIR: &str = "antigravity-session-turns";
 //  v10 补齐托管轮次 collabAgentToolCall 子智能体身份与状态从本地转录回填）。
 // v12 重新投影原生后台计时器、进度与子代理唤醒，区分父轮收尾与后台等待。
 // v15 为本地/托管历史轮次回填 `_agyForkMessageId`（`step-<N>`）供 `agy 1.5.28+` 按轮分叉。
-const TRANSCRIPT_PROJECTION_VERSION: u8 = 15;
+// v16 按完成的压缩检查点重新核对上下文占用，不能继续展示压缩前的历史值。
+const TRANSCRIPT_PROJECTION_VERSION: u8 = 16;
 const MAX_MAINTENANCE_BACKUPS: usize = 50;
 const MAX_MAINTENANCE_REASON_CHARS: usize = 256;
 const CATALOG_TTL: Duration = Duration::from_secs(300);

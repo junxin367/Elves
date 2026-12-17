@@ -87,6 +87,8 @@ pub(crate) struct LocalTranscript {
     pub turns: Vec<Value>,
     pub background_tasks: Vec<Value>,
     pub(super) checkpoints: Vec<super::checkpoints::Checkpoint>,
+    pub(super) context_checkpoint: Option<(u64, u64)>,
+    pub(super) context_request_at_ms: Option<u64>,
     pub(super) subagent_spawns: Vec<super::subagents::SubagentSpawnCandidate>,
     pub model: String,
     pub effort: String,

@@ -1,12 +1,11 @@
 // WorkspaceRootApp 辅助状态与副作用封装：
-// 将 Fast 模式、提示词优化、会话 Token 统计/上下文用量、Claude/AGY 额度、Skill 目录、新建会话项目分支、
+// 将 Fast 模式、提示词优化、会话 Token 统计、Claude/AGY 额度、Skill 目录、新建会话项目分支、
 // 排队撤回编辑与多源引用路由收口到独立模块，避免 WorkspaceRootApp 单函数持续膨胀。
 
 import { useCallback, useEffect, useState } from "react";
 import {
   type ComposerAttachmentRef,
   type ComposerMetricsSnapshot,
-  type ContextWindowUsageInput,
   type ConversationBackend,
   type FileMentionChip,
   type InlineQuoteChip,
@@ -31,6 +30,8 @@ import { createQuoteCardFromMessage, readNonEmptyString } from "./workspaceViewP
 export interface WorkspaceRootAuxParams {
   readonly ownerKey: string;
   readonly authenticated: boolean;
+  readonly metricsActive: boolean;
+  readonly isRunning: boolean;
   readonly creating: boolean;
   readonly selectedThreadId: string | null;
   readonly selectedProjectId: string | null;
@@ -44,7 +45,9 @@ export interface WorkspaceRootAuxParams {
   readonly transport: RuntimeTransport;
   readonly showNotice: (message: string, isError?: boolean) => void;
   readonly saveSharedSettings?: (patch: Record<string, unknown>) => Promise<unknown>;
+  readonly authScope?: string;
   readonly threadFastMode?: boolean;
+  readonly threadMeta?: Readonly<Record<string, unknown>> | null;
 }
 
 export interface WorkspaceRootAuxState {
@@ -58,7 +61,6 @@ export interface WorkspaceRootAuxState {
   readonly onCancelPromptOptimization: () => void;
   readonly onUndoPromptOptimization: () => void;
   readonly onSavePromptOptimizationSettings: (settings: PromptOptimizationSettings) => Promise<void>;
-  readonly contextWindowInfo: ContextWindowUsageInput | null;
   readonly composerMetrics: ComposerMetricsSnapshot | null;
   readonly quotaSummary: InstanceQuotaSummary | null;
   readonly onQuotaRefresh: (opts: { readonly manual: boolean; readonly verifyAccount: boolean }) => void;
@@ -117,6 +119,60 @@ function hydrateWithdrawnDraft(raw: Readonly<Record<string, unknown>>): Partial<
   return { text: prompt, fileMentions, skills, quotes, inlineQuotes, attachments };
 }
 
+function useCurrentSessionMetrics(params: WorkspaceRootAuxParams) {
+  const { activeBackend, activeInstanceId, authScope, selectedThreadId, threadMeta, transport, isRunning, metricsActive } = params;
+  const [metrics, setMetrics] = useState<ComposerMetricsSnapshot | null>(null);
+  const threadId =
+    params.authenticated &&
+    params.capabilities.sessionMetrics === true &&
+    !params.creating &&
+    threadMeta?.id === selectedThreadId &&
+    threadMeta?.viewKind !== "subagent" &&
+    !threadMeta?.sideThreadClosed &&
+    activeInstanceId &&
+    (threadMeta?.instanceId || threadMeta?.backend)
+      ? selectedThreadId
+      : null;
+  useEffect(() => setMetrics(null), [activeBackend, activeInstanceId, authScope, threadId]);
+
+  useEffect(() => {
+    if (!metricsActive || !threadId) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let pending: AbortController | undefined;
+    // AGY 的自动压缩由当前会话增量统计发现并推送 tokenUsage；累计统计本身不能用作圆环占用。
+    // 仅前台串行读取，执行中 2 秒、空闲 15 秒。轮次结束切换间隔时立即补读。
+    const refresh = async () => {
+      clearTimeout(timer);
+      pending?.abort();
+      if (document.hidden) return;
+      const controller = new AbortController();
+      pending = controller;
+      try {
+        const res = await transport.request<Record<string, unknown>>("/api/read/sessionMetrics", {
+          method: "POST",
+          body: { threadId, backend: activeBackend, instanceId: activeInstanceId },
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted || !res || (res.threadId && res.threadId !== threadId)) return;
+        if (res.metrics && typeof res.metrics === "object") setMetrics(res.metrics as ComposerMetricsSnapshot);
+        else if (typeof res.totalTokens === "number" && res.totalTokens > 0) setMetrics({ totalTokens: res.totalTokens });
+      } catch {
+        // 统计暂不可用时保留同会话上次实测值，不阻塞正文。
+      } finally {
+        if (!controller.signal.aborted) timer = setTimeout(refresh, isRunning ? 2_000 : 15_000);
+      }
+    };
+    void refresh();
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      document.removeEventListener("visibilitychange", refresh);
+      clearTimeout(timer);
+      pending?.abort();
+    };
+  }, [activeBackend, activeInstanceId, authScope, isRunning, metricsActive, threadId, transport]);
+  return metrics;
+}
+
 export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRootAuxState {
   const {
     ownerKey,
@@ -148,8 +204,7 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     originalText: string | null;
     optimizedText: string | null;
   }>({ status: "idle", requestId: null, originalText: null, optimizedText: null });
-  const [contextWindowInfo, setContextWindowInfo] = useState<ContextWindowUsageInput | null>(null);
-  const [composerMetrics, setComposerMetrics] = useState<ComposerMetricsSnapshot | null>(null);
+  const composerMetrics = useCurrentSessionMetrics(params);
   const [quotaSummary, setQuotaSummary] = useState<InstanceQuotaSummary | null>(null);
   const [editingQueued, setEditingQueued] = useState(false);
   const [queueInsertBeforeIds, setQueueInsertBeforeIds] = useState<readonly string[]>([]);
@@ -217,46 +272,6 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
       cancelled = true;
     };
   }, [activeBackend, activeInstanceId, authenticated, composer, creating, selectedProjectId, selectedThreadId]);
-
-  // 读取当前会话上下文用量与 Token 统计（C-13 / C-15）
-  useEffect(() => {
-    if (!authenticated || capabilities.sessionMetrics !== true || creating || !selectedThreadId) {
-      setContextWindowInfo(null);
-      setComposerMetrics(null);
-      return;
-    }
-    let cancelled = false;
-    void transport
-      .request<Record<string, unknown>>("/api/read/sessionMetrics", {
-        method: "POST",
-        body: { threadId: selectedThreadId, backend: activeBackend, instanceId: activeInstanceId },
-      })
-      .then(res => {
-        if (cancelled || !res) return;
-        const used = typeof res.contextTokens === "number" ? res.contextTokens : typeof res.usedTokens === "number" ? res.usedTokens : null;
-        const limit = typeof res.contextWindow === "number" ? res.contextWindow : typeof res.maxTokens === "number" ? res.maxTokens : null;
-        if (used !== null && limit !== null && limit > 0) {
-          setContextWindowInfo({ modelContextWindow: limit, last: { totalTokens: used } });
-        } else {
-          setContextWindowInfo(null);
-        }
-        // 对齐 6072e9be6 metrics.js：底部 .composer-metrics 仅消费真实的会话统计（metrics/totalTokens），
-        // 禁止把上下文占用 contextTokens 误当成累计 totalTokens 渲染到左下角统计条。
-        const metricsObj = res.metrics && typeof res.metrics === "object" ? (res.metrics as Record<string, unknown>) : null;
-        const totalTokens = typeof metricsObj?.totalTokens === "number" ? metricsObj.totalTokens : typeof res.totalTokens === "number" ? res.totalTokens : null;
-        if (metricsObj) {
-          setComposerMetrics(metricsObj as ComposerMetricsSnapshot);
-        } else if (totalTokens !== null && totalTokens > 0) {
-          setComposerMetrics({ totalTokens });
-        } else {
-          setComposerMetrics(null);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [activeBackend, activeInstanceId, authenticated, capabilities.sessionMetrics, creating, selectedThreadId, transport]);
 
   // 读取 Claude / Antigravity 订阅额度（C-15）
   const loadQuota = useCallback(
@@ -496,7 +511,6 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     onCancelPromptOptimization,
     onUndoPromptOptimization,
     onSavePromptOptimizationSettings,
-    contextWindowInfo,
     composerMetrics,
     quotaSummary,
     onQuotaRefresh: loadQuota,

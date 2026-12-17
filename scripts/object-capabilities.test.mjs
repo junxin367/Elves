@@ -958,6 +958,30 @@ test("生产接入联动 1：工作区文件右键菜单与兜底推断经 core/
   );
 });
 
+test("UI-011：详情读取期间抵达的压缩失效和新占用优先于迟到快照，其他字段照常更新", async () => {
+  const { createConversationController, createThreadLiveStore, createReceiptStore } = await loadConversationControllerIsolated();
+  const live = createThreadLiveStore();
+  const id = "context-usage";
+  const old = { last: { totalTokens: 18420 }, modelContextWindow: 200000 };
+  live.getState().ingestThreadMeta(id, { id, tokenUsage: old });
+  let reply;
+  const ctrl = createConversationController({
+    initialThreadId: id,
+    threadLiveStore: live,
+    receiptStore: createReceiptStore(),
+    transport: { requestJson: () => new Promise(resolve => (reply = resolve)) },
+  });
+  for (const tokenUsage of [null, { ...old, last: { totalTokens: 4000 } }]) {
+    const read = ctrl.reloadThread(id, { skipHistory: true });
+    live.getState().ingestThreadMeta(id, { tokenUsage });
+    reply({ thread: { id, tokenUsage: old, model: "read-model" } });
+    assert.equal((await read).ok, true);
+    const thread = live.getState().byThreadId[id].thread;
+    assert.deepEqual(thread.tokenUsage, tokenUsage);
+    assert.equal(thread.model, "read-model");
+  }
+});
+
 test("生产接入联动 2：describeToolOutputPipeline 与 workspaceViewProjectors + conversationController 联动处理 deferOutput 存根与常规命令输出", async () => {
   const { projectTurnsToTranscript } = await importWorkspaceModule("apps/elves-workspace/src/workspace/workspaceViewProjectors.ts");
   const { createConversationController, createThreadLiveStore, createReceiptStore } = await loadConversationControllerIsolated();

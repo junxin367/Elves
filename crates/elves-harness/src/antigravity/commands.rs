@@ -1185,6 +1185,7 @@ impl Antigravity {
                 &conv.model,
             );
             conv.observed_usage_step = restored_usage_step;
+            conv.context_updated_at_ms = 0;
             conv.token_usage = restored_usage;
             conv.goal = Value::Null;
             conv.permission_mode = next_permission_mode;
@@ -1236,6 +1237,7 @@ impl Antigravity {
             conv.rewound_transcript_len = None;
             conv.observed_checkpoint_step = None;
             conv.observed_usage_step = None;
+            conv.context_updated_at_ms = 0;
             conv.token_usage = Value::Null;
             conv.goal = Value::Null;
             conv.supports_native_goal = None;

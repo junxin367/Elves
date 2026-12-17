@@ -272,6 +272,7 @@ impl Antigravity {
             local_projection_version: 0,
             observed_checkpoint_step: None,
             observed_usage_step: None,
+            context_updated_at_ms: 0,
             edit_history_head: "agy-head-0".into(),
             token_usage: Value::Null,
             goal: Value::Null,
@@ -1333,6 +1334,9 @@ impl Antigravity {
             // PromptResponse.usage 是整轮所有模型调用的累计总和，不能覆盖单次请求上下文占用 c.token_usage.last；
             // 仅当原生明确提供上下文占用（used）或窗口容量（size）时才更新上下文视图并广播。
             if let Some(normalized) = projection::normalize_context_usage_from_prompt(&u) {
+                if u["used"].is_u64() {
+                    c.context_updated_at_ms = now;
+                }
                 let merged = projection::merge_token_usage(&c.token_usage, &normalized, &c.model);
                 c.token_usage = merged.clone();
                 usage_ev = Some((merged, c.model.clone(), c.config.instance_id()));
@@ -3052,6 +3056,7 @@ impl Antigravity {
             local_projection_version: c.local_projection_version,
             observed_checkpoint_step: None,
             observed_usage_step: None,
+            context_updated_at_ms: 0,
             edit_history_head: format!("agy-head-{}", inherited_turns.len()),
             token_usage: inherited_token_usage,
             goal: Value::Null,

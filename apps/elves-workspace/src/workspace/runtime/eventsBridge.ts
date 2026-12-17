@@ -558,6 +558,9 @@ class WorkspaceEventsBridgeImpl {
     } else if ((method === "thread/readState/updated" || method === "thread/readState/changed") && !ctx.suppressHeldRead) {
       const unread = asRecord(params.readState).firstUnread !== null;
       patchSummary(item => ({ ...item, hasUnreadTurn: unread, unread }));
+    } else if (method === "thread/tokenUsage/updated" && Object.hasOwn(params, "tokenUsage")) {
+      // 用量事件可以不带 turnId，也可以明确清空；不能等到下一次打开会话才读取。
+      patchMeta({ tokenUsage: params.tokenUsage });
     } else if (method === "thread/name/updated" && typeof params.name === "string") {
       patchMeta({ title: params.name });
       patchSummary(item => ({ ...item, title: params.name as string }));

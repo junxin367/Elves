@@ -238,7 +238,7 @@ struct TranscriptRowParser<'a> {
     subagent_observer: crate::antigravity::subagents::SubagentObserver,
     origin: crate::antigravity::checkpoints::Origin,
     checkpoints: Vec<crate::antigravity::checkpoints::Checkpoint>,
-    latest_checkpoint_step: Option<u64>,
+    latest_checkpoint: Option<(u64, u64)>,
     // 记录每个工具槽位对应的 `(turn_idx, item_idx, is_untruncated_ask)`，
     // 复用共享 TranscriptToolBatch 游标推进器，既回填未截断 ask_question 答案，
     // 也精准处理 agy 1.5.22+ GENERIC(CANCELED) 中断与后台 run_command 的 GENERIC(RUNNING) 占位。
@@ -260,7 +260,7 @@ impl<'a> TranscriptRowParser<'a> {
             subagent_observer: crate::antigravity::subagents::SubagentObserver::default(),
             origin: crate::antigravity::checkpoints::Origin::default(),
             checkpoints: Vec::new(),
-            latest_checkpoint_step: None,
+            latest_checkpoint: None,
             pending_tool_batch: None,
         }
     }
@@ -470,13 +470,12 @@ impl<'a> TranscriptRowParser<'a> {
     ) -> bool {
         self.pending_tool_batch = None;
         // 无论自动压缩还是手动 /compact，仅当原生 CHECKPOINT 确认为 DONE 且具备明确 step_index 时
-        // 推进 latest_checkpoint_step（与 checkpoints.rs / transcript_metrics.rs 严格对齐），
+        // 记录最新检查点及其原生时间，供历史同步排除迟到的旧边界，
         // 避免失败/取消的压缩或缺失 step_index 的行（回退物理行号）误清空有效上下文环。
         if entry["status"].as_str() == Some("DONE")
             && let Some(cp_step) = entry["step_index"].as_u64()
         {
-            self.latest_checkpoint_step =
-                Some(self.latest_checkpoint_step.unwrap_or(0).max(cp_step));
+            self.latest_checkpoint = self.latest_checkpoint.max(Some((cp_step, ts_ms)));
         }
         let Some(boundary) = boundary else {
             return false;
@@ -852,16 +851,16 @@ impl<'a> TranscriptRowParser<'a> {
                 .map(|(_, u)| u.clone())
                 .collect::<Vec<_>>(),
         );
-        let latest_checkpoint_step = self
-            .checkpoints
-            .iter()
-            .map(|cp| cp.step)
-            .chain(self.latest_checkpoint_step)
-            .max();
+        let context_checkpoint = self.latest_checkpoint.filter(|(step, _)| {
+            self.usage_calls
+                .keys()
+                .next_back()
+                .is_none_or(|last| step > last)
+        });
         let mut last_token_usage = Value::Null;
         // 对齐 transcript_metrics.rs：若检查点晚于末次 PLANNER_RESPONSE，则不把压缩前的上下文占用写回上下文环。
-        if let Some((last_step, (_, last))) = self.usage_calls.iter().next_back()
-            && latest_checkpoint_step.is_none_or(|cp_step| *last_step >= cp_step)
+        if let Some((_, last)) = self.usage_calls.values().next_back()
+            && context_checkpoint.is_none()
             && let Some(total) =
                 crate::antigravity::transcript_metrics::total(last).filter(|n| *n > 0)
         {
@@ -887,6 +886,12 @@ impl<'a> TranscriptRowParser<'a> {
             turns: self.turns,
             background_tasks: self.notices.tasks,
             checkpoints: self.checkpoints,
+            context_checkpoint,
+            context_request_at_ms: self
+                .usage_calls
+                .values()
+                .next_back()
+                .and_then(|(_, call)| call["lastObservedAtMs"].as_u64()),
             subagent_spawns: self.subagent_observer.into_spawn_candidates(),
             model: self.last_model,
             effort: self.last_effort,

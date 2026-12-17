@@ -392,6 +392,7 @@ impl Antigravity {
         conv.passive_wakeup.reset_all();
         conv.observed_checkpoint_step = parsed.checkpoints.last().map(|cp| cp.signature());
         conv.observed_usage_step = None;
+        conv.context_updated_at_ms = 0;
         conv.local_projection_version = TRANSCRIPT_PROJECTION_VERSION;
         conv.history_loaded = true;
         conv.local_transcript_mtime_ms = parsed.mtime_ms;
@@ -727,6 +728,7 @@ impl Antigravity {
             conv.goal = Value::Null;
             conv.token_usage = Value::Null;
             conv.observed_usage_step = None;
+            conv.context_updated_at_ms = 0;
             conv.rewound_transcript_len = None;
             conv.edit_history_head = "agy-head-0".into();
             conv.updated_at = now;

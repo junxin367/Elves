@@ -138,6 +138,7 @@ fn make_test_parent_conversation(
         local_projection_version: super::super::TRANSCRIPT_PROJECTION_VERSION,
         observed_checkpoint_step: None,
         observed_usage_step: None,
+        context_updated_at_ms: 0,
         edit_history_head: "agy-head-014".to_owned(),
         token_usage: Value::Null,
         goal: Value::Null,

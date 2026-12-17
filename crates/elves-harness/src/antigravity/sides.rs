@@ -1379,6 +1379,7 @@ impl Antigravity {
             local_projection_version: parent.local_projection_version,
             observed_checkpoint_step: None,
             observed_usage_step: None,
+            context_updated_at_ms: 0,
             edit_history_head: "agy-head-0".to_owned(),
             token_usage: Value::Null,
             goal: Value::Null,

@@ -256,6 +256,7 @@ async function startBenchServer({ assetRoot, diffText, diffStats }) {
         data: {
           thread: {
             ...thread,
+            tokenUsage: { last: { totalTokens: 1200 }, modelContextWindow: 200000 },
             requests: [],
             requestsEpoch: "bench-req-1",
             requestsRevision: 0,
@@ -296,7 +297,7 @@ async function startBenchServer({ assetRoot, diffText, diffStats }) {
       return { status: 200, data: { data: [], catalogComplete: true } };
     }
     if (pathname === "/api/read/sessionMetrics") {
-      return { status: 200, data: { ok: true, contextTokens: 1200, contextWindow: 200000 } };
+      return { status: 200, data: { ok: true, threadId: body.threadId, metrics: null } };
     }
     if (pathname === "/api/read/claudeUsage" || pathname === "/api/read/fast") {
       return { status: 200, data: { ok: true, available: false, enabled: false } };

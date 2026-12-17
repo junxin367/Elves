@@ -154,6 +154,9 @@ pub(crate) struct Conversation {
     pub(super) observed_checkpoint_step: Option<(u64, bool, bool)>,
     #[serde(skip)]
     pub(super) observed_usage_step: Option<u64>,
+    /// 最近一次实时占用或压缩边界的时间。迟落盘的旧步骤和重复检查点不能覆盖它。
+    #[serde(default)]
+    pub(super) context_updated_at_ms: u64,
     #[serde(default)]
     pub(super) edit_history_head: String,
     #[serde(default)]
@@ -799,6 +802,19 @@ impl Conversation {
         }
     }
 
+    /// UI-011：完成的检查点使此前的占用失效。手动压缩由本轮回执确认，不能被转录抢先结算。
+    pub(super) fn apply_context_checkpoint(&mut self, step: u64, at_ms: u64) {
+        if self.compacting()
+            || self.observed_usage_step.is_some_and(|seen| seen >= step)
+            || (self.context_updated_at_ms > 0 && self.context_updated_at_ms >= at_ms)
+        {
+            return;
+        }
+        self.observed_usage_step = Some(step);
+        self.context_updated_at_ms = at_ms;
+        crate::compaction_facts::update_context(&mut self.token_usage, None);
+    }
+
     /// None 表示无变化，空列表表示只读外部会话尚无可定位的轮次，必须补读。
     pub(super) fn observe_checkpoints(
         &mut self,
@@ -986,6 +1002,7 @@ impl Conversation {
         }
         // 外部回退后 step_index 可能倒退，重置 observed_usage_step 避免上下文环被旧高位步号永久锁死。
         self.observed_usage_step = None;
+        self.context_updated_at_ms = 0;
         self.edit_history_head = format!("agy-head-{}", uuid::Uuid::new_v4());
         true
     }

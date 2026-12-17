@@ -1,6 +1,22 @@
 //! 同一次压缩的型号和计时证据。未知字段留空，不能借用今天的设置补旧记录。
 use serde_json::{Value, json};
 
+/// UI-011：压缩成功使上一请求的占用失效。未知不等于 0；保留窗口和独立累计统计，
+/// 不能把摘要调用的用量或旧百分比当成压缩后的实际占用。
+pub(crate) fn update_context(usage: &mut Value, post_tokens: Option<u64>) {
+    let post_tokens = post_tokens.filter(|n| *n <= 9_007_199_254_740_991);
+    if !usage.is_object() {
+        if post_tokens.is_none() {
+            return;
+        }
+        *usage = json!({});
+    }
+    usage["last"] = post_tokens.map_or(Value::Null, |n| json!({"totalTokens":n}));
+    if let Some(obj) = usage.as_object_mut() {
+        obj.remove("usedPercentage");
+    }
+}
+
 pub(crate) fn model(s: &str) -> Option<&str> {
     (!s.trim().is_empty()
         && s.len() <= 200

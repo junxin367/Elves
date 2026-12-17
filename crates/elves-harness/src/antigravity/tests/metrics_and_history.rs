@@ -11,6 +11,7 @@ fn complete_metrics_snapshot(turns: Vec<Value>) -> transcript_metrics::Snapshot 
         usage: Value::Null,
         unassigned_usage: Value::Null,
         last_context_usage: None,
+        context_checkpoint: None,
         complete: true,
     }
 }
@@ -1036,6 +1037,7 @@ async fn agy_compaction_failure_preserves_native_error_and_history() {
     {
         let mut saved = ag.saved.lock().await;
         let c = saved.conversations.get_mut("antigravity-audit").unwrap();
+        c.token_usage = native_1m_token_usage(18_420, None);
         c.active_turn_id = Some("agy-compact-audit".into());
         c.compaction = json!({"state":"running"});
         c.turns.push(json!({"id":"agy-compact-audit","status":"inProgress","items":[
@@ -1044,6 +1046,7 @@ async fn agy_compaction_failure_preserves_native_error_and_history() {
         c.remote_queue
             .enqueue(json!({"clientUserMessageId":"later","prompt":"queued"}), 1);
     }
+    ag.handle_session_update(AUDIT_THREAD_ID, &json!({"sessionUpdate":"usage_update","totalTokens":500_000,"inputTokens":499_000,"outputTokens":1_000})).await;
     let result = rt
         .client
         .session_prompt("audit", vec![json!({"type":"text","text":"/compact"})])
@@ -1062,6 +1065,7 @@ async fn agy_compaction_failure_preserves_native_error_and_history() {
     .await;
     rt.client.close().await;
     let c = ag.conversation("antigravity-audit").await.unwrap();
+    assert_eq!(c.token_usage["last"]["totalTokens"], 18_420);
     assert!(!c.active());
     assert!(c.remote_queue.paused);
     assert_eq!(c.turns[0]["status"], "failed");
@@ -1076,6 +1080,58 @@ async fn agy_compaction_failure_preserves_native_error_and_history() {
     assert_eq!(c.turns[0]["error"]["nativeDetails"], json!([detail]));
     let persisted_turn = reopened_first_turn(dir.path(), AUDIT_THREAD_ID).await;
     assert_eq!(persisted_turn["error"], c.turns[0]["error"]);
+}
+
+#[tokio::test]
+async fn agy_compaction_invalidates_only_previous_context_when_usage_is_missing() {
+    let (_dir, ag, _auth, rt) = audit_fixture("", false, true).await;
+    for (index, (usage, expected)) in [
+        (
+            json!({"totalTokens":450_000,"outputTokens":350}),
+            Value::Null,
+        ),
+        (json!({"size":1_048_576}), Value::Null),
+        (json!({"used":4_000}), json!(4_000)),
+        (json!({"used":0}), json!(0)),
+        (json!({}), json!(3_700)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let turn_id = format!("agy-compact-turn-{index}");
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(AUDIT_THREAD_ID).unwrap();
+            c.token_usage = native_1m_token_usage(18_420, None);
+            c.active_turn_id = Some(turn_id.clone());
+            c.compaction = json!({"state":"running","turnId":turn_id});
+            c.turns.push(json!({"id":turn_id,"status":"inProgress","items":[
+                {"id":"compact-item","type":"contextCompaction","status":"inProgress","completed":false}
+            ]}));
+        }
+        if usage == json!({}) {
+            ag.handle_session_update(
+                AUDIT_THREAD_ID,
+                &json!({"sessionUpdate":"usage_update","used":3_700}),
+            )
+            .await;
+        }
+        ag.finish_compaction(
+            AUDIT_THREAD_ID,
+            &turn_id,
+            "compact-item",
+            &rt,
+            None,
+            1200,
+            200,
+            Ok(json!({"stopReason":"end_turn","usage":usage})),
+        )
+        .await;
+        let c = ag.conversation(AUDIT_THREAD_ID).await.unwrap();
+        assert_eq!(c.token_usage["last"]["totalTokens"], expected);
+        assert_eq!(c.token_usage["modelContextWindow"], 1_048_576);
+    }
+    rt.client.close().await;
 }
 
 #[tokio::test]
@@ -1775,7 +1831,7 @@ async fn session_metrics_syncs_context_usage_when_idle_and_skips_when_active_or_
         "native"
     );
 
-    // 3) 末步之后紧跟自动压缩 CHECKPOINT 且尚未落盘下一步骤时，不拿压缩前步骤覆写已缩小的上下文。
+    // 3) 自动压缩后没有新步骤时，先使旧值失效；同一检查点重读不能再抹掉后来的实时占用。
     {
         use std::io::Write;
         let mut f = std::fs::OpenOptions::new()
@@ -1787,6 +1843,14 @@ async fn session_metrics_syncs_context_usage_when_idle_and_skips_when_active_or_
             "{{\"type\":\"CHECKPOINT\",\"source\":\"SYSTEM\",\"status\":\"DONE\",\"step_index\":3,\"created_at\":\"2026-12-01T04:00:10Z\",\"content\":\"# Resuming from a compaction\"}}"
         )
         .unwrap();
+    }
+    ag.session_metrics_from_root(synced, Some(gemini_root.clone()))
+        .await
+        .unwrap();
+    let unknown = ag.conversation(id).await.unwrap();
+    assert!(unknown.token_usage["last"]["totalTokens"].is_null());
+    assert_eq!(unknown.token_usage["modelContextWindow"], 1_048_576);
+    {
         let mut saved = ag.saved.lock().await;
         let conv = saved.conversations.get_mut(id).unwrap();
         conv.token_usage["last"]["totalTokens"] = json!(24_000);
@@ -1794,7 +1858,7 @@ async fn session_metrics_syncs_context_usage_when_idle_and_skips_when_active_or_
     }
     let post_cp_conv = ag.conversation(id).await.unwrap();
     let _ = ag
-        .session_metrics_from_root(post_cp_conv, Some(gemini_root))
+        .session_metrics_from_root(post_cp_conv, Some(gemini_root.clone()))
         .await
         .unwrap();
     assert_eq!(
@@ -1802,6 +1866,50 @@ async fn session_metrics_syncs_context_usage_when_idle_and_skips_when_active_or_
         24_000,
         "自动压缩检查点之后尚无新模型调用时，不得把上下文回退到压缩前步数"
     );
+    // 同一次增量读取先发现压缩、再发现新请求：执行中也要直接显示末次请求，不能停留在旧占用。
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript_path)
+            .unwrap();
+        for row in [
+            json!({"type":"CHECKPOINT","source":"SYSTEM","status":"DONE","step_index":4,"created_at":"2026-12-01T04:00:20Z"}),
+            json!({"type":"PLANNER_RESPONSE","source":"MODEL","step_index":5,"created_at":"2026-12-01T04:00:21Z",
+                "model":"gemini-4-neon-xhigh","input_tokens":3_000,"cache_read_tokens":500,"output_tokens":200}),
+        ] {
+            writeln!(f, "{row}").unwrap();
+        }
+        let mut saved = ag.saved.lock().await;
+        let conv = saved.conversations.get_mut(id).unwrap();
+        conv.active_turn_id = Some("agy-turn-active".into());
+        conv.turns[0]["status"] = json!("inProgress");
+    }
+    ag.session_metrics_from_root(
+        ag.conversation(id).await.unwrap(),
+        Some(gemini_root.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        ag.conversation(id).await.unwrap().token_usage["last"]["totalTokens"],
+        3_700
+    );
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript_path)
+            .unwrap();
+        writeln!(f, "{}", json!({"type":"CHECKPOINT","source":"SYSTEM","status":"DONE","step_index":6,"created_at":"2026-12-01T04:00:30Z"})).unwrap();
+        let mut saved = ag.saved.lock().await;
+        let conv = saved.conversations.get_mut(id).unwrap();
+        conv.active_turn_id = None;
+        conv.turns[0]["status"] = json!("completed");
+    }
+    ag.sync_local_transcript_from_root(id, ag.conversation(id).await.unwrap(), gemini_root)
+        .await;
+    assert!(ag.conversation(id).await.unwrap().token_usage["last"]["totalTokens"].is_null());
 }
 
 #[tokio::test]

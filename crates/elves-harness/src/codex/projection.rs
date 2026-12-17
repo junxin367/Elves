@@ -17,6 +17,7 @@ struct CompactionRecord {
     item: Value,
     position_at_ms: u64,
     sequence: u64,
+    usage_received: bool,
 }
 
 /// 按 `(turnId, item.id)` 替换并追加压缩转录事件，防止同一压缩条目在 `transcriptEvents` 中重复出现。
@@ -750,6 +751,7 @@ impl Projection {
             return;
         }
         let mut position_at_ms = None;
+        let mut usage_received = false;
         let explicit = item["compactionModel"]
             .as_str()
             .or_else(|| item["model"].as_str())
@@ -763,6 +765,7 @@ impl Projection {
             record.thread_id == id && record.turn_id == turn_id && record.item["id"] == item["id"]
         }) {
             let previous = self.compaction_records.remove(index).unwrap();
+            usage_received = previous.usage_received;
             position_at_ms = Some(previous.position_at_ms);
             if previous.item["completed"] == true && !completed {
                 item = previous.item;
@@ -812,6 +815,7 @@ impl Projection {
             item,
             position_at_ms,
             sequence: self.sequence + 1,
+            usage_received,
         });
         // 与实时事件队列同上限；只淘汰已结束记录，进行中的压缩不能因其它会话活动而丢失。
         while self.compaction_records.len() > MAX_EVENTS {
@@ -1301,6 +1305,19 @@ impl Projection {
                 }
             }
             "thread/tokenUsage/updated" => {
+                // 原生用量和压缩完成通知可能以任一顺序到达，不能在完成时再次抹掉新值。
+                if self.compactions.contains_key(&id)
+                    && frame["params"]["tokenUsage"]["last"]["totalTokens"].is_u64()
+                    && let Some(record) = self.compaction_records.iter_mut().rev().find(|r| {
+                        r.thread_id == id
+                            && r.item["completed"] != true
+                            && frame["params"]["turnId"]
+                                .as_str()
+                                .is_none_or(|turn| turn == r.turn_id)
+                    })
+                {
+                    record.usage_received = true;
+                }
                 self.threads.entry(id.clone()).or_insert_with(|| json!({}))["tokenUsage"] =
                     frame["params"]["tokenUsage"].clone();
             }
@@ -1841,15 +1858,31 @@ impl Projection {
         completed: bool,
     ) -> IngestFlow {
         let turn_id = frame["params"]["turnId"].as_str().unwrap_or("");
-        if !completed
-            && self.compaction_records.iter().any(|record| {
-                record.thread_id == id
-                    && record.turn_id == turn_id
-                    && record.item["id"] == frame["params"]["item"]["id"]
-                    && record.item["completed"] == true
-            })
-        {
+        let item = &frame["params"]["item"];
+        let previous = self.compaction_records.iter().rev().find(|record| {
+            record.thread_id == id && record.turn_id == turn_id && record.item["id"] == item["id"]
+        });
+        let already_completed = previous.is_some_and(|record| record.item["completed"] == true);
+        if !completed && already_completed {
             return IngestFlow::Stop;
+        }
+        if completed
+            && !already_completed
+            && !id.is_empty()
+            && !turn_id.is_empty()
+            && item["id"].as_str().is_some_and(|id| !id.is_empty())
+            && crate::conversation_naming::signals::item_is_completed_compaction(item)
+            && !previous.is_some_and(|record| record.usage_received)
+        {
+            let thread = self
+                .threads
+                .entry(id.to_owned())
+                .or_insert_with(|| json!({}));
+            let usage = &mut thread["tokenUsage"];
+            crate::compaction_facts::update_context(usage, item["postTokens"].as_u64());
+            let event = json!({"method":"thread/tokenUsage/updated",
+                "params":{"threadId":id,"turnId":turn_id,"tokenUsage":usage}});
+            self.push(event);
         }
         self.remember_compaction(
             id,
@@ -2704,6 +2737,49 @@ mod tests {
     }
 
     #[test]
+    fn compaction_usage_is_invalidated_once_and_accepts_both_event_orders() {
+        let mut p = Projection::default();
+        let usage = |n: u64| {
+            json!({"method":"thread/tokenUsage/updated","params":{
+            "threadId":"main","turnId":"t","tokenUsage":{"last":{"totalTokens":n},
+            "modelContextWindow":200_000,"total":{"totalTokens":500_000}}}})
+        };
+        let compact = |method: &str, id: &str, status: &str| {
+            json!({"method":method,"params":{
+            "threadId":"main","turnId":"t","item":{"id":id,"type":"contextCompaction","status":status}}})
+        };
+        p.ingest(usage(18_420));
+        p.ingest(compact("item/completed", "failed", "failed"));
+        assert_eq!(
+            p.threads["main"]["tokenUsage"]["last"]["totalTokens"],
+            18_420
+        );
+        p.ingest(compact("item/started", "one", "inProgress"));
+        p.ingest(compact("item/completed", "one", "completed"));
+        let view = p.thread(
+            "main",
+            json!({"tokenUsage":{"last":{"totalTokens":18_420}}}),
+        );
+        assert!(view["tokenUsage"]["last"]["totalTokens"].is_null());
+        assert_eq!(view["tokenUsage"]["modelContextWindow"], 200_000);
+        assert_eq!(view["tokenUsage"]["total"]["totalTokens"], 500_000);
+        p.ingest(usage(4_000));
+        p.ingest(compact("item/completed", "one", "completed"));
+        assert_eq!(
+            p.threads["main"]["tokenUsage"]["last"]["totalTokens"],
+            4_000
+        );
+        p.ingest(compact("item/started", "two", "inProgress"));
+        p.ingest(usage(0));
+        p.ingest(compact("item/completed", "two", "completed"));
+        assert_eq!(p.threads["main"]["tokenUsage"]["last"]["totalTokens"], 0);
+        let mut done = compact("item/completed", "three", "completed");
+        done["params"]["item"]["postTokens"] = json!(123);
+        p.ingest(done);
+        assert_eq!(p.threads["main"]["tokenUsage"]["last"]["totalTokens"], 123);
+    }
+
+    #[test]
     fn harness_compaction_survives_reentry_before_history_persistence_and_after_completion() {
         let mut projection = Projection::default();
         let item = json!({"id":"compact-item","type":"contextCompaction","startedAtMs":2000});
@@ -3074,6 +3150,7 @@ mod tests {
         let thread_id = "codex-thread-compact";
         // 1) 更早历史轮次的已完成压缩不得让最新轮次指纹永久为 null（startedAt 按秒自动换算毫秒）
         projection.compaction_records.push_back(CompactionRecord {
+            usage_received: false,
             thread_id: thread_id.to_owned(),
             turn_id: "turn-old".to_owned(),
             position_at_ms: 1_700_000_001_000,
@@ -3093,6 +3170,7 @@ mod tests {
 
         // 2) 同轮压缩尚未进入原生 latest_turn.items 时必须判未落盘
         projection.compaction_records.push_back(CompactionRecord {
+            usage_received: false,
             thread_id: thread_id.to_owned(),
             turn_id: "turn-new".to_owned(),
             position_at_ms: 1_700_000_002_500,
@@ -3124,6 +3202,7 @@ mod tests {
 
         // 5) 晚于末轮起始时间的其他轮独立已完成压缩 -> 仍判未落盘
         projection.compaction_records.push_back(CompactionRecord {
+            usage_received: false,
             thread_id: thread_id.to_owned(),
             turn_id: "turn-after".to_owned(),
             position_at_ms: 1_700_000_003_000,

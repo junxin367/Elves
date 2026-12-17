@@ -1343,6 +1343,7 @@ mod tests {
             usage: json!({}),
             unassigned_usage: json!({}),
             last_context_usage: None,
+            context_checkpoint: None,
             complete: true,
         };
         // 第 1 轮为侧边继承父轮、第 2 轮为手动压缩轮（均跳过）；第 3 轮 300tk/3s = 100tk/s；

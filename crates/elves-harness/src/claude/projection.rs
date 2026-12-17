@@ -329,16 +329,24 @@ pub(super) fn model_context_capacity(model: &str, initialization: &Value) -> (Op
     (None, Value::Null)
 }
 
+pub(super) fn apply_compact_boundary(usage: &mut Value, row: &Value) {
+    let post = row["compactMetadata"]["postTokens"]
+        .as_u64()
+        .or_else(|| row["compact_metadata"]["post_tokens"].as_u64());
+    crate::compaction_facts::update_context(usage, post);
+    if usage.is_object() {
+        usage["messageId"] = row["uuid"].clone();
+        usage["source"] = json!("claude-native-compaction");
+    }
+}
+
 pub(super) fn native_token_usage(messages: &[Value], initialization: &Value) -> Value {
     let mut compacted = None;
     for row in messages.iter().rev() {
-        if compacted.is_none()
-            && row["subtype"] == "compact_boundary"
-            && let Some(tokens) = row["compactMetadata"]["postTokens"]
-                .as_u64()
-                .filter(|value| *value > 0 && *value <= 9007199254740991)
-        {
-            compacted = Some((tokens, row["uuid"].clone()));
+        if row["subtype"] == "compact_boundary" {
+            // 只认最近的压缩边界。继续往前仅为确定原会话的模型容量，不借用旧请求或更早的 postTokens。
+            compacted.get_or_insert(row);
+            continue;
         }
         let message = &row["message"];
         if row["type"] != "assistant"
@@ -453,15 +461,19 @@ pub(super) fn native_token_usage(messages: &[Value], initialization: &Value) -> 
                 result["compaction"] = compaction;
             }
         }
-        if let Some((tokens, id)) = compacted {
-            // 压缩后沿用原生 postTokens；下一次真实请求自然接替，不继续显示压缩前的输入占用或捏造细分用量。
-            result["last"] = json!({"totalTokens":tokens});
-            result["messageId"] = id;
-            result["source"] = json!("claude-native-compaction");
-            if let Some(obj) = result.as_object_mut() {
-                obj.remove("usedPercentage");
-            }
+        if let Some(boundary) = compacted {
+            apply_compact_boundary(&mut result, boundary);
         }
+        return result;
+    }
+    if let Some(boundary) = compacted {
+        let model = initialization["contextConfiguration"]["model"]
+            .as_str()
+            .unwrap_or("");
+        let (capacity, source) = model_context_capacity(model, initialization);
+        let mut result =
+            json!({"model":model,"modelContextWindow":capacity,"modelContextWindowSource":source});
+        apply_compact_boundary(&mut result, boundary);
         return result;
     }
     Value::Null

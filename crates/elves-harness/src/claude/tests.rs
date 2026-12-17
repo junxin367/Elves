@@ -2429,6 +2429,32 @@ async fn shared_usage_persists_notifies_and_updates_after_compaction_without_nat
 }
 
 #[tokio::test]
+async fn sdk_compaction_usage_accepts_native_boundaries_without_waiting_for_history() {
+    let (_directory, service, mut c) = fixture();
+    c.token_usage =
+        json!({"modelContextWindow":200_000,"last":{"totalTokens":18_420},"usedPercentage":9});
+    let id = c.id.clone();
+    service
+        .change(|saved| {
+            saved.conversations.insert(id.clone(), c);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    for (uuid, metadata, expected) in [
+        ("one", json!({"post_tokens":4_000}), json!(4_000)),
+        ("two", json!({"pre_tokens":4_000}), Value::Null),
+        ("three", json!({"post_tokens":0}), json!(0)),
+    ] {
+        service.ingest(&id, "new-process", json!({"type":"system","subtype":"compact_boundary","uuid":uuid,"compact_metadata":metadata})).await.unwrap();
+        let usage = service.conversation(&id).await.unwrap().token_usage;
+        assert_eq!(usage["last"]["totalTokens"], expected);
+        assert_eq!(usage["modelContextWindow"], 200_000);
+        assert!(usage["usedPercentage"].is_null());
+    }
+}
+
+#[tokio::test]
 async fn sdk_result_reports_only_the_last_models_capacity_without_replacing_request_usage() {
     for matching in [true, false] {
         let (_directory, service, mut c) = fixture();
@@ -3038,6 +3064,22 @@ fn native_controls_compaction_usage_is_replaced_only_by_a_later_real_request() {
     let compacted = native_token_usage(&rows, &json!({}));
     assert_eq!(compacted["last"]["totalTokens"], 2200);
     assert!(compacted["last"]["inputTokens"].is_null());
+    let missing = json!({"type":"system","subtype":"compact_boundary","uuid":"second"});
+    rows.push(missing.clone());
+    let unknown = native_token_usage(&rows, &json!({}));
+    assert!(unknown["last"]["totalTokens"].is_null());
+    assert!(unknown["usedPercentage"].is_null());
+    let zero = json!({"type":"system","subtype":"compact_boundary","uuid":"third",
+        "compactMetadata":{"postTokens":0}});
+    rows.push(zero.clone());
+    assert_eq!(
+        native_token_usage(&rows, &json!({}))["last"]["totalTokens"],
+        0
+    );
+    assert_eq!(
+        native_token_usage(&[zero], &json!({}))["last"]["totalTokens"],
+        0
+    );
     rows.push(
         json!({"type":"assistant","message":{"id":"after","model":"fixture",
         "usage":{"input_tokens":2300,"output_tokens":10}}}),

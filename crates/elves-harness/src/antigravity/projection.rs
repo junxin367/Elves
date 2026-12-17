@@ -3155,12 +3155,32 @@ pub(crate) fn merge_token_usage(existing: &Value, incoming: &Value, fallback_mod
         merged["modelContextWindow"] = existing["modelContextWindow"].clone();
         merged["modelContextWindowSource"] = existing["modelContextWindowSource"].clone();
     }
-    if merged["last"]["totalTokens"].as_u64().is_none()
-        && existing["last"]["totalTokens"].as_u64().unwrap_or(0) > 0
+    if merged["last"]["totalTokens"].as_u64().is_none() && existing["last"]["totalTokens"].is_u64()
     {
         merged["last"] = existing["last"].clone();
     }
     merged
+}
+
+/// 压缩阶段只合并会话模型的容量，不让摘要调用的输入、输出或独立模型窗口覆盖原会话。
+pub(super) fn merge_compaction_window(
+    existing: &mut Value,
+    usage: &Value,
+    model: &str,
+    standalone: bool,
+) {
+    let size = if standalone {
+        Value::Null
+    } else {
+        usage["size"].clone()
+    };
+    let incoming =
+        normalize_context_usage_from_prompt(&json!({"size":size})).unwrap_or_else(|| json!({}));
+    let merged = merge_token_usage(existing, &incoming, model);
+    if merged["modelContextWindow"].is_u64() {
+        existing["modelContextWindow"] = merged["modelContextWindow"].clone();
+        existing["modelContextWindowSource"] = merged["modelContextWindowSource"].clone();
+    }
 }
 
 /// 判断原生容量来源是否属于指定模型（忽略大小写与 `-high` 等思考深度后缀）；

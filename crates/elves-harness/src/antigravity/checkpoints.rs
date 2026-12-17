@@ -202,7 +202,7 @@ impl Origin {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(super) struct Checkpoint {
     pub step: u64,
-    at: u64,
+    pub(super) at: u64,
     owner: NativeAnchor,
     item: Value,
 }
