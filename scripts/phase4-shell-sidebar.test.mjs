@@ -2442,3 +2442,20 @@ test("priority-sort 12 项侧栏视图回归：方案 B 菜单结构、九态分
   throwingStore.getState().dispose();
   store.getState().dispose();
 });
+
+test("会话菜单顶部固定包含后台任务入口：无运行中任务时也允许手机端打开后台任务列表与详情", () => {
+  const headerControlsSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/WorkspaceHeaderControls.tsx"), "utf8");
+  const rootAppSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+
+  assert.doesNotMatch(
+    headerControlsSource,
+    /state\?\.backgroundTasks\s*&&\s*state\.backgroundTasks\.length\s*>\s*0\s*&&\s*state\.onOpenBackgroundTasks/,
+    "会话菜单的后台任务入口不得仅在存在运行中任务时显示，否则手机端无法查看已完成/失败的历史后台任务",
+  );
+  assert.match(headerControlsSource, /if\s*\(state\?\.onOpenBackgroundTasks\)/);
+  assert.match(headerControlsSource, /id:\s*"session-tool-bg-tasks"/);
+  assert.match(
+    rootAppSource,
+    /onOpenBackgroundTasks:\s*!creating && Boolean\(selectedThreadId\)\s*\?\s*\(\)\s*=>\s*openReaderTab\("records"\)\s*:\s*undefined/,
+  );
+});

@@ -490,7 +490,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           hidden: !activeScopeKey,
           onOpenChanges: () => openReaderTab("changes"),
           onOpenFiles: () => openReaderTab("files"),
-          onOpenBackgroundTasks: () => openReaderTab("records"),
+          onOpenBackgroundTasks: !creating && Boolean(selectedThreadId) ? () => openReaderTab("records") : undefined,
           onOpenSubagents: () => openReaderTab("subagents"),
           subagentsEnabled: !creating && Boolean(selectedThreadId),
           sideThreadsEnabled: !creating && Boolean(selectedThreadId),
