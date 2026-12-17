@@ -635,6 +635,19 @@ test("源码合规守卫：核心对话目录满足全部规范与零违规边�
   assert.equal(toolbarMenusSource.includes("menuWidth={320}"), false, "W-17：ComposerToolbarMenus 严禁写死固定 menuWidth={320}");
   assert.match(toolbarMenusSource, /menuWidth:\s*"model"/, 'W-17：模型弹层必须采用 menuWidth: "model"（250～350px 自适应）');
   assert.match(toolbarMenusSource, /shouldShowMenuSearch\("auto"/, '模型弹层必须开启 searchMode="auto"（>=9 项锁存搜索）');
+  assert.match(
+    toolbarMenusSource,
+    /data-slot="menu-description-spacer"[\s\S]*h-\[1\.5em\]/,
+    "模型菜单无第二行消息时必须渲染 1.5em 空行占位，保证模型名称停留在第一行位置、第二行留空",
+  );
+  for (const [label, relPath] of [
+    ["Select", "packages/elves-ui/src/primitives/Select.tsx"],
+    ["PopoverMenu", "packages/elves-ui/src/primitives/PopoverMenu.tsx"],
+    ["ModelVisibilityPicker", "apps/elves-workspace/src/pages/settings/instances/ModelVisibilityPicker.tsx"],
+  ]) {
+    const src = readFileSync(path.join(REPO_ROOT, relPath), "utf8");
+    assert.match(src, /data-slot="menu-description-spacer"[\s\S]*h-\[1\.5em\]/, `${label} 同组存在下方描述时，无第二行项须保留第一行位置并将第二行留空`);
+  }
   assert.match(toolbarMenusSource, /menuWidth=\{300\}/, "+ 菜单须保持 300px 宽度规范");
   assert.match(
     toolbarMenusSource,

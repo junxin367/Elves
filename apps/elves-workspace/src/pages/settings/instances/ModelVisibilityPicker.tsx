@@ -114,6 +114,7 @@ function buildVisibilitySummary(models: readonly ModelVisibilityItem[], hiddenId
 
 function ModelVisibilityMenuBody({
   models,
+  hasBelowDescription,
   hiddenSet,
   hiddenCount,
   disabled,
@@ -130,6 +131,7 @@ function ModelVisibilityMenuBody({
   onShowAll,
 }: {
   models: readonly ModelVisibilityItem[];
+  hasBelowDescription: boolean;
   hiddenSet: ReadonlySet<string>;
   hiddenCount: number;
   disabled: boolean;
@@ -181,6 +183,7 @@ function ModelVisibilityMenuBody({
         ) : (
           models.map(item => {
             const label = item.displayName || item.model;
+            const hasSeparateId = label !== item.model;
             const checked = !hiddenSet.has(item.model);
             return (
               <button
@@ -192,17 +195,28 @@ function ModelVisibilityMenuBody({
                 onClick={() => onToggleModel(item.model)}
                 className={cn(
                   "elves-focus-ring flex w-full min-w-0 shrink-0 items-center gap-2.5 rounded-[var(--radius-control,8px)] border-0 bg-transparent",
-                  "px-[var(--menu-item-padding-inline,10px)] py-[6px] text-left text-[length:var(--menu-font-size,13px)] leading-[1.4] text-fg",
+                  "px-[var(--menu-item-padding-inline,10px)] py-[var(--menu-item-padding-block,5px)] text-left text-[length:var(--menu-font-size,13px)] leading-[1.4] text-fg",
+                  hasBelowDescription ? "min-h-[var(--menu-item-described-height,52px)]" : "min-h-[var(--menu-item-height,32px)]",
                   "cursor-pointer select-none outline-none hover:not-disabled:bg-hover disabled:opacity-45 disabled:cursor-not-allowed",
                 )}
               >
                 <Checkbox checked={checked} tabIndex={-1} aria-hidden="true" className="pointer-events-none" />
-                <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                  <span className="truncate">{label}</span>
-                  {label !== item.model ? (
-                    <span title={item.model} className="truncate font-mono text-[length:var(--menu-description-font-size,11px)] text-muted">
+                <span className="flex min-w-0 flex-1 flex-col gap-[var(--menu-label-gap,4px)]">
+                  <span className="menu-item-name truncate">{label}</span>
+                  {hasSeparateId ? (
+                    <span
+                      title={item.model}
+                      className="menu-description truncate font-mono text-[length:var(--menu-description-font-size,11px)] leading-[1.5] text-muted"
+                    >
                       {item.model}
                     </span>
+                  ) : hasBelowDescription ? (
+                    /* 用户要求（DESIGN.md 第 54.1 条）：同组存在带第二行模型 ID 的项时，无第二行项保持同高基线且模型名留在第一行、第二行留空。 */
+                    <span
+                      aria-hidden="true"
+                      data-slot="menu-description-spacer"
+                      className="menu-description block h-[1.5em] max-w-full min-w-0 text-[length:var(--menu-description-font-size,11px)] leading-[1.5]"
+                    />
                   ) : null}
                 </span>
               </button>
@@ -253,6 +267,7 @@ export function ModelVisibilityPicker({
   const isComposingRef = useRef(false);
 
   const hiddenSet = useMemo(() => new Set(hiddenModelIds), [hiddenModelIds]);
+  const hasBelowDescription = useMemo(() => models.some(entry => Boolean(entry.displayName && entry.displayName !== entry.model)), [models]);
   const summary = useMemo(() => buildVisibilitySummary(models, hiddenModelIds), [models, hiddenModelIds]);
   const triggerDisabled = disabled || (!models.length && !hiddenModelIds.length);
   const searchVisible = shouldShowMenuSearch("auto", models.length, stickySearchVisible);
@@ -347,6 +362,7 @@ export function ModelVisibilityPicker({
               >
                 <ModelVisibilityMenuBody
                   models={filteredModels}
+                  hasBelowDescription={hasBelowDescription}
                   hiddenSet={hiddenSet}
                   hiddenCount={hiddenModelIds.length}
                   disabled={disabled}

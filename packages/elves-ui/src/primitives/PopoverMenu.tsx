@@ -1012,6 +1012,13 @@ export function PopoverMenu({
                               >
                                 {item.description}
                               </span>
+                            ) : !isInlineDesc && section.hasBelowDescription ? (
+                              /* 用户要求（DESIGN.md 第 54.1 条）：同组存在下方描述项时，无描述项主名称仍固定在第一行、第二行空出（1.5em 与说明行高同步）。 */
+                              <span
+                                aria-hidden="true"
+                                data-slot="menu-description-spacer"
+                                className="menu-description block h-[1.5em] max-w-full min-w-0 text-[length:var(--menu-description-font-size,11px)] leading-[1.5]"
+                              />
                             ) : null}
                           </span>
                           {item.shortcut ? (

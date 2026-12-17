@@ -301,12 +301,13 @@ export function ComposerModelEffortMenu({
     searchMode: "auto",
   });
 
-  // DESIGN.md 第 54.1 条 & 6072e9be6 shared-ui.css:402：同组任一模型含下方 ID 副标题时，无副标题项（如 o3-pro）保持同高基线。
+  // 用户要求（DESIGN.md 第 54.1 条 & 2026-12-16 反馈）：同组任一模型含下方 ID 副标题时，无副标题项（如 o3-pro）保持同高基线，
+  // 且模型名称固定在第一行位置、第二行留空（不得改为单行垂直居中）；按 visibleModels 判定避免搜索单条无副标题模型时跳高。
   const modelsHaveBelowDescription = useMemo(
     () =>
       showHiddenCurrent ||
-      filteredModels.some(entry => Boolean(entry.raw.displayName && entry.raw.displayName.trim() && entry.raw.displayName.trim() !== entry.id)),
-    [filteredModels, showHiddenCurrent],
+      visibleModels.some(entry => Boolean(entry.raw.displayName && entry.raw.displayName.trim() && entry.raw.displayName.trim() !== entry.id)),
+    [showHiddenCurrent, visibleModels],
   );
 
   const handleSelectModel = (entry: NormalizedModelEntry) => {
@@ -434,6 +435,13 @@ export function ComposerModelEffortMenu({
                       <span className="menu-description truncate text-[length:var(--menu-description-font-size,11px)] leading-[1.5] text-muted">
                         {entry.id}
                       </span>
+                    ) : modelsHaveBelowDescription ? (
+                      /* 用户要求：模型菜单没有第二行消息时，模型名称仍停留在第一行位置、第二行空出（按说明字号 1.5em 精确占位且不污染文本内容）。 */
+                      <span
+                        aria-hidden="true"
+                        data-slot="menu-description-spacer"
+                        className="menu-description block h-[1.5em] max-w-full min-w-0 text-[length:var(--menu-description-font-size,11px)] leading-[1.5]"
+                      />
                     ) : null}
                   </span>
                   {/* 用户要求全项目菜单选中勾号统一使用“✓”并与文字等大，不额外加粗（product-behavior.md:209,243）。 */}
