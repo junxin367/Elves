@@ -21,8 +21,6 @@ export {
   type SharedImageLightboxProps,
   SharedVideoLightbox,
   type SharedVideoLightboxProps,
-  TextWindowToolbar,
-  type TextWindowToolbarProps,
   UnavailableFileCard,
   type UnavailableFileCardProps,
   VIDEO_PREVIEW_LOADING_DELAY_MS,
@@ -62,41 +60,160 @@ function resolveSafeCellStyle(style: ReaderSpreadsheetStyle | undefined, wrap: b
 
 /* ---------- 1. 富文档 / PDF 预览 ---------- */
 
-export interface RichDocumentPreviewerProps {
-  readonly filePath: string;
-  readonly fileData: ReaderFileContent;
-  readonly onRequestFormat?: (request: ReaderFileFormatRequest) => void;
+export interface RichDocumentHeaderState {
+  readonly formatLabel: string;
+  readonly displayPageCount: number;
+  readonly computedWordCount: number;
+  readonly truncated: boolean;
+  readonly pageIdx: number;
+  readonly useServerPaging: boolean;
+  readonly pdfTextMode: boolean;
+  readonly pdfTextAvailable: boolean;
 }
 
-export function RichDocumentPreviewer({ filePath, fileData, onRequestFormat }: RichDocumentPreviewerProps) {
+export function computeRichDocumentHeaderState(fileData: ReaderFileContent, localSectionPage: number, hasRequestFormat: boolean): RichDocumentHeaderState {
   const doc = fileData.document;
   const sections = doc?.sections ?? [];
   const totalPages = doc?.totalPages ?? (sections.length > 0 ? sections.length : 1);
   const currentPage = Math.max(0, Math.min(Math.max(0, totalPages - 1), doc?.page ?? 0));
-  const [localSectionPage, setLocalSectionPage] = useState(0);
-  const safePageImage = doc?.pageImageUrl && isSafeImageSourceUrl(doc.pageImageUrl) ? doc.pageImageUrl.trim() : null;
-
-  const computedWordCount = useMemo(() => {
-    if (typeof doc?.wordCount === "number" && Number.isFinite(doc.wordCount)) return doc.wordCount;
-    let total = 0;
+  let computedWordCount = 0;
+  if (typeof doc?.wordCount === "number" && Number.isFinite(doc.wordCount)) {
+    computedWordCount = doc.wordCount;
+  } else {
     for (const section of sections) {
       for (const block of section.blocks) {
         if (block.kind === "table") {
           for (const row of block.rows) {
-            for (const cell of row) total += cell.trim().length;
+            for (const cell of row) computedWordCount += cell.trim().length;
           }
         } else {
-          total += block.text.trim().length;
+          computedWordCount += block.text.trim().length;
         }
       }
     }
-    return total;
-  }, [doc?.wordCount, sections]);
-
-  const useServerPaging = Boolean(onRequestFormat && (doc?.totalPages ?? 0) > 1);
+  }
+  const useServerPaging = Boolean(hasRequestFormat && (doc?.totalPages ?? 0) > 1);
   const pageIdx = useServerPaging ? currentPage : Math.min(localSectionPage, Math.max(0, sections.length - 1));
-  const visibleSections = useServerPaging ? sections : sections.length > 1 && doc?.format === "pdf" ? sections.slice(pageIdx, pageIdx + 1) : sections;
   const displayPageCount = useServerPaging ? totalPages : doc?.format === "pdf" && sections.length > 1 ? sections.length : totalPages;
+  return {
+    formatLabel: (doc?.format || "文档").toUpperCase(),
+    displayPageCount,
+    computedWordCount,
+    truncated: doc?.truncated === true,
+    pageIdx,
+    useServerPaging,
+    pdfTextMode: doc?.pdfTextMode === true,
+    pdfTextAvailable: Boolean(doc?.pdfTextAvailable || fileData.pdfTextAvailable),
+  };
+}
+
+export function RichDocumentHeaderMeta({ state }: { readonly state: RichDocumentHeaderState }) {
+  return (
+    <>
+      <Badge variant="neutral" size="sm">
+        {state.formatLabel}
+      </Badge>
+      {state.displayPageCount > 0 ? <span className="text-fg-secondary tabular-nums">共 {state.displayPageCount} 页</span> : null}
+      {state.computedWordCount > 0 ? <span className="text-muted tabular-nums">约 {state.computedWordCount.toLocaleString()} 字</span> : null}
+      {state.truncated ? (
+        <Badge variant="warning" size="sm">
+          仅展示限额内正文
+        </Badge>
+      ) : null}
+    </>
+  );
+}
+
+export function RichDocumentHeaderActions({
+  state,
+  onGoPage,
+  onRequestFormat,
+  buttonHeightClass = "h-7 min-h-7",
+}: {
+  readonly state: RichDocumentHeaderState;
+  readonly onGoPage: (nextPage: number) => void;
+  readonly onRequestFormat?: (request: ReaderFileFormatRequest) => void;
+  readonly buttonHeightClass?: string;
+}) {
+  return (
+    <>
+      {state.displayPageCount > 1 ? (
+        <>
+          <Button
+            variant="secondary"
+            size="sm"
+            compact
+            disabled={state.pageIdx <= 0}
+            onClick={() => onGoPage(state.pageIdx - 1)}
+            className={cn(buttonHeightClass, "min-w-0 px-2")}
+          >
+            上一页
+          </Button>
+          <span className="font-mono text-[length:var(--menu-description-font-size,11px)] text-fg-secondary tabular-nums">
+            {state.pageIdx + 1} / {state.displayPageCount}
+          </span>
+          <Button
+            variant="secondary"
+            size="sm"
+            compact
+            disabled={state.pageIdx + 1 >= state.displayPageCount}
+            onClick={() => onGoPage(state.pageIdx + 1)}
+            className={cn(buttonHeightClass, "min-w-0 px-2")}
+          >
+            下一页
+          </Button>
+        </>
+      ) : null}
+      {state.pdfTextMode && onRequestFormat ? (
+        <Button
+          variant="secondary"
+          size="sm"
+          compact
+          onClick={() => onRequestFormat({ page: 0, representation: "default" })}
+          className={cn(buttonHeightClass, "min-w-0 px-2")}
+        >
+          查看原页
+        </Button>
+      ) : state.pdfTextAvailable && onRequestFormat ? (
+        <Button
+          variant="secondary"
+          size="sm"
+          compact
+          onClick={() => onRequestFormat({ representation: "text" })}
+          className={cn(buttonHeightClass, "min-w-0 px-2")}
+        >
+          提取文字
+        </Button>
+      ) : null}
+    </>
+  );
+}
+
+export interface RichDocumentPreviewerProps {
+  readonly filePath: string;
+  readonly fileData: ReaderFileContent;
+  readonly onRequestFormat?: (request: ReaderFileFormatRequest) => void;
+  /** 隐藏独立头部栏（由 FileDetailView 合并至第 2 层容量信息行） */
+  readonly hideHeader?: boolean;
+  /** 非服务端分页模式下的受控当前页索引（与外层合并操作栏保持同步） */
+  readonly localPage?: number;
+  readonly onLocalPageChange?: (page: number) => void;
+}
+
+export function RichDocumentPreviewer({ filePath, fileData, onRequestFormat, hideHeader = false, localPage, onLocalPageChange }: RichDocumentPreviewerProps) {
+  const doc = fileData.document;
+  const sections = doc?.sections ?? [];
+  const [uncontrolledLocalPage, setUncontrolledLocalPage] = useState(0);
+  const localSectionPage = typeof localPage === "number" ? localPage : uncontrolledLocalPage;
+  const setLocalSectionPage = onLocalPageChange ?? setUncontrolledLocalPage;
+  const safePageImage = doc?.pageImageUrl && isSafeImageSourceUrl(doc.pageImageUrl) ? doc.pageImageUrl.trim() : null;
+
+  const headerState = useMemo(
+    () => computeRichDocumentHeaderState(fileData, localSectionPage, Boolean(onRequestFormat)),
+    [fileData, localSectionPage, onRequestFormat],
+  );
+  const { pageIdx, displayPageCount, useServerPaging } = headerState;
+  const visibleSections = useServerPaging ? sections : sections.length > 1 && doc?.format === "pdf" ? sections.slice(pageIdx, pageIdx + 1) : sections;
 
   const goPage = (nextPage: number) => {
     const clamped = Math.max(0, Math.min(displayPageCount - 1, nextPage));
@@ -109,58 +226,19 @@ export function RichDocumentPreviewer({ filePath, fileData, onRequestFormat }: R
 
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-reader-preview="document">
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-side/60 px-3 py-1.5 text-[length:var(--control-font-size-sm,12px)] text-fg-secondary">
-        <div className="flex items-center gap-2">
-          <Badge variant="neutral" size="sm">
-            {(doc?.format || "文档").toUpperCase()}
-          </Badge>
-          {displayPageCount > 0 ? <span className="tabular-nums">共 {displayPageCount} 页</span> : null}
-          {computedWordCount > 0 ? <span className="text-muted tabular-nums">约 {computedWordCount.toLocaleString()} 字</span> : null}
-          {doc?.truncated ? (
-            <Badge variant="warning" size="sm">
-              仅展示限额内正文
-            </Badge>
-          ) : null}
+      {!hideHeader ? (
+        <div
+          data-reader-sub-toolbar="document"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-side/60 px-3 py-1.5 text-[length:var(--control-font-size-sm,12px)] text-fg-secondary"
+        >
+          <div className="flex items-center gap-2">
+            <RichDocumentHeaderMeta state={headerState} />
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <RichDocumentHeaderActions state={headerState} onGoPage={goPage} onRequestFormat={onRequestFormat} buttonHeightClass="h-6 min-h-6" />
+          </div>
         </div>
-
-        <div className="flex shrink-0 items-center gap-1.5">
-          {displayPageCount > 1 ? (
-            <>
-              <Button variant="secondary" size="sm" compact disabled={pageIdx <= 0} onClick={() => goPage(pageIdx - 1)} className="h-6 min-h-6 min-w-0 px-2">
-                上一页
-              </Button>
-              <span className="font-mono text-[length:var(--menu-description-font-size,11px)] tabular-nums">
-                {pageIdx + 1} / {displayPageCount}
-              </span>
-              <Button
-                variant="secondary"
-                size="sm"
-                compact
-                disabled={pageIdx + 1 >= displayPageCount}
-                onClick={() => goPage(pageIdx + 1)}
-                className="h-6 min-h-6 min-w-0 px-2"
-              >
-                下一页
-              </Button>
-            </>
-          ) : null}
-          {doc?.pdfTextMode && onRequestFormat ? (
-            <Button
-              variant="secondary"
-              size="sm"
-              compact
-              onClick={() => onRequestFormat({ page: 0, representation: "default" })}
-              className="h-6 min-h-6 min-w-0 px-2"
-            >
-              查看原页
-            </Button>
-          ) : (doc?.pdfTextAvailable || fileData.pdfTextAvailable) && onRequestFormat ? (
-            <Button variant="secondary" size="sm" compact onClick={() => onRequestFormat({ representation: "text" })} className="h-6 min-h-6 min-w-0 px-2">
-              提取文字
-            </Button>
-          ) : null}
-        </div>
-      </div>
+      ) : null}
 
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4">
         {safePageImage ? (
@@ -471,11 +549,7 @@ export function SpreadsheetPreviewer({ fileData, wrapLines = false, layout = "co
               </Button>
             </>
           ) : null}
-          {(spreadsheet?.tableTextAvailable || fileData.tableTextAvailable) && onRequestFormat ? (
-            <Button variant="secondary" size="sm" compact onClick={() => onRequestFormat({ representation: "text" })} className="h-6 min-h-6 min-w-0 px-2">
-              按文本查看
-            </Button>
-          ) : null}
+          {/* 用户要求：表格去除「按文本查看」按钮功能，保留多 Sheet 切换、行列与大小统计及长表翻页控件。 */}
         </div>
       </div>
 
@@ -554,15 +628,100 @@ function ArchiveTreeBranch({
   );
 }
 
+export interface ArchiveHeaderState {
+  readonly formatLabel: string;
+  readonly count: number;
+  readonly totalUncompressed: number;
+  readonly totalCompressed?: number;
+  readonly page: number;
+  readonly pages: number;
+}
+
+export function computeArchiveHeaderState(fileData: ReaderFileContent): ArchiveHeaderState | null {
+  const archive = fileData.archive;
+  if (!archive || archive.count === 0) return null;
+  const totalUncompressed = archive.totalUncompressedBytes ?? archive.items.reduce((sum, item) => sum + (item.directory ? 0 : item.size), 0);
+  const hasCompressed = typeof archive.totalCompressedBytes === "number" || archive.items.some(item => typeof item.compressedSize === "number");
+  const totalCompressed =
+    archive.totalCompressedBytes ?? (hasCompressed ? archive.items.reduce((sum, item) => sum + (item.compressedSize ?? 0), 0) : undefined);
+  return {
+    formatLabel: (archive.format || "归档").toUpperCase(),
+    count: archive.count,
+    totalUncompressed,
+    totalCompressed,
+    page: archive.page ?? 0,
+    pages: typeof archive.pages === "number" ? archive.pages : 1,
+  };
+}
+
+export function ArchiveHeaderMeta({ state }: { readonly state: ArchiveHeaderState }) {
+  return (
+    <>
+      <Badge variant="neutral" size="sm">
+        {state.formatLabel}
+      </Badge>
+      <span className="text-fg-secondary tabular-nums">共 {state.count} 项</span>
+      <span className="text-muted tabular-nums">原体积 {formatByteSize(state.totalUncompressed)}</span>
+      {typeof state.totalCompressed === "number" ? (
+        <span className="text-muted tabular-nums">
+          压缩后 {formatByteSize(state.totalCompressed)} ({formatCompressionRatio(state.totalUncompressed, state.totalCompressed)})
+        </span>
+      ) : null}
+    </>
+  );
+}
+
+export function ArchiveHeaderActions({
+  state,
+  onRequestFormat,
+  buttonHeightClass = "h-7 min-h-7",
+}: {
+  readonly state: ArchiveHeaderState;
+  readonly onRequestFormat?: (request: ReaderFileFormatRequest) => void;
+  readonly buttonHeightClass?: string;
+}) {
+  if (state.pages <= 1 || !onRequestFormat) return null;
+  return (
+    <>
+      <Button
+        variant="secondary"
+        size="sm"
+        compact
+        disabled={state.page <= 0}
+        onClick={() => onRequestFormat({ page: Math.max(0, state.page - 1) })}
+        className={cn(buttonHeightClass, "min-w-0 px-2")}
+      >
+        上一页
+      </Button>
+      <span className="font-mono text-[length:var(--menu-description-font-size,11px)] text-fg-secondary tabular-nums">
+        {state.page + 1} / {state.pages}
+      </span>
+      <Button
+        variant="secondary"
+        size="sm"
+        compact
+        disabled={state.page + 1 >= state.pages}
+        onClick={() => onRequestFormat({ page: state.page + 1 })}
+        className={cn(buttonHeightClass, "min-w-0 px-2")}
+      >
+        下一页
+      </Button>
+    </>
+  );
+}
+
 export interface ArchiveTreePreviewerProps {
   readonly fileData: ReaderFileContent;
   readonly onRequestFormat?: (request: ReaderFileFormatRequest) => void;
+  /** 隐藏独立头部栏（由 FileDetailView 合并至第 2 层容量信息行） */
+  readonly hideHeader?: boolean;
 }
 
-export function ArchiveTreePreviewer({ fileData, onRequestFormat }: ArchiveTreePreviewerProps) {
+export function ArchiveTreePreviewer({ fileData, onRequestFormat, hideHeader = false }: ArchiveTreePreviewerProps) {
   const archive = fileData.archive;
   const [collapsedDirs, setCollapsedDirs] = useState<ReadonlySet<string>>(() => new Set());
   const tree = useMemo(() => buildArchiveTree(archive?.items ?? []), [archive?.items]);
+  const headerState = useMemo(() => computeArchiveHeaderState(fileData), [fileData]);
 
   const toggleDir = (dirPath: string) => {
     setCollapsedDirs(prev => {
@@ -573,7 +732,7 @@ export function ArchiveTreePreviewer({ fileData, onRequestFormat }: ArchiveTreeP
     });
   };
 
-  if (!archive || archive.count === 0) {
+  if (!archive || archive.count === 0 || !headerState) {
     return (
       <StateStage className="px-4">
         <StateBlock kind="empty" title="空压缩包" description="该归档文件中不包含任何条目。" />
@@ -581,55 +740,23 @@ export function ArchiveTreePreviewer({ fileData, onRequestFormat }: ArchiveTreeP
     );
   }
 
-  const totalUncompressed = archive.totalUncompressedBytes ?? archive.items.reduce((sum, item) => sum + (item.directory ? 0 : item.size), 0);
-  const hasCompressed = typeof archive.totalCompressedBytes === "number" || archive.items.some(item => typeof item.compressedSize === "number");
-  const totalCompressed =
-    archive.totalCompressedBytes ?? (hasCompressed ? archive.items.reduce((sum, item) => sum + (item.compressedSize ?? 0), 0) : undefined);
-
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-reader-preview="archive">
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-side/60 px-3 py-1.5 text-[length:var(--control-font-size-sm,12px)] text-fg-secondary">
-        <div className="flex flex-wrap items-center gap-2">
-          <Badge variant="neutral" size="sm">
-            {(archive.format || "归档").toUpperCase()}
-          </Badge>
-          <span className="tabular-nums">共 {archive.count} 项</span>
-          <span className="text-muted tabular-nums">原体积 {formatByteSize(totalUncompressed)}</span>
-          {typeof totalCompressed === "number" ? (
-            <span className="text-muted tabular-nums">
-              压缩后 {formatByteSize(totalCompressed)} ({formatCompressionRatio(totalUncompressed, totalCompressed)})
-            </span>
+      {!hideHeader ? (
+        <div
+          data-reader-sub-toolbar="archive"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-side/60 px-3 py-1.5 text-[length:var(--control-font-size-sm,12px)] text-fg-secondary"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <ArchiveHeaderMeta state={headerState} />
+          </div>
+          {headerState.pages > 1 && onRequestFormat ? (
+            <div className="flex items-center gap-1">
+              <ArchiveHeaderActions state={headerState} onRequestFormat={onRequestFormat} buttonHeightClass="h-6 min-h-6" />
+            </div>
           ) : null}
         </div>
-
-        {typeof archive.pages === "number" && archive.pages > 1 && onRequestFormat ? (
-          <div className="flex items-center gap-1">
-            <Button
-              variant="secondary"
-              size="sm"
-              compact
-              disabled={(archive.page ?? 0) <= 0}
-              onClick={() => onRequestFormat({ page: Math.max(0, (archive.page ?? 0) - 1) })}
-              className="h-6 min-h-6 min-w-0 px-2"
-            >
-              上一页
-            </Button>
-            <span className="font-mono text-[length:var(--menu-description-font-size,11px)] tabular-nums">
-              {(archive.page ?? 0) + 1} / {archive.pages}
-            </span>
-            <Button
-              variant="secondary"
-              size="sm"
-              compact
-              disabled={(archive.page ?? 0) + 1 >= archive.pages}
-              onClick={() => onRequestFormat({ page: (archive.page ?? 0) + 1 })}
-              className="h-6 min-h-6 min-w-0 px-2"
-            >
-              下一页
-            </Button>
-          </div>
-        ) : null}
-      </div>
+      ) : null}
 
       <div role="tree" aria-label="压缩包目录树" className="min-h-0 flex-1 overflow-y-auto overscroll-contain py-1.5">
         <ArchiveTreeBranch nodes={tree} depth={0} collapsed={collapsedDirs} onToggle={toggleDir} />

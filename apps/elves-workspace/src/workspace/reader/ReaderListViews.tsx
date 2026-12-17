@@ -2,15 +2,18 @@ import { Badge, Button, FileIcon, Icon, SearchInput, StateBlock, StateStage, cn 
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { type MouseEvent, type TouchEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  HTML_PREVIEW_MAX_BYTES,
   type ReaderChangeEntry,
   type ReaderFileContextTarget,
   type ReaderFileEntry,
   type ReaderTab,
   displayWorkspaceName,
   displayWorkspacePath,
+  formatFileEntryMetaLabel,
   groupChangesByRepository,
   isHtmlFilePath,
   normalizeReaderPath,
+  resolveFileEntryRepositoryBranch,
 } from "./readerStore";
 
 /*
@@ -192,6 +195,43 @@ export function flattenVisibleFileTree(
   return flat;
 }
 
+/**
+ * 文件树与目录预览条目右侧元信息（用户要求补齐文件页内容右侧信息，对齐 6072e9be6 session-files.js:1721,2040 与 features.css:966-971）：
+ * - Git 子仓库目录行右侧显示紧凑真实分支胶囊（图标 10px、间距 2px、左右内边距 4px、不以仓库名兜底）；
+ * - 普通文件夹显示“文件夹”，不支持预览文件显示“不支持预览”，其余文件显示按 KiB/MiB 保留 1 位小数的字节大小；
+ * - 文件树与目录详情预览共用此组件，HTML 行悬停露出快捷操作时淡出避免重叠挤压。
+ */
+export function FileEntryTrailingMeta({ entry, className }: { readonly entry: ReaderFileEntry; readonly className?: string }) {
+  const repoBranch = resolveFileEntryRepositoryBranch(entry);
+  if (repoBranch) {
+    return (
+      <span
+        title={repoBranch}
+        className={cn(
+          "session-files-repository ml-auto inline-flex max-w-[50%] shrink-0 items-center gap-[2px] rounded-[4px] border border-line px-[4px] py-0 font-mono text-[0.71429rem] leading-[1.3] text-muted",
+          className,
+        )}
+      >
+        <Icon name="gitBranch" size={10} className="workspace-branch-icon shrink-0" />
+        <span className="truncate">{repoBranch}</span>
+      </span>
+    );
+  }
+  const metaLabel = formatFileEntryMetaLabel(entry);
+  if (!metaLabel) return null;
+  return (
+    <span
+      title={metaLabel}
+      className={cn(
+        "session-files-metadata ml-auto max-w-[7em] shrink-0 truncate text-right text-[0.71429rem] leading-none text-muted tabular-nums",
+        className,
+      )}
+    >
+      {metaLabel}
+    </span>
+  );
+}
+
 export interface FilesTreeViewProps {
   tab: ReaderTab;
   allowHtmlPreview?: boolean;
@@ -354,12 +394,16 @@ export function FilesTreeView({
                         <Icon name={expanded ? "chevronDown" : "chevronRight"} size={14} className="text-muted" />
                         <FileIcon folder expanded={expanded} />
                         <span className="min-w-0 flex-1 truncate">{displayWorkspaceName(node.name || normalizedPath)}</span>
+                        <FileEntryTrailingMeta entry={node} />
                       </button>
                     </div>
                   );
                 }
 
-                const htmlCapable = allowHtmlPreview && isHtmlFilePath(normalizedPath);
+                // 用户要求：超过 4 MiB 的 HTML 不走隔离预览租约，文件树点击直接以分块源码滚动加载打开。
+                const htmlCapable =
+                  allowHtmlPreview && isHtmlFilePath(normalizedPath) && !(typeof node.size === "number" && node.size > HTML_PREVIEW_MAX_BYTES);
+                const isUnsupported = node.kind === "unsupported";
 
                 return (
                   <div
@@ -382,23 +426,28 @@ export function FilesTreeView({
                       width: "100%",
                       transform: `translateY(${virtualRow.start}px)`,
                     }}
-                    className="group flex min-h-8 items-center pr-2 transition-colors duration-150 hover:bg-hover"
+                    className="group relative flex min-h-8 items-center transition-colors duration-150 hover:bg-hover"
                   >
                     <button
                       type="button"
+                      disabled={isUnsupported}
                       title={displayWorkspacePath(normalizedPath)}
                       onClick={() => (htmlCapable ? onOpenHtmlPreview(normalizedPath) : onOpenFile(normalizedPath))}
                       style={{ paddingLeft: `${paddingLeftPx + 18}px` }}
                       className={cn(
-                        "elves-focus-ring flex h-8 min-w-0 flex-1 items-center gap-1.5 border-0 bg-transparent pr-2 text-left text-[0.92857rem] text-fg",
-                        "cursor-pointer outline-none",
+                        "elves-focus-ring flex h-8 min-w-0 flex-1 items-center gap-1.5 border-0 bg-transparent pr-3 text-left text-[0.92857rem] text-fg",
+                        isUnsupported ? "cursor-not-allowed opacity-60 outline-none" : "cursor-pointer outline-none",
                       )}
                     >
                       <FileIcon path={normalizedPath} />
                       <span className="min-w-0 flex-1 truncate">{displayWorkspaceName(node.name || normalizedPath)}</span>
+                      <FileEntryTrailingMeta
+                        entry={node}
+                        className={htmlCapable ? "transition-opacity duration-150 group-hover:opacity-0 group-focus-within:opacity-0" : undefined}
+                      />
                     </button>
                     {htmlCapable ? (
-                      <div className="flex shrink-0 items-center gap-1 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100">
+                      <div className="pointer-events-none absolute top-1/2 right-2 flex shrink-0 -translate-y-1/2 items-center gap-1 rounded-[4px] bg-hover pl-1 opacity-0 transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100">
                         <Button
                           variant="ghost"
                           size="sm"

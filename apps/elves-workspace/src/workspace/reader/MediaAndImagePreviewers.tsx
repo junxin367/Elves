@@ -14,7 +14,7 @@ import {
   useImageContextMenu,
 } from "../media";
 import { FileVideoPreviewer } from "./FileVideoPreviewer";
-import { TextWindowToolbar, type TextWindowToolbarProps, UnavailableFileCard, type UnavailableFileCardProps } from "./MediaLightboxDialogs";
+import { UnavailableFileCard, type UnavailableFileCardProps } from "./MediaLightboxDialogs";
 import { isSafeImageSourceUrl, isSafeMediaStreamUrl } from "./readerModels";
 import type { ReaderDiffContent, ReaderFileContent, ReaderImageDiffSide } from "./readerTypes";
 
@@ -32,8 +32,6 @@ export {
   type SharedImageLightboxProps,
   SharedVideoLightbox,
   type SharedVideoLightboxProps,
-  TextWindowToolbar,
-  type TextWindowToolbarProps,
   UnavailableFileCard,
   type UnavailableFileCardProps,
   VIDEO_PREVIEW_LOADING_DELAY_MS,

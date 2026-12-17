@@ -56,8 +56,6 @@ export {
   type SharedVideoLightboxProps,
   SpreadsheetPreviewer,
   type SpreadsheetPreviewerProps,
-  TextWindowToolbar,
-  type TextWindowToolbarProps,
   UnavailableFileCard,
   type UnavailableFileCardProps,
   VIDEO_PREVIEW_LOADING_DELAY_MS,

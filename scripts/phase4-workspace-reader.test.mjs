@@ -1304,6 +1304,44 @@ test("测试 15：Reader 域收口守卫（清理 diffMode / 单一真源导入 
   );
 });
 
+test("文件页与目录预览右侧元信息：文件夹、大小（KiB 一位小数）、不支持预览与仓库分支", () => {
+  const { formatFileEntryMetaLabel, resolveFileEntryRepositoryBranch } = readerStoreMod;
+  assert.equal(formatFileEntryMetaLabel({ isDirectory: true }), "文件夹");
+  assert.equal(formatFileEntryMetaLabel({ isDirectory: false, kind: "unsupported", size: 2048 }), "不支持预览");
+  assert.equal(formatFileEntryMetaLabel({ isDirectory: false, size: 351 }), "351 B");
+  assert.equal(formatFileEntryMetaLabel({ isDirectory: false, size: 1741 }), "1.7 KiB");
+  assert.equal(formatFileEntryMetaLabel({ isDirectory: false, size: 22016 }), "21.5 KiB");
+  assert.equal(formatFileEntryMetaLabel({ isDirectory: false, size: 173670 }), "169.6 KiB");
+  assert.equal(formatFileEntryMetaLabel({ isDirectory: false, size: 1572864 }), "1.5 MiB");
+  assert.equal(formatFileEntryMetaLabel({ isDirectory: false }), "");
+
+  assert.equal(resolveFileEntryRepositoryBranch({ isDirectory: true, repository: { name: "sub-repo", git: { branch: "main" } } }), "main");
+  assert.equal(
+    resolveFileEntryRepositoryBranch({ isDirectory: true, repository: { name: "sub-repo", git: { detached: true, head: "abcdef012345" } } }),
+    "detached@abcdef0",
+  );
+  assert.equal(resolveFileEntryRepositoryBranch({ isDirectory: true, repository: { name: "sub-repo", git: null } }), "分支不可用");
+  assert.equal(resolveFileEntryRepositoryBranch({ isDirectory: false, repository: { name: "sub-repo", git: { branch: "main" } } }), null);
+
+  const listViewsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/ReaderListViews.tsx"), "utf8");
+  const contentViewsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/ReaderContentViews.tsx"), "utf8");
+  assert.match(listViewsSrc, /export function FileEntryTrailingMeta/, "ReaderListViews 必须导出共享的 FileEntryTrailingMeta");
+  assert.match(listViewsSrc, /<FileEntryTrailingMeta\b/, "FilesTreeView 文件夹与文件行必须渲染右侧元信息");
+  assert.match(contentViewsSrc, /<FileEntryTrailingMeta\b/, "FileDetailView 目录预览行必须复用右侧元信息");
+
+  const rootAppSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  const subagentViewSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SubagentSessionView.tsx"), "utf8");
+  const workspaceReaderSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/WorkspaceReader.tsx"), "utf8");
+  assert.match(rootAppSrc, /renderSubagent:\s*ctx\s*=>/, "WorkspaceRootApp 必须传入 renderSubagent 插槽以渲染只读子智能体会话");
+  assert.match(subagentViewSrc, /paneKind:\s*"subagent"/, "SubagentSessionView 必须以 paneKind='subagent' 实例化 ConversationPane");
+  assert.match(subagentViewSrc, /readOnly:\s*true/, "SubagentSessionView 必须锁定只读模式");
+  assert.doesNotMatch(
+    workspaceReaderSrc,
+    /const isMobileScreenOpen = Boolean\([^;]*?activeTab\.kind !== "subagent"/,
+    "手机端独立整页不得排除 subagent 只读子智能体详情",
+  );
+});
+
 test("子智能体排序：分组内按最近执行时间倒序排列（updatedAtMs / completedAtMs / startedAtMs）并接入控制器、列表页与会话菜单", () => {
   const input = [
     { id: "no-ts", name: "无时间" },
@@ -1359,6 +1397,46 @@ test("变更详情页正文容器不保留四周外边距，文本 Diff 平铺�
   assert.match(diffViewCodeOnly, /elves-skeleton-shimmer/);
   assert.match(pierreCss, /\.session-tools-diff-skeleton-gutter\s*\{[\s\S]*?width:\s*44px;/);
   assert.match(pierreCss, /\.session-tools-diff-skeleton-hunk\s*\{[\s\S]*?height:\s*26px;/);
+});
+
+test("文件查看精简工具栏（无复制/复制路径/行号/沙盒预览/浏览器打开）且行号列自适应等宽并对齐 v0.1.3 配色", () => {
+  const stripComments = src => src.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
+  const fileViewSrc = stripComments(readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/ReaderContentViews.tsx"), "utf8"));
+  const htmlViewSrc = stripComments(readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/HtmlPreviewView.tsx"), "utf8"));
+  assert.doesNotMatch(
+    fileViewSrc,
+    /沙盒预览|浏览器打开|复制路径|已复制正文|>\s*自动换行\s*<\/Button>/,
+    "FileDetailView 不得保留沙盒预览/浏览器打开/复制/复制路径/旧自动换行文案",
+  );
+  assert.match(fileViewSrc, />\s*换行\s*<\/Button>[\s\S]*?<Segmented<ReaderFileViewMode>/, "文件查看「换行」按钮必须位于「预览 / 源码」分段切换左侧");
+  assert.doesNotMatch(fileViewSrc, /aria-pressed=\{showLineNumbers\}|>\s*行号\s*<\/Button>/, "FileDetailView 不得渲染行号开关按钮");
+  assert.match(fileViewSrc, /const showLineNumbers = true;/, "源码视图默认始终显示行号");
+  assert.match(
+    fileViewSrc,
+    /const maxLineLabelLen = String\(Math\.max\(1, lines\.length\)\)\.length \+ \(windowNav\.enabled && !windowNav\.isAtStart \? 1 : 0\);/,
+  );
+  assert.match(fileViewSrc, /style=\{\{ width: gutterWidthCss, flex: `0 0 \$\{gutterWidthCss\}` \}\}/, "行号列必须锁定统一固定宽度避免 +9/+10 错位");
+  assert.match(
+    fileViewSrc,
+    /session-tools-line-gutter-track.*border-r border-line bg-\[color-mix\(in_srgb,var\(--side\)_70%,transparent\)\]/,
+    "行号列配色与右边框必须对齐 v0.1.3 基线并全高贯通",
+  );
+  assert.doesNotMatch(htmlViewSrc, /安全沙盒|浏览器打开/, "HtmlPreviewView 不得显示安全沙盒徽章与浏览器打开按钮");
+  assert.match(htmlViewSrc, /<Segmented<ReaderFileViewMode>[\s\S]*?label:\s*"预览"[\s\S]*?label:\s*"源码"/, "HTML 预览与 MD 保持统一预览/源码分段切换");
+  assert.doesNotMatch(
+    fileViewSrc,
+    /TextWindowToolbar|data-reader-text-window-bar|文件超过 4 MiB 内联预览上限/,
+    "FileDetailView 不得保留手动分窗按钮条或 4 MiB 提示条",
+  );
+  const richPreviewSrc = stripComments(readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/RichFilePreviewers.tsx"), "utf8"));
+  const dialogPreviewSrc = stripComments(readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/MediaLightboxDialogs.tsx"), "utf8"));
+  assert.doesNotMatch(richPreviewSrc, /按文本查看|tableTextAvailable/, "SpreadsheetPreviewer 不得保留「按文本查看」按钮或 tableTextAvailable");
+  assert.doesNotMatch(dialogPreviewSrc, /按文本查看|tableTextAvailable/, "UnavailableFileCard 不得保留表格「按文本查看」按钮或 tableTextAvailable");
+  assert.match(dialogPreviewSrc, /提取文字/, "UnavailableFileCard 应保留 PDF「提取文字」入口");
+  assert.match(fileViewSrc, /<RichDocumentHeaderMeta\b[\s\S]*?<ArchiveHeaderMeta\b/, "PDF、文档与归档统计信息必须合并进第 2 层文件大小行");
+  assert.match(fileViewSrc, /<RichDocumentHeaderActions\b[\s\S]*?<ArchiveHeaderActions\b/, "PDF、文档与归档翻页/提取文字操作必须合并进第 2 层右侧");
+  assert.match(fileViewSrc, /<RichDocumentPreviewer[\s\S]*?hideHeader/, "FileDetailView 挂载 RichDocumentPreviewer 时必须隐藏独立第 3 层栏");
+  assert.match(fileViewSrc, /<ArchiveTreePreviewer[\s\S]*?hideHeader/, "FileDetailView 挂载 ArchiveTreePreviewer 时必须隐藏独立第 3 层栏");
 });
 
 test("mergeTextWindowSegment 支持双向无缝拼接、2 MiB 滑动窗口淘汰、版本切换重置与双层调用幂等", () => {

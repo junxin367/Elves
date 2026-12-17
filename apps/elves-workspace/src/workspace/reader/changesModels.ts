@@ -7,6 +7,7 @@ import type {
   ReaderChangesPayload,
   ReaderDiffContent,
   ReaderDiffSection,
+  ReaderFileEntry,
   ReaderGitBranchInfo,
   ReaderSessionDisplayState,
   ReaderSideSessionData,
@@ -280,6 +281,8 @@ export function clearDiffWrapPreferences(): void {
 
 const DIFF_SECTION_ORDER: ReadonlyArray<ReaderDiffSection> = ["staged", "unstaged", "untracked"];
 
+const REPOSITORY_NAME_CONTROL_RE = /[\u0000-\u001f\u007f]/u;
+
 export function formatGitBranchLabel(git: ReaderGitBranchInfo | null | undefined): string {
   if (!git) return "";
   const branch = String(git.branch ?? "").trim();
@@ -288,6 +291,19 @@ export function formatGitBranchLabel(git: ReaderGitBranchInfo | null | undefined
   if (git.detached && head) return `detached@${head.slice(0, 7)}`;
   if (head) return head.slice(0, 7);
   return "";
+}
+
+/**
+ * 解析文件树仓库目录行右侧显示的真实 Git 分支文案（对齐基线 6072e9be6 session-files.js:64-77）：
+ * - 用户要求仓库行右侧显示该仓库的真实分支，不能用仓库名或外层项目分支兜底；分支缺失时显式显示“分支不可用”。
+ */
+export function resolveFileEntryRepositoryBranch(entry: Pick<ReaderFileEntry, "isDirectory" | "repository">): string | null {
+  if (!entry.isDirectory) return null;
+  const repo = entry.repository;
+  if (!repo || typeof repo.name !== "string" || !repo.name || repo.name.length > 16384 || REPOSITORY_NAME_CONTROL_RE.test(repo.name)) {
+    return null;
+  }
+  return formatGitBranchLabel(repo.git) || "分支不可用";
 }
 
 export function formatDiffSectionLabel(section: ReaderDiffSection): string {

@@ -1,6 +1,6 @@
 import { utf8ByteLength } from "../../../../../assets/harness/core/object-capabilities.js";
 import { normalizeAbsoluteMentionPath, normalizeWorkspaceRelativePath } from "../../../../../assets/harness/file-reference.js";
-import { formatDurationMs, nativePngIconData } from "../../../../../assets/harness/format.js";
+import { formatByteSize, formatDurationMs, nativePngIconData } from "../../../../../assets/harness/format.js";
 import { safeInlineImageSource } from "../../engines/markdown/attachments";
 import type {
   KeptAliveHtmlPreviewEntry,
@@ -8,6 +8,7 @@ import type {
   ReaderArchiveEntry,
   ReaderDiffSection,
   ReaderFileContent,
+  ReaderFileEntry,
   ReaderFilePreviewKind,
   ReaderSessionState,
   ReaderTabKind,
@@ -847,6 +848,19 @@ export function collectKeptAliveHtmlPreviewTabs(
     return a.tab.id.localeCompare(b.tab.id);
   });
   return retained;
+}
+
+/**
+ * 格式化文件树与目录预览条目右侧元信息（对齐基线 6072e9be6 session-files.js:625,1721,2040）：
+ * - 文件夹显示“文件夹”，不支持预览文件显示“不支持预览”，其余文件按 KiB/MiB 保留 1 位小数展示字节大小。
+ */
+export function formatFileEntryMetaLabel(entry: Pick<ReaderFileEntry, "isDirectory" | "kind" | "size">): string {
+  if (entry.isDirectory) return "文件夹";
+  if (entry.kind === "unsupported") return "不支持预览";
+  if (typeof entry.size === "number" && Number.isFinite(entry.size) && entry.size >= 0) {
+    return formatByteSize(entry.size, { kiloDecimals: 1 });
+  }
+  return "";
 }
 
 export type { ReaderArchiveData };

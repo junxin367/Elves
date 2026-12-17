@@ -562,7 +562,7 @@ export function WorkspaceReader({
       hasTaskRecordsLoader={Boolean(onLoadTaskRecords)}
       hasTaskDetailLoader={Boolean(onLoadTaskDetail)}
       launcherCapabilities={launcherCapabilities}
-      onReloadTab={(sKey, targetTab, opts) => void loadTabData(sKey, targetTab, opts)}
+      onReloadTab={(sKey, targetTab, opts) => loadTabData(sKey, targetTab, opts)}
       onOpenFile={openFileInScope}
       onOpenHtmlPreview={openHtmlPreviewInScope}
       onOpenDiff={openDiffInScope}

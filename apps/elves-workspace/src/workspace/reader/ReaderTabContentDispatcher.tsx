@@ -47,7 +47,7 @@ export interface ReaderTabContentDispatcherProps {
     scopeKey: string,
     tab: ReaderTab,
     options?: { readonly force?: boolean; readonly window?: ReaderFileWindowRequest; readonly format?: ReaderFileFormatRequest },
-  ) => void;
+  ) => void | Promise<unknown>;
   readonly onOpenFile: (scopeKey: string, path: string, line?: number | null, source?: { sourceThreadId?: string; sourceProjectId?: string }) => void;
   readonly onOpenHtmlPreview: (scopeKey: string, path: string, source?: { sourceThreadId?: string; sourceProjectId?: string }) => void;
   readonly onOpenDiff: (scopeKey: string, entry: ReaderChangeEntry, source?: { sourceThreadId?: string; sourceProjectId?: string }) => void;

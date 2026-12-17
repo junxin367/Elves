@@ -140,11 +140,21 @@ function normalizeDirectoryEntries(rawFiles: unknown): ReaderFileEntry[] {
     const path = asString(rec.path) ?? "";
     const name = asString(rec.name) ?? "";
     if (!path || !name) continue;
+    const rawRepo = rec.repository && typeof rec.repository === "object" ? asRecord(rec.repository) : null;
+    const repoName = rawRepo ? asOptionalString(rawRepo.name) : undefined;
+    const repository = repoName
+      ? {
+          name: repoName,
+          git: (rawRepo?.git as ReaderFileEntry["repository"] extends infer R ? (R extends { git?: infer G } ? G : never) : never) ?? null,
+        }
+      : undefined;
     list.push({
       path,
       name,
       isDirectory: rec.kind === "directory" || rec.isDirectory === true,
+      kind: asOptionalString(rec.kind),
       size: asOptionalNumber(rec.size),
+      repository,
       absolutePath: asString(rec.absolutePath),
     });
   }
@@ -165,7 +175,6 @@ function normalizeFilePreview(raw: Record<string, unknown>, requestedPath: strin
     outsideWorkspace: asBoolean(raw.outsideWorkspace),
     absolutePath: asString(raw.absolutePath),
     pdfTextAvailable: asBoolean(raw.pdfTextAvailable),
-    tableTextAvailable: asBoolean(raw.tableTextAvailable),
   };
   if (kind === "textWindow") {
     const start = asOptionalNumber(raw.start) ?? 0;
@@ -230,7 +239,6 @@ function normalizeFilePreview(raw: Record<string, unknown>, requestedPath: strin
       spreadsheet: {
         sheets: asArray(raw.sheets),
         activeSheetIndex: asOptionalNumber(asRecord(raw.paging).sheet) ?? 0,
-        tableTextAvailable: raw.tableTextAvailable === true,
       },
     };
   }
@@ -246,6 +254,14 @@ function normalizeFilePreview(raw: Record<string, unknown>, requestedPath: strin
         pdfTextMode: isPdf,
         truncated: raw.truncated === true,
       },
+    };
+  }
+  if (kind === "directory") {
+    return {
+      ...base,
+      previewKind: "directory",
+      root: asOptionalString(raw.root),
+      directoryEntries: normalizeDirectoryEntries(raw.files),
     };
   }
   if (kind === "archive") {

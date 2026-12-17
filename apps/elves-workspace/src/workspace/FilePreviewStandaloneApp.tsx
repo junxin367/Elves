@@ -366,7 +366,10 @@ export function FilePreviewStandaloneApp({ hostDeps = {}, initialTarget, classNa
       ) : activeTab.kind === "html-preview" ? (
         <HtmlPreviewView
           tab={activeTab}
-          onOpenSource={() => setHtmlPreviewTabId(null)}
+          onOpenSource={() => {
+            if (activeTabId) store.getState().selectTab(activeTabId, identity.scopeKey);
+            setHtmlPreviewTabId(null);
+          }}
           onReload={() => void controller.openHtmlPreviewTab(identity, activeTab.path, { reloadSeq: (activeTab.htmlPreviewData?.reloadSeq ?? 0) + 1 })}
           onClose={() => {
             store.getState().closeTab(activeTab.id, identity.scopeKey);
@@ -408,7 +411,7 @@ export function FilePreviewStandaloneApp({ hostDeps = {}, initialTarget, classNa
               )
           }
           onToggleLineNumbers={() => store.getState().updateTab(activeTab.id, { showLineNumbers: activeTab.showLineNumbers === false }, identity.scopeKey)}
-          onLoadTextWindow={(req: ReaderFileWindowRequest) => void controller.loadFile(identity, activeTab.id, activeTab.path, { window: req })}
+          onLoadTextWindow={(req: ReaderFileWindowRequest) => controller.loadFile(identity, activeTab.id, activeTab.path, { window: req })}
           onRequestFormat={(req: ReaderFileFormatRequest) => void controller.loadFile(identity, activeTab.id, activeTab.path, { format: req })}
           onOpenHtmlPreview={path => {
             void controller.openHtmlPreviewTab(identity, path).then(nextId => {

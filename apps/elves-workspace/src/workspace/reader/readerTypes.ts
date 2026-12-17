@@ -43,11 +43,20 @@ export interface ReaderFileFormatRequest {
   readonly representation?: "default" | "text";
 }
 
+export interface ReaderFileRepositoryInfo {
+  readonly name?: string;
+  readonly git?: ReaderGitBranchInfo | null;
+}
+
 export interface ReaderFileEntry {
   path: string;
   name: string;
   isDirectory: boolean;
+  /** 后端返回的条目类型（如 directory / file / unsupported），用于文件列表右侧元信息展示 */
+  kind?: string;
   size?: number;
+  /** 子仓库目录的 Git 信息（用于文件夹行右侧紧凑分支胶囊） */
+  repository?: ReaderFileRepositoryInfo | null;
   /** 可选原始绝对路径（用于本机右键复制绝对路径/定位文件夹） */
   absolutePath?: string;
   children?: ReadonlyArray<ReaderFileEntry>;
@@ -137,7 +146,6 @@ export interface ReaderSpreadsheetSheet {
 export interface ReaderSpreadsheetData {
   sheets: ReadonlyArray<ReaderSpreadsheetSheet>;
   activeSheetIndex?: number;
-  tableTextAvailable?: boolean;
 }
 
 export type ReaderDocumentBlock =
@@ -225,7 +233,6 @@ export interface ReaderFileContent {
   unavailableReason?: string;
   unavailableHint?: string;
   pdfTextAvailable?: boolean;
-  tableTextAvailable?: boolean;
   absolutePath?: string;
 }
 

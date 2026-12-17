@@ -49,7 +49,7 @@ interface FixtureControl {
   store: ReturnType<typeof createReaderStore>;
   setAllowHtmlPreview: (next: boolean) => void;
   setPreviewResponder: (fn: (path: string, seq: number) => Promise<ReaderHtmlPreviewContent>) => void;
-  setFileResponder: (fn: (path: string) => Promise<ReaderFileContent>) => void;
+  setFileResponder: (fn: (path: string, ctx?: { window?: unknown }) => Promise<ReaderFileContent>) => void;
   getRevokedLeases: () => Array<{ leaseId: string; previewUrl?: string; reason: string }>;
   getExternalOpens: () => Array<{ path: string; previewUrl?: string }>;
   getPreviewRequests: () => Array<{ path: string; scopeKey: string }>;
@@ -72,7 +72,7 @@ function HtmlPreviewFixtureApp() {
       previewUrl: \`http://elves-preview-${VALID_HEX_40}.localhost:45223/preview/lease-\${seq}/\${filePath}\`,
       reloadSeq: seq,
     }),
-    fileResponder: async (filePath: string): Promise<ReaderFileContent> => ({
+    fileResponder: async (filePath: string, _ctx?: { window?: unknown }): Promise<ReaderFileContent> => ({
       path: filePath,
       text: "<!doctype html><html><body>source</body></html>",
       size: 48,
@@ -126,7 +126,7 @@ function HtmlPreviewFixtureApp() {
             return await stateRef.current.previewResponder(ctx.path, stateRef.current.reloadSeq);
           }}
           onLoadFile={async ctx => {
-            return await stateRef.current.fileResponder(ctx.path);
+            return await stateRef.current.fileResponder(ctx.path, ctx);
           }}
         />
       </div>
@@ -292,7 +292,7 @@ test("HTML 扩展名与隔离预览地址校验严格拦截非法主机和协议
   assert.equal(HTML_PREVIEW_ISOLATED_ORIGIN_SANDBOX, "allow-scripts allow-same-origin allow-forms");
 });
 
-test("本机桌面端 HTML 默认跨源沙箱预览，支持源码切换、行号临时源码、刷新、浏览器打开及租约撤销", async () => {
+test("本机桌面端 HTML 默认跨源隔离预览，统一提供预览/源码切换、刷新及租约撤销（无安全沙盒与浏览器打开按钮）", async () => {
   await withHtmlFixtureBrowser(async ({ cdp }) => {
     // 1) Controller + Store 完整协议链路（外路径透传、刷新撤旧租约、带行号临时源码、切换设备/授权立即撤销）
     const ctrlResult = await evalInPage(
@@ -377,17 +377,23 @@ test("本机桌面端 HTML 默认跨源沙箱预览，支持源码切换、行�
         document.documentElement.dataset.theme = "dark";
         await new Promise(r => setTimeout(r, 30));
         const sameAfterTheme = document.querySelector('[data-reader-view="html-preview"] iframe') === frame1;
-        // 点击刷新签发新租约并撤销旧租约
-        const buttons = [...document.querySelectorAll('[data-reader-view="html-preview"] button')];
-        buttons.find(b => b.textContent?.includes("刷新"))?.click();
+        // 2) 真实 React DOM 验证 sandbox / referrerpolicy / 刷新 / 预览与源码统一分段切换 / 无安全沙盒与浏览器打开 / 主题变化不重建 iframe
+        const previewHost = document.querySelector('[data-reader-view="html-preview"]');
+        const previewText = previewHost?.textContent || "";
+        const buttons = [...(previewHost?.querySelectorAll("button") ?? [])];
+        const hasOpenBrowserBtn = buttons.some(b => b.textContent?.includes("浏览器打开"));
+        const hasSandboxBadge = previewText.includes("安全沙盒");
+        // 点击页头刷新图标按钮签发新租约并撤销旧租约
+        buttons.find(b => b.getAttribute("aria-label") === "刷新预览" || b.textContent?.includes("刷新"))?.click();
         await new Promise(r => setTimeout(r, 80));
         const src2 = document.querySelector('[data-reader-view="html-preview"] iframe')?.getAttribute("src");
-        // 点击浏览器打开回调透传
-        buttons.find(b => b.textContent?.includes("浏览器打开"))?.click();
-        // 点击源码切换打开源码标签
-        buttons.find(b => b.textContent?.trim() === "源码")?.click();
+        // 点击「源码」分段选项打开源码标签
+        const sourceBtn = [...(previewHost?.querySelectorAll("button, [role='radio']") ?? [])].find(b => b.textContent?.trim() === "源码");
+        sourceBtn?.click();
         await new Promise(r => setTimeout(r, 60));
-        const fileViewOpen = Boolean(document.querySelector('[data-reader-view="file"]'));
+        const fileView = document.querySelector('[data-reader-view="file"]');
+        const fileViewOpen = Boolean(fileView);
+        const fileControlsText = [...(fileView?.querySelectorAll("button, [role='radio']") ?? [])].map(b => b.textContent?.trim() || "");
         // 更换授权销毁全部 iframe 并撤销租约
         fx.setAuthEpoch(2);
         await new Promise(r => setTimeout(r, 60));
@@ -398,10 +404,12 @@ test("本机桌面端 HTML 默认跨源沙箱预览，支持源码切换、行�
           src1,
           src2,
           sameAfterTheme,
+          hasOpenBrowserBtn,
+          hasSandboxBadge,
           fileViewOpen,
+          fileControlsText,
           iframesAfterAuth,
           revoked: fx.getRevokedLeases(),
-          externals: fx.getExternalOpens(),
         };
       })()`,
     );
@@ -411,10 +419,23 @@ test("本机桌面端 HTML 默认跨源沙箱预览，支持源码切换、行�
     assert.match(result.src1, /\/preview\/lease-1\/temp\/demo\.html$/);
     assert.match(result.src2, /\/preview\/lease-2\/temp\/demo\.html$/);
     assert.equal(result.sameAfterTheme, true, "主题切换不得重建 HTML 预览 iframe");
+    assert.equal(result.hasOpenBrowserBtn, false, "HTML 预览不再显示浏览器打开按钮");
+    assert.equal(result.hasSandboxBadge, false, "HTML 预览不再显示安全沙盒徽章");
     assert.equal(result.fileViewOpen, true, "点击源码必须打开源码标签");
+    assert.equal(result.fileControlsText.includes("预览"), true, "HTML 源码态应提供与 MD 一致的预览选项");
+    assert.equal(result.fileControlsText.includes("源码"), true, "HTML 源码态应提供与 MD 一致的源码选项");
+    assert.equal(
+      result.fileControlsText.some(t => t.includes("沙盒预览")),
+      false,
+      "HTML 源码态不得显示沙盒预览按钮",
+    );
+    assert.equal(result.fileControlsText.includes("行号"), false, "文件源码态不得显示行号开关按钮");
+    assert.equal(
+      result.fileControlsText.some(t => t === "复制" || t.includes("复制路径")),
+      false,
+      "文件源码态不得显示复制/复制路径按钮",
+    );
     assert.equal(result.iframesAfterAuth, 0, "授权变化后必须彻底销毁 iframe");
-    assert.equal(result.externals.length, 1);
-    assert.equal(result.externals[0].path, "temp/demo.html");
     assert.ok(result.revoked.some(r => r.leaseId === "lease-1" && r.reason === "lease-replaced"));
     assert.ok(result.revoked.some(r => r.leaseId === "lease-2" && r.reason === "auth-changed"));
   });
@@ -433,10 +454,11 @@ test("非桌面端打开 HTML 保持源码模式且绝不请求 HTML 预览租�
         await new Promise(r => setTimeout(r, 80));
         const fileView = document.querySelector('[data-reader-view="file"]');
         const iframeCount = document.querySelectorAll("iframe").length;
-        const buttonsText = [...(fileView?.querySelectorAll("button") ?? [])].map(b => b.textContent?.trim() || "");
+        const buttonsText = [...(fileView?.querySelectorAll("button, [role='radio']") ?? [])].map(b => b.textContent?.trim() || "");
         return {
           hasFileView: Boolean(fileView),
           iframeCount,
+          hasPreviewToggle: buttonsText.includes("预览"),
           hasSandboxBtn: buttonsText.some(t => t.includes("沙盒预览")),
           hasOpenBrowserBtn: buttonsText.some(t => t.includes("浏览器打开")),
           previewRequests: fx.getPreviewRequests().length,
@@ -446,37 +468,69 @@ test("非桌面端打开 HTML 保持源码模式且绝不请求 HTML 预览租�
 
     assert.equal(result.hasFileView, true);
     assert.equal(result.iframeCount, 0);
-    assert.equal(result.hasSandboxBtn, false, "非桌面端应隐藏沙盒预览切换按钮");
+    assert.equal(result.hasPreviewToggle, false, "非桌面端应隐藏 HTML 预览切换选项");
+    assert.equal(result.hasSandboxBtn, false, "非桌面端不得显示沙盒预览按钮");
     assert.equal(result.hasOpenBrowserBtn, false);
     assert.equal(result.previewRequests, 0, "非桌面端绝不能请求 HTML 预览租约接口");
   });
 });
 
-test("超过 4 MiB 的大 HTML 降级为分块源码并展示引导提示与浏览器打开按钮", async () => {
+test("超过 4 MiB 的大 HTML 直接展示源码且无分窗按钮条与 4 MiB 提示条，滚动至底部自动加载并无缝拼接下一段", async () => {
   await withHtmlFixtureBrowser(async ({ cdp }) => {
     const result = await evalInPage(
       cdp,
       `(async () => {
         const fx = window.__htmlPreviewFixture;
-        fx.setFileResponder(async path => ({
-          path,
-          text: "<!doctype html>\\n<div>huge</div>",
-          size: 5 * 1024 * 1024,
-          totalBytes: 5 * 1024 * 1024,
-          windowStart: 0,
-          windowEnd: 1024,
-          truncated: true,
-        }));
+        const windowReqs = [];
+        const makeLines = (prefix, count) =>
+          Array.from({ length: count }, (_, idx) => \`<div>\${prefix}-\${idx + 1}</div>\`).join("\\n");
+        fx.setFileResponder(async (path, ctx) => {
+          const reqWin = ctx?.window || null;
+          if (reqWin) windowReqs.push(reqWin);
+          if (reqWin?.direction === "next" && reqWin?.offset === 262144) {
+            return {
+              path,
+              text: "\\n" + makeLines("chunk2", 80),
+              size: 5 * 1024 * 1024,
+              totalBytes: 5 * 1024 * 1024,
+              windowStart: 262144,
+              windowEnd: 524288,
+              windowFirst: 0,
+              fileVersion: "huge-html-v1",
+              truncated: true,
+            };
+          }
+          return {
+            path,
+            text: "<!doctype html>\\n" + makeLines("chunk1", 79),
+            size: 5 * 1024 * 1024,
+            totalBytes: 5 * 1024 * 1024,
+            windowStart: 0,
+            windowEnd: 262144,
+            windowFirst: 0,
+            fileVersion: "huge-html-v1",
+            truncated: true,
+          };
+        });
         fx.store.getState().setActiveSessionScope("thread:huge-html");
         fx.store.getState().openTab({ kind: "file", path: "temp/huge.html" }, "thread:huge-html");
-        await new Promise(r => setTimeout(r, 80));
+        await new Promise(r => setTimeout(r, 120));
         const fileView = document.querySelector('[data-reader-view="file"]');
         const statusText = fileView?.querySelector(".session-tools-status")?.textContent || "";
         const hasWindowBar = Boolean(fileView?.querySelector('[data-reader-text-window-bar="true"]'));
-        const buttons = [...(fileView?.querySelectorAll("button") ?? [])];
+        const buttons = [...(fileView?.querySelectorAll("button, [role='radio']") ?? [])];
         const openBrowserBtn = buttons.find(b => b.textContent?.includes("浏览器打开"));
         const sandboxBtn = buttons.find(b => b.textContent?.includes("沙盒预览"));
-        openBrowserBtn?.click();
+        const previewToggle = buttons.find(b => b.textContent?.trim() === "预览");
+        const initialReqCount = windowReqs.length;
+        const scroller = fileView?.querySelector(".overflow-auto");
+        if (scroller) {
+          scroller.scrollTop = scroller.scrollHeight - scroller.clientHeight;
+          scroller.dispatchEvent(new Event("scroll"));
+        }
+        await new Promise(r => setTimeout(r, 140));
+        const tabAfter = fx.store.getState().sessions["thread:huge-html"]?.tabs?.find(t => t.path === "temp/huge.html");
+        const mergedLines = (tabAfter?.fileData?.text || "").split("\\n");
         return {
           iframeCount: document.querySelectorAll("iframe").length,
           previewRequests: fx.getPreviewRequests().length,
@@ -484,20 +538,117 @@ test("超过 4 MiB 的大 HTML 降级为分块源码并展示引导提示与浏�
           statusText,
           hasOpenBrowserBtn: Boolean(openBrowserBtn),
           hasSandboxBtn: Boolean(sandboxBtn),
-          externals: fx.getExternalOpens(),
+          hasPreviewToggle: Boolean(previewToggle),
+          initialReqCount,
+          windowReqs,
+          mergedWindowStart: tabAfter?.fileData?.windowStart ?? -1,
+          mergedWindowEnd: tabAfter?.fileData?.windowEnd ?? -1,
+          mergedLineCount: mergedLines.length,
+          containsChunk2: Boolean(tabAfter?.fileData?.text?.includes("chunk2-80")),
         };
       })()`,
     );
 
     assert.equal(result.iframeCount, 0);
     assert.equal(result.previewRequests, 0);
-    assert.equal(result.hasWindowBar, true, "超过 4 MiB 应展示分窗源码导航条");
-    assert.match(result.statusText, /4 MiB/);
-    assert.match(result.statusText, /浏览器打开/);
-    assert.equal(result.hasOpenBrowserBtn, true);
+    assert.equal(result.hasWindowBar, false, "超过 4 MiB 不再展示手动分窗按钮条");
+    assert.equal(result.statusText, "", "超过 4 MiB 不再展示 4 MiB 超限提示条");
+    assert.equal(result.hasOpenBrowserBtn, false, "超大 HTML 源码页不再显示浏览器打开按钮");
     assert.equal(result.hasSandboxBtn, false);
-    assert.equal(result.externals.length, 1);
-    assert.equal(result.externals[0].path, "temp/huge.html");
+    assert.equal(result.hasPreviewToggle, false, "超过 4 MiB 降级为源码时应隐藏预览切换");
+    assert.equal(result.initialReqCount, 0, "初始有足够滚动高度时不得提前触发下一段加载");
+    assert.equal(result.windowReqs.length, 1, "滚动到底部应自动触发一次 next 请求");
+    assert.equal(result.windowReqs[0].direction, "next");
+    assert.equal(result.windowReqs[0].offset, 262144);
+    assert.equal(result.windowReqs[0].version, "huge-html-v1");
+    assert.equal(result.windowReqs[0].mode, "append");
+    assert.equal(result.mergedWindowStart, 0);
+    assert.equal(result.mergedWindowEnd, 524288);
+    assert.equal(result.mergedLineCount, 160);
+    assert.equal(result.containsChunk2, true);
+  });
+});
+
+test("超过 4 MiB 的大日志默认打开末尾并滚至底部，向上滚动自动加载更早分段且保持视口不跳动", async () => {
+  await withHtmlFixtureBrowser(async ({ cdp }) => {
+    const result = await evalInPage(
+      cdp,
+      `(async () => {
+        const fx = window.__htmlPreviewFixture;
+        const windowReqs = [];
+        const makeLogLines = (prefix, count) =>
+          Array.from({ length: count }, (_, idx) => \`2026-12-17T04:00:\${String(idx).padStart(2, "0")}Z INFO \${prefix}-\${idx + 1}\`).join("\\n");
+        const TOTAL = 5 * 1024 * 1024;
+        const CHUNK = 256 * 1024;
+        fx.setFileResponder(async (path, ctx) => {
+          const reqWin = ctx?.window || null;
+          if (reqWin) windowReqs.push(reqWin);
+          if (reqWin?.direction === "prev" && reqWin?.offset === TOTAL - CHUNK) {
+            return {
+              path,
+              text: makeLogLines("earlier", 80) + "\\n",
+              size: TOTAL,
+              totalBytes: TOTAL,
+              windowStart: TOTAL - CHUNK * 2,
+              windowEnd: TOTAL - CHUNK,
+              windowFirst: 0,
+              fileVersion: "big-log-v1",
+              truncated: true,
+            };
+          }
+          return {
+            path,
+            text: makeLogLines("tail", 80),
+            size: TOTAL,
+            totalBytes: TOTAL,
+            windowStart: TOTAL - CHUNK,
+            windowEnd: TOTAL,
+            windowFirst: 0,
+            fileVersion: "big-log-v1",
+            truncated: true,
+          };
+        });
+        fx.store.getState().setActiveSessionScope("thread:big-log");
+        fx.store.getState().openTab({ kind: "file", path: "logs/runtime.log" }, "thread:big-log");
+        await new Promise(r => setTimeout(r, 140));
+        const fileView = document.querySelector('[data-reader-view="file"]');
+        const scroller = fileView?.querySelector(".overflow-auto");
+        const initialScrollTop = scroller?.scrollTop ?? 0;
+        const initialScrollHeight = scroller?.scrollHeight ?? 0;
+        const initialClientHeight = scroller?.clientHeight ?? 0;
+        const initialReqCount = windowReqs.length;
+        if (scroller) {
+          scroller.scrollTop = 40;
+          scroller.dispatchEvent(new Event("scroll"));
+        }
+        await new Promise(r => setTimeout(r, 160));
+        const tabAfter = fx.store.getState().sessions["thread:big-log"]?.tabs?.find(t => t.path === "logs/runtime.log");
+        return {
+          hasWindowBar: Boolean(fileView?.querySelector('[data-reader-text-window-bar="true"]')),
+          initialScrollTop,
+          initialScrollHeight,
+          initialClientHeight,
+          initialReqCount,
+          windowReqs,
+          scrollTopAfterPrepend: scroller?.scrollTop ?? 0,
+          mergedWindowStart: tabAfter?.fileData?.windowStart ?? -1,
+          mergedWindowEnd: tabAfter?.fileData?.windowEnd ?? -1,
+          containsEarlier: Boolean(tabAfter?.fileData?.text?.includes("earlier-1")),
+          containsTail: Boolean(tabAfter?.fileData?.text?.includes("tail-80")),
+        };
+      })()`,
+    );
+
+    assert.equal(result.hasWindowBar, false, "大日志不得展示手动分窗按钮条");
+    assert.equal(result.initialReqCount, 0, "首次末尾打开自动滚底期间不得误触发 prev 请求");
+    assert.ok(result.initialScrollTop > 0, "大日志默认打开末尾时应自动滚至底部展示最新行");
+    assert.equal(result.windowReqs.length, 1, "向上滚至顶部附近应自动触发一次 prev 请求");
+    assert.equal(result.windowReqs[0].direction, "prev");
+    assert.equal(result.windowReqs[0].mode, "prepend");
+    assert.equal(result.windowReqs[0].version, "big-log-v1");
+    assert.equal(result.containsEarlier, true);
+    assert.equal(result.containsTail, true);
+    assert.ok(result.scrollTopAfterPrepend > 500, `前置加载 80 行后应自动补偿 scrollTop 防止视口跳动，实际 scrollTop=${result.scrollTopAfterPrepend}`);
   });
 });
 
@@ -552,7 +703,7 @@ test("HTML 预览租约签发失败时显示错误降级操作，支持重试恢
     assert.match(result.errText1, /不允许在 HTML 预览中访问该路径/);
     assert.equal(result.hasRetry, true);
     assert.equal(result.hasSource, true);
-    assert.equal(result.hasBrowser, true);
+    assert.equal(result.hasBrowser, false, "错误降级卡片不再显示浏览器打开按钮");
     assert.match(result.recoveredFrameSrc, /\/preview\/recovered-\d+\/temp\/demo\.html$/);
     assert.match(result.sourceText, /source fallback/);
   });
