@@ -168,6 +168,7 @@ pub use service::{
     prepare_shutdown as prepare_service_shutdown,
     prepare_shutdown_status as prepare_service_shutdown_status, rollback_relaunch_service_detach,
     run as run_service, set_service_executable, stop_clients_for_installer,
+    supervise_desktop_service,
 };
 use zrok_tunnel::ZrokTunnelService;
 

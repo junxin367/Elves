@@ -245,7 +245,7 @@ export async function api(
       run: executeTransport,
     });
     if (isMutatingRequest || (path.startsWith("/api/receipts/") && result?.state && result.state !== "pending")) bumpReadMutationEpoch();
-    if (path === "/api/session" && result?.device?.id) {
+    if (path === "/api/session" && result?.device?.id && !signal?.aborted) {
       activateRemoteChannels(result.device.id);
       // 冷启动会建立新的事件基线，尚未完成的采集请求由原有状态轮询补达。
       if (result.diagnosticsRequest)
@@ -259,7 +259,17 @@ export async function api(
       bumpReadMutationEpoch();
     }
     // 仅真正的 Elves 设备/本机授权 401 才触发重新登录；下游模型 CLI 未登录（424 / backendAuthRequired）绝不能踢出设备会话。
-    if (error.code === 401 && !error.backendAuthRequired && !error.secondaryChannel && !path.endsWith("/connect") && session && deviceId === session.device.id)
+    // 续签使旧请求失效；同名设备重新创建后，旧 401 也不能再次中断新的授权。
+    if (
+      error.code === 401 &&
+      !signal?.aborted &&
+      !error.backendAuthRequired &&
+      !error.secondaryChannel &&
+      !path.endsWith("/connect") &&
+      session &&
+      deviceId === session.device.id &&
+      deviceCreatedAtMs === (session.device.createdAtMs ?? null)
+    )
       requireAuthentication();
     if (error.notSubmitted) throw error;
     if (timedOut && actionTimeout)

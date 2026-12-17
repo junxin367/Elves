@@ -24,6 +24,7 @@ export interface ConversationRuntimeBundle {
   readonly conversation: ConversationController;
   readonly composer: ComposerController;
   readonly approval: ApprovalController;
+  readonly recoverReceipts: () => Promise<void>;
   readonly dispose: () => void;
 }
 
@@ -34,6 +35,7 @@ export interface ConversationRuntimeBundle {
 export function createConversationRuntimeBundle(options: ConversationRuntimeBundleOptions): ConversationRuntimeBundle {
   let authRef: AuthController | null = null;
   let composerRef: ComposerController | null = null;
+  let recovery: Promise<void> | null = null;
 
   const wiredTransport: ConversationTransportDeps = {
     ...options.transport,
@@ -51,6 +53,9 @@ export function createConversationRuntimeBundle(options: ConversationRuntimeBund
     transport: wiredTransport,
     onAfterAuthReset: context => {
       composerRef?.clearCaches();
+      recovery = null;
+      approval.dispose();
+      conversation.resetForAuthChange();
       options.auth?.onAfterAuthReset?.(context);
     },
   });
@@ -77,6 +82,20 @@ export function createConversationRuntimeBundle(options: ConversationRuntimeBund
     conversation,
     composer,
     approval,
+    recoverReceipts: () => {
+      if (recovery) return recovery;
+      // 同一窗口同步信号合并；每类只读查询独立结算，一个实例失败不阻断其他实例。
+      const run = Promise.allSettled([
+        composer.recoverPendingSends(approval.verifySteerQueuedReceipt),
+        approval.recoverPendingActions(),
+        approval.recoverAsyncQuestionReceipts(),
+        conversation.recoverPendingCompactions(),
+      ]).then(() => {
+        if (recovery === run) recovery = null;
+      });
+      recovery = run;
+      return run;
+    },
     dispose: () => {
       approval.dispose();
       composer.dispose();

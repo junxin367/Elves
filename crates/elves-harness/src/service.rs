@@ -14,6 +14,11 @@ use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+mod supervisor;
+pub use supervisor::supervise_desktop_service;
+
+static START_SERVICE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 const ENDPOINT_FILE: &str = "harness-service.json";
 const LOCK_FILE: &str = "harness-service.lock";
 // 协议 13 新增本机 /admin/diagnostics 只读巡检与受控单会话在线维护模式；新客户端必须更换旧后台。
@@ -1219,7 +1224,7 @@ fn claude_execution_active(directory: &Path) -> bool {
         })
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Endpoint {
     protocol_version: u32,
@@ -1457,6 +1462,7 @@ pub async fn ensure_running() -> anyhow::Result<()> {
 }
 
 async fn ensure_running_endpoint() -> anyhow::Result<Endpoint> {
+    let _starting = START_SERVICE.lock().await;
     let directory = crate::paths::default_app_state_dir();
     retire_obsolete_service(&directory).await?;
     if let Some(endpoint) = active_endpoint(&directory).await? {
@@ -1466,18 +1472,30 @@ async fn ensure_running_endpoint() -> anyhow::Result<Endpoint> {
         adopt_running_service_pid(endpoint.process_id);
         return Ok(endpoint);
     }
-    let available = acquire_service_lock(&directory)?;
+    let command = acquire_service_lock(&directory)?
+        .map(|_| service_command())
+        .transpose()?;
+    start_or_wait(&directory, command).await
+}
+
+fn service_command() -> anyhow::Result<std::process::Command> {
+    // 用户要求单客户端安装，独立后台由客户端自身承载，不再依赖管理器程序。
+    let program = SERVICE_EXECUTABLE.get().cloned().unwrap_or_else(|| {
+        std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("elves.exe"))
+    });
+    anyhow::ensure!(program.is_file(), "未找到 Elves 程序，无法启动Harness 后台");
+    let mut command = crate::process::hidden_command(program);
+    command.arg("--harness-service");
+    Ok(command)
+}
+
+async fn start_or_wait(
+    directory: &Path,
+    command: Option<std::process::Command>,
+) -> anyhow::Result<Endpoint> {
     #[allow(unused_mut)]
-    let mut child = if available.is_some() {
-        drop(available);
-        // 用户要求单客户端安装，独立后台由客户端自身承载，不再依赖管理器程序。
-        let program = SERVICE_EXECUTABLE.get().cloned().unwrap_or_else(|| {
-            std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("elves.exe"))
-        });
-        anyhow::ensure!(program.is_file(), "未找到 Elves 程序，无法启动Harness 后台");
-        let mut command = crate::process::hidden_command(program);
+    let mut child = if let Some(mut command) = command {
         command
-            .arg("--harness-service")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -1530,7 +1548,7 @@ async fn ensure_running_endpoint() -> anyhow::Result<Endpoint> {
     // 启动初期使用前快后慢退避轮询（15 -> 25 -> 50 -> 100ms），减少服务刚就绪后的平均量化等待。
     let mut poll_ms = 15u64;
     while Instant::now() < deadline {
-        if let Some(endpoint) = active_endpoint(&directory).await? {
+        if let Some(endpoint) = active_endpoint(directory).await? {
             #[cfg(windows)]
             if let Some(guard) = startup_job_guard.as_mut() {
                 guard.armed = false;
@@ -1717,7 +1735,11 @@ pub(super) async fn request_or_start(action: &str, payload: Value) -> anyhow::Re
     anyhow::ensure!(supported_action(action), "不支持的远程管理操作");
     // 直接复用 ensure_running_endpoint 返回的已验活端点发请求，消灭冗余的二次 /health 与文件读取。
     let endpoint = ensure_running_endpoint().await?;
-    request(&endpoint, action, &payload).await
+    let response = request(&endpoint, action, &payload).await?;
+    if action == "desktopBootstrap" && response["url"].is_string() {
+        supervisor::observe(&crate::paths::default_app_state_dir(), endpoint);
+    }
+    Ok(response)
 }
 
 fn authorized(headers: &HeaderMap, endpoint: &Endpoint) -> bool {
@@ -2412,6 +2434,36 @@ mod tests {
         assert!(authorized(&headers, &endpoint));
         headers.insert(header::ORIGIN, "http://127.0.0.1:12345".parse().unwrap());
         assert!(!authorized(&headers, &endpoint));
+    }
+
+    #[tokio::test]
+    async fn supervisor_only_recovers_an_unexpected_exit_of_the_bound_service() {
+        let directory = test_directory();
+        let path = directory.path();
+        let (_, _, reserved) = write_isolated_service_settings(path);
+        let (mut child, stderr) = spawn_runtime_worker(path, reserved);
+        let endpoint = wait_for_worker_endpoint(path, &mut child, &stderr).await;
+        let bound = supervisor::BoundService::new(endpoint.clone()).unwrap();
+        assert!(!bound.exited());
+        assert!(!bound.can_restart(path, true));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(bound.exited());
+        assert!(!bound.can_restart(path, false));
+        let lock = acquire_service_lock(path).unwrap().unwrap();
+        assert!(!bound.can_restart(path, true));
+        drop(lock);
+        assert!(bound.can_restart(path, true));
+        let next = start_or_wait(path, Some(test_command("runtime_worker", path)))
+            .await
+            .unwrap();
+        assert!(!bound.can_restart(path, true));
+        let replacement = supervisor::BoundService::new(next.clone()).unwrap();
+        request_and_wait_for_shutdown(&next, "test_exit")
+            .await
+            .unwrap();
+        assert!(replacement.exited());
+        assert!(!replacement.can_restart(path, true));
     }
 
     #[tokio::test]

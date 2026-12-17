@@ -8,6 +8,7 @@ import {
   getConnected,
   getNativeConnectionVersion,
   getPageLeaving,
+  noteCodexAvailability,
   session,
   setConnected,
   setSession,
@@ -20,6 +21,7 @@ import {
   checkThreadDeletion,
   recoveryGeneration,
   reloadScheduledMessages,
+  recoverWorkspace,
   resumePendingGoalEditReceipts,
   retireScheduledMessageRead,
   scheduleRelatedOperationCheck,
@@ -66,6 +68,7 @@ import {
   setConnectionRouteSignature,
   setConnectionRtt,
   setSessionRequest,
+  setStream,
   stream,
 } from "./connection-state";
 import { stopRelatedSessionTimers } from "./related-state";
@@ -200,6 +203,40 @@ export function hasRecentStreamActivity(source: any, now = Date.now()): boolean 
   return source?.readyState === EventSource.OPEN && typeof at === "number" && at > 0 && now >= at && now - at < 30000;
 }
 
+// 物理连接的重试归 channels.js；本窗口仅依据当前授权、事件流和网络事实投影状态。
+// 后端健康事件永远不能让一条尚未通过 streamReady 的连接变为在线。
+export function bindConnectionStream(source: any) {
+  setStream(source);
+  setTransportConnected(null);
+  renderConnectionIndicator();
+}
+
+export function observeStreamActivity() {
+  if (connectionReconnecting && stream?.readyState === EventSource.OPEN && isNetworkOnline() && !connectionOfflinePending) clearConnectionGrace();
+}
+
+export function observeStreamOpen() {
+  if (!session || getPageLeaving() || stream?.readyState !== EventSource.OPEN || !isNetworkOnline() || connectionOfflinePending) return false;
+  setConnection(backendAvailable(), { transport: true });
+  return true;
+}
+
+export function observeBackendAvailability(available: boolean) {
+  noteCodexAvailability(available);
+  // 实例探活与传输的生命周期独立，宽限期内不要取消真实断流的到期判定。
+  if (isTransportConnected() && !connectionReconnecting) {
+    syncConnectionForActiveBackend();
+    void syncConnectionState(stream, { reason: "backend-change" }).catch(() => {});
+  }
+}
+
+export function observeStreamLoss(reason: string, disconnected: boolean) {
+  const graceMs = reason === "offline" ? CONNECTION_OFFLINE_GRACE_MS : CONNECTION_FLUCTUATION_GRACE_MS;
+  if (stream?.readyState !== EventSource.CLOSED && beginConnectionGrace({ reason, graceMs })) return true;
+  if (disconnected) setConnection(false);
+  return false;
+}
+
 // 测速、前台恢复和轮询失败都不能推翻活跃的实时流。无活动证据时先验活，宽限到期不循环续期。
 export function handleSessionProbeFailure(source: any, error: any, reason: string): boolean {
   if (error?.code === 401 && !error.backendAuthRequired && !error.secondaryChannel) {
@@ -285,7 +322,7 @@ export async function refreshConnectedSession(source: any = stream): Promise<any
   // 事件通道可能先于网页请求线路恢复；等待测速清除旧退避后再补读。
   const applied: any = await syncConnectionState(source);
   if (!applied) return false;
-  await refreshAll({ fresh: true });
+  if (!recoverWorkspace(true)) await refreshAll({ fresh: true });
   return true;
 }
 export function setConnection(value?: any, { transport = undefined }: any = {}): any {
@@ -412,8 +449,8 @@ export function beginConnectionGrace({
   if (shouldArmTimer) {
     clearTimeout(connectionOfflineGraceTimer);
     setConnectionGraceDeadline(nextDeadline);
-    const expectedDeviceId: any = session.device.id;
-    const expectedNative: any = getNativeConnectionVersion();
+    // 断流宽限属于设备授权和传输周期。Codex 健康事件只淘汰旧 HTTP 结果，不能使到期判断失效。
+    const expectedScope = privateInputScope(session);
     const expectedCycle: any = connectionCycleVersion;
     setConnectionOfflineGraceTimer(
       setTimeout(
@@ -425,8 +462,7 @@ export function beginConnectionGrace({
           if (
             getPageLeaving() ||
             !session ||
-            session.device.id !== expectedDeviceId ||
-            getNativeConnectionVersion() !== expectedNative ||
+            privateInputScope(session) !== expectedScope ||
             connectionCycleVersion !== expectedCycle ||
             !connectionReconnecting
           )

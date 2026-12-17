@@ -2288,6 +2288,13 @@ pub fn run() -> anyhow::Result<()> {
             });
 
             start_local_proxy_supervisor_if_applicable();
+            let client = app_handle.clone();
+            tauri::async_runtime::spawn(elves_harness::supervise_desktop_service(move || {
+                !client
+                    .state::<Arc<MacClientState>>()
+                    .exiting
+                    .load(Ordering::Acquire)
+            }));
             start_local_bootstrap(app_handle);
             Ok(())
         })

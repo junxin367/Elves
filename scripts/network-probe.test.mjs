@@ -812,6 +812,9 @@ test("Harness 实时流断开后，成功的手动或后台 HTTP 探测既不打
     await lifecycle.refreshConnectionFromIndicator();
     assert.equal(cs.connectionReconnecting, true);
     assert.equal(coreState.getTransportConnected(), true);
+    // 实例健康通知会让旧 HTTP 快照失效，但不能撤销这条 WS 的断线截止时间。
+    connection.observeBackendAvailability(false);
+    connection.observeBackendAvailability(true);
     await clock.advance(2999);
     await connection.syncConnectionState(stream);
     assert.equal(cs.connectionReconnecting, true);
@@ -924,6 +927,41 @@ test("本机页面在离线事件和宽限期后仍按实际 Harness 通道判�
   });
 });
 
+test("Windows 自动恢复与用户唤醒合并探活，只处理本机客户端，复用既有在线连接", async () => {
+  for (const isElvesClient of [false, true]) {
+    await withConnectionLifecycleHarness({ loadPageLifecycle: true, createdAtMs: 1, isElvesClient }, async h => {
+      Object.assign(h.location, { hostname: "127.0.0.1", protocol: "http:" });
+      const changes = [];
+      const source = { readyState: 1, hasContinuousCursor: true, noteNetworkChange: opts => changes.push(opts) };
+      h.cs.setStream(source);
+      h.pageLifecycle.installPageLifecycle();
+      for (const cb of h.winListeners.get("elves:system-resume")) {
+        cb();
+        await h.clock.advance(200);
+        cb();
+      }
+      await h.clock.advance(200);
+      assert.equal(changes.filter(opts => opts.reason === "route-change").length, isElvesClient ? 1 : 0);
+      assert.equal(h.cs.stream, source);
+      assert.equal(h.coreState.getTransportConnected(), true);
+    });
+  }
+});
+
+test("主通道首帧撤权直接交给授权控制器，不先报在线或丢弃撤权", async () => {
+  await withChannelsHarness(async h => {
+    const stream = h.channels.createChannelEventStream();
+    const events = [];
+    stream.onmessage = event => events.push(JSON.parse(event.data).method);
+    await h.clock.flushMicrotasks();
+    h.sockets[0].open();
+    h.sockets[0].emitJson({ method: "remote/unauthorized" });
+    assert.deepEqual(events, ["remote/unauthorized"]);
+    assert.equal(stream.readyState, 0);
+    stream.close();
+  });
+});
+
 test("手机端短暂 offline (<1.2s) 切回 online 不拆活连接，通过 ping/pong 验活保持零断连", async () => {
   await withChannelsHarness(async h => {
     const stream = h.channels.createChannelEventStream();
@@ -969,6 +1007,100 @@ test("手机端短暂 offline (<1.2s) 切回 online 不拆活连接，通过 pin
     assert.equal(h.sockets.length, 1, "活连接不无谓重建");
     assert.equal(stream.readyState, 1);
     stream.close();
+  });
+});
+
+test("Harness 同一缺口日志两次无进展后只要求一次快照，保留连接并继续消费", async () => {
+  await withChannelsHarness(async h => {
+    const { stream, ws } = await openReadyStream(h);
+    const methods = [];
+    stream.onmessage = event => methods.push(JSON.parse(event.data).method);
+    let reads = 0;
+    h.setFetch(async () => {
+      reads++;
+      return Response.json({ method: "remote/streamReady", channelEpoch: "epoch-1", cursor: 1, events: [] });
+    });
+    ws.emitJson({ method: "turn/started", channelEpoch: "epoch-1", channelSequence: 3 });
+    for (let i = 0; i < 8; i++) {
+      await h.clock.advance(1000);
+      await h.clock.flushMicrotasks();
+    }
+    assert.equal(reads, 2);
+    ws.emitJson({ method: "turn/completed", channelEpoch: "epoch-1", channelSequence: 4 });
+    assert.deepEqual(methods, ["remote/resync", "turn/completed"]);
+    assert.equal(stream.readyState, 1);
+    stream.close();
+  });
+});
+
+test("Harness 握手拒绝嵌套握手和跨代回放，不投递错误事件", async () => {
+  for (const invalid of [
+    { method: "remote/streamReady", channelEpoch: "server", cursor: 1, channelSequence: 1, events: [] },
+    { method: "turn/started", channelEpoch: "older", channelSequence: 1 },
+  ]) {
+    await withChannelsHarness(async h => {
+      const stream = h.channels.createChannelEventStream();
+      const methods = [];
+      stream.onmessage = event => methods.push(JSON.parse(event.data).method);
+      await h.clock.flushMicrotasks();
+      h.sockets[0].open();
+      h.sockets[0].emitJson({ method: "remote/streamReady", channelEpoch: "server", cursor: 0, events: [invalid] });
+      assert.equal(stream.readyState, 0);
+      assert.deepEqual(methods, []);
+      stream.close();
+    });
+  }
+});
+
+test("Harness 补读返回其他服务的日志时不切换在线 WS 的代次，后续合法帧仍能应用", async () => {
+  await withChannelsHarness(async h => {
+    const { stream, ws } = await openReadyStream(h);
+    const applied = [];
+    stream.onmessage = event => applied.push(JSON.parse(event.data).method);
+    h.setFetch(async () =>
+      Response.json({
+        method: "remote/streamReady",
+        channelEpoch: "retired",
+        cursor: 0,
+        reset: true,
+        events: [{ method: "stale/event", channelEpoch: "retired", channelSequence: 1 }],
+      }),
+    );
+    ws.emitJson({ method: "turn/started", channelEpoch: "epoch-1", channelSequence: 3 });
+    await h.clock.advance(500);
+    await h.clock.flushMicrotasks();
+    ws.emitJson({ method: "turn/completed", channelEpoch: "epoch-1", channelSequence: 4 });
+    assert.deepEqual(applied, ["remote/resync", "turn/completed"]);
+    assert.equal(stream.readyState, 1);
+    stream.close();
+  });
+});
+
+test("Harness 连接监督：首帧确认、短连接保留退避、稳定 30 秒才重新从 500ms 开始", async () => {
+  await withChannelsHarness(async h => {
+    const stream = h.channels.createChannelEventStream();
+    const ready = { method: "remote/streamReady", channelEpoch: "supervised", cursor: 0, events: [] };
+    await h.clock.flushMicrotasks();
+    for (const [index, delay] of [500, 1000, 2000, 4000, 8000, 10000, 500].entries()) {
+      const ws = h.sockets[index];
+      ws.open();
+      assert.equal(stream.readyState, 0, "HTTP 101 还不能证明实时流就绪");
+      ws.emitJson(ready);
+      assert.equal(stream.readyState, 1);
+      if (index === 6) await h.clock.advance(30000);
+      ws.onerror();
+      stream.noteNetworkChange({ reason: "resume-open", online: true });
+      await h.clock.advance(delay - 1);
+      assert.equal(h.sockets.length, index + 1, "重复探测不得击穿退避");
+      await h.clock.advance(1);
+      assert.equal(h.sockets.length, index + 2);
+    }
+    h.sockets.at(-1).open();
+    h.sockets.at(-1).emitJson({ method: "remote/heartbeat" });
+    assert.equal(stream.readyState, 0, "普通心跳不得顶替握手");
+    stream.close();
+    await h.clock.advance(30000);
+    assert.equal(h.sockets.length, 8);
   });
 });
 
@@ -1106,7 +1238,7 @@ test("第 1 轮回归：Read-Over-WS 收到无关帧后自重挂 5s 探活、wat
     assert.equal(h.diagnostics.filter(d => d.name === "socket.timeout" && d.fields.reason === "socket-open-timeout").length, 0);
 
     // 4) Android 原生显式传 online:false 但 WebView navigator.onLine 滞后为 true，1.2s 到期必须真实断开而非反转成 online:true
-    await h.clock.advance(500);
+    await h.clock.advance(1000); // 第二次闪断，上一条流只稳定了 20 秒。
     const ws3 = h.sockets[2];
     ws3.open();
     ws3.emitJson({ method: "remote/streamReady", channelEpoch: "ep-1", cursor: 1, reset: false, events: [], pingSupported: true });

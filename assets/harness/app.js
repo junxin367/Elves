@@ -58,14 +58,17 @@ function subscribeWorkspaceEvents(listener, bindStream) {
   };
   stream.onfluctuation = event => listener({ method: "remote/fluctuation", params: { reason: event?.reason } });
   stream.onmessage = event => {
+    let payload;
     try {
-      const payload = typeof event?.data === "string" ? JSON.parse(event.data) : event?.data;
-      if (!payload || typeof payload !== "object") return;
-      if (handleRemoteChannelEvent(payload)) return;
-      listener(payload);
+      payload = typeof event?.data === "string" ? JSON.parse(event.data) : event?.data;
     } catch {
-      /* 忽略无法解析的事件帧 */
+      listener({ method: "remote/resync" });
+      return;
     }
+    if (!payload || typeof payload.method !== "string") return;
+    // 配置事件也占全局序号，窗口必须知道它已消费，不能在此吞掉下一帧的前序证据。
+    handleRemoteChannelEvent(payload);
+    listener(payload);
   };
   stream.onerror = event => {
     listener({ method: "remote/disconnected", params: { reason: event?.reason || "" } });

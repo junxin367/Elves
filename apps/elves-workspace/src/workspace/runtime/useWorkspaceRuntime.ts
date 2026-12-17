@@ -9,27 +9,26 @@
 import { showToast } from "@elves/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { registerActions } from "../../protocol/core/actions";
-import { coreStateStore, noteCodexAvailability, setPageVisible, setSidebar as setCoreSidebar, setTransportConnected } from "../../protocol/core/state";
-import { backendAvailable, isTransportConnected } from "../../protocol/session/capabilities";
+import { resolvePending } from "../../protocol/conversation/pending";
+import { coreStateStore, setPageVisible, setSidebar as setCoreSidebar } from "../../protocol/core/state";
+import { isTransportConnected } from "../../protocol/session/capabilities";
 import { computeInstanceDisplayed, extractInstanceDisplayPreferences, normalizeEnvironmentInstances } from "../../pages/settings/adapter/instanceAdapter";
 import { arbitrateBubbleEscape, arbitrateCaptureEscape, arbitrateNativeBack, syncFocusedPaneAndDismissOutsideOverlays } from "../../protocol/global-input";
 import {
-  CONNECTION_FLUCTUATION_GRACE_MS,
-  CONNECTION_OFFLINE_GRACE_MS,
   beginConnectionGrace,
+  bindConnectionStream,
   clearConnectionGrace,
   installChannelConfigurationObserver,
-  setConnection,
+  observeBackendAvailability,
+  observeStreamActivity,
+  observeStreamOpen,
   syncConnectionForActiveBackend,
   syncConnectionState,
 } from "../../protocol/session/connection";
 import {
   type ConnectionIndicatorSnapshot,
-  connectionOfflinePending,
-  connectionReconnecting,
-  isNetworkOnline,
   readConnectionIndicatorSnapshot,
-  renderConnectionIndicator,
+  recordRuntimeDiagnostic,
   setStream,
   stream,
   subscribeConnectionIndicator,
@@ -41,6 +40,7 @@ import {
   scheduleFastRecoveryProbe,
   startConnectionPoll,
   stopConnectionPoll,
+  superviseStreamLoss,
 } from "../../protocol/session/lifecycle";
 import { beginOfflineConnectionGrace, installPageLifecycle, retryConnectionRecovery } from "../../protocol/session/page-lifecycle";
 import { registerSessionLifecycleHooks } from "../../protocol/session/session-lifecycle-hooks";
@@ -53,7 +53,8 @@ import { useReaderStore } from "../reader/readerStore";
 import type { WorkspaceConnectionIndicatorState } from "../shell/openInModel";
 import type { DesktopUpdateSnapshot, ShellOsPlatform, ShellPlatform } from "../shell/shellModel";
 import type { AuthController, AuthControllerState, ConversationTransportDeps } from "./authController";
-import { createConversationRuntimeBundle } from "./conversationRuntimeIndex";
+import { createConversationController, createConversationRuntimeBundle } from "./conversationRuntimeIndex";
+import { createWorkspaceRecovery } from "./workspaceRecovery";
 import { createWorkspaceEventsBridge } from "./eventsBridge";
 import { createReaderController } from "./readerController";
 import type {
@@ -395,15 +396,19 @@ function createRuntimeAssembly(
   } = {};
   const { hostApi, baseUrl, fetchImpl, readOverWs, scheduleRequest, initialThreadId, hostStreamPacer } = hostDepsRef.current;
   const ctx = {
-    subscribeEvents: (listener: RuntimeEventListener) =>
-      hostDepsRef.current.subscribeEvents?.(listener, source => {
-        setStream(source);
-        setTransportConnected(null);
-        renderConnectionIndicator();
-      }) ?? (() => {}),
+    subscribeEvents: (listener: RuntimeEventListener) => {
+      const generation = late.bundle?.auth.getRequestSignal();
+      return (
+        hostDepsRef.current.subscribeEvents?.(event => {
+          if (!generation?.aborted) recovery.deliver(event, listener);
+        }, bindConnectionStream) ?? (() => {})
+      );
+    },
     getDeviceId: () => late.bundle?.auth.getState().deviceId || getSession().deviceId,
     getScope: () => late.bundle?.auth.getState().authScope || workspaceStores.sidebar.getState().scope,
     getAuthEpoch: () => late.bundle?.auth.getState().authEpoch ?? workspaceStores.receipt.getState().authEpoch,
+    getRequestSignal: () => late.bundle?.auth.getRequestSignal(),
+    isRenewing: () => late.bundle?.auth.isRenewing() === true,
     getConnected: isTransportConnected,
     getReadOnly: () => late.bundle?.auth.getState().readOnly === true || getSession().readOnly === true,
     getEnabledInstanceIds: () => {
@@ -434,7 +439,13 @@ function createRuntimeAssembly(
     transport: conversationTransport,
     conversation: { paneId: "main-pane", paneKind: "main", initialThreadId: initialThreadId ?? null },
     auth: {
-      onSessionConnected: async (_session, state) => {
+      onNativeRenewing: () => {
+        late.events?.stop();
+        recovery.reset();
+        stopConnectionPoll();
+        setStream(null);
+      },
+      onSessionConnected: async (_session, state, sameIdentity) => {
         hostDepsRef.current.activateRemoteChannels?.(state.deviceId);
         workspaceStores.sidebar.getState().setScope(state.authScope);
         late.events?.start();
@@ -455,13 +466,14 @@ function createRuntimeAssembly(
         });
         if (state.authEpoch !== ctx.getAuthEpoch()) return;
         swallow(late.sidebar?.syncSharedPreferences());
-        swallow(late.sidebar?.loadSidebar({ fresh: true }));
-        late.sidebar?.restorePendingDeletions();
+        if (!sameIdentity) swallow(late.sidebar?.loadSidebar({ fresh: true }));
+        else recovery.invalidate();
         const initThread = hostDepsRef.current.initialThreadId?.trim();
-        if (initThread) swallow(bundle.conversation.selectAndLoadThread(initThread));
+        if (initThread && !sameIdentity) swallow(bundle.conversation.selectAndLoadThread(initThread));
         if (late.sidebar) swallow(consumeNativeProjectBridge(bundle.auth, late.sidebar, hostDepsRef.current.isSessionWindow === true, onNativeProjectReady));
       },
       onAfterAuthReset: resetCtx => {
+        recovery.reset();
         instanceCatalog.reset();
         hostDepsRef.current.clearRemoteChannels?.();
         late.events?.stop();
@@ -523,9 +535,50 @@ function createRuntimeAssembly(
   });
   late.reader = reader;
 
-  const reloadBoth = (bg: boolean) => {
-    swallow(sidebar.loadSidebar({ fresh: true, ...(bg ? { resourcePriority: "background" as const } : {}) }));
-    swallow(bundle.conversation.reloadThread());
+  const targets = () => {
+    const main = getSession().selectedThreadId;
+    const { activeScopeKey, sessions } = useReaderStore.getState();
+    const session = activeScopeKey ? sessions[activeScopeKey] : null;
+    const ids = new Set<string>(main ? [main] : []);
+    if (session?.open) {
+      for (const tab of session.tabs) if ((tab.kind === "side" || tab.kind === "subagent") && tab.threadId) ids.add(tab.threadId);
+    }
+    return [...ids];
+  };
+  const recovery = createWorkspaceRecovery({
+    targets,
+    visible: () => bundle.auth.getState().authenticated && !globalThis.document?.hidden && isTransportConnected(),
+    diagnostic: recordRuntimeDiagnostic,
+    stale: id => workspaceStores.threadLive.getState().markThreadStale(id),
+    read: async (id, signal) => {
+      const main = getSession().selectedThreadId === id;
+      // 侧会话独占自己的读取槽和回执 owner，不复用主面板的绑定，也不切换选中项。
+      const pane = main
+        ? bundle.conversation
+        : createConversationController({
+            transport: conversationTransport,
+            paneKind: "side",
+            initialThreadId: id,
+          });
+      try {
+        const result = await pane.reloadThread(id, { signal, recoveryCurrent: () => targets().includes(id) && !document.hidden });
+        if ("superseded" in result && result.superseded) {
+          recovery.invalidate(id);
+          return true;
+        }
+        return result.ok;
+      } finally {
+        if (!main) pane.dispose();
+      }
+    },
+    refreshWorkspace: async () => {
+      reader.handleWorkspaceChanged();
+      return Boolean(await sidebar.loadSidebar({ fresh: true, resourcePriority: "background" }));
+    },
+  });
+  const recoverOperations = () => {
+    sidebar.restorePendingDeletions();
+    swallow(bundle.recoverReceipts());
   };
   const eventsBridge = createWorkspaceEventsBridge({
     transport,
@@ -542,59 +595,34 @@ function createRuntimeAssembly(
     onThreadDeleted: clearDeleted,
     onThreadReverted: threadId => swallow(bundle.conversation.reloadThread(threadId)),
     onStreamActivity: (_atMs, method) => {
-      // 实时下行已经恢复时，不能仅因 HTTP 仍繁忙把整个工作区判为离线。
-      if (
-        method !== "remote/reconnected" &&
-        connectionReconnecting &&
-        stream?.readyState === EventSource.OPEN &&
-        isNetworkOnline() &&
-        !connectionOfflinePending
-      ) {
-        clearConnectionGrace();
-      }
+      if (method !== "remote/reconnected") observeStreamActivity();
     },
-    onConnectionFluctuation: reason => {
-      if (!hasBrowserDom()) return false;
-      const graceMs = reason === "offline" ? CONNECTION_OFFLINE_GRACE_MS : CONNECTION_FLUCTUATION_GRACE_MS;
-      const entered = beginConnectionGrace({ reason, graceMs });
-      if (entered && isNetworkOnline()) scheduleFastRecoveryProbe({ reason });
-      return entered;
-    },
+    onConnectionFluctuation: reason => superviseStreamLoss(reason, false),
     onDisconnected: (reason, params) => {
-      if (params.serviceConnected === false) {
-        // 后端心跳与传输错误共用事件名；只有后者可以把实时流置为 CONNECTING。
-        if (isTransportConnected() && !connectionReconnecting) {
-          noteCodexAvailability(false);
-          syncConnectionForActiveBackend();
-          void syncConnectionState(stream, { reason: "backend-change" }).catch(() => {});
-        }
-        return true;
-      }
-      if (!hasBrowserDom()) return false;
-      const graceMs = reason === "offline" ? CONNECTION_OFFLINE_GRACE_MS : CONNECTION_FLUCTUATION_GRACE_MS;
-      const entered = beginConnectionGrace({ reason, graceMs });
-      if (entered) {
-        if (isNetworkOnline()) scheduleFastRecoveryProbe({ reason });
-        return true;
-      }
-      setConnection(false);
-      return false;
+      if (params.serviceConnected === false) observeBackendAvailability(false);
+      else superviseStreamLoss(reason, true);
+      return true;
     },
     onReconnected: params => {
-      if (!hasBrowserDom()) return false;
-      if (stream?.readyState !== EventSource.OPEN || !isNetworkOnline() || connectionOfflinePending) return true;
-      const wasSoftReconnecting = Boolean(isTransportConnected() && connectionReconnecting);
-      // 只有宿主的真实 open 才能恢复通道；Codex 的同名后端事件只刷新能力。
-      if (typeof params.initial === "boolean") setConnection(backendAvailable(), { transport: true });
+      if (typeof params.initial !== "boolean") {
+        observeBackendAvailability(true);
+        return true;
+      }
+      if (!observeStreamOpen()) return true;
+      const source = stream;
+      const generation = bundle.auth.getRequestSignal();
       void syncConnectionState(stream, { reason: "stream-open" })
         .then(applied => {
-          if (applied && !params.initial && !wasSoftReconnecting) reloadBoth(true);
+          if (!applied || generation.aborted || source !== stream) return;
+          recoverOperations();
+          if (!params.initial) recovery.invalidate();
+          else recovery.flush();
         })
         .catch(() => {});
       return true;
     },
-    onReconnectRefresh: () => reloadBoth(true),
-    onResyncAll: () => reloadBoth(false),
+    onResyncThread: id => recovery.invalidate(id),
+    onResyncAll: () => recovery.invalidate(),
     onNotice: showNotice,
   });
   late.events = eventsBridge;
@@ -614,7 +642,7 @@ function createRuntimeAssembly(
     refreshSkillCatalog: async () => {
       await bundle.composer.clearCaches();
     },
-    receive: (event: unknown) => eventsBridge.receive(event as RuntimeServerEvent),
+    receive: (event: unknown) => recovery.deliver(event as RuntimeServerEvent, eventsBridge.receive),
     reconnectChangedAuthorization: () => bundle.auth.handleAuthorizationChanged(),
     requireAuthentication: () => {
       swallow(bundle.auth.handleUnauthorized());
@@ -626,7 +654,7 @@ function createRuntimeAssembly(
     renderSidebar: () => {},
     scheduleMessages: () => {},
     updateComposer: () => {},
-    resolvePending: () => {},
+    resolvePending,
     retryConnectionRecovery: (opts?: Parameters<typeof retryConnectionRecovery>[0]) => retryConnectionRecovery(opts),
     shell: () => {},
     showWelcome: () => {
@@ -634,6 +662,12 @@ function createRuntimeAssembly(
     },
   });
   registerSessionLifecycleHooks({
+    recoverWorkspace: refresh => {
+      if (stream?.readyState !== EventSource.OPEN || !bundle.auth.getState().authenticated) return;
+      recoverOperations();
+      if (refresh) recovery.invalidate();
+      else recovery.flush();
+    },
     loadSessionInstances: () => instanceCatalog.refresh(true),
     handleInitialConnectionError: (error: unknown) => showNotice(error instanceof Error ? error.message : "无法连接服务，请检查网络后重试。", true),
     showConnectionRecovery: (error: unknown) => showNotice(error instanceof Error ? error.message : "网络已离线", true),
@@ -653,7 +687,7 @@ function createRuntimeAssembly(
     readIndicatorSnapshot: readConnectionIndicatorSnapshot,
   };
 
-  return { transport, ...bundle, sidebar, reader, sharedSettings, instanceCatalog, eventsBridge, connectionLifecycle };
+  return { transport, ...bundle, sidebar, reader, sharedSettings, instanceCatalog, eventsBridge, connectionLifecycle, recovery };
 }
 
 export type WorkspaceRuntimeControllers = ReturnType<typeof createRuntimeAssembly>;
@@ -719,6 +753,7 @@ export function useWorkspaceRuntime(hostDeps: WorkspaceHostDeps = {}) {
     const stopGuards = installWorkspaceInputGuards({
       onVisibilityChange: hidden => {
         setPageVisible(!hidden);
+        if (!hidden) controllers.recovery.flush();
       },
     });
     const onAppearanceChanged = () => publishPreviewAppearanceSnapshot();
@@ -743,6 +778,7 @@ export function useWorkspaceRuntime(hostDeps: WorkspaceHostDeps = {}) {
       clearConnectionGrace({ render: false });
       stopClientUnreadBadgePolling(false);
       controllers.eventsBridge.stop();
+      controllers.recovery.reset();
       controllers.sidebar.stopUnreadBadgePolling(false);
       useReaderStore.getState().disposeAllSessions();
     };

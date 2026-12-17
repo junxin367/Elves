@@ -183,6 +183,14 @@ class ConversationControllerRuntime {
 
   getPaneIdentity = (): ConversationPaneIdentity => this.paneIdentity;
 
+  resetForAuthChange = (): void => {
+    for (const controller of this.activeReads.values()) controller.abort();
+    this.compactions.clear();
+    try {
+      this.storage?.removeItem?.(COMPACTION_STORAGE_KEY);
+    } catch {}
+  };
+
   getOwnerKey = (threadId?: string | null): ReceiptOwnerKey => {
     if (this.paneKind === "main") return MAIN_RECEIPT_OWNER_KEY;
     const resolved = (threadId ?? this.paneIdentity.threadId ?? "").trim();
@@ -294,27 +302,41 @@ class ConversationControllerRuntime {
     return this.reloadThread(id, { signal: opts.signal });
   };
 
-  reloadThread = async (rawThreadId?: string | null, opts: { readonly skipHistory?: boolean; readonly signal?: AbortSignal } = {}) => {
+  reloadThread = async (
+    rawThreadId?: string | null,
+    opts: { readonly skipHistory?: boolean; readonly signal?: AbortSignal; readonly recoveryCurrent?: () => boolean } = {},
+  ) => {
     const threadId = (rawThreadId ?? this.paneIdentity.threadId ?? "").trim();
     if (!threadId) return { ok: false, stale: true };
     const fetchHistory = opts.skipHistory !== true && this.deps.liveStore.getState().byThreadId[threadId]?.windowMode !== "detached";
+    if (opts.recoveryCurrent && this.activeReads.has("thread")) return { ok: false, stale: true };
     return this.withExclusiveRead("thread", threadId, opts.signal, async ({ signal, isStale }) => {
       try {
-        const usageAtStart = this.deps.liveStore.getState().byThreadId[threadId]?.thread?.tokenUsage;
+        const before = this.deps.liveStore.getState().byThreadId[threadId];
+        const usageAtStart = before?.thread?.tokenUsage;
         const histReq = fetchHistory
           ? this.deps.callJson<HistoryReadResponse>("/api/read/history", this.latestHistoryBody(threadId), { signal })
           : Promise.resolve(null);
-        const threadResp = await this.deps.callJson<{ readonly thread?: ThreadReadPayload }>("/api/read/thread", { threadId }, { signal });
-        if (isStale()) return { ok: false, stale: true };
+        const [threadResp, historyResp] = await Promise.all([
+          this.deps.callJson<{ readonly thread?: ThreadReadPayload }>("/api/read/thread", { threadId }, { signal }),
+          histReq,
+        ]);
+        if (isStale() || (opts.recoveryCurrent && !opts.recoveryCurrent())) return { ok: false, stale: true };
+        // 补偿读取只提交完整且未被新事件超越的快照；历史失败、已切换窗口或新一轮输出均保留现场。
+        if (opts.recoveryCurrent) {
+          if (fetchHistory && (!Array.isArray(historyResp?.data) || (historyResp.threadId != null && historyResp.threadId !== threadId))) {
+            return { ok: false, stale: true };
+          }
+          if (before?.revisions !== this.deps.liveStore.getState().byThreadId[threadId]?.revisions) return { ok: false, superseded: true };
+        }
         const latest = threadResp?.thread;
         if (!latest || latest.id !== threadId) throw new Error("会话返回内容与当前会话不一致");
         // 压缩完成或新的用量通知可能先于旧快照返回；仅保留期间变化的用量，其余元数据正常合并。
         const usageNow = this.deps.liveStore.getState().byThreadId[threadId]?.thread?.tokenUsage;
         this.applyThreadMetadata(threadId, usageNow === usageAtStart ? latest : { ...latest, tokenUsage: usageNow });
-        const historyResp = await histReq;
-        if (isStale()) return { ok: false, stale: true };
         if (historyResp && Array.isArray(historyResp.data)) this.commitLiveTailHistory(threadId, historyResp, false);
-        if (latest.hasUnreadTurn === true && !isThreadSliceActive(this.deps.liveStore.getState().byThreadId[threadId])) void this.reportThreadRead(threadId);
+        if (!opts.recoveryCurrent && latest.hasUnreadTurn === true && !isThreadSliceActive(this.deps.liveStore.getState().byThreadId[threadId]))
+          void this.reportThreadRead(threadId);
         return { ok: true };
       } catch (error) {
         if (isStale()) return { ok: false, stale: true };
@@ -553,18 +575,27 @@ class ConversationControllerRuntime {
     const id = assertThreadWritable(this.deps, threadId, "当前会话不允许触发上下文压缩");
     const existing = this.getCompactionRecord(id);
     if (existing.state !== "idle") return existing;
+    const epoch = this.deps.receiptStore.getState().authEpoch;
     const receiptId = createIdempotencyKey(this.deps.transport);
     this.setCompactionRecord(id, { state: "pending", receiptId, turnId: null, itemId: null, acknowledged: false });
     try {
       const body = { threadId: id, ...compactFields({ model: choice.model, reasoningEffort: choice.reasoningEffort }) };
       const env = await this.deps.callJson<ReceiptEnvelope<Record<string, unknown>>>("/api/action/compact", body, { idempotencyKey: receiptId });
+      if (epoch !== this.deps.receiptStore.getState().authEpoch) return this.getCompactionRecord(id);
       return this.applyCompactionEnvelope(id, receiptId, env);
     } catch (rawError) {
+      if (epoch !== this.deps.receiptStore.getState().authEpoch) return this.getCompactionRecord(id);
       if (classifyOperationErrorState(rawError) === "failed") {
         this.setCompactionRecord(id, { state: "idle", turnId: null, itemId: null });
         throw rawError;
       }
       return this.setCompactionRecord(id, { state: "unknown" });
+    }
+  };
+
+  recoverPendingCompactions = async (): Promise<void> => {
+    for (const [id, record] of [...this.compactions]) {
+      if (this.compactions.get(id) === record && record.receiptId && !record.acknowledged) await this.checkCompactionReceipt(id);
     }
   };
 
@@ -575,8 +606,10 @@ class ConversationControllerRuntime {
     try {
       const url = `/api/receipts/${encodeURIComponent(cur.receiptId)}`;
       const env = await this.deps.callJson<ReceiptEnvelope<Record<string, unknown>>>(url, undefined, { resourcePriority: "background" });
+      if (this.compactions.get(id) !== cur) return this.getCompactionRecord(id);
       return this.applyCompactionEnvelope(id, cur.receiptId, env);
     } catch {
+      if (this.compactions.get(id) !== cur) return this.getCompactionRecord(id);
       return cur.state === "pending" && !cur.acknowledged ? this.setCompactionRecord(id, { state: "unknown" }) : cur;
     }
   };

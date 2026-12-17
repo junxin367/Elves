@@ -1,5 +1,5 @@
 // Elves 整壳运行时鉴权与授权生命周期控制器（纯 TypeScript，零 React UI 依赖）：
-// 1. 定义本域独立的最小传输契约 ConversationTransportDeps（不修改/创建 runtimeTransport.ts）；
+// 1. 会话域使用最小传输契约 ConversationTransportDeps，共用工作区回执身份校验；
 // 2. 严格区分本机 Elves 免登录直连与远程设备访问密钥授权（AGENTS.md：本机客户端绝不进入远程登录页）；
 // 3. 401 恢复严格区分真设备授权失效与下游 CLI 未登录（424 / backendAuthRequired 绝不踢出设备会话）；
 // 4. 登出、远程 401 与授权变更统一清理 receiptStore / readerStore / threadLiveStore / sidebarStore / sessionStore 与 streamPacer，
@@ -12,6 +12,7 @@ import type { ReceiptStoreHook, SidebarStoreHook, StreamPacerExternalStore, Thre
 import { streamPacerExternalStore, useReceiptStore, useSessionStore, useSidebarStore, useThreadLiveStore } from "../../stores";
 import type { ReaderStoreHook } from "../reader/readerStore";
 import { useReaderStore } from "../reader/readerStore";
+import { validateReceiptEnvelope } from "./runtimeTransport";
 
 export const ACCESS_KEY_PATTERN = /^[\x21-\x7e]{8,256}$/;
 export const LOGIN_TIMEOUT_MS = 20_000;
@@ -100,7 +101,7 @@ export type AuthMode = "native" | "remote";
 export type AuthPhase = "idle" | "checking" | "unauthenticated" | "locked" | "authenticating" | "connected" | "recovering" | "connection_error";
 
 export interface AuthResetContext {
-  readonly reason: "logout" | "unauthorized" | "auth-changed" | "native-recover";
+  readonly reason: "logout" | "unauthorized" | "auth-changed";
   readonly authEpoch: number;
   readonly previousScope: string;
   readonly preserveDrafts: boolean;
@@ -134,7 +135,8 @@ export interface AuthControllerOptions extends BaseRuntimeControllerOptions {
   readonly streamPacer?: StreamPacerExternalStore;
   readonly onPreserveDrafts?: (context: AuthResetContext) => Promise<void> | void;
   readonly onClearPrivateInputs?: (options: { readonly persisted: boolean; readonly context: AuthResetContext }) => Promise<void> | void;
-  readonly onSessionConnected?: (session: SessionSnapshotPayload, state: AuthControllerState) => Promise<void> | void;
+  readonly onNativeRenewing?: () => void;
+  readonly onSessionConnected?: (session: SessionSnapshotPayload, state: AuthControllerState, sameIdentity: boolean) => Promise<void> | void;
   readonly onAfterAuthReset?: (context: AuthResetContext) => void;
   readonly clientIdStorage?: SimpleStorageLike | null;
 }
@@ -200,10 +202,19 @@ export async function requestAuthorizedJson<T>(
   body?: Record<string, unknown>,
   options?: TransportRequestOptions,
 ): Promise<T> {
+  const epoch = transport.getAuthEpoch?.();
   try {
-    return await transport.requestJson<T>(path, body, options);
+    const result = await transport.requestJson<T>(path, body, options);
+    // 写回包与恢复查询都必须对应原操作；错配的成功和失败都只能按结果未知处理。
+    const expected = path.startsWith("/api/receipts/")
+      ? decodeURIComponent(path.slice("/api/receipts/".length))
+      : path.startsWith("/api/action/")
+        ? options?.idempotencyKey
+        : null;
+    if (expected) validateReceiptEnvelope(result, expected);
+    return result;
   } catch (error) {
-    if (isDeviceUnauthorizedError(error)) transport.onUnauthorized?.(toApiError(error));
+    if (!options?.signal?.aborted && epoch === transport.getAuthEpoch?.() && isDeviceUnauthorizedError(error)) transport.onUnauthorized?.(toApiError(error));
     throw error;
   }
 }
@@ -223,10 +234,28 @@ export function assertThreadWritable(
 
 /** 构造共享运行时依赖包（统一 store 默认值、时钟与 401 感知请求封装）。 */
 export function resolveRuntimeStores(options: BaseRuntimeControllerOptions, defaultRequestOpts?: Partial<TransportRequestOptions>) {
+  const receiptStore = options.receiptStore ?? useReceiptStore;
   return {
     transport: options.transport,
     liveStore: options.threadLiveStore ?? useThreadLiveStore,
-    receiptStore: options.receiptStore ?? useReceiptStore,
+    receiptStore,
+    // 查询回执与 404 二次补证共用同一份身份，不能用 clientMessageId 单独识别重试后的操作。
+    captureReceipt(ownerKey: string, receiptId: string) {
+      const { authEpoch, owners } = receiptStore.getState();
+      const pending = owners[ownerKey]?.pending;
+      const stale = () => {
+        const current = receiptStore.getState();
+        const active = current.owners[ownerKey]?.pending;
+        return (
+          current.authEpoch !== authEpoch ||
+          (pending?.receiptId != null && pending.receiptId !== receiptId) ||
+          active?.receiptId !== pending?.receiptId ||
+          active?.clientMessageId !== pending?.clientMessageId ||
+          active?.threadId !== pending?.threadId
+        );
+      };
+      return { authEpoch, pending, stale };
+    },
     sessionStore: options.sessionStore ?? useSessionStore,
     now: options.transport.now ?? (() => Date.now()),
     callJson: <T>(path: string, body?: Record<string, unknown>, reqOpts?: TransportRequestOptions) =>
@@ -303,6 +332,8 @@ class AuthControllerRuntime {
   private readonly activeControllers = new Set<AbortController>();
   private inFlightConnect: Promise<SessionSnapshotPayload> | null = null;
   private inFlightNativeRecovery: Promise<SessionSnapshotPayload | null> | null = null;
+  private requests = new AbortController();
+  private renewing = false;
   private state: AuthControllerState;
 
   constructor(options: AuthControllerOptions) {
@@ -339,12 +370,24 @@ class AuthControllerRuntime {
     return this.state;
   }
 
+  private rotateRequests(): AbortSignal {
+    this.requests.abort();
+    this.requests = new AbortController();
+    return this.requests.signal;
+  }
+
   private abortAllInFlight(): void {
+    this.rotateRequests();
+    this.inFlightConnect = null;
+    this.inFlightNativeRecovery = null;
+    this.renewing = false;
     for (const ctrl of [...this.activeControllers]) ctrl.abort(new DOMException("鉴权状态已切换", "AbortError"));
     this.activeControllers.clear();
   }
 
   getState = (): AuthControllerState => this.state;
+  getRequestSignal = (): AbortSignal => this.requests.signal;
+  isRenewing = (): boolean => this.renewing;
   subscribe = (listener: (state: AuthControllerState) => void): (() => void) => {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
@@ -382,7 +425,7 @@ class AuthControllerRuntime {
       deviceId: "",
       authScope: "",
       readOnly: false,
-      authenticated: reason === "native-recover" ? this.state.authenticated : false,
+      authenticated: false,
       capabilities: {},
       sessionSnapshot: null,
     });
@@ -395,16 +438,35 @@ class AuthControllerRuntime {
   };
 
   connectSession = async (signal?: AbortSignal): Promise<SessionSnapshotPayload> => {
+    // 手动探测与原生续签并发时，不能在 Cookie 写回前用旧身份另开一轮会话。
+    if (this.renewing && this.inFlightNativeRecovery) {
+      const session = await this.inFlightNativeRecovery;
+      signal?.throwIfAborted();
+      if (!session) throw new DOMException("本机授权未恢复", "AbortError");
+      return session;
+    }
+    return this.readSession(signal);
+  };
+
+  private readSession = async (signal?: AbortSignal): Promise<SessionSnapshotPayload> => {
     if (this.inFlightConnect) return this.inFlightConnect;
+    let generation = this.requests.signal;
     const run = (async () => {
-      this.deps.sessionStore.getState().syncFromCoreState({ connecting: true });
+      if (!this.state.authenticated) this.deps.sessionStore.getState().syncFromCoreState({ connecting: true });
       const latest = await this.deps.transport.requestJson<SessionSnapshotPayload>("/api/session", undefined, { signal });
+      generation.throwIfAborted();
+      signal?.throwIfAborted();
       const nextScope = buildSessionAuthScope(latest);
       if (!nextScope) throw new Error("服务端返回了无效的设备会话快照");
-      if (this.state.authScope && this.state.authScope !== nextScope) {
+      const sameIdentity = this.state.authScope === nextScope && Number.isFinite(latest.device?.createdAtMs);
+      if (this.state.authScope && !sameIdentity) {
+        // 直接复核也可能发现换设备，必须先让前一身份的 HTTP 结果和事件监听失效。
+        if (!this.renewing) generation = this.rotateRequests();
         await this.resetAllStoresForAuthChange("auth-changed", { preserveDrafts: false, clearPersistedDrafts: false });
+        generation.throwIfAborted();
       }
       const deviceId = latest.device?.id ?? "";
+      this.renewing = false;
       const readOnly = latest.readOnly === true;
       setCoreSession(latest);
       setCoreAuthenticationRequired(false);
@@ -428,14 +490,14 @@ class AuthControllerRuntime {
         sessionSnapshot: latest,
       });
       this.deps.transport.postPlatformMessage?.("authenticated");
-      await this.options.onSessionConnected?.(latest, updated);
+      await this.options.onSessionConnected?.(latest, updated, sameIdentity);
       return latest;
     })();
     this.inFlightConnect = run;
     try {
       return await run;
     } catch (error) {
-      this.deps.sessionStore.getState().syncFromCoreState({ connecting: false, connected: false });
+      if (!generation.aborted) this.deps.sessionStore.getState().syncFromCoreState({ connecting: false, connected: false });
       throw error;
     } finally {
       if (this.inFlightConnect === run) this.inFlightConnect = null;
@@ -515,15 +577,21 @@ class AuthControllerRuntime {
     const run = (async (): Promise<SessionSnapshotPayload | null> => {
       // 本机 Elves 客户端 401 只恢复本机 Cookie：严格保留草稿与未知回执，绝不清理私有输入或切入远程登录页
       this.abortAllInFlight();
-      await this.resetAllStoresForAuthChange("native-recover", { preserveDrafts: true, clearPersistedDrafts: false });
-      this.emit({ phase: "recovering", errorMessage: "" });
+      const generation = this.requests.signal;
+      this.renewing = true;
+      this.options.onNativeRenewing?.();
+      // 已打开的工作区不能因同身份续签卸载编辑器和文件标签；首次授权仍沿用原有启动流程。
+      if (!this.state.authenticated) this.emit({ phase: "recovering", errorMessage: "" });
       try {
         if (typeof this.deps.transport.recoverNativeAuthentication !== "function") {
           throw new Error("当前客户端尚不支持本机授权恢复，请重新启动或更新 Elves。");
         }
         await this.deps.transport.recoverNativeAuthentication();
-        return await this.connectSession();
+        generation.throwIfAborted();
+        return await this.readSession();
       } catch (rawError) {
+        if (generation.aborted) return null;
+        this.renewing = false;
         this.emit({ phase: "connection_error", errorMessage: toApiError(rawError, "本机连接恢复失败，请重试。").message });
         return null;
       }
@@ -575,11 +643,13 @@ class AuthControllerRuntime {
   };
 
   bootstrap = async (signal?: AbortSignal): Promise<AuthControllerState> => {
+    const generation = this.requests.signal;
     this.emit({ phase: "checking", errorMessage: "" });
     try {
       await this.connectSession(signal);
       return this.state;
     } catch (rawError) {
+      if (signal?.aborted || generation.aborted || this.inFlightNativeRecovery) return this.state;
       const error = toApiError(rawError, "无法连接服务，请稍后重试。");
       if (isDeviceUnauthorizedError(error)) {
         await this.handleUnauthorized(error);

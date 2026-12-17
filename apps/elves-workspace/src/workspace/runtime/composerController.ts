@@ -336,10 +336,25 @@ class ComposerControllerRuntime {
       if (envState === "completed") return await this.settleCompletedSend(ctx, env.result);
       return await this.settleIncompleteSend(ctx, envState, env.result?.message);
     } catch (rawError) {
+      if (this.deps.receiptStore.getState().authEpoch !== authEpoch) return { ...this.outcomeBase(ctx), status: "cancelled" };
       const err = toApiError(rawError, "消息发送失败");
       return await this.settleIncompleteSend(ctx, classifyOperationErrorState(err) === "failed" ? "failed" : "unknown", err.message);
     } finally {
       this.deps.receiptStore.getState().setActivity(ownerKey, { busy: false, sending: false }, authEpoch);
+    }
+  };
+
+  recoverPendingSends = async (verifySteer: (ownerKey: ReceiptOwnerKey, threadId: string, clientId: string, receiptId: string) => Promise<unknown>) => {
+    const { authEpoch, owners } = this.deps.receiptStore.getState();
+    for (const [ownerKey, { pending }] of Object.entries(owners)) {
+      const current = this.deps.receiptStore.getState();
+      if (current.authEpoch !== authEpoch) return;
+      if (!pending?.receiptId || pending.invalid || pending.state === "sending" || current.owners[ownerKey]?.pending !== pending) continue;
+      if (pending.action === "steerQueued" && pending.threadId) {
+        await verifySteer(ownerKey, pending.threadId, pending.clientMessageId, pending.receiptId);
+      } else {
+        await this.pollPendingReceipt(ownerKey, pending.receiptId);
+      }
     }
   };
 
@@ -348,15 +363,14 @@ class ComposerControllerRuntime {
     receiptId: string,
     context: { readonly threadId?: string | null; readonly clientUserMessageId?: string; readonly text?: string } = {},
   ): Promise<{ readonly state: "completed" | "queued" | "pending" | "unknown" | "failed"; readonly confirmed?: boolean; readonly message?: string }> => {
-    const store = this.deps.receiptStore.getState();
-    const authEpoch = store.authEpoch;
-    const pending = store.owners[ownerKey]?.pending;
+    const { authEpoch, pending, stale } = this.deps.captureReceipt(ownerKey, receiptId);
+    if (stale()) return { state: "unknown" };
     const clientMessageId = context.clientUserMessageId ?? pending?.clientMessageId ?? receiptId;
     const threadId = context.threadId ?? pending?.threadId ?? null;
     try {
       const url = `/api/receipts/${encodeURIComponent(receiptId)}`;
       const env = await this.deps.callJson<ReceiptEnvelope<SendResultPayload>>(url, undefined, { resourcePriority: "background" });
-      if (this.deps.receiptStore.getState().authEpoch !== authEpoch) return { state: "unknown" };
+      if (stale()) return { state: "unknown" };
       const state = normalizeReceiptEnvelopeState(env);
       if (state === "completed") {
         const r = env.result;
@@ -371,17 +385,27 @@ class ComposerControllerRuntime {
       return { state, message: env.result?.message };
     } catch (rawError) {
       const err = toApiError(rawError);
+      if (stale()) return { state: "unknown" };
       if (err.code === 404 && threadId && clientMessageId) {
-        return await this.verifySendStateAfter404(ownerKey, authEpoch, threadId, clientMessageId, context.text);
+        return await this.verifySendStateAfter404(ownerKey, authEpoch, threadId, clientMessageId, stale, context.text);
       }
       return { state: "unknown", message: err.message };
     }
   };
 
-  private async verifySendStateAfter404(ownerKey: ReceiptOwnerKey, authEpoch: number, threadId: string, clientMessageId: string, text?: string) {
+  private async verifySendStateAfter404(
+    ownerKey: ReceiptOwnerKey,
+    authEpoch: number,
+    threadId: string,
+    clientMessageId: string,
+    stale: () => boolean,
+    text?: string,
+  ) {
     try {
       const body = { threadId, clientUserMessageId: clientMessageId };
       const st = await this.deps.callJson<Record<string, unknown>>("/api/read/sendState", body, { resourcePriority: "background" });
+      // 同一条消息可对应不同操作回执。二次补证期间换回执时，不能确认或清除新操作。
+      if (stale()) return { state: "unknown" as const };
       if (st?.threadId === threadId && st.clientUserMessageId === clientMessageId) {
         if (st.confirmed === true && (st.deliveryState === "accepted" || st.deliveryState === "queued")) {
           const opts = { isQueued: st.deliveryState === "queued", messageId: typeof st.messageId === "string" ? st.messageId : null, text };
@@ -393,7 +417,7 @@ class ComposerControllerRuntime {
         }
       }
     } catch {}
-    this.markPendingUnknown(ownerKey, clientMessageId, authEpoch, undefined, true);
+    if (!stale()) this.markPendingUnknown(ownerKey, clientMessageId, authEpoch, undefined, true);
     return { state: "unknown" as const };
   }
 

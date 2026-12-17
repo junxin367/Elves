@@ -1,7 +1,7 @@
 // 页面生命周期：前后台切换时暂停与恢复，以及连接恢复重试。
 // 用户要求（第 3.1 节第 3 条 / 第 3.4 节）：本模块自 6072e9be6 原样迁移为 TypeScript，只加类型与改 import 路径，协议规则以旧模块为准。
 
-import { notice } from "../ui/host-hooks";
+import { isElvesClient, notice } from "../ui/host-hooks";
 import { selectThread, showWelcome } from "../core/actions";
 import { canMainPaneTakeFocus, getMainPaneRef, notifySidePanesVisibilityChanged, readMainSessionState } from "../core/pane-registry";
 import { getPageLeaving, session, setPageLeaving } from "../core/state";
@@ -409,6 +409,19 @@ export function installPageLifecycle(): () => void {
   uninstallPageLifecycle();
   installPromptFocusTracking();
   installNetworkEnvironmentListeners();
+  // Windows 自动恢复和用户唤醒可连续到达。与已有 1 秒在途探测复用窗口一致，不拆活连接或重载工作区。
+  let lastResume = -Infinity;
+  let lastVisible = -Infinity;
+  bindLifecycleListener(window, "elves:system-resume", () => {
+    if (!isElvesClient() || !usesLoopbackTransport() || !session || document.hidden || getPageLeaving()) return;
+    const now = Date.now();
+    if (now - Math.max(lastResume, lastVisible) < 1000) return;
+    lastResume = now;
+    recordRuntimeDiagnostic("page.resume", { phase: "start" });
+    void probeConnectionRecovery({ quiet: true, preserveGrace: true, replacePending: true, reason: "route-change" })
+      .then(ok => recordRuntimeDiagnostic("page.resume", { phase: ok ? "complete" : "failure", durationMs: Date.now() - now }))
+      .catch(() => recordRuntimeDiagnostic("page.resume", { phase: "failure", durationMs: Date.now() - now }));
+  });
   bindLifecycleListener(window, "online", () => {
     // 浏览器 online 优先级为 2：可取消优先级 <= 2 的挂起探测，不得抹除原生保护窗内的更高优先级事件。
     cancelPendingNetworkProbeTimer({ minPriority: 2 });
@@ -538,6 +551,8 @@ export function installPageLifecycle(): () => void {
       return;
     }
     resumePendingGoalEditReceipts();
+    if (Date.now() - lastResume < 1000) return;
+    lastVisible = Date.now();
     retryConnectionRecovery({ suppressStreamErrors: true });
   });
   bindLifecycleListener(window, "pagehide", () => {

@@ -100,6 +100,7 @@ export interface WorkspaceEventsBridgeOptions {
   readonly onThreadReverted?: (threadId: string, params: Readonly<Record<string, unknown>>) => void;
   readonly onReconnectRefresh?: () => void;
   readonly onResyncAll?: () => void;
+  readonly onResyncThread?: (threadId: string) => void;
   readonly onStreamActivity?: (atMs: number, method: string) => void;
   readonly onConnectionFluctuation?: (reason: string, params: Readonly<Record<string, unknown>>) => boolean | void;
   readonly onDisconnected?: (reason: string, params: Readonly<Record<string, unknown>>) => boolean | void;
@@ -390,11 +391,9 @@ class WorkspaceEventsBridgeImpl {
       const available = method === "remote/reconnected";
       const serviceConnected = method === "remote/unauthorized" ? false : (asBoolean(params.serviceConnected) ?? available);
       if (method === "remote/unauthorized") {
-        this.receiptStore.getState().resetForAuthChange();
-        this.threadLiveStore.getState().reset();
-        this.streamPacerStore.clearAllPacerEntries();
-        addTouched(touched, "receipt", "threadLive", "streamPacer");
+        // 设备 401 也可能只是本机 Cookie 续签，只有鉴权控制器核对身份后才可清除现场。
         this.options.onUnauthorized?.();
+        return this.result(method, null, touched);
       } else if (available) {
         this.options.onStreamActivity?.(this.now(), method);
         // 若连接生命周期编排层接管重连（由 protocol/session/lifecycle 决定增量游标续接或全量补读），不盲目标脏引起整页闪烁。
@@ -420,12 +419,15 @@ class WorkspaceEventsBridgeImpl {
       const tid = asText(params.threadId);
       if (tid) this.streamPacerStore.clearThreadPacerEntries(tid);
       else this.streamPacerStore.clearAllPacerEntries();
-      this.threadLiveStore.getState().markThreadStale(tid);
       addTouched(touched, "streamPacer", "threadLive");
-      if (tid) this.options.onScheduleSidebarRefresh?.(method);
+      if (tid) {
+        this.options.onScheduleSidebarRefresh?.(method);
+        if (this.options.onResyncThread) this.options.onResyncThread(tid);
+        else this.threadLiveStore.getState().markThreadStale(tid);
+      } else if (this.options.onResyncAll) this.options.onResyncAll();
       else {
+        this.threadLiveStore.getState().markThreadStale(null);
         this.options.onWorkspaceChanged?.();
-        this.options.onResyncAll?.();
       }
       return this.result(method, tid, touched, Boolean(tid));
     }

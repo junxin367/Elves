@@ -2054,9 +2054,11 @@ fn hide_and_close_client_windows(app: &tauri::AppHandle) {
 
 const INSTALLER_CLOSE_SUBCLASS_ID: usize = 0x454C_5653;
 
+mod resume;
+
 struct InstallerCloseHook {
     app: tauri::AppHandle,
-    message: u32,
+    message: Option<u32>,
 }
 
 /// 响应安装/卸载程序发来的 `Elves.InstallerCloseClient` 消息：
@@ -2110,9 +2112,12 @@ unsafe extern "system" fn installer_close_subclass_proc(
     }
     if !hook.is_null() {
         let hook_ref = unsafe { &*hook };
+        if resume::is_resume(message, wparam) {
+            resume::notify(&hook_ref.app);
+        }
         // 同时校验消息魔数与状态目录中的短期随机关闭令牌（有效 10 秒），
         // 防止其他本地进程仅凭公开常量触发客户端解绑退出。
-        if message == hook_ref.message
+        if Some(message) == hook_ref.message
             && wparam == elves_core::windows_integration::INSTALLER_CLOSE_CLIENT_MAGIC
             && elves_core::windows_integration::verify_installer_close_token(lparam)
         {
@@ -2129,9 +2134,7 @@ fn install_installer_close_hook(
     window: &tauri::Window,
     app: tauri::AppHandle,
 ) -> tauri::Result<()> {
-    let Some(message) = elves_core::windows_integration::installer_close_client_message_id() else {
-        return Ok(());
-    };
+    let message = elves_core::windows_integration::installer_close_client_message_id();
     let hwnd = window.hwnd()?.0 as windows_sys::Win32::Foundation::HWND;
     let hook = Box::into_raw(Box::new(InstallerCloseHook { app, message }));
     let installed = unsafe {
@@ -3360,6 +3363,10 @@ pub fn run(
                 enable_ai_devtools(app.handle(), spec);
             }
             let startup_app = app.handle().clone();
+            let client = app.handle().clone();
+            tauri::async_runtime::spawn(elves_harness::supervise_desktop_service(move || {
+                !client.state::<ClientState>().lifecycle.is_exiting()
+            }));
             tauri::async_runtime::spawn(async move {
                 let _ = open_workspace(startup_app).await;
             });

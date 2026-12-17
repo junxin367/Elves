@@ -5,6 +5,7 @@
 import { getSyncAppearanceThemeControls } from "../../../../../assets/harness/features/appearance/theme.js";
 
 export interface SessionLifecycleHostHooks {
+  recoverWorkspace?: (refresh: boolean) => void;
   syncAppearanceThemeControls?: () => void;
   reloadScheduledMessages?: (threadId?: any, options?: any) => any;
   retireScheduledMessageRead?: (...args: any[]) => any;
@@ -51,6 +52,12 @@ export interface SessionLifecycleHostHooks {
 }
 
 let lifecycleHostHooks: SessionLifecycleHostHooks = {};
+
+export function recoverWorkspace(refresh: boolean): boolean {
+  if (!lifecycleHostHooks.recoverWorkspace) return false;
+  lifecycleHostHooks.recoverWorkspace(refresh);
+  return true;
+}
 
 export function registerSessionLifecycleHooks(hooks: SessionLifecycleHostHooks = {}): void {
   lifecycleHostHooks = { ...lifecycleHostHooks, ...hooks };

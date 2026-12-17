@@ -13,6 +13,8 @@ export type RuntimeOperationState = "pending" | "unknown" | "completed" | "faile
 /** 服务端实时事件信封（对齐 events-client.js / features/conversation/events.js） */
 export interface RuntimeServerEvent {
   readonly method: string;
+  readonly channelEpoch?: string;
+  readonly channelSequence?: number;
   readonly params?: Readonly<Record<string, unknown>>;
   readonly id?: string | number;
   readonly seq?: number;
@@ -78,6 +80,8 @@ export interface RuntimeTransportContext {
   readonly getDeviceId?: () => string;
   readonly getScope?: () => string;
   readonly getAuthEpoch?: () => number;
+  readonly getRequestSignal?: () => AbortSignal | undefined;
+  readonly isRenewing?: () => boolean;
   readonly getConnected?: () => boolean;
   readonly getReadOnly?: () => boolean;
   readonly getEnabledInstanceIds?: () => readonly string[];
@@ -206,7 +210,7 @@ export function validateReceiptEnvelope<TResult = Record<string, unknown>>(raw: 
   }
   const record = raw as Record<string, unknown>;
   const requestId = typeof record.requestId === "string" ? record.requestId : undefined;
-  if (expectedRequestId && requestId && requestId !== expectedRequestId) {
+  if (expectedRequestId && Object.hasOwn(record, "requestId") && requestId !== expectedRequestId) {
     throw new RuntimeApiError("操作回执与原请求不匹配，请核对原请求结果，勿重复提交。", {
       outcomeUnknown: true,
       operationState: "unknown",
@@ -359,7 +363,22 @@ function unwrapActionReceipt<T>(raw: unknown, receiptId: string, options: Runtim
   });
 }
 
-function assembleTransport(request: RuntimeTransport["request"], ctx: RuntimeTransportContext): RuntimeTransport {
+function assembleTransport(send: RuntimeTransport["request"], ctx: RuntimeTransportContext): RuntimeTransport {
+  // 续签只切换请求代次，不切换草稿和回执的授权代次。即使宿主忽略 abort，迟到响应也不能写回。
+  const request: RuntimeTransport["request"] = async <T>(path: string, opts: RuntimeRequestOptions = {}) => {
+    if (ctx.isRenewing?.() && path !== "/api/session") throw new RuntimeApiError("本机授权恢复中", { notSubmitted: true });
+    const generation = ctx.getRequestSignal?.();
+    const signal = generation && opts.signal ? AbortSignal.any([generation, opts.signal]) : (generation ?? opts.signal);
+    try {
+      const result = await send<T>(path, { ...opts, signal });
+      generation?.throwIfAborted();
+      return result;
+    } catch (error) {
+      generation?.throwIfAborted();
+      if (error instanceof RuntimeApiError && isDeviceUnauthorizedError(path, error)) ctx.onUnauthorized?.(error);
+      throw error;
+    }
+  };
   const action: RuntimeTransport["action"] = async <T = Record<string, unknown>>(
     actionName: string,
     payload?: unknown,
@@ -514,7 +533,6 @@ export function createFetchRuntimeTransport(options: CreateFetchRuntimeTransport
       }
       if (isAbortError(rawError)) throw rawError;
       const normalized = toRuntimeApiError(rawError, `请求 ${path} 失败`);
-      if (isDeviceUnauthorizedError(path, normalized)) options.onUnauthorized?.(normalized);
       throw normalized;
     } finally {
       if (timer !== null) clearTimeout(timer);
@@ -542,7 +560,7 @@ export interface HostBridgedTransportOptions extends RuntimeTransportContext {
 
 /** 复用宿主 `features/api.js` + `events-client.js` + `stream-pacer.js` 构造 RuntimeTransport。 */
 export function createHostBridgedTransport(options: HostBridgedTransportOptions): RuntimeTransport {
-  const fallbackFetch = createFetchRuntimeTransport({ fetchImpl: options.fetchImpl, onUnauthorized: options.onUnauthorized });
+  const fallbackFetch = createFetchRuntimeTransport({ fetchImpl: options.fetchImpl });
   const request: RuntimeTransport["request"] = async <T = unknown>(path: string, reqOpts: RuntimeRequestOptions = {}): Promise<T> => {
     const method: RuntimeHttpMethod = reqOpts.method ?? (reqOpts.body === undefined ? "GET" : "POST");
     if (method === "DELETE" || reqOpts.keepalive === true) return fallbackFetch.request<T>(path, reqOpts);
@@ -555,7 +573,6 @@ export function createHostBridgedTransport(options: HostBridgedTransportOptions)
     } catch (error) {
       if (isAbortError(error)) throw error;
       const normalized = toRuntimeApiError(error, `请求 ${path} 失败`);
-      if (isDeviceUnauthorizedError(path, normalized)) options.onUnauthorized?.(normalized);
       throw normalized;
     }
   };

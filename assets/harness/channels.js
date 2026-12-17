@@ -124,7 +124,6 @@ function health(route) {
       probeAt: 0,
       measurement: null,
       version: 0,
-      recoveryVersion: 0,
     });
   return routeHealth.get(route.origin);
 }
@@ -447,12 +446,11 @@ export async function requestRemote(path, options, consume, measurements = chann
 
 export const sendRemoteMessage = requestRemote;
 
-function connectionProbe(route, options, recoveryProbe = false) {
+function connectionProbe(route, options) {
   const observedGeneration = generation;
   const key = routeKey(route);
   const pending = connectionProbes.get(key);
   if (pending && !pending.controller.signal.aborted) {
-    pending.recoveryProbe ||= recoveryProbe;
     return pending;
   }
   const controller = new AbortController();
@@ -472,7 +470,7 @@ function connectionProbe(route, options, recoveryProbe = false) {
   const takeoverTimer = setTimeout(checkTakeover, readRouteTimeout);
   listeners.add(checkTakeover);
   health(route).probeAt = Date.now();
-  const entry = { controller, users: new Set(), promise: null, sequence: ++routeRequestSequence, recoveryProbe };
+  const entry = { controller, users: new Set(), promise: null, sequence: ++routeRequestSequence };
   const trace = traceDiagnosticRequest("/api/session", { ...options, signal: controller.signal }, route.origin);
   latencyObservations.add(abort);
   connectionProbes.set(key, entry);
@@ -500,7 +498,6 @@ function connectionProbe(route, options, recoveryProbe = false) {
         const state = health(route);
         if (response.ok) {
           if (healthyRoute(route, entry.sequence)) {
-            if (entry.recoveryProbe) state.recoveryVersion = entry.sequence;
             state.measurement = state.retryAt > Date.now() ? { status: "unavailable" } : { status: "ready", milliseconds: result.milliseconds };
             changed();
           }
@@ -562,7 +559,7 @@ export async function raceRemoteRead(path, options, consume, onLatency = null, {
   const observedGeneration = generation;
   const names = remoteChannelRoutes();
   const attemptRoute = async route => {
-    const entry = connectionProbe(route, options, recoveryProbe);
+    const entry = connectionProbe(route, options);
     const user = {};
     entry.users.add(user);
     let abort;
@@ -823,6 +820,25 @@ export function handleRemoteChannelEvent(event) {
   return true;
 }
 
+// WS 握手和 HTTP 日志共用同一信封，回放条目必须属于这次握手，不能再嵌套握手来改变服务身份。
+function validStreamReady(value) {
+  if (value?.method !== "remote/streamReady" || typeof value.channelEpoch !== "string" || !value.channelEpoch.trim()) return false;
+  if (!Number.isSafeInteger(value.cursor) || value.cursor < 0) return false;
+  if (value.events === undefined) return true;
+  return (
+    Array.isArray(value.events) &&
+    value.events.every(
+      event =>
+        typeof event?.method === "string" &&
+        event.method &&
+        event.method !== "remote/streamReady" &&
+        event.channelEpoch === value.channelEpoch &&
+        Number.isSafeInteger(event.channelSequence) &&
+        event.channelSequence > value.cursor,
+    )
+  );
+}
+
 export class ChannelEventMerger {
   constructor(deliver, gap) {
     this.deliver = deliver;
@@ -834,9 +850,13 @@ export class ChannelEventMerger {
     this.retired = new Set();
   }
   accept(event) {
+    if (!event || typeof event.method !== "string") {
+      this.continuous = false;
+      this.gap();
+      return;
+    }
     if (event.method === "remote/streamReady") {
-      if (typeof event.channelEpoch !== "string" || !Number.isSafeInteger(event.cursor) || event.cursor < 0) return;
-      if (this.retired.has(event.channelEpoch)) return;
+      if (!validStreamReady(event) || this.retired.has(event.channelEpoch)) return false;
       if (event.channelEpoch !== this.epoch) {
         const hadPreviousEpoch = this.epoch !== null;
         if (this.epoch) this.retired.add(this.epoch);
@@ -846,23 +866,24 @@ export class ChannelEventMerger {
         // 仅当 epoch 切换（服务端重启）或 reset:true 时标记不连续触发重同步。
         this.continuous = !hadPreviousEpoch && !event.reset;
         this.pending.clear();
-        this.deliver({ method: "remote/resync" });
+        this.deliver({ method: "remote/resync", channelEpoch: this.epoch });
       } else if (event.reset) {
         if (event.cursor > this.cursor) this.cursor = event.cursor;
         this.continuous = false;
         this.pending.clear();
-        this.deliver({ method: "remote/resync" });
+        this.deliver({ method: "remote/resync", channelEpoch: this.epoch });
       } else {
         this.continuous = true;
       }
       for (const entry of event.events || []) this.accept(entry);
       this.continuous = this.continuous && this.pending.size === 0;
-      return;
+      return true;
     }
     if (!Number.isSafeInteger(event.channelSequence)) {
       if (event.method === "remote/resync") {
         this.continuous = false;
-        this.gap();
+        if (event.params?.threadId) this.deliver(event);
+        else this.gap();
       } else this.deliver(event);
       return;
     }
@@ -874,10 +895,7 @@ export class ChannelEventMerger {
       this.deliver(next);
     }
     if (this.pending.size > 256) {
-      this.cursor = Math.max(...this.pending.keys());
-      this.continuous = false;
-      this.pending.clear();
-      this.deliver({ method: "remote/resync" });
+      this.requireSnapshot();
     } else if (this.pending.size) {
       this.continuous = false;
       this.gap();
@@ -885,6 +903,13 @@ export class ChannelEventMerger {
       // gap 补齐清空 pending 后恢复游标连续态。
       this.continuous = true;
     }
+  }
+  requireSnapshot() {
+    // 传输层放弃无法补齐的缺口，由各窗口以完整快照核对；不把丢失区间算作已应用。
+    if (this.pending.size) this.cursor = Math.max(...this.pending.keys());
+    this.continuous = false;
+    this.pending.clear();
+    this.deliver({ method: "remote/resync" });
   }
   query() {
     return this.epoch ? `?epoch=${encodeURIComponent(this.epoch)}&after=${this.cursor}` : "";
@@ -1338,12 +1363,73 @@ export function serializeViewContextKey(context, { includeConnectionVersion = tr
   return JSON.stringify(fields);
 }
 
+// 每条物理流只在持有者（SharedWorker 或直连页）调度重连，窗口只负责报告网络变化。
+// 失败预算随线路保留，不能放在会被 dispose 的 socket 上；稳定 30 秒（两次服务端心跳）后重置。
+class ConnectionSupervisor {
+  retries = new Map();
+  timer = null;
+  readyState = 0;
+  interruptedAt = null;
+
+  ready(entry, stream, diagnostic) {
+    if (this.readyState !== 0) return;
+    entry.readyAt = Date.now();
+    this.readyState = 1;
+    if (this.interruptedAt !== null) {
+      diagnostic("socket.recovered", entry, { phase: "ready", durationMs: Math.max(0, entry.readyAt - this.interruptedAt) });
+      this.interruptedAt = null;
+    }
+    stream.onopen?.();
+  }
+
+  interrupted(stream, reason = "all-channels-disconnected") {
+    if (this.readyState === 2) return;
+    this.interruptedAt ??= Date.now();
+    this.readyState = 0;
+    stream.onerror?.({ reason });
+  }
+
+  failed(entry, constructFailed) {
+    const now = Date.now();
+    this.interruptedAt ??= now;
+    const prior = this.retries.get(entry.origin);
+    const stable = entry.readyAt != null && now - entry.readyAt >= 30000;
+    const failures = stable ? 1 : (prior?.failures ?? 0) + 1;
+    const delayMs = Math.min(10000, 500 * 2 ** Math.min(failures - 1, 5));
+    this.retries.set(entry.origin, { failures, at: now + delayMs, constructFailed, resetEpoch: prior?.resetEpoch });
+    return { delayMs, attempt: Math.min(10000, failures) };
+  }
+
+  wake(epoch) {
+    for (const retry of this.retries.values()) {
+      // 真实切网允许每代提前探一次；周期 HTTP 200、同代多个窗口唤醒都不能反复绕过退避。
+      if (epoch > 0 && !retry.constructFailed && retry.resetEpoch !== epoch) {
+        retry.at = 0;
+        retry.resetEpoch = epoch;
+      }
+    }
+  }
+
+  schedule(update, routes, now) {
+    clearTimeout(this.timer);
+    if (this.readyState === 2 || globalThis.document?.hidden) return;
+    const deadlines = routes.map(route => Math.max(this.retries.get(route.origin)?.at || 0, health(route).retryAt)).filter(at => at > now);
+    if (deadlines.length) this.timer = setTimeout(update, Math.max(1, Math.min(...deadlines) - now));
+  }
+
+  close() {
+    this.readyState = 2;
+    clearTimeout(this.timer);
+    this.retries.clear();
+  }
+}
+
 export function createChannelEventStream() {
   const sockets = new Map();
-  const retries = new Map();
+  const supervisor = new ConnectionSupervisor();
+  const retries = supervisor.retries;
   let closed = false,
     gapTimer = null,
-    routeRetry = null,
     offlineTimer = null,
     recovering = false,
     recoveryController = null;
@@ -1352,7 +1438,6 @@ export function createChannelEventStream() {
   const network = createStreamNetworkGuard();
   let lastWakeReason = "";
   let lastWakeAt = 0;
-  let readyState = 0;
   let pingSequence = 0;
   let networkEpoch = 0;
   let lastOpenStreamReady = false;
@@ -1361,7 +1446,7 @@ export function createChannelEventStream() {
     recordDiagnostic(name, {
       ...diagnosticLocation(new URL("/api/events/ws", entry.origin).href),
       requestId: entry.requestId,
-      readyState,
+      readyState: supervisor.readyState,
       online: globalThis.navigator?.onLine !== false,
       visible: !globalThis.document?.hidden,
       ...fields,
@@ -1460,7 +1545,7 @@ export function createChannelEventStream() {
     onfluctuation: null,
     oncursor: null,
     get readyState() {
-      return readyState;
+      return supervisor.readyState;
     },
     // 返回当前活跃 WS 最近一次收到服务端下行帧/打开的时间戳，供上层会话轮询在 WS 活跃期降频。
     get lastActivityAt() {
@@ -1489,7 +1574,7 @@ export function createChannelEventStream() {
     // 用户要求优化手机端 Wi-Fi 切换与短时波动网络探测：
     // 收到切网/恢复信号时总是先清除 explicitOffline 与离线防抖（避免原生断网恢复后永久卡死），
     // 对已打开连接优先发 2.5s 轻量 ping 验活；当调用方紧接着发起 HTTP recoveryProbe 时传 deferOpen:true
-    // 交由探测成功后的 recoveryVersion 统一建连，避免双次握手浪费，同时对无活跃连接的直接恢复立刻清旧网退避重建。
+    // 交由恢复探测结束后的 resume-open 建连，避免双次握手；真实网络变更可提前唤醒一次。
     noteNetworkChange({ reason = "route-change", online = browserNetworkAvailable(), explicit = true, immediate = false, deferOpen = false } = {}) {
       if (closed) return;
       if (!online) {
@@ -1513,7 +1598,7 @@ export function createChannelEventStream() {
       const realSwitch = reason === "online" || reason === "route-change";
       const resumeOpen = reason === "resume-open";
       // 单次 window.online 会同时驱动 channels.js handleOnline() 与微任务中的 probeConnectionRecovery(deferOpen:true)；
-      // 300ms 内同 reason 去重不再二次递增 networkEpoch，避免紧随其后的 resume-open 或 HTTP recoveryVersion 误杀刚建好的新握手。
+      // 300ms 内同 reason 去重不再二次递增 networkEpoch，防止重复通知退役新握手。
       const duplicateSameReasonWake = realSwitch && lastWakeReason === reason && now >= lastWakeAt && now - lastWakeAt < 300;
       if (realSwitch && !duplicateSameReasonWake) {
         networkEpoch++;
@@ -1522,11 +1607,7 @@ export function createChannelEventStream() {
       }
       const hasActiveSocket = [...sockets.values()].some(entry => entry.active && entry.socket);
       if ((realSwitch || resumeOpen) && !hasActiveSocket && !deferOpen) {
-        for (const [origin, retry] of [...retries.entries()]) {
-          if (!retry?.constructFailed && retry.resetEpoch !== networkEpoch) {
-            retries.set(origin, { ...retry, at: 0, resetEpoch: networkEpoch });
-          }
-        }
+        supervisor.wake(networkEpoch);
       }
       for (const entry of sockets.values()) {
         syncEntryClock(entry, now);
@@ -1543,10 +1624,9 @@ export function createChannelEventStream() {
     close() {
       if (closed) return;
       closed = true;
-      readyState = 2;
+      supervisor.close();
       clearOfflineDebounce();
       clearTimeout(gapTimer);
-      clearTimeout(routeRetry);
       recoveryController?.abort();
       listeners.delete(update);
       globalThis.removeEventListener?.("online", handleOnline);
@@ -1557,9 +1637,11 @@ export function createChannelEventStream() {
       sockets.clear();
     },
   };
+  let stalledReplays = 0;
   async function recover() {
     if (closed || recovering || !merger.epoch) return;
     recovering = true;
+    const previous = merger.query();
     const controller = (recoveryController = new AbortController());
     const timer = setTimeout(() => controller.abort(new DOMException("事件补读超时", "TimeoutError")), 10000);
     try {
@@ -1571,13 +1653,22 @@ export function createChannelEventStream() {
           return response.json();
         },
       );
-      if (!closed) merger.accept(value);
+      if (!closed && previous === merger.query()) {
+        // 只有新 WS 握手可切换代次。补读撞上重启、过期线路或非法信封时只通知窗口核对快照。
+        if (value?.method !== "remote/streamReady" || value.channelEpoch !== merger.epoch || !merger.accept(value)) merger.requireSnapshot();
+      }
     } catch {
-      if (!closed) stream.onmessage?.({ data: '{"method":"remote/resync"}' });
+      if (!closed && previous === merger.query()) merger.requireSnapshot();
     } finally {
       clearTimeout(timer);
       recovering = false;
       if (recoveryController === controller) recoveryController = null;
+      // 同一游标补读两次仍未前进时切换快照，避免 1 秒定时器无限请求同一段日志。
+      stalledReplays = merger.pending.size && previous === merger.query() ? stalledReplays + 1 : 0;
+      if (!closed && stalledReplays >= 2) {
+        stalledReplays = 0;
+        merger.requireSnapshot();
+      }
       if (!closed && merger.pending.size && !gapTimer)
         gapTimer = setTimeout(() => {
           gapTimer = null;
@@ -1586,7 +1677,6 @@ export function createChannelEventStream() {
     }
   }
   function dispose(entry, reason = "cancelled", { markChannelFault = false } = {}) {
-    clearTimeout(entry.retry);
     clearInterval(entry.watch);
     clearPingTimer(entry, { resetPendingSent: true });
     entry.active = false;
@@ -1669,16 +1759,12 @@ export function createChannelEventStream() {
       }
     }
     if (route) healthyRoute(route, entry.sequence);
-    retries.delete(entry.origin);
-    if (readyState !== 1) {
-      readyState = 1;
-      stream.onopen?.();
-    }
+    supervisor.ready(entry, stream, diagnostic);
   }
   function open(entry) {
     const route = routes().find(route => route.origin === entry.origin);
     if (!route) return;
-    // 绝不以永不衰减的 state.recoveryVersion 绕过离线守卫，避免纯离线/飞行模式下无限重建 WS。
+    // 旧的 HTTP 成功证据不能绕过当前离线守卫。
     if (closed || explicitOffline || !network.available() || globalThis.document?.hidden || !sockets.has(entry.origin)) return;
     const expectedServer = route.token ? configuration.serverId : null;
     const url = new URL(`/api/events/ws${merger.query()}`, entry.origin);
@@ -1686,8 +1772,7 @@ export function createChannelEventStream() {
     entry.requestId = newDiagnosticRequestId("ws");
     entry.startedAt = Date.now();
     entry.networkEpoch = networkEpoch;
-    entry.openedByNetworkWake = networkEpoch > 0 && lastWakeAt > 0 && entry.startedAt >= lastWakeAt && entry.startedAt - lastWakeAt < 300;
-    entry.streamReadyReceived = false;
+    entry.readyAt = null;
     lastOpenStreamReady = false;
     if (entry.requestId) url.searchParams.set("diag", entry.requestId);
     if (typeof DecompressionStream === "function") url.searchParams.set("bin", "1");
@@ -1720,9 +1805,8 @@ export function createChannelEventStream() {
     socket.addEventListener?.("close", closedSocket, { once: true });
     entry.socket = socket;
     entry.active = false;
-    entry.verified = !route.token;
+    entry.verified = false;
     entry.supportsPing = false;
-    entry.openedAt = null;
     entry.lastOpenDurationMs = 0;
     entry.lastPongRttMs = 0;
     entry.pendingPingSentAt = 0;
@@ -1748,40 +1832,35 @@ export function createChannelEventStream() {
     socket.onopen = () => {
       if (closed || entry.socket !== socket) return;
       const now = Date.now();
-      entry.openedAt = entry.activity = now;
+      entry.activity = now;
       entry.lastOpenDurationMs = Math.max(0, now - entry.startedAt);
       diagnostic("socket.open", entry, { phase: "open", durationMs: entry.lastOpenDurationMs });
-      if (entry.verified) connected(entry, route);
     };
     // 按连接串行化二进制 gzip 帧的异步解压队列：纯文本且无在途解压时走同步快路径，
     // 一旦有二进制帧在途则严格按 FIFO 依次投递后续文本/二进制帧，杜绝乱序超车。
     let decodeChain = Promise.resolve();
     let decodePending = 0;
     const deliverEvent = event => {
-      // 次通道未完成身份校验前必须先强校验首帧 remote/streamReady，防止未验签对端用 remote/pong 绕过首帧校验。
-      if (route.token && (!entry.verified || event?.method === "remote/streamReady")) {
-        if (event?.method !== "remote/streamReady" || event.channelEpoch !== expectedServer || !Number.isSafeInteger(event.cursor) || event.cursor < 0) {
+      if (event?.method === "remote/unauthorized") {
+        // 主通道可能在握手前已撤权；次通道身份失效只淘汰该线路，不能重置整台设备。
+        if (route.token) fail(entry, "handshake-invalid");
+        else stream.onmessage?.({ data: JSON.stringify(event) });
+        return;
+      }
+      // 主次通道都等 Harness 的 streamReady，不能把 TCP 升级、心跳或 HTTP 成功当作授权事件流就绪。
+      if (!entry.verified || event?.method === "remote/streamReady") {
+        if (event?.method !== "remote/streamReady" || (route.token && event.channelEpoch !== expectedServer) || !merger.accept(event)) {
           diagnostic("socket.error", entry, { phase: "failure", reason: "handshake-invalid" });
           fail(entry, "handshake-invalid");
           return;
         }
+        // 回放撤权或配置变更可同步关闭原流，不能再把被替换的 socket 报为在线。
+        if (closed || entry.socket !== socket) return;
         entry.verified = true;
         if (event.pingSupported === true) entry.supportsPing = true;
-        // 先经 merger 判定本次 streamReady 是否连续（无 reset/gap），再回调 connected -> onopen 供上层准确读取 hasContinuousCursor。
-        merger.accept(event);
-        entry.streamReadyReceived = true;
         lastOpenStreamReady = true;
         stream.oncursor?.({ continuous: stream.hasContinuousCursor });
         connected(entry, route);
-        return;
-      }
-      if (event?.method === "remote/streamReady") {
-        if (event.pingSupported === true) entry.supportsPing = true;
-        merger.accept(event);
-        entry.streamReadyReceived = true;
-        lastOpenStreamReady = true;
-        // 主通道 onopen 早于首帧 streamReady 到达：首帧落地后同步推送精确游标连续态供 SharedWorker 更新。
-        stream.oncursor?.({ continuous: stream.hasContinuousCursor });
         return;
       }
       if (event?.method === "remote/pong") {
@@ -1820,9 +1899,15 @@ export function createChannelEventStream() {
       }
       const rawData = message.data;
       if (typeof rawData === "string" && decodePending === 0) {
+        let event;
         try {
-          deliverEvent(JSON.parse(rawData));
-        } catch {}
+          event = JSON.parse(rawData);
+        } catch {
+          if (entry.verified) merger.accept({ method: "remote/resync" });
+          else fail(entry, "handshake-invalid");
+          return;
+        }
+        deliverEvent(event);
         return;
       }
       decodePending++;
@@ -1833,7 +1918,10 @@ export function createChannelEventStream() {
           try {
             event = typeof rawData === "string" ? JSON.parse(rawData) : await decodeWsBinaryJsonFrame(rawData);
           } catch {
-            if (typeof rawData !== "string" && !closed && entry.socket === socket) {
+            if (typeof rawData === "string" && !closed && entry.socket === socket) {
+              if (entry.verified) merger.accept({ method: "remote/resync" });
+              else fail(entry, "handshake-invalid");
+            } else if (!closed && entry.socket === socket) {
               diagnostic("socket.error", entry, { phase: "failure", reason: "binary-frame-invalid" });
               fail(entry, "binary-frame-invalid");
             }
@@ -1841,9 +1929,10 @@ export function createChannelEventStream() {
           }
           if (closed || entry.socket !== socket) return;
           // 与纯文本快路径一致：仅协议解码失败触发 binary-frame-invalid 断链，业务监听异常不得误拆健康 WS。
-          try {
-            deliverEvent(event);
-          } catch {}
+          deliverEvent(event);
+        })
+        .catch(() => {
+          if (!closed && entry.socket === socket) merger.accept({ method: "remote/resync" });
         })
         .finally(() => {
           decodePending--;
@@ -1860,32 +1949,26 @@ export function createChannelEventStream() {
     };
   }
   function fail(entry, reason = "network-error", { constructFailed = false } = {}) {
-    if (entry.openedAt !== null && Date.now() - entry.openedAt >= 30000) entry.failures = 0;
-    entry.openedAt = null;
+    const retry = supervisor.failed(entry, constructFailed);
     dispose(entry, reason, { markChannelFault: true });
     entry.socket = null;
     entry.active = false;
-    const failures = (retries.get(entry.origin)?.failures || 0) + 1;
-    const delayMs = Math.min(10000, 500 * 2 ** Math.min(failures - 1, 5));
-    retries.set(entry.origin, { failures, at: Date.now() + delayMs, sequence: entry.sequence || 0, constructFailed });
-    diagnostic("socket.retry", entry, { phase: "retry", reason, delayMs, attempt: Math.min(10000, failures) });
+    diagnostic("socket.retry", entry, { phase: "retry", reason, ...retry });
     if (!closed && ![...sockets.values()].some(entry => entry.active)) {
-      readyState = 0;
-      stream.onerror?.({ reason: "all-channels-disconnected" });
+      supervisor.interrupted(stream);
     }
     update();
   }
   function teardownOfflineSockets(reason = "offline") {
     if (closed) return;
     clearOfflineDebounce();
-    const hadSocketOrOpen = readyState === 1 || [...sockets.values()].some(entry => entry.socket);
+    const hadSocketOrOpen = supervisor.readyState === 1 || [...sockets.values()].some(entry => entry.socket);
     for (const entry of sockets.values()) {
       dispose(entry, "offline");
       entry.socket = null;
       entry.active = false;
     }
-    readyState = 0;
-    if (hadSocketOrOpen) stream.onerror?.({ reason });
+    if (hadSocketOrOpen) supervisor.interrupted(stream, reason);
   }
   // 手机端 Wi-Fi 切换常产生 200ms～1s 的瞬时 offline 抖动；先发波动信号并防抖 1.2s，
   // 期间若恢复 online 则免于粗暴拆掉可能仍存活的底层连接，持续离线再真正拆除 socket；
@@ -1902,13 +1985,7 @@ export function createChannelEventStream() {
         stream.noteNetworkChange({ reason: "online", online: true });
         return;
       }
-      for (const entry of sockets.values()) {
-        dispose(entry, "offline");
-        entry.socket = null;
-        entry.active = false;
-      }
-      readyState = 0;
-      stream.onerror?.({ reason: "offline" });
+      teardownOfflineSockets(reason);
     }, WS_OFFLINE_DEBOUNCE_MS);
   }
   function offline() {
@@ -1927,7 +2004,7 @@ export function createChannelEventStream() {
   function resume() {
     if (closed) return;
     if (globalThis.document?.hidden) {
-      for (const entry of sockets.values()) clearTimeout(entry.retry);
+      clearTimeout(supervisor.timer);
       return;
     }
     // 与 events-client.js restore() 对齐：切后台期间已离线再切回前台时，绝不给死链续期 20s 宽限，
@@ -1947,15 +2024,7 @@ export function createChannelEventStream() {
   }
   function update() {
     if (closed) return;
-    clearTimeout(routeRetry);
     const now = Date.now();
-    // 用户要求探测成功即可恢复连接：新于失败握手的成功请求解除旧 socket 退避；
-    // 只读探测仍须先通过 HTTP 身份/响应检查，服务端 Retry-After 继续生效。
-    for (const route of routes()) {
-      const retry = retries.get(route.origin),
-        state = health(route);
-      if (retry && state.recoveryVersion > retry.sequence && state.failures === 0 && state.retryAt <= now) retries.delete(route.origin);
-    }
     const eligible = routes().filter(route => supportsRequest(route, "/api/events/ws", "GET"));
     const candidates = orderedRoutes(eligible, channelMeasurements, { allowCooldownProbe: true }).filter(route => (retries.get(route.origin)?.at || 0) <= now);
     const current = candidates.find(route => sockets.get(route.origin)?.active);
@@ -1980,33 +2049,17 @@ export function createChannelEventStream() {
         dispose(entry, "route-change", { markChannelFault: originFaulted });
         sockets.delete(origin);
       }
-    if (readyState === 1 && ![...sockets.values()].some(entry => entry.active)) {
-      readyState = 0;
-      stream.onerror?.({ reason: "all-channels-disconnected" });
+    if (supervisor.readyState === 1 && ![...sockets.values()].some(entry => entry.active)) {
+      supervisor.interrupted(stream);
     }
     // 小幅延迟抖动保留已有连接；明确故障或明显更快的线路才接替。
     for (const route of available) {
-      if (!sockets.has(route.origin)) sockets.set(route.origin, { origin: route.origin, failures: 0 });
+      if (!sockets.has(route.origin)) sockets.set(route.origin, { origin: route.origin });
       const entry = sockets.get(route.origin);
-      const state = health(route);
-      // 保护同一次 online/切网唤醒在 <1000ms 内刚刚发起的全新握手，不被微任务紧随其后的 HTTP recoveryVersion 误判为旧握手掐死。
-      const freshWakeHandshake =
-        entry.openedByNetworkWake === true &&
-        (entry.networkEpoch || 0) === networkEpoch &&
-        now >= (entry.startedAt || 0) &&
-        now - (entry.startedAt || 0) < 1000;
-      if (entry.socket && !entry.active && !freshWakeHandshake && state.recoveryVersion > entry.sequence && state.failures === 0 && state.retryAt <= now) {
-        // 保留已打开的连接，只退役被新探测证实已经过时的握手；不用再等 45 秒看门狗。
-        dispose(entry, "replace");
-        entry.socket = null;
-      }
-      if (!entry.socket) {
-        clearTimeout(entry.retry);
-        open(entry);
-      }
+      // 同代握手只能由超时、真实切网或 socket 错误退役，不能被其他窗口的 HTTP 快探打断。
+      if (!entry.socket) open(entry);
     }
-    const waiting = [...retries.values().map(value => value.at), ...routes().map(route => health(route).retryAt)].filter(at => at > now);
-    if (waiting.length && !globalThis.document?.hidden) routeRetry = setTimeout(update, Math.max(100, Math.min(...waiting) - now));
+    supervisor.schedule(update, eligible, now);
   }
   function handleOnline() {
     notifyStreamOnlineIfNotGuarded({ inactive: closed, explicitOffline, explicitOfflineAt, stream });

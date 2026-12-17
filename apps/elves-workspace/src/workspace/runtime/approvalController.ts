@@ -141,6 +141,9 @@ class ApprovalControllerRuntime {
   private readonly inFlightRequests = new Set<string>();
   private readonly inFlightQueueActions = new Set<string>();
   private readonly asyncQuestionReceipts = new Map<string, AsyncQuestionReceiptRecord>();
+  private readonly pendingActions = new Map<string, { threadId: string; ownerKey: ReceiptOwnerKey; requestId?: string }>();
+  private readonly pendingQueueReads = new Set<string>();
+  private readonly steerMessageIds = new Map<string, string>();
 
   constructor(options: ApprovalControllerOptions) {
     this.deps = resolveRuntimeStores(options);
@@ -224,13 +227,15 @@ class ApprovalControllerRuntime {
     const lockKey = `${params.ownerKey}:${id}:${params.requestId}`;
     if (this.inFlightRequests.has(lockKey)) return { status: "pending", requestId: params.requestId, error: "请求正在提交中，请稍候。" };
     const authEpoch = this.deps.receiptStore.getState().authEpoch;
+    const receiptId = createIdempotencyKey(this.deps.transport);
+    const track = () => this.pendingActions.set(receiptId, { threadId: id, ownerKey: params.ownerKey, requestId: params.requestId });
     this.inFlightRequests.add(lockKey);
     this.updateRequestItemStatus(params.ownerKey, params.requestId, "submitting");
     try {
       const env = await this.deps.callJson<ReceiptEnvelope<RequestsSnapshotLike>>(
         `/api/action/${params.action}`,
         { threadId: id, requestId: params.requestId, method: params.method, ...params.fields },
-        { idempotencyKey: createIdempotencyKey(this.deps.transport), isSidePanel: params.isSidePanel },
+        { idempotencyKey: receiptId, isSidePanel: params.isSidePanel },
       );
       if (this.deps.receiptStore.getState().authEpoch !== authEpoch) return { status: "unknown", requestId: params.requestId };
       const state = normalizeReceiptEnvelopeState(env);
@@ -238,11 +243,14 @@ class ApprovalControllerRuntime {
         this.applyRequestsResult(params.ownerKey, id, params.requestId, env.result, "blocking", authEpoch);
         return { status: "completed", requestId: params.requestId };
       }
+      if (state !== "failed") track();
       this.updateRequestItemStatus(params.ownerKey, params.requestId, state === "failed" ? "pending" : "confirming");
       return { status: state, requestId: params.requestId, error: env.result?.message || (state === "failed" ? "操作被拒绝" : undefined) };
     } catch (rawError) {
       const err = toApiError(rawError, "审批提交失败");
+      if (this.deps.receiptStore.getState().authEpoch !== authEpoch) return { status: "unknown", requestId: params.requestId };
       const errState = classifyOperationErrorState(err);
+      if (errState !== "failed") track();
       this.updateRequestItemStatus(params.ownerKey, params.requestId, errState === "failed" ? "pending" : "confirming");
       return { status: errState, requestId: params.requestId, error: err.message };
     } finally {
@@ -324,6 +332,7 @@ class ApprovalControllerRuntime {
       return this.settleAsyncQuestionEnvelope(mapKey, record, env, authEpoch);
     } catch (rawError) {
       const err = toApiError(rawError, "回答提交失败");
+      if (this.deps.receiptStore.getState().authEpoch !== authEpoch) return { status: "unknown", requestId: request.id };
       return this.settleAsyncErrorOrState(mapKey, record, classifyOperationErrorState(err), err.message);
     }
   };
@@ -332,6 +341,7 @@ class ApprovalControllerRuntime {
     const authEpoch = this.deps.receiptStore.getState().authEpoch;
     let settled = 0;
     for (const [mapKey, record] of [...this.asyncQuestionReceipts.entries()]) {
+      if (this.deps.receiptStore.getState().authEpoch !== authEpoch) break;
       try {
         // 仅查询既有回执，绝不重发回答或跳过
         const env = await this.deps.callJson<ReceiptEnvelope<RequestsSnapshotLike>>(`/api/receipts/${encodeURIComponent(record.receiptId)}`, undefined, {
@@ -350,6 +360,40 @@ class ApprovalControllerRuntime {
   };
 
   listAsyncQuestionReceipts = (): readonly AsyncQuestionReceiptRecord[] => [...this.asyncQuestionReceipts.values()];
+
+  // 只记录未确定的操作身份，不保存回答、命令或消息正文；恢复时查询原回执，绝不重发。
+  recoverPendingActions = async (): Promise<void> => {
+    const epoch = this.deps.receiptStore.getState().authEpoch;
+    for (const [receiptId, action] of [...this.pendingActions]) {
+      if (this.deps.receiptStore.getState().authEpoch !== epoch) return;
+      const env = await this.deps
+        .callJson<ReceiptEnvelope<RequestsSnapshotLike & QueueSnapshotLike>>(`/api/receipts/${encodeURIComponent(receiptId)}`, undefined, {
+          resourcePriority: "background",
+        })
+        .catch(() => null);
+      if (!env || this.pendingActions.get(receiptId) !== action || this.deps.receiptStore.getState().authEpoch !== epoch) continue;
+      const state = normalizeReceiptEnvelopeState(env);
+      if (state !== "completed" && state !== "failed") continue;
+      this.pendingActions.delete(receiptId);
+      if (action.requestId) {
+        if (state === "completed") this.applyRequestsResult(action.ownerKey, action.threadId, action.requestId, env.result, "blocking", epoch);
+        else this.updateRequestItemStatus(action.ownerKey, action.requestId, "pending");
+      } else if (state === "completed") {
+        // 队列可能已继续变化，不能用旧回执覆盖较新的排序、暂停或删除。
+        this.pendingQueueReads.add(action.threadId);
+      }
+    }
+    // 回执完成和队列核对成功是两件事。失败后只保留待核对的会话，不重发操作，也不重复查已确认的回执。
+    for (const id of [...this.pendingQueueReads]) {
+      if (this.deps.receiptStore.getState().authEpoch !== epoch) return;
+      try {
+        await this.reloadQueue(id);
+        if (this.deps.receiptStore.getState().authEpoch === epoch) this.pendingQueueReads.delete(id);
+      } catch {
+        continue;
+      }
+    }
+  };
   dismissAsyncQuestionReceipt = (threadId: string, requestId: string): boolean => this.asyncQuestionReceipts.delete(`${threadId}:${requestId}`);
 
   private respondElicitation(ownerKey: ReceiptOwnerKey, threadId: string, requestId: string, response: Record<string, unknown>) {
@@ -377,8 +421,11 @@ class ApprovalControllerRuntime {
   reloadQueue = async (threadId: string, signal?: AbortSignal): Promise<readonly ThreadQueueMessage[]> => {
     const id = threadId.trim();
     if (!id) return [];
-    const res = await this.deps.callJson<QueueSnapshotLike>("/api/read/queue", { threadId: id }, { signal });
-    const messages = Array.isArray(res?.queuedMessages) ? res.queuedMessages : [];
+    const epoch = this.deps.receiptStore.getState().authEpoch;
+    const res = await this.deps.callJson<QueueSnapshotLike & { threadId?: string }>("/api/read/queue", { threadId: id }, { signal });
+    if (epoch !== this.deps.receiptStore.getState().authEpoch || signal?.aborted) throw new DOMException("队列读取已失效", "AbortError");
+    if (!Array.isArray(res?.queuedMessages) || (res.threadId != null && res.threadId !== id)) throw new Error("队列快照无效");
+    const messages = res.queuedMessages;
     syncQueueSnapshot(this.deps.liveStore, id, { ...res, queuedMessages: messages }, { authoritative: true, updatedAt: this.deps.now() });
     return messages;
   };
@@ -404,6 +451,7 @@ class ApprovalControllerRuntime {
     }
     const authEpoch = this.deps.receiptStore.getState().authEpoch;
     const receiptId = createIdempotencyKey(this.deps.transport);
+    const track = () => this.pendingActions.set(receiptId, { threadId: params.threadId, ownerKey: params.ownerKey });
     if (params.lockKey) this.inFlightQueueActions.add(params.lockKey);
     this.deps.receiptStore.getState().setActivity(params.ownerKey, { busy: true }, authEpoch);
     try {
@@ -412,14 +460,17 @@ class ApprovalControllerRuntime {
         { threadId: params.threadId, ...params.body },
         { idempotencyKey: receiptId },
       );
+      if (this.deps.receiptStore.getState().authEpoch !== authEpoch) return { outcome: { status: "unknown", receiptId } };
       const state = normalizeReceiptEnvelopeState(env);
       if (state === "completed") {
         const applied = this.applyQueueResult(params.threadId, env.result, params.fallbackMessages?.());
         return { outcome: { status: "completed", receiptId, queuedMessages: applied }, result: env.result };
       }
+      if (state !== "failed") track();
       return { outcome: { status: state, receiptId, error: env.result?.message }, result: env.result };
     } catch (rawError) {
       const err = toApiError(rawError, params.errorFallback ?? "队列操作失败");
+      if (classifyOperationErrorState(err) !== "failed" && this.deps.receiptStore.getState().authEpoch === authEpoch) track();
       return { outcome: { status: classifyOperationErrorState(err) === "failed" ? "failed" : "unknown", receiptId, error: err.message } };
     } finally {
       if (params.lockKey) this.inFlightQueueActions.delete(params.lockKey);
@@ -519,12 +570,14 @@ class ApprovalControllerRuntime {
     const authEpoch = store.authEpoch;
     const receiptId = createIdempotencyKey(this.deps.transport);
     this.inFlightQueueActions.add(lockKey);
+    this.steerMessageIds.set(receiptId, messageId);
     // AGENTS.md 远程发送铁律：引导中绝不提前插入会话正文；仅记录 pending 与活动态
     store.setPending(ownerKey, { clientMessageId, receiptId, threadId: id, action: "steerQueued", state: "sending", authEpoch });
     store.setActivity(ownerKey, { busy: true, sending: true }, authEpoch);
     try {
       const body = { threadId: id, messageId };
       const env = await this.deps.callJson<ReceiptEnvelope<QueueSnapshotLike>>("/api/action/steerQueued", body, { idempotencyKey: receiptId });
+      if (this.deps.receiptStore.getState().authEpoch !== authEpoch) return { status: "unknown", receiptId, clientMessageId };
       const state = normalizeReceiptEnvelopeState(env);
       if (state === "completed") {
         const text = typeof targetMsg?.text === "string" ? targetMsg.text : typeof targetMsg?.prompt === "string" ? targetMsg.prompt : undefined;
@@ -534,9 +587,11 @@ class ApprovalControllerRuntime {
       return this.settleSteerIncomplete(ownerKey, authEpoch, { receiptId, clientMessageId }, state, env.result?.message);
     } catch (rawError) {
       const err = toApiError(rawError, "引导发送失败");
+      if (this.deps.receiptStore.getState().authEpoch !== authEpoch) return { status: "unknown", receiptId, clientMessageId };
       return this.settleSteerIncomplete(ownerKey, authEpoch, { receiptId, clientMessageId }, classifyOperationErrorState(err), err.message);
     } finally {
       this.inFlightQueueActions.delete(lockKey);
+      if (this.deps.receiptStore.getState().owners[ownerKey]?.pending?.receiptId !== receiptId) this.steerMessageIds.delete(receiptId);
       this.deps.receiptStore.getState().setActivity(ownerKey, { busy: false, sending: false }, authEpoch);
     }
   };
@@ -547,39 +602,49 @@ class ApprovalControllerRuntime {
     messageId: string,
     receiptId: string,
   ): Promise<{ readonly confirmed: boolean; readonly state: "completed" | "unknown" | "failed" }> => {
-    const authEpoch = this.deps.receiptStore.getState().authEpoch;
+    const { authEpoch, pending, stale } = this.deps.captureReceipt(ownerKey, receiptId);
+    if (stale() || (pending?.threadId && pending.threadId !== threadId)) return { confirmed: false, state: "unknown" };
+    const clientMessageId = pending?.clientMessageId ?? messageId;
+    messageId = this.steerMessageIds.get(receiptId) ?? messageId;
     try {
       const env = await this.deps.callJson<ReceiptEnvelope<QueueSnapshotLike>>(`/api/receipts/${encodeURIComponent(receiptId)}`, undefined, {
         resourcePriority: "background",
       });
+      if (stale()) return { confirmed: false, state: "unknown" };
       const state = normalizeReceiptEnvelopeState(env);
       if (state === "completed") {
-        this.confirmSteerDelivery(ownerKey, threadId, { messageId, clientMessageId: messageId }, authEpoch, env.result);
+        this.confirmSteerDelivery(ownerKey, threadId, { messageId, clientMessageId }, authEpoch, env.result);
         return { confirmed: true, state: "completed" };
       }
       if (state === "failed") {
-        this.deps.receiptStore.getState().clearPending(ownerKey, messageId);
+        this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
         return { confirmed: false, state: "failed" };
       }
       return { confirmed: false, state: "unknown" };
     } catch (rawError) {
       // 回执 404 不凭空假定成功：仅当队列已移除且历史中出现同 clientId 的非 pending 原生 userMessage 时才确认落地
-      if (toApiError(rawError).code !== 404) return { confirmed: false, state: "unknown" };
+      if (stale() || toApiError(rawError).code !== 404) return { confirmed: false, state: "unknown" };
       const queue = await this.deps.callJson<QueueSnapshotLike>("/api/read/queue", { threadId }).catch(() => null);
-      if (!queue?.queuedMessages || queue.queuedMessages.some(m => m.id === messageId)) return { confirmed: false, state: "unknown" };
+      if (stale() || !queue?.queuedMessages || queue.queuedMessages.some(m => m.id === messageId)) return { confirmed: false, state: "unknown" };
       const history = await this.deps
         .callJson<{ readonly threadId?: string; readonly data?: readonly ThreadTurnRecord[] }>("/api/read/history", { threadId })
         .catch(() => null);
-      const hasNative = (item: ThreadTurnItem) => item.type === "userMessage" && item.clientId === messageId && !item.remotePendingInput;
+      if (stale()) return { confirmed: false, state: "unknown" };
+      const hasNative = (item: ThreadTurnItem) => item.type === "userMessage" && item.clientId === clientMessageId && !item.remotePendingInput;
       if (history?.threadId === threadId && Array.isArray(history.data) && history.data.some(turn => turn.items.some(hasNative))) {
-        this.confirmSteerDelivery(ownerKey, threadId, { messageId, clientMessageId: messageId }, authEpoch, queue);
+        this.confirmSteerDelivery(ownerKey, threadId, { messageId, clientMessageId }, authEpoch, queue);
         return { confirmed: true, state: "completed" };
       }
       return { confirmed: false, state: "unknown" };
+    } finally {
+      if (this.deps.receiptStore.getState().owners[ownerKey]?.pending?.receiptId !== receiptId) this.steerMessageIds.delete(receiptId);
     }
   };
 
   dispose = (): void => {
+    this.pendingActions.clear();
+    this.pendingQueueReads.clear();
+    this.steerMessageIds.clear();
     this.inFlightRequests.clear();
     this.inFlightQueueActions.clear();
     this.asyncQuestionReceipts.clear();

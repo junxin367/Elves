@@ -750,6 +750,7 @@ async function startMockHarnessServer() {
       onClose: () => wsClients.delete(client),
     });
     wsClients.add(client);
+    client.sendText(JSON.stringify({ method: "remote/streamReady", channelEpoch: "workspace-e2e", cursor: 0, events: [], pingSupported: true }));
   });
 
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -842,7 +843,10 @@ async function openTrackedPage(browser, { injectDesktop = false, viewport = { wi
         openPreview: () => Promise.resolve(),
         openExternal: () => Promise.resolve(),
         addProject: () => Promise.resolve(),
-        recoverAuthentication: () => Promise.resolve(),
+        recoverAuthentication: () => {
+          window.nativeRenewals = (window.nativeRenewals || 0) + 1;
+          return window.renewalGate || Promise.resolve();
+        },
         getSystemTheme: () => "light",
       };`,
     });
@@ -1257,6 +1261,62 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
         await ctx.close();
       }
     });
+
+    for (const direct of [false, true]) {
+      await t.test(`Harness 恢复：${direct ? "直连" : "共享"}流单会话补读，同身份续签保留编辑器和草稿`, async () => {
+        const ctx = await openTrackedPage(browser, { injectDesktop: true });
+        const { cdp } = ctx;
+        const editor = '[data-role="prosemirror-host"][contenteditable="true"]';
+        const threadId = "th-e2e-1";
+        const original = mock.state.threads[threadId];
+        mock.state.threads[threadId] = { ...original, tokenUsage: { modelContextWindow: 200000, last: { totalTokens: 20000 } } };
+        try {
+          if (direct) await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: "window.SharedWorker = undefined;" });
+          await cdp.navigateAndWaitLoad(`${mock.baseUrl}/`);
+          await waitFor(cdp, `document.body.innerText.includes("重构验收对话") && document.querySelector("#connection-state")?.textContent.includes("ms")`, {
+            mock,
+          });
+          await cdp.eval(
+            `Array.from(document.querySelectorAll('[data-workspace-sidebar="true"] span')).find(el => el.textContent.trim() === "重构验收对话").click()`,
+          );
+          await waitFor(
+            cdp,
+            `document.querySelector('[data-role="context-usage-ring"]')?.dataset.usagePercent === "10" && !!document.querySelector('${editor}')`,
+            { mock },
+          );
+          await cdp.clickSelector(editor);
+          await cdp.send("Input.insertText", { text: "同身份续签草稿" });
+          await waitFor(cdp, `document.querySelector('${editor}').textContent.includes("同身份续签草稿")`, { mock });
+          await cdp.eval(
+            `window.originalEditor = document.querySelector('${editor}'); window.renewalGate = new Promise(resolve => window.finishRenewal = resolve); void 0`,
+          );
+          mock.state.threads[threadId] = { ...original, tokenUsage: { modelContextWindow: 200000, last: { totalTokens: 76000 } } };
+          mock.pushEvent({ method: "remote/resync", params: { threadId } });
+          await waitFor(cdp, `document.querySelector('[data-role="context-usage-ring"]')?.dataset.usagePercent === "38"`, { mock });
+          mock.pushEvent({ method: "remote/unauthorized" });
+          await waitFor(cdp, `window.nativeRenewals === 1`, { mock });
+          assert.equal(await cdp.eval("window.originalEditor.isConnected"), true);
+          assert.equal(await cdp.eval(`window.originalEditor.textContent.includes("同身份续签草稿")`), true);
+          mock.state.threads[threadId] = { ...original, tokenUsage: { modelContextWindow: 200000, last: { totalTokens: 84000 } } };
+          await cdp.eval("window.finishRenewal()");
+          await waitFor(cdp, `document.querySelector('[data-role="context-usage-ring"]')?.dataset.usagePercent === "42"`, { mock });
+          await waitFor(cdp, `document.querySelector("#connection-state")?.textContent.includes("ms")`, { mock });
+          assert.deepEqual(
+            await cdp.eval(`({
+            mounted: window.originalEditor.isConnected,
+            same: window.originalEditor === document.querySelector('[data-role="prosemirror-host"]'),
+            draft: document.querySelector('[data-role="prosemirror-host"]')?.textContent.includes("同身份续签草稿"),
+            renewals: window.nativeRenewals
+          })`),
+            { mounted: true, same: true, draft: true, renewals: 1 },
+          );
+          assert.deepEqual(cdp.exceptions, []);
+        } finally {
+          mock.state.threads[threadId] = original;
+          await ctx.close();
+        }
+      });
+    }
 
     await t.test("只安装 AGY：未启用时可读设置，启用后回环离线仍向 AGY 创建会话", async () => {
       mock.state.agyOnly = true;

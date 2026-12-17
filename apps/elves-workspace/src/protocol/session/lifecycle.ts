@@ -101,12 +101,10 @@ import {
 } from "./connection-state";
 import {
   applyConnectionSnapshot,
-  beginConnectionGrace,
   clearConnectionGrace,
-  CONNECTION_FLUCTUATION_GRACE_MS,
-  CONNECTION_OFFLINE_GRACE_MS,
   handleSessionProbeFailure,
   hasRecentStreamActivity,
+  observeStreamLoss,
   readConnectionSession,
   setConnection,
   syncConnectionState,
@@ -126,6 +124,7 @@ import {
   installSessionWindowTitleSync,
   invalidateFileMenuCapabilities,
   loadSessionInstances,
+  recoverWorkspace,
   recoveryGeneration,
   reloadScheduledMessages,
   rememberDraft,
@@ -232,6 +231,12 @@ export async function reconnectChangedAuthorization(): Promise<any> {
   syncSharedSettings(null);
   await connect();
 }
+export function superviseStreamLoss(reason: string, disconnected: boolean) {
+  const graced = observeStreamLoss(reason, disconnected);
+  if (graced && isNetworkOnline()) scheduleFastRecoveryProbe({ reason });
+  return graced;
+}
+
 function openStream({ suppressErrors = false }: any = {}): any {
   if (getPageLeaving() || !session || (document.hidden && !sharedEventsAvailable())) return;
   stream?.close();
@@ -302,22 +307,7 @@ function openStream({ suppressErrors = false }: any = {}): any {
     }
   };
   current.onfluctuation = (event: any) => {
-    if (!isCurrent()) return;
-    const reason: any = event?.reason || "offline";
-    const graceMs: any =
-      reason === "offline"
-        ? typeof CONNECTION_OFFLINE_GRACE_MS === "number"
-          ? CONNECTION_OFFLINE_GRACE_MS
-          : 4500
-        : typeof CONNECTION_FLUCTUATION_GRACE_MS === "number"
-          ? CONNECTION_FLUCTUATION_GRACE_MS
-          : 6000;
-    if (beginConnectionGrace({ reason, graceMs })) {
-      const networkOnline: any = isNetworkOnline();
-      if (networkOnline && typeof scheduleFastRecoveryProbe === "function") {
-        scheduleFastRecoveryProbe({ reason });
-      }
-    }
+    if (isCurrent()) superviseStreamLoss(event?.reason || "offline", false);
   };
   current.onmessage = (event: any) => {
     if (!isCurrent()) return;
@@ -344,24 +334,7 @@ function openStream({ suppressErrors = false }: any = {}): any {
     }
     recordRuntimeDiagnostic("stream.error", { phase: "failure", reason: event?.reason, errorType: event?.name });
     const reason: any = event?.reason || "stream-error";
-    const graceMs: any =
-      reason === "offline"
-        ? typeof CONNECTION_OFFLINE_GRACE_MS === "number"
-          ? CONNECTION_OFFLINE_GRACE_MS
-          : 4500
-        : typeof CONNECTION_FLUCTUATION_GRACE_MS === "number"
-          ? CONNECTION_FLUCTUATION_GRACE_MS
-          : 6000;
-    const enteredGrace: any = current.readyState !== EventSource.CLOSED && beginConnectionGrace({ reason, graceMs });
-    if (!enteredGrace) {
-      setConnection(false);
-      markLiveThreadStale(privateInputScope(session));
-    } else {
-      const networkOnline: any = isNetworkOnline();
-      if (networkOnline && typeof scheduleFastRecoveryProbe === "function") {
-        scheduleFastRecoveryProbe({ reason });
-      }
-    }
+    if (!superviseStreamLoss(reason, true)) markLiveThreadStale(privateInputScope(session));
     // 内层 channels.js（readyState !== CLOSED）自带 500ms 起步指数退避并维护 ChannelEventMerger 增量游标，
     // 外层仅在流彻底关闭时才重建，避免外层 openStream() 与内层重连互相拆流并丢失增量游标。
     if (current.readyState !== EventSource.CLOSED || streamRetry !== null) return;
@@ -468,6 +441,7 @@ export function startConnectionPoll(deviceId?: any): any {
       noteHttpNetworkReachable(effectiveNetworkGen);
       const streamOpen = applyConnectionSnapshot(stream, current);
       if (streamOpen) lastHealthyPollAt = Date.now();
+      if (streamOpen) recoverWorkspace(false);
       if (!streamOpen) {
         stream?.noteNetworkChange?.({ reason: "resume-open", online: true });
       }
@@ -838,8 +812,8 @@ export function probeConnectionRecovery({ quiet = false, preserveGrace = false, 
             void reloadScheduledMessages(selectedId, { onlyIfNeeded: false });
           }
         }
-        void withRecoveryErrorSilence(() => refreshAll({ fresh: true })).catch(() => {});
       }
+      if (!recoverWorkspace(needsRefresh) && needsRefresh) void withRecoveryErrorSilence(() => refreshAll({ fresh: true })).catch(() => {});
     }
     return applied;
   }).finally(() => {
