@@ -106,8 +106,16 @@ export function ThemeModeCards({ bridge, appearanceState, onAppearanceUpdated, c
     <SettingsCard className={className}>
       <SettingRow
         title={<span id="appearance-theme-label">主题模式</span>}
+        stackOnNarrow
+        controlClassName="max-[760px]:justify-end"
         control={
-          <div id="appearance-theme-slot" role="group" aria-labelledby="appearance-theme-label" className="flex flex-wrap items-center gap-2.5">
+          /* 对齐 6072e9be6 features.css:1540-1542：手机端（<=760px）三卡同行不折行（总宽 <=210px、gap 4px、单卡缩略图 max-w 54px、3:2 比例） */
+          <div
+            id="appearance-theme-slot"
+            role="group"
+            aria-labelledby="appearance-theme-label"
+            className="flex flex-wrap items-center gap-2.5 max-[760px]:w-full max-[760px]:max-w-[210px] max-[760px]:flex-nowrap max-[760px]:gap-1"
+          >
             {THEME_MODE_ITEMS.map(item => {
               const pressed = selectedMode === item.id;
               const previewStyles = buildPreviewStyles(item.id);
@@ -120,7 +128,7 @@ export function ThemeModeCards({ bridge, appearanceState, onAppearanceUpdated, c
                   data-theme-mode={item.id}
                   onClick={() => handleSelectMode(item.id)}
                   className={cn(
-                    "elves-focus-ring appearance-none m-0 flex min-w-0 flex-col items-center gap-[5px] rounded-[10px] border p-1",
+                    "elves-focus-ring appearance-none m-0 flex min-w-0 flex-col items-center gap-[5px] rounded-[10px] border p-1 max-[760px]:flex-1",
                     "bg-transparent font-sans cursor-pointer select-none touch-manipulation",
                     "transition-[border-color,background-color,color] duration-150 motion-reduce:transition-none",
                     pressed ? "border-focus-ring text-fg" : "border-transparent text-muted hover:bg-hover/60 hover:text-fg",
@@ -129,7 +137,7 @@ export function ThemeModeCards({ bridge, appearanceState, onAppearanceUpdated, c
                   <span
                     aria-hidden="true"
                     style={previewStyles.container}
-                    className="relative block h-[44px] w-[68px] overflow-hidden rounded-[6px] border border-[#8885] shadow-[0_1px_5px_rgba(0,0,0,0.06)]"
+                    className="relative block h-[44px] w-[68px] overflow-hidden rounded-[6px] border border-[#8885] shadow-[0_1px_5px_rgba(0,0,0,0.06)] max-[760px]:aspect-[3/2] max-[760px]:h-auto max-[760px]:w-full max-[760px]:max-w-[54px]"
                   >
                     <span style={previewStyles.sidebar} className="absolute inset-y-0 left-0 w-[17%]" />
                     <span
@@ -160,8 +168,13 @@ export function ThemeModeCards({ bridge, appearanceState, onAppearanceUpdated, c
                 step={1}
                 value={currentLightLux}
                 aria-label="切换浅色的光照阈值"
+                style={
+                  {
+                    "--range-fill": `${((currentLightLux - luxBounds.min) / Math.max(1, luxBounds.max - luxBounds.min)) * 100}%`,
+                  } as CSSProperties
+                }
                 onChange={event => handleLuxChange(event.target.value)}
-                className="h-1.5 w-32 cursor-pointer accent-accent-solid"
+                className="h-8 w-[160px] max-w-full min-w-[48px] cursor-pointer max-[760px]:w-full max-[760px]:max-w-[120px]"
               />
               <output
                 htmlFor="appearance-auto-light-lux"

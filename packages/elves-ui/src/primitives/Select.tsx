@@ -60,6 +60,8 @@ export interface SelectOption<T extends string = string> {
   pinned?: boolean | "header" | "footer";
   /** 固定项不计入 9 项自动搜索阈值统计 */
   excludeFromSearchThreshold?: boolean;
+  /** 选项主标签附加类名（如权限菜单提权警示色 text-[color:var(--permission-elevated-color)]） */
+  labelClassName?: string;
 }
 
 export interface SelectProps<T extends string = string> {
@@ -86,14 +88,20 @@ export interface SelectProps<T extends string = string> {
   ariaLabel?: string;
   /** 弹层顶部标题 */
   title?: string;
+  /** 弹层顶部标题附加类名（如权限菜单标题复用 text-muted） */
+  titleClassName?: string;
   /** 弹层独立说明块 */
   note?: ReactNode;
   /** 独立说明位置：默认 "bottom"；Claude 权限菜单传 "top" */
   notePosition?: MenuNotePosition;
+  /** 弹层独立说明附加类名（如权限菜单分隔线） */
+  noteClassName?: string;
   /** 弹层帮助链接 */
   help?: MenuHelpConfig;
   /** 标题与帮助同时存在时合并为单行 .popup-header */
   popupHelpAfterTitle?: boolean;
+  /** 仅项目选择器等明确需求在 PC 点击展开且搜索框可见时自动聚焦搜索框（遵循产品规范「项目选择搜索焦点」，其他可搜索 Select 不抢焦） */
+  focusSearchOnOpen?: boolean;
   /** 选项默认说明位置（默认 "below"，单项 descriptionPlacement 可覆盖） */
   descriptionPlacement?: MenuDescriptionPlacement;
   /** 是否展示右侧勾选占位，默认 true */
@@ -176,10 +184,13 @@ export function Select<T extends string = string>({
   placeholder = "尚未选择",
   ariaLabel,
   title,
+  titleClassName,
   note,
   notePosition = "bottom",
+  noteClassName,
   help,
   popupHelpAfterTitle = false,
+  focusSearchOnOpen = false,
   descriptionPlacement = "below",
   showCheck = true,
   footer,
@@ -506,6 +517,7 @@ export function Select<T extends string = string>({
       event.preventDefault();
       const next = findNextEnabledIndex(highlightedIndex, 1);
       if (next >= 0) {
+        setHighlightVisualActive(true);
         setHighlightedIndex(next);
         highlightedValueRef.current = navigableOptions[next]?.value ?? null;
         optionRefs.current[next]?.scrollIntoView({ block: "nearest" });
@@ -514,6 +526,7 @@ export function Select<T extends string = string>({
       event.preventDefault();
       const prev = findNextEnabledIndex(highlightedIndex, -1);
       if (prev >= 0) {
+        setHighlightVisualActive(true);
         setHighlightedIndex(prev);
         highlightedValueRef.current = navigableOptions[prev]?.value ?? null;
         optionRefs.current[prev]?.scrollIntoView({ block: "nearest" });
@@ -522,6 +535,7 @@ export function Select<T extends string = string>({
       event.preventDefault();
       const first = navigableOptions.findIndex(opt => !opt.disabled);
       if (first >= 0) {
+        setHighlightVisualActive(true);
         setHighlightedIndex(first);
         highlightedValueRef.current = navigableOptions[first]?.value ?? null;
         optionRefs.current[first]?.scrollIntoView({ block: "nearest" });
@@ -530,6 +544,7 @@ export function Select<T extends string = string>({
       event.preventDefault();
       for (let i = navigableOptions.length - 1; i >= 0; i -= 1) {
         if (!navigableOptions[i]?.disabled) {
+          setHighlightVisualActive(true);
           setHighlightedIndex(i);
           highlightedValueRef.current = navigableOptions[i]?.value ?? null;
           optionRefs.current[i]?.scrollIntoView({ block: "nearest" });
@@ -656,7 +671,9 @@ export function Select<T extends string = string>({
         )}
       >
         {option.icon ? (
-          <span className="inline-flex h-[1em] w-[1em] shrink-0 items-center justify-center [&>svg]:h-full [&>svg]:w-full">{option.icon}</span>
+          <span className="menu-icon inline-flex h-[1em] w-[1em] shrink-0 items-center justify-center [&>svg]:h-full [&>svg]:w-full [&>img]:h-full [&>img]:w-full [&>img]:object-contain">
+            {option.icon}
+          </span>
         ) : null}
         <span
           className={cn(
@@ -664,7 +681,7 @@ export function Select<T extends string = string>({
             isInlineDesc ? "flex-row items-baseline gap-[var(--menu-item-gap,8px)] whitespace-nowrap" : "flex-col gap-[var(--menu-label-gap,4px)]",
           )}
         >
-          <span className={cn("menu-item-name", isInlineDesc ? "shrink-0" : "truncate")}>{option.label}</span>
+          <span className={cn("menu-item-name", isInlineDesc ? "shrink-0" : "truncate", option.labelClassName)}>{option.label}</span>
           {option.description ? (
             <span
               title={option.description}
@@ -727,8 +744,9 @@ export function Select<T extends string = string>({
     ? `${ariaLabel}：${displayLabel}${selectedOption?.description ? ` · ${selectedOption.description}` : ""}`
     : `${displayLabel}${selectedOption?.description ? ` · ${selectedOption.description}` : ""}`;
 
-  // 触屏移动网页不自动聚焦搜索框避免误唤起软键盘，键盘方向键打开时聚焦列表而非抢占搜索框
-  const shouldAutoFocusSearch = searchVisible && !openedByKeyboard && !isCoarseTouchDevice();
+  // 遵循产品规范「项目选择搜索焦点」：仅显式声明 focusSearchOnOpen 的入口（如项目选择）在 PC 点击打开且有搜索框时自动聚焦搜索框；
+  // 触屏移动网页不自动唤起软键盘，键盘方向键打开与其他可搜索 Select 继续聚焦选项而不抢占搜索框焦点。
+  const shouldAutoFocusSearch = focusSearchOnOpen && searchVisible && !openedByKeyboard && !isCoarseTouchDevice();
   const resolvedSearchPlaceholder = searchPlaceholder ?? (searchLabelOnly ? "搜索项目名称" : "搜索选项");
 
   return (
@@ -819,18 +837,18 @@ export function Select<T extends string = string>({
               menuClassName,
             )}
           >
-            <MenuPopupHeader title={title} help={help} popupHelpAfterTitle={popupHelpAfterTitle} />
+            <MenuPopupHeader title={title} titleClassName={titleClassName} help={help} popupHelpAfterTitle={popupHelpAfterTitle} />
 
             {searchVisible ? (
               <div className="shrink-0 p-[var(--menu-padding,4px)]">
                 <SearchInput
                   ref={searchInputRef}
                   size="sm"
-                  compact
                   clearOnEscape={false}
                   aria-label={searchLabel}
                   placeholder={resolvedSearchPlaceholder}
-                  inputClassName="menu-search"
+                  className="menu-search-wrap w-full bg-composer [--ui-input-pad-x:8px]"
+                  inputClassName="menu-search text-[length:var(--menu-search-font-size,12px)]"
                   value={inputValue}
                   onChange={event => {
                     const raw = event.target.value;
@@ -856,9 +874,17 @@ export function Select<T extends string = string>({
               </div>
             ) : null}
 
-            {notePosition === "top" ? <MenuPopupNote note={note} /> : null}
+            {notePosition === "top" ? <MenuPopupNote note={note} className={noteClassName} /> : null}
 
-            <div ref={listboxRef} role="listbox" aria-label={ariaLabel} className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            <div
+              ref={listboxRef}
+              role="listbox"
+              aria-label={ariaLabel}
+              onMouseLeave={() => {
+                if (!openedByKeyboard) setHighlightVisualActive(false);
+              }}
+              className="flex min-h-0 flex-1 flex-col overflow-hidden"
+            >
               {/* 用户要求：固定选项可置顶或置底（如「不在项目中工作」），不随搜索过滤消失也不随列表滚动滚走 */}
               {renderPinnedBlock(pinnedHeaderOptions, 0, pinnedHeaderHasBelowDescription, "header")}
 
@@ -872,7 +898,7 @@ export function Select<T extends string = string>({
               >
                 {filteredRegularOptions.length === 0 ? (
                   (pinnedHeaderOptions.length === 0 && pinnedFooterOptions.length === 0) || normalizedQuery.length > 0 ? (
-                    <div className="px-[var(--menu-item-padding-inline,10px)] py-3 text-center text-[length:var(--menu-description-font-size,11px)] text-muted">
+                    <div className="menu-empty px-[var(--menu-item-padding-inline,10px)] py-[var(--menu-item-padding-block,5px)] text-left text-[length:var(--menu-description-font-size,11px)] leading-[1.5] text-muted">
                       {emptyText}
                     </div>
                   ) : null
@@ -896,7 +922,7 @@ export function Select<T extends string = string>({
               {renderPinnedBlock(pinnedFooterOptions, pinnedFooterStartIndex, pinnedFooterHasBelowDescription, "footer")}
             </div>
 
-            {notePosition !== "top" ? <MenuPopupNote note={note} /> : null}
+            {notePosition !== "top" ? <MenuPopupNote note={note} className={noteClassName} /> : null}
             {help && !popupHelpAfterTitle ? <MenuHelpLink help={help} /> : null}
             {footer ? <div className="shrink-0 border-t border-menu-divider pt-[var(--menu-padding,4px)]">{footer}</div> : null}
           </BasePopover.Popup>

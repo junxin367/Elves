@@ -471,6 +471,65 @@
   --permission-elevated-color: light-dark(#9d690a, #e3b35e);
 }
 
+/* 用户要求代码字重（--code-font-weight）作用于代码、工具输出、差异与文件源码等全部等宽代码表面，不覆写显式 font-medium/font-semibold。 */
+:where(.font-mono, .tool-output, .command-output, .edited-files-diff, .instruction-content) {
+  font-weight: var(--code-font-weight, 400);
+}
+
+/* 用户要求对比度与 Android 自动光照滑块复用统一样式：4px 轨道 + 14px 纯圆滑块 + 左侧 --range-fill 强调色填充（对齐 6072e9be6 features.css:396-401）。 */
+#appearance-contrast,
+#appearance-auto-light-lux {
+  appearance: none;
+  -webkit-appearance: none;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  --range-fill: 0%;
+}
+#appearance-contrast::-webkit-slider-runnable-track,
+#appearance-auto-light-lux::-webkit-slider-runnable-track {
+  height: 4px;
+  border: 0;
+  border-radius: 4px;
+  background: linear-gradient(to right, var(--accent-solid) 0 var(--range-fill), var(--line) var(--range-fill) 100%);
+}
+#appearance-contrast::-webkit-slider-thumb,
+#appearance-auto-light-lux::-webkit-slider-thumb {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 14px;
+  height: 14px;
+  margin-top: -5px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--accent-solid);
+  box-shadow: none;
+}
+#appearance-contrast::-moz-range-track,
+#appearance-auto-light-lux::-moz-range-track {
+  height: 4px;
+  border: 0;
+  border-radius: 4px;
+  background: var(--line);
+}
+#appearance-contrast::-moz-range-progress,
+#appearance-auto-light-lux::-moz-range-progress {
+  height: 4px;
+  border-radius: 4px;
+  background: var(--accent-solid);
+}
+#appearance-contrast::-moz-range-thumb,
+#appearance-auto-light-lux::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--accent-solid);
+  box-shadow: none;
+}
+
 /* 用户要求卡片与审批卡内普通主按钮按实际相邻表面映射 --surface-button-*（与 6072e9be6 tokens.css:163-175 对齐）；
  * 自定义按钮色仅作用普通主操作（variant="primary"），发送/停止仍使用中性 --primary-bg，强调与危险按钮保留各自语义色。 */
 :root[data-custom-button-color="true"] [data-variant="primary"] {

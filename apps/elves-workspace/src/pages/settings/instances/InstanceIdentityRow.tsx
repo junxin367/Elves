@@ -766,12 +766,12 @@ export function InstanceIdentityRow(props: InstanceIdentityRowProps) {
   if (!props.connection) {
     if (!props.loadingSkeleton) return null;
     return (
-      <div aria-hidden="true" className="border-t border-line px-4 py-3">
-        <div className="flex min-h-[36px] items-center justify-between gap-4">
-          <SkeletonLine width={60} variant="title" />
-          <div className="flex items-center gap-2">
-            <SkeletonBox width={138} height={14} />
-            <SkeletonBox width={42} height={20} rounded="pill" />
+      <div aria-hidden="true" className="border-t border-line px-4 py-3 max-[760px]:p-3">
+        <div className="flex min-h-[36px] items-center justify-between gap-4 max-[760px]:gap-3">
+          <SkeletonLine width={60} variant="title" className="shrink-0" />
+          <div className="flex min-w-0 items-center justify-end gap-2">
+            <SkeletonBox height={14} className="w-[138px] max-[760px]:w-[116px]" />
+            <SkeletonBox width={42} height={20} rounded="pill" className="shrink-0" />
           </div>
         </div>
       </div>
@@ -785,16 +785,29 @@ export function InstanceIdentityRow(props: InstanceIdentityRowProps) {
   });
   const hintClass = hintTone === "info" ? "text-info" : hintTone === "warning" ? "text-warning-text" : "text-muted";
 
+  const stackIdentityMobile = Boolean(hintText) || props.connection.authenticated === false;
   return (
-    <div className="border-t border-line px-4 py-3">
-      <div className="flex min-h-[36px] items-center justify-between gap-4 max-[760px]:flex-col max-[760px]:items-stretch max-[760px]:gap-2.5">
-        <div className="flex min-h-[36px] min-w-0 flex-1 flex-col justify-center gap-1.5">
-          <span className="text-[1rem] font-normal leading-[1.5] text-fg">接入方式</span>
+    <div className="border-t border-line px-4 py-3 max-[760px]:p-3">
+      <div
+        className={cn(
+          "flex min-h-[36px] items-center justify-between gap-4",
+          stackIdentityMobile ? "max-[760px]:flex-wrap max-[760px]:gap-y-2.5" : "max-[760px]:flex-nowrap max-[760px]:gap-2.5",
+        )}
+      >
+        <div className={cn("flex min-h-[36px] min-w-0 flex-col justify-center gap-1.5", stackIdentityMobile ? "flex-1 max-[760px]:basis-full" : "shrink-0")}>
+          <span className="whitespace-nowrap text-[1rem] font-normal leading-[1.5] text-fg">接入方式</span>
           {hintText ? (
             <span className={cn("min-h-[16px] break-words text-[0.85714rem] leading-[1.5] max-[760px]:text-[0.78571rem]", hintClass)}>{hintText}</span>
           ) : null}
         </div>
-        <div className="flex shrink-0 items-center justify-end gap-2 max-[760px]:w-full max-[760px]:justify-start">{rightContent}</div>
+        <div
+          className={cn(
+            "flex min-w-0 items-center justify-end gap-2",
+            stackIdentityMobile ? "shrink-0 max-[760px]:w-full max-[760px]:flex-wrap max-[760px]:justify-end" : "flex-1",
+          )}
+        >
+          {rightContent}
+        </div>
       </div>
     </div>
   );

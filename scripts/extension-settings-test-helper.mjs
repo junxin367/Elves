@@ -446,6 +446,33 @@ export async function mountSettingsIslandInBrowser(
         onBack: () => hostCalls.push({ kind: "onBack" }),
       },
     };
+    const recordedToasts = [];
+    let lastRecordedToastKey = "";
+    const captureVisibleToasts = () => {
+      for (const el of document.querySelectorAll("[data-toast-id]")) {
+        const entry = {
+          id: el.getAttribute("data-toast-id"),
+          variant: el.getAttribute("data-variant"),
+          text: (el.textContent || "").trim(),
+        };
+        if (!entry.text) continue;
+        const key = entry.id + "|" + entry.variant + "|" + entry.text;
+        if (key !== lastRecordedToastKey) {
+          lastRecordedToastKey = key;
+          recordedToasts.push(entry);
+        }
+      }
+    };
+    const toastObserver = new MutationObserver(() => {
+      captureVisibleToasts();
+    });
+    toastObserver.observe(document.body, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ["data-toast-id", "data-variant", "data-state"],
+    });
     window.__SETTINGS_TEST__ = {
       requests,
       hostCalls,
@@ -457,13 +484,12 @@ export async function mountSettingsIslandInBrowser(
         for (const fn of [...sharedSubscribers]) fn(change);
       },
       getToasts() {
-        return [...document.querySelectorAll("[data-toast-id]")].map(el => ({
-          id: el.getAttribute("data-toast-id"),
-          variant: el.getAttribute("data-variant"),
-          text: (el.textContent || "").trim(),
-        }));
+        captureVisibleToasts();
+        return recordedToasts.slice();
       },
       clearToasts() {
+        recordedToasts.length = 0;
+        lastRecordedToastKey = "";
         const root = document.getElementById("elves-workspace-toast-root");
         if (root) {
           for (const btn of root.querySelectorAll("button")) btn.click();

@@ -1,6 +1,8 @@
-import { ContextMenu, type ContextMenuItem, type ContextMenuPoint, Icon, copyText as copyClipboardText } from "@elves/ui";
+import { COMPACT_CONTEXT_MENU_MIN_WIDTH, ContextMenu, type ContextMenuItem, type ContextMenuPoint, Icon, copyText as copyClipboardText } from "@elves/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { isHtmlFilePath, isSafeNativePngIconUrl, normalizeReaderPath } from "./readerModels";
+import { OPEN_IN_SUBMENU_WIDTH } from "../shell/openInModel";
+import { renderOpenInTargetIcon } from "../shell/WorkspaceHeaderControls";
+import { isHtmlFilePath, normalizeReaderPath } from "./readerModels";
 import type { OpenInAppTarget, ReaderFileContextTarget } from "./readerTypes";
 
 /*
@@ -148,17 +150,7 @@ export function useOpenInAppsPrefetch({
 }
 
 function renderAppIcon(app: OpenInAppTarget) {
-  if (isSafeNativePngIconUrl(app.icon)) {
-    return <img src={app.icon} alt="" aria-hidden="true" className="h-full w-full object-contain" />;
-  }
-  const lower = app.target.toLowerCase();
-  if (lower.includes("bash") || lower.includes("powershell") || lower.includes("cmder") || lower.includes("wsl") || lower.includes("cli")) {
-    return <Icon name="terminal" size={14} />;
-  }
-  if (lower.includes("filemanager") || lower.includes("explorer")) {
-    return <Icon name="folder" size={14} />;
-  }
-  return <Icon name="externalLink" size={14} />;
+  return renderOpenInTargetIcon(app, "size-[1em]");
 }
 
 export interface ReaderFileContextMenuProps {
@@ -281,6 +273,8 @@ export function ReaderFileContextMenu({
         id: "open-in-apps",
         label: "在本地应用/IDE/终端打开",
         icon: <Icon name="laptop" size={14} />,
+        submenuWidth: OPEN_IN_SUBMENU_WIDTH,
+        submenuAutoWidth: false,
         submenu: submenuItems,
       });
     }
@@ -338,6 +332,7 @@ export function ReaderFileContextMenu({
       items={items}
       open={open && items.length > 0}
       anchorPoint={anchorPoint}
+      minWidth={COMPACT_CONTEXT_MENU_MIN_WIDTH}
       onOpenChange={onOpenChange}
       isDesktopClient={isDesktopClient}
       isAndroidContainer={isAndroidContainer}

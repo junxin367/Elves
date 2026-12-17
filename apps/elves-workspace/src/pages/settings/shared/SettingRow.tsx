@@ -90,7 +90,9 @@ export function SettingRow({
   control,
   children,
   align = "center",
-  stackOnNarrow = true,
+  // 用户要求手机端（<=760px）设置行默认采用紧凑左右同行排布（对齐 6072e9be6 features.css:1536 flex-wrap + 10px 间距，控件右对齐），
+  // 仅显式传入 stackOnNarrow={true} 的超宽行（如主题模式、发送分段、版本/路径/显示模型、命名实例与模型等）才切为上下堆叠。
+  stackOnNarrow = false,
   disabled = false,
   className,
   controlClassName,
@@ -114,7 +116,7 @@ export function SettingRow({
         className={cn(
           "flex min-h-[36px] justify-between gap-4",
           align === "center" ? "items-center" : "items-start",
-          stackOnNarrow && "max-[760px]:flex-col max-[760px]:items-stretch max-[760px]:gap-2.5",
+          stackOnNarrow ? "max-[760px]:flex-col max-[760px]:items-stretch max-[760px]:gap-2" : "max-[760px]:flex-wrap max-[760px]:gap-2.5",
         )}
       >
         <div className={cn("flex min-w-0 flex-1 flex-col", isCompactErrorSlot ? "min-h-[36px] justify-center gap-[2px]" : "gap-1.5")}>
@@ -155,7 +157,11 @@ export function SettingRow({
 
         {control !== undefined && control !== null ? (
           <div
-            className={cn("flex shrink-0 items-center justify-end gap-2", stackOnNarrow && "max-[760px]:w-full max-[760px]:justify-start", controlClassName)}
+            className={cn(
+              "flex shrink-0 items-center justify-end gap-2",
+              stackOnNarrow ? "max-[760px]:w-full max-[760px]:justify-start" : "max-[760px]:ml-auto max-[760px]:max-w-full",
+              controlClassName,
+            )}
           >
             {control}
           </div>

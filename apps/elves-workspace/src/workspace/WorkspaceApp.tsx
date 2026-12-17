@@ -467,7 +467,9 @@ export function WorkspaceApp({
     if (!fetchTargets || !boundThreadId) return undefined;
     return async (targetThread: { readonly id: string }, signal?: AbortSignal) => {
       if (targetThread.id !== boundThreadId) return [];
-      return fetchTargets(signal);
+      const res = await fetchTargets(signal);
+      if (res && typeof res === "object" && "targets" in res) return res.targets;
+      return Array.isArray(res) ? res : [];
     };
   }, [openIn?.fallbackThreadMeta?.id, openIn?.onFetchTargets, openIn?.thread?.id, sidebar.onLoadThreadOpenInTargets]);
 

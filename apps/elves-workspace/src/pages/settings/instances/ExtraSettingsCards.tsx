@@ -793,15 +793,21 @@ export function ExtraSettingsCards({
  * （绝不同行混搭实字与骨架），且底栏不再重复显示“正在读取实例设置…”。
  */
 export function InstanceSettingsSkeleton() {
-  const groups = [
+  // 对齐旧版 instance-settings.js:2208-2220 与 features.css:1305-1306（分组间距 26px、字段 copy gap 6px、
+  // 手机端 <=760px 版本/路径/模型行上下堆叠并撑满控件宽，第 3 组末行为 46×14 只读值骨架）。
+  const groups: ReadonlyArray<{
+    title: number;
+    rows: ReadonlyArray<{ t: number; s: number; stackMobile?: boolean; right: React.ReactNode }>;
+  }> = [
     {
       title: 72,
       rows: [
         {
           t: 58,
           s: 168,
+          stackMobile: true,
           right: (
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 max-[760px]:w-full max-[760px]:flex-wrap max-[760px]:justify-between">
               <SkeletonBox width={62} height={14} />
               <SkeletonBox width={78} height={28} />
             </div>
@@ -810,34 +816,51 @@ export function InstanceSettingsSkeleton() {
         {
           t: 58,
           s: 124,
+          stackMobile: true,
           right: (
-            <div className="flex items-center gap-2">
-              <SkeletonBox width={200} height={28} />
-              <SkeletonBox width={32} height={32} />
+            <div className="flex items-center gap-2 max-[760px]:w-full max-[760px]:items-start max-[760px]:justify-between">
+              <SkeletonBox height={28} className="w-[200px] max-[760px]:min-w-0 max-[760px]:flex-1" />
+              <SkeletonBox width={32} height={32} className="shrink-0" />
             </div>
           ),
         },
         { t: 86, s: 228, right: <SkeletonBox rounded="switch" /> },
       ],
     },
-    { title: 58, rows: [{ t: 140, s: 220, right: <SkeletonBox width={210} height={36} rounded="control" /> }] },
+    {
+      title: 58,
+      rows: [
+        {
+          t: 140,
+          s: 220,
+          stackMobile: true,
+          right: <SkeletonBox height={36} rounded="control" className="w-[210px] max-[760px]:w-full" />,
+        },
+      ],
+    },
     {
       title: 72,
       rows: [
         { t: 86, s: 148, right: <SkeletonBox width={116} height={36} rounded="control" /> },
         { t: 96, s: 178, right: <SkeletonBox width={100} height={36} rounded="control" /> },
-        { t: 72, s: 130, right: <SkeletonBox width={46} height={36} rounded="control" /> },
+        { t: 72, s: 130, right: <SkeletonBox width={46} height={14} /> },
       ],
     },
   ];
   return (
-    <div aria-hidden="true" className="flex flex-col gap-5">
+    <div aria-hidden="true" className="flex flex-col gap-[26px] max-[760px]:gap-5">
       {groups.map((g, gIdx) => (
         <SettingsSection key={gIdx} title={<SkeletonLine width={g.title} variant="sm" />}>
           <SettingsCard>
             {g.rows.map((r, rIdx) => (
-              <div key={rIdx} className="flex min-h-[60px] items-center justify-between gap-4 border-b border-line px-4 py-3 last:border-b-0">
-                <div className="flex flex-col gap-1">
+              <div
+                key={rIdx}
+                className={cn(
+                  "flex min-h-[61px] items-center justify-between gap-4 border-b border-line px-4 py-3 text-[1rem] leading-[1.5] last:min-h-[60px] last:border-b-0 max-[760px]:gap-3 max-[760px]:p-3",
+                  r.stackMobile && "max-[760px]:flex-col max-[760px]:items-stretch max-[760px]:gap-2",
+                )}
+              >
+                <div className="flex min-w-0 flex-1 flex-col items-start gap-1.5">
                   <SkeletonLine width={r.t} variant="title" />
                   <SkeletonLine width={r.s} variant="sub" />
                 </div>

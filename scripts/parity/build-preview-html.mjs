@@ -12,8 +12,8 @@ import path from "node:path";
 const REPO_ROOT = path.resolve(import.meta.dirname, "..", "..");
 const PARITY_ROOT = path.join(REPO_ROOT, "temp", "parity");
 const OUTPUT_HTML = path.join(REPO_ROOT, "temp", "parity-compare-preview.html");
-// 用户要求（2026-12-16）：对比稿中去除「远程会话页（remote-access）」与「代理管理器（proxy-manager）」，两者视为默认通过，不计入对比列表与统计。
-const DEFAULT_PASSED_EXCLUDED_DOMAINS = new Set(["remote-access", "proxy-manager"]);
+// 用户要求（2026-12-16）：对比稿中去除「远程会话页（remote-access）」「代理管理器（proxy-manager）」「问答与审批（approvals）」「定时任务页（scheduled-tasks）」，均视为默认通过，不计入对比列表与统计。
+const DEFAULT_PASSED_EXCLUDED_DOMAINS = new Set(["remote-access", "proxy-manager", "approvals", "scheduled-tasks"]);
 // 用户要求（2026-12-16）：在「总场景对」右侧展示像素差异严格大于 3% 的场景数量。
 const DIFF_RATIO_OVER_3PCT_THRESHOLD = 0.03;
 

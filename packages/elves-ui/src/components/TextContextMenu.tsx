@@ -109,7 +109,13 @@ function defaultIsDesktopClient(): boolean {
   const g = globalThis as Record<string, unknown>;
   const client = g.__ELVES_CLIENT__ as { open?: unknown; openPreview?: unknown } | undefined;
   const localInputs = g.__ELVES_LOCAL_INPUTS__ as { pick?: unknown } | undefined;
-  return typeof client?.open === "function" || typeof client?.openPreview === "function" || typeof localInputs?.pick === "function";
+  const tauri = g.__TAURI__ as { core?: { invoke?: unknown } } | undefined;
+  return (
+    typeof client?.open === "function" ||
+    typeof client?.openPreview === "function" ||
+    typeof localInputs?.pick === "function" ||
+    typeof tauri?.core?.invoke === "function"
+  );
 }
 
 function defaultIsAndroidContainer(): boolean {

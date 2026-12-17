@@ -476,10 +476,10 @@ export function ExternalQuotaBar({
         side="top"
         align="end"
         data-role="instance-quota-popover"
-        className="claude-usage-tooltip w-[320px] max-w-[calc(100vw-16px)] rounded-[10px] border border-menu-divider bg-control p-[14px] text-[12px] leading-[1.5] text-fg"
+        className="claude-usage-tooltip w-[320px] max-w-[calc(100vw-16px)] rounded-[10px] border border-menu-divider bg-control p-[14px] text-[length:var(--control-font-size-sm,12px)] leading-[1.5] text-fg"
       >
         <div className="flex flex-col">
-          <div className="claude-usage-title mb-3 flex items-center gap-2 text-[13px] font-semibold whitespace-nowrap">
+          <div className="claude-usage-title mb-3 flex items-center gap-2 text-[length:var(--control-font-size-md,13px)] font-semibold whitespace-nowrap">
             <span data-role="quota-account-email" className="claude-usage-title-text min-w-0 flex-[0_1_auto] truncate text-fg">
               {quota.accountEmail ? (emailRevealed ? quota.accountEmail : maskedEmail) : quota.backend === "antigravity" ? "Antigravity 额度" : "Claude 额度"}
             </span>
@@ -496,7 +496,7 @@ export function ExternalQuotaBar({
               </button>
             ) : null}
             {subscriptionBadge ? (
-              <span className="claude-usage-subscription ml-auto inline-block h-5 max-w-[128px] min-w-0 flex-[0_1_auto] truncate rounded-[6px] border border-[color-mix(in_srgb,#ad83e7_45%,transparent)] bg-[color-mix(in_srgb,#ad83e7_15%,transparent)] px-1.5 text-[11px] font-semibold leading-[18px] text-[color-mix(in_srgb,#ad83e7_65%,var(--text))]">
+              <span className="claude-usage-subscription ml-auto inline-block h-5 max-w-[128px] min-w-0 flex-[0_1_auto] truncate rounded-[6px] border border-[color-mix(in_srgb,#ad83e7_45%,transparent)] bg-[color-mix(in_srgb,#ad83e7_15%,transparent)] px-1.5 text-[length:var(--menu-description-font-size,11px)] font-semibold leading-[18px] text-[color-mix(in_srgb,#ad83e7_65%,var(--text))]">
                 {subscriptionBadge}
               </span>
             ) : null}
@@ -530,7 +530,9 @@ export function ExternalQuotaBar({
                 <div key={win.key} className="claude-usage-section flex flex-col">
                   <div className="claude-usage-detail-row flex items-center justify-between gap-3 tabular-nums whitespace-nowrap">
                     <span className="font-medium text-fg">{win.label}</span>
-                    <span className="claude-usage-remaining text-[11px] text-fg">剩余 {Math.round(remainingPct)}%</span>
+                    <span className="claude-usage-remaining text-[length:var(--menu-description-font-size,11px)] text-fg">
+                      剩余 {Math.round(remainingPct)}%
+                    </span>
                   </div>
 
                   {/* 3px 进度条轨道（对齐 conversation.css:186-187） */}
@@ -541,7 +543,7 @@ export function ExternalQuotaBar({
                     />
                   </div>
 
-                  <div className="claude-usage-metrics mt-2 flex items-center justify-between gap-x-3 text-[11px] tabular-nums whitespace-nowrap text-[color-mix(in_srgb,var(--text)_75%,var(--muted))]">
+                  <div className="claude-usage-metrics mt-2 flex items-center justify-between gap-x-3 text-[length:var(--menu-description-font-size,11px)] tabular-nums whitespace-nowrap text-[color-mix(in_srgb,var(--text)_75%,var(--muted))]">
                     <div className="claude-usage-stats flex min-w-0 items-center gap-2.5">
                       {hasConsumed ? (
                         <span className="claude-usage-metric claude-usage-consumed inline-flex items-center gap-1" title="已消耗估算">
@@ -572,7 +574,10 @@ export function ExternalQuotaBar({
                         </span>
                       ) : null}
                     </div>
-                    <span className="claude-usage-reset ml-auto shrink-0 text-right text-[11px] text-muted" title={resetTitle || undefined}>
+                    <span
+                      className="claude-usage-reset ml-auto shrink-0 text-right text-[length:var(--menu-description-font-size,11px)] text-muted"
+                      title={resetTitle || undefined}
+                    >
                       {resetCompact}
                     </span>
                   </div>

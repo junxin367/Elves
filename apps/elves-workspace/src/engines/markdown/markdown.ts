@@ -1206,10 +1206,19 @@ export interface LocalFileMenuOption {
   readonly value: string;
   readonly label: string;
   readonly icon?: string;
+  /** 可选自定义图标节点（如原生 PNG / 品牌彩色 File Explorer / 应用图标），优先于 icon 名称映射 */
+  readonly iconNode?: unknown;
   readonly disabled?: boolean;
   readonly danger?: boolean;
   readonly separatorBefore?: boolean;
   readonly action?: () => void | Promise<void>;
+  readonly submenu?: readonly LocalFileMenuOption[];
+  readonly loadSubmenu?: (ctx: { readonly signal: AbortSignal }) => Promise<readonly LocalFileMenuOption[]>;
+  readonly peekSubmenu?: () => readonly LocalFileMenuOption[] | null | undefined;
+  readonly preloadSubmenu?: boolean;
+  readonly submenuKey?: string;
+  readonly submenuWidth?: number;
+  readonly submenuAutoWidth?: boolean;
 }
 
 export interface LocalFileReferenceBindOptions {

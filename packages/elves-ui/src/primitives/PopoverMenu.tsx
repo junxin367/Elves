@@ -106,17 +106,19 @@ export function resolveMenuPopupWidthStyle({
   }
 
   const preferredWidth = menuMinWidth ?? (searchMode === "off" ? 200 : 300);
-  if (popupAutoWidth === false) {
+  // 对齐 6072e9be6 ui/popup.js:766-780：仅显式开启 popupAutoWidth=true 时按内容撑开（width: max-content），
+  // 普通 Select / 菜单默认取 max(触发器宽度, preferredWidth)，确保宽触发器（如 240px）展开后不比自身更窄。
+  if (popupAutoWidth === true) {
     return {
-      width: `min(max(var(--anchor-width, 0px), ${preferredWidth}px), calc(100vw - 16px))`,
-      ...(menuMaxWidth !== undefined ? { maxWidth: `min(${Math.max(menuMaxWidth, preferredWidth)}px, calc(100vw - 16px))` } : {}),
+      width: "max-content",
+      minWidth: `min(${preferredWidth}px, calc(100vw - 16px))`,
+      maxWidth: menuMaxWidth !== undefined ? `min(${Math.max(menuMaxWidth, preferredWidth)}px, calc(100vw - 16px))` : "calc(100vw - 16px)",
     };
   }
 
   return {
-    width: "max-content",
-    minWidth: `${preferredWidth}px`,
-    maxWidth: menuMaxWidth !== undefined ? `min(${Math.max(menuMaxWidth, preferredWidth)}px, calc(100vw - 16px))` : "calc(100vw - 16px)",
+    width: `min(max(var(--anchor-width, 0px), ${preferredWidth}px), calc(100vw - 16px))`,
+    ...(menuMaxWidth !== undefined ? { maxWidth: `min(${Math.max(menuMaxWidth, preferredWidth)}px, calc(100vw - 16px))` } : {}),
   };
 }
 
@@ -298,7 +300,17 @@ export function MenuHelpLink({ help, inHeader = false, className }: MenuHelpLink
  * 用户要求 Codex 顶部标题与“了解更多”同一行（.popup-header）；完整标题保留在 DOM 和悬停提示中，
  * 窄屏优先保留帮助入口，标题省略但完整文字仍可通过 title 提示读取。
  */
-export function MenuPopupHeader({ title, help, popupHelpAfterTitle = false }: { title?: string; help?: MenuHelpConfig; popupHelpAfterTitle?: boolean }) {
+export function MenuPopupHeader({
+  title,
+  help,
+  popupHelpAfterTitle = false,
+  titleClassName,
+}: {
+  title?: string;
+  help?: MenuHelpConfig;
+  popupHelpAfterTitle?: boolean;
+  titleClassName?: string;
+}) {
   if (!title && !(help && popupHelpAfterTitle)) return null;
 
   if (title && help && popupHelpAfterTitle) {
@@ -306,7 +318,10 @@ export function MenuPopupHeader({ title, help, popupHelpAfterTitle = false }: { 
       <div data-popup-header="true" className="popup-header flex min-w-0 shrink-0 items-center gap-[var(--menu-item-gap,8px)] border-b border-menu-divider">
         <div
           title={title}
-          className="popup-title min-w-0 flex-1 truncate py-[var(--menu-item-padding-block,5px)] pl-[var(--menu-item-padding-inline,10px)] pr-0 text-[length:var(--menu-font-size,13px)] leading-[1.4] text-fg select-none"
+          className={cn(
+            "popup-title min-w-0 flex-1 truncate py-[var(--menu-item-padding-block,5px)] pl-[var(--menu-item-padding-inline,10px)] pr-0 text-[length:var(--menu-font-size,13px)] leading-[1.4] text-fg select-none",
+            titleClassName,
+          )}
         >
           {title}
         </div>
@@ -320,7 +335,10 @@ export function MenuPopupHeader({ title, help, popupHelpAfterTitle = false }: { 
       {title ? (
         <div
           title={title}
-          className="popup-title shrink-0 px-[var(--menu-item-padding-inline,10px)] py-[var(--menu-item-padding-block,5px)] text-[length:var(--menu-font-size,13px)] leading-[1.4] text-fg select-none"
+          className={cn(
+            "popup-title shrink-0 px-[var(--menu-item-padding-inline,10px)] py-[var(--menu-item-padding-block,5px)] text-[length:var(--menu-font-size,13px)] leading-[1.4] text-fg select-none",
+            titleClassName,
+          )}
         >
           {title}
         </div>
@@ -330,13 +348,16 @@ export function MenuPopupHeader({ title, help, popupHelpAfterTitle = false }: { 
   );
 }
 
-export function MenuPopupNote({ note }: { note?: ReactNode }) {
+export function MenuPopupNote({ note, className }: { note?: ReactNode; className?: string }) {
   if (note === undefined || note === null || note === "") return null;
   // 独立说明块保持多行可读且允许用户选中复制（不对其施加 select-none 或单行省略）。
   return (
     <div
       data-popup-note="true"
-      className="popup-note shrink-0 px-[var(--menu-item-padding-inline,10px)] py-[var(--menu-item-padding-block,5px)] text-[length:var(--menu-description-font-size,11px)] leading-[1.5] text-muted break-words"
+      className={cn(
+        "popup-note shrink-0 px-[var(--menu-item-padding-inline,10px)] py-[var(--menu-item-padding-block,5px)] text-[length:var(--menu-description-font-size,11px)] leading-[1.5] text-muted break-words",
+        className,
+      )}
     >
       {note}
     </div>
@@ -525,6 +546,8 @@ export function PopoverMenu({
   const [appliedQuery, setAppliedQuery] = useState("");
   const [stickySearchVisible, setStickySearchVisible] = useState(false);
   const [highlightedIndex, setHighlightedIndex] = useState(0);
+  // 对齐 6072e9be6 ui/popup.js：鼠标指针点击打开菜单时不默认给首项刷灰底，仅键盘导航或鼠标滑入项时才呈现悬停高亮。
+  const [highlightVisualActive, setHighlightVisualActive] = useState(false);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const triggerElRef = useRef<HTMLElement | null>(null);
@@ -596,6 +619,7 @@ export function PopoverMenu({
     if (nextOpen) {
       const openWithSearch = shouldShowMenuSearch(searchMode, eligibleCount, false);
       setStickySearchVisible(openWithSearch);
+      setHighlightVisualActive(false);
       savedScrollTopRef.current = 0;
       const initialIdx = Math.max(
         0,
@@ -611,6 +635,7 @@ export function PopoverMenu({
       setHighlightedIndex(fallbackIdx);
       highlightedIdRef.current = items[fallbackIdx]?.id ?? null;
     } else {
+      setHighlightVisualActive(false);
       resetSessionState();
     }
     onOpenChange?.(nextOpen);
@@ -748,6 +773,7 @@ export function PopoverMenu({
       event.preventDefault();
       const next = findEnabledIndex(highlightedIndex, 1);
       if (next >= 0) {
+        setHighlightVisualActive(true);
         setHighlightedIndex(next);
         highlightedIdRef.current = filteredItems[next]?.id ?? null;
         itemRefs.current[next]?.scrollIntoView({ block: "nearest" });
@@ -756,6 +782,7 @@ export function PopoverMenu({
       event.preventDefault();
       const prev = findEnabledIndex(highlightedIndex, -1);
       if (prev >= 0) {
+        setHighlightVisualActive(true);
         setHighlightedIndex(prev);
         highlightedIdRef.current = filteredItems[prev]?.id ?? null;
         itemRefs.current[prev]?.scrollIntoView({ block: "nearest" });
@@ -764,6 +791,7 @@ export function PopoverMenu({
       event.preventDefault();
       const first = filteredItems.findIndex(item => !item.disabled);
       if (first >= 0) {
+        setHighlightVisualActive(true);
         setHighlightedIndex(first);
         highlightedIdRef.current = filteredItems[first]?.id ?? null;
         itemRefs.current[first]?.scrollIntoView({ block: "nearest" });
@@ -772,6 +800,7 @@ export function PopoverMenu({
       event.preventDefault();
       for (let i = filteredItems.length - 1; i >= 0; i -= 1) {
         if (!filteredItems[i]?.disabled) {
+          setHighlightVisualActive(true);
           setHighlightedIndex(i);
           highlightedIdRef.current = filteredItems[i]?.id ?? null;
           itemRefs.current[i]?.scrollIntoView({ block: "nearest" });
@@ -851,15 +880,15 @@ export function PopoverMenu({
             <MenuPopupHeader title={title} help={help} popupHelpAfterTitle={popupHelpAfterTitle} />
 
             {searchVisible ? (
-              <div className="shrink-0 p-[var(--menu-padding,4px)] pb-[var(--menu-padding,4px)]">
+              <div className="shrink-0 p-[var(--menu-padding,4px)]">
                 <SearchInput
                   ref={searchInputRef}
                   size="sm"
-                  compact
                   clearOnEscape={false}
                   aria-label={searchLabel}
                   placeholder={searchPlaceholder}
-                  inputClassName="menu-search"
+                  className="menu-search-wrap w-full bg-composer [--ui-input-pad-x:8px]"
+                  inputClassName="menu-search text-[length:var(--menu-search-font-size,12px)]"
                   value={inputValue}
                   onChange={event => {
                     const raw = event.target.value;
@@ -892,13 +921,14 @@ export function PopoverMenu({
               ref={listRef}
               role="menu"
               aria-label={menuLabel}
+              onMouseLeave={() => setHighlightVisualActive(false)}
               onScroll={event => {
                 savedScrollTopRef.current = event.currentTarget.scrollTop;
               }}
               className="popup-list flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain"
             >
               {filteredItems.length === 0 ? (
-                <div className="px-[var(--menu-item-padding-inline,10px)] py-3 text-center text-[length:var(--menu-description-font-size,11px)] text-muted">
+                <div className="menu-empty px-[var(--menu-item-padding-inline,10px)] py-[var(--menu-item-padding-block,5px)] text-left text-[length:var(--menu-description-font-size,11px)] leading-[1.5] text-muted">
                   {emptyText}
                 </div>
               ) : (
@@ -913,7 +943,7 @@ export function PopoverMenu({
                       </>
                     ) : null}
                     {section.items.map(({ item, flatIndex, placement }) => {
-                      const highlighted = flatIndex === highlightedIndex && !item.disabled;
+                      const highlighted = highlightVisualActive && flatIndex === highlightedIndex && !item.disabled;
                       const isInlineDesc = placement === "inline";
                       return (
                         <button
@@ -930,6 +960,7 @@ export function PopoverMenu({
                           data-selected={item.selected ? "true" : undefined}
                           onMouseEnter={() => {
                             if (!item.disabled) {
+                              setHighlightVisualActive(true);
                               setHighlightedIndex(flatIndex);
                               highlightedIdRef.current = item.id;
                             }
@@ -955,7 +986,9 @@ export function PopoverMenu({
                           )}
                         >
                           {item.icon ? (
-                            <span className="inline-flex h-[1em] w-[1em] shrink-0 items-center justify-center [&>svg]:h-full [&>svg]:w-full">{item.icon}</span>
+                            <span className="menu-icon inline-flex h-[1em] w-[1em] shrink-0 items-center justify-center [&>svg]:h-full [&>svg]:w-full [&>img]:h-full [&>img]:w-full [&>img]:object-contain">
+                              {item.icon}
+                            </span>
                           ) : null}
                           <span
                             className={cn(

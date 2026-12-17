@@ -13,6 +13,11 @@ export interface ThemeSnapshot {
   uiFontFamily: string;
   codeFontFamily: string;
   fontSize: string;
+  codeFontSize: string;
+  fileReadingFontSize: string;
+  uiFontWeight: string;
+  codeFontWeight: string;
+  accent: string;
 }
 
 export interface ThemeStoreState extends ThemeSnapshot {
@@ -31,6 +36,11 @@ function readThemeSnapshot(): ThemeSnapshot {
       uiFontFamily: "",
       codeFontFamily: "",
       fontSize: "14px",
+      codeFontSize: "12px",
+      fileReadingFontSize: "13px",
+      uiFontWeight: "400",
+      codeFontWeight: "400",
+      accent: "",
     };
   }
 
@@ -50,6 +60,11 @@ function readThemeSnapshot(): ThemeSnapshot {
   const uiFontFamily = computed?.getPropertyValue("--ui-font-family").trim() || computed?.fontFamily || "";
   const codeFontFamily = computed?.getPropertyValue("--code-font-family").trim() || "";
   const fontSize = computed?.getPropertyValue("--font-size").trim() || computed?.fontSize || "14px";
+  const codeFontSize = computed?.getPropertyValue("--code-font-size").trim() || "12px";
+  const fileReadingFontSize = computed?.getPropertyValue("--file-reading-font-size").trim() || "13px";
+  const uiFontWeight = computed?.getPropertyValue("--ui-font-weight").trim() || "400";
+  const codeFontWeight = computed?.getPropertyValue("--code-font-weight").trim() || "400";
+  const accent = computed?.getPropertyValue("--accent").trim() || "";
 
   return {
     themePreference,
@@ -60,6 +75,11 @@ function readThemeSnapshot(): ThemeSnapshot {
     uiFontFamily,
     codeFontFamily,
     fontSize,
+    codeFontSize,
+    fileReadingFontSize,
+    uiFontWeight,
+    codeFontWeight,
+    accent,
   };
 }
 
@@ -72,7 +92,12 @@ function isSameThemeSnapshot(prev: ThemeSnapshot, next: ThemeSnapshot): boolean 
     prev.reducedMotion === next.reducedMotion &&
     prev.uiFontFamily === next.uiFontFamily &&
     prev.codeFontFamily === next.codeFontFamily &&
-    prev.fontSize === next.fontSize
+    prev.fontSize === next.fontSize &&
+    prev.codeFontSize === next.codeFontSize &&
+    prev.fileReadingFontSize === next.fileReadingFontSize &&
+    prev.uiFontWeight === next.uiFontWeight &&
+    prev.codeFontWeight === next.codeFontWeight &&
+    prev.accent === next.accent
   );
 }
 
@@ -124,11 +149,13 @@ export function installThemeObserver(): () => void {
     const handleMediaChange = () => sync();
     colorSchemeQuery?.addEventListener?.("change", handleMediaChange);
     reducedMotionQuery?.addEventListener?.("change", handleMediaChange);
+    window.addEventListener("elves-appearance-changed", handleMediaChange);
 
     activeObserverCleanup = () => {
       mutationObserver?.disconnect();
       colorSchemeQuery?.removeEventListener?.("change", handleMediaChange);
       reducedMotionQuery?.removeEventListener?.("change", handleMediaChange);
+      window.removeEventListener("elves-appearance-changed", handleMediaChange);
       activeObserverCleanup = null;
     };
   }

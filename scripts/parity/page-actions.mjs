@@ -430,7 +430,10 @@ export async function collectDiffRegionMaskAndStyles(cdp) {
   })()`);
 }
 
-export async function settleAndCapturePng(cdp, { collectMaskKind = "", clipSelectors = null, clipPadding = 12, collectStyleProbes = null } = {}) {
+export async function settleAndCapturePng(
+  cdp,
+  { collectMaskKind = "", clipSelectors = null, clipPadding = 12, clipMode = "union", collectStyleProbes = null } = {},
+) {
   await cdp.eval(`window.__PARITY_SETTLE__ ? window.__PARITY_SETTLE__() : true`);
   let meta = { masks: [], styles: [] };
   if (collectMaskKind === "markdown-code") {
@@ -474,6 +477,7 @@ export async function settleAndCapturePng(cdp, { collectMaskKind = "", clipSelec
     const box = await cdp.eval(`(() => {
       const selectors = ${JSON.stringify(clipSelectors)};
       const pad = ${Number(clipPadding) || 0};
+      const firstOnly = ${JSON.stringify(clipMode)} === "first";
       let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
       for (const sel of selectors) {
         const nodes = Array.from(document.querySelectorAll(sel));
@@ -487,6 +491,7 @@ export async function settleAndCapturePng(cdp, { collectMaskKind = "", clipSelec
         minY = Math.min(minY, r.top);
         maxX = Math.max(maxX, r.right);
         maxY = Math.max(maxY, r.bottom);
+        if (firstOnly) break;
       }
       if (!Number.isFinite(minX) || maxX <= minX || maxY <= minY) return null;
       const x = Math.max(0, Math.floor(minX - pad));
@@ -498,9 +503,22 @@ export async function settleAndCapturePng(cdp, { collectMaskKind = "", clipSelec
     if (box) clip = box;
   }
   const shot = await cdp.send("Page.captureScreenshot", { format: "png", fromSurface: true, ...(clip ? { clip } : {}) });
+  // 当传入 clipSelectors 裁切区域时，将视口坐标的 masks 平移并裁切到截图局部坐标系，避免差异遮罩错位。
+  const adjustedMasks = clip
+    ? (meta.masks || [])
+        .map(m => {
+          const x0 = Math.max(0, Math.floor(m.x - clip.x));
+          const y0 = Math.max(0, Math.floor(m.y - clip.y));
+          const x1 = Math.min(clip.width, Math.ceil(m.x + m.width - clip.x));
+          const y1 = Math.min(clip.height, Math.ceil(m.y + m.height - clip.y));
+          if (x1 <= x0 || y1 <= y0) return null;
+          return { ...m, x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+        })
+        .filter(Boolean)
+    : meta.masks || [];
   return {
     buffer: Buffer.from(shot.data, "base64"),
-    masks: meta.masks || [],
+    masks: adjustedMasks,
     computedStyles: meta.styles || [],
   };
 }

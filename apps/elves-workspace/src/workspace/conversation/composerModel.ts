@@ -131,6 +131,7 @@ export const PERMISSION_MODES_BY_BACKEND: Readonly<Record<ConversationBackend, r
 
 export interface ComposerModelCapability {
   readonly id: string;
+  readonly model?: string;
   readonly displayName?: string;
   readonly supportedReasoningEfforts?: readonly ReasoningEffortInput[];
   readonly defaultReasoningEffort?: string;

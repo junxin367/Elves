@@ -173,7 +173,7 @@ export function evaluateMessageContextMenuEvent({
     point,
     items: messageMenuItems,
     ariaLabel: "消息操作菜单",
-    minWidth: undefined,
+    minWidth: COMPACT_CONTEXT_MENU_MIN_WIDTH,
     selectedText,
   };
 }

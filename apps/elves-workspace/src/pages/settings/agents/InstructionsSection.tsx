@@ -1,4 +1,4 @@
-import { ConfirmDialog, SkeletonLine, Textarea } from "@elves/ui";
+import { ConfirmDialog, SkeletonBox, Textarea } from "@elves/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   type InstructionLineEnding,
@@ -42,16 +42,16 @@ function buildInstanceFingerprint(inst: SettingsInstanceRecord | undefined): str
   return JSON.stringify([inst.backend, inst.environmentId ?? "", inst.distribution ?? "", inst.user ?? "", inst.home ?? "", inst.executable ?? ""]);
 }
 
-// 遵循 DESIGN.md 第 30/49 条与用户要求：保存与已有内容重读使用按钮锁宽 Loading；首读编辑区叠加 0 增高 4 行纯代码骨架覆层（36%/74%/88%/62%），避免双重转圈。
+// 遵循 DESIGN.md 第 30/49 条与旧版 features.css:300-307：首读编辑区叠加 0 增高 4 行纯代码骨架覆层（36%/74%/88%/62%，首行 13px / 其余 12px，gap 10px，inset 1px，padding 14px 16px）。
 function InstructionCodeSkeletonOverlay() {
   const widths = ["36%", "74%", "88%", "62%"];
   return (
     <div
       aria-hidden="true"
-      className="pointer-events-none absolute inset-0 z-10 flex flex-col gap-2.5 overflow-hidden rounded-[var(--radius-control,8px)] bg-composer px-3 py-3"
+      className="pointer-events-none absolute inset-px z-[2] flex flex-col gap-[10px] overflow-hidden rounded-[calc(var(--radius-control,8px)-1px)] bg-composer px-4 py-[14px]"
     >
       {widths.map((width, idx) => (
-        <SkeletonLine key={idx} width={width} variant="sm" />
+        <SkeletonBox key={idx} width={width} height={idx === 0 ? 13 : 12} />
       ))}
     </div>
   );

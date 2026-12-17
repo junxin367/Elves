@@ -163,20 +163,31 @@
   /* 用户要求（OPT-002 & DESIGN.md 99.5）：菜单属于高频使用效率功能，触发打开必须 0ms 零延迟即时显示（不播放入场动画），
    * 仅关闭时保持 120ms 快速退场（--duration-menu-exit: 120ms），采用先慢后快 Ease-In（--motion-ease-exit）同步微缩放（1→0.96）、
    * 沿触发方向轻位移（--menu-exit-shift）与透明度（100%→0%），退场期间立即 pointer-events: none 不阻塞后续操作；
-   * 遵循 prefers-reduced-motion: reduce 立即关闭不等待动画。 */
+   * 遵循 prefers-reduced-motion: reduce 立即关闭不等待动画。
+   * 对齐 6072e9be6 features.css:1171-1172 & shared-ui.css:396：弹层背景统一复用 --control-bg（回退 --side），
+   * 内部 --hover 映射为弹层专用 --control-hover，确保深浅主题与自定义背景图下菜单底色与悬停态一致。 */
   .elves-menu-popup {
-    background: var(--control-bg, var(--bg));
+    --hover: var(--control-hover);
+    background: var(--control-bg, var(--side));
     color: var(--text);
     border: 1px solid var(--line);
     border-radius: var(--radius-popup, 12px);
-    box-shadow: var(--menu-shadow);
+    box-shadow: var(--menu-shadow, 0 10px 28px rgba(15, 23, 42, 0.12), 0 2px 6px rgba(15, 23, 42, 0.06));
     padding: var(--menu-padding, 4px);
+    font-weight: var(--ui-font-weight, 400);
     transform-origin: center top;
     --menu-exit-shift: -4px;
     opacity: 1;
     transform: scale(1) translateY(0);
     transition: none;
     will-change: opacity, transform;
+  }
+
+  /* 触屏设备不保留悬停高亮底色（对齐 6072e9be6 shared-ui.css:435） */
+  @media (hover: none), (pointer: coarse) {
+    .elves-menu-popup :is([role="menuitem"], [role="option"], [role="menuitemcheckbox"], [role="menuitemradio"], .menu-button, .menu-help):hover {
+      background: transparent;
+    }
   }
 
   .elves-menu-popup[data-side="top"],

@@ -677,9 +677,9 @@ class ReaderRuntimeController {
         const targets: OpenInAppTarget[] = [];
         for (const entry of raw.targets) {
           const rec = asRecord(entry);
-          const id = asString(rec.target) ?? "";
+          const id = asString(rec.target) ?? asString(rec.id) ?? "";
           const label = asOptionalString(rec.label);
-          if (!id || !label || rec.available !== true) continue;
+          if (!id || !label || rec.available === false) continue;
           const occupancy = typeof rec.occupancy === "string" && OCCUPANCY_SET.has(rec.occupancy) ? (rec.occupancy as OpenInAppTarget["occupancy"]) : undefined;
           targets.push({ target: id, label, available: true, icon: safeUrl(rec.icon, isSafeNativePngIconUrl), occupancy });
         }

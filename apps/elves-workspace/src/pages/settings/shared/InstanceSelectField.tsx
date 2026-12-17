@@ -199,14 +199,12 @@ export function InstanceSelectField({
     );
   }
 
-  // 默认 inline-right：有左侧标题且无路径时（如会话实例页顶部），标题靠左、实例下拉框严格右对齐；纯下拉场景保持紧凑内联。
+  // 默认 inline-right：有左侧标题且无路径时（如会话实例页顶部），标题靠左、实例下拉框严格右对齐；手机端保持紧凑左右同行。
   if (label && !pathText) {
     return (
-      <div
-        className={cn("flex min-h-[36px] items-center justify-between gap-4", "max-[760px]:flex-col max-[760px]:items-stretch max-[760px]:gap-2.5", className)}
-      >
-        <span className="shrink-0 text-[1rem] font-normal leading-[1.5] text-fg">{label}</span>
-        <div className="flex shrink-0 items-center justify-end max-[760px]:w-full max-[760px]:justify-start">{selectNode}</div>
+      <div className={cn("flex min-h-[36px] items-center justify-between gap-4 max-[760px]:flex-wrap max-[760px]:gap-2.5", className)}>
+        <span className="shrink-0 whitespace-nowrap text-[1rem] font-normal leading-[1.5] text-fg">{label}</span>
+        <div className="flex min-w-0 shrink-0 items-center justify-end max-[760px]:ml-auto max-[760px]:max-w-full">{selectNode}</div>
       </div>
     );
   }

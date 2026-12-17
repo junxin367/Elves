@@ -88,7 +88,7 @@ export function ComposerAddMenuButton({
       list.push({
         id: "schedule",
         label: "定时发送",
-        icon: <Icon name="clock" size={14} />,
+        icon: <Icon name="clock" size="1em" className="text-muted" />,
         description: scheduledAtMs ? scheduledLabel || "已设置定时" : "定时自动发送",
         descriptionPlacement: "inline",
         disabled: disabled || goalMode || !onOpenScheduleDialog,
@@ -100,7 +100,7 @@ export function ComposerAddMenuButton({
       list.push({
         id: "compact",
         label: "压缩",
-        icon: <Icon name="compactContext" size={14} />,
+        icon: <Icon name="compactContext" size="1em" className="text-muted" />,
         description: creating ? "开始会话后可用" : compactUsageText || "压缩当前上下文",
         descriptionPlacement: "inline",
         disabled: disabled || creating || compactionDisabled || !onTriggerCompaction,
@@ -112,7 +112,7 @@ export function ComposerAddMenuButton({
       list.push({
         id: "goal",
         label: "目标",
-        icon: <Icon name="target" size={14} />,
+        icon: <Icon name="target" size="1em" className="text-muted" />,
         description: goalMode ? "点击取消目标模式" : goalDisabledReason || "持续推进直到目标完成",
         descriptionPlacement: "inline",
         disabled: disabled || Boolean(scheduledAtMs) || Boolean(goalDisabledReason) || !onToggleGoalMode,
@@ -123,7 +123,7 @@ export function ComposerAddMenuButton({
     list.push({
       id: "files",
       label: "文件和文件夹",
-      icon: <Icon name="folderClosed" size={14} />,
+      icon: <Icon name="folderClosed" size="1em" className="text-muted" />,
       disabled: disabled || !capabilities.canManageAttachments || !onPickFilesAndFolders,
       onSelect: () => onPickFilesAndFolders?.(),
     });
@@ -131,7 +131,7 @@ export function ComposerAddMenuButton({
     list.push({
       id: "images",
       label: "图片",
-      icon: <Icon name="image" size={14} />,
+      icon: <Icon name="image" size="1em" className="text-muted" />,
       disabled: disabled || !capabilities.canManageAttachments || !(onPickImages || onPickFilesAndFolders),
       onSelect: () => (onPickImages ? onPickImages() : onPickFilesAndFolders?.()),
     });
@@ -165,6 +165,7 @@ export function ComposerAddMenuButton({
       align="start"
       menuWidth={300}
       popupAutoWidth={false}
+      className="composer-add-popup"
       onOpenChange={open => {
         if (open) onOpenIntent?.();
       }}
@@ -209,7 +210,7 @@ interface NormalizedModelEntry {
 function resolveModelEntryId(item: ComposerModelCapability): string {
   const direct = typeof item.id === "string" ? item.id.trim() : "";
   if (direct) return direct;
-  const legacyModel = (item as { readonly model?: unknown }).model;
+  const legacyModel = item.model;
   return typeof legacyModel === "string" ? legacyModel.trim() : "";
 }
 
@@ -254,7 +255,7 @@ export function ComposerModelEffortMenu({
 
   const visibleModels = useMemo(() => normalizedModels.filter(m => m.raw.hidden !== true), [normalizedModels]);
   const activeEntry = useMemo(
-    () => normalizedModels.find(m => m.id === selectedModelId) ?? visibleModels[0] ?? null,
+    () => (selectedModelId ? normalizedModels.find(m => m.id === selectedModelId) : visibleModels[0]) ?? null,
     [normalizedModels, selectedModelId, visibleModels],
   );
   const effortOptions = useMemo(
@@ -300,6 +301,14 @@ export function ComposerModelEffortMenu({
     searchMode: "auto",
   });
 
+  // DESIGN.md 第 54.1 条 & 6072e9be6 shared-ui.css:402：同组任一模型含下方 ID 副标题时，无副标题项（如 o3-pro）保持同高基线。
+  const modelsHaveBelowDescription = useMemo(
+    () =>
+      showHiddenCurrent ||
+      filteredModels.some(entry => Boolean(entry.raw.displayName && entry.raw.displayName.trim() && entry.raw.displayName.trim() !== entry.id)),
+    [filteredModels, showHiddenCurrent],
+  );
+
   const handleSelectModel = (entry: NormalizedModelEntry) => {
     const supported = resolveComposerReasoningEffortOptions(entry.raw, { allowUltra: allowUltraEffort }).map(o => o.value);
     const preferred = reasoningEffort || entry.raw.defaultReasoningEffort || "";
@@ -340,20 +349,23 @@ export function ComposerModelEffortMenu({
         id={isMainPane ? "model-settings" : undefined}
         side="top"
         align="end"
+        initialFocus={false}
         aria-label={`模型与${REASONING_EFFORT_FIELD_LABEL}`}
         data-role="composer-model-effort-menu"
         data-menu-width="model"
         style={popupWidthStyle}
-        className="model-settings flex max-h-[min(480px,var(--popup-max-height,80dvh))] flex-col overflow-hidden bg-control p-1.5"
+        className="model-settings flex max-h-[min(480px,var(--popup-max-height,80dvh))] flex-col overflow-hidden p-[var(--menu-padding,4px)]"
       >
         {showSearch ? (
-          <div className="menu-search-wrap shrink-0 px-0.5 pb-1.5">
+          <div className="shrink-0 p-[var(--menu-padding,4px)]">
             <SearchInput
               size="sm"
               showSearchIcon={false}
               clearOnEscape={false}
               aria-label="搜索模型"
-              placeholder="搜索模型"
+              placeholder="搜索模型..."
+              className="menu-search-wrap w-full bg-composer [--ui-input-pad-x:8px]"
+              inputClassName="menu-search text-[length:var(--menu-search-font-size,12px)]"
               value={query}
               onChange={event => setQuery(event.target.value)}
               onClear={() => setQuery("")}
@@ -365,7 +377,10 @@ export function ComposerModelEffortMenu({
           data-role="model-options-group"
           role="group"
           aria-label="模型"
-          className={cn("model-options flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain", effortOptions.length > 0 && "pb-1")}
+          className={cn(
+            "model-options flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain",
+            effortOptions.length > 0 && "pb-[var(--menu-padding,4px)]",
+          )}
         >
           {showHiddenCurrent ? (
             <button
@@ -373,20 +388,25 @@ export function ComposerModelEffortMenu({
               role="menuitemradio"
               aria-checked="true"
               disabled
-              className="flex w-full items-center justify-between gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[length:var(--menu-font-size,13px)] text-muted opacity-70"
+              className={cn(
+                "flex w-full shrink-0 items-center justify-between gap-[var(--menu-item-gap,8px)] rounded-[var(--radius-control,8px)] border-0 bg-transparent px-[var(--menu-item-padding-inline,10px)] py-[var(--menu-item-padding-block,5px)] text-left text-[length:var(--menu-font-size,13px)] leading-[1.4] text-muted opacity-45",
+                modelsHaveBelowDescription ? "min-h-[var(--menu-item-described-height,52px)]" : "min-h-[var(--menu-item-height,32px)]",
+              )}
             >
-              <span className="flex min-w-0 flex-col">
-                <span className="truncate font-medium text-fg">{activeEntry?.displayName || selectedModelId}</span>
-                <span className="truncate text-[length:var(--menu-description-font-size,11px)]">
+              <span className="flex min-w-0 flex-1 flex-col gap-[var(--menu-label-gap,4px)]">
+                <span className="truncate text-fg">{activeEntry?.displayName || selectedModelId}</span>
+                <span className="truncate text-[length:var(--menu-description-font-size,11px)] leading-[1.5]">
                   {activeEntry?.raw.hidden ? "当前所选模型，已在实例设置中隐藏" : "当前会话模型，原生模型列表暂未提供"}
                 </span>
               </span>
-              {/* 对齐 6072e9be6 shared-ui.css:424：菜单勾选图标按 1em 跟随菜单字号缩放。 */}
-              <Icon name="check" size="1em" className="shrink-0 text-fg" />
+              {/* 用户要求全项目菜单选中勾号统一使用“✓”并与文字等大（product-behavior.md:243）。 */}
+              <span aria-hidden="true" className="choice-check menu-check inline-flex h-[1em] w-[1em] shrink-0 items-center justify-center text-fg">
+                ✓
+              </span>
             </button>
           ) : null}
           {filteredModels.length === 0 ? (
-            <div className="px-2.5 py-2.5 text-[length:var(--menu-description-font-size,11px)] text-muted">
+            <div className="menu-empty px-[var(--menu-item-padding-inline,10px)] py-[var(--menu-item-padding-block,5px)] text-left text-[length:var(--menu-description-font-size,11px)] leading-[1.5] text-muted">
               {normalizedModels.length > 0 && visibleModels.length === 0
                 ? "当前实例的模型均已隐藏，可在会话实例设置中恢复显示"
                 : "没有匹配的模型，请修改搜索条件"}
@@ -404,19 +424,21 @@ export function ComposerModelEffortMenu({
                   title={entry.displayName}
                   onClick={() => handleSelectModel(entry)}
                   className={cn(
-                    "elves-focus-ring flex w-full cursor-pointer items-center justify-between gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[length:var(--menu-font-size,13px)] text-fg hover:bg-hover",
-                    selected && "font-medium",
+                    "elves-focus-ring flex w-full shrink-0 cursor-pointer items-center justify-between gap-[var(--menu-item-gap,8px)] rounded-[var(--radius-control,8px)] border-0 bg-transparent px-[var(--menu-item-padding-inline,10px)] py-[var(--menu-item-padding-block,5px)] text-left text-[length:var(--menu-font-size,13px)] leading-[1.4] text-fg select-none hover:bg-hover",
+                    modelsHaveBelowDescription ? "min-h-[var(--menu-item-described-height,52px)]" : "min-h-[var(--menu-item-height,32px)]",
                   )}
                 >
-                  <span className="model-option-label flex min-w-0 flex-col">
-                    <span className="truncate">{entry.displayName}</span>
+                  <span className="model-option-label flex min-w-0 flex-1 flex-col gap-[var(--menu-label-gap,4px)]">
+                    <span className="menu-item-name truncate">{entry.displayName}</span>
                     {hasSeparateId ? (
-                      <span className="truncate text-[length:var(--menu-description-font-size,11px)] font-normal text-muted">{entry.id}</span>
+                      <span className="menu-description truncate text-[length:var(--menu-description-font-size,11px)] leading-[1.5] text-muted">
+                        {entry.id}
+                      </span>
                     ) : null}
                   </span>
-                  {/* 对齐 6072e9be6 shared-ui.css:424：勾选槽与图标均按 1em 跟随菜单字号。 */}
-                  <span className="inline-flex h-[1em] w-[1em] shrink-0 items-center justify-center">
-                    {selected ? <Icon name="check" size="1em" className="text-fg" /> : null}
+                  {/* 用户要求全项目菜单选中勾号统一使用“✓”并与文字等大，不额外加粗（product-behavior.md:209,243）。 */}
+                  <span aria-hidden="true" className="choice-check menu-check inline-flex h-[1em] w-[1em] shrink-0 items-center justify-center">
+                    {selected ? "✓" : ""}
                   </span>
                 </button>
               );
@@ -429,7 +451,7 @@ export function ComposerModelEffortMenu({
             data-role="effort-options-group"
             role="group"
             aria-label={REASONING_EFFORT_FIELD_LABEL}
-            className="effort-options mt-1 flex shrink-0 flex-col overflow-y-auto overscroll-contain border-t border-menu-divider pt-1"
+            className="effort-options flex shrink-0 flex-col overflow-y-auto overscroll-contain border-t border-menu-divider pt-[var(--menu-padding,4px)]"
           >
             {effortOptions.map(opt => {
               const selected = opt.value === reasoningEffort;
@@ -443,15 +465,12 @@ export function ComposerModelEffortMenu({
                     onReasoningEffortChange?.(opt.value);
                     setOpen(false);
                   }}
-                  className={cn(
-                    "elves-focus-ring flex w-full cursor-pointer items-center justify-between gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[length:var(--menu-font-size,13px)] text-fg hover:bg-hover",
-                    selected && "font-medium",
-                  )}
+                  className="elves-focus-ring flex min-h-[var(--menu-item-height,32px)] w-full shrink-0 cursor-pointer items-center justify-between gap-[var(--menu-item-gap,8px)] rounded-[var(--radius-control,8px)] border-0 bg-transparent px-[var(--menu-item-padding-inline,10px)] py-[var(--menu-item-padding-block,5px)] text-left text-[length:var(--menu-font-size,13px)] leading-[1.4] text-fg select-none hover:bg-hover"
                 >
-                  <span className="truncate">{opt.label}</span>
-                  {/* 对齐 6072e9be6 shared-ui.css:424：勾选槽与图标均按 1em 跟随菜单字号。 */}
-                  <span className="inline-flex h-[1em] w-[1em] shrink-0 items-center justify-center">
-                    {selected ? <Icon name="check" size="1em" className="text-fg" /> : null}
+                  <span className="menu-item-name truncate">{opt.label}</span>
+                  {/* 用户要求全项目菜单选中勾号统一使用“✓”并与文字等大，不额外加粗（product-behavior.md:209,243）。 */}
+                  <span aria-hidden="true" className="choice-check menu-check inline-flex h-[1em] w-[1em] shrink-0 items-center justify-center">
+                    {selected ? "✓" : ""}
                   </span>
                 </button>
               );
@@ -551,7 +570,9 @@ export function ComposerPermissionSelect({
           value: opt.value,
           label: opt.label,
           description: opt.description,
-          icon: <Icon name={iconName} size={16} className={elevated ? "text-[color:var(--permission-elevated-color)]" : undefined} />,
+          // 对齐 6072e9be6 conversation.css:384：提权选项（full-access / bypassPermissions）图标与主文字同步着色 --permission-elevated-color，菜单图标 1em。
+          icon: <Icon name={iconName} size="1em" className={elevated ? "text-[color:var(--permission-elevated-color)]" : undefined} />,
+          labelClassName: elevated ? "text-[color:var(--permission-elevated-color)]" : undefined,
         };
       }),
     [filteredDefinitions],
@@ -569,12 +590,19 @@ export function ComposerPermissionSelect({
     : backend === "antigravity"
       ? "通过官方 ACP 协议切换权限；无限制模式采用官方免确认参数"
       : "“绕过权限”仅在该实例 CLI 支持且已允许时显示";
-  const noteText = showPendingNote ? `已请求切换权限，CLI 当前实际为「${effectiveMode}」，不影响继续发送。` : defaultNote;
+  const effectiveLabel = effectiveMode
+    ? (PERMISSION_MODES_BY_BACKEND[backend].find(opt => opt.value === effectiveMode || (effectiveMode === "manual" && opt.value === "default"))?.shortLabel ??
+      PERMISSION_MODES_BY_BACKEND[backend].find(opt => opt.value === effectiveMode || (effectiveMode === "manual" && opt.value === "default"))?.label ??
+      effectiveMode)
+    : "";
   const buttonLabel = selectedDef?.shortLabel || selectedDef?.label || "权限";
+  const noteText = showPendingNote
+    ? `已选“${buttonLabel}”，待生效；${effectiveLabel ? `当前“${effectiveLabel}”` : "当前权限未知"}。原生允许时自动应用，不中断任务。`
+    : defaultNote;
 
   return (
     <Select
-      ariaLabel={`选择会话权限，当前为${buttonLabel}`}
+      ariaLabel={showPendingNote ? `选择会话权限，已选${buttonLabel}，待生效` : `选择会话权限，当前为${buttonLabel}`}
       options={options}
       value={displayMode}
       allowEmpty
@@ -591,10 +619,12 @@ export function ComposerPermissionSelect({
       popupAutoWidth={false}
       popupMaxHeight={isCodex ? 360 : backend === "antigravity" ? 340 : 440}
       title={isCodex ? "应如何批准 Codex 操作？" : undefined}
+      titleClassName="text-muted"
       help={isCodex ? { label: "了解更多", href: "https://developers.openai.com/codex/agent-approvals-security" } : undefined}
       popupHelpAfterTitle={isCodex}
       note={noteText}
       notePosition={isCodex ? "bottom" : "top"}
+      noteClassName={isCodex ? "mt-[var(--menu-padding,4px)] border-t border-menu-divider" : "mx-2 mb-1 border-b border-menu-divider"}
       side="top"
       align="start"
       disabled={disabled}

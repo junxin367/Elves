@@ -131,9 +131,47 @@ function toMenuIconNode(iconName: string | undefined): ReactNode {
     copy: "copy",
     file: "file",
     open: "externalLink",
+    externalLink: "externalLink",
+    window: "window",
+    quote: "quote",
+    edit: "edit",
+    terminal: "terminal",
   };
   const mapped = known[iconName];
-  return mapped ? <Icon name={mapped} size={14} /> : undefined;
+  return mapped ? <Icon name={mapped} size="1em" /> : undefined;
+}
+
+function mapLocalFileOptionToContextItem(opt: LocalFileMenuOption): ContextMenuItem {
+  return {
+    id: opt.value,
+    label: opt.label,
+    icon: (opt.iconNode as ReactNode | undefined) ?? toMenuIconNode(opt.icon),
+    disabled: opt.disabled,
+    danger: opt.danger,
+    separatorBefore: opt.separatorBefore,
+    submenu: opt.submenu ? opt.submenu.map(mapLocalFileOptionToContextItem) : undefined,
+    loadSubmenu: opt.loadSubmenu
+      ? async ctx => {
+          const loaded = await opt.loadSubmenu!(ctx);
+          return loaded.map(mapLocalFileOptionToContextItem);
+        }
+      : undefined,
+    peekSubmenu: opt.peekSubmenu
+      ? () => {
+          const cached = opt.peekSubmenu!();
+          return cached ? cached.map(mapLocalFileOptionToContextItem) : null;
+        }
+      : undefined,
+    preloadSubmenu: opt.preloadSubmenu,
+    submenuKey: opt.submenuKey,
+    submenuWidth: opt.submenuWidth,
+    submenuAutoWidth: opt.submenuAutoWidth,
+    onSelect: opt.action
+      ? () => {
+          void opt.action?.();
+        }
+      : undefined,
+  };
 }
 
 function resolveAnchorPointFromElement(element: Element | null, position: { x: number; y: number } | null): ContextMenuPoint {
@@ -157,17 +195,7 @@ function createLocalFileBindOptions(callbacks: MarkdownInteractionCallbacks): Lo
     allowFilename: callbacks.fileDocument,
     openPopupMenu: (link, options, position) => {
       const point = resolveAnchorPointFromElement(link, position);
-      const items: ContextMenuItem[] = options.map(opt => ({
-        id: opt.value,
-        label: opt.label,
-        icon: toMenuIconNode(opt.icon),
-        disabled: opt.disabled,
-        danger: opt.danger,
-        separatorBefore: opt.separatorBefore,
-        onSelect: () => {
-          void opt.action?.();
-        },
-      }));
+      const items: ContextMenuItem[] = options.map(mapLocalFileOptionToContextItem);
       return callbacks.openManagedContextMenu(point, items, "文件引用操作", COMPACT_MEDIA_MENU_MIN_WIDTH);
     },
   };

@@ -16,6 +16,7 @@ import { cn } from "../lib/cn";
 import { MENU_EXIT_DURATION_MS, prefersReducedMotion } from "../lib/motion";
 import { useOverlayRegistration, useOverlayZIndex } from "../primitives/OverlayLayerContext";
 import {
+  COMPACT_CONTEXT_MENU_MIN_WIDTH,
   CONTEXT_MENU_MIN_WIDTH,
   CONTEXT_MENU_VIEWPORT_MARGIN,
   computeContextMenuPosition,
@@ -86,6 +87,12 @@ export interface ContextMenuActionItem {
   preloadSubmenu?: boolean;
   /** 异步子菜单身份键，变更时重新预加载 */
   submenuKey?: string;
+  /** 二级子菜单固定宽度（如“打开方式”178px） */
+  submenuWidth?: number;
+  /** 二级子菜单最小宽度（紧凑自适应默认 112px） */
+  submenuMinWidth?: number;
+  /** 是否开启二级子菜单按内容自适应宽度（默认 true） */
+  submenuAutoWidth?: boolean;
   onSelect?: () => void;
 }
 
@@ -110,8 +117,14 @@ export interface ContextMenuProps {
   isDesktopClient?: boolean;
   isAndroidContainer?: boolean;
   ariaLabel?: string;
-  /** 菜单最小宽度（默认 176px） */
+  /** 菜单固定宽度（可选；如侧栏会话右键菜单固定 224px，省略时按内容自适应并以 minWidth 为下限） */
+  width?: number;
+  /** 菜单最小宽度（默认 176px；紧凑右键菜单显式传 COMPACT_CONTEXT_MENU_MIN_WIDTH=112） */
   minWidth?: number;
+  /** 二级子菜单固定宽度（可选；如「打开方式 >」可固定 178px） */
+  submenuWidth?: number;
+  /** 二级子菜单最小宽度（默认 112px 紧凑自适应，对齐 6072e9be6 ui/popup.js:1094） */
+  submenuMinWidth?: number;
   /** 关闭菜单时是否将焦点归还给触发元素（用户要求 UI-003 扩展：指针坐标打开的上下文菜单默认 false，键盘 Shift+F10 / ContextMenu 打开传 true） */
   restoreFocusOnClose?: boolean;
   /** 键盘触发关闭后归还焦点的目标元素（可选，省略时回退至触发前活跃元素） */
@@ -276,7 +289,7 @@ function ContextMenuPanel({
               <span
                 aria-hidden="true"
                 className={cn(
-                  "inline-flex h-[1em] w-[1em] shrink-0 items-center justify-center [&>svg]:h-full [&>svg]:w-full",
+                  "menu-icon inline-flex h-[1em] w-[1em] shrink-0 items-center justify-center [&>svg]:h-full [&>svg]:w-full [&>img]:h-full [&>img]:w-full [&>img]:object-contain",
                   item.danger ? "text-danger-text" : "text-muted",
                 )}
               >
@@ -488,7 +501,10 @@ export function ContextMenu({
   isDesktopClient = false,
   isAndroidContainer = false,
   ariaLabel = "上下文菜单",
+  width,
   minWidth = CONTEXT_MENU_MIN_WIDTH,
+  submenuWidth,
+  submenuMinWidth = COMPACT_CONTEXT_MENU_MIN_WIDTH,
   restoreFocusOnClose,
   restoreFocusTarget = null,
   disabled = false,
@@ -643,6 +659,9 @@ export function ContextMenu({
   }, [activeSubmenuParent, asyncSubmenus]);
   const { entries: subEntries, actions: subActions } = useMemo(() => normalizeEntries(resolvedSubmenuItems), [resolvedSubmenuItems]);
   const subShowCheck = useMemo(() => subActions.some(item => item.selected !== undefined), [subActions]);
+  const resolvedSubmenuWidth = activeSubmenuParent?.submenuWidth ?? submenuWidth;
+  const resolvedSubmenuMinWidth = activeSubmenuParent?.submenuMinWidth ?? submenuMinWidth;
+  const resolvedSubmenuAutoWidth = activeSubmenuParent?.submenuAutoWidth ?? resolvedSubmenuWidth === undefined;
   const isSubmenuOpen = currentOpen && openSubmenuIndex >= 0 && subActions.length > 0;
   const shouldRenderSubmenu = (isSubmenuOpen || (submenuClosing && renderedSubmenuIndex >= 0)) && subActions.length > 0;
 
@@ -770,14 +789,14 @@ export function ContextMenu({
     const computed = computeContextMenuPosition({
       anchorX: effectivePoint.x,
       anchorY: effectivePoint.y,
-      menuWidth: rect?.width || minWidth,
+      menuWidth: rect?.width || width || minWidth,
       menuHeight: rect?.height || 200,
       viewportWidth: window.visualViewport?.width || window.innerWidth,
       viewportHeight: window.visualViewport?.height || window.innerHeight,
       margin: CONTEXT_MENU_VIEWPORT_MARGIN,
     });
     setMenuPos({ left: computed.left, top: computed.top, maxHeight: computed.maxHeight });
-  }, [effectivePoint.x, effectivePoint.y, minWidth]);
+  }, [effectivePoint.x, effectivePoint.y, minWidth, width]);
 
   const repositionSubmenu = useCallback(() => {
     if (typeof window === "undefined" || !isSubmenuOpen) return;
@@ -790,14 +809,14 @@ export function ContextMenu({
     setSubmenuPos(
       computeSubmenuPosition({
         parentRect: { left: parentMenuRect.left, right: parentMenuRect.right, top: rowRect.top, bottom: rowRect.bottom },
-        submenuWidth: subRect?.width || minWidth,
+        submenuWidth: subRect?.width || resolvedSubmenuWidth || resolvedSubmenuMinWidth,
         submenuHeight: subRect?.height || 160,
         viewportWidth: window.visualViewport?.width || window.innerWidth,
         viewportHeight: window.visualViewport?.height || window.innerHeight,
         margin: CONTEXT_MENU_VIEWPORT_MARGIN,
       }),
     );
-  }, [isSubmenuOpen, openSubmenuIndex, minWidth]);
+  }, [isSubmenuOpen, openSubmenuIndex, resolvedSubmenuMinWidth, resolvedSubmenuWidth]);
 
   useLayoutEffect(() => {
     if (rendered && currentOpen) repositionMainMenu();
@@ -900,9 +919,18 @@ export function ContextMenu({
                 setSubmenuHighlightedIndex(-1);
               }}
               onContextMenu={event => event.preventDefault()}
-              style={{ left: `${menuPos.left}px`, top: `${menuPos.top}px`, minWidth: `${minWidth}px`, maxHeight: `${menuPos.maxHeight}px` }}
+              onMouseLeave={() => {
+                if (!isSubmenuOpen) setHighlightedIndex(-1);
+              }}
+              style={{
+                left: `${menuPos.left}px`,
+                top: `${menuPos.top}px`,
+                ...(width !== undefined ? { width: `min(${width}px, calc(100vw - 16px))` } : { width: "max-content", minWidth: `${minWidth}px` }),
+                maxHeight: `${menuPos.maxHeight}px`,
+              }}
               className={cn(
-                "elves-menu-popup fixed flex min-w-[176px] max-w-[calc(100vw-16px)] flex-col overflow-y-auto overscroll-contain outline-none",
+                "elves-menu-popup fixed flex max-w-[calc(100vw-16px)] flex-col overflow-y-auto overscroll-contain outline-none",
+                width === undefined && minWidth === CONTEXT_MENU_MIN_WIDTH && "min-w-[176px]",
                 overlayZ.menu,
                 "font-sans text-[length:var(--menu-font-size,13px)] leading-[1.4]",
                 className,
@@ -943,11 +971,19 @@ export function ContextMenu({
                 data-ending-style={closing || submenuClosing ? "" : undefined}
                 data-direction={submenuPos.direction}
                 onMouseEnter={() => clearSubmenuCloseDelay()}
+                onMouseLeave={() => setSubmenuHighlightedIndex(-1)}
                 onMouseDown={event => event.preventDefault()}
                 onContextMenu={event => event.preventDefault()}
-                style={{ left: `${submenuPos.left}px`, top: `${submenuPos.top}px`, minWidth: `${minWidth}px`, maxHeight: `${submenuPos.maxHeight}px` }}
+                style={{
+                  left: `${submenuPos.left}px`,
+                  top: `${submenuPos.top}px`,
+                  ...(resolvedSubmenuAutoWidth
+                    ? { width: "max-content", minWidth: `${resolvedSubmenuMinWidth}px` }
+                    : { width: `min(${resolvedSubmenuWidth ?? resolvedSubmenuMinWidth}px, calc(100vw - 16px))` }),
+                  maxHeight: `${submenuPos.maxHeight}px`,
+                }}
                 className={cn(
-                  "elves-menu-popup fixed flex min-w-[176px] max-w-[calc(100vw-16px)] flex-col overflow-y-auto overscroll-contain outline-none",
+                  "elves-menu-popup fixed flex max-w-[calc(100vw-16px)] flex-col overflow-y-auto overscroll-contain outline-none",
                   overlayZ.submenu,
                   "font-sans text-[length:var(--menu-font-size,13px)] leading-[1.4]",
                 )}

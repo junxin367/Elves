@@ -18,8 +18,17 @@ export interface OpenInTargetSpec {
 }
 
 export const OPEN_IN_TARGET_SPECS: readonly OpenInTargetSpec[] = [
+  { id: "fileManager", label: "File Explorer", fallbackKind: "explorer" },
   { id: "explorer", label: "File Explorer", fallbackKind: "explorer" },
   { id: "vscode", label: "VS Code", fallbackKind: "editor" },
+  { id: "visualStudio", label: "Visual Studio", fallbackKind: "editor" },
+  { id: "intellij", label: "IntelliJ IDEA", fallbackKind: "editor" },
+  { id: "sublimeText", label: "Sublime Text", fallbackKind: "editor" },
+  { id: "githubDesktop", label: "GitHub Desktop", fallbackKind: "editor" },
+  { id: "gitBash", label: "Git Bash", fallbackKind: "terminal" },
+  { id: "cmder", label: "Cmder", fallbackKind: "terminal" },
+  { id: "rider", label: "Rider", fallbackKind: "editor" },
+  { id: "powershell", label: "PowerShell", fallbackKind: "terminal" },
   { id: "vscodeInsiders", label: "VS Code Insiders", fallbackKind: "editor" },
   { id: "cursor", label: "Cursor", fallbackKind: "editor" },
   { id: "windsurf", label: "Windsurf", fallbackKind: "editor" },
@@ -31,14 +40,11 @@ export const OPEN_IN_TARGET_SPECS: readonly OpenInTargetSpec[] = [
   { id: "pycharm", label: "PyCharm", fallbackKind: "editor" },
   { id: "goland", label: "GoLand", fallbackKind: "editor" },
   { id: "clion", label: "CLion", fallbackKind: "editor" },
-  { id: "rider", label: "Rider", fallbackKind: "editor" },
   { id: "rustrover", label: "RustRover", fallbackKind: "editor" },
   { id: "sublime", label: "Sublime Text", fallbackKind: "editor" },
   { id: "notepadPlusPlus", label: "Notepad++", fallbackKind: "editor" },
   { id: "windowsTerminal", label: "Windows Terminal", fallbackKind: "terminal" },
-  { id: "powershell", label: "PowerShell", fallbackKind: "terminal" },
   { id: "cmd", label: "命令提示符", fallbackKind: "terminal" },
-  { id: "gitBash", label: "Git Bash", fallbackKind: "terminal" },
   { id: "wsl", label: "WSL", fallbackKind: "wsl", wslOnly: true },
   { id: "codexCli", label: "Codex CLI", fallbackKind: "codex", isInstanceCli: true, backend: "codex" },
   { id: "claudeCli", label: "Claude CLI", fallbackKind: "claude", isInstanceCli: true, backend: "claude" },
@@ -68,6 +74,8 @@ export interface OpenInTargetItem {
   isDefault?: boolean;
   disabled?: boolean;
   reason?: string;
+  /** 仅实例 CLI 会话入口由服务端返回：free / harnessIdle / harnessBusy / external。 */
+  occupancy?: "free" | "harnessIdle" | "harnessBusy" | "external";
 }
 
 export interface OpenInThreadMetadata {
@@ -211,6 +219,8 @@ export type OpenInCliOccupancyDecision =
  */
 export function resolveOpenInCliOccupancyDecision(input: {
   targetId: string;
+  targetLabel?: string;
+  occupancy?: "free" | "harnessIdle" | "harnessBusy" | "external";
   externalWriter?: { owner?: string | null; pid?: number | null } | null;
   elvesOwnsSession?: boolean;
   sessionRunning?: boolean;
@@ -221,23 +231,27 @@ export function resolveOpenInCliOccupancyDecision(input: {
   if (!OPEN_IN_INSTANCE_CLI_IDS.has(input.targetId)) {
     return { kind: "proceed" };
   }
-  if (input.externalWriter) {
+  const dest = input.targetLabel?.trim() || "终端";
+  if (input.occupancy === "external" || (!input.occupancy && input.externalWriter)) {
     return {
       kind: "blocked_external",
-      message: "已在另一个应用中打开",
+      message:
+        input.targetId === "claudeCli"
+          ? "该会话已在另一个应用中打开，请先在那边关闭会话，或在输入区点“关闭其他占用”。"
+          : "该会话已在另一个应用中打开，请先在那边关闭会话后再试。",
     };
   }
-  if (input.elvesOwnsSession) {
-    if (input.sessionRunning) {
-      return {
-        kind: "blocked_running",
-        message: "当前会话正在执行任务，暂不能关闭占用并在终端打开。",
-      };
-    }
+  if (input.occupancy === "harnessBusy" || (!input.occupancy && input.elvesOwnsSession && input.sessionRunning)) {
+    return {
+      kind: "blocked_running",
+      message: `会话正在执行任务，无法关闭占用。请先停止任务或等待完成后再打开 ${dest}。`,
+    };
+  }
+  if (input.occupancy === "harnessIdle" || (!input.occupancy && input.elvesOwnsSession)) {
     return {
       kind: "confirm_release",
-      title: "在终端中打开当前会话",
-      message: "当前会话正由 Elves 持有。确认后将先关闭当前会话占用，再在终端中打开同一个会话。",
+      title: `在 ${dest} 中打开`,
+      message: `Elves 正在占用这个会话。继续会先关闭 Elves 对它的占用，再在 ${dest} 中打开同一个会话；之后要回到 Elves 继续，需要先在 ${dest} 里关闭该会话。`,
     };
   }
   return { kind: "proceed" };
@@ -284,9 +298,9 @@ export function resolveOpenInFallbackIconKind(targetId: string): OpenInFallbackI
   if (targetId === "codexCli") return "codex";
   if (targetId === "claudeCli") return "claude";
   if (targetId === "antigravityCli" || targetId === "antigravity") return "antigravity";
-  if (targetId === "explorer") return "folder";
+  if (targetId === "explorer" || targetId === "fileManager") return "folder";
   if (targetId === "wsl") return "wsl";
-  if (targetId.includes("Terminal") || targetId === "powershell" || targetId === "cmd" || targetId === "gitBash") {
+  if (targetId.includes("Terminal") || targetId === "powershell" || targetId === "cmd" || targetId === "gitBash" || targetId === "cmder") {
     return "terminal";
   }
   return "externalLink";

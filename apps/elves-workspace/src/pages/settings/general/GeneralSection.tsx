@@ -88,6 +88,7 @@ function BoundNumberRow({ id, title, description, unit, min, max, step, value, e
       description={description}
       error={error}
       disabled={disabled}
+      stackOnNarrow
       control={
         <DraftInput<number>
           id={id}
@@ -167,6 +168,7 @@ function GeneralDisplayCard({ bridge, displayValues, sharedWritable, onSync }: G
         <SettingRow
           title="每个项目显示会话数"
           disabled={!sharedWritable}
+          stackOnNarrow
           control={
             <Select
               id="appearance-project-thread-limit"
@@ -248,13 +250,15 @@ function GeneralSendCard({ bridge, sendValues, connected, sharedWritable, isMac,
             title="发送快捷键"
             description={shortcutUnsupported ? "当前服务版本暂不支持切换，请更新服务。" : formatSendShortcutLabels(activeShortcut, { isMac }).settingSummary}
             disabled={!sharedWritable || shortcutUnsupported}
+            stackOnNarrow
             control={
-              // 用户拍板（OPT-010 + OPT-003 审定稿）：常规页「会话发送」分段切换器外框严格对齐设置页 36px 控件基线（1px×2 边框 + 2px×2 内边距 + 30px 项高）。
+              // 用户拍板（OPT-010 + OPT-003 审定稿）：常规页「会话发送」分段切换器外框严格对齐设置页 36px 控件基线（1px×2 边框 + 2px×2 内边距 + 30px 项高）；
+              // 手机端（<=760px）切为上下排布并等分两列撑满卡片宽。
               <Segmented
                 ref={sendShortcutRef}
                 ariaLabel="发送快捷键"
                 size="md"
-                className="h-[var(--control-height-md,36px)] [&>button]:h-[30px] [&>button]:px-[11px] [&>button]:text-[length:var(--control-font-size-md,13px)]"
+                className="h-[var(--control-height-md,36px)] max-[760px]:grid max-[760px]:w-full max-[760px]:grid-cols-2 [&>button]:h-[30px] [&>button]:px-[11px] [&>button]:text-[length:var(--control-font-size-md,13px)] [&>button]:max-[760px]:w-full [&>button]:max-[760px]:min-w-0 [&>button]:max-[760px]:px-2"
                 disabled={!sharedWritable || shortcutUnsupported || pending.sendShortcut !== undefined}
                 options={shortcutOptions}
                 value={activeShortcut}
@@ -268,11 +272,12 @@ function GeneralSendCard({ bridge, sendValues, connected, sharedWritable, isMac,
             title="发送当前"
             description={modeUnsupported ? "当前服务版本暂不支持切换，请更新服务。" : "执行中发消息时的处理方式"}
             disabled={!sharedWritable || modeUnsupported}
+            stackOnNarrow
             control={
               <Segmented
                 ariaLabel="发送当前"
                 size="md"
-                className="h-[var(--control-height-md,36px)] [&>button]:h-[30px] [&>button]:px-[11px] [&>button]:text-[length:var(--control-font-size-md,13px)]"
+                className="h-[var(--control-height-md,36px)] max-[760px]:grid max-[760px]:w-full max-[760px]:grid-cols-2 [&>button]:h-[30px] [&>button]:px-[11px] [&>button]:text-[length:var(--control-font-size-md,13px)] [&>button]:max-[760px]:w-full [&>button]:max-[760px]:min-w-0 [&>button]:max-[760px]:px-2"
                 disabled={!sharedWritable || modeUnsupported || pending.sessionSendMode !== undefined}
                 options={SESSION_SEND_MODE_OPTIONS}
                 value={activeMode}

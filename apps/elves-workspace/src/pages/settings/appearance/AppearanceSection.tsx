@@ -31,6 +31,8 @@ export function AppearanceSection({ bridge, className }: AppearanceSectionProps)
 
   useEffect(() => {
     refreshAppearanceState();
+    const onAppearanceChanged = () => refreshAppearanceState();
+    if (typeof window !== "undefined") window.addEventListener("elves-appearance-changed", onAppearanceChanged);
     let cancelled = false;
     // 若宿主尚未把已保存背景图同步进内存快照，挂载时按需补读一次确保缩略图与控件启用态准确。
     if (!bridge.appearance.getState().remoteBackground.dataUrl) {
@@ -47,6 +49,7 @@ export function AppearanceSection({ bridge, className }: AppearanceSectionProps)
     }
     return () => {
       cancelled = true;
+      if (typeof window !== "undefined") window.removeEventListener("elves-appearance-changed", onAppearanceChanged);
     };
   }, [bridge, refreshAppearanceState]);
 

@@ -318,11 +318,15 @@ function SpreadsheetGrid({ sheet, page, wrap, layout }: { sheet: ReaderSpreadshe
         </colgroup>
         <thead className="sticky top-0 z-10 bg-side">
           <tr className="border-b border-line">
-            <th scope="col" className="border-r border-line px-2 py-1.5 text-center font-medium text-muted select-none max-[760px]:text-[11px]">
+            <th scope="col" className="border-r border-line px-2 py-1.5 text-center font-medium text-muted select-none max-[760px]:text-[0.85em]">
               #
             </th>
             {Array.from({ length: sheet.columnCount }, (_, colIdx) => (
-              <th key={colIdx} scope="col" className="border-r border-line px-2 py-1.5 font-semibold text-fg-secondary last:border-r-0 max-[760px]:text-[11px]">
+              <th
+                key={colIdx}
+                scope="col"
+                className="border-r border-line px-2 py-1.5 font-semibold text-fg-secondary last:border-r-0 max-[760px]:text-[0.85em]"
+              >
                 {spreadsheetColumnLabel(colIdx)}
               </th>
             ))}
@@ -333,7 +337,7 @@ function SpreadsheetGrid({ sheet, page, wrap, layout }: { sheet: ReaderSpreadshe
             <tr key={row.number} className="border-b border-line/70 hover:bg-hover/50">
               <th
                 scope="row"
-                className="border-r border-line bg-side/60 px-2 py-1 text-right font-normal text-muted tabular-nums select-none max-[760px]:text-[11px]"
+                className="border-r border-line bg-side/60 px-2 py-1 text-right font-normal text-muted tabular-nums select-none max-[760px]:text-[0.85em]"
               >
                 {row.number}
               </th>

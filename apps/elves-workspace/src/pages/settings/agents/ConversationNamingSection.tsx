@@ -446,19 +446,20 @@ export function ConversationNamingSection({ runtimeBridge, adapters, active = tr
                 />
               }
             />
-            {/* 用户要求设置行统一使用非交互 div 容器，点击左侧标题或说明不转发触发开关或聚焦输入框；实例与模型是关联选择：同一行从左到右先实例（200px）、后模型（240px），对齐 features.css:1500,1627-1632。 */}
+            {/* 用户要求设置行统一使用非交互 div 容器，点击左侧标题或说明不转发触发开关或聚焦输入框；实例与模型是关联选择：同一行从左到右先实例（200px）、后模型（240px），手机端（<=760px）切为标题在上、双选择器等分并排一行，对齐 features.css:1500,1517-1519,1627-1632。 */}
             <SettingRow
               title="命名实例与模型"
               description="所有会话共用，不改变原会话的模型。"
+              stackOnNarrow
               control={
-                <div className="flex flex-nowrap items-center justify-end gap-2 max-[760px]:w-full max-[760px]:flex-wrap max-[760px]:justify-start">
+                <div className="flex flex-nowrap items-center justify-end gap-2 max-[760px]:grid max-[760px]:w-full max-[760px]:grid-cols-2 max-[760px]:gap-2">
                   <Select
                     id="conversation-naming-instance"
                     ariaLabel="命名实例"
                     options={instanceOptions}
                     value={ctrl.draft.instanceId}
                     allowEmpty
-                    width={200}
+                    className="w-[calc(200*var(--ui-narrow-unit,1px))] max-[760px]:w-full"
                     placeholder="请选择命名实例"
                     disabled={!canWrite}
                     onValueChange={nextId => {
@@ -473,7 +474,7 @@ export function ConversationNamingSection({ runtimeBridge, adapters, active = tr
                     options={modelOptions}
                     value={ctrl.draft.model}
                     allowEmpty
-                    width={240}
+                    className="w-[calc(240*var(--ui-narrow-unit,1px))] max-[760px]:w-full"
                     menuWidth="model"
                     searchMode="auto"
                     searchLabel="搜索命名模型"

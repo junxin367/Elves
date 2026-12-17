@@ -313,6 +313,7 @@ export function ModelVisibilityPicker({
         <SettingRow
           title="可选模型"
           description="仅隐藏选择列表，已有会话保留当前模型。"
+          stackOnNarrow
           control={
             <PopoverRoot open={open} onOpenChange={handleOpenChange}>
               <PopoverTrigger

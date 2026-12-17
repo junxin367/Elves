@@ -809,6 +809,7 @@ export function InstanceRuntimeCard(props: InstanceRuntimeCardProps) {
         <SettingsCard>
           <SettingRow
             title="当前版本"
+            stackOnNarrow
             description={
               <span className={cn("inline-flex flex-wrap items-center gap-x-2 gap-y-0.5", DESC_TONE_CLASS[descMeta.tone])}>
                 <span>{descMeta.text}</span>
@@ -824,7 +825,7 @@ export function InstanceRuntimeCard(props: InstanceRuntimeCardProps) {
               </span>
             }
             control={
-              <div className="flex flex-wrap items-center justify-end gap-2.5">
+              <div className="flex flex-wrap items-center justify-end gap-2.5 max-[760px]:w-full max-[760px]:justify-between">
                 <span
                   className={cn(
                     "font-mono text-[length:var(--control-font-size-md,13px)] tabular-nums select-text",
@@ -850,16 +851,17 @@ export function InstanceRuntimeCard(props: InstanceRuntimeCardProps) {
 
           <SettingRow
             title="程序路径"
+            stackOnNarrow
             description={runtime.installSource || undefined}
             control={
               pathParts ? (
-                <div className="flex min-w-0 max-w-[min(360px,100%)] items-center gap-1.5">
+                <div className="flex min-w-0 max-w-[min(360px,100%)] items-center gap-1.5 max-[760px]:w-full max-[760px]:max-w-full max-[760px]:items-start max-[760px]:justify-between max-[760px]:gap-2">
                   <span
                     title={runtime.path}
-                    className="inline-flex min-w-0 max-w-full items-center font-mono text-[length:var(--code-font-size,12px)] text-fg-secondary select-text"
+                    className="inline-flex min-w-0 max-w-full items-center rounded-[6px] border border-[color-mix(in_srgb,var(--line)_70%,transparent)] bg-[color-mix(in_srgb,var(--code)_65%,transparent)] px-2 py-1 font-mono text-[length:var(--code-font-size,12px)] leading-[1.5] text-fg-secondary select-text max-[760px]:block max-[760px]:flex-1 max-[760px]:whitespace-normal max-[760px]:break-all"
                   >
-                    {pathParts.prefix ? <span className="min-w-0 truncate">{pathParts.prefix}</span> : null}
-                    <span className="shrink-0 whitespace-nowrap">{pathParts.tail}</span>
+                    {pathParts.prefix ? <span className="min-w-0 truncate max-[760px]:inline max-[760px]:whitespace-normal">{pathParts.prefix}</span> : null}
+                    <span className="shrink-0 whitespace-nowrap max-[760px]:inline max-[760px]:whitespace-normal">{pathParts.tail}</span>
                   </span>
                   <Button
                     id="settings-general-copy-path"

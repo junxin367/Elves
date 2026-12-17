@@ -1,6 +1,7 @@
 import {
   Badge,
   Button,
+  COMPACT_CONTEXT_MENU_MIN_WIDTH,
   ContextMenu,
   type ContextMenuItem,
   type ContextMenuPoint,
@@ -63,6 +64,7 @@ import { SidebarRowBadges } from "./SidebarRowBadges";
 import { renderOpenInTargetIcon } from "./WorkspaceHeaderControls";
 import {
   OPEN_IN_SUBMENU_CACHE_TTL_MS,
+  OPEN_IN_SUBMENU_WIDTH,
   buildOpenInContextKey,
   createOpenInTargetsCache,
   filterOpenInTargetsForInstance,
@@ -1668,6 +1670,8 @@ export function WorkspaceSidebar({
           icon: mapActionIcon(desc.icon),
           disabled: desc.disabled,
           separatorBefore: desc.separatorBefore,
+          submenuWidth: OPEN_IN_SUBMENU_WIDTH,
+          submenuAutoWidth: false,
           ...openInSubmenu,
         };
       }
@@ -1678,6 +1682,8 @@ export function WorkspaceSidebar({
         danger: desc.danger,
         disabled: desc.disabled,
         separatorBefore: desc.separatorBefore,
+        submenuMinWidth: desc.submenu ? COMPACT_CONTEXT_MENU_MIN_WIDTH : undefined,
+        submenuAutoWidth: desc.submenu ? true : undefined,
         submenu: desc.submenu?.map(sub => ({
           id: sub.id,
           label: sub.label,
@@ -2161,10 +2167,13 @@ export function WorkspaceSidebar({
           <MobileBottomNav platform={platform} activeRoute={activeRoute} onOpenSettings={onOpenSettings} onLogout={onLogout} loggingOut={loggingOut} />
         ) : null}
 
+        {/* 对齐 6072e9be6 features/sidebar/list.js:1666,1797：会话右键菜单固定 224px 宽，项目右键菜单采用 112px 紧凑自适应宽。 */}
         <ContextMenu
           open={contextMenuOpen}
           anchorPoint={contextMenuTarget?.point ?? null}
           items={contextMenuItems}
+          width={contextMenuTarget?.kind === "thread" ? 224 : undefined}
+          minWidth={contextMenuTarget?.kind === "project" ? COMPACT_CONTEXT_MENU_MIN_WIDTH : undefined}
           onOpenChange={nextOpen => {
             setContextMenuOpen(nextOpen);
             if (!nextOpen) setContextMenuTarget(null);

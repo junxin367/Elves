@@ -224,6 +224,72 @@ async function expandAllToolCards(cdp) {
   );
 }
 
+async function scrollMessagesTarget(cdp, { text = "", selectors = [], block = "start" } = {}) {
+  await cdp.eval(`(async () => {
+    const root = document.querySelector("#messages");
+    if (!root) return;
+    const waitFrames = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    let target = null;
+    const wantedText = ${JSON.stringify(text)};
+    const sels = ${JSON.stringify(selectors)};
+    for (const sel of sels) {
+      const list = Array.from(root.querySelectorAll(sel));
+      if (wantedText) {
+        target = list.find(el => (el.textContent || "").includes(wantedText)) || null;
+      } else {
+        target = list[0] || null;
+      }
+      if (target) break;
+    }
+    if (target) {
+      target.scrollIntoView({ block: ${JSON.stringify(block)}, inline: "nearest" });
+      await waitFrames();
+      target.scrollIntoView({ block: ${JSON.stringify(block)}, inline: "nearest" });
+      await waitFrames();
+    }
+  })()`);
+}
+
+async function alignRichThreadBottom(cdp) {
+  // 统一将 th-conv-rich 滚至末轮底部，消除旧版因 Mermaid/图片晚到停在中间而新版贴底导致的背景错位假差异。
+  await scrollMessagesTarget(cdp, {
+    selectors: [".agent-message", "[data-role='assistant-body']", ".message"],
+    text: "已记录多轮验证基线",
+    block: "end",
+  });
+}
+
+async function waitSettingsCaseReady(cdp, item) {
+  const testId = SETTINGS_SECTION_TESTID[item.subpage] || `settings-section-${item.subpage}`;
+  if (item.mode === "loading") {
+    await waitForExpr(cdp, `Boolean(document.querySelector(${JSON.stringify(item.wait)}))`, {
+      label: `设置子页 ${item.id}（loading）就绪`,
+    });
+    return;
+  }
+  const extraText = item.mode === "normal" && item.subpage === "types" ? "v0.118.0" : item.mode === "normal" && item.subpage === "hooks" ? "PreToolUse" : "";
+  await waitForExpr(
+    cdp,
+    `(() => {
+      const page =
+        document.querySelector("#appearance-${item.subpage}-page:not([hidden])") ||
+        document.querySelector("[data-testid='${testId}']") ||
+        document.body;
+      const busySkel = page.querySelector(".elves-skeleton-shimmer, .instance-settings-skeleton, .instance-permission-skeleton, .mcp-skel-row, #instruction-skeleton:not([hidden]), .ui-skel, [aria-busy='true']");
+      if (busySkel) return false;
+      const txt = page.innerText || "";
+      if (${JSON.stringify(item.mode)} === "error") {
+        return txt.includes("模拟故障") || txt.includes("失败") || txt.includes("重新读取");
+      }
+      if (${JSON.stringify(extraText)}) {
+        return txt.includes(${JSON.stringify(extraText)});
+      }
+      return Boolean(document.querySelector(${JSON.stringify(item.wait)}));
+    })()`,
+    { label: `设置子页 ${item.id}（${item.mode}）就绪` },
+  );
+}
+
 const SETTINGS_SECTION_TESTID = Object.freeze({
   general: "settings-section-general",
   customization: "settings-section-appearance",
@@ -465,14 +531,21 @@ export const WORKSPACE_DOMAINS = [
     },
   },
 
-  // 第 2 组：多轮会话（用户消息 4 层 + 思考/命令/文件变更/MCP 折叠卡收起和展开）
+  // 第 2 组：多轮会话与折叠卡（用户要求仅截取 #messages 会话正文区域，并覆盖多轮/活动抽屉/工具展开/Markdown+Mermaid/底部汇总/混合与失败工具）
   {
     group: 2,
     domain: "conversation",
-    title: "多轮会话与折叠卡",
+    title: "多轮会话与折叠卡（仅会话区域）",
     themes: STANDARD_THEMES,
     viewports: BOTH_VIEWPORTS,
     async capture({ browser, mock, viewport, theme, emitShot }) {
+      const captureMessagesArea = cdp =>
+        settleAndCapturePng(cdp, {
+          collectMaskKind: "markdown-code",
+          clipSelectors: ["#messages"],
+          clipPadding: 0,
+        });
+
       await runWithWorkspacePage({ browser, mock, viewport, theme, injectDesktopClient: !viewport.mobile, startHash: "#thread=th-conv-rich" }, async cdp => {
         await waitForExpr(
           cdp,
@@ -483,19 +556,47 @@ export const WORKSPACE_DOMAINS = [
           { label: "多轮会话 4 层消息与活动折叠卡就绪" },
         );
         await waitMermaidSettled(cdp);
-        await openActivityGroups(cdp);
-        await cdp.eval(`(() => {
-          const el = document.querySelector("#messages .user-attachments");
-          if (el) el.scrollIntoView({ block: "start" });
-        })()`);
-        await emitShot("multi-turn-collapsed", await settleAndCapturePng(cdp, { collectMaskKind: "markdown-code" }));
 
+        // 1. 第 1 轮顶部（活动组收起态 + 用户 4 层消息：图片/文件/静态引用/正文气泡 + 助手正文开头）
+        await scrollMessagesTarget(cdp, { selectors: [".user-attachments", ".user-message"], text: "" });
+        await emitShot("multi-turn-collapsed", await captureMessagesArea(cdp));
+
+        // 2. 第 1 轮活动组展开（子折叠项摘要行收起态）
+        await openActivityGroups(cdp);
+        await scrollMessagesTarget(cdp, { selectors: ["details.activity-group", "[data-activity-group-id]"] });
+        await emitShot("multi-turn-activity-summary", await captureMessagesArea(cdp));
+
+        // 3. 第 1 轮思考 / Shell 命令 / 修改文件 diff 全部展开态
         await expandAllToolCards(cdp);
-        await cdp.eval(`(() => {
-          const el = document.querySelector("#messages details[data-command-group-item], #messages details.tool-item");
-          el?.scrollIntoView({ block: "start" });
-        })()`);
-        await emitShot("multi-turn-expanded", await settleAndCapturePng(cdp, { collectMaskKind: "markdown-code" }));
+        await scrollMessagesTarget(cdp, { selectors: ["details[data-command-group-item]", "details.tool-item"], text: "已完成思考" });
+        await emitShot("multi-turn-expanded", await captureMessagesArea(cdp));
+
+        // 4. 第 1 轮助手正文（列表、文件链接、Mermaid 流程图与 TS 代码块）
+        await scrollMessagesTarget(cdp, {
+          selectors: [".agent-message .markdown", "[data-role='assistant-body']", ".agent-message"],
+          text: "启动链路与严格安全策略",
+        });
+        await emitShot("multi-turn-markdown-mermaid", await captureMessagesArea(cdp));
+
+        // 5. 会话尾部（助手图片、操作栏、已编辑文件汇总卡与第 2 轮多轮对话）
+        await scrollMessagesTarget(cdp, {
+          selectors: [".agent-message", "[data-role='assistant-body']", ".message"],
+          text: "已记录多轮验证基线",
+          block: "end",
+        });
+        await emitShot("multi-turn-tail-and-edited", await captureMessagesArea(cdp));
+      });
+
+      // 6. 混合工具调用会话（成功命令 / MCP / 失败报错工具 / 文件修改 / 网页搜索 + 助手总结）
+      await runWithWorkspacePage({ browser, mock, viewport, theme, injectDesktopClient: !viewport.mobile, startHash: "#thread=th-tools" }, async cdp => {
+        await waitForExpr(
+          cdp,
+          `(document.querySelector("#messages")?.innerText || "").includes("workspace_lint_check") || document.querySelectorAll("#messages details.activity-group, #messages [data-activity-group-id]").length >= 1`,
+          { label: "混合工具调用会话加载就绪" },
+        );
+        await expandAllToolCards(cdp);
+        await scrollMessagesTarget(cdp, { selectors: ["details[data-command-group-item]", "details.tool-item", ".user-message"] });
+        await emitShot("multi-turn-tools-mixed", await captureMessagesArea(cdp));
       });
     },
   },
@@ -528,7 +629,11 @@ export const WORKSPACE_DOMAINS = [
             await waitForExpr(cdp, `(document.querySelector("#messages")?.innerText || "").includes(${JSON.stringify(spec.expectText)})`, {
               label: `流式代码块 ${spec.phase} 阶段内容就绪`,
             });
-            await cdp.eval(`(() => { const m = document.querySelector("#messages"); if (m) m.scrollTop = m.scrollHeight; })()`);
+            await scrollMessagesTarget(cdp, {
+              selectors: [".agent-message", "[data-role='assistant-body']", ".message"],
+              text: spec.expectText,
+              block: "end",
+            });
             await emitShot(spec.id, await settleAndCapturePng(cdp, { collectMaskKind: "markdown-code" }));
           },
         );
@@ -632,6 +737,7 @@ export const WORKSPACE_DOMAINS = [
           label: "右键菜单基线会话加载完成",
         });
         await waitMermaidSettled(cdp);
+        await alignRichThreadBottom(cdp);
 
         // 1. 正文选区右键菜单 & 2. 输入框右键菜单
         // 按产品规范与 6072e9be6 text-context-menu.js：纯触屏移动端刻意不劫持文本右键以保留系统原生选字粘贴气泡，仅在 PC 端拍摄。
@@ -779,6 +885,7 @@ export const WORKSPACE_DOMAINS = [
         { browser, mock, viewport, theme, injectDesktopClient: !viewport.mobile, startHash: "#thread=th-conv-rich", statePatch: { modelCatalogMode: "short" } },
         async cdp => {
           await waitMermaidSettled(cdp);
+          await alignRichThreadBottom(cdp);
           await waitForExpr(
             cdp,
             `Boolean(document.querySelector("#model-button, [data-role='composer-model-effort-trigger'], button[aria-label*='选择模型']"))`,
@@ -800,6 +907,7 @@ export const WORKSPACE_DOMAINS = [
         { browser, mock, viewport, theme, injectDesktopClient: !viewport.mobile, startHash: "#thread=th-conv-rich", statePatch: { modelCatalogMode: "long" } },
         async cdp => {
           await waitMermaidSettled(cdp);
+          await alignRichThreadBottom(cdp);
           await waitForExpr(
             cdp,
             `Boolean(document.querySelector("#model-button, [data-role='composer-model-effort-trigger'], button[aria-label*='选择模型']"))`,
@@ -849,9 +957,7 @@ export const WORKSPACE_DOMAINS = [
         await openSettingsFromShell(cdp, viewport);
         for (const item of SETTINGS_CASES.filter(c => c.mode === "normal")) {
           await selectSettingsSubpage(cdp, item.subpage, item.label);
-          await waitForExpr(cdp, `Boolean(document.querySelector(${JSON.stringify(item.wait)}))`, {
-            label: `设置子页 ${item.id} 就绪`,
-          });
+          await waitSettingsCaseReady(cdp, item);
           await emitShot(item.id, await settleAndCapturePng(cdp));
         }
       });
@@ -862,9 +968,7 @@ export const WORKSPACE_DOMAINS = [
         await runWithWorkspacePage({ browser, mock, viewport, theme, injectDesktopClient: !viewport.mobile, statePatch: modePatch }, async cdp => {
           await openSettingsFromShell(cdp, viewport);
           await selectSettingsSubpage(cdp, item.subpage, item.label);
-          await waitForExpr(cdp, `Boolean(document.querySelector(${JSON.stringify(item.wait)}))`, {
-            label: `设置子页 ${item.id}（${item.mode}）就绪`,
-          });
+          await waitSettingsCaseReady(cdp, item);
           await emitShot(item.id, await settleAndCapturePng(cdp));
         });
       }
@@ -913,6 +1017,7 @@ export const WORKSPACE_DOMAINS = [
       // 文件与变更（普通 + 自动换行）
       await runWithWorkspacePage({ browser, mock, viewport, theme, injectDesktopClient: !viewport.mobile, startHash: "#thread=th-conv-rich" }, async cdp => {
         await waitMermaidSettled(cdp);
+        await alignRichThreadBottom(cdp);
         await openReaderTool(cdp, viewport, "文件");
         await waitForExpr(
           cdp,
@@ -984,6 +1089,7 @@ export const WORKSPACE_DOMAINS = [
       // HTML 隔离源沙箱预览
       await runWithWorkspacePage({ browser, mock, viewport, theme, injectDesktopClient: true, startHash: "#thread=th-conv-rich" }, async cdp => {
         await waitMermaidSettled(cdp);
+        await alignRichThreadBottom(cdp);
         await openReaderTool(cdp, viewport, "文件");
         await waitForExpr(
           cdp,
@@ -1023,6 +1129,7 @@ export const WORKSPACE_DOMAINS = [
         await clickLocator(cdp, { text: "多轮会话与折叠卡全量验证" });
         await waitForExpr(cdp, `(document.querySelector("#messages")?.innerText || "").includes("初始化顺序稳定")`, { label: "目标会话正文加载" });
         await waitMermaidSettled(cdp);
+        await alignRichThreadBottom(cdp);
         await emitShot("nav-thread", await settleAndCapturePng(cdp));
 
         // 3. 文件
@@ -1193,11 +1300,19 @@ export const WORKSPACE_DOMAINS = [
         await waitForExpr(cdp, `(document.body.innerText || "").includes("最近运行") || (document.body.innerText || "").includes("上游响应超时")`, {
           label: "定时任务编辑页与执行记录加载完成",
         });
-        await cdp.eval(`(() => {
+        await cdp.eval(`(async () => {
+          const host = document.querySelector("#scheduled-workspace, .scheduled-workspace, [data-testid='scheduled-tasks-page']") || document.body;
+          const scrollers = [host, ...Array.from(host.querySelectorAll("div, main, section"))].filter(el => {
+            const st = getComputedStyle(el);
+            return (st.overflowY === "auto" || st.overflowY === "scroll") && el.scrollHeight > el.clientHeight + 2;
+          });
+          for (const s of scrollers) s.scrollTop = s.scrollHeight;
           const runs =
             document.querySelector(".scheduled-runs-list, .scheduled-history-card, .scheduled-editor-side, [data-testid='scheduled-runs-section']") ||
-            Array.from(document.querySelectorAll("section, div")).find(el => (el.textContent || "").includes("最近运行") && el.getBoundingClientRect().height < 800);
+            Array.from(host.querySelectorAll("section, div")).find(el => (el.textContent || "").includes("最近运行") && el.getBoundingClientRect().height < 800);
           runs?.scrollIntoView?.({ block: "end" });
+          await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+          for (const s of scrollers) s.scrollTop = s.scrollHeight;
         })()`);
         await emitShot("editor-run-records", await settleAndCapturePng(cdp));
 
@@ -1210,9 +1325,12 @@ export const WORKSPACE_DOMAINS = [
           { id: "editor-weekly", label: "每周" },
           { id: "editor-cron", label: "Cron" },
         ];
-        await cdp.eval(
-          `(() => { const ws = document.querySelector("#scheduled-workspace, [data-testid='scheduled-tasks-page']"); if (ws) ws.scrollTop = 0; })()`,
-        );
+        await cdp.eval(`(() => {
+          const host = document.querySelector("#scheduled-workspace, .scheduled-workspace, [data-testid='scheduled-tasks-page']") || document.body;
+          for (const el of [host, ...Array.from(host.querySelectorAll("div, main, section"))]) {
+            if (el.scrollTop > 0) el.scrollTop = 0;
+          }
+        })()`);
         for (const m of modes) {
           await clickLocator(cdp, {
             selectors: [

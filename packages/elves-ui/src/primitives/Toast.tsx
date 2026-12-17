@@ -7,6 +7,9 @@ import { Icon } from "./Icon";
 
 export const DEFAULT_TOAST_DURATION_MS = 6500;
 const TOAST_EXIT_FALLBACK_MS = MOTION_EXIT_FALLBACK_MS;
+const DEFAULT_TOAST_ID = "elves-toast-default";
+// 与旧版 ui/notice.js 保持一致：线路状态由右上角显示，后台重试不再弹出这两句线路不可用提示。
+const SUPPRESSED_ROUTE_RETRY_MESSAGES = new Set(["当前没有可用的请求线路，请等待连接恢复后重试。", "线路正在等待重试，请稍后再试。"]);
 
 export type ToastVariant = "default" | "info" | "success" | "warning" | "danger" | "error";
 type NormalizedToastVariant = "default" | "info" | "success" | "warning" | "danger";
@@ -19,9 +22,9 @@ export interface ShowToastOptions {
   durationMs?: number;
   /** 可选标题 */
   title?: ReactNode;
-  /** 是否显示关闭按钮，默认 true */
+  /** 是否显示关闭按钮，默认 false（对齐旧版 #notice 极简纯文本气泡；显式传 true 时显示关闭按钮） */
   closable?: boolean;
-  /** 指定稳定 ID 时复用并刷新该条通知 */
+  /** 指定稳定 ID 时复用并刷新该条通知；省略时复用默认单条槽位，避免顶部连续叠罗汉 */
   id?: string;
 }
 
@@ -46,7 +49,6 @@ interface ToastTimerMeta {
 const toastTimers = new Map<string, ToastTimerMeta>();
 const listeners = new Set<() => void>();
 let toastSnapshot: ReadonlyArray<ToastItem> = [];
-let toastIdCounter = 0;
 
 function normalizeVariant(variant: ToastVariant | undefined): NormalizedToastVariant {
   if (!variant || variant === "default") return "default";
@@ -190,13 +192,17 @@ setClipboardNotifier((message, isError) => {
 
 /**
  * 无 React 上下文命令式通知桥（可供 Vanilla 宿主或任意异步模块直接调用）：
- * 顶部居中浮动（z-index 600 压过模态框）、220ms 微缩放弹入 / 165ms 语义保真退场、默认 6500ms 自动收起。
+ * 对齐旧版 #notice：顶部居中浮动（z-index 600 压过模态框）、默认单条原地替换、
+ * 220ms 微缩放弹入 / 165ms 语义保真退场、默认 6500ms 自动收起。
  */
 export function showToast(message: ReactNode, options: ShowToastOptions = {}): string {
-  const id = options.id ?? `elves-toast-${++toastIdCounter}`;
+  if (typeof message === "string" && SUPPRESSED_ROUTE_RETRY_MESSAGES.has(message)) {
+    return "";
+  }
+  const id = options.id ?? DEFAULT_TOAST_ID;
   const variant = normalizeVariant(options.variant);
   const durationMs = options.durationMs === undefined ? DEFAULT_TOAST_DURATION_MS : options.durationMs;
-  const closable = options.closable ?? true;
+  const closable = options.closable ?? false;
   const reduced = prefersReducedMotion();
 
   const existing = toastSnapshot.find(item => item.id === id);
@@ -275,44 +281,30 @@ export interface ToastViewportProps {
   className?: string;
 }
 
-const toastVariantStyles: Record<NormalizedToastVariant, { container: string; iconClass: string; iconName: "info" | "check" | "alertTriangle" }> = {
-  default: {
-    container: "border-[var(--notice-border,var(--line))] bg-[var(--notice-bg,var(--control-bg,var(--bg)))] text-[var(--notice-text,var(--text))]",
-    iconClass: "text-muted",
-    iconName: "info",
-  },
-  info: {
-    container:
-      "border-[color-mix(in_srgb,var(--info,#2563eb)_38%,var(--line))] bg-[var(--notice-bg,var(--control-bg,var(--bg)))] text-[var(--notice-text,var(--text))]",
-    iconClass: "text-info",
-    iconName: "info",
-  },
-  success: {
-    container:
-      "border-[color-mix(in_srgb,var(--green,#168350)_42%,var(--line))] bg-[var(--notice-bg,var(--control-bg,var(--bg)))] text-[var(--notice-text,var(--text))]",
-    iconClass: "text-success-text",
-    iconName: "check",
-  },
-  warning: {
-    container:
-      "border-[color-mix(in_srgb,var(--warning,#a56200)_46%,var(--line))] bg-[var(--notice-bg,var(--control-bg,var(--bg)))] text-[var(--notice-text,var(--text))]",
-    iconClass: "text-warning-text",
-    iconName: "alertTriangle",
-  },
-  danger: {
-    container:
-      "border-[var(--notice-error-border,var(--danger))] bg-[var(--notice-error-bg,color-mix(in_srgb,var(--danger)_14%,var(--bg)))] text-[var(--notice-error-text,var(--danger-text))]",
-    iconClass: "text-[var(--notice-error-text,var(--danger))]",
-    iconName: "alertTriangle",
-  },
+// 用户要求顶部 Toast 视觉对齐旧版 #notice：仅保留普通与错误两套语义皮肤，
+// 普通提示（default/info/success/warning）统一走当前背景与主题强调色派生的 --notice-*，
+// 错误提示（danger/error）独立走语义红 --notice-error-*，不受主题强调色影响。
+const DEFAULT_TOAST_SURFACE_CLASS =
+  "border-[var(--notice-border,var(--line))] bg-[var(--notice-bg,var(--control-bg,var(--bg)))] text-[var(--notice-text,var(--text))]";
+const DANGER_TOAST_SURFACE_CLASS =
+  "border-[var(--notice-error-border,var(--danger))] bg-[var(--notice-error-bg,color-mix(in_srgb,var(--danger)_14%,var(--bg)))] text-[var(--notice-error-text,var(--danger-text))]";
+
+const toastVariantStyles: Record<NormalizedToastVariant, { container: string }> = {
+  default: { container: DEFAULT_TOAST_SURFACE_CLASS },
+  info: { container: DEFAULT_TOAST_SURFACE_CLASS },
+  success: { container: DEFAULT_TOAST_SURFACE_CLASS },
+  warning: { container: DEFAULT_TOAST_SURFACE_CLASS },
+  danger: { container: DANGER_TOAST_SURFACE_CLASS },
 };
 
 /*
- * 用户要求顶部 Toast（#notice / ToastViewport）四边边框粗细统一为 1px，不再加粗左侧边框；
- * 内间距按左右:上下 1.3:1 比例计算并保持四舍五入整数像素：桌面端保持上下 12px、左右 16px（round(12×1.3)=16），
- * 手机端（max-width:760px）使用紧凑间距上下 8px、左右 10px（round(8×1.3)=10），工作区与代理管理器共同复用，
- * 同步核对 docs/product-standards/core/product-behavior.md；
- * z-index 600 始终压过模态弹窗，统一引用 --motion-* 动效 Token（220ms 轻落弹入 / 165ms 语义保真上收退场，退场期保留原语义底色并禁交互）。
+ * 用户要求顶部 Toast（#notice / ToastViewport）对齐旧版极简纯文本气泡：
+ * 1) 不渲染左侧语义图标、默认不显示关闭按钮（仅显式 closable:true 时显示）且默认 pointer-events:none 不挡顶部点击；
+ * 2) 四边边框粗细统一为 1px，不再加粗左侧边框；圆角 12px，阴影 0 8px 28px #0004，max-height 遵循 --popup-max-height；
+ * 3) 内间距按左右:上下 1.3:1 比例计算并保持四舍五入整数像素：桌面端保持上下 12px、左右 16px（round(12×1.3)=16），
+ *    手机端（max-width:760px）使用紧凑间距上下 8px、左右 10px（round(8×1.3)=10），工作区与代理管理器共同复用，
+ *    同步核对 docs/product-standards/core/product-behavior.md；
+ * 4) z-index 600 始终压过模态弹窗，统一引用 --motion-* 动效 Token（220ms 轻落弹入 / 165ms 语义保真上收退场，退场期保留原语义底色并禁交互）。
  */
 export function ToastViewport({ portal = true, className }: ToastViewportProps) {
   const toasts = useSyncExternalStore(subscribeToasts, getToastSnapshot, getToastSnapshot);
@@ -340,26 +332,24 @@ export function ToastViewport({ portal = true, className }: ToastViewportProps) 
             data-toast-id={item.id}
             data-variant={item.variant}
             data-state={item.phase}
-            onMouseEnter={() => pauseToastTimer(item.id)}
-            onMouseLeave={() => resumeToastTimer(item.id)}
-            onFocus={() => pauseToastTimer(item.id)}
-            onBlur={() => resumeToastTimer(item.id)}
+            onMouseEnter={item.closable ? () => pauseToastTimer(item.id) : undefined}
+            onMouseLeave={item.closable ? () => resumeToastTimer(item.id) : undefined}
+            onFocus={item.closable ? () => pauseToastTimer(item.id) : undefined}
+            onBlur={item.closable ? () => resumeToastTimer(item.id) : undefined}
             onTransitionEnd={event => {
               if (event.target === event.currentTarget && event.propertyName === "opacity" && item.phase === "exiting") {
                 removeToastImmediately(item.id);
               }
             }}
             className={cn(
-              "elves-toast-item pointer-events-auto flex max-w-full items-start gap-2.5",
+              "elves-toast-item max-h-[var(--popup-max-height,80dvh)] max-w-full overflow-auto",
+              item.closable ? "pointer-events-auto flex items-start gap-2.5" : "pointer-events-none",
               "rounded-[var(--radius-popup,12px)] border px-4 py-3 max-[760px]:px-2.5 max-[760px]:py-2",
-              "text-[length:var(--control-font-size-sm,12px)] leading-[1.5] shadow-[0_8px_28px_rgba(0,0,0,0.22)]",
+              "text-[length:var(--control-font-size-sm,0.85714rem)] leading-[1.5] shadow-[0_8px_28px_#0004]",
               visual.container,
             )}
           >
-            <span className={cn("mt-[1px] inline-flex shrink-0 items-center justify-center", visual.iconClass)}>
-              <Icon name={visual.iconName} size={16} />
-            </span>
-            <div className="min-w-0 flex-1 break-words">
+            <div className={cn("min-w-0 break-words", item.closable && "flex-1")}>
               {item.title ? <div className="font-semibold leading-[1.35]">{item.title}</div> : null}
               <div>{item.message}</div>
             </div>

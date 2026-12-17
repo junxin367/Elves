@@ -1,4 +1,4 @@
-import { ConfirmDialog, Icon, Select, type SelectOption, SkeletonBox, SkeletonLine, cn } from "@elves/ui";
+import { ConfirmDialog, Icon, type IconName, Select, type SelectOption, SkeletonBox, SkeletonLine, cn } from "@elves/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { InstancePermissionsResult } from "../adapter/configAdapter";
 import { isAbortError, toSettingsApiError } from "../adapter/httpClient";
@@ -55,17 +55,19 @@ function computeChanges(rec: PermissionRecordState | undefined): Record<string, 
 }
 
 function buildModeSelectOptions(backend: ExtensionBackend, supportedModes?: readonly string[] | null, currentValue?: string): SelectOption<string>[] {
-  // 用户要求设置页「默认权限模式」去除「使用原生默认」项与顶部描述，直接对齐会话区权限菜单；
+  // 用户要求设置页「默认权限模式」去除「使用原生默认」项与顶部描述，直接对齐会话区权限菜单（图标复用 claudeManual/Edits/Plan/Auto/Bypass 与 --permission-elevated-color 警示色）；
   // 仅在无法确认 CLI 支持模式（modes 为空且控件已禁用）时保留默认占位，避免误显示“当前自定义配置”。
   const modes = getPermissionModeOptions(backend, supportedModes);
   const fallback = resolveFallbackPermissionMode(backend, supportedModes);
   const base: SelectOption<string>[] = (fallback ? modes : [{ value: "", label: "使用原生默认" }, ...modes]).map(opt => {
-    const isDanger = opt.value === "bypassPermissions";
+    const isElevated = opt.value === "bypassPermissions";
+    const iconName = (opt.icon as IconName | undefined) ?? (isElevated ? "claudeBypass" : "shield");
     return {
       value: opt.value,
       label: opt.label,
       description: opt.description,
-      icon: isDanger ? <Icon name="alertTriangle" size="1em" className="text-danger-text" /> : <Icon name="shield" size="1em" className="text-muted" />,
+      icon: <Icon name={iconName} size="1em" className={isElevated ? "text-[color:var(--permission-elevated-color)]" : undefined} />,
+      labelClassName: isElevated ? "text-[color:var(--permission-elevated-color)]" : undefined,
     };
   });
   const normalizedVal =
@@ -78,16 +80,19 @@ function buildModeSelectOptions(backend: ExtensionBackend, supportedModes?: read
   return base;
 }
 
-// 遵循 DESIGN.md 第 28/101/102 条与用户要求：首次无缓存读取按目标后端预置等高整行纯骨架（Codex 2 行，其他 1 行），
-// 顶部“会话实例”行不夹塞孤立路径骨架，且底栏不再重复显示“正在读取实例权限…”。
+// 遵循 DESIGN.md 第 28/101/102 条与旧版 permissions.js:226-240：首次无缓存读取按目标后端预置等高整行纯骨架
+// （Codex 2 行，其他 1 行；右侧选择框骨架 180px，窄屏 <=760px 上下堆叠对齐），顶部“会话实例”行不夹塞孤立路径骨架。
 function PermissionsSkeletonRows({ backend }: { backend?: ExtensionBackend }) {
   const count = backend === "codex" ? 2 : 1;
   return (
     <div aria-hidden="true">
       {Array.from({ length: count }, (_, idx) => (
-        <div key={idx} className="flex min-h-[60px] items-center justify-between gap-4 border-t border-line px-4 py-3">
+        <div
+          key={idx}
+          className="flex min-h-[61px] items-center justify-between gap-3.5 border-t border-line px-4 py-3 text-[1rem] leading-[1.5] last:min-h-[60px] max-[760px]:flex-col max-[760px]:items-stretch max-[760px]:gap-2 max-[760px]:p-3"
+        >
           <SkeletonLine width={idx === 0 ? 68 : 80} variant="title" />
-          <SkeletonBox width={120} height={36} rounded="control" />
+          <SkeletonBox height={36} rounded="control" className="w-[180px] max-[760px]:w-[min(180px,100%)]" />
         </div>
       ))}
     </div>
@@ -412,11 +417,17 @@ function PermissionFieldsBody({
             value={record.draft.permissionMode ?? ""}
             width={120}
             menuWidth={340}
+            popupAutoWidth={false}
+            popupMaxHeight={record.result.backend === "antigravity" ? 340 : 440}
+            menuClassName={cn("composer-permissions-popup", `composer-${record.result.backend}-permissions-popup`)}
             disabled={!canWrite || record.result.supportedModes?.length === 0}
             renderValue={selected => (
               <>
                 <span
-                  className={cn("inline-flex min-w-0 flex-1 items-center gap-1.5", selected?.value === "bypassPermissions" && "font-medium text-danger-text")}
+                  className={cn(
+                    "inline-flex min-w-0 flex-1 items-center gap-[var(--ui-select-gap,8px)]",
+                    selected?.value === "bypassPermissions" && "text-[color:var(--permission-elevated-color)]",
+                  )}
                 >
                   {selected?.icon ? (
                     <span className="inline-flex h-[1em] w-[1em] shrink-0 items-center justify-center [&>svg]:h-full [&>svg]:w-full">{selected.icon}</span>

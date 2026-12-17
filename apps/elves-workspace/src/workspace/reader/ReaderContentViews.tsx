@@ -461,7 +461,7 @@ export function FileDetailView({
             compact
             leadingIcon={<Icon name={copiedKey === "path" ? "check" : "copy"} size="1em" />}
             onClick={() => triggerCopy("path", tab.path)}
-            className="h-7 min-h-7 min-w-0 px-2 text-[12px]"
+            className="h-7 min-h-7 min-w-0 px-2 text-[length:var(--control-font-size-sm,12px)]"
           >
             {copiedKey === "path" ? "已复制" : "复制路径"}
           </Button>

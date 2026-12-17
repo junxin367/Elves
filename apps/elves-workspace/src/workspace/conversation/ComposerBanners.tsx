@@ -58,7 +58,7 @@ export function NewChatCreationBar({
   const duplicateNames = useMemo(() => {
     const counts = new Map<string, number>();
     for (const project of projects) {
-      const key = project.name.trim().toLowerCase();
+      const key = project.name;
       counts.set(key, (counts.get(key) ?? 0) + 1);
     }
     return counts;
@@ -67,11 +67,12 @@ export function NewChatCreationBar({
   const projectOptions = useMemo<SelectOption<string>[]>(
     () => [
       ...projects.map(project => {
-        const isDup = (duplicateNames.get(project.name.trim().toLowerCase()) ?? 0) > 1;
+        const isDup = (duplicateNames.get(project.name) ?? 0) > 1;
         return {
           value: project.id,
           label: project.name,
-          icon: <Icon name="folder" size={14} className="text-muted" />,
+          // 对齐 6072e9be6 shared-ui.css:422 & conversation.css:443：菜单项图标 1em 随菜单字号缩放，项目图标用 muted。
+          icon: <Icon name="folder" size="1em" className="text-muted" />,
           description: isDup ? project.path : undefined,
           searchLabelOnly: true,
         };
@@ -79,7 +80,7 @@ export function NewChatCreationBar({
       {
         value: NO_PROJECT_OPTION_VALUE,
         label: "不在项目中工作",
-        icon: <Icon name="close" size={14} className="text-muted" />,
+        icon: <Icon name="close" size="1em" className="text-muted" />,
         pinned: "footer",
         excludeFromSearchThreshold: true,
       },
@@ -117,6 +118,7 @@ export function NewChatCreationBar({
         className="new-chat-project-control group/proj relative inline-flex min-w-0 max-w-[min(100%,320px)] shrink"
       >
         <Select
+          id="project-select"
           ariaLabel="新会话项目"
           options={projectOptions}
           value={selectedProjectId || NO_PROJECT_OPTION_VALUE}
@@ -127,8 +129,10 @@ export function NewChatCreationBar({
           side="top"
           align="start"
           searchMode="auto"
+          focusSearchOnOpen
           searchLabelOnly
           searchPlaceholder="搜索项目名称"
+          emptyText="没有匹配的项目，请修改搜索条件"
           menuWidth={400}
           popupMaxHeight={400}
           popupAutoWidth={false}
@@ -149,7 +153,7 @@ export function NewChatCreationBar({
                     )}
                   />
                 ) : null}
-                <span className="truncate">{isSelectedProject ? selected!.label : "不在项目中工作"}</span>
+                <span className="select-label truncate">{isSelectedProject ? selected!.label : "不在项目中工作"}</span>
               </span>
             );
           }}
@@ -166,8 +170,9 @@ export function NewChatCreationBar({
               onProjectChange(null);
             }}
             className={cn(
-              "new-chat-project-clear elves-focus-ring pointer-events-none absolute top-1/2 left-[7px] z-[2] grid h-[22px] w-[22px] -translate-y-1/2 cursor-pointer place-items-center rounded-full border-0 bg-transparent p-1 text-muted opacity-0",
+              "new-chat-project-clear elves-focus-ring pointer-events-none absolute top-1/2 left-[6px] z-[2] grid h-[22px] w-[22px] -translate-y-1/2 cursor-pointer place-items-center rounded-full border-0 bg-transparent p-1 text-muted opacity-0",
               "group-hover/proj:pointer-events-auto group-hover/proj:opacity-100 group-focus-within/proj:pointer-events-auto group-focus-within/proj:opacity-100 hover:text-fg",
+              "[&_svg_circle]:fill-current [&_svg_circle]:stroke-none [&_svg_path]:stroke-[var(--side)]",
             )}
           >
             <Icon name="closeCircle" size={14} />
@@ -189,6 +194,7 @@ export function NewChatCreationBar({
 
       {instanceOptions.length > 0 ? (
         <Select
+          id="new-chat-backend"
           ariaLabel="会话实例"
           options={instanceOptions}
           value={selectedInstanceId}
@@ -200,6 +206,7 @@ export function NewChatCreationBar({
           side="top"
           align="start"
           searchMode="off"
+          menuWidth={200}
           menuMinWidth={200}
           popupAutoWidth
           disabled={disabled}
@@ -208,7 +215,7 @@ export function NewChatCreationBar({
           renderValue={selected => (
             <span className="inline-flex min-w-0 items-center gap-[3px]">
               {selected?.icon}
-              <span className="truncate">{selected?.label || "暂无可用会话实例"}</span>
+              <span className="select-label truncate">{selected?.label || "暂无可用会话实例"}</span>
             </span>
           )}
         />

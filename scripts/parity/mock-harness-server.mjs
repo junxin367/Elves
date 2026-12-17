@@ -290,15 +290,13 @@ export async function startMockHarnessServer({ assetRoot } = {}) {
       };
     }
     const turns = state.historyByThread[tid] || [];
-    return { status: 200, data: { threadId: tid, data: turns, nextCursor: null, totalTurns: turns.length } };
+    // 对齐真实 Harness 后端（turn_store.rs ORDER BY turn_seq DESC）：/api/read/history 返回最新轮次在前的倒序数组，由新旧前端统一 reverse 还原时间正序。
+    return { status: 200, data: { threadId: tid, data: [...turns].reverse(), nextCursor: null, totalTurns: turns.length } };
   };
 
   const handleApiPayload = (pathname, body = {}) => {
     if (pathname === "/api/channels") {
       return { status: 200, data: { version: 1, channels: [] } };
-    }
-    if (pathname === "/api/read/instances") {
-      return { status: 200, data: { instances: PARITY_INSTANCES, types: PARITY_SESSION_TYPES } };
     }
     if (pathname === "/api/read/sidebar") {
       const alphaThreads = ["th-conv-rich", "th-stream-code", "th-tools", "th-approvals", "th-queued", "th-empty", "th-error"].map(id => {
@@ -356,6 +354,7 @@ export async function startMockHarnessServer({ assetRoot } = {}) {
         data: {
           thread: {
             ...raw,
+            tokenUsage: { last: { totalTokens: 18420 }, modelContextWindow: 200000 },
             status: threadStatus,
             requests,
             requestsEpoch: "parity-req-1",
@@ -397,7 +396,16 @@ export async function startMockHarnessServer({ assetRoot } = {}) {
     if (pathname === "/api/read/relatedThreads") {
       return {
         status: 200,
-        data: { subagents: [], completedSubagents: [], sideThreads: [], subagentsComplete: true, sideThreadsComplete: true },
+        data: {
+          ok: true,
+          threadId: String(body.threadId || "th-conv-rich"),
+          subagents: [],
+          completedSubagents: [],
+          completedSubagentCount: 0,
+          sideThreads: [],
+          subagentsComplete: true,
+          sideThreadsComplete: true,
+        },
       };
     }
     if (pathname === "/api/read/backgroundTasks" || pathname === "/api/read/backgroundTaskRecords") {
@@ -420,7 +428,7 @@ export async function startMockHarnessServer({ assetRoot } = {}) {
       };
     }
     if (pathname === "/api/read/sessionMetrics") {
-      return { status: 200, data: { ok: true, contextTokens: 18420, contextWindow: 200000 } };
+      return { status: 200, data: { ok: true, threadId: body.threadId, metrics: null } };
     }
     if (pathname === "/api/read/claudeUsage") {
       return { status: 200, data: { ok: true, available: false } };
@@ -446,6 +454,9 @@ export async function startMockHarnessServer({ assetRoot } = {}) {
     }
     if (pathname === "/api/settings/shared") {
       if (body && typeof body === "object" && body.patch && typeof body.patch === "object") {
+        if (state.settingsModes?.sharedSettings === "error") {
+          return { status: 500, data: { ok: false, message: "模拟故障：保存设置失败。" } };
+        }
         const snap = state.sharedSettings?.snapshot;
         if (snap && snap.settings && typeof snap.settings === "object") {
           Object.assign(snap.settings, body.patch);

@@ -12,10 +12,11 @@ import {
   createConversationPaneIdentity,
 } from "./conversation/index";
 import { LoginScreen } from "./LoginScreen";
+import { useLocalFileContextMenu } from "./localFileMenuController";
 import { useReaderStore } from "./reader/index";
 import type { ComposerDraftPayload } from "./runtime/composerController";
 import { type WorkspaceHostDeps, useWorkspaceRuntime } from "./runtime/useWorkspaceRuntime";
-import type { MainNavRouteId, SidebarThreadEntry } from "./shell/index";
+import { OPEN_IN_INSTANCE_CLI_IDS, type MainNavRouteId, type SidebarThreadEntry } from "./shell/index";
 import { useWorkspaceRootAux } from "./useWorkspaceRootAux";
 import { WorkspaceApp } from "./WorkspaceApp";
 import {
@@ -322,6 +323,62 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     return threadSlice?.thread ?? sidebarData.recent.find(t => t.id === selectedThreadId) ?? null;
   }, [creating, selectedThreadId, sidebarData.recent, threadSlice?.thread]);
 
+  const fallbackThreadMeta = useMemo(() => {
+    if (creating || !selectedThreadId) return null;
+    const hit = sidebarData.recent.find(t => t.id === selectedThreadId) ?? sidebarData.pinned.find(t => t.id === selectedThreadId);
+    if (!hit) return null;
+    return {
+      id: hit.id,
+      cwd: readNonEmptyString(hit.cwd) ?? null,
+      backend: readNonEmptyString(hit.backend) ?? null,
+      instanceId: readNonEmptyString(hit.instanceId) ?? null,
+      wslDistribution: readNonEmptyString(hit.wslDistribution) ?? null,
+    };
+  }, [creating, selectedThreadId, sidebarData.pinned, sidebarData.recent]);
+
+  // 对齐 6072e9be6 platform.js:232-236：仅 Tauri 原生桌面端且具备 __ELVES_CLIENT__.open 桥接时展示「独立窗口打开」。
+  const hasDesktopWindowOpenBridge =
+    isDesktopClient &&
+    typeof window !== "undefined" &&
+    typeof (window as unknown as { __TAURI__?: { core?: { invoke?: unknown } } }).__TAURI__?.core?.invoke === "function" &&
+    typeof (window as unknown as { __ELVES_CLIENT__?: { open?: unknown } }).__ELVES_CLIENT__?.open === "function";
+
+  const workspaceOpenInSupported = authState.capabilities.workspaceOpenIn === true;
+  const explorerIconFallback = readNonEmptyString((authState as unknown as Record<string, unknown>).openInExplorerIcon) ?? null;
+
+  const localFileMenu = useLocalFileContextMenu({
+    scopeKey: activeScopeKey,
+    authEpoch: readerAuthEpoch,
+    readerIdentity,
+    workspaceCwd: readNonEmptyString(activeThreadMeta?.cwd) ?? sidebarData.projects.find(p => p.id === selectedProjectId)?.path ?? "",
+    isDesktopClient,
+    isAndroidContainer,
+    workspaceOpenIn: workspaceOpenInSupported,
+    explorerIconFallback,
+    readOnly: authState.readOnly,
+    creating,
+    selectedThreadId,
+    selectedProjectId,
+    transport,
+    reader,
+    onOpenFile: (path, line) => {
+      if (activeScopeKey) void reader.openFileTab(readerIdentity, path, { line });
+    },
+    onOpenIndependentWindow: isDesktopClient
+      ? path => {
+          void runtime.openPreviewInWindow(buildPreviewWindowTarget({ kind: "file", path }, { creating, selectedThreadId, selectedProjectId }));
+        }
+      : undefined,
+    onQuoteFileMention: (quotePath, isDir) => {
+      updateDraft(prev => {
+        if (prev.fileMentions.some(item => item.path === quotePath)) return prev;
+        return { ...prev, fileMentions: [...prev.fileMentions, { path: quotePath, isDir }] };
+      });
+    },
+    onCopyText: copyText,
+    onShowNotice: showNotice,
+  });
+
   const activeConversationSubtitle = useMemo(() => {
     if (creating) {
       const proj = sidebarData.projects.find(p => p.id === selectedProjectId);
@@ -403,21 +460,42 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         openIn={
           isDesktopClient
             ? {
-                workspaceOpenIn: authState.capabilities.workspaceOpenIn === true,
+                workspaceOpenIn: workspaceOpenInSupported,
                 isDesktopClient,
+                authScope: authState.authScope || "local",
+                explorerIconFallback,
                 creating,
                 readOnlyApartFromOwnership: authState.readOnly,
+                elvesOwnsSession: Boolean(!creating && selectedThreadId && !threadSlice?.externalWriter),
+                fallbackThreadMeta,
                 thread: activeThreadMeta
                   ? {
                       id: activeThreadMeta.id,
                       cwd: readNonEmptyString(activeThreadMeta.cwd) ?? null,
                       backend: readNonEmptyString(activeThreadMeta.backend) ?? null,
                       instanceId: readNonEmptyString(activeThreadMeta.instanceId) ?? null,
+                      wslDistribution: readNonEmptyString((activeThreadMeta as Record<string, unknown>).wslDistribution) ?? null,
+                      externalWriter: threadSlice?.externalWriter === true ? { owner: "external" } : null,
+                      running: isRunning,
                     }
                   : null,
-                onFetchTargets: async () => (await reader.loadOpenInTargets(readerIdentity)).targets,
-                onOpenTarget: async target => {
-                  await reader.openInApplication(readerIdentity, target.target);
+                onFetchTargets: async () => await reader.loadOpenInTargets(readerIdentity),
+                onOpenTarget: async (target, opts) => {
+                  const res = await reader.openInApplication(readerIdentity, target.target, {
+                    releaseHarness: opts?.releaseElvesOwnership === true,
+                  });
+                  // 对齐 6072e9be6 features/session/open-in.js:247-252：终端 CLI 启动并登记占用需 1~2 秒，稍后静默刷新会话状态以同步占用提示。
+                  if (OPEN_IN_INSTANCE_CLI_IDS.has(target.target) && selectedThreadId) {
+                    const tid = selectedThreadId;
+                    for (const delay of [2500, 7000]) {
+                      setTimeout(() => {
+                        if (workspaceStores.session.getState().selectedThreadId === tid) {
+                          void conversation.selectAndLoadThread(tid, { backend: activeBackend, instanceId: activeInstanceId }).catch(() => {});
+                        }
+                      }, delay);
+                    }
+                  }
+                  return res;
                 },
                 onNoticeError: msg => showNotice(msg, true),
               }
@@ -444,8 +522,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           readOnly: authState.readOnly,
           anyBackendConnected,
           isThreadBackendConnected,
-          canOpenInWindow: isDesktopClient,
-          canOpenInLocalApp: isDesktopClient,
+          canOpenInWindow: hasDesktopWindowOpenBridge,
+          canOpenInLocalApp: isDesktopClient && workspaceOpenInSupported,
           canAutoNameThread: authState.capabilities.conversationNaming !== false,
           priorityClearing,
           onSelectThread: thread => void switchSessionView({ thread }),
@@ -670,6 +748,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           },
           retryingTurnErrorId: inlineOp.retryId,
           onOpenFileLink: (path, line) => activeScopeKey && void reader.openFileTab(readerIdentity, path, { line }),
+          onOpenBrowser: path => localFileMenu.openBrowser(path),
+          getFileMenuOptions: localFileMenu.getFileMenuOptions,
+          prefetchFileContextMenu: localFileMenu.prefetchFileContextMenu,
           onOpenDiff: path => activeScopeKey && void reader.openDiffTab(readerIdentity, { path, section: "unstaged" }),
           onCheckCompactionReceipt: withThread(tid => conversation.checkCompactionReceipt(tid)),
           onManualUnlockCompaction: withThread(tid => conversation.manuallyUnlockCompaction(tid)),

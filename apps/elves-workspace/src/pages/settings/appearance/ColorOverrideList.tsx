@@ -180,8 +180,8 @@ export function ColorOverrideList({ bridge, appearanceState, onAppearanceUpdated
       <SettingRow
         title="对比度"
         control={
-          <div className="inline-flex items-center gap-2.5">
-            {/* 对齐 6072e9be6 features.css:396,402：对比度滑块宽 160px、高 32px，右侧数值槽最小 4.5ch */}
+          <div className="inline-flex min-w-[100px] items-center gap-2.5 max-[760px]:flex-1 max-[760px]:justify-end">
+            {/* 对齐 6072e9be6 features.css:396,402：对比度滑块宽 160px（手机 <=760px 收缩至 <=120px）、高 32px，右侧数值槽最小 4.5ch，并按 --range-fill 渲染强调色进度条 */}
             <input
               id="appearance-contrast"
               type="range"
@@ -191,8 +191,13 @@ export function ColorOverrideList({ bridge, appearanceState, onAppearanceUpdated
               value={currentContrast}
               aria-label="外观对比度"
               aria-valuetext={`${currentContrast}%`}
+              style={
+                {
+                  "--range-fill": `${((currentContrast - contrastBounds.min) / Math.max(1, contrastBounds.max - contrastBounds.min)) * 100}%`,
+                } as React.CSSProperties
+              }
               onChange={event => handleContrastChange(event.target.value)}
-              className="h-8 w-[160px] max-w-full min-w-[48px] cursor-pointer accent-accent-solid"
+              className="h-8 w-[160px] max-w-full min-w-[48px] cursor-pointer max-[760px]:w-full max-[760px]:max-w-[120px]"
             />
             <output
               id="appearance-contrast-value"

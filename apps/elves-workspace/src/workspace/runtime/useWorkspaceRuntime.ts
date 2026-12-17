@@ -136,8 +136,9 @@ export interface WorkspaceHostDeps {
 const NON_TEXT_INPUTS = new Set("button submit reset checkbox radio range color file hidden image".split(" "));
 const NAV_ARROW_KEYS = new Set("ArrowUp ArrowDown ArrowLeft ArrowRight Home End PageUp PageDown".split(" "));
 const PREVIEW_APPEARANCE_KEY = "elves-preview-appearance";
+// 完整同步主窗外观颜色、强调色派生色、按钮色、Toast 语义色、控件字号及字体变量，确保独立文件预览窗实时联动。
 const PREVIEW_SYNC_TOKENS =
-  "bg text text-secondary accent on-accent muted side code hover line line-heavy composer-bg composer-hover control-bg control-hover menu-divider tooltip-bg tooltip-text warning warning-text danger danger-text green green-text skill skill-text font-size code-font-size file-reading-font-size ui-font-family code-font-family ui-font-weight code-font-weight".split(
+  "bg text text-secondary accent on-accent accent-text accent-text-hover accent-solid accent-solid-hover accent-solid-active accent-soft accent-soft-hover accent-soft-active accent-indicator focus-ring selection-bg selection-text primary-bg primary-text primary-hover primary-active button-bg button-text button-hover button-active button-outline button-card-bg button-card-text button-card-hover button-card-active button-card-outline button-side-bg button-side-text button-side-hover button-side-active button-side-outline notice-bg notice-text notice-border notice-accent notice-error-bg notice-error-text notice-error-border user-message-bg user-message-text appearance-card-bg appearance-card-translucent side-tint muted side code hover line line-heavy line-light composer-bg composer-hover control-bg control-hover menu-divider tooltip-bg tooltip-text info warning warning-text danger danger-text green green-text skill skill-text skill-mention-text file-mention-text font-size control-font-size-lg control-font-size-md control-font-size-sm menu-font-size menu-description-font-size menu-search-font-size code-font-size file-reading-font-size ui-font-family code-font-family ui-font-weight code-font-weight".split(
     " ",
   );
 
@@ -661,10 +662,17 @@ export function useWorkspaceRuntime(hostDeps: WorkspaceHostDeps = {}) {
         setPageVisible(!hidden);
       },
     });
+    const onAppearanceChanged = () => publishPreviewAppearanceSnapshot();
+    if (typeof window !== "undefined") window.addEventListener("elves-appearance-changed", onAppearanceChanged);
+    publishPreviewAppearanceSnapshot();
     postAndroidEvent("ready", hostDepsRef.current);
     void controllers.auth.bootstrap();
     return () => {
+      if (typeof window !== "undefined") window.removeEventListener("elves-appearance-changed", onAppearanceChanged);
       unsubAuth();
+      unsubInstances();
+      unsubModels();
+      controllers.instanceCatalog.reset();
       unsubIndicator();
       unsubCoreConnection();
       unsubSidebarMirror();

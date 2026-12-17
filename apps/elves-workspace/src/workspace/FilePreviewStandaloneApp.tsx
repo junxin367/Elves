@@ -28,11 +28,21 @@ import {
 
 export const PREVIEW_APPEARANCE_KEY = "elves-preview-appearance";
 export const PREVIEW_COLOR_TOKENS = new Set(
-  "bg text text-secondary accent on-accent muted side code hover line line-heavy composer-bg composer-hover control-bg control-hover menu-divider tooltip-bg tooltip-text warning warning-text danger danger-text green green-text skill skill-text".split(
+  "bg text text-secondary accent on-accent accent-text accent-text-hover accent-solid accent-solid-hover accent-solid-active accent-soft accent-soft-hover accent-soft-active accent-indicator focus-ring selection-bg selection-text primary-bg primary-text primary-hover primary-active button-bg button-text button-hover button-active button-outline button-card-bg button-card-text button-card-hover button-card-active button-card-outline button-side-bg button-side-text button-side-hover button-side-active button-side-outline notice-bg notice-text notice-border notice-accent notice-error-bg notice-error-text notice-error-border user-message-bg user-message-text appearance-card-bg appearance-card-translucent side-tint muted side code hover line line-heavy line-light composer-bg composer-hover control-bg control-hover menu-divider tooltip-bg tooltip-text info warning warning-text danger danger-text green green-text skill skill-text skill-mention-text file-mention-text".split(
     " ",
   ),
 );
-export const PREVIEW_SIZE_TOKENS = new Set(["font-size", "code-font-size", "file-reading-font-size"]);
+export const PREVIEW_SIZE_TOKENS = new Set([
+  "font-size",
+  "control-font-size-lg",
+  "control-font-size-md",
+  "control-font-size-sm",
+  "menu-font-size",
+  "menu-description-font-size",
+  "menu-search-font-size",
+  "code-font-size",
+  "file-reading-font-size",
+]);
 export const PREVIEW_FONT_TOKENS = new Set(["ui-font-family", "code-font-family", "ui-font-weight", "code-font-weight"]);
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/u;
 const THREAD_ID_RE = /^[A-Za-z0-9_-]{1,120}$/;
@@ -254,7 +264,9 @@ export function FilePreviewStandaloneApp({ hostDeps = {}, initialTarget, classNa
     const stopTheme = installThemeObserver();
     const stopGuards = installWorkspaceInputGuards();
     const onStorage = (event: StorageEvent) => {
-      if (event.key === PREVIEW_APPEARANCE_KEY) applyStoredPreviewAppearance();
+      if (event.key === PREVIEW_APPEARANCE_KEY && applyStoredPreviewAppearance()) {
+        window.dispatchEvent(new CustomEvent("elves-appearance-changed"));
+      }
     };
     const onPageShow = (event: PageTransitionEvent) => {
       if (event.persisted) void loadPreview();

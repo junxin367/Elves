@@ -121,7 +121,7 @@ function ApiFormSkeleton({ isClaude }: { isClaude: boolean }) {
       <div className="flex flex-col gap-2.5">
         <div className="flex items-center justify-between gap-2">
           <SkeletonLine width={64} variant="title" />
-          <SkeletonBox width={88} height={36} rounded="control" />
+          <SkeletonBox width={76} height={36} rounded="control" />
         </div>
         <div className="flex flex-col gap-2 rounded-[10px] border border-line bg-card p-3" data-workspace-surface="card">
           {Array.from({ length: isClaude ? 5 : 4 }, (_, idx) => (

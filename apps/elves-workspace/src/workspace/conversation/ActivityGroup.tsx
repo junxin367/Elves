@@ -280,7 +280,13 @@ function ActivityStepItemDetails({
             )}
           </div>
         ) : (
-          <div className="tool-body generic-tool-body mt-1 flex flex-col gap-1.5 pl-5 text-fg-secondary select-text">
+          <div
+            className={cn(
+              "tool-body generic-tool-body flex flex-col gap-1.5 text-fg-secondary select-text",
+              // 用户要求：修改文件展开后的卡片位置与 Shell（CommandShellBlock）一致——左侧零缩进、顶部 6px 间距，消除 diff 代码块自带垂直外边距。
+              kind === "fileChange" ? "mt-1.5 [&_.code-block]:my-0" : "mt-1 pl-5",
+            )}
+          >
             {step.argumentsText ? (
               <pre className="m-0 max-h-36 overflow-auto rounded-[6px] border border-line bg-code px-2.5 py-1.5 font-mono text-[length:var(--code-font-size,12px)] text-fg-secondary select-text">
                 <code>{step.argumentsText}</code>

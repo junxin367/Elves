@@ -3,7 +3,7 @@
 // - Codex / Claude 顶部展示「钩子设置」卡片与「开启钩子」三态总开关（支持原生默认 null）；Antigravity 无总开关；
 // - 钩子条目列表支持独立开关即时保存（含回执核对与失败锁写回滚）、只读原因/状态展示，复用 instanceAdapter 60s 热缓存与 60ms IDB 持久快照竞速。
 
-import { RevalidatingContainer, SkeletonBox, StateBlock, Switch, Tooltip, cn, showToast } from "@elves/ui";
+import { RevalidatingContainer, SkeletonBox, SkeletonLine, StateBlock, Switch, Tooltip, cn, showToast } from "@elves/ui";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { isAbortError } from "../adapter/httpClient";
 import {
@@ -80,20 +80,31 @@ function TriStateSwitch({
 }
 
 function HooksSkeleton() {
+  // 对齐旧版 instance-settings.js:2229（appendSkeletonCard("76px", ...)）与 .appearance-field 61px/60px 行高基线。
+  const rows = [
+    { t: 140, s: 208 },
+    { t: 175, s: 240 },
+    { t: 130, s: 198 },
+    { t: 155, s: 224 },
+  ];
   return (
-    <div aria-hidden="true" className="flex flex-col gap-[10px]">
-      <SkeletonBox width={72} height={14} />
-      <SettingsCard>
-        {[140, 175, 130, 155].map((w, idx) => (
-          <div key={idx} className="flex items-center justify-between gap-4 border-b border-line px-4 py-3 last:border-b-0">
-            <div className="flex flex-col gap-1.5">
-              <SkeletonBox width={w} height={14} />
-              <SkeletonBox width={w + 68} height={12} />
+    <div aria-hidden="true">
+      <SettingsSection title={<SkeletonLine width={76} variant="sm" />}>
+        <SettingsCard>
+          {rows.map((r, idx) => (
+            <div
+              key={idx}
+              className="flex min-h-[61px] items-center justify-between gap-4 border-b border-line px-4 py-3 text-[1rem] leading-[1.5] last:min-h-[60px] last:border-b-0 max-[760px]:gap-3 max-[760px]:p-3"
+            >
+              <div className="flex min-w-0 flex-1 flex-col items-start gap-1.5">
+                <SkeletonLine width={r.t} variant="title" />
+                <SkeletonLine width={r.s} variant="sub" />
+              </div>
+              <SkeletonBox rounded="switch" />
             </div>
-            <SkeletonBox width={34} height={20} rounded="pill" />
-          </div>
-        ))}
-      </SettingsCard>
+          ))}
+        </SettingsCard>
+      </SettingsSection>
     </div>
   );
 }

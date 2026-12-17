@@ -325,34 +325,131 @@ type MatrixViewProps = {
   onDelete: (item: ExtensionMatrixEntry) => void;
 };
 
-function MatrixSkeleton({ showActions }: { showActions: boolean }) {
+const FALLBACK_SKELETON_INSTANCES: ReadonlyArray<ExtensionMatrixInstance> = Object.freeze([
+  { id: "codex:local", name: "Codex", backend: "codex", available: true, isWsl: false, distribution: "" },
+  { id: "claude:local", name: "Claude", backend: "claude", available: true, isWsl: false, distribution: "" },
+  { id: "antigravity:local", name: "Antigravity", backend: "antigravity", available: true, isWsl: false, distribution: "" },
+]);
+
+/**
+ * 遵循 DESIGN.md 第 28/102 条与旧版 extension-settings-shell.js（方案 B+）：
+ * 骨架屏复用完全相同的双层 48px 表头（顶层环境分组条 + 下层实例列头）、colgroup 列宽、
+ * 5 行桌面骨架（圆点 + 名称 + 标签骨架 + 副说明 + 居中勾选框 + 双操作按钮）与 3 卡手机骨架（52px×32px 胶囊），
+ * 确保加载完成后 0px 跳动。
+ */
+function MatrixSkeleton({
+  instances: rawInstances,
+  compactHeader,
+  showActions,
+  tagWidth,
+}: {
+  instances: readonly ExtensionMatrixInstance[];
+  compactHeader: boolean;
+  showActions: boolean;
+  tagWidth: number;
+}) {
+  const instances = rawInstances.length > 0 ? rawInstances : FALLBACK_SKELETON_INSTANCES;
+  const iconOnly = isIconOnlyHeader(instances, { compact: compactHeader });
+  const groups = groupInstancesByEnv(instances);
+  const groupStarts = new Set(groups.slice(1).map(g => g.items[0]?.id));
+  const minW = Math.max(520, 260 + instances.reduce((sum, inst) => sum + instanceColumnWidth(inst, iconOnly), 0) + (showActions ? 88 : 0));
+
   return (
     <div aria-hidden="true">
-      <div className={cn("flex h-12 items-center justify-between border-b border-line px-4 max-[760px]:hidden", TH_BG)}>
-        <SkeletonBox width={40} height={12} />
-        <div className="flex items-center gap-8">
-          {[0, 1, 2].map(i => (
-            <SkeletonBox key={i} width={54} height={16} rounded="sm" />
-          ))}
-          {showActions ? <SkeletonBox width={36} height={12} /> : null}
-        </div>
-      </div>
-      {[148, 176, 132].map((w, idx) => (
-        <div key={idx} className={cn("flex flex-wrap items-center justify-between gap-2.5 px-4 py-3", TD_LINE)}>
-          <div className="flex flex-col gap-1.5">
-            <SkeletonBox width={w} height={14} />
-            <SkeletonBox width={w + 56} height={12} />
-          </div>
-          <div className="flex items-center gap-6 max-[760px]:w-full max-[760px]:gap-1.5">
-            {[0, 1, 2].map(i => (
-              // 用户要求（R24-Q2）：手机端（<=760px）骨架屏胶囊宽统一对齐 52px×32px 纯图标胶囊，
-              // 不可传 inline width/height（会覆盖响应式 class），须全部用 Tailwind 尺寸类控制。
-              <SkeletonBox key={i} rounded="sm" className="h-4 w-4 max-[760px]:h-8 max-[760px]:w-[52px] max-[760px]:rounded-[var(--radius-control,8px)]" />
+      <div className="block w-full overflow-x-auto max-[760px]:hidden">
+        <table className="w-full table-fixed border-collapse" style={{ minWidth: minW }}>
+          <colgroup>
+            <col className="w-auto" />
+            {instances.map(inst => (
+              <col key={inst.id} style={{ width: instanceColumnWidth(inst, iconOnly) }} />
             ))}
-            {showActions ? <SkeletonBox width={58} height={26} rounded="md" className="max-[760px]:hidden" /> : null}
+            {showActions ? <col style={{ width: 88 }} /> : null}
+          </colgroup>
+          <thead>
+            <tr>
+              <th rowSpan={2} className={cn("sticky left-0 z-[3] border-b border-line px-4 py-2.5 text-left align-middle", TH_BG)}>
+                <SkeletonBox width={32} height={12} />
+              </th>
+              {groups.map((group, idx) => (
+                <th
+                  key={group.key}
+                  colSpan={group.items.length}
+                  className={cn("h-[21px] px-[5px] pt-1 pb-[1px] text-center align-middle leading-none", TH_BG, idx > 0 && "border-l border-line")}
+                >
+                  <SkeletonBox width="100%" height={16} rounded="sm" className="block" />
+                </th>
+              ))}
+              {showActions ? (
+                <th rowSpan={2} className={cn("sticky right-0 z-[3] border-b border-line py-2.5 pr-3 pl-4 text-left align-middle", TH_BG)}>
+                  <SkeletonBox width={32} height={12} />
+                </th>
+              ) : null}
+            </tr>
+            <tr>
+              {instances.map(inst => (
+                <th
+                  key={inst.id}
+                  className={cn(
+                    "h-[27px] border-b border-line px-1 pt-[1px] pb-[5px] text-center align-middle leading-none",
+                    TH_BG,
+                    groupStarts.has(inst.id) && "border-l border-line",
+                  )}
+                >
+                  <div className="inline-flex h-5 items-center justify-center gap-1 rounded-[6px] px-[5px] leading-none">
+                    <SkeletonBox width={16} height={16} />
+                    {!iconOnly ? <SkeletonBox width={String(inst.name || "").length >= 9 ? 62 : 40} height={12} /> : null}
+                    <SkeletonBox width={iconOnly ? 12 : 18} height={iconOnly ? 12 : 16} rounded="pill" />
+                  </div>
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {[148, 176, 124, 162, 138].map((w, idx) => (
+              <tr key={idx}>
+                <td className={cn("sticky left-0 z-[2] bg-card px-4 py-[11px] align-middle", TD_LINE)}>
+                  <div className="flex items-center gap-2">
+                    <SkeletonBox width={6} height={6} rounded="pill" className="shrink-0" />
+                    <SkeletonBox width={w} height={14} />
+                    <SkeletonBox width={tagWidth} height={18} />
+                  </div>
+                  <div className="mt-1.5 pl-[14px]">
+                    <SkeletonBox width={w + 64} height={12} className="block" />
+                  </div>
+                </td>
+                {instances.map(inst => (
+                  <td key={inst.id} className={cn("px-1 py-1.5 text-center align-middle", TD_LINE, groupStarts.has(inst.id) && "border-l border-line")}>
+                    <SkeletonBox width={16} height={16} rounded="sm" />
+                  </td>
+                ))}
+                {showActions ? (
+                  <td className={cn("sticky right-0 z-[2] bg-card px-3 py-1.5 text-right align-middle", TD_LINE)}>
+                    <div className="inline-flex items-center justify-end gap-1.5">
+                      <SkeletonBox width={28} height={28} rounded="control" className="border-0" />
+                      <SkeletonBox width={28} height={28} rounded="control" className="border-0" />
+                    </div>
+                  </td>
+                ) : null}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {/* 用户要求（R24-Q2）：手机端（<=760px）骨架屏统一 3 卡、胶囊宽对齐 52px×32px 纯图标胶囊。 */}
+      <div className="hidden max-[760px]:block">
+        {[132, 160, 120].map((w, idx) => (
+          <div key={idx} className="border-b border-line px-3.5 py-3 last:border-b-0">
+            <SkeletonBox width={w} height={14} className="block" />
+            <SkeletonBox width={w + 56} height={12} className="mt-1.5 block" />
+            <div className="mt-2.5 flex flex-wrap items-center gap-2">
+              {[0, 1, 2].map(i => (
+                <SkeletonBox key={i} width={52} height={32} rounded="control" className="border-0" />
+              ))}
+            </div>
           </div>
-        </div>
-      ))}
+        ))}
+      </div>
     </div>
   );
 }
@@ -1024,6 +1121,7 @@ function useExtensionMatrix(bridge: SettingsRuntimeBridge, adapter: ExtensionAda
 
 function MatrixCardBody({
   loadingInitial,
+  compactHeader,
   hasError,
   error,
   discoveredCount,
@@ -1035,6 +1133,7 @@ function MatrixCardBody({
   onResetFilter,
 }: {
   loadingInitial: boolean;
+  compactHeader: boolean;
   hasError: boolean;
   error: string;
   discoveredCount: number;
@@ -1047,7 +1146,9 @@ function MatrixCardBody({
 }) {
   const { config, instances, allItems, rows, remote, conflictPending } = view;
   const spec = KIND_SPEC[config.kind];
-  if (loadingInitial) return <MatrixSkeleton showActions={!remote} />;
+  if (loadingInitial) {
+    return <MatrixSkeleton instances={instances} compactHeader={compactHeader} showActions={!remote} tagWidth={config.kind === "mcp" ? 38 : 46} />;
+  }
   if (hasError)
     return (
       <StateBlock
@@ -1253,8 +1354,8 @@ export function ExtensionMatrixShell({
 
   return (
     <div data-testid={`settings-section-${config.kind}`} className={cn("flex flex-col", className)}>
-      {/* 对齐 6072e9be6 features.css:1845-1869：页头底距 14px（手机 10px）、工具栏底距 12px、底栏顶距 14px */}
-      <header className="mb-3.5 flex flex-wrap items-start justify-between gap-4 max-[760px]:mb-2.5 max-[760px]:gap-3">
+      {/* 对齐 6072e9be6 features.css:1845-1869：页头底距 14px（手机 10px）、工具栏底距 12px、底栏顶距 14px；手机端（<=760px）页头上下堆叠且操作按钮等宽并排，防标题挤成竖条 */}
+      <header className="mb-3.5 flex flex-wrap items-start justify-between gap-4 max-[760px]:mb-2.5 max-[760px]:flex-col max-[760px]:items-stretch max-[760px]:gap-3">
         <div className="min-w-0 flex-1">
           <div className="flex min-h-[32px] flex-wrap items-center gap-2">
             {/* 用户要求：MCP 与 Skills 页面主标题沿用 1.65rem（手机 1.4rem）统一层级，与常规/外观/会话实例对齐。 */}
@@ -1274,11 +1375,12 @@ export function ExtensionMatrixShell({
           <p className="mt-1 mb-0 text-[0.85714rem] leading-[1.5] text-fg-secondary">{isRemote ? config.subtitleRemote : config.subtitleNormal}</p>
         </div>
         {!isRemote ? (
-          <div className="flex shrink-0 items-center gap-2">
-            <span className="relative inline-flex">
+          <div className="flex shrink-0 items-center gap-2 max-[760px]:grid max-[760px]:w-full max-[760px]:grid-cols-2">
+            <span className="relative inline-flex max-[760px]:w-full">
               <Button
                 variant="secondary"
                 size="md"
+                className="max-[760px]:w-full"
                 leadingIcon={<ExtensionGlyph name="download" size="1em" />}
                 disabled={disableActions}
                 title={lockTip}
@@ -1299,17 +1401,25 @@ export function ExtensionMatrixShell({
                 </span>
               ) : null}
             </span>
-            <Button variant="primary" size="md" leadingIcon={<Icon name="plus" size="1em" />} disabled={disableActions} title={lockTip} onClick={openCreate}>
+            <Button
+              variant="primary"
+              size="md"
+              className="max-[760px]:w-full"
+              leadingIcon={<Icon name="plus" size="1em" />}
+              disabled={disableActions}
+              title={lockTip}
+              onClick={openCreate}
+            >
               {spec.add}
             </Button>
           </div>
         ) : null}
       </header>
 
-      {/* 用户要求参考 Codex App：Skills 与 MCP 列表共用统一间距并提供 240px 本地搜索（清空后保留焦点），不改变后端目录或开关状态。 */}
+      {/* 用户要求参考 Codex App：Skills 与 MCP 列表共用统一间距并提供 240px 本地搜索（清空后保留焦点），手机端搜索框撑满整行、下方计数与覆盖提示两端对齐。 */}
       <div className="mb-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
-        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
-          <div className="w-[calc(240*var(--ui-narrow-unit,1px))] max-w-full">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 max-[760px]:w-full">
+          <div className="w-[calc(240*var(--ui-narrow-unit,1px))] max-w-full max-[760px]:w-full">
             <SearchInput
               size="md"
               disabled={loadingInitial || hasError}
@@ -1344,7 +1454,12 @@ export function ExtensionMatrixShell({
             }))}
           />
         </div>
-        <div className={cn("ml-auto flex shrink-0 flex-wrap items-center justify-end gap-3 text-muted select-none", FS_SM)}>
+        <div
+          className={cn(
+            "ml-auto flex shrink-0 flex-wrap items-center justify-end gap-3 text-muted select-none max-[760px]:ml-0 max-[760px]:w-full max-[760px]:justify-between",
+            FS_SM,
+          )}
+        >
           {countText ? <span className="whitespace-nowrap tabular-nums">{countText}</span> : null}
           {!isRemote ? (
             <Tooltip delay={350} content={<RichTooltipContent title="同名覆盖提示" text={config.overwriteNoteTipText} />}>
@@ -1359,6 +1474,7 @@ export function ExtensionMatrixShell({
         <RevalidatingContainer revalidating={ui.revalidating && Boolean(ui.snapshot)}>
           <MatrixCardBody
             loadingInitial={loadingInitial}
+            compactHeader={compactHeader}
             hasError={hasError}
             error={ui.error}
             discoveredCount={discovered.length}
@@ -1377,7 +1493,7 @@ export function ExtensionMatrixShell({
       <SettingsPageFooter
         className="mt-3.5"
         status={footerStatus}
-        reloading={ui.revalidating && Boolean(ui.snapshot)}
+        reloading={ui.loading || ui.revalidating}
         reloadDisabled={ui.loading || ui.revalidating}
         onReload={reloadForce}
       />

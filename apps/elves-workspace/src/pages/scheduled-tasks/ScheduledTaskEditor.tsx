@@ -342,7 +342,7 @@ function ExecutionTargetCard({
       searchLabelOnly: true,
       // 用户要求：「不在项目中工作」固定在项目下拉列表顶部，不随搜索过滤消失、不随列表滚动滚走，且不计入 9 项自动搜索阈值统计。
       ...(option.isNoProject ? { pinned: true, excludeFromSearchThreshold: true } : {}),
-      icon: option.isNoProject ? <Icon name="close" size="1em" /> : <Icon name="folder" size="1em" />,
+      icon: option.isNoProject ? <Icon name="close" size="1em" className="text-muted" /> : <Icon name="folder" size="1em" className="text-muted" />,
     }));
   }, [draft.projectId, projects]);
 
@@ -395,11 +395,16 @@ function ExecutionTargetCard({
             placeholder={SCHEDULED_NO_PROJECT_LABEL}
             ariaLabel="选择工作区项目"
             searchMode="auto"
+            focusSearchOnOpen
             searchLabelOnly
             searchPlaceholder="搜索项目名称"
             searchLabel="搜索工作区项目"
+            emptyText="没有匹配的项目，请修改搜索条件"
             menuWidth={400}
             menuMaxWidth={400}
+            popupMaxHeight={400}
+            popupAutoWidth={false}
+            menuClassName="project-picker-popup"
             renderValue={selected => {
               const isProjectSelected = Boolean(selected && selected.value);
               return (

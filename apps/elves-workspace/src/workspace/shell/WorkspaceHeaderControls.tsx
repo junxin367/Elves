@@ -50,8 +50,12 @@ export interface WorkspaceOpenInState {
   preferredTargetId?: string | null;
   /** 是否由 Elves 自己持有当前会话（供实例 CLI 入口确认关闭占用）。 */
   elvesOwnsSession?: boolean;
-  /** 拉取最新 Open in 列表（用于下拉打开与启动前复核）。 */
-  onFetchTargets?: (signal?: AbortSignal) => Promise<readonly OpenInTargetItem[]>;
+  /** 当前授权作用域（用于按 [scope, root] 持久化 Open in 首选应用）。 */
+  authScope?: string;
+  /** File Explorer 原生 PNG 兜底图标（由会话状态提供）。 */
+  explorerIconFallback?: string | null;
+  /** 拉取最新 Open in 列表（用于下拉打开与启动前复核）；可返回列表或含 root 的结果对象。 */
+  onFetchTargets?: (signal?: AbortSignal) => Promise<readonly OpenInTargetItem[] | { readonly root?: string; readonly targets: readonly OpenInTargetItem[] }>;
   /** 触发打开指定应用；若返回 { ok, warning, error, preferredTarget } 将按基线静默忽略前台未确认 warning。 */
   onOpenTarget?: (
     target: OpenInTargetItem,
@@ -207,43 +211,178 @@ export function ConnectionStateButton({ state, className }: { state: WorkspaceCo
   );
 }
 
+function OpenInFallbackGlyph({ targetId, sizeClass }: { readonly targetId: string; readonly sizeClass: string }) {
+  // 对齐 6072e9be6 features/session/open-in.js:53-63,127-138 & features.css:564-575：
+  // 无实际程序 PNG 原图时按目标 ID 渲染对应品牌矢量/徽标与语义色，避免统一回退灰阶外链图标。
+  if (targetId === "vscode") {
+    return (
+      <span
+        aria-hidden="true"
+        className={cn("workspace-open-in-app-icon workspace-open-in-vscode inline-flex shrink-0 items-center justify-center text-[#23a8f2]", sizeClass)}
+      >
+        <svg viewBox="0 0 24 24" fill="currentColor" className="block size-full">
+          <path d="M17.25 2.8 7.57 11.6 3.4 8.43 1.5 9.5v5l1.9 1.08 4.17-3.18 9.68 8.8L22.5 19V5l-5.25-2.2Zm-.2 5.08v8.24L11.75 12l5.3-4.12Z" />
+        </svg>
+      </span>
+    );
+  }
+  if (targetId === "defaultApp") {
+    return (
+      <span
+        aria-hidden="true"
+        className={cn("workspace-open-in-app-icon workspace-open-in-defaultApp inline-flex shrink-0 items-center justify-center", sizeClass)}
+      >
+        <svg viewBox="0 0 24 24" fill="none" className="block size-full">
+          <rect x="2" y="2" width="20" height="20" rx="5" fill="#f5f5f5" />
+          <path d="M6 9a1.5 1.5 0 0 1 1.5-1.5h3L12 9h4.5a1.5 1.5 0 0 1 1.5 1.5v5A1.5 1.5 0 0 1 16.5 17h-9A1.5 1.5 0 0 1 6 15.5Z" fill="#eeb23e" />
+          <path d="M8 11h8v4H8z" fill="#287acb" />
+          <path d="M6 13.5h4l1 1.5h2l1-1.5h4v2a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 6 15.5Z" fill="#f7c454" />
+        </svg>
+      </span>
+    );
+  }
+  if (targetId === "visualStudio") {
+    return (
+      <span
+        aria-hidden="true"
+        className={cn("workspace-open-in-app-icon workspace-open-in-visualStudio inline-flex shrink-0 items-center justify-center text-[#b587e6]", sizeClass)}
+      >
+        <svg viewBox="0 0 24 24" fill="currentColor" className="block size-full">
+          <path d="m17.34 2.5-8.8 6.7-4.42-3.42L1.5 7.1v9.8l2.62 1.32 4.42-3.42 8.8 6.7 5.16-2.06V4.56L17.34 2.5ZM4.65 9.35 7.7 12l-3.05 2.65v-5.3Zm12.5-1.82v8.94L11.28 12l5.87-4.47Z" />
+        </svg>
+      </span>
+    );
+  }
+  if (targetId === "githubDesktop") {
+    return (
+      <span
+        aria-hidden="true"
+        className={cn(
+          "workspace-open-in-app-icon workspace-open-in-githubDesktop inline-flex shrink-0 items-center justify-center text-[#7650a1] dark:text-[#c6b0ef]",
+          sizeClass,
+        )}
+      >
+        <svg viewBox="0 0 24 24" fill="currentColor" className="block size-full">
+          <path d="M12 2a10 10 0 0 0-3.16 19.49c.5.09.68-.22.68-.48v-1.86c-2.78.6-3.37-1.18-3.37-1.18-.45-1.16-1.11-1.47-1.11-1.47-.91-.62.07-.61.07-.61 1 .07 1.53 1.03 1.53 1.03.9 1.52 2.34 1.08 2.91.83.09-.64.35-1.08.64-1.33-2.22-.25-4.55-1.11-4.55-4.94 0-1.09.39-1.98 1.03-2.68-.1-.26-.45-1.27.1-2.64 0 0 .84-.27 2.75 1.02A9.6 9.6 0 0 1 12 6.84c.85 0 1.71.11 2.51.34 1.91-1.29 2.75-1.02 2.75-1.02.55 1.37.2 2.38.1 2.64.64.7 1.03 1.59 1.03 2.68 0 3.84-2.34 4.69-4.57 4.94.36.31.68.92.68 1.85v2.74c0 .27.18.58.69.48A10 10 0 0 0 12 2Z" />
+        </svg>
+      </span>
+    );
+  }
+  if (targetId === "fileManager" || targetId === "explorer") {
+    return (
+      <span
+        aria-hidden="true"
+        className={cn(
+          "workspace-open-in-app-icon workspace-open-in-fileManager inline-flex shrink-0 items-center justify-center text-[#b77c13] dark:text-[#efc15c]",
+          sizeClass,
+        )}
+      >
+        <svg viewBox="0 0 24 24" fill="currentColor" className="block size-full">
+          <path d="M2 6a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z" />
+        </svg>
+      </span>
+    );
+  }
+  if (targetId === "sublimeText" || targetId === "sublime") {
+    return (
+      <span
+        aria-hidden="true"
+        className={cn(
+          "workspace-open-in-app-icon workspace-open-in-sublimeText inline-flex shrink-0 items-center justify-center font-['Segoe_UI',sans-serif] leading-none font-extrabold text-[#f8a13d]",
+          sizeClass,
+        )}
+      >
+        S
+      </span>
+    );
+  }
+  if (targetId === "rider" || targetId === "intellij" || targetId === "idea") {
+    return (
+      <span aria-hidden="true" className={cn("workspace-open-in-app-icon inline-flex shrink-0 items-center justify-center", sizeClass)}>
+        <span className="grid size-full place-items-center rounded-[2px] bg-[linear-gradient(135deg,#f2673e,#d94583_55%,#8771e5)] font-['Segoe_UI',sans-serif] text-[0.5em] leading-none font-bold text-white">
+          {targetId === "rider" ? "RD" : "IJ"}
+        </span>
+      </span>
+    );
+  }
+  const fallbackKind = resolveOpenInFallbackIconKind(targetId);
+  if (fallbackKind === "codex" || fallbackKind === "claude" || fallbackKind === "antigravity") {
+    const cliColor = fallbackKind === "claude" ? "text-[#d97757]" : fallbackKind === "antigravity" ? "text-[#3186ff]" : "text-fg dark:text-white";
+    return <InstanceBackendIcon backend={fallbackKind} className={cn(sizeClass, cliColor)} />;
+  }
+  const terminalColor = targetId === "gitBash" ? "text-[#ee7054]" : targetId === "cmder" ? "text-[#377332] dark:text-[#a3cda0]" : undefined;
+  return <Icon name={fallbackKind} className={cn(sizeClass, terminalColor)} />;
+}
+
+function OpenInTargetIcon({
+  target,
+  sizeClass,
+  explorerIconFallback,
+}: {
+  readonly target: OpenInTargetItem;
+  readonly sizeClass: string;
+  readonly explorerIconFallback?: string | null;
+}) {
+  const rawIcon = target.iconData ?? target.icon ?? (target.target === "fileManager" || target.target === "explorer" ? explorerIconFallback : null);
+  const pngSrc = resolveOpenInNativeIcon(rawIcon);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  if (pngSrc && failedSrc !== pngSrc) {
+    return (
+      <img src={pngSrc} alt="" aria-hidden="true" onError={() => setFailedSrc(pngSrc)} className={cn(sizeClass, "shrink-0 rounded-[2px] object-contain")} />
+    );
+  }
+  return <OpenInFallbackGlyph targetId={target.target} sizeClass={sizeClass} />;
+}
+
 /**
  * 渲染 Open in 菜单/按钮图标（优先原生 PNG 原图，失败回退品牌/通用图标，菜单内统一 1em 随字号缩放）。
- * 供顶栏 WorkspaceOpenInControl 与侧栏会话右键「打开方式 >」二级子菜单共同复用，避免重复图标映射逻辑。
+ * 供顶栏 WorkspaceOpenInControl 与侧栏/文件右键「打开方式 >」二级子菜单共同复用，避免重复图标映射逻辑。
  */
-export function renderOpenInTargetIcon(target: OpenInTargetItem, sizeClass = "size-[1em]"): ReactNode {
+export function renderOpenInTargetIcon(target: OpenInTargetItem, sizeClass = "size-[1em]", explorerIconFallback?: string | null): ReactNode {
   // 用户要求顶部 Open in 下拉菜单图标按公共菜单规范使用 1em（随字号缩放），
-  // 与右键“打开方式”子菜单一致通过 renderIcon 交给公共菜单附加图标，不得手工绕过。
-  const pngSrc = resolveOpenInNativeIcon(target.iconData ?? target.icon);
-  if (pngSrc) {
-    return <img src={pngSrc} alt="" aria-hidden="true" className={cn(sizeClass, "shrink-0 rounded-[2px] object-contain")} />;
+  // 与右键“打开方式”子菜单一致通过公共菜单附加图标，不得手工绕过。
+  return <OpenInTargetIcon target={target} sizeClass={sizeClass} explorerIconFallback={explorerIconFallback} />;
+}
+
+function openInPreferenceStorageKey(scope: string, root: string): string {
+  return `elves-open-in-v1:${JSON.stringify([scope || "local", root])}`;
+}
+
+function readStoredOpenInPreference(scope: string, root: string): string | null {
+  if (!root || typeof window === "undefined") return null;
+  try {
+    const val = window.localStorage.getItem(openInPreferenceStorageKey(scope, root));
+    return val && val.trim() ? val.trim() : null;
+  } catch {
+    return null;
   }
-  const fallbackKind = resolveOpenInFallbackIconKind(target.target);
-  if (fallbackKind === "codex" || fallbackKind === "claude" || fallbackKind === "antigravity") {
-    return <InstanceBackendIcon backend={fallbackKind} className={sizeClass} />;
-  }
-  return <Icon name={fallbackKind} className={sizeClass} />;
+}
+
+function writeStoredOpenInPreference(scope: string, root: string, targetId: string): void {
+  if (!root || !targetId || typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(openInPreferenceStorageKey(scope, root), targetId);
+  } catch {}
 }
 
 /**
  * 顶栏 Open in 拆分按钮组（位于会话菜单左侧）。
- * 用户要求 Open in 位于会话菜单左侧；独立客户端内创建，右侧标签页开关保持原有位置。
- * 用户要求去掉弹出菜单顶部的 Open in 描述：只展示应用列表，保留按钮的无障碍名称。
+ * 用户要求独立客户端在会话菜单左侧沿用 6072e9be6 Open in：28px 高、30px 纯图标主按钮（14px 图标）+ 14px 箭头按钮（10px 箭头、2.24 描边、展开旋转 180°），
+ * 两端 1px 透明边框合计宽 46px；下拉菜单固定 178px 向左展开，仅放应用列表不加顶标题。
  */
 export function WorkspaceOpenInControl({ state, className }: { state: WorkspaceOpenInState; className?: string }) {
   const [menuOpen, setMenuOpen] = useState(false);
-  const [fetchedTargets, setFetchedTargets] = useState<readonly OpenInTargetItem[] | null>(null);
+  const [fetchedResult, setFetchedResult] = useState<{ readonly root: string; readonly targets: readonly OpenInTargetItem[] } | null>(null);
+  const [fetchLoading, setFetchLoading] = useState(false);
+  const [fetchError, setFetchError] = useState<string | null>(null);
   const [preferredId, setPreferredId] = useState<string | null>(state.preferredTargetId ?? null);
-  const [pendingCliTarget, setPendingCliTarget] = useState<OpenInTargetItem | null>(null);
+  const [pendingCliDialog, setPendingCliDialog] = useState<{ readonly target: OpenInTargetItem; readonly title: string; readonly message: string } | null>(
+    null,
+  );
   const [releasingCli, setReleasingCli] = useState(false);
   const groupRef = useRef<HTMLDivElement | null>(null);
   const [menuPos, setMenuPos] = useState<{ left: number; top: number } | null>(null);
-
-  useEffect(() => {
-    if (state.preferredTargetId !== undefined) {
-      setPreferredId(state.preferredTargetId ?? null);
-    }
-  }, [state.preferredTargetId]);
+  const authScope = state.authScope || "local";
 
   const visible = canShowWorkspaceOpenIn({
     workspaceOpenIn: state.workspaceOpenIn,
@@ -261,33 +400,68 @@ export function WorkspaceOpenInControl({ state, className }: { state: WorkspaceO
     fetchTargetsRef.current = state.onFetchTargets;
   }, [state.onFetchTargets]);
 
+  const activeRoot = fetchedResult?.root || effectiveThread?.cwd || "";
+
+  useEffect(() => {
+    if (state.preferredTargetId !== undefined) {
+      setPreferredId(state.preferredTargetId ?? null);
+      return;
+    }
+    if (activeRoot) {
+      setPreferredId(readStoredOpenInPreference(authScope, activeRoot));
+    }
+  }, [activeRoot, authScope, state.preferredTargetId]);
+
   const threadContextKey = effectiveThread ? `${effectiveThread.id}::${effectiveThread.cwd ?? ""}::${effectiveThread.instanceId ?? ""}` : "";
 
-  // 当宿主仅传 onFetchTargets 而未预传 targets 时，按会话上下文静默预拉可用打开目标；无目标时保持彻底隐藏，不显示置灰占位按钮。
+  const loadTargetsNow = useCallback(
+    async (signal?: AbortSignal): Promise<readonly OpenInTargetItem[] | null> => {
+      const fetcher = fetchTargetsRef.current;
+      if (!fetcher) return state.targets ?? null;
+      setFetchLoading(true);
+      setFetchError(null);
+      try {
+        const res = await Promise.resolve(fetcher(signal));
+        if (signal?.aborted) return null;
+        const normalized = Array.isArray(res)
+          ? { root: effectiveThread?.cwd || "", targets: res }
+          : res && typeof res === "object" && Array.isArray((res as { targets?: unknown }).targets)
+            ? { root: (res as { root?: string }).root || effectiveThread?.cwd || "", targets: (res as { targets: readonly OpenInTargetItem[] }).targets }
+            : { root: effectiveThread?.cwd || "", targets: [] as readonly OpenInTargetItem[] };
+        setFetchedResult(normalized);
+        if (normalized.root && state.preferredTargetId === undefined) {
+          setPreferredId(readStoredOpenInPreference(authScope, normalized.root));
+        }
+        return normalized.targets;
+      } catch (err) {
+        if (signal?.aborted) return null;
+        setFetchError(err instanceof Error ? err.message : "加载应用列表失败");
+        return null;
+      } finally {
+        if (!signal?.aborted) setFetchLoading(false);
+      }
+    },
+    [authScope, effectiveThread?.cwd, state.preferredTargetId, state.targets],
+  );
+
+  // 当宿主仅传 onFetchTargets 而未预传 targets 时，按会话上下文静默预拉可用打开目标；加载中保留上次可用图标避免切换会话时按钮闪隐。
   useEffect(() => {
     if (!visible || state.targets !== undefined || !fetchTargetsRef.current) {
-      setFetchedTargets(null);
+      if (!visible) {
+        setFetchedResult(null);
+        setFetchError(null);
+        setFetchLoading(false);
+      }
       return;
     }
     const controller = new AbortController();
-    let active = true;
-    setFetchedTargets(null);
-    void Promise.resolve(fetchTargetsRef.current(controller.signal))
-      .then(list => {
-        if (!active || controller.signal.aborted) return;
-        setFetchedTargets(Array.isArray(list) ? list : []);
-      })
-      .catch(() => {
-        if (!active || controller.signal.aborted) return;
-        setFetchedTargets([]);
-      });
+    void loadTargetsNow(controller.signal);
     return () => {
-      active = false;
       controller.abort();
     };
-  }, [visible, state.targets, threadContextKey]);
+  }, [loadTargetsNow, state.targets, threadContextKey, visible]);
 
-  const rawTargets = fetchedTargets ?? state.targets ?? [];
+  const rawTargets = fetchedResult?.targets ?? state.targets ?? [];
   const filteredTargets = useMemo(
     () =>
       filterOpenInTargetsForInstance(rawTargets, {
@@ -339,16 +513,19 @@ export function WorkspaceOpenInControl({ state, className }: { state: WorkspaceO
             state.onNoticeError?.(normalized.error);
             return;
           }
-          setPreferredId(normalized.preferredTarget || target.target);
+          const nextPref = normalized.preferredTarget || target.target;
+          setPreferredId(nextPref);
+          if (activeRoot) writeStoredOpenInPreference(authScope, activeRoot, nextPref);
         } else {
           setPreferredId(target.target);
+          if (activeRoot) writeStoredOpenInPreference(authScope, activeRoot, target.target);
         }
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error || "无法打开工作区");
         state.onNoticeError?.(msg);
       }
     },
-    [state],
+    [activeRoot, authScope, state],
   );
 
   const handleActivateTarget = useCallback(
@@ -356,6 +533,8 @@ export function WorkspaceOpenInControl({ state, className }: { state: WorkspaceO
       setMenuOpen(false);
       const decision = resolveOpenInCliOccupancyDecision({
         targetId: target.target,
+        targetLabel: target.label,
+        occupancy: target.occupancy,
         externalWriter: effectiveThread?.externalWriter ?? null,
         elvesOwnsSession: state.elvesOwnsSession,
         sessionRunning: Boolean(effectiveThread?.running || effectiveThread?.hasActiveTurn || effectiveThread?.status === "running"),
@@ -365,7 +544,7 @@ export function WorkspaceOpenInControl({ state, className }: { state: WorkspaceO
         return;
       }
       if (decision.kind === "confirm_release") {
-        setPendingCliTarget(target);
+        setPendingCliDialog({ target, title: decision.title, message: decision.message });
         return;
       }
       void executeOpenTarget(target, false);
@@ -378,29 +557,40 @@ export function WorkspaceOpenInControl({ state, className }: { state: WorkspaceO
       setMenuOpen(nextOpen);
       if (nextOpen) {
         syncLeftAlignedPosition();
-        if (state.onFetchTargets) {
-          void state
-            .onFetchTargets()
-            .then(list => {
-              if (Array.isArray(list)) setFetchedTargets(list);
-            })
-            .catch(() => {});
+        if (fetchTargetsRef.current) {
+          void loadTargetsNow();
         }
       }
     },
-    [state, syncLeftAlignedPosition],
+    [loadTargetsNow, syncLeftAlignedPosition],
   );
 
-  // 用户要求：当无 workspaceOpenIn 能力或可用打开方式列表为空时彻底隐藏 Open in 按钮组，不显示置灰「打开」占位。
-  if (!visible || filteredTargets.length === 0 || !primaryTarget) return null;
+  // 用户要求：当无 workspaceOpenIn 能力，或服务端已确认可用打开方式为空且未发生加载错误时隐藏 Open in 按钮组；
+  // 切换会话加载中或加载失败时保持按钮可见，允许用户打开下拉重试，避免切会话先隐后显闪动。
+  if (!visible) return null;
+  if (filteredTargets.length === 0 && !fetchLoading && !fetchError) return null;
 
-  const menuItems: PopoverMenuItem[] = filteredTargets.map(target => ({
-    id: `open-in-${target.target}`,
-    label: target.label,
-    icon: renderOpenInTargetIcon(target, "size-[1em]"),
-    disabled: target.disabled === true,
-    onSelect: () => handleActivateTarget(target),
-  }));
+  const menuItems: PopoverMenuItem[] =
+    filteredTargets.length > 0
+      ? filteredTargets.map(target => ({
+          id: `open-in-${target.target}`,
+          label: target.label,
+          icon: renderOpenInTargetIcon(target, "size-[1em]", state.explorerIconFallback),
+          disabled: target.disabled === true,
+          onSelect: () => handleActivateTarget(target),
+        }))
+      : fetchLoading
+        ? [{ id: "open-in-loading", label: "正在加载可用应用…", disabled: true }]
+        : fetchError
+          ? [
+              {
+                id: "open-in-retry",
+                label: "重新加载应用列表",
+                icon: <Icon name="refresh" className="size-[1em] text-muted" />,
+                onSelect: () => void loadTargetsNow(),
+              },
+            ]
+          : [{ id: "open-in-empty", label: "未检测到可用应用", disabled: true }];
 
   return (
     <>
@@ -408,22 +598,28 @@ export function WorkspaceOpenInControl({ state, className }: { state: WorkspaceO
         ref={groupRef}
         data-slot="workspace-open-in"
         data-menu-left={menuPos ? String(Math.round(menuPos.left)) : undefined}
-        className={cn("workspace-open-in inline-flex h-8 shrink-0 items-center overflow-hidden rounded-[8px] border border-line bg-bg/60", className)}
+        className={cn(
+          "workspace-open-in inline-flex h-[28px] shrink-0 items-center gap-0 overflow-hidden rounded-[7px] border border-transparent bg-[color-mix(in_oklab,var(--text)_5%,transparent)] text-fg",
+          className,
+        )}
       >
         <Tooltip content={primaryTarget ? `在 ${primaryTarget.label} 中打开` : "打开方式"} delay={300}>
           <button
             type="button"
             data-action="open-in-primary"
             aria-label={primaryTarget ? `在 ${primaryTarget.label} 中打开` : "打开方式"}
-            disabled={!primaryTarget}
+            disabled={!primaryTarget && fetchLoading}
             onClick={() => {
               if (primaryTarget) handleActivateTarget(primaryTarget);
               else handleToggleMenu(true);
             }}
-            className="elves-focus-ring inline-flex h-full cursor-pointer items-center gap-1.5 border-0 bg-transparent px-2 text-[length:var(--control-font-size-sm,12px)] text-fg transition-colors hover:bg-hover disabled:cursor-not-allowed disabled:opacity-50"
+            className="workspace-open-in-primary elves-focus-ring inline-grid h-[26px] w-[30px] shrink-0 cursor-pointer place-items-center border-0 bg-transparent p-0 text-inherit transition-colors hover:enabled:bg-[color-mix(in_oklab,var(--text)_10%,transparent)] disabled:cursor-not-allowed disabled:opacity-50"
           >
-            {primaryTarget ? renderOpenInTargetIcon(primaryTarget, "size-[14px]") : <Icon name="externalLink" className="size-[14px]" />}
-            <span className="max-w-[84px] truncate">{primaryTarget ? primaryTarget.label : "打开"}</span>
+            {primaryTarget ? (
+              renderOpenInTargetIcon(primaryTarget, "size-[14px] text-[14px]", state.explorerIconFallback)
+            ) : (
+              <Icon name="externalLink" className="size-[14px]" />
+            )}
           </button>
         </Tooltip>
 
@@ -438,7 +634,7 @@ export function WorkspaceOpenInControl({ state, className }: { state: WorkspaceO
           popupAutoWidth={false}
           className="workspace-open-in-menu"
           items={menuItems}
-          emptyText="暂无可用打开方式"
+          emptyText="未检测到可用应用"
           trigger={
             <button
               type="button"
@@ -446,31 +642,36 @@ export function WorkspaceOpenInControl({ state, className }: { state: WorkspaceO
               aria-label="选择打开方式"
               aria-haspopup="menu"
               aria-expanded={menuOpen}
-              className="elves-focus-ring inline-flex h-full w-6 cursor-pointer items-center justify-center border-0 border-l border-line bg-transparent text-muted transition-colors hover:bg-hover hover:text-fg"
+              className="workspace-open-in-arrow elves-focus-ring inline-grid h-[26px] w-[14px] shrink-0 cursor-pointer place-items-center border-0 border-l border-[color-mix(in_srgb,var(--line)_48%,transparent)] bg-transparent p-0 text-inherit transition-colors hover:enabled:bg-[color-mix(in_oklab,var(--text)_10%,transparent)]"
             >
-              {/* 对齐 6072e9be6 features.css:555-556：Open in 下拉箭头固定 10px 并按 2.24 补偿描边，与左侧 14px 图标视觉线宽一致。 */}
-              <Icon name="chevronDown" size={10} strokeWidth={2.24} />
+              {/* 对齐 6072e9be6 features.css:555-557：Open in 下拉箭头固定 10px 并按 2.24 补偿描边，展开时旋转 180°。 */}
+              <Icon
+                name="chevronDown"
+                size={10}
+                strokeWidth={2.24}
+                className={cn("transition-transform duration-120 ease-out motion-reduce:transition-none", menuOpen && "rotate-180")}
+              />
             </button>
           }
         />
       </div>
 
       <ConfirmDialog
-        open={Boolean(pendingCliTarget)}
+        open={Boolean(pendingCliDialog)}
         onOpenChange={next => {
-          if (!next) setPendingCliTarget(null);
+          if (!next) setPendingCliDialog(null);
         }}
-        title="在终端中打开当前会话"
-        description="当前会话正由 Elves 持有。确认后将先关闭当前会话占用，再在终端中打开同一个会话。"
+        title={pendingCliDialog?.title ?? "在终端中打开当前会话"}
+        description={pendingCliDialog?.message ?? "当前会话正由 Elves 持有。确认后将先关闭当前会话占用，再在终端中打开同一个会话。"}
         confirmLabel="关闭占用并打开"
         cancelLabel="取消"
         confirmLoading={releasingCli}
         onConfirm={async () => {
-          if (!pendingCliTarget) return;
+          if (!pendingCliDialog) return;
           setReleasingCli(true);
           try {
-            await executeOpenTarget(pendingCliTarget, true);
-            setPendingCliTarget(null);
+            await executeOpenTarget(pendingCliDialog.target, true);
+            setPendingCliDialog(null);
           } finally {
             setReleasingCli(false);
           }

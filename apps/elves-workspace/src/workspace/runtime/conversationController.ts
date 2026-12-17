@@ -220,7 +220,9 @@ class ConversationControllerRuntime {
   }
 
   private commitLiveTailHistory(threadId: string, resp: HistoryReadResponse, switchToLiveTail: boolean): void {
-    const turnsData = Array.isArray(resp.data) ? resp.data : [];
+    // 对齐真实 Harness 后端（session_store::query_history_page ORDER BY turn_seq DESC）与基线 history.js:223：
+    // /api/read/history 返回倒序分页数组（最新轮次在前），客户端须 reverse 还原为时间正序。
+    const turnsData = Array.isArray(resp.data) ? [...resp.data].reverse() : [];
     // 遵守 AGENTS.md：历史快照写入前强制经由已确认消息防消失守卫对账，防止空快照或迟到快照抹除已确认消息
     const reconciled = this.deps.receiptStore.getState().reconcileOwnerTurns(this.getOwnerKey(threadId), turnsData, { knownTurnIds: resp.order ?? null });
     const live = this.deps.liveStore.getState();
@@ -313,7 +315,7 @@ class ConversationControllerRuntime {
     return this.withExclusiveRead("history-older", id, opts.signal, async ({ signal, isStale }) => {
       const resp = await this.deps.callJson<HistoryReadResponse>("/api/read/history", { threadId: id, cursor }, { signal });
       if (isStale()) return { ok: false, loadedCount: 0, hasOlder: Boolean(cursor) };
-      const olderTurns = Array.isArray(resp?.data) ? resp.data : [];
+      const olderTurns = Array.isArray(resp?.data) ? [...resp.data].reverse() : [];
       const live = this.deps.liveStore.getState();
       const olderCursor = resp?.nextCursor ?? null;
       const turns = mergeUniqueTurns(olderTurns, live.byThreadId[id]?.turns ?? []);

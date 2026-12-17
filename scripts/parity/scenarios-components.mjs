@@ -42,7 +42,7 @@ async function runComponentPage({ browser, mock, viewport, theme }, fn) {
 export const COMPONENT_DOMAIN = {
   group: 15,
   domain: "ui-components",
-  title: "独立组件与多主题色联动（按钮 / 输入框 / 表单控件）",
+  title: "独立组件与多主题色联动（按钮 / 输入框 / 表单控件 / Toast）",
   viewports: [VIEWPORTS.pc],
   themes: COMPONENT_THEMES,
   async capture({ browser, mock, viewport, theme, emitShot }) {
@@ -53,6 +53,7 @@ export const COMPONENT_DOMAIN = {
         await settleAndCapturePng(cdp, {
           clipSelectors: [".composer-area", ".composer", "form.composer"],
           clipPadding: 14,
+          clipMode: "first",
           collectStyleProbes: [
             { label: "composer-box", selectors: ["form.composer", ".composer"] },
             { label: "send-button", selectors: [".send-button", "button[aria-label='发送']", "button[aria-label='发送消息']"] },
@@ -69,10 +70,29 @@ export const COMPONENT_DOMAIN = {
         await settleAndCapturePng(cdp, {
           clipSelectors: ["form.composer", ".composer"],
           clipPadding: 12,
+          clipMode: "first",
           collectStyleProbes: [
             { label: "composer-box", selectors: ["form.composer", ".composer"] },
             { label: "send-button", selectors: [".send-button", "button[aria-label='发送']", "button[aria-label='发送消息']"] },
           ],
+        }),
+      );
+
+      // 1b. 普通顶部 Toast（点击消息气泡复制触发「已复制」，验证 --notice-bg / --notice-text / --notice-border 与尺寸阴影）
+      await cdp.eval(`(() => {
+        const copyBtn = document.querySelector("button[aria-label='复制用户消息'], button[aria-label='复制回复'], .message-copy-button");
+        if (!copyBtn) throw new Error("未找到消息复制按钮");
+        copyBtn.click();
+      })()`);
+      await waitForExpr(cdp, `Boolean(document.querySelector("#notice.visible, [data-toast-id][data-state='visible']"))`, { label: "普通顶部 Toast 弹入完成" });
+      await emitShot(
+        "component-toast-normal",
+        await settleAndCapturePng(cdp, {
+          settleMs: 320,
+          clipSelectors: ["#notice.visible", "[data-toast-id][data-state='visible']"],
+          clipPadding: 2,
+          clipMode: "first",
+          collectStyleProbes: [{ label: "toast-normal", selectors: ["#notice.visible", "[data-toast-id][data-state='visible']"] }],
         }),
       );
     });
@@ -91,6 +111,7 @@ export const COMPONENT_DOMAIN = {
         await settleAndCapturePng(cdp, {
           clipSelectors: [".scheduled-primary-button", "[data-testid='scheduled-tasks-page'] button[data-variant='primary']"],
           clipPadding: 16,
+          clipMode: "first",
           collectStyleProbes: [
             {
               label: "primary-button-page",
@@ -102,8 +123,9 @@ export const COMPONENT_DOMAIN = {
       await emitShot(
         "component-segmented-and-toolbar",
         await settleAndCapturePng(cdp, {
-          clipSelectors: [".scheduled-toolbar", "[data-testid='scheduled-tasks-page'] [role='tablist']"],
+          clipSelectors: [".scheduled-toolbar .ui-segmented", ".scheduled-toolbar [role='tablist']", "[data-testid='scheduled-tasks-page'] [role='tablist']"],
           clipPadding: 12,
+          clipMode: "first",
         }),
       );
     });
@@ -124,9 +146,9 @@ export const COMPONENT_DOMAIN = {
             ".remote-access-panel button.ui-button--primary",
             ".remote-access-panel button.primary",
             "[data-testid='remote-access-page'] button[data-variant='primary']",
-            "[data-testid='remote-access-page'] button[data-variant='secondary']",
           ],
           clipPadding: 18,
+          clipMode: "first",
           collectStyleProbes: [
             {
               label: "primary-button-card",
@@ -147,11 +169,13 @@ export const COMPONENT_DOMAIN = {
         "component-switch-and-inputs",
         await settleAndCapturePng(cdp, {
           clipSelectors: [
-            ".remote-access-panel input[type='checkbox']",
+            ".remote-access-panel .ui-switch",
             ".remote-access-panel [role='switch']",
+            ".remote-access-panel input[type='checkbox']",
             "[data-testid='remote-access-page'] [role='switch']",
           ],
           clipPadding: 20,
+          clipMode: "first",
           collectStyleProbes: [
             { label: "switch-control", selectors: [".remote-access-panel input[type='checkbox']", "[data-testid='remote-access-page'] [role='switch']"] },
           ],
@@ -167,6 +191,7 @@ export const COMPONENT_DOMAIN = {
         await settleAndCapturePng(cdp, {
           clipSelectors: [".appearance-card", "[data-testid='settings-section-general'] [data-workspace-surface='card']"],
           clipPadding: 12,
+          clipMode: "first",
           collectStyleProbes: [
             { label: "settings-card", selectors: [".appearance-card", "[data-testid='settings-section-general'] [data-workspace-surface='card']"] },
             {
@@ -189,6 +214,38 @@ export const COMPONENT_DOMAIN = {
         await settleAndCapturePng(cdp, {
           clipSelectors: [".appearance-card", "[data-testid='settings-section-appearance'] [data-workspace-surface='card']"],
           clipPadding: 12,
+          clipMode: "first",
+        }),
+      );
+    });
+
+    // 5. 错误顶部 Toast（常规设置写入失败触发「模拟故障：保存设置失败。」，验证方案 A 语义红 --notice-error-*）
+    await runComponentPage({ browser, mock, viewport, theme }, async cdp => {
+      await openSettingsFromShell(cdp, viewport);
+      mock.setState({ settingsModes: { sharedSettings: "error" } });
+      await clickLocator(cdp, {
+        selectors: [".appearance-card .select-trigger", "[data-testid='settings-section-general'] button[aria-haspopup='listbox']"],
+      });
+      await waitForExpr(cdp, `Boolean(document.querySelector("[role='listbox'] [role='option'], .select-menu .select-option"))`, {
+        label: "发送快捷键下拉选项就绪",
+      });
+      await cdp.eval(`(() => {
+        const options = [...document.querySelectorAll("[role='listbox'] [role='option'], .select-menu .select-option")];
+        const target = options.find(el => el.getAttribute("aria-selected") !== "true" && !el.classList.contains("selected") && !el.classList.contains("is-selected")) || options.at(-1);
+        if (!target) throw new Error("未找到可切换的设置选项");
+        target.click();
+      })()`);
+      await waitForExpr(cdp, `Boolean(document.querySelector("#notice.visible.error, [data-toast-id][data-variant='danger'][data-state='visible']"))`, {
+        label: "错误顶部 Toast 弹入完成",
+      });
+      await emitShot(
+        "component-toast-error",
+        await settleAndCapturePng(cdp, {
+          settleMs: 320,
+          clipSelectors: ["#notice.visible.error", "[data-toast-id][data-variant='danger'][data-state='visible']"],
+          clipPadding: 2,
+          clipMode: "first",
+          collectStyleProbes: [{ label: "toast-error", selectors: ["#notice.visible.error", "[data-toast-id][data-variant='danger'][data-state='visible']"] }],
         }),
       );
     });

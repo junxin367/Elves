@@ -688,7 +688,8 @@ export function createInstanceSettingsAdapter(client: SettingsHttpClient, ctx: I
       if (!force && !bypassFresh && entry.value && !entry.stale && Date.now() - entry.loadedAt < SETTINGS_FRESH_MS) {
         return entry.value;
       }
-      if (entry.request && (!force || entry.request.force)) {
+      // 绝不复用已被上一次调用中止的在途请求，避免二次重入（如 HooksSection 初始化选默认实例）复用到 AbortError 死锁在骨架屏。
+      if (entry.request && !entry.request.controller.signal.aborted && (!force || entry.request.force)) {
         return entry.request.promise;
       }
 
