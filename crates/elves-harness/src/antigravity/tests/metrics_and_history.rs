@@ -2,6 +2,7 @@
 
 use super::super::*;
 use super::helpers::*;
+use elves_protocol_types::TurnMut;
 
 fn complete_metrics_snapshot(turns: Vec<Value>) -> transcript_metrics::Snapshot {
     transcript_metrics::Snapshot {
@@ -602,6 +603,42 @@ async fn agy_metrics_reads_model_steps_while_running_without_replacing_messages(
     assert_eq!(first_metrics["steps"], 1);
     assert!(first_metrics["tokensPerSecond"].is_null());
     assert_eq!(first_metrics["cacheObservedAtMs"], 3000);
+    // 已落盘第一步 130，ACP 提前报告两步累计 280。重放及迟到的第一步都不能增记或回退。
+    let update = json!({"sessionUpdate":"usage_update","used":150,"size":1_048_576,
+        "_meta":{"antigravity":{"turnUsage":{"inputTokens":210,"cachedReadTokens":45,
+            "cachedWriteTokens":0,"outputTokens":25,"thoughtTokens":7,"totalTokens":280}}}});
+    ag.handle_session_update(AUDIT_THREAD_ID, &update).await;
+    ag.handle_session_update(AUDIT_THREAD_ID, &update).await;
+    ag.handle_session_update(
+        AUDIT_THREAD_ID,
+        &json!({"sessionUpdate":"usage_update",
+        "_meta":{"antigravity":{"turnUsage":{"inputTokens":100,"cachedReadTokens":20,
+        "outputTokens":10,"totalTokens":130}}}}),
+    )
+    .await;
+    let running = ag.conversation(AUDIT_THREAD_ID).await.unwrap();
+    let live = ag
+        .session_metrics_from_root(running.clone(), Some(dir.path().to_owned()))
+        .await
+        .unwrap();
+    assert_eq!(running.token_usage["last"]["totalTokens"], 150);
+    assert_eq!(live["turnTokens"], 280);
+    assert_eq!(live["totalTokens"], 280);
+    assert_eq!(live["inputTokens"], 255);
+    assert_eq!(live["cachedInputTokens"], 45);
+    assert_eq!(live["sessionTokens"]["reasoningTokens"], 7);
+    assert_eq!(live["_billingParts"][0]["inputTokens"], 210);
+    assert_eq!(live["_billingParts"][0]["outputTokens"], 25);
+    assert_eq!(live["_billingParts"][0]["cachedInputTokens"], 45);
+    assert!(live["tokensPerSecond"].is_null());
+    let priced = crate::session_metrics_cost::with_prices(
+        live,
+        &json!({
+            "test-model":{"input_cost_per_token":1.0,"output_cost_per_token":2.0,"cache_read_input_token_cost":0.5}
+        }),
+    );
+    assert_eq!(priced["billing"]["totalCostUsd"], 282.5);
+    assert_eq!(priced["billing"]["sessionTotalCostUsd"], 282.5);
     let mut completed = ag.conversation("antigravity-audit").await.unwrap();
     completed.turns[0]["_acpUsage"] = json!({
         "inputTokens":210,"cachedReadTokens":45,"outputTokens":25,"totalTokens":280
@@ -660,10 +697,210 @@ async fn agy_metrics_reads_model_steps_while_running_without_replacing_messages(
     assert!(saved.active());
     assert_eq!(saved.turns[0]["items"].as_array().unwrap().len(), 1);
     assert_eq!(saved.turns[0]["items"][0]["id"], "live-user");
-    assert!(
-        saved.turns[0]["_acpUsage"].is_null(),
-        "统计读取不写回正文或伪造完成状态"
+    assert_eq!(
+        saved.turns[0]["_acpUsage"], running.turns[0]["_acpUsage"],
+        "统计读取不覆盖原生流式快照或伪造完成状态"
     );
+}
+
+#[tokio::test]
+async fn agy_turn_usage_pump_commits_last_snapshot_before_cancel_receipt() {
+    let script = r#"if(q.method==="session/prompt"){
+        const send=update=>console.log(JSON.stringify({jsonrpc:"2.0",method:"session/update",params:{sessionId:q.params.sessionId,update}}));
+        send({sessionUpdate:"agent_message_chunk",content:{type:"text",text:"partial"}});
+        for (const totalTokens of [130,280,280]) {
+            const turnUsage={inputTokens:totalTokens-30,outputTokens:10,cachedReadTokens:20,totalTokens};
+            send({sessionUpdate:"usage_update",used:150,size:1000,_meta:{antigravity:{turnUsage}}});
+        }
+        console.log(JSON.stringify({id:q.id,result:{stopReason:"cancelled",usage:{size:1000}}}));
+    }else console.log(JSON.stringify({id:q.id,result:{}}));"#;
+    let (dir, ag, _auth, rt) = audit_fixture(script, false, true).await;
+    ag.dispatch_turn(
+        AUDIT_THREAD_ID,
+        &rt,
+        &json!({"prompt":"first","clientUserMessageId":"live-test"}),
+    )
+    .await
+    .unwrap();
+    wait_until_inactive(&ag, AUDIT_THREAD_ID, AUDIT_ACTION_TIMEOUT).await;
+    rt.client.close().await;
+    let reopened = Antigravity::open_for_test(dir.path()).unwrap();
+    let c = reopened.conversation(AUDIT_THREAD_ID).await.unwrap();
+    assert_eq!(c.turns[0]["status"], "interrupted");
+    assert_eq!(c.turns[0]["_acpUsage"]["totalTokens"], 280);
+    assert_eq!(c.token_usage["last"]["totalTokens"], 150);
+}
+
+#[tokio::test]
+async fn agy_turn_usage_survives_cancel_or_disconnect_without_a_final_bill() {
+    for (result, status) in [
+        (Ok(json!({"stopReason":"cancelled"})), "interrupted"),
+        (Err(anyhow::anyhow!("connection closed")), "failed"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let ag = Antigravity::open_for_test(dir.path()).unwrap();
+        let mut c = test_conversation(AUDIT_THREAD_ID, "audit", missing_agy_env_config(dir.path()));
+        c.model = "gemini-4-neon-high".into();
+        c.active_turn_id = Some("turn-1".into());
+        c.turns.push(
+            json!({"id":"turn-1","status":"inProgress","turnStartedAtMs":1000,
+            "items":[{"type":"userMessage","content":[{"type":"text","text":"first"}]}]}),
+        );
+        ag.saved
+            .lock()
+            .await
+            .conversations
+            .insert(AUDIT_THREAD_ID.into(), c);
+        let mut update = json!({"sessionUpdate":"usage_update","used":24_397,"size":1_048_576,
+            "_meta":{"antigravity":{"turnUsage":{"inputTokens":24_372,"outputTokens":25,
+                "cachedReadTokens":0,"cachedWriteTokens":0,"thoughtTokens":23,"totalTokens":24_397}}}});
+        ag.handle_session_update(AUDIT_THREAD_ID, &update).await;
+        let first = ag.conversation(AUDIT_THREAD_ID).await.unwrap();
+        assert_eq!(first.turns[0]["_acpUsage"]["totalTokens"], 24_397);
+        update["used"] = json!(12_000);
+        update["_meta"]["antigravity"]["turnUsage"] = json!({"inputTokens":25_000,"cachedReadTokens":10_000,
+            "cachedWriteTokens":300,"outputTokens":200,"thoughtTokens":100,"totalTokens":35_500});
+        ag.handle_session_update(AUDIT_THREAD_ID, &update).await;
+        ag.finish_turn(AUDIT_THREAD_ID, "turn-1", result).await;
+        update["_meta"]["antigravity"]["turnUsage"] = json!({"inputTokens":45_000,"outputTokens":5,"cachedReadTokens":0,"totalTokens":45_005});
+        ag.handle_session_update(AUDIT_THREAD_ID, &update).await;
+        assert_eq!(
+            ag.conversation(AUDIT_THREAD_ID).await.unwrap().turns[0]["_acpUsage"]["totalTokens"],
+            35_500
+        );
+        let reopened = Antigravity::open_for_test(dir.path()).unwrap();
+        let saved = reopened.conversation(AUDIT_THREAD_ID).await.unwrap();
+        assert_eq!(saved.turns[0]["status"], status);
+        assert_eq!(saved.token_usage["last"]["totalTokens"], 12_000);
+        let metrics = reopened
+            .session_metrics_from_root(saved.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(metrics["turnTokens"], 35_500);
+        assert_eq!(metrics["inputTokens"], 35_300);
+        assert_eq!(metrics["outputTokens"], 200);
+        assert_eq!(metrics["_billingParts"][0]["cacheWriteTokens"], 300);
+        assert_eq!(metrics["_billingParts"][0]["inputTokens"], 25_000);
+        assert!(
+            metrics["totalTokens"].is_null(),
+            "没有完整历史不能推算会话总量"
+        );
+        let priced = crate::session_metrics_cost::with_prices(
+            metrics,
+            &json!({
+                "gemini-4-neon":{"input_cost_per_token":1.0,"output_cost_per_token":2.0,
+                    "cache_read_input_token_cost":0.5,"cache_creation_input_token_cost":3.0}
+            }),
+        );
+        assert_eq!(priced["billing"]["totalTokens"], 35_500);
+        assert!(
+            priced["billing"]["totalCostUsd"].is_null(),
+            "写入没有 TTL 时不猜价格"
+        );
+        let path = transcript_logs_dir(dir.path(), "audit").join("transcript_full.jsonl");
+        std::fs::write(path, concat!(
+            "{\"type\":\"USER_INPUT\",\"step_index\":0,\"created_at\":\"1970-01-01T00:00:01Z\",\"content\":\"first\"}\n",
+            "{\"type\":\"PLANNER_RESPONSE\",\"step_index\":1,\"created_at\":\"1970-01-01T00:00:01Z\",\"input_tokens\":24372,\"cache_read_tokens\":0,\"output_tokens\":25}\n"
+        )).unwrap();
+        let delayed = reopened
+            .session_metrics_from_root(saved, Some(dir.path().to_owned()))
+            .await
+            .unwrap();
+        assert_eq!(delayed["turnTokens"], 35_500);
+        assert_eq!(
+            delayed["totalTokens"], 35_500,
+            "中断后不能用迟到的第一步覆盖最后确认值"
+        );
+    }
+}
+
+#[tokio::test]
+async fn agy_turn_usage_rejects_ambiguous_or_malformed_frames_and_preserves_legacy_updates() {
+    let (_dir, ag, _auth, rt) = audit_fixture(AUDIT_ACCEPT, true, true).await;
+    let update = json!({"sessionUpdate":"usage_update","used":40,"size":1000,
+        "_meta":{"antigravity":{"turnUsage":{"inputTokens":90,"cachedReadTokens":5,"outputTokens":5,"totalTokens":100}}}});
+    {
+        let mut saved = ag.saved.lock().await;
+        let turn = &mut saved.conversations.get_mut(AUDIT_THREAD_ID).unwrap().turns[0];
+        turn["items"] = json!([{"type":"userMessage"},{"type":"userMessage"}]);
+    }
+    ag.handle_session_update(AUDIT_THREAD_ID, &update).await;
+    {
+        let mut saved = ag.saved.lock().await;
+        let turn = &mut saved.conversations.get_mut(AUDIT_THREAD_ID).unwrap().turns[0];
+        assert!(turn["_acpUsage"].is_null());
+        turn["items"] = json!([{"type":"userMessage"}]);
+        TurnMut::new(turn).set_pending_prompts(2);
+    }
+    ag.handle_session_update(AUDIT_THREAD_ID, &update).await;
+    {
+        let mut saved = ag.saved.lock().await;
+        let turn = &mut saved.conversations.get_mut(AUDIT_THREAD_ID).unwrap().turns[0];
+        assert!(turn["_acpUsage"].is_null());
+        TurnMut::new(turn).set_pending_prompts(1);
+    }
+    ag.handle_session_update(
+        AUDIT_THREAD_ID,
+        &json!({"sessionUpdate":"usage_update",
+        "inputTokens":20,"outputTokens":2,"cachedReadTokens":0,"totalTokens":22}),
+    )
+    .await;
+    assert_eq!(
+        ag.conversation(AUDIT_THREAD_ID).await.unwrap().turns[0]["_acpUsage"]["totalTokens"],
+        22
+    );
+    ag.handle_session_update(AUDIT_THREAD_ID, &update).await;
+    for (key, bad) in [
+        ("inputTokens", json!(-1)),
+        ("totalTokens", json!(102)),
+        ("outputTokens", json!(9_007_199_254_740_992_u64)),
+    ] {
+        let mut invalid = update.clone();
+        invalid["_meta"]["antigravity"]["turnUsage"][key] = bad;
+        ag.handle_session_update(AUDIT_THREAD_ID, &invalid).await;
+    }
+    ag.handle_session_update(
+        AUDIT_THREAD_ID,
+        &json!({"sessionUpdate":"usage_update","used":0,"size":1000}),
+    )
+    .await;
+    let c = ag.conversation(AUDIT_THREAD_ID).await.unwrap();
+    assert_eq!(c.turns[0]["_acpUsage"]["totalTokens"], 100);
+    assert_eq!(c.token_usage["last"]["totalTokens"], 0);
+    let message = ag
+        .saved
+        .lock()
+        .await
+        .conversations
+        .get_mut(AUDIT_THREAD_ID)
+        .unwrap()
+        .remote_queue
+        .enqueue(
+            json!({"prompt":"more","clientUserMessageId":"second"}),
+            now_ms(),
+        );
+    ag.confirm_steering_message(
+        AUDIT_THREAD_ID,
+        "audit",
+        "turn-1",
+        &message,
+        steering::SteeringConfirmMode::Direct {
+            require_active: true,
+            confirm_by: "test",
+        },
+    )
+    .await
+    .unwrap();
+    ag.handle_session_update(AUDIT_THREAD_ID, &update).await;
+    let steered = ag.conversation(AUDIT_THREAD_ID).await.unwrap();
+    rt.client.close().await;
+    let metrics =
+        projection::compute_session_metrics(steered.turns.as_arcs(), &Value::Null, "", 100);
+    assert!(
+        metrics["turnTokens"].is_null(),
+        "追加引导后先前快照不能冒充整轮"
+    );
+    assert!(metrics["totalTokens"].is_null());
 }
 
 #[test]
@@ -1047,6 +1284,9 @@ async fn agy_compaction_failure_preserves_native_error_and_history() {
             .enqueue(json!({"clientUserMessageId":"later","prompt":"queued"}), 1);
     }
     ag.handle_session_update(AUDIT_THREAD_ID, &json!({"sessionUpdate":"usage_update","totalTokens":500_000,"inputTokens":499_000,"outputTokens":1_000})).await;
+    ag.handle_session_update(AUDIT_THREAD_ID, &json!({"sessionUpdate":"usage_update","size":1_048_576,
+        "_meta":{"antigravity":{"turnUsage":{"inputTokens":100,"cachedReadTokens":0,"outputTokens":10,"totalTokens":110}}}})).await;
+    assert!(ag.conversation(AUDIT_THREAD_ID).await.unwrap().turns[0]["_acpUsage"].is_null());
     let result = rt
         .client
         .session_prompt("audit", vec![json!({"type":"text","text":"/compact"})])
@@ -1734,6 +1974,18 @@ async fn finish_turn_preserves_last_context_usage_instead_of_overwriting_with_tu
         ag.saved.lock().await.conversations.insert(id.into(), conv);
     }
 
+    // 流式快照不必携带上下文；正常结束时由最终回执校正（包括向下校正），不是相加或取大值。
+    ag.handle_session_update(
+        id,
+        &json!({"sessionUpdate":"usage_update",
+        "_meta":{"antigravity":{"turnUsage":{"inputTokens":1_800_000,"cachedReadTokens":0,
+        "outputTokens":123,"totalTokens":1_800_123}}}}),
+    )
+    .await;
+    assert_eq!(
+        ag.conversation(id).await.unwrap().turns[0]["_acpUsage"]["totalTokens"],
+        1_800_123
+    );
     // 模拟多步轮次结束：PromptResponse.usage 返回整轮 5 步总和 1,727,496（不含 used/size）。
     ag.finish_turn(
         id,

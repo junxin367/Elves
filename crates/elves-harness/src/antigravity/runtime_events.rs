@@ -5,6 +5,63 @@ use elves_protocol_types::{ItemRef, TurnMut, TurnRef};
 use super::*;
 use crate::queue_input::publish_queue_changed;
 
+fn record_usage_update(turn: &mut Value, update: &Value, model: &str, active: bool, now: u64) {
+    let tr = TurnRef::new(turn);
+    let previous = tr.acp_usage().unwrap_or(&Value::Null);
+    let nested = &update["_meta"]["antigravity"]["turnUsage"];
+    let mut actual = if nested.is_object() {
+        // OPT-033：turnUsage 是当前 prompt 的快照，不逐帧相加。回放、被动唤醒、
+        // 多个 prompt 共享轮次时没有唯一归属，只采用原生逐调用账本。
+        if !active
+            || turn["status"] != "inProgress"
+            || is_inherited_turn(turn)
+            || is_manual_compact_turn(turn)
+            || tr.pending_prompts_opt().unwrap_or(1) != 1
+            || tr.agy_prompt_usage_responses().unwrap_or(0) > 0
+            || !(single_prompt_input(turn) || tr.has_pending_user_item())
+        {
+            return;
+        }
+        let Some(mut snapshot) = transcript_metrics::turn_usage_snapshot(nested) else {
+            return;
+        };
+        let previous_snapshot = tr
+            .pending_user_item()
+            .map(|item| &item["turnUsage"])
+            .unwrap_or(previous);
+        if previous_snapshot["source"] == "turn-usage"
+            && previous_snapshot["totalTokens"].as_u64() >= snapshot["totalTokens"].as_u64()
+        {
+            return;
+        }
+        snapshot["source"] = json!("turn-usage");
+        snapshot["turnId"] = turn["id"].clone();
+        snapshot["promptScope"] = json!("single");
+        snapshot
+    } else if (update["inputTokens"].is_u64() || update["outputTokens"].is_u64())
+        && !matches!(previous["source"].as_str(), Some("prompt" | "turn-usage"))
+    {
+        // 旧版顶层明细仅代表单步，纯 used / size 通知不改本轮用量。
+        let mut step = update.clone();
+        step["source"] = json!("usage-update");
+        step
+    } else {
+        return;
+    };
+    actual["lastObservedAtMs"] = json!(now);
+    actual["model"] = json!(model);
+    let mut tm = TurnMut::new(turn);
+    // 未确认前跟随内部待发条目暂存，不进入统计或正文；拒绝时由原有清理路径一起丢弃。
+    if actual["source"] == "turn-usage"
+        && let Some(mut item) = tm.clear_pending_user_item()
+    {
+        item["turnUsage"] = actual;
+        tm.set_pending_user_item(item);
+    } else {
+        tm.set_acp_usage(actual);
+    }
+}
+
 struct SubagentCardMutation<R> {
     changed: bool,
     emit_positions: Vec<(usize, usize)>,
@@ -483,6 +540,10 @@ impl Antigravity {
             {
                 c.permission_mode = Some(mode);
             }
+            if update["sessionUpdate"] == "usage_update" && !c.compacting() {
+                let active = c.active_turn_id.as_deref() == turn_id.as_str() && turn_id.is_string();
+                record_usage_update(&mut c.turns[idx], update, &c.model, active, now);
+            }
             if let Some(usage) = effect.token_usage {
                 // `usage_update` 标志着前序模型步骤刚结算、原生即将写出最新转录；
                 // 立即唤醒该轮待生效引导的后台晋升观察器，抢在下一步首包到达前原地转正引导消息。
@@ -505,7 +566,6 @@ impl Antigravity {
                         c.context_updated_at_ms = now;
                     }
                 }
-                // 仅当通知携带真实输入/输出 Token 明细时更新 `_acpUsage`；纯上下文窗口通知（`{used, size}`）不得将轮次 Token 置零。
                 if let Some(used) = update["used"].as_u64() {
                     let turn = &mut c.turns[idx];
                     let mut turn_mut = TurnMut::new(turn);
@@ -520,14 +580,6 @@ impl Antigravity {
                         }
                         observations.push(json!({"tokens":used,"atMs":now}));
                     }
-                }
-                if update["inputTokens"].is_u64() || update["outputTokens"].is_u64() {
-                    let mut actual = update.clone();
-                    actual["lastObservedAtMs"] = json!(now);
-                    actual["model"] = json!(c.model);
-                    actual["source"] = json!("usage-update");
-                    // 原生缺少缓存字段时保留未知；不能把 normalizer 的占位零写入计费明细。
-                    TurnMut::new(&mut c.turns[idx]).set_acp_usage(actual);
                 }
                 usage_context = Some((
                     c.model.clone(),

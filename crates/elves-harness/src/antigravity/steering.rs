@@ -1164,6 +1164,14 @@ impl Antigravity {
                     items.push(item.clone());
                 }
             }
+            // OPT-033：只有引导实际接收后，旧 prompt 的快照才不再覆盖整轮；等待逐调用转录合并。
+            if inserted
+                && TurnRef::new(turn)
+                    .acp_usage()
+                    .is_some_and(|u| u["source"] == "turn-usage")
+            {
+                TurnMut::new(turn).set_acp_usage(Value::Null);
+            }
             if TurnRef::new(turn).side_boundary_steering_id() == Some(message.id.as_str()) {
                 TurnMut::new(turn).clear_side_boundary_steering_id();
             }

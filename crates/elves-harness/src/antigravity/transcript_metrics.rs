@@ -77,12 +77,52 @@ pub(crate) fn input(usage: &Value) -> Option<u64> {
     if usage.get("uncachedInputTokens").is_some() {
         Some(input)
     } else {
-        input.checked_add(
+        let read = input.checked_add(
             usage["cachedReadTokens"]
                 .as_u64()
                 .or_else(|| usage["cachedInputTokens"].as_u64())?,
-        )
+        )?;
+        let write = usage["cachedWriteTokens"].as_u64().unwrap_or(0);
+        // ACP 不同来源可能已将写入算入输入。只在原生总量明确包含额外写入时再加一次。
+        if write > 0
+            && read.checked_add(usage["outputTokens"].as_u64()?)?
+                == usage["totalTokens"].as_u64()?
+        {
+            Some(read)
+        } else {
+            read.checked_add(write)
+        }
     }
+}
+
+/// OPT-033：只收 ACP 原生用量字段，不能信任嵌套对象自带的来源、模型、计费项或轮次身份。
+pub(super) fn turn_usage_snapshot(raw: &Value) -> Option<Value> {
+    let mut snapshot = json!({});
+    for key in [
+        "inputTokens",
+        "outputTokens",
+        "cachedReadTokens",
+        "cachedWriteTokens",
+        "thoughtTokens",
+        "totalTokens",
+    ] {
+        if !raw[key].is_null() {
+            snapshot[key] = json!(elves_core::valid_safe_int(raw.get(key))?);
+        }
+    }
+    let input = snapshot["inputTokens"].as_u64()?;
+    let output = snapshot["outputTokens"].as_u64()?;
+    let total = snapshot["totalTokens"].as_u64()?;
+    if input.checked_add(output)? > total
+        || snapshot["thoughtTokens"]
+            .as_u64()
+            .is_some_and(|n| n > output)
+        || (snapshot["cachedReadTokens"].is_u64()
+            && self::input(&snapshot)?.checked_add(output)? != total)
+    {
+        return None;
+    }
+    Some(snapshot)
 }
 
 /// 全文投影与增量采集共用字段口径：缺字段不补零，输入包含缓存，思考不重复计入输出。
@@ -116,13 +156,15 @@ pub(super) fn planner_usage(entry: &Value) -> Value {
     })
 }
 
-/// 将已确认单轮范围的 ACP `prompt` 汇总（`source == "prompt" && promptScope == "single"`）转为单条计费项，
+/// 将已确认单轮范围的 ACP 实时或最终汇总转为单条计费项，
 /// 供整会话累计（`add_session_bill`）与本轮计费（`projection.rs`）统一复用：
 /// - 要求模型非空、缓存读不超过总输入且分项之和严格等于合计，否则不参与计价；
 /// - 汇总跨多次调用，单次 `contextTokens` 显式置 `Null`；按用户要求（2026-12-09），阶梯价型号在
 ///   `session_metrics_cost::part_rate` 中统一按基础档（未超阈值普通价）估算，不再将本轮或累计金额置空为 `—`。
 pub(super) fn prompt_billing_part(usage: &Value) -> Option<Value> {
-    if usage["source"] != "prompt" || usage["promptScope"] != "single" {
+    if !matches!(usage["source"].as_str(), Some("prompt" | "turn-usage"))
+        || usage["promptScope"] != "single"
+    {
         return None;
     }
     let tokens = total(usage)?;
@@ -150,6 +192,11 @@ pub(super) fn prompt_billing_part(usage: &Value) -> Option<Value> {
         true,
         &Value::Null,
     );
+    if let Some(write) = usage["cachedWriteTokens"].as_u64().filter(|n| *n > 0) {
+        // 未提供 TTL，只列真实写入量，不猜测 5 分钟或 1 小时价格。
+        part["inputTokens"] = json!(input_total.checked_sub(cached)?.checked_sub(write)?);
+        part["cacheWriteTokens"] = json!(write);
+    }
     part["contextTokens"] = Value::Null;
     Some(part)
 }

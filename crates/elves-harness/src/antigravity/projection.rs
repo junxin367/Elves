@@ -1212,9 +1212,12 @@ pub(crate) fn apply_session_update(turn: &mut Value, update: &Value, now_ms: u64
             {
                 crate::generation_metrics::update_turn(turn, |timing| timing.boundary());
             }
-            if let Some(usage) = normalize_usage_update(update) {
-                effect.token_usage = Some(usage);
-            }
+            // turnUsage 是本轮累计；携带它的通知只能用顶层 used / size 更新单次上下文圆环。
+            effect.token_usage = if update["_meta"]["antigravity"]["turnUsage"].is_object() {
+                normalize_context_usage_from_prompt(update)
+            } else {
+                normalize_usage_update(update)
+            };
         }
         "session_info_update" => {
             if let Some(title) = update["title"]

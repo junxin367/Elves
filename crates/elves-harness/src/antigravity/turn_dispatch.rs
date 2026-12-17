@@ -957,9 +957,19 @@ impl Antigravity {
             {
                 return;
             }
-            let Some(item) = TurnMut::new(turn).clear_pending_user_item() else {
+            let Some(mut item) = TurnMut::new(turn).clear_pending_user_item() else {
                 return;
             };
+            // OPT-033：收到原生接收证据才认领提前到达的快照，内部统计字段不能写入消息正文。
+            if let Some(usage) = item
+                .as_object_mut()
+                .and_then(|item| item.remove("turnUsage"))
+                && usage["turnId"] == turn["id"]
+                && TurnRef::new(turn).pending_prompts() == 1
+                && !TurnRef::new(turn).items().any(|i| i.is_type("userMessage"))
+            {
+                TurnMut::new(turn).set_acp_usage(usage);
+            }
             let injected_side_boundary = TurnMut::new(turn)
                 .clear_side_boundary_injected()
                 .and_then(|v| v.as_bool())
@@ -1313,24 +1323,30 @@ impl Antigravity {
         if let Some(mut u) = prompt_usage
             && projection::normalize_usage_update(&u).is_some()
         {
-            u["lastObservedAtMs"] = json!(now);
-            u["source"] = json!("prompt");
-            u["turnId"] = turn["id"].clone();
             // UI-002：只给已确认单次 prompt 的最终回执授予本轮覆盖，旧存量数字和
             // 多 prompt 共用轮次均不能靠取最大值冒充全轮；后者等待原生逐调用账本。
             let single = TurnRef::new(turn).agy_prompt_usage_responses() == Some(1)
-                && turn["items"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|i| i["type"] == "userMessage")
-                    .count()
-                    == 1;
-            u["promptScope"] = json!(if single { "single" } else { "unknown" });
-            if !c.model.is_empty() {
-                u["model"] = json!(c.model);
+                && single_prompt_input(turn);
+            // OPT-033：停止或断连时可能只有窗口或空用量，不能抹掉最后已结算的明细。
+            let live = TurnRef::new(turn)
+                .acp_usage()
+                .filter(|u| u["source"] == "turn-usage");
+            if live.is_none()
+                || (single
+                    && transcript_metrics::turn_usage_snapshot(&u).is_some()
+                    && (!interrupted
+                        || transcript_metrics::total(&u)
+                            >= live.and_then(transcript_metrics::total)))
+            {
+                u["lastObservedAtMs"] = json!(now);
+                u["source"] = json!("prompt");
+                u["turnId"] = turn["id"].clone();
+                u["promptScope"] = json!(if single { "single" } else { "unknown" });
+                if !c.model.is_empty() {
+                    u["model"] = json!(c.model);
+                }
+                TurnMut::new(turn).set_acp_usage(u.clone());
             }
-            TurnMut::new(turn).set_acp_usage(u.clone());
             // PromptResponse.usage 是整轮所有模型调用的累计总和，不能覆盖单次请求上下文占用 c.token_usage.last；
             // 仅当原生明确提供上下文占用（used）或窗口容量（size）时才更新上下文视图并广播。
             if let Some(normalized) = projection::normalize_context_usage_from_prompt(&u) {

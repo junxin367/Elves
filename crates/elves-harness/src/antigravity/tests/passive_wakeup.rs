@@ -147,9 +147,16 @@ async fn passive_wakeup_enters_active_guards_send_and_steer_and_settles_on_yield
     .unwrap();
     ag.handle_session_update(
         tid,
-        &json!({ "sessionUpdate": "usage_update", "used": 2000, "size": 1000000 }),
+        &json!({ "sessionUpdate": "usage_update", "used": 2000, "size": 1000000,
+            "_meta":{"antigravity":{"turnUsage":{"inputTokens":2100,"cachedReadTokens":0,
+                "outputTokens":10,"totalTokens":2110}}} }),
     )
     .await;
+    assert_eq!(
+        ag.conversation(tid).await.unwrap().turns[0]["_acpUsage"],
+        active_conv.turns[0]["_acpUsage"],
+        "原生被动唤醒的用量不能归入已结束的主轮"
+    );
     tokio::time::sleep(Duration::from_millis(160)).await;
     assert!(
         ag.conversation(tid).await.unwrap().active(),

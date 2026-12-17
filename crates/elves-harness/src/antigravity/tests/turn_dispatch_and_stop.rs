@@ -170,9 +170,14 @@ async fn audit_unsupported_steering_preserves_running_turn() {
     assert_eq!(c.remote_queue.messages.len(), 1);
 }
 
+const EARLY_USAGE: &str = r#"if(q.method==="session/prompt") console.log(JSON.stringify({method:"session/update",params:{sessionId:"audit",update:{
+    sessionUpdate:"usage_update",used:23,size:1000,_meta:{antigravity:{
+        turnUsage:{inputTokens:20,cachedReadTokens:0,outputTokens:3,totalTokens:23}}}}}}));"#;
+
 #[tokio::test]
 async fn audit_rejected_send_does_not_insert_user_message() {
-    let (_dir, ag, _auth, rt) = audit_fixture(AUDIT_REJECT, false, true).await;
+    let script = format!("{EARLY_USAGE}{AUDIT_REJECT}");
+    let (_dir, ag, _auth, rt) = audit_fixture(&script, false, true).await;
     let result = ag
         .dispatch_turn(
             AUDIT_THREAD_ID,
@@ -186,6 +191,10 @@ async fn audit_rejected_send_does_not_insert_user_message() {
     let c = ag.conversation("antigravity-audit").await.unwrap();
     rt.client.close().await;
     assert!(result.is_err());
+    assert!(
+        c.turns[0]["_acpUsage"].is_null(),
+        "用量先到不能替代发送回执"
+    );
     assert!(
         c.turns
             .iter()
@@ -216,7 +225,7 @@ async fn audit_send_confirms_on_native_activity_before_completion() {
             console.log(JSON.stringify({method:"session/update",params:{sessionId:"audit",update:{
                 sessionUpdate:"agent_message_chunk",content:{type:"text",text:"native"}}}}));
         } else {console.log(JSON.stringify({id:q.id,result:{}}));}"#;
-    let (_dir, ag, _auth, rt) = audit_fixture(script, false, true).await;
+    let (_dir, ag, _auth, rt) = audit_fixture(&format!("{EARLY_USAGE}{script}"), false, true).await;
     let result = tokio::time::timeout(
         AUDIT_ACTION_TIMEOUT,
         ag.dispatch_turn(
@@ -231,6 +240,8 @@ async fn audit_send_confirms_on_native_activity_before_completion() {
     assert!(result.unwrap().is_ok());
     assert!(c.active());
     assert_eq!(c.turns[0]["items"][0]["clientId"], "direct-1");
+    assert!(c.turns[0]["items"][0].get("turnUsage").is_none());
+    assert_eq!(c.turns[0]["_acpUsage"]["totalTokens"], 23);
 }
 
 // 用户要求（AGY-009）：同一条原生回复不得因轮次先收尾而被拆成两条助手消息，否则 Markdown 链接会被切成两段。
@@ -679,6 +690,16 @@ async fn audit_send_state_does_not_confirm_placeholders_or_uncertain_queue() {
     assert_eq!(queued["deliveryState"], "queued");
     assert_eq!(queued["confirmed"], true);
     assert!(queued["queuedMessages"].is_array());
+    ag.handle_session_update(id, &json!({"sessionUpdate":"usage_update",
+        "_meta":{"antigravity":{"turnUsage":{"inputTokens":20,"cachedReadTokens":0,"outputTokens":3,"totalTokens":23}}}})).await;
+    let c = ag.conversation(id).await.unwrap();
+    let metrics =
+        projection::compute_session_metrics(c.turns.as_arcs(), &Value::Null, "", now_ms());
+    assert!(metrics["turnTokens"].is_null());
+    assert_eq!(
+        ag.queue_send_state(&query("unwritten")).await.unwrap()["confirmed"],
+        false
+    );
     rt.client.close().await;
 }
 

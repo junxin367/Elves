@@ -1014,25 +1014,34 @@ pub(super) fn match_usage_turns<T: std::borrow::Borrow<Value>>(
     matched
 }
 
+pub(super) fn single_prompt_input(turn: &Value) -> bool {
+    TurnRef::new(turn)
+        .items()
+        .filter(|i| i.is_type("userMessage"))
+        .take(2)
+        .count()
+        == 1
+}
+
 pub(super) fn usage_can_lead_transcript(turn: &Value) -> bool {
     let usage = TurnRef::new(turn).acp_usage().unwrap_or(&Value::Null);
     if usage["source"] == "transcript"
         || usage["source"] == "usage-update"
         || usage["promptScope"] == "unknown"
+        || !single_prompt_input(turn)
     {
         return false;
     }
-    let inputs = turn["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|i| i["type"] == "userMessage")
-        .count();
-    inputs == 1
-        && (turn["status"] == "inProgress"
-            || (usage["source"] == "prompt"
-                && usage["promptScope"] == "single"
-                && usage["turnId"] == turn["id"]))
+    // 只有同一输入的累计快照可领先尚未刷盘的调用；中断后仍保留最后一次确认值。
+    if usage["source"] == "turn-usage" {
+        return usage["promptScope"] == "single"
+            && usage["turnId"] == turn["id"]
+            && TurnRef::new(turn).pending_prompts() <= 1;
+    }
+    turn["status"] == "inProgress"
+        || (usage["source"] == "prompt"
+            && usage["promptScope"] == "single"
+            && usage["turnId"] == turn["id"])
 }
 
 pub(super) fn sync_turn_usage_from_transcript<
