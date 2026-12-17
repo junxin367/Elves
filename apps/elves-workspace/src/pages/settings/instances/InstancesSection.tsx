@@ -781,7 +781,9 @@ export function InstancesSection(props: InstancesSectionProps) {
         onOpenApiSettings={ctrl.openApiSubpage}
         onStartLogin={() => void auth.startLogin(s.selectedId, false)}
         onStartLogout={() => {
-          if (canOperateIdentity && s.selectedId) auth.requestLogout(s.selectedId, currentInstance?.label || s.selectedId);
+          if (canOperateIdentity && s.selectedId) {
+            auth.requestLogout(s.selectedId, currentInstance?.label || s.selectedId, s.record?.backend ?? currentInstance?.backend ?? "codex");
+          }
         }}
       />
       <InstanceGeneralBody ctrl={ctrl} runtimeBridge={runtimeBridge} effectiveHidden={effectiveHidden} showManualReloadSpinner={showManualReloadSpinner} />

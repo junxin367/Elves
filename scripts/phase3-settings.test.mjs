@@ -1520,3 +1520,29 @@ test("基线 01/04/11/12/14/20 补齐：实例 8 区块响应校验、额外数�
   scopeVal = "scope-inst-other";
   assert.equal(instAdapter2.peekInstanceSettings("codex:local", "general", fp), null);
 });
+
+test("会话实例账号行退出登录：三端（Codex / Claude / Antigravity）统一在账号右侧展示退出按钮并匹配各自官方 CLI 确认文案", () => {
+  const identityRowSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/instances/InstanceIdentityRow.tsx"), "utf8");
+  const instancesSectionSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/instances/InstancesSection.tsx"), "utf8");
+
+  // 1. 退出按钮不得硬编码仅限 Antigravity，应按 connection.canLogout && canOpenDesktopApi 统一展示于账号信息右侧
+  assert.doesNotMatch(
+    identityRowSource,
+    /backend === "antigravity" && connection\.canLogout === true/,
+    "退出登录按钮不得仅限 Antigravity，必须覆盖全部已登录实例",
+  );
+  assert.match(identityRowSource, /connection\.canLogout === true && canOpenDesktopApi/);
+  assert.match(identityRowSource, /id="settings-general-logout-entry"/);
+  assert.match(identityRowSource, /\{plan \?[\s\S]*?\{logoutNode\}/, "退出按钮须位于已登录账号/订阅徽章右侧");
+
+  // 2. 三端二次确认文案分别对应各自官方无窗口退出命令
+  assert.match(identityRowSource, /退出 Codex 账号[\s\S]*?codex logout/);
+  assert.match(identityRowSource, /退出 Claude 账号[\s\S]*?claude auth logout/);
+  assert.match(identityRowSource, /退出 Antigravity 账号[\s\S]*?agy logout/);
+
+  // 3. 退出登录请求由 InstancesSection 传入当前实例 backend
+  assert.match(
+    instancesSectionSource,
+    /auth\.requestLogout\(s\.selectedId,\s*currentInstance\?\.label \|\| s\.selectedId,\s*s\.record\?\.backend \?\? currentInstance\?\.backend \?\? "codex"\)/,
+  );
+});

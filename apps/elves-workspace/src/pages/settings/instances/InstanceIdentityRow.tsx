@@ -219,14 +219,14 @@ async function runInstanceLogoutFlow(params: {
               apiUrl: "",
               email: null,
               plan: null,
-              canConfigureApi: false,
+              canConfigureApi: recordRef.current.backend !== "antigravity" && recordRef.current.readOnly !== true,
               canLogin: true,
               canLogout: false,
             },
           }
         : null;
     if (signedOut) onRecordChange(signedOut);
-    showToast(res.message || "已退出 Antigravity 账号登录。", { variant: "success" });
+    showToast(res.message || "已退出账号登录。", { variant: "success" });
     onRequestRefresh(id, { force: true, keepRecord: signedOut });
   } catch (error) {
     setLoginOpFor(id, null);
@@ -273,7 +273,7 @@ export function useInstanceAuthController(params: {
   } = params;
   const [loginOps, setLoginOps] = useState<Record<string, InstanceLoginOpState>>({});
   const [onboardingDialog, setOnboardingDialog] = useState<{ instanceId: string; label: string } | null>(null);
-  const [logoutDialog, setLogoutDialog] = useState<{ instanceId: string; label: string } | null>(null);
+  const [logoutDialog, setLogoutDialog] = useState<{ instanceId: string; label: string; backend: ExtensionBackend } | null>(null);
 
   const mountedRef = useRef(true);
   const selectedIdRef = useRef(selectedId);
@@ -362,9 +362,9 @@ export function useInstanceAuthController(params: {
   );
 
   const requestLogout = useCallback(
-    (id: string, label: string) => {
+    (id: string, label: string, backend: ExtensionBackend) => {
       setLoginOpFor(id, { phase: "confirming_logout", command: "", onboarding: false, attempts: 0, emailWatchExhausted: false });
-      setLogoutDialog({ instanceId: id, label });
+      setLogoutDialog({ instanceId: id, label, backend });
     },
     [setLoginOpFor],
   );
@@ -427,6 +427,25 @@ export function useInstanceAuthController(params: {
   };
 }
 
+export function resolveInstanceLogoutDialogCopy(backend: ExtensionBackend, label: string): { title: string; description: string } {
+  if (backend === "codex") {
+    return {
+      title: "退出 Codex 账号",
+      description: `确定退出当前 Codex 实例（${label}）的登录状态吗？\n此操作将经官方 codex logout 清除该实例本地保存的登录凭据，不会删除历史会话；退出后可重新登录、切换账号或改用 API 接入。`,
+    };
+  }
+  if (backend === "claude") {
+    return {
+      title: "退出 Claude 账号",
+      description: `确定退出当前 Claude 实例（${label}）的登录状态吗？\n此操作将经官方 claude auth logout 清除该实例本地保存的登录凭据，不会删除历史会话；退出后可重新登录、切换账号或改用 API 接入。`,
+    };
+  }
+  return {
+    title: "退出 Antigravity 账号",
+    description: `确定退出当前 Antigravity 实例（${label}）的登录状态吗？\n此操作将经官方 agy logout 清除该实例本地保存的 OAuth 凭据，不会删除历史会话；退出后可重新登录或切换其他账号。`,
+  };
+}
+
 export function InstanceAuthDialogs({
   onboardingDialog,
   logoutDialog,
@@ -436,12 +455,13 @@ export function InstanceAuthDialogs({
   onCancelLogout,
 }: {
   onboardingDialog: { instanceId: string; label: string } | null;
-  logoutDialog: { instanceId: string; label: string } | null;
+  logoutDialog: { instanceId: string; label: string; backend: ExtensionBackend } | null;
   onConfirmOnboarding: () => void;
   onCancelOnboarding: () => void;
   onConfirmLogout: () => void;
   onCancelLogout: () => void;
 }) {
+  const logoutCopy = logoutDialog ? resolveInstanceLogoutDialogCopy(logoutDialog.backend, logoutDialog.label) : null;
   return (
     <>
       <ConfirmDialog
@@ -467,12 +487,8 @@ export function InstanceAuthDialogs({
         onOpenChange={open => {
           if (!open) onCancelLogout();
         }}
-        title="退出 Antigravity 账号"
-        description={
-          logoutDialog
-            ? `确定退出当前 Antigravity 实例（${logoutDialog.label}）的登录状态吗？\n此操作将经官方 agy logout 清除该实例本地保存的 OAuth 凭据，不会删除历史会话；退出后可重新登录或切换其他账号。`
-            : ""
-        }
+        title={logoutCopy?.title ?? "退出账号"}
+        description={logoutCopy?.description ?? ""}
         tone="danger"
         confirmLabel="退出登录"
         cancelLabel="取消"
@@ -574,8 +590,10 @@ function resolveIdentityPresentation(
     apiEntryBtnRef,
   } = props;
 
+  // 用户要求：全部会话实例（Codex、Claude、Antigravity）在已登录账号信息（邮箱/订阅徽章）右侧提供退出按钮；
+  // 遵循安全边界：仅 Elves 本机桌面客户端（canOpenDesktopApi）且服务端确认支持退出（connection.canLogout）时展示。
   const logoutNode =
-    backend === "antigravity" && connection.canLogout === true && canOpenDesktopApi ? (
+    connection.canLogout === true && canOpenDesktopApi ? (
       <Button
         id="settings-general-logout-entry"
         variant="secondary"

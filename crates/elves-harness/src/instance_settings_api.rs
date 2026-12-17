@@ -228,7 +228,8 @@ pub(super) async fn connection_view(
                     "email": email,
                     "plan": plan,
                     "canConfigureApi": false,
-                    "canLogin": false
+                    "canLogin": false,
+                    "canLogout": can_configure_desktop_api && !adapter_read_only
                 });
             }
             if codex_active_api_key(codex_home, document).is_some() {
@@ -345,7 +346,8 @@ pub(super) async fn connection_view(
                 "email": email,
                 "plan": plan,
                 "canConfigureApi": !authenticated && can_configure_desktop_api,
-                "canLogin": !authenticated && can_configure_desktop_api
+                "canLogin": !authenticated && can_configure_desktop_api,
+                "canLogout": authenticated && can_configure_desktop_api
             })
         }
         "antigravity" => {
@@ -2548,23 +2550,7 @@ pub(super) async fn launch_instance_login(
         .await
         .map_err(crate::authorization_error)?;
     let executable = match target.backend.as_str() {
-        "codex" => {
-            let fallback_exec = environment
-                .executables
-                .get("codex")
-                .map(String::as_str)
-                .unwrap_or("");
-            if environment.distribution.is_empty() {
-                let probed = super::runtime::probe_local_codex_runtime(fallback_exec, false).await;
-                if !probed.path.trim().is_empty() {
-                    probed.path
-                } else {
-                    fallback_exec.to_owned()
-                }
-            } else {
-                fallback_exec.to_owned()
-            }
-        }
+        "codex" => resolve_codex_executable(environment).await,
         "claude" => target
             .claude_config
             .as_ref()
@@ -2882,38 +2868,146 @@ pub(super) async fn launch_instance_login(
     }
 }
 
-/// 通过 `agy 1.5.28+` 官方无窗口 `agy logout` 清除目标 Antigravity 实例已保存的 OAuth 凭据。
-/// 安全边界：仅允许本机桌面客户端且非只读会话调用，远程网页、PWA 与 Android 返回 403；
-/// 仅限已安装的 Antigravity 实例且无运行中会话时执行。
+/// 解析 Codex CLI 可执行路径（优先本机探测结果，避免重复拼装）。
+async fn resolve_codex_executable(environment: &crate::preferences::Environment) -> String {
+    let fallback_exec = environment
+        .executables
+        .get("codex")
+        .map(String::as_str)
+        .unwrap_or("");
+    if environment.distribution.is_empty() {
+        let probed = super::runtime::probe_local_codex_runtime(fallback_exec, false).await;
+        if !probed.path.trim().is_empty() {
+            probed.path
+        } else {
+            fallback_exec.to_owned()
+        }
+    } else {
+        fallback_exec.to_owned()
+    }
+}
+
+/// 构造本机 Codex CLI 无窗口官方 `codex logout` 命令。
+fn build_codex_logout_command(executable: &str) -> Result<tokio::process::Command, ApiError> {
+    let trimmed = executable.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::new(409, "未检测到 Codex CLI 可执行文件"));
+    }
+    let mut command = crate::process::hidden_tokio_command(trimmed);
+    command.arg("logout").kill_on_drop(true);
+    if let Some(base) = directories::BaseDirs::new()
+        && base.home_dir().is_dir()
+    {
+        command.current_dir(base.home_dir());
+    }
+    Ok(command)
+}
+
+/// 用户要求（会话实例已登录账号右侧退出按钮）：
+/// 统一支持 Codex（`codex logout`）、Claude（`claude auth logout`）与 Antigravity（`agy 1.5.28+` `agy logout`）
+/// 通过各自官方无窗口 CLI 命令清除本地保存的登录凭据，不删除历史会话；
+/// 安全边界：仅允许 Elves 本机桌面客户端且非只读会话调用（远程网页、PWA 与 Android 返回 403），
+/// 且目标实例存在运行中会话时返回 409 拒绝退出。
 pub(super) async fn logout_instance_account(
     state: &WebState,
     target: &ConfigFile,
+    environment: &crate::preferences::Environment,
+    instance: &str,
     authorization: &HarnessAuthorization,
 ) -> Result<Value, ApiError> {
     authorization
         .check()
         .await
         .map_err(crate::authorization_error)?;
-    if target.backend != "antigravity" {
-        return Err(ApiError::new(400, "当前仅支持 Antigravity 实例退出登录"));
+    match target.backend.as_str() {
+        "antigravity" => {
+            let Some(agy_cfg) = target.antigravity_config.as_ref() else {
+                return Err(ApiError::new(
+                    409,
+                    "未检测到当前 Antigravity 实例的可执行配置",
+                ));
+            };
+            state
+                .controller
+                .engines
+                .antigravity()
+                .logout_cli_account(agy_cfg)
+                .await?;
+            Ok(json!({
+                "ok": true,
+                "loggedOut": true,
+                "message": "已退出 Antigravity 账号登录。"
+            }))
+        }
+        "claude" => {
+            let Some(claude_cfg) = target.claude_config.as_ref() else {
+                return Err(ApiError::new(409, "未检测到当前 Claude 实例的可执行配置"));
+            };
+            state
+                .controller
+                .engines
+                .claude()
+                .logout_cli_account(claude_cfg, authorization)
+                .await?;
+            Ok(json!({
+                "ok": true,
+                "loggedOut": true,
+                "message": "已退出 Claude 账号登录。"
+            }))
+        }
+        "codex" => {
+            if instance != "codex:local" {
+                return Err(ApiError::new(
+                    409,
+                    "该 Codex 实例的独立执行适配器尚未接入，暂不支持退出登录",
+                ));
+            }
+            let executable = resolve_codex_executable(environment).await;
+            let command = build_codex_logout_command(&executable)?;
+            super::runtime::prepare_codex_maintenance(state, authorization, "退出登录").await?;
+            let (ok, output) =
+                super::runtime::run_command_with_output(command, "codex logout", authorization)
+                    .await?;
+            if !ok {
+                let detail = super::runtime::summarize_error_line(&output, "codex logout 执行失败");
+                return Err(ApiError::new(502, format!("退出登录失败：{detail}")));
+            }
+            let codex_home_str = target
+                .path
+                .parent()
+                .unwrap_or(Path::new(""))
+                .to_string_lossy()
+                .into_owned();
+            let dir = state.controller.state_dir.clone();
+            let inst = instance.to_owned();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::account_profile::mark_active_account_signed_out(
+                    &dir,
+                    &inst,
+                    "codex",
+                    json!({ "codexHome": codex_home_str }),
+                )
+            })
+            .await;
+            state
+                .controller
+                .engines
+                .codex()
+                .invalidate_api_config_caches()
+                .await;
+            state
+                .controller
+                .engines
+                .shared_settings()
+                .instance_settings_changed(&state.controller, instance, &json!({}));
+            Ok(json!({
+                "ok": true,
+                "loggedOut": true,
+                "message": "已退出 Codex 账号登录。"
+            }))
+        }
+        _ => Err(ApiError::new(400, "当前实例暂不支持退出登录")),
     }
-    let Some(agy_cfg) = target.antigravity_config.as_ref() else {
-        return Err(ApiError::new(
-            409,
-            "未检测到当前 Antigravity 实例的可执行配置",
-        ));
-    };
-    state
-        .controller
-        .engines
-        .antigravity()
-        .logout_cli_account(agy_cfg)
-        .await?;
-    Ok(json!({
-        "ok": true,
-        "loggedOut": true,
-        "message": "已退出 Antigravity 账号登录。"
-    }))
 }
 
 #[cfg(test)]
@@ -2978,6 +3072,59 @@ mod login_launch_tests {
         assert!(agy_onboard.disable_agy_auto_update);
         assert!(agy_onboard.interactive_agy_onboarding);
         assert!(agy_onboard.window_title.contains("登录与引导"));
+    }
+
+    #[test]
+    fn codex_and_claude_logout_command_builders_use_official_subcommands() {
+        let empty_err = build_codex_logout_command("   ").unwrap_err();
+        assert_eq!(empty_err.status_code(), 409);
+
+        let codex_cmd = build_codex_logout_command(r"C:\npm\codex.cmd").unwrap();
+        let codex_std = codex_cmd.as_std();
+        assert_eq!(
+            codex_std.get_program().to_string_lossy(),
+            r"C:\npm\codex.cmd"
+        );
+        let codex_args: Vec<String> = codex_std
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(codex_args, vec!["logout"]);
+
+        let claude_wsl = crate::claude::WslConfig {
+            distribution: "wsl-elves-us".to_owned(),
+            user: "elves-test".to_owned(),
+            executable: "/home/elves-test/.local/bin/claude".to_owned(),
+        };
+        let claude_cmd = crate::claude::Claude::build_logout_command(&claude_wsl).unwrap();
+        let claude_std = claude_cmd.as_std();
+        assert_eq!(claude_std.get_program().to_string_lossy(), "wsl.exe");
+        let claude_args: Vec<String> = claude_std
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(claude_args.ends_with(&[
+            "/home/elves-test/.local/bin/claude".to_owned(),
+            "auth".to_owned(),
+            "logout".to_owned(),
+        ]));
+
+        let claude_local = crate::claude::WslConfig {
+            distribution: String::new(),
+            user: String::new(),
+            executable: r"C:\Users\dev\.local\bin\claude.exe".to_owned(),
+        };
+        let local_cmd = crate::claude::Claude::build_logout_command(&claude_local).unwrap();
+        let local_std = local_cmd.as_std();
+        assert_eq!(
+            local_std.get_program().to_string_lossy(),
+            r"C:\Users\dev\.local\bin\claude.exe"
+        );
+        let local_args: Vec<String> = local_std
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(local_args, vec!["auth", "logout"]);
     }
 
     #[test]

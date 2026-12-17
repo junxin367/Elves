@@ -793,10 +793,11 @@ async fn codex_active_blocker_count(state: &WebState) -> usize {
         .len()
 }
 
-/// 升级 Codex 前确认授权及无活跃会话，并优雅释放空闲私有 `codex app-server` 与残留断连句柄，避免 `EBUSY` 文件锁。
-async fn prepare_codex_upgrade(
+/// 升级/退出登录 Codex 前确认授权及无活跃会话，并优雅释放空闲私有 `codex app-server` 与残留断连句柄。
+pub(super) async fn prepare_codex_maintenance(
     state: &WebState,
     authorization: &crate::HarnessAuthorization,
+    action_label: &str,
 ) -> Result<(), ApiError> {
     authorization
         .check()
@@ -819,13 +820,15 @@ async fn prepare_codex_upgrade(
         {
             return Err(ApiError::new(
                 409,
-                "无法确认后台 Codex 服务的会话状态，为避免中断任务暂不执行升级。",
+                format!(
+                    "无法确认后台 Codex 服务的会话状态，为避免中断任务暂不执行{action_label}。"
+                ),
             ));
         }
         return Err(ApiError::new(
             409,
             format!(
-                "当前有 {} 个进行中的 Codex 会话或待处理操作，为避免文件占用请待结束后再升级。",
+                "当前有 {} 个进行中的 Codex 会话或待处理操作，为避免中断任务请待结束后再{action_label}。",
                 snapshot.blockers.len()
             ),
         ));
@@ -838,7 +841,7 @@ async fn prepare_codex_upgrade(
         crate::codex_server::stop(&server).map_err(|_| {
             ApiError::new(
                 409,
-                "无法停止后台 Codex 服务，为避免文件占用请稍后重试升级。",
+                format!("无法停止后台 Codex 服务，请稍后重试{action_label}。"),
             )
         })?;
     }
@@ -850,11 +853,19 @@ async fn prepare_codex_upgrade(
         crate::codex_server::stop(server).map_err(|_| {
             ApiError::new(
                 409,
-                "无法停止后台 Codex 服务，为避免文件占用请稍后重试升级。",
+                format!("无法停止后台 Codex 服务，请稍后重试{action_label}。"),
             )
         })?;
     }
     Ok(())
+}
+
+/// 升级 Codex 前确认授权及无活跃会话，并优雅释放空闲私有 `codex app-server` 与残留断连句柄，避免 `EBUSY` 文件锁。
+async fn prepare_codex_upgrade(
+    state: &WebState,
+    authorization: &crate::HarnessAuthorization,
+) -> Result<(), ApiError> {
+    prepare_codex_maintenance(state, authorization, "升级").await
 }
 
 #[derive(Debug)]
@@ -949,7 +960,7 @@ pub(crate) fn build_local_cli_update_command(
     cmd
 }
 
-async fn run_command_with_output(
+pub(crate) async fn run_command_with_output(
     mut command: tokio::process::Command,
     label: &str,
     authorization: &crate::HarnessAuthorization,
@@ -986,7 +997,7 @@ async fn run_command_with_output(
     }
 }
 
-fn summarize_error_line(output: &str, fallback: &str) -> String {
+pub(crate) fn summarize_error_line(output: &str, fallback: &str) -> String {
     output
         .lines()
         .map(str::trim)

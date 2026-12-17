@@ -534,7 +534,7 @@ async fn handle_account_session_operation(
     if !target.installed {
         return Err(ApiError::new(409, "当前实例尚未安装"));
     }
-    api_config::logout_instance_account(state, target, authorization).await
+    api_config::logout_instance_account(state, target, environment, instance, authorization).await
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -273,6 +273,125 @@ impl Claude {
         }
     }
 
+    /// 统计指定 Claude 实例当前处于运行中的会话数（用于退出登录前防误中断门控）。
+    pub(crate) async fn active_session_count(&self, instance_id: &str) -> usize {
+        let saved_active = self
+            .saved
+            .read_snapshot()
+            .values()
+            .filter(|c| c.config.instance_id() == instance_id && c.active())
+            .count();
+        if saved_active > 0 {
+            return saved_active;
+        }
+        let live_ids: Vec<String> = {
+            let processes = self.processes.lock().await;
+            processes
+                .iter()
+                .filter(|(_, p)| {
+                    !p.stateless_reader && p.channel.live.load(std::sync::atomic::Ordering::Acquire)
+                })
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        if live_ids.is_empty() {
+            return 0;
+        }
+        let snapshot = self.saved.read_snapshot();
+        live_ids
+            .iter()
+            .filter(|id| {
+                snapshot
+                    .get(id.as_str())
+                    .is_some_and(|c| c.config.instance_id() == instance_id && c.active())
+            })
+            .count()
+    }
+
+    /// 构造目标本机或 WSL Claude 实例的无窗口官方 `claude auth logout` 命令。
+    pub(crate) fn build_logout_command(
+        config: &WslConfig,
+    ) -> anyhow::Result<tokio::process::Command> {
+        crate::instances::validate_instance_env_config(config)?;
+        if config.is_local() {
+            let mut command = crate::process::hidden_tokio_command(&config.executable);
+            command
+                .current_dir(Self::local_home_dir()?)
+                .env("DISABLE_AUTOUPDATER", "1")
+                .args(["auth", "logout"])
+                .kill_on_drop(true);
+            return Ok(command);
+        }
+        let mut command = Self::wsl(config)?;
+        command.args([
+            "--cd",
+            "~",
+            "--exec",
+            "/bin/bash",
+            "-lc",
+            "DISABLE_AUTOUPDATER=1 exec \"$@\"",
+            "--",
+            &config.executable,
+            "auth",
+            "logout",
+        ]);
+        Ok(command)
+    }
+
+    /// 通过目标本机或 WSL 实例原生无窗口 `claude auth logout` 退出当前 Claude 账号登录，
+    /// 同步清空额度/模型目录缓存、将当前活跃账号标为 `signed_out` 并广播设置刷新。
+    pub(crate) async fn logout_cli_account(
+        self: &Arc<Self>,
+        config: &WslConfig,
+        authorization: &crate::HarnessAuthorization,
+    ) -> Result<(), crate::ApiError> {
+        crate::instances::validate_instance_env_config(config)
+            .map_err(|err| crate::ApiError::new(400, format!("Claude 实例配置无效：{err}")))?;
+        let instance = config.instance_id();
+        let gate =
+            crate::keyed_locks::keyed_lock(&self.locks, &format!("claude-logout:{instance}")).await;
+        let _guard = gate.lock().await;
+        if self.active_session_count(&instance).await > 0 {
+            return Err(crate::ApiError::new(
+                409,
+                "当前实例存在运行中的会话，请先停止后再退出登录",
+            ));
+        }
+        let command = Self::build_logout_command(config).map_err(|err| {
+            crate::ApiError::new(500, format!("无法构造 claude auth logout 命令：{err:#}"))
+        })?;
+        let (ok, output) = crate::instance_settings::runtime::run_command_with_output(
+            command,
+            "claude auth logout",
+            authorization,
+        )
+        .await?;
+        if !ok {
+            let detail = crate::instance_settings::runtime::summarize_error_line(
+                &output,
+                "claude auth logout 执行失败",
+            );
+            return Err(crate::ApiError::new(502, format!("退出登录失败：{detail}")));
+        }
+        self.clear_account_profile_probe_cooldown(&instance).await;
+        self.subscription_usage_cache.lock().await.remove(&instance);
+        self.local_usage_cache.lock().await.remove(&instance);
+        self.sdk_catalogs
+            .lock()
+            .await
+            .retain(|key, _| !key.starts_with(&format!("{instance}:")));
+        self.invalidate_models_cache(&instance).await;
+        self.save_account_profile(config, None, None, None, true)
+            .await;
+        if let Some(controller) = self.controller.get().and_then(std::sync::Weak::upgrade) {
+            controller
+                .engines
+                .shared_settings()
+                .instance_settings_changed(&controller, &instance, &json!({}));
+        }
+        Ok(())
+    }
+
     async fn load_account_profile(&self, config: &WslConfig) -> Option<AccountProfile> {
         let instance = config.instance_id();
         if let Some(cached) = self
