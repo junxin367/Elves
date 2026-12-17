@@ -135,6 +135,7 @@ pub(super) struct CodexHarness {
     /// 当前连接代次与对应的私有服务代次；只跟踪当前连接上的命令事件。
     connection_identity: Mutex<(String, Option<String>)>,
     pin_capability: Mutex<Option<(String, bool)>>,
+    discovered_projects: Mutex<projects::SourceCache>,
     project_preferences: Mutex<
         Option<(
             std::path::PathBuf,
@@ -318,6 +319,7 @@ impl CodexHarness {
             open_commands: Mutex::new(inherited_commands),
             connection_identity: Mutex::new((String::new(), None)),
             pin_capability: Mutex::new(None),
+            discovered_projects: Mutex::new(projects::SourceCache::default()),
             project_preferences: Mutex::new(None),
             state_dir: directory.to_path_buf(),
             #[cfg(test)]

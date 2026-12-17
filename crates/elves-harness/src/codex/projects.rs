@@ -9,6 +9,9 @@ use sha2::{Digest, Sha256};
 use super::super::HarnessAuthorization;
 use super::{CodexHarness, error, required};
 
+mod sources;
+pub(super) use sources::SourceCache;
+
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 struct SavedProject {
@@ -244,19 +247,21 @@ pub(super) fn matches_project_id(project: &Value, id: &str) -> bool {
 }
 
 fn same_roots(roots: &[String], other: &Value) -> bool {
-    let Some(other) = other.as_array() else {
-        return false;
-    };
     let roots: BTreeSet<_> = roots
         .iter()
         .map(|root| elves_core::normalize_path_key(root))
         .collect();
-    let other: BTreeSet<_> = other
-        .iter()
+    !roots.is_empty() && roots == project_root_keys(other)
+}
+
+fn project_root_keys(roots: &Value) -> BTreeSet<String> {
+    roots
+        .as_array()
+        .into_iter()
+        .flatten()
         .filter_map(Value::as_str)
         .map(elves_core::normalize_path_key)
-        .collect();
-    !roots.is_empty() && roots == other
+        .collect()
 }
 
 /// 规范化并收集单个绝对项目根路径：裁剪首尾空白，忽略空串、含 NUL 字节或相对路径，
@@ -280,6 +285,25 @@ pub(super) fn push_unique_absolute_root(
     }
 }
 
+fn local_project_id(roots: &[String]) -> String {
+    // 单目录沿用“添加文件夹”的 ID；多根项目按完整集合计算，不能只用首目录或名称去重。
+    let mut keys = roots
+        .iter()
+        .map(|root| {
+            if cfg!(windows) {
+                root.to_lowercase()
+            } else {
+                root.clone()
+            }
+        })
+        .collect::<Vec<_>>();
+    keys.sort();
+    format!(
+        "elves-project-{:x}",
+        Sha256::digest(keys.join("\0").as_bytes())
+    )
+}
+
 impl CodexHarness {
     pub(crate) async fn add_local_folder(&self, path: &str) -> anyhow::Result<Value> {
         let selected = std::path::PathBuf::from(path);
@@ -295,12 +319,7 @@ impl CodexHarness {
             })
         })
         .await??;
-        let key = if cfg!(windows) {
-            cwd.to_lowercase()
-        } else {
-            cwd.clone()
-        };
-        let id = format!("elves-project-{:x}", Sha256::digest(key.as_bytes()));
+        let id = local_project_id(std::slice::from_ref(&cwd));
         let name = std::path::Path::new(&cwd)
             .file_name()
             .and_then(|name| name.to_str())
@@ -322,12 +341,66 @@ impl CodexHarness {
     }
 
     pub(crate) async fn local_project_context(&self, id: &str) -> Option<Value> {
-        let store = self.store_read();
-        let project = store.0.local_projects.get(id)?;
+        let saved = self.store_read().0.local_projects.get(id).cloned();
+        let project = match saved {
+            Some(project) => project,
+            None if id.starts_with("elves-project-") => {
+                self.discover_local_projects().await.remove(id)?
+            }
+            None => return None,
+        };
         Some(
             json!({"ok":true,"hostId":"local","projectId":id,"harnessProjectId":id,
             "serverProjectId":null,"cwd":project["cwd"],"roots":project["roots"],"name":project["name"]}),
         )
+    }
+
+    pub(crate) async fn saved_workspace_context(&self, id: &str) -> Option<Value> {
+        if let Some(context) = self.local_project_context(id).await {
+            return Some(context);
+        }
+        // 跨来源去重后仍使用原 Codex App ID；未启动 Codex 时只按已保存的精确 ID 读取，不接收客户端路径。
+        let preferences = self.project_preferences().await.ok()?;
+        let project = preferences.saved.get(id)?;
+        let cwd = project.roots.iter().find(|root| !root.is_empty())?;
+        Some(
+            json!({"ok": true, "hostId":"local", "projectId":id, "desktopProjectId":id,
+            "serverProjectId":null, "cwd":cwd, "roots":project.roots, "name":project.name}),
+        )
+    }
+
+    pub(crate) async fn merge_sidebar_projects(
+        &self,
+        projects: Vec<Value>,
+        lightweight: bool,
+    ) -> Vec<Value> {
+        let mut projects = self.merge_local_projects(projects).await;
+        if lightweight {
+            return projects;
+        }
+        let mut imported = self.discover_local_projects().await;
+        if imported.is_empty() {
+            return projects;
+        }
+        // 已有 Codex、App 或手动项目保留其 ID、置顶和会话；只补充匹配的来源供实例筛选。
+        let by_roots = imported
+            .iter()
+            .map(|(id, item)| (project_root_keys(&item["roots"]), id.clone()))
+            .collect::<BTreeMap<_, _>>();
+        for existing in &mut projects {
+            if let Some(id) = by_roots.get(&project_root_keys(&existing["roots"]))
+                && let Some(item) = imported.remove(id)
+            {
+                existing["projectInstanceIds"] = item["projectInstanceIds"].clone();
+            }
+        }
+        let store = self.store_read();
+        for (id, mut item) in imported {
+            item["pinned"] = json!(store.0.project_pins.contains(&id));
+            projects.push(item);
+        }
+        projects.sort_by_key(|project| project["pinned"] != true);
+        projects
     }
 
     /// 返回当前已登记的全部本地项目工作目录根路径，供跨项目文件气泡在严格边界内只读校验。
@@ -418,19 +491,8 @@ impl CodexHarness {
         projects
     }
 
-    fn project_home(&self) -> std::path::PathBuf {
-        #[cfg(test)]
-        {
-            self.project_codex_home.clone()
-        }
-        #[cfg(not(test))]
-        {
-            crate::codex_home::default_codex_home_dir()
-        }
-    }
-
     pub(super) async fn project_preferences(&self) -> anyhow::Result<ProjectPreferences> {
-        let home = self.project_home();
+        let home = self.project_homes().codex;
         let meta_home = home.clone();
         // 按 `.codex-global-state.json` 的 (mtime, len) 缓存解析结果，文件未改动时直接复用内存快照，避免每次 sidebar 读盘解析。
         let stamp = tokio::task::spawn_blocking(move || {
@@ -462,7 +524,7 @@ impl CodexHarness {
                     .lock()
                     .await
                     .as_ref()
-                    .filter(|(home, _, _)| *home == self.project_home())
+                    .filter(|(home, _, _)| *home == self.project_homes().codex)
                     .map(|(_, _, preferences)| preferences.clone())
                     .unwrap_or_default(),
                 Some(format!(
@@ -598,6 +660,141 @@ fn same_path(left: &str, right: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn local_catalog_unions_cli_and_app_projects_without_writing_to_their_sources() {
+        let directory =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../temp")).unwrap();
+        let home =
+            elves_core::strip_verbatim_prefix(&directory.path().canonicalize().unwrap(), false);
+        let service = CodexHarness::new(&home).unwrap();
+        let one = home.join("group-one").join("demo");
+        let two = home.join("group-two").join("demo");
+        let three = home.join("app-only");
+        let four = home.join("agy-only");
+        for root in [&one, &two, &three, &four] {
+            std::fs::create_dir_all(root).unwrap();
+        }
+        let claude = home.join(".claude.json");
+        let config = json!({"projects":{
+            one.to_string_lossy().replace('\\', "/"):{"hasTrustDialogAccepted":true},
+            format!("{}/",one.display()):{"hasTrustDialogAccepted":true},
+            two.to_string_lossy():{"hasTrustDialogAccepted":true},
+            home.to_string_lossy():{"hasTrustDialogAccepted":true},
+            "wsl:dev:~":{"hasTrustDialogAccepted":true}
+        }});
+        std::fs::write(&claude, config.to_string()).unwrap();
+        let desktop = home
+            .join("AppData/Local/Claude-3p/claude-code-sessions")
+            .join("11111111-1111-4111-8111-111111111111")
+            .join("22222222-2222-4222-8222-222222222222");
+        std::fs::create_dir_all(&desktop).unwrap();
+        let record = desktop.join("local_33333333-3333-4333-8333-333333333333.json");
+        std::fs::write(
+            &record,
+            json!({"originCwd":three,"cwd":home,"isArchived":false}).to_string(),
+        )
+        .unwrap();
+        let agy = home.join(".gemini/config/projects");
+        std::fs::create_dir_all(&agy).unwrap();
+        let resource = |root: &Path| {
+            let uri = reqwest::Url::from_file_path(root).unwrap();
+            let path = uri.path().replace(':', "%3A");
+            json!({"gitFolder":{"folderUri":format!("file://{path}")}})
+        };
+        for (name, resources) in [
+            ("shared", vec![resource(&one)]),
+            ("multi", vec![resource(&one), resource(&two)]),
+            ("other", vec![resource(&four)]),
+        ] {
+            std::fs::write(
+                agy.join(format!("{name}.json")),
+                json!({"name":name,"projectResources":{"resources":resources}}).to_string(),
+            )
+            .unwrap();
+        }
+        std::fs::write(agy.join("unreadable.json"), "{").unwrap();
+        std::fs::write(
+            home.join(".codex-global-state.json"),
+            json!({"local-projects":{"saved":{"name":"Codex name","rootPaths":[one]}}}).to_string(),
+        )
+        .unwrap();
+        let context = service.saved_workspace_context("saved").await.unwrap();
+        assert_eq!(context["cwd"], json!(one));
+        assert!(
+            service
+                .saved_workspace_context("not-a-project")
+                .await
+                .is_none()
+        );
+        let base = json!({"id":"codex-owned","desktopProjectId":"saved","name":"Codex name","roots":[one],"threads":[],"pinned":true});
+        let projects = service.merge_sidebar_projects(vec![base], false).await;
+        assert_eq!(projects.len(), 5, "{projects:?}");
+        assert_eq!(projects[0]["id"], "codex-owned");
+        assert_eq!(projects[0]["name"], "Codex name");
+        assert_eq!(projects[0]["pinned"], true);
+        assert_eq!(
+            projects[0]["projectInstanceIds"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(
+            projects
+                .iter()
+                .filter(|p| p["roots"].as_array().unwrap().len() == 2)
+                .count(),
+            1
+        );
+        for root in [&two, &three, &four] {
+            let project = projects
+                .iter()
+                .find(|p| same_roots(&[root.to_string_lossy().into_owned()], &p["roots"]))
+                .unwrap();
+            let id = project["id"].as_str().unwrap();
+            let context = service.local_project_context(id).await.unwrap();
+            assert_eq!(context["projectId"], id);
+            assert!(same_roots(
+                &[root.to_string_lossy().into_owned()],
+                &context["roots"]
+            ));
+        }
+        assert!(
+            service
+                .merge_sidebar_projects(vec![], true)
+                .await
+                .is_empty()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&claude).unwrap(),
+            config.to_string()
+        );
+        let manual = service
+            .add_local_folder(two.to_str().unwrap())
+            .await
+            .unwrap();
+        let merged = service.merge_sidebar_projects(vec![], false).await;
+        assert_eq!(merged.iter().filter(|p| p["id"] == manual["id"]).count(), 1);
+        let app_id = merged.iter().find(|p| p["name"] == "app-only").unwrap()["id"]
+            .as_str()
+            .unwrap();
+        std::fs::write(
+            record,
+            json!({"originCwd":three,"isArchived":true}).to_string(),
+        )
+        .unwrap();
+        assert!(service.local_project_context(app_id).await.is_none());
+        let agy_id = merged.iter().find(|p| p["name"] == "other").unwrap()["id"]
+            .as_str()
+            .unwrap();
+        std::fs::write(agy.join("other.json"), "{").unwrap();
+        assert!(service.local_project_context(agy_id).await.is_none());
+        std::fs::remove_file(claude).unwrap();
+        assert!(
+            service
+                .local_project_context(manual["id"].as_str().unwrap())
+                .await
+                .is_some()
+        );
+    }
 
     #[tokio::test]
     async fn menu_folder_projects_persist_deduplicate_and_pin_without_native_engine() {

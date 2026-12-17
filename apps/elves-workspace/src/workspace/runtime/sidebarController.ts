@@ -136,7 +136,17 @@ function mergeIncompleteSidebar(previous: RawSidebarResponse | null, current: Ra
 
 const toSessionSidebarState = (snapshot: RawSidebarResponse): SidebarState => ({
   projects: (snapshot.projects ?? []).map(
-    p => ({ id: p.id, name: p.name, path: p.path, cwd: p.cwd, threads: (p.threads ?? []) as readonly SidebarThreadSummary[] }) satisfies SidebarProjectGroup,
+    p =>
+      ({
+        id: p.id,
+        name: p.name,
+        path: p.path,
+        cwd: p.cwd,
+        pinned: p.pinned,
+        instanceId: p.instanceId,
+        projectInstanceIds: p.projectInstanceIds,
+        threads: (p.threads ?? []) as readonly SidebarThreadSummary[],
+      }) satisfies SidebarProjectGroup,
   ),
   threads: (snapshot.recent ?? []) as readonly SidebarThreadSummary[],
   pinned: (snapshot.pinnedThreads ?? []) as readonly SidebarThreadSummary[],

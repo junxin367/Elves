@@ -13,7 +13,7 @@ pub(super) mod history;
 pub(super) mod holders;
 pub(super) mod reader;
 pub(super) mod session;
-pub(super) mod trust;
+pub(crate) mod trust;
 pub(super) mod usage_stats;
 
 use std::fmt;

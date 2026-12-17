@@ -442,6 +442,16 @@ test("实例多选筛选、置顶项目/会话保序、WSL 实例隔离与折叠
     filteredByInstances.flattenedItems.filter(row => row.kind === "thread").map(row => row.threadId),
     ["t-claude-pin", "t-agy-1"],
   );
+  const sharedProject = { ...groups[2], projectInstanceIds: ["antigravity:local", "claude:local"] };
+  const shared = filterAndFlattenSidebar({ groups: [sharedProject], instances, instanceFilter: ["antigravity:local"], query: "" });
+  assert.deepEqual(
+    shared.flattenedItems.filter(row => row.kind === "project").map(row => row.projectId),
+    ["proj-empty-codex"],
+  );
+  assert.equal(
+    shared.flattenedItems.some(row => row.kind === "thread"),
+    false,
+  );
 
   // 3. 标题关键词筛选：可匹配项目名称与会话标题，严禁检索非标题字段（如假想消息正文）
   const byTitle = filterAndFlattenSidebar({

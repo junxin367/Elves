@@ -21,6 +21,9 @@ export interface SidebarThreadSummary {
 
 export interface SidebarProjectGroup {
   id?: string;
+  instanceId?: string;
+  projectInstanceIds?: readonly string[];
+  pinned?: boolean;
   name?: string;
   path?: string;
   cwd?: string;

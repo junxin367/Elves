@@ -14,11 +14,11 @@ use serde_json::{Map, Value, json};
 
 use super::{FileStat, file_stat, is_reparse_or_symlink, is_valid_local_cwd};
 
-const MAX_CONFIG_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_CONFIG_BYTES: u64 = 16 * 1024 * 1024;
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn default_config_path() -> anyhow::Result<PathBuf> {
+pub(crate) fn default_config_path() -> anyhow::Result<PathBuf> {
     if let Ok(override_dir) = std::env::var("CLAUDE_CONFIG_DIR")
         && !override_dir.trim().is_empty()
     {

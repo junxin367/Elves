@@ -846,7 +846,9 @@ export function projectSidebarData(sidebar: SidebarState | null): {
     id: p.id || `project-${idx}`,
     name: p.name || p.path || p.cwd || "未命名项目",
     path: p.path ?? p.cwd,
-    pinned: (p as Record<string, unknown>).pinned === true,
+    instanceId: p.instanceId,
+    projectInstanceIds: p.projectInstanceIds,
+    pinned: p.pinned === true,
     threads: ((p.threads ?? []) as SidebarThreadEntry[]).map(t => (pinnedIds.has(t.id) ? { ...t, pinned: true } : t)),
   }));
   const pinned: SidebarThreadEntry[] = ((sidebar?.pinned ?? []) as SidebarThreadEntry[]).map(t => ({ ...t, pinned: true }));

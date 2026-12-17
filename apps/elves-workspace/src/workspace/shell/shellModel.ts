@@ -676,6 +676,7 @@ export interface SidebarThreadEntry extends VirtualSidebarThread, Omit<SessionSt
 
 export interface SidebarProjectEntry extends Omit<VirtualSidebarProjectGroup, "threads"> {
   readonly id: string;
+  readonly projectInstanceIds?: readonly string[];
   readonly roots?: readonly string[];
   readonly threads?: readonly SidebarThreadEntry[];
 }
@@ -900,7 +901,10 @@ export function filterAndFlattenSidebar(params: FilterSidebarTreeParams): Prepar
   // 2. 过滤各项目分组与子会话（严格保留置顶项目与普通项目顺序）
   const scopedGroups: SidebarProjectEntry[] = [];
   for (const group of groups) {
-    const projectInstanceVisible = isInstanceAllowed(group.instanceId, enabledInstanceIds, selectedInstanceIds);
+    // 多端记录合并为一个本机项目；只筛某一实例时也能找到它，但项目来源不能代替会话本身的归属。
+    const projectInstanceVisible =
+      isInstanceAllowed(group.instanceId, enabledInstanceIds, selectedInstanceIds) ||
+      group.projectInstanceIds?.some(id => isInstanceAllowed(id, enabledInstanceIds, selectedInstanceIds));
     const projectTitleMatched = matchesProjectTitleQuery(queryLower, group);
     const matchedThreads: SidebarThreadEntry[] = [];
 

@@ -87,7 +87,12 @@ impl HarnessController {
         instances::annotate_codex(&mut result);
         if is_sidebar {
             let projects = result["projects"].as_array().cloned().unwrap_or_default();
-            result["projects"] = json!(self.engines.codex().merge_local_projects(projects).await);
+            result["projects"] = json!(
+                self.engines
+                    .codex()
+                    .merge_sidebar_projects(projects, lightweight_sidebar)
+                    .await
+            );
         }
         if is_sidebar && let Some(ids) = &enabled_instances {
             self.merge_enabled_instances_sidebar(
@@ -391,7 +396,12 @@ impl HarnessController {
         }
         let mut sidebar = self.engines.codex().folder_sidebar(false).await;
         let projects = sidebar["projects"].as_array().cloned().unwrap_or_default();
-        sidebar["projects"] = json!(self.engines.codex().merge_local_projects(projects).await);
+        sidebar["projects"] = json!(
+            self.engines
+                .codex()
+                .merge_sidebar_projects(projects, false)
+                .await
+        );
         self.run_antigravity_discovery_batch(due, sidebar).await;
     }
 
@@ -496,9 +506,16 @@ impl HarnessController {
         if action == "workspaceContext"
             && payload["threadId"].is_null()
             && let Some(id) = payload["projectId"].as_str()
-            && let Some(context) = self.engines.codex().local_project_context(id).await
         {
-            return Ok(context);
+            let context = if self.engines.is_harness_connected() {
+                self.engines.codex().local_project_context(id).await
+            } else {
+                self.engines.codex().saved_workspace_context(id).await
+            };
+            if let Some(context) = context {
+                authorization.check().await?;
+                return Ok(context);
+            }
         }
         // 用户要求移除远程桌面注入路由：所有 Codex 读写都由服务管理，失败只保留原错误与回执，不换通道重发。
         #[cfg(test)]
