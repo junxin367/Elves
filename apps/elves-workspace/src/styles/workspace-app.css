@@ -58,7 +58,8 @@
     --workspace-reader-track: var(--workspace-reader-width, 480px);
   }
 
-  .workspace.workspace-desktop-grid {
+  /* 须排除 [hidden]，避免未分层的 display: grid 覆盖切换至远程会话/设置页时的会话层隐藏状态。 */
+  .workspace.workspace-desktop-grid:not([hidden]) {
     display: grid;
     grid-template-columns: var(--sidebar-layout-width, 280px) minmax(0, 1fr) var(--workspace-reader-track, 0px);
     grid-template-rows: minmax(0, 1fr);
@@ -459,6 +460,11 @@
   background: var(--appearance-card-translucent);
 }
 
+/* 后台任务卡片接入设置页同款 52% 半透明层后，显式保留悬停反馈（避免未分层 card 规则盖住 Tailwind hover:bg-hover）。 */
+:root[data-has-background="true"] .task-record[data-workspace-surface="card"]:hover {
+  background: color-mix(in srgb, var(--appearance-card-translucent), var(--text) 6%);
+}
+
 :root[data-has-background="true"] [data-workspace-surface="subtle"],
 :root[data-has-background="true"] [data-kind="loading"][data-density] {
   background: var(--side-tint);
@@ -466,6 +472,49 @@
 
 :root[data-has-background="true"] [data-workspace-surface="invalid"] {
   background: color-mix(in srgb, var(--danger) 8%, transparent);
+}
+
+/*
+ * 用户要求（2026-12-17）：会话正文中的「已编辑 N 个文件」汇总卡与右侧子智能体详情 36px 元信息条在开启背景图片时增加轻微透明度
+ * （保留高不透明度 78% / 图标底框 72%），相比设置页 52% 半透明卡片更稳重、轻微透出底图色调且保持文字与状态徽章高可读性；
+ * 无背景图时保持原不透明 bg-side / bg-bg 不变。
+ */
+:root[data-has-background="true"] [data-role="edited-files-summary-card"],
+:root[data-has-background="true"] [data-role="subagent-meta-bar"] {
+  background: color-mix(in srgb, var(--side) 78%, transparent);
+}
+
+:root[data-has-background="true"] [data-role="edited-files-summary-card"] .edited-files-icon {
+  background: color-mix(in srgb, var(--bg) 72%, transparent);
+}
+
+/*
+ * 用户要求（MCP / Skills 表格背景透出一致性，对齐 product-behavior.md）：
+ * - 开启背景图且表格未发生对应侧横向滚动遮挡时，表头采用与 --side-tint 一致的微透层，首列（名称）与末列（操作）保持透明，
+ *   让整张表格卡片与其他设置卡片一样统一呈现 52% 半透明底色，消除“左白-中透-右白”割裂感；
+ * - 仅当横向滚动导致左侧或右侧内容进入固定列下方（data-scroll-left/right-stuck="true"）时，对应侧固定列恢复实底防文字穿透。
+ */
+:root[data-has-background="true"] [data-extension-matrix-scroll="true"] th[data-matrix-cell="header"] {
+  background: var(--side-tint);
+}
+
+:root[data-has-background="true"] [data-extension-matrix-scroll="true"] td[data-matrix-sticky] {
+  background: transparent;
+}
+
+:root[data-has-background="true"] [data-extension-matrix-scroll="true"][data-scroll-left-stuck="true"] th[data-matrix-sticky="left"],
+:root[data-has-background="true"] [data-extension-matrix-scroll="true"][data-scroll-right-stuck="true"] th[data-matrix-sticky="right"] {
+  background: color-mix(in srgb, var(--side) 76%, var(--bg));
+}
+
+:root[data-has-background="true"] [data-extension-matrix-scroll="true"][data-scroll-left-stuck="true"] td[data-matrix-sticky="left"],
+:root[data-has-background="true"] [data-extension-matrix-scroll="true"][data-scroll-right-stuck="true"] td[data-matrix-sticky="right"] {
+  background: var(--appearance-card-bg);
+}
+
+:root[data-has-background="true"] [data-extension-matrix-scroll="true"][data-scroll-left-stuck="true"] tr:hover td[data-matrix-sticky="left"],
+:root[data-has-background="true"] [data-extension-matrix-scroll="true"][data-scroll-right-stuck="true"] tr:hover td[data-matrix-sticky="right"] {
+  background: color-mix(in srgb, var(--appearance-card-bg), var(--text) 4%);
 }
 
 /* 远程会话程序下载（totalBytes 未知时）的不确定进度条平滑滑动动画，遵守减少动态效果 */

@@ -7,8 +7,34 @@ export * from "./appearanceColorFont";
 
 export type ThemeMode = "light" | "dark" | "system";
 export type BackgroundFit = "cover" | "contain";
+export type BuiltinBackgroundPresetId = "parity-mist" | "dawn-silk" | "mint-breeze" | "aurora-mist" | "twilight-iris" | "midnight-nebula" | "misty-peaks";
+export type BackgroundPresetId = "none" | "custom" | BuiltinBackgroundPresetId;
 export type FontWeightChoice = 400 | 500 | 600;
 export type ProjectThreadLimit = 5 | 10 | 20 | 50;
+
+export interface BackgroundPresetDefinition {
+  readonly id: BuiltinBackgroundPresetId;
+  readonly label: string;
+  readonly src: string;
+}
+
+export const BACKGROUND_PRESET_NONE = "none" as const;
+export const BACKGROUND_PRESET_CUSTOM = "custom" as const;
+// 用户特定要求（2026-12-17）：默认选中内置背景「晴雾波纹」（parity-mist），默认透明度 40%。
+export const DEFAULT_BACKGROUND_PRESET_ID: BuiltinBackgroundPresetId = "parity-mist";
+
+// 与 assets/harness/features/appearance/background-presets.js 保持同构内置背景图清单。
+export const BUILTIN_BACKGROUND_PRESETS: readonly BackgroundPresetDefinition[] = Object.freeze([
+  Object.freeze({ id: "parity-mist", label: "晴雾波纹", src: "/backgrounds/parity-mist.png" }),
+  Object.freeze({ id: "dawn-silk", label: "晨曦霞光", src: "/backgrounds/dawn-silk.svg" }),
+  Object.freeze({ id: "mint-breeze", label: "薄荷云影", src: "/backgrounds/mint-breeze.svg" }),
+  Object.freeze({ id: "aurora-mist", label: "极光青黛", src: "/backgrounds/aurora-mist.svg" }),
+  Object.freeze({ id: "twilight-iris", label: "暮色紫霓", src: "/backgrounds/twilight-iris.svg" }),
+  Object.freeze({ id: "midnight-nebula", label: "深海星尘", src: "/backgrounds/midnight-nebula.svg" }),
+  Object.freeze({ id: "misty-peaks", label: "远山层岚", src: "/backgrounds/misty-peaks.svg" }),
+]);
+
+const BUILTIN_BACKGROUND_PRESET_MAP = new Map<string, BackgroundPresetDefinition>(BUILTIN_BACKGROUND_PRESETS.map(item => [item.id, item]));
 
 export interface ThemePaletteColors {
   readonly background: string;
@@ -35,6 +61,7 @@ export interface AppearanceSettings {
   codeFontSize: number;
   fileReadingFontSize: number;
   contrast: number;
+  backgroundPreset: BackgroundPresetId;
   backgroundOpacity: number;
   backgroundFit: BackgroundFit;
   conversationWidth: number;
@@ -57,7 +84,7 @@ export const FONT_WEIGHT_CHOICES: readonly FontWeightChoice[] = Object.freeze([4
 // 用户特定要求（同步 assets/harness/features/appearance/theme.js 与产品规范）：
 // - 默认字号为界面 14px（10～32px）、代码 12px（8～32px）、文件阅读 13px（6～32px）；
 // - 对比度范围 0～100%（浅色默认 45、深色默认 60）；
-// - 自定义背景透明度默认 5%（范围 1～100%）；
+// - 背景图片默认选中内置「晴雾波纹」（parity-mist），默认透明度 40%（范围 1～100%）；
 // - 会话正文宽度上限默认 950px（范围 320～3840px）；
 // - 实时会话缓存数默认 4 个（范围 1～20 个，仅保存于当前客户端）；
 // - Android 自动主题光照阈值默认 10 lux（范围 5～40 lux）。
@@ -66,7 +93,7 @@ export const APPEARANCE_BOUNDS = Object.freeze({
   codeFontSize: Object.freeze({ min: 8, max: 32, default: 12 }),
   fileReadingFontSize: Object.freeze({ min: 6, max: 32, default: 13 }),
   contrast: Object.freeze({ min: 0, max: 100, lightDefault: 45, darkDefault: 60 }),
-  backgroundOpacity: Object.freeze({ min: 1, max: 100, default: 5 }),
+  backgroundOpacity: Object.freeze({ min: 1, max: 100, default: 40 }),
   conversationWidth: Object.freeze({ min: 320, max: 3840, default: 950 }),
   liveThreadCacheLimit: Object.freeze({ min: 1, max: 20, default: 4 }),
   automaticThemeLightLux: Object.freeze({ min: 5, max: 40, default: 10 }),
@@ -79,6 +106,7 @@ export const DEFAULT_APPEARANCE_SETTINGS: Readonly<AppearanceSettings> = Object.
   codeFontSize: APPEARANCE_BOUNDS.codeFontSize.default,
   fileReadingFontSize: APPEARANCE_BOUNDS.fileReadingFontSize.default,
   contrast: APPEARANCE_BOUNDS.contrast.lightDefault,
+  backgroundPreset: DEFAULT_BACKGROUND_PRESET_ID,
   backgroundOpacity: APPEARANCE_BOUNDS.backgroundOpacity.default,
   backgroundFit: "cover",
   conversationWidth: APPEARANCE_BOUNDS.conversationWidth.default,
@@ -182,6 +210,36 @@ function normalizeBackgroundFit(raw: unknown, fallback: BackgroundFit): Backgrou
   return raw === "cover" || raw === "contain" ? raw : fallback;
 }
 
+export function normalizeBackgroundPreset(raw: unknown, fallback: BackgroundPresetId = DEFAULT_BACKGROUND_PRESET_ID): BackgroundPresetId {
+  if (raw === BACKGROUND_PRESET_NONE || raw === BACKGROUND_PRESET_CUSTOM) return raw;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (BUILTIN_BACKGROUND_PRESET_MAP.has(trimmed)) return trimmed as BuiltinBackgroundPresetId;
+  }
+  return fallback;
+}
+
+export function findBackgroundPreset(id: unknown): BackgroundPresetDefinition | null {
+  return typeof id === "string" ? (BUILTIN_BACKGROUND_PRESET_MAP.get(id) ?? null) : null;
+}
+
+export function resolveActiveBackground(
+  backgroundPreset: unknown,
+  customBackground?: { readonly dataUrl?: string; readonly name?: string } | null,
+): { readonly kind: "preset" | "custom"; readonly id: BackgroundPresetId; readonly src: string; readonly name: string } | null {
+  const presetId = normalizeBackgroundPreset(backgroundPreset, DEFAULT_BACKGROUND_PRESET_ID);
+  if (presetId === BACKGROUND_PRESET_NONE) return null;
+  if (presetId === BACKGROUND_PRESET_CUSTOM) {
+    const dataUrl = typeof customBackground?.dataUrl === "string" ? customBackground.dataUrl : "";
+    if (!dataUrl) return null;
+    const trimmedName = typeof customBackground?.name === "string" ? customBackground.name.trim() : "";
+    return { kind: "custom", id: BACKGROUND_PRESET_CUSTOM, src: dataUrl, name: trimmedName || "背景图片" };
+  }
+  const preset = findBackgroundPreset(presetId);
+  if (!preset) return null;
+  return { kind: "preset", id: preset.id, src: preset.src, name: preset.label };
+}
+
 function normalizeFontWeight(raw: unknown, fallback: FontWeightChoice): FontWeightChoice {
   const num = parseFiniteNumber(raw);
   if (num === 400 || num === 500 || num === 600) return num;
@@ -235,6 +293,7 @@ function resolveBaseAppearance(base: Partial<AppearanceSettings>): AppearanceSet
       APPEARANCE_BOUNDS.fileReadingFontSize.default,
     ),
     contrast: clampInteger(base.contrast, APPEARANCE_BOUNDS.contrast.min, APPEARANCE_BOUNDS.contrast.max, APPEARANCE_BOUNDS.contrast.lightDefault),
+    backgroundPreset: normalizeBackgroundPreset(base.backgroundPreset, DEFAULT_APPEARANCE_SETTINGS.backgroundPreset),
     backgroundOpacity: clampInteger(
       base.backgroundOpacity,
       APPEARANCE_BOUNDS.backgroundOpacity.min,
@@ -296,6 +355,9 @@ export function clampAppearanceSettings(
     contrast: has("contrast")
       ? clampInteger(patch.contrast, APPEARANCE_BOUNDS.contrast.min, APPEARANCE_BOUNDS.contrast.max, resolvedBase.contrast)
       : resolvedBase.contrast,
+    backgroundPreset: has("backgroundPreset")
+      ? normalizeBackgroundPreset(patch.backgroundPreset, resolvedBase.backgroundPreset)
+      : resolvedBase.backgroundPreset,
     backgroundOpacity: has("backgroundOpacity")
       ? clampInteger(patch.backgroundOpacity, APPEARANCE_BOUNDS.backgroundOpacity.min, APPEARANCE_BOUNDS.backgroundOpacity.max, resolvedBase.backgroundOpacity)
       : resolvedBase.backgroundOpacity,

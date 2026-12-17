@@ -2,6 +2,8 @@
 
 import { isAndroidContainer, subscribeAndroidAmbientLight, syncAndroidSystemBars } from "../../platform.js";
 import {
+  BACKGROUND_PRESET_CUSTOM,
+  BACKGROUND_PRESET_NONE,
   ambientLightStatus,
   appearance,
   appearanceButtonColor,
@@ -27,6 +29,7 @@ import {
   hasSavedAppearancePalette,
   isBuiltinThemesLoaded,
   listAppearanceThemes,
+  listBuiltinBackgroundPresets,
   loadBuiltinThemes,
   localAppearance,
   observeAutomaticThemeShift,
@@ -40,6 +43,7 @@ import {
   remoteBackground,
   remoteBackgroundDataPattern,
   resetAutomaticThemeCompensation,
+  resolveActiveBackground,
   resolveThemePalette,
   selectAppearanceThemePreset,
   setAmbientLightStatus,
@@ -113,7 +117,8 @@ function readSafeAreaPx(name, fallback) {
 // 分别计算真实可见亮度以决定 Android 系统栏图标明暗；无图片或图片未就绪时回退纯底色亮度。
 export function computeAndroidSystemBarLights(background, image = queryNode("#remote-background")) {
   const baseLight = isLightHexColor(background);
-  if (!remoteBackground.dataUrl || !image || !image.complete || !(image.naturalWidth > 0) || !(image.naturalHeight > 0)) {
+  const activeBackground = resolveActiveBackground(appearance.backgroundPreset, remoteBackground);
+  if (!activeBackground?.src || !image || !image.complete || !(image.naturalWidth > 0) || !(image.naturalHeight > 0)) {
     return { statusBarLight: baseLight, navigationBarLight: baseLight };
   }
   const alpha = Math.min(1, Math.max(0, Number(appearance.backgroundOpacity || 0) / 100));
@@ -169,7 +174,9 @@ function syncCurrentAndroidSystemBars(background = appearance.colors[appearance.
 export function syncRemoteBackground() {
   const image = queryNode("#remote-background");
   if (!image) return;
-  const hasBackground = Boolean(remoteBackground.dataUrl);
+  const activeBackground = resolveActiveBackground(appearance.backgroundPreset, remoteBackground);
+  const activeSrc = activeBackground?.src || "";
+  const hasBackground = Boolean(activeSrc);
   const opacity = String(appearance.backgroundOpacity / 100);
   const fit = appearance.backgroundFit;
   if (typeof document !== "undefined" && document.documentElement?.dataset) {
@@ -183,9 +190,9 @@ export function syncRemoteBackground() {
       image._elvesSystemBarsLoadBound = true;
       image.addEventListener("load", () => syncCurrentAndroidSystemBars());
     }
-    if (image.getAttribute("src") !== remoteBackground.dataUrl) image.src = remoteBackground.dataUrl;
+    if (image.getAttribute("src") !== activeSrc) image.src = activeSrc;
   } else image.removeAttribute("src");
-  syncOverlayBackgroundLayers(hasBackground, remoteBackground.dataUrl, opacity, fit);
+  syncOverlayBackgroundLayers(hasBackground, activeSrc, opacity, fit);
   syncOverlayBackgroundObserver(hasBackground);
   if (typeof syncCurrentAndroidSystemBars === "function") syncCurrentAndroidSystemBars();
 }
@@ -251,12 +258,9 @@ function syncOverlayBackgroundObserver(hasBackground) {
     for (const record of records) {
       for (const node of record.addedNodes || []) {
         if (mayContainOverlayBackgroundHost(node)) {
-          syncOverlayBackgroundLayers(
-            Boolean(remoteBackground.dataUrl),
-            remoteBackground.dataUrl,
-            String(appearance.backgroundOpacity / 100),
-            appearance.backgroundFit,
-          );
+          const activeBackground = resolveActiveBackground(appearance.backgroundPreset, remoteBackground);
+          const activeSrc = activeBackground?.src || "";
+          syncOverlayBackgroundLayers(Boolean(activeSrc), activeSrc, String(appearance.backgroundOpacity / 100), appearance.backgroundFit);
           return;
         }
       }
@@ -517,6 +521,7 @@ export function startAppearance() {
     root.dataset.theme = appearance.theme;
     root.style.colorScheme = appearance.theme;
     syncProductLogos(appearance.theme);
+    syncRemoteBackground();
     syncCurrentAndroidSystemBars(appearance.colors[appearance.theme]?.background);
   } else {
     applyAppearance(consumeRepairedThemeFallback());
@@ -565,7 +570,7 @@ export function startAppearance() {
     clearThemeDiagnosticTimers();
   });
   globalThis.addEventListener("pageshow", () => {
-    if (remoteBackground.dataUrl && typeof syncRemoteBackground === "function") syncRemoteBackground();
+    if (resolveActiveBackground(appearance.backgroundPreset, remoteBackground)?.src && typeof syncRemoteBackground === "function") syncRemoteBackground();
   });
   // 用户要求 PC 端与独立 Harness 网页的自动主题跟随系统颜色实时切换；仅 Android App 订阅环境光线传感器。
   // 独立桌面客户端额外监听原生系统主题变更事件（elves-system-theme-change），与浏览器 matchMedia 双重兜底且不触碰 Android 分支。
@@ -621,6 +626,7 @@ export function createAppearanceRuntimeBridge() {
     },
     applyAppearance: (save = false) => applyAppearance(save),
     listAppearanceThemes,
+    listBackgroundPresets: listBuiltinBackgroundPresets,
     resolveThemePalette,
     appearanceThemeColors,
     appearanceButtonColor,
@@ -628,14 +634,19 @@ export function createAppearanceRuntimeBridge() {
     saveRemoteBackground: async record => {
       await writeRemoteBackground(record);
       setRemoteBackground(record);
+      appearance.backgroundPreset = BACKGROUND_PRESET_CUSTOM;
       rememberCustomRemoteBackgroundPresence(true);
-      syncRemoteBackground();
+      applyAppearance(true);
     },
     clearRemoteBackground: async () => {
       await deleteRemoteBackground();
       setRemoteBackground({ dataUrl: "", name: "" });
       rememberCustomRemoteBackgroundPresence(false);
-      syncRemoteBackground();
+      // 删除自定义图片时：若当前正使用该自定义图则切回「无背景」并禁用透明度/铺法；若当前使用自带背景则保持原自带背景不变。
+      if (appearance.backgroundPreset === BACKGROUND_PRESET_CUSTOM) {
+        appearance.backgroundPreset = BACKGROUND_PRESET_NONE;
+      }
+      applyAppearance(true);
     },
     setAppearanceThemeMode,
     resetAppearanceToDefaults: async () => {

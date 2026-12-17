@@ -4,6 +4,8 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { maskAccountEmail } from "../assets/harness/format.js";
+import * as harnessBgPresets from "../assets/harness/features/appearance/background-presets.js";
+import { loadHarnessCss } from "./harness-css-helper.mjs";
 import { REPO_ROOT, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
 const settingsModel = await importWorkspaceModule("apps/elves-workspace/src/pages/settings/settingsModel.ts");
@@ -66,7 +68,8 @@ test("clampAppearanceSettings：默认字号与外观边界严格对齐产品规
   assert.equal(defaults.codeFontSize, 12);
   assert.equal(defaults.fileReadingFontSize, 13);
   assert.equal(defaults.contrast, 45);
-  assert.equal(defaults.backgroundOpacity, 5);
+  assert.equal(defaults.backgroundPreset, "parity-mist");
+  assert.equal(defaults.backgroundOpacity, 40);
   assert.equal(defaults.backgroundFit, "cover");
   assert.equal(defaults.conversationWidth, 950);
   assert.equal(defaults.liveThreadCacheLimit, 4);
@@ -154,7 +157,8 @@ test("clampAppearanceSettings：上下越界、小数、字符串与非法输入
   assert.equal(patched.codeFontSize, 12);
   assert.equal(patched.fileReadingFontSize, 13);
   assert.equal(patched.contrast, 62);
-  assert.equal(patched.backgroundOpacity, 5);
+  assert.equal(patched.backgroundPreset, "parity-mist");
+  assert.equal(patched.backgroundOpacity, 40);
   assert.equal(patched.backgroundFit, "contain");
   assert.equal(patched.conversationWidth, 1100);
   assert.equal(patched.liveThreadCacheLimit, 9);
@@ -1569,4 +1573,147 @@ test("会话命名实例过滤：Claude 账号登录方式禁用且不出现在�
   assert.match(namingSource, /item\.installed && !isClaudeAccountInstance\(item\)/, "会话命名实例列表必须过滤掉 Claude 账号登录方式");
   assert.match(namingSource, /isClaudeAccountInstance\(known\)\s*\?\s*`\$\{knownLabel\}（账号登录暂不支持）`/);
   assert.match(namingSource, /Claude 账号登录实例暂不支持用于会话命名/);
+});
+
+test("内置背景图片预设与方案 A 融合卡片：默认晴雾波纹 + 40% 透明度、资源同步与自定义上传删除链路", async () => {
+  const { BUILTIN_BACKGROUND_PRESETS, DEFAULT_BACKGROUND_PRESET_ID, normalizeBackgroundPreset, resolveActiveBackground } = appearanceModelMod;
+  const runtimeBridgeMod = await importWorkspaceModule("apps/elves-workspace/src/pages/settings/runtimeBridge.ts");
+
+  // 1. 前后端内置背景预设清单严格同构，默认选中「晴雾波纹」，且所有静态资源文件真实存在于 assets/harness/backgrounds/
+  assert.equal(DEFAULT_BACKGROUND_PRESET_ID, "parity-mist");
+  assert.equal(harnessBgPresets.DEFAULT_BACKGROUND_PRESET_ID, "parity-mist");
+  assert.deepEqual(
+    BUILTIN_BACKGROUND_PRESETS.map(item => ({ id: item.id, label: item.label, src: item.src })),
+    harnessBgPresets.BUILTIN_BACKGROUND_PRESETS.map(item => ({ id: item.id, label: item.label, src: item.src })),
+  );
+  assert.equal(BUILTIN_BACKGROUND_PRESETS[0].id, "parity-mist");
+  assert.equal(BUILTIN_BACKGROUND_PRESETS[0].label, "晴雾波纹");
+  for (const preset of BUILTIN_BACKGROUND_PRESETS) {
+    const assetFile = path.join(REPO_ROOT, "assets/harness", preset.src.replace(/^\//, ""));
+    assert.ok(statSync(assetFile).size > 0, `内置背景资源文件必须存在且非空: ${preset.src}`);
+  }
+
+  // 2. normalizeBackgroundPreset 与 resolveActiveBackground 边界覆盖
+  assert.equal(normalizeBackgroundPreset("none"), "none");
+  assert.equal(normalizeBackgroundPreset("custom"), "custom");
+  assert.equal(normalizeBackgroundPreset("aurora-mist"), "aurora-mist");
+  assert.equal(normalizeBackgroundPreset("non-existent-id"), "parity-mist");
+  assert.equal(resolveActiveBackground("none", { dataUrl: "data:image/png;base64,AA==", name: "a.png" }), null);
+  assert.deepEqual(resolveActiveBackground("parity-mist", { dataUrl: "", name: "" }), {
+    kind: "preset",
+    id: "parity-mist",
+    src: "/backgrounds/parity-mist.png",
+    name: "晴雾波纹",
+  });
+  assert.equal(resolveActiveBackground("custom", { dataUrl: "", name: "" }), null);
+  assert.deepEqual(resolveActiveBackground("custom", { dataUrl: "data:image/png;base64,AA==", name: "my.png" }), {
+    kind: "custom",
+    id: "custom",
+    src: "data:image/png;base64,AA==",
+    name: "my.png",
+  });
+
+  // 3. 运行时桥接状态联动：默认晴雾波纹 + 40%、上传自动切 custom、删除在 custom 态切 none / 在自带态保留原预设、恢复默认回晴雾波纹
+  const bridge = runtimeBridgeMod.createNoopSettingsRuntimeBridge();
+  assert.equal(bridge.appearance.getState().backgroundPreset, "parity-mist");
+  assert.equal(bridge.appearance.getState().backgroundOpacity, 40);
+  await bridge.appearance.saveRemoteBackground({ dataUrl: "data:image/png;base64,AA==", name: "custom.png" });
+  assert.equal(bridge.appearance.getState().backgroundPreset, "custom");
+  assert.equal(bridge.appearance.getState().remoteBackground.name, "custom.png");
+
+  // 切到自带预设后删除自定义图，不打断当前自带预设
+  bridge.appearance.updateState({ backgroundPreset: "aurora-mist" });
+  await bridge.appearance.clearRemoteBackground();
+  assert.equal(bridge.appearance.getState().backgroundPreset, "aurora-mist");
+  assert.equal(bridge.appearance.getState().remoteBackground.dataUrl, "");
+
+  // 当前正使用自定义图时删除，自动切回「无背景」
+  await bridge.appearance.saveRemoteBackground({ dataUrl: "data:image/png;base64,BB==", name: "custom2.png" });
+  assert.equal(bridge.appearance.getState().backgroundPreset, "custom");
+  await bridge.appearance.clearRemoteBackground();
+  assert.equal(bridge.appearance.getState().backgroundPreset, "none");
+
+  // 恢复默认外观回到「晴雾波纹」与 40% 透明度
+  bridge.appearance.updateState({ backgroundOpacity: 18 });
+  await bridge.appearance.resetAppearanceToDefaults();
+  assert.equal(bridge.appearance.getState().backgroundPreset, "parity-mist");
+  assert.equal(bridge.appearance.getState().backgroundOpacity, 40);
+
+  // 4. BackgroundImageCard 方案 A 融合结构核对（无重复独立移除按钮行、包含画廊网格与独立兄弟删除按钮）
+  const bgCardSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/appearance/BackgroundImageCard.tsx"), "utf8");
+  assert.match(bgCardSource, /id="appearance-background-gallery"/);
+  assert.match(bgCardSource, /data-background-preset=\{BACKGROUND_PRESET_NONE\}/);
+  assert.match(bgCardSource, /id="appearance-background-delete"/);
+  assert.match(bgCardSource, /data-background-upload="true"/);
+
+  // 5. MCP/Skills 扩展矩阵表格背景透出与桌面切页隐藏优先级回归门禁（经 harness-css-helper 解析实际产出 CSS）
+  const matrixSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/extensions/ExtensionMatrixShell.tsx"), "utf8");
+  assert.match(matrixSource, /data-extension-matrix-scroll="true"/);
+  assert.match(matrixSource, /data-scroll-left-stuck=/);
+  assert.match(matrixSource, /data-scroll-right-stuck=/);
+  assert.match(matrixSource, /data-matrix-cell="header"/);
+  assert.match(matrixSource, /data-matrix-sticky="left"/);
+  assert.match(matrixSource, /data-matrix-sticky="right"/);
+
+  const sheet = loadHarnessCss();
+  const hasRule = (selMatcher, prop, valMatcher) =>
+    sheet.allRules.some(
+      rule =>
+        selMatcher(rule.selectorText) &&
+        rule.declarations.some(d => d.prop === prop && (typeof valMatcher === "function" ? valMatcher(d.value) : d.value === valMatcher)),
+    );
+  assert.equal(
+    hasRule(sel => sel.includes(".workspace.workspace-desktop-grid:not([hidden])"), "display", "grid"),
+    true,
+    "桌面三列网格必须限定 :not([hidden])，避免切往设置/定时任务/远程会话时会话层未隐藏",
+  );
+  assert.equal(
+    hasRule(sel => sel.includes("data-has-background") && sel.includes("th[data-matrix-cell"), "background", "var(--side-tint)"),
+    true,
+    "开启背景图时扩展矩阵表头应采用 --side-tint 微透层",
+  );
+  assert.equal(
+    hasRule(
+      sel => sel.includes("data-has-background") && sel.includes("td[data-matrix-sticky]"),
+      "background",
+      val => val === "transparent" || val === "0 0",
+    ),
+    true,
+    "开启背景图且未横向遮挡时，扩展矩阵首末列应保持透明与卡片统一透出",
+  );
+  assert.equal(
+    hasRule(sel => sel.includes("data-scroll-left-stuck") && sel.includes("td[data-matrix-sticky="), "background", "var(--appearance-card-bg)"),
+    true,
+    "横向滚动发生遮挡时，对应侧固定列必须恢复实底防止文字穿透",
+  );
+  assert.equal(
+    hasRule(
+      sel => sel.includes("data-has-background") && sel.includes("edited-files-summary-card") && !sel.includes("edited-files-icon"),
+      "background",
+      val => val.includes("color-mix") && val.includes("var(--side)") && val.includes("78%"),
+    ),
+    true,
+    "开启背景图时，已编辑文件汇总卡应应用 78% 高不透明轻透底色",
+  );
+  assert.equal(
+    hasRule(
+      sel => sel.includes("data-has-background") && sel.includes("subagent-meta-bar"),
+      "background",
+      val => val.includes("color-mix") && val.includes("var(--side)") && val.includes("78%"),
+    ),
+    true,
+    "开启背景图时，子智能体详情 36px 元信息条应应用 78% 高不透明轻透底色",
+  );
+  const readerExtSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/ReaderExtensionViews.tsx"), "utf8");
+  assert.match(readerExtSource, /data-workspace-surface="card"[\s\S]*?className="task-record-skeleton/);
+  assert.match(readerExtSource, /data-workspace-surface="card"[\s\S]*?className="task-record /);
+  assert.equal(
+    hasRule(
+      sel => sel.includes("data-has-background") && sel.includes(".task-record") && sel.includes(":hover"),
+      "background",
+      val => val.includes("color-mix") && val.includes("var(--appearance-card-translucent)"),
+    ),
+    true,
+    "开启背景图时，后台任务卡片悬停应保留基于半透明卡片层的抬升反馈",
+  );
 });

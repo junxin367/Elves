@@ -383,7 +383,11 @@ export function TaskRecordsListView({ tab, onOpenTask, onRefresh }: TaskRecordsL
           // 遵循 DESIGN.md 第 28/101/102 条与用户要求：首次读取渲染 4 张与 .task-record 严格等高的纯骨架卡，不在顶部插“正在读取…”顶推列表。
           <div className="flex flex-col gap-2" aria-hidden="true" data-task-records-skeleton="true">
             {[0, 1, 2, 3].map(idx => (
-              <div key={idx} className="task-record-skeleton flex h-[64px] flex-col justify-center gap-2 rounded-[8px] border border-line bg-bg px-3 py-2.5">
+              <div
+                key={idx}
+                data-workspace-surface="card"
+                className="task-record-skeleton flex h-[64px] flex-col justify-center gap-2 rounded-[8px] border border-line bg-bg px-3 py-2.5"
+              >
                 <SkeletonLine variant="title" width={idx % 2 === 0 ? "68%" : "52%"} />
                 <div className="flex items-center gap-2">
                   <SkeletonBox width={52} height={16} rounded="pill" />
@@ -412,6 +416,7 @@ export function TaskRecordsListView({ tab, onOpenTask, onRefresh }: TaskRecordsL
                 <button
                   key={row.id}
                   type="button"
+                  data-workspace-surface="card"
                   title={displayTitle}
                   aria-label={displayTitle}
                   onClick={() => onOpenTask?.(row)}

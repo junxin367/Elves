@@ -297,7 +297,8 @@ export async function mountSettingsIslandInBrowser(
       conversationWidth: 950,
       projectThreadLimit: 10,
       liveThreadCacheLimit: 4,
-      backgroundOpacity: 5,
+      backgroundPreset: "parity-mist",
+      backgroundOpacity: 40,
       backgroundFit: "cover",
       remoteBackground: { dataUrl: "", name: "" },
     };
@@ -327,16 +328,20 @@ export async function mountSettingsIslandInBrowser(
         appearanceButtonColor: palette => palette?.button || null,
         readRemoteBackground: async () => (appearanceState.remoteBackground.dataUrl ? structuredClone(appearanceState.remoteBackground) : null),
         saveRemoteBackground: async rec => {
+          appearanceState.backgroundPreset = "custom";
           appearanceState.remoteBackground = { dataUrl: String(rec?.dataUrl || ""), name: String(rec?.name || "") };
         },
         clearRemoteBackground: async () => {
           appearanceState.remoteBackground = { dataUrl: "", name: "" };
+          if (appearanceState.backgroundPreset === "custom") appearanceState.backgroundPreset = "none";
         },
         setAppearanceThemeMode(mode, opts = {}) {
           appearanceState.themeMode = mode;
           if (opts?.theme) appearanceState.theme = opts.theme;
         },
         resetAppearanceToDefaults: async () => {
+          appearanceState.backgroundPreset = "parity-mist";
+          appearanceState.backgroundOpacity = 40;
           appearanceState.remoteBackground = { dataUrl: "", name: "" };
         },
         subscribeAndroidAmbientLight: () => () => {},

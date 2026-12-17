@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" preserveAspectRatio="xMidYMid slice">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#dbe8f6"/>
+      <stop offset="52%" stop-color="#cfdcf0"/>
+      <stop offset="100%" stop-color="#9db5d1"/>
+    </linearGradient>
+    <radialGradient id="moon" cx="72%" cy="24%" r="22%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.85"/>
+      <stop offset="45%" stop-color="#eef5ff" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#eef5ff" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1600" height="1000" fill="url(#sky)"/>
+  <rect width="1600" height="1000" fill="url(#moon)"/>
+  <path d="M0 610 Q 220 490 480 570 T 1020 535 T 1600 580 L 1600 1000 L 0 1000 Z" fill="#89a4c4" opacity="0.45"/>
+  <path d="M0 705 Q 320 560 660 665 T 1240 620 T 1600 680 L 1600 1000 L 0 1000 Z" fill="#6380a4" opacity="0.52"/>
+  <path d="M0 800 Q 280 710 620 775 T 1180 735 T 1600 790 L 1600 1000 L 0 1000 Z" fill="#3f597a" opacity="0.62"/>
+  <path d="M0 895 Q 380 830 780 880 T 1600 860 L 1600 1000 L 0 1000 Z" fill="#273c57" opacity="0.72"/>
+</svg>

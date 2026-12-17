@@ -3,6 +3,16 @@
 import { recordDiagnostic } from "../../diagnostics.js";
 import { isAndroidContainer } from "../../platform.js";
 import {
+  BACKGROUND_PRESET_CUSTOM,
+  BACKGROUND_PRESET_NONE,
+  BUILTIN_BACKGROUND_PRESETS,
+  DEFAULT_BACKGROUND_PRESET_ID,
+  findBuiltinBackgroundPreset,
+  listBuiltinBackgroundPresets,
+  normalizeBackgroundPreset,
+  resolveActiveBackground,
+} from "./background-presets.js";
+import {
   THEME_ID_PATTERN,
   appearanceContrastMax,
   appearanceContrastMin,
@@ -27,21 +37,29 @@ import {
 // 用户要求主题以独立 JSON 文件储存和引用，便于后续扩展更多主题及导入导出；
 // 各内置主题定义位于 assets/harness/themes/*.json（清单为 index.json），此处统一重导出主题注册表与文件工具。
 export {
+  BACKGROUND_PRESET_CUSTOM,
+  BACKGROUND_PRESET_NONE,
+  BUILTIN_BACKGROUND_PRESETS,
+  DEFAULT_BACKGROUND_PRESET_ID,
   THEME_ID_PATTERN,
   appearanceContrastMax,
   appearanceContrastMin,
   appearanceThemes,
   cloneThemeColors,
   fallbackThemePalette,
+  findBuiltinBackgroundPreset,
   getDefaultThemePresetId,
   isBuiltinThemesLoaded,
   listAppearanceThemes,
+  listBuiltinBackgroundPresets,
   loadBuiltinThemes,
+  normalizeBackgroundPreset,
   parseThemeDocument,
   parseThemeManifest,
   registerAppearanceThemes,
   removeAppearanceTheme,
   resetAppearanceThemeRegistry,
+  resolveActiveBackground,
   resolveThemePalette,
   serializeThemeDocument,
   themeRegistryState,
@@ -344,8 +362,10 @@ export const fontStack = (family, fallback) => (family ? `${JSON.stringify(famil
 export const projectThreadLimits = [5, 10, 20, 50];
 export const backgroundOpacityMin = 1,
   backgroundOpacityMax = 100;
-// 用户要求背景图片透明度默认值为 5%（范围 1～100%），已保存的自定义值继续保留；与产品规范同步。
-export const backgroundOpacityDefault = 5;
+// 用户特定要求（2026-12-17）：默认选中自带背景「晴雾波纹」（parity-mist），背景图片默认透明度调整为 40%（范围 1～100%），
+// 已保存的自定义透明度与自定义背景继续保留；同步核对 appearanceModel.ts、BackgroundImageCard.tsx 及产品规范。
+export const backgroundOpacityDefault = 40;
+const LEGACY_BACKGROUND_OPACITY_DEFAULT = 5;
 // 用户要求界面、代码、文件阅读三项字号的最大值统一为 32px（最小值与默认值：界面 10/14、代码 8/12、阅读 6/13）；
 // 设置页输入超过 32 时按 32 填入（见 dialog.js bindAppearanceNumberValue 的 clampToMax），已保存的旧值同样以此上限读取。
 // 修改上限时需同步核对 dialog.js 的 input max 属性与 clamp 范围、产品规范及 scripts/harness-ui-state 测试。
@@ -402,6 +422,8 @@ export function defaultAppearance(theme = systemAppearanceTheme()) {
     fileReadingFontSize: fileReadingFontDefault,
     projectThreadLimit: 5,
     liveThreadCacheLimit: liveThreadCacheDefault,
+    // 用户特定要求（2026-12-17）：首次使用与「恢复默认外观」默认选中自带背景「晴雾波纹」并配 40% 透明度。
+    backgroundPreset: DEFAULT_BACKGROUND_PRESET_ID,
     backgroundOpacity: backgroundOpacityDefault,
     backgroundFit: "cover",
   };
@@ -433,8 +455,27 @@ export function readAppearance() {
     for (const key of ["uiFontWeight", "codeFontWeight"]) if ([400, 500, 600].includes(saved[key])) value[key] = saved[key];
     if (Number.isInteger(saved.codeFontSize)) value.codeFontSize = Math.min(fontSizeMax, Math.max(8, saved.codeFontSize));
     value.automaticThemeLightLux = normalizeAutomaticThemeLightLux(saved.automaticThemeLightLux);
-    if (Number.isInteger(saved.backgroundOpacity))
-      value.backgroundOpacity = Math.min(backgroundOpacityMax, Math.max(backgroundOpacityMin, saved.backgroundOpacity));
+    const hasSavedBackgroundPreset = typeof saved.backgroundPreset === "string" && saved.backgroundPreset.trim().length > 0;
+    const hasKnownCustomBg = hasKnownCustomRemoteBackground() === "1";
+    if (hasSavedBackgroundPreset) {
+      value.backgroundPreset = normalizeBackgroundPreset(saved.backgroundPreset.trim(), DEFAULT_BACKGROUND_PRESET_ID);
+      if (Number.isInteger(saved.backgroundOpacity)) {
+        value.backgroundOpacity = Math.min(backgroundOpacityMax, Math.max(backgroundOpacityMin, saved.backgroundOpacity));
+      }
+    } else if (hasKnownCustomBg) {
+      // 老版本存档升级：此前已上传自定义背景图时无缝继承为 custom 并保留用户已调透明度。
+      value.backgroundPreset = BACKGROUND_PRESET_CUSTOM;
+      if (Number.isInteger(saved.backgroundOpacity)) {
+        value.backgroundOpacity = Math.min(backgroundOpacityMax, Math.max(backgroundOpacityMin, saved.backgroundOpacity));
+      }
+    } else {
+      // 老版本存档升级：此前未启用背景图且未记录 backgroundPreset，升级后默认启用「晴雾波纹」；
+      // 若存档仅残留旧版不可编辑默认值 5%，自动切至新默认 40%，避免默认底图几乎不可见。
+      value.backgroundPreset = DEFAULT_BACKGROUND_PRESET_ID;
+      if (Number.isInteger(saved.backgroundOpacity) && saved.backgroundOpacity !== LEGACY_BACKGROUND_OPACITY_DEFAULT) {
+        value.backgroundOpacity = Math.min(backgroundOpacityMax, Math.max(backgroundOpacityMin, saved.backgroundOpacity));
+      }
+    }
     if (["cover", "contain"].includes(saved.backgroundFit)) value.backgroundFit = saved.backgroundFit;
     if (Number.isInteger(saved.fontSize)) value.fontSize = Math.min(fontSizeMax, Math.max(10, saved.fontSize));
     if (Number.isInteger(saved.fileReadingFontSize))
@@ -464,6 +505,7 @@ export function localAppearance(value = appearance) {
     "colors",
     "fileReadingFontSize",
     "liveThreadCacheLimit",
+    "backgroundPreset",
     "backgroundOpacity",
     "backgroundFit",
   ];

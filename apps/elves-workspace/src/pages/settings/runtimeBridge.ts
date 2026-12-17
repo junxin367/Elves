@@ -3,8 +3,13 @@
 
 import {
   APPEARANCE_BOUNDS,
+  BACKGROUND_PRESET_CUSTOM,
+  BACKGROUND_PRESET_NONE,
+  BUILTIN_BACKGROUND_PRESETS,
   BUILTIN_THEME_PRESETS,
   DEFAULT_APPEARANCE_SETTINGS,
+  type BackgroundPresetDefinition,
+  type BackgroundPresetId,
   type ThemePaletteColors,
   type ThemePresetDefinition,
 } from "./model/appearanceModel";
@@ -55,6 +60,7 @@ export interface SettingsAppearanceRuntimeState {
   conversationWidth: number;
   projectThreadLimit: 5 | 10 | 20 | 50;
   liveThreadCacheLimit: number;
+  backgroundPreset: BackgroundPresetId;
   backgroundOpacity: number;
   backgroundFit: "cover" | "contain";
   remoteBackground: RemoteBackgroundRecord;
@@ -65,6 +71,7 @@ export interface SettingsAppearanceBridge {
   updateState: (patch: Partial<SettingsAppearanceRuntimeState>) => SettingsAppearanceRuntimeState;
   applyAppearance: (save?: boolean) => void;
   listAppearanceThemes: () => readonly ThemePresetDefinition[];
+  listBackgroundPresets?: () => readonly BackgroundPresetDefinition[];
   resolveThemePalette: (themeId: string) => { light: ThemePaletteColors; dark: ThemePaletteColors };
   appearanceThemeColors: (theme: "light" | "dark", palette: ThemePaletteColors, options?: { highContrast?: boolean }) => Record<string, string>;
   appearanceButtonColor: (palette: ThemePaletteColors) => string | null;
@@ -242,6 +249,7 @@ function createInitialAppearanceRuntimeState(): SettingsAppearanceRuntimeState {
     conversationWidth: DEFAULT_APPEARANCE_SETTINGS.conversationWidth,
     projectThreadLimit: DEFAULT_APPEARANCE_SETTINGS.projectThreadLimit,
     liveThreadCacheLimit: DEFAULT_APPEARANCE_SETTINGS.liveThreadCacheLimit,
+    backgroundPreset: DEFAULT_APPEARANCE_SETTINGS.backgroundPreset,
     backgroundOpacity: DEFAULT_APPEARANCE_SETTINGS.backgroundOpacity,
     backgroundFit: DEFAULT_APPEARANCE_SETTINGS.backgroundFit,
     remoteBackground: { dataUrl: "", name: "" },
@@ -275,6 +283,7 @@ export function createNoopSettingsRuntimeBridge(overrides: PartialSettingsRuntim
     },
     applyAppearance: () => {},
     listAppearanceThemes: () => BUILTIN_THEME_PRESETS,
+    listBackgroundPresets: () => BUILTIN_BACKGROUND_PRESETS,
     resolveThemePalette: themeId => {
       const found = BUILTIN_THEME_PRESETS.find(item => item.id === themeId) ?? BUILTIN_THEME_PRESETS[0];
       return {
@@ -291,10 +300,14 @@ export function createNoopSettingsRuntimeBridge(overrides: PartialSettingsRuntim
     appearanceButtonColor: palette => (typeof palette.button === "string" && /^#[0-9a-f]{6}$/i.test(palette.button) ? palette.button : null),
     readRemoteBackground: async () => (appearanceState.remoteBackground.dataUrl ? { ...appearanceState.remoteBackground } : null),
     saveRemoteBackground: async record => {
-      appearanceState = { ...appearanceState, remoteBackground: { ...record } };
+      appearanceState = { ...appearanceState, backgroundPreset: BACKGROUND_PRESET_CUSTOM, remoteBackground: { ...record } };
     },
     clearRemoteBackground: async () => {
-      appearanceState = { ...appearanceState, remoteBackground: { dataUrl: "", name: "" } };
+      appearanceState = {
+        ...appearanceState,
+        backgroundPreset: appearanceState.backgroundPreset === BACKGROUND_PRESET_CUSTOM ? BACKGROUND_PRESET_NONE : appearanceState.backgroundPreset,
+        remoteBackground: { dataUrl: "", name: "" },
+      };
     },
     setAppearanceThemeMode: (mode, options) => {
       appearanceState = {

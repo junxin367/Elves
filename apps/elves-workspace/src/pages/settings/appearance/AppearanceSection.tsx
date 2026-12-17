@@ -106,7 +106,7 @@ export function AppearanceSection({ bridge, className }: AppearanceSectionProps)
         open={resetConfirmOpen}
         onOpenChange={setResetConfirmOpen}
         title="恢复默认外观"
-        description="将恢复当前客户端的默认配色、字体和字号，并移除背景图片。是否继续？"
+        description="将恢复当前客户端的默认配色、字体、字号和默认背景图片，并清除已上传的自定义图片。是否继续？"
         tone="danger"
         confirmLabel="恢复默认外观"
         cancelLabel="取消"
