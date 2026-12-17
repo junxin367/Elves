@@ -615,10 +615,16 @@ async fn populate_antigravity_general_runtime(
         // （即使本机残留旧 app_storage.json 也不再白拉起后台 TUI）。
         let allow_post_catalog_probe = allow_account_probe && !catalog_unauthenticated;
         let force_account_reprobe = force_reload && !catalog_unauthenticated;
-        let agy_cli_supports_1_5_28 = matches!(
-            version_tuple,
-            Some(Ok(ver)) if *ver >= crate::antigravity::AGY_1_5_28_MIN_VERSION
-        );
+        let agy_cli_supports_1_5_28 = match version_tuple {
+            Some(Ok(ver)) => *ver >= crate::antigravity::AGY_1_5_28_MIN_VERSION,
+            _ => state
+                .controller
+                .engines
+                .antigravity()
+                .cached_cli_supports_1_5_28(instance)
+                .await
+                .unwrap_or(false),
+        };
         response["connection"] = api_config::connection_view(
             state,
             instance,

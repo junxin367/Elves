@@ -2,7 +2,7 @@
 // 将 Fast 模式、提示词优化、会话 Token 统计、Claude/AGY 额度、Skill 目录、新建会话项目分支、
 // 排队撤回编辑与多源引用路由收口到独立模块，避免 WorkspaceRootApp 单函数持续膨胀。
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   type ComposerAttachmentRef,
   type ComposerMetricsSnapshot,
@@ -72,6 +72,60 @@ export interface WorkspaceRootAuxState {
   readonly handleQuoteReaderCode: (quote: ReaderCodeQuotePayload) => void;
   readonly handleQuoteReaderDiff: (quote: DiffSelectionQuotePayload | null) => void;
   readonly handleQuoteReaderFileTarget: (target: ReaderFileContextTarget) => void;
+  readonly permissionMode: string;
+  readonly supportedPermissionModes: readonly string[] | null;
+  readonly allowBypassPermission: boolean;
+  readonly permissionPendingMode: string | null;
+  readonly permissionEffectiveMode: string | null;
+  readonly onPermissionModeChange: (mode: string) => void;
+}
+
+interface PermissionCatalogEntry {
+  readonly scope: string;
+  readonly modes: readonly string[];
+  readonly defaultMode: string;
+  readonly loadedAt: number;
+  readonly error?: string;
+}
+
+const NEW_CHAT_PERMISSION_STORAGE_KEY = "elves-new-chat-permission-v1";
+const PERMISSION_CATALOG_TTL_MS = 60_000;
+
+function readStoredNewChatPermission(scope: string, instanceId: string): string | null {
+  if (!instanceId || typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(NEW_CHAT_PERMISSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const key = `${scope || "local"}::${instanceId}`;
+    const value = parsed?.[key];
+    return typeof value === "string" && value.trim() ? value.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredNewChatPermission(scope: string, instanceId: string, mode: string): void {
+  if (!instanceId || typeof window === "undefined") return;
+  try {
+    const raw = window.localStorage.getItem(NEW_CHAT_PERMISSION_STORAGE_KEY);
+    const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+    const next = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? { ...parsed } : {};
+    next[`${scope || "local"}::${instanceId}`] = mode;
+    window.localStorage.setItem(NEW_CHAT_PERMISSION_STORAGE_KEY, JSON.stringify(next));
+  } catch {}
+}
+
+function readStringArray(value: unknown): readonly string[] | null {
+  if (!Array.isArray(value)) return null;
+  const items = value.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+  return items.length > 0 ? items : null;
+}
+
+function sameClaudePermissionMode(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  return (a === "default" || a === "manual") && (b === "default" || b === "manual");
 }
 
 function hydrateWithdrawnDraft(raw: Readonly<Record<string, unknown>>): Partial<ComposerDraftPayload> {
@@ -190,7 +244,9 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     transport,
     showNotice,
     saveSharedSettings,
+    authScope = "local",
     threadFastMode,
+    threadMeta,
   } = params;
 
   const [gitBranch, setGitBranch] = useState<string | null>(null);
@@ -208,6 +264,172 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
   const [quotaSummary, setQuotaSummary] = useState<InstanceQuotaSummary | null>(null);
   const [editingQueued, setEditingQueued] = useState(false);
   const [queueInsertBeforeIds, setQueueInsertBeforeIds] = useState<readonly string[]>([]);
+  const [permissionCatalogs, setPermissionCatalogs] = useState<Readonly<Record<string, PermissionCatalogEntry>>>({});
+  const [permissionMode, setPermissionMode] = useState("configured");
+  const permissionCatalogsRef = useRef(permissionCatalogs);
+  permissionCatalogsRef.current = permissionCatalogs;
+  const permissionSavingRef = useRef<Set<string>>(new Set());
+
+  const sessionPermissionsEnabled = capabilities.sessionPermissions === true;
+  const threadPermissionMode = readNonEmptyString(threadMeta?.permissionMode);
+
+  // 对齐 6072e9be6 features/composer/permissions.js：按实例读取 Claude/AGY 权限目录（60 秒缓存，授权变更不复用旧能力）。
+  useEffect(() => {
+    if (!authenticated || !sessionPermissionsEnabled || !activeInstanceId) return;
+    if (activeBackend !== "claude" && activeBackend !== "antigravity") return;
+    const cached = permissionCatalogsRef.current[activeInstanceId];
+    if (cached && cached.scope === authScope && !cached.error && Date.now() - cached.loadedAt < PERMISSION_CATALOG_TTL_MS) return;
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    let cancelled = false;
+    void composer
+      .loadPermissions(activeInstanceId, controller?.signal)
+      .then(result => {
+        if (cancelled) return;
+        const modes = readStringArray(result?.supportedModes) ?? [];
+        const settings =
+          result?.settings && typeof result.settings === "object" && !Array.isArray(result.settings) ? (result.settings as Record<string, unknown>) : null;
+        const defaultMode = readNonEmptyString(settings?.defaultMode) ?? readNonEmptyString(result?.defaultMode) ?? "";
+        setPermissionCatalogs(prev => ({
+          ...prev,
+          [activeInstanceId]: { scope: authScope, modes, defaultMode, loadedAt: Date.now() },
+        }));
+      })
+      .catch(error => {
+        if (cancelled || (error instanceof Error && error.name === "AbortError")) return;
+        const message = error instanceof Error ? error.message : "读取实例权限失败";
+        setPermissionCatalogs(prev => ({
+          ...prev,
+          [activeInstanceId]: { scope: authScope, modes: [], defaultMode: "", loadedAt: Date.now(), error: message },
+        }));
+      });
+    return () => {
+      cancelled = true;
+      controller?.abort();
+    };
+  }, [activeBackend, activeInstanceId, authScope, authenticated, composer, sessionPermissionsEnabled]);
+
+  const activePermissionCatalog = useMemo(() => {
+    const entry = activeInstanceId ? permissionCatalogs[activeInstanceId] : undefined;
+    return entry && entry.scope === authScope ? entry : null;
+  }, [activeInstanceId, authScope, permissionCatalogs]);
+
+  // 同步当前会话/新建态权限模式：新建态按实例记住上次选择，无记忆时继承实例默认权限设置（不修改原生全局配置）。
+  useEffect(() => {
+    if (!creating && threadPermissionMode) {
+      setPermissionMode(threadPermissionMode);
+      return;
+    }
+    if (creating) {
+      const stored = readStoredNewChatPermission(authScope, activeInstanceId);
+      if (stored) {
+        setPermissionMode(stored);
+        return;
+      }
+      if (activeBackend === "codex") {
+        setPermissionMode("configured");
+      } else {
+        setPermissionMode(activePermissionCatalog?.defaultMode || "default");
+      }
+      return;
+    }
+    setPermissionMode(activeBackend === "codex" ? "configured" : activePermissionCatalog?.defaultMode || "default");
+  }, [activeBackend, activeInstanceId, activePermissionCatalog?.defaultMode, authScope, creating, selectedThreadId, threadPermissionMode]);
+
+  const permissionDerived = useMemo(() => {
+    const runtimeModes = readStringArray(threadMeta?.permissionModes);
+    const nativeSettings =
+      threadMeta?.nativeSettings && typeof threadMeta.nativeSettings === "object" && !Array.isArray(threadMeta.nativeSettings)
+        ? (threadMeta.nativeSettings as Record<string, unknown>)
+        : null;
+    const nativePermission = readNonEmptyString(nativeSettings?.permissionMode) ?? null;
+    const changesObj =
+      nativeSettings?.changes && typeof nativeSettings.changes === "object" && !Array.isArray(nativeSettings.changes)
+        ? (nativeSettings.changes as Record<string, unknown>)
+        : null;
+    const changeRec =
+      changesObj?.permissionMode && typeof changesObj.permissionMode === "object" && !Array.isArray(changesObj.permissionMode)
+        ? (changesObj.permissionMode as Record<string, unknown>)
+        : null;
+
+    let supportedModes: readonly string[] | null = null;
+    if (activeBackend === "antigravity") {
+      supportedModes = !creating && runtimeModes ? runtimeModes : activePermissionCatalog?.modes.length ? activePermissionCatalog.modes : null;
+    } else if (activeBackend === "claude") {
+      const catalogModes = activePermissionCatalog?.modes.length ? activePermissionCatalog.modes : null;
+      if (!creating && catalogModes) {
+        const effectiveRuntime = runtimeModes ?? ["default", "manual", "acceptEdits", "plan"];
+        const instanceAllowsBypass = activePermissionCatalog?.defaultMode === "bypassPermissions";
+        supportedModes = catalogModes.filter(
+          mode =>
+            effectiveRuntime.includes(mode) ||
+            (instanceAllowsBypass && mode === "bypassPermissions") ||
+            ((mode === "default" || mode === "manual") && effectiveRuntime.some(v => v === "default" || v === "manual")),
+        );
+      } else {
+        supportedModes = catalogModes;
+      }
+    }
+
+    const allowBypass =
+      activeBackend !== "claude"
+        ? true
+        : !supportedModes
+          ? true
+          : supportedModes.includes("bypassPermissions") || activePermissionCatalog?.defaultMode === "bypassPermissions";
+
+    const desiredPermission = permissionMode === "configured" ? activePermissionCatalog?.defaultMode || null : permissionMode;
+    const isPending =
+      activeBackend === "claude" &&
+      !creating &&
+      readNonEmptyString(changeRec?.requested) === permissionMode &&
+      readNonEmptyString(changeRec?.state) === "pending" &&
+      !sameClaudePermissionMode(nativePermission, desiredPermission);
+
+    return {
+      supportedPermissionModes: supportedModes,
+      allowBypassPermission: allowBypass,
+      permissionPendingMode: isPending ? permissionMode : null,
+      permissionEffectiveMode: isPending ? nativePermission : null,
+    };
+  }, [activeBackend, activePermissionCatalog, creating, permissionMode, threadMeta]);
+
+  const onPermissionModeChange = useCallback(
+    (nextMode: string) => {
+      if (!nextMode) return;
+      if (creating) {
+        setPermissionMode(nextMode);
+        writeStoredNewChatPermission(authScope, activeInstanceId, nextMode);
+        return;
+      }
+      if (!selectedThreadId || !activeInstanceId) {
+        setPermissionMode(nextMode);
+        return;
+      }
+      if (permissionSavingRef.current.has(selectedThreadId)) return;
+      const previousMode = permissionMode;
+      permissionSavingRef.current.add(selectedThreadId);
+      setPermissionMode(nextMode);
+      void composer
+        .setThreadPermissionMode(selectedThreadId, activeInstanceId, nextMode)
+        .then(result => {
+          showNotice(
+            result.appliesTo === "immediate"
+              ? "会话权限已生效。"
+              : result.permissionPending === true
+                ? "权限选择已保存，等待原生可安全切换时生效；当前会话可继续使用。"
+                : "已保存，仅本会话的后续新轮次使用所选权限。",
+          );
+        })
+        .catch(error => {
+          setPermissionMode(previousMode);
+          showNotice(error instanceof Error ? error.message : "保存会话权限失败", true);
+        })
+        .finally(() => {
+          permissionSavingRef.current.delete(selectedThreadId);
+        });
+    },
+    [activeInstanceId, authScope, composer, creating, permissionMode, selectedThreadId, showNotice],
+  );
 
   useEffect(() => {
     setFastEnabled(threadFastMode === true);
@@ -522,5 +744,11 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     handleQuoteReaderCode,
     handleQuoteReaderDiff,
     handleQuoteReaderFileTarget,
+    permissionMode,
+    supportedPermissionModes: permissionDerived.supportedPermissionModes,
+    allowBypassPermission: permissionDerived.allowBypassPermission,
+    permissionPendingMode: permissionDerived.permissionPendingMode,
+    permissionEffectiveMode: permissionDerived.permissionEffectiveMode,
+    onPermissionModeChange,
   };
 }

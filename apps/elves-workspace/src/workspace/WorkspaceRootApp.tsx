@@ -123,7 +123,6 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [selectedInstanceId, setSelectedInstanceId] = useState("");
   const [draft, setDraft] = useState<ComposerDraftPayload>(EMPTY_COMPOSER_DRAFT);
-  const [permissionMode, setPermissionMode] = useState("configured");
   const [fileSearch, setFileSearch] = useState<{ list: readonly WorkspaceFileCandidate[]; loading: boolean }>({ list: [], loading: false });
   const [inlineOp, setInlineOp] = useState<InlineOpState>({ editId: null, editBusy: false, retryId: null });
   const [dockMode, setDockMode] = useState<ApprovalDockMode>("card");
@@ -187,16 +186,6 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     () => ({ scopeKey: activeScopeKey ?? undefined, threadId: selectedThreadId, projectId: selectedProjectId }),
     [activeScopeKey, selectedProjectId, selectedThreadId],
   );
-
-  // 同步当前会话/后端权限模式（Codex 默认 configured，Claude/AGY 默认 default；已有会话优先用服务端值）
-  const threadPermissionMode = readNonEmptyString((threadSlice?.thread as Record<string, unknown> | undefined)?.permissionMode);
-  useEffect(() => {
-    if (!creating && threadPermissionMode) {
-      setPermissionMode(threadPermissionMode);
-    } else {
-      setPermissionMode(activeBackend === "codex" ? "configured" : "default");
-    }
-  }, [activeBackend, creating, selectedThreadId, threadPermissionMode]);
 
   const isRunning = isThreadSliceActive(threadSlice);
   const aux = useWorkspaceRootAux({
@@ -705,13 +694,12 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           reasoningEffort: modelState.effort,
           onReasoningEffortChange: effort => setModelState(prev => ({ ...prev, effort })),
           allowUltraEffort: modelState.allowUltra,
-          permissionMode,
-          onPermissionModeChange: mode => {
-            setPermissionMode(mode);
-            if (!creating && selectedThreadId && activeInstanceId) {
-              void composer.setThreadPermissionMode(selectedThreadId, activeInstanceId, mode).catch(() => {});
-            }
-          },
+          permissionMode: aux.permissionMode,
+          supportedPermissionModes: aux.supportedPermissionModes,
+          allowBypassPermission: aux.allowBypassPermission,
+          permissionPendingMode: aux.permissionPendingMode,
+          permissionEffectiveMode: aux.permissionEffectiveMode,
+          onPermissionModeChange: aux.onPermissionModeChange,
           onSubmitPrompt: payload => void handleSubmitPrompt(payload),
           onStopRun: withThread(tid => composer.stopGeneration(OWNER, tid)),
           createPromptEditor: hostDeps.createPromptEditor,
