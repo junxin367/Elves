@@ -637,8 +637,8 @@ test("源码合规守卫：核心对话目录满足全部规范与零违规边�
   assert.match(toolbarMenusSource, /shouldShowMenuSearch\("auto"/, '模型弹层必须开启 searchMode="auto"（>=9 项锁存搜索）');
   assert.match(
     toolbarMenusSource,
-    /data-slot="menu-description-spacer"[\s\S]*h-\[1\.5em\]/,
-    "模型菜单无第二行消息时必须渲染 1.5em 空行占位，保证模型名称停留在第一行位置、第二行留空",
+    /modelsHaveBelowDescription[\s\S]*filteredModels\.some[\s\S]*data-slot="menu-description-spacer"[\s\S]*h-\[1\.5em\]/,
+    "模型菜单仅在当前展示列表存在第二行项时启用 1.5em 空行占位，全单行时保持垂直居中",
   );
   for (const [label, relPath] of [
     ["Select", "packages/elves-ui/src/primitives/Select.tsx"],

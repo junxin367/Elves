@@ -267,7 +267,6 @@ export function ModelVisibilityPicker({
   const isComposingRef = useRef(false);
 
   const hiddenSet = useMemo(() => new Set(hiddenModelIds), [hiddenModelIds]);
-  const hasBelowDescription = useMemo(() => models.some(entry => Boolean(entry.displayName && entry.displayName !== entry.model)), [models]);
   const summary = useMemo(() => buildVisibilitySummary(models, hiddenModelIds), [models, hiddenModelIds]);
   const triggerDisabled = disabled || (!models.length && !hiddenModelIds.length);
   const searchVisible = shouldShowMenuSearch("auto", models.length, stickySearchVisible);
@@ -306,6 +305,11 @@ export function ModelVisibilityPicker({
       return label.includes(normalizedQuery) || item.model.toLowerCase().includes(normalizedQuery);
     });
   }, [models, normalizedQuery]);
+  // 用户要求：仅当当前展示列表中存在任一模型显示第二行 ID 时，才启用双行基线并将无第二行项留在第一行、第二行留空；全单行时保持垂直居中。
+  const hasBelowDescription = useMemo(
+    () => filteredModels.some(entry => Boolean(entry.displayName && entry.displayName.trim() && entry.displayName.trim() !== entry.model)),
+    [filteredModels],
+  );
 
   const commitQuery = (next: string) => {
     setAppliedQuery(next);

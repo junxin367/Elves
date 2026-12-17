@@ -301,13 +301,14 @@ export function ComposerModelEffortMenu({
     searchMode: "auto",
   });
 
-  // 用户要求（DESIGN.md 第 54.1 条 & 2026-12-16 反馈）：同组任一模型含下方 ID 副标题时，无副标题项（如 o3-pro）保持同高基线，
-  // 且模型名称固定在第一行位置、第二行留空（不得改为单行垂直居中）；按 visibleModels 判定避免搜索单条无副标题模型时跳高。
+  // 用户要求（DESIGN.md 第 54.1 条 & 2026-12-16 反馈）：
+  // 仅当当前展示列表中存在任一模型显示第二行副标题（或隐藏当前项说明）时，才启用双行基线并将无第二行项的名称留在第一行、第二行留空；
+  // 若当前展示的模型全部只有单行名称（无第二行），则按单行高度（32px）垂直居中展示，与公共 Select / PopoverMenu 保持一致。
   const modelsHaveBelowDescription = useMemo(
     () =>
       showHiddenCurrent ||
-      visibleModels.some(entry => Boolean(entry.raw.displayName && entry.raw.displayName.trim() && entry.raw.displayName.trim() !== entry.id)),
-    [showHiddenCurrent, visibleModels],
+      filteredModels.some(entry => Boolean(entry.raw.displayName && entry.raw.displayName.trim() && entry.raw.displayName.trim() !== entry.id)),
+    [filteredModels, showHiddenCurrent],
   );
 
   const handleSelectModel = (entry: NormalizedModelEntry) => {
