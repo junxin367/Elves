@@ -20,6 +20,7 @@ export interface SettingsInstanceModelOption {
 }
 
 export type InstanceConnectionStatus = "authenticated" | "api" | "unauthenticated" | "error" | "not_installed";
+export type InstanceConnectionMode = "api" | "account";
 
 export interface SettingsInstanceRecord {
   id: string;
@@ -37,6 +38,7 @@ export interface SettingsInstanceRecord {
   isWsl?: boolean;
   distribution?: string;
   version?: string;
+  connectionMode?: InstanceConnectionMode;
   connectionStatus: InstanceConnectionStatus;
   accountSummary?: string;
   plan?: string;
@@ -46,6 +48,14 @@ export interface SettingsInstanceRecord {
   error?: string;
   models: readonly SettingsInstanceModelOption[];
   hiddenModelIds: readonly string[];
+}
+
+/**
+ * 判断实例是否为 Claude 账号登录方式（非 API 接入模式）。
+ * 用户要求：会话命名与提示词优化对 Claude 账号登录方式禁用实例且不出现在实例选择下拉中，仅放行 Codex 与 API 接入模式的 Claude 实例。
+ */
+export function isClaudeAccountInstance(instance?: { backend?: string; connectionMode?: string } | null): boolean {
+  return instance?.backend === "claude" && instance.connectionMode !== "api";
 }
 
 export function canOpenInstanceApiSettings(

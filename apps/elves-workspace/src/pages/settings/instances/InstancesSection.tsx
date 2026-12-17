@@ -583,6 +583,7 @@ function useInstancesController(props: InstancesSectionProps) {
     if (saved) {
       adapters.instance.invalidateInstanceSettings(targetId);
       notifyModelCatalogHardReset(runtimeBridge, scope, targetId, { forceModels: true });
+      void runtimeBridge.hostActions.syncInstanceCatalog(false).catch(() => {});
       triggerRefresh(targetId, { force: true });
     } else if (core.refs.externalRefreshRef.current || adapters.instance.peekInstanceSettings(s.selectedId, "general", currentInstance)?.blocked) {
       core.refs.externalRefreshRef.current = false;

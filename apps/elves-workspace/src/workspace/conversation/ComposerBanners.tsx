@@ -16,6 +16,7 @@ export interface NewChatInstanceOption {
   readonly label: string;
   readonly ready?: boolean;
   readonly disabled?: boolean;
+  readonly connectionMode?: "api" | "account";
 }
 
 export const NO_PROJECT_OPTION_VALUE = "__no_project__";

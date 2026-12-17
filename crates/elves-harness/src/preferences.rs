@@ -1234,6 +1234,35 @@ pub(super) async fn environments_value(
         .antigravity()
         .add_known_instances(&values, &mut instances)
         .await;
+    // 用户要求：会话命名与提示词优化禁用 Claude 账号登录方式且不在下拉选项中出现；
+    // 在独立阻塞线程中按原生 settings.json 为已安装 Claude 实例标注 `connectionMode`（"api" / "account"）。
+    let claude_ids: Vec<String> = instances
+        .iter()
+        .filter(|inst| inst.backend == "claude" && inst.installed)
+        .map(|inst| inst.id.clone())
+        .collect();
+    if !claude_ids.is_empty() {
+        let envs_for_mode = values.clone();
+        let mode_map = tokio::task::spawn_blocking(move || {
+            claude_ids
+                .into_iter()
+                .map(|id| {
+                    let mode = crate::instance_settings::claude_instance_connection_mode(
+                        &envs_for_mode,
+                        &id,
+                    );
+                    (id, mode)
+                })
+                .collect::<std::collections::HashMap<String, &'static str>>()
+        })
+        .await
+        .unwrap_or_default();
+        for inst in &mut instances {
+            if let Some(mode) = mode_map.get(&inst.id) {
+                inst.connection_mode = Some(*mode);
+            }
+        }
+    }
     authorization
         .check()
         .await

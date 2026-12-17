@@ -144,7 +144,13 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     () =>
       sessionState.instances
         .filter(i => i.enabled !== false)
-        .map(i => ({ id: i.id, backend: inferConversationBackend(i.backend, i.id), label: i.label || i.name || i.id, ready: i.connected !== false })),
+        .map(i => ({
+          id: i.id,
+          backend: inferConversationBackend(i.backend, i.id),
+          label: i.label || i.name || i.id,
+          ready: i.connected !== false,
+          connectionMode: i.connectionMode,
+        })),
     [sessionState.instances],
   );
 

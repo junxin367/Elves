@@ -1546,3 +1546,27 @@ test("会话实例账号行退出登录：三端（Codex / Claude / Antigravity�
     /auth\.requestLogout\(s\.selectedId,\s*currentInstance\?\.label \|\| s\.selectedId,\s*s\.record\?\.backend \?\? currentInstance\?\.backend \?\? "codex"\)/,
   );
 });
+
+test("会话命名实例过滤：Claude 账号登录方式禁用且不出现在下拉选择中，仅保留 Codex 与 API 接入模式的 Claude", () => {
+  assert.equal(instModelMod.isClaudeAccountInstance({ backend: "claude", connectionMode: "account" }), true);
+  assert.equal(instModelMod.isClaudeAccountInstance({ backend: "claude" }), true);
+  assert.equal(instModelMod.isClaudeAccountInstance({ backend: "claude", connectionMode: "api" }), false);
+  assert.equal(instModelMod.isClaudeAccountInstance({ backend: "codex", connectionMode: "account" }), false);
+
+  const normalized = normalizeEnvironmentInstances(
+    [
+      { id: "codex:local", backend: "codex", label: "Codex", installed: true, ready: true },
+      { id: "claude:local", backend: "claude", label: "Claude", installed: true, ready: true, connectionMode: "account" },
+      { id: "claude:wsl:api", backend: "claude", label: "Claude · API", installed: true, ready: true, connectionMode: "api" },
+    ],
+    [],
+  );
+  const byId = Object.fromEntries(normalized.map(item => [item.id, item]));
+  assert.equal(byId["claude:local"].connectionMode, "account");
+  assert.equal(byId["claude:wsl:api"].connectionMode, "api");
+
+  const namingSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/agents/ConversationNamingSection.tsx"), "utf8");
+  assert.match(namingSource, /item\.installed && !isClaudeAccountInstance\(item\)/, "会话命名实例列表必须过滤掉 Claude 账号登录方式");
+  assert.match(namingSource, /isClaudeAccountInstance\(known\)\s*\?\s*`\$\{knownLabel\}（账号登录暂不支持）`/);
+  assert.match(namingSource, /Claude 账号登录实例暂不支持用于会话命名/);
+});

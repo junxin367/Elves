@@ -19,6 +19,7 @@ fn instance(backend: &str, distribution: &str, ready: bool) -> super::super::ins
         status: String::new(),
         legacy_default: false,
         connection_modes: Vec::new(),
+        connection_mode: None,
     }
 }
 

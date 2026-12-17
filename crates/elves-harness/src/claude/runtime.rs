@@ -705,11 +705,8 @@ impl Claude {
         // 仅在目标 Claude 实例当前原生配置确为 API 模式时叠加 apiModels 显示名，
         // 切回账号登录后即使残留旧 apiModels 偏好也不覆盖账号原生目录。
         let environments = crate::preferences::detect(&self.directory, false).await;
-        let is_api_mode = crate::permissions::config_target(&environments, instance)
-            .ok()
-            .and_then(|target| crate::permissions::read_file(&target.path).ok())
-            .and_then(|(text, _)| crate::instance_settings::native_document("claude", &text).ok())
-            .is_some_and(|doc| crate::instance_settings::is_claude_api_mode(&doc));
+        let is_api_mode =
+            crate::instance_settings::is_claude_instance_api_mode(&environments, instance);
         // 模型能力仍来自同一 WSL CLI；展示偏好按请求时的实例重新叠加，不污染五分钟原生目录缓存。
         Ok(
             crate::instance_settings::decorate_claude_model_visibility_for_mode(

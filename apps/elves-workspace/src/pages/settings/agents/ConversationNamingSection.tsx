@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isAbortError, toSettingsApiError } from "../adapter/httpClient";
 import { type InstanceModelCatalogItem, normalizeSharedSnapshot } from "../adapter/sharedAdapter";
 import type { SettingsInstanceRecord } from "../model/instanceSettingsModel";
-import { sortInstancesForSettings } from "../model/instanceSettingsModel";
+import { isClaudeAccountInstance, sortInstancesForSettings } from "../model/instanceSettingsModel";
 import {
   CONVERSATION_NAMING_BOUNDS,
   type ConversationNamingSettings,
@@ -39,9 +39,12 @@ function parsePositiveInt(raw: string): number {
   return /^\d+$/.test(text) ? Number(text) : Number.NaN;
 }
 
-function buildNamingInstanceOptions(instances: readonly SettingsInstanceRecord[], selectedId: string): SelectOption<string>[] {
-  // 用户特定要求：Antigravity 暂不支持作为自动命名引擎；未安装默认槽位不在下拉中透出，已保存的旧配置单独保留为禁用项供核对。
-  const installed = instances.filter(item => item.installed);
+export function buildNamingInstanceOptions(instances: readonly SettingsInstanceRecord[], selectedId: string): SelectOption<string>[] {
+  // 用户特定要求：
+  // 1. Antigravity 暂不支持作为自动命名引擎；
+  // 2. Claude 账号登录方式（非 API 接入模式）禁用作为会话命名实例且不在下拉选项中出现，仅保留 Codex 与 API 接入模式的 Claude 实例；
+  // 3. 未安装默认槽位不在下拉中透出，历史已保存的失效/账号登录配置仅作为底部禁用项保留供用户识别并改选。
+  const installed = instances.filter(item => item.installed && !isClaudeAccountInstance(item));
   const options: SelectOption<string>[] = installed.map(inst => {
     const blocked = inst.backend === "antigravity";
     const label = inst.label || inst.name || inst.id;
@@ -54,7 +57,9 @@ function buildNamingInstanceOptions(instances: readonly SettingsInstanceRecord[]
   });
   if (selectedId && !options.some(opt => opt.value === selectedId)) {
     const known = instances.find(item => item.id === selectedId);
-    const fallbackLabel = known?.installed === false ? `${known.label || known.name}（未安装）` : selectedId;
+    const knownLabel = known?.label || known?.name || selectedId;
+    const fallbackLabel =
+      known?.installed === false ? `${knownLabel}（未安装）` : isClaudeAccountInstance(known) ? `${knownLabel}（账号登录暂不支持）` : selectedId;
     options.push({
       value: selectedId,
       label: fallbackLabel,
@@ -112,9 +117,11 @@ function useNamingModelCatalog(params: {
         if (prev !== instanceId) setLoadedModels([]);
         return instanceId;
       });
-      if (!instanceId || !target || !target.ready || target.error || target.backend === "antigravity") {
+      if (!instanceId || !target || !target.ready || target.error || target.backend === "antigravity" || isClaudeAccountInstance(target)) {
         setLoadingModels(false);
-        if (instanceId && target && target.backend !== "antigravity") {
+        if (instanceId && isClaudeAccountInstance(target)) {
+          onStatusMessage("Claude 账号登录实例暂不支持用于会话命名，请改选 Codex 或 API 接入的 Claude 实例。");
+        } else if (instanceId && target && target.backend !== "antigravity") {
           onStatusMessage("所选命名实例暂不可用，请重新选择命名实例。");
         }
         return;
@@ -249,18 +256,30 @@ function useConversationNamingController(runtimeBridge: SettingsRuntimeBridge, a
           if (active) void loadModelsForInstance(next.instanceId);
         }
       }
-      if (
-        change.instance &&
-        change.modelCatalogChanged !== false &&
-        (!change.instanceId || change.instanceId === draftRef.current.instanceId) &&
-        active &&
-        !savingRef.current
-      ) {
-        adapters.shared.clearCache(draftRef.current.instanceId);
-        void loadModelsForInstance(draftRef.current.instanceId, { force: true });
+      if (change.instance && active && !savingRef.current) {
+        if (!change.instanceId || change.instanceId.startsWith("claude:")) {
+          adapters.instance.invalidateInstanceSettings(change.instanceId || undefined);
+          void adapters.instance
+            .readEnvironments(false)
+            .then(envRes => {
+              if (!mountedRef.current) return;
+              const sorted = sortInstancesForSettings(envRes.instances);
+              setInstances(sorted);
+              if (!change.instanceId || change.instanceId === draftRef.current.instanceId) {
+                adapters.shared.clearCache(draftRef.current.instanceId);
+                void loadModelsForInstance(draftRef.current.instanceId, { force: true, listOverride: sorted });
+              }
+            })
+            .catch(() => {});
+          return;
+        }
+        if (change.modelCatalogChanged !== false && change.instanceId === draftRef.current.instanceId) {
+          adapters.shared.clearCache(draftRef.current.instanceId);
+          void loadModelsForInstance(draftRef.current.instanceId, { force: true });
+        }
       }
     });
-  }, [active, adapters.shared, loadModelsForInstance, restoreFromShared, runtimeBridge.sharedSettings]);
+  }, [active, adapters.instance, adapters.shared, loadModelsForInstance, restoreFromShared, runtimeBridge.sharedSettings]);
 
   const handleSaveForm = async () => {
     if (epoch !== runtimeBridge.sharedSettings.getSnapshot().epoch) {
@@ -269,6 +288,10 @@ function useConversationNamingController(runtimeBridge: SettingsRuntimeBridge, a
     }
     const targetInst = instances.find(item => item.id === draft.instanceId);
     if (draft.enabled) {
+      if (isClaudeAccountInstance(targetInst)) {
+        setStatusMessage("Claude 账号登录实例暂不支持用于会话命名，请改选 Codex 或 API 接入的 Claude 实例。");
+        return;
+      }
       const instanceOk = Boolean(targetInst && targetInst.ready && !targetInst.error && targetInst.backend !== "antigravity");
       if (!instanceOk || !catalog.loadedModels.some(item => item.model === draft.model)) {
         setStatusMessage("请选择可用的命名实例和命名模型后开启自动命名。");

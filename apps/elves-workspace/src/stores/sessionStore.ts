@@ -47,6 +47,7 @@ export interface WorkspaceInstanceSummary {
   enabled?: boolean;
   connected?: boolean;
   wslDistribution?: string;
+  connectionMode?: "api" | "account";
   [key: string]: unknown;
 }
 

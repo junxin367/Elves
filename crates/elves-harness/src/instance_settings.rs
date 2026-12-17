@@ -22,8 +22,8 @@ mod compaction_and_context;
 mod native_config;
 mod settings_dispatch;
 
-pub(crate) use api_config::is_claude_api_mode;
 pub(super) use api_config::{api_settings, api_settings_read_value};
+pub(crate) use api_config::{claude_instance_connection_mode, is_claude_instance_api_mode};
 
 pub(super) use catalog_visibility::{
     antigravity_default_permission_mode, antigravity_permission_view,

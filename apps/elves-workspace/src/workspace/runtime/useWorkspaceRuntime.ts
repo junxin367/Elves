@@ -332,12 +332,13 @@ function createInstanceCatalog(transport: RuntimeTransport, settings: SharedSett
   const project = () => {
     const snapshot = settings.getSnapshot();
     const prefs = extractInstanceDisplayPreferences(snapshot.settings);
-    return catalog.map(({ id, backend, label, ready, installed, legacyDefault, distribution }) => ({
+    return catalog.map(({ id, backend, label, ready, installed, legacyDefault, distribution, connectionMode }) => ({
       id,
       backend,
       label,
       connected: ready,
       wslDistribution: distribution,
+      connectionMode,
       enabled: snapshot.ready && computeInstanceDisplayed({ id, backend, installed, legacyDefault }, prefs),
     }));
   };
@@ -358,6 +359,9 @@ function createInstanceCatalog(transport: RuntimeTransport, settings: SharedSett
   };
   const subscribe = () =>
     settings.subscribe(change => {
+      if (change.instance && (!change.instanceId || change.instanceId.startsWith("claude:"))) {
+        swallow(refresh(false));
+      }
       if (!change.preferences || !catalog.length) return;
       const instances = project();
       const previous = getSession().instances;

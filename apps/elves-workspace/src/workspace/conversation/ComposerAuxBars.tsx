@@ -16,7 +16,7 @@ import {
   Switch,
   cn,
 } from "@elves/ui";
-import { useEffect, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useState } from "react";
 import type { NewChatInstanceOption } from "./ComposerBanners";
 import {
   type ActiveGoalSnapshot,
@@ -324,6 +324,15 @@ export interface PromptOptimizationControlsProps {
 }
 
 /**
+ * 过滤提示词优化可选的会话实例列表：
+ * - 用户要求提示词优化仅开放 Codex 与 API 接入模式的 Claude 实例；
+ * - Claude 账号登录方式（connectionMode !== "api"）与 Antigravity 一律禁用且不出现在实例选择下拉中。
+ */
+export function filterPromptOptimizationInstances(instances: readonly NewChatInstanceOption[]): NewChatInstanceOption[] {
+  return instances.filter(item => item.backend === "codex" || (item.backend === "claude" && item.connectionMode === "api"));
+}
+
+/**
  * 提示词优化入口与右键 600px 设置弹窗（C-13，对齐 conversation.css:236-274 与 prompt-optimization.js）：
  * - 用户要求提示词优化在普通、加载和完成状态均固定显示彩色 `✨️`（24×28px 无文字按钮），加载态脉冲、完成态淡绿色底；
  * - 用户确认右键设置弹窗效果稿：600px 宽、最大 760px 高；上方 2×2 四个 Select（会话实例 / 模型 / 思考深度 / 优化风格）+
@@ -342,10 +351,12 @@ export function PromptOptimizationControls({
   onUpdateSettings,
   onSaveSettings,
 }: PromptOptimizationControlsProps) {
+  // 用户要求提示词优化仅开放 Codex 与 API 接入模式的 Claude 实例，Claude 账号登录方式不出现在实例选择中。
+  const eligibleInstances = useMemo(() => filterPromptOptimizationInstances(instances), [instances]);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [draft, setDraft] = useState<PromptOptimizationSettings>(() => ({
-    instanceId: state.settings?.instanceId ?? instances[0]?.id ?? "",
+    instanceId: state.settings?.instanceId ?? eligibleInstances[0]?.id ?? "",
     model: state.settings?.model ?? "",
     reasoningEffort: state.settings?.reasoningEffort ?? "",
     style: state.settings?.style ?? "concise",
@@ -356,26 +367,51 @@ export function PromptOptimizationControls({
   useEffect(() => {
     if (!settingsOpen) return;
     setDraft({
-      instanceId: state.settings?.instanceId ?? instances[0]?.id ?? "",
+      instanceId: state.settings?.instanceId ?? eligibleInstances[0]?.id ?? "",
       model: state.settings?.model ?? "",
       reasoningEffort: state.settings?.reasoningEffort ?? "",
       style: state.settings?.style ?? "concise",
       includeRecentContext: Boolean(state.settings?.includeRecentContext),
       systemPrompt: state.settings?.systemPrompt ?? defaultSystemPrompt,
     });
-  }, [defaultSystemPrompt, instances, settingsOpen, state.settings]);
+  }, [defaultSystemPrompt, eligibleInstances, settingsOpen, state.settings]);
 
   const isLoading = state.status === "loading";
   const canUndo = state.status === "applied" && state.canUndo !== false && Boolean(onUndo);
   const buttonState = isLoading ? "loading" : canUndo ? "optimized" : "idle";
   const canOpenSettings = Boolean(onSaveSettings || onUpdateSettings);
 
-  // 用户要求提示词优化仅开放 Codex 与 Claude 实例
-  const eligibleInstances = useMemo(() => instances.filter(item => item.backend === "codex" || item.backend === "claude"), [instances]);
   const selectedModelCap = useMemo(() => models.find(m => m.id === draft.model) ?? null, [draft.model, models]);
   const effortOptions = useMemo(() => resolveComposerReasoningEffortOptions(selectedModelCap), [selectedModelCap]);
+  const selectedInstanceEligible = useMemo(() => {
+    const matched = eligibleInstances.find(inst => inst.id === draft.instanceId);
+    return Boolean(matched && !matched.disabled && matched.ready !== false);
+  }, [draft.instanceId, eligibleInstances]);
+  const instanceSelectOptions = useMemo(() => {
+    const opts: Array<{ value: string; label: string; icon?: ReactNode; disabled?: boolean }> = eligibleInstances.map(inst => ({
+      value: inst.id,
+      label: inst.label,
+      icon: <Icon name={inst.backend} size="1em" />,
+      disabled: inst.disabled || inst.ready === false,
+    }));
+    if (draft.instanceId && !opts.some(opt => opt.value === draft.instanceId)) {
+      const known = instances.find(inst => inst.id === draft.instanceId);
+      const isClaudeAccount = known?.backend === "claude" && known.connectionMode !== "api";
+      const label = known ? (isClaudeAccount ? `${known.label}（账号登录暂不支持）` : `${known.label}（暂不可用）`) : `${draft.instanceId}（暂不可用）`;
+      opts.push({
+        value: draft.instanceId,
+        label,
+        icon: known ? <Icon name={known.backend} size="1em" /> : undefined,
+        disabled: true,
+      });
+    } else if (opts.length === 0) {
+      opts.push({ value: "", label: "暂无可用实例", disabled: true });
+    }
+    return opts;
+  }, [draft.instanceId, eligibleInstances, instances]);
 
   const handleSave = async () => {
+    if (!selectedInstanceEligible) return;
     setSaving(true);
     try {
       if (onSaveSettings) {
@@ -438,7 +474,7 @@ export function PromptOptimizationControls({
               <Button variant="ghost" size="md" disabled={saving} onClick={() => setSettingsOpen(false)}>
                 取消
               </Button>
-              <Button variant="primary" size="md" loading={saving} onClick={() => void handleSave()}>
+              <Button variant="primary" size="md" loading={saving} disabled={!selectedInstanceEligible} onClick={() => void handleSave()}>
                 保存
               </Button>
             </>
@@ -456,16 +492,7 @@ export function PromptOptimizationControls({
                   searchMode="off"
                   value={draft.instanceId}
                   onValueChange={val => setDraft(prev => ({ ...prev, instanceId: val }))}
-                  options={
-                    eligibleInstances.length > 0
-                      ? eligibleInstances.map(inst => ({
-                          value: inst.id,
-                          label: inst.label,
-                          icon: <Icon name={inst.backend} size="1em" />,
-                          disabled: inst.disabled || inst.ready === false,
-                        }))
-                      : [{ value: draft.instanceId || "codex:local", label: draft.instanceId || "默认实例" }]
-                  }
+                  options={instanceSelectOptions}
                 />
               </div>
 

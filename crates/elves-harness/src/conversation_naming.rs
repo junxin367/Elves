@@ -229,6 +229,36 @@ pub(super) fn validate(value: &Value, reject_antigravity: bool) -> Result<Settin
     Ok(settings)
 }
 
+/// 核对指定会话命名实例是否允许执行：拒绝 Antigravity 以及非 API 接入模式（账号登录方式）的 Claude 实例。
+/// 供显式保存（`shared_settings.rs`）与运行期 `generate()` 共同复用。
+pub(super) async fn ensure_naming_instance_supported(
+    controller: &HarnessController,
+    instance_id: &str,
+) -> Result<(), ApiError> {
+    if instance_id.starts_with("antigravity:") {
+        return Err(ApiError::new(
+            400,
+            "Antigravity 实例暂不支持作为自动命名引擎，请改选 Codex 或 Claude 实例",
+        ));
+    }
+    if instance_id.starts_with("claude:") {
+        let environments = crate::preferences::detect(&controller.state_dir, false).await;
+        let inst_id = instance_id.to_owned();
+        let is_api_mode = tokio::task::spawn_blocking(move || {
+            crate::instance_settings::is_claude_instance_api_mode(&environments, &inst_id)
+        })
+        .await
+        .unwrap_or(false);
+        if !is_api_mode {
+            return Err(ApiError::new(
+                400,
+                "会话命名暂不支持 Claude 账号登录实例，请改选 Codex 或 API 接入的 Claude 实例",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// 后端向会话命名状态机发射的权威回合终态领域事件。
 /// 由各后端按时间正序构造并传入本轮权威用户输入与收口事实，消除无轮次归属的跨轮队列串消费与快照逆向猜测。
 #[derive(Clone, Debug, Default)]
@@ -568,6 +598,9 @@ impl ConversationNaming {
             anyhow::bail!("Antigravity 实例暂不支持作为自动命名引擎，请改选 Codex 或 Claude 实例");
         }
         let (target, effort) = if settings.instance_id.starts_with("claude:") {
+            ensure_naming_instance_supported(controller, &settings.instance_id)
+                .await
+                .map_err(|err| anyhow::anyhow!(err.message))?;
             let config = controller
                 .claude_instance_config(&settings.instance_id)
                 .await?;

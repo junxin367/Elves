@@ -130,6 +130,31 @@ pub(crate) fn is_claude_api_mode(document: &Value) -> bool {
     has_base_url || claude_env_credential(document).is_some()
 }
 
+/// 读取指定 Claude 实例原生 `settings.json` 判断其当前是否处于 API 接入模式（单源供目录、命名与提示词优化复用）。
+/// 用户要求：会话命名与提示词优化对 Claude 账号登录方式（非 API 模式）禁用实例且不在下拉列表中出现。
+pub(crate) fn is_claude_instance_api_mode(
+    environments: &[crate::preferences::Environment],
+    instance_id: &str,
+) -> bool {
+    permissions::config_target(environments, instance_id)
+        .ok()
+        .and_then(|target| permissions::read_file(&target.path).ok())
+        .and_then(|(text, _)| native_document("claude", &text).ok())
+        .is_some_and(|doc| is_claude_api_mode(&doc))
+}
+
+/// 返回指定 Claude 实例的接入方式标记（`"api"` 或 `"account"`）。
+pub(crate) fn claude_instance_connection_mode(
+    environments: &[crate::preferences::Environment],
+    instance_id: &str,
+) -> &'static str {
+    if is_claude_instance_api_mode(environments, instance_id) {
+        "api"
+    } else {
+        "account"
+    }
+}
+
 fn pref_api_display_name(pref_entry: &Value) -> String {
     pref_entry["apiDisplayName"]
         .as_str()

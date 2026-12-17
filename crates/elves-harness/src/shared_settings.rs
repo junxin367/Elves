@@ -511,6 +511,42 @@ impl SharedSettings {
             .await?;
             verified_opt_instance = Some(target_instance);
         }
+        // 若本次显式保存会话命名设置且启用 Claude 实例，持锁前核对目标 Claude 确为 API 接入模式（禁止账号登录方式），
+        // 避免在 serial 锁内等待环境探测，持锁后复核 instanceId 防 TOCTOU。
+        let mut verified_naming_claude: Option<String> = None;
+        if !initialize && let Some(naming_patch) = patch.get("conversationNaming") {
+            let naming_obj = naming_patch
+                .as_object()
+                .ok_or_else(|| ApiError::new(400, "会话命名设置字段无效"))?;
+            let current_snap = self.snapshot().await?;
+            let effective_enabled = naming_obj
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| {
+                    current_snap["settings"]["conversationNaming"]["enabled"]
+                        .as_bool()
+                        .unwrap_or(false)
+                });
+            let effective_instance = naming_obj
+                .get("instanceId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    current_snap["settings"]["conversationNaming"]["instanceId"]
+                        .as_str()
+                        .unwrap_or("codex:local")
+                        .to_owned()
+                });
+            if effective_enabled && effective_instance.starts_with("claude:") {
+                super::conversation_naming::ensure_naming_instance_supported(
+                    &authorization.controller,
+                    &effective_instance,
+                )
+                .await?;
+                verified_naming_claude = Some(effective_instance);
+            }
+        }
         // 命名配置保存与最终标题写回互斥；锁顺序固定为配置锁、共享文件锁，保存完成后不再落入旧配置结果。
         let _naming_configuration = if patch.get("conversationNaming").is_some() {
             Some(
@@ -590,8 +626,18 @@ impl SharedSettings {
         }
         let next_effective = effective(&document.values)?;
         if !initialize && patch.get("conversationNaming").is_some() {
-            // 显式保存会话命名配置时拒绝启用 Antigravity 命名引擎（读取历史存档允许通过以防升级锁死）。
-            super::conversation_naming::validate(&next_effective["conversationNaming"], true)?;
+            // 显式保存会话命名配置时拒绝启用 Antigravity 或 Claude 账号登录命名引擎（读取历史存档允许通过以防升级锁死）。
+            let validated_naming =
+                super::conversation_naming::validate(&next_effective["conversationNaming"], true)?;
+            if validated_naming.enabled
+                && validated_naming.instance_id.starts_with("claude:")
+                && verified_naming_claude.as_deref() != Some(validated_naming.instance_id.as_str())
+            {
+                return Err(ApiError::new(
+                    409,
+                    "设置已在其他客户端更新，请重新读取后再修改",
+                ));
+            }
         }
         if !initialize && patch.get("promptOptimization").is_some() {
             // 用户要求保存提示词优化设置时必须显式选定非空模型，并同步落盘规范化后的字段值。
@@ -823,7 +869,7 @@ mod shared_settings_development {
         let settings = &auth.controller.engines.shared_settings();
         let initial = settings.snapshot().await.unwrap();
         let first = settings.update(&json!({"operation":"save","expectedRevision":0,"base":initial["settings"],
-            "patch":{"conversationNaming":{"enabled":true,"instanceId":"claude:wsl:fixture","model":"fixture-model"}}}),&auth).await.unwrap();
+            "patch":{"conversationNaming":{"enabled":true,"instanceId":"codex:wsl:fixture","model":"fixture-model"}}}),&auth).await.unwrap();
         let second = settings
             .update(
                 &json!({"operation":"save","expectedRevision":0,"base":initial["settings"],
@@ -834,7 +880,7 @@ mod shared_settings_development {
             .unwrap();
         assert_eq!(
             second["settings"]["conversationNaming"]["instanceId"],
-            "claude:wsl:fixture"
+            "codex:wsl:fixture"
         );
         assert_eq!(
             second["settings"]["conversationNaming"]["model"],
@@ -1428,5 +1474,53 @@ mod shared_settings_development {
             settings.snapshot().await.unwrap()["revision"],
             merged_b["revision"]
         );
+    }
+
+    #[tokio::test]
+    async fn claude_account_instance_is_rejected_for_naming_and_prompt_optimization() {
+        let (_directory, auth) = fixture().await;
+        let settings = &auth.controller.engines.shared_settings();
+        let initial = settings.snapshot().await.unwrap();
+
+        let naming_err = settings
+            .update(
+                &json!({
+                    "operation": "save",
+                    "expectedRevision": initial["revision"],
+                    "base": initial["settings"],
+                    "patch": {
+                        "conversationNaming": {
+                            "enabled": true,
+                            "instanceId": "claude:wsl:account-only",
+                            "model": "claude-haiku-4-5"
+                        }
+                    }
+                }),
+                &auth,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(naming_err.status_code(), 400);
+        assert!(naming_err.message.contains("Claude 账号登录"));
+
+        let opt_err = settings
+            .update(
+                &json!({
+                    "operation": "save",
+                    "expectedRevision": initial["revision"],
+                    "base": initial["settings"],
+                    "patch": {
+                        "promptOptimization": {
+                            "instanceId": "claude:wsl:account-only",
+                            "model": "claude-haiku-4-5"
+                        }
+                    }
+                }),
+                &auth,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(opt_err.status_code(), 400);
+        assert!(opt_err.message.contains("Claude 账号登录"));
     }
 }

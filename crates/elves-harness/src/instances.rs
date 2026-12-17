@@ -67,6 +67,9 @@ pub(super) struct Instance {
     pub status: String,
     pub legacy_default: bool,
     pub connection_modes: Vec<&'static str>,
+    /// 实例当前接入方式标记（目前对已安装 Claude 实例返回 `"api"` / `"account"`，供会话命名与提示词优化隐藏账号登录实例）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connection_mode: Option<&'static str>,
 }
 
 pub(super) fn id(backend: &str, distribution: &str, user: &str) -> String {
@@ -152,6 +155,7 @@ pub(super) fn catalog(environments: &[Environment]) -> Vec<Instance> {
                     } else {
                         vec![]
                     },
+                    connection_mode: None,
                 })
             })
         })
@@ -356,6 +360,7 @@ pub(super) fn append_known_backend_instances<'a>(
             status: "已有会话，环境暂未检测到".into(),
             legacy_default,
             connection_modes: vec![],
+            connection_mode: None,
         });
     }
 }

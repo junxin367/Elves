@@ -1797,3 +1797,16 @@ test("[cross-device-recovery-audit 回归] 清空草稿自动清除定时残余�
   assert.ok(goalComposerReceiptMessage({ action: "setGoal" }, "unknown").length > 0);
   assert.ok(goalComposerReceiptMessage({ action: "create" }, "unknown").length > 0);
 });
+
+test("提示词优化实例过滤：Claude 账号登录方式不出现在实例选择中，仅保留 Codex 与 API 接入模式的 Claude", () => {
+  const auxBarsSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerAuxBars.tsx"), "utf8");
+  assert.match(
+    auxBarsSource,
+    /export function filterPromptOptimizationInstances[\s\S]*?item\.backend === "codex" \|\| \(item\.backend === "claude" && item\.connectionMode === "api"\)/,
+    "提示词优化实例过滤必须仅允许 Codex 与 API 接入模式的 Claude，隐藏 Claude 账号登录方式",
+  );
+  assert.match(auxBarsSource, /disabled=\{!selectedInstanceEligible\}/, "所选实例非允许项时须禁止保存");
+
+  const rootAppSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(rootAppSource, /connectionMode:\s*i\.connectionMode/, "WorkspaceRootApp 须向编辑区透传 connectionMode");
+});

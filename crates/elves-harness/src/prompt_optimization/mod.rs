@@ -319,6 +319,20 @@ pub(crate) async fn resolve_target_engine(
         return Ok(Target::Codex);
     }
     if instance_id.starts_with("claude:") {
+        // 用户要求：提示词优化禁用 Claude 账号登录方式，仅允许 API 接入模式的 Claude 实例。
+        let environments = crate::preferences::detect(&controller.state_dir, false).await;
+        let inst_id = instance_id.to_owned();
+        let is_api_mode = tokio::task::spawn_blocking(move || {
+            crate::instance_settings::is_claude_instance_api_mode(&environments, &inst_id)
+        })
+        .await
+        .unwrap_or(false);
+        if !is_api_mode {
+            return Err(ApiError::new(
+                400,
+                "提示词优化暂不支持 Claude 账号登录实例，请改选 Codex 或 API 接入的 Claude 实例",
+            ));
+        }
         let config = controller
             .claude_instance_config(instance_id)
             .await

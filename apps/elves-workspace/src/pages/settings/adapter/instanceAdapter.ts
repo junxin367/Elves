@@ -214,6 +214,7 @@ export function normalizeEnvironmentInstances(
       const linkedError = directError ?? (environmentId ? envErrorById.get(environmentId) : undefined);
       const legacyDefault = typeof obj.legacyDefault === "boolean" ? obj.legacyDefault : !distribution && backend === "codex" && installed;
       const displayed = computeInstanceDisplayed({ id, backend, installed, legacyDefault }, displayPrefs);
+      const connectionMode = obj.connectionMode === "api" || obj.connectionMode === "account" ? obj.connectionMode : undefined;
 
       const record: SettingsInstanceRecord = {
         id,
@@ -230,6 +231,7 @@ export function normalizeEnvironmentInstances(
         displayed,
         isWsl: Boolean(distribution),
         distribution: distribution || undefined,
+        connectionMode,
         connectionStatus: !installed ? "not_installed" : linkedError ? "error" : ready ? "authenticated" : "unauthenticated",
         canConfigureApi: backend !== "antigravity",
         error: linkedError,
@@ -558,6 +560,9 @@ export function createInstanceSettingsAdapter(client: SettingsHttpClient, ctx: I
 
   const invalidateInstanceSettings = (instanceId?: string) => {
     resetOnOwnerChange();
+    if (!instanceId || instanceId.startsWith("claude:")) {
+      envSnapshot = null;
+    }
     for (const entry of entries.values()) {
       if (instanceId && entry.id !== instanceId) continue;
       entry.stale = true;

@@ -2138,3 +2138,77 @@ async fn save_preferences_patch_respects_expected_and_profile_sync() {
     );
     assert!(profile_preferences()["contextWindow"].is_null());
 }
+
+#[test]
+fn claude_instance_connection_mode_distinguishes_api_and_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let claude_home = dir.path().join(".claude");
+    std::fs::create_dir_all(&claude_home).unwrap();
+    let settings_path = claude_home.join("settings.json");
+
+    let mut executables = std::collections::BTreeMap::new();
+    executables.insert("claude".to_string(), "claude".to_string());
+    let environments = vec![crate::preferences::Environment {
+        id: "local".to_string(),
+        label: "本机".to_string(),
+        distribution: String::new(),
+        user: String::new(),
+        home: dir.path().to_string_lossy().into_owned(),
+        claude_executable: "claude".to_string(),
+        executables,
+        configured: true,
+        error: None,
+        codex_home: String::new(),
+        claude_home: claude_home.to_string_lossy().into_owned(),
+    }];
+
+    // 无 settings.json 视为账号登录模式
+    assert!(!is_claude_instance_api_mode(&environments, "claude:local"));
+    assert_eq!(
+        claude_instance_connection_mode(&environments, "claude:local"),
+        "account"
+    );
+
+    // 仅普通配置无 API 凭据/端点仍为账号登录模式
+    std::fs::write(&settings_path, r#"{"env":{},"model":"claude-sonnet-4-5"}"#).unwrap();
+    assert!(!is_claude_instance_api_mode(&environments, "claude:local"));
+    assert_eq!(
+        claude_instance_connection_mode(&environments, "claude:local"),
+        "account"
+    );
+
+    // 配置 ANTHROPIC_BASE_URL 识别为 API 接入模式
+    std::fs::write(
+        &settings_path,
+        r#"{"env":{"ANTHROPIC_BASE_URL":"https://proxy.example.com"}}"#,
+    )
+    .unwrap();
+    assert!(is_claude_instance_api_mode(&environments, "claude:local"));
+    assert_eq!(
+        claude_instance_connection_mode(&environments, "claude:local"),
+        "api"
+    );
+
+    // 仅配置 ANTHROPIC_AUTH_TOKEN 同样识别为 API 接入模式
+    std::fs::write(
+        &settings_path,
+        r#"{"env":{"ANTHROPIC_AUTH_TOKEN":"sk-test-token"}}"#,
+    )
+    .unwrap();
+    assert!(is_claude_instance_api_mode(&environments, "claude:local"));
+    assert_eq!(
+        claude_instance_connection_mode(&environments, "claude:local"),
+        "api"
+    );
+
+    // 清除 API 配置切回账号登录，以及未知实例 ID 均归为 account
+    std::fs::write(&settings_path, r#"{"env":{}}"#).unwrap();
+    assert_eq!(
+        claude_instance_connection_mode(&environments, "claude:local"),
+        "account"
+    );
+    assert_eq!(
+        claude_instance_connection_mode(&environments, "claude:wsl:missing"),
+        "account"
+    );
+}
