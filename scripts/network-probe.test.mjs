@@ -6,7 +6,7 @@ import { resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import "./harness-test-safety.mjs";
-import { notifyStreamOnlineIfNotGuarded } from "../assets/harness/channels.js";
+import { browserNetworkAvailable, createStreamNetworkGuard, notifyStreamOnlineIfNotGuarded, usesLoopbackTransport } from "../assets/harness/channels.js";
 import { ACTION_GUARD_CODES, canQueueMessage, canScheduleMessage, canSendMessage, evaluateComposerGuards } from "../assets/harness/core/action-guards.js";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
 import { ensureWorkspaceTsHooks, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
@@ -194,6 +194,9 @@ async function withConnectionStateHarness(
 
   const mocks = {
     "assets/harness/channels.js": {
+      browserNetworkAvailable,
+      createStreamNetworkGuard,
+      usesLoopbackTransport,
       isNetworkFailure: err => Boolean(err?.networkFailure || err?.name === "TypeError"),
       remoteChannelRoutes: () => state.routes,
       setRemoteChannelMeasurements: list => {
@@ -301,6 +304,7 @@ async function withConnectionStateHarness(
         },
       },
       "apps/elves-workspace/src/protocol/session/capabilities": {
+        isTransportConnected: () => state.connected,
         privateInputScope: s => (s?.device?.id ? `${s.device.id}:${s.device.createdAtMs ?? ""}` : ""),
       },
     });
@@ -521,7 +525,7 @@ function createFakeClock() {
   };
 }
 // 真实 ESM 加载 channels.js，按用例隔离模块级状态与时钟/WebSocket 全局对象。
-async function withChannelsHarness(fn) {
+async function withChannelsHarness(fn, origin = "https://mobile.shares.zrok.io/") {
   const clock = createFakeClock();
   const sockets = [];
   const winHub = createListenerHub();
@@ -602,7 +606,7 @@ async function withChannelsHarness(fn) {
         clearTimeout: clock.clearTimeout,
         setInterval: clock.setInterval,
         clearInterval: clock.clearInterval,
-        location: new URL("https://mobile.shares.zrok.io/"),
+        location: new URL(origin),
         navigator: nav,
         document: doc,
         addEventListener: winHub.addEventListener,
@@ -615,7 +619,7 @@ async function withChannelsHarness(fn) {
 }
 
 // 真实 ESM 加载 events-client.js，注入隔离的 SharedWorker 与虚拟时钟。
-async function withEventsClientHarness({ hidden = false, onLine = true, createChannelEventStream } = {}, fn) {
+async function withEventsClientHarness({ hidden = false, onLine = true, createChannelEventStream, origin = "https://mobile.shares.zrok.io/" } = {}, fn) {
   const clock = createFakeClock();
   const winHub = createListenerHub();
   const docHub = createListenerHub();
@@ -656,6 +660,9 @@ async function withEventsClientHarness({ hidden = false, onLine = true, createCh
   return withHarnessMocks(
     {
       "channels.js": {
+        browserNetworkAvailable,
+        usesLoopbackTransport,
+        createStreamNetworkGuard,
         abortError: () => Object.assign(new Error("aborted"), { name: "AbortError" }),
         createChannelEventStream: (...args) => {
           fallbacks++;
@@ -710,6 +717,7 @@ async function withEventsClientHarness({ hidden = false, onLine = true, createCh
         document: doc,
         window: win,
         SharedWorker: FakeSharedWorker,
+        location: new URL(origin),
       },
     },
   );
@@ -739,6 +747,76 @@ async function withEventsWorkerHarness({ createChannelEventStream, clock = null 
     },
   );
 }
+
+test("Harness 可达但 Codex 不健康时保留延迟与设置连接，不放开 Codex 操作", async () => {
+  await withConnectionLifecycleHarness({ loadPageLifecycle: true, createdAtMs: 1 }, async h => {
+    const { coreState, cs, connection } = h;
+    const stream = { readyState: 1 };
+    cs.setStream(stream);
+    h.setApi(async () => ({ device: { id: "dev-1", createdAtMs: 1 }, serviceConnected: false, capabilities: { antigravitySessions: true } }));
+    assert.equal(await connection.syncConnectionState(stream), true);
+    assert.equal(coreState.getConnected(), false);
+    assert.equal(coreState.getTransportConnected(), true);
+    assert.equal(cs.readConnectionIndicatorSnapshot().connected, true);
+    assert.notEqual(cs.readConnectionIndicatorSnapshot().rttMs, null);
+    h.setApi(async () => {
+      throw new TypeError("Harness unreachable");
+    });
+    await assert.rejects(connection.syncConnectionState(stream), /Harness unreachable/);
+    assert.equal(cs.readConnectionIndicatorSnapshot().connected, false);
+    assert.equal(coreState.getTransportConnected(), false);
+  });
+});
+
+test("回环工作区收到系统 offline 后不拆直连和共享流，冷启动与回前台也可连接", async () => {
+  const origin = "http://127.0.0.1:45223/";
+  await withChannelsHarness(async h => {
+    h.navigator.onLine = false;
+    const stream = h.channels.createChannelEventStream();
+    await h.clock.flushMicrotasks();
+    assert.equal(h.sockets.length, 1);
+    const ws = h.sockets[0];
+    ws.open();
+    ws.emitJson({ method: "remote/streamReady", channelEpoch: "local", cursor: 1, events: [] });
+    h.fireWindow("offline");
+    await h.clock.advance(6500);
+    h.fireDocument("visibilitychange");
+    assert.equal(ws.closed, false);
+    assert.equal(stream.readyState, 1);
+    stream.close();
+  }, origin);
+  await withEventsClientHarness({ origin: "http://[::1]:45223/", onLine: false }, async h => {
+    const stream = h.client.createRemoteEventStream();
+    h.fireWindow("offline");
+    await h.clock.advance(6500);
+    h.fireVisibility(true);
+    h.fireVisibility(false);
+    assert.ok(h.sent.some(msg => msg.online === true));
+    assert.equal(
+      h.sent.some(msg => msg.online === false),
+      false,
+    );
+    stream.close();
+  });
+});
+
+test("本机页面在离线事件和宽限期后仍按实际 Harness 通道判定", async () => {
+  await withConnectionLifecycleHarness({ loadPageLifecycle: true, createdAtMs: 1 }, async h => {
+    Object.assign(h.location, { hostname: "localhost", protocol: "http:" });
+    const changes = [];
+    h.cs.setStream({ readyState: 1, noteNetworkChange: options => changes.push(options) });
+    h.pageLifecycle.installPageLifecycle();
+    h.navigator.onLine = false;
+    for (const cb of h.winListeners.get("offline")) cb();
+    await h.clock.advance(6500);
+    assert.equal(h.cs.isNetworkOnline(), true);
+    assert.equal(h.coreState.getTransportConnected(), true);
+    assert.equal(
+      changes.some(event => event.online === false),
+      false,
+    );
+  });
+});
 
 test("手机端短暂 offline (<1.2s) 切回 online 不拆活连接，通过 ping/pong 验活保持零断连", async () => {
   await withChannelsHarness(async h => {

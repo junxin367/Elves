@@ -1169,9 +1169,10 @@ impl HarnessController {
                             }
                             Err(_) => {
                                 if controller.engines.swap_harness_connected(false) {
+                                    // Codex 心跳失败不代表 Harness 断流，客户端须保留其他实例和设置的连接。
                                     controller.publish_backend_event(
                                         "harness",
-                                        json!({"method":"remote/disconnected"}),
+                                        json!({"method":"remote/disconnected","params":{"serviceConnected":false}}),
                                     );
                                 }
                             }

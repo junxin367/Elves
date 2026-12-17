@@ -530,7 +530,7 @@ export async function raceRemoteRead(path, options, consume, onLatency = null, {
   if (path !== "/api/session" || options.method !== "GET" || typeof onLatency !== "function") return requestRemote(path, options, consume);
   if (options.signal?.aborted) throw options.signal.reason || new DOMException("连接已取消", "AbortError");
   // 显式点击仍发起只读探测，不把可能滞后的浏览器 online 标记当成服务不可达的结论。
-  if (globalThis.document?.hidden || (globalThis.navigator?.onLine === false && !recoveryProbe)) return requestRemote(path, options, consume);
+  if (globalThis.document?.hidden || (!browserNetworkAvailable() && !recoveryProbe)) return requestRemote(path, options, consume);
   const available = routes();
   const active = orderedRoutes(available)[0];
   const now = Date.now();
@@ -717,7 +717,7 @@ export function activateRemoteChannels(id) {
   }
   if (!discoveryTimer) {
     discoveryTimer = setInterval(() => {
-      if (globalThis.document?.hidden || globalThis.navigator?.onLine === false) return;
+      if (globalThis.document?.hidden || !browserNetworkAvailable()) return;
       const now = Date.now();
       // 未启用次通道且凭证未临期时，将后台 /api/channels 探测从 60s 放宽至 5 分钟，减少单通道公网冗余请求。
       const singleChannelStable =
@@ -1271,6 +1271,42 @@ export function abortError(reason) {
   return Object.assign(new Error(String(reason || "请求已取消")), { name: "AbortError" });
 }
 
+// 回环不经过外部网卡；只忽略系统断网提示，真实 HTTP、WS 失败和授权失效照常处理。
+export function usesLoopbackTransport() {
+  const { protocol, hostname } = globalThis.location ?? {};
+  return (protocol === "http:" || protocol === "https:") && (hostname === "localhost" || hostname === "[::1]" || /^127\.\d+\.\d+\.\d+$/.test(hostname));
+}
+
+export function browserNetworkAvailable() {
+  return usesLoopbackTransport() || globalThis.navigator?.onLine !== false;
+}
+
+// 直连和共享流各自保留原生/HTTP 联网证据。浏览器追平即释放，滞后的离线事件保护 1500ms。
+export function createStreamNetworkGuard() {
+  let overrideAt = null;
+  return {
+    reset() {
+      overrideAt = null;
+    },
+    restore(reason, offline, pending) {
+      const online = browserNetworkAvailable();
+      if ((reason === "poll" || reason === "manual") && (offline || (pending && !online))) return false;
+      if (online) overrideAt = null;
+      else if (["online", "route-change", "resume-open"].includes(reason)) overrideAt = Date.now();
+      return true;
+    },
+    protected() {
+      const now = Date.now();
+      return overrideAt !== null && now >= overrideAt && now - overrideAt < 1500;
+    },
+    available() {
+      const online = browserNetworkAvailable();
+      if (online) overrideAt = null;
+      return online || overrideAt !== null;
+    },
+  };
+}
+
 export function notifyStreamOnlineIfNotGuarded({ inactive = false, explicitOffline = false, explicitOfflineAt = 0, now = Date.now(), stream } = {}) {
   if (inactive) return false;
   // Android 原生刚在 1500ms 保护窗内宣告断网时，忽略滞后的旧 WebView window.online，不提前撤销 1.2s 拆流防抖。
@@ -1313,8 +1349,7 @@ export function createChannelEventStream() {
     recoveryController = null;
   let explicitOffline = false;
   let explicitOfflineAt = 0;
-  let explicitOnlineOverride = false;
-  let explicitOnlineOverrideAt = 0;
+  const network = createStreamNetworkGuard();
   let lastWakeReason = "";
   let lastWakeAt = 0;
   let readyState = 0;
@@ -1455,17 +1490,10 @@ export function createChannelEventStream() {
     // 收到切网/恢复信号时总是先清除 explicitOffline 与离线防抖（避免原生断网恢复后永久卡死），
     // 对已打开连接优先发 2.5s 轻量 ping 验活；当调用方紧接着发起 HTTP recoveryProbe 时传 deferOpen:true
     // 交由探测成功后的 recoveryVersion 统一建连，避免双次握手浪费，同时对无活跃连接的直接恢复立刻清旧网退避重建。
-    noteNetworkChange({
-      reason = "route-change",
-      online = globalThis.navigator?.onLine !== false,
-      explicit = true,
-      immediate = false,
-      deferOpen = false,
-    } = {}) {
+    noteNetworkChange({ reason = "route-change", online = browserNetworkAvailable(), explicit = true, immediate = false, deferOpen = false } = {}) {
       if (closed) return;
       if (!online) {
-        explicitOnlineOverride = false;
-        explicitOnlineOverrideAt = 0;
+        network.reset();
         if (explicit) {
           explicitOffline = true;
           explicitOfflineAt = Date.now();
@@ -1477,22 +1505,9 @@ export function createChannelEventStream() {
         }
         return;
       }
-      // 15s 轮询失败与尚未经 HTTP 证实的手动点击在离线防抖期或原生显式离线态下，
-      // 绝不得误清 explicitOffline、撤销 offlineTimer 或写脏 explicitOnlineOverride。
-      if ((reason === "poll" || reason === "manual") && (explicitOffline || (offlineTimer != null && globalThis.navigator?.onLine === false))) {
-        return;
-      }
+      if (!network.restore(reason, explicitOffline, offlineTimer != null)) return;
       explicitOffline = false;
       explicitOfflineAt = 0;
-      // 仅当浏览器 navigator.onLine 确实滞后为 false 且收到权威在线/切网/HTTP 实测可达（resume-open）时才开启瞬时 explicitOnlineOverride；
-      // 未经 HTTP 证实的 manual 不置位 explicitOnlineOverride，正常 navigator.onLine !== false 时立即收敛为 false。
-      if (globalThis.navigator?.onLine === false && (reason === "online" || reason === "route-change" || reason === "resume-open")) {
-        explicitOnlineOverride = true;
-        explicitOnlineOverrideAt = Date.now();
-      } else if (globalThis.navigator?.onLine !== false) {
-        explicitOnlineOverride = false;
-        explicitOnlineOverrideAt = 0;
-      }
       clearOfflineDebounce();
       const now = Date.now();
       const realSwitch = reason === "online" || reason === "route-change";
@@ -1663,20 +1678,8 @@ export function createChannelEventStream() {
   function open(entry) {
     const route = routes().find(route => route.origin === entry.origin);
     if (!route) return;
-    if (explicitOnlineOverride && globalThis.navigator?.onLine !== false) {
-      explicitOnlineOverride = false;
-      explicitOnlineOverrideAt = 0;
-    }
-    // 仅在显式权威联网/手动探测于滞后 navigator.onLine===false 下置位 explicitOnlineOverride 时放行建连；
     // 绝不以永不衰减的 state.recoveryVersion 绕过离线守卫，避免纯离线/飞行模式下无限重建 WS。
-    if (
-      closed ||
-      explicitOffline ||
-      (!explicitOnlineOverride && globalThis.navigator?.onLine === false) ||
-      globalThis.document?.hidden ||
-      !sockets.has(entry.origin)
-    )
-      return;
+    if (closed || explicitOffline || !network.available() || globalThis.document?.hidden || !sockets.has(entry.origin)) return;
     const expectedServer = route.token ? configuration.serverId : null;
     const url = new URL(`/api/events/ws${merger.query()}`, entry.origin);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
@@ -1909,17 +1912,16 @@ export function createChannelEventStream() {
     }, WS_OFFLINE_DEBOUNCE_MS);
   }
   function offline() {
+    if (usesLoopbackTransport()) return;
     // 刚由原生/HTTP 在 1500ms 内确立权威在线覆盖（navigator.onLine 滞后为 false）时，
     // 滞后到达的旧 Wi-Fi window.offline 不得立刻抹除该覆盖并拆毁新 5G 连接，改为对存活连接 ping 验活。
-    const now = Date.now();
-    if (explicitOnlineOverride && now >= explicitOnlineOverrideAt && now - explicitOnlineOverrideAt < 1500) {
+    if (network.protected()) {
       for (const entry of sockets.values()) {
         if (entry.socket && entry.active) probeSocketAlive(entry, "route-change", WS_NETWORK_CHANGE_PING_TIMEOUT_MS);
       }
       return;
     }
-    explicitOnlineOverride = false;
-    explicitOnlineOverrideAt = 0;
+    network.reset();
     scheduleOfflineTeardown("offline");
   }
   function resume() {
@@ -1928,13 +1930,9 @@ export function createChannelEventStream() {
       for (const entry of sockets.values()) clearTimeout(entry.retry);
       return;
     }
-    if (explicitOnlineOverride && globalThis.navigator?.onLine !== false) {
-      explicitOnlineOverride = false;
-      explicitOnlineOverrideAt = 0;
-    }
     // 与 events-client.js restore() 对齐：切后台期间已离线再切回前台时，绝不给死链续期 20s 宽限，
     // 立即拆除陈旧连接并将 readyState 归零，防止界面假在线复活与 Read-Over-WS 长挂。
-    if (explicitOffline || (!explicitOnlineOverride && globalThis.navigator?.onLine === false)) {
+    if (explicitOffline || !network.available()) {
       teardownOfflineSockets("offline");
       return;
     }

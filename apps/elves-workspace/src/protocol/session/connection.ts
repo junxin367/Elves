@@ -27,7 +27,7 @@ import {
 } from "./session-lifecycle-hooks";
 import { messageSkillLoadScope, setMessageSkillLoadScope, skillLoading, skillScope } from "../composer/skill-catalog";
 import { syncGoalLiveTimer } from "../goal/state";
-import { backendAvailable, privateInputScope } from "./capabilities";
+import { backendAvailable, isTransportConnected, privateInputScope } from "./capabilities";
 import {
   channelRtts,
   connectionCycleVersion,
@@ -219,12 +219,12 @@ export async function syncConnectionState(
     if (!isCurrentConnectionContext(connectionContext) || abortedOrOfflineAfterGenChange) return false;
     // 在线态切网（Wi-Fi↔5G 无 offline 事件）或已在宽限期内遇到单次探测失败时，
     // 先进入/维持软重连宽限态（由快探或到期统一判定），绝不直接打入硬离线。
-    if (preserveGrace && getConnected() && typeof beginConnectionGrace === "function") {
+    if (preserveGrace && isTransportConnected() && typeof beginConnectionGrace === "function") {
       beginConnectionGrace({
         reason,
         graceMs: typeof CONNECTION_FLUCTUATION_GRACE_MS === "number" ? CONNECTION_FLUCTUATION_GRACE_MS : 6000,
       });
-    } else if (!(preserveGrace && getConnected() && typeof connectionReconnecting === "boolean" && connectionReconnecting)) {
+    } else {
       setConnection(false);
     }
     throw error;
@@ -250,13 +250,10 @@ export async function syncConnectionState(
   setSession(latest);
   syncSharedSettings(latest);
   const serviceOk: any = backendAvailable(latest);
-  if (serviceOk) {
-    noteHttpNetworkReachable(effectiveNetworkGen, { manual: reason === "manual" });
-  }
+  noteHttpNetworkReachable(effectiveNetworkGen, { manual: reason === "manual" });
   const streamOpen: any = source?.readyState === EventSource.OPEN;
   // HTTP 已在新网络恢复而 WS 仍在握手时，若处于波动宽限期则保持宽限态等待 WS 握手（不反复重置 WS 退避），避免先闪红再变绿。
-  const keepSoftGrace: any =
-    preserveGrace && getConnected() && typeof connectionReconnecting === "boolean" && connectionReconnecting && serviceOk && !streamOpen;
+  const keepSoftGrace = preserveGrace && isTransportConnected() && connectionReconnecting && !streamOpen;
   if (keepSoftGrace) {
     renderConnectionIndicator();
   } else {
@@ -284,10 +281,8 @@ export function setConnection(value?: any, { transport = undefined }: any = {}):
   const transportChanged: any = prevTransport !== nextTransport;
   const changed: any = getConnected() !== value;
   const restored: any = !getConnected() && value;
-  if (getConnected() && !value) {
-    setConnectionCycleVersion(connectionCycleVersion + 1);
-    retireScheduledMessageRead();
-  }
+  if (prevTransport && !nextTransport) setConnectionCycleVersion(connectionCycleVersion + 1);
+  if (getConnected() && !value) retireScheduledMessageRead();
   setConnected(value);
   // 复用同一前台、会话的读取；即使返回时 WebSocket 未断开，也要补上后台错过的定时消息变化。
   if (value && readMainSessionState().selectedId) void reloadScheduledMessages(readMainSessionState().selectedId, { onlyIfNeeded: true });
@@ -310,7 +305,7 @@ export function setConnection(value?: any, { transport = undefined }: any = {}):
     setMessageSkillLoadScope("");
     scheduleMessages();
   }
-  if (!value) {
+  if (!nextTransport) {
     setConnectionRtt(null);
     channelRtts.clear();
   } else if (
@@ -323,7 +318,7 @@ export function setConnection(value?: any, { transport = undefined }: any = {}):
   renderConnectionIndicator();
   updateComposer();
   syncGoalLiveTimer();
-  if (changed) syncAppearanceThemeControls?.();
+  if (changed || transportChanged) syncAppearanceThemeControls?.();
   if (changed || transportChanged) notifySidePanesConnectionChanged(nextTransport);
   if (changed && readMainSessionState().selectedId) scheduleMessages();
   if (readMainSessionState().thread?.requests?.some((request: any) => request.method === "remote/requestUserInputAsync")) renderApprovals();
@@ -376,7 +371,7 @@ export function beginConnectionGrace({
   clearExpireHandler = false,
   extend = false,
 }: any = {}): any {
-  if (!getConnected() || getPageLeaving() || !session) return false;
+  if (!isTransportConnected() || getPageLeaving() || !session) return false;
   const wasReconnecting: any = connectionReconnecting;
   setConnectionReconnecting(true);
   if (clearExpireHandler) {

@@ -9,7 +9,9 @@
 import { showToast } from "@elves/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { registerActions } from "../../protocol/core/actions";
-import { coreStateStore, getConnected, setPageVisible, setSession as setCoreSession, setSidebar as setCoreSidebar } from "../../protocol/core/state";
+import { coreStateStore, noteCodexAvailability, setPageVisible, setSession as setCoreSession, setSidebar as setCoreSidebar } from "../../protocol/core/state";
+import { isTransportConnected } from "../../protocol/session/capabilities";
+import { computeInstanceDisplayed, extractInstanceDisplayPreferences, normalizeEnvironmentInstances } from "../../pages/settings/adapter/instanceAdapter";
 import { arbitrateBubbleEscape, arbitrateCaptureEscape, arbitrateNativeBack, syncFocusedPaneAndDismissOutsideOverlays } from "../../protocol/global-input";
 import {
   CONNECTION_FLUCTUATION_GRACE_MS,
@@ -320,12 +322,54 @@ async function consumeNativeProjectBridge(auth: AuthController, sidebar: Sidebar
   await bridge.projectNavigation(pending.requestId);
 }
 
-async function fetchInstancesList(transport: RuntimeTransport, force = false): Promise<readonly WorkspaceInstanceSummary[]> {
-  type Res = { readonly instances?: readonly WorkspaceInstanceSummary[]; readonly data?: readonly WorkspaceInstanceSummary[] };
-  const res = await transport.request<Res>("/api/read/instances", { method: "POST", body: force ? { force: true } : {}, resourcePriority: "background" });
-  const list = Array.isArray(res?.instances) ? res.instances : Array.isArray(res?.data) ? res.data : [];
-  workspaceStores.syncFromCoreState({ instances: list });
-  return list;
+function createInstanceCatalog(transport: RuntimeTransport, settings: SharedSettingsController, sidebar: SidebarController) {
+  let generation = 0;
+  let catalog: ReturnType<typeof normalizeEnvironmentInstances> = [];
+  // 目录只描述检测结果；主会话和侧栏按设置页的同一份显示偏好选实例，不能自动开启检测到的 AGY。
+  const project = () => {
+    const snapshot = settings.getSnapshot();
+    const prefs = extractInstanceDisplayPreferences(snapshot.settings);
+    return catalog.map(({ id, backend, label, ready, installed, legacyDefault, distribution }) => ({
+      id,
+      backend,
+      label,
+      connected: ready,
+      wslDistribution: distribution,
+      enabled: snapshot.ready && computeInstanceDisplayed({ id, backend, installed, legacyDefault }, prefs),
+    }));
+  };
+  const refresh = async (force = false): Promise<readonly WorkspaceInstanceSummary[]> => {
+    const request = ++generation;
+    const epoch = transport.getAuthEpoch?.();
+    const result = await transport.request<{ instances: unknown[]; environments?: unknown[] }>("/api/settings/environments", {
+      method: "POST",
+      body: { force },
+      resourcePriority: "background",
+    });
+    if (request !== generation || epoch !== transport.getAuthEpoch?.()) return getSession().instances;
+    if (!Array.isArray(result?.instances)) throw new Error("服务未返回会话实例目录。");
+    catalog = normalizeEnvironmentInstances(result.instances, result.environments).filter(item => item.installed);
+    const instances = project();
+    workspaceStores.syncFromCoreState({ instances });
+    return instances;
+  };
+  const subscribe = () =>
+    settings.subscribe(change => {
+      if (!change.preferences || !catalog.length) return;
+      const instances = project();
+      const previous = getSession().instances;
+      if (!instances.some((item, index) => item.enabled !== previous[index]?.enabled)) return;
+      workspaceStores.syncFromCoreState({ instances });
+      swallow(sidebar.loadSidebar({ fresh: true }));
+    });
+  return {
+    refresh,
+    subscribe,
+    reset: () => {
+      generation++;
+      catalog = [];
+    },
+  };
 }
 
 const EVENT_SOURCE_CONNECTING: number = typeof EventSource !== "undefined" ? EventSource.CONNECTING : 0;
@@ -374,7 +418,7 @@ function createRuntimeAssembly(
     getDeviceId: () => late.bundle?.auth.getState().deviceId || getSession().deviceId,
     getScope: () => late.bundle?.auth.getState().authScope || workspaceStores.sidebar.getState().scope,
     getAuthEpoch: () => late.bundle?.auth.getState().authEpoch ?? workspaceStores.receipt.getState().authEpoch,
-    getConnected: () => getSession().connected,
+    getConnected: isTransportConnected,
     getReadOnly: () => late.bundle?.auth.getState().readOnly === true || getSession().readOnly === true,
     getEnabledInstanceIds: () => {
       const list = getSession().instances;
@@ -419,7 +463,6 @@ function createRuntimeAssembly(
           startConnectionPoll(state.deviceId);
           void syncConnectionState(bridgeStream, { reason: "initial" }).catch(() => {});
         }
-        await fetchInstancesList(transport, false).catch(() => []);
         const rawSharedSnapshot =
           _session && typeof _session === "object" && "sharedSettings" in _session
             ? ((_session as { readonly sharedSettings?: Record<string, unknown> | null }).sharedSettings ?? null)
@@ -429,6 +472,10 @@ function createRuntimeAssembly(
           snapshot: rawSharedSnapshot,
           supported: state.capabilities.sharedSettings !== false,
         });
+        await instanceCatalog.refresh().catch(error => {
+          if (state.authEpoch === ctx.getAuthEpoch()) showNotice(error instanceof Error ? error.message : "读取会话实例失败。", true);
+        });
+        if (state.authEpoch !== ctx.getAuthEpoch()) return;
         swallow(late.sidebar?.syncSharedPreferences());
         swallow(late.sidebar?.loadSidebar({ fresh: true }));
         late.sidebar?.restorePendingDeletions();
@@ -437,6 +484,7 @@ function createRuntimeAssembly(
         if (late.sidebar) swallow(consumeNativeProjectBridge(bundle.auth, late.sidebar, hostDepsRef.current.isSessionWindow === true, onNativeProjectReady));
       },
       onAfterAuthReset: resetCtx => {
+        instanceCatalog.reset();
         hostDepsRef.current.clearRemoteChannels?.();
         late.events?.stop();
         if (hasBrowserDom()) {
@@ -478,11 +526,12 @@ function createRuntimeAssembly(
 
   const sharedSettings = createSharedSettingsController({
     transport,
-    isConnected: () => bundle.auth.getState().authenticated && getSession().connected,
+    isConnected: () => bundle.auth.getState().authenticated && isTransportConnected(),
     isReadOnly: () => bundle.auth.getState().readOnly,
     isSupported: () => caps().sharedSettings !== false,
   });
   late.sharedSettings = sharedSettings;
+  const instanceCatalog = createInstanceCatalog(transport, sharedSettings, sidebar);
 
   const reader = createReaderController({
     transport,
@@ -524,11 +573,20 @@ function createRuntimeAssembly(
       if (entered && isNetworkOnline()) scheduleFastRecoveryProbe({ reason });
       return entered;
     },
-    onDisconnected: reason => {
+    onDisconnected: (reason, params) => {
+      if (params.serviceConnected === false) {
+        // 后端心跳与传输错误共用事件名；只有后者可以把实时流置为 CONNECTING。
+        if (isTransportConnected() && !connectionReconnecting) {
+          noteCodexAvailability(false);
+          syncConnectionForActiveBackend();
+          void syncConnectionState(bridgeStream, { preserveGrace: true, reason: "backend-change" }).catch(() => {});
+        }
+        return true;
+      }
       bridgeStream.readyState = EVENT_SOURCE_CONNECTING;
       if (!hasBrowserDom()) return false;
       const graceMs = reason === "offline" ? CONNECTION_OFFLINE_GRACE_MS : CONNECTION_FLUCTUATION_GRACE_MS;
-      const entered = getConnected() && beginConnectionGrace({ reason, graceMs });
+      const entered = beginConnectionGrace({ reason, graceMs });
       if (entered) {
         if (isNetworkOnline()) scheduleFastRecoveryProbe({ reason });
         return true;
@@ -540,7 +598,7 @@ function createRuntimeAssembly(
       bridgeStream.readyState = EVENT_SOURCE_OPEN;
       bridgeStream.lastActivityAt = Date.now();
       if (!hasBrowserDom()) return false;
-      const wasSoftReconnecting = Boolean(getConnected() && connectionReconnecting);
+      const wasSoftReconnecting = Boolean(isTransportConnected() && connectionReconnecting);
       void syncConnectionState(bridgeStream, { preserveGrace: wasSoftReconnecting, reason: "stream-open" })
         .then(applied => {
           if (applied && !wasSoftReconnecting) reloadBoth(true);
@@ -589,7 +647,7 @@ function createRuntimeAssembly(
     },
   });
   registerSessionLifecycleHooks({
-    loadSessionInstances: () => fetchInstancesList(transport, true),
+    loadSessionInstances: () => instanceCatalog.refresh(true),
     handleInitialConnectionError: (error: unknown) => showNotice(error instanceof Error ? error.message : "无法连接服务，请检查网络后重试。", true),
     showConnectionRecovery: (error: unknown) => showNotice(error instanceof Error ? error.message : "网络已离线", true),
   });
@@ -608,7 +666,7 @@ function createRuntimeAssembly(
     readIndicatorSnapshot: readConnectionIndicatorSnapshot,
   };
 
-  return { transport, ...bundle, sidebar, reader, sharedSettings, eventsBridge, connectionLifecycle };
+  return { transport, ...bundle, sidebar, reader, sharedSettings, instanceCatalog, eventsBridge, connectionLifecycle };
 }
 
 export type WorkspaceRuntimeControllers = ReturnType<typeof createRuntimeAssembly>;
@@ -642,6 +700,7 @@ export function useWorkspaceRuntime(hostDeps: WorkspaceHostDeps = {}) {
 
   useEffect(() => {
     const unsubAuth = controllers.auth.subscribe(setAuthState);
+    const unsubInstances = controllers.instanceCatalog.subscribe();
     const unsubIndicator = subscribeConnectionIndicator(setIndicatorSnapshot);
     setIndicatorSnapshot(readConnectionIndicatorSnapshot());
     // 仅将 protocol/core/state 的连接态变化单向投影至 useSessionStore（不覆盖 sidebar/instances），保证协议层与 React 视图单一真相源一致。
@@ -671,7 +730,6 @@ export function useWorkspaceRuntime(hostDeps: WorkspaceHostDeps = {}) {
       if (typeof window !== "undefined") window.removeEventListener("elves-appearance-changed", onAppearanceChanged);
       unsubAuth();
       unsubInstances();
-      unsubModels();
       controllers.instanceCatalog.reset();
       unsubIndicator();
       unsubCoreConnection();
@@ -721,7 +779,7 @@ export function useWorkspaceRuntime(hostDeps: WorkspaceHostDeps = {}) {
     };
   }, [controllers, isDesktopClient, isSessionWindow, showNotice]);
 
-  const refreshInstances = useCallback((force = false) => fetchInstancesList(controllers.transport, force), [controllers.transport]);
+  const refreshInstances = controllers.instanceCatalog.refresh;
   const consumePendingNativeProject = useCallback(() => setPendingNativeProjectId(null), []);
   const refreshConnection = useCallback(() => Promise.resolve(refreshConnectionFromIndicator()).then(() => undefined), []);
   const connectionIndicator = useMemo<WorkspaceConnectionIndicatorState>(
@@ -783,7 +841,7 @@ export function useWorkspaceRuntime(hostDeps: WorkspaceHostDeps = {}) {
         isDesktopClient,
         isAndroidContainer,
         isMobileViewport: () => !isDesktopClient && (isAndroidContainer || (typeof window !== "undefined" && window.innerWidth <= 760)),
-        isConnected: () => authState.authenticated && getSession().connected,
+        isConnected: () => authState.authenticated && isTransportConnected(),
         readOnly: () => authState.readOnly,
         authorizationScope: () => authState.authScope || "local",
         capabilities: authState.capabilities,

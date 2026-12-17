@@ -293,7 +293,10 @@ function useInstanceMutations(params: {
           await runtimeBridge.hostActions.setInstanceDisplay(id, checked);
         } else {
           const snap = runtimeBridge.sharedSettings.getSnapshot();
-          const prevMap = (extractInstanceDisplayPreferences(snap.settings).sessionInstances ?? {}) as Record<string, boolean>;
+          // 首次从类型默认值切换到逐实例开关时，保留其他已显示的实例，不能因启用 AGY 而关闭 Codex。
+          const prevMap =
+            extractInstanceDisplayPreferences(snap.settings).sessionInstances ??
+            Object.fromEntries(refs.instancesRef.current.map(item => [item.id, item.displayed]));
           await runtimeBridge.sharedSettings.saveSharedSettings(
             { sessionInstances: { ...prevMap, [id]: checked } },
             { base: snap.settings, expectedRevision: snap.revision },

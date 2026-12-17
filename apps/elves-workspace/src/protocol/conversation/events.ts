@@ -3,7 +3,7 @@ import { receiveDiagnosticRequest } from "../../../../../assets/harness/diagnost
 import { notice } from "../ui/host-hooks";
 import { loadSidebar, receiveSharedSettings, renderSidebar, requireAuthentication, resolvePending } from "../core/actions";
 import { dispatchToSubscribedPanes, getMainConversationPane, getSubscribedConversationPanes, readMainSessionState } from "../core/pane-registry";
-import { getConnected, getNativeConnectionVersion, session, setNativeConnectionVersion } from "../core/state";
+import { getConnected, noteCodexAvailability, session } from "../core/state";
 import { readCache, transcriptCache } from "../core/stores";
 import { applyBlockingRequestsSnapshot, invalidateBlockingRequests, syncAsyncQuestionsInBlockingState } from "../approval-requests";
 import { blockingRequestState } from "../approval-state";
@@ -380,10 +380,7 @@ export function receive(event?: any): any {
     const available = event.method === "remote/reconnected";
     if (!available) flushStreamPacer();
     const serviceAvailable: any = event.params?.serviceConnected ?? available;
-    setNativeConnectionVersion(getNativeConnectionVersion() + 1);
-    if (session) {
-      session.serviceConnected = serviceAvailable;
-    }
+    noteCodexAvailability(serviceAvailable);
     const streamOpen = stream?.readyState === EventSource.OPEN;
     const effectiveConnected: any = backendAvailable() && streamOpen;
     // remote/disconnected 仅反映 Codex 服务连接变化，WS 传输在线时不得误把侧边 AGY/Claude 面板打成离线。

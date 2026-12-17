@@ -1017,6 +1017,78 @@ async fn sidebar_requires_explicit_claude_opt_in_before_wsl_detection() {
 }
 
 #[tokio::test]
+async fn sidebar_without_codex_reads_saved_projects_without_starting_the_backend() {
+    #[derive(Default)]
+    struct OfflineCodex(std::sync::atomic::AtomicUsize);
+    #[async_trait]
+    impl TestRemoteBackend for OfflineCodex {
+        async fn call(&self, action: &str, _: Value) -> anyhow::Result<Value> {
+            assert_eq!(action, "sidebar");
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            anyhow::bail!("Codex unavailable");
+        }
+    }
+
+    let (directory, auth) = harness_authorization_fixture(None).await;
+    let engines = &auth.controller.engines;
+    let codex = Arc::new(OfflineCodex::default());
+    assert!(engines.set_test_backend(codex.clone()).is_ok());
+    let project = engines
+        .codex()
+        .add_local_folder(directory.path().to_str().unwrap())
+        .await
+        .unwrap();
+    for ids in [
+        json!([]),
+        json!(["antigravity:local"]),
+        json!(["claude:local"]),
+    ] {
+        let sidebar = call_ok(
+            &auth,
+            "sidebar",
+            json!({"enabledInstanceIds":ids, "lightweight":true}),
+        )
+        .await;
+        assert!(sidebar["projectPreferencesWarning"].is_null(), "{sidebar}");
+        assert!(
+            sidebar["projects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["id"] == project["id"])
+        );
+    }
+    engines.shared_settings().update(&json!({
+        "operation":"save", "expectedRevision":0, "patch":{"sessionInstances":{"antigravity:local":true}}
+    }), &auth).await.unwrap();
+    let implicit = call_ok(&auth, "sidebar", json!({})).await;
+    assert_eq!(implicit["projects"][0]["id"], project["id"]);
+    assert!(implicit["projectPreferencesWarning"].is_null());
+    assert_eq!(codex.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let mixed = call_ok(
+        &auth,
+        "sidebar",
+        json!({"enabledInstanceIds":["codex:local","antigravity:local"],"lightweight":true}),
+    )
+    .await;
+    assert_eq!(mixed["complete"], false);
+    assert!(
+        mixed["projectPreferencesWarning"]
+            .as_str()
+            .unwrap()
+            .contains("Codex unavailable")
+    );
+    assert_eq!(mixed["projects"][0]["id"], project["id"]);
+    let _ = call_err(
+        &auth,
+        "sidebar",
+        json!({"enabledInstanceIds":["codex:local"]}),
+    )
+    .await;
+    assert_eq!(codex.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn session_instances_route_rejects_cross_instance_writes_and_filters_disabled_rows() {
     let (directory, authorization) = native_pin_fixture(json!({})).await;
     let controller = &authorization.controller;

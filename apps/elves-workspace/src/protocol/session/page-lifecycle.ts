@@ -4,12 +4,13 @@
 import { notice } from "../ui/host-hooks";
 import { selectThread, showWelcome } from "../core/actions";
 import { canMainPaneTakeFocus, getMainPaneRef, notifySidePanesVisibilityChanged, readMainSessionState } from "../core/pane-registry";
-import { getConnected, getPageLeaving, session, setPageLeaving } from "../core/state";
+import { getPageLeaving, session, setPageLeaving } from "../core/state";
 import { recoverQuestionReceipts } from "../approval-requests";
 import { stopCatalogRefresh } from "../composer/skill-catalog";
 import { refreshCachedCatalogs } from "../composer/skills";
 import { stopGoalLiveTimer, syncGoalLiveTimer } from "../goal/state";
 import { isTransportConnected, normalizeRelatedView, privateInputScope } from "./capabilities";
+import { usesLoopbackTransport } from "../../../../../assets/harness/channels.js";
 import {
   cancelConnectionProbe,
   cancelPendingNetworkProbeTimer,
@@ -289,16 +290,8 @@ function installNetworkEnvironmentListeners(): any {
     // 杜绝 300ms 前闪断快照过期 online=false 在恢复后反杀健康连接。
     const effectiveOnline: any = authoritative && typeof online === "boolean" ? online : isNetworkOnline();
     if (!effectiveOnline) {
-      if (getConnected()) {
+      if (isTransportConnected()) {
         beginOfflineConnectionGrace({ explicit: authoritative });
-      } else if (isTransportConnected()) {
-        // 主面板已因单后端不可用处于 connected=false，但底层传输仍为在线（例如侧边 AGY/Claude 面板在线）：
-        // 确认网络离线时与 window.offline 保持对称，立即退役读取并同步关闭 transportConnected，通知侧边面板。
-        stopCatalogRefresh();
-        retireForegroundReads("网络已离线");
-        stream?.noteNetworkChange?.({ reason: "offline", online: false, explicit: authoritative, immediate: true });
-        setConnection(false);
-        return;
       }
       // 仅原生权威离线才标记 explicit:true 压制滞后的 WebView navigator.onLine=true；
       // 浏览器弱信号只做防抖降级，绝不把底层锁死在 explicitOffline。
@@ -312,7 +305,7 @@ function installNetworkEnvironmentListeners(): any {
     }
     // 断网宽限期尾段恢复在线：立刻撤销旧离线拆流处理器并刷新在线恢复宽限窗口，
     // 防止旧倒计时在 100~300ms 后到期反杀正在握手的新 WS。
-    if (getConnected() && typeof connectionReconnecting === "boolean" && connectionReconnecting) {
+    if (isTransportConnected() && connectionReconnecting) {
       beginConnectionGrace({
         reason,
         graceMs: typeof CONNECTION_FLUCTUATION_GRACE_MS === "number" ? CONNECTION_FLUCTUATION_GRACE_MS : 6000,
@@ -320,11 +313,11 @@ function installNetworkEnvironmentListeners(): any {
         extend: true,
       });
     }
-    const willProbe: any = !getConnected() || connectionReconnecting || changed;
+    const willProbe: any = !isTransportConnected() || connectionReconnecting || changed;
     if (willProbe) {
       // 交由 probeConnectionRecovery 统一执行一次 stream.noteNetworkChange(..., { deferOpen: true })，
       // 避免同次切网连发两次 noteNetworkChange，同时确保原生断网恢复必清 explicitOffline。
-      const keepQuietGrace: any = getConnected();
+      const keepQuietGrace: any = isTransportConnected();
       void probeConnectionRecovery({
         quiet: keepQuietGrace,
         preserveGrace: keepQuietGrace,
@@ -362,7 +355,7 @@ function installNetworkEnvironmentListeners(): any {
       const nextSignature: any = readBrowserNetworkSignature();
       const changed: any = nextSignature !== lastBrowserNetworkSignature;
       lastBrowserNetworkSignature = nextSignature;
-      if (!changed && getConnected() && !connectionReconnecting) return;
+      if (!changed && isTransportConnected() && !connectionReconnecting) return;
       scheduleNetworkEnvironmentProbe(
         {
           reason: "route-change",
@@ -389,7 +382,7 @@ function installNetworkEnvironmentListeners(): any {
         setConnectionOfflinePending(false);
         retireForegroundReads("网络已切换");
       }
-      if (getConnected() && typeof connectionReconnecting === "boolean" && connectionReconnecting) {
+      if (isTransportConnected() && connectionReconnecting) {
         beginConnectionGrace({
           reason,
           graceMs: typeof CONNECTION_FLUCTUATION_GRACE_MS === "number" ? CONNECTION_FLUCTUATION_GRACE_MS : 6000,
@@ -427,7 +420,7 @@ export function installPageLifecycle(): () => void {
       // 经历过短暂网卡 offline 后再切回新网络时，退役可能死挂在旧网卡上的陈旧只读请求并立即在新网络无缝续读。
       retireForegroundReads("网络已切换");
     }
-    const softGrace: any = getConnected() && typeof connectionReconnecting === "boolean" && connectionReconnecting;
+    const softGrace: any = isTransportConnected() && connectionReconnecting;
     if (softGrace) {
       // 宽限期尾段收到 online 立即撤销旧离线 onExpire 并延长恢复宽限，避免反杀正在握手的新连接。
       beginConnectionGrace({
@@ -440,6 +433,7 @@ export function installPageLifecycle(): () => void {
     retryConnectionRecovery({ recoveryProbe: true, quiet: softGrace, preserveGrace: softGrace, reason: "online" });
   });
   bindLifecycleListener(window, "offline", () => {
+    if (usesLoopbackTransport()) return;
     // 若 Android 原生权威源刚在保护窗内宣告已联网（如刚切上 5G），忽略滞后的旧 Wi-Fi window.offline，
     // 同步补写 overrideOnline 防止 1500ms 保护窗到期反转脑裂，并向底层传递 route-change(deferOpen) 撤销/拦截底层防抖。
     if (isNativeAuthorityProtected() && isNetworkOnline()) {
@@ -450,7 +444,7 @@ export function installPageLifecycle(): () => void {
     cancelPendingNetworkProbeTimer({ minPriority: 2 });
     setNetworkAuthority({ online: null, priority: 2, reason: "offline" });
     if (session) {
-      if (getConnected()) {
+      if (isTransportConnected()) {
         beginOfflineConnectionGrace({ explicit: false });
         return;
       }
@@ -535,7 +529,7 @@ export function installPageLifecycle(): () => void {
     if (session && !networkOnline) {
       // 切后台期间断网回前台：先确立业务离线/宽限态，再单向驱动底层流立即拆除陈旧后台连接
       //（防止 stream.readyState 停留假 OPEN 导致切会话将硬离线复活为假在线，且不触发多余宽限闪变）。
-      if (wasReconnectingBeforeHide || !getConnected()) {
+      if (wasReconnectingBeforeHide || !isTransportConnected()) {
         setConnection(false);
       } else {
         beginOfflineConnectionGrace({ explicit: false });

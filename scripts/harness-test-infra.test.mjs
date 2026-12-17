@@ -106,6 +106,7 @@ test("harness-esm-loader：真实导入核心存活模块与迁移后 protocol/s
   let activeErrorText = "alpha-abort";
   const recordedDiags = [];
   const dynamicChannels = {
+    ...(await import("../assets/harness/channels.js")),
     get abortError() {
       return () => Object.assign(new Error(activeErrorText), { name: "AbortError" });
     },

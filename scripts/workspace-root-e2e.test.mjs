@@ -8,6 +8,7 @@ import test from "node:test";
 import { CdpClient } from "./harness-browser-cdp.mjs";
 import { findHeadlessBrowserExecutable, launchHeadlessBrowserProcess } from "./harness-browser-launcher.mjs";
 import { harnessResourceContentTypes } from "./harness-resources.mjs";
+import { buildInstanceSettingsRecord } from "./parity/fixtures/parity-fixtures.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 const HARNESS_ROOT = path.join(REPO_ROOT, "assets", "harness");
@@ -136,6 +137,10 @@ async function startMockHarnessServer() {
     sendDelayMs: 0,
     apiLog: [],
     sendCalls: [],
+    createCalls: [],
+    agyOnly: false,
+    displayedInstances: { "codex:local": true, "claude:local": true },
+    sidebarInstances: null,
     approveCalls: [],
     answerCalls: [],
     logoutCalls: 0,
@@ -198,18 +203,8 @@ async function startMockHarnessServer() {
 
   const handleReadApi = (pathname, body = {}) => {
     if (pathname === "/api/channels") return { status: 200, data: { version: 1, channels: [] } };
-    if (pathname === "/api/read/instances") {
-      return {
-        status: 200,
-        data: {
-          instances: [
-            { id: "codex:local", backend: "codex", name: "Codex 本机", label: "Codex 本机", enabled: true, connected: true },
-            { id: "claude:local", backend: "claude", name: "Claude 本机", label: "Claude 本机", enabled: true, connected: true },
-          ],
-        },
-      };
-    }
     if (pathname === "/api/read/sidebar") {
+      state.sidebarInstances = body.enabledInstanceIds;
       const t1 = state.threads["th-e2e-1"];
       const t2 = state.threads["th-e2e-2"];
       return {
@@ -295,6 +290,7 @@ async function startMockHarnessServer() {
       return { status: 200, data: { tasks: [], records: [] } };
     }
     if (pathname === "/api/settings/shared") {
+      if (body.patch?.sessionInstances) state.displayedInstances = body.patch.sessionInstances;
       return {
         status: 200,
         data: {
@@ -304,6 +300,7 @@ async function startMockHarnessServer() {
             epoch: "shared-e2e",
             instanceRevision: 1,
             settings: {
+              sessionInstances: state.displayedInstances,
               conversationWidth: 950,
               projectThreadLimit: 10,
               sendShortcut: "enter",
@@ -460,12 +457,16 @@ async function startMockHarnessServer() {
         sendJson(200, {
           ok: true,
           transport: isDesktop ? "desktop" : "remote",
+          serviceConnected: !state.agyOnly,
+          sharedSettings: handleReadApi("/api/settings/shared").data.snapshot,
           readOnly: false,
           serverVersion: "1.9.0-e2e",
           appVersion: "1.9.0-e2e",
           device: { id: isDesktop ? "dev-desktop-local" : "dev-remote-web", createdAtMs: 1734000000000 },
           capabilities: {
             desktopRemoteAccess: isDesktop,
+            claudeSessions: true,
+            antigravitySessions: true,
             sharedSettings: true,
             nativePermanentDeletion: true,
             conversationNaming: true,
@@ -494,10 +495,22 @@ async function startMockHarnessServer() {
       if (pathname === "/api/settings/environments") {
         sendJson(200, {
           instances: [
-            { id: "codex:local", backend: "codex", name: "Codex 本机", installed: true, enabled: true, displayed: true, wsl: false },
-            { id: "claude:local", backend: "claude", name: "Claude 本机", installed: true, enabled: true, displayed: true, wsl: false },
+            { id: "codex:local", backend: "codex", label: "Codex 本机", installed: !state.agyOnly, ready: !state.agyOnly, legacyDefault: !state.agyOnly },
+            { id: "claude:local", backend: "claude", label: "Claude 本机", installed: !state.agyOnly, ready: !state.agyOnly, legacyDefault: false },
+            {
+              id: "antigravity:local",
+              backend: "antigravity",
+              label: "Antigravity 本机",
+              installed: state.agyOnly,
+              ready: state.agyOnly,
+              legacyDefault: false,
+            },
           ],
         });
+        return;
+      }
+      if (pathname === "/api/settings/instance") {
+        sendJson(200, buildInstanceSettingsRecord(body.instanceId, body.section));
         return;
       }
 
@@ -599,6 +612,7 @@ async function startMockHarnessServer() {
       }
 
       if (pathname.startsWith("/api/action/")) {
+        if (pathname === "/api/action/create") state.createCalls.push(body);
         const receiptId = String(req.headers["idempotency-key"] || `act-${Date.now()}`);
         sendJson(200, { requestId: receiptId, state: "completed", result: { ok: true } });
         return;
@@ -804,6 +818,59 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
   });
 
   try {
+    await t.test("只安装 AGY：未启用时可读设置，启用后回环离线仍向 AGY 创建会话", async () => {
+      mock.state.agyOnly = true;
+      mock.state.displayedInstances = {};
+      const ctx = await openTrackedPage(browser, { injectDesktop: true });
+      const { cdp } = ctx;
+      try {
+        await cdp.navigateAndWaitLoad(`${mock.baseUrl}/`);
+        const latency = `document.querySelector('button[aria-label*="连接往返延迟"]')?.ariaLabel?.includes("ms")`;
+        await waitFor(cdp, latency, { label: "Codex 未安装不影响 Harness 探活", mock });
+        await cdp.clickSelector('[data-nav-route="settings"]');
+        const instancesTab = `Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === "会话实例")`;
+        await waitFor(cdp, `Boolean(${instancesTab})`);
+        await cdp.eval(`(${instancesTab}).click()`);
+        const toggle = '[aria-label="显示此实例"]';
+        await waitFor(
+          cdp,
+          `document.querySelector('[data-testid="settings-section-instances"]')?.innerText.includes("Antigravity 本机") && document.querySelector('${toggle}')?.getAttribute("aria-checked") === "false"`,
+          { label: "AGY 默认关闭且可手动启用", mock },
+        );
+        assert.deepEqual(mock.state.sidebarInstances, []);
+        await cdp.clickSelector(toggle);
+        await waitFor(cdp, `document.querySelector('${toggle}')?.getAttribute("aria-checked") === "true"`, { label: "启用 AGY", mock });
+        await cdp.clickSelector('[data-nav-route="sessions"]');
+        await waitFor(cdp, `document.querySelector('[aria-label="会话实例"]')?.textContent.includes("Antigravity")`, { label: "新会话使用已启用的 AGY", mock });
+        const clients = [...mock.wsClients];
+        assert.ok(clients.length > 0);
+        mock.pushEvent({ method: "remote/disconnected", params: { serviceConnected: false } });
+        await cdp.eval(`Object.defineProperty(navigator, "onLine", { value: false }); window.dispatchEvent(new Event("offline"))`);
+        await new Promise(resolve => setTimeout(resolve, 6500));
+        assert.equal(await cdp.eval(latency), true);
+        assert.ok(
+          clients.every(client => mock.wsClients.has(client)),
+          "回环可达时不能拆掉已建立的 WebSocket",
+        );
+        assert.deepEqual(mock.state.sidebarInstances, ["antigravity:local"]);
+        await cdp.clickSelector('[data-role="prosemirror-host"].ProseMirror');
+        await cdp.send("Input.insertText", { text: "local AGY" });
+        await waitFor(cdp, `document.querySelector('[data-role="composer-send-button"]')?.disabled === false`);
+        await cdp.clickSelector('[data-role="composer-send-button"]');
+        await waitFor(cdp, `performance.getEntriesByType("resource").some(entry => entry.name.endsWith("/api/action/create"))`, {
+          label: "发出新会话请求",
+          mock,
+        });
+        assert.deepEqual(
+          mock.state.createCalls.map(({ backend, instanceId }) => [backend, instanceId]),
+          [["antigravity", "antigravity:local"]],
+        );
+      } finally {
+        await ctx.close();
+        mock.state.agyOnly = false;
+        mock.state.displayedInstances = { "codex:local": true, "claude:local": true };
+      }
+    });
     // -------------------------------------------------------------------------
     // 场景 1：桌面本机直连（无远程登录页）× PC 1366×768 / 手机 390×844 × 浅/深主题 + 自定义背景图
     // -------------------------------------------------------------------------

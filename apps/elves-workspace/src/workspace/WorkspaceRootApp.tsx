@@ -96,9 +96,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     [sessionState.instances],
   );
 
-  useEffect(() => {
-    if (!selectedInstanceId && enabledInstances.length > 0) setSelectedInstanceId(enabledInstances[0]!.id);
-  }, [enabledInstances, selectedInstanceId]);
+  // 首次只启用 AGY 时，后端和实例 ID 必须取同一条目录记录，不能先用默认 Codex 加载或派发。
+  const creationInstance = enabledInstances.find(item => item.id === selectedInstanceId) ?? enabledInstances.find(item => item.ready) ?? enabledInstances[0];
 
   useEffect(() => {
     if (selectedThreadId && creating) setCreating(false);
@@ -117,8 +116,10 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   const activeBackend: ConversationBackend =
     !creating && selectedThreadId
       ? inferConversationBackend(readNonEmptyString(threadSlice?.thread?.backend), selectedThreadId)
-      : (enabledInstances.find(item => item.id === selectedInstanceId)?.backend ?? "codex");
-  const activeInstanceId = !creating && threadInst ? threadInst : selectedInstanceId || enabledInstances[0]?.id || "";
+      : (creationInstance?.backend ?? "codex");
+  const activeInstanceId = creating ? (creationInstance?.id ?? "") : (threadInst ?? enabledInstances.find(item => item.backend === activeBackend)?.id ?? "");
+  const transportConnected = sessionState.transportConnected === true;
+  const activeConnected = (!creating || creationInstance?.ready === true) && resolveBackendConnected(activeBackend, { transportConnected });
   const activeScopeKey = creating ? (selectedProjectId ? `new:${selectedProjectId}` : null) : selectedThreadId ? `thread:${selectedThreadId}` : null;
   const readerIdentity = useMemo(
     () => ({ scopeKey: activeScopeKey ?? undefined, threadId: selectedThreadId, projectId: selectedProjectId }),
@@ -227,6 +228,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
 
   const handleSubmitPrompt = useCallback(
     async (payload: PromptSubmitPayload) => {
+      if (!activeConnected || !resolveBackendConnected(activeBackend)) return;
       const outcome = await composer.submitMessage({
         ownerKey: OWNER,
         creating,
@@ -247,7 +249,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         }
       } else if (outcome.error) showNotice(outcome.error, outcome.status === "failed");
     },
-    [activeBackend, activeInstanceId, composer, conversation, creating, selectedProjectId, selectedThreadId, showNotice, sidebar],
+    [activeBackend, activeConnected, activeInstanceId, composer, conversation, creating, selectedProjectId, selectedThreadId, showNotice, sidebar],
   );
 
   const copyText = useCallback(
@@ -387,12 +389,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     return readNonEmptyString(activeThreadMeta?.cwd) ?? "";
   }, [activeThreadMeta?.cwd, creating, selectedProjectId, sidebarData.projects]);
 
-  const anyBackendConnected = useMemo(() => resolveAnyBackendConnected({ transportConnected: sessionState.connected }), [sessionState.connected]);
+  const anyBackendConnected = resolveAnyBackendConnected({ transportConnected });
 
-  const isThreadBackendConnected = useCallback(
-    (thread: SidebarThreadEntry) => resolveBackendConnected({ id: thread.id, backend: thread.backend }, { transportConnected: sessionState.connected }),
-    [sessionState.connected],
-  );
+  const isThreadBackendConnected = useCallback((thread: SidebarThreadEntry) => resolveBackendConnected(thread, { transportConnected }), [transportConnected]);
 
   const openReaderTab = useCallback(
     (kind: "changes" | "files" | "records" | "subagents") => {
@@ -628,7 +627,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           onToggleGoalMode: () => updateDraft(p => ({ ...p, goalMode: !p.goalMode })),
           onClearScheduledAt: () => updateDraft(p => ({ ...p, scheduledAtMs: null })),
           onSetScheduledAt: scheduledAtMs => updateDraft(p => ({ ...p, scheduledAtMs })),
-          connected: sessionState.connected,
+          connected: activeConnected,
           hasProject: Boolean(creating ? selectedProjectId : activeThreadMeta?.cwd),
           slashItems: aux.slashItems,
           loadingSkills: aux.loadingSkills,
@@ -769,7 +768,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             canCreateSide: !creating && Boolean(selectedThreadId) && !authState.readOnly,
             subagentsEnabled: !creating && Boolean(selectedThreadId),
             taskScopeSupported: !creating && Boolean(selectedThreadId),
-            connected: sessionState.connected,
+            connected: transportConnected,
           },
           onQuoteFileCode: aux.handleQuoteReaderCode,
           onQuoteDiffSelection: aux.handleQuoteReaderDiff,

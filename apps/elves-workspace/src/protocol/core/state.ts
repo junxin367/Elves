@@ -241,6 +241,12 @@ export function setBusy(value?: any): any {
 export function getNativeConnectionVersion(): any {
   return coreStateStore.getState().nativeConnectionVersion;
 }
+
+// Codex 健康事件只更新本实例，并让事件前发出的旧会话快照失效，不修改 Harness 传输状态。
+export function noteCodexAvailability(available: boolean) {
+  if (session) session.serviceConnected = available;
+  setNativeConnectionVersion(getNativeConnectionVersion() + 1);
+}
 /** @param {number} value @returns {number} */
 export function setNativeConnectionVersion(value?: any): any {
   const v: any = Number.isFinite(value) ? value : 0;

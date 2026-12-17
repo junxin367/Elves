@@ -282,10 +282,16 @@ mod session_status_tests {
 }
 
 impl CodexHarness {
-    pub(crate) async fn folder_sidebar(&self) -> Value {
+    pub(crate) async fn folder_sidebar(&self, lightweight: bool) -> Value {
         let preferences = self.store_read().0.preferences.clone();
-        let (saved, warning) = self.sidebar_project_preferences().await;
-        json!({"ok":true,"complete":true,"projects":saved.merge(vec![]),"recent":[],"pinnedThreads":[],
+        // 未启用 Codex 时的后台角标仍只读内存，不因查询托盘未读重扫项目文件。
+        let (projects, warning) = if lightweight {
+            (Vec::new(), None)
+        } else {
+            let (saved, warning) = self.sidebar_project_preferences().await;
+            (saved.merge(vec![]), warning)
+        };
+        json!({"ok":true,"nativeBridge":"harness","complete":true,"projects":projects,"recent":[],"pinnedThreads":[],
         "pinnedThreadsComplete":true,"nextCursor":null,"sideThreadIds":[],
         "unreadSideThreads":[],"creationAvailable":true,"projectPreferencesWarning":warning,
         "preferences":if preferences.is_object() { preferences } else {

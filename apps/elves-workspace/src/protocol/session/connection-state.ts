@@ -1,13 +1,13 @@
 // 连接共享状态：线路延迟与连接指示、实时流与刷新计时、前台读取代次，以及登录状态。
 
-import { isNetworkFailure, remoteChannelRoutes, setRemoteChannelMeasurements } from "../../../../../assets/harness/channels.js";
+import { browserNetworkAvailable, isNetworkFailure, remoteChannelRoutes, setRemoteChannelMeasurements } from "../../../../../assets/harness/channels.js";
 import { recordDiagnostic } from "../../../../../assets/harness/diagnostics.js";
 import { formatDurationMs } from "../../../../../assets/harness/format.js";
 import { $ } from "../ui/host-hooks";
 import { loadSidebar, reloadThread, selectThread } from "../core/actions";
 import { readMainSessionState } from "../core/pane-registry";
 import { getConnected, getNativeConnectionVersion, getPageLeaving, session } from "../core/state";
-import { privateInputScope } from "./capabilities";
+import { isTransportConnected, privateInputScope } from "./capabilities";
 import { isElvesClient } from "../ui/host-hooks";
 
 export let initialAuthenticationRequired: any = false;
@@ -105,7 +105,7 @@ export function currentChannelMeasurements(): any {
   return remoteChannelRoutes().map((route: any) => {
     const measurement: any = channelRtts.get(route.origin);
     const current: any =
-      getConnected() &&
+      isTransportConnected() &&
       measurement?.deviceId === session?.device.id &&
       measurement.nativeVersion === getNativeConnectionVersion() &&
       measurement.connectionVersion === connectionCycleVersion &&
@@ -124,7 +124,7 @@ export function currentChannelMeasurements(): any {
   });
 }
 export function markMessageChannelUnavailable(origin?: any, observed?: any): any {
-  if (!getConnected() || getPageLeaving()) return;
+  if (!isTransportConnected() || getPageLeaving()) return;
   const previous: any = observed.find((measurement: any) => measurement.origin === origin);
   if (
     !previous ||
@@ -166,7 +166,8 @@ export function subscribeConnectionIndicator(listener: (snapshot: ConnectionIndi
 }
 
 function buildConnectionIndicatorView(): any {
-  const connected: any = Boolean(getConnected());
+  // 顶栏描述 Harness 通道，不把当前会话实例（尤其是默认 Codex）的健康状态当作整站连接。
+  const connected = isTransportConnected();
   const measured: any =
     connected &&
     connectionRtt?.deviceId === session?.device.id &&
@@ -368,7 +369,7 @@ export function syncNativeHoldOverride(now: any = Date.now()): any {
 }
 export function isNetworkOnline(): any {
   const now: any = Date.now();
-  const navOnline = globalThis.navigator?.onLine !== false;
+  const navOnline = browserNetworkAvailable();
   if (isNativeAuthorityProtected(now)) {
     syncNativeHoldOverride(now);
     return networkAuthority.nativeHoldOnline;

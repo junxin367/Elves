@@ -50,7 +50,7 @@ import { markLiveThreadStale } from "../conversation/live-store";
 import { allReceipts, stopReceiptChecks } from "../conversation/receipt-registry";
 import { stopGoalLiveTimer } from "../goal/state";
 import { abortMessageImageRefreshes } from "../messages/media-state";
-import { backendAvailable, privateInputScope } from "./capabilities";
+import { backendAvailable, isTransportConnected, privateInputScope } from "./capabilities";
 import {
   cancelConnectionProbe,
   cancelPendingNetworkProbeTimer,
@@ -249,7 +249,7 @@ function openStream({ suppressErrors = false }: any = {}): any {
     setStreamRetry(null);
     recordRuntimeDiagnostic("stream.open", { phase: "open" });
     setStreamBackoff(1000);
-    const wasSoftReconnecting: any = getConnected() && typeof connectionReconnecting === "boolean" && connectionReconnecting;
+    const wasSoftReconnecting: any = isTransportConnected() && connectionReconnecting;
     const currentScope: any = privateInputScope(session);
     // 冷启动首连的首次 WS OPEN：仅当后端本来已可用、未经历流错误、且 connectPage 首轮 refreshAll() 仍在并发执行中
     // （WS 早于 HTTP refreshAll 完成，确保后续实时事件无缝衔接不漏空窗），才复用刚取得的 /api/session 跳过重复双发。
@@ -350,7 +350,7 @@ function openStream({ suppressErrors = false }: any = {}): any {
         : typeof CONNECTION_FLUCTUATION_GRACE_MS === "number"
           ? CONNECTION_FLUCTUATION_GRACE_MS
           : 6000;
-    const enteredGrace: any = getConnected() && current.readyState !== EventSource.CLOSED && beginConnectionGrace({ reason, graceMs });
+    const enteredGrace: any = current.readyState !== EventSource.CLOSED && beginConnectionGrace({ reason, graceMs });
     if (!enteredGrace) {
       setConnection(false);
       markLiveThreadStale(privateInputScope(session));
@@ -412,7 +412,7 @@ export function startConnectionPoll(deviceId?: any): any {
     const wsRecentlyActive: any =
       stream?.readyState === EventSource.OPEN && wsActivityAt > 0 && now >= wsActivityAt && now - wsActivityAt < ACTIVE_WS_ACTIVITY_FRESH_MS;
     if (
-      getConnected() &&
+      isTransportConnected() &&
       !(typeof connectionReconnecting === "boolean" && connectionReconnecting) &&
       wsRecentlyActive &&
       !selectedThreadReadIncomplete() &&
@@ -444,12 +444,10 @@ export function startConnectionPoll(deviceId?: any): any {
           networkGenChanged && (error?.connectionProbeAborted === true || error?.name === "AbortError" || !isNetworkOnline());
         if (isCurrentConnectionContext(connectionContext) && !abortedOrOfflineAfterGenChange) {
           // 后台 15s 轮询单次失败时不立刻将在线界面打成硬离线：先入波动宽限态并主动校验 WS 与快速复探。
-          const graced: any =
-            getConnected() &&
-            beginConnectionGrace({
-              reason: "poll",
-              graceMs: typeof CONNECTION_FLUCTUATION_GRACE_MS === "number" ? CONNECTION_FLUCTUATION_GRACE_MS : 6000,
-            });
+          const graced: any = beginConnectionGrace({
+            reason: "poll",
+            graceMs: typeof CONNECTION_FLUCTUATION_GRACE_MS === "number" ? CONNECTION_FLUCTUATION_GRACE_MS : 6000,
+          });
           if (graced) {
             if (stream?.readyState === EventSource.OPEN) stream.noteNetworkChange?.({ reason: "poll", online: true });
             if (typeof scheduleFastRecoveryProbe === "function") scheduleFastRecoveryProbe({ reason: "poll" });
@@ -480,13 +478,13 @@ export function startConnectionPoll(deviceId?: any): any {
       setSession(current);
       syncSharedSettings(current);
       const serviceOk: any = backendAvailable(current);
-      if (serviceOk) noteHttpNetworkReachable(effectiveNetworkGen);
+      noteHttpNetworkReachable(effectiveNetworkGen);
       const streamOpen: any = stream?.readyState === EventSource.OPEN;
-      if (serviceOk && streamOpen) lastHealthyPollAt = Date.now();
-      if (serviceOk && !streamOpen) {
+      if (streamOpen) lastHealthyPollAt = Date.now();
+      if (!streamOpen) {
         stream?.noteNetworkChange?.({ reason: "resume-open", online: true });
       }
-      if (serviceOk && !streamOpen && getConnected() && typeof connectionReconnecting === "boolean" && connectionReconnecting) {
+      if (!streamOpen && isTransportConnected() && connectionReconnecting) {
         renderConnectionIndicator();
       } else {
         setConnection(serviceOk && streamOpen, { transport: streamOpen });
@@ -779,7 +777,7 @@ export function probeConnectionRecovery({ quiet = false, preserveGrace = false, 
   // 更换轮询代次后仅取消旧连接探测，防止旧网络的迟到结果覆盖新连接状态。
   request.promise = withRecoveryErrorSilence(async () => {
     if (getPageLeaving() || document.hidden || scope !== privateInputScope(session)) return false;
-    const wasHardDisconnected: any = !getConnected();
+    const wasHardDisconnected: any = !isTransportConnected();
     const currentNetworkGen: any = typeof networkAuthority === "object" && networkAuthority ? networkAuthority.generation : 0;
     // 同网络代次下刚发出（<1000ms）的新鲜在途 /api/session 直接复用，避免 page.visible / ws.onopen / 手点重连
     // 短窗口重叠时反复 abort 健康的在途探测并重发，同时确保跨网络代次或已滞留 >=1000ms 的旧探测仍立即替换。
@@ -802,7 +800,7 @@ export function probeConnectionRecovery({ quiet = false, preserveGrace = false, 
     } else {
       // 用户要求静默探测不切换当前状态展示：已在线且非宽限态时保留现有延迟显示（如 11ms），仅取消旧在途探测。
       cancelConnectionProbe({
-        preserveDisplay: Boolean(getConnected() && !(typeof connectionReconnecting === "boolean" && connectionReconnecting)),
+        preserveDisplay: Boolean(isTransportConnected() && !connectionReconnecting),
       });
     }
     ensureStream({ suppressErrors: true });

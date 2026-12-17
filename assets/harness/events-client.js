@@ -1,4 +1,13 @@
-import { abortError, createChannelEventStream, notifyStreamOnlineIfNotGuarded, observeChannelConfiguration, setReadOverWsBridge } from "./channels.js";
+import {
+  abortError,
+  browserNetworkAvailable,
+  createChannelEventStream,
+  createStreamNetworkGuard,
+  notifyStreamOnlineIfNotGuarded,
+  observeChannelConfiguration,
+  setReadOverWsBridge,
+  usesLoopbackTransport,
+} from "./channels.js";
 import { newDiagnosticRequestId, recordDiagnostic } from "./diagnostics.js";
 
 let sharedWorkerFailed = false;
@@ -42,8 +51,7 @@ function sharedStream() {
   let offlineTimer = null;
   let explicitOffline = false;
   let explicitOfflineAt = 0;
-  let explicitOnlineOverride = false;
-  let explicitOnlineOverrideAt = 0;
+  const network = createStreamNetworkGuard();
   let workerReady = false;
   let workerRpcSupported = false;
   let workerNetworkChangeSupported = false;
@@ -72,7 +80,7 @@ function sharedStream() {
   let lastWatchAt = startedAt;
   let lastPingAt = startedAt;
   let graceUntil = 0;
-  let online = navigator.onLine !== false;
+  let online = browserNetworkAvailable();
   // 记录因后台隐藏或离线暂停看门狗的起始时刻：恢复时仅补偿实际暂停时长，
   // 禁止在前台持续在线状态下（如 15s startConnectionPoll 周期触发 resume-open）重置 startedAt 或推迟 graceUntil。
   let pausedAt = !document.hidden && online ? 0 : startedAt;
@@ -221,10 +229,9 @@ function sharedStream() {
         fallback.noteNetworkChange?.(options);
         return;
       }
-      const requestedOffline = options.online === false || (options.online === undefined && navigator.onLine === false);
+      const requestedOffline = options.online === false || (options.online === undefined && !browserNetworkAvailable());
       if (requestedOffline) {
-        explicitOnlineOverride = false;
-        explicitOnlineOverrideAt = 0;
+        network.reset();
         const isExplicit = options.online === false && options.explicit !== false;
         if (isExplicit) {
           explicitOffline = true;
@@ -237,20 +244,9 @@ function sharedStream() {
         }
         return;
       }
-      // 仍处于离线防抖或显式原生离线且非权威/已证实恢复（如 15s 轮询或未经 HTTP 证实的 manual）时，
-      // 保留防抖落地与显式离线，绝不误清计时器或写脏 explicitOnlineOverride 引发纯离线无限重连。
-      if ((options.reason === "poll" || options.reason === "manual") && (explicitOffline || (offlineTimer != null && navigator.onLine === false))) {
-        return;
-      }
+      if (!network.restore(options.reason || "route-change", explicitOffline, offlineTimer != null)) return;
       explicitOffline = false;
       explicitOfflineAt = 0;
-      if (navigator.onLine === false && ["online", "route-change", "resume-open"].includes(options.reason || "route-change")) {
-        explicitOnlineOverride = true;
-        explicitOnlineOverrideAt = Date.now();
-      } else if (navigator.onLine !== false) {
-        explicitOnlineOverride = false;
-        explicitOnlineOverrideAt = 0;
-      }
       if (offlineTimer != null) {
         clearTimeout(offlineTimer);
         offlineTimer = null;
@@ -367,12 +363,8 @@ function sharedStream() {
   // 与直连通道一致对瞬时 offline 做 1.2s 防抖：手机切网闪断时不立即杀掉在途 RPC 或取消 Worker 订阅；
   // 若原生权威联网刚在 1500ms 保护窗内覆盖滞后的 navigator.onLine=false，不让旧网卡滞后 window.offline 破坏新连接。
   const offline = () => {
-    const now = Date.now();
-    if (explicitOnlineOverride && now >= explicitOnlineOverrideAt && now - explicitOnlineOverrideAt < 1500) {
-      return;
-    }
-    explicitOnlineOverride = false;
-    explicitOnlineOverrideAt = 0;
+    if (usesLoopbackTransport() || network.protected()) return;
+    network.reset();
     scheduleOffline("offline");
   };
   const handleOnline = () => {
@@ -381,13 +373,7 @@ function sharedStream() {
   const restore = () => {
     if (closed || fallback) return;
     lastResumeVersion = Math.max(lastResumeVersion, visibleResumeVersion);
-    if (explicitOnlineOverride && navigator.onLine !== false) {
-      explicitOnlineOverride = false;
-      explicitOnlineOverrideAt = 0;
-    }
-    // 与 channels.js resume() 对称：经手动/HTTP 在滞后 navigator.onLine=false 下恢复在线后，
-    // 切换标签页回前台不得因滞后 navigator.onLine 误踢离线。
-    const nowOnline = !explicitOffline && (explicitOnlineOverride || navigator.onLine !== false);
+    const nowOnline = !explicitOffline && network.available();
     if (!nowOnline) {
       // 防抖期内切回前台且仍离线：保留既有 offlineTimer 自然落地，或已离线时维持离线，绝不清掉防抖留下假 OPEN 死锁。
       if (online && offlineTimer == null) enterOffline("offline");

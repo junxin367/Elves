@@ -543,6 +543,8 @@ export function WorkspaceApp({
   // 手机设置覆盖层滑入 / 滑出期间底层会话工作区保持可见（inert），静止后再隐藏。
   const showSessionsStageVisually = isSessionsActive || settingsStage.transition !== null;
   const mobileSettingsOverlay = useMobileBottomNav && safeRoute === "settings";
+  // 同一次打开固定组件身份，首次启用实例触发工作区刷新时不能从 lazy 切到已加载组件而重置设置子页。
+  const SettingsComponent = useMemo(() => (safeRoute === "settings" ? (resolvedSettingsPage ?? LazySettingsPage) : null), [safeRoute]);
   const showConversationHeader = Boolean(
     reader || conversationTitle || connectionIndicator || openIn || sessionTools || relatedHeader || !navigation.isSessionWindow,
   );
@@ -771,26 +773,21 @@ export function WorkspaceApp({
           <Suspense fallback={<WorkspaceRouteSkeleton />}>
             {safeRoute === "scheduled-tasks" ? <LazyScheduledTasksPage {...scheduledTasksProps} /> : null}
             {safeRoute === "remote-access" ? <LazyRemoteAccessPage {...remoteAccessProps} /> : null}
-            {safeRoute === "settings"
-              ? (() => {
-                  const SettingsComponent = resolvedSettingsPage ?? LazySettingsPage;
-                  return (
-                    <SettingsComponent
-                      {...settingsProps}
-                      // 用户要求手机网页 / Android 设置页顶部保留关闭按钮：与基线 main-navigation.js:288 同口径，复用 useMobileBottomNav 判定。
-                      mobileOverlay={settingsProps?.mobileOverlay ?? useMobileBottomNav}
-                      onBeforeBack={() => {
-                        settingsProps?.onBeforeBack?.();
-                        if (mobileSettingsOverlay) settingsStage.beginLeave();
-                      }}
-                      onBack={() => {
-                        settingsProps?.onBack?.();
-                        handleSelectRoute("sessions");
-                      }}
-                    />
-                  );
-                })()
-              : null}
+            {SettingsComponent ? (
+              <SettingsComponent
+                {...settingsProps}
+                // 用户要求手机网页 / Android 设置页顶部保留关闭按钮：与基线 main-navigation.js:288 同口径，复用 useMobileBottomNav 判定。
+                mobileOverlay={settingsProps?.mobileOverlay ?? useMobileBottomNav}
+                onBeforeBack={() => {
+                  settingsProps?.onBeforeBack?.();
+                  if (mobileSettingsOverlay) settingsStage.beginLeave();
+                }}
+                onBack={() => {
+                  settingsProps?.onBack?.();
+                  handleSelectRoute("sessions");
+                }}
+              />
+            ) : null}
           </Suspense>
         </SettingsStage>
       ) : null}

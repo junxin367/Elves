@@ -24,28 +24,65 @@ impl HarnessController {
                 object.remove("lightweight");
             }
         }
-        // 实例显示开关不改变既有项目发现；仅在 Codex 未启用且目录确实不可用时保留 Harness 自有项目。
-        send_timing::set_backend("codex");
-        send_timing::set_instance_id("codex:local");
-        let _codex_backend_stage = send_timing::stage("backendTotalMs");
-        let mut result = match self
-            .call_codex_backend(action_kind.as_str(), payload, authorization)
-            .await
-        {
-            Ok(value) => value,
-            Err(failure)
-                if is_sidebar
-                    && enabled_instances
-                        .as_ref()
-                        .is_some_and(|ids| !ids.iter().any(|id| id == "codex:local")) =>
-            {
-                let mut value = self.engines.codex().folder_sidebar().await;
-                value["projectPreferencesWarning"] = json!(format!(
-                    "Codex 项目目录暂不可用：{failure}。已保留 Harness 登记及本机已保存的项目。"
-                ));
-                value
+        // 未启用 Codex（包括首次没有任何实例）时只读已保存的项目元数据，不调用 app-server。
+        // 旧请求未传实例列表时尊重共享开关，但不能因此替旧客户端启动额外的 WSL 发现。
+        let read_codex = if !is_sidebar {
+            true
+        } else if let Some(ids) = &enabled_instances {
+            ids.iter().any(|id| id == "codex:local")
+        } else {
+            let snapshot = self.engines.shared_settings().snapshot().await?;
+            let settings = &snapshot["settings"];
+            if settings["sessionInstances"].is_object() {
+                settings["sessionInstances"]["codex:local"] == true
+            } else {
+                settings["sessionTypes"]["codex"] == true
             }
-            Err(failure) => return Err(failure),
+        };
+        let mut result = if read_codex {
+            send_timing::set_backend("codex");
+            send_timing::set_instance_id("codex:local");
+            let _codex_backend_stage = send_timing::stage("backendTotalMs");
+            match self
+                .call_codex_backend(action_kind.as_str(), payload, authorization)
+                .await
+            {
+                Ok(value) => value,
+                Err(failure)
+                    if is_sidebar
+                        && enabled_instances.as_ref().map_or(include_claude, |ids| {
+                            ids.iter().any(|id| {
+                                id.starts_with("antigravity:") || id.starts_with("claude:")
+                            })
+                        })
+                        && failure
+                            .downcast_ref::<ApiError>()
+                            .is_none_or(|error| error.status_code() >= 500) =>
+                {
+                    // 单个实例不可用不是全局断线。混合列表保留真实警告，不能把缺失的会话当作已删除。
+                    authorization.check().await?;
+                    let mut value = self
+                        .engines
+                        .codex()
+                        .folder_sidebar(lightweight_sidebar)
+                        .await;
+                    value["complete"] = json!(false);
+                    value["pinnedThreadsComplete"] = json!(false);
+                    let warning = value["projectPreferencesWarning"]
+                        .as_str()
+                        .unwrap_or_default();
+                    value["projectPreferencesWarning"] =
+                        json!(format!("Codex 项目目录暂不可用：{failure}。{warning}"));
+                    value
+                }
+                Err(failure) => return Err(failure),
+            }
+        } else {
+            authorization.check().await?;
+            self.engines
+                .codex()
+                .folder_sidebar(lightweight_sidebar)
+                .await
         };
         instances::annotate_codex(&mut result);
         if is_sidebar {
@@ -352,7 +389,7 @@ impl HarnessController {
         if due.is_empty() {
             return;
         }
-        let mut sidebar = self.engines.codex().folder_sidebar().await;
+        let mut sidebar = self.engines.codex().folder_sidebar(false).await;
         let projects = sidebar["projects"].as_array().cloned().unwrap_or_default();
         sidebar["projects"] = json!(self.engines.codex().merge_local_projects(projects).await);
         self.run_antigravity_discovery_batch(due, sidebar).await;

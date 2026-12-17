@@ -225,11 +225,11 @@ async function startBenchServer({ assetRoot, diffText, diffStats }) {
     if (pathname === "/api/channels") {
       return { status: 200, data: { version: 1, channels: [] } };
     }
-    if (pathname === "/api/read/instances") {
+    if (pathname === "/api/settings/environments") {
       return {
         status: 200,
         data: {
-          instances: [{ id: "codex:local", backend: "codex", label: "Codex 本机", enabled: true, available: true, isDefault: true }],
+          instances: [{ id: "codex:local", backend: "codex", label: "Codex 本机", installed: true, ready: true, legacyDefault: true }],
           types: [{ id: "codex", label: "Codex", enabled: true, available: true }],
         },
       };
