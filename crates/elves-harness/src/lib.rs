@@ -134,7 +134,6 @@ mod recent_priority;
 mod request_metrics;
 mod runtime_contexts;
 mod scheduled_messages;
-mod scheduled_tasks;
 mod send_timing;
 mod session_command_guard;
 mod session_deletion;

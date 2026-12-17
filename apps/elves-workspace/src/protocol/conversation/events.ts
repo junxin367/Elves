@@ -285,10 +285,6 @@ export function receive(event?: any): any {
     window.dispatchEvent(new CustomEvent("elves-management-updated"));
     return;
   }
-  if (event.method === "remote/scheduledTasksChanged") {
-    window.dispatchEvent(new Event("elves-scheduled-tasks-changed"));
-    return;
-  }
   if (event.method === "remote/scheduledMessagesChanged") {
     // 用户要求列表时钟随定时新增、撤回、取消和到期更新，未打开的会话也要补读服务端摘要。
     scheduleSidebarRefresh();

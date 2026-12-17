@@ -1344,10 +1344,10 @@ test("core/state.js：全部 setter 仅写入 coreStateStore、读取函数与 S
       const countBeforeBatch = allEvents.length;
       stateMod.batchCoreState(() => {
         stateMod.syncCoreStateStore({ pageVisible: true }, "b1");
-        stateMod.syncCoreStateStore({ activeRoute: "scheduled-tasks" }, "b2");
+        stateMod.syncCoreStateStore({ activeRoute: "remote-access" }, "b2");
       });
       assert.equal(allEvents.length, countBeforeBatch + 1);
-      assert.equal(stateMod.getCoreState().activeRoute, "scheduled-tasks");
+      assert.equal(stateMod.getCoreState().activeRoute, "remote-access");
       assert.equal(stateMod.getCoreState().pageVisible, true);
 
       // 6) resetCoreStateStore 恢复初始化基线快照并归零基础标志

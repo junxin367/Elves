@@ -12,7 +12,6 @@ import {
 import { createPanelPushController } from "../engines/panel/panelPushController";
 import type { ScrollAnchorController } from "../engines/virtual/index";
 import type { RemoteAccessPageProps } from "../pages/remote-access/index";
-import type { ScheduledTasksPageProps } from "../pages/scheduled-tasks/index";
 import type { SettingsPageProps } from "../pages/settings/index";
 import { ConversationPane, type ConversationPaneProps } from "./conversation/index";
 import { READER_DEFAULT_WIDTH, WorkspaceReader, type WorkspaceReaderProps, resolveEffectiveReaderWidth, useReaderStore } from "./reader/index";
@@ -39,7 +38,6 @@ import {
 } from "./shell/index";
 import { SettingsStage, useSettingsStageTransition } from "./shell/SettingsStage";
 
-const LazyScheduledTasksPage = lazy(() => import("../pages/scheduled-tasks/index").then(mod => ({ default: mod.ScheduledTasksPage })));
 const LazyRemoteAccessPage = lazy(() => import("../pages/remote-access/index").then(mod => ({ default: mod.RemoteAccessPage })));
 // 用户要求（2026-12-16 动效对齐）：手机端打开侧栏抽屉时提前预加载并同步缓存 SettingsPage 组件，
 // 消除 React.lazy 首次挂载必挂起一帧导致的 220ms 滑入白屏骨架闪现。
@@ -88,7 +86,6 @@ export interface WorkspaceAppProps {
   /** 右侧多标签工作区阅读器属性（可选） */
   readonly reader?: Omit<WorkspaceReaderProps, "panelPushController">;
   /** 三个独立功能页的外部数据适配 Props */
-  readonly scheduledTasksProps?: ScheduledTasksPageProps;
   readonly remoteAccessProps?: RemoteAccessPageProps;
   readonly settingsProps?: SettingsPageProps;
   /** 侧栏折叠开关 */
@@ -331,7 +328,7 @@ function createPanelMotionAnchorOrchestrator(refs: {
 
 /**
  * Elves 完整现代声明式工作区顶层壳组件：
- * - 用户要求会话、定时任务、远程会话和设置页共享主导航右侧内容列；固定到第 1 行第 2 列，手机隐藏主导航后改回第 1 列；
+ * - 用户要求会话、远程会话和设置页共享主导航右侧内容列；固定到第 1 行第 2 列，手机隐藏主导航后改回第 1 列；
  * - 用户要求手机不出现主导航：会话区用满宽度，抽屉和遮罩从屏幕左缘开始；窄 PC 客户端仍保留原生主导航；
  * - 用户要求手机端设置与退出双按钮栏固定在侧栏抽屉底部（60px + --safe-area-bottom），不在主视口底部重复渲染；
  * - 隐藏而不销毁会话 DOM（hidden + inert），实时消息和会话操作继续使用原来的实例与授权；
@@ -357,7 +354,6 @@ export function WorkspaceApp({
   sidebar,
   conversation,
   reader,
-  scheduledTasksProps,
   remoteAccessProps,
   settingsProps,
   sidebarCollapsed = false,
@@ -734,7 +730,7 @@ export function WorkspaceApp({
         <MainNavigation {...navigation} autoSwitchMobile={false} activeRoute={safeRoute} onSelectRoute={handleSelectRoute} className={navigation.className} />
       ) : null}
 
-      {/* 会话工作区层常驻挂载：切往定时任务/远程会话/设置时仅 hidden + inert 隐藏，严禁卸载草稿与保活 HTML iframe */}
+      {/* 会话工作区层常驻挂载：切往远程会话/设置时仅 hidden + inert 隐藏，严禁卸载草稿与保活 HTML iframe */}
       <div
         ref={workspaceStageRef}
         hidden={!showSessionsStageVisually}
@@ -975,7 +971,6 @@ export function WorkspaceApp({
           onEnterSettled={settingsStage.settle}
         >
           <Suspense fallback={<WorkspaceRouteSkeleton />}>
-            {safeRoute === "scheduled-tasks" ? <LazyScheduledTasksPage {...scheduledTasksProps} /> : null}
             {safeRoute === "remote-access" ? <LazyRemoteAccessPage {...remoteAccessProps} /> : null}
             {SettingsComponent ? (
               <SettingsComponent

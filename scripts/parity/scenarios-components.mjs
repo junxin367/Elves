@@ -97,40 +97,7 @@ export const COMPONENT_DOMAIN = {
       );
     });
 
-    // 2. 按钮组件单独对拍：页面主按钮（定时任务页顶栏「新建任务」）与次/筛选按钮
-    await runComponentPage({ browser, mock, viewport, theme }, async cdp => {
-      await clickLocator(cdp, {
-        selectors: [".main-navigation-button[data-page='scheduled']", "nav[aria-label='主导航'] button[aria-label='定时任务']"],
-        ariaLabel: "定时任务",
-      });
-      await waitForExpr(cdp, `Boolean(document.querySelector(".scheduled-primary-button, [data-testid='scheduled-tasks-page'] button"))`, {
-        label: "定时任务页按钮渲染就绪",
-      });
-      await emitShot(
-        "component-button-primary-page",
-        await settleAndCapturePng(cdp, {
-          clipSelectors: [".scheduled-primary-button", "[data-testid='scheduled-tasks-page'] button[data-variant='primary']"],
-          clipPadding: 16,
-          clipMode: "first",
-          collectStyleProbes: [
-            {
-              label: "primary-button-page",
-              selectors: [".scheduled-primary-button", "[data-testid='scheduled-tasks-page'] button[data-variant='primary']"],
-            },
-          ],
-        }),
-      );
-      await emitShot(
-        "component-segmented-and-toolbar",
-        await settleAndCapturePng(cdp, {
-          clipSelectors: [".scheduled-toolbar .ui-segmented", ".scheduled-toolbar [role='tablist']", "[data-testid='scheduled-tasks-page'] [role='tablist']"],
-          clipPadding: 12,
-          clipMode: "first",
-        }),
-      );
-    });
-
-    // 3. 卡片内按钮与开关组件单独对拍（远程会话单卡内主/次/危险撤销按钮 + 开关，验证 --surface-button-bg: var(--button-card-bg)）
+    // 2. 卡片内按钮与开关组件单独对拍（远程会话单卡内主/次/危险撤销按钮 + 开关，验证 --surface-button-bg: var(--button-card-bg)）
     await runComponentPage({ browser, mock, viewport, theme }, async cdp => {
       await clickLocator(cdp, {
         selectors: [".main-navigation-button[data-page='remoteAccess']", "nav[aria-label='主导航'] button[aria-label='远程会话']"],

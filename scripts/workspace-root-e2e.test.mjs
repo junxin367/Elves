@@ -290,25 +290,6 @@ async function startMockHarnessServer() {
     if (pathname === "/api/read/queue") {
       return { status: 200, data: { queuedMessages: [], queuedEdits: [], queueEpoch: "q-1", queueRevision: 0 } };
     }
-    if (pathname === "/api/read/scheduledTasks") {
-      return {
-        status: 200,
-        data: {
-          tasks: [
-            {
-              id: "sched-1",
-              name: "每日健康巡检",
-              enabled: true,
-              prompt: "检查服务健康状态",
-              projectId: "elves-project-e2e-alpha",
-              instanceId: "codex:local",
-              schedule: { kind: "daily", time: "09:00" },
-              nextRunAtMs: Date.now() + 3600_000,
-            },
-          ],
-        },
-      };
-    }
     if (pathname === "/api/read/relatedThreads") {
       return { status: 200, data: { subagents: [], completedSubagents: [], sideThreads: [], subagentsComplete: true, sideThreadsComplete: true } };
     }
@@ -1357,7 +1338,7 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
 
         assert.equal(desktopInfo.hasLogin, false, "桌面本机端绝不显示远程登录页");
         assert.equal(desktopInfo.navWidth, 52, "桌面端左侧主导航固定宽 52px");
-        assert.deepEqual(desktopInfo.routes, ["sessions", "scheduled-tasks", "remote-access", "settings"]);
+        assert.deepEqual(desktopInfo.routes, ["sessions", "remote-access", "settings"]);
         assert.equal(desktopInfo.hasLogout, false, "桌面本机端不显示退出登录按钮");
 
         // 切换深色主题 + 自定义背景图验证透明背景层与零报错
@@ -1452,7 +1433,7 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
           const routes = Array.from(document.querySelectorAll('[data-main-navigation="true"] [data-nav-route]')).map(el => el.getAttribute("data-nav-route"));
           return { routes };
         })()`);
-        assert.deepEqual(remoteNav.routes, ["sessions", "settings"], "远程网页主导航严禁开放定时任务、远程会话或代理管理器");
+        assert.deepEqual(remoteNav.routes, ["sessions", "settings"], "远程网页主导航严禁开放远程会话或代理管理器");
 
         // 4) 点击底部设置按钮弹出远程菜单（含「设置」与「退出登录」），选择「退出登录」并确认 -> 清空状态返回登录页
         await ctx.cdp.clickSelector('[data-main-navigation="true"] [data-nav-route="settings"]');
@@ -1811,7 +1792,7 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
         })()`);
         await waitFor(ctx.cdp, `Boolean(document.querySelector('[data-reader-view="diff"]'))`, { label: "切回 Diff 标签", mock });
 
-        // 6) 切换主导航：设置（全分组与子页）、定时任务、远程会话 -> 切回会话验证状态保活
+        // 6) 切换主导航：设置（全分组与子页）、远程会话 -> 切回会话验证状态保活
         await ctx.cdp.clickSelector('[data-nav-route="settings"]');
         await waitFor(ctx.cdp, `Boolean(document.querySelector('[data-testid="settings-page"]'))`, { label: "切入设置页" });
         const settingsGroups = await ctx.cdp.eval(`Array.from(document.querySelectorAll('[data-nav-group]')).map(el => el.getAttribute("data-nav-group"))`);
@@ -1819,9 +1800,6 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
         for (const subId of ["appearance", "shortcuts", "instances", "naming", "permissions", "instructions", "skills", "mcp", "hooks"]) {
           await ctx.cdp.clickSelector(`[data-testid="settings-nav-${subId}"]`);
         }
-
-        await ctx.cdp.clickSelector('[data-nav-route="scheduled-tasks"]');
-        await waitFor(ctx.cdp, `Boolean(document.querySelector('[data-testid="scheduled-tasks-page"]'))`, { label: "切入定时任务页" });
 
         await ctx.cdp.clickSelector('[data-nav-route="remote-access"]');
         await waitFor(ctx.cdp, `Boolean(document.querySelector('[data-testid="remote-access-page"]'))`, { label: "切入远程会话页" });

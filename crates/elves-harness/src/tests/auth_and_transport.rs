@@ -1628,7 +1628,7 @@ async fn ws_read_mux_and_server_timing_work_end_to_end() {
         "HTTP /api/read/* 须携带 Server-Timing 分段耗时头：{timing}"
     );
 
-    // 2) /api/events/ws 复用通道处理只读 rpc 帧、未知动作返回 404、非桌面端 scheduledTasks 保持 403 边界。
+    // 2) /api/events/ws 复用通道处理只读 rpc 帧、未知动作返回 404、非桌面端 harnessDiagnostics 保持 403 边界。
     let mut ws = connect_ws_with_headers(
         &format!("ws://{address}/api/events/ws"),
         Some(&origin),
@@ -1665,7 +1665,7 @@ async fn ws_read_mux_and_server_timing_work_end_to_end() {
     );
 
     // 桌面专属动作在远程 WS 上仍必须保持 403 边界。
-    ws_send_rpc(&mut ws, "r-forbid-1", "scheduledTasks", json!({})).await;
+    ws_send_rpc(&mut ws, "r-forbid-1", "harnessDiagnostics", json!({})).await;
     let forbid_reply = ws_recv_json(&mut ws).await;
     assert_eq!(forbid_reply["method"], "remote/rpcResult");
     assert_eq!(forbid_reply["id"], "r-forbid-1");

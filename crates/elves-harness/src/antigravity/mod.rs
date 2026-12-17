@@ -151,10 +151,7 @@ mod conversation;
 use conversation::*;
 mod turn_sync;
 use turn_sync::*;
-pub(crate) use turn_sync::{
-    validate_ephemeral_side_goal_payload, validate_goal_control_payload,
-    validate_goal_control_prompt,
-};
+pub(crate) use turn_sync::{validate_ephemeral_side_goal_payload, validate_goal_control_payload};
 
 #[cfg(test)]
 mod update_target_tests;

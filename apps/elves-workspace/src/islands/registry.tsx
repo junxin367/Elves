@@ -11,7 +11,6 @@ import { SmokeProbeIsland } from "./SmokeProbeIsland";
 
 // 独立功能页、核心工作区模块与整壳根应用按需异步拆包，避免拖慢首屏加载。
 const LazyRemoteAccessPage = lazy(() => import("../pages/remote-access/index").then(mod => ({ default: mod.RemoteAccessPage })));
-const LazyScheduledTasksPage = lazy(() => import("../pages/scheduled-tasks/index").then(mod => ({ default: mod.ScheduledTasksPage })));
 const LazySettingsPage = lazy(() => import("../pages/settings/index").then(mod => ({ default: mod.SettingsPage })));
 const LazyWorkspaceSidebar = lazy(() => import("../workspace/shell/index").then(mod => ({ default: mod.WorkspaceSidebar })));
 const LazyConversationPane = lazy(() => import("../workspace/conversation/index").then(mod => ({ default: mod.ConversationPane })));
@@ -183,7 +182,6 @@ registerIsland("smoke-probe", SmokeProbeIsland);
 registerIsland("markdown-view", MarkdownView);
 registerIsland("diff-view", VirtualizedDiffView);
 registerIsland("remote-access-page", LazyRemoteAccessPage);
-registerIsland("scheduled-tasks-page", LazyScheduledTasksPage);
 registerIsland("settings-page", LazySettingsPage);
 registerIsland("workspace-sidebar", LazyWorkspaceSidebar);
 registerIsland("conversation-pane", LazyConversationPane);

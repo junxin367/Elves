@@ -1,6 +1,6 @@
 /*
- * 壳层动效（侧栏搜索/新建会话原地互斥、定时任务状态点脉冲等）：对齐 6072e9be6 assets/harness/styles 中
- * layout.css:190-202（sidebar-search-in / sidebar-search-out / sidebar-new-chat-in）与 features.css:46-47（scheduled-dot-pulse）等规则。
+ * 壳层动效（侧栏搜索/新建会话原地互斥等）：对齐 6072e9be6 assets/harness/styles 中
+ * layout.css:190-202（sidebar-search-in / sidebar-search-out / sidebar-new-chat-in）等规则。
  * 由 workspace-app.css 导入。
  *
  * 用户要求（2026-12-09 / 2026-12-16）：
@@ -65,23 +65,6 @@
     to {
       opacity: 1;
       scale: 1;
-    }
-  }
-
-  /* 定时任务状态徽标运行中圆点脉冲（6072e9be6 features.css:46-47）：1.6s，透明度 1→0.4 并缩放 1→0.82；由 ScheduledTaskCard 的 data-pulse 驱动。 */
-  [data-pulse="true"] > span:first-child {
-    animation: scheduled-dot-pulse 1.6s ease-in-out infinite;
-  }
-
-  @keyframes scheduled-dot-pulse {
-    0%,
-    100% {
-      opacity: 1;
-      transform: scale(1);
-    }
-    50% {
-      opacity: 0.4;
-      transform: scale(0.82);
     }
   }
 
@@ -210,7 +193,6 @@
     [data-sidebar-search-control="true"][data-entering="true"],
     [data-sidebar-search-control="true"][data-closing="true"],
     .sidebar-action > [data-sidebar-new-session="true"][data-entering="true"],
-    [data-pulse="true"] > span:first-child,
     #open-session-tools[data-has-background-tasks="true"] .session-tools-background-task,
     .appearance-subpage,
     [data-desktop-update="true"][data-state="checking"] .upd-ring-spinner,

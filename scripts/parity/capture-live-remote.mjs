@@ -176,8 +176,6 @@ const READONLY_WS_RPC_READ_ACTIONS = new Set([
   "backgroundTaskRecords",
   "backgroundTaskDetail",
   "harnessDiagnostics",
-  "scheduledTasks",
-  "scheduledTaskPreview",
   "scheduledMessages",
   "scheduledMessage",
   "turnIndex",

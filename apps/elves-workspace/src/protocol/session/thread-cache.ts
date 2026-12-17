@@ -523,7 +523,7 @@ export function warmCachedModelCatalogs(instanceIds: any = []): any {
     void readCachedModelCatalog(contextKey).catch(() => {});
   }
 }
-// 表单类入口（定时任务、提示词优化设置）按实例 ID 取同一份目录；本机 Codex 的缓存键与输入区一致（codex → global）。
+// 表单类入口（如提示词优化设置）按实例 ID 取同一份目录；本机 Codex 的缓存键与输入区一致（codex → global）。
 export function readCachedInstanceModels(instanceId?: any): any {
   return readCachedModelCatalog(instanceId === "codex:local" ? "codex" : instanceId);
 }

@@ -64,13 +64,6 @@ impl HarnessController {
         if action == "harnessDiagnostics" {
             return self.harness_diagnostics(&payload, authorization).await;
         }
-        if action.ends_with("ScheduledTask") {
-            return self
-                .engines
-                .scheduled_tasks()
-                .action(self, action, &payload, authorization)
-                .await;
-        }
         if matches!(
             action,
             "createScheduledMessage"

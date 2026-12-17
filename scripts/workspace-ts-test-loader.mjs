@@ -1,7 +1,7 @@
 // Node 22 原生 TypeScript 测试模块加载辅助 + 共享工作区 React 19 Island 无头 Chromium 测试宿：
 // 1. 幂等注册单次 registerHooks，补全 packages/elves-ui 与 apps/elves-workspace 内部无扩展名相对导入；
 // 2. 提供 createSharedWorkspaceIslandBrowser()，在严格 CSP 与真实样式表下挂载生产 /app/workspace-islands.js，
-//    供 remote-access / scheduled-tasks 等多个回归测试文件共享复用，消除重复样板代码。
+//    供 remote-access / settings 等多个回归测试文件共享复用，消除重复样板代码。
 
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
@@ -32,7 +32,7 @@ const ISLAND_HARNESS_HTML = `<!doctype html>
   <link rel="stylesheet" href="/app/workspace-islands.css">
 </head>
 <body>
-  <main id="island-host" class="scheduled-workspace"></main>
+  <main id="island-host" class="workspace-island-host"></main>
   <script type="module" src="/__workspace_island_harness.js"></script>
 </body>
 </html>`;
@@ -86,7 +86,7 @@ window.__ISLAND__ = {
   getOverlayStore() {
     return workspaceStores.overlay;
   },
-  async mount(islandId, props = {}, hostClass = "scheduled-workspace") {
+  async mount(islandId, props = {}, hostClass = "workspace-island-host") {
     if (currentHandle) {
       currentHandle.unmount();
       currentHandle = null;

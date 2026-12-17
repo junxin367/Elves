@@ -44,7 +44,7 @@ export function buildWorkspaceProjectOptions(projects: any = [], { nonePosition 
     searchLabelOnly: true,
     icon: "folder",
   }));
-  // 用户要求定时任务项目菜单与新建会话项目菜单保持一致：通过 nonePosition: "header" 将“不在项目中工作”固定在顶部（header: true）且单行省略不换行，新建会话默认置于底部（footer: true）。
+  // 支持通过 nonePosition 控制“不在项目中工作”位置（新建会话默认置于底部 footer: true，单行省略不换行）。
   const options: any =
     nonePosition === "header"
       ? [{ value: "", label: "不在项目中工作", icon: "close", header: true }, ...projectOptions]

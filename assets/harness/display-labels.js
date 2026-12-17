@@ -5,7 +5,7 @@
 // - 模型推理强度字段统一称“思考深度”（含可见名称、无障碍名称、悬停提示与产品规范，不混用“推理等级”“思路深度”）；
 // - 已知普通思考深度统一显示中文（无 / 最低 / 轻度 / 中 / 高 / 极高），Max 与 Ultra 保持英文；
 // - 展示文案与底层请求协议值（none / minimal / low / medium / high / xhigh / max / ultra）严格解耦，
-//   各入口原有可选能力差异（如会话输入区过滤 minimal、提示词优化与定时任务沿用目录、实例 Ultra 开关防御）
+//   各入口原有可选能力差异（如会话输入区过滤 minimal、提示词优化沿用目录、实例 Ultra 开关防御）
 //   由调用方通过参数显式控制，不在本模块私自扩大或收窄模型能力。
 
 /** @typedef {"none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"} ReasoningEffort */

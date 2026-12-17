@@ -40,16 +40,6 @@ pub(super) fn parse_antigravity_goal_prompt(payload: &Value) -> Option<AgyGoalCo
     }
 }
 
-/// 供定时任务创建/编辑前置校验 Antigravity 提示词：拦截空 `/goal` 及不支持的 `clear/pause/resume/edit` 子命令。
-pub(crate) fn validate_goal_control_prompt(prompt: &str) -> Result<(), ApiError> {
-    if let Some(arg) = strip_leading_goal_command(prompt)
-        && is_unsupported_goal_control_word(arg)
-    {
-        return Err(ApiError::new(400, AGY_GOAL_UNSUPPORTED_CONTROL_MSG));
-    }
-    Ok(())
-}
-
 /// 供定时消息创建前置校验 Antigravity 消息载荷：无论是否附带图片/文件均拦截非法 `/goal` 控制子命令。
 pub(crate) fn validate_goal_control_payload(payload: &Value) -> Result<(), ApiError> {
     if matches!(

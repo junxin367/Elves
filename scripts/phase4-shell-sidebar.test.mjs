@@ -128,7 +128,7 @@ function createFakeClock() {
  * 1. 主导航跨端隔离、路由边界与尺寸规范
  * ========================================================================== */
 
-test("主导航尺寸常量与跨端隔离：Desktop 3+1 vs Web/PWA/Android 仅会话+设置", () => {
+test("主导航尺寸常量与跨端隔离：Desktop 2+1 vs Web/PWA/Android 仅会话+设置", () => {
   // 布局硬性尺寸常量校验
   assert.equal(MAIN_NAV_WIDTH_PX, 52);
   assert.equal(MAIN_NAV_BUTTON_SIZE_PX, 36);
@@ -139,11 +139,11 @@ test("主导航尺寸常量与跨端隔离：Desktop 3+1 vs Web/PWA/Android 仅�
   assert.equal(MOBILE_NAV_BREAKPOINT_PX, 760);
   assert.ok(MACOS_TRAFFIC_LIGHTS_TOP_INSET_PX >= 32);
 
-  // Desktop 本机端：固定 3 主项 + 底部设置，无退出登录
+  // Desktop 本机端：固定 2 主项（会话、远程会话）+ 底部设置，无退出登录
   const desktopPlan = getMainNavigationPlan("desktop");
   assert.deepEqual(
     desktopPlan.primaryItems.map(item => item.id),
-    ["sessions", "scheduled-tasks", "remote-access"],
+    ["sessions", "remote-access"],
   );
   assert.equal(desktopPlan.settingsItem.id, "settings");
   assert.equal(desktopPlan.showLogout, false);
@@ -154,10 +154,10 @@ test("主导航尺寸常量与跨端隔离：Desktop 3+1 vs Web/PWA/Android 仅�
   const desktopNoRemote = getMainNavItems("desktop", { desktopRemoteAccess: false });
   assert.deepEqual(
     desktopNoRemote.map(item => item.id),
-    ["sessions", "scheduled-tasks", "settings"],
+    ["sessions", "settings"],
   );
 
-  // Web / PWA / Android：仅显示 sessions + settings，严禁暴露定时任务、远程会话、代理管理器或日志
+  // Web / PWA / Android：仅显示 sessions + settings，严禁暴露远程会话、代理管理器或日志
   for (const remotePlatform of ["web", "pwa", "android"]) {
     const plan = getMainNavigationPlan(remotePlatform);
     assert.deepEqual(
@@ -170,10 +170,8 @@ test("主导航尺寸常量与跨端隔离：Desktop 3+1 vs Web/PWA/Android 仅�
     assert.equal(plan.allowDesktopUpdateEntry, false);
     assert.equal(canAccessNavRoute(remotePlatform, "sessions"), true);
     assert.equal(canAccessNavRoute(remotePlatform, "settings"), true);
-    assert.equal(canAccessNavRoute(remotePlatform, "scheduled-tasks"), false, `${remotePlatform} 严禁开放定时任务`);
     assert.equal(canAccessNavRoute(remotePlatform, "remote-access"), false, `${remotePlatform} 严禁开放远程会话配置`);
     assert.equal(canAccessNavRoute(remotePlatform, "proxy-manager"), false);
-    assert.equal(resolveSafeNavRoute(remotePlatform, "scheduled-tasks"), "sessions");
     assert.equal(resolveSafeNavRoute(remotePlatform, "remote-access"), "sessions");
     assert.equal(resolveSafeNavRoute(remotePlatform, "settings"), "settings");
   }

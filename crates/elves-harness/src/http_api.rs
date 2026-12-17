@@ -1960,8 +1960,6 @@ pub(super) async fn execute_read_value(
             | "backgroundTaskRecords"
             | "backgroundTaskDetail"
             | "harnessDiagnostics"
-            | "scheduledTasks"
-            | "scheduledTaskPreview"
             | "scheduledMessages"
             | "scheduledMessage"
             | "turnIndex"
@@ -1969,9 +1967,6 @@ pub(super) async fn execute_read_value(
             | "hydrateOutput"
     ) {
         return Err(ApiError::new(404, "不支持的读取操作"));
-    }
-    if matches!(action.as_str(), "scheduledTasks" | "scheduledTaskPreview") && !desktop {
-        return Err(ApiError::new(403, "定时任务仅可在 Elves 本机工作区使用"));
     }
     if action == "harnessDiagnostics" && !desktop {
         return Err(ApiError::new(
@@ -2021,14 +2016,6 @@ pub(super) async fn execute_read_value(
                 .engines
                 .scheduled_messages()
                 .draft_snapshot(&payload, &authorization)
-                .await?
-        }
-        "scheduledTasks" => controller.engines.scheduled_tasks().snapshot().await?,
-        "scheduledTaskPreview" => {
-            controller
-                .engines
-                .scheduled_tasks()
-                .preview_schedule(&payload)
                 .await?
         }
         "scheduledMessages" => {
@@ -2212,20 +2199,12 @@ pub(super) async fn action(
             | "nameConversation"
             | "approve"
             | "answer"
-            | "createScheduledTask"
-            | "updateScheduledTask"
-            | "deleteScheduledTask"
-            | "toggleScheduledTask"
-            | "runScheduledTask"
             | "createScheduledMessage"
             | "cancelScheduledMessage"
             | "updateScheduledMessage"
             | "withdrawScheduledMessage"
     ) {
         return Err(ApiError::new(404, "不支持的会话操作"));
-    }
-    if action.ends_with("ScheduledTask") && !state.desktop {
-        return Err(ApiError::new(403, "定时任务仅可在 Elves 本机工作区使用"));
     }
     if action == "stopBackgroundTask" {
         validate_background_task(&action, &payload)?;

@@ -460,7 +460,7 @@ export function parseDateTimeLocalInputMs(value) {
   return Number.isFinite(timestamp) ? timestamp : 0;
 }
 
-// 计算次日指定本地整点时间（默认 09:00:00.000）的毫秒时间戳，供定时发送与定时任务快捷预设复用。
+// 计算次日指定本地整点时间（默认 09:00:00.000）的毫秒时间戳，供定时发送快捷预设复用。
 /**
  * @param {number} [hours]
  * @param {number} [minutes]

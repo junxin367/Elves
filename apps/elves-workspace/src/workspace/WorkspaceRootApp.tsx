@@ -1,6 +1,5 @@
 import { ConfirmDialog, copyText as copyTextToClipboard } from "@elves/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { createDefaultScheduledTasksAdapter } from "../pages/scheduled-tasks/scheduledTasksAdapter";
 import { MAIN_RECEIPT_OWNER_KEY, isThreadSliceActive, workspaceStores } from "../stores";
 import {
   type ApprovalDockMode,
@@ -341,18 +340,6 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   );
 
   const readerLoaders = useMemo(() => createWorkspaceReaderLoaders(reader, transport), [reader, transport]);
-  const scheduledTasksAdapter = useMemo(
-    () =>
-      createDefaultScheduledTasksAdapter({
-        request: (path, body, idempotencyKey) => transport.request(path, { method: body === undefined ? "GET" : "POST", body, idempotencyKey }),
-        openThread: async threadId => {
-          setActiveRoute("sessions");
-          setCreating(false);
-          await conversation.selectAndLoadThread(threadId);
-        },
-      }),
-    [conversation, transport],
-  );
 
   const activeConversationTitle = useMemo(() => {
     if (creating) {
@@ -845,13 +832,6 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             ? target => void runtime.openPreviewInWindow(buildPreviewWindowTarget(target, { creating, selectedThreadId, selectedProjectId }))
             : undefined,
           onStopBackgroundTask: withThread((tid, task) => reader.stopBackgroundTask(tid, task.id)),
-        }}
-        scheduledTasksProps={{
-          isLocalWorkspace: isDesktopClient,
-          adapter: scheduledTasksAdapter,
-          projects: sidebarData.projects,
-          readOnly: authState.readOnly,
-          onRegisterLeaveGuard: registerLeaveGuard,
         }}
         remoteAccessProps={{ isDesktopClient, onNavigateBack: () => void handleSelectRoute("sessions") }}
         settingsProps={{ runtimeBridge: runtime.settingsRuntimeBridge, isMacPlatform: osPlatform === "macos", onRegisterLeaveGuard: registerLeaveGuard }}

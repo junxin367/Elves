@@ -38,7 +38,6 @@ import {
   buildMcpSnapshot,
   buildPermissionsRecord,
   buildRemoteAccessPreset,
-  buildScheduledTasksFixture,
   buildSharedSettingsFixture,
   buildSkillsSnapshot,
   buildStreamingMarkdownByPhase,
@@ -187,7 +186,6 @@ function createInitialState() {
     threads: buildThreadsFixture(),
     historyByThread: buildHistoryFixture(),
     workspaceFiles: buildWorkspaceFilesFixture(),
-    scheduledTasks: buildScheduledTasksFixture(),
     sharedSettings: buildSharedSettingsFixture(),
     apiLog: [],
   };
@@ -376,21 +374,6 @@ export async function startMockHarnessServer({ assetRoot } = {}) {
       return {
         status: 200,
         data: { queuedMessages, queuedEdits: [], queueEpoch: "parity-q-1", queueRevision: queuedMessages.length },
-      };
-    }
-    if (pathname === "/api/read/scheduledTasks") {
-      return { status: 200, data: { ok: true, tasks: state.scheduledTasks } };
-    }
-    if (pathname === "/api/read/scheduledTaskPreview") {
-      const nextBase = FROZEN_NOW_MS + 3600_000;
-      return {
-        status: 200,
-        data: {
-          ok: true,
-          valid: true,
-          timezone: "Asia/Shanghai",
-          nextRunsMs: [nextBase, nextBase + 86400_000, nextBase + 2 * 86400_000],
-        },
       };
     }
     if (pathname === "/api/read/relatedThreads") {
@@ -819,7 +802,6 @@ export async function startMockHarnessServer({ assetRoot } = {}) {
             workspaceOpenIn: isDesktop,
             workspacePathsExist: true,
             workspaceFileCapabilities: true,
-            scheduledTasks: isDesktop,
           },
         });
         return;

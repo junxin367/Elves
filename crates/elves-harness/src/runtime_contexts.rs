@@ -55,8 +55,8 @@ use crate::{
     canonical_queue_image_sources, channels, claude, codex, conversation_naming, diagnostics,
     image_preview, ngrok_tunnel, permissions, primary_route, prompt_optimization, quote_refs,
     register_remote_image, replace_item_inline_image_sources, replace_queue_inline_image_sources,
-    scheduled_messages, scheduled_tasks, send_timing, session_store_bridge, shared_settings,
-    storage, video, workspace,
+    scheduled_messages, send_timing, session_store_bridge, shared_settings, storage, video,
+    workspace,
 };
 
 // ============================================================================
@@ -473,7 +473,7 @@ impl WorkspaceRuntime {
 /// 后端执行引擎与会话域协作服务子上下文。
 ///
 /// 全部生产字段私有；跨三引擎（Codex / Claude / Antigravity）的删除保护回执聚合、
-/// 启停开关同步、空闲释放与定时任务调度统一在本结构体内完成。
+/// 启停开关同步、空闲释放与定时消息调度统一在本结构体内完成。
 pub(crate) struct EngineRegistry {
     #[cfg(test)]
     test_backend: OnceLock<Arc<dyn TestRemoteBackend>>,
@@ -482,7 +482,6 @@ pub(crate) struct EngineRegistry {
     antigravity: Arc<antigravity::Antigravity>,
     permissions: permissions::SessionPermissions,
     shared_settings: shared_settings::SharedSettings,
-    scheduled_tasks: Arc<scheduled_tasks::ScheduledTasks>,
     scheduled_messages: Arc<scheduled_messages::ScheduledMessages>,
     quote_refs: Arc<quote_refs::QuoteStore>,
     session_store: Arc<session_store_bridge::SessionStoreBridge>,
@@ -526,7 +525,6 @@ impl EngineRegistry {
             antigravity,
             permissions,
             shared_settings: shared_settings::SharedSettings::new(state_dir),
-            scheduled_tasks: Arc::new(scheduled_tasks::ScheduledTasks::new(state_dir)?),
             scheduled_messages: Arc::new(scheduled_messages::ScheduledMessages::new(state_dir)?),
             quote_refs,
             session_store,
@@ -599,7 +597,6 @@ impl EngineRegistry {
     }
 
     pub(crate) async fn tick_schedulers(&self, controller: &Arc<HarnessController>) {
-        self.scheduled_tasks.tick(controller).await;
         self.scheduled_messages.tick(controller).await;
     }
 
@@ -637,10 +634,6 @@ impl EngineRegistry {
 
     pub(crate) fn shared_settings(&self) -> &shared_settings::SharedSettings {
         &self.shared_settings
-    }
-
-    pub(crate) fn scheduled_tasks(&self) -> &Arc<scheduled_tasks::ScheduledTasks> {
-        &self.scheduled_tasks
     }
 
     pub(crate) fn scheduled_messages(&self) -> &Arc<scheduled_messages::ScheduledMessages> {

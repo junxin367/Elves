@@ -345,7 +345,7 @@
 /*
  * 用户要求（背景图片全工作区生效规则）：
  * - 无背景图片时保留不透明 var(--bg) / var(--appearance-card-bg)，外观零变化；
- * - 存在背景图片（:root[data-has-background="true"]）时，远程会话、定时任务与设置页面画布透明透出顶层底图，
+ * - 存在背景图片（:root[data-has-background="true"]）时，远程会话与设置页面画布透明透出顶层底图，
  *   内容卡片采用 52% 半透明 --appearance-card-translucent，子信息区采用 --side-tint，保持可读性与底图连续性；
  * - 本规则故意置于未分层（unlayered）区域，高于 Tailwind @layer utilities 的 bg-bg / bg-card，不依赖 !important。
  */
@@ -356,7 +356,6 @@
 :root[data-has-background="true"] [data-slot="elves-native-init-screen"],
 :root[data-has-background="true"] [data-slot="login-offline-settings"],
 :root[data-has-background="true"] [data-testid="remote-access-page"],
-:root[data-has-background="true"] [data-testid="scheduled-tasks-page"],
 :root[data-has-background="true"] [data-testid="settings-page"],
 :root[data-has-background="true"] [data-workspace-surface="page"] {
   background-color: transparent;
@@ -387,8 +386,7 @@
   -webkit-backdrop-filter: blur(10px);
 }
 
-/* 设置页与远程/定时任务页外层宿主不产生双层滚动与双倍 padding，交由页面内部单一滚动容器负责 */
-.scheduled-workspace,
+/* 设置页与远程会话页外层宿主不产生双层滚动与双倍 padding，交由页面内部单一滚动容器负责 */
 .remote-access-workspace {
   display: flex;
   flex-direction: column;
@@ -826,8 +824,6 @@
 }
 [data-workspace-surface="card"],
 .appearance-card,
-.scheduled-row,
-.scheduled-card,
 .remote-access-panel {
   --surface-button-bg: var(--button-card-bg, var(--button-bg));
   --surface-button-text: var(--button-card-text, var(--button-text));

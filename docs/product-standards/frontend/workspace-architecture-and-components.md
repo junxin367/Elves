@@ -11,7 +11,7 @@ Elves 与 Harness 共用工作区网页，运行时资源输出并驻留于 `ass
 | 层 | 位置 | 职责 | 允许依赖 |
 | --- | --- | --- | --- |
 | 共享组件库 | `packages/elves-ui/`（`@elves/ui`） | 不含会话业务的跨端基础原语与复合 UI 组件（基于 React 19 + Base UI + Tailwind v4），由会话工作区与独立代理管理器共同导入 | React、Base UI、CSS tokens |
-| 工作区 React 应用 | `apps/elves-workspace/src/` | 完整会话工作区与独立文件预览页（`WorkspaceRootApp`、`FilePreviewStandaloneApp`），涵盖主导航与侧栏（`workspace/shell/`）、会话正文/输入区/队列/审批/目标/引用（`workspace/conversation/`）、右侧多标签文件与变更面板（`workspace/reader/`）、设置/定时任务/远程会话（`pages/`）、增量 Markdown/虚拟列表/Diff/推栏引擎（`engines/`）、原样迁移的协议规则层（`protocol/`）、Zustand 状态投影与运行时（`stores/`、`workspace/runtime/`），构建产物输出至 `assets/harness/app/` | `@elves/ui`、`assets/harness/` 协议与纯逻辑基座 |
+| 工作区 React 应用 | `apps/elves-workspace/src/` | 完整会话工作区与独立文件预览页（`WorkspaceRootApp`、`FilePreviewStandaloneApp`），涵盖主导航与侧栏（`workspace/shell/`）、会话正文/输入区/队列/审批/目标/引用（`workspace/conversation/`）、右侧多标签文件与变更面板（`workspace/reader/`）、设置/远程会话（`pages/`）、增量 Markdown/虚拟列表/Diff/推栏引擎（`engines/`）、原样迁移的协议规则层（`protocol/`）、Zustand 状态投影与运行时（`stores/`、`workspace/runtime/`），构建产物输出至 `assets/harness/app/` | `@elves/ui`、`assets/harness/` 协议与纯逻辑基座 |
 | 独立代理管理器 | `apps/elves-management/src/` | 独立 Tauri 窗口应用（渠道管理、本地代理、上下文压缩），由 `apps/elves-manager/src-tauri/` 承载 | `@elves/ui`、Tauri `manager_command` 桥 |
 | 工作区引导入口 | `assets/harness/app.js`、`assets/harness/workspace-preview.js` | 严格 CSP 下启动外观恢复、Service Worker/缓存恢复与桌面壳初始化，按需加载 `assets/harness/app/workspace-islands.js` 挂载 `WorkspaceRootApp` / `FilePreviewStandaloneApp`，异常时呈现最小重试回退界面 | `assets/harness/` 基座模块、`assets/harness/app/` |
 | 基座纯逻辑与核心模块 | `assets/harness/core/`、`assets/harness/features/` | 跨端共享的无 UI 副作用模块：`core/action-guards.js`（集中操作门禁）、`core/object-capabilities.js`（对象动作能力矩阵）、`core/request-scheduler.js`（请求优先级调度与去重）、`features/appearance/`（`theme-files.js`、`theme.js`、`apply.js`）、`features/composer/`（`file-mentions.js`、`prosemirror-prompt.js`）、`features/quotes/model.js` | 同层与根目录独立模块（零反向依赖、零循环） |
@@ -50,7 +50,7 @@ flowchart TB
 | `workspace/reader/` | 右侧多标签文件与变更面板 `WorkspaceReader.tsx`、`ReaderTabBar.tsx`、`ReaderListViews.tsx`、`ReaderContentViews.tsx`、`RichFilePreviewers.tsx`、`MediaAndImagePreviewers.tsx`、`SideSessionMenu.tsx` 及独立 `readerStore.ts` |
 | `workspace/runtime/` | 运行时控制器 `useWorkspaceRuntime.ts` 与鉴权、侧栏、会话、输入区、目录、审批、阅读器、事件桥与传输控制模块 |
 | `protocol/` | 原样迁为 TS 的协议与核心业务规则单一真源模块（队列门控、审批状态、回执登记、实时入流、侧栏列表/过滤/删除、窗口化对话、流式节拍、API 客户端、发送状态机、压缩与错误分类等） |
-| `pages/` | 设置页（`pages/settings/`，含通用/外观/实例/单实例 API/会话命名/MCP/Skills 矩阵/Hooks/权限）、定时任务（`pages/scheduled-tasks/`）、远程会话配置（`pages/remote-access/`） |
+| `pages/` | 设置页（`pages/settings/`，含通用/外观/实例/单实例 API/会话命名/MCP/Skills 矩阵/Hooks/权限）、远程会话配置（`pages/remote-access/`） |
 | `engines/` | 增量流式 Markdown（`marked@18.1.1` + `dompurify@3.4.17` + NSH 5 项增量算法）与共享 `shiki@4.6.1` 高亮引擎（`engines/markdown/`、`engines/highlight/`）、虚拟滚动列表（`engines/virtual/`）、`@pierre/diffs@1.7.3` 统一 Diff 视图（`engines/diff/`）、三列推栏控制器（`engines/panel/`） |
 | `stores/` | Zustand 5 领域状态投影（会话、侧栏、队列、回执、实时流、流式节拍、主题、浮层仲裁 `overlayStore` 等），只订阅并投影协议层规则，不在 Store 复刻业务规则 |
 
@@ -62,12 +62,12 @@ flowchart TB
 2. **连接双态分离与跨后端多面板独立裁决**：连接状态严格区分 `connected`（主面板当前后端连接态投影）与 `transportConnected`（浏览器 ↔ Harness 传输层在线态，与单个后端服务可用性解耦）。多面板跨后端双开时，侧边面板、审批/问答、队列与压缩入口按目标会话后端独立判定在线与权限（`backendConnected(target)` / `approvalsAllowed(target)`）；全局壳层操作（新建会话与侧栏行菜单）仅受设备级只读 `session.readOnly`、`sidebarBusy` 与 `anyBackendConnected()` 约束，不因当前主会话局部只读（子智能体、缺失会话、外部占用或已过期临时侧边）连坐禁用。
 3. **模型目录按实例隔离**：模型目录按实例 `contextKey`（`backend:instanceId`）隔离维护，供跨后端/跨实例的侧边面板独立读取与加载，避免主侧双开时模型下拉与 Codex Fast 按钮串用主面板单槽状态。
 4. **主/侧/子智能体单一内核多面板独立绑定**：主会话、侧边会话与只读子智能体全部统一由 `ConversationPane` + `PromptComposer` 单一内核实例化；每个面板独立持有自身线程状态（`threadId`、`bindingEpoch`、`bindingToken`、`creating`、`thread`、`turns`、`lifecycle` 等）、输入区草稿状态及实例级附件控制器，差别仅在绑定方式（主面板可动态重绑，侧边/子智能体固定线程）与 `capabilities`。
-5. **严格 CSP 与懒加载拆包**：`apps/elves-workspace` 构建产物遵守严格脚本 CSP（`script-src 'self'`、`worker-src 'self'`、`object-src 'none'`、`base-uri 'none'`，无内联脚本、无 `eval`；样式侧按用户 D8 选项 A 决策放开 `style-src-attr 'unsafe-inline'` 与 `style-src-elem 'self' 'unsafe-inline'` 以支持 `@pierre/diffs@1.7.3` Shadow DOM 词法颜色变量，Markdown 侧仍只用类名加样式表而不输出行内 `style`），由 Vite/Rolldown 按需拆分为基础壳、会话、阅读器、设置、定时任务、远程会话、Markdown、Diff、虚拟列表等分包；`assets/harness/index.html` 仅预加载首屏静态闭包的必要核心模块，重型功能与引擎（ProseMirror、Mermaid、Shiki 语言包、Diff Worker 池）均按需懒加载。
+5. **严格 CSP 与懒加载拆包**：`apps/elves-workspace` 构建产物遵守严格脚本 CSP（`script-src 'self'`、`worker-src 'self'`、`object-src 'none'`、`base-uri 'none'`，无内联脚本、无 `eval`；样式侧按用户 D8 选项 A 决策放开 `style-src-attr 'unsafe-inline'` 与 `style-src-elem 'self' 'unsafe-inline'` 以支持 `@pierre/diffs@1.7.3` Shadow DOM 词法颜色变量，Markdown 侧仍只用类名加样式表而不输出行内 `style`），由 Vite/Rolldown 按需拆分为基础壳、会话、阅读器、设置、远程会话、Markdown、Diff、虚拟列表等分包；`assets/harness/index.html` 仅预加载首屏静态闭包的必要核心模块，重型功能与引擎（ProseMirror、Mermaid、Shiki 语言包、Diff Worker 池）均按需懒加载。
 6. **单源样式令牌与 CSS 分层**：全站主题与基础令牌定义在 `assets/harness/styles/tokens.css` 与 `assets/harness/themes/*.json`，经 `assets/harness/features/appearance/apply.js` 写入派生变量；手写 CSS 遵循七层 `@layer`（`reset, tokens, base, components, layout, features, overrides`），保持手写样式零 `!important`。
 
 ## 统一导航与独立代理管理器
 
-主导航由 `apps/elves-workspace/src/workspace/shell/MainNavigation.tsx` 与 `MobileBottomNav.tsx` 按[主导航规范](../core/product-behavior.md#统一左侧主导航)渲染，本机入口固定为会话、定时任务、远程会话，网页/PWA/Android 仅显示会话入口；**主导航切换时通过 `hidden` + `inert` 隐藏而不销毁会话 DOM**（`WorkspaceApp.tsx`），保活草稿与侧边 HTML iframe。Harness 不创建管理 iframe，也不加载 `/management/` 资源；渠道管理、本地代理和上下文压缩由 `apps/elves-manager/src-tauri/` 的独立 Tauri 窗口提供。
+主导航由 `apps/elves-workspace/src/workspace/shell/MainNavigation.tsx` 与 `MobileBottomNav.tsx` 按[主导航规范](../core/product-behavior.md#统一左侧主导航)渲染，本机入口固定为会话、远程会话，网页/PWA/Android 仅显示会话入口；**主导航切换时通过 `hidden` + `inert` 隐藏而不销毁会话 DOM**（`WorkspaceApp.tsx`），保活草稿与侧边 HTML iframe。Harness 不创建管理 iframe，也不加载 `/management/` 资源；渠道管理、本地代理和上下文压缩由 `apps/elves-manager/src-tauri/` 的独立 Tauri 窗口提供。
 
 [设置页](../core/product-behavior.md#远程设置分类与实例配置)由主导航在独立内容区挂载；登录页（`LoginScreen.tsx`）复用同一个 `SettingsPage` 组件（`fromLogin={true}`），返回时显示原登录表单并恢复焦点。离开设置时清理当次页面的监听与读取结果订阅（中止在途读取），各分类仍通过自身接口保存。
 
@@ -118,7 +118,7 @@ flowchart TB
 - **字号计算唯一入口**：`assets/harness/features/appearance/apply.js` 的 `applyAppearance` 是字号计算入口，一次写入 `--control-font-size-lg`、`--control-font-size-md`、`--control-font-size-sm` 与 `--menu-font-size`、`--menu-description-font-size`、`--menu-search-font-size`。控件与菜单组件只引用计算结果，外观更新沿用现有菜单重定位和各页面同步机制。
 - **弹层头部、宽度与重绘稳定规则**：
   - 标题与帮助同时存在且开启标题行后置帮助（`popupHelpAfterTitle`）时，共用单行头部（`.popup-header`）；其他帮助与说明位置按原配置排列。
-  - **搜索框显隐与弹层宽度分开处理**：未指定固定宽度时，声明 `auto` / `on` 的菜单沿用搜索菜单宽度，避免自动显隐导致宽度跳动；开启按内容扩展时以最小宽度为下限随内容扩展，并支持最大宽度上限（设置、定时任务与输入区的模型菜单统一为 **`250px～350px`**，共用 `MODEL_MENU_MIN_WIDTH` / `MODEL_MENU_MAX_WIDTH` 常量）。
+  - **搜索框显隐与弹层宽度分开处理**：未指定固定宽度时，声明 `auto` / `on` 的菜单沿用搜索菜单宽度，避免自动显隐导致宽度跳动；开启按内容扩展时以最小宽度为下限随内容扩展，并支持最大宽度上限（设置与输入区的模型菜单统一为 **`250px～350px`**，共用 `MODEL_MENU_MIN_WIDTH` / `MODEL_MENU_MAX_WIDTH` 常量）。
   - `Select` 保证选项、值和有效用户变更的单次回调（同值不重复触发）；Select、普通按钮菜单和模型菜单采用统一水平对齐，会话主菜单与 Open in 采用[定位例外](../core/product-behavior.md#已有特殊定位规则)。
   - **列表动态重绘按稳定标识恢复有效焦点，并保留选项区阅读位置（`scrollTop`）**。
 - **模型菜单与 Slash 菜单**：各会话面板的模型菜单与 Slash 菜单统一由输入区组件与 `ComposerAutocompleteMenu` 承载，并经全局浮层协调器统一仲裁 Esc 与外部点击收起。**Slash 的 Skill 描述限制单行省略，底部命令分组不收缩、不出独立滚动条并完整露出，高度收缩与滚动由上方 Skill 列表承担（极端低视口由外层菜单兜底滚动）；各实例在已有文字或文件内容后触发 `/` 均显示匹配 Skill 并在光标处原位插入。**

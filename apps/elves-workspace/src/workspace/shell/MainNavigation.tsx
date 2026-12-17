@@ -68,10 +68,6 @@ function renderNavIcon(iconKey: MainNavIconKey) {
   switch (iconKey) {
     case "chat":
       return <ChatNavIcon size={20} />;
-    case "recent":
-    case "clock":
-      // 用户要求定时任务主导航图标与旧基线 main-navigation.js:19 保持一致，使用 16×16 viewBox 的 recent 图标（按钮内 20px）。
-      return <Icon name="recent" size={20} />;
     case "globe":
       return <Icon name="globe" size={20} />;
     case "settings":
@@ -239,8 +235,8 @@ function DesktopUpdateNavButton({ snapshot, onTrigger }: DesktopUpdateNavButtonP
 /**
  * 工作区统一主导航组件：
  * - 桌面端（52px 宽、左右各 8px 内边距、36×36px 按钮、10px 圆角、无框 hover、`aria-current="page"`）；
- * - 桌面本机端主导航固定 3 项（会话、定时任务、远程会话）+ 底部设置，并在设置按钮正上方 8px 按需渲染自动更新角标；
- * - Web / PWA 仅保留会话 + 底部设置菜单（设置 / 退出登录），绝不暴露定时任务、远程会话配置或管理后台；
+ * - 桌面本机端主导航固定 2 项（会话、远程会话）+ 底部设置，并在设置按钮正上方 8px 按需渲染自动更新角标；
+ * - Web / PWA 仅保留会话 + 底部设置菜单（设置 / 退出登录），绝不暴露远程会话配置或管理后台；
  * - macOS 桌面端（`data-platform="macos"`）顶部自动预留 38px 交通灯安全留白；
  * - 移动端（<= 760px / Android / 粗指针）自动切换为底部 60px 双按钮栏 `MobileBottomNav`。
  */
@@ -359,7 +355,7 @@ export function MainNavigation({
         className,
       )}
     >
-      {/* 顶部主导航入口区：桌面端固定 3 项（会话、定时任务、远程会话），远程端仅保留会话 */}
+      {/* 顶部主导航入口区：桌面端固定 2 项（会话、远程会话），远程端仅保留会话 */}
       <div className="flex flex-col items-center gap-2">
         {plan.primaryItems.map(item => {
           const isSelected = safeActiveRoute === item.id;

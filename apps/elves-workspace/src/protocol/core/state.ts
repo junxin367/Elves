@@ -41,7 +41,7 @@ import { createStore } from "./store";
  */
 
 /**
- * 统一的模型目录选项契约（跨会话输入区、实例设置与定时任务复用）。
+ * 统一的模型目录选项契约（跨会话输入区与实例设置复用）。
  *
  * @typedef {Object} ModelOption
  * @property {string} id
@@ -129,7 +129,7 @@ export let session: any = null;
  * @property {boolean} stopping - 当前是否正在停止任务
  * @property {boolean} pageLeaving - 页面是否正在离开/卸载
  * @property {boolean} pageVisible - 当前页面是否处于前台可见态
- * @property {string} activeRoute - 当前激活的主导航视图路由（如 "sessions" / "scheduled-tasks" / "remote"）
+ * @property {string} activeRoute - 当前激活的主导航视图路由（如 "sessions" / "remote-access" / "settings"）
  * @property {number} nativeConnectionVersion - 原生连接代次版本号
  * @property {string} serverVersion - 服务端版本号（未上报时为空字符串）
  * @property {string} appVersion - 客户端/网页应用版本号（未上报时为空字符串）

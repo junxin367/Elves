@@ -194,16 +194,6 @@ export const MOTION_INVENTORY = Object.freeze([
     note: "本次同步修复默认态终端角标未隐藏导致的右上格重叠问题",
   },
   {
-    id: "sh-scheduled-dot-pulse",
-    domain: "shell",
-    label: "定时任务运行中圆点脉冲（scheduled-dot-pulse）",
-    baseline: "features.css:46-47（1.6s ease-in-out scale 1→0.82 opacity 1→0.4）",
-    candidate: "apps/elves-workspace/src/styles/motion-shell.css + ScheduledTaskCard.tsx",
-    status: "已补齐",
-    scenarioId: null,
-    note: "由 Badge data-pulse='true' 驱动，替换原 Tailwind animate-pulse 近似值",
-  },
-  {
     id: "sh-desktop-update",
     domain: "shell",
     label: "桌面主导航自动更新环旋转与脉冲（desktop-update-spin / desktop-update-pulse）",

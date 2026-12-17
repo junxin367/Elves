@@ -162,7 +162,7 @@ function syncCurrentAndroidSystemBars(background = appearance.colors[appearance.
   return syncAndroidSystemBars(background, computeAndroidSystemBarLights(background));
 }
 
-// 用户要求背景图片覆盖整个工作区（含设置页、定时任务/远程会话等功能页及会话栏）：
+// 用户要求背景图片覆盖整个工作区（含设置页、远程会话等功能页及会话栏）：
 // 桌面端全部非叠层容器透过透明底或 --side-tint 共用顶层 #remote-background（仅绘制一次）；
 // 移动端固定抽屉（#session-sidebar）、关联会话整页（.workspace.related-session-view>.conversation）及独立工具整页（.session-tools-screen）
 // 须保留不透明 var(--bg) 遮挡底层页面，因此按需在其内部镜像挂载 .remote-background-layer 同步底图、铺法与透明度（桌面端 CSS 隐藏不绘制）。

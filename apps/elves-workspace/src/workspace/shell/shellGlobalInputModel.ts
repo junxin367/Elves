@@ -15,7 +15,7 @@ import { arbitrateBubbleEscape, arbitrateCaptureEscape, arbitrateNativeBack } fr
 export type ShellInputModality = "pointer" | "keyboard";
 
 export interface ShellGlobalInputOptions {
-  /** 是否处于主会话路由（非设置/定时任务/远程会话整页）。 */
+  /** 是否处于主会话路由（非设置/远程会话整页）。 */
   isSessionsRoute: boolean;
   /** 移动端/窄屏侧栏抽屉当前是否展开。 */
   mobileSidebarOpen: boolean;
@@ -25,7 +25,7 @@ export interface ShellGlobalInputOptions {
   isQueueDragging?: () => boolean;
   /** 取消拖拽排队消息。 */
   finishQueueDrag?: () => void;
-  /** 是否有顶部独立页面（设置/定时任务/远程会话）可经返回键退回会话页。 */
+  /** 是否有顶部独立页面（设置/远程会话）可经返回键退回会话页。 */
   canReturnToSessions?: boolean;
   /** 从子页返回会话页。 */
   returnToSessions?: () => void;

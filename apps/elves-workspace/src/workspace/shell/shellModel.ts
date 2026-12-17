@@ -33,12 +33,12 @@ export type ShellPlatform = "desktop" | "web" | "pwa" | "android";
 export type ShellOsPlatform = "windows" | "macos" | "linux" | "android" | "ios" | "unknown";
 
 /** 工作区主导航合法路由 ID（严格限定范围，严禁纳入代理管理器或日志页） */
-export type MainNavRouteId = "sessions" | "scheduled-tasks" | "remote-access" | "settings";
+export type MainNavRouteId = "sessions" | "remote-access" | "settings";
 
 /** 主导航顶部条目路由（不含固定底部的设置） */
 export type PrimaryMainNavRouteId = Exclude<MainNavRouteId, "settings">;
 
-export type MainNavIconKey = "chat" | "recent" | "clock" | "globe" | "settings";
+export type MainNavIconKey = "chat" | "globe" | "settings";
 
 export interface MainNavItemDescriptor {
   readonly id: MainNavRouteId;
@@ -75,8 +75,6 @@ export interface MainNavigationPlan {
 
 const DESKTOP_PRIMARY_NAV_ITEMS: readonly MainNavItemDescriptor[] = Object.freeze([
   { id: "sessions", label: "会话", icon: "chat", position: "primary" },
-  // 用户要求与旧基线 main-navigation.js:19 保持一致：定时任务主导航图标固定使用 recent（16×16 viewBox，按钮内 20px）。
-  { id: "scheduled-tasks", label: "定时任务", icon: "recent", position: "primary" },
   { id: "remote-access", label: "远程会话", icon: "globe", position: "primary" },
 ]);
 
@@ -91,7 +89,7 @@ const SETTINGS_NAV_ITEM: MainNavItemDescriptor = Object.freeze({
 
 /**
  * 判断当前环境是否应展示移动端底部双按钮栏（左「设置」、右「退出登录」）。
- * 用户要求远程会话保留在 Elves 本机 Harness 中：主导航固定为会话、定时任务、远程会话；代理设置、会话管理仍由独立代理管理器承载；网页、PWA、Android 仅显示会话。切页保留当前会话、草稿、侧边标签及阅读位置。
+ * 用户要求远程会话保留在 Elves 本机 Harness 中：主导航固定为会话、远程会话；代理设置、会话管理仍由独立代理管理器承载；网页、PWA、Android 仅显示会话。切页保留当前会话、草稿、侧边标签及阅读位置。
  * 用户要求手机恢复旧版底部两个独立按钮；PC 网页保留菜单，Windows 仍直接打开设置。
  * 用户要求手机网页与 Android 无主导航：760px 沿用会话抽屉断点；粗指针无悬停及 Android 容器兼顾横屏。只移动同一个设置按钮，保留 appearance-button 的退出锁定与设置入口，不创建重复 ID。
  * 用户要求（2026-12-07）：仅 PC 独立客户端主工作区（排除独立会话窗口）在左侧主导航「设置」按钮正上方提供无弹窗直触自动更新入口。按需动态加载更新模块，网页端、手机端与独立会话窗口不加载此模块。
@@ -125,8 +123,8 @@ export function canShowLogoutAction(platform: ShellPlatform): boolean {
 
 /**
  * 获取当前平台允许渲染的主导航条目与跨端能力边界：
- * - `desktop`：固定 3 项（会话、定时任务、远程会话）+ 底部设置；
- * - `web` / `pwa` / `android`：仅会话 + 设置，严禁暴露定时任务、远程会话配置或任何管理后台入口。
+ * - `desktop`：固定 2 项（会话、远程会话）+ 底部设置；
+ * - `web` / `pwa` / `android`：仅会话 + 设置，严禁暴露远程会话配置或任何管理后台入口。
  */
 export function getMainNavigationPlan(platform: ShellPlatform, options: MainNavigationOptions = {}): MainNavigationPlan {
   const isDesktop = platform === "desktop";

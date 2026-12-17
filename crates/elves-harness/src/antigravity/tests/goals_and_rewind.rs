@@ -550,7 +550,7 @@ async fn antigravity_native_goal_edge_cases_race_cwd_isolation_and_attachments()
         );
     }
 
-    // 5. 前导空白手打 `/goal` 派发给 ACP 时必须剥离前导空白，且定时消息/定时任务前置校验一致拦截非法控制子命令。
+    // 5. 前导空白手打 `/goal` 派发给 ACP 时必须剥离前导空白，且定时消息前置校验一致拦截非法控制子命令。
     let leading_ws_res = ag
         .command(
             "send",
@@ -582,10 +582,6 @@ async fn antigravity_native_goal_edge_cases_race_cwd_isolation_and_attachments()
         "/goal edit",
     ] {
         assert_eq!(
-            validate_goal_control_prompt(bad).unwrap_err().status_code(),
-            400
-        );
-        assert_eq!(
             validate_goal_control_payload(
                 &json!({ "prompt": bad, "images": [{ "dataUrl": tiny_png }] })
             )
@@ -594,8 +590,8 @@ async fn antigravity_native_goal_edge_cases_race_cwd_isolation_and_attachments()
             400
         );
     }
-    assert!(validate_goal_control_prompt("/goal 修好测试").is_ok());
-    assert!(validate_goal_control_prompt("/goals 列出清单").is_ok());
+    assert!(validate_goal_control_payload(&json!({ "prompt": "/goal 修好测试" })).is_ok());
+    assert!(validate_goal_control_payload(&json!({ "prompt": "/goals 列出清单" })).is_ok());
     rt.client.close().await;
 }
 
