@@ -326,7 +326,8 @@ function sharedStream() {
     fallback.onfluctuation = event => {
       if (!closed) stream.onfluctuation?.(event);
     };
-    reportError(event);
+    // Worker 降级时直连正在握手，先保留重连宽限；直连确实不可用才上报断流。
+    stream.onfluctuation?.({ reason: "worker-fallback" });
   };
   const post = message => {
     try {
@@ -430,9 +431,10 @@ function sharedStream() {
     }
     if (event.data?.type === "open") {
       if (!online) return;
-      lastRemoteEventAt = Date.now();
       workerContinuousCursor = event.data.continuous === true;
+      // Worker 会在收到页面 ping 后重报 OPEN；这不是新的服务端心跳，不能延长半开连接的存活时间。
       if (readyState === READY_STATE.OPEN) return;
+      lastRemoteEventAt = Date.now();
       readyState = READY_STATE.OPEN;
       errorReported = false;
       diagnostic("worker.open", { phase: "open" });

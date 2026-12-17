@@ -408,10 +408,8 @@ class AuthControllerRuntime {
       const readOnly = latest.readOnly === true;
       setCoreSession(latest);
       setCoreAuthenticationRequired(false);
-      setCoreConnected(true);
-      setCoreTransportConnected(true);
+      // /api/session 只确认设备身份，传输与实例在线状态由真实事件流握手后写入。
       this.deps.sessionStore.getState().syncFromCoreState({
-        connected: true,
         connecting: false,
         readOnly,
         deviceId,

@@ -1956,14 +1956,15 @@ export function createChannelEventStream() {
         state = health(route);
       if (retry && state.recoveryVersion > retry.sequence && state.failures === 0 && state.retryAt <= now) retries.delete(route.origin);
     }
-    const candidates = orderedRoutes(
-      routes().filter(route => supportsRequest(route, "/api/events/ws", "GET")),
-      channelMeasurements,
-      { allowCooldownProbe: true },
-    ).filter(route => (retries.get(route.origin)?.at || 0) <= now);
+    const eligible = routes().filter(route => supportsRequest(route, "/api/events/ws", "GET"));
+    const candidates = orderedRoutes(eligible, channelMeasurements, { allowCooldownProbe: true }).filter(route => (retries.get(route.origin)?.at || 0) <= now);
     const current = candidates.find(route => sockets.get(route.origin)?.active);
     let selected = candidates[0];
-    if (current && selected && current.origin !== selected.origin) {
+    // HTTP 失败或限流只限制新请求，不拆已授权线路上的实时连接或在途握手。真正断流由 WS 自身的错误和心跳判定。
+    const existing = eligible.find(route => sockets.get(route.origin)?.socket);
+    if (existing && (health(existing).retryAt > now || channelMeasurements.some(m => m.origin === existing.origin && m.status === "unavailable"))) {
+      selected = existing;
+    } else if (current && selected && current.origin !== selected.origin) {
       const currentRtt = current.measurement?.milliseconds,
         nextRtt = selected.measurement?.milliseconds;
       if (Number.isFinite(currentRtt) && Number.isFinite(nextRtt) && currentRtt - nextRtt < Math.max(150, currentRtt * 0.2)) selected = current;

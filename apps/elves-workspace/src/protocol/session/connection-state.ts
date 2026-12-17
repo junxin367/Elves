@@ -6,7 +6,7 @@ import { formatDurationMs } from "../../../../../assets/harness/format.js";
 import { $ } from "../ui/host-hooks";
 import { loadSidebar, reloadThread, selectThread } from "../core/actions";
 import { readMainSessionState } from "../core/pane-registry";
-import { getConnected, getNativeConnectionVersion, getPageLeaving, session } from "../core/state";
+import { getConnected, getNativeConnectionVersion, getPageLeaving, getTransportConnected, session } from "../core/state";
 import { isTransportConnected, privateInputScope } from "./capabilities";
 import { isElvesClient } from "../ui/host-hooks";
 
@@ -149,6 +149,7 @@ export interface ConnectionIndicatorChannelSnapshot {
 
 export interface ConnectionIndicatorSnapshot {
   readonly connected: boolean;
+  readonly connecting: boolean;
   readonly reconnecting: boolean;
   readonly rttMs: number | null;
   readonly probing: boolean;
@@ -168,6 +169,8 @@ export function subscribeConnectionIndicator(listener: (snapshot: ConnectionIndi
 function buildConnectionIndicatorView(): any {
   // 顶栏描述 Harness 通道，不把当前会话实例（尤其是默认 Codex）的健康状态当作整站连接。
   const connected = isTransportConnected();
+  // 鉴权完成、首个 WS 握手未结束时只展示连接中，不能放开需要真实在线的操作。
+  const connecting = !connected && getTransportConnected() === null && stream?.readyState === EventSource.CONNECTING;
   const measured: any =
     connected &&
     connectionRtt?.deviceId === session?.device.id &&
@@ -189,15 +192,16 @@ function buildConnectionIndicatorView(): any {
   const ready = (measurement: any) => measurement?.status === "ready" && Number.isFinite(measurement.milliseconds) && measurement.milliseconds >= 0;
   const channels: ConnectionIndicatorChannelSnapshot[] | undefined = dual
     ? measurements.map(({ name, origin, measurement }: any) => {
-        const status: ConnectionIndicatorChannelSnapshot["status"] = !connected
-          ? "unavailable"
-          : reconnecting
-            ? "pending"
-            : ready(measurement)
-              ? "online"
-              : measurement?.status === "unavailable"
-                ? "unavailable"
-                : "pending";
+        const status: ConnectionIndicatorChannelSnapshot["status"] =
+          !connected && !connecting
+            ? "unavailable"
+            : reconnecting
+              ? "pending"
+              : ready(measurement)
+                ? "online"
+                : measurement?.status === "unavailable"
+                  ? "unavailable"
+                  : "pending";
         return {
           name,
           origin,
@@ -209,12 +213,13 @@ function buildConnectionIndicatorView(): any {
   const rttMs = measured && Number.isFinite(measured.milliseconds) && measured.milliseconds >= 0 ? measured.milliseconds : null;
   return {
     connected,
+    connecting,
     measured,
     measurements,
     dual,
     probing,
     reconnecting,
-    snapshot: { connected, reconnecting, rttMs, probing, dual, ...(channels ? { channels } : {}) } satisfies ConnectionIndicatorSnapshot,
+    snapshot: { connected, connecting, reconnecting, rttMs, probing, dual, ...(channels ? { channels } : {}) } satisfies ConnectionIndicatorSnapshot,
   };
 }
 
@@ -237,7 +242,7 @@ export function renderConnectionIndicator(): any {
   node.disabled = view.probing;
   node.setAttribute("aria-busy", String(view.probing));
   renderConnectionLatency(node, {
-    connected: view.connected,
+    connected: view.connected || view.connecting,
     measured: view.measured,
     measurements: view.measurements,
     dual: view.dual,

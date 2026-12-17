@@ -133,6 +133,9 @@ async function startMockHarnessServer() {
   const state = {
     mode: "desktop",
     authenticated: true,
+    wsGate: null,
+    sessionBusy: false,
+    failedProbes: 0,
     loginLocked: false,
     sendDelayMs: 0,
     apiLog: [],
@@ -472,6 +475,11 @@ async function startMockHarnessServer() {
       }
 
       if (pathname === "/api/session") {
+        if (state.sessionBusy) {
+          state.failedProbes++;
+          sendJson(503, { ok: false, message: "Harness busy" });
+          return;
+        }
         if (!state.authenticated) {
           sendJson(401, { ok: false, message: "需要输入访问密钥" });
           return;
@@ -718,7 +726,7 @@ async function startMockHarnessServer() {
     res.end(content);
   });
 
-  server.on("upgrade", (req, socket, head) => {
+  server.on("upgrade", async (req, socket, head) => {
     const reqUrl = new URL(req.url || "/", `http://127.0.0.1:${port || 80}`);
     if (reqUrl.pathname !== "/api/events/ws" || !state.authenticated) {
       socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
@@ -730,6 +738,8 @@ async function startMockHarnessServer() {
       socket.destroy();
       return;
     }
+    if (state.wsGate) await state.wsGate;
+    if (socket.destroyed) return;
     const accept = createHash("sha1").update(`${key}${WS_GUID}`).digest("base64");
     socket.write(["HTTP/1.1 101 Switching Protocols", "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Accept: ${accept}`, "\r\n"].join("\r\n"));
     const client = attachSimpleWs(socket, head, {
@@ -1223,6 +1233,47 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
         mock.state.apiModels = null;
         mock.state.claudeModels = null;
         mock.state.modelReads = [];
+      }
+    });
+
+    await t.test("Harness 连接：首次等待真实握手，HTTP 繁忙不掉线，持续断流才断开并自动恢复", async () => {
+      const ctx = await openTrackedPage(browser, { injectDesktop: true });
+      const { cdp } = ctx;
+      const button = `document.querySelector('#connection-state')`;
+      const latency = `${button}?.textContent.includes("ms")`;
+      let release;
+      mock.state.wsGate = new Promise(resolve => {
+        release = resolve;
+      });
+      try {
+        await cdp.navigateAndWaitLoad(`${mock.baseUrl}/`);
+        await waitFor(cdp, `Boolean(${button} && document.querySelector('[aria-label="项目「Elves Alpha」更多操作"]'))`, { mock });
+        assert.equal(await cdp.eval(`${button}.textContent.trim()`), "连接中…");
+        release();
+        await waitFor(cdp, latency, { mock });
+        mock.state.sessionBusy = true;
+        await cdp.eval(`${button}.click()`);
+        await waitFor(cdp, `${button}.dataset.probing === "false"`, { mock });
+        assert.ok(mock.state.failedProbes > 0);
+        assert.equal(await cdp.eval(latency), true);
+        mock.state.sessionBusy = false;
+        mock.state.wsGate = new Promise(resolve => {
+          release = resolve;
+        });
+        for (const client of mock.wsClients) client.close();
+        await waitFor(cdp, `${button}.textContent.includes("重连中")`, { mock });
+        await cdp.eval(`${button}.click()`);
+        await waitFor(cdp, `${button}.dataset.probing === "false"`, { mock });
+        assert.equal(await cdp.eval(`${button}.textContent.trim()`), "重连中…");
+        await waitFor(cdp, `${button}.textContent.includes("连接中断")`, { mock });
+        release();
+        await waitFor(cdp, latency, { mock });
+        assert.deepEqual(cdp.exceptions, []);
+      } finally {
+        release();
+        mock.state.wsGate = null;
+        mock.state.sessionBusy = false;
+        await ctx.close();
       }
     });
 

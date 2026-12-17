@@ -194,10 +194,46 @@ export function readConnectionSession(
   setSessionRequest(request);
   return request.promise;
 }
-export async function syncConnectionState(
-  source: any = stream,
-  { recoveryProbe = false, preserveGrace = false, reason = "route-change" }: any = {},
-): Promise<any> {
+// 与后台轮询共用同一条存活标准：30 秒覆盖两次服务端 15 秒心跳，不能只信半开连接残留的 OPEN。
+export function hasRecentStreamActivity(source: any, now = Date.now()): boolean {
+  const at = source?.lastActivityAt;
+  return source?.readyState === EventSource.OPEN && typeof at === "number" && at > 0 && now >= at && now - at < 30000;
+}
+
+// 测速、前台恢复和轮询失败都不能推翻活跃的实时流。无活动证据时先验活，宽限到期不循环续期。
+export function handleSessionProbeFailure(source: any, error: any, reason: string): boolean {
+  if (error?.code === 401 && !error.backendAuthRequired && !error.secondaryChannel) {
+    setConnection(false);
+    return false;
+  }
+  if (!isTransportConnected()) return false;
+  if (isNetworkOnline() && !connectionOfflinePending && source?.readyState === EventSource.OPEN) {
+    if (reason !== "grace-expired") source.noteNetworkChange?.({ reason: "poll", online: true });
+    if (hasRecentStreamActivity(source)) {
+      if (connectionReconnecting && reason === "grace-expired") clearConnectionGrace();
+      return false;
+    }
+  }
+  if (reason === "grace-expired") {
+    setConnection(false);
+    return false;
+  }
+  return beginConnectionGrace({ reason });
+}
+
+// HTTP 成功只更新会话；WS 仍在握手时，既不能提前结束宽限，也不能把已断开的通道恢复成在线。
+export function applyConnectionSnapshot(source: any, latest: any): boolean {
+  const open = source?.readyState === EventSource.OPEN;
+  if (!open && isTransportConnected()) {
+    if (!connectionReconnecting) beginConnectionGrace({ reason: "stream-error" });
+  } else if (open || getTransportConnected() !== null) {
+    setConnection(open && backendAvailable(latest), { transport: open });
+  }
+  notifySidePanesConnectionChanged(isTransportConnected());
+  return open;
+}
+
+export async function syncConnectionState(source: any = stream, { recoveryProbe = false, reason = "route-change" }: any = {}): Promise<any> {
   const connectionContext: any = {
     source,
     deviceId: session?.device.id,
@@ -217,16 +253,7 @@ export async function syncConnectionState(
     const abortedOrOfflineAfterGenChange: any =
       networkGenChanged && (error?.connectionProbeAborted === true || error?.name === "AbortError" || !isNetworkOnline());
     if (!isCurrentConnectionContext(connectionContext) || abortedOrOfflineAfterGenChange) return false;
-    // 在线态切网（Wi-Fi↔5G 无 offline 事件）或已在宽限期内遇到单次探测失败时，
-    // 先进入/维持软重连宽限态（由快探或到期统一判定），绝不直接打入硬离线。
-    if (preserveGrace && isTransportConnected() && typeof beginConnectionGrace === "function") {
-      beginConnectionGrace({
-        reason,
-        graceMs: typeof CONNECTION_FLUCTUATION_GRACE_MS === "number" ? CONNECTION_FLUCTUATION_GRACE_MS : 6000,
-      });
-    } else {
-      setConnection(false);
-    }
+    handleSessionProbeFailure(source, error, reason);
     throw error;
   }
   if (!isCurrentConnectionContext(connectionContext)) return false;
@@ -249,18 +276,8 @@ export async function syncConnectionState(
   }
   setSession(latest);
   syncSharedSettings(latest);
-  const serviceOk: any = backendAvailable(latest);
   noteHttpNetworkReachable(effectiveNetworkGen, { manual: reason === "manual" });
-  const streamOpen: any = source?.readyState === EventSource.OPEN;
-  // HTTP 已在新网络恢复而 WS 仍在握手时，若处于波动宽限期则保持宽限态等待 WS 握手（不反复重置 WS 退避），避免先闪红再变绿。
-  const keepSoftGrace = preserveGrace && isTransportConnected() && connectionReconnecting && !streamOpen;
-  if (keepSoftGrace) {
-    renderConnectionIndicator();
-  } else {
-    setConnection(serviceOk && streamOpen, { transport: streamOpen });
-  }
-  // 会话能力快照可能更新了非主面板后端的服务可用状态，须通知侧边面板按各自后端刷新连接态。
-  notifySidePanesConnectionChanged(streamOpen);
+  applyConnectionSnapshot(source, latest);
   renderApprovals();
   return true;
 }
@@ -415,10 +432,10 @@ export function beginConnectionGrace({
           )
             return;
           // 仅当既未收到待处理离线事件、网络权威源判定在线、且底层流已 OPEN 时才发起一次最终核对，
-          // 且不提前 clearConnectionGrace 闪回绿色在线：核对成功才切绿，失败立刻转硬离线。
+          // 最终 HTTP 复核失败时仍需看真实 WS 活动；没有新帧才按半开死链处理。
           const networkOnline: any = isNetworkOnline();
           if (stream?.readyState === EventSource.OPEN && networkOnline && !connectionOfflinePending) {
-            void syncConnectionState(stream).catch(() => {});
+            void syncConnectionState(stream, { reason: "grace-expired" }).catch(() => {});
             return;
           }
           clearConnectionGrace({ keepOfflinePending: connectionOfflinePending, render: false });

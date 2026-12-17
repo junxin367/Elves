@@ -23,7 +23,6 @@ import {
   disposeAllConversationPanes,
   getMainConversationPane,
   getMainPaneRef,
-  notifySidePanesConnectionChanged,
   notifySidePanesVisibilityChanged,
   readMainSessionState,
 } from "../core/pane-registry";
@@ -101,10 +100,13 @@ import {
   withRecoveryErrorSilence,
 } from "./connection-state";
 import {
+  applyConnectionSnapshot,
   beginConnectionGrace,
   clearConnectionGrace,
   CONNECTION_FLUCTUATION_GRACE_MS,
   CONNECTION_OFFLINE_GRACE_MS,
+  handleSessionProbeFailure,
+  hasRecentStreamActivity,
   readConnectionSession,
   setConnection,
   syncConnectionState,
@@ -278,7 +280,7 @@ function openStream({ suppressErrors = false }: any = {}): any {
     if (!wasSoftReconnecting) markLiveThreadStale(currentScope);
     try {
       const refresh = async () => {
-        if (!(await syncConnectionState(current, { preserveGrace: wasSoftReconnecting, reason: "stream-open" }))) return;
+        if (!(await syncConnectionState(current, { reason: "stream-open" }))) return;
         for (const record of allReceipts()) void resolvePending(record);
         const retiredReads: any = typeof foregroundReadsRetired === "boolean" && foregroundReadsRetired;
         const needsFullRefresh: any = !wasSoftReconnecting || retiredReads || current.hasContinuousCursor !== true || selectedThreadReadIncomplete();
@@ -396,7 +398,6 @@ export function stopConnectionPoll(): any {
   setConnectionPollPending(null);
 }
 const ACTIVE_WS_SESSION_POLL_INTERVAL_MS = 45000;
-const ACTIVE_WS_ACTIVITY_FRESH_MS = 30000;
 
 export function startConnectionPoll(deviceId?: any): any {
   stopConnectionPoll();
@@ -408,13 +409,10 @@ export function startConnectionPoll(deviceId?: any): any {
     const now: any = Date.now();
     // WS 处于 OPEN 且 30s 内刚收到服务端真实下行帧/心跳、且无重连宽限或未完成补读时，
     // 将背景 /api/session 轮询从 15s 降频至 45s，显著减少移动公网后台请求与弱网抖动。
-    const wsActivityAt: any = typeof stream?.lastActivityAt === "number" ? stream.lastActivityAt : 0;
-    const wsRecentlyActive: any =
-      stream?.readyState === EventSource.OPEN && wsActivityAt > 0 && now >= wsActivityAt && now - wsActivityAt < ACTIVE_WS_ACTIVITY_FRESH_MS;
     if (
       isTransportConnected() &&
       !(typeof connectionReconnecting === "boolean" && connectionReconnecting) &&
-      wsRecentlyActive &&
+      hasRecentStreamActivity(stream, now) &&
       !selectedThreadReadIncomplete() &&
       now - lastHealthyPollAt < ACTIVE_WS_SESSION_POLL_INTERVAL_MS
     ) {
@@ -443,17 +441,7 @@ export function startConnectionPoll(deviceId?: any): any {
         const abortedOrOfflineAfterGenChange: any =
           networkGenChanged && (error?.connectionProbeAborted === true || error?.name === "AbortError" || !isNetworkOnline());
         if (isCurrentConnectionContext(connectionContext) && !abortedOrOfflineAfterGenChange) {
-          // 后台 15s 轮询单次失败时不立刻将在线界面打成硬离线：先入波动宽限态并主动校验 WS 与快速复探。
-          const graced: any = beginConnectionGrace({
-            reason: "poll",
-            graceMs: typeof CONNECTION_FLUCTUATION_GRACE_MS === "number" ? CONNECTION_FLUCTUATION_GRACE_MS : 6000,
-          });
-          if (graced) {
-            if (stream?.readyState === EventSource.OPEN) stream.noteNetworkChange?.({ reason: "poll", online: true });
-            if (typeof scheduleFastRecoveryProbe === "function") scheduleFastRecoveryProbe({ reason: "poll" });
-          } else {
-            setConnection(false);
-          }
+          if (handleSessionProbeFailure(stream, error, "poll")) scheduleFastRecoveryProbe({ reason: "poll" });
         }
         return;
       }
@@ -477,20 +465,12 @@ export function startConnectionPoll(deviceId?: any): any {
       const wasConnected: any = getConnected();
       setSession(current);
       syncSharedSettings(current);
-      const serviceOk: any = backendAvailable(current);
       noteHttpNetworkReachable(effectiveNetworkGen);
-      const streamOpen: any = stream?.readyState === EventSource.OPEN;
+      const streamOpen = applyConnectionSnapshot(stream, current);
       if (streamOpen) lastHealthyPollAt = Date.now();
       if (!streamOpen) {
         stream?.noteNetworkChange?.({ reason: "resume-open", online: true });
       }
-      if (!streamOpen && isTransportConnected() && connectionReconnecting) {
-        renderConnectionIndicator();
-      } else {
-        setConnection(serviceOk && streamOpen, { transport: streamOpen });
-      }
-      // 轮询回写新 session 后非主面板后端的可用态可能变化，需与 syncConnectionState 对称通知侧边面板刷新连接态。
-      notifySidePanesConnectionChanged(streamOpen);
       // 连接在线不等于当前会话已读完；只补失败或未完成的读取，成功后停止补读。
       if (getConnected() && (!wasConnected || (selectedThreadReadIncomplete() && !selectionController && !getMainConversationPane()?.hasInFlightRead?.())))
         void withRecoveryErrorSilence(() => refreshAll({ fresh: true })).catch(() => {});
@@ -814,7 +794,7 @@ export function probeConnectionRecovery({ quiet = false, preserveGrace = false, 
     }
     let applied: any;
     try {
-      applied = await syncConnectionState(stream, { recoveryProbe: true, preserveGrace, reason });
+      applied = await syncConnectionState(stream, { recoveryProbe: true, reason });
     } catch (error: any) {
       // 硬离线或切网首次 HTTP 探测撞 DNS 预热失败时，不能因上方 deferOpen:true 让底层流永久停在无重试态：
       // 仅对真实网络恢复/切网（非手动探测失败）且权威网络在线、底层流未 OPEN 时，幂等补调 resume-open 启动内层 500ms 退避重连。

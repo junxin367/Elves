@@ -297,6 +297,7 @@ async function withConnectionStateHarness(
       },
       "apps/elves-workspace/src/protocol/core/state": {
         getConnected: () => state.connected,
+        getTransportConnected: () => state.connected,
         getNativeConnectionVersion: () => state.nativeVersion,
         getPageLeaving: () => state.pageLeaving,
         get session() {
@@ -751,7 +752,7 @@ async function withEventsWorkerHarness({ createChannelEventStream, clock = null 
 test("Harness 可达但 Codex 不健康时保留延迟与设置连接，不放开 Codex 操作", async () => {
   await withConnectionLifecycleHarness({ loadPageLifecycle: true, createdAtMs: 1 }, async h => {
     const { coreState, cs, connection } = h;
-    const stream = { readyState: 1 };
+    const stream = { readyState: 1, lastActivityAt: h.clock.now };
     cs.setStream(stream);
     h.setApi(async () => ({ device: { id: "dev-1", createdAtMs: 1 }, serviceConnected: false, capabilities: { antigravitySessions: true } }));
     assert.equal(await connection.syncConnectionState(stream), true);
@@ -763,8 +764,113 @@ test("Harness 可达但 Codex 不健康时保留延迟与设置连接，不放�
       throw new TypeError("Harness unreachable");
     });
     await assert.rejects(connection.syncConnectionState(stream), /Harness unreachable/);
-    assert.equal(cs.readConnectionIndicatorSnapshot().connected, false);
+    assert.equal(cs.readConnectionIndicatorSnapshot().connected, true, "HTTP 失败不应覆盖实时通道的活动证据");
+    assert.equal(coreState.getConnected(), false, "保留通道不能同时放开离线的 Codex");
+    assert.equal(coreState.getTransportConnected(), true);
+  });
+});
+
+test("Harness 手动测速、回前台与轮询遇到持续 HTTP 故障，只要实时流还活着就不离线", async () => {
+  await withConnectionLifecycleHarness({ loadPageLifecycle: true }, async h => {
+    const { cs, clock, connection, lifecycle, coreState } = h;
+    let reads = 0;
+    const stream = { readyState: 1, lastActivityAt: clock.now, noteNetworkChange() {} };
+    cs.setStream(stream);
+    h.setApi(async () => {
+      reads++;
+      throw Object.assign(new Error("Harness busy"), { code: 503 });
+    });
+    await lifecycle.refreshConnectionFromIndicator();
+    assert.equal(coreState.getTransportConnected(), true);
+    await assert.rejects(connection.refreshConnectedSession(), /Harness busy/);
+    assert.equal(coreState.getTransportConnected(), true);
+    lifecycle.startConnectionPoll("dev-1");
+    for (let i = 0; i < 4; i++) {
+      stream.lastActivityAt = clock.now;
+      await clock.advance(15000);
+      assert.equal(coreState.getTransportConnected(), true);
+      assert.equal(cs.connectionReconnecting, false);
+    }
+    assert.ok(reads >= 3, "必须覆盖周期轮询失败");
+    stream.lastActivityAt = 0;
+    await assert.rejects(connection.syncConnectionState(stream), /Harness busy/);
+    assert.equal(cs.connectionReconnecting, true, "没有新帧时先验活，不直接断开");
+    await clock.advance(5000);
+    stream.lastActivityAt = clock.now;
+    await clock.advance(1000);
+    assert.equal(coreState.getTransportConnected(), true, "宽限期内收到新帧，即使最终 HTTP 复核失败也不离线");
+    assert.equal(cs.connectionReconnecting, false);
+  });
+});
+
+test("Harness 实时流断开后，成功的手动或后台 HTTP 探测既不打断宽限，也不让断流假在线", async () => {
+  await withConnectionLifecycleHarness({ loadLifecycle: true }, async ({ cs, clock, connection, lifecycle, coreState }) => {
+    const stream = { readyState: 0, lastActivityAt: clock.now, noteNetworkChange() {} };
+    cs.setStream(stream);
+    connection.beginConnectionGrace({ reason: "all-channels-disconnected" });
+    await clock.advance(3000);
+    await lifecycle.refreshConnectionFromIndicator();
+    assert.equal(cs.connectionReconnecting, true);
+    assert.equal(coreState.getTransportConnected(), true);
+    await clock.advance(2999);
+    await connection.syncConnectionState(stream);
+    assert.equal(cs.connectionReconnecting, true);
+    await clock.advance(1);
     assert.equal(coreState.getTransportConnected(), false);
+    assert.equal(cs.readConnectionIndicatorSnapshot().connected, false);
+    await connection.syncConnectionState(stream);
+    assert.equal(coreState.getTransportConnected(), false, "只有 HTTP 正常不能恢复实时会话");
+  });
+});
+
+test("Harness 直连测速超时、繁忙或限流不拆健康 WebSocket，真实断流仍遵守退避", async () => {
+  for (const status of [0, 503, 429]) {
+    await withChannelsHarness(async h => {
+      const { stream, ws } = await openReadyStream(h);
+      const failures = [];
+      stream.onerror = e => failures.push(e.reason);
+      h.setFetch(async () => {
+        if (!status) throw new TypeError("timeout");
+        return new Response("busy", { status, headers: status === 429 ? { "Retry-After": "60" } : {} });
+      });
+      await assert.rejects(
+        h.channels.raceRemoteRead(
+          "/api/session",
+          { method: "GET" },
+          async response => {
+            if (!response.ok) throw new Error("busy");
+          },
+          noop,
+          { recoveryProbe: true },
+        ),
+        /timeout|busy/,
+      );
+      await h.clock.advance(6500);
+      assert.equal(ws.closed, false, `HTTP ${status} 不得关闭实时通道`);
+      ws.emitJson({ method: "remote/heartbeat" });
+      assert.equal(stream.lastActivityAt, h.clock.now);
+      assert.deepEqual(failures, []);
+      ws.onerror();
+      assert.equal(stream.readyState, 0);
+      assert.deepEqual(failures, ["all-channels-disconnected"]);
+      await h.clock.advance(1000);
+      assert.equal(h.sockets.length, 1, "发生真实故障后的新握手仍需遵守等待时间");
+      stream.close();
+    });
+  }
+});
+
+test("Harness 设备授权失效不享受 HTTP 容错，下游或次通道错误不影响已授权的实时连接", async () => {
+  await withConnectionLifecycleHarness({}, async h => {
+    const stream = { readyState: 1, lastActivityAt: h.clock.now };
+    h.cs.setStream(stream);
+    for (const extra of [{ backendAuthRequired: true }, { secondaryChannel: true }, {}]) {
+      h.setApi(async () => {
+        throw Object.assign(new Error("unauthorized"), { code: 401, ...extra });
+      });
+      await assert.rejects(h.connection.syncConnectionState(stream), /unauthorized/);
+      assert.equal(h.coreState.getTransportConnected(), Boolean(extra.backendAuthRequired || extra.secondaryChannel));
+    }
   });
 });
 
@@ -1026,6 +1132,13 @@ test("第 1 轮回归：SharedWorker 离线防抖不假在线死锁、旧 worker
     h.worker.port.onmessage({ data: { type: "ready", rpc: true } });
     h.worker.port.onmessage({ data: { type: "open", continuous: true } });
     assert.equal(s.hasContinuousCursor, true, "SharedWorker 模式必须透传 hasContinuousCursor");
+    const openedAt = s.lastActivityAt;
+    await h.clock.advance(1000);
+    h.worker.port.onmessage({ data: { type: "pong" } });
+    h.worker.port.onmessage({ data: { type: "open", continuous: true } });
+    assert.equal(s.lastActivityAt, openedAt, "Worker 自身存活或重复报告 OPEN 不是服务端新心跳");
+    h.worker.port.onmessage({ data: { type: "event", data: JSON.stringify({ method: "remote/heartbeat" }) } });
+    assert.equal(s.lastActivityAt, h.clock.now);
 
     // 触发 offline 防抖期间（<1.2s）收到 poll 触发的 noteNetworkChange 或页面切后台回前台，不得误清防抖造成假 OPEN 死锁
     h.navigator.onLine = false;
@@ -2905,6 +3018,9 @@ test("SharedWorker 僵死时不被周期性 noteNetworkChange(resume-open) 饿�
   // 且绝不重置 startedAt / graceUntil，必须在 10s WORKER_START_TIMEOUT 触发 fallback。
   await withEventsClientHarness({}, async h1 => {
     const s1 = h1.client.createRemoteEventStream();
+    const transitions = [];
+    s1.onfluctuation = () => transitions.push("switching");
+    s1.onerror = () => transitions.push("disconnected");
     await h1.clock.advance(4000);
     s1.noteNetworkChange({ reason: "resume-open", online: true });
     assert.equal(h1.sent.filter(m => m.type === "subscribe").length, 2, "未 ready 时 resume-open 应补发幂等 subscribe");
@@ -2914,6 +3030,7 @@ test("SharedWorker 僵死时不被周期性 noteNetworkChange(resume-open) 饿�
     await h1.clock.advance(2500);
     assert.equal(h1.fallbacks, 1, "累计 10s 未收到 ready 即使中途不断触发 resume-open 也必须自动降级直连");
     assert.equal(s1.transport, "fallback");
+    assert.deepEqual(transitions, ["switching"], "新直连尚在握手，不能把 Worker 降级直接上报成断线");
     assert.ok(h1.logs.some(e => e.name === "worker.timeout" && e.fields?.reason === "worker-timeout"));
     s1.close();
   });

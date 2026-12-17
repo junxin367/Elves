@@ -47,13 +47,16 @@ function resolveSessionWindowOptions() {
   return { isSessionWindow, initialThreadId: queryThread || hashThread };
 }
 
-function subscribeWorkspaceEvents(listener) {
+function subscribeWorkspaceEvents(listener, bindStream) {
   const stream = createRemoteEventStream();
+  // 工作区只认这条真实事件流的握手、心跳和断流；HTTP 鉴权成功不等于 WebSocket 已打开。
+  bindStream(stream);
   let openedOnce = false;
   stream.onopen = () => {
-    if (openedOnce) listener({ method: "remote/reconnected", params: { serviceConnected: true } });
+    listener({ method: "remote/reconnected", params: { initial: !openedOnce } });
     openedOnce = true;
   };
+  stream.onfluctuation = event => listener({ method: "remote/fluctuation", params: { reason: event?.reason } });
   stream.onmessage = event => {
     try {
       const payload = typeof event?.data === "string" ? JSON.parse(event.data) : event?.data;

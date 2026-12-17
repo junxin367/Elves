@@ -9,8 +9,8 @@
 import { showToast } from "@elves/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { registerActions } from "../../protocol/core/actions";
-import { coreStateStore, noteCodexAvailability, setPageVisible, setSession as setCoreSession, setSidebar as setCoreSidebar } from "../../protocol/core/state";
-import { isTransportConnected } from "../../protocol/session/capabilities";
+import { coreStateStore, noteCodexAvailability, setPageVisible, setSidebar as setCoreSidebar, setTransportConnected } from "../../protocol/core/state";
+import { backendAvailable, isTransportConnected } from "../../protocol/session/capabilities";
 import { computeInstanceDisplayed, extractInstanceDisplayPreferences, normalizeEnvironmentInstances } from "../../pages/settings/adapter/instanceAdapter";
 import { arbitrateBubbleEscape, arbitrateCaptureEscape, arbitrateNativeBack, syncFocusedPaneAndDismissOutsideOverlays } from "../../protocol/global-input";
 import {
@@ -25,10 +25,13 @@ import {
 } from "../../protocol/session/connection";
 import {
   type ConnectionIndicatorSnapshot,
+  connectionOfflinePending,
   connectionReconnecting,
   isNetworkOnline,
   readConnectionIndicatorSnapshot,
+  renderConnectionIndicator,
   setStream,
+  stream,
   subscribeConnectionIndicator,
 } from "../../protocol/session/connection-state";
 import {
@@ -120,7 +123,7 @@ export interface WorkspaceHostDeps {
   readonly scheduleRequest?: HostScheduleRequestFn | null;
   readonly activateRemoteChannels?: (deviceId: string) => void;
   readonly clearRemoteChannels?: () => void;
-  readonly subscribeEvents?: (listener: RuntimeEventListener) => () => void;
+  readonly subscribeEvents?: (listener: RuntimeEventListener, bindStream: typeof setStream) => () => void;
   readonly hostStreamPacer?: HostStreamPacerAdapter | null;
   readonly platform?: HostPlatformDeps;
   readonly pwa?: Partial<Pick<SettingsRuntimeBridge["platform"], "pwaState" | "subscribePwaState" | "retryPwaCache">>;
@@ -372,28 +375,7 @@ function createInstanceCatalog(transport: RuntimeTransport, settings: SharedSett
   };
 }
 
-const EVENT_SOURCE_CONNECTING: number = typeof EventSource !== "undefined" ? EventSource.CONNECTING : 0;
-const EVENT_SOURCE_OPEN: number = typeof EventSource !== "undefined" ? EventSource.OPEN : 1;
-const EVENT_SOURCE_CLOSED: number = typeof EventSource !== "undefined" ? EventSource.CLOSED : 2;
 const hasBrowserDom = () => typeof window !== "undefined" && typeof document !== "undefined";
-
-function createBridgeEventStream(onNoteNetworkChange?: (opts: { readonly reason?: string; readonly online?: boolean; readonly immediate?: boolean }) => void) {
-  return {
-    transport: "bridge",
-    readyState: EVENT_SOURCE_CONNECTING,
-    lastActivityAt: 0,
-    hasContinuousCursor: true,
-    noteNetworkChange(opts: { readonly reason?: string; readonly online?: boolean; readonly immediate?: boolean } = {}) {
-      if (opts.online === false && opts.immediate) {
-        this.readyState = EVENT_SOURCE_CONNECTING;
-      }
-      onNoteNetworkChange?.(opts);
-    },
-    close() {
-      this.readyState = EVENT_SOURCE_CLOSED;
-    },
-  };
-}
 
 function createRuntimeAssembly(
   hostDepsRef: { current: WorkspaceHostDeps },
@@ -407,14 +389,14 @@ function createRuntimeAssembly(
     events?: ReturnType<typeof createWorkspaceEventsBridge>;
     sharedSettings?: SharedSettingsController;
   } = {};
-  const bridgeStream = createBridgeEventStream(opts => {
-    if (opts.online === true && bridgeStream.readyState !== EVENT_SOURCE_OPEN) {
-      late.events?.start();
-    }
-  });
   const { hostApi, baseUrl, fetchImpl, readOverWs, scheduleRequest, initialThreadId, hostStreamPacer } = hostDepsRef.current;
   const ctx = {
-    subscribeEvents: (listener: RuntimeEventListener) => hostDepsRef.current.subscribeEvents?.(listener) ?? (() => {}),
+    subscribeEvents: (listener: RuntimeEventListener) =>
+      hostDepsRef.current.subscribeEvents?.(listener, source => {
+        setStream(source);
+        setTransportConnected(null);
+        renderConnectionIndicator();
+      }) ?? (() => {}),
     getDeviceId: () => late.bundle?.auth.getState().deviceId || getSession().deviceId,
     getScope: () => late.bundle?.auth.getState().authScope || workspaceStores.sidebar.getState().scope,
     getAuthEpoch: () => late.bundle?.auth.getState().authEpoch ?? workspaceStores.receipt.getState().authEpoch,
@@ -451,17 +433,9 @@ function createRuntimeAssembly(
       onSessionConnected: async (_session, state) => {
         hostDepsRef.current.activateRemoteChannels?.(state.deviceId);
         workspaceStores.sidebar.getState().setScope(state.authScope);
-        bridgeStream.readyState = EVENT_SOURCE_OPEN;
-        bridgeStream.lastActivityAt = Date.now();
-        bridgeStream.hasContinuousCursor = true;
-        setStream(bridgeStream);
         late.events?.start();
         if (hasBrowserDom()) {
-          // 接入原样迁移的连接生命周期：同步协议层 session 真源、触发首次 RTT 探测并启动 15s（WS 活跃期 45s 降频）后台轮询。
-          setCoreSession(_session);
-          setConnection(true, { transport: true });
           startConnectionPoll(state.deviceId);
-          void syncConnectionState(bridgeStream, { reason: "initial" }).catch(() => {});
         }
         const rawSharedSnapshot =
           _session && typeof _session === "object" && "sharedSettings" in _session
@@ -490,7 +464,6 @@ function createRuntimeAssembly(
         if (hasBrowserDom()) {
           disconnect();
         } else {
-          setCoreSession(null);
           stopConnectionPoll();
           clearConnectionGrace({ render: false });
           setStream(null);
@@ -562,9 +535,17 @@ function createRuntimeAssembly(
     },
     onThreadDeleted: clearDeleted,
     onThreadReverted: threadId => swallow(bundle.conversation.reloadThread(threadId)),
-    onStreamActivity: atMs => {
-      bridgeStream.lastActivityAt = atMs;
-      bridgeStream.readyState = EVENT_SOURCE_OPEN;
+    onStreamActivity: (_atMs, method) => {
+      // 实时下行已经恢复时，不能仅因 HTTP 仍繁忙把整个工作区判为离线。
+      if (
+        method !== "remote/reconnected" &&
+        connectionReconnecting &&
+        stream?.readyState === EventSource.OPEN &&
+        isNetworkOnline() &&
+        !connectionOfflinePending
+      ) {
+        clearConnectionGrace();
+      }
     },
     onConnectionFluctuation: reason => {
       if (!hasBrowserDom()) return false;
@@ -579,11 +560,10 @@ function createRuntimeAssembly(
         if (isTransportConnected() && !connectionReconnecting) {
           noteCodexAvailability(false);
           syncConnectionForActiveBackend();
-          void syncConnectionState(bridgeStream, { preserveGrace: true, reason: "backend-change" }).catch(() => {});
+          void syncConnectionState(stream, { reason: "backend-change" }).catch(() => {});
         }
         return true;
       }
-      bridgeStream.readyState = EVENT_SOURCE_CONNECTING;
       if (!hasBrowserDom()) return false;
       const graceMs = reason === "offline" ? CONNECTION_OFFLINE_GRACE_MS : CONNECTION_FLUCTUATION_GRACE_MS;
       const entered = beginConnectionGrace({ reason, graceMs });
@@ -594,14 +574,15 @@ function createRuntimeAssembly(
       setConnection(false);
       return false;
     },
-    onReconnected: () => {
-      bridgeStream.readyState = EVENT_SOURCE_OPEN;
-      bridgeStream.lastActivityAt = Date.now();
+    onReconnected: params => {
       if (!hasBrowserDom()) return false;
+      if (stream?.readyState !== EventSource.OPEN || !isNetworkOnline() || connectionOfflinePending) return true;
       const wasSoftReconnecting = Boolean(isTransportConnected() && connectionReconnecting);
-      void syncConnectionState(bridgeStream, { preserveGrace: wasSoftReconnecting, reason: "stream-open" })
+      // 只有宿主的真实 open 才能恢复通道；Codex 的同名后端事件只刷新能力。
+      if (typeof params.initial === "boolean") setConnection(backendAvailable(), { transport: true });
+      void syncConnectionState(stream, { reason: "stream-open" })
         .then(applied => {
-          if (applied && !wasSoftReconnecting) reloadBoth(true);
+          if (applied && !params.initial && !wasSoftReconnecting) reloadBoth(true);
         })
         .catch(() => {});
       return true;
@@ -799,6 +780,7 @@ export function useWorkspaceRuntime(hostDeps: WorkspaceHostDeps = {}) {
   const connectionIndicator = useMemo<WorkspaceConnectionIndicatorState>(
     () => ({
       connected: indicatorSnapshot.connected,
+      connecting: indicatorSnapshot.connecting,
       reconnecting: indicatorSnapshot.reconnecting,
       rttMs: indicatorSnapshot.rttMs,
       probing: indicatorSnapshot.probing,

@@ -576,6 +576,8 @@ export interface ConnectionChannelState {
 export interface WorkspaceConnectionIndicatorState {
   /** 是否在线。 */
   connected: boolean;
+  /** 已鉴权但尚未完成首次实时连接。 */
+  connecting?: boolean;
   /** 是否处于手机 Wi-Fi 切换 / 短时波动 4.5s～6s 软重连宽限期。 */
   reconnecting?: boolean;
   /** 单通道往返延迟（毫秒）。 */
@@ -602,6 +604,9 @@ export function formatConnectionIndicatorText(state: WorkspaceConnectionIndicato
 } {
   if (state.reconnecting) {
     return { text: "重连中…", tone: "pending" };
+  }
+  if (state.connecting) {
+    return { text: "连接中…", tone: "pending" };
   }
   if (!state.connected) {
     return { text: "连接中断", tone: "offline" };

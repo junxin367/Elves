@@ -2158,6 +2158,7 @@ test("顶栏连接延迟指示静默刷新、软重连宽限文案、Claude /rew
   // 硬离线显示“连接中断”
   assert.deepEqual(formatConnectionIndicatorText({ connected: false, reconnecting: false }), { text: "连接中断", tone: "offline" });
   // 初始连接中
+  assert.deepEqual(formatConnectionIndicatorText({ connected: false, connecting: true }), { text: "连接中…", tone: "pending" });
   assert.deepEqual(formatConnectionIndicatorText({ connected: true, rttMs: null }), { text: "连接中…", tone: "pending" });
 
   // Claude /rewind 与目标暂停原生原因投影
