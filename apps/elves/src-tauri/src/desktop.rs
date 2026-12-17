@@ -12,6 +12,8 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{Manager, PhysicalPosition, WebviewUrl, WindowEvent};
 use url::Url;
 
+mod accelerators;
+
 use crate::app_bar;
 use crate::appearance::{BarStatusTone, ThemeSnapshot, TitlebarTheme};
 use crate::desktop_updates::{self, DesktopUpdateCoordinator, DesktopUpdateSnapshot};
@@ -1912,12 +1914,12 @@ fn ensure_about_window(
     let window = builder.build()?;
     // 仅通过 DWM 属性设置关于窗口原生标题栏深浅色，不再调用 window.set_theme 防止反向污染共享 WebView2 Profile。
     apply_native_titlebar_dark_mode(&window, dark);
-    // 关于弹窗同样屏蔽 WebView2 原生系统右键菜单、禁用普通 F5（仅开放纯 Ctrl+F5），
+    // 关于弹窗同样使用本机窗口的浏览器快捷键白名单和右键菜单策略，
     // 并恢复共享 Profile 为 AUTO 防止污染主窗口 prefers-color-scheme。
     if let Err(error) = window.with_webview(|webview| unsafe {
         let controller = webview.controller();
-        if let Err(error) = register_accelerator_keys(&controller) {
-            eprintln!("配置关于窗口 F5 快捷键策略失败：{error}");
+        if let Err(error) = accelerators::register(&controller) {
+            eprintln!("配置关于窗口浏览器快捷键策略失败：{error}");
         }
         match controller.CoreWebView2() {
             Ok(core) => {
@@ -1931,7 +1933,7 @@ fn ensure_about_window(
             Err(error) => eprintln!("读取关于窗口 WebView2 核心实例失败：{error}"),
         }
     }) {
-        eprintln!("注册关于窗口右键菜单策略失败：{error}");
+        eprintln!("注册关于窗口快捷键和右键菜单策略失败：{error}");
     }
     // 拦截标题栏关闭按钮：客户端正常运行期间隐藏复用实现秒开，真正退出或安装升级关闭时放行销毁。
     let close_window = window.clone();
@@ -2775,61 +2777,6 @@ fn open_external(url: Url) {
     }
 }
 
-// 用户要求禁用普通 F5 刷新，仅开放纯 Ctrl+F5 强制刷新；
-// 须与前端 assets/harness/features/global-input.js 及 workspace-preview.js 的 keydown 拦截规则同步核对。
-fn should_block_f5_accelerator(
-    virtual_key: u32,
-    ctrl: bool,
-    shift: bool,
-    alt: bool,
-    meta: bool,
-) -> bool {
-    virtual_key == windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F5 as u32
-        && !(ctrl && !shift && !alt && !meta)
-}
-
-unsafe fn register_accelerator_keys(
-    controller: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller,
-) -> windows::core::Result<()> {
-    use webview2_com::{
-        AcceleratorKeyPressedEventHandler,
-        Microsoft::Web::WebView2::Win32::{
-            COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
-        },
-    };
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
-    };
-
-    unsafe {
-        let mut token = 0;
-        controller.add_AcceleratorKeyPressed(
-            &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
-                let Some(args) = args else { return Ok(()) };
-                let mut kind = Default::default();
-                args.KeyEventKind(&mut kind)?;
-                if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
-                    && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
-                {
-                    return Ok(());
-                }
-                let mut virtual_key = 0;
-                args.VirtualKey(&mut virtual_key)?;
-                let key_pressed = |vk: u16| (GetKeyState(vk as i32) as u16 & 0x8000) != 0;
-                let ctrl = key_pressed(VK_CONTROL);
-                let shift = key_pressed(VK_SHIFT);
-                let alt = key_pressed(VK_MENU);
-                let meta = key_pressed(VK_LWIN) || key_pressed(VK_RWIN);
-                if should_block_f5_accelerator(virtual_key, ctrl, shift, alt, meta) {
-                    args.SetHandled(true)?;
-                }
-                Ok(())
-            })),
-            &mut token,
-        )
-    }
-}
-
 unsafe fn register_context_menu(
     core: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
 ) -> windows::core::Result<()> {
@@ -3086,7 +3033,7 @@ fn create_client_window(
         )?
     };
     // 主窗口、独立会话窗口、文件预览窗口及其中 iframe 彻底屏蔽原生系统右键菜单，改由前端统一 HTML 菜单承接；
-    // 禁用普通 F5 刷新、仅开放纯 Ctrl+F5 强制刷新；
+    // 四类本机窗口共用浏览器快捷键白名单，不改变远程网页的按键行为；
     // 同步对受信任本机来源的用户主动剪贴板读取放行，避免点击 HTML“粘贴”弹出系统权限对话框。
     // 与主窗口 SharedWebviewEnvironment 保存合并为单次 with_webview 回调，减少建窗期 COM 派发。
     let permission_app = app.clone();
@@ -3101,8 +3048,8 @@ fn create_client_window(
             schedule_about_window_prewarm(&permission_app);
         }
         let controller = webview.controller();
-        if let Err(error) = register_accelerator_keys(&controller) {
-            eprintln!("配置 WebView2 F5 快捷键策略失败：{error}");
+        if let Err(error) = accelerators::register(&controller) {
+            eprintln!("配置 WebView2 浏览器快捷键策略失败：{error}");
         }
         match controller.CoreWebView2() {
             Ok(core) => {
@@ -3852,31 +3799,6 @@ mod tests {
         assert_eq!(state.try_enqueue(url_c, 2), None);
         assert_eq!(state.latest_generation, 2);
         assert_eq!(state.pending.len(), 2);
-    }
-
-    #[test]
-    fn f5_accelerator_blocks_plain_and_non_ctrl_combos_only_allows_ctrl_f5() {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_F5, VK_R};
-
-        let f5 = VK_F5 as u32;
-        assert!(should_block_f5_accelerator(f5, false, false, false, false));
-        assert!(should_block_f5_accelerator(f5, false, true, false, false));
-        assert!(should_block_f5_accelerator(f5, false, false, true, false));
-        assert!(should_block_f5_accelerator(f5, false, false, false, true));
-        assert!(should_block_f5_accelerator(f5, true, true, false, false));
-        assert!(should_block_f5_accelerator(f5, true, false, true, false));
-        assert!(should_block_f5_accelerator(f5, true, false, false, true));
-        assert!(
-            !should_block_f5_accelerator(f5, true, false, false, false),
-            "纯 Ctrl+F5 必须放行以允许强制刷新"
-        );
-        assert!(!should_block_f5_accelerator(
-            VK_R as u32,
-            true,
-            false,
-            false,
-            false
-        ));
     }
 
     #[tokio::test]
