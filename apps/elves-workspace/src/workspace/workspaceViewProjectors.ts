@@ -39,6 +39,8 @@ import type {
   TranscriptItem,
   TranscriptMediaAsset,
   TranscriptSubagentInfo,
+  TurnPlanStep,
+  TurnPlanStepStatus,
 } from "./conversation/index";
 import type { ReaderBackgroundTaskItem, ReaderScopedLoadContext, ReaderTabLoaders, ReaderTaskRecordsSnapshot } from "./reader/index";
 import { useReaderStore } from "./reader/readerStore";
@@ -515,9 +517,47 @@ function projectSubagentInfo(raw: ThreadTurnItem): TranscriptSubagentInfo | null
   };
 }
 
-export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | undefined): TranscriptItem[] {
+export interface ProjectTurnsOptions {
+  readonly backend?: ConversationBackend;
+  readonly sessionPlan?: readonly unknown[] | null;
+}
+
+/** 归一化三端计划步骤：兼容 Codex / Claude / Antigravity 全部 5 种状态与字段别名。 */
+export function normalizeTurnPlanSteps(raw: unknown): TurnPlanStep[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const steps: TurnPlanStep[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const rec = entry as Record<string, unknown>;
+    const rawStepText = readNonEmptyString(rec.step) ?? readNonEmptyString(rec.content) ?? readNonEmptyString(rec.title);
+    const stepText = rawStepText?.trim();
+    if (!stepText) continue;
+    const rawStatus = typeof rec.status === "string" ? rec.status.trim() : "";
+    let status: TurnPlanStepStatus = "pending";
+    if (rawStatus === "completed" || rawStatus === "done") status = "completed";
+    else if (rawStatus === "inProgress" || rawStatus === "in_progress") status = "inProgress";
+    else if (rawStatus === "cancelled" || rawStatus === "canceled" || rawStatus === "skipped") status = "cancelled";
+    else if (rawStatus === "failed") status = "failed";
+    steps.push({ step: stepText, status });
+  }
+  return steps;
+}
+
+export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | undefined, options?: ProjectTurnsOptions): TranscriptItem[] {
   const items: TranscriptItem[] = [];
-  for (const turn of turns ?? []) {
+  const turnList = turns ?? [];
+  const isClaudeSession = options?.backend === "claude";
+  // 仅 Claude 维护会话级最新清单，挂在最后一个真实轮次尾部；旧轮次 plan 保留在数据中不重复渲染。
+  let lastRealTurnIndex = turnList.length - 1;
+  for (let i = turnList.length - 1; i >= 0; i -= 1) {
+    const candidate = turnList[i];
+    if (candidate && candidate.pendingUserMessageAdmission !== true) {
+      lastRealTurnIndex = i;
+      break;
+    }
+  }
+  for (let turnIndex = 0; turnIndex < turnList.length; turnIndex += 1) {
+    const turn = turnList[turnIndex]!;
     let pendingSteps: ActivityStepItem[] = [];
     let pendingGroupIndex = 0;
     const turnEditedFiles = new Map<
@@ -643,6 +683,27 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
         turnId: turn.id,
         errorMessage: msg,
         errorPayload: { message: msg, additionalDetails: readNonEmptyString(errObj.additionalDetails), statusCode, canRetry: true },
+      });
+    }
+
+    // 用户要求（OPT-034 & product-behavior.md 会话任务清单恢复）：
+    // Codex 与 Antigravity 按轮次渲染各自 turn.plan；Claude 仅在最新真实轮次尾部展示会话级最新清单（优先 sessionPlan，明确空数组表示清空）。
+    const rawPlan = isClaudeSession
+      ? turnIndex === lastRealTurnIndex
+        ? Array.isArray(options?.sessionPlan)
+          ? options.sessionPlan
+          : turn.plan
+        : null
+      : turn.plan;
+    const planSteps = normalizeTurnPlanSteps(rawPlan);
+    if (planSteps.length > 0) {
+      items.push({
+        id: `${turn.id}-turn-plan`,
+        role: "turn_plan",
+        turnId: turn.id,
+        text: "",
+        turnPlan: planSteps,
+        turnPlanKey: isClaudeSession ? "claude-session" : turn.id,
       });
     }
   }

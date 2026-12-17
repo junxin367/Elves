@@ -74,6 +74,12 @@ export {
   type MessageQuotesBarProps,
   type QuoteSelectionToolbarProps,
 } from "./QuoteSelectionToolbar";
+export {
+  TURN_PLAN_STATUS_ICON_MAP,
+  TurnPlanCard,
+  resetTurnPlanViewMemoryForTest,
+  type TurnPlanCardProps,
+} from "./TurnPlanCard";
 export { UserMessageNavRail, type UserMessageNavRailProps } from "./UserMessageNavRail";
 export { usePromptComposerHandlers, type UsePromptComposerHandlersOptions } from "./usePromptComposerHandlers";
 export * from "./conversationModel";

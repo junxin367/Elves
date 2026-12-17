@@ -37,6 +37,7 @@ export interface HistoryReadResponse {
   readonly turnId?: string;
   readonly order?: readonly string[];
   readonly totalTurns?: number;
+  readonly sessionPlan?: readonly unknown[] | null;
 }
 export type TurnIndexResponse = { readonly threadId?: string; readonly turns?: readonly Readonly<Record<string, unknown>>[]; readonly totalTurns?: number };
 export interface TurnsAroundResponse {
@@ -226,10 +227,21 @@ class ConversationControllerRuntime {
     // 遵守 AGENTS.md：历史快照写入前强制经由已确认消息防消失守卫对账，防止空快照或迟到快照抹除已确认消息
     const reconciled = this.deps.receiptStore.getState().reconcileOwnerTurns(this.getOwnerKey(threadId), turnsData, { knownTurnIds: resp.order ?? null });
     const live = this.deps.liveStore.getState();
+    // 遵守产品规范（product-behavior.md 会话任务清单恢复）：缺少 plan 字段不代表清空，明确返回数组才覆写；
+    // 若服务端历史页缺省 plan 但本地实时态已有同轮次 plan，则保留已有 plan。
+    const prevTurnsById = new Map((live.byThreadId[threadId]?.turns ?? []).map(t => [t.id, t]));
+    const mergedTurns = reconciled.turns.map(turn => {
+      if (turn.plan !== undefined) return turn;
+      const prevPlan = prevTurnsById.get(turn.id)?.plan;
+      return prevPlan !== undefined ? { ...turn, plan: prevPlan } : turn;
+    });
+    const isClaudeThread = this.paneIdentity.backend === "claude" || threadId.startsWith("claude:");
+    // 仅 Claude 维护会话级 sessionPlan；Antigravity / Codex 始终按各自 turn.plan 展示，清空残留 sessionPlan。
+    const sessionPlanPatch = isClaudeThread ? (Array.isArray(resp.sessionPlan) ? { sessionPlan: resp.sessionPlan } : {}) : { sessionPlan: null };
     const olderCursor = resp.nextCursor ?? null;
     const shared = { olderCursor, hasOlder: Boolean(olderCursor), hasNewer: false, totalTurns: resp.totalTurns, updatedAt: this.deps.now() };
     if (switchToLiveTail) live.setWindowMode(threadId, { windowMode: "live_tail", ...shared });
-    live.ingestTurnsPatch(threadId, { mode: "replace", turns: reconciled.turns, order: resp.order, syncState: "live", ...shared });
+    live.ingestTurnsPatch(threadId, { mode: "replace", turns: mergedTurns, order: resp.order, syncState: "live", ...sessionPlanPatch, ...shared });
   }
 
   private setCompactionRecord(threadId: string, patch: Partial<CompactionRecord> & { readonly state: CompactionRecord["state"] }): CompactionRecord {

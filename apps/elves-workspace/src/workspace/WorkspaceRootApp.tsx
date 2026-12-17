@@ -313,7 +313,10 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   useEffect(() => {
     setConfirmState(current => (current?.kind === "remove-project" ? null : current));
   }, [authState.authScope]);
-  const transcriptItems = useMemo(() => projectTurnsToTranscript(threadSlice?.turns), [threadSlice?.turns]);
+  const transcriptItems = useMemo(
+    () => projectTurnsToTranscript(threadSlice?.turns, { backend: activeBackend, sessionPlan: threadSlice?.sessionPlan }),
+    [activeBackend, threadSlice?.sessionPlan, threadSlice?.turns],
+  );
   const { approvals, questions, elicitations, dockRequestOrder } = useMemo(
     () => projectDockEntries(receiptOwner?.approvals ?? [], receiptOwner?.questions ?? []),
     [receiptOwner?.approvals, receiptOwner?.questions],

@@ -156,6 +156,8 @@ export interface ThreadLiveSlice {
   readonly threadId: string;
   readonly thread: ThreadRecordLike | null;
   readonly turns: readonly ThreadTurnRecord[];
+  /** 仅 Claude 会话维护会话级最新任务清单；Codex / Antigravity 按轮次保存在各自 turn.plan */
+  readonly sessionPlan: readonly unknown[] | null;
   readonly queue: ThreadQueueState;
   readonly status: ThreadStatusValue;
   readonly externalWriter: boolean;
@@ -188,6 +190,7 @@ export interface IngestTurnsPatchInput {
   /** 过滤前端 sent-display 虚拟承接轮（默认 false，宿主 live-store 投影时可置 true） */
   readonly stripVirtualTurns?: boolean;
   readonly compaction?: ThreadCompactionState | null;
+  readonly sessionPlan?: readonly unknown[] | null;
   readonly olderCursor?: string | null;
   readonly hasOlder?: boolean;
   readonly hasNewer?: boolean;
@@ -329,6 +332,20 @@ function compactionEqual(left: ThreadCompactionState | null, right: ThreadCompac
   );
 }
 
+function sessionPlanEqual(left: readonly unknown[] | null, right: readonly unknown[] | null): boolean {
+  if (Object.is(left, right)) return true;
+  if (!left || !right) return false;
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    const a = left[i] as Record<string, unknown> | null;
+    const b = right[i] as Record<string, unknown> | null;
+    if (Object.is(a, b)) continue;
+    if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+    if (a.status !== b.status || a.step !== b.step || a.content !== b.content || a.title !== b.title) return false;
+  }
+  return true;
+}
+
 function isIngestStatusObject(input: ThreadStatusValue | IngestStatusInput): input is IngestStatusInput {
   if (!input || typeof input !== "object") return false;
   return (
@@ -351,6 +368,7 @@ function createInitialThreadSlice(threadId: string, nowMs: number): ThreadLiveSl
     threadId,
     thread: null,
     turns: EMPTY_TURNS,
+    sessionPlan: null,
     queue: EMPTY_THREAD_QUEUE,
     status: null,
     externalWriter: false,
@@ -523,12 +541,14 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
       // 处于 detached 模式时来自实时尾部的流事件不得覆盖或污染当前阅读窗口，仅将 hasNewer 标为 true。
       if (controller.isDetached() && patch.fromLiveTail === true) {
         const nextCompaction = patch.compaction !== undefined ? patch.compaction : base.compaction;
+        const nextSessionPlan = patch.sessionPlan !== undefined ? patch.sessionPlan : base.sessionPlan;
         const compactionChanged = !compactionEqual(base.compaction, nextCompaction);
+        const sessionPlanChanged = !sessionPlanEqual(base.sessionPlan, nextSessionPlan);
         const totalTurnsChanged = patch.totalTurns !== undefined && patch.totalTurns !== base.totalTurns;
         const syncStateChanged = patch.syncState !== undefined && patch.syncState !== base.syncState;
         const hasNewerChanged = base.hasNewer !== true;
 
-        if (existing && !hasNewerChanged && !compactionChanged && !totalTurnsChanged && !syncStateChanged) {
+        if (existing && !hasNewerChanged && !compactionChanged && !sessionPlanChanged && !totalTurnsChanged && !syncStateChanged) {
           markLru(threadId);
           return false;
         }
@@ -541,6 +561,7 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
         const nextTurnsRev = base.turnsRev + 1;
         const nextSlice: ThreadLiveSlice = {
           ...base,
+          sessionPlan: nextSessionPlan,
           hasNewer: Boolean(snap.hasNewer),
           compaction: nextCompaction,
           totalTurns: patch.totalTurns !== undefined ? patch.totalTurns : base.totalTurns,
@@ -570,6 +591,7 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
       const nextHasNewer = Boolean(snap.hasNewer);
       const nextTotalTurns = patch.totalTurns !== undefined ? patch.totalTurns : base.totalTurns;
       const nextCompaction = patch.compaction !== undefined ? patch.compaction : base.compaction;
+      const nextSessionPlan = patch.sessionPlan !== undefined ? patch.sessionPlan : base.sessionPlan;
       const nextSyncState = patch.syncState ?? base.syncState;
 
       const metaFieldChanged =
@@ -578,7 +600,8 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
         nextHasNewer !== base.hasNewer ||
         nextTotalTurns !== base.totalTurns ||
         nextSyncState !== base.syncState ||
-        !compactionEqual(base.compaction, nextCompaction);
+        !compactionEqual(base.compaction, nextCompaction) ||
+        !sessionPlanEqual(base.sessionPlan, nextSessionPlan);
 
       if (existing && !turnsChanged && !metaFieldChanged) {
         markLru(threadId);
@@ -589,6 +612,7 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
       const nextSlice: ThreadLiveSlice = {
         ...base,
         turns: nextTurns,
+        sessionPlan: nextSessionPlan,
         compaction: nextCompaction,
         olderCursor: nextOlderCursor,
         hasOlder: nextHasOlder,

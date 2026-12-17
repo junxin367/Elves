@@ -269,7 +269,7 @@ export function shouldShowOptimisticMessageInTranscript(sendStatus: MessageSendS
   return sendStatus === "confirmed" || sendStatus === "native_received";
 }
 
-export type TranscriptRole = "user" | "assistant" | "system" | "activity" | "error" | "tool" | "subagent" | "edited_files" | "compaction";
+export type TranscriptRole = "user" | "assistant" | "system" | "activity" | "error" | "tool" | "subagent" | "edited_files" | "turn_plan" | "compaction";
 
 export interface ComposerAttachmentRef {
   readonly id: string;
@@ -364,6 +364,40 @@ export interface TranscriptEditedFileEntry {
   readonly deletions?: number;
 }
 
+export type TurnPlanStepStatus = "completed" | "inProgress" | "pending" | "cancelled" | "failed";
+
+export interface TurnPlanStep {
+  readonly step: string;
+  readonly status: TurnPlanStepStatus;
+}
+
+export const TURN_PLAN_STATUS_ICON_NAMES = Object.freeze({
+  completed: "taskCompleted",
+  inProgress: "taskInProgress",
+  pending: "taskPending",
+  cancelled: "taskCancelled",
+  failed: "taskFailed",
+}) as Readonly<Record<TurnPlanStepStatus, "taskCompleted" | "taskInProgress" | "taskPending" | "taskCancelled" | "taskFailed">>;
+
+export function formatTurnPlanSummary(steps: readonly TurnPlanStep[]): string {
+  let completed = 0;
+  let inProgress = 0;
+  let pending = 0;
+  let cancelled = 0;
+  let failed = 0;
+  for (const step of steps) {
+    if (step.status === "completed") completed += 1;
+    else if (step.status === "inProgress") inProgress += 1;
+    else if (step.status === "cancelled") cancelled += 1;
+    else if (step.status === "failed") failed += 1;
+    else pending += 1;
+  }
+  const parts = [`${completed} 个已完成`, `${inProgress} 个进行中`, `${pending} 个待办`];
+  if (cancelled > 0) parts.push(`${cancelled} 个已跳过`);
+  if (failed > 0) parts.push(`${failed} 个失败`);
+  return `${steps.length} 个任务（${parts.join("，")}）`;
+}
+
 export interface TranscriptSubagentInfo {
   readonly subagentId: string;
   readonly name: string;
@@ -443,6 +477,8 @@ export interface TranscriptItem {
   readonly toolCall?: TranscriptToolCallInfo;
   readonly editedFiles?: readonly TranscriptEditedFileEntry[];
   readonly editedFilesIncomplete?: boolean;
+  readonly turnPlan?: readonly TurnPlanStep[];
+  readonly turnPlanKey?: string;
   readonly subagent?: TranscriptSubagentInfo;
   readonly errorMessage?: string;
   readonly errorPayload?: TranscriptErrorPayload;

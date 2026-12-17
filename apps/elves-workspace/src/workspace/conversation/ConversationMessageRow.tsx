@@ -9,6 +9,7 @@ import { MessageMediaStrip } from "./MediaLightbox";
 import { MessageEditInline, type MessageEditSavePayload } from "./MessageEditInline";
 import { CompactionDivider, EditedFilesSummaryCard, SubagentCard, ToolCallDetailCard, TurnErrorNotice } from "./MessageItemViews";
 import { TranscriptEventLine } from "./TranscriptEventLine";
+import { TurnPlanCard } from "./TurnPlanCard";
 import { type ExtendedTranscriptItem, MessageActionBar, UserFileAttachmentsStrip, type UserFileCapsuleEntry } from "./UserMessageLayers";
 
 export interface MessageRowProps {
@@ -85,6 +86,18 @@ export function renderSpecialRoleRow(props: MessageRowProps): ReactNode | null {
     return (
       <div className="w-full">
         <EditedFilesSummaryCard files={item.editedFiles!} incomplete={item.editedFilesIncomplete === true} onOpenDiff={props.onOpenDiff} />
+      </div>
+    );
+  }
+  if (item.role === "turn_plan" && (item.turnPlan?.length ?? 0) > 0) {
+    return (
+      <div className="w-full">
+        <TurnPlanCard
+          steps={item.turnPlan!}
+          threadId={pane.threadId}
+          planKey={item.turnPlanKey || item.turnId || item.id}
+          onToggleOpen={props.onToggleActivity}
+        />
       </div>
     );
   }

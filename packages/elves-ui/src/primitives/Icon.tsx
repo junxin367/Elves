@@ -695,6 +695,33 @@ const ICON_GLYPHS = {
   ),
   readerToggle: renderReaderToggleGlyph(false),
   readerToggleExpanded: renderReaderToggleGlyph(true),
+  // 用户要求（OPT-034 方案 A）：会话任务列表 5 种状态图标统一采用 16×16 viewBox 静态线性圆环，
+  // 共享 cx=8 cy=8 r=5.8、strokeWidth=1.4（外缘半径 6.5），保证横向并排时视觉大小完全一致且无动画效果。
+  taskCompleted: (
+    <>
+      <circle cx={8} cy={8} r={5.8} />
+      <path d="M5.5 8.15 7.2 9.85 10.65 6.35" />
+    </>
+  ),
+  taskInProgress: (
+    <>
+      <circle cx={8} cy={8} r={5.8} />
+      <circle cx={8} cy={8} r={2.45} fill="currentColor" stroke="none" />
+    </>
+  ),
+  taskPending: <circle cx={8} cy={8} r={5.8} />,
+  taskCancelled: (
+    <>
+      <circle cx={8} cy={8} r={5.8} strokeOpacity={0.72} />
+      <path d="M5.4 8h5.2" />
+    </>
+  ),
+  taskFailed: (
+    <>
+      <circle cx={8} cy={8} r={5.8} />
+      <path d="M6.1 6.1 9.9 9.9M9.9 6.1 6.1 9.9" />
+    </>
+  ),
 } as const satisfies Record<string, ReactNode>;
 
 export type IconName = keyof typeof ICON_GLYPHS;
@@ -703,7 +730,8 @@ export const ICON_NAMES = Object.keys(ICON_GLYPHS) as ReadonlyArray<IconName>;
 
 const BACKEND_BRAND_ICONS = new Set<IconName>(["codex", "claude", "antigravity"]);
 const VIEWBOX_20_ICONS = new Set<IconName>(["claudeManual", "claudeEdits", "claudePlan", "claudeAuto", "claudeBypass"]);
-const VIEWBOX_16_ICONS = new Set<IconName>(["recent", "sessionActive"]);
+const TASK_PLAN_STATUS_ICONS = new Set<IconName>(["taskCompleted", "taskInProgress", "taskPending", "taskCancelled", "taskFailed"]);
+const VIEWBOX_16_ICONS = new Set<IconName>(["recent", "sessionActive", ...TASK_PLAN_STATUS_ICONS]);
 
 export interface IconProps extends Omit<SVGProps<SVGSVGElement>, "width" | "height" | "children"> {
   /** 图标名称 */
@@ -722,7 +750,16 @@ export function Icon({ name, size = 16, strokeWidth, className, "aria-label": ar
   const viewBox =
     name === "codex" ? "118.557 120.758 484.139 479.818" : VIEWBOX_20_ICONS.has(name) ? "0 0 20 20" : VIEWBOX_16_ICONS.has(name) ? "0 0 16 16" : "0 0 24 24";
   const resolvedStrokeWidth =
-    strokeWidth ?? (name === "recent" ? 1.3 : name === "sessionActive" ? 1.2 : name === "readerToggle" || name === "readerToggleExpanded" ? 1.5 : 1.6);
+    strokeWidth ??
+    (TASK_PLAN_STATUS_ICONS.has(name)
+      ? 1.4
+      : name === "recent"
+        ? 1.3
+        : name === "sessionActive"
+          ? 1.2
+          : name === "readerToggle" || name === "readerToggleExpanded"
+            ? 1.5
+            : 1.6);
 
   return (
     <svg

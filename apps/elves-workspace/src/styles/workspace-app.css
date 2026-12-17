@@ -1228,6 +1228,173 @@
 .session-active-halo {
   animation: session-active-halo 1.4s ease-in-out infinite;
 }
+
+/* ============================================================
+ * 会话轮次尾部任务清单（OPT-034 方案 A · 静态线性圆环 + 贯通图标删除线）
+ * - 遵循 product-behavior.md：全实例默认收起、fit-content 占位（PC 展开最小 min(350px,100%)、右侧 50px 留白）、
+ *   明细高上限 120px（.turn-plan 类名与 scrollAnchor.ts 的 250ms 滚轮连续性分层追踪绑定）。
+ * - 用户要求（OPT-034）：5 状态图标统一为无动画静态线性圆环；已完成态横线须连同 14×14px 图标、间距与文字形成连续贯穿直线，
+ *   同时保持多行折行悬挂缩进左对齐首行文字；图标本体零 padding/margin（DESIGN.md 12.1）。
+ * ============================================================ */
+.turn-plan-block {
+  width: fit-content;
+  max-width: 100%;
+  min-width: 0;
+  margin: 0;
+}
+.turn-plan-block > .turn-plan-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
+  max-width: 100%;
+  min-width: 0;
+  margin: 10px 0 4px;
+  font-size: 0.85714rem;
+  color: var(--muted);
+  line-height: 1.8;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  transition: color var(--duration-control, 150ms) ease;
+}
+.turn-plan-block > .turn-plan-title::-webkit-details-marker {
+  display: none;
+}
+.turn-plan-block > .turn-plan-title:hover {
+  color: var(--text);
+}
+.turn-plan-block > .turn-plan-title:focus-visible {
+  outline: 1px solid var(--focus-ring);
+  outline-offset: -1px;
+  border-radius: 4px;
+}
+.turn-plan-chevron {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  transition: transform var(--duration-control, 150ms) ease;
+}
+.turn-plan-block[open] .turn-plan-chevron {
+  transform: rotate(180deg);
+}
+.turn-plan-block > .turn-plan {
+  list-style: none;
+  margin: 0 0 8px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: fit-content;
+  max-width: 100%;
+  min-width: 0;
+  max-height: 120px;
+  font-size: 0.85714rem;
+  color: var(--muted);
+  line-height: 1.8;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior-x: contain;
+  overscroll-behavior-y: auto;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+@media (hover: hover) and (pointer: fine) {
+  .turn-plan-block[open] {
+    min-width: min(350px, 100%);
+  }
+  .turn-plan-block > .turn-plan {
+    min-width: 100%;
+    padding-inline-end: 50px;
+    scrollbar-width: thin;
+    scrollbar-gutter: stable;
+    -ms-overflow-style: auto;
+  }
+}
+.turn-plan-item {
+  --turn-plan-icon-size: 14px;
+  --turn-plan-icon-gap: 6px;
+  display: block;
+  padding-inline-start: calc(var(--turn-plan-icon-size) + var(--turn-plan-icon-gap));
+  text-indent: calc(-1 * (var(--turn-plan-icon-size) + var(--turn-plan-icon-gap)));
+  overflow-wrap: anywhere;
+}
+/* 间距由外层行内容器承担，SVG 图标本体保持零 padding/margin（DESIGN.md 12.1）。
+   因 Chromium 原生 text-decoration: line-through 会跳过 replaced <svg> 与右侧留白，
+   在 completed 态由外层图标槽位 ::after 绘制同色 1px 前景横线，与文字删除线严丝合缝衔接。 */
+.turn-plan-icon-slot {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  padding-inline-end: var(--turn-plan-icon-gap);
+  vertical-align: -0.17em;
+  text-indent: 0;
+}
+.turn-plan-icon {
+  display: block;
+  width: var(--turn-plan-icon-size);
+  height: var(--turn-plan-icon-size);
+  margin: 0;
+  padding: 0;
+  overflow: visible;
+}
+.turn-plan-text {
+  text-decoration: inherit;
+}
+.turn-plan-item[data-status="completed"] {
+  color: var(--muted);
+  text-decoration-line: line-through;
+  text-decoration-thickness: 1px;
+  text-decoration-color: var(--muted);
+}
+.turn-plan-item[data-status="completed"] .turn-plan-icon-slot {
+  color: var(--muted);
+}
+.turn-plan-item[data-status="completed"] .turn-plan-icon-slot::after {
+  content: "";
+  position: absolute;
+  left: 0.5px;
+  right: 0;
+  top: 50%;
+  height: 1px;
+  background: var(--muted);
+  transform: translateY(-0.75px);
+  pointer-events: none;
+}
+.turn-plan-item[data-status="inProgress"] {
+  color: var(--text);
+  font-weight: 500;
+}
+.turn-plan-item[data-status="inProgress"] .turn-plan-icon-slot {
+  color: var(--text);
+}
+.turn-plan-item[data-status="pending"] {
+  color: var(--muted);
+}
+.turn-plan-item[data-status="pending"] .turn-plan-icon-slot {
+  color: color-mix(in srgb, var(--muted) 78%, transparent);
+}
+.turn-plan-item[data-status="cancelled"] {
+  color: color-mix(in srgb, var(--muted) 82%, transparent);
+  text-decoration-line: line-through;
+  text-decoration-style: dotted;
+  text-decoration-thickness: 1px;
+  text-decoration-color: color-mix(in srgb, currentColor 70%, transparent);
+}
+.turn-plan-item[data-status="cancelled"] .turn-plan-icon-slot {
+  color: color-mix(in srgb, var(--muted) 68%, transparent);
+}
+.turn-plan-item[data-status="failed"] {
+  color: var(--danger-text);
+}
+.turn-plan-item[data-status="failed"] .turn-plan-icon-slot {
+  color: var(--danger-text);
+}
+
+:root[data-has-background="true"] .session-tools-line-gutter-track {
+  background: var(--side-tint);
+}
+
 html[data-page-hidden="true"] .session-active-rotor,
 html[data-page-hidden="true"] .session-active-halo {
   animation-play-state: paused;

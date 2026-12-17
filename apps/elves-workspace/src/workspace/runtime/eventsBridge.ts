@@ -624,10 +624,16 @@ class WorkspaceEventsBridgeImpl {
     const upsertTurn = (
       turn: ThreadTurnRecord,
       compaction?: { readonly active: boolean; readonly completed: boolean; readonly turnId: string; readonly itemId: string; readonly updatedAt: number },
+      extra?: { readonly sessionPlan?: readonly unknown[] | null },
     ) => {
-      this.threadLiveStore
-        .getState()
-        .ingestTurnsPatch(targetThreadId, { mode: "upsert", turns: [turn], ...(compaction ? { compaction } : {}), fromLiveTail: true, updatedAt: this.now() });
+      this.threadLiveStore.getState().ingestTurnsPatch(targetThreadId, {
+        mode: "upsert",
+        turns: [turn],
+        ...(compaction ? { compaction } : {}),
+        ...(extra?.sessionPlan !== undefined ? { sessionPlan: extra.sessionPlan } : {}),
+        fromLiveTail: true,
+        updatedAt: this.now(),
+      });
       touched.add("threadLive");
     };
     if (method === "turn/started" || method === "turn/completed") {
@@ -662,7 +668,12 @@ class WorkspaceEventsBridgeImpl {
     }
     if ((method === "turn/plan/updated" && Array.isArray(params.plan)) || method === "turn/diff/updated") {
       const base = getOrCreateTurn(existingTurns, turnId);
-      upsertTurn(method === "turn/plan/updated" && Array.isArray(params.plan) ? { ...base, plan: params.plan } : { ...base, diff: params.diff });
+      if (method === "turn/plan/updated" && Array.isArray(params.plan)) {
+        const isClaudeThread = targetThreadId.startsWith("claude:");
+        upsertTurn({ ...base, plan: params.plan }, undefined, isClaudeThread ? { sessionPlan: params.plan } : undefined);
+      } else {
+        upsertTurn({ ...base, diff: params.diff });
+      }
       return;
     }
     if (nativeError) {
