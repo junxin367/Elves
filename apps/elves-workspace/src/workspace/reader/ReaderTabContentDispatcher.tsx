@@ -151,6 +151,7 @@ export function ReaderTabContentDispatcher({
       return (
         <FileDetailView
           tab={tab}
+          authEpoch={store.getState().authEpoch}
           visible={visible}
           hideDetailHeader={hideDetailHeader}
           isDesktopClient={isDesktopClient}

@@ -369,6 +369,7 @@ export function FilePreviewStandaloneApp({ hostDeps = {}, initialTarget, classNa
       ) : (
         <FileDetailView
           tab={activeTab}
+          authEpoch={store.getState().authEpoch}
           visible
           isDesktopClient={isNativeDesktopClient(hostDepsRef.current)}
           allowHtmlPreview={allowHtmlPreview}

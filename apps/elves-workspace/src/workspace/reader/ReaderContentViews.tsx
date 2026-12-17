@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { formatByteSize } from "../../../../../assets/harness/format.js";
 import { formatDiffLineRangeLabel } from "../../engines/diff";
 import { MarkdownView } from "../../engines/markdown";
+import { useTextIndex } from "../../workers/document/useTextIndex";
 import { useRestoredScrollTop } from "./ReaderListViews";
 import {
   ArchiveTreePreviewer,
@@ -28,6 +29,7 @@ import {
   resolveFilePreviewKind,
   resolveRelativeFileLink,
 } from "./readerStore";
+import { useFileLineHeight } from "./useReaderHooks";
 
 export { DiffDetailView, type DiffDetailViewProps } from "./DiffDetailView";
 export { HtmlPreviewView, type HtmlPreviewViewProps } from "./HtmlPreviewView";
@@ -50,13 +52,6 @@ export interface ReaderCodeQuotePayload {
   lineRangeLabel: string;
 }
 
-const DEFAULT_FILE_READING_FONT_PX = 13;
-const FILE_CODE_LINE_HEIGHT = 1.6;
-function readFileReadingFontPx(): number {
-  if (typeof document === "undefined" || typeof getComputedStyle !== "function") return DEFAULT_FILE_READING_FONT_PX;
-  const parsed = Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--file-reading-font-size"));
-  return Number.isFinite(parsed) && parsed >= 6 && parsed <= 32 ? parsed : DEFAULT_FILE_READING_FONT_PX;
-}
 const HTML_PREVIEW_MAX_BYTES = 4 * 1024 * 1024;
 // 用户要求预览第二行更快收展：滚动距离减半为至少 80px 或一倍工具行高度；
 // 文件与变更预览共用此处，style.css 同步缩短为 .10s，短文件、缩放及内层滚动保护保持有效。
@@ -72,6 +67,7 @@ function copyTextFallback(value: string, onCopyText?: (text: string) => void) {
 
 export interface FileDetailViewProps {
   tab: ReaderTab;
+  authEpoch?: number;
   visible?: boolean;
   /** 移动端整页头栏已承载标题与刷新时隐藏桌面第 1 层详情页头 */
   hideDetailHeader?: boolean;
@@ -103,6 +99,7 @@ export interface FileDetailViewProps {
  */
 export function FileDetailView({
   tab,
+  authEpoch = 0,
   visible = true,
   hideDetailHeader = false,
   isDesktopClient = false,
@@ -192,29 +189,22 @@ export function FileDetailView({
     [fileData?.root, onOpenFileLink, tab.path],
   );
   const windowNav = useMemo(() => computeTextWindowNavigation(fileData), [fileData]);
-  const lines = useMemo(() => (fileData && isTextLike ? fileData.text.replace(/\r\n?/g, "\n").split("\n") : []), [fileData, isTextLike]);
+  const documentTarget = useMemo(
+    () => ({ authEpoch, scopeKey: tab.scopeKey, targetId: tab.id, revision: fileData?.fileVersion ?? fileData?.revision ?? "" }),
+    [authEpoch, tab.scopeKey, tab.id, fileData?.fileVersion, fileData?.revision],
+  );
+  const lines = useTextIndex(isTextLike && !showMarkdownPreview ? fileData?.text : undefined, documentTarget, visible);
+  const restoreReadingPosition = () => {
+    if (scrollRef.current && tab.scrollTop > 0) scrollRef.current.scrollTop = tab.scrollTop;
+  };
   const gutterWidthCh = Math.max(3, String(Math.max(1, lines.length)).length + 1);
-  const widestLineText = useMemo(() => {
-    if (!isTextLike || showMarkdownPreview || tab.wrapLines) return "";
-    let widest = "";
-    for (const line of lines) {
-      if (line.length > widest.length) widest = line;
-    }
-    return widest;
-  }, [isTextLike, lines, showMarkdownPreview, tab.wrapLines]);
+  const widestLineText = tab.wrapLines ? "" : lines.get(lines.widest);
 
-  const [fileReadingFontPx, setFileReadingFontPx] = useState<number>(() => readFileReadingFontPx());
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const sync = () => setFileReadingFontPx(readFileReadingFontPx());
-    window.addEventListener("elves-appearance-changed", sync);
-    return () => window.removeEventListener("elves-appearance-changed", sync);
-  }, []);
-
+  const lineHeight = useFileLineHeight();
   const codeLineVirtualizer = useVirtualizer({
     count: !isTextLike || showMarkdownPreview ? 0 : lines.length,
     getScrollElement: () => scrollRef.current,
-    estimateSize: () => Math.max(12, Math.ceil(fileReadingFontPx * FILE_CODE_LINE_HEIGHT)),
+    estimateSize: () => lineHeight,
     getItemKey: idx => `${tab.id}:L${idx + 1}`,
     overscan: 20,
   });
@@ -227,7 +217,7 @@ export function FileDetailView({
     if (isTextLike && !showMarkdownPreview) {
       codeLineVirtualizer.measure();
     }
-  }, [codeLineVirtualizer, fileReadingFontPx, isTextLike, showMarkdownPreview, tab.wrapLines, showLineNumbers, tab.id, fileData?.text]);
+  }, [codeLineVirtualizer, lineHeight, isTextLike, showMarkdownPreview, tab.wrapLines, showLineNumbers, tab.id, fileData?.text, lines.length]);
 
   useEffect(() => {
     if (!tab.line || !isTextLike || showMarkdownPreview || lines.length === 0) return;
@@ -584,6 +574,9 @@ export function FileDetailView({
               <MarkdownView
                 text={fileData.text}
                 fileDocument
+                documentTarget={documentTarget}
+                documentVisible={visible}
+                onDocumentReady={restoreReadingPosition}
                 onOpenFileLink={handleOpenMarkdownFileLink}
                 onPreviewMedia={target =>
                   setMarkdownLightbox({ open: true, src: target.src, alt: target.alt || tab.path, isDiagram: target.kind === "mermaid" })
@@ -616,7 +609,7 @@ export function FileDetailView({
               ) : null}
               {codeLineVirtualizer.getVirtualItems().map(virtualRow => {
                 const lineNo = virtualRow.index + 1;
-                const lineText = lines[virtualRow.index] ?? "";
+                const lineText = lines.get(virtualRow.index);
                 const isTargetLine = tab.line === lineNo && windowNav.isAtStart;
                 const linePrefix = windowNav.enabled && !windowNav.isAtStart ? `+${lineNo}` : String(lineNo);
                 return (

@@ -1,7 +1,7 @@
 import { Badge, Button, Icon, StateBlock, StateStage, cn, copyText as copyClipboardText } from "@elves/ui";
 import { useMemo, useState } from "react";
 import { formatByteSize } from "../../../../../assets/harness/format.js";
-import { type DiffSelectionQuotePayload, VirtualizedDiffView, countPierreDiffStats } from "../../engines/diff";
+import { type DiffSelectionQuotePayload, VirtualizedDiffView, countPierreDiffStats, parsePierrePatchFiles } from "../../engines/diff";
 import { guardDiffTextLimit, isDiffContentMatchingTab } from "./changesModels";
 import { ImageDiffPreviewer } from "./RichFilePreviewers";
 import {
@@ -68,6 +68,11 @@ export function DiffDetailView({
     () => (diffData && !isImageDiff && !isBinaryOrUnsupported ? guardDiffTextLimit(diffData) : null),
     [diffData, isBinaryOrUnsupported, isImageDiff],
   );
+  // 正文和统计只解析一次；正文仍展示首文件，缺少后端计数时按全部文件汇总。
+  const files = useMemo(
+    () => (guardedText?.diffText ? parsePierrePatchFiles(guardedText.diffText, effectiveFilePath) : []),
+    [guardedText?.diffText, effectiveFilePath],
+  );
   const computedStats = useMemo(() => {
     if (!diffData || isImageDiff || isBinaryOrUnsupported) return null;
     if (typeof diffData.additions === "number" || typeof diffData.deletions === "number") {
@@ -76,9 +81,8 @@ export function DiffDetailView({
         deletions: typeof diffData.deletions === "number" ? diffData.deletions : 0,
       };
     }
-    if (!guardedText?.diffText) return null;
-    return countPierreDiffStats(guardedText.diffText, effectiveFilePath);
-  }, [diffData, effectiveFilePath, guardedText, isBinaryOrUnsupported, isImageDiff]);
+    return countPierreDiffStats(files);
+  }, [diffData, files, isBinaryOrUnsupported, isImageDiff]);
 
   const handleCopyPath = () => {
     if (!effectiveFilePath) return;
@@ -271,6 +275,7 @@ export function DiffDetailView({
             repository={tab.repository}
             sourceThreadId={tab.sourceThreadId}
             diffText={guardedText?.diffText ?? diffData.diffText}
+            fileDiff={files[0] ?? null}
             wrapLines={tab.wrapLines}
             targetLine={tab.line}
             onQuoteSelection={onQuoteSelection}

@@ -922,6 +922,7 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
   }
 
   return {
+    renderFileToken: (id, token, links) => buildBlockFromMarkedToken(id, token, links, renderer, remoteImages, renderOptions, null),
     update,
     beginLongParse,
     stepLongParse,

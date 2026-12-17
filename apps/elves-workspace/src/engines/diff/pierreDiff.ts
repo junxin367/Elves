@@ -290,8 +290,7 @@ export function buildPierreUnifiedDiffView(fileDiff: FileDiffMetadata): PierreUn
 /**
  * 通过 @pierre/diffs parsePatchFiles 汇总文本差异的增删行数（供 Elves 侧变更标签页头部展示）。
  */
-export function countPierreDiffStats(diffText: string, filePath?: string): { readonly additions: number; readonly deletions: number } | null {
-  const files = parsePierrePatchFiles(diffText, filePath);
+export function countPierreDiffStats(files: readonly FileDiffMetadata[]): { readonly additions: number; readonly deletions: number } | null {
   if (files.length === 0) return null;
   let additions = 0;
   let deletions = 0;

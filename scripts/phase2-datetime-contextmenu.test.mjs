@@ -573,6 +573,22 @@ test("W-26 统一剪贴板模块（lib/clipboard.ts）：完整导出、降级�
   assert.equal(typeof clipboardLib.copyRichContent, "function");
   assert.equal(typeof clipboardLib.serializeRichSkillSelection, "function");
   assert.equal(typeof clipboardLib.copyImage, "function");
+  assert.equal(typeof clipboardLib.setClipboardImageConverter, "function");
+  const calls = [];
+  clipboardLib.setClipboardImageConverter(async blob => {
+    calls.push(blob.type);
+    return new Blob(["converted"], { type: "image/png" });
+  });
+  try {
+    const png = await clipboardLib.imageBlob({ src: "data:image/png;base64,YQ==" });
+    const jpg = await clipboardLib.imageBlob({ src: "data:image/jpeg;base64,Yg==" });
+    assert.equal(await png.text(), "a");
+    assert.equal(await jpg.text(), "converted");
+    assert.deepEqual(calls, ["image/jpeg"]);
+    await assert.rejects(clipboardLib.imageBlob({ src: "data:text/plain,bad" }), /不是图片/);
+  } finally {
+    clipboardLib.setClipboardImageConverter(undefined);
+  }
   assert.equal(typeof clipboardLib.readClipboardText, "function");
   assert.equal(typeof clipboardLib.readClipboardContent, "function");
 

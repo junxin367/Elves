@@ -26,6 +26,27 @@ import {
   normalizeReaderPath,
 } from "./readerStore";
 
+const DEFAULT_FILE_READING_FONT_PX = 13;
+const FILE_CODE_LINE_HEIGHT = 1.6;
+
+function readFileReadingFontPx(): number {
+  if (typeof document === "undefined" || typeof getComputedStyle !== "function") return DEFAULT_FILE_READING_FONT_PX;
+  const parsed = Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--file-reading-font-size"));
+  return Number.isFinite(parsed) && parsed >= 6 && parsed <= 32 ? parsed : DEFAULT_FILE_READING_FONT_PX;
+}
+
+// 文件源码的虚拟行高与现有 1.6 倍行距保持一致，外观变化只重测布局，不重建文本索引。
+export function useFileLineHeight() {
+  const [fontPx, setFontPx] = useState(readFileReadingFontPx);
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const sync = () => setFontPx(readFileReadingFontPx());
+    window.addEventListener("elves-appearance-changed", sync);
+    return () => window.removeEventListener("elves-appearance-changed", sync);
+  }, []);
+  return Math.max(12, Math.ceil(fontPx * FILE_CODE_LINE_HEIGHT));
+}
+
 export interface ReaderScopedLoadContext {
   readonly scopeKey: string;
   readonly authEpoch: number;

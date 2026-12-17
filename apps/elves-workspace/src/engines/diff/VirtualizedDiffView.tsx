@@ -18,7 +18,7 @@ import {
   resolveShadowSelectionAnchor,
 } from "./diffQuoteSelection";
 import { ELVES_PIERRE_DIFF_METRICS, buildPierreUnifiedDiffView, createElvesPierreDiffOptions, parsePierreFileDiff } from "./pierreDiff";
-import { getElvesPierreWorkerPool } from "./pierreWorkerPool";
+import { acquirePierrePool } from "./pierreWorkerPool";
 import "./pierreDiff.css";
 
 export interface VirtualizedDiffViewProps {
@@ -153,11 +153,27 @@ export function VirtualizedDiffView({
 
   const hasRenderableDiff = Boolean(resolvedFileDiff && resolvedFileDiff.hunks.length > 0);
   const fileIdentityKey = hasRenderableDiff ? `${repository}\0${section}\0${filePath}` : "";
+  const [pool, setPool] = useState<Awaited<ReturnType<typeof acquirePierrePool>["ready"]> | null>(null);
+  useEffect(() => {
+    if (!hasRenderableDiff) {
+      setPool(null);
+      return;
+    }
+    let active = true;
+    const lease = acquirePierrePool();
+    void lease.ready.then(result => {
+      if (active) setPool(result);
+    });
+    return () => {
+      active = false;
+      lease.release();
+    };
+  }, [hasRenderableDiff]);
 
   // 初始化并托管 @pierre/diffs Virtualizer + VirtualizedFileDiff 生命周期（接入库自带 Worker 池）；
   // 按文件目标键隔离实例，切文件时重置滚动位置并杜绝跨文件 scrollFix 误跳，同文件切换换行/主题保持增量更新。
   useEffect(() => {
-    if (!fileIdentityKey || typeof document === "undefined") return;
+    if (!fileIdentityKey || pool === null || typeof document === "undefined") return;
     const scroller = scrollerRef.current;
     const content = contentRef.current;
     if (!scroller || !content) return;
@@ -180,8 +196,7 @@ export function VirtualizedDiffView({
     virtualizer.setup(scroller, content);
     virtualizerRef.current = virtualizer;
 
-    const workerPool = getElvesPierreWorkerPool();
-    const instance = new VirtualizedFileDiff(latestOptionsRef.current, virtualizer, ELVES_PIERRE_DIFF_METRICS, workerPool);
+    const instance = new VirtualizedFileDiff(latestOptionsRef.current, virtualizer, ELVES_PIERRE_DIFF_METRICS, pool);
     instanceRef.current = instance;
 
     return () => {
@@ -193,7 +208,7 @@ export function VirtualizedDiffView({
       diffsHostRef.current = null;
       selectionAnchorRef.current = null;
     };
-  }, [fileIdentityKey]);
+  }, [fileIdentityKey, pool]);
 
   // 同步宿主元素上的 OPT-011 引用元数据属性，绝不丢失或串位
   useEffect(() => {
@@ -214,7 +229,7 @@ export function VirtualizedDiffView({
       fileDiff: resolvedFileDiff,
       fileContainer: hostEl,
     });
-  }, [fileIdentityKey, pierreOptions, resolvedFileDiff]);
+  }, [fileIdentityKey, pierreOptions, resolvedFileDiff, pool]);
 
   // 可选目标行跳转（对齐旧版 scrollDiffToLine）
   useEffect(() => {
@@ -223,7 +238,7 @@ export function VirtualizedDiffView({
     instance.scrollToLine(targetLine, "center", () => {
       // 滚动完成或被用户交互接管时无需额外动作
     });
-  }, [resolvedFileDiff, targetLine]);
+  }, [resolvedFileDiff, targetLine, pool]);
 
   const emitSelectionQuote = useCallback(() => {
     if (!onQuoteSelection || typeof window === "undefined") return;

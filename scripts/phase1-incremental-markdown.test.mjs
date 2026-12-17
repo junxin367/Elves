@@ -797,7 +797,8 @@ test("5. 文件预览（OPT-029）：大 Markdown 文件分段解析与 6072e9be
   assert.match(mdViewSrc, /beginLongParse/, "MarkdownView 必须对大 Markdown 文件启用分段解析");
 
   const readerModelsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/readerModels.ts"), "utf8");
-  assert.match(readerModelsSrc, /256\s*\*\s*1024|textWindow/, "文件预览前端必须保留 textWindow 256 KiB 规则");
+  assert.match(readerModelsSrc, /computeTextWindowNavigation[\s\S]*fileData\.windowStart[\s\S]*fileData\.windowEnd/, "前端必须按后端 textWindow 窗口坐标导航");
+  assert.match(mdViewSrc, /WorkerDocument/, "大文件应按视口读取 Worker 分词结果，保留无 Worker 分段路径");
   const backendWorkspaceSrc = readFileSync(path.join(REPO_ROOT, "crates/elves-harness/src/workspace.rs"), "utf8");
   assert.match(backendWorkspaceSrc, /MAX_TEXT_BYTES:\s*usize\s*=\s*4\s*\*\s*1024\s*\*\s*1024/, "后端大 Markdown 文件预览必须保留 4 MiB 上限");
   const backendPreviewModSrc = readFileSync(path.join(REPO_ROOT, "crates/elves-harness/src/workspace/preview/mod.rs"), "utf8");

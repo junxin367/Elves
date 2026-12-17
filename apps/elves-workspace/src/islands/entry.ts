@@ -1,5 +1,7 @@
 import "../styles/workspace-app.css";
-import { registerOverlayObserver } from "@elves/ui";
+import { registerOverlayObserver, setClipboardImageConverter } from "@elves/ui";
+import { convertImage } from "../workers/image/convertImage";
+import { installWorkerLifecycle, workerRuntime } from "../workers/runtime/workerRuntime";
 import * as workspaceEngines from "../engines/index";
 import { installThemeObserver, workspaceStores } from "../stores/index";
 import { createProseMirrorPromptEditor } from "../workspace/conversation/prosemirrorPromptBridge";
@@ -32,6 +34,8 @@ registerOverlayObserver({
 
 // 在浏览器宿主导入工作区 Islands 入口时自动启动文档级主题与交互模态观察器
 if (typeof document !== "undefined" && typeof window !== "undefined") {
+  installWorkerLifecycle();
+  setClipboardImageConverter(convertImage, () => workerRuntime.signal);
   installThemeObserver();
 }
 

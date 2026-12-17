@@ -1,5 +1,6 @@
 // Elves NSH 5 算法增量 Markdown 引擎核心类型定义（零 DOM 依赖；建于 marked@18.1.1 + dompurify@3.4.17 之上）
 
+import type { Token } from "marked";
 import type { RemoteImageAssetLike, RemoteVideoAssetLike } from "./attachments";
 import type {
   CreateDOMPurifyFn,
@@ -173,6 +174,7 @@ export interface LongDocumentParseProgress {
 }
 
 export interface IncrementalMarkdownEngine {
+  renderFileToken(id: string, token: Token, links: Record<string, { href: string | null; title: string | null }>): MarkdownBlock;
   update(nextText: string, options?: IncrementalUpdateOptions): IncrementalMarkdownSnapshot;
   /** 供大 Markdown 文件（OPT-029 fileDocument:true）按安全空行分片分段解析首屏与后续块 */
   beginLongParse(fullText: string, chunkSizeChars?: number): LongDocumentParseProgress;

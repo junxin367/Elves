@@ -542,8 +542,9 @@ test("测试 1：@pierre/diffs@1.7.3 对 3 份本仓库真实提交样本（约 
   const bareParsed = parsePierrePatchFiles(bareHunkDiff, "src/bare.ts");
   assert.equal(bareParsed.length, 1);
   assert.equal(bareParsed[0].name, "src/bare.ts");
-  assert.equal(countPierreDiffStats(bareHunkDiff, "src/bare.ts")?.additions, 1);
-  assert.equal(countPierreDiffStats(bareHunkDiff, "src/bare.ts")?.deletions, 1);
+  assert.deepEqual(countPierreDiffStats(bareParsed), { additions: 1, deletions: 1 });
+  assert.deepEqual(countPierreDiffStats([...bareParsed, ...bareParsed]), { additions: 2, deletions: 2 });
+  assert.equal(countPierreDiffStats([]), null);
 });
 
 test("测试 2：OPT-011 Shadow DOM 选区引用（单行、多行、跨差异块、中文、超出视口）与旧版 extractSelectionQuote 100% 逐字一致", async () => {
@@ -1104,7 +1105,10 @@ test("测试 4：Elves 侧 Diff 保留能力（4 MiB 上限、切文件/工作�
   assert.match(diffViewSrc, /dataset\.quoteSourceThreadId/);
   assert.doesNotMatch(diffViewSrc, /DiffViewMode|data-diff-mode|diffStyle:\s*["']split["']/);
 
-  const viewsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/ReaderContentViews.tsx"), "utf8");
+  const viewsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/DiffDetailView.tsx"), "utf8");
+  assert.equal(viewsSrc.match(/parsePierrePatchFiles\(/g)?.length, 1);
+  assert.match(viewsSrc, /fileDiff=\{files\[0\] \?\? null\}/);
+  assert.match(viewsSrc, /typeof diffData\.additions[\s\S]*countPierreDiffStats\(files\)/);
   assert.match(viewsSrc, /session-tools-additions/);
   assert.match(viewsSrc, /session-tools-deletions/);
   assert.match(viewsSrc, /session-tools-diff-skeleton/);

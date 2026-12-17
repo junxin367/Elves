@@ -7,6 +7,8 @@
 
 import { ContextMenu, type ContextMenuItem, type ContextMenuPoint, Icon, type IconName, copyImage } from "@elves/ui";
 import { memo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { WorkerDocument } from "../../workers/document/WorkerDocument";
+import { type ComputeTarget, workerRuntime } from "../../workers/runtime/workerRuntime";
 import { SharedImageLightbox, SharedVideoLightbox } from "../../workspace/media";
 import {
   type ShikiCodeHighlightState,
@@ -83,6 +85,9 @@ export interface MarkdownViewProps {
   readonly onCopyImageStatus?: (result: CopyImageResult) => void;
   readonly userMessage?: boolean;
   readonly fileDocument?: boolean;
+  readonly documentTarget?: ComputeTarget;
+  readonly documentVisible?: boolean;
+  readonly onDocumentReady?: () => void;
   readonly breaks?: boolean;
   readonly skills?: readonly SkillDescriptorLike[];
   readonly slashSkills?: readonly SkillDescriptorLike[];
@@ -272,10 +277,14 @@ function flattenBucketsLines(buckets: readonly CodeLineBucket[]): string[] {
  * - 仅在语言非空且 Shiki 支持时按需加载语法并按每行 grammarState 增量续高亮（单帧 2ms 预算 + rAF）；
  * - 仅重绘发生变更或刚补色的分桶 <span>，流式输出几乎只更新 tail <span>，完好保护前序选区与横向滚动。
  */
+let highlightSequence = 0;
+
 const CodePreBucketsView = memo(function CodePreBucketsView({ block, frameBudgetMs }: { readonly block: CodeMarkdownBlock; readonly frameBudgetMs: number }) {
   const shikiLang = useMemo(() => normalizeShikiLanguage(block.rawLanguage), [block.rawLanguage]);
   const [highlightState, setHighlightState] = useState<ShikiCodeHighlightState | null>(null);
   const [langReady, setLangReady] = useState(false);
+  // 至少一个完整的 256 行大桶才值得冷启动；流式已有语法状态时继续增量，不重做前缀。
+  const workerLines = block.closed && block.codeParts.majorBuckets.length && typeof Worker === "function" ? block.committedLines : null;
 
   const majorSpanRef = useRef<HTMLSpanElement | null>(null);
   const minorSpanRef = useRef<HTMLSpanElement | null>(null);
@@ -320,14 +329,30 @@ const CodePreBucketsView = memo(function CodePreBucketsView({ block, frameBudget
       return;
     }
     ensureHighlightAdoptedStyleSheet();
-    void ensureShikiLanguageLoaded(block.rawLanguage).then(loaded => {
-      if (!active) return;
-      setLangReady(Boolean(loaded));
-    });
+    const controller = new AbortController();
+    const loadLocal = () =>
+      void ensureShikiLanguageLoaded(block.rawLanguage).then(loaded => {
+        if (!active) return;
+        setLangReady(Boolean(loaded));
+      });
+    if (workerLines && !hlStateRef.current) {
+      const target = { authEpoch: workerRuntime.authEpoch, scopeKey: "code", targetId: String(++highlightSequence), revision: block.id };
+      setLangReady(false);
+      setHighlightState(null);
+      void workerRuntime.run<ShikiCodeHighlightState>("highlight", target, 1, { lines: workerLines, language: shikiLang }, controller.signal).then(
+        result => {
+          if (active) setHighlightState(result);
+        },
+        error => {
+          if (active && error.name !== "AbortError") loadLocal();
+        },
+      );
+    } else loadLocal();
     return () => {
       active = false;
+      controller.abort();
     };
-  }, [block.rawLanguage, shikiLang]);
+  }, [block.rawLanguage, shikiLang, workerLines, block.id]);
 
   // 增量 Shiki 分词（仅处理已收换行的 committedLines，单帧超 2ms 让出并经 rAF 续跑）
   useEffect(() => {
@@ -335,7 +360,9 @@ const CodePreBucketsView = memo(function CodePreBucketsView({ block, frameBudget
     const scheduler = schedulerRef.current;
     if (!scheduler) return;
 
+    let active = true;
     const runStep = () => {
+      if (!active) return;
       const next = advanceIncrementalShikiHighlight(block.committedLines, block.rawLanguage, hlStateRef.current, {
         budgetMs: frameBudgetMs,
       });
@@ -359,6 +386,9 @@ const CodePreBucketsView = memo(function CodePreBucketsView({ block, frameBudget
     if (!synced) {
       scheduler.schedule(runStep, `shiki-hl:${block.id}`);
     }
+    return () => {
+      active = false;
+    };
   }, [block.committedLines, block.id, block.rawLanguage, frameBudgetMs, langReady, shikiLang]);
 
   // 将 256 行 / 16 行 / 尾部余行增量写入三个分桶 <span>（纯 DOM API，仅触碰变更段）
@@ -863,24 +893,9 @@ function mergeRemoteImages(
   return base;
 }
 
-/**
- * Elves 增量 Markdown 渲染主视图组件。
- */
-export function MarkdownView({
+function useMarkdownContent({
   text,
   streaming = false,
-  className,
-  onCopyCode,
-  onOpenFileLink,
-  onOpenBrowser,
-  getFileMenuOptions,
-  openFileContextMenu,
-  onLocalFileContextMenu,
-  prefetchFileContextMenu,
-  renderMermaidBlock,
-  onPreviewMedia,
-  onPreviewVideo,
-  onCopyImageStatus,
   userMessage = false,
   fileDocument = false,
   skills,
@@ -932,6 +947,17 @@ export function MarkdownView({
     [userMessage, fileDocument, skills, slashSkills, skillLink, mergedRemoteImages, remoteVideos, inlineQuotes, verifyImplicitFileRefs, resolveImplicitFileRef],
   );
 
+  const [workerFailed, setWorkerFailed] = useState(false);
+  const failDocument = useCallback(() => setWorkerFailed(true), []);
+  // 只迁移文件预览；聊天、流式和明确禁用视口挂载的调用保留原增量引擎。
+  const useDocumentWorker =
+    fileDocument &&
+    !userMessage &&
+    !streaming &&
+    viewportMount !== false &&
+    text.length > LONG_FILE_PARSE_THRESHOLD_CHARS &&
+    !workerFailed &&
+    typeof Worker === "function";
   // 单一惰性初始化：首次挂载仅创建一个引擎并产出首帧快照，后续由 engineRef 直接复用
   const [initialBoot] = useState<{
     readonly signature: string;
@@ -940,6 +966,7 @@ export function MarkdownView({
     readonly longPending: boolean;
   }>(() => {
     const engine = createEngine();
+    if (useDocumentWorker) return { signature: configSignature, engine, snapshot: engine.getSnapshot(), longPending: false };
     if (fileDocument && !streaming && text.length > LONG_FILE_PARSE_THRESHOLD_CHARS) {
       const progress = engine.beginLongParse(text);
       return { signature: configSignature, engine, snapshot: progress.snapshot, longPending: !progress.done };
@@ -948,13 +975,13 @@ export function MarkdownView({
   });
 
   const engineRef = useRef<IncrementalMarkdownEngine>(initialBoot.engine);
+  const fileEngine = useMemo(
+    () => (useDocumentWorker ? (initialBoot.signature === configSignature ? initialBoot.engine : createEngine()) : null),
+    [configSignature, createEngine, initialBoot, useDocumentWorker],
+  );
   const engineSignatureRef = useRef<string>(initialBoot.signature);
   const schedulerRef = useRef<FrameBudgetScheduler | null>(null);
   const [snapshot, setSnapshot] = useState<IncrementalMarkdownSnapshot>(initialBoot.snapshot);
-
-  const [contextMenuState, setContextMenuState] = useState<ActiveContextMenuState | null>(null);
-  const [previewTarget, setPreviewTarget] = useState<MediaPreviewTarget | null>(null);
-  const [videoPreviewTarget, setVideoPreviewTarget] = useState<MarkdownVideoPreviewTarget | null>(null);
 
   useEffect(() => {
     const scheduler = new FrameBudgetScheduler({ frameBudgetMs });
@@ -966,6 +993,7 @@ export function MarkdownView({
   }, [frameBudgetMs]);
 
   useEffect(() => {
+    if (useDocumentWorker) return;
     let active = true;
     const scheduler = schedulerRef.current;
     let engine = engineRef.current;
@@ -1021,7 +1049,37 @@ export function MarkdownView({
     return () => {
       active = false;
     };
-  }, [configSignature, createEngine, fileDocument, frameBudgetMs, streaming, text]);
+  }, [configSignature, createEngine, fileDocument, frameBudgetMs, streaming, text, useDocumentWorker]);
+
+  return { fileEngine, snapshot, failDocument, frameBudgetMs, fileDocument };
+}
+
+/** Elves 增量 Markdown 视图：保留交互、DOM 与安全净化的主线程边界。 */
+export function MarkdownView(props: MarkdownViewProps) {
+  const { fileEngine, snapshot, failDocument, frameBudgetMs, fileDocument } = useMarkdownContent(props);
+  const {
+    text,
+    streaming = false,
+    className,
+    onCopyCode,
+    onOpenFileLink,
+    onOpenBrowser,
+    getFileMenuOptions,
+    openFileContextMenu,
+    onLocalFileContextMenu,
+    prefetchFileContextMenu,
+    renderMermaidBlock,
+    onPreviewMedia,
+    onPreviewVideo,
+    onCopyImageStatus,
+    documentTarget,
+    documentVisible = true,
+    onDocumentReady,
+    viewportMount,
+  } = props;
+  const [contextMenuState, setContextMenuState] = useState<ActiveContextMenuState | null>(null);
+  const [previewTarget, setPreviewTarget] = useState<MediaPreviewTarget | null>(null);
+  const [videoPreviewTarget, setVideoPreviewTarget] = useState<MarkdownVideoPreviewTarget | null>(null);
 
   const openManagedContextMenu = useCallback(
     (anchor: ContextMenuPoint, items: readonly ContextMenuItem[], ariaLabel: string, minWidth = COMPACT_MEDIA_MENU_MIN_WIDTH) => {
@@ -1116,12 +1174,26 @@ export function MarkdownView({
 
   return (
     <div className={rootClassName} data-streaming={streaming ? "true" : undefined} data-file-document={fileDocument ? "true" : undefined}>
-      {snapshot.blocks.map((block, index) =>
-        useViewportMounting ? (
-          <ViewportMountedBlock key={block.id} block={block} eager={index < VIEWPORT_EAGER_BLOCKS} callbacks={callbacks} />
-        ) : (
-          <MarkdownBlockView key={block.id} block={block} callbacks={callbacks} />
-        ),
+      {fileEngine ? (
+        <WorkerDocument
+          text={text}
+          target={documentTarget}
+          visible={documentVisible}
+          engine={fileEngine}
+          pageSize={VIEWPORT_EAGER_BLOCKS}
+          margin={VIEWPORT_OBSERVER_ROOT_MARGIN}
+          onFailure={failDocument}
+          onReady={onDocumentReady}
+          renderBlock={block => <ViewportMountedBlock key={block.id} block={block} eager callbacks={callbacks} />}
+        />
+      ) : (
+        snapshot.blocks.map((block, index) =>
+          useViewportMounting ? (
+            <ViewportMountedBlock key={block.id} block={block} eager={index < VIEWPORT_EAGER_BLOCKS} callbacks={callbacks} />
+          ) : (
+            <MarkdownBlockView key={block.id} block={block} callbacks={callbacks} />
+          ),
+        )
       )}
 
       {contextMenuState ? (

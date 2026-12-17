@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { workerRuntime } from "../../workers/runtime/workerRuntime";
 import { clampReaderWidth, normalizeScopeKey, sanitizeOptionalId } from "./readerModels";
 import {
   type CloseTabMode,
@@ -92,6 +93,7 @@ export function createReaderStore(storeOptions: CreateReaderStoreOptions = {}): 
     };
 
     const performResetAllSessions = (nextAuthEpoch?: number) => {
+      workerRuntime.reset();
       const currentState = get();
       const currentEpoch = currentState.authEpoch;
       const resolvedEpoch =
@@ -583,6 +585,7 @@ export function createReaderStore(storeOptions: CreateReaderStoreOptions = {}): 
       resetAllSessions: nextAuthEpoch => performResetAllSessions(nextAuthEpoch),
 
       disposeAllSessions: () => {
+        workerRuntime.reset();
         const currentState = get();
         const nextEpoch = currentState.authEpoch + 1;
         const abortedRequests = registry.clearAll("reader-disposed-all");

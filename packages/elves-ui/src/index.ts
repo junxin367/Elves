@@ -31,6 +31,7 @@ export {
   readClipboardText,
   serializeRichSkillSelection,
   setClipboardNotifier,
+  setClipboardImageConverter,
   type ClipboardContentReadResult,
   type ClipboardImageLike,
   type ClipboardImageTarget,

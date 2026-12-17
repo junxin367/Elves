@@ -233,6 +233,9 @@ export default defineConfig({
       input: {
         "workspace-islands": resolve(WORKSPACE_ROOT, "src/islands/entry.ts"),
         "pierre-diff-worker": PIERRE_DIFF_WORKER_ENTRY,
+        "document-worker": resolve(WORKSPACE_ROOT, "src/workers/document/document.worker.ts"),
+        "image-worker": resolve(WORKSPACE_ROOT, "src/workers/image/image.worker.ts"),
+        "highlight-worker": resolve(WORKSPACE_ROOT, "src/workers/highlight/highlight.worker.ts"),
       },
       // 保留入口 ESM 命名导出（mountIsland / registerIsland / getRegisteredIslandIds / workspaceStores），供 Vanilla 宿主按需 import
       preserveEntrySignatures: "exports-only",
@@ -242,6 +245,9 @@ export default defineConfig({
         chunkFileNames: "chunks/[name]-[hash].js",
         codeSplitting: {
           groups: [
+            // 文档线程不得因编辑器也使用 Markdown 而连带加载 React、媒体和输入区组件。
+            { name: "markdown-core", test: /[\\/]markdown[\\/]markdownRenderer\.ts$/, priority: 35 },
+            { name: "highlight-core", test: /[\\/]highlight[\\/]sharedHighlighter\.ts$/, priority: 34 },
             { name: "vendor-react", test: /[\\/]node_modules[\\/](?:react|react-dom|scheduler)[\\/]/, priority: 30 },
             { name: "vendor-baseui", test: /[\\/]node_modules[\\/](?:@base-ui|@floating-ui)[\\/]/, priority: 20 },
             { name: "workspace-media", test: /[\\/]workspace[\\/]media[\\/]/, priority: 18 },

@@ -65,6 +65,19 @@ flowchart TB
 5. **严格 CSP 与懒加载拆包**：`apps/elves-workspace` 构建产物遵守严格脚本 CSP（`script-src 'self'`、`worker-src 'self'`、`object-src 'none'`、`base-uri 'none'`，无内联脚本、无 `eval`；样式侧按用户 D8 选项 A 决策放开 `style-src-attr 'unsafe-inline'` 与 `style-src-elem 'self' 'unsafe-inline'` 以支持 `@pierre/diffs@1.7.3` Shadow DOM 词法颜色变量，Markdown 侧仍只用类名加样式表而不输出行内 `style`），由 Vite/Rolldown 按需拆分为基础壳、会话、阅读器、设置、远程会话、Markdown、Diff、虚拟列表等分包；`assets/harness/index.html` 仅预加载首屏静态闭包的必要核心模块，重型功能与引擎（ProseMirror、Mermaid、Shiki 语言包、Diff Worker 池）均按需懒加载。
 6. **单源样式令牌与 CSS 分层**：全站主题与基础令牌定义在 `assets/harness/styles/tokens.css` 与 `assets/harness/themes/*.json`，经 `assets/harness/features/appearance/apply.js` 写入派生变量；手写 CSS 遵循七层 `@layer`（`reset, tokens, base, components, layout, features, overrides`），保持手写样式零 `!important`。
 
+## 工作区计算线程
+
+`apps/elves-workspace/src/workers/runtime/` 只调度本地计算。桌面页最多 4 个线程，移动页最多 2 个；支持 Web Locks 时同源窗口共享编号槽位，否则仅限本页。无可用槽位或线程异常时使用原有本地路径。实时连接 `events-worker.js` 和静态资源 `sw.js` 独立管理，不接收计算任务。
+
+| 类别 | 触发条件与约束 | 空闲回收 |
+| --- | --- | --- |
+| Highlight | Diff 使用 Pierre 自有队列，闭合且至少一个 256 行大桶的 Markdown 代码块可复用现有 Shiki 算法；两者合计桌面最多 2 个、移动最多 1 个。已有流式高亮状态继续增量处理 | 60 秒，Diff 从最后一个视图卸载起算 |
+| Document | 非流式文件预览超过 32 Ki 字符时按整份文件分词，每页 30 块，主线程按视口净化、渲染；已加载文本达到 128 Ki 字符时返回行偏移。单线程只驻留一份 Markdown 索引 | 60 秒 |
+| Image | 复制原图时单线程串行转换为 PNG；PNG 原样、SVG 沿用 Image 路径，不改上传与 Rust 缩略图 | 30 秒 |
+| Data | 仅作为缓存序列化候选；当前不创建线程，不改变同步缓存语义 | 不适用 |
+
+优先级从高到低为用户操作和首屏、当前视口、预读、后台缓存。任务绑定授权代次、原会话或新建项目、目标和版本。隐藏后停止预读，关闭标签释放文档，切换授权与关闭页面清理计算资源；指标只记次数和耗时，不记正文和路径。
+
 ## 统一导航与独立代理管理器
 
 主导航由 `apps/elves-workspace/src/workspace/shell/MainNavigation.tsx` 与 `MobileBottomNav.tsx` 按[主导航规范](../core/product-behavior.md#统一左侧主导航)渲染，本机入口固定为会话、远程会话，网页/PWA/Android 仅显示会话入口；**主导航切换时通过 `hidden` + `inert` 隐藏而不销毁会话 DOM**（`WorkspaceApp.tsx`），保活草稿与侧边 HTML iframe。Harness 不创建管理 iframe，也不加载 `/management/` 资源；渠道管理、本地代理和上下文压缩由 `apps/elves-manager/src-tauri/` 的独立 Tauri 窗口提供。

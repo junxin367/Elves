@@ -511,7 +511,21 @@ async function rasterizeViaImage(blob: Blob, sourceDataUrl = ""): Promise<Blob> 
   });
 }
 
-async function imageBlob(image: ClipboardImageTarget, resolveImageCandidates?: (source: string) => ReadonlyArray<string>): Promise<Blob> {
+type ImageConverter = (blob: Blob, signal?: AbortSignal) => Promise<Blob | undefined>;
+let imageConverter: ImageConverter | undefined;
+let currentSignal: (() => AbortSignal) | undefined;
+
+export function setClipboardImageConverter(converter?: ImageConverter, signal?: () => AbortSignal) {
+  imageConverter = converter;
+  currentSignal = signal;
+}
+
+export async function imageBlob(
+  image: ClipboardImageTarget,
+  resolveImageCandidates?: (source: string) => ReadonlyArray<string>,
+  signal = currentSignal?.(),
+): Promise<Blob> {
+  signal?.throwIfAborted();
   const target = image as ClipboardImageLike | null | undefined;
   const source =
     target?.originalImageSource || target?.getAttribute?.("data-remote-media") || target?.currentSrc || target?.getAttribute?.("src") || target?.src;
@@ -527,6 +541,7 @@ async function imageBlob(image: ClipboardImageTarget, resolveImageCandidates?: (
     for (const candidate of candidates) {
       try {
         const response = await fetch(candidate, {
+          signal,
           cache: "no-store",
           credentials: "include",
           redirect: "error",
@@ -535,17 +550,24 @@ async function imageBlob(image: ClipboardImageTarget, resolveImageCandidates?: (
         blob = await response.blob();
         break;
       } catch (error) {
+        signal?.throwIfAborted();
         lastError = error;
       }
     }
   }
   if (!blob) throw lastError || new Error("图片读取失败");
+  signal?.throwIfAborted();
   const mime = String(blob.type || "")
     .toLowerCase()
     .split(";", 1)[0]
     ?.trim();
   if (!mime || !mime.startsWith("image/")) throw new Error("读取到的内容不是图片");
   if (mime === "image/png") return blob;
+  if (mime !== "image/svg+xml" && imageConverter) {
+    const png = await imageConverter(blob, signal);
+    signal?.throwIfAborted();
+    if (png) return png;
+  }
   // Chromium 不支持 createImageBitmap 直接解码 image/svg+xml，SVG 或解码失败时改用 Image + Canvas 光栅化为 PNG。
   if (mime !== "image/svg+xml" && typeof createImageBitmap === "function") {
     try {
@@ -576,7 +598,11 @@ export async function copyImage(image: ClipboardImageTarget, { silent = false, n
     }
     // 在用户点击的同步调用栈内立即向 ClipboardItem 传入 Promise，避免异步读取/转码耗时导致浏览器用户手势过期；
     // 若运行环境不支持 Promise 形式的 ClipboardItem，则回退为等待 Blob 完成后再写入。
-    const pngPromise = imageBlob(image, resolveImageCandidates);
+    const signal = currentSignal?.();
+    const pngPromise = imageBlob(image, resolveImageCandidates, signal).then(blob => {
+      signal?.throwIfAborted();
+      return blob;
+    });
     pngPromise.catch(() => {});
     let wrote = false;
     try {
@@ -584,6 +610,7 @@ export async function copyImage(image: ClipboardImageTarget, { silent = false, n
       wrote = true;
     } catch (directError) {
       const blob = await pngPromise;
+      signal?.throwIfAborted();
       try {
         await navigator.clipboard.write([new globalThis.ClipboardItem({ "image/png": blob })]);
         wrote = true;

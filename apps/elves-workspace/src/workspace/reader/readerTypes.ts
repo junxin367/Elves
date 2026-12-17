@@ -173,6 +173,7 @@ export interface ReaderArchiveData {
 
 export interface ReaderFileContent {
   path: string;
+  fileVersion?: string;
   text: string;
   size?: number;
   truncated?: boolean;
