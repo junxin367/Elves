@@ -138,6 +138,10 @@ async function startMockHarnessServer() {
     apiLog: [],
     sendCalls: [],
     createCalls: [],
+    removeProjectCalls: [],
+    removedProjectIds: [],
+    rejectProjectRemoval: false,
+    readOnly: false,
     apiModels: null,
     claudeModels: null,
     rejectApiSave: false,
@@ -220,9 +224,10 @@ async function startMockHarnessServer() {
           projects: [
             { id: "elves-project-e2e-alpha", name: "Elves Alpha", path: "E:/code/elves-alpha", cwd: "E:/code/elves-alpha", threads: [t1] },
             { id: "elves-project-e2e-beta", name: "Elves Beta", path: "E:/code/elves-beta", cwd: "E:/code/elves-beta", threads: [t2] },
-          ],
-          recent: [t1, t2],
-          threads: [t1, t2],
+          ].filter(project => !state.removedProjectIds.includes(project.id)),
+          removedProjectIds: state.removedProjectIds,
+          recent: [t1, t2].filter(t => !state.removedProjectIds.includes(t.projectId)),
+          threads: [t1, t2].filter(t => !state.removedProjectIds.includes(t.projectId)),
           pinnedThreads: [],
           hasMore: false,
           nextCursor: null,
@@ -477,7 +482,7 @@ async function startMockHarnessServer() {
           transport: isDesktop ? "desktop" : "remote",
           serviceConnected: !state.agyOnly,
           sharedSettings: handleReadApi("/api/settings/shared").data.snapshot,
-          readOnly: false,
+          readOnly: state.readOnly,
           serverVersion: "1.9.0-e2e",
           appVersion: "1.9.0-e2e",
           device: { id: isDesktop ? "dev-desktop-local" : "dev-remote-web", createdAtMs: 1734000000000 },
@@ -662,6 +667,17 @@ async function startMockHarnessServer() {
       if (pathname.startsWith("/api/action/")) {
         if (pathname === "/api/action/create") state.createCalls.push(body);
         const receiptId = String(req.headers["idempotency-key"] || `act-${Date.now()}`);
+        if (pathname === "/api/action/removeProject") {
+          state.removeProjectCalls.push(body);
+          if (state.rejectProjectRemoval || state.readOnly) {
+            sendJson(403, { message: "没有移除项目的权限" });
+            return;
+          }
+          state.removedProjectIds.push(body.projectId);
+          sendJson(200, { requestId: receiptId, state: "completed", result: { ok: true, projectId: body.projectId } });
+          pushEvent({ method: "remote/sidebarChanged" });
+          return;
+        }
         sendJson(200, { requestId: receiptId, state: "completed", result: { ok: true } });
         return;
       }
@@ -866,6 +882,135 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
   });
 
   try {
+    await t.test("OPT-026：远程只读项目菜单禁止移除", async () => {
+      mock.state.mode = "remote";
+      mock.state.readOnly = true;
+      const ctx = await openTrackedPage(browser);
+      try {
+        const { cdp } = ctx;
+        await cdp.navigateAndWaitLoad(`${mock.baseUrl}/`);
+        const project = `document.querySelector('[aria-label="项目「Elves Alpha」更多操作"]')`;
+        await waitFor(cdp, `${project}?.disabled`);
+        await cdp.eval(`${project}.parentElement.dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,clientX:135,clientY:180}))`);
+        await waitFor(cdp, `Array.from(document.querySelectorAll('[role="menuitem"]')).some(el => el.textContent.trim()==="移除项目" && el.disabled)`);
+        assert.equal(mock.state.removeProjectCalls.length, 0);
+      } finally {
+        await ctx.close();
+        mock.state.mode = "desktop";
+        mock.state.readOnly = false;
+      }
+    });
+
+    await t.test("OPT-026：项目右键移除后隐藏关联最近会话，保留已打开的正文与其他项目", async () => {
+      const ctx = await openTrackedPage(browser, { injectDesktop: true });
+      const { cdp } = ctx;
+      const project = `document.querySelector('[aria-label="项目「Elves Alpha」更多操作"]')`;
+      const other = `document.querySelector('[aria-label="项目「Elves Beta」更多操作"]')`;
+      const menuItem = `Array.from(document.querySelectorAll('[role="menuitem"]')).find(el => el.textContent.trim()==="移除项目")`;
+      const dialog = `document.querySelector('[role="alertdialog"],[role="dialog"]')`;
+      const button = label => `Array.from(${dialog}.querySelectorAll("button")).find(el=>el.textContent.trim()===${JSON.stringify(label)})`;
+      const openRemoval = async () => {
+        await cdp.eval(`${project}.parentElement.dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,clientX:135,clientY:180}))`);
+        await waitFor(cdp, `Boolean(${menuItem})`, { mock });
+        await cdp.eval(`${menuItem}.click()`);
+        await waitFor(
+          cdp,
+          `${dialog}?.innerText.includes("Elves Alpha") && ${dialog}.innerText.includes("最近会话") && ${dialog}.innerText.includes("不删除磁盘文件或会话历史")`,
+          { mock },
+        );
+      };
+      try {
+        await cdp.navigateAndWaitLoad(`${mock.baseUrl}/`);
+        await waitFor(cdp, `Boolean(${project} && ${other})`, { mock });
+        await cdp.eval(
+          `Array.from(document.querySelectorAll('[data-workspace-sidebar="true"] span')).find(el=>el.textContent.trim()==="重构验收对话").click()`,
+        );
+        const conversationVisible = `document.getElementById("thread-title")?.textContent.includes("重构验收对话") &&
+          document.querySelector('[data-role="conversation-pane"]')?.textContent.includes("已完成 React 19 生产切流")`;
+        await waitFor(cdp, conversationVisible);
+        await openRemoval();
+        await cdp.eval(`${button("取消")}.click()`);
+        await waitFor(cdp, `!${dialog} && !(${menuItem})`);
+        assert.equal(mock.state.removeProjectCalls.length, 0);
+        await openRemoval();
+        mock.state.rejectProjectRemoval = true;
+        await cdp.eval(`${button("移除")}.click()`);
+        await waitFor(cdp, `document.body.innerText.includes("没有移除项目的权限") && !!${project} && !!${dialog}`, { mock });
+        mock.state.rejectProjectRemoval = false;
+        await cdp.eval(`${button("移除")}.click()`);
+        await waitFor(cdp, `!${dialog} && !${project} && !!${other}`, { mock });
+        assert.deepEqual(mock.state.removeProjectCalls, [{ projectId: "elves-project-e2e-alpha" }, { projectId: "elves-project-e2e-alpha" }]);
+        assert.ok(await cdp.eval(conversationVisible));
+        const recentHidden = `document.querySelector('[aria-label="最近会话列表"]')?.innerText.includes("安全审计记录")
+          && !document.querySelector('[data-workspace-sidebar="true"]').innerText.includes("重构验收对话")`;
+        await cdp.clickSelector('button[aria-label="切换到最近会话"]');
+        await waitFor(cdp, recentHidden, { mock });
+        await cdp.navigateAndWaitLoad(`${mock.baseUrl}/`);
+        await waitFor(cdp, `!!${other} || !!document.querySelector('[aria-label="最近会话列表"]')`);
+        if (await cdp.eval(`!!${other}`)) await cdp.clickSelector('button[aria-label="切换到最近会话"]');
+        await waitFor(cdp, recentHidden, { mock });
+        mock.state.removedProjectIds = [];
+        mock.pushEvent({ method: "remote/sidebarChanged" });
+        await waitFor(cdp, `document.querySelector('[aria-label="最近会话列表"]')?.innerText.includes("重构验收对话")`);
+        await cdp.eval(
+          `Array.from(document.querySelectorAll('[data-workspace-sidebar="true"] span')).find(el=>el.textContent.trim()==="重构验收对话").click()`,
+        );
+        await waitFor(cdp, conversationVisible);
+      } finally {
+        await ctx.close();
+        mock.state.rejectProjectRemoval = false;
+        mock.state.removedProjectIds = [];
+        mock.state.removeProjectCalls = [];
+      }
+    });
+
+    await t.test("OPT-026：手机长按移除后，另一页面的新会话解除项目选择并保留草稿", async () => {
+      mock.state.mode = "remote";
+      const desktop = await openTrackedPage(browser);
+      const mobile = await openTrackedPage(browser, { viewport: { width: 390, height: 844 } });
+      const project = 'button[aria-label="项目「Elves Alpha」更多操作"]';
+      const name = `document.querySelector('${project}')?.parentElement.querySelector("span.truncate")`;
+      const menu = label => `Array.from(document.querySelectorAll('[role="menuitem"]')).find(el => el.textContent.trim()===${JSON.stringify(label)})`;
+      const editor = '[data-role="prosemirror-host"].ProseMirror';
+      const selected = `document.querySelector('[data-role="new-chat-project-control"]')?.dataset.selected`;
+      const { cdp } = mobile;
+      try {
+        await desktop.cdp.navigateAndWaitLoad(`${mock.baseUrl}/`);
+        await waitFor(desktop.cdp, `!!${name}`);
+        await desktop.cdp.eval(`document.querySelector('${project}').click()`);
+        await waitFor(desktop.cdp, `!!${menu("在此项目新建会话")}`);
+        await desktop.cdp.eval(`${menu("在此项目新建会话")}.click()`);
+        await waitFor(desktop.cdp, `${selected} === "true"`);
+        await desktop.cdp.clickSelector(editor);
+        await desktop.cdp.send("Input.insertText", { text: "保留这份草稿" });
+        await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
+        await cdp.navigateAndWaitLoad(`${mock.baseUrl}/`);
+        await waitFor(cdp, `!!document.querySelector('[data-action="toggle-sidebar"]')`);
+        await cdp.clickSelector('[data-action="toggle-sidebar"]');
+        await waitFor(cdp, `(${name})?.getBoundingClientRect().left > 0`);
+        const point = await cdp.eval(`(() => {const r=(${name}).getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
+        await waitFor(cdp, `!!${menu("移除项目")}`, { mock });
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        await cdp.eval(`${menu("移除项目")}.click()`);
+        const confirm = `Array.from(document.querySelectorAll('[role="dialog"] button,[role="alertdialog"] button')).find(el=>el.textContent.trim()==="移除")`;
+        await waitFor(cdp, `!!${confirm}`);
+        await cdp.eval(`${confirm}.click()`);
+        await waitFor(
+          desktop.cdp,
+          `!document.querySelector('${project}') && !${selected} && document.querySelector('${editor}')?.innerText.includes("保留这份草稿")`,
+          { mock },
+        );
+        assert.deepEqual(mock.state.removeProjectCalls, [{ projectId: "elves-project-e2e-alpha" }]);
+      } finally {
+        await mobile.close();
+        await desktop.close();
+        mock.state.mode = "desktop";
+        mock.state.removedProjectIds = [];
+        mock.state.removeProjectCalls = [];
+      }
+    });
+
     for (const backend of ["antigravity", "claude", "codex"]) {
       await t.test(`UI-011 ${backend}：上下文圆环跟随会话快照及压缩后的用量事件`, async () => {
         const threadId = "th-e2e-1";

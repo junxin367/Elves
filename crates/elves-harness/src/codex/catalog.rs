@@ -799,6 +799,29 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
                 .collect::<Vec<_>>(),
             ["project-a", "project-z", "workspace-saved"]
         );
+        let (_auth_dir, auth) = crate::tests::service_dispatch_fixture().await;
+        service
+            .remove_project(&json!({"projectId":"project-z"}), &auth)
+            .await
+            .unwrap();
+        let mut visible = service.sidebar().await.unwrap();
+        service.apply_project_visibility(&mut visible);
+        let recent = visible["recent"].as_array().unwrap();
+        for id in ["legacy", "worktree"] {
+            assert!(!recent.iter().any(|t| t["id"] == id));
+        }
+        for id in [
+            "assigned",
+            "projectless",
+            "ambiguous",
+            "deleted-project",
+            "loose",
+        ] {
+            assert!(
+                recent.iter().any(|t| t["id"] == id),
+                "不能按同名、同 cwd 或部分共享根误隐藏 {id}"
+            );
+        }
         service.release().await;
     }
 

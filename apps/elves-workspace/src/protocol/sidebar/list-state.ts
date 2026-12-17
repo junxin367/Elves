@@ -160,6 +160,16 @@ export function invalidatePendingSidebarReads(): any {
     sidebarRequest = null;
   }
 }
+// OPT-026：只裁剪侧栏投影。优先按项目 ID 匹配，缺少 ID 的缓存行按原项目成员匹配，不按 cwd 扩大范围。
+export function visibleProjectThreads(groups: readonly { id: string; threads?: readonly { id: string }[] }[], removedIds: readonly string[]) {
+  const removed = new Set(removedIds);
+  const members = new Set<string>();
+  for (const group of groups) {
+    if (removed.has(group.id)) for (const thread of group.threads ?? []) members.add(thread.id);
+  }
+  return (row: { id: string; projectId?: string | null }) => (row.projectId ? !removed.has(row.projectId) : !members.has(row.id));
+}
+
 export function mergeIncompleteSidebar(previous?: any, current?: any): any {
   if (current.complete !== false || current.nativeBridge !== "harness" || previous?.nativeBridge !== "harness") return current;
   // 服务首批目录不完整时继续展示同一后端的已知会话；新数据优先，
@@ -169,11 +179,12 @@ export function mergeIncompleteSidebar(previous?: any, current?: any): any {
   );
   const oldProjects = new Map<any, any>(previous.projects.map((project: any) => [project.id, project]));
   const projectIds = new Set<any>(current.projects.map((project: any) => project.id));
+  const visible = visibleProjectThreads(previous.projects, current.removedProjectIds ?? []);
   // 用户要求服务模式与桌面置顶一致：原生置顶已完整时立即接受取消，不能被未完成的最近分页补回。
   const completePins = current.pinnedThreadsComplete === true;
   const pinnedIds = new Set<any>(current.pinnedThreads.map((item: any) => item.id));
   const mergeRows = (old?: any, fresh?: any) =>
-    [...fresh, ...old.filter((item: any) => !freshIds.has(item.id) && !claudeThreadId(item.id) && !antigravityThreadId(item.id))]
+    [...fresh, ...old.filter((item: any) => visible(item) && !freshIds.has(item.id) && !claudeThreadId(item.id) && !antigravityThreadId(item.id))]
       .map((item: any) => (item.projectId && !projectIds.has(item.projectId) ? { ...item, projectId: null } : item))
       .map((item: any) => (completePins ? { ...item, pinned: pinnedIds.has(item.id) } : item));
   const oldRecent: any = completePins

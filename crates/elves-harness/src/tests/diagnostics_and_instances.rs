@@ -1275,6 +1275,129 @@ async fn harness_native_pin_confirmation_failure_preserves_unknown_outcome() {
 }
 
 #[tokio::test]
+async fn remove_project_hides_sessions_without_deleting_history_or_pins() {
+    let (directory, auth) = harness_fixture().await;
+    let created = call_ok(
+        &auth,
+        "create",
+        json!({"projectId":"project-a","prompt":"wait keep history"}),
+    )
+    .await;
+    let id = created["threadId"].as_str().unwrap();
+    let thread = json!({"threadId":id});
+    call_ok(&auth, "pinThread", json!({"threadId":id,"pinned":true})).await;
+    let before = call_ok(&auth, "history", thread.clone()).await;
+    assert!(!before["data"].as_array().unwrap().is_empty());
+    let payload = json!({"projectId":"project-a"});
+    let controller = &auth.controller;
+    controller.publish_access_policy(&RemoteAccessSettings {
+        enabled: true,
+        read_only: true,
+        ..Default::default()
+    });
+    let blocked = controller
+        .execute(
+            auth.device.clone(),
+            "readonly-remove-project".into(),
+            "removeProject".into(),
+            payload.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(blocked.status_code(), 403);
+    controller.publish_access_policy(&RemoteAccessSettings {
+        enabled: true,
+        ..Default::default()
+    });
+    let file = directory.path().join("keep.txt");
+    std::fs::write(&file, "preserved").unwrap();
+    let mut headers = cookie_headers("elves_device=isolated-service-dispatch-token");
+    headers.insert("idempotency-key", "remove-project-once".parse().unwrap());
+    for _ in 0..2 {
+        let Json(receipt) = action(
+            State(test_web_state(controller.clone())),
+            axum::extract::Path("removeProject".into()),
+            headers.clone(),
+            Json(payload.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(receipt["state"], "completed", "{receipt}");
+        assert_eq!(
+            receipt["result"],
+            json!({"ok":true,"projectId":"project-a"})
+        );
+    }
+    let mut aliases = json!({"projects":[
+        {"id":"renamed","serverProjectId":"project-a","roots":["D:/moved"]},
+        {"id":"other","roots":[directory.path()]}
+    ]});
+    controller
+        .engines
+        .codex()
+        .apply_project_visibility(&mut aliases);
+    assert_eq!(
+        aliases["projects"],
+        json!([{"id":"other","roots":[directory.path()]}])
+    );
+    for lightweight in [false, true] {
+        let sidebar = call_ok(&auth, "sidebar", json!({"lightweight":lightweight})).await;
+        assert!(
+            !sidebar["projects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["id"] == "project-a")
+        );
+        for kind in ["recent", "pinnedThreads"] {
+            assert!(
+                !sidebar[kind]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["id"] == id),
+                "{kind}: {sidebar}"
+            );
+        }
+        assert!(
+            !sidebar["recentPriorityIds"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(id))
+        );
+    }
+    assert_eq!(
+        call_ok(&auth, "history", thread).await["data"],
+        before["data"]
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "preserved");
+    let added = controller
+        .engines
+        .codex()
+        .add_local_folder(directory.path().to_str().unwrap())
+        .await
+        .unwrap();
+    let restored = call_ok(&auth, "sidebar", json!({})).await;
+    for kind in ["recent", "pinnedThreads"] {
+        let row = restored[kind]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap();
+        assert_eq!(row["projectId"], added["id"]);
+    }
+    assert!(
+        restored["recentPriorityIds"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(id))
+    );
+    assert_eq!(stop_thread_ok(&auth, id).await["ok"], true);
+    controller.engines.codex().release().await;
+}
+
+#[tokio::test]
 async fn harness_goals_controls_and_workspace_preview_work() {
     let (directory, authorization) = harness_fixture().await;
     let controller = &authorization.controller;

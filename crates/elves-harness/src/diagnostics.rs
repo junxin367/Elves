@@ -185,6 +185,7 @@ fn path(value: &str) -> Option<String> {
                 | "steerQueued"
                 | "editMessage"
                 | "pinProject"
+                | "removeProject"
                 | "pinThread"
                 | "sort"
                 | "rename"

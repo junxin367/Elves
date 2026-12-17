@@ -230,6 +230,7 @@ export interface WorkspaceSidebarProps {
   /* ---- 右键菜单与重命名动作回调 ---- */
   readonly onNewSessionInProject?: (project: SidebarProjectEntry) => void;
   readonly onTogglePinProject?: (project: SidebarProjectEntry) => void;
+  readonly onRemoveProject?: (project: SidebarProjectEntry) => void;
   readonly onOpenProjectInExplorer?: (project: SidebarProjectEntry) => void;
   readonly onOpenProjectInLocalApp?: (project: SidebarProjectEntry) => void;
   readonly onRenameThread?: (thread: SidebarThreadEntry) => void;
@@ -978,6 +979,7 @@ export function WorkspaceSidebar({
   onLogout,
   onNewSessionInProject,
   onTogglePinProject,
+  onRemoveProject,
   onOpenProjectInExplorer,
   onOpenProjectInLocalApp,
   onRenameThread,
@@ -1520,12 +1522,13 @@ export function WorkspaceSidebar({
     (actionId: ProjectContextActionId, project: SidebarProjectEntry) => {
       if (actionId === "new-session") onNewSessionInProject?.(project);
       else if (actionId === "toggle-pin-project") onTogglePinProject?.(project);
+      else if (actionId === "remove-project") onRemoveProject?.(project);
       else if (actionId === "refresh-project") onRefreshProject?.(project);
       else if (actionId === "add-folder") (onAddFolder ?? onAddProject)?.(project);
       else if (actionId === "open-in-explorer") (onOpenProjectInExplorer ?? onOpenProjectInLocalApp)?.(project);
       else if (actionId === "open-in-local") onOpenProjectInLocalApp?.(project);
     },
-    [onAddFolder, onAddProject, onNewSessionInProject, onOpenProjectInExplorer, onOpenProjectInLocalApp, onRefreshProject, onTogglePinProject],
+    [onAddFolder, onAddProject, onNewSessionInProject, onOpenProjectInExplorer, onOpenProjectInLocalApp, onRefreshProject, onRemoveProject, onTogglePinProject],
   );
 
   const dispatchThreadAction = useCallback(
@@ -1612,7 +1615,8 @@ export function WorkspaceSidebar({
         id: desc.id,
         label: desc.label,
         icon: mapActionIcon(desc.icon),
-        disabled: desc.disabled,
+        disabled: desc.disabled || (desc.id === "remove-project" && !onRemoveProject),
+        danger: desc.danger,
         separatorBefore: desc.separatorBefore,
         onSelect: () => dispatchProjectAction(desc.id, contextMenuTarget.project),
       }));
@@ -1713,6 +1717,7 @@ export function WorkspaceSidebar({
     onOpenThreadInLocalApp,
     onOpenThreadInTarget,
     onRefreshProject,
+    onRemoveProject,
     onRemoveThreadFromPriority,
     pinnedThreadIdSet,
     platform,

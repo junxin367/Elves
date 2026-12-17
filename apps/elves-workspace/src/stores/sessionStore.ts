@@ -32,6 +32,7 @@ export interface SidebarProjectGroup {
 
 export interface SidebarState {
   projects?: ReadonlyArray<SidebarProjectGroup>;
+  removedProjectIds?: readonly string[];
   threads?: ReadonlyArray<SidebarThreadSummary>;
   pinned?: ReadonlyArray<SidebarThreadSummary>;
   nextCursor?: string | null;

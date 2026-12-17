@@ -419,7 +419,8 @@ impl CodexHarness {
             let Ok(mut thread) = normalize_thread(&row) else {
                 continue;
             };
-            thread["projectId"] = Value::Null;
+            // 后台未读查询不扫描目录，保留原生明确提供的 ID 以排除已移除项目的会话。
+            thread["projectId"] = row["projectId"].clone();
             thread["pinned"] = json!(thread_pins.contains(raw_id));
             thread = projection.thread(raw_id, thread);
             thread["externalWriter"] = Value::Null;

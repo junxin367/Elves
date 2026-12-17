@@ -2202,6 +2202,7 @@ pub(super) async fn action(
             | "forkThread"
             | "closeSideThread"
             | "pinProject"
+            | "removeProject"
             | "pinThread"
             | "deleteThread"
             | "releaseExternalHolders"

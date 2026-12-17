@@ -285,6 +285,15 @@ pub(super) fn push_unique_absolute_root(
     }
 }
 
+fn project_roots_key(project: &Value) -> String {
+    let keys: Vec<_> = project_root_keys(&project["roots"]).into_iter().collect();
+    if keys.is_empty() {
+        String::new()
+    } else {
+        local_project_id(&keys)
+    }
+}
+
 fn local_project_id(roots: &[String]) -> String {
     // 单目录沿用“添加文件夹”的 ID；多根项目按完整集合计算，不能只用首目录或名称去重。
     let mut keys = roots
@@ -329,15 +338,144 @@ impl CodexHarness {
         let project = json!({"id":id,"harnessProjectId":id,"serverProjectId":null,
             "name":name,"cwd":cwd,"roots":[cwd],"threads":[],"backend":"codex",
             "instanceId":"codex:local","createdAt":elves_core::now_ms(),"updatedAt":elves_core::now_ms()});
+        let roots_key = project_roots_key(&project);
         let mut store = self.store.lock().await;
-        if let Some(existing) = store.data.local_projects.get(&id) {
-            return Ok(existing.clone());
+        // 只有用户通过本机“添加文件夹”明确选中同一目录才恢复，普通发现和侧栏刷新不得复活项目。
+        if let Some(saved) = store.data.local_projects.get(&id)
+            && !store.data.removed_projects.contains_key(&id)
+            && !store
+                .data
+                .removed_projects
+                .values()
+                .any(|key| key == &roots_key)
+        {
+            return Ok(saved.clone());
         }
         store.commit(|data| {
-            data.local_projects.insert(id, project.clone());
-            Ok(())
+            data.removed_projects
+                .retain(|removed, key| removed != &id && key != &roots_key);
+            Ok(data.local_projects.entry(id).or_insert(project).clone())
+        })
+    }
+
+    pub(crate) async fn remove_project(
+        &self,
+        payload: &Value,
+        authorization: &HarnessAuthorization,
+    ) -> anyhow::Result<Value> {
+        let id = required(payload, "projectId")?;
+        if payload.as_object().is_none_or(|object| object.len() != 1) {
+            return Err(error(400, "移除项目只接受项目 ID"));
+        }
+        // 已登记、Claude、AGY 及 App 独有项目直接核对本机元数据，不要求 Codex 正在运行。
+        let project = match self.saved_workspace_context(id).await {
+            Some(project) => project,
+            None if id.starts_with("elves-project-") => return Err(error(404, "项目不存在")),
+            None => self.workspace_context(payload).await?,
+        };
+        let roots_key = project_roots_key(&project);
+        let mut store = self.store.lock().await;
+        authorization.prepare_dispatch().await?.commit(|| {
+            store.commit_if_changed(|data| {
+                let changed = data.removed_projects.get(id) != Some(&roots_key);
+                data.removed_projects.insert(id.to_owned(), roots_key);
+                Ok(((), changed))
+            })
         })?;
-        Ok(project)
+        Ok(json!({"ok":true,"projectId":id}))
+    }
+
+    pub(crate) fn apply_project_visibility(&self, sidebar: &mut Value) {
+        let store = self.store_read();
+        let removed = &store.0.removed_projects;
+        if removed.is_empty() {
+            return;
+        }
+        let Some(projects) = sidebar["projects"].as_array_mut() else {
+            return;
+        };
+        // 先完成三个后端的会话归属，再裁剪项目列表。来源切换时只匹配完整且唯一的根集合；
+        // 同一目录有多个原生 ID 时只认明确身份，不按名称或首目录匹配。
+        let mut by_roots: BTreeMap<_, Vec<_>> = removed
+            .values()
+            .filter(|key| !key.is_empty())
+            .map(|key| (key.as_str(), Vec::new()))
+            .collect();
+        let mut hidden: BTreeSet<_> = removed.keys().cloned().collect();
+        for project in projects.iter() {
+            let Some(id) = project["id"].as_str() else {
+                continue;
+            };
+            for key in project_ids(project)
+                .into_iter()
+                .filter_map(|alias| removed.get(alias))
+            {
+                hidden.insert(id.to_owned());
+                // 原项目仍存在但已更换目录时，不再按其旧路径隐藏另一个项目。
+                by_roots.remove(key.as_str());
+            }
+        }
+        if !by_roots.is_empty() {
+            for project in projects.iter() {
+                if let Some(id) = project["id"].as_str()
+                    && let Some(ids) = by_roots.get_mut(project_roots_key(project).as_str())
+                {
+                    ids.push(id.to_owned());
+                }
+            }
+        }
+        for ids in by_roots.into_values() {
+            if let [id] = ids.as_slice() {
+                hidden.insert(id.clone());
+            }
+        }
+        // 项目成员包括原生别名和已由引擎明确归属的旧会话。不能用 cwd 猜测无项目会话。
+        let mut hidden_threads = BTreeSet::new();
+        projects.retain(|project| {
+            if project["id"].as_str().is_none_or(|id| !hidden.contains(id)) {
+                return true;
+            }
+            hidden.extend(project_ids(project).into_iter().map(str::to_owned));
+            hidden_threads.extend(
+                project["threads"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|thread| thread["id"].as_str().map(str::to_owned)),
+            );
+            false
+        });
+        for field in ["recent", "pinnedThreads", "threads"] {
+            if let Some(rows) = sidebar.get_mut(field).and_then(Value::as_array_mut) {
+                rows.retain(|thread| {
+                    let id = thread["id"].as_str().unwrap_or_default();
+                    if thread["projectId"]
+                        .as_str()
+                        .is_some_and(|p| hidden.contains(p))
+                    {
+                        hidden_threads.insert(id.to_owned());
+                        return false;
+                    }
+                    !hidden_threads.contains(id)
+                });
+            }
+        }
+        if let Some(sides) = sidebar
+            .get_mut("unreadSideThreads")
+            .and_then(Value::as_array_mut)
+        {
+            sides.retain(|s| {
+                s["parentThreadId"]
+                    .as_str()
+                    .is_none_or(|id| !hidden_threads.contains(id))
+            });
+        }
+        for field in ["recentPriorityIds", "recentPriorityClearableIds"] {
+            if let Some(ids) = sidebar.get_mut(field).and_then(Value::as_array_mut) {
+                ids.retain(|id| id.as_str().is_none_or(|id| !hidden_threads.contains(id)));
+            }
+        }
+        sidebar["removedProjectIds"] = json!(hidden);
     }
 
     pub(crate) async fn local_project_context(&self, id: &str) -> Option<Value> {
@@ -767,11 +905,71 @@ mod tests {
             std::fs::read_to_string(&claude).unwrap(),
             config.to_string()
         );
+        // 自动发现的 Claude、AGY 和 App 项目只从展示中移除；换来源、同名目录和多根项目分别验证。
+        let (_auth_dir, auth) = crate::tests::service_dispatch_fixture().await;
+        for root in [&two, &three, &four] {
+            let project = projects.iter().find(|p| p["cwd"] == json!(root)).unwrap();
+            service
+                .remove_project(&json!({"projectId":project["id"]}), &auth)
+                .await
+                .unwrap();
+        }
+        let mut visible = json!({"projects":service.merge_sidebar_projects(vec![],false).await});
+        service.apply_project_visibility(&mut visible);
+        let remaining = visible["projects"].as_array().unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().any(|p| p["cwd"] == json!(one)));
+        assert!(
+            remaining
+                .iter()
+                .any(|p| p["roots"].as_array().unwrap().len() == 2)
+        );
+        let mut switched = json!({"projects":[{"id":"new-native","roots":[two]}]});
+        service.apply_project_visibility(&mut switched);
+        assert_eq!(switched["projects"], json!([]));
+        let related = json!([
+            {"id":"codex-1","projectId":"new-native"},
+            {"id":"claude-1","projectId":"saved-app"},
+            {"id":"antigravity-1","projectId":"new-native"}
+        ]);
+        let mut mixed = json!({
+            "projects":[{"id":"new-native","desktopProjectId":"saved-app","roots":[two],"threads":related}],
+            "recent":related,"pinnedThreads":related,
+            "recentPriorityIds":["codex-1","antigravity-1","another"],
+            "recentPriorityClearableIds":["claude-1","another"],
+            "unreadSideThreads":[{"id":"side","parentThreadId":"codex-1"}]
+        });
+        service.apply_project_visibility(&mut mixed);
+        for key in ["projects", "recent", "pinnedThreads", "unreadSideThreads"] {
+            assert_eq!(mixed[key], json!([]), "{key}");
+        }
+        for key in ["recentPriorityIds", "recentPriorityClearableIds"] {
+            assert_eq!(mixed[key], json!(["another"]), "{key}");
+        }
+        let mut ambiguous =
+            json!({"projects":[{"id":"native-1","roots":[two]},{"id":"native-2","roots":[two]}]});
+        service.apply_project_visibility(&mut ambiguous);
+        assert_eq!(ambiguous["projects"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            std::fs::read_to_string(&claude).unwrap(),
+            config.to_string()
+        );
         let manual = service
             .add_local_folder(two.to_str().unwrap())
             .await
             .unwrap();
         let merged = service.merge_sidebar_projects(vec![], false).await;
+        let mut restored = json!({"projects":merged});
+        service.apply_project_visibility(&mut restored);
+        assert_eq!(
+            restored["projects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|p| p["id"] == manual["id"])
+                .count(),
+            1
+        );
         assert_eq!(merged.iter().filter(|p| p["id"] == manual["id"]).count(), 1);
         let app_id = merged.iter().find(|p| p["name"] == "app-only").unwrap()["id"]
             .as_str()
@@ -834,6 +1032,78 @@ mod tests {
             project["cwd"]
         );
         assert_eq!(restored.merge_local_projects(vec![]).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn remove_project_keeps_files_and_registration_until_explicit_readd() {
+        let (directory, auth) = crate::tests::service_dispatch_fixture().await;
+        let harness = auth.controller.engines.codex();
+        let first = directory.path().join("one/demo");
+        let second = directory.path().join("two/demo");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let file = first.join("keep.txt");
+        std::fs::write(&file, "项目文件").unwrap();
+        let a = harness
+            .add_local_folder(first.to_str().unwrap())
+            .await
+            .unwrap();
+        let b = harness
+            .add_local_folder(second.to_str().unwrap())
+            .await
+            .unwrap();
+        let query = json!({"enabledInstanceIds":[]});
+        let list = || {
+            auth.controller
+                .call_authorized("sidebar", query.clone(), &auth)
+        };
+        let id = a["id"].as_str().unwrap();
+        assert!(
+            list().await.unwrap()["projects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["id"] == id)
+        );
+        for payload in [
+            json!({}),
+            json!({"projectId":"elves-project-missing"}),
+            json!({"projectId":id,"path":second}),
+        ] {
+            assert!(
+                auth.controller
+                    .call_authorized("removeProject", payload, &auth)
+                    .await
+                    .is_err()
+            );
+        }
+        for _ in 0..2 {
+            let result = auth
+                .controller
+                .call_authorized("removeProject", json!({"projectId":id}), &auth)
+                .await
+                .unwrap();
+            assert_eq!(result["projectId"], id);
+            let current = list().await.unwrap();
+            let rows = current["projects"].as_array().unwrap();
+            assert!(!rows.iter().any(|p| p["id"] == id));
+            assert!(rows.iter().any(|p| p["id"] == b["id"]));
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "项目文件");
+        assert!(harness.loaded.lock().await.is_empty());
+        let restored = CodexHarness::new(directory.path()).unwrap();
+        let mut sidebar = json!({"projects":restored.merge_local_projects(vec![]).await});
+        restored.apply_project_visibility(&mut sidebar);
+        assert_eq!(sidebar["projects"].as_array().unwrap().len(), 1);
+        assert_eq!(sidebar["projects"][0]["id"], b["id"]);
+        let added = restored
+            .add_local_folder(first.join(".").to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(added["id"], id);
+        let mut sidebar = json!({"projects":restored.merge_local_projects(vec![]).await});
+        restored.apply_project_visibility(&mut sidebar);
+        assert_eq!(sidebar["projects"].as_array().unwrap().len(), 2);
     }
 
     #[tokio::test]

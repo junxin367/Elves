@@ -1311,12 +1311,14 @@ export function createSidebarSearchAutoCloseMachine(options: SidebarSearchAutoCl
  * 6. 右键菜单项构造与侧栏辅助格式化（跨端裁剪真源）
  * ========================================================================== */
 
-export type ProjectContextActionId = "new-session" | "toggle-pin-project" | "refresh-project" | "add-folder" | "open-in-explorer" | "open-in-local";
+export type ProjectContextActionId =
+  "new-session" | "toggle-pin-project" | "refresh-project" | "add-folder" | "open-in-explorer" | "open-in-local" | "remove-project";
 
 export interface ProjectContextMenuDescriptor {
   readonly id: ProjectContextActionId;
   readonly label: string;
-  readonly icon: "plus" | "pin" | "refresh" | "folder" | "externalLink";
+  readonly icon: "plus" | "pin" | "refresh" | "folder" | "externalLink" | "removeFromGroup";
+  readonly danger?: boolean;
   readonly disabled?: boolean;
   readonly separatorBefore?: boolean;
 }
@@ -1392,6 +1394,15 @@ export function buildProjectContextMenuItems(params: BuildProjectMenuParams): re
     });
   }
 
+  // OPT-026：各端仅移出项目列表，使用移出分组图标，避免与删除会话或磁盘文件混淆。
+  items.push({
+    id: "remove-project",
+    label: "移除项目",
+    icon: "removeFromGroup",
+    danger: true,
+    separatorBefore: true,
+    disabled: params.readOnly === true,
+  });
   return items;
 }
 

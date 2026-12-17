@@ -17,7 +17,7 @@ import { useLocalFileContextMenu } from "./localFileMenuController";
 import { useReaderStore } from "./reader/index";
 import type { ComposerController, ComposerDraftPayload } from "./runtime/composerController";
 import { type WorkspaceHostDeps, useWorkspaceRuntime } from "./runtime/useWorkspaceRuntime";
-import { OPEN_IN_INSTANCE_CLI_IDS, type MainNavRouteId, type SidebarThreadEntry } from "./shell/index";
+import { OPEN_IN_INSTANCE_CLI_IDS, type MainNavRouteId, type SidebarProjectEntry, type SidebarThreadEntry } from "./shell/index";
 import { useWorkspaceRootAux } from "./useWorkspaceRootAux";
 import { WorkspaceApp } from "./WorkspaceApp";
 import {
@@ -42,7 +42,11 @@ export interface WorkspaceRootAppProps {
   readonly className?: string;
 }
 
-type ConfirmActionState = { readonly kind: "delete"; readonly thread: SidebarThreadEntry } | { readonly kind: "logout" } | null;
+type ConfirmActionState =
+  | { readonly kind: "delete"; readonly thread: SidebarThreadEntry }
+  | { readonly kind: "remove-project"; readonly project: SidebarProjectEntry }
+  | { readonly kind: "logout" }
+  | null;
 type ModelState = { owner: string; list: readonly ComposerModelCapability[]; selectedId: string; effort: string; allowUltra: boolean };
 
 function useComposerModels(
@@ -308,6 +312,13 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   );
 
   const sidebarData = useMemo(() => projectSidebarData(sessionState.sidebar), [sessionState.sidebar]);
+  // 只在服务明确移除时解除新会话的项目选择，不能因筛选、分页或临时断线清空草稿或退出已打开的会话。
+  useEffect(() => {
+    if (selectedProjectId && sessionState.sidebar?.removedProjectIds?.includes(selectedProjectId)) setSelectedProjectId(null);
+  }, [selectedProjectId, sessionState.sidebar?.removedProjectIds]);
+  useEffect(() => {
+    setConfirmState(current => (current?.kind === "remove-project" ? null : current));
+  }, [authState.authScope]);
   const transcriptItems = useMemo(() => projectTurnsToTranscript(threadSlice?.turns), [threadSlice?.turns]);
   const { approvals, questions, elicitations, dockRequestOrder } = useMemo(
     () => projectDockEntries(receiptOwner?.approvals ?? [], receiptOwner?.questions ?? []),
@@ -466,6 +477,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
 
   const requestLogout = isDesktopClient ? undefined : () => setConfirmState({ kind: "logout" });
   const loggingOut = confirmBusy && confirmState?.kind === "logout";
+  const removeTarget = confirmState?.kind === "remove-project" ? confirmState.project : null;
   const queuedIds = queuedMessages.map(m => m.id);
   const withThread =
     <A extends unknown[]>(fn: (tid: string, ...args: A) => unknown) =>
@@ -579,6 +591,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           onAddProject: isDesktopClient ? () => void runtime.requestAddFolder() : undefined,
           onTogglePinThread: thread => void sidebar.togglePinThread(thread.id, !thread.pinned),
           onTogglePinProject: project => void sidebar.togglePinProject(project.id, !project.pinned),
+          onRemoveProject: project => setConfirmState({ kind: "remove-project", project }),
           onToggleReadThread: thread => void sidebar.toggleThreadUnread(thread.id, !thread.hasUnreadTurn),
           onSubmitRenameThread: async (thread, title) => void (await sidebar.renameThread(thread.id, title)),
           onAutoNameThread: async (thread, mode) => void (await sidebar.triggerConversationNaming(thread.id, mode)),
@@ -848,17 +861,34 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         open={confirmState !== null}
         onOpenChange={open => !open && !confirmBusy && setConfirmState(null)}
         tone="danger"
-        title={confirmState?.kind === "delete" ? "删除会话" : "退出登录"}
+        title={removeTarget ? "移除项目" : confirmState?.kind === "delete" ? "删除会话" : "退出登录"}
         description={
-          confirmState?.kind === "delete"
-            ? `删除「${confirmState.thread.title || "未命名会话"}」后将无法恢复，不影响项目文件。继续？`
-            : "将撤销当前设备授权并清理本地草稿，再次访问需要重新输入访问密钥。继续？"
+          removeTarget ? (
+            <span className="[overflow-wrap:anywhere]">
+              移除「{removeTarget.name || removeTarget.id}」后，所有设备的项目列表和最近会话都会隐藏该项目及关联会话。不删除磁盘文件或会话历史。
+              {removeTarget.path ? <span className="mt-2 block">{removeTarget.path}</span> : null}
+            </span>
+          ) : confirmState?.kind === "delete" ? (
+            `删除「${confirmState.thread.title || "未命名会话"}」后将无法恢复，不影响项目文件。继续？`
+          ) : (
+            "将撤销当前设备授权并清理本地草稿，再次访问需要重新输入访问密钥。继续？"
+          )
         }
-        confirmLabel={confirmState?.kind === "delete" ? "删除" : "退出登录"}
+        confirmLabel={removeTarget ? "移除" : confirmState?.kind === "delete" ? "删除" : "退出登录"}
+        confirmDisabled={Boolean(removeTarget && (authState.readOnly || !transportConnected || !sidebarData.projects.some(p => p.id === removeTarget.id)))}
         confirmLoading={confirmBusy}
         onConfirm={() => {
           if (!confirmState || confirmBusy) return;
           setConfirmBusy(true);
+          if (confirmState.kind === "remove-project") {
+            void sidebar
+              .removeProject(confirmState.project.id)
+              .then(ok => {
+                if (ok) setConfirmState(null);
+              })
+              .finally(() => setConfirmBusy(false));
+            return;
+          }
           const task = confirmState.kind === "delete" ? sidebar.deleteThread({ id: confirmState.thread.id, title: confirmState.thread.title }) : auth.logout();
           void task.then(() => setConfirmState(null)).finally(() => setConfirmBusy(false));
         }}

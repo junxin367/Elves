@@ -87,6 +87,15 @@ impl HarnessController {
         if action == "clearRecentPriority" {
             return Box::pin(self.clear_recent_priority(&payload, authorization)).await;
         }
+        if action == "removeProject" {
+            let result = self
+                .engines
+                .codex()
+                .remove_project(&payload, authorization)
+                .await?;
+            self.publish_event(json!({"method":"remote/sidebarChanged"}));
+            return Ok(result);
+        }
         if action == "setPermissions" {
             return Box::pin(self.set_thread_permissions(&payload, authorization)).await;
         }

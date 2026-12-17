@@ -476,19 +476,52 @@ test("实例多选筛选、置顶项目/会话保序、WSL 实例隔离与折叠
   );
 });
 
+test("OPT-026：部分侧栏快照不补回已移除项目的旧最近或置顶会话，不按相同目录误伤其他会话", async () => {
+  const { mergeIncompleteSidebar } = await importWorkspaceModule("apps/elves-workspace/src/protocol/sidebar/list-state.ts");
+  const hidden = { id: "hidden", projectId: "a" };
+  const legacy = { id: "legacy" };
+  const unrelated = { id: "elsewhere", projectId: "b", cwd: "D:/repo" };
+  const previous = {
+    nativeBridge: "harness",
+    projects: [
+      { id: "a", threads: [hidden, legacy] },
+      { id: "b", threads: [unrelated] },
+    ],
+    recent: [hidden, legacy, unrelated, { id: "none", cwd: "D:/repo", projectId: null }],
+    pinnedThreads: [hidden, legacy, unrelated],
+  };
+  const current = { nativeBridge: "harness", complete: false, projects: [{ id: "b", threads: [] }], removedProjectIds: ["a"], recent: [], pinnedThreads: [] };
+  const merged = mergeIncompleteSidebar(previous, current);
+  assert.deepEqual(
+    merged.recent.map(t => t.id),
+    ["elsewhere", "none"],
+  );
+  assert.deepEqual(merged.pinnedThreads, [unrelated]);
+  assert.deepEqual(merged.projects[0].threads, [unrelated]);
+  assert.equal(previous.recent.length, 4);
+});
+
 test("右键菜单跨端裁剪与相对时间格式化", () => {
   // 项目菜单：Desktop 允许「在本地应用打开」，Web/PWA/Android 严禁展示且不留禁用占位
   const desktopProjectMenu = buildProjectContextMenuItems({ pinned: false, platform: "desktop", canOpenInLocalApp: true });
   assert.deepEqual(
     desktopProjectMenu.map(item => item.id),
-    ["new-session", "toggle-pin-project", "open-in-local"],
+    ["new-session", "toggle-pin-project", "open-in-local", "remove-project"],
   );
   for (const remotePlatform of ["web", "pwa", "android"]) {
     const remoteProjectMenu = buildProjectContextMenuItems({ pinned: true, platform: remotePlatform, canOpenInLocalApp: true });
     assert.deepEqual(
       remoteProjectMenu.map(item => item.id),
-      ["new-session", "toggle-pin-project"],
+      ["new-session", "toggle-pin-project", "remove-project"],
     );
+  }
+  for (const platform of ["desktop", "web", "pwa", "android"]) {
+    const remove = buildProjectContextMenuItems({ platform }).at(-1);
+    assert.equal(remove.id, "remove-project");
+    assert.equal(remove.label, "移除项目");
+    assert.equal(remove.separatorBefore, true);
+    assert.equal(remove.danger, true);
+    assert.equal(buildProjectContextMenuItems({ platform, readOnly: true }).find(item => item.id === "remove-project")?.disabled, true);
   }
 
   // 会话菜单：Desktop 含独立窗口与本地应用打开，远程端裁剪；运行中隐藏标记已读/未读

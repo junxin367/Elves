@@ -1,10 +1,10 @@
 // 侧栏运行时控制器（sidebarController.ts）：
 // - 驱动 useSidebarStore 与 useSessionStore 对接真实 Harness 接口：
-//   /api/read/sidebar、/api/settings/shared、/api/action/{pinThread,pinProject,clearRecentPriority,markRead,markUnread,rename,nameConversation,deleteThread}
+//   /api/read/sidebar、/api/settings/shared、/api/action/{pinThread,pinProject,removeProject,clearRecentPriority,markRead,markUnread,rename,nameConversation,deleteThread}
 //   以及 /api/receipts/<id> 删除事务回执核对；
 // - 完整覆盖并发防闪灰锁与 [600,1500,3000]ms 退避、删除回执落盘与退避轮询（绝不重发删除）、选中会话一致性复核及桌面未读角标同步。
 
-import { mergeIncompleteSidebar as protocolMergeIncompleteSidebar } from "../../protocol/sidebar/list-state";
+import { mergeIncompleteSidebar as protocolMergeIncompleteSidebar, visibleProjectThreads } from "../../protocol/sidebar/list-state";
 import { MAIN_RECEIPT_OWNER_KEY, type ReceiptStoreHook, sideReceiptOwnerKey, useReceiptStore } from "../../stores/receiptStore";
 import { type SidebarProjectGroup, type SidebarState, type SidebarThreadSummary, useSessionStore } from "../../stores/sessionStore";
 import {
@@ -50,6 +50,7 @@ const UNREAD_BADGE_POLL_INTERVAL_MS = 60_000;
 const SIDEBAR_REFRESH_DEBOUNCE_MS = 1_200;
 
 export interface RawSidebarResponse extends PriorityClearableSnapshot, UnreadBadgeSnapshotInput {
+  readonly removedProjectIds?: readonly string[];
   readonly nextCursor?: string | null;
   readonly hasMore?: boolean;
   readonly pinnedThreadsComplete?: boolean;
@@ -135,6 +136,7 @@ function mergeIncompleteSidebar(previous: RawSidebarResponse | null, current: Ra
 }
 
 const toSessionSidebarState = (snapshot: RawSidebarResponse): SidebarState => ({
+  removedProjectIds: snapshot.removedProjectIds,
   projects: (snapshot.projects ?? []).map(
     p =>
       ({
@@ -472,6 +474,38 @@ class SidebarRuntimeController {
   togglePinThread = (threadId: string, pinned: boolean): Promise<boolean> => this.togglePin("pinThread", { threadId, pinned }, threadId);
   togglePinProject = (projectId: string, pinned: boolean): Promise<boolean> =>
     projectId ? this.togglePin("pinProject", { projectId, pinned }) : Promise.resolve(false);
+
+  removeProject = async (projectId: string): Promise<boolean> => {
+    const scope = this.currentScope();
+    if (this.disposed || !projectId || this.isReadOnly() || !this.latestSnapshot?.projects?.some(p => p.id === projectId)) return false;
+    try {
+      const result = await this.options.transport.action("removeProject", { projectId }, { requireMatchingRequestId: true });
+      if (this.disposed || scope !== this.currentScope()) return false;
+      if (result?.ok !== true || result.projectId !== projectId) throw new Error("未能确认项目移除结果，请刷新列表核对。");
+      // 确认后立即同步隐藏项目和关联会话，令旧读取失效；不调用会话删除，不关闭正文或清空草稿。
+      this.loadVersion += 1;
+      this.inFlightLoad?.controller.abort();
+      this.inFlightLoad = null;
+      const snapshot = this.latestSnapshot;
+      if (snapshot) {
+        const removedProjectIds = [...new Set([...(snapshot.removedProjectIds ?? []), projectId])];
+        const visible = visibleProjectThreads(snapshot.projects ?? [], removedProjectIds);
+        const next = {
+          ...snapshot,
+          recent: snapshot.recent?.filter(visible),
+          pinnedThreads: snapshot.pinnedThreads?.filter(visible),
+          projects: snapshot.projects?.filter(p => p.id !== projectId),
+          removedProjectIds,
+        };
+        this.commitSnapshot(next, null);
+      }
+      this.scheduleRefresh();
+      return true;
+    } catch (error) {
+      if (!this.disposed && scope === this.currentScope()) this.options.onNotice?.(toRuntimeApiError(error, "移除项目失败。").message, true);
+      return false;
+    }
+  };
 
   clearRecentPriority = async (threadIds: readonly string[], opts: { readonly single?: boolean } = {}): Promise<boolean> => {
     const scope = this.currentScope();

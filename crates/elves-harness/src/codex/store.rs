@@ -333,6 +333,8 @@ pub(super) struct Data {
     pub project_pin_desktop_revisions: BTreeMap<String, String>,
     // 用户从 Elves“添加文件夹”登记的项目由 Harness 自己保存，不写入 Codex App 偏好。
     pub local_projects: BTreeMap<String, Value>,
+    // OPT-026：仅保存列表的移除偏好（项目 ID -> 完整根集合指纹），不改项目登记和会话归属。
+    pub removed_projects: BTreeMap<String, String>,
     pub preferences: Value,
     pub settings: BTreeMap<String, Value>,
     // 持久分支保留可点击的来源和家族标题；临时侧边不写入此表。

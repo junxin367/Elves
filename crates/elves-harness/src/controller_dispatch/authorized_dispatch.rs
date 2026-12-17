@@ -592,6 +592,8 @@ impl HarnessController {
         }
         // 定时消息属于 Harness 自有存储；在三类实例目录合并后统一补摘要，不改变原优先事项名单。
         if action == "sidebar" && value["ok"] == true {
+            // OPT-026：三实例归属、置顶和优先事项计算完成后再投影可见列表，不删除或改写原记录。
+            self.engines.codex().apply_project_visibility(&mut value);
             self.engines
                 .scheduled_messages()
                 .annotate_sidebar(&mut value)
