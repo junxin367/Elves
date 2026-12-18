@@ -25,6 +25,35 @@ import unicodedata
 import uuid
 
 
+# 启动原生 Claude CLI 短进程时须剥离的父会话环境变量戳记（共 13 项，保留 CLAUDE_EFFORT；
+# CLAUDE_CODE_ENTRYPOINT 仅剥离父进程继承值，让原生 CLI 保持默认 sdk-cli）。
+# 同步核对位置：crates/elves-harness/src/claude.rs 与 crates/elves-harness/src/claude_sdk/host.py。
+CLAUDE_PARENT_SESSION_ENV_VARS = frozenset({
+    "CLAUDECODE",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_HOST_SESSION_ID",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_BRIDGE_SESSION_ID",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_DESKTOP_APP_VERSION",
+    "CLAUDE_PID",
+    "CLAUDE_AGENT_SDK_VERSION",
+    "CLAUDE_CODE_ENTRYPOINT",
+})
+
+
+def _clean_claude_env(base_env=None):
+    source = os.environ if base_env is None else base_env
+    return {
+        key: value
+        for key, value in source.items()
+        if str(key).upper() not in CLAUDE_PARENT_SESSION_ENV_VARS
+    }
+
+
 def emit(value):
     print(json.dumps(value, ensure_ascii=False, separators=(",", ":")), flush=True)
 
@@ -1141,7 +1170,8 @@ def release_native_holders(root, native_id, own=(), cli=None):
     jobs = sorted({holder["job"] for holder in holders if holder["job"]})
     for job in jobs if cli else []:
         try:
-            stopped = subprocess.run([cli, "stop", job], stdin=subprocess.DEVNULL, capture_output=True,
+            stopped = subprocess.run([cli, "stop", job], env=_clean_claude_env(),
+                                     stdin=subprocess.DEVNULL, capture_output=True,
                                      timeout=RELEASE_STOP_TIMEOUT).returncode == 0
         except (OSError, subprocess.SubprocessError):
             stopped = False
@@ -1923,7 +1953,8 @@ class NativeSession:
         process = subprocess.Popen(
             [self.cli, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
              "--strict-mcp-config", "--settings", '{"disableAllHooks":true}', "--resume", self.native_id],
-            cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            cwd=cwd, env=_clean_claude_env(),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         lines = queue.Queue()
 
         def drain():

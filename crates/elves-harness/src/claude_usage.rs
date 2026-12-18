@@ -315,6 +315,7 @@ impl Claude {
         crate::instances::validate_instance_env_config(config)?;
         if config.is_local() {
             let mut command = crate::process::hidden_tokio_command(&config.executable);
+            crate::claude::strip_claude_parent_session_env(&mut command);
             command
                 .current_dir(Self::local_home_dir()?)
                 .env("DISABLE_AUTOUPDATER", "1")
@@ -323,13 +324,17 @@ impl Claude {
             return Ok(command);
         }
         let mut command = Self::wsl(config)?;
+        let script = format!(
+            "{}DISABLE_AUTOUPDATER=1 exec \"$@\"",
+            crate::claude::claude_wsl_unset_env_prefix()
+        );
         command.args([
             "--cd",
             "~",
             "--exec",
             "/bin/bash",
             "-lc",
-            "DISABLE_AUTOUPDATER=1 exec \"$@\"",
+            &script,
             "--",
             &config.executable,
             "auth",

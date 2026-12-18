@@ -280,6 +280,7 @@ async fn spawn_detached_host_process(
 
     let build_cmd = |breakaway: bool| {
         let mut command = crate::process::hidden_tokio_command(exe);
+        crate::claude::strip_claude_parent_session_env(&mut command);
         crate::process::set_hidden_tokio_breakaway(&mut command, breakaway);
         command
             .args([CLAUDE_HOST_ARG, "--session", session])
@@ -1033,7 +1034,7 @@ impl LocalHost {
         self.core.lock().unwrap_or_else(|err| err.into_inner())
     }
 
-    pub(crate) async fn start_cli(self: &Arc<Self>) -> anyhow::Result<()> {
+    pub(crate) fn build_cli_command(&self) -> anyhow::Result<tokio::process::Command> {
         if self.spec.argv.is_empty() || self.spec.cwd.trim().is_empty() {
             bail!("宿主启动参数无效");
         }
@@ -1043,6 +1044,8 @@ impl LocalHost {
         }
 
         let mut command = crate::process::hidden_tokio_command(&self.spec.argv[0]);
+        // 先剥离父 Claude 会话继承环境变量，再叠加本次启动的 default_env / env（保留 CLAUDE_EFFORT 与显式配置）。
+        crate::claude::strip_claude_parent_session_env(&mut command);
         command
             .args(&self.spec.argv[1..])
             .current_dir(cwd_path)
@@ -1059,6 +1062,11 @@ impl LocalHost {
         for (key, value) in &self.spec.env {
             command.env(key, value);
         }
+        Ok(command)
+    }
+
+    pub(crate) async fn start_cli(self: &Arc<Self>) -> anyhow::Result<()> {
+        let mut command = self.build_cli_command()?;
 
         let mut child = command
             .spawn()
@@ -1645,6 +1653,56 @@ pub(crate) fn terminate_process_tree(root: u32, expected_created: Option<u64>) {
 mod tests {
     use super::*;
     use tokio::io::AsyncBufReadExt;
+
+    #[test]
+    fn build_cli_command_strips_parent_session_env_and_preserves_explicit_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = BTreeMap::new();
+        env.insert(
+            "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS".to_owned(),
+            "1".to_owned(),
+        );
+        let state = LocalHost::new(
+            "12345678-9abc-def0-1234-56789abcdef0".to_owned(),
+            LocalHostSpec {
+                argv: vec!["claude".to_owned(), "--print".to_owned()],
+                cwd: dir.path().to_string_lossy().into_owned(),
+                attach_only: false,
+                env,
+                default_env: BTreeMap::new(),
+                pipe_name: None,
+                lock_dir: None,
+            },
+            HostTimingConfig::default(),
+        );
+        let command = state.build_cli_command().unwrap();
+        let envs: Vec<(String, Option<String>)> = command
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        for key in crate::claude::CLAUDE_PARENT_SESSION_ENV_VARS {
+            assert!(
+                envs.iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case(key) && v.is_none()),
+                "本机宿主启动 CLI 时必须剥离父会话变量 {key}"
+            );
+        }
+        assert!(
+            !envs
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("CLAUDE_EFFORT") && v.is_none()),
+            "必须保留 CLAUDE_EFFORT"
+        );
+        assert!(envs.iter().any(|(k, v)| {
+            k == "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS" && v.as_deref() == Some("1")
+        }));
+    }
 
     #[test]
     fn session_id_validation_matches_uuid_pattern() {

@@ -42,6 +42,33 @@ KILL_GRACE = 5.0
 # 只限制发送方向；读取方向不能有超时（见 limit_sending）。
 CLIENT_SEND_TIMEOUT = 60.0
 SESSION_PATTERN = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+# 启动原生 Claude CLI 时须剥离的父会话环境变量戳记（共 13 项，保留 CLAUDE_EFFORT；
+# CLAUDE_CODE_ENTRYPOINT 仅剥离父进程继承值，让原生 CLI 保持默认 sdk-cli）。
+# 同步核对位置：crates/elves-harness/src/claude.rs 与 crates/elves-harness/src/claude_shared.py。
+CLAUDE_PARENT_SESSION_ENV_VARS = frozenset({
+    "CLAUDECODE",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_HOST_SESSION_ID",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_BRIDGE_SESSION_ID",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_DESKTOP_APP_VERSION",
+    "CLAUDE_PID",
+    "CLAUDE_AGENT_SDK_VERSION",
+    "CLAUDE_CODE_ENTRYPOINT",
+})
+
+
+def _clean_claude_env(base_env=None):
+    source = os.environ if base_env is None else base_env
+    return {
+        key: value
+        for key, value in source.items()
+        if str(key).upper() not in CLAUDE_PARENT_SESSION_ENV_VARS
+    }
 
 
 def runtime_dir():
@@ -138,7 +165,7 @@ class Host:
         if not (isinstance(argv, list) and argv and all(isinstance(item, str) for item in argv)
                 and isinstance(cwd, str) and cwd.startswith("/")):
             raise RuntimeError("宿主启动参数无效")
-        env = dict(os.environ)
+        env = _clean_claude_env()
         # 用户要求未显式配置自动压缩阈值时默认按 95% 生效；仅在环境与原生 settings(.local).json 均未配置该键时注入，避免覆盖用户或项目显式值。
         default_env = self.spec.get("default_env") or {}
         if isinstance(default_env, dict):

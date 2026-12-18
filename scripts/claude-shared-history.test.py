@@ -2478,6 +2478,79 @@ class SdkHostConnectionTests(unittest.TestCase):
         supervisor.join(timeout=3)
         self.assertFalse(supervisor.is_alive())
 
+    def test_parent_session_env_vars_are_stripped_while_keeping_effort_and_syncing_rust_list(self):
+        """WSL 宿主与读取器启动原生 Claude CLI 时须剥离全部 13 个父会话变量，保留 CLAUDE_EFFORT 与显式配置，
+        且与 Rust 单源常量 CLAUDE_PARENT_SESSION_ENV_VARS 保持完全一致。"""
+        import re
+
+        root = Path(__file__).resolve().parents[1]
+        host_scope = self.load_host()
+        host_vars = host_scope["CLAUDE_PARENT_SESSION_ENV_VARS"]
+
+        shared_path = root / "crates/elves-harness/src/claude_shared.py"
+        shared_scope = {"__name__": "claude_shared_env_test"}
+        exec(compile(shared_path.read_text(encoding="utf-8"), str(shared_path), "exec"), shared_scope)
+        shared_vars = shared_scope["CLAUDE_PARENT_SESSION_ENV_VARS"]
+
+        claude_rs = (root / "crates/elves-harness/src/claude.rs").read_text(encoding="utf-8")
+        match = re.search(r"CLAUDE_PARENT_SESSION_ENV_VARS:\s*&\[&str\]\s*=\s*&\[(.*?)\];", claude_rs, re.S)
+        self.assertIsNotNone(match, "claude.rs 中应定义 CLAUDE_PARENT_SESSION_ENV_VARS")
+        rust_vars = frozenset(re.findall(r'"([A-Z0-9_]+)"', match.group(1)))
+
+        self.assertEqual(len(rust_vars), 13)
+        self.assertNotIn("CLAUDE_EFFORT", rust_vars)
+        self.assertEqual(host_vars, rust_vars)
+        self.assertEqual(shared_vars, rust_vars)
+
+        polluted = {key: f"parent-{key}" for key in rust_vars}
+        polluted["ClaudeCode"] = "1"
+        polluted["claude_code_entrypoint"] = "claude-desktop"
+        polluted["CLAUDE_EFFORT"] = "high"
+        polluted["KEEP_USER_VAR"] = "ok"
+
+        for clean_fn in (host_scope["_clean_claude_env"], shared_scope["_clean_claude_env"]):
+            cleaned = clean_fn(polluted)
+            for key in rust_vars:
+                self.assertNotIn(key, cleaned)
+            self.assertNotIn("ClaudeCode", cleaned)
+            self.assertNotIn("claude_code_entrypoint", cleaned)
+            self.assertEqual(cleaned["CLAUDE_EFFORT"], "high")
+            self.assertEqual(cleaned["KEEP_USER_VAR"], "ok")
+
+        # 真实通过 Host.start_cli() 启动子进程，验证父会话变量不会透传且 CLAUDE_EFFORT 与显式 env 正常生效。
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "observed.json"
+            inspect_script = (
+                "import json, os, pathlib, sys; "
+                "pathlib.Path(sys.argv[1]).write_text(json.dumps({k: os.environ.get(k) for k in "
+                "['CLAUDECODE','CLAUDE_CODE_SESSION_ID','CLAUDE_CODE_BRIDGE_SESSION_ID',"
+                "'CLAUDE_CODE_ENTRYPOINT','CLAUDE_EFFORT','CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS']}), encoding='utf-8')"
+            )
+            with patch.dict(os.environ, polluted, clear=False):
+                host = host_scope["Host"](
+                    "00000000-0000-4000-8000-000000000009",
+                    {
+                        "argv": [sys.executable, "-c", inspect_script, str(out_path)],
+                        "cwd": "/",
+                        "env": {"CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS": "1"},
+                    },
+                )
+                host.start_cli()
+                try:
+                    self.assertEqual(host.cli.wait(timeout=5), 0)
+                finally:
+                    host.kill()
+                    for stream in (host.cli.stdout, host.cli.stderr):
+                        if stream is not None:
+                            stream.close()
+            observed = json.loads(out_path.read_text(encoding="utf-8"))
+        self.assertIsNone(observed["CLAUDECODE"])
+        self.assertIsNone(observed["CLAUDE_CODE_SESSION_ID"])
+        self.assertIsNone(observed["CLAUDE_CODE_BRIDGE_SESSION_ID"])
+        self.assertIsNone(observed["CLAUDE_CODE_ENTRYPOINT"])
+        self.assertEqual(observed["CLAUDE_EFFORT"], "high")
+        self.assertEqual(observed["CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS"], "1")
+
 
 if __name__ == "__main__":
     unittest.main()

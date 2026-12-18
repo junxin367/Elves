@@ -172,6 +172,7 @@ fn build_isolated_claude_command(
     crate::instances::validate_instance_env_config(config)?;
     if config.is_local() {
         let mut command = crate::process::hidden_tokio_command(&config.executable);
+        crate::claude::strip_claude_parent_session_env(&mut command);
         command.current_dir(local_cwd);
         command.args(args);
         command.kill_on_drop(true);
@@ -183,13 +184,17 @@ fn build_isolated_claude_command(
     //    复制原始 stdin 到 fd 3，再通过 `<&3 3<&-` 传给后台子进程，并立刻关闭父 shell 的 fd 3；
     // 2) 收到 HUP/INT/TERM 时向子进程转发 SIGTERM 并清理空目录，防止超时或取消时遗留 /tmp/elves-isolated-* 与孤儿 claude 进程。
     let mut command = Claude::wsl(config)?;
+    let script = format!(
+        r#"{}d=$(mktemp -d "${{TMPDIR:-/tmp}}/elves-isolated-XXXXXX") || exit 1; pid=""; cleanup(){{ if [ -n "$pid" ]; then kill -TERM "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi; cd / 2>/dev/null || true; rm -rf "$d"; }}; trap 'cleanup; exit 143' HUP INT TERM; trap 'cd / 2>/dev/null || true; rm -rf "$d"' EXIT; cd "$d" || exit 1; exec 3<&0 </dev/null; "$@" <&3 3<&- & pid=$!; exec 3<&-; wait "$pid""#,
+        crate::claude::claude_wsl_unset_env_prefix()
+    );
     command.args([
         "--cd",
         "~",
         "--exec",
         "/bin/bash",
         "-lc",
-        r#"d=$(mktemp -d "${TMPDIR:-/tmp}/elves-isolated-XXXXXX") || exit 1; pid=""; cleanup(){ if [ -n "$pid" ]; then kill -TERM "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi; cd / 2>/dev/null || true; rm -rf "$d"; }; trap 'cleanup; exit 143' HUP INT TERM; trap 'cd / 2>/dev/null || true; rm -rf "$d"' EXIT; cd "$d" || exit 1; exec 3<&0 </dev/null; "$@" <&3 3<&- & pid=$!; exec 3<&-; wait "$pid""#,
+        &script,
         "--",
         &config.executable,
     ]);
@@ -698,5 +703,65 @@ for (let i = 0; i < 64; i++) {
             "超长输出是明确失败，不得误标为 outcome_unknown"
         );
         assert!(format!("{:#}", err.error).contains("输出超过限制"));
+    }
+
+    #[test]
+    fn isolated_claude_command_strips_parent_session_env_and_keeps_effort() {
+        let dir = tempfile::tempdir().unwrap();
+        let local_cfg = WslConfig {
+            distribution: String::new(),
+            user: String::new(),
+            executable: if cfg!(windows) {
+                r"C:\fixture\bin\claude.exe".into()
+            } else {
+                "/fixture/bin/claude".into()
+            },
+        };
+        let local_cmd =
+            build_isolated_claude_command(&local_cfg, dir.path(), &["--print".into()]).unwrap();
+        let envs: Vec<(String, Option<String>)> = local_cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        for key in crate::claude::CLAUDE_PARENT_SESSION_ENV_VARS {
+            assert!(
+                envs.iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case(key) && v.is_none()),
+                "隔离推理本机命令必须剥离父会话变量 {key}"
+            );
+        }
+        assert!(
+            !envs
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("CLAUDE_EFFORT") && v.is_none()),
+            "隔离推理不得移除 CLAUDE_EFFORT"
+        );
+
+        #[cfg(windows)]
+        {
+            let wsl_cfg = WslConfig {
+                distribution: "claude-us".into(),
+                user: "fixture-user".into(),
+                executable: "/fixture/bin/claude".into(),
+            };
+            let wsl_cmd =
+                build_isolated_claude_command(&wsl_cfg, dir.path(), &["--print".into()]).unwrap();
+            let args: Vec<String> = wsl_cmd
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let lc_idx = args.iter().position(|a| a == "-lc").expect("缺少 -lc");
+            assert!(
+                args[lc_idx + 1].starts_with(&crate::claude::claude_wsl_unset_env_prefix()),
+                "WSL 隔离推理必须先 unset 父会话变量"
+            );
+        }
     }
 }

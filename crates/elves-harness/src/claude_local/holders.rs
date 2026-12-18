@@ -376,7 +376,9 @@ fn wait_holders_exit(targets: &[Value], timeout: Duration) -> Vec<Value> {
 }
 
 fn run_cli_stop_job(cli: &str, job: &str) -> bool {
-    let Ok(mut child) = crate::process::hidden_command(cli)
+    let mut command = crate::process::hidden_command(cli);
+    crate::claude::strip_claude_parent_session_env_std(&mut command);
+    let Ok(mut child) = command
         .args(["stop", job])
         .stdin(Stdio::null())
         .stdout(Stdio::null())

@@ -1842,7 +1842,61 @@ impl Claude {
         }
         Ok(Self::local_home_dir()?.join(".claude"))
     }
+}
 
+/// 启动原生 Claude CLI 时须剥离的父会话环境变量戳记（共 13 项）。
+///
+/// 用户要求参考 Orca 清理父 Claude 会话继承的环境变量，但明确保留 `CLAUDE_EFFORT`；
+/// `CLAUDE_CODE_ENTRYPOINT` 只删除父进程继承值、不覆写为自定义标识，使原生 CLI 在 `stream-json` 下
+/// 保持默认 `sdk-cli`，与 `claude_local/history.rs` 和 `claude_shared.py` 的历史解析保持一致。
+/// 同步核对位置：`claude_sdk/host.py`、`claude_shared.py` 中的同名集合。
+pub(crate) const CLAUDE_PARENT_SESSION_ENV_VARS: &[&str] = &[
+    "CLAUDECODE",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_HOST_SESSION_ID",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_BRIDGE_SESSION_ID",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_DESKTOP_APP_VERSION",
+    "CLAUDE_PID",
+    "CLAUDE_AGENT_SDK_VERSION",
+    "CLAUDE_CODE_ENTRYPOINT",
+];
+
+pub(crate) fn is_claude_parent_session_env_var(name: &str) -> bool {
+    CLAUDE_PARENT_SESSION_ENV_VARS
+        .iter()
+        .any(|key| key.eq_ignore_ascii_case(name))
+}
+
+/// 从同步 `std::process::Command` 剥离父 Claude 会话继承的环境变量（按大小写不敏感匹配，兼容 Windows 变体）。
+pub(crate) fn strip_claude_parent_session_env_std(command: &mut std::process::Command) {
+    for key in CLAUDE_PARENT_SESSION_ENV_VARS {
+        command.env_remove(key);
+    }
+    for (key, _) in std::env::vars_os() {
+        if let Some(name) = key.to_str()
+            && is_claude_parent_session_env_var(name)
+        {
+            command.env_remove(&key);
+        }
+    }
+}
+
+/// 从异步 `tokio::process::Command` 剥离父 Claude 会话继承的环境变量。
+pub(crate) fn strip_claude_parent_session_env(command: &mut Command) {
+    strip_claude_parent_session_env_std(command.as_std_mut());
+}
+
+/// 构造 WSL `bash -lc` 启动原生 Claude CLI 前的 `unset` 命令前缀（与 `CLAUDE_PARENT_SESSION_ENV_VARS` 同源）。
+pub(crate) fn claude_wsl_unset_env_prefix() -> String {
+    format!("unset {}; ", CLAUDE_PARENT_SESSION_ENV_VARS.join(" "))
+}
+
+impl Claude {
     /// 构造工作在指定项目目录或目标实例用户 Home 目录的无窗口 Claude CLI 命令（兼容本机与 WSL）。
     /// 当 `cwd` 为 `None` 或空串时，本机回退 `local_home_dir`，WSL 统一回退 `"~"`。
     pub(super) fn cli_command(config: &WslConfig, cwd: Option<&str>) -> anyhow::Result<Command> {
@@ -1850,6 +1904,7 @@ impl Claude {
         let effective_cwd = cwd.filter(|dir| !dir.is_empty());
         if config.is_local() {
             let mut command = crate::process::hidden_tokio_command(&config.executable);
+            strip_claude_parent_session_env(&mut command);
             match effective_cwd {
                 Some(dir) => {
                     command.current_dir(dir);
@@ -1862,8 +1917,17 @@ impl Claude {
             return Ok(command);
         }
         let mut command = Self::wsl(config)?;
-        command.args(["--cd", effective_cwd.unwrap_or("~")]);
-        Self::wsl_login_exec(&mut command, &config.executable);
+        let script = format!("{}exec \"$@\"", claude_wsl_unset_env_prefix());
+        command.args([
+            "--cd",
+            effective_cwd.unwrap_or("~"),
+            "--exec",
+            "/bin/bash",
+            "-lc",
+            &script,
+            "--",
+            &config.executable,
+        ]);
         Ok(command)
     }
 
@@ -1873,6 +1937,7 @@ impl Claude {
         crate::instances::validate_instance_env_config(config)?;
         if config.is_local() {
             let mut command = crate::process::hidden_tokio_command(&config.executable);
+            strip_claude_parent_session_env(&mut command);
             command
                 .current_dir(Self::local_home_dir()?)
                 .env("DISABLE_AUTOUPDATER", "1")
@@ -1881,13 +1946,17 @@ impl Claude {
             return Ok(command);
         }
         let mut command = Self::wsl(config)?;
+        let script = format!(
+            "{}DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 exec \"$@\"",
+            claude_wsl_unset_env_prefix()
+        );
         command.args([
             "--cd",
             "~",
             "--exec",
             "/bin/bash",
             "-lc",
-            "DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 exec \"$@\"",
+            &script,
             "--",
             &config.executable,
         ]);
@@ -1899,6 +1968,7 @@ impl Claude {
         anyhow::ensure!(!config.is_local(), "本机 Claude 实例不使用 WSL");
         crate::instances::validate_instance_env_config(config)?;
         let mut command = crate::process::hidden_tokio_command("wsl.exe");
+        strip_claude_parent_session_env(&mut command);
         command.args([
             "--distribution",
             &config.distribution,

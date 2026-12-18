@@ -61,6 +61,106 @@ fn wsl_claude_commands_load_login_environment_before_exec() {
     );
 }
 
+#[test]
+fn claude_parent_session_env_stripping_covers_local_and_wsl_and_preserves_effort() {
+    assert_eq!(CLAUDE_PARENT_SESSION_ENV_VARS.len(), 13);
+    assert!(
+        !CLAUDE_PARENT_SESSION_ENV_VARS
+            .iter()
+            .any(|key| key.eq_ignore_ascii_case("CLAUDE_EFFORT")),
+        "按用户要求保留 CLAUDE_EFFORT"
+    );
+    assert!(is_claude_parent_session_env_var("claudecode"));
+    assert!(is_claude_parent_session_env_var(
+        "CLAUDE_CODE_BRIDGE_SESSION_ID"
+    ));
+    assert!(is_claude_parent_session_env_var("claude_code_entrypoint"));
+    assert!(!is_claude_parent_session_env_var("CLAUDE_EFFORT"));
+
+    let assert_stripped = |cmd: &tokio::process::Command| {
+        let envs: Vec<(String, Option<String>)> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        for key in CLAUDE_PARENT_SESSION_ENV_VARS {
+            assert!(
+                envs.iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case(key) && v.is_none()),
+                "命令缺少对父会话变量 {key} 的剥离"
+            );
+        }
+        assert!(
+            !envs
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("CLAUDE_EFFORT") && v.is_none()),
+            "不得移除 CLAUDE_EFFORT"
+        );
+        assert!(
+            !envs
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("CLAUDE_CODE_ENTRYPOINT") && v.is_some()),
+            "不得把 CLAUDE_CODE_ENTRYPOINT 覆写为自定义值"
+        );
+    };
+
+    let local_cfg = WslConfig {
+        distribution: String::new(),
+        user: String::new(),
+        executable: if cfg!(windows) {
+            r"C:\fixture\bin\claude.exe".into()
+        } else {
+            "/fixture/bin/claude".into()
+        },
+    };
+    let local_cli = Claude::cli_command(&local_cfg, None).unwrap();
+    assert_stripped(&local_cli);
+    let local_probe = Claude::home_probe_command(&local_cfg).unwrap();
+    assert_stripped(&local_probe);
+    let local_logout = Claude::build_logout_command(&local_cfg).unwrap();
+    assert_stripped(&local_logout);
+
+    let unset_prefix = claude_wsl_unset_env_prefix();
+    assert!(unset_prefix.starts_with("unset "));
+    assert!(unset_prefix.ends_with("; "));
+    for key in CLAUDE_PARENT_SESSION_ENV_VARS {
+        assert!(unset_prefix.contains(key));
+    }
+    assert!(!unset_prefix.contains("CLAUDE_EFFORT"));
+
+    #[cfg(windows)]
+    {
+        let wsl_cfg = WslConfig {
+            distribution: "claude-us".into(),
+            user: "fixture-user".into(),
+            executable: "/fixture/bin/claude".into(),
+        };
+        for wsl_cmd in [
+            Claude::cli_command(&wsl_cfg, Some("/workspace")).unwrap(),
+            Claude::home_probe_command(&wsl_cfg).unwrap(),
+            Claude::build_logout_command(&wsl_cfg).unwrap(),
+        ] {
+            assert_stripped(&wsl_cmd);
+            let args: Vec<String> = wsl_cmd
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let lc_idx = args.iter().position(|a| a == "-lc").expect("缺少 -lc");
+            assert!(
+                args[lc_idx + 1].starts_with(&unset_prefix),
+                "WSL bash 脚本必须先 unset 父会话环境变量：{}",
+                args[lc_idx + 1]
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn image_payload_at_http_limit_keeps_room_for_the_internal_json_envelope() {
     let content = json!([{"type":"image","source":{"type":"base64","media_type":"image/png",

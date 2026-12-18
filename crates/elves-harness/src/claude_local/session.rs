@@ -1483,7 +1483,9 @@ impl NativeSession {
         last_seen: Option<&str>,
         cwd: &str,
     ) -> Result<Value, RewindError> {
-        let mut child = crate::process::hidden_command(&self.cli)
+        let mut command = crate::process::hidden_command(&self.cli);
+        crate::claude::strip_claude_parent_session_env_std(&mut command);
+        let mut child = command
             .args([
                 "-p",
                 "--input-format",
