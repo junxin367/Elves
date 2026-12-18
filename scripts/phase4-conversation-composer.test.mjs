@@ -2726,4 +2726,8 @@ test("2026-12-18 回归：会话工具调用展示对回 v0.1.3 基线且保留�
   );
   assert.match(toolOutputsSrc, /tool-result-label[\s\S]*?纯文本/, "GenericToolOutputBody 必须渲染基线「纯文本」顶栏");
   assert.match(toolOutputsSrc, /显示更多输出/, "CommandShellBlock 与 GenericToolOutputBody 必须支持 20,000 字分页按钮");
+  // 9) 用户确认缩进规则（2026-12-18）：.command-group-panel 左缩进 22px（无竖线），第 3 层 .tool-body 二级缩进统一 0px
+  assert.match(activitySrc, /command-group-panel[^"]*pl-\[22px\]/, "工具展开子项列表 .command-group-panel 必须使用 22px 左缩进（对齐 16px 图标 + 6px 间距）");
+  assert.doesNotMatch(activitySrc, /command-group-panel[^"]*border-l/, "用户确认工具展开列表不显示左侧参考竖线");
+  assert.doesNotMatch(activitySrc, /tool-body[^"]*pl-5/, "第 3 层 .tool-body 二级缩进必须保持 0px，不得叠加 pl-5");
 });

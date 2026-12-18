@@ -220,7 +220,7 @@ function ActivityStepItemDetails({
             className="tool-body mt-1.5"
           />
         ) : kind === "reasoning" ? (
-          <div className="tool-body mt-1 pl-5 text-fg-secondary select-text">
+          <div className="tool-body mt-1 text-fg-secondary select-text">
             {reasoningBody ? (
               <div className="tool-output reasoning-output markdown">
                 <MarkdownView text={reasoningBody} streaming={isRunning} onOpenFileLink={onOpenFileLink} onCopyCode={onCopyCode} />
@@ -545,8 +545,9 @@ function CommandGroupBlock({
       {open ? (
         <div
           data-role="activity-group-panel"
-          // 对齐 6072e9be6 conversation.css:670：展开明细无左边框缩进，紧贴内容左缘排布。
-          className="command-group-panel mt-[2px] mb-[6px] flex min-w-0 flex-col p-0 text-[1rem] select-text"
+          // 用户确认（2026-12-18）：工具展开子项列表左缩进 22px（对齐第 2 层 16px 图标 + 6px 间距的标题文字左缘），无层级参考竖线；
+          // 第 3 层展开卡片 .tool-body 二级缩进统一保持 0px（桌面与手机共用）。
+          className="command-group-panel mt-[2px] mb-[6px] flex min-w-0 flex-col py-0 pr-0 pl-[22px] text-[1rem] select-text"
         >
           {steps.length === 0 ? (
             <div className="py-1 text-muted">暂无详细步骤记录</div>
