@@ -2732,6 +2732,71 @@ test("2026-12-18 回归：会话工具调用展示对回 v0.1.3 基线且保留�
   assert.doesNotMatch(activitySrc, /tool-body[^"]*pl-5/, "第 3 层 .tool-body 二级缩进必须保持 0px，不得叠加 pl-5");
 });
 
+test("2026-12-18 回归：projectTurnsToTranscript 优先消费服务端 displayText / quotePromptText 并透传粘贴文件胶囊", () => {
+  const pastedPath = "C:\\Users\\junes\\.elves\\desktop-input-files\\ca49a7756\\1b72bec6\\0\\pasted-text-1.txt";
+  const rawWithPath = `这个就是\n\n附加的本地文件和文件夹：\n"${pastedPath.replace(/\\/g, "\\\\")}"`;
+
+  const projected = viewProjectors.projectTurnsToTranscript([
+    {
+      id: "turn-paste-1",
+      status: "completed",
+      items: [
+        {
+          id: "u-paste-ok",
+          type: "userMessage",
+          content: [{ type: "text", text: rawWithPath }],
+          displayText: "这个就是",
+          fileAttachments: [{ kind: "file", name: "pasted-text-1.txt", path: pastedPath, size: 1073225 }],
+        },
+        {
+          id: "u-file-only",
+          type: "userMessage",
+          content: [{ type: "text", text: `\n\n附加的本地文件和文件夹：\n"${pastedPath.replace(/\\/g, "\\\\")}"` }],
+          displayText: "",
+          fileAttachments: [{ kind: "file", name: "pasted-text-1.txt", path: pastedPath, size: 1073225 }],
+        },
+        {
+          id: "u-invalidated",
+          type: "userMessage",
+          content: [{ type: "text", text: rawWithPath }],
+          displayText: null,
+          fileAttachments: [],
+        },
+        {
+          id: "u-quoted",
+          type: "userMessage",
+          content: [{ type: "text", text: "> 原文引用\n\n只看这里" }],
+          displayText: "> 原文引用\n\n只看这里",
+          quotePromptText: "只看这里",
+          quotedReferences: [{ id: "q1", kind: "message", placement: "top", preview: "原文引用" }],
+        },
+      ],
+    },
+  ]);
+
+  const okMsg = projected.find(it => it.id === "u-paste-ok");
+  assert.ok(okMsg);
+  assert.equal(okMsg.text, "这个就是", "必须优先展示服务端剥离路径后的 displayText");
+  assert.equal(okMsg.rawTextForQuoteUnwrap, rawWithPath, "必须保留原生完整正文供行内编辑脱壳");
+  assert.equal(okMsg.attachments?.length, 1);
+  assert.equal(okMsg.attachments?.[0]?.name, "pasted-text-1.txt");
+
+  const fileOnlyMsg = projected.find(it => it.id === "u-file-only");
+  assert.ok(fileOnlyMsg);
+  assert.equal(fileOnlyMsg.text, "", "纯粘贴文件发送时 displayText 为空串，不得回退渲染尾部路径块");
+  assert.equal(fileOnlyMsg.attachments?.length, 1);
+
+  const invalidatedMsg = projected.find(it => it.id === "u-invalidated");
+  assert.ok(invalidatedMsg);
+  assert.equal(invalidatedMsg.text, rawWithPath, "服务端显式置 displayText: null 撤回失效附件时必须保留完整原文");
+  assert.equal(invalidatedMsg.attachments, undefined);
+
+  const quotedMsg = projected.find(it => it.id === "u-quoted");
+  assert.ok(quotedMsg);
+  assert.equal(quotedMsg.text, "只看这里", "带 quotedReferences 且有 quotePromptText 时必须优先展示纯提问正文");
+  assert.equal(quotedMsg.rawTextForQuoteUnwrap, "> 原文引用\n\n只看这里");
+});
+
 test("2026-12-18 回归：目标卡操作、排队行更多菜单与正文工具/看图折叠头悬停保持透明无灰底", () => {
   const convDir = path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation");
   const goalSrc = readFileSync(path.join(convDir, "GoalBannerCard.tsx"), "utf8");

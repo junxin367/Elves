@@ -347,6 +347,28 @@ pub fn ensure_debug_client_not_running(target_dir: &Path) -> anyhow::Result<()> 
     )
 }
 
+/// 读取当前 Debug 状态目录关联的正式版只读基线来源目录（例如 `~/.elves`）。
+/// 仅当 `.debug-baseline-v1.json` 为普通非链接文件且 `sourceDir` 为与当前目录不同的非链接绝对目录时返回，
+/// 供 Debug 并存版只读核验正式版历史会话内嵌的 `desktop-input-files` 附件展示，绝不用于写入正式目录。
+pub fn read_baseline_source_dir(state_dir: &Path) -> Option<PathBuf> {
+    let marker_path = state_dir.join(BASELINE_MARKER_FILE);
+    if !is_regular_non_link_file(&marker_path) {
+        return None;
+    }
+    let meta = fs::symlink_metadata(&marker_path).ok()?;
+    if meta.len() == 0 || meta.len() > 64 * 1024 {
+        return None;
+    }
+    let bytes = fs::read(&marker_path).ok()?;
+    let marker: BaselineMarker = serde_json::from_slice(&bytes).ok()?;
+    let source_dir = PathBuf::from(marker.source_dir.trim());
+    if !source_dir.is_absolute() || same_directory(&source_dir, state_dir) {
+        return None;
+    }
+    let source_meta = crate::read_non_link_metadata(&source_dir, false).ok()?;
+    source_meta.is_dir().then_some(source_dir)
+}
+
 /// 仅在 `debug-edition` 默认状态目录（未显式设 `ELVES_STATE_DIR`）首次启动时，
 /// 自动从正式版 `~/.elves` 只读同步一份项目与配置基线到 `~/.elves-debug`。
 pub fn ensure_debug_baseline_if_needed() -> anyhow::Result<DebugBaselineReport> {
@@ -1628,5 +1650,37 @@ mod tests {
                 "重置后应彻底清理已删除源目录：{dir}"
             );
         }
+    }
+
+    #[test]
+    fn read_baseline_source_dir_returns_valid_production_dir_and_rejects_invalid_markers() {
+        let temp = tempfile::tempdir().unwrap();
+        let prod = temp.path().join("prod");
+        let debug = temp.path().join("debug");
+        fs::create_dir_all(&prod).unwrap();
+        fs::create_dir_all(&debug).unwrap();
+
+        assert!(read_baseline_source_dir(&debug).is_none());
+
+        seed_debug_baseline(&prod, &debug, false).unwrap();
+        let resolved = read_baseline_source_dir(&debug).expect("应解析出正式版只读来源目录");
+        assert!(same_directory(&resolved, &prod));
+
+        // 指向自身或损坏 JSON 时一律返回 None
+        let self_marker = serde_json::json!({
+            "syncedAtMs": 1,
+            "sourceDir": debug.to_string_lossy(),
+            "copiedSettings": false,
+            "copiedHarnessDb": false,
+        });
+        fs::write(
+            debug.join(BASELINE_MARKER_FILE),
+            serde_json::to_vec(&self_marker).unwrap(),
+        )
+        .unwrap();
+        assert!(read_baseline_source_dir(&debug).is_none());
+
+        fs::write(debug.join(BASELINE_MARKER_FILE), b"{broken").unwrap();
+        assert!(read_baseline_source_dir(&debug).is_none());
     }
 }

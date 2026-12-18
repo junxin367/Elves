@@ -1351,8 +1351,25 @@ function computeHistoryGapIndex(turn: ThreadTurnRecord, items: readonly ThreadTu
   return index;
 }
 
+// 对齐基线 v0.1.3（user-content.js:87-99）：服务端通过 `quotePromptText` / `displayText` 将附件路径块
+// （`\n\n附加的本地文件和文件夹：\n"..."`）与引用块从展示正文中分离，但保留原生 `content[].text` 供历史与重发保真；
+// 前端必须优先消费 `quotePromptText`（带引用时）与 `displayText`（显式 `null` 表示服务端撤回失效展示，回退原生文本），
+// 同时把原生完整文本透传至 `rawTextForQuoteUnwrap` 供行内编辑脱壳还原。
+function resolveUserMessageDisplayText(raw: ThreadTurnItem): { readonly text: string; readonly rawText: string } {
+  const rawText = readItemText(raw);
+  const rec = raw as Record<string, unknown>;
+  const hasQuotedRefs = Array.isArray(rec.quotedReferences) && rec.quotedReferences.length > 0;
+  if (hasQuotedRefs && typeof rec.quotePromptText === "string") {
+    return { text: rec.quotePromptText, rawText };
+  }
+  if (Object.prototype.hasOwnProperty.call(rec, "displayText")) {
+    return { text: typeof rec.displayText === "string" ? rec.displayText : rawText, rawText };
+  }
+  return { text: rawText, rawText };
+}
+
 function projectUserMessageItem(raw: ThreadTurnItem, turnId: string, pendingSteering = false): ExtendedTranscriptItem {
-  const text = readItemText(raw);
+  const { text, rawText } = resolveUserMessageDisplayText(raw);
   const createdAtMs = resolveProjectedMessageSentAtMs(raw);
   const media = projectUserMedia(raw);
   const attachments = projectUserFileAttachments(raw);
@@ -1363,6 +1380,7 @@ function projectUserMessageItem(raw: ThreadTurnItem, turnId: string, pendingStee
   return {
     id: raw.id,
     text,
+    ...(rawText && rawText !== text ? { rawTextForQuoteUnwrap: rawText } : {}),
     turnId,
     ...(createdAtMs !== undefined ? { createdAtMs } : {}),
     role: "user",

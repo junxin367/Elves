@@ -337,11 +337,18 @@ fn attachment_path_key(path: &str) -> String {
     }
 }
 
-fn owned_attachment_location(
-    directory: &Path,
-    source: &str,
-) -> Option<(PathBuf, String, String, String, usize, String)> {
-    let root = attachment_path_key(directory.to_str()?);
+struct ParsedAttachmentLocation {
+    root_kind: String,
+    owner_hash_raw: String,
+    owner_hash_lower: String,
+    batch: String,
+    index_str: String,
+    index: usize,
+    name: String,
+}
+
+fn parse_attachment_under_root(root_dir: &Path, source: &str) -> Option<ParsedAttachmentLocation> {
+    let root = attachment_path_key(root_dir.to_str()?);
     let path = attachment_path_key(source);
     let tail = path.strip_prefix(&format!("{}/", root.trim_end_matches('/')))?;
     let parts: Vec<_> = tail.split('/').collect();
@@ -362,19 +369,45 @@ fn owned_attachment_location(
     {
         return None;
     }
-    let mut slot = directory.to_owned();
+    Some(ParsedAttachmentLocation {
+        root_kind: parts[0].into(),
+        owner_hash_raw: parts[1].into(),
+        owner_hash_lower: parts[1].to_ascii_lowercase(),
+        batch: parts[2].into(),
+        index_str: parts[3].into(),
+        index,
+        name: parts[4].into(),
+    })
+}
+
+fn verify_attachment_in_dir(base_dir: &Path, loc: &ParsedAttachmentLocation) -> Option<PathBuf> {
+    let mut slot = base_dir.to_owned();
     // 不把正文中的任意路径提升为读取权限；每层均须位于服务暂存区，且不能经过链接或重解析点。
-    for part in &parts[..4] {
+    for part in [
+        loc.root_kind.as_str(),
+        loc.owner_hash_raw.as_str(),
+        loc.batch.as_str(),
+        loc.index_str.as_str(),
+    ] {
         slot.push(part);
         checked_directory(&slot).ok()?;
     }
+    Some(slot.join(&loc.name))
+}
+
+fn owned_attachment_location(
+    directory: &Path,
+    source: &str,
+) -> Option<(PathBuf, String, String, String, usize, String)> {
+    let loc = parse_attachment_under_root(directory, source)?;
+    let file_path = verify_attachment_in_dir(directory, &loc)?;
     Some((
-        slot.join(parts[4]),
-        parts[0].into(),
-        parts[1].to_ascii_lowercase(),
-        parts[2].into(),
-        index,
-        parts[4].into(),
+        file_path,
+        loc.root_kind,
+        loc.owner_hash_lower,
+        loc.batch,
+        loc.index,
+        loc.name,
     ))
 }
 
@@ -428,19 +461,36 @@ pub(crate) fn format_bridged_paths_text(base_prompt: &str, paths: &[String]) -> 
     format!("{base_prompt}{PATH_BLOCK_PREFIX}{references}")
 }
 
-fn stored_file_attachment(directory: &Path, source: &str) -> Option<Value> {
-    let (path, root, batch, index, name) = owned_attachment_path(directory, source)?;
-    let (kind, size) = if root == STAGED_ROOT {
+/// 仅在 Debug 并存版（`debug-edition`）读取 `.debug-baseline-v1.json` 登记的正式版只读基线目录；
+/// 正式版编译恒返回 `None`，绝不放宽路径归属边界。
+fn debug_readonly_source_dir(_directory: &Path) -> Option<PathBuf> {
+    #[cfg(feature = "debug-edition")]
+    {
+        elves_core::debug_baseline::read_baseline_source_dir(_directory)
+    }
+    #[cfg(not(feature = "debug-edition"))]
+    {
+        None
+    }
+}
+
+fn read_attachment_metadata_in_dir(
+    base_dir: &Path,
+    loc: &ParsedAttachmentLocation,
+    source: &str,
+) -> Option<Value> {
+    let path = verify_attachment_in_dir(base_dir, loc)?;
+    let (kind, size) = if loc.root_kind == STAGED_ROOT {
         let manifest = path.parent()?.parent()?.join("inputs.json");
         if checked_file(&manifest).ok()?.len() > MAX_MANIFEST_BYTES as u64 {
             return None;
         }
         let inputs: Vec<StagedInput> =
             serde_json::from_slice(&std::fs::read(manifest).ok()?).ok()?;
-        let input = inputs.get(index)?;
-        if input.name != name
-            || input.staged.id != batch
-            || input.staged.index != index
+        let input = inputs.get(loc.index)?;
+        if input.name != loc.name
+            || input.staged.id != loc.batch
+            || input.staged.index != loc.index
             || !matches!(input.kind.as_str(), "file" | "folder")
         {
             return None;
@@ -454,7 +504,24 @@ fn stored_file_attachment(directory: &Path, source: &str) -> Option<Value> {
             metadata.len(),
         )
     };
-    Some(json!({"kind":kind,"name":name,"path":source,"size":size}))
+    Some(json!({"kind":kind,"name":loc.name,"path":source,"size":size}))
+}
+
+/// 供历史消息只读展示投影定位附件：优先核验当前状态目录；若处于 Debug 并存版且历史消息记录的是
+/// 正式版 `~/.elves/desktop-input-files/...` 路径，先查本地 Debug 副本，副本缺失或未同步该批次时
+/// 再只读核验正式版目录（仍严格执行五段布局、无符号链接与清单校验，绝不写入正式目录）。
+fn stored_file_attachment(
+    directory: &Path,
+    fallback_source_dir: Option<&Path>,
+    source: &str,
+) -> Option<Value> {
+    if let Some(loc) = parse_attachment_under_root(directory, source) {
+        return read_attachment_metadata_in_dir(directory, &loc, source);
+    }
+    let source_dir = fallback_source_dir?;
+    let loc = parse_attachment_under_root(source_dir, source)?;
+    read_attachment_metadata_in_dir(directory, &loc, source)
+        .or_else(|| read_attachment_metadata_in_dir(source_dir, &loc, source))
 }
 
 fn is_owned_path_in_root(directory: &Path, source: &str) -> bool {
@@ -465,7 +532,11 @@ fn is_owned_path_in_root(directory: &Path, source: &str) -> bool {
         .any(|kind| path.starts_with(&format!("{}/{kind}/", root.trim_end_matches('/'))))
 }
 
-fn bridged_message(directory: &Path, item: &Value) -> Option<(String, Vec<Value>)> {
+fn bridged_message_with_fallback(
+    directory: &Path,
+    fallback_source_dir: Option<&Path>,
+    item: &Value,
+) -> Option<(String, Vec<Value>)> {
     if item["type"] != "userMessage" {
         return None;
     }
@@ -480,7 +551,7 @@ fn bridged_message(directory: &Path, item: &Value) -> Option<(String, Vec<Value>
                     // 整个附件块都确认后才隐藏路径；格式损坏、普通引用及无法核对的路径保留原文。
                     let attachments = paths
                         .iter()
-                        .map(|path| stored_file_attachment(directory, path))
+                        .map(|path| stored_file_attachment(directory, fallback_source_dir, path))
                         .collect::<Option<Vec<_>>>()?;
                     texts.push(prompt.to_owned());
                     for attachment in attachments {
@@ -497,7 +568,7 @@ fn bridged_message(directory: &Path, item: &Value) -> Option<(String, Vec<Value>
             // 仍须经同一暂存归属核验恢复到 fileAttachments，保障历史芯片展示与 `/rewind` 编辑完整保留。
             Some("mention") if part["acpMedia"] == true => {
                 let path = part["path"].as_str()?;
-                let attachment = stored_file_attachment(directory, path)?;
+                let attachment = stored_file_attachment(directory, fallback_source_dir, path)?;
                 let key = attachment["path"].as_str().unwrap_or("").to_owned();
                 if seen_paths.insert(key) {
                     files.push(attachment);
@@ -509,10 +580,22 @@ fn bridged_message(directory: &Path, item: &Value) -> Option<(String, Vec<Value>
     (!files.is_empty()).then_some((texts.join("\n"), files))
 }
 
-fn has_owned_bridge(directory: &Path, item: &Value) -> bool {
+fn bridged_message(directory: &Path, item: &Value) -> Option<(String, Vec<Value>)> {
+    bridged_message_with_fallback(directory, None, item)
+}
+
+fn has_owned_bridge_with_fallback(
+    directory: &Path,
+    fallback_source_dir: Option<&Path>,
+    item: &Value,
+) -> bool {
     if item["type"] != "userMessage" {
         return false;
     }
+    let matches_known_root = |path: &str| {
+        is_owned_path_in_root(directory, path)
+            || fallback_source_dir.is_some_and(|source_dir| is_owned_path_in_root(source_dir, path))
+    };
     item["content"]
         .as_array()
         .into_iter()
@@ -522,29 +605,33 @@ fn has_owned_bridge(directory: &Path, item: &Value) -> bool {
                 && let Some(text) = part["text"].as_str()
                 && let Some((_, paths)) = bridged_paths(text)
             {
-                return paths
-                    .iter()
-                    .any(|path| is_owned_path_in_root(directory, path));
+                return paths.iter().any(|path| matches_known_root(path));
             }
             if part["type"] == "mention" && part["acpMedia"] == true {
-                return part["path"]
-                    .as_str()
-                    .is_some_and(|path| is_owned_path_in_root(directory, path));
+                return part["path"].as_str().is_some_and(matches_known_root);
             }
             false
         })
 }
 
-/// true 表示已处理本服务的附件传输块；核对失败会显式清除展示字段，仍保留完整原生正文。
-pub(super) fn project_file_message(directory: &Path, item: &mut Value) -> bool {
-    if let Some((text, files)) = bridged_message(directory, item) {
+fn has_owned_bridge(directory: &Path, item: &Value) -> bool {
+    has_owned_bridge_with_fallback(directory, None, item)
+}
+
+fn project_file_message_with_fallback(
+    directory: &Path,
+    fallback_source_dir: Option<&Path>,
+    item: &mut Value,
+) -> bool {
+    if let Some((text, files)) = bridged_message_with_fallback(directory, fallback_source_dir, item)
+    {
         // 用户要求 Claude/AGY 与 Codex 共用文件附件显示。CLI 正文保持原样用于回执、历史和重发，
         // 展示字段由已落盘附件恢复；刷新、分页、实时接替均调用同一投影，不依赖浏览器发送缓存。
         item["displayText"] = json!(text);
         item["fileAttachments"] = json!(files);
         return true;
     }
-    if has_owned_bridge(directory, item) {
+    if has_owned_bridge_with_fallback(directory, fallback_source_dir, item) {
         // 用户要求无法核对时保留原文：明确失效必须同时撤回两个展示字段，
         // 不能用“字段缺失”让客户端把上一份已失效的附件和隐藏后的文字合并回来。
         item["displayText"] = Value::Null;
@@ -552,6 +639,12 @@ pub(super) fn project_file_message(directory: &Path, item: &mut Value) -> bool {
         return true;
     }
     false
+}
+
+/// true 表示已处理本服务的附件传输块；核对失败会显式清除展示字段，仍保留完整原生正文。
+pub(super) fn project_file_message(directory: &Path, item: &mut Value) -> bool {
+    let fallback = debug_readonly_source_dir(directory);
+    project_file_message_with_fallback(directory, fallback.as_deref(), item)
 }
 
 pub(super) fn retain_history_files(
@@ -2504,5 +2597,75 @@ mod tests {
 
         server.abort();
         let _ = server.await;
+    }
+
+    #[test]
+    fn input_files_debug_fallback_projects_production_pasted_file_without_widening_non_debug() {
+        let prod = tempfile::tempdir().unwrap();
+        let debug = tempfile::tempdir().unwrap();
+        let source = prod.path().join("raw-paste.txt");
+        std::fs::write(&source, b"large pasted text payload").unwrap();
+        let inputs = stage_desktop_files(
+            prod.path(),
+            "desktop-device",
+            json!([{"kind":"file","name":"pasted-text-1.txt","size":25,"directories":[],
+                "files":[{"path":"pasted-text-1.txt","size":25}]}]),
+            vec![std::fs::File::open(&source).unwrap()],
+        )
+        .unwrap();
+        let paths = store(
+            prod.path(),
+            "desktop-device",
+            "req-paste",
+            &parse(&json!({"files":inputs}), true).unwrap(),
+        )
+        .unwrap();
+        let prod_file_path = paths[0].to_string_lossy().into_owned();
+        let mut payload = json!({"prompt":"这个就是"});
+        append_paths(&mut payload, vec![prod_file_path.clone()]);
+        let raw_item =
+            json!({"type":"userMessage","content":[{"type":"text","text":payload["prompt"]}]});
+
+        // 1) 无 fallback（正式版隔离语义）：debug 目录不得越权识别 prod 目录路径
+        let mut without_fallback = raw_item.clone();
+        assert!(!project_file_message_with_fallback(
+            debug.path(),
+            None,
+            &mut without_fallback
+        ));
+        assert!(without_fallback.get("displayText").is_none());
+        assert!(without_fallback.get("fileAttachments").is_none());
+
+        // 2) Debug 版携带经校验的正式版只读来源目录：即便 debug 副本尚未同步该批次，仍可只读投影展示字段
+        let mut with_fallback = raw_item.clone();
+        assert!(project_file_message_with_fallback(
+            debug.path(),
+            Some(prod.path()),
+            &mut with_fallback
+        ));
+        assert_eq!(with_fallback["displayText"], "这个就是");
+        assert_eq!(
+            with_fallback["fileAttachments"][0]["name"],
+            "pasted-text-1.txt"
+        );
+        assert_eq!(with_fallback["fileAttachments"][0]["path"], prod_file_path);
+        assert_eq!(with_fallback["fileAttachments"][0]["size"], 25);
+
+        // 3) 若正式版对应暂存清单被删除，应识别为已失效并显式撤回展示字段
+        let manifest = paths[0]
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("inputs.json");
+        std::fs::remove_file(&manifest).unwrap();
+        let mut invalidated = with_fallback.clone();
+        assert!(project_file_message_with_fallback(
+            debug.path(),
+            Some(prod.path()),
+            &mut invalidated
+        ));
+        assert_eq!(invalidated["displayText"], Value::Null);
+        assert_eq!(invalidated["fileAttachments"], json!([]));
     }
 }
