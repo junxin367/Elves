@@ -3,11 +3,12 @@ import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { loadHarnessCss } from "./harness-css-helper.mjs";
+import { loadHarnessCss, loadUiStylesheet } from "./harness-css-helper.mjs";
 import { REPO_ROOT, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 import { formatExactTokenCount, formatQuotaResetCompact, formatQuotaResetDetailed, formatTokenCount, maskAccountEmail } from "../assets/harness/format.js";
 
 const model = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/conversationModel.ts");
+const viewProjectors = await importWorkspaceModule("apps/elves-workspace/src/workspace/workspaceViewProjectors.ts");
 const protocolComposerRules = await importWorkspaceModule("apps/elves-workspace/src/protocol/composer/composer-rules.ts");
 const protocolMetrics = await importWorkspaceModule("apps/elves-workspace/src/protocol/composer/metrics.ts");
 const protocolSendRules = await importWorkspaceModule("apps/elves-workspace/src/protocol/composer/session-send-rules.ts");
@@ -51,18 +52,25 @@ const {
   createNewChatDraftSlot,
   createQuestionStepState,
   decideSendDisposition,
+  detectSkillReadInfo,
   evaluateEscapedMenuSuppression,
+  extractCommandText,
   extractEditableQuotesFromMessage,
+  extractToolResultParts,
   extractUserMessageNavEntries,
   filterFileMentionCandidates,
   filterSlashAutocompleteItems,
   findFirstUnansweredRequiredIndex,
   flushPendingActivityTransition,
+  formatBackgroundCommandLabel,
   formatReasoningEffortLabel,
   formatTokenUsageSummary,
+  genericToolPresentation,
   getDesktopLocalInputsBridge,
   groupUserMessageNavEntries,
   isApprovalDockComposerCompact,
+  isBuiltinToolStep,
+  isGenericToolFailed,
   isPaneEventStale,
   isRetryableTurnError,
   moveQueuedMessageByDelta,
@@ -80,6 +88,7 @@ const {
   resolveApprovalDockCollapsedHeightPx,
   resolveCompactionBannerState,
   resolveComposerReasoningEffortOptions,
+  resolveIntegrationToolName,
   resolvePaneCapabilities,
   sanitizeQuestionIntro,
   shouldShowOptimisticMessageInTranscript,
@@ -315,7 +324,7 @@ test("过程摘要流式平滑：420ms dwell 尾帧合并、320ms 空窗思考�
   assert.equal(resolveActivityCrossfadeMs(false), 180);
   assert.equal(resolveActivityCrossfadeMs(true), 0);
 
-  // 首帧零延迟落定
+  // 首帧零延迟落定（对齐基线 v0.1.3 activity-state.js:204-206：command/fileChange/webSearch 运行态固定展示动作语义文案）
   const step1 = summarizeActivitySteps([{ id: "s1", kind: "command", title: "运行测试", status: "running" }], true);
   const t0 = computeActivityDisplayTransition({
     current: createInitialActivityDisplayState(),
@@ -324,27 +333,27 @@ test("过程摘要流式平滑：420ms dwell 尾帧合并、320ms 空窗思考�
   });
   assert.equal(t0.action, "commit-immediate");
   assert.equal(t0.waitMs, 0);
-  assert.equal(t0.nextState.committed?.text, "运行测试");
+  assert.equal(t0.nextState.committed?.text, "正在运行命令");
 
   // 100ms 后快速切到 step2，随后 200ms 时又切到 step3 -> 均未满 420ms，尾帧合并仅保留 step3
   const step2 = summarizeActivitySteps([{ id: "s2", kind: "fileChange", title: "修改模型", status: "running" }], true);
   const t1 = computeActivityDisplayTransition({ current: t0.nextState, target: step2, nowMs: 1100 });
   assert.equal(t1.action, "schedule-wait");
   assert.equal(t1.waitMs, 320);
-  assert.equal(t1.nextState.committed?.text, "运行测试");
-  assert.equal(t1.nextState.pending?.text, "修改模型");
+  assert.equal(t1.nextState.committed?.text, "正在运行命令");
+  assert.equal(t1.nextState.pending?.text, "正在修改文件");
 
   const step3 = summarizeActivitySteps([{ id: "s3", kind: "webSearch", title: "查询规范", status: "running" }], true);
   const t2 = computeActivityDisplayTransition({ current: t1.nextState, target: step3, nowMs: 1200 });
   assert.equal(t2.action, "schedule-wait");
   assert.equal(t2.waitMs, 220);
-  assert.equal(t2.nextState.pending?.text, "查询规范", "停留期内尾帧合并，不排队重播 step2");
+  assert.equal(t2.nextState.pending?.text, "正在搜索网页", "停留期内尾帧合并，不排队重播 step2");
 
   // 到期冲刷后以 180ms crossfade 切换至 step3
   const flushed = flushPendingActivityTransition(t2.nextState, 1420, false);
   assert.equal(flushed.action, "commit-crossfade");
   assert.equal(flushed.crossfadeMs, 180);
-  assert.equal(flushed.nextState.committed?.text, "查询规范");
+  assert.equal(flushed.nextState.committed?.text, "正在搜索网页");
 
   // 工具完成进入空窗兜底「正在思考」：即便距上次提交已超过 420ms，仍须至少等待 320ms 吸收短间隙
   const idleGap = summarizeActivitySteps([{ id: "s3", kind: "webSearch", title: "查询规范", status: "completed" }], true);
@@ -722,7 +731,9 @@ test("源码合规守卫：核心对话目录满足全部规范与零违规边�
   assert.match(composerSource, /host\.dataset\.placeholder\s*=\s*placeholder/, "placeholder 变更必须就地更新 dataset.placeholder");
   assert.match(composerSource, /serializePromptDocSignature/, "内部回流判重必须比对含芯片的完整文档签名");
 
-  assert.match(paneSource, /data-role="message-quotes-strip"/, "ConversationPane 用户消息行必须渲染 item.quotes 静态引用条");
+  const staticQuotesSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/StaticUserQuotesBar.tsx"), "utf8");
+  assert.match(paneSource, /<StaticUserQuotesBar/, "ConversationPane 用户消息行必须渲染 StaticUserQuotesBar 静态引用条");
+  assert.match(staticQuotesSrc, /data-role="message-quotes-strip"/, "StaticUserQuotesBar 必须渲染 item.quotes 静态引用条");
   assert.match(activitySource, /fading:\s*false/, "ActivityGroup 离场幽灵首帧必须以 opacity-100（fading: false）挂载");
   assert.match(activitySource, /fading:\s*true/, "ActivityGroup 离场幽灵须在下一 rAF 切至 opacity-0（fading: true）");
 });
@@ -1849,4 +1860,870 @@ test("权限菜单警示色对齐明暗主题，提示词优化与上下文圆�
   const contextBtnMatch = footerBarSource.match(/data-role="context-usage-ring"[\s\S]*?<\/button>/);
   assert.ok(contextBtnMatch, "应能定位上下文进度圆圈按钮源码");
   assert.doesNotMatch(contextBtnMatch[0], /hover:bg-hover/, "上下文进度圆圈悬停不得附加 hover 背景");
+});
+
+test("UIP-0110 / UIP-0191：在线新建与空闲态统一基线占位文案，ProseMirror 宿主使用静态类名不覆写 .ProseMirror", () => {
+  const lifecycleSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/usePromptComposerLifecycle.tsx"), "utf8");
+  const placeholderBlock = lifecycleSrc.match(/function resolveComposerPlaceholder\([\s\S]*?\n\}/)?.[0] ?? "";
+  assert.ok(placeholderBlock.length > 0, "应能定位 resolveComposerPlaceholder");
+  assert.doesNotMatch(placeholderBlock, /"[^"\n]*开始新会话[^"\n]*"/, "在线新建态不得使用非基线占位文案“开始新会话…”（UIP-0110）");
+  assert.match(placeholderBlock, /"给 Codex 发送消息，输入 \/ 选择命令或 Skill…"/, "Codex 默认占位须还原 v0.1.3 基线文案（含 Unicode 省略号 …）");
+  assert.match(placeholderBlock, /"给 Claude 发送消息…"/, "Claude 占位须还原 v0.1.3 基线文案");
+  assert.match(placeholderBlock, /"给 Antigravity 发送消息，输入 \/ 选择命令…"/, "Antigravity 占位须还原 v0.1.3 基线文案");
+  assert.match(lifecycleSrc, /host\.setAttribute\("aria-placeholder",\s*mountMeta\.placeholder\)/, "ProseMirror 挂载时须同步 aria-placeholder");
+
+  const bodyPartsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerBodyParts.tsx"), "utf8");
+  assert.match(
+    bodyPartsSrc,
+    /const PROMPT_EDITOR_PM_HOST_CLASS\s*=\s*"[^"]*data-\[compact=true\]:[^"]*data-\[compact=false\]:[^"]*aria-disabled:/,
+    "ProseMirror 宿主类名须提取为模块级静态常量并以 data-compact / aria-disabled 变体驱动样式（UIP-0191）",
+  );
+  const hostTag = bodyPartsSrc.match(/data-role="prosemirror-host"[\s\S]*?\/>/)?.[0] ?? "";
+  assert.ok(hostTag.length > 0, "应能定位 div#prompt 宿主节点");
+  assert.match(hostTag, /className=\{PROMPT_EDITOR_PM_HOST_CLASS\}/, "div#prompt 必须绑定静态 className 防止 React 重渲染抹掉 .ProseMirror（UIP-0191）");
+  assert.doesNotMatch(hostTag, /className=\{cn\(/, "div#prompt 禁止使用动态 cn(...) 覆写运行时类名");
+  assert.match(hostTag, /data-compact=\{compactForDock \? "true" : "false"\}/, "紧凑态须通过 data-compact 属性表达");
+  assert.match(hostTag, /aria-placeholder=\{placeholder\}/, "宿主须同步透传 aria-placeholder");
+});
+
+test("UIP-0205：Codex 会话输入区默认过滤 minimal 仅列 5 档、提示词优化保留目录档位且 1px 分隔线归属 .model-options 底部", () => {
+  const codexAstra = {
+    id: "gpt-6.3-astra",
+    supportedReasoningEfforts: [
+      { reasoningEffort: "minimal" },
+      { reasoningEffort: "low" },
+      { reasoningEffort: "medium" },
+      { reasoningEffort: "high" },
+      { reasoningEffort: "xhigh" },
+      { reasoningEffort: "max" },
+    ],
+    defaultReasoningEffort: "minimal",
+  };
+  const composerEfforts = resolveComposerReasoningEffortOptions(codexAstra, { allowUltra: false });
+  assert.deepEqual(
+    composerEfforts.map(o => o.value),
+    ["low", "medium", "high", "xhigh", "max"],
+    "Codex 会话输入区须按 v0.1.3 基线过滤 minimal，仅展示 5 档（UIP-0205）",
+  );
+  assert.deepEqual(
+    composerEfforts.map(o => o.label),
+    ["轻度", "中", "高", "极高", "Max"],
+  );
+
+  // 未传显式目录时按家族推导的 GPT 模型同样过滤 minimal
+  assert.deepEqual(
+    resolveComposerReasoningEffortOptions({ id: "gpt-6.3-astra" }, { allowUltra: false }).map(o => o.value),
+    ["low", "medium", "high", "xhigh", "max"],
+  );
+  assert.deepEqual(
+    resolveComposerReasoningEffortOptions(
+      { id: "gpt-6.2-sol", supportedReasoningEfforts: ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"] },
+      { allowUltra: false },
+    ).map(o => o.value),
+    ["low", "medium", "high", "xhigh", "max"],
+    "同时关闭 Ultra 时须同时过滤 minimal 与 ultra",
+  );
+
+  // 提示词优化入口显式 allowMinimal: true 沿用目录档位，不丢失 minimal
+  assert.deepEqual(
+    resolveComposerReasoningEffortOptions(codexAstra, { allowMinimal: true }).map(o => o.value),
+    ["minimal", "low", "medium", "high", "xhigh", "max"],
+    "显式 allowMinimal: true 时应保留目录中的 minimal 供提示词优化沿用",
+  );
+
+  // 跨实例切换至 Codex 模型时，草稿/默认 minimal 不得残留，自动钳位至可用首档 low
+  const switched = adaptDraftForInstanceSwitch(createNewChatDraftSlot({ backend: "codex", reasoningEffort: "minimal" }), {
+    instanceId: "codex:local",
+    backend: "codex",
+    models: [codexAstra],
+    defaultModelId: "gpt-6.3-astra",
+    defaultReasoningEffort: "minimal",
+    allowUltraEffort: false,
+  });
+  assert.equal(switched.reasoningEffort, "low", "切实例后不得保留已过滤的 minimal 档位");
+
+  // 源码不变量：提示词优化显式传 allowMinimal: true；模型菜单 1px 分隔线归属 .model-options 底部使 .effort-options 保持 164px
+  const auxBarsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerAuxBars.tsx"), "utf8");
+  assert.match(
+    auxBarsSrc,
+    /resolveComposerReasoningEffortOptions\(selectedModelCap,\s*\{\s*allowMinimal:\s*true\s*\}\)/,
+    "ComposerAuxBars 提示词优化须显式传 allowMinimal: true 沿用目录档位",
+  );
+
+  const toolbarMenusSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerToolbarMenus.tsx"), "utf8");
+  const modelGroupMatch = toolbarMenusSrc.match(/data-role="model-options-group"[\s\S]*?>/);
+  assert.ok(modelGroupMatch, "应能定位 model-options-group 容器");
+  assert.match(
+    modelGroupMatch[0],
+    /border-b border-menu-divider pb-\[var\(--menu-padding,4px\)\]/,
+    ".model-options 底部须承载 1px 分隔线与底内边距（基线 197px）",
+  );
+
+  const effortGroupMatch = toolbarMenusSrc.match(/data-role="effort-options-group"[\s\S]*?>/);
+  assert.ok(effortGroupMatch, "应能定位 effort-options-group 容器");
+  assert.match(effortGroupMatch[0], /pt-\[var\(--menu-padding,4px\)\]/, ".effort-options 顶部须保留 4px 内边距");
+  assert.doesNotMatch(effortGroupMatch[0], /border-t/, ".effort-options 不得额外叠 border-t 导致高度变为 165px（基线 164px，UIP-0205）");
+});
+
+test("补充 Bug 1 长期回归：冷启动重连实时同步 capabilities.fastMode，模型目录完整透传 fastModelAliases", async () => {
+  const { setSession, subscribeSessionSnapshot } = await importWorkspaceModule("apps/elves-workspace/src/protocol/core/state.ts");
+  const { createAuthController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/authController.ts");
+  const { createComposerCatalogController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerCatalogController.ts");
+  const { resolveComposerFastModeView } = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
+
+  const initialSession = {
+    device: { id: "dev-fast-1", createdAtMs: 1700000000000 },
+    readOnly: false,
+    capabilities: { fastMode: false, serviceFastMode: false },
+  };
+  const auth = createAuthController({
+    transport: {
+      requestJson: async path => {
+        if (path === "/api/session") return initialSession;
+        return {};
+      },
+      isNativeClient: () => true,
+    },
+  });
+  await auth.connectSession();
+  assert.equal(auth.getState().capabilities.fastMode, false);
+
+  const unsub = subscribeSessionSnapshot(latest => auth.syncSessionSnapshot(latest));
+  try {
+    setSession({
+      device: { id: "dev-fast-1", createdAtMs: 1700000000000 },
+      readOnly: false,
+      capabilities: { fastMode: true, serviceFastMode: true },
+    });
+    assert.equal(auth.getState().capabilities.fastMode, true, "同身份 /api/session 刷新后 authState.capabilities.fastMode 必须实时更新");
+    assert.equal(auth.getState().capabilities.serviceFastMode, true);
+  } finally {
+    unsub();
+    setSession(null);
+    auth.dispose();
+  }
+
+  const catalog = createComposerCatalogController({
+    transport: {
+      requestJson: async path => {
+        if (path === "/api/read/models") {
+          return {
+            data: [{ id: "custom-fast-alias", displayName: "Custom Alias" }],
+            defaultModel: "custom-fast-alias",
+            fastModeAvailability: { available: true },
+            fastModelAliases: { "custom-fast-alias": "gpt-6-luna" },
+          };
+        }
+        return {};
+      },
+    },
+  });
+  const snap = await catalog.loadModels({ backend: "codex", instanceId: "codex:local" });
+  assert.deepEqual(snap.fastModelAliases, { "custom-fast-alias": "gpt-6-luna" }, "loadModels 必须保留 fastModelAliases");
+  const fastView = resolveComposerFastModeView({
+    capabilities: { fastMode: true, serviceFastMode: true },
+    backend: "codex",
+    creating: true,
+    selectedThreadId: null,
+    selectedModelId: "custom-fast-alias",
+    modelCatalog: {
+      models: snap.models,
+      loadedAt: snap.loadedAt,
+      ready: true,
+      fastModeAvailability: snap.fastModeAvailability,
+      fastModelAliases: snap.fastModelAliases,
+      error: "",
+    },
+    preference: false,
+    writing: false,
+    connected: true,
+    readOnly: false,
+  });
+  assert.equal(fastView.state?.visible, true, "命中 fastModelAliases 的 Codex 新建会话必须展示 Fast 按钮");
+  assert.equal(fastView.state?.disabled, false);
+});
+
+test("补充 Bug 2 长期回归：行内短引用序列化携带精确 promptRange，用户气泡投影保留 placement/promptRange 且根壳接入 onEditorSnapshotSync", async () => {
+  const { createComposerController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerController.ts");
+  const { projectTurnsToTranscript } = await importWorkspaceModule("apps/elves-workspace/src/workspace/workspaceViewProjectors.ts");
+  const { createReceiptStore, createThreadLiveStore, useSessionStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/index.ts");
+
+  const sentBodies = [];
+  const threadLiveStore = createThreadLiveStore();
+  const receiptStore = createReceiptStore();
+  const composer = createComposerController({
+    sessionStore: useSessionStore,
+    threadLiveStore,
+    receiptStore,
+    transport: {
+      requestJson: async (path, body) => {
+        if (path === "/api/action/send") {
+          sentBodies.push(body);
+          return { state: "completed", result: { ok: true, threadId: "t-quote", turnId: "turn-1" } };
+        }
+        return {};
+      },
+    },
+  });
+
+  const outcome = await composer.submitMessage({
+    creating: false,
+    threadId: "t-quote",
+    backend: "codex",
+    instanceId: "codex:local",
+    draft: {
+      text: "请说明含义",
+      inlineQuotes: [{ id: "iq-1", kind: "message", role: "assistant", text: "本次压缩由用户主动触发", _offset: 3, _order: 0 }],
+      quotes: [{ id: "tq-1", kind: "file", text: "const x = 1;", sourcePath: "src/app.ts", lineStart: 1, lineEnd: 1 }],
+    },
+  });
+  assert.equal(outcome.status, "completed");
+  assert.equal(sentBodies.length, 1);
+  assert.equal(sentBodies[0].prompt, "请说明「本次压缩由用户主动触发」含义", "行内引用必须按 _offset 原位序列化为直角引号 token");
+  const inlinePayload = sentBodies[0].quotes.find(q => q.placement === "inline");
+  assert.ok(inlinePayload, "发送载荷 quotes 必须包含 placement='inline' 的行内引用");
+  assert.deepEqual(inlinePayload.promptRange, [3, 16], "行内引用必须携带精确 Unicode 码点 promptRange");
+  const topPayload = sentBodies[0].quotes.find(q => q.placement !== "inline");
+  assert.equal(topPayload?.path, "src/app.ts", "顶部文件引用必须将 sourcePath 映射为后端协议字段 path");
+
+  const projected = projectTurnsToTranscript([
+    {
+      id: "turn-1",
+      items: [
+        {
+          id: "u-1",
+          type: "userMessage",
+          text: "请说明「本次压缩由用户主动触发」含义",
+          quotedReferences: [
+            { id: "iq-1", kind: "message", placement: "inline", text: "本次压缩由用户主动触发", preview: "本次压缩由用户主动触发", promptRange: [3, 16] },
+          ],
+        },
+      ],
+    },
+  ]);
+  assert.equal(projected[0]?.inlineQuotes?.[0]?.placement, "inline", "用户气泡投影必须保留 placement='inline'");
+  assert.deepEqual(projected[0]?.inlineQuotes?.[0]?.promptRange, [3, 16], "用户气泡投影必须保留 promptRange 供 MarkdownView 渲染胶囊");
+  assert.equal(projected[0]?.inlineQuotes?.[0]?.preview, "本次压缩由用户主动触发");
+
+  const rootAppSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(rootAppSrc, /onEditorSnapshotSync:\s*snapshot\s*=>/, "WorkspaceRootApp 必须透传 onEditorSnapshotSync 防退格删除后旧引用复活");
+  assert.match(rootAppSrc, /composerEditorHandleRef/, "WorkspaceRootApp 必须连接 composerEditorHandleRef 支持光标原位单事务插入");
+});
+
+test("问答与权限请求协议长期回归：nativeForm 原生表单、Codex 权限请求 /api/action/answer、nativeOptions/availableDecisions 与自由输入问答", async () => {
+  const { classifyProtocolRequests, createReceiptStore, createThreadLiveStore, useSessionStore } = await importWorkspaceModule(
+    "apps/elves-workspace/src/stores/index.ts",
+  );
+  const { buildQuestionAnswerMap, projectDockEntries } = await importWorkspaceModule("apps/elves-workspace/src/workspace/workspaceViewProjectors.ts");
+  const { resolveApprovalDecisionPlan } = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/approvalDecisionPlan.ts");
+  const { createApprovalController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/approvalController.ts");
+
+  // 1) AGY nativeForm: true 路由为 elicitation 且保留原方法 item/tool/requestUserInput 与字段定义
+  const classified = classifyProtocolRequests(
+    [
+      {
+        id: "req-agy-form",
+        method: "item/tool/requestUserInput",
+        params: {
+          nativeForm: true,
+          message: "请选择运行环境",
+          questions: [
+            {
+              id: "env",
+              question: "目标环境",
+              kind: "singleSelect",
+              required: true,
+              options: [{ value: "dev", label: "开发环境" }],
+            },
+          ],
+        },
+      },
+      {
+        id: "req-codex-perm",
+        method: "item/permissions/requestApproval",
+        params: { reason: "申请写入权限", permissions: { fileSystem: { write: ["E:/code/junes/test"] } } },
+      },
+      {
+        id: "req-agy-cmd",
+        method: "item/commandExecution/requestApproval",
+        params: {
+          command: ["echo", "hello"],
+          availableDecisions: ["accept", "acceptForSession", "decline"],
+          nativeOptions: [
+            { optionId: "opt-once", kind: "allow_once", decision: "accept", name: "Allow once" },
+            { optionId: "opt-always-echo", kind: "allow_always", decision: "acceptForSession", name: "echo *" },
+            { optionId: "opt-deny", kind: "reject_once", decision: "decline", name: "Reject" },
+          ],
+        },
+      },
+    ],
+    "t-test",
+  );
+  assert.equal(classified.questions.length, 1);
+  assert.equal(classified.questions[0].isElicitation, true);
+  assert.equal(classified.questions[0].method, "item/tool/requestUserInput");
+  assert.equal(classified.approvals.length, 2);
+
+  const projected = projectDockEntries(classified.approvals, classified.questions);
+  assert.equal(projected.elicitations.length, 1);
+  assert.equal(projected.elicitations[0].method, "item/tool/requestUserInput");
+  assert.equal(projected.elicitations[0].fields?.[0]?.id, "env");
+  assert.equal(projected.elicitations[0].fields?.[0]?.kind, "singleSelect");
+
+  const agyCmdApproval = projected.approvals.find(a => a.id === "req-agy-cmd");
+  assert.equal(agyCmdApproval?.command, "echo hello");
+  const plan = resolveApprovalDecisionPlan(agyCmdApproval);
+  assert.equal(plan.allowOnce, true);
+  assert.equal(plan.allowOnceOptionId, "opt-once");
+  assert.equal(plan.denyOptionId, "opt-deny");
+  assert.equal(plan.allowCancel, false, "availableDecisions 不含 cancel 时须隐藏取消本轮");
+  assert.equal(plan.alwaysItems[0]?.optionId, "opt-always-echo");
+  assert.match(plan.alwaysItems[0]?.label ?? "", /echo \*/);
+
+  // 2) buildQuestionAnswerMap 覆盖仅自定义自由输入题目与多选拼接（单元素数组匹配三后端协议）
+  const qMap = buildQuestionAnswerMap({ q1: ["选项 A", "选项 B"] }, { q2: "自由输入答案" }, ["q1", "q2"]);
+  assert.deepEqual(qMap, {
+    q1: { answers: ["选项 A, 选项 B"] },
+    q2: { answers: ["自由输入答案"] },
+  });
+
+  // 3) approvalController：item/permissions/requestApproval 走 /api/action/answer，AGY nativeForm 保留原 method
+  const calls = [];
+  const approval = createApprovalController({
+    sessionStore: useSessionStore,
+    threadLiveStore: createThreadLiveStore(),
+    receiptStore: createReceiptStore(),
+    transport: {
+      requestJson: async (path, body) => {
+        calls.push({ path, body });
+        return { state: "completed", result: { ok: true, requests: [] } };
+      },
+    },
+  });
+  await approval.submitApproval("main", "t-test", classified.approvals[0], { decision: "allow_once" });
+  assert.equal(calls[0].path, "/api/action/answer");
+  assert.equal(calls[0].body.method, "item/permissions/requestApproval");
+  assert.deepEqual(calls[0].body.response, { grant: true, scope: "turn" });
+
+  await approval.submitElicitationForm("main", "t-test", projected.elicitations[0], { env: "dev" });
+  assert.equal(calls[1].path, "/api/action/answer");
+  assert.equal(calls[1].body.method, "item/tool/requestUserInput");
+  assert.deepEqual(calls[1].body.response, { action: "accept", content: { env: "dev" } });
+});
+
+test("外部占用横幅右侧按钮按实例区分且释放后清理持有者缓存（2026-12-18 补充 Bug 5）", async () => {
+  const { isThreadReleasableElsewhere } = protocolComposerRules;
+  const { buildExternalReleaseConfirmDescription } = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
+  const { createThreadLiveStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/index.ts");
+
+  const writableSession = { capabilities: { releaseExternalHolders: true }, readOnly: false };
+  const readOnlySession = { capabilities: { releaseExternalHolders: true }, readOnly: true };
+
+  // 1) Codex / Antigravity 无 externalHolders -> 不可关闭其他占用（右侧仅「重试」）
+  const codexHeld = { id: "codex-1", externalWriter: true, readOnly: true, readOnlyReason: "请先在那边关闭会话，才能在这里继续。" };
+  assert.equal(isThreadReleasableElsewhere(codexHeld, writableSession), false);
+
+  // 2) Claude 携带 externalHolders -> 可关闭其他占用（右侧「重试」+「关闭其他占用」），只读授权隐藏释放按钮
+  const claudeHolders = [
+    { pid: 4321, kind: "interactive", entrypoint: "cli" },
+    { pid: 9999, kind: "bg", entrypoint: "" },
+  ];
+  const claudeHeld = {
+    id: "claude-1",
+    externalWriter: true,
+    readOnly: true,
+    readOnlyReason: "请先在那边关闭会话，才能在这里继续。",
+    externalHolders: claudeHolders,
+  };
+  assert.equal(isThreadReleasableElsewhere(claudeHeld, writableSession), true);
+  assert.equal(isThreadReleasableElsewhere(claudeHeld, readOnlySession), false);
+
+  const confirmText = buildExternalReleaseConfirmDescription(claudeHolders);
+  assert.match(confirmText, /2 个进程：终端里打开的 claude（PID 4321）、后台任务（旧版 Elves 或 claude --bg 启动，PID 9999）/);
+  assert.match(confirmText, /Elves 自己的会话进程不受影响/);
+
+  // 3) threadLiveStore：外部占用释放后清除残留的 externalHolders 与 readOnlyReason
+  const liveStore = createThreadLiveStore();
+  liveStore.getState().ingestThreadMeta("claude-1", claudeHeld);
+  assert.equal(liveStore.getState().byThreadId["claude-1"]?.thread?.externalHolders?.length, 2);
+  liveStore.getState().ingestThreadMeta("claude-1", { id: "claude-1", externalWriter: false, readOnly: false });
+  assert.equal(liveStore.getState().byThreadId["claude-1"]?.externalWriter, false);
+  assert.equal(liveStore.getState().byThreadId["claude-1"]?.thread?.externalHolders, undefined);
+  assert.equal(liveStore.getState().byThreadId["claude-1"]?.thread?.readOnlyReason, undefined);
+
+  // 4) ExternalOwnershipBanner 语义 ID、按实例按钮条件与 WorkspaceRootApp 完整接线守卫
+  const bannerSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerBanners.tsx"), "utf8");
+  assert.match(bannerSrc, /id=\{semanticIds \? "thread-ownership-retry" : undefined\}/);
+  assert.match(bannerSrc, /id=\{semanticIds \? "thread-ownership-release" : undefined\}/);
+  assert.match(bannerSrc, /aria-label="重试检查会话占用状态"/);
+  assert.match(bannerSrc, /aria-label="关闭其他应用对该会话的占用"/);
+  assert.match(bannerSrc, /const showRelease = Boolean\(canRelease && onRelease\)/);
+
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(rootSrc, /useExternalOwnershipActions/);
+  assert.match(rootSrc, /canReleaseExternalWriter:\s*externalOwnership\.canRelease/);
+  assert.match(rootSrc, /onRetryExternalWriter:\s*externalOwnership\.onRetry/);
+  assert.match(rootSrc, /onReleaseExternalWriter:\s*externalOwnership\.onRelease/);
+});
+
+test("Claude 未信任项目新建会话必须触发信任确认弹窗并附带 trustProject 与 expectedProjectPath", async () => {
+  const { createComposerController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerController.ts");
+  const { createReceiptStore, createThreadLiveStore, useSessionStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/index.ts");
+
+  const calls = [];
+  const controller = createComposerController({
+    sessionStore: useSessionStore,
+    threadLiveStore: createThreadLiveStore(),
+    receiptStore: createReceiptStore(),
+    transport: {
+      requestJson: async (reqPath, body) => {
+        calls.push({ reqPath, body });
+        if (reqPath === "/api/read/projectTrust") {
+          return {
+            instanceId: "claude:wsl:test",
+            instanceLabel: "Claude · wsl-elves-us",
+            trustPath: "/mnt/e/code/junes/test",
+            trusted: false,
+          };
+        }
+        return { state: "completed", result: { threadId: "claude-new-1", turnId: "t-1" } };
+      },
+    },
+  });
+
+  // 1) 用户取消信任确认 -> 绝不发起 /api/action/create
+  let promptArgs = null;
+  const cancelled = await controller.submitMessage({
+    creating: true,
+    backend: "claude",
+    instanceId: "claude:wsl:test",
+    projectId: "proj-test",
+    requireClaudeProjectTrust: true,
+    confirmClaudeProjectTrust: async info => {
+      promptArgs = info;
+      return false;
+    },
+    draft: { text: "hello", model: "gpt-6.1-sol" },
+  });
+  assert.equal(cancelled.status, "cancelled");
+  assert.equal(promptArgs?.trustPath, "/mnt/e/code/junes/test");
+  assert.equal(calls.filter(c => c.reqPath === "/api/action/create").length, 0);
+
+  // 2) 用户确认信任 -> /api/action/create 必须携带 trustProject=true 与 expectedProjectPath
+  const ok = await controller.submitMessage({
+    creating: true,
+    backend: "claude",
+    instanceId: "claude:wsl:test",
+    projectId: "proj-test",
+    requireClaudeProjectTrust: true,
+    confirmClaudeProjectTrust: async () => true,
+    draft: { text: "hello", model: "gpt-6.1-sol" },
+  });
+  assert.equal(ok.status, "completed");
+  const createCall = calls.find(c => c.reqPath === "/api/action/create");
+  assert.equal(createCall?.body?.trustProject, true);
+  assert.equal(createCall?.body?.expectedProjectPath, "/mnt/e/code/junes/test");
+});
+
+test("WSL 实例项目路径显示发行版前缀与 Claude 历史终态同步长期回归（2026-12-18 补充 Bug 6）", async () => {
+  const { threadLocation } = await importWorkspaceModule("apps/elves-workspace/src/protocol/session/instances.ts");
+  const { createWorkspaceEventsBridge } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/eventsBridge.ts");
+  const { MAIN_RECEIPT_OWNER_KEY, createReceiptStore, createSidebarStore, createThreadLiveStore, isThreadSliceActive, useSessionStore } =
+    await importWorkspaceModule("apps/elves-workspace/src/stores/index.ts");
+
+  const instances = [
+    { id: "codex:local", backend: "codex", distribution: "" },
+    { id: "claude:wsl:elves-us", backend: "claude", wslDistribution: "wsl-elves-us" },
+  ];
+  assert.equal(
+    threadLocation({ id: "t1", instanceId: "claude:wsl:elves-us", wslDistribution: "wsl-elves-us", cwd: "E:\\code\\junes\\test" }, instances),
+    "wsl-elves-us · E:\\code\\junes\\test",
+  );
+  assert.equal(
+    threadLocation({ id: "t2", instanceId: "claude:wsl:elves-us", cwd: "E:\\code\\junes\\test" }, instances),
+    "wsl-elves-us · E:\\code\\junes\\test",
+    "线程快照缺失 wslDistribution 时应经 instanceId 回查实例目录补齐 WSL 发行版前缀",
+  );
+  assert.equal(
+    threadLocation({ id: "t3", instanceId: "codex:local", cwd: "E:\\code\\junes\\test" }, instances),
+    "E:\\code\\junes\\test",
+    "本机实例不拼接任何前缀标签",
+  );
+
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(rootSrc, /threadLocation\(mergedMeta,\s*sessionState\.instances\)/);
+
+  // Claude claude/history/updated 携带 status: { type: "idle" } 时须同步解除运行态与停止按钮，thread/name/updated 支持 title 字段
+  const threadLiveStore = createThreadLiveStore();
+  const receiptStore = createReceiptStore();
+  const sidebarStore = createSidebarStore();
+  threadLiveStore.getState().ingestStatus("claude-t1", { status: { type: "active" } });
+  receiptStore.getState().setActivity(MAIN_RECEIPT_OWNER_KEY, { busy: true, activeTurnId: "turn-1" });
+  assert.equal(receiptStore.getState().owners[MAIN_RECEIPT_OWNER_KEY]?.activities?.busy, true);
+  const bridge = createWorkspaceEventsBridge({
+    sessionStore: useSessionStore,
+    threadLiveStore,
+    receiptStore,
+    sidebarStore,
+    resolveOwnerKeysForThread: () => [MAIN_RECEIPT_OWNER_KEY],
+  });
+  bridge.receive({
+    method: "claude/history/updated",
+    params: {
+      threadId: "claude-t1",
+      thread: { id: "claude-t1", status: { type: "idle" }, title: "询问颜色与输出格式偏好" },
+      turns: [{ id: "turn-1", status: "completed", items: [] }],
+    },
+  });
+  assert.equal(isThreadSliceActive(threadLiveStore.getState().byThreadId["claude-t1"]), false);
+  assert.equal(Boolean(receiptStore.getState().owners[MAIN_RECEIPT_OWNER_KEY]?.activities?.busy), false);
+
+  bridge.receive({ method: "thread/name/updated", params: { threadId: "claude-t1", title: "自动命名新标题" } });
+  assert.equal(threadLiveStore.getState().byThreadId["claude-t1"]?.thread?.title, "自动命名新标题");
+
+  // 跨后端切换会话（Claude -> Codex -> Claude）必须重置主面板 requestsEpoch 门控，避免永久退役原后端全局 epoch 导致切回后问答/审批不再弹出
+  const reqReceiptStore = createReceiptStore();
+  reqReceiptStore.getState().ingestProtocolRequests(MAIN_RECEIPT_OWNER_KEY, [], {
+    partition: "all",
+    threadId: "claude-1",
+    requestsEpoch: "claude-epoch-1",
+    requestsRevision: 8,
+  });
+  reqReceiptStore.getState().resetOwnerRequests(MAIN_RECEIPT_OWNER_KEY);
+  reqReceiptStore.getState().ingestProtocolRequests(MAIN_RECEIPT_OWNER_KEY, [], {
+    partition: "all",
+    threadId: "codex-1",
+    requestsEpoch: "codex-epoch-1",
+    requestsRevision: 2,
+  });
+  reqReceiptStore.getState().resetOwnerRequests(MAIN_RECEIPT_OWNER_KEY);
+  const acceptedBack = reqReceiptStore
+    .getState()
+    .ingestProtocolRequests(
+      MAIN_RECEIPT_OWNER_KEY,
+      [{ id: "q-back", method: "item/tool/requestUserInput", params: { questions: [{ id: "q1", question: "偏好？" }] } }],
+      {
+        partition: "all",
+        threadId: "claude-2",
+        requestsEpoch: "claude-epoch-1",
+        requestsRevision: 10,
+      },
+    );
+  assert.equal(acceptedBack, true, "切回 Claude 后不得被旧 retiredRequestEpochs 静默拒收问答请求");
+  assert.equal(reqReceiptStore.getState().owners[MAIN_RECEIPT_OWNER_KEY]?.questions.length, 1);
+});
+
+test("2026-12-18 回归：全部 4 类引用标签取消 ... 省略改为 20px 右侧透明度渐隐，短文案保持实色不渐隐", async () => {
+  const quoteOverflowMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/quoteOverflowObserver.ts");
+  const { syncQuoteLabelOverflow, syncQuoteOverflowInRoot, QUOTE_OVERFLOW_ATTR } = quoteOverflowMod;
+
+  // 1) 行为验证：仅当 scrollWidth > clientWidth + 1 时置 data-quote-overflow="true"，短文案移除属性保持实色
+  const makeLabel = (clientWidth, scrollWidth) => {
+    const attrs = new Map();
+    return {
+      clientWidth,
+      scrollWidth,
+      getAttribute: k => attrs.get(k) ?? null,
+      hasAttribute: k => attrs.has(k),
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      removeAttribute: k => attrs.delete(k),
+    };
+  };
+  const longEl = makeLabel(172, 290);
+  const shortEl = makeLabel(80, 80);
+  const boundaryEl = makeLabel(120, 121);
+  const hiddenEl = makeLabel(0, 220);
+
+  const count = syncQuoteOverflowInRoot({ querySelectorAll: () => [longEl, shortEl, boundaryEl, hiddenEl] });
+  assert.equal(count, 1, "仅实际溢出且可见的长引用标签应计为溢出");
+  assert.equal(longEl.getAttribute(QUOTE_OVERFLOW_ATTR), "true", "长引用溢出时必须打上 data-quote-overflow=true");
+  assert.equal(shortEl.hasAttribute(QUOTE_OVERFLOW_ATTR), false, "未溢出的短引用不得触发渐隐遮罩");
+  assert.equal(boundaryEl.hasAttribute(QUOTE_OVERFLOW_ATTR), false, "1px 亚像素抖动容差内不得误判溢出");
+  assert.equal(hiddenEl.hasAttribute(QUOTE_OVERFLOW_ATTR), false, "隐藏态 0px 容器不得误标溢出");
+
+  // 文本变短或容器变宽后自动撤销溢出标记
+  longEl.scrollWidth = 150;
+  assert.equal(syncQuoteLabelOverflow(longEl), false);
+  assert.equal(longEl.hasAttribute(QUOTE_OVERFLOW_ATTR), false, "恢复未溢出状态时必须移除 data-quote-overflow");
+
+  // 2) PostCSS 样式核对：4 类引用标签均用 text-overflow: clip + 仅溢出时 20px 紧凑线性渐隐（无 ellipsis）
+  const appSheet = loadUiStylesheet("app-workspace");
+  for (const sel of [".inline-quote-label", ".quote-pill-label", ".message-quote-label"]) {
+    const baseDecls = appSheet.getDeclarationEntries(sel);
+    assert.ok(
+      baseDecls.some(d => d.prop === "text-overflow" && d.value === "clip"),
+      `${sel} 必须使用 text-overflow: clip 取消 "..." 省略号`,
+    );
+    assert.equal(
+      baseDecls.some(d => d.prop === "text-overflow" && d.value === "ellipsis"),
+      false,
+      `${sel} 严禁保留 text-overflow: ellipsis`,
+    );
+    const fadeDecls = appSheet.getDeclarationEntries(`${sel}[data-quote-overflow="true"]`);
+    assert.ok(
+      fadeDecls.some(d => d.prop === "mask-image" && d.value.includes("calc(100% - 20px)") && d.value.includes("transparent 100%")),
+      `${sel}[data-quote-overflow="true"] 必须应用方案 A 20px 右侧线性透明度渐隐`,
+    );
+  }
+
+  // 3) 组件接入核对：ComposerChipsBar / ConversationPane / QuoteSelectionToolbar 移除 truncate 且 WorkspaceApp 挂载 observer
+  const chipsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerChipsBar.tsx"), "utf8");
+  const staticQuotesBarSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/StaticUserQuotesBar.tsx"), "utf8");
+  const toolbarSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/QuoteSelectionToolbar.tsx"), "utf8");
+  const appSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceApp.tsx"), "utf8");
+  assert.doesNotMatch(chipsSrc, /quote-pill-label[^"]*truncate/, "顶部引用胶囊 .quote-pill-label 严禁继续挂 truncate");
+  assert.doesNotMatch(staticQuotesBarSrc, /message-quote-label[^"]*truncate/, "已发送气泡引用条 .message-quote-label 严禁继续挂 truncate");
+  assert.match(toolbarSrc, /message-quote-label min-w-0 overflow-hidden whitespace-nowrap/, "MessageQuotesBar 须统一使用 .message-quote-label 透明度渐隐");
+  assert.match(appSrc, /installQuoteOverflowObserver\(root\)/, "WorkspaceApp 必须挂载统一引用溢出检测器");
+});
+
+test("2026-12-18 回归：上下文已压缩详情气泡与触发按钮字号样式对回 v0.1.3 基线", () => {
+  const eventLineSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/TranscriptEventLine.tsx"), "utf8");
+  assert.match(
+    eventLineSrc,
+    /transcript-event muted relative my-5[\s\S]*?text-\[0\.78571rem\] leading-\[1\.5\]/,
+    "事件行须对回基线 style.css:2024 的 0.78571rem 字号、1.5 行高与 20px 上下外边距",
+  );
+  assert.match(
+    eventLineSrc,
+    /transcript-event-info[\s\S]*?h-\[var\(--control-inline-size,28px\)\] w-\[var\(--control-inline-size,28px\)\][\s\S]*?rounded-full/,
+    "信息图标按钮须对回基线 28px 圆形样式，不显示圆角灰方块底",
+  );
+  assert.match(
+    eventLineSrc,
+    /data-role="transcript-event-tooltip"[\s\S]*?rounded-\[12px\][\s\S]*?px-3 py-2\.5[\s\S]*?text-\[length:var\(--control-font-size-sm,12px\)\] leading-\[1\.65\][\s\S]*?tabular-nums/,
+    "压缩/事件详情气泡须对回基线 --control-font-size-sm(12px)、1.65 行高、10px 12px 内边距、12px 圆角与 tabular-nums",
+  );
+  assert.match(eventLineSrc, /HOVER_POPUP_DELAY_MS/, "事件详情气泡 hover 弹出须遵循 300ms 最小延迟规范");
+  assert.match(eventLineSrc, /title=\{pinnableTooltip \? undefined : resolvedDescription\}/, "启用自定义气泡时不得挂原生 title 造成双弹窗");
+});
+
+test("2026-12-18 回归：会话工具调用展示对回 v0.1.3 基线且保留新版代码高亮与 diff 块效果", () => {
+  // 1) Antigravity 内置工具图标与中文标题映射（对回基线 item-presentation.js:305-352）
+  const agyRead = genericToolPresentation({
+    kind: "dynamicToolCall",
+    source: "antigravity",
+    tool: "read_file",
+    arguments: { Path: "E:\\code\\temp\\screenshot.png" },
+  });
+  assert.deepEqual(agyRead, { icon: "eye", description: "读取文件 · screenshot.png", explore: true });
+
+  const agyEdit = genericToolPresentation({
+    kind: "dynamicToolCall",
+    source: "antigravity",
+    tool: "edit_file",
+    arguments: { Path: "E:/code/user-overrides.json" },
+  });
+  assert.deepEqual(agyEdit, { icon: "edit", description: "修改文件 · user-overrides.json" });
+
+  const agyGrep = genericToolPresentation({
+    kind: "dynamicToolCall",
+    source: "antigravity",
+    tool: "grep_search",
+    arguments: { Query: "fastsh", SearchPath: "E:/code/src" },
+  });
+  assert.deepEqual(agyGrep, { icon: "search", description: "搜索 · “fastsh” · src", explore: true });
+
+  const agyList = genericToolPresentation({
+    kind: "dynamicToolCall",
+    source: "antigravity",
+    tool: "list_dir",
+    arguments: { DirectoryPath: "E:/code/docs" },
+  });
+  assert.deepEqual(agyList, { icon: "folderClosed", description: "列出目录 · docs", explore: true });
+
+  const agyTimer = genericToolPresentation({
+    kind: "dynamicToolCall",
+    source: "antigravity",
+    tool: "schedule",
+    backgroundKind: "timer",
+    backgroundStatus: "completed",
+  });
+  assert.deepEqual(agyTimer, { icon: "recent", description: "定时器已触发" });
+
+  // 2) Claude 内置工具图标与中文标题映射（对回基线 item-presentation.js:255-304）
+  assert.deepEqual(
+    genericToolPresentation({
+      kind: "dynamicToolCall",
+      source: "claude",
+      tool: "Read",
+      arguments: { file_path: "/home/u/README.md" },
+    }),
+    { icon: "eye", description: "读取文件 · README.md", explore: true },
+  );
+  assert.deepEqual(
+    genericToolPresentation({
+      kind: "dynamicToolCall",
+      source: "claude",
+      tool: "Skill",
+      arguments: { skill: "fastsh" },
+    }),
+    { icon: "sparkles", description: "使用技能 · fastsh" },
+  );
+  assert.deepEqual(
+    genericToolPresentation({
+      kind: "dynamicToolCall",
+      source: "claude",
+      tool: "TaskCreate",
+      arguments: { subject: "验证工具对齐" },
+    }),
+    { icon: "queue", description: "创建任务 · 验证工具对齐" },
+  );
+
+  // 3) MCP 外部工具 arguments.title 优先（如 Run mcp_fastsh_run），缺失时回退可读中点名
+  assert.deepEqual(
+    genericToolPresentation({
+      kind: "tool",
+      server: "fastsh",
+      tool: "run",
+      arguments: { title: "Run mcp_fastsh_run", cmd: "echo hi" },
+    }),
+    { icon: "settings", description: "Run mcp_fastsh_run" },
+  );
+  assert.deepEqual(
+    genericToolPresentation({
+      kind: "tool",
+      server: "fastsh",
+      tool: "run",
+      arguments: { cmd: "echo hi" },
+    }),
+    { icon: "settings", description: "fastsh · run" },
+  );
+
+  // 4) 折叠摘要行区分内置工具与外部集成（绝不把 read_file 拼成“fastsh和read_file 集成”）
+  const builtinStep = {
+    id: "st-read",
+    kind: "dynamicToolCall",
+    title: "读取文件 · screenshot.png",
+    status: "completed",
+    source: "antigravity",
+    tool: "read_file",
+    arguments: { Path: "E:\\screenshot.png" },
+  };
+  const mcpStep = {
+    id: "st-mcp",
+    kind: "tool",
+    title: "Run mcp_fastsh_run",
+    status: "completed",
+    server: "fastsh",
+    tool: "run",
+    arguments: { title: "Run mcp_fastsh_run" },
+  };
+  const fileStep = {
+    id: "st-file",
+    kind: "fileChange",
+    title: "文件变更 · user-overrides.json",
+    status: "completed",
+    paths: ["E:\\user-overrides.json"],
+  };
+  assert.equal(isBuiltinToolStep(builtinStep), true);
+  assert.equal(isBuiltinToolStep(mcpStep), false);
+  assert.equal(resolveIntegrationToolName(mcpStep), "fastsh");
+  const summary = summarizeActivitySteps([mcpStep, builtinStep, fileStep], false);
+  assert.equal(summary.text, "已使用 fastsh 集成浏览了文件编辑了多个文件");
+  assert.equal(summary.icon, "settings");
+
+  // 5) extractToolResultParts：嵌套 JSON 解包、structuredContent、图片与错误提取
+  const nestedJson = JSON.stringify({
+    content: [{ type: "text", text: JSON.stringify({ content: [{ type: "text", text: "Showing binary file of type image/png" }] }) }],
+  });
+  const parts = extractToolResultParts({
+    result: {
+      content: [
+        { type: "text", text: nestedJson },
+        { type: "image", data: "AAAA", mimeType: "image/png" },
+      ],
+    },
+  });
+  assert.deepEqual(parts, [
+    { type: "text", text: "Showing binary file of type image/png" },
+    { type: "image", source: "data:image/png;base64,AAAA" },
+  ]);
+  assert.deepEqual(extractToolResultParts({ error: { message: "工具超时" } }), [{ type: "text", text: "工具超时" }]);
+
+  // 6) 命令工具辅助函数：Skill 识别（Get-Content -LiteralPath 与原生 surface）、commandActions 去壳、后台状态文案与失败判定
+  assert.deepEqual(
+    detectSkillReadInfo({
+      type: "commandExecution",
+      command: "Get-Content -Raw -LiteralPath 'C:\\Users\\u\\.agents\\skills\\fastsh\\SKILL.md'",
+    }),
+    { name: "fastsh", path: "C:\\Users\\u\\.agents\\skills\\fastsh\\SKILL.md" },
+  );
+  assert.deepEqual(
+    detectSkillReadInfo({
+      type: "commandExecution",
+      toolSurface: { kind: "skillRead", skillName: "fastsh" },
+    }),
+    { name: "fastsh", path: "" },
+  );
+  assert.equal(
+    extractCommandText({
+      command: "powershell.exe -Command ls -la",
+      commandActions: [{ type: "unknown", command: "ls -la" }],
+    }),
+    "ls -la",
+  );
+  assert.equal(formatBackgroundCommandLabel("running"), "已转入后台");
+  assert.equal(formatBackgroundCommandLabel("completed"), "后台已完成");
+  assert.equal(isGenericToolFailed({ status: "completed", result: { isError: true } }), true);
+  assert.equal(isGenericToolFailed({ status: "completed", success: false }), true);
+
+  // 7) projectTurnsToTranscript 端到端投影：通用工具保留 resultParts 且 fileChange 保留新版 diff 代码块
+  const projected = viewProjectors.projectTurnsToTranscript([
+    {
+      id: "turn-tools-parity",
+      status: "completed",
+      items: [
+        {
+          id: "mcp-1",
+          type: "mcpToolCall",
+          status: "completed",
+          server: "fastsh",
+          tool: "run",
+          arguments: { title: "Run mcp_fastsh_run", cmd: "echo ok" },
+          result: { content: [{ type: "text", text: "exportedAt: 2026-12-18" }] },
+        },
+        {
+          id: "agy-read-1",
+          type: "dynamicToolCall",
+          status: "completed",
+          source: "antigravity",
+          tool: "read_file",
+          arguments: { Path: "E:\\code\\screenshot.png" },
+          contentItems: [{ type: "inputText", text: "Showing binary file of type image/png" }],
+        },
+        {
+          id: "fc-1",
+          type: "fileChange",
+          status: "completed",
+          changes: [{ path: "E:\\code\\user-overrides.json", diff: "@@ -1,1 +1,1 @@\n-a\n+b" }],
+        },
+      ],
+    },
+  ]);
+  const activityRow = projected.find(it => it.role === "activity");
+  assert.ok(activityRow, "工具调用必须投影为活动组");
+  const steps = activityRow.activitySteps ?? [];
+  assert.equal(steps.length, 3);
+  assert.equal(steps[0].title, "Run mcp_fastsh_run");
+  assert.deepEqual(steps[0].resultParts, [{ type: "text", text: "exportedAt: 2026-12-18" }]);
+  assert.equal(steps[1].title, "读取文件 · screenshot.png");
+  assert.deepEqual(steps[1].resultParts, [{ type: "text", text: "Showing binary file of type image/png" }]);
+  assert.match(steps[2].detail ?? "", /^```diff\n--- E:\\code\\user-overrides\.json\n/, "fileChange 必须继续保留新版 diff 代码块渲染输入");
+
+  // 8) 视图层源码契约：通用工具展开不渲染入参 JSON、含「纯文本」与「显示更多输出」，同时保留 fileChange 新版 MarkdownView diff 渲染
+  const convDir = path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation");
+  const activitySrc = readFileSync(path.join(convDir, "ActivityGroup.tsx"), "utf8");
+  const toolOutputsSrc = readFileSync(path.join(convDir, "ToolOutputViews.tsx"), "utf8");
+  const itemViewsSrc = readFileSync(path.join(convDir, "MessageItemViews.tsx"), "utf8");
+  assert.equal(activitySrc.includes("step.argumentsText"), false, "ActivityGroup 展开通用工具严禁再渲染原始入参 JSON");
+  assert.equal(itemViewsSrc.includes("{toolCall.argumentsText ?"), false, "ToolCallDetailCard 展开严禁再渲染原始入参 JSON");
+  assert.match(activitySrc, /<GenericToolOutputBody[\s\S]*?parts=\{step\.resultParts\}/, "ActivityGroup 通用工具展开必须走 GenericToolOutputBody");
+  assert.match(
+    activitySrc,
+    /kind === "fileChange"[\s\S]*?<MarkdownView text=\{step\.detail\}/,
+    "ActivityGroup 必须保留 fileChange 新版 MarkdownView diff 效果",
+  );
+  assert.match(toolOutputsSrc, /tool-result-label[\s\S]*?纯文本/, "GenericToolOutputBody 必须渲染基线「纯文本」顶栏");
+  assert.match(toolOutputsSrc, /显示更多输出/, "CommandShellBlock 与 GenericToolOutputBody 必须支持 20,000 字分页按钮");
 });

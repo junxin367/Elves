@@ -405,6 +405,8 @@ export function InstructionsSection({ runtimeBridge, adapters, active = true, pr
           }}
         />
 
+        {/* 用户明确要求（A27 / UIP-0264）：设置页表单控件按 v0.1.3 基线对齐（桌面与手机紧凑布局同步）；
+            自定义指令等宽编辑区行高还原为 1.7（12px 下 20.4px）与 tab-size: 2，局部限定以免改动代理管理器共享 Textarea mono 外观。 */}
         <div className="relative flex min-h-[220px] flex-1">
           <Textarea
             id="instruction-content"
@@ -415,7 +417,7 @@ export function InstructionsSection({ runtimeBridge, adapters, active = true, pr
             disabled={ctrl.saving || !ctrl.current || readOnly}
             value={ctrl.editorValue}
             onChange={event => handleTextareaChange(event.target.value)}
-            className="h-full min-h-[220px] flex-1 resize-none hover:enabled:bg-composer"
+            className="h-full min-h-[220px] flex-1 resize-none leading-[1.7] [tab-size:2] hover:enabled:bg-composer"
           />
           {initialReading ? <InstructionCodeSkeletonOverlay /> : null}
         </div>

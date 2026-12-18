@@ -185,20 +185,31 @@ export function listSessionInstanceOptions({ requireReady = false, includeBacken
     .map((instance: any) => buildInstanceSelectOption(instance, { includeBackend }));
   return prependAll ? [{ value: "all", label: "全部会话", icon: "allSessions" }, ...items] : items;
 }
-export function threadLocation(value?: any): any {
-  // 用户要求顶部路径前仅显示非本机实例的实际环境名（如发行版名），不拼接类型、“本机”或“WSL”标签。
-  const distribution: any = value?.wslDistribution || availableSessionInstances().find((instance: any) => instance.id === value?.instanceId)?.distribution;
-  return [distribution, value?.cwd].filter(Boolean).join(" · ");
+export function threadLocation(value?: any, instances?: readonly any[]): string {
+  // 用户要求（2026-12-18 补充 Bug 6 / 对齐 baseline instances.js:145）：
+  // 顶部项目路径前仅显示非本机 WSL 实例的实际发行版名（格式：`wsl-elves-us · E:\code\junes\test`），不拼接类型、“本机”或“WSL”标签；
+  // 兼容 React sessionStore 实例目录（wslDistribution）与协议层目录（distribution）。
+  const catalog = Array.isArray(instances) ? instances : availableSessionInstances();
+  const matched = value?.instanceId ? catalog.find((instance: any) => instance?.id === value.instanceId) : null;
+  const rawDist =
+    (typeof value?.wslDistribution === "string" && value.wslDistribution.trim()) ||
+    (typeof matched?.distribution === "string" && matched.distribution.trim()) ||
+    (typeof matched?.wslDistribution === "string" && matched.wslDistribution.trim()) ||
+    "";
+  const cwd = typeof value?.cwd === "string" ? value.cwd.trim() : "";
+  return [rawDist, cwd].filter(Boolean).join(" · ");
 }
-export function creationLocationText(instanceId: any = creationInstanceId): any {
+export function creationLocationText(instanceId: any = creationInstanceId, instances?: readonly any[]): string {
   // 用户要求新建会话顶部说明按所选实例是否为 WSL 调整：本机保留“在本机创建会话”，
   // WSL 实例按所属发行版展示“在 WSL（<发行版>）创建会话”（目录未补齐发行版前先回退“在 WSL 创建会话”）；
-  // 与 startNewChat、setCreationBackend、shell.js 的 onBeforeComposerUpdate 同步联动。
-  const id: any = typeof instanceId === "string" ? instanceId : "";
-  const instance: any = id ? availableSessionInstances().find((item: any) => item.id === id) : null;
-  const distribution: any = typeof instance?.distribution === "string" ? instance.distribution.trim() : "";
-  const isWsl: any =
-    Boolean(distribution) || (typeof instance?.environmentId === "string" && instance.environmentId.startsWith("wsl:")) || id.includes(":wsl:");
+  // 按 v0.1.3 基线还原（UIP-0039 / UIP-0104）：兼容 React sessionStore 实例目录（wslDistribution）与协议层目录（distribution / environmentId），
+  // 与 WorkspaceRootApp 顶栏副标题及 startNewChat、setCreationBackend 保持同步联动。
+  const id = typeof instanceId === "string" ? instanceId : "";
+  const catalog = Array.isArray(instances) ? instances : availableSessionInstances();
+  const instance = id ? catalog.find((item: any) => item?.id === id) : null;
+  const rawDistribution = typeof instance?.distribution === "string" && instance.distribution.trim() ? instance.distribution : instance?.wslDistribution;
+  const distribution = typeof rawDistribution === "string" ? rawDistribution.trim() : "";
+  const isWsl = Boolean(distribution) || (typeof instance?.environmentId === "string" && instance.environmentId.startsWith("wsl:")) || id.includes(":wsl:");
   if (!isWsl) return "在本机创建会话";
   return distribution ? `在 WSL（${distribution}）创建会话` : "在 WSL 创建会话";
 }

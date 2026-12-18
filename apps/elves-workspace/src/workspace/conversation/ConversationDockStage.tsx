@@ -239,6 +239,7 @@ export function ConversationDockStage({
             onClearScheduledAt={props.onClearScheduledAt}
             onSetScheduledAt={props.onSetScheduledAt}
             onEditorSnapshotSync={props.onEditorSnapshotSync}
+            editorHandleRef={props.composerEditorHandleRef}
             models={props.models}
             selectedModelId={props.selectedModelId}
             onModelChange={props.onModelChange}
@@ -300,6 +301,9 @@ export function ConversationDockStage({
             externalWriter={props.externalWriter}
             externalWriterDescription={props.externalWriterDescription}
             canReleaseExternalWriter={props.canReleaseExternalWriter}
+            externalWriterReleaseConfirmDescription={props.externalWriterReleaseConfirmDescription}
+            externalWriterButtonVariant={props.externalWriterButtonVariant}
+            semanticIds={props.pane.paneKind === "main"}
             externalWriterRetrying={props.externalWriterRetrying}
             externalWriterReleasing={props.externalWriterReleasing}
             onRetryExternalWriter={props.onRetryExternalWriter}

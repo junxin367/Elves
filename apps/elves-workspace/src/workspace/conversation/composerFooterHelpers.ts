@@ -110,14 +110,10 @@ export function formatMetricsFee(costUsd: number | null | undefined): string {
   return formatUsdCompact(costUsd);
 }
 
-const BILLING_KIND_LABELS: Readonly<Record<string, string>> = {
-  input: "输入",
-  output: "输出",
-  cacheRead: "读取",
-  cacheWrite: "写入",
-  cacheWrite5m: "写入",
-  cacheWrite1h: "写入(1h)",
-};
+// 按 v0.1.3 基线还原（UIP-0169/UIP-0170，baseline-src metrics.js:448-458）：
+// 缓存读取标签统一为“缓存读取”，cacheWrite5m/cacheWrite1h/cacheWrite 各档汇总为单一“缓存写入”项
+// （仅汇总 tokens>0；任一档缺价时不展示部分金额），按“输入/输出/缓存读取/缓存写入”固定顺序排列并省略无内容项，桌面与手机共用。
+const CACHE_WRITE_BILLING_KINDS = ["cacheWrite5m", "cacheWrite1h", "cacheWrite"] as const;
 
 export function buildMetricsUsageFields(snapshot: ComposerMetricsSnapshot): {
   readonly title: string;
@@ -128,12 +124,26 @@ export function buildMetricsUsageFields(snapshot: ComposerMetricsSnapshot): {
   const billing = snapshot.billing;
   const title = billing?.models?.length ? billing.models.join(" / ") : "Token 统计";
   if (billing && Array.isArray(billing.rows) && billing.rows.length > 0) {
-    const fields: MetricsDetailUsageField[] = billing.rows.map(row => ({
-      slot: row.kind,
-      label: BILLING_KIND_LABELS[row.kind] || row.kind,
-      tokens: row.tokens,
-      costUsd: row.costUsd,
-    }));
+    const byKind = new Map<string, ComposerBillingRow>(billing.rows.map(row => [row.kind, row]));
+    const inputRow = byKind.get("input");
+    const outputRow = byKind.get("output");
+    const readRow = byKind.get("cacheRead") ?? (snapshot.cachedInputTokens === 0 ? { kind: "cacheRead", tokens: 0, costUsd: 0 } : undefined);
+    const writeRows = CACHE_WRITE_BILLING_KINDS.map(kind => byKind.get(kind)).filter((row): row is ComposerBillingRow =>
+      Boolean(row && isValidNonNegativeNumber(row.tokens) && row.tokens > 0),
+    );
+    const writeRow = writeRows.length
+      ? {
+          tokens: writeRows.reduce((sum, row) => sum + row.tokens, 0),
+          costUsd: writeRows.every(row => isValidNonNegativeNumber(row.costUsd)) ? writeRows.reduce((sum, row) => sum + (row.costUsd as number), 0) : null,
+        }
+      : null;
+
+    const fields: MetricsDetailUsageField[] = [];
+    if (inputRow) fields.push({ slot: "input", label: "输入", tokens: inputRow.tokens, costUsd: inputRow.costUsd });
+    if (outputRow) fields.push({ slot: "output", label: "输出", tokens: outputRow.tokens, costUsd: outputRow.costUsd });
+    if (readRow) fields.push({ slot: "cacheRead", label: "缓存读取", tokens: readRow.tokens, costUsd: readRow.costUsd });
+    if (writeRow) fields.push({ slot: "cacheWrite", label: "缓存写入", tokens: writeRow.tokens, costUsd: writeRow.costUsd });
+
     const totals: MetricsDetailUsageField[] = [];
     if (isValidNonNegativeNumber(billing.totalTokens)) {
       totals.push({ slot: "turnTotal", label: "本轮", tokens: billing.totalTokens, costUsd: billing.totalCostUsd });
@@ -150,10 +160,14 @@ export function buildMetricsUsageFields(snapshot: ComposerMetricsSnapshot): {
   for (const [slot, label, val] of [
     ["input", "输入", snapshot.inputTokens],
     ["output", "输出", snapshot.outputTokens],
-    ["cacheRead", "读取", snapshot.cachedInputTokens],
-    ["cacheWrite", "写入", snapshot.cacheWriteTokens],
+    ["cacheRead", "缓存读取", snapshot.cachedInputTokens],
+    ["cacheWrite", "缓存写入", snapshot.cacheWriteTokens],
   ] as const) {
-    if (isValidNonNegativeNumber(val)) fields.push({ slot, label, tokens: val });
+    if (slot === "cacheWrite") {
+      if (isValidNonNegativeNumber(val) && val > 0) fields.push({ slot, label, tokens: val });
+    } else if (isValidNonNegativeNumber(val)) {
+      fields.push({ slot, label, tokens: val });
+    }
   }
   const totals: MetricsDetailUsageField[] = [];
   if (isValidNonNegativeNumber(snapshot.turnTokens)) totals.push({ slot: "turnTotal", label: "本轮", tokens: snapshot.turnTokens });

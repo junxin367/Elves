@@ -216,7 +216,9 @@ export function FilePreviewStandaloneApp({ hostDeps = {}, initialTarget, classNa
     if (!target || !scopeKey) {
       setBootState("error");
       setBootError("文件预览参数无效，请从文件或变更列表重新打开。");
-      setRetryable(false);
+      // 按 v0.1.3 基线还原（UIP-0344，对齐 baseline-src/assets/harness/workspace-preview.js:187-206）：
+      // 参数无效错误态保留「重试」按钮，同时保持 UIP-0345 居中红边错误卡片容器。
+      setRetryable(true);
       return;
     }
     try {
@@ -246,7 +248,15 @@ export function FilePreviewStandaloneApp({ hostDeps = {}, initialTarget, classNa
               { line: target.line ?? null },
             )
           : await controller.openFileTab(identity, target.path, { line: target.line ?? null });
-      setActiveTabId(tabId);
+      // 用户要求（2026-12-18 15:33）：独立预览窗打开 HTML 文件同样默认直接展示隔离预览（超过 4 MiB 自动降级源码、指定行号临时源码）。
+      const openedTab = tabId ? (store.getState().sessions[scopeKey]?.tabs.find(t => t.id === tabId) ?? null) : null;
+      if (openedTab?.kind === "html-preview") {
+        setHtmlPreviewTabId(tabId);
+        setActiveTabId(null);
+      } else {
+        setActiveTabId(tabId);
+        setHtmlPreviewTabId(null);
+      }
       setBootState("ready");
       if (typeof document !== "undefined") {
         const baseName = target.path.split(/[\\/]/).at(-1) || target.path;
@@ -367,8 +377,17 @@ export function FilePreviewStandaloneApp({ hostDeps = {}, initialTarget, classNa
         <HtmlPreviewView
           tab={activeTab}
           onOpenSource={() => {
-            if (activeTabId) store.getState().selectTab(activeTabId, identity.scopeKey);
-            setHtmlPreviewTabId(null);
+            if (activeTabId) {
+              store.getState().selectTab(activeTabId, identity.scopeKey);
+              setHtmlPreviewTabId(null);
+              return;
+            }
+            void controller.openFileTab(identity, activeTab.path, { preferSource: true }).then(sourceTabId => {
+              if (sourceTabId) {
+                setActiveTabId(sourceTabId);
+                setHtmlPreviewTabId(null);
+              }
+            });
           }}
           onReload={() => void controller.openHtmlPreviewTab(identity, activeTab.path, { reloadSeq: (activeTab.htmlPreviewData?.reloadSeq ?? 0) + 1 })}
           onClose={() => {

@@ -1846,3 +1846,302 @@ test("Phase 3 外观背景同步：syncRemoteBackground 仅维护 #remote-backgr
     globalThis.MutationObserver = prevMutationObserver;
   }
 });
+
+test("Phase 3 外观冷启动回归（UIP-0002、UIP-0245）：老版本自定义背景存档模块初始化不受 TDZ 影响回落 parity-mist", async () => {
+  const prevLocalStorage = globalThis.localStorage;
+  const themeUrl = pathToFileURL(path.join(REPO_ROOT, "assets/harness/features/appearance/theme.js")).href;
+  const runColdImport = async (tag, entries) => {
+    const store = new Map(Object.entries(entries));
+    globalThis.localStorage = {
+      getItem: key => (store.has(key) ? store.get(key) : null),
+      setItem: (key, value) => store.set(key, String(value)),
+      removeItem: key => store.delete(key),
+    };
+    // 通过独立查询参数强制 ES 模块冷启动求值顶层 export const appearance = readAppearance()，复现原 TDZ 缺陷路径。
+    return import(`${themeUrl}?uip0002-cold=${tag}`);
+  };
+
+  try {
+    // 1. v0.1.3 实机升级场景：无 backgroundPreset、保留 3% 透明度与自定义背景标记 elves-has-remote-background-v1="1"
+    const legacyCustom = await runColdImport("legacy-custom-3", {
+      "elves-web-appearance": JSON.stringify({
+        theme: "dark",
+        themeMode: "auto",
+        backgroundOpacity: 3,
+        backgroundFit: "cover",
+      }),
+      "elves-has-remote-background-v1": "1",
+    });
+    assert.equal(legacyCustom.appearance.backgroundPreset, "custom", "老版本自定义背景存档冷启动必须继承 custom，不得因 TDZ 回落 parity-mist");
+    assert.equal(legacyCustom.appearance.backgroundOpacity, 3, "老版本自定义背景存档须保留原有透明度");
+    assert.equal(legacyCustom.appearance.backgroundFit, "cover");
+
+    // 2. 老版本自定义背景若原透明度为旧默认值 5%，也必须保留为 custom 与 5%
+    const legacyCustomFive = await runColdImport("legacy-custom-5", {
+      "elves-web-appearance": JSON.stringify({ theme: "dark", backgroundOpacity: 5, backgroundFit: "contain" }),
+      "elves-has-remote-background-v1": "1",
+    });
+    assert.equal(legacyCustomFive.appearance.backgroundPreset, "custom");
+    assert.equal(legacyCustomFive.appearance.backgroundOpacity, 5);
+    assert.equal(legacyCustomFive.appearance.backgroundFit, "contain");
+
+    // 3. 仅有 elves-has-remote-background-v1="1" 而无 elves-web-appearance 存档时同样继承 custom
+    const presenceOnly = await runColdImport("presence-only", {
+      "elves-has-remote-background-v1": "1",
+    });
+    assert.equal(presenceOnly.appearance.backgroundPreset, "custom");
+
+    // 4. 老版本无自定义背景（标记为 "0" 且旧透明度 5%）按新版本升级为 parity-mist + 30%
+    const legacyNone = await runColdImport("legacy-no-bg", {
+      "elves-web-appearance": JSON.stringify({ theme: "dark", backgroundOpacity: 5, backgroundFit: "cover" }),
+      "elves-has-remote-background-v1": "0",
+    });
+    assert.equal(legacyNone.appearance.backgroundPreset, "parity-mist");
+    assert.equal(legacyNone.appearance.backgroundOpacity, 30);
+
+    // 5. 新版已显式保存 backgroundPreset（如 none）时优先遵守显式选择，不被 presence="1" 覆写
+    const explicitNone = await runColdImport("explicit-none", {
+      "elves-web-appearance": JSON.stringify({ theme: "dark", backgroundPreset: "none", backgroundOpacity: 15, backgroundFit: "cover" }),
+      "elves-has-remote-background-v1": "1",
+    });
+    assert.equal(explicitNone.appearance.backgroundPreset, "none");
+    assert.equal(explicitNone.appearance.backgroundOpacity, 15);
+  } finally {
+    globalThis.localStorage = prevLocalStorage;
+  }
+});
+
+test("提示词弹窗 165ms 退场回归（UIP-0256）：关闭置 open=false 且父级清空会话/defaultValue 时保留正文且不闪现占位文案", async () => {
+  const { transformWithOxc } = await import("vite");
+  const promptDialogPath = path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/shared/SettingsPromptDialog.tsx");
+  const extraCardsPath = path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/instances/ExtraSettingsCards.tsx");
+  const promptDialogSource = readFileSync(promptDialogPath, "utf8");
+  const extraCardsSource = readFileSync(extraCardsPath, "utf8");
+
+  // 1. 源码契约：ExtraSettingsCards 关闭弹窗时仅切 promptOpen=false，不得在 165ms 退场起点立即 setPromptSession(null)
+  assert.match(extraCardsSource, /const \[promptOpen,\s*setPromptOpen\] = useState<boolean>\(false\)/);
+  assert.match(extraCardsSource, /open=\{promptOpen && Boolean\(promptSession\)\}/);
+  assert.equal(/onOpenChange=\{open => \{\s*if \(!open\) setPromptSession\(null\)/.test(extraCardsSource), false);
+
+  // 2. 在纯 Node 环境中编译并驱动真实 SettingsPromptDialog 组件跨 open=true -> open=false -> open=true 多轮渲染
+  const transformed = await transformWithOxc(promptDialogSource, promptDialogPath, {
+    lang: "tsx",
+    jsx: { runtime: "classic", pragma: "__h", pragmaFrag: "__Frag" },
+  });
+  const bodyCode = transformed.code
+    .replace(/^\s*import\s+[\s\S]*?;\s*$/gm, "")
+    .replace(/\bexport\s+function\s+SettingsPromptDialog\b/, "function SettingsPromptDialog");
+
+  const states = [];
+  const memos = [];
+  const refs = [];
+  let stateIdx = 0;
+  let memoIdx = 0;
+  let refIdx = 0;
+  let dirtyState = false;
+  const hooks = {
+    useState(initial) {
+      const i = stateIdx++;
+      if (!(i in states)) states[i] = typeof initial === "function" ? initial() : initial;
+      const setState = next => {
+        const resolved = typeof next === "function" ? next(states[i]) : next;
+        if (!Object.is(states[i], resolved)) {
+          states[i] = resolved;
+          dirtyState = true;
+        }
+      };
+      return [states[i], setState];
+    },
+    useMemo(factory, deps) {
+      const i = memoIdx++;
+      const prev = memos[i];
+      if (!prev || !deps || prev.deps.length !== deps.length || deps.some((d, k) => !Object.is(d, prev.deps[k]))) {
+        memos[i] = { deps: deps ? [...deps] : [], value: factory() };
+      }
+      return memos[i].value;
+    },
+    useRef(initial) {
+      const i = refIdx++;
+      if (!(i in refs)) refs[i] = { current: initial };
+      return refs[i];
+    },
+  };
+
+  const ContainerDialog = Symbol("ContainerDialog");
+  const ConfirmDialog = Symbol("ConfirmDialog");
+  const Textarea = Symbol("Textarea");
+  const Button = Symbol("Button");
+  const Frag = Symbol("Fragment");
+  const createEl = (type, props, ...children) => ({ type, props: { ...(props || {}), children } });
+  const loadDialog = new Function(
+    "useMemo",
+    "useRef",
+    "useState",
+    "Button",
+    "ConfirmDialog",
+    "ContainerDialog",
+    "Textarea",
+    "cn",
+    "__h",
+    "__Frag",
+    `${bodyCode}\nreturn SettingsPromptDialog;`,
+  );
+  const SettingsPromptDialog = loadDialog(
+    hooks.useMemo,
+    hooks.useRef,
+    hooks.useState,
+    Button,
+    ConfirmDialog,
+    ContainerDialog,
+    Textarea,
+    (...parts) => parts.filter(Boolean).join(" "),
+    createEl,
+    Frag,
+  );
+
+  const renderTree = props => {
+    let tree = null;
+    for (let pass = 0; pass < 10; pass += 1) {
+      stateIdx = 0;
+      memoIdx = 0;
+      refIdx = 0;
+      dirtyState = false;
+      tree = SettingsPromptDialog(props);
+      if (!dirtyState) return tree;
+    }
+    throw new Error("SettingsPromptDialog 渲染阶段状态更新未收敛");
+  };
+
+  const findNode = (node, predicate) => {
+    if (!node || typeof node !== "object") return null;
+    if (predicate(node)) return node;
+    const list = Array.isArray(node.props?.children) ? node.props.children : [node.props?.children];
+    for (const child of list.flat(Infinity)) {
+      const hit = findNode(child, predicate);
+      if (hit) return hit;
+    }
+    return null;
+  };
+
+  const defaultPrompt = "You are writing a continuation checkpoint for an agent task that is still in progress.";
+  const baseProps = {
+    onOpenChange() {},
+    onSave() {},
+  };
+
+  // 场景 A：内置默认态打开 -> 按 Esc 关闭且父组件立即清空 defaultValue=undefined（原 UIP-0256 退场闪空复现路径）
+  const openDefaultTree = renderTree({
+    ...baseProps,
+    open: true,
+    title: "压缩提示词",
+    value: null,
+    defaultValue: defaultPrompt,
+  });
+  const openTextarea = findNode(openDefaultTree, n => n.type === Textarea);
+  assert.equal(openTextarea?.props.value, defaultPrompt, "打开内置默认态时应展示完整默认提示词正文");
+  assert.equal(openTextarea?.props.readOnly, false);
+
+  const closingDefaultTree = renderTree({
+    ...baseProps,
+    open: false,
+    title: "压缩提示词",
+    value: null,
+    defaultValue: undefined,
+  });
+  const closingTextarea = findNode(closingDefaultTree, n => n.type === Textarea);
+  assert.equal(closingTextarea?.props.value, defaultPrompt, "165ms 退场期父级清空 defaultValue 后，textarea 必须保持完整提示词正文而非退回空串闪现占位文案");
+  assert.equal(closingTextarea?.props.readOnly, true, "退场期间必须禁止二次输入编辑");
+
+  // 退场期间触发输入回调不得改写草稿正文
+  closingTextarea.props.onChange({ target: { value: "should-ignore" } });
+  const stillClosingTree = renderTree({
+    ...baseProps,
+    open: false,
+    title: "压缩提示词",
+    value: null,
+    defaultValue: undefined,
+  });
+  assert.equal(findNode(stillClosingTree, n => n.type === Textarea)?.props.value, defaultPrompt);
+
+  // 场景 B：自定义已保存提示词 + 默认模板折叠预览 + 阻塞提示态 -> 关闭时父级置空全部实时 props，退场期外观与正文均不跳变
+  const customPrompt = "Custom compaction prompt body";
+  const openCustomTree = renderTree({
+    ...baseProps,
+    open: true,
+    title: "自定义提示词标题",
+    value: customPrompt,
+    defaultValue: defaultPrompt,
+    maxLength: 5000,
+    getBlock: () => "实例设置已更新，请关闭后重新打开核对。",
+  });
+  assert.equal(findNode(openCustomTree, n => n.type === Textarea)?.props.value, customPrompt);
+  assert.ok(
+    findNode(openCustomTree, n => n.type === "details"),
+    "自定义正文与默认模板不同时应显示内置默认模板折叠预览",
+  );
+
+  const closingCustomTree = renderTree({
+    ...baseProps,
+    open: false,
+    title: "压缩提示词",
+    value: null,
+    defaultValue: undefined,
+    maxLength: 10000,
+    getBlock: () => "",
+  });
+  assert.equal(findNode(closingCustomTree, n => n.type === ContainerDialog)?.props.title, "自定义提示词标题");
+  assert.equal(findNode(closingCustomTree, n => n.type === Textarea)?.props.value, customPrompt);
+  assert.ok(
+    findNode(closingCustomTree, n => n.type === "details"),
+    "退场期不得因 defaultValue 变 undefined 而卸载默认模板折叠预览造成高度跳动",
+  );
+  assert.equal(findNode(closingCustomTree, n => n.props?.role === "alert")?.props.children.join(""), "实例设置已更新，请关闭后重新打开核对。");
+
+  // 场景 C：再次以新会话打开时，在首帧即同步重置为最新默认正文，不残留上次草稿
+  const reopenTree = renderTree({
+    ...baseProps,
+    open: true,
+    title: "压缩提示词",
+    value: null,
+    defaultValue: "Fresh default prompt on reopen",
+  });
+  assert.equal(findNode(reopenTree, n => n.type === Textarea)?.props.value, "Fresh default prompt on reopen");
+});
+
+test("UIP-0264 / A27 回归守卫：自定义指令等宽编辑区行高 1.7、标签行高 normal 与手机端路径自动换行，且不影响代理管理器共享 Textarea", () => {
+  const instructionsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/agents/InstructionsSection.tsx"), "utf8");
+  const selectFieldSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/shared/InstanceSelectField.tsx"), "utf8");
+  const inputSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Input.tsx"), "utf8");
+
+  assert.match(
+    instructionsSrc,
+    /id="instruction-content"[\s\S]*?leading-\[1\.7\] \[tab-size:2\]/,
+    "UIP-0264：自定义指令 textarea 须还原 line-height 1.7 与 tab-size 2",
+  );
+  assert.match(
+    selectFieldSrc,
+    /layout === "stacked-left"[\s\S]*?leading-\[normal\][\s\S]*?max-\[760px\]:whitespace-normal/,
+    "UIP-0264 / A27：stacked-left 标签须用 leading-[normal] 对齐 702.83px 高度，手机端路径须正常折行不截断",
+  );
+  assert.match(
+    inputSrc,
+    /font-mono text-\[length:var\(--code-font-size,12px\)\] leading-\[1\.6\]/,
+    "共享 Textarea mono 默认保持 leading-[1.6]，确保 apps/elves-management 外观不受影响",
+  );
+});
+
+test("UIP-0292 回归守卫：SettingsPromptDialog（桌面与手机共用）启用 baseline 24×24 关闭图标，且不波及 UIP-0225 提示词优化弹窗", () => {
+  const promptDialogSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/shared/SettingsPromptDialog.tsx"), "utf8");
+  const composerAuxSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerAuxBars.tsx"), "utf8");
+  assert.match(
+    promptDialogSrc,
+    /<ContainerDialog[\s\S]*?closeIconVariant="baseline"/,
+    'UIP-0292：SettingsPromptDialog 必须传入 closeIconVariant="baseline" 还原 0 0 24 24（m6 6 12 12M18 6 6 18）关闭图标',
+  );
+  const optDialogSlice = composerAuxSrc.slice(composerAuxSrc.indexOf('title="提示词优化设置"') - 160, composerAuxSrc.indexOf('title="提示词优化设置"') + 260);
+  assert.equal(
+    optDialogSlice.includes('closeIconVariant="baseline"'),
+    false,
+    "UIP-0225（用户亲手保留新版）：提示词优化设置弹窗不得切入 baseline 图标，继续沿用默认 0 0 16 16",
+  );
+});

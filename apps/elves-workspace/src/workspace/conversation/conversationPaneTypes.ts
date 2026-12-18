@@ -1,4 +1,4 @@
-import type { ReactNode, RefObject } from "react";
+import type { MutableRefObject, ReactNode, RefObject } from "react";
 import type { MarkdownViewProps, MermaidBlockRenderProps } from "../../engines/markdown";
 import type { ScrollAnchorController } from "../../engines/virtual";
 import type { QuestionSubmissionPayload } from "./ApprovalDock";
@@ -35,7 +35,7 @@ import type {
   UserMessageNavEntry,
   WorkspaceFileCandidate,
 } from "./conversationModel";
-import type { PromptComposerFastModeState, PromptEditorBridge, PromptEditorDocSnapshot, PromptSubmitPayload } from "./promptComposerTypes";
+import type { PromptComposerFastModeState, PromptEditorBridge, PromptEditorDocSnapshot, PromptEditorHandle, PromptSubmitPayload } from "./promptComposerTypes";
 
 export interface MessageQuoteSelectionPayload {
   readonly message: TranscriptItem;
@@ -106,7 +106,7 @@ export interface ConversationPaneProps extends Partial<ConversationDockStageOpti
   readonly dockRequestOrder?: readonly string[];
   readonly dockMode?: ApprovalDockMode;
   readonly onDockModeChange?: (nextMode: ApprovalDockMode) => void;
-  readonly onApproveDecision?: (requestId: string, decision: ApprovalDecision) => void;
+  readonly onApproveDecision?: (requestId: string, decision: ApprovalDecision, extra?: { readonly optionId?: string }) => void;
   readonly onSubmitQuestion?: (payload: QuestionSubmissionPayload) => void;
   readonly onCancelQuestion?: (requestId: string, kind: "cancel" | "deny") => void;
   readonly onSkipQuestion?: (requestId: string) => void;
@@ -132,6 +132,7 @@ export interface ConversationPaneProps extends Partial<ConversationDockStageOpti
   readonly onClearScheduledAt?: () => void;
   readonly onSetScheduledAt?: (ms: number | null) => void;
   readonly onEditorSnapshotSync?: (snapshot: PromptEditorDocSnapshot) => void;
+  readonly composerEditorHandleRef?: MutableRefObject<PromptEditorHandle | null>;
   readonly models?: readonly ComposerModelCapability[];
   readonly selectedModelId?: string;
   readonly onModelChange?: (modelId: string) => void;
@@ -158,6 +159,8 @@ export interface ConversationPaneProps extends Partial<ConversationDockStageOpti
   readonly externalWriter?: boolean;
   readonly externalWriterDescription?: string;
   readonly canReleaseExternalWriter?: boolean;
+  readonly externalWriterReleaseConfirmDescription?: string;
+  readonly externalWriterButtonVariant?: "text" | "secondary";
   readonly externalWriterRetrying?: boolean;
   readonly externalWriterReleasing?: boolean;
   readonly onRetryExternalWriter?: () => void;

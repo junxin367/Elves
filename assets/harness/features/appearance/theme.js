@@ -67,6 +67,9 @@ export {
 };
 const APPEARANCE_COLOR_FIELDS = ["background", "foreground", "accent", "button"];
 const APPEARANCE_HEX_PATTERN = /^#[0-9a-f]{6}$/i;
+// 按 v0.1.3 基线还原（UIP-0002、UIP-0245）：须声明在顶层 export const appearance = readAppearance() 之前，
+// 避免模块初始化时 hasKnownCustomRemoteBackground() 命中 TDZ ReferenceError 并被 catch 返回 null，导致老版本自定义背景升级回落 parity-mist。
+const REMOTE_BACKGROUND_PRESENCE_KEY = "elves-has-remote-background-v1";
 let pendingThemeHydration = null;
 let appearancePalettesHydrated = false;
 let repairedFallbackPollutedPalette = false;
@@ -439,7 +442,10 @@ export function readAppearance() {
   pendingLegacyPaletteOverrideMigration = false;
   try {
     const saved = JSON.parse(localStorage.getItem("elves-web-appearance") || "null");
-    if (!saved || typeof saved !== "object") return value;
+    if (!saved || typeof saved !== "object") {
+      if (hasKnownCustomRemoteBackground() === "1") value.backgroundPreset = BACKGROUND_PRESET_CUSTOM;
+      return value;
+    }
     if (!isPlainRecord(saved.customPaletteOverrides) && (isPlainRecord(saved.palettes) || isPlainRecord(saved.colors))) {
       pendingLegacyPaletteOverrideMigration = true;
     }
@@ -463,7 +469,8 @@ export function readAppearance() {
         value.backgroundOpacity = Math.min(backgroundOpacityMax, Math.max(backgroundOpacityMin, saved.backgroundOpacity));
       }
     } else if (hasKnownCustomBg) {
-      // 老版本存档升级：此前已上传自定义背景图时无缝继承为 custom 并保留用户已调透明度。
+      // 按 v0.1.3 基线还原（UIP-0002、UIP-0245）：老版本存档升级且此前已上传自定义背景图（elves-has-remote-background-v1="1"、无 backgroundPreset）时，
+      // 无缝继承为 custom 并保留用户已调透明度（桌面与手机共用同一顶层外观初始化链路）。
       value.backgroundPreset = BACKGROUND_PRESET_CUSTOM;
       if (Number.isInteger(saved.backgroundOpacity)) {
         value.backgroundOpacity = Math.min(backgroundOpacityMax, Math.max(backgroundOpacityMin, saved.backgroundOpacity));
@@ -658,7 +665,6 @@ async function remoteBackgroundStore(mode, operation) {
     database.close();
   }
 }
-const REMOTE_BACKGROUND_PRESENCE_KEY = "elves-has-remote-background-v1";
 export function hasKnownCustomRemoteBackground() {
   try {
     return localStorage.getItem(REMOTE_BACKGROUND_PRESENCE_KEY);

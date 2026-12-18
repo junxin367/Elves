@@ -5,15 +5,21 @@ import type { PromptComposerProps, PromptEditorBridge, PromptEditorDocSnapshot, 
 
 export function serializePromptDocSignature(snapshot: PromptEditorDocSnapshot): string {
   const skillsSig = snapshot.skills
-    .map(item => `${item.name}\u001F${item.path}\u001F${item.displayName ?? ""}\u001F${item.backend ?? ""}\u001F${item.unresolved ? "1" : "0"}`)
+    .map(
+      item =>
+        `${item.name}\u001F${item.path}\u001F${item.displayName ?? ""}\u001F${item.backend ?? ""}\u001F${item.unresolved ? "1" : "0"}\u001F${item._offset ?? ""}\u001F${item._order ?? ""}`,
+    )
     .join("\u001E");
   const filesSig = snapshot.fileMentions
-    .map(item => `${item.projectId ?? ""}\u001F${item.path}\u001F${item.isDir ? "1" : "0"}\u001F${item.unresolved ? "1" : "0"}`)
+    .map(
+      item =>
+        `${item.projectId ?? ""}\u001F${item.path}\u001F${item.isDir ? "1" : "0"}\u001F${item.unresolved ? "1" : "0"}\u001F${item._offset ?? ""}\u001F${item._order ?? ""}`,
+    )
     .join("\u001E");
   const quotesSig = snapshot.inlineQuotes
     .map(
       item =>
-        `${item.id}\u001F${item.kind}\u001F${item.text}\u001F${item.role ?? ""}\u001F${item.sourceMessageId ?? ""}\u001F${item.sourceThreadId ?? ""}\u001F${item.language ?? ""}`,
+        `${item.id}\u001F${item.kind}\u001F${item.text}\u001F${item.role ?? ""}\u001F${item.sourceMessageId ?? ""}\u001F${item.sourceThreadId ?? ""}\u001F${item.language ?? ""}\u001F${item._offset ?? ""}\u001F${item._order ?? ""}`,
     )
     .join("\u001E");
   return `${snapshot.text}\u001D${snapshot.hasGoal ? "1" : "0"}\u001D${snapshot.scheduledAtMs ?? ""}\u001D${skillsSig}\u001D${filesSig}\u001D${quotesSig}`;
@@ -62,9 +68,13 @@ export function resolveComposerPlaceholder(props: PromptComposerProps): string {
     base = canSteerOnSend || sendMode === "steer" ? "正在回复，输入消息可立即引导…" : "正在回复，输入消息将加入待发队列…";
   } else if (isSidePane) {
     base = "输入侧边会话消息…";
+  } else if (backend === "claude") {
+    // 按 v0.1.3 基线还原（UIP-0110）：在线新建会话与空闲态复用各实例基线占位文案（桌面与手机共用），不改写为“开始新会话…”
+    base = "给 Claude 发送消息…";
+  } else if (backend === "antigravity") {
+    base = "给 Antigravity 发送消息，输入 / 选择命令…";
   } else {
-    const backendName = backend === "claude" ? "Claude" : backend === "antigravity" ? "Antigravity" : "Codex";
-    base = creating ? `给 ${backendName} 发送消息，开始新会话…` : `给 ${backendName} 发送消息，输入 / 选择命令或 Skill…`;
+    base = "给 Codex 发送消息，输入 / 选择命令或 Skill…";
   }
 
   if (hasBackgroundTasks && !creating && !deleting && !capabilities.readOnly && connected) {
@@ -75,6 +85,7 @@ export function resolveComposerPlaceholder(props: PromptComposerProps): string {
 
 export function useProseMirrorLifecycle({
   pmHostRef,
+  externalHandleRef,
   createPromptEditor,
   backend,
   capabilities,
@@ -97,6 +108,7 @@ export function useProseMirrorLifecycle({
   onSubmit,
 }: {
   readonly pmHostRef: React.RefObject<HTMLDivElement | null>;
+  readonly externalHandleRef?: React.MutableRefObject<PromptEditorHandle | null>;
   readonly createPromptEditor?: PromptEditorBridge["createPromptEditor"];
   readonly backend: ConversationBackend;
   readonly capabilities: ConversationPaneCapabilities;
@@ -164,6 +176,7 @@ export function useProseMirrorLifecycle({
     }
     const mountMeta = latestMountMetaRef.current;
     host.dataset.placeholder = mountMeta.placeholder;
+    host.setAttribute("aria-placeholder", mountMeta.placeholder);
     const handle = createPromptEditor({
       element: host,
       placeholder: mountMeta.placeholder,
@@ -191,13 +204,15 @@ export function useProseMirrorLifecycle({
       onSubmit: () => callbacksRef.current.onSubmit(),
     });
     pmHandleRef.current = handle;
+    if (externalHandleRef) externalHandleRef.current = handle;
     setPmMounted(true);
     return () => {
       handle.destroy();
       if (pmHandleRef.current === handle) pmHandleRef.current = null;
+      if (externalHandleRef && externalHandleRef.current === handle) externalHandleRef.current = null;
       setPmMounted(false);
     };
-  }, [createPromptEditor, backend, capabilities.readOnly, capabilities.canUseSkills, pmHostRef]);
+  }, [createPromptEditor, backend, capabilities.readOnly, capabilities.canUseSkills, externalHandleRef, pmHostRef]);
 
   useEffect(() => {
     pmHandleRef.current?.setDisabled?.(isDisabled);

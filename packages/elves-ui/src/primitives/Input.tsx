@@ -18,13 +18,15 @@ import { cn } from "../lib/cn";
  * - 水平内边距复用 360px～760px 连续线性收缩令牌（默认 10px → 5px），compact 模式固定 5px；
  * - 正常聚焦显示 1px focus-ring 内描边并隐藏原边框避免双圈；invalid 聚焦改用错误色单圈内描边；
  * - 数字类型隐藏浏览器原生 spin button，使用等宽数字（tabular-nums）。
+ * 按 v0.1.3 基线还原（UIP-0057 / UIP-0058）：显式声明 py-0 消除跳过 Preflight 后的 UA 上下 1px 内边距，
+ * 将 leading-[1.4] 置于各 size 档位字号类名之后防 tailwind-merge 剥离（13px 下恢复 18.2px 行高），
+ * 并移除 Tailwind transition 覆盖以沿用 motion-overlays.css @layer base 的 0.15s ease 过渡。
  */
 export const inputVariants = cva(
   [
-    "block min-w-[60px] max-w-full rounded-[var(--radius-control,8px)] border border-line",
-    "bg-composer text-fg font-sans leading-[1.4]",
+    "block min-w-[60px] max-w-full rounded-[var(--radius-control,8px)] border border-line py-0",
+    "bg-composer text-fg font-sans",
     "placeholder:text-muted",
-    "transition-[background-color,border-color,opacity] duration-[var(--duration-control-color,var(--duration-control,150ms))]",
     "hover:not-disabled:not-focus:bg-composer-hover hover:not-disabled:not-focus:placeholder:text-fg-secondary",
     "focus:outline focus:outline-1 focus:-outline-offset-1 focus:outline-focus-ring focus:border-transparent",
     "aria-[invalid=true]:border-danger aria-[invalid=true]:focus:outline-danger aria-[invalid=true]:focus:border-transparent",
@@ -33,9 +35,9 @@ export const inputVariants = cva(
   {
     variants: {
       size: {
-        sm: "h-8 min-h-8 text-[length:var(--control-font-size-sm,12px)]",
-        md: "h-9 min-h-9 text-[length:var(--control-font-size-md,13px)]",
-        lg: "h-10 min-h-10 text-[length:var(--control-font-size-lg,14px)]",
+        sm: "h-8 min-h-8 text-[length:var(--control-font-size-sm,12px)] leading-[1.4]",
+        md: "h-9 min-h-9 text-[length:var(--control-font-size-md,13px)] leading-[1.4]",
+        lg: "h-10 min-h-10 text-[length:var(--control-font-size-lg,14px)] leading-[1.4]",
       },
       compact: {
         false: "px-[var(--ui-control-pad-x,10px)]",
@@ -77,10 +79,11 @@ export function Input({ size = "md", compact = false, widthPreset = "full", inva
   );
 }
 
+// 按 v0.1.3 基线还原（UIP-0089 / UIP-0090 / UIP-0325 / UIP-0348）：将 leading-[1.4] 置于各档字号之后，避免 tailwind-merge 剥离行高（12px 下保持 16.8px）。
 const searchWrapperSizeClasses = {
-  sm: "h-8 min-h-8 text-[length:var(--control-font-size-sm,12px)]",
-  md: "h-9 min-h-9 text-[length:var(--control-font-size-md,13px)]",
-  lg: "h-10 min-h-10 text-[length:var(--control-font-size-lg,14px)]",
+  sm: "h-8 min-h-8 text-[length:var(--control-font-size-sm,12px)] leading-[1.4]",
+  md: "h-9 min-h-9 text-[length:var(--control-font-size-md,13px)] leading-[1.4]",
+  lg: "h-10 min-h-10 text-[length:var(--control-font-size-lg,14px)] leading-[1.4]",
 } as const;
 
 export interface SearchInputProps extends Omit<InputHTMLAttributes<HTMLInputElement>, "size" | "type"> {
@@ -138,7 +141,8 @@ export function SearchInput({
   const isControlled = value !== undefined;
   const currentValue = isControlled ? String(value ?? "") : uncontrolledValue;
   const hasValue = currentValue.length > 0;
-  const padX = compact ? "5px" : "var(--ui-control-pad-x, 10px)";
+  // 按 v0.1.3 基线还原（UIP-0090 / UIP-0114 / UIP-0325 / UIP-0348）：优先响应 .menu-search-wrap 等场景覆写的 --ui-input-pad-x（如 8px），默认回退 --ui-control-pad-x（桌面 10px，360px～760px 连续收缩至 5px）。
+  const padX = compact ? "5px" : "var(--ui-input-pad-x, var(--ui-control-pad-x, 10px))";
 
   const setInputRef = (node: HTMLInputElement | null) => {
     internalRef.current = node;
@@ -195,7 +199,7 @@ export function SearchInput({
       data-invalid={invalid ? "true" : undefined}
       className={cn(
         "flex min-w-[60px] max-w-full w-full items-center rounded-[var(--radius-control,8px)] border border-line",
-        "bg-composer text-fg font-sans leading-[1.4]",
+        "bg-composer text-fg font-sans",
         "transition-[background-color,border-color,opacity] duration-[var(--duration-control-color,var(--duration-control,150ms))]",
         !disabled && "hover:not-focus-within:bg-composer-hover",
         // DESIGN.md 第 42.1 / 42.2 条：外框统一承接单一 1px 内描边，内部 input 不再叠框
@@ -229,7 +233,7 @@ export function SearchInput({
           paddingRight: hasValue ? "0px" : padX,
         }}
         className={cn(
-          "elves-search-input h-full min-h-0 min-w-0 flex-1 border-0 bg-transparent text-inherit",
+          "elves-search-input h-full min-h-0 min-w-0 flex-1 border-0 bg-transparent py-0 text-inherit",
           "font-inherit text-[length:inherit] leading-[1.4] outline-none shadow-none",
           "placeholder:text-muted disabled:cursor-not-allowed",
           inputClassName,
@@ -272,6 +276,8 @@ export interface TextareaProps extends TextareaHTMLAttributes<HTMLTextAreaElemen
 /*
  * 用户要求多行文本框收口到公共输入组件（Textarea），默认与等宽（mono）双变体共用 8px 圆角、
  * 单圈 1px 内描边焦点与错误态（DESIGN.md 第 42.1 / 42.2 条）。
+ * 按 v0.1.3 基线还原（UIP-0058 / UIP-0253 / UIP-0291）：移除 Tailwind transition 覆盖沿用 motion-overlays.css 的 0.15s ease，
+ * 非等宽默认保持 leading-[1.4]（13px 下 18.2px）与原 Debug 提示词弹窗高度（421.39px）一致；mono 默认保留 leading-[1.6] 保障代理管理器外观一致。
  */
 export function Textarea({ mono = false, invalid = false, className, ref, ...props }: TextareaProps) {
   return (
@@ -280,14 +286,13 @@ export function Textarea({ mono = false, invalid = false, className, ref, ...pro
       aria-invalid={invalid || undefined}
       className={cn(
         "block min-h-[84px] w-full min-w-0 rounded-[var(--radius-control,8px)] border border-line",
-        "bg-composer px-[10px] py-2 text-fg leading-[1.55] resize-y",
+        "bg-composer px-[10px] py-2 text-fg resize-y",
         "placeholder:text-muted",
-        "transition-[background-color,border-color,opacity] duration-[var(--duration-control-color,var(--duration-control,150ms))]",
         "hover:not-disabled:not-focus:bg-composer-hover hover:not-disabled:not-focus:placeholder:text-fg-secondary",
         "focus:outline focus:outline-1 focus:-outline-offset-1 focus:outline-focus-ring focus:border-transparent",
         "aria-[invalid=true]:border-danger aria-[invalid=true]:focus:outline-danger aria-[invalid=true]:focus:border-transparent",
         "disabled:opacity-45 disabled:cursor-not-allowed disabled:resize-none",
-        mono ? "font-mono text-[length:var(--code-font-size,12px)] leading-[1.6]" : "font-sans text-[length:var(--control-font-size-md,13px)]",
+        mono ? "font-mono text-[length:var(--code-font-size,12px)] leading-[1.6]" : "font-sans text-[length:var(--control-font-size-md,13px)] leading-[1.4]",
         className,
       )}
       {...props}

@@ -140,10 +140,11 @@ export interface SelectProps<T extends string = string> {
   ref?: Ref<HTMLButtonElement>;
 }
 
+// 按 v0.1.3 基线还原（UIP-0280）：将 leading-[1.4] 置于各档位字号类名之后防止被 tailwind-merge 剥离（13px 下恢复 18.2px 行高与 18.19px 文本盒高）。
 const triggerSizeClasses: Record<SelectSize, string> = {
-  sm: "h-8 min-h-8 text-[length:var(--control-font-size-sm,12px)]",
-  md: "h-9 min-h-9 text-[length:var(--control-font-size-md,13px)]",
-  lg: "h-10 min-h-10 text-[length:var(--control-font-size-lg,14px)]",
+  sm: "h-8 min-h-8 text-[length:var(--control-font-size-sm,12px)] leading-[1.4]",
+  md: "h-9 min-h-9 text-[length:var(--control-font-size-md,13px)] leading-[1.4]",
+  lg: "h-10 min-h-10 text-[length:var(--control-font-size-lg,14px)] leading-[1.4]",
 };
 
 // 用户要求项目选择搜索仅按项目名匹配，不匹配工作区路径（含同名项目用于区分展示的 description 路径）。
@@ -157,9 +158,23 @@ function matchesSelectOption<T extends string>(option: SelectOption<T>, normaliz
   return false;
 }
 
-function isCoarseTouchDevice(): boolean {
-  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
-  return window.matchMedia("(hover: none) and (pointer: coarse)").matches;
+// 按 v0.1.3 基线还原（UIP-0275 手机连带）：Android 容器与非精细指针/触屏端不自动聚焦搜索框，且触屏端不残留悬停灰底。
+function isAndroidContainer(): boolean {
+  const globalObj = globalThis as { ElvesAndroid?: { postMessage?: unknown } };
+  if (typeof globalObj.ElvesAndroid?.postMessage === "function") return true;
+  if (typeof document !== "undefined" && document.documentElement?.dataset?.platform === "android") return true;
+  if (typeof navigator !== "undefined" && /ElvesAndroid/i.test(navigator.userAgent || "")) return true;
+  return false;
+}
+
+function canHoverFinePointer(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return true;
+  return window.matchMedia("(hover: hover) and (pointer: fine)").matches;
+}
+
+function canAutoFocusSearchOnOpen(): boolean {
+  if (isAndroidContainer()) return false;
+  return canHoverFinePointer();
 }
 
 interface GroupedSelectSection<T extends string> {
@@ -235,10 +250,9 @@ export function Select<T extends string = string>({
   const [appliedQuery, setAppliedQuery] = useState("");
   const [stickySearchVisible, setStickySearchVisible] = useState(false);
   const [highlightedIndex, setHighlightedIndex] = useState(0);
-  // 对齐 6072e9be6 ui/popup.js：鼠标指针点击初开时不给已选项刷灰底 hover 背景（仅显示 ✓），
-  // 仅当键盘展开、键盘导航或鼠标真正滑入选项时才激活高亮底色。
-  const [highlightVisualActive, setHighlightVisualActive] = useState(false);
-  const [openedByKeyboard, setOpenedByKeyboard] = useState(false);
+  // 按 v0.1.3 基线还原（UIP-0275）：键盘导航由真实 DOM focus + 1px 内描边表达，不叠加灰底高亮；
+  // hoveredIndex 仅记录精细指针鼠标悬停项，避免键盘焦点环与灰底错位及触屏残留悬停色。
+  const [hoveredIndex, setHoveredIndex] = useState(-1);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const triggerElRef = useRef<HTMLButtonElement | null>(null);
@@ -248,7 +262,9 @@ export function Select<T extends string = string>({
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const isComposingRef = useRef(false);
   const lastAppliedQueryRef = useRef("");
+  const highlightedIndexRef = useRef(0);
   const highlightedValueRef = useRef<string | null>(null);
+  const openedByKeyboardRef = useRef(false);
   const savedScrollTopRef = useRef(0);
   const prevOpenRef = useRef(currentOpen);
 
@@ -298,11 +314,12 @@ export function Select<T extends string = string>({
       isComposingRef.current = false;
       lastAppliedQueryRef.current = "";
       highlightedValueRef.current = null;
+      openedByKeyboardRef.current = false;
       savedScrollTopRef.current = 0;
       setInputValue("");
       setAppliedQuery("");
       setStickySearchVisible(false);
-      setOpenedByKeyboard(false);
+      setHoveredIndex(-1);
     }
   }, [currentOpen]);
 
@@ -310,11 +327,12 @@ export function Select<T extends string = string>({
     isComposingRef.current = false;
     lastAppliedQueryRef.current = "";
     highlightedValueRef.current = null;
+    openedByKeyboardRef.current = false;
     savedScrollTopRef.current = 0;
     setInputValue("");
     setAppliedQuery("");
     setStickySearchVisible(false);
-    setOpenedByKeyboard(false);
+    setHoveredIndex(-1);
   };
 
   const normalizedQuery = appliedQuery.trim().toLowerCase();
@@ -369,17 +387,16 @@ export function Select<T extends string = string>({
     if (nextOpen) {
       const openWithSearch = shouldShowMenuSearch(searchMode, eligibleCount, false);
       setStickySearchVisible(openWithSearch);
-      const fromKb = Boolean(openOptions?.fromKeyboard);
-      setOpenedByKeyboard(fromKb);
-      setHighlightVisualActive(fromKb);
+      openedByKeyboardRef.current = Boolean(openOptions?.fromKeyboard);
+      setHoveredIndex(-1);
       syncAutoAlign();
       savedScrollTopRef.current = 0;
       const initialIdx = computeInitialHighlight(openOptions?.initialEdge ?? "selected");
       const baseList = [...pinnedHeaderOptions, ...regularOptions, ...pinnedFooterOptions];
+      highlightedIndexRef.current = initialIdx;
       setHighlightedIndex(initialIdx);
       highlightedValueRef.current = baseList[initialIdx]?.value ?? null;
     } else {
-      setHighlightVisualActive(false);
       resetSearchState();
     }
     onOpenChange?.(nextOpen);
@@ -410,13 +427,17 @@ export function Select<T extends string = string>({
       // 有搜索词时优先高亮首个匹配的常规选项，避免回车误选置顶固定项（如「不在项目中工作」）。
       const firstRegular = nextFiltered.findIndex(opt => !opt.disabled);
       const nextIdx = firstRegular >= 0 ? pinnedHeaderOptions.length + firstRegular : -1;
+      highlightedIndexRef.current = nextIdx;
       setHighlightedIndex(nextIdx);
+      setHoveredIndex(-1);
       highlightedValueRef.current = firstRegular >= 0 ? (nextFiltered[firstRegular]?.value ?? null) : null;
     } else {
       const nextNavigable = [...pinnedHeaderOptions, ...nextFiltered, ...pinnedFooterOptions];
       const firstEnabled = nextNavigable.findIndex(opt => !opt.disabled);
       const nextIdx = firstEnabled >= 0 ? firstEnabled : 0;
+      highlightedIndexRef.current = nextIdx;
       setHighlightedIndex(nextIdx);
+      setHoveredIndex(-1);
       highlightedValueRef.current = nextNavigable[nextIdx]?.value ?? null;
     }
     if (listRef.current) {
@@ -450,6 +471,7 @@ export function Select<T extends string = string>({
       nextIdx = navigableOptions.findIndex(opt => !opt.disabled);
     }
     if (nextIdx >= 0) {
+      highlightedIndexRef.current = nextIdx;
       highlightedValueRef.current = navigableOptions[nextIdx]?.value ?? null;
       if (nextIdx !== highlightedIndex) {
         setHighlightedIndex(nextIdx);
@@ -461,6 +483,7 @@ export function Select<T extends string = string>({
         }
       }
     } else if (highlightedIndex !== -1) {
+      highlightedIndexRef.current = -1;
       highlightedValueRef.current = null;
       setHighlightedIndex(-1);
     }
@@ -506,6 +529,24 @@ export function Select<T extends string = string>({
     return -1;
   };
 
+  // 按 v0.1.3 基线还原（UIP-0275）：方向键/Home/End 导航同步迁移真实 DOM 焦点到目标选项并显示 1px 内描边，
+  // 同时清除鼠标悬停灰底，保持焦点环与当前导航项合一（对应 baseline-src/assets/harness/ui/popup.js:342-350）。
+  const focusOptionAtIndex = (index: number) => {
+    if (index < 0 || index >= navigableOptions.length) return;
+    const option = navigableOptions[index];
+    if (!option || option.disabled) return;
+    if (typeof document !== "undefined" && document.documentElement?.dataset) {
+      document.documentElement.dataset.inputModality = "keyboard";
+    }
+    setHoveredIndex(-1);
+    highlightedIndexRef.current = index;
+    setHighlightedIndex(index);
+    highlightedValueRef.current = option.value;
+    const targetEl = optionRefs.current[index];
+    targetEl?.focus({ preventScroll: true });
+    targetEl?.scrollIntoView({ block: "nearest" });
+  };
+
   const handlePopupKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     const isImeComposing = event.nativeEvent.isComposing || event.keyCode === 229 || isComposingRef.current;
     if (isImeComposing) {
@@ -515,49 +556,47 @@ export function Select<T extends string = string>({
       }
       return;
     }
+    const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+    const isSearchFocused = Boolean(searchInputRef.current && activeEl === searchInputRef.current);
+    const focusedOptionIndex = activeEl ? optionRefs.current.findIndex((el, idx) => idx < navigableOptions.length && el === activeEl) : -1;
+
     if (event.key === "ArrowDown") {
       event.preventDefault();
-      const next = findNextEnabledIndex(highlightedIndex, 1);
+      const startIdx = isSearchFocused ? -1 : focusedOptionIndex >= 0 ? focusedOptionIndex : highlightedIndex;
+      const next = findNextEnabledIndex(startIdx, 1);
       if (next >= 0) {
-        setHighlightVisualActive(true);
-        setHighlightedIndex(next);
-        highlightedValueRef.current = navigableOptions[next]?.value ?? null;
-        optionRefs.current[next]?.scrollIntoView({ block: "nearest" });
+        focusOptionAtIndex(next);
       }
     } else if (event.key === "ArrowUp") {
       event.preventDefault();
-      const prev = findNextEnabledIndex(highlightedIndex, -1);
+      const startIdx = isSearchFocused ? -1 : focusedOptionIndex >= 0 ? focusedOptionIndex : highlightedIndex;
+      const prev = findNextEnabledIndex(startIdx, -1);
       if (prev >= 0) {
-        setHighlightVisualActive(true);
-        setHighlightedIndex(prev);
-        highlightedValueRef.current = navigableOptions[prev]?.value ?? null;
-        optionRefs.current[prev]?.scrollIntoView({ block: "nearest" });
+        focusOptionAtIndex(prev);
       }
-    } else if (event.key === "Home" && document.activeElement !== searchInputRef.current) {
+    } else if (event.key === "Home" && !isSearchFocused) {
       event.preventDefault();
       const first = navigableOptions.findIndex(opt => !opt.disabled);
       if (first >= 0) {
-        setHighlightVisualActive(true);
-        setHighlightedIndex(first);
-        highlightedValueRef.current = navigableOptions[first]?.value ?? null;
-        optionRefs.current[first]?.scrollIntoView({ block: "nearest" });
+        focusOptionAtIndex(first);
       }
-    } else if (event.key === "End" && document.activeElement !== searchInputRef.current) {
+    } else if (event.key === "End" && !isSearchFocused) {
       event.preventDefault();
       for (let i = navigableOptions.length - 1; i >= 0; i -= 1) {
         if (!navigableOptions[i]?.disabled) {
-          setHighlightVisualActive(true);
-          setHighlightedIndex(i);
-          highlightedValueRef.current = navigableOptions[i]?.value ?? null;
-          optionRefs.current[i]?.scrollIntoView({ block: "nearest" });
+          focusOptionAtIndex(i);
           break;
         }
       }
     } else if (event.key === "Enter") {
-      const active = highlightedIndex >= 0 ? navigableOptions[highlightedIndex] : undefined;
-      if (active && !active.disabled) {
-        event.preventDefault();
-        commitOption(active);
+      const canCommitFromFocus = isSearchFocused || focusedOptionIndex >= 0 || activeEl === popupRef.current || activeEl === listboxRef.current;
+      if (canCommitFromFocus) {
+        const activeIdx = focusedOptionIndex >= 0 ? focusedOptionIndex : highlightedIndex;
+        const active = activeIdx >= 0 ? navigableOptions[activeIdx] : undefined;
+        if (active && !active.disabled) {
+          event.preventDefault();
+          commitOption(active);
+        }
       }
     }
   };
@@ -628,7 +667,7 @@ export function Select<T extends string = string>({
 
   const renderOptionButton = (option: SelectOption<T>, flatIndex: number, hasBelowDescriptionBaseline: boolean, isPinnedItem = false) => {
     const isSelected = selectedOption?.value === option.value;
-    const isHighlighted = highlightVisualActive && flatIndex === highlightedIndex && !option.disabled;
+    const isHovered = hoveredIndex === flatIndex && !option.disabled;
     const placement = option.descriptionPlacement ?? descriptionPlacement;
     const isInlineDesc = placement === "inline";
     return (
@@ -639,23 +678,25 @@ export function Select<T extends string = string>({
         }}
         type="button"
         role="option"
+        // 按 v0.1.3 基线还原（UIP-0121）：选项按钮显式设置 aria-label={option.label}，使无障碍名称仅含短标题、不拼接下方描述（桌面与手机共用）。
+        aria-label={option.label}
         aria-selected={isSelected}
         disabled={option.disabled}
         title={option.label}
         data-value={option.value}
         data-pinned={isPinnedItem ? "true" : undefined}
         data-description-placement={placement}
-        data-highlighted={isHighlighted ? "true" : undefined}
+        data-highlighted={isHovered ? "true" : undefined}
         data-selected={isSelected ? "true" : undefined}
         onMouseEnter={() => {
-          if (!option.disabled) {
-            setHighlightVisualActive(true);
-            setHighlightedIndex(flatIndex);
-            highlightedValueRef.current = option.value;
+          // 按 v0.1.3 基线还原（UIP-0275 手机连带）：仅精细指针支持悬停灰底，触屏/粗指针不残留悬停底色。
+          if (!option.disabled && canHoverFinePointer()) {
+            setHoveredIndex(flatIndex);
           }
         }}
         onFocus={() => {
           if (!option.disabled) {
+            highlightedIndexRef.current = flatIndex;
             setHighlightedIndex(flatIndex);
             highlightedValueRef.current = option.value;
           }
@@ -668,7 +709,7 @@ export function Select<T extends string = string>({
           // DESIGN.md 第 54.1 条：同组存在带下方描述项时统一最小高度基线
           hasBelowDescriptionBaseline ? "min-h-[var(--menu-item-described-height,52px)]" : "min-h-[var(--menu-item-height,32px)]",
           "text-left text-[length:var(--menu-font-size,13px)] leading-[1.4] text-fg cursor-pointer select-none outline-none",
-          isHighlighted && "bg-hover",
+          isHovered && "bg-hover",
           option.disabled && "opacity-45 cursor-not-allowed",
         )}
       >
@@ -680,17 +721,20 @@ export function Select<T extends string = string>({
         <span
           className={cn(
             "flex min-w-0 flex-1",
-            isInlineDesc ? "flex-row items-baseline gap-[var(--menu-item-gap,8px)] whitespace-nowrap" : "flex-col gap-[var(--menu-label-gap,4px)]",
+            isInlineDesc
+              ? "flex-row items-baseline gap-[var(--menu-item-gap,8px)] whitespace-nowrap"
+              : "flex-col gap-[var(--menu-label-gap,4px)] [overflow-wrap:anywhere]",
           )}
         >
-          <span className={cn("menu-item-name", isInlineDesc ? "shrink-0" : "truncate", option.labelClassName)}>{option.label}</span>
+          {/* 用户明确要求（A27 / UIP-0251，baseline-src style.css:1654-1655）：设置页及公共 Select 下拉菜单长选项名自动换行完整显示，不单行截断；仅同行描述项保持 shrink-0，桌面与手机共用。 */}
+          <span className={cn("menu-item-name", isInlineDesc ? "shrink-0" : "min-w-0 [overflow-wrap:anywhere]", option.labelClassName)}>{option.label}</span>
           {option.description ? (
             <span
               title={option.description}
               className={cn(
                 "menu-description block max-w-full min-w-0 truncate text-[length:var(--menu-description-font-size,11px)] leading-[1.5]",
                 isInlineDesc && "flex-1",
-                isHighlighted ? "text-fg-secondary" : "text-muted",
+                isHovered ? "text-fg-secondary" : "text-muted",
               )}
             >
               {option.description}
@@ -709,7 +753,7 @@ export function Select<T extends string = string>({
             aria-hidden="true"
             className={cn(
               "ml-4 shrink-0 whitespace-nowrap text-[length:var(--menu-description-font-size,11px)] tracking-[0.01em]",
-              isHighlighted ? "text-fg-secondary" : "text-muted",
+              isHovered ? "text-fg-secondary" : "text-muted",
             )}
           >
             {option.shortcut}
@@ -724,11 +768,17 @@ export function Select<T extends string = string>({
     );
   };
 
-  // 触发器宽度：仅 default 变体数字档位接入 360px～760px 连续线性收缩（最小 60px），透明胶囊与工具栏无框按钮按内容自适应
-  const triggerWidthStyle: CSSProperties = {
-    ...(triggerVariant === "default" && typeof width === "number" && Number.isFinite(width) ? { width: `calc(${width} * var(--ui-narrow-unit, 1px))` } : {}),
-    ...style,
-  };
+  // 用户明确要求（A27 / UIP-0261，baseline-src style.css:1506）：
+  // 触发器数字宽度档位经 CSS 变量 --select-width + w-[var(--select-width)] 接入 360px～760px 连续线性收缩（最小 60px），
+  // 不写行内 style.width，确保调用方响应式类名（如桌面/手机断点宽度与 flex 收缩）正常生效不被行内样式压窄。
+  const hasNumericWidth = triggerVariant === "default" && typeof width === "number" && Number.isFinite(width);
+  const triggerWidthStyle: CSSProperties | undefined =
+    hasNumericWidth || style
+      ? {
+          ...(hasNumericWidth ? ({ "--select-width": `calc(${width} * var(--ui-narrow-unit, 1px))` } as CSSProperties) : {}),
+          ...style,
+        }
+      : undefined;
 
   // 弹层宽度统一委托 resolveMenuPopupWidthStyle（W-20：搜索框显隐与弹层宽度分开处理，支持 model/trigger/pixel/popupAutoWidth）
   const basePopupWidthStyle = resolveMenuPopupWidthStyle({
@@ -753,9 +803,23 @@ export function Select<T extends string = string>({
     ? `${ariaLabel}：${displayLabel}${selectedOption?.description ? ` · ${selectedOption.description}` : ""}`
     : `${displayLabel}${selectedOption?.description ? ` · ${selectedOption.description}` : ""}`;
 
-  // 遵循产品规范「项目选择搜索焦点」：仅显式声明 focusSearchOnOpen 的入口（如项目选择）在 PC 点击打开且有搜索框时自动聚焦搜索框；
-  // 触屏移动网页不自动唤起软键盘，键盘方向键打开与其他可搜索 Select 继续聚焦选项而不抢占搜索框焦点。
-  const shouldAutoFocusSearch = focusSearchOnOpen && searchVisible && !openedByKeyboard && !isCoarseTouchDevice();
+  // 遵循产品规范「项目选择搜索焦点」及 v0.1.3 基线（UIP-0275 桌面/手机连带）：
+  // 仅显式声明 focusSearchOnOpen 的入口在 PC 非键盘展开且有搜索框时自动聚焦搜索框；
+  // Android 容器与触屏移动网页不自动唤起软键盘；其余展开路径直接聚焦当前已选/边界可用选项，确保键盘导航起点与焦点同步。
+  const resolveInitialFocus = (openType: string): boolean | HTMLElement => {
+    const openedFromKeyboard = openedByKeyboardRef.current || openType === "keyboard";
+    if (focusSearchOnOpen && searchVisible && !openedFromKeyboard && openType !== "touch" && canAutoFocusSearchOnOpen()) {
+      const inputEl = searchInputRef.current;
+      if (inputEl) return inputEl;
+    }
+    const targetIdx = highlightedIndexRef.current;
+    if (targetIdx >= 0 && targetIdx < navigableOptions.length) {
+      const targetOption = optionRefs.current[targetIdx];
+      if (targetOption && !targetOption.disabled) return targetOption;
+    }
+    const firstEnabled = optionRefs.current.find((el, idx) => idx < navigableOptions.length && el != null && !el.disabled);
+    return firstEnabled ?? true;
+  };
   const resolvedSearchPlaceholder = searchPlaceholder ?? (searchLabelOnly ? "搜索项目名称" : "搜索选项");
 
   return (
@@ -781,12 +845,13 @@ export function Select<T extends string = string>({
         style={triggerWidthStyle}
         className={cn(
           "elves-focus-ring",
+          // 按 v0.1.3 基线还原（UIP-0216 / UIP-0280 / UIP-0281）：移除三种触发器变体的 Tailwind transition-* 覆盖，统一沿用 motion-overlays.css @layer base button（background-color/border-color/opacity 0.15s ease，含主题切换 --duration-control-color: 0s 与减少动态效果降级）；default 行高由 triggerSizeClasses 提供 leading-[1.4]。
           triggerVariant === "default" && [
             "inline-flex min-w-[60px] max-w-full shrink-0 items-center justify-between gap-[var(--ui-select-gap,8px)]",
-            "rounded-[var(--radius-control,8px)] border border-line bg-composer py-0 text-left text-fg font-normal leading-[1.2]",
+            "rounded-[var(--radius-control,8px)] border border-line bg-composer py-0 text-left text-fg font-normal",
             "whitespace-nowrap cursor-pointer select-none touch-manipulation",
-            "transition-[background-color,border-color,opacity] duration-[var(--duration-control-color,var(--duration-control,150ms))] motion-reduce:transition-none",
             compact ? "px-[5px]" : "px-[var(--ui-control-pad-x,10px)]",
+            hasNumericWidth && "w-[var(--select-width)]",
             width === "full" && "w-full",
             width === "auto" && "w-auto",
             triggerSizeClasses[size],
@@ -795,12 +860,12 @@ export function Select<T extends string = string>({
             "aria-[expanded=true]:outline aria-[expanded=true]:outline-1 aria-[expanded=true]:-outline-offset-1 aria-[expanded=true]:outline-focus-ring aria-[expanded=true]:border-transparent aria-[expanded=true]:bg-composer-hover",
             invalid && "border-danger aria-[expanded=true]:outline-danger",
           ],
+          // 按 v0.1.3 基线还原（UIP-0113）：ghost-pill 触发器内部间距还原为 8px（对齐 baseline style.css:1510 .select-trigger），桌面与手机共用。
           triggerVariant === "ghost-pill" && [
-            "inline-flex min-w-0 max-w-full shrink-0 items-center gap-[5px]",
+            "inline-flex min-w-0 max-w-full shrink-0 items-center gap-[8px]",
             "min-h-[30px] rounded-full border border-transparent bg-transparent px-[10px] py-[3px]",
             "text-left text-[length:var(--control-font-size-md,13px)] font-normal leading-[1.3] text-fg",
             "whitespace-nowrap cursor-pointer select-none touch-manipulation",
-            "transition-[background-color,border-color,color,opacity] duration-[var(--duration-control-color,var(--duration-control,150ms))] motion-reduce:transition-none",
             "hover:not-disabled:bg-hover aria-[expanded=true]:bg-hover",
           ],
           triggerVariant === "toolbar-ghost" && [
@@ -808,7 +873,6 @@ export function Select<T extends string = string>({
             "min-h-[30px] rounded-[7px] border-0 bg-transparent px-[6px] py-[4px]",
             "text-left text-[length:var(--control-font-size-md,13px)] font-normal leading-[1.3] text-muted",
             "whitespace-nowrap cursor-pointer select-none touch-manipulation",
-            "transition-[background-color,color,opacity] duration-[var(--duration-control-color,var(--duration-control,150ms))] motion-reduce:transition-none",
             "hover:not-disabled:bg-composer-hover hover:not-disabled:text-fg aria-[expanded=true]:bg-composer-hover aria-[expanded=true]:text-fg",
           ],
           "disabled:opacity-45 disabled:cursor-not-allowed",
@@ -828,20 +892,27 @@ export function Select<T extends string = string>({
               ) : null}
               <span className={cn("min-w-0 flex-1 truncate", isEmpty && "text-muted")}>{displayLabel}</span>
             </span>
-            {!hideChevron ? <Icon name="chevronDown" size={12} className="text-muted" /> : null}
+            {/* 按 v0.1.3 基线还原（UIP-0226 / UIP-0279，style.css:1506,1516）：下拉箭头图标继承触发器前景色 var(--text)（暗色 rgb(212, 212, 212)），不弱化为 text-muted，桌面与手机共用。 */}
+            {!hideChevron ? <Icon name="chevronDown" size={12} /> : null}
           </>
         )}
       </BasePopover.Trigger>
 
       <BasePopover.Portal>
         <BasePopover.Positioner side={side} align={resolvedAlign} sideOffset={sideOffset} collisionPadding={8} className={overlayZ.menu}>
+          {/* 按 v0.1.3 基线还原（UIP-0277）：移除 Base UI 默认 role="dialog"，恢复 popover="manual" 与 aria-label，使外层容器无显式 role（""）且无障碍树按 HTML-AAM 映射为 axRole="group"（桌面与手机共用），并以 relative/inset-auto/m-0/h-auto/w-auto 中和 UA [popover] 默认定位与尺寸。 */}
+          {/* 按 v0.1.3 基线还原（UIP-0112 / UIP-0276，ui/popup.js:628 & style.css:1632）：Select 弹层默认 max-height 360px（min(360px, 80dvh)）并挂接菜单层级 z-index（常规 200 / 模态 520），桌面与手机共用。 */}
           <BasePopover.Popup
             ref={popupRef}
-            initialFocus={shouldAutoFocusSearch ? searchInputRef : true}
+            role={undefined}
+            popover="manual"
+            aria-label={ariaLabel || undefined}
+            initialFocus={resolveInitialFocus}
             onKeyDown={handlePopupKeyDown}
             style={popupStyle}
             className={cn(
-              "elves-menu-popup flex max-h-[var(--popup-max-height,80dvh)] max-w-[calc(100vw-16px)] flex-col overflow-hidden outline-none",
+              "elves-menu-popup relative inset-auto m-0 flex h-auto w-auto max-h-[min(360px,var(--popup-max-height,80dvh))] max-w-[calc(100vw-16px)] flex-col overflow-hidden outline-none",
+              overlayZ.menu,
               "font-sans text-[length:var(--menu-font-size,13px)] leading-[1.4]",
               menuClassName,
             )}
@@ -850,14 +921,16 @@ export function Select<T extends string = string>({
 
             {searchVisible ? (
               <div className="shrink-0 p-[var(--menu-padding,4px)]">
+                {/* 按 v0.1.3 基线还原（UIP-0114）：下拉选择菜单搜索框不渲染前置放大镜图标，保持 8px 左右内边距与 12px/1.4 行高。 */}
                 <SearchInput
                   ref={searchInputRef}
                   size="sm"
+                  showSearchIcon={false}
                   clearOnEscape={false}
                   aria-label={searchLabel}
                   placeholder={resolvedSearchPlaceholder}
                   className="menu-search-wrap w-full bg-composer [--ui-input-pad-x:8px]"
-                  inputClassName="menu-search text-[length:var(--menu-search-font-size,12px)]"
+                  inputClassName="menu-search text-[length:var(--menu-search-font-size,12px)] leading-[1.4]"
                   value={inputValue}
                   onChange={event => {
                     const raw = event.target.value;
@@ -890,7 +963,7 @@ export function Select<T extends string = string>({
               role="listbox"
               aria-label={ariaLabel}
               onMouseLeave={() => {
-                if (!openedByKeyboard) setHighlightVisualActive(false);
+                setHoveredIndex(-1);
               }}
               className="flex min-h-0 flex-1 flex-col overflow-hidden"
             >

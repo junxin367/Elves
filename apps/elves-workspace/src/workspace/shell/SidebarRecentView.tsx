@@ -176,7 +176,8 @@ export function SidebarRecentView({
         className={cn(
           // 对齐 6072e9be6 layout.css:220-237：最近会话行 48px 最小高度、上下 6px 内边距、左 8px 右 0（右侧 34px/42px 操作槽贴齐行尾），
           // 标题 20px 行高 + 项目名 16px 行高无多余间隙，悬停/选中/菜单展开共用 --sidebar-row-highlight 且不重复叠加。
-          "thread-row thread-row-recent elves-focus-ring group/thread flex min-h-[48px] w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--radius-control,8px)] py-[6px] pl-2 pr-0 text-left text-[length:var(--control-font-size-md,13px)] leading-normal text-fg select-none [-webkit-user-select:none]",
+          // 按 v0.1.3 基线还原（UIP-0070）：最近视图会话行设置上下 1px 外边距（my-[1px]），配合块级分组容器折叠为相邻行 1px 间隔，手机抽屉同步对齐。
+          "thread-row thread-row-recent elves-focus-ring group/thread my-[1px] flex min-h-[48px] w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--radius-control,8px)] py-[6px] pl-2 pr-0 text-left text-[length:var(--control-font-size-md,13px)] leading-normal text-fg select-none [-webkit-user-select:none]",
           "[@media(hover:hover)_and_(pointer:fine)]:hover:bg-[var(--sidebar-row-highlight,var(--hover))]",
           (isSelected || isMenuOpen) && "bg-[var(--sidebar-row-highlight,var(--hover))]",
           badges.isDeletionLocked && "opacity-60",
@@ -247,12 +248,16 @@ export function SidebarRecentView({
                 </Tooltip>
               ) : null}
 
+              {/* 按 v0.1.3 基线还原（UIP-0082 / UIP-0083 / UIP-0084）：优先事项菜单最小宽 176px 且按内容自适应，菜单项图标采用次要文字色 var(--muted)。 */}
               <PopoverMenu
                 open={priorityOptionsMenuOpen}
                 onOpenChange={onPriorityOptionsMenuOpenChange}
                 items={priorityMenuItems}
                 searchMode="off"
                 menuLabel="优先事项更多功能"
+                menuMinWidth={176}
+                popupAutoWidth
+                iconTone="muted"
                 side="bottom"
                 className="min-w-[176px] sidebar-priority-options-popup"
                 trigger={
@@ -272,7 +277,8 @@ export function SidebarRecentView({
           }
         />
         {priorityExpanded && view.priorityThreads.length > 0 ? (
-          <div className="flex flex-col">{view.priorityThreads.map(thread => renderRecentThreadRow(thread, "priority", true))}</div>
+          // 按 v0.1.3 基线还原（UIP-0070）：使用常规块级容器承载 .thread-row，保持上下 1px 外边距正常折叠为 1px 行间距。
+          <div className="sidebar-section-body">{view.priorityThreads.map(thread => renderRecentThreadRow(thread, "priority", true))}</div>
         ) : null}
       </section>
 
@@ -281,7 +287,7 @@ export function SidebarRecentView({
         <section data-section-id="list:pinned">
           <RecentSectionHeader sectionKey="list:pinned" label="置顶" expanded={pinnedExpanded} onToggle={() => onToggleSection("list:pinned")} />
           {pinnedExpanded && view.pinnedThreads.length > 0 ? (
-            <div className="flex flex-col">{view.pinnedThreads.map(thread => renderRecentThreadRow(thread, "pinned", false))}</div>
+            <div className="sidebar-section-body">{view.pinnedThreads.map(thread => renderRecentThreadRow(thread, "pinned", false))}</div>
           ) : null}
         </section>
       ) : null}
@@ -293,7 +299,7 @@ export function SidebarRecentView({
         return (
           <section key={sectionKey} data-section-id={sectionKey}>
             <RecentSectionHeader sectionKey={sectionKey} label={group.label} expanded={expanded} onToggle={() => onToggleSection(sectionKey)} />
-            {expanded ? <div className="flex flex-col">{group.items.map(thread => renderRecentThreadRow(thread, group.key, false))}</div> : null}
+            {expanded ? <div className="sidebar-section-body">{group.items.map(thread => renderRecentThreadRow(thread, group.key, false))}</div> : null}
           </section>
         );
       })}

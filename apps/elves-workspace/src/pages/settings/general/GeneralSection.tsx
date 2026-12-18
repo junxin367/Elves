@@ -220,6 +220,15 @@ interface GeneralSendCardProps extends GeneralCardBaseProps {
   sendShortcutRef: RefObject<HTMLDivElement | null>;
 }
 
+// 用户要求 / 用户拍板（UIP-0241 / A27 / OPT-010 + OPT-003 审定稿，对齐 style.css:4299-4308）：
+// - 常规页「会话发送」分段切换器外框保持 min-height: 36px（1px×2 边框 + 2px×2 内边距 + 30px 项高），
+//   并用块级 .appearance-send-control-slot 包裹，避免被 SettingRow 外层 flex 块化为 display: flex 而偏离桌面 display: inline-flex；
+// - 手机端（<=760px）外层槽位撑满 100% 宽度，分段切换器切为两列等宽 grid 紧凑布局。
+// 须与 workspace-app.css（:root[data-has-background="true"] [role="tablist"][data-size]）同步核对。
+const SEND_CONTROL_SLOT_CLASS = "appearance-send-control-slot block shrink-0 leading-none max-[760px]:w-full max-[760px]:max-w-full";
+const SEND_SEGMENTED_CLASS =
+  "min-h-[var(--control-height-md,36px)] shrink-0 align-top max-[760px]:grid max-[760px]:w-full max-[760px]:grid-cols-2 [&>button]:h-[30px] [&>button]:px-[11px] [&>button]:text-[length:var(--control-font-size-md,13px)] [&>button]:leading-none [&>button]:max-[760px]:w-full [&>button]:max-[760px]:min-w-0 [&>button]:max-[760px]:px-2";
+
 function GeneralSendCard({ bridge, sendValues, connected, sharedWritable, isMac, sendSectionRef, sendShortcutRef, onSync }: GeneralSendCardProps) {
   const [pending, setPending] = useState<Partial<GeneralSendSettings>>({});
   const shortcutUnsupported = connected && bridge.platform.capabilities.sendShortcut === false;
@@ -252,20 +261,20 @@ function GeneralSendCard({ bridge, sendValues, connected, sharedWritable, isMac,
             disabled={!sharedWritable || shortcutUnsupported}
             stackOnNarrow
             control={
-              // 用户拍板（OPT-010 + OPT-003 审定稿）：常规页「会话发送」分段切换器外框严格对齐设置页 36px 控件基线（1px×2 边框 + 2px×2 内边距 + 30px 项高）；
-              // 手机端（<=760px）切为上下排布并等分两列撑满卡片宽。
-              <Segmented
-                ref={sendShortcutRef}
-                ariaLabel="发送快捷键"
-                size="md"
-                className="h-[var(--control-height-md,36px)] max-[760px]:grid max-[760px]:w-full max-[760px]:grid-cols-2 [&>button]:h-[30px] [&>button]:px-[11px] [&>button]:text-[length:var(--control-font-size-md,13px)] [&>button]:max-[760px]:w-full [&>button]:max-[760px]:min-w-0 [&>button]:max-[760px]:px-2"
-                disabled={!sharedWritable || shortcutUnsupported || pending.sendShortcut !== undefined}
-                options={shortcutOptions}
-                value={activeShortcut}
-                onValueChange={value => {
-                  if (!shortcutUnsupported) void commitSendField("sendShortcut", normalizeSendShortcut(value), "保存发送快捷键失败。");
-                }}
-              />
+              <div className={SEND_CONTROL_SLOT_CLASS}>
+                <Segmented
+                  ref={sendShortcutRef}
+                  ariaLabel="发送快捷键"
+                  size="md"
+                  className={SEND_SEGMENTED_CLASS}
+                  disabled={!sharedWritable || shortcutUnsupported || pending.sendShortcut !== undefined}
+                  options={shortcutOptions}
+                  value={activeShortcut}
+                  onValueChange={value => {
+                    if (!shortcutUnsupported) void commitSendField("sendShortcut", normalizeSendShortcut(value), "保存发送快捷键失败。");
+                  }}
+                />
+              </div>
             }
           />
           <SettingRow
@@ -274,17 +283,19 @@ function GeneralSendCard({ bridge, sendValues, connected, sharedWritable, isMac,
             disabled={!sharedWritable || modeUnsupported}
             stackOnNarrow
             control={
-              <Segmented
-                ariaLabel="发送当前"
-                size="md"
-                className="h-[var(--control-height-md,36px)] max-[760px]:grid max-[760px]:w-full max-[760px]:grid-cols-2 [&>button]:h-[30px] [&>button]:px-[11px] [&>button]:text-[length:var(--control-font-size-md,13px)] [&>button]:max-[760px]:w-full [&>button]:max-[760px]:min-w-0 [&>button]:max-[760px]:px-2"
-                disabled={!sharedWritable || modeUnsupported || pending.sessionSendMode !== undefined}
-                options={SESSION_SEND_MODE_OPTIONS}
-                value={activeMode}
-                onValueChange={value => {
-                  if (!modeUnsupported) void commitSendField("sessionSendMode", normalizeSessionSendMode(value), "保存会话发送方式失败。");
-                }}
-              />
+              <div className={SEND_CONTROL_SLOT_CLASS}>
+                <Segmented
+                  ariaLabel="发送当前"
+                  size="md"
+                  className={SEND_SEGMENTED_CLASS}
+                  disabled={!sharedWritable || modeUnsupported || pending.sessionSendMode !== undefined}
+                  options={SESSION_SEND_MODE_OPTIONS}
+                  value={activeMode}
+                  onValueChange={value => {
+                    if (!modeUnsupported) void commitSendField("sessionSendMode", normalizeSessionSendMode(value), "保存会话发送方式失败。");
+                  }}
+                />
+              </div>
             }
           />
         </SettingsCard>

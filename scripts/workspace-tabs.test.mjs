@@ -450,6 +450,7 @@ async function buildTabsFixtureRoutes() {
       alias: [
         { find: "@", replacement: WORKSPACE_SRC_ROOT },
         { find: /^@elves\/ui\/styles\/(.*)$/, replacement: `${path.join(UI_SRC_ROOT, "styles")}/$1` },
+        { find: /^@elves\/ui\/lib\/(.*)$/, replacement: `${path.join(UI_SRC_ROOT, "lib")}/$1` },
         { find: "@elves/ui", replacement: path.join(UI_SRC_ROOT, "index.ts") },
       ],
     },
@@ -571,7 +572,7 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
         const icon = el.querySelector("[data-file-icon]");
         return {
           kind: el.getAttribute("data-reader-tab-kind"),
-          title: el.textContent?.trim(),
+          title: el.querySelector('[role="tab"]')?.textContent?.trim(),
           fileIcon: icon?.getAttribute("data-file-icon") ?? null,
           ariaHidden: icon?.getAttribute("aria-hidden") ?? null,
           strokeWidth: icon?.getAttribute("stroke-width") ?? null,
@@ -672,16 +673,31 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
       await new Promise(r => setTimeout(r, 30));
       const activeAfterMiddle = fx.store.getState().sessions["thread:close"].activeTabId;
 
-      // 3) 按钮关闭最后一个标签 t1，自动隐藏右侧面板
-      document.querySelector(\`[data-reader-tab-id="\${t1}"] button[aria-label^="关闭标签"]\`).click();
+      // 3) 按钮关闭最后一个标签 t1，自动隐藏右侧面板（按 v0.1.3 基线还原 UIP-0047：aria-label 与 title 均为「关闭<标题>」）
+      const closeBtn1 = document.querySelector(\`[data-reader-tab-id="\${t1}"] button.workspace-reader-tab-close\`);
+      const closeLabel1 = closeBtn1?.getAttribute("aria-label") ?? null;
+      const closeTitle1 = closeBtn1?.getAttribute("title") ?? null;
+      closeBtn1?.click();
       await new Promise(r => setTimeout(r, 30));
       const sess = fx.store.getState().sessions["thread:close"];
-      return { t1, t3, activeAfterDelete, mdPrevented, activeAfterMiddle, finalOpen: sess.open, finalLen: sess.tabs.length };
+      return {
+        t1,
+        t3,
+        activeAfterDelete,
+        mdPrevented,
+        activeAfterMiddle,
+        closeLabel1,
+        closeTitle1,
+        finalOpen: sess.open,
+        finalLen: sess.tabs.length,
+      };
     })()`);
 
     assert.equal(res.activeAfterDelete, res.t3);
     assert.equal(res.mdPrevented, true, "鼠标中键按下必须阻止浏览器自动滚屏");
     assert.equal(res.activeAfterMiddle, res.t1);
+    assert.equal(res.closeLabel1, "关闭a.ts", "UIP-0047：标签关闭按钮 aria-label 须还原为基线「关闭<标题>」");
+    assert.equal(res.closeTitle1, "关闭a.ts", "UIP-0047：标签关闭按钮 title 须还原为基线「关闭<标题>」");
     assert.equal(res.finalOpen, false);
     assert.equal(res.finalLen, 0);
   });
@@ -696,7 +712,15 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
       }
       await new Promise(r => setTimeout(r, 60));
       fx.clearLogs();
-      const tablist = document.querySelector('[role="tablist"][aria-label="工作区阅读标签栏"]');
+      // 按 v0.1.3 基线还原（UIP-0041 / UIP-0043 / UIP-0044 / UIP-0045 / UIP-0046 / UIP-0310 / UIP-0311 / UIP-0313 / UIP-0314 / UIP-0315）：
+      // 校验标签面板、tablist 名称、新建标签（+）按钮文案与垂直对齐（margin-bottom: 0px）、展开态显隐开关 aria-expanded。
+      const aside = document.querySelector('aside.workspace-reader[aria-label="工作区标签面板"]');
+      const tablist = document.querySelector('[role="tablist"][aria-label="工作区标签页"]');
+      const newTabBtn = document.querySelector(".workspace-reader-new-tab");
+      const newTabAriaLabel = newTabBtn?.getAttribute("aria-label") ?? null;
+      const newTabTitle = newTabBtn?.getAttribute("title") ?? null;
+      const newTabMarginBottom = newTabBtn ? getComputedStyle(newTabBtn).marginBottom : null;
+      const toggleExpanded = document.querySelector('.workspace-reader-toggle')?.getAttribute("aria-expanded");
       tablist.scrollLeft = 0;
 
       // 1) 竖向滚轮映射到横向滚动且不冒泡至外层聊天区
@@ -718,6 +742,11 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
       const wheelBubblesAfterZoom = fx.getLogs().chatWheelCount;
 
       return {
+        hasBaselineAside: Boolean(aside),
+        newTabAriaLabel,
+        newTabTitle,
+        newTabMarginBottom,
+        toggleExpanded,
         scrollable: tablist.scrollWidth > tablist.clientWidth,
         afterVert,
         afterHoriz,
@@ -728,6 +757,11 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
       };
     })()`);
 
+    assert.equal(res.hasBaselineAside, true, "UIP-0044 / UIP-0310：右侧阅读面板容器 aria-label 须为「工作区标签面板」");
+    assert.equal(res.newTabAriaLabel, "新建标签页", "UIP-0046 / UIP-0314：新建标签「+」按钮 aria-label 须为「新建标签页」");
+    assert.equal(res.newTabTitle, "新建标签页", "UIP-0314：新建标签「+」按钮 title 须为「新建标签页」");
+    assert.equal(res.newTabMarginBottom, "0px", "UIP-0041 / UIP-0313：新建标签「+」按钮 margin-bottom 须为 0px");
+    assert.equal(res.toggleExpanded, "true", "UIP-0043 / UIP-0315：展开态显隐开关按钮须声明 aria-expanded=true");
     assert.equal(res.scrollable, true);
     assert.ok(res.afterVert > 0, "竖向滚轮必须映射到标签栏横向滚动");
     assert.equal(res.afterHoriz, 0);
@@ -1240,9 +1274,13 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
       const launcherH2 = document.querySelector(".task-launcher h2")?.textContent?.trim();
       const loadsOnEmptyOpen = fx.getLogs().loadCalls.length;
 
-      // 打开 launcher 标签后点击“浏览文件”原位替换
+      // 打开 launcher 标签后校验基线 20×20 前置图标（UIP-0040）与关闭按钮文案（UIP-0047），再点击“浏览文件”原位替换
       const lTab = fx.store.getState().openTab({ kind: "launcher" }, "thread:launch").tab;
       await new Promise(r => setTimeout(r, 30));
+      const launcherSvg = document.querySelector(\`[data-reader-tab-id="\${lTab.id}"] .workspace-reader-tab-icon svg\`);
+      const launcherSvgViewBox = launcherSvg?.getAttribute("viewBox") ?? null;
+      const launcherSvgPathD = launcherSvg?.querySelector("path")?.getAttribute("d") ?? null;
+      const launcherCloseLabel = document.querySelector(\`[data-reader-tab-id="\${lTab.id}"] .workspace-reader-tab-close\`)?.getAttribute("aria-label") ?? null;
       const filesBtn = [...document.querySelectorAll(".task-launcher-grid button")].find(b => b.textContent?.includes("浏览文件"));
       filesBtn.click();
       await new Promise(r => setTimeout(r, 50));
@@ -1271,6 +1309,9 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
       return {
         hasLauncher,
         launcherH2,
+        launcherSvgViewBox,
+        launcherSvgPathD,
+        launcherCloseLabel,
         loadsOnEmptyOpen,
         tabsAfterReplace,
         waitReused: waitDup.reused,
@@ -1283,6 +1324,9 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
 
     assert.equal(res.hasLauncher, true);
     assert.equal(res.launcherH2, "打开");
+    assert.equal(res.launcherSvgViewBox, "0 0 20 20", "UIP-0040：新标签页前置图标须还原为 viewBox 0 0 20 20");
+    assert.equal(res.launcherSvgPathD, "M5 10h10M10 5v10", "UIP-0040：新标签页前置图标须还原基线十字路径");
+    assert.equal(res.launcherCloseLabel, "关闭新标签页", "UIP-0047：新标签页关闭按钮 aria-label 须为「关闭新标签页」");
     assert.equal(res.loadsOnEmptyOpen, 0, "展开空面板默认显示新标签页不得发起读取");
     assert.deepEqual(res.tabsAfterReplace, ["files"], "点击新标签页入口必须原位替换 launcher");
     assert.equal(res.waitReused, true);
@@ -1325,7 +1369,7 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
       // 2) 任务详情冷启动纯骨架（独立 task-detail-skeleton-* 类名、无“正在读取…”）
       const detTab = fx.store.getState().openTab({ kind: "task", taskId: "t-1", loadState: "loading" }, "thread:tasks").tab;
       await new Promise(r => setTimeout(r, 30));
-      const outerTabLabel = document.querySelector(\`[data-reader-tab-id="\${detTab.id}"] [role="tab"] span\`)?.textContent?.trim();
+      const outerTabLabel = document.querySelector(\`[data-reader-tab-id="\${detTab.id}"] [role="tab"]\`)?.textContent?.trim();
       const detSkelHeader = Boolean(document.querySelector(".task-detail-skeleton-header"));
       const detSkelText = document.querySelector('[data-reader-view="task"]')?.textContent || "";
 
@@ -1466,7 +1510,9 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
 
       const panel = document.querySelector('[data-side-session-menu-panel="true"]');
       const panelHasMenuPaddingClass = Boolean(panel?.className.includes("--menu-padding"));
-      const menuKeys = [...document.querySelectorAll("[data-menu-key]")].map(el => el.getAttribute("data-menu-key"));
+      const menuKeys = [...document.querySelectorAll('[data-side-session-menu="true"] > div:first-child [data-menu-key]')].map(el =>
+        el.getAttribute("data-menu-key"),
+      );
       const subSection = document.querySelector('section[aria-label="子智能体"]');
       const sideSection = document.querySelector('section[aria-label="侧边会话"]');
       const subDisabled = subSection?.getAttribute("aria-disabled") ?? null;
@@ -1506,6 +1552,13 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
       const pcMenuKeys = [...document.querySelectorAll("[data-menu-key]")].map(el => el.getAttribute("data-menu-key"));
       const completedBtn = document.querySelector('button[aria-label*="2 完成"]');
       const completedSvgCount = completedBtn?.querySelectorAll("svg").length ?? 0;
+      // 按 v0.1.3 基线还原（UIP-0322）：校验子智能体折叠箭头与新建侧边会话「+」按钮的 display: flex、line-height: 11px 与 13.75×13.75px SVG。
+      const subToggleBtn = document.querySelector('[data-side-session-menu="true"] section[aria-label="子智能体"] button[aria-expanded]');
+      const createSideBtn = document.querySelector('[data-side-session-menu="true"] [data-menu-key="create"]');
+      const subToggleCs = subToggleBtn ? getComputedStyle(subToggleBtn) : null;
+      const createSideCs = createSideBtn ? getComputedStyle(createSideBtn) : null;
+      const subToggleSvgRect = subToggleBtn?.querySelector("svg")?.getBoundingClientRect() ?? null;
+      const createSideSvgRect = createSideBtn?.querySelector("svg")?.getBoundingClientRect() ?? null;
 
       return {
         bounds,
@@ -1520,6 +1573,14 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
         pcMenuKeys,
         completedText: completedBtn?.textContent?.trim(),
         completedSvgCount,
+        headingActions: {
+          subDisplay: subToggleCs?.display ?? null,
+          subLineHeight: subToggleCs?.lineHeight ?? null,
+          subSvgWidth: subToggleSvgRect ? Number(subToggleSvgRect.width.toFixed(2)) : null,
+          createDisplay: createSideCs?.display ?? null,
+          createLineHeight: createSideCs?.lineHeight ?? null,
+          createSvgWidth: createSideSvgRect ? Number(createSideSvgRect.width.toFixed(2)) : null,
+        },
       };
     })()`);
 
@@ -1535,6 +1596,18 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
     assert.equal(res.pcMenuKeys.includes("browser"), false, "PC 端不显示浏览器菜单项");
     assert.equal(res.completedText, "2 完成");
     assert.equal(res.completedSvgCount, 1, "“2 完成”行仅保留左侧勾选图标，不加右箭头");
+    assert.deepEqual(
+      res.headingActions,
+      {
+        subDisplay: "flex",
+        subLineHeight: "11px",
+        subSvgWidth: 13.75,
+        createDisplay: "flex",
+        createLineHeight: "11px",
+        createSvgWidth: 13.75,
+      },
+      "UIP-0322：分组头部操作按钮须对齐基线 display: flex、line-height: 11px 与 13.75×13.75px SVG",
+    );
   });
 
   test("03-files-subagents-filters #1-#8. 表格与富文档预览：协议校验、100 行分页记忆、列标 AA、合并单元格与 HTML 防注入", async () => {
@@ -1654,6 +1727,73 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
     assert.equal(res.injectedCount, 0, "富文档正文与表格严禁解析 HTML 标签为脚本/图片/外链");
     assert.ok(res.docText.includes("00123"));
     assert.ok(res.docText.includes("<script>alert(1)</script>"));
+  });
+
+  test("文件树目录展开/收起时 SVG 箭头可见图形与文件夹图标及行中线严格水平对齐", async () => {
+    await resetBrowserFixture();
+    const res = await evalPage(`(async () => {
+      const fx = window.__readerFixture;
+      fx.store.getState().setActiveSessionScope("thread:dir-chevron");
+      fx.store.getState().openTab({ kind: "files" }, "thread:dir-chevron");
+      await new Promise(r => setTimeout(r, 80));
+
+      const measure = () => {
+        const btn = document.querySelector('[data-reader-view="files"] button[role="treeitem"][data-path="src"]');
+        const svg = btn?.querySelector("svg.session-files-folder-chevron");
+        const pathEl = svg?.querySelector("path");
+        const folderIcon = btn?.querySelector(".session-files-icon");
+        if (!btn || !svg || !pathEl || !folderIcon) return null;
+        const centerY = el => {
+          const r = el.getBoundingClientRect();
+          return Math.round((r.top + r.height / 2) * 100) / 100;
+        };
+        return {
+          expanded: btn.getAttribute("aria-expanded"),
+          rowCenterY: centerY(btn),
+          svgCenterY: centerY(svg),
+          pathCenterY: centerY(pathEl),
+          folderCenterY: centerY(folderIcon),
+          svgWidth: Math.round(svg.getBoundingClientRect().width * 100) / 100,
+          svgHeight: Math.round(svg.getBoundingClientRect().height * 100) / 100,
+        };
+      };
+
+      const collapsed = measure();
+      document.querySelector('[data-reader-view="files"] button[role="treeitem"][data-path="src"]').click();
+      // 等待 150ms 旋转动画完成，验证展开稳态下可见图形中心不偏移
+      await new Promise(r => setTimeout(r, 220));
+      const expandedLight = measure();
+
+      document.documentElement.dataset.theme = "dark";
+      await new Promise(r => setTimeout(r, 30));
+      const expandedDark = measure();
+      document.documentElement.dataset.theme = "light";
+
+      return { collapsed, expandedLight, expandedDark };
+    })()`);
+
+    assert.ok(res.collapsed, "目录行与 SVG 箭头必须成功渲染");
+    assert.equal(res.collapsed.expanded, "false");
+    assert.equal(res.expandedLight.expanded, "true");
+    assert.equal(res.expandedDark.expanded, "true");
+    for (const [label, sample] of [
+      ["收起态", res.collapsed],
+      ["展开态(浅色)", res.expandedLight],
+      ["展开态(深色)", res.expandedDark],
+    ]) {
+      assert.ok(
+        Math.abs(sample.pathCenterY - sample.folderCenterY) <= 0.6,
+        `${label}下箭头可见图形中心(${sample.pathCenterY})须与文件夹图标中心(${sample.folderCenterY})水平对齐`,
+      );
+      assert.ok(
+        Math.abs(sample.pathCenterY - sample.rowCenterY) <= 0.6,
+        `${label}下箭头可见图形中心(${sample.pathCenterY})须与行中线(${sample.rowCenterY})水平对齐`,
+      );
+    }
+    assert.ok(
+      Math.abs(res.expandedLight.pathCenterY - res.collapsed.pathCenterY) <= 0.5,
+      `展开前后箭头可见图形垂直中心不得跳动（收起 ${res.collapsed.pathCenterY} vs 展开 ${res.expandedLight.pathCenterY}）`,
+    );
   });
 
   test("83-88. 多仓库变更真分支隔离、4 MiB 换行截断守卫、DiffRequestGuard 并发工作树切换与作用域换行偏好", () => {

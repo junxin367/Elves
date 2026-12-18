@@ -123,14 +123,15 @@ export function ThemeModeCards({ bridge, appearanceState, onAppearanceUpdated, c
                 <button
                   key={item.id}
                   type="button"
+                  title={`${item.label}模式`}
                   aria-label={`${item.label}模式`}
                   aria-pressed={pressed}
                   data-theme-mode={item.id}
                   onClick={() => handleSelectMode(item.id)}
                   className={cn(
-                    "elves-focus-ring appearance-none m-0 flex min-w-0 flex-col items-center gap-[5px] rounded-[10px] border p-1 max-[760px]:flex-1",
+                    // 按 v0.1.3 基线还原（UIP-0026 / UIP-0281 / UIP-0302 / UIP-0463）：继承 motion-overlays.css 全局 button 0.15s ease 过渡，补齐按钮 line-height: 1.5（14px 下 21px）与下方 0.71429rem 标签（10px×1.2=12px），桌面总高恢复 71px、14px 根字号下 393px 手机端逐条样式对齐 style.css:3815-3822,4110-4112（实测 57×58.33px）
+                    "elves-focus-ring appearance-none m-0 flex min-w-0 flex-col items-center gap-[5px] rounded-[10px] border p-1 leading-[1.5] max-[760px]:flex-1",
                     "bg-transparent font-sans cursor-pointer select-none touch-manipulation",
-                    "transition-[border-color,background-color,color] duration-150 motion-reduce:transition-none",
                     pressed ? "border-focus-ring text-fg" : "border-transparent text-muted hover:bg-hover/60 hover:text-fg",
                   )}
                 >
@@ -145,7 +146,7 @@ export function ThemeModeCards({ bridge, appearanceState, onAppearanceUpdated, c
                       style={{ background: "repeating-linear-gradient(to bottom, currentColor 0 2px, transparent 2px 7px)" }}
                     />
                   </span>
-                  <span className="text-[length:var(--menu-description-font-size,11px)] leading-[1.2]">{item.label}</span>
+                  <span className="text-[0.71429rem] leading-[1.2]">{item.label}</span>
                 </button>
               );
             })}

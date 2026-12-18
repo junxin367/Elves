@@ -37,8 +37,9 @@ export function MobileBottomNav({ platform, activeRoute, onOpenSettings, onLogou
   const isSettingsActive = activeRoute === "settings";
   const logoutDisabled = disabled || !onLogout || loggingOut;
   // 对齐 6072e9be6 layout.css:298,308：底栏 .footer-button 使用原生 <button> 保持 16×16px 图标，避免被 Button leadingIcon 压成 13px（1em）。
+  // 按 v0.1.3 基线还原（UIP-0014 手机连带）：移除 Tailwind transition 覆盖，沿用 motion-overlays.css @layer base button 规则（background-color/border-color/opacity 0.15s ease）。
   const footerButtonBaseClass =
-    "elves-focus-ring relative inline-flex h-[44px] min-h-[44px] shrink-0 cursor-pointer items-center justify-center gap-2 rounded-[10px] border-0 bg-transparent px-2.5 text-[length:var(--control-font-size-md,13px)] font-medium leading-[1.2] whitespace-nowrap text-muted select-none touch-manipulation transition-[background-color,color,opacity] duration-150 hover:enabled:bg-hover hover:enabled:text-fg";
+    "elves-focus-ring relative inline-flex h-[44px] min-h-[44px] shrink-0 cursor-pointer items-center justify-center gap-2 rounded-[10px] border-0 bg-transparent px-2.5 text-[length:var(--control-font-size-md,13px)] font-medium leading-[1.2] whitespace-nowrap text-muted select-none touch-manipulation hover:enabled:bg-hover hover:enabled:text-fg";
 
   return (
     <nav

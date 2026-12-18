@@ -8,6 +8,11 @@ import type { PromptComposerProps, PromptEditorBridge } from "./promptComposerTy
 const PROMPT_EDITOR_MIN_HEIGHT_PX = 80;
 const PROMPT_EDITOR_MAX_HEIGHT_PX = 180;
 
+// 按 v0.1.3 基线还原（UIP-0191、UIP-0110）：ProseMirror 直接挂载在 div#prompt 上并运行时维护 ProseMirror / is-empty / goal-only 类名；
+// React 侧 className 必须保持静态常量，紧凑态与禁用态改由 data-compact / aria-disabled 属性驱动，防止状态变化时覆写 className 抹除占位文案与排版规则（桌面与手机共用）。
+const PROMPT_EDITOR_PM_HOST_CLASS =
+  "prompt-editor w-full border-0 bg-transparent py-0 pr-0 pl-[4px] text-[length:var(--font-size,14px)] leading-[1.7] text-fg outline-none select-text whitespace-pre-wrap break-words transition-[height,min-height,max-height] duration-[240ms] ease-[cubic-bezier(.22,1,.36,1)] motion-reduce:transition-none data-[compact=true]:h-[max(24px,1.7em)] data-[compact=true]:min-h-[max(24px,1.7em)] data-[compact=true]:max-h-[max(24px,1.7em)] data-[compact=true]:overflow-hidden data-[compact=false]:h-[80px] data-[compact=false]:min-h-[80px] data-[compact=false]:max-h-[var(--prompt-editor-max-height,180px)] data-[compact=false]:overflow-y-hidden aria-disabled:cursor-not-allowed aria-disabled:opacity-45";
+
 /** 输入区顶部外围堆叠条：待确认回执、（未由外部 dock 接管时的）定时消息与目标栏、以及与 .composer 1px 无缝叠合的新建会话栏。 */
 export function ComposerTopBanners({ props, isDisabled }: { readonly props: PromptComposerProps; readonly isDisabled: boolean }) {
   const showInlineContext = !props.suppressTopContextBars && ((props.scheduledMessages?.length ?? 0) > 0 || Boolean(props.activeGoal));
@@ -141,22 +146,20 @@ export function ComposerEditorSurface({
     >
       <div className="composer-input-content relative min-w-0 max-[760px]:min-h-0 max-[760px]:overflow-hidden">
         {createPromptEditor ? (
+          // 按 v0.1.3 基线还原（UIP-0192）：ProseMirror 宿主显式声明 role="textbox" 与 aria-multiline="true"（桌面与手机共用）。
           <div
             id={isMainPane ? "prompt" : undefined}
             ref={pmHostRef}
             data-role="prosemirror-host"
+            data-compact={compactForDock ? "true" : "false"}
             data-placeholder={placeholder}
+            role="textbox"
+            aria-multiline="true"
             aria-label="消息输入"
+            aria-placeholder={placeholder}
             aria-disabled={isDisabled ? "true" : "false"}
             onPointerDown={() => onFocusIntent?.()}
-            className={cn(
-              "prompt-editor w-full border-0 bg-transparent py-0 pr-0 pl-[4px] text-[length:var(--font-size,14px)] leading-[1.7] text-fg outline-none select-text whitespace-pre-wrap break-words",
-              "transition-[height,min-height,max-height] duration-[240ms] ease-[cubic-bezier(.22,1,.36,1)] motion-reduce:transition-none",
-              compactForDock
-                ? "h-[max(24px,1.7em)] min-h-[max(24px,1.7em)] max-h-[max(24px,1.7em)] overflow-hidden"
-                : "h-[80px] min-h-[80px] max-h-[var(--prompt-editor-max-height,180px)] overflow-y-hidden",
-              isDisabled && "cursor-not-allowed opacity-45",
-            )}
+            className={PROMPT_EDITOR_PM_HOST_CLASS}
           />
         ) : (
           <textarea
@@ -239,11 +242,16 @@ export function ComposerBlockedFallback({ props }: { readonly props: PromptCompo
     );
   }
   if (props.externalWriter) {
+    const isMainPane = props.semanticIds !== false;
+    const resolvedButtonVariant = props.externalWriterButtonVariant ?? (isMainPane ? "text" : "secondary");
     return (
       <div className="composer-anchor relative min-w-0">
         <ExternalOwnershipBanner
-          description={props.externalWriterDescription}
+          description={props.externalWriterDescription ?? (isMainPane ? undefined : "另一个应用或终端当前正持有此会话的写入权限。")}
           canRelease={props.canReleaseExternalWriter}
+          releaseConfirmDescription={props.externalWriterReleaseConfirmDescription}
+          buttonVariant={resolvedButtonVariant}
+          semanticIds={isMainPane}
           retrying={props.externalWriterRetrying}
           releasing={props.externalWriterReleasing}
           disabled={Boolean(props.disabled)}

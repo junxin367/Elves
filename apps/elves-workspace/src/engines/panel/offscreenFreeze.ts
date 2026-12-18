@@ -9,8 +9,17 @@ import type { ScrollAnchorController } from "../virtual/scrollAnchor";
 
 export const LAYOUT_MOTION_FREEZE_CLASS = "layout-motion-freeze-offscreen";
 export const LAYOUT_MOTION_VISIBLE_CLASS = "layout-motion-visible";
+export const LAYOUT_MOTION_FROZEN_ATTR = "data-layout-motion-frozen";
 export const OFFSCREEN_VIEWPORT_BUFFER_PX = 40;
 export const OFFSCREEN_VISIBLE_PAD_ITEMS = 3;
+
+/** 判断消息项当前是否处于 OPT-025 离屏冻结状态（供 TanStack Virtual measureElement 防 0px 塌缩回写）。 */
+export function isElementOffscreenFrozen(el: Element | null | undefined): boolean {
+  if (!el) return false;
+  if (el.getAttribute(LAYOUT_MOTION_FROZEN_ATTR) === "true") return true;
+  const parent = el.parentElement;
+  return Boolean(parent?.classList?.contains(LAYOUT_MOTION_FREEZE_CLASS) && !el.classList?.contains(LAYOUT_MOTION_VISIBLE_CLASS));
+}
 
 export interface CenterlineOuterEdgeInput {
   readonly viewportWidth: number;
@@ -206,16 +215,34 @@ function collectSelectionProtectedItems(listEl: HTMLElement): HTMLElement[] {
 export function createOffscreenFreezeController(): OffscreenFreezeController {
   let activeListEl: HTMLElement | null = null;
   const visibleItems = new Set<HTMLElement>();
+  const frozenItems = new Set<HTMLElement>();
 
   const unfreeze = () => {
-    if (activeListEl) {
-      activeListEl.classList.remove(LAYOUT_MOTION_FREEZE_CLASS);
+    const prevListEl = activeListEl;
+    if (prevListEl) {
+      prevListEl.classList.remove(LAYOUT_MOTION_FREEZE_CLASS);
+      // 同步清理过渡期间新挂载进视口并自动补标 .layout-motion-visible 的虚拟项，确保解冻后 0 残留。
+      const children = prevListEl.children;
+      for (let i = 0; i < children.length; i += 1) {
+        const child = children[i];
+        if (!(child instanceof HTMLElement)) continue;
+        child.classList.remove(LAYOUT_MOTION_VISIBLE_CLASS);
+        if (child.hasAttribute(LAYOUT_MOTION_FROZEN_ATTR)) {
+          child.removeAttribute(LAYOUT_MOTION_FROZEN_ATTR);
+          if (child.style) child.style.containIntrinsicBlockSize = "";
+        }
+      }
       activeListEl = null;
     }
     for (const item of visibleItems) {
       item.classList.remove(LAYOUT_MOTION_VISIBLE_CLASS);
     }
     visibleItems.clear();
+    for (const item of frozenItems) {
+      item.removeAttribute?.(LAYOUT_MOTION_FROZEN_ATTR);
+      if (item.style) item.style.containIntrinsicBlockSize = "";
+    }
+    frozenItems.clear();
   };
 
   const freeze = (
@@ -262,6 +289,19 @@ export function createOffscreenFreezeController(): OffscreenFreezeController {
     }
     for (const selItem of collectSelectionProtectedItems(listEl)) {
       markVisible(selItem);
+    }
+
+    // 用户要求（OPT-025 / 2026-12-18 补充 Bug 3）：
+    // 挂 content-visibility: hidden 前按当前实测高度锁定 contain-intrinsic-block-size 并打标 data-layout-motion-frozen，
+    // 保留 60fps 离屏跳过布局/绘制收益，同时杜绝冻结项塌缩为 0px 引发 TanStack Virtual ResizeObserver 重算与整页跳动闪烁。
+    for (const item of orderedItems) {
+      if (visibleItems.has(item)) continue;
+      const height = item.getBoundingClientRect().height;
+      if (height > 0 && item.style) {
+        item.style.containIntrinsicBlockSize = `${Math.round(height)}px`;
+      }
+      item.setAttribute?.(LAYOUT_MOTION_FROZEN_ATTR, "true");
+      frozenItems.add(item);
     }
 
     listEl.classList.add(LAYOUT_MOTION_FREEZE_CLASS);

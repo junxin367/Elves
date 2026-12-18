@@ -1,9 +1,9 @@
-import { Badge, Button, type ContextMenuPoint, Icon, MobileScreen, cn, pulseEnteringAttribute } from "@elves/ui";
+import { type ContextMenuPoint, cn, pulseEnteringAttribute } from "@elves/ui";
 import { type KeyboardEvent, type MouseEvent, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { DiffSelectionQuotePayload } from "../../engines/diff";
 import type { PanelPushController } from "../../engines/panel";
 import { closeActiveMediaPreviews } from "../media";
-import { RemoteBackgroundMirrorLayer } from "../shell/RemoteBackgroundMirrorLayer";
+import { MobileReaderOverlay } from "./MobileReaderOverlay";
 import { HtmlPreviewView, type ReaderCodeQuotePayload } from "./ReaderContentViews";
 import { type LauncherActionId, LauncherTabView, type ReaderSessionSlotContext, SessionSlotView } from "./ReaderExtensionViews";
 import { ReaderFileContextMenu, useOpenInAppsPrefetch } from "./ReaderFileContextMenu";
@@ -26,9 +26,8 @@ import {
   type ReaderTab,
   type SideSessionMenuSnapshot,
   collectKeptAliveHtmlPreviewTabs,
-  displayWorkspacePath,
-  formatGitBranchLabel,
   resolveEffectiveReaderWidth,
+  shouldOpenHtmlAsPreview,
   useReaderStore,
 } from "./readerStore";
 import { type ReaderTabLoaders, useEffectiveMobile, useMobileReaderHistoryBack, useReaderPanelPush, useScopedTabLoader } from "./useReaderHooks";
@@ -96,109 +95,6 @@ const MOBILE_PARENT_BY_KIND: Partial<Record<ReaderTab["kind"], ReaderTab["kind"]
   subagent: "subagents",
   task: "records",
 };
-
-function MobileReaderOverlay({
-  open,
-  scopeKey,
-  activeTab,
-  parentListTab,
-  onBack,
-  onRefresh,
-  renderTab,
-  renderHtmlPreview,
-}: {
-  readonly open: boolean;
-  readonly scopeKey: string | null;
-  readonly activeTab: ReaderTab | null;
-  readonly parentListTab: ReaderTab | null;
-  readonly onBack: () => void;
-  readonly onRefresh?: () => void;
-  readonly renderTab: (scopeKey: string, tab: ReaderTab, visible: boolean) => ReactNode;
-  readonly renderHtmlPreview: (scopeKey: string, tab: ReaderTab) => ReactNode;
-}) {
-  const headingTitle = activeTab?.kind === "task" ? "任务详情" : (activeTab?.title ?? "工作区");
-  const headingSubtitle =
-    activeTab?.kind === "file" || activeTab?.kind === "diff" || activeTab?.kind === "html-preview" ? displayWorkspacePath(activeTab.path || "") : "";
-  const branchLabel =
-    activeTab?.kind === "diff"
-      ? formatGitBranchLabel(activeTab.diffData?.git ?? activeTab.changesMeta?.git)
-      : activeTab?.kind === "changes"
-        ? formatGitBranchLabel(activeTab.changesMeta?.git)
-        : "";
-
-  return (
-    <MobileScreen
-      open={open}
-      onClose={onBack}
-      showBackButton={false}
-      ariaLabel={headingTitle}
-      className="isolate overflow-hidden"
-      bodyClassName="overflow-hidden"
-    >
-      {/* 手机独立工具/阅读器全屏覆盖层保留不透明 var(--bg) 阻隔底层会话，并在隔离层叠上下文内镜像同一背景图 */}
-      <RemoteBackgroundMirrorLayer dataSlot="mobile-reader-background" />
-      {/* 手机整页头栏（T-12 / D-Read ④）：高度收紧为 min-h-[48px]，左标题/路径/分支，右刷新 + “返回”文本钮，无多余 × */}
-      <header
-        data-slot="mobile-reader-header"
-        className="session-tools-heading flex min-h-[48px] shrink-0 items-center justify-between gap-2 border-b border-line bg-bg px-3 py-1.5"
-      >
-        <div className="flex min-w-0 flex-1 flex-col">
-          <div className="flex min-w-0 items-center gap-1.5">
-            <strong className="truncate text-[1rem] max-[760px]:text-[0.85714rem] font-semibold leading-[1.3] text-fg">{headingTitle}</strong>
-            {branchLabel ? (
-              <Badge variant="neutral" size="sm" className="shrink-0 font-mono">
-                {branchLabel}
-              </Badge>
-            ) : null}
-          </div>
-          {headingSubtitle ? (
-            <span title={headingSubtitle} className="truncate font-mono text-[0.71429rem] max-[760px]:text-[0.64286rem] leading-[1.3] text-muted">
-              {headingSubtitle}
-            </span>
-          ) : null}
-        </div>
-        <div className="flex shrink-0 items-center gap-1">
-          {onRefresh ? (
-            <Button variant="ghost" size="sm" iconOnly aria-label="刷新" title="刷新" onClick={onRefresh} className="h-8 w-8 min-h-8 min-w-8 text-fg-secondary">
-              <Icon name="refresh" size={16} />
-            </Button>
-          ) : null}
-          <Button
-            variant="ghost"
-            size="sm"
-            compact
-            onClick={onBack}
-            className="h-8 min-h-8 px-2.5 text-[length:var(--control-font-size-md,13px)] font-medium text-fg"
-          >
-            返回
-          </Button>
-        </div>
-      </header>
-
-      {/* 双层保活整页栈（T-12）：列表进详情时底层列表置 hidden + inert 保活，保留滚动位置与搜索词，返回秒恢复 */}
-      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-        {scopeKey && parentListTab ? (
-          <div
-            key={`mobile-parent::${parentListTab.id}`}
-            data-mobile-stack-layer="list"
-            hidden
-            inert
-            aria-hidden="true"
-            className="hidden min-h-0 flex-1 flex-col"
-          >
-            {renderTab(scopeKey, parentListTab, false)}
-          </div>
-        ) : null}
-
-        {scopeKey && activeTab ? (
-          <div key={`mobile-active::${activeTab.id}`} data-mobile-stack-layer={parentListTab ? "detail" : "list"} className="flex min-h-0 flex-1 flex-col">
-            {activeTab.kind === "html-preview" ? renderHtmlPreview(scopeKey, activeTab) : renderTab(scopeKey, activeTab, true)}
-          </div>
-        ) : null}
-      </div>
-    </MobileScreen>
-  );
-}
 
 /**
  * Elves 右侧可调宽多标签工作区阅读面板（对齐 T-01~T-12 & D-Read）：
@@ -324,7 +220,11 @@ export function WorkspaceReader({
     if (prevAuthEpochPropRef.current !== authEpoch) {
       prevAuthEpochPropRef.current = authEpoch;
       closeActiveMediaPreviews();
-      store.getState().resetForAuthChange(authEpoch);
+      // 按 v0.1.3 基线还原（UIP-0003 / UIP-0237 / UIP-0299 / UIP-0305）：仅当外部传入的 authEpoch 尚未同步进 readerStore 时才重置，
+      // 防止 store 自身推进 authEpoch（如 pagehide 的 disposeAllSessions 或 authController 重置）经 prop 回流引发 React #185 无限更新循环。
+      if (store.getState().authEpoch !== authEpoch) {
+        store.getState().resetForAuthChange(authEpoch);
+      }
     }
   }, [authEpoch, store]);
 
@@ -383,10 +283,17 @@ export function WorkspaceReader({
   }, [activeScopeKey, activeTab, sessionOpen, loadTabData]);
 
   const openFileInScope = useCallback(
-    (scopeKey: string, path: string, line?: number | null, source?: { sourceThreadId?: string; sourceProjectId?: string }) => {
-      store.getState().openTab({ kind: "file", path, line: line ?? null, ...source }, scopeKey);
+    (scopeKey: string, path: string, line?: number | null, source?: { sourceThreadId?: string; sourceProjectId?: string; preferSource?: boolean }) => {
+      const { preferSource, ...tabSource } = source ?? {};
+      // 用户要求（2026-12-18 15:33）：右侧面板与移动端所有打开 HTML 文件的入口（文件树、Markdown 相对链接、右键打开、侧边会话链接）
+      // 只要支持 HTML 隔离预览且未指定正整数行号/未手动要求源码，均默认进入 html-preview 预览显示。
+      if (shouldOpenHtmlAsPreview(path, { allowHtmlPreview: allowHtmlPreview && Boolean(onLoadHtmlPreview), line, preferSource })) {
+        store.getState().openTab({ kind: "html-preview", path, ...tabSource }, scopeKey);
+        return;
+      }
+      store.getState().openTab({ kind: "file", path, line: line ?? null, ...tabSource }, scopeKey);
     },
-    [store],
+    [allowHtmlPreview, onLoadHtmlPreview, store],
   );
 
   const openHtmlPreviewInScope = useCallback(
@@ -542,17 +449,21 @@ export function WorkspaceReader({
     pulseEnteringAttribute(readerStageRef.current, READER_VIEW_ENTER_FALLBACK_MS);
   }, [activeScopeKey, activeTabId, sessionOpen]);
 
-  const canMobileRefresh = Boolean(
-    activeScopeKey &&
-      activeTab &&
-      ((activeTab.kind === "files" && onLoadFiles) ||
-        (activeTab.kind === "changes" && onLoadChanges) ||
-        (activeTab.kind === "file" && onLoadFile) ||
-        (activeTab.kind === "diff" && onLoadDiff) ||
-        (activeTab.kind === "html-preview" && onLoadHtmlPreview) ||
-        (activeTab.kind === "subagents" && onLoadSubagents) ||
-        (activeTab.kind === "records" && onLoadTaskRecords) ||
-        (activeTab.kind === "task" && onLoadTaskDetail)),
+  // 按 v0.1.3 基线还原（手机连带 UIP-0324，对齐 S-mobile-READER-003）：手机文件树整页顶栏不渲染刷新按钮，仅变更列表/详情等保留刷新入口。
+  const resolveMobileTabRefresh = useCallback(
+    (targetTab: ReaderTab): (() => void) | undefined => {
+      if (!activeScopeKey) return undefined;
+      const supported =
+        (targetTab.kind === "changes" && Boolean(onLoadChanges)) ||
+        (targetTab.kind === "file" && Boolean(onLoadFile)) ||
+        (targetTab.kind === "diff" && Boolean(onLoadDiff)) ||
+        (targetTab.kind === "html-preview" && Boolean(onLoadHtmlPreview)) ||
+        (targetTab.kind === "subagents" && Boolean(onLoadSubagents)) ||
+        (targetTab.kind === "records" && Boolean(onLoadTaskRecords)) ||
+        (targetTab.kind === "task" && Boolean(onLoadTaskDetail));
+      return supported ? () => void loadTabData(activeScopeKey, targetTab, { force: true }) : undefined;
+    },
+    [activeScopeKey, loadTabData, onLoadChanges, onLoadDiff, onLoadFile, onLoadHtmlPreview, onLoadSubagents, onLoadTaskDetail, onLoadTaskRecords],
   );
 
   const renderDispatchedView = (scopeKey: string, tab: ReaderTab, visible = true, hideDetailHeader = false) => (
@@ -602,9 +513,10 @@ export function WorkspaceReader({
   return (
     <>
       {/* 移动端严禁同时挂载桌面 <aside> 内部视图（D-Read ①），彻底消除双份 DOM 与重复请求 */}
+      {/* 按 v0.1.3 基线还原（UIP-0044 / UIP-0310）：容器 aria-label 为「工作区标签面板」、flex-direction 为 column（分隔柄 absolute 脱流，内层锁宽容器仍完整保留 UIP-0036 推栏）。 */}
       {!effectiveIsMobile ? (
         <aside
-          aria-label="工作区阅读面板"
+          aria-label="工作区标签面板"
           data-workspace-reader="desktop"
           data-scope-key={activeScopeKey ?? ""}
           data-open={sessionOpen ? "true" : "false"}
@@ -620,7 +532,7 @@ export function WorkspaceReader({
           style={standaloneAsideStyle}
           className={cn(
             // 不铺硬编码 bg-bg，保持透明透出自定义背景图；全程位于文档流内，1px 左边框紧贴主会话原生垂直滚动条 0px
-            "workspace-reader relative flex h-full min-w-0 shrink-0 flex-row border-l border-line bg-transparent text-fg",
+            "workspace-reader relative flex h-full min-w-0 shrink-0 flex-col border-l border-line bg-transparent text-fg",
             (panelSnapshot.isTransitioning || !isDesktopVisible) && "overflow-hidden",
             !isDesktopVisible && "pointer-events-none border-l-0",
             className,
@@ -692,9 +604,10 @@ export function WorkspaceReader({
                 <LauncherTabView capabilities={launcherCapabilities} onChooseAction={action => handleLauncherAction(activeScopeKey, null, action)} />
               ) : null}
 
-              {/* 隐藏保活同文档侧边会话与子智能体层：切标签、收起面板或切主会话仅隐藏并同步 visible，不卸载不丢草稿与滚动位置 */}
+              {/* 隐藏保活同文档侧边会话与子智能体层：桌面 165ms 收起过渡期间（isDesktopVisible）保持当前标签可见不首帧瞬隐，切标签或彻底收起后再隐藏保活不卸载 */}
               {keptAliveSessionTabs.map(({ scopeKey: ownerScopeKey, tab }) => {
-                const isCurrentPaneVisible = sessionOpen && ownerScopeKey === activeScopeKey && tab.id === activeTabId;
+                const isCurrentPaneVisible = isDesktopVisible && ownerScopeKey === activeScopeKey && tab.id === activeTabId;
+                const isCurrentPaneActive = sessionOpen && ownerScopeKey === activeScopeKey && tab.id === activeTabId;
                 return (
                   <div
                     key={`${ownerScopeKey}::${tab.id}`}
@@ -708,7 +621,7 @@ export function WorkspaceReader({
                     <SessionSlotView
                       tab={tab}
                       scopeKey={ownerScopeKey}
-                      visible={isCurrentPaneVisible}
+                      visible={isCurrentPaneActive}
                       onOpenFile={(filePath, line, sourceProjectId) =>
                         openFileInScope(ownerScopeKey, filePath, line, sourceProjectId ? { sourceProjectId } : { sourceThreadId: tab.threadId })
                       }
@@ -719,9 +632,9 @@ export function WorkspaceReader({
                 );
               })}
 
-              {/* 隐藏保活 HTML 安全沙盒层：仅桌面态挂载（移动端交由 MobileReaderOverlay 独占渲染，杜绝双 iframe 重复执行脚本） */}
+              {/* 隐藏保活 HTML 安全沙盒层：仅桌面态挂载（移动端交由 MobileReaderOverlay 独占渲染，杜绝双 iframe 重复执行脚本），165ms 收起过渡期保持可见不首帧瞬隐 */}
               {keptAliveHtmlTabs.map(({ scopeKey: ownerScopeKey, tab }) => {
-                const isCurrentHtmlVisible = sessionOpen && ownerScopeKey === activeScopeKey && tab.id === activeTabId;
+                const isCurrentHtmlVisible = isDesktopVisible && ownerScopeKey === activeScopeKey && tab.id === activeTabId;
                 return (
                   <div
                     key={`${ownerScopeKey}::${tab.id}`}
@@ -735,7 +648,11 @@ export function WorkspaceReader({
                     <HtmlPreviewView
                       tab={tab}
                       onOpenSource={filePath =>
-                        openFileInScope(ownerScopeKey, filePath, null, { sourceThreadId: tab.sourceThreadId, sourceProjectId: tab.sourceProjectId })
+                        openFileInScope(ownerScopeKey, filePath, null, {
+                          sourceThreadId: tab.sourceThreadId,
+                          sourceProjectId: tab.sourceProjectId,
+                          preferSource: true,
+                        })
                       }
                       onOpenExternal={onOpenExternalHtml}
                       onReload={onLoadHtmlPreview ? () => void loadTabData(ownerScopeKey, tab, { force: true }) : undefined}
@@ -756,14 +673,16 @@ export function WorkspaceReader({
           activeTab={activeTab}
           parentListTab={mobileParentListTab}
           onBack={handleMobileClose}
-          onRefresh={canMobileRefresh && activeScopeKey && activeTab ? () => void loadTabData(activeScopeKey, activeTab, { force: true }) : undefined}
+          onRefreshTab={resolveMobileTabRefresh}
           renderTab={(sKey, tab, vis) => renderDispatchedView(sKey, tab, vis, true)}
           renderHtmlPreview={(sKey, tab) => (
             <HtmlPreviewView
               tab={tab}
               hideDetailHeader
               showCloseButton={false}
-              onOpenSource={filePath => openFileInScope(sKey, filePath, null, { sourceThreadId: tab.sourceThreadId, sourceProjectId: tab.sourceProjectId })}
+              onOpenSource={filePath =>
+                openFileInScope(sKey, filePath, null, { sourceThreadId: tab.sourceThreadId, sourceProjectId: tab.sourceProjectId, preferSource: true })
+              }
               onOpenExternal={onOpenExternalHtml}
               onReload={onLoadHtmlPreview ? () => void loadTabData(sKey, tab, { force: true }) : undefined}
               onClose={() => store.getState().closeTab(tab.id, sKey)}

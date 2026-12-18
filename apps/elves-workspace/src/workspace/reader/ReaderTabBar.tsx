@@ -124,7 +124,7 @@ function getTabTooltip(tab: ReaderTab): string {
   }
 }
 
-function renderTabLeadingIcon(tab: ReaderTab, isActive: boolean, sideState: ReaderSessionDisplayState): ReactNode {
+function renderTabLeadingIcon(tab: ReaderTab, sideState: ReaderSessionDisplayState): ReactNode {
   // 用户要求普通文件与 HTML 预览标签与文件树同形同色；其余标签严格对应 6072e9be6 语义图标。
   if (tab.kind === "file" || tab.kind === "html-preview") {
     return <FileIcon path={tab.path || tab.title} tab />;
@@ -152,7 +152,8 @@ function renderTabLeadingIcon(tab: ReaderTab, isActive: boolean, sideState: Read
           sideState === "error" && "text-danger-text",
           (sideState === "occupied" || sideState === "approval" || sideState === "waiting") && "text-warning-text",
           (sideState === "reply" || sideState === "background" || sideState === "scheduled") && "text-info",
-          sideState === "idle" && (isActive ? "text-fg" : "text-fg-secondary"),
+          // 按 v0.1.3 基线还原（UIP-0066，style.css:3062,3068）：标签内非状态前置图标统一使用 var(--muted)，不随激活态加深。
+          sideState === "idle" && "text-muted",
         )}
       >
         {sideState === "active" ? (
@@ -181,7 +182,7 @@ function renderTabLeadingIcon(tab: ReaderTab, isActive: boolean, sideState: Read
         style={colorToken ? { color: colorToken } : undefined}
         className="workspace-reader-tab-icon inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center"
       >
-        <Icon name="subagents" size={14} className={cn(!colorToken && (isActive ? "text-fg" : "text-fg-secondary"))} />
+        <Icon name="subagents" size={14} className={cn(!colorToken && "text-muted")} />
       </span>
     );
   }
@@ -192,7 +193,33 @@ function renderTabLeadingIcon(tab: ReaderTab, isActive: boolean, sideState: Read
       </span>
     );
   }
-  return <Icon name={getReaderTabIconName(tab.kind)} size={14} className={cn("shrink-0", isActive ? "text-fg" : "text-fg-secondary")} />;
+  // 按 v0.1.3 基线还原（UIP-0040 / UIP-0066，session-tools.js:791-796 & style.css:3068-3069）：
+  // 新标签页前置 14×14px 图标采用 viewBox="0 0 20 20"（M5 10h10M10 5v10、stroke-width 1.3）与 var(--muted) 描边色，不随激活态变深。
+  if (tab.kind === "launcher") {
+    return (
+      <span aria-hidden="true" className="workspace-reader-tab-icon inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center text-muted">
+        <svg
+          viewBox="0 0 20 20"
+          width={14}
+          height={14}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={1.3}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          className="block h-full w-full"
+        >
+          <path d="M5 10h10M10 5v10" />
+        </svg>
+      </span>
+    );
+  }
+  // 按 v0.1.3 基线还原（UIP-0066，style.css:3068-3069）：常规标签前置图标统一使用 var(--muted)（text-muted）。
+  return (
+    <span aria-hidden="true" className="workspace-reader-tab-icon inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center text-muted">
+      <Icon name={getReaderTabIconName(tab.kind)} size={14} className="shrink-0" />
+    </span>
+  );
 }
 
 interface TabContextMenuState {
@@ -252,6 +279,7 @@ function ReaderTabItem({
         isActive ? "selected border-line bg-bg text-fg" : "border-transparent bg-transparent text-fg-secondary",
       )}
     >
+      {/* 按 v0.1.3 基线还原（UIP-0309 / UIP-0312）：标签按钮维持 font-size 12px、line-height normal、padding 5px 5px 5px 9px 与 7px 圆角，配合关闭按钮 mr-[3px] 使最小宽标签下按钮宽 71px。 */}
       <button
         ref={node => onRegisterButton(index, node)}
         type="button"
@@ -262,23 +290,24 @@ function ReaderTabItem({
         title={tooltip}
         onClick={() => onSelect(tab.id)}
         onKeyDown={event => onKeyDown(event, index, tab.id)}
-        className="workspace-reader-tab-select elves-focus-ring flex h-8 min-w-0 max-w-[185px] flex-1 cursor-pointer items-center gap-[6px] border-0 bg-transparent pl-[10px] pr-[2px] text-left text-[length:var(--control-font-size-sm,12px)] font-normal leading-none text-inherit outline-none"
+        className="workspace-reader-tab-select elves-focus-ring flex h-8 min-w-0 max-w-[185px] flex-1 cursor-pointer items-center gap-[6px] rounded-[7px] border-0 bg-transparent py-[5px] pr-[5px] pl-[9px] text-left text-[length:var(--control-font-size-sm,12px)] font-normal leading-[normal] text-inherit outline-none"
       >
-        {renderTabLeadingIcon(tab, isActive, sideState)}
+        {renderTabLeadingIcon(tab, sideState)}
         <span className="min-w-0 flex-1 truncate">{displayTitle}</span>
       </button>
       {/* 用户要求关闭按钮保留 24×24 占位防标题抖动；桌面态默认 invisible（含激活态不常显），仅 hover/聚焦或无悬停触屏显现（T-03） */}
+      {/* 按 v0.1.3 基线还原（UIP-0042 / UIP-0047 / UIP-0312，style.css:3088 & session-tools.js:850）：关闭按钮 mr-[3px]，aria-label 与 title 均为「关闭<标题>」。 */}
       <button
         type="button"
-        aria-label={`关闭标签：${displayTitle}`}
-        title={`关闭标签：${tooltip}`}
+        aria-label={`关闭${displayTitle}`}
+        title={`关闭${displayTitle}`}
         onClick={event => {
           event.preventDefault();
           event.stopPropagation();
           onClose(tab.id);
         }}
         className={cn(
-          "workspace-reader-tab-close elves-focus-ring mr-[2px] inline-grid h-6 w-6 shrink-0 cursor-pointer place-items-center rounded-[5px] border-0 bg-transparent p-0 text-[16px] leading-none text-muted",
+          "workspace-reader-tab-close elves-focus-ring mr-[3px] inline-grid h-6 w-6 shrink-0 cursor-pointer place-items-center rounded-[5px] border-0 bg-transparent p-0 text-[16px] leading-none text-muted",
           "invisible hover:text-fg group-hover:visible focus-visible:visible [@media(hover:none)]:visible",
         )}
       >
@@ -486,13 +515,14 @@ export function ReaderTabBar({
         toggleDetached && "workspace-reader-toolbar-toggle-detached",
       )}
     >
+      {/* 按 v0.1.3 基线还原（UIP-0045 / UIP-0311）：tablist 的 aria-label 为「工作区标签页」、align-items 为 stretch。 */}
       <div
         ref={tablistRef}
         role="tablist"
-        aria-label="工作区阅读标签栏"
+        aria-label="工作区标签页"
         onWheel={handleTablistWheel}
         onScroll={event => onScrollLeftChange(event.currentTarget.scrollLeft)}
-        className="workspace-reader-tabs flex min-w-0 flex-[0_1_auto] items-center gap-[3px] overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        className="workspace-reader-tabs flex min-w-0 flex-[0_1_auto] items-stretch gap-[3px] overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       >
         {tabs.map((tab, index) => (
           <ReaderTabItem
@@ -516,26 +546,29 @@ export function ReaderTabBar({
       </div>
 
       {/* 用户要求加号紧跟最后一个标签页后，只新开工具选择页，与最右侧的显隐开关分开（T-01 / T-06） */}
+      {/* 按 v0.1.3 基线还原（UIP-0041 / UIP-0046 / UIP-0313 / UIP-0314 / UIP-0316，style.css:3099 & session-tools.js:185）：移除 mb-[3px] 使按钮 top=9.5px、SVG top=17.5px 与显隐开关齐平，aria-label 与 title 均为「新建标签页」，沿用基线 0.15s ease 过渡。 */}
       {onOpenLauncher ? (
         <button
           type="button"
-          aria-label="打开新标签页"
-          title="新标签页"
+          aria-label="新建标签页"
+          title="新建标签页"
           onClick={onOpenLauncher}
-          className="workspace-reader-new-tab elves-focus-ring mb-[3px] inline-grid h-8 w-8 shrink-0 cursor-pointer place-items-center rounded-[8px] border-0 bg-transparent p-0 text-fg-secondary transition-colors hover:bg-hover hover:text-fg"
+          className="workspace-reader-new-tab elves-focus-ring inline-grid h-8 w-8 shrink-0 cursor-pointer place-items-center rounded-[8px] border-0 bg-transparent p-0 text-fg-secondary hover:bg-hover hover:text-fg"
         >
           <Icon name="plus" size={16} />
         </button>
       ) : null}
 
       {/* 用户要求显隐开关固定在窗口右上角（32×32，距右缘 24px），与主会话页头完全重合；入场过渡托管期间隐藏并由 padding-right: 59px 占位 */}
+      {/* 按 v0.1.3 基线还原（UIP-0010 / UIP-0043 / UIP-0315 / UIP-0316，baseline-src style.css:468,534,3055）：展开态显隐开关按钮常态使用主前景色 var(--text)（暗色 rgb(212,212,212)、浅色 rgb(26,28,31)），声明 aria-expanded={panelOpen} 并沿用基线 0.15s ease 过渡。 */}
       {!toggleDetached ? (
         <button
           type="button"
           aria-label="隐藏标签页"
+          aria-expanded={panelOpen}
           title="隐藏标签页"
           onClick={onHidePanel}
-          className="workspace-reader-toggle elves-focus-ring ms-auto inline-grid h-8 w-8 shrink-0 cursor-pointer place-items-center rounded-[8px] border-0 bg-transparent p-0 text-fg-secondary transition-colors hover:bg-hover hover:text-fg"
+          className="workspace-reader-toggle elves-focus-ring ms-auto inline-grid h-8 w-8 shrink-0 cursor-pointer place-items-center rounded-[8px] border-0 bg-transparent p-0 text-fg hover:bg-hover"
         >
           <Icon name="readerToggleExpanded" size={18} />
         </button>

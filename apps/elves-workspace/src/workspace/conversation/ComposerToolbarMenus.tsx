@@ -88,8 +88,11 @@ export function ComposerAddMenuButton({
       list.push({
         id: "schedule",
         label: "定时发送",
-        icon: <Icon name="clock" size="1em" className="text-muted" />,
-        description: scheduledAtMs ? scheduledLabel || "已设置定时" : "定时自动发送",
+        // 按 v0.1.3 基线还原（UIP-0197，baseline-src composer-rules.js:1402 & ui/icons.js:74,195）：
+        // “定时发送”使用 16×16 逆时针箭头表盘图标 recent（路径哈希 fd34690a、stroke-width 1.3），尺寸 13px×13px，桌面与手机共用。
+        icon: <Icon name="recent" size="13px" className="text-muted" />,
+        // 按 v0.1.3 基线还原（UIP-0198，baseline-src composer-rules.js:1404）：未设置定时时的同行说明文案（桌面与手机共用）。
+        description: scheduledAtMs ? scheduledLabel || "已设置定时" : "设置未来 24 小时内的发送时间",
         descriptionPlacement: "inline",
         disabled: disabled || goalMode || !onOpenScheduleDialog,
         onSelect: () => onOpenScheduleDialog?.(),
@@ -113,7 +116,8 @@ export function ComposerAddMenuButton({
         id: "goal",
         label: "目标",
         icon: <Icon name="target" size="1em" className="text-muted" />,
-        description: goalMode ? "点击取消目标模式" : goalDisabledReason || "持续推进直到目标完成",
+        // 按 v0.1.3 基线还原（UIP-0199，baseline-src composer-rules.js:1439）：目标项默认同行说明文案（桌面与手机共用）。
+        description: goalMode ? "点击取消目标模式" : goalDisabledReason || "设置要持续追求的目标",
         descriptionPlacement: "inline",
         disabled: disabled || Boolean(scheduledAtMs) || Boolean(goalDisabledReason) || !onToggleGoalMode,
         onSelect: () => onToggleGoalMode?.(),
@@ -159,11 +163,14 @@ export function ComposerAddMenuButton({
   if (items.length === 0) return null;
 
   return (
+    // 按 v0.1.3 基线还原（UIP-0202，baseline-src ui/popup.js:229-245 & session-menu-controller.js:185-200）：
+    // ＋ 弹出菜单显式声明无障碍名称「添加附件或会话操作」、触发器声明 aria-haspopup="menu"，配合 PopoverMenu 仅暴露单层 role="menu"（桌面与手机共用）。
     <PopoverMenu
       items={items}
       side="top"
       menuWidth={300}
       popupAutoWidth={false}
+      menuLabel="添加附件或会话操作"
       className="composer-add-popup"
       onOpenChange={open => {
         if (open) onOpenIntent?.();
@@ -173,9 +180,11 @@ export function ComposerAddMenuButton({
           type="button"
           data-role="composer-attach-btn"
           aria-label="添加附件或会话操作"
+          aria-haspopup="menu"
           title="添加附件或会话操作"
           disabled={disabled}
-          className="composer-add-button elves-focus-ring inline-grid h-[30px] w-[30px] shrink-0 cursor-pointer place-items-center rounded-full border-0 bg-transparent p-0 text-fg hover:enabled:bg-hover active:enabled:bg-hover aria-expanded:bg-hover disabled:cursor-not-allowed disabled:opacity-40"
+          // 按 v0.1.3 基线还原（UIP-0200，baseline-src style.css:2727-2731）：展开/按下/键盘聚焦与细指针悬停底色统一使用 --composer-hover（暗色 rgb(69,69,69)），触屏端不保留悬停底色。
+          className="composer-add-button elves-focus-ring inline-grid h-[30px] w-[30px] shrink-0 cursor-pointer place-items-center rounded-full border-0 bg-transparent p-0 text-fg [@media(hover:hover)_and_(pointer:fine)]:hover:enabled:bg-composer-hover active:enabled:bg-composer-hover [:root:not([data-input-modality=pointer])_&]:focus-visible:bg-composer-hover aria-expanded:bg-composer-hover disabled:cursor-not-allowed disabled:opacity-40"
         >
           <Icon name="plus" size={16} />
         </button>
@@ -188,6 +197,7 @@ export function ComposerAddMenuButton({
 
 export interface ComposerModelEffortMenuProps {
   readonly isMainPane?: boolean;
+  readonly backend?: ConversationBackend;
   readonly models: readonly ComposerModelCapability[];
   readonly selectedModelId: string;
   readonly reasoningEffort: string;
@@ -213,6 +223,29 @@ function resolveModelEntryId(item: ComposerModelCapability): string {
   return typeof legacyModel === "string" ? legacyModel.trim() : "";
 }
 
+// 按 v0.1.3 基线还原（UIP-0204 / model-identity.js:13-15, session-composer.js:1875）：
+// 优先精确匹配 id / model；未命中且为 Claude（或未显式指定非 Claude 后端）时回退匹配 resolvedModel 与 equivalentModels，
+// 使持有完整原生 ID（如 claude-opus-5-5）的会话在触发按钮与模型菜单中正确展示目录别名（如 Opus 5.5）并继承对应思考深度（桌面与手机共用）。
+export function findComposerModelEntry(
+  models: readonly ComposerModelCapability[],
+  selectedModelId: string,
+  backend?: ConversationBackend,
+): ComposerModelCapability | null {
+  const trimmed = selectedModelId.trim();
+  if (!trimmed) return null;
+  const direct = models.find(raw => resolveModelEntryId(raw) === trimmed || (typeof raw.model === "string" && raw.model.trim() === trimmed));
+  if (direct) return direct;
+  if (backend && backend !== "claude") return null;
+  return (
+    models.find(raw => {
+      const rec = raw as unknown as Record<string, unknown>;
+      const resolved = typeof rec.resolvedModel === "string" ? rec.resolvedModel.trim() : "";
+      if (resolved && resolved === trimmed) return true;
+      return Array.isArray(rec.equivalentModels) && rec.equivalentModels.some(item => typeof item === "string" && item.trim() === trimmed);
+    }) ?? null
+  );
+}
+
 /**
  * 合并后的模型 + 思考深度复合弹层（C-13 + S6-③ + W-17，对齐 session-menu-controller.js:531,549,592 与 conversation.css:323,352-356,462-465）：
  * - 触发器为无边框、无下箭头、无 `·` 中点分隔的简洁文本按钮（空格分隔模型名与思考深度，如 `GPT-5.4 中`）；
@@ -222,6 +255,7 @@ function resolveModelEntryId(item: ComposerModelCapability): string {
  */
 export function ComposerModelEffortMenu({
   isMainPane = false,
+  backend,
   models,
   selectedModelId,
   reasoningEffort,
@@ -254,10 +288,18 @@ export function ComposerModelEffortMenu({
 
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const visibleModels = useMemo(() => normalizedModels.filter(m => m.raw.hidden !== true), [normalizedModels]);
-  const activeEntry = useMemo(
-    () => (selectedModelId ? normalizedModels.find(m => m.id === selectedModelId) : visibleModels[0]) ?? null,
-    [normalizedModels, selectedModelId, visibleModels],
-  );
+  // 按 v0.1.3 基线还原（UIP-0204）：通过 findComposerModelEntry 支持 Claude 模型别名（resolvedModel / equivalentModels）匹配展示友好名称。
+  const activeEntry = useMemo(() => {
+    if (!selectedModelId) return visibleModels[0] ?? null;
+    const matchedRaw = findComposerModelEntry(
+      normalizedModels.map(m => m.raw),
+      selectedModelId,
+      backend,
+    );
+    if (!matchedRaw) return null;
+    const matchedId = resolveModelEntryId(matchedRaw);
+    return normalizedModels.find(m => m.raw === matchedRaw || m.id === matchedId) ?? null;
+  }, [backend, normalizedModels, selectedModelId, visibleModels]);
   const effortOptions = useMemo(
     () => (canSwitchEffort ? resolveComposerReasoningEffortOptions(activeEntry?.raw, { allowUltra: allowUltraEffort }) : []),
     [activeEntry, allowUltraEffort, canSwitchEffort],
@@ -287,7 +329,7 @@ export function ComposerModelEffortMenu({
   const activeEffortOption = effortOptions.find(opt => opt.value === reasoningEffort) ?? null;
   const effortLabel = activeEffortOption ? activeEffortOption.label : reasoningEffort ? formatReasoningEffortLabel(reasoningEffort) : "";
   const showEffortLabel = effortOptions.length > 0 && Boolean(effortLabel);
-  const accessibleTriggerText = showEffortLabel ? `${modelLabel} ${effortLabel}` : modelLabel;
+  const triggerTitle = `模型：${modelLabel}${showEffortLabel ? ` · ${REASONING_EFFORT_FIELD_LABEL}：${effortLabel}` : ""}`;
 
   const showHiddenCurrent =
     Boolean(selectedModelId) &&
@@ -338,9 +380,14 @@ export function ComposerModelEffortMenu({
             type="button"
             data-role="composer-model-effort-trigger"
             data-menu-width="model"
-            aria-label={`选择模型与${REASONING_EFFORT_FIELD_LABEL}：${accessibleTriggerText}`}
+            // 按 v0.1.3 基线还原（UIP-0120 / UIP-0212，baseline-src session-composer.js:424,1893-1897）：触发按钮 aria-label 固定为「选择模型与思考深度」，当前模型与思考深度由 title 提示（桌面与手机共用）。
+            aria-label={`选择模型与${REASONING_EFFORT_FIELD_LABEL}`}
+            aria-haspopup="menu"
+            title={triggerTitle}
             disabled={disabled}
-            className="model-button elves-focus-ring inline-flex max-w-[260px] min-w-0 flex-[0_1_auto] cursor-pointer items-center gap-1.5 rounded-[7px] border-0 bg-transparent px-[7px] py-[5px] text-[length:var(--control-font-size-md,13px)] whitespace-nowrap select-none hover:enabled:bg-hover aria-expanded:bg-hover disabled:cursor-not-allowed disabled:opacity-45 max-[760px]:min-h-[36px] max-[760px]:max-w-full"
+            // 按 v0.1.3 基线还原（UIP-0115 / UIP-0117 / UIP-0118 / UIP-0122 / UIP-0206 / UIP-0207 / UIP-0209，baseline-src style.css:471,1356,1377-1378,1444,1923）：
+            // 圆角 --radius-control(8px)、外层 overflow:hidden + text-overflow:ellipsis、展开/键盘聚焦与细指针悬停底色 --composer-hover（暗色 rgb(69,69,69)），桌面与手机共用。
+            className="model-button elves-focus-ring inline-flex max-w-[260px] min-w-0 flex-[0_1_auto] cursor-pointer items-center gap-1.5 overflow-hidden rounded-[var(--radius-control,8px)] border-0 bg-transparent px-[7px] py-[5px] text-[length:var(--control-font-size-md,13px)] text-ellipsis whitespace-nowrap select-none [@media(hover:hover)_and_(pointer:fine)]:hover:enabled:bg-composer-hover [:root:not([data-input-modality=pointer])_&]:focus-visible:bg-composer-hover aria-expanded:bg-composer-hover disabled:cursor-not-allowed disabled:opacity-45 max-[760px]:min-h-[36px] max-[760px]:max-w-full"
           >
             <span className="model-name min-w-0 truncate text-fg">{modelLabel}</span>
             {showEffortLabel ? <span className="model-effort shrink-0 text-muted">{effortLabel}</span> : null}
@@ -348,8 +395,10 @@ export function ComposerModelEffortMenu({
         }
       />
 
+      {/* 按 v0.1.3 基线还原（UIP-0119 / UIP-0210 / UIP-0211，baseline-src composer-rules.js:1304,1312-1314 & session-menu-controller.js:549-585）：模型与思考深度复合弹层声明 role="menu"，max-height 上限 min(560px, 80dvh, available-height)，思考深度分组 max-height 按 max(0px, (可用上限 - 80px) * 0.45) 计算（560px 时为 216px，桌面与手机共用）。 */}
       <PopoverContent
         id={isMainPane ? "model-settings" : undefined}
+        role="menu"
         open={open}
         anchorRef={triggerRef}
         side="top"
@@ -358,7 +407,7 @@ export function ComposerModelEffortMenu({
         data-role="composer-model-effort-menu"
         data-menu-width="model"
         style={popupWidthStyle}
-        className="model-settings flex max-h-[min(480px,var(--popup-max-height,80dvh))] flex-col overflow-hidden p-[var(--menu-padding,4px)]"
+        className="model-settings flex [--model-menu-max-height:min(560px,var(--popup-max-height,80dvh),var(--available-height,80dvh))] max-h-[var(--model-menu-max-height)] flex-col overflow-hidden p-[var(--menu-padding,4px)]"
       >
         {showSearch ? (
           <div className="shrink-0 p-[var(--menu-padding,4px)]">
@@ -377,13 +426,14 @@ export function ComposerModelEffortMenu({
           </div>
         ) : null}
 
+        {/* 按 v0.1.3 基线还原（UIP-0205）：1px 分隔线归属 .model-options 底部（高 197px），使 .effort-options 精确为 164px（5 档×32px+4px）且弹层总高 371px。 */}
         <div
           data-role="model-options-group"
           role="group"
           aria-label="模型"
           className={cn(
             "model-options flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain",
-            effortOptions.length > 0 && "pb-[var(--menu-padding,4px)]",
+            effortOptions.length > 0 && "border-b border-menu-divider pb-[var(--menu-padding,4px)]",
           )}
         >
           {showHiddenCurrent ? (
@@ -391,6 +441,7 @@ export function ComposerModelEffortMenu({
               type="button"
               role="menuitemradio"
               aria-checked="true"
+              aria-label={activeEntry?.displayName || selectedModelId}
               disabled
               className={cn(
                 "flex w-full shrink-0 items-center justify-between gap-[var(--menu-item-gap,8px)] rounded-[var(--radius-control,8px)] border-0 bg-transparent px-[var(--menu-item-padding-inline,10px)] py-[var(--menu-item-padding-block,5px)] text-left text-[length:var(--menu-font-size,13px)] leading-[1.4] text-muted opacity-45",
@@ -417,7 +468,7 @@ export function ComposerModelEffortMenu({
             </div>
           ) : (
             filteredModels.map(entry => {
-              const selected = entry.id === selectedModelId;
+              const selected = activeEntry ? entry.id === activeEntry.id : entry.id === selectedModelId;
               const hasSeparateId = Boolean(entry.raw.displayName && entry.raw.displayName.trim() && entry.raw.displayName.trim() !== entry.id);
               return (
                 <button
@@ -425,6 +476,8 @@ export function ComposerModelEffortMenu({
                   type="button"
                   role="menuitemradio"
                   aria-checked={selected}
+                  // 按 v0.1.3 基线还原（UIP-0213，baseline-src ui/menu-parts.js:158 & session-menu-controller.js:579-585）：模型菜单项显式声明 aria-label 为主名称，不拼入副标题 ID（桌面与手机共用）。
+                  aria-label={entry.displayName}
                   title={entry.displayName}
                   onClick={() => handleSelectModel(entry)}
                   className={cn(
@@ -458,11 +511,12 @@ export function ComposerModelEffortMenu({
         </div>
 
         {effortOptions.length > 0 ? (
+          // 按 v0.1.3 基线还原（UIP-0119，baseline-src composer-rules.js:1310,1314）：思考深度分组 max-height 为 max(0px, (弹层上限 - 80px) * 0.45)，560px 时精确为 216px，窄高视口与手机随 --available-height 等比收紧。
           <div
             data-role="effort-options-group"
             role="group"
             aria-label={REASONING_EFFORT_FIELD_LABEL}
-            className="effort-options flex shrink-0 flex-col overflow-y-auto overscroll-contain border-t border-menu-divider pt-[var(--menu-padding,4px)]"
+            className="effort-options flex max-h-[max(0px,calc((var(--model-menu-max-height)_-_80px)_*_0.45))] shrink-0 flex-col overflow-y-auto overscroll-contain pt-[var(--menu-padding,4px)]"
           >
             {effortOptions.map(opt => {
               const selected = opt.value === reasoningEffort;
@@ -472,6 +526,7 @@ export function ComposerModelEffortMenu({
                   type="button"
                   role="menuitemradio"
                   aria-checked={selected}
+                  aria-label={opt.label}
                   onClick={() => {
                     onReasoningEffortChange?.(opt.value);
                     setOpen(false);
@@ -514,14 +569,17 @@ function isElevatedPermissionMode(backend: ConversationBackend, mode: string): b
   return mode === "bypassPermissions";
 }
 
-function normalizeDisplayPermissionMode(backend: ConversationBackend, mode: string, options: readonly PermissionModeOption[]): string {
+// 按 v0.1.3 基线还原（UIP-0214 / permissions.js:127-128）：Claude 的 default 与 manual 双向归一化到同一菜单项，未命中返回空字符串（桌面与手机共用）。
+export function normalizeDisplayPermissionMode(backend: ConversationBackend, mode: string, options: readonly PermissionModeOption[]): string {
   if (backend === "codex") {
     if (mode === "read-only") return "auto";
     if (!mode || mode === "default") return "configured";
     return options.some(item => item.value === mode) ? mode : "configured";
   }
   if (backend === "claude") {
-    if (mode === "manual") return options.find(item => item.value === "manual" || item.value === "default")?.value ?? "default";
+    if (mode === "manual" || mode === "default") {
+      return options.find(item => item.value === "manual" || item.value === "default")?.value ?? "";
+    }
     return options.find(item => item.value === mode)?.value ?? "";
   }
   return options.find(item => item.value === mode)?.value ?? "default";
@@ -640,8 +698,9 @@ export function ComposerPermissionSelect({
       disabled={disabled}
       menuClassName={cn("composer-permissions-popup", `composer-${backend}-permissions-popup`)}
       className={cn(
+        // 按 v0.1.3 基线还原（UIP-0216 桌面与手机连带）：过渡沿用 Select toolbar-ghost 的全局 button 0.15s ease，<=760px 同步重置四边内边距为 0（对齐 style.css:4094）
         "permission-button min-h-[30px] max-w-[150px] gap-[5px] rounded-[7px] px-1.5 py-1 text-[length:var(--control-font-size-md,13px)] whitespace-nowrap",
-        "max-[760px]:h-9 max-[760px]:w-7 max-[760px]:max-w-7 max-[760px]:gap-0 max-[760px]:px-0",
+        "max-[760px]:h-9 max-[760px]:w-7 max-[760px]:max-w-7 max-[760px]:gap-0 max-[760px]:p-0",
         // 提权模式在常态、悬停与菜单展开态（aria-expanded=true）均保持警示色，不被 toolbar-ghost 的 text-fg 覆盖。
         elevatedActive
           ? "text-[color:var(--permission-elevated-color)] hover:not-disabled:text-[color:var(--permission-elevated-color)] aria-[expanded=true]:text-[color:var(--permission-elevated-color)]"

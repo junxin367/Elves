@@ -1,5 +1,6 @@
 import { Icon, type IconName, cn } from "@elves/ui";
-import { type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type RefObject, type TransitionEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { prefersReducedMotion } from "../../../../../packages/elves-ui/src/lib/motion";
 import {
   type ExtractedSelectionQuoteCandidate,
   extractSelectionQuoteCandidate,
@@ -44,6 +45,22 @@ interface FloatingBarPosition {
 }
 
 const MOBILE_DEBOUNCE_MS = 220;
+// 按 v0.1.3 基线还原（UIP-0163 / style.css:4987-4989）：PC 划词浮动工具条关闭淡出时长 120ms ease。
+const DESKTOP_EXIT_MS = 120;
+
+function findActiveToolbarTransition(el: HTMLElement | null): Animation | null {
+  if (!el || typeof el.getAnimations !== "function") return null;
+  try {
+    return (
+      el.getAnimations().find(anim => {
+        const prop = (anim as CSSTransition).transitionProperty;
+        return (prop === "opacity" || prop === "transform") && (anim.playState === "running" || anim.playState === "paused");
+      }) ?? null
+    );
+  } catch {
+    return null;
+  }
+}
 
 function isTouchOrMobileEnvironment(isAndroidContainer: boolean): boolean {
   if (isAndroidContainer) return true;
@@ -121,6 +138,168 @@ function toPayload(candidate: ExtractedSelectionQuoteCandidate): FloatingSelecti
   };
 }
 
+// 按 v0.1.3 基线还原（UIP-0163 / features/quotes/toolbar.js & style.css:4987-4989）：
+// 管理 PC 划词浮动条的显示、立即收起与 .is-closing 120ms ease（opacity 1→0、translateY 0→4px）退场过渡。
+function useDesktopSelectionBarTransition() {
+  const [desktopBar, setDesktopBar] = useState<FloatingBarPosition | null>(null);
+  const [desktopClosing, setDesktopClosing] = useState(false);
+  const desktopToolbarRef = useRef<HTMLDivElement | null>(null);
+  const desktopBarRef = useRef<FloatingBarPosition | null>(null);
+  const desktopClosingRef = useRef(false);
+  const closingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const closingSeqRef = useRef(0);
+
+  const cancelClosingTimer = useCallback(() => {
+    if (closingTimerRef.current !== null) {
+      clearTimeout(closingTimerRef.current);
+      closingTimerRef.current = null;
+    }
+  }, []);
+
+  const hideDesktopBarImmediate = useCallback(() => {
+    closingSeqRef.current += 1;
+    cancelClosingTimer();
+    desktopBarRef.current = null;
+    desktopClosingRef.current = false;
+    setDesktopClosing(false);
+    setDesktopBar(null);
+  }, [cancelClosingTimer]);
+
+  const openDesktopBar = useCallback(
+    (next: FloatingBarPosition) => {
+      closingSeqRef.current += 1;
+      cancelClosingTimer();
+      desktopClosingRef.current = false;
+      desktopBarRef.current = next;
+      setDesktopClosing(false);
+      setDesktopBar(next);
+    },
+    [cancelClosingTimer],
+  );
+
+  const finishCloseDesktopBar = useCallback(
+    (expectedSeq: number) => {
+      if (closingSeqRef.current !== expectedSeq) return;
+      cancelClosingTimer();
+      desktopClosingRef.current = false;
+      desktopBarRef.current = null;
+      setDesktopClosing(false);
+      setDesktopBar(null);
+    },
+    [cancelClosingTimer],
+  );
+
+  const closeDesktopBar = useCallback(() => {
+    if (!desktopBarRef.current || desktopClosingRef.current) return;
+    if (prefersReducedMotion()) {
+      hideDesktopBarImmediate();
+      return;
+    }
+    const seq = closingSeqRef.current + 1;
+    closingSeqRef.current = seq;
+    cancelClosingTimer();
+    desktopClosingRef.current = true;
+    setDesktopClosing(true);
+    closingTimerRef.current = setTimeout(() => {
+      closingTimerRef.current = null;
+      if (closingSeqRef.current !== seq) return;
+      const activeAnim = findActiveToolbarTransition(desktopToolbarRef.current);
+      if (activeAnim?.finished) {
+        void activeAnim.finished.then(
+          () => finishCloseDesktopBar(seq),
+          () => finishCloseDesktopBar(seq),
+        );
+        return;
+      }
+      finishCloseDesktopBar(seq);
+    }, DESKTOP_EXIT_MS);
+  }, [cancelClosingTimer, finishCloseDesktopBar, hideDesktopBarImmediate]);
+
+  const handleDesktopToolbarTransitionEnd = useCallback(
+    (event: TransitionEvent<HTMLDivElement>) => {
+      if (!desktopClosingRef.current) return;
+      if (event.target !== event.currentTarget) return;
+      if (event.propertyName !== "opacity" && event.propertyName !== "transform") return;
+      finishCloseDesktopBar(closingSeqRef.current);
+    },
+    [finishCloseDesktopBar],
+  );
+
+  useEffect(() => () => cancelClosingTimer(), [cancelClosingTimer]);
+
+  return {
+    desktopBar,
+    desktopClosing,
+    desktopToolbarRef,
+    desktopBarRef,
+    openDesktopBar,
+    closeDesktopBar,
+    hideDesktopBarImmediate,
+    handleDesktopToolbarTransitionEnd,
+  };
+}
+
+function DesktopSelectionToolbarView({
+  desktopBar,
+  desktopClosing,
+  desktopToolbarRef,
+  onTransitionEnd,
+  onQuote,
+  onCopy,
+}: {
+  readonly desktopBar: FloatingBarPosition;
+  readonly desktopClosing: boolean;
+  readonly desktopToolbarRef: RefObject<HTMLDivElement | null>;
+  readonly onTransitionEnd: (event: TransitionEvent<HTMLDivElement>) => void;
+  readonly onQuote: (candidate: ExtractedSelectionQuoteCandidate) => void;
+  readonly onCopy: (rawText: string) => void;
+}) {
+  return (
+    <div
+      ref={desktopToolbarRef}
+      role="toolbar"
+      aria-label="划词操作"
+      data-role="quote-selection-toolbar"
+      style={{ left: `${desktopBar.left}px`, top: `${desktopBar.top}px` }}
+      onTransitionEnd={onTransitionEnd}
+      className={cn(
+        "quote-selection-toolbar fixed z-[345] inline-flex items-center gap-0.5 rounded-[10px] border border-line bg-control p-[3px] shadow-[0_8px_24px_rgba(0,0,0,0.14)] select-none",
+        desktopClosing && "is-closing",
+      )}
+    >
+      <button
+        type="button"
+        data-role="quote-selection-quote-btn"
+        onPointerDown={event => event.preventDefault()}
+        onClick={event => {
+          event.preventDefault();
+          event.stopPropagation();
+          onQuote(desktopBar.candidate);
+        }}
+        className="quote-toolbar-btn is-primary elves-focus-ring inline-flex min-h-[28px] cursor-pointer items-center gap-[5px] rounded-[7px] border-0 bg-primary-bg px-2.5 text-[length:var(--control-font-size-sm,12px)] font-medium whitespace-nowrap text-primary-fg hover:bg-primary-hover active:bg-primary-active"
+      >
+        <Icon name="quote" size={14} />
+        <span>引用</span>
+      </button>
+
+      <button
+        type="button"
+        data-role="quote-selection-copy-btn"
+        onPointerDown={event => event.preventDefault()}
+        onClick={event => {
+          event.preventDefault();
+          event.stopPropagation();
+          onCopy(desktopBar.candidate.rawText);
+        }}
+        className="quote-toolbar-btn elves-focus-ring inline-flex min-h-[28px] cursor-pointer items-center gap-[5px] rounded-[7px] border-0 bg-transparent px-2.5 text-[length:var(--control-font-size-sm,12px)] font-medium whitespace-nowrap text-fg hover:bg-hover"
+      >
+        <Icon name="copy" size={14} />
+        <span>复制</span>
+      </button>
+    </div>
+  );
+}
+
 /**
  * OPT-011 划词引用工具条（D-Quote，PC 实测浮动条 + 触屏/Android 220ms 防抖全宽吸底操作条 + 全屏留页连续收集 dock，
  * 严格对齐 6072e9be6 features/quotes/toolbar.js 与 conversation.css:1701-1720）：
@@ -140,23 +319,35 @@ export function QuoteSelectionToolbar({
   onQuoteSelection,
   onCopySelection,
 }: QuoteSelectionToolbarProps) {
-  const [desktopBar, setDesktopBar] = useState<FloatingBarPosition | null>(null);
+  const {
+    desktopBar,
+    desktopClosing,
+    desktopToolbarRef,
+    desktopBarRef,
+    openDesktopBar,
+    closeDesktopBar,
+    hideDesktopBarImmediate,
+    handleDesktopToolbarTransitionEnd,
+  } = useDesktopSelectionBarTransition();
   const [mobileCandidate, setMobileCandidate] = useState<ExtractedSelectionQuoteCandidate | null>(null);
   const activeCandidateRef = useRef<ExtractedSelectionQuoteCandidate | null>(null);
-  const desktopToolbarRef = useRef<HTMLDivElement | null>(null);
 
   const dismissAllSelectionBars = useCallback(() => {
     activeCandidateRef.current = null;
-    setDesktopBar(null);
+    hideDesktopBarImmediate();
     setMobileCandidate(null);
-  }, []);
+  }, [hideDesktopBarImmediate]);
+
+  useEffect(() => {
+    if (!enabled) dismissAllSelectionBars();
+  }, [dismissAllSelectionBars, enabled]);
 
   const readToolbarSize = useCallback((): { readonly width: number; readonly height: number } | null => {
     const el = desktopToolbarRef.current;
     if (!el || typeof el.getBoundingClientRect !== "function") return null;
     const rect = el.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0 ? { width: rect.width, height: rect.height } : null;
-  }, []);
+  }, [desktopToolbarRef]);
 
   const refreshSelection = useCallback(
     (forTouch: boolean) => {
@@ -167,37 +358,37 @@ export function QuoteSelectionToolbar({
       const candidate = extractSelectionQuoteCandidate(containerRef.current, { inMobileFullScreen });
       activeCandidateRef.current = candidate;
       if (!candidate) {
-        setDesktopBar(null);
         setMobileCandidate(null);
+        closeDesktopBar();
         return;
       }
       if (forTouch || isTouchOrMobileEnvironment(isAndroidContainer)) {
-        setDesktopBar(null);
+        closeDesktopBar();
         setMobileCandidate(candidate);
         return;
       }
       setMobileCandidate(null);
       const coords = computeDesktopBarCoords(candidate.range, readToolbarSize());
       if (!coords) {
-        setDesktopBar(null);
+        closeDesktopBar();
         return;
       }
-      setDesktopBar({ left: coords.left, top: coords.top, candidate });
+      openDesktopBar({ left: coords.left, top: coords.top, candidate });
     },
-    [containerRef, dismissAllSelectionBars, enabled, inMobileFullScreen, isAndroidContainer, readToolbarSize],
+    [closeDesktopBar, containerRef, dismissAllSelectionBars, enabled, inMobileFullScreen, isAndroidContainer, openDesktopBar, readToolbarSize],
   );
 
   // D-Quote：PC 浮动条首次挂载或候选项变化后，用真实 DOM `getBoundingClientRect()` 二次校正位置，消除估算尺寸偏移
   useLayoutEffect(() => {
-    if (!desktopBar) return;
+    if (!desktopBar || desktopClosing) return;
     const measured = readToolbarSize();
     if (!measured) return;
     const next = computeDesktopBarCoords(desktopBar.candidate.range, measured);
     if (!next) return;
     if (Math.abs(next.left - desktopBar.left) >= 1 || Math.abs(next.top - desktopBar.top) >= 1) {
-      setDesktopBar(prev => (prev ? { ...prev, left: next.left, top: next.top } : null));
+      openDesktopBar({ ...desktopBar, left: next.left, top: next.top });
     }
-  }, [desktopBar, readToolbarSize]);
+  }, [desktopBar, desktopClosing, openDesktopBar, readToolbarSize]);
 
   const applyCandidate = useCallback(
     (candidate: ExtractedSelectionQuoteCandidate) => {
@@ -250,7 +441,8 @@ export function QuoteSelectionToolbar({
       const target = event.target as HTMLElement | null;
       if (target?.closest("[data-role='quote-selection-toolbar'], [data-role='quote-mobile-bar'], [data-role='quote-mobile-dock']")) return;
       cancelDesktopTimer();
-      setDesktopBar(null);
+      activeCandidateRef.current = null;
+      closeDesktopBar();
     };
 
     const handleKeyUp = (event: KeyboardEvent) => {
@@ -262,8 +454,10 @@ export function QuoteSelectionToolbar({
       if (event.key !== "Escape") return;
       cancelDesktopTimer();
       cancelMobileTimer();
-      if (activeCandidateRef.current) {
-        dismissAllSelectionBars();
+      if (activeCandidateRef.current || desktopBarRef.current) {
+        activeCandidateRef.current = null;
+        setMobileCandidate(null);
+        closeDesktopBar();
         clearBrowserSelection();
       }
     };
@@ -279,7 +473,9 @@ export function QuoteSelectionToolbar({
       if (empty) {
         cancelDesktopTimer();
         cancelMobileTimer();
-        dismissAllSelectionBars();
+        activeCandidateRef.current = null;
+        setMobileCandidate(null);
+        closeDesktopBar();
         return;
       }
       if (isTouchOrMobileEnvironment(isAndroidContainer)) {
@@ -298,12 +494,12 @@ export function QuoteSelectionToolbar({
         scrollRaf = 0;
         const current = activeCandidateRef.current;
         if (!current) {
-          setDesktopBar(null);
+          closeDesktopBar();
           return;
         }
         const coords = computeDesktopBarCoords(current.range, readToolbarSize());
-        if (!coords) setDesktopBar(null);
-        else setDesktopBar({ left: coords.left, top: coords.top, candidate: current });
+        if (!coords) closeDesktopBar();
+        else openDesktopBar({ left: coords.left, top: coords.top, candidate: current });
       });
     };
 
@@ -326,7 +522,7 @@ export function QuoteSelectionToolbar({
       document.removeEventListener("scroll", scheduleScrollReposition, { capture: true });
       window.removeEventListener("resize", scheduleScrollReposition);
     };
-  }, [dismissAllSelectionBars, enabled, isAndroidContainer, readToolbarSize, refreshSelection]);
+  }, [closeDesktopBar, enabled, isAndroidContainer, openDesktopBar, readToolbarSize, refreshSelection]);
 
   const showMobileDock = Boolean(
     enabled && isTouchOrMobileEnvironment(isAndroidContainer) && inMobileFullScreen && !mobileCandidate && collectedQuoteCount > 0,
@@ -335,50 +531,23 @@ export function QuoteSelectionToolbar({
   return (
     <>
       {desktopBar ? (
-        <div
-          ref={desktopToolbarRef}
-          role="toolbar"
-          aria-label="划词操作"
-          data-role="quote-selection-toolbar"
-          style={{ left: `${desktopBar.left}px`, top: `${desktopBar.top}px` }}
-          className="quote-selection-toolbar fixed z-[345] inline-flex items-center gap-0.5 rounded-[10px] border border-line bg-control p-[3px] shadow-[0_8px_24px_rgba(0,0,0,0.14)] select-none"
-        >
-          <button
-            type="button"
-            data-role="quote-selection-quote-btn"
-            onPointerDown={event => event.preventDefault()}
-            onClick={event => {
-              event.preventDefault();
-              event.stopPropagation();
-              applyCandidate(desktopBar.candidate);
-            }}
-            className="quote-toolbar-btn is-primary elves-focus-ring inline-flex min-h-[28px] cursor-pointer items-center gap-[5px] rounded-[7px] border-0 bg-primary-bg px-2.5 text-[length:var(--control-font-size-sm,12px)] font-medium whitespace-nowrap text-primary-fg hover:bg-primary-hover active:bg-primary-active"
-          >
-            <Icon name="quote" size={14} />
-            <span>引用</span>
-          </button>
-
-          <button
-            type="button"
-            data-role="quote-selection-copy-btn"
-            onPointerDown={event => event.preventDefault()}
-            onClick={event => {
-              event.preventDefault();
-              event.stopPropagation();
-              const raw = desktopBar.candidate.rawText;
-              dismissAllSelectionBars();
-              if (onCopySelection) {
-                onCopySelection(raw);
-              } else if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-                void navigator.clipboard.writeText(raw);
-              }
-            }}
-            className="quote-toolbar-btn elves-focus-ring inline-flex min-h-[28px] cursor-pointer items-center gap-[5px] rounded-[7px] border-0 bg-transparent px-2.5 text-[length:var(--control-font-size-sm,12px)] font-medium whitespace-nowrap text-fg hover:bg-hover"
-          >
-            <Icon name="copy" size={14} />
-            <span>复制</span>
-          </button>
-        </div>
+        <DesktopSelectionToolbarView
+          desktopBar={desktopBar}
+          desktopClosing={desktopClosing}
+          desktopToolbarRef={desktopToolbarRef}
+          onTransitionEnd={handleDesktopToolbarTransitionEnd}
+          onQuote={applyCandidate}
+          onCopy={raw => {
+            activeCandidateRef.current = null;
+            setMobileCandidate(null);
+            closeDesktopBar();
+            if (onCopySelection) {
+              onCopySelection(raw);
+            } else if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+              void navigator.clipboard.writeText(raw);
+            }
+          }}
+        />
       ) : null}
 
       {/* D-Quote：手机端全宽吸底操作条（left-3 right-3），避免居中悬浮窄条遮挡底部模型按钮 */}
@@ -472,7 +641,15 @@ export function MessageQuotesBar({ quotes, onJumpToQuoteSource, className }: Mes
           <>
             {/* 对齐 6072e9be6 conversation.css:1686：已发送静态引用胶囊图标固定 14px。 */}
             <Icon name={iconName} size={14} className="shrink-0 text-accent-text" />
-            <span className={cn("min-w-0 truncate", isMono && "font-mono text-[length:var(--menu-description-font-size,11px)]")}>{displayText}</span>
+            {/* 用户要求（2026-12-18 15:30）：已发送静态引用胶囊取消 "..." 省略号，统一复用 .message-quote-label 20px 右侧透明度渐隐（短文案实色）。 */}
+            <span
+              className={cn(
+                "message-quote-label min-w-0 overflow-hidden whitespace-nowrap",
+                isMono && "font-mono text-[length:var(--menu-description-font-size,11px)]",
+              )}
+            >
+              {displayText}
+            </span>
           </>
         );
 

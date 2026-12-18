@@ -1,10 +1,18 @@
-import { Badge, Button, Icon, Spinner, cn } from "@elves/ui";
+import { Badge, Button, Icon, type IconName, Spinner, cn } from "@elves/ui";
 import { useState } from "react";
 import { formatByteSize } from "../../../../../assets/harness/format.js";
 import { stripDiffFileHeaders } from "../../engines/diff/pierreDiff";
+import {
+  type ActivityStepItem,
+  type ActivityStepStatus,
+  type ToolPresentationIcon,
+  genericToolPresentation,
+  type normalizeActivityStepKind,
+} from "./conversationModel";
 import type { TranscriptEditedFileEntry, TranscriptErrorPayload, TranscriptSubagentInfo, TranscriptToolCallInfo } from "./conversationCoreModel";
-import { CommandShellBlock } from "./ConversationPaneHelpers";
+import { CommandShellBlock, GenericToolOutputBody } from "./ToolOutputViews";
 import { SUBAGENT_VARIANT_COLORS, SubagentAvatarIcon, hashSubagentVariant } from "./SubagentAvatarIcon";
+import { TranscriptEventLine } from "./TranscriptEventLine";
 import {
   type CompactionStateSnapshot,
   isRetryableTurnError,
@@ -36,6 +44,26 @@ function resolveEditedFileInlineDiff(file: TranscriptEditedFileEntry): string {
 
 /* ---------- 1. 工具调用详情卡片与延迟工具输出按需水合 ---------- */
 
+/** 基线 v0.1.3 全部 16 种工具/活动语义图标统一映射表（供 ActivityGroup / ActivityStepStateGlyph / ToolCallDetailCard 共用）。 */
+export const TOOL_PRESENTATION_ICON_MAP: Record<ToolPresentationIcon, IconName> = {
+  thinking: "thinking",
+  terminal: "terminal",
+  file: "fileChange",
+  globe: "globe",
+  sparkles: "skillCard",
+  settings: "toolModules",
+  image: "image",
+  eye: "eye",
+  search: "search",
+  folderClosed: "folderClosed",
+  edit: "edit",
+  queue: "queue",
+  chat: "chat",
+  target: "target",
+  recent: "recent",
+  stop: "stop",
+};
+
 export interface ToolCallDetailCardProps {
   readonly itemId: string;
   readonly toolCall: TranscriptToolCallInfo;
@@ -62,6 +90,20 @@ export function ToolCallDetailCard({ itemId, toolCall, onHydrateToolOutput, clas
   const isHydrating = Boolean(toolCall.hydrating || localHydrating);
   const hydrateError = toolCall.hydrateError || localError;
   const needsHydration = Boolean(toolCall.outputDeferred && !toolCall.output);
+  const hasSemanticMeta = !toolCall.command && Boolean(toolCall.source || toolCall.server || toolCall.tool || toolCall.arguments);
+  const presentation = hasSemanticMeta
+    ? genericToolPresentation({
+        kind: toolCall.source === "claude" || toolCall.source === "antigravity" ? "dynamicToolCall" : "tool",
+        title: toolCall.title || toolCall.toolName,
+        server: toolCall.server,
+        tool: toolCall.tool || toolCall.toolName,
+        source: toolCall.source,
+        arguments: toolCall.arguments,
+        argumentsText: toolCall.argumentsText,
+      })
+    : null;
+  const displayTitle = presentation?.description || toolCall.title || toolCall.toolName;
+  const doneIconName: IconName = toolCall.command ? "terminal" : presentation ? TOOL_PRESENTATION_ICON_MAP[presentation.icon] : "toolDone";
 
   const handleHydrate = async () => {
     if (!onHydrateToolOutput || isHydrating) return;
@@ -91,7 +133,7 @@ export function ToolCallDetailCard({ itemId, toolCall, onHydrateToolOutput, clas
       <button
         type="button"
         aria-expanded={open}
-        aria-label={`${toolCall.title || toolCall.toolName}${isRunning ? "，执行中" : isFailed ? "，失败" : ""}`}
+        aria-label={`${displayTitle}${isRunning ? "，执行中" : isFailed ? "，失败" : ""}`}
         onClick={() => setOpen(prev => !prev)}
         className="elves-focus-ring flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-[10px] border-0 bg-transparent px-3 py-2 text-left text-[length:var(--control-font-size-md,13px)] select-none [-webkit-user-select:none] hover:bg-hover/60"
       >
@@ -104,10 +146,10 @@ export function ToolCallDetailCard({ itemId, toolCall, onHydrateToolOutput, clas
           ) : isInterrupted ? (
             <Icon name="toolInterrupted" size={14} className="text-warning-text" />
           ) : (
-            <Icon name={toolCall.command ? "terminal" : "toolDone"} size={14} className="text-muted" />
+            <Icon name={doneIconName} size={14} className="text-muted" />
           )}
         </span>
-        <span className="min-w-0 flex-1 truncate font-medium text-fg">{toolCall.title || toolCall.toolName}</span>
+        <span className="min-w-0 flex-1 truncate font-medium text-fg">{displayTitle}</span>
         {toolCall.exitCode != null && toolCall.exitCode !== 0 ? (
           <Badge variant="danger" size="sm">
             退出码 {toolCall.exitCode}
@@ -134,7 +176,7 @@ export function ToolCallDetailCard({ itemId, toolCall, onHydrateToolOutput, clas
       {open ? (
         <div
           data-role="tool-call-body"
-          className="tool-body flex flex-col gap-2 border-t border-line px-3 py-2.5 text-[length:var(--control-font-size-sm,12px)] select-text"
+          className="tool-body flex flex-col gap-2 border-t border-line px-3 py-2.5 text-[length:var(--control-font-size-sm,12px)] text-muted select-text"
         >
           {toolCall.command ? (
             <CommandShellBlock
@@ -142,26 +184,21 @@ export function ToolCallDetailCard({ itemId, toolCall, onHydrateToolOutput, clas
               outputText={toolCall.output || ""}
               outputPreview={toolCall.outputPreview}
               outputDeferred={needsHydration}
+              outputTruncated={toolCall.backgroundOutputTruncated}
+              backgroundSummary={toolCall.backgroundSummary}
               outputDataRole={toolCall.output ? "tool-call-hydrated-output" : undefined}
+              className="my-0"
             />
-          ) : (
-            <>
-              {toolCall.argumentsText ? (
-                <pre className="m-0 max-h-36 overflow-auto rounded-[6px] border border-line bg-bg px-2.5 py-1.5 font-mono text-[length:var(--code-font-size,12px)] text-fg-secondary select-text">
-                  <code>{toolCall.argumentsText}</code>
-                </pre>
-              ) : null}
-
-              {toolCall.output ? (
-                <pre
-                  data-role="tool-call-hydrated-output"
-                  className="tool-output m-0 max-h-64 overflow-auto rounded-[6px] border border-line bg-bg px-2.5 py-1.5 font-mono text-[length:var(--code-font-size,12px)] leading-[1.45] text-fg-secondary select-text"
-                >
-                  <code>{toolCall.output}</code>
-                </pre>
-              ) : null}
-            </>
-          )}
+          ) : !needsHydration ? (
+            // 用户要求（2026-12-18 15:38）：通用工具展开态对回基线 v0.1.3，不再渲染入参 JSON（argumentsText），统一由 GenericToolOutputBody 渲染纯文本/图片结果。
+            <GenericToolOutputBody
+              parts={toolCall.resultParts}
+              output={toolCall.output}
+              running={isRunning}
+              outputDataRole={toolCall.output ? "tool-call-hydrated-output" : undefined}
+              className="my-0"
+            />
+          ) : null}
 
           {!toolCall.output && needsHydration ? (
             <div data-role="tool-call-deferred-stub" className="flex flex-col gap-2">
@@ -193,8 +230,6 @@ export function ToolCallDetailCard({ itemId, toolCall, onHydrateToolOutput, clas
               </div>
               {hydrateError ? <p className="m-0 text-[length:var(--menu-description-font-size,11px)] text-danger-text select-text">{hydrateError}</p> : null}
             </div>
-          ) : !toolCall.output && !toolCall.command ? (
-            <p className="m-0 text-muted select-text">{isRunning ? "工具尚未返回结果。" : "此工具没有返回可展示的内容。"}</p>
           ) : null}
         </div>
       ) : null}
@@ -208,6 +243,7 @@ export interface EditedFilesSummaryCardProps {
   readonly files: readonly TranscriptEditedFileEntry[];
   readonly incomplete?: boolean;
   readonly onOpenDiff?: (path: string) => void;
+  readonly onToggleOpen?: () => void;
   readonly className?: string;
 }
 
@@ -216,12 +252,14 @@ export interface EditedFilesSummaryCardProps {
 // - 文件路径拆分为浅色目录前缀 + 前景色文件名（.edited-files-name），不叠多余标签徽章，右侧展示 +N -M；
 // - 超过 3 个文件时折叠，底部渲染全宽按钮“再显示 N 个文件 / 收起”（select-none 满足 T-D6）；
 // - 文件阅读字号覆盖差异正文（var(--file-reading-font-size, 13px)），文件名与汇总列表继续使用原界面字号。
-export function EditedFilesSummaryCard({ files, incomplete = false, onOpenDiff, className }: EditedFilesSummaryCardProps) {
+export function EditedFilesSummaryCard({ files, incomplete = false, onOpenDiff, onToggleOpen, className }: EditedFilesSummaryCardProps) {
   const [expanded, setExpanded] = useState(files.length <= 3);
   if (files.length === 0) return null;
 
   const visibleFiles = expanded ? files : files.slice(0, 3);
   const hiddenCount = Math.max(0, files.length - visibleFiles.length);
+  const isExpanded = files.length > 3 ? expanded : false;
+  // 按 v0.1.3 基线还原（UIP-0130 / edited-files.js:352-368）：所有文件均具备有效增删行统计时，在标题行展示总增删行（+N -M）。
   const hasAllStats = files.every(f => typeof f.additions === "number" && typeof f.deletions === "number");
   const totalAdditions = hasAllStats ? files.reduce((sum, f) => sum + (f.additions ?? 0), 0) : null;
   const totalDeletions = hasAllStats ? files.reduce((sum, f) => sum + (f.deletions ?? 0), 0) : null;
@@ -229,21 +267,25 @@ export function EditedFilesSummaryCard({ files, incomplete = false, onOpenDiff, 
   return (
     <section
       data-role="edited-files-summary-card"
+      data-expanded={String(isExpanded)}
       aria-label="已编辑文件汇总"
-      // 对齐 6072e9be6 conversation.css:1059-1084：底边距 20px（手机 16px），行间无分隔线，行内边距 7px 14px，文件名常规字重。
+      // 按 v0.1.3 基线还原（UIP-0152 / style.css:2539-2564）：卡片与列表容器恢复 display: block 块级布局，标题行保留 font-semibold（600）与底边距 20px（手机 16px），行间无分隔线，行内边距 7px 14px（手机 12px）。
       className={cn(
-        "edited-files-card mb-5 max-[760px]:mb-4 flex w-full min-w-0 flex-col overflow-hidden rounded-[12px] border border-line bg-side text-[1rem] text-fg",
+        "edited-files-card mb-5 max-[760px]:mb-4 block w-full min-w-0 overflow-hidden rounded-[12px] border border-line bg-side text-[1rem] text-fg",
         className,
       )}
     >
-      <div className="edited-files-heading flex items-center gap-3 px-3.5 max-[760px]:px-3 py-3 leading-[1.5]">
+      <div className="edited-files-heading flex items-center gap-3 px-3.5 max-[760px]:px-3 py-3 font-semibold leading-[1.5]">
         <span className="edited-files-icon inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[10px] bg-bg text-muted" aria-hidden="true">
           <Icon name="fileChange" size={20} />
         </span>
         <div className="edited-files-title grid min-w-0 flex-1 gap-[3px]">
           <span className="truncate font-semibold text-fg">{incomplete ? `已加载 ${files.length} 个文件的修改` : `已编辑 ${files.length} 个文件`}</span>
           {totalAdditions !== null && totalDeletions !== null ? (
-            <span className="edited-files-counts inline-flex items-center gap-1 whitespace-nowrap text-[0.85714rem] font-normal tabular-nums">
+            <span
+              className="edited-files-counts inline-flex items-center gap-1 whitespace-nowrap text-[0.85714rem] font-normal tabular-nums"
+              aria-label={`新增 ${totalAdditions} 行，删除 ${totalDeletions} 行`}
+            >
               <span className="diff-added text-success-text">+{totalAdditions}</span>
               <span className="diff-deleted text-danger-text">-{totalDeletions}</span>
             </span>
@@ -251,17 +293,21 @@ export function EditedFilesSummaryCard({ files, incomplete = false, onOpenDiff, 
         </div>
       </div>
 
-      <div className="edited-files-list flex flex-col border-t border-line">
+      <div className="edited-files-list block min-w-0 border-t border-line">
         {visibleFiles.map(file => {
           const label = file.displayPath || file.path;
           const { dir, name } = splitEditedFilePath(label);
           const inlineDiff = resolveEditedFileInlineDiff(file);
-          const statsNode = (
-            <span className="edited-files-counts inline-flex shrink-0 items-center gap-1 pl-3 whitespace-nowrap text-[0.85714rem] font-normal tabular-nums">
-              {typeof file.additions === "number" ? <span className="diff-added text-success-text">+{file.additions}</span> : null}
-              {typeof file.deletions === "number" ? <span className="diff-deleted text-danger-text">-{file.deletions}</span> : null}
+          const hasFileStats = typeof file.additions === "number" && typeof file.deletions === "number";
+          const statsNode = hasFileStats ? (
+            <span
+              className="edited-files-counts inline-flex shrink-0 items-center gap-1 pl-3 whitespace-nowrap text-[0.85714rem] font-normal tabular-nums"
+              aria-label={`新增 ${file.additions} 行，删除 ${file.deletions} 行`}
+            >
+              <span className="diff-added text-success-text">+{file.additions}</span>
+              <span className="diff-deleted text-danger-text">-{file.deletions}</span>
             </span>
-          );
+          ) : null;
           const pathNode = (
             <span className="edited-files-path min-w-0 flex-1 truncate text-[0.92857rem] text-muted" title={label}>
               {dir ? <span>{dir}</span> : null}
@@ -319,7 +365,12 @@ export function EditedFilesSummaryCard({ files, incomplete = false, onOpenDiff, 
         <button
           type="button"
           data-role="edited-files-toggle-more"
-          onClick={() => setExpanded(prev => !prev)}
+          aria-expanded={expanded}
+          aria-label={expanded ? "收起文件列表" : `再显示 ${hiddenCount} 个文件`}
+          onClick={() => {
+            setExpanded(prev => !prev);
+            onToggleOpen?.();
+          }}
           className="edited-files-more elves-focus-ring flex min-h-9 w-full cursor-pointer items-center gap-1.5 border-0 bg-transparent px-3.5 py-2 text-left text-[0.92857rem] font-medium text-muted select-none [-webkit-user-select:none] hover:bg-hover hover:text-fg"
         >
           <span>{expanded ? "收起" : `再显示 ${hiddenCount} 个文件`}</span>
@@ -385,8 +436,9 @@ export function SubagentCard({ subagent, canOpenInSidePanel = true, onOpenSubage
         isRunning && "running",
         isFailed && "failed text-danger-text",
         isDisabled && "subagent-item-disabled opacity-45 cursor-default",
-        canClick && !isFailed && "cursor-pointer rounded-[4px] hover:text-fg active:opacity-75",
-        canClick && isFailed && "cursor-pointer rounded-[4px] hover:opacity-85 active:opacity-75",
+        // 按 v0.1.3 基线还原（UIP-0129 / subagents.js:147-180 & style.css:2567-2569）：主会话可点击子智能体卡片显示 pointer 光标，悬停反馈限定于精确指针设备以避免触屏粘滞悬停。
+        canClick && !isFailed && "cursor-pointer rounded-[4px] [@media(hover:hover)_and_(pointer:fine)]:hover:text-fg active:opacity-75",
+        canClick && isFailed && "cursor-pointer rounded-[4px] [@media(hover:hover)_and_(pointer:fine)]:hover:opacity-85 active:opacity-75",
         !canClick && !isDisabled && "cursor-default",
         className,
       )}
@@ -528,17 +580,18 @@ export function TurnErrorNotice({ error, backend = "codex", canRetry, retrying =
 
 /* ---------- 5. 上下文压缩分隔线与压缩状态/手动解锁横幅（对齐 compaction.js） ---------- */
 
-export function CompactionDivider({ label = "已压缩上下文", detail }: { readonly label?: string; readonly detail?: string }) {
+// 按 v0.1.3 基线还原（UIP-0131、UIP-0132、UIP-0133 / item-presentation.js:70,140-175 & style.css:2024-2029）：
+// 压缩事件行去除圆角胶囊、11px 星芒与实色横线，复用 TranscriptEventLine 呈现无外框文字、14px 压缩图标、两侧渐隐横线、“上下文已压缩”默认文案与右侧 ⓘ 详情气泡入口。
+export function CompactionDivider({ label = "上下文已压缩", detail }: { readonly label?: string; readonly detail?: string }) {
   return (
-    <div data-role="compaction-divider" role="separator" aria-label={label} className="my-2 flex w-full items-center gap-3 select-none">
-      <span className="h-px flex-1 bg-line" />
-      <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-side px-2.5 py-0.5 text-[length:var(--menu-description-font-size,11px)] text-muted">
-        <Icon name="sparkles" size={11} />
-        <span>{label}</span>
-        {detail ? <span className="opacity-75">· {detail}</span> : null}
-      </span>
-      <span className="h-px flex-1 bg-line" />
-    </div>
+    <TranscriptEventLine
+      variantClass="context-compaction"
+      iconKind="compaction"
+      label={label}
+      description={detail || "已缩短较早的会话上下文，以便继续处理后续消息。"}
+      role="note"
+      enableTooltip
+    />
   );
 }
 
@@ -610,5 +663,68 @@ export function CompactionStatusBanner({
         ) : null}
       </div>
     </div>
+  );
+}
+
+// 用户要求（2026-12-18 15:38，1:1 对齐基线 v0.1.3 items.js:233-236,286-294 & conversation.css:556-563,679）：
+// 1. 通用工具（mcpToolCall / dynamicToolCall）失败用 warning 三角（alertTriangle），中断用 stop，其余按 genericToolPresentation 渲染对应语义图标（eye / search / folderClosed / edit / globe / toolModules 等）；
+// 2. 命令/文件修改成功态用 terminal / fileChange（14px muted），网页搜索成功态用 toolDone（✓ 14px muted），思考非运行态隐藏图标；
+// 3. 非通用工具运行态使用 12px 同源星轨彗星（sessionActive），非运行态终态图标统一 14px。
+export function ActivityStepStateGlyph({
+  step,
+  kind,
+  status,
+  isGenericTool,
+}: {
+  readonly step: ActivityStepItem;
+  readonly kind: ReturnType<typeof normalizeActivityStepKind>;
+  readonly status: ActivityStepStatus;
+  readonly isGenericTool: boolean;
+}) {
+  if (isGenericTool) {
+    if (status === "failed") return <Icon name="alertTriangle" size={14} className="shrink-0 text-danger-text" aria-label="失败" />;
+    if (status === "interrupted") return <Icon name="stop" size={14} className="shrink-0 text-muted" aria-label="已中断" />;
+    const iconName: IconName = TOOL_PRESENTATION_ICON_MAP[genericToolPresentation(step).icon];
+    return <Icon name={iconName} size={14} className="shrink-0 text-muted" aria-hidden="true" />;
+  }
+  if (status === "running" || status === "inProgress") {
+    return <Spinner size={12} data-icon="sessionActive" className="tool-state is-active text-session-active" />;
+  }
+  if (status === "failed") {
+    return <Icon name="toolFailed" size={14} className="tool-state is-failed text-danger-text" aria-label="失败" />;
+  }
+  if (status === "interrupted") {
+    return <Icon name="toolInterrupted" size={14} className="tool-state is-interrupted text-muted opacity-[0.78]" aria-label="已中断" />;
+  }
+  if (status === "unknown") {
+    return <Icon name="toolUnknown" size={14} className="tool-state is-unknown text-warning-text" aria-label="状态未知" />;
+  }
+  if (kind === "command") return <Icon name="terminal" size={14} className="shrink-0 text-muted" aria-hidden="true" />;
+  if (kind === "fileChange") return <Icon name="fileChange" size={14} className="shrink-0 text-muted" aria-hidden="true" />;
+  if (kind === "reasoning") return null;
+  return <Icon name="toolDone" size={14} className="tool-state is-done text-muted" aria-hidden="true" />;
+}
+
+// 按 v0.1.3 基线还原（UIP-0150）：活动组三层折叠箭头统一 12px，使用 transform 旋转（0deg <-> -90deg）与 150ms ease 缓动（桌面与手机共用）。
+export function ActivityFoldChevron({
+  open,
+  withOpacity = false,
+  className,
+}: {
+  readonly open: boolean;
+  readonly withOpacity?: boolean;
+  readonly className?: string;
+}) {
+  return (
+    <Icon
+      name="chevronDown"
+      size={12}
+      className={cn(
+        "shrink-0 duration-150 ease-[ease] motion-reduce:transition-none",
+        withOpacity ? "transition-[transform,opacity]" : "transition-[transform]",
+        open ? "[transform:rotate(0deg)]" : "[transform:rotate(-90deg)]",
+        className,
+      )}
+    />
   );
 }

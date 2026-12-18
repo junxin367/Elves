@@ -1,4 +1,4 @@
-import { Button, Icon, StateBlock, TooltipProvider, cn } from "@elves/ui";
+import { StateBlock, TooltipProvider, cn } from "@elves/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useOverlayStore } from "../../stores/index";
 import { ConversationNamingSection } from "./agents/ConversationNamingSection";
@@ -91,26 +91,21 @@ function SettingsOuterHeader({
   currentPage,
   navItem,
   apiSubpageHeader,
-  onCloseApiSubpage,
 }: {
   currentPage: SettingsPageId;
   navItem: SettingsPageNavItem | null;
   apiSubpageHeader: InstanceApiSubpageHeaderInfo | null;
-  onCloseApiSubpage: () => void;
 }) {
   // 用户要求设置页主标题沿用线上基线 1.65rem（手机 1.4rem），标题下距按“无描述 36px/32px、有描述 4px+14px”精确对齐垂直槽位。
   const panelTitleClass = "m-0 text-[1.65rem] font-semibold leading-[1.35] text-fg max-[760px]:text-[1.4rem]";
   if (currentPage === "instances" && apiSubpageHeader) {
-    // 用户要求按方案 B：从会话实例进入 API 设置子页时原地切为「API 设置」主标题与实例标识，隐藏原说明文字。
+    // 用户要求按方案 B 与 A27（UIP-0257 / style.css:2899,3960-3963,4083,4102）：从会话实例进入 API 设置子页时原地切为「API 设置」主标题与实例标识，隐藏原说明文字；
+    // 标题左侧不放重复返回按钮（唯一返回入口位于下方子页面包屑），页头桌面与手机统一 margin-bottom 12px、gap 8px；
+    // 右侧实例标识桌面端保留 UIP-0258 圆角胶囊样式，手机窄屏（<=760px）按基线 style.css:4083 隐藏。
     return (
-      <header className="mb-9 flex flex-wrap items-center justify-between gap-3 max-[760px]:mb-8" data-testid="settings-instances-api-header">
-        <div className="flex min-w-0 items-center gap-2">
-          <Button variant="ghost" size="sm" iconOnly aria-label="返回会话实例" onClick={onCloseApiSubpage}>
-            <Icon name="chevronLeft" size={16} />
-          </Button>
-          <h2 className={panelTitleClass}>API 设置</h2>
-        </div>
-        <span className="inline-flex max-w-full items-center gap-1.5 rounded-[8px] border border-line bg-side px-2.5 py-1 text-[length:var(--control-font-size-sm,12px)] font-medium text-fg-secondary">
+      <header className="mb-3 flex flex-wrap items-center justify-between gap-2" data-testid="settings-instances-api-header">
+        <h2 className={panelTitleClass}>API 设置</h2>
+        <span className="inline-flex max-w-full items-center gap-1.5 rounded-[8px] border border-line bg-side px-2.5 py-1 text-[length:var(--control-font-size-sm,12px)] font-medium text-fg-secondary max-[760px]:hidden">
           <InstanceBrandIcon backend={apiSubpageHeader.backend} size={14} />
           <span className="truncate">{apiSubpageHeader.label}</span>
         </span>
@@ -481,20 +476,15 @@ export function SettingsPage({
           data-testid="settings-content-scroll"
           className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto pt-8 pb-10 max-[760px]:py-5"
         >
-          {/* 用户要求：右侧设置页内容按 1000px 上限相对整窗视觉居中（受 222px 左侧导航偏移补偿），自定义指令页撑满可视剩余高度。 */}
+          {/* 用户要求（UIP-0240 / A27）：右侧设置页内容保留 1000px 上限并相对整个软件可视区域精确居中（继承顶层 --main-nav-width: 52px，1920px 视口左右各 460px，登录前无主导航回退 0px）；手机端（<=760px）切为左右 16px 紧凑对称边距，自定义指令页撑满可视剩余高度。须与 workspace-app.css [data-slot="elves-workspace-app"] 同步核对。 */}
           <div
             className={cn(
-              "flex w-[calc(100%-56px)] max-w-[1000px] flex-col ms-[max(28px,calc(50vw-var(--main-nav-width,0px)-222px-min(500px,max(0px,(100%-56px)/2))))]",
+              "flex w-[calc(100%-56px)] max-w-[1000px] flex-col min-[761px]:ms-[max(28px,calc(50vw-var(--main-nav-width,0px)-222px-min(500px,max(0px,(100%-56px)/2))))]",
               "max-[760px]:mx-4 max-[760px]:w-auto max-[760px]:max-w-none",
               currentPage === "instructions" && "min-h-full flex-1",
             )}
           >
-            <SettingsOuterHeader
-              currentPage={currentPage}
-              navItem={currentNavItem}
-              apiSubpageHeader={apiSubpageHeader}
-              onCloseApiSubpage={() => void apiSubpageControllerRef.current?.requestClose()}
-            />
+            <SettingsOuterHeader currentPage={currentPage} navItem={currentNavItem} apiSubpageHeader={apiSubpageHeader} />
             {/* 对齐 6072e9be6 dialog.js:585-625：左侧一级分类切换直接切换不加滑入动画；仅二级钻取子页（如实例 API 子页/Android 通知子页）使用 .appearance-subpage */}
             {renderActiveSection()}
           </div>

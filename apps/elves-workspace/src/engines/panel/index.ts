@@ -23,6 +23,7 @@ export {
 } from "./panelPushController";
 export {
   LAYOUT_MOTION_FREEZE_CLASS,
+  LAYOUT_MOTION_FROZEN_ATTR,
   LAYOUT_MOTION_VISIBLE_CLASS,
   OFFSCREEN_VIEWPORT_BUFFER_PX,
   OFFSCREEN_VISIBLE_PAD_ITEMS,
@@ -31,6 +32,7 @@ export {
   computeCenterlineOuterEdgeLayout,
   createOffscreenFreezeController,
   findVisibleItemRange,
+  isElementOffscreenFrozen,
   resolveMainTranscriptElements,
   type CenterReadingAnchor,
   type CenterlineLayoutPhase,

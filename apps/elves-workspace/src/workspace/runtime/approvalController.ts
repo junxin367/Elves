@@ -265,17 +265,32 @@ class ApprovalControllerRuntime {
     opts: ApprovalSubmitOptions,
   ): Promise<ApprovalActionOutcome> => {
     const decision = PROTOCOL_DECISION[opts.decision];
-    // MCP 工具审批通过 mcpServer/elicitation/request 走 /api/action/answer；常规审批走 /api/action/approve
+    // Codex 权限请求（item/permissions/requestApproval）须走 /api/action/answer 并提交 { response: { grant, scope } }（codex/commands.rs:3006-3016）；
+    // MCP 工具审批（mcpServer/elicitation/request）同样走 /api/action/answer；命令/文件审批走 /api/action/approve。
+    const isPermissionRequest = request.method === "item/permissions/requestApproval";
     const isElicitation = request.isElicitation || request.method === "mcpServer/elicitation/request";
-    const action: "approve" | "answer" = isElicitation ? "answer" : "approve";
+    const action: "approve" | "answer" = isPermissionRequest || isElicitation ? "answer" : "approve";
     const elicitAction = decision === "accept" || decision === "acceptForSession" ? "accept" : decision === "cancel" ? "cancel" : "decline";
-    const fields: Record<string, unknown> = isElicitation
-      ? { response: { action: elicitAction, content: {}, _meta: decision === "acceptForSession" ? { persist: "session" } : null } }
-      : {
-          decision,
-          ...compactFields({ optionId: opts.optionId, feedback: opts.feedback }),
-          ...(typeof opts.optionIndex === "number" ? { option: opts.optionIndex } : {}),
-        };
+    const fields: Record<string, unknown> = isPermissionRequest
+      ? {
+          response: {
+            grant: decision === "accept" || decision === "acceptForSession",
+            scope: decision === "acceptForSession" ? "session" : "turn",
+          },
+        }
+      : isElicitation
+        ? {
+            response: {
+              action: elicitAction,
+              content: elicitAction === "accept" ? {} : null,
+              _meta: decision === "acceptForSession" ? { persist: "session" } : null,
+            },
+          }
+        : {
+            decision,
+            ...compactFields({ optionId: opts.optionId, feedback: opts.feedback }),
+            ...(typeof opts.optionIndex === "number" ? { option: opts.optionIndex } : {}),
+          };
     return this.sendBlockingDecision({ ownerKey, threadId, requestId: request.id, method: request.method, action, fields, isSidePanel: opts.isSidePanel });
   };
 
@@ -290,6 +305,17 @@ class ApprovalControllerRuntime {
     if (err) return { status: "failed", requestId: request.id, error: err };
     const { id: requestId, method } = request;
     return this.sendBlockingDecision({ ownerKey, threadId, requestId, method, action: "answer", fields: { response: { answers } } });
+  };
+
+  skipBlockingQuestion = async (ownerKey: ReceiptOwnerKey, threadId: string, request: ReceiptQuestionEntry): Promise<ApprovalActionOutcome> => {
+    return this.sendBlockingDecision({
+      ownerKey,
+      threadId,
+      requestId: request.id,
+      method: request.method,
+      action: "answer",
+      fields: { response: { skip: true } },
+    });
   };
 
   submitAsyncQuestion = async (
@@ -396,8 +422,14 @@ class ApprovalControllerRuntime {
   };
   dismissAsyncQuestionReceipt = (threadId: string, requestId: string): boolean => this.asyncQuestionReceipts.delete(`${threadId}:${requestId}`);
 
-  private respondElicitation(ownerKey: ReceiptOwnerKey, threadId: string, requestId: string, response: Record<string, unknown>) {
-    return this.sendBlockingDecision({ ownerKey, threadId, requestId, method: "mcpServer/elicitation/request", action: "answer", fields: { response } });
+  private respondElicitation(
+    ownerKey: ReceiptOwnerKey,
+    threadId: string,
+    requestId: string,
+    response: Record<string, unknown>,
+    method = "mcpServer/elicitation/request",
+  ) {
+    return this.sendBlockingDecision({ ownerKey, threadId, requestId, method, action: "answer", fields: { response } });
   }
 
   submitElicitationForm = async (
@@ -408,15 +440,29 @@ class ApprovalControllerRuntime {
   ): Promise<ElicitationSubmitOutcome> => {
     const validation = validateElicitationDraft(resolveElicitationFields(request), draft);
     if (!validation.ok) return { status: "validation_error", requestId: request.id, validation, error: validation.firstErrorMessage };
-    const outcome = await this.respondElicitation(ownerKey, threadId, request.id, { action: "accept", content: validation.content });
+    const outcome = await this.respondElicitation(
+      ownerKey,
+      threadId,
+      request.id,
+      { action: "accept", content: validation.content },
+      request.method || "mcpServer/elicitation/request",
+    );
     return { ...outcome, validation };
   };
 
-  declineElicitation = (ownerKey: ReceiptOwnerKey, threadId: string, requestId: string): Promise<ApprovalActionOutcome> =>
-    this.respondElicitation(ownerKey, threadId, requestId, { action: "decline" });
+  declineElicitation = (
+    ownerKey: ReceiptOwnerKey,
+    threadId: string,
+    requestId: string,
+    method = "mcpServer/elicitation/request",
+  ): Promise<ApprovalActionOutcome> => this.respondElicitation(ownerKey, threadId, requestId, { action: "decline" }, method);
 
-  cancelElicitation = (ownerKey: ReceiptOwnerKey, threadId: string, requestId: string): Promise<ApprovalActionOutcome> =>
-    this.respondElicitation(ownerKey, threadId, requestId, { action: "cancel" });
+  cancelElicitation = (
+    ownerKey: ReceiptOwnerKey,
+    threadId: string,
+    requestId: string,
+    method = "mcpServer/elicitation/request",
+  ): Promise<ApprovalActionOutcome> => this.respondElicitation(ownerKey, threadId, requestId, { action: "cancel" }, method);
 
   reloadQueue = async (threadId: string, signal?: AbortSignal): Promise<readonly ThreadQueueMessage[]> => {
     const id = threadId.trim();

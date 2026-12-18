@@ -8,12 +8,14 @@ import { REPO_ROOT, importWorkspaceModule } from "./workspace-ts-test-loader.mjs
 
 const {
   LAYOUT_MOTION_FREEZE_CLASS,
+  LAYOUT_MOTION_FROZEN_ATTR,
   LAYOUT_MOTION_VISIBLE_CLASS,
   alignCenterReadingAnchor,
   captureCenterReadingAnchor,
   computeCenterlineOuterEdgeLayout,
   createOffscreenFreezeController,
   findVisibleItemRange,
+  isElementOffscreenFrozen,
   resolveMainTranscriptElements,
 } = await importWorkspaceModule("apps/elves-workspace/src/engines/panel/offscreenFreeze.ts");
 
@@ -34,6 +36,7 @@ function createFakeElement({ tagName = "DIV", top = 0, bottom = 100, left = 0, w
     scrollHeight: 2000,
     clientHeight: 600,
     clientWidth: width,
+    style: { containIntrinsicBlockSize: "" },
     classList: {
       add(...names) {
         for (const n of names) classSet.add(n);
@@ -53,6 +56,12 @@ function createFakeElement({ tagName = "DIV", top = 0, bottom = 100, left = 0, w
     },
     getAttribute(name) {
       return attrMap.get(name) ?? null;
+    },
+    setAttribute(name, value) {
+      attrMap.set(name, String(value));
+    },
+    removeAttribute(name) {
+      attrMap.delete(name);
     },
     appendChild(child) {
       child.parentElement = el;
@@ -198,14 +207,31 @@ test("OPT-025 测试 2：O(log N) 二分可见集查找（500 项列表步数 <=
     assert.equal(anchorCard.classList.contains(LAYOUT_MOTION_VISIBLE_CLASS), true, "阅读锚点所在消息项必须保持可见保护");
     assert.equal(cards[12].classList.contains(LAYOUT_MOTION_VISIBLE_CLASS), true, "视口中心项必须保持 visible");
     assert.equal(cards[55].classList.contains(LAYOUT_MOTION_VISIBLE_CLASS), false, "远端离屏项必须进入冻结集合");
+    // 补充 Bug 3 长期回归：离屏冻结项必须锁定冻结前实测固有高度并标记 frozen 属性，防 TanStack Virtual 测得 0px 塌缩闪烁
+    assert.equal(cards[55].getAttribute(LAYOUT_MOTION_FROZEN_ATTR), "true");
+    assert.equal(cards[55].style.containIntrinsicBlockSize, "100px");
+    assert.equal(isElementOffscreenFrozen(cards[55]), true);
+    assert.equal(isElementOffscreenFrozen(cards[12]), false);
+
+    // 模拟冻结期间虚拟列表新挂载一项并自动补标 visible，解冻必须一并清空（0 残留）
+    const lateMounted = createFakeElement({
+      top: 1250,
+      bottom: 1350,
+      attrs: { "data-index": "60" },
+      classes: ["message-turn-item", LAYOUT_MOTION_VISIBLE_CLASS],
+    });
+    listEl.appendChild(lateMounted);
 
     // 快速连续打断再次 freeze，再 unfreeze 必须 0 残留
     freezer.freeze(listEl, scrollEl, { pad: 2 });
     freezer.unfreeze();
     assert.equal(freezer.isFrozen(), false);
     assert.equal(listEl.classList.contains(LAYOUT_MOTION_FREEZE_CLASS), false);
+    assert.equal(lateMounted.classList.contains(LAYOUT_MOTION_VISIBLE_CLASS), false, "解冻后新挂载项也不得残留 layout-motion-visible");
     for (const card of cards) {
       assert.equal(card.classList.contains(LAYOUT_MOTION_VISIBLE_CLASS), false, "解冻后不得残留 layout-motion-visible 类");
+      assert.equal(card.hasAttribute(LAYOUT_MOTION_FROZEN_ATTR), false, "解冻后不得残留 data-layout-motion-frozen 属性");
+      assert.equal(card.style.containIntrinsicBlockSize, "", "解冻后必须清空 containIntrinsicBlockSize");
     }
   } finally {
     if (prevHtmlElement === undefined) delete globalThis.HTMLElement;
@@ -308,15 +334,15 @@ test("OPT-025 测试 4：PostCSS 样式契约与组件架构守卫（零 !import
     "严禁保留旧的 .workspace.workspace-reader-open .conversation 强切居中规则",
   );
 
-  // 3. OPT-025 离屏冻结与过渡期右上角固定阅读器开关规则严格零 !important；侧栏开关已对齐基线移回主会话顶栏 #open-sidebar
+  // 3. OPT-025 离屏冻结与过渡期右上角固定阅读器开关规则严格零 !important；左侧栏开关已按用户要求（2026-12-18 13:04）对齐原基线主会话顶栏 #open-sidebar，不再渲染 sidebar-toggle-floater
   const freezeEntries = sheet.getDeclarationEntries(".layout-motion-freeze-offscreen > .message-turn-item:not(.layout-motion-visible)");
   assert.ok(freezeEntries.some(e => e.prop === "content-visibility" && e.value === "hidden" && e.important === false));
   const visibleEntries = sheet.getDeclarationEntries(".layout-motion-freeze-offscreen > .layout-motion-visible");
   assert.ok(visibleEntries.some(e => e.prop === "content-visibility" && e.value === "visible" && e.important === false));
   assert.equal(
-    sheet.getDeclarationEntries(".workspace.workspace-desktop-grid .sidebar-toggle-floater").length,
+    sheet.findRules(".workspace.workspace-desktop-grid .sidebar-toggle-floater", { exact: true }).length,
     0,
-    "桌面端侧栏开关已对齐旧基线由主会话顶栏 #open-sidebar 承载，不再保留悬浮分栏图标规则",
+    "左侧会话列表触发按钮已按原基线对齐至主会话顶栏 #open-sidebar，不得残留 sidebar-toggle-floater 规则",
   );
   const pinnedEntries = sheet.getDeclarationEntries(".workspace.workspace-desktop-grid .workspace-reader-toggle-pinned");
   assert.ok(pinnedEntries.some(e => e.prop === "position" && e.value === "absolute" && e.important === false));
@@ -326,19 +352,19 @@ test("OPT-025 测试 4：PostCSS 样式契约与组件架构守卫（零 !import
   assert.match(readerSource, /desktopGridManaged/);
   assert.match(readerSource, /data-role="workspace-reader-inner"/);
 
-  // 5. WorkspaceApp 接入三列网格、离屏冻结协调器、主会话顶栏 #open-sidebar 汉堡开关与过渡期右上角固定阅读器开关
+  // 5. WorkspaceApp 接入三列网格、离屏冻结协调器、主会话顶栏 #open-sidebar 基线开关与过渡期右上角固定阅读器开关
   assert.match(appSource, /workspace-desktop-grid/);
   assert.match(appSource, /createOffscreenFreezeController/);
   assert.match(appSource, /captureCenterReadingAnchor/);
   assert.match(appSource, /alignCenterReadingAnchor/);
   assert.doesNotMatch(appSource, /data-slot="sidebar-toggle-floater"/);
   assert.match(appSource, /id="open-sidebar"/);
-  assert.match(appSource, /<Icon name="menu" size=\{18\} \/>/);
+  assert.match(appSource, /const showHeaderSidebarButton = !navigation\.isSessionWindow;/);
   assert.match(appSource, /data-slot="workspace-reader-toggle-pinned"/);
   assert.match(appSource, /propertyName === "--workspace-reader-track"/);
   assert.match(appSource, /propertyName === "--sidebar-layout-width"/);
 
-  // 6. WorkspaceSidebar 接入内层锁宽容器，顶栏右侧仅保留基线 3 枚图标且无悬浮按钮占位槽
+  // 6. WorkspaceSidebar 接入内层锁宽容器，顶栏右侧按原基线仅保留三图标组（不预留 sidebar-toggle-slot）
   assert.doesNotMatch(sidebarSource, /data-slot="sidebar-toggle-slot"/);
   assert.match(sidebarSource, /data-role="workspace-sidebar-inner"/);
 });

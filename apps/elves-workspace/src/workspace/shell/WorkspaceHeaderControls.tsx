@@ -141,6 +141,23 @@ export function ConnectionStateButton({ state, className }: { state: WorkspaceCo
   };
 
   if (channels) {
+    const channelRows = channels.map(ch => {
+      const label =
+        ch.status === "online" && typeof ch.rttMs === "number" && Number.isFinite(ch.rttMs)
+          ? `${Math.round(ch.rttMs)}ms`
+          : ch.status === "unavailable"
+            ? "中断"
+            : "…";
+      const routeTone = ch.status === "online" ? "text-success" : ch.status === "unavailable" ? "text-danger" : "text-muted";
+      return {
+        key: ch.origin || ch.name,
+        name: ch.name,
+        status: ch.status,
+        text: `${ch.name} ${label}`,
+        routeTone,
+      };
+    });
+    const dualAriaLabel = `${channelRows.map(row => row.text).join("；")}。${connectionRttDescription}`;
     return (
       <Tooltip content={connectionRttDescription} delay={300}>
         <button
@@ -149,40 +166,34 @@ export function ConnectionStateButton({ state, className }: { state: WorkspaceCo
           data-slot="connection-state"
           data-mode="multi-channel"
           data-probing={state.probing ? "true" : "false"}
-          aria-label={connectionRttDescription}
+          aria-label={dualAriaLabel}
           title={connectionRttDescription}
           onClick={handleClick}
           className={cn(
-            // 对齐旧基线 layout.css:330-344：无圆点纯文本指示，双通道分行展示，桌面 0.71429rem / 窄屏 0.64286rem。
-            "connection-state dual-channel elves-focus-ring inline-flex min-h-8 shrink-0 cursor-pointer flex-col items-end justify-center gap-0.5 rounded-[7px] border-0 bg-transparent px-0 py-0 text-[0.71429rem] leading-[1.2] transition-opacity hover:opacity-85 max-[760px]:min-h-10 max-[760px]:text-[0.64286rem]",
+            // 对齐旧基线 layout.css:330-344 与 v0.1.3 还原（UIP-0017 / UIP-0018 / UIP-0019，style.css:471,2754,2759 & connection-state.js:146）：
+            // 无圆点纯文本指示，圆角 8px、四边 padding 0px、aria-label 使用中文句号「。」分隔（桌面与手机共用）。
+            "connection-state dual-channel elves-focus-ring inline-flex min-h-8 shrink-0 cursor-pointer flex-col items-end justify-center gap-0.5 rounded-[8px] border-0 bg-transparent p-0 text-[0.71429rem] leading-[1.2] transition-opacity hover:opacity-85 max-[760px]:min-h-10 max-[760px]:text-[0.64286rem]",
             className,
           )}
         >
-          {channels.map(ch => {
-            const label =
-              ch.status === "online" && typeof ch.rttMs === "number" && Number.isFinite(ch.rttMs)
-                ? `${Math.round(ch.rttMs)}ms`
-                : ch.status === "unavailable"
-                  ? "中断"
-                  : "…";
-            const routeTone = ch.status === "online" ? "text-success" : ch.status === "unavailable" ? "text-danger" : "text-muted";
-            return (
-              <span
-                key={ch.origin || ch.name}
-                data-channel-name={ch.name}
-                data-channel-status={ch.status}
-                className={cn("connection-route block whitespace-nowrap tabular-nums", routeTone)}
-              >
-                {ch.name} {label}
-              </span>
-            );
-          })}
+          {channelRows.map(row => (
+            <span
+              key={row.key}
+              data-channel-name={row.name}
+              data-channel-status={row.status}
+              className={cn("connection-route block whitespace-nowrap tabular-nums", row.routeTone)}
+            >
+              {row.text}
+            </span>
+          ))}
         </button>
       </Tooltip>
     );
   }
 
   // 对齐旧基线 layout.css:90,330-336：单通道去圆点，在线用 --green（text-success）、中断用 --danger（text-danger）、探测/重连用 --muted（text-muted）。
+  // 按 v0.1.3 基线还原（UIP-0017 / UIP-0018 / UIP-0019，style.css:471,2754,2759 & connection-state.js:146）：
+  // 按钮圆角 8px、上下内边距 0px（p-0）、aria-label 以中文句号「。」连接延迟与说明（桌面与手机共用）。
   const textTone = single.tone === "online" ? "text-success" : single.tone === "offline" ? "text-danger" : "text-muted";
 
   return (
@@ -194,11 +205,11 @@ export function ConnectionStateButton({ state, className }: { state: WorkspaceCo
         data-mode="single-channel"
         data-tone={single.tone}
         data-probing={state.probing ? "true" : "false"}
-        aria-label={`${single.text}，${connectionRttDescription}`}
+        aria-label={`${single.text}。${connectionRttDescription}`}
         title={connectionRttDescription}
         onClick={handleClick}
         className={cn(
-          "connection-state elves-focus-ring inline-flex min-h-8 shrink-0 cursor-pointer items-center justify-end rounded-[7px] border-0 bg-transparent px-0 text-[0.71429rem] leading-[1.2] whitespace-nowrap tabular-nums transition-opacity hover:opacity-85 max-[760px]:min-h-10 max-[760px]:max-w-[80px] max-[760px]:text-right max-[760px]:text-[0.64286rem] max-[760px]:whitespace-normal",
+          "connection-state elves-focus-ring inline-flex min-h-8 shrink-0 cursor-pointer items-center justify-end rounded-[8px] border-0 bg-transparent p-0 text-[0.71429rem] leading-[1.2] whitespace-nowrap tabular-nums transition-opacity hover:opacity-85 max-[760px]:min-h-10 max-[760px]:max-w-[80px] max-[760px]:text-right max-[760px]:text-[0.64286rem] max-[760px]:whitespace-normal",
           single.tone === "online" && "online",
           single.tone === "pending" && "pending",
           textTone,
@@ -594,8 +605,11 @@ export function WorkspaceOpenInControl({ state, className }: { state: WorkspaceO
 
   return (
     <>
+      {/* 按 v0.1.3 基线还原（UIP-0020，open-in.js:272）：Open in 拆分按钮组外层容器补齐 role="group" 与 aria-label="打开工作区"。 */}
       <div
         ref={groupRef}
+        role="group"
+        aria-label="打开工作区"
         data-slot="workspace-open-in"
         data-menu-left={menuPos ? String(Math.round(menuPos.left)) : undefined}
         className={cn(
@@ -623,6 +637,7 @@ export function WorkspaceOpenInControl({ state, className }: { state: WorkspaceO
           </button>
         </Tooltip>
 
+        {/* 按 v0.1.3 基线还原（UIP-0022，baseline-src features/session/open-in.js:274 & ui/popup.js:229-245）：Open in 菜单显式声明无障碍名称「选择打开方式」并仅暴露单层 role="menu"。 */}
         <PopoverMenu
           open={menuOpen}
           onOpenChange={handleToggleMenu}
@@ -632,6 +647,7 @@ export function WorkspaceOpenInControl({ state, className }: { state: WorkspaceO
           searchMode="off"
           menuWidth={OPEN_IN_SUBMENU_WIDTH}
           popupAutoWidth={false}
+          menuLabel="选择打开方式"
           className="workspace-open-in-menu"
           items={menuItems}
           emptyText="未检测到可用应用"
@@ -829,6 +845,7 @@ export function WorkspaceSessionToolsTrigger({
           side="bottom"
           sideOffset={6}
           searchMode="off"
+          menuLabel="会话菜单"
           items={items}
           emptyText="选择或新建会话后可查看工作区工具"
           trigger={
@@ -842,7 +859,8 @@ export function WorkspaceSessionToolsTrigger({
               aria-expanded={open}
               title="会话菜单"
               className={cn(
-                "elves-focus-ring relative inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-[8px] border-0 bg-transparent p-0 text-muted transition-colors hover:bg-hover hover:text-fg",
+                // 按 v0.1.3 基线还原（UIP-0009，baseline-src style.css:468,534,2909）：#open-session-tools 常态使用主前景色 var(--text)（暗色 rgb(212,212,212)、浅色 rgb(26,28,31)）并沿用基线 0.15s ease 过渡（桌面与手机共用）。
+                "elves-focus-ring relative inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-[8px] border-0 bg-transparent p-0 text-fg hover:bg-hover",
                 state?.hasActiveBackgroundTasks && "text-accent-text",
               )}
             >
@@ -857,6 +875,7 @@ export function WorkspaceSessionToolsTrigger({
       ) : null}
 
       {/* T-08：界面上始终只保留唯一一个阅读器显隐开关（桌面展开态由右侧阅读器工具栏最右 24px 接管，此处自动隐藏；收起态在主顶栏最右展示 18px readerToggle 图标）。 */}
+      {/* 按 v0.1.3 基线还原（UIP-0010，baseline-src style.css:468,534,3055）：收起态阅读器开关按钮常态使用主前景色 var(--text)（暗色 rgb(212,212,212)、浅色 rgb(26,28,31)）。 */}
       {showReaderToggle && onToggleReader ? (
         <Tooltip content={readerOpen ? "隐藏标签页" : "打开标签页"} delay={300}>
           <Button
@@ -868,7 +887,7 @@ export function WorkspaceSessionToolsTrigger({
             aria-label={readerOpen ? "隐藏标签页" : "打开标签页"}
             aria-expanded={readerOpen}
             onClick={onToggleReader}
-            className="workspace-reader-toggle size-8 shrink-0 border-0 text-muted hover:text-fg"
+            className="workspace-reader-toggle size-8 shrink-0 border-0 text-fg"
           >
             <Icon name={readerOpen ? "readerToggleExpanded" : "readerToggle"} size={18} />
           </Button>

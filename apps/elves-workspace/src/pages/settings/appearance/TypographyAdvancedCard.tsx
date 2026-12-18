@@ -1,4 +1,4 @@
-import { Button, DraftInput, Icon, Select, type SelectOption, cn } from "@elves/ui";
+import { Button, DraftInput, Select, type SelectOption, cn } from "@elves/ui";
 import { type ReactNode, useMemo, useState } from "react";
 import { detectAvailableFontOptions, isValidFontFamily } from "../model/appearanceColorFont";
 import { APPEARANCE_BOUNDS, FONT_WEIGHT_CHOICES, type FontWeightChoice, parseAppearanceNumberInput } from "../model/appearanceModel";
@@ -181,9 +181,15 @@ export function TypographyAdvancedCard({ bridge, appearanceState, onAppearanceUp
 
   return (
     <details open={defaultOpen || undefined} className={cn("group", className)}>
-      <summary className="elves-focus-ring flex min-h-8 w-fit cursor-pointer list-none items-center gap-1.5 rounded-[6px] px-0.5 text-[length:var(--control-font-size-md,13px)] font-medium text-muted select-none hover:text-fg [&::-webkit-details-marker]:hidden">
-        <span>高级</span>
-        <Icon name="chevronRight" size={14} className="transition-transform duration-150 group-open:rotate-90 motion-reduce:transition-none" />
+      {/* 按 v0.1.3 基线还原（UIP-0249 / style.css:3824-3827,490）：summary 去除水平内边距与圆角、gap 8px、字重 400、悬停保持 var(--muted)、focus-visible 内缩 -1px，箭头使用 20px 行高 1 的 › 字符（总宽 40.31px）；同步保留 UIP-0250 的 150ms 旋转过渡。 */}
+      <summary className="elves-focus-ring flex min-h-8 w-fit cursor-pointer list-none items-center gap-2 rounded-none px-0 text-[length:var(--control-font-size-md,13px)] font-normal text-muted select-none focus-visible:-outline-offset-1 [&::-webkit-details-marker]:hidden">
+        高级
+        <span
+          aria-hidden="true"
+          className="inline-block text-[20px] leading-none transition-transform duration-150 group-open:rotate-90 motion-reduce:transition-none"
+        >
+          ›
+        </span>
       </summary>
 
       <div className="mt-3">
@@ -238,8 +244,9 @@ export function TypographyAdvancedCard({ bridge, appearanceState, onAppearanceUp
               onSizeCommit={codeFontSize => applyUpdate({ codeFontSize })}
               onWeightChange={value => handleWeightChange("codeFontWeight", value)}
               preview={
+                // 按 v0.1.3 基线还原（UIP-0248 / style.css:4878）：代码预览块使用独立 code-preview 表面标记，开启背景图时应用 65% 半透明 --code 底色，避免被 subtle(--side-tint) 覆写。
                 <pre
-                  data-workspace-surface="subtle"
+                  data-workspace-surface="code-preview"
                   className="m-0 overflow-x-auto border-b border-line bg-code px-4 py-3 text-fg select-text"
                   style={{
                     fontFamily: buildPreviewFontStack(appearanceState.codeFont, DEFAULT_CODE_FONT_STACK),

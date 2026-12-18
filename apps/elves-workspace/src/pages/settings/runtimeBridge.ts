@@ -418,6 +418,8 @@ export function createNoopSettingsRuntimeBridge(overrides: PartialSettingsRuntim
     platform: {
       ...defaultPlatform,
       ...overrides.platform,
+      // 按 v0.1.3 基线还原（UIP-0265）：保留宿主透传的原生 WSL 企鹅 PNG，未传入时回退 null。
+      wslIcon: overrides.platform?.wslIcon ?? defaultPlatform.wslIcon,
       capabilities: { ...defaultPlatform.capabilities, ...overrides.platform?.capabilities },
       androidNotifications: {
         ...defaultPlatform.androidNotifications,

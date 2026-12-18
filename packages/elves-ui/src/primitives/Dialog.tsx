@@ -16,6 +16,7 @@ import {
 } from "react";
 import { cn } from "../lib/cn";
 import { Button } from "./Button";
+import { Icon } from "./Icon";
 import { OverlayLayerProvider, useOverlayRegistration } from "./OverlayLayerContext";
 
 /* ---------- 遮罩拖选 / 多点触控防误关守卫 ---------- */
@@ -482,7 +483,14 @@ function ConfirmToneIcon({ tone }: { tone: ConfirmDialogTone }) {
   );
 }
 
-function CloseCrossIcon({ size = 15 }: { size?: number }) {
+export type DialogCloseIconVariant = "default" | "baseline";
+
+// 按 v0.1.3 基线还原（UIP-0292）：支持 "baseline" 变体复用统一 24×24 线性关闭图标（viewBox 0 0 24 24、路径 m6 6 12 12M18 6 6 18、线宽 1.6）；
+// 默认 "default" 保持 0 0 16 16（m4 4 8 8M12 4l-8 8），确保用户亲手保留的新版 UIP-0225（提示词优化设置弹窗）与代理管理器外观不受影响。
+function CloseCrossIcon({ size = 15, variant = "default" }: { size?: number; variant?: DialogCloseIconVariant }) {
+  if (variant === "baseline") {
+    return <Icon name="close" size={size} />;
+  }
   return (
     <svg viewBox="0 0 16 16" width={size} height={size} fill="none" stroke="currentColor" strokeWidth={1.6} strokeLinecap="round" aria-hidden="true">
       <path d="m4 4 8 8M12 4l-8 8" />
@@ -653,6 +661,8 @@ export interface ContainerDialogProps {
   footer?: ReactNode;
   showCloseButton?: boolean;
   closeLabel?: string;
+  /** 关闭按钮图标变体：默认 "default"（0 0 16 16）；"baseline" 复用 v0.1.3 基线 24×24 线性关闭图标（UIP-0292） */
+  closeIconVariant?: DialogCloseIconVariant;
   /** 含表单或未保存内容时建议传 false 禁用遮罩点击关闭（DESIGN.md 第 87 条） */
   closeOnBackdropClick?: boolean;
   initialFocus?: BaseDialog.Popup.Props["initialFocus"];
@@ -674,6 +684,7 @@ export function ContainerDialog({
   footer,
   showCloseButton = true,
   closeLabel = "关闭",
+  closeIconVariant = "default",
   closeOnBackdropClick = true,
   initialFocus,
   finalFocus,
@@ -711,7 +722,7 @@ export function ContainerDialog({
                     "text-muted cursor-pointer transition-[background-color,color] duration-150 hover:bg-hover hover:text-fg",
                   )}
                 >
-                  <CloseCrossIcon size={16} />
+                  <CloseCrossIcon size={16} variant={closeIconVariant} />
                 </BaseDialog.Close>
               ) : null}
             </header>

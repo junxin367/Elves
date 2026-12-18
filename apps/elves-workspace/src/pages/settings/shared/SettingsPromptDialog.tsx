@@ -1,7 +1,37 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Button, ConfirmDialog, ContainerDialog, Textarea, cn } from "@elves/ui";
 
 const PROMPT_CONTROL_CHAR_PATTERN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u;
+
+export interface PromptDialogDisplaySnapshot {
+  title: string;
+  description: string | undefined;
+  value: string | null;
+  defaultValue: string | null | undefined;
+  defaultPreviewLabel: string;
+  maxLength: number;
+  placeholder: string;
+  blockReason: string;
+  saveLabel: string;
+  cancelLabel: string;
+  resetLabel: string;
+}
+
+function isSamePromptDialogSnapshot(a: PromptDialogDisplaySnapshot, b: PromptDialogDisplaySnapshot): boolean {
+  return (
+    Object.is(a.title, b.title) &&
+    Object.is(a.description, b.description) &&
+    Object.is(a.value, b.value) &&
+    Object.is(a.defaultValue, b.defaultValue) &&
+    Object.is(a.defaultPreviewLabel, b.defaultPreviewLabel) &&
+    Object.is(a.maxLength, b.maxLength) &&
+    Object.is(a.placeholder, b.placeholder) &&
+    Object.is(a.blockReason, b.blockReason) &&
+    Object.is(a.saveLabel, b.saveLabel) &&
+    Object.is(a.cancelLabel, b.cancelLabel) &&
+    Object.is(a.resetLabel, b.resetLabel)
+  );
+}
 
 export interface SettingsPromptDialogProps {
   open: boolean;
@@ -60,32 +90,66 @@ export function SettingsPromptDialog({
   const [errorText, setErrorText] = useState<string>("");
   const [saving, setSaving] = useState<boolean>(false);
   const [discardConfirmOpen, setDiscardConfirmOpen] = useState<boolean>(false);
+  const [prevOpen, setPrevOpen] = useState<boolean>(open);
+  const [prevOpenValue, setPrevOpenValue] = useState<string | null>(value);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
-  // 每次弹窗由关闭转为打开时重置本地草稿为外部最新值。
-  useEffect(() => {
-    if (!open) {
-      setDiscardConfirmOpen(false);
-      return;
-    }
+  const liveBlockReason = readOnly ? readOnlyReason || "当前处于只读状态，不可编辑提示词。" : getBlock ? String(getBlock() || "").trim() : "";
+
+  const liveSnapshot: PromptDialogDisplaySnapshot = {
+    title,
+    description,
+    value,
+    defaultValue,
+    defaultPreviewLabel,
+    maxLength,
+    placeholder,
+    blockReason: liveBlockReason,
+    saveLabel,
+    cancelLabel,
+    resetLabel,
+  };
+
+  // 按 v0.1.3 基线还原（UIP-0256）：165ms 退场过渡期间冻结打开态展示快照（默认模板、标题、正文与阻塞态），
+  // 避免关闭瞬间父组件清空锚点/会话对象导致 textarea 退回空串闪现占位文案（桌面与手机共用）。
+  const [frozenSnapshot, setFrozenSnapshot] = useState<PromptDialogDisplaySnapshot>(() => liveSnapshot);
+
+  // 每次弹窗由关闭转为打开或外部已保存值变更时在渲染阶段同步重置本地草稿；关闭时仅收起二次确认框并保留草稿与快照供 165ms 平滑淡出。
+  if (open && !prevOpen) {
+    setPrevOpen(true);
+    setPrevOpenValue(value);
     setUseDefault(value === null);
     setDraftText(value === null ? "" : value);
     setErrorText("");
     setSaving(false);
-  }, [open, value]);
+    if (!isSamePromptDialogSnapshot(frozenSnapshot, liveSnapshot)) {
+      setFrozenSnapshot(liveSnapshot);
+    }
+  } else if (open && !saving && value !== prevOpenValue) {
+    setPrevOpenValue(value);
+    setUseDefault(value === null);
+    setDraftText(value === null ? "" : value);
+    setErrorText("");
+    if (!isSamePromptDialogSnapshot(frozenSnapshot, liveSnapshot)) {
+      setFrozenSnapshot(liveSnapshot);
+    }
+  } else if (!open && prevOpen) {
+    setPrevOpen(false);
+    setDiscardConfirmOpen(false);
+  } else if (open && !saving && !isSamePromptDialogSnapshot(frozenSnapshot, liveSnapshot)) {
+    setFrozenSnapshot(liveSnapshot);
+  }
 
-  const blockReason = useMemo(() => {
-    if (readOnly) return readOnlyReason || "当前处于只读状态，不可编辑提示词。";
-    return getBlock ? String(getBlock() || "").trim() : "";
-  }, [readOnly, readOnlyReason, getBlock]);
+  const displaySnapshot = open && !saving ? liveSnapshot : frozenSnapshot;
+  const blockReason = displaySnapshot.blockReason;
 
   const isLocked = Boolean(blockReason) || saving;
 
   const isDirty = useMemo(() => {
-    const initialNormalized = value === null ? null : value;
+    const initialNormalized = displaySnapshot.value === null ? null : displaySnapshot.value;
     const currentNormalized = useDefault ? null : draftText;
     return currentNormalized !== initialNormalized;
-  }, [value, useDefault, draftText]);
+  }, [displaySnapshot.value, useDefault, draftText]);
 
   const charCount = useMemo(() => Array.from(draftText).length, [draftText]);
 
@@ -93,19 +157,19 @@ export function SettingsPromptDialog({
     if (useDefault) return "";
     if (!draftText.trim()) return "请输入提示词内容，或点击「恢复默认」。";
     if (PROMPT_CONTROL_CHAR_PATTERN.test(draftText)) return "提示词包含不受支持的控制字符，请检查后重试。";
-    if (charCount > maxLength) return `提示词不能超过 ${maxLength} 个字符（当前 ${charCount} 个）。`;
+    if (charCount > displaySnapshot.maxLength) return `提示词不能超过 ${displaySnapshot.maxLength} 个字符（当前 ${charCount} 个）。`;
     return "";
-  }, [useDefault, draftText, charCount, maxLength]);
+  }, [useDefault, draftText, charCount, displaySnapshot.maxLength]);
 
   const showDefaultPreview = useMemo(() => {
-    if (defaultValue === undefined) return false;
+    if (displaySnapshot.defaultValue === undefined) return false;
     if (useDefault) return false;
-    if (typeof defaultValue === "string" && draftText.trim() === defaultValue.trim()) return false;
+    if (typeof displaySnapshot.defaultValue === "string" && draftText.trim() === displaySnapshot.defaultValue.trim()) return false;
     return true;
-  }, [defaultValue, useDefault, draftText]);
+  }, [displaySnapshot.defaultValue, useDefault, draftText]);
 
   const requestClose = () => {
-    if (saving) return;
+    if (!open || saving) return;
     if (isDirty && !blockReason) {
       setDiscardConfirmOpen(true);
       return;
@@ -118,6 +182,7 @@ export function SettingsPromptDialog({
       onOpenChange(true);
       return;
     }
+    if (!open) return;
     if (saving) {
       eventDetails?.cancel?.();
       return;
@@ -131,23 +196,26 @@ export function SettingsPromptDialog({
   };
 
   const handleRestoreDefault = () => {
-    if (isLocked) return;
+    if (!open || isLocked) return;
     setUseDefault(true);
-    setDraftText(typeof defaultValue === "string" ? defaultValue : "");
+    setDraftText(typeof displaySnapshot.defaultValue === "string" ? displaySnapshot.defaultValue : "");
     setErrorText("");
   };
 
+  // A27 / 按 v0.1.3 基线还原（UIP-0254）：用户要求设置页（含桌面与手机端）表单控件与按钮状态按旧版对齐；
+  // 初始为内置默认态时若编辑后改回原默认正文，须恢复 useDefault=true 使 isDirty=false（对齐 baseline dialog.js:525,538）。
   const handleTextChange = (nextText: string) => {
-    if (isLocked) return;
+    if (!open || isLocked) return;
+    const initiallyDefault = displaySnapshot.value === null;
+    const fallbackText = typeof displaySnapshot.defaultValue === "string" ? displaySnapshot.defaultValue : "";
+    const backToInitialDefault = initiallyDefault && nextText === fallbackText;
     setDraftText(nextText);
-    if (useDefault) {
-      setUseDefault(false);
-    }
+    setUseDefault(backToInitialDefault);
     if (errorText) setErrorText("");
   };
 
   const handleSubmit = async () => {
-    if (saving) return;
+    if (!open || saving || !isDirty) return;
     const currentBlock = readOnly ? readOnlyReason || "当前处于只读状态，不可保存。" : getBlock ? String(getBlock() || "").trim() : "";
     if (currentBlock) {
       setErrorText(currentBlock);
@@ -174,38 +242,43 @@ export function SettingsPromptDialog({
 
   return (
     <>
+      {/* 按 v0.1.3 基线还原（UIP-0292，桌面与手机端共用提示词弹窗）：右上角关闭图标对齐 viewBox 0 0 24 24 / m6 6 12 12M18 6 6 18。 */}
       <ContainerDialog
         open={open}
         onOpenChange={handleDialogOpenChange}
-        title={title}
-        description={description}
+        title={displaySnapshot.title}
+        description={displaySnapshot.description}
+        closeIconVariant="baseline"
         closeOnBackdropClick={false}
         className="w-[min(640px,calc(100vw-32px))]"
         footer={
           <div className="flex w-full flex-wrap items-center justify-between gap-2">
             <Button variant="text" size="md" disabled={isLocked || useDefault} onClick={handleRestoreDefault}>
-              {resetLabel}
+              {displaySnapshot.resetLabel}
             </Button>
             <div className="flex items-center gap-2">
               <Button variant="secondary" size="md" disabled={saving} onClick={requestClose}>
-                {cancelLabel}
+                {displaySnapshot.cancelLabel}
               </Button>
+              {/* A27 / 按 v0.1.3 基线还原（UIP-0254）：用户要求设置页（含桌面与手机端）按钮按旧版对齐；弹窗初始未修改态（!isDirty）必须禁用“保存”按钮，防止无改动重复提交（对齐 baseline dialog.js:525-533）。 */}
               <Button
                 variant="primary"
                 size="md"
                 loading={saving}
-                disabled={Boolean(blockReason) || (!useDefault && Boolean(validationError))}
+                disabled={Boolean(blockReason) || !isDirty || (!useDefault && Boolean(validationError))}
                 onClick={() => {
                   void handleSubmit();
                 }}
               >
-                {saveLabel}
+                {displaySnapshot.saveLabel}
               </Button>
             </div>
           </div>
         }
       >
         <div className="flex flex-col gap-2.5">
+          {/* 定稿定制（UIP-0255 / UIP-0293，桌面与手机端共用提示词弹窗）：内置默认态保留新版顶部提示条与底部状态行，
+              同时正文编辑区保持 100% 不透明（计算颜色 alpha = 1、opacity = 1，移除 useDefault 下的 opacity-75，对齐 baseline dialog.js:479-538、style.css:688）。 */}
           {useDefault ? (
             <div className="rounded-[8px] border border-line bg-side px-3 py-2 text-[length:var(--control-font-size-sm,12px)] leading-[1.45] text-fg-secondary">
               当前将恢复并使用内置默认提示词（点击「保存」生效；直接编辑下方文本可切换为自定义内容）。
@@ -215,14 +288,14 @@ export function SettingsPromptDialog({
           <div className="flex flex-col gap-1.5">
             <Textarea
               ref={textareaRef}
-              value={useDefault && typeof defaultValue === "string" ? defaultValue : draftText}
+              value={useDefault && typeof displaySnapshot.defaultValue === "string" ? displaySnapshot.defaultValue : draftText}
               onChange={event => handleTextChange(event.target.value)}
-              readOnly={isLocked}
+              readOnly={isLocked || !open}
               invalid={Boolean(displayError)}
               rows={10}
-              placeholder={placeholder}
-              aria-label={title}
-              className={cn("min-h-[200px] max-h-[380px]", useDefault && "opacity-75")}
+              placeholder={displaySnapshot.placeholder}
+              aria-label={displaySnapshot.title}
+              className="min-h-[200px] max-h-[380px]"
             />
             <div className="flex items-center justify-between gap-2 text-[length:var(--menu-description-font-size,11px)] leading-[1.4]">
               <span
@@ -232,8 +305,8 @@ export function SettingsPromptDialog({
                 {displayError || (useDefault ? "状态：使用内置默认" : "支持多行纯文本，保存后立即写入")}
               </span>
               {!useDefault ? (
-                <span className={cn("shrink-0 tabular-nums", charCount > maxLength ? "text-danger-text" : "text-muted")}>
-                  {charCount} / {maxLength}
+                <span className={cn("shrink-0 tabular-nums", charCount > displaySnapshot.maxLength ? "text-danger-text" : "text-muted")}>
+                  {charCount} / {displaySnapshot.maxLength}
                 </span>
               ) : null}
             </div>
@@ -241,9 +314,9 @@ export function SettingsPromptDialog({
 
           {showDefaultPreview ? (
             <details className="rounded-[8px] border border-line bg-side px-3 py-2 text-[length:var(--control-font-size-sm,12px)]">
-              <summary className="cursor-pointer select-none font-medium text-fg-secondary">{defaultPreviewLabel}</summary>
+              <summary className="cursor-pointer select-none font-medium text-fg-secondary">{displaySnapshot.defaultPreviewLabel}</summary>
               <pre className="mt-2 mb-0 max-h-[180px] overflow-y-auto whitespace-pre-wrap break-words font-mono text-[length:var(--code-font-size,12px)] leading-[1.55] text-muted">
-                {defaultValue === null ? "使用原生默认（无附加提示词）" : defaultValue}
+                {displaySnapshot.defaultValue === null ? "使用原生默认（无附加提示词）" : displaySnapshot.defaultValue}
               </pre>
             </details>
           ) : null}

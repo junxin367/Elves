@@ -222,9 +222,13 @@ export function QuestionDeckCard({
       const shouldStartTimer = canStartQuestionAutoAdvance(prev, nextSelection.length > 0);
       const now = Date.now();
       setNowMs(now);
+      // 对齐基线 approvals.js:613：单选题选中预设项时清空同题自定义输入，避免单选提交同时拼接预设项与自定义文案。
+      const nextCustomInputs =
+        !field.multiSelect && nextSelection.length > 0 && prev.customInputs[field.id] ? { ...prev.customInputs, [field.id]: "" } : prev.customInputs;
       return {
         ...prev,
         answers: { ...prev.answers, [field.id]: nextSelection },
+        customInputs: nextCustomInputs,
         autoAdvanceStartedAtMs: shouldStartTimer ? now : null,
         autoAdvanceCancelled: !shouldStartTimer,
       };
@@ -233,10 +237,19 @@ export function QuestionDeckCard({
 
   const handleCustomInputChange = (fieldId: string, nextValue: string) => {
     if (locked) return;
-    setStepState(prev => ({
-      ...cancelQuestionAutoAdvance(prev),
-      customInputs: { ...prev.customInputs, [fieldId]: nextValue },
-    }));
+    setStepState(prev => {
+      const targetField = questionRequest.questions.find(q => q.id === fieldId);
+      // 对齐基线 approvals.js:653：单选题填写自定义文本时清除原单选预设项，保持互斥。
+      const nextAnswers =
+        targetField && !targetField.multiSelect && nextValue.trim().length > 0 && (prev.answers[fieldId]?.length ?? 0) > 0
+          ? { ...prev.answers, [fieldId]: [] }
+          : prev.answers;
+      return {
+        ...cancelQuestionAutoAdvance(prev),
+        answers: nextAnswers,
+        customInputs: { ...prev.customInputs, [fieldId]: nextValue },
+      };
+    });
   };
 
   const handleJumpTo = (idx: number) => setStepState(prev => stepQuestionIndex(prev, idx));

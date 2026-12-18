@@ -2,7 +2,7 @@
 // 遵循 DESIGN.md：表单弹窗禁点遮罩关闭、未保存修改关闭触发二次确认；KV 密钥值默认密码掩码配眼睛显隐切换。
 
 import { Badge, Button, Checkbox, ConfirmDialog, ContainerDialog, Icon, Input, Segmented, StateBlock, Tooltip, cn } from "@elves/ui";
-import { type Dispatch, type ReactNode, type SetStateAction, useEffect, useMemo, useRef, useState } from "react";
+import { type Dispatch, type ReactNode, type RefObject, type SetStateAction, useEffect, useMemo, useRef, useState } from "react";
 import type { ExtensionMatrixInstanceWithRevision, ImportExtensionItem, McpPreviewResponse } from "../adapter/extensionAdapter";
 import { isAbortError } from "../adapter/httpClient";
 import {
@@ -354,6 +354,8 @@ function McpTransportFields({
   setErrors,
   saving,
   nextUid,
+  cmdInputRef,
+  urlInputRef,
 }: {
   form: McpFormState;
   setForm: Dispatch<SetStateAction<McpFormState>>;
@@ -361,6 +363,8 @@ function McpTransportFields({
   setErrors: Dispatch<SetStateAction<typeof EMPTY_ERRORS>>;
   saving: boolean;
   nextUid: () => number;
+  cmdInputRef: RefObject<HTMLInputElement | null>;
+  urlInputRef: RefObject<HTMLInputElement | null>;
 }) {
   const mutateKv = (key: "envRows" | "headerRows") => ({
     onAdd: () => setForm(p => ({ ...p, [key]: [...p[key], { uid: nextUid(), key: "", value: "", visible: false }] })),
@@ -381,6 +385,7 @@ function McpTransportFields({
         {/* 用户要求（2026-12-07）：Windows ↔ WSL 跨系统适配由服务端自动处理，不在弹窗中要求用户手动填写 WSL 覆盖命令。 */}
         <ModalFieldSlot label="启动命令" required error={errors.command} reserveError>
           <Input
+            ref={cmdInputRef}
             className="font-mono"
             spellCheck={false}
             autoComplete="off"
@@ -436,6 +441,7 @@ function McpTransportFields({
     <div className="flex flex-col gap-2.5">
       <ModalFieldSlot label="服务地址（URL）" required error={errors.url} reserveError>
         <Input
+          ref={urlInputRef}
           className="font-mono"
           spellCheck={false}
           autoComplete="off"
@@ -466,6 +472,11 @@ function McpTransportFields({
 
 export function McpEditModal({ open, mode, server = null, instances, existingIds, onSave, onClose }: McpEditModalProps) {
   const isEdit = mode === "edit" && Boolean(server);
+  const initialEditTransport: McpTransport = isEdit && (server?.transport === "http" || server?.transport === "sse") ? server.transport : "stdio";
+  const idInputRef = useRef<HTMLInputElement | null>(null);
+  const cmdInputRef = useRef<HTMLInputElement | null>(null);
+  const urlInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingEditFocusRef = useRef(false);
   const uidRef = useRef(1);
   const nextUid = () => {
     uidRef.current += 1;
@@ -480,12 +491,25 @@ export function McpEditModal({ open, mode, server = null, instances, existingIds
   useEffect(() => {
     if (!open) return;
     const init = buildInitialMcpForm(isEdit, server, instances, nextUid);
+    pendingEditFocusRef.current = isEdit;
     setForm(init);
     setInitialSig(mcpFormSignature(init));
     setErrors(EMPTY_ERRORS);
     setSaving(false);
     setConfirmDiscard(false);
   }, [instances, isEdit, open, server]);
+
+  useEffect(() => {
+    if (!open || !isEdit || !pendingEditFocusRef.current) return;
+    if (form.transport !== initialEditTransport) return;
+    pendingEditFocusRef.current = false;
+    const input = form.transport === "stdio" ? cmdInputRef.current : urlInputRef.current;
+    if (!input || input.disabled || document.activeElement === input) return;
+    const dialog = input.closest('[role="dialog"]');
+    if (document.activeElement === document.body || dialog?.contains(document.activeElement)) {
+      input.focus();
+    }
+  }, [form.transport, initialEditTransport, isEdit, open]);
 
   const dirty = open && initialSig !== "" && mcpFormSignature(form) !== initialSig;
   const requestClose = () => {
@@ -526,9 +550,19 @@ export function McpEditModal({ open, mode, server = null, instances, existingIds
 
   return (
     <>
+      {/*
+       * 用户要求（A27 / UIP-0269）：设置页弹窗表单控件交互须按 v0.1.3 基线对齐（桌面与手机/窄屏共用）。
+       * 新建态打开即自动聚焦首个「服务名称（ID）」输入框（显示 1px 内描边与输入光标），
+       * 编辑态按传输类型聚焦「启动命令」或「服务 URL 地址」输入框（对齐 mcp-modals.js:519-521）。
+       */}
       <ContainerDialog
         open={open}
         closeOnBackdropClick={false}
+        initialFocus={() => {
+          if (!isEdit) return idInputRef.current;
+          const target = initialEditTransport === "stdio" ? cmdInputRef.current : urlInputRef.current;
+          return target ?? false;
+        }}
         className="w-[min(640px,calc(100vw-32px))]"
         title={isEdit ? `编辑 MCP · ${server?.id ?? ""}` : "添加 MCP 服务"}
         description={isEdit ? "保存后将同步更新该服务当前已勾选且在线的实例原生配置。" : "填写统一规范配置，并勾选需要立即同步写入的会话实例。"}
@@ -555,6 +589,7 @@ export function McpEditModal({ open, mode, server = null, instances, existingIds
         <div className="flex flex-col gap-3">
           <ModalFieldSlot label="服务名称（ID）" required hint={isEdit ? "服务名称不可修改" : "仅支持字母、数字及 - _ . @"} error={errors.id} reserveError>
             <Input
+              ref={idInputRef}
               className="font-mono"
               spellCheck={false}
               autoComplete="off"
@@ -577,6 +612,12 @@ export function McpEditModal({ open, mode, server = null, instances, existingIds
               note="所有实例共用统一配置；点击「保存并同步」将把下方配置同步覆盖全部已开启且在线的实例。"
             />
           ) : null}
+          {/*
+           * 用户要求（A27 / UIP-0270）：经 v0.1.3 基线截图（S-desktop-SETTINGS-031-dark-main/baseline/element-01-mcp.png，
+           * 620px 弹窗内轨道 x=19..585 宽 567px、与上下输入框等宽且右侧留空约 135px）及基线源码
+           * （style.css:706,4732 .mcp-form-field > .ui-segmented）核实，传输类型分段控件在纵向 flex-col 槽位内保持默认 100% 拉伸宽度，
+           * 不得缩窄为 fit-content / self-start。
+           */}
           <ModalFieldSlot label="传输类型">
             <Segmented<McpTransport>
               ariaLabel="MCP 传输方式"
@@ -593,7 +634,16 @@ export function McpEditModal({ open, mode, server = null, instances, existingIds
               ]}
             />
           </ModalFieldSlot>
-          <McpTransportFields form={form} setForm={setForm} errors={errors} setErrors={setErrors} saving={saving} nextUid={nextUid} />
+          <McpTransportFields
+            form={form}
+            setForm={setForm}
+            errors={errors}
+            setErrors={setErrors}
+            saving={saving}
+            nextUid={nextUid}
+            cmdInputRef={cmdInputRef}
+            urlInputRef={urlInputRef}
+          />
           {!isEdit && instances.length > 0 ? (
             <TargetInstancesField
               label="创建后立即开启的实例"

@@ -6,7 +6,7 @@
 // - 监听 visibilitychange 暂停，pagehide / 关闭 / 卸载 / 互斥强制调 releaseVideoElement 释放 Range 连接并回调 onClose(lastTime)。
 
 import { Icon, Spinner, cn } from "@elves/ui";
-import { useLayoutEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { createPortal } from "react-dom";
 import { formatMediaTime } from "../../../../../assets/harness/format.js";
 import { MEDIA_LOAD_TIMEOUT_MS, VIDEO_PREVIEW_LOADING_DELAY_MS } from "./activeMediaRegistry";
@@ -125,6 +125,7 @@ function VideoLightboxOverlays({
           showCenterPlayOverlay ? "is-visible pointer-events-auto visible opacity-100" : "pointer-events-none invisible opacity-0",
         )}
       >
+        {/* 按 v0.1.3 基线还原（UIP-0296 / UIP-0373 / style.css:4373）：padding 精确为 0 0 0 2px，显式 p-0 清零按钮默认左右内边距防止中心播放三角偏左 3px（桌面与手机共用）。 */}
         <button
           type="button"
           disabled={!showCenterPlayOverlay}
@@ -135,9 +136,23 @@ function VideoLightboxOverlays({
             event.stopPropagation();
             onStartPlayback();
           }}
-          className="file-video-overlay-play video-no-poster-play grid h-[54px] w-[54px] cursor-pointer place-items-center rounded-full border-[1.5px] border-white/45 bg-black/56 pl-[2px] text-white shadow-[0_6px_20px_rgba(0,0,0,0.38)] backdrop-blur-[4px] transition-transform duration-150 hover:scale-105 hover:border-white/70 hover:bg-black/75"
+          className="file-video-overlay-play video-no-poster-play grid h-[54px] w-[54px] cursor-pointer place-items-center rounded-full border-[1.5px] border-white/45 bg-black/56 p-0 pl-[2px] text-white shadow-[0_6px_20px_rgba(0,0,0,0.38)] backdrop-blur-[4px] transition-transform duration-150 hover:scale-105 hover:border-white/70 hover:bg-black/75"
         >
-          <Icon name="play" size={22} />
+          {/* 按 v0.1.3 基线还原（UIP-0303 / attachments.js:90,314）：视频灯箱中心 22×22 播放覆盖图标使用实心三角路径 M8 5.5v13l10.5-6.5L8 5.5z（桌面与手机共用）。 */}
+          <svg
+            width={22}
+            height={22}
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth={1.6}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+            className="block shrink-0 p-0 m-0"
+          >
+            <path d="M8 5.5v13l10.5-6.5L8 5.5z" fill="currentColor" stroke="none" />
+          </svg>
         </button>
         {showNoPosterSurface ? (
           <span className="video-no-poster-chip" aria-hidden="true">
@@ -147,6 +162,65 @@ function VideoLightboxOverlays({
         ) : null}
       </div>
     </>
+  );
+}
+
+function VideoLightboxControlsBar({
+  controlsRef,
+  playBtnRef,
+  playLabel,
+  wantsPlayback,
+  currentTime,
+  duration,
+  hasSource,
+  onTogglePlayback,
+  onSeekInput,
+  onSeekChange,
+}: {
+  readonly controlsRef: React.RefObject<HTMLDivElement | null>;
+  readonly playBtnRef: React.RefObject<HTMLButtonElement | null>;
+  readonly playLabel: string;
+  readonly wantsPlayback: boolean;
+  readonly currentTime: number;
+  readonly duration: number;
+  readonly hasSource: boolean;
+  readonly onTogglePlayback: () => void;
+  readonly onSeekInput: (nextTime: number) => void;
+  readonly onSeekChange: (nextTime: number) => void;
+}) {
+  return (
+    /* 下方与画面严格等宽的自绘三段式控制栏：play/pause + range + time；<=760px 收紧列间距为 8px（UIP-0296 手机连带） */
+    <div ref={controlsRef} className="video-preview-controls mt-3 flex max-w-full min-w-0 shrink-0 flex-wrap items-center gap-x-3 gap-y-1 max-[760px]:gap-x-2">
+      <button
+        ref={playBtnRef}
+        type="button"
+        aria-label={playLabel}
+        title={playLabel}
+        onClick={onTogglePlayback}
+        className="video-preview-play elves-focus-ring inline-grid h-8 w-8 flex-none cursor-pointer place-items-center rounded-full border-0 bg-transparent p-0 text-[#ededed] hover:bg-white/15"
+      >
+        {/* 对齐 6072e9be6 conversation.css:920：全屏视频底栏播放/暂停图标固定 24px。 */}
+        <Icon name={wantsPlayback ? "pause" : "play"} size={24} />
+      </button>
+
+      <input
+        type="range"
+        className="video-preview-progress m-0 w-0 min-w-[min(48px,100%)] flex-1 border-0 bg-transparent p-0 accent-[var(--accent-solid)]"
+        aria-label="视频播放进度"
+        aria-valuetext={`${formatMediaTime(currentTime)} / ${formatMediaTime(duration)}`}
+        min={0}
+        max={duration || 1}
+        step={0.1}
+        value={Math.min(currentTime, duration || 1)}
+        disabled={!duration || !hasSource}
+        onInput={event => onSeekInput(Number(event.currentTarget.value))}
+        onChange={event => onSeekChange(Number(event.currentTarget.value))}
+      />
+
+      <span className="video-preview-time ml-auto flex-none text-right text-[0.78571rem] text-inherit tabular-nums">
+        {formatMediaTime(currentTime)} / {formatMediaTime(duration)}
+      </span>
+    </div>
   );
 }
 
@@ -172,13 +246,21 @@ export function SharedVideoLightbox({
   const playBtnRef = useRef<HTMLButtonElement | null>(null);
   const layoutHandleRef = useRef<ReturnType<typeof fitMediaPreview> | null>(null);
 
+  const dimWidth = dimensions && dimensions.width > 0 ? dimensions.width : 0;
+  const dimHeight = dimensions && dimensions.height > 0 ? dimensions.height : 0;
+  // 按 v0.1.3 基线还原（UIP-0297）：按宽高标量稳定 dimensions 引用，避免父组件重渲染传入新对象触发 useSharedVideoLifecycle 误执行 releaseVideoElement 清空播放源
+  const stableDimensions = useMemo<MediaPreviewDimensions | null>(
+    () => (dimWidth > 0 && dimHeight > 0 ? { width: dimWidth, height: dimHeight } : null),
+    [dimWidth, dimHeight],
+  );
+
   const ctrl = useSharedVideoController({
     open,
     src,
     poster,
     candidates: providedCandidates,
     initialTime,
-    dimensions,
+    dimensions: stableDimensions,
     loadDelayMs,
     loadTimeoutMs,
     onProbeFailure,
@@ -204,7 +286,19 @@ export function SharedVideoLightbox({
     const disposeDismiss = bindMediaPreviewDismiss(dialog, video, stage, ctrl.stopAndClose);
     playBtnRef.current?.focus({ preventScroll: true });
 
-    // 仅在文件阅读器全屏续播（autoplay=true）或带暂停定位（initialTime>0）时自动挂载源；普通消息封面严格延迟取流。
+    return () => {
+      disposeDismiss();
+      layout.dispose();
+      layoutHandleRef.current = null;
+      closeNativeModalDialog(dialog);
+    };
+  }, [ctrl.dimsRef, ctrl.safeRoutes, ctrl.stopAndClose, open]);
+
+  // 按 v0.1.3 基线还原（UIP-0297）：在 useSharedVideoController 内部 useEffect 完成状态重置与 closedRef 复位后再启动自动续播或元数据挂载，
+  // 防止 useLayoutEffect 抢先 startPlayback 后立即被 handleResetState 抹回 wantsPlayback=false / duration=0。
+  useEffect(() => {
+    if (!open || ctrl.safeRoutes.length === 0) return;
+    const video = videoRef.current;
     if (autoplay) {
       ctrl.startPlayback();
     } else if (initialTime > 0 && video && ctrl.safeRoutes[0]) {
@@ -214,14 +308,7 @@ export function SharedVideoLightbox({
       video.load();
       ctrl.setHasSource(true);
     }
-
-    return () => {
-      disposeDismiss();
-      layout.dispose();
-      layoutHandleRef.current = null;
-      closeNativeModalDialog(dialog);
-    };
-  }, [autoplay, ctrl.attemptedSourcesRef, ctrl.dimsRef, ctrl.safeRoutes, ctrl.setHasSource, ctrl.startPlayback, ctrl.stopAndClose, initialTime, open]);
+  }, [autoplay, ctrl.attemptedSourcesRef, ctrl.safePoster, ctrl.safeRoutes, ctrl.setHasSource, ctrl.startPlayback, initialTime, open, stableDimensions]);
 
   if (!open || ctrl.safeRoutes.length === 0 || typeof document === "undefined") return null;
 
@@ -366,57 +453,36 @@ export function SharedVideoLightbox({
           />
         </div>
 
-        {/* 下方与画面严格等宽的自绘三段式控制栏：play/pause + range + time */}
-        <div ref={controlsRef} className="video-preview-controls mt-3 flex max-w-full min-w-0 shrink-0 flex-wrap items-center gap-x-3 gap-y-1">
-          <button
-            ref={playBtnRef}
-            type="button"
-            aria-label={playLabel}
-            title={playLabel}
-            onClick={() => {
-              if (ctrl.wantsPlaybackRef.current) ctrl.pausePlayback();
-              else ctrl.startPlayback();
-            }}
-            className="video-preview-play elves-focus-ring inline-grid h-8 w-8 flex-none cursor-pointer place-items-center rounded-full border-0 bg-transparent p-0 text-[#ededed] hover:bg-white/15"
-          >
-            {/* 对齐 6072e9be6 conversation.css:920：全屏视频底栏播放/暂停图标固定 24px。 */}
-            <Icon name={ctrl.wantsPlayback ? "pause" : "play"} size={24} />
-          </button>
-
-          <input
-            type="range"
-            className="video-preview-progress m-0 w-0 min-w-[min(48px,100%)] flex-1 border-0 bg-transparent p-0 accent-[var(--accent-solid)]"
-            aria-label="视频播放进度"
-            aria-valuetext={`${formatMediaTime(ctrl.currentTime)} / ${formatMediaTime(ctrl.duration)}`}
-            min={0}
-            max={ctrl.duration || 1}
-            step={0.1}
-            value={Math.min(ctrl.currentTime, ctrl.duration || 1)}
-            disabled={!ctrl.duration || !ctrl.hasSource}
-            onInput={event => {
-              ctrl.seekingRef.current = true;
-              ctrl.setCurrentTime(Number(event.currentTarget.value));
-            }}
-            onChange={event => {
-              ctrl.seekingRef.current = false;
-              const target = Number(event.currentTarget.value);
-              const video = videoRef.current;
-              if (Number.isFinite(target) && video) {
-                ctrl.lastMediaTimeRef.current = target;
-                try {
-                  video.currentTime = target;
-                } catch {}
-                ctrl.setCurrentTime(target);
-                ctrl.clearRecoveryTimer();
-                if (ctrl.wantsPlaybackRef.current) ctrl.armRecovery();
-              }
-            }}
-          />
-
-          <span className="video-preview-time ml-auto flex-none text-right text-[0.78571rem] text-inherit tabular-nums">
-            {formatMediaTime(ctrl.currentTime)} / {formatMediaTime(ctrl.duration)}
-          </span>
-        </div>
+        <VideoLightboxControlsBar
+          controlsRef={controlsRef}
+          playBtnRef={playBtnRef}
+          playLabel={playLabel}
+          wantsPlayback={ctrl.wantsPlayback}
+          currentTime={ctrl.currentTime}
+          duration={ctrl.duration}
+          hasSource={ctrl.hasSource}
+          onTogglePlayback={() => {
+            if (ctrl.wantsPlaybackRef.current) ctrl.pausePlayback();
+            else ctrl.startPlayback();
+          }}
+          onSeekInput={nextTime => {
+            ctrl.seekingRef.current = true;
+            ctrl.setCurrentTime(nextTime);
+          }}
+          onSeekChange={target => {
+            ctrl.seekingRef.current = false;
+            const video = videoRef.current;
+            if (Number.isFinite(target) && video) {
+              ctrl.lastMediaTimeRef.current = target;
+              try {
+                video.currentTime = target;
+              } catch {}
+              ctrl.setCurrentTime(target);
+              ctrl.clearRecoveryTimer();
+              if (ctrl.wantsPlaybackRef.current) ctrl.armRecovery();
+            }
+          }}
+        />
 
         <figcaption className="image-preview-caption">{title}</figcaption>
       </div>

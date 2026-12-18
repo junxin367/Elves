@@ -1,5 +1,5 @@
 import { SkeletonBox, SkeletonLine } from "@elves/ui";
-import { REMOTE_PANEL_SURFACE_CLASS, REMOTE_SECTION_CLASS } from "./remoteAccessStyles";
+import { REMOTE_FRP_PRIMARY_ROW_CLASS, REMOTE_PANEL_SURFACE_CLASS, REMOTE_SECTION_CLASS } from "./remoteAccessStyles";
 
 /**
  * 远程会话配置页首屏整行纯骨架态（对齐 6072e9be6 单卡三段分区结构）：
@@ -54,7 +54,7 @@ export function RemoteAccessSkeleton() {
           <SkeletonBox width={148} height={24} rounded="pill" />
         </div>
 
-        <div className="mt-4 grid grid-cols-[minmax(180px,1fr)_minmax(180px,1fr)_80px_80px] gap-x-3 gap-y-3.5 max-[900px]:grid-cols-2">
+        <div className={`mt-4 ${REMOTE_FRP_PRIMARY_ROW_CLASS}`}>
           {["server", "token", "serverPort", "remotePort"].map(slot => (
             <div key={slot} className="flex flex-col gap-2">
               <SkeletonLine variant="sm" width={64} />

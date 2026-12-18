@@ -804,6 +804,8 @@ export interface FilterSidebarTreeParams {
   readonly pinnedSectionCollapsed?: boolean;
   readonly pinnedSectionLabel?: string;
   readonly pinnedSort?: SidebarSortOrder;
+  /** 项目视图各项目内会话排序模式（默认 updated_at，对齐旧基线 preferences.projects） */
+  readonly projectsSort?: SidebarSortOrder;
   readonly deduplicatePinnedFromProjects?: boolean;
 }
 
@@ -874,6 +876,7 @@ export function filterAndFlattenSidebar(params: FilterSidebarTreeParams): Prepar
     pinnedSectionCollapsed = false,
     pinnedSectionLabel = "置顶",
     pinnedSort = "manual",
+    projectsSort = "updated_at",
     deduplicatePinnedFromProjects = true,
   } = params;
 
@@ -922,9 +925,12 @@ export function filterAndFlattenSidebar(params: FilterSidebarTreeParams): Prepar
     const shouldKeepGroup = matchedThreads.length > 0 || (projectInstanceVisible && (queryLower.length === 0 || projectTitleMatched));
     if (!shouldKeepGroup) continue;
 
+    // 按 v0.1.3 基线还原（UIP-0094）：项目视图项目内会话按 projectsSort（默认 updated_at）降序混排，不再按后端实例分组顺序直出。
+    const sortedThreads = sortSidebarThreads(matchedThreads, projectsSort);
+
     scopedGroups.push({
       ...group,
-      threads: matchedThreads,
+      threads: sortedThreads,
     });
   }
 
@@ -1329,6 +1335,8 @@ export interface BuildProjectMenuParams {
   readonly platform: ShellPlatform;
   /** 本机桌面可写工作区是否显示「在资源管理器中打开」（open-in.js:649 / sidebar/list.js:206） */
   readonly canOpenInExplorer?: boolean;
+  /** 项目缺少可用目录时禁用「在资源管理器中打开」但不隐藏该项（对齐 open-in.js:524） */
+  readonly openInExplorerDisabled?: boolean;
   /** 本机桌面工作区是否具备在资源管理器/本地应用打开目录的能力 */
   readonly canOpenInLocalApp?: boolean;
   /** 是否显示「刷新项目」操作 */
@@ -1378,16 +1386,15 @@ export function buildProjectContextMenuItems(params: BuildProjectMenuParams): re
     });
   }
 
+  // 按 v0.1.3 基线还原（UIP-0099 / UIP-0100）：本机桌面项目右键第 3 项为「在资源管理器中打开」，与前两项间不插分隔线（保留 UIP-0101 移除项目上方分隔线，总宽 168px / 总高 147px）。
   if (params.platform === "desktop" && params.canOpenInExplorer === true && params.readOnly !== true) {
     items.push({
       id: "open-in-explorer",
       label: "在资源管理器中打开",
       icon: "folder",
-      separatorBefore: params.canAddFolder !== true,
+      disabled: params.openInExplorerDisabled === true,
     });
-  }
-
-  if (params.platform === "desktop" && params.canOpenInLocalApp === true && params.readOnly !== true) {
+  } else if (params.platform === "desktop" && params.canOpenInLocalApp === true && params.readOnly !== true) {
     items.push({
       id: "open-in-local",
       label: "在本地应用打开",

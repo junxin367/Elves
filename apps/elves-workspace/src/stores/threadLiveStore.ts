@@ -647,6 +647,13 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
           candidateThread[key] = value;
         }
       }
+      // 外部占用释放后服务端不再下发 externalHolders / readOnlyReason 字段；显式清除旧缓存防下次占用时残留过期进程清单。
+      if (rawThreadPatch.externalWriter === false && rawThreadPatch.externalHolders === undefined) {
+        delete candidateThread.externalHolders;
+      }
+      if (rawThreadPatch.readOnly === false && rawThreadPatch.readOnlyReason === undefined) {
+        delete candidateThread.readOnlyReason;
+      }
       candidateThread.id = threadId;
 
       // 用户要求：对齐线上效果，协议规则以旧模块为准；

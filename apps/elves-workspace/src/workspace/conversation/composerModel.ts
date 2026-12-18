@@ -235,13 +235,19 @@ export function adaptDraftForProjectSwitch(draft: NewChatDraftSlot, nextProjectI
   };
 }
 
+// 按 v0.1.3 基线还原（UIP-0205）：会话输入区默认过滤 minimal（Codex 仅列 5 档：轻度/中/高/极高/Max），提示词优化等需沿用目录的入口可显式传 allowMinimal: true。
 export function resolveComposerReasoningEffortOptions(
   model: ComposerModelCapability | null | undefined,
-  options: { readonly allowUltra?: boolean } = {},
+  options: { readonly allowUltra?: boolean; readonly allowMinimal?: boolean } = {},
 ): ReasoningEffortOption[] {
   const modelId = model?.id ?? "";
   const supported = resolveSupportedReasoningEfforts(modelId, model?.supportedReasoningEfforts);
-  const filtered = options.allowUltra === false ? supported.filter(level => level !== "ultra") : supported;
+  const filtered = supported.filter(level => {
+    const normalized = level.trim().toLowerCase();
+    if (options.allowMinimal !== true && normalized === "minimal") return false;
+    if (options.allowUltra === false && normalized === "ultra") return false;
+    return true;
+  });
   return filtered.map(value => ({ value, label: formatReasoningEffortLabel(value) }));
 }
 

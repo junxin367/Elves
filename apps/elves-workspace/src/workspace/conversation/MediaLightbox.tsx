@@ -2,12 +2,20 @@
 // - MediaLightbox 直接委托 SharedImageLightbox（透明 #000b 无白框/无棋盘格/无底栏胶囊/无下载钮/完整缩放与右键复制）；
 // - VideoLightbox 直接委托 SharedVideoLightbox（透明 #000b 无原生 controls、等宽自绘 3 控件栏、延迟取流与方案 A/C）；
 // - MessageMediaStrip 彻底禁止正文内联 <video>，按 V-02 还原 150px/120px bg-side/text-fg 防撑宽卡片，
-//   按 I-04/I-05 改为 items-start justify-end + 加载占位态 + 图片右键「复制图片」。
+//   按 v0.1.3 基线还原（UIP-0153、UIP-0154、UIP-0155）保持单行横向滚动（flex-nowrap / justify-start / overflow-x-auto / overflow-y-hidden）+ 加载占位态 + 图片右键「复制图片」。
 
 import { Icon, cn } from "@elves/ui";
 import { useCallback, useState } from "react";
 import { SharedImageLightbox, SharedVideoLightbox, useImageContextMenu } from "../media";
+import { deriveMediaFileName } from "../workspaceViewProjectors";
 import type { TranscriptMediaAsset } from "./conversationCoreModel";
+
+function resolveImageAssetAlt(asset: TranscriptMediaAsset | null | undefined): string | undefined {
+  if (!asset) return undefined;
+  const explicit = asset.alt?.trim() || asset.name?.trim();
+  if (explicit && explicit !== "图片附件") return explicit;
+  return deriveMediaFileName(asset.source) || explicit || undefined;
+}
 
 export interface MediaLightboxProps {
   readonly open: boolean;
@@ -35,7 +43,7 @@ export function MediaLightbox({
   open,
   onOpenChange,
   src,
-  alt = "预览图片",
+  alt,
   items,
   activeIndex = 0,
   onActiveIndexChange,
@@ -48,7 +56,8 @@ export function MediaLightbox({
   const imageItems = (items ?? []).filter(item => item.kind === "image" && Boolean(item.url));
   const currentItem = imageItems[activeIndex] ?? null;
   const effectiveSrc = currentItem?.url || src;
-  const effectiveAlt = currentItem?.alt || alt;
+  // 按 v0.1.3 基线还原（UIP-0156、UIP-0294）：灯箱优先透传提取到的文件名，避免退化为硬编码「图片附件」或覆盖下层基线兜底
+  const effectiveAlt = resolveImageAssetAlt(currentItem) || alt;
   const effectiveIsDiagram = isDiagram || isFlowchart;
 
   return (
@@ -149,8 +158,10 @@ function MessageVideoCard({ asset, onOpen }: { readonly asset: TranscriptMediaAs
           <Icon name="play" size={14} />
         </span>
       </span>
-      {/* w-0 min-w-full 防止长文件名撑宽 9:16 竖屏视频卡片 */}
-      <span className="message-video-name block w-0 min-w-full truncate bg-side px-2 py-[5px] text-left text-[0.78571rem] text-fg">{title}</span>
+      {/* w-0 min-w-full 防止长文件名撑宽 9:16 竖屏视频卡片；按 v0.1.3 基线还原（style.css:2418）：手机端 <=760px 同步收紧左右内边距为 6px（5px 6px） */}
+      <span className="message-video-name block w-0 min-w-full truncate bg-side px-2 py-[5px] max-[760px]:px-1.5 text-left text-[0.78571rem] text-fg">
+        {title}
+      </span>
     </button>
   );
 }
@@ -171,12 +182,13 @@ function MessageImageThumb({
   readonly onContextMenu: (event: React.MouseEvent<HTMLElement>, imgEl: HTMLImageElement | null) => void;
 }) {
   const [loaded, setLoaded] = useState(false);
+  const imageLabel = resolveImageAssetAlt(asset) || "图片附件";
 
   if (failed) {
     return (
       <button
         type="button"
-        aria-label={`重新加载图片：${asset.alt || "图片附件"}`}
+        aria-label={`重新加载图片：${imageLabel}`}
         onClick={() => {
           setLoaded(false);
           onRetry();
@@ -193,7 +205,7 @@ function MessageImageThumb({
     <button
       type="button"
       data-role="message-image-thumb"
-      aria-label={asset.alt ? `预览图片：${asset.alt}` : "预览图片"}
+      aria-label={imageLabel ? `预览图片：${imageLabel}` : "预览图片"}
       onClick={onOpen}
       onContextMenu={event => {
         const imgEl = event.currentTarget.querySelector("img");
@@ -215,7 +227,7 @@ function MessageImageThumb({
       <img
         src={asset.url}
         data-original-src={asset.url}
-        alt={asset.alt || "图片附件"}
+        alt={imageLabel}
         loading="lazy"
         decoding="async"
         onLoad={event => {
@@ -229,8 +241,10 @@ function MessageImageThumb({
 }
 
 /**
- * 用户消息第 1 层媒体展示（.user-attachments，对齐 items.js:59 & media.js:74,211,696,762 & conversation.css:840-902）：
- * - 用户要求已发送用户消息图片/视频与文件胶囊分属独立层，items-start justify-end 顶对齐，图片 PC 80×80px / 手机 50×50px；
+ * 用户消息第 1 层媒体展示（.user-attachments，对齐 items.js:59 & media.js:74,211,696,762 & style.css:2335-2336）：
+ * - 用户要求已发送用户消息图片/视频与文件胶囊分属独立层；按 v0.1.3 基线还原（UIP-0153、UIP-0154、UIP-0155）：
+ *   容器保持单行横向滚动（flex-nowrap、justify-start、overflow-x-auto、overflow-y-hidden、overscroll-x-contain、min-w-0），
+ *   整体右对齐由外层 .user-message（items-end）承担，图片 PC 80×80px / 手机 50×50px；
  * - 正文严格禁止内联创建 <video>，视频统一渲染为封面卡片（PC <=150px、手机 <=120px，bg-side/text-fg，w-0 min-w-full 防撑宽），
  *   点击打开共享全屏视频灯箱 #video-preview-dialog；
  * - 图片缩略图挂载统一右键「复制图片」并阻断冒泡，避免被外层消息气泡右键菜单劫持；
@@ -281,7 +295,14 @@ export function MessageMediaStrip({
 
   return (
     <>
-      <div data-role="message-media-strip" className={cn("user-attachments flex max-w-full flex-wrap items-start justify-end gap-2", className)}>
+      <div
+        data-role="message-media-strip"
+        // 按 v0.1.3 基线还原（UIP-0153、UIP-0154、UIP-0155）：.user-attachments 恢复 flex-nowrap、justify-start、overflow-x: auto、overflow-y: hidden（桌面与手机共用）
+        className={cn(
+          "user-attachments flex min-w-0 max-w-full flex-nowrap items-start justify-start gap-2 overflow-x-auto overflow-y-hidden overscroll-x-contain [scrollbar-width:thin]",
+          className,
+        )}
+      >
         {media.map(asset => {
           if (asset.kind === "video") {
             return <MessageVideoCard key={asset.id} asset={asset} onOpen={handleOpenVideo} />;
@@ -338,7 +359,7 @@ export function MessageMediaStrip({
             if (!nextOpen) setFallbackImage(null);
           }}
           src={fallbackImage.url}
-          alt={fallbackImage.alt || "图片附件"}
+          alt={resolveImageAssetAlt(fallbackImage) || "图片附件"}
           isDesktopClient={isDesktopClient}
           isAndroidContainer={isAndroidContainer}
         />

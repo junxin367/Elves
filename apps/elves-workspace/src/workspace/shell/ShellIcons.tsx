@@ -52,6 +52,8 @@ export function SessionStatusIndicator({ status, className }: SessionStatusIndic
 
   let glyph: ReactNode = null;
   let colorClass = "text-muted";
+  // 按 v0.1.3 基线还原（UIP-0071）：外盒按状态匹配图形尺寸（运行/占用/等待/后台/定时 12px×12px、异常 14px×14px、未读 6px×6px），桌面与手机抽屉共用。
+  let boxClass = "h-[12px] w-[12px]";
 
   switch (status.state) {
     case "occupied":
@@ -72,12 +74,14 @@ export function SessionStatusIndicator({ status, className }: SessionStatusIndic
       break;
     case "error":
       colorClass = "text-danger";
+      boxClass = "h-[14px] w-[14px]";
       glyph = <Icon name="alertTriangle" size={14} />;
       break;
     case "unread":
       // 对齐 6072e9be6 layout.css:235：侧栏未读指示固定 6px 蓝点 #3076df，不随黑白强调色变灰/变白。
       colorClass = "text-[#3076df]";
-      glyph = <span aria-hidden="true" data-icon="unreadDot" className="block h-1.5 w-1.5 shrink-0 rounded-full bg-current p-0 m-0" />;
+      boxClass = "h-[6px] w-[6px] rounded-[50%]";
+      glyph = <span aria-hidden="true" data-icon="unreadDot" className="block h-[6px] w-[6px] shrink-0 rounded-full bg-current p-0 m-0" />;
       break;
     case "background":
       colorClass = "text-status-background";
@@ -96,7 +100,7 @@ export function SessionStatusIndicator({ status, className }: SessionStatusIndic
         aria-label={status.ariaLabel}
         data-session-status={status.state}
         data-comet-active={status.usesCometAnimation ? "true" : "false"}
-        className={cn("inline-flex h-4 w-4 shrink-0 items-center justify-center", colorClass, className)}
+        className={cn("inline-flex shrink-0 items-center justify-center", boxClass, colorClass, className)}
       >
         {glyph}
       </span>

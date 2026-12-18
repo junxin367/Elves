@@ -1,6 +1,6 @@
-import { ContextMenu, type ContextMenuItem, type ContextMenuPoint, Icon, cn, showToast } from "@elves/ui";
+import { ContextMenu, type ContextMenuItem, type ContextMenuPoint, Icon, cn } from "@elves/ui";
 import { type MouseEvent, useCallback, useMemo, useRef, useState } from "react";
-import { type CopyImageResult, MarkdownView, type RemoteImageAssetLike, type RemoteVideoAssetLike } from "../../engines/markdown";
+import { MarkdownView, type RemoteImageAssetLike, type RemoteVideoAssetLike } from "../../engines/markdown";
 import { VirtualizedTranscript } from "../../engines/virtual";
 import { ConversationDockStage } from "./ConversationDockStage";
 import {
@@ -16,12 +16,12 @@ import {
   ConversationDefaultEmptyState,
   PreservedReceiptsFooter,
   SubagentMetaHeader,
+  notifyCopyImageStatus,
   useConversationDockController,
   useConversationPaneInteractions,
 } from "./ConversationPaneHelpers";
 import {
   type ConversationPaneIdentity,
-  type TopQuoteCard,
   type TranscriptItem,
   collapseTranscriptRetryErrorItems,
   formatReasoningEffortLabel,
@@ -32,86 +32,17 @@ import { GoalBannerCard } from "./GoalBannerCard";
 import { MediaLightbox, VideoLightbox } from "./MediaLightbox";
 import type { PromptSubmitPayload } from "./PromptComposer";
 import { QuoteSelectionToolbar } from "./QuoteSelectionToolbar";
+import { StaticUserQuotesBar } from "./StaticUserQuotesBar";
 import {
   type ExtendedTranscriptItem,
   collectUserFileCapsules,
   evaluateMessageContextMenuEvent,
   readSelectionWithinNode,
   resolveMarkdownVideoTarget,
-  resolveQuoteIconMeta,
-  resolveStaticQuoteDisplayText,
 } from "./UserMessageLayers";
 import { UserMessageNavRail } from "./UserMessageNavRail";
 
 export type { ConversationPaneProps, MessageQuoteSelectionPayload } from "./conversationPaneTypes";
-
-const DEFAULT_COPY_IMAGE_STATUS = (res: CopyImageResult) => {
-  showToast(res.message, { variant: res.ok ? "default" : "danger" });
-};
-
-/**
- * 用户消息第 3 层：静态引用胶囊条（.message-quotes-bar，对齐 quotes/render.js:2,23 & conversation.css:1674）：
- * - 严格静态、无任何展开交互；独立位于 .user-bubble 正上方，兼顾空正文仅引用不产生空气泡，编辑态隐藏由编辑框接管；
- * - 8px 圆角、28px 高度、4px 8px 内边距、14px 语义色图标 + 去除来源/角色描述的单行省略内容；
- * - 桌面端最大宽 200px（与上方文件胶囊对齐），手机 <=760px 收紧至 140px。
- */
-function StaticUserQuotesBar({
-  quotes,
-  onJumpToQuoteSource,
-}: {
-  readonly quotes: readonly TopQuoteCard[];
-  readonly onJumpToQuoteSource?: (quote: TopQuoteCard) => void;
-}) {
-  if (quotes.length === 0) return null;
-  const isSingle = quotes.length === 1;
-  return (
-    <div
-      data-role="message-quotes-strip"
-      data-quote-count={quotes.length}
-      className={cn(
-        "message-quotes-bar flex max-w-full items-center gap-1.5",
-        isSingle ? "is-single max-w-[200px] max-[760px]:max-w-[140px]" : "is-multi flex-wrap justify-end max-w-[520px]",
-      )}
-    >
-      {quotes.map(quote => {
-        const iconMeta = resolveQuoteIconMeta(quote);
-        const displayLabel = resolveStaticQuoteDisplayText(quote);
-        const canJump = Boolean(onJumpToQuoteSource);
-        const pillClass = cn(
-          "message-quote-pill message-quote-chip elves-focus-ring inline-flex min-h-[28px] max-w-[min(100%,200px)] max-[760px]:max-w-[140px] items-center gap-1.5 rounded-[8px] border border-line bg-[color-mix(in_srgb,var(--text)_4%,var(--composer-bg,var(--side)))] px-2 py-1 text-left text-[length:var(--control-font-size-sm,12px)] leading-[1.35] text-fg select-none [-webkit-user-select:none]",
-          canJump &&
-            "cursor-pointer hover:border-[color-mix(in_srgb,var(--text)_24%,var(--line))] hover:bg-[color-mix(in_srgb,var(--text)_7%,var(--composer-bg,var(--side)))]",
-        );
-        const inner = (
-          <>
-            <Icon name={iconMeta.name} size={14} className={cn("message-quote-icon shrink-0", iconMeta.colorClass)} />
-            <span className={cn("message-quote-label min-w-0 truncate font-medium text-fg", quote.sourcePath && "is-mono font-mono")}>{displayLabel}</span>
-          </>
-        );
-        if (canJump) {
-          return (
-            <button
-              key={quote.id}
-              type="button"
-              data-role="static-quote-pill"
-              data-quote-kind={quote.kind}
-              aria-label={`定位引用：${displayLabel}`}
-              onClick={() => onJumpToQuoteSource?.(quote)}
-              className={pillClass}
-            >
-              {inner}
-            </button>
-          );
-        }
-        return (
-          <span key={quote.id} data-role="static-quote-pill" data-quote-kind={quote.kind} className={pillClass}>
-            {inner}
-          </span>
-        );
-      })}
-    </div>
-  );
-}
 
 function MessageTextBubble({ rowProps, isUser }: { readonly rowProps: MessageRowProps; readonly isUser: boolean }) {
   const { item } = rowProps;
@@ -139,13 +70,14 @@ function MessageTextBubble({ rowProps, isUser }: { readonly rowProps: MessageRow
       data-role={isUser ? "user-bubble" : "assistant-body"}
       onClick={handleBubbleClick}
       className={cn(
-        "min-w-0 max-w-full text-[length:var(--font-size,14px)] text-fg select-text",
+        "max-w-full text-[length:var(--font-size,14px)] text-fg select-text",
         // 用户要求（6072e9be6:conversation.css:14,18,381,839,943）：
         // 用户气泡无边框，桌面 max-w 85%、手机 95%，18px 圆角、12px 18px 内边距、whitespace-pre-wrap 与 1.625 行高；
         // 助手正文行高 1.625，手机端 0.92857rem，且末段由 markdown.css 清零下边距，确保操作栏紧贴正文无偏移。
+        // 按 v0.1.3 基线还原（UIP-0139、UIP-0140、UIP-0141、UIP-0142）：桌面与手机正文及气泡统一 overflow-wrap: anywhere；.user-bubble 保持 min-width: auto，仅助手 .markdown 设 min-w-0。
         isUser
-          ? "user-bubble max-w-[85%] max-[760px]:max-w-[95%] rounded-[18px] bg-[var(--user-message-bg)] px-[18px] py-[12px] whitespace-pre-wrap break-words leading-[1.625] text-[color:var(--user-message-text)]"
-          : "markdown w-full break-words leading-[1.625] max-[760px]:text-[0.92857rem]",
+          ? "user-bubble max-w-[85%] max-[760px]:max-w-[95%] rounded-[18px] bg-[var(--user-message-bg)] px-[18px] py-[12px] whitespace-pre-wrap [overflow-wrap:anywhere] leading-[1.625] text-[color:var(--user-message-text)]"
+          : "markdown min-w-0 w-full [overflow-wrap:anywhere] leading-[1.625] max-[760px]:text-[0.92857rem]",
       )}
     >
       {/* 用户要求（user-content.js:212 & conversation.css:31）：无底框行内 Skill 标签统一到三端用户气泡；有效路径支持点击打开 SKILL.md */}
@@ -164,7 +96,7 @@ function MessageTextBubble({ rowProps, isUser }: { readonly rowProps: MessageRow
           remoteImages={remoteImages}
           remoteVideos={remoteVideos}
           onPreviewMedia={rowProps.onPreviewMarkdownMedia}
-          onCopyImageStatus={rowProps.onCopyImageStatus ?? DEFAULT_COPY_IMAGE_STATUS}
+          onCopyImageStatus={rowProps.onCopyImageStatus ?? notifyCopyImageStatus}
           onOpenFileLink={rowProps.onOpenFileLink}
           onOpenBrowser={rowProps.onOpenBrowser}
           getFileMenuOptions={rowProps.getFileMenuOptions}
@@ -592,7 +524,6 @@ export function ConversationPane(props: ConversationPaneProps) {
     models = [],
     selectedModelId = "",
     reasoningEffort = "",
-    instanceDisplayName,
     activeGoal = null,
     isDesktopClient = false,
     isAndroidContainer = false,
@@ -664,10 +595,12 @@ export function ConversationPane(props: ConversationPaneProps) {
       data-readonly={pane.capabilities.readOnly ? "true" : "false"}
       className={cn("conversation-pane flex h-full min-h-0 w-full min-w-0 flex-1 flex-col bg-bg text-fg", className)}
     >
+      {/* 按 v0.1.3 基线还原（UIP-0362）：向只读子智能体 36px 元信息条传递真实实例 backend 与模型/思考深度，无模型时不填充伪文案。 */}
       {pane.paneKind === "subagent" ? (
         <SubagentMetaHeader
-          instanceLabel={instanceDisplayName || pane.backend}
-          modelLabel={selectedModel?.displayName || selectedModelId || "默认模型"}
+          backend={pane.backend}
+          modelId={selectedModelId}
+          modelLabel={selectedModel?.displayName || selectedModelId}
           effortLabel={formatReasoningEffortLabel(reasoningEffort)}
         />
       ) : null}

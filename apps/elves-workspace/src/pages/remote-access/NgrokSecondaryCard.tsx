@@ -21,7 +21,7 @@ export interface NgrokSecondaryCardProps {
 
 /**
  * ngrok 第二线路区域（仅在查看 zrok 主链路时作为「公网入口」底部分隔区展示，严格对齐 6072e9be6 remote-access.js）：
- * - 顶部分隔线使用虚线，开关旁展示基线状态文字（已启用/已停用）；
+ * - 顶部分隔线使用虚线，开关仅展示纯 Switch 控件（不附加「已启用/已停用」状态文字）；
  * - 关闭时仅保留标题与开关，不额外展示说明文案、状态徽章或 Token 输入，停用时保留已保存 Token；
  * - 启用后展开 ngrok Token 遮挡输入（带显隐与复制）与「保存并测试」锁宽按钮，状态提示沿用基线常规灰色（仅异常报红，ready 不错变绿）。
  */
@@ -54,32 +54,32 @@ export function NgrokSecondaryCard({
   // 对齐线上基线：ngrok 提示文字常态与已连接态均使用常规灰色 text-muted，仅错误态使用危险红。
   const hintToneClass = webEnabled && ngrokStatus?.state === "error" ? "text-danger" : "text-muted";
 
+  // 按 v0.1.3 基线还原（UIP-0048）：仅顶边 1px dashed var(--line)，右/下/左边 0px none，区块高 37px（跳过 Preflight 时禁用四边 border-dashed，防止触发默认 3px 虚线框）。
   return (
-    <div aria-labelledby="remote-ngrok-heading" className="mt-[18px] flex flex-col gap-3 border-t border-dashed border-line pt-4">
+    <div aria-labelledby="remote-ngrok-heading" className="mt-[18px] flex flex-col gap-3 pt-4 [border-top:1px_dashed_var(--line)]">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <label id="remote-ngrok-heading" htmlFor="remote-ngrok-token" className="text-[0.9rem] font-semibold leading-[1.35] text-fg">
           ngrok 第二线路
         </label>
 
-        <div className="inline-flex items-center gap-2">
-          <span className="text-[0.82rem] text-muted">{ngrokEnabled ? "已启用" : "已停用"}</span>
-          <Switch
-            checked={ngrokEnabled}
-            disabled={busy}
-            loading={activeAction === "toggleNgrok"}
-            aria-label="启用 ngrok 第二线路"
-            onCheckedChange={onToggleNgrok}
-          />
-        </div>
+        {/* 用户要求：远程会话页开关仅保留纯 Switch 控件，不显示「已启用/已停用」状态文字。 */}
+        <Switch
+          checked={ngrokEnabled}
+          disabled={busy}
+          loading={activeAction === "toggleNgrok"}
+          aria-label="启用 ngrok 第二线路"
+          onCheckedChange={onToggleNgrok}
+        />
       </div>
 
       {ngrokEnabled ? (
         <div className="flex flex-col gap-2">
-          <div className="flex items-center gap-2.5 max-[760px]:flex-wrap">
+          {/* 按 v0.1.3 基线还原窄屏分支（UIP-0048 连带，style.css:359,423-429）：.remote-access-key-row 在 <=760px 下不折行，输入框 flex-1 与按钮保持同行 */}
+          <div className="flex min-w-0 items-center gap-2.5">
             <SecretActionInput
               id="remote-ngrok-token"
               secretLabel="ngrok Token"
-              className="min-w-[180px] flex-1 max-[760px]:basis-full"
+              className="flex-1"
               minLength={20}
               maxLength={512}
               value={ngrokToken}

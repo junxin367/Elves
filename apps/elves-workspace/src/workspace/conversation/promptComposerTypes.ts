@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import type { MutableRefObject, ReactNode } from "react";
 import type { NewChatInstanceOption, NewChatProjectOption, PendingReceiptItem } from "./ComposerBanners";
 import type { ComposerMetricsSnapshot, ContextWindowUsageInput, ExternalQuotaSummary } from "./ComposerFooterBar";
 import type {
@@ -134,6 +134,8 @@ export interface PromptComposerProps {
   readonly onClearScheduledAt?: () => void;
   readonly onSetScheduledAt?: (ms: number | null) => void;
   readonly onEditorSnapshotSync?: (snapshot: PromptEditorDocSnapshot) => void;
+  /** 可选暴露底层 ProseMirror 编辑器句柄，供划词行内引用/文件提及单事务原位插入与回焦 */
+  readonly editorHandleRef?: MutableRefObject<PromptEditorHandle | null>;
   readonly models?: readonly ComposerModelCapability[];
   readonly selectedModelId?: string;
   readonly onModelChange?: (modelId: string) => void;
@@ -169,6 +171,9 @@ export interface PromptComposerProps {
   readonly externalWriter?: boolean;
   readonly externalWriterDescription?: string;
   readonly canReleaseExternalWriter?: boolean;
+  readonly externalWriterReleaseConfirmDescription?: string;
+  readonly externalWriterButtonVariant?: "text" | "secondary";
+  readonly semanticIds?: boolean;
   readonly externalWriterRetrying?: boolean;
   readonly externalWriterReleasing?: boolean;
   readonly onRetryExternalWriter?: () => void;

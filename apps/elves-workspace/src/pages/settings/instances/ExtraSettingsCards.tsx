@@ -157,15 +157,30 @@ function ExtraIntegerRow({
   // 用户要求自动压缩阈值三端统一用百分比输入（50～98%）且不展示输入框左侧预览；
   // 上下文大小三端统一按各自配置回显，未配置时输入框保持留空并显示 placeholder，仅在存在 cliPreview 时于左侧显示当前状态；
   // 设置页全部定宽表单 Input 桌面端统一为 120px，并按 360px～760px 视口连续线性收缩（120px→90px）。
+  // 按 v0.1.3 基线还原（UIP-0252）：上下文大小左侧 cliPreview 继承界面无衬线字体（0.85714rem + tabular-nums，移除 font-mono）；
+  // 带预览或单位的数值行桌面端使用 10px 间距与 max-w-[65%] 靠右对齐，手机端（<=760px）切纵向堆叠、控件区全宽折行双端对齐且预览允许 anywhere 换行（对齐 baseline style.css:3666-3667,4079-4082）。
   const showCliPreview = Boolean(option.cliPreview && option.id !== "autoCompactThreshold");
+  const hasMeta = Boolean(showCliPreview || unit);
   return (
     <SettingRow
       title={option.label}
       description={option.description}
+      stackOnNarrow={hasMeta}
+      controlClassName={hasMeta ? "min-w-0 max-w-[65%] max-[760px]:max-w-full" : undefined}
       control={
-        <div className="flex flex-wrap items-center justify-end gap-2 max-[760px]:justify-start">
+        <div
+          className={cn(
+            "flex min-w-0 items-center justify-end",
+            hasMeta
+              ? "gap-[10px] max-[760px]:w-full max-[760px]:flex-wrap max-[760px]:justify-between max-[760px]:gap-x-[10px] max-[760px]:gap-y-[6px]"
+              : "gap-1.5",
+          )}
+        >
           {showCliPreview ? (
-            <span title={option.cliPreview} className="max-w-[180px] truncate font-mono text-[length:var(--code-font-size,12px)] text-muted">
+            <span
+              title={option.cliPreview}
+              className="min-w-0 truncate text-[0.85714rem] tabular-nums text-muted max-[760px]:overflow-visible max-[760px]:whitespace-normal max-[760px]:[overflow-wrap:anywhere]"
+            >
               {option.cliPreview}
             </span>
           ) : null}
@@ -671,6 +686,7 @@ export function ExtraSettingsCards({
   onValidationError = () => {},
 }: ExtraSettingsCardsProps) {
   const [promptSession, setPromptSession] = useState<PromptEditorSession | null>(null);
+  const [promptOpen, setPromptOpen] = useState<boolean>(false);
   const extras = record.extraSettings ?? [];
 
   const grouped = useMemo(() => {
@@ -709,11 +725,12 @@ export function ExtraSettingsCards({
         identity: recordIdentity,
         instanceId,
       });
+      setPromptOpen(true);
     },
   };
 
   const getPromptBlock = () => {
-    if (!promptSession) return "";
+    if (!promptOpen || !promptSession) return "";
     if (!canReadPrompt || instanceId !== promptSession.instanceId || recordIdentity !== promptSession.identity)
       return "实例、服务或授权已变化，请重新打开设置。";
     const raw = record.settings[promptSession.option.id];
@@ -763,10 +780,11 @@ export function ExtraSettingsCards({
       <SectionFootHint>项目设置、启动参数和组织策略仍按原生优先级生效。</SectionFootHint>
 
       {/* 用户要求按实例在弹窗设置压缩提示词。恢复默认待保存后才移除覆盖，写入使用打开时的两个版本（revision + preferenceRevision）。 */}
+      {/* 按 v0.1.3 基线还原（UIP-0256）：关闭时仅将 promptOpen 置 false 而保留 promptSession，确保 165ms 退场过渡期间 defaultValue 与标题不被清空。 */}
       <SettingsPromptDialog
-        open={Boolean(promptSession)}
+        open={promptOpen && Boolean(promptSession)}
         onOpenChange={open => {
-          if (!open) setPromptSession(null);
+          if (!open) setPromptOpen(false);
         }}
         title={promptSession?.option.label ?? "压缩提示词"}
         value={promptSession?.initialValue ?? null}

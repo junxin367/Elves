@@ -21,7 +21,7 @@ export interface CoreConfigCardProps {
 /**
  * 远程会话分区 1——「远程会话网页」（严格对齐 6072e9be6 remote-access.js）：
  * - 位于单卡顶部分区，头部在 <=760px 竖排换行保证副文案全宽展开；
- * - 网页启用开关与设备授权有效期开关均展示基线状态文字（已启用/已停用、已开启/已关闭）；
+ * - 网页启用开关与设备授权有效期开关仅展示纯 Switch 控件（不附加「已启用/已停用」「已开启/已关闭」状态文字）；
  * - 独立端口不显示多余静态说明，设备授权有效期开启时为纯数字输入（标题已注明单位「小时」），错误提示为无边框红字。
  */
 export function CoreConfigCard({
@@ -53,16 +53,14 @@ export function CoreConfigCard({
         </div>
 
         <div className="flex shrink-0 flex-wrap items-center gap-3">
-          <div className="inline-flex items-center gap-2">
-            <span className="text-[0.82rem] text-muted">{settings.enabled ? "已启用" : "已停用"}</span>
-            <Switch
-              checked={settings.enabled}
-              disabled={busy}
-              loading={activeAction === "toggleWeb"}
-              aria-label="启用远程会话网页"
-              onCheckedChange={onToggleWebService}
-            />
-          </div>
+          {/* 用户要求：远程会话页开关仅保留纯 Switch 控件，不显示「已启用/已停用」或「已开启/已关闭」状态文字。 */}
+          <Switch
+            checked={settings.enabled}
+            disabled={busy}
+            loading={activeAction === "toggleWeb"}
+            aria-label="启用远程会话网页"
+            onCheckedChange={onToggleWebService}
+          />
 
           {/* 遵循 DESIGN.md 第 30/49 条：锁宽 Loading 防止保存期同行开关横向抖动 */}
           <Button
@@ -133,10 +131,8 @@ export function CoreConfigCard({
             <label htmlFor="remote-expiry" className={REMOTE_FIELD_LABEL_CLASS}>
               设备授权有效期（小时）
             </label>
-            <div className="inline-flex shrink-0 items-center gap-1.5">
-              <span className="text-[0.78rem] text-muted">{expiryEnabled ? "已开启" : "已关闭"}</span>
-              <Switch checked={expiryEnabled} disabled={busy} aria-label="开启设备授权有效期限制" onCheckedChange={onExpiryEnabledChange} />
-            </div>
+            {/* 用户要求：远程会话页开关仅保留纯 Switch 控件，不显示「已开启/已关闭」状态文字。 */}
+            <Switch checked={expiryEnabled} disabled={busy} aria-label="限制设备授权有效期" onCheckedChange={onExpiryEnabledChange} />
           </div>
           {/* 对齐线上基线：标题已含「（小时）」，输入框不再重复叠加“小时”后缀；关闭态展示“长期有效”。 */}
           {expiryEnabled ? (

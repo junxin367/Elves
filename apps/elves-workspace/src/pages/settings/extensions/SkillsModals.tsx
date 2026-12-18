@@ -2,7 +2,7 @@
 // 复用 McpModals 的通用表单字段与目标实例原语，遵循 DESIGN.md 禁点遮罩关闭与未保存关闭二次确认规则。
 
 import { Badge, Button, Checkbox, ConfirmDialog, ContainerDialog, Icon, Input, StateBlock, Textarea, cn } from "@elves/ui";
-import { useEffect, useMemo, useState } from "react";
+import { type RefObject, useEffect, useMemo, useRef, useState } from "react";
 import { formatByteSize } from "../../../../../../assets/harness/format.js";
 import type { ExtensionMatrixInstanceWithRevision, ImportExtensionItem, SkillDetailResponse } from "../adapter/extensionAdapter";
 import { isAbortError } from "../adapter/httpClient";
@@ -51,6 +51,8 @@ interface SkillEditBodyProps {
   errors: typeof EMPTY_SKILL_ERRORS;
   saving: boolean;
   inputsDisabled: boolean;
+  idInputRef: RefObject<HTMLInputElement | null>;
+  nameInputRef: RefObject<HTMLInputElement | null>;
   onChangeId: (v: string) => void;
   onChangeName: (v: string) => void;
   onChangeDescription: (v: string) => void;
@@ -73,6 +75,8 @@ function SkillEditFormBody({
   errors,
   saving,
   inputsDisabled,
+  idInputRef,
+  nameInputRef,
   onChangeId,
   onChangeName,
   onChangeDescription,
@@ -81,9 +85,11 @@ function SkillEditFormBody({
 }: SkillEditBodyProps) {
   return (
     <div className="flex flex-col gap-3">
-      <div className="grid grid-cols-2 gap-3 max-[560px]:grid-cols-1">
+      {/* 按 v0.1.3 基线还原（UIP-0269 手机连带）：.skill-modal-meta-grid 在 <=760px 窄屏折为单列，对齐 style.css:4825,4833。 */}
+      <div className="grid grid-cols-2 gap-3 max-[760px]:grid-cols-1">
         <ModalFieldSlot label="目录标识（ID）" required hint={isEdit ? "编辑时不可修改" : "同步后的子目录名"} error={errors.id} reserveError>
           <Input
+            ref={idInputRef}
             className="font-mono"
             spellCheck={false}
             autoComplete="off"
@@ -97,6 +103,7 @@ function SkillEditFormBody({
         </ModalFieldSlot>
         <ModalFieldSlot label="显示名称" hint="可选，写入 frontmatter name" error={errors.name} reserveError>
           <Input
+            ref={nameInputRef}
             autoComplete="off"
             disabled={inputsDisabled}
             invalid={Boolean(errors.name)}
@@ -176,6 +183,10 @@ function SkillEditFormBody({
 
 export function SkillEditModal({ open, mode, skill = null, instances, existingIds, fetchDetail, onSave, onClose }: SkillEditModalProps) {
   const isEdit = mode === "edit" && Boolean(skill);
+  const idInputRef = useRef<HTMLInputElement | null>(null);
+  const nameInputRef = useRef<HTMLInputElement | null>(null);
+  const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
+  const pendingEditFocusRef = useRef(false);
   const [id, setId] = useState("");
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
@@ -191,6 +202,7 @@ export function SkillEditModal({ open, mode, skill = null, instances, existingId
 
   useEffect(() => {
     if (!open) return;
+    pendingEditFocusRef.current = false;
     const initId = isEdit ? String(skill?.id || "") : "";
     const initName = isEdit ? String(skill?.name || "") : "";
     const initDesc = isEdit ? String(skill?.description || "") : "";
@@ -224,6 +236,7 @@ export function SkillEditModal({ open, mode, skill = null, instances, existingId
         setInitialSig(serializeDraftSignature({ id: initId, name: loadedName, description: loadedDesc, body: loadedBody, enabledInstances: initEnabled }));
         const extraCount = Math.max(0, (Number(res?.fileCount) || 1) - 1);
         setExtraFiles(extraCount > 0 ? { count: extraCount, totalBytes: Number(res?.totalBytes) || 0 } : null);
+        pendingEditFocusRef.current = true;
       })
       .catch(err => {
         if (ac.signal.aborted || isAbortError(err)) return;
@@ -240,7 +253,18 @@ export function SkillEditModal({ open, mode, skill = null, instances, existingId
   const currentSig = useMemo(() => serializeDraftSignature({ id, name, description, body, enabledInstances }), [body, description, enabledInstances, id, name]);
   const dirty = open && !loadingDetail && !detailError && initialSig !== "" && currentSig !== initialSig;
   const bodyBytes = useMemo(() => measureSkillUtf8Bytes(body), [body]);
-  const inputsDisabled = saving || loadingDetail || Boolean(detailError);
+  const inputsDisabled = saving || (isEdit && (loadingDetail || Boolean(detailError)));
+
+  useEffect(() => {
+    if (!open || !isEdit || loadingDetail || detailError || !pendingEditFocusRef.current) return;
+    pendingEditFocusRef.current = false;
+    const input = nameInputRef.current;
+    if (!input || input.disabled) return;
+    const dialog = input.closest('[role="dialog"]');
+    if (document.activeElement === document.body || dialog?.contains(document.activeElement)) {
+      input.focus();
+    }
+  }, [detailError, isEdit, loadingDetail, open]);
 
   const requestClose = () => {
     if (saving) return;
@@ -276,9 +300,15 @@ export function SkillEditModal({ open, mode, skill = null, instances, existingId
 
   return (
     <>
+      {/*
+       * 用户要求（A27 / UIP-0269）：设置页弹窗表单控件交互须按 v0.1.3 基线对齐（桌面与手机/窄屏共用）。
+       * 新建态打开即自动聚焦首个「目录标识（ID）」输入框（显示 1px 内描边与输入光标），
+       * 编辑态在详情读取期间先聚焦「取消」按钮并在详情就绪后自动聚焦「显示名称」输入框（对齐 skills-modals.js:340-342,377-379）。
+       */}
       <ContainerDialog
         open={open}
         closeOnBackdropClick={false}
+        initialFocus={isEdit ? cancelButtonRef : idInputRef}
         className="w-[min(640px,calc(100vw-32px))]"
         title={isEdit ? `编辑 Skill · ${skill?.name || skill?.id || ""}` : "添加 Skill"}
         description={
@@ -297,7 +327,7 @@ export function SkillEditModal({ open, mode, skill = null, instances, existingId
         }}
         footer={
           <>
-            <Button variant="secondary" size="md" disabled={saving} onClick={requestClose}>
+            <Button ref={cancelButtonRef} variant="secondary" size="md" disabled={saving} onClick={requestClose}>
               取消
             </Button>
             <Button variant="primary" size="md" loading={saving} disabled={loadingDetail || Boolean(detailError)} onClick={() => void handleSubmit()}>
@@ -321,6 +351,8 @@ export function SkillEditModal({ open, mode, skill = null, instances, existingId
           errors={errors}
           saving={saving}
           inputsDisabled={inputsDisabled}
+          idInputRef={idInputRef}
+          nameInputRef={nameInputRef}
           onChangeId={v => {
             setId(v);
             if (errors.id || errors.form) setErrors(p => ({ ...p, id: "", form: "" }));

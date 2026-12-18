@@ -127,10 +127,19 @@ export function resolveEffectiveReaderWidth(preferredWidth: number, maxAvailable
   return clampReaderWidth(preferredWidth, maxAvailableWidth);
 }
 
+// 按 v0.1.3 基线还原（UIP-0347）：剥离 Windows verbatim 长路径前缀（\\?\、//?/ 与 \\?\UNC\），
+// 避免 normalizeAbsoluteMentionPath 因前缀包含问号而拒绝合法的 Windows 绝对路径。
+function stripWindowsVerbatimPrefix(value: string): string {
+  if (/^(?:\\\\\?\\|\/\/\?\/)UNC[\\/]/iu.test(value)) {
+    return `\\\\${value.slice(8)}`;
+  }
+  return value.replace(/^(?:\\\\\?\\|\/\/\?\/)/u, "");
+}
+
 /**
  * 标准化路径分隔符与冗余前导 ./，直接复用 assets/harness/file-reference.js 单一路径规范化真源：
  * - 相对路径交由 normalizeWorkspaceRelativePath（拦截 ..、.git、控制字符与非法尾部）；
- * - 绝对路径（Windows 盘符、POSIX、受限 WSL UNC）交由 normalizeAbsoluteMentionPath；
+ * - 绝对路径（Windows 盘符、Windows verbatim \\?\、POSIX、受限 WSL UNC）交由 normalizeAbsoluteMentionPath；
  * - 确保 Windows 与 POSIX 路径生成同一 dedupeKey 且越界路径（如 ../outside）返回空串被拒绝。
  */
 export function normalizeReaderPath(rawPath: string | null | undefined): string {
@@ -139,7 +148,7 @@ export function normalizeReaderPath(rawPath: string | null | undefined): string 
   if (trimmed === "/") return "/";
   const relative = normalizeWorkspaceRelativePath(trimmed);
   if (relative) return relative;
-  const absolute = normalizeAbsoluteMentionPath(trimmed);
+  const absolute = normalizeAbsoluteMentionPath(stripWindowsVerbatimPrefix(trimmed));
   if (absolute) return absolute;
   return "";
 }
@@ -256,6 +265,30 @@ export function isMarkdownFilePath(filePath: string): boolean {
 
 export function isHtmlFilePath(filePath: string): boolean {
   return HTML_EXTENSIONS.has(fileExtensionLower(filePath));
+}
+
+/**
+ * 用户要求（2026-12-18 15:33，对齐 workspace-tools-and-side-sessions.md#内容查看）：
+ * 所有入口打开 .html/.htm/.xhtml 文件时，只要当前端支持 HTML 隔离预览（本机桌面端 workspaceHtmlPreview=true）、
+ * 未指定正整数行号且未显式请求源码模式（preferSource），一律默认进入独立隔离源 HTML 预览显示。
+ */
+export function shouldOpenHtmlAsPreview(
+  filePath: string,
+  options: { readonly allowHtmlPreview?: boolean; readonly line?: number | null; readonly preferSource?: boolean } = {},
+): boolean {
+  if (!options.allowHtmlPreview || options.preferSource) return false;
+  if (typeof options.line === "number" && Number.isInteger(options.line) && options.line > 0) return false;
+  return isHtmlFilePath(filePath);
+}
+
+/**
+ * 判定 HTML 隔离预览租约错误是否为「超过 4 MiB」的 HTTP 413 响应（html_preview.rs:475）：
+ * 仅依据结构化 status===413 判定，禁止匹配错误文本子串；命中的超大 HTML 自动无缝降级为分块源码视图。
+ */
+export function isOversizedHtmlPreviewError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const status = (error as { readonly status?: unknown }).status;
+  return typeof status === "number" && status === 413;
 }
 
 export function isImageFilePath(filePath: string): boolean {

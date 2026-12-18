@@ -1470,7 +1470,7 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
           await waitFor(ctx.cdp, `!document.querySelector('[data-role="composer-model-effort-menu"]')`, { label: "关闭模型菜单" });
         }
 
-        // 桌面端打开顶栏会话菜单，验证基线 SideSessionMenu 颜色（var(--bg)）、300px/12px 定位与 PC 常驻不自动收起逻辑
+        // 桌面端打开顶栏会话菜单，验证基线 SideSessionMenu 控件底色（var(--control-bg)，UIP-0318）、480px 限高（UIP-0319）、300px/12px 定位与 PC 常驻不自动收起逻辑
         await ctx.cdp.clickSelector("#open-session-tools");
         await waitFor(ctx.cdp, `Boolean(document.querySelector('[data-side-session-menu-panel="true"]'))`, { label: "打开桌面会话主菜单" });
         await new Promise(r => setTimeout(r, 80));
@@ -1481,14 +1481,21 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
           const pr = panel?.getBoundingClientRect();
           const cr = conv?.getBoundingClientRect();
           const hr = header?.getBoundingClientRect();
-          const panelBg = panel ? getComputedStyle(panel).backgroundColor : "";
-          const bodyBg = getComputedStyle(document.body).backgroundColor;
+          const panelStyle = panel ? getComputedStyle(panel) : null;
+          const panelBg = panelStyle?.backgroundColor ?? "";
+          const probe = document.createElement("div");
+          probe.style.backgroundColor = "var(--control-bg, var(--side))";
+          document.body.appendChild(probe);
+          const controlBg = getComputedStyle(probe).backgroundColor;
+          probe.remove();
           return {
             width: Math.round(pr?.width ?? 0),
             rightGap: pr && cr ? Math.round(cr.right - pr.right) : -1,
             topGap: pr && hr ? Math.round(pr.top - hr.bottom) : -1,
             panelBg,
-            bodyBg,
+            controlBg,
+            maxHeight: panelStyle?.maxHeight ?? "",
+            overflowY: panelStyle?.overflowY ?? "",
             hasChanges: Boolean(panel?.querySelector('[data-menu-key="changes"]')),
             hasFiles: Boolean(panel?.querySelector('[data-menu-key="files"]')),
             hasDesktopRecordsRow: Boolean(panel?.querySelector('[data-menu-key="records"]')),
@@ -1502,9 +1509,11 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
         assert.ok(Math.abs(desktopSideMenu.topGap - 12) <= 2, `会话主菜单顶部应距标题栏底边 12px，实际=${desktopSideMenu.topGap}`);
         assert.equal(
           desktopSideMenu.panelBg,
-          desktopSideMenu.bodyBg,
-          `会话主菜单背景色应与主画布 var(--bg) 一致（body=${desktopSideMenu.bodyBg}），实际=${desktopSideMenu.panelBg}`,
+          desktopSideMenu.controlBg,
+          `会话主菜单背景色应与控件表面 var(--control-bg) 一致（UIP-0318，controlBg=${desktopSideMenu.controlBg}），实际=${desktopSideMenu.panelBg}`,
         );
+        assert.equal(desktopSideMenu.maxHeight, "480px", `会话主菜单弹层 max-height 应为 480px（UIP-0319），实际=${desktopSideMenu.maxHeight}`);
+        assert.equal(desktopSideMenu.overflowY, "auto", `会话主菜单弹层 overflow-y 应为 auto（UIP-0319），实际=${desktopSideMenu.overflowY}`);
         assert.equal(desktopSideMenu.hasChanges, true);
         assert.equal(desktopSideMenu.hasFiles, true);
         assert.equal(desktopSideMenu.hasDesktopRecordsRow, false, "桌面端会话菜单顶部不展示手机专用后台任务行");

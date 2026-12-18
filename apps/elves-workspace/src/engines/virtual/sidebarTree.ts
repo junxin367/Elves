@@ -11,6 +11,9 @@ import type { SidebarThreadSummary } from "../../stores/sessionStore";
 export const SIDEBAR_SECTION_ROW_HEIGHT_PX = 36;
 export const SIDEBAR_PROJECT_ROW_HEIGHT_PX = 32;
 export const SIDEBAR_THREAD_ROW_HEIGHT_PX = 32;
+// 按 v0.1.3 基线还原（UIP-0092 / UIP-0093）：项目「查看更多」高 24px（padding 4px 8px 4px 32px），空项目占位行约 28px（padding 7px 24px）。
+export const SIDEBAR_LOAD_MORE_ROW_HEIGHT_PX = 24;
+export const SIDEBAR_EMPTY_PROJECT_ROW_HEIGHT_PX = 28;
 
 export interface VirtualSidebarThread extends SidebarThreadSummary {
   readonly id: string;
@@ -60,6 +63,12 @@ export interface FlattenSidebarTreeOptions {
   readonly pinnedSectionCollapsed?: boolean;
   /** 置顶会话是否从所属项目行下去重隐藏（默认 `true`，保证唯一焦点与 `aria-current`） */
   readonly deduplicatePinnedFromProjects?: boolean;
+  /** 按 v0.1.3 基线还原（UIP-0092）：项目视图每组默认展示条数（非搜索态生效，如 5/10/20/50） */
+  readonly projectThreadLimit?: number | null;
+  /** 单组已展开条数覆盖表（projectId -> 当前展示上限） */
+  readonly expandedProjectLimits?: Readonly<Record<string, number>> | null;
+  /** 按 v0.1.3 基线还原（UIP-0093）：展开态空项目占位提示文案或求值函数（非搜索态输出 empty-project 行） */
+  readonly emptyProjectHint?: string | ((group: VirtualSidebarProjectGroup) => string | null | undefined) | null;
 }
 
 export interface FlattenedSidebarSectionRow {
@@ -96,7 +105,25 @@ export interface FlattenedSidebarThreadRow {
   readonly estimatedHeight: number;
 }
 
-export type FlattenedSidebarItem = FlattenedSidebarSectionRow | FlattenedSidebarProjectRow | FlattenedSidebarThreadRow;
+export interface FlattenedSidebarLoadMoreRow {
+  readonly kind: "project-load-more";
+  readonly key: string;
+  readonly projectId: string;
+  readonly hiddenCount: number;
+  readonly totalCount: number;
+  readonly estimatedHeight: number;
+}
+
+export interface FlattenedSidebarEmptyProjectRow {
+  readonly kind: "empty-project";
+  readonly key: string;
+  readonly projectId: string;
+  readonly text: string;
+  readonly estimatedHeight: number;
+}
+
+export type FlattenedSidebarItem =
+  FlattenedSidebarSectionRow | FlattenedSidebarProjectRow | FlattenedSidebarThreadRow | FlattenedSidebarLoadMoreRow | FlattenedSidebarEmptyProjectRow;
 
 interface NormalizedFilter {
   readonly queryLower: string;
@@ -231,6 +258,12 @@ export function flattenSidebarTree(groups: readonly VirtualSidebarProjectGroup[]
   const pinnedSectionLabel = options.pinnedSectionLabel ?? "置顶";
   const pinnedSectionCollapsed = options.pinnedSectionCollapsed === true;
   const deduplicatePinned = options.deduplicatePinnedFromProjects !== false;
+  const normalizedProjectLimit =
+    typeof options.projectThreadLimit === "number" && Number.isInteger(options.projectThreadLimit) && options.projectThreadLimit > 0
+      ? options.projectThreadLimit
+      : null;
+  const expandedProjectLimits = options.expandedProjectLimits ?? null;
+  const emptyProjectHint = options.emptyProjectHint ?? null;
 
   // 建立项目索引表以便为置顶会话回填所属项目名称
   const groupCount = groups.length;
@@ -371,8 +404,12 @@ export function flattenSidebarTree(groups: readonly VirtualSidebarProjectGroup[]
       });
 
       if (visibleThreads !== null && visibleThreads.length > 0) {
-        for (let j = 0; j < visibleThreads.length; j++) {
-          const thread = visibleThreads[j];
+        // 按 v0.1.3 基线还原（UIP-0092 / list.js:1586-1591）：非搜索态按每组展示上限截断并追加独立 project-load-more 行。
+        const groupLimit =
+          normalizedProjectLimit !== null && filter.queryLower.length === 0 ? (expandedProjectLimits?.[group.id] ?? normalizedProjectLimit) : null;
+        const displayedThreads = groupLimit !== null && visibleThreads.length > groupLimit ? visibleThreads.slice(0, groupLimit) : visibleThreads;
+        for (let j = 0; j < displayedThreads.length; j++) {
+          const thread = displayedThreads[j];
           if (!thread) continue;
           result.push({
             kind: "thread",
@@ -384,6 +421,29 @@ export function flattenSidebarTree(groups: readonly VirtualSidebarProjectGroup[]
             isPinnedSection: false,
             depth: 1,
             estimatedHeight: SIDEBAR_THREAD_ROW_HEIGHT_PX,
+          });
+        }
+        if (displayedThreads.length < visibleThreads.length) {
+          result.push({
+            kind: "project-load-more",
+            key: `load-more:${group.id}`,
+            projectId: group.id,
+            hiddenCount: visibleThreads.length - displayedThreads.length,
+            totalCount: visibleThreads.length,
+            estimatedHeight: SIDEBAR_LOAD_MORE_ROW_HEIGHT_PX,
+          });
+        }
+      } else if (!isCollapsed && visibleCount === 0 && emptyProjectHint && filter.queryLower.length === 0) {
+        // 按 v0.1.3 基线还原（UIP-0093 / list.js:1592-1593）：展开态空项目下方追加不可交互 empty-project 占位提示行。
+        const resolvedHint = typeof emptyProjectHint === "function" ? emptyProjectHint(group) : emptyProjectHint;
+        const hintText = typeof resolvedHint === "string" ? resolvedHint.trim() : "";
+        if (hintText) {
+          result.push({
+            kind: "empty-project",
+            key: `empty:${group.id}`,
+            projectId: group.id,
+            text: hintText,
+            estimatedHeight: SIDEBAR_EMPTY_PROJECT_ROW_HEIGHT_PX,
           });
         }
       }

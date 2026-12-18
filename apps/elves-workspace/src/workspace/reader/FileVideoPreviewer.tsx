@@ -6,7 +6,7 @@
 // - 拦截原生全屏转交 SharedVideoLightbox，隐藏/全屏/卸载调用 releaseVideoElement 彻底释放 Range 连接，并支持全屏关闭双向进度回写。
 
 import { Icon, Spinner, cn } from "@elves/ui";
-import { type KeyboardEvent, useCallback, useEffect, useRef, useState } from "react";
+import { type KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { formatMediaTime } from "../../../../../assets/harness/format.js";
 import { MEDIA_LOAD_TIMEOUT_MS, SharedVideoLightbox, VIDEO_PREVIEW_LOADING_DELAY_MS, releaseVideoElement } from "../media";
 
@@ -633,6 +633,14 @@ export function FileVideoPreviewer(props: FileVideoPreviewerProps) {
   const showOverlayPlay = !st.playing && !st.seekingRef.current && !showError && !showLoading;
   const playLabel = st.playing ? "暂停视频" : st.ended ? "重播视频" : "播放视频";
 
+  const knownDimWidth = st.knownDimsRef.current ? st.dimsRef.current.w : 0;
+  const knownDimHeight = st.knownDimsRef.current ? st.dimsRef.current.h : 0;
+  // 按 v0.1.3 基线还原（UIP-0297）：稳定传给 SharedVideoLightbox 的 dimensions 引用，防止页内状态更新引发全屏灯箱重置停播
+  const lightboxDimensions = useMemo(
+    () => (knownDimWidth > 0 && knownDimHeight > 0 ? { width: knownDimWidth, height: knownDimHeight } : null),
+    [knownDimHeight, knownDimWidth],
+  );
+
   return (
     <div ref={viewportRef} className="file-media-viewport relative grid min-h-0 flex-1 place-items-center overflow-hidden p-3" data-reader-preview="video">
       <div
@@ -845,7 +853,7 @@ export function FileVideoPreviewer(props: FileVideoPreviewerProps) {
         title={filePath}
         initialTime={st.fullscreenState.startTime}
         autoplay={st.fullscreenState.autoplay}
-        dimensions={st.knownDimsRef.current ? { width: st.dimsRef.current.w, height: st.dimsRef.current.h } : null}
+        dimensions={lightboxDimensions}
         onProbeFailure={st.probeFailure}
         onClose={lastTime => {
           if (typeof lastTime === "number" && Number.isFinite(lastTime) && lastTime >= 0) {

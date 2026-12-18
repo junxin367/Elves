@@ -55,18 +55,18 @@ function computeChanges(rec: PermissionRecordState | undefined): Record<string, 
 }
 
 function buildModeSelectOptions(backend: ExtensionBackend, supportedModes?: readonly string[] | null, currentValue?: string): SelectOption<string>[] {
-  // 用户要求设置页「默认权限模式」去除「使用原生默认」项与顶部描述，直接对齐会话区权限菜单（图标复用 claudeManual/Edits/Plan/Auto/Bypass 与 --permission-elevated-color 警示色）；
+  // 用户要求设置页「默认权限模式」去除「使用原生默认」项与顶部描述，直接对齐会话区权限菜单（下拉弹层复用 claudeManual/Edits/Plan/Auto/Bypass 图标与 --permission-elevated-color 警示色；触发器按 UIP-0263 保持纯文本）；
   // 仅在无法确认 CLI 支持模式（modes 为空且控件已禁用）时保留默认占位，避免误显示“当前自定义配置”。
   const modes = getPermissionModeOptions(backend, supportedModes);
   const fallback = resolveFallbackPermissionMode(backend, supportedModes);
   const base: SelectOption<string>[] = (fallback ? modes : [{ value: "", label: "使用原生默认" }, ...modes]).map(opt => {
     const isElevated = opt.value === "bypassPermissions";
-    const iconName = (opt.icon as IconName | undefined) ?? (isElevated ? "claudeBypass" : "shield");
+    const iconName = opt.icon as IconName | undefined;
     return {
       value: opt.value,
       label: opt.label,
       description: opt.description,
-      icon: <Icon name={iconName} size="1em" className={isElevated ? "text-[color:var(--permission-elevated-color)]" : undefined} />,
+      icon: iconName ? <Icon name={iconName} size="1em" className={isElevated ? "text-[color:var(--permission-elevated-color)]" : undefined} /> : undefined,
       labelClassName: isElevated ? "text-[color:var(--permission-elevated-color)]" : undefined,
     };
   });
@@ -372,14 +372,16 @@ function PermissionFieldsBody({
       <div className="border-t border-line">
         <SettingRow
           title="批准策略"
+          stackOnNarrow
           control={
-            /* 对齐 6072e9be6 features.css:1609：设置页普通 Select 默认 120px 档位 */
+            /* 用户要求（A27 / UIP-0263）：设置页 Select 对齐 v0.1.3 基线 120px 档位（dialog.js:111-145），<=760px 手机端竖排左对齐且保持 120px（受 max-w-full 约束），避免缩至 90px 截断“从不请求批准”等 6 字选项。 */
             <Select
               id="permission-global-approvalPolicy"
               ariaLabel="批准策略"
               options={codexApprovalOptions}
               value={record.draft.approvalPolicy ?? ""}
-              width={120}
+              width="auto"
+              className="w-[120px]"
               disabled={!canWrite}
               onValueChange={val => onUpdateField(boundInstanceId, boundRevision, "approvalPolicy", val)}
             />
@@ -388,13 +390,16 @@ function PermissionFieldsBody({
         <SettingRow
           title="沙盒设置"
           description={record.result.permissionProfile ? "当前访问范围包含本界面不支持的配置，请在原生 config.toml 中调整。" : undefined}
+          stackOnNarrow
           control={
+            /* 用户要求（A27 / UIP-0263）：与“批准策略”同步保持 120px 档位，<=760px 竖排左对齐完整展示“完全访问权限”。 */
             <Select
               id="permission-global-sandboxMode"
               ariaLabel="沙盒设置"
               options={codexSandboxOptions}
               value={record.result.permissionProfile ? "__profile__" : (record.draft.sandboxMode ?? "")}
-              width={120}
+              width="auto"
+              className="w-[120px]"
               disabled={!canWrite || Boolean(record.result.permissionProfile)}
               onValueChange={val => onUpdateField(boundInstanceId, boundRevision, "sandboxMode", val)}
             />
@@ -409,13 +414,16 @@ function PermissionFieldsBody({
       <SettingRow
         title="默认权限模式"
         description={record.result.supportedModes?.length === 0 ? "暂时无法确认该 CLI 支持的权限模式，请重新读取后再修改。" : undefined}
+        stackOnNarrow
         control={
+          /* 用户要求（A27 / UIP-0263）：设置页“默认权限模式”Select 触发器按 v0.1.3 基线（ui/select.js:23-25）仅显示纯文本与继承前景色的 12px 箭头、不渲染左侧权限图标（下拉弹层仍保留图标与提权警示色）；桌面与 <=760px 手机端均保持 120px 档位且窄屏竖排左对齐。 */
           <Select
             id="permission-global-permissionMode"
             ariaLabel="默认权限模式"
             options={modeSelectOptions}
             value={record.draft.permissionMode ?? ""}
-            width={120}
+            width="auto"
+            className="w-[120px]"
             menuWidth={340}
             popupAutoWidth={false}
             popupMaxHeight={record.result.backend === "antigravity" ? 340 : 440}
@@ -423,18 +431,8 @@ function PermissionFieldsBody({
             disabled={!canWrite || record.result.supportedModes?.length === 0}
             renderValue={selected => (
               <>
-                <span
-                  className={cn(
-                    "inline-flex min-w-0 flex-1 items-center gap-[var(--ui-select-gap,8px)]",
-                    selected?.value === "bypassPermissions" && "text-[color:var(--permission-elevated-color)]",
-                  )}
-                >
-                  {selected?.icon ? (
-                    <span className="inline-flex h-[1em] w-[1em] shrink-0 items-center justify-center [&>svg]:h-full [&>svg]:w-full">{selected.icon}</span>
-                  ) : null}
-                  <span className="truncate">{selected?.label || "请选择权限模式"}</span>
-                </span>
-                <Icon name="chevronDown" size={12} className="shrink-0 text-muted" />
+                <span className={cn("min-w-0 flex-1 truncate", !selected && "text-muted")}>{selected?.label || "暂无可用选项"}</span>
+                <Icon name="chevronDown" size={12} className="shrink-0" />
               </>
             )}
             onValueChange={val => onUpdateField(boundInstanceId, boundRevision, "permissionMode", val)}
@@ -498,8 +496,8 @@ export function PermissionsSection({ runtimeBridge, adapters, active = true, pre
 
   return (
     <div className="flex flex-col" data-testid="settings-section-permissions">
-      {/* 对齐 6072e9be6 features.css:1094（.appearance-hint）：margin-bottom 16px，line-height 1.6 */}
-      <p className="mt-0 mb-4 text-[0.85714rem] leading-[1.6] text-fg-secondary max-[760px]:mb-3">
+      {/* 用户要求（A27 / UIP-0263）：对齐 v0.1.3 基线 style.css:3662（.appearance-hint），桌面与 <=760px 手机端均保持 margin-bottom 16px、line-height 1.6。 */}
+      <p className="mt-0 mb-4 text-[0.85714rem] leading-[1.6] text-fg-secondary">
         修改所选实例的全局权限，与原生客户端设置共用。已有会话的单独权限选择保持不变。
       </p>
 

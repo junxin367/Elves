@@ -139,10 +139,11 @@ export function NewChatCreationBar({
           disabled={disabled}
           menuClassName="project-picker-popup"
           className="new-chat-project-select min-h-[30px] max-w-full rounded-full px-[10px] py-[3px] text-[length:var(--control-font-size-md,13px)] leading-[1.2] text-fg group-hover/proj:bg-hover"
+          // 按 v0.1.3 基线还原（UIP-0113）：#project-select 直排图标与标签，由 ghost-pill 的 8px gap 统一驱动间距并保留 1px 透明边框（桌面与手机共用）。
           renderValue={selected => {
             const isSelectedProject = Boolean(selected && selected.value !== NO_PROJECT_OPTION_VALUE);
             return (
-              <span className="inline-flex min-w-0 items-center gap-1.5">
+              <>
                 {isSelectedProject ? (
                   <Icon
                     name="folder"
@@ -153,8 +154,8 @@ export function NewChatCreationBar({
                     )}
                   />
                 ) : null}
-                <span className="select-label truncate">{isSelectedProject ? selected!.label : "不在项目中工作"}</span>
-              </span>
+                <span className="select-label min-w-0 truncate">{isSelectedProject ? selected!.label : "不在项目中工作"}</span>
+              </>
             );
           }}
         />
@@ -210,12 +211,13 @@ export function NewChatCreationBar({
           popupAutoWidth
           disabled={disabled}
           menuClassName="backend-picker-popup"
-          className="new-chat-backend ml-2 min-h-[30px] max-w-full shrink-0 gap-[3px] rounded-full px-[10px] py-[3px] text-[length:var(--control-font-size-md,13px)] leading-[1.2] text-fg"
+          // 按 v0.1.3 基线还原（UIP-0111）：#new-chat-backend 显式 border-0（0px 边框、桌面宽 72.09px），避免继承 ghost-pill 的 1px 透明边框（桌面与手机共用）。
+          className="new-chat-backend ml-2 min-h-[30px] max-w-full shrink-0 gap-[3px] rounded-full border-0 px-[10px] py-[3px] text-[length:var(--control-font-size-md,13px)] leading-[1.2] text-fg"
           renderValue={selected => (
-            <span className="inline-flex min-w-0 items-center gap-[3px]">
+            <>
               {selected?.icon}
-              <span className="select-label truncate">{selected?.label || "暂无可用会话实例"}</span>
-            </span>
+              <span className="select-label min-w-0 truncate">{selected?.label || "暂无可用会话实例"}</span>
+            </>
           )}
         />
       ) : null}
@@ -228,6 +230,9 @@ export function NewChatCreationBar({
 export interface ExternalOwnershipBannerProps {
   readonly description?: string;
   readonly canRelease?: boolean;
+  readonly releaseConfirmDescription?: string;
+  readonly buttonVariant?: "text" | "secondary";
+  readonly semanticIds?: boolean;
   readonly retrying?: boolean;
   readonly releasing?: boolean;
   readonly disabled?: boolean;
@@ -237,14 +242,19 @@ export interface ExternalOwnershipBannerProps {
 }
 
 /**
- * 外部写入占用锁提示横幅（C-17，对齐 composer-dom.js:122-160 与 conversation.css:118-130）：
+ * 外部写入占用锁提示横幅（C-17，对齐 composer-dom.js:122-160、session-composer.js:313-350 与 style.css:1155-1166）：
  * - 用户要求参考 Codex 的占用提示，只提供重试，不提供“创建聊天分叉”；Claude 会话在各端另有“关闭其他占用”；
- * - 标题使用“已在另一个应用中打开”，左侧 20px 裸 `lock` 图标（无底框），右侧为纯文本按钮；
+ * - 不同实例按钮差异由服务端 externalHolders + capabilities.releaseExternalHolders 决定：
+ *   Codex / Antigravity 仅显示「重试」，Claude 显示「重试」+「关闭其他占用」；
+ * - 标题使用“已在另一个应用中打开”，左侧 20px 裸 `lock` 图标（无底框），主会话右侧为纯文本按钮、侧边会话为 secondary 按钮；
  * - 用户要求关闭其他占用前必须确认：它会结束别的应用的进程，弹窗写明影响范围；Elves 自己的会话进程不受影响。
  */
 export function ExternalOwnershipBanner({
   description = "请先在那边关闭会话，才能在这里继续。",
   canRelease = false,
+  releaseConfirmDescription = "将结束正在使用这个会话的其他进程。它们正在执行的任务会被中断，未保存的内容可能丢失；Elves 自己的会话进程不受影响。结束后可在这里继续使用该会话。",
+  buttonVariant = "text",
+  semanticIds = false,
   retrying = false,
   releasing = false,
   disabled = false,
@@ -254,10 +264,14 @@ export function ExternalOwnershipBanner({
 }: ExternalOwnershipBannerProps) {
   const [confirmReleaseOpen, setConfirmReleaseOpen] = useState(false);
   const busy = retrying || releasing;
+  const showRelease = Boolean(canRelease && onRelease);
+  const hasActions = Boolean(onRetry || showRelease);
+  const isTextBtn = buttonVariant === "text";
 
   return (
     <>
       <div
+        id={semanticIds ? "thread-ownership" : undefined}
         role="status"
         aria-live="polite"
         data-role="external-ownership-banner"
@@ -267,53 +281,61 @@ export function ExternalOwnershipBanner({
           className,
         )}
       >
-        <span aria-hidden="true" className="thread-ownership-icon flex shrink-0 text-fg">
+        <span id={semanticIds ? "thread-ownership-icon" : undefined} aria-hidden="true" className="thread-ownership-icon flex shrink-0 text-fg">
           <Icon name="lock" size={20} />
         </span>
         <div className="thread-ownership-copy flex min-w-0 flex-1 flex-col gap-1 leading-[1.5] break-words">
           <strong className="text-[1rem] font-semibold text-fg">已在另一个应用中打开</strong>
           <span className="text-[0.85714rem] text-muted">{description}</span>
         </div>
-        <div className="thread-ownership-actions flex shrink-0 items-center gap-2 border-l border-line pl-3 max-[760px]:pl-2">
-          {onRetry ? (
-            <Button
-              variant="text"
-              size="sm"
-              disabled={disabled || busy}
-              loading={retrying}
-              onClick={onRetry}
-              className="min-h-[32px] min-w-[64px] whitespace-nowrap max-[760px]:min-w-[56px]"
-            >
-              {retrying ? "重试中…" : "重试"}
-            </Button>
-          ) : null}
-          {canRelease && onRelease ? (
-            <Button
-              variant="text"
-              size="sm"
-              disabled={disabled || busy}
-              loading={releasing}
-              onClick={() => setConfirmReleaseOpen(true)}
-              className="min-h-[32px] min-w-[calc(6em+18px)] whitespace-nowrap text-danger-text hover:text-danger-text"
-            >
-              {releasing ? "关闭中…" : "关闭其他占用"}
-            </Button>
-          ) : null}
-        </div>
+        {hasActions ? (
+          <div className="thread-ownership-actions flex shrink-0 items-center gap-2 border-l border-line pl-3 max-[760px]:pl-2">
+            {onRetry ? (
+              <Button
+                id={semanticIds ? "thread-ownership-retry" : undefined}
+                variant={buttonVariant}
+                size="sm"
+                aria-label="重试检查会话占用状态"
+                aria-busy={retrying ? "true" : "false"}
+                disabled={disabled || busy}
+                loading={retrying}
+                onClick={onRetry}
+                className={cn(isTextBtn && "min-h-[32px] min-w-[64px] whitespace-nowrap max-[760px]:min-w-[56px]")}
+              >
+                {retrying ? "重试中…" : "重试"}
+              </Button>
+            ) : null}
+            {showRelease ? (
+              <Button
+                id={semanticIds ? "thread-ownership-release" : undefined}
+                variant={buttonVariant}
+                size="sm"
+                aria-label="关闭其他应用对该会话的占用"
+                aria-busy={releasing ? "true" : "false"}
+                disabled={disabled || busy}
+                loading={releasing}
+                onClick={() => setConfirmReleaseOpen(true)}
+                className={cn("whitespace-nowrap", isTextBtn && "min-h-[32px] min-w-[calc(6em+18px)] text-danger hover:text-danger")}
+              >
+                {releasing ? "关闭中…" : "关闭其他占用"}
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
       </div>
 
-      {canRelease && onRelease ? (
+      {showRelease ? (
         <ConfirmDialog
           open={confirmReleaseOpen}
           onOpenChange={setConfirmReleaseOpen}
-          title="关闭其他应用中的会话占用"
-          description="将结束外部终端或其他应用持有该会话的进程；Elves 自己的会话进程不受影响。确认继续吗？"
+          title="关闭其他占用"
+          description={releaseConfirmDescription}
           confirmLabel="关闭其他占用"
           cancelLabel="取消"
           tone="danger"
           onConfirm={() => {
             setConfirmReleaseOpen(false);
-            onRelease();
+            onRelease?.();
           }}
         />
       ) : null}

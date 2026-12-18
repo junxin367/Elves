@@ -148,10 +148,99 @@
     }
   }
 
-  /* 不支持按实时底色取字色时，打开设置仍可整套切换，不显示对比度不足的中间帧。 */
+  /* 不支持按实时底色取字色时，打开设置仍可整套切换，不显示对比度不足的中间帧（按 v0.1.3 基线还原 UIP-0026：同步匹配新版 settings-page 根节点）。 */
   @supports not (color: contrast-color(#fff)) {
-    html.theme-transition:has(.appearance-screen:not([hidden])) {
+    html.theme-transition:has(.appearance-screen:not([hidden]), [data-testid="settings-page"]:not([hidden])) {
       transition: none;
+    }
+  }
+
+  /* 用户要求设置明暗切换时文字不随底色一起变成灰色（按 v0.1.3 基线还原 UIP-0026，对齐 style.css:3756-3772）：
+   * 仅 html.theme-transition 期间按各处实际表面选高对比度字色，结束后恢复用户调色及文字层级。 */
+  @supports (color: contrast-color(#fff)) {
+    html.theme-transition .appearance-screen,
+    html.theme-transition [data-testid="settings-page"] {
+      --settings-frame-bg: var(--bg);
+    }
+
+    html.theme-transition .appearance-screen :is(.appearance-nav, .appearance-font-preview),
+    html.theme-transition [data-testid="settings-page"] > aside,
+    html.theme-transition [data-testid="settings-page"] [data-workspace-surface="subtle"] {
+      --settings-frame-bg: var(--side);
+    }
+
+    html.theme-transition .appearance-screen .appearance-card,
+    html.theme-transition [data-testid="settings-page"] [data-workspace-surface="card"] {
+      --settings-frame-bg: var(--appearance-card-bg);
+    }
+
+    html.theme-transition .appearance-screen .appearance-code-preview,
+    html.theme-transition [data-testid="settings-page"] pre[data-workspace-surface="subtle"] {
+      --settings-frame-bg: var(--code);
+    }
+
+    html.theme-transition .appearance-screen .ui-popup,
+    html.theme-transition:has(.appearance-screen:not([hidden]), [data-testid="settings-page"]:not([hidden])) .elves-menu-popup {
+      --settings-frame-bg: var(--control-bg);
+    }
+
+    html.theme-transition
+      :is(.appearance-screen, [data-testid="settings-page"])
+      :is(
+        .select-trigger,
+        button[aria-haspopup="listbox"],
+        .ui-input-unit,
+        .bg-composer,
+        textarea,
+        input:not([type="range"], [type="checkbox"], [type="radio"], [type="file"], [type="color"], [type="hidden"])
+      ) {
+      --settings-frame-bg: var(--composer-bg);
+    }
+
+    html.theme-transition:not([data-input-modality="pointer"])
+      :is(.appearance-screen, [data-testid="settings-page"])
+      :is(.select-trigger, button[aria-haspopup="listbox"]):focus-visible,
+    html.theme-transition :is(.appearance-screen, [data-testid="settings-page"]) :is(.select-trigger, button[aria-haspopup="listbox"])[aria-expanded="true"] {
+      --settings-frame-bg: var(--composer-hover);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      html.theme-transition :is(.appearance-screen, [data-testid="settings-page"]) :is(.select-trigger, button[aria-haspopup="listbox"]):hover:not(:disabled) {
+        --settings-frame-bg: var(--composer-hover);
+      }
+    }
+
+    html.theme-transition .appearance-screen,
+    html.theme-transition [data-testid="settings-page"],
+    html.theme-transition [data-testid="settings-page"] > aside,
+    html.theme-transition
+      :is(.appearance-screen, [data-testid="settings-page"])
+      :is(
+        .appearance-nav,
+        .appearance-card,
+        [data-workspace-surface="card"],
+        .appearance-font-preview,
+        [data-workspace-surface="subtle"],
+        .appearance-code-preview,
+        .ui-popup,
+        .select-trigger,
+        button[aria-haspopup="listbox"],
+        .ui-input-unit,
+        .bg-composer,
+        textarea,
+        input:not([type="range"], [type="checkbox"], [type="radio"], [type="file"], [type="color"], [type="hidden"])
+      ),
+    html.theme-transition:has(.appearance-screen:not([hidden]), [data-testid="settings-page"]:not([hidden])) .elves-menu-popup {
+      --text: contrast-color(var(--settings-frame-bg));
+      --text-secondary: var(--text);
+      --muted: var(--text);
+      color: var(--text);
+    }
+
+    html.theme-transition .appearance-nav-item[aria-current="page"],
+    html.theme-transition [data-testid="settings-page"] > aside button[aria-current="page"] {
+      --text: contrast-color(var(--appearance-nav-selection));
+      color: var(--text);
     }
   }
 

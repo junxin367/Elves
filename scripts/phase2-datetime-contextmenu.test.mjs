@@ -33,6 +33,7 @@ const {
 
 const {
   COMPACT_CONTEXT_MENU_MIN_WIDTH,
+  CONTEXT_MENU_MAX_HEIGHT,
   CONTEXT_MENU_MIN_WIDTH,
   CONTEXT_MENU_VIEWPORT_MARGIN,
   computeContextMenuPosition,
@@ -262,7 +263,10 @@ test("contextMenuUtils：shouldYieldToNativeTouchMenu 保护 Android 与移动�
 });
 
 test("contextMenuUtils：computeContextMenuPosition 视口四边防溢出与自动翻转", () => {
-  // 1. 视口中央不翻转
+  // 按 v0.1.3 基线还原（UIP-0098 / UIP-0103，ui/popup.js:628）：一级右键菜单默认最大高度上限为 360px（并与 80% 视口高及视口安全边距取小）。
+  assert.equal(CONTEXT_MENU_MAX_HEIGHT, 360);
+
+  // 1. 视口中央不翻转（UIP-0098 / UIP-0103：主视口 maxHeight 受 360px 基线上限钳制）
   const center = computeContextMenuPosition({
     anchorX: 300,
     anchorY: 200,
@@ -271,7 +275,7 @@ test("contextMenuUtils：computeContextMenuPosition 视口四边防溢出与自�
     viewportWidth: 1280,
     viewportHeight: 800,
   });
-  assert.deepEqual(center, { left: 300, top: 200, flippedX: false, flippedY: false, maxHeight: 784 });
+  assert.deepEqual(center, { left: 300, top: 200, flippedX: false, flippedY: false, maxHeight: 360 });
 
   // 2. 贴右边缘水平向左翻转且不越右边界
   const nearRight = computeContextMenuPosition({
@@ -315,7 +319,7 @@ test("contextMenuUtils：computeContextMenuPosition 视口四边防溢出与自�
   assert.ok(bottomRight.left >= 8 && bottomRight.left + 180 <= 1280 - 8);
   assert.ok(bottomRight.top >= 8 && bottomRight.top + 160 <= 800 - 8);
 
-  // 5. 锚点越过左上安全边距（负坐标 / 极小坐标）夹紧至 margin
+  // 5. 锚点越过左上安全边距（负坐标 / 极小坐标）夹紧至 margin（UIP-0098 / UIP-0103：仍受默认 360px 上限约束）
   const topLeftClamp = computeContextMenuPosition({
     anchorX: -12,
     anchorY: 2,
@@ -327,9 +331,9 @@ test("contextMenuUtils：computeContextMenuPosition 视口四边防溢出与自�
   });
   assert.equal(topLeftClamp.left, 12);
   assert.equal(topLeftClamp.top, 12);
-  assert.equal(topLeftClamp.maxHeight, 776);
+  assert.equal(topLeftClamp.maxHeight, 360);
 
-  // 6. 极小视口（菜单尺寸超出视口）不产生负坐标并返回可用 maxHeight
+  // 6. 极小视口（菜单尺寸超出视口）不产生负坐标并返回 min(vh - 2*margin, floor(min(360, vh * 0.8))) = 144（UIP-0098 / UIP-0103）
   const tiny = computeContextMenuPosition({
     anchorX: 100,
     anchorY: 100,
@@ -340,7 +344,28 @@ test("contextMenuUtils：computeContextMenuPosition 视口四边防溢出与自�
   });
   assert.equal(tiny.left, 8);
   assert.equal(tiny.top, 8);
-  assert.equal(tiny.maxHeight, 164);
+  assert.equal(tiny.maxHeight, 144);
+
+  // 7. 桌面主视口 1920×996 下默认钳制为 360px，显式传入 maxHeightLimit 可覆盖（仍受 80% 视口高约束）
+  const desktopMain = computeContextMenuPosition({
+    anchorX: 120,
+    anchorY: 240,
+    menuWidth: 224,
+    menuHeight: 252,
+    viewportWidth: 1920,
+    viewportHeight: 996,
+  });
+  assert.equal(desktopMain.maxHeight, 360);
+  const customLimit = computeContextMenuPosition({
+    anchorX: 120,
+    anchorY: 240,
+    menuWidth: 224,
+    menuHeight: 252,
+    viewportWidth: 1920,
+    viewportHeight: 996,
+    maxHeightLimit: 500,
+  });
+  assert.equal(customLimit.maxHeight, 500);
 });
 
 test("contextMenuUtils：computeSubmenuPosition 优先右展、右侧不足向左翻转", () => {
@@ -353,6 +378,8 @@ test("contextMenuUtils：computeSubmenuPosition 优先右展、右侧不足向�
   });
   assert.equal(expandRight.direction, "right");
   assert.ok(expandRight.left >= 370 && expandRight.left + 176 <= 1280 - 8);
+  // 按 v0.1.3 基线（ui/popup.js:920 & S-desktop-SIDEBAR-012）：二级子菜单继续按 vh - 2*margin 计算，不被一级 360px 误伤
+  assert.equal(expandRight.maxHeight, 784);
 
   const flipLeft = computeSubmenuPosition({
     parentRect: { left: 1080, right: 1260, top: 120, bottom: 152 },
@@ -678,11 +705,13 @@ test("UI-003 指针焦点抑制、零 !important 及 W-10/15/16/19/20/21/22/24 �
   assert.match(mobileSrc, /stripRelatedReturnToParent/);
   assert.match(mobileSrc, /elvesTools[\s\S]*elvesFiles[\s\S]*elvesTaskView[\s\S]*elvesSubagentsView[\s\S]*elvesSideCreation/);
 
-  // 6. W-20/21/22/30 Select & PopoverMenu 规格
+  // 6. W-20/21/22/30 Select & PopoverMenu 规格 + 基线回归守卫（UIP-0021/0065/0085/0112/0201/0226/0251/0261/0276/0279）
   const popoverSrc = readFile("packages/elves-ui/src/primitives/PopoverMenu.tsx");
   const selectSrc = readFile("packages/elves-ui/src/primitives/Select.tsx");
   assert.match(popoverSrc, /descriptionPlacement\?:\s*MenuDescriptionPlacement/);
   assert.match(popoverSrc, /popupHelpAfterTitle\?:\s*boolean/);
+  assert.match(popoverSrc, /export const DEFAULT_POPUP_MAX_HEIGHT = 360;/);
+  assert.match(popoverSrc, /max-h-\[min\(360px,var\(--popup-max-height,80dvh\)\)\]/);
   assert.match(popoverSrc, /export function MenuButton/);
   assert.match(popoverSrc, /resolveMenuPopupWidthStyle/);
   assert.match(popoverSrc, /savedScrollTopRef/);
@@ -690,6 +719,12 @@ test("UI-003 指针焦点抑制、零 !important 及 W-10/15/16/19/20/21/22/24 �
   assert.match(selectSrc, /descriptionPlacement\?:\s*MenuDescriptionPlacement/);
   assert.match(selectSrc, /popupHelpAfterTitle\?:\s*boolean/);
   assert.match(selectSrc, /popupAutoWidth\?:\s*boolean/);
+  assert.match(selectSrc, /max-h-\[min\(360px,var\(--popup-max-height,80dvh\)\)\]/);
+  assert.match(selectSrc, /"--select-width": `calc\(\$\{width\} \* var\(--ui-narrow-unit, 1px\)\)`/);
+  assert.match(selectSrc, /w-\[var\(--select-width\)\]/);
+  assert.match(selectSrc, /isInlineDesc \? "shrink-0" : "min-w-0 \[overflow-wrap:anywhere\]"/);
+  assert.equal(selectSrc.includes('<Icon name="chevronDown" size={12} className="text-muted" />'), false, "UIP-0226/0279：Select 下拉箭头不得附加 text-muted");
+  assert.match(selectSrc, /<Icon name="chevronDown" size=\{12\} \/>/);
   assert.match(selectSrc, /savedScrollTopRef/);
   assert.match(selectSrc, /isComposingRef/);
 
@@ -724,4 +759,64 @@ test("UI-003 指针焦点抑制、零 !important 及 W-10/15/16/19/20/21/22/24 �
   for (const sym of ["FileIcon", "GlobalTextContextMenu", "installTextContextMenu", "COMPACT_CONTEXT_MENU_MIN_WIDTH"]) {
     assert.ok(componentsIndexSrc.includes(sym), `packages/elves-ui/src/components/index.ts 必须导出 ${sym}`);
   }
+});
+
+test("UIP-0275 回归：Select 方向键/Home/End 同步迁移真实 DOM 焦点与 keyboard 模态、清除 hover 灰底及触屏/Android 搜索防抢焦", () => {
+  const rawSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Select.tsx"), "utf8");
+  const codeOnly = rawSrc.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
+
+  // 1) focusOptionAtIndex 必须切入 keyboard 模态、清除鼠标 hover 灰底并同步迁移真实 DOM 焦点到目标选项
+  const focusHelperMatch = codeOnly.match(/const focusOptionAtIndex = \(index: number\) => \{[\s\S]*?\n\s*\};/);
+  assert.ok(focusHelperMatch, "Select.tsx 必须定义 focusOptionAtIndex 统一处理键盘导航落焦");
+  const focusHelper = focusHelperMatch[0];
+  assert.match(focusHelper, /document\.documentElement\.dataset\.inputModality\s*=\s*"keyboard"/, "键盘导航必须同步切入 keyboard 输入模态");
+  assert.match(focusHelper, /setHoveredIndex\(-1\)/, "键盘导航必须清除鼠标 hover 灰底，保持焦点环与当前项合一");
+  assert.match(focusHelper, /optionRefs\.current\[index\]/, "必须定位目标选项真实 DOM 按钮引用");
+  assert.match(focusHelper, /targetEl\?\.focus\(\{\s*preventScroll:\s*true\s*\}\)/, "必须同步迁移真实 DOM 焦点到目标选项");
+  assert.match(focusHelper, /targetEl\?\.scrollIntoView\(\{\s*block:\s*"nearest"\s*\}\)/, "迁移焦点后必须就近滚入可视区");
+
+  // 2) handlePopupKeyDown 的 ArrowDown/ArrowUp/Home/End 均须经 focusOptionAtIndex 迁移焦点，且不再使用虚拟键盘灰底状态
+  const keyDownMatch = codeOnly.match(/const handlePopupKeyDown = [\s\S]*?\n\s*\};\n\n\s*const handleCompositionStart/);
+  assert.ok(keyDownMatch, "Select.tsx 必须包含 handlePopupKeyDown");
+  const keyDownBody = keyDownMatch[0];
+  assert.match(keyDownBody, /event\.key === "ArrowDown"[\s\S]{0,260}focusOptionAtIndex\(next\)/);
+  assert.match(keyDownBody, /event\.key === "ArrowUp"[\s\S]{0,260}focusOptionAtIndex\(prev\)/);
+  assert.match(keyDownBody, /event\.key === "Home" && !isSearchFocused[\s\S]{0,200}focusOptionAtIndex\(first\)/);
+  assert.match(keyDownBody, /event\.key === "End" && !isSearchFocused[\s\S]{0,220}focusOptionAtIndex\(i\)/);
+  assert.equal(/highlightVisualActive/.test(codeOnly), false, "不得再使用会给键盘导航叠加灰底的 highlightVisualActive");
+
+  // 3) 鼠标悬停仅在精细指针 (hover: hover) and (pointer: fine) 生效，触屏不残留灰底，移出 listbox 必须无条件清零
+  assert.match(codeOnly, /window\.matchMedia\("\(hover: hover\) and \(pointer: fine\)"\)\.matches/);
+  assert.match(codeOnly, /onMouseEnter=\{\(\) => \{\s*if \(!option\.disabled && canHoverFinePointer\(\)\) \{\s*setHoveredIndex\(flatIndex\);/);
+  assert.match(codeOnly, /onMouseLeave=\{\(\) => \{\s*setHoveredIndex\(-1\);\s*\}\}/);
+
+  // 4) Android 容器与触屏展开不自动聚焦搜索框；initialFocus 精准聚焦当前目标选项而非默认首元素
+  assert.match(codeOnly, /globalObj\.ElvesAndroid\?\.postMessage === "function"/);
+  assert.match(codeOnly, /dataset\?\.platform === "android"/);
+  assert.match(codeOnly, /\/ElvesAndroid\/i\.test/);
+  assert.match(codeOnly, /if \(isAndroidContainer\(\)\) return false;/);
+  assert.match(codeOnly, /openType !== "touch" && canAutoFocusSearchOnOpen\(\)/);
+  assert.match(codeOnly, /initialFocus=\{resolveInitialFocus\}/);
+});
+
+test('UIP-0292 回归：ContainerDialog 支持 closeIconVariant="baseline" 还原 24×24 关闭图标，且默认保持 16×16 守护 UIP-0225 与代理管理器', () => {
+  const dialogSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Dialog.tsx"), "utf8");
+  const iconSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Icon.tsx"), "utf8");
+  const dialogCode = dialogSrc.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
+
+  assert.match(dialogCode, /export type DialogCloseIconVariant = "default" \| "baseline";/);
+  assert.match(dialogCode, /closeIconVariant\?: DialogCloseIconVariant;/);
+  assert.match(dialogCode, /closeIconVariant = "default",/);
+  assert.match(
+    dialogCode,
+    /if \(variant === "baseline"\) \{\s*return <Icon name="close" size=\{size\} \/>;\s*\}/,
+    "baseline 变体必须复用统一 Icon(close) 以输出 24×24 viewBox 与 m6 6 12 12M18 6 6 18 路径",
+  );
+  assert.match(
+    dialogCode,
+    /<svg viewBox="0 0 16 16"[\s\S]{0,160}<path d="m4 4 8 8M12 4l-8 8" \/>/,
+    "默认 default 变体必须保持 0 0 16 16 与 m4 4 8 8M12 4l-8 8，不影响 UIP-0225 及代理管理器外观",
+  );
+  assert.match(dialogCode, /<CloseCrossIcon size=\{16\} variant=\{closeIconVariant\} \/>/);
+  assert.match(iconSrc, /close:\s*<path d="m6 6 12 12M18 6 6 18" \/>/);
 });

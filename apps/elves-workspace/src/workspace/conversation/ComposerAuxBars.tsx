@@ -16,16 +16,20 @@ import {
   Switch,
   cn,
 } from "@elves/ui";
-import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import {
+  type PromptOptimizationSettingsWithTemplates,
+  type PromptOptimizationStateWithConfig,
+  resolvePromptOptimizationEffortSelection,
+  shouldBlockPromptOptimizationSettingsOpen,
+  usePromptOptimizationDialogController,
+} from "../useWorkspaceRootAux";
 import type { NewChatInstanceOption } from "./ComposerBanners";
 import {
   type ActiveGoalSnapshot,
   type ComposerModelCapability,
   type InstanceQuotaSummary,
   PROMPT_OPTIMIZATION_STYLES,
-  type PromptOptimizationSettings,
-  type PromptOptimizationState,
-  type PromptOptimizationStyle,
   REASONING_EFFORT_FIELD_LABEL,
   type ScheduledMessageItem,
   buildSchedulePresets,
@@ -309,7 +313,7 @@ export function GoalStatusBar({ goal, disabled = false, embedded = false, onPaus
 /* ---------- 3. 提示词优化纯 ✨️ 按钮 + 右键 600px 设置 Dialog（C-13） ---------- */
 
 export interface PromptOptimizationControlsProps {
-  readonly state: PromptOptimizationState;
+  readonly state: PromptOptimizationStateWithConfig;
   readonly disabled?: boolean;
   readonly hasPromptText?: boolean;
   readonly instances?: readonly NewChatInstanceOption[];
@@ -318,8 +322,8 @@ export interface PromptOptimizationControlsProps {
   readonly onTrigger?: () => void;
   readonly onCancel?: () => void;
   readonly onUndo?: () => void;
-  readonly onUpdateSettings?: (patch: Partial<PromptOptimizationSettings>) => void;
-  readonly onSaveSettings?: (settings: PromptOptimizationSettings) => void | Promise<void>;
+  readonly onUpdateSettings?: (patch: Partial<PromptOptimizationSettingsWithTemplates>) => void;
+  readonly onSaveSettings?: (settings: PromptOptimizationSettingsWithTemplates) => void | Promise<void>;
 }
 
 /**
@@ -352,77 +356,49 @@ export function PromptOptimizationControls({
 }: PromptOptimizationControlsProps) {
   // 用户要求提示词优化仅开放 Codex 与 API 接入模式的 Claude 实例，Claude 账号登录方式不出现在实例选择中。
   const eligibleInstances = useMemo(() => filterPromptOptimizationInstances(instances), [instances]);
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [draft, setDraft] = useState<PromptOptimizationSettings>(() => ({
-    instanceId: state.settings?.instanceId ?? eligibleInstances[0]?.id ?? "",
-    model: state.settings?.model ?? "",
-    reasoningEffort: state.settings?.reasoningEffort ?? "",
-    style: state.settings?.style ?? "concise",
-    includeRecentContext: Boolean(state.settings?.includeRecentContext),
-    systemPrompt: state.settings?.systemPrompt ?? defaultSystemPrompt,
-  }));
-
-  useEffect(() => {
-    if (!settingsOpen) return;
-    setDraft({
-      instanceId: state.settings?.instanceId ?? eligibleInstances[0]?.id ?? "",
-      model: state.settings?.model ?? "",
-      reasoningEffort: state.settings?.reasoningEffort ?? "",
-      style: state.settings?.style ?? "concise",
-      includeRecentContext: Boolean(state.settings?.includeRecentContext),
-      systemPrompt: state.settings?.systemPrompt ?? defaultSystemPrompt,
-    });
-  }, [defaultSystemPrompt, eligibleInstances, settingsOpen, state.settings]);
-
+  const dialog = usePromptOptimizationDialogController({
+    state,
+    eligibleInstances,
+    allInstances: instances,
+    fallbackModels: models,
+    defaultSystemPrompt,
+    onUpdateSettings,
+    onSaveSettings,
+  });
   const isLoading = state.status === "loading";
   const canUndo = state.status === "applied" && state.canUndo !== false && Boolean(onUndo);
   const buttonState = isLoading ? "loading" : canUndo ? "optimized" : "idle";
-  const canOpenSettings = Boolean(onSaveSettings || onUpdateSettings);
+  const canOpenSettings = Boolean(onSaveSettings || onUpdateSettings) && state.settingsSupported !== false && state.readOnly !== true;
+  const selectedModelCap = dialog.selectedModelCap;
+  const selectedInstanceEligible = dialog.selectedInstanceEligible;
+  // 按 v0.1.3 基线还原（UIP-0221，用户亲手填写，baseline-src prompt-optimization.js:238-244）：
+  // 系统提示词标题与文本域 aria-label 随当前选中优化风格动态展示「<风格名>系统提示词」（如「简洁系统提示词」），桌面与手机共用。
+  const activeStyleLabel = PROMPT_OPTIMIZATION_STYLES.find(style => style.value === dialog.draft.style)?.label || dialog.draft.style || "";
+  const promptHeadingText = activeStyleLabel ? `${activeStyleLabel}系统提示词` : "系统提示词";
 
-  const selectedModelCap = useMemo(() => models.find(m => m.id === draft.model) ?? null, [draft.model, models]);
-  const effortOptions = useMemo(() => resolveComposerReasoningEffortOptions(selectedModelCap), [selectedModelCap]);
-  const selectedInstanceEligible = useMemo(() => {
-    const matched = eligibleInstances.find(inst => inst.id === draft.instanceId);
-    return Boolean(matched && !matched.disabled && matched.ready !== false);
-  }, [draft.instanceId, eligibleInstances]);
-  const instanceSelectOptions = useMemo(() => {
-    const opts: Array<{ value: string; label: string; icon?: ReactNode; disabled?: boolean }> = eligibleInstances.map(inst => ({
-      value: inst.id,
-      label: inst.label,
-      icon: <Icon name={inst.backend} size="1em" />,
-      disabled: inst.disabled || inst.ready === false,
-    }));
-    if (draft.instanceId && !opts.some(opt => opt.value === draft.instanceId)) {
-      const known = instances.find(inst => inst.id === draft.instanceId);
-      const isClaudeAccount = known?.backend === "claude" && known.connectionMode !== "api";
-      const label = known ? (isClaudeAccount ? `${known.label}（账号登录暂不支持）` : `${known.label}（暂不可用）`) : `${draft.instanceId}（暂不可用）`;
-      opts.push({
-        value: draft.instanceId,
-        label,
-        icon: known ? <Icon name={known.backend} size="1em" /> : undefined,
-        disabled: true,
-      });
-    } else if (opts.length === 0) {
-      opts.push({ value: "", label: "暂无可用实例", disabled: true });
-    }
-    return opts;
-  }, [draft.instanceId, eligibleInstances, instances]);
-
-  const handleSave = async () => {
-    if (!selectedInstanceEligible) return;
-    setSaving(true);
-    try {
-      if (onSaveSettings) {
-        await onSaveSettings(draft);
-      } else {
-        onUpdateSettings?.(draft);
-      }
-      setSettingsOpen(false);
-    } finally {
-      setSaving(false);
-    }
-  };
+  // 按 v0.1.3 基线还原（UIP-0205）：提示词优化沿用模型目录档位（含 minimal），仅会话输入区默认过滤 minimal。
+  const effortOptions = useMemo(() => resolveComposerReasoningEffortOptions(selectedModelCap, { allowMinimal: true }), [selectedModelCap]);
+  const effortSelection = useMemo(
+    () =>
+      resolvePromptOptimizationEffortSelection({
+        effortOptions,
+        selectedModelCap,
+        backend: dialog.selectedInstanceBackend,
+        allowUltra: dialog.allowUltra,
+        savedEffort: dialog.draft.reasoningEffort,
+      }),
+    [dialog.allowUltra, dialog.draft.reasoningEffort, dialog.selectedInstanceBackend, effortOptions, selectedModelCap],
+  );
+  const instanceSelectOptions = useMemo(
+    () =>
+      dialog.instanceOptionSpecs.map(opt => ({
+        value: opt.value,
+        label: opt.label,
+        icon: opt.iconBackend ? <Icon name={opt.iconBackend} size="1em" /> : undefined,
+        disabled: opt.disabled,
+      })),
+    [dialog.instanceOptionSpecs],
+  );
 
   return (
     <div data-role="prompt-optimization-controls" className="inline-flex shrink-0 items-center">
@@ -436,10 +412,12 @@ export function PromptOptimizationControls({
         // 对齐 6072e9be6 session-send-controller.js:895：空输入时保持按钮启用高亮（不因 !hasPromptText 置灰），仅在整体禁用态下禁用。
         disabled={disabled}
         onContextMenu={event => {
-          if (!canOpenSettings) return;
           event.preventDefault();
           event.stopPropagation();
-          setSettingsOpen(true);
+          const pointerType = (event.nativeEvent as PointerEvent | undefined)?.pointerType;
+          // 按 v0.1.3 基线还原手机/Android 分支（UIP-0218 连带）：仅 PC 网页与 Windows 客户端响应非触摸右键打开设置弹窗。
+          if (!canOpenSettings || shouldBlockPromptOptimizationSettingsOpen({ pointerType, isAndroidContainer: state.isAndroidContainer })) return;
+          dialog.setSettingsOpen(true);
         }}
         onClick={event => {
           event.preventDefault();
@@ -463,16 +441,23 @@ export function PromptOptimizationControls({
 
       {canOpenSettings ? (
         <ContainerDialog
-          open={settingsOpen}
-          onOpenChange={setSettingsOpen}
+          open={dialog.settingsOpen}
+          onOpenChange={dialog.setSettingsOpen}
           title="提示词优化设置"
           className="prompt-optimization-settings w-[min(600px,calc(100vw-40px))] max-h-[min(760px,calc(100dvh-40px))]"
           footer={
             <>
-              <Button variant="ghost" size="md" disabled={saving} onClick={() => setSettingsOpen(false)}>
+              {/* 按 v0.1.3 基线还原（UIP-0227，baseline-src prompt-optimization.js:215）：取消按钮使用实底带框次按钮（secondary）；底栏高度 61px 按用户亲手保留的 UIP-0223 维持不变（D2）。 */}
+              <Button variant="secondary" size="md" disabled={dialog.saving} onClick={() => dialog.setSettingsOpen(false)}>
                 取消
               </Button>
-              <Button variant="primary" size="md" loading={saving} disabled={!selectedInstanceEligible} onClick={() => void handleSave()}>
+              <Button
+                variant="primary"
+                size="md"
+                loading={dialog.saving}
+                disabled={!selectedInstanceEligible}
+                onClick={() => void dialog.saveDraft(effortSelection.value)}
+              >
                 保存
               </Button>
             </>
@@ -488,8 +473,8 @@ export function PromptOptimizationControls({
                   width="full"
                   size="md"
                   searchMode="off"
-                  value={draft.instanceId}
-                  onValueChange={val => setDraft(prev => ({ ...prev, instanceId: val }))}
+                  value={dialog.draft.instanceId}
+                  onValueChange={dialog.selectInstance}
                   options={instanceSelectOptions}
                 />
               </div>
@@ -502,19 +487,9 @@ export function PromptOptimizationControls({
                   size="md"
                   searchMode="on"
                   searchPlaceholder="搜索或选择模型"
-                  value={draft.model}
-                  onValueChange={val => setDraft(prev => ({ ...prev, model: val }))}
-                  options={
-                    models.length > 0
-                      ? models
-                          .filter(m => m.hidden !== true)
-                          .map(m => ({
-                            value: m.id,
-                            label: m.displayName || m.id,
-                            description: m.displayName && m.displayName !== m.id ? m.id : undefined,
-                          }))
-                      : [{ value: draft.model || "", label: draft.model || "沿用默认模型" }]
-                  }
+                  value={dialog.modelSelection.value}
+                  onValueChange={dialog.selectModel}
+                  options={dialog.modelSelection.options}
                 />
               </div>
 
@@ -525,13 +500,13 @@ export function PromptOptimizationControls({
                   width="full"
                   size="md"
                   searchMode="off"
-                  disabled={effortOptions.length === 0}
-                  value={draft.reasoningEffort}
-                  onValueChange={val => setDraft(prev => ({ ...prev, reasoningEffort: val }))}
+                  disabled={effortSelection.options.length === 0}
+                  value={effortSelection.value}
+                  onValueChange={dialog.selectEffort}
                   options={
-                    effortOptions.length > 0
-                      ? effortOptions.map(opt => ({ value: opt.value, label: opt.label }))
-                      : [{ value: draft.reasoningEffort || "", label: "默认" }]
+                    effortSelection.options.length > 0
+                      ? effortSelection.options.map(opt => ({ value: opt.value, label: opt.label }))
+                      : [{ value: effortSelection.value || "", label: "默认" }]
                   }
                 />
               </div>
@@ -543,8 +518,8 @@ export function PromptOptimizationControls({
                   width="full"
                   size="md"
                   searchMode="off"
-                  value={draft.style}
-                  onValueChange={val => setDraft(prev => ({ ...prev, style: val as PromptOptimizationStyle }))}
+                  value={dialog.draft.style}
+                  onValueChange={dialog.selectStyle}
                   options={PROMPT_OPTIMIZATION_STYLES.map(s => ({ value: s.value, label: s.label }))}
                 />
               </div>
@@ -557,29 +532,25 @@ export function PromptOptimizationControls({
                     携带本会话近期消息辅助补全意图
                   </span>
                 </div>
-                <Switch
-                  aria-label="结合近期对话上下文"
-                  checked={draft.includeRecentContext}
-                  onCheckedChange={checked => setDraft(prev => ({ ...prev, includeRecentContext: checked }))}
-                />
+                <Switch aria-label="结合近期对话上下文" checked={dialog.draft.includeRecentContext} onCheckedChange={dialog.setIncludeContext} />
               </div>
             </div>
 
             <div className="prompt-optimization-settings-prompt flex flex-col">
               <div className="prompt-optimization-prompt-heading mb-[7px] flex min-h-[32px] items-center justify-between gap-3 text-[0.857143rem] text-muted">
-                <span>系统提示词</span>
+                <span>{promptHeadingText}</span>
                 <button
                   type="button"
-                  onClick={() => setDraft(prev => ({ ...prev, systemPrompt: defaultSystemPrompt }))}
+                  onClick={dialog.resetDefaultPrompt}
                   className="elves-focus-ring cursor-pointer border-0 bg-transparent p-0 text-[length:var(--control-font-size-sm,12px)] text-muted hover:text-fg"
                 >
                   恢复默认
                 </button>
               </div>
               <textarea
-                aria-label="提示词优化系统提示词"
-                value={draft.systemPrompt ?? ""}
-                onChange={event => setDraft(prev => ({ ...prev, systemPrompt: event.target.value }))}
+                aria-label={promptHeadingText}
+                value={dialog.activeSystemPrompt}
+                onChange={event => dialog.setPromptText(event.target.value)}
                 className="elves-focus-ring block min-h-[210px] max-h-[45dvh] w-full resize-y rounded-[10px] border border-line bg-composer px-3 py-2.5 font-mono text-[0.857143rem] leading-[1.65] text-fg outline-none"
               />
             </div>
@@ -601,9 +572,10 @@ export interface FastModeToggleProps {
 }
 
 /**
- * 输入区 Fast 闪电按钮（C-13，对齐 conversation.css:324-342 与 workspace-app.css:407-446）：
- * - 28×28px（手机 32×36px）纯闪电图标按钮，关闭态空心 muted，开启态（`aria-pressed="true"`）经 `.fast-bolt::after` 驱动 2s 1.5 遍蓝色流光；
- * - 桌面端工具栏内通过 `.fast-button + .model-button` 负外边距 `-6px` 紧贴模型名称左侧（手机归零避免重叠）。
+ * 输入区 Fast 闪电按钮（C-13，按 v0.1.3 基线还原 UIP-0109 / style.css:1361-1373 与 session-send-controller.js:1073-1086）：
+ * - 28×28px（手机 max-width:760px 及触屏 pointer:coarse 下 32×36px）纯闪电图标按钮，禁用态 opacity: 0.45 / cursor: not-allowed；
+ * - 悬停底色限定在 (hover:hover) and (pointer:fine)，避免触屏残留 hover 态；
+ * - 桌面端工具栏内通过 `.fast-button + .model-button` 负外边距 `-6px` 紧贴模型名称左侧（手机 <=760px 归零避免重叠）。
  */
 export function FastModeToggle({ enabled, loading = false, disabled = false, reason, onToggle }: FastModeToggleProps) {
   return (
@@ -613,13 +585,16 @@ export function FastModeToggle({ enabled, loading = false, disabled = false, rea
       aria-pressed={enabled}
       aria-busy={loading}
       aria-label={enabled ? "关闭本会话 Fast" : "开启本会话 Fast"}
-      title={reason || (enabled ? "Fast 模式已开启" : "开启本会话 Fast")}
+      title={reason || (enabled ? "本会话 Fast 已开启，点击关闭" : "本会话 Fast 已关闭，点击开启")}
       disabled={disabled || loading}
       onClick={() => onToggle(!enabled)}
       className={cn(
-        "fast-button elves-focus-ring grid h-7 w-7 shrink-0 cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent p-0 text-muted select-none",
-        "hover:enabled:bg-composer-hover disabled:cursor-not-allowed disabled:opacity-45",
-        "max-[760px]:h-9 max-[760px]:w-8 [&+.model-button]:-ml-1.5 max-[760px]:[&+.model-button]:ml-0",
+        // 按 v0.1.3 基线还原（UIP-0236 / UIP-0116 / UIP-0209，baseline-src style.css:536, 1361-1373）：
+        // 沿用 .icon-button 的 20px 字号与 1 倍行高（20px），键盘聚焦态附加输入框悬停底色，focus-visible 偏移 -1px 由 .elves-focus-ring 统一治理；
+        // Base UI Popover 展开时会在 .model-button 前插入 focus-guard，改用通用兄弟选择器 ~ 使桌面端闭/展态均保持 margin-left:-6px（手机 <=760px 同步归零 0px）。
+        "fast-button elves-focus-ring grid h-7 w-7 shrink-0 cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent p-0 text-[20px] leading-none text-muted select-none",
+        "[@media(hover:hover)_and_(pointer:fine)]:hover:enabled:bg-composer-hover [:root:not([data-input-modality=pointer])_&]:focus-visible:bg-composer-hover disabled:cursor-not-allowed disabled:opacity-45",
+        "max-[760px]:h-9 max-[760px]:w-8 [@media(pointer:coarse)]:h-9 [@media(pointer:coarse)]:w-8 [&:not([hidden])~.model-button]:-ml-1.5 max-[760px]:[&:not([hidden])~.model-button]:ml-0",
       )}
     >
       <span className="fast-bolt relative block h-[18px] w-[18px]" aria-hidden="true">

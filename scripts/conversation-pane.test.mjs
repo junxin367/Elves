@@ -34,8 +34,10 @@ const navStatusProto = await importWorkspaceModule("apps/elves-workspace/src/pro
 const goalState = await importWorkspaceModule("apps/elves-workspace/src/protocol/goal/state.ts");
 const windowedProto = await importWorkspaceModule("apps/elves-workspace/src/protocol/conversation/windowed-transcript.ts");
 const sessionModelProto = await importWorkspaceModule("apps/elves-workspace/src/protocol/conversation/session-model.ts");
+const viewProjectors = await importWorkspaceModule("apps/elves-workspace/src/workspace/workspaceViewProjectors.ts");
 
 const CONV_DIR = path.join(REPO_ROOT, "apps", "elves-workspace", "src", "workspace", "conversation");
+const MEDIA_DIR = path.join(REPO_ROOT, "apps", "elves-workspace", "src", "workspace", "media");
 const VIRTUAL_DIR = path.join(REPO_ROOT, "apps", "elves-workspace", "src", "engines", "virtual");
 
 function readSource(dir, name) {
@@ -947,4 +949,97 @@ test("SessionModel 生命周期（持久 vs 临时侧边过期）、租约计数
     authoritative: false,
   });
   assert.equal(retiredEpochLate.decision, "ignore");
+});
+
+/* ==================== 13. UIP-0149 / UIP-0153~0156 / UIP-0294：菜单图标尺寸、媒体条单行横向滚动与灯箱文件名还原 ==================== */
+
+test("UIP-0156 / UIP-0294：projectTurnsToTranscript 与 deriveMediaFileName 从非内联源路径提取文件名，内联资源回退「图片附件」", () => {
+  assert.equal(viewProjectors.deriveMediaFileName("C:\\Users\\junes\\.elves\\desktop-input-files\\abc\\image.png"), "image.png");
+  assert.equal(viewProjectors.deriveMediaFileName("/api/desktop/input-files/abc/0/photo.webp?v=1#hash"), "photo.webp");
+  assert.equal(viewProjectors.deriveMediaFileName("inline:a05ef84877b54810"), undefined);
+  assert.equal(viewProjectors.deriveMediaFileName("data:image/png;base64,iVBORw0KGgo="), undefined);
+
+  const projected = viewProjectors.projectTurnsToTranscript([
+    {
+      id: "turn-media-1",
+      items: [
+        {
+          id: "u-media-1",
+          type: "userMessage",
+          text: "看看这几张图",
+          remoteImages: [
+            {
+              source: "C:\\Users\\junes\\.elves\\desktop-input-files\\req-1\\0\\image.png",
+              url: "/api/images/aaaaaaaaaaaaaaaaaaaaaaaa",
+              mime: "image/png",
+            },
+            {
+              source: "inline:f32e10b87e82489b",
+              url: "/api/images/bbbbbbbbbbbbbbbbbbbbbbbb",
+              mime: "image/png",
+            },
+            {
+              source: "/tmp/ignored.png",
+              name: "custom-label.jpg",
+              url: "/api/images/cccccccccccccccccccccccc",
+              mime: "image/jpeg",
+            },
+          ],
+          remoteVideos: [
+            {
+              source: "E:\\clips\\demo.mp4",
+              url: "/api/videos/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+              poster: "/api/videos/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/poster",
+              mime: "video/mp4",
+            },
+          ],
+        },
+      ],
+    },
+  ]);
+
+  assert.equal(projected.length, 1);
+  const media = projected[0].media ?? [];
+  assert.equal(media.length, 4);
+  assert.equal(media[0].alt, "image.png", "本地路径图片缺少 name/alt 时须按基线提取末尾文件名 image.png（UIP-0156、UIP-0294）");
+  assert.equal(media[0].name, "image.png");
+  assert.equal(media[1].alt, "图片附件", "inline: 内联资源 ID 不得作为面向用户的文件名");
+  assert.equal(media[1].name, undefined);
+  assert.equal(media[2].alt, "custom-label.jpg", "显式 name 应优先于 source 提取值");
+  assert.equal(media[3].alt, "demo.mp4", "远程视频缺少 name 时也应从 source 提取文件名");
+});
+
+test("UIP-0149 / UIP-0153~0156 / UIP-0294：菜单分支图标 13px、用户媒体条单行横向滚动与灯箱兜底对齐 v0.1.3 基线（含手机分支与 UIP-0157 保留）", () => {
+  // UIP-0149：助手回复 ⋯ 更多菜单「分支到新聊天」图标 13px×13px
+  const userLayersSrc = readSource(CONV_DIR, "UserMessageLayers.tsx");
+  const forkEntryMatch = userLayersSrc.match(/id:\s*"fork-turn"[\s\S]*?onSelect:/);
+  assert.ok(forkEntryMatch, "应能定位 UserMessageLayers.tsx 中的 fork-turn 菜单项");
+  assert.match(forkEntryMatch[0], /<Icon\s+name="gitBranch"\s+size="13px"\s*\/>/, "分支图标须对齐基线 13px×13px（UIP-0149）");
+
+  // UIP-0153 / UIP-0154 / UIP-0155：.user-attachments 单行横向滚动、主轴 flow-start 与横向裁剪
+  const mediaLightboxSrc = readSource(CONV_DIR, "MediaLightbox.tsx");
+  const stripTagMatch = mediaLightboxSrc.match(/<div[\s\S]*?data-role="message-media-strip"[\s\S]*?>/);
+  assert.ok(stripTagMatch, "应能定位 .user-attachments 容器节点");
+  assert.match(stripTagMatch[0], /\bflex-nowrap\b/, ".user-attachments 须恢复 flex-nowrap（UIP-0153）");
+  assert.doesNotMatch(stripTagMatch[0], /\bflex-wrap\b/, ".user-attachments 不得使用 flex-wrap（UIP-0153）");
+  assert.match(stripTagMatch[0], /\bjustify-start\b/, ".user-attachments 须恢复 justify-start（UIP-0154）");
+  assert.doesNotMatch(stripTagMatch[0], /\bjustify-end\b/, ".user-attachments 不得使用 justify-end（UIP-0154）");
+  assert.match(stripTagMatch[0], /\boverflow-x-auto\b/, ".user-attachments 须恢复 overflow-x-auto（UIP-0155）");
+  assert.match(stripTagMatch[0], /\boverflow-y-hidden\b/, ".user-attachments 须恢复 overflow-y-hidden（UIP-0155）");
+  assert.match(stripTagMatch[0], /\boverscroll-x-contain\b/, ".user-attachments 须保留 overscroll-x-contain");
+  assert.match(mediaLightboxSrc, /transition-opacity hover:opacity-90/, "UIP-0157 保留项：缩略图悬停透明度过渡不得被回退");
+  assert.match(mediaLightboxSrc, /message-video-name[\s\S]*?max-\[760px\]:px-1\.5/, "手机端 <=760px 视频卡片文件名左右内边距须收紧为 6px（style.css:2418）");
+
+  // UIP-0154：ConversationMessageRow 不得向 MessageMediaStrip 传入 justify-end 覆盖主轴对齐
+  const rowSrc = readSource(CONV_DIR, "ConversationMessageRow.tsx");
+  const mediaStripCall = rowSrc.match(/<MessageMediaStrip[\s\S]*?\/>/);
+  assert.ok(mediaStripCall, "应能定位 ConversationMessageRow.tsx 中的 MessageMediaStrip 调用");
+  assert.doesNotMatch(mediaStripCall[0], /justify-end/, "ConversationMessageRow 不得传 justify-end 覆盖 .user-attachments 的 flow-start（UIP-0154）");
+
+  // UIP-0156 / UIP-0294：SharedImageLightbox 保留三处基线兜底，不提前以「图片预览」覆盖无 alt 时的「图片」与「附件」
+  const sharedLightboxSrc = readSource(MEDIA_DIR, "SharedImageLightbox.tsx");
+  assert.doesNotMatch(sharedLightboxSrc, /alt\s*=\s*"图片预览"/, "SharedImageLightbox 参数不得把 alt 默认写死为「图片预览」");
+  assert.match(sharedLightboxSrc, /aria-label=\{normalizedAlt \|\| "图片预览"\}/);
+  assert.match(sharedLightboxSrc, /const displayAlt = normalizedAlt \|\| "图片";/);
+  assert.match(sharedLightboxSrc, /\$\{captionPrefix\}：\$\{normalizedAlt \|\| "附件"\}/);
 });

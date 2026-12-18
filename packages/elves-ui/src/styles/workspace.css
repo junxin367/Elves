@@ -164,9 +164,11 @@
    * 仅关闭时保持 120ms 快速退场（--duration-menu-exit: 120ms），采用先慢后快 Ease-In（--motion-ease-exit）同步微缩放（1→0.96）、
    * 沿触发方向轻位移（--menu-exit-shift）与透明度（100%→0%），退场期间立即 pointer-events: none 不阻塞后续操作；
    * 遵循 prefers-reduced-motion: reduce 立即关闭不等待动画。
-   * 对齐 6072e9be6 features.css:1171-1172 & shared-ui.css:396：弹层背景统一复用 --control-bg（回退 --side），
-   * 内部 --hover 映射为弹层专用 --control-hover，确保深浅主题与自定义背景图下菜单底色与悬停态一致。 */
+   * 按 v0.1.3 基线还原（UIP-0318 / style.css:3738-3739）：全部菜单弹层（含 .session-related-menu）统一使用控件表面
+   * var(--control-bg, var(--side))（暗色 rgb(50, 50, 50)、浅色 rgb(255, 255, 255)）与 --control-hover，桌面与手机共用。 */
   .elves-menu-popup {
+    --hover: var(--control-hover);
+    background: var(--control-bg, var(--side));
     color: var(--text);
     border: 1px solid var(--line);
     border-radius: var(--radius-popup, 12px);
@@ -179,16 +181,6 @@
     transform: scale(1) translateY(0);
     transition: none;
     will-change: opacity, transform;
-  }
-
-  .elves-menu-popup:not(.session-related-menu) {
-    --hover: var(--control-hover);
-    background: var(--control-bg, var(--side));
-  }
-
-  /* 对齐 6072e9be6 features.css:889：常驻会话主菜单使用主画布底色 var(--bg) 并继承根级原生 --hover。 */
-  .elves-menu-popup.session-related-menu {
-    background: var(--bg);
   }
 
   /* 触屏设备不保留悬停高亮底色（对齐 6072e9be6 shared-ui.css:435） */
@@ -220,6 +212,27 @@
     transition:
       opacity var(--duration-menu-exit, 120ms) var(--motion-ease-exit, cubic-bezier(0.4, 0, 1, 1)),
       transform var(--duration-menu-exit, 120ms) var(--motion-ease-exit, cubic-bezier(0.4, 0, 1, 1));
+  }
+
+  /* 用户要求（UIP-0190：“保留120ms 的退场，但是不要下移，直接淡化就好了”；UIP-0176、UIP-0234 同口径）：
+   * 会话统计悬浮卡、Claude/AGY 额度悬浮卡与上下文用量气泡通过 data-exit-motion="fade" 启用纯淡出变体，
+   * 打开时沿用基线 0ms 即时显现，关闭时仅保留 120ms（--duration-menu-exit）先慢后快（--motion-ease-exit）纯 opacity（1→0）淡出，
+   * 全程保持 transform / translate / scale 为 none 不位移不缩放；仅作用于声明该属性的浮层，不影响其他菜单与代理管理器，桌面与手机共用。 */
+  .elves-menu-popup[data-exit-motion="fade"] {
+    transform: none;
+    translate: none;
+    scale: none;
+    will-change: opacity;
+  }
+
+  .elves-menu-popup[data-exit-motion="fade"][data-ending-style],
+  .elves-menu-popup[data-exit-motion="fade"].ui-menu-closing[data-menu-closing="true"] {
+    opacity: 0;
+    transform: none;
+    translate: none;
+    scale: none;
+    pointer-events: none;
+    transition: opacity var(--duration-menu-exit, 120ms) var(--motion-ease-exit, cubic-bezier(0.4, 0, 1, 1));
   }
 
   /* DESIGN.md 第 99.1-99.3 条：模态弹窗 220ms Ease-Out 弹入、165ms Ease-In 弹出，遮罩层仅纯透明度过渡。
@@ -275,26 +288,27 @@
       translate var(--motion-exit-ms, 165ms) var(--motion-ease-exit, cubic-bezier(0.4, 0, 1, 1));
   }
 
-  /* DESIGN.md 第 57 条：Tooltip 主题色浮层 */
+  /* 按 v0.1.3 基线还原（UIP-0283/0284/0285/0286/0287/0288/0289，style.css:1313,4573）：
+   * 8px 10px 内边距、12px 圆角、1px solid 18% 前景混色边框、12px/1.45（17.4px）排版、单层阴影 0 4px 16px #0002、
+   * 默认 pointer-events: none 且无过渡动画（0ms 直显直隐，保持 transition-property: all / transition-duration: 0s）；
+   * 仅可交互或点击固定的提示层开放 pointer-events: auto 以便移入阅读、选择和复制。 */
   .elves-tooltip-popup {
     background: var(--tooltip-bg);
     color: var(--tooltip-text);
-    border-radius: 6px;
-    padding: 4px 8px;
-    font-size: var(--menu-description-font-size, 11px);
-    line-height: 1.4;
-    box-shadow: var(--menu-shadow);
-    opacity: 1;
-    transform: scale(1);
-    transition:
-      opacity 150ms var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1)),
-      transform 150ms var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1));
+    border: 1px solid color-mix(in srgb, var(--tooltip-text) 18%, var(--tooltip-bg));
+    border-radius: 12px;
+    padding: 8px 10px;
+    font-size: var(--control-font-size-sm, 12px);
+    line-height: 1.45;
+    box-shadow: 0 4px 16px #0002;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    pointer-events: none;
   }
 
-  .elves-tooltip-popup[data-starting-style],
-  .elves-tooltip-popup[data-ending-style] {
-    opacity: 0;
-    transform: scale(var(--motion-scale-from, 0.96));
+  .elves-tooltip-popup[data-tooltip-interactive="true"],
+  .elves-tooltip-popup[data-tooltip-pinned="true"] {
+    pointer-events: auto;
   }
 
   /* DESIGN.md 普通 Input 规则：数字输入框统一隐藏浏览器原生上下微调按钮（spin button） */
@@ -479,34 +493,32 @@
     }
   }
 
-  /* DESIGN.md 第 99.1-99.3 条：手机端独立整页 220ms Ease-Out 弹入 / 165ms Ease-In 弹出，锚点靠右贴合推入来源 */
+  /* 用户要求（2026-12-18 13:46，对准基线 style.css .session-tools-screen 与 DESIGN.md 第 99.1-99.3 条）：
+     手机端独立整页（会话菜单变更/文件/后台任务/子智能体及二级详情页）须以 220ms Ease-Out 从右侧整屏 100% 推入、
+     165ms Ease-In 向右侧整屏 100% 推出，叠加 scale(0.96↔1) 与 opacity(0↔1)，锚点固定 right center。 */
   .elves-mobile-screen {
     opacity: 1;
-    translate: 0 0;
-    scale: 1;
+    transform: translate3d(0, 0, 0) scale(1);
     transform-origin: right center;
     transition:
-      opacity var(--motion-enter-ms, 220ms) var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1)),
-      translate var(--motion-enter-ms, 220ms) var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1)),
-      scale var(--motion-enter-ms, 220ms) var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1));
-    will-change: opacity, translate, scale;
+      transform var(--motion-enter-ms, 220ms) var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1)),
+      opacity var(--motion-enter-ms, 220ms) var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1));
+    will-change: transform, opacity;
   }
 
   .elves-mobile-screen[data-state="entering"] {
     opacity: 0;
-    translate: var(--motion-shift-panel, 14px) 0;
-    scale: var(--motion-scale-from, 0.96);
+    transform: translate3d(100%, 0, 0) scale(var(--motion-scale-from, 0.96));
+    transition: none;
   }
 
   .elves-mobile-screen[data-state="exiting"] {
     opacity: 0;
-    translate: var(--motion-shift-panel, 14px) 0;
-    scale: var(--motion-scale-from, 0.96);
+    transform: translate3d(100%, 0, 0) scale(var(--motion-scale-from, 0.96));
     pointer-events: none;
     transition:
-      opacity var(--motion-exit-ms, 165ms) var(--motion-ease-exit, cubic-bezier(0.4, 0, 1, 1)),
-      translate var(--motion-exit-ms, 165ms) var(--motion-ease-exit, cubic-bezier(0.4, 0, 1, 1)),
-      scale var(--motion-exit-ms, 165ms) var(--motion-ease-exit, cubic-bezier(0.4, 0, 1, 1));
+      transform var(--motion-exit-ms, 165ms) var(--motion-ease-exit, cubic-bezier(0.4, 0, 1, 1)),
+      opacity var(--motion-exit-ms, 165ms) var(--motion-ease-exit, cubic-bezier(0.4, 0, 1, 1));
   }
 
   /* macOS 原生壳（TitleBarStyle::Overlay）红黄绿交通灯安全留白令牌，与 MainNavigation.tsx 联动 */
@@ -518,7 +530,13 @@
 
 /* ---------- 未分层高优先级规则区（优先于全部 @layer，零强制声明） ---------- */
 
-/* DESIGN.md 第 42.2 条 & UI-003：1px 内描边焦点，鼠标/触屏指针操作（data-input-modality="pointer"）后不残留焦点环，仅键盘导航显示焦点环 */
+/* DESIGN.md 第 42.2 条 & UI-003，按 v0.1.3 基线还原（UIP-0015 / UIP-0054 / UIP-0179 / UIP-0188 / UIP-0208 / UIP-0215 / UIP-0233 / UIP-0236 / UIP-0243，baseline-src style.css:490, 4406）：
+ * - 键盘模式（:not([data-input-modality="pointer"])）下 .elves-focus-ring:focus-visible 显示 1px 内描边（outline-offset: -1px）并透明化边框防双层边框；
+ * - 指针模式（data-input-modality="pointer"）下：
+ *   1) 普通及非 Select/DateTime 展开触发器（统计、额度、模型、上下文等 Popover）在 :focus:not(:focus-visible) 仅隐藏 outline（保持常态 outline-offset: 0px），
+ *      在 :focus-visible 下抑制为 outline: none 同时保留 outline-offset: -1px（不再退化为浏览器默认 1px auto rgb(16, 16, 16) 与 0px 偏移）；
+ *   2) 已展开的 Select（[aria-haspopup="listbox"]）与 DateTimePicker（[data-trigger-mode="trigger"]）触发器在 :focus-visible 下保留 1px 内描边（var(--focus-ring) / 无效态 var(--danger)，outline-offset: -1px），
+ *      且不清除其展开态常驻内描边；桌面与手机共用，不影响独立代理管理器 Select / DateTimePicker 展开态。 */
 :root:not([data-input-modality="pointer"]) .elves-focus-ring:focus-visible {
   outline: 1px solid var(--focus-ring);
   outline-offset: -1px;
@@ -531,11 +549,31 @@
   border-color: transparent;
 }
 
-/* 指针模式下抑制非展开控件焦点环（覆盖浏览器对点击/回焦派发的 :focus 与 :focus-visible），
- * 排除已展开下拉/日期触发器（保留单圈 1px 展开内描边），且不清除选中态投影（保留 Segmented 与今日日期阴影）。 */
 :root[data-input-modality="pointer"]
-  .elves-focus-ring:not([aria-expanded="true"], [data-popup-open]):is(:focus, :focus-visible) {
+  .elves-focus-ring:not(
+    [aria-haspopup="listbox"][aria-expanded="true"],
+    [aria-haspopup="listbox"][data-popup-open],
+    [data-trigger-mode="trigger"][aria-expanded="true"],
+    [data-trigger-mode="trigger"][data-popup-open]
+  ):focus:not(:focus-visible) {
   outline: none;
+}
+
+:root[data-input-modality="pointer"] .elves-focus-ring:focus-visible {
+  outline: none;
+  outline-offset: -1px;
+}
+
+:root[data-input-modality="pointer"]
+  .elves-focus-ring:is([aria-haspopup="listbox"], [data-trigger-mode="trigger"]):is([aria-expanded="true"], [data-popup-open]):focus-visible {
+  outline: 1px solid var(--focus-ring);
+  outline-offset: -1px;
+}
+
+:root[data-input-modality="pointer"]
+  .elves-focus-ring[aria-invalid="true"]:is([aria-haspopup="listbox"], [data-trigger-mode="trigger"]):is([aria-expanded="true"], [data-popup-open]):focus-visible {
+  outline: 1px solid var(--danger);
+  outline-offset: -1px;
 }
 
 /* 用户要求菜单键盘焦点保留 1px 内描边；原生 focus-visible 判定不能被全局 pointer 模式的清除规则覆盖
@@ -558,9 +596,6 @@
   .elves-dialog-popup,
   .elves-dialog-popup[data-starting-style],
   .elves-dialog-popup[data-ending-style],
-  .elves-tooltip-popup,
-  .elves-tooltip-popup[data-starting-style],
-  .elves-tooltip-popup[data-ending-style],
   .elves-toast-item,
   .elves-toast-item[data-state="entering"],
   .elves-toast-item[data-state="exiting"],

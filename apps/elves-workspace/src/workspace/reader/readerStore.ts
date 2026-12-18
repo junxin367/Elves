@@ -93,11 +93,25 @@ export function createReaderStore(storeOptions: CreateReaderStoreOptions = {}): 
     };
 
     const performResetAllSessions = (nextAuthEpoch?: number) => {
-      workerRuntime.reset();
       const currentState = get();
       const currentEpoch = currentState.authEpoch;
-      const resolvedEpoch =
-        typeof nextAuthEpoch === "number" && Number.isFinite(nextAuthEpoch) && nextAuthEpoch !== currentEpoch ? nextAuthEpoch : currentEpoch + 1;
+      const hasExplicitEpoch = typeof nextAuthEpoch === "number" && Number.isFinite(nextAuthEpoch);
+      // 按 v0.1.3 基线还原（UIP-0003 / UIP-0237 / UIP-0299 / UIP-0305）：显式传入等于当前代次的 authEpoch 时幂等对齐，
+      // 不递增为 currentEpoch + 1，阻断 pagehide / 授权重置后 WorkspaceRootApp -> WorkspaceReader -> readerStore 触发 React #185。
+      if (hasExplicitEpoch && nextAuthEpoch === currentEpoch) {
+        const abortedRequests = registry.clearAll("reader-auth-changed");
+        const hasSessions = Object.keys(currentState.sessions).length > 0;
+        const revokedLeases = hasSessions ? revokeHtmlLeasesFromTabs(collectAllTabs(currentState.sessions), revokeHtmlLeaseHandler, "auth-changed") : 0;
+        if (hasSessions || abortedRequests > 0 || revokedLeases > 0) {
+          workerRuntime.reset();
+          titleOriginByThread.clear();
+          scheduledRevisionByThread.clear();
+          if (hasSessions) set({ sessions: {} });
+        }
+        return { authEpoch: currentEpoch, abortedRequests, revokedLeases };
+      }
+      workerRuntime.reset();
+      const resolvedEpoch = hasExplicitEpoch ? nextAuthEpoch : currentEpoch + 1;
       const abortedRequests = registry.clearAll("reader-auth-changed");
       const revokedLeases = revokeHtmlLeasesFromTabs(collectAllTabs(currentState.sessions), revokeHtmlLeaseHandler, "auth-changed");
       titleOriginByThread.clear();

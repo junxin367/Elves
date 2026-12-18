@@ -66,6 +66,8 @@ export interface SideSessionMenuProps {
   readonly hasSelectedThread?: boolean;
   /** 是否被移动端关联整页覆盖（保留主会话身份且冻结位置跟踪） */
   readonly covered?: boolean;
+  /** 所属会话工作区是否处于可见路由；切离会话页时立即关闭弹层防止锚点隐藏残留于左上角（UIP-0274） */
+  readonly workspaceVisible?: boolean;
   /** 是否存在真实可见的全屏工具覆盖层（不含挂起垫底列表）；存在时外部点击不误关下层菜单 */
   readonly hasVisibleFullscreenTool?: boolean;
   /** 跨后端冷加载期间保活挂起态，禁止将旧子智能体列表清空覆写 */
@@ -103,6 +105,7 @@ export function SideSessionMenu({
   readOnly = false,
   hasSelectedThread = true,
   covered = false,
+  workspaceVisible = true,
   hasVisibleFullscreenTool = false,
   keepPendingSubagents = false,
   authEpoch = 1,
@@ -130,6 +133,8 @@ export function SideSessionMenu({
 }: SideSessionMenuProps) {
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
   const isOpen = controlledOpen !== undefined ? controlledOpen : uncontrolledOpen;
+  // 按 v0.1.3 基线还原（UIP-0274 / dialog.js:360）：切离会话视图首帧即拦截 Portal 渲染并同步复位开关态，杜绝 0ms 错位残留（桌面与手机共用）。
+  const effectiveOpen = isOpen && workspaceVisible;
   const setOpen = useCallback(
     (next: boolean) => {
       if (controlledOpen === undefined) setUncontrolledOpen(next);
@@ -178,6 +183,14 @@ export function SideSessionMenu({
     }
   }, [authEpoch, setOpen]);
 
+  // 按 v0.1.3 基线还原（UIP-0274 / dialog.js:360）：离开会话视图进入设置页/远程会话页时自动关闭会话菜单与右键菜单。
+  useEffect(() => {
+    if (workspaceVisible) return;
+    restoreFocusOnCloseRef.current = false;
+    setSideCtxMenu(prev => (prev.open ? { open: false, item: null, point: null } : prev));
+    if (isOpen) setOpen(false);
+  }, [isOpen, setOpen, workspaceVisible]);
+
   const effectiveSnapshot = useMemo(() => {
     if (covered && frozenSnapshotRef.current) {
       return frozenSnapshotRef.current;
@@ -200,6 +213,9 @@ export function SideSessionMenu({
 
   const mobileDismissMode = detectMobileMenuDismissMode(isDesktopClient, isAndroidContainer, isMobileLayout);
   const isNarrowViewport = isMobileLayout ?? (typeof window !== "undefined" ? window.innerWidth <= READER_MOBILE_BREAKPOINT_PX : false);
+  // 按 v0.1.3 基线还原（UIP-0024 手机连带 / session-menu.js:101-102,602-606,717-722,831）：
+  // Android 容器（含横屏/平板宽屏）无桌面标签栏，与 <=760px 窄屏统一走移动端菜单模式（保留浏览器/后台任务入口、不附加桌面快捷键提示）。
+  const isMobileMenuMode = isAndroidContainer || isNarrowViewport;
 
   const runningTasks = useMemo(
     () => (effectiveSnapshot?.backgroundTasks ?? []).filter(item => item.status === "running"),
@@ -225,7 +241,7 @@ export function SideSessionMenu({
   const completedSubagentCount = subagentsEnabled ? (effectiveSnapshot?.completedSubagentCount ?? 0) : 0;
   const sideThreads = sideThreadsEnabled ? (effectiveSnapshot?.sideThreads ?? []) : [];
   const hasUnreadSideThread = useMemo(() => sideThreads.some(item => resolveSideThreadStatusBadge(item).state === "unread"), [sideThreads]);
-  const hasLiveTimers = isOpen && !covered && connected && (activeSubagents.length > 0 || runningTasks.length > 0);
+  const hasLiveTimers = effectiveOpen && !covered && connected && (activeSubagents.length > 0 || runningTasks.length > 0);
 
   // 菜单展开且存在运行中子智能体或后台任务时，每秒更新实时耗时
   // 用户要求鼠标悬停会话菜单项时 hover 高亮保持稳定、不闪烁：
@@ -240,20 +256,20 @@ export function SideSessionMenu({
   // 恢复所属会话的菜单阅读滚动位置
   const snapshotThreadId = effectiveSnapshot?.threadId || "__default__";
   useEffect(() => {
-    if (!isOpen) return;
+    if (!effectiveOpen) return;
     const el = scrollContainerRef.current;
     if (!el) return;
     const saved = scrollTopByThreadRef.current.get(snapshotThreadId);
     if (typeof saved === "number" && saved > 0) {
       el.scrollTop = saved;
     }
-  }, [isOpen, snapshotThreadId]);
+  }, [effectiveOpen, snapshotThreadId]);
 
   useSideMenuBoundsPosition({
-    isOpen,
+    isOpen: effectiveOpen,
     covered,
     isDesktopClient,
-    isNarrowViewport,
+    isNarrowViewport: isMobileMenuMode,
     triggerRef,
     scrollContainerRef,
     virtualAnchorRef,
@@ -265,7 +281,7 @@ export function SideSessionMenu({
   }, [setOpen]);
 
   useMobileSideMenuDismiss({
-    isOpen,
+    isOpen: effectiveOpen,
     mobileDismissMode,
     covered,
     hasVisibleFullscreenTool,
@@ -338,18 +354,20 @@ export function SideSessionMenu({
       : null;
 
   // 用户要求 PC 布局（宽于 760px）顶部只展示变更与文件（无浏览器与固定后台任务行，运行中后台任务独立成组）；
-  // 手机窄屏（<=760px）保留浏览器与后台任务入口（对齐 6072e9be6 session-menu.js:775-783）。
-  const showMobileBrowserItem = Boolean(onOpenBrowser && !isDesktopClient && isNarrowViewport);
-  const showMobileTaskRecordsItem = Boolean(onOpenTaskRecords && isNarrowViewport && hasSelectedThread);
+  // 手机窄屏（<=760px）与 Android 容器保留浏览器与后台任务入口（对齐 6072e9be6 session-menu.js:101-102,602-606,775-783）。
+  const showMobileBrowserItem = Boolean(onOpenBrowser && !isDesktopClient && isMobileMenuMode);
+  const showMobileTaskRecordsItem = Boolean(onOpenTaskRecords && isMobileMenuMode && hasSelectedThread);
   const isMacPlatform =
     typeof navigator !== "undefined" &&
     /Mac/i.test((navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData?.platform || navigator.platform || "");
-  const createSideTitle = !isNarrowViewport ? `新建侧边会话（${isMacPlatform ? "⌘⌥S" : "Ctrl+Alt+S"}）` : "新建侧边会话";
+  const createSideTitle = !isMobileMenuMode ? `新建侧边会话（${isMacPlatform ? "⌘⌥S" : "Ctrl+Alt+S"}）` : "新建侧边会话";
+  // 按 v0.1.3 基线还原（UIP-0321 / UIP-0024 手机连带，session-menu.js:101-102,717-722）：仅桌面宽屏声明 aria-keyshortcuts，手机窄屏与 Android 容器不附加键盘快捷键提示。
+  const createSideKeyShortcuts = !isMobileMenuMode ? (isMacPlatform ? "Meta+Alt+S" : "Control+Alt+S") : undefined;
 
   return (
     <>
       <PopoverRoot
-        open={isOpen}
+        open={effectiveOpen}
         modal={false}
         onOpenChange={(nextOpen, eventDetails) => {
           if (nextOpen) {
@@ -357,25 +375,15 @@ export function SideSessionMenu({
             setOpen(true);
             return;
           }
-          // 用户要求（product-behavior.md#会话菜单的展开状态）：
-          // - PC 保持常驻展开：点击工具、正文、侧栏、右侧标签页或页面空白均不自动收起，也不拦截原操作；
+          // 用户要求（product-behavior.md#会话菜单的展开状态）并按 v0.1.3 基线还原（UIP-0323 / UIP-0025，D5 依定稿实现，session-menu.js:104,282-284,1060-1067）：
+          // - PC 与手机均保持常驻展开：点击工具、正文、侧栏、右侧标签页、页面空白或按 Escape 均不自动收起主会话菜单（二级右键菜单由 ContextMenu 自身响应 Escape 关闭）；
           // - 手机端进入全屏子页及点击子页内容/返回按钮同样保持展开，仅在主会话未被覆盖时由上方外点/滑动监听关闭；
-          // - Base UI 自动触发的 outside-press / focus-out 一律拦截，仅放行再次点击四宫格图标或菜单内按 Esc。
+          // - Base UI 自动触发的 outside-press / focus-out / escape-key 一律拦截，仅放行再次点击四宫格图标（trigger-press）。
           const reason = eventDetails?.reason;
           if (reason === "trigger-press") {
             restoreFocusOnCloseRef.current = false;
             setOpen(false);
             return;
-          }
-          if (reason === "escape-key") {
-            const panel = scrollContainerRef.current?.closest?.("[data-side-session-menu-panel]");
-            const active = typeof document !== "undefined" ? document.activeElement : null;
-            const focusInside = Boolean(active && (panel?.contains(active) || triggerRef.current?.contains(active)));
-            if (focusInside && !sideCtxMenu.open) {
-              restoreFocusOnCloseRef.current = true;
-              setOpen(false);
-              return;
-            }
           }
           eventDetails?.cancel?.();
         }}
@@ -391,10 +399,11 @@ export function SideSessionMenu({
               data-has-unread-side-thread={hasUnreadSideThread ? "true" : "false"}
               aria-label={activeBadgeCount > 0 ? `会话菜单（${activeBadgeCount} 项进行中）` : "会话菜单"}
               aria-haspopup="menu"
-              aria-expanded={isOpen}
+              aria-expanded={effectiveOpen}
               title="会话菜单"
               className={cn(
-                "session-tools-trigger elves-focus-ring relative inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-[8px] border-0 bg-transparent p-0 text-muted transition-colors hover:bg-hover hover:text-fg aria-[expanded=true]:bg-hover aria-[expanded=true]:text-fg",
+                // 按 v0.1.3 基线还原（UIP-0009 / UIP-0025，baseline-src style.css:468,534,2909）：#open-session-tools 常态使用主前景色 var(--text)（暗色 rgb(212,212,212)、浅色 rgb(26,28,31)），并移除 transition-colors 沿用基线 0.15s ease 过渡避免多余 outline-color 动效（桌面与手机共用）。
+                "session-tools-trigger elves-focus-ring relative inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-[8px] border-0 bg-transparent p-0 text-fg hover:bg-hover aria-[expanded=true]:bg-hover",
                 hasUnreadSideThread && "has-unread-side-thread",
                 runningTasks.length > 0 && "has-background-tasks",
                 triggerClassName,
@@ -406,47 +415,73 @@ export function SideSessionMenu({
           }
         />
 
+        {/* 按 v0.1.3 基线还原（UIP-0023 / UIP-0025 / UIP-0318 / UIP-0319，baseline-src session-menu.js:88 & style.css:3427,3434,3738）：
+            外层弹层声明 role="menu" 与 aria-label="会话菜单"，设置 data-direction="left" 对齐基线 transform-origin: right top（300px 0px）120ms 退场，
+            统一使用控件表面 var(--control-bg, var(--side)) 并承载 max-height（默认 min(480px, 80dvh) / 动态 --side-menu-max-height）与 overflow-y: auto，桌面与手机共用。 */}
         <PopoverContent
+          ref={scrollContainerRef}
+          role="menu"
+          aria-label="会话菜单"
+          data-direction="left"
           positionerAnchor={virtualAnchorRef.current}
           side="bottom"
           align="end"
           sideOffset={SIDE_MENU_EDGE_GAP_PX}
           initialFocus={false}
           finalFocus={() => restoreFocusOnCloseRef.current}
+          onScroll={event => {
+            scrollTopByThreadRef.current.set(snapshotThreadId, event.currentTarget.scrollTop);
+          }}
           data-side-session-menu-panel="true"
           style={menuBoundsState ? { width: `${menuBoundsState.width}px` } : undefined}
-          className="session-related-menu w-[300px] max-w-[calc(100vw-16px)] rounded-[var(--radius-popup,12px)] border border-line bg-bg p-[var(--menu-padding,4px)]"
+          className="session-related-menu w-[300px] max-w-[calc(100vw-16px)] max-h-[var(--side-menu-max-height,min(480px,80dvh))] overflow-auto overflow-x-hidden overflow-y-auto overscroll-contain rounded-[var(--radius-popup,12px)] border border-line p-[var(--menu-padding,4px)]"
         >
-          <div
-            ref={scrollContainerRef}
-            onScroll={event => {
-              scrollTopByThreadRef.current.set(snapshotThreadId, event.currentTarget.scrollTop);
-            }}
-            style={menuBoundsState ? { maxHeight: `${menuBoundsState.maxHeight}px` } : undefined}
-            className="flex max-h-[var(--side-menu-max-height,min(480px,78dvh))] flex-col overflow-y-auto overscroll-contain"
-            data-side-session-menu="true"
-          >
-            {/* 1. 顶部快捷工具区（对齐 6072e9be6 session-menu.js:775-784：纯文字左对齐无左侧图标） */}
+          <div className="flex flex-col" data-side-session-menu="true">
+            {/* 1. 顶部快捷工具区（对齐 6072e9be6 session-menu.js:73,508,602-606,775-784：纯文字左对齐无左侧图标，桌面变更/文件与手机浏览器/后台任务统一声明 role="menuitem"（UIP-0023）） */}
             {onOpenChanges || onOpenFiles || showMobileBrowserItem || showMobileTaskRecordsItem ? (
               <div className="flex flex-col">
                 {onOpenChanges ? (
-                  <button type="button" data-menu-key="changes" onClick={() => handleMenuSubpageNavigate(onOpenChanges)} className={SIDE_MENU_ITEM_CLASS}>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-menu-key="changes"
+                    onClick={() => handleMenuSubpageNavigate(onOpenChanges)}
+                    className={SIDE_MENU_ITEM_CLASS}
+                  >
                     <span className="min-w-0 flex-1 truncate">变更</span>
                   </button>
                 ) : null}
                 {onOpenFiles ? (
-                  <button type="button" data-menu-key="files" onClick={() => handleMenuSubpageNavigate(onOpenFiles)} className={SIDE_MENU_ITEM_CLASS}>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-menu-key="files"
+                    onClick={() => handleMenuSubpageNavigate(onOpenFiles)}
+                    className={SIDE_MENU_ITEM_CLASS}
+                  >
                     <span className="min-w-0 flex-1 truncate">文件</span>
                   </button>
                 ) : null}
                 {showMobileBrowserItem ? (
-                  <button type="button" data-menu-key="browser" onClick={() => handleMenuSubpageNavigate(onOpenBrowser)} className={SIDE_MENU_ITEM_CLASS}>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-menu-key="browser"
+                    onClick={() => handleMenuSubpageNavigate(onOpenBrowser)}
+                    className={SIDE_MENU_ITEM_CLASS}
+                  >
                     <span className="min-w-0 flex-1 truncate">浏览器</span>
                   </button>
                 ) : null}
                 {/* 用户要求窄屏会话菜单的原“任务记录”统一改名为“后台任务”，紧随“浏览器”并保留原有会话与能力条件（menuKey 保留兼容）。 */}
                 {showMobileTaskRecordsItem ? (
-                  <button type="button" data-menu-key="records" onClick={() => handleMenuSubpageNavigate(onOpenTaskRecords)} className={SIDE_MENU_ITEM_CLASS}>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-menu-key="records"
+                    onClick={() => handleMenuSubpageNavigate(onOpenTaskRecords)}
+                    className={SIDE_MENU_ITEM_CLASS}
+                  >
                     <span className="min-w-0 flex-1 truncate">后台任务</span>
                   </button>
                 ) : null}
@@ -455,7 +490,11 @@ export function SideSessionMenu({
 
             {/* 2. 运行中后台任务分组（仅存在运行中后台任务时展示） */}
             {runningTasks.length > 0 ? (
-              <section aria-label="后台任务" className="mt-[var(--menu-padding,4px)] flex flex-col border-t border-line pt-[var(--menu-padding,4px)]">
+              <section
+                role="group"
+                aria-label="后台任务"
+                className="mt-[var(--menu-padding,4px)] flex flex-col border-t border-line pt-[var(--menu-padding,4px)]"
+              >
                 <div className={SIDE_MENU_GROUP_HEADER_CLASS}>
                   <span className="text-[length:var(--menu-description-font-size,11px)] font-medium text-muted">后台任务</span>
                   <span className="font-mono text-[length:var(--menu-description-font-size,11px)] text-muted tabular-nums">{runningTasks.length}</span>
@@ -466,6 +505,7 @@ export function SideSessionMenu({
                     <button
                       key={task.id}
                       type="button"
+                      role="menuitem"
                       disabled={!onOpenTask}
                       onClick={() => handleMenuSubpageNavigate(() => onOpenTask?.(task))}
                       className={SIDE_MENU_ITEM_CLASS}
@@ -485,6 +525,7 @@ export function SideSessionMenu({
             {/* 3. 子智能体分组 */}
             {/* 用户要求服务模式中的侧边会话和子智能体只置灰，不增加提示。 */}
             <section
+              role="group"
               aria-label="子智能体"
               aria-disabled={!subagentsEnabled ? "true" : undefined}
               className={cn("mt-[var(--menu-padding,4px)] flex flex-col border-t border-line pt-[var(--menu-padding,4px)]", !subagentsEnabled && "opacity-45")}
@@ -501,8 +542,10 @@ export function SideSessionMenu({
               >
                 <span className="text-[length:var(--menu-description-font-size,11px)] font-medium text-muted">子智能体</span>
                 {subagentsEnabled ? (
+                  /* 按 v0.1.3 基线还原（UIP-0023 / UIP-0024 / UIP-0322，style.css:3444-3446 & session-menu.js:632-638）：分组头部操作按钮声明 role="menuitem" 并恢复 display: flex、line-height: 11px（leading-none）与 13.75×13.75px（100%）SVG，桌面与手机共用。 */
                   <button
                     type="button"
+                    role="menuitem"
                     aria-expanded={subagentsExpanded}
                     aria-label={subagentsExpanded ? "收起子智能体" : "展开子智能体"}
                     title={subagentsExpanded ? "收起子智能体" : "展开子智能体"}
@@ -510,9 +553,14 @@ export function SideSessionMenu({
                       event.stopPropagation();
                       setSubagentsExpanded(v => !v);
                     }}
-                    className="elves-focus-ring inline-grid size-[1.25em] place-items-center border-0 bg-transparent p-0 text-[length:var(--menu-description-font-size,11px)] text-muted cursor-pointer"
+                    className="elves-focus-ring flex size-[1.25em] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 text-[length:var(--menu-description-font-size,11px)] leading-none text-muted"
                   >
-                    <Icon name="chevronDown" size="1em" className={cn("transition-transform duration-120", !subagentsExpanded && "-rotate-90")} />
+                    <Icon
+                      name="chevronDown"
+                      size="100%"
+                      strokeWidth={1.8}
+                      className={cn("h-full w-full transition-transform duration-120", !subagentsExpanded && "-rotate-90")}
+                    />
                   </button>
                 ) : null}
               </div>
@@ -525,6 +573,7 @@ export function SideSessionMenu({
                       <button
                         key={agent.id}
                         type="button"
+                        role="menuitem"
                         disabled={!onOpenSubagent}
                         onClick={() => handleMenuSubpageNavigate(() => onOpenSubagent?.(agent))}
                         className={SIDE_MENU_ITEM_CLASS}
@@ -547,13 +596,15 @@ export function SideSessionMenu({
                   })}
 
                   {/* 用户要求“xxx 完成”行不加右箭头图标，点击不再在会话菜单原地展开，改为打开子智能体列表标签页（手机为独立列表整页）。 */}
+                  {/* 按 v0.1.3 基线还原（UIP-0023 / UIP-0320，style.css:3439,3476,3479 & session-menu.js:675-693）：声明 role="menuitem"，保持 space-between 图标居左、「N 完成」计数右对齐，桌面与手机共用。 */}
                   {completedSubagentCount > 0 ? (
                     <button
                       type="button"
+                      role="menuitem"
                       disabled={!onOpenSubagentsList}
                       aria-label={`查看子智能体列表（${completedSubagentCount} 完成）`}
                       onClick={() => handleMenuSubpageNavigate(onOpenSubagentsList)}
-                      className={cn(SIDE_MENU_ITEM_CLASS, "justify-start text-fg-secondary")}
+                      className={cn(SIDE_MENU_ITEM_CLASS, "text-fg-secondary")}
                     >
                       {completedSubagents.length > 0 ? (
                         <span aria-hidden="true" className="inline-flex shrink-0 items-center gap-0.5">
@@ -567,7 +618,7 @@ export function SideSessionMenu({
                           ))}
                         </span>
                       ) : null}
-                      <span className="flex-1 truncate">{completedSubagentCount} 完成</span>
+                      <span className="min-w-0 truncate tabular-nums">{completedSubagentCount} 完成</span>
                     </button>
                   ) : null}
 
@@ -586,6 +637,7 @@ export function SideSessionMenu({
             {/* 4. 侧边会话分组 */}
             {/* 用户要求服务模式中的侧边会话和子智能体只置灰，不增加提示。 */}
             <section
+              role="group"
               aria-label="侧边会话"
               aria-disabled={!sideThreadsEnabled ? "true" : undefined}
               className={cn(
@@ -595,18 +647,22 @@ export function SideSessionMenu({
             >
               <div className={SIDE_MENU_GROUP_HEADER_CLASS}>
                 <span className="text-[length:var(--menu-description-font-size,11px)] font-medium text-muted">侧边会话</span>
+                {/* 按 v0.1.3 基线还原（UIP-0023 / UIP-0024 / UIP-0321 / UIP-0322，style.css:3444-3446 & session-menu.js:713-723）：保留 role="menuitem"、data-menu-key="create" 及桌面端 aria-keyshortcuts，恢复 display: flex、line-height: 11px（leading-none）与 13.75×13.75px（100%）SVG，桌面与手机共用。 */}
                 <button
                   type="button"
+                  role="menuitem"
+                  data-menu-key="create"
                   disabled={!canCreateSide}
                   aria-label="新建侧边会话"
+                  aria-keyshortcuts={createSideKeyShortcuts}
                   title={createSideTitle}
                   onClick={() => {
                     if (!canCreateSide) return;
                     handleMenuSubpageNavigate(onCreateSideThread);
                   }}
-                  className="elves-focus-ring inline-grid size-[1.25em] place-items-center border-0 bg-transparent p-0 text-[length:var(--menu-description-font-size,11px)] text-muted cursor-pointer hover:text-fg disabled:cursor-not-allowed disabled:opacity-45"
+                  className="elves-focus-ring flex size-[1.25em] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 text-[length:var(--menu-description-font-size,11px)] leading-none text-muted hover:text-fg disabled:cursor-not-allowed disabled:opacity-45"
                 >
-                  <Icon name="plus" size="1em" />
+                  <Icon name="plus" size="100%" strokeWidth={1.8} className="h-full w-full" />
                 </button>
               </div>
 
@@ -619,6 +675,7 @@ export function SideSessionMenu({
                       <button
                         key={item.threadId}
                         type="button"
+                        role="menuitem"
                         data-state={badge.state}
                         aria-label={badge.state !== "idle" ? `${sideTitle}，${badge.label}` : sideTitle}
                         title={badge.state !== "idle" ? `${sideTitle}，${badge.label}` : sideTitle}

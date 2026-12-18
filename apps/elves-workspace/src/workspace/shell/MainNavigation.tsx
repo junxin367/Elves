@@ -110,6 +110,7 @@ function useResponsiveMobileMedia(enabled: boolean): { viewportWidth: number | u
 
 interface DesktopUpdateNavButtonProps {
   readonly snapshot: DesktopUpdateSnapshot;
+  readonly visible: boolean;
   readonly onTrigger?: () => void;
 }
 
@@ -117,8 +118,9 @@ interface DesktopUpdateNavButtonProps {
  * 桌面本机客户端自动更新入口（紧位于底部设置按钮上方 8px）：
  * - 用户要求：全程无弹窗直触更新，仅通过 36×36px 按钮内 20×20px 单一持久 SVG 圆环、顶部版本号微胶囊与 300ms Tooltip 反馈；
  * - 下载中在圆环中心展示 0~99 两位百分比，校验/已下载待安装展示绿色勾选，失败展示错误圆点。
+ * - 按 v0.1.3 基线还原（UIP-0016，desktop-update.js:162-167,295-303）：桌面主工作区常驻挂载 #desktop-update-button，常态 idle 以 hidden + display:none 隐藏且不占底栏间距。
  */
-function DesktopUpdateNavButton({ snapshot, onTrigger }: DesktopUpdateNavButtonProps) {
+function DesktopUpdateNavButton({ snapshot, visible, onTrigger }: DesktopUpdateNavButtonProps) {
   const status = String(snapshot.status || "idle");
   const percent = clampUpdateDownloadPercent(snapshot.progressPercent);
   const badgeText = formatDesktopUpdateBadgeText(snapshot);
@@ -134,18 +136,20 @@ function DesktopUpdateNavButton({ snapshot, onTrigger }: DesktopUpdateNavButtonP
   const dashOffset = isVerifying ? 0 : isLaunching ? 42 : computeRingDashOffset(snapshot.progressPercent);
 
   return (
-    <Tooltip content={tooltipText} side="right" delay={UPDATE_TOOLTIP_DELAY_MS}>
-      <div className="relative inline-flex items-center justify-center">
+    <Tooltip content={tooltipText} side="right" delay={UPDATE_TOOLTIP_DELAY_MS} disabled={!visible}>
+      <div hidden={!visible} className={cn("relative inline-flex items-center justify-center", !visible && "hidden")}>
         <Button
+          id="desktop-update-button"
           variant="ghost"
           size="md"
           iconOnly
+          hidden={!visible}
           aria-label={tooltipText}
           aria-busy={isBusy || undefined}
           data-desktop-update="true"
           data-state={status}
           onClick={() => {
-            if (isDownloading || isVerifying || isLaunching) return;
+            if (!visible || isDownloading || isVerifying || isLaunching) return;
             onTrigger?.();
           }}
           style={{
@@ -155,6 +159,7 @@ function DesktopUpdateNavButton({ snapshot, onTrigger }: DesktopUpdateNavButtonP
           }}
           className={cn(
             "relative overflow-visible border-0 p-0 text-muted hover:bg-hover hover:text-fg",
+            !visible && "hidden",
             (isAvailable || isDownloading) && "text-fg",
             isVerifying && "text-success",
             isReady && "bg-[color-mix(in_srgb,var(--green)_15%,transparent)] text-success hover:bg-[color-mix(in_srgb,var(--green)_24%,transparent)]",
@@ -289,6 +294,7 @@ export function MainNavigation({
   }
 
   const showUpdateBadge = shouldShowDesktopUpdateBadge(platform, desktopUpdate, { isSessionWindow });
+  const effectiveDesktopUpdate: DesktopUpdateSnapshot = desktopUpdate ?? { status: "idle", visibleOnError: false };
   const isMacDesktop = platform === "desktop" && osPlatform === "macos";
   const isSettingsActive = safeActiveRoute === "settings";
 
@@ -351,7 +357,8 @@ export function MainNavigation({
         paddingBottom: "max(12px, var(--safe-area-bottom, 0px))",
       }}
       className={cn(
-        "z-[var(--z-sidebar,20)] flex h-full shrink-0 flex-col items-center justify-between bg-side shadow-[inset_-1px_0_var(--line)] select-none [-webkit-user-select:none]",
+        // 按 v0.1.3 基线还原（UIP-0012，style.css:115）：左侧主导航容器 z-index 为 21，高于窄窗侧栏抽屉 z-20。
+        "z-[21] flex h-full shrink-0 flex-col items-center justify-between bg-side shadow-[inset_-1px_0_var(--line)] select-none [-webkit-user-select:none]",
         className,
       )}
     >
@@ -383,9 +390,11 @@ export function MainNavigation({
         })}
       </div>
 
-      {/* 底部固定区：桌面本机端在设置按钮正上方 8px（gap-2）按需展示自动更新入口，底部固定设置按钮 */}
+      {/* 底部固定区：桌面本机端在设置按钮正上方 8px（gap-2）常驻挂载自动更新入口（常态 hidden / display:none，UIP-0016），底部固定设置按钮 */}
       <div className="flex flex-col items-center" style={{ gap: `${MAIN_NAV_UPDATE_GAP_PX}px` }}>
-        {showUpdateBadge && desktopUpdate ? <DesktopUpdateNavButton snapshot={desktopUpdate} onTrigger={onTriggerDesktopUpdate} /> : null}
+        {plan.allowDesktopUpdateEntry ? (
+          <DesktopUpdateNavButton snapshot={effectiveDesktopUpdate} visible={showUpdateBadge} onTrigger={onTriggerDesktopUpdate} />
+        ) : null}
 
         {platform === "desktop" ? (
           <Tooltip content="设置" side="right">

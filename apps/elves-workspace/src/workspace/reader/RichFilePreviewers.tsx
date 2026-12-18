@@ -307,6 +307,21 @@ export interface SpreadsheetPreviewerProps {
   readonly onRequestFormat?: (request: ReaderFileFormatRequest) => void;
 }
 
+// 按 v0.1.3 基线还原（UIP-0340 手机连带，baseline-src/assets/harness/style.css:3588-3596）：
+// 手机窄屏（<=760px）与粗指针设备（pointer:coarse）列标高 26px、字号 11px、行高 16px、内边距 2px 3px；
+// 行号栏最小宽 35px、居中、左右内边距 3px 且横向滚动保持左冻结（交叉角 z-20 > 表头 z-10 > 行号 z-[2]）；桌面端样式不变。
+const SPREADSHEET_TABLE_MOBILE_VARS =
+  "[--sheet-row-number-width:calc(var(--sheet-row-number-digits,2)*1ch_+_20px)] max-[760px]:[--sheet-index-font-size:11px] max-[760px]:[--sheet-row-number-width:max(35px,calc(var(--sheet-row-number-digits,3)*0.65*var(--sheet-index-font-size)_+_7px))] [@media(pointer:coarse)]:[--sheet-index-font-size:11px] [@media(pointer:coarse)]:[--sheet-row-number-width:max(35px,calc(var(--sheet-row-number-digits,3)*0.65*var(--sheet-index-font-size)_+_7px))]";
+
+const SPREADSHEET_HEAD_MOBILE_CELL =
+  "max-[760px]:h-[26px] max-[760px]:px-[3px] max-[760px]:py-[2px] max-[760px]:text-[length:var(--sheet-index-font-size)] max-[760px]:leading-[16px] max-[760px]:whitespace-nowrap max-[760px]:align-middle [@media(pointer:coarse)]:h-[26px] [@media(pointer:coarse)]:px-[3px] [@media(pointer:coarse)]:py-[2px] [@media(pointer:coarse)]:text-[length:var(--sheet-index-font-size)] [@media(pointer:coarse)]:leading-[16px] [@media(pointer:coarse)]:whitespace-nowrap [@media(pointer:coarse)]:align-middle";
+
+const SPREADSHEET_CORNER_MOBILE_CELL =
+  "max-[760px]:sticky max-[760px]:left-0 max-[760px]:z-20 max-[760px]:bg-side max-[760px]:w-[var(--sheet-row-number-width)] max-[760px]:min-w-[var(--sheet-row-number-width)] [@media(pointer:coarse)]:sticky [@media(pointer:coarse)]:left-0 [@media(pointer:coarse)]:z-20 [@media(pointer:coarse)]:bg-side [@media(pointer:coarse)]:w-[var(--sheet-row-number-width)] [@media(pointer:coarse)]:min-w-[var(--sheet-row-number-width)]";
+
+const SPREADSHEET_ROW_NUMBER_MOBILE_CELL =
+  "max-[760px]:sticky max-[760px]:left-0 max-[760px]:z-[2] max-[760px]:bg-side max-[760px]:w-[var(--sheet-row-number-width)] max-[760px]:min-w-[var(--sheet-row-number-width)] max-[760px]:px-[3px] max-[760px]:py-0 max-[760px]:text-center max-[760px]:text-[length:var(--sheet-index-font-size)] max-[760px]:leading-[16px] max-[760px]:whitespace-nowrap max-[760px]:align-middle [@media(pointer:coarse)]:sticky [@media(pointer:coarse)]:left-0 [@media(pointer:coarse)]:z-[2] [@media(pointer:coarse)]:bg-side [@media(pointer:coarse)]:w-[var(--sheet-row-number-width)] [@media(pointer:coarse)]:min-w-[var(--sheet-row-number-width)] [@media(pointer:coarse)]:px-[3px] [@media(pointer:coarse)]:py-0 [@media(pointer:coarse)]:text-center [@media(pointer:coarse)]:text-[length:var(--sheet-index-font-size)] [@media(pointer:coarse)]:leading-[16px] [@media(pointer:coarse)]:whitespace-nowrap [@media(pointer:coarse)]:align-middle";
+
 function SpreadsheetGrid({ sheet, page, wrap, layout }: { sheet: ReaderSpreadsheetSheet; page: number; wrap: boolean; layout: "compact" | "original" }) {
   const start = page * SHEET_PAGE_SIZE;
   const visibleRows = sheet.rows.slice(start, start + SHEET_PAGE_SIZE);
@@ -386,24 +401,31 @@ function SpreadsheetGrid({ sheet, page, wrap, layout }: { sheet: ReaderSpreadshe
     >
       <table
         style={{ tableLayout: layout === "original" ? "fixed" : "auto" }}
-        className="border-collapse text-left font-mono text-[length:var(--file-reading-font-size,13px)] text-fg"
+        className={cn("border-collapse text-left font-mono text-[length:var(--file-reading-font-size,13px)] text-fg", SPREADSHEET_TABLE_MOBILE_VARS)}
       >
         <colgroup>
-          <col style={{ width: "calc(var(--sheet-row-number-digits, 2) * 1ch + 20px)" }} />
+          <col className="w-[var(--sheet-row-number-width)]" />
           {colWidths.map((w, idx) => (
             <col key={idx} style={{ width: `${w}px` }} />
           ))}
         </colgroup>
         <thead className="sticky top-0 z-10 bg-side">
           <tr className="border-b border-line">
-            <th scope="col" className="border-r border-line px-2 py-1.5 text-center font-medium text-muted select-none max-[760px]:text-[0.85em]">
+            <th
+              scope="col"
+              className={cn(
+                "border-r border-line px-2 py-1.5 text-center font-medium text-muted select-none",
+                SPREADSHEET_HEAD_MOBILE_CELL,
+                SPREADSHEET_CORNER_MOBILE_CELL,
+              )}
+            >
               #
             </th>
             {Array.from({ length: sheet.columnCount }, (_, colIdx) => (
               <th
                 key={colIdx}
                 scope="col"
-                className="border-r border-line px-2 py-1.5 font-semibold text-fg-secondary last:border-r-0 max-[760px]:text-[0.85em]"
+                className={cn("border-r border-line px-2 py-1.5 font-semibold text-fg-secondary last:border-r-0", SPREADSHEET_HEAD_MOBILE_CELL)}
               >
                 {spreadsheetColumnLabel(colIdx)}
               </th>
@@ -415,7 +437,10 @@ function SpreadsheetGrid({ sheet, page, wrap, layout }: { sheet: ReaderSpreadshe
             <tr key={row.number} className="border-b border-line/70 hover:bg-hover/50">
               <th
                 scope="row"
-                className="border-r border-line bg-side/60 px-2 py-1 text-right font-normal text-muted tabular-nums select-none max-[760px]:text-[0.85em]"
+                className={cn(
+                  "border-r border-line bg-side/60 px-2 py-1 text-right font-normal text-muted tabular-nums select-none",
+                  SPREADSHEET_ROW_NUMBER_MOBILE_CELL,
+                )}
               >
                 {row.number}
               </th>
@@ -514,11 +539,10 @@ export function SpreadsheetPreviewer({ fileData, wrapLines = false, layout = "co
           })}
         </div>
 
-        {/* 用户要求行数与文件大小同一行；文档的小表不再另占一行，长表翻页控件仍可用。 */}
+        {/* 用户要求（UIP-0340 定稿更新）：保留新版工作表栏位置与右侧行列范围及长表翻页控件，去掉与第 2 层信息栏重复的文件容量文本，确保容量文本仅在第 2 层出现 1 次。 */}
         <div className="flex shrink-0 items-center gap-1.5 text-[length:var(--menu-description-font-size,11px)] text-muted tabular-nums">
           <span>
             {rangeStart}–{rangeEnd} / {currentSheet.rows.length} 行 · {currentSheet.columnCount} 列
-            {typeof fileData.size === "number" ? ` · ${formatByteSize(fileData.size)}` : ""}
           </span>
           {currentSheet.truncated ? (
             <Badge variant="warning" size="sm">
@@ -549,7 +573,7 @@ export function SpreadsheetPreviewer({ fileData, wrapLines = false, layout = "co
               </Button>
             </>
           ) : null}
-          {/* 用户要求：表格去除「按文本查看」按钮功能，保留多 Sheet 切换、行列与大小统计及长表翻页控件。 */}
+          {/* 用户要求（UIP-0340 同步更新）：表格去除「按文本查看」按钮功能，保留多 Sheet 切换、行列统计与长表翻页控件（文件容量统一由 FileDetailView 第 2 层展示，不在本栏重复）。 */}
         </div>
       </div>
 

@@ -106,10 +106,15 @@ export function SettingsNavSidebar({
                   onFocus={() => onPreloadPage(item.id)}
                   onClick={() => onSelectPage(item.id)}
                   className={cn(
+                    // 按 v0.1.3 基线还原（UIP-0242、UIP-0026）：移除硬编码 150ms cubic-bezier 颜色过渡，桌面与手机（<=760px）均直接继承 motion-overlays.css 的全局 button 过渡（background-color/border-color 响应 --duration-control-color: 0s，opacity 150ms ease）
+                    // 用户明确要求（A27 / UIP-0243，baseline-src style.css:2888-2889, 3397-3405, 4223）：设置页导航控件桌面与手机端紧凑布局均按旧版对齐；
+                    // 指针态 focus-visible 保持透明底色与 outline-offset: -1px（由 .elves-focus-ring 统一治理），仅键盘导航聚焦未选中项时展示 var(--hover) 反馈。
                     "elves-focus-ring flex min-h-[34px] w-full items-center gap-2.5 rounded-[10px] border-0 px-2.5 py-[7px] text-left text-[1rem] font-normal leading-[1.42857] text-fg",
-                    "cursor-pointer select-none whitespace-nowrap transition-[background-color,color] duration-150 motion-reduce:transition-none",
+                    "cursor-pointer select-none whitespace-nowrap",
                     "max-[760px]:min-h-[44px] max-[760px]:gap-1.5 max-[760px]:rounded-[9px] max-[760px]:px-1.5 max-[760px]:py-2 max-[760px]:text-[0.85714rem] max-[760px]:leading-[1.5]",
-                    active ? "bg-selected text-fg" : "bg-transparent text-fg hover:bg-hover",
+                    active
+                      ? "bg-selected text-fg"
+                      : "bg-transparent text-fg hover:bg-hover [:root:not([data-input-modality=pointer])_&]:focus-visible:bg-hover",
                     navDisabled && "cursor-not-allowed opacity-45",
                   )}
                 >

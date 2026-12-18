@@ -341,6 +341,8 @@ test("源码结构核验：RemoteAccessPage 接入 @elves/ui 全部核心原语�
   const pageSource = readFileSync(path.join(pageDir, "RemoteAccessPage.tsx"), "utf8");
   const coreSource = readFileSync(path.join(pageDir, "CoreConfigCard.tsx"), "utf8");
   const primarySource = readFileSync(path.join(pageDir, "PrimaryTunnelCard.tsx"), "utf8");
+  const skeletonSource = readFileSync(path.join(pageDir, "RemoteAccessSkeleton.tsx"), "utf8");
+  const stylesSource = readFileSync(path.join(pageDir, "remoteAccessStyles.ts"), "utf8");
   const ngrokSource = readFileSync(path.join(pageDir, "NgrokSecondaryCard.tsx"), "utf8");
   const devicesSource = readFileSync(path.join(pageDir, "AuthorizedDevicesCard.tsx"), "utf8");
   const indexSource = readFileSync(path.join(pageDir, "index.ts"), "utf8");
@@ -350,6 +352,8 @@ test("源码结构核验：RemoteAccessPage 接入 @elves/ui 全部核心原语�
   assert.match(pageSource, /<RevalidatingContainer/, "刷新期须通过 RevalidatingContainer 保留内容并显示顶部扫描线");
   assert.match(pageSource, /<ConfirmDialog/, "危险/敏感操作须经 ConfirmDialog 二次确认");
   assert.match(coreSource, /远程会话网页/, "分区 1 标题须与基线一致为「远程会话网页」");
+  assert.doesNotMatch(coreSource, /settings\.enabled\s*\?\s*"已启用"/, "远程会话网页总开关旁不得显示「已启用/已停用」文字");
+  assert.doesNotMatch(coreSource, /expiryEnabled\s*\?\s*"已开启"/, "设备授权有效期开关旁不得显示「已开启/已关闭」文字");
   assert.match(coreSource, /type="number"/, "设备有效期开启态须对齐基线使用纯数字输入框（无重复“小时”后缀）");
   assert.match(coreSource, /长期有效/, "设备有效期关闭态输入框与说明须对齐基线「长期有效」");
   assert.equal(coreSource.includes("只读模式"), false, "超范围清理：远程会话页不得渲染线上没有的只读模式开关");
@@ -362,6 +366,7 @@ test("源码结构核验：RemoteAccessPage 接入 @elves/ui 全部核心原语�
   const zrokIdx = primarySource.indexOf('value: "zrok"');
   assert.ok(frpIdx > 0 && zrokIdx > frpIdx, "公网主链路 Segmented 顺序必须为 frp 在前、zrok 在后");
   assert.match(ngrokSource, /aria-label="启用 ngrok 第二线路"/, "ngrok 区块须提供启用开关");
+  assert.doesNotMatch(ngrokSource, /ngrokEnabled\s*\?\s*"已启用"/, "ngrok 第二线路开关旁不得显示「已启用/已停用」文字");
   assert.equal(ngrokSource.includes("publicUrl"), false, "后端不存在 ngrok.publicUrl，前端不得展示虚假第二线路入口");
   assert.match(pageSource, /secondarySlot=\{\s*<NgrokSecondaryCard/, "RemoteAccessPage 须把 NgrokSecondaryCard 通过 secondarySlot 传入分区 2");
   assert.match(primarySource, /editingPrimary === "zrok" \? secondarySlot : null/, "ngrok 第二线路须在分区 2 选中 zrok 时作为内嵌槽位渲染");
@@ -407,4 +412,32 @@ test("源码结构核验：RemoteAccessPage 接入 @elves/ui 全部核心原语�
   assert.match(coreSource, /activeAction === "saveService"/, "保存远程会话设置须按独立 activeAction 隔离按钮锁宽 Loading");
   assert.match(stateSource, /function isAbortError\(/, "AbortError 判定须宽泛兼容非 DOMException 实例");
   assert.match(pageSource, /data-testid="remote-access-error-banner"/, "已有状态快照但刷新返回错误时须展示明确错误横幅");
+
+  // FRP 第一行网格列宽守卫：两个端口输入框默认 100px，前两列最小宽同步降至 160px 并由真实表单与骨架屏共用
+  assert.match(
+    stylesSource,
+    /REMOTE_FRP_PRIMARY_ROW_CLASS\s*=\s*"grid grid-cols-\[minmax\(160px,1fr\)_minmax\(160px,1fr\)_100px_100px\] gap-x-3 gap-y-3\.5 max-\[900px\]:grid-cols-2"/,
+    "FRP 第一行 4 列网格须定义 100px 双端口列宽并同步收紧前两列最小宽度至 160px",
+  );
+  assert.match(primarySource, /REMOTE_FRP_PRIMARY_ROW_CLASS/, "PrimaryTunnelCard 须复用 REMOTE_FRP_PRIMARY_ROW_CLASS");
+  assert.match(skeletonSource, /REMOTE_FRP_PRIMARY_ROW_CLASS/, "RemoteAccessSkeleton 须复用 REMOTE_FRP_PRIMARY_ROW_CLASS 避免加载前后列宽跳动");
+
+  // UIP-0053 / UIP-0055 / UIP-0056 / UIP-0057 / UIP-0058 基线回归守卫
+  assert.match(primarySource, /<strong>frp程序会被误杀需要自行加白<\/strong>/, "UIP-0053：frp 说明语 strong 须不带 text-fg 以继承 --muted");
+  assert.match(primarySource, /<strong>ngrok 第二线路<\/strong>/, "UIP-0053：zrok 说明语 strong 须不带 text-fg 以继承 --muted");
+  assert.match(primarySource, /text-\[length:var\(--control-font-size-md,13px\)\] leading-\[normal\]/, "UIP-0055：主链路标签按钮行高须恢复 normal");
+  assert.doesNotMatch(primarySource, /transition-\[color,border-color\]/, "UIP-0056：主链路标签按钮不得用 Tailwind transition-* 覆盖基线 ease 过渡");
+
+  const inputSource = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Input.tsx"), "utf8");
+  assert.match(inputSource, /border-line py-0/, "UIP-0057：公共 Input 须显式声明 py-0 消除 UA 默认上下 1px 内边距");
+  assert.match(
+    inputSource,
+    /md:\s*"h-9 min-h-9 text-\[length:var\(--control-font-size-md,13px\)\] leading-\[1\.4\]"/,
+    "UIP-0058：leading-[1.4] 须位于 text-[length:...] 之后防止被 tailwind-merge 剥离",
+  );
+  assert.doesNotMatch(
+    inputSource.slice(0, inputSource.indexOf("SearchInputProps")),
+    /transition-\[background-color,border-color,opacity\]/,
+    "UIP-0057/0058：Input 须沿用 motion-overlays.css @layer base 的 0.15s ease 过渡",
+  );
 });

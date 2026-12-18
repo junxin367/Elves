@@ -1,6 +1,6 @@
 import { Popover as BasePopover } from "@base-ui/react/popover";
 import { Tooltip as BaseTooltip } from "@base-ui/react/tooltip";
-import { type MouseEvent, type ReactElement, type ReactNode, cloneElement, isValidElement, useEffect, useRef, useState } from "react";
+import { type MouseEvent, type ReactElement, type ReactNode, cloneElement, isValidElement, useEffect, useId, useRef, useState } from "react";
 import { cn } from "../lib/cn";
 import { useOverlayRegistration, useOverlayZIndex } from "./OverlayLayerContext";
 
@@ -67,7 +67,7 @@ export interface TooltipProps {
   side?: BaseTooltip.Positioner.Props["side"];
   align?: BaseTooltip.Positioner.Props["align"];
   sideOffset?: number;
-  /** 是否允许指针移入浮层保持可见（默认 true，落实 DESIGN.md 第 57 条） */
+  /** 是否允许指针移入浮层保持可见（默认 false，按 v0.1.3 基线 UIP-0288 保持 pointer-events: none，interactive/pinned 时自动允许交互） */
   hoverable?: boolean;
   /** 点击固定弹窗的无障碍名称（如 "Token 统计"） */
   ariaLabel?: string;
@@ -224,6 +224,7 @@ function ClickPinnedTooltip({
         <BasePopover.Positioner side={side} align={align} sideOffset={sideOffset} collisionPadding={8} className={overlayZ.tooltip}>
           <BasePopover.Popup
             ref={popupRef}
+            data-tooltip-interactive="true"
             role="dialog"
             aria-modal="false"
             aria-label={ariaLabel}
@@ -253,7 +254,7 @@ export function Tooltip({
   side = "top",
   align,
   sideOffset = 6,
-  hoverable = true,
+  hoverable = false,
   ariaLabel,
   disabled = false,
   open,
@@ -262,32 +263,48 @@ export function Tooltip({
   className,
 }: TooltipProps) {
   const overlayZ = useOverlayZIndex();
+  const pinId = useId();
   const [pinned, setPinned] = useState(false);
+  const pinnedRef = useRef(false);
   const [hoverOpen, setHoverOpen] = useState(Boolean(defaultOpen));
 
   useEffect(() => {
     if (!pinned || typeof document === "undefined") return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !event.isComposing) {
-        setPinned(false);
-        setHoverOpen(false);
-        onOpenChange?.(false);
-      }
-    };
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target as HTMLElement | null;
-      if (target?.closest?.('[data-tooltip-pinned="true"]')) return;
+    const dismissPinned = () => {
+      pinnedRef.current = false;
       setPinned(false);
       setHoverOpen(false);
       onOpenChange?.(false);
     };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.isComposing) {
+        dismissPinned();
+      }
+    };
+    // 按 v0.1.3 基线还原（UIP-0282 手机连带 / ui/tooltip.js:464-495）：点按固定后点击触发器自身由 click 切换，点击气泡外部、滚动页面或窗口失焦立即收起。
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.closest?.(`[data-tooltip-pin-id="${pinId}"]`) || target?.closest?.(`[data-tooltip-pin-trigger="${pinId}"]`)) return;
+      dismissPinned();
+    };
+    const onScroll = (event: Event) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.closest?.(`[data-tooltip-pin-id="${pinId}"]`)) return;
+      dismissPinned();
+    };
     document.addEventListener("keydown", onKeyDown, true);
     document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", dismissPinned);
+    window.addEventListener("blur", dismissPinned);
     return () => {
       document.removeEventListener("keydown", onKeyDown, true);
       document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", dismissPinned);
+      window.removeEventListener("blur", dismissPinned);
     };
-  }, [onOpenChange, pinned]);
+  }, [onOpenChange, pinId, pinned]);
 
   const hasContent = content !== null && content !== undefined && content !== "";
   if (disabled || !hasContent) {
@@ -313,19 +330,21 @@ export function Tooltip({
   }
 
   const effectiveDelay = normalizeTooltipDelay(delay);
+  const allowPointerInteraction = Boolean(interactive || hoverable || pinned);
   const effectiveCloseDelay = closeDelay ?? (interactive && hoverable ? TOOLTIP_HOVER_BRIDGE_DELAY_MS : 0);
   const resolvedAlign = align ?? "center";
   const effectiveOpen = open !== undefined ? open : pinOnClick ? hoverOpen || pinned : undefined;
 
   const handleOpenChange: BaseTooltip.Root.Props["onOpenChange"] = nextOpen => {
-    if (pinOnClick && pinned && !nextOpen) return;
+    if (pinOnClick && pinnedRef.current && !nextOpen) return;
     if (pinOnClick) setHoverOpen(nextOpen);
     onOpenChange?.(nextOpen);
   };
 
   const handleTriggerClick = (event: MouseEvent) => {
     if (!pinOnClick) return;
-    const nextPinned = !pinned;
+    const nextPinned = !pinnedRef.current;
+    pinnedRef.current = nextPinned;
     setPinned(nextPinned);
     setHoverOpen(nextPinned);
     onOpenChange?.(nextPinned);
@@ -338,16 +357,22 @@ export function Tooltip({
   const rawElement = isValidElement(children) ? (children as ReactElement<Record<string, unknown>>) : undefined;
   const triggerElement = rawElement
     ? pinOnClick
-      ? cloneElement(rawElement, { onClick: handleTriggerClick, "aria-expanded": pinned ? "true" : "false" })
+      ? cloneElement(rawElement, {
+          onClick: handleTriggerClick,
+          "aria-expanded": pinned ? "true" : "false",
+          "data-tooltip-pin-trigger": pinId,
+        })
       : rawElement
     : undefined;
+
+  const pinnedAsDialog = pinned && Boolean(ariaLabel);
 
   return (
     <BaseTooltip.Root
       open={effectiveOpen}
       defaultOpen={pinOnClick ? undefined : defaultOpen}
       onOpenChange={handleOpenChange}
-      disableHoverablePopup={!hoverable && !interactive && !pinOnClick}
+      disableHoverablePopup={!allowPointerInteraction}
     >
       {triggerElement ? (
         <BaseTooltip.Trigger delay={effectiveDelay} closeDelay={effectiveCloseDelay} render={triggerElement} />
@@ -355,19 +380,29 @@ export function Tooltip({
         <BaseTooltip.Trigger
           delay={effectiveDelay}
           closeDelay={effectiveCloseDelay}
-          render={<span tabIndex={0} className="inline-flex items-center" onClick={pinOnClick ? handleTriggerClick : undefined} />}
+          render={
+            <span
+              tabIndex={0}
+              className="inline-flex items-center"
+              data-tooltip-pin-trigger={pinOnClick ? pinId : undefined}
+              onClick={pinOnClick ? handleTriggerClick : undefined}
+            />
+          }
         >
           {children}
         </BaseTooltip.Trigger>
       )}
       <BaseTooltip.Portal>
         <BaseTooltip.Positioner side={side} align={resolvedAlign} sideOffset={sideOffset} collisionPadding={8} className={overlayZ.tooltip}>
+          {/* 按 v0.1.3 基线还原（UIP-0282 / UIP-0288，style.css:1313,4573）：最大宽度 min(310px, calc(100vw - 16px))，普通悬停保持 pointer-events: none。 */}
           <BaseTooltip.Popup
             data-tooltip-pinned={pinned ? "true" : undefined}
-            role={pinned ? "dialog" : "tooltip"}
-            aria-modal={pinned ? "false" : undefined}
-            aria-label={pinned ? ariaLabel : undefined}
-            className={cn("elves-tooltip-popup max-w-[280px] break-words", interactive || pinned ? "select-text" : "select-none", className)}
+            data-tooltip-pin-id={pinned ? pinId : undefined}
+            data-tooltip-interactive={interactive || hoverable ? "true" : undefined}
+            role={pinnedAsDialog ? "dialog" : "tooltip"}
+            aria-modal={pinnedAsDialog ? "false" : undefined}
+            aria-label={pinnedAsDialog ? ariaLabel : undefined}
+            className={cn("elves-tooltip-popup max-w-[min(310px,calc(100vw-16px))]", interactive || pinned ? "select-text" : "select-none", className)}
           >
             {content}
           </BaseTooltip.Popup>

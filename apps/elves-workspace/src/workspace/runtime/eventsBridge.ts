@@ -506,10 +506,51 @@ class WorkspaceEventsBridgeImpl {
     const turnIds = Array.isArray(params.turnIds) ? params.turnIds.filter((id): id is string => typeof id === "string" && id.length > 0) : undefined;
     if (!params.preview && threadObj.id === threadId) {
       const { queuedMessages, queuedEdits, queueEpoch, queueRevision, ...meta } = threadObj;
-      if (this.threadLiveStore.getState().ingestThreadMeta(threadId, { ...(meta as Partial<ThreadRecordLike>), updatedAt: this.now() }))
-        touched.add("threadLive");
+      const nowMs = this.now();
+      if (this.threadLiveStore.getState().ingestThreadMeta(threadId, { ...(meta as Partial<ThreadRecordLike>), updatedAt: nowMs })) touched.add("threadLive");
+      // 同步更新切片状态与外部占用，防止 Claude 轮次完成后 slice.status 滞留 active 导致输入框停在停止按钮态。
+      if (threadObj.status !== undefined || typeof threadObj.externalWriter === "boolean") {
+        if (
+          this.threadLiveStore.getState().ingestStatus(threadId, {
+            ...(threadObj.status !== undefined ? { status: threadObj.status as ThreadStatusValue } : {}),
+            ...(typeof threadObj.externalWriter === "boolean" ? { externalWriter: threadObj.externalWriter } : {}),
+            updatedAt: nowMs,
+          })
+        ) {
+          touched.add("threadLive");
+        }
+        const statusType = normalizeThreadStatusType(threadObj.status as ThreadStatusValue);
+        const hasInProgressTurn = turns.some(t => t?.status === "inProgress");
+        if (threadObj.status !== undefined && !ACTIVE_STATUS_SET.has(statusType) && !hasInProgressTurn) {
+          const authEpoch = this.options.transport?.getAuthEpoch?.();
+          for (const ownerKey of this.resolveOwners(threadId)) {
+            this.receiptStore.getState().setActivity(ownerKey, { busy: false, stopping: false, activeTurnId: null }, authEpoch);
+          }
+          touched.add("receipt");
+        }
+      }
+      if (typeof threadObj.title === "string" && threadObj.title.trim()) {
+        if (patchSidebarSummary(this.sessionStore, this.sidebarStore, threadId, item => ({ ...item, title: threadObj.title as string }))) {
+          addTouched(touched, "session", "sidebar");
+        }
+      }
       if (Array.isArray(queuedMessages) || (typeof queueEpoch === "string" && typeof queueRevision === "number")) {
         this.ingestQueue(threadId, { queuedMessages, queuedEdits, queueEpoch, queueRevision }, false, touched);
+      }
+      if (Array.isArray(threadObj.requests)) {
+        const authEpoch = this.options.transport?.getAuthEpoch?.();
+        const reqMeta = {
+          partition: "all" as const,
+          threadId,
+          requestsEpoch: asString(threadObj.requestsEpoch) ?? null,
+          requestsRevision: asOptionalNumber(threadObj.requestsRevision) ?? null,
+          authEpoch,
+        };
+        for (const ownerKey of this.resolveOwners(threadId)) {
+          if (this.receiptStore.getState().ingestProtocolRequests(ownerKey, threadObj.requests as RawProtocolRequest[], reqMeta)) {
+            touched.add("receipt");
+          }
+        }
       }
     }
     if (turns.length > 0) {
@@ -564,9 +605,10 @@ class WorkspaceEventsBridgeImpl {
     } else if (method === "thread/tokenUsage/updated" && Object.hasOwn(params, "tokenUsage")) {
       // 用量事件可以不带 turnId，也可以明确清空；不能等到下一次打开会话才读取。
       patchMeta({ tokenUsage: params.tokenUsage });
-    } else if (method === "thread/name/updated" && typeof params.name === "string") {
-      patchMeta({ title: params.name });
-      patchSummary(item => ({ ...item, title: params.name as string }));
+    } else if (method === "thread/name/updated" && (typeof params.name === "string" || typeof params.title === "string")) {
+      const nextTitle = typeof params.name === "string" ? params.name : (params.title as string);
+      patchMeta({ title: nextTitle });
+      patchSummary(item => ({ ...item, title: nextTitle }));
     } else if (method === "thread/settings/updated") {
       patchMeta(
         compactRecord({
@@ -584,6 +626,13 @@ class WorkspaceEventsBridgeImpl {
         (targetThreadId !== ctx.selectedId || !(this.options.isFollowingMessages?.(targetThreadId) ?? true) || this.isHidden());
       if (this.threadLiveStore.getState().ingestStatus(targetThreadId, { status: (params.status ?? null) as ThreadStatusValue, updatedAt: this.now() }))
         touched.add("threadLive");
+      if (IDLE_SETTLED_STATUS_SET.has(ctx.statusType)) {
+        const authEpoch = this.options.transport?.getAuthEpoch?.();
+        for (const ownerKey of this.resolveOwners(targetThreadId)) {
+          this.receiptStore.getState().setActivity(ownerKey, { busy: false, stopping: false, activeTurnId: null }, authEpoch);
+        }
+        touched.add("receipt");
+      }
       patchSummary(item => ({ ...item, status: params.status, ...(unread ? { hasUnreadTurn: true, unread: true } : {}) }));
     }
   }

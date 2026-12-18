@@ -142,12 +142,15 @@ interface ColorHexFooterProps {
 }
 
 // 用户要求仅点击色块触发浮层；连续取色、色相条、预设色与 HEX 独立编辑共用保存逻辑，不保存非法或半截 HEX，失焦恢复实际色值。
+// 用户要求（A27 / UIP-0246、UIP-0247）：设置页内的 input/button 等控件及手机端紧凑布局按旧版对齐；
+// 色盘底部 HEX 输入框保持基线 36px 高度（size="md"，非 compact，桌面 10px 内边距并在 360px～760px 连续线性收缩至 5px），
+// 错误提示无错时不占位，仅报错时展示，使色盘无错态总高严格对齐基线 339.19px。
 function ColorHexFooter({ label, currentHex, onValidHex }: ColorHexFooterProps) {
   const [error, setError] = useState<string>("");
   const invalid = Boolean(error);
 
   return (
-    <div className="flex flex-col gap-1">
+    <>
       <div className="flex min-w-0 items-center gap-2.5">
         <span
           aria-hidden="true"
@@ -157,8 +160,7 @@ function ColorHexFooter({ label, currentHex, onValidHex }: ColorHexFooterProps) 
         <DraftInput<{ hex: string; hsv: HsvColor }>
           commitMode="change"
           escapeOnlyWhenDirty
-          size="sm"
-          compact
+          size="md"
           widthPreset="full"
           maxLength={7}
           spellCheck={false}
@@ -174,15 +176,15 @@ function ColorHexFooter({ label, currentHex, onValidHex }: ColorHexFooterProps) 
           }}
           onErrorChange={setError}
           onCommit={({ hex, hsv }) => onValidHex(hex, hsv)}
-          className="font-mono uppercase"
+          className="w-auto min-w-0 flex-1 font-mono uppercase"
         />
       </div>
-      <div className={cn("min-h-[16px] text-[length:var(--menu-description-font-size,11px)] leading-[1.4]", !invalid && "invisible")}>
-        <span role={invalid ? "alert" : undefined} className="block text-danger-text">
-          {error || "\u00A0"}
-        </span>
-      </div>
-    </div>
+      {invalid ? (
+        <small role="alert" className="block text-[0.85714rem] leading-[1.4] text-danger-text">
+          {error}
+        </small>
+      ) : null}
+    </>
   );
 }
 
@@ -242,8 +244,9 @@ export function ColorPickerPopover({ label, color, triggerId, triggerAriaLabel, 
         aria-label={triggerAriaLabel ?? `${label}颜色`}
         aria-description={normalizedColor.toUpperCase()}
         className={cn(
+          // 按 v0.1.3 基线还原（UIP-0026）：色块按钮继承 motion-overlays.css 全局 button 过渡（响应 --duration-control-color: 0s），避免主题切换触发 150ms color 过渡
           "elves-focus-ring appearance-none m-0 grid h-8 w-8 min-w-8 shrink-0 place-items-center rounded-full border border-line bg-transparent p-0",
-          "cursor-pointer select-none touch-manipulation transition-colors duration-150 hover:enabled:bg-hover",
+          "cursor-pointer select-none touch-manipulation hover:enabled:bg-hover",
           "disabled:cursor-not-allowed disabled:opacity-45",
         )}
       >
@@ -254,6 +257,7 @@ export function ColorPickerPopover({ label, color, triggerId, triggerAriaLabel, 
         />
       </PopoverTrigger>
 
+      {/* 按 v0.1.3 基线还原（UIP-0247）：取色器不套用菜单字号 13px/1.4，恢复 1rem（14px）字号、normal 行高、overflow-auto、max-height 360px 与 339.19px 无错态高度 */}
       <PopoverContent
         ref={popupRef}
         initialFocus={planeRef}
@@ -262,10 +266,11 @@ export function ColorPickerPopover({ label, color, triggerId, triggerAriaLabel, 
         sideOffset={6}
         role="dialog"
         aria-label={`${label}颜色选择`}
-        className="w-[240px] gap-3 overflow-y-auto rounded-[14px] p-3"
+        className="w-[240px] max-h-[min(360px,var(--popup-max-height,80dvh))] gap-3 overflow-auto rounded-[14px] p-3 text-[1rem] leading-[normal]"
       >
         <ColorPlane2D label={label} hsv={hsv} currentHex={normalizedColor} planeRef={planeRef} onChangeHsv={commitHsv} />
 
+        {/* 用户要求（A27 / UIP-0246）：设置页 input 控件（桌面与手机端）按 v0.1.3 基线对齐，还原 appearance:none、margin 2px 0、0°～360° 彩虹轨道与 18px 镂空 2px 白边圆环滑块 */}
         <input
           type="range"
           min={0}
@@ -274,8 +279,12 @@ export function ColorPickerPopover({ label, color, triggerId, triggerAriaLabel, 
           value={Math.round(hsv.h)}
           aria-label={`${label}色相`}
           onChange={event => commitHsv({ h: Number(event.target.value), s: hsv.s, v: hsv.v })}
-          style={{ background: "linear-gradient(to right, #f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00)" }}
-          className="appearance-color-hue my-0.5 h-3 min-h-3 w-full shrink-0 cursor-pointer rounded-full border-0 p-0"
+          className={cn(
+            "appearance-color-hue elves-focus-ring appearance-none [-webkit-appearance:none] mx-0 my-0.5 h-3 min-h-3 w-full shrink-0 cursor-pointer rounded-full border-0 p-0",
+            "[background:linear-gradient(to_right,#f00,#ff0,#0f0,#0ff,#00f,#f0f,#f00)]",
+            "[&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:[-webkit-appearance:none] [&::-webkit-slider-thumb]:h-[18px] [&::-webkit-slider-thumb]:w-[18px] [&::-webkit-slider-thumb]:rounded-[50%] [&::-webkit-slider-thumb]:[border:2px_solid_#fff] [&::-webkit-slider-thumb]:bg-transparent [&::-webkit-slider-thumb]:[box-shadow:0_0_2px_#0008]",
+            "[&::-moz-range-thumb]:h-[14px] [&::-moz-range-thumb]:w-[14px] [&::-moz-range-thumb]:rounded-[50%] [&::-moz-range-thumb]:[border:2px_solid_#fff] [&::-moz-range-thumb]:bg-transparent [&::-moz-range-thumb]:[box-shadow:0_0_2px_#0008]",
+          )}
         />
 
         {/* 用户要求保留既有 12 个预设色块，按 6 列两行排布在色相条下方 */}

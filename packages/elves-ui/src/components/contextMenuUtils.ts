@@ -10,6 +10,8 @@ export const CONTEXT_MENU_MIN_WIDTH = 176;
 export const COMPACT_CONTEXT_MENU_MIN_WIDTH = 112;
 export const CONTEXT_MENU_VIEWPORT_MARGIN = 8;
 export const CONTEXT_SUBMENU_OFFSET = 4;
+// 按 v0.1.3 基线还原（UIP-0098 / UIP-0103，ui/popup.js:628）：一级右键操作菜单默认最大高度上限 360px（并与 80% 视口高取小，桌面与手机共用）。
+export const CONTEXT_MENU_MAX_HEIGHT = 360;
 
 export interface ContextShortcuts {
   cut: string;
@@ -99,6 +101,8 @@ export interface ContextMenuPositionParams {
   viewportWidth: number;
   viewportHeight: number;
   margin?: number;
+  /** 一级菜单最大高度上限（默认 360px，并与 80% 视口高及视口安全边距取小） */
+  maxHeightLimit?: number;
 }
 
 export interface ContextMenuPositionResult {
@@ -128,6 +132,7 @@ export function computeContextMenuPosition({
   viewportWidth,
   viewportHeight,
   margin = CONTEXT_MENU_VIEWPORT_MARGIN,
+  maxHeightLimit = CONTEXT_MENU_MAX_HEIGHT,
 }: ContextMenuPositionParams): ContextMenuPositionResult {
   const safeMargin = Math.max(0, Number.isFinite(margin) ? margin : CONTEXT_MENU_VIEWPORT_MARGIN);
   const vw = Math.max(0, Number.isFinite(viewportWidth) ? viewportWidth : 0);
@@ -166,7 +171,10 @@ export function computeContextMenuPosition({
   }
   top = clampAxis(top, safeMargin, maxTop);
 
-  const maxHeight = Math.max(0, Math.floor(vh - safeMargin * 2));
+  // 按 v0.1.3 基线还原（UIP-0098 / UIP-0103，ui/popup.js:628）：一级菜单 max-height 受默认 360px 与 80% 视口高双重钳制（二级子菜单仍保持 vh - 2*margin）。
+  const viewportMaxHeight = Math.max(0, Math.floor(vh - safeMargin * 2));
+  const ceiling = Number.isFinite(maxHeightLimit) && maxHeightLimit > 0 ? maxHeightLimit : CONTEXT_MENU_MAX_HEIGHT;
+  const maxHeight = Math.min(viewportMaxHeight, Math.floor(Math.min(ceiling, vh * 0.8)));
   return {
     left: Math.round(left),
     top: Math.round(top),

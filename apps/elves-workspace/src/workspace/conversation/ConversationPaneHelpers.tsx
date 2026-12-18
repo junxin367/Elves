@@ -1,5 +1,4 @@
 import {
-  Badge,
   Button,
   COMPACT_CONTEXT_MENU_MIN_WIDTH,
   ContextMenu,
@@ -18,6 +17,7 @@ import {
   type ApprovalDockMode,
   type ApprovalRequestItem,
   type ComposerAttachmentRef,
+  type ConversationBackend,
   type ConversationPaneIdentity,
   type ElicitationRequestItem,
   type QuestionRequestItem,
@@ -35,6 +35,10 @@ import {
   transitionApprovalDockMode,
 } from "./conversationModel";
 import type { VideoPreviewTarget } from "./conversationPaneTypes";
+
+export function notifyCopyImageStatus(res: CopyImageResult) {
+  showToast(res.message, { variant: res.ok ? "default" : "danger" });
+}
 
 /**
  * S5 会话区无框默认空态/欢迎页/历史加载失败态（对齐 6072e9be6:selection-state.js & history-view.js & history.js）：
@@ -120,104 +124,6 @@ export function ConversationDefaultEmptyState({
   );
 }
 
-/**
- * 共享命令执行单卡片（对齐 6072e9be6:features/messages/items.js & conversation.css）：
- * 由 ActivityGroup 与 ToolCallDetailCard 共同复用，提供单一 .command-shell 卡片 + Shell 顶栏 + 自动折行（wrapText）+ 一键复制（copy）。
- */
-export function CommandShellBlock({
-  commandText,
-  outputText,
-  outputPreview,
-  outputDeferred = false,
-  outputDataRole,
-  onHydrate,
-  className,
-}: {
-  readonly commandText: string;
-  readonly outputText: string;
-  readonly outputPreview?: string;
-  readonly outputDeferred?: boolean;
-  readonly outputDataRole?: string;
-  readonly onHydrate?: () => void | Promise<void>;
-  readonly className?: string;
-}) {
-  const [wrapped, setWrapped] = useState(false);
-  const [copied, setCopied] = useState(false);
-
-  const handleCopy = async () => {
-    const content = [commandText ? `$ ${commandText}` : "", outputText || outputPreview || ""].filter(Boolean).join("\n");
-    if (!content) return;
-    try {
-      if (typeof globalThis.navigator?.clipboard?.writeText === "function") {
-        await globalThis.navigator.clipboard.writeText(content);
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1500);
-      }
-    } catch {
-      // 忽略剪贴板权限拒绝
-    }
-  };
-
-  return (
-    <div className={cn("command-shell overflow-hidden rounded-[10px] border border-line bg-code text-fg select-text", className)}>
-      <div className="command-shell-title flex items-center justify-between gap-2 border-b border-line px-3 py-1.5 text-[length:var(--menu-description-font-size,11px)] text-muted select-none [-webkit-user-select:none]">
-        <span className="font-medium">{outputDeferred && !outputText ? "Shell · 延迟输出" : "Shell"}</span>
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            aria-label={wrapped ? "取消自动换行" : "自动换行"}
-            aria-pressed={wrapped}
-            onClick={() => setWrapped(prev => !prev)}
-            className={cn(
-              "elves-focus-ring inline-grid h-6 w-6 cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent text-muted hover:bg-hover hover:text-fg",
-              wrapped && "bg-hover text-fg",
-            )}
-          >
-            {/* 对齐 6072e9be6 conversation.css:821：命令输出工具栏图标固定 16px。 */}
-            <Icon name="wrapText" size={16} />
-          </button>
-          <button
-            type="button"
-            aria-label={copied ? "已复制命令与输出" : "复制命令与输出"}
-            onClick={() => void handleCopy()}
-            className="elves-focus-ring inline-grid h-6 w-6 cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent text-muted hover:bg-hover hover:text-fg"
-          >
-            {/* 对齐 6072e9be6 conversation.css:821：命令输出复制图标固定 16px。 */}
-            <Icon name={copied ? "check" : "copy"} size={16} />
-          </button>
-        </div>
-      </div>
-
-      <pre
-        data-role={outputDataRole}
-        className={cn(
-          "tool-output command-output m-0 max-h-72 overflow-auto px-3 py-2 font-mono text-[length:var(--code-font-size,12px)] leading-[1.45] text-fg-secondary select-text",
-          wrapped ? "whitespace-pre-wrap break-all" : "whitespace-pre",
-        )}
-      >
-        <code>
-          {commandText ? <span className="command-prompt font-semibold text-fg">$ {commandText}</span> : null}
-          {outputText ? `${commandText ? "\n" : ""}${outputText}` : ""}
-        </code>
-      </pre>
-
-      {!outputText && outputDeferred && onHydrate ? (
-        <div className="flex items-center justify-between gap-2 border-t border-line px-3 py-1.5 text-[length:var(--menu-description-font-size,11px)]">
-          <span className="truncate font-mono text-muted select-text">{outputPreview || "完整输出已按需延迟加载"}</span>
-          <button
-            type="button"
-            aria-label="加载完整输出"
-            onClick={() => void onHydrate()}
-            className="elves-focus-ring shrink-0 cursor-pointer rounded-[6px] border border-line bg-transparent px-2 py-0.5 text-accent-text select-none hover:bg-hover"
-          >
-            加载完整输出
-          </button>
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
 interface ImageViewEntry {
   readonly id: string;
   readonly url: string;
@@ -299,7 +205,7 @@ export function ImageViewGroupBlock({
           if (!img) return;
           void copyImageElementToClipboard(img).then(res => {
             if (onCopyImageStatus) onCopyImageStatus(res);
-            else showToast(res.message, { variant: res.ok ? "default" : "danger" });
+            else notifyCopyImageStatus(res);
           });
         },
       },
@@ -387,37 +293,52 @@ export function ImageViewGroupBlock({
   );
 }
 
+// 按 v0.1.3 基线还原（UIP-0362）：36px 只读子智能体元信息条使用透明底、padding 6px 14px、左侧 16px 实例品牌图标与「模型 · 思考深度」次要文字，右侧无框灰字「只读子智能体」。
 export function SubagentMetaHeader({
-  instanceLabel,
+  backend,
+  modelId,
   modelLabel,
   effortLabel,
 }: {
-  readonly instanceLabel: string;
+  readonly backend: ConversationBackend;
+  readonly modelId?: string;
   readonly modelLabel: string;
   readonly effortLabel: string;
 }) {
+  const trimmedModelLabel = modelLabel.trim();
+  const trimmedModelId = (modelId ?? "").trim() || trimmedModelLabel;
+  const trimmedEffortLabel = effortLabel.trim();
+  // 用户要求（UI-004）：可见名称与无障碍/悬停文案统一称“思考深度”。
+  const modelDescription = trimmedModelLabel
+    ? `模型：${trimmedModelId}${trimmedModelLabel === trimmedModelId ? "" : `（${trimmedModelLabel}）`}${trimmedEffortLabel ? ` · ${REASONING_EFFORT_FIELD_LABEL}：${trimmedEffortLabel}` : ""}`
+    : undefined;
+
   return (
     <header
       data-role="subagent-meta-bar"
-      className="conversation-pane-meta flex h-9 min-h-9 shrink-0 items-center justify-between gap-2 border-b border-line bg-side px-3 text-[length:var(--control-font-size-sm,12px)] select-none [-webkit-user-select:none]"
+      className="conversation-pane-meta flex h-9 min-h-9 shrink-0 items-center gap-2 border-b border-line bg-transparent px-[14px] py-[6px] select-none [-webkit-user-select:none]"
     >
-      <div className="flex min-w-0 items-center gap-2">
-        <Icon name="server" size={14} className="text-muted" />
-        <span className="truncate font-medium text-fg">{instanceLabel}</span>
-        <span className="text-muted">·</span>
-        <span className="truncate text-fg-secondary">{modelLabel}</span>
-        {effortLabel ? (
-          <>
-            <span className="text-muted">·</span>
-            <span className="shrink-0 text-muted">
-              {REASONING_EFFORT_FIELD_LABEL}：{effortLabel}
+      <span data-backend={backend} aria-hidden="true" className="thread-backend-icon flex h-4 w-4 shrink-0 items-center justify-center leading-none">
+        <Icon name={backend} size={16} className="h-full w-full" />
+      </span>
+      {trimmedModelLabel ? (
+        <span
+          title={modelDescription}
+          aria-label={modelDescription}
+          className="related-session-model inline-flex min-w-0 flex-initial items-baseline justify-start gap-1 text-[length:var(--menu-search-font-size,0.85714rem)] text-fg-secondary"
+        >
+          <span className="related-session-model-name min-w-0 truncate">{trimmedModelLabel}</span>
+          {trimmedEffortLabel ? (
+            <span className="related-session-model-effort inline-flex shrink-0 items-baseline gap-[5px] text-muted">
+              <span aria-hidden="true">·</span>
+              <span>{trimmedEffortLabel}</span>
             </span>
-          </>
-        ) : null}
-      </div>
-      <Badge variant="neutral" size="sm">
-        只读
-      </Badge>
+          ) : null}
+        </span>
+      ) : null}
+      <span className="related-session-readonly-badge ml-auto inline-flex shrink-0 items-center text-[length:var(--menu-description-font-size,0.78571rem)] leading-[1.3] whitespace-nowrap text-muted">
+        只读子智能体
+      </span>
     </header>
   );
 }
@@ -656,12 +577,16 @@ export function useConversationDockController({
   const [uncontrolledDockMode, setUncontrolledDockMode] = useState<ApprovalDockMode>("card");
   const currentDockMode = controlledDockMode ?? uncontrolledDockMode;
 
-  // 窗口化历史双模式约束：DETACHED 模式或只读面板显式抑制自动已读上报
+  // 窗口化历史双模式约束：DETACHED 模式或只读面板显式抑制自动已读上报；
+  // 按 v0.1.3 基线还原（UIP-0304）：通过 ref 持有最新回调不列入 effect 依赖，阻断父组件重渲染触发的重复 markRead 循环。
+  const onMarkReadRef = useRef(onMarkRead);
+  onMarkReadRef.current = onMarkRead;
   useEffect(() => {
-    if (!onMarkRead || !pane.threadId) return;
+    const report = onMarkReadRef.current;
+    if (!report || !pane.threadId) return;
     if (shouldSuppressReadReport({ windowMode, isReadOnly: pane.capabilities.readOnly })) return;
-    onMarkRead(pane.threadId);
-  }, [onMarkRead, pane.capabilities.readOnly, pane.threadId, windowMode, itemsCount]);
+    report(pane.threadId);
+  }, [pane.capabilities.readOnly, pane.threadId, windowMode, itemsCount]);
 
   const updateDockMode = useCallback(
     (nextMode: ApprovalDockMode) => {

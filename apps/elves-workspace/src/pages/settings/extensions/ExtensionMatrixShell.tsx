@@ -139,8 +139,9 @@ const FS_XS = "text-[length:var(--menu-description-font-size,11px)]";
 const PILL_ON =
   "border-[color-mix(in_srgb,var(--accent-solid)_52%,var(--line))] bg-[color-mix(in_srgb,var(--accent-solid)_12%,var(--composer-bg,var(--bg)))] text-fg";
 const PILL_OFF = "border-line bg-composer text-fg-secondary hover:enabled:bg-composer-hover";
+// 按 v0.1.3 基线还原（UIP-0265 手机连带，style.css:4720-4721）：手机端纯图标实例胶囊高 30px、左右内边距 8px、图文间距 5px（与 14px 勾选框 + 15px 图标自然宽 52px）。
 const PILL_CLS =
-  "elves-focus-ring inline-flex h-8 w-[52px] shrink-0 items-center justify-center gap-1.5 rounded-[var(--radius-control,8px)] px-2 cursor-pointer select-none touch-manipulation transition-[background-color,border-color,color] duration-150 disabled:opacity-45 disabled:cursor-not-allowed";
+  "elves-focus-ring inline-flex h-[30px] shrink-0 items-center justify-center gap-[5px] rounded-[var(--radius-control,8px)] px-2 cursor-pointer select-none touch-manipulation transition-[background-color,border-color,color] duration-150 disabled:opacity-45 disabled:cursor-not-allowed";
 
 const KIND_SPEC = {
   mcp: {
@@ -236,9 +237,11 @@ export function EnvGroupGlyph({
   isMac?: boolean;
   size?: number;
 }) {
-  const [pngFailed, setPngFailed] = useState(false);
+  // 按 v0.1.3 基线还原（UIP-0265）：按失败的 PNG 源记录回退态，避免会话异步补齐或更新 wslIcon 后仍停留在 SVG 兜底。
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const kind = group.isWsl ? distroIconName(group.distro) : isMac ? "mac" : "win";
-  const safeWslIcon = kind === "wsl" && !pngFailed ? nativePngIconData(wslIcon) : null;
+  const candidateWslIcon = kind === "wsl" ? nativePngIconData(wslIcon) : null;
+  const safeWslIcon = candidateWslIcon && candidateWslIcon !== failedSrc ? candidateWslIcon : null;
   if (safeWslIcon) {
     return (
       <img
@@ -247,7 +250,7 @@ export function EnvGroupGlyph({
         aria-hidden="true"
         width={size}
         height={size}
-        onError={() => setPngFailed(true)}
+        onError={() => setFailedSrc(safeWslIcon)}
         className="block shrink-0 object-contain p-0 m-0"
       />
     );
@@ -279,12 +282,13 @@ export function EnvGroupGlyph({
   );
 }
 
+// 按 v0.1.3 基线还原（UIP-0282 / UIP-0286，style.css:4573-4577）：标题、等宽路径与正文统一继承外层 1.45 行高（12px→17.4px、11px→15.95px）与 color-mix 文字层级，确保 310×85.2px 尺寸对齐。
 export function RichTooltipContent({ title, mono, text }: { title?: string; mono?: string; text?: string }) {
   return (
     <div className="flex flex-col gap-0.5 text-left">
-      {title ? <div className={cn("font-semibold leading-[1.35]", FS_SM)}>{title}</div> : null}
-      {mono ? <div className={cn("break-all font-mono leading-[1.4] opacity-85", FS_XS)}>{mono}</div> : null}
-      {text ? <div className={cn("leading-[1.45] opacity-90", FS_XS)}>{text}</div> : null}
+      {title ? <div className={cn("font-semibold", FS_SM)}>{title}</div> : null}
+      {mono ? <div className={cn("break-all font-mono text-[color:color-mix(in_srgb,var(--tooltip-text)_86%,var(--tooltip-bg))]", FS_XS)}>{mono}</div> : null}
+      {text ? <div className={cn("text-[color:color-mix(in_srgb,var(--tooltip-text)_80%,var(--tooltip-bg))]", FS_XS)}>{text}</div> : null}
     </div>
   );
 }
@@ -298,6 +302,13 @@ function envPillTone(group: InstanceEnvironmentGroup): string {
     : d === "debian"
       ? "bg-[color-mix(in_srgb,#d70a53_14%,transparent)] text-[#d70a53]"
       : "bg-[color-mix(in_srgb,var(--text)_4.5%,transparent)] text-fg-secondary";
+}
+
+// 按 v0.1.3 基线还原（UIP-0265 手机连带，style.css:4711-4717）：手机端环境图标槽由外层轻分组条提供底色，图标槽自身保持透明底与中性/发行版前景色。
+function mobileEnvGlyphTone(group: InstanceEnvironmentGroup): string {
+  if (!group.isWsl) return "text-muted";
+  const d = distroKey(group.distro);
+  return d === "ubuntu" ? "text-[#e95420]" : d === "debian" ? "text-[#d70a53]" : "text-fg-secondary";
 }
 
 const itemLabelOf = (kind: ExtensionKind, item: ExtensionMatrixEntry) => (kind === "skill" ? item.name || item.id : item.id);
@@ -686,11 +697,18 @@ function MatrixDesktopTable({ view }: { view: MatrixViewProps }) {
             {instances.map(inst => {
               const count = enabledCountForInstance(inst, allItems);
               const instPath = !remote ? (config.kind === "skill" ? inst.skillsDirPath : inst.configPath) : undefined;
-              const badgeCls = !inst.available
-                ? "bg-[color-mix(in_srgb,var(--warning)_14%,transparent)] text-warning-text"
-                : count > 0
-                  ? "bg-[color-mix(in_srgb,var(--accent-solid)_15%,transparent)] text-accent-text"
-                  : "bg-control-hover text-muted";
+              // 按 v0.1.3 基线还原（UIP-0266，style.css:4641-4646）：纯图标表头（≥4 实例或窄容器）计数无胶囊底色/内边距，
+              // 活跃数字使用中性次文字色 var(--text-secondary)（暗色 rgba(212,212,212,0.765)）；带实例名宽表头保留 18×16px 胶囊态。
+              const countCls = iconOnly
+                ? cn("h-auto min-w-0 rounded-none bg-transparent p-0", !inst.available ? "text-warning-text" : count > 0 ? "text-fg-secondary" : "text-muted")
+                : cn(
+                    "h-4 min-w-[18px] rounded-full px-[5px]",
+                    !inst.available
+                      ? "bg-[color-mix(in_srgb,var(--warning)_15%,transparent)] text-warning-text"
+                      : count > 0
+                        ? "bg-[color-mix(in_srgb,var(--accent-solid)_13%,transparent)] text-accent-text"
+                        : "bg-[color-mix(in_srgb,var(--text)_6%,transparent)] text-muted",
+                  );
               return (
                 <th
                   key={inst.id}
@@ -713,20 +731,14 @@ function MatrixDesktopTable({ view }: { view: MatrixViewProps }) {
                   >
                     <div
                       className={cn(
-                        "inline-flex h-5 items-center justify-center gap-1 rounded-[6px] px-[5px] leading-none",
+                        "inline-flex h-5 max-w-full cursor-default items-center justify-center gap-1 rounded-[6px] px-[5px] leading-none transition-[background-color] duration-[var(--duration-control,150ms)] [@media(hover:hover)_and_(pointer:fine)]:hover:bg-hover",
                         FS_SM,
-                        !inst.available && "opacity-60",
+                        !inst.available && "opacity-[0.58]",
                       )}
                     >
                       <MatrixBrandIcon backend={inst.backend} size={16} />
                       {!iconOnly ? <span className="max-w-[96px] truncate font-semibold leading-none text-fg">{inst.name}</span> : null}
-                      <span
-                        className={cn(
-                          "inline-flex h-4 min-w-[18px] items-center justify-center rounded-full px-[5px] font-semibold leading-none tabular-nums",
-                          FS_XS,
-                          badgeCls,
-                        )}
-                      >
+                      <span className={cn("inline-flex items-center justify-center font-semibold leading-none tabular-nums", FS_XS, countCls)}>
                         {inst.available ? String(count) : spec.offline}
                       </span>
                     </div>
@@ -786,22 +798,25 @@ function MatrixMobileCards({ view }: { view: MatrixViewProps }) {
   return (
     <div className="hidden max-[760px]:block">
       {rows.map(row => (
-        <div key={row.item.id} className="border-b border-line px-3.5 py-3 last:border-b-0">
+        <div key={row.item.id} className="border-b border-[color-mix(in_srgb,var(--line)_68%,transparent)] px-4 py-3.5 last:border-b-0">
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0 flex-1">
               <RowTitle row={row} view={view} isMobile={true} />
             </div>
             {!remote ? <RowActions row={row} view={view} /> : null}
           </div>
-          {/* 移动端 <=760px 卡片内 52px 纯图标胶囊网格 */}
-          <div className="mt-2.5 flex flex-wrap items-center gap-2">
+          {/* 按 v0.1.3 基线还原（UIP-0265 手机连带，style.css:4708-4727）：按环境图标轻分组（10px 圆角边框底条、同组横排不折行），左侧 18×18 透明底图标槽渲染 12px 原生 WSL 企鹅 PNG，右侧 30px 纯图标实例胶囊。 */}
+          <div className="mt-2.5 flex flex-wrap items-center gap-x-2 gap-y-1.5">
             {groups.map(group => (
-              <div key={group.key} className="inline-flex flex-wrap items-center gap-1.5">
+              <div
+                key={group.key}
+                className="inline-flex items-center gap-1.5 rounded-[10px] border border-[color-mix(in_srgb,var(--line)_75%,transparent)] bg-[color-mix(in_srgb,var(--side)_55%,var(--bg))] py-[3px] pr-1.5 pl-[5px]"
+              >
                 <span
                   aria-hidden="true"
                   data-env={group.isWsl ? "wsl" : "local"}
                   data-distro={group.isWsl ? distroKey(group.distro) : undefined}
-                  className={cn("inline-flex h-5 w-5 items-center justify-center rounded-[5px]", envPillTone(group))}
+                  className={cn("inline-grid h-[18px] w-[18px] shrink-0 place-items-center rounded-[4px]", mobileEnvGlyphTone(group))}
                 >
                   <EnvGroupGlyph group={group} wslIcon={wslIcon} isMac={isMac} size={12} />
                 </span>
@@ -826,7 +841,7 @@ function MatrixMobileCards({ view }: { view: MatrixViewProps }) {
                           <span
                             aria-hidden="true"
                             className={cn(
-                              "inline-grid h-3.5 w-3.5 shrink-0 place-items-center rounded-[3px] border",
+                              "inline-grid h-3.5 w-3.5 shrink-0 place-items-center rounded-[4px] border",
                               checked
                                 ? "border-accent-solid bg-accent-solid text-on-accent"
                                 : "border-[color-mix(in_srgb,var(--line)_75%,var(--muted))] bg-transparent",
@@ -1290,6 +1305,90 @@ function MatrixCardBody({
   );
 }
 
+function buildExtensionMatrixChrome(params: {
+  readonly spec: (typeof KIND_SPEC)[ExtensionKind];
+  readonly config: ExtensionMatrixShellConfig;
+  readonly isReadOnly: boolean;
+  readonly isRemote: boolean;
+  readonly conflict: { readonly message?: string } | null;
+  readonly loadingInitial: boolean;
+  readonly hasError: boolean;
+  readonly showImportDot: boolean;
+  readonly discoveredLength: number;
+  readonly instancesLength: number;
+  readonly itemsLength: number;
+  readonly rowsLength: number;
+  readonly query: string;
+  readonly filter: ExtensionMatrixFilter;
+}) {
+  const {
+    spec,
+    config,
+    isReadOnly,
+    isRemote,
+    conflict,
+    loadingInitial,
+    hasError,
+    showImportDot,
+    discoveredLength,
+    instancesLength,
+    itemsLength,
+    rowsLength,
+    query,
+    filter,
+  } = params;
+  const statusBadge = isReadOnly ? (
+    <Tooltip delay={350} content={<RichTooltipContent title="只读访问" text={`当前仅可查看各实例 ${spec.title} 同步状态，无法新增、编辑或切换开关。`} />}>
+      <Badge variant="warning" size="sm">
+        只读
+      </Badge>
+    </Tooltip>
+  ) : conflict ? (
+    <Tooltip
+      delay={350}
+      content={<RichTooltipContent title={`外部${spec.noun}已变化`} text={conflict.message || `实例${spec.noun}已在外部修改，请点击底部「重新读取」核对。`} />}
+    >
+      <Badge variant="warning" size="sm" dot>
+        {spec.badge}
+      </Badge>
+    </Tooltip>
+  ) : isRemote ? (
+    <Tooltip delay={350} content={<RichTooltipContent title="远程脱敏视图" text={config.remoteBadgeTipText} />}>
+      <Badge variant="neutral" size="sm">
+        远程脱敏
+      </Badge>
+    </Tooltip>
+  ) : null;
+  const countText = loadingInitial
+    ? ""
+    : hasError
+      ? "读取失败"
+      : !instancesLength || !itemsLength
+        ? `0 个${spec.unit}`
+        : query.trim() || filter !== "all"
+          ? `匹配 ${rowsLength} / ${itemsLength} 个 ${spec.unit}`
+          : `${itemsLength} 个 ${spec.unit}`;
+  const footerStatus = loadingInitial ? null : conflict ? (
+    <span className="inline-flex items-center gap-1.5 text-warning-text">
+      <Icon name="alertTriangle" size={16} className="shrink-0" />
+      <span>{conflict.message || `实例${spec.noun}已在外部变化，已暂停写入，请点击右侧「重新读取」核对。`}</span>
+    </span>
+  ) : showImportDot ? (
+    <span className="inline-flex items-center gap-1.5 text-info">
+      <Icon name="info" size={16} className="shrink-0" />
+      <span>{config.footerDiscoveredText(discoveredLength)}</span>
+    </span>
+  ) : isReadOnly ? (
+    <span className="inline-flex items-center gap-1.5 text-warning-text">
+      <ExtensionGlyph name="lock" size={16} className="shrink-0" />
+      <span>当前为只读访问，仅可查看各实例开关状态，无法修改同步配置。</span>
+    </span>
+  ) : (
+    config.footerNormalText
+  );
+  return { statusBadge, countText, footerStatus };
+}
+
 export function ExtensionMatrixShell({
   bridge,
   adapter,
@@ -1348,57 +1447,22 @@ export function ExtensionMatrixShell({
   const openCreate = () => guardOpen(() => onOpenCreate(makeCtx(), { instances, existingIds: new Set(items.map(i => i.id)) }));
   const openImport = () => guardOpen(() => onOpenImport(makeCtx(), { discovered, instances }));
   const lockTip = isReadOnly ? "只读访问无法修改" : conflictPending ? `外部${spec.noun}已变化，请先点击底部「重新读取」核对` : undefined;
-  const statusBadge = isReadOnly ? (
-    <Tooltip delay={350} content={<RichTooltipContent title="只读访问" text={`当前仅可查看各实例 ${spec.title} 同步状态，无法新增、编辑或切换开关。`} />}>
-      <Badge variant="warning" size="sm">
-        只读
-      </Badge>
-    </Tooltip>
-  ) : ui.conflict ? (
-    <Tooltip
-      delay={350}
-      content={
-        <RichTooltipContent title={`外部${spec.noun}已变化`} text={ui.conflict.message || `实例${spec.noun}已在外部修改，请点击底部「重新读取」核对。`} />
-      }
-    >
-      <Badge variant="warning" size="sm" dot>
-        {spec.badge}
-      </Badge>
-    </Tooltip>
-  ) : isRemote ? (
-    <Tooltip delay={350} content={<RichTooltipContent title="远程脱敏视图" text={config.remoteBadgeTipText} />}>
-      <Badge variant="neutral" size="sm">
-        远程脱敏
-      </Badge>
-    </Tooltip>
-  ) : null;
-  const countText = loadingInitial
-    ? ""
-    : hasError
-      ? "读取失败"
-      : !instances.length || !items.length
-        ? `0 个${spec.unit}`
-        : query.trim() || filter !== "all"
-          ? `匹配 ${rows.length} / ${items.length} 个 ${spec.unit}`
-          : `${items.length} 个 ${spec.unit}`;
-  const footerStatus = loadingInitial ? null : ui.conflict ? (
-    <span className="inline-flex items-center gap-1.5 text-warning-text">
-      <Icon name="alertTriangle" size={16} className="shrink-0" />
-      <span>{ui.conflict.message || `实例${spec.noun}已在外部变化，已暂停写入，请点击右侧「重新读取」核对。`}</span>
-    </span>
-  ) : showImportDot ? (
-    <span className="inline-flex items-center gap-1.5 text-info">
-      <Icon name="info" size={16} className="shrink-0" />
-      <span>{config.footerDiscoveredText(discovered.length)}</span>
-    </span>
-  ) : isReadOnly ? (
-    <span className="inline-flex items-center gap-1.5 text-warning-text">
-      <ExtensionGlyph name="lock" size={16} className="shrink-0" />
-      <span>当前为只读访问，仅可查看各实例开关状态，无法修改同步配置。</span>
-    </span>
-  ) : (
-    config.footerNormalText
-  );
+  const { statusBadge, countText, footerStatus } = buildExtensionMatrixChrome({
+    spec,
+    config,
+    isReadOnly,
+    isRemote,
+    conflict: ui.conflict,
+    loadingInitial,
+    hasError,
+    showImportDot,
+    discoveredLength: discovered.length,
+    instancesLength: instances.length,
+    itemsLength: items.length,
+    rowsLength: rows.length,
+    query,
+    filter,
+  });
 
   const deleteConfirm = deleteTarget ? config.buildDeleteConfirm(deleteTarget, enabledCountForItem(deleteTarget, instances)) : null;
   const view: MatrixViewProps = {
@@ -1429,7 +1493,8 @@ export function ExtensionMatrixShell({
           <div className="flex min-h-[32px] flex-wrap items-center gap-2">
             {/* 用户要求：MCP 与 Skills 页面主标题沿用 1.65rem（手机 1.4rem）统一层级，与常规/外观/会话实例对齐。 */}
             <h2 className="m-0 text-[1.65rem] font-semibold leading-[1.35] text-fg max-[760px]:text-[1.4rem]">{spec.title}</h2>
-            <Tooltip delay={350} content={<RichTooltipContent title={config.infoTipTitle} text={config.infoTipText} />}>
+            {/* 按 v0.1.3 基线还原（UIP-0282 手机连带 / mcp-settings.js:175 & skills-settings.js:192）：同步规则说明按钮开启 pinOnClick，手机端点按可打开固定富文本 Tooltip，桌面端悬停保持 350ms 延迟。 */}
+            <Tooltip delay={350} pinOnClick content={<RichTooltipContent title={config.infoTipTitle} text={config.infoTipText} />}>
               <button
                 type="button"
                 aria-label={`${spec.title} 同步规则说明`}

@@ -4,6 +4,7 @@ import "./harness-test-safety.mjs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { listHarnessUiResources } from "./harness-resources.mjs";
 import { spawnHiddenSync } from "./hidden-process.mjs";
 import {
   MODULEPRELOAD_END_MARKER,
@@ -330,5 +331,21 @@ test("HTML 词法属性解析与同行游离清理：排除 data-rel/data-href/�
     assert.equal(rechecked.ok, true, `重写后应零错误通过，实得：${rechecked.errors.join("; ")}`);
   } finally {
     await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+// 按 v0.1.3 基线还原（UIP-0306）：防止独立文件预览页与主入口遗漏 SVG favicon 声明导致浏览器回退请求 /favicon.ico 触发 404。
+test("UIP-0306：index.html 与 file-preview.html 均在 <head> 显式声明品牌 SVG favicon 且对应资源已发布", async () => {
+  const resources = await listHarnessUiResources();
+  const faviconResource = resources.find(item => item.route === "/icons/elves-logo.svg");
+  assert.ok(faviconResource, "公开网页资源清单必须包含 /icons/elves-logo.svg");
+  assert.equal(faviconResource.contentType, "image/svg+xml");
+
+  const faviconLinkTag = '<link id="app-favicon" rel="icon" type="image/svg+xml" href="/icons/elves-logo.svg">';
+  for (const pageFile of ["index.html", "file-preview.html"]) {
+    const rawHtml = await readFile(join(repoRoot, "assets/harness", pageFile), "utf8");
+    const headMatch = rawHtml.replace(/<!--[\s\S]*?-->/g, "").match(/<head\b[^>]*>([\s\S]*?)<\/head>/i);
+    assert.ok(headMatch, `${pageFile} 必须包含合法的 <head> 区块`);
+    assert.ok(headMatch[1].includes(faviconLinkTag), `${pageFile} 的 <head> 必须显式声明 ${faviconLinkTag}，避免浏览器回退请求 /favicon.ico 触发 404`);
   }
 });

@@ -1,6 +1,15 @@
 // Elves 工作区根视图纯数据投影与只读加载器工厂（零 React 组件依赖）：
 // 负责将 stores 原始状态投影为 ConversationPane / WorkspaceSidebar 数据结构，并提供 ReaderTabLoaders 装配。
 
+import { stripGoalSentinelForDisplay } from "../engines/markdown/markdown";
+import { transcriptEventTypes as PROTOCOL_TRANSCRIPT_EVENT_TYPES } from "../protocol/conversation/history-state";
+import { compactionAfterTurn as protocolCompactionAfterTurn } from "../protocol/conversation/transcript-events";
+import { claudeTurnAwaitingStart, finalMessageIndex as protocolFinalMessageIndex } from "../protocol/messages/activity-state";
+import {
+  isSubagentItem as protocolIsSubagentItem,
+  subagentName as protocolSubagentName,
+  subagentTool as protocolSubagentTool,
+} from "../protocol/messages/subagents";
 import {
   anyBackendConnected as protocolAnyBackendConnected,
   approvalsAllowed as protocolApprovalsAllowed,
@@ -8,6 +17,7 @@ import {
   backendConnected as protocolBackendConnected,
   conversationBackend as protocolConversationBackend,
   isTransportConnected as protocolIsTransportConnected,
+  validRelatedThreadId,
 } from "../protocol/session/capabilities";
 import type {
   PendingReceiptEntry,
@@ -18,12 +28,23 @@ import type {
   ThreadTurnItem,
   ThreadTurnRecord,
 } from "../stores";
+import {
+  type ActivityBlockEntry,
+  type ToolResultPart,
+  detectSkillReadInfo,
+  extractCommandText,
+  extractToolResultParts,
+  genericToolPresentation,
+  isGenericToolFailed,
+  splitActivityBlocks,
+} from "./conversation/conversationModel";
 import type {
   ActivityStepItem,
   ActivityStepStatus,
   ApprovalRequestItem,
   ComposerAttachmentRef,
   ConversationBackend,
+  ElicitationFieldKind,
   ElicitationRequestItem,
   FileMentionChip,
   InlineQuoteChip,
@@ -42,6 +63,8 @@ import type {
   TurnPlanStep,
   TurnPlanStepStatus,
 } from "./conversation/index";
+import type { TranscriptEventPayload } from "./conversation/TranscriptEventLine";
+import type { ExtendedTranscriptItem } from "./conversation/UserMessageLayers";
 import type { ReaderScopedLoadContext, ReaderTabLoaders } from "./reader/index";
 import { useReaderStore } from "./reader/readerStore";
 import type { QuestionAnswerMap } from "./runtime/approvalController";
@@ -49,6 +72,80 @@ import type { ComposerDraftPayload } from "./runtime/composerController";
 import type { ReaderController } from "./runtime/readerController";
 import type { DesktopPreviewTarget } from "./runtime/useWorkspaceRuntime";
 import type { SidebarProjectEntry, SidebarThreadEntry } from "./shell/index";
+
+export type ActivityExtraBodyEntry =
+  | {
+      readonly kind: "commentary";
+      readonly id: string;
+      readonly text: string;
+      readonly streaming?: boolean;
+      readonly remoteImages?: readonly Record<string, unknown>[];
+      readonly remoteVideos?: readonly Record<string, unknown>[];
+    }
+  | {
+      readonly kind: "subagent";
+      readonly id: string;
+      readonly subagent: TranscriptSubagentInfo;
+    }
+  | {
+      readonly kind: "error";
+      readonly id: string;
+      readonly message: string;
+      readonly additionalDetails?: string;
+    };
+
+export type ActivityBodyEntry = { readonly kind: "step"; readonly step: ActivityStepItem } | ActivityExtraBodyEntry;
+
+export type MixedActivityRenderBlock = ActivityBlockEntry | { readonly kind: "extra"; readonly id: string; readonly entry: ActivityExtraBodyEntry };
+
+declare module "./conversation/conversationCoreModel" {
+  interface TranscriptItem {
+    /** 活动组按原始时间线排布的混合条目（步骤 / 过程说明 commentary / 子智能体 / 中段错误），用于还原 v0.1.3 活动组归并（UIP-0127、UIP-0128、UIP-0129） */
+    readonly activityEntries?: readonly ActivityBodyEntry[];
+    /** 活动组是否可折叠（false 时保持展开、隐藏箭头与底线，对齐 activity.js:405-420） */
+    readonly activityCollapsible?: boolean;
+    /** 活动组是否显示顶部摘要行（false 时为 activity-continuation 续接组，对齐 history-view.js:620-626） */
+    readonly activityShowSummary?: boolean;
+    /** 运行中活动组计时起点毫秒时间戳（用于 1s 实时跳秒展示“已处理 X秒”，UIP-0126） */
+    readonly activityStartedAtMs?: number | null;
+    /** 活动组摘要显式覆盖文案（如等待 Claude 启动时的“已接收，等待 Claude 开始”） */
+    readonly activitySummaryLabel?: string | null;
+    /** 活动组归并原始工作条目数（供摘要 aria-label 播报） */
+    readonly activityWorkCount?: number;
+    /** 标记该助手消息属于中间过程说明/活动组内正文（不渲染底部操作栏，UIP-0128） */
+    readonly isCommentary?: boolean;
+  }
+}
+
+// 按 v0.1.3 基线还原（UIP-0127 / activity.js:438-473）：连续命令/工具/思考归并为 command-group，中间过程说明（commentary）与子智能体按原始时间线穿插在 .activity-body 内。
+export function splitMixedActivityBlocks(
+  entries: readonly ActivityBodyEntry[] | undefined,
+  fallbackSteps: readonly ActivityStepItem[],
+): readonly MixedActivityRenderBlock[] {
+  if (!entries) return splitActivityBlocks(fallbackSteps);
+  const out: MixedActivityRenderBlock[] = [];
+  let stepRun: ActivityStepItem[] = [];
+  let runSeq = 0;
+  const flushSteps = () => {
+    if (stepRun.length === 0) return;
+    const blocks = splitActivityBlocks(stepRun);
+    runSeq += 1;
+    for (const block of blocks) {
+      out.push({ ...block, id: `run-${runSeq}-${block.id}` });
+    }
+    stepRun = [];
+  };
+  for (const entry of entries) {
+    if (entry.kind === "step") {
+      stepRun.push(entry.step);
+      continue;
+    }
+    flushSteps();
+    out.push({ kind: "extra", id: `${entry.kind}-${entry.id}`, entry });
+  }
+  flushSteps();
+  return out;
+}
 
 export const EMPTY_COMPOSER_DRAFT: ComposerDraftPayload = {
   text: "",
@@ -98,6 +195,14 @@ function readStringArray(value: unknown): string[] {
   return out;
 }
 
+// 按 v0.1.3 基线还原（UIP-0156、UIP-0294 / items.js:70-73）：非 data:/inline: 源路径提取末尾文件名，内联资源不暴露内部 ID（桌面与手机共用）
+export function deriveMediaFileName(source: string | undefined): string | undefined {
+  if (!source || /^(?:data|inline):/iu.test(source)) return undefined;
+  const trimmed = source.split(/[?#]/, 1)[0]?.replace(/[\\/]+$/, "") ?? "";
+  const fileName = trimmed.split(/[\\/]/).at(-1)?.trim();
+  return fileName || undefined;
+}
+
 function projectUserMedia(raw: ThreadTurnItem): TranscriptMediaAsset[] {
   const rec = raw as Record<string, unknown>;
   const media: TranscriptMediaAsset[] = [];
@@ -107,14 +212,17 @@ function projectUserMedia(raw: ThreadTurnItem): TranscriptMediaAsset[] {
     if (!img || typeof img !== "object") continue;
     const url = readNonEmptyString(img.url) ?? readNonEmptyString(img.dataUrl) ?? readNonEmptyString(img.src);
     if (!url) continue;
+    const source = readNonEmptyString(img.source) ?? readNonEmptyString(img.localPath) ?? readNonEmptyString(img.path);
+    const derivedName = deriveMediaFileName(source);
+    const explicitName = readNonEmptyString(img.name);
     media.push({
-      id: readNonEmptyString(img.id) ?? readNonEmptyString(img.source) ?? `${raw.id}-img-${i}`,
+      id: readNonEmptyString(img.id) ?? source ?? `${raw.id}-img-${i}`,
       kind: "image",
       url,
-      alt: readNonEmptyString(img.name) ?? readNonEmptyString(img.alt) ?? "图片附件",
+      alt: explicitName ?? readNonEmptyString(img.alt) ?? derivedName ?? "图片附件",
       mime: readNonEmptyString(img.mime),
-      source: readNonEmptyString(img.source),
-      name: readNonEmptyString(img.name),
+      source,
+      name: explicitName ?? derivedName,
     });
   }
   const remoteVideos = Array.isArray(rec.remoteVideos) ? rec.remoteVideos : [];
@@ -123,16 +231,19 @@ function projectUserMedia(raw: ThreadTurnItem): TranscriptMediaAsset[] {
     if (!vid || typeof vid !== "object") continue;
     const url = readNonEmptyString(vid.url) ?? readNonEmptyString(vid.src);
     if (!url) continue;
+    const source = readNonEmptyString(vid.source) ?? readNonEmptyString(vid.localPath) ?? readNonEmptyString(vid.path);
+    const derivedName = deriveMediaFileName(source);
+    const explicitName = readNonEmptyString(vid.name);
     media.push({
-      id: readNonEmptyString(vid.id) ?? readNonEmptyString(vid.source) ?? `${raw.id}-vid-${i}`,
+      id: readNonEmptyString(vid.id) ?? source ?? `${raw.id}-vid-${i}`,
       kind: "video",
       url,
-      alt: readNonEmptyString(vid.name) ?? "视频附件",
+      alt: explicitName ?? derivedName ?? "视频附件",
       // V-01：服务端下发封面字段为 poster，兼容回退 posterUrl
       posterUrl: readNonEmptyString(vid.poster) ?? readNonEmptyString(vid.posterUrl),
       mime: readNonEmptyString(vid.mime),
-      source: readNonEmptyString(vid.source),
-      name: readNonEmptyString(vid.name),
+      source,
+      name: explicitName ?? derivedName,
     });
   }
   return media;
@@ -143,54 +254,518 @@ function readRecordArray(value: unknown): Record<string, unknown>[] {
   return value.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object" && !Array.isArray(item)));
 }
 
-function countDiffLineStats(diff: string | undefined): { additions: number; deletions: number } | null {
-  if (!diff) return null;
-  const lines = diff.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
-  let additions = 0;
-  let deletions = 0;
-  let hasHunk = false;
-  let inHunk = false;
-  let oldExpected = 0;
-  let newExpected = 0;
-  let oldSeen = 0;
-  let newSeen = 0;
-  const finishHunk = () => {
-    if (!inHunk) return true;
-    const valid = oldSeen === oldExpected && newSeen === newExpected;
-    inHunk = false;
-    return valid;
+const EDITED_FILE_DIFF_LIMIT = 1_048_576;
+const EDITED_FILE_CHANGE_LIMIT = 4_096;
+const EDITED_FILE_LINE_DIFF_LIMIT = 4_000_000;
+
+interface EditedFileLineStats {
+  additions: number;
+  deletions: number;
+}
+
+interface ParsedDiffHunk {
+  readonly oldStart: number;
+  readonly oldLines: number;
+  readonly newStart: number;
+  readonly newLines: number;
+  oldSeen: number;
+  newSeen: number;
+  additions: number;
+  deletions: number;
+  readonly lines: string[];
+}
+
+interface ParsedDiffFile {
+  oldPath: string;
+  newPath: string;
+  readonly hunks: ParsedDiffHunk[];
+  valid: boolean;
+  isBinary: boolean;
+  isRename: boolean;
+  isCopy: boolean;
+  isCreate: boolean;
+  isDelete: boolean;
+  oldMode: boolean;
+  newMode: boolean;
+}
+
+interface EditedFilePatchEntry {
+  readonly kind: "add" | "delete" | "update";
+  readonly path: string;
+  readonly diff: string;
+  readonly explicitStats?: EditedFileLineStats;
+}
+
+type MergedPatchStateEntry = string | { readonly start: number; readonly count: number };
+
+function readOptionalFiniteNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function editedFileStatus(value: unknown): string {
+  return String(typeof value === "string" ? value : ((value as { type?: unknown } | null)?.type ?? "")).toLowerCase();
+}
+
+function editedFilePathKey(pathValue: string): string {
+  const normalized = String(pathValue || "")
+    .trim()
+    .replace(/\\/g, "/");
+  return /^[a-z]:\//i.test(normalized) ? normalized.toLowerCase() : normalized;
+}
+
+function editedFileDisplayPath(pathValue: string, cwdOverride?: string): string {
+  const normalized = String(pathValue || "")
+    .trim()
+    .replace(/\\/g, "/");
+  const rawCwd = String(cwdOverride || "")
+    .trim()
+    .replace(/\\/g, "/");
+  if (!normalized || !rawCwd) return String(pathValue || "").trim();
+  const cwd = rawCwd.replace(/\/+$/, "");
+  const windows = /^[a-z]:\//i.test(normalized) && /^[a-z]:(?:\/|$)/i.test(cwd);
+  const comparedPath = windows ? normalized.toLowerCase() : normalized;
+  const comparedCwd = windows ? cwd.toLowerCase() : cwd;
+  const prefix = comparedCwd === "/" ? "/" : `${comparedCwd}/`;
+  return comparedPath.startsWith(prefix) ? normalized.slice(prefix.length) : normalized;
+}
+
+function editedFilePatchKind(raw: unknown): "add" | "delete" | "update" | "" {
+  const value = editedFileStatus(raw);
+  if (value === "add" || value === "create" || value === "created") return "add";
+  if (value === "delete" || value === "remove" || value === "deleted") return "delete";
+  return value === "update" ? "update" : "";
+}
+
+function editedFileContentLines(value: string): string[] {
+  const lines = String(value || "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .split("\n");
+  if (lines.at(-1) === "") lines.pop();
+  return lines;
+}
+
+function unquoteGitDiffPath(raw: string): string {
+  if (raw.length < 2 || !raw.startsWith('"') || !raw.endsWith('"')) return raw;
+  return raw.slice(1, -1).replace(/\\([\\"tnr])/g, (_, ch: string) => {
+    if (ch === "t") return "\t";
+    if (ch === "n") return "\n";
+    if (ch === "r") return "\r";
+    return ch;
+  });
+}
+
+function editedFileDiffPath(value: string): string {
+  const raw = unquoteGitDiffPath(
+    String(value || "")
+      .trim()
+      .split("\t", 1)[0] ?? "",
+  );
+  if (raw === "/dev/null") return "";
+  return raw.replace(/^[ab]\//, "");
+}
+
+// 按 v0.1.3 基线还原（UIP-0130 / edited-files.js:43-323）：支持 turn.diff、add/delete 纯内容、空 diff 与多补丁 LCS 净增删行统计。
+function parseEditedFileDiff(value: string, fallbackPath = ""): ParsedDiffFile[] | null {
+  if (typeof value !== "string" || value.length > EDITED_FILE_DIFF_LIMIT) return null;
+  const lines = value.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+  const files: ParsedDiffFile[] = [];
+  const state: { file: ParsedDiffFile | null; hunk: ParsedDiffHunk | null } = { file: null, hunk: null };
+  const startFile = () => {
+    state.file = {
+      oldPath: "",
+      newPath: "",
+      hunks: [],
+      valid: true,
+      isBinary: false,
+      isRename: false,
+      isCopy: false,
+      isCreate: false,
+      isDelete: false,
+      oldMode: false,
+      newMode: false,
+    };
   };
-  for (const line of lines) {
-    const hunkMatch = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
-    if (hunkMatch) {
-      if (!finishHunk()) return null;
-      hasHunk = true;
-      inHunk = true;
-      oldExpected = hunkMatch[2] == null ? 1 : Number(hunkMatch[2]);
-      newExpected = hunkMatch[4] == null ? 1 : Number(hunkMatch[4]);
-      oldSeen = 0;
-      newSeen = 0;
+  const finishHunk = () => {
+    if (!state.hunk || !state.file) return;
+    if (state.hunk.oldSeen !== state.hunk.oldLines || state.hunk.newSeen !== state.hunk.newLines) state.file.valid = false;
+    state.hunk = null;
+  };
+  const finishFile = () => {
+    if (!state.file) return;
+    finishHunk();
+    if (state.file.hunks.length > 0 || state.file.oldPath || state.file.newPath || state.file.isBinary) files.push(state.file);
+    state.file = null;
+  };
+  const startHunk = (line: string): boolean => {
+    if (!state.file) return false;
+    const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    if (!match) return false;
+    const nextHunk: ParsedDiffHunk = {
+      oldStart: Number(match[1]),
+      oldLines: match[2] == null ? 1 : Number(match[2]),
+      newStart: Number(match[3]),
+      newLines: match[4] == null ? 1 : Number(match[4]),
+      oldSeen: 0,
+      newSeen: 0,
+      additions: 0,
+      deletions: 0,
+      lines: [],
+    };
+    if (![nextHunk.oldStart, nextHunk.oldLines, nextHunk.newStart, nextHunk.newLines].every(Number.isSafeInteger)) state.file.valid = false;
+    state.file.hunks.push(nextHunk);
+    state.hunk = nextHunk;
+    return true;
+  };
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]!;
+    if (line.startsWith("diff --git ")) {
+      finishFile();
+      startFile();
       continue;
     }
-    if (!inHunk) continue;
-    if (line.startsWith("\\")) continue;
-    if (line.startsWith(" ")) {
-      oldSeen += 1;
-      newSeen += 1;
-    } else if (line.startsWith("+")) {
-      newSeen += 1;
-      additions += 1;
-    } else if (line.startsWith("-")) {
-      oldSeen += 1;
-      deletions += 1;
-    } else if (oldSeen === oldExpected && newSeen === newExpected) {
-      inHunk = false;
-    } else {
-      return null;
+    if (!state.file && (line.startsWith("--- ") || line.startsWith("+++ ") || line.startsWith("@@ "))) startFile();
+    const currentFile = state.file;
+    if (!currentFile) continue;
+    const currentHunk = state.hunk;
+    if (currentHunk) {
+      if (line.startsWith("@@ ")) {
+        finishHunk();
+        if (!startHunk(line)) currentFile.valid = false;
+      } else if (line.startsWith("\\")) {
+        currentHunk.lines.push(line);
+      } else if (line[0] === " " || line[0] === "+" || line[0] === "-") {
+        currentHunk.lines.push(line);
+        if (line[0] === " ") {
+          currentHunk.oldSeen += 1;
+          currentHunk.newSeen += 1;
+        } else if (line[0] === "+") {
+          currentHunk.newSeen += 1;
+          currentHunk.additions += 1;
+        } else {
+          currentHunk.oldSeen += 1;
+          currentHunk.deletions += 1;
+        }
+      } else if (currentHunk.oldSeen === currentHunk.oldLines && currentHunk.newSeen === currentHunk.newLines) {
+        finishHunk();
+        index -= 1;
+      } else {
+        currentFile.valid = false;
+      }
+      continue;
+    }
+    if (startHunk(line)) continue;
+    if (line.startsWith("--- ")) currentFile.oldPath = editedFileDiffPath(line.slice(4));
+    else if (line.startsWith("+++ ")) currentFile.newPath = editedFileDiffPath(line.slice(4));
+    else if (line.startsWith("new file mode ")) currentFile.isCreate = true;
+    else if (line.startsWith("deleted file mode ")) currentFile.isDelete = true;
+    else if (line.startsWith("rename from ") || line.startsWith("rename to ")) currentFile.isRename = true;
+    else if (line.startsWith("copy from ") || line.startsWith("copy to ")) currentFile.isCopy = true;
+    else if (line.startsWith("old mode ")) currentFile.oldMode = true;
+    else if (line.startsWith("new mode ")) currentFile.newMode = true;
+    else if (line.startsWith("Binary files ") || line === "GIT binary patch") currentFile.isBinary = true;
+  }
+  finishFile();
+  if (files.length === 0 && fallbackPath && !value.trim()) {
+    startFile();
+    if (state.file) {
+      state.file.oldPath = fallbackPath;
+      state.file.newPath = fallbackPath;
+    }
+    finishFile();
+  }
+  return files;
+}
+
+function addEditedFileStats(statistics: Map<string, EditedFileLineStats>, pathValue: string, additions: number, deletions: number) {
+  const key = editedFilePathKey(pathValue);
+  if (!key || !Number.isSafeInteger(additions) || !Number.isSafeInteger(deletions) || additions < 0 || deletions < 0) return;
+  const current = statistics.get(key);
+  if (current) {
+    current.additions += additions;
+    current.deletions += deletions;
+  } else {
+    statistics.set(key, { additions, deletions });
+  }
+}
+
+function computeEditedFileDiffStatistics(value: string, fallbackPath = ""): Map<string, EditedFileLineStats> {
+  const statistics = new Map<string, EditedFileLineStats>();
+  const files = parseEditedFileDiff(value, fallbackPath);
+  if (!files) return statistics;
+  for (const file of files) {
+    if (!file.valid || file.isBinary) continue;
+    const pathValue = file.newPath || file.oldPath || fallbackPath;
+    const additions = file.hunks.reduce((total, entry) => total + entry.additions, 0);
+    const deletions = file.hunks.reduce((total, entry) => total + entry.deletions, 0);
+    addEditedFileStats(statistics, pathValue, additions, deletions);
+  }
+  return statistics;
+}
+
+function computeDirectPatchStats(patch: EditedFilePatchEntry): EditedFileLineStats | null {
+  if (patch.explicitStats) return patch.explicitStats;
+  if (patch.kind === "add") return { additions: editedFileContentLines(patch.diff).length, deletions: 0 };
+  if (patch.kind === "delete") return { additions: 0, deletions: editedFileContentLines(patch.diff).length };
+  const files = parseEditedFileDiff(patch.diff, patch.path);
+  if (!files || files.length !== 1 || !files[0]!.valid || files[0]!.isBinary) return null;
+  return {
+    additions: files[0]!.hunks.reduce((total, entry) => total + entry.additions, 0),
+    deletions: files[0]!.hunks.reduce((total, entry) => total + entry.deletions, 0),
+  };
+}
+
+function splitMergedPatchState(state: MergedPatchStateEntry[], offset: number): number | null {
+  if (offset < 0) return null;
+  let remaining = offset;
+  for (let index = 0; index < state.length; index += 1) {
+    if (remaining === 0) return index;
+    const entry = state[index]!;
+    const count = typeof entry === "string" ? 1 : entry.count;
+    if (remaining < count && typeof entry !== "string") {
+      state.splice(index, 1, { start: entry.start, count: remaining }, { start: entry.start + remaining, count: entry.count - remaining });
+      return index + 1;
+    }
+    remaining -= count;
+  }
+  return remaining === 0 ? state.length : null;
+}
+
+function computeLineChangeDelta(before: readonly string[], after: readonly string[]): EditedFileLineStats | null {
+  let start = 0;
+  let beforeEnd = before.length;
+  let afterEnd = after.length;
+  while (start < beforeEnd && start < afterEnd && before[start] === after[start]) start += 1;
+  while (beforeEnd > start && afterEnd > start && before[beforeEnd - 1] === after[afterEnd - 1]) {
+    beforeEnd -= 1;
+    afterEnd -= 1;
+  }
+  const oldLines = before.slice(start, beforeEnd);
+  const newLines = after.slice(start, afterEnd);
+  if (oldLines.length * newLines.length > EDITED_FILE_LINE_DIFF_LIMIT) return null;
+  const common = new Uint32Array(newLines.length + 1);
+  for (const oldLine of oldLines) {
+    let diagonal = 0;
+    for (let index = 1; index <= newLines.length; index += 1) {
+      const above = common[index]!;
+      common[index] = oldLine === newLines[index - 1] ? diagonal + 1 : Math.max(above, common[index - 1]!);
+      diagonal = above;
     }
   }
-  if (!finishHunk()) return null;
-  return hasHunk ? { additions, deletions } : null;
+  const shared = common[newLines.length]!;
+  return { additions: newLines.length - shared, deletions: oldLines.length - shared };
+}
+
+function computeMergedPatchStats(patches: readonly EditedFilePatchEntry[]): EditedFileLineStats | null {
+  const parsed: ParsedDiffFile[] = [];
+  for (const patch of patches) {
+    if (patch.explicitStats) return null;
+    if (patch.kind === "add") {
+      const contentLines = editedFileContentLines(patch.diff);
+      parsed.push({
+        oldPath: "",
+        newPath: patch.path,
+        valid: true,
+        isCreate: true,
+        isDelete: false,
+        isBinary: false,
+        isRename: false,
+        isCopy: false,
+        oldMode: false,
+        newMode: false,
+        hunks: [
+          {
+            oldStart: 0,
+            oldLines: 0,
+            newStart: 1,
+            newLines: contentLines.length,
+            oldSeen: 0,
+            newSeen: contentLines.length,
+            additions: contentLines.length,
+            deletions: 0,
+            lines: contentLines.map(line => `+${line}`),
+          },
+        ],
+      });
+      continue;
+    }
+    if (patch.kind !== "update") return null;
+    const files = parseEditedFileDiff(patch.diff, patch.path);
+    if (!files || files.length !== 1 || !files[0]!.valid) return null;
+    parsed.push(files[0]!);
+  }
+  if (parsed.length === 0) return null;
+  const created = parsed[0]!.isCreate;
+  if (
+    parsed.some(
+      (file, index) =>
+        file.isBinary || file.isRename || file.isCopy || file.isDelete || file.oldMode || (file.newMode && !file.isCreate) || (file.isCreate && index !== 0),
+    )
+  ) {
+    return null;
+  }
+  const state: MergedPatchStateEntry[] = created ? [] : [{ start: 0, count: Number.POSITIVE_INFINITY }];
+  const originals = new Map<number, string>();
+  for (const file of parsed) {
+    let delta = 0;
+    for (const hunk of file.hunks) {
+      const oldOffset = (hunk.oldLines === 0 ? hunk.oldStart : hunk.oldStart - 1) + delta;
+      const start = splitMergedPatchState(state, oldOffset);
+      const end = splitMergedPatchState(state, oldOffset + hunk.oldLines);
+      if (start === null || end === null) return null;
+      const previous = state
+        .slice(start, end)
+        .flatMap<string | number>(entry => (typeof entry === "string" ? [entry] : Array.from({ length: entry.count }, (_, idx) => entry.start + idx)));
+      const replacement: MergedPatchStateEntry[] = [];
+      let consumed = 0;
+      for (let index = 0; index < hunk.lines.length; index += 1) {
+        const line = hunk.lines[index]!;
+        if (line.startsWith("\\")) continue;
+        const content = line.slice(1) + (hunk.lines[index + 1]?.startsWith("\\") ? "" : "\n");
+        if (line.startsWith("+")) {
+          replacement.push(content);
+          continue;
+        }
+        const original = previous[consumed];
+        consumed += 1;
+        if (original === undefined) return null;
+        if (typeof original === "number") {
+          const saved = originals.get(original);
+          if (saved != null && saved !== content) return null;
+          originals.set(original, content);
+        } else if (original !== content) {
+          return null;
+        }
+        if (line.startsWith(" ")) replacement.push(typeof original === "number" ? { start: original, count: 1 } : original);
+      }
+      if (consumed !== previous.length) return null;
+      state.splice(start, end - start, ...replacement);
+      delta += hunk.newLines - hunk.oldLines;
+    }
+  }
+  let additions = 0;
+  let deletions = 0;
+  let originalStart = 0;
+  let current: string[] = [];
+  const flush = (originalEnd: number): boolean => {
+    const before: string[] = [];
+    for (let index = originalStart; index < originalEnd; index += 1) {
+      const saved = originals.get(index);
+      if (saved === undefined) return false;
+      before.push(saved);
+    }
+    const changes = computeLineChangeDelta(before, current);
+    if (!changes) return false;
+    additions += changes.additions;
+    deletions += changes.deletions;
+    current = [];
+    originalStart = originalEnd;
+    return true;
+  };
+  for (const entry of state) {
+    if (typeof entry === "string") {
+      current.push(entry);
+    } else if (entry.count === 1 && originals.has(entry.start)) {
+      current.push(originals.get(entry.start)!);
+    } else {
+      if (!flush(entry.start)) return null;
+      originalStart += entry.count;
+    }
+  }
+  if (created && !flush(0)) return null;
+  return { additions, deletions };
+}
+
+function computeTurnEditedFileStatistics(turn: ThreadTurnRecord): { readonly statistics: Map<string, EditedFileLineStats>; readonly fromTurnDiff: boolean } {
+  if (typeof turn.diff === "string" && turn.diff.length > 0 && turn.diff.length <= EDITED_FILE_DIFF_LIMIT) {
+    return { statistics: computeEditedFileDiffStatistics(turn.diff), fromTurnDiff: true };
+  }
+  const groups: Array<{ readonly path: string; readonly patches: EditedFilePatchEntry[] }> = [];
+  const active = new Map<string, { readonly path: string; readonly patches: EditedFilePatchEntry[] }>();
+  let size = 0;
+  let count = 0;
+  for (const item of turn.items ?? []) {
+    const itemStatus = editedFileStatus(item?.status);
+    if (item?.type !== "fileChange" || (itemStatus && itemStatus !== "completed")) continue;
+    const rec = item as Record<string, unknown>;
+    for (const change of readRecordArray(rec.changes)) {
+      const changeStatus = editedFileStatus(change.status);
+      const pathValue = String(change.path ?? "").trim();
+      const kind = editedFilePatchKind(change.kind);
+      const diff = typeof change.diff === "string" ? change.diff : "";
+      if (!pathValue || !kind || (changeStatus && changeStatus !== "completed")) continue;
+      size += diff.length;
+      count += 1;
+      if (size > EDITED_FILE_DIFF_LIMIT || count > EDITED_FILE_CHANGE_LIMIT) {
+        return { statistics: new Map(), fromTurnDiff: false };
+      }
+      const explicitStats =
+        typeof change.additions === "number" &&
+        typeof change.deletions === "number" &&
+        Number.isSafeInteger(change.additions) &&
+        Number.isSafeInteger(change.deletions) &&
+        change.additions >= 0 &&
+        change.deletions >= 0
+          ? { additions: change.additions, deletions: change.deletions }
+          : undefined;
+      const movePath =
+        kind === "update" && change.kind && typeof change.kind === "object" ? String((change.kind as Record<string, unknown>).move_path ?? "").trim() : "";
+      const key = editedFilePathKey(pathValue);
+      const patch: EditedFilePatchEntry = { kind, path: pathValue, diff, explicitStats };
+      if (kind === "update" && !movePath) {
+        let group = active.get(key);
+        if (!group) {
+          group = { path: pathValue, patches: [] };
+          groups.push(group);
+          active.set(key, group);
+        }
+        group.patches.push(patch);
+      } else {
+        const group = { path: movePath || pathValue, patches: [patch] };
+        groups.push(group);
+        if (kind === "add") active.set(key, group);
+        else {
+          active.delete(key);
+          if (movePath) active.delete(editedFilePathKey(movePath));
+        }
+      }
+    }
+  }
+  const statistics = new Map<string, EditedFileLineStats>();
+  const unavailable = new Set<string>();
+  for (const group of groups) {
+    const merged = group.patches.length > 1 ? computeMergedPatchStats(group.patches) : null;
+    if (merged) {
+      addEditedFileStats(statistics, group.path, merged.additions, merged.deletions);
+    } else {
+      for (const patch of group.patches) {
+        const current = computeDirectPatchStats(patch);
+        if (current) addEditedFileStats(statistics, group.path, current.additions, current.deletions);
+        else unavailable.add(editedFilePathKey(group.path));
+      }
+    }
+  }
+  for (const key of unavailable) statistics.delete(key);
+  return { statistics, fromTurnDiff: false };
+}
+
+function lookupEditedFileStats(
+  statistics: ReadonlyMap<string, EditedFileLineStats>,
+  fileKey: string,
+  displayPath: string,
+  fromTurnDiff: boolean,
+): EditedFileLineStats | undefined {
+  const direct = statistics.get(fileKey) ?? statistics.get(editedFilePathKey(displayPath));
+  if (direct || !fromTurnDiff) return direct;
+  let matched: EditedFileLineStats | undefined;
+  for (const [diffKey, stats] of statistics.entries()) {
+    if (!diffKey || diffKey.startsWith("/") || /^[a-z]:\//i.test(diffKey)) continue;
+    if (fileKey.endsWith(`/${diffKey}`)) {
+      if (matched) return undefined;
+      matched = stats;
+    }
+  }
+  return matched;
 }
 
 function resolveProjectedMessageSentAtMs(raw: ThreadTurnItem): number | undefined {
@@ -201,64 +776,100 @@ function resolveProjectedMessageSentAtMs(raw: ThreadTurnItem): number | undefine
 }
 
 function normalizeEditedFileKind(raw: unknown): TranscriptEditedFileEntry["kind"] {
-  const kind = typeof raw === "string" ? raw : typeof raw === "object" && raw ? readNonEmptyString((raw as Record<string, unknown>).type) : undefined;
+  const kind = editedFileStatus(raw);
   if (kind === "add" || kind === "create" || kind === "created") return "add";
   if (kind === "delete" || kind === "remove" || kind === "deleted") return "delete";
   if (kind === "rename" || kind === "move" || kind === "renamed") return "rename";
   return "update";
 }
 
-function collectTurnFileChanges(
-  raw: ThreadTurnItem,
-  target: Map<
-    string,
-    {
-      path: string;
-      kind: TranscriptEditedFileEntry["kind"];
-      additions?: number;
-      deletions?: number;
-      statsValid: boolean;
-      diffs: string[];
-      records: Array<{ readonly kind?: string; readonly diff?: string }>;
-    }
-  >,
-) {
+interface TurnEditedFileAccumulator {
+  readonly key: string;
+  readonly path: string;
+  readonly displayPath: string;
+  readonly kind: TranscriptEditedFileEntry["kind"];
+  readonly diffs: string[];
+  readonly records: Array<{ readonly kind?: string; readonly diff?: string }>;
+}
+
+function collectTurnFileChanges(raw: ThreadTurnItem, target: Map<string, TurnEditedFileAccumulator>, cwd?: string) {
+  const itemStatus = editedFileStatus(raw.status);
+  if (itemStatus && itemStatus !== "completed") return;
   const rec = raw as Record<string, unknown>;
   const changes = readRecordArray(rec.changes);
   for (const change of changes) {
-    const filePath = readNonEmptyString(change.path);
-    if (!filePath) continue;
+    const changeStatus = editedFileStatus(change.status);
+    const filePath = readNonEmptyString(typeof change.path === "string" ? change.path.trim() : change.path);
+    if (!filePath || (changeStatus && changeStatus !== "completed")) continue;
+    const key = editedFilePathKey(filePath);
     const kind = normalizeEditedFileKind(change.kind);
     const diff = readNonEmptyString(change.diff);
-    const diffStats = countDiffLineStats(diff);
-    const hasExplicitStats = typeof change.additions === "number" && typeof change.deletions === "number";
-    const statsValid = hasExplicitStats || diffStats !== null;
-    const additions = hasExplicitStats ? (change.additions as number) : diffStats?.additions;
-    const deletions = hasExplicitStats ? (change.deletions as number) : diffStats?.deletions;
-    const existing = target.get(filePath);
+    const existing = target.get(key);
     if (existing) {
-      if (existing.statsValid && statsValid && typeof additions === "number" && typeof deletions === "number") {
-        existing.additions = (existing.additions ?? 0) + additions;
-        existing.deletions = (existing.deletions ?? 0) + deletions;
-      } else {
-        existing.statsValid = false;
-        existing.additions = undefined;
-        existing.deletions = undefined;
-      }
       if (diff) existing.diffs.push(diff);
       existing.records.push({ kind, diff });
     } else {
-      target.set(filePath, {
+      target.set(key, {
+        key,
         path: filePath,
+        displayPath: editedFileDisplayPath(filePath, cwd),
         kind,
-        additions: statsValid ? additions : undefined,
-        deletions: statsValid ? deletions : undefined,
-        statsValid,
         diffs: diff ? [diff] : [],
         records: [{ kind, diff }],
       });
     }
   }
+}
+
+// 按 v0.1.3 基线还原（UIP-0131、UIP-0132、UIP-0133 / item-presentation.js:140-208）：构建完整 contextCompaction 事件载荷，驱动 TranscriptEventLine 呈现“上下文已压缩”与 ⓘ 详情气泡。
+function projectCompactionEventPayload(raw: ThreadTurnItem, backend?: ConversationBackend): TranscriptEventPayload {
+  const rec = raw as Record<string, unknown>;
+  const statusVal =
+    typeof rec.status === "string"
+      ? rec.status
+      : rec.status && typeof rec.status === "object"
+        ? { type: readNonEmptyString((rec.status as Record<string, unknown>).type) }
+        : undefined;
+  return {
+    id: raw.id,
+    type: "contextCompaction",
+    backend: readNonEmptyString(rec.backend) ?? backend,
+    status: statusVal,
+    completed: typeof rec.completed === "boolean" ? rec.completed : undefined,
+    phase: readNonEmptyString(rec.phase),
+    source: readNonEmptyString(rec.source),
+    outcome: readNonEmptyString(rec.outcome),
+    compactionModel: readNonEmptyString(rec.compactionModel),
+    model: readNonEmptyString(rec.model),
+    compactionModelSource: readNonEmptyString(rec.compactionModelSource),
+    recordedAtMs: readOptionalFiniteNumber(rec.recordedAtMs),
+    startedAtMs: readOptionalFiniteNumber(rec.startedAtMs),
+    completedAtMs: readOptionalFiniteNumber(rec.completedAtMs),
+    durationMs: readOptionalFiniteNumber(rec.durationMs),
+    compactionDurationSource: readNonEmptyString(rec.compactionDurationSource),
+    summaryInputTokens: readOptionalFiniteNumber(rec.summaryInputTokens),
+    summaryOutputTokens: readOptionalFiniteNumber(rec.summaryOutputTokens),
+    preTokens: readOptionalFiniteNumber(rec.preTokens),
+    postTokens: readOptionalFiniteNumber(rec.postTokens),
+    remoteInlineEvent: typeof rec.remoteInlineEvent === "boolean" ? rec.remoteInlineEvent : undefined,
+  };
+}
+
+function resolveCompactionFallbackLabel(event: TranscriptEventPayload): string {
+  const status = typeof event.status === "string" ? event.status : (event.status?.type ?? "");
+  const ended =
+    event.completed === true || Number.isFinite(event.completedAtMs) || ["completed", "failed", "interrupted", "cancelled", "canceled"].includes(status);
+  const compacting =
+    !ended && status !== "unknown" && (event.completed === false || Number.isFinite(event.startedAtMs) || ["inProgress", "running"].includes(status));
+  if (status === "failed") return "上下文压缩失败";
+  if (["interrupted", "cancelled", "canceled"].includes(status)) return "上下文压缩已中断";
+  if (event.outcome === "noop") return "当前历史无需压缩";
+  if (status === "unknown") return "压缩结果待确认";
+  if (compacting && event.phase === "stopping") return "正在停止压缩";
+  if (compacting) return "正在压缩上下文 · 可能需要几分钟";
+  if (ended && event.source === "automatic") return "上下文已自动压缩";
+  if (ended) return "上下文已压缩";
+  return "上下文压缩状态已更新";
 }
 
 function projectUserFileAttachments(raw: ThreadTurnItem): ComposerAttachmentRef[] {
@@ -294,10 +905,23 @@ function projectUserQuotes(raw: ThreadTurnItem): { quotes: TopQuoteCard[]; inlin
     const id = readNonEmptyString(q.id) ?? `${raw.id}-quote-${i}`;
     const text = readNonEmptyString(q.text) ?? readNonEmptyString(q.preview) ?? "";
     if (q.placement === "inline") {
+      const rawRange = q.promptRange;
+      const promptRange =
+        Array.isArray(rawRange) &&
+        rawRange.length === 2 &&
+        Number.isInteger(rawRange[0]) &&
+        Number.isInteger(rawRange[1]) &&
+        rawRange[0] >= 0 &&
+        rawRange[1] > rawRange[0]
+          ? ([rawRange[0], rawRange[1]] as readonly [number, number])
+          : undefined;
       inlineQuotes.push({
         id,
         kind: q.kind === "code" ? "code" : "message",
+        placement: "inline",
         text,
+        preview: readNonEmptyString(q.preview),
+        ...(promptRange ? { promptRange } : {}),
         role: readNonEmptyString(q.role),
         sourceMessageId: readNonEmptyString(q.sourceMessageId),
         sourceThreadId: readNonEmptyString(q.sourceThreadId),
@@ -331,6 +955,35 @@ function projectUserQuotes(raw: ThreadTurnItem): { quotes: TopQuoteCard[]; inlin
   return { quotes, inlineQuotes };
 }
 
+function readDeferredOutputStub(value: unknown): {
+  readonly blobId: string;
+  readonly byteLen?: number;
+  readonly preview?: string;
+} | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const rec = value as Record<string, unknown>;
+  if (rec.deferred !== true) return null;
+  const blobId = readNonEmptyString(rec.blobId);
+  if (!blobId) return null;
+  return {
+    blobId,
+    byteLen: typeof rec.byteLen === "number" && Number.isFinite(rec.byteLen) ? rec.byteLen : undefined,
+    preview: readNonEmptyString(rec.preview),
+  };
+}
+
+function readToolSurface(rec: Record<string, unknown>): Record<string, unknown> | undefined {
+  const meta = rec._meta && typeof rec._meta === "object" ? (rec._meta as Record<string, unknown>) : undefined;
+  const result = rec.result && typeof rec.result === "object" ? (rec.result as Record<string, unknown>) : undefined;
+  const resultMeta = result?._meta && typeof result._meta === "object" ? (result._meta as Record<string, unknown>) : undefined;
+  for (const candidate of [rec.toolSurface, meta?.["codex/toolSurface"], resultMeta?.["codex/toolSurface"]]) {
+    if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+      return candidate as Record<string, unknown>;
+    }
+  }
+  return undefined;
+}
+
 function projectActivityStep(raw: ThreadTurnItem): ActivityStepItem | null {
   const rec = raw as Record<string, unknown>;
   const status = normalizeActivityStatus(raw.status);
@@ -349,9 +1002,32 @@ function projectActivityStep(raw: ThreadTurnItem): ActivityStepItem | null {
     };
   }
   if (raw.type === "commandExecution") {
-    const command = readNonEmptyString(raw.command);
-    const output = readNonEmptyString(raw.aggregatedOutput) ?? readNonEmptyString(raw.output);
     const exitCode = typeof rec.exitCode === "number" && Number.isFinite(rec.exitCode) ? rec.exitCode : undefined;
+    // 对齐基线 v0.1.3（tool-info.js:145-182）：Skill 读取命令单独投影为 skill 项，不归入普通命令。
+    const skillInfo = detectSkillReadInfo(rec);
+    if (skillInfo) {
+      const runningSkill = status === "running" || status === "inProgress";
+      const interruptedSkill = status === "interrupted";
+      const failedSkill = !interruptedSkill && (status === "failed" || (exitCode != null && exitCode !== 0));
+      const skillTitle = runningSkill
+        ? `正在读取 ${skillInfo.name} 技能`
+        : interruptedSkill
+          ? `已中断读取 ${skillInfo.name} 技能`
+          : failedSkill
+            ? `读取 ${skillInfo.name} 技能失败`
+            : `已读取 ${skillInfo.name} 技能`;
+      return {
+        id: raw.id,
+        kind: "skill",
+        title: skillTitle,
+        status: failedSkill ? "failed" : status,
+        durationMs,
+      };
+    }
+    const command = extractCommandText(rec) || readNonEmptyString(raw.command);
+    const deferredStub = readDeferredOutputStub(rec.aggregatedOutput) ?? readDeferredOutputStub(rec.output);
+    const hasFinalBackground = typeof rec.backgroundOutput === "string";
+    const output = hasFinalBackground ? (rec.backgroundOutput as string) : (readNonEmptyString(raw.aggregatedOutput) ?? readNonEmptyString(raw.output));
     return {
       id: raw.id,
       kind: "command",
@@ -361,10 +1037,13 @@ function projectActivityStep(raw: ThreadTurnItem): ActivityStepItem | null {
       command,
       output,
       exitCode,
-      outputDeferred: raw.outputDeferred === true,
-      outputPreview: readNonEmptyString(rec.outputPreview),
-      deferredByteLen: typeof rec.deferredByteLen === "number" ? rec.deferredByteLen : undefined,
+      outputDeferred: raw.outputDeferred === true || Boolean(deferredStub),
+      deferredBlobId: readNonEmptyString(rec.deferredBlobId) ?? readNonEmptyString(rec.outputBlobId) ?? deferredStub?.blobId,
+      outputPreview: readNonEmptyString(rec.outputPreview) ?? deferredStub?.preview,
+      deferredByteLen: typeof rec.deferredByteLen === "number" ? rec.deferredByteLen : deferredStub?.byteLen,
       backgroundStatus: readNonEmptyString(rec.backgroundStatus),
+      backgroundOutputTruncated: hasFinalBackground && rec.backgroundOutputTruncated === true,
+      backgroundSummary: readNonEmptyString(rec.backgroundSummary),
     };
   }
   if (raw.type === "fileChange") {
@@ -406,58 +1085,72 @@ function projectActivityStep(raw: ThreadTurnItem): ActivityStepItem | null {
       source: readNonEmptyString(rec.source),
     };
   }
-  if (raw.type === "dynamicToolCall") {
-    const tool = readNonEmptyString(rec.tool) ?? readNonEmptyString(raw.toolName) ?? "动态工具";
-    const argsRaw = rec.arguments;
-    const argumentsText = typeof argsRaw === "string" ? argsRaw : argsRaw && typeof argsRaw === "object" ? JSON.stringify(argsRaw, null, 2) : undefined;
-    const contentItems = Array.isArray(rec.contentItems) ? readStringArray(rec.contentItems) : [];
-    const output = readNonEmptyString(raw.aggregatedOutput) ?? readNonEmptyString(raw.output) ?? (contentItems.join("\n") || undefined);
-    const errMsg =
-      typeof rec.error === "object" && rec.error ? readNonEmptyString((rec.error as Record<string, unknown>).message) : readNonEmptyString(rec.error);
-    return {
-      id: raw.id,
-      kind: "dynamicToolCall",
-      title: tool,
-      status,
-      durationMs,
-      tool,
-      argumentsText,
-      output,
-      error: errMsg,
-      outputDeferred: raw.outputDeferred === true,
-    };
-  }
-  if (raw.type === "mcpToolCall" || raw.type === "toolCall" || raw.type === "webSearch") {
+  if (raw.type === "dynamicToolCall" || raw.type === "mcpToolCall" || raw.type === "toolCall" || raw.type === "webSearch") {
     const server = readNonEmptyString(rec.server);
-    const tool = readNonEmptyString(rec.tool) ?? readNonEmptyString(raw.toolName);
+    const tool = readNonEmptyString(rec.tool) ?? readNonEmptyString(raw.toolName) ?? (raw.type === "dynamicToolCall" ? "动态工具" : undefined);
+    const source = readNonEmptyString(rec.source);
+    const pluginId = readNonEmptyString(rec.pluginId);
+    const toolSurface = readToolSurface(rec);
     const actionObj = rec.action && typeof rec.action === "object" ? (rec.action as Record<string, unknown>) : undefined;
     const searchQuery = readNonEmptyString(actionObj?.query) ?? readNonEmptyString(rec.query);
-    const title = raw.type === "webSearch" ? searchQuery || "网页搜索" : [server, tool].filter(Boolean).join(" · ") || searchQuery || raw.type;
-    const resultObj = rec.result as Record<string, unknown> | undefined;
-    const resultText =
-      readNonEmptyString(raw.aggregatedOutput) ??
-      readNonEmptyString(raw.output) ??
-      readStringArray(resultObj?.content).join("\n") ??
-      readNonEmptyString(rec.error);
+    const argsRaw = rec.arguments;
+    const argsObj = argsRaw && typeof argsRaw === "object" && !Array.isArray(argsRaw) ? (argsRaw as Record<string, unknown>) : undefined;
+    const argumentsText = typeof argsRaw === "string" ? argsRaw : argsObj ? JSON.stringify(argsObj, null, 2) : undefined;
     const errMsg =
       typeof rec.error === "object" && rec.error ? readNonEmptyString((rec.error as Record<string, unknown>).message) : readNonEmptyString(rec.error);
-    const argsRaw = rec.arguments;
-    const argumentsText = typeof argsRaw === "string" ? argsRaw : argsRaw && typeof argsRaw === "object" ? JSON.stringify(argsRaw, null, 2) : undefined;
+    const deferredStub = readDeferredOutputStub(rec.aggregatedOutput) ?? readDeferredOutputStub(rec.output);
+    const rawParts = extractToolResultParts(rec);
+    const fallbackOutput = readNonEmptyString(raw.aggregatedOutput) ?? readNonEmptyString(raw.output);
+    const resultParts: readonly ToolResultPart[] = rawParts.length > 0 ? rawParts : fallbackOutput ? [{ type: "text", text: fallbackOutput }] : [];
+    const textOutput =
+      resultParts
+        .filter((p): p is { readonly type: "text"; readonly text: string } => p.type === "text")
+        .map(p => p.text)
+        .join("\n") || undefined;
+    const stepKind = raw.type === "webSearch" ? "webSearch" : raw.type === "dynamicToolCall" ? "dynamicToolCall" : "tool";
+    const effectiveStatus: ActivityStepStatus = stepKind !== "webSearch" && status !== "interrupted" && isGenericToolFailed(rec) ? "failed" : status;
+    const backgroundKind = readNonEmptyString(rec.backgroundKind);
+    const backgroundStatus = readNonEmptyString(rec.backgroundStatus);
+    const title =
+      stepKind === "webSearch"
+        ? searchQuery || "网页搜索"
+        : genericToolPresentation({
+            kind: stepKind,
+            type: raw.type,
+            server,
+            tool,
+            source,
+            pluginId,
+            arguments: argsObj,
+            toolSurface,
+            backgroundKind,
+            backgroundStatus,
+          }).description;
     return {
       id: raw.id,
-      kind: raw.type === "webSearch" ? "webSearch" : "tool",
+      kind: stepKind,
       title,
-      status,
+      status: effectiveStatus,
       durationMs,
       server,
       tool,
+      source,
+      pluginId,
+      toolSurface,
       query: searchQuery,
       action: searchQuery ? { query: searchQuery } : undefined,
+      arguments: argsObj,
       argumentsText,
       command: readNonEmptyString(raw.command),
-      output: resultText || errMsg || undefined,
+      output: textOutput,
+      resultParts: resultParts.length > 0 ? resultParts : undefined,
       error: errMsg,
-      outputDeferred: raw.outputDeferred === true,
+      backgroundKind,
+      backgroundStatus,
+      outputDeferred: raw.outputDeferred === true || Boolean(deferredStub),
+      deferredBlobId: readNonEmptyString(rec.deferredBlobId) ?? readNonEmptyString(rec.outputBlobId) ?? deferredStub?.blobId,
+      outputPreview: readNonEmptyString(rec.outputPreview) ?? deferredStub?.preview,
+      deferredByteLen: typeof rec.deferredByteLen === "number" ? rec.deferredByteLen : deferredStub?.byteLen,
     };
   }
   return null;
@@ -471,25 +1164,31 @@ function normalizeSubagentToken(value: unknown): string {
     .toLowerCase();
 }
 
-function projectSubagentInfo(raw: ThreadTurnItem): TranscriptSubagentInfo | null {
-  const token = normalizeSubagentToken(raw.type);
-  if (token !== "sub_agent_activity" && token !== "collab_agent_tool_call" && token !== "multi_agent_action") {
-    return null;
-  }
+function isWaitSubagentItem(raw: ThreadTurnItem): boolean {
+  if (!protocolIsSubagentItem(raw)) return false;
+  const tool = protocolSubagentTool(raw);
+  return tool === "wait" || tool === "wait_agent";
+}
+
+// 按 v0.1.3 基线还原（UIP-0129 / subagents.js:19-50,143,163）：聚合全部子智能体线程 ID 并校验唯一有效非自指目标，复用 protocol/messages/subagents 名称真源。
+function projectSubagentInfo(raw: ThreadTurnItem, currentThreadId?: string | null): TranscriptSubagentInfo | null {
+  if (!protocolIsSubagentItem(raw)) return null;
   const rec = raw as Record<string, unknown>;
-  const receiverIds = Array.isArray(rec.receiverThreadIds) ? rec.receiverThreadIds : Array.isArray(rec.receiver_thread_ids) ? rec.receiver_thread_ids : [];
-  const subagentId = readNonEmptyString(rec.agentThreadId) ?? readNonEmptyString(rec.agent_thread_id) ?? readNonEmptyString(receiverIds[0]) ?? raw.id;
-  const agentPathLast = readNonEmptyString(rec.agentPath ?? rec.agent_path)
-    ?.split("/")
-    .map(part => part.trim())
-    .filter(part => part && part !== "root")
-    .at(-1)
-    ?.replace(/[_-]+/gu, " ");
-  const name =
-    readNonEmptyString(rec.displayName) ??
-    (agentPathLast ? (agentPathLast[0] ?? "").toLocaleUpperCase() + agentPathLast.slice(1).toLocaleLowerCase() : undefined) ??
-    readNonEmptyString(rec.agentNickname) ??
-    "子代理";
+  const receiverThreads = readRecordArray(rec.receiverThreads);
+  const agentsStatesObj = (rec.agentsStates ?? rec.agents_states) as Record<string, unknown> | undefined;
+  const candidateIds = [
+    rec.agentThreadId,
+    rec.agent_thread_id,
+    ...(Array.isArray(rec.receiverThreadIds) ? rec.receiverThreadIds : []),
+    ...(Array.isArray(rec.receiver_thread_ids) ? rec.receiver_thread_ids : []),
+    ...receiverThreads.map(receiver => receiver.threadId),
+    ...(agentsStatesObj && typeof agentsStatesObj === "object" ? Object.keys(agentsStatesObj) : []),
+  ]
+    .map(id => (typeof id === "string" ? id.trim() : ""))
+    .filter(Boolean);
+  const validIds = [...new Set(candidateIds)].filter(id => validRelatedThreadId(id) && id !== currentThreadId);
+  const subagentId = validIds.length === 1 ? validIds[0]! : "";
+  const name = readNonEmptyString(protocolSubagentName(raw)) ?? "子代理";
   const displayToken = normalizeSubagentToken(rec.displayStatus ?? rec.kind ?? raw.status);
   const statusMap: Record<string, { readonly status: TranscriptSubagentInfo["status"]; readonly label: string; readonly running: boolean }> = {
     active: { status: "active", label: "开始工作", running: true },
@@ -519,6 +1218,12 @@ function projectSubagentInfo(raw: ThreadTurnItem): TranscriptSubagentInfo | null
 export interface ProjectTurnsOptions {
   readonly backend?: ConversationBackend;
   readonly sessionPlan?: readonly unknown[] | null;
+  readonly cwd?: string;
+  readonly threadId?: string | null;
+  readonly threadRunning?: boolean;
+  readonly passiveActiveTurnId?: string | null;
+  readonly passiveStartedAtMs?: number | null;
+  readonly nowMs?: number;
 }
 
 /** 归一化三端计划步骤：兼容 Codex / Claude / Antigravity 全部 5 种状态与字段别名。 */
@@ -542,10 +1247,203 @@ export function normalizeTurnPlanSteps(raw: unknown): TurnPlanStep[] {
   return steps;
 }
 
-export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | undefined, options?: ProjectTurnsOptions): TranscriptItem[] {
-  const items: TranscriptItem[] = [];
+function readTurnStatusString(status: unknown): string {
+  if (typeof status === "string") return status;
+  if (status && typeof status === "object") {
+    const typeVal = (status as { readonly type?: unknown }).type;
+    if (typeof typeVal === "string") return typeVal;
+  }
+  return "";
+}
+
+function resolveActivityTimestampMs(value: unknown, milliseconds = false): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null;
+  return milliseconds || value >= 100_000_000_000 ? value : value * 1000;
+}
+
+function isAgentMessageType(type: string): boolean {
+  return type === "agentMessage" || type === "assistantMessage";
+}
+
+function visibleAgentText(raw: ThreadTurnItem, running: boolean): string {
+  return stripGoalSentinelForDisplay(readItemText(raw), { streaming: running }).trim();
+}
+
+function hasReasoningContent(raw: ThreadTurnItem): boolean {
+  const rec = raw as Record<string, unknown>;
+  return readStringArray(rec.summary).length > 0 || readStringArray(rec.content).length > 0 || readItemText(raw).trim().length > 0;
+}
+
+// 按 v0.1.3 基线还原（UIP-0127 / activity-state.js:24-52）：直接委托 protocol/messages/activity-state::finalMessageIndex 定位唯一最终助手回复索引。
+function resolveFinalMessageIndex(turn: ThreadTurnRecord, timelineItems: readonly ThreadTurnItem[], running: boolean): number {
+  const normalized = timelineItems.map(item => (item.type === "assistantMessage" ? { ...item, type: "agentMessage" } : item));
+  const idx = protocolFinalMessageIndex({ ...turn, items: normalized }, { running });
+  return typeof idx === "number" ? idx : -1;
+}
+
+interface TurnActivityTiming {
+  readonly live: boolean;
+  readonly durationMs: number | null;
+  readonly startedAtMs: number | null;
+  readonly summaryLabel: string | null;
+}
+
+// 按 v0.1.3 基线还原（UIP-0126 / activity-state.js:69-109）：按 turn.durationMs 与起止时间戳推导整轮耗时及运行态计时起点（桌面与手机共用）。
+function resolveTurnActivityTiming(
+  turn: ThreadTurnRecord,
+  timelineItems: readonly ThreadTurnItem[],
+  turnRunning: boolean,
+  options: { readonly passiveStartedAtMs: number | null; readonly nowMs: number },
+): TurnActivityTiming {
+  if (claudeTurnAwaitingStart(turn)) {
+    return { live: false, durationMs: null, startedAtMs: null, summaryLabel: "已接收，等待 Claude 开始" };
+  }
+  const turnRec = turn as Record<string, unknown>;
+  const turnStatus = readTurnStatusString(turn.status);
+  let finalAnswer: ThreadTurnItem | undefined;
+  for (let i = timelineItems.length - 1; i >= 0; i -= 1) {
+    const item = timelineItems[i]!;
+    const rec = item as Record<string, unknown>;
+    if (!isAgentMessageType(item.type) || rec.phase !== "final_answer" || rec.delivery === "async" || rec.requestUserInputAsync != null) continue;
+    if (visibleAgentText(item, turnRunning)) {
+      finalAnswer = item;
+      break;
+    }
+  }
+  const passiveRunning = turnRunning && turnStatus !== "inProgress";
+  const started = passiveRunning
+    ? resolveActivityTimestampMs(options.passiveStartedAtMs, true)
+    : (resolveActivityTimestampMs(turn.turnStartedAtMs, true) ?? resolveActivityTimestampMs(turnRec.startedAt));
+  const live = turnRunning && !finalAnswer;
+  let durationMs: number | null = null;
+  if (live || turnStatus !== "interrupted") {
+    if (live && started != null) {
+      durationMs = Math.max(options.nowMs - started, 0);
+    } else if (!live && typeof turnRec.durationMs === "number" && Number.isFinite(turnRec.durationMs) && turnRec.durationMs >= 0) {
+      durationMs = turnRec.durationMs;
+    } else if (!live && started != null) {
+      const finalRec = finalAnswer as Record<string, unknown> | undefined;
+      const finalMeta =
+        finalRec?.messageMetadata && typeof finalRec.messageMetadata === "object" ? (finalRec.messageMetadata as Record<string, unknown>) : null;
+      const completed =
+        resolveActivityTimestampMs(turn.turnCompletedAtMs, true) ??
+        resolveActivityTimestampMs(turnRec.completedAt) ??
+        resolveActivityTimestampMs(finalRec?.startedAtMs ?? finalRec?.sentAtMs ?? finalMeta?.sentAtMs, true);
+      if (completed != null && completed >= started) {
+        durationMs = completed - started;
+      }
+    }
+  }
+  return { live, durationMs, startedAtMs: live ? started : null, summaryLabel: null };
+}
+
+// 按 v0.1.3 基线还原（UIP-0127 / history-view.js:279-286）：定位分页轮次的前置上下文（remoteHistoryContext）与尾页分界，生成 activity-continuation 续接组。
+function computeHistoryGapIndex(turn: ThreadTurnRecord, items: readonly ThreadTurnItem[]): number {
+  const rec = turn as Record<string, unknown>;
+  const anchorId =
+    readNonEmptyString(rec.itemsCursorAnchor) ?? items.find(item => item.remoteCompactionInput !== true && item.remoteHistoryContext !== true)?.id ?? null;
+  let index = anchorId ? items.findIndex(item => item.id === anchorId) : -1;
+  if (index < 0) index = items.findIndex(item => !["userMessage", "modelChanged", "modelRerouted"].includes(item.type));
+  if (index < 0) index = items.length;
+  while (index > 0 && PROTOCOL_TRANSCRIPT_EVENT_TYPES.has(items[index - 1]!.type) && items[index - 1]!.remoteHistoryContext !== true) {
+    index -= 1;
+  }
+  return index;
+}
+
+function projectUserMessageItem(raw: ThreadTurnItem, turnId: string, pendingSteering = false): ExtendedTranscriptItem {
+  const text = readItemText(raw);
+  const createdAtMs = resolveProjectedMessageSentAtMs(raw);
+  const media = projectUserMedia(raw);
+  const attachments = projectUserFileAttachments(raw);
+  const { quotes, inlineQuotes } = projectUserQuotes(raw);
+  const rec = raw as Record<string, unknown>;
+  const fileMentions = Array.isArray(rec.fileMentions) ? (rec.fileMentions as FileMentionChip[]) : undefined;
+  const skills = Array.isArray(rec.skills) ? (rec.skills as SkillChip[]) : undefined;
+  return {
+    id: raw.id,
+    text,
+    turnId,
+    ...(createdAtMs !== undefined ? { createdAtMs } : {}),
+    role: "user",
+    nativeId: raw.id,
+    sendStatus: "native_received",
+    canForkTurn: true,
+    ...(pendingSteering ? { pendingSteering: true } : {}),
+    ...(media.length > 0 ? { media } : {}),
+    ...(attachments.length > 0 ? { attachments } : {}),
+    ...(quotes.length > 0 ? { quotes } : {}),
+    ...(inlineQuotes.length > 0 ? { inlineQuotes } : {}),
+    ...(fileMentions && fileMentions.length > 0 ? { fileMentions } : {}),
+    ...(skills && skills.length > 0 ? { skills } : {}),
+  };
+}
+
+function projectAssistantMessageItem(raw: ThreadTurnItem, turnId: string, turnRunning: boolean): ExtendedTranscriptItem {
+  const streaming = (turnRunning || raw.status === "inProgress") && raw.status === "inProgress" && raw.remoteItemCompleted !== true;
+  const createdAtMs = resolveProjectedMessageSentAtMs(raw);
+  const rec = raw as Record<string, unknown>;
+  const remoteImages = readRecordArray(rec.remoteImages);
+  const remoteVideos = readRecordArray(rec.remoteVideos);
+  return {
+    id: raw.id,
+    text: stripGoalSentinelForDisplay(readItemText(raw), { streaming }),
+    turnId,
+    ...(createdAtMs !== undefined ? { createdAtMs } : {}),
+    role: "assistant",
+    nativeId: raw.id,
+    streaming,
+    // I-07 / V-04：透传助手正文远程图片与视频映射，避免 Markdown 内联图退化为文字占位
+    ...(remoteImages.length > 0 ? { remoteImages } : {}),
+    ...(remoteVideos.length > 0 ? { remoteVideos } : {}),
+  };
+}
+
+function projectCompactionTranscriptItem(raw: ThreadTurnItem, turnId: string, backend?: ConversationBackend): ExtendedTranscriptItem {
+  const createdAtMs = resolveProjectedMessageSentAtMs(raw);
+  // 按 v0.1.3 基线还原（UIP-0131、UIP-0132、UIP-0133）：透传压缩事件载荷以渲染“上下文已压缩”、14px 图标、渐隐横线与 ⓘ 详情气泡。
+  const eventPayload = projectCompactionEventPayload(raw, backend);
+  return {
+    id: raw.id,
+    text: readItemText(raw),
+    turnId,
+    ...(createdAtMs !== undefined ? { createdAtMs } : {}),
+    role: "compaction",
+    compactionLabel: resolveCompactionFallbackLabel(eventPayload),
+    eventPayload,
+  };
+}
+
+function projectInlineErrorItem(raw: ThreadTurnItem, turnId: string): ExtendedTranscriptItem {
+  const text = readItemText(raw);
+  const createdAtMs = resolveProjectedMessageSentAtMs(raw);
+  return {
+    id: raw.id,
+    text,
+    turnId,
+    ...(createdAtMs !== undefined ? { createdAtMs } : {}),
+    role: "error",
+    errorMessage: text || "执行出错",
+  };
+}
+
+type TurnContentPart =
+  | { readonly kind: "item"; readonly item: ExtendedTranscriptItem }
+  | {
+      readonly kind: "activity";
+      readonly steps: readonly ActivityStepItem[];
+      readonly entries: readonly ActivityBodyEntry[];
+      readonly collapsible: boolean;
+    }
+  | { readonly kind: "historyGap" };
+
+// 按 v0.1.3 基线还原（UIP-0126、UIP-0127、UIP-0128、UIP-0129 / history-view.js:426-694）：
+// 将整轮中间过程说明（commentary）、工具步骤与子智能体归并至统一活动组（含 activity-continuation 续接组与整轮耗时），仅最终回复独立挂载操作栏（桌面与手机共用）。
+export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | undefined, options?: ProjectTurnsOptions): ExtendedTranscriptItem[] {
+  const items: ExtendedTranscriptItem[] = [];
   const turnList = turns ?? [];
   const isClaudeSession = options?.backend === "claude";
+  const nowMs = options?.nowMs ?? Date.now();
   // 仅 Claude 维护会话级最新清单，挂在最后一个真实轮次尾部；旧轮次 plan 保留在数据中不重复渲染。
   let lastRealTurnIndex = turnList.length - 1;
   for (let i = turnList.length - 1; i >= 0; i -= 1) {
@@ -557,109 +1455,184 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
   }
   for (let turnIndex = 0; turnIndex < turnList.length; turnIndex += 1) {
     const turn = turnList[turnIndex]!;
-    let pendingSteps: ActivityStepItem[] = [];
-    let pendingGroupIndex = 0;
-    const turnEditedFiles = new Map<
-      string,
-      {
-        path: string;
-        kind: TranscriptEditedFileEntry["kind"];
-        additions?: number;
-        deletions?: number;
-        statsValid: boolean;
-        diffs: string[];
-        records: Array<{ readonly kind?: string; readonly diff?: string }>;
+    const rawItems = (turn.items ?? []).filter((raw): raw is ThreadTurnItem => Boolean(raw && raw.remotePendingInput !== true));
+    const turnStatus = readTurnStatusString(turn.status);
+    const isLastRealTurn = turnIndex === lastRealTurnIndex;
+    const passiveAgyRunning =
+      isLastRealTurn &&
+      options?.backend === "antigravity" &&
+      Boolean(options?.passiveActiveTurnId && options.passiveActiveTurnId === turn.id) &&
+      options?.threadRunning === true &&
+      turnStatus !== "inProgress";
+    const turnRunning = isLastRealTurn && (turnStatus === "inProgress" || passiveAgyRunning) && options?.threadRunning !== false;
+    const pendingSteerings = turnRunning ? rawItems.filter(item => item.type === "userMessage" && item.pendingSteering === true) : [];
+    const timelineItems = pendingSteerings.length > 0 ? rawItems.filter(item => !(item.type === "userMessage" && item.pendingSteering === true)) : rawItems;
+    const timelineFinalIndex = resolveFinalMessageIndex(turn, timelineItems, turnRunning);
+    const finalItem = timelineFinalIndex >= 0 ? timelineItems[timelineFinalIndex] : null;
+    const finalPhase = readNonEmptyString((finalItem as Record<string, unknown> | null)?.phase);
+    const turnCollapsible =
+      timelineFinalIndex >= 0 && turnStatus !== "interrupted" && finalPhase !== "commentary" && (!turnRunning || finalPhase === "final_answer");
+    const timing = resolveTurnActivityTiming(turn, timelineItems, turnRunning, {
+      passiveStartedAtMs: passiveAgyRunning ? (options?.passiveStartedAtMs ?? null) : null,
+      nowMs,
+    });
+    const hasHistoryLoad = Boolean(readNonEmptyString((turn as Record<string, unknown>).itemsNextCursor));
+    const historyGap = hasHistoryLoad ? computeHistoryGapIndex(turn, timelineItems) : -1;
+
+    const turnEditedFiles = new Map<string, TurnEditedFileAccumulator>();
+    const content: TurnContentPart[] = [];
+    const afterFinalEvents: ThreadTurnItem[] = [];
+    const afterTurnEvents: ThreadTurnItem[] = [];
+    let workSteps: ActivityStepItem[] = [];
+    let workEntries: ActivityBodyEntry[] = [];
+    const flushActivity = () => {
+      if (workEntries.length === 0) return;
+      content.push({ kind: "activity", steps: workSteps, entries: workEntries, collapsible: turnCollapsible });
+      workSteps = [];
+      workEntries = [];
+    };
+
+    for (let index = 0; index < timelineItems.length; index += 1) {
+      if (hasHistoryLoad && index === historyGap) {
+        flushActivity();
+        content.push({ kind: "historyGap" });
       }
-    >();
-    const flushPendingSteps = () => {
-      if (pendingSteps.length === 0) return;
-      const steps = pendingSteps;
-      pendingSteps = [];
-      pendingGroupIndex += 1;
-      const running = steps.some(step => step.status === "running" || step.status === "inProgress");
-      const groupId = `${turn.id}-activity-${pendingGroupIndex}`;
+      const raw = timelineItems[index]!;
+      if (raw.type === "fileChange") collectTurnFileChanges(raw, turnEditedFiles, options?.cwd);
+      if (index === timelineFinalIndex) continue;
+      if ((timelineFinalIndex >= 0 || (raw as Record<string, unknown>).backend === "claude") && protocolCompactionAfterTurn(raw, timelineItems, index)) {
+        afterTurnEvents.push(raw);
+        continue;
+      }
+      if (timelineFinalIndex >= 0 && index > timelineFinalIndex && (PROTOCOL_TRANSCRIPT_EVENT_TYPES.has(raw.type) || raw.type === "error")) {
+        afterFinalEvents.push(raw);
+        continue;
+      }
+      if (isWaitSubagentItem(raw)) continue;
+      if (raw.type === "reasoning" && !hasReasoningContent(raw) && !(turnRunning && index === timelineItems.length - 1)) continue;
+      if ((isAgentMessageType(raw.type) || raw.type === "plan") && !visibleAgentText(raw, turnRunning)) continue;
+
+      if (raw.type === "userMessage") {
+        flushActivity();
+        content.push({ kind: "item", item: projectUserMessageItem(raw, turn.id) });
+        continue;
+      }
+      if (raw.type === "contextCompaction") {
+        flushActivity();
+        content.push({ kind: "item", item: projectCompactionTranscriptItem(raw, turn.id, options?.backend) });
+        continue;
+      }
+      if (PROTOCOL_TRANSCRIPT_EVENT_TYPES.has(raw.type)) {
+        flushActivity();
+        continue;
+      }
+      if (raw.type === "error") {
+        if (timelineFinalIndex < 0) {
+          flushActivity();
+          content.push({ kind: "item", item: projectInlineErrorItem(raw, turn.id) });
+        } else {
+          workEntries.push({
+            kind: "error",
+            id: raw.id,
+            message: readItemText(raw) || "执行出错",
+            additionalDetails: readNonEmptyString((raw as Record<string, unknown>).additionalDetails),
+          });
+        }
+        continue;
+      }
+      const step = projectActivityStep(raw);
+      if (step) {
+        workSteps.push(step);
+        workEntries.push({ kind: "step", step });
+        continue;
+      }
+      if (isAgentMessageType(raw.type) || raw.type === "plan") {
+        const streaming = turnRunning && raw.status === "inProgress" && raw.remoteItemCompleted !== true;
+        const rec = raw as Record<string, unknown>;
+        const remoteImages = readRecordArray(rec.remoteImages);
+        const remoteVideos = readRecordArray(rec.remoteVideos);
+        workEntries.push({
+          kind: "commentary",
+          id: raw.id,
+          text: stripGoalSentinelForDisplay(readItemText(raw), { streaming }),
+          streaming,
+          ...(remoteImages.length > 0 ? { remoteImages } : {}),
+          ...(remoteVideos.length > 0 ? { remoteVideos } : {}),
+        });
+        continue;
+      }
+      const subagent = projectSubagentInfo(raw, options?.threadId);
+      if (subagent) {
+        workEntries.push({ kind: "subagent", id: raw.id, subagent });
+      }
+    }
+    flushActivity();
+    if (hasHistoryLoad && historyGap === timelineItems.length) {
+      content.push({ kind: "historyGap" });
+    }
+    if (hasHistoryLoad) {
+      const gapIdx = content.findIndex(part => part.kind === "historyGap");
+      if (gapIdx >= 0) {
+        const nextActivity = content.slice(gapIdx + 1).find(part => part.kind === "activity");
+        if (nextActivity) content.splice(gapIdx, 1);
+        else content.splice(gapIdx, 1, { kind: "activity", steps: [], entries: [], collapsible: false });
+      }
+    }
+
+    const activityParts = content.filter((part): part is Extract<TurnContentPart, { readonly kind: "activity" }> => part.kind === "activity");
+    const headerPart = timing.live ? activityParts[0] : activityParts.at(-1);
+    let activitySeq = 0;
+    for (const part of content) {
+      if (part.kind === "item") {
+        items.push(part.item);
+        continue;
+      }
+      if (part.kind !== "activity") continue;
+      activitySeq += 1;
+      const showSummary = part === headerPart;
+      const collapsible = part.collapsible && showSummary;
+      const groupId = `${turn.id}-activity-${activitySeq}`;
       items.push({
         id: groupId,
         role: "activity",
         text: "",
         turnId: turn.id,
         activityGroupId: groupId,
-        activitySteps: steps,
-        activityRunning: running,
+        activitySteps: part.steps,
+        activityEntries: part.entries,
+        activityRunning: timing.live,
+        activityDurationMs: showSummary ? timing.durationMs : null,
+        activityStartedAtMs: showSummary ? timing.startedAtMs : null,
+        activityCollapsible: collapsible,
+        activityShowSummary: showSummary,
+        activitySummaryLabel: showSummary ? timing.summaryLabel : null,
+        activityWorkCount: part.entries.length,
       });
-    };
+    }
 
-    for (const raw of turn.items ?? []) {
-      if (!raw || raw.remotePendingInput === true) continue;
-      if (raw.type === "fileChange") collectTurnFileChanges(raw, turnEditedFiles);
-      const step = projectActivityStep(raw);
-      if (step) {
-        pendingSteps.push(step);
-        continue;
-      }
-      flushPendingSteps();
-
-      const text = readItemText(raw);
-      const createdAtMs = resolveProjectedMessageSentAtMs(raw);
-      const base = { id: raw.id, text, turnId: turn.id, ...(createdAtMs !== undefined ? { createdAtMs } : {}) };
-      if (raw.type === "userMessage") {
-        const media = projectUserMedia(raw);
-        const attachments = projectUserFileAttachments(raw);
-        const { quotes, inlineQuotes } = projectUserQuotes(raw);
-        const rec = raw as Record<string, unknown>;
-        const fileMentions = Array.isArray(rec.fileMentions) ? (rec.fileMentions as FileMentionChip[]) : undefined;
-        const skills = Array.isArray(rec.skills) ? (rec.skills as SkillChip[]) : undefined;
-        items.push({
-          ...base,
-          role: "user",
-          nativeId: raw.id,
-          sendStatus: "native_received",
-          canForkTurn: true,
-          ...(media.length > 0 ? { media } : {}),
-          ...(attachments.length > 0 ? { attachments } : {}),
-          ...(quotes.length > 0 ? { quotes } : {}),
-          ...(inlineQuotes.length > 0 ? { inlineQuotes } : {}),
-          ...(fileMentions && fileMentions.length > 0 ? { fileMentions } : {}),
-          ...(skills && skills.length > 0 ? { skills } : {}),
-        });
-      } else if (raw.type === "agentMessage" || raw.type === "assistantMessage") {
-        const streaming = raw.status === "inProgress" && raw.remoteItemCompleted !== true;
-        const rec = raw as Record<string, unknown>;
-        const remoteImages = readRecordArray(rec.remoteImages);
-        const remoteVideos = readRecordArray(rec.remoteVideos);
-        items.push({
-          ...base,
-          role: "assistant",
-          nativeId: raw.id,
-          streaming,
-          // I-07 / V-04：透传助手正文远程图片与视频映射，避免 Markdown 内联图退化为文字占位
-          ...(remoteImages.length > 0 ? { remoteImages } : {}),
-          ...(remoteVideos.length > 0 ? { remoteVideos } : {}),
-        });
-      } else if (raw.type === "contextCompaction") {
-        items.push({ ...base, role: "compaction", compactionLabel: raw.completed ? "已压缩上下文" : "正在压缩上下文" });
-      } else if (raw.type === "error") {
-        items.push({ ...base, role: "error", errorMessage: text || "执行出错" });
-      } else {
-        const subagent = projectSubagentInfo(raw);
-        if (subagent) {
-          items.push({ ...base, role: "subagent", subagent });
-        }
+    if (timelineFinalIndex >= 0) {
+      items.push(projectAssistantMessageItem(timelineItems[timelineFinalIndex]!, turn.id, turnRunning));
+      for (const trailing of afterFinalEvents) {
+        if (trailing.type === "contextCompaction") items.push(projectCompactionTranscriptItem(trailing, turn.id, options?.backend));
+        else if (trailing.type === "error") items.push(projectInlineErrorItem(trailing, turn.id));
       }
     }
-    flushPendingSteps();
 
-    // 对齐 6072e9be6 features/messages/edited-files.js：整轮末尾聚合展示「已编辑 N 个文件」卡片
+    // 按 v0.1.3 基线还原（UIP-0130 / edited-files.js:274-368）：结合 turn.diff 与补丁归并计算每文件及标题总增删行统计，并透传 turn.itemsComplete。
     if (turnEditedFiles.size > 0) {
-      const editedFiles: TranscriptEditedFileEntry[] = [...turnEditedFiles.values()].map(entry => ({
-        path: entry.path,
-        displayPath: entry.path,
-        kind: entry.kind,
-        additions: entry.additions,
-        deletions: entry.deletions,
-        diff: entry.diffs.join("\n") || undefined,
-        records: entry.records,
-      }));
+      const { statistics, fromTurnDiff } = computeTurnEditedFileStatistics(turn);
+      const editedFiles: TranscriptEditedFileEntry[] = [...turnEditedFiles.values()].map(entry => {
+        const stats = lookupEditedFileStats(statistics, entry.key, entry.displayPath, fromTurnDiff);
+        return {
+          path: entry.path,
+          displayPath: entry.displayPath,
+          kind: entry.kind,
+          additions: stats?.additions,
+          deletions: stats?.deletions,
+          diff: entry.diffs.join("\n") || undefined,
+          records: entry.records,
+        };
+      });
       items.push({
         id: `${turn.id}-edited-files`,
         role: "edited_files",
@@ -667,7 +1640,7 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
         turnId: turn.id,
         text: "",
         editedFiles,
-        editedFilesIncomplete: false,
+        editedFilesIncomplete: turn.itemsComplete === false,
       });
     }
 
@@ -704,6 +1677,13 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
         turnPlan: planSteps,
         turnPlanKey: isClaudeSession ? "claude-session" : turn.id,
       });
+    }
+
+    for (const trailing of afterTurnEvents) {
+      if (trailing.type === "contextCompaction") items.push(projectCompactionTranscriptItem(trailing, turn.id, options?.backend));
+    }
+    for (const pendingItem of pendingSteerings) {
+      items.push(projectUserMessageItem(pendingItem, turn.id, true));
     }
   }
   return items;
@@ -743,8 +1723,46 @@ export function projectDockEntries(approvalsRaw: readonly ReceiptApprovalEntry[]
     const rawKind = String(entry.kind || "");
     const kind: ApprovalRequestItem["kind"] =
       rawKind === "command" || rawKind === "file" || rawKind === "mcp" || rawKind === "plan" || rawKind === "permission" ? rawKind : "permission";
-    const title = readNonEmptyString(p.title) ?? readNonEmptyString(p.reason) ?? entry.serverName ?? "请求执行权限";
-    const availableDecisions = Array.isArray(p.availableDecisions) ? p.availableDecisions.filter((d): d is string => typeof d === "string") : undefined;
+    const title = readNonEmptyString(p.title) ?? readNonEmptyString(p.toolName) ?? readNonEmptyString(p.reason) ?? entry.serverName ?? "请求执行权限";
+    const availableDecisions = Array.isArray(p.availableDecisions)
+      ? p.availableDecisions.filter((d): d is string => typeof d === "string")
+      : entry.method === "item/permissions/requestApproval"
+        ? ["accept", "acceptForSession", "decline"]
+        : undefined;
+    const rawNativeOptions = Array.isArray(p.nativeOptions) ? (p.nativeOptions as Array<Record<string, unknown>>) : [];
+    const seenOptionIds = new Set<string>();
+    const nativeOptions = rawNativeOptions
+      .map(opt => {
+        const optionId = readNonEmptyString(opt?.optionId);
+        if (!optionId || seenOptionIds.has(optionId)) return null;
+        seenOptionIds.add(optionId);
+        return {
+          optionId,
+          kind: readNonEmptyString(opt.kind),
+          decision: readNonEmptyString(opt.decision),
+          name: readNonEmptyString(opt.name),
+        };
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null);
+    const command =
+      readNonEmptyString(p.command) ??
+      (Array.isArray(p.command) ? p.command.filter((part): part is string => typeof part === "string" && part.length > 0).join(" ") || undefined : undefined);
+    const parameters: Array<{ readonly name: string; readonly displayName?: string; readonly value: unknown }> = [];
+    if (p.permissions && typeof p.permissions === "object") {
+      parameters.push({ name: "permissions", displayName: "请求权限", value: p.permissions });
+    }
+    if (Array.isArray(p.changes) && p.changes.length > 0) {
+      parameters.push({ name: "changes", displayName: "涉及变更", value: p.changes });
+    }
+    if (readNonEmptyString(p.grantRoot)) {
+      parameters.push({ name: "grantRoot", displayName: "授权根目录", value: p.grantRoot });
+    }
+    if (p.input && typeof p.input === "object" && Object.keys(p.input as Record<string, unknown>).length > 0) {
+      parameters.push({ name: "input", displayName: "工具输入", value: p.input });
+    }
+    const description =
+      readNonEmptyString(p.description) ??
+      (entry.method === "item/permissions/requestApproval" && p.permissions ? JSON.stringify(p.permissions, null, 2) : undefined);
     return {
       id: entry.id,
       kind,
@@ -752,11 +1770,13 @@ export function projectDockEntries(approvalsRaw: readonly ReceiptApprovalEntry[]
       allowAlways: p.allowAlways !== false,
       title,
       reason: readNonEmptyString(p.reason),
-      description: readNonEmptyString(p.description),
-      command: readNonEmptyString(p.command),
+      description,
+      command,
       cwd: readNonEmptyString(p.cwd),
       planMarkdown: readNonEmptyString(p.planMarkdown) ?? readNonEmptyString(p.plan),
       availableDecisions,
+      ...(nativeOptions.length > 0 ? { nativeOptions } : {}),
+      ...(parameters.length > 0 ? { parameters } : {}),
       arrivalIndex: arrivalIndexById.get(entry.id),
     };
   });
@@ -773,15 +1793,71 @@ export function projectDockEntries(approvalsRaw: readonly ReceiptApprovalEntry[]
       status: entry.status,
       arrivalIndex: arrivalIndexById.get(entry.id),
     };
-    if (entry.isElicitation || entry.kind === "elicitation") {
+    const isNativeForm = entry.method === "item/tool/requestUserInput" && p.nativeForm === true;
+    if (entry.isElicitation || entry.kind === "elicitation" || isNativeForm) {
       const requestedSchema = p.requestedSchema as ElicitationRequestItem["requestedSchema"];
-      elicitations.push({ ...base, message: readNonEmptyString(p.message), serverName: entry.serverName ?? undefined, requestedSchema });
+      const nativeFields =
+        isNativeForm && Array.isArray(p.questions)
+          ? (p.questions as Array<Record<string, unknown>>).map((rawField, idx) => {
+              const fieldId = readNonEmptyString(rawField.id) ?? `field-${idx}`;
+              const rawKind = readNonEmptyString(rawField.kind);
+              const kind: ElicitationFieldKind =
+                rawKind === "number" || rawKind === "integer" || rawKind === "boolean" || rawKind === "singleSelect" || rawKind === "multiSelect"
+                  ? rawKind
+                  : "string";
+              const rawOpts = Array.isArray(rawField.options) ? (rawField.options as Array<Record<string, unknown>>) : undefined;
+              const options =
+                kind === "boolean"
+                  ? [
+                      { value: "true", label: "是" },
+                      { value: "false", label: "否" },
+                    ]
+                  : rawOpts?.map((opt, optIdx) => ({
+                      value: readNonEmptyString(opt.value) ?? readNonEmptyString(opt.id) ?? readNonEmptyString(opt.label) ?? `opt-${optIdx}`,
+                      label: readNonEmptyString(opt.label) ?? readNonEmptyString(opt.value) ?? `选项 ${optIdx + 1}`,
+                      description: readNonEmptyString(opt.description),
+                    }));
+              const hasDefault = Object.hasOwn(rawField, "default");
+              return {
+                id: fieldId,
+                kind,
+                question: readNonEmptyString(rawField.question) ?? readNonEmptyString(rawField.title) ?? fieldId,
+                description: readNonEmptyString(rawField.description),
+                required: rawField.required !== false,
+                ...(options && options.length > 0 ? { options } : {}),
+                format: readNonEmptyString(rawField.format),
+                hasDefault,
+                ...(hasDefault ? { defaultValue: rawField.default } : {}),
+                minimum: typeof rawField.minimum === "number" && Number.isFinite(rawField.minimum) ? rawField.minimum : undefined,
+                maximum: typeof rawField.maximum === "number" && Number.isFinite(rawField.maximum) ? rawField.maximum : undefined,
+                minLength: typeof rawField.minLength === "number" && Number.isInteger(rawField.minLength) ? rawField.minLength : undefined,
+                maxLength: typeof rawField.maxLength === "number" && Number.isInteger(rawField.maxLength) ? rawField.maxLength : undefined,
+                minItems: typeof rawField.minItems === "number" && Number.isInteger(rawField.minItems) ? rawField.minItems : undefined,
+                maxItems: typeof rawField.maxItems === "number" && Number.isInteger(rawField.maxItems) ? rawField.maxItems : undefined,
+                pattern: readNonEmptyString(rawField.pattern),
+              };
+            })
+          : undefined;
+      elicitations.push({
+        ...base,
+        method: entry.method,
+        message: readNonEmptyString(p.message),
+        serverName: entry.serverName ?? undefined,
+        requestedSchema,
+        ...(nativeFields && nativeFields.length > 0 ? { fields: nativeFields } : {}),
+      });
     } else {
       const rawQs = Array.isArray(p.questions) ? (p.questions as Array<Record<string, unknown>>) : [];
+      const allOptionsOnly = rawQs.length > 0 && rawQs.every(q => q.optionsOnly === true);
+      const isAsync = entry.isAsync === true || entry.method === "remote/requestUserInputAsync";
       const qs: QuestionFieldItem[] = rawQs.map((q, idx) => {
+        const isOptionsOnly = q.optionsOnly === true;
         const rawOpts = Array.isArray(q.options) ? (q.options as Array<Record<string, unknown>>) : undefined;
+        // 对齐基线 approvals.js:542：普通提问提交选项 label，optionsOnly 提问优先提交协议 value。
         const options = rawOpts?.map((opt, optIdx) => ({
-          id: readNonEmptyString(opt.id) ?? readNonEmptyString(opt.value) ?? readNonEmptyString(opt.label) ?? `opt-${optIdx}`,
+          id: isOptionsOnly
+            ? (readNonEmptyString(opt.value) ?? readNonEmptyString(opt.id) ?? readNonEmptyString(opt.label) ?? `opt-${optIdx}`)
+            : (readNonEmptyString(opt.label) ?? readNonEmptyString(opt.value) ?? readNonEmptyString(opt.id) ?? `opt-${optIdx}`),
           label: readNonEmptyString(opt.label) ?? readNonEmptyString(opt.value) ?? `选项 ${optIdx + 1}`,
           description: readNonEmptyString(opt.description),
           disabled: opt.disabled === true,
@@ -794,14 +1870,15 @@ export function projectDockEntries(approvalsRaw: readonly ReceiptApprovalEntry[]
           question: readNonEmptyString(q.question),
           required: q.required !== false,
           multiSelect: q.multiSelect === true,
-          allowCustomInput: q.allowCustomInput !== false && q.isOther !== false,
+          allowCustomInput: isOptionsOnly ? false : q.allowCustomInput !== false && q.isOther !== false && q.allowOther !== false,
           isSecret: q.isSecret === true,
           options,
         };
       });
       questions.push({
         ...base,
-        isAsync: entry.isAsync === true || entry.method === "remote/requestUserInputAsync",
+        allowSkip: typeof p.allowSkip === "boolean" ? p.allowSkip : isAsync || allOptionsOnly,
+        isAsync,
         intro: readNonEmptyString(p.intro) ?? readNonEmptyString(p.message),
         questions: qs,
       });
@@ -924,13 +2001,19 @@ export function projectSidebarData(sidebar: SidebarState | null): {
 export function buildQuestionAnswerMap(
   answers: Readonly<Record<string, readonly string[]>>,
   customInputs: Readonly<Record<string, string>>,
+  questionIds?: readonly string[],
 ): QuestionAnswerMap {
-  return Object.fromEntries(
-    Object.entries(answers).map(([id, vals]) => {
-      const custom = customInputs[id]?.trim();
-      return [id, { answers: custom ? [...vals, custom] : vals }];
-    }),
-  );
+  // 对齐基线 approvals.js:576,682 与后端三实例契约（Codex async_reply_message 要求 answers.len() == 1、Claude 仅取 answers[0]）：
+  // 合并全部问题 ID（含仅填写自由输入未选预设项的题目），每题输出单元素 [joined] 字符串数组。
+  const keys = new Set<string>([...(questionIds ?? []), ...Object.keys(answers), ...Object.keys(customInputs)]);
+  const out: Record<string, { readonly answers: readonly string[] }> = {};
+  for (const id of keys) {
+    const vals = (answers[id] ?? []).filter(v => typeof v === "string" && v.trim().length > 0);
+    const custom = customInputs[id]?.trim();
+    const merged = custom ? [...vals, custom] : vals;
+    out[id] = { answers: [merged.join(", ")] };
+  }
+  return out;
 }
 
 export function createQuoteCardFromMessage(
@@ -992,6 +2075,7 @@ function requireLoaded<T>(value: T | null | undefined, message: string): T {
 
 export function createWorkspaceReaderLoaders(reader: ReaderController): ReaderTabLoaders {
   return {
+    // 按 v0.1.3 基线还原（UIP-0324）：透传包含 root 与 git 元数据的 ReaderFilesPayload 供文件树 52px 页头渲染。
     onLoadFiles: async ctx => requireLoaded(await reader.loadDirectory(ctxIdentity(ctx), ctx.tab.id, ctx.tab.path), "读取工作区文件列表失败。"),
     onLoadChanges: async ctx => requireLoaded(await reader.loadChanges(ctxIdentity(ctx), ctx.tab.id, { fresh: ctx.force }), "读取变更列表失败。"),
     onLoadFile: async ctx => {

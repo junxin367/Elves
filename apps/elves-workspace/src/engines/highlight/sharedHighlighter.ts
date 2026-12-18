@@ -9,7 +9,7 @@ import { type GrammarState, type HighlighterCore, type LanguageInput, type Theme
 import { createJavaScriptRegexEngine } from "shiki/engine/javascript";
 import { bundledLanguages } from "shiki/langs";
 import { bundledThemes } from "shiki/themes";
-import { ELVES_SHIKI_DARK_THEME, ELVES_SHIKI_LIGHT_THEME, ELVES_SHIKI_THEMES, shikiTokenToClassName } from "./themePalette";
+import { ELVES_SHIKI_DARK_THEME, ELVES_SHIKI_LIGHT_THEME, ELVES_SHIKI_THEMES, ensureHighlightAdoptedStyleSheet, shikiTokenToClassName } from "./themePalette";
 
 export interface ShikiClassToken {
   readonly text: string;
@@ -66,6 +66,152 @@ const LANGUAGE_NORMALIZE_MAP: Readonly<Record<string, string>> = Object.freeze({
   kt: "kotlin",
 });
 
+const FILENAME_TO_SHIKI_LANG: Readonly<Record<string, string>> = Object.freeze({
+  "cargo.lock": "toml",
+  "poetry.lock": "toml",
+  "uv.lock": "toml",
+  "pdm.lock": "toml",
+  pipfile: "toml",
+  "pipfile.lock": "json",
+  "composer.lock": "json",
+  "flake.lock": "json",
+  "yarn.lock": "yaml",
+  dockerfile: "docker",
+  containerfile: "docker",
+  makefile: "make",
+  gnumakefile: "make",
+  justfile: "make",
+  "cmakelists.txt": "cmake",
+  gemfile: "ruby",
+  rakefile: "ruby",
+  podfile: "ruby",
+  vagrantfile: "ruby",
+  jenkinsfile: "groovy",
+  ".gitignore": "ini",
+  ".gitattributes": "ini",
+  ".gitmodules": "ini",
+  ".editorconfig": "ini",
+  ".dockerignore": "ini",
+  ".npmignore": "ini",
+  ".npmrc": "ini",
+  ".env": "dotenv",
+});
+
+const EXTENSION_TO_SHIKI_LANG: Readonly<Record<string, string>> = Object.freeze({
+  rs: "rust",
+  ts: "typescript",
+  mts: "typescript",
+  cts: "typescript",
+  tsx: "tsx",
+  js: "javascript",
+  mjs: "javascript",
+  cjs: "javascript",
+  jsx: "jsx",
+  json: "json",
+  jsonc: "jsonc",
+  json5: "json5",
+  jsonl: "jsonl",
+  ndjson: "jsonl",
+  toml: "toml",
+  yaml: "yaml",
+  yml: "yaml",
+  ini: "ini",
+  cfg: "ini",
+  conf: "ini",
+  config: "ini",
+  properties: "properties",
+  env: "dotenv",
+  md: "markdown",
+  markdown: "markdown",
+  mdx: "mdx",
+  html: "html",
+  htm: "html",
+  xhtml: "html",
+  css: "css",
+  scss: "scss",
+  sass: "sass",
+  less: "less",
+  xml: "xml",
+  svg: "xml",
+  plist: "xml",
+  csproj: "xml",
+  xaml: "xml",
+  py: "python",
+  pyi: "python",
+  pyw: "python",
+  sh: "shellscript",
+  bash: "shellscript",
+  zsh: "shellscript",
+  ksh: "shellscript",
+  fish: "shellscript",
+  ps1: "powershell",
+  psm1: "powershell",
+  psd1: "powershell",
+  bat: "bat",
+  cmd: "bat",
+  go: "go",
+  java: "java",
+  kt: "kotlin",
+  kts: "kotlin",
+  scala: "scala",
+  sc: "scala",
+  groovy: "groovy",
+  gradle: "groovy",
+  c: "c",
+  h: "c",
+  cc: "cpp",
+  cpp: "cpp",
+  cxx: "cpp",
+  hpp: "cpp",
+  hh: "cpp",
+  hxx: "cpp",
+  cs: "csharp",
+  m: "objective-c",
+  mm: "objective-c",
+  swift: "swift",
+  rb: "ruby",
+  php: "php",
+  lua: "lua",
+  pl: "perl",
+  pm: "perl",
+  r: "r",
+  dart: "dart",
+  zig: "zig",
+  sql: "sql",
+  graphql: "graphql",
+  gql: "graphql",
+  proto: "proto",
+  prisma: "prisma",
+  vue: "vue",
+  svelte: "svelte",
+  astro: "astro",
+  diff: "diff",
+  patch: "diff",
+  tf: "terraform",
+  tfvars: "terraform",
+  hcl: "hcl",
+  ex: "elixir",
+  exs: "elixir",
+  erl: "erlang",
+  hrl: "erlang",
+  hs: "haskell",
+  ml: "ocaml",
+  mli: "ocaml",
+  clj: "clojure",
+  cljs: "clojure",
+  cljc: "clojure",
+  sol: "solidity",
+  glsl: "glsl",
+  wgsl: "wgsl",
+  tex: "latex",
+  rst: "rst",
+  cmake: "cmake",
+  nginx: "nginx",
+});
+
+// 按 v0.1.3 基线还原（UIP-0332）：纯文本与日志文件不强行着色，避免误染色或超大日志开销。
+const NON_HIGHLIGHT_FILE_EXTENSIONS = new Set(["txt", "text", "plain", "log", "out", "csv", "tsv"]);
+
 const bundledLanguageMap = bundledLanguages as Readonly<Record<string, () => Promise<{ default: LanguageInput }>>>;
 const bundledThemeMap = bundledThemes as Readonly<Record<string, () => Promise<{ default: ThemeInput }>>>;
 
@@ -100,6 +246,29 @@ export function normalizeShikiLanguage(rawLanguage: string | null | undefined): 
 
 export function isShikiLanguageSupported(rawLanguage: string | null | undefined): boolean {
   return normalizeShikiLanguage(rawLanguage) !== null;
+}
+
+/**
+ * 按 v0.1.3 基线还原（UIP-0332）：将工作区文件路径（如 Cargo.lock、.cargo/config.toml、src/main.rs）
+ * 或显式语言标识解析为现有共享 Shiki 链路支持的语言 ID；纯文本与不受支持类型返回 null。
+ */
+export function resolveShikiLanguageFromFilePath(filePath: string | null | undefined, explicitLanguage?: string | null): string | null {
+  const explicit = normalizeShikiLanguage(explicitLanguage);
+  if (explicit) return explicit;
+  const raw = String(filePath ?? "").trim();
+  if (!raw) return null;
+  const baseName = (raw.split(/[\\/]/).filter(Boolean).at(-1) ?? raw).toLowerCase();
+  if (!baseName) return null;
+  const exact = FILENAME_TO_SHIKI_LANG[baseName];
+  if (exact) return normalizeShikiLanguage(exact);
+  if (baseName.startsWith("dockerfile.")) return normalizeShikiLanguage("docker");
+  if (baseName.startsWith(".env.")) return normalizeShikiLanguage("dotenv");
+  const dotIdx = baseName.lastIndexOf(".");
+  if (dotIdx <= 0 || dotIdx === baseName.length - 1) return null;
+  const ext = baseName.slice(dotIdx + 1);
+  if (NON_HIGHLIGHT_FILE_EXTENSIONS.has(ext)) return null;
+  const mapped = EXTENSION_TO_SHIKI_LANG[ext];
+  return normalizeShikiLanguage(mapped ?? ext);
 }
 
 export function getSharedShikiHighlighterIfReady(): HighlighterCore | null {
@@ -327,6 +496,189 @@ export function advanceIncrementalShikiHighlight(
     complete: nextLines.length === totalLines,
     totalProcessedLines,
   });
+}
+
+export interface FileCodeHighlightSyncInput {
+  readonly enabled: boolean;
+  readonly visible: boolean;
+  readonly tabId: string;
+  readonly filePath: string;
+  readonly explicitLanguage?: string;
+  readonly sourceText: string;
+  readonly linesPending: boolean;
+  readonly lineCount: number;
+  readonly getLine: (index: number) => string;
+  readonly lastVisibleRowIndex: number;
+  readonly targetLine?: number | null;
+}
+
+export interface FileCodeHighlightSnapshot {
+  readonly sourceKey: string;
+  readonly lang: string;
+  readonly lines: readonly ShikiTokenizedLine[];
+}
+
+export interface FileCodeHighlightDriver {
+  readonly subscribe: (listener: (snapshot: FileCodeHighlightSnapshot | null) => void) => () => void;
+  readonly sync: (input: FileCodeHighlightSyncInput) => void;
+  readonly dispose: () => void;
+}
+
+const FILE_HIGHLIGHT_INITIAL_LINES = 300;
+const FILE_HIGHLIGHT_LOOKAHEAD_LINES = 120;
+const FILE_HIGHLIGHT_STEP_LINES = 200;
+const FILE_HIGHLIGHT_MAX_LINES = 20_000;
+const FILE_HIGHLIGHT_MAX_LINE_LENGTH = 8_192;
+const FILE_HIGHLIGHT_FIRST_CHUNK_BUDGET_MS = 48;
+const FILE_HIGHLIGHT_FRAME_BUDGET_MS = 10;
+
+export function buildFileCodeHighlightKey(enabled: boolean, tabId: string, filePath: string, explicitLanguage: string | undefined, sourceText: string): string {
+  if (!enabled) return "";
+  const lang = resolveShikiLanguageFromFilePath(filePath, explicitLanguage);
+  return lang ? `${tabId}\0${lang}\0${sourceText}` : "";
+}
+
+export function getHighlightedLineTokens(
+  snapshot: FileCodeHighlightSnapshot | null,
+  sourceKey: string,
+  lineIndex: number,
+  lineText: string,
+): readonly ShikiClassToken[] | null {
+  if (!snapshot || !sourceKey || snapshot.sourceKey !== sourceKey || lineIndex < 0 || lineIndex >= snapshot.lines.length) return null;
+  const line = snapshot.lines[lineIndex];
+  return line && line.raw === lineText && line.tokens.length > 0 ? line.tokens : null;
+}
+
+/**
+ * 按 v0.1.3 基线还原（UIP-0332）：单文件源码视图共享 Shiki 增量高亮驱动器（纯 TS 无 React 依赖）。
+ * - 按文件路径/显式语言按需动态加载单语言语法块，纯文本与不支持类型零下载；
+ * - 按可见尾行 + 预读步进（200 行对齐）增量推进，复用 GrammarState 与已高亮前缀；
+ * - 超过单行保护长度的超长压缩行自动跳过着色，由视图校验 raw === lineText 安全降级为原文。
+ */
+export function createFileCodeHighlightDriver(): FileCodeHighlightDriver {
+  let listener: ((snapshot: FileCodeHighlightSnapshot | null) => void) | null = null;
+  let disposed = false;
+  let activeSourceKey = "";
+  let activeLang: string | null = null;
+  let bufferedLines: string[] = [];
+  let hlState: ShikiCodeHighlightState | null = null;
+  let latestSnapshot: FileCodeHighlightSnapshot | null = null;
+  let rafId: number | null = null;
+  let chunkSeq = 0;
+  let loadSeq = 0;
+
+  const cancelScheduledFrame = () => {
+    chunkSeq++;
+    if (rafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(rafId);
+    }
+    rafId = null;
+  };
+
+  const emit = (snapshot: FileCodeHighlightSnapshot | null) => {
+    latestSnapshot = snapshot;
+    if (!disposed && listener) listener(snapshot);
+  };
+
+  const resetState = () => {
+    cancelScheduledFrame();
+    activeSourceKey = "";
+    activeLang = null;
+    bufferedLines = [];
+    hlState = null;
+    emit(null);
+  };
+
+  const runChunk = (expectedKey: string, lang: string, expectedChunkSeq: number) => {
+    if (disposed || !listener || expectedChunkSeq !== chunkSeq || activeSourceKey !== expectedKey || activeLang !== lang) return;
+    const isInitialChunk = hlState === null;
+    const next = advanceIncrementalShikiHighlight(bufferedLines, lang, hlState, {
+      budgetMs: isInitialChunk ? FILE_HIGHLIGHT_FIRST_CHUNK_BUDGET_MS : FILE_HIGHLIGHT_FRAME_BUDGET_MS,
+      knownUnchangedPrefixLines: hlState?.highlightedCount ?? 0,
+    });
+    if (!next) return;
+    if (next !== hlState) {
+      hlState = next;
+      emit({ sourceKey: expectedKey, lang, lines: next.lines });
+    }
+    if (!next.complete) {
+      if (typeof requestAnimationFrame === "function") {
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          runChunk(expectedKey, lang, expectedChunkSeq);
+        });
+      } else {
+        queueMicrotask(() => runChunk(expectedKey, lang, expectedChunkSeq));
+      }
+    }
+  };
+
+  return {
+    subscribe: nextListener => {
+      disposed = false;
+      listener = nextListener;
+      if (latestSnapshot) nextListener(latestSnapshot);
+      return () => {
+        cancelScheduledFrame();
+        if (listener === nextListener) listener = null;
+      };
+    },
+    sync: input => {
+      if (disposed) return;
+      const lang = input.enabled ? resolveShikiLanguageFromFilePath(input.filePath, input.explicitLanguage) : null;
+      if (!input.enabled || !lang) {
+        if (activeSourceKey || hlState) resetState();
+        return;
+      }
+      if (!input.visible || input.linesPending || input.lineCount <= 0) return;
+
+      const sourceKey = `${input.tabId}\0${lang}\0${input.sourceText}`;
+      const rawTarget = Math.max(
+        FILE_HIGHLIGHT_INITIAL_LINES,
+        input.lastVisibleRowIndex + FILE_HIGHLIGHT_LOOKAHEAD_LINES,
+        (input.targetLine ?? 0) + FILE_HIGHLIGHT_LOOKAHEAD_LINES,
+      );
+      const targetLines = Math.min(input.lineCount, FILE_HIGHLIGHT_MAX_LINES, Math.ceil(rawTarget / FILE_HIGHLIGHT_STEP_LINES) * FILE_HIGHLIGHT_STEP_LINES);
+      if (targetLines <= 0) return;
+
+      if (activeSourceKey !== sourceKey) {
+        cancelScheduledFrame();
+        activeSourceKey = sourceKey;
+        activeLang = lang;
+        bufferedLines = [];
+        hlState = null;
+      }
+      while (bufferedLines.length < targetLines) {
+        const rawLine = input.getLine(bufferedLines.length);
+        bufferedLines.push(rawLine.length <= FILE_HIGHLIGHT_MAX_LINE_LENGTH ? rawLine : "");
+      }
+      if (hlState && hlState.lang === lang && hlState.highlightedCount >= bufferedLines.length && hlState.complete) {
+        return;
+      }
+
+      ensureHighlightAdoptedStyleSheet();
+      if (isShikiLanguageLoaded(lang)) {
+        cancelScheduledFrame();
+        runChunk(sourceKey, lang, chunkSeq);
+        return;
+      }
+
+      const token = ++loadSeq;
+      void ensureShikiLanguageLoaded(lang).then(loaded => {
+        if (disposed || !listener || token !== loadSeq || !loaded || activeSourceKey !== sourceKey) return;
+        cancelScheduledFrame();
+        runChunk(sourceKey, loaded, chunkSeq);
+      });
+    },
+    dispose: () => {
+      disposed = true;
+      cancelScheduledFrame();
+      listener = null;
+      bufferedLines = [];
+      hlState = null;
+      latestSnapshot = null;
+    },
+  };
 }
 
 /**

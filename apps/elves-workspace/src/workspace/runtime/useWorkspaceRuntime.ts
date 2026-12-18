@@ -10,7 +10,7 @@ import { showToast } from "@elves/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { registerActions } from "../../protocol/core/actions";
 import { resolvePending } from "../../protocol/conversation/pending";
-import { coreStateStore, setPageVisible, setSidebar as setCoreSidebar } from "../../protocol/core/state";
+import { coreStateStore, setPageVisible, setSidebar as setCoreSidebar, subscribeSessionSnapshot } from "../../protocol/core/state";
 import { isTransportConnected } from "../../protocol/session/capabilities";
 import { computeInstanceDisplayed, extractInstanceDisplayPreferences, normalizeEnvironmentInstances } from "../../pages/settings/adapter/instanceAdapter";
 import { arbitrateBubbleEscape, arbitrateCaptureEscape, arbitrateNativeBack, syncFocusedPaneAndDismissOutsideOverlays } from "../../protocol/global-input";
@@ -111,6 +111,7 @@ export interface HostPlatformDeps {
   readonly isAndroidContainer?: () => boolean;
   readonly postPlatformMessage?: (type: string) => boolean | void;
   readonly openExternalUrl?: (url: string) => void;
+  readonly wslIcon?: string | null;
   readonly subscribeAndroidAmbientLight?: SettingsRuntimeBridge["appearance"]["subscribeAndroidAmbientLight"];
   readonly androidNotifications?: Partial<SettingsRuntimeBridge["platform"]["androidNotifications"]>;
   readonly androidDiagnostics?: Partial<SettingsRuntimeBridge["platform"]["androidDiagnostics"]>;
@@ -744,6 +745,10 @@ export function useWorkspaceRuntime(hostDeps: WorkspaceHostDeps = {}) {
         transportConnected: next?.transportConnected ?? null,
       });
     });
+    // 同步协议层 syncConnectionState 写回的最新 /api/session 快照，修复冷启动/重连后 capabilities（如 fastMode）失步。
+    const unsubSessionSnapshot = subscribeSessionSnapshot(latest => {
+      controllers.auth.syncSessionSnapshot(latest);
+    });
     const unsubSidebarMirror = workspaceStores.session.subscribe(state => {
       if (state.sidebar) setCoreSidebar(state.sidebar);
     });
@@ -769,6 +774,7 @@ export function useWorkspaceRuntime(hostDeps: WorkspaceHostDeps = {}) {
       controllers.instanceCatalog.reset();
       unsubIndicator();
       unsubCoreConnection();
+      unsubSessionSnapshot();
       unsubSidebarMirror();
       stopPageLifecycle?.();
       stopChannelObserver?.();
@@ -882,6 +888,12 @@ export function useWorkspaceRuntime(hostDeps: WorkspaceHostDeps = {}) {
         isConnected: () => authState.authenticated && isTransportConnected(),
         readOnly: () => authState.readOnly,
         authorizationScope: () => authState.authScope || "local",
+        // 按 v0.1.3 基线还原（UIP-0265）：透传 /api/session 返回的原生 WSL 彩色企鹅 PNG（同时覆盖桌面矩阵表头与手机端卡片分组）。
+        wslIcon:
+          authState.wslIcon ??
+          (typeof authState.sessionSnapshot?.wslIcon === "string" && authState.sessionSnapshot.wslIcon.trim() ? authState.sessionSnapshot.wslIcon : null) ??
+          plat?.wslIcon ??
+          null,
         capabilities: authState.capabilities,
         ...deps.pwa,
         ...(plat?.androidNotifications ? { androidNotifications: plat.androidNotifications } : {}),

@@ -1,4 +1,17 @@
-import { Button, ConfirmDialog, Select, type SelectOption, Switch, UnitInput } from "@elves/ui";
+import {
+  Button,
+  ConfirmDialog,
+  Icon,
+  RevalidatingContainer,
+  Select,
+  type SelectOption,
+  SkeletonBox,
+  SkeletonLine,
+  StateBlock,
+  Switch,
+  UnitInput,
+  cn,
+} from "@elves/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isAbortError, toSettingsApiError } from "../adapter/httpClient";
 import { type InstanceModelCatalogItem, normalizeSharedSnapshot } from "../adapter/sharedAdapter";
@@ -13,7 +26,7 @@ import {
 import type { SettingsRuntimeBridge } from "../runtimeBridge";
 import type { WorkspaceSettingsAdapters } from "../settingsAdapter";
 import { InstanceBrandIcon } from "../shared/InstanceSelectField";
-import { SettingRow, SettingsCard, SettingsPageFooter, SettingsSection } from "../shared/SettingRow";
+import { SettingRow, SettingsCard, SettingsPageFooter, SettingsSection, type SettingsStatusTone } from "../shared/SettingRow";
 import { SettingsPromptDialog } from "../shared/SettingsPromptDialog";
 
 export interface ConversationNamingSectionProps {
@@ -90,15 +103,83 @@ function buildNamingModelOptions(models: readonly InstanceModelCatalogItem[], se
   return options;
 }
 
+// 按 v0.1.3 基线与统一加载约定还原（UIP-0262 / A27 UIP-0261）：
+// 首次读取会话命名设置未就绪时呈现 1:1 等高整行纯骨架（桌面分组间距 26px、手机 <=760px 24px 且“命名实例与模型”行上下堆叠并按 200:240 基准弹性收缩），
+// 禁止同行混搭实字/实控件或暴露未就绪的原始实例 ID；骨架期底栏不重复显示“正在读取…”。
+function ConversationNamingSkeleton() {
+  const groups: ReadonlyArray<{
+    title: number;
+    rows: ReadonlyArray<{ title: number; sub?: number; stackMobile?: boolean; right: React.ReactNode }>;
+  }> = [
+    {
+      title: 58,
+      rows: [
+        { title: 58, sub: 220, right: <SkeletonBox rounded="switch" /> },
+        {
+          title: 96,
+          sub: 196,
+          stackMobile: true,
+          right: (
+            <div className="flex min-w-0 flex-nowrap items-center justify-end gap-2 max-[760px]:w-full">
+              <SkeletonBox
+                height={36}
+                rounded="control"
+                className="min-w-[60px] shrink basis-[calc(200*var(--ui-narrow-unit,1px))] w-[calc(200*var(--ui-narrow-unit,1px))]"
+              />
+              <SkeletonBox
+                height={36}
+                rounded="control"
+                className="min-w-[60px] shrink basis-[calc(240*var(--ui-narrow-unit,1px))] w-[calc(240*var(--ui-narrow-unit,1px))]"
+              />
+            </div>
+          ),
+        },
+        { title: 84, right: <SkeletonBox height={36} rounded="control" className="w-[calc(120*var(--ui-narrow-unit,1px))]" /> },
+        { title: 96, right: <SkeletonBox width={60} height={36} rounded="control" /> },
+      ],
+    },
+    {
+      title: 58,
+      rows: [{ title: 84, sub: 204, right: <SkeletonBox rounded="switch" /> }],
+    },
+  ];
+
+  return (
+    <div aria-hidden="true" className="flex flex-col gap-[26px] max-[760px]:gap-6">
+      {groups.map((group, groupIdx) => (
+        <SettingsSection key={groupIdx} title={<SkeletonLine width={group.title} variant="sm" />}>
+          <SettingsCard>
+            {group.rows.map((row, rowIdx) => (
+              <div
+                key={rowIdx}
+                className={cn(
+                  "flex min-h-[61px] items-center justify-between gap-4 border-b border-line px-4 py-3 text-[1rem] leading-[1.5] last:min-h-[60px] last:border-b-0 max-[760px]:gap-2.5 max-[760px]:p-3",
+                  row.stackMobile && "max-[760px]:flex-col max-[760px]:items-stretch max-[760px]:gap-2",
+                )}
+              >
+                <div className="flex min-w-0 flex-1 flex-col items-start gap-1.5">
+                  <SkeletonLine width={row.title} variant="title" />
+                  {row.sub ? <SkeletonLine width={row.sub} variant="sub" /> : null}
+                </div>
+                {row.right}
+              </div>
+            ))}
+          </SettingsCard>
+        </SettingsSection>
+      ))}
+    </div>
+  );
+}
+
 /** 封装会话命名所选实例的真实模型目录加载（POST /api/read/models）与代次竞态保护。 */
 function useNamingModelCatalog(params: {
   adapters: WorkspaceSettingsAdapters;
   mountedRef: React.RefObject<boolean>;
   instancesRef: React.RefObject<SettingsInstanceRecord[]>;
   draftRef: React.RefObject<ConversationNamingSettings>;
-  onStatusMessage: (msg: string) => void;
+  onStatusChange: (msg: string, tone: SettingsStatusTone) => void;
 }) {
-  const { adapters, mountedRef, instancesRef, draftRef, onStatusMessage } = params;
+  const { adapters, mountedRef, instancesRef, draftRef, onStatusChange } = params;
   const [loadedModels, setLoadedModels] = useState<InstanceModelCatalogItem[]>([]);
   const [catalogOwnerId, setCatalogOwnerId] = useState<string>("");
   const [loadingModels, setLoadingModels] = useState(false);
@@ -120,9 +201,9 @@ function useNamingModelCatalog(params: {
       if (!instanceId || !target || !target.ready || target.error || target.backend === "antigravity" || isClaudeAccountInstance(target)) {
         setLoadingModels(false);
         if (instanceId && isClaudeAccountInstance(target)) {
-          onStatusMessage("Claude 账号登录实例暂不支持用于会话命名，请改选 Codex 或 API 接入的 Claude 实例。");
+          onStatusChange("Claude 账号登录实例暂不支持用于会话命名，请改选 Codex 或 API 接入的 Claude 实例。", "warning");
         } else if (instanceId && target && target.backend !== "antigravity") {
-          onStatusMessage("所选命名实例暂不可用，请重新选择命名实例。");
+          onStatusChange("所选命名实例暂不可用，请重新选择命名实例。", "warning");
         }
         return;
       }
@@ -139,15 +220,15 @@ function useNamingModelCatalog(params: {
         if (!mountedRef.current || modelGenRef.current !== gen || draftRef.current.instanceId !== instanceId) return;
         setLoadedModels(res.data);
         setCatalogOwnerId(instanceId);
-        if (!res.data.length) onStatusMessage("所选命名实例未返回可用模型，请检查该实例的原生 CLI。");
+        if (!res.data.length) onStatusChange("所选命名实例未返回可用模型，请检查该实例的原生 CLI。", "warning");
       } catch (error) {
         if (!mountedRef.current || modelGenRef.current !== gen || isAbortError(error)) return;
-        onStatusMessage(toSettingsApiError(error, "读取命名模型目录失败。").message);
+        onStatusChange(toSettingsApiError(error, "读取命名模型目录失败。").message, "danger");
       } finally {
         if (mountedRef.current && modelGenRef.current === gen) setLoadingModels(false);
       }
     },
-    [adapters.shared, draftRef, instancesRef, mountedRef, onStatusMessage],
+    [adapters.shared, draftRef, instancesRef, mountedRef, onStatusChange],
   );
 
   return { loadedModels, catalogOwnerId, loadingModels, modelGenRef, loadModelsForInstance };
@@ -156,6 +237,7 @@ function useNamingModelCatalog(params: {
 function useConversationNamingController(runtimeBridge: SettingsRuntimeBridge, adapters: WorkspaceSettingsAdapters, active: boolean) {
   const initialSnap = runtimeBridge.sharedSettings.getSnapshot();
   const initialNaming = readNamingFromShared(initialSnap.settings);
+  const initialSupported = runtimeBridge.platform.capabilities.conversationNamingMessages === true && initialSnap.ready;
 
   const [instances, setInstances] = useState<SettingsInstanceRecord[]>([]);
   const [baseSettings, setBaseSettings] = useState<Record<string, unknown>>(() => structuredClone(initialSnap.settings));
@@ -165,9 +247,15 @@ function useConversationNamingController(runtimeBridge: SettingsRuntimeBridge, a
   const [revision, setRevision] = useState<number>(initialSnap.revision);
   const [epoch, setEpoch] = useState<string>(initialSnap.epoch);
   const [defaultPrompt, setDefaultPrompt] = useState<string>("");
+  // 按 v0.1.3 基线还原（UIP-0262）：拆分首次加载骨架态、首次阻断错误态与独立状态色调 statusTone（danger/warning/muted），
+  // 避免首读挂起暴露半残表单，也不再依赖中文关键词子串推断 HTTP 500 等接口报错色调。
+  const [hasLoaded, setHasLoaded] = useState(false);
+  const [loadingPage, setLoadingPage] = useState(initialSupported);
+  const [loadError, setLoadError] = useState("");
   const [reloading, setReloading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [statusMessage, setStatusMessage] = useState("");
+  const [statusTone, setStatusTone] = useState<SettingsStatusTone>("muted");
   const [reloadConfirmOpen, setReloadConfirmOpen] = useState(false);
   const [promptAnchor, setPromptAnchor] = useState<PromptEditAnchor | null>(null);
 
@@ -176,19 +264,34 @@ function useConversationNamingController(runtimeBridge: SettingsRuntimeBridge, a
   const draftRef = useRef(draft);
   const baseNamingRef = useRef(baseNaming);
   const savingRef = useRef(saving);
+  const hasLoadedRef = useRef(hasLoaded);
+  const loadingPageRef = useRef(loadingPage);
+  const loadErrorRef = useRef(loadError);
+  const defaultPromptRef = useRef(defaultPrompt);
+  const pageLoadGenRef = useRef(0);
 
   instancesRef.current = instances;
   draftRef.current = draft;
   baseNamingRef.current = baseNaming;
   savingRef.current = saving;
+  hasLoadedRef.current = hasLoaded;
+  loadingPageRef.current = loadingPage;
+  loadErrorRef.current = loadError;
+  defaultPromptRef.current = defaultPrompt;
 
-  const catalog = useNamingModelCatalog({ adapters, mountedRef, instancesRef, draftRef, onStatusMessage: setStatusMessage });
+  const setStatus = useCallback((message: string, tone: SettingsStatusTone = "muted") => {
+    setStatusMessage(message);
+    setStatusTone(message ? tone : "muted");
+  }, []);
+
+  const catalog = useNamingModelCatalog({ adapters, mountedRef, instancesRef, draftRef, onStatusChange: setStatus });
   const { loadModelsForInstance, modelGenRef } = catalog;
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      pageLoadGenRef.current += 1;
       modelGenRef.current += 1;
     };
   }, [modelGenRef]);
@@ -207,36 +310,58 @@ function useConversationNamingController(runtimeBridge: SettingsRuntimeBridge, a
 
   const loadPageData = useCallback(
     async (force = false) => {
+      const gen = ++pageLoadGenRef.current;
       const supported = runtimeBridge.platform.capabilities.conversationNamingMessages === true && runtimeBridge.sharedSettings.getSnapshot().ready;
       if (!supported) {
-        setStatusMessage("当前服务尚未支持会话命名，请更新服务后设置。");
+        setLoadingPage(false);
+        setReloading(false);
+        setLoadError("");
+        setStatus("当前服务尚未支持会话命名，请更新服务后设置。", "warning");
         return;
       }
-      setStatusMessage("");
+      setStatus("", "muted");
+      setLoadError("");
+      if (!hasLoadedRef.current) {
+        setLoadingPage(true);
+      }
       if (force) {
         setReloading(true);
         await runtimeBridge.sharedSettings.refreshSharedSettings(true).catch(() => null);
+        if (!mountedRef.current || pageLoadGenRef.current !== gen) return;
       }
       const currentNaming = force || JSON.stringify(draftRef.current) === JSON.stringify(baseNamingRef.current) ? restoreFromShared() : draftRef.current;
 
       try {
         const [defaultsRes, envRes] = await Promise.all([
-          adapters.shared.readConversationNamingDefaults(undefined, { force, background: Boolean(defaultPrompt) }),
+          adapters.shared.readConversationNamingDefaults(undefined, { force, background: Boolean(defaultPromptRef.current) }),
           adapters.instance.readEnvironments(force),
         ]);
-        if (!mountedRef.current) return;
-        setDefaultPrompt(defaultsRes.defaults.systemPrompt || DEFAULT_CONVERSATION_NAMING_PROMPT);
+        if (!mountedRef.current || pageLoadGenRef.current !== gen) return;
+        const nextDefaultPrompt = defaultsRes.defaults.systemPrompt || DEFAULT_CONVERSATION_NAMING_PROMPT;
+        defaultPromptRef.current = nextDefaultPrompt;
+        setDefaultPrompt(nextDefaultPrompt);
         const sorted = sortInstancesForSettings(envRes.instances);
         setInstances(sorted);
+        hasLoadedRef.current = true;
+        setHasLoaded(true);
+        setLoadError("");
+        setLoadingPage(false);
         await loadModelsForInstance(currentNaming.instanceId, { force, listOverride: sorted });
       } catch (error) {
-        if (!mountedRef.current || isAbortError(error)) return;
-        setStatusMessage(toSettingsApiError(error, "读取会话命名设置失败。").message);
+        if (!mountedRef.current || pageLoadGenRef.current !== gen || isAbortError(error)) return;
+        const apiErr = toSettingsApiError(error, "读取会话命名设置失败。");
+        if (!hasLoadedRef.current) {
+          setLoadError(apiErr.message);
+        }
+        setStatus(apiErr.message, "danger");
       } finally {
-        if (mountedRef.current) setReloading(false);
+        if (mountedRef.current && pageLoadGenRef.current === gen) {
+          setLoadingPage(false);
+          setReloading(false);
+        }
       }
     },
-    [adapters.instance, adapters.shared, defaultPrompt, loadModelsForInstance, restoreFromShared, runtimeBridge],
+    [adapters.instance, adapters.shared, loadModelsForInstance, restoreFromShared, runtimeBridge, setStatus],
   );
 
   useEffect(() => {
@@ -246,11 +371,19 @@ function useConversationNamingController(runtimeBridge: SettingsRuntimeBridge, a
   useEffect(() => {
     return runtimeBridge.sharedSettings.subscribe(change => {
       if (!mountedRef.current) return;
-      const latestNaming = readNamingFromShared(runtimeBridge.sharedSettings.getSnapshot().settings);
+      const snap = runtimeBridge.sharedSettings.getSnapshot();
+      const nowSupported = runtimeBridge.platform.capabilities.conversationNamingMessages === true && snap.ready;
+      if (!hasLoadedRef.current) {
+        if (nowSupported && !loadingPageRef.current && !loadErrorRef.current) {
+          void loadPageData(false);
+        }
+        return;
+      }
+      const latestNaming = readNamingFromShared(snap.settings);
       const isDirtyNow = JSON.stringify(draftRef.current) !== JSON.stringify(baseNamingRef.current);
       if (!savingRef.current && JSON.stringify(baseNamingRef.current) !== JSON.stringify(latestNaming)) {
         if (isDirtyNow) {
-          setStatusMessage("其他客户端已修改会话命名设置，当前未保存内容已保留；保存时将核对冲突。");
+          setStatus("其他客户端已修改会话命名设置，当前未保存内容已保留；保存时将核对冲突。", "warning");
         } else {
           const next = restoreFromShared();
           if (active) void loadModelsForInstance(next.instanceId);
@@ -279,27 +412,27 @@ function useConversationNamingController(runtimeBridge: SettingsRuntimeBridge, a
         }
       }
     });
-  }, [active, adapters.instance, adapters.shared, loadModelsForInstance, restoreFromShared, runtimeBridge.sharedSettings]);
+  }, [active, adapters.instance, adapters.shared, loadModelsForInstance, loadPageData, restoreFromShared, runtimeBridge, setStatus]);
 
   const handleSaveForm = async () => {
     if (epoch !== runtimeBridge.sharedSettings.getSnapshot().epoch) {
-      setStatusMessage("服务已重新连接，请重新打开设置后核对。");
+      setStatus("服务已重新连接，请重新打开设置后核对。", "warning");
       return;
     }
     const targetInst = instances.find(item => item.id === draft.instanceId);
     if (draft.enabled) {
       if (isClaudeAccountInstance(targetInst)) {
-        setStatusMessage("Claude 账号登录实例暂不支持用于会话命名，请改选 Codex 或 API 接入的 Claude 实例。");
+        setStatus("Claude 账号登录实例暂不支持用于会话命名，请改选 Codex 或 API 接入的 Claude 实例。", "warning");
         return;
       }
       const instanceOk = Boolean(targetInst && targetInst.ready && !targetInst.error && targetInst.backend !== "antigravity");
       if (!instanceOk || !catalog.loadedModels.some(item => item.model === draft.model)) {
-        setStatusMessage("请选择可用的命名实例和命名模型后开启自动命名。");
+        setStatus("请选择可用的命名实例和命名模型后开启自动命名。", "warning");
         return;
       }
     }
     if (!validateConversationNamingDraft(draft).valid) {
-      setStatusMessage("请核对标题长度上限和会话命名提示词。");
+      setStatus("请核对标题长度上限和会话命名提示词。", "warning");
       return;
     }
     const patch: Record<string, unknown> = {};
@@ -314,14 +447,17 @@ function useConversationNamingController(runtimeBridge: SettingsRuntimeBridge, a
     if (!Object.keys(patch).length) return;
 
     setSaving(true);
-    setStatusMessage("");
+    setStatus("", "muted");
     try {
       await runtimeBridge.sharedSettings.saveSharedSettings({ conversationNaming: patch }, { base: baseSettings, expectedRevision: revision });
       if (!mountedRef.current) return;
       restoreFromShared();
-      setStatusMessage("会话命名设置已保存，同一 Harness 的各客户端共用。");
+      setStatus("会话命名设置已保存，同一 Harness 的各客户端共用。", "muted");
     } catch (error) {
-      if (mountedRef.current) setStatusMessage(`${toSettingsApiError(error, "保存会话命名设置失败。").message} 修改内容已保留，请核对其他客户端的设置。`);
+      if (mountedRef.current) {
+        const apiErr = toSettingsApiError(error, "保存会话命名设置失败。");
+        setStatus(`${apiErr.message} 修改内容已保留，请核对其他客户端的设置。`, apiErr.revisionConflict ? "warning" : "danger");
+      }
     } finally {
       if (mountedRef.current) setSaving(false);
     }
@@ -338,11 +474,15 @@ function useConversationNamingController(runtimeBridge: SettingsRuntimeBridge, a
     loadedModels: catalog.loadedModels,
     catalogOwnerId: catalog.catalogOwnerId,
     loadingModels: catalog.loadingModels,
+    hasLoaded,
+    loadingPage,
+    loadError,
     reloading,
     saving,
     setSaving,
     statusMessage,
-    setStatusMessage,
+    statusTone,
+    setStatus,
     reloadConfirmOpen,
     setReloadConfirmOpen,
     promptAnchor,
@@ -398,7 +538,7 @@ function useNamingPromptSaveAction(params: {
       } else {
         ctrl.restoreFromShared();
       }
-      ctrl.setStatusMessage("会话命名提示词已保存。");
+      ctrl.setStatus("会话命名提示词已保存。", "muted");
     } finally {
       ctrl.setSaving(false);
     }
@@ -451,142 +591,172 @@ export function ConversationNamingSection({ runtimeBridge, adapters, active = tr
       ? ctrl.promptAnchor.initialPrompt
       : null;
 
+  const showInitialSkeleton = !ctrl.hasLoaded && ctrl.loadingPage;
+  const showInitialError = !ctrl.hasLoaded && !ctrl.loadingPage && Boolean(ctrl.loadError);
+
   return (
     <div className="flex flex-col" data-testid="settings-section-conversation-naming">
-      <div className="flex flex-col gap-[26px] max-[760px]:gap-6">
-        <SettingsSection title="自动命名">
-          <SettingsCard>
-            <SettingRow
-              title="自动命名"
-              description="首个明确任务自动生成标题，首条过短时待首轮回复后补齐。"
-              control={
-                <Switch
-                  id="conversation-naming-enabled"
-                  aria-label="自动命名"
-                  checked={ctrl.draft.enabled}
-                  disabled={!canWrite}
-                  onCheckedChange={checked => ctrl.setDraft(prev => ({ ...prev, enabled: Boolean(checked) }))}
-                />
-              }
-            />
-            {/* 用户要求设置行统一使用非交互 div 容器，点击左侧标题或说明不转发触发开关或聚焦输入框；实例与模型是关联选择：同一行从左到右先实例（200px）、后模型（240px），手机端（<=760px）切为标题在上、双选择器等分并排一行，对齐 features.css:1500,1517-1519,1627-1632。 */}
-            <SettingRow
-              title="命名实例与模型"
-              description="所有会话共用，不改变原会话的模型。"
-              stackOnNarrow
-              control={
-                <div className="flex flex-nowrap items-center justify-end gap-2 max-[760px]:grid max-[760px]:w-full max-[760px]:grid-cols-2 max-[760px]:gap-2">
-                  <Select
-                    id="conversation-naming-instance"
-                    ariaLabel="命名实例"
-                    options={instanceOptions}
-                    value={ctrl.draft.instanceId}
-                    allowEmpty
-                    className="w-[calc(200*var(--ui-narrow-unit,1px))] max-[760px]:w-full"
-                    placeholder="请选择命名实例"
-                    disabled={!canWrite}
-                    onValueChange={nextId => {
-                      ctrl.setDraft(prev => ({ ...prev, instanceId: nextId, model: "" }));
-                      ctrl.setStatusMessage("");
-                      void ctrl.loadModelsForInstance(nextId);
-                    }}
-                  />
-                  <Select
-                    id="conversation-naming-model"
-                    ariaLabel="命名模型"
-                    options={modelOptions}
-                    value={ctrl.draft.model}
-                    allowEmpty
-                    className="w-[calc(240*var(--ui-narrow-unit,1px))] max-[760px]:w-full"
-                    menuWidth="model"
-                    searchMode="auto"
-                    searchLabel="搜索命名模型"
-                    searchPlaceholder="搜索命名模型"
-                    placeholder={ctrl.loadingModels ? "正在读取模型…" : "请选择命名模型"}
-                    disabled={!canWrite || !catalogReady}
-                    onValueChange={nextModel => ctrl.setDraft(prev => ({ ...prev, model: nextModel }))}
-                  />
-                </div>
-              }
-            />
-            {/* 用户要求设置页全部定宽表单 Input 桌面端统一为 120px，并按 360px～760px 视口连续线性收缩（120px→90px）。 */}
-            <SettingRow
-              title="标题长度上限"
-              reserveErrorSlot
-              error={canWrite && lengthInvalid ? "标题长度上限需为 10～120 的整数。" : null}
-              control={
-                <UnitInput
-                  id="conversation-naming-max-title-chars"
-                  aria-label="标题长度上限"
-                  unit="字符"
-                  width={120}
-                  min={CONVERSATION_NAMING_BOUNDS.maxTitleChars.min}
-                  max={CONVERSATION_NAMING_BOUNDS.maxTitleChars.max}
-                  step={1}
-                  invalid={canWrite && lengthInvalid}
-                  disabled={!canWrite}
-                  value={ctrl.maxCharsInput}
-                  onChange={event => {
-                    const raw = event.target.value;
-                    ctrl.setMaxCharsInput(raw);
-                    ctrl.setDraft(prev => ({ ...prev, maxTitleChars: parsePositiveInt(raw) }));
-                  }}
-                />
-              }
-            />
-            <SettingRow
-              title="会话命名提示词"
-              control={
-                <Button
-                  id="conversation-naming-prompt-btn"
-                  variant="secondary"
-                  size="md"
-                  aria-label="设置会话命名提示词"
-                  aria-haspopup="dialog"
-                  disabled={!connected || !supported || !ctrl.defaultPrompt || ctrl.saving}
-                  onClick={openPromptDialog}
-                >
-                  设置
-                </Button>
-              }
-            />
-          </SettingsCard>
-        </SettingsSection>
+      {/* 按 v0.1.3 基线还原（UIP-0262）：首次读取未完成呈现等高骨架屏，首次接口报错呈现统一错误状态块（data-kind="error" / role="alert"），已加载态报错透传独立 danger/warning 语义色。 */}
+      {showInitialError ? (
+        <StateBlock
+          kind="error"
+          title="无法读取会话命名设置"
+          description={ctrl.loadError}
+          actions={
+            <Button variant="secondary" size="sm" leadingIcon={<Icon name="refresh" size="1em" />} onClick={() => void ctrl.loadPageData(true)}>
+              重新读取
+            </Button>
+          }
+        />
+      ) : (
+        <>
+          <RevalidatingContainer revalidating={ctrl.reloading && ctrl.hasLoaded}>
+            {showInitialSkeleton ? (
+              <ConversationNamingSkeleton />
+            ) : (
+              <div className="flex flex-col gap-[26px] max-[760px]:gap-6">
+                <SettingsSection title="自动命名">
+                  <SettingsCard>
+                    <SettingRow
+                      title="自动命名"
+                      description="首个明确任务自动生成标题，首条过短时待首轮回复后补齐。"
+                      control={
+                        <Switch
+                          id="conversation-naming-enabled"
+                          aria-label="自动命名"
+                          checked={ctrl.draft.enabled}
+                          disabled={!canWrite}
+                          onCheckedChange={checked => ctrl.setDraft(prev => ({ ...prev, enabled: Boolean(checked) }))}
+                        />
+                      }
+                    />
+                    {/* 用户要求设置行统一使用非交互 div 容器，点击左侧标题或说明不转发触发开关或聚焦输入框；
+                     * 用户明确要求（A27 / UIP-0261，baseline-src style.css:4061,4076-4078,4189-4204）：设置页 Select 与手机端紧凑布局按旧版对齐，
+                     * 命名实例（200px）与命名模型（240px）显式传 width={200}/width={240} 接入 --ui-narrow-unit，桌面严格保持 200px/240px，
+                     * 手机端（<=760px）切为标题在上、下方 flex 不换行按 200:240 基准等比收缩占满容器宽度。 */}
+                    <SettingRow
+                      title="命名实例与模型"
+                      description="所有会话共用，不改变原会话的模型。"
+                      stackOnNarrow
+                      control={
+                        <div className="flex min-w-0 flex-nowrap items-center justify-end gap-2 max-[760px]:w-full">
+                          <Select
+                            id="conversation-naming-instance"
+                            ariaLabel="命名实例"
+                            options={instanceOptions}
+                            value={ctrl.draft.instanceId}
+                            width={200}
+                            allowEmpty
+                            className="shrink basis-[calc(200*var(--ui-narrow-unit,1px))]"
+                            placeholder="请选择命名实例"
+                            disabled={!canWrite}
+                            onValueChange={nextId => {
+                              ctrl.setDraft(prev => ({ ...prev, instanceId: nextId, model: "" }));
+                              ctrl.setStatus("", "muted");
+                              void ctrl.loadModelsForInstance(nextId);
+                            }}
+                          />
+                          <Select
+                            id="conversation-naming-model"
+                            ariaLabel="命名模型"
+                            options={modelOptions}
+                            value={ctrl.draft.model}
+                            width={240}
+                            allowEmpty
+                            className="shrink basis-[calc(240*var(--ui-narrow-unit,1px))]"
+                            menuWidth="model"
+                            searchMode="auto"
+                            searchLabel="搜索命名模型"
+                            searchPlaceholder="搜索命名模型"
+                            placeholder={ctrl.loadingModels ? "正在读取模型…" : "请选择命名模型"}
+                            disabled={!canWrite || !catalogReady}
+                            onValueChange={nextModel => ctrl.setDraft(prev => ({ ...prev, model: nextModel }))}
+                          />
+                        </div>
+                      }
+                    />
+                    {/* 用户要求设置页全部定宽表单 Input 桌面端统一为 120px，并按 360px～760px 视口连续线性收缩（120px→90px）。 */}
+                    <SettingRow
+                      title="标题长度上限"
+                      reserveErrorSlot
+                      error={canWrite && lengthInvalid ? "标题长度上限需为 10～120 的整数。" : null}
+                      control={
+                        <UnitInput
+                          id="conversation-naming-max-title-chars"
+                          aria-label="标题长度上限"
+                          unit="字符"
+                          width={120}
+                          min={CONVERSATION_NAMING_BOUNDS.maxTitleChars.min}
+                          max={CONVERSATION_NAMING_BOUNDS.maxTitleChars.max}
+                          step={1}
+                          invalid={canWrite && lengthInvalid}
+                          disabled={!canWrite}
+                          value={ctrl.maxCharsInput}
+                          onChange={event => {
+                            const raw = event.target.value;
+                            ctrl.setMaxCharsInput(raw);
+                            ctrl.setDraft(prev => ({ ...prev, maxTitleChars: parsePositiveInt(raw) }));
+                          }}
+                        />
+                      }
+                    />
+                    <SettingRow
+                      title="会话命名提示词"
+                      control={
+                        <Button
+                          id="conversation-naming-prompt-btn"
+                          variant="secondary"
+                          size="md"
+                          aria-label="设置会话命名提示词"
+                          aria-haspopup="dialog"
+                          disabled={!connected || !supported || !ctrl.defaultPrompt || ctrl.saving}
+                          onClick={openPromptDialog}
+                        >
+                          设置
+                        </Button>
+                      }
+                    />
+                  </SettingsCard>
+                </SettingsSection>
 
-        <SettingsSection title="命名更新">
-          <SettingsCard>
-            <SettingRow
-              title="自动更新命名"
-              description="主任务切换后自动更新，手动命名保持原名。"
-              control={
-                <Switch
-                  id="conversation-naming-refresh"
-                  aria-label="自动更新命名"
-                  checked={ctrl.draft.refreshEnabled}
-                  disabled={!canWrite || !ctrl.draft.enabled}
-                  onCheckedChange={checked => ctrl.setDraft(prev => ({ ...prev, refreshEnabled: Boolean(checked) }))}
-                />
-              }
-            />
-          </SettingsCard>
-        </SettingsSection>
-      </div>
+                <SettingsSection title="命名更新">
+                  <SettingsCard>
+                    <SettingRow
+                      title="自动更新命名"
+                      description="主任务切换后自动更新，手动命名保持原名。"
+                      control={
+                        <Switch
+                          id="conversation-naming-refresh"
+                          aria-label="自动更新命名"
+                          checked={ctrl.draft.refreshEnabled}
+                          disabled={!canWrite || !ctrl.draft.enabled}
+                          onCheckedChange={checked => ctrl.setDraft(prev => ({ ...prev, refreshEnabled: Boolean(checked) }))}
+                        />
+                      }
+                    />
+                  </SettingsCard>
+                </SettingsSection>
+              </div>
+            )}
+          </RevalidatingContainer>
 
-      {/* 用户要求全部设置页操作栏统一置于卡片外部底部、采用“左状态 + 右按钮”同行底栏（margin-top: 14px），「重新读取」统一使用 secondary 描边按钮；移除设置页“上次自动命名失败”提示条。 */}
-      <SettingsPageFooter
-        className="mt-3.5"
-        status={ctrl.statusMessage}
-        statusTone={ctrl.statusMessage.includes("失败") || ctrl.statusMessage.includes("不可用") || ctrl.statusMessage.includes("冲突") ? "warning" : "muted"}
-        onReload={() => {
-          if (dirty) ctrl.setReloadConfirmOpen(true);
-          else void ctrl.loadPageData(true);
-        }}
-        reloading={ctrl.reloading}
-        reloadDisabled={ctrl.saving || ctrl.reloading || ctrl.loadingModels}
-        onSave={() => void ctrl.handleSaveForm()}
-        saving={ctrl.saving}
-        saveDisabled={!canWrite || lengthInvalid || (ctrl.draft.enabled && !catalogReady) || !dirty}
-      />
+          {/* 用户要求全部设置页操作栏统一置于卡片外部底部、采用“左状态 + 右按钮”同行底栏（margin-top: 14px），「重新读取」统一使用 secondary 描边按钮；移除设置页“上次自动命名失败”提示条。 */}
+          <SettingsPageFooter
+            className="mt-3.5"
+            status={showInitialSkeleton ? "" : ctrl.statusMessage}
+            statusTone={showInitialSkeleton ? "muted" : ctrl.statusTone}
+            onReload={() => {
+              if (dirty) ctrl.setReloadConfirmOpen(true);
+              else void ctrl.loadPageData(true);
+            }}
+            reloading={ctrl.reloading && ctrl.hasLoaded}
+            reloadDisabled={ctrl.saving || ctrl.reloading || ctrl.loadingModels || showInitialSkeleton}
+            onSave={() => void ctrl.handleSaveForm()}
+            saving={ctrl.saving}
+            saveDisabled={!canWrite || showInitialSkeleton || lengthInvalid || (ctrl.draft.enabled && !catalogReady) || !dirty}
+          />
+        </>
+      )}
 
       <SettingsPromptDialog
         open={Boolean(ctrl.promptAnchor)}

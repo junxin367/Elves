@@ -215,6 +215,7 @@ export interface ReceiptStoreState {
   readonly clearDeferredErrors: (ownerKey: ReceiptOwnerKey) => boolean;
   readonly setApprovalsAndQuestions: (ownerKey: ReceiptOwnerKey, input: SetApprovalsAndQuestionsInput) => boolean;
   readonly ingestProtocolRequests: (ownerKey: ReceiptOwnerKey, rawRequests: readonly RawProtocolRequest[], options?: IngestRequestsOptions) => boolean;
+  readonly resetOwnerRequests: (ownerKey: ReceiptOwnerKey) => boolean;
   readonly resolveRequest: (ownerKey: ReceiptOwnerKey, requestId: string | number) => boolean;
   readonly recordConfirmedMessage: (ownerKey: ReceiptOwnerKey, record: ConfirmedMessageRecord, authEpoch?: number) => boolean;
   readonly removeConfirmedMessages: (ownerKey: ReceiptOwnerKey, ids: ReadonlyArray<string>) => number;
@@ -341,14 +342,17 @@ export function classifyProtocolRequests(
 
     if (request.method === "item/tool/requestUserInput" || request.method === "remote/requestUserInputAsync") {
       const isAsync = request.method === "remote/requestUserInputAsync";
+      // Antigravity 原生结构化表单（params.nativeForm === true）复用 item/tool/requestUserInput 方法名，
+      // 须按 elicitation 表单卡片渲染并通过原 RPC 提交 { action: "accept"|"decline"|"cancel", content }。
+      const isNativeForm = !isAsync && params?.nativeForm === true;
       questions.push({
         id,
         method: request.method,
-        kind: isAsync ? "async_question" : "question",
+        kind: isNativeForm ? "elicitation" : isAsync ? "async_question" : "question",
         threadId,
         isAsync,
-        isElicitation: false,
-        mode: null,
+        isElicitation: isNativeForm,
+        mode: isNativeForm ? "form" : null,
         serverName,
         status,
         params,
@@ -967,6 +971,31 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
           questions: nextQuestions.length > 0 ? nextQuestions : EMPTY_QUESTIONS,
           blockingRequestsVersion: nextVersion,
           retiredRequestEpochs: nextRetired,
+        });
+        return true;
+      },
+
+      resetOwnerRequests: rawOwnerKey => {
+        const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
+        if (!ownerKey) return false;
+        const existing = get().owners[ownerKey];
+        if (
+          !existing ||
+          (existing.approvals.length === 0 &&
+            existing.questions.length === 0 &&
+            existing.blockingRequestsVersion === null &&
+            existing.retiredRequestEpochs.length === 0)
+        ) {
+          return false;
+        }
+        // 主会话面板跨会话/跨后端切换时必须重置请求快照与 epoch 门控，
+        // 避免前序后端的实例级 requestsEpoch 被写入 retiredRequestEpochs 后永久丢弃切回原后端的审批/问答请求。
+        commitOwner(ownerKey, {
+          ...existing,
+          approvals: EMPTY_APPROVALS,
+          questions: EMPTY_QUESTIONS,
+          blockingRequestsVersion: null,
+          retiredRequestEpochs: EMPTY_RETIRED_REQUEST_EPOCHS,
         });
         return true;
       },

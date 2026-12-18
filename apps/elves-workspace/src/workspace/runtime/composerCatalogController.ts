@@ -17,6 +17,7 @@ export interface ModelCatalogSnapshot {
   readonly defaultReasoningEffort: string;
   readonly ultraReasoningEnabled: boolean;
   readonly fastModeAvailability?: unknown;
+  readonly fastModelAliases?: Readonly<Record<string, string>> | null;
   readonly nativeCapabilities?: Readonly<Record<string, unknown>>;
   readonly loadedAt: number;
 }
@@ -27,6 +28,8 @@ export interface SkillCatalogEntry {
   readonly displayName?: string;
   readonly description?: string;
   readonly backend?: string;
+  readonly scope?: string;
+  readonly command?: string;
   readonly [key: string]: unknown;
 }
 
@@ -113,6 +116,111 @@ export interface ComposerCatalogControllerOptions extends BaseRuntimeControllerO
   readonly pollDelayMs?: number;
 }
 
+export interface WorkspaceSkillsLoadTarget {
+  readonly backend: ConversationBackend;
+  readonly instanceId: string;
+  readonly threadId?: string;
+  readonly projectId?: string;
+}
+
+export interface WorkspaceSkillsLoadContext {
+  readonly authenticated: boolean;
+  readonly creating: boolean;
+  readonly selectedThreadId: string | null;
+  readonly selectedProjectId: string | null;
+  readonly activeBackend: ConversationBackend;
+  readonly activeInstanceId: string;
+  readonly capabilities: Readonly<Record<string, unknown>>;
+  readonly threadMeta?: Readonly<Record<string, unknown>> | null;
+}
+
+const CODEX_GLOBAL_SKILL_SCOPES = new Set(["user", "system", "admin"]);
+
+function normalizeOptionalToken(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+/**
+ * 用户要求修复 POST /api/read/skills 返回 HTTP 400（UIP-0067 / UIP-0238 / UIP-0301）：
+ * 对齐 v0.1.3 基线 skill-context.js 权威目标解析与后端契约（codex/reads.rs 要求 Codex 必须携带非空 threadId 或 projectId）：
+ * 1. 未鉴权、或非新建态尚未写入 selectedThreadId 的切会话过渡帧（!creating && !threadId）返回 null，避免向后端发无目标请求；
+ * 2. 只读子代理与已关闭/已过期/已空闲释放侧边会话不发起 Skills 读取；
+ * 3. Claude / Antigravity 已有会话须待 threadMeta.id 与 selectedThreadId 匹配确认归属实例后再查，防止多实例猜测触发 409；
+ * 4. 新建无项目态下 Codex 不发起缺少 projectId 的请求（由上层复用同授权域已缓存全局 Skills），Claude / Antigravity 仅在对应能力开启且具备 instanceId 时请求。
+ */
+export function resolveWorkspaceSkillsLoadParams(input: WorkspaceSkillsLoadContext): WorkspaceSkillsLoadTarget | null {
+  if (!input.authenticated) return null;
+  const instanceId = normalizeOptionalToken(input.activeInstanceId);
+  const projectId = normalizeOptionalToken(input.selectedProjectId);
+  const threadId = normalizeOptionalToken(input.selectedThreadId);
+
+  if (input.creating) {
+    if (!instanceId) return null;
+    if (projectId) return { backend: input.activeBackend, instanceId, projectId };
+    if (input.activeBackend === "claude") {
+      return input.capabilities.claudeSessions === true ? { backend: "claude", instanceId } : null;
+    }
+    if (input.activeBackend === "antigravity") {
+      return input.capabilities.antigravitySessions === true ? { backend: "antigravity", instanceId } : null;
+    }
+    return null;
+  }
+
+  if (!threadId) return null;
+  const metaMatches = input.threadMeta?.id === threadId;
+  if (
+    metaMatches &&
+    (input.threadMeta?.viewKind === "subagent" ||
+      input.threadMeta?.sideThreadClosed === true ||
+      input.threadMeta?.sideThreadExpired === true ||
+      input.threadMeta?.sideIdleReleased === true)
+  ) {
+    return null;
+  }
+
+  if (input.activeBackend === "claude" || input.activeBackend === "antigravity") {
+    if (!metaMatches) return null;
+    const confirmedInstanceId = normalizeOptionalToken(input.threadMeta?.instanceId) || instanceId;
+    if (!confirmedInstanceId) return null;
+    return { backend: input.activeBackend, instanceId: confirmedInstanceId, threadId };
+  }
+
+  if (!instanceId) return null;
+  return { backend: "codex", instanceId, threadId };
+}
+
+/**
+ * 用户要求修复 POST /api/read/skills 返回 HTTP 400（UIP-0067 / UIP-0238 / UIP-0301）：
+ * 对齐后端契约（codex/reads.rs 经 workspace_context 要求 Codex 必传非空 threadId 或 projectId）与 v0.1.3 基线 skill-context.js：
+ * - Codex 既无有效 threadId 又无有效 projectId 时返回 null，绝不发起必返 400 的网络请求；
+ * - Claude / Antigravity 已有会话走 threadId，新建态须具备非空 instanceId（允许无 projectId 查询实例全局 Skills）。
+ */
+export function resolveSkillsRequestBody(
+  params: Pick<LoadSkillsParams, "backend" | "instanceId" | "threadId" | "projectId" | "forceReload">,
+): Record<string, unknown> | null {
+  const { backend, forceReload = false } = params;
+  const instanceId = normalizeOptionalToken(params.instanceId);
+  const threadId = normalizeOptionalToken(params.threadId);
+  const projectId = normalizeOptionalToken(params.projectId);
+
+  if (backend === "codex") {
+    if (threadId) return { backend, forceReload, ...compactFields({ instanceId, threadId }) };
+    if (projectId) return { backend, forceReload, ...compactFields({ instanceId, projectId }) };
+    return null;
+  }
+
+  if (threadId) return { backend, forceReload, ...compactFields({ instanceId, threadId }) };
+  if (!instanceId) return null;
+  return { backend, forceReload, ...compactFields({ instanceId, projectId }) };
+}
+
+export function extractCodexGlobalSkills(skills: readonly SkillCatalogEntry[]): readonly SkillCatalogEntry[] {
+  return skills
+    .filter(skill => typeof skill?.name === "string" && typeof skill?.scope === "string" && CODEX_GLOBAL_SKILL_SCOPES.has(skill.scope))
+    .slice()
+    .sort((left, right) => left.name.localeCompare(right.name));
+}
+
 function normalizeMentionRow(raw: unknown): FileMentionCandidate | null {
   if (!raw || typeof raw !== "object") return null;
   const o = raw as Record<string, unknown>;
@@ -140,6 +248,7 @@ class ComposerCatalogControllerRuntime {
   private readonly modelListeners = new Set<(instanceId: string | null, hard: boolean) => void>();
   private readonly skillCache = new Map<string, SkillCatalogSnapshot>();
   private readonly inFlightSkills = new Map<string, Promise<SkillCatalogSnapshot>>();
+  private codexGlobalSkills: readonly SkillCatalogEntry[] = [];
   private readonly quotaCache = new Map<string, QuotaUsageSnapshot>();
   private disposed = false;
 
@@ -220,6 +329,10 @@ class ComposerCatalogControllerRuntime {
         defaultReasoningEffort: typeof res.defaultReasoningEffort === "string" ? res.defaultReasoningEffort : "",
         ultraReasoningEnabled: allowUltra,
         fastModeAvailability: res.fastModeAvailability,
+        fastModelAliases:
+          res.fastModelAliases && typeof res.fastModelAliases === "object" && !Array.isArray(res.fastModelAliases)
+            ? (res.fastModelAliases as Readonly<Record<string, string>>)
+            : null,
         nativeCapabilities: res.nativeCapabilities as Readonly<Record<string, unknown>> | undefined,
         loadedAt: this.deps.now(),
       };
@@ -248,13 +361,35 @@ class ComposerCatalogControllerRuntime {
   };
 
   loadSkills = (params: LoadSkillsParams): Promise<SkillCatalogSnapshot> => {
-    const { backend, instanceId, threadId, projectId, forceReload = false, signal } = params;
-    const scopeKey = JSON.stringify([backend, instanceId ?? "", threadId ?? "", projectId ?? ""]);
+    const { backend, forceReload = false, signal } = params;
+    const instanceId = normalizeOptionalToken(params.instanceId);
+    const threadId = normalizeOptionalToken(params.threadId);
+    const projectId = normalizeOptionalToken(params.projectId);
+    const scopeKey = JSON.stringify([backend, instanceId, threadId, projectId]);
+    // 用户要求修复 POST /api/read/skills 返回 400（UIP-0067 / UIP-0238 / UIP-0301）：参数不满足后端契约时禁止发请求，Codex 无项目新建态复用已缓存全局 Skills。
+    const body = resolveSkillsRequestBody({ backend, instanceId, threadId, projectId, forceReload });
+    if (!body) {
+      return Promise.resolve({
+        scopeKey,
+        skills: backend === "codex" ? this.codexGlobalSkills : [],
+        loadedAt: this.deps.now(),
+      });
+    }
     return this.singleFlightCached(this.skillCache, this.inFlightSkills, scopeKey, this.opts.skillCacheTtlMs ?? 300_000, forceReload, async () => {
-      const body = { backend, forceReload, ...compactFields({ instanceId, threadId, projectId }) };
-      type SkillsResp = { readonly data?: readonly SkillCatalogEntry[]; readonly nativeCapabilities?: Readonly<Record<string, unknown>> };
+      type SkillsResp = {
+        readonly backend?: string;
+        readonly data?: readonly SkillCatalogEntry[];
+        readonly nativeCapabilities?: Readonly<Record<string, unknown>>;
+      };
       const res = await this.deps.callJson<SkillsResp>("/api/read/skills", body, { signal, resourcePriority: "background" });
-      const value = { scopeKey, skills: Array.isArray(res?.data) ? res.data : [], nativeCapabilities: res?.nativeCapabilities, loadedAt: this.deps.now() };
+      if ((backend === "claude" || backend === "antigravity") && typeof res?.backend === "string" && res.backend !== backend) {
+        throw new Error(`${backend === "claude" ? "Claude" : "Antigravity"} Skill 目录与当前实例不匹配`);
+      }
+      const skills = Array.isArray(res?.data) ? res.data : [];
+      if (backend === "codex") {
+        this.codexGlobalSkills = extractCodexGlobalSkills(skills);
+      }
+      const value = { scopeKey, skills, nativeCapabilities: res?.nativeCapabilities, loadedAt: this.deps.now() };
       return { value, cacheable: true };
     });
   };
@@ -398,6 +533,7 @@ class ComposerCatalogControllerRuntime {
     this.inFlightModels.clear();
     this.dirtyModels.clear();
     this.skillCache.clear();
+    this.codexGlobalSkills = [];
     this.quotaCache.clear();
   };
 

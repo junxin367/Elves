@@ -5,9 +5,11 @@
 //    - 成功直发后经 recordConfirmedMessage 防消失，失败写入恢复记录支持回填，未知保留原回执只读轮询绝不自动重发；
 // 2. 目录、定时、目标、提示词优化与 Claude/AGY 额度委托至 composerCatalogController.ts，对外保持完整兼容方法面。
 
+import { serializeComposerPromptParts } from "../../protocol/composer/prompt-serializer";
 import { evaluateSendSubmissionPolicy } from "../../protocol/composer/session-send-rules";
 import type { ReceiptOwnerKey } from "../../stores";
 import { DEFAULT_ABANDONABLE_AFTER_MS, MAIN_RECEIPT_OWNER_KEY, isPendingReceiptAbandonable, isThreadSliceActive, sideReceiptOwnerKey } from "../../stores";
+import { serializeQuotesPayload } from "../conversation/composerFileMentions";
 import type { ConversationBackend, DraftPersistenceBacking, PersistedDraftRecord, SendDisposition } from "../conversation/conversationModel";
 import { NEW_CHAT_DRAFT_KEY, adaptDraftForInstanceSwitch, adaptDraftForProjectSwitch, createDraftPersistenceAdapter } from "../conversation/conversationModel";
 import type { QueueSnapshotFields, ReceiptEnvelope, ResolvedRuntimeDeps } from "./authController";
@@ -57,6 +59,12 @@ export interface ComposerSubmitDraft extends Partial<ComposerDraftPayload> {
   readonly composerDraft?: Readonly<Record<string, unknown>>;
 }
 
+export interface ClaudeProjectTrustPrompt {
+  readonly instanceId: string;
+  readonly instanceLabel: string;
+  readonly trustPath: string;
+}
+
 export interface SubmitMessageInput {
   readonly ownerKey?: ReceiptOwnerKey;
   readonly creating: boolean;
@@ -68,6 +76,7 @@ export interface SubmitMessageInput {
   readonly clientUserMessageId?: string;
   readonly prepareAsync?: () => Promise<boolean>;
   readonly requireClaudeProjectTrust?: boolean;
+  readonly confirmClaudeProjectTrust?: (info: ClaudeProjectTrustPrompt) => Promise<boolean>;
   readonly isSidePanel?: boolean;
   readonly readLiveRunningState?: (threadId: string) => boolean | "unknown";
 }
@@ -162,12 +171,32 @@ function resolveActionKind(input: Pick<SubmitMessageInput, "creating" | "draft">
   return validScheduledAt(input.draft.scheduledAtMs) !== null ? "createScheduledMessage" : "send";
 }
 
-function buildSubmitPayload(input: SubmitMessageInput, disposition: SendDisposition, clientMessageId: string): Record<string, unknown> {
+function buildSubmitPayload(
+  input: SubmitMessageInput,
+  disposition: SendDisposition,
+  clientMessageId: string,
+  trustOverride?: { readonly trustProject: true; readonly expectedProjectPath: string } | null,
+): Record<string, unknown> {
   const { draft, creating, backend, instanceId, projectId } = input;
-  const { model, reasoningEffort, permissionMode, quotes, images, files } = draft;
+  const { model, reasoningEffort, permissionMode, images, files } = draft;
   const action = resolveActionKind(input);
   const skills =
     backend === "codex" ? (draft.skills ?? []).filter(s => typeof s.path === "string" && s.path.trim()).map(({ name, path }) => ({ name, path })) : [];
+  const hasInlineParts = (draft.inlineQuotes?.length ?? 0) > 0 || (draft.fileMentions?.length ?? 0) > 0 || (draft.skills?.length ?? 0) > 0;
+  let promptText = draft.prompt ?? draft.text;
+  let inlineQuotesWithRanges: readonly Record<string, unknown>[] = [];
+  if (draft.prompt === undefined && hasInlineParts) {
+    // 统一走 prompt-serializer 序列化行内短引用、@file 与 Skill 芯片，生成后端校验所需的精确 Unicode 码点 promptRange。
+    const serialized = serializeComposerPromptParts(draft.text, draft.skills ?? [], action === "setGoal", draft.fileMentions ?? [], draft.inlineQuotes ?? []);
+    promptText = serialized.prompt;
+    inlineQuotesWithRanges = Array.isArray(serialized.inlineQuotesWithRanges) ? serialized.inlineQuotesWithRanges : [];
+  }
+  const normalizedTopQuotes = (draft.quotes ?? []).map(item => ({
+    ...item,
+    ...(item.sourcePath && !("path" in item && (item as { path?: string }).path) ? { path: item.sourcePath } : {}),
+  }));
+  const mergedQuotes = serializeQuotesPayload([...normalizedTopQuotes, ...inlineQuotesWithRanges]);
+  const quotes = mergedQuotes.length > 0 ? mergedQuotes : undefined;
   const sendAtMs = action === "createScheduledMessage" ? validScheduledAt(draft.scheduledAtMs) : null;
   const isSend = action === "send";
   const sendMode = isSend ? (draft.sendMode ?? (draft.queueOnly === true || disposition === "enqueue" ? "queue" : undefined)) : undefined;
@@ -191,9 +220,10 @@ function buildSubmitPayload(input: SubmitMessageInput, disposition: SendDisposit
     files,
   });
   return {
-    prompt: draft.prompt ?? draft.text,
+    prompt: promptText,
     ...(creating ? { projectId: projectId ?? "", backend } : { threadId: (input.threadId ?? "").trim() }),
     ...(creating && backend === "codex" && typeof draft.fastMode === "boolean" ? { fastMode: draft.fastMode } : {}),
+    ...(creating && trustOverride ? { trustProject: true, expectedProjectPath: trustOverride.expectedProjectPath } : {}),
     ...optional,
   };
 }
@@ -317,8 +347,42 @@ class ComposerControllerRuntime {
     store.setPending(ownerKey, { clientMessageId, receiptId, threadId, action: ctx.action, state: "sending", agySending, authEpoch });
     store.setActivity(ownerKey, { busy: true, sending: true }, authEpoch);
     try {
+      let trustOverride: { readonly trustProject: true; readonly expectedProjectPath: string } | null = null;
       if (input.creating && input.backend === "claude" && input.requireClaudeProjectTrust === true && input.projectId) {
-        await this.deps.callJson("/api/read/projectTrust", { backend: "claude", instanceId: input.instanceId ?? "", projectId: input.projectId });
+        const expectedInstanceId = input.instanceId ?? "";
+        const trustResp = await this.deps.callJson<{
+          readonly instanceId?: string;
+          readonly instanceLabel?: string;
+          readonly trustPath?: string;
+          readonly trusted?: boolean;
+        }>("/api/read/projectTrust", {
+          backend: "claude",
+          instanceId: expectedInstanceId,
+          projectId: input.projectId,
+        });
+        if (this.deps.receiptStore.getState().authEpoch !== authEpoch) {
+          this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
+          return { ...this.outcomeBase(ctx), status: "cancelled" };
+        }
+        if (trustResp?.instanceId !== expectedInstanceId || typeof trustResp?.trustPath !== "string" || !trustResp.trustPath) {
+          throw createLocalApiError("项目目录信任检查结果不匹配，草稿已保留，请重新选择项目后重试。", 409);
+        }
+        if (trustResp.trusted !== true) {
+          // 用户要求（对齐 baseline send-state.js:64-81）：在远程/本机完成一次目录信任确认，明确显示实例与真实信任目录，取消时不写入也不发送。
+          const confirmed =
+            typeof input.confirmClaudeProjectTrust === "function"
+              ? await input.confirmClaudeProjectTrust({
+                  instanceId: expectedInstanceId,
+                  instanceLabel: trustResp.instanceLabel?.trim() || expectedInstanceId,
+                  trustPath: trustResp.trustPath,
+                })
+              : false;
+          if (!confirmed || this.deps.receiptStore.getState().authEpoch !== authEpoch) {
+            this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
+            return { ...this.outcomeBase(ctx), status: "cancelled" };
+          }
+          trustOverride = { trustProject: true, expectedProjectPath: trustResp.trustPath };
+        }
       }
       if (typeof input.prepareAsync === "function" && !(await input.prepareAsync())) {
         this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
@@ -326,7 +390,7 @@ class ComposerControllerRuntime {
       }
       if (this.deps.receiptStore.getState().authEpoch !== authEpoch) return { ...this.outcomeBase(ctx), status: "cancelled" };
       ctx.disposition = this.resolveDispositionAfterPrepare(ctx);
-      const payload = buildSubmitPayload(input, ctx.disposition, clientMessageId);
+      const payload = buildSubmitPayload(input, ctx.disposition, clientMessageId, trustOverride);
       const env = await this.deps.callJson<ReceiptEnvelope<SendResultPayload>>(`/api/action/${ctx.action}`, payload, {
         idempotencyKey: receiptId,
         isSidePanel: input.isSidePanel,

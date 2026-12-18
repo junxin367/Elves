@@ -5,6 +5,14 @@
 // 折叠过程分组摘要行跨步骤切换至少停留 420ms（停留期内尾帧合并，不排队重播旧步骤）；
 // 非思考项完成后的空窗兜底「正在思考」延迟 320ms 显现以吸收短间隙闪烁；
 // 切换时使用 180ms 纯 opacity 交叉淡入淡出（退场 140ms 锁宽避免截断），prefers-reduced-motion 下归零。
+import {
+  type ToolPresentationIcon,
+  type ToolResultPart,
+  genericToolPresentation,
+  isBuiltinToolStep,
+  resolveIntegrationToolName,
+} from "./toolPresentationModel";
+
 export const ACTIVITY_DWELL_MS = 420;
 export const THINKING_FALLBACK_DELAY_MS = 320;
 export const ACTIVITY_CROSSFADE_MS = 180;
@@ -37,7 +45,15 @@ export interface ActivityStepItem {
   readonly remoteImages?: readonly Record<string, unknown>[];
   readonly imageUrl?: string;
   readonly source?: string;
+  readonly pluginId?: string;
+  readonly arguments?: Record<string, unknown>;
   readonly argumentsText?: string;
+  readonly toolSurface?: Record<string, unknown>;
+  readonly resultParts?: readonly ToolResultPart[];
+  readonly backgroundKind?: string;
+  readonly backgroundOutputTruncated?: boolean;
+  readonly backgroundSummary?: string;
+  readonly deferredBlobId?: string;
   readonly error?: string;
 }
 
@@ -47,7 +63,7 @@ export interface ActivityPresentation {
   readonly itemId: string;
   readonly active: boolean;
   readonly thinking: boolean;
-  readonly icon: "thinking" | "terminal" | "file" | "globe" | "sparkles" | "settings" | "image";
+  readonly icon: ToolPresentationIcon;
   readonly description: string;
 }
 
@@ -213,42 +229,21 @@ export function splitActivityBlocks(steps: readonly ActivityStepItem[]): readonl
   return blocks;
 }
 
-/** 对齐 6072e9be6:item-presentation.js::readableToolName，将工具/服务器名转为可读中点标题（如 context7 · resolve library id、workspace lint check）。 */
+/**
+ * 对齐基线 v0.1.3（item-presentation.js:246-367）：
+ * - Claude / Antigravity 内置工具按原生语义映射为中文动作 + 文件名/关键参数；
+ * - 外部 MCP / Codex 工具优先取 `arguments.title`（如 `Run mcp_fastsh_run`），缺失时回退可读中点标题。
+ */
 export function formatReadableToolTitle(step: ActivityStepItem): string {
-  const words = (value: string | undefined) =>
-    String(value || "")
-      .replace(/^mcp__/u, "")
-      .replace(/([a-z\d])([A-Z])/gu, "$1 $2")
-      .replace(/[._/-]+/gu, " ")
-      .replace(/\s+/gu, " ")
-      .trim();
-  const server = words(step.server);
-  const tool = words(step.tool);
-  if (server && tool) return `${server} · ${tool}`;
-  if (tool) return tool;
-  if (server) return server;
-  const raw = (step.title || "").trim();
-  if (!raw) return step.kind === "dynamicToolCall" ? "动态工具" : "MCP 工具";
-  if (raw.includes(" · ")) {
-    return raw
-      .split(/\s*·\s*/u)
-      .map(words)
-      .filter(Boolean)
-      .join(" · ");
-  }
-  if (raw.includes(" / ") && !/^[a-zA-Z]:[\\/]|^\/|^\.\.?\//u.test(raw)) {
-    return raw
-      .split(/\s+\/\s+/u)
-      .map(words)
-      .filter(Boolean)
-      .join(" · ");
-  }
-  return words(raw) || raw;
+  return genericToolPresentation(step).description;
 }
 
-/** 对齐 6072e9be6:item-presentation.js::genericToolPresentation，判定是否为浏览器类工具。 */
+/** 对齐基线 v0.1.3（item-presentation.js:353-367）：判定是否为浏览器类工具。 */
 export function isBrowserToolStep(step: ActivityStepItem): boolean {
-  return /(?:^|[\s_-])(?:browser|chrome|cua)(?:$|[\s_-])/iu.test(`${step.server || ""} ${step.tool || ""} ${step.title || ""}`);
+  return (
+    genericToolPresentation(step).icon === "globe" ||
+    /(?:^|[\s_-])(?:browser|chrome|cua)(?:$|[\s_-])/iu.test(`${step.server || ""} ${step.tool || ""} ${step.title || ""}`)
+  );
 }
 
 /** 对齐 6072e9be6:items.js:290-297，文件修改步骤行仅展示文件名基名，以中文顿号分隔。 */
@@ -305,12 +300,20 @@ export function summarizeActivitySteps(steps: readonly ActivityStepItem[], runni
   const imageCount = kinds.filter(k => k === "imageView").length;
   const skillCount = kinds.filter(k => k === "skill").length;
   const reasoningCount = kinds.filter(k => k === "reasoning").length;
-  const failedCount = steps.filter(s => s.status === "failed").length;
+  const failedCount = steps.filter(
+    s => s.status === "failed" || (normalizeActivityStepKind(s.kind) === "command" && typeof s.exitCode === "number" && s.exitCode !== 0),
+  ).length;
+  const changedPaths = new Set(
+    steps
+      .filter(s => normalizeActivityStepKind(s.kind) === "fileChange")
+      .flatMap(s => s.paths ?? [])
+      .filter(Boolean),
+  );
 
   const description = [
     commandCount ? `${commandCount} 条命令` : "",
     toolCount ? `${toolCount} 次工具调用` : "",
-    fileCount ? `${fileCount} 个文件修改` : "",
+    fileCount ? (changedPaths.size ? `${changedPaths.size} 个文件修改` : `${fileCount} 个文件修改`) : "",
     searchCount ? `${searchCount} 次网页搜索` : "",
     imageCount ? `${imageCount} 次查看图像` : "",
     skillCount ? `${skillCount} 项技能` : "",
@@ -340,32 +343,39 @@ export function summarizeActivitySteps(steps: readonly ActivityStepItem[], runni
         description,
       };
     }
-    const labelMap: Record<Exclude<ActivityStepKind, "reasoning" | "idle-gap-thinking" | "summary">, string> = {
+    // 对齐基线 v0.1.3（activity-state.js:200-221）：
+    // 命令/文件变更/网页搜索运行中固定展示动作语义文案；通用工具展示 genericToolPresentation 的中文/可读标题与对应语义图标。
+    if (latestKind === "tool" || latestKind === "dynamicToolCall") {
+      const presentation = genericToolPresentation(latest);
+      return {
+        text: presentation.description || "正在执行操作",
+        kind: latestKind,
+        itemId: latest.id,
+        active: true,
+        thinking: false,
+        icon: presentation.icon,
+        description,
+      };
+    }
+    const labelMap: Record<Exclude<ActivityStepKind, "reasoning" | "idle-gap-thinking" | "summary" | "tool" | "dynamicToolCall">, string> = {
       command: "正在运行命令",
       fileChange: "正在修改文件",
       webSearch: "正在搜索网页",
       imageView: "正在查看图像",
       skill: "正在使用技能",
-      tool: "正在执行操作",
-      dynamicToolCall: "正在调用工具",
     };
-    const iconMap: Record<Exclude<ActivityStepKind, "reasoning" | "idle-gap-thinking" | "summary">, ActivityPresentation["icon"]> = {
+    const iconMap: Record<
+      Exclude<ActivityStepKind, "reasoning" | "idle-gap-thinking" | "summary" | "tool" | "dynamicToolCall">,
+      ActivityPresentation["icon"]
+    > = {
       command: "terminal",
       fileChange: "file",
       webSearch: "globe",
       imageView: "image",
       skill: "sparkles",
-      tool: "settings",
-      dynamicToolCall: "settings",
     };
-    const resolvedTitle =
-      latestKind === "webSearch"
-        ? resolveWebSearchQuery(latest) || labelMap.webSearch
-        : latestKind === "tool" || latestKind === "dynamicToolCall"
-          ? formatMcpStepTitle(latest)
-          : latest.title.trim() || labelMap[latestKind];
     return {
-      text: resolvedTitle,
+      text: labelMap[latestKind],
       kind: latestKind,
       itemId: latest.id,
       active: true,
@@ -375,24 +385,23 @@ export function summarizeActivitySteps(steps: readonly ActivityStepItem[], runni
     };
   }
 
-  // 对齐 6072e9be6:activity-state.js:180-285：汇总工具集成名并按「浏览器 / 纯搜索 -> globe，工具 -> toolModules(settings)，技能 -> skillCard，文件 -> fileChange，命令 -> terminal，思考 -> thinking」定图标。
+  // 用户要求（2026-12-18 15:38，1:1 对齐基线 v0.1.3 activity-state.js:164-187,235-236）：
+  // Claude 与 Antigravity 内置工具不是外部集成，按 explore 标记汇总为“浏览了文件 / 使用了工具”；
+  // 外部 MCP / Codex 动态工具才按服务器名汇总为“已使用 <name> 集成”，绝不把 read_file 等内置工具误拼成外部集成。
   const toolSteps = steps.filter(s => {
     const k = normalizeActivityStepKind(s.kind);
     return k === "tool" || k === "dynamicToolCall";
   });
-  const integrationNames = [
-    ...new Set(
-      toolSteps.map(s => {
-        if (isBrowserToolStep(s)) return "浏览器";
-        return (s.server || s.tool || "工具").trim();
-      }),
-    ),
-  ];
+  const builtinTools = toolSteps.filter(isBuiltinToolStep);
+  const integrationTools = toolSteps.filter(s => !isBuiltinToolStep(s));
+  const explored = builtinTools.some(s => genericToolPresentation(s).explore === true);
+  const usedBuiltinTools = builtinTools.some(s => genericToolPresentation(s).explore !== true);
+  const integrationNames = [...new Set(integrationTools.map(resolveIntegrationToolName))];
   const joinedIntegrationName =
     integrationNames.length > 1 ? `${integrationNames.slice(0, -1).join("、")}和${integrationNames.at(-1)}` : (integrationNames[0] ?? "");
   const isIntegration = integrationNames.length > 0 && !integrationNames.includes("浏览器");
   const text =
-    `${joinedIntegrationName ? `已使用 ${joinedIntegrationName}${isIntegration ? " 集成" : ""}` : ""}${skillCount ? "使用了技能" : ""}${searchCount ? "搜索了网页" : ""}${imageCount ? "查看了图像" : ""}${fileCount ? "编辑了多个文件" : ""}${commandCount ? "运行了命令" : ""}` ||
+    `${joinedIntegrationName ? `已使用 ${joinedIntegrationName}${isIntegration ? " 集成" : ""}` : ""}${explored ? "浏览了文件" : ""}${usedBuiltinTools ? "使用了工具" : ""}${skillCount ? "使用了技能" : ""}${searchCount ? "搜索了网页" : ""}${imageCount ? "查看了图像" : ""}${fileCount ? "编辑了多个文件" : ""}${commandCount ? "运行了命令" : ""}` ||
     (reasoningCount ? "思考" : "已完成操作");
   const icon: ActivityPresentation["icon"] =
     (integrationNames.length === 1 && ["Chrome", "Edge", "浏览器"].includes(joinedIntegrationName)) || (toolCount === 0 && searchCount > 0)

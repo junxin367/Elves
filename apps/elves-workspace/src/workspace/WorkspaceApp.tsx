@@ -14,6 +14,7 @@ import type { ScrollAnchorController } from "../engines/virtual/index";
 import type { RemoteAccessPageProps } from "../pages/remote-access/index";
 import type { SettingsPageProps } from "../pages/settings/index";
 import { ConversationPane, type ConversationPaneProps } from "./conversation/index";
+import { installQuoteOverflowObserver } from "./conversation/quoteOverflowObserver";
 import {
   READER_DEFAULT_WIDTH,
   SideSessionMenu,
@@ -248,6 +249,9 @@ function createPanelMotionAnchorOrchestrator(refs: {
       const { scrollEl, listEl } = resolveMainTranscriptElements(refs.workspaceStageRef.current);
       activeScrollEl = scrollEl;
       if (scrollEl) {
+        if (typeof Event === "function" && typeof scrollEl.dispatchEvent === "function") {
+          scrollEl.dispatchEvent(new Event("elves:layout-motion-lock"));
+        }
         const isAutoFollowing = anchorController ? anchorController.getState().autoFollow : false;
         activeAnchor = captureCenterReadingAnchor(scrollEl, listEl, { isAutoFollowing });
         offscreenFreeze.freeze(listEl, scrollEl, { anchorEl: activeAnchor?.msgEl ?? null, pad: 3 });
@@ -288,16 +292,47 @@ function createPanelMotionAnchorOrchestrator(refs: {
       const scrollEl = activeScrollEl;
       const anchorSnapshot = activeAnchor;
       const anchorController = refs.conversationScrollAnchorRef.current;
+      if (scrollEl && scrollEl.isConnected && typeof Event === "function" && typeof scrollEl.dispatchEvent === "function") {
+        // 先通知 VirtualizedTranscript 结束推栏冻结并同步重测已挂载行、清零收缩缓冲，再执行中心锚点对齐，防止旧宽高度或底部空白残留。
+        scrollEl.dispatchEvent(new Event("elves:layout-motion-unfreeze"));
+      }
       if (scrollEl && scrollEl.isConnected && anchorSnapshot) {
         alignCenterReadingAnchor(scrollEl, anchorSnapshot, anchorController);
-        // 解冻后为虚拟列表留出 1 帧重测缓冲并再执行一次终态对齐，杜绝次帧微偏
+        // 解冻后离屏项解除 content-visibility: hidden 会经 ResizeObserver 触发 TanStack Virtual 在次帧重排 translateY；
+        // 连续 3 帧 rAF 校准锚点（用户滚轮或指针按下立即中止），消除跨宽度重排时的残余锚点漂移。
         if (typeof requestAnimationFrame === "function") {
-          postUnlockRafId = requestAnimationFrame(() => {
-            postUnlockRafId = null;
-            if (scrollEl.isConnected) {
-              alignCenterReadingAnchor(scrollEl, anchorSnapshot, refs.conversationScrollAnchorRef.current);
+          let remainingFrames = 3;
+          let cancelledByUser = false;
+          const cancelPostUnlock = () => {
+            cancelledByUser = true;
+            if (postUnlockRafId !== null && typeof cancelAnimationFrame === "function") {
+              cancelAnimationFrame(postUnlockRafId);
+              postUnlockRafId = null;
             }
-          });
+            scrollEl.removeEventListener("wheel", cancelPostUnlock);
+            scrollEl.removeEventListener("pointerdown", cancelPostUnlock);
+          };
+          scrollEl.addEventListener("wheel", cancelPostUnlock, { passive: true });
+          scrollEl.addEventListener("pointerdown", cancelPostUnlock, { passive: true });
+          removeUserScrollListeners = () => {
+            scrollEl.removeEventListener("wheel", cancelPostUnlock);
+            scrollEl.removeEventListener("pointerdown", cancelPostUnlock);
+          };
+          const stepPostUnlock = () => {
+            postUnlockRafId = null;
+            if (cancelledByUser || !scrollEl.isConnected) {
+              detachUserScrollListeners();
+              return;
+            }
+            alignCenterReadingAnchor(scrollEl, anchorSnapshot, refs.conversationScrollAnchorRef.current);
+            remainingFrames -= 1;
+            if (remainingFrames > 0) {
+              postUnlockRafId = requestAnimationFrame(stepPostUnlock);
+            } else {
+              detachUserScrollListeners();
+            }
+          };
+          postUnlockRafId = requestAnimationFrame(stepPostUnlock);
         }
       }
       activeAnchor = null;
@@ -308,6 +343,9 @@ function createPanelMotionAnchorOrchestrator(refs: {
       stopRafLoops();
       detachUserScrollListeners();
       offscreenFreeze.unfreeze();
+      if (activeScrollEl && activeScrollEl.isConnected && typeof Event === "function" && typeof activeScrollEl.dispatchEvent === "function") {
+        activeScrollEl.dispatchEvent(new Event("elves:layout-motion-unfreeze"));
+      }
       activeAnchor = null;
       activeScrollEl = null;
     },
@@ -365,6 +403,7 @@ export function WorkspaceApp({
   const mobileDrawerOpenedAtRef = useRef<number>(0);
   const backdropPointerDownRef = useRef<boolean>(false);
   const openSidebarBtnRef = useRef<HTMLButtonElement | null>(null);
+  const appRootRef = useRef<HTMLDivElement | null>(null);
   const workspaceStageRef = useRef<HTMLDivElement | null>(null);
   const conversationScrollAnchorRef = useRef<ScrollAnchorController | null>(null);
   const readerLockAnchorRef = useRef(reader?.onLockScrollAnchor);
@@ -416,6 +455,12 @@ export function WorkspaceApp({
   }, [sidebarCollapsed]);
 
   useEffect(() => {
+    const root = appRootRef.current;
+    if (!root) return undefined;
+    return installQuoteOverflowObserver(root);
+  }, []);
+
+  useEffect(() => {
     return () => {
       panelMotionBundle.orchestrator.dispose();
       panelPushController.dispose();
@@ -449,7 +494,11 @@ export function WorkspaceApp({
     desktopRemoteAccess: navigation.desktopRemoteAccess,
   });
   const isSessionsActive = safeRoute === "sessions";
-  const effectiveSidebarVisible = isSessionsActive && !navigation.isSessionWindow && (useSidebarDrawer ? mobileDrawerOpen : desktopSidebarOpen);
+  // 用户要求（2026-12-18 15:09，对齐旧基线 main-navigation.js）：打开设置或切往远程会话再返回会话页时，
+  // 仅切换外层工作区显隐，不得改变侧栏自身展开态或触发左侧推栏「收起再弹出」动画；
+  // 故将侧栏自身展开态（effectiveSidebarOpen，驱动桌面左推栏控制器）与路由可见态（effectiveSidebarVisible，控制空搜索框收起与滚动条测量）严格拆分。
+  const effectiveSidebarOpen = !navigation.isSessionWindow && (useSidebarDrawer ? mobileDrawerOpen : desktopSidebarOpen);
+  const effectiveSidebarVisible = isSessionsActive && effectiveSidebarOpen;
 
   const openMobileDrawer = useCallback(() => {
     mobileDrawerOpenedAtRef.current = readMonotonicNowMs();
@@ -637,9 +686,9 @@ export function WorkspaceApp({
   const showConversationHeader = Boolean(
     reader || conversationTitle || connectionIndicator || openIn || sessionTools || relatedHeader || !navigation.isSessionWindow,
   );
-  // 用户要求（2026-12-17）对齐 6072e9be6 shell.js:161,167 与 layout.css:334-336：
+  // 用户要求（2026-12-17 / 2026-12-18 13:04 明确指定按原基线对齐，对照 6072e9be6 shell.js:161,167 与 layout.css:334-336）：
   // 桌面端与手机/窄窗统一在主会话顶栏最左侧渲染 #open-sidebar 汉堡图标（18px menu）控制会话栏收起/展开，
-  // 侧栏顶栏右侧仅保留实例筛选、视图切换与搜索 3 枚图标；独立会话窗口隐藏侧栏开关入口。
+  // 侧栏顶栏右侧仅保留实例筛选、视图切换与搜索 3 枚图标（不再渲染悬浮开关 sidebar-toggle-floater）；独立会话窗口隐藏侧栏开关入口。
   const showHeaderSidebarButton = !navigation.isSessionWindow;
 
   const leftPushSnap = pushState.left;
@@ -654,8 +703,8 @@ export function WorkspaceApp({
   const isRightVisuallyOpen = isDesktopReaderMode && (rightPushSnap.isPreparing ? !rightPushSnap.open : rightPushSnap.open);
   const isDesktopReaderTransitioning = isDesktopReaderMode && rightPushSnap.isTransitioning;
 
-  // T-08 + OPT-025：界面上永远只留唯一一个阅读器显隐开关：
-  // 静态打开归属右侧阅读器工具栏、静态关闭归属主会话顶栏、推栏过渡期间由工作区右上角固定钉住（workspace-reader-toggle-pinned）零漂移。
+  // T-08 + OPT-025 + 按 v0.1.3 基线还原（UIP-0038 / UIP-0105 / session-tools.js:521）：界面上永远只留唯一一个阅读器显隐开关；
+  // 静态打开归属右侧阅读器工具栏、静态关闭归属主会话顶栏（含无项目新建会话页 `new:`）、推栏过渡期间由工作区右上角固定钉住零漂移；移动端保持隐藏。
   const showPinnedReaderToggle = Boolean(reader && activeScopeKey) && isDesktopReaderTransitioning;
   const showHeaderReaderToggle = Boolean(reader && activeScopeKey) && isDesktopReaderMode && !readerOpen && !showPinnedReaderToggle;
 
@@ -677,14 +726,15 @@ export function WorkspaceApp({
     [isDesktopGrid, panelPushController],
   );
 
+  // 用户要求（UIP-0240 / A27）：--main-nav-width（桌面 52px / 手机 0px）已上提至顶层 [data-slot="elves-workspace-app"] 统一声明，
+  // 供会话工作区与设置页（1000px 整窗居中）共同继承，此处不再在兄弟层 .workspace 局部覆写。
   const desktopWorkspaceStyle = useMemo<CSSProperties | undefined>(() => {
     if (!isDesktopGrid) return undefined;
     return {
       "--workspace-reader-width": `${effectiveReaderWidth}px`,
       "--sidebar-expanded-width": `${sidebarExpandedWidthPx}px`,
-      "--main-nav-width": useMobileBottomNav ? "0px" : "52px",
     } as CSSProperties;
-  }, [effectiveReaderWidth, isDesktopGrid, sidebarExpandedWidthPx, useMobileBottomNav]);
+  }, [effectiveReaderWidth, isDesktopGrid, sidebarExpandedWidthPx]);
 
   // 合并会话菜单回调：欢迎页按旧基线 shell.js:164 保持 #open-session-tools 可见，仅在关联会话整页（relatedHeader）隐藏。
   const effectiveSessionTools: WorkspaceSessionToolsState | undefined = useMemo(() => {
@@ -704,6 +754,7 @@ export function WorkspaceApp({
 
   return (
     <div
+      ref={appRootRef}
       className={cn("relative flex h-full min-h-0 w-full flex-row overflow-hidden bg-[var(--bg)] text-[var(--text)]", className)}
       data-platform={navigation.osPlatform}
       data-mobile-nav={useMobileBottomNav ? "true" : "false"}
@@ -801,6 +852,7 @@ export function WorkspaceApp({
               {...wrappedSidebarProps}
               activeRoute={safeRoute}
               platform={navigation.platform}
+              sidebarOpen={effectiveSidebarOpen}
               sidebarVisible={effectiveSidebarVisible}
               panelPushController={useMobileBottomNav ? undefined : panelPushController}
             />
@@ -813,26 +865,29 @@ export function WorkspaceApp({
               data-slot="workspace-conversation-header"
               className={cn(
                 // 对齐旧基线 layout.css:90,161,334-336,480-489：桌面 52px 最小高度、左 8px（无侧栏按钮的独立窗口 24px）右 24px 留白与 12px 间距。
-                "conversation-header flex min-h-[calc(52px+var(--safe-area-top,0px))] shrink-0 items-center justify-between gap-3 border-b border-line bg-bg/90 pt-[calc(6px+var(--safe-area-top,0px))] pr-[calc(24px+var(--safe-area-right,0px))] pb-[6px]",
+                // 按 v0.1.3 基线还原（UIP-0005 / UIP-0006，style.css:3297）：会话顶栏背景统一使用 72% sRGB 半透明 --bg（桌面与手机共用）。
+                "conversation-header flex min-h-[calc(52px+var(--safe-area-top,0px))] shrink-0 items-center justify-between gap-3 border-b border-line bg-[color-mix(in_srgb,var(--bg)_72%,transparent)] pt-[calc(6px+var(--safe-area-top,0px))] pr-[calc(24px+var(--safe-area-right,0px))] pb-[6px]",
                 showHeaderSidebarButton ? "pl-[calc(8px+var(--safe-area-left,0px))]" : "pl-[calc(24px+var(--safe-area-left,0px))]",
                 "max-[760px]:min-h-[calc(48px+var(--safe-area-top,0px))] max-[760px]:gap-2 max-[760px]:pt-[calc(3px+var(--safe-area-top,0px))] max-[760px]:pr-[calc(12px+var(--safe-area-right,0px))] max-[760px]:pb-[3px] max-[760px]:pl-[calc(4px+var(--safe-area-left,0px))]",
               )}
             >
               <div className="flex min-w-0 flex-1 items-center gap-3 max-[760px]:gap-2">
                 {showHeaderSidebarButton ? (
-                  <Tooltip content={effectiveSidebarVisible ? "收起侧栏" : "打开侧边栏"}>
+                  // 按 v0.1.3 基线还原（UIP-0008 / UIP-0011 / UIP-0077，style.css:534-536 & shell.js:327）：
+                  // #open-sidebar 常态沿用主前景色 text-fg（桌面与手机共用），展开态无障碍文案为「收起侧边栏」。
+                  <Tooltip content={effectiveSidebarVisible ? "收起侧边栏" : "打开侧边栏"}>
                     <Button
                       ref={openSidebarBtnRef}
                       id="open-sidebar"
                       variant="ghost"
                       size="sm"
                       iconOnly
-                      aria-label={effectiveSidebarVisible ? "收起侧栏" : "打开侧边栏"}
+                      aria-label={effectiveSidebarVisible ? "收起侧边栏" : "打开侧边栏"}
                       aria-controls="session-sidebar"
                       aria-expanded={effectiveSidebarVisible}
                       data-action="toggle-sidebar"
                       onClick={handleToggleSidebar}
-                      className="size-8 min-h-8 min-w-8 shrink-0 border-0 text-muted hover:bg-hover hover:text-fg max-[760px]:size-9 max-[760px]:min-h-9 max-[760px]:min-w-9"
+                      className="size-8 min-h-8 min-w-8 shrink-0 border-0 text-fg hover:bg-hover hover:text-fg max-[760px]:size-9 max-[760px]:min-h-9 max-[760px]:min-w-9"
                     >
                       {/* 对齐旧基线 shell.js:167：桌面与移动端统一使用主会话顶栏最左侧 18px menu 汉堡图标控制会话栏收起/展开。 */}
                       <Icon name="menu" size={18} />
@@ -882,6 +937,8 @@ export function WorkspaceApp({
                     sideSessionMenu && !relatedHeader ? (
                       <SideSessionMenu
                         {...sideSessionMenu}
+                        // 按 v0.1.3 基线还原（UIP-0274 / dialog.js:360）：切离会话视图（设置页/远程会话）时同步关闭菜单，避免隐藏锚点后 Portal 错位残留左上角（含手机设置页滑入）。
+                        workspaceVisible={isSessionsActive}
                         isMobileLayout={useMobileBottomNav || useSidebarDrawer}
                         onOpenFiles={sideSessionMenu.onOpenFiles ?? (reader && activeScopeKey ? () => handleOpenReaderKind("files") : undefined)}
                         onOpenChanges={sideSessionMenu.onOpenChanges ?? (reader && activeScopeKey ? () => handleOpenReaderKind("changes") : undefined)}

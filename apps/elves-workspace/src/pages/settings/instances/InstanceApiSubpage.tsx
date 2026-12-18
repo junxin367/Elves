@@ -113,8 +113,8 @@ function ApiFormSkeleton({ isClaude }: { isClaude: boolean }) {
   return (
     <div aria-hidden="true" className="flex flex-col gap-4">
       {field(40)}
-      {/* API 请求地址与 API Key 同行等宽两列；用户要求去除两列下方描述文字，密钥带眼睛显隐切换。 */}
-      <div className="grid grid-cols-2 gap-4 max-[760px]:grid-cols-1">
+      {/* API 请求地址与 API Key 同行等宽两列；用户要求去除两列下方描述文字，密钥带眼睛显隐切换；按 v0.1.3 基线 style.css:4058 仅 <=520px 切单列。 */}
+      <div className="grid grid-cols-2 gap-4 max-[520px]:grid-cols-1">
         {field(82)}
         {field(56)}
       </div>
@@ -304,8 +304,8 @@ function ApiConnectionFields({
           onChange={event => updateField("name", event.target.value)}
         />
       </ApiFieldBlock>
-      {/* API 请求地址与 API Key 同行等宽两列；用户要求去除两列下方描述文字，密钥带眼睛显隐切换。 */}
-      <div className="grid grid-cols-2 gap-4 max-[760px]:grid-cols-1">
+      {/* API 请求地址与 API Key 同行等宽两列；用户要求去除两列下方描述文字，密钥带眼睛显隐切换；按 v0.1.3 基线 style.css:4058 仅 <=520px 切单列。 */}
+      <div className="grid grid-cols-2 gap-4 max-[520px]:grid-cols-1">
         <ApiFieldBlock label="API 请求地址" htmlFor="instance-api-url" required error={form.errors.url}>
           <Input
             ref={node => setFieldRef("url", node)}
@@ -695,24 +695,27 @@ export function InstanceApiSubpage(props: InstanceApiSubpageProps) {
   };
 
   return (
-    <section aria-label="API 设置" className="appearance-subpage flex flex-col gap-4">
+    <section aria-label="API 设置" className="appearance-subpage flex flex-col">
+      {/* 用户要求（UIP-0257 / A27 / instance-api-settings.js:141-154, style.css:3967-3971）：API 设置子页仅保留面包屑单处返回入口，使用 16px back（←）图标、padding 4px 0 与页头左对齐、悬停仅变强调色且无底框，面包屑 gap 8px、下距 22px。 */}
       <nav
         aria-label="面包屑"
-        className="flex flex-wrap items-center gap-1.5 border-b border-line pb-3 text-[length:var(--control-font-size-sm,12px)] text-muted"
+        className="mb-[22px] flex min-h-7 flex-wrap items-center gap-2 border-b border-line pb-3 text-[length:var(--control-font-size-sm,12px)] text-muted"
       >
         <button
           type="button"
+          title="返回会话实例"
+          aria-label="返回会话实例"
           disabled={form.saving}
           onClick={() => void form.requestClose()}
-          className="elves-focus-ring inline-flex items-center gap-1 rounded-[6px] border-0 bg-transparent px-1.5 py-1 text-[length:var(--control-font-size-sm,12px)] font-medium text-fg cursor-pointer hover:not-disabled:bg-hover disabled:opacity-45 disabled:cursor-not-allowed"
+          className="elves-focus-ring inline-flex items-center gap-[5px] rounded-[4px] border-0 bg-transparent px-0 py-1 text-[length:var(--control-font-size-sm,12px)] font-normal text-fg cursor-pointer hover:not-disabled:text-accent disabled:opacity-45 disabled:cursor-not-allowed"
         >
-          <Icon name="chevronLeft" size={16} />
+          <Icon name="back" size={16} />
           <span>会话实例</span>
         </button>
         <span aria-hidden="true">/</span>
         <span className="max-w-[200px] truncate">{instanceLabel || instanceId}</span>
         <span aria-hidden="true">/</span>
-        <span aria-current="page" className="font-medium text-fg">
+        <span aria-current="page" className="font-normal text-fg">
           API 设置
         </span>
       </nav>
@@ -744,15 +747,16 @@ export function InstanceApiSubpage(props: InstanceApiSubpageProps) {
               <ApiModelsSection isClaude={isClaude} busy={busy} form={form} focusField={focusField} setFieldRef={setFieldRef} />
             </>
           )}
-          <footer className="flex items-center justify-between gap-4 pt-1 max-[760px]:flex-col max-[760px]:items-stretch">
+          {/* 用户要求“最好是跟随项目统一”，代判按 v0.1.3 基线补回顶部分割线（UIP-0260 / style.css:4047-4049,3731-3732）：底部操作栏保留 border-top 1px solid var(--line) 与 padding-top 16px，桌面左右排布 gap 12px；窄屏（<=760px）沿用 flex-wrap 折行布局，空状态隐藏不占位、有提示时占首行且按钮组靠右对齐。 */}
+          <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4 max-[760px]:items-start max-[760px]:gap-x-3 max-[760px]:gap-y-2.5">
             <p
               role="status"
               aria-live="polite"
-              className="m-0 min-h-[18px] min-w-0 flex-1 break-words text-[length:var(--control-font-size-sm,12px)] text-danger-text"
+              className="m-0 min-w-0 flex-1 break-words text-[length:var(--control-font-size-sm,12px)] text-danger-text empty:hidden max-[760px]:basis-full"
             >
               {form.statusMessage}
             </p>
-            <div className="flex shrink-0 items-center justify-end gap-3">
+            <div className="ml-auto flex shrink-0 items-center justify-end gap-3">
               <Button variant="secondary" size="md" disabled={form.saving} onClick={() => void form.requestClose()}>
                 取消
               </Button>

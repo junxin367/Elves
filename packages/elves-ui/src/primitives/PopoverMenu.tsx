@@ -34,6 +34,9 @@ export const MENU_SEARCH_AUTO_THRESHOLD = 9;
 // 窄视口仍由定位逻辑按视口宽度减两侧各 8px 安全边距收窄。
 export const MODEL_MENU_MIN_WIDTH = 250;
 export const MODEL_MENU_MAX_WIDTH = 350;
+// 按 v0.1.3 基线还原（UIP-0021 / UIP-0085 / UIP-0112 / UIP-0201 / UIP-0276，baseline-src ui/popup.js:628）：
+// 统一弹出菜单默认最大高度上限 360px（并与 80dvh 视口高度取小，桌面与手机共用）。
+export const DEFAULT_POPUP_MAX_HEIGHT = 360;
 
 export type MenuSearchMode = "off" | "auto" | "on";
 export type MenuDescriptionPlacement = "below" | "inline";
@@ -163,7 +166,9 @@ export function MenuContent({
         <BaseMenu.Popup
           ref={ref}
           className={cn(
-            "elves-menu-popup flex max-h-[var(--popup-max-height,80dvh)] min-w-[180px] max-w-[calc(100vw-16px)] flex-col overflow-hidden outline-none",
+            // 按 v0.1.3 基线还原（UIP-0021 / UIP-0065 / UIP-0085 / UIP-0201）：默认 max-height 360px（min(360px, 80dvh)）并挂接菜单 z-index 层级。
+            "elves-menu-popup relative flex max-h-[min(360px,var(--popup-max-height,80dvh))] min-w-[180px] max-w-[calc(100vw-16px)] flex-col overflow-hidden outline-none",
+            overlayZ.menu,
             "font-sans text-[length:var(--menu-font-size,13px)] leading-[1.4]",
             className,
           )}
@@ -440,6 +445,8 @@ export function PopoverContent({
 export interface PopoverMenuItem {
   id: string;
   label: string;
+  /** 按 v0.1.3 基线还原（UIP-0196 / ui/menu-parts.js:158）：可选覆盖菜单项无障碍名称，默认仅使用 label 不拼接描述文本 */
+  ariaLabel?: string;
   description?: string;
   /** 说明位置：默认 "below" 换行居下；“＋”定时发送、压缩与目标显式传 "inline" 同行显示 */
   descriptionPlacement?: MenuDescriptionPlacement;
@@ -453,6 +460,10 @@ export interface PopoverMenuItem {
   keywords?: ReadonlyArray<string>;
   /** 单项覆盖：仅按 label 匹配 */
   searchLabelOnly?: boolean;
+  /** 按 v0.1.3 基线还原（UIP-0081 / UIP-0086）：支持暴露 menuitemcheckbox / menuitemradio 语义角色与 aria-checked 状态 */
+  role?: "menuitem" | "menuitemcheckbox" | "menuitemradio";
+  /** 便捷声明复选菜单项（等价于 role="menuitemcheckbox" 并按 selected 输出 aria-checked） */
+  checkable?: boolean;
   onSelect?: () => void;
 }
 
@@ -477,6 +488,8 @@ export interface PopoverMenuProps {
   descriptionPlacement?: MenuDescriptionPlacement;
   /** 是否保留勾选等宽占位（默认当任一项声明 selected 时开启；显式传 false 隐藏） */
   showCheck?: boolean;
+  /** 按 v0.1.3 基线还原（UIP-0083 / UIP-0084）：菜单项左侧图标色阶，默认继承按钮前景色；传 "muted" 使用次要文字色 var(--muted) */
+  iconTone?: "inherit" | "muted";
   /** 可选底部操作区（如居中 MenuButton） */
   footer?: ReactNode;
   /** 搜索框模式：off(关闭) | auto(>=9项自动开启且本次展开不消失) | on(始终开启) */
@@ -490,6 +503,8 @@ export interface PopoverMenuProps {
   menuWidth?: MenuWidthStrategy;
   menuMinWidth?: number;
   menuMaxWidth?: number;
+  /** 弹层最大高度覆写（默认 360px，仍受视口 --popup-max-height 钳制） */
+  popupMaxHeight?: number | string;
   /** 开启按内容自适应宽度（默认 true） */
   popupAutoWidth?: boolean;
   /** 业务自定义定位（如 Open in 固定向左传 align="end"） */
@@ -533,6 +548,7 @@ export function PopoverMenu({
   popupHelpAfterTitle = false,
   descriptionPlacement = "below",
   showCheck,
+  iconTone = "inherit",
   footer,
   searchMode = "off",
   searchLabelOnly = false,
@@ -542,6 +558,7 @@ export function PopoverMenu({
   menuWidth = "auto",
   menuMinWidth,
   menuMaxWidth,
+  popupMaxHeight,
   popupAutoWidth,
   side = "bottom",
   align,
@@ -873,14 +890,32 @@ export function PopoverMenu({
         searchMode,
         popupAutoWidth,
       });
+  const popupStyle: CSSProperties | undefined =
+    popupWidthStyle || popupMaxHeight !== undefined
+      ? {
+          ...popupWidthStyle,
+          ...(popupMaxHeight !== undefined
+            ? {
+                maxHeight: typeof popupMaxHeight === "number" ? `min(${popupMaxHeight}px, var(--popup-max-height, 80dvh))` : popupMaxHeight,
+              }
+            : {}),
+        }
+      : undefined;
+
+  const triggerAriaLabel =
+    isValidElement(trigger) && typeof (trigger.props as Record<string, unknown>)["aria-label"] === "string"
+      ? ((trigger.props as Record<string, unknown>)["aria-label"] as string)
+      : undefined;
+  const resolvedMenuLabel = menuLabel ?? (triggerAriaLabel || undefined);
 
   return (
     <BasePopover.Root open={currentOpen} onOpenChange={handleOpenChange} actionsRef={actionsRef} modal={modal}>
       {isValidElement(trigger) ? (
-        <BasePopover.Trigger ref={triggerElRef as Ref<HTMLButtonElement>} render={trigger} nativeButton={nativeTriggerButton} />
+        <BasePopover.Trigger ref={triggerElRef as Ref<HTMLButtonElement>} aria-haspopup="menu" render={trigger} nativeButton={nativeTriggerButton} />
       ) : (
         <BasePopover.Trigger
           ref={triggerElRef as Ref<HTMLButtonElement>}
+          aria-haspopup="menu"
           className={cn(
             "elves-focus-ring inline-flex h-9 min-w-[54px] items-center justify-center gap-[5px]",
             "rounded-[var(--radius-control,8px)] border border-line bg-control px-[var(--ui-control-pad-x,10px)] py-0",
@@ -893,13 +928,20 @@ export function PopoverMenu({
       <BasePopover.Portal>
         {/* 通用菜单遵循可视区域 65%/35% 展开方向；业务例外（如 Open in 固定向左）可通过显式 align / side 锁定不被覆写。 */}
         <BasePopover.Positioner side={side} align={resolvedAlign} sideOffset={sideOffset} collisionPadding={8} className={overlayZ.menu}>
+          {/* 按 v0.1.3 基线还原（UIP-0022 / UIP-0162 / UIP-0202，baseline-src ui/popup.js:225-245）：
+              外层菜单弹层容器不输出 Base UI 默认的 role="dialog"，仅保留无障碍标签并由内层 .popup-list 暴露单层 role="menu"，避免无障碍树重复收集菜单项（桌面与手机共用）。 */}
           <BasePopover.Popup
             ref={popupRef}
+            role={undefined}
+            aria-label={resolvedMenuLabel}
             initialFocus={searchVisible ? searchInputRef : true}
             onKeyDown={handlePopupKeyDown}
-            style={popupWidthStyle}
+            style={popupStyle}
             className={cn(
-              "elves-menu-popup flex max-h-[var(--popup-max-height,80dvh)] max-w-[calc(100vw-16px)] flex-col overflow-hidden outline-none",
+              // 按 v0.1.3 基线还原（UIP-0021 / UIP-0065 / UIP-0085 / UIP-0201，style.css:1632,1647 & popup.js:628）：
+              // 统一弹出菜单默认 max-height 360px（min(360px, 80dvh)），并在弹层容器自身设置 relative 与层级 z-index（常规 200 / 模态 520），桌面与手机共用。
+              "elves-menu-popup relative flex max-h-[min(360px,var(--popup-max-height,80dvh))] max-w-[calc(100vw-16px)] flex-col overflow-hidden outline-none",
+              overlayZ.menu,
               "font-sans text-[length:var(--menu-font-size,13px)] leading-[1.4]",
               widthClassName,
               className,
@@ -909,14 +951,16 @@ export function PopoverMenu({
 
             {searchVisible ? (
               <div className="shrink-0 p-[var(--menu-padding,4px)]">
+                {/* 按 v0.1.3 基线还原（UIP-0114）：下拉菜单搜索框与 ui/menu-parts.js createMenuSearch 对齐，不显示前置放大镜图标。 */}
                 <SearchInput
                   ref={searchInputRef}
                   size="sm"
+                  showSearchIcon={false}
                   clearOnEscape={false}
                   aria-label={searchLabel}
                   placeholder={searchPlaceholder}
                   className="menu-search-wrap w-full bg-composer [--ui-input-pad-x:8px]"
-                  inputClassName="menu-search text-[length:var(--menu-search-font-size,12px)]"
+                  inputClassName="menu-search text-[length:var(--menu-search-font-size,12px)] leading-[1.4]"
                   value={inputValue}
                   onChange={event => {
                     const raw = event.target.value;
@@ -948,7 +992,7 @@ export function PopoverMenu({
             <div
               ref={listRef}
               role="menu"
-              aria-label={menuLabel}
+              aria-label={resolvedMenuLabel}
               onMouseLeave={() => setHighlightVisualActive(false)}
               onScroll={event => {
                 savedScrollTopRef.current = event.currentTarget.scrollTop;
@@ -973,6 +1017,10 @@ export function PopoverMenu({
                     {section.items.map(({ item, flatIndex, placement }) => {
                       const highlighted = highlightVisualActive && flatIndex === highlightedIndex && !item.disabled;
                       const isInlineDesc = placement === "inline";
+                      // 按 v0.1.3 基线还原（UIP-0081 / UIP-0086）：复选/单选菜单项暴露 menuitemcheckbox / menuitemradio 及 aria-checked 状态。
+                      const itemRole = item.role ?? (item.checkable ? "menuitemcheckbox" : "menuitem");
+                      const ariaChecked =
+                        item.checkable || itemRole === "menuitemcheckbox" || itemRole === "menuitemradio" ? Boolean(item.selected) : undefined;
                       return (
                         <button
                           key={item.id}
@@ -980,7 +1028,10 @@ export function PopoverMenu({
                             itemRefs.current[flatIndex] = node;
                           }}
                           type="button"
-                          role="menuitem"
+                          role={itemRole}
+                          // 按 v0.1.3 基线还原（UIP-0196 / ui/menu-parts.js:158,165）：菜单项无障碍名称默认等于主标签 label，避免将同行/下方说明拼入 menuItemName（桌面与手机共用）。
+                          aria-label={item.ariaLabel ?? item.label}
+                          aria-checked={ariaChecked}
                           disabled={item.disabled}
                           data-item-id={item.id}
                           data-description-placement={placement}
@@ -1014,7 +1065,13 @@ export function PopoverMenu({
                           )}
                         >
                           {item.icon ? (
-                            <span className="menu-icon inline-flex h-[1em] w-[1em] shrink-0 items-center justify-center [&>svg]:h-full [&>svg]:w-full [&>img]:h-full [&>img]:w-full [&>img]:object-contain">
+                            // 按 v0.1.3 基线还原（UIP-0083 / UIP-0084）：按 iconTone 决定菜单项图标继承前景色或使用次要文字色 var(--muted)。
+                            <span
+                              className={cn(
+                                "menu-icon inline-flex h-[1em] w-[1em] shrink-0 items-center justify-center [&>svg]:h-full [&>svg]:w-full [&>img]:h-full [&>img]:w-full [&>img]:object-contain",
+                                item.danger ? "text-danger-text" : iconTone === "muted" && "text-muted",
+                              )}
+                            >
                               {item.icon}
                             </span>
                           ) : null}

@@ -383,7 +383,8 @@ export function MessageActionBar({
         {
           id: "fork-turn",
           label: "分支到新聊天",
-          icon: <Icon name="gitBranch" size={14} />,
+          // 按 v0.1.3 基线还原（UIP-0149）：助手回复 ⋯ 菜单「分支到新聊天」图标尺寸 13px×13px（外层 .menu-icon 保持 1em 缩放，桌面与手机共用）
+          icon: <Icon name="gitBranch" size="13px" />,
           onSelect: () => {
             setMenuOpen(false);
             onFork?.();
@@ -397,25 +398,34 @@ export function MessageActionBar({
   // - 相邻图标可见图形净距视觉对齐“图标到日期”的净距：紧邻按钮一侧的 .message-time 补齐单侧留白 7px（移动/触屏 8px）；
   // - PC 端助手回复底部复制按钮常显，⋯ 与时间随整条消息悬停/菜单展开/键盘焦点显现；用户操作栏随悬停/键盘焦点显现；触屏与 <=760px 均常显。
   const actionBtnClass =
-    "message-action-button elves-focus-ring inline-grid h-[var(--control-inline-size,28px)] w-[26px] max-[760px]:w-[28px] [@media(hover:none)]:w-[28px] [@media(pointer:coarse)]:w-[28px] cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent p-0 text-muted hover:text-fg active:opacity-65 focus-visible:opacity-100";
+    "message-action-button elves-focus-ring grid h-[var(--control-inline-size,28px)] w-[26px] max-[760px]:w-[28px] [@media(hover:none)]:w-[28px] [@media(pointer:coarse)]:w-[28px] cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent p-0 text-muted hover:text-fg active:opacity-65 focus-visible:opacity-100";
+
+  // 按 v0.1.3 基线还原（UIP-0144、UIP-0147）：显隐透明度过渡统一为 opacity 150ms ease（非 Tailwind 默认 cubic-bezier）
+  const opacityTransitionClass = "transition-[opacity] duration-150 ease-[ease] motion-reduce:transition-none";
 
   const hoverRevealClass =
-    "transition-opacity duration-150 motion-reduce:transition-none opacity-0 group-hover/msg:opacity-100 group-has-[:focus-visible]/msg:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100 [@media(pointer:coarse)]:opacity-100 max-[760px]:opacity-100";
+    "opacity-0 group-hover/msg:opacity-100 group-has-[:focus-visible]/msg:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100 [@media(pointer:coarse)]:opacity-100 max-[760px]:opacity-100";
 
   return (
     <div
       data-role="message-action-space"
-      className={cn("message-action-space flex min-h-[var(--control-inline-size,28px)] w-full items-center", isUser ? "justify-end" : "justify-start")}
+      // 按 v0.1.3 基线还原（UIP-0143、UIP-0145）：外层 .message-action-space 恢复块级占位，避免把 .message-actions 压缩为内容宽
+      className="message-action-space block min-h-[var(--control-inline-size,28px)] w-full"
     >
       <div
         data-role="message-actions"
         data-menu-open={menuOpen ? "true" : "false"}
         aria-label="消息操作"
         className={cn(
-          "message-actions inline-flex min-h-[var(--control-inline-size,28px)] items-center gap-0 text-[0.78571rem] text-muted select-none [-webkit-user-select:none] transition-opacity duration-150 motion-reduce:transition-none",
+          // 按 v0.1.3 基线还原（UIP-0143、UIP-0145、UIP-0146、UIP-0165）：
+          // .message-actions 恢复块级 display: flex（宽占满整行、min-width: 0px）；仅用户操作栏带 opacity 150ms ease，
+          // 助手操作栏保持无 transition（all 0s ease）并继承助手消息 1.625 行高（17.8749px，桌面与手机共用）
+          "message-actions flex w-full min-w-0 min-h-[var(--control-inline-size,28px)] items-center gap-0 text-[0.78571rem] text-muted select-none [-webkit-user-select:none]",
+          !isUser && "leading-[1.625]",
           isUser &&
             cn(
               "user-message-action justify-end",
+              opacityTransitionClass,
               menuOpen
                 ? "opacity-100"
                 : "opacity-0 group-hover/msg:opacity-100 group-has-[:focus-visible]/msg:opacity-100 [@media(hover:none)]:opacity-100 [@media(pointer:coarse)]:opacity-100 max-[760px]:opacity-100",
@@ -462,7 +472,9 @@ export function MessageActionBar({
             open={menuOpen}
             onOpenChange={setMenuOpen}
             side="bottom"
-            menuLabel="回复更多操作"
+            // 按 v0.1.3 基线还原（UIP-0148 / UIP-0162，baseline-src message-actions.js:87-94 & ui/popup.js:225-245）：
+            // 助手回复 ⋯ 弹层菜单无障碍名称为「更多操作」并配合 PopoverMenu 仅暴露单层 role="menu"（1 条「分支到新聊天」菜单项，桌面与手机共用）
+            menuLabel="更多操作"
             trigger={
               <button
                 type="button"
@@ -472,7 +484,12 @@ export function MessageActionBar({
                 aria-label="更多操作"
                 aria-haspopup="menu"
                 aria-expanded={menuOpen}
-                className={cn(actionBtnClass, "message-more-button", !isUser && (menuOpen ? "opacity-100" : hoverRevealClass))}
+                className={cn(
+                  actionBtnClass,
+                  "message-more-button",
+                  !isUser && opacityTransitionClass,
+                  !isUser && (menuOpen ? "opacity-100" : hoverRevealClass),
+                )}
               >
                 <Icon name="moreHorizontal" size={16} />
               </button>
@@ -487,6 +504,7 @@ export function MessageActionBar({
             className={cn(
               "message-time whitespace-nowrap tabular-nums text-muted",
               hasButtons && "ml-[7px] max-[760px]:ml-2 [@media(hover:none)]:ml-2 [@media(pointer:coarse)]:ml-2",
+              opacityTransitionClass,
               menuOpen ? "opacity-100" : hoverRevealClass,
             )}
           >

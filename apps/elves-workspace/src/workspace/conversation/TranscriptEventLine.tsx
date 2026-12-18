@@ -1,4 +1,4 @@
-import { Icon, cn } from "@elves/ui";
+import { HOVER_POPUP_DELAY_MS, Icon, cn } from "@elves/ui";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { formatDateTime, formatDurationMs, formatTokenCount } from "../../../../../assets/harness/format.js";
 import { formatReasoningEffortLabel } from "./conversationModel";
@@ -320,8 +320,18 @@ export function TranscriptEventLine({
   const [tooltipOpen, setTooltipOpen] = useState(false);
   const [tooltipPinned, setTooltipPinned] = useState(false);
   const wasTooltipOpenRef = useRef(false);
+  const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const tooltipId = useId();
   const rootRef = useRef<HTMLDivElement | null>(null);
+
+  const clearHoverTimer = () => {
+    if (hoverTimerRef.current !== null) {
+      clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => clearHoverTimer, []);
 
   useEffect(() => {
     wasTooltipOpenRef.current = tooltipOpen;
@@ -330,6 +340,7 @@ export function TranscriptEventLine({
   // 复用切换 pinnableTooltip（true -> false）或 description 清空时，必须先关闭已打开气泡并回调关闭钩子，同时自然移除 aria-expanded
   useEffect(() => {
     if (!pinnableTooltip && (tooltipOpen || tooltipPinned || wasTooltipOpenRef.current)) {
+      clearHoverTimer();
       setTooltipOpen(false);
       setTooltipPinned(false);
       onTooltipClose?.();
@@ -370,14 +381,15 @@ export function TranscriptEventLine({
       role={resolvedRole}
       aria-label={resolvedDescription ? `${resolvedLabel}。${resolvedDescription}` : resolvedLabel}
       className={cn(
-        "transcript-event muted relative my-2 flex w-full items-center justify-center gap-2 text-[length:var(--menu-description-font-size,11px)] text-muted select-none",
+        // 对齐旧基线 style.css:2024：事件行字号 0.78571rem（11px @ 14px，随 --font-size 缩放）、行高 1.5、间距 7px、上下外边距 20px。
+        "transcript-event muted relative my-5 flex w-full items-center justify-center gap-[7px] text-[0.78571rem] leading-[1.5] text-muted select-none",
         resolvedVariant,
         isGoalCompleted && "text-success-text",
         className,
       )}
     >
       <span aria-hidden="true" className={cn("h-px flex-1 bg-gradient-to-r from-transparent", isGoalCompleted ? "to-success-text/40" : "to-line")} />
-      <span className="relative inline-flex max-w-[80%] items-center gap-1.5">
+      <span className="relative inline-flex max-w-[80%] items-center gap-[7px]">
         {renderEventSymbol(resolvedIcon)}
         {/* 6072e9be6 item-presentation.js:63：进行中事件标签使用 working-label 文字流光（motion-conversation.css），不再用整行 opacity 脉冲替代。 */}
         <span className={cn("transcript-event-label truncate", resolvedWorking && "working-label")}>{resolvedLabel}</span>
@@ -388,16 +400,24 @@ export function TranscriptEventLine({
             aria-label={resolvedDescription}
             aria-expanded={pinnableTooltip ? tooltipOpen : undefined}
             aria-controls={pinnableTooltip && tooltipOpen ? tooltipId : undefined}
-            title={resolvedDescription}
+            // 用户要求 hover 气泡复用网页主题并至少延迟 300ms（DESIGN.md 第 57 条）；支持自定义详情气泡时不挂原生 title，避免双弹窗重叠。
+            title={pinnableTooltip ? undefined : resolvedDescription}
             onMouseEnter={() => {
-              if (pinnableTooltip && !tooltipPinned) setTooltipOpen(true);
+              if (!pinnableTooltip || tooltipPinned) return;
+              clearHoverTimer();
+              hoverTimerRef.current = setTimeout(() => {
+                hoverTimerRef.current = null;
+                setTooltipOpen(true);
+              }, HOVER_POPUP_DELAY_MS);
             }}
             onMouseLeave={() => {
+              clearHoverTimer();
               if (pinnableTooltip && !tooltipPinned) setTooltipOpen(false);
             }}
             onClick={ev => {
               ev.stopPropagation();
               if (!pinnableTooltip) return;
+              clearHoverTimer();
               setTooltipPinned(prev => {
                 const next = !prev;
                 setTooltipOpen(next);
@@ -405,7 +425,8 @@ export function TranscriptEventLine({
                 return next;
               });
             }}
-            className="transcript-event-info elves-focus-ring inline-grid h-5 w-5 shrink-0 cursor-pointer place-items-center rounded-[5px] border-0 bg-transparent text-current opacity-75 hover:bg-hover hover:opacity-100"
+            // 按 v0.1.3 基线还原（style.css:2036-2038）：28px 圆形信息图标按钮，hover 仅提亮文字色、不渲染圆角灰方块底。
+            className="transcript-event-info elves-focus-ring inline-grid h-[var(--control-inline-size,28px)] w-[var(--control-inline-size,28px)] shrink-0 cursor-pointer place-items-center rounded-full border-0 bg-transparent p-0 text-muted hover:text-fg"
           >
             {/* 对齐 6072e9be6 conversation.css:544：事件行右侧详情信息图标固定 16px。 */}
             <Icon name="info" size={16} />
@@ -418,7 +439,17 @@ export function TranscriptEventLine({
             role="tooltip"
             data-role="transcript-event-tooltip"
             data-pinned={tooltipPinned ? "true" : "false"}
-            className="pointer-events-auto absolute bottom-full left-1/2 z-30 mb-1.5 w-max max-w-[min(420px,calc(100vw-16px))] -translate-x-1/2 whitespace-pre-wrap rounded-[8px] border border-line bg-surface px-2.5 py-2 text-left text-[length:var(--menu-description-font-size,11px)] leading-[1.5] text-fg shadow-lg select-text"
+            // 用户要求（2026-12-18 15:55，按 v0.1.3 基线 style.css:1313,1349,1351 还原）：
+            // 上下文压缩与事件详情气泡统一采用 --control-font-size-sm（12px @ 14px，不再误用 11px）、行高 1.65、10px 12px 内边距、
+            // 12px 圆角、--tooltip-bg / --tooltip-text 反色配色、18% 前景混色边框与 tabular-nums 等宽数字。
+            className={cn(
+              "composer-tooltip transcript-event-tooltip absolute bottom-full left-1/2 z-30 mb-1.5 w-max max-w-[min(420px,calc(100vw-16px))] -translate-x-1/2",
+              "rounded-[12px] border border-[color-mix(in_srgb,var(--tooltip-text)_18%,var(--tooltip-bg))] bg-[var(--tooltip-bg)] px-3 py-2.5 text-left",
+              "text-[length:var(--control-font-size-sm,12px)] leading-[1.65] font-normal whitespace-pre-line text-[color:var(--tooltip-text)] tabular-nums shadow-[0_4px_16px_#0002]",
+              tooltipPinned
+                ? "pointer-events-auto max-h-[min(60dvh,360px)] overflow-auto overscroll-contain select-text [scrollbar-width:thin]"
+                : "pointer-events-none select-none",
+            )}
           >
             {resolvedDescription}
           </div>

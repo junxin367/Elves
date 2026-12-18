@@ -3,6 +3,12 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { formatByteSize } from "../../../../../assets/harness/format.js";
 import { formatDiffLineRangeLabel } from "../../engines/diff";
+import {
+  type FileCodeHighlightSnapshot,
+  buildFileCodeHighlightKey,
+  createFileCodeHighlightDriver,
+  getHighlightedLineTokens,
+} from "../../engines/highlight/sharedHighlighter";
 import { MarkdownView } from "../../engines/markdown";
 import { useTextIndex } from "../../workers/document/useTextIndex";
 import { FileEntryTrailingMeta, useRestoredScrollTop } from "./ReaderListViews";
@@ -65,14 +71,6 @@ const TEXT_WINDOW_SHORT_VIEWPORT_MAX_AUTOFILLS = 3;
 // 用户要求预览第二行更快收展：滚动距离减半为至少 80px 或一倍工具行高度；
 // 文件与变更预览共用此处，style.css 同步缩短为 .10s，短文件、缩放及内层滚动保护保持有效。
 const PREVIEW_SECOND_LINE_SCROLL_THRESHOLD_PX = 80;
-
-function copyTextFallback(value: string, onCopyText?: (text: string) => void) {
-  if (onCopyText) {
-    onCopyText(value);
-    return;
-  }
-  void copyClipboardText(value);
-}
 
 export interface FileDetailViewProps {
   tab: ReaderTab;
@@ -168,6 +166,9 @@ export function FileDetailView({
   const showLineNumbers = true;
   const displayPath = displayWorkspacePath(tab.path || tab.title);
   const displayBaseName = displayWorkspaceName((tab.path || tab.title || "").split(/[\\/]/).filter(Boolean).at(-1) || tab.title || "文件");
+  // 用户定稿（UIP-0333）：保留新版文件详情页头（含文件图标、刷新按钮，不加回 Git 分支），
+  // 仅当路径与文件名相同（例如根目录文件 Cargo.lock / AGENTS.md）时省略第二行重复路径，确保根目录文件名只出现 1 次。
+  const showDetailPathSubtitle = Boolean(displayPath && displayPath.replace(/^(?:\.[\\/])+/u, "") !== displayBaseName);
   const fileSizeBytes = typeof fileData?.totalBytes === "number" ? fileData.totalBytes : typeof fileData?.size === "number" ? fileData.size : null;
   const fileSizeLabel = fileSizeBytes !== null ? formatByteSize(fileSizeBytes) : "";
   // 用户要求：PDF、文档与归档原本独立的第 3 层信息/操作栏合并为一行放入第 2 层文件容量位置。
@@ -279,21 +280,7 @@ export function FileDetailView({
         return false;
       }
     },
-    [
-      fileData?.fileVersion,
-      isTextLike,
-      lines.pending,
-      onLoadTextWindow,
-      scrollRef,
-      showMarkdownPreview,
-      tab.id,
-      visible,
-      windowNav.canNext,
-      windowNav.canPrev,
-      windowNav.enabled,
-      windowNav.end,
-      windowNav.start,
-    ],
+    [fileData?.fileVersion, isTextLike, lines.pending, onLoadTextWindow, scrollRef, showMarkdownPreview, tab.id, visible, windowNav],
   );
 
   // 用户要求两种文件预览的第二行随阅读手势渐隐、收起；只处理用户输入，不把缓存恢复和布局变化当成滚动意图。
@@ -319,7 +306,7 @@ export function FileDetailView({
       setSecondLineCollapsed(false);
       lastGestureScrollRef.current.top = el.scrollTop;
     }
-  }, [handleScroll, isTextLike, scrollRef, showMarkdownPreview, triggerWindowAutoLoad, windowNav.canNext, windowNav.canPrev, windowNav.enabled]);
+  }, [handleScroll, isTextLike, scrollRef, showMarkdownPreview, triggerWindowAutoLoad, windowNav]);
 
   const handleOpenMarkdownFileLink = useCallback(
     (href: string, line?: number | null) => {
@@ -344,6 +331,32 @@ export function FileDetailView({
     getItemKey: idx => `${tab.id}:L${idx + 1}`,
     overscan: 20,
   });
+
+  const virtualCodeRows = codeLineVirtualizer.getVirtualItems();
+  const lastVisibleRowIndex = virtualCodeRows.length > 0 ? (virtualCodeRows[virtualCodeRows.length - 1]?.index ?? 0) : 0;
+  // 按 v0.1.3 基线还原（UIP-0332）：接入共享 Shiki 增量高亮驱动器，覆盖桌面端、独立预览窗与手机端单文件代码预览。
+  const [highlightDriver] = useState(() => createFileCodeHighlightDriver());
+  const [highlightSnapshot, setHighlightSnapshot] = useState<FileCodeHighlightSnapshot | null>(null);
+  const linesGetRef = useRef(lines.get);
+  linesGetRef.current = lines.get;
+  const codeHighlightKey = buildFileCodeHighlightKey(isTextLike && !showMarkdownPreview, tab.id, tab.path, fileData?.language, fileData?.text ?? "");
+
+  useEffect(() => highlightDriver.subscribe(setHighlightSnapshot), [highlightDriver]);
+  useEffect(() => {
+    highlightDriver.sync({
+      enabled: Boolean(codeHighlightKey),
+      visible,
+      tabId: tab.id,
+      filePath: tab.path,
+      explicitLanguage: fileData?.language,
+      sourceText: fileData?.text ?? "",
+      linesPending: lines.pending,
+      lineCount: lines.length,
+      getLine: index => linesGetRef.current(index),
+      lastVisibleRowIndex,
+      targetLine: tab.line,
+    });
+  }, [codeHighlightKey, highlightDriver, lastVisibleRowIndex, lines.length, lines.pending, tab.line, visible]);
 
   useEffect(() => {
     setPendingQuote(null);
@@ -417,11 +430,7 @@ export function FileDetailView({
     tab.line,
     tab.scrollTop,
     visible,
-    windowNav.canNext,
-    windowNav.canPrev,
-    windowNav.enabled,
-    windowNav.end,
-    windowNav.start,
+    windowNav,
   ]);
 
   // 单行超长文件等首段未填满视口导致无法滚动时，自动补齐后续分段（每标签最多连续 3 次防死循环）
@@ -441,20 +450,7 @@ export function FileDetailView({
       lastEnd: windowNav.end,
     };
     triggerWindowAutoLoad("next");
-  }, [
-    isTextLike,
-    lines.length,
-    lines.pending,
-    onLoadTextWindow,
-    scrollRef,
-    showMarkdownPreview,
-    tab.id,
-    triggerWindowAutoLoad,
-    visible,
-    windowNav.canNext,
-    windowNav.enabled,
-    windowNav.end,
-  ]);
+  }, [isTextLike, lines.length, lines.pending, onLoadTextWindow, scrollRef, showMarkdownPreview, tab.id, triggerWindowAutoLoad, visible, windowNav]);
 
   useEffect(() => {
     if (lines.pending || !tab.line || !isTextLike || showMarkdownPreview || lines.length === 0) return;
@@ -519,9 +515,11 @@ export function FileDetailView({
               <strong title={displayBaseName} className="truncate text-[0.92857rem] font-semibold leading-[1.3] text-fg">
                 {displayBaseName}
               </strong>
-              <span title={displayPath} className="truncate font-mono text-[0.78571rem] leading-[1.3] text-muted">
-                {displayPath}
-              </span>
+              {showDetailPathSubtitle ? (
+                <span title={displayPath} className="truncate font-mono text-[0.78571rem] leading-[1.3] text-muted">
+                  {displayPath}
+                </span>
+              ) : null}
             </div>
           </div>
           {onRefresh ? (
@@ -541,11 +539,12 @@ export function FileDetailView({
       ) : null}
 
       {/* 第 2 层元信息与操作栏（D-Read ③）：展示文件大小、截断标识与操作按钮，随正文阅读手势平滑收起；
-          用户要求：PDF、文档与归档原本独立的第 3 层统计与翻页/提取文字操作合并进本行（原本 kb 容量的位置），不再另起一行。 */}
+          用户要求：PDF、文档与归档原本独立的第 3 层统计与翻页/提取文字操作合并进本行（原本 kb 容量的位置），不再另起一行。
+          按 v0.1.3 基线还原（UIP-0338）：信息栏按基线 30px 最小高度与 1px 上下内边距收紧，保持 Segmented（UIP-0337）与换行按钮（UIP-0335）不裁剪，并使 Markdown 正文顶边回到 134px。 */}
       <div
         data-second-line-collapsed={secondLineCollapsed ? "true" : "false"}
         className={cn(
-          "session-tools-detail-controls flex min-h-[36px] shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b border-line bg-side/40 px-3 py-1 transition-all duration-100",
+          "session-tools-detail-controls flex min-h-[30px] shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b border-line bg-side/40 px-3 py-[1px] transition-all duration-100",
           secondLineCollapsed && "pointer-events-none h-0 min-h-0 overflow-hidden border-b-0 py-0 opacity-0",
         )}
       >
@@ -760,21 +759,18 @@ export function FileDetailView({
           onScroll={handleReaderScroll}
           className="min-h-0 flex-1 overflow-auto overscroll-contain"
         >
+          {/* 按 v0.1.3 基线还原（UIP-0338）：移除多余外层 px-4 py-3 包装容器，由 .markdown.session-files-markdown 自身承载 padding: 16px、width: 658px 与 overflow-wrap: anywhere。 */}
           {showMarkdownPreview ? (
-            <div className="px-4 py-3 text-[length:var(--file-reading-font-size,13px)] leading-[1.65] text-fg">
-              <MarkdownView
-                text={fileData.text}
-                fileDocument
-                documentTarget={documentTarget}
-                documentVisible={visible}
-                onDocumentReady={restoreReadingPosition}
-                onOpenFileLink={handleOpenMarkdownFileLink}
-                onPreviewMedia={target =>
-                  setMarkdownLightbox({ open: true, src: target.src, alt: target.alt || tab.path, isDiagram: target.kind === "mermaid" })
-                }
-                onCopyCode={code => copyTextFallback(code, onCopyText)}
-              />
-            </div>
+            <MarkdownView
+              text={fileData.text}
+              fileDocument
+              documentTarget={documentTarget}
+              documentVisible={visible}
+              onDocumentReady={restoreReadingPosition}
+              onOpenFileLink={handleOpenMarkdownFileLink}
+              onPreviewMedia={target => setMarkdownLightbox({ open: true, src: target.src, alt: target.alt || tab.path, isDiagram: target.kind === "mermaid" })}
+              onCopyCode={code => (onCopyText ? onCopyText(code) : void copyClipboardText(code))}
+            />
           ) : (
             <div
               ref={codeRootRef}
@@ -817,9 +813,10 @@ export function FileDetailView({
                   正在加载更早内容…
                 </div>
               ) : null}
-              {codeLineVirtualizer.getVirtualItems().map(virtualRow => {
+              {virtualCodeRows.map(virtualRow => {
                 const lineNo = virtualRow.index + 1;
                 const lineText = lines.get(virtualRow.index);
+                const renderTokens = getHighlightedLineTokens(highlightSnapshot, codeHighlightKey, virtualRow.index, lineText);
                 const isTargetLine = tab.line === lineNo && windowNav.isAtStart;
                 const linePrefix = windowNav.enabled && !windowNav.isAtStart ? `+${lineNo}` : String(lineNo);
                 return (
@@ -852,7 +849,19 @@ export function FileDetailView({
                         {linePrefix}
                       </span>
                     ) : null}
-                    <code className={cn("flex-1 select-text px-3", tab.wrapLines ? "whitespace-pre-wrap break-all" : "whitespace-pre")}>{lineText || " "}</code>
+                    <code className={cn("flex-1 select-text px-3", tab.wrapLines ? "whitespace-pre-wrap break-all" : "whitespace-pre")}>
+                      {renderTokens
+                        ? renderTokens.map((tok, tokIdx) =>
+                            tok.className ? (
+                              <span key={tokIdx} className={tok.className}>
+                                {tok.text}
+                              </span>
+                            ) : (
+                              tok.text
+                            ),
+                          )
+                        : lineText || " "}
+                    </code>
                   </div>
                 );
               })}

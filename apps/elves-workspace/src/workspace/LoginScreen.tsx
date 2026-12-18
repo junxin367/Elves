@@ -1,12 +1,26 @@
-import { ActionInput, ActionInputButton, Button, ConfirmDialog, Icon, Spinner, StateBlock, StateStage, cn } from "@elves/ui";
+import { ActionInput, ActionInputButton, Button, ConfirmDialog, Icon, StateBlock, StateStage, cn } from "@elves/ui";
 import { type ClipboardEvent, type FormEvent, type ReactNode, type RefObject, Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
-import type { SettingsRuntimeBridge } from "../pages/settings/runtimeBridge";
+import type { PwaCacheState, SettingsRuntimeBridge } from "../pages/settings/runtimeBridge";
 import { ACCESS_KEY_PATTERN, type AuthControllerState } from "./runtime/authController";
 import { SettingsStage, useSettingsStageTransition } from "./shell/SettingsStage";
 
 const LazySettingsPage = lazy(() => import("../pages/settings/index").then(mod => ({ default: mod.SettingsPage })));
 const LOGIN_LOCKED_POLL_MS = 5_000;
 const LOCKED_MESSAGE = "访问密钥连续输错超过3次，登录已锁定。请在本机客户端的远程会话页重新生成并保存密钥后再登录。";
+const DEFAULT_PWA_CACHE_STATE: PwaCacheState = { status: "unsupported", message: "", retryable: false };
+const PWA_RECOVERY_AUTO_OPEN_STATES = new Set(["failed", "recovery-required", "waiting"]);
+const PWA_RETRY_BUSY_STATES = new Set(["checking", "installing", "waiting"]);
+
+// 按 v0.1.3 基线还原（UIP-0029/0030/0062）：.pair-page 采用 3:7 视觉偏上重心、全透明背景与安全区留白，
+// 并同步还原 @media (max-width: 760px), (pointer: coarse) 与 (max-width: 520px), (max-height: 620px) 手机/窄矮屏断点（baseline style.css:941-943, 979-987）。
+const PAIR_PAGE_CLASS = [
+  "flex min-h-dvh w-full flex-col overflow-y-auto bg-transparent text-[var(--text)]",
+  "pt-[max(48px,var(--safe-area-top,0px))] pr-[max(24px,var(--safe-area-right,0px))] pb-[max(32px,var(--safe-area-bottom,0px))] pl-[max(24px,var(--safe-area-left,0px))]",
+  "[@media(max-width:760px),(pointer:coarse)]:pt-[max(24px,var(--safe-area-top,0px))] [@media(max-width:760px),(pointer:coarse)]:pb-[max(24px,var(--safe-area-bottom,0px))]",
+  "[@media(max-width:520px),(max-height:620px)]:pt-[max(24px,var(--safe-area-top,0px))] [@media(max-width:520px),(max-height:620px)]:pr-[max(18px,var(--safe-area-right,0px))] [@media(max-width:520px),(max-height:620px)]:pb-[max(24px,var(--safe-area-bottom,0px))] [@media(max-width:520px),(max-height:620px)]:pl-[max(18px,var(--safe-area-left,0px))]",
+  "before:block before:shrink-0 before:grow-3 before:basis-0 before:content-['']",
+  "after:block after:shrink-0 after:grow-7 after:basis-0 after:content-['']",
+].join(" ");
 
 export interface LoginScreenProps {
   readonly authState: AuthControllerState;
@@ -29,16 +43,133 @@ function resolveSubmitLabel(isLocked: boolean, isAuthenticating: boolean, isChec
   return authenticated ? "重新加载会话" : "连接";
 }
 
-function LoginCard({ description, children }: { readonly description?: string; readonly children: ReactNode }) {
+// 按 v0.1.3 基线还原（UIP-0027/0035）：启动加载页状态文案与缓存重试按钮文案与 baseline pwa.js:91-111 逐分支一致。
+function resolveInitialLoadingStatus(cacheState: PwaCacheState, isOffline: boolean): string {
+  if (cacheState.status === "unsupported") return "正在加载工作区…";
+  if (isOffline) return "网络暂不可用，请联网后检查网页更新。";
+  if (cacheState.status === "ready") return "页面资源已准备好。若仍停留在此处，请关闭此网站所有页面后重新打开。";
+  if (cacheState.status !== "deferred") return cacheState.message || "正在加载工作区…";
+  return "正在加载远程会话…";
+}
+
+function resolvePwaRetryLabel(status: string): string {
+  if (status === "waiting") return "更新已准备好";
+  if (status === "checking") return "正在检查更新…";
+  if (status === "installing") return "正在准备更新…";
+  return "检查并准备更新";
+}
+
+function useBootPwaState(settingsRuntimeBridge?: SettingsRuntimeBridge) {
+  const platform = settingsRuntimeBridge?.platform;
+  const [pwaState, setPwaState] = useState<PwaCacheState>(() => platform?.pwaState?.() ?? DEFAULT_PWA_CACHE_STATE);
+  const [isOffline, setIsOffline] = useState(() => typeof navigator !== "undefined" && navigator.onLine === false);
+
+  useEffect(() => {
+    const syncState = (next: PwaCacheState) =>
+      setPwaState(prev => (prev.status === next.status && prev.message === next.message && prev.retryable === next.retryable ? prev : next));
+    if (platform?.pwaState) syncState(platform.pwaState());
+    const unsubscribe = platform?.subscribePwaState?.(syncState);
+    return () => unsubscribe?.();
+  }, [platform]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const syncOnline = () => setIsOffline(typeof navigator !== "undefined" && navigator.onLine === false);
+    window.addEventListener("online", syncOnline);
+    window.addEventListener("offline", syncOnline);
+    return () => {
+      window.removeEventListener("online", syncOnline);
+      window.removeEventListener("offline", syncOnline);
+    };
+  }, []);
+
+  const retryCache = useCallback(async () => {
+    await platform?.retryPwaCache?.();
+    if (platform?.pwaState) {
+      const next = platform.pwaState();
+      setPwaState(prev => (prev.status === next.status && prev.message === next.message && prev.retryable === next.retryable ? prev : next));
+    }
+  }, [platform]);
+
+  return { pwaState, isOffline, retryCache };
+}
+
+/**
+ * 按 v0.1.3 基线还原（UIP-0027/0028/0029/0035/0061/0062）：
+ * 启动加载页采用 480px 全透明无框无圆角容器、4:6 视觉重心（::before 4 / ::after 6）与静态文案，
+ * 提供「加载一直未完成？查看恢复说明」折叠恢复入口并移除循环 Spinner 动画；桌面与手机端共用同一弹性留白（窄矮视口自动归零不裁切）。
+ */
+function InitialLoadingView({
+  slotName,
+  settingsRuntimeBridge,
+  className,
+}: {
+  readonly slotName: "elves-native-init-screen" | "elves-login-root";
+  readonly settingsRuntimeBridge?: SettingsRuntimeBridge;
+  readonly className?: string;
+}) {
+  const { pwaState, isOffline, retryCache } = useBootPwaState(settingsRuntimeBridge);
+  const [recoveryOpen, setRecoveryOpen] = useState(() => PWA_RECOVERY_AUTO_OPEN_STATES.has(pwaState.status));
+
+  useEffect(() => {
+    if (PWA_RECOVERY_AUTO_OPEN_STATES.has(pwaState.status)) setRecoveryOpen(true);
+  }, [pwaState.status]);
+
+  const statusText = resolveInitialLoadingStatus(pwaState, isOffline);
+  const retryDisabled = isOffline || PWA_RETRY_BUSY_STATES.has(pwaState.status);
+
   return (
-    <main className="flex w-full max-w-[400px] flex-col gap-5 rounded-[14px] border border-line bg-side/70 p-6 shadow-sm">
-      <header className="flex flex-col gap-2">
-        <div className="flex items-center gap-3">
+    <div className={cn("min-h-dvh w-full bg-transparent text-[var(--text)]", className)}>
+      <main
+        data-slot={slotName}
+        role="status"
+        aria-live="polite"
+        className="initial-loading mx-auto flex min-h-dvh w-full max-w-[480px] flex-col [align-items:normal] [justify-content:normal] [gap:normal] rounded-none border-0 bg-transparent p-6 text-start text-[1rem] leading-[1.6] text-muted shadow-none before:block before:shrink-0 before:grow-4 before:basis-0 before:content-[''] after:block after:shrink-0 after:grow-6 after:basis-0 after:content-['']"
+      >
+        <p id="initial-loading-status" className="m-0 shrink-0 text-[1rem] leading-[1.6] text-muted">
+          {statusText}
+        </p>
+        <details
+          id="initial-loading-recovery"
+          open={recoveryOpen}
+          onToggle={e => setRecoveryOpen(e.currentTarget.open)}
+          className="mt-3 max-w-none shrink-0 rounded-none border-0 bg-transparent p-0 text-start text-[1rem] leading-[1.6] text-muted"
+        >
+          <summary className="cursor-pointer text-muted">加载一直未完成？查看恢复说明</summary>
+          <p className="m-0">请先确认网络可用，再检查并准备完整的网页更新。</p>
+          <button
+            id="initial-cache-retry"
+            className="ui-button ui-button--secondary ui-button--md"
+            type="button"
+            hidden={pwaState.status === "unsupported"}
+            disabled={retryDisabled}
+            onClick={() => void retryCache()}
+          >
+            {resolvePwaRetryLabel(pwaState.status)}
+          </button>
+          <p className="m-0">新版准备完成后，请关闭此网站的所有页面，再从原地址重新打开；普通刷新可能仍使用原有页面缓存。</p>
+          <p className="m-0">
+            如果检查按钮未出现或重试仍失败，请<a href="/cache-recovery.html">打开独立恢复页</a>。恢复页保留本浏览器的授权和草稿，不会强制刷新其他页面。
+          </p>
+        </details>
+      </main>
+    </div>
+  );
+}
+
+// 按 v0.1.3 基线还原（UIP-0029/0030/0062）：420px 宽透明无框无圆角块级主容器（.pair-panel），标题区下边距 28px（<=520px 或矮屏 <=620px 收缩为 24px / 1.75rem）。
+function LoginPanel({ description, children }: { readonly description?: string; readonly children: ReactNode }) {
+  return (
+    <main className="mx-auto block w-full max-w-[420px] shrink-0 rounded-none border-0 bg-transparent p-0 shadow-none">
+      <header className="mb-7 flex flex-col gap-2.5 [@media(max-width:520px),(max-height:620px)]:mb-6">
+        <div className="flex w-max max-w-full min-w-0 items-center justify-start gap-3">
           {/* 产品规范：Harness 登录页固定使用深色主版 SVG（不随浅/深主题切换），预设 40×40 防止布局偏移 */}
-          <img src="/icons/elves-logo.svg" alt="" width={40} height={40} className="h-10 w-10 shrink-0 rounded-[10px] select-none" />
-          <h1 className="m-0 text-[2rem] max-[520px]:text-[1.75rem] font-semibold leading-[1.3] tracking-[-0.01em] text-fg">Elves</h1>
+          <img src="/icons/elves-logo.svg" alt="" width={40} height={40} className="brand-mark h-10 w-10 flex-none object-contain select-none" />
+          <h1 className="m-0 min-w-0 max-w-full text-[2rem] leading-[1.18] font-semibold [overflow-wrap:anywhere] text-fg [@media(max-width:520px),(max-height:620px)]:text-[1.75rem]">
+            Elves
+          </h1>
         </div>
-        {description ? <p className="m-0 text-[length:var(--font-size,14px)] leading-[1.5] text-muted">{description}</p> : null}
+        {description ? <p className="m-0 text-left text-[0.92857rem] leading-[1.65] text-muted">{description}</p> : null}
       </header>
       {children}
     </main>
@@ -63,8 +194,9 @@ function useLoginSettingsMobileOverlay(isAndroidContainer: boolean): boolean {
 }
 
 /**
- * 登录页离线设置开关与手机滑入 / 滑出过渡（对齐基线 login.js:494-535）：
+ * 登录页离线设置开关与手机滑入 / 滑出过渡（对齐基线 login.js:396-413）：
  * 用户要求手机端进入设置 220ms 滑入期间登录页保持可见（inert），滑入结束后再隐藏；返回滑出开始时立即恢复登录页可见，避免露出空白。
+ * 手机端开启 prefers-reduced-motion: reduce 时同步按基线立即隐藏底层登录页。
  */
 function useLoginOfflineSettings(isAndroidContainer: boolean, settingsBtnRef: RefObject<HTMLButtonElement | null>) {
   const [open, setOpen] = useState(false);
@@ -73,7 +205,8 @@ function useLoginOfflineSettings(isAndroidContainer: boolean, settingsBtnRef: Re
   const { beginEnter, settle } = stage;
   const openSettings = useCallback(() => {
     setOpen(true);
-    if (mobile) beginEnter();
+    const reducedMotion = typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches === true;
+    if (mobile && !reducedMotion) beginEnter();
     else settle();
   }, [beginEnter, mobile, settle]);
   const closeSettings = useCallback(() => {
@@ -84,10 +217,226 @@ function useLoginOfflineSettings(isAndroidContainer: boolean, settingsBtnRef: Re
   return { open, mobile, stage, openSettings, closeSettings, loginHidden: open && stage.transition === null };
 }
 
+interface NativeInitRecoveryViewProps {
+  readonly recovering: boolean;
+  readonly errText: string;
+  readonly retryLoading: boolean;
+  readonly onRetry: () => void;
+  readonly className?: string;
+}
+
+/**
+ * 本机客户端初始化失败 / 授权恢复视图（对齐基线 login.js:426-449 与 style.css:941-965）：
+ * 严禁展示远程访问密钥或远程地址表单；仅展示 420px 透明无框面板、居中错误说明与 46px 满宽「重试本机连接」按钮。
+ */
+function NativeInitRecoveryView({ recovering, errText, retryLoading, onRetry, className }: NativeInitRecoveryViewProps) {
+  return (
+    <div data-slot="elves-native-init-screen" className={cn(PAIR_PAGE_CLASS, className)}>
+      <LoginPanel>
+        {recovering ? (
+          // 按 v0.1.3 基线还原（UIP-0031/0063）：本机恢复中状态文案 0.78571rem / 1.6 居中展示，无额外 Spinner。
+          <p role="status" className="mt-2 mb-0 min-h-[1.6em] text-center text-[0.78571rem] leading-[1.6] text-muted">
+            正在恢复本机会话…
+          </p>
+        ) : (
+          // 按 v0.1.3 基线还原（UIP-0031/0063）：错误说明文案 0.78571rem（11px）/ line-height 1.6（17.6px）/ text-align center。
+          <p role="alert" className="mt-2 mb-0 min-h-[1.6em] whitespace-pre-wrap text-center text-[0.78571rem] leading-[1.6] text-danger">
+            {errText || "本机工作区初始化未完成，请重试。"}
+          </p>
+        )}
+        {!recovering ? (
+          // 按 v0.1.3 基线还原（UIP-0032/0033/0064）：重试按钮满宽 420px、min-height 46px、margin-top 18px、font-weight 600、文案「重试本机连接」；文字色沿用主题 var(--button-text)（保留 UIP-0034）。
+          <Button
+            variant="primary"
+            size="lg"
+            title="重试本机连接"
+            aria-label="重试本机连接"
+            loading={retryLoading}
+            onClick={onRetry}
+            className="mt-[18px] flex h-auto min-h-[46px] w-full gap-2 font-semibold"
+          >
+            重试本机连接
+          </Button>
+        ) : null}
+        <p className="my-[1em] text-[1rem] text-muted">Elves 独立客户端无需输入访问密钥。</p>
+      </LoginPanel>
+    </div>
+  );
+}
+
+interface RemoteReconnectPanelProps {
+  readonly errorMessage: string;
+  readonly busyAction: "retry" | "logout" | null;
+  readonly onRetry: () => void;
+  readonly onRequestLogout?: () => void;
+}
+
+function RemoteReconnectPanel({ errorMessage, busyAction, onRetry, onRequestLogout }: RemoteReconnectPanelProps) {
+  return (
+    <LoginPanel description="当前无法连接远程服务。">
+      <p role="alert" className="mt-2 mb-0 min-h-[1.6em] whitespace-pre-wrap text-center text-[0.78571rem] leading-[1.6] text-danger">
+        {errorMessage || "无法连接服务，请检查网络和远程访问地址后重试。"}
+      </p>
+      <Button
+        variant="primary"
+        size="lg"
+        loading={busyAction === "retry"}
+        onClick={onRetry}
+        className="mt-[18px] flex h-auto min-h-[46px] w-full gap-2 font-semibold"
+      >
+        {busyAction === "retry" ? "正在重试…" : "重新连接"}
+      </Button>
+      {onRequestLogout ? (
+        <Button variant="secondary" size="lg" disabled={busyAction !== null} onClick={onRequestLogout} className="mt-2.5 h-auto min-h-[46px] w-full">
+          退出
+        </Button>
+      ) : null}
+      <p role="status" className="mt-2 mb-0 min-h-[1.6em] text-center text-[0.78571rem] leading-[1.6] text-muted">
+        设备授权仍保留，恢复连接后会继续打开会话。
+      </p>
+    </LoginPanel>
+  );
+}
+
+interface RemoteAccessKeyPanelProps {
+  readonly authState: AuthControllerState;
+  readonly accessKey: string;
+  readonly keyVisible: boolean;
+  readonly fieldError: string;
+  readonly effectiveError: string;
+  readonly submitLabel: string;
+  readonly isLocked: boolean;
+  readonly isAuthenticating: boolean;
+  readonly isChecking: boolean;
+  readonly keyInputRef: RefObject<HTMLInputElement | null>;
+  readonly settingsBtnRef: RefObject<HTMLButtonElement | null>;
+  readonly onChangeKey: (value: string) => void;
+  readonly onTrimKey: () => void;
+  readonly onToggleKeyVisible: () => void;
+  readonly onPasteKey: (event: ClipboardEvent<HTMLInputElement>) => void;
+  readonly onSubmit: (event: FormEvent<HTMLFormElement>) => void;
+  readonly onOpenSettings: () => void;
+}
+
+function RemoteAccessKeyPanel({
+  authState,
+  accessKey,
+  keyVisible,
+  fieldError,
+  effectiveError,
+  submitLabel,
+  isLocked,
+  isAuthenticating,
+  isChecking,
+  keyInputRef,
+  settingsBtnRef,
+  onChangeKey,
+  onTrimKey,
+  onToggleKeyVisible,
+  onPasteKey,
+  onSubmit,
+  onOpenSettings,
+}: RemoteAccessKeyPanelProps) {
+  return (
+    <LoginPanel description="输入访问密钥，继续使用你的会话。">
+      <form noValidate aria-busy={isAuthenticating || isChecking} onSubmit={onSubmit} className="m-0 grid gap-0">
+        <label htmlFor="elves-access-key" className="mb-2 text-[0.85714rem] leading-[1.5] font-medium text-fg">
+          访问密钥
+        </label>
+        <ActionInput
+          ref={keyInputRef}
+          id="elves-access-key"
+          size="lg"
+          type={keyVisible ? "text" : "password"}
+          placeholder={authState.authenticated ? "密钥已验证" : "粘贴或输入访问密钥"}
+          value={accessKey}
+          readOnly={isAuthenticating}
+          disabled={authState.authenticated || isLocked}
+          invalid={!isLocked && Boolean(fieldError || authState.errorMessage)}
+          autoComplete="off"
+          autoCapitalize="off"
+          autoCorrect="off"
+          spellCheck={false}
+          enterKeyHint="go"
+          aria-describedby="elves-login-hint"
+          className="h-[50px] min-h-[50px] bg-[var(--bg)] text-[length:var(--control-font-size-lg,14px)] [--ui-control-pad-x:13px]"
+          inputClassName="text-[length:var(--control-font-size-lg,14px)] leading-[1.5]"
+          onChange={e => onChangeKey(e.target.value)}
+          onBlur={onTrimKey}
+          onPaste={onPasteKey}
+          onKeyDown={e => {
+            if (e.key === "Enter" && (e.nativeEvent.isComposing || e.keyCode === 229)) e.preventDefault();
+          }}
+          actions={
+            <ActionInputButton
+              label={keyVisible ? "隐藏密钥" : "显示密钥"}
+              aria-controls="elves-access-key"
+              disabled={isAuthenticating || authState.authenticated || isLocked || !accessKey}
+              className="min-w-[44px] focus-visible:before:h-7 focus-visible:before:w-7"
+              onClick={onToggleKeyVisible}
+            >
+              {/* 对齐 6072e9be6 features.css:353：登录页密钥显隐按钮图标固定 20×20px。 */}
+              <Icon name={keyVisible ? "eyeOff" : "eye"} size={20} />
+            </ActionInputButton>
+          }
+        />
+        <p
+          id="elves-login-hint"
+          aria-live="polite"
+          aria-atomic="true"
+          hidden={!effectiveError}
+          className={cn("mt-[7px] mb-0 text-[0.78571rem] leading-[1.6]", effectiveError ? "whitespace-pre-wrap text-danger" : "text-muted")}
+        >
+          {effectiveError}
+        </p>
+        <Button
+          id="elves-login-submit"
+          variant="primary"
+          size="lg"
+          type="submit"
+          loading={isAuthenticating || isChecking}
+          disabled={isAuthenticating || isChecking || isLocked || (!authState.authenticated && !accessKey.trim())}
+          className="mt-[18px] flex h-auto min-h-[46px] w-full gap-2 font-semibold"
+        >
+          {submitLabel}
+        </Button>
+      </form>
+      <details className="group mt-[30px] border-y border-line [@media(max-width:520px),(max-height:620px)]:mt-6">
+        {/* 对齐 6072e9be6 features.css:366-369：隐藏默认三角，右侧显示 16px 展开旋转箭头。 */}
+        <summary className="flex min-h-[44px] cursor-pointer list-none items-center justify-between gap-3 select-none text-[0.85714rem] leading-[1.5] text-muted [&::-webkit-details-marker]:hidden">
+          <span>在哪里获取访问密钥？</span>
+          <Icon
+            name="chevronDown"
+            size={16}
+            className="shrink-0 text-muted transition-transform duration-150 group-open:rotate-180 motion-reduce:transition-none"
+          />
+        </summary>
+        <p className="m-0 pt-0 pr-[26px] pb-[14px] pl-0 text-[0.78571rem] leading-[1.7] text-muted">
+          访问密钥由 Elves 的「远程会话」页面设置，请使用设置时保存的密钥。它不是 OpenAI API Key。
+        </p>
+      </details>
+      <footer className="mt-[18px] flex items-center justify-between gap-[18px]">
+        <small className="block max-w-[30ch] text-[0.75rem] leading-[1.65] text-muted">密钥勿外传</small>
+        <Button
+          ref={settingsBtnRef}
+          variant="text"
+          size="sm"
+          // 对齐 6072e9be6 features.css:375：底部设置按钮图标随按钮文字 1em 等大缩放。
+          leadingIcon={<Icon name="settings" size="1em" />}
+          onClick={onOpenSettings}
+          className="flex h-auto min-h-[44px] shrink-0 items-center gap-[5px] border-0 p-2 text-[0.78571rem] text-muted hover:text-fg"
+        >
+          设置
+        </Button>
+      </footer>
+    </LoginPanel>
+  );
+}
+
 /**
  * Elves 登录与连接恢复根视图：
- * - 桌面本机端（isDesktopClient）严格禁止展示远程访问密钥或远程地址表单，仅在初始化/恢复失败时展示具体原因与「重试」；
- * - 网页 / PWA / Android 未授权时展示访问密钥输入、锁定态轮询与离线「设置」（SettingsPage fromLogin={true}），返回保留原表单状态。
+ * - 桌面本机端（isDesktopClient）严格禁止展示远程访问密钥或远程地址表单，首屏加载阶段展示基线 4:6 静态加载与恢复说明页，初始化/恢复失败时展示具体原因与「重试本机连接」；
+ * - 网页 / PWA / Android 首屏连接检查阶段展示同款加载与缓存恢复说明，未授权时展示访问密钥输入、锁定态轮询与离线「设置」（SettingsPage fromLogin={true}），返回保留原表单状态。
  */
 export function LoginScreen({
   authState,
@@ -200,157 +549,76 @@ export function LoginScreen({
     await fn().finally(() => setBusyAction(null));
   };
 
-  // 桌面本机客户端：严禁显示远程登录页；仅展示本机连接中或初始化失败与「重试」按钮
+  // 桌面本机客户端：严禁显示远程登录页；首屏检查阶段还原基线静态加载与恢复说明页，初始化/恢复失败时展示具体原因与「重试本机连接」按钮
   if (isNative) {
-    const busy = isChecking || busyAction === "retry";
     const errText = authState.errorMessage || (authState.phase === "connection_error" ? "无法连接本机工作区服务，请重试。" : "");
+    const isInitialBootLoading = (authState.phase === "idle" || authState.phase === "checking") && !errText && busyAction !== "retry";
+    if (isInitialBootLoading) {
+      return <InitialLoadingView slotName="elves-native-init-screen" settingsRuntimeBridge={settingsRuntimeBridge} className={className} />;
+    }
+    const recovering = (authState.phase === "recovering" || busyAction === "retry") && !errText;
     return (
-      <div
-        data-slot="elves-native-init-screen"
-        className={cn("flex h-full min-h-screen w-full items-center justify-center bg-[var(--bg)] px-4 py-8 text-[var(--text)]", className)}
-      >
-        <LoginCard>
-          {busy && !errText ? (
-            <div role="status" className="flex items-center gap-2.5 text-[length:var(--font-size,14px)] text-muted">
-              <Spinner size={16} />
-              <span>{authState.phase === "recovering" ? "正在恢复本机会话…" : "正在连接本机工作区…"}</span>
-            </div>
-          ) : (
-            <p role="alert" className="m-0 text-[length:var(--font-size,14px)] leading-[1.55] text-danger-text">
-              {errText || "本机工作区初始化未完成，请重试。"}
-            </p>
-          )}
-          {!busy || errText ? (
-            <Button variant="primary" size="lg" loading={busy} onClick={() => void runBusy("retry", onRetryNative)} className="w-full">
-              {busy ? "正在重试…" : "重试"}
-            </Button>
-          ) : null}
-          <p className="m-0 text-[length:var(--control-font-size-sm,12px)] text-muted">Elves 独立客户端无需输入访问密钥。</p>
-        </LoginCard>
-      </div>
+      <NativeInitRecoveryView
+        recovering={recovering}
+        errText={errText}
+        retryLoading={busyAction === "retry"}
+        onRetry={() => void runBusy("retry", onRetryNative)}
+        className={className}
+      />
     );
+  }
+
+  // 网页 / PWA / Android 首屏连接检查阶段还原基线静态加载与缓存恢复说明（与桌面同根 RC-BOOT-SCREEN-REDESIGN）
+  const isRemoteInitialLoading =
+    !authState.authenticated && !authState.errorMessage && !settingsOpen && (authState.phase === "idle" || authState.phase === "checking");
+  if (isRemoteInitialLoading) {
+    return <InitialLoadingView slotName="elves-login-root" settingsRuntimeBridge={settingsRuntimeBridge} className={className} />;
   }
 
   const effectiveError = isLocked ? LOCKED_MESSAGE : fieldError || authState.errorMessage;
   const submitLabel = resolveSubmitLabel(isLocked, isAuthenticating, isChecking, authState.authenticated);
 
   return (
-    <div data-slot="elves-login-root" className={cn("relative flex h-full min-h-screen w-full bg-[var(--bg)] text-[var(--text)]", className)}>
+    <div data-slot="elves-login-root" className={cn("relative flex h-full min-h-dvh w-full bg-transparent text-[var(--text)]", className)}>
       <div
         hidden={offlineSettings.loginHidden}
         inert={settingsOpen ? true : undefined}
         aria-hidden={settingsOpen ? "true" : undefined}
-        className={cn("flex min-h-full w-full items-center justify-center px-4 py-8", offlineSettings.loginHidden ? "hidden" : "flex")}
+        className={cn(PAIR_PAGE_CLASS, offlineSettings.loginHidden ? "hidden" : "flex")}
       >
         {isRemoteReconnect ? (
-          <LoginCard description="当前无法连接远程服务。">
-            <p role="alert" className="m-0 text-[length:var(--font-size,14px)] leading-[1.55] text-danger-text">
-              {authState.errorMessage || "无法连接服务，请检查网络和远程访问地址后重试。"}
-            </p>
-            <div className="flex flex-col gap-2.5">
-              <Button variant="primary" size="lg" loading={busyAction === "retry"} onClick={() => void runBusy("retry", onRetryConnection)} className="w-full">
-                {busyAction === "retry" ? "正在重试…" : "重新连接"}
-              </Button>
-              {onLogout ? (
-                <Button variant="secondary" size="lg" disabled={busyAction !== null} onClick={() => setLogoutConfirmOpen(true)} className="w-full">
-                  退出
-                </Button>
-              ) : null}
-            </div>
-            <p role="status" className="m-0 text-[length:var(--control-font-size-sm,12px)] text-muted">
-              设备授权仍保留，恢复连接后会继续打开会话。
-            </p>
-          </LoginCard>
+          <RemoteReconnectPanel
+            errorMessage={authState.errorMessage}
+            busyAction={busyAction}
+            onRetry={() => void runBusy("retry", onRetryConnection)}
+            onRequestLogout={onLogout ? () => setLogoutConfirmOpen(true) : undefined}
+          />
         ) : (
-          <LoginCard description="输入访问密钥，继续使用你的会话。">
-            <form noValidate aria-busy={isAuthenticating || isChecking} onSubmit={e => void handleSubmit(e)} className="flex flex-col gap-3">
-              <label htmlFor="elves-access-key" className="text-[length:var(--control-font-size-md,13px)] font-medium text-fg">
-                访问密钥
-              </label>
-              <ActionInput
-                ref={keyInputRef}
-                id="elves-access-key"
-                size="lg"
-                type={keyVisible ? "text" : "password"}
-                placeholder={authState.authenticated ? "密钥已验证" : "粘贴或输入访问密钥"}
-                value={accessKey}
-                readOnly={isAuthenticating}
-                disabled={authState.authenticated || isLocked}
-                invalid={!isLocked && Boolean(fieldError || authState.errorMessage)}
-                autoComplete="off"
-                autoCapitalize="off"
-                autoCorrect="off"
-                spellCheck={false}
-                enterKeyHint="go"
-                aria-describedby="elves-login-hint"
-                onChange={e => {
-                  setAccessKey(e.target.value);
-                  setFieldError("");
-                }}
-                onBlur={() => setAccessKey(prev => prev.trim())}
-                onPaste={handleKeyPaste}
-                onKeyDown={e => {
-                  if (e.key === "Enter" && (e.nativeEvent.isComposing || e.keyCode === 229)) e.preventDefault();
-                }}
-                actions={
-                  <ActionInputButton
-                    label={keyVisible ? "隐藏密钥" : "显示密钥"}
-                    aria-controls="elves-access-key"
-                    disabled={isAuthenticating || authState.authenticated || isLocked || !accessKey}
-                    onClick={() => {
-                      setKeyVisible(prev => !prev);
-                      keyInputRef.current?.focus({ preventScroll: true });
-                    }}
-                  >
-                    {/* 对齐 6072e9be6 features.css:353：登录页密钥显隐按钮图标固定 20×20px。 */}
-                    <Icon name={keyVisible ? "eyeOff" : "eye"} size={20} />
-                  </ActionInputButton>
-                }
-              />
-              <p
-                id="elves-login-hint"
-                aria-live="polite"
-                aria-atomic="true"
-                hidden={!effectiveError}
-                className={cn("m-0 text-[length:var(--control-font-size-sm,12px)] leading-[1.5]", effectiveError ? "text-danger-text" : "text-muted")}
-              >
-                {effectiveError}
-              </p>
-              <Button
-                id="elves-login-submit"
-                variant="primary"
-                size="lg"
-                type="submit"
-                loading={isAuthenticating || isChecking}
-                disabled={isAuthenticating || isChecking || isLocked || (!authState.authenticated && !accessKey.trim())}
-                className="mt-1 w-full"
-              >
-                {submitLabel}
-              </Button>
-            </form>
-            <details className="group rounded-[10px] border border-line/80 bg-[var(--bg)]/60 px-3 py-2 text-[length:var(--control-font-size-sm,12px)] text-muted">
-              {/* 对齐 6072e9be6 features.css:366-369：隐藏默认三角，右侧显示 16px 展开旋转箭头。 */}
-              <summary className="flex cursor-pointer list-none items-center justify-between gap-2 select-none font-medium text-fg-secondary [&::-webkit-details-marker]:hidden">
-                <span>在哪里获取访问密钥？</span>
-                <Icon name="chevronDown" size={16} className="shrink-0 text-muted transition-transform duration-150 group-open:rotate-180" />
-              </summary>
-              <p className="mt-2 mb-0 leading-[1.55] text-muted">访问密钥由 Elves 的「远程会话」页面设置，请使用设置时保存的密钥。它不是 OpenAI API Key。</p>
-            </details>
-            <footer className="flex items-center justify-between border-t border-line/70 pt-3">
-              <small className="text-[length:var(--control-font-size-sm,12px)] text-muted">密钥勿外传</small>
-              <Button
-                ref={settingsBtnRef}
-                variant="ghost"
-                size="sm"
-                // 对齐 6072e9be6 features.css:375：底部设置按钮图标随按钮文字 1em 等大缩放。
-                leadingIcon={<Icon name="settings" size="1em" />}
-                onClick={offlineSettings.openSettings}
-                className="border-0 text-fg-secondary hover:bg-hover hover:text-fg"
-              >
-                设置
-              </Button>
-            </footer>
-          </LoginCard>
+          <RemoteAccessKeyPanel
+            authState={authState}
+            accessKey={accessKey}
+            keyVisible={keyVisible}
+            fieldError={fieldError}
+            effectiveError={effectiveError}
+            submitLabel={submitLabel}
+            isLocked={isLocked}
+            isAuthenticating={isAuthenticating}
+            isChecking={isChecking}
+            keyInputRef={keyInputRef}
+            settingsBtnRef={settingsBtnRef}
+            onChangeKey={value => {
+              setAccessKey(value);
+              setFieldError("");
+            }}
+            onTrimKey={() => setAccessKey(prev => prev.trim())}
+            onToggleKeyVisible={() => {
+              setKeyVisible(prev => !prev);
+              keyInputRef.current?.focus({ preventScroll: true });
+            }}
+            onPasteKey={handleKeyPaste}
+            onSubmit={e => void handleSubmit(e)}
+            onOpenSettings={offlineSettings.openSettings}
+          />
         )}
       </div>
 

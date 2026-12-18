@@ -63,17 +63,22 @@ export function useOpenInAppsPrefetch({
     inFlightRef.current.clear();
   }, []);
 
-  // 更换授权纪元时立即清缓存并中止所有预热请求
+  // 更换授权纪元时立即清缓存并中止所有预热请求；按 v0.1.3 基线还原（UIP-0003 / UIP-0237 / UIP-0299 / UIP-0305），
+  // 跳过首次挂载无意义重置且空缓存不写入新对象引用，避免在 pagehide / 重载链路中放大重渲染并触发 React #185。
+  const prevAuthEpochRef = useRef(authEpoch);
   useEffect(() => {
+    if (prevAuthEpochRef.current === authEpoch) return;
+    prevAuthEpochRef.current = authEpoch;
     cancelAllInFlight();
-    setCache({});
+    setCache(prev => (Object.keys(prev).length === 0 ? prev : {}));
   }, [authEpoch, cancelAllInFlight]);
 
   useEffect(() => () => cancelAllInFlight(), [cancelAllInFlight]);
 
   const loadNow = useCallback(
     (target: ReaderFileContextTarget) => {
-      if (!enabled || !onLoadOpenInApps) return;
+      // 对齐 v0.1.3 基线 local-files.js:225-233 与后端 fs_policy.rs:182：目录不支持文件级 /api/workspace/open-in-targets，禁止对目录发起预热避免无意义 422。
+      if (!enabled || !onLoadOpenInApps || target.kind === "directory") return;
       const key = buildOpenInTargetCacheKey(target);
       const existing = cacheRef.current[key];
       if (existing && (existing.status === "ready" || existing.status === "loading")) return;
@@ -116,7 +121,7 @@ export function useOpenInAppsPrefetch({
 
   const scheduleHoverPrefetch = useCallback(
     (target: ReaderFileContextTarget) => {
-      if (!enabled || !onLoadOpenInApps) return;
+      if (!enabled || !onLoadOpenInApps || target.kind === "directory") return;
       if (hoverTimerRef.current !== null) clearTimeout(hoverTimerRef.current);
       hoverTimerRef.current = setTimeout(() => {
         hoverTimerRef.current = null;
@@ -251,7 +256,7 @@ export function ReaderFileContextMenu({
       });
     }
 
-    if (allowDesktopHostActions && onOpenInApp) {
+    if (!isDir && allowDesktopHostActions && onOpenInApp) {
       const resolvedTargets = openInAppsEntry?.status === "ready" ? openInAppsEntry.targets : (openInApps ?? []);
       let submenuItems: ContextMenuItem[];
       if (openInAppsEntry?.status === "loading" && resolvedTargets.length === 0) {

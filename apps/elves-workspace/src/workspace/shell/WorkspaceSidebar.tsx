@@ -35,7 +35,12 @@ import {
 } from "react";
 import { prefersReducedMotion, waitForMotionEnd } from "../../../../../packages/elves-ui/src/lib/motion";
 import { DEFAULT_LEFT_PANEL_WIDTH_PX, type PanelPushController, type PanelSideSnapshot } from "../../engines/panel/index";
-import { type FlattenedSidebarProjectRow, type FlattenedSidebarThreadRow, VirtualizedSidebarList } from "../../engines/virtual/index";
+import {
+  type FlattenedSidebarProjectRow,
+  type FlattenedSidebarThreadRow,
+  type VirtualSidebarProjectGroup,
+  VirtualizedSidebarList,
+} from "../../engines/virtual/index";
 import type { WorkspaceInstanceSummary } from "../../stores/sessionStore";
 import {
   DEFAULT_RECENT_LIMIT,
@@ -74,7 +79,6 @@ import {
 import {
   buildPriorityHeaderMenuItems,
   buildProjectContextMenuItems,
-  buildProjectExpandMoreSentinel,
   buildThreadContextMenuItems,
   copySessionId,
   createSidebarSearchAutoCloseMachine,
@@ -84,7 +88,6 @@ import {
   type InstanceFilterValue,
   type MainNavRouteId,
   normalizeInstanceFilter,
-  parseProjectExpandMoreSentinel,
   type PrioritySortMode,
   type ProjectContextActionId,
   resolveInstanceDisplayName,
@@ -137,6 +140,8 @@ export interface WorkspaceSidebarProps {
   readonly searchQuery?: string;
   /** 侧栏当前是否可见/展开（折叠或切离会话页时立即静默关闭空搜索框） */
   readonly sidebarVisible?: boolean;
+  /** 侧栏自身展开/折叠状态（不随主导航切往设置/远程会话变化，专供桌面左推栏控制器驱动；未传时回退 sidebarVisible） */
+  readonly sidebarOpen?: boolean;
   /** 可选共享 Phase 1 OPT-025 推栏控制器，用于与右侧阅读面板同步协调左右推栏与独立锚点令牌 */
   readonly panelPushController?: PanelPushController;
   /** 侧栏当前是否以抽屉模式（<= 760px 或移动端）覆盖展示；抽屉态由外层抽屉过渡接管，不叠加桌面左推栏 */
@@ -155,6 +160,8 @@ export interface WorkspaceSidebarProps {
   readonly showPinnedInRecent?: boolean;
   /** 置顶分组排序模式（manual=保持服务端原序 | updated_at=按最近活动时间降序；未传时接入 sidebarStore） */
   readonly pinnedSort?: SidebarSortOrder;
+  /** 项目视图各项目内会话排序模式（默认 updated_at 降序混排；未传时接入 sidebarStore） */
+  readonly projectsSort?: SidebarSortOrder;
   /** 优先事项排序模式（default=加入顺序 | status=状态优先；未传时接入 sidebarStore） */
   readonly prioritySort?: PrioritySortMode;
   /** 优先事项一键清除/移出请求进行中 */
@@ -201,6 +208,8 @@ export interface WorkspaceSidebarProps {
   readonly canOpenInWindow?: boolean;
   /** 桌面本机端是否允许在资源管理器打开项目 */
   readonly canOpenInExplorer?: boolean;
+  /** 服务端下发的本机 File Explorer 原生彩色 PNG（data:image/png;base64,...），供项目右键「在资源管理器中打开」复用 */
+  readonly explorerIconFallback?: string | null;
   /** 桌面本机端是否允许在本地应用/资源管理器打开 */
   readonly canOpenInLocalApp?: boolean;
   /** 是否在侧栏底部挂载移动端双按钮栏（仅非桌面端生效） */
@@ -335,11 +344,12 @@ function buildThreadOpenInSubmenuBinding(params: {
   readonly scopeKey: string;
   readonly cache: OpenInTargetsCache;
   readonly staticTargets?: readonly OpenInTargetItem[];
+  readonly explorerIconFallback?: string | null;
   readonly onLoadTargets?: (thread: SidebarThreadEntry, signal?: AbortSignal) => Promise<readonly OpenInTargetItem[]>;
   readonly onOpenTarget?: (thread: SidebarThreadEntry, target: OpenInTargetItem) => void | Promise<void>;
   readonly onOpenLocalFallback?: (thread: SidebarThreadEntry) => void;
 }): Pick<Extract<ContextMenuItem, { id: string }>, "submenu" | "loadSubmenu" | "peekSubmenu" | "preloadSubmenu" | "submenuKey"> {
-  const { thread, scopeKey, cache, staticTargets, onLoadTargets, onOpenTarget, onOpenLocalFallback } = params;
+  const { thread, scopeKey, cache, staticTargets, explorerIconFallback, onLoadTargets, onOpenTarget, onOpenLocalFallback } = params;
 
   const mapTargetsToMenuItems = (rawTargets: readonly OpenInTargetItem[]): ContextMenuItem[] => {
     const filtered = filterOpenInTargetsForInstance(rawTargets, {
@@ -353,7 +363,7 @@ function buildThreadOpenInSubmenuBinding(params: {
     return filtered.map(target => ({
       id: `open-in-target-${target.target}`,
       label: target.label,
-      icon: renderOpenInTargetIcon(target, "size-[1em]"),
+      icon: renderOpenInTargetIcon(target, "size-[1em]", explorerIconFallback),
       disabled: target.disabled === true || (!onOpenTarget && !onOpenLocalFallback),
       onSelect: () => {
         if (onOpenTarget) void onOpenTarget(thread, target);
@@ -759,8 +769,9 @@ function SidebarToolbar({
   }, [searchClosing, searchControlRef]);
 
   return (
-    /* 对齐旧基线 layout.css:170-203 与 shell.js:157-160：由父级 .sidebar 提供 16px 12px 外边距；
-       顶栏 .sidebar-header 内边距 0 8px 16px（高 48px）、品牌 7px 间距 24px 行高、右侧 3 个按钮固定 28×32px 零间距，下方紧接 36px 恒高新建会话/搜索槽。 */
+    /* 对齐旧基线 layout.css:170-203 与 shell.js:157-160（2026-12-18 13:04 用户明确要求左侧会话列表触发按钮按原基线对齐主会话顶栏最左 #open-sidebar）：
+       由父级 workspace-sidebar-inner 提供 16px 12px 外边距；顶栏 .sidebar-header 内边距 0 8px 16px（高 48px）、品牌 7px 间距 24px 行高、
+       右侧 3 个按钮固定 28×32px 零间距，下方紧接 36px 恒高新建会话/搜索槽。 */
     <div className="flex shrink-0 flex-col" data-slot="sidebar-header-block">
       <div className="sidebar-header flex items-center justify-between gap-2 px-2 pb-4">
         <div className="sidebar-brand flex min-w-0 items-center gap-[7px]" data-slot="sidebar-brand">
@@ -788,7 +799,17 @@ function SidebarToolbar({
                   title={instanceSummary.label}
                   data-sidebar-instance-filter="true"
                   data-backend={instanceSummary.iconBackend}
-                  className={cn("relative h-8 min-h-8 w-7 min-w-7 border-0 p-0 hover:bg-hover hover:text-fg", instanceSummary.isAll ? "text-muted" : "text-fg")}
+                  // 按 v0.1.3 基线还原（UIP-0079 / UIP-0080）：实例筛选按钮悬停与菜单展开态背景恒透明 rgba(0, 0, 0, 0)，全部会话态图标维持 muted 色（rgba(212, 212, 212, 0.675)）不提亮，桌面与手机抽屉共用。
+                  className={cn(
+                    "relative h-8 min-h-8 w-7 min-w-7 border-0 p-0 hover:enabled:bg-transparent active:enabled:bg-transparent",
+                    instanceSummary.iconBackend === "claude"
+                      ? "text-[#d97757]"
+                      : instanceSummary.iconBackend === "antigravity"
+                        ? "text-[#3186ff]"
+                        : instanceSummary.iconBackend === "codex"
+                          ? "text-fg"
+                          : "text-muted",
+                  )}
                 >
                   <InstanceBackendIcon backend={instanceSummary.iconBackend} size={16} />
                   {instanceSummary.selectedCount > 1 ? (
@@ -822,17 +843,22 @@ function SidebarToolbar({
             </Button>
           </Tooltip>
 
-          <Tooltip content={searchOpen ? "收起标题筛选" : "筛选会话与项目标题"} side="bottom">
+          {/* 按 v0.1.3 基线还原（UIP-0069 / UIP-0087 / UIP-0088）：搜索切换按钮名称固定「搜索会话与项目」，常态/悬停/激活态背景透明 rgba(0, 0, 0, 0)，激活态（aria-pressed=true）图标色固定 #3076df（rgb(48, 118, 223)），桌面与手机抽屉共用。 */}
+          <Tooltip content="搜索会话与项目" side="bottom">
             <Button
               ref={searchToggleRef}
               variant="ghost"
               size="sm"
               iconOnly
-              aria-label="筛选会话与项目标题"
+              aria-label="搜索会话与项目"
+              aria-expanded={searchOpen}
               aria-pressed={searchOpen}
               data-sidebar-search-toggle="true"
               onClick={onToggleSearch}
-              className={cn("h-8 min-h-8 w-7 min-w-7 border-0 p-0 text-muted hover:bg-hover hover:text-fg", searchOpen && "bg-hover text-accent-text")}
+              className={cn(
+                "h-8 min-h-8 w-7 min-w-7 border-0 p-0 hover:enabled:bg-transparent active:enabled:bg-transparent",
+                searchOpen ? "text-[#3076df] hover:text-[#3076df]" : "text-muted hover:text-fg",
+              )}
             >
               <Icon name="search" size={16} />
             </Button>
@@ -850,12 +876,14 @@ function SidebarToolbar({
             inert={!searchOpen}
             className="w-full min-w-0"
           >
+            {/* 按 v0.1.3 基线还原（UIP-0089 / UIP-0090 / UIP-0091）：外框 36px（md、y=64、输入框 34px）与新建会话等高，无前置放大镜图标，占位符与无障碍名称固定「搜索会话与项目」，左右内边距默认 10px（360px～760px 线性收缩至 5px），保留 12px/1.4 紧凑字号。 */}
             <SearchInput
               ref={searchInputRef}
-              size="sm"
-              compact
-              aria-label="筛选会话或项目标题"
-              placeholder="筛选会话或项目标题…"
+              size="md"
+              showSearchIcon={false}
+              aria-label="搜索会话与项目"
+              placeholder="搜索会话与项目"
+              className="text-[length:var(--control-font-size-sm,12px)] leading-[1.4]"
               value={query}
               onValueChange={nextValue => {
                 onQueryChange(nextValue);
@@ -925,6 +953,7 @@ export function WorkspaceSidebar({
   instanceFilter,
   searchQuery,
   sidebarVisible = true,
+  sidebarOpen,
   panelPushController,
   drawerMode = false,
   isWideViewport = true,
@@ -934,6 +963,7 @@ export function WorkspaceSidebar({
   recentPriorityClearableIds: controlledClearableIds,
   showPinnedInRecent: controlledShowPinned,
   pinnedSort: controlledPinnedSort,
+  projectsSort: controlledProjectsSort,
   prioritySort: controlledPrioritySort,
   priorityClearing = false,
   canRemoveThreadFromPriority,
@@ -958,6 +988,7 @@ export function WorkspaceSidebar({
   isThreadBackendConnected,
   canOpenInWindow = false,
   canOpenInExplorer = false,
+  explorerIconFallback = null,
   canOpenInLocalApp = false,
   showMobileBottomNav = false,
   loggingOut = false,
@@ -1005,8 +1036,10 @@ export function WorkspaceSidebar({
   const storeViewMode = sidebarStore(state => state.viewMode);
   const storeShowPinned = sidebarStore(state => state.showPinned);
   const storePinnedSort = sidebarStore(state => state.pinnedSort);
+  const storeProjectsSort = sidebarStore(state => state.projectsSort);
   const storePrioritySort = sidebarStore(state => state.prioritySort);
   const storeRecentLimit = sidebarStore(state => state.recentLimit);
+  const storeProjectThreadLimit = sidebarStore(state => state.projectThreadLimit);
   const storeExpandedProjectLimits = sidebarStore(state => state.expandedProjectLimits);
   const storeCollapsedSectionIds = sidebarStore(state => state.collapsedSectionIds);
   const storeNextCursor = sidebarStore(state => state.nextCursor);
@@ -1024,10 +1057,14 @@ export function WorkspaceSidebar({
   const effectiveViewMode: SidebarViewMode = controlledViewMode ?? storeViewMode;
   const effectiveShowPinned = controlledShowPinned ?? storeShowPinned;
   const effectivePinnedSort: SidebarSortOrder = controlledPinnedSort ?? storePinnedSort;
+  const effectiveProjectsSort: SidebarSortOrder = controlledProjectsSort ?? storeProjectsSort;
   const effectivePrioritySort: PrioritySortMode = controlledPrioritySort ?? storePrioritySort;
   const effectiveNextCursor = controlledNextCursor !== undefined ? controlledNextCursor : storeNextCursor;
   const effectiveHasMore = controlledHasMore !== undefined ? controlledHasMore : storeHasMore;
   const effectiveLoadingMore = controlledLoadingMore !== undefined ? controlledLoadingMore : storeLoadingMore;
+  // 按 v0.1.3 基线还原（UIP-0092）：未传 projectThreadLimit prop 时接入 sidebarStore.projectThreadLimit（默认 5）。
+  const effectiveProjectThreadLimit =
+    typeof projectThreadLimit === "number" && Number.isInteger(projectThreadLimit) && projectThreadLimit > 0 ? projectThreadLimit : storeProjectThreadLimit;
   const effectiveExpandedProjectLimits = controlledExpandedProjectLimits ?? storeExpandedProjectLimits;
 
   const [uncontrolledCollapsed, setUncontrolledCollapsed] = useState<ReadonlySet<string>>(() => new Set());
@@ -1061,7 +1098,10 @@ export function WorkspaceSidebar({
     sidebarStore.getState().setSidebarPopupOpen(contextMenuOpen || priorityOptionsMenuOpen || instanceMenuOpen);
   }, [contextMenuOpen, instanceMenuOpen, priorityOptionsMenuOpen, sidebarStore]);
 
-  // 抽屉模式（含 <= 760px 桌面窄窗与移动端）由外层抽屉过渡接管，不叠加桌面左栏推栏控制器
+  // 抽屉模式（含 <= 760px 桌面窄窗与移动端）由外层抽屉过渡接管，不叠加桌面左栏推栏控制器；
+  // 用户要求（2026-12-18 15:09，对齐旧基线 main-navigation.js）：桌面左推栏仅由侧栏自身展开态 effectiveSidebarOpen 驱动，
+  // 切往设置/远程会话页仅隐藏外层 .workspace，不得借 sidebarVisible=false 误触发「收起再弹出」推栏动画。
+  const effectiveSidebarOpen = sidebarOpen ?? sidebarVisible;
   const activeLeftPushController = drawerMode ? undefined : panelPushController;
   const [leftPanelSnapshot, setLeftPanelSnapshot] = useState<PanelSideSnapshot | null>(() =>
     activeLeftPushController ? activeLeftPushController.getSideState("left") : null,
@@ -1070,7 +1110,7 @@ export function WorkspaceSidebar({
   const leftCommitRafRef = useRef<number | null>(null);
   const leftCommitRaf2Ref = useRef<number | null>(null);
   const leftActiveTokenRef = useRef<number | null>(null);
-  const prevSidebarVisibleRef = useRef<boolean>(sidebarVisible);
+  const prevSidebarOpenRef = useRef<boolean>(effectiveSidebarOpen);
   const prevLeftPushControllerRef = useRef<PanelPushController | undefined>(activeLeftPushController);
 
   // 订阅共享 panelPushController，桌面三列网格宿主触发 transitionend 收尾时同帧收敛本侧状态并清理兜底定时器
@@ -1093,7 +1133,7 @@ export function WorkspaceSidebar({
     const controllerSwitched = prevLeftPushControllerRef.current !== activeLeftPushController;
     prevLeftPushControllerRef.current = activeLeftPushController;
     if (!activeLeftPushController) {
-      prevSidebarVisibleRef.current = sidebarVisible;
+      prevSidebarOpenRef.current = effectiveSidebarOpen;
       setLeftPanelSnapshot(null);
       return;
     }
@@ -1109,14 +1149,21 @@ export function WorkspaceSidebar({
       clearTimeout(leftFallbackTimerRef.current);
       leftFallbackTimerRef.current = null;
     }
-    const visibleChanged = prevSidebarVisibleRef.current !== sidebarVisible;
-    prevSidebarVisibleRef.current = sidebarVisible;
-    // 跨响应式断点（抽屉 <-> 桌面推栏）时强制 0ms 瞬时收敛，避免拉宽窗口触发误动画
+    const openChanged = prevSidebarOpenRef.current !== effectiveSidebarOpen;
+    prevSidebarOpenRef.current = effectiveSidebarOpen;
+    // 跨响应式断点（抽屉 <-> 桌面推栏）时强制 0ms 瞬时收敛，避免拉宽窗口触发误动画；
+    // 桌面展开（从 hidden=true 切入）保留 twoPhase 双帧落位 0px 起点，收起（面板已在屏上展开）直接进入 closing 态同步滑出。
     const snap = controllerSwitched
-      ? activeLeftPushController.convergeInstant("left", "breakpoint", { open: sidebarVisible, widthPx: sidebarWidthPx })
-      : visibleChanged
-        ? activeLeftPushController.transition({ side: "left", open: sidebarVisible, widthPx: sidebarWidthPx, reason: "toggle", twoPhase: true })
-        : activeLeftPushController.convergeInstant("left", "resize", { open: sidebarVisible, widthPx: sidebarWidthPx });
+      ? activeLeftPushController.convergeInstant("left", "breakpoint", { open: effectiveSidebarOpen, widthPx: sidebarWidthPx })
+      : openChanged
+        ? activeLeftPushController.transition({
+            side: "left",
+            open: effectiveSidebarOpen,
+            widthPx: sidebarWidthPx,
+            reason: "toggle",
+            twoPhase: effectiveSidebarOpen,
+          })
+        : activeLeftPushController.convergeInstant("left", "resize", { open: effectiveSidebarOpen, widthPx: sidebarWidthPx });
     leftActiveTokenRef.current = snap.anchorToken;
     setLeftPanelSnapshot(snap);
 
@@ -1174,7 +1221,7 @@ export function WorkspaceSidebar({
         leftActiveTokenRef.current = null;
       }
     };
-  }, [activeLeftPushController, sidebarVisible, sidebarWidthPx]);
+  }, [activeLeftPushController, effectiveSidebarOpen, sidebarWidthPx]);
 
   const priorityThreadIdSet = useMemo(() => {
     if (controlledPriorityIds) return new Set(controlledPriorityIds);
@@ -1305,6 +1352,9 @@ export function WorkspaceSidebar({
         id: "all",
         label: "全部会话",
         icon: <InstanceBackendIcon backend="all" size={14} />,
+        // 按 v0.1.3 基线还原（UIP-0081）：实例多选筛选菜单项暴露 menuitemcheckbox 角色与 aria-checked 状态。
+        role: "menuitemcheckbox",
+        checkable: true,
         selected: isAllSelected,
         onSelect: () => {
           if (keepOpenOnMulti) keepInstanceMenuOpenRef.current = true;
@@ -1315,6 +1365,8 @@ export function WorkspaceSidebar({
         id: instance.id,
         label: resolveInstanceDisplayName(instance),
         icon: <InstanceBackendIcon backend={instance.backend} size={14} />,
+        role: "menuitemcheckbox" as const,
+        checkable: true,
         selected: !isAllSelected && effectiveInstanceFilter.includes(instance.id),
         keywords: [instance.id, instance.backend ?? "", instance.wslDistribution ?? ""].filter(Boolean),
         onSelect: () => {
@@ -1338,6 +1390,8 @@ export function WorkspaceSidebar({
       group: desc.group,
       label: desc.label,
       icon: mapActionIcon(desc.icon),
+      // 按 v0.1.3 基线还原（UIP-0086）：透传“置顶”menuitemcheckbox 与排序项 menuitemradio 角色及 aria-checked 状态。
+      role: desc.role,
       selected: desc.selected,
       disabled: desc.disabled,
       onSelect: () => {
@@ -1401,30 +1455,33 @@ export function WorkspaceSidebar({
         collapsedProjectIds: effectiveCollapsed,
         pinnedSectionCollapsed: effectivePinnedCollapsed,
         pinnedSort: effectivePinnedSort,
+        // 按 v0.1.3 基线还原（UIP-0094）：接入 projectsSort（默认 updated_at）按最近活动时间降序混排项目内会话，桌面与手机抽屉共用。
+        projectsSort: effectiveProjectsSort,
       }),
-    [effectiveCollapsed, effectiveInstanceFilter, effectivePinnedCollapsed, effectivePinnedSort, effectiveQuery, instances, liveGroups, livePinnedThreads],
+    [
+      effectiveCollapsed,
+      effectiveInstanceFilter,
+      effectivePinnedCollapsed,
+      effectivePinnedSort,
+      effectiveProjectsSort,
+      effectiveQuery,
+      instances,
+      liveGroups,
+      livePinnedThreads,
+    ],
   );
 
-  // 项目视图单组展开上限：仅在显式启用 projectThreadLimit 且无搜索词时截断并追加「显示更多会话」虚拟行
-  const virtualGroups = useMemo(() => {
-    const normalizedLimit =
-      typeof projectThreadLimit === "number" && Number.isInteger(projectThreadLimit) && projectThreadLimit > 0 ? projectThreadLimit : null;
-    if (normalizedLimit === null || effectiveQuery.trim().length > 0) {
-      return preparedTree.groups;
-    }
-    const pinnedSet = new Set(preparedTree.pinnedThreads.map(item => item.id));
-    return preparedTree.groups.map(group => {
-      const nonPinnedThreads = (group.threads ?? []).filter(t => !pinnedSet.has(t.id));
-      const limit = effectiveExpandedProjectLimits[group.id] ?? normalizedLimit;
-      if (nonPinnedThreads.length <= limit) return group;
-      const visible = nonPinnedThreads.slice(0, limit);
-      const hiddenCount = nonPinnedThreads.length - visible.length;
-      return {
-        ...group,
-        threads: [...visible, buildProjectExpandMoreSentinel(group.id, hiddenCount, nonPinnedThreads.length)],
-      };
-    });
-  }, [effectiveExpandedProjectLimits, effectiveQuery, preparedTree.groups, preparedTree.pinnedThreads, projectThreadLimit]);
+  // 按 v0.1.3 基线还原（UIP-0093 / list.js:1592-1593）：展开态空项目按「已移至置顶区 / 不符合实例筛选 / 暂无会话」三态区分占位文案。
+  const rawGroupsById = useMemo(() => new Map(liveGroups.map(group => [group.id, group])), [liveGroups]);
+  const visiblePinnedIdSet = useMemo(() => new Set(preparedTree.pinnedThreads.map(item => item.id)), [preparedTree.pinnedThreads]);
+  const resolveEmptyProjectHint = useCallback(
+    (group: VirtualSidebarProjectGroup): string => {
+      const rawThreads = rawGroupsById.get(group.id)?.threads ?? [];
+      if (rawThreads.length === 0) return "暂无会话";
+      return rawThreads.some(thread => visiblePinnedIdSet.has(thread.id)) ? "会话已移至置顶区" : "没有符合实例筛选的会话";
+    },
+    [rawGroupsById, visiblePinnedIdSet],
+  );
 
   // 最近视图优先事项状态排序与下沉保护结算
   const effectivePriorityIdsList = useMemo(() => {
@@ -1529,7 +1586,7 @@ export function WorkspaceSidebar({
 
   const handleExpandProject = useCallback(
     (projectId: string, totalCount: number) => {
-      const step = typeof projectThreadLimit === "number" && projectThreadLimit > 0 ? projectThreadLimit : 5;
+      const step = effectiveProjectThreadLimit > 0 ? effectiveProjectThreadLimit : 5;
       const currentLimit = effectiveExpandedProjectLimits[projectId] ?? step;
       const nextLimit = Math.min(totalCount, currentLimit + step);
       if (controlledExpandedProjectLimits === undefined) {
@@ -1537,7 +1594,7 @@ export function WorkspaceSidebar({
       }
       onExpandProjectLimit?.(projectId, nextLimit);
     },
-    [controlledExpandedProjectLimits, effectiveExpandedProjectLimits, onExpandProjectLimit, projectThreadLimit, sidebarStore],
+    [controlledExpandedProjectLimits, effectiveExpandedProjectLimits, effectiveProjectThreadLimit, onExpandProjectLimit, sidebarStore],
   );
 
   const dispatchProjectAction = useCallback(
@@ -1625,18 +1682,25 @@ export function WorkspaceSidebar({
   const contextMenuItems = useMemo<ContextMenuItem[]>(() => {
     if (!contextMenuTarget) return [];
     if (contextMenuTarget.kind === "project") {
+      const openInExplorerAvailable = canOpenInExplorer || Boolean(onOpenProjectInExplorer);
+      const projectHasDirectory = Boolean((contextMenuTarget.project.cwd ?? contextMenuTarget.project.path)?.trim());
       return buildProjectContextMenuItems({
         pinned: contextMenuTarget.project.pinned,
         platform,
-        canOpenInExplorer: canOpenInExplorer || Boolean(onOpenProjectInExplorer),
-        canOpenInLocalApp,
+        canOpenInExplorer: openInExplorerAvailable,
+        openInExplorerDisabled: openInExplorerAvailable && !projectHasDirectory,
+        // 按 v0.1.3 基线还原（UIP-0099 / UIP-0100）：本机桌面项目右键第 3 项统一渲染「在资源管理器中打开」与 13×13px 彩色 File Explorer PNG，避免回落为「在本地应用打开」。
+        canOpenInLocalApp: openInExplorerAvailable ? false : canOpenInLocalApp,
         canRefreshProject: Boolean(onRefreshProject),
         canAddFolder: Boolean(onAddFolder),
         readOnly: readOnly || anyBackendConnected === false,
       }).map(desc => ({
         id: desc.id,
         label: desc.label,
-        icon: mapActionIcon(desc.icon),
+        icon:
+          desc.id === "open-in-explorer"
+            ? renderOpenInTargetIcon({ target: "fileManager", label: "File Explorer" }, "size-[1em]", explorerIconFallback)
+            : mapActionIcon(desc.icon),
         disabled: desc.disabled || (desc.id === "remove-project" && !onRemoveProject),
         danger: desc.danger,
         separatorBefore: desc.separatorBefore,
@@ -1686,6 +1750,7 @@ export function WorkspaceSidebar({
           scopeKey: storeScope,
           cache: openInTargetsCacheRef.current as OpenInTargetsCache,
           staticTargets: threadOpenInTargets,
+          explorerIconFallback,
           onLoadTargets: onLoadThreadOpenInTargets,
           onOpenTarget: onOpenThreadInTarget,
           onOpenLocalFallback: onOpenThreadInLocalApp,
@@ -1731,6 +1796,7 @@ export function WorkspaceSidebar({
     dispatchProjectAction,
     dispatchThreadAction,
     effectiveCanOpenInWindow,
+    explorerIconFallback,
     getThreadDeletion,
     isThreadBackendConnected,
     onAddFolder,
@@ -1806,7 +1872,9 @@ export function WorkspaceSidebar({
               openMenuAt({ x: Math.round(rect.right), y: Math.round(rect.bottom) });
             }}
             className={cn(
-              "elves-focus-ring mr-[1px] inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--radius-control,8px)] border-0 bg-transparent p-0 text-muted transition-opacity duration-150 hover:bg-hover hover:text-fg focus-visible:opacity-100 disabled:cursor-not-allowed disabled:opacity-45",
+              // 按 v0.1.3 基线还原（UIP-0074 / UIP-0123）：项目分组标题行“…”图标继承主前景色 text-fg（深色 rgb(212, 212, 212)），
+              // 右外边距还原为 2px（mr-[2px]，桌面 16px 图标 x=293px），移动端常显分支（showRowMenuAlways / max-[760px] / hover:none）同步对齐。
+              "elves-focus-ring mr-[2px] inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--radius-control,8px)] border-0 bg-transparent p-0 text-fg transition-opacity duration-150 hover:bg-hover focus-visible:opacity-100 disabled:cursor-not-allowed disabled:opacity-45",
               showRowMenuAlways || isProjectMenuOpen
                 ? "opacity-100"
                 : "opacity-0 group-hover/project:opacity-100 max-[760px]:opacity-100 [@media(hover:none)]:opacity-100",
@@ -1824,24 +1892,6 @@ export function WorkspaceSidebar({
   const renderThreadRow = useCallback(
     (row: FlattenedSidebarThreadRow) => {
       const thread = row.thread as SidebarThreadEntry;
-      const expandMoreMeta = parseProjectExpandMoreSentinel(thread);
-      if (expandMoreMeta) {
-        return (
-          <button
-            type="button"
-            data-project-expand-more={expandMoreMeta.projectId}
-            onClick={event => {
-              event.preventDefault();
-              event.stopPropagation();
-              handleExpandProject(expandMoreMeta.projectId, expandMoreMeta.totalCount);
-            }}
-            className="elves-focus-ring flex w-full cursor-pointer items-center gap-1 border-0 bg-transparent p-0 text-left text-[length:var(--menu-description-font-size,11px)] font-medium text-muted hover:text-fg"
-          >
-            <span>显示更多会话（还有 {expandMoreMeta.hiddenCount} 条）</span>
-          </button>
-        );
-      }
-
       const rowKey = `thread:${row.projectId ?? "pinned"}:${thread.id}`;
       const status = resolveSessionStatus(thread);
       const deletion = getThreadDeletion(thread.id);
@@ -1892,7 +1942,6 @@ export function WorkspaceSidebar({
       contextMenuOpen,
       contextMenuTarget,
       getThreadDeletion,
-      handleExpandProject,
       handleRowPointerDown,
       openThreadContextMenu,
       rowMenuDisabled,
@@ -1903,40 +1952,19 @@ export function WorkspaceSidebar({
 
   const hasActiveFilter = effectiveViewMode === "recent" ? recentView.hasActiveFilter : preparedTree.hasActiveFilter;
 
-  const emptyStateNode = hasActiveFilter ? (
-    <div className="p-2.5">
-      <StateBlock
-        kind="no-results"
-        density="compact"
-        title="未找到匹配的会话"
-        description="尝试调整标题关键词或会话实例筛选条件。"
-        actions={
-          <Button variant="secondary" size="sm" compact onClick={handleClearFilters}>
-            清除筛选
-          </Button>
-        }
-      />
-    </div>
-  ) : (
-    <div className="p-2.5">
-      <StateBlock
-        kind="empty"
-        density="compact"
-        title="暂无会话"
-        description="创建新会话或添加工作区项目即可开始。"
-        actions={
-          onNewSession ? (
-            <Button variant="primary" size="sm" compact onClick={onNewSession}>
-              新建会话
-            </Button>
-          ) : undefined
-        }
-      />
-    </div>
+  // 用户要求（2026-12-18 15:30，按 v0.1.3 基线 features/sidebar/list.js:1786 & style.css:994 还原）：
+  // 全部无会话与搜索/筛选无匹配均使用极简纯文字 <p class="empty-project">，无 StateBlock 卡片框、无点阵底纹与重复按钮（padding 7px 24px、0.78571rem 次要灰字）。
+  const emptyStateNode = (
+    <p
+      data-role="sidebar-empty-hint"
+      className="empty-project m-0 block select-none [-webkit-user-select:none] px-6 py-[7px] text-[0.78571rem] leading-normal text-muted"
+    >
+      {hasActiveFilter ? "没有匹配的会话或项目" : "暂无最近会话"}
+    </p>
   );
 
   const isLeftPushManaged = Boolean(activeLeftPushController && leftPanelSnapshot);
-  const isLeftPushVisible = !isLeftPushManaged || sidebarVisible || leftPanelSnapshot?.open === true || leftPanelSnapshot?.isTransitioning === true;
+  const isLeftPushVisible = !isLeftPushManaged || effectiveSidebarOpen || leftPanelSnapshot?.open === true || leftPanelSnapshot?.isTransitioning === true;
   const leftLockedInnerWidth = leftPanelSnapshot?.lockedInnerWidthPx ?? sidebarWidthPx;
   const projectsSectionCollapsed = collapsedSectionSet.has("project:projects");
 
@@ -1972,11 +2000,20 @@ export function WorkspaceSidebar({
     return undefined;
   }, [sidebarVisible, effectiveViewMode, loading, error]);
 
+  // 按 v0.1.3 基线还原（UIP-0097 / UIP-0102）：右键菜单容器无障碍名称携带目标标题（「<项目名> 的项目菜单」/「<会话标题> 的会话菜单」），桌面与手机长按共用。
+  const contextMenuAriaLabel =
+    contextMenuTarget?.kind === "project"
+      ? `${contextMenuTarget.project.name?.trim() || contextMenuTarget.project.id} 的项目菜单`
+      : contextMenuTarget?.kind === "thread"
+        ? `${contextMenuTarget.thread.title?.trim() || contextMenuTarget.thread.id} 的会话菜单`
+        : "会话操作菜单";
+
   return (
     <aside
       ref={sidebarPanelRef}
       id="session-sidebar"
-      aria-label="会话与项目侧栏"
+      // 按 v0.1.3 基线还原（UIP-0068）：左侧栏容器无障碍名称统一为「会话侧边栏」，桌面与手机抽屉共用。
+      aria-label="会话侧边栏"
       data-slot="workspace-sidebar"
       data-workspace-sidebar="true"
       data-sidebar-visible={sidebarVisible ? "true" : "false"}
@@ -2008,7 +2045,7 @@ export function WorkspaceSidebar({
         data-role="workspace-sidebar-inner"
         style={isLeftPushManaged ? { width: `${Math.max(0, leftLockedInnerWidth - 1)}px`, minWidth: `${Math.max(0, leftLockedInnerWidth - 1)}px` } : undefined}
         className={cn(
-          // 对齐 6072e9be6 layout.css:163：桌面与移动端统一顶部 16px 安全留白、左右 12px 内边距，不再因悬浮收起按钮压扁顶栏。
+          // 对齐旧基线 layout.css:163,305：统一顶部 16px、左右 12px 内边距；移动端底栏启用时底部内边距归零由底栏独占。
           "flex h-full min-h-0 w-full flex-1 flex-col pt-[calc(16px+var(--safe-area-top,0px))] pr-[12px] pl-[calc(12px+var(--safe-area-left,0px))]",
           showMobileBottomNav ? "pb-0" : "pb-[12px]",
         )}
@@ -2117,21 +2154,20 @@ export function WorkspaceSidebar({
               ) : (
                 <>
                   <VirtualizedSidebarList
-                    groups={virtualGroups}
+                    groups={preparedTree.groups}
                     pinnedThreads={preparedTree.pinnedThreads}
                     collapsedProjectIds={effectiveCollapsed}
                     pinnedSectionCollapsed={effectivePinnedCollapsed}
                     projectsSectionCollapsed={effectiveQuery.trim().length > 0 ? false : projectsSectionCollapsed}
+                    projectThreadLimit={effectiveQuery.trim().length > 0 ? null : effectiveProjectThreadLimit}
+                    expandedProjectLimits={effectiveExpandedProjectLimits}
+                    onExpandProjectLimit={handleExpandProject}
+                    emptyProjectHint={effectiveQuery.trim().length > 0 ? null : resolveEmptyProjectHint}
                     selectedThreadId={selectedThreadId}
                     activeProjectId={activeProjectId}
                     filter={{ keepEmptyProjects: true }}
                     onSelectThread={(thread, row) => {
                       const entry = thread as SidebarThreadEntry;
-                      const expandMoreMeta = parseProjectExpandMoreSentinel(entry);
-                      if (expandMoreMeta) {
-                        handleExpandProject(expandMoreMeta.projectId, expandMoreMeta.totalCount);
-                        return;
-                      }
                       const rowKey = `thread:${row.projectId ?? "pinned"}:${entry.id}`;
                       if (consumeSwallowedClick(rowKey)) return;
                       const deletion = getThreadDeletion(entry.id);
@@ -2188,7 +2224,7 @@ export function WorkspaceSidebar({
           }}
           isDesktopClient={platform === "desktop"}
           isAndroidContainer={platform === "android"}
-          ariaLabel={contextMenuTarget?.kind === "project" ? "项目操作菜单" : "会话操作菜单"}
+          ariaLabel={contextMenuAriaLabel}
         />
 
         {onSubmitRenameThread ? (

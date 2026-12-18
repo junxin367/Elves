@@ -412,6 +412,198 @@ function composerMetricsFee(value?: any): any {
   if (!isValidNonNegativeNumber(value)) return "—";
   return value > 0 && value < 0.005 ? "<$0.01" : composerMetricsUsd.format(value);
 }
+// 按 v0.1.3 基线还原（UIP-0168）：会话统计悬浮卡下半区 8 项性能与耗时展示顺序（对齐 baseline-src metrics.js:472）。
+export const COMPOSER_METRICS_TIMING_DISPLAY_ORDER = ["输出速度", "平均速度", "平均首字", "缓存命中", "本轮耗时", "模型耗时", "工具耗时", "压缩耗时"] as const;
+export function composerMetricsOrderTimings(timings?: ReadonlyArray<readonly [string, string | number]> | null): Array<[string, string]> {
+  const timingValues = new Map<string, string | number>(timings ?? []);
+  const ordered: Array<[string, string]> = [];
+  for (const label of COMPOSER_METRICS_TIMING_DISPLAY_ORDER) {
+    const value = timingValues.get(label);
+    if (typeof value === "string" ? value.trim().length > 0 : typeof value === "number" && Number.isFinite(value)) {
+      ordered.push([label, String(value)]);
+    }
+  }
+  return ordered;
+}
+// 按 v0.1.3 基线还原（UIP-0178）：单项与整卡无障碍朗读摘要（含模型名、精确 Token 数及费用，对齐 baseline-src metrics.js:435-496）。
+export function composerMetricsFieldAccessibleLabel(label: string, tokens: unknown, costUsd: unknown): string {
+  const tokenText = Number.isSafeInteger(tokens) ? formatExactTokenCount(tokens as number) : "—";
+  return `${label} ${tokenText} Token，费用 ${composerMetricsFee(costUsd)}`;
+}
+export function composerMetricsDetailAccessibleLabel(metrics?: any, hasTimings = false): string | null {
+  if (!metrics) return null;
+  let billing = metrics.billing;
+  if (!billing) {
+    const rows: Array<{ kind: string; tokens: number; costUsd: number | null }> = [];
+    if (
+      metrics.source !== "claude-native" &&
+      Number.isSafeInteger(metrics.inputTokens) &&
+      Number.isSafeInteger(metrics.cachedInputTokens) &&
+      metrics.cachedInputTokens <= metrics.inputTokens
+    ) {
+      rows.push({ kind: "input", tokens: metrics.inputTokens - metrics.cachedInputTokens, costUsd: null });
+    } else if (!metrics.source && Number.isSafeInteger(metrics.inputTokens) && !Number.isSafeInteger(metrics.cachedInputTokens)) {
+      rows.push({ kind: "input", tokens: metrics.inputTokens, costUsd: null });
+    }
+    if (Number.isSafeInteger(metrics.outputTokens)) {
+      rows.push({ kind: "output", tokens: metrics.outputTokens, costUsd: null });
+    }
+    if (Number.isSafeInteger(metrics.cachedInputTokens)) {
+      rows.push({ kind: "cacheRead", tokens: metrics.cachedInputTokens, costUsd: metrics.cachedInputTokens === 0 ? 0 : null });
+    }
+    billing = { models: [], rows, totalTokens: metrics.turnTokens, totalCostUsd: null, sessionTotalCostUsd: null };
+  }
+  const byKind = new Map<string, any>((Array.isArray(billing.rows) ? billing.rows : []).map((row: any) => [row.kind, row]));
+  const writes = ["cacheWrite5m", "cacheWrite1h", "cacheWrite"].map(kind => byKind.get(kind)).filter(row => row?.tokens > 0);
+  const write = writes.length
+    ? {
+        tokens: writes.reduce((sum: number, row: any) => sum + row.tokens, 0),
+        costUsd: writes.every((row: any) => isValidNonNegativeNumber(row.costUsd)) ? writes.reduce((sum: number, row: any) => sum + row.costUsd, 0) : null,
+      }
+    : null;
+  const read = byKind.get("cacheRead") ?? (metrics.cachedInputTokens === 0 ? { tokens: 0, costUsd: 0 } : null);
+  const fields: Array<[string, any]> = (
+    [
+      ["输入", byKind.get("input")],
+      ["输出", byKind.get("output")],
+      ["缓存读取", read],
+      ["缓存写入", write],
+    ] as Array<[string, any]>
+  ).filter(([, row]) => Boolean(row));
+  const totals: Array<[string, any]> = [];
+  if (Number.isSafeInteger(billing.totalTokens) && billing.totalTokens >= 0) {
+    totals.push(["本轮", { tokens: billing.totalTokens, costUsd: billing.totalCostUsd }]);
+  }
+  if (metrics.totalIncomplete !== true && Number.isSafeInteger(metrics.totalTokens) && metrics.totalTokens >= 0) {
+    totals.push(["累计", { tokens: metrics.totalTokens, costUsd: billing.sessionTotalCostUsd ?? null }]);
+  }
+  if (!fields.length && !totals.length && !hasTimings) return null;
+  const model = (Array.isArray(billing.models) ? billing.models.join(" / ") : "") || "Token 统计";
+  return [
+    model,
+    ...fields.map(([label, row]) => composerMetricsFieldAccessibleLabel(label, row?.tokens, row?.costUsd)),
+    ...totals.map(([label, row]) => composerMetricsFieldAccessibleLabel(label, row?.tokens, row?.costUsd)),
+  ].join("。");
+}
+// 按 v0.1.3 基线还原（UIP-0167 / baseline-src metrics.js:653-690）：
+// 按 metrics.turnId 匹配当前会话轮次记录，复用 composerMetricsTurnTimings 推导工具耗时与压缩耗时及计时来源标记，
+// 补齐 /api/read/sessionMetrics 未下发的 toolDurationMs / compactionDurationMs（桌面与手机共用）。
+export function enrichComposerMetricsWithTurnTimings<T extends Record<string, unknown>>(
+  snapshot: T | null | undefined,
+  turns?: ReadonlyArray<Record<string, unknown>> | null,
+):
+  | (T & {
+      readonly toolDurationMs?: number | null;
+      readonly toolObserved?: boolean;
+      readonly compactionDurationMs?: number | null;
+      readonly compactionObserved?: boolean;
+    })
+  | null {
+  if (!snapshot) return null;
+  const turnId = typeof snapshot.turnId === "string" && snapshot.turnId ? snapshot.turnId : "";
+  const sourceTurn = turnId && Array.isArray(turns) ? (turns.find(turn => turn && (turn.id === turnId || turn.turnId === turnId)) ?? null) : null;
+  if (!sourceTurn) return snapshot;
+  const derived = composerMetricsTurnTimings(sourceTurn, snapshot.source);
+  const hasDerivedTool = isValidNonNegativeNumber(derived?.tool);
+  const hasDerivedCompaction = isValidNonNegativeNumber(derived?.compaction);
+  if (!hasDerivedTool && !hasDerivedCompaction) return snapshot;
+  return {
+    ...snapshot,
+    toolDurationMs: hasDerivedTool ? derived.tool : isValidNonNegativeNumber(snapshot.toolDurationMs) ? (snapshot.toolDurationMs as number) : null,
+    toolObserved: hasDerivedTool ? Boolean(derived.toolObserved) : snapshot.toolObserved === true,
+    compactionDurationMs: hasDerivedCompaction
+      ? derived.compaction
+      : isValidNonNegativeNumber(snapshot.compactionDurationMs)
+        ? (snapshot.compactionDurationMs as number)
+        : null,
+    compactionObserved: hasDerivedCompaction ? Boolean(derived.compactionObserved) : snapshot.compactionObserved === true,
+  };
+}
+// 按 v0.1.3 基线还原（UIP-0168/UIP-0178）：统一派生底栏统计分组、有序 8 项耗时列表与完整触发器无障碍摘要（桌面与手机共用）。
+export function buildComposerMetricsPresentation(
+  snapshot: any,
+  {
+    activeTurnDurationMs = null,
+    cacheCountdown = null,
+  }: { readonly activeTurnDurationMs?: number | null; readonly cacheCountdown?: { readonly label: string } | null } = {},
+): {
+  readonly barParts: string[];
+  readonly orderedTimings: Array<[string, string]>;
+  readonly modelDurationDetail: string | null;
+  readonly summaryAria: string;
+} | null {
+  if (!snapshot) return null;
+  const hasVisibleBarValue =
+    isValidNonNegativeNumber(snapshot.tokensPerSecond) ||
+    isValidNonNegativeNumber(snapshot.steps) ||
+    isValidNonNegativeNumber(snapshot.turnTokens) ||
+    isValidNonNegativeNumber(snapshot.totalTokens) ||
+    snapshot.totalIncomplete === true;
+  if (!hasVisibleBarValue) return null;
+
+  const turnDuration =
+    typeof activeTurnDurationMs === "number" && Number.isFinite(activeTurnDurationMs) && activeTurnDurationMs >= 0
+      ? { durationMs: activeTurnDurationMs, live: false }
+      : composerMetricsTurnDuration(null, snapshot, {});
+  // 按 v0.1.3 基线还原（UIP-0167）：向 composerMetricsTimingSummary 透传由轮次记录推导的工具/压缩耗时及计时来源标记。
+  const timings = {
+    tool: isValidNonNegativeNumber(snapshot.toolDurationMs) ? snapshot.toolDurationMs : null,
+    toolObserved: snapshot.toolObserved === true,
+    compaction: isValidNonNegativeNumber(snapshot.compactionDurationMs) ? snapshot.compactionDurationMs : null,
+    compactionObserved: snapshot.compactionObserved === true,
+  };
+  const { timingData, details, modelDurationDetail } = composerMetricsTimingSummary(snapshot, {
+    showSnapshot: true,
+    turnDuration,
+    timings,
+  });
+  const orderedTimings = composerMetricsOrderTimings(timingData);
+
+  const barParts: string[] = [];
+  if (isValidNonNegativeNumber(snapshot.tokensPerSecond) && snapshot.tokensPerSecond > 0) {
+    barParts.push(`${Math.round(snapshot.tokensPerSecond)}tk/s`);
+  }
+  const roundParts: string[] = [];
+  if (isValidNonNegativeNumber(snapshot.steps) && snapshot.steps > 0) roundParts.push(`${snapshot.steps}步`);
+  if (isValidNonNegativeNumber(snapshot.turnTokens)) roundParts.push(composerMetricsCompact(snapshot.turnTokens));
+  if (roundParts.length > 0) barParts.push(`本轮 ${roundParts.join(" ")}`);
+  if (isValidNonNegativeNumber(snapshot.totalTokens)) barParts.push(`总 ${composerMetricsCompact(snapshot.totalTokens)}`);
+  if (cacheCountdown?.label) barParts.push(cacheCountdown.label);
+  if (barParts.length === 0) return null;
+
+  const detailAccessibleLabel = composerMetricsDetailAccessibleLabel(snapshot, orderedTimings.length > 0);
+  const description = details.join(" · ");
+  const summaryAria = [barParts.join("，"), detailAccessibleLabel, modelDurationDetail, description].filter(Boolean).join("。");
+  return { barParts, orderedTimings, modelDurationDetail, summaryAria };
+}
+// 按 v0.1.3 基线还原（UIP-0180）：按右侧额度触发器实测宽度 + 2px 写入 --composer-quota-width，
+// 并在单行真实溢出时切换 data-overflow="true"（对齐 baseline-src metrics.js:300-317，桌面与手机共用）。
+export function bindComposerFooterMetricsLayout(footerEl: HTMLElement | null, isSidePane: boolean): (() => void) | undefined {
+  if (!footerEl) return undefined;
+  const metricsBtn = footerEl.querySelector<HTMLElement>('[data-role="composer-metrics-trigger"]');
+  if (!metricsBtn) return undefined;
+  if (isSidePane) {
+    metricsBtn.style.removeProperty("--composer-quota-width");
+    delete metricsBtn.dataset.overflow;
+    return undefined;
+  }
+  const syncLayout = () => {
+    const quotaBtn = footerEl.querySelector<HTMLElement>('[data-role="claude-usage-trigger"]');
+    const quotaWidth = quotaBtn && !quotaBtn.hidden ? quotaBtn.getBoundingClientRect().width : 0;
+    metricsBtn.style.setProperty("--composer-quota-width", `${quotaWidth > 0 ? quotaWidth + 2 : 0}px`);
+    const overflow = metricsBtn.clientWidth > 0 && metricsBtn.scrollWidth > metricsBtn.clientWidth + 0.5;
+    if (overflow) metricsBtn.dataset.overflow = "true";
+    else delete metricsBtn.dataset.overflow;
+  };
+  syncLayout();
+  if (typeof ResizeObserver !== "function") return undefined;
+  const observer = new ResizeObserver(syncLayout);
+  observer.observe(footerEl);
+  observer.observe(metricsBtn);
+  const quotaBtn = footerEl.querySelector<HTMLElement>('[data-role="claude-usage-trigger"]');
+  if (quotaBtn) observer.observe(quotaBtn);
+  return () => observer.disconnect();
+}
 export function composerMetricsTimingSummary(value?: any, { showSnapshot = false, turnDuration = null, timings = null }: any = {}): any {
   const timingData: any = [],
     details: any = [];

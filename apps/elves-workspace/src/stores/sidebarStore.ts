@@ -1354,7 +1354,8 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
       setProjectThreadLimit: limit => {
         const normalized = normalizeProjectThreadLimit(limit);
         if (get().projectThreadLimit === normalized) return;
-        set(state => ({ projectThreadLimit: normalized, revision: state.revision + 1 }));
+        // 按 v0.1.3 基线还原（UIP-0092 / dialog.js:1451）：修改每项目默认展示条数时清空单组展开覆盖计数。
+        set(state => ({ projectThreadLimit: normalized, expandedProjectLimits: {}, revision: state.revision + 1 }));
       },
 
       expandProjectLimit: (projectId, totalAvailable, step) => {

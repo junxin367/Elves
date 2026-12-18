@@ -1,4 +1,4 @@
-import { type KeyboardEvent, type PointerEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type KeyboardEvent, type MouseEvent, type PointerEvent, type TouchEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { type PanelPushController, type PanelSideSnapshot, createPanelPushController } from "../../engines/panel/panelPushController";
 import { closeActiveMediaPreviews } from "../media";
 import {
@@ -13,8 +13,11 @@ import {
   type ReaderDiffContent,
   type ReaderDiffSection,
   type ReaderFileContent,
+  type ReaderFileContextTarget,
   type ReaderFileEntry,
   type ReaderFileFormatRequest,
+  type ReaderFilesMeta,
+  type ReaderFilesPayload,
   type ReaderFileWindowRequest,
   type ReaderHtmlPreviewContent,
   type ReaderStoreHook,
@@ -23,6 +26,7 @@ import {
   type ReaderTaskRecordsSnapshot,
   clampReaderWidth,
   createChangesLruCache,
+  isOversizedHtmlPreviewError,
   mergeTextWindowSegment,
   normalizeReaderPath,
 } from "./readerStore";
@@ -60,10 +64,13 @@ export interface ReaderScopedLoadContext {
   readonly sourceProjectId?: string;
 }
 
+// 按 v0.1.3 基线还原（UIP-0324）：文件列表加载结果支持透传 root/git 元数据，同时兼容旧测试直接返回文件数组。
+export type ReaderFilesLoaderResult = ReadonlyArray<ReaderFileEntry> | ReaderFilesPayload;
+
 export type ReaderChangesLoaderResult = ReadonlyArray<ReaderChangeEntry> | ReaderChangesPayload;
 
 export interface ReaderTabLoaders {
-  onLoadFiles?: (ctx: ReaderScopedLoadContext) => Promise<ReadonlyArray<ReaderFileEntry>>;
+  onLoadFiles?: (ctx: ReaderScopedLoadContext) => Promise<ReaderFilesLoaderResult>;
   onLoadChanges?: (ctx: ReaderScopedLoadContext) => Promise<ReaderChangesLoaderResult>;
   onLoadFile?: (
     ctx: ReaderScopedLoadContext & {
@@ -107,6 +114,23 @@ function buildChangesCacheProjectKey(scopeKey: string, tab: ReaderTab): string {
 
 function buildChangesCacheDetailKey(tab: ReaderTab): string {
   return JSON.stringify([normalizeReaderPath(tab.repository), tab.section ?? "unstaged", normalizeReaderPath(tab.path)]);
+}
+
+function normalizeFilesLoaderResult(result: ReaderFilesLoaderResult): {
+  files: ReadonlyArray<ReaderFileEntry>;
+  meta: ReaderFilesMeta | null;
+} {
+  if (Array.isArray(result)) {
+    return {
+      files: result,
+      meta: null,
+    };
+  }
+  const { files, ...meta } = result as ReaderFilesPayload;
+  return {
+    files: Array.isArray(files) ? files : [],
+    meta,
+  };
 }
 
 function normalizeChangesLoaderResult(result: ReaderChangesLoaderResult): {
@@ -238,9 +262,12 @@ export function useScopedTabLoader({
 
       try {
         if (tab.kind === "files" && onLoadFiles) {
-          const filesData = await onLoadFiles(loadCtx);
+          const rawResult = await onLoadFiles(loadCtx);
           if (store.getState().isScopedRequestValid(token)) {
-            store.getState().updateTab(tab.id, { filesData, loadState: "ready", errorMessage: null }, token.scopeKey, token);
+            const { files, meta } = normalizeFilesLoaderResult(rawResult);
+            store
+              .getState()
+              .updateTab(tab.id, { filesData: files, ...(meta ? { filesMeta: meta } : {}), loadState: "ready", errorMessage: null }, token.scopeKey, token);
           }
         } else if (tab.kind === "changes" && onLoadChanges) {
           const rawResult = await onLoadChanges(loadCtx);
@@ -294,6 +321,14 @@ export function useScopedTabLoader({
       } catch (error) {
         if (token.signal.aborted || !store.getState().isScopedRequestValid(token)) return;
         if (isIncrementalWindowLoad) return;
+        // 超过 4 MiB 的大 HTML（HTTP 413）自动移除预览标签并无缝降级打开分块源码视图，不展示 413 报错卡。
+        if (tab.kind === "html-preview" && isOversizedHtmlPreviewError(error) && onLoadFile) {
+          const fallbackPath = tab.path;
+          const fallbackSource = { sourceThreadId: tab.sourceThreadId, sourceProjectId: tab.sourceProjectId };
+          store.getState().closeTab(tab.id, token.scopeKey);
+          store.getState().openTab({ kind: "file", path: fallbackPath, line: null, ...fallbackSource }, token.scopeKey);
+          return;
+        }
         const message = error instanceof Error ? error.message : String(error || "读取失败");
         store.getState().updateTab(tab.id, { loadState: "error", errorMessage: message }, token.scopeKey, token);
       } finally {
@@ -322,6 +357,24 @@ interface DragResizeSession {
  * - 用户要求（2026-12-09）：PC 右侧标签面板展开 220ms / 收起 165ms（75%+150ms 下限），启用 twoPhase: true 经次帧 commitTransitionFrame 触发动画；
  * - 拖拽期间挂载全局 data-reader-resizing="true" 锁定 col-resize 光标且不落盘 localStorage，仅在 pointerup 提交持久化偏好宽度。
  */
+// 按 v0.1.3 基线还原（UIP-0317）：检查 .workspace 上是否仍有正在运行或被暂停的 --workspace-reader-track 过渡动画，
+// 防止 245ms 兜底定时器在过渡尚未完成（如帧抖动或动画被外部暂停）时提前调用 completeTransition 移除 closing 态。
+function findActiveReaderTrackAnimation(): Animation | null {
+  if (typeof document === "undefined") return null;
+  const workspace = document.querySelector<HTMLElement>(".workspace");
+  if (!workspace || typeof workspace.getAnimations !== "function") return null;
+  try {
+    return (
+      workspace.getAnimations().find(anim => {
+        const prop = (anim as CSSTransition).transitionProperty;
+        return prop === "--workspace-reader-track" && (anim.playState === "running" || anim.playState === "paused");
+      }) ?? null
+    );
+  } catch {
+    return null;
+  }
+}
+
 export function useReaderPanelPush({
   store,
   externalController,
@@ -462,8 +515,12 @@ export function useReaderPanelPush({
     } else if (scopeChanged) {
       nextSnap = controller.convergeInstant("right", "context-switch", { open: desktopTargetOpen, widthPx: currentWidth });
     } else {
-      // 启用 twoPhase: true，首帧落定起点，次帧 commitTransitionFrame 触发平滑推栏（T-09）
-      nextSnap = controller.transition({ side: "right", open: desktopTargetOpen, widthPx: currentWidth, reason: "toggle", twoPhase: true });
+      // 按 v0.1.3 基线还原（UIP-0317 / session-tools.js:487-488）：
+      // 展开（从 hidden=true 切入）保留 twoPhase 双帧落位 0px 起点；收起（面板已在屏上展开）直接进入 closing 态，
+      // 消除 2×rAF 起动延迟，确保点击当帧同步启动 --workspace-reader-track 165ms 退场过渡。
+      const prevSide = controller.getSideState("right");
+      const needsTwoPhase = desktopTargetOpen || prevSide.isPreparing;
+      nextSnap = controller.transition({ side: "right", open: desktopTargetOpen, widthPx: currentWidth, reason: "toggle", twoPhase: needsTwoPhase });
     }
 
     const boundToken = nextSnap.anchorToken;
@@ -471,12 +528,24 @@ export function useReaderPanelPush({
     setPanelSnapshot(nextSnap);
     onOpenChangeRef.current?.(sessionOpen);
 
+    const finalizeTransition = () => {
+      if (activeTransitionTokenRef.current !== boundToken) return;
+      activeTransitionTokenRef.current = null;
+      setPanelSnapshot(controller.completeTransition("right", boundToken));
+    };
+
     const scheduleFallback = (fallbackMs: number) => {
       if (fallbackMs <= 0) return;
       fallbackTimerRef.current = setTimeout(() => {
         fallbackTimerRef.current = null;
-        if (activeTransitionTokenRef.current === boundToken) activeTransitionTokenRef.current = null;
-        setPanelSnapshot(controller.completeTransition("right", boundToken));
+        if (activeTransitionTokenRef.current !== boundToken) return;
+        // 按 v0.1.3 基线还原（UIP-0317）：若 --workspace-reader-track 仍在运行或暂停，等待其 finished 收尾，避免提前清空 closing 态导致 0/50/165ms 帧无变化。
+        const activeAnim = findActiveReaderTrackAnimation();
+        if (activeAnim?.finished) {
+          void activeAnim.finished.then(finalizeTransition, finalizeTransition);
+          return;
+        }
+        finalizeTransition();
       }, fallbackMs);
     };
 
@@ -713,4 +782,63 @@ export function useMobileReaderHistoryBack({ enabled, depth, onBack }: { readonl
       window.removeEventListener("popstate", handlePopState);
     };
   }, [depth, enabled]);
+}
+
+const LONG_PRESS_DURATION_MS = 500;
+const LONG_PRESS_MOVE_LIMIT_PX = 10;
+
+// 移动端触屏长按手势触发会话同款上下文菜单（文件树与变更列表共用）
+export function useLongPressContextMenu(onItemContextMenu?: (event: MouseEvent<HTMLElement>, target: ReaderFileContextTarget) => void) {
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const startPointRef = useRef<{ x: number; y: number } | null>(null);
+
+  const cancel = useCallback(() => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    startPointRef.current = null;
+  }, []);
+
+  useEffect(() => cancel, [cancel]);
+
+  const onTouchStart = useCallback(
+    (event: TouchEvent<HTMLElement>, target: ReaderFileContextTarget) => {
+      if (!onItemContextMenu || event.touches.length !== 1) return;
+      const touch = event.touches[0];
+      if (!touch) return;
+      cancel();
+      const clientX = touch.clientX;
+      const clientY = touch.clientY;
+      const currentTarget = event.currentTarget;
+      startPointRef.current = { x: clientX, y: clientY };
+      timerRef.current = setTimeout(() => {
+        timerRef.current = null;
+        startPointRef.current = null;
+        const syntheticEvent = {
+          preventDefault: () => {},
+          stopPropagation: () => {},
+          clientX,
+          clientY,
+          currentTarget,
+        } as unknown as MouseEvent<HTMLElement>;
+        onItemContextMenu(syntheticEvent, target);
+      }, LONG_PRESS_DURATION_MS);
+    },
+    [cancel, onItemContextMenu],
+  );
+
+  const onTouchMove = useCallback(
+    (event: TouchEvent<HTMLElement>) => {
+      const start = startPointRef.current;
+      const touch = event.touches[0];
+      if (!start || !touch) return;
+      if (Math.hypot(touch.clientX - start.x, touch.clientY - start.y) > LONG_PRESS_MOVE_LIMIT_PX) {
+        cancel();
+      }
+    },
+    [cancel],
+  );
+
+  return { onTouchStart, onTouchMove, onTouchEnd: cancel, onTouchCancel: cancel };
 }

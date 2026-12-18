@@ -132,13 +132,33 @@ export function LauncherTabView({ capabilities, onChooseAction }: LauncherTabVie
 
 /* ---------- 子智能体列表页（subagents） ---------- */
 
+// 按 v0.1.3 基线还原（UIP-0360）：.subagent-list-row 保持 44px 行高、padding 9px 6px、仅底边框、background-color 150ms ease 过渡与精细指针悬停圆角，
+// 手机 <=760px 同步还原为 min-height 46px 与 padding 10px 6px（style.css:3151-3153,3171）。
+const SUBAGENT_LIST_ROW_CLASS =
+  "subagent-list-row elves-focus-ring flex min-h-[44px] w-full min-w-0 items-center gap-2.5 border-0 [border-top-style:none] [border-right-style:none] [border-left-style:none] border-b border-b-line rounded-none bg-transparent px-1.5 py-[9px] text-left text-[length:var(--menu-font-size,13px)] leading-[1.4] text-fg cursor-pointer transition-[background-color] duration-[var(--duration-control-color,var(--duration-control,150ms))] ease-[ease] delay-0 motion-reduce:transition-none [@media(hover:hover)_and_(pointer:fine)]:hover:rounded-[6px] [@media(hover:hover)_and_(pointer:fine)]:hover:bg-hover focus-visible:rounded-[6px] max-[760px]:min-h-[46px] max-[760px]:py-[10px]";
+
+// 定制要求（UIP-0359 / UIP-0363）：子智能体与后台任务列表保留页头名称、计数与刷新入口，页头底色（72% --bg，开启底图时 10px 模糊）、
+// 1px 底边框与 52px 最小高度与还原后的文件/变更页头（UIP-0324 / UIP-0346，ReaderListViews.tsx:206）一致；
+// 刷新按钮去掉外框，采用 32×32 无框透明图标按钮（border-width 0px、background transparent），对齐 UIP-0350。
+const READER_EXTENSION_LIST_HEADER_CLASS =
+  "session-tools-heading flex min-h-[52px] shrink-0 items-center justify-between gap-2 border-b border-line bg-[color-mix(in_srgb,var(--bg)_72%,transparent)] px-3 py-1.5 [[data-has-background=true]_&]:backdrop-blur-[10px]";
+const READER_EXTENSION_REFRESH_BUTTON_CLASS = "session-tools-refresh h-8 w-8 min-h-8 min-w-8 shrink-0 border-0 bg-transparent text-fg";
+
+/** 格式化子智能体列表页头计数摘要（如「1 执行中 · 55 已完成」或「55 已完成」），桌面页头与手机顶栏副标题共用单一真源。 */
+export function formatSubagentsSummaryLabel(activeCount: number, completedCount: number): string {
+  if (activeCount <= 0 && completedCount <= 0) return "";
+  return [activeCount > 0 ? `${activeCount} 执行中` : "", completedCount > 0 ? `${completedCount} 已完成` : ""].filter(Boolean).join(" · ");
+}
+
 export interface SubagentsListViewProps {
   readonly tab: ReaderTab;
+  /** 移动端由 MobileReaderOverlay 独立渲染 48px 整页顶栏时隐藏内层 52px 页头，避免双页头与双刷新按钮叠加（UIP-0359 手机连带） */
+  readonly hideDetailHeader?: boolean;
   readonly onOpenSubagent?: (agent: ReaderSubagentItem) => void;
   readonly onRefresh?: () => void;
 }
 
-export function SubagentsListView({ tab, onOpenSubagent, onRefresh }: SubagentsListViewProps) {
+export function SubagentsListView({ tab, hideDetailHeader = false, onOpenSubagent, onRefresh }: SubagentsListViewProps) {
   const snapshot = tab.subagentsData;
   // 用户要求（2026-12-17）：执行中与已完成分组各自按最近执行时间倒序排列。
   const activeItems = useMemo(() => sortSubagentsByRecent(snapshot?.subagents ?? []), [snapshot?.subagents]);
@@ -170,27 +190,35 @@ export function SubagentsListView({ tab, onOpenSubagent, onRefresh }: SubagentsL
 
   const loadedAtMs = snapshot?.loadedAtMs ?? nowMs;
   const isInitialSubagentLoading = (tab.loadState === "loading" || snapshot?.subagentsLoading) && !hasCachedSubagents && !snapshot?.subagentsError;
+  const summaryLabel = formatSubagentsSummaryLabel(activeItems.length, completedCount);
 
   // 用户要求点击“xxx 完成”或新标签页“子智能体”入口后，在标签页/手机整页展示全部执行中与已完成的子智能体；
   // 条目采用紧凑单行布局，左侧为同源彩色子智能体图标与名称，右侧展示“执行中/等待/已完成/执行失败/已停止”状态。
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-reader-view="subagents">
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-side/50 px-3 py-2">
-        <div className="flex items-center gap-2">
-          <h2 className="m-0 text-[1rem] font-semibold text-fg">子智能体</h2>
-          {hasCachedSubagents && (tab.loadState === "loading" || snapshot?.subagentsLoading) ? <Spinner size={12} /> : null}
-          {activeItems.length > 0 || completedCount > 0 ? (
-            <span className="text-[length:var(--control-font-size-sm,12px)] text-muted tabular-nums">
-              {[activeItems.length > 0 ? `${activeItems.length} 执行中` : "", completedCount > 0 ? `${completedCount} 已完成` : ""].filter(Boolean).join(" · ")}
-            </span>
+      {/* 定制要求（UIP-0359）：保留页头名称、计数和刷新入口，底色与底边框对齐 UIP-0324/0346 页头，刷新按钮去掉外框（border-width 0px）；手机端由 MobileReaderOverlay 承载单顶栏并透传 hideDetailHeader。 */}
+      {!hideDetailHeader ? (
+        <header className={READER_EXTENSION_LIST_HEADER_CLASS}>
+          <div className="flex min-w-0 items-center gap-2">
+            <h2 className="m-0 min-w-0 truncate text-[1rem] leading-[normal] font-semibold text-fg">子智能体</h2>
+            {hasCachedSubagents && (tab.loadState === "loading" || snapshot?.subagentsLoading) ? <Spinner size={12} /> : null}
+            {summaryLabel ? <span className="shrink-0 text-[length:var(--control-font-size-sm,12px)] text-muted tabular-nums">{summaryLabel}</span> : null}
+          </div>
+          {onRefresh ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              iconOnly
+              aria-label="刷新子智能体列表"
+              title="刷新"
+              onClick={onRefresh}
+              className={READER_EXTENSION_REFRESH_BUTTON_CLASS}
+            >
+              <Icon name="refresh" size={16} />
+            </Button>
           ) : null}
-        </div>
-        {onRefresh ? (
-          <Button variant="secondary" size="sm" iconOnly aria-label="刷新子智能体列表" title="刷新" onClick={onRefresh}>
-            <Icon name="refresh" size={16} />
-          </Button>
-        ) : null}
-      </div>
+        </header>
+      ) : null}
 
       {statusNotes.length > 0 ? (
         <div role="status" className="shrink-0 border-b border-line bg-side/40 px-3 py-1.5 text-[length:var(--control-font-size-sm,12px)] text-warning-text">
@@ -198,7 +226,8 @@ export function SubagentsListView({ tab, onOpenSubagent, onRefresh }: SubagentsL
         </div>
       ) : null}
 
-      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-3">
+      {/* 按 v0.1.3 基线还原（UIP-0360）：桌面列表区采用 padding 18px 20px 与默认滚动条宽度（scrollbar-width:auto，15px），使条目行 left=1272px、宽 613px；手机 <=760px 还原为 padding 12px 14px 20px（style.css:3100,3141）。 */}
+      <div className="subagents-view min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain px-5 py-[18px] [scrollbar-width:auto] max-[760px]:px-[14px] max-[760px]:pt-3 max-[760px]:pb-5">
         {isInitialSubagentLoading ? (
           <div className="flex flex-col gap-2" aria-hidden="true" data-subagents-skeleton="true">
             {[0, 1, 2, 3].map(idx => (
@@ -231,7 +260,7 @@ export function SubagentsListView({ tab, onOpenSubagent, onRefresh }: SubagentsL
             <StateBlock kind="empty" title="暂无子智能体" description="当前会话尚未派发子智能体；主会话调用子代理后会实时显示在这里。" />
           </StateStage>
         ) : (
-          <div className="flex flex-col gap-4">
+          <div className="subagents-view-body flex min-w-0 flex-col gap-[14px]">
             {activeItems.length > 0 ? (
               <section aria-label="执行中" className="subagents-section flex flex-col gap-0.5 min-w-0">
                 <div className="subagents-section-head flex items-center justify-between gap-2 px-1 pb-1.5 text-[length:var(--menu-description-font-size,11px)] font-medium text-muted tabular-nums">
@@ -240,17 +269,23 @@ export function SubagentsListView({ tab, onOpenSubagent, onRefresh }: SubagentsL
                 </div>
                 <div className="subagents-list flex flex-col min-w-0 border-t border-line">
                   {activeItems.map(agent => {
+                    const displayName = agent.name?.trim() || agent.title?.trim() || "子智能体";
                     const st = formatSubagentStatusText(agent, false, nowMs, loadedAtMs);
                     const isWaiting = st.tone === "warning";
+                    const isUnknown = st.tone === "neutral";
+                    // 按 v0.1.3 基线还原（UIP-0361）：条目行补回 data-subagent-id、title 与含中文逗号的 aria-label（如「Dirac，执行中 · 3s」），图标槽设 aria-hidden。
                     return (
                       <button
                         key={agent.id}
                         type="button"
+                        data-subagent-id={agent.id}
+                        title={displayName}
+                        aria-label={`${displayName}，${st.label}`}
                         onClick={() => onOpenSubagent?.(agent)}
-                        className="subagent-list-row elves-focus-ring flex min-h-[44px] w-full min-w-0 items-center gap-2.5 border-0 border-b border-line rounded-none bg-transparent px-1.5 py-[9px] text-left text-[length:var(--menu-font-size,13px)] leading-[1.4] text-fg cursor-pointer transition-colors duration-150 hover:rounded-[6px] hover:bg-hover"
+                        className={SUBAGENT_LIST_ROW_CLASS}
                       >
                         {/* 用户要求（6072e9be6 features.css:658-669）：左侧复用同源 12 色子智能体几何图标，右侧展示状态与 1.6s 脉冲圆点。 */}
-                        <span className="subagent-list-row-icon inline-flex h-4 w-4 shrink-0 items-center justify-center">
+                        <span className="subagent-list-row-icon inline-flex h-4 w-4 shrink-0 items-center justify-center" aria-hidden="true">
                           <SubagentAvatarIcon
                             name={agent.name || agent.title || agent.id}
                             running={st.pulsing}
@@ -258,17 +293,19 @@ export function SubagentsListView({ tab, onOpenSubagent, onRefresh }: SubagentsL
                             className="h-4 w-4"
                           />
                         </span>
-                        <span className="subagent-list-row-name min-w-0 flex-1 truncate font-medium">{agent.name || agent.title || "子智能体"}</span>
+                        <span className="subagent-list-row-name min-w-0 flex-1 truncate font-medium">{displayName}</span>
                         <span
                           className={cn(
                             "subagent-list-row-status inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[length:var(--control-font-size-sm,12px)] tabular-nums",
-                            isWaiting ? "is-waiting text-warning-text" : "is-active text-success-text",
+                            isUnknown ? "is-unknown text-muted" : isWaiting ? "is-waiting text-warning-text" : "is-active text-success-text",
                           )}
                         >
-                          <span
-                            className={cn("subagent-status-dot h-1.5 w-1.5 shrink-0 rounded-full bg-current", st.pulsing && "subagent-pulse-dot")}
-                            aria-hidden="true"
-                          />
+                          {st.pulsing ? (
+                            <span
+                              className={cn("subagent-status-dot h-1.5 w-1.5 shrink-0 rounded-full bg-current", !isWaiting && "subagent-pulse-dot")}
+                              aria-hidden="true"
+                            />
+                          ) : null}
                           <span>{st.label}</span>
                         </span>
                       </button>
@@ -286,15 +323,20 @@ export function SubagentsListView({ tab, onOpenSubagent, onRefresh }: SubagentsL
                 </div>
                 <div className="subagents-list flex flex-col min-w-0 border-t border-line">
                   {completedItems.map(agent => {
+                    const displayName = agent.name?.trim() || agent.title?.trim() || "子智能体";
                     const st = formatSubagentStatusText(agent, true, nowMs, loadedAtMs);
+                    // 按 v0.1.3 基线还原（UIP-0361）：条目行补回 data-subagent-id、title 与含中文逗号的 aria-label（如「Dirac，已完成」），图标槽设 aria-hidden。
                     return (
                       <button
                         key={agent.id}
                         type="button"
+                        data-subagent-id={agent.id}
+                        title={displayName}
+                        aria-label={`${displayName}，${st.label}`}
                         onClick={() => onOpenSubagent?.(agent)}
-                        className="subagent-list-row elves-focus-ring flex min-h-[44px] w-full min-w-0 items-center gap-2.5 border-0 border-b border-line rounded-none bg-transparent px-1.5 py-[9px] text-left text-[length:var(--menu-font-size,13px)] leading-[1.4] text-fg cursor-pointer transition-colors duration-150 hover:rounded-[6px] hover:bg-hover"
+                        className={SUBAGENT_LIST_ROW_CLASS}
                       >
-                        <span className="subagent-list-row-icon inline-flex h-4 w-4 shrink-0 items-center justify-center">
+                        <span className="subagent-list-row-icon inline-flex h-4 w-4 shrink-0 items-center justify-center" aria-hidden="true">
                           <SubagentAvatarIcon
                             name={agent.name || agent.title || agent.id}
                             running={false}
@@ -302,11 +344,11 @@ export function SubagentsListView({ tab, onOpenSubagent, onRefresh }: SubagentsL
                             className="h-4 w-4"
                           />
                         </span>
-                        <span className="subagent-list-row-name min-w-0 flex-1 truncate font-medium">{agent.name || agent.title || "子智能体"}</span>
+                        <span className="subagent-list-row-name min-w-0 flex-1 truncate font-medium">{displayName}</span>
                         <span
                           className={cn(
                             "subagent-list-row-status inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[length:var(--control-font-size-sm,12px)] tabular-nums",
-                            st.tone === "danger" ? "is-failed text-danger-text" : "is-completed text-muted",
+                            st.tone === "danger" ? "is-failed text-danger-text" : st.tone === "neutral" ? "is-stopped text-muted" : "is-completed text-muted",
                           )}
                         >
                           <span>{st.label}</span>
@@ -341,11 +383,13 @@ function isTaskEnded(status: ReaderBackgroundTaskStatus): boolean {
 
 export interface TaskRecordsListViewProps {
   readonly tab: ReaderTab;
+  /** 移动端由 MobileReaderOverlay 独立渲染 48px 整页顶栏时隐藏内层 52px 页头，避免双页头与双刷新按钮叠加（UIP-0363 手机连带） */
+  readonly hideDetailHeader?: boolean;
   readonly onOpenTask?: (task: ReaderBackgroundTaskItem) => void;
   readonly onRefresh?: () => void;
 }
 
-export function TaskRecordsListView({ tab, onOpenTask, onRefresh }: TaskRecordsListViewProps) {
+export function TaskRecordsListView({ tab, hideDetailHeader = false, onOpenTask, onRefresh }: TaskRecordsListViewProps) {
   const snapshot = tab.taskRecordsData;
   const records = snapshot?.records ?? [];
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -361,17 +405,28 @@ export function TaskRecordsListView({ tab, onOpenTask, onRefresh }: TaskRecordsL
   // 用户要求：首次无数据读取使用等高纯骨架（不再在顶部插入“正在读取…”顶推列表）；已有列表静默同步仅展示标题栏右侧微旋转环。
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-reader-view="records">
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-side/50 px-3 py-2">
-        <div className="flex items-center gap-2">
-          <h2 className="m-0 text-[1rem] font-semibold text-fg">后台任务</h2>
-          {records.length > 0 && tab.loadState === "loading" ? <Spinner size={12} /> : null}
-        </div>
-        {onRefresh ? (
-          <Button variant="secondary" size="sm" iconOnly aria-label="刷新后台任务记录" title="刷新" onClick={onRefresh}>
-            <Icon name="refresh" size={16} />
-          </Button>
-        ) : null}
-      </div>
+      {/* 定制要求（UIP-0363）：保留页头名称与刷新入口，底色与底边框对齐 UIP-0324/0346 页头，刷新按钮去掉外框（border-width 0px）；手机端由 MobileReaderOverlay 承载单顶栏并透传 hideDetailHeader。 */}
+      {!hideDetailHeader ? (
+        <header className={READER_EXTENSION_LIST_HEADER_CLASS}>
+          <div className="flex min-w-0 items-center gap-2">
+            <h2 className="m-0 min-w-0 truncate text-[1rem] leading-[normal] font-semibold text-fg">后台任务</h2>
+            {records.length > 0 && tab.loadState === "loading" ? <Spinner size={12} /> : null}
+          </div>
+          {onRefresh ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              iconOnly
+              aria-label="刷新后台任务记录"
+              title="刷新"
+              onClick={onRefresh}
+              className={READER_EXTENSION_REFRESH_BUTTON_CLASS}
+            >
+              <Icon name="refresh" size={16} />
+            </Button>
+          ) : null}
+        </header>
+      ) : null}
 
       {snapshot?.reason ? (
         <div role="status" className="shrink-0 border-b border-line bg-side/40 px-3 py-1.5 text-[length:var(--control-font-size-sm,12px)] text-muted">
@@ -379,7 +434,8 @@ export function TaskRecordsListView({ tab, onOpenTask, onRefresh }: TaskRecordsL
         </div>
       ) : null}
 
-      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-3">
+      {/* 按 v0.1.3 基线还原（UIP-0360）：桌面列表区采用 padding 18px 20px 与默认滚动条宽度（scrollbar-width:auto，15px），使条目行 left=1272px、宽 613px；手机 <=760px 还原为 padding 12px 14px 20px（style.css:3100,3141）。 */}
+      <div className="subagents-view min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain px-5 py-[18px] [scrollbar-width:auto] max-[760px]:px-[14px] max-[760px]:pt-3 max-[760px]:pb-5">
         {tab.loadState === "loading" && !snapshot ? (
           // 遵循 DESIGN.md 第 28/101/102 条与用户要求：首次读取渲染 4 张与 .task-record 严格等高的纯骨架卡，不在顶部插“正在读取…”顶推列表。
           <div className="flex flex-col gap-2" aria-hidden="true" data-task-records-skeleton="true">

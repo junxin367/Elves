@@ -77,11 +77,12 @@ export function AuthorizedDevicesCard({
           设置访问密钥
         </label>
 
-        <div className="flex items-center gap-2.5 max-[760px]:flex-wrap">
+        {/* 按 v0.1.3 基线还原窄屏分支（UIP-0059 连带，style.css:359-363,423-429）：.remote-access-key-row 在 <=760px 下不折行，输入框 flex-1（沿用 ActionInput 默认 min-w-[60px]）与按钮保持同行 */}
+        <div className="flex min-w-0 items-center gap-2.5">
           <SecretActionInput
             id="remote-access-key"
             secretLabel="访问密钥"
-            className="min-w-[180px] flex-1 max-[760px]:basis-full"
+            className="flex-1"
             minLength={8}
             maxLength={64}
             value={keyValue}
@@ -120,18 +121,19 @@ export function AuthorizedDevicesCard({
         </p>
       </div>
 
-      <div className="mt-4 border-t border-line">
+      {/* 按 v0.1.3 基线还原（UIP-0059）：.remote-access-devices 容器仅 margin-top 16px、border-top 0px none；空态采用 .remote-access-hint 样式，1px solid var(--line) 顶线仅画在每条 .remote-access-device 设备行且 <640px 保持不折行 */}
+      <div className="mt-4">
         {devices.length === 0 ? (
-          <p className="m-0 pt-3.5 text-[0.84rem] text-muted">尚无已授权设备。</p>
+          <p className="mt-1 mb-0 text-[0.78rem] leading-[1.7] text-muted">尚无已授权设备。</p>
         ) : (
-          <ul className="m-0 flex list-none flex-col divide-y divide-line p-0">
+          <ul className="m-0 flex list-none flex-col p-0">
             {devices.map(device => {
               const name = device.name || "未命名设备";
               const expiryText = device.expiresAtMs > oneYearLater ? "长期有效" : formatRemoteDateTime(device.expiresAtMs);
               const isRevokingThis = activeAction === `revoke:${device.id}`;
 
               return (
-                <li key={device.id} className="flex flex-wrap items-center justify-between gap-3 py-3 sm:flex-nowrap">
+                <li key={device.id} className="flex items-center justify-between gap-3 border-t border-line py-3">
                   <div className="flex min-w-0 flex-1 items-center gap-3">
                     <Icon name="smartphone" size={20} className="shrink-0 text-muted" />
 

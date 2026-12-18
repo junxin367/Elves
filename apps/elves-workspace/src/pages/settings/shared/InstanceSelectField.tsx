@@ -158,22 +158,24 @@ export function InstanceSelectField({
   const displayPath = filePath?.trim() ? formatPathTailPreview(filePath, 64) : pathText;
 
   if (layout === "path-middle") {
-    // 权限页基线（.permission-instance-field）：左侧「会话实例」，右侧组合中路径右对齐紧贴 200px 下拉框；<=760px 竖排左对齐。
+    // 权限页基线（.permission-instance-field，仅 PermissionsSection 使用）：左侧「会话实例」，右侧组合中路径右对齐紧贴 200px 下拉框。
+    // 用户明确要求（A27 / UIP-0263）：对齐 v0.1.3 基线 style.css:3839-3858 与 S-mobile-SETTINGS-007/permissions.png，
+    // 桌面端行距 14px、路径 12px/1.4 单行省略；<=760px 手机端纵向排列（标签/路径/选择器相邻间距均 8px）、路径保持 12px 字号并正常折行不截断。
     return (
       <div
-        className={cn("flex min-h-[36px] items-center justify-between gap-4", "max-[760px]:flex-col max-[760px]:items-stretch max-[760px]:gap-2.5", className)}
+        className={cn("flex min-h-[36px] items-center justify-between gap-3.5", "max-[760px]:flex-col max-[760px]:items-stretch max-[760px]:gap-2", className)}
       >
         {label ? <span className="shrink-0 whitespace-nowrap text-[1rem] font-normal leading-[1.5] text-fg">{label}</span> : null}
-        <div className="flex min-w-0 flex-1 items-center justify-end gap-3 max-[760px]:w-full max-[760px]:flex-col max-[760px]:items-stretch max-[760px]:gap-2">
+        <div className="flex min-w-0 flex-1 items-center justify-end gap-3 max-[760px]:w-full max-[760px]:flex-none max-[760px]:flex-col max-[760px]:items-start max-[760px]:gap-2">
           {pathText ? (
             <span
               title={filePath?.trim() || pathText}
-              className="min-w-0 flex-1 truncate text-right text-[0.85714rem] leading-[1.5] text-fg-secondary select-text max-[760px]:text-left max-[760px]:text-[0.78571rem]"
+              className="min-w-0 flex-1 truncate text-right text-[0.85714rem] leading-[1.4] text-fg-secondary select-text max-[760px]:w-full max-[760px]:flex-none max-[760px]:overflow-visible max-[760px]:text-left max-[760px]:whitespace-normal max-[760px]:text-clip max-[760px]:[overflow-wrap:anywhere]"
             >
               {displayPath}
             </span>
           ) : null}
-          <div className="shrink-0">{selectNode}</div>
+          <div className="shrink-0 max-[760px]:max-w-full">{selectNode}</div>
         </div>
       </div>
     );
@@ -181,16 +183,18 @@ export function InstanceSelectField({
 
   if (layout === "stacked-left") {
     // 自定义指令页基线（.instruction-selectors）：左侧竖排「会话实例」标签 + 200px 下拉框，右侧紧邻左对齐底对齐文件路径。
+    // 用户明确要求（A27 / UIP-0264）：标签行高还原基线 normal（12px 下 16px，对齐桌面 702.83px 编辑区高度）；
+    // 手机端（<=760px，对齐 style.css:3727-3730 与 S-mobile-SETTINGS-007）整行 items-stretch 且路径改为正常折行不截断。
     return (
-      <div className={cn("flex flex-wrap items-end gap-3", className)}>
+      <div className={cn("flex flex-wrap items-end gap-3 max-[760px]:items-stretch", className)}>
         <div className="flex w-[200px] shrink-0 flex-col gap-1.5 max-[760px]:w-full">
-          {label ? <span className="text-[0.85714rem] font-normal leading-[1.5] text-fg">{label}</span> : null}
+          {label ? <span className="text-[0.85714rem] font-normal leading-[normal] text-fg">{label}</span> : null}
           {selectNode}
         </div>
         {pathText ? (
           <span
             title={filePath?.trim() || pathText}
-            className="min-w-0 flex-1 truncate pb-1.5 text-left text-[0.85714rem] leading-[1.5] text-fg-secondary select-text max-[760px]:basis-full max-[760px]:pb-0 max-[760px]:text-[0.78571rem]"
+            className="min-w-0 flex-1 truncate pb-1.5 text-left text-[0.85714rem] leading-[1.5] text-fg-secondary select-text max-[760px]:basis-full max-[760px]:overflow-visible max-[760px]:pb-0 max-[760px]:text-[0.78571rem] max-[760px]:whitespace-normal max-[760px]:text-clip max-[760px]:[overflow-wrap:anywhere]"
           >
             {displayPath}
           </span>

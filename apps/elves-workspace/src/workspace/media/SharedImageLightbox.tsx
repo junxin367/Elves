@@ -107,7 +107,15 @@ function ImageLightboxFigure({
   const isUnavailable = phase === "error" || phase === "timeout";
   return (
     <figure ref={panelRef} className="image-preview-panel">
-      <button ref={closeBtnRef} type="button" data-role="media-lightbox-close" aria-label="关闭图片预览" onClick={onClose} className="image-preview-close">
+      <button
+        ref={closeBtnRef}
+        type="button"
+        data-role="media-lightbox-close"
+        title="关闭图片预览"
+        aria-label="关闭图片预览"
+        onClick={onClose}
+        className="image-preview-close"
+      >
         <Icon name="close" size={16} />
       </button>
 
@@ -178,7 +186,7 @@ export function SharedImageLightbox({
   onOpenChange,
   src,
   originalSrc,
-  alt = "图片预览",
+  alt,
   sourceOwner,
   isDiagram = false,
   allowSvg = false,
@@ -315,7 +323,20 @@ export function SharedImageLightbox({
     setPhase("ready");
     setShowLoadingIndicator(false);
     layoutHandleRef.current?.resize();
-    closeBtnRef.current?.focus({ preventScroll: true });
+  }, [open, phase, safeSrc]);
+
+  // 按 v0.1.3 基线还原（UIP-0295 / UIP-0450 / media-state.js:109-122,138）：
+  // 必须等 phase 退出 loading（React 已从 <dialog> 移除 visibility:hidden 的 .media-preview-loading）后再聚焦关闭按钮，
+  // 否则浏览器会忽略不可见按钮的 .focus()，导致焦点滞留 body、指针打开态无法命中 :focus:not(:focus-visible) 清除 box-shadow（桌面与手机共用）。
+  useEffect(() => {
+    if (!open || !safeSrc || phase === "loading") return;
+    const dialog = dialogRef.current;
+    const closeBtn = closeBtnRef.current;
+    if (!dialog || !closeBtn) return;
+    const focusedDialog = document.activeElement?.closest("dialog");
+    if (!focusedDialog || focusedDialog === dialog) {
+      closeBtn.focus({ preventScroll: true });
+    }
   }, [open, phase, safeSrc]);
 
   const handleImageLoad = useCallback(() => {
@@ -333,7 +354,6 @@ export function SharedImageLightbox({
       setPhase("ready");
       setShowLoadingIndicator(false);
       layoutHandleRef.current?.resize();
-      closeBtnRef.current?.focus({ preventScroll: true });
     };
     if (typeof img.decode === "function") void img.decode().then(finalize, finalize);
     else finalize();
@@ -351,14 +371,16 @@ export function SharedImageLightbox({
 
   const isLoading = phase === "loading";
   const isUnavailable = phase === "error" || phase === "timeout";
-  const displayAlt = alt || "图片";
-  const captionText = isUnavailable && captionPrefix ? `${captionPrefix}：${alt || "附件"}` : displayAlt;
+  // 按 v0.1.3 基线还原（UIP-0156、UIP-0294 / media-state.js:49,75,137）：保留传入文件名，无 alt 时三处分别兜底「图片预览」「图片」「附件」（桌面与手机共用）
+  const normalizedAlt = alt?.trim() || "";
+  const displayAlt = normalizedAlt || "图片";
+  const captionText = isUnavailable && captionPrefix ? `${captionPrefix}：${normalizedAlt || "附件"}` : displayAlt;
 
   return createPortal(
     <dialog
       ref={dialogRef}
       id="image-preview-dialog"
-      aria-label={alt || "图片预览"}
+      aria-label={normalizedAlt || "图片预览"}
       aria-busy={isLoading ? "true" : undefined}
       data-image-preview-dialog="true"
       data-role="media-lightbox"

@@ -1566,6 +1566,150 @@ test("UI-014 模型目录：新请求先返回时旧请求不能覆盖；隐藏�
   ctrl.dispose();
 });
 
+test("UIP-0067/0238/0301 composerCatalogController：/api/read/skills 契约守卫拦截无目标 Codex 与切会话过渡帧并复用全局缓存", async () => {
+  const { createComposerCatalogController, resolveSkillsRequestBody, resolveWorkspaceSkillsLoadParams } = await importWorkspaceModule(
+    "apps/elves-workspace/src/workspace/runtime/composerCatalogController.ts",
+  );
+
+  // 1) 请求体契约：Codex 必须有非空 threadId 或 projectId；Claude/Antigravity 无 threadId 时必须有 instanceId
+  assert.equal(resolveSkillsRequestBody({ backend: "codex", instanceId: "codex:local" }), null);
+  assert.equal(resolveSkillsRequestBody({ backend: "codex", instanceId: "codex:local", threadId: "   ", projectId: "" }), null);
+  assert.deepEqual(resolveSkillsRequestBody({ backend: "codex", instanceId: "codex:local", threadId: "t-1", projectId: "p-1" }), {
+    backend: "codex",
+    forceReload: false,
+    instanceId: "codex:local",
+    threadId: "t-1",
+  });
+  assert.deepEqual(resolveSkillsRequestBody({ backend: "codex", instanceId: "codex:local", projectId: "p-1" }), {
+    backend: "codex",
+    forceReload: false,
+    instanceId: "codex:local",
+    projectId: "p-1",
+  });
+  assert.equal(resolveSkillsRequestBody({ backend: "claude" }), null);
+  assert.deepEqual(resolveSkillsRequestBody({ backend: "claude", instanceId: "claude:wsl:u" }), {
+    backend: "claude",
+    forceReload: false,
+    instanceId: "claude:wsl:u",
+  });
+
+  // 2) 工作区目标解析：拦截冷启动无项目 Codex、切会话过渡帧、未确认归属的 Claude/AGY 与不可写会话
+  const baseCtx = {
+    authenticated: true,
+    creating: true,
+    selectedThreadId: null,
+    selectedProjectId: null,
+    activeBackend: "codex",
+    activeInstanceId: "codex:local",
+    capabilities: { projectlessCreation: true, claudeSessions: true, antigravitySessions: true },
+    threadMeta: null,
+  };
+  assert.equal(resolveWorkspaceSkillsLoadParams({ ...baseCtx, authenticated: false }), null);
+  assert.equal(resolveWorkspaceSkillsLoadParams(baseCtx), null, "冷启动无项目 Codex 新建态不得发 /api/read/skills");
+  assert.equal(resolveWorkspaceSkillsLoadParams({ ...baseCtx, creating: false }), null, "切会话 !creating && !selectedThreadId 过渡帧不得发请求");
+  assert.deepEqual(resolveWorkspaceSkillsLoadParams({ ...baseCtx, selectedProjectId: "proj-1" }), {
+    backend: "codex",
+    instanceId: "codex:local",
+    projectId: "proj-1",
+  });
+  assert.deepEqual(resolveWorkspaceSkillsLoadParams({ ...baseCtx, creating: false, selectedThreadId: "01a27c8b" }), {
+    backend: "codex",
+    instanceId: "codex:local",
+    threadId: "01a27c8b",
+  });
+  assert.equal(
+    resolveWorkspaceSkillsLoadParams({
+      ...baseCtx,
+      creating: false,
+      selectedThreadId: "antigravity-1",
+      activeBackend: "antigravity",
+      activeInstanceId: "antigravity:local",
+    }),
+    null,
+    "AGY/Claude 已有会话须等 threadMeta.id 匹配确认归属实例后再查",
+  );
+  assert.deepEqual(
+    resolveWorkspaceSkillsLoadParams({
+      ...baseCtx,
+      creating: false,
+      selectedThreadId: "antigravity-1",
+      activeBackend: "antigravity",
+      activeInstanceId: "antigravity:local",
+      threadMeta: { id: "antigravity-1", instanceId: "antigravity:wsl:u" },
+    }),
+    { backend: "antigravity", instanceId: "antigravity:wsl:u", threadId: "antigravity-1" },
+  );
+  assert.equal(
+    resolveWorkspaceSkillsLoadParams({
+      ...baseCtx,
+      creating: false,
+      selectedThreadId: "antigravity-1",
+      activeBackend: "antigravity",
+      activeInstanceId: "antigravity:local",
+      threadMeta: { id: "antigravity-1", instanceId: "antigravity:local", viewKind: "subagent" },
+    }),
+    null,
+  );
+  assert.equal(
+    resolveWorkspaceSkillsLoadParams({
+      ...baseCtx,
+      creating: false,
+      selectedThreadId: "t-side",
+      threadMeta: { id: "t-side", sideThreadClosed: true },
+    }),
+    null,
+  );
+  assert.deepEqual(resolveWorkspaceSkillsLoadParams({ ...baseCtx, activeBackend: "claude", activeInstanceId: "claude:wsl:u" }), {
+    backend: "claude",
+    instanceId: "claude:wsl:u",
+  });
+  assert.equal(
+    resolveWorkspaceSkillsLoadParams({ ...baseCtx, activeBackend: "claude", activeInstanceId: "claude:wsl:u", capabilities: { claudeSessions: false } }),
+    null,
+  );
+
+  // 3) loadSkills 运行时：拦截 Codex 无目标请求、命中后复用全局 Skills、clearCaches 清空与跨后端隔离校验
+  const calls = [];
+  const ctrl = createComposerCatalogController({
+    transport: {
+      requestJson: async (path, body) => {
+        calls.push({ path, body });
+        if (body.threadId === "claude-bad") return { ok: true, backend: "codex", data: [] };
+        return {
+          ok: true,
+          cwd: "E:/repo",
+          data: [
+            { name: "global-z", path: "/u/z", scope: "user", description: "全局 Z" },
+            { name: "repo-only", path: "/r/a", scope: "repo", description: "项目内" },
+            { name: "global-a", path: "/u/a", scope: "system", description: "全局 A" },
+          ],
+        };
+      },
+    },
+  });
+  assert.deepEqual((await ctrl.loadSkills({ backend: "codex", instanceId: "codex:local" })).skills, []);
+  assert.equal(calls.length, 0, "Codex 无 threadId/projectId 必须零网络请求");
+
+  const loaded = await ctrl.loadSkills({ backend: "codex", instanceId: "codex:local", threadId: "01a27c8b-a7a4-7fd3-b733-4a3f0fa7efbe" });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].path, "/api/read/skills");
+  assert.equal(loaded.skills.length, 3);
+
+  const cachedGlobals = await ctrl.loadSkills({ backend: "codex", instanceId: "codex:local" });
+  assert.equal(calls.length, 1, "Codex 无项目新建态复用全局 Skills 时仍不得发请求");
+  assert.deepEqual(
+    cachedGlobals.skills.map(s => s.name),
+    ["global-a", "global-z"],
+  );
+
+  await assert.rejects(ctrl.loadSkills({ backend: "claude", instanceId: "claude:wsl:u", threadId: "claude-bad" }), /Claude Skill 目录与当前实例不匹配/);
+
+  ctrl.clearCaches();
+  assert.deepEqual((await ctrl.loadSkills({ backend: "codex", instanceId: "codex:local" })).skills, []);
+  assert.equal(calls.length, 2);
+  ctrl.dispose();
+});
+
 test("UI-010 真实模块集成：composerController 与侧边面板定时发送提交、目标原因单源驱动及队列编辑态解锁一致", async () => {
   const { createComposerController, createThreadLiveStore, createReceiptStore, useSessionStore } = await loadComposerControllerIsolated();
   useSessionStore.getState().reset();
@@ -2698,6 +2842,147 @@ test("request-scheduler: turnIndex / turnsAround / hydrateOutput 均归属 P0 �
   } finally {
     resetRequestSchedulerForTests();
   }
+});
+
+test("request-scheduler: 不注册 unload 监听（UIP-0004/0239/0300/0307）并保留 pagehide/pageshow/visibilitychange/window.closed 生命周期", async () => {
+  const winListeners = new Map();
+  const docListeners = new Map();
+  const fakeWindow = {
+    closed: false,
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+  };
+  const fakeDocument = {
+    hidden: false,
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+  };
+  const fireWindow = (type, event = {}) => {
+    for (const fn of winListeners.get(type) || []) fn(event);
+  };
+  const fireDocument = (type, event = {}) => {
+    for (const fn of docListeners.get(type) || []) fn(event);
+  };
+
+  await withHarnessMocks(
+    {},
+    async loader => {
+      const sched = await loader.importModule("core/request-scheduler.js");
+
+      // 1) 严禁注册被 Chromium/WebView2 Permissions-Policy 禁止的 unload 监听
+      assert.equal(winListeners.has("unload"), false, "core/request-scheduler.js 不得注册 window unload 事件监听");
+      assert.equal(winListeners.has("pagehide"), true);
+      assert.equal(winListeners.has("pageshow"), true);
+      assert.equal(docListeners.has("visibilitychange"), true);
+
+      // 2) pagehide 须释放活跃槽位、取消排队项、中止在途去重读取并拒收后续请求
+      let inFlightAborted = false;
+      let markInFlightAcquired;
+      const inFlightAcquired = new Promise(r => {
+        markInFlightAcquired = r;
+      });
+      const inFlightPromise = sched.runScheduledRequest({
+        priority: sched.REQUEST_PRIORITY.P2,
+        dedupeKey: "lifecycle-inflight-read",
+        run: async (sig, acquireSlot) => {
+          const release = await acquireSlot();
+          markInFlightAcquired();
+          return await new Promise((_resolve, reject) => {
+            sig.addEventListener("abort", () => {
+              inFlightAborted = true;
+              release();
+              reject(sig.reason);
+            });
+          });
+        },
+      });
+      await inFlightAcquired;
+
+      let releaseHeldSlot = null;
+      await sched.runScheduledRequest({
+        priority: sched.REQUEST_PRIORITY.P2,
+        run: async (_sig, acquireSlot) => {
+          releaseHeldSlot = await acquireSlot();
+          return "held";
+        },
+      });
+      const queuedPromise = sched.runScheduledRequest({
+        priority: sched.REQUEST_PRIORITY.P2,
+        run: async (_sig, acquireSlot) => {
+          const release = await acquireSlot();
+          release();
+          return "queued";
+        },
+      });
+      await Promise.resolve();
+
+      fireWindow("pagehide", { persisted: false });
+      await assert.rejects(
+        () => inFlightPromise,
+        err => err?.name === "AbortError",
+      );
+      assert.equal(inFlightAborted, true, "pagehide 必须中止在途去重读取的共享 AbortSignal");
+      await assert.rejects(
+        () => queuedPromise,
+        err => err?.name === "AbortError",
+      );
+      // 幂等释放守卫不得在 pagehide 已强回收后再次扣减槽位
+      releaseHeldSlot?.();
+
+      const runP0Probe = () =>
+        sched.runScheduledRequest({
+          priority: sched.REQUEST_PRIORITY.P0,
+          run: async (_sig, acquireSlot) => {
+            const release = await acquireSlot();
+            release();
+            return "ok";
+          },
+        });
+      await assert.rejects(runP0Probe, err => err?.name === "AbortError");
+
+      // 3) 移动浏览器/WebView 前台恢复路径：hidden=true 时保持拒收，hidden=false 时恢复且 2 个 aux 槽位均已完整归还
+      fakeDocument.hidden = true;
+      fireDocument("visibilitychange");
+      await assert.rejects(runP0Probe, err => err?.name === "AbortError");
+
+      fakeDocument.hidden = false;
+      fireDocument("visibilitychange");
+      assert.equal(await runP0Probe(), "ok");
+
+      const recoveredReleases = [];
+      for (let i = 0; i < 2; i++) {
+        await sched.runScheduledRequest({
+          priority: sched.REQUEST_PRIORITY.P2,
+          run: async (_sig, acquireSlot) => {
+            recoveredReleases.push(await acquireSlot());
+            return i;
+          },
+        });
+      }
+      assert.equal(recoveredReleases.length, 2, "pagehide 回收后两个 aux 并发槽位均须可用");
+      for (const release of recoveredReleases) release();
+
+      // 4) BFCache 恢复路径：pagehide(persisted=true) -> pageshow 恢复调度
+      fireWindow("pagehide", { persisted: true });
+      await assert.rejects(runP0Probe, err => err?.name === "AbortError");
+      fireWindow("pageshow", { persisted: true });
+      assert.equal(await runP0Probe(), "ok");
+
+      // 5) 窗口已关闭（window.closed=true）后，即使触发 visibilitychange/pageshow 也必须永久拒收
+      fireWindow("pagehide", { persisted: false });
+      fakeWindow.closed = true;
+      fakeDocument.hidden = false;
+      fireDocument("visibilitychange");
+      await assert.rejects(runP0Probe, err => err?.name === "AbortError");
+      fireWindow("pageshow", { persisted: false });
+      await assert.rejects(runP0Probe, err => err?.name === "AbortError");
+    },
+    { globals: { window: fakeWindow, document: fakeDocument } },
+  );
 });
 
 // ---------------------------------------------------------------------------

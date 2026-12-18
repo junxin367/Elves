@@ -65,9 +65,26 @@ export interface ReaderFileEntry {
 export interface ReaderGitBranchInfo {
   branch?: string | null;
   detached?: boolean;
+  /** 按 v0.1.3 基线还原（UIP-0324 / UIP-0346 / UIP-0347）：后端返回的分离 HEAD 提交哈希 */
+  detachedHead?: string | null;
+  /** 按 v0.1.3 基线还原（UIP-0347）：后端 Git 读取不可用标记 */
+  unavailable?: boolean;
   head?: string | null;
   ahead?: number;
   behind?: number;
+}
+
+/** 按 v0.1.3 基线还原（UIP-0324）：项目文件树顶部 52px 页头所需工作区路径与 Git 分支元数据 */
+export interface ReaderFilesMeta {
+  root?: string;
+  path?: string;
+  revision?: string;
+  truncated?: boolean;
+  git?: ReaderGitBranchInfo | null;
+}
+
+export interface ReaderFilesPayload extends ReaderFilesMeta {
+  files: ReadonlyArray<ReaderFileEntry>;
 }
 
 export interface ReaderChangeRepository {
@@ -476,6 +493,8 @@ export interface ReaderTab {
   loadState: ReaderTabLoadState;
   errorMessage: string | null;
   filesData?: ReadonlyArray<ReaderFileEntry>;
+  /** 项目文件树元数据（工作区根路径、当前子目录与 Git 分支信息，供 52px 页头展示） */
+  filesMeta?: ReaderFilesMeta | null;
   changesData?: ReadonlyArray<ReaderChangeEntry>;
   /** 多仓库变更元数据（repositories、git 分支、截断提示、root/revision） */
   changesMeta?: Omit<ReaderChangesPayload, "files"> | null;
@@ -525,6 +544,8 @@ export interface OpenReaderTabInput {
   loadState?: ReaderTabLoadState;
   errorMessage?: string | null;
   filesData?: ReadonlyArray<ReaderFileEntry>;
+  /** 项目文件树元数据（工作区根路径、当前子目录与 Git 分支信息，供 52px 页头展示） */
+  filesMeta?: ReaderFilesMeta | null;
   changesData?: ReadonlyArray<ReaderChangeEntry>;
   changesMeta?: Omit<ReaderChangesPayload, "files"> | null;
   fileData?: ReaderFileContent | null;
@@ -562,6 +583,7 @@ export type ReaderTabPatch = Partial<
     | "loadState"
     | "errorMessage"
     | "filesData"
+    | "filesMeta"
     | "changesData"
     | "changesMeta"
     | "fileData"

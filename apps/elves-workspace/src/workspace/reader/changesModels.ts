@@ -1,6 +1,6 @@
 import { utf8ByteLength } from "../../../../../assets/harness/core/object-capabilities.js";
 import { sessionStatusPresentation } from "../../../../../assets/harness/session-status.js";
-import { estimateJsonByteSize, formatDurationCompact, normalizeReaderPath } from "./readerModels";
+import { displayWorkspaceName, displayWorkspacePath, estimateJsonByteSize, formatDurationCompact, normalizeReaderPath } from "./readerModels";
 import type {
   ReaderChangeEntry,
   ReaderChangeRepository,
@@ -283,13 +283,38 @@ const DIFF_SECTION_ORDER: ReadonlyArray<ReaderDiffSection> = ["staged", "unstage
 
 const REPOSITORY_NAME_CONTROL_RE = /[\u0000-\u001f\u007f]/u;
 
+// 按 v0.1.3 基线还原（UIP-0324 / UIP-0346 / UIP-0347）：对齐 session-files.js::workspaceBranchLabel，
+// 支持后端返回的 unavailable、detachedHead 与非 Git 空分支语义，并保留旧测试 { detached, head } 兼容。
 export function formatGitBranchLabel(git: ReaderGitBranchInfo | null | undefined): string {
-  if (!git) return "";
-  const branch = String(git.branch ?? "").trim();
-  if (branch) return branch;
-  const head = String(git.head ?? "").trim();
+  if (!git || typeof git !== "object") return "";
+  if (git.unavailable === true) return "分支不可用";
+  const branch = typeof git.branch === "string" ? git.branch.trim() : "";
+  if (branch && branch.length <= 16384 && !REPOSITORY_NAME_CONTROL_RE.test(branch)) return branch;
+  const detachedHead = typeof git.detachedHead === "string" ? git.detachedHead.trim() : "";
+  if (detachedHead && /^(?:[a-f\d]{40}|[a-f\d]{64})$/iu.test(detachedHead)) {
+    return `分离 HEAD · ${detachedHead.slice(0, 8)}`;
+  }
+  const head = typeof git.head === "string" ? git.head.trim() : "";
   if (git.detached && head) return `detached@${head.slice(0, 7)}`;
   if (head) return head.slice(0, 7);
+  if (git.branch === null && git.detachedHead === null) return "无 Git 分支";
+  return "";
+}
+
+/**
+ * 按 v0.1.3 基线还原（UIP-0346）：生成变更列表搜索框下方的仓库与变更计数汇总文案（如「2 个仓库 · 1 项变更」），
+ * 告警说明仍交由下方保留的 UIP-0353 告警横条展示，不重复拼接。
+ */
+export function formatChangesSummaryLine(entries: ReadonlyArray<ReaderChangeEntry>, meta?: Omit<ReaderChangesPayload, "files"> | null): string {
+  if (meta?.repositories) {
+    if (meta.repositories.length === 0) {
+      return meta.message ? "" : "当前项目未发现 Git 仓库。";
+    }
+    return `${meta.repositories.length} 个仓库 · ${entries.length} 项变更`;
+  }
+  if (entries.length > 0) {
+    return `${entries.length} 项变更`;
+  }
   return "";
 }
 
@@ -376,7 +401,9 @@ export function groupChangesByRepository(
           return [...inferred.values()];
         })();
 
-  const useRepoHeader = declaredRepos.length > 1 || declaredRepos.some(repo => Boolean(repo.path || repo.error || repo.git?.branch || repo.git?.head));
+  const useRepoHeader =
+    declaredRepos.length > 1 ||
+    declaredRepos.some(repo => Boolean(repo.path || repo.error || repo.git?.branch || repo.git?.head || repo.git?.detachedHead || repo.git?.unavailable));
 
   const groups: ChangesRepositoryGroup[] = [];
   for (const repo of declaredRepos) {
@@ -404,8 +431,11 @@ export function groupChangesByRepository(
       }),
     );
 
-    const rootSegments = normalizeReaderPath(repo.root).split("/").filter(Boolean);
-    const label = repo.name || normalizedRepoPath || rootSegments[rootSegments.length - 1] || "当前仓库";
+    // 按 v0.1.3 基线还原（UIP-0347）：对齐 session-tools.js:2443，兼容 Windows \\?\ 前缀与任意绝对路径，
+    // 从真实目录名提取分组标题并经 displayWorkspaceName 还原保留字符，仅路径缺失时回退“当前仓库”。
+    const normalizedRoot = normalizeReaderPath(repo.root);
+    const rootSegments = (normalizedRoot || displayWorkspacePath(repo.root)).split(/[\\/]/).filter(Boolean);
+    const label = displayWorkspaceName(repo.name || normalizedRepoPath || rootSegments[rootSegments.length - 1] || "") || "当前仓库";
     // 用户要求仓库行右侧显示该仓库的真实分支，不能用仓库名或外层项目分支兜底。
     const git = repo.git ?? (normalizedRepoPath === "" ? (meta?.git ?? null) : null);
 

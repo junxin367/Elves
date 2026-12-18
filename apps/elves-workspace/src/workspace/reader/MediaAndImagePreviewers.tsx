@@ -68,12 +68,25 @@ export function ImageFilePreviewer({
   const headCtrlRef = useRef<AbortController | null>(null);
 
   const [retrySeq, setRetrySeq] = useState(0);
-  const [naturalSize, setNaturalSize] = useState<{ w: number; h: number } | null>(() =>
-    fileData.width && fileData.height ? { w: fileData.width, h: fileData.height } : null,
-  );
-  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
-  const [errorMessage, setErrorMessage] = useState("");
+  const sourceResetKey = `${rawSource}::${fileData.width ?? ""}::${fileData.height ?? ""}::${retrySeq}`;
+  const fallbackNaturalSize = fileData.width && fileData.height ? { w: fileData.width, h: fileData.height } : null;
+  const [loadState, setLoadState] = useState<{
+    key: string;
+    status: "loading" | "ready" | "error";
+    errorMessage: string;
+    naturalSize: { w: number; h: number } | null;
+  }>(() => ({
+    key: sourceResetKey,
+    status: "loading",
+    errorMessage: "",
+    naturalSize: fallbackNaturalSize,
+  }));
   const [lightboxOpen, setLightboxOpen] = useState(false);
+
+  const isCurrentLoadState = loadState.key === sourceResetKey;
+  const status = isCurrentLoadState ? loadState.status : "loading";
+  const errorMessage = isCurrentLoadState ? loadState.errorMessage : "";
+  const naturalSize = isCurrentLoadState ? loadState.naturalSize : fallbackNaturalSize;
 
   const imageContextMenu = useImageContextMenu({
     isDesktopClient,
@@ -83,13 +96,10 @@ export function ImageFilePreviewer({
 
   useEffect(() => {
     headCtrlRef.current?.abort();
-    setStatus("loading");
-    setErrorMessage("");
-    setNaturalSize(fileData.width && fileData.height ? { w: fileData.width, h: fileData.height } : null);
     return () => {
       headCtrlRef.current?.abort();
     };
-  }, [rawSource, fileData.width, fileData.height, retrySeq]);
+  }, [sourceResetKey]);
 
   useEffect(() => {
     if (!visible) {
@@ -103,14 +113,23 @@ export function ImageFilePreviewer({
     const img = imgRef.current;
     if (!safeSrc || status !== "loading" || !img || !img.complete) return;
     if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-      setNaturalSize({ w: img.naturalWidth, h: img.naturalHeight });
-      setStatus("ready");
+      setLoadState({
+        key: sourceResetKey,
+        status: "ready",
+        errorMessage: "",
+        naturalSize: { w: img.naturalWidth, h: img.naturalHeight },
+      });
     }
-  }, [safeSrc, status]);
+  }, [safeSrc, sourceResetKey, status]);
 
   const handleImageError = useCallback(async () => {
-    setStatus("error");
-    setErrorMessage("图片载入失败，请检查线路后重试。");
+    const reqKey = sourceResetKey;
+    setLoadState({
+      key: reqKey,
+      status: "error",
+      errorMessage: "图片载入失败，请检查线路后重试。",
+      naturalSize: fallbackNaturalSize,
+    });
     if (!safeSrc || safeSrc.startsWith("data:")) return;
     headCtrlRef.current?.abort();
     const ctrl = new AbortController();
@@ -124,12 +143,16 @@ export function ImageFilePreviewer({
         signal: ctrl.signal,
       });
       if (ctrl.signal.aborted) return;
-      if (reply.status === 401 || reply.status === 403) setErrorMessage("访问授权已失效，请重新登录后重试。");
-      else if (reply.status === 404 || reply.status === 409 || reply.status === 410) setErrorMessage("图片文件已变更或不再可用，请刷新后重试。");
+      let nextMessage: string | null = null;
+      if (reply.status === 401 || reply.status === 403) nextMessage = "访问授权已失效，请重新登录后重试。";
+      else if (reply.status === 404 || reply.status === 409 || reply.status === 410) nextMessage = "图片文件已变更或不再可用，请刷新后重试。";
+      if (nextMessage) {
+        setLoadState(prev => (prev.key === reqKey && prev.status === "error" ? { ...prev, errorMessage: nextMessage } : prev));
+      }
     } catch {
       // 网络中断时保留默认错误提示
     }
-  }, [safeSrc]);
+  }, [fallbackNaturalSize, safeSrc, sourceResetKey]);
 
   if (!safeSrc) {
     return (
@@ -165,7 +188,7 @@ export function ImageFilePreviewer({
   ) as CSSProperties;
 
   return (
-    <div className="file-preview-stage relative flex min-h-0 flex-1 flex-col overflow-hidden" data-reader-preview="image">
+    <div className="file-preview-stage relative flex min-h-0 min-w-0 w-full flex-1 flex-col overflow-hidden" data-reader-preview="image">
       {status === "error" ? (
         <StateStage className="px-4">
           <StateBlock
@@ -200,10 +223,14 @@ export function ImageFilePreviewer({
           ) : null}
 
           {/* 用户要求文件页内图片不铺棋盘格、不加多余 28px 顶条，仅静态完整展示；点击复用全站唯一共享缩放灯箱，右键支持“复制图片” */}
+          {/* 按 v0.1.3 基线还原（UIP-0308）：图片加载中以 hidden（display: none）隐藏 .file-image-viewport，避免 Tailwind flex 覆盖原生 hidden 属性导致占位文案与图片框同流并存及解码后垂直上跳；就绪后切回 flex 居中展示（桌面与手机整页预览共用） */}
           <div
             hidden={status !== "ready"}
             style={{ containerType: "size" }}
-            className="file-image-viewport flex min-h-0 flex-1 items-center justify-center overflow-hidden p-3"
+            className={cn(
+              "file-image-viewport min-h-0 min-w-0 w-full flex-1 items-center justify-center overflow-hidden p-3",
+              status === "ready" ? "flex" : "hidden",
+            )}
           >
             <button
               type="button"
@@ -234,10 +261,13 @@ export function ImageFilePreviewer({
                 style={imgStyle}
                 onLoad={event => {
                   const img = event.currentTarget;
-                  if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-                    setNaturalSize({ w: img.naturalWidth, h: img.naturalHeight });
-                  }
-                  setStatus("ready");
+                  const nextSize = img.naturalWidth > 0 && img.naturalHeight > 0 ? { w: img.naturalWidth, h: img.naturalHeight } : fallbackNaturalSize;
+                  setLoadState({
+                    key: sourceResetKey,
+                    status: "ready",
+                    errorMessage: "",
+                    naturalSize: nextSize,
+                  });
                 }}
                 onError={() => {
                   void handleImageError();

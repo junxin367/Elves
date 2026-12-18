@@ -16,12 +16,14 @@ import {
 import {
   buildSessionScopeKey,
   estimateJsonByteSize,
+  isOversizedHtmlPreviewError,
   isSafeHtmlPreviewUrl,
   isSafeImageSourceUrl,
   isSafeMediaStreamUrl,
   isSafeNativePngIconUrl,
   mergeTextWindowSegment,
   normalizeReaderPath,
+  shouldOpenHtmlAsPreview,
 } from "../reader/readerModels";
 import { useReaderStore } from "../reader/readerStore";
 import { createReaderLiveRefresh } from "./readerLiveRefresh";
@@ -37,7 +39,10 @@ import type {
   ReaderFileContent,
   ReaderFileEntry,
   ReaderFileFormatRequest,
+  ReaderFilesMeta,
+  ReaderFilesPayload,
   ReaderFileWindowRequest,
+  ReaderGitBranchInfo,
   ReaderHtmlPreviewContent,
   ReaderSideSessionData,
   ReaderStoreHook,
@@ -484,12 +489,13 @@ class ReaderRuntimeController {
     return opts.requireLoadResult && !res ? null : opened.tab.id;
   }
 
+  // 按 v0.1.3 基线还原（UIP-0324）：提取并保留 /api/workspace/files 返回的 root/git 元数据供 52px 文件树页头展示。
   loadDirectory = async (
     target: ReaderTargetIdentity,
     tabId: string,
     path = "",
     opts: { readonly query?: string; readonly quiet?: AbortSignal } = {},
-  ): Promise<readonly ReaderFileEntry[] | null> => {
+  ): Promise<ReaderFilesPayload | null> => {
     const resolved = resolveScopeTarget(target);
     if (!resolved || this.disposed) return null;
     const query = (opts.query ?? "").trim();
@@ -499,8 +505,9 @@ class ReaderRuntimeController {
       execute: async token => {
         const tab = this.store.sessions[resolved.scopeKey]?.tabs.find(t => t.id === tabId);
         const expanded = new Set(tab?.expandedDirs);
+        let rootFilesMeta: ReaderFilesMeta | null = null;
         // 仅沿展开的目录逐级核对，父目录删除后不再读取其子级；全部就绪后一次替换。
-        const read = async (directory: string, prev?: readonly ReaderFileEntry[]): Promise<readonly ReaderFileEntry[]> => {
+        const read = async (directory: string, prev?: readonly ReaderFileEntry[], isRootCall = false): Promise<readonly ReaderFileEntry[]> => {
           const cacheKey = JSON.stringify(["files", resolved.projectCacheKey, directory, query]);
           const eff = await this.fetchWithFileCache(cacheKey, true, token, ifRevision =>
             this.postJson(
@@ -517,12 +524,22 @@ class ReaderRuntimeController {
           );
           // 同一来源可在多个会话打开，缓存版本不一定等于当前标签正在显示的版本。
           const version = asOptionalString(eff.revision);
+          if (isRootCall && eff.notModified !== true) {
+            const rawGit = eff.git && typeof eff.git === "object" ? (eff.git as ReaderGitBranchInfo) : null;
+            rootFilesMeta = {
+              root: asOptionalString(eff.root),
+              path: asOptionalString(eff.path) ?? directory,
+              revision: version,
+              truncated: asBoolean(eff.truncated),
+              git: rawGit,
+            };
+          }
           const entries = version && prev && this.directoryRevisions.get(prev) === version ? prev : normalizeDirectoryEntries(eff.files);
           let next: ReaderFileEntry[] | undefined;
           for (const [index, entry] of entries.entries()) {
             if (query || !entry.isDirectory || !expanded.delete(entry.path) || directory === entry.path) continue;
             const old = entry.children ?? prev?.find(item => item.path === entry.path)?.children;
-            const children = await read(entry.path, old);
+            const children = await read(entry.path, old, false);
             if (children === entry.children) continue;
             next ??= entries.slice();
             next[index] = { ...entry, children };
@@ -531,8 +548,15 @@ class ReaderRuntimeController {
           if (version) this.directoryRevisions.set(result, version);
           return result;
         };
-        const filesData = await read(path, tab?.filesData);
-        return { value: filesData, patch: tab?.filesData === filesData ? {} : { filesData } };
+        const filesData = await read(path, tab?.filesData, true);
+        const nextFilesMeta = rootFilesMeta ?? tab?.filesMeta ?? null;
+        const patch: ReaderTabPatch = {};
+        if (tab?.filesData !== filesData) patch.filesData = filesData;
+        if (rootFilesMeta && JSON.stringify(tab?.filesMeta ?? null) !== JSON.stringify(rootFilesMeta)) {
+          patch.filesMeta = rootFilesMeta;
+        }
+        const payload: ReaderFilesPayload = { ...(nextFilesMeta ?? {}), files: filesData };
+        return { value: payload, patch };
       },
     });
   };
@@ -617,17 +641,57 @@ class ReaderRuntimeController {
     });
   };
 
-  openFileTab = (
+  openFileTab = async (
     target: ReaderTargetIdentity,
     path: string,
-    opts: { readonly line?: number | null; readonly window?: ReaderFileWindowRequest; readonly format?: ReaderFileFormatRequest } = {},
-  ): Promise<string | null> =>
-    this.openScopedTab(
+    opts: {
+      readonly line?: number | null;
+      readonly window?: ReaderFileWindowRequest;
+      readonly format?: ReaderFileFormatRequest;
+      readonly preferSource?: boolean;
+    } = {},
+  ): Promise<string | null> => {
+    const allowHtmlPreview = this.options.getCapabilities?.().workspaceHtmlPreview === true;
+    // 用户要求（2026-12-18 15:33）：所有入口打开 HTML 文件默认使用隔离预览显示；指定正整数行号、显式切回源码或非桌面端继续走源码。
+    if (shouldOpenHtmlAsPreview(path, { allowHtmlPreview, line: opts.line, preferSource: opts.preferSource })) {
+      const resolved = resolveScopeTarget(target);
+      if (!resolved || this.disposed) return null;
+      let oversized = false;
+      const opened = this.store.openTab(
+        {
+          sourceProjectId: target.sourceProjectId ?? undefined,
+          sourceThreadId: target.sourceThreadId ?? undefined,
+          loadState: "loading",
+          kind: "html-preview",
+          path,
+        },
+        resolved.scopeKey,
+      );
+      if (!opened) return null;
+      await this.loadHtmlPreview(resolved, opened.tab.id, path, {
+        onOversized: () => {
+          oversized = true;
+        },
+      });
+      if (oversized && !this.disposed) {
+        // 超过 4 MiB（HTTP 413）自动移除预览标签并无缝降级为分块源码滚动视图
+        this.store.closeTab(opened.tab.id, resolved.scopeKey);
+        return this.openScopedTab(
+          target,
+          { kind: "file", path, line: opts.line ?? null },
+          (_r, tabId) => this.loadFile(target, tabId, path, { window: opts.window, format: opts.format }),
+          { includeSourceThread: true, guard: Boolean(path) },
+        );
+      }
+      return opened.tab.id;
+    }
+    return this.openScopedTab(
       target,
       { kind: "file", path, line: opts.line ?? null },
       (_r, tabId) => this.loadFile(target, tabId, path, { window: opts.window, format: opts.format }),
       { includeSourceThread: true, guard: Boolean(path) },
     );
+  };
 
   private async requestChangesRaw(payload: Record<string, unknown>, signal: AbortSignal): Promise<Record<string, unknown>> {
     if (this.now() < this.legacyChangesUntil) return this.postJson("/api/workspace/changes", payload, { signal });
@@ -772,12 +836,20 @@ class ReaderRuntimeController {
       guard: Boolean(path),
     });
 
-  private loadHtmlPreview(resolved: ResolvedScope, tabId: string, path: string, opts: { reloadSeq?: number; quiet?: AbortSignal }) {
+  private loadHtmlPreview(resolved: ResolvedScope, tabId: string, path: string, opts: { reloadSeq?: number; quiet?: AbortSignal; onOversized?: () => void }) {
     const previous = opts.quiet ? this.store.sessions[resolved.scopeKey]?.tabs.find(t => t.id === tabId)?.htmlPreviewData : null;
     const live = this.options.getCapabilities?.().workspaceFilesLive;
     return this.runScopedTabLoad(resolved.scopeKey, tabId, {
       quiet: opts.quiet,
       fallbackError: "无法初始化 HTML 隔离预览。",
+      onError: error => {
+        const failure = toRuntimeApiError(error, "无法初始化 HTML 隔离预览。");
+        if (isOversizedHtmlPreviewError(failure)) {
+          opts.onOversized?.();
+          if (opts.onOversized) return {};
+        }
+        return null;
+      },
       execute: async token => {
         const result = await this.postJson(
           "/api/workspace/html-preview-session",

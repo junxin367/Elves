@@ -9,6 +9,7 @@ import { Spinner } from "./Spinner";
  * 左右内边距通过 --ui-control-pad-x 在 360px～760px 视口连续线性收缩（10px→5px；紧凑模式固定 5px），图标与当前按钮文字等大（1em）
  * 且整体水平垂直居中、图文间距 5px，高度档位 32px / 36px（默认）/ 40px；图标按钮（iconOnly）为正方形热区豁免 1.5× 比例规则；
  * 遵循操作控件禁选文字（select-none）与 1px 内描边焦点（.elves-focus-ring），最外缘与原外框对齐不跳动。
+ * 按 v0.1.3 基线还原（UIP-0014 / UIP-0281 / UIP-0350）：移除 Tailwind transition 覆盖，统一沿用 motion-overlays.css @layer base button 规则（background-color/border-color/opacity 0.15s ease）。
  */
 export const buttonVariants = cva(
   [
@@ -16,7 +17,6 @@ export const buttonVariants = cva(
     "relative inline-flex shrink-0 items-center justify-center gap-[5px] max-w-full",
     "rounded-[var(--radius-control,8px)] border py-0 font-medium leading-[1.2] whitespace-nowrap",
     "select-none touch-manipulation cursor-pointer",
-    "transition-[background-color,border-color,color,opacity] duration-[var(--duration-control-color,var(--duration-control,150ms))]",
     "[&_svg]:shrink-0",
   ],
   {

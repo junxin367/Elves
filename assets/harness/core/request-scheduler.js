@@ -182,7 +182,6 @@ function trackRelease(release) {
 }
 
 let localWindowUnloading = false;
-let localWindowUnloaded = false;
 
 function releaseLocalWindowResources() {
   localWindowUnloading = true;
@@ -212,22 +211,17 @@ function releaseLocalWindowResources() {
 }
 
 if (typeof globalThis.window?.addEventListener === "function") {
-  // 整页离开时归还本页并发槽位并取消排队请求；
-  // 同步支持移动浏览器/WebView 的 pagehide → visibilitychange(hidden=false) 与 pageshow 回前台恢复路径，
-  // 仅真正 unload 后的窗口保持永久拒收。
+  // 按 v0.1.3 基线还原（UIP-0004、UIP-0239、UIP-0300、UIP-0307）：禁止注册 window unload 监听（Permissions-Policy 违规数 = 0），
+  // 统一改由 pagehide 归还本页并发槽位、取消排队与在途请求，并保留移动浏览器/WebView 的 pagehide → visibilitychange(hidden=false) / pageshow 回前台恢复路径，
+  // 窗口关闭后由 window.closed 守卫保持拒收。
   globalThis.window.addEventListener("pagehide", releaseLocalWindowResources);
-  globalThis.window.addEventListener("unload", () => {
-    localWindowUnloaded = true;
-    releaseLocalWindowResources();
-  });
   globalThis.window.addEventListener("pageshow", () => {
     localWindowUnloading = false;
-    localWindowUnloaded = false;
   });
 }
 if (typeof globalThis.document?.addEventListener === "function") {
   globalThis.document.addEventListener("visibilitychange", () => {
-    if (!globalThis.document.hidden && !localWindowUnloaded && !isWindowClosed(globalThis.window)) {
+    if (!globalThis.document.hidden && !isWindowClosed(globalThis.window)) {
       localWindowUnloading = false;
     }
   });
@@ -241,7 +235,7 @@ export function releaseAuxSlot(coord, isSidePanel) {
 
 function acquireHttpSlot({ priority, signal, isSidePanel, slotHandle = null }) {
   if (signal?.aborted) return Promise.reject(abortError(signal.reason));
-  if (localWindowUnloading || localWindowUnloaded || isWindowClosed(globalThis.window)) {
+  if (localWindowUnloading || isWindowClosed(globalThis.window)) {
     return Promise.reject(abortError("窗口已卸载"));
   }
   const coord = localCoordinator;
@@ -476,7 +470,6 @@ export function runScheduledRequest({ priority, dedupeKey = null, signal = null,
 
 export function resetRequestSchedulerForTests() {
   localWindowUnloading = false;
-  localWindowUnloaded = false;
   inFlightReads.clear();
   localActiveReleases.clear();
   localPendingEntries.clear();

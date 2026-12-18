@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { loadUiStylesheet } from "./harness-css-helper.mjs";
 import { REPO_ROOT, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
 const READER_DIR = path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader");
@@ -30,8 +31,10 @@ const {
   createChangesLruCache,
   createReaderStore,
   deriveTabTitle,
+  formatChangesSummaryLine,
   formatCompressionRatio,
   formatDurationCompact,
+  formatGitBranchLabel,
   formatMissingChangeMessage,
   formatSubagentStatusText,
   groupChangesByRepository,
@@ -769,7 +772,7 @@ test("测试 7：源码架构与安全合规守卫（VirtualizedDiffView / panel
   assert.match(viewsSource, /<MarkdownView[\s\S]*fileDocument/, "Markdown 文件详情必须复用 Phase 1 MarkdownView");
 
   // 4. WorkspaceReader 接入 Phase 1 OPT-025 panelPushController、桌面专属隐藏保活 HTML iframe、以及移动端 @elves/ui MobileScreen
-  const workspaceSource = `${sources.get("WorkspaceReader.tsx") ?? ""}\n${sources.get("useReaderHooks.ts") ?? ""}`;
+  const workspaceSource = `${sources.get("WorkspaceReader.tsx") ?? ""}\n${sources.get("MobileReaderOverlay.tsx") ?? ""}\n${sources.get("useReaderHooks.ts") ?? ""}`;
   assert.match(workspaceSource, /createPanelPushController/, "WorkspaceReader 必须接入 Phase 1 panelPushController");
   assert.match(workspaceSource, /acquireAnchorToken/, "拖拽调宽必须经 panelPushController 申请独立 anchorToken");
   assert.match(workspaceSource, /releaseAnchorToken/, "拖拽结束/取消必须释放 anchorToken");
@@ -1665,4 +1668,727 @@ test("Diff 内容去除头信息显示：stripDiffFileHeaders 与主 Diff 引擎
   // 5. 会话内联编辑差异回退路径必须调用 stripDiffFileHeaders
   const msgViewsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/MessageItemViews.tsx"), "utf8");
   assert.match(msgViewsSrc, /stripDiffFileHeaders\(file\.diff\)/, "EditedFilesSummaryCard 内联 diff 必须剥离文件头信息");
+});
+
+test("UIP-0324 / UIP-0346 / UIP-0347：文件树与变更列表 52px 页头元数据透传、汇总行、Windows 长路径前缀兼容与移动端去重", async t => {
+  // 1. UIP-0347：normalizeReaderPath 剥离 Windows \\?\ / //?/ 前缀且不放行越界遍历
+  assert.equal(normalizeReaderPath("\\\\?\\E:\\code\\junes\\github\\CodexPlusPlus\\"), "E:/code/junes/github/CodexPlusPlus");
+  assert.equal(normalizeReaderPath("//?/E:/code/junes/github/CodexPlusPlus/"), "E:/code/junes/github/CodexPlusPlus");
+  assert.equal(normalizeReaderPath("\\\\?\\E:\\code\\..\\escape"), "");
+
+  // 2. UIP-0347 & UIP-0346：多仓库分组从 Windows verbatim root 正确提取真实目录名，并支持后端 unavailable / detachedHead 分支状态
+  const changesMeta = {
+    root: "\\\\?\\E:\\code\\junes\\github\\CodexPlusPlus",
+    truncated: true,
+    message: "部分仓库或文件未能完整读取，请查看仓库状态后刷新。",
+    git: { branch: "main", detachedHead: null },
+    repositories: [
+      { path: "", root: "\\\\?\\E:\\code\\junes\\github\\CodexPlusPlus\\", git: { branch: "main", detachedHead: null } },
+      {
+        path: ".dev-tools/uv-cache/sdists-v9",
+        root: "\\\\?\\E:\\code\\junes\\github\\CodexPlusPlus\\.dev-tools\\uv-cache\\sdists-v9",
+        git: { unavailable: true },
+        error: "当前会话的工作目录不在 Git 仓库中",
+      },
+    ],
+  };
+  const changeFiles = [{ path: "crates/elves-core/src/debug_baseline.rs", repository: "", section: "unstaged", status: "M" }];
+  const repoGroups = groupChangesByRepository(changeFiles, changesMeta);
+  assert.equal(repoGroups.length, 2);
+  assert.equal(repoGroups[0].label, "CodexPlusPlus", "根仓库目录名不得因 \\\\?\\ 前缀退化为「当前仓库」");
+  assert.equal(repoGroups[0].fileCount, 1);
+  assert.equal(repoGroups[0].branchLabel, "main");
+  assert.equal(repoGroups[1].label, ".dev-tools/uv-cache/sdists-v9");
+  assert.equal(repoGroups[1].branchLabel, "分支不可用");
+  assert.equal(formatGitBranchLabel({ branch: null, detachedHead: "0123456789abcdef0123456789abcdef01234567" }), "分离 HEAD · 01234567");
+  assert.equal(formatGitBranchLabel({ branch: null, detachedHead: null }), "无 Git 分支");
+  assert.equal(formatGitBranchLabel(null), "");
+  assert.equal(formatChangesSummaryLine(changeFiles, changesMeta), "2 个仓库 · 1 项变更");
+  assert.equal(formatChangesSummaryLine(changeFiles, { root: "/repo" }), "1 项变更");
+
+  // 3. UIP-0324：readerController.loadDirectory 透传 /api/workspace/files 的 root 与 git 元数据，并在 notModified 静默复核后保持不丢失
+  const { reader, tab, notify, tick } = liveFixture(t, (_, body) => {
+    if (body.ifRevision === "rev-files-1") return { watchId: "files-meta", notModified: true, revision: "rev-files-1" };
+    return {
+      watchId: "files-meta",
+      revision: "rev-files-1",
+      root: "E:/code/junes/github/CodexPlusPlus",
+      path: "",
+      git: { branch: "main", detachedHead: null },
+      files: [{ path: "Cargo.toml", name: "Cargo.toml", kind: "file", size: 4200 }],
+    };
+  });
+  const filesTabId = await reader.openFilesTab({ threadId: "a" });
+  assert.ok(filesTabId);
+  assert.equal(tab(filesTabId).filesMeta?.root, "E:/code/junes/github/CodexPlusPlus");
+  assert.equal(tab(filesTabId).filesMeta?.git?.branch, "main");
+  notify("files-meta");
+  await tick(500);
+  assert.equal(tab(filesTabId).filesMeta?.root, "E:/code/junes/github/CodexPlusPlus", "notModified 静默复核不得丢弃 filesMeta.root");
+  assert.equal(tab(filesTabId).filesMeta?.git?.branch, "main");
+
+  // 4. 源码结构守卫：桌面 52px 页头、变更汇总行、title 去 \\?\ 与移动端 hideDetailHeader 透传防双页头
+  const listViewsSrc = readFileSync(path.join(READER_DIR, "ReaderListViews.tsx"), "utf8");
+  const dispatcherSrc = readFileSync(path.join(READER_DIR, "ReaderTabContentDispatcher.tsx"), "utf8");
+  assert.match(listViewsSrc, /className="session-tools-heading flex min-h-\[52px\]/, "文件树与变更列表必须恢复 52px .session-tools-heading 页头");
+  assert.match(listViewsSrc, /title=\{displayWorkspacePath\(repo\.root\) \|\| repo\.label\}/, "仓库分组头 title 必须经 displayWorkspacePath 剥离 \\\\?\\ 前缀");
+  assert.match(listViewsSrc, /\$\{repo\.label\} · \$\{repo\.fileCount\}/, "仓库分组头必须按「<目录名> · <数量>」格式显示");
+  assert.match(listViewsSrc, /formatChangesSummaryLine\(/, "变更列表必须展示仓库变更汇总行");
+  assert.match(dispatcherSrc, /<FilesTreeView[\s\S]*?hideDetailHeader=\{hideDetailHeader\}/, "FilesTreeView 必须透传 hideDetailHeader 防止移动端双页头");
+  assert.match(dispatcherSrc, /<ChangesListView[\s\S]*?hideDetailHeader=\{hideDetailHeader\}/, "ChangesListView 必须透传 hideDetailHeader 防止移动端双页头");
+});
+
+test("UIP-0296 / UIP-0297：全屏视频灯箱居中布局与 760px 手机收紧规则、稳定 dimensions 引用与 reset 后起播顺序", () => {
+  const appCss = loadUiStylesheet("app-workspace");
+  assert.equal(
+    appCss.getDeclarationValue(".video-preview-dialog", "--preview-min-width", { media: null }),
+    "280px",
+    "全屏视频灯箱须定义 --preview-min-width: 280px（UIP-0296）",
+  );
+  assert.equal(appCss.getDeclarationValue(".video-preview-panel", "display", { media: null }), "flex", ".video-preview-panel 须启用 flex 布局（UIP-0296）");
+  assert.equal(appCss.getDeclarationValue(".video-preview-panel", "flex-direction", { media: null }), "column", ".video-preview-panel 须纵向排列（UIP-0296）");
+  assert.equal(appCss.getDeclarationValue(".video-preview-panel", "align-items", { media: null }), "center", ".video-preview-panel 须水平居中（UIP-0296）");
+  assert.equal(
+    appCss.getDeclarationValue(".video-preview-panel", "padding", { media: null }),
+    "8px 12px 10px",
+    ".video-preview-panel 内边距须对齐基线 8px 12px 10px（UIP-0296）",
+  );
+  assert.equal(
+    appCss.getDeclarationValue(".video-preview-panel", "padding", { media: /max-width:\s*760px/ }),
+    "6px 8px 8px",
+    "<=760px 手机断点 .video-preview-panel 内边距须收紧为 6px 8px 8px（UIP-0296 手机连带）",
+  );
+  assert.equal(
+    appCss.getDeclarationValue(".video-preview-controls", "column-gap", { media: /max-width:\s*760px/ }),
+    "8px",
+    "<=760px 手机断点 .video-preview-controls 列间距须收紧为 8px（UIP-0296 手机连带）",
+  );
+
+  const lightboxSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/media/SharedVideoLightbox.tsx"), "utf8");
+  assert.match(
+    lightboxSrc,
+    /const stableDimensions = useMemo<MediaPreviewDimensions \| null>\([\s\S]*?\[dimWidth,\s*dimHeight\]/,
+    "SharedVideoLightbox 须按宽高标量记忆化 stableDimensions 防止重渲染误触发 releaseVideoElement（UIP-0297）",
+  );
+  assert.match(lightboxSrc, /dimensions:\s*stableDimensions/, "useSharedVideoController 须接收稳定的 stableDimensions");
+  assert.match(lightboxSrc, /max-\[760px\]:gap-x-2/, "控制栏须对齐 760px 手机端 8px 列间距（UIP-0296 手机连带）");
+  const ctrlCallIdx = lightboxSrc.indexOf("const ctrl = useSharedVideoController(");
+  const layoutIdx = lightboxSrc.indexOf("useLayoutEffect(() => {");
+  const autoplayEffectIdx = lightboxSrc.indexOf("if (autoplay) {\n      ctrl.startPlayback();");
+  const effectBeforeAutoplayIdx = lightboxSrc.lastIndexOf("useEffect(() => {", autoplayEffectIdx);
+  assert.ok(ctrlCallIdx > 0 && layoutIdx > ctrlCallIdx, "useSharedVideoController 须声明在布局 effect 之前");
+  assert.ok(
+    effectBeforeAutoplayIdx > layoutIdx && autoplayEffectIdx > effectBeforeAutoplayIdx,
+    "autoplay 起播须位于 useSharedVideoController 之后的 useEffect，确保在 handleResetState 与 closedRef 复位后执行（UIP-0297）",
+  );
+
+  const previewerSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/FileVideoPreviewer.tsx"), "utf8");
+  assert.match(previewerSrc, /const lightboxDimensions = useMemo\(/, "FileVideoPreviewer 须记忆化 lightboxDimensions 传入 SharedVideoLightbox（UIP-0297）");
+  assert.match(previewerSrc, /dimensions=\{lightboxDimensions\}/, "SharedVideoLightbox 须消费记忆化后的 lightboxDimensions");
+  assert.match(previewerSrc, /wasPlaying \|\| currentPos === 0/, "文件预览从 0:00 打开全屏视频灯箱须默认 autoplay=true（UIP-0297）");
+});
+
+test("UIP-0308：图片预览加载态 .file-image-viewport 互斥隐藏不与 flex 共存、就绪态切回 flex 且源切换无重置竞态", async () => {
+  const { transformWithOxc } = await import("vite");
+  const mediaPath = path.join(READER_DIR, "MediaAndImagePreviewers.tsx");
+  const mediaSrc = readFileSync(mediaPath, "utf8");
+  const transformed = await transformWithOxc(mediaSrc, mediaPath, {
+    lang: "tsx",
+    jsx: { runtime: "classic", pragma: "__h", pragmaFrag: "__Frag" },
+  });
+  const bodyCode = transformed.code
+    .replace(/^\s*import\s+[\s\S]*?;\s*$/gm, "")
+    .replace(/^\s*export\s*\{[\s\S]*?\};\s*$/gm, "")
+    .replace(/\bexport\s+(?=function|const)\b/g, "");
+
+  const states = [];
+  const refs = [];
+  const effects = [];
+  const pendingEffects = [];
+  let stateIdx = 0;
+  let refIdx = 0;
+  let effectIdx = 0;
+  let dirtyState = false;
+  const hooks = {
+    useState(initial) {
+      const i = stateIdx++;
+      if (!(i in states)) states[i] = typeof initial === "function" ? initial() : initial;
+      const setState = next => {
+        const resolved = typeof next === "function" ? next(states[i]) : next;
+        if (!Object.is(states[i], resolved)) {
+          states[i] = resolved;
+          dirtyState = true;
+        }
+      };
+      return [states[i], setState];
+    },
+    useRef(initial) {
+      const i = refIdx++;
+      if (!(i in refs)) refs[i] = { current: initial };
+      return refs[i];
+    },
+    useCallback(fn) {
+      return fn;
+    },
+    useEffect(fn, deps) {
+      const i = effectIdx++;
+      const prev = effects[i];
+      const changed = !prev || !deps || prev.deps.length !== deps.length || deps.some((d, k) => !Object.is(d, prev.deps[k]));
+      if (changed) {
+        effects[i] = { deps: deps ? [...deps] : [], cleanup: prev?.cleanup ?? null };
+        pendingEffects.push({ idx: i, fn });
+      }
+    },
+  };
+  const flushEffects = () => {
+    while (pendingEffects.length > 0) {
+      const { idx, fn } = pendingEffects.shift();
+      effects[idx].cleanup?.();
+      const cleanup = fn();
+      effects[idx].cleanup = typeof cleanup === "function" ? cleanup : null;
+    }
+  };
+
+  const Frag = Symbol("Fragment");
+  const stub = name => Symbol(name);
+  const createEl = (type, props, ...children) => ({ type, props: { ...(props || {}), children } });
+  const loadPreviewer = new Function(
+    "Button",
+    "Icon",
+    "Spinner",
+    "StateBlock",
+    "StateStage",
+    "cn",
+    "useCallback",
+    "useEffect",
+    "useRef",
+    "useState",
+    "formatByteSize",
+    "IMAGE_PREVIEW_LOAD_DELAY_MS",
+    "MEDIA_LOAD_TIMEOUT_MS",
+    "SharedImageLightbox",
+    "SharedVideoLightbox",
+    "VIDEO_PREVIEW_LOADING_DELAY_MS",
+    "closeActiveMediaPreviews",
+    "releaseVideoElement",
+    "useImageContextMenu",
+    "FileVideoPreviewer",
+    "UnavailableFileCard",
+    "isSafeImageSourceUrl",
+    "isSafeMediaStreamUrl",
+    "__h",
+    "__Frag",
+    `${bodyCode}\nreturn ImageFilePreviewer;`,
+  );
+  const ImageFilePreviewer = loadPreviewer(
+    stub("Button"),
+    stub("Icon"),
+    stub("Spinner"),
+    stub("StateBlock"),
+    stub("StateStage"),
+    (...parts) => parts.filter(Boolean).join(" "),
+    hooks.useCallback,
+    hooks.useEffect,
+    hooks.useRef,
+    hooks.useState,
+    n => `${n} B`,
+    200,
+    15000,
+    stub("SharedImageLightbox"),
+    stub("SharedVideoLightbox"),
+    200,
+    () => {},
+    () => {},
+    () => ({ close() {}, openForImage() {}, contextMenuNode: null }),
+    stub("FileVideoPreviewer"),
+    stub("UnavailableFileCard"),
+    isSafeImageSourceUrl,
+    isSafeMediaStreamUrl,
+    createEl,
+    Frag,
+  );
+
+  const renderOnce = props => {
+    stateIdx = 0;
+    refIdx = 0;
+    effectIdx = 0;
+    dirtyState = false;
+    return ImageFilePreviewer(props);
+  };
+  const findNode = (node, predicate) => {
+    if (!node || typeof node !== "object") return null;
+    if (predicate(node)) return node;
+    const list = Array.isArray(node.props?.children) ? node.props.children : [node.props?.children];
+    for (const child of list.flat(Infinity)) {
+      const hit = findNode(child, predicate);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  const classTokens = node =>
+    String(node?.props?.className ?? "")
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean);
+
+  const imgA = "/api/workspace/media/82851f113c67420cbebdc9acea0704c7c2a2ee76196a48a89e438ad0e8eae059";
+  const imgB = "/api/workspace/media/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const propsA = {
+    filePath: "docs/architecture/elves-system-architecture.drawio.png",
+    fileData: { path: "docs/architecture/elves-system-architecture.drawio.png", text: "", imageUrl: imgA, width: 2400, height: 1900 },
+  };
+
+  // 1. 加载态：展示居中状态文案，.file-image-viewport 必须隐藏且不与 Tailwind flex 共存（防止覆盖 [hidden]）
+  const loadingTree = renderOnce(propsA);
+  const statusEl = findNode(loadingTree, n => n.type === "p" && n.props?.role === "status");
+  const loadingViewport = findNode(loadingTree, n => classTokens(n).includes("file-image-viewport"));
+  const loadingImg = findNode(loadingTree, n => n.type === "img");
+  assert.ok(statusEl, "图片加载态必须显示 role=status 占位文案");
+  assert.equal(loadingViewport?.props?.hidden, true, "图片加载态 .file-image-viewport 必须保留 hidden 属性");
+  assert.equal(classTokens(loadingViewport).includes("hidden"), true, "图片加载态 .file-image-viewport 必须使用 hidden（display: none）");
+  assert.equal(classTokens(loadingViewport).includes("flex"), false, "图片加载态 .file-image-viewport 禁止同时挂载 flex 覆盖原生 hidden");
+
+  // 2. 首次挂载 onLoad 先于首轮 useEffect 到达后冲刷 effect：不得被无条件重置回 loading
+  loadingImg.props.onLoad({ currentTarget: { naturalWidth: 2400, naturalHeight: 1900 } });
+  flushEffects();
+  const readyTree = renderOnce(propsA);
+  flushEffects();
+  const readyViewport = findNode(readyTree, n => classTokens(n).includes("file-image-viewport"));
+  const readyTrigger = findNode(readyTree, n => classTokens(n).includes("file-image-trigger"));
+  const readyImg = findNode(readyTree, n => n.type === "img");
+  assert.equal(dirtyState, false, "就绪态重渲染不得产生多余状态回退");
+  assert.equal(
+    findNode(readyTree, n => n.type === "p" && n.props?.role === "status"),
+    null,
+    "就绪态必须卸载加载中占位文案",
+  );
+  assert.equal(readyViewport?.props?.hidden, false, "就绪态 .file-image-viewport 必须移除 hidden");
+  assert.equal(classTokens(readyViewport).includes("flex"), true, "就绪态 .file-image-viewport 必须切回 flex 居中布局");
+  assert.equal(classTokens(readyViewport).includes("hidden"), false, "就绪态 .file-image-viewport 不得残留 hidden 类");
+  assert.equal(classTokens(readyTrigger).includes("cursor-zoom-in"), true, "须保留 UIP-0342 图片放大光标 cursor-zoom-in");
+  assert.equal(classTokens(readyImg).includes("max-w-full") && classTokens(readyImg).includes("max-h-full"), true, "须保留 UIP-0342 100% 自适应上限");
+
+  // 3. 切换图片源（sourceResetKey 变化）：首帧无需等待 effect 即同步回退加载态并隐藏视口，加载后再次切回 flex
+  const propsB = {
+    filePath: "docs/architecture/next.png",
+    fileData: { path: "docs/architecture/next.png", text: "", imageUrl: imgB, width: 1200, height: 800 },
+  };
+  const switchedLoadingTree = renderOnce(propsB);
+  const switchedViewport = findNode(switchedLoadingTree, n => classTokens(n).includes("file-image-viewport"));
+  assert.ok(
+    findNode(switchedLoadingTree, n => n.type === "p" && n.props?.role === "status"),
+    "切换图片源首帧须立即显示加载文案",
+  );
+  assert.equal(switchedViewport?.props?.hidden, true, "切换图片源首帧 .file-image-viewport 须立即隐藏");
+  assert.equal(classTokens(switchedViewport).includes("hidden") && !classTokens(switchedViewport).includes("flex"), true, "切换图片源首帧须互斥切回 hidden");
+
+  findNode(switchedLoadingTree, n => n.type === "img").props.onLoad({ currentTarget: { naturalWidth: 1200, naturalHeight: 800 } });
+  flushEffects();
+  const switchedReadyTree = renderOnce(propsB);
+  const switchedReadyViewport = findNode(switchedReadyTree, n => classTokens(n).includes("file-image-viewport"));
+  assert.equal(
+    findNode(switchedReadyTree, n => n.type === "p" && n.props?.role === "status"),
+    null,
+    "新图片就绪后须移除加载文案",
+  );
+  assert.equal(switchedReadyViewport?.props?.hidden, false, "新图片就绪后须恢复显示视口");
+  assert.equal(classTokens(switchedReadyViewport).includes("flex") && !classTokens(switchedReadyViewport).includes("hidden"), true, "新图片就绪后须切回 flex");
+});
+
+test("PKG-S1-READER-01：React #185 同代次重置幂等、Cargo.lock Shiki 增量高亮、标签行高、根目录去重与独立预览重试", async () => {
+  // 1. UIP-0003 / 0237 / 0299 / 0305：pagehide/授权重置后传入同代次 authEpoch 必须幂等不递增且零多余通知
+  const store = createReaderStore({ storage: null });
+  let notifyCount = 0;
+  store.subscribe(() => {
+    notifyCount++;
+  });
+  store.getState().setActiveSessionScope("thread:react185");
+  store.getState().openTab({ kind: "file", path: "Cargo.lock" }, "thread:react185");
+  notifyCount = 0;
+  store.getState().disposeAllSessions();
+  assert.equal(store.getState().authEpoch, 2);
+  assert.equal(notifyCount, 1);
+  const dupReset = store.getState().resetForAuthChange(2);
+  assert.equal(dupReset.authEpoch, 2, "同代次 resetForAuthChange 不得自增为 currentEpoch + 1");
+  assert.equal(store.getState().authEpoch, 2);
+  assert.equal(notifyCount, 1, "空会话同代次幂等重置不得触发订阅者重复渲染");
+  assert.equal(store.getState().resetForAuthChange(5).authEpoch, 5);
+  assert.equal(store.getState().resetForAuthChange().authEpoch, 6);
+
+  const readerSrc = readFileSync(path.join(READER_DIR, "WorkspaceReader.tsx"), "utf8");
+  const ctxMenuSrc = readFileSync(path.join(READER_DIR, "ReaderFileContextMenu.tsx"), "utf8");
+  assert.match(readerSrc, /store\.getState\(\)\.authEpoch !== authEpoch/, "WorkspaceReader 仅在 store 尚未同步目标代次时回写 resetForAuthChange");
+  assert.match(ctxMenuSrc, /prevAuthEpochRef\.current === authEpoch/, "useOpenInAppsPrefetch 须跳过首次挂载与同代次空重置");
+  assert.match(ctxMenuSrc, /Object\.keys\(prev\)\.length === 0 \? prev : \{\}/, "useOpenInAppsPrefetch 空缓存不得写入新对象引用");
+
+  // 2. UIP-0332：Cargo.lock 与 .cargo/config.toml 经共享 Shiki 增量高亮产出彩色 elves-hl-* 类名
+  const hl = await importWorkspaceModule("apps/elves-workspace/src/engines/highlight/sharedHighlighter.ts");
+  assert.equal(hl.resolveShikiLanguageFromFilePath("Cargo.lock"), "toml");
+  assert.equal(hl.resolveShikiLanguageFromFilePath(".cargo/config.toml"), "toml");
+  assert.equal(hl.resolveShikiLanguageFromFilePath("README.txt"), null);
+  assert.equal(hl.resolveShikiLanguageFromFilePath("runtime.log"), null);
+
+  const sampleText = ["# This file is automatically @generated by Cargo.", "version = 4", "", "[[package]]", 'name = "adler2"'].join("\n");
+  const sampleLines = sampleText.split("\n");
+  const sourceKey = hl.buildFileCodeHighlightKey(true, "tab-hl", "Cargo.lock", undefined, sampleText);
+  const driver = hl.createFileCodeHighlightDriver();
+  let emitCount = 0;
+  const doneSnap = await new Promise(resolve => {
+    driver.subscribe(snap => {
+      emitCount++;
+      if (snap && snap.lines.length === sampleLines.length) resolve(snap);
+    });
+    driver.sync({
+      enabled: true,
+      visible: true,
+      tabId: "tab-hl",
+      filePath: "Cargo.lock",
+      sourceText: sampleText,
+      linesPending: false,
+      lineCount: sampleLines.length,
+      getLine: idx => sampleLines[idx] ?? "",
+      lastVisibleRowIndex: 4,
+      targetLine: null,
+    });
+  });
+  const commentTokens = hl.getHighlightedLineTokens(doneSnap, sourceKey, 0, sampleLines[0]);
+  const headerTokens = hl.getHighlightedLineTokens(doneSnap, sourceKey, 3, sampleLines[3]);
+  const stringTokens = hl.getHighlightedLineTokens(doneSnap, sourceKey, 4, sampleLines[4]);
+  assert.ok(
+    commentTokens?.some(tok => tok.className.includes("elves-hl-")),
+    "Cargo.lock 注释须产出 Shiki 类名",
+  );
+  assert.ok(
+    headerTokens?.some(tok => tok.className.includes("elves-hl-d-ffb757")),
+    "TOML 表头须产出高亮类名",
+  );
+  assert.ok(
+    stringTokens?.some(tok => tok.className.includes("elves-hl-d-addcff")),
+    "TOML 字符串须产出高亮类名",
+  );
+  assert.equal(stringTokens.map(tok => tok.text).join(""), sampleLines[4], "Shiki token 拼接须精确还原原文");
+  const emitsBeforeScroll = emitCount;
+  driver.sync({
+    enabled: true,
+    visible: true,
+    tabId: "tab-hl",
+    filePath: "Cargo.lock",
+    sourceText: sampleText,
+    linesPending: false,
+    lineCount: sampleLines.length,
+    getLine: idx => sampleLines[idx] ?? "",
+    lastVisibleRowIndex: 2,
+    targetLine: null,
+  });
+  assert.equal(emitCount, emitsBeforeScroll, "已覆盖行范围内滚动不得重复触发高亮推送");
+  driver.dispose();
+
+  // 3. UIP-0309 / UIP-0333 / UIP-0344 与手机连带页头守卫
+  const tabBarSrc = readFileSync(path.join(READER_DIR, "ReaderTabBar.tsx"), "utf8");
+  const contentViewsSrc = readFileSync(path.join(READER_DIR, "ReaderContentViews.tsx"), "utf8");
+  const standaloneSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/FilePreviewStandaloneApp.tsx"), "utf8");
+  const mobileOverlaySrc = readFileSync(path.join(READER_DIR, "MobileReaderOverlay.tsx"), "utf8");
+  assert.match(tabBarSrc, /workspace-reader-tab-select[^"]*leading-\[normal\]/, "UIP-0309：标签按钮须恢复 leading-[normal] 防止下伸字符裁切");
+  assert.match(contentViewsSrc, /showDetailPathSubtitle = Boolean\([\s\S]*?displayBaseName\)/, "UIP-0333：根目录文件详情页头须去重路径");
+  assert.match(standaloneSrc, /文件预览参数无效，请从文件或变更列表重新打开。[\s\S]{0,200}setRetryable\(true\)/, "UIP-0344：独立预览参数无效态须保留重试按钮");
+  assert.match(mobileOverlaySrc, /activeTab\?\.kind === "files"\s*\?\s*"文件"/, "手机端文件树顶栏标题须还原为「文件」");
+  assert.doesNotMatch(readerSrc, /activeTab\.kind === "files" && onLoadFiles/, "手机端文件树顶栏不得渲染刷新按钮");
+
+  // 4. UIP-0014 / UIP-0310 / UIP-0311 / UIP-0312 / UIP-0315 / UIP-0316 基线回归守卫
+  const buttonSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Button.tsx"), "utf8");
+  const mobileNavSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/MobileBottomNav.tsx"), "utf8");
+  assert.doesNotMatch(
+    buttonSrc,
+    /transition-\[background-color,border-color,color,opacity\]/,
+    "UIP-0014：Button 须沿用 motion-overlays.css @layer base 的 0.15s ease 过渡",
+  );
+  assert.doesNotMatch(mobileNavSrc, /transition-\[background-color,color,opacity\]/, "UIP-0014 手机连带：MobileBottomNav 底栏按钮须沿用基线 0.15s ease 过渡");
+  assert.match(
+    readerSrc,
+    /<aside[\s\S]*?aria-label="工作区标签面板"[\s\S]*?workspace-reader[^"]*flex-col/,
+    "UIP-0310：阅读面板容器 aria-label 须为「工作区标签面板」且 flex-col",
+  );
+  assert.match(
+    tabBarSrc,
+    /role="tablist"\s+aria-label="工作区标签页"[\s\S]*?workspace-reader-tabs[^"]*items-stretch/,
+    "UIP-0311：tablist aria-label 须为「工作区标签页」且 items-stretch",
+  );
+  assert.match(
+    tabBarSrc,
+    /workspace-reader-tab-select[^"]*rounded-\[7px\][^"]*py-\[5px\] pr-\[5px\] pl-\[9px\]/,
+    "UIP-0312：标签按钮须恢复 5px 5px 5px 9px 内边距与 7px 圆角",
+  );
+  assert.match(tabBarSrc, /workspace-reader-tab-close[^"]*mr-\[3px\]/, "UIP-0312：标签关闭按钮 mr-[3px] 使最小宽标签按钮宽 71px");
+  assert.match(tabBarSrc, /aria-label="隐藏标签页"\s+aria-expanded=\{panelOpen\}/, "UIP-0043 / UIP-0315：展开态显隐开关按钮须声明 aria-expanded={panelOpen}");
+  assert.doesNotMatch(tabBarSrc, /workspace-reader-new-tab[^"]*transition-colors/, "UIP-0316：新建标签（+）按钮须沿用基线 0.15s ease 过渡");
+  assert.doesNotMatch(tabBarSrc, /workspace-reader-toggle[^"]*transition-colors/, "UIP-0316：显隐开关按钮须沿用基线 0.15s ease 过渡");
+});
+
+test("PKG-S2-TABS-01：标签栏新标签图标/配色、新建与关闭按钮文案对齐及会话菜单分组头部按钮基线回归", () => {
+  const tabBarSrc = readFileSync(path.join(READER_DIR, "ReaderTabBar.tsx"), "utf8");
+  const sideMenuSrc = readFileSync(path.join(READER_DIR, "SideSessionMenu.tsx"), "utf8");
+  const readerSrc = readFileSync(path.join(READER_DIR, "WorkspaceReader.tsx"), "utf8");
+
+  // UIP-0040 / UIP-0066：新标签页前置图标采用 14×14px、viewBox="0 0 20 20"（M5 10h10M10 5v10、strokeWidth 1.3），常规标签前置图标统一使用 var(--muted)
+  assert.match(
+    tabBarSrc,
+    /if \(tab\.kind === "launcher"\)[\s\S]{0,420}viewBox="0 0 20 20"[\s\S]{0,160}width=\{14\}[\s\S]{0,60}height=\{14\}[\s\S]{0,160}strokeWidth=\{1\.3\}[\s\S]{0,160}<path d="M5 10h10M10 5v10" \/>/,
+    "UIP-0040：新标签页前置图标须还原为 14×14px viewBox 0 0 20 20 自定义十字路径",
+  );
+  assert.match(
+    tabBarSrc,
+    /if \(tab\.kind === "launcher"\)[\s\S]{0,200}workspace-reader-tab-icon[^"]*text-muted/,
+    "UIP-0066：新标签页前置图标须使用 text-muted（var(--muted)），不随激活态加深",
+  );
+  assert.doesNotMatch(tabBarSrc, /function renderTabLeadingIcon\([^)]*isActive/, "UIP-0066：标签前置图标不得按 isActive 切换为 text-fg / text-fg-secondary");
+
+  // UIP-0041 / UIP-0046 / UIP-0313 / UIP-0314：新建标签「+」按钮无 mb-[3px]（top=9.5px / svgY=17.5px），aria-label 与 title 均为「新建标签页」
+  assert.match(
+    tabBarSrc,
+    /aria-label="新建标签页"\s+title="新建标签页"[\s\S]{0,180}workspace-reader-new-tab/,
+    "UIP-0046 / UIP-0314：新建标签「+」按钮 aria-label 与 title 须均为「新建标签页」",
+  );
+  assert.doesNotMatch(tabBarSrc, /workspace-reader-new-tab[^"]*mb-\[3px\]/, "UIP-0041 / UIP-0313：新建标签「+」按钮须移除 mb-[3px] 使垂直坐标与显隐开关齐平");
+
+  // UIP-0042 / UIP-0043 / UIP-0044 / UIP-0045 / UIP-0047：关闭按钮文案与边距、容器与 tablist 无障碍名称
+  assert.match(
+    tabBarSrc,
+    /aria-label=\{`关闭\$\{displayTitle\}`\}\s+title=\{`关闭\$\{displayTitle\}`\}/,
+    "UIP-0047：标签关闭按钮 aria-label 与 title 须还原为基线「关闭<标题>」",
+  );
+  assert.match(tabBarSrc, /workspace-reader-tab-close[^"]*mr-\[3px\]/, "UIP-0042：标签关闭按钮须保持 mr-[3px]");
+  assert.match(tabBarSrc, /aria-label="隐藏标签页"\s+aria-expanded=\{panelOpen\}/, "UIP-0043：展开态显隐开关须声明 aria-expanded={panelOpen}");
+  assert.match(readerSrc, /<aside[\s\S]{0,120}aria-label="工作区标签面板"/, "UIP-0044：右侧多标签面板容器 aria-label 须为「工作区标签面板」");
+  assert.match(tabBarSrc, /role="tablist"\s+aria-label="工作区标签页"/, "UIP-0045：tablist 容器 aria-label 须为「工作区标签页」");
+
+  // UIP-0322（桌面与手机共用）：会话菜单分组头部操作按钮（子智能体展开箭头与新建侧边会话 +）须为 display: flex、line-height: 11px 与 13.75×13.75px（100%）SVG
+  assert.match(
+    sideMenuSrc,
+    /aria-expanded=\{subagentsExpanded\}[\s\S]{0,360}className="elves-focus-ring flex size-\[1\.25em\][^"]*leading-none[^"]*"[\s\S]{0,220}<Icon[\s\S]{0,120}name="chevronDown"[\s\S]{0,80}size="100%"[\s\S]{0,80}strokeWidth=\{1\.8\}/,
+    "UIP-0322：子智能体折叠箭头按钮须为 flex + leading-none（11px）与 100%（13.75×13.75px）SVG",
+  );
+  assert.match(
+    sideMenuSrc,
+    /data-menu-key="create"[\s\S]{0,420}className="elves-focus-ring flex size-\[1\.25em\][^"]*leading-none[^"]*"[\s\S]{0,160}<Icon name="plus" size="100%" strokeWidth=\{1\.8\} className="h-full w-full" \/>/,
+    "UIP-0322：新建侧边会话「+」按钮须为 flex + leading-none（11px）与 100%（13.75×13.75px）SVG",
+  );
+  assert.doesNotMatch(sideMenuSrc, /inline-grid size-\[1\.25em\]/, "UIP-0322：会话菜单分组头部操作按钮不得使用 inline-grid");
+});
+
+test("PKG-S3-READER-02（UIP-0359 / UIP-0363）：子智能体与后台任务列表页头对齐文件/变更样式、无框刷新按钮及手机单页头防叠加", () => {
+  const extSrc = readFileSync(path.join(READER_DIR, "ReaderExtensionViews.tsx"), "utf8");
+  const listViewsSrc = readFileSync(path.join(READER_DIR, "ReaderListViews.tsx"), "utf8");
+  const dispatcherSrc = readFileSync(path.join(READER_DIR, "ReaderTabContentDispatcher.tsx"), "utf8");
+  const readerSrc = readFileSync(path.join(READER_DIR, "WorkspaceReader.tsx"), "utf8");
+
+  // 1. UIP-0359 / UIP-0363：页头样式类与还原后的文件/变更页头（UIP-0324 / UIP-0346）逐项一致
+  const listHeaderClass = listViewsSrc.match(/<header className="([^"]*session-tools-heading[^"]*)"/)?.[1] ?? "";
+  const extHeaderClass = extSrc.match(/const READER_EXTENSION_LIST_HEADER_CLASS =\s*"([^"]+)"/)?.[1] ?? "";
+  assert.ok(listHeaderClass.length > 0, "ReaderListViews.tsx 须包含 .session-tools-heading 页头样式");
+  assert.equal(extHeaderClass, listHeaderClass, "UIP-0359 / UIP-0363：子智能体与后台任务列表页头底色、底边框与高度须与文件/变更页头完全一致");
+
+  // 2. 刷新按钮采用无框透明 32×32 图标按钮（border-width 0px），且两列表均保留名称、计数（子智能体）与刷新入口
+  assert.match(
+    extSrc,
+    /const READER_EXTENSION_REFRESH_BUTTON_CLASS =\s*"session-tools-refresh h-8 w-8 min-h-8 min-w-8 shrink-0 border-0 bg-transparent text-fg"/,
+    "UIP-0359 / UIP-0363：列表页头刷新按钮须为 32×32 border-0 bg-transparent 无框样式",
+  );
+  assert.match(
+    extSrc,
+    /data-reader-view="subagents"[\s\S]{0,650}<header className=\{READER_EXTENSION_LIST_HEADER_CLASS\}>[\s\S]{0,420}>子智能体<\/h2>[\s\S]{0,360}summaryLabel[\s\S]{0,420}variant="ghost"[\s\S]{0,180}aria-label="刷新子智能体列表"[\s\S]{0,180}className=\{READER_EXTENSION_REFRESH_BUTTON_CLASS\}/,
+    "UIP-0359：SubagentsListView 须保留页头名称、计数与无框刷新按钮",
+  );
+  assert.match(
+    extSrc,
+    /data-reader-view="records"[\s\S]{0,650}<header className=\{READER_EXTENSION_LIST_HEADER_CLASS\}>[\s\S]{0,360}>后台任务<\/h2>[\s\S]{0,420}variant="ghost"[\s\S]{0,180}aria-label="刷新后台任务记录"[\s\S]{0,180}className=\{READER_EXTENSION_REFRESH_BUTTON_CLASS\}/,
+    "UIP-0363：TaskRecordsListView 须保留页头名称与无框刷新按钮",
+  );
+  assert.doesNotMatch(
+    extSrc,
+    /variant="secondary"[^>]*aria-label="刷新(?:子智能体列表|后台任务记录)"/,
+    'UIP-0359 / UIP-0363：子智能体与后台任务列表刷新按钮不得保留带外框的 variant="secondary"',
+  );
+
+  // 3. 手机连带修复：透传 hideDetailHeader 消除双页头/双刷新按钮，并在 MobileReaderOverlay 顶栏补回子智能体计数摘要
+  assert.match(
+    dispatcherSrc,
+    /<SubagentsListView[\s\S]{0,260}hideDetailHeader=\{hideDetailHeader\}/,
+    "UIP-0359 手机连带：SubagentsListView 必须透传 hideDetailHeader 防止移动端双页头",
+  );
+  assert.match(
+    dispatcherSrc,
+    /<TaskRecordsListView[\s\S]{0,260}hideDetailHeader=\{hideDetailHeader\}/,
+    "UIP-0363 手机连带：TaskRecordsListView 必须透传 hideDetailHeader 防止移动端双页头",
+  );
+  const mobileOverlaySrc = readFileSync(path.join(READER_DIR, "MobileReaderOverlay.tsx"), "utf8");
+  assert.match(
+    mobileOverlaySrc,
+    /if \(activeTab\.kind === "subagents"\)[\s\S]{0,260}formatSubagentsSummaryLabel\(/,
+    "UIP-0359 手机连带：MobileReaderOverlay 顶栏副标题须展示子智能体计数摘要（如「55 已完成」）",
+  );
+  assert.match(
+    mobileOverlaySrc,
+    /activeTab\?\.kind === "subagents"\s*\?\s*"刷新子智能体列表"/,
+    "UIP-0359 手机连带：MobileReaderOverlay 须为 subagents 刷新按钮声明语义 aria-label",
+  );
+  assert.match(
+    mobileOverlaySrc,
+    /activeTab\?\.kind === "records"\s*\?\s*"刷新后台任务记录"/,
+    "UIP-0363 手机连带：MobileReaderOverlay 须为 records 刷新按钮声明语义 aria-label",
+  );
+});
+
+test("目录项禁止触发文件级 open-in-targets 预热与打开方式子菜单（防目录悬停 422 回归）", () => {
+  const ctxMenuSrc = readFileSync(path.join(READER_DIR, "ReaderFileContextMenu.tsx"), "utf8");
+  const listViewsSrc = readFileSync(path.join(READER_DIR, "ReaderListViews.tsx"), "utf8");
+
+  assert.match(
+    ctxMenuSrc,
+    /const loadNow = useCallback\([\s\S]{0,280}target\.kind === "directory"\)\s*return;/,
+    "useOpenInAppsPrefetch.loadNow 必须跳过 directory，避免向只接受常规文件的 /api/workspace/open-in-targets 发送目录返回 422",
+  );
+  assert.match(
+    ctxMenuSrc,
+    /const scheduleHoverPrefetch = useCallback\([\s\S]{0,180}target\.kind === "directory"\)\s*return;/,
+    "useOpenInAppsPrefetch.scheduleHoverPrefetch 必须跳过 directory",
+  );
+  assert.match(ctxMenuSrc, /if \(!isDir && allowDesktopHostActions && onOpenInApp\)/, "目录右键菜单不得展示只面向常规文件的打开方式子菜单");
+  assert.match(
+    listViewsSrc,
+    /if \(!node\.isDirectory\)\s*actions\.onItemHoverPrefetch\?\.\(ctxTarget\)/,
+    "文件树目录行悬停不得触发文件级 open-in-targets 预热",
+  );
+});
+
+test("2026-12-18 回归：手机端会话菜单子页面动画对准基线（100% 右侧推入推出 + 双层独立 MobileScreen 栈）", () => {
+  const uiSheet = loadUiStylesheet("ui-workspace");
+  const mobileScreenSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/MobileScreen.tsx"), "utf8");
+  const mobileOverlaySrc = readFileSync(path.join(READER_DIR, "MobileReaderOverlay.tsx"), "utf8");
+
+  // 1) .elves-mobile-screen 必须使用基线 translate3d(100%, 0, 0) scale(0.96) 全屏右侧推入/推出，禁止退化为 14px 微位移
+  const enteringEntries = uiSheet.getDeclarationEntries('.elves-mobile-screen[data-state="entering"]');
+  assert.ok(
+    enteringEntries.some(e => e.prop === "transform" && e.value.includes("translate3d(100%, 0, 0)") && e.value.includes("scale(")),
+    "手机整页入场初态须锁定右侧 100% 与 0.96 缩放",
+  );
+  assert.ok(
+    enteringEntries.some(e => e.prop === "transition" && e.value === "none"),
+    "手机整页入场初态须置 transition: none 防止重入时反向倒滑",
+  );
+  assert.equal(
+    enteringEntries.some(e => e.prop === "translate" && e.value.includes("--motion-shift-panel")),
+    false,
+    "手机整页入场严禁使用 14px 微位移 --motion-shift-panel",
+  );
+  const exitingEntries = uiSheet.getDeclarationEntries('.elves-mobile-screen[data-state="exiting"]');
+  assert.ok(
+    exitingEntries.some(e => e.prop === "transform" && e.value.includes("translate3d(100%, 0, 0)") && e.value.includes("scale(")),
+    "手机整页退场终态须向右侧 100% 推出",
+  );
+  assert.match(mobileScreenSrc, /phase === "visible" && "session-tools-visible"/, "MobileScreen 稳态须附带基线 .session-tools-visible 类名");
+  assert.match(mobileScreenSrc, /screenRef\.current\?\.getBoundingClientRect\?\.\(\)/, "MobileScreen 入场前须强制回流锁住 translate3d(100%,0,0) 初态");
+
+  // 2) MobileReaderOverlay 须以双层独立 MobileScreen 承载一级列表与二级详情（变更->Diff、文件->预览、任务->详情、子智能体列表->详情）
+  assert.match(mobileOverlaySrc, /function MobileReaderScreenPane\(/, "MobileReaderOverlay 须拆出独立的 MobileReaderScreenPane 双层整页组件");
+  assert.match(mobileOverlaySrc, /session-tools-file-screen z-\[calc\(var\(--z-modal,500\)\+1\)\]/, "二级详情页须使用独立高一层级的 MobileScreen");
+  assert.match(mobileOverlaySrc, /closeOnEscape=\{!suspended\}/, "一级列表被二级详情覆盖垫底时须禁用 Esc 防止单次按键双层同关");
+  assert.match(mobileOverlaySrc, /lastSnapshotRef/, "退场 165ms 期间须保留最后有效页面快照防止空壳白屏滑出");
+});
+
+test("2026-12-18 回归：全入口 HTML 文件默认预览显示（带行号/切源码/非桌面保持源码，超 4 MiB HTTP 413 自动降级源码）", async () => {
+  const { shouldOpenHtmlAsPreview, isOversizedHtmlPreviewError } = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/readerModels.ts");
+  const { createReaderController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/readerController.ts");
+
+  // 1) 纯判定函数全分支
+  assert.equal(shouldOpenHtmlAsPreview("temp/report.html", { allowHtmlPreview: true }), true);
+  assert.equal(shouldOpenHtmlAsPreview("docs/demo.HTM", { allowHtmlPreview: true }), true);
+  assert.equal(shouldOpenHtmlAsPreview("docs/demo.xhtml", { allowHtmlPreview: true }), true);
+  assert.equal(shouldOpenHtmlAsPreview("docs/README.md", { allowHtmlPreview: true }), false);
+  assert.equal(shouldOpenHtmlAsPreview("temp/report.html", { allowHtmlPreview: false }), false, "非桌面端不得默认进 HTML 预览");
+  assert.equal(shouldOpenHtmlAsPreview("temp/report.html", { allowHtmlPreview: true, line: 12 }), false, "指定正整数行号时须临时切入源码");
+  assert.equal(shouldOpenHtmlAsPreview("temp/report.html", { allowHtmlPreview: true, preferSource: true }), false, "用户主动切源码不得弹回预览");
+  assert.equal(isOversizedHtmlPreviewError({ status: 413 }), true);
+  assert.equal(isOversizedHtmlPreviewError({ status: 500 }), false);
+
+  // 2) ReaderController.openFileTab 协议流：默认 HTML 预览 / 带行号进源码 / preferSource 进源码 / 413 自动无缝降级源码 / 非桌面进源码
+  const validHex40 = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+  const calls = [];
+  const store = createReaderStore({ storage: null });
+  let htmlCapable = true;
+  const controller = createReaderController({
+    readerStore: store,
+    getCapabilities: () => ({ workspaceFilePreview: true, workspaceHtmlPreview: htmlCapable, workspaceChangesLive: false }),
+    transport: {
+      request: async (endpoint, options = {}) => {
+        calls.push({ endpoint, path: options.body?.path });
+        if (endpoint === "/api/workspace/html-preview-session") {
+          if (options.body?.path === "huge.html") {
+            const err = new Error("HTML 文件超过 4 MiB");
+            err.status = 413;
+            throw err;
+          }
+          return {
+            ok: true,
+            leaseId: "lease-default-1",
+            url: `http://elves-preview-${validHex40}.localhost:45223/preview/lease-default-1/${encodeURIComponent(options.body?.path || "demo.html")}`,
+          };
+        }
+        return { ok: true, path: options.body?.path, text: "<html><body>ok</body></html>", size: 28 };
+      },
+    },
+  });
+
+  const identity = { scopeKey: "thread:html-def-1", threadId: "html-def-1" };
+  store.getState().setActiveSessionScope(identity.scopeKey);
+
+  // 默认打开普通 HTML -> 进入 html-preview
+  const previewId = await controller.openFileTab(identity, "temp/compare.html");
+  const previewTab = store.getState().sessions[identity.scopeKey].tabs.find(t => t.id === previewId);
+  assert.equal(previewTab?.kind, "html-preview", "桌面端打开 HTML 文件默认须进入 html-preview 预览模式");
+
+  // 带正整数行号 -> 临时进入源码
+  const lineSourceId = await controller.openFileTab(identity, "temp/compare.html", { line: 8 });
+  const lineSourceTab = store.getState().sessions[identity.scopeKey].tabs.find(t => t.id === lineSourceId);
+  assert.equal(lineSourceTab?.kind, "file");
+  assert.equal(lineSourceTab?.line, 8);
+
+  // 显式 preferSource -> 进入源码不回弹
+  const explicitSourceId = await controller.openFileTab(identity, "temp/other.html", { preferSource: true });
+  const explicitSourceTab = store.getState().sessions[identity.scopeKey].tabs.find(t => t.id === explicitSourceId);
+  assert.equal(explicitSourceTab?.kind, "file");
+
+  // 超 4 MiB HTML（后端返回 413）-> 自动移除预览标签并无缝降级打开源码
+  const hugeId = await controller.openFileTab(identity, "huge.html");
+  const hugeTab = store.getState().sessions[identity.scopeKey].tabs.find(t => t.id === hugeId);
+  assert.equal(hugeTab?.kind, "file", "HTTP 413 超大 HTML 必须自动降级为源码视图");
+  assert.equal(
+    store.getState().sessions[identity.scopeKey].tabs.some(t => t.path === "huge.html" && t.kind === "html-preview"),
+    false,
+    "降级后不得残留失败的 huge.html 预览标签",
+  );
+
+  // 非桌面端（workspaceHtmlPreview=false）-> 保持源码且不请求预览租约
+  const prevLeaseCalls = calls.filter(c => c.endpoint === "/api/workspace/html-preview-session").length;
+  htmlCapable = false;
+  const remoteId = await controller.openFileTab(identity, "remote.html");
+  const remoteTab = store.getState().sessions[identity.scopeKey].tabs.find(t => t.id === remoteId);
+  assert.equal(remoteTab?.kind, "file", "非桌面端打开 HTML 须保持源码模式");
+  assert.equal(calls.filter(c => c.endpoint === "/api/workspace/html-preview-session").length, prevLeaseCalls, "非桌面端绝不能请求预览租约");
+  controller.dispose();
+
+  // 3) WorkspaceReader 与 FilePreviewStandaloneApp 接线核对
+  const readerSrc = readFileSync(path.join(READER_DIR, "WorkspaceReader.tsx"), "utf8");
+  const standaloneSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/FilePreviewStandaloneApp.tsx"), "utf8");
+  assert.match(readerSrc, /shouldOpenHtmlAsPreview\(path, \{ allowHtmlPreview: allowHtmlPreview && Boolean\(onLoadHtmlPreview\), line, preferSource \}\)/);
+  assert.match(standaloneSrc, /if \(openedTab\?\.kind === "html-preview"\)/, "独立预览窗打开 HTML 同样须默认挂载 HtmlPreviewView");
+});
+
+test("2026-12-18 回归：文件树目录展开箭头使用几何对称 SVG chevronRight，避免文本字符旋转后垂直偏移", () => {
+  const listViewsSrc = readFileSync(path.join(READER_DIR, "ReaderListViews.tsx"), "utf8");
+  assert.match(
+    listViewsSrc,
+    /<Icon[\s\S]{0,120}name="chevronRight"[\s\S]{0,80}size=\{12\}[\s\S]{0,220}session-files-folder-chevron/,
+    "文件树目录箭头须使用 @elves/ui SVG chevronRight 图标（24×24 内严格以 12,12 对称）",
+  );
+  assert.equal(listViewsSrc.includes(">›<"), false, "文件树目录箭头不得回退为偏心文本字符「›」");
 });

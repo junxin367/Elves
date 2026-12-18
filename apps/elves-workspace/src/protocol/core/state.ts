@@ -186,10 +186,24 @@ function deriveSessionMetaPatch(value?: any): any {
   };
 }
 
+const sessionSnapshotListeners = new Set<(value: any) => void>();
+
+/**
+ * 订阅 /api/session 快照更新（如冷启动后后端连上触发的 syncConnectionState），
+ * 让 React 侧 authController 实时同步 capabilities（含 fastMode / serviceFastMode）。
+ */
+export function subscribeSessionSnapshot(listener: (value: any) => void): () => void {
+  sessionSnapshotListeners.add(listener);
+  return () => {
+    sessionSnapshotListeners.delete(listener);
+  };
+}
+
 /** @param {SessionState | null} value @returns {SessionState | null} */
 export function setSession(value?: any): any {
   session = value;
   coreStateStore.patchState(deriveSessionMetaPatch(value), "setSession");
+  for (const listener of sessionSnapshotListeners) listener(value);
   return session;
 }
 

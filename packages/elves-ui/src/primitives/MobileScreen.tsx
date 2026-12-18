@@ -276,6 +276,7 @@ export function MobileScreen({
   );
 
   const finishCloseCleanup = () => {
+    if (!mountedRef.current) return;
     if (exitTimerRef.current !== null) {
       clearTimeout(exitTimerRef.current);
       exitTimerRef.current = null;
@@ -311,6 +312,8 @@ export function MobileScreen({
         if (typeof requestAnimationFrame === "function") {
           let raf2Id: number | null = null;
           const raf1Id = requestAnimationFrame(() => {
+            // 对齐基线 mobile-screen.js:137：强制回流锁住 translate3d(100%,0,0) 入场初态，确保 220ms 右侧整屏滑入稳定触发。
+            screenRef.current?.getBoundingClientRect?.();
             raf2Id = requestAnimationFrame(() => {
               setPhase("visible");
             });
@@ -413,12 +416,13 @@ export function MobileScreen({
       inert={isExiting ? true : undefined}
       data-state={phase}
       onTransitionEnd={event => {
-        if (event.target === event.currentTarget && event.propertyName === "opacity" && isExiting) {
+        if (event.target === event.currentTarget && (event.propertyName === "opacity" || event.propertyName === "transform") && isExiting) {
           finishCloseCleanup();
         }
       }}
       className={cn(
         "session-tools-screen elves-mobile-screen",
+        phase === "visible" && "session-tools-visible",
         "fixed inset-0 z-[var(--z-modal,500)] flex flex-col bg-bg text-fg outline-none",
         "pt-[var(--safe-area-top,0px)] pb-[var(--safe-area-bottom,0px)]",
         className,

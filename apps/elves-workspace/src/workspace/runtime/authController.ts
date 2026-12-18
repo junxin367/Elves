@@ -92,6 +92,7 @@ export interface SessionSnapshotPayload {
   readonly readOnly?: boolean;
   readonly serverVersion?: string;
   readonly appVersion?: string;
+  readonly wslIcon?: string | null;
   readonly capabilities?: Readonly<Record<string, boolean | undefined>>;
   readonly sharedSettings?: Readonly<Record<string, unknown>> | null;
   readonly [key: string]: unknown;
@@ -118,6 +119,7 @@ export interface AuthControllerState {
   readonly authenticated: boolean;
   readonly clientId: string;
   readonly errorMessage: string;
+  readonly wslIcon: string | null;
   readonly capabilities: Readonly<Record<string, boolean | undefined>>;
   readonly sessionSnapshot: SessionSnapshotPayload | null;
 }
@@ -353,6 +355,7 @@ class AuthControllerRuntime {
       authenticated: false,
       clientId: resolveRemoteClientId(this.deps.transport, options.clientIdStorage),
       errorMessage: "",
+      wslIcon: null,
       capabilities: {},
       sessionSnapshot: null,
     };
@@ -426,6 +429,7 @@ class AuthControllerRuntime {
       authScope: "",
       readOnly: false,
       authenticated: false,
+      wslIcon: null,
       capabilities: {},
       sessionSnapshot: null,
     });
@@ -486,6 +490,8 @@ class AuthControllerRuntime {
         loginLocked: false,
         authenticated: true,
         errorMessage: "",
+        // 按 v0.1.3 基线还原（UIP-0265）：保留 /api/session 返回的原生 WSL 彩色企鹅 PNG，供桌面与手机端 MCP/Skills 环境分组复用。
+        wslIcon: typeof latest.wslIcon === "string" && latest.wslIcon.trim() ? latest.wslIcon : null,
         capabilities: latest.capabilities ?? {},
         sessionSnapshot: latest,
       });
@@ -658,6 +664,29 @@ class AuthControllerRuntime {
       this.emit({ phase: "connection_error", errorMessage: error.message || "无法连接服务，请检查网络后重试。" });
       return this.state;
     }
+  };
+
+  /**
+   * 同步协议连接层经 /api/session 拉回的最新同身份快照（如冷启动后 Codex app-server 连上触发 remote/reconnected），
+   * 确保 React authState.capabilities（含 fastMode / serviceFastMode）实时更新，无需刷新页面。
+   */
+  syncSessionSnapshot = (latest: SessionSnapshotPayload | null): void => {
+    if (!latest || !this.state.authenticated) return;
+    const nextScope = buildSessionAuthScope(latest);
+    if (!nextScope || nextScope !== this.state.authScope) return;
+    if (this.state.sessionSnapshot === latest) return;
+    const readOnly = latest.readOnly === true;
+    this.deps.sessionStore.getState().syncFromCoreState({
+      readOnly,
+      serverVersion: typeof latest.serverVersion === "string" ? latest.serverVersion : "",
+      appVersion: typeof latest.appVersion === "string" ? latest.appVersion : "",
+    });
+    this.emit({
+      readOnly,
+      wslIcon: typeof latest.wslIcon === "string" && latest.wslIcon.trim() ? latest.wslIcon : this.state.wslIcon,
+      capabilities: latest.capabilities ?? {},
+      sessionSnapshot: latest,
+    });
   };
 
   dispose = (): void => {

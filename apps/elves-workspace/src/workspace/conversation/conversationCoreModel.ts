@@ -4,6 +4,7 @@
 import { evaluateSendSubmissionPolicy } from "../../protocol/composer/session-send-rules";
 import { WINDOW_MODES } from "../../protocol/conversation/windowed-transcript";
 import type { ActivityStepItem, ActivityStepStatus } from "./activityStreamModel";
+import type { ToolResultPart } from "./toolPresentationModel";
 export {
   ACTIVITY_CROSSFADE_MS,
   ACTIVITY_DWELL_MS,
@@ -314,6 +315,8 @@ export interface InlineQuoteChip {
   readonly id: string;
   readonly kind: "message" | "code";
   readonly text: string;
+  readonly placement?: "inline";
+  readonly preview?: string;
   readonly role?: string;
   readonly sourceMessageId?: string;
   readonly sourceThreadId?: string;
@@ -412,12 +415,19 @@ export interface TranscriptToolCallInfo {
   readonly title?: string;
   readonly status: ActivityStepStatus;
   readonly command?: string;
+  readonly server?: string;
+  readonly tool?: string;
+  readonly source?: string;
+  readonly arguments?: Record<string, unknown>;
   readonly argumentsText?: string;
   readonly output?: string;
+  readonly resultParts?: readonly ToolResultPart[];
   readonly outputPreview?: string;
   readonly outputDeferred?: boolean;
   readonly deferredBlobId?: string;
   readonly deferredByteLen?: number;
+  readonly backgroundOutputTruncated?: boolean;
+  readonly backgroundSummary?: string;
   readonly hydrating?: boolean;
   readonly hydrateError?: string;
   readonly exitCode?: number | null;

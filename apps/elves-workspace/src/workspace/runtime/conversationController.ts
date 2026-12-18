@@ -22,6 +22,56 @@ import {
 } from "./authController";
 
 const COMPACTION_STORAGE_KEY = "elves-compact-pending";
+// 与 workspaceViewProjectors.ts::EDITED_FILE_DIFF_LIMIT 同口径（1 MiB）：仅在统计预算内自动水合被 session-store 拆离的 fileChange diff 存根。
+const DEFERRED_FILE_CHANGE_DIFF_BUDGET = 1_048_576;
+const DEFERRED_FILE_CHANGE_HYDRATE_CONCURRENCY = 6;
+const CHANGE_DEFERRED_FIELDS = ["diff", "patch", "content"] as const;
+
+function canSyncBrowserHistory(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    Boolean(window.location) &&
+    Boolean(window.history) &&
+    typeof window.history.replaceState === "function" &&
+    window.location.origin !== "null"
+  );
+}
+
+// 按 v0.1.3 基线还原（UIP-0037 / selection-state.js:31-51）：主会话选中或切换时将地址栏同步为 #thread=<id>，
+// 切换不同会话时同步清理旧手机阅读器路由状态（elvesReaderMobileDepth），桌面与手机共用。
+export function syncThreadHash(id: string, { replace = false }: { readonly replace?: boolean } = {}): void {
+  const trimmed = id.trim();
+  if (!trimmed || !canSyncBrowserHistory()) return;
+  const hash = new URLSearchParams(window.location.hash.slice(1));
+  const previousId = hash.get("thread");
+  hash.set("thread", trimmed);
+  const rawState = window.history.state && typeof window.history.state === "object" ? { ...(window.history.state as Record<string, unknown>) } : {};
+  if (previousId !== trimmed) {
+    delete rawState.elvesReaderMobileDepth;
+  }
+  const url = `${window.location.pathname}${window.location.search}#${hash}`;
+  if (!replace && previousId !== trimmed && typeof window.history.pushState === "function") {
+    window.history.pushState(rawState, "", url);
+  } else {
+    window.history.replaceState(rawState, "", url);
+  }
+}
+
+// 按 v0.1.3 基线还原（UIP-0037 / selection-state.js:52-60）：切入新建会话或当前会话被清空时移除地址栏 #thread 参数。
+export function syncNewChatHash({ replace = false }: { readonly replace?: boolean } = {}): void {
+  if (!canSyncBrowserHistory()) return;
+  const hash = new URLSearchParams(window.location.hash.slice(1));
+  if (!hash.has("thread")) return;
+  hash.delete("thread");
+  const rawState = window.history.state && typeof window.history.state === "object" ? { ...(window.history.state as Record<string, unknown>) } : {};
+  delete rawState.elvesReaderMobileDepth;
+  const url = `${window.location.pathname}${window.location.search}${hash.size ? `#${hash}` : ""}`;
+  if (!replace && typeof window.history.pushState === "function") {
+    window.history.pushState(rawState, "", url);
+  } else {
+    window.history.replaceState(rawState, "", url);
+  }
+}
 
 export interface ThreadReadPayload extends ThreadRecordLike, QueueSnapshotFields {
   readonly requests?: readonly RawProtocolRequest[];
@@ -134,10 +184,107 @@ function mergeUniqueTurns(primary: readonly ThreadTurnRecord[], secondary: reado
   return [...primary, ...secondary].filter(t => (t?.id && !seen.has(t.id) ? Boolean(seen.add(t.id)) : false));
 }
 
+function readDeferredOutputStub(value: unknown): { readonly blobId: string; readonly byteLen: number } | null {
+  if (!value || typeof value !== "object") return null;
+  const rec = value as Record<string, unknown>;
+  if (rec.deferred !== true || typeof rec.blobId !== "string") return null;
+  const blobId = rec.blobId.trim();
+  if (!blobId) return null;
+  const byteLen = typeof rec.byteLen === "number" && Number.isFinite(rec.byteLen) && rec.byteLen > 0 ? rec.byteLen : 0;
+  return { blobId, byteLen };
+}
+
+function applyChangeBlobsToItem(item: ThreadTurnItem, resolved: ReadonlyMap<string, string>): ThreadTurnItem {
+  if (resolved.size === 0 || !Array.isArray(item.changes)) return item;
+  let itemMutated = false;
+  const nextChanges = item.changes.map(rawChange => {
+    if (!rawChange || typeof rawChange !== "object") return rawChange;
+    const change = rawChange as Record<string, unknown>;
+    let changeMutated = false;
+    let nextChange = change;
+    for (const field of CHANGE_DEFERRED_FIELDS) {
+      const stub = readDeferredOutputStub(change[field]);
+      if (!stub) continue;
+      const hydrated = resolved.get(stub.blobId);
+      if (hydrated === undefined) continue;
+      if (!changeMutated) {
+        nextChange = { ...change };
+        changeMutated = true;
+      }
+      nextChange[field] = hydrated;
+    }
+    if (changeMutated) itemMutated = true;
+    return nextChange;
+  });
+  return itemMutated ? { ...item, changes: nextChanges } : item;
+}
+
+function applyHydratedBlobsToTurns(
+  turns: readonly ThreadTurnRecord[],
+  resolved: ReadonlyMap<string, string>,
+): { readonly turns: ThreadTurnRecord[]; readonly mutatedTurns: ThreadTurnRecord[] } {
+  if (resolved.size === 0 || turns.length === 0) return { turns: [...turns], mutatedTurns: [] };
+  const mutatedTurns: ThreadTurnRecord[] = [];
+  const nextTurns = turns.map(turn => {
+    let turnMutated = false;
+    const nextItems = turn.items.map(item => {
+      const updated = applyChangeBlobsToItem(item, resolved);
+      if (updated !== item) turnMutated = true;
+      return updated;
+    });
+    if (!turnMutated) return turn;
+    const nextTurn: ThreadTurnRecord = { ...turn, items: nextItems };
+    mutatedTurns.push(nextTurn);
+    return nextTurn;
+  });
+  return { turns: nextTurns, mutatedTurns };
+}
+
+// 按 v0.1.3 基线还原（UIP-0130 / UIP-0512）：session-store 将超过 4096B 的 fileChange.changes[*].diff 拆离为 deferOutput 存根，
+// 收集无顶层 turn.diff 的轮次中预算内的待水合 blobId，自动补齐以还原完整的已编辑文件增删行统计。
+function collectDeferredFileChangeBlobIds(turns: readonly ThreadTurnRecord[], resolved: ReadonlyMap<string, string>): string[] {
+  const blobIds: string[] = [];
+  const seen = new Set<string>();
+  for (const turn of turns) {
+    if (typeof turn.diff === "string" && turn.diff.length > 0 && turn.diff.length <= DEFERRED_FILE_CHANGE_DIFF_BUDGET) continue;
+    let turnBudgetUsed = 0;
+    for (const item of turn.items ?? []) {
+      const status = typeof item?.status === "string" ? item.status.trim().toLowerCase() : "";
+      if (item?.type !== "fileChange" || (status && status !== "completed")) continue;
+      if (!Array.isArray(item.changes)) continue;
+      for (const rawChange of item.changes) {
+        if (!rawChange || typeof rawChange !== "object") continue;
+        const change = rawChange as Record<string, unknown>;
+        const changeStatus = typeof change.status === "string" ? change.status.trim().toLowerCase() : "";
+        if (changeStatus && changeStatus !== "completed") continue;
+        if (typeof change.diff === "string") {
+          turnBudgetUsed += change.diff.length;
+          continue;
+        }
+        const stub = readDeferredOutputStub(change.diff);
+        if (!stub) continue;
+        if (turnBudgetUsed + stub.byteLen > DEFERRED_FILE_CHANGE_DIFF_BUDGET) continue;
+        turnBudgetUsed += stub.byteLen;
+        if (!resolved.has(stub.blobId) && !seen.has(stub.blobId)) {
+          seen.add(stub.blobId);
+          blobIds.push(stub.blobId);
+        }
+      }
+    }
+  }
+  return blobIds;
+}
+
 function applyHydratedContent(turn: ThreadTurnRecord, input: HydrateToolOutputInput, content: string): ThreadTurnRecord | null {
   let mutated = false;
   const field = input.field?.trim() || "output";
+  const singleBlob = new Map([[input.blobId, content]]);
   const items = turn.items.map(item => {
+    const withChangeBlobs = applyChangeBlobsToItem(item, singleBlob);
+    if (withChangeBlobs !== item) {
+      mutated = true;
+      return withChangeBlobs;
+    }
     if (!((input.itemId && item.id === input.itemId) || item.deferredBlobId === input.blobId || item.outputBlobId === input.blobId)) return item;
     mutated = true;
     return { ...item, [field]: content, outputDeferred: false, hydrating: false, hydrateError: undefined };
@@ -152,6 +299,8 @@ class ConversationControllerRuntime {
   private paneIdentity: ConversationPaneIdentity;
   private readonly activeReads = new Map<string, AbortController>();
   private readonly inFlightHydrates = new Map<string, Promise<HydrateToolOutputResult>>();
+  private readonly hydratedBlobs = new Map<string, string>();
+  private readonly inFlightMarkReads = new Map<string, Promise<{ readonly reported: boolean; readonly suppressed: boolean }>>();
   private readonly compactions = new Map<string, CompactionRecord>();
   private disposed = false;
 
@@ -185,6 +334,9 @@ class ConversationControllerRuntime {
 
   resetForAuthChange = (): void => {
     for (const controller of this.activeReads.values()) controller.abort();
+    this.inFlightHydrates.clear();
+    this.hydratedBlobs.clear();
+    this.inFlightMarkReads.clear();
     this.compactions.clear();
     try {
       this.storage?.removeItem?.(COMPACTION_STORAGE_KEY);
@@ -228,6 +380,53 @@ class ConversationControllerRuntime {
     }
   }
 
+  private getThreadHydratedBlobMap(threadId: string): Map<string, string> {
+    const prefix = `${threadId}\0`;
+    const map = new Map<string, string>();
+    for (const [key, content] of this.hydratedBlobs) {
+      if (key.startsWith(prefix)) map.set(key.slice(prefix.length), content);
+    }
+    return map;
+  }
+
+  private scheduleDeferredFileChangeHydration(threadId: string, turns: readonly ThreadTurnRecord[]): void {
+    const resolved = this.getThreadHydratedBlobMap(threadId);
+    const pendingIds = collectDeferredFileChangeBlobIds(turns, resolved);
+    if (pendingIds.length === 0) return;
+    const epoch = this.paneIdentity.bindingEpoch;
+    const authEpoch = this.deps.receiptStore.getState().authEpoch;
+    const batchResolved = new Map<string, string>();
+    let cursor = 0;
+    const worker = async (): Promise<void> => {
+      while (cursor < pendingIds.length) {
+        if (this.isStaleRead(threadId, epoch, authEpoch)) return;
+        const blobId = pendingIds[cursor++]!;
+        const cacheKey = `${threadId}\0${blobId}`;
+        const cached = this.hydratedBlobs.get(cacheKey);
+        if (cached !== undefined) {
+          batchResolved.set(blobId, cached);
+          continue;
+        }
+        const [outcome] = await Promise.allSettled([this.deps.callJson<{ readonly content?: string }>("/api/read/hydrateOutput", { threadId, blobId })]);
+        if (this.isStaleRead(threadId, epoch, authEpoch)) return;
+        if (outcome.status === "fulfilled" && typeof outcome.value?.content === "string") {
+          this.hydratedBlobs.set(cacheKey, outcome.value.content);
+          batchResolved.set(blobId, outcome.value.content);
+        }
+      }
+    };
+    const workers = Array.from({ length: Math.min(DEFERRED_FILE_CHANGE_HYDRATE_CONCURRENCY, pendingIds.length) }, () => worker());
+    void Promise.allSettled(workers).then(() => {
+      if (batchResolved.size === 0 || this.isStaleRead(threadId, epoch, authEpoch)) return;
+      const slice = this.deps.liveStore.getState().byThreadId[threadId];
+      if (!slice) return;
+      const { mutatedTurns } = applyHydratedBlobsToTurns(slice.turns, batchResolved);
+      if (mutatedTurns.length > 0) {
+        this.deps.liveStore.getState().ingestTurnsPatch(threadId, { mode: "upsert", turns: mutatedTurns, updatedAt: this.deps.now() });
+      }
+    });
+  }
+
   private commitLiveTailHistory(threadId: string, resp: HistoryReadResponse, switchToLiveTail: boolean): void {
     // 对齐真实 Harness 后端（session_store::query_history_page ORDER BY turn_seq DESC）与基线 history.js:223：
     // /api/read/history 返回倒序分页数组（最新轮次在前），客户端须 reverse 还原为时间正序。
@@ -238,11 +437,12 @@ class ConversationControllerRuntime {
     // 遵守产品规范（product-behavior.md 会话任务清单恢复）：缺少 plan 字段不代表清空，明确返回数组才覆写；
     // 若服务端历史页缺省 plan 但本地实时态已有同轮次 plan，则保留已有 plan。
     const prevTurnsById = new Map((live.byThreadId[threadId]?.turns ?? []).map(t => [t.id, t]));
-    const mergedTurns = reconciled.turns.map(turn => {
+    const mergedWithPlan = reconciled.turns.map(turn => {
       if (turn.plan !== undefined) return turn;
       const prevPlan = prevTurnsById.get(turn.id)?.plan;
       return prevPlan !== undefined ? { ...turn, plan: prevPlan } : turn;
     });
+    const { turns: mergedTurns } = applyHydratedBlobsToTurns(mergedWithPlan, this.getThreadHydratedBlobMap(threadId));
     const isClaudeThread = this.paneIdentity.backend === "claude" || threadId.startsWith("claude:");
     // 仅 Claude 维护会话级 sessionPlan；Antigravity / Codex 始终按各自 turn.plan 展示，清空残留 sessionPlan。
     const sessionPlanPatch = isClaudeThread ? (Array.isArray(resp.sessionPlan) ? { sessionPlan: resp.sessionPlan } : {}) : { sessionPlan: null };
@@ -250,6 +450,7 @@ class ConversationControllerRuntime {
     const shared = { olderCursor, hasOlder: Boolean(olderCursor), hasNewer: false, totalTurns: resp.totalTurns, updatedAt: this.deps.now() };
     if (switchToLiveTail) live.setWindowMode(threadId, { windowMode: "live_tail", ...shared });
     live.ingestTurnsPatch(threadId, { mode: "replace", turns: mergedTurns, order: resp.order, syncState: "live", ...sessionPlanPatch, ...shared });
+    this.scheduleDeferredFileChangeHydration(threadId, mergedTurns);
   }
 
   private setCompactionRecord(threadId: string, patch: Partial<CompactionRecord> & { readonly state: CompactionRecord["state"] }): CompactionRecord {
@@ -292,12 +493,21 @@ class ConversationControllerRuntime {
 
   selectAndLoadThread = async (
     threadId: string,
-    opts: { readonly backend?: ConversationBackend; readonly instanceId?: string; readonly signal?: AbortSignal } = {},
+    opts: { readonly backend?: ConversationBackend; readonly instanceId?: string; readonly signal?: AbortSignal; readonly replaceHistory?: boolean } = {},
   ) => {
     const id = threadId.trim();
     if (!id) return { ok: false, stale: true };
+    const prevId = this.paneIdentity.threadId;
     this.paneIdentity = rebindConversationPane(this.paneIdentity, id, { backend: opts.backend, instanceId: opts.instanceId });
-    if (this.paneKind === "main") this.deps.sessionStore.getState().syncFromCoreState({ selectedThreadId: id });
+    if (this.paneKind === "main") {
+      if (prevId !== id) {
+        // 切换主会话时清空上一会话的审批/问答缓存及 requestsEpoch 门控，防止跨后端切换（如 Claude -> Codex -> Claude）永久退役实例 epoch。
+        this.deps.receiptStore.getState().resetOwnerRequests(this.getOwnerKey(id));
+      }
+      this.deps.sessionStore.getState().syncFromCoreState({ selectedThreadId: id });
+      // 按 v0.1.3 基线还原（UIP-0037 / selection-state.js:40）：主面板选中或切换会话时立即同步地址栏为 #thread=<id>。
+      syncThreadHash(id, { replace: opts.replaceHistory === true });
+    }
     this.deps.liveStore.getState().touchThread(id);
     return this.reloadThread(id, { signal: opts.signal });
   };
@@ -355,9 +565,11 @@ class ConversationControllerRuntime {
       const olderTurns = Array.isArray(resp?.data) ? [...resp.data].reverse() : [];
       const live = this.deps.liveStore.getState();
       const olderCursor = resp?.nextCursor ?? null;
-      const turns = mergeUniqueTurns(olderTurns, live.byThreadId[id]?.turns ?? []);
+      const { turns: hydratedOlder } = applyHydratedBlobsToTurns(olderTurns, this.getThreadHydratedBlobMap(id));
+      const turns = mergeUniqueTurns(hydratedOlder, live.byThreadId[id]?.turns ?? []);
       const patch = { mode: "replace" as const, turns, olderCursor, hasOlder: Boolean(olderCursor), totalTurns: resp?.totalTurns, updatedAt: this.deps.now() };
       live.ingestTurnsPatch(id, patch);
+      this.scheduleDeferredFileChangeHydration(id, hydratedOlder);
       return { ok: true, loadedCount: olderTurns.length, hasOlder: Boolean(olderCursor) };
     });
   };
@@ -376,7 +588,12 @@ class ConversationControllerRuntime {
     if (!incoming) return { ok: false };
     const inc: readonly ThreadTurnItem[] = incoming.items;
     const items = existing ? [...inc, ...existing.items.filter(item => !inc.some(x => x.id === item.id))] : inc;
-    live.ingestTurnsPatch(id, { mode: "upsert", turns: [{ ...(existing ?? incoming), ...incoming, id: turnId, items }], updatedAt: this.deps.now() });
+    const { turns: mergedTurnList } = applyHydratedBlobsToTurns(
+      [{ ...(existing ?? incoming), ...incoming, id: turnId, items }],
+      this.getThreadHydratedBlobMap(id),
+    );
+    live.ingestTurnsPatch(id, { mode: "upsert", turns: mergedTurnList, updatedAt: this.deps.now() });
+    this.scheduleDeferredFileChangeHydration(id, mergedTurnList);
     return { ok: true };
   };
 
@@ -405,8 +622,10 @@ class ConversationControllerRuntime {
       const live = this.deps.liveStore.getState();
       const meta = { hasOlder: u.hasOlder, hasNewer: u.hasNewer, totalTurns: u.totalTurns, updatedAt: this.deps.now() };
       live.setWindowMode(id, { windowMode: nextMode, anchorTurnId: u.anchorTurnId, anchorTurnSeq: u.anchorTurnSeq, ...meta });
-      const turns = nextMode === "live_tail" ? this.deps.receiptStore.getState().reconcileOwnerTurns(this.getOwnerKey(id), u.turns).turns : u.turns;
+      const rawTurns = nextMode === "live_tail" ? this.deps.receiptStore.getState().reconcileOwnerTurns(this.getOwnerKey(id), u.turns).turns : u.turns;
+      const { turns } = applyHydratedBlobsToTurns(rawTurns, this.getThreadHydratedBlobMap(id));
       live.ingestTurnsPatch(id, { mode: "replace", turns, ...meta });
+      this.scheduleDeferredFileChangeHydration(id, turns);
       return { ok: true, mode: nextMode, anchorTurnId: u.anchorTurnId, turnsCount: turns.length };
     });
   };
@@ -436,6 +655,7 @@ class ConversationControllerRuntime {
     const task = this.deps.callJson<{ readonly content?: string }>("/api/read/hydrateOutput", { threadId: id, blobId }).then(resp => {
       if (this.isStaleRead(id, epoch, authEpoch)) return { hydrated: false, stale: true };
       if (typeof resp?.content !== "string") throw new Error("服务端未返回有效的完整输出内容");
+      this.hydratedBlobs.set(key, resp.content);
       const slice = this.deps.liveStore.getState().byThreadId[id];
       if (!slice) return { hydrated: false, stale: true };
       for (const turn of input.turnId ? slice.turns.filter(t => t.id === input.turnId) : slice.turns) {
@@ -454,25 +674,52 @@ class ConversationControllerRuntime {
     }
   };
 
+  private hasUnreadState(threadId: string): boolean {
+    const liveUnread = this.deps.liveStore.getState().byThreadId[threadId]?.thread?.hasUnreadTurn;
+    if (typeof liveUnread === "boolean") return liveUnread;
+    const sidebar = this.deps.sessionStore.getState().sidebar;
+    if (!sidebar) return false;
+    const matchUnread = (item: { readonly id?: string; readonly hasUnreadTurn?: boolean | null; readonly unread?: boolean } | null | undefined) =>
+      item?.id === threadId && (item.hasUnreadTurn === true || item.unread === true);
+    if ((sidebar.threads ?? []).some(matchUnread) || (sidebar.pinned ?? []).some(matchUnread)) return true;
+    return (sidebar.projects ?? []).some(project => (project.threads ?? []).some(matchUnread));
+  }
+
   reportThreadRead = async (threadId: string, opts: ReportReadOptions = {}): Promise<{ readonly reported: boolean; readonly suppressed: boolean }> => {
     const id = threadId.trim();
     if (!id) return { reported: false, suppressed: true };
-    const mode = this.deps.liveStore.getState().byThreadId[id]?.windowMode ?? "live_tail";
+    const slice = this.deps.liveStore.getState().byThreadId[id];
+    const mode = slice?.windowMode ?? "live_tail";
     const isReadOnly =
       this.deps.transport.isReadOnly?.(id) === true || this.deps.sessionStore.getState().readOnly === true || this.paneIdentity.capabilities.readOnly;
     // DETACHED 历史窗口严禁上报已读，避免浏览旧历史误消最新未读红点
-    const pageHidden = Boolean(opts.pageHidden);
+    const pageHidden = opts.pageHidden ?? (typeof document !== "undefined" && document.hidden === true);
     const manuallyMarkedUnread = Boolean(opts.manuallyMarkedUnread);
     if (!opts.force && shouldSuppressReadReport({ windowMode: mode, isDetached: mode === "detached", isReadOnly, pageHidden, manuallyMarkedUnread })) {
       return { reported: false, suppressed: true };
     }
-    try {
-      await this.deps.callJson("/api/action/markRead", { threadId: id }, { idempotencyKey: createIdempotencyKey(this.deps.transport) });
-      this.deps.liveStore.getState().ingestThreadMeta(id, { hasUnreadTurn: false, updatedAt: this.deps.now() });
-      return { reported: true, suppressed: false };
-    } catch {
-      return { reported: false, suppressed: false };
+    // 按 v0.1.3 基线还原（UIP-0304 / session-reader.ts:2228-2239）：仅在会话存在未读且非执行中时提交 /api/action/markRead，并以 inFlightMarkReads 并发去重，杜绝高频请求风暴。
+    if (!opts.force && (!this.hasUnreadState(id) || isThreadSliceActive(slice))) {
+      return { reported: false, suppressed: true };
     }
+    const existing = this.inFlightMarkReads.get(id);
+    if (existing) return existing;
+    let task!: Promise<{ readonly reported: boolean; readonly suppressed: boolean }>;
+    task = (async (): Promise<{ readonly reported: boolean; readonly suppressed: boolean }> => {
+      try {
+        await this.deps.callJson("/api/action/markRead", { threadId: id }, { idempotencyKey: createIdempotencyKey(this.deps.transport) });
+        if (this.deps.liveStore.getState().byThreadId[id]?.thread?.hasUnreadTurn !== false) {
+          this.deps.liveStore.getState().ingestThreadMeta(id, { hasUnreadTurn: false, updatedAt: this.deps.now() });
+        }
+        return { reported: true, suppressed: false };
+      } catch {
+        return { reported: false, suppressed: false };
+      } finally {
+        if (this.inFlightMarkReads.get(id) === task) this.inFlightMarkReads.delete(id);
+      }
+    })();
+    this.inFlightMarkReads.set(id, task);
+    return task;
   };
 
   markThreadUnread = async (threadId: string): Promise<boolean> => {
@@ -626,6 +873,8 @@ class ConversationControllerRuntime {
     for (const ctrl of this.activeReads.values()) ctrl.abort(new DOMException("会话控制器已释放", "AbortError"));
     this.activeReads.clear();
     this.inFlightHydrates.clear();
+    this.hydratedBlobs.clear();
+    this.inFlightMarkReads.clear();
   };
 }
 

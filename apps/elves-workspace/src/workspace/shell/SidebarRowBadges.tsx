@@ -135,6 +135,7 @@ export function SidebarThreadActionSlot({
   onOpenMenu,
 }: SidebarThreadActionSlotProps) {
   const canSwapWithMenu = !disabled && !hideMenuOnTouch;
+  const menuLabel = `${titleText} 的会话菜单`;
   const hasSecondaryBadges =
     badges.backgroundTaskCount > 0 ||
     badges.scheduledMessageCount > 0 ||
@@ -160,12 +161,15 @@ export function SidebarThreadActionSlot({
         >
           {status.state !== "idle" ? <SessionStatusIndicator status={status} /> : null}
         </span>
+        {/* 按 v0.1.3 基线还原（UIP-0076）：会话行“…”按钮无障碍名称与 title 还原为「<标题> 的会话菜单」，并保留 aria-haspopup="menu"（桌面与手机抽屉共用）。 */}
         <button
           type="button"
           data-row-menu-button="true"
           disabled={disabled}
+          aria-haspopup="menu"
           aria-expanded={menuOpen}
-          aria-label={`会话「${titleText}」更多操作`}
+          title={menuLabel}
+          aria-label={menuLabel}
           onClick={event => {
             event.preventDefault();
             event.stopPropagation();
@@ -174,7 +178,10 @@ export function SidebarThreadActionSlot({
             onOpenMenu({ x: Math.round(rect.right), y: Math.round(rect.bottom) });
           }}
           className={cn(
-            "elves-focus-ring z-[2] inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-[var(--radius-control,8px)] border-0 bg-transparent p-0 text-muted transition-opacity duration-150 hover:bg-hover hover:text-fg focus-visible:opacity-100 disabled:cursor-not-allowed disabled:opacity-0",
+            // 按 v0.1.3 基线还原（UIP-0072 / UIP-0073 / UIP-0075）：会话行“…”按钮改用主前景色 text-fg（深色 rgb(212, 212, 212)、浅色 rgb(26, 28, 31)），
+            // 移除 Tailwind transition-opacity duration-150 以继承 motion-overlays.css @layer base button 规则（background-color, border-color, opacity 0.15s ease）；
+            // 手机/触屏隐藏占位分支（hideMenuOnTouch / max-[760px] / hover:none / pointer:coarse）同步继承该颜色与过渡，并保持 visibility: hidden 与 pointer-events: none。
+            "elves-focus-ring z-[2] inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-[var(--radius-control,8px)] border-0 bg-transparent p-0 text-fg hover:bg-hover focus-visible:opacity-100 disabled:cursor-not-allowed disabled:opacity-0",
             hideMenuOnTouch
               ? "invisible pointer-events-none"
               : cn(

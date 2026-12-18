@@ -20,7 +20,13 @@ import {
   patchFrpConfigWithAutoOrigin,
   validateFixedTunnelName,
 } from "./remoteAccessModel";
-import { REMOTE_FIELD_ERROR_CLASS, REMOTE_FIELD_HINT_CLASS, REMOTE_FIELD_LABEL_CLASS, REMOTE_SECTION_CLASS } from "./remoteAccessStyles";
+import {
+  REMOTE_FIELD_ERROR_CLASS,
+  REMOTE_FIELD_HINT_CLASS,
+  REMOTE_FIELD_LABEL_CLASS,
+  REMOTE_FRP_PRIMARY_ROW_CLASS,
+  REMOTE_SECTION_CLASS,
+} from "./remoteAccessStyles";
 
 export interface PrimaryFeedbackState {
   text: string;
@@ -120,8 +126,9 @@ function PrimaryProviderTabs({ value, disabled, onChange }: { value: PrimaryProv
               onClick={() => onChange(tab.value)}
               onKeyDown={event => handleKeyDown(event, index)}
               className={cn(
-                "elves-focus-ring inline-flex items-center gap-[5px] rounded-none border-0 border-b-2 bg-transparent px-[1px] pt-1 pb-1.5 text-[length:var(--control-font-size-md,13px)] leading-none cursor-pointer select-none",
-                "transition-[color,border-color] duration-150 motion-reduce:transition-none disabled:cursor-not-allowed disabled:opacity-45",
+                // 按 v0.1.3 基线还原（UIP-0055 / UIP-0056）：主链路标签按钮行高为 normal，移除 Tailwind transition 覆盖以沿用 motion-overlays.css 的 background-color/border-color/opacity 0.15s ease。
+                "elves-focus-ring inline-flex items-center gap-[5px] rounded-none border-0 border-b-2 bg-transparent px-[1px] pt-1 pb-1.5 text-[length:var(--control-font-size-md,13px)] leading-[normal] cursor-pointer select-none",
+                "motion-reduce:transition-none disabled:cursor-not-allowed disabled:opacity-45",
                 selected ? "border-b-accent-solid font-semibold text-fg" : "border-b-transparent font-normal text-muted hover:enabled:text-fg",
               )}
             >
@@ -157,7 +164,7 @@ interface FrpTunnelPanelProps {
   onCopyText: (value: string, scope: "primary" | "status") => void;
 }
 
-// 遵循产品规范：第一行按 服务器地址 → Token → 服务端口(80px) → 公网映射端口(80px) 排列。
+// 遵循产品规范：第一行按 服务器地址 → Token → 服务端口(100px) → 公网映射端口(100px) 排列。
 function FrpTunnelPanel({
   frpConfig,
   customPublicOrigin,
@@ -181,8 +188,8 @@ function FrpTunnelPanel({
 
   return (
     <div role="tabpanel" id="remote-primary-panel-frp" aria-label="FRP 主链路配置" className="mt-3.5 flex flex-col gap-3.5">
-      {/* 用户要求：FRP 第一行 PC 按 服务器地址 / Token / 服务端口(80px) / 公网映射端口(80px) 4 列排布并隐藏端口上下箭头；<=900px 手机端使用 2 列网格。 */}
-      <div className="grid grid-cols-[minmax(180px,1fr)_minmax(180px,1fr)_80px_80px] gap-x-3 gap-y-3.5 max-[900px]:grid-cols-2">
+      {/* 用户要求：FRP 第一行 PC 按 服务器地址 / Token / 服务端口(100px) / 公网映射端口(100px) 4 列排布（端口各增 20px，前两列同步各减 20px）并隐藏端口上下箭头；<=900px 窄屏使用 2 列网格，与 RemoteAccessSkeleton 共用 REMOTE_FRP_PRIMARY_ROW_CLASS。 */}
+      <div className={REMOTE_FRP_PRIMARY_ROW_CLASS}>
         <div className="flex min-w-0 flex-col gap-1.5">
           <label htmlFor="remote-frp-server" className={REMOTE_FIELD_LABEL_CLASS}>
             服务器地址
@@ -712,14 +719,15 @@ export function PrimaryTunnelCard({
             </h2>
             <PrimaryProviderTabs value={editingPrimary} disabled={tabsDisabled} onChange={onEditingPrimaryChange} />
           </div>
+          {/* 按 v0.1.3 基线还原（UIP-0053）：说明语 strong 强调片段不加类名，继承父级 --muted 灰字与原生加粗。 */}
           <p className="m-0 text-[0.82rem] leading-[1.5] text-muted">
             {editingPrimary === "frp" ? (
               <>
-                自行搭建或者购买，速度快稳定性好，<strong className="font-semibold text-fg">frp程序会被误杀需要自行加白</strong>
+                自行搭建或者购买，速度快稳定性好，<strong>frp程序会被误杀需要自行加白</strong>
               </>
             ) : (
               <>
-                免费，但是稳定性欠佳，建议开启 <strong className="font-semibold text-fg">ngrok 第二线路</strong>
+                免费，但是稳定性欠佳，建议开启 <strong>ngrok 第二线路</strong>
               </>
             )}
           </p>

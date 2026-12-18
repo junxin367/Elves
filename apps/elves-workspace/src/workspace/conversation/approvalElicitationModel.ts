@@ -24,6 +24,13 @@ export interface ApprovalToolParameter {
   readonly value: unknown;
 }
 
+export interface ApprovalNativeOption {
+  readonly optionId: string;
+  readonly kind?: string;
+  readonly decision?: string;
+  readonly name?: string;
+}
+
 export interface ApprovalRequestItem {
   readonly id: string;
   readonly kind: "command" | "file" | "mcp" | "plan" | "permission";
@@ -36,6 +43,7 @@ export interface ApprovalRequestItem {
   readonly riskLevel?: "normal" | "high";
   readonly allowAlways?: boolean;
   readonly availableDecisions?: readonly string[];
+  readonly nativeOptions?: readonly ApprovalNativeOption[];
   readonly parameters?: readonly ApprovalToolParameter[];
   readonly status?: "pending" | "submitting" | "confirming";
   /** 请求入队顺序索引（对齐 6072e9be6:approval-deck.js，严禁按类型强行覆写到达顺序） */
@@ -154,6 +162,8 @@ export interface PairedElicitationEntry {
 
 export interface ElicitationRequestItem {
   readonly id: string;
+  /** 上游协议方法名（默认 mcpServer/elicitation/request；AGY nativeForm 保留 item/tool/requestUserInput） */
+  readonly method?: string;
   readonly title?: string;
   readonly message?: string;
   readonly serverName?: string;

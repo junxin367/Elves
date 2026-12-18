@@ -48,7 +48,12 @@ export interface ReaderTabContentDispatcherProps {
     tab: ReaderTab,
     options?: { readonly force?: boolean; readonly window?: ReaderFileWindowRequest; readonly format?: ReaderFileFormatRequest },
   ) => void | Promise<unknown>;
-  readonly onOpenFile: (scopeKey: string, path: string, line?: number | null, source?: { sourceThreadId?: string; sourceProjectId?: string }) => void;
+  readonly onOpenFile: (
+    scopeKey: string,
+    path: string,
+    line?: number | null,
+    source?: { sourceThreadId?: string; sourceProjectId?: string; preferSource?: boolean },
+  ) => void;
   readonly onOpenHtmlPreview: (scopeKey: string, path: string, source?: { sourceThreadId?: string; sourceProjectId?: string }) => void;
   readonly onOpenDiff: (scopeKey: string, entry: ReaderChangeEntry, source?: { sourceThreadId?: string; sourceProjectId?: string }) => void;
   readonly onOpenSubagent: (scopeKey: string, agent: ReaderSubagentItem) => void;
@@ -122,10 +127,14 @@ export function ReaderTabContentDispatcher({
       return (
         <FilesTreeView
           tab={tab}
+          // 按 v0.1.3 基线还原（UIP-0324）：移动端由 MobileReaderOverlay 独立提供整页顶栏，透传 hideDetailHeader 避免双页头叠加。
+          hideDetailHeader={hideDetailHeader}
           allowHtmlPreview={allowHtmlPreview}
           onFilterChange={query => store.getState().updateTab(tab.id, { filterQuery: query }, scopeKey)}
           onToggleDir={dirPath => onToggleDir(scopeKey, tab, dirPath)}
-          onOpenFile={(filePath, line) => onOpenFile(scopeKey, filePath, line, inheritedSource)}
+          onOpenFile={(filePath, line, preferSource) =>
+            onOpenFile(scopeKey, filePath, line, { ...inheritedSource, ...(preferSource ? { preferSource: true } : {}) })
+          }
           onOpenHtmlPreview={filePath => onOpenHtmlPreview(scopeKey, filePath, inheritedSource)}
           onItemContextMenu={onItemContextMenu}
           onItemHoverPrefetch={onItemHoverPrefetch}
@@ -138,6 +147,8 @@ export function ReaderTabContentDispatcher({
       return (
         <ChangesListView
           tab={tab}
+          // 按 v0.1.3 基线还原（UIP-0346）：移动端由 MobileReaderOverlay 独立提供整页顶栏，透传 hideDetailHeader 避免双页头叠加。
+          hideDetailHeader={hideDetailHeader}
           onFilterChange={query => store.getState().updateTab(tab.id, { filterQuery: query }, scopeKey)}
           onOpenDiff={entry => onOpenDiff(scopeKey, entry, inheritedSource)}
           onItemContextMenu={onItemContextMenu}
@@ -211,6 +222,8 @@ export function ReaderTabContentDispatcher({
       return (
         <SubagentsListView
           tab={tab}
+          // 定制要求（UIP-0359 手机连带）：移动端由 MobileReaderOverlay 独立提供整页顶栏，透传 hideDetailHeader 避免双页头与双刷新按钮叠加。
+          hideDetailHeader={hideDetailHeader}
           onOpenSubagent={agent => onOpenSubagent(scopeKey, agent)}
           onRefresh={hasSubagentsLoader ? () => onReloadTab(scopeKey, tab, { force: true }) : undefined}
         />
@@ -219,6 +232,8 @@ export function ReaderTabContentDispatcher({
       return (
         <TaskRecordsListView
           tab={tab}
+          // 定制要求（UIP-0363 手机连带）：移动端由 MobileReaderOverlay 独立提供整页顶栏，透传 hideDetailHeader 避免双页头与双刷新按钮叠加。
+          hideDetailHeader={hideDetailHeader}
           onOpenTask={task => onOpenTask(scopeKey, task)}
           onRefresh={hasTaskRecordsLoader ? () => onReloadTab(scopeKey, tab, { force: true }) : undefined}
         />

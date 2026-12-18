@@ -92,7 +92,10 @@ function TopQuotePill({
               )}
             >
               <Icon name={iconName} size={14} className={cn("quote-pill-icon shrink-0", iconTone)} />
-              <span className={cn("quote-pill-label min-w-0 flex-[0_1_auto] truncate font-medium", isMono && "is-mono font-mono")}>{label}</span>
+              {/* 用户要求（2026-12-18 15:30）：引用标签取消 "..." 省略号，改为 .quote-pill-label 20px 右侧透明度渐隐（溢出时生效，不淡化右侧 × 按钮）。 */}
+              <span className={cn("quote-pill-label min-w-0 flex-[0_1_auto] overflow-hidden whitespace-nowrap font-medium", isMono && "is-mono font-mono")}>
+                {label}
+              </span>
             </button>
           }
         />

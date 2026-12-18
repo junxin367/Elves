@@ -17,6 +17,7 @@ import { MENU_EXIT_DURATION_MS, prefersReducedMotion } from "../lib/motion";
 import { useOverlayRegistration, useOverlayZIndex } from "../primitives/OverlayLayerContext";
 import {
   COMPACT_CONTEXT_MENU_MIN_WIDTH,
+  CONTEXT_MENU_MAX_HEIGHT,
   CONTEXT_MENU_MIN_WIDTH,
   CONTEXT_MENU_VIEWPORT_MARGIN,
   computeContextMenuPosition,
@@ -121,6 +122,8 @@ export interface ContextMenuProps {
   width?: number;
   /** 菜单最小宽度（默认 176px；紧凑右键菜单显式传 COMPACT_CONTEXT_MENU_MIN_WIDTH=112） */
   minWidth?: number;
+  /** 一级菜单最大高度上限（默认 360px，对齐 ui/popup.js:628） */
+  maxHeight?: number;
   /** 二级子菜单固定宽度（可选；如「打开方式 >」可固定 178px） */
   submenuWidth?: number;
   /** 二级子菜单最小宽度（默认 112px 紧凑自适应，对齐 6072e9be6 ui/popup.js:1094） */
@@ -392,12 +395,8 @@ function useContextMenuInteractions({
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
-        if (isSubmenuOpen) {
-          setOpenSubmenuIndex(-1);
-          setSubmenuHighlightedIndex(-1);
-        } else {
-          setOpenState(false);
-        }
+        // 按 v0.1.3 基线还原（UIP-0096）：展开二级子菜单后按 Escape 一次关闭整套右键菜单并播 120ms 退场动效，ArrowLeft 保留仅收起子菜单。
+        setOpenState(false);
         return;
       }
 
@@ -503,6 +502,7 @@ export function ContextMenu({
   ariaLabel = "上下文菜单",
   width,
   minWidth = CONTEXT_MENU_MIN_WIDTH,
+  maxHeight = CONTEXT_MENU_MAX_HEIGHT,
   submenuWidth,
   submenuMinWidth = COMPACT_CONTEXT_MENU_MIN_WIDTH,
   restoreFocusOnClose,
@@ -535,7 +535,8 @@ export function ContextMenu({
   const preloadControllersRef = useRef<Map<string, AbortController>>(new Map());
   const [asyncSubmenus, setAsyncSubmenus] = useState<Record<string, AsyncSubmenuState>>({});
 
-  const [menuPos, setMenuPos] = useState({ left: effectivePoint.x, top: effectivePoint.y, maxHeight: 480 });
+  // 按 v0.1.3 基线还原（UIP-0098 / UIP-0103）：一级右键菜单初值 maxHeight 对齐默认上限 360px。
+  const [menuPos, setMenuPos] = useState({ left: effectivePoint.x, top: effectivePoint.y, maxHeight });
   const [submenuPos, setSubmenuPos] = useState<{ left: number; top: number; maxHeight: number; direction: "right" | "left" | "overlap" }>({
     left: effectivePoint.x,
     top: effectivePoint.y,
@@ -663,7 +664,8 @@ export function ContextMenu({
   const resolvedSubmenuMinWidth = activeSubmenuParent?.submenuMinWidth ?? submenuMinWidth;
   const resolvedSubmenuAutoWidth = activeSubmenuParent?.submenuAutoWidth ?? resolvedSubmenuWidth === undefined;
   const isSubmenuOpen = currentOpen && openSubmenuIndex >= 0 && subActions.length > 0;
-  const shouldRenderSubmenu = (isSubmenuOpen || (submenuClosing && renderedSubmenuIndex >= 0)) && subActions.length > 0;
+  // 按 v0.1.3 基线还原（UIP-0096）：父菜单整套关闭时不保留或重建子菜单，仅在父菜单保持展开且子菜单退场时维持挂载以播放 120ms 过渡。
+  const shouldRenderSubmenu = (isSubmenuOpen || (currentOpen && renderedSubmenuIndex >= 0)) && subActions.length > 0;
 
   const setOpenState = useCallback(
     (nextOpen: boolean) => {
@@ -689,12 +691,8 @@ export function ContextMenu({
 
   useOverlayRegistration(
     currentOpen,
-    reason => {
-      if (reason !== "outside" && isSubmenuOpen) {
-        setOpenSubmenuIndex(-1);
-        setSubmenuHighlightedIndex(-1);
-        return false;
-      }
+    () => {
+      // 按 v0.1.3 基线还原（UIP-0096 及移动端 native-back）：Escape、外部点击、新浮层互斥及 Android 返回键均一次关闭整套右键菜单并触发一级菜单 120ms 退场动效。
       setOpenState(false);
       return true;
     },
@@ -710,6 +708,11 @@ export function ContextMenu({
     if (currentOpen && openSubmenuIndex >= 0) {
       setRenderedSubmenuIndex(openSubmenuIndex);
       setSubmenuClosing(false);
+      return;
+    }
+    if (!currentOpen) {
+      setSubmenuClosing(false);
+      setRenderedSubmenuIndex(-1);
       return;
     }
     if (renderedSubmenuIndex < 0) return;
@@ -794,9 +797,10 @@ export function ContextMenu({
       viewportWidth: window.visualViewport?.width || window.innerWidth,
       viewportHeight: window.visualViewport?.height || window.innerHeight,
       margin: CONTEXT_MENU_VIEWPORT_MARGIN,
+      maxHeightLimit: maxHeight,
     });
     setMenuPos({ left: computed.left, top: computed.top, maxHeight: computed.maxHeight });
-  }, [effectivePoint.x, effectivePoint.y, minWidth, width]);
+  }, [effectivePoint.x, effectivePoint.y, maxHeight, minWidth, width]);
 
   const repositionSubmenu = useCallback(() => {
     if (typeof window === "undefined" || !isSubmenuOpen) return;
@@ -909,7 +913,7 @@ export function ContextMenu({
               // 弹出右键菜单时保护正文或输入框当前划词选区不丢失
               onMouseDown={event => event.preventDefault()}
               // 用户要求手机端/窄屏进入二级子菜单保留浮层且不再额外显示“返回”按钮；
-              // 点击露出的父菜单非按钮区域（如分隔线、边距）时直接收起子菜单保留父菜单，键盘 Esc / ArrowLeft 返回。
+              // 点击露出的父菜单非按钮区域（如分隔线、边距）或按 ArrowLeft 收起子菜单保留父菜单，按 Escape 一次关闭整套菜单（UIP-0096）。
               onClick={event => {
                 if (!isSubmenuOpen) return;
                 const target = event.target as HTMLElement | null;
@@ -961,7 +965,7 @@ export function ContextMenu({
               />
             </div>
 
-            {/* 用户要求窄屏/手机端进入二级子菜单保留浮层但不再额外渲染“返回”按钮（点击父菜单区域/空白关闭或切换，键盘 Esc/ArrowLeft 返回）。 */}
+            {/* 用户要求窄屏/手机端进入二级子菜单保留浮层但不再额外渲染“返回”按钮（点击父菜单区域/按 ArrowLeft 收起子菜单，按 Escape 一次关闭整套菜单，UIP-0096）。 */}
             {shouldRenderSubmenu ? (
               <div
                 ref={submenuRef}

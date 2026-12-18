@@ -265,3 +265,128 @@ test("远程会话交互修复：FRP 固定公网地址可清空重写、自定�
   assert.deepEqual(toastResult.errors, []);
   assert.deepEqual(toastResult.csp, []);
 });
+
+test("FRP 第一行布局：桌面端两端口固定 100px 且前两列同步收缩等分，窄屏自动 2 列折行", async () => {
+  await mountRemotePageWithStatus({
+    primary: {
+      provider: "frp",
+      switching: false,
+      frp: {
+        state: "ready",
+        config: { serverAddr: "frp.example.com", serverPort: 7000, remotePort: 45222, publicOrigin: "" },
+      },
+    },
+  });
+
+  const measureRow = () =>
+    browser.cdp.eval(`(() => {
+      const serverInput = document.getElementById("remote-frp-server");
+      const tokenInput = document.getElementById("remote-frp-token");
+      const serverPortInput = document.getElementById("remote-frp-server-port");
+      const remotePortInput = document.getElementById("remote-frp-remote-port");
+      const row = serverInput.parentElement.parentElement;
+      const rowRect = row.getBoundingClientRect();
+      const tokenBox = tokenInput.parentElement;
+      const boxes = [serverInput, tokenBox, serverPortInput, remotePortInput].map(el => {
+        const rect = el.getBoundingClientRect();
+        return { width: Math.round(rect.width * 10) / 10, height: Math.round(rect.height * 10) / 10, top: Math.round(rect.top * 10) / 10 };
+      });
+      return {
+        rowWidth: Math.round(rowRect.width * 10) / 10,
+        rowScrollOverflow: row.scrollWidth - row.clientWidth,
+        pageScrollOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        boxes,
+      };
+    })()`);
+
+  try {
+    // 1) 桌面端 1280px 宽（浅色与深色主题下均核对渲染尺寸）
+    await browser.cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 860, deviceScaleFactor: 1, mobile: false });
+    for (const theme of ["light", "dark"]) {
+      await browser.cdp.eval(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`);
+      const metrics = await measureRow();
+      const [serverBox, tokenBox, serverPortBox, remotePortBox] = metrics.boxes;
+      const expectedFlexWidth = Math.round(((metrics.rowWidth - 36 - 200) / 2) * 10) / 10;
+      assert.equal(serverPortBox.width, 100, `${theme} 主题下服务端口输入框宽度须为 100px`);
+      assert.equal(remotePortBox.width, 100, `${theme} 主题下公网映射端口输入框宽度须为 100px`);
+      assert.ok(
+        Math.abs(serverBox.width - expectedFlexWidth) <= 1,
+        `${theme} 主题下服务器地址输入框应等分剩余宽度（期望约 ${expectedFlexWidth}px，实际 ${serverBox.width}px）`,
+      );
+      assert.ok(
+        Math.abs(tokenBox.width - expectedFlexWidth) <= 1,
+        `${theme} 主题下 Token 输入框应等分剩余宽度（期望约 ${expectedFlexWidth}px，实际 ${tokenBox.width}px）`,
+      );
+      assert.equal(serverBox.height, 36, `${theme} 主题下服务器地址输入框高度须为 36px`);
+      assert.equal(tokenBox.height, 36, `${theme} 主题下 Token 输入框高度须为 36px`);
+      assert.equal(serverPortBox.height, 36, `${theme} 主题下服务端口输入框高度须为 36px`);
+      assert.equal(remotePortBox.height, 36, `${theme} 主题下公网映射端口输入框高度须为 36px`);
+      assert.equal(serverBox.top, serverPortBox.top, `${theme} 主题下桌面宽屏 4 个输入框须处于同一行`);
+      assert.equal(tokenBox.top, remotePortBox.top, `${theme} 主题下桌面宽屏 4 个输入框须处于同一行`);
+      assert.equal(metrics.rowScrollOverflow, 0, `${theme} 主题下桌面宽屏行内不得横向溢出`);
+      assert.equal(metrics.pageScrollOverflow, 0, `${theme} 主题下桌面宽屏页面不得横向溢出`);
+    }
+
+    // 2) 窄屏 <=900px 自动折为 2 列两行，无横向溢出
+    await browser.cdp.send("Emulation.setDeviceMetricsOverride", { width: 820, height: 860, deviceScaleFactor: 1, mobile: false });
+    const narrow = await measureRow();
+    const [nServer, nToken, nServerPort, nRemotePort] = narrow.boxes;
+    assert.equal(nServer.top, nToken.top, "窄屏第一行应并排显示服务器地址与 Token");
+    assert.equal(nServerPort.top, nRemotePort.top, "窄屏第二行应并排显示服务端口与公网映射端口");
+    assert.ok(nServerPort.top > nServer.top, "窄屏两端口输入框应折至第二行");
+    assert.ok(Math.abs(nServerPort.width - nServer.width) <= 1, "窄屏 2 列等宽网格下两行同列宽度应一致");
+    assert.equal(narrow.rowScrollOverflow, 0, "窄屏行内不得横向溢出");
+    assert.equal(narrow.pageScrollOverflow, 0, "窄屏页面不得横向溢出");
+  } finally {
+    await browser.cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
+  }
+});
+
+test("远程会话页各开关不渲染「已启用/已停用/已开启/已关闭」文字，仅保留纯 Switch 控件", async () => {
+  await mountRemotePageWithStatus({
+    settings: {
+      enabled: true,
+      bindHost: "127.0.0.1",
+      port: 45222,
+      deviceSessionHours: 0,
+      ngrokEnabled: false,
+      zrokSetupValue: "",
+    },
+    primary: {
+      provider: "zrok",
+      switching: false,
+      frp: { state: "stopped" },
+    },
+  });
+
+  const inspectSwitches = () =>
+    browser.cdp.eval(`(() => {
+      const labels = ["启用远程会话网页", "限制设备授权有效期", "启用 ngrok 第二线路"];
+      return labels.map(ariaLabel => {
+        const el = document.querySelector(\`[aria-label="\${ariaLabel}"]\`);
+        const parentText = (el?.parentElement?.textContent || "").trim();
+        return {
+          ariaLabel,
+          exists: Boolean(el),
+          checked: el?.getAttribute("aria-checked") ?? null,
+          wrappedInLabel: el?.parentElement?.tagName === "LABEL",
+          hasRedundantText: /(已启用|已停用|已开启|已关闭)/.test(parentText),
+        };
+      });
+    })()`);
+
+  const initial = await inspectSwitches();
+  for (const item of initial) {
+    assert.equal(item.exists, true, `${item.ariaLabel} 开关必须存在`);
+    assert.equal(item.wrappedInLabel, false, `${item.ariaLabel} 开关不应再套带状态文字的 label 容器`);
+    assert.equal(item.hasRedundantText, false, `${item.ariaLabel} 开关旁不得显示已启用/已停用/已开启/已关闭文字`);
+  }
+
+  // 切换设备授权有效期开关至开启态，确认同样不出现「已开启」状态文字
+  await browser.cdp.eval(`document.querySelector('[aria-label="限制设备授权有效期"]').click()`);
+  await browser.waitFor(`document.querySelector('[aria-label="限制设备授权有效期"]')?.getAttribute("aria-checked") === "true"`);
+  const afterToggle = await inspectSwitches();
+  const expirySwitch = afterToggle.find(item => item.ariaLabel === "限制设备授权有效期");
+  assert.equal(expirySwitch?.checked, "true");
+  assert.equal(expirySwitch?.hasRedundantText, false, "开启设备授权有效期后开关旁同样不得显示「已开启」文字");
+});

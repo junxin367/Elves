@@ -40,6 +40,7 @@ interface ComposerToolbarRowProps {
   readonly hasSubmittableContent: boolean;
   readonly sendDisposition: SendDisposition;
   readonly compactForDock: boolean;
+  readonly mobileScrollCollapsed: boolean;
   readonly onTriggerAttach: () => void;
   readonly onOpenScheduleDialog: () => void;
   readonly onSubmitCurrent: () => void;
@@ -57,6 +58,7 @@ function ComposerToolbarRow({
   hasSubmittableContent,
   sendDisposition,
   compactForDock,
+  mobileScrollCollapsed,
   onTriggerAttach,
   onOpenScheduleDialog,
   onSubmitCurrent,
@@ -68,7 +70,8 @@ function ComposerToolbarRow({
     selectedModelId = "",
     reasoningEffort = "",
     allowUltraEffort = true,
-    permissionMode = backend === "codex" ? "configured" : "default",
+    // 按 v0.1.3 基线还原（UIP-0107 / permissions.js:98）：新建 Codex 会话未显式传入权限时不默认回落 "configured"，由 /api/read/newSessionDefaults 与共享记忆决定（桌面“完全访问”85px、手机纯图标同源着色）。
+    permissionMode = backend === "codex" ? (props.creating ? "" : "configured") : "default",
     tokenUsage = null,
     contextWindowInfo = null,
     text,
@@ -102,8 +105,10 @@ function ComposerToolbarRow({
   return (
     <div
       className={cn(
+        // 按 v0.1.3 基线还原手机分支（UIP-0195 连带，baseline-src style.css:1247 & composer.js:79）：<=760px 滚动折叠输入区时同步将工具栏 margin-top 归零（常态 6px / 审批紧凑态 4px）。
         "composer-toolbar flex flex-nowrap items-center justify-between gap-3 max-[760px]:-ml-[7px] max-[760px]:gap-1.5",
         compactForDock ? "mt-[4px]" : "mt-[6px]",
+        mobileScrollCollapsed && "max-[760px]:mt-0",
       )}
     >
       <div className="composer-controls flex min-w-0 flex-1 flex-nowrap items-center gap-2 overflow-hidden max-[760px]:gap-0">
@@ -167,6 +172,7 @@ function ComposerToolbarRow({
 
         <ContextUsageRingButton contextWindowInfo={contextWindowInfo} tokenUsage={tokenUsage} />
 
+        {/* 按 v0.1.3 基线还原（UIP-0109）：透传 evaluateFastModePolicy 判定的 disabled/loading/reason 至桌面与手机共用 Fast 开关 */}
         {props.fastMode && props.fastMode.visible !== false && props.onToggleFastMode ? (
           <FastModeToggle
             enabled={props.fastMode.enabled}
@@ -230,11 +236,12 @@ function ComposerToolbarRow({
           }}
           style={{ width: `${COMPOSER_SEND_BUTTON_SIZE_PX}px`, height: `${COMPOSER_SEND_BUTTON_SIZE_PX}px` }}
           className={cn(
-            "send-button inline-grid h-7 w-7 shrink-0 cursor-pointer place-items-center rounded-full border-0 p-0",
+            // 按 v0.1.3 基线还原（UIP-0193 / UIP-0194，baseline-src style.css:513,997,1446,1886）：发送主按钮 font-size 22px / line-height 1（计算值 22px），移除 Tailwind transition 覆写以沿用全局 button 0.15s ease（background-color, border-color, opacity）过渡（桌面与手机共用）。
+            "send-button inline-grid h-7 w-7 shrink-0 cursor-pointer place-items-center rounded-full border-0 p-0 text-[22px] leading-none",
             "bg-primary-bg text-primary-fg hover:enabled:bg-primary-hover active:enabled:bg-primary-active",
             "focus-visible:outline focus-visible:outline-1 focus-visible:outline-focus-ring focus-visible:outline-offset-2",
             "[:root[data-input-modality=pointer]_&]:focus-visible:outline-none",
-            "select-none [-webkit-user-select:none] transition-[background-color,opacity] duration-[var(--duration-control-color,var(--duration-control,150ms))] motion-reduce:transition-none",
+            "select-none [-webkit-user-select:none]",
             sending ? "cursor-wait opacity-100 disabled:cursor-wait disabled:opacity-100" : "disabled:cursor-not-allowed disabled:opacity-45",
           )}
         >
@@ -334,6 +341,7 @@ export function PromptComposer(props: PromptComposerProps) {
 
   const { pmMounted, pmHandleRef } = useProseMirrorLifecycle({
     pmHostRef,
+    externalHandleRef: props.editorHandleRef,
     createPromptEditor,
     backend,
     capabilities,
@@ -439,8 +447,8 @@ export function PromptComposer(props: PromptComposerProps) {
           props.onComposerFocusIntent?.();
         }}
         className={cn(
+          // 按 v0.1.3 基线还原（UIP-0195，baseline-src style.css:1139）：移除 Tailwind ease-out 覆写（cubic-bezier(0,0,0.2,1)），沿用 motion-conversation.css .composer 的 border-color 200ms ease-out, box-shadow 200ms ease-out（含 prefers-reduced-motion 禁用，桌面与手机共用）。
           "composer relative flex w-full min-w-0 flex-col rounded-[18px] border border-line bg-composer p-[6px] text-fg shadow-[0_2px_8px_#00000004]",
-          "transition-[border-color,box-shadow] duration-200 ease-out motion-reduce:transition-none",
           showBgTaskGlow && "has-background-tasks",
           handlers.dragOver && "composer-image-dragover",
           compactForDock && "is-compact-for-approval",
@@ -515,18 +523,20 @@ export function PromptComposer(props: PromptComposerProps) {
           hasSubmittableContent={hasSubmittableContent}
           sendDisposition={sendDisposition}
           compactForDock={compactForDock}
+          mobileScrollCollapsed={mobileScrollCollapsed}
           onTriggerAttach={() => void handlers.handleTriggerAttach()}
           onOpenScheduleDialog={() => setScheduleDialogOpen(true)}
           onSubmitCurrent={submitCurrentPrompt}
         />
       </form>
 
-      {/* C-15：输入框卡片外侧下方底栏（绝对定位 top-full h-[20px]，占 .composer-area 底边距不撑高） */}
+      {/* C-15：输入框卡片外侧下方底栏（绝对定位 top-full h-[20px]，占 .composer-area 底边距不撑高）；按 v0.1.3 基线还原（UIP-0186）透传当前模型以对齐 AGY 默认额度分组 */}
       <ComposerFooterBar
         metrics={props.composerMetrics}
         tokenUsage={props.tokenUsage}
         activeTurnDurationMs={props.activeTurnDurationMs}
         quota={props.quotaSummary}
+        selectedModelId={props.selectedModelId}
         onQuotaRefresh={props.onQuotaRefresh}
         isSidePane={props.isSidePane}
       />
@@ -538,8 +548,8 @@ export function PromptComposer(props: PromptComposerProps) {
           isDisabled={isDisabled}
           onClose={closeInlineQuotePreview}
           onRemove={targetId => {
-            pmHandleRef.current?.removeInlineQuoteById?.(targetId);
-            props.onRemoveInlineQuote?.(targetId);
+            const removed = pmHandleRef.current?.removeInlineQuoteById?.(targetId);
+            if (!removed) props.onRemoveInlineQuote?.(targetId);
             closeInlineQuotePreview();
           }}
         />

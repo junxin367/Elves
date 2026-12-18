@@ -2,6 +2,7 @@ import { Badge, Button, Icon, MobileScreen, PopoverMenu, type PopoverMenuItem, c
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { MarkdownView } from "../../engines/markdown";
 import { useThemeStore } from "../../stores/themeStore";
+import { type ApprovalDecisionPlan, resolveApprovalDecisionPlan } from "./approvalDecisionPlan";
 import {
   APPROVAL_DOCK_COLLAPSED_HEIGHT_PX,
   APPROVAL_DOCK_MOBILE_ACTION_HEIGHT_PX,
@@ -29,7 +30,7 @@ export interface ApprovalDockProps {
   readonly requestOrder?: readonly string[];
   readonly mode: ApprovalDockMode;
   readonly onModeChange: (nextMode: ApprovalDockMode) => void;
-  readonly onApproveDecision?: (requestId: string, decision: ApprovalDecision) => void;
+  readonly onApproveDecision?: (requestId: string, decision: ApprovalDecision, extra?: { readonly optionId?: string }) => void;
   readonly onSubmitQuestion?: (payload: QuestionSubmissionPayload) => void;
   readonly onSkipQuestion?: (requestId: string) => void;
   readonly onCancelQuestion?: (requestId: string, kind: "cancel" | "deny") => void;
@@ -151,6 +152,7 @@ function ApprovalActionFooter({
   mobileSheetOpen,
   setMobileSheetOpen,
   splitMenuItems,
+  decisionPlan,
   onDecision,
 }: {
   readonly approval: ApprovalRequestItem;
@@ -160,8 +162,14 @@ function ApprovalActionFooter({
   readonly mobileSheetOpen: boolean;
   readonly setMobileSheetOpen: (open: boolean) => void;
   readonly splitMenuItems: PopoverMenuItem[];
-  readonly onDecision?: (requestId: string, decision: ApprovalDecision) => void;
+  readonly decisionPlan: ApprovalDecisionPlan;
+  readonly onDecision?: (requestId: string, decision: ApprovalDecision, extra?: { readonly optionId?: string }) => void;
 }) {
+  const triggerDecision = (decision: ApprovalDecision, optionId?: string) => {
+    if (optionId) onDecision?.(approval.id, decision, { optionId });
+    else onDecision?.(approval.id, decision);
+  };
+
   if (isMobile) {
     return (
       <>
@@ -170,37 +178,43 @@ function ApprovalActionFooter({
           style={{ height: `${APPROVAL_DOCK_MOBILE_ACTION_HEIGHT_PX}px` }}
           className="approval-actions approval-actions--split mt-1.5 flex h-[34px] items-center gap-[7px]"
         >
-          <Button
-            variant="secondary"
-            size="sm"
-            compact
-            aria-label="更多审批操作"
-            disabled={locked}
-            onClick={() => setMobileSheetOpen(true)}
-            className="h-[34px] min-h-[34px] w-[34px] min-w-[34px] px-0 text-muted"
-          >
-            <Icon name="moreHorizontal" size={16} />
-          </Button>
-          <Button
-            variant="secondary"
-            size="md"
-            disabled={locked}
-            onClick={() => onDecision?.(approval.id, "deny")}
-            className="approval-split-decline h-[34px] min-h-[34px] min-w-0 flex-[1_1_0]"
-          >
-            拒绝
-          </Button>
+          {splitMenuItems.length > 0 ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              compact
+              aria-label="更多审批操作"
+              disabled={locked}
+              onClick={() => setMobileSheetOpen(true)}
+              className="h-[34px] min-h-[34px] w-[34px] min-w-[34px] px-0 text-muted"
+            >
+              <Icon name="moreHorizontal" size={16} />
+            </Button>
+          ) : null}
+          {decisionPlan.allowDeny ? (
+            <Button
+              variant="secondary"
+              size="md"
+              disabled={locked}
+              onClick={() => triggerDecision("deny", decisionPlan.denyOptionId)}
+              className="approval-split-decline h-[34px] min-h-[34px] min-w-0 flex-[1_1_0]"
+            >
+              拒绝
+            </Button>
+          ) : null}
           {/* 对齐 6072e9be6 conversation.css:1613-1615：手机端「拒绝」与「允许一次」按 1 : 1.35 弹性比例分布 */}
-          <Button
-            variant="primary"
-            size="md"
-            disabled={locked}
-            loading={approval.status === "submitting"}
-            onClick={() => onDecision?.(approval.id, "allow_once")}
-            className="approval-split-main h-[34px] min-h-[34px] min-w-0 flex-[1.35_1_0]"
-          >
-            允许一次
-          </Button>
+          {decisionPlan.allowOnce ? (
+            <Button
+              variant="primary"
+              size="md"
+              disabled={locked}
+              loading={approval.status === "submitting"}
+              onClick={() => triggerDecision("allow_once", decisionPlan.allowOnceOptionId)}
+              className="approval-split-main h-[34px] min-h-[34px] min-w-0 flex-[1.35_1_0]"
+            >
+              允许一次
+            </Button>
+          ) : null}
         </div>
 
         <MobileScreen open={mobileSheetOpen} onClose={() => setMobileSheetOpen(false)} title={kindLabel} subtitle={approval.title} ariaLabel="审批操作面板">
@@ -212,56 +226,63 @@ function ApprovalActionFooter({
               </pre>
             ) : null}
             <div className="flex flex-col gap-2 pt-2">
-              <Button
-                variant="primary"
-                size="md"
-                disabled={locked}
-                onClick={() => {
-                  setMobileSheetOpen(false);
-                  onDecision?.(approval.id, "allow_once");
-                }}
-                className="w-full"
-              >
-                允许一次
-              </Button>
-              {approval.allowAlways !== false ? (
+              {decisionPlan.allowOnce ? (
+                <Button
+                  variant="primary"
+                  size="md"
+                  disabled={locked}
+                  onClick={() => {
+                    setMobileSheetOpen(false);
+                    triggerDecision("allow_once", decisionPlan.allowOnceOptionId);
+                  }}
+                  className="w-full"
+                >
+                  允许一次
+                </Button>
+              ) : null}
+              {decisionPlan.alwaysItems.map(item => (
+                <Button
+                  key={item.id}
+                  variant="secondary"
+                  size="md"
+                  disabled={locked}
+                  onClick={() => {
+                    setMobileSheetOpen(false);
+                    triggerDecision("allow_always", item.optionId);
+                  }}
+                  className="w-full"
+                >
+                  {item.label}
+                </Button>
+              ))}
+              {decisionPlan.allowDeny ? (
                 <Button
                   variant="secondary"
                   size="md"
                   disabled={locked}
                   onClick={() => {
                     setMobileSheetOpen(false);
-                    onDecision?.(approval.id, "allow_always");
+                    triggerDecision("deny", decisionPlan.denyOptionId);
                   }}
                   className="w-full"
                 >
-                  始终允许（本会话）
+                  拒绝
                 </Button>
               ) : null}
-              <Button
-                variant="secondary"
-                size="md"
-                disabled={locked}
-                onClick={() => {
-                  setMobileSheetOpen(false);
-                  onDecision?.(approval.id, "deny");
-                }}
-                className="w-full"
-              >
-                拒绝
-              </Button>
-              <Button
-                variant="danger"
-                size="md"
-                disabled={locked}
-                onClick={() => {
-                  setMobileSheetOpen(false);
-                  onDecision?.(approval.id, "cancel_turn");
-                }}
-                className="w-full"
-              >
-                取消本轮执行
-              </Button>
+              {decisionPlan.allowCancel ? (
+                <Button
+                  variant="danger"
+                  size="md"
+                  disabled={locked}
+                  onClick={() => {
+                    setMobileSheetOpen(false);
+                    triggerDecision("cancel_turn");
+                  }}
+                  className="w-full"
+                >
+                  取消本轮执行
+                </Button>
+              ) : null}
             </div>
           </div>
         </MobileScreen>
@@ -273,50 +294,61 @@ function ApprovalActionFooter({
     <div data-role="approval-desktop-actions" className="approval-actions approval-actions--split mt-1.5 flex items-center justify-end gap-[7px]">
       {/* 用户要求（D-Conv ⑦ & 6072e9be6 conversation.css:445,1558-1564）：PC 审批卡操作按钮统一 36px（size="md"）右对齐，
           更多按钮保持 54px 最小宽并与「拒绝」+「允许一次 | ∨（26px）」紧密排列 */}
-      <PopoverMenu
-        items={splitMenuItems}
-        side="top"
-        menuLabel="更多审批操作"
-        trigger={
-          <Button variant="secondary" size="md" data-role="approval-more-button" disabled={locked} aria-label="更多审批操作" className="text-muted">
-            <Icon name="moreHorizontal" size={16} />
-          </Button>
-        }
-      />
-
-      <Button variant="secondary" size="md" disabled={locked} onClick={() => onDecision?.(approval.id, "deny")}>
-        拒绝
-      </Button>
-      <div data-role="approval-split-button" className="approval-split-wrap inline-flex items-stretch">
-        <Button
-          variant="primary"
-          size="md"
-          disabled={locked}
-          loading={approval.status === "submitting"}
-          onClick={() => onDecision?.(approval.id, "allow_once")}
-          className="approval-split-main rounded-r-none border-r border-r-[color-mix(in_srgb,var(--primary-text)_22%,transparent)]"
-        >
-          允许一次
-        </Button>
+      {splitMenuItems.length > 0 ? (
         <PopoverMenu
           items={splitMenuItems}
           side="top"
-          menuLabel="更多审批选项"
+          menuLabel="更多审批操作"
           trigger={
-            <Button
-              variant="primary"
-              size="md"
-              iconOnly
-              disabled={locked}
-              aria-label="展开更多审批选项"
-              className="approval-split-caret w-[26px] min-w-[26px] rounded-l-none border-l-0 px-0"
-            >
-              {/* 对齐 6072e9be6 conversation.css:1563-1564：PC 审批拆分主按钮下拉区宽固定 26px、箭头固定 14px。 */}
-              <Icon name="chevronDown" size={14} />
+            <Button variant="secondary" size="md" data-role="approval-more-button" disabled={locked} aria-label="更多审批操作" className="text-muted">
+              <Icon name="moreHorizontal" size={16} />
             </Button>
           }
         />
-      </div>
+      ) : null}
+
+      {decisionPlan.allowDeny ? (
+        <Button variant="secondary" size="md" disabled={locked} onClick={() => triggerDecision("deny", decisionPlan.denyOptionId)}>
+          拒绝
+        </Button>
+      ) : null}
+      {decisionPlan.allowOnce ? (
+        <div data-role="approval-split-button" className="approval-split-wrap inline-flex items-stretch">
+          <Button
+            variant="primary"
+            size="md"
+            disabled={locked}
+            loading={approval.status === "submitting"}
+            onClick={() => triggerDecision("allow_once", decisionPlan.allowOnceOptionId)}
+            className={cn(
+              "approval-split-main",
+              splitMenuItems.length > 0 && "rounded-r-none border-r border-r-[color-mix(in_srgb,var(--primary-text)_22%,transparent)]",
+            )}
+          >
+            允许一次
+          </Button>
+          {splitMenuItems.length > 0 ? (
+            <PopoverMenu
+              items={splitMenuItems}
+              side="top"
+              menuLabel="更多审批选项"
+              trigger={
+                <Button
+                  variant="primary"
+                  size="md"
+                  iconOnly
+                  disabled={locked}
+                  aria-label="展开更多审批选项"
+                  className="approval-split-caret w-[26px] min-w-[26px] rounded-l-none border-l-0 px-0"
+                >
+                  {/* 对齐 6072e9be6 conversation.css:1563-1564：PC 审批拆分主按钮下拉区宽固定 26px、箭头固定 14px。 */}
+                  <Icon name="chevronDown" size={14} />
+                </Button>
+              }
+            />
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -338,7 +370,7 @@ function ApprovalActionCard({
   readonly onSelectDeckRequest: (requestId: string) => void;
   readonly totalApprovalCount: number;
   readonly onCollapse: () => void;
-  readonly onDecision?: (requestId: string, decision: ApprovalDecision) => void;
+  readonly onDecision?: (requestId: string, decision: ApprovalDecision, extra?: { readonly optionId?: string }) => void;
   readonly isMobile: boolean;
   readonly readOnly: boolean;
 }) {
@@ -350,29 +382,36 @@ function ApprovalActionCard({
     if (!isMobile && mobileSheetOpen) setMobileSheetOpen(false);
   }, [isMobile, mobileSheetOpen]);
 
+  const decisionPlan = useMemo(() => resolveApprovalDecisionPlan(approval), [approval]);
+
   const splitMenuItems = useMemo<PopoverMenuItem[]>(() => {
     const items: PopoverMenuItem[] = [];
-    if (approval.allowAlways !== false) {
+    for (const item of decisionPlan.alwaysItems) {
       items.push({
-        id: "allow-always",
-        label: "始终允许（本会话）",
-        description: "本次会话内同类操作自动通过",
+        id: item.id,
+        label: item.label,
+        description: item.description,
         icon: <Icon name="shield" size={14} />,
         disabled: locked,
-        onSelect: () => onDecision?.(approval.id, "allow_always"),
+        onSelect: () => {
+          if (item.optionId) onDecision?.(approval.id, "allow_always", { optionId: item.optionId });
+          else onDecision?.(approval.id, "allow_always");
+        },
       });
     }
-    items.push({
-      id: "cancel-turn",
-      label: "取消本轮执行",
-      description: "中断当前待审批轮次",
-      icon: <Icon name="stop" size={14} />,
-      danger: true,
-      disabled: locked,
-      onSelect: () => onDecision?.(approval.id, "cancel_turn"),
-    });
+    if (decisionPlan.allowCancel) {
+      items.push({
+        id: "cancel-turn",
+        label: "取消本轮执行",
+        description: "中断当前待审批轮次",
+        icon: <Icon name="stop" size={14} />,
+        danger: true,
+        disabled: locked,
+        onSelect: () => onDecision?.(approval.id, "cancel_turn"),
+      });
+    }
     return items;
-  }, [approval.allowAlways, approval.id, locked, onDecision]);
+  }, [approval.id, decisionPlan.allowCancel, decisionPlan.alwaysItems, locked, onDecision]);
 
   // 用户要求（approvals.js:412,451 & conversation.css:1336）：
   // - 网页处理 Claude 计划审批（kind === "plan"）：计划正文是 Markdown，使用界面字体与正常换行，
@@ -514,6 +553,7 @@ function ApprovalActionCard({
         mobileSheetOpen={mobileSheetOpen}
         setMobileSheetOpen={setMobileSheetOpen}
         splitMenuItems={splitMenuItems}
+        decisionPlan={decisionPlan}
         onDecision={onDecision}
       />
     </section>

@@ -2,12 +2,16 @@ import { cn } from "@elves/ui";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { type FocusEvent, type KeyboardEvent, type MouseEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  type FlattenedSidebarEmptyProjectRow,
   type FlattenedSidebarItem,
+  type FlattenedSidebarLoadMoreRow,
   type FlattenedSidebarProjectRow,
   type FlattenedSidebarSectionRow,
   type FlattenedSidebarThreadRow,
   type FlattenSidebarTreeOptions,
   flattenSidebarTree,
+  SIDEBAR_EMPTY_PROJECT_ROW_HEIGHT_PX,
+  SIDEBAR_LOAD_MORE_ROW_HEIGHT_PX,
   SIDEBAR_PROJECT_ROW_HEIGHT_PX,
   SIDEBAR_SECTION_ROW_HEIGHT_PX,
   SIDEBAR_THREAD_ROW_HEIGHT_PX,
@@ -18,10 +22,14 @@ import {
 
 export {
   flattenSidebarTree,
+  SIDEBAR_EMPTY_PROJECT_ROW_HEIGHT_PX,
+  SIDEBAR_LOAD_MORE_ROW_HEIGHT_PX,
   SIDEBAR_PROJECT_ROW_HEIGHT_PX,
   SIDEBAR_SECTION_ROW_HEIGHT_PX,
   SIDEBAR_THREAD_ROW_HEIGHT_PX,
+  type FlattenedSidebarEmptyProjectRow,
   type FlattenedSidebarItem,
+  type FlattenedSidebarLoadMoreRow,
   type FlattenedSidebarProjectRow,
   type FlattenedSidebarSectionRow,
   type FlattenedSidebarThreadRow,
@@ -58,6 +66,14 @@ export interface VirtualizedSidebarListProps {
   readonly projectsSectionCollapsed?: boolean;
   /** 是否在原项目下隐藏已置顶会话，默认 `true` */
   readonly deduplicatePinnedFromProjects?: boolean;
+  /** 按 v0.1.3 基线还原（UIP-0092）：项目视图每组默认展示条数（非搜索态生效） */
+  readonly projectThreadLimit?: number | null;
+  /** 单组已展开条数覆盖表 */
+  readonly expandedProjectLimits?: Readonly<Record<string, number>> | null;
+  /** 点击项目内「查看更多」按钮回调 */
+  readonly onExpandProjectLimit?: (projectId: string, totalCount: number) => void;
+  /** 按 v0.1.3 基线还原（UIP-0093）：展开态空项目占位提示文案或按项目求值函数 */
+  readonly emptyProjectHint?: FlattenSidebarTreeOptions["emptyProjectHint"];
   /** 当前选中会话 ID */
   readonly selectedThreadId?: string | null;
   /** 当前激活项目 ID（可选） */
@@ -191,8 +207,15 @@ function buildDisplaySidebarItems(
       continue;
     }
 
-    // thread 行
-    if (!item.isPinnedSection && (skipPinnedProjectThreads || skipNonPinnedProjectThreads)) {
+    // thread / project-load-more / empty-project 子行随所属顶级分组一并折叠隐藏
+    if (item.kind === "thread") {
+      if (!item.isPinnedSection && (skipPinnedProjectThreads || skipNonPinnedProjectThreads)) {
+        continue;
+      }
+      result.push(item);
+      continue;
+    }
+    if (skipPinnedProjectThreads || skipNonPinnedProjectThreads) {
       continue;
     }
     result.push(item);
@@ -223,6 +246,7 @@ function ChevronIcon({ collapsed }: { readonly collapsed: boolean }) {
 }
 
 function isRowInteractive(item: DisplaySidebarItem, hasPinnedToggle: boolean, hasProjectsToggle: boolean): boolean {
+  if (item.kind === "empty-project") return false;
   if (item.kind === "section") {
     return item.sectionId === "projects" ? hasProjectsToggle : hasPinnedToggle;
   }
@@ -297,6 +321,10 @@ export function VirtualizedSidebarList({
   projectsSectionLabel = "项目",
   projectsSectionCollapsed = false,
   deduplicatePinnedFromProjects = true,
+  projectThreadLimit = null,
+  expandedProjectLimits = null,
+  onExpandProjectLimit,
+  emptyProjectHint = null,
   selectedThreadId = null,
   activeProjectId = null,
   overscan = DEFAULT_SIDEBAR_OVERSCAN,
@@ -326,6 +354,9 @@ export function VirtualizedSidebarList({
       pinnedSectionLabel,
       pinnedSectionCollapsed,
       deduplicatePinnedFromProjects,
+      projectThreadLimit,
+      expandedProjectLimits,
+      emptyProjectHint,
     });
     return buildDisplaySidebarItems(baseItems, {
       pinnedSectionLabel,
@@ -347,6 +378,9 @@ export function VirtualizedSidebarList({
     projectsSectionCollapsed,
     searchActive,
     deduplicatePinnedFromProjects,
+    projectThreadLimit,
+    expandedProjectLimits,
+    emptyProjectHint,
   ]);
 
   const hasPinnedToggle = typeof onTogglePinnedSection === "function";
@@ -525,8 +559,8 @@ export function VirtualizedSidebarList({
           } else if (item.kind === "section" && !item.collapsed && isRowInteractive(item, hasPinnedToggle, hasProjectsToggle)) {
             event.preventDefault();
             toggleSectionById(item.sectionId, true);
-          } else if (item.kind === "thread" && item.projectId && !item.isPinnedSection) {
-            // 在项目子会话按左方向键时回跳到所属项目标题行
+          } else if ((item.kind === "thread" && item.projectId && !item.isPinnedSection) || item.kind === "project-load-more") {
+            // 在项目子会话或「查看更多」按钮按左方向键时回跳到所属项目标题行
             const parentIndex = flatItems.findIndex(entry => entry.kind === "project" && entry.projectId === item.projectId);
             if (parentIndex >= 0) {
               event.preventDefault();
@@ -547,6 +581,8 @@ export function VirtualizedSidebarList({
         }
         case "Enter":
         case " ": {
+          // project-load-more 为原生 <button>，由按钮自身 onClick 响应 Enter/Space，避免重复触发
+          if (item.kind === "project-load-more") break;
           event.preventDefault();
           if (item.kind === "thread") {
             onSelectThread?.(item.thread, item);
@@ -696,6 +732,55 @@ export function VirtualizedSidebarList({
                     </span>
                   )}
                 </div>
+              </div>
+            );
+          }
+
+          if (item.kind === "empty-project") {
+            return (
+              <div
+                key={virtualRow.key}
+                data-index={virtualRow.index}
+                data-row-kind="empty-project"
+                data-project-id={item.projectId}
+                ref={virtualizer.measureElement}
+                className="absolute top-0 left-0 w-full"
+                style={{ transform: `translateY(${virtualRow.start}px)` }}
+              >
+                {/* 按 v0.1.3 基线还原（UIP-0093 / list.js:1592 & style.css:994）：展开态空项目下方渲染不可交互 <small class="empty-project">，padding 7px 24px、字号 0.78571rem（11px）。 */}
+                <small className="empty-project block select-none [-webkit-user-select:none] px-6 py-[7px] text-[0.78571rem] leading-normal text-muted">
+                  {item.text}
+                </small>
+              </div>
+            );
+          }
+
+          if (item.kind === "project-load-more") {
+            return (
+              <div
+                key={virtualRow.key}
+                data-index={virtualRow.index}
+                data-row-kind="project-load-more"
+                data-project-id={item.projectId}
+                ref={virtualizer.measureElement}
+                className="absolute top-0 left-0 w-full"
+                style={{ transform: `translateY(${virtualRow.start}px)` }}
+              >
+                {/* 按 v0.1.3 基线还原（UIP-0092 / list.js:1588 & style.css:1593,1930）：桌面高 24px（padding 4px 8px 4px 32px）、字号 0.85714rem（12px）、常规字重左对齐；手机/无悬停 min-height: 40px。 */}
+                <button
+                  ref={node => registerControlRef(item.key, node)}
+                  type="button"
+                  tabIndex={rowTabIndex}
+                  data-project-expand-more={item.projectId}
+                  title="查看更多"
+                  aria-label="查看更多"
+                  onFocus={() => setFocusedKey(item.key)}
+                  onClick={() => onExpandProjectLimit?.(item.projectId, item.totalCount)}
+                  onKeyDown={event => handleRowKeyDown(event, virtualRow.index, item)}
+                  className="load-more project-load-more elves-focus-ring m-0 block w-full cursor-pointer select-none [-webkit-user-select:none] rounded-[var(--radius-control,8px)] border-0 bg-transparent py-1 pr-2 pl-8 text-left text-[0.85714rem] font-normal leading-normal text-muted hover:text-fg max-[760px]:min-h-[40px] [@media(hover:none)]:min-h-[40px]"
+                >
+                  查看更多
+                </button>
               </div>
             );
           }

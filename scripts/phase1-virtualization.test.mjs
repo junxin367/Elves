@@ -1,6 +1,8 @@
 import "./harness-test-safety.mjs";
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { performance } from "node:perf_hooks";
 import test from "node:test";
 import {
@@ -472,6 +474,49 @@ test("flattenSidebarTree: 2,000 条会话性能压测（1,000+ < 3ms，2,000 条
   assert.ok(elapsed2000FilteredMs < 10, `2,000 条会话筛选扁平化耗时 ${elapsed2000FilteredMs.toFixed(3)}ms，超过 10ms 预算`);
 });
 
+test("UIP-0124 / UIP-0125 / UIP-0273：切会话隔离虚拟列表防重影与滞留高度，切回离底会话恢复 scrollTop 与回到底部按钮", () => {
+  // 1. 行为验证：离底会话重挂载（initialAutoFollow: false）后经程序恢复至 scrollTop=320px，须同步显示回到底部按钮且保持非跟底
+  const restoredCtrl = createScrollAnchorController({ initialAutoFollow: false });
+  const seenStates = [];
+  restoredCtrl.subscribe(next => seenStates.push(next));
+  restoredCtrl.markProgrammaticScroll(1000, 120);
+  restoredCtrl.syncScrollTop(320);
+  const restoreRes = restoredCtrl.onScroll({ scrollTop: 320, scrollHeight: 8500, clientHeight: 700, nowMs: 1010 });
+  assert.equal(restoreRes.isProgrammatic, true);
+  assert.equal(restoreRes.state.autoFollow, false);
+  assert.equal(restoreRes.state.showJumpToBottom, true, "切回离底 320px 会话须立即显现回到底部按钮");
+  assert.equal(seenStates.at(-1)?.showJumpToBottom, true);
+
+  // 2. 源码回归守卫：按 sessionKey 重挂载销毁旧测量缓存、会话隔离行键、快照恢复顺序早于首帧绘制与手机 760px 断点
+  const vtlSrc = readFileSync(path.resolve(import.meta.dirname, "../apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
+  assert.match(
+    vtlSrc,
+    /<VirtualizedTranscriptCore\s+key=\{props\.sessionKey \?\? "__default__"\}/,
+    "切会话须按 sessionKey 销毁重建内部虚拟列表（UIP-0124/0125）",
+  );
+  assert.match(
+    vtlSrc,
+    /function buildScopedTranscriptItemKeys[\s\S]*?\$\{sessionKey\}\\u0000/,
+    "行键须附带 sessionKey 前缀并消解同会话重名键碰撞（UIP-0124/0125）",
+  );
+  assert.match(
+    vtlSrc,
+    /function normalizeTranscriptScrollSnapshotKey[\s\S]*?endsWith\(":\$new"\)/,
+    "阅读位置快照键须剥离 :bindingEpoch 并跳过 $new（UIP-0273）",
+  );
+  assert.match(vtlSrc, /virtualizer\.measure\(\)/, "就地切换 sessionKey 时须清空虚拟列表测量缓存（UIP-0125）");
+  assert.match(
+    vtlSrc,
+    /initialOffset:\s*hasInitialDetachedRestore\s*\?\s*Math\.max\(0,\s*resolvedInitialSnapshot\?\.scrollTop \?\? 0\)\s*:\s*0/,
+    "切回离底会话须以保存的 scrollTop 初始化虚拟列表偏移（UIP-0273）",
+  );
+  const subIdx = vtlSrc.indexOf("controller.subscribe(syncState)");
+  const restoreIdx = vtlSrc.indexOf("applyDetachedScrollRestore(el, controller");
+  assert.ok(subIdx > 0 && restoreIdx > subIdx, "controller.subscribe 的 useLayoutEffect 必须早于 applyDetachedScrollRestore，防止首帧按钮状态丢失");
+  assert.match(vtlSrc, /syncState\(controller\.getState\(\)\)/, "订阅后须立即同步状态机快照");
+  assert.match(vtlSrc, /max-\[760px\]:bottom-\[10px\]/, "手机 <=760px 断点 .scroll-to-bottom 底距须对齐基线 10px（UIP-0273 手机连带）");
+});
+
 test("R1-A 回归：VirtualizedTranscript 滚底锁防误破、ResponseSpacer 变量同帧与 VirtualizedSidebarList 无嵌套交互控件", async () => {
   const { readFileSync } = await import("node:fs");
   const pathMod = await import("node:path");
@@ -489,4 +534,122 @@ test("R1-A 回归：VirtualizedTranscript 滚底锁防误破、ResponseSpacer �
   assert.doesNotMatch(sidebarListSource, /<button[\s\S]{0,220}role="option"/, "侧栏行容器不得使用 <button role=option> 引发嵌套交互控件违规");
   assert.match(sidebarListSource, /<div[\s\S]{0,220}role="option"/, "侧栏行容器必须使用 <div role=option tabIndex={...}>");
   assert.match(sidebarListSource, /onBlur=\{handleListBlur\}/, "列表失焦时必须清除 pendingFocusKeyRef 防止后续滚动劫持焦点");
+});
+
+test("UIP-0092 / UIP-0093 回归：项目视图每组 5 条分页（project-load-more）与展开态空项目占位行（empty-project）", async () => {
+  const { readFileSync } = await import("node:fs");
+  const pathMod = await import("node:path");
+  const repoRoot = pathMod.resolve(import.meta.dirname, "..");
+
+  const groups = [
+    {
+      id: "proj-many",
+      name: "sc_code",
+      threads: Array.from({ length: 8 }, (_, idx) => ({ id: `t-${idx + 1}`, title: `Thread ${idx + 1}` })),
+    },
+    { id: "proj-empty", name: "ZeroOne", threads: [] },
+  ];
+
+  // 1) 非搜索态默认按 projectThreadLimit=5 截断并追加独立 project-load-more 行；空项目输出 empty-project 行
+  const paged = flattenSidebarTree(groups, {
+    projectThreadLimit: 5,
+    emptyProjectHint: () => "暂无会话",
+  });
+  assert.deepEqual(
+    paged.map(item => item.key),
+    [
+      "project:proj-many",
+      "thread:proj-many:t-1",
+      "thread:proj-many:t-2",
+      "thread:proj-many:t-3",
+      "thread:proj-many:t-4",
+      "thread:proj-many:t-5",
+      "load-more:proj-many",
+      "project:proj-empty",
+      "empty:proj-empty",
+    ],
+  );
+  assert.equal(paged.filter(item => item.kind === "thread").length, 5, "project-load-more 与 empty-project 不得污染 thread 行计数");
+  const loadMoreRow = paged.find(item => item.kind === "project-load-more");
+  assert.ok(loadMoreRow && loadMoreRow.kind === "project-load-more");
+  assert.equal(loadMoreRow.hiddenCount, 3);
+  assert.equal(loadMoreRow.totalCount, 8);
+  const emptyRow = paged.find(item => item.kind === "empty-project");
+  assert.ok(emptyRow && emptyRow.kind === "empty-project");
+  assert.equal(emptyRow.text, "暂无会话");
+
+  // 2) 展开上限覆盖后撤掉 load-more；折叠态不输出 load-more / empty-project；搜索态不截断
+  const expanded = flattenSidebarTree(groups, { projectThreadLimit: 5, expandedProjectLimits: { "proj-many": 10 }, emptyProjectHint: "暂无会话" });
+  assert.equal(
+    expanded.some(item => item.kind === "project-load-more"),
+    false,
+  );
+  assert.equal(expanded.filter(item => item.kind === "thread").length, 8);
+
+  const collapsed = flattenSidebarTree(groups, {
+    projectThreadLimit: 5,
+    collapsedProjectIds: ["proj-many", "proj-empty"],
+    emptyProjectHint: "暂无会话",
+  });
+  assert.deepEqual(
+    collapsed.map(item => item.key),
+    ["project:proj-many", "project:proj-empty"],
+  );
+
+  const searched = flattenSidebarTree(groups, { projectThreadLimit: 5, filter: "Thread", emptyProjectHint: "暂无会话" });
+  assert.equal(searched.filter(item => item.kind === "thread").length, 8);
+  assert.equal(
+    searched.some(item => item.kind === "project-load-more" || item.kind === "empty-project"),
+    false,
+  );
+
+  // 3) VirtualizedSidebarList 结构契约：桌面 24px/12px、手机/无悬停 min-h-[40px] 与非交互 <small class="empty-project">
+  const sidebarListSource = readFileSync(pathMod.join(repoRoot, "apps/elves-workspace/src/engines/virtual/VirtualizedSidebarList.tsx"), "utf8");
+  assert.match(sidebarListSource, /if \(item\.kind === "empty-project"\) return false;/, "空项目提示行必须不可交互");
+  assert.match(
+    sidebarListSource,
+    /data-row-kind="empty-project"[\s\S]*?<small className="empty-project[\s\S]*?px-6 py-\[7px\] text-\[0\.78571rem\]/,
+    "空项目占位须对齐基线 <small class=empty-project>",
+  );
+  assert.match(
+    sidebarListSource,
+    /data-row-kind="project-load-more"[\s\S]*?data-project-expand-more=\{item\.projectId\}[\s\S]*?max-\[760px\]:min-h-\[40px\] \[@media\(hover:none\)\]:min-h-\[40px\]/,
+    "项目查看更多须保留独立行类与手机 40px 触控高度",
+  );
+});
+
+test("2026-12-18 回归：缩小放大不残留底部缓冲、点击任务清单/文件折叠同步重测消除闪烁", () => {
+  const repoRoot = path.resolve(import.meta.dirname, "..");
+  const transcriptSource = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
+  const appSource = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/WorkspaceApp.tsx"), "utf8");
+  const messageViewsSource = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/conversation/MessageItemViews.tsx"), "utf8");
+  const messageRowSource = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/conversation/ConversationMessageRow.tsx"), "utf8");
+
+  // 1) 双宽度监听 + 面板推栏锁定/解冻事件，防止主会话缩小再放大后把延迟变矮的行高吸收进 --messages-shrink-buffer
+  assert.match(transcriptSource, /observer\.observe\(listEl\)/, "VirtualizedTranscript 须同时监听内容列 listEl 宽度变化");
+  assert.match(transcriptSource, /elves:layout-motion-lock/, "VirtualizedTranscript 须监听 OPT-025 推栏锁定事件");
+  assert.match(transcriptSource, /elves:layout-motion-unfreeze/, "VirtualizedTranscript 须监听 OPT-025 推栏解冻事件");
+  assert.match(appSource, /new Event\("elves:layout-motion-lock"\)/, "WorkspaceApp 锁锚点时须派发 elves:layout-motion-lock");
+  assert.match(appSource, /new Event\("elves:layout-motion-unfreeze"\)/, "WorkspaceApp 解冻时须派发 elves:layout-motion-unfreeze");
+
+  // 2) 非流式且非运行态及防吸收窗口内严禁吸收底部收缩缓冲
+  assert.match(
+    transcriptSource,
+    /const allowAbsorb =[\s\S]*?\(isStreaming \|\| isRunning\)[\s\S]*?!nonAbsorbingChanged[\s\S]*?!layoutMotionActiveRef\.current[\s\S]*?readNowMs\(\) >= suppressShrinkAbsorbUntilMsRef\.current;/,
+    "静止历史会话与宽窄切换/手动折叠结算窗口内必须禁止 ResponseSpacer 吸收高度回缩",
+  );
+
+  // 3) 点击任务清单/活动分组/已编辑文件展开收起时同步重测已挂载虚拟行，消除 1 帧重叠与二段跳动闪烁
+  assert.match(transcriptSource, /function measureMountedVirtualRows\(/, "VirtualizedTranscript 须提供同步重测已挂载行的辅助函数");
+  assert.match(
+    transcriptSource,
+    /if \(nonAbsorbingChanged\) \{[\s\S]*?armSuppressShrinkAbsorb\(NON_ABSORBING_TOGGLE_SUPPRESS_MS\);[\s\S]*?if \(measureMountedRows\(\)\)/,
+    "nonAbsorbingResizeToken 变更时须在绘制前同步重测已挂载虚拟行并武装防吸收窗口",
+  );
+  assert.match(messageViewsSource, /readonly onToggleOpen\?: \(\) => void;/, "EditedFilesSummaryCard 须透出 onToggleOpen 回调");
+  assert.match(
+    messageRowSource,
+    /<EditedFilesSummaryCard[\s\S]*?onToggleOpen=\{props\.onToggleActivity\}/,
+    "EditedFilesSummaryCard 展开/收起须接入 onToggleActivity 同步重测行高",
+  );
 });

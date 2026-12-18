@@ -237,9 +237,9 @@ export function BackgroundImageCard({ bridge, appearanceState, externalBusy = fa
 
   const tileButtonClass = (selected: boolean) =>
     cn(
+      // 按 v0.1.3 基线还原（UIP-0026）：画廊按钮直接继承 motion-overlays.css 全局 button 规则（响应 --duration-control-color: 0s），避免明暗切换期间叠加 150ms color 二次过渡
       "elves-focus-ring appearance-none m-0 flex w-full min-w-0 flex-col items-center gap-[5px] rounded-[10px] border p-1",
       "bg-transparent font-sans cursor-pointer select-none touch-manipulation",
-      "transition-[border-color,background-color,color] duration-150 motion-reduce:transition-none",
       "disabled:cursor-not-allowed disabled:opacity-60",
       // 单层 1px 焦点边框，对齐 ThemeModeCards 与 DESIGN.md 第 42.2 条，不叠加 ring/shadow 变粗。
       selected ? "border-focus-ring text-fg" : "border-transparent text-muted hover:bg-hover/60 hover:text-fg",
@@ -362,8 +362,9 @@ export function BackgroundImageCard({ bridge, appearanceState, externalBusy = fa
                   disabled={controlsBusy}
                   onClick={removeFile}
                   className={cn(
+                    // 按 v0.1.3 基线还原（UIP-0026）：删除按钮继承全局 button 过渡，避免明暗切换期间触发 150ms color 二次过渡
                     "elves-focus-ring appearance-none absolute top-[9px] right-[9px] z-[2] grid h-[22px] w-[22px] place-items-center rounded-[6px] border border-white/25 bg-black/65 p-0 text-white backdrop-blur-[6px]",
-                    "cursor-pointer transition-colors duration-150 hover:border-white/35 hover:bg-danger-solid disabled:cursor-not-allowed disabled:opacity-50",
+                    "cursor-pointer hover:border-white/35 hover:bg-danger-solid disabled:cursor-not-allowed disabled:opacity-50",
                   )}
                 >
                   <Icon name="trash" size="12px" />
@@ -382,7 +383,8 @@ export function BackgroundImageCard({ bridge, appearanceState, externalBusy = fa
                 >
                   <span
                     aria-hidden="true"
-                    className="relative grid aspect-[16/10] w-full place-items-center overflow-hidden rounded-[6px] border border-dashed border-line-heavy bg-transparent text-fg-secondary transition-colors duration-150"
+                    // 按 v0.1.3 基线还原（UIP-0026）：占位框颜色过渡接入 --duration-control-color，切主题期间归零不拖滞
+                    className="relative grid aspect-[16/10] w-full place-items-center overflow-hidden rounded-[6px] border border-dashed border-line-heavy bg-transparent text-fg-secondary transition-[background-color,border-color] duration-[var(--duration-control-color,var(--duration-control,150ms))] motion-reduce:transition-none"
                   >
                     <BackgroundImageGlyph />
                   </span>
