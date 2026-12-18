@@ -437,7 +437,8 @@ function QueuedMessageRow({
                   data-role="queued-more-btn"
                   aria-label="排队消息操作"
                   disabled={busy}
-                  className="queued-menu-button elves-focus-ring inline-grid h-7 w-7 max-[760px]:h-8 max-[760px]:w-8 shrink-0 cursor-pointer place-items-center rounded-[7px] border-0 bg-transparent p-0 text-muted hover:enabled:bg-hover hover:enabled:text-fg disabled:cursor-not-allowed disabled:opacity-40"
+                  // 用户要求（2026-12-18，对齐 6072e9be6 tokens.css:142 & conversation.css:1269）：排队行「…」纯图标按钮悬停保持透明无灰底，仅提亮前景并按压降透。
+                  className="queued-menu-button elves-focus-ring inline-grid h-7 w-7 max-[760px]:h-8 max-[760px]:w-8 shrink-0 cursor-pointer place-items-center rounded-[7px] border-0 bg-transparent p-0 text-muted hover:enabled:text-fg active:enabled:opacity-65 disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   <Icon name="moreHorizontal" size={16} />
                 </button>

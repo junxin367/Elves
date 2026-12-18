@@ -133,13 +133,14 @@ export function RemoteAccessPage({
             {!state.permissionDenied ? (
               <Tooltip content="刷新远程会话状态">
                 <Button
-                  variant="ghost"
+                  variant="plain"
                   size="sm"
                   iconOnly
                   loading={state.manualRefreshing}
                   disabled={state.initialLoading}
                   aria-label="刷新远程会话状态"
                   onClick={() => void state.refresh({ manual: true })}
+                  className="text-muted hover:enabled:text-fg"
                 >
                   <Icon name="refresh" size={16} />
                 </Button>

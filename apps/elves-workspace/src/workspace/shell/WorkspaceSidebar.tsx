@@ -792,7 +792,7 @@ function SidebarToolbar({
               trigger={
                 <Button
                   ref={instanceFilterTriggerRef}
-                  variant="ghost"
+                  variant="plain"
                   size="sm"
                   iconOnly
                   aria-label={instanceSummary.ariaLabel}
@@ -801,7 +801,7 @@ function SidebarToolbar({
                   data-backend={instanceSummary.iconBackend}
                   // 按 v0.1.3 基线还原（UIP-0079 / UIP-0080）：实例筛选按钮悬停与菜单展开态背景恒透明 rgba(0, 0, 0, 0)，全部会话态图标维持 muted 色（rgba(212, 212, 212, 0.675)）不提亮，桌面与手机抽屉共用。
                   className={cn(
-                    "relative h-8 min-h-8 w-7 min-w-7 border-0 p-0 hover:enabled:bg-transparent active:enabled:bg-transparent",
+                    "relative h-8 min-h-8 w-7 min-w-7 border-0 p-0",
                     instanceSummary.iconBackend === "claude"
                       ? "text-[#d97757]"
                       : instanceSummary.iconBackend === "antigravity"
@@ -830,14 +830,15 @@ function SidebarToolbar({
           <Tooltip content={viewSwitchLabel} side="bottom">
             <Button
               ref={viewToggleRef}
-              variant="ghost"
+              variant="plain"
               size="sm"
               iconOnly
               aria-label={viewSwitchLabel}
               data-sidebar-view-toggle="true"
               data-mode={viewMode}
               onClick={onToggleViewMode}
-              className="h-8 min-h-8 w-7 min-w-7 border-0 p-0 text-muted hover:bg-hover hover:text-fg"
+              // 用户要求（2026-12-18，对齐 6072e9be6 layout.css:188）：侧栏视图切换纯图标按钮悬停仅提亮图标色、不显示 hover 背景。
+              className="h-8 min-h-8 w-7 min-w-7 border-0 p-0 text-muted hover:text-fg"
             >
               {viewMode === "projects" ? <RecentViewIcon size={16} /> : <FolderClosedIcon size={16} />}
             </Button>
@@ -847,7 +848,7 @@ function SidebarToolbar({
           <Tooltip content="搜索会话与项目" side="bottom">
             <Button
               ref={searchToggleRef}
-              variant="ghost"
+              variant="plain"
               size="sm"
               iconOnly
               aria-label="搜索会话与项目"
@@ -855,10 +856,7 @@ function SidebarToolbar({
               aria-pressed={searchOpen}
               data-sidebar-search-toggle="true"
               onClick={onToggleSearch}
-              className={cn(
-                "h-8 min-h-8 w-7 min-w-7 border-0 p-0 hover:enabled:bg-transparent active:enabled:bg-transparent",
-                searchOpen ? "text-[#3076df] hover:text-[#3076df]" : "text-muted hover:text-fg",
-              )}
+              className={cn("h-8 min-h-8 w-7 min-w-7 border-0 p-0", searchOpen ? "text-[#3076df] hover:text-[#3076df]" : "text-muted hover:text-fg")}
             >
               <Icon name="search" size={16} />
             </Button>
@@ -1872,9 +1870,9 @@ export function WorkspaceSidebar({
               openMenuAt({ x: Math.round(rect.right), y: Math.round(rect.bottom) });
             }}
             className={cn(
-              // 按 v0.1.3 基线还原（UIP-0074 / UIP-0123）：项目分组标题行“…”图标继承主前景色 text-fg（深色 rgb(212, 212, 212)），
+              // 按 v0.1.3 基线还原（UIP-0074 / UIP-0123，tokens.css:142 & layout.css:273）：项目分组标题行“…”图标继承主前景色 text-fg（深色 rgb(212, 212, 212)）、悬停保持透明无灰底，
               // 右外边距还原为 2px（mr-[2px]，桌面 16px 图标 x=293px），移动端常显分支（showRowMenuAlways / max-[760px] / hover:none）同步对齐。
-              "elves-focus-ring mr-[2px] inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--radius-control,8px)] border-0 bg-transparent p-0 text-fg transition-opacity duration-150 hover:bg-hover focus-visible:opacity-100 disabled:cursor-not-allowed disabled:opacity-45",
+              "elves-focus-ring mr-[2px] inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--radius-control,8px)] border-0 bg-transparent p-0 text-fg transition-opacity duration-150 active:enabled:opacity-65 focus-visible:opacity-100 disabled:cursor-not-allowed disabled:opacity-45",
               showRowMenuAlways || isProjectMenuOpen
                 ? "opacity-100"
                 : "opacity-0 group-hover/project:opacity-100 max-[760px]:opacity-100 [@media(hover:none)]:opacity-100",

@@ -155,13 +155,13 @@ function MobileReaderScreenPane({
                           : "刷新";
                 return (
                   <Button
-                    variant="ghost"
+                    variant="plain"
                     size="sm"
                     iconOnly
                     aria-label={refreshLabel}
                     title={refreshLabel}
                     onClick={onRefresh}
-                    className="session-tools-refresh h-8 w-8 min-h-8 min-w-8 shrink-0 border-0 bg-transparent text-fg-secondary"
+                    className="session-tools-refresh h-8 w-8 min-h-8 min-w-8 shrink-0 border-0 bg-transparent text-fg-secondary hover:enabled:text-fg"
                   >
                     <Icon name="refresh" size={16} />
                   </Button>

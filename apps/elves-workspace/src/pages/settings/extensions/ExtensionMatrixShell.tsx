@@ -588,7 +588,15 @@ function RowActions({ row, view }: { row: PreparedRow; view: MatrixViewProps }) 
     <div className="inline-flex items-center justify-end gap-[2px]">
       <Tooltip content={tip}>
         <span className="inline-flex">
-          <Button variant="ghost" size="sm" iconOnly disabled={locked} aria-label={`编辑 ${row.label}`} onClick={() => view.onEdit(row.item)}>
+          <Button
+            variant="plain"
+            size="sm"
+            iconOnly
+            disabled={locked}
+            aria-label={`编辑 ${row.label}`}
+            onClick={() => view.onEdit(row.item)}
+            className="text-muted hover:enabled:text-fg"
+          >
             <Icon name="edit" size={16} />
           </Button>
         </span>
@@ -598,7 +606,7 @@ function RowActions({ row, view }: { row: PreparedRow; view: MatrixViewProps }) 
         widthClassName="min-w-[184px]"
         items={items}
         trigger={
-          <Button variant="ghost" size="sm" iconOnly aria-label={`${row.label} 更多操作`}>
+          <Button variant="plain" size="sm" iconOnly aria-label={`${row.label} 更多操作`} className="text-muted hover:enabled:text-fg">
             <Icon name="moreHorizontal" size={16} />
           </Button>
         }

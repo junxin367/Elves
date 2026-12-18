@@ -135,7 +135,8 @@ export function ToolCallDetailCard({ itemId, toolCall, onHydrateToolOutput, clas
         aria-expanded={open}
         aria-label={`${displayTitle}${isRunning ? "，执行中" : isFailed ? "，失败" : ""}`}
         onClick={() => setOpen(prev => !prev)}
-        className="elves-focus-ring flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-[10px] border-0 bg-transparent px-3 py-2 text-left text-[length:var(--control-font-size-md,13px)] select-none [-webkit-user-select:none] hover:bg-hover/60"
+        // 用户要求（2026-12-18，对齐 6072e9be6 conversation.css:15,791）：正文工具折叠卡头悬停不叠加灰底背景。
+        className="elves-focus-ring flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-[10px] border-0 bg-transparent px-3 py-2 text-left text-[length:var(--control-font-size-md,13px)] select-none [-webkit-user-select:none]"
       >
         {/* 对齐 6072e9be6 conversation.css:558,563：工具卡运行态 Spinner 12px，中断及其他终态图标统一 14px。 */}
         <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center">

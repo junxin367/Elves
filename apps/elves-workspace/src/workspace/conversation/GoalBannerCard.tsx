@@ -299,22 +299,55 @@ export function GoalBannerCard({
 
           {showControls ? (
             <div data-role="goal-controls" className="goal-controls flex shrink-0 items-center gap-1">
+              {/* 用户要求（2026-12-18，对齐 6072e9be6 tokens.css:142 & conversation.css:1173-1174）：目标卡行内操作按钮悬停保持透明无灰底，常规项提亮前景、停止项切危险色。 */}
               {isPaused && onResume ? (
-                <Button variant="ghost" size="sm" compact disabled={!online} aria-label="恢复目标" onClick={onResume}>
+                <Button
+                  variant="plain"
+                  size="sm"
+                  compact
+                  disabled={!online}
+                  aria-label="恢复目标"
+                  onClick={onResume}
+                  className="text-muted hover:enabled:text-fg"
+                >
                   恢复
                 </Button>
               ) : onPause ? (
-                <Button variant="ghost" size="sm" compact disabled={!online} aria-label="暂停目标" onClick={onPause}>
+                <Button
+                  variant="plain"
+                  size="sm"
+                  compact
+                  disabled={!online}
+                  aria-label="暂停目标"
+                  onClick={onPause}
+                  className="text-muted hover:enabled:text-fg"
+                >
                   暂停
                 </Button>
               ) : null}
               {onEdit ? (
-                <Button variant="ghost" size="sm" compact disabled={!online} aria-label="编辑目标" onClick={onEdit}>
+                <Button
+                  variant="plain"
+                  size="sm"
+                  compact
+                  disabled={!online}
+                  aria-label="编辑目标"
+                  onClick={onEdit}
+                  className="text-muted hover:enabled:text-fg"
+                >
                   编辑
                 </Button>
               ) : null}
               {onCancel ? (
-                <Button variant="ghost" size="sm" compact disabled={!online} aria-label="停止目标" onClick={onCancel}>
+                <Button
+                  variant="plain"
+                  size="sm"
+                  compact
+                  disabled={!online}
+                  aria-label="停止目标"
+                  onClick={onCancel}
+                  className="text-muted hover:enabled:text-danger"
+                >
                   停止
                 </Button>
               ) : null}

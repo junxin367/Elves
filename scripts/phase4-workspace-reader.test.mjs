@@ -2195,13 +2195,13 @@ test("PKG-S3-READER-02（UIP-0359 / UIP-0363）：子智能体与后台任务列
   );
   assert.match(
     extSrc,
-    /data-reader-view="subagents"[\s\S]{0,650}<header className=\{READER_EXTENSION_LIST_HEADER_CLASS\}>[\s\S]{0,420}>子智能体<\/h2>[\s\S]{0,360}summaryLabel[\s\S]{0,420}variant="ghost"[\s\S]{0,180}aria-label="刷新子智能体列表"[\s\S]{0,180}className=\{READER_EXTENSION_REFRESH_BUTTON_CLASS\}/,
-    "UIP-0359：SubagentsListView 须保留页头名称、计数与无框刷新按钮",
+    /data-reader-view="subagents"[\s\S]{0,650}<header className=\{READER_EXTENSION_LIST_HEADER_CLASS\}>[\s\S]{0,420}>子智能体<\/h2>[\s\S]{0,360}summaryLabel[\s\S]{0,420}variant="plain"[\s\S]{0,180}aria-label="刷新子智能体列表"[\s\S]{0,180}className=\{READER_EXTENSION_REFRESH_BUTTON_CLASS\}/,
+    "UIP-0359：SubagentsListView 须保留页头名称、计数与无框无悬停背景刷新按钮",
   );
   assert.match(
     extSrc,
-    /data-reader-view="records"[\s\S]{0,650}<header className=\{READER_EXTENSION_LIST_HEADER_CLASS\}>[\s\S]{0,360}>后台任务<\/h2>[\s\S]{0,420}variant="ghost"[\s\S]{0,180}aria-label="刷新后台任务记录"[\s\S]{0,180}className=\{READER_EXTENSION_REFRESH_BUTTON_CLASS\}/,
-    "UIP-0363：TaskRecordsListView 须保留页头名称与无框刷新按钮",
+    /data-reader-view="records"[\s\S]{0,650}<header className=\{READER_EXTENSION_LIST_HEADER_CLASS\}>[\s\S]{0,360}>后台任务<\/h2>[\s\S]{0,420}variant="plain"[\s\S]{0,180}aria-label="刷新后台任务记录"[\s\S]{0,180}className=\{READER_EXTENSION_REFRESH_BUTTON_CLASS\}/,
+    "UIP-0363：TaskRecordsListView 须保留页头名称与无框无悬停背景刷新按钮",
   );
   assert.doesNotMatch(
     extSrc,
@@ -2391,4 +2391,22 @@ test("2026-12-18 回归：文件树目录展开箭头使用几何对称 SVG chev
     "文件树目录箭头须使用 @elves/ui SVG chevronRight 图标（24×24 内严格以 12,12 对称）",
   );
   assert.equal(listViewsSrc.includes(">›<"), false, "文件树目录箭头不得回退为偏心文本字符「›」");
+});
+
+test("2026-12-18 回归：阅读器头栏、会话菜单与各子页刷新纯图标按钮悬停保持透明无灰底", () => {
+  const tabBarSrc = readFileSync(path.join(READER_DIR, "ReaderTabBar.tsx"), "utf8");
+  const sideMenuSrc = readFileSync(path.join(READER_DIR, "SideSessionMenu.tsx"), "utf8");
+  assert.doesNotMatch(tabBarSrc, /workspace-reader-new-tab[^"]*hover:bg-hover/, "阅读器新建标签「+」按钮悬停不得叠加灰底");
+  assert.doesNotMatch(tabBarSrc, /workspace-reader-toggle[^"]*hover:bg-hover/, "阅读器展开态隐藏开关按钮悬停不得叠加灰底");
+  assert.doesNotMatch(sideMenuSrc, /session-tools-trigger[^"]*hover:bg-hover/, "会话菜单四宫格触发按钮悬停不得叠加灰底（仅保留展开态底色）");
+  for (const [file, label] of [
+    ["ReaderListViews.tsx", "刷新变更"],
+    ["DiffDetailView.tsx", "刷新变更差异"],
+    ["HtmlPreviewView.tsx", "刷新预览"],
+    ["ReaderContentViews.tsx", "刷新文件"],
+    ["MobileReaderOverlay.tsx", "session-tools-refresh"],
+  ]) {
+    const src = readFileSync(path.join(READER_DIR, file), "utf8");
+    assert.match(src, new RegExp(`variant="plain"[\\s\\S]{0,260}${label}`), `${file} 刷新纯图标按钮须使用 variant="plain"`);
+  }
 });

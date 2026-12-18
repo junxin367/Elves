@@ -240,7 +240,8 @@ export function SidebarRecentView({
                     disabled={priorityClearing || readOnly}
                     aria-label={priorityClearing ? "正在清除已读会话" : "清除已读会话"}
                     onClick={() => onClearPriorityRead(view.clearablePriorityIds)}
-                    className="priority-clear-button elves-focus-ring inline-flex h-[var(--control-inline-size,28px)] w-[var(--control-inline-size,28px)] cursor-pointer items-center justify-center rounded-[var(--radius-control,8px)] border-0 bg-transparent p-0 text-muted hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-45"
+                    // 用户要求（2026-12-18，对齐 6072e9be6 tokens.css:142 & layout.css:273）：优先事项清除图标按钮悬停保持透明无灰底，仅提亮前景并按压降透。
+                    className="priority-clear-button elves-focus-ring inline-flex h-[var(--control-inline-size,28px)] w-[var(--control-inline-size,28px)] cursor-pointer items-center justify-center rounded-[var(--radius-control,8px)] border-0 bg-transparent p-0 text-muted hover:text-fg active:enabled:opacity-65 disabled:cursor-not-allowed disabled:opacity-45"
                   >
                     {/* 对齐 6072e9be6 layout.css:210：优先事项清除已读图标固定 16px。 */}
                     <EraserIcon size={16} />
@@ -266,7 +267,8 @@ export function SidebarRecentView({
                     data-priority-options="true"
                     aria-label="优先事项更多功能"
                     title="优先事项更多功能"
-                    className="priority-options-button elves-focus-ring inline-flex h-[var(--control-inline-size,28px)] w-[var(--control-inline-size,28px)] cursor-pointer items-center justify-center rounded-[var(--radius-control,8px)] border-0 bg-transparent p-0 text-muted hover:bg-hover hover:text-fg aria-[expanded=true]:bg-hover aria-[expanded=true]:text-fg"
+                    // 用户要求（2026-12-18，对齐 6072e9be6 tokens.css:142 & layout.css:217）：优先事项选项图标按钮悬停保持透明无灰底，仅展开态 aria-expanded=true 显示底色。
+                    className="priority-options-button elves-focus-ring inline-flex h-[var(--control-inline-size,28px)] w-[var(--control-inline-size,28px)] cursor-pointer items-center justify-center rounded-[var(--radius-control,8px)] border-0 bg-transparent p-0 text-muted hover:text-fg active:enabled:opacity-65 aria-[expanded=true]:bg-hover aria-[expanded=true]:text-fg"
                   >
                     {/* 对齐 6072e9be6 layout.css:216：优先事项更多功能双滑杆图标固定 16px。 */}
                     <SlidersHorizontalIcon size={16} />

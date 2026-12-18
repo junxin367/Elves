@@ -2145,3 +2145,15 @@ test("UIP-0292 回归守卫：SettingsPromptDialog（桌面与手机共用）启
     "UIP-0225（用户亲手保留新版）：提示词优化设置弹窗不得切入 baseline 图标，继续沿用默认 0 0 16 16",
   );
 });
+
+test("2026-12-18 回归：远程会话与扩展/MCP 设置纯图标按钮统一使用无悬停灰底的 variant='plain'", () => {
+  const remoteSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/remote-access/RemoteAccessPage.tsx"), "utf8");
+  const matrixSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/extensions/ExtensionMatrixShell.tsx"), "utf8");
+  const mcpSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/extensions/McpModals.tsx"), "utf8");
+
+  assert.match(remoteSrc, /variant="plain"[\s\S]{0,200}aria-label="刷新远程会话状态"/, "远程会话刷新按钮须使用 variant='plain'");
+  assert.match(matrixSrc, /variant="plain"[\s\S]{0,160}aria-label=\{`编辑 \$\{row\.label\}`\}/, "扩展矩阵编辑图标按钮须使用 variant='plain'");
+  assert.match(matrixSrc, /variant="plain"[\s\S]{0,160}aria-label=\{`\$\{row\.label\} 更多操作`\}/, "扩展矩阵更多操作图标按钮须使用 variant='plain'");
+  assert.match(mcpSrc, /variant="plain"[\s\S]{0,180}aria-label=\{row\.visible \? "隐藏值" : "显示值"\}/, "MCP 键值对显隐图标按钮须使用 variant='plain'");
+  assert.match(mcpSrc, /variant="plain"[\s\S]{0,180}aria-label="移除此行"/, "MCP 键值对删除行图标按钮须使用 variant='plain'");
+});

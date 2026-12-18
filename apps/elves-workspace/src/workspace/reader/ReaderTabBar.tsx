@@ -553,7 +553,8 @@ export function ReaderTabBar({
           aria-label="新建标签页"
           title="新建标签页"
           onClick={onOpenLauncher}
-          className="workspace-reader-new-tab elves-focus-ring inline-grid h-8 w-8 shrink-0 cursor-pointer place-items-center rounded-[8px] border-0 bg-transparent p-0 text-fg-secondary hover:bg-hover hover:text-fg"
+          // 用户要求（2026-12-18，对齐 6072e9be6 tokens.css:142 & session-tools.js:68）：阅读器头栏「+」纯图标按钮悬停保持透明无灰底。
+          className="workspace-reader-new-tab elves-focus-ring inline-grid h-8 w-8 shrink-0 cursor-pointer place-items-center rounded-[8px] border-0 bg-transparent p-0 text-fg-secondary hover:text-fg active:enabled:opacity-65"
         >
           <Icon name="plus" size={16} />
         </button>
@@ -568,7 +569,8 @@ export function ReaderTabBar({
           aria-expanded={panelOpen}
           title="隐藏标签页"
           onClick={onHidePanel}
-          className="workspace-reader-toggle elves-focus-ring ms-auto inline-grid h-8 w-8 shrink-0 cursor-pointer place-items-center rounded-[8px] border-0 bg-transparent p-0 text-fg hover:bg-hover"
+          // 用户要求（2026-12-18，对齐 6072e9be6 tokens.css:142 & session-tools.js:90）：阅读器显隐开关纯图标按钮悬停保持透明无灰底。
+          className="workspace-reader-toggle elves-focus-ring ms-auto inline-grid h-8 w-8 shrink-0 cursor-pointer place-items-center rounded-[8px] border-0 bg-transparent p-0 text-fg active:enabled:opacity-65"
         >
           <Icon name="readerToggleExpanded" size={18} />
         </button>

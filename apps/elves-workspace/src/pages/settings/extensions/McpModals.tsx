@@ -266,16 +266,25 @@ function McpKeyValueTable({
                 className="font-mono max-[560px]:col-span-3"
               />
               <Button
-                variant="ghost"
+                variant="plain"
                 size="sm"
                 iconOnly
                 disabled={disabled}
                 aria-label={row.visible ? "隐藏值" : "显示值"}
                 onClick={() => onToggleVis(row.uid)}
+                className="text-muted hover:enabled:text-fg"
               >
                 <Icon name={row.visible ? "eyeOff" : "eye"} size={16} />
               </Button>
-              <Button variant="ghost" size="sm" iconOnly disabled={disabled} aria-label="移除此行" onClick={() => onRemove(row.uid)}>
+              <Button
+                variant="plain"
+                size="sm"
+                iconOnly
+                disabled={disabled}
+                aria-label="移除此行"
+                onClick={() => onRemove(row.uid)}
+                className="text-muted hover:enabled:text-fg"
+              >
                 <Icon name="trash" size={16} />
               </Button>
             </div>

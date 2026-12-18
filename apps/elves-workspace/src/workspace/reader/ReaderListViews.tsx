@@ -788,7 +788,7 @@ export function ChangesListView({
               /* 用户要求第一阶段补充手动刷新；两页只增加同一个刷新动作，不增加审阅或 Git 写操作。
                  按 v0.1.3 基线还原（UIP-0346 / UIP-0350 / UIP-0351）：变更列表刷新按钮固定置于 52px 页头右侧 32×32 无框透明槽位（border-width 0px、background transparent、ease 过渡），aria-label 与 title 均为「刷新变更」。 */
               <Button
-                variant="ghost"
+                variant="plain"
                 size="sm"
                 iconOnly
                 aria-label="刷新变更"

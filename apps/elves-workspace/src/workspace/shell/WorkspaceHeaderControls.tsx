@@ -859,8 +859,8 @@ export function WorkspaceSessionToolsTrigger({
               aria-expanded={open}
               title="会话菜单"
               className={cn(
-                // 按 v0.1.3 基线还原（UIP-0009，baseline-src style.css:468,534,2909）：#open-session-tools 常态使用主前景色 var(--text)（暗色 rgb(212,212,212)、浅色 rgb(26,28,31)）并沿用基线 0.15s ease 过渡（桌面与手机共用）。
-                "elves-focus-ring relative inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-[8px] border-0 bg-transparent p-0 text-fg hover:bg-hover",
+                // 按 v0.1.3 基线还原（UIP-0009，baseline-src style.css:468,534,2909）：#open-session-tools 常态使用主前景色 var(--text)（暗色 rgb(212,212,212)、浅色 rgb(26,28,31)）、悬停保持透明无灰底（仅展开态 aria-expanded=true 有底色）并沿用基线 0.15s ease 过渡（桌面与手机共用）。
+                "elves-focus-ring relative inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-[8px] border-0 bg-transparent p-0 text-fg active:enabled:opacity-65 aria-[expanded=true]:bg-hover",
                 state?.hasActiveBackgroundTasks && "text-accent-text",
               )}
             >
@@ -880,7 +880,7 @@ export function WorkspaceSessionToolsTrigger({
         <Tooltip content={readerOpen ? "隐藏标签页" : "打开标签页"} delay={300}>
           <Button
             type="button"
-            variant="ghost"
+            variant="plain"
             size="sm"
             iconOnly
             data-action="toggle-reader"

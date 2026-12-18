@@ -44,6 +44,9 @@ export const buttonVariants = cva(
           "disabled:hover:bg-[color-mix(in_srgb,var(--danger)_12%,transparent)] disabled:active:bg-[color-mix(in_srgb,var(--danger)_12%,transparent)]",
         ],
         ghost: ["bg-transparent text-fg border-transparent", "hover:enabled:bg-hover active:enabled:bg-hover"],
+        // 用户要求（2026-12-18，对齐 6072e9be6 shared-ui.css:26、tokens.css:142 与 conversation.css:4）：
+        // Harness 纯图标及透明行内按钮悬停/按压保持透明无灰底，仅按需改变前景色并在按压时降透至 0.65，不继承 ghost 的 hover:bg-hover。
+        plain: ["bg-transparent text-fg border-transparent", "active:enabled:opacity-65"],
         text: ["bg-transparent text-fg border-transparent", "hover:enabled:bg-control-hover active:enabled:bg-hover"],
       },
       size: {

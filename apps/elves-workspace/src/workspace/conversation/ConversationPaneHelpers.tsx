@@ -220,7 +220,8 @@ export function ImageViewGroupBlock({
           event.preventDefault();
           setOpen(prev => !prev);
         }}
-        className="flex cursor-pointer list-none items-center gap-1.5 rounded-[8px] px-1.5 py-1 text-[length:var(--control-font-size-md,13px)] leading-[1.45] text-fg-secondary select-none [-webkit-user-select:none] hover:bg-hover/60 [&::-webkit-details-marker]:hidden"
+        // 用户要求（2026-12-18，对齐 6072e9be6 conversation.css:924）：正文看图折叠头悬停仅提亮文字色、不叠加灰底背景。
+        className="flex cursor-pointer list-none items-center gap-1.5 rounded-[8px] px-1.5 py-1 text-[length:var(--control-font-size-md,13px)] leading-[1.45] text-fg-secondary select-none [-webkit-user-select:none] hover:text-fg [&::-webkit-details-marker]:hidden"
       >
         <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center text-muted" aria-hidden="true">
           {/* 对齐 6072e9be6 conversation.css:927,931：图像查看运行态 Spinner 12px，失败/常规图标 16px。 */}

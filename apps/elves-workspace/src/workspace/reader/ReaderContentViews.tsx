@@ -524,13 +524,13 @@ export function FileDetailView({
           </div>
           {onRefresh ? (
             <Button
-              variant="ghost"
+              variant="plain"
               size="sm"
               iconOnly
               aria-label="刷新文件"
               title="刷新"
               onClick={onRefresh}
-              className="h-7 w-7 min-h-7 min-w-7 shrink-0 text-fg-secondary"
+              className="h-7 w-7 min-h-7 min-w-7 shrink-0 text-fg-secondary hover:enabled:text-fg"
             >
               <Icon name="refresh" size={16} />
             </Button>

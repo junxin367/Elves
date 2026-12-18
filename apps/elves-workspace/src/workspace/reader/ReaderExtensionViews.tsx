@@ -206,7 +206,7 @@ export function SubagentsListView({ tab, hideDetailHeader = false, onOpenSubagen
           </div>
           {onRefresh ? (
             <Button
-              variant="ghost"
+              variant="plain"
               size="sm"
               iconOnly
               aria-label="刷新子智能体列表"
@@ -414,7 +414,7 @@ export function TaskRecordsListView({ tab, hideDetailHeader = false, onOpenTask,
           </div>
           {onRefresh ? (
             <Button
-              variant="ghost"
+              variant="plain"
               size="sm"
               iconOnly
               aria-label="刷新后台任务记录"

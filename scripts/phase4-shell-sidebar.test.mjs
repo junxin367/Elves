@@ -2876,3 +2876,28 @@ test("2026-12-18 回归：左侧会话列表无会话与搜索/筛选无匹配�
   assert.doesNotMatch(sidebarSource, /title="未找到匹配的会话"/, "左侧栏筛选无匹配不得再渲染厚重 StateBlock 卡片");
   assert.doesNotMatch(sidebarSource, /title="暂无会话"/, "左侧栏全部无会话不得再渲染带重复新建按钮的 StateBlock 卡片");
 });
+
+test("2026-12-18 回归：Button plain 变体与壳层/侧栏纯图标按钮悬停统一保持透明无灰底", () => {
+  const buttonSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Button.tsx"), "utf8");
+  assert.match(buttonSrc, /plain:\s*\["bg-transparent text-fg border-transparent",\s*"active:enabled:opacity-65"\]/, "Button 须提供悬停无背景的 plain 变体");
+
+  const appSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceApp.tsx"), "utf8");
+  const sidebarSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/WorkspaceSidebar.tsx"), "utf8");
+  const recentSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/SidebarRecentView.tsx"), "utf8");
+  const badgesSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/SidebarRowBadges.tsx"), "utf8");
+  const headerSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/WorkspaceHeaderControls.tsx"), "utf8");
+
+  assert.match(appSrc, /id="open-sidebar"\s+variant="plain"/, "主顶栏 #open-sidebar 须使用 variant='plain'");
+  assert.doesNotMatch(appSrc, /id="open-sidebar"[\s\S]{0,360}hover:bg-hover/, "主顶栏 #open-sidebar 不得叠加 hover:bg-hover");
+  assert.match(appSrc, /variant="plain"[\s\S]{0,180}data-slot="workspace-reader-toggle-pinned"/, "推栏钉住态阅读器开关须使用 variant='plain'");
+  assert.match(headerSrc, /variant="plain"[\s\S]{0,160}data-action="toggle-reader"/, "顶栏阅读器开关须使用 variant='plain'");
+  assert.doesNotMatch(headerSrc, /data-action="open-session-tools"[\s\S]{0,360}hover:bg-hover/, "顶栏回退会话菜单按钮不得叠加 hover:bg-hover");
+  assert.match(sidebarSrc, /variant="plain"[\s\S]{0,220}data-sidebar-instance-filter="true"/, "侧栏实例筛选须使用 variant='plain'");
+  assert.match(sidebarSrc, /variant="plain"[\s\S]{0,220}data-sidebar-view-toggle="true"/, "侧栏视图切换须使用 variant='plain'");
+  assert.doesNotMatch(sidebarSrc, /data-sidebar-view-toggle="true"[\s\S]{0,220}hover:bg-hover/, "侧栏视图切换不得叠加 hover:bg-hover");
+  assert.match(sidebarSrc, /variant="plain"[\s\S]{0,220}data-sidebar-search-toggle="true"/, "侧栏搜索切换须使用 variant='plain'");
+  assert.doesNotMatch(sidebarSrc, /data-row-menu-button="true"[\s\S]{0,650}hover:bg-hover/, "项目行更多菜单按钮不得叠加 hover:bg-hover");
+  assert.doesNotMatch(badgesSrc, /hover:bg-hover/, "会话行更多菜单按钮不得叠加 hover:bg-hover");
+  assert.doesNotMatch(recentSrc, /priority-clear-button[^"]*hover:bg-hover/, "优先事项清除按钮不得叠加 hover:bg-hover");
+  assert.doesNotMatch(recentSrc, /priority-options-button[^"]*hover:bg-hover/, "优先事项选项按钮悬停不得叠加 hover:bg-hover（仅展开态保底色）");
+});

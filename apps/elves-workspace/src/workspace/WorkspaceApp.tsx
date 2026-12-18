@@ -879,7 +879,7 @@ export function WorkspaceApp({
                     <Button
                       ref={openSidebarBtnRef}
                       id="open-sidebar"
-                      variant="ghost"
+                      variant="plain"
                       size="sm"
                       iconOnly
                       aria-label={effectiveSidebarVisible ? "收起侧边栏" : "打开侧边栏"}
@@ -887,7 +887,7 @@ export function WorkspaceApp({
                       aria-expanded={effectiveSidebarVisible}
                       data-action="toggle-sidebar"
                       onClick={handleToggleSidebar}
-                      className="size-8 min-h-8 min-w-8 shrink-0 border-0 text-fg hover:bg-hover hover:text-fg max-[760px]:size-9 max-[760px]:min-h-9 max-[760px]:min-w-9"
+                      className="size-8 min-h-8 min-w-8 shrink-0 border-0 text-fg max-[760px]:size-9 max-[760px]:min-h-9 max-[760px]:min-w-9"
                     >
                       {/* 对齐旧基线 shell.js:167：桌面与移动端统一使用主会话顶栏最左侧 18px menu 汉堡图标控制会话栏收起/展开。 */}
                       <Icon name="menu" size={18} />
@@ -987,7 +987,7 @@ export function WorkspaceApp({
           <Tooltip content={readerOpen ? "隐藏标签页" : "打开标签页"} delay={300}>
             <Button
               type="button"
-              variant="ghost"
+              variant="plain"
               size="sm"
               iconOnly
               data-action="toggle-reader"

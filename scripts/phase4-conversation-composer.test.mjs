@@ -2731,3 +2731,18 @@ test("2026-12-18 回归：会话工具调用展示对回 v0.1.3 基线且保留�
   assert.doesNotMatch(activitySrc, /command-group-panel[^"]*border-l/, "用户确认工具展开列表不显示左侧参考竖线");
   assert.doesNotMatch(activitySrc, /tool-body[^"]*pl-5/, "第 3 层 .tool-body 二级缩进必须保持 0px，不得叠加 pl-5");
 });
+
+test("2026-12-18 回归：目标卡操作、排队行更多菜单与正文工具/看图折叠头悬停保持透明无灰底", () => {
+  const convDir = path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation");
+  const goalSrc = readFileSync(path.join(convDir, "GoalBannerCard.tsx"), "utf8");
+  const queueSrc = readFileSync(path.join(convDir, "QueueSection.tsx"), "utf8");
+  const itemViewsSrc = readFileSync(path.join(convDir, "MessageItemViews.tsx"), "utf8");
+  const helpersSrc = readFileSync(path.join(convDir, "ConversationPaneHelpers.tsx"), "utf8");
+
+  const goalControlsSlice = goalSrc.slice(goalSrc.indexOf('data-role="goal-controls"'), goalSrc.indexOf('data-role="goal-recovery-row"'));
+  assert.doesNotMatch(goalControlsSlice, /variant="ghost"/, "目标卡操作按钮不得再使用带 hover 灰底的 variant='ghost'");
+  assert.match(goalControlsSlice, /variant="plain"[\s\S]*?aria-label="停止目标"/, "目标卡操作按钮须统一使用 variant='plain'");
+  assert.doesNotMatch(queueSrc, /queued-menu-button[^"]*hover:(?:enabled:)?bg-hover/, "待发送队列「…」图标按钮悬停不得叠加灰底");
+  assert.doesNotMatch(itemViewsSrc, /tool-item[\s\S]{0,600}hover:bg-hover/, "正文工具折叠卡头悬停不得叠加灰底");
+  assert.doesNotMatch(helpersSrc, /image-view-item[\s\S]{0,420}hover:bg-hover/, "正文看图折叠头悬停不得叠加灰底");
+});
