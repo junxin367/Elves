@@ -43,3 +43,8 @@ export {
   type VerticalBounds,
   type VisibleRangeResult,
 } from "./offscreenFreeze";
+export {
+  createPanelMotionAnchorOrchestrator,
+  type PanelMotionAnchorOrchestrator,
+  type PanelMotionAnchorOrchestratorRefs,
+} from "./panelMotionAnchorOrchestrator";

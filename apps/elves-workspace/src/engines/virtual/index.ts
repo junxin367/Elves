@@ -17,6 +17,7 @@ export {
   type ScrollAnchorContentResizeResult,
   type ScrollAnchorController,
   type ScrollAnchorControllerOptions,
+  type ScrollAnchorLayoutMotionBridge,
   type ScrollAnchorListener,
   type ScrollAnchorScrollInput,
   type ScrollAnchorScrollResult,
@@ -25,6 +26,19 @@ export {
   type WheelScrollLayer,
   type WheelScrollLayerTracker,
 } from "./scrollAnchor";
+
+export {
+  captureFirstVisibleRowAnchor,
+  createTranscriptAnchorExecutor,
+  decideShrinkBufferPolicy,
+  type ReadingRowAnchor,
+  type ShrinkBufferPolicy,
+  type ShrinkBufferPolicyInput,
+  type TranscriptAnchorExecutor,
+  type TranscriptAnchorExecutorOptions,
+  type TranscriptAnchorMode,
+  type TranscriptLayoutMotionHandle,
+} from "./transcriptAnchorExecutor";
 
 export {
   VirtualizedTranscript,

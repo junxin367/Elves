@@ -269,9 +269,12 @@
   }
 }
 
-/* OPT-025 离屏严格冻结规则（未分层确保优先级，严格零 !important）：仅冻结屏外消息项，不冻结哨兵与流式容器 */
+/* OPT-025 离屏严格冻结与 UI-021 正常流排版规则（未分层确保优先级，严格零 !important）：
+ * 仅冻结屏外消息项，不冻结上下占位块 [data-role="transcript-spacer"]、哨兵与流式容器；
+ * 行上严禁纵向外边距与绝对定位/translateY，行间间距统一由行内 padding 承载。 */
 .messages-virtual-list > .message-turn-item {
   contain: layout style;
+  margin-block: 0;
 }
 
 .layout-motion-freeze-offscreen > [data-index]:not(.layout-motion-visible),

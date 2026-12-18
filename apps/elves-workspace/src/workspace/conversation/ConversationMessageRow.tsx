@@ -89,6 +89,7 @@ function renderActivityExtraEntry(entry: ActivityExtraBodyEntry, props: MessageR
             prefetchFileContextMenu={props.prefetchFileContextMenu}
             onCopyCode={props.onCopyCode}
             renderMermaidBlock={props.renderMermaidBlock}
+            onMermaidModeToggle={props.onToggleActivity}
           />
         </div>
       </article>

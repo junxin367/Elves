@@ -2,7 +2,7 @@
 // 1. 推栏/侧栏/拖拽调宽瞬间，以 O(log N) 二分查找视口扩展区间 [top - 40, bottom + 40] 及上下 ±3 张缓冲消息项，
 //    将其余离屏消息项严格冻结为 content-visibility: hidden（零 !important），单帧仅重排 8~10 张屏内项稳跑 60fps；
 // 2. 视口正中心阅读锚定：贴顶（<=2px）锁 0、贴底（<=4px 或 autoFollow）保持吸底、中段按字符级 (50% X, 50% Y) 精准锁行，
-//    并兜底到最小子块纵比，在 rAF 逐帧与解冻终态同步回写 scrollTop；
+//    并兜底到最小子块纵比，由锚定执行器在 ResizeObserver 回调与推栏起止同步回写 scrollTop；
 // 3. 中线 + 对称外边线纯数学计算函数与 workspace-app.css 保持 1:1 公式同构，确保展开与收起 100% 严格可逆。
 
 import type { ScrollAnchorController } from "../virtual/scrollAnchor";
@@ -298,7 +298,8 @@ export function createOffscreenFreezeController(): OffscreenFreezeController {
       if (visibleItems.has(item)) continue;
       const height = item.getBoundingClientRect().height;
       if (height > 0 && item.style) {
-        item.style.containIntrinsicBlockSize = `${Math.round(height)}px`;
+        // 用户要求（UI-021 / A4）：冻结时按实测浮点高度直接锁高，不再取整，避免解冻前后累计亚像素误差。
+        item.style.containIntrinsicBlockSize = `${height}px`;
       }
       item.setAttribute?.(LAYOUT_MOTION_FROZEN_ATTR, "true");
       frozenItems.add(item);

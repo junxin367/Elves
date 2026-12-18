@@ -135,6 +135,13 @@ export interface ScrollAnchorControllerOptions {
 
 export type ScrollAnchorListener = (state: ScrollAnchorState) => void;
 
+export interface ScrollAnchorLayoutMotionBridge {
+  readonly beginLayoutMotion: () => { readonly anchorEl: HTMLElement | null };
+  readonly alignLayoutMotion: () => void;
+  readonly endLayoutMotion: () => void;
+  readonly cancelLayoutMotion: () => void;
+}
+
 export interface ScrollAnchorController {
   getState: () => ScrollAnchorState;
   subscribe: (listener: ScrollAnchorListener) => () => void;
@@ -148,6 +155,8 @@ export interface ScrollAnchorController {
   shouldWriteScrollTop: (currentScrollTop: number, targetScrollTop: number) => boolean;
   syncScrollTop: (scrollTop: number) => void;
   reset: (options?: { readonly autoFollow?: boolean }) => ScrollAnchorState;
+  /** 可选推栏运动执行器桥接（由 VirtualizedTranscript 绑定，供推栏协调器经 scrollAnchorRef 直接调用） */
+  layoutMotion?: ScrollAnchorLayoutMotionBridge | null;
 }
 
 /** 计算给定视口高度下的 ResponseSpacer 最大底部收缩缓冲上限：`min(floor(clientHeight * 0.35), 160)` */

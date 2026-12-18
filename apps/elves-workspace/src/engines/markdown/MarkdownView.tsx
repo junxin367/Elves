@@ -80,6 +80,8 @@ export interface MarkdownViewProps {
   readonly onLocalFileContextMenu?: (event: MouseEvent, target: MarkdownLocalFileContextTarget) => void;
   readonly prefetchFileContextMenu?: (path: string) => void | Promise<void>;
   readonly renderMermaidBlock?: (props: MermaidBlockRenderProps) => ReactNode;
+  /** 手动切换 Mermaid 源码/图表视图时触发（UI-021 / A5：递增 nonAbsorbingResizeToken 清零收缩缓冲） */
+  readonly onMermaidModeToggle?: () => void;
   readonly onPreviewMedia?: (target: MediaPreviewTarget) => void;
   readonly onPreviewVideo?: (target: MarkdownVideoPreviewTarget) => void;
   readonly onCopyImageStatus?: (result: CopyImageResult) => void;
@@ -122,6 +124,7 @@ interface MarkdownInteractionCallbacks {
   readonly onLocalFileContextMenu?: (event: MouseEvent, target: MarkdownLocalFileContextTarget) => void;
   readonly prefetchFileContextMenu?: (path: string) => void | Promise<void>;
   readonly renderMermaidBlock?: (props: MermaidBlockRenderProps) => ReactNode;
+  readonly onMermaidModeToggle?: () => void;
   readonly openManagedContextMenu: (anchor: ContextMenuPoint, items: readonly ContextMenuItem[], ariaLabel: string, minWidth?: number) => () => void;
   readonly openMediaPreview: (target: MediaPreviewTarget) => void;
   readonly openVideoPreview: (target: MarkdownVideoPreviewTarget) => void;
@@ -518,8 +521,15 @@ const CodeBlockView = memo(function CodeBlockView({
       );
     };
 
+    const handleMermaidLayout = (change: () => void, options?: { allowShrinkAbsorb?: boolean }) => {
+      if (options?.allowShrinkAbsorb === false) {
+        callbacks.onMermaidModeToggle?.();
+      }
+      change();
+    };
+
     el.addEventListener("contextmenu", handleContextMenu);
-    renderMermaidBlocks(el, undefined, undefined, handleMermaidPreview);
+    renderMermaidBlocks(el, undefined, handleMermaidLayout, handleMermaidPreview);
 
     return () => {
       el.removeEventListener("contextmenu", handleContextMenu);
@@ -1069,6 +1079,7 @@ export function MarkdownView(props: MarkdownViewProps) {
     onLocalFileContextMenu,
     prefetchFileContextMenu,
     renderMermaidBlock,
+    onMermaidModeToggle,
     onPreviewMedia,
     onPreviewVideo,
     onCopyImageStatus,
@@ -1146,6 +1157,7 @@ export function MarkdownView(props: MarkdownViewProps) {
       onLocalFileContextMenu,
       prefetchFileContextMenu,
       renderMermaidBlock,
+      onMermaidModeToggle,
       openManagedContextMenu,
       openMediaPreview,
       openVideoPreview,
@@ -1162,6 +1174,7 @@ export function MarkdownView(props: MarkdownViewProps) {
       onLocalFileContextMenu,
       prefetchFileContextMenu,
       renderMermaidBlock,
+      onMermaidModeToggle,
       openManagedContextMenu,
       openMediaPreview,
       openVideoPreview,

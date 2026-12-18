@@ -20,6 +20,7 @@ const {
 } = await importWorkspaceModule("apps/elves-workspace/src/engines/panel/offscreenFreeze.ts");
 
 const { createPanelPushController } = await importWorkspaceModule("apps/elves-workspace/src/engines/panel/panelPushController.ts");
+const { createPanelMotionAnchorOrchestrator } = await importWorkspaceModule("apps/elves-workspace/src/engines/panel/panelMotionAnchorOrchestrator.ts");
 const { createScrollAnchorController } = await importWorkspaceModule("apps/elves-workspace/src/engines/virtual/scrollAnchor.ts");
 
 function createFakeElement({ tagName = "DIV", top = 0, bottom = 100, left = 0, width = 950, attrs = {}, classes = [] } = {}) {
@@ -181,13 +182,15 @@ test("OPT-025 测试 2：O(log N) 二分可见集查找（500 项列表步数 <=
     const scrollEl = createFakeElement({ top: 1000, bottom: 1600, width: 950 });
     const listEl = createFakeElement({ top: 0, bottom: 20000, width: 950 });
     const sentinel = createFakeElement({ top: 0, bottom: 20, attrs: { "data-role": "top-sentinel" } });
+    const topSpacer = createFakeElement({ top: 0, bottom: 40, attrs: { "data-role": "transcript-spacer", "data-edge": "top" } });
     listEl.appendChild(sentinel);
+    listEl.appendChild(topSpacer);
 
     const cards = [];
     for (let i = 0; i < 60; i += 1) {
       const card = createFakeElement({
-        top: i * 100,
-        bottom: (i + 1) * 100,
+        top: i * 100.5,
+        bottom: (i + 1) * 100.5,
         attrs: { "data-index": String(i) },
         classes: ["message-turn-item"],
       });
@@ -204,12 +207,13 @@ test("OPT-025 测试 2：O(log N) 二分可见集查找（500 项列表步数 <=
     assert.equal(stats.totalCount, 60);
     assert.ok(stats.frozenCount >= 40, `应冻结绝大多数离屏消息项，实测 frozen=${stats.frozenCount}`);
     assert.equal(sentinel.classList.contains(LAYOUT_MOTION_VISIBLE_CLASS), false, "非消息哨兵节点不应被误标记");
+    assert.equal(topSpacer.hasAttribute(LAYOUT_MOTION_FROZEN_ATTR), false, "上下占位块不得被离屏冻结");
     assert.equal(anchorCard.classList.contains(LAYOUT_MOTION_VISIBLE_CLASS), true, "阅读锚点所在消息项必须保持可见保护");
     assert.equal(cards[12].classList.contains(LAYOUT_MOTION_VISIBLE_CLASS), true, "视口中心项必须保持 visible");
     assert.equal(cards[55].classList.contains(LAYOUT_MOTION_VISIBLE_CLASS), false, "远端离屏项必须进入冻结集合");
-    // 补充 Bug 3 长期回归：离屏冻结项必须锁定冻结前实测固有高度并标记 frozen 属性，防 TanStack Virtual 测得 0px 塌缩闪烁
+    // 补充 Bug 3 + UI-021 A4 长期回归：离屏冻结项按实测浮点高度直接锁高（不再取整）并标记 frozen 属性
     assert.equal(cards[55].getAttribute(LAYOUT_MOTION_FROZEN_ATTR), "true");
-    assert.equal(cards[55].style.containIntrinsicBlockSize, "100px");
+    assert.equal(cards[55].style.containIntrinsicBlockSize, "100.5px");
     assert.equal(isElementOffscreenFrozen(cards[55]), true);
     assert.equal(isElementOffscreenFrozen(cards[12]), false);
 
@@ -293,6 +297,36 @@ test("OPT-025 测试 3：视口正中心阅读锚定（贴顶锁 0、贴底吸�
     const resolved = resolveMainTranscriptElements(root);
     assert.equal(resolved.scrollEl, scrollEl);
     assert.equal(resolved.listEl, listEl);
+
+    // 3e. createPanelMotionAnchorOrchestrator 通过 scrollAnchor.layoutMotion 按 W2 顺序锁定与解锁，无 rAF 与自定义事件派发
+    const callOrder = [];
+    const addedEvents = [];
+    scrollEl.addEventListener = (type, fn) => addedEvents.push({ type, fn });
+    scrollEl.removeEventListener = () => {};
+    scrollAnchor.layoutMotion = {
+      beginLayoutMotion: () => {
+        callOrder.push("begin");
+        return { anchorEl: midCard };
+      },
+      alignLayoutMotion: () => callOrder.push("align"),
+      endLayoutMotion: () => callOrder.push("end"),
+      cancelLayoutMotion: () => callOrder.push("cancel"),
+    };
+    const orchestrator = createPanelMotionAnchorOrchestrator({
+      workspaceStageRef: { current: root },
+      conversationScrollAnchorRef: { current: scrollAnchor },
+    });
+    orchestrator.onLockAnchor(1);
+    assert.deepEqual(callOrder, ["begin", "align"]);
+    assert.equal(listEl.classList.contains(LAYOUT_MOTION_FREEZE_CLASS), true);
+    assert.deepEqual(
+      addedEvents.map(e => e.type),
+      ["wheel", "pointerdown"],
+    );
+    orchestrator.onUnlockAnchor(1);
+    assert.deepEqual(callOrder, ["begin", "align", "end"]);
+    assert.equal(listEl.classList.contains(LAYOUT_MOTION_FREEZE_CLASS), false);
+    orchestrator.dispose();
   } finally {
     if (prevHtmlElement === undefined) delete globalThis.HTMLElement;
     else globalThis.HTMLElement = prevHtmlElement;
@@ -352,11 +386,14 @@ test("OPT-025 测试 4：PostCSS 样式契约与组件架构守卫（零 !import
   assert.match(readerSource, /desktopGridManaged/);
   assert.match(readerSource, /data-role="workspace-reader-inner"/);
 
-  // 5. WorkspaceApp 接入三列网格、离屏冻结协调器、主会话顶栏 #open-sidebar 基线开关与过渡期右上角固定阅读器开关
+  // 5. WorkspaceApp 接入三列网格、推栏锚定协调器、主会话顶栏 #open-sidebar 基线开关与过渡期右上角固定阅读器开关
+  const orchestratorSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/panel/panelMotionAnchorOrchestrator.ts"), "utf8");
+  const executorSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/virtual/transcriptAnchorExecutor.ts"), "utf8");
   assert.match(appSource, /workspace-desktop-grid/);
-  assert.match(appSource, /createOffscreenFreezeController/);
-  assert.match(appSource, /captureCenterReadingAnchor/);
-  assert.match(appSource, /alignCenterReadingAnchor/);
+  assert.match(appSource, /createPanelMotionAnchorOrchestrator/);
+  assert.match(orchestratorSource, /createOffscreenFreezeController/);
+  assert.match(executorSource, /captureCenterReadingAnchor/);
+  assert.match(executorSource, /alignCenterReadingAnchor/);
   assert.doesNotMatch(appSource, /data-slot="sidebar-toggle-floater"/);
   assert.match(appSource, /id="open-sidebar"/);
   assert.match(appSource, /const showHeaderSidebarButton = !navigation\.isSessionWindow;/);

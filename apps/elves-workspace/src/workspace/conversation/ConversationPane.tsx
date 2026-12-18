@@ -104,6 +104,7 @@ function MessageTextBubble({ rowProps, isUser }: { readonly rowProps: MessageRow
           prefetchFileContextMenu={rowProps.prefetchFileContextMenu}
           onCopyCode={rowProps.onCopyCode}
           renderMermaidBlock={rowProps.renderMermaidBlock}
+          onMermaidModeToggle={rowProps.onToggleActivity}
         />
       ) : null}
 

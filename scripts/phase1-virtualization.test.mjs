@@ -16,6 +16,11 @@ import {
   shouldWriteScrollTop,
 } from "../apps/elves-workspace/src/engines/virtual/scrollAnchor.ts";
 import { flattenSidebarTree } from "../apps/elves-workspace/src/engines/virtual/sidebarTree.ts";
+import { importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
+
+const { captureFirstVisibleRowAnchor, createTranscriptAnchorExecutor, decideShrinkBufferPolicy } = await importWorkspaceModule(
+  "apps/elves-workspace/src/engines/virtual/transcriptAnchorExecutor.ts",
+);
 
 test("scrollAnchor: 导出阈值常量与 Elves 产品规范真源 100% 一致", () => {
   assert.equal(MAX_SCROLL_SHRINK_BUFFER_PX, 160);
@@ -618,38 +623,205 @@ test("UIP-0092 / UIP-0093 回归：项目视图每组 5 条分页（project-load
   );
 });
 
-test("2026-12-18 回归：缩小放大不残留底部缓冲、点击任务清单/文件折叠同步重测消除闪烁", () => {
+test("2026-12-18 回归（UI-021）：卡片折叠与 Mermaid 源码/图表切换接入非吸收信号（旧补丁行为已由 T1 场景 G/K 验证）", () => {
   const repoRoot = path.resolve(import.meta.dirname, "..");
-  const transcriptSource = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
-  const appSource = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/WorkspaceApp.tsx"), "utf8");
   const messageViewsSource = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/conversation/MessageItemViews.tsx"), "utf8");
   const messageRowSource = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/conversation/ConversationMessageRow.tsx"), "utf8");
+  const paneSource = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/conversation/ConversationPane.tsx"), "utf8");
+  const markdownViewSource = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/engines/markdown/MarkdownView.tsx"), "utf8");
 
-  // 1) 双宽度监听 + 面板推栏锁定/解冻事件，防止主会话缩小再放大后把延迟变矮的行高吸收进 --messages-shrink-buffer
-  assert.match(transcriptSource, /observer\.observe\(listEl\)/, "VirtualizedTranscript 须同时监听内容列 listEl 宽度变化");
-  assert.match(transcriptSource, /elves:layout-motion-lock/, "VirtualizedTranscript 须监听 OPT-025 推栏锁定事件");
-  assert.match(transcriptSource, /elves:layout-motion-unfreeze/, "VirtualizedTranscript 须监听 OPT-025 推栏解冻事件");
-  assert.match(appSource, /new Event\("elves:layout-motion-lock"\)/, "WorkspaceApp 锁锚点时须派发 elves:layout-motion-lock");
-  assert.match(appSource, /new Event\("elves:layout-motion-unfreeze"\)/, "WorkspaceApp 解冻时须派发 elves:layout-motion-unfreeze");
-
-  // 2) 非流式且非运行态及防吸收窗口内严禁吸收底部收缩缓冲
-  assert.match(
-    transcriptSource,
-    /const allowAbsorb =[\s\S]*?\(isStreaming \|\| isRunning\)[\s\S]*?!nonAbsorbingChanged[\s\S]*?!layoutMotionActiveRef\.current[\s\S]*?readNowMs\(\) >= suppressShrinkAbsorbUntilMsRef\.current;/,
-    "静止历史会话与宽窄切换/手动折叠结算窗口内必须禁止 ResponseSpacer 吸收高度回缩",
-  );
-
-  // 3) 点击任务清单/活动分组/已编辑文件展开收起时同步重测已挂载虚拟行，消除 1 帧重叠与二段跳动闪烁
-  assert.match(transcriptSource, /function measureMountedVirtualRows\(/, "VirtualizedTranscript 须提供同步重测已挂载行的辅助函数");
-  assert.match(
-    transcriptSource,
-    /if \(nonAbsorbingChanged\) \{[\s\S]*?armSuppressShrinkAbsorb\(NON_ABSORBING_TOGGLE_SUPPRESS_MS\);[\s\S]*?if \(measureMountedRows\(\)\)/,
-    "nonAbsorbingResizeToken 变更时须在绘制前同步重测已挂载虚拟行并武装防吸收窗口",
-  );
   assert.match(messageViewsSource, /readonly onToggleOpen\?: \(\) => void;/, "EditedFilesSummaryCard 须透出 onToggleOpen 回调");
   assert.match(
     messageRowSource,
     /<EditedFilesSummaryCard[\s\S]*?onToggleOpen=\{props\.onToggleActivity\}/,
-    "EditedFilesSummaryCard 展开/收起须接入 onToggleActivity 同步重测行高",
+    "EditedFilesSummaryCard 展开/收起须接入 onToggleActivity 非吸收信号",
   );
+  assert.match(markdownViewSource, /readonly onMermaidModeToggle\?: \(\) => void;/, "MarkdownView 须透出 onMermaidModeToggle 回调");
+  assert.match(
+    markdownViewSource,
+    /options\?\.allowShrinkAbsorb === false[\s\S]*?callbacks\.onMermaidModeToggle\?\.\(\)/,
+    "Mermaid 源码/图表手动切换须触发 onMermaidModeToggle 非吸收信号",
+  );
+  assert.match(
+    paneSource,
+    /<MarkdownView[\s\S]*?onMermaidModeToggle=\{rowProps\.onToggleActivity\}/,
+    "ConversationPane 正文 MarkdownView 须将 Mermaid 切换接入 onToggleActivity",
+  );
+  assert.match(
+    messageRowSource,
+    /<MarkdownView[\s\S]*?onMermaidModeToggle=\{props\.onToggleActivity\}/,
+    "ConversationMessageRow 活动内说明 MarkdownView 须将 Mermaid 切换接入 onToggleActivity",
+  );
+});
+
+const A5_BASE_INPUT = {
+  hasItems: true,
+  widthChanged: false,
+  inLayoutMotion: false,
+  isPostLayoutMotionAlign: false,
+  nonAbsorbingTokenTriggered: false,
+  hasNewlyMeasuredRows: false,
+  isStreamingOrRunning: true,
+};
+
+test("T2 A5 判定表行 1：滚动容器或列表宽度变化 >= 1px 时不吸收并清零收缩缓冲", () => {
+  assert.equal(decideShrinkBufferPolicy({ ...A5_BASE_INPUT, widthChanged: true }), "clear");
+});
+
+test("T2 A5 判定表行 2：处在推栏模式中或 endLayoutMotion() 对齐时不吸收并清零收缩缓冲", () => {
+  assert.equal(decideShrinkBufferPolicy({ ...A5_BASE_INPUT, inLayoutMotion: true }), "clear");
+  assert.equal(decideShrinkBufferPolicy({ ...A5_BASE_INPUT, isPostLayoutMotionAlign: true }), "clear");
+});
+
+test("T2 A5 判定表行 3：nonAbsorbingResizeToken 变化后的首次排版（活动分组/任务清单/已编辑文件/Mermaid 切换）不吸收并清零", () => {
+  assert.equal(decideShrinkBufferPolicy({ ...A5_BASE_INPUT, nonAbsorbingTokenTriggered: true }), "clear");
+});
+
+test("T2 A5 判定表行 4：本回调里新挂载行的首次测量差跳过吸收，不把首次测量误差吸收进缓冲", () => {
+  assert.equal(decideShrinkBufferPolicy({ ...A5_BASE_INPUT, hasNewlyMeasuredRows: true }), "skip_absorb");
+});
+
+test("T2 A5 判定表行 5：已测量行在流式输出或执行中变矮允许按原规则吸收，静止历史与空态清零", () => {
+  assert.equal(decideShrinkBufferPolicy({ ...A5_BASE_INPUT }), "absorb");
+  assert.equal(decideShrinkBufferPolicy({ ...A5_BASE_INPUT, isStreamingOrRunning: false }), "clear");
+  assert.equal(decideShrinkBufferPolicy({ ...A5_BASE_INPUT, hasItems: false }), "clear");
+});
+
+test("T2 锚定执行器：模拟 ResizeObserver 下跟随贴底、阅读锚点稳定、慢帧程序滚动回声保护与宽度变化清零缓冲", () => {
+  const prevHtmlElement = globalThis.HTMLElement;
+  const prevResizeObserver = globalThis.ResizeObserver;
+  let roCallback = null;
+  const observedSet = new Set();
+
+  globalThis.HTMLElement = Object;
+  globalThis.ResizeObserver = class MockResizeObserver {
+    constructor(cb) {
+      roCallback = cb;
+    }
+    observe(el) {
+      observedSet.add(el);
+    }
+    unobserve(el) {
+      observedSet.delete(el);
+    }
+    disconnect() {
+      observedSet.clear();
+    }
+  };
+
+  try {
+    let scrollHeight = 2000;
+    let clientWidth = 900;
+    let rowTopDoc = 500;
+    const appliedBuffers = [];
+    const scrollEl = {
+      isConnected: true,
+      scrollTop: 1400,
+      get scrollHeight() {
+        return scrollHeight;
+      },
+      clientHeight: 600,
+      get clientWidth() {
+        return clientWidth;
+      },
+      style: {
+        setProperty(_k, v) {
+          appliedBuffers.push(v);
+        },
+        removeProperty() {
+          appliedBuffers.push("");
+        },
+      },
+      getBoundingClientRect() {
+        return { top: 0, bottom: 600, left: 0, right: clientWidth, width: clientWidth, height: 600 };
+      },
+    };
+    const row1 = {
+      isConnected: true,
+      hasAttribute: name => name === "data-index",
+      getAttribute: name => (name === "data-index" ? "1" : name === "data-row-id" ? "row-1" : null),
+      getBoundingClientRect() {
+        const top = rowTopDoc - scrollEl.scrollTop;
+        return { top, bottom: top + 200, left: 0, right: clientWidth, width: clientWidth, height: 200 };
+      },
+    };
+    const listEl = {
+      isConnected: true,
+      get clientWidth() {
+        return clientWidth;
+      },
+      children: [row1],
+      querySelector: () => null,
+    };
+
+    const controller = createScrollAnchorController({ initialAutoFollow: true });
+    let isStreamingOrRunning = true;
+    const executor = createTranscriptAnchorExecutor({
+      controller,
+      getScrollEl: () => scrollEl,
+      getListEl: () => listEl,
+      getRuntimeContext: () => ({ itemCount: 2, isStreamingOrRunning }),
+    });
+
+    executor.attach();
+    executor.observeRow(row1);
+    assert.equal(observedSet.has(scrollEl), true);
+    assert.equal(observedSet.has(listEl), true);
+    assert.equal(observedSet.has(row1), true);
+
+    // 1) 新挂载行首次测量差回缩：不吸收进收缩缓冲，但保持贴底
+    scrollHeight = 1940;
+    roCallback([{ target: row1 }]);
+    assert.equal(controller.getState().shrinkBufferPx, 0, "首次测量行回缩不得吸收进收缩缓冲");
+    assert.equal(scrollEl.scrollTop, 1340, "跟随模式下必须同步贴底");
+
+    // 2) 已测量行在流式输出中再次变矮：按规则吸收进收缩缓冲
+    scrollHeight = 1880;
+    roCallback([{ target: row1 }]);
+    assert.equal(controller.getState().shrinkBufferPx, 60, "流式态已测量行变矮应吸收 60px 收缩缓冲");
+
+    // 3) 宽度变化 >= 1px：立即清零收缩缓冲
+    clientWidth = 720;
+    scrollHeight = 2050;
+    roCallback([{ target: scrollEl }]);
+    assert.equal(controller.getState().shrinkBufferPx, 0, "宽度变化必须立即清零收缩缓冲");
+    assert.equal(scrollEl.scrollTop, 1450, "宽度变化增高后跟随模式必须同步贴底");
+
+    // 4) 切为阅读模式并验证阅读锚点捕获、对齐与迟到程序滚动回声不覆写锚点
+    controller.onUserScrollIntent("up");
+    executor.onUserScrollIntent();
+    scrollEl.scrollTop = 420;
+    executor.onUserScrollSettled();
+    const captured = captureFirstVisibleRowAnchor(scrollEl, listEl);
+    assert.deepEqual(captured, { rowId: "row-1", topOffsetPx: 80 });
+    assert.deepEqual(executor.getReadingAnchor(), { rowId: "row-1", topOffsetPx: 80 });
+
+    // 上方内容前插 +120px 导致 row-1 下移至 620 → RO 同步补偿 scrollTop +120 至 540
+    rowTopDoc = 620;
+    scrollHeight = 2170;
+    roCallback([{ target: listEl }]);
+    assert.equal(scrollEl.scrollTop, 540, "阅读模式下排版变化必须将锚点行拉回原顶边距离");
+
+    // 模拟慢帧下迟到的程序滚动 scroll 回声（scrollTop 仍为 540，但此时假设下一帧尚未 RO 前 row 已暂时移位）：不得覆写既有锚点
+    rowTopDoc = 700;
+    executor.onUserScrollSettled();
+    assert.deepEqual(executor.getReadingAnchor(), { rowId: "row-1", topOffsetPx: 80 }, "迟到程序滚动回声不得覆写阅读锚点");
+
+    // 真实用户滚动后应刷新锚点
+    executor.onUserScrollIntent();
+    scrollEl.scrollTop = 580;
+    executor.onUserScrollSettled();
+    assert.deepEqual(executor.getReadingAnchor(), { rowId: "row-1", topOffsetPx: 120 });
+
+    executor.unobserveRow(row1);
+    assert.equal(observedSet.has(row1), false);
+    executor.dispose();
+    assert.equal(observedSet.size, 0);
+    assert.ok(appliedBuffers.length > 0);
+  } finally {
+    if (prevHtmlElement === undefined) delete globalThis.HTMLElement;
+    else globalThis.HTMLElement = prevHtmlElement;
+    if (prevResizeObserver === undefined) delete globalThis.ResizeObserver;
+    else globalThis.ResizeObserver = prevResizeObserver;
+  }
 });

@@ -1,0 +1,1417 @@
+// 真实无头 Chromium 长期回归测试（UI-021 / T1）：
+// 验证主会话正文排版（正常文档流 + 上下占位块）与滚动锚定执行器在推栏、卡片切换、图片加载、流式增长、前插与宽度跳变下的核心不变式：
+// 1. 相邻已挂载行间距（下一行.top - 上一行.bottom）绝对值始终 <= 0.5px（既不重叠也不出现空隙）；
+// 2. 阅读锚点漂移 < 2px；跟随模式离底距离 <= 1px；
+// 3. 每个动画场景在 prefers-reduced-motion: no-preference + 4x CPU 节流下至少采集 5 帧，S1(rAF) 与 S2(最后创建的 ResizeObserver) 双采样。
+import "./harness-test-safety.mjs";
+import assert from "node:assert/strict";
+import http from "node:http";
+import path from "node:path";
+import test from "node:test";
+import tailwindcss from "@tailwindcss/vite";
+import react from "@vitejs/plugin-react";
+import { build } from "vite";
+import { CdpClient, waitForPageCondition } from "./harness-browser-cdp.mjs";
+import { findHeadlessBrowserExecutable, launchHeadlessBrowserProcess } from "./harness-browser-launcher.mjs";
+import { DEFAULT_HARNESS_MIME_TYPES, serveHarnessStaticAsset } from "./harness-browser-static-server.mjs";
+
+const REPO_ROOT = path.resolve(import.meta.dirname, "..");
+const HARNESS_ROOT = path.join(REPO_ROOT, "assets", "harness");
+const WORKSPACE_ROOT = path.join(REPO_ROOT, "apps", "elves-workspace");
+const UI_SRC_ROOT = path.join(REPO_ROOT, "packages", "elves-ui", "src");
+
+// 1x1 透明 PNG，配合 HTML/CSS 固定内在宽高 320x180 使用
+const ONE_BY_ONE_PNG_BUF = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=", "base64");
+
+const VIRTUAL_ENTRY_ID = "\0virtual:transcript-layout-invariants-entry.tsx";
+const VIRTUAL_ENTRY_CODE = `
+import "@/styles/workspace-app.css";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createRoot } from "react-dom/client";
+import { TooltipProvider } from "@elves/ui";
+import { ConversationPane } from "@/workspace/conversation/ConversationPane";
+import { createConversationPaneIdentity } from "@/workspace/conversation/conversationModel";
+import { createPanelMotionAnchorOrchestrator } from "@/engines/panel/panelMotionAnchorOrchestrator";
+
+const BASE_TS = Date.UTC(2026, 11, 18, 10, 0, 0);
+
+function buildWideTableMarkdown(sectionIndex: number): string {
+  return [
+    \`### 第 \${sectionIndex} 轮架构排查与多列宽表汇总\`,
+    "",
+    "当右侧标签面板展开并进入主列收窄阶段（主列宽低于 998px）时，这段长文本与下方的五列宽表格会重新换行并显著增高。在旧实现中，已挂载消息通过绝对定位与 translateY 排布，导致本条消息当帧变高后直接压住紧邻的已编辑文件卡片或下一条消息，形成肉眼可见的错位与闪烁。",
+    "",
+    "| 模块路径与职责 | 变更触发条件说明 | 当前观测指标与误差口径 | 锚定与滚动修正策略 | 验收门禁与回归覆盖范围 |",
+    "| --- | --- | --- | --- | --- |",
+    "| \`apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx\` | 右侧标签栏 220ms 展开 / 165ms 收起 / 拖拽调宽 | 相邻已挂载行间距 \`next.top - prev.bottom\` 绝对值 <= 0.5px | 上下占位块夹持正常文档流，浏览器当帧直接决定上下相对位置 | 无头 Chromium 双采样 S1/S2 与 Debug 实机矩阵 |",
+    "| \`apps/elves-workspace/src/engines/virtual/transcriptAnchorExecutor.ts\` | 滚动容器、列表或已挂载行触发 ResizeObserver 回调 | 中段阅读锚点漂移 < 2px；跟随模式离底距离 <= 1px | 仅在 ResizeObserver 回调与推栏起止同步回写 scrollTop | 零时间窗口、零 rAF 追帧、零 setTimeout 补丁 |",
+    "| \`apps/elves-workspace/src/engines/panel/offscreenFreeze.ts\` | 推栏开始冻结视口外卡片、结束或打断时幂等解冻 | 冻结锁高保留实测浮点值，解冻后 0 残留冻结类 | 视口正中心文本或块纵比对齐，兼容贴顶与贴底边界 | 500 项列表 O(log N) 二分查找 <= 10 步 |",
+    "| \`apps/elves-workspace/src/workspace/conversation/ConversationPane.tsx\` | 展开/收起活动分组、已编辑文件卡片、Mermaid 切换 | 非吸收信号触发后底部收缩缓冲立即清零不残留 | 与流式高度回缩吸收逻辑解耦，单帧按原因精确判定 | 覆盖桌面 1920/1280、侧边面板与手机 390x844 |",
+    "| \`apps/elves-workspace/src/styles/workspace-app.css\` | 左侧栏 280px 与右侧标签栏真实 Grid 轨道推栏 | 保持 OPT-025 中线与对称外边线公式 0px 误差 | 行上禁止 position:absolute 与纵向 transform/margin | 严格保持 1px 分隔线与原生滚动条紧贴移动 |",
+    "",
+    "补充说明：以上每一行在宽屏 950px 下占 2～3 行，在窄列 650px 下会扩增至 5～7 行，单条消息高度变化可达 180px 以上，足以稳定检验浏览器当帧排版与滚动锚定同步精度。",
+  ].join("\\n");
+}
+
+function buildEditedFiles(prefix: string) {
+  return Array.from({ length: 6 }, (_, i) => ({
+    path: \`apps/elves-workspace/src/engines/virtual/\${prefix}-module-\${i + 1}.ts\`,
+    displayPath: \`apps/elves-workspace/src/engines/virtual/\${prefix}-module-\${i + 1}.ts\`,
+    additions: 24 + i * 7,
+    deletions: 8 + i * 3,
+    diff: \`@@ -1,4 +1,6 @@\\n-const legacy = true;\\n+const normalFlow = true;\\n+export const moduleIndex = \${i + 1};\`,
+  }));
+}
+
+function buildActivitySteps(prefix: string) {
+  return Array.from({ length: 5 }, (_, i) => ({
+    id: \`\${prefix}-step-\${i + 1}\`,
+    kind: i % 2 === 0 ? ("command" as const) : ("thinking" as const),
+    title: \`执行检查步骤 \${i + 1}：核对排版不变式与锚点状态\`,
+    status: "completed" as const,
+    command: \`node --test scripts/transcript-layout-invariants.test.mjs --step=\${i + 1}\`,
+    output: \`[ok] step \${i + 1} completed: maxAbsGap=0.00px, drift=0.00px, bottomDist=0.00px\\n详细诊断输出行 A\\n详细诊断输出行 B\\n详细诊断输出行 C\`,
+    durationMs: 120 + i * 35,
+  }));
+}
+
+function buildInitialFixtureItems() {
+  const items: any[] = [];
+  for (let i = 0; i < 44; i += 1) {
+    const turnId = \`turn-\${Math.floor(i / 2) + 1}\`;
+    const ts = BASE_TS + i * 4000;
+    if (i === 17 || i === 23 || i === 39) {
+      items.push({
+        id: \`msg-wide-table-\${i}\`,
+        turnId,
+        role: "assistant",
+        text: buildWideTableMarkdown(i),
+        createdAtMs: ts,
+      });
+      continue;
+    }
+    if (i === 18 || i === 40) {
+      items.push({
+        id: \`msg-edited-files-\${i}\`,
+        turnId,
+        role: "edited_files",
+        kind: "editedFilesSummary",
+        text: "",
+        editedFiles: buildEditedFiles(\`card-\${i}\`),
+        createdAtMs: ts,
+      });
+      continue;
+    }
+    if (i === 19 || i === 41) {
+      items.push({
+        id: \`msg-activity-\${i}\`,
+        turnId,
+        role: "activity",
+        text: "",
+        activityGroupId: \`act-grp-\${i}\`,
+        activitySteps: buildActivitySteps(\`act-\${i}\`),
+        activityRunning: false,
+        activityCollapsible: true,
+        activityShowSummary: true,
+        activitySummaryLabel: \`已完成 5 项核查（分组 \${i}）\`,
+        activityDurationMs: 1450,
+        createdAtMs: ts,
+      });
+      continue;
+    }
+    if (i === 15) {
+      items.push({
+        id: "msg-image-instant-15",
+        turnId: "turn-img-15",
+        role: "user",
+        text: "附带即时图片（声明固定内在尺寸 320x180）：",
+        createdAtMs: ts,
+        media: [
+          {
+            id: "fixture-img-instant",
+            kind: "image",
+            url: "/__instant-fixture-image.png",
+            alt: "即时图片样本",
+            name: "instant.png",
+            width: 320,
+            height: 180,
+          },
+        ],
+      });
+      continue;
+    }
+    if (i === 21) {
+      items.push({
+        id: "msg-image-delayed-21",
+        turnId: "turn-img-21",
+        role: "user",
+        text: "附带延迟 300ms 图片（声明固定内在尺寸 320x180）：",
+        createdAtMs: ts,
+        media: [
+          {
+            id: "fixture-img-delayed",
+            kind: "image",
+            url: "/__delayed-fixture-image.png?slot=init",
+            alt: "延迟图片样本",
+            name: "delayed.png",
+            width: 320,
+            height: 180,
+          },
+        ],
+      });
+      continue;
+    }
+    if (i % 2 === 0) {
+      items.push({
+        id: \`msg-user-\${i}\`,
+        turnId,
+        role: "user",
+        text: \`第 \${i + 1} 条用户提问：请核对展开右侧标签栏、切换卡片与滚动定位时的正文连续性。\`,
+        createdAtMs: ts,
+      });
+    } else {
+      items.push({
+        id: \`msg-assistant-\${i}\`,
+        turnId,
+        role: "assistant",
+        text: \`第 \${i + 1} 条助手回复：在宽度连续变化期间，所有已挂载消息由浏览器正常文档流排定位置，避免因 JS 测高与 React 异步渲染错拍产生覆盖或空隙。这段文字用于保证普通消息在不同列宽下也能产生自然的折行变化，检验上下消息的紧密衔接与滚动锚点稳定。\`,
+        createdAtMs: ts,
+      });
+    }
+  }
+  return items;
+}
+
+function TranscriptInvariantsApp() {
+  const [items, setItems] = useState(() => buildInitialFixtureItems());
+  const [isStreaming, setIsStreaming] = useState(false);
+  const [readerOpen, setReaderOpen] = useState(false);
+  const [readerEntering, setReaderEntering] = useState(false);
+  const [readerClosing, setReaderClosing] = useState(false);
+  const [readerWidth, setReaderWidth] = useState(880);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [sidebarEntering, setSidebarEntering] = useState(false);
+  const [sidebarClosing, setSidebarClosing] = useState(false);
+  const [readerResizing, setReaderResizing] = useState(false);
+
+  const workspaceRef = useRef<HTMLDivElement | null>(null);
+  const scrollAnchorRef = useRef<any>(null);
+  const transitionTimerRef = useRef<number | null>(null);
+  const runtimeErrorsRef = useRef<string[]>([]);
+  const motionTokenRef = useRef<number>(0);
+  const orchestratorRef = useRef<ReturnType<typeof createPanelMotionAnchorOrchestrator> | null>(null);
+
+  if (!orchestratorRef.current) {
+    orchestratorRef.current = createPanelMotionAnchorOrchestrator({
+      workspaceStageRef: workspaceRef,
+      conversationScrollAnchorRef: scrollAnchorRef,
+    });
+  }
+
+  const pane = useMemo(
+    () =>
+      createConversationPaneIdentity({
+        paneId: "t1-main-pane",
+        paneKind: "main",
+        backend: "codex",
+        threadId: "t1-thread-main",
+        bindingEpoch: 1,
+        readOnly: false,
+      }),
+    [],
+  );
+
+  const clearTransitionTimer = useCallback(() => {
+    if (transitionTimerRef.current !== null) {
+      window.clearTimeout(transitionTimerRef.current);
+      transitionTimerRef.current = null;
+    }
+  }, []);
+
+  const openReaderAnimated = useCallback(
+    (widthPx: number) => {
+      clearTransitionTimer();
+      setReaderWidth(widthPx);
+      setReaderClosing(false);
+      setReaderEntering(true);
+      setReaderOpen(false);
+      requestAnimationFrame(() => {
+        // 强制应用初始 0px 状态再启动 220ms 真实轨道过渡
+        void workspaceRef.current?.offsetWidth;
+        setReaderOpen(true);
+        transitionTimerRef.current = window.setTimeout(() => {
+          setReaderEntering(false);
+          transitionTimerRef.current = null;
+        }, 320);
+      });
+    },
+    [clearTransitionTimer],
+  );
+
+  const closeReaderAnimated = useCallback(() => {
+    clearTransitionTimer();
+    setReaderEntering(false);
+    setReaderClosing(true);
+    transitionTimerRef.current = window.setTimeout(() => {
+      setReaderOpen(false);
+      setReaderClosing(false);
+      transitionTimerRef.current = null;
+    }, 260);
+  }, [clearTransitionTimer]);
+
+  const setReaderImmediate = useCallback(
+    (open: boolean, widthPx?: number) => {
+      clearTransitionTimer();
+      if (typeof widthPx === "number") setReaderWidth(widthPx);
+      setReaderEntering(false);
+      setReaderClosing(false);
+      setReaderOpen(open);
+    },
+    [clearTransitionTimer],
+  );
+
+  const waitTrackTransitionEnd = useCallback(
+    (propertyName: string, fallbackMs: number, onDone: () => void) => {
+      const ws = workspaceRef.current;
+      let finished = false;
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        if (ws) ws.removeEventListener("transitionend", onEnd);
+        if (transitionTimerRef.current !== null) {
+          window.clearTimeout(transitionTimerRef.current);
+          transitionTimerRef.current = null;
+        }
+        onDone();
+      };
+      const onEnd = (ev: TransitionEvent) => {
+        if (ev.target === ws && ev.propertyName === propertyName) {
+          finish();
+        }
+      };
+      if (ws) ws.addEventListener("transitionend", onEnd);
+      transitionTimerRef.current = window.setTimeout(finish, fallbackMs);
+    },
+    [],
+  );
+
+  const openReaderWithOrchestrator = useCallback(
+    (widthPx: number) => {
+      clearTransitionTimer();
+      const token = ++motionTokenRef.current;
+      orchestratorRef.current?.onLockAnchor(token);
+      setReaderWidth(widthPx);
+      setReaderClosing(false);
+      setReaderEntering(true);
+      setReaderOpen(false);
+      requestAnimationFrame(() => {
+        void workspaceRef.current?.offsetWidth;
+        setReaderOpen(true);
+        waitTrackTransitionEnd("--workspace-reader-track", 560, () => {
+          setReaderEntering(false);
+          orchestratorRef.current?.onUnlockAnchor(token);
+        });
+      });
+    },
+    [clearTransitionTimer, waitTrackTransitionEnd],
+  );
+
+  const closeReaderWithOrchestrator = useCallback(() => {
+    clearTransitionTimer();
+    const token = ++motionTokenRef.current;
+    orchestratorRef.current?.onLockAnchor(token);
+    setReaderEntering(false);
+    setReaderClosing(true);
+    waitTrackTransitionEnd("--workspace-reader-track", 520, () => {
+      setReaderOpen(false);
+      setReaderClosing(false);
+      orchestratorRef.current?.onUnlockAnchor(token);
+    });
+  }, [clearTransitionTimer, waitTrackTransitionEnd]);
+
+  const interruptOpenThenCloseWithOrchestrator = useCallback(
+    (widthPx: number) => {
+      clearTransitionTimer();
+      const token = ++motionTokenRef.current;
+      orchestratorRef.current?.onLockAnchor(token);
+      setReaderWidth(widthPx);
+      setReaderClosing(false);
+      setReaderEntering(true);
+      setReaderOpen(false);
+      requestAnimationFrame(() => {
+        void workspaceRef.current?.offsetWidth;
+        setReaderOpen(true);
+        // 展开 80ms 后立即打断并收起
+        transitionTimerRef.current = window.setTimeout(() => {
+          setReaderEntering(false);
+          setReaderClosing(true);
+          waitTrackTransitionEnd("--workspace-reader-track", 520, () => {
+            setReaderOpen(false);
+            setReaderClosing(false);
+            orchestratorRef.current?.onUnlockAnchor(token);
+          });
+        }, 80);
+      });
+    },
+    [clearTransitionTimer, waitTrackTransitionEnd],
+  );
+
+  const toggleSidebarWithOrchestrator = useCallback(
+    (collapse: boolean) => {
+      clearTransitionTimer();
+      const token = ++motionTokenRef.current;
+      orchestratorRef.current?.onLockAnchor(token);
+      if (collapse) {
+        setSidebarEntering(false);
+        setSidebarClosing(true);
+        requestAnimationFrame(() => {
+          void workspaceRef.current?.offsetWidth;
+          setSidebarCollapsed(true);
+          waitTrackTransitionEnd("--sidebar-layout-width", 520, () => {
+            setSidebarClosing(false);
+            orchestratorRef.current?.onUnlockAnchor(token);
+          });
+        });
+      } else {
+        setSidebarClosing(false);
+        setSidebarEntering(true);
+        requestAnimationFrame(() => {
+          void workspaceRef.current?.offsetWidth;
+          setSidebarCollapsed(false);
+          waitTrackTransitionEnd("--sidebar-layout-width", 560, () => {
+            setSidebarEntering(false);
+            orchestratorRef.current?.onUnlockAnchor(token);
+          });
+        });
+      }
+    },
+    [clearTransitionTimer, waitTrackTransitionEnd],
+  );
+
+  const dragResizeWithOrchestrator = useCallback(
+    (widths: readonly number[]) => {
+      clearTransitionTimer();
+      const token = ++motionTokenRef.current;
+      orchestratorRef.current?.onLockAnchor(token);
+      setReaderEntering(false);
+      setReaderClosing(false);
+      setReaderOpen(true);
+      setReaderResizing(true);
+      return new Promise<void>(resolve => {
+        let idx = 0;
+        const step = () => {
+          if (idx >= widths.length) {
+            // 等最后一步 width 提交并完成排版后再解锁
+            requestAnimationFrame(() => {
+              setReaderResizing(false);
+              orchestratorRef.current?.onUnlockAnchor(token);
+              resolve();
+            });
+            return;
+          }
+          setReaderWidth(widths[idx]!);
+          idx += 1;
+          requestAnimationFrame(step);
+        };
+        requestAnimationFrame(step);
+      });
+    },
+    [clearTransitionTimer],
+  );
+
+  const prependOlderItems = useCallback((count: number) => {
+    setItems(prev => {
+      const older = Array.from({ length: count }, (_, i) => ({
+        id: \`msg-older-\${Date.now()}-\${i}\`,
+        turnId: \`turn-older-\${Date.now()}-\${i}\`,
+        role: i % 2 === 0 ? ("user" as const) : ("assistant" as const),
+        text: \`前插更早历史消息 #\${i + 1}：用于验证中段阅读时顶部前插 10 条历史由阅读锚点自动保持视口不动，无需估算高度差补偿。\`,
+        createdAtMs: BASE_TS - (count - i) * 60000,
+      }));
+      return [...older, ...prev];
+    });
+  }, []);
+
+  const appendStreamingChunk = useCallback((chunkText: string) => {
+    setItems(prev => {
+      if (prev.length === 0) return prev;
+      const last = prev[prev.length - 1]!;
+      const updated = {
+        ...last,
+        streaming: true,
+        text: \`\${last.text || ""}\${chunkText}\`,
+      };
+      return [...prev.slice(0, -1), updated];
+    });
+  }, []);
+
+  const triggerDelayedImageSwap = useCallback((slotTag: string) => {
+    setItems(prev =>
+      prev.map(item =>
+        item.id === "msg-image-delayed-21"
+          ? {
+              ...item,
+              media: [
+                {
+                  id: \`fixture-img-delayed-\${slotTag}\`,
+                  kind: "image",
+                  url: \`/__delayed-fixture-image.png?slot=\${slotTag}\`,
+                  alt: "延迟图片样本",
+                  name: "delayed.png",
+                  width: 320,
+                  height: 180,
+                },
+              ],
+            }
+          : item,
+      ),
+    );
+  }, []);
+
+  useEffect(() => {
+    const onError = (ev: ErrorEvent) => {
+      const msg = ev.message || "error";
+      if (msg.includes("ResizeObserver loop")) return;
+      runtimeErrorsRef.current.push(msg);
+    };
+    const onRejection = (ev: PromiseRejectionEvent) => runtimeErrorsRef.current.push(String(ev.reason));
+    window.addEventListener("error", onError);
+    window.addEventListener("unhandledrejection", onRejection);
+
+    (window as any).__t1 = {
+      openReaderAnimated,
+      closeReaderAnimated,
+      openReaderWithOrchestrator,
+      closeReaderWithOrchestrator,
+      interruptOpenThenCloseWithOrchestrator,
+      toggleSidebarWithOrchestrator,
+      dragResizeWithOrchestrator,
+      prependOlderItems,
+      appendStreamingChunk,
+      triggerDelayedImageSwap,
+      setReaderImmediate,
+      setReaderWidth,
+      setReaderResizing,
+      setSidebarCollapsed,
+      setSidebarEntering,
+      setSidebarClosing,
+      setItems,
+      setIsStreaming,
+      resetFixture: () => {
+        setIsStreaming(false);
+        setSidebarCollapsed(false);
+        setSidebarEntering(false);
+        setSidebarClosing(false);
+        setReaderResizing(false);
+        setItems(buildInitialFixtureItems());
+      },
+      getScrollAnchor: () => scrollAnchorRef.current,
+      getRuntimeErrors: () => [...runtimeErrorsRef.current],
+    };
+    return () => {
+      clearTransitionTimer();
+      orchestratorRef.current?.dispose();
+      window.removeEventListener("error", onError);
+      window.removeEventListener("unhandledrejection", onRejection);
+    };
+  }, [
+    appendStreamingChunk,
+    clearTransitionTimer,
+    closeReaderAnimated,
+    closeReaderWithOrchestrator,
+    dragResizeWithOrchestrator,
+    interruptOpenThenCloseWithOrchestrator,
+    openReaderAnimated,
+    openReaderWithOrchestrator,
+    prependOlderItems,
+    setReaderImmediate,
+    toggleSidebarWithOrchestrator,
+    triggerDelayedImageSwap,
+  ]);
+
+  const workspaceClassName = [
+    "workspace workspace-desktop-grid relative min-h-0 min-w-0 flex-1 overflow-hidden flex",
+    sidebarCollapsed ? "sidebar-collapsed" : "",
+    sidebarEntering ? "sidebar-entering" : "",
+    sidebarClosing ? "sidebar-closing" : "",
+    readerOpen ? "workspace-reader-open" : "",
+    readerEntering ? "workspace-reader-entering" : "",
+    readerClosing ? "workspace-reader-closing" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  return (
+    <TooltipProvider>
+      <div
+        id="t1-shell"
+        style={
+          {
+            width: "100vw",
+            height: "100vh",
+            display: "flex",
+            overflow: "hidden",
+            "--main-nav-width": "52px",
+            "--workspace-viewport-width": "100vw",
+          } as React.CSSProperties
+        }
+      >
+        <nav
+          data-slot="main-nav"
+          style={{ width: 52, flexShrink: 0, borderRight: "1px solid var(--line, #2a2a2a)", background: "var(--side, #181818)" }}
+        />
+        <div
+          ref={workspaceRef}
+          className={workspaceClassName}
+          data-reader-resizing={readerResizing ? "true" : undefined}
+          style={
+            {
+              "--workspace-reader-width": \`\${readerWidth}px\`,
+              "--sidebar-expanded-width": "280px",
+            } as React.CSSProperties
+          }
+        >
+          <aside
+            data-slot="desktop-sidebar-column"
+            style={{
+              minWidth: 0,
+              overflow: "hidden",
+              borderRight: "1px solid var(--line, #2a2a2a)",
+              background: "var(--side, #181818)",
+            }}
+          />
+          <main className="conversation flex min-h-0 min-w-0 flex-col overflow-hidden">
+            <ConversationPane
+              pane={pane}
+              items={items}
+              isStreaming={isStreaming}
+              confirmedRunning={isStreaming}
+              scrollAnchorRef={ctrl => {
+                scrollAnchorRef.current = ctrl;
+              }}
+              className="min-h-0 min-w-0 flex-1"
+            />
+          </main>
+          <section
+            className="workspace-reader min-w-0"
+            style={{
+              borderLeft: "1px solid var(--line, #2a2a2a)",
+              background: "var(--side, #181818)",
+              overflow: "hidden",
+            }}
+          >
+            <div className="workspace-reader-toolbar" style={{ padding: 12, fontSize: 13 }}>
+              右侧标签面板
+            </div>
+          </section>
+        </div>
+      </div>
+    </TooltipProvider>
+  );
+}
+
+const stage = document.getElementById("stage");
+if (stage) {
+  createRoot(stage).render(<TranscriptInvariantsApp />);
+}
+`;
+
+async function buildTranscriptFixtureRoutes() {
+  const result = await build({
+    root: WORKSPACE_ROOT,
+    configFile: false,
+    logLevel: "error",
+    plugins: [
+      {
+        name: "virtual-transcript-layout-invariants-entry",
+        resolveId(id) {
+          if (id === VIRTUAL_ENTRY_ID) return VIRTUAL_ENTRY_ID;
+          return null;
+        },
+        load(id) {
+          if (id === VIRTUAL_ENTRY_ID) return VIRTUAL_ENTRY_CODE;
+          return null;
+        },
+      },
+      react(),
+      tailwindcss(),
+    ],
+    resolve: {
+      alias: [
+        { find: "@", replacement: path.join(WORKSPACE_ROOT, "src") },
+        { find: /^@elves\/ui\/styles\/(.*)$/, replacement: `${path.join(UI_SRC_ROOT, "styles")}/$1` },
+        { find: /^@elves\/ui\/lib\/(.*)$/, replacement: `${path.join(UI_SRC_ROOT, "lib")}/$1` },
+        { find: "@elves/ui", replacement: path.join(UI_SRC_ROOT, "index.ts") },
+      ],
+    },
+    define: { "process.env.NODE_ENV": JSON.stringify("development") },
+    build: {
+      write: false,
+      minify: false,
+      cssCodeSplit: false,
+      rolldownOptions: {
+        input: VIRTUAL_ENTRY_ID,
+        output: {
+          format: "es",
+          entryFileNames: "t1-fixture.js",
+          assetFileNames: assetInfo => (assetInfo.names?.some(name => name.endsWith(".css")) ? "t1-fixture.css" : "assets/[name]-[hash][extname]"),
+        },
+      },
+    },
+  });
+
+  const outputs = Array.isArray(result) ? result.flatMap(item => item.output) : result.output;
+  const routes = Object.create(null);
+  let hasCss = false;
+  for (const file of outputs) {
+    if (file.fileName === "t1-fixture.css") hasCss = true;
+    const contentType = DEFAULT_HARNESS_MIME_TYPES[path.extname(file.fileName)] ?? "application/octet-stream";
+    routes[`/${file.fileName}`] = { contentType, body: file.type === "chunk" ? file.code : file.source };
+  }
+  const html = `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="/style.css">
+  ${hasCss ? '<link rel="stylesheet" href="/t1-fixture.css">' : ""}
+</head>
+<body style="margin:0;overflow:hidden;background:var(--bg,#111);color:var(--fg,#eee);">
+  <div id="stage"></div>
+  <script type="module" src="/t1-fixture.js"></script>
+</body>
+</html>`;
+  routes["/__t1-transcript-layout.html"] = { contentType: "text/html; charset=utf-8", body: html };
+  return routes;
+}
+
+async function startFixtureServer(routes) {
+  const server = http.createServer(async (req, res) => {
+    const urlPath = (req.url || "/").split("?")[0];
+    if (urlPath === "/__instant-fixture-image.png") {
+      res.writeHead(200, { "content-type": "image/png", "cache-control": "no-store" });
+      res.end(ONE_BY_ONE_PNG_BUF);
+      return;
+    }
+    if (urlPath === "/__delayed-fixture-image.png") {
+      setTimeout(() => {
+        res.writeHead(200, { "content-type": "image/png", "cache-control": "no-store" });
+        res.end(ONE_BY_ONE_PNG_BUF);
+      }, 300);
+      return;
+    }
+    const entry = routes[urlPath];
+    if (entry) {
+      res.writeHead(200, { "content-type": entry.contentType });
+      res.end(entry.body);
+      return;
+    }
+    await serveHarnessStaticAsset(res, urlPath, { assetRoot: HARNESS_ROOT });
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    close: () => new Promise(resolve => server.close(resolve)),
+  };
+}
+
+// 注入页面内双采样探针：S1（每帧 rAF）与 S2（在正文挂载后创建的最后 ResizeObserver）
+const INSTALL_PROBE_EXPR = `(() => {
+  if (window.__t1Probe) return true;
+  window.__t1Probe = {
+    active: false,
+    rafId: 0,
+    ro: null,
+    mode: "follow",
+    useCenterAnchor: false,
+    anchorRowId: null,
+    anchorInitialTopOffset: 0,
+    centerNode: null,
+    centerOffset: 0,
+    centerInitialY: 0,
+    stats: null,
+    getScrollEl() {
+      return document.querySelector(".conversation-messages-scroller--main");
+    },
+    getListEl() {
+      return document.querySelector('[data-role="virtual-transcript-list"]');
+    },
+    captureCenterTextNode() {
+      const scroller = this.getScrollEl();
+      const list = this.getListEl();
+      if (!scroller || !list) return null;
+      const sr = scroller.getBoundingClientRect();
+      const lr = list.getBoundingClientRect();
+      const cy = sr.top + sr.height / 2;
+      for (const dy of [0, -10, 10, -24, 24, -44, 44]) {
+        const y = Math.min(sr.bottom - 4, Math.max(sr.top + 4, cy + dy));
+        for (const xr of [0.5, 0.35, 0.65, 0.2, 0.8, 0.1]) {
+          const x = lr.left + lr.width * xr;
+          let node = null;
+          let offset = 0;
+          if (typeof document.caretPositionFromPoint === "function") {
+            const pos = document.caretPositionFromPoint(x, y);
+            if (pos && pos.offsetNode) { node = pos.offsetNode; offset = pos.offset; }
+          } else if (typeof document.caretRangeFromPoint === "function") {
+            const rng = document.caretRangeFromPoint(x, y);
+            if (rng && rng.startContainer) { node = rng.startContainer; offset = rng.startOffset; }
+          }
+          if (node && node.nodeType === 3 && list.contains(node) && node.textContent && node.textContent.trim()) {
+            const range = document.createRange();
+            const start = Math.min(Math.max(0, offset), Math.max(0, node.length - 1));
+            range.setStart(node, start);
+            range.setEnd(node, Math.min(start + 1, node.length));
+            const r = range.getBoundingClientRect();
+            if (r && r.height > 0 && r.bottom > sr.top && r.top < sr.bottom) {
+              return { node, offset: start, initialY: (r.top + r.bottom) / 2 - sr.top };
+            }
+          }
+        }
+      }
+      return null;
+    },
+    captureReadingRowAnchor() {
+      const scroller = this.getScrollEl();
+      const list = this.getListEl();
+      if (!scroller || !list) return null;
+      const sr = scroller.getBoundingClientRect();
+      const rows = Array.from(list.querySelectorAll(":scope > [data-index]"))
+        .map(el => ({ el, idx: Number(el.getAttribute("data-index")), rect: el.getBoundingClientRect() }))
+        .sort((a, b) => a.idx - b.idx);
+      for (const row of rows) {
+        if (row.rect.bottom > sr.top + 0.5) {
+          return {
+            rowId: row.el.getAttribute("data-row-id"),
+            topOffset: row.rect.top - sr.top,
+          };
+        }
+      }
+      return null;
+    },
+    sample(source) {
+      if (!this.active || !this.stats) return;
+      const scroller = this.getScrollEl();
+      const list = this.getListEl();
+      if (!scroller || !list) return;
+      const sr = scroller.getBoundingClientRect();
+      const rows = Array.from(list.querySelectorAll(":scope > [data-index]"))
+        .map(el => ({
+          el,
+          idx: Number(el.getAttribute("data-index")),
+          rowId: el.getAttribute("data-row-id"),
+          rect: el.getBoundingClientRect(),
+        }))
+        .sort((a, b) => a.idx - b.idx);
+
+      const viewTop = sr.top - 200;
+      const viewBottom = sr.bottom + 200;
+      const intersects = r => r.bottom >= viewTop && r.top <= viewBottom;
+
+      for (let i = 0; i < rows.length - 1; i += 1) {
+        const prev = rows[i];
+        const next = rows[i + 1];
+        if (next.idx !== prev.idx + 1) continue;
+        if (!intersects(prev.rect) && !intersects(next.rect)) continue;
+        const signedGap = next.rect.top - prev.rect.bottom;
+        const absGap = Math.abs(signedGap);
+        if (absGap > this.stats.maxAbsGap) {
+          this.stats.maxAbsGap = absGap;
+          this.stats.worstGap = {
+            source,
+            signedGap: Number(signedGap.toFixed(2)),
+            prevIdx: prev.idx,
+            nextIdx: next.idx,
+            prevRowId: prev.rowId,
+            nextRowId: next.rowId,
+            scrollerWidth: Math.round(sr.width),
+          };
+        }
+      }
+
+      if (this.mode === "reading") {
+        let drift = null;
+        if (this.useCenterAnchor && this.centerNode && this.centerNode.isConnected) {
+          const range = document.createRange();
+          const start = Math.min(this.centerOffset, Math.max(0, this.centerNode.length - 1));
+          range.setStart(this.centerNode, start);
+          range.setEnd(this.centerNode, Math.min(start + 1, this.centerNode.length));
+          const r = range.getBoundingClientRect();
+          if (r && r.height > 0) {
+            const curY = (r.top + r.bottom) / 2 - sr.top;
+            drift = Math.abs(curY - this.centerInitialY);
+          }
+        } else if (this.anchorRowId) {
+          const anchorEl = list.querySelector(':scope > [data-row-id="' + this.anchorRowId + '"]');
+          if (anchorEl) {
+            drift = Math.abs((anchorEl.getBoundingClientRect().top - sr.top) - this.anchorInitialTopOffset);
+          }
+        }
+        if (drift !== null) {
+          // S2（最后创建的 ResizeObserver）位于执行器 RO 之后、浏览器绘制之前，代表实际绘制到屏幕上的锚点误差；
+          // S1（rAF）位于 CSS 过渡推进之后、ResizeObserver 之前，此处单独记录预 RO 参考值。
+          if (source === "ro") {
+            if (drift > this.stats.maxAnchorDrift) {
+              this.stats.maxAnchorDrift = Number(drift.toFixed(2));
+            }
+          } else if (drift > this.stats.s1PreRoAnchorDrift) {
+            this.stats.s1PreRoAnchorDrift = Number(drift.toFixed(2));
+          }
+        }
+      }
+
+      if (this.mode === "follow") {
+        const dist = Math.max(0, scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop);
+        if (source === "ro") {
+          if (dist > this.stats.maxBottomDist) {
+            this.stats.maxBottomDist = Number(dist.toFixed(2));
+          }
+        } else if (dist > this.stats.s1PreRoBottomDist) {
+          this.stats.s1PreRoBottomDist = Number(dist.toFixed(2));
+        }
+      }
+
+      if (source === "raf") {
+        this.stats.rafFrames += 1;
+        this.stats.widthsSeen.add(Math.round(sr.width));
+      } else {
+        this.stats.roSamples += 1;
+      }
+    },
+    start(options) {
+      this.stop();
+      this.mode = options.mode;
+      this.useCenterAnchor = Boolean(options.useCenterAnchor);
+      this.stats = {
+        rafFrames: 0,
+        roSamples: 0,
+        maxAbsGap: 0,
+        worstGap: null,
+        maxAnchorDrift: 0,
+        s1PreRoAnchorDrift: 0,
+        maxBottomDist: 0,
+        s1PreRoBottomDist: 0,
+        widthsSeen: new Set(),
+      };
+      this.anchorRowId = null;
+      this.anchorInitialTopOffset = 0;
+      this.centerNode = null;
+      this.centerOffset = 0;
+      this.centerInitialY = 0;
+      if (this.mode === "reading") {
+        if (this.useCenterAnchor) {
+          const capCenter = this.captureCenterTextNode();
+          if (capCenter) {
+            this.centerNode = capCenter.node;
+            this.centerOffset = capCenter.offset;
+            this.centerInitialY = capCenter.initialY;
+          }
+        }
+        const cap = this.captureReadingRowAnchor();
+        this.anchorRowId = cap ? cap.rowId : null;
+        this.anchorInitialTopOffset = cap ? cap.topOffset : 0;
+      }
+      const scroller = this.getScrollEl();
+      const list = this.getListEl();
+      this.active = true;
+      // S2：在正文挂载之后创建的最后 ResizeObserver
+      this.ro = new ResizeObserver(() => {
+        this.sample("ro");
+      });
+      if (list) this.ro.observe(list);
+      if (scroller) this.ro.observe(scroller);
+      const tick = () => {
+        if (!this.active) return;
+        this.sample("raf");
+        this.rafId = requestAnimationFrame(tick);
+      };
+      this.rafId = requestAnimationFrame(tick);
+    },
+    stop() {
+      this.active = false;
+      if (this.rafId) {
+        cancelAnimationFrame(this.rafId);
+        this.rafId = 0;
+      }
+      if (this.ro) {
+        this.ro.disconnect();
+        this.ro = null;
+      }
+      const scroller = this.getScrollEl();
+      const list = this.getListEl();
+      const finalBottomDist = scroller
+        ? Number(Math.max(0, scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop).toFixed(2))
+        : 0;
+      let finalAnchorDrift = 0;
+      if (this.mode === "reading" && scroller && list) {
+        const sr = scroller.getBoundingClientRect();
+        if (this.useCenterAnchor && this.centerNode && this.centerNode.isConnected) {
+          const range = document.createRange();
+          const start = Math.min(this.centerOffset, Math.max(0, this.centerNode.length - 1));
+          range.setStart(this.centerNode, start);
+          range.setEnd(this.centerNode, Math.min(start + 1, this.centerNode.length));
+          const r = range.getBoundingClientRect();
+          if (r && r.height > 0) {
+            finalAnchorDrift = Number(Math.abs((r.top + r.bottom) / 2 - sr.top - this.centerInitialY).toFixed(2));
+          }
+        } else if (this.anchorRowId) {
+          const anchorEl = list.querySelector(':scope > [data-row-id="' + this.anchorRowId + '"]');
+          if (anchorEl) {
+            finalAnchorDrift = Number(Math.abs((anchorEl.getBoundingClientRect().top - sr.top) - this.anchorInitialTopOffset).toFixed(2));
+          }
+        }
+      }
+      const residualFrozen = document.querySelectorAll(
+        ".layout-motion-freeze-offscreen, .layout-motion-visible, [data-layout-motion-frozen]"
+      ).length;
+      if (!this.stats) return null;
+      const out = {
+        rafFrames: this.stats.rafFrames,
+        roSamples: this.stats.roSamples,
+        maxAbsGap: Number(this.stats.maxAbsGap.toFixed(2)),
+        worstGap: this.stats.worstGap,
+        maxAnchorDrift: Number(Math.max(this.stats.maxAnchorDrift, finalAnchorDrift).toFixed(2)),
+        finalAnchorDrift,
+        s1PreRoAnchorDrift: this.stats.s1PreRoAnchorDrift,
+        maxBottomDist: Number(Math.max(this.stats.maxBottomDist, finalBottomDist).toFixed(2)),
+        finalBottomDist,
+        s1PreRoBottomDist: this.stats.s1PreRoBottomDist,
+        distinctWidths: this.stats.widthsSeen.size,
+        residualFrozen,
+      };
+      this.stats = null;
+      return out;
+    },
+  };
+  return true;
+})()`;
+
+test("T1 长期浏览器不变式验证：主会话正常流排版与滚动锚定全场景（A～K）", async t => {
+  const executable = await findHeadlessBrowserExecutable();
+  if (!executable) {
+    t.skip("本机未检测到 Chromium/Edge，跳过 T1 浏览器验证");
+    return;
+  }
+
+  const routes = await buildTranscriptFixtureRoutes();
+  const server = await startFixtureServer(routes);
+  let browser = null;
+  let cdp = null;
+  const consoleErrors = [];
+
+  try {
+    browser = await launchHeadlessBrowserProcess({
+      executablePath: executable,
+      prefix: "elves-t1-layout-",
+      windowSize: "1920,960",
+    });
+    cdp = new CdpClient(browser.pageWsUrl);
+    await cdp.send("Page.enable");
+    await cdp.send("Runtime.enable");
+    await cdp.send("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-reduced-motion", value: "no-preference" }],
+    });
+    cdp.on("Runtime.consoleAPICalled", params => {
+      if (params.type === "error") {
+        const text = (params.args || []).map(a => a.value ?? a.description ?? "").join(" ");
+        consoleErrors.push(text);
+      }
+    });
+
+    await cdp.navigateAndWaitLoad(`${server.baseUrl}/__t1-transcript-layout.html`);
+    await waitForPageCondition(cdp, `document.querySelectorAll('[data-role="virtual-transcript-list"] > [data-index]').length >= 6`, { timeoutMs: 8000 });
+    // 等待延迟 300ms 首屏图片完成，确保进入场景前首屏处于稳态
+    await new Promise(resolve => setTimeout(resolve, 450));
+    await cdp.eval(INSTALL_PROBE_EXPR);
+
+    const setViewport = async (width, height) => {
+      await cdp.send("Emulation.setDeviceMetricsOverride", {
+        width,
+        height,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+      await new Promise(resolve => setTimeout(resolve, 120));
+    };
+
+    const waitFrames = async count => {
+      await cdp.eval(
+        `new Promise(resolve => { let n = ${count}; const step = () => { if (--n <= 0) resolve(true); else requestAnimationFrame(step); }; requestAnimationFrame(step); })`,
+      );
+    };
+
+    const prepareMode = async mode => {
+      if (mode === "follow") {
+        await cdp.eval(`(() => {
+          const s = document.querySelector(".conversation-messages-scroller--main");
+          if (s) {
+            s.scrollTop = s.scrollHeight;
+            s.dispatchEvent(new Event("scroll", { bubbles: false }));
+          }
+          const ctrl = window.__t1.getScrollAnchor();
+          if (ctrl && typeof ctrl.jumpToBottom === "function") {
+            ctrl.jumpToBottom();
+          }
+        })()`);
+        await waitFrames(4);
+      } else {
+        // 中段阅读：使用多步逼近滚到第 18 条（已编辑文件卡片）位于视口中段，
+        // 确保第 17 条（5 列宽表格长回复）、第 18 条（已编辑文件卡片）和第 19 条（活动分组）全部在视口内。
+        await cdp.eval(`(async () => {
+          const s = document.querySelector(".conversation-messages-scroller--main");
+          if (!s) return;
+          const wait = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+          s.scrollTop = Math.round(s.scrollHeight * 0.42);
+          s.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true, cancelable: true }));
+          s.dispatchEvent(new Event("scroll", { bubbles: false }));
+          await wait();
+          for (let attempt = 0; attempt < 6; attempt += 1) {
+            const target = document.querySelector('[data-row-id="msg-edited-files-18"]');
+            if (target) {
+              const sr = s.getBoundingClientRect();
+              const tr = target.getBoundingClientRect();
+              const delta = (tr.top - sr.top) - 260;
+              if (Math.abs(delta) <= 4) break;
+              s.scrollTop = Math.max(0, s.scrollTop + delta);
+              s.dispatchEvent(new Event("scroll", { bubbles: false }));
+              await wait();
+            } else {
+              const rows = Array.from(document.querySelectorAll('[data-role="virtual-transcript-list"] > [data-index]'))
+                .map(el => Number(el.getAttribute("data-index")))
+                .filter(Number.isFinite);
+              const mid = rows.length ? rows[Math.floor(rows.length / 2)] : 0;
+              s.scrollTop = Math.max(0, s.scrollTop + (mid < 18 ? 600 : -600));
+              s.dispatchEvent(new Event("scroll", { bubbles: false }));
+              await wait();
+            }
+          }
+          // 等待布局稳态后再发一次非程序滚动，确保执行器与探针在完全相同的稳态帧捕获同一个首可见行
+          await wait();
+          s.dispatchEvent(new WheelEvent("wheel", { deltaY: -10, bubbles: true, cancelable: true }));
+          s.dispatchEvent(new Event("scroll", { bubbles: false }));
+        })()`);
+        await waitFrames(2);
+      }
+    };
+
+    const assertMotionMetrics = (label, mode, report, requireFrames = true) => {
+      console.log(`[T1] ${label}: ${JSON.stringify(report)}`);
+      if (requireFrames) {
+        assert.ok(report.rafFrames >= 5, `${label} 动画至少需采到 5 帧，实测 ${report.rafFrames}`);
+      }
+      assert.equal(report.residualFrozen, 0, `${label} 结束后不得残留冻结类`);
+      assert.ok(report.maxAbsGap <= 0.5, `${label} 相邻行间距绝对值必须 <= 0.5px，实测 ${report.maxAbsGap}px (${JSON.stringify(report.worstGap)})`);
+      if (mode === "reading") {
+        assert.ok(report.maxAnchorDrift < 2, `${label} 阅读锚点漂移必须 < 2px，实测 ${report.maxAnchorDrift}px`);
+      } else {
+        assert.ok(report.maxBottomDist <= 1, `${label} 跟随模式离底距离必须 <= 1px，实测 ${report.maxBottomDist}px`);
+      }
+    };
+
+    const runAnimationScenario = async ({ label, viewportWidth, panelWidth, action, mode, orchestrated = false }) => {
+      await setViewport(viewportWidth, 960);
+      await cdp.send("Emulation.setCPUThrottlingRate", { rate: 1 });
+      await cdp.eval(`window.__t1.setReaderImmediate(${action === "close"}, ${panelWidth})`);
+      await waitFrames(4);
+      await prepareMode(mode);
+
+      await cdp.send("Emulation.setCPUThrottlingRate", { rate: 4 });
+      await cdp.eval(`window.__t1Probe.start(${JSON.stringify({ mode, useCenterAnchor: orchestrated && mode === "reading" })})`);
+      if (orchestrated) {
+        const waitMs = action === "open" ? 680 : action === "close" ? 620 : 760;
+        const call =
+          action === "open"
+            ? `window.__t1.openReaderWithOrchestrator(${panelWidth})`
+            : action === "close"
+              ? `window.__t1.closeReaderWithOrchestrator()`
+              : `window.__t1.interruptOpenThenCloseWithOrchestrator(${panelWidth})`;
+        await cdp.eval(call);
+        await new Promise(resolve => setTimeout(resolve, waitMs));
+      } else {
+        await cdp.eval(action === "open" ? `window.__t1.openReaderAnimated(${panelWidth})` : `window.__t1.closeReaderAnimated()`);
+        await new Promise(resolve => setTimeout(resolve, 680));
+      }
+      await waitFrames(4);
+      const report = await cdp.eval(`window.__t1Probe.stop()`);
+      await cdp.send("Emulation.setCPUThrottlingRate", { rate: 1 });
+      assertMotionMetrics(label, mode, report, true);
+    };
+
+    await t.test("场景 A（1920/880，跟随）：展开标签栏", async () => {
+      await runAnimationScenario({ label: "A-1920-follow", viewportWidth: 1920, panelWidth: 880, action: "open", mode: "follow" });
+    });
+
+    await t.test("场景 A（1280/480，跟随）：展开标签栏", async () => {
+      await runAnimationScenario({ label: "A-1280-follow", viewportWidth: 1280, panelWidth: 480, action: "open", mode: "follow" });
+    });
+
+    await t.test("场景 B（1920/880，中段阅读）：展开标签栏", async () => {
+      await runAnimationScenario({ label: "B-1920-reading", viewportWidth: 1920, panelWidth: 880, action: "open", mode: "reading" });
+    });
+
+    await t.test("场景 B（1280/480，中段阅读）：展开标签栏", async () => {
+      await runAnimationScenario({ label: "B-1280-reading", viewportWidth: 1280, panelWidth: 480, action: "open", mode: "reading" });
+    });
+
+    await t.test("场景 C（1920/880，跟随）：收起标签栏", async () => {
+      await runAnimationScenario({ label: "C-1920-follow", viewportWidth: 1920, panelWidth: 880, action: "close", mode: "follow" });
+    });
+
+    await t.test("场景 C（1920/880，中段阅读）：收起标签栏", async () => {
+      await runAnimationScenario({ label: "C-1920-reading", viewportWidth: 1920, panelWidth: 880, action: "close", mode: "reading" });
+    });
+
+    await t.test("场景 C（1280/480，跟随）：收起标签栏", async () => {
+      await runAnimationScenario({ label: "C-1280-follow", viewportWidth: 1280, panelWidth: 480, action: "close", mode: "follow" });
+    });
+
+    await t.test("场景 C（1280/480，中段阅读）：收起标签栏", async () => {
+      await runAnimationScenario({ label: "C-1280-reading", viewportWidth: 1280, panelWidth: 480, action: "close", mode: "reading" });
+    });
+
+    for (const mode of ["follow", "reading"]) {
+      await t.test(`场景 G（${mode === "follow" ? "跟随" : "中段阅读"}）：可见行展开/收起活动分组与已编辑文件卡片`, async () => {
+        await setViewport(1280, 960);
+        await cdp.eval(`window.__t1.setReaderImmediate(false, 480)`);
+        await waitFrames(4);
+        await prepareMode(mode);
+        await cdp.eval(`window.__t1Probe.start(${JSON.stringify({ mode })})`);
+        const clicked = await cdp.eval(`(async () => {
+          const wait = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const scroller = document.querySelector(".conversation-messages-scroller--main");
+          const sr = scroller.getBoundingClientRect();
+          const pickVisible = selector => {
+            const list = Array.from(document.querySelectorAll(selector));
+            return list.find(el => {
+              const r = el.getBoundingClientRect();
+              return r.height > 0 && r.bottom >= sr.top && r.top <= sr.bottom;
+            }) || null;
+          };
+          const activitySummary = pickVisible(".activity-summary");
+          const editedToggle = pickVisible('[data-role="edited-files-toggle-more"]');
+          const ops = { activity: Boolean(activitySummary), edited: Boolean(editedToggle) };
+          if (activitySummary) {
+            activitySummary.click();
+            await wait();
+            activitySummary.click();
+            await wait();
+          }
+          if (editedToggle) {
+            editedToggle.click();
+            await wait();
+            editedToggle.click();
+            await wait();
+          }
+          return ops;
+        })()`);
+        await waitFrames(3);
+        const report = await cdp.eval(`window.__t1Probe.stop()`);
+        console.log(`[T1] G-${mode}: ${JSON.stringify({ clicked, ...report })}`);
+        assert.equal(clicked.activity, true, `G-${mode} 视口内应能点击活动分组`);
+        assert.equal(clicked.edited, true, `G-${mode} 视口内应能点击已编辑文件展开/收起`);
+        assert.equal(report.residualFrozen, 0, `G-${mode} 结束后不得残留冻结类`);
+        assert.ok(report.maxAbsGap <= 0.5, `G-${mode} 相邻行间距绝对值必须 <= 0.5px，实测 ${report.maxAbsGap}px (${JSON.stringify(report.worstGap)})`);
+        if (mode === "follow") {
+          assert.ok(report.maxBottomDist <= 1, `G-${mode} 跟随离底距离必须 <= 1px，实测 ${report.maxBottomDist}px`);
+        }
+      });
+    }
+
+    await t.test("场景 A2（经协调器，1920/880 与 1280/480，跟随）：展开标签栏", async () => {
+      await runAnimationScenario({ label: "A2-1920-follow", viewportWidth: 1920, panelWidth: 880, action: "open", mode: "follow", orchestrated: true });
+      await runAnimationScenario({ label: "A2-1280-follow", viewportWidth: 1280, panelWidth: 480, action: "open", mode: "follow", orchestrated: true });
+    });
+
+    await t.test("场景 B2（经协调器，1920/880 与 1280/480，中段阅读）：展开标签栏", async () => {
+      await runAnimationScenario({ label: "B2-1920-reading", viewportWidth: 1920, panelWidth: 880, action: "open", mode: "reading", orchestrated: true });
+      await runAnimationScenario({ label: "B2-1280-reading", viewportWidth: 1280, panelWidth: 480, action: "open", mode: "reading", orchestrated: true });
+    });
+
+    await t.test("场景 C2（经协调器，1920/880 与 1280/480，跟随与中段阅读各一次）：收起标签栏", async () => {
+      await runAnimationScenario({ label: "C2-1920-follow", viewportWidth: 1920, panelWidth: 880, action: "close", mode: "follow", orchestrated: true });
+      await runAnimationScenario({ label: "C2-1920-reading", viewportWidth: 1920, panelWidth: 880, action: "close", mode: "reading", orchestrated: true });
+      await runAnimationScenario({ label: "C2-1280-follow", viewportWidth: 1280, panelWidth: 480, action: "close", mode: "follow", orchestrated: true });
+      await runAnimationScenario({ label: "C2-1280-reading", viewportWidth: 1280, panelWidth: 480, action: "close", mode: "reading", orchestrated: true });
+    });
+
+    await t.test("场景 D（经协调器，中段阅读）：展开 80ms 后立即收起", async () => {
+      await runAnimationScenario({ label: "D-1920-interrupt", viewportWidth: 1920, panelWidth: 880, action: "interrupt", mode: "reading", orchestrated: true });
+    });
+
+    await t.test("场景 E（经协调器，中段阅读）：拖拽调宽逐帧 20 步无过渡", async () => {
+      await setViewport(1920, 960);
+      await cdp.eval(`window.__t1.setReaderImmediate(true, 480)`);
+      await waitFrames(4);
+      await prepareMode("reading");
+      await cdp.send("Emulation.setCPUThrottlingRate", { rate: 4 });
+      await cdp.eval(`window.__t1Probe.start({ mode: "reading", useCenterAnchor: true })`);
+      const steps = Array.from({ length: 20 }, (_, i) => 480 + (i + 1) * 20);
+      await cdp.eval(`window.__t1.dragResizeWithOrchestrator(${JSON.stringify(steps)})`);
+      await waitFrames(4);
+      const report = await cdp.eval(`window.__t1Probe.stop()`);
+      await cdp.send("Emulation.setCPUThrottlingRate", { rate: 1 });
+      console.log(`[T1] E-drag-20steps: ${JSON.stringify(report)}`);
+      assert.ok(report.rafFrames >= 5, `E 拖拽至少需采到 5 帧，实测 ${report.rafFrames}`);
+      assert.equal(report.residualFrozen, 0, "E 结束后不得残留冻结类");
+      assert.ok(report.maxAbsGap <= 0.5, `E 相邻行间距绝对值必须 <= 0.5px，实测 ${report.maxAbsGap}px (${JSON.stringify(report.worstGap)})`);
+      assert.ok(report.maxAnchorDrift < 2, `E 中心阅读锚点漂移必须 < 2px，实测 ${report.maxAnchorDrift}px`);
+    });
+
+    await t.test("场景 F（经协调器，中段阅读）：左侧栏收起后再展开", async () => {
+      await setViewport(1280, 960);
+      await cdp.eval(`window.__t1.setReaderImmediate(true, 420)`);
+      await waitFrames(4);
+      await prepareMode("reading");
+      await cdp.send("Emulation.setCPUThrottlingRate", { rate: 4 });
+      await cdp.eval(`window.__t1Probe.start({ mode: "reading", useCenterAnchor: true })`);
+      await cdp.eval(`window.__t1.toggleSidebarWithOrchestrator(true)`);
+      await new Promise(resolve => setTimeout(resolve, 460));
+      await cdp.eval(`window.__t1.toggleSidebarWithOrchestrator(false)`);
+      await new Promise(resolve => setTimeout(resolve, 560));
+      await waitFrames(4);
+      const report = await cdp.eval(`window.__t1Probe.stop()`);
+      await cdp.send("Emulation.setCPUThrottlingRate", { rate: 1 });
+      console.log(`[T1] F-sidebar-toggle: ${JSON.stringify(report)}`);
+      assert.ok(report.rafFrames >= 5, `F 左侧栏推栏至少需采到 5 帧，实测 ${report.rafFrames}`);
+      assert.equal(report.residualFrozen, 0, "F 结束后不得残留冻结类");
+      assert.ok(report.maxAbsGap <= 0.5, `F 相邻行间距绝对值必须 <= 0.5px，实测 ${report.maxAbsGap}px (${JSON.stringify(report.worstGap)})`);
+      assert.ok(report.maxAnchorDrift < 2, `F 中心阅读锚点漂移必须 < 2px，实测 ${report.maxAnchorDrift}px`);
+    });
+
+    await t.test("场景 H（中段阅读）：可见行里的图片延迟 300ms 加载完成", async () => {
+      await setViewport(1280, 960);
+      await cdp.eval(`window.__t1.setReaderImmediate(false, 480)`);
+      await waitFrames(3);
+      // 滚到第 21 条延迟图片行可见
+      await cdp.eval(`(async () => {
+        const s = document.querySelector(".conversation-messages-scroller--main");
+        const wait = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+        s.scrollTop = Math.round(s.scrollHeight * 0.45);
+        s.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true, cancelable: true }));
+        s.dispatchEvent(new Event("scroll", { bubbles: false }));
+        await wait();
+        for (let attempt = 0; attempt < 6; attempt += 1) {
+          const target = document.querySelector('[data-row-id="msg-image-delayed-21"]');
+          if (target) {
+            const sr = s.getBoundingClientRect();
+            const tr = target.getBoundingClientRect();
+            const delta = (tr.top - sr.top) - 320;
+            if (Math.abs(delta) <= 4) break;
+            s.scrollTop = Math.max(0, s.scrollTop + delta);
+            s.dispatchEvent(new Event("scroll", { bubbles: false }));
+            await wait();
+          } else {
+            s.scrollTop = Math.max(0, s.scrollTop + 400);
+            s.dispatchEvent(new Event("scroll", { bubbles: false }));
+            await wait();
+          }
+        }
+        await wait();
+        s.dispatchEvent(new WheelEvent("wheel", { deltaY: -10, bubbles: true, cancelable: true }));
+        s.dispatchEvent(new Event("scroll", { bubbles: false }));
+      })()`);
+      await waitFrames(2);
+      await cdp.eval(`window.__t1Probe.start({ mode: "reading" })`);
+      await cdp.eval(`window.__t1.triggerDelayedImageSwap("sceneH")`);
+      await waitForPageCondition(
+        cdp,
+        `(() => { const img = document.querySelector('[data-row-id="msg-image-delayed-21"] img'); return Boolean(img && img.src.includes("sceneH") && img.complete && img.naturalWidth > 0); })()`,
+        { timeoutMs: 3000 },
+      );
+      await waitFrames(4);
+      const report = await cdp.eval(`window.__t1Probe.stop()`);
+      console.log(`[T1] H-delayed-image: ${JSON.stringify(report)}`);
+      assert.equal(report.residualFrozen, 0, "H 结束后不得残留冻结类");
+      assert.ok(report.maxAbsGap <= 0.5, `H 相邻行间距绝对值必须 <= 0.5px，实测 ${report.maxAbsGap}px (${JSON.stringify(report.worstGap)})`);
+      assert.ok(report.maxAnchorDrift < 2, `H 阅读锚点漂移必须 < 2px，实测 ${report.maxAnchorDrift}px`);
+    });
+
+    await t.test("场景 I（跟随）：最后一条消息流式增长 20 次", async () => {
+      await setViewport(1280, 960);
+      await cdp.eval(`window.__t1.setReaderImmediate(false, 480)`);
+      await cdp.eval(`window.__t1.setIsStreaming(true)`);
+      await waitFrames(3);
+      await prepareMode("follow");
+      await cdp.eval(`window.__t1Probe.start({ mode: "follow" })`);
+      await cdp.eval(`(async () => {
+        const wait = () => new Promise(r => requestAnimationFrame(r));
+        for (let i = 1; i <= 20; i += 1) {
+          window.__t1.appendStreamingChunk("\\n流式增量段落 #" + i + "：验证正常文档流下尾行持续增高时，仅由 ResizeObserver 同步贴底。");
+          await wait();
+        }
+      })()`);
+      await waitFrames(4);
+      const report = await cdp.eval(`window.__t1Probe.stop()`);
+      await cdp.eval(`window.__t1.setIsStreaming(false)`);
+      console.log(`[T1] I-streaming-20: ${JSON.stringify(report)}`);
+      assert.equal(report.residualFrozen, 0, "I 结束后不得残留冻结类");
+      assert.ok(report.maxAbsGap <= 0.5, `I 相邻行间距绝对值必须 <= 0.5px，实测 ${report.maxAbsGap}px (${JSON.stringify(report.worstGap)})`);
+      assert.ok(report.maxBottomDist <= 1, `I 跟随离底距离必须 <= 1px，实测 ${report.maxBottomDist}px`);
+    });
+
+    await t.test("场景 J（中段阅读）：前插 10 条更早的消息", async () => {
+      await setViewport(1280, 960);
+      await cdp.eval(`window.__t1.setReaderImmediate(false, 480)`);
+      await waitFrames(3);
+      await prepareMode("reading");
+      await cdp.eval(`window.__t1Probe.start({ mode: "reading" })`);
+      await cdp.eval(`window.__t1.prependOlderItems(10)`);
+      await waitFrames(6);
+      const report = await cdp.eval(`window.__t1Probe.stop()`);
+      console.log(`[T1] J-prepend-10: ${JSON.stringify(report)}`);
+      assert.equal(report.residualFrozen, 0, "J 结束后不得残留冻结类");
+      assert.ok(report.maxAbsGap <= 0.5, `J 相邻行间距绝对值必须 <= 0.5px，实测 ${report.maxAbsGap}px (${JSON.stringify(report.worstGap)})`);
+      assert.ok(report.maxAnchorDrift < 2, `J 前插 10 条后阅读锚点漂移必须 < 2px，实测 ${report.maxAnchorDrift}px`);
+    });
+
+    await t.test("场景 K（跟随且流式输出中）：容器宽度一次跳变 1920 -> 1280 -> 1920 且收缩缓冲清零", async () => {
+      await cdp.eval(`window.__t1.resetFixture()`);
+      await waitFrames(4);
+      await setViewport(1920, 960);
+      await cdp.eval(`window.__t1.setReaderImmediate(false, 480)`);
+      await cdp.eval(`window.__t1.setIsStreaming(true)`);
+      await waitFrames(3);
+      await prepareMode("follow");
+      await cdp.eval(`window.__t1Probe.start({ mode: "follow" })`);
+      await setViewport(1280, 960);
+      await waitFrames(4);
+      await setViewport(1920, 960);
+      await waitFrames(5);
+      const report = await cdp.eval(`window.__t1Probe.stop()`);
+      const shrinkBufferState = await cdp.eval(`(() => {
+        const s = document.querySelector(".conversation-messages-scroller--main");
+        const cssVar = s ? s.style.getPropertyValue("--messages-shrink-buffer").trim() : "";
+        const spacer = document.querySelector('[data-role="response-spacer"]');
+        const spacerHeight = spacer ? spacer.getBoundingClientRect().height : 0;
+        const ctrlState = window.__t1.getScrollAnchor()?.getState();
+        return { cssVar, spacerHeight, shrinkBufferPx: ctrlState?.shrinkBufferPx ?? -1 };
+      })()`);
+      await cdp.eval(`window.__t1.setIsStreaming(false)`);
+      console.log(`[T1] K-width-jump: ${JSON.stringify({ ...report, shrinkBufferState })}`);
+      assert.equal(report.residualFrozen, 0, "K 结束后不得残留冻结类");
+      assert.ok(report.maxAbsGap <= 0.5, `K 相邻行间距绝对值必须 <= 0.5px，实测 ${report.maxAbsGap}px (${JSON.stringify(report.worstGap)})`);
+      assert.ok(report.maxBottomDist <= 1, `K 跟随离底距离必须 <= 1px，实测 ${report.maxBottomDist}px`);
+      assert.equal(shrinkBufferState.shrinkBufferPx, 0, `K 结束后收缩缓冲必须为 0，实测 ${JSON.stringify(shrinkBufferState)}`);
+      assert.equal(shrinkBufferState.spacerHeight, 0, `K 结束后 response-spacer 高度必须为 0，实测 ${shrinkBufferState.spacerHeight}px`);
+    });
+
+    const runtimeErrors = await cdp.eval(`window.__t1.getRuntimeErrors()`);
+    assert.deepEqual(runtimeErrors, [], `页面运行期不得出现未捕获异常: ${runtimeErrors.join("; ")}`);
+    assert.deepEqual(consoleErrors, [], `控制台不得出现错误: ${consoleErrors.join("; ")}`);
+    assert.deepEqual(cdp.exceptions, [], `CDP 未捕获异常: ${cdp.exceptions.join("; ")}`);
+  } finally {
+    if (cdp) {
+      try {
+        await cdp.close();
+      } catch {}
+    }
+    if (browser) {
+      try {
+        await browser.close();
+      } catch {}
+    }
+    try {
+      await server.close();
+    } catch {}
+  }
+});
