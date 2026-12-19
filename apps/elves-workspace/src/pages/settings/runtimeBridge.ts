@@ -80,6 +80,8 @@ export interface SettingsAppearanceBridge {
   clearRemoteBackground: () => Promise<void>;
   setAppearanceThemeMode: (mode: "auto" | "manual", options?: { theme?: "light" | "dark" | null }) => void;
   resetAppearanceToDefaults: () => Promise<void>;
+  // 按 6072e9be6 恢复（LP-0428）：旧位置 assets/harness/features/appearance/apply.js:372-378；同步读取已缓存的 Android 环境光读数。
+  getAmbientLightStatus?: () => AndroidAmbientLightStatus;
   subscribeAndroidAmbientLight: (listener: (status: AndroidAmbientLightStatus) => void) => () => void;
   currentAutomaticThemeLightLux: () => number;
   setAutomaticThemeLightLux: (lux: number) => boolean;
@@ -319,6 +321,7 @@ export function createNoopSettingsRuntimeBridge(overrides: PartialSettingsRuntim
     resetAppearanceToDefaults: async () => {
       appearanceState = createInitialAppearanceRuntimeState();
     },
+    getAmbientLightStatus: () => ({ supported: false, lux: null }),
     subscribeAndroidAmbientLight: () => () => {},
     currentAutomaticThemeLightLux: () => appearanceState.automaticThemeLightLux,
     setAutomaticThemeLightLux: lux => {
@@ -389,16 +392,43 @@ export function createNoopSettingsRuntimeBridge(overrides: PartialSettingsRuntim
     invalidateModelCatalog: async () => {},
     syncInstanceCatalog: async () => null,
     renderSidebar: () => {},
+    // 按 6072e9be6 恢复（LP-0690）：旧位置 assets/harness/ui/clipboard.js:16-42；
+    // 无 navigator.clipboard.writeText 时回退为只读 textarea + document.execCommand("copy")，清理节点、恢复原焦点并在成功时派发 elves-copy。
     copyText: async text => {
-      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-        try {
+      try {
+        if (typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function") {
           await navigator.clipboard.writeText(text);
-          return true;
-        } catch {
+        } else if (
+          typeof document !== "undefined" &&
+          typeof document.createElement === "function" &&
+          document.body &&
+          typeof document.execCommand === "function"
+        ) {
+          const previous = document.activeElement as HTMLElement | null;
+          const field = document.createElement("textarea");
+          field.value = text;
+          field.readOnly = true;
+          field.style.position = "fixed";
+          field.style.opacity = "0";
+          document.body.append(field);
+          try {
+            field.select();
+            if (!document.execCommand("copy")) return false;
+          } finally {
+            field.remove();
+            previous?.focus?.({ preventScroll: true });
+          }
+        } else {
           return false;
         }
+        if (typeof document !== "undefined" && typeof document.dispatchEvent === "function") {
+          const EventCtor = typeof CustomEvent === "function" ? CustomEvent : typeof Event === "function" ? Event : null;
+          if (EventCtor) document.dispatchEvent(new EventCtor("elves-copy"));
+        }
+        return true;
+      } catch {
+        return false;
       }
-      return false;
     },
     openExternalHelp: url => {
       if (typeof window !== "undefined" && typeof window.open === "function") {

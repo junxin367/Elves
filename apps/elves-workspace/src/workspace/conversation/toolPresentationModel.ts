@@ -4,6 +4,25 @@
 // - 零 DOM、零 React 依赖，供 workspaceViewProjectors / activityStreamModel / ActivityGroup / MessageItemViews 共用单一真源。
 
 import { formatDuration } from "../../../../../assets/harness/format.js";
+import { isSessionStoreSyncingError, sessionStoreSyncingMessage } from "../../protocol/core/store";
+
+// 按 6072e9be6 恢复（LP-0620）：旧位置 assets/harness/features/messages/items.js:222-232
+export const ITEM_FALLBACK_TITLES: Readonly<Record<string, string>> = {
+  reasoning: "思考",
+  commandExecution: "执行命令",
+  fileChange: "修改文件",
+  mcpToolCall: "调用工具",
+  dynamicToolCall: "调用工具",
+  webSearch: "搜索网页",
+  imageGeneration: "生成图片",
+  collabAgentToolCall: "协作任务",
+  error: "执行出错",
+};
+
+export function fallbackItemTitle(type: string | undefined): string {
+  if (!type) return "调用工具";
+  return ITEM_FALLBACK_TITLES[type] ?? type;
+}
 
 export type ToolPresentationIcon =
   | "thinking"
@@ -108,7 +127,7 @@ function isDynamicToolItem(item: ToolPresentationInput): boolean {
   return item.kind === "dynamicToolCall" || item.type === "dynamicToolCall";
 }
 
-/** 对齐基线 item-presentation.js:246-251::readableToolName。 */
+/** 对齐基线 item-presentation.js:246-251::readableToolName & items.js:226-230（LP-0620 按 6072e9be6 恢复）。 */
 export function readableToolName(item: ToolPresentationInput): string {
   const words = (value: unknown) =>
     String(value || "")
@@ -137,9 +156,14 @@ export function readableToolName(item: ToolPresentationInput): string {
     }
     return words(raw) || raw;
   }
-  return isDynamicToolItem(item) ? "动态工具" : "MCP 工具";
+  if (item.type === "collabAgentToolCall" || item.kind === "collabAgentToolCall") {
+    return ITEM_FALLBACK_TITLES.collabAgentToolCall ?? "协作任务";
+  }
+  // 用户要求不显示“动态工具”，通用工具缺省名称统一回退“调用工具”（LP-0620 按 6072e9be6 恢复）。
+  return ITEM_FALLBACK_TITLES.dynamicToolCall ?? "调用工具";
 }
 
+// 用户要求 Claude 实例按原生工具语义展示：内置工具显示动作和关键参数，不显示“动态工具”或英文工具名。（LP-0619 按 6072e9be6 恢复）
 /** 对齐基线 item-presentation.js:255-304::claudeToolPresentation（完整覆盖 25 类 Claude 内置工具）。 */
 export function claudeToolPresentation(item: ToolPresentationInput): GenericToolPresentation {
   const input = resolveArgumentsObject(item);
@@ -283,6 +307,9 @@ export function antigravityToolPresentation(item: ToolPresentationInput): Generi
 
 /** 对齐基线 item-presentation.js:353-367::genericToolPresentation。 */
 export function genericToolPresentation(item: ToolPresentationInput): GenericToolPresentation {
+  if (item.type === "collabAgentToolCall" || item.kind === "collabAgentToolCall") {
+    return { icon: "settings", description: ITEM_FALLBACK_TITLES.collabAgentToolCall ?? "协作任务" };
+  }
   if (item.source === "claude" && isDynamicToolItem(item)) return claudeToolPresentation(item);
   if (item.source === "antigravity" && isDynamicToolItem(item)) return antigravityToolPresentation(item);
   const input = resolveArgumentsObject(item);
@@ -481,4 +508,93 @@ export function extractToolResultParts(raw: Record<string, unknown>): readonly T
     parts.unshift({ type: "text", text: errorMsg });
   }
   return parts;
+}
+
+/* ---------- 延迟输出补水状态与错误裁决（LP-0635 按 6072e9be6 恢复） ---------- */
+
+export interface ToolHydrateFailureResult {
+  readonly syncing: boolean;
+  readonly buttonLabel: string;
+  readonly errorText: string;
+}
+
+export interface ToolHydrateState {
+  readonly hydrating: boolean;
+  readonly defaultLabel: string;
+  readonly buttonLabel: string;
+  readonly errorText: string;
+}
+
+export type ToolHydrateAction = { readonly type: "start" } | { readonly type: "succeed" } | { readonly type: "fail"; readonly error: unknown };
+
+/** 按 6072e9be6 恢复（LP-0635）：旧位置 assets/harness/features/messages/tool-output.js:173-178。 */
+export function resolveToolHydrateFailure(error: unknown, defaultLabel = "加载完整输出"): ToolHydrateFailureResult {
+  const syncing = isSessionStoreSyncingError(error);
+  const buttonLabel = syncing ? "重试加载完整输出" : defaultLabel || "加载完整输出";
+  const reason = error instanceof Error && error.message ? error.message : typeof error === "string" && error.trim() ? error.trim() : "";
+  const errorText = syncing ? sessionStoreSyncingMessage(error) : reason ? `加载完整输出失败：${reason}` : "加载完整输出失败，请重试。";
+  return { syncing, buttonLabel, errorText };
+}
+
+export function createInitialToolHydrateState(defaultLabel = "加载完整输出"): ToolHydrateState {
+  const label = defaultLabel || "加载完整输出";
+  return { hydrating: false, defaultLabel: label, buttonLabel: label, errorText: "" };
+}
+
+export function reduceToolHydrateState(state: ToolHydrateState, action: ToolHydrateAction): ToolHydrateState {
+  if (action.type === "start") {
+    return { hydrating: true, defaultLabel: state.defaultLabel, buttonLabel: "正在加载完整输出...", errorText: "" };
+  }
+  if (action.type === "succeed") {
+    return { hydrating: false, defaultLabel: state.defaultLabel, buttonLabel: state.defaultLabel, errorText: "" };
+  }
+  const failure = resolveToolHydrateFailure(action.error, state.defaultLabel);
+  return { hydrating: false, defaultLabel: state.defaultLabel, buttonLabel: failure.buttonLabel, errorText: failure.errorText };
+}
+
+/* ---------- 工具输出 20,000 字分页、流式滚底与服务端截断提示（LP-0637 按 6072e9be6 恢复） ---------- */
+
+export const TOOL_OUTPUT_PAGE_CHARS = 20_000;
+export const TOOL_OUTPUT_AT_BOTTOM_THRESHOLD_PX = 24;
+export const TOOL_OUTPUT_REENGAGE_THRESHOLD_PX = 8;
+
+/** 按 6072e9be6 恢复（LP-0637）：旧位置 assets/harness/features/messages/tool-output.js:394,432,483；仅在切换条目/命令时重置分页，流式追加保留已展开字符数。 */
+export function resolveNextShownChars(prevShown: number, prevResetKey: string, nextResetKey: string): number {
+  if (prevResetKey !== nextResetKey) return TOOL_OUTPUT_PAGE_CHARS;
+  return Number.isFinite(prevShown) && prevShown >= TOOL_OUTPUT_PAGE_CHARS ? prevShown : TOOL_OUTPUT_PAGE_CHARS;
+}
+
+export interface OutputScrollFollowInput {
+  readonly scrollTop: number;
+  readonly scrollHeight: number;
+  readonly clientHeight: number;
+  readonly wasFollowing: boolean;
+  readonly streaming: boolean;
+}
+
+/** 按 6072e9be6 恢复（LP-0637）：旧位置 assets/harness/features/messages/tool-output.js:80-96。 */
+export function resolveOutputScrollFollow(input: OutputScrollFollowInput): {
+  readonly shouldScrollToBottom: boolean;
+  readonly nextFollowing: boolean;
+} {
+  const distanceFromBottom = Math.max(0, input.scrollHeight - input.clientHeight - input.scrollTop);
+  const atBottom = distanceFromBottom <= (input.wasFollowing ? TOOL_OUTPUT_AT_BOTTOM_THRESHOLD_PX : TOOL_OUTPUT_REENGAGE_THRESHOLD_PX);
+  const nextFollowing = input.wasFollowing ? atBottom || input.streaming : atBottom;
+  const shouldScrollToBottom = input.wasFollowing ? input.streaming || atBottom : atBottom;
+  return { shouldScrollToBottom, nextFollowing };
+}
+
+export function slicePaginatedText(text: string, shownChars: number): { readonly visibleText: string; readonly hasMore: boolean } {
+  const limit = Math.max(TOOL_OUTPUT_PAGE_CHARS, shownChars);
+  return {
+    visibleText: text.slice(0, limit),
+    hasMore: text.length > limit,
+  };
+}
+
+/** 按 6072e9be6 恢复（LP-0637）：旧位置 assets/harness/features/messages/tool-output.js:522。 */
+export function resolveBackendTruncatedNote(backendTruncated: boolean | undefined, summaryText?: string): string {
+  if (backendTruncated !== true) return "";
+  const trimmed = typeof summaryText === "string" ? summaryText.trim() : "";
+  return trimmed || "输出已在服务端截取";
 }

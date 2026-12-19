@@ -7,6 +7,9 @@ export interface SegmentedOption<T extends string = string> {
   icon?: ReactNode;
   disabled?: boolean;
   title?: string;
+  // 按 6072e9be6 恢复（LP-0826）：旧位置 assets/harness/ui/segmented.js:141-142
+  ariaLabel?: string;
+  ariaControls?: string;
 }
 
 export interface SegmentedProps<T extends string = string> {
@@ -109,44 +112,51 @@ export function Segmented<T extends string = string>({
         className,
       )}
     >
-      {options.map((option, index) => {
-        const selected = option.value === activeValue;
-        const itemDisabled = disabled || Boolean(option.disabled);
-        const tabIndex = selected || (activeValue === undefined && index === 0) ? 0 : -1;
-        return (
-          <button
-            key={option.value}
-            ref={node => {
-              tabRefs.current[index] = node;
-            }}
-            type="button"
-            role="tab"
-            aria-selected={selected}
-            disabled={itemDisabled}
-            tabIndex={itemDisabled ? -1 : tabIndex}
-            title={option.title}
-            onClick={() => selectOption(option)}
-            onKeyDown={event => handleKeyDown(event, index)}
-            className={cn(
-              "elves-focus-ring",
-              "inline-flex items-center justify-center gap-[5px] border-0 bg-transparent py-0 font-medium leading-none whitespace-nowrap",
-              "text-muted cursor-pointer select-none touch-manipulation",
-              "transition-[background-color,color,box-shadow] duration-[var(--duration-control-color,var(--duration-control,150ms))] motion-reduce:transition-none",
-              size === "sm"
-                ? "h-[22px] rounded-[4px] px-2 text-[length:var(--menu-description-font-size,11px)]"
-                : "h-7 rounded-[6px] px-2.5 text-[length:var(--control-font-size-sm,12px)]",
-              !selected && !itemDisabled && "hover:bg-[color-mix(in_srgb,var(--text)_4%,transparent)] hover:text-fg",
-              selected && "bg-control text-fg shadow-[0_1px_2px_rgba(0,0,0,0.18),inset_0_0_0_1px_color-mix(in_srgb,var(--text)_8%,transparent)]",
-              "disabled:opacity-45 disabled:cursor-not-allowed",
-            )}
-          >
-            {option.icon ? (
-              <span className="inline-flex h-[1em] w-[1em] shrink-0 items-center justify-center [&>svg]:h-full [&>svg]:w-full">{option.icon}</span>
-            ) : null}
-            <span>{option.label}</span>
-          </button>
-        );
-      })}
+      {(() => {
+        // 按 6072e9be6 恢复（LP-0826）：旧位置 assets/harness/ui/segmented.js:36-44,141-142
+        const hasSelectedEnabled = options.some(item => item.value === activeValue && !disabled && !item.disabled);
+        const firstEnabledIndex = disabled ? -1 : options.findIndex(item => !item.disabled);
+        return options.map((option, index) => {
+          const selected = option.value === activeValue;
+          const itemDisabled = disabled || Boolean(option.disabled);
+          const tabIndex = !itemDisabled && (selected || (!hasSelectedEnabled && index === firstEnabledIndex)) ? 0 : -1;
+          return (
+            <button
+              key={option.value}
+              ref={node => {
+                tabRefs.current[index] = node;
+              }}
+              type="button"
+              role="tab"
+              aria-selected={selected}
+              aria-label={option.ariaLabel}
+              aria-controls={option.ariaControls}
+              disabled={itemDisabled}
+              tabIndex={tabIndex}
+              title={option.title}
+              onClick={() => selectOption(option)}
+              onKeyDown={event => handleKeyDown(event, index)}
+              className={cn(
+                "elves-focus-ring",
+                "inline-flex items-center justify-center gap-[5px] border-0 bg-transparent py-0 font-medium leading-none whitespace-nowrap",
+                "text-muted cursor-pointer select-none touch-manipulation",
+                "transition-[background-color,color,box-shadow] duration-[var(--duration-control-color,var(--duration-control,150ms))] motion-reduce:transition-none",
+                size === "sm"
+                  ? "h-[22px] rounded-[4px] px-2 text-[length:var(--menu-description-font-size,11px)]"
+                  : "h-7 rounded-[6px] px-2.5 text-[length:var(--control-font-size-sm,12px)]",
+                !selected && !itemDisabled && "hover:bg-[color-mix(in_srgb,var(--text)_4%,transparent)] hover:text-fg",
+                selected && "bg-control text-fg shadow-[0_1px_2px_rgba(0,0,0,0.18),inset_0_0_0_1px_color-mix(in_srgb,var(--text)_8%,transparent)]",
+                "disabled:opacity-45 disabled:cursor-not-allowed",
+              )}
+            >
+              {option.icon ? (
+                <span className="inline-flex h-[1em] w-[1em] shrink-0 items-center justify-center [&>svg]:h-full [&>svg]:w-full">{option.icon}</span>
+              ) : null}
+              <span>{option.label}</span>
+            </button>
+          );
+        });
+      })()}
     </div>
   );
 }

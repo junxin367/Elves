@@ -10,6 +10,7 @@ import {
   type RemoteAccessApiAdapter,
   type RemoteAccessDevice,
   createDefaultRemoteAccessApiAdapter,
+  resolvePrimaryTabChange,
   validateAccessKey,
   validateRemoteAccessFieldErrors,
 } from "./remoteAccessModel";
@@ -237,9 +238,12 @@ export function RemoteAccessPage({
                 primary={state.status?.primary}
                 editingPrimary={state.editingPrimary}
                 onEditingPrimaryChange={next => {
+                  // 按 6072e9be6 恢复（LP-0659）：旧位置 assets/harness/features/remote-access.js:436-457
+                  const decision = resolvePrimaryTabChange(state.editingPrimary, next);
+                  if (!decision.changed) return;
                   state.refs.initializedPrimaryRef.current = true;
-                  state.setEditingPrimary(next);
-                  state.setPrimaryFeedback(null);
+                  state.setEditingPrimary(decision.next);
+                  if (decision.clearFeedback) state.setPrimaryFeedback(null);
                 }}
                 busy={state.busy}
                 activeAction={state.activeAction}
@@ -251,10 +255,11 @@ export function RemoteAccessPage({
                 frpToken={state.frpToken}
                 loadedFrpToken={state.loadedFrpToken}
                 frpTokenVisible={state.frpTokenVisible}
-                onFrpConfigChange={(nextConfig, nextCustomOrigin) => {
+                onFrpConfigChange={(nextConfig, nextCustomOrigin, options) => {
+                  // 按 6072e9be6 恢复（LP-0660）：旧位置 assets/harness/features/remote-access.js:614-626
                   state.setFrpConfig(nextConfig);
                   state.setCustomPublicOrigin(nextCustomOrigin);
-                  state.setPrimaryFeedback(null);
+                  if (!options?.preserveFeedback) state.setPrimaryFeedback(null);
                 }}
                 onFrpTokenChange={value => {
                   state.refs.frpTokenDirtyRef.current = true;

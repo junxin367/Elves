@@ -53,14 +53,22 @@ export interface SidebarTreeFilter {
 export interface FlattenSidebarTreeOptions {
   /** 外部置顶会话列表（优先于分组顺序输出，并自动合并分组中 `pinned: true` 的会话去重） */
   readonly pinnedThreads?: readonly VirtualSidebarThread[];
+  /** 按 6072e9be6 恢复（LP-0005）：旧位置 assets/harness/features/sidebar/list.js:1854-1862；项目视图底部无项目归属且未置顶的「最近」会话列表 */
+  readonly recentThreads?: readonly VirtualSidebarThread[];
   /** 折叠的项目 ID 集合 */
   readonly collapsedProjectIds?: ReadonlySet<string> | readonly string[] | null;
   /** 搜索关键词字符串或完整筛选条件对象 */
   readonly filter?: string | SidebarTreeFilter | null;
+  /** 是否处于搜索态（外部已预过滤而未传 filter.query 时显式声明，强制展开置顶/项目/最近分区与折叠项目） */
+  readonly searchActive?: boolean;
   /** 置顶分区标题，默认“置顶” */
   readonly pinnedSectionLabel?: string;
   /** 是否折叠置顶分区，默认 `false` */
   readonly pinnedSectionCollapsed?: boolean;
+  /** 项目视图底部「最近」分区标题，默认“最近” */
+  readonly recentSectionLabel?: string;
+  /** 项目视图底部「最近」分区是否折叠，默认 `false` */
+  readonly recentSectionCollapsed?: boolean;
   /** 置顶会话是否从所属项目行下去重隐藏（默认 `true`，保证唯一焦点与 `aria-current`） */
   readonly deduplicatePinnedFromProjects?: boolean;
   /** 按 v0.1.3 基线还原（UIP-0092）：项目视图每组默认展示条数（非搜索态生效，如 5/10/20/50） */
@@ -74,7 +82,7 @@ export interface FlattenSidebarTreeOptions {
 export interface FlattenedSidebarSectionRow {
   readonly kind: "section";
   readonly key: string;
-  readonly sectionId: "pinned";
+  readonly sectionId: "pinned" | "recent";
   readonly label: string;
   readonly count: number;
   readonly collapsed: boolean;
@@ -153,9 +161,13 @@ function toCollapsedSet(source: ReadonlySet<string> | readonly string[] | null |
   return arr.length > 0 ? new Set(arr) : null;
 }
 
+function normalizePathSeparatorsLower(text: string): string {
+  return text.toLowerCase().replace(/[\\/]+/g, " ");
+}
+
 function normalizeFilter(raw: string | SidebarTreeFilter | null | undefined): NormalizedFilter {
   if (typeof raw === "string") {
-    const queryLower = raw.trim().toLowerCase();
+    const queryLower = normalizePathSeparatorsLower(raw.trim());
     return {
       queryLower,
       hasActiveFilter: queryLower.length > 0,
@@ -175,7 +187,7 @@ function normalizeFilter(raw: string | SidebarTreeFilter | null | undefined): No
       keepEmptyProjects: true,
     };
   }
-  const queryLower = typeof raw.query === "string" ? raw.query.trim().toLowerCase() : "";
+  const queryLower = typeof raw.query === "string" ? normalizePathSeparatorsLower(raw.query.trim()) : "";
   const instanceIdSet = toStringSet(raw.instanceIds);
   const backendSet = toStringSet(raw.backends);
   const predicate = typeof raw.predicate === "function" ? raw.predicate : null;
@@ -207,11 +219,11 @@ function matchesThreadFilter(thread: VirtualSidebarThread, group: VirtualSidebar
 
   if (filter.queryLower.length > 0) {
     const q = filter.queryLower;
-    const titleMatch = typeof thread.title === "string" && thread.title.toLowerCase().includes(q);
+    const titleMatch = typeof thread.title === "string" && normalizePathSeparatorsLower(thread.title).includes(q);
     if (!titleMatch) {
-      const idMatch = thread.id.toLowerCase().includes(q);
-      const nativeMatch = typeof thread.nativeId === "string" && thread.nativeId.toLowerCase().includes(q);
-      const cwdMatch = typeof thread.cwd === "string" && thread.cwd.toLowerCase().includes(q);
+      const idMatch = normalizePathSeparatorsLower(thread.id).includes(q);
+      const nativeMatch = typeof thread.nativeId === "string" && normalizePathSeparatorsLower(thread.nativeId).includes(q);
+      const cwdMatch = typeof thread.cwd === "string" && normalizePathSeparatorsLower(thread.cwd).includes(q);
       if (!idMatch && !nativeMatch && !cwdMatch) {
         return false;
       }
@@ -254,9 +266,13 @@ function resolveProjectLabel(group: VirtualSidebarProjectGroup): string {
  */
 export function flattenSidebarTree(groups: readonly VirtualSidebarProjectGroup[], options: FlattenSidebarTreeOptions = {}): FlattenedSidebarItem[] {
   const filter = normalizeFilter(options.filter);
+  const effectiveSearchActive = options.searchActive === true || filter.queryLower.length > 0;
   const collapsedSet = toCollapsedSet(options.collapsedProjectIds);
   const pinnedSectionLabel = options.pinnedSectionLabel ?? "置顶";
-  const pinnedSectionCollapsed = options.pinnedSectionCollapsed === true;
+  // 按 6072e9be6 恢复（LP-0738）：旧位置 assets/harness/features/sidebar/list.js:1689；搜索态强制展开置顶分区。
+  const pinnedSectionCollapsed = !effectiveSearchActive && options.pinnedSectionCollapsed === true;
+  const recentSectionLabel = options.recentSectionLabel ?? "最近";
+  const recentSectionCollapsed = !effectiveSearchActive && options.recentSectionCollapsed === true;
   const deduplicatePinned = options.deduplicatePinnedFromProjects !== false;
   const normalizedProjectLimit =
     typeof options.projectThreadLimit === "number" && Number.isInteger(options.projectThreadLimit) && options.projectThreadLimit > 0
@@ -363,7 +379,8 @@ export function flattenSidebarTree(groups: readonly VirtualSidebarProjectGroup[]
       const group = list[i];
       if (!group) continue;
       const threads = group.threads;
-      const isCollapsed = collapsedSet !== null && collapsedSet.has(group.id);
+      // 按 6072e9be6 恢复（LP-0739）：旧位置 assets/harness/features/sidebar/list.js:1737；搜索态强制展开已折叠的匹配项目。
+      const isCollapsed = !effectiveSearchActive && collapsedSet !== null && collapsedSet.has(group.id);
       const label = resolveProjectLabel(group);
 
       let visibleThreads: VirtualSidebarThread[] | null = null;
@@ -405,8 +422,7 @@ export function flattenSidebarTree(groups: readonly VirtualSidebarProjectGroup[]
 
       if (visibleThreads !== null && visibleThreads.length > 0) {
         // 按 v0.1.3 基线还原（UIP-0092 / list.js:1586-1591）：非搜索态按每组展示上限截断并追加独立 project-load-more 行。
-        const groupLimit =
-          normalizedProjectLimit !== null && filter.queryLower.length === 0 ? (expandedProjectLimits?.[group.id] ?? normalizedProjectLimit) : null;
+        const groupLimit = normalizedProjectLimit !== null && !effectiveSearchActive ? (expandedProjectLimits?.[group.id] ?? normalizedProjectLimit) : null;
         const displayedThreads = groupLimit !== null && visibleThreads.length > groupLimit ? visibleThreads.slice(0, groupLimit) : visibleThreads;
         for (let j = 0; j < displayedThreads.length; j++) {
           const thread = displayedThreads[j];
@@ -433,7 +449,7 @@ export function flattenSidebarTree(groups: readonly VirtualSidebarProjectGroup[]
             estimatedHeight: SIDEBAR_LOAD_MORE_ROW_HEIGHT_PX,
           });
         }
-      } else if (!isCollapsed && visibleCount === 0 && emptyProjectHint && filter.queryLower.length === 0) {
+      } else if (!isCollapsed && visibleCount === 0 && emptyProjectHint && !effectiveSearchActive) {
         // 按 v0.1.3 基线还原（UIP-0093 / list.js:1592-1593）：展开态空项目下方追加不可交互 empty-project 占位提示行。
         const resolvedHint = typeof emptyProjectHint === "function" ? emptyProjectHint(group) : emptyProjectHint;
         const hintText = typeof resolvedHint === "string" ? resolvedHint.trim() : "";
@@ -453,5 +469,85 @@ export function flattenSidebarTree(groups: readonly VirtualSidebarProjectGroup[]
   appendProjectGroups(orderedPinnedGroups);
   appendProjectGroups(orderedRegularGroups);
 
+  // 3. 按 6072e9be6 恢复（LP-0005 / LP-0738）：旧位置 assets/harness/features/sidebar/list.js:1854-1862
+  // 项目视图底部渲染可折叠「最近」分区（project:recent），承载不属于任何项目且未置顶的会话；无匹配会话时不渲染该分区。
+  const explicitRecent = options.recentThreads;
+  if (explicitRecent && explicitRecent.length > 0) {
+    const seenRecentIds = new Set<string>();
+    const matchedRecentRows: FlattenedSidebarThreadRow[] = [];
+    for (let i = 0; i < explicitRecent.length; i++) {
+      const thread = explicitRecent[i];
+      if (!thread || thread.projectId || seenPinnedIds.has(thread.id) || seenRecentIds.has(thread.id)) continue;
+      seenRecentIds.add(thread.id);
+      if (!matchesThreadFilter(thread, null, filter)) continue;
+      matchedRecentRows.push({
+        kind: "thread",
+        key: `recent:${thread.id}`,
+        threadId: thread.id,
+        thread,
+        projectId: null,
+        projectName: null,
+        isPinnedSection: false,
+        depth: 0,
+        estimatedHeight: SIDEBAR_THREAD_ROW_HEIGHT_PX,
+      });
+    }
+    if (matchedRecentRows.length > 0) {
+      result.push({
+        kind: "section",
+        key: "section:recent",
+        sectionId: "recent",
+        label: recentSectionLabel,
+        count: matchedRecentRows.length,
+        collapsed: recentSectionCollapsed,
+        estimatedHeight: SIDEBAR_SECTION_ROW_HEIGHT_PX,
+      });
+      if (!recentSectionCollapsed) {
+        for (let i = 0; i < matchedRecentRows.length; i++) {
+          const row = matchedRecentRows[i];
+          if (row) result.push(row);
+        }
+      }
+    }
+  }
+
   return result;
+}
+
+export interface PressFreezeGate<T> {
+  /** 按压期间返回冻结的预按压快照，松手/click 解锁后立即提交并返回最新值。 */
+  resolve: (liveValue: T, pressing: boolean) => T;
+  /** 按压期间是否收到过被延后的后台快照变更。 */
+  hasDeferredUpdate: () => boolean;
+  reset: () => void;
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0044）：旧位置 assets/harness/features/sidebar/list.js:1265-1335。
+ * 点击会话行或分组头期间（pointerdown 至 pointerup/click）冻结后台侧栏列表重排，
+ * 避免 mousedown 到 click 之间 DOM 移位吞掉点击；松手或 click 解锁后立即补绘最新快照。
+ */
+export function createPressFreezeGate<T>(): PressFreezeGate<T> {
+  let hasCommitted = false;
+  let committed!: T;
+  let deferred = false;
+  return {
+    resolve(liveValue: T, pressing: boolean): T {
+      if (!pressing || !hasCommitted) {
+        committed = liveValue;
+        hasCommitted = true;
+        deferred = false;
+        return liveValue;
+      }
+      if (!Object.is(committed, liveValue)) {
+        deferred = true;
+      }
+      return committed;
+    },
+    hasDeferredUpdate: () => deferred,
+    reset() {
+      hasCommitted = false;
+      deferred = false;
+    },
+  };
 }

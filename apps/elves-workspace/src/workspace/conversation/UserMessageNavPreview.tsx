@@ -22,12 +22,15 @@ export interface NavRemoteEntry {
 
 export interface NavRemoteJumpResult {
   readonly ok: boolean;
+  readonly found?: boolean;
   readonly turnId?: string | null;
   readonly messageId?: string | null;
+  readonly node?: unknown;
   readonly reason?: string;
   readonly message?: string;
   readonly code?: number;
   readonly errorCode?: string;
+  readonly error?: unknown;
 }
 
 export interface ResolvedNavEntry extends UserMessageNavEntry {
@@ -109,6 +112,7 @@ export function deriveItemArtifacts(item: TranscriptItem | undefined): NavArtifa
 export interface PreviewBubbleProps {
   readonly entry: ResolvedNavEntry;
   readonly bookmarked: boolean;
+  readonly canBookmark?: boolean;
   readonly topOffsetPx: number;
   readonly loading: boolean;
   readonly errorText: string;
@@ -121,9 +125,40 @@ export interface PreviewBubbleProps {
   readonly onMouseLeave: () => void;
 }
 
+// 按 6072e9be6 恢复（LP-0586）：旧位置 assets/harness/features/conversation/user-message-nav.js:1075-1082
+export function resolveNavPreviewBookmarkCopy(canBookmark: boolean, bookmarked: boolean): string {
+  if (!canBookmark) return "该消息尚无稳定标识，暂不支持书签";
+  return bookmarked ? "取消书签" : "加入书签";
+}
+
+export interface NavPreviewReplyView {
+  readonly stateClass: "is-loading" | "is-error" | "is-remote" | "is-ready" | "is-empty";
+  readonly text: string;
+}
+
+// 按 6072e9be6 恢复（LP-0586）：旧位置 assets/harness/features/conversation/user-message-nav.js:1084-1105
+export function resolveNavPreviewReplyView({
+  loading,
+  errorText,
+  loaded,
+  replyPreview,
+}: {
+  readonly loading: boolean;
+  readonly errorText: string;
+  readonly loaded: boolean;
+  readonly replyPreview: string;
+}): NavPreviewReplyView {
+  if (loading) return { stateClass: "is-loading", text: "正在加载该轮历史…" };
+  if (errorText) return { stateClass: "is-error", text: errorText };
+  if (!loaded) return { stateClass: "is-remote", text: "点击加载并定位该轮历史" };
+  if (replyPreview) return { stateClass: "is-ready", text: replyPreview };
+  return { stateClass: "is-empty", text: "暂无回复" };
+}
+
 export function NavPreviewBubble({
   entry,
   bookmarked,
+  canBookmark,
   topOffsetPx,
   loading,
   errorText,
@@ -137,13 +172,23 @@ export function NavPreviewBubble({
 }: PreviewBubbleProps) {
   const visibleArtifacts = entry.artifacts.slice(0, 2);
   const overflowArtifacts = Math.max(0, entry.artifacts.length - visibleArtifacts.length);
-  const replyStateClass = errorText ? "is-error" : loading ? "is-loading" : !entry.loaded ? "is-remote" : entry.replyPreview ? "is-ready" : "is-empty";
+  const effectiveCanBookmark = canBookmark !== undefined ? canBookmark : Boolean(entry.bookmarkKey);
+  const bookmarkTitle = resolveNavPreviewBookmarkCopy(effectiveCanBookmark, bookmarked);
+  const replyView = resolveNavPreviewReplyView({
+    loading,
+    errorText,
+    loaded: entry.loaded,
+    replyPreview: entry.replyPreview,
+  });
+  const replyStateClass = replyView.stateClass;
 
   return (
     <div
       data-role="user-msg-nav-preview"
       data-entry-id={entry.id}
       data-reply-state={replyStateClass}
+      role="region"
+      aria-label="用户消息预览"
       onKeyDown={onKeyDown}
       onMouseEnter={onMouseEnter}
       onMouseLeave={onMouseLeave}
@@ -169,13 +214,15 @@ export function NavPreviewBubble({
           ref={bookmarkBtnRef}
           type="button"
           data-role="user-msg-nav-bookmark-toggle"
-          disabled={!entry.bookmarkKey}
-          aria-pressed={bookmarked}
-          aria-label={bookmarked ? "取消书签标记" : "添加书签标记"}
+          disabled={!effectiveCanBookmark}
+          aria-disabled={effectiveCanBookmark ? "false" : "true"}
+          aria-pressed={bookmarked ? "true" : "false"}
+          aria-label={bookmarkTitle}
+          title={bookmarkTitle}
           onClick={event => {
             event.preventDefault();
             event.stopPropagation();
-            if (entry.bookmarkKey) onToggleBookmark(entry.bookmarkKey);
+            if (effectiveCanBookmark && entry.bookmarkKey) onToggleBookmark(entry.bookmarkKey);
           }}
           className={cn(
             "elves-focus-ring inline-grid h-6 w-6 shrink-0 cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent hover:bg-hover disabled:cursor-not-allowed disabled:opacity-40",
@@ -215,14 +262,16 @@ export function NavPreviewBubble({
           errorText ? "text-danger-text" : "text-muted",
         )}
       >
-        {errorText ? (
+        {replyView.stateClass === "is-error" ? (
           <div className="flex items-center justify-between gap-2">
-            <span className="min-w-0 flex-1 break-words">{errorText}</span>
+            <span className="min-w-0 flex-1 break-words">{replyView.text}</span>
+            {/* 按 6072e9be6 恢复（LP-0587）：旧位置 assets/harness/features/conversation/user-message-nav.js:2233 */}
             <Button
               variant="text"
               size="sm"
               compact
               data-role="user-msg-nav-retry-jump"
+              aria-label="重试加载目标消息"
               onClick={event => {
                 event.stopPropagation();
                 onRetryRemote(entry);
@@ -231,14 +280,10 @@ export function NavPreviewBubble({
               重试
             </Button>
           </div>
-        ) : loading ? (
-          <span>正在加载该轮消息…</span>
-        ) : !entry.loaded ? (
-          <span>未加载历史，点击加载并跳转</span>
-        ) : entry.replyPreview ? (
-          <p className="m-0 line-clamp-2 break-words">回复：{entry.replyPreview}</p>
+        ) : replyView.stateClass === "is-ready" ? (
+          <p className="m-0 line-clamp-2 break-words">{replyView.text}</p>
         ) : (
-          <span>暂无回复</span>
+          <span>{replyView.text}</span>
         )}
       </div>
     </div>

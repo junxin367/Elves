@@ -466,7 +466,7 @@ test("R1 审查回归守卫：Portal z-index 层级上下文、CSS @source 隔�
   assert.match(mobileSrc, /<OverlayLayerProvider inModal>/);
   assert.match(mobileSrc, /mountedRef/);
   assert.equal(/,\s*\[open,\s*mounted,\s*lockOwner\]/.test(mobileSrc), false, "open 入场 effect 严禁依赖 mounted 导致自取消 rAF");
-  assert.match(mobileSrc, /event\.key === "Tab"[\s\S]{0,80}hasOccludingTopDialog\(screen\)/);
+  assert.match(mobileSrc, /event\.key === "Tab"[\s\S]{0,220}hasOccludingTopMobileOverlay\(screen/);
 
   // 5. [R1-B P1-4] Dialog 遮罩防误关与 ConfirmDialog loading 锁
   const dialogSrc = readUi("packages/elves-ui/src/primitives/Dialog.tsx");
@@ -819,4 +819,1190 @@ test('UIP-0292 回归：ContainerDialog 支持 closeIconVariant="baseline" 还�
   );
   assert.match(dialogCode, /<CloseCrossIcon size=\{16\} variant=\{closeIconVariant\} \/>/);
   assert.match(iconSrc, /close:\s*<path d="m6 6 12 12M18 6 6 18" \/>/);
+});
+
+// LP-0226：旧用例参考 scripts/conversation-pane-dom.test.mjs:5963「真实浏览器验证（OPT-002）：全部菜单组件与日期时间浮层统一 120ms 关闭淡出、逻辑即时关闭、重开无残留且尊重减少动态」
+test("LP-0226：OPT-002 ComposerAutocompleteMenu 0ms 打开、120ms 关闭淡出、重开复位与 prefers-reduced-motion 立即卸载", async () => {
+  const { rmSync } = await import("node:fs");
+  const os = await import("node:os");
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { createServer } = await import("vite");
+  const cacheDir = path.join(os.tmpdir(), `elves-vite-phase2-menu-${process.pid}-${Date.now()}`);
+  const viteServer = await createServer({
+    configFile: path.join(REPO_ROOT, "apps/elves-workspace/vite.config.ts"),
+    root: path.join(REPO_ROOT, "apps/elves-workspace"),
+    cacheDir,
+    server: { middlewareMode: true, ws: false },
+    appType: "custom",
+    logLevel: "error",
+    optimizeDeps: { noDiscovery: true },
+  });
+  try {
+    const mod = await viteServer.ssrLoadModule("/src/workspace/conversation/ComposerAutocompleteMenu.tsx");
+    const slashQuery = { trigger: "/", query: "co", start: 0, end: 3 };
+    const atQuery = { trigger: "@", query: "app", start: 0, end: 4 };
+
+    // 1) 渲染契约：打开态挂接 .elves-menu-popup 与 data-side="top"；退场态立即剥离 id、标 ui-menu-closing / data-menu-closing="true" / aria-hidden="true" / pointer-events-none
+    const openHtml = renderToStaticMarkup(
+      React.createElement(mod.ComposerAutocompleteMenu, {
+        menuId: "composer-ac-opt002",
+        activeQuery: slashQuery,
+        slashItems: [{ id: "compact", name: "compact", kind: "command", description: "压缩上下文" }],
+        activeIndex: 0,
+        onActiveIndexChange() {},
+        onSelectSlashItem() {},
+        onSelectFileMention() {},
+      }),
+    );
+    const openRootTag = openHtml.match(/^<div\b[^>]*>/)?.[0] ?? "";
+    assert.equal(/class="[^"]*elves-menu-popup[^"]*skill-menu/.test(openRootTag), true, "打开态必须挂载 .elves-menu-popup 复用 0ms 开 / 120ms 退场样式");
+    assert.equal(/data-side="top"/.test(openRootTag), true, "向上弹出的补全菜单必须声明 data-side=top 保持朝触发源轻位移退场");
+    assert.equal(/id="composer-ac-opt002"/.test(openRootTag), true);
+    assert.equal(/ui-menu-closing|data-menu-closing="true"|aria-hidden="true"/.test(openRootTag), false);
+
+    assert.equal(
+      typeof mod.resolveAutocompleteMenuVisibilityTransition,
+      "function",
+      "ComposerAutocompleteMenu 必须导出 resolveAutocompleteMenuVisibilityTransition 驱动 0ms 打开 / 120ms 退场状态机",
+    );
+
+    // 2) 0ms 打开：立即显示且不进入退场态
+    const opened = mod.resolveAutocompleteMenuVisibilityTransition({ activeQuery: slashQuery, prevRenderedQuery: null, reducedMotion: false });
+    assert.equal(opened.renderedQuery, slashQuery);
+    assert.equal(opened.closing, false);
+    assert.equal(opened.shouldScheduleClose, false);
+
+    // 3) 关闭：逻辑态立即切出，视觉节点保持冻结并进入 120ms 退场
+    const closingState = mod.resolveAutocompleteMenuVisibilityTransition({ activeQuery: null, prevRenderedQuery: slashQuery, reducedMotion: false });
+    assert.equal(closingState.renderedQuery, slashQuery, "关闭期间应保留最后一次打开的查询快照防止淡出首帧塌陷");
+    assert.equal(closingState.closing, true, "关闭瞬间必须进入 closing 退场态");
+    assert.equal(closingState.shouldScheduleClose, true);
+    assert.equal(closingState.exitDurationMs, 120, "斜杠/文件补全菜单关闭淡出时长必须严格为 120ms");
+
+    // 4) 淡出中途快速重开：立即复位为新查询，不残留旧退场态
+    const reopened = mod.resolveAutocompleteMenuVisibilityTransition({ activeQuery: atQuery, prevRenderedQuery: slashQuery, reducedMotion: false });
+    assert.equal(reopened.renderedQuery, atQuery);
+    assert.equal(reopened.closing, false);
+    assert.equal(reopened.shouldScheduleClose, false);
+
+    // 5) prefers-reduced-motion: reduce 关闭：立即卸载不等待 120ms
+    const reduced = mod.resolveAutocompleteMenuVisibilityTransition({ activeQuery: null, prevRenderedQuery: slashQuery, reducedMotion: true });
+    assert.equal(reduced.renderedQuery, null, "减少动态模式下关闭必须立即卸载");
+    assert.equal(reduced.closing, false);
+    assert.equal(reduced.shouldScheduleClose, false);
+
+    assert.equal(typeof mod.buildAutocompleteMenuSurfaceAttrs, "function", "必须导出 buildAutocompleteMenuSurfaceAttrs 统一控制开关态属性");
+    const closingAttrs = mod.buildAutocompleteMenuSurfaceAttrs({ menuId: "composer-ac-opt002", isSlash: true, closing: true });
+    assert.equal(closingAttrs.id, undefined, "进入 120ms 退场瞬间必须立即剥离逻辑 id");
+    assert.equal(closingAttrs["aria-hidden"], "true", "退场期间必须立即标记 aria-hidden=true");
+    assert.equal(closingAttrs["data-menu-closing"], "true");
+    assert.equal(closingAttrs.inert, true, "退场期间必须立即标记 inert 禁止交互");
+    assert.equal(/ui-menu-closing/.test(closingAttrs.closingClassName), true);
+    assert.equal(/pointer-events-none/.test(closingAttrs.closingClassName), true);
+
+    // 6) workspace.css 与相关菜单样式守卫：0ms 打开（transition:none）、120ms Ease-In 退场与 pointer-events:none
+    const workspaceCss = loadUiStylesheet("ui-workspace");
+    assert.ok(workspaceCss.hasDeclaration(".elves-menu-popup", "transition", "none"), ".elves-menu-popup 打开不得附带入场过渡");
+    assert.ok(workspaceCss.hasDeclaration('.elves-menu-popup.ui-menu-closing[data-menu-closing="true"]', "pointer-events", "none"));
+    assert.ok(workspaceCss.hasDeclaration('.elves-menu-popup.ui-menu-closing[data-menu-closing="true"]', "opacity", "0"));
+  } finally {
+    await viteServer.close();
+    rmSync(cacheDir, { recursive: true, force: true });
+  }
+});
+
+const uiPrimitivesLoader = {
+  promise: null,
+  viteServer: null,
+  cacheDir: null,
+  async load() {
+    if (!this.promise) {
+      this.promise = (async () => {
+        const os = await import("node:os");
+        const { createServer } = await import("vite");
+        this.cacheDir = path.join(os.tmpdir(), `elves-vite-lpk-ui-prim-${process.pid}-${Date.now()}`);
+        this.viteServer = await createServer({
+          configFile: path.join(REPO_ROOT, "apps/elves-workspace/vite.config.ts"),
+          root: path.join(REPO_ROOT, "apps/elves-workspace"),
+          cacheDir: this.cacheDir,
+          server: { middlewareMode: true, ws: false },
+          appType: "custom",
+          logLevel: "error",
+          optimizeDeps: { noDiscovery: true },
+        });
+        const React = (await import("react")).default;
+        const { renderToStaticMarkup } = await import("react-dom/server");
+        const loadUi = rel => this.viteServer.ssrLoadModule(path.join(REPO_ROOT, rel));
+        return { React, renderToStaticMarkup, loadUi };
+      })();
+    }
+    return this.promise;
+  },
+  async close() {
+    const { rmSync } = await import("node:fs");
+    if (this.viteServer) {
+      await this.viteServer.close();
+      this.viteServer = null;
+    }
+    if (this.cacheDir) {
+      rmSync(this.cacheDir, { recursive: true, force: true });
+      this.cacheDir = null;
+    }
+    this.promise = null;
+  },
+};
+
+test.after(async () => {
+  await uiPrimitivesLoader.close();
+});
+
+// LP-0801：旧用例参考 scripts/harness-ui-state/12-instances-ui-components.case.mjs:2744-2825（createButton 禁用与 aria-busy 点击拦截）
+test("LP-0801：Button 点击守卫在 disabled / loading / 外部仅传 aria-busy=true 或运行时 aria-busy=true 时均拦截点击", async () => {
+  const { loadUi } = await uiPrimitivesLoader.load();
+  const { Button } = await loadUi("packages/elves-ui/src/primitives/Button.tsx");
+
+  const makeClickEvent = (domAriaBusy = null) => {
+    let prevented = false;
+    let stopped = false;
+    return {
+      preventDefault() {
+        prevented = true;
+      },
+      stopPropagation() {
+        stopped = true;
+      },
+      currentTarget: {
+        getAttribute(name) {
+          return name === "aria-busy" ? domAriaBusy : null;
+        },
+      },
+      get prevented() {
+        return prevented;
+      },
+      get stopped() {
+        return stopped;
+      },
+    };
+  };
+
+  // 1) 普通可用按钮触发 onClick
+  let clicks = 0;
+  const enabledEl = Button({
+    variant: "primary",
+    size: "md",
+    children: "保存",
+    onClick: () => {
+      clicks += 1;
+    },
+  });
+  const enabledEv = makeClickEvent();
+  enabledEl.props.onClick(enabledEv);
+  assert.equal(clicks, 1);
+  assert.equal(enabledEv.prevented, false);
+
+  // 2) disabled=true 拦截点击
+  const disabledEl = Button({
+    disabled: true,
+    children: "保存",
+    onClick: () => {
+      clicks += 1;
+    },
+  });
+  const disabledEv = makeClickEvent();
+  disabledEl.props.onClick(disabledEv);
+  assert.equal(clicks, 1, "禁用按钮必须拦截点击回调");
+  assert.equal(disabledEl.props.disabled, true);
+  assert.equal(disabledEv.prevented, true);
+
+  // 3) loading=true 拦截点击且置 aria-busy="true"
+  const loadingEl = Button({
+    loading: true,
+    children: "保存",
+    onClick: () => {
+      clicks += 1;
+    },
+  });
+  const loadingEv = makeClickEvent("true");
+  loadingEl.props.onClick(loadingEv);
+  assert.equal(clicks, 1, "Loading 中按钮禁止重复触发 onClick");
+  assert.equal(loadingEl.props["aria-busy"], "true");
+  assert.equal(loadingEl.props.disabled, true);
+
+  // 4) 仅通过外部 prop 传 aria-busy="true"（未传 loading/disabled）必须拦截点击
+  const busyPropEl = Button({
+    "aria-busy": "true",
+    children: "刷新",
+    onClick: () => {
+      clicks += 1;
+    },
+  });
+  assert.equal(busyPropEl.props["aria-busy"], "true");
+  assert.equal(busyPropEl.props.disabled, false);
+  const busyPropEv = makeClickEvent("true");
+  busyPropEl.props.onClick(busyPropEv);
+  assert.equal(clicks, 1, '仅传 aria-busy="true" 的按钮必须拦截点击');
+  assert.equal(busyPropEv.prevented, true);
+  assert.equal(busyPropEv.stopped, true);
+
+  // 5) 节点在运行时被外部置为 aria-busy="true" 时同样拦截点击
+  const runtimeBusyEl = Button({
+    children: "提交",
+    onClick: () => {
+      clicks += 1;
+    },
+  });
+  const runtimeBusyEv = makeClickEvent("true");
+  runtimeBusyEl.props.onClick(runtimeBusyEv);
+  assert.equal(clicks, 1, '运行时 DOM 属性 aria-busy="true" 的按钮必须拦截点击');
+  assert.equal(runtimeBusyEv.prevented, true);
+  assert.equal(runtimeBusyEv.stopped, true);
+});
+
+// LP-0806：旧用例参考 scripts/harness-ui-state/12-instances-ui-components.case.mjs:3551（.ui-datetime-input 与 Alt+ArrowDown 键盘模态联动）
+test("LP-0806：DateTimePicker icon 模式输入框保留 ui-datetime-input 类名并与 Alt+ArrowDown 键盘导航模态联动", async () => {
+  const { React, renderToStaticMarkup, loadUi } = await uiPrimitivesLoader.load();
+  const { DateTimePicker } = await loadUi("packages/elves-ui/src/components/DateTimePicker.tsx");
+  const { isKeyboardNavigationKey } = await loadUi("packages/elves-ui/src/components/TextContextMenu.tsx");
+
+  const iconHtml = renderToStaticMarkup(
+    React.createElement(DateTimePicker, {
+      id: "dt-lp0806",
+      triggerMode: "icon",
+      ariaLabel: "发送时间",
+      value: null,
+      onChange() {},
+    }),
+  );
+  const inputTag = iconHtml.match(/<input\b[^>]*>/)?.[0] ?? "";
+  assert.ok(inputTag, "icon 模式必须渲染文本输入框");
+  const classMatch = inputTag.match(/\bclass="([^"]*)"/);
+  const classTokens = (classMatch?.[1] ?? "").split(/\s+/).filter(Boolean);
+  assert.equal(classTokens.includes("ui-datetime-input"), true, "icon 模式输入框必须包含 ui-datetime-input 类名");
+
+  const fakeInputTarget = {
+    tagName: "INPUT",
+    type: "text",
+    classList: {
+      contains(name) {
+        return classTokens.includes(name);
+      },
+    },
+  };
+  assert.equal(
+    isKeyboardNavigationKey({
+      key: "ArrowDown",
+      altKey: true,
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+      isComposing: false,
+      target: fakeInputTarget,
+    }),
+    true,
+    "icon 模式输入框按 Alt+ArrowDown 必须被 isKeyboardNavigationKey 识别以切入 keyboard 模态",
+  );
+
+  // trigger 模式保持整块触发器按钮与 dialog 语义
+  const triggerHtml = renderToStaticMarkup(
+    React.createElement(DateTimePicker, {
+      id: "dt-lp0806-trigger",
+      triggerMode: "trigger",
+      mode: "date",
+      ariaLabel: "开始日期",
+      value: null,
+      onChange() {},
+    }),
+  );
+  assert.equal(/data-trigger-mode="trigger"/.test(triggerHtml), true);
+  assert.equal(/aria-haspopup="dialog"/.test(triggerHtml), true);
+});
+
+// LP-0807：旧实现参考 ui/dialog.js:100-187（ContainerDialog 默认禁止点击遮罩关闭 + 子浮层展开时拦截外层遮罩关闭）
+test("LP-0807：ContainerDialog 默认 closeOnBackdropClick=false 且 BackdropDismissGuard 在子菜单展开时拦截外层遮罩关闭", async () => {
+  const { loadUi } = await uiPrimitivesLoader.load();
+  const { ContainerDialog, createBackdropDismissGuard, hasActiveMenuPopup } = await loadUi("packages/elves-ui/src/primitives/Dialog.tsx");
+
+  // 1) ContainerDialog 默认禁用点击遮罩关闭（与旧 createModalDialog closeOnBackdrop=false 一致）
+  const defaultDialogEl = ContainerDialog({
+    open: true,
+    title: "重命名侧边会话",
+    children: "表单内容",
+  });
+  assert.equal(defaultDialogEl.props.disablePointerDismissal, true, "ContainerDialog 默认不得允许点击遮罩关闭");
+
+  // 2) 显式传入 closeOnBackdropClick={true} 允许点击遮罩关闭
+  const explicitBackdropEl = ContainerDialog({
+    open: true,
+    title: "默认提示词",
+    closeOnBackdropClick: true,
+    children: "只读内容",
+  });
+  assert.equal(explicitBackdropEl.props.disablePointerDismissal, false, "显式 closeOnBackdropClick=true 时应允许点击遮罩关闭");
+
+  // 3) hasActiveMenuPopup 检测独立 Portal 中的活动 .elves-menu-popup（排除退场态）
+  assert.equal(typeof hasActiveMenuPopup, "function", "Dialog.tsx 必须导出 hasActiveMenuPopup 供遮罩守卫与测试复用");
+  assert.equal(
+    hasActiveMenuPopup({
+      querySelector(sel) {
+        assert.equal(
+          /\.elves-menu-popup:not\(\[data-ending-style\]\):not\(\.ui-menu-closing\):not\(\[aria-hidden="true"\]\)/.test(sel),
+          true,
+          "hasActiveMenuPopup 必须查询非退场态 .elves-menu-popup",
+        );
+        return { tagName: "DIV" };
+      },
+    }),
+    true,
+  );
+  assert.equal(hasActiveMenuPopup({ querySelector: () => null }), false);
+
+  // 4) BackdropDismissGuard 在子菜单打开时阻断单指左键遮罩点击，关闭后恢复正常遮罩关闭
+  assert.equal(typeof createBackdropDismissGuard, "function", "Dialog.tsx 必须导出 createBackdropDismissGuard");
+  let popupOpen = true;
+  const guard = createBackdropDismissGuard({ hasOpenPopup: () => popupOpen });
+  const backdropTarget = { id: "backdrop" };
+  guard.handleBackdropPointerDown({
+    pointerId: 1,
+    pointerType: "mouse",
+    button: 0,
+    clientX: 20,
+    clientY: 20,
+    target: backdropTarget,
+    currentTarget: backdropTarget,
+  });
+  guard.handleBackdropPointerUp({
+    pointerId: 1,
+    pointerType: "mouse",
+    button: 0,
+    clientX: 20,
+    clientY: 20,
+    target: backdropTarget,
+    currentTarget: backdropTarget,
+  });
+  assert.equal(guard.shouldCancelOutsidePress(), true, "子浮层打开时点击外层遮罩必须拦截关闭外层弹窗");
+
+  // 即便未经过 backdrop pointerdown（Base UI 直接触发 outside-press），子浮层仍打开时也必须拦截
+  assert.equal(guard.shouldCancelOutsidePress(), true, "子浮层仍打开时 outside-press 必须被拦截");
+
+  // 子浮层关闭后，纯粹遮罩左键点击允许关闭
+  popupOpen = false;
+  guard.reset();
+  guard.handleBackdropPointerDown({
+    pointerId: 2,
+    pointerType: "mouse",
+    button: 0,
+    clientX: 30,
+    clientY: 30,
+    target: backdropTarget,
+    currentTarget: backdropTarget,
+  });
+  guard.handleBackdropPointerUp({
+    pointerId: 2,
+    pointerType: "mouse",
+    button: 0,
+    clientX: 32,
+    clientY: 31,
+    target: backdropTarget,
+    currentTarget: backdropTarget,
+  });
+  assert.equal(guard.shouldCancelOutsidePress(), false, "无子浮层且单指左键短距点击遮罩应允许关闭");
+});
+
+// LP-0820：旧实现参考 ui/popup.js:313-323,411-447,467（Tab 往返与越界关闭、单字符首字母快跳、搜索默认无障碍标签与 pointerdown 选区保护）
+test("LP-0820：弹出菜单 Tab 往返/关闭、单字符首字母快跳、搜索默认标签与 ContextMenu pointerdown 选区保护", async () => {
+  const { loadUi } = await uiPrimitivesLoader.load();
+  const popoverMod = await loadUi("packages/elves-ui/src/primitives/PopoverMenu.tsx");
+  const selectMod = await loadUi("packages/elves-ui/src/primitives/Select.tsx");
+  const cmSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/components/ContextMenu.tsx"), "utf8");
+  const selectSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Select.tsx"), "utf8");
+  const popoverSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/PopoverMenu.tsx"), "utf8");
+
+  assert.equal(typeof popoverMod.resolvePopupTabNavigation, "function", "PopoverMenu 必须导出 resolvePopupTabNavigation");
+  assert.equal(typeof popoverMod.findTypeaheadOptionIndex, "function", "PopoverMenu 必须导出 findTypeaheadOptionIndex");
+
+  // 1) Tab / Shift+Tab 在搜索框 <-> 清除按钮 <-> 帮助链接间往返，越界则关闭弹层
+  const searchInput = { tagName: "INPUT" };
+  const clearBtn = { tagName: "BUTTON", hidden: false, disabled: false };
+  const helpLink = { tagName: "A" };
+  const lastOpt = { tagName: "BUTTON", disabled: false };
+
+  assert.deepEqual(
+    popoverMod.resolvePopupTabNavigation({
+      target: searchInput,
+      shiftKey: false,
+      searchInput,
+      clearButton: clearBtn,
+      helpLink,
+      lastOption: lastOpt,
+    }),
+    { action: "focus", element: clearBtn },
+    "搜索框按 Tab 且存在可见清除按钮时应切到清除按钮",
+  );
+  assert.deepEqual(
+    popoverMod.resolvePopupTabNavigation({
+      target: clearBtn,
+      shiftKey: true,
+      searchInput,
+      clearButton: clearBtn,
+      helpLink,
+      lastOption: lastOpt,
+    }),
+    { action: "focus", element: searchInput },
+    "清除按钮按 Shift+Tab 应返回搜索框",
+  );
+  assert.deepEqual(
+    popoverMod.resolvePopupTabNavigation({
+      target: clearBtn,
+      shiftKey: false,
+      searchInput,
+      clearButton: clearBtn,
+      helpLink,
+      lastOption: lastOpt,
+    }),
+    { action: "focus", element: helpLink },
+    "非帮助链接按 Tab 且存在帮助链接时应切到帮助链接",
+  );
+  assert.deepEqual(
+    popoverMod.resolvePopupTabNavigation({
+      target: helpLink,
+      shiftKey: true,
+      searchInput,
+      clearButton: clearBtn,
+      helpLink,
+      lastOption: lastOpt,
+    }),
+    { action: "focus", element: lastOpt },
+    "帮助链接按 Shift+Tab 应回退到末项可用选项",
+  );
+  assert.deepEqual(
+    popoverMod.resolvePopupTabNavigation({
+      target: helpLink,
+      shiftKey: true,
+      searchInput,
+      clearButton: clearBtn,
+      helpLink,
+      lastOption: null,
+    }),
+    { action: "focus", element: clearBtn },
+    "帮助链接按 Shift+Tab 无末项时回退到清除按钮",
+  );
+  assert.deepEqual(
+    popoverMod.resolvePopupTabNavigation({
+      target: helpLink,
+      shiftKey: false,
+      searchInput,
+      clearButton: clearBtn,
+      helpLink,
+      lastOption: lastOpt,
+    }),
+    { action: "close" },
+    "帮助链接按 Tab 到达边界应关闭弹层",
+  );
+  assert.deepEqual(
+    popoverMod.resolvePopupTabNavigation({
+      target: searchInput,
+      shiftKey: true,
+      searchInput,
+      clearButton: null,
+      helpLink: null,
+      lastOption: lastOpt,
+    }),
+    { action: "close" },
+    "搜索框按 Shift+Tab 越界应关闭弹层",
+  );
+
+  // 2) 单字符首字母快跳：大小写不敏感、循环查找、跳过禁用项、忽略修饰键/空格/搜索区内按键
+  const opts = [
+    { label: "Alpha", disabled: false },
+    { label: "beta", disabled: true },
+    { label: "Bravo", disabled: false },
+    { label: "charlie", disabled: false },
+    { label: "Apex", disabled: false },
+  ];
+  assert.equal(popoverMod.findTypeaheadOptionIndex(opts, "b", -1), 2, "跳过禁用的 beta 命中 Bravo");
+  assert.equal(popoverMod.findTypeaheadOptionIndex(opts, "a", 0), 4, "从 Alpha 之后继续查找命中 Apex");
+  assert.equal(popoverMod.findTypeaheadOptionIndex(opts, "a", 4), 0, "从末项循环回绕命中 Alpha");
+  assert.equal(popoverMod.findTypeaheadOptionIndex(opts, "a", 0, { ctrlKey: true }), -1, "Ctrl 组合键不触发首字母快跳");
+  assert.equal(popoverMod.findTypeaheadOptionIndex(opts, "a", 0, { metaKey: true }), -1, "Meta 组合键不触发首字母快跳");
+  assert.equal(popoverMod.findTypeaheadOptionIndex(opts, " ", 0), -1, "空格不触发首字母快跳");
+  assert.equal(popoverMod.findTypeaheadOptionIndex(opts, "a", 0, { inSearchWrap: true }), -1, "搜索区内按键不触发首字母快跳");
+
+  // 3) 项目选择（searchLabelOnly）默认搜索无障碍标签对齐「搜索可选项目」，且 Select / PopoverMenu 均接入 Tab 与首字母快跳
+  assert.equal(typeof selectMod.resolveSelectSearchLabel, "function", "Select.tsx 必须导出 resolveSelectSearchLabel");
+  assert.equal(selectMod.resolveSelectSearchLabel(undefined, true), "搜索可选项目", "项目选择搜索框默认无障碍标签应为「搜索可选项目」");
+  assert.equal(selectMod.resolveSelectSearchLabel(undefined, false), "搜索选项");
+  assert.equal(selectMod.resolveSelectSearchLabel("自定义搜索", true), "自定义搜索");
+  assert.equal(selectSrc.includes("aria-label={resolvedSearchLabel}"), true, "Select SearchInput 必须使用 resolvedSearchLabel");
+  assert.equal(selectSrc.includes("resolvePopupTabNavigation("), true, "Select 必须接入 resolvePopupTabNavigation");
+  assert.equal(selectSrc.includes("findTypeaheadOptionIndex("), true, "Select 必须接入 findTypeaheadOptionIndex");
+  assert.equal(popoverSrc.includes("resolvePopupTabNavigation("), true, "PopoverMenu 必须接入 resolvePopupTabNavigation");
+  assert.equal(popoverSrc.includes("findTypeaheadOptionIndex("), true, "PopoverMenu 必须接入 findTypeaheadOptionIndex");
+
+  // 4) ContextMenu 同时绑定 onPointerDown 记录 lastPointerType 并阻止非 INPUT 目标抢焦保护选区
+  assert.equal(/lastPointerTypeRef/.test(cmSrc), true, "ContextMenu 必须通过 lastPointerTypeRef 记录最近一次指针按下类型");
+  assert.equal(/onPointerDown=/.test(cmSrc), true, "ContextMenu 必须绑定 onPointerDown 保护选区并记录指针类型");
+});
+
+// LP-0821：旧用例参考 scripts/harness-ui-state/03-files-subagents-filters.case.mjs:3508-3557（空状态区分、触屏/鼠标子菜单点击、悬停 120ms 防抖与异步子菜单原地重试）
+test("LP-0821：Select 空态区分无项目与无搜索匹配、ContextMenu 桌面/触屏子菜单切换与异步失败原地重试", async () => {
+  const { loadUi } = await uiPrimitivesLoader.load();
+  const selectMod = await loadUi("packages/elves-ui/src/primitives/Select.tsx");
+  const cmMod = await loadUi("packages/elves-ui/src/components/ContextMenu.tsx");
+  const selectSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Select.tsx"), "utf8");
+  const cmSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/components/ContextMenu.tsx"), "utf8");
+
+  // 1) Select 空态区分：无搜索词且含固定项显示「本机暂无可用项目」，有搜索词显示「没有匹配的项目/选项，请修改搜索条件」
+  assert.equal(typeof selectMod.resolveSelectEmptyText, "function", "Select.tsx 必须导出 resolveSelectEmptyText");
+  assert.equal(
+    selectMod.resolveSelectEmptyText({
+      normalizedQuery: "",
+      hasPinned: true,
+      searchLabelOnly: true,
+      emptyText: "没有匹配的项目，请修改搜索条件",
+    }),
+    "本机暂无可用项目",
+  );
+  assert.equal(
+    selectMod.resolveSelectEmptyText({
+      normalizedQuery: "zzz",
+      hasPinned: true,
+      searchLabelOnly: true,
+      emptyText: "没有匹配的项目，请修改搜索条件",
+    }),
+    "没有匹配的项目，请修改搜索条件",
+  );
+  assert.equal(
+    selectMod.resolveSelectEmptyText({
+      normalizedQuery: "",
+      hasPinned: false,
+      searchLabelOnly: false,
+    }),
+    "暂无可用选项",
+  );
+  assert.equal(
+    selectMod.resolveSelectEmptyText({
+      normalizedQuery: "zzz",
+      hasPinned: false,
+      searchLabelOnly: false,
+    }),
+    "没有匹配的选项，请修改搜索条件",
+  );
+
+  // Select 在 filteredRegularOptions.length === 0 时无条件渲染 resolvedEmptyText（不再因存在 pinnedFooterOptions 而隐藏空态）
+  assert.equal(selectSrc.includes("{resolvedEmptyText}"), true, "Select 空态容器必须渲染 resolvedEmptyText");
+  assert.equal(
+    /\(pinnedHeaderOptions\.length === 0 && pinnedFooterOptions\.length === 0\)\s*\|\|\s*normalizedQuery\.length > 0/.test(selectSrc),
+    false,
+    "Select 不得在含固定项且无搜索词时吞掉「本机暂无可用项目」空态提示",
+  );
+  // ContextMenu 悬停使用 onPointerEnter 过滤 touch 并配合 onPointerLeave 清理 120ms 防抖计时器
+  assert.equal(/onPointerEnter=\{event => \{\s*if \(event\.pointerType === "touch"/.test(cmSrc), true, "ContextMenu 悬停必须过滤 touch 兼容事件");
+  assert.equal(/onPointerLeave=\{\(\) => \{\s*if \(onHoverSubmenuLeave\)/.test(cmSrc), true, "ContextMenu 离开菜单项必须清理悬停防抖计时器");
+
+  // 2) 桌面鼠标点击已展开子菜单父项保持展开，仅触屏再次点击才收起
+  assert.equal(typeof cmMod.resolveSubmenuParentClickAction, "function", "ContextMenu.tsx 必须导出 resolveSubmenuParentClickAction");
+  assert.equal(cmMod.resolveSubmenuParentClickAction({ isCurrentlyOpen: true, pointerType: "mouse" }), "open", "桌面鼠标再次点击已展开父项必须保持展开");
+  assert.equal(cmMod.resolveSubmenuParentClickAction({ isCurrentlyOpen: true, pointerType: "touch" }), "close", "触屏再次点击已展开父项应收起子菜单");
+  assert.equal(cmMod.resolveSubmenuParentClickAction({ isCurrentlyOpen: false, pointerType: "touch" }), "open", "触屏首次点击未展开父项应展开子菜单");
+  assert.equal(cmMod.resolveSubmenuParentClickAction({ isCurrentlyOpen: true, pointerType: "" }), "open", "键盘触发已展开父项应保持展开并聚焦子菜单");
+
+  // 3) 搬运 03-files-subagents-filters.case.mjs:3508-3557：异步子菜单读取失败显示可点击「重新加载打开方式」(keepOpen: true)，文件不存在仍仅显示禁用简短提示
+  assert.equal(typeof cmMod.buildAsyncSubmenuErrorItem, "function", "ContextMenu.tsx 必须导出 buildAsyncSubmenuErrorItem");
+  let retried = 0;
+  const retryItem = cmMod.buildAsyncSubmenuErrorItem(new Error("读取失败"), () => {
+    retried += 1;
+  });
+  assert.equal(retryItem.label, "重新加载打开方式");
+  assert.equal(retryItem.title, "重新加载打开方式");
+  assert.equal(retryItem.description, "读取失败");
+  assert.equal(Boolean(retryItem.disabled), false, "重试项必须可点击");
+  assert.equal(retryItem.keepOpen, true, "点击重试项必须保持菜单展开");
+  retryItem.onSelect();
+  assert.equal(retried, 1, "点击重新加载打开方式必须触发强制重载回调");
+
+  const fallbackMsgItem = cmMod.buildAsyncSubmenuErrorItem(new Error(""), () => {});
+  assert.equal(fallbackMsgItem.description, "读取失败，请重试");
+
+  const missingItem = cmMod.buildAsyncSubmenuErrorItem(new Error("文件不存在或已被删除"), () => {
+    retried += 10;
+  });
+  assert.equal(missingItem.label, "文件不存在或已删除");
+  assert.equal(missingItem.title, "文件不存在或已删除");
+  assert.equal(missingItem.disabled, true);
+  assert.equal(Boolean(missingItem.keepOpen), false);
+});
+
+// LP-0822：旧实现参考 ui/popup.js:898-902,935-965,1031-1064（keepOpen、Tab 关闭整套菜单、异步加载后 focusWhenLoaded，同时守护 UIP-0096 Escape）
+test("LP-0822：ContextMenu 支持 keepOpen 叶子项、Tab 关闭整套菜单、异步子菜单加载后自动聚焦首项且保留 UIP-0096 Escape", async () => {
+  const { loadUi } = await uiPrimitivesLoader.load();
+  const cmMod = await loadUi("packages/elves-ui/src/components/ContextMenu.tsx");
+
+  assert.equal(typeof cmMod.shouldCloseMenuAfterLeafActivate, "function", "ContextMenu.tsx 必须导出 shouldCloseMenuAfterLeafActivate");
+  assert.equal(cmMod.shouldCloseMenuAfterLeafActivate({ id: "open", label: "打开" }), true);
+  assert.equal(cmMod.shouldCloseMenuAfterLeafActivate({ id: "retry", label: "重新加载打开方式", keepOpen: true }), false);
+
+  assert.equal(typeof cmMod.resolveContextMenuKeyAction, "function", "ContextMenu.tsx 必须导出 resolveContextMenuKeyAction");
+  assert.equal(cmMod.resolveContextMenuKeyAction({ key: "Tab", isSubmenuOpen: false }), "close-all", "一级菜单按 Tab 应关闭整套菜单");
+  assert.equal(cmMod.resolveContextMenuKeyAction({ key: "Tab", isSubmenuOpen: true }), "close-all", "二级子菜单按 Tab 应关闭整套菜单");
+  assert.equal(cmMod.resolveContextMenuKeyAction({ key: "Escape", isSubmenuOpen: true }), "close-all", "UIP-0096：展开二级子菜单按 Escape 一次关闭整套菜单");
+  assert.equal(cmMod.resolveContextMenuKeyAction({ key: "ArrowLeft", isSubmenuOpen: true }), "close-submenu", "ArrowLeft 仅收起子菜单");
+
+  assert.equal(typeof cmMod.resolveSubmenuFocusAfterLoad, "function", "ContextMenu.tsx 必须导出 resolveSubmenuFocusAfterLoad");
+  // 加载中（全为禁用占位）保持 pending 并聚焦子菜单容器
+  assert.deepEqual(
+    cmMod.resolveSubmenuFocusAfterLoad({
+      focusWhenLoaded: true,
+      subActions: [{ id: "__submenu-loading", label: "正在加载打开方式…", disabled: true }],
+    }),
+    { targetIndex: -1, keepPendingFocus: true, focusContainer: true },
+  );
+  // 加载完成后自动聚焦首个可用项并消费 pending 标志
+  assert.deepEqual(
+    cmMod.resolveSubmenuFocusAfterLoad({
+      focusWhenLoaded: true,
+      subActions: [
+        { id: "disabled-item", label: "不可用", disabled: true },
+        { id: "powershell", label: "PowerShell" },
+      ],
+    }),
+    { targetIndex: 1, keepPendingFocus: false, focusContainer: false },
+  );
+  // 加载失败生成可点击重试项同样自动聚焦
+  assert.deepEqual(
+    cmMod.resolveSubmenuFocusAfterLoad({
+      focusWhenLoaded: true,
+      subActions: [{ id: "__submenu-error", label: "重新加载打开方式", keepOpen: true }],
+    }),
+    { targetIndex: 0, keepPendingFocus: false, focusContainer: false },
+  );
+  // 非键盘/点击展开（hover 展开）不抢焦
+  assert.deepEqual(
+    cmMod.resolveSubmenuFocusAfterLoad({
+      focusWhenLoaded: false,
+      subActions: [{ id: "powershell", label: "PowerShell" }],
+    }),
+    { targetIndex: -1, keepPendingFocus: false, focusContainer: false },
+  );
+});
+
+// LP-0826：旧实现参考 ui/segmented.js:36-44,141-142（ariaLabel / ariaControls 透传与禁用已选项 roving tabIndex 兜底）
+test("LP-0826：Segmented 透传选项级 ariaLabel 与 ariaControls，并在当前选中项禁用时保证首个可用项可 Tab 聚焦", async () => {
+  const { React, renderToStaticMarkup, loadUi } = await uiPrimitivesLoader.load();
+  const { Segmented } = await loadUi("packages/elves-ui/src/primitives/Segmented.tsx");
+
+  const html = renderToStaticMarkup(
+    React.createElement(Segmented, {
+      ariaLabel: "任务详情视图",
+      value: "output",
+      options: [
+        { value: "preview", label: "预览", ariaLabel: "预览模式", ariaControls: "task-panel-preview" },
+        { value: "output", label: "输出", ariaLabel: "输出（已截取）", ariaControls: "task-panel-output" },
+      ],
+    }),
+  );
+  assert.equal(html.includes('aria-label="预览模式"'), true, "选项级 ariaLabel 必须透传到首个 tab");
+  assert.equal(html.includes('aria-controls="task-panel-preview"'), true, "选项级 ariaControls 必须透传到首个 tab");
+  assert.equal(html.includes('aria-label="输出（已截取）"'), true, "选项级 ariaLabel 必须透传到输出 tab");
+  assert.equal(html.includes('aria-controls="task-panel-output"'), true, "选项级 ariaControls 必须透传到输出 tab");
+
+  // 当前已选项被禁用时，首个可用 tab 必须授 tabindex="0" 防止整组 Tab 死锁
+  const disabledSelectedHtml = renderToStaticMarkup(
+    React.createElement(Segmented, {
+      ariaLabel: "模式",
+      value: "a",
+      options: [
+        { value: "a", label: "甲", disabled: true },
+        { value: "b", label: "乙" },
+      ],
+    }),
+  );
+  const buttons = [...disabledSelectedHtml.matchAll(/<button\b[^>]*>/g)].map(m => m[0]);
+  assert.equal(buttons.length, 2);
+  assert.equal(buttons[0].includes('tabindex="-1"'), true, "被禁用的已选项 tabindex 应为 -1");
+  assert.equal(buttons[1].includes('tabindex="0"'), true, "当前已选项禁用时首个可用 tab 必须获得 tabindex=0");
+});
+
+// LP-0827：旧实现参考 ui/select.js:10-28,44-51（ArrowUp/ArrowDown 均聚焦当前已选项、Home 首项、End 末项，保留实例品牌图标与 aria-description）
+test("LP-0827：Select 触发器 ArrowUp / ArrowDown 均按当前已选项展开，Home/End 按首末项展开，且保留品牌图标与无障碍描述", async () => {
+  const { React, renderToStaticMarkup, loadUi } = await uiPrimitivesLoader.load();
+  const selectMod = await loadUi("packages/elves-ui/src/primitives/Select.tsx");
+
+  assert.equal(typeof selectMod.resolveSelectTriggerOpenEdge, "function", "Select.tsx 必须导出 resolveSelectTriggerOpenEdge");
+  assert.equal(selectMod.resolveSelectTriggerOpenEdge("Home"), "first");
+  assert.equal(selectMod.resolveSelectTriggerOpenEdge("End"), "last");
+  assert.equal(selectMod.resolveSelectTriggerOpenEdge("ArrowDown"), "selected");
+  assert.equal(selectMod.resolveSelectTriggerOpenEdge("ArrowUp"), "selected", "ArrowUp 打开应与旧 ui/select.js:49 一致聚焦当前已选项而非末项");
+  assert.equal(selectMod.resolveSelectTriggerOpenEdge("Enter"), null);
+
+  const html = renderToStaticMarkup(
+    React.createElement(selectMod.Select, {
+      id: "instance-select",
+      ariaLabel: "会话实例",
+      value: "codex-local",
+      options: [
+        {
+          value: "codex-local",
+          label: "Codex 本机",
+          icon: React.createElement("svg", { "data-brand": "codex" }),
+        },
+      ],
+    }),
+  );
+  assert.equal(html.includes('aria-description="当前选择：Codex 本机"'), true, "Select 触发器必须保留 aria-description");
+  assert.equal(html.includes('title="会话实例：Codex 本机"'), true, "Select 触发器必须保留 title");
+  assert.equal(html.includes('data-brand="codex"'), true, "会话实例已选项必须显示品牌图标");
+});
+
+// LP-0103：搬运旧用例 scripts/harness-ui-state/12-instances-ui-components.case.mjs:1861,2865,3499（日期格式、Button 规范、DateTimePicker 几何与分层关闭；定时发送属 W1）
+test("LP-0103：日期格式午夜补零/时区/消息时间/额度重置、Button 规范契约与 DateTimePicker 分层关闭", async () => {
+  // 1) C2-0998：搬运 12-instances-ui-components.case.mjs:1861 全部非 W1 断言
+  const formatMod = await import(new URL("../assets/harness/format.js", import.meta.url));
+  const localMidnight = new Date(2026, 2, 5, 0, 5, 9).getTime();
+  assert.equal(formatMod.formatDateTime(localMidnight), "2026-03-05 00:05:09");
+  assert.equal(formatMod.formatDateTime(localMidnight, { includeSeconds: false }), "2026-03-05 00:05");
+  assert.equal(formatMod.formatDateTime(localMidnight, { includeYear: false }), "03-05 00:05:09");
+  assert.equal(formatMod.formatDate(localMidnight), "2026-03-05");
+  assert.equal(formatMod.formatTimeOnly(localMidnight), "00:05:09");
+  assert.equal(formatMod.formatTimeOnly(localMidnight, { includeSeconds: false }), "00:05");
+  assert.equal(formatMod.formatDateTimeLocalInput(localMidnight), "2026-03-05T00:05");
+  assert.deepEqual(formatMod.formatResponsiveDateTimeParts(localMidnight), {
+    fullDate: "2026-03-05 ",
+    shortDate: "03-05 ",
+    time: "00:05:09",
+    full: "2026-03-05 00:05:09",
+    iso: new Date(localMidnight).toISOString(),
+  });
+  const utcMidnight = Date.UTC(2026, 2, 5, 0, 5, 9);
+  assert.equal(formatMod.formatDateTime(utcMidnight, { includeSeconds: false, timeZone: "UTC", includeTimeZoneName: true }), "2026-03-05 00:05 UTC");
+  assert.equal(formatMod.formatDateTime(0, { fallback: "-" }), "-");
+  const msgSameDay = formatMod.formatMessageTimestamp(localMidnight, new Date(2026, 2, 5, 12, 0, 0).getTime());
+  assert.equal(msgSameDay.text, "00:05");
+  assert.equal(msgSameDay.title, "2026-03-05 00:05:09");
+  assert.equal(msgSameDay.iso, new Date(localMidnight).toISOString());
+  const msgYesterday = formatMod.formatMessageTimestamp(localMidnight, new Date(2026, 2, 6, 12, 0, 0).getTime());
+  assert.equal(msgYesterday.text, "星期四00:05");
+  assert.equal(msgYesterday.title, "2026-03-05 00:05:09");
+  const msgAcrossMidnight = formatMod.formatMessageTimestamp(new Date(2026, 2, 5, 23, 59, 59).getTime(), new Date(2026, 2, 6, 0, 0, 0).getTime());
+  assert.equal(msgAcrossMidnight.text, "星期四23:59");
+  const msgSixDaysAgo = formatMod.formatMessageTimestamp(localMidnight, new Date(2026, 2, 11, 23, 59, 0).getTime());
+  assert.equal(msgSixDaysAgo.text, "星期四00:05");
+  const msgSevenDaysAgo = formatMod.formatMessageTimestamp(localMidnight, new Date(2026, 2, 12, 0, 0, 0).getTime());
+  assert.equal(msgSevenDaysAgo.text, "3月5日 00:05");
+  assert.equal(msgSevenDaysAgo.title, "2026-03-05 00:05:09");
+  const msgLeapDay = formatMod.formatMessageTimestamp(new Date(2024, 1, 29, 9, 8, 7).getTime(), new Date(2024, 2, 7, 9, 8, 7).getTime());
+  assert.equal(msgLeapDay.text, "2月29日 09:08");
+  assert.equal(msgLeapDay.title, "2024-02-29 09:08:07");
+  const msgLastYear = formatMod.formatMessageTimestamp(localMidnight, new Date(2027, 2, 5, 12, 0, 0).getTime());
+  assert.equal(msgLastYear.text, "3月5日 00:05");
+  assert.equal(msgLastYear.title, "2026-03-05 00:05:09");
+  const msgFuture = formatMod.formatMessageTimestamp(localMidnight, new Date(2026, 2, 4, 12, 0, 0).getTime());
+  assert.equal(msgFuture.text, "3月5日 00:05");
+  for (const invalid of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, null, 8640000000000001]) {
+    assert.equal(formatMod.formatMessageTimestamp(invalid, localMidnight), null);
+  }
+  assert.equal(formatMod.formatQuotaResetCompact(1000 + 25 * 60000, 1000), "25m");
+  assert.equal(formatMod.formatQuotaResetCompact(1000, 1000, { fullWindow: "5h" }), "5h");
+  assert.equal(formatMod.formatQuotaResetCompact(500, 1000), "");
+  assert.equal(formatMod.formatQuotaResetDetailed(1000 + 138 * 60000, 1000), "2小时18分钟");
+  assert.equal(formatMod.formatQuotaResetDetailed(1000, 1000, { fullWindow: "5小时" }), "5小时");
+  assert.equal(formatMod.formatQuotaResetDetailed(500, 1000), "");
+
+  // 2) C2-1005：Button 遵循 DESIGN.md 尺寸/1.5x 最小宽/窄屏线性内边距/1px 内描边/星轨彗星加载（无旧 CSS 圆环）
+  const { React, renderToStaticMarkup, loadUi } = await uiPrimitivesLoader.load();
+  const { Button } = await loadUi("packages/elves-ui/src/primitives/Button.tsx");
+  const uiCss = loadUiStylesheet("ui-workspace");
+  assert.ok(uiCss.hasDeclaration(":where(:root)", "--ui-control-pad-x", /^calc\(5px \+ \(clamp\(360px,\s*100vw,\s*760px\) - 360px\) \/ 80\)$/));
+  const btnSmHtml = renderToStaticMarkup(React.createElement(Button, { size: "sm" }, "确定"));
+  const btnMdHtml = renderToStaticMarkup(React.createElement(Button, { size: "md", variant: "primary" }, "保存"));
+  const btnLgHtml = renderToStaticMarkup(React.createElement(Button, { size: "lg", loading: true }, "提交"));
+  assert.equal(btnSmHtml.includes("h-8") && btnSmHtml.includes("min-w-[48px]"), true, "sm 按钮应为 32px 高、1.5x=48px 最小宽");
+  assert.equal(btnMdHtml.includes("h-9") && btnMdHtml.includes("min-w-[54px]"), true, "md 按钮应为 36px 高、1.5x=54px 最小宽");
+  assert.equal(btnLgHtml.includes("h-10") && btnLgHtml.includes("min-w-[60px]"), true, "lg 按钮应为 40px 高、1.5x=60px 最小宽");
+  assert.equal(btnLgHtml.includes('aria-busy="true"') && btnLgHtml.includes("invisible"), true, "loading 态必须锁宽隐藏文字并渲染星轨指示器");
+  assert.equal(btnLgHtml.includes("<svg"), true, "loading 指示器必须使用星轨 SVG 而非旧 CSS 圆环");
+
+  // 3) C2-1014：DateTimePicker 几何契约与分层关闭（打开小时/分钟子下拉不得顶掉外层，Escape 先关子下拉再关日期浮层）
+  const dtMod = await loadUi("packages/elves-ui/src/components/DateTimePicker.tsx");
+  const dtSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/components/DateTimePicker.tsx"), "utf8");
+  assert.equal(dtSrc.includes("max-w-[38px]") && dtSrc.includes("h-[28px]"), true, "日期格须满足宽大于高 38×28px");
+  assert.equal(dtSrc.includes("w-[326px]") && dtSrc.includes("w-[118px]"), true, "快捷栏 118px + 日历列 326px 几何比例");
+  assert.equal(dtSrc.includes('type="datetime-local"'), false, "不得回退原生 datetime-local 控件");
+  assert.equal(
+    typeof dtMod.resolveDateTimeOverlayDismiss,
+    "function",
+    "DateTimePicker.tsx 必须导出 resolveDateTimeOverlayDismiss 实现分层关闭与归属子下拉防互斥",
+  );
+  assert.equal(
+    dtMod.resolveDateTimeOverlayDismiss({ reason: "superseded", openTimePopupCount: 1 }),
+    "ignore",
+    "归属时间子下拉（popup）打开触发 superseded 时不得关闭外层 DateTimePicker",
+  );
+  assert.equal(
+    dtMod.resolveDateTimeOverlayDismiss({ reason: "escape", openTimePopupCount: 1 }),
+    "close-time-popup",
+    "时间子下拉展开时按 Escape 必须先关子下拉（popup），再由下一次 Escape 关日期时间浮层（datetime）",
+  );
+  assert.equal(
+    dtMod.resolveDateTimeOverlayDismiss({ reason: "escape-key", openTimePopupCount: 0 }),
+    "close-escape",
+    "无时间子下拉展开时按 Escape 应恢复快照并关闭日期时间浮层",
+  );
+  assert.equal(dtMod.resolveDateTimeOverlayDismiss({ reason: "superseded", openTimePopupCount: 0 }), "close", "外部其他浮层打开时应正常关闭日期时间浮层");
+});
+
+// LP-0260：搬运旧用例 scripts/conversation-pane-dom.test.mjs:5313,5336（非法日期置空保留原文、icon 根容器透传 aria-invalid、disabled 关闭浮层）
+test("LP-0260：DateTimePicker 直接输入非法日期置空且保留原文、透传根 aria-invalid 且禁用同步关浮层", async () => {
+  const { React, renderToStaticMarkup, loadUi } = await uiPrimitivesLoader.load();
+  const dtMod = await loadUi("packages/elves-ui/src/components/DateTimePicker.tsx");
+  const dtSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/components/DateTimePicker.tsx"), "utf8");
+
+  // 1) invalid=true/false 时，icon 模式根容器 div 与内部 input 必须同步透传/移除 aria-invalid="true"
+  const invalidHtml = renderToStaticMarkup(
+    React.createElement(dtMod.DateTimePicker, {
+      id: "dt-lp0260-invalid",
+      triggerMode: "icon",
+      ariaLabel: "选择时间",
+      value: "2026-12-01T09:45",
+      invalid: true,
+      onChange() {},
+    }),
+  );
+  const invalidRootTag = invalidHtml.match(/^<div\b[^>]*>/)?.[0] ?? "";
+  const invalidInputTag = invalidHtml.match(/<input\b[^>]*>/)?.[0] ?? "";
+  assert.equal(invalidRootTag.includes('aria-invalid="true"'), true, "icon 模式根容器 div 必须透传 aria-invalid=true");
+  assert.equal(invalidInputTag.includes('aria-invalid="true"'), true, "icon 模式内部 input 必须透传 aria-invalid=true");
+
+  const validHtml = renderToStaticMarkup(
+    React.createElement(dtMod.DateTimePicker, {
+      id: "dt-lp0260-valid",
+      triggerMode: "icon",
+      ariaLabel: "选择时间",
+      value: "2026-12-01T09:45",
+      invalid: false,
+      onChange() {},
+    }),
+  );
+  const validRootTag = validHtml.match(/^<div\b[^>]*>/)?.[0] ?? "";
+  const validInputTag = validHtml.match(/<input\b[^>]*>/)?.[0] ?? "";
+  assert.equal(validRootTag.includes("aria-invalid"), false, "invalid=false 时根容器不得残留 aria-invalid");
+  assert.equal(validInputTag.includes("aria-invalid"), false, "invalid=false 时内部 input 不得残留 aria-invalid");
+
+  assert.equal(typeof dtMod.resolveDirectTextEdit, "function", "DateTimePicker.tsx 必须导出 resolveDirectTextEdit 以验证直接编辑与非法日期行为");
+
+  // 2) 合法输入 "2026/12/1 9:5"：输入时即时解析更新值，失焦时规范化为 "2026-12-01 09:05"
+  const minMs = new Date(2026, 11, 1, 9, 0, 0, 0).getTime();
+  const maxMs = new Date(2026, 11, 2, 9, 0, 0, 0).getTime();
+  const prevMs = new Date(2026, 11, 1, 9, 30, 0, 0).getTime();
+  const expectedValidMs = new Date(2026, 11, 1, 9, 5, 0, 0).getTime();
+
+  const typingValid = dtMod.resolveDirectTextEdit("2026/12/1 9:5", {
+    mode: "datetime",
+    minMs,
+    maxMs,
+    currentValueMs: prevMs,
+    normalizeOnValid: false,
+  });
+  assert.equal(typingValid.nextValueMs, expectedValidMs);
+  assert.equal(typingValid.emitChange, true);
+  assert.equal(typingValid.nextInputText, "2026/12/1 9:5", "输入过程中保留用户输入原文不抢改光标");
+  assert.equal(typingValid.preserveInvalidText, false);
+
+  const blurredValid = dtMod.resolveDirectTextEdit("2026/12/1 9:5", {
+    mode: "datetime",
+    minMs,
+    maxMs,
+    currentValueMs: expectedValidMs,
+    normalizeOnValid: true,
+  });
+  assert.equal(blurredValid.nextValueMs, expectedValidMs);
+  assert.equal(blurredValid.emitChange, false);
+  assert.equal(blurredValid.nextInputText, "2026-12-01 09:05", "失焦后合法日期必须规范化为标准格式");
+
+  // 3) 非法输入 "2026-02-30 10:00"：立即将当前值置空（emitChange=true, nextValueMs=null）同时保留原文
+  const typingInvalid = dtMod.resolveDirectTextEdit("2026-02-30 10:00", {
+    mode: "datetime",
+    minMs,
+    maxMs,
+    currentValueMs: expectedValidMs,
+    normalizeOnValid: false,
+  });
+  assert.equal(typingInvalid.nextValueMs, null, "非法日期必须立即把组件当前值置空");
+  assert.equal(typingInvalid.emitChange, true, "由合法值变为非法日期必须触发 onChange(null)");
+  assert.equal(typingInvalid.nextInputText, "2026-02-30 10:00", "非法日期必须保留用户输入原文");
+  assert.equal(typingInvalid.preserveInvalidText, true, "非法日期原文必须受保护，不得被后续受控同步抹空");
+
+  const blurredInvalid = dtMod.resolveDirectTextEdit("2026-02-30 10:00", {
+    mode: "datetime",
+    minMs,
+    maxMs,
+    currentValueMs: null,
+    normalizeOnValid: true,
+  });
+  assert.equal(blurredInvalid.nextValueMs, null);
+  assert.equal(blurredInvalid.emitChange, false);
+  assert.equal(blurredInvalid.nextInputText, "2026-02-30 10:00", "失焦后非法日期仍保留原文");
+  assert.equal(blurredInvalid.invalid, true);
+  assert.equal(blurredInvalid.preserveInvalidText, true);
+
+  // 4) disabled=true 同步禁用输入框与图标按钮、写 data-disabled="true" 并关闭已开浮层
+  const disabledHtml = renderToStaticMarkup(
+    React.createElement(dtMod.DateTimePicker, {
+      id: "dt-lp0260-disabled",
+      triggerMode: "icon",
+      ariaLabel: "选择时间",
+      value: "2026-12-01T09:45",
+      disabled: true,
+      onChange() {},
+    }),
+  );
+  const disabledRootTag = disabledHtml.match(/^<div\b[^>]*>/)?.[0] ?? "";
+  const disabledInputTag = disabledHtml.match(/<input\b[^>]*>/)?.[0] ?? "";
+  const disabledIconBtnTag = disabledHtml.match(/<button\b[^>]*>/)?.[0] ?? "";
+  assert.equal(disabledRootTag.includes('data-disabled="true"'), true);
+  assert.equal(/\bdisabled(?:=""|\b)/.test(disabledInputTag), true);
+  assert.equal(/\bdisabled(?:=""|\b)/.test(disabledIconBtnTag), true);
+  assert.equal(
+    /if\s*\(\s*disabled\s*&&\s*currentOpen\s*\)\s*\{?\s*setOpenState\(\s*false\s*\)/.test(dtSrc),
+    true,
+    "disabled 切换为 true 时必须同步关闭已打开的日期浮层",
+  );
+});
+
+// LP-0333：搬运旧用例 scripts/harness-ui-state/03-files-subagents-filters.case.mjs:2568,2589,2613,2781,3457,3472,3508
+test("LP-0333：ContextMenu 空子菜单与异步加载 aria-busy、外观恢复默认中止守卫与 manual/auto 主题存储口径", async () => {
+  const { loadUi } = await uiPrimitivesLoader.load();
+  const cmMod = await loadUi("packages/elves-ui/src/components/ContextMenu.tsx");
+  const cmSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/components/ContextMenu.tsx"), "utf8");
+  const appearanceSectionMod = await loadUi("apps/elves-workspace/src/pages/settings/appearance/AppearanceSection.tsx");
+  const appearanceModelMod = await loadUi("apps/elves-workspace/src/pages/settings/model/appearanceModel.ts");
+
+  // 1) C2-0306：空子菜单（submenu: []）可展开、渲染 .menu-description「暂无可用选项」且零按钮，ArrowLeft 返回父项
+  assert.equal(typeof cmMod.hasUsableSubmenu, "function", "ContextMenu.tsx 必须导出 hasUsableSubmenu");
+  assert.equal(cmMod.hasUsableSubmenu({ id: "empty", label: "空目录", submenu: [] }), true, "空数组 submenu: [] 必须允许展开并展示空态说明");
+  assert.equal(cmMod.hasUsableSubmenu({ id: "disabled-empty", label: "禁用空目录", disabled: true, submenu: [] }), false);
+  assert.equal(cmMod.hasUsableSubmenu({ id: "leaf", label: "普通项" }), false);
+  assert.equal(cmMod.CONTEXT_MENU_EMPTY_TEXT, "暂无可用选项");
+  assert.equal(cmSrc.includes("menu-description") && cmSrc.includes("CONTEXT_MENU_EMPTY_TEXT"), true, "空子菜单必须渲染 .menu-description「暂无可用选项」");
+  assert.equal(cmMod.resolveContextMenuKeyAction({ key: "ArrowLeft", isSubmenuOpen: true }), "close-submenu");
+
+  // 2) C2-0307 & C2-0308：异步子菜单无缓存加载中必须置 aria-busy="true"，失败提供可点击「重新加载打开方式」原地重试
+  assert.equal(/aria-busy=\{[^}]*\?\s*"true"\s*:\s*undefined\}/.test(cmSrc), true, "异步子菜单加载期间子菜单容器必须设置 aria-busy=true");
+  let retryCalls = 0;
+  const retryAction = cmMod.buildAsyncSubmenuErrorItem(new Error("读取失败"), () => {
+    retryCalls += 1;
+  });
+  assert.equal(retryAction.title, "重新加载打开方式");
+  assert.equal(retryAction.keepOpen, true);
+  retryAction.onSelect();
+  assert.equal(retryCalls, 1);
+
+  // 3) C2-0294/0295/0296：外观恢复默认确认守卫（关闭/卸载、换授权 scope、背景忙态均中止，不改设置）
+  assert.equal(typeof appearanceSectionMod.canExecuteAppearanceReset, "function", "AppearanceSection.tsx 必须导出 canExecuteAppearanceReset");
+  assert.equal(typeof appearanceSectionMod.shouldApplyAppearanceResetResult, "function", "AppearanceSection.tsx 必须导出 shouldApplyAppearanceResetResult");
+  const baseGuard = {
+    mounted: true,
+    confirmOpen: true,
+    backgroundBusy: false,
+    resetting: false,
+    capturedScope: "device-a:1",
+    currentScope: "device-a:1",
+  };
+  assert.equal(appearanceSectionMod.canExecuteAppearanceReset(baseGuard), true);
+  assert.equal(appearanceSectionMod.canExecuteAppearanceReset({ ...baseGuard, mounted: false }), false, "关闭/卸载设置页时必须中止恢复");
+  assert.equal(appearanceSectionMod.canExecuteAppearanceReset({ ...baseGuard, confirmOpen: false }), false, "确认框已关闭时必须中止恢复");
+  assert.equal(appearanceSectionMod.canExecuteAppearanceReset({ ...baseGuard, currentScope: "device-b:1" }), false, "更换授权设备时必须中止恢复");
+  assert.equal(appearanceSectionMod.canExecuteAppearanceReset({ ...baseGuard, currentScope: "device-a:2" }), false, "重新授权后必须中止恢复");
+  assert.equal(appearanceSectionMod.canExecuteAppearanceReset({ ...baseGuard, backgroundBusy: true }), false, "背景操作进行中时必须中止恢复");
+  assert.equal(
+    appearanceSectionMod.shouldApplyAppearanceResetResult({
+      mounted: true,
+      capturedScope: "device-a:1",
+      currentScope: "device-a:1",
+      operation: 4,
+      latestOperation: 4,
+    }),
+    true,
+  );
+  assert.equal(
+    appearanceSectionMod.shouldApplyAppearanceResetResult({
+      mounted: false,
+      capturedScope: "device-a:1",
+      currentScope: "device-a:1",
+      operation: 4,
+      latestOperation: 4,
+    }),
+    false,
+  );
+  assert.equal(
+    appearanceSectionMod.shouldApplyAppearanceResetResult({
+      mounted: true,
+      capturedScope: "device-a:1",
+      currentScope: "device-a:2",
+      operation: 4,
+      latestOperation: 4,
+    }),
+    false,
+  );
+  assert.equal(
+    appearanceSectionMod.shouldApplyAppearanceResetResult({
+      mounted: true,
+      capturedScope: "device-a:1",
+      currentScope: "device-a:1",
+      operation: 4,
+      latestOperation: 5,
+    }),
+    false,
+  );
+
+  // 4) C2-0299：浅色/深色预览沿用 manual 存储，自动模式持久化 auto 并由自动主题决定显示
+  assert.equal(
+    typeof appearanceModelMod.resolveStoredAppearanceThemeSelection,
+    "function",
+    "appearanceModel.ts 必须导出 resolveStoredAppearanceThemeSelection 统一 manual/auto 存储口径",
+  );
+  assert.deepEqual(appearanceModelMod.resolveStoredAppearanceThemeSelection("dark", "light"), { themeMode: "manual", theme: "dark" });
+  assert.deepEqual(appearanceModelMod.resolveStoredAppearanceThemeSelection("light", "dark"), { themeMode: "manual", theme: "light" });
+  assert.deepEqual(appearanceModelMod.resolveStoredAppearanceThemeSelection("auto", "dark"), { themeMode: "auto", theme: "dark" });
+  assert.deepEqual(appearanceModelMod.resolveStoredAppearanceThemeSelection("system", "light"), { themeMode: "auto", theme: "light" });
+});
+
+// LP-0711：旧实现参考 features/settings/instance-settings.js:2911-2984（进入设置恢复记忆实例、显式目标失效保留且不静默切换、HooksSection 对齐）
+test("LP-0711：设置页实例记忆恢复、目录刷新/切页显式目标失效保留与 HooksSection 禁用不可用项", async () => {
+  const { React, renderToStaticMarkup, loadUi } = await uiPrimitivesLoader.load();
+  const runtimeCardMod = await loadUi("apps/elves-workspace/src/pages/settings/instances/InstanceRuntimeCard.tsx");
+  const identityRowMod = await loadUi("apps/elves-workspace/src/pages/settings/instances/InstanceIdentityRow.tsx");
+  const hooksSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/extensions/HooksSection.tsx"), "utf8");
+
+  assert.equal(typeof runtimeCardMod.resolveInstanceSelectionOnSync, "function", "InstanceRuntimeCard.tsx 必须导出 resolveInstanceSelectionOnSync");
+
+  const codexLocal = { id: "codex:local", backend: "codex", label: "Codex · 本机", installed: true, ready: true };
+  const claudeWsl = { id: "claude:wsl:dev", backend: "claude", label: "Claude · WSL · dev", installed: true, ready: true };
+  const claudeErrored = { id: "claude:wsl:dev", backend: "claude", label: "Claude · WSL · dev", installed: true, ready: false, error: "WSL 已停止" };
+  const agyUninstalled = { id: "antigravity:local", backend: "antigravity", label: "Antigravity · 本机", installed: false, ready: false };
+
+  // 1) 首次进入设置页（无显式目标）：记忆实例可用则恢复，失效或无记忆则回退首个已安装可用实例
+  assert.deepEqual(
+    runtimeCardMod.resolveInstanceSelectionOnSync({
+      sorted: [codexLocal, claudeWsl],
+      explicitTarget: "",
+      rememberedTarget: "claude:wsl:dev",
+      allowUninstalled: true,
+      mode: "show",
+      userSelected: false,
+      hasRecord: false,
+    }),
+    { kind: "select", instanceId: "claude:wsl:dev" },
+  );
+  assert.deepEqual(
+    runtimeCardMod.resolveInstanceSelectionOnSync({
+      sorted: [agyUninstalled, codexLocal],
+      explicitTarget: "",
+      rememberedTarget: "claude:wsl:gone",
+      allowUninstalled: true,
+      mode: "show",
+      userSelected: false,
+      hasRecord: false,
+    }),
+    { kind: "select", instanceId: "codex:local" },
+  );
+
+  // 2) 页面内已显式选中目标在切页重进（mode="show", userSelected=false）或目录刷新中消失/报错时，必须保留原目标并停止写入，不静默切回其他实例
+  assert.deepEqual(
+    runtimeCardMod.resolveInstanceSelectionOnSync({
+      sorted: [codexLocal],
+      explicitTarget: "claude:wsl:dev",
+      rememberedTarget: "",
+      allowUninstalled: true,
+      mode: "show",
+      userSelected: false,
+      hasRecord: false,
+    }),
+    {
+      kind: "unavailable",
+      instanceId: "claude:wsl:dev",
+      message: "所选实例暂不可用，请等待实例目录更新或明确选择其他实例。",
+    },
+  );
+  assert.deepEqual(
+    runtimeCardMod.resolveInstanceSelectionOnSync({
+      sorted: [codexLocal, claudeErrored],
+      explicitTarget: "claude:wsl:dev",
+      rememberedTarget: "",
+      allowUninstalled: true,
+      mode: "show",
+      userSelected: false,
+      hasRecord: false,
+    }),
+    {
+      kind: "unavailable",
+      instanceId: "claude:wsl:dev",
+      message: "所选实例暂不可用，请等待实例目录更新或明确选择其他实例。",
+    },
+  );
+  // 扩展页（allowUninstalled=false）显式目标变为未安装时，保留原目标并输出未安装提示
+  assert.deepEqual(
+    runtimeCardMod.resolveInstanceSelectionOnSync({
+      sorted: [codexLocal, agyUninstalled],
+      explicitTarget: "antigravity:local",
+      rememberedTarget: "",
+      allowUninstalled: false,
+      mode: "show",
+      userSelected: false,
+      hasRecord: false,
+    }),
+    {
+      kind: "unavailable",
+      instanceId: "antigravity:local",
+      message: "所选实例尚未安装，请先在「会话实例」页完成安装。",
+    },
+  );
+  // 后台静默强扫与手动重读时，已显式选中目标失效同样保留原目标不静默切换
+  assert.deepEqual(
+    runtimeCardMod.resolveInstanceSelectionOnSync({
+      sorted: [codexLocal],
+      explicitTarget: "claude:wsl:dev",
+      rememberedTarget: "",
+      allowUninstalled: true,
+      mode: "quiet",
+      userSelected: true,
+      hasRecord: true,
+    }),
+    {
+      kind: "unavailable",
+      instanceId: "claude:wsl:dev",
+      message: "所选实例暂不可用，请等待实例目录更新或明确选择其他实例。",
+    },
+  );
+
+  // 3) InstanceHeaderCard 在 selectedId 已从列表消失时，仍保留该失效目标显示（不静默显示其他实例）
+  const headerHtml = renderToStaticMarkup(
+    React.createElement(identityRowMod.InstanceHeaderCard, {
+      instances: [codexLocal],
+      selectedId: "claude:wsl:gone",
+      currentInstance: null,
+      record: null,
+      loadingSkeleton: false,
+      controlsLocked: false,
+      isUninstalled: false,
+      isDisplayed: false,
+      displaySwitchDisabled: true,
+      loginOp: identityRowMod.DEFAULT_LOGIN_OP,
+      canOpenDesktopApi: false,
+      canOperateIdentity: false,
+      emailRevealed: false,
+      onSelectInstance() {},
+      onToggleDisplay() {},
+      onToggleEmailRevealed() {},
+      onOpenApiSettings() {},
+      onStartLogin() {},
+      onStartLogout() {},
+    }),
+  );
+  assert.equal(headerHtml.includes("claude:wsl:gone"), true, "InstanceHeaderCard 下拉必须保留已失效的显式选中目标");
+
+  // 4) HooksSection 同步接入实例记忆恢复与 allowUnavailable={false}
+  assert.equal(hooksSrc.includes("readRememberedSettingsInstance"), true, "HooksSection 必须读取上次设置页记忆实例");
+  assert.equal(hooksSrc.includes("rememberSettingsInstance"), true, "HooksSection 切换实例必须写入记忆");
+  assert.equal(hooksSrc.includes("allowUnavailable={false}"), true, "HooksSection 下拉必须禁用不可用/报错实例");
 });

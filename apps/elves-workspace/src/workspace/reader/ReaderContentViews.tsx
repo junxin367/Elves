@@ -1,8 +1,6 @@
 import { Badge, Button, FileIcon, Icon, Segmented, StateBlock, StateStage, cn, copyText as copyClipboardText } from "@elves/ui";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { formatByteSize } from "../../../../../assets/harness/format.js";
-import { formatDiffLineRangeLabel } from "../../engines/diff";
 import {
   type FileCodeHighlightSnapshot,
   buildFileCodeHighlightKey,
@@ -11,6 +9,23 @@ import {
 } from "../../engines/highlight/sharedHighlighter";
 import { MarkdownView } from "../../engines/markdown";
 import { useTextIndex } from "../../workers/document/useTextIndex";
+import {
+  type FileWindowLocalError,
+  PREVIEW_CONTROLS_SHELL_STYLE,
+  invalidateWorkspaceFilePreview,
+  parseFileWindowRequestError,
+  resolveFileWindowBannerState,
+} from "../runtime/readerController";
+import { type ReaderCodeQuotePayload, extractCodeSelectionQuote } from "./MediaLightboxDialogs";
+import {
+  type FileDetailViewProps,
+  type InFlightTextWindowState,
+  type ShortViewportAutofillState,
+  TEXT_WINDOW_AUTOLOAD_THRESHOLD_PX,
+  applyTextWindowLayoutSync,
+  executeTextWindowAutoLoad,
+  maybeAutofillShortTextViewport,
+} from "./ReaderContentViewsParts";
 import { FileEntryTrailingMeta, useRestoredScrollTop } from "./ReaderListViews";
 import {
   ArchiveHeaderActions,
@@ -28,19 +43,23 @@ import {
   computeRichDocumentHeaderState,
 } from "./RichFilePreviewers";
 import {
-  HTML_PREVIEW_MAX_BYTES,
   type ReaderFileFormatRequest,
   type ReaderFileViewMode,
-  type ReaderFileWindowRequest,
-  type ReaderTab,
   computeTextWindowNavigation,
   displayWorkspaceName,
   displayWorkspacePath,
-  isHtmlFilePath,
-  isMarkdownFilePath,
-  resolveFilePreviewKind,
   resolveRelativeFileLink,
 } from "./readerStore";
+import {
+  type PendingTextWindowScrollComp,
+  computeTextWindowAutoLoadDirection,
+  deriveFileDetailViewMeta,
+  getParentDirectoryPath,
+  markTabManualViewModePreference,
+  resolveDirectoryPreviewTarget,
+  sortDirectoryPreviewEntries,
+} from "./readerStoreHelpers";
+import { createPreviewControlsScrollController } from "./sideSessionMenuHooks";
 import { useFileLineHeight } from "./useReaderHooks";
 
 export { DiffDetailView, type DiffDetailViewProps } from "./DiffDetailView";
@@ -55,48 +74,9 @@ export {
   flattenVisibleFileTree,
 } from "./ReaderListViews";
 
-export interface ReaderCodeQuotePayload {
-  kind: "file";
-  filePath: string;
-  startLine: number;
-  endLine: number;
-  text: string;
-  lineRangeLabel: string;
-}
+export type { FileDetailViewProps, ReaderCodeQuotePayload };
 
-// 用户要求：超过 4 MiB 大文本（含超大 HTML 源码与大日志）改为滚动自动加载，去掉分窗按钮条与 4 MiB 提示条；
-// 距上下边界 240px 内自动请求相邻 256 KiB 分段，并与 2 MiB 滑动窗口配合执行顶部滚动位置补偿。
-const TEXT_WINDOW_AUTOLOAD_THRESHOLD_PX = 240;
-const TEXT_WINDOW_SHORT_VIEWPORT_MAX_AUTOFILLS = 3;
-// 用户要求预览第二行更快收展：滚动距离减半为至少 80px 或一倍工具行高度；
-// 文件与变更预览共用此处，style.css 同步缩短为 .10s，短文件、缩放及内层滚动保护保持有效。
-const PREVIEW_SECOND_LINE_SCROLL_THRESHOLD_PX = 80;
-
-export interface FileDetailViewProps {
-  tab: ReaderTab;
-  authEpoch?: number;
-  visible?: boolean;
-  /** 移动端整页头栏已承载标题与刷新时隐藏桌面第 1 层详情页头 */
-  hideDetailHeader?: boolean;
-  isDesktopClient?: boolean;
-  isAndroidContainer?: boolean;
-  allowHtmlPreview?: boolean;
-  onChangeViewMode: (mode: ReaderFileViewMode) => void;
-  onToggleWrapLines: () => void;
-  onToggleSpreadsheetLayout?: () => void;
-  onToggleLineNumbers?: () => void;
-  onLoadTextWindow?: (request: ReaderFileWindowRequest) => void | Promise<unknown>;
-  onRequestFormat?: (request: ReaderFileFormatRequest) => void;
-  onOpenFileLink?: (path: string, line?: number | null) => void;
-  onOpenHtmlPreview?: (path: string) => void;
-  onOpenExternalHtml?: (path: string) => void;
-  onOpenInDefaultApp?: (path: string) => void;
-  onDownloadFile?: (path: string) => void;
-  onCopyText?: (value: string) => void;
-  onQuoteCode?: (quote: ReaderCodeQuotePayload) => void;
-  onRefresh?: () => void;
-  onScrollTopChange: (scrollTop: number) => void;
-}
+const INITIAL_MARKDOWN_LIGHTBOX = { open: false, src: "", alt: "", isDiagram: false };
 
 /**
  * 全格式文件只读详情视图（file）：
@@ -111,7 +91,8 @@ export function FileDetailView({
   hideDetailHeader = false,
   isDesktopClient = false,
   isAndroidContainer = false,
-  allowHtmlPreview = true,
+  // 按 6072e9be6 恢复（LP-0347）：旧位置 assets/harness/session-files.js:1191，默认关闭 HTML 隔离预览。
+  allowHtmlPreview = false,
   onChangeViewMode,
   onToggleWrapLines,
   onToggleSpreadsheetLayout,
@@ -119,6 +100,7 @@ export function FileDetailView({
   onRequestFormat,
   onOpenFileLink,
   onOpenHtmlPreview,
+  onOpenExternalHtml,
   onOpenInDefaultApp,
   onDownloadFile,
   onCopyText,
@@ -128,49 +110,35 @@ export function FileDetailView({
 }: FileDetailViewProps) {
   const { ref: scrollRef, handleScroll } = useRestoredScrollTop(tab.id, tab.scrollTop, onScrollTopChange);
   const codeRootRef = useRef<HTMLDivElement | null>(null);
-  const lastGestureScrollRef = useRef<{ top: number; userDriven: boolean }>({ top: 0, userDriven: false });
-  const inFlightWindowRef = useRef<{ key: string; direction: "prev" | "next"; asyncHandled: boolean } | null>(null);
-  const pendingScrollCompRef = useRef<{
-    tabId: string;
-    prevScrollHeight: number;
-    prevScrollTop: number;
-    prevStart: number;
-    prevEnd: number;
-    direction: "prev" | "next";
-  } | null>(null);
+  const controlsShellRef = useRef<HTMLDivElement | null>(null);
+  const controlsBarRef = useRef<HTMLDivElement | null>(null);
+  const previewBodyRef = useRef<HTMLDivElement | null>(null);
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const controlsScrollRef = useRef<ReturnType<typeof createPreviewControlsScrollController> | null>(null);
+  const inFlightWindowRef = useRef<InFlightTextWindowState | null>(null);
+  const pendingScrollCompRef = useRef<PendingTextWindowScrollComp | null>(null);
   const suppressAutoLoadRef = useRef(false);
   const tailPositionedTabRef = useRef<Set<string>>(new Set());
-  const autofillCountRef = useRef<{ tabId: string; count: number; lastEnd: number }>({ tabId: "", count: 0, lastEnd: -1 });
+  const autofillCountRef = useRef<ShortViewportAutofillState>({ tabId: "", count: 0, lastEnd: -1 });
   const [autoLoadingDir, setAutoLoadingDir] = useState<"prev" | "next" | null>(null);
+  const [formatLoading, setFormatLoading] = useState(false);
+  const [localWindowError, setLocalWindowError] = useState<FileWindowLocalError | null>(null);
   const [pendingQuote, setPendingQuote] = useState<ReaderCodeQuotePayload | null>(null);
   const [localSheetLayout, setLocalSheetLayout] = useState<"compact" | "original">("compact");
   const [localDocumentPage, setLocalDocumentPage] = useState(0);
-  const [secondLineCollapsed, setSecondLineCollapsed] = useState(false);
-  const [markdownLightbox, setMarkdownLightbox] = useState<{ open: boolean; src: string; alt: string; isDiagram: boolean }>({
-    open: false,
-    src: "",
-    alt: "",
-    isDiagram: false,
-  });
+  const [localStatusNotice, setLocalStatusNotice] = useState<string | null>(null);
+  const [markdownLightbox, setMarkdownLightbox] = useState(INITIAL_MARKDOWN_LIGHTBOX);
 
   const fileData = tab.fileData;
-  const previewKind = resolveFilePreviewKind(tab.path, fileData);
-  const sheetLayout = onToggleSpreadsheetLayout ? (tab.spreadsheetLayout ?? "compact") : localSheetLayout;
-  const isMarkdown = isMarkdownFilePath(tab.path);
-  const isHtml = allowHtmlPreview && isHtmlFilePath(tab.path);
-  const htmlSizeBytes = fileData?.totalBytes ?? fileData?.size ?? 0;
-  const isOversizedHtml = isHtmlFilePath(tab.path) && htmlSizeBytes > HTML_PREVIEW_MAX_BYTES;
-  const isTextLike = previewKind === "text" || previewKind === "text-window" || previewKind === "markdown";
-  const showMarkdownPreview = previewKind === "markdown" && tab.viewMode === "preview";
-  // 用户要求：文件查看去除「行号」按钮，源码视图默认始终显示行号。
-  const showLineNumbers = true;
-  const displayPath = displayWorkspacePath(tab.path || tab.title);
-  const displayBaseName = displayWorkspaceName((tab.path || tab.title || "").split(/[\\/]/).filter(Boolean).at(-1) || tab.title || "文件");
+  const { effectivePath, previewKind, isMarkdown, isHtml, isOversizedHtml, isTextLike, showMarkdownPreview, displayPath, displayBaseName, fileSizeLabel } =
+    deriveFileDetailViewMeta(tab, fileData, allowHtmlPreview);
   // 用户定稿（UIP-0333）：保留新版文件详情页头（含文件图标、刷新按钮，不加回 Git 分支），
   // 仅当路径与文件名相同（例如根目录文件 Cargo.lock / AGENTS.md）时省略第二行重复路径，确保根目录文件名只出现 1 次。
   const showDetailPathSubtitle = Boolean(displayPath && displayPath.replace(/^(?:\.[\\/])+/u, "") !== displayBaseName);
-  const fileSizeBytes = typeof fileData?.totalBytes === "number" ? fileData.totalBytes : typeof fileData?.size === "number" ? fileData.size : null;
-  const fileSizeLabel = fileSizeBytes !== null ? formatByteSize(fileSizeBytes) : "";
+  const sheetLayout = onToggleSpreadsheetLayout ? (tab.spreadsheetLayout ?? "compact") : localSheetLayout;
+  // 用户要求：文件查看去除「行号」按钮，源码视图默认始终显示行号。
+  const showLineNumbers = true;
   // 用户要求：PDF、文档与归档原本独立的第 3 层信息/操作栏合并为一行放入第 2 层文件容量位置。
   const docHeaderState = useMemo(
     () =>
@@ -180,17 +148,71 @@ export function FileDetailView({
     [fileData, localDocumentPage, onRequestFormat, previewKind],
   );
   const archiveHeaderState = useMemo(() => (fileData && previewKind === "archive" ? computeArchiveHeaderState(fileData) : null), [fileData, previewKind]);
+  const isStaticMediaPreviewRef = useRef(false);
+  isStaticMediaPreviewRef.current = previewKind === "image" || previewKind === "audio" || previewKind === "video";
+  // 按 6072e9be6 恢复（LP-0766）：旧位置 assets/harness/session-files.js:2175-2207，
+  // 包装格式分页切换请求，请求期间展示「正在读取…」，非 401 失败附带「重新打开」按钮。
+  const handleRequestFormat = useCallback(
+    (request: ReaderFileFormatRequest) => {
+      if (!onRequestFormat) return;
+      setLocalWindowError(null);
+      setFormatLoading(true);
+      try {
+        const result = onRequestFormat(request);
+        if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+          Promise.resolve(result)
+            .catch(error => setLocalWindowError(parseFileWindowRequestError(error)))
+            .finally(() => setFormatLoading(false));
+        } else {
+          setFormatLoading(false);
+        }
+      } catch (error) {
+        setFormatLoading(false);
+        setLocalWindowError(parseFileWindowRequestError(error));
+      }
+    },
+    [onRequestFormat],
+  );
+  const wrappedOnRequestFormat = onRequestFormat ? handleRequestFormat : undefined;
   const handleDocumentGoPage = useCallback(
     (nextPage: number) => {
       if (!docHeaderState) return;
       const clamped = Math.max(0, Math.min(docHeaderState.displayPageCount - 1, nextPage));
-      if (docHeaderState.useServerPaging) {
-        onRequestFormat?.({ page: clamped });
-      } else {
-        setLocalDocumentPage(clamped);
-      }
+      if (docHeaderState.useServerPaging) wrappedOnRequestFormat?.({ page: clamped });
+      else setLocalDocumentPage(clamped);
     },
-    [docHeaderState, onRequestFormat],
+    [docHeaderState, wrappedOnRequestFormat],
+  );
+  // 用户要求两种文件预览的第二行随阅读手势渐隐、收起；只处理用户输入，不把缓存恢复和布局变化当成滚动意图。（LP-0761 按 6072e9be6 恢复）
+  // 复用 createPreviewControlsScrollController 统一实现 wheel/touch 渐进收展、内层滚动区保护与 controls focusin 键盘聚焦自动展开（图片/音视频不激活）。
+  const hasFileData = Boolean(fileData);
+  useEffect(() => {
+    const shell = controlsShellRef.current;
+    const controls = controlsBarRef.current;
+    const body = scrollRef.current ?? previewBodyRef.current;
+    if (!shell || !controls || !body) return;
+    const ctrl = createPreviewControlsScrollController({
+      shell,
+      body,
+      controls,
+      isActive: () => visibleRef.current && !isStaticMediaPreviewRef.current && !shell.closest("[inert]"),
+    });
+    controlsScrollRef.current = ctrl;
+    return () => {
+      ctrl.dispose();
+      if (controlsScrollRef.current === ctrl) controlsScrollRef.current = null;
+    };
+  }, [hasFileData, previewKind, scrollRef, tab.id]);
+
+  useEffect(() => {
+    controlsScrollRef.current?.reset();
+  }, [previewKind, tab.id, visible]);
+  // 按 6072e9be6 恢复（LP-0746 / LP-0750）：旧位置 assets/harness/session-files.js:1981-1988，媒体 HEAD 探活 401/403/404/409/410 通知外层清缓存并按 401 触发未授权处理
+  const handleInvalidatePreview = useCallback(
+    (status: number) => {
+      invalidateWorkspaceFilePreview(tab.scopeKey, tab.id, status, fileData);
+    },
+    [fileData, tab.id, tab.scopeKey],
   );
 
   // 用户要求文件图片仅在内容区静态完整展示、不允许滚动；音视频继续直接占用剩余区域，切入媒体文件时清零遗留滚动偏移。
@@ -223,7 +245,10 @@ export function FileDetailView({
     suppressAutoLoadRef.current = false;
     autofillCountRef.current = { tabId: tab.id, count: 0, lastEnd: -1 };
     setAutoLoadingDir(null);
+    setFormatLoading(false);
+    setLocalWindowError(null);
     setLocalDocumentPage(0);
+    setLocalStatusNotice(null);
   }, [tab.id]);
 
   useEffect(() => {
@@ -234,88 +259,70 @@ export function FileDetailView({
   }, [fileData?.windowStart, fileData?.windowEnd]);
 
   const triggerWindowAutoLoad = useCallback(
-    (direction: "prev" | "next"): boolean => {
-      if (lines.pending || !visible || !isTextLike || showMarkdownPreview || !windowNav.enabled || !onLoadTextWindow) return false;
-      if (direction === "next" && !windowNav.canNext) return false;
-      if (direction === "prev" && !windowNav.canPrev) return false;
-      if (inFlightWindowRef.current) return false;
-      const offset = direction === "next" ? windowNav.end : windowNav.start;
-      const reqKey = `${tab.id}:${direction}:${offset}`;
-      const el = scrollRef.current;
-      if (el) {
-        pendingScrollCompRef.current = {
-          tabId: tab.id,
-          prevScrollHeight: el.scrollHeight,
-          prevScrollTop: el.scrollTop,
-          prevStart: windowNav.start,
-          prevEnd: windowNav.end,
-          direction,
-        };
-      }
-      const inFlight = { key: reqKey, direction, asyncHandled: false };
-      inFlightWindowRef.current = inFlight;
-      setAutoLoadingDir(direction);
-      const clearInFlight = () => {
-        if (inFlightWindowRef.current?.key === reqKey) {
-          inFlightWindowRef.current = null;
-          setAutoLoadingDir(null);
-        }
-      };
-      try {
-        const result = onLoadTextWindow({
-          direction,
-          offset,
-          version: fileData?.fileVersion,
-          mode: direction === "next" ? "append" : "prepend",
-        });
-        if (result && typeof (result as PromiseLike<unknown>).then === "function") {
-          inFlight.asyncHandled = true;
-          Promise.resolve(result).finally(clearInFlight);
-        } else if (typeof window !== "undefined") {
-          window.setTimeout(clearInFlight, 4000);
-        }
-        return true;
-      } catch {
-        clearInFlight();
-        return false;
-      }
-    },
+    (direction: "prev" | "next"): boolean =>
+      executeTextWindowAutoLoad({
+        direction,
+        tabId: tab.id,
+        fileVersion: fileData?.fileVersion,
+        visible,
+        isTextLike,
+        showMarkdownPreview,
+        linesPending: lines.pending,
+        windowNav,
+        scrollRef,
+        inFlightWindowRef,
+        pendingScrollCompRef,
+        onLoadTextWindow,
+        setAutoLoadingDir,
+        setLocalWindowError,
+      }),
     [fileData?.fileVersion, isTextLike, lines.pending, onLoadTextWindow, scrollRef, showMarkdownPreview, tab.id, visible, windowNav],
   );
 
-  // 用户要求两种文件预览的第二行随阅读手势渐隐、收起；只处理用户输入，不把缓存恢复和布局变化当成滚动意图。
   // 大文本滚动至距顶部/底部阈值内时自动请求上一段/下一段，不展示手动分窗按钮条。
   const handleReaderScroll = useCallback(() => {
     handleScroll();
     const el = scrollRef.current;
     if (!el) return;
-    if (!suppressAutoLoadRef.current && windowNav.enabled && isTextLike && !showMarkdownPreview && el.scrollHeight > el.clientHeight) {
-      const remainingBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-      if (remainingBottom <= TEXT_WINDOW_AUTOLOAD_THRESHOLD_PX && windowNav.canNext) {
-        triggerWindowAutoLoad("next");
-      } else if (el.scrollTop <= TEXT_WINDOW_AUTOLOAD_THRESHOLD_PX && windowNav.canPrev) {
-        triggerWindowAutoLoad("prev");
-      }
-    }
-    if (!lastGestureScrollRef.current.userDriven) return;
-    const delta = el.scrollTop - lastGestureScrollRef.current.top;
-    if (delta >= PREVIEW_SECOND_LINE_SCROLL_THRESHOLD_PX) {
-      setSecondLineCollapsed(true);
-      lastGestureScrollRef.current.top = el.scrollTop;
-    } else if (delta <= -PREVIEW_SECOND_LINE_SCROLL_THRESHOLD_PX || el.scrollTop <= 4) {
-      setSecondLineCollapsed(false);
-      lastGestureScrollRef.current.top = el.scrollTop;
+    if (!suppressAutoLoadRef.current && isTextLike && !showMarkdownPreview) {
+      const nextDir = computeTextWindowAutoLoadDirection(el, windowNav, TEXT_WINDOW_AUTOLOAD_THRESHOLD_PX);
+      if (nextDir) triggerWindowAutoLoad(nextDir);
     }
   }, [handleScroll, isTextLike, scrollRef, showMarkdownPreview, triggerWindowAutoLoad, windowNav]);
 
-  const handleOpenMarkdownFileLink = useCallback(
-    (href: string, line?: number | null) => {
-      if (!onOpenFileLink) return;
-      // 用户要求 harness 文件也能查看；相对链接须沿当前文件的真实根目录解析，不能落回会话项目。
-      const resolved = resolveRelativeFileLink(href, tab.path, fileData?.root) ?? href;
-      onOpenFileLink(resolved, line);
+  const handleManualViewModeChange = useCallback(
+    (mode: ReaderFileViewMode) => {
+      markTabManualViewModePreference(tab.id, mode);
+      onChangeViewMode(mode);
     },
-    [fileData?.root, onOpenFileLink, tab.path],
+    [onChangeViewMode, tab.id],
+  );
+
+  const handleOpenMarkdownLink = useCallback(
+    (kind: "file" | "browser", href: string, line?: number | null) => {
+      // 用户要求 harness 文件也能查看；相对链接须沿当前文件的真实根目录解析，不能落回会话项目。（LP-0765 按 6072e9be6 恢复）
+      // 按 6072e9be6 恢复（LP-0754 / LP-0609）：旧位置 assets/harness/features/local-files.js:60-64 与 session-files.js:2105-2119，
+      // 保留真实来源（sourceThreadId / sourceProjectId / new: 新建项目）经 elves-open-local-file 交给平台浏览器打开，不借用主会话。
+      const resolved = resolveRelativeFileLink(href, effectivePath, fileData?.root);
+      if (!resolved) {
+        setLocalStatusNotice("该路径超出了当前项目。");
+        return;
+      }
+      setLocalStatusNotice(null);
+      if (kind === "file") {
+        onOpenFileLink?.(resolved, line);
+        return;
+      }
+      if (!tab.sourceThreadId && !tab.sourceProjectId && onOpenExternalHtml) {
+        onOpenExternalHtml(resolved);
+      } else if (typeof window !== "undefined" && typeof CustomEvent === "function") {
+        const match = /^(thread|new|project):(.+)$/.exec(tab.scopeKey);
+        const threadId = tab.sourceThreadId || (!tab.sourceProjectId && match?.[1] === "thread" ? match[2] : null);
+        const projectId = tab.sourceProjectId || (!tab.sourceThreadId && (match?.[1] === "new" || match?.[1] === "project") ? match[2] : null);
+        window.dispatchEvent(new CustomEvent("elves-open-local-file", { detail: { path: resolved, threadId, projectId } }));
+      }
+    },
+    [effectivePath, fileData?.root, onOpenExternalHtml, onOpenFileLink, tab.scopeKey, tab.sourceProjectId, tab.sourceThreadId],
   );
   // 用户要求：行号列宽度按当前文件最大行号标签（含分窗非首段“+”前缀）自适应计算并锁定全行统一宽度，
   // 两侧保留与 v0.1.3 一致的 1ch 内边距（box-sizing: border-box 总宽 = max(3, digits) + 2ch），避免 +9/+10 错位。
@@ -370,86 +377,40 @@ export function FileDetailView({
   }, [codeLineVirtualizer, lineHeight, isTextLike, showMarkdownPreview, tab.wrapLines, showLineNumbers, tab.id, fileData?.text, lines.pending, lines.length]);
 
   useLayoutEffect(() => {
-    const el = scrollRef.current;
-    // 新窗口的行索引未到时仍展示原文，不能用旧高度结算锚点或触发下一次自动补页。
-    if (!el || lines.pending || !isTextLike || showMarkdownPreview || !windowNav.enabled) return;
-
-    // 1. 增量加载（向上前置 prev 或向下触发 2 MiB 头部淘汰）后的视口滚动锚点补偿，防止当前阅读行跳动
-    const pending = pendingScrollCompRef.current;
-    if (pending && pending.tabId === tab.id) {
-      const curStart = windowNav.start;
-      const curEnd = windowNav.end;
-      if (curStart !== pending.prevStart || curEnd !== pending.prevEnd) {
-        pendingScrollCompRef.current = null;
-        if (curStart !== pending.prevStart) {
-          const deltaHeight = el.scrollHeight - pending.prevScrollHeight;
-          if (deltaHeight !== 0) {
-            suppressAutoLoadRef.current = true;
-            const nextScrollTop = Math.max(0, pending.prevScrollTop + deltaHeight);
-            el.scrollTop = nextScrollTop;
-            lastGestureScrollRef.current.top = nextScrollTop;
-            onScrollTopChange(nextScrollTop);
-            codeLineVirtualizer.measure();
-            requestAnimationFrame(() => {
-              suppressAutoLoadRef.current = false;
-            });
-          }
-        }
-      }
-    }
-
-    // 2. 文本日志等后端默认从末尾打开的大文件，首次渲染自动滚至底部展示最新行，向上滚动自动加载更早分段
-    if (
-      visible &&
-      windowNav.canPrev &&
-      !windowNav.canNext &&
-      tab.scrollTop === 0 &&
-      !tab.line &&
-      !tailPositionedTabRef.current.has(tab.id) &&
-      el.scrollHeight > el.clientHeight
-    ) {
-      tailPositionedTabRef.current.add(tab.id);
-      suppressAutoLoadRef.current = true;
-      const bottomTop = Math.max(0, el.scrollHeight - el.clientHeight);
-      el.scrollTop = bottomTop;
-      lastGestureScrollRef.current.top = bottomTop;
-      onScrollTopChange(bottomTop);
-      requestAnimationFrame(() => {
-        suppressAutoLoadRef.current = false;
-      });
-    }
-  }, [
-    codeLineVirtualizer,
-    isTextLike,
-    lines.length,
-    lines.pending,
-    onScrollTopChange,
-    scrollRef,
-    showMarkdownPreview,
-    tab.id,
-    tab.line,
-    tab.scrollTop,
-    visible,
-    windowNav,
-  ]);
+    applyTextWindowLayoutSync({
+      scrollRef,
+      linesPending: lines.pending,
+      isTextLike,
+      showMarkdownPreview,
+      visible,
+      tab,
+      windowNav,
+      pendingScrollCompRef,
+      suppressAutoLoadRef,
+      tailPositionedTabRef,
+      codeLineVirtualizer,
+      onScrollTopChange,
+    });
+  }, [codeLineVirtualizer, isTextLike, lines.length, lines.pending, onScrollTopChange, scrollRef, showMarkdownPreview, tab, visible, windowNav]);
 
   // 单行超长文件等首段未填满视口导致无法滚动时，自动补齐后续分段（每标签最多连续 3 次防死循环）
   useEffect(() => {
-    if (lines.pending || !visible || !isTextLike || showMarkdownPreview || !windowNav.enabled || !windowNav.canNext || !onLoadTextWindow) return;
-    if (inFlightWindowRef.current || suppressAutoLoadRef.current) return;
-    const el = scrollRef.current;
-    if (!el || el.clientHeight <= 0 || el.scrollHeight > el.clientHeight + 32) return;
-    if (autofillCountRef.current.tabId !== tab.id) {
-      autofillCountRef.current = { tabId: tab.id, count: 0, lastEnd: -1 };
-    }
-    if (autofillCountRef.current.count >= TEXT_WINDOW_SHORT_VIEWPORT_MAX_AUTOFILLS) return;
-    if (autofillCountRef.current.lastEnd === windowNav.end) return;
-    autofillCountRef.current = {
+    maybeAutofillShortTextViewport({
+      linesPending: lines.pending,
+      visible,
+      isTextLike,
+      showMarkdownPreview,
+      windowNav,
+      hasOnLoadTextWindow: Boolean(onLoadTextWindow),
       tabId: tab.id,
-      count: autofillCountRef.current.count + 1,
-      lastEnd: windowNav.end,
-    };
-    triggerWindowAutoLoad("next");
+      scrollRef,
+      inFlightWindowRef,
+      suppressAutoLoadRef,
+      autofillCountRef,
+      triggerNext: () => {
+        triggerWindowAutoLoad("next");
+      },
+    });
   }, [isTextLike, lines.length, lines.pending, onLoadTextWindow, scrollRef, showMarkdownPreview, tab.id, triggerWindowAutoLoad, visible, windowNav]);
 
   useEffect(() => {
@@ -459,50 +420,22 @@ export function FileDetailView({
   }, [codeLineVirtualizer, isTextLike, lines.length, lines.pending, tab.id, tab.line, showMarkdownPreview, fileData?.text]);
 
   const inspectCodeSelection = useCallback(() => {
-    if (!onQuoteCode || typeof window === "undefined") return;
-    const rootEl = codeRootRef.current;
-    if (!rootEl) {
-      setPendingQuote(null);
-      return;
-    }
-    const selection = window.getSelection?.();
-    if (!selection || selection.rangeCount === 0 || selection.isCollapsed) {
-      setPendingQuote(null);
-      return;
-    }
-    const range = selection.getRangeAt(0);
-    if (!rootEl.contains(range.startContainer) || !rootEl.contains(range.endContainer)) {
-      setPendingQuote(null);
-      return;
-    }
-    const text = selection.toString().trim();
-    if (!text) {
-      setPendingQuote(null);
-      return;
-    }
-
-    const resolveLine = (node: Node): number | null => {
-      const el = node.nodeType === 1 ? (node as HTMLElement) : node.parentElement;
-      const lineRow = el?.closest<HTMLElement>("[data-file-line]");
-      const raw = lineRow?.getAttribute("data-file-line");
-      const parsed = raw ? Number(raw) : NaN;
-      return Number.isInteger(parsed) && parsed >= 1 ? parsed : null;
-    };
-
-    const startLineRaw = resolveLine(range.startContainer) ?? 1;
-    const endLineRaw = resolveLine(range.endContainer) ?? startLineRaw;
-    const startLine = Math.min(startLineRaw, endLineRaw);
-    const endLine = Math.max(startLineRaw, endLineRaw);
-
-    setPendingQuote({
-      kind: "file",
-      filePath: tab.path,
-      startLine,
-      endLine,
-      text,
-      lineRangeLabel: formatDiffLineRangeLabel(startLine, endLine),
-    });
+    if (!onQuoteCode) return;
+    setPendingQuote(extractCodeSelectionQuote(codeRootRef.current, tab.path));
   }, [onQuoteCode, tab.path]);
+
+  const bannerState = resolveFileWindowBannerState({
+    scopeKey: tab.scopeKey,
+    tabId: tab.id,
+    tabErrorMessage: tab.errorMessage,
+    formatLoading,
+    autoLoadingDir,
+    localWindowError,
+  });
+  const handleReopenFile = useCallback(() => {
+    setLocalWindowError(null);
+    onRefresh?.();
+  }, [onRefresh]);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-reader-view="file" data-file-path={tab.path} data-preview-kind={previewKind}>
@@ -540,113 +473,159 @@ export function FileDetailView({
 
       {/* 第 2 层元信息与操作栏（D-Read ③）：展示文件大小、截断标识与操作按钮，随正文阅读手势平滑收起；
           用户要求：PDF、文档与归档原本独立的第 3 层统计与翻页/提取文字操作合并进本行（原本 kb 容量的位置），不再另起一行。
-          按 v0.1.3 基线还原（UIP-0338）：信息栏按基线 30px 最小高度与 1px 上下内边距收紧，保持 Segmented（UIP-0337）与换行按钮（UIP-0335）不裁剪，并使 Markdown 正文顶边回到 134px。 */}
-      <div
-        data-second-line-collapsed={secondLineCollapsed ? "true" : "false"}
-        className={cn(
-          "session-tools-detail-controls flex min-h-[30px] shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b border-line bg-side/40 px-3 py-[1px] transition-all duration-100",
-          secondLineCollapsed && "pointer-events-none h-0 min-h-0 overflow-hidden border-b-0 py-0 opacity-0",
-        )}
-      >
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 text-[length:var(--control-font-size-sm,12px)] text-muted">
-          {fileSizeLabel ? (
-            <span className="font-mono text-[0.78571rem] tabular-nums" data-file-size="true">
-              {fileSizeLabel}
-            </span>
-          ) : null}
-          {fileData?.mime && (previewKind === "image" || previewKind === "audio" || previewKind === "video") ? (
-            <span className="truncate font-mono text-[0.78571rem]">{fileData.mime}</span>
-          ) : null}
-          {docHeaderState ? <RichDocumentHeaderMeta state={docHeaderState} /> : null}
-          {archiveHeaderState ? <ArchiveHeaderMeta state={archiveHeaderState} /> : null}
-          {fileData?.truncated && !windowNav.enabled && !docHeaderState?.truncated ? (
-            <Badge variant="warning" size="sm">
-              已截断
-            </Badge>
-          ) : null}
-        </div>
+          按 v0.1.3 基线还原（UIP-0338）：信息栏按基线 30px 最小高度与 1px 上下内边距收紧，保持 Segmented（UIP-0337）与换行按钮（UIP-0335）不裁剪，并使 Markdown 正文顶边回到 134px。
+          按 6072e9be6 恢复（LP-0761）：旧位置 assets/harness/session-files.js:829-902，包裹 session-preview-controls 渐进收展壳并响应 focusin 自动展开。 */}
+      <div ref={controlsShellRef} className="session-preview-controls shrink-0" style={PREVIEW_CONTROLS_SHELL_STYLE}>
+        <div className="session-preview-controls-content min-h-0 overflow-hidden">
+          <div
+            ref={controlsBarRef}
+            className="session-tools-detail-controls flex min-h-[30px] shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b border-line bg-side/40 px-3 py-[1px]"
+          >
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 text-[length:var(--control-font-size-sm,12px)] text-muted">
+              {fileSizeLabel ? (
+                <span className="font-mono text-[0.78571rem] tabular-nums" data-file-size="true">
+                  {fileSizeLabel}
+                </span>
+              ) : null}
+              {fileData?.mime && (previewKind === "image" || previewKind === "audio" || previewKind === "video") ? (
+                <span className="truncate font-mono text-[0.78571rem]">{fileData.mime}</span>
+              ) : null}
+              {docHeaderState ? <RichDocumentHeaderMeta state={docHeaderState} /> : null}
+              {archiveHeaderState ? <ArchiveHeaderMeta state={archiveHeaderState} /> : null}
+              {fileData?.truncated && !windowNav.enabled && !docHeaderState?.truncated ? (
+                <Badge variant="warning" size="sm">
+                  已截断
+                </Badge>
+              ) : null}
+            </div>
 
-        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-          {docHeaderState ? <RichDocumentHeaderActions state={docHeaderState} onGoPage={handleDocumentGoPage} onRequestFormat={onRequestFormat} /> : null}
-          {archiveHeaderState ? <ArchiveHeaderActions state={archiveHeaderState} onRequestFormat={onRequestFormat} /> : null}
-          {pendingQuote && onQuoteCode ? (
-            <Button
-              variant="accent"
-              size="sm"
-              compact
-              onClick={() => {
-                onQuoteCode(pendingQuote);
-                setPendingQuote(null);
-              }}
-              className="h-7 min-h-7 px-2"
-            >
-              引用 {pendingQuote.lineRangeLabel}
-            </Button>
-          ) : null}
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+              {docHeaderState ? (
+                <RichDocumentHeaderActions state={docHeaderState} onGoPage={handleDocumentGoPage} onRequestFormat={wrappedOnRequestFormat} />
+              ) : null}
+              {archiveHeaderState ? <ArchiveHeaderActions state={archiveHeaderState} onRequestFormat={wrappedOnRequestFormat} /> : null}
+              {pendingQuote && onQuoteCode ? (
+                <Button
+                  variant="accent"
+                  size="sm"
+                  compact
+                  onClick={() => {
+                    onQuoteCode(pendingQuote);
+                    setPendingQuote(null);
+                  }}
+                  className="h-7 min-h-7 px-2"
+                >
+                  引用 {pendingQuote.lineRangeLabel}
+                </Button>
+              ) : null}
 
-          {/* 用户要求：文件查看换行按钮名为「换行」且置于「预览 / 源码」分段切换左侧（切回预览时「预览 / 源码」稳居最右不位移）；
-              Markdown 与 HTML 统一仅提供「预览 / 源码」分段切换，去除「沙盒预览」「浏览器打开」「行号」「复制」「复制路径」按钮。 */}
-          {(isTextLike && !showMarkdownPreview) || previewKind === "spreadsheet" ? (
-            <Button
-              variant="secondary"
-              size="sm"
-              compact
-              aria-pressed={tab.wrapLines}
-              onClick={onToggleWrapLines}
-              className={cn("h-7 min-h-7 min-w-0 px-2", tab.wrapLines && "border-line-heavy bg-hover text-fg")}
-            >
-              换行
-            </Button>
-          ) : null}
+              {/* 用户要求：文件查看换行按钮名为「换行」且置于「预览 / 源码」分段切换左侧（切回预览时「预览 / 源码」稳居最右不位移）；
+                  Markdown 与 HTML 统一仅提供「预览 / 源码」分段切换，去除「沙盒预览」「浏览器打开」「行号」「复制」「复制路径」按钮。 */}
+              {(isTextLike && !showMarkdownPreview) || previewKind === "spreadsheet" ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  compact
+                  aria-pressed={tab.wrapLines}
+                  onClick={onToggleWrapLines}
+                  className={cn("h-7 min-h-7 min-w-0 px-2", tab.wrapLines && "border-line-heavy bg-hover text-fg")}
+                >
+                  换行
+                </Button>
+              ) : null}
 
-          {isMarkdown && isTextLike ? (
-            <Segmented<ReaderFileViewMode>
-              size="sm"
-              ariaLabel="切换 Markdown 预览与源码"
-              value={tab.viewMode}
-              onValueChange={onChangeViewMode}
-              options={[
-                { value: "preview", label: "预览" },
-                { value: "source", label: "源码" },
-              ]}
-            />
-          ) : null}
+              {isMarkdown && isTextLike ? (
+                <Segmented<ReaderFileViewMode>
+                  size="sm"
+                  ariaLabel="切换 Markdown 预览与源码"
+                  value={tab.viewMode}
+                  onValueChange={handleManualViewModeChange}
+                  options={[
+                    // 按 6072e9be6 恢复（LP-0765）：旧位置 assets/harness/session-files.js:1951
+                    { value: "preview", label: "预览", title: "切换到预览" },
+                    { value: "source", label: "源码", title: "切换到源码" },
+                  ]}
+                />
+              ) : null}
 
-          {isHtml && !isOversizedHtml && onOpenHtmlPreview ? (
-            <Segmented<ReaderFileViewMode>
-              size="sm"
-              ariaLabel="切换 HTML 预览与源码"
-              value="source"
-              onValueChange={mode => {
-                if (mode === "preview") onOpenHtmlPreview(tab.path);
-              }}
-              options={[
-                { value: "preview", label: "预览" },
-                { value: "source", label: "源码" },
-              ]}
-            />
-          ) : null}
+              {isHtml && !isOversizedHtml && onOpenHtmlPreview ? (
+                <Segmented<ReaderFileViewMode>
+                  size="sm"
+                  ariaLabel="切换 HTML 预览与源码"
+                  value="source"
+                  onValueChange={mode => {
+                    if (mode === "preview") onOpenHtmlPreview(tab.path);
+                  }}
+                  options={[
+                    // 按 6072e9be6 恢复（LP-0765）：旧位置 assets/harness/session-files.js:1951
+                    { value: "preview", label: "预览", title: "切换到预览" },
+                    { value: "source", label: "源码", title: "切换到源码" },
+                  ]}
+                />
+              ) : null}
 
-          {/* 用户要求信息栏右侧为“换行 → 原始/紧凑布局”；参照 Markdown 源码/预览按钮，文字表示点击后的目标模式，不使用选中高亮。
-              用户要求表格默认紧凑布局且保留手动切换；缺省状态按紧凑处理，第一次点击切换原始布局。 */}
-          {previewKind === "spreadsheet" ? (
-            <Button
-              variant="secondary"
-              size="sm"
-              compact
-              onClick={() => {
-                if (onToggleSpreadsheetLayout) onToggleSpreadsheetLayout();
-                else setLocalSheetLayout(prev => (prev === "compact" ? "original" : "compact"));
-              }}
-              className="h-7 min-h-7 min-w-0 px-2"
-            >
-              {sheetLayout === "compact" ? "原始布局" : "紧凑布局"}
-            </Button>
-          ) : null}
+              {/* 用户要求信息栏右侧为“自动换行 → 原始/紧凑布局”（UIP-0335 保留「换行」）；参照 Markdown 源码/预览按钮，文字表示点击后的目标模式，不使用选中高亮。（LP-0762 按 6072e9be6 恢复）
+                  用户要求表格默认紧凑布局且保留手动切换；缺省状态按紧凑处理，第一次点击切换原始布局。（LP-0765 旧位置 session-files.js:1949） */}
+              {previewKind === "spreadsheet" ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  compact
+                  aria-label="切换原始布局和紧凑布局"
+                  title={sheetLayout === "compact" ? "切换到原始布局" : "切换到紧凑布局"}
+                  onClick={() => {
+                    if (onToggleSpreadsheetLayout) onToggleSpreadsheetLayout();
+                    else setLocalSheetLayout(prev => (prev === "compact" ? "original" : "compact"));
+                  }}
+                  className="h-7 min-h-7 min-w-0 px-2"
+                >
+                  {sheetLayout === "compact" ? "原始布局" : "紧凑布局"}
+                </Button>
+              ) : null}
+            </div>
+          </div>
         </div>
       </div>
 
       {/* 用户要求：超过 4 MiB 大文本与大 HTML 不显示 4 MiB 提示条及手动分窗按钮条，直接以源码滚动自动加载后续分段。 */}
+
+      {/* 按 6072e9be6 恢复（LP-0766）：旧位置 assets/harness/session-files.js:2182，分段/格式分页读取期间提示「正在读取…」。 */}
+      {bannerState.isWindowOrFormatLoading ? (
+        <div
+          role="status"
+          data-file-window-status="loading"
+          className="session-tools-status shrink-0 border-b border-line bg-side/40 px-3 py-1.5 text-[length:var(--control-font-size-sm,12px)] text-muted"
+        >
+          正在读取…
+        </div>
+      ) : null}
+
+      {/* 按 6072e9be6 恢复（LP-0764 / LP-0765 / LP-0766）：旧位置 assets/harness/session-files.js:1879-1894,2103,2196-2205，
+          保留已有文件内容时刷新失败展示「正在显示上次内容：...」+「重试」、分段/格式非 401 失败展示错误+「重新打开」、越界链接拦截提示及旧版 Harness 截断降级提示。 */}
+      {fileData &&
+      (bannerState.effectiveErrorMessage || localStatusNotice || (previewKind !== "unavailable" && fileData.legacyLargeFile && fileData.message)) ? (
+        <div
+          role="status"
+          data-file-status-banner="true"
+          className={cn(
+            "session-tools-status flex shrink-0 items-center justify-between gap-2 border-b border-line bg-side/40 px-3 py-1.5 text-[length:var(--control-font-size-sm,12px)]",
+            bannerState.effectiveErrorMessage || localStatusNotice ? "text-danger-text" : "text-warning-text",
+          )}
+        >
+          <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{localStatusNotice || bannerState.effectiveErrorMessage || fileData.message}</span>
+          {!localStatusNotice && bannerState.effectiveErrorMessage && onRefresh && bannerState.canShowAction ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              compact
+              onClick={bannerState.isWindowOrFormatError ? handleReopenFile : onRefresh}
+              className="h-6 min-h-6 shrink-0 px-2"
+            >
+              {bannerState.actionLabel}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
 
       {tab.loadState === "loading" && !fileData ? (
         <StateStage className="px-4">
@@ -657,11 +636,11 @@ export function FileDetailView({
           <StateBlock
             kind="error"
             title="无法读取文件内容"
-            description={tab.errorMessage || "文件不存在、不可读或授权已失效。"}
+            description={bannerState.effectiveErrorMessage || "文件不存在、不可读或授权已失效。"}
             actions={
-              onRefresh ? (
-                <Button variant="secondary" size="sm" onClick={onRefresh}>
-                  重试
+              onRefresh && bannerState.canShowAction ? (
+                <Button variant="secondary" size="sm" onClick={bannerState.isWindowOrFormatError ? handleReopenFile : onRefresh}>
+                  {bannerState.actionLabel}
                 </Button>
               ) : undefined
             }
@@ -673,39 +652,62 @@ export function FileDetailView({
         </StateStage>
       ) : previewKind === "directory" ? (
         // 用户要求直接预览目录路径（含符号链接目录）时展示目录列表；沿用文件树排序、图标与条目样式，
-        // 子目录在当前预览区进入，文件沿用既有打开入口，并按当前响应真实根目录解析以兼容引擎目录。
-        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain py-1.5" data-reader-preview="directory">
-          {(fileData.directoryEntries ?? []).length === 0 ? (
-            <StateStage className="px-4">
-              <StateBlock kind="empty" title="该目录为空" />
-            </StateStage>
-          ) : (
-            <div role="list" aria-label="目录内容" className="flex flex-col">
-              {[...(fileData.directoryEntries ?? [])]
-                .sort((a, b) => (a.isDirectory !== b.isDirectory ? (a.isDirectory ? -1 : 1) : a.name.localeCompare(b.name, "zh-Hans-CN", { numeric: true })))
-                .map(entry => {
-                  const targetPath = resolveRelativeFileLink(entry.path || entry.name, `${tab.path}/_`, fileData.root) ?? entry.path;
-                  const isUnsupported = entry.kind === "unsupported";
-                  return (
-                    <button
-                      key={entry.path}
-                      type="button"
-                      disabled={isUnsupported}
-                      onClick={() => onOpenFileLink?.(targetPath)}
-                      className={cn(
-                        "elves-focus-ring flex h-8 w-full items-center gap-2 border-0 bg-transparent px-3 text-left text-[length:var(--control-font-size-md,13px)] text-fg hover:bg-hover",
-                        isUnsupported ? "cursor-not-allowed opacity-60" : "cursor-pointer",
-                      )}
-                    >
-                      <FileIcon path={entry.path} folder={entry.isDirectory} />
-                      <span className="min-w-0 flex-1 truncate">{displayWorkspaceName(entry.name || entry.path)}</span>
-                      <FileEntryTrailingMeta entry={entry} />
-                    </button>
-                  );
-                })}
+        // 子目录在当前预览区进入，文件沿用既有打开入口，并按当前响应真实根目录解析以兼容引擎目录。（LP-0765 按 6072e9be6 恢复）
+        (() => {
+          const directoryPath = fileData.path || tab.path || "";
+          const parentDir = getParentDirectoryPath(directoryPath);
+          const sortedEntries = sortDirectoryPreviewEntries(fileData.directoryEntries);
+          return (
+            <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain py-1.5" data-reader-preview="directory">
+              <div role="group" aria-label={`目录列表：${directoryPath || fileData.root || ""}`} className="session-files-directory-preview flex flex-col">
+                {parentDir ? (
+                  <button
+                    type="button"
+                    title={displayWorkspacePath(parentDir)}
+                    onClick={() => onOpenFileLink?.(resolveDirectoryPreviewTarget(parentDir, fileData.root))}
+                    className="session-files-directory-parent elves-focus-ring flex h-8 w-full cursor-pointer items-center gap-2 border-0 bg-transparent px-3 text-left text-[length:var(--control-font-size-md,13px)] text-fg hover:bg-hover"
+                  >
+                    <FileIcon path={parentDir} folder />
+                    <span className="min-w-0 flex-1 truncate font-semibold">..</span>
+                    <span className="session-files-metadata shrink-0 text-[length:var(--control-font-size-sm,12px)] text-muted">上级目录</span>
+                  </button>
+                ) : null}
+                {sortedEntries.length === 0 ? (
+                  <StateStage className="px-4">
+                    <StateBlock kind="empty" title="此目录为空。" />
+                  </StateStage>
+                ) : (
+                  sortedEntries.map(entry => {
+                    const targetPath = resolveDirectoryPreviewTarget(entry.path || entry.name, fileData.root);
+                    const isUnsupported = entry.kind === "unsupported";
+                    return (
+                      <button
+                        key={entry.path}
+                        type="button"
+                        title={displayWorkspacePath(entry.path)}
+                        disabled={isUnsupported}
+                        onClick={() => onOpenFileLink?.(targetPath)}
+                        className={cn(
+                          "elves-focus-ring flex h-8 w-full items-center gap-2 border-0 bg-transparent px-3 text-left text-[length:var(--control-font-size-md,13px)] text-fg hover:bg-hover",
+                          isUnsupported ? "cursor-not-allowed opacity-60" : "cursor-pointer",
+                        )}
+                      >
+                        <FileIcon path={entry.path} folder={entry.isDirectory} />
+                        <span className="min-w-0 flex-1 truncate">{displayWorkspaceName(entry.name || entry.path)}</span>
+                        <FileEntryTrailingMeta entry={entry} />
+                      </button>
+                    );
+                  })
+                )}
+                {fileData.truncated ? (
+                  <p className="session-tools-status m-0 px-3 py-2 text-[length:var(--control-font-size-sm,12px)] text-muted" data-directory-truncated="true">
+                    目录条目较多，仅展示前 2000 项。
+                  </p>
+                ) : null}
+              </div>
             </div>
-          )}
-        </div>
+          );
+        })()
       ) : previewKind === "image" ? (
         <ImageFilePreviewer
           filePath={tab.path}
@@ -714,6 +716,7 @@ export function FileDetailView({
           sourceOwner={tab.id}
           isDesktopClient={isDesktopClient}
           isAndroidContainer={isAndroidContainer}
+          onInvalidate={handleInvalidatePreview}
           onOpenInDefaultApp={onOpenInDefaultApp}
           onDownloadFile={onDownloadFile}
         />
@@ -723,42 +726,39 @@ export function FileDetailView({
           kind={previewKind}
           fileData={fileData}
           visible={visible}
+          onInvalidate={handleInvalidatePreview}
           onOpenInDefaultApp={onOpenInDefaultApp}
           onDownloadFile={onDownloadFile}
         />
       ) : previewKind === "pdf" || previewKind === "document" ? (
-        <RichDocumentPreviewer
-          filePath={tab.path}
-          fileData={fileData}
-          onRequestFormat={onRequestFormat}
-          hideHeader
-          localPage={localDocumentPage}
-          onLocalPageChange={setLocalDocumentPage}
-        />
+        <div ref={previewBodyRef} className="flex min-h-0 flex-1 flex-col">
+          <RichDocumentPreviewer
+            filePath={tab.path}
+            fileData={fileData}
+            onRequestFormat={wrappedOnRequestFormat}
+            hideHeader
+            localPage={localDocumentPage}
+            onLocalPageChange={setLocalDocumentPage}
+          />
+        </div>
       ) : previewKind === "spreadsheet" ? (
-        <SpreadsheetPreviewer fileData={fileData} wrapLines={tab.wrapLines} layout={sheetLayout} onRequestFormat={onRequestFormat} />
+        <div ref={previewBodyRef} className="flex min-h-0 flex-1 flex-col">
+          <SpreadsheetPreviewer fileData={fileData} wrapLines={tab.wrapLines} layout={sheetLayout} onRequestFormat={wrappedOnRequestFormat} />
+        </div>
       ) : previewKind === "archive" ? (
-        <ArchiveTreePreviewer fileData={fileData} onRequestFormat={onRequestFormat} hideHeader />
+        <div ref={previewBodyRef} className="flex min-h-0 flex-1 flex-col">
+          <ArchiveTreePreviewer fileData={fileData} onRequestFormat={wrappedOnRequestFormat} hideHeader />
+        </div>
       ) : previewKind === "unavailable" ? (
         <UnavailableFileCard
           filePath={tab.path}
           fileData={fileData}
           onOpenInDefaultApp={onOpenInDefaultApp}
           onDownloadFile={onDownloadFile}
-          onRequestFormat={onRequestFormat}
+          onRequestFormat={wrappedOnRequestFormat}
         />
       ) : (
-        <div
-          ref={scrollRef}
-          onWheel={() => {
-            lastGestureScrollRef.current.userDriven = true;
-          }}
-          onTouchMove={() => {
-            lastGestureScrollRef.current.userDriven = true;
-          }}
-          onScroll={handleReaderScroll}
-          className="min-h-0 flex-1 overflow-auto overscroll-contain"
-        >
+        <div ref={scrollRef} onScroll={handleReaderScroll} className="min-h-0 flex-1 overflow-auto overscroll-contain">
           {/* 按 v0.1.3 基线还原（UIP-0338）：移除多余外层 px-4 py-3 包装容器，由 .markdown.session-files-markdown 自身承载 padding: 16px、width: 658px 与 overflow-wrap: anywhere。 */}
           {showMarkdownPreview ? (
             <MarkdownView
@@ -767,13 +767,17 @@ export function FileDetailView({
               documentTarget={documentTarget}
               documentVisible={visible}
               onDocumentReady={restoreReadingPosition}
-              onOpenFileLink={handleOpenMarkdownFileLink}
+              onOpenFileLink={(href, line) => handleOpenMarkdownLink("file", href, line)}
+              onOpenBrowser={href => handleOpenMarkdownLink("browser", href)}
               onPreviewMedia={target => setMarkdownLightbox({ open: true, src: target.src, alt: target.alt || tab.path, isDiagram: target.kind === "mermaid" })}
               onCopyCode={code => (onCopyText ? onCopyText(code) : void copyClipboardText(code))}
             />
           ) : (
             <div
               ref={codeRootRef}
+              // 按 6072e9be6 恢复（LP-0765）：旧位置 assets/harness/session-files.js:2149-2150
+              tabIndex={0}
+              aria-label="文件源码，可横向滚动"
               onMouseUp={inspectCodeSelection}
               onKeyUp={inspectCodeSelection}
               style={{

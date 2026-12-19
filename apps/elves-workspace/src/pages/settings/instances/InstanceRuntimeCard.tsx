@@ -14,14 +14,15 @@ import {
 } from "../model/instanceSettingsModel";
 import type { SettingsRuntimeBridge } from "../runtimeBridge";
 import { SettingRow, SettingsCard, SettingsSection } from "../shared/SettingRow";
-import { DEFAULT_LOGIN_OP, type InstanceLoginOpState, isLoginOpBusyPhase } from "./InstanceIdentityRow";
+import { DEFAULT_LOGIN_OP, InstanceActionGlyph, type InstanceLoginOpState, isLoginOpBusyPhase } from "./InstanceIdentityRow";
 
 const SETTINGS_INSTANCE_ID_PATTERN = /^[a-z][a-z0-9:_-]{0,159}$/;
 const rememberedSettingsInstances = new Map<string, string>();
+const explicitSettingsInstances = new Map<string, string>();
 
-// 用户要求进入设置页「会话实例」不再跟随当前选中会话所属实例，而是按上一次在设置页选择的实例展示；
-// 按授权 scope 隔离内存与 localStorage 记忆，退出重进设置页及刷新/重启后均恢复上次选择；
-// 页面内已显式选中的目标在目录刷新中失效时仍保留原目标并停止写入，不悄悄改投其他实例，首次无记忆或不可用时回退列表首个可用实例。
+// 用户要求进入设置页不再按当前选中会话所属实例展示，而是恢复上一次在设置页选择的实例；
+// 页面内已显式选中的目标在目录刷新中失效时仍保留原目标并停止写入，不悄悄改投其他实例；
+// 首次进入设置页时读取上次记忆的实例，若已不可用或无记忆则回退列表首个可用实例。（LP-0711 按 6072e9be6 恢复：旧位置 features/settings/instance-settings.js:2911-2946）
 export function readRememberedSettingsInstance(scope: string): string {
   if (!scope) return "";
   const cached = rememberedSettingsInstances.get(scope);
@@ -43,6 +44,7 @@ export function readRememberedSettingsInstance(scope: string): string {
 export function rememberSettingsInstance(value: string, scope: string): void {
   if (!scope || !SETTINGS_INSTANCE_ID_PATTERN.test(value)) return;
   rememberedSettingsInstances.set(scope, value);
+  explicitSettingsInstances.set(scope, value);
   if (typeof localStorage !== "undefined") {
     try {
       localStorage.setItem(`elves-settings-instance:${scope}`, value);
@@ -52,8 +54,72 @@ export function rememberSettingsInstance(value: string, scope: string): void {
   }
 }
 
-export function pickFallbackInstanceId(instances: readonly SettingsInstanceRecord[]): string {
-  return instances.find(item => !item.error && item.installed)?.id ?? instances.find(item => !item.error)?.id ?? "";
+export function pickFallbackInstanceId(instances: readonly SettingsInstanceRecord[], options?: { allowUninstalled?: boolean }): string {
+  const allowUninstalled = options?.allowUninstalled !== false;
+  const firstInstalled = instances.find(item => !item.error && item.installed !== false)?.id ?? "";
+  if (firstInstalled) return firstInstalled;
+  return allowUninstalled ? (instances.find(item => !item.error)?.id ?? "") : "";
+}
+
+export type InstanceSelectionSyncResult =
+  | { readonly kind: "select"; readonly instanceId: string }
+  | { readonly kind: "unavailable"; readonly instanceId: string; readonly message: string }
+  | { readonly kind: "empty"; readonly instanceId: ""; readonly message: string };
+
+// 按 6072e9be6 恢复（LP-0711）：旧位置 assets/harness/features/settings/instance-settings.js:2790-2946。
+// 统一收敛 show（首次进页/切页恢复）、quiet（后台静默强扫）与 reload（手动重读）的实例选路与失效保留规则。
+export function resolveInstanceSelectionOnSync({
+  sorted,
+  explicitTarget,
+  rememberedTarget,
+  allowUninstalled,
+  mode,
+  userSelected,
+  hasRecord,
+}: {
+  sorted: readonly SettingsInstanceRecord[];
+  explicitTarget: string;
+  rememberedTarget: string;
+  allowUninstalled: boolean;
+  mode: "show" | "quiet" | "reload";
+  userSelected: boolean;
+  hasRecord: boolean;
+}): InstanceSelectionSyncResult {
+  const isChoiceSelectable = (item: SettingsInstanceRecord | undefined): boolean =>
+    Boolean(item && !item.error && (allowUninstalled || item.installed !== false));
+  const unavailableMessageFor = (id: string): string => {
+    const inst = sorted.find(item => item.id === id);
+    if (!allowUninstalled && inst && !inst.error && inst.installed === false) {
+      return "所选实例尚未安装，请先在「会话实例」页完成安装。";
+    }
+    return "所选实例暂不可用，请等待实例目录更新或明确选择其他实例。";
+  };
+
+  const explicitInst = explicitTarget ? sorted.find(item => item.id === explicitTarget) : undefined;
+  if (explicitTarget && isChoiceSelectable(explicitInst)) {
+    return { kind: "select", instanceId: explicitTarget };
+  }
+
+  if (mode === "show") {
+    if (explicitTarget) {
+      return { kind: "unavailable", instanceId: explicitTarget, message: unavailableMessageFor(explicitTarget) };
+    }
+    const rememberedInst = rememberedTarget ? sorted.find(item => item.id === rememberedTarget) : undefined;
+    if (rememberedTarget && isChoiceSelectable(rememberedInst)) {
+      return { kind: "select", instanceId: rememberedTarget };
+    }
+    const fallback = pickFallbackInstanceId(sorted, { allowUninstalled });
+    if (fallback) return { kind: "select", instanceId: fallback };
+    return { kind: "empty", instanceId: "", message: "尚未检测到可配置的会话实例。" };
+  }
+
+  const shouldPreserveExplicit = mode === "quiet" ? Boolean(explicitTarget && userSelected) : Boolean(explicitTarget && (userSelected || hasRecord));
+  if (shouldPreserveExplicit) {
+    return { kind: "unavailable", instanceId: explicitTarget, message: unavailableMessageFor(explicitTarget) };
+  }
+  const fallback = pickFallbackInstanceId(sorted, { allowUninstalled });
+  if (fallback) return { kind: "select", instanceId: fallback };
+  return { kind: "empty", instanceId: "", message: "尚未检测到可配置的会话实例。" };
 }
 
 export async function fetchSortedEnvironments(
@@ -332,25 +398,35 @@ export function useInstanceCatalogSync(params: InstanceCatalogSyncParams) {
 
   const selectAndRefresh = useCallback(
     (sorted: SettingsInstanceRecord[], candidateId: string, force: boolean, allowRemembered: boolean) => {
-      const remembered = allowRemembered && !candidateId ? readRememberedSettingsInstance(scope) : "";
-      const hasCandidate = Boolean(candidateId && sorted.some(item => item.id === candidateId && !item.error));
-      const hasRemembered = Boolean(remembered && sorted.some(item => item.id === remembered && !item.error));
-      if (hasCandidate) {
-        applySelectedId(candidateId);
-        triggerRefresh(candidateId, { force, instanceOverride: sorted.find(i => i.id === candidateId) ?? null });
-      } else if (!allowRemembered && candidateId && refs.userSelectedRef.current && refs.recordRef.current) {
-        setRecord(null);
-        patchIo({ statusMessage: "所选实例暂不可用，请等待实例目录更新或明确选择其他实例。" });
-      } else {
-        const target =
-          allowRemembered && candidateId && refs.userSelectedRef.current ? candidateId : hasRemembered ? remembered : pickFallbackInstanceId(sorted);
-        applySelectedId(target);
-        if (target) triggerRefresh(target, { force, instanceOverride: sorted.find(i => i.id === target) ?? null });
-        else {
-          setRecord(null);
-          patchIo({ statusMessage: "尚未检测到可配置的会话实例。" });
-        }
+      const remembered = allowRemembered ? readRememberedSettingsInstance(scope) : "";
+      const sessionExplicit = scope ? explicitSettingsInstances.get(scope) || "" : "";
+      const isInitialRememberedOnly =
+        allowRemembered && Boolean(candidateId) && candidateId === remembered && !refs.userSelectedRef.current && sessionExplicit !== candidateId;
+      const explicitTarget = isInitialRememberedOnly ? "" : candidateId;
+      const decision = resolveInstanceSelectionOnSync({
+        sorted,
+        explicitTarget,
+        rememberedTarget: allowRemembered && !explicitTarget ? remembered : "",
+        allowUninstalled: true,
+        mode: allowRemembered ? "show" : "reload",
+        userSelected: refs.userSelectedRef.current || Boolean(explicitTarget && sessionExplicit === explicitTarget),
+        hasRecord: Boolean(refs.recordRef.current),
+      });
+      if (decision.kind === "select") {
+        if (scope && decision.instanceId) explicitSettingsInstances.set(scope, decision.instanceId);
+        applySelectedId(decision.instanceId);
+        triggerRefresh(decision.instanceId, { force, instanceOverride: sorted.find(i => i.id === decision.instanceId) ?? null });
+        return;
       }
+      if (decision.kind === "unavailable") {
+        applySelectedId(decision.instanceId);
+        setRecord(null);
+        patchIo({ statusMessage: decision.message });
+        return;
+      }
+      applySelectedId("");
+      setRecord(null);
+      patchIo({ statusMessage: decision.message });
     },
     [applySelectedId, patchIo, refs.recordRef, refs.userSelectedRef, scope, setRecord, triggerRefresh],
   );
@@ -378,10 +454,29 @@ export function useInstanceCatalogSync(params: InstanceCatalogSyncParams) {
             if (cancelled || !refs.mountedRef.current || syncSeq !== refs.catalogSyncSeqRef.current) return;
             setInstances(nextSorted);
             const cur = refs.selectedIdRef.current;
-            if ((!cur || !nextSorted.some(i => i.id === cur && !i.error)) && (!cur || !refs.userSelectedRef.current)) {
-              const fb = pickFallbackInstanceId(nextSorted);
-              applySelectedId(fb);
-              if (fb) triggerRefresh(fb, { instanceOverride: nextSorted.find(i => i.id === fb) ?? null });
+            const sessionExplicit = scope ? explicitSettingsInstances.get(scope) || "" : "";
+            const decision = resolveInstanceSelectionOnSync({
+              sorted: nextSorted,
+              explicitTarget: cur,
+              rememberedTarget: "",
+              allowUninstalled: true,
+              mode: "quiet",
+              userSelected: refs.userSelectedRef.current || Boolean(cur && sessionExplicit === cur),
+              hasRecord: Boolean(refs.recordRef.current),
+            });
+            if (decision.kind === "select") {
+              if (decision.instanceId !== cur) {
+                applySelectedId(decision.instanceId);
+                triggerRefresh(decision.instanceId, { instanceOverride: nextSorted.find(i => i.id === decision.instanceId) ?? null });
+              }
+            } else if (decision.kind === "unavailable") {
+              applySelectedId(decision.instanceId);
+              setRecord(null);
+              patchIo({ statusMessage: decision.message });
+            } else {
+              applySelectedId("");
+              setRecord(null);
+              patchIo({ statusMessage: decision.message });
             }
           })
           .catch(() => {});
@@ -438,44 +533,6 @@ export function useInstanceCatalogSync(params: InstanceCatalogSyncParams) {
       }
     }
   }, [busyFlags, instanceAdapter, patchIo, refs, runtimeBridge, selectAndRefresh, setInstances, triggerRefresh]);
-}
-
-function ArrowUpGlyph() {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      width="1em"
-      height="1em"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.6}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      className="block shrink-0 p-0 m-0"
-    >
-      <path d="M12 19V5M6 11l6-6 6 6" />
-    </svg>
-  );
-}
-
-function DownloadGlyph() {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      width="1em"
-      height="1em"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.6}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      className="block shrink-0 p-0 m-0"
-    >
-      <path d="M12 4v11m0 0-4-4m4 4 4-4M4 18v1a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-1" />
-    </svg>
-  );
 }
 
 export interface InstanceRuntimeCardProps {
@@ -583,12 +640,15 @@ function RuntimeActionTag(props: {
 }) {
   const { instanceLabel, runtime, runtimeOp, readOnly, canWrite, flags, onCheckUpdate, onUpgrade, onInstall } = props;
   if (flags.isChecking || flags.isUpgrading || flags.isInstalling) {
+    // 按 6072e9be6 恢复（LP-0708）：旧位置 assets/harness/features/settings/instance-settings.js:1814
     const busyText = flags.isChecking ? "检查中…" : flags.isInstalling ? "安装中…" : "升级中…";
+    const busyAriaLabel = flags.isChecking ? "正在检查更新" : flags.isInstalling ? "正在安装" : "正在升级";
     return (
       <Button
         id="settings-general-version-action"
         variant="secondary"
         size="sm"
+        aria-label={busyAriaLabel}
         disabled
         aria-busy="true"
         leadingIcon={<Spinner size={12} />}
@@ -606,6 +666,7 @@ function RuntimeActionTag(props: {
         </Badge>
       );
     if (flags.isInstallable && flags.hasMatchingRetryError) {
+      // 按 6072e9be6 恢复（LP-0200）：旧位置 assets/harness/features/settings/instance-settings.js:1827-1838
       return (
         <Button
           id="settings-general-version-action"
@@ -614,6 +675,7 @@ function RuntimeActionTag(props: {
           disabled={!canWrite}
           leadingIcon={<Icon name="refresh" size="1em" />}
           onClick={onInstall}
+          className="instance-version-tag instance-version-tag--retry"
         >
           重试安装
         </Button>
@@ -627,7 +689,7 @@ function RuntimeActionTag(props: {
           size="sm"
           aria-label={`安装 ${instanceLabel}`}
           disabled={!canWrite}
-          leadingIcon={<DownloadGlyph />}
+          leadingIcon={<InstanceActionGlyph name="download" />}
           onClick={onInstall}
           className="instance-version-tag instance-version-tag--upgrade"
         >
@@ -666,6 +728,7 @@ function RuntimeActionTag(props: {
       </Badge>
     );
   if (flags.hasMatchingRetryError) {
+    // 按 6072e9be6 恢复（LP-0200）：旧位置 assets/harness/features/settings/instance-settings.js:1865-1878
     const isCheckRetry = runtimeOp.failedAction === "check";
     return (
       <Button
@@ -675,6 +738,7 @@ function RuntimeActionTag(props: {
         disabled={!canWrite}
         leadingIcon={<Icon name="refresh" size="1em" />}
         onClick={isCheckRetry ? onCheckUpdate : onUpgrade}
+        className="instance-version-tag instance-version-tag--retry"
       >
         {isCheckRetry ? "重试检查" : "重试升级"}
       </Button>
@@ -689,7 +753,7 @@ function RuntimeActionTag(props: {
         size="sm"
         aria-label={`升级至 ${targetVer}`}
         disabled={!canWrite}
-        leadingIcon={<ArrowUpGlyph />}
+        leadingIcon={<InstanceActionGlyph name="arrowUp" />}
         onClick={onUpgrade}
         className="instance-version-tag instance-version-tag--upgrade"
       >
@@ -752,6 +816,8 @@ export function InstanceRuntimeCard(props: InstanceRuntimeCardProps) {
   const [logDialogOpen, setLogDialogOpen] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const detailBtnRef = useRef<HTMLButtonElement | null>(null);
+  const closeLogBtnRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(
     () => () => {
@@ -814,8 +880,11 @@ export function InstanceRuntimeCard(props: InstanceRuntimeCardProps) {
               <span className={cn("inline-flex flex-wrap items-center gap-x-2 gap-y-0.5", DESC_TONE_CLASS[descMeta.tone])}>
                 <span>{descMeta.text}</span>
                 {descMeta.showLogDetail ? (
+                  /* 按 6072e9be6 恢复（LP-0708 / LP-0707）：旧位置 assets/harness/features/settings/instance-settings.js:1766-1769 */
                   <button
+                    ref={detailBtnRef}
                     type="button"
+                    aria-label={`查看${failTitle}详细输出`}
                     onClick={() => setLogDialogOpen(true)}
                     className="elves-focus-ring inline-flex items-center border-0 bg-transparent p-0 font-medium text-accent-text underline underline-offset-2 cursor-pointer"
                   >
@@ -899,17 +968,21 @@ export function InstanceRuntimeCard(props: InstanceRuntimeCardProps) {
         </SettingsCard>
       </RevalidatingContainer>
 
+      {/* 按 6072e9be6 恢复（LP-0707）：旧位置 assets/harness/features/settings/instance-settings.js:1518-1551 */}
       <ContainerDialog
         open={logDialogOpen}
         onOpenChange={setLogDialogOpen}
-        title={`${instanceLabel} ${failTitle}`}
+        title={instanceLabel ? `${instanceLabel} ${failTitle}` : failTitle || "升级失败详情"}
         description={runtimeOp.message || `${failTitle}，请查看下方命令输出`}
+        initialFocus={closeLogBtnRef}
+        finalFocus={detailBtnRef}
         className="w-[min(640px,calc(100vw-32px))]"
         footer={
           <>
             <Button
               variant="secondary"
               size="md"
+              aria-label="复制升级输出日志"
               onClick={() =>
                 void onCopyText(runtimeOp.output || runtimeOp.message || "").then(ok => {
                   if (ok) showToast("已复制升级日志", { variant: "success" });
@@ -918,7 +991,7 @@ export function InstanceRuntimeCard(props: InstanceRuntimeCardProps) {
             >
               复制日志
             </Button>
-            <Button variant="primary" size="md" onClick={() => setLogDialogOpen(false)}>
+            <Button ref={closeLogBtnRef} variant="primary" size="md" aria-label="关闭升级失败详情弹窗" onClick={() => setLogDialogOpen(false)}>
               关闭
             </Button>
           </>

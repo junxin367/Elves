@@ -1,5 +1,13 @@
 import { WORKSPACE_READER_SELECTOR } from "../../protocol/core/overlay-coordinator";
-import { arbitrateBubbleEscape, arbitrateCaptureEscape, arbitrateNativeBack } from "../../protocol/global-input";
+import {
+  POINTERDOWN_EXTRA_DISMISS_OVERLAY_KINDS,
+  arbitrateBubbleEscape,
+  arbitrateCaptureEscape,
+  arbitrateNativeBack,
+  checkModelMenuFocus,
+  shouldCheckModelMenuFocusOnFocusOut,
+  syncFocusedPaneAndDismissOutsideOverlays,
+} from "../../protocol/global-input";
 
 // ============================================================================
 // 壳层全局键盘、返回键与独立窗口生命周期纯仲裁模型（零 React / 零 UI 依赖）
@@ -272,4 +280,29 @@ export function dispatchShellNativeBack(
     handled: false,
     reason: hasSuspendedSubagentScreenInDom(doc) ? "suspended-subagent-passthrough" : "none",
   };
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0032）：旧位置 assets/harness/features/global-input.js:49-57,120-124。
+ * 统一指针外部点击（含 skill-menu / file-mention-menu）、focusin、模型区 focusout 与窗口 blur 失焦收起。
+ */
+export function dispatchShellPointerDown(event: Event, doc: Document | null = typeof document !== "undefined" ? document : null): void {
+  if (doc?.documentElement) {
+    doc.documentElement.dataset.inputModality = "pointer";
+  }
+  syncFocusedPaneAndDismissOutsideOverlays(event, POINTERDOWN_EXTRA_DISMISS_OVERLAY_KINDS);
+}
+
+export function dispatchShellFocusIn(event: Event): void {
+  syncFocusedPaneAndDismissOutsideOverlays(event);
+}
+
+export function dispatchShellFocusOut(event: { readonly target?: unknown; readonly relatedTarget?: unknown }): void {
+  if (shouldCheckModelMenuFocusOnFocusOut(event)) {
+    checkModelMenuFocus();
+  }
+}
+
+export function dispatchShellWindowBlur(): void {
+  checkModelMenuFocus();
 }

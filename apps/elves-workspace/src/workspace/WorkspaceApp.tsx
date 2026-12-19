@@ -1,12 +1,20 @@
-import { Button, GlobalTextContextMenu, Icon, SkeletonLine, Tooltip, cn } from "@elves/ui";
-import { type CSSProperties, type ComponentType, Suspense, type TransitionEvent, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Button, GlobalTextContextMenu, Icon, SkeletonLine, Tooltip, cn, copyText, showToast } from "@elves/ui";
+import { type CSSProperties, type TransitionEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { DiffSelectionQuotePayload } from "../engines/diff/diffQuoteSelection";
 import { DEFAULT_LEFT_PANEL_WIDTH_PX, type PanelPushControllerState, createPanelMotionAnchorOrchestrator } from "../engines/panel/index";
 import { createPanelPushController } from "../engines/panel/panelPushController";
 import type { ScrollAnchorController } from "../engines/virtual/index";
 import type { RemoteAccessPageProps } from "../pages/remote-access/index";
 import type { SettingsPageProps } from "../pages/settings/index";
+import { setActiveRoute as setCoreActiveRoute } from "../protocol/core/state";
+import { resolveContextMenuQuoteAction } from "./conversation/composerFileMentions";
+import type { TranscriptItem } from "./conversation/conversationModel";
+import type { MessageQuoteSelectionPayload } from "./conversation/conversationPaneTypes";
 import { ConversationPane, type ConversationPaneProps } from "./conversation/index";
+import { notifyQuoteAdded } from "./conversation/QuoteSelectionToolbar";
 import { installQuoteOverflowObserver } from "./conversation/quoteOverflowObserver";
+import type { ReaderCodeQuotePayload } from "./reader/ReaderContentViews";
+import { focusWorkspaceReaderToggle } from "./reader/readerInteractionModels";
 import {
   READER_DEFAULT_WIDTH,
   SideSessionMenu,
@@ -37,32 +45,322 @@ import {
   type WorkspaceSessionToolsState,
   type WorkspaceSidebarProps,
 } from "./shell/index";
+import { DeferredPageHost, loadDeferredModule, peekDeferredModule } from "./lazyModuleLoader";
 import { RemoteBackgroundMirrorLayer } from "./shell/RemoteBackgroundMirrorLayer";
 import { SettingsStage, useSettingsStageTransition } from "./shell/SettingsStage";
 
-const LazyRemoteAccessPage = lazy(() => import("../pages/remote-access/index").then(mod => ({ default: mod.RemoteAccessPage })));
 // 用户要求（2026-12-16 动效对齐）：手机端打开侧栏抽屉时提前预加载并同步缓存 SettingsPage 组件，
-// 消除 React.lazy 首次挂载必挂起一帧导致的 220ms 滑入白屏骨架闪现。
-let resolvedSettingsPage: ComponentType<SettingsPageProps> | null = null;
-let settingsModulePromise: Promise<typeof import("../pages/settings/index")> | null = null;
-function preloadSettingsModule(): Promise<typeof import("../pages/settings/index")> {
-  if (!settingsModulePromise) {
-    settingsModulePromise = import("../pages/settings/index").then(mod => {
-      resolvedSettingsPage = mod.SettingsPage;
-      return mod;
-    });
-  }
-  return settingsModulePromise;
+// 消除首次挂载挂起一帧导致的 220ms 滑入白屏骨架闪现。
+// 按 6072e9be6 恢复（LP-0408）：统一复用 lazyModuleLoader 的 loadDeferredModule("settings", ...)，共享 3 次重试上限与模块缓存。
+function preloadSettingsModule(): void {
+  if (peekDeferredModule("settings") !== undefined) return;
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+  void loadDeferredModule("settings", () => import("../pages/settings/index")).then(
+    () => undefined,
+    () => undefined,
+  );
 }
-const LazySettingsPage = lazy(() => preloadSettingsModule().then(mod => ({ default: mod.SettingsPage })));
+
+// 数值框失焦时保存有效值；主动切页时先失焦，再卸载设置，不能吞掉最后一次编辑。（LP-0203 按 6072e9be6 恢复：旧位置 assets/harness/features/main-navigation.js:107-110）
+export function blurSettingsActiveElementBeforeLeave(
+  appRoot: { readonly querySelector?: (selector: string) => { readonly contains?: (node: unknown) => boolean } | null } | null | undefined,
+): boolean {
+  if (typeof document === "undefined" || !appRoot || typeof appRoot.querySelector !== "function") return false;
+  const stage = appRoot.querySelector('[data-slot="workspace-feature-stage"]');
+  const activeEl = document.activeElement as (HTMLElement & { blur?: () => void }) | null;
+  if (!stage || typeof stage.contains !== "function" || !activeEl || !stage.contains(activeEl)) return false;
+  if (typeof activeEl.blur !== "function") return false;
+  activeEl.blur();
+  return true;
+}
+
+// 按 6072e9be6 恢复（LP-0203）：旧位置 assets/harness/features/main-navigation.js:185-189；
+// 从设置页返回后，手机网页与 Android 将焦点归还至侧栏底部的设置按钮，桌面端归还至返回目标对应的左侧主导航按钮。
+export function focusSettingsBackTarget({
+  mobileNavigation,
+  destination,
+  mobileSettingsButton,
+  appRoot,
+}: {
+  readonly mobileNavigation: boolean;
+  readonly destination: MainNavRouteId;
+  readonly mobileSettingsButton: { readonly focus?: (options?: { readonly preventScroll?: boolean }) => void } | null;
+  readonly appRoot: { readonly querySelector?: (selector: string) => unknown } | null;
+}): unknown {
+  const query = appRoot && typeof appRoot.querySelector === "function" ? appRoot.querySelector.bind(appRoot) : null;
+  const target = mobileNavigation
+    ? (mobileSettingsButton ?? (query ? (query('[data-mobile-bottom-nav="true"] button[aria-label="设置"]') as typeof mobileSettingsButton) : null))
+    : query
+      ? (query(`nav[aria-label="主导航"] button[data-nav-route="${destination}"]`) as typeof mobileSettingsButton)
+      : null;
+  if (target && typeof target.focus === "function") {
+    target.focus({ preventScroll: true });
+    return target;
+  }
+  return null;
+}
 
 // 用户要求遮罩在展开 100ms 后即可关闭，不再等待完整滑入动画；
 // 仍只接受保护期后在遮罩开始并结束的独立手势，避免展开时的同一次触摸误关。
 // 使用单调时钟 performance.now() 计算保护期，避免系统时钟回调或确定性测试冻结 Date.now() 导致遮罩无法关闭。
 export const MOBILE_SIDEBAR_BACKDROP_GUARD_MS = 100;
 
+export interface MobileSidebarBackdropPointerEventLike {
+  readonly target?: unknown;
+  readonly currentTarget?: unknown;
+  readonly isPrimary?: boolean;
+  readonly button?: number;
+  readonly pointerId?: number;
+  readonly timeStamp?: number;
+  readonly nativeEvent?: { readonly pointerId?: number; readonly timeStamp?: number };
+  readonly preventDefault?: () => void;
+  readonly stopPropagation?: () => void;
+}
+
+// 按 6072e9be6 恢复（LP-0727）：旧位置 assets/harness/features/shell.js:460-462,500-533；
+// 窄屏/手机端侧栏抽屉遮罩层完整指针配对与防穿透：
+// - 用事件发生时间 event.timeStamp 校验 100ms 保护期，慢设备排队后才派发的早期触摸也不能越过保护期；
+// - pointerdown 校验抽屉模式、展开态、target===currentTarget、主指针与左键并记录 pointerId；
+// - pointerup 仅标记同 pointerId 释放，不提前关抽屉以防后续 click 点透底层；
+// - pointercancel 清空按压；click 阻止默认与冒泡且仅在完整配对后关闭抽屉并归还焦点。
+export function createMobileSidebarBackdropController(config: {
+  readonly isDrawerMode: () => boolean;
+  readonly isOpen: () => boolean;
+  readonly onClose: (opts?: { focus?: boolean }) => void;
+  readonly now?: () => number;
+  readonly guardMs?: number;
+}) {
+  const getNow = config.now ?? readMonotonicNowMs;
+  const guardMs = config.guardMs ?? MOBILE_SIDEBAR_BACKDROP_GUARD_MS;
+  let readyAt = 0;
+  let press: { readonly pointerId: number | undefined; released: boolean } | null = null;
+
+  const resolvePointerId = (event: MobileSidebarBackdropPointerEventLike): number | undefined => {
+    const nativeId = event.nativeEvent?.pointerId;
+    if (nativeId != null) return nativeId;
+    return event.pointerId != null ? event.pointerId : undefined;
+  };
+
+  const resolveEventTimeStamp = (event: MobileSidebarBackdropPointerEventLike): number => {
+    const nativeTs = event.nativeEvent?.timeStamp;
+    if (typeof nativeTs === "number" && Number.isFinite(nativeTs)) return nativeTs;
+    if (typeof event.timeStamp === "number" && Number.isFinite(event.timeStamp)) return event.timeStamp;
+    return getNow();
+  };
+
+  return {
+    markOpened() {
+      press = null;
+      readyAt = getNow() + guardMs;
+    },
+    reset() {
+      press = null;
+    },
+    onPointerDown(event: MobileSidebarBackdropPointerEventLike) {
+      // 用事件发生时间判定，慢设备排队后才派发的早期触摸也不能越过保护期。（LP-0727 按 6072e9be6 恢复）
+      const eventTimeStamp = resolveEventTimeStamp(event);
+      press =
+        config.isDrawerMode() &&
+        config.isOpen() &&
+        event.target === event.currentTarget &&
+        event.isPrimary !== false &&
+        event.button === 0 &&
+        eventTimeStamp >= readyAt
+          ? { pointerId: resolvePointerId(event), released: false }
+          : null;
+    },
+    onPointerUp(event: MobileSidebarBackdropPointerEventLike) {
+      const pointerId = resolvePointerId(event);
+      if (!press || press.pointerId !== pointerId) return;
+      press.released = event.target === event.currentTarget;
+    },
+    onPointerCancel() {
+      press = null;
+    },
+    onClick(event: MobileSidebarBackdropPointerEventLike) {
+      const currentPress = press;
+      press = null;
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      const pointerId = resolvePointerId(event);
+      if (
+        !config.isDrawerMode() ||
+        !config.isOpen() ||
+        event.target !== event.currentTarget ||
+        !currentPress?.released ||
+        (pointerId != null && pointerId !== currentPress.pointerId)
+      ) {
+        return;
+      }
+      config.onClose({ focus: true });
+    },
+  };
+}
+
 function readMonotonicNowMs(): number {
   return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
+}
+
+export interface WorkspaceContextMenuQuoteResolverConfig {
+  readonly getContainer: () => HTMLElement | null;
+  readonly isSessionsActive: () => boolean;
+  readonly canQuote: () => boolean;
+  readonly getVisibleItems: () => readonly TranscriptItem[];
+  readonly getThreadId: () => string | null;
+  readonly getCollectedQuoteCount?: () => number;
+  readonly onNotifyQuoteAdded?: (message: string, isError?: boolean) => void;
+  readonly onQuoteMessage?: (payload: MessageQuoteSelectionPayload) => void;
+  readonly onQuoteFileCode?: (quote: ReaderCodeQuotePayload) => void;
+  readonly onQuoteDiffSelection?: (quote: DiffSelectionQuotePayload | null) => void;
+}
+
+function formatContextMenuQuoteLineRange(lineStart?: number, lineEnd?: number): string {
+  if (!lineStart || !Number.isSafeInteger(lineStart) || lineStart <= 0) return "";
+  if (lineEnd && Number.isSafeInteger(lineEnd) && lineEnd > lineStart) return `L${lineStart}-L${lineEnd}`;
+  return `L${lineStart}`;
+}
+
+function isSelectionInDiffScope(range: Range | null | undefined): boolean {
+  const ancestor = range?.commonAncestorContainer;
+  const el = ancestor && ancestor.nodeType === 1 ? (ancestor as Element) : (ancestor?.parentElement ?? null);
+  return Boolean(el && typeof el.closest === "function" && el.closest("[data-quote-diff-path], [data-quote-diff-section]"));
+}
+
+// 按 6072e9be6 恢复（LP-0657 / LP-0848）：旧位置 assets/harness/features/quotes/toolbar.js:151-164；
+// 手机全屏引用 dock 点击「返回会话」先同步关闭全屏覆盖层解除 .conversation.inert，再展开输入区并聚焦编辑框。
+export function createMobileQuoteReturnHandler(deps: {
+  readonly closeMobileScreens?: () => void;
+  readonly expandComposer?: () => void;
+  readonly focusComposer?: () => void;
+  readonly scheduleFocus?: (fn: () => void) => void;
+}): () => void {
+  return () => {
+    deps.closeMobileScreens?.();
+    deps.expandComposer?.();
+    const runFocus = () => {
+      deps.focusComposer?.();
+    };
+    if (typeof deps.scheduleFocus === "function") {
+      deps.scheduleFocus(runFocus);
+    } else if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(runFocus);
+    } else {
+      runFocus();
+    }
+  };
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0830 / LP-0831 / LP-0657）：旧位置 assets/harness/app.js:106 & assets/harness/features/quotes/toolbar.js:321-331。
+ * 为 GlobalTextContextMenu 提供全局「引用到输入框」菜单动作解析器，覆盖正文消息、代码块、文件源码、Diff（含 VirtualizedDiffView）与 Portal 全屏阅读器选区。
+ */
+export function createWorkspaceContextMenuQuoteResolver(config: WorkspaceContextMenuQuoteResolverConfig) {
+  return () => {
+    if (!config.isSessionsActive() || !config.canQuote()) return null;
+    const primaryContainer = config.getContainer();
+    const containers: HTMLElement[] = [];
+    if (primaryContainer) containers.push(primaryContainer);
+    if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
+      for (const el of document.querySelectorAll<HTMLElement>(
+        '.session-tools-screen:not([hidden]):not([inert]):not(.subagents-mobile-suspended), .mobile-screen:not([hidden]), [data-mobile-fullscreen="true"]',
+      )) {
+        if (!containers.includes(el)) containers.push(el);
+      }
+    }
+    if (containers.length === 0) return null;
+    let resolved: ReturnType<typeof resolveContextMenuQuoteAction> = null;
+    for (const container of containers) {
+      resolved = resolveContextMenuQuoteAction(container, candidate => {
+        const q = candidate.quote;
+        const isDiffQuote = q.kind === "diff" || (Boolean(q.sourcePath) && isSelectionInDiffScope(candidate.range));
+        // 严格对齐旧版顺序：先清空浏览器旧选区，再回调上层入框并回焦，避免残留僵尸选区。
+        if (typeof window !== "undefined" && typeof window.getSelection === "function") {
+          const sel = window.getSelection();
+          if (sel && typeof sel.removeAllRanges === "function") sel.removeAllRanges();
+        }
+        const lineRangeLabel = formatContextMenuQuoteLineRange(q.lineStart, q.lineEnd);
+        let handled = false;
+        if (isDiffQuote && q.sourcePath && typeof config.onQuoteDiffSelection === "function") {
+          config.onQuoteDiffSelection({
+            id: `ctx-diff-${Date.now()}`,
+            kind: "diff",
+            path: q.sourcePath,
+            filePath: q.sourcePath,
+            sourceThreadId: q.sourceThreadId ?? config.getThreadId() ?? undefined,
+            language: "diff",
+            side: "new",
+            lineStart: q.lineStart,
+            lineEnd: q.lineEnd,
+            startLine: q.lineStart ?? null,
+            endLine: q.lineEnd ?? null,
+            startColumn: 0,
+            endColumn: q.text.length,
+            text: q.text,
+            label: lineRangeLabel ? `${q.sourcePath}:${lineRangeLabel}` : q.sourcePath,
+            preview: q.text.slice(0, 120),
+            lineRangeLabel,
+          });
+          handled = true;
+        } else if ((q.kind === "file" || q.kind === "doc") && q.sourcePath && typeof config.onQuoteFileCode === "function") {
+          const startLine = q.lineStart ?? 1;
+          const endLine = q.lineEnd ?? startLine;
+          config.onQuoteFileCode({
+            kind: "file",
+            filePath: q.sourcePath,
+            startLine,
+            endLine,
+            text: q.text,
+            lineRangeLabel: lineRangeLabel || `L${startLine}`,
+          });
+          handled = true;
+        } else if (typeof config.onQuoteMessage === "function") {
+          const matched = q.sourceMessageId ? config.getVisibleItems().find(item => item.id === q.sourceMessageId) : undefined;
+          const fallbackRole: TranscriptItem["role"] = q.role === "user" ? "user" : "assistant";
+          const message: TranscriptItem = matched ?? {
+            id: q.sourceMessageId || `ctx-quote-${Date.now()}`,
+            kind: "message",
+            role: fallbackRole,
+            text: q.text,
+          };
+          config.onQuoteMessage({
+            message,
+            selectedText: q.text,
+            kind: q.kind,
+            role: q.role,
+            sourcePath: q.sourcePath,
+            sourceProjectId: q.sourceProjectId,
+            sourceThreadId: q.sourceThreadId ?? config.getThreadId() ?? undefined,
+            lineStart: q.lineStart,
+            lineEnd: q.lineEnd,
+            language: q.language,
+            inMobileFullScreen: candidate.inMobileFullScreen,
+          });
+          handled = true;
+        }
+        if (handled && candidate.inMobileFullScreen) {
+          const nextTotal = Math.max(1, (config.getCollectedQuoteCount?.() ?? 0) + 1);
+          notifyQuoteAdded({
+            inMobileFullScreen: true,
+            totalCount: nextTotal,
+            notify: config.onNotifyQuoteAdded,
+          });
+        }
+      });
+      if (resolved) break;
+    }
+    if (!resolved) return null;
+    const q = resolved.candidate.quote;
+    const isDiffQuote = q.kind === "diff" || (Boolean(q.sourcePath) && isSelectionInDiffScope(resolved.candidate.range));
+    const hasHandler =
+      (isDiffQuote && Boolean(q.sourcePath) && typeof config.onQuoteDiffSelection === "function") ||
+      ((q.kind === "file" || q.kind === "doc") && Boolean(q.sourcePath) && typeof config.onQuoteFileCode === "function") ||
+      typeof config.onQuoteMessage === "function";
+    if (!hasHandler) return null;
+    return {
+      label: resolved.label,
+      action: resolved.action,
+    };
+  };
 }
 
 function WorkspaceRouteSkeleton() {
@@ -122,6 +420,36 @@ interface WorkspaceResponsiveModes {
   readonly useSidebarDrawer: boolean;
 }
 
+export interface WorkspaceSideMenuRenderState {
+  readonly mountSideSessionMenu: boolean;
+  readonly covered: boolean;
+  readonly hideTriggerButton: boolean;
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0168）：旧位置 scripts/harness-ui-state/04-permissions-composer-theme.case.mjs:1486-1567 & session-menu.js:1102；
+ * 手机/Android 关联会话整页（relatedHeader）或移动端全屏阅读器覆盖原菜单时，必须保持 SideSessionMenu 挂载并透传 covered=true，
+ * 隐藏顶栏触发按钮而不卸载下层菜单节点，保留父会话归属、冻结快照与阅读滚动位置。
+ */
+export function resolveWorkspaceSideMenuRenderState(params: {
+  readonly hasSideSessionMenu: boolean;
+  readonly relatedHeader: unknown;
+  readonly sideMenuCovered?: boolean;
+  readonly isMobileMenuMode: boolean;
+  readonly readerOpen: boolean;
+}): WorkspaceSideMenuRenderState {
+  if (!params.hasSideSessionMenu) {
+    return { mountSideSessionMenu: false, covered: false, hideTriggerButton: false };
+  }
+  const hasRelatedHeader = Boolean(params.relatedHeader);
+  const covered = Boolean(params.sideMenuCovered || hasRelatedHeader || (params.isMobileMenuMode && params.readerOpen));
+  return {
+    mountSideSessionMenu: true,
+    covered,
+    hideTriggerButton: hasRelatedHeader,
+  };
+}
+
 /**
  * 响应式壳层模式检测（严格解耦移动端底部导航与窄窗侧栏抽屉）：
  * - `useMobileBottomNav`：仅非桌面端在 <= 760px / Android / 粗指针无悬停时隐藏 52px 左主导航并在侧栏底栏渲染设置/退出；
@@ -169,6 +497,88 @@ function useWorkspaceResponsiveModes(navigation: WorkspaceAppProps["navigation"]
     useMobileBottomNav: plan.useMobileBottomNav,
     useSidebarDrawer: plan.useSidebarDrawer,
   };
+}
+
+export interface SideComposerFocusElementLike {
+  readonly disabled?: boolean;
+  readonly getAttribute?: (name: string) => string | null;
+  readonly closest?: (selector: string) => unknown;
+  readonly focus?: (options?: { readonly preventScroll?: boolean }) => void;
+}
+
+export interface SideComposerFocusDocumentLike {
+  readonly querySelector?: (selector: string) => {
+    readonly hidden?: boolean;
+    readonly inert?: boolean;
+    readonly getAttribute?: (name: string) => string | null;
+    readonly querySelector?: (selector: string) => SideComposerFocusElementLike | null;
+  } | null;
+}
+
+// 按 6072e9be6 恢复（LP-0772）：旧位置 assets/harness/session-tools.js:88 & features/conversation/conversation-pane.js:2969-2973；
+// 展开已有侧边会话标签时聚焦该侧边会话的可写输入框，只读/禁用/隐藏或处于审批紧凑态时不强抢焦点。
+export function focusActiveSideTabComposer(doc: SideComposerFocusDocumentLike | null | undefined, scopeKey: string, tabId: string): boolean {
+  if (!doc || typeof doc.querySelector !== "function" || !scopeKey || !tabId) return false;
+  const esc = (value: string) => value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  const slot = doc.querySelector(`[data-session-keepalive-scope="${esc(scopeKey)}"][data-session-keepalive-tab="${esc(tabId)}"]`);
+  if (!slot || slot.hidden || slot.inert || slot.getAttribute?.("aria-hidden") === "true") return false;
+  const selectors = ['[data-role="prosemirror-host"] [contenteditable="true"]', '[data-role="prompt-textarea"]'];
+  for (const selector of selectors) {
+    const target = slot.querySelector?.(selector);
+    if (!target || typeof target.focus !== "function") continue;
+    if (target.disabled || target.getAttribute?.("aria-disabled") === "true") continue;
+    if (target.closest?.(".composer.is-compact-for-approval, [hidden], [inert]")) continue;
+    target.focus({ preventScroll: true });
+    return true;
+  }
+  return false;
+}
+
+// 按 6072e9be6 恢复（LP-0772）：旧位置 assets/harness/session-tools.js:71-89；
+// 桌面端显隐开关：空面板直开 launcher 工具选择页；展开已有标签时归还开关焦点，若当前活动标签为侧边会话则同步聚焦其输入区。
+export function toggleWorkspaceReaderPanel(params: {
+  readonly isDesktopReaderMode: boolean;
+  readonly activeScopeKey: string | null;
+  readonly store: Pick<typeof useReaderStore, "getState">;
+  readonly launcherCapabilities?: WorkspaceReaderProps["launcherCapabilities"];
+  readonly beforeOpen?: () => void;
+  readonly doc?: (SideComposerFocusDocumentLike & Document) | SideComposerFocusDocumentLike | null;
+  readonly scheduleFrame?: (fn: () => void) => unknown;
+}): { readonly action: "noop" | "collapse" | "open-launcher" | "expand"; readonly focusedSideTabId?: string | null } {
+  const { isDesktopReaderMode, activeScopeKey, store, launcherCapabilities = null, beforeOpen } = params;
+  if (!isDesktopReaderMode || !activeScopeKey) return { action: "noop" };
+  const doc = params.doc !== undefined ? params.doc : typeof document !== "undefined" ? document : null;
+  const state = store.getState();
+  const session = state.sessions[activeScopeKey];
+  if (!session?.open && (!session || session.tabs.length === 0)) {
+    // 用户要求打开空标签面板时默认展示“新建标签”功能入口，不再显示“暂无打开的标签页”空占位；（LP-0772 按 6072e9be6 恢复）
+    state.openTab({ kind: "launcher", launcherData: launcherCapabilities }, activeScopeKey);
+    focusWorkspaceReaderToggle(doc as Document | null);
+    return { action: "open-launcher" };
+  }
+  if (session?.open) {
+    state.setPanelOpen(false, activeScopeKey);
+    focusWorkspaceReaderToggle(doc as Document | null);
+    return { action: "collapse" };
+  }
+  beforeOpen?.();
+  state.setPanelOpen(true, activeScopeKey);
+  focusWorkspaceReaderToggle(doc as Document | null);
+  const activeTab = session.tabs.find(tab => tab.id === session.activeTabId) ?? session.tabs[0] ?? null;
+  if (activeTab?.kind === "side") {
+    const runFocus = () => {
+      focusActiveSideTabComposer(doc, activeScopeKey, activeTab.id);
+    };
+    if (typeof params.scheduleFrame === "function") {
+      params.scheduleFrame(runFocus);
+    } else if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(runFocus);
+    } else {
+      runFocus();
+    }
+    return { action: "expand", focusedSideTabId: activeTab.id };
+  }
+  return { action: "expand", focusedSideTabId: null };
 }
 
 /** 实测容器实时宽度，供桌面三列 Grid 按 `Math.max(320, Math.floor(available - 360))` 约束右侧阅读器最大宽度（T-07）。 */
@@ -244,9 +654,10 @@ export function WorkspaceApp({
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [readerResizing, setReaderResizing] = useState(false);
   const settingsStage = useSettingsStageTransition();
-  const mobileDrawerOpenedAtRef = useRef<number>(0);
-  const backdropPointerDownRef = useRef<boolean>(false);
   const openSidebarBtnRef = useRef<HTMLButtonElement | null>(null);
+  const mobileSettingsButtonRef = useRef<HTMLButtonElement | null>(null);
+  const settingsFromRef = useRef<MainNavRouteId>("sessions");
+  const pendingSettingsBackFocusRef = useRef<{ readonly mobile: boolean; readonly destination: MainNavRouteId } | null>(null);
   const appRootRef = useRef<HTMLDivElement | null>(null);
   const workspaceStageRef = useRef<HTMLDivElement | null>(null);
   const conversationScrollAnchorRef = useRef<ScrollAnchorController | null>(null);
@@ -337,6 +748,28 @@ export function WorkspaceApp({
   const safeRoute = resolveSafeNavRoute(navigation.platform, rawRoute, {
     desktopRemoteAccess: navigation.desktopRemoteAccess,
   });
+  // 按 6072e9be6 恢复（LP-0613）：旧位置 assets/harness/features/main-navigation.js:67；同步当前有效路由至 protocol/core/state 单一真相源。
+  useEffect(() => {
+    setCoreActiveRoute(safeRoute, "main-navigation");
+    if (safeRoute !== "settings") {
+      settingsFromRef.current = safeRoute;
+    }
+  }, [safeRoute]);
+
+  // 按 6072e9be6 恢复（LP-0203）：旧位置 assets/harness/features/main-navigation.js:185-189；
+  // 等待 React 提交解除 workspace-sessions-stage 的 hidden/inert 后再回焦目标按钮，避免聚焦被 inert 静默忽略。
+  useLayoutEffect(() => {
+    if (safeRoute === "settings") return;
+    const pending = pendingSettingsBackFocusRef.current;
+    if (!pending) return;
+    pendingSettingsBackFocusRef.current = null;
+    focusSettingsBackTarget({
+      mobileNavigation: pending.mobile,
+      destination: pending.destination,
+      mobileSettingsButton: mobileSettingsButtonRef.current,
+      appRoot: appRootRef.current,
+    });
+  }, [safeRoute, useMobileBottomNav]);
   const isSessionsActive = safeRoute === "sessions";
   // 用户要求（2026-12-18 15:09，对齐旧基线 main-navigation.js）：打开设置或切往远程会话再返回会话页时，
   // 仅切换外层工作区显隐，不得改变侧栏自身展开态或触发左侧推栏「收起再弹出」动画；
@@ -344,19 +777,32 @@ export function WorkspaceApp({
   const effectiveSidebarOpen = !navigation.isSessionWindow && (useSidebarDrawer ? mobileDrawerOpen : desktopSidebarOpen);
   const effectiveSidebarVisible = isSessionsActive && effectiveSidebarOpen;
 
-  const openMobileDrawer = useCallback(() => {
-    mobileDrawerOpenedAtRef.current = readMonotonicNowMs();
-    backdropPointerDownRef.current = false;
-    void preloadSettingsModule();
-    setMobileDrawerOpen(true);
-  }, []);
+  const useSidebarDrawerRef = useRef(useSidebarDrawer);
+  useSidebarDrawerRef.current = useSidebarDrawer;
+  const mobileDrawerOpenRef = useRef(mobileDrawerOpen);
+  mobileDrawerOpenRef.current = mobileDrawerOpen;
+  const backdropControllerRef = useRef<ReturnType<typeof createMobileSidebarBackdropController> | null>(null);
 
   const closeMobileDrawer = useCallback((opts?: { focus?: boolean }) => {
-    backdropPointerDownRef.current = false;
+    backdropControllerRef.current?.reset();
     setMobileDrawerOpen(false);
     if (opts?.focus) {
       openSidebarBtnRef.current?.focus?.();
     }
+  }, []);
+
+  if (!backdropControllerRef.current) {
+    backdropControllerRef.current = createMobileSidebarBackdropController({
+      isDrawerMode: () => useSidebarDrawerRef.current,
+      isOpen: () => mobileDrawerOpenRef.current,
+      onClose: closeMobileDrawer,
+    });
+  }
+
+  const openMobileDrawer = useCallback(() => {
+    backdropControllerRef.current?.markOpened();
+    preloadSettingsModule();
+    setMobileDrawerOpen(true);
   }, []);
 
   const handleSelectRoute = useCallback(
@@ -364,6 +810,10 @@ export function WorkspaceApp({
       const resolved = resolveSafeNavRoute(navigation.platform, nextRoute, {
         desktopRemoteAccess: navigation.desktopRemoteAccess,
       });
+      // 数值框失焦时保存有效值；主动切页时先失焦，再卸载设置，不能吞掉最后一次编辑。（LP-0203 按 6072e9be6 恢复）
+      if (safeRoute === "settings" && resolved !== "settings") {
+        blurSettingsActiveElementBeforeLeave(appRootRef.current);
+      }
       // 用户要求（2026-12-09）：手机端进入设置页 220ms 滑入期间保留底层原工作区可见（置 inert 禁交互），避免左侧露出空白区域；
       // 入场动画结束（SettingsStage animationend 或 280ms 兜底）后再隐藏底层工作区。
       if (useMobileBottomNav && resolved === "settings" && isSessionsActive) {
@@ -387,11 +837,26 @@ export function WorkspaceApp({
       navigation.desktopRemoteAccess,
       navigation.platform,
       onSelectRoute,
+      safeRoute,
       settingsStage.beginEnter,
       settingsStage.settle,
       useMobileBottomNav,
     ],
   );
+
+  // 按 6072e9be6 恢复（LP-0203）：旧位置 assets/harness/features/main-navigation.js:185-189；
+  // 设置页返回时切回原来源路由，并登记回焦目标（手机/Android 回焦侧栏底栏设置按钮，桌面回焦目标主导航按钮）。
+  const handleSettingsBack = useCallback(() => {
+    const resolvedDestination = resolveSafeNavRoute(navigation.platform, settingsFromRef.current, {
+      desktopRemoteAccess: navigation.desktopRemoteAccess,
+    });
+    const destination: MainNavRouteId = resolvedDestination === "settings" ? "sessions" : resolvedDestination;
+    pendingSettingsBackFocusRef.current = { mobile: useMobileBottomNav, destination };
+    if (typeof settingsProps?.onBack === "function") {
+      settingsProps.onBack();
+    }
+    handleSelectRoute(destination);
+  }, [handleSelectRoute, navigation.desktopRemoteAccess, navigation.platform, settingsProps, useMobileBottomNav]);
 
   const handleToggleSidebar = useCallback(() => {
     if (useSidebarDrawer) {
@@ -411,18 +876,13 @@ export function WorkspaceApp({
   );
 
   const handleToggleReader = useCallback(() => {
-    if (!activeScopeKey) return;
-    const state = readerStoreHook.getState();
-    const session = state.sessions[activeScopeKey];
-    if (session?.open) {
-      state.setPanelOpen(false, activeScopeKey);
-    } else if (session && session.tabs.length > 0) {
-      state.setPanelOpen(true, activeScopeKey);
-    } else {
-      // 用户要求（T-08 / session-tools.js:76）：打开空标签面板时默认展示「新建标签」功能入口（launcher），不再打开文件列表。
-      state.openTab({ kind: "launcher", launcherData: reader?.launcherCapabilities ?? null }, activeScopeKey);
-    }
-  }, [activeScopeKey, reader?.launcherCapabilities, readerStoreHook]);
+    toggleWorkspaceReaderPanel({
+      isDesktopReaderMode,
+      activeScopeKey,
+      store: readerStoreHook,
+      launcherCapabilities: reader?.launcherCapabilities ?? null,
+    });
+  }, [activeScopeKey, isDesktopReaderMode, reader?.launcherCapabilities, readerStoreHook]);
 
   // 挂载壳层全局输入仲裁（G-1～G-6 / W-15 / W-19 / UI-008 / 独立窗口标题同步 / F5 拦截 / Ctrl+Alt+S 新建侧边）
   useShellGlobalInput({
@@ -525,8 +985,7 @@ export function WorkspaceApp({
   // 手机设置覆盖层滑入 / 滑出期间底层会话工作区保持可见（inert），静止后再隐藏。
   const showSessionsStageVisually = isSessionsActive || settingsStage.transition !== null;
   const mobileSettingsOverlay = useMobileBottomNav && safeRoute === "settings";
-  // 同一次打开固定组件身份，首次启用实例触发工作区刷新时不能从 lazy 切到已加载组件而重置设置子页。
-  const SettingsComponent = useMemo(() => (safeRoute === "settings" ? (resolvedSettingsPage ?? LazySettingsPage) : null), [safeRoute]);
+  // 同一次打开固定组件身份，首次启用实例触发工作区刷新时不能卸载重建设置子页（DeferredPageHost 内部按 cacheKey 保持已加载模块稳定）。
   const showConversationHeader = Boolean(
     reader || conversationTitle || connectionIndicator || openIn || sessionTools || relatedHeader || !navigation.isSessionWindow,
   );
@@ -596,6 +1055,151 @@ export function WorkspaceApp({
     };
   }, [activeScopeKey, closeMobileDrawer, handleOpenReaderKind, mobileDrawerOpen, reader, relatedHeader, sessionTools, useSidebarDrawer]);
 
+  const derivedCollectedQuoteCount =
+    conversation.collectedQuoteCount ?? reader?.collectedQuoteCount ?? (conversation.quotes?.length ?? 0) + (conversation.inlineQuotes?.length ?? 0);
+
+  const handleQuoteCopySelection = useCallback(
+    (text: string) => {
+      if (conversation.onCopySelection) {
+        conversation.onCopySelection(text);
+      } else {
+        void copyText(text);
+      }
+    },
+    [conversation.onCopySelection],
+  );
+
+  const handleReturnFromMobileQuoteScreen = useMemo(
+    () =>
+      createMobileQuoteReturnHandler({
+        closeMobileScreens: () => {
+          if (reader?.onReturnToConversation) {
+            reader.onReturnToConversation();
+          } else if (activeScopeKey) {
+            readerStoreHook.getState().setPanelOpen(false, activeScopeKey);
+          }
+        },
+        expandComposer: () => {
+          conversation.onExpandComposerAtBottom?.();
+        },
+        focusComposer: () => {
+          conversation.composerEditorHandleRef?.current?.focus?.();
+        },
+      }),
+    [activeScopeKey, conversation.composerEditorHandleRef, conversation.onExpandComposerAtBottom, reader, readerStoreHook],
+  );
+
+  const quoteContextRef = useRef({
+    isSessionsActive,
+    canQuote: Boolean(conversation.pane.capabilities.canQuote),
+    items: conversation.items,
+    threadId: conversation.pane.threadId ?? null,
+    collectedQuoteCount: derivedCollectedQuoteCount,
+    onQuoteNotice: conversation.onQuoteNotice,
+    onQuoteMessage: conversation.onQuoteMessage,
+    onQuoteFileCode: reader?.onQuoteFileCode,
+    onQuoteDiffSelection: reader?.onQuoteDiffSelection,
+    platform: navigation.platform,
+  });
+  quoteContextRef.current = {
+    isSessionsActive,
+    canQuote: Boolean(conversation.pane.capabilities.canQuote),
+    items: conversation.items,
+    threadId: conversation.pane.threadId ?? null,
+    collectedQuoteCount: derivedCollectedQuoteCount,
+    onQuoteNotice: conversation.onQuoteNotice,
+    onQuoteMessage: conversation.onQuoteMessage,
+    onQuoteFileCode: reader?.onQuoteFileCode,
+    onQuoteDiffSelection: reader?.onQuoteDiffSelection,
+    platform: navigation.platform,
+  };
+
+  const [relatedBackPending, setRelatedBackPending] = useState(false);
+
+  // 按 6072e9be6 恢复（LP-0681）：旧位置 assets/harness/features/session/related.js:160，进入关联会话整页时收起移动端侧栏抽屉。
+  useEffect(() => {
+    if (relatedHeader && useSidebarDrawer && mobileDrawerOpen) {
+      closeMobileDrawer({ focus: false });
+    }
+  }, [closeMobileDrawer, mobileDrawerOpen, relatedHeader, useSidebarDrawer]);
+
+  // 按 6072e9be6 恢复（LP-0726 / LP-0681）：旧位置 assets/harness/features/shell.js:181 与 features/session/related.js:176-185；
+  // 关联会话顶栏返回按钮异步期间置 disabled 防连点，异步失败时统一捕获并弹出危险提示；子智能体整页自动推导是否返回挂起的子智能体列表。
+  const hasSuspendedSubagentsTab = readerStoreHook(s => Boolean(activeScopeKey && s.sessions?.[activeScopeKey]?.tabs?.some(tab => tab.kind === "subagents")));
+  const effectiveRelatedHeader = useMemo<RelatedSessionHeaderState | null | undefined>(() => {
+    if (!relatedHeader) return relatedHeader;
+    const returnsToSubagentList = relatedHeader.returnsToSubagentList ?? (relatedHeader.kind === "subagent" && hasSuspendedSubagentsTab);
+    const backPending = Boolean(relatedHeader.backPending || relatedBackPending);
+    if (!relatedHeader.onBack) {
+      return { ...relatedHeader, returnsToSubagentList, backPending };
+    }
+    const rawOnBack = relatedHeader.onBack;
+    return {
+      ...relatedHeader,
+      returnsToSubagentList,
+      backPending,
+      onBack: () => {
+        if (backPending) return;
+        const result = rawOnBack() as unknown;
+        if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+          setRelatedBackPending(true);
+          return Promise.resolve(result)
+            .catch((error: unknown) => {
+              const msg = error instanceof Error ? error.message : typeof error === "string" ? error : "返回主会话失败";
+              showToast(msg || "返回主会话失败", { variant: "danger" });
+            })
+            .finally(() => {
+              setRelatedBackPending(false);
+            });
+        }
+        return result;
+      },
+    };
+  }, [hasSuspendedSubagentsTab, relatedBackPending, relatedHeader]);
+
+  // 按 6072e9be6 恢复（LP-0830 / LP-0831 / LP-0657）：旧位置 assets/harness/app.js:106；向全局文本右键菜单注入 getQuoteAction 与平台识别。
+  const resolveGlobalQuoteAction = useCallback(() => {
+    const cur = quoteContextRef.current;
+    return createWorkspaceContextMenuQuoteResolver({
+      getContainer: () => workspaceStageRef.current,
+      isSessionsActive: () => cur.isSessionsActive,
+      canQuote: () => cur.canQuote,
+      getVisibleItems: () => cur.items ?? [],
+      getThreadId: () => cur.threadId,
+      getCollectedQuoteCount: () => cur.collectedQuoteCount,
+      onNotifyQuoteAdded: cur.onQuoteNotice,
+      onQuoteMessage: cur.onQuoteMessage,
+      onQuoteFileCode: cur.onQuoteFileCode,
+      onQuoteDiffSelection: cur.onQuoteDiffSelection,
+    })();
+  }, []);
+  const resolveContextIsDesktopClient = useCallback(() => quoteContextRef.current.platform === "desktop", []);
+  const resolveContextIsAndroidContainer = useCallback(() => quoteContextRef.current.platform === "android", []);
+
+  const isMobileMenuMode = useMobileBottomNav || useSidebarDrawer || navigation.platform === "android";
+  const sideMenuRender = resolveWorkspaceSideMenuRenderState({
+    hasSideSessionMenu: Boolean(sideSessionMenu),
+    relatedHeader,
+    sideMenuCovered: sideSessionMenu?.covered,
+    isMobileMenuMode,
+    readerOpen,
+  });
+
+  // 按 6072e9be6 恢复（LP-0168）：关联整页覆盖下层会话菜单时同步置 inert=true，禁止点击与键盘焦点穿透，返回后恢复可交互。
+  useEffect(() => {
+    if (!sideMenuRender.mountSideSessionMenu || typeof document === "undefined") return;
+    const panels = document.querySelectorAll<HTMLElement>('[data-side-session-menu-panel="true"]');
+    for (const panel of panels) {
+      panel.inert = sideMenuRender.covered;
+    }
+    return () => {
+      if (!sideMenuRender.covered) return;
+      for (const panel of document.querySelectorAll<HTMLElement>('[data-side-session-menu-panel="true"]')) {
+        panel.inert = false;
+      }
+    };
+  }, [sideMenuRender.covered, sideMenuRender.mountSideSessionMenu]);
+
   return (
     <div
       ref={appRootRef}
@@ -606,8 +1210,12 @@ export function WorkspaceApp({
       data-has-background-tasks={hasActiveBackgroundTasks ? "true" : "false"}
       data-slot="elves-workspace-app"
     >
-      {/* W-24：全工作区挂载自定义文本右键菜单（方案 B），替代浏览器原生菜单 */}
-      <GlobalTextContextMenu />
+      {/* W-24 + LP-0831：全工作区挂载自定义文本右键菜单（方案 B），接入 getQuoteAction 与平台分流 */}
+      <GlobalTextContextMenu
+        isDesktopClient={resolveContextIsDesktopClient}
+        isAndroidContainer={resolveContextIsAndroidContainer}
+        getQuoteAction={resolveGlobalQuoteAction}
+      />
 
       {/* 非移动端保留固定 52px 左侧主导航；手机网页与 Android 取消整列占位，设置与退出统一归入侧栏抽屉底部 */}
       {!useMobileBottomNav ? (
@@ -624,11 +1232,14 @@ export function WorkspaceApp({
         onTransitionEnd={handleWorkspaceGridTransitionEnd}
         className={cn(
           "workspace relative min-h-0 min-w-0 flex-1 overflow-hidden",
+          // 按 6072e9be6 恢复（LP-0681）：旧位置 assets/harness/features/session/related.js:156-160，同步关联整页与只读子智能体工作区类名。
+          Boolean(relatedHeader) && "related-session-view",
+          relatedHeader?.kind === "subagent" && "related-session-readonly",
           isDesktopGrid && "workspace-desktop-grid",
           isDesktopGrid && isLeftVisuallyCollapsed && "sidebar-collapsed",
           isLeftEntering && "sidebar-entering",
           isLeftClosing && "sidebar-closing",
-          useSidebarDrawer && mobileDrawerOpen && "sidebar-open",
+          useSidebarDrawer && mobileDrawerOpen && !relatedHeader && "sidebar-open",
           isRightVisuallyOpen && "workspace-reader-open",
           isRightEntering && "workspace-reader-entering",
           isRightClosingActive && "workspace-reader-closing",
@@ -646,25 +1257,10 @@ export function WorkspaceApp({
             aria-hidden="true"
             data-slot="mobile-sidebar-backdrop"
             data-open={mobileDrawerOpen ? "true" : "false"}
-            onPointerDown={event => {
-              if (!mobileDrawerOpen || event.target !== event.currentTarget) return;
-              if (readMonotonicNowMs() - mobileDrawerOpenedAtRef.current < MOBILE_SIDEBAR_BACKDROP_GUARD_MS) {
-                backdropPointerDownRef.current = false;
-                return;
-              }
-              backdropPointerDownRef.current = true;
-            }}
-            onPointerUp={event => {
-              if (!mobileDrawerOpen || event.target !== event.currentTarget) return;
-              if (!backdropPointerDownRef.current) return;
-              backdropPointerDownRef.current = false;
-              closeMobileDrawer({ focus: false });
-            }}
-            onClick={() => {
-              if (!mobileDrawerOpen) return;
-              if (readMonotonicNowMs() - mobileDrawerOpenedAtRef.current < MOBILE_SIDEBAR_BACKDROP_GUARD_MS) return;
-              closeMobileDrawer({ focus: false });
-            }}
+            onPointerDown={backdropControllerRef.current.onPointerDown}
+            onPointerUp={backdropControllerRef.current.onPointerUp}
+            onPointerCancel={backdropControllerRef.current.onPointerCancel}
+            onClick={backdropControllerRef.current.onClick}
             // 对齐 6072e9be6 layout.css:161：移动端侧栏遮罩统一使用 #0007 半透明黑底。
             className={cn("mobile-sidebar-backdrop fixed inset-y-0 right-0 z-[19] bg-[#0007]", useMobileBottomNav ? "left-0" : "left-[52px]")}
           />
@@ -694,6 +1290,7 @@ export function WorkspaceApp({
             ) : null}
             <WorkspaceSidebar
               {...wrappedSidebarProps}
+              mobileSettingsButtonRef={mobileSettingsButtonRef}
               activeRoute={safeRoute}
               platform={navigation.platform}
               sidebarOpen={effectiveSidebarOpen}
@@ -711,12 +1308,13 @@ export function WorkspaceApp({
                 // 对齐旧基线 layout.css:90,161,334-336,480-489：桌面 52px 最小高度、左 8px（无侧栏按钮的独立窗口 24px）右 24px 留白与 12px 间距。
                 // 按 v0.1.3 基线还原（UIP-0005 / UIP-0006，style.css:3297）：会话顶栏背景统一使用 72% sRGB 半透明 --bg（桌面与手机共用）。
                 "conversation-header flex min-h-[calc(52px+var(--safe-area-top,0px))] shrink-0 items-center justify-between gap-3 border-b border-line bg-[color-mix(in_srgb,var(--bg)_72%,transparent)] pt-[calc(6px+var(--safe-area-top,0px))] pr-[calc(24px+var(--safe-area-right,0px))] pb-[6px]",
-                showHeaderSidebarButton ? "pl-[calc(8px+var(--safe-area-left,0px))]" : "pl-[calc(24px+var(--safe-area-left,0px))]",
+                showHeaderSidebarButton && !relatedHeader ? "pl-[calc(8px+var(--safe-area-left,0px))]" : "pl-[calc(24px+var(--safe-area-left,0px))]",
                 "max-[760px]:min-h-[calc(48px+var(--safe-area-top,0px))] max-[760px]:gap-2 max-[760px]:pt-[calc(3px+var(--safe-area-top,0px))] max-[760px]:pr-[calc(12px+var(--safe-area-right,0px))] max-[760px]:pb-[3px] max-[760px]:pl-[calc(4px+var(--safe-area-left,0px))]",
               )}
             >
               <div className="flex min-w-0 flex-1 items-center gap-3 max-[760px]:gap-2">
-                {showHeaderSidebarButton ? (
+                {/* 按 6072e9be6 恢复（LP-0681）：旧位置 assets/harness/features/session/related.js:161-164，关联会话整页隐藏 #open-sidebar 与 #connection-state。 */}
+                {showHeaderSidebarButton && !relatedHeader ? (
                   // 按 v0.1.3 基线还原（UIP-0008 / UIP-0011 / UIP-0077，style.css:534-536 & shell.js:327）：
                   // #open-sidebar 常态沿用主前景色 text-fg（桌面与手机共用），展开态无障碍文案为「收起侧边栏」。
                   <Tooltip content={effectiveSidebarVisible ? "收起侧边栏" : "打开侧边栏"}>
@@ -739,7 +1337,8 @@ export function WorkspaceApp({
                   </Tooltip>
                 ) : null}
 
-                {/* 用户要求（UI-001）：去除会话标题区状态图标（原 #thread-state 圆圈感叹号）与顶部 CLI 连接按钮；
+                {/* 用户要求移除顶部 CLI 连接按钮，不再创建或按会话类型恢复该入口。（LP-0726 按 6072e9be6 恢复）
+                    用户要求（UI-001）：去除会话标题区状态图标（原 #thread-state 圆圈感叹号）；
                     用户要求已选会话顶部显示对应品牌；图标独立于标题文字，新建/欢迎页不残留旧品牌；
                     用户要求新建会话顶部说明按所选实例的本机/WSL 环境动态切换。 */}
                 <div className="thread-heading flex min-w-0 flex-1 flex-col justify-center gap-[5px]">
@@ -770,29 +1369,31 @@ export function WorkspaceApp({
                 </div>
               </div>
 
+              {/* 用户要求 Open in 位于会话菜单左侧；独立客户端内创建，右侧标签页开关保持原有位置。（LP-0726 按 6072e9be6 恢复） */}
               {/* 顶栏右侧完整基线排列：关联会话附加项 -> 网络延迟探测指示 -> Open in 拆分按钮组 -> 会话菜单 -> 右上角唯一阅读器开关 */}
               <div className="flex shrink-0 items-center gap-3 max-[760px]:gap-2" data-slot="workspace-header-right">
-                {relatedHeader ? <RelatedSessionHeaderExtras state={relatedHeader} /> : null}
-                {connectionIndicator ? <ConnectionStateButton state={connectionIndicator} /> : null}
+                {effectiveRelatedHeader ? <RelatedSessionHeaderExtras state={effectiveRelatedHeader} /> : null}
+                {connectionIndicator && !relatedHeader ? <ConnectionStateButton state={connectionIndicator} /> : null}
                 {openIn ? <WorkspaceOpenInControl state={openIn} /> : null}
+                {sideMenuRender.mountSideSessionMenu && sideSessionMenu ? (
+                  <SideSessionMenu
+                    {...sideSessionMenu}
+                    // 按 6072e9be6 恢复（LP-0168）：旧位置 session-menu.js:1102；关联整页覆盖时保持挂载并透传 covered=true，不销毁父菜单与滚动位置。
+                    covered={sideMenuRender.covered}
+                    // 按 v0.1.3 基线还原（UIP-0274 / dialog.js:360）：切离会话视图（设置页/远程会话）时同步关闭菜单，避免隐藏锚点后 Portal 错位残留左上角（含手机设置页滑入）。
+                    workspaceVisible={isSessionsActive}
+                    isMobileLayout={useMobileBottomNav || useSidebarDrawer}
+                    triggerClassName={cn(sideSessionMenu.triggerClassName, sideMenuRender.hideTriggerButton && "hidden")}
+                    onOpenFiles={sideSessionMenu.onOpenFiles ?? (reader && activeScopeKey ? () => handleOpenReaderKind("files") : undefined)}
+                    onOpenChanges={sideSessionMenu.onOpenChanges ?? (reader && activeScopeKey ? () => handleOpenReaderKind("changes") : undefined)}
+                    onOpenChange={next => {
+                      if (next && useSidebarDrawer && mobileDrawerOpen) closeMobileDrawer({ focus: false });
+                      sideSessionMenu.onOpenChange?.(next);
+                    }}
+                  />
+                ) : null}
                 <WorkspaceSessionToolsTrigger
-                  state={effectiveSessionTools}
-                  sessionMenuNode={
-                    sideSessionMenu && !relatedHeader ? (
-                      <SideSessionMenu
-                        {...sideSessionMenu}
-                        // 按 v0.1.3 基线还原（UIP-0274 / dialog.js:360）：切离会话视图（设置页/远程会话）时同步关闭菜单，避免隐藏锚点后 Portal 错位残留左上角（含手机设置页滑入）。
-                        workspaceVisible={isSessionsActive}
-                        isMobileLayout={useMobileBottomNav || useSidebarDrawer}
-                        onOpenFiles={sideSessionMenu.onOpenFiles ?? (reader && activeScopeKey ? () => handleOpenReaderKind("files") : undefined)}
-                        onOpenChanges={sideSessionMenu.onOpenChanges ?? (reader && activeScopeKey ? () => handleOpenReaderKind("changes") : undefined)}
-                        onOpenChange={next => {
-                          if (next && useSidebarDrawer && mobileDrawerOpen) closeMobileDrawer({ focus: false });
-                          sideSessionMenu.onOpenChange?.(next);
-                        }}
-                      />
-                    ) : undefined
-                  }
+                  state={sideMenuRender.mountSideSessionMenu ? { ...effectiveSessionTools, hidden: true } : effectiveSessionTools}
                   onOpenReaderFiles={reader && activeScopeKey ? () => handleOpenReaderKind("files") : undefined}
                   onOpenReaderChanges={reader && activeScopeKey ? () => handleOpenReaderKind("changes") : undefined}
                   readerOpen={readerOpen}
@@ -806,6 +1407,9 @@ export function WorkspaceApp({
 
           <ConversationPane
             {...conversation}
+            collectedQuoteCount={derivedCollectedQuoteCount}
+            onCopySelection={handleQuoteCopySelection}
+            onReturnToConversationFromMobileScreen={conversation.onReturnToConversationFromMobileScreen ?? handleReturnFromMobileQuoteScreen}
             scrollAnchorRef={handleConversationScrollAnchorRef}
             className={cn("min-h-0 min-w-0 flex-1", conversation.className)}
           />
@@ -815,6 +1419,8 @@ export function WorkspaceApp({
         {reader ? (
           <WorkspaceReader
             {...reader}
+            collectedQuoteCount={reader.collectedQuoteCount ?? derivedCollectedQuoteCount}
+            onReturnToConversation={handleReturnFromMobileQuoteScreen}
             isMobile={reader.isMobile ?? !isDesktopReaderMode}
             desktopGridManaged={isDesktopGrid && isDesktopReaderMode}
             toggleDetached={showPinnedReaderToggle}
@@ -855,24 +1461,36 @@ export function WorkspaceApp({
           entering={settingsStage.transition === "entering"}
           onEnterSettled={settingsStage.settle}
         >
-          <Suspense fallback={<WorkspaceRouteSkeleton />}>
-            {safeRoute === "remote-access" ? <LazyRemoteAccessPage {...remoteAccessProps} /> : null}
-            {SettingsComponent ? (
-              <SettingsComponent
-                {...settingsProps}
-                // 用户要求手机网页 / Android 设置页顶部保留关闭按钮：与基线 main-navigation.js:288 同口径，复用 useMobileBottomNav 判定。
-                mobileOverlay={settingsProps?.mobileOverlay ?? useMobileBottomNav}
-                onBeforeBack={() => {
-                  settingsProps?.onBeforeBack?.();
-                  if (mobileSettingsOverlay) settingsStage.beginLeave();
-                }}
-                onBack={() => {
-                  settingsProps?.onBack?.();
-                  handleSelectRoute("sessions");
-                }}
-              />
-            ) : null}
-          </Suspense>
+          {/* 按 6072e9be6 恢复（LP-0408）：旧位置 assets/harness/core/lazy-page.js:130-228；经 DeferredPageHost 承载有限重试上限、错误恢复与加载期返回监听 */}
+          {safeRoute === "remote-access" ? (
+            <DeferredPageHost
+              cacheKey="remote-access"
+              loadModule={() => import("../pages/remote-access/index")}
+              loadingFallback={<WorkspaceRouteSkeleton />}
+              onBack={() => handleSelectRoute("sessions")}
+              renderModule={mod => <mod.RemoteAccessPage {...remoteAccessProps} />}
+            />
+          ) : null}
+          {safeRoute === "settings" ? (
+            <DeferredPageHost
+              cacheKey="settings"
+              loadModule={() => import("../pages/settings/index")}
+              loadingFallback={<WorkspaceRouteSkeleton />}
+              onBack={handleSettingsBack}
+              renderModule={mod => (
+                <mod.SettingsPage
+                  {...settingsProps}
+                  // 用户要求手机网页 / Android 设置页顶部保留关闭按钮：与基线 main-navigation.js:288 同口径，复用 useMobileBottomNav 判定。
+                  mobileOverlay={settingsProps?.mobileOverlay ?? useMobileBottomNav}
+                  onBeforeBack={() => {
+                    settingsProps?.onBeforeBack?.();
+                    if (mobileSettingsOverlay) settingsStage.beginLeave();
+                  }}
+                  onBack={handleSettingsBack}
+                />
+              )}
+            />
+          ) : null}
         </SettingsStage>
       ) : null}
     </div>

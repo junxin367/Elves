@@ -4,18 +4,15 @@
 // 跨标签 LRU 3 槽保活与租约撤销，以及真实浏览器隔离源 Cookie/父窗口/API/顶层导航安全边界。
 import "./harness-test-safety.mjs";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import test from "node:test";
-import tailwindcss from "@tailwindcss/vite";
-import react from "@vitejs/plugin-react";
-import { build } from "vite";
+import { buildVirtualWorkspaceFixtureRoutes, respondVirtualFixtureRoute } from "./fixtures/logic-parity-test-helpers.mjs";
 import { CdpClient, waitForPageCondition } from "./harness-browser-cdp.mjs";
 import { findHeadlessBrowserExecutable, launchHeadlessBrowserProcess } from "./harness-browser-launcher.mjs";
-import { DEFAULT_HARNESS_MIME_TYPES } from "./harness-browser-static-server.mjs";
 import { REPO_ROOT, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
-const UI_SRC_ROOT = path.join(REPO_ROOT, "packages", "elves-ui", "src");
 const WORKSPACE_SRC_ROOT = path.join(REPO_ROOT, "apps", "elves-workspace", "src");
 const VALID_HEX_40 = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
 
@@ -38,12 +35,20 @@ import React, { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { TooltipProvider } from "@elves/ui";
 import {
+  FileDetailView,
+  FilesTreeView,
   WorkspaceReader,
   createReaderStore,
+  useReaderStore,
   type ReaderFileContent,
   type ReaderHtmlPreviewContent,
+  type ReaderTab,
 } from "@/workspace/reader/index";
+import { buildReaderFileContextMenuItems } from "@/workspace/reader/ReaderFileContextMenu";
+import { FilePreviewStandaloneApp } from "@/workspace/FilePreviewStandaloneApp";
 import { createReaderController } from "@/workspace/runtime/readerController";
+import { createFetchRuntimeTransport } from "@/workspace/runtime/runtimeTransport";
+import { useWorkspaceRuntime } from "@/workspace/runtime/useWorkspaceRuntime";
 
 interface FixtureControl {
   store: ReturnType<typeof createReaderStore>;
@@ -84,10 +89,184 @@ function HtmlPreviewFixtureApp() {
       setAuthEpoch: (n: number) => void;
       createReaderStore: typeof createReaderStore;
       createReaderController: typeof createReaderController;
+      mountStandalone: (props: React.ComponentProps<typeof FilePreviewStandaloneApp>) => () => void;
     } = {
       store,
       createReaderStore,
       createReaderController,
+      createFetchRuntimeTransport,
+      buildReaderFileContextMenuItems,
+      mountDefaultProbe: (fetchImpl: typeof fetch) => {
+        const container = document.createElement("div");
+        container.id = "default-html-probe-root";
+        document.body.appendChild(container);
+        const probeRoot = createRoot(container);
+        const probeStore = createReaderStore({ storage: null });
+        const defaultPreviewReqs: string[] = [];
+        const fileTab: ReaderTab = {
+          id: "probe-file-1",
+          kind: "file",
+          scopeKey: "thread:default-probe",
+          dedupeKey: "file::thread:default-probe::docs/default.html",
+          title: "default.html",
+          path: "docs/default.html",
+          viewMode: "source",
+          wrapLines: false,
+          showLineNumbers: true,
+          loadState: "ready",
+          scrollTop: 0,
+          filterQuery: "",
+          expandedDirs: [],
+          createdAt: 1,
+          lastActiveAt: 1,
+          fileData: { path: "docs/default.html", text: "<h1>default</h1>", size: 16 },
+        };
+        const filesTab: ReaderTab = {
+          id: "probe-files-1",
+          kind: "files",
+          scopeKey: "thread:default-probe",
+          dedupeKey: "files::thread:default-probe",
+          title: "文件",
+          path: "",
+          viewMode: "preview",
+          wrapLines: false,
+          showLineNumbers: true,
+          loadState: "ready",
+          scrollTop: 0,
+          filterQuery: "",
+          expandedDirs: [],
+          createdAt: 2,
+          lastActiveAt: 2,
+          filesData: [{ path: "docs/default.html", name: "default.html", isDirectory: false, size: 16 }],
+        };
+        function RuntimeProbe() {
+          const runtime = useWorkspaceRuntime({
+            fetchImpl,
+            subscribeEvents: () => () => {},
+            onNotice: () => {},
+          });
+          useEffect(() => {
+            (window as unknown as Record<string, unknown>).__defaultProbeApi = {
+              probeStore,
+              readerStore: useReaderStore,
+              runtimeReader: runtime.controllers.reader,
+              getDefaultPreviewReqs: () => [...defaultPreviewReqs],
+            };
+          }, [runtime.controllers.reader]);
+          return (
+            <TooltipProvider>
+              <div data-probe="default-reader" style={{ width: 900, height: 400, display: "flex" }}>
+                <WorkspaceReader
+                  store={probeStore}
+                  isDesktopClient
+                  isMobile={false}
+                  onLoadFiles={async () => [{ path: "docs/default.html", name: "default.html", isDirectory: false, size: 16 }]}
+                  onLoadFile={async ctx => ({ path: ctx.path, text: "<h1>default</h1>", size: 16 })}
+                  onLoadHtmlPreview={async ctx => {
+                    defaultPreviewReqs.push(ctx.path);
+                    return {
+                      path: ctx.path,
+                      leaseId: "unexpected-default-lease",
+                      previewUrl: \`http://elves-preview-${VALID_HEX_40}.localhost:45223/preview/unexpected-default-lease/\${ctx.path}\`,
+                    };
+                  }}
+                />
+              </div>
+              <div data-probe="default-file-detail" style={{ width: 600, height: 240 }}>
+                <FileDetailView
+                  tab={fileTab}
+                  onChangeViewMode={() => {}}
+                  onToggleWrapLines={() => {}}
+                  onOpenHtmlPreview={p => {
+                    defaultPreviewReqs.push(p);
+                  }}
+                />
+              </div>
+              <div data-probe="default-files-tree" style={{ width: 400, height: 240 }}>
+                <FilesTreeView
+                  tab={filesTab}
+                  onFilterChange={() => {}}
+                  onToggleDir={() => {}}
+                  onOpenFile={() => {}}
+                  onOpenHtmlPreview={p => {
+                    defaultPreviewReqs.push(p);
+                  }}
+                  onItemContextMenu={() => {}}
+                />
+              </div>
+            </TooltipProvider>
+          );
+        }
+        probeRoot.render(<RuntimeProbe />);
+        return () => {
+          probeRoot.unmount();
+          container.remove();
+          delete (window as unknown as Record<string, unknown>).__defaultProbeApi;
+        };
+      },
+      mountLruDomHarness: (fetchImpl: typeof fetch) => {
+        const container = document.createElement("div");
+        container.id = "lru-dom-root";
+        document.body.appendChild(container);
+        const lruRoot = createRoot(container);
+        const lruStore = createReaderStore({ storage: null });
+        const transport = createFetchRuntimeTransport({ fetchImpl });
+        const lruController = createReaderController({
+          transport,
+          readerStore: lruStore,
+          getCapabilities: () => ({ workspaceFilePreview: true, workspaceHtmlPreview: true, workspaceChangesLive: false }),
+        });
+        function LruHarness() {
+          useEffect(() => {
+            (window as unknown as Record<string, unknown>).__lruDomApi = {
+              store: lruStore,
+              controller: lruController,
+            };
+          }, []);
+          return (
+            <TooltipProvider>
+              <div style={{ width: 960, height: 480, display: "flex" }}>
+                <WorkspaceReader
+                  store={lruStore}
+                  isDesktopClient
+                  isMobile={false}
+                  allowHtmlPreview
+                  onRevokeHtmlPreviewLease={(leaseId, _url, reason) =>
+                    void lruController.revokeHtmlPreviewLease(leaseId, { keepalive: reason === "page-dispose" })
+                  }
+                  onLoadHtmlPreview={async ctx => {
+                    const tabId = await lruController.openHtmlPreviewTab({ scopeKey: ctx.scopeKey, threadId: ctx.scopeKey.replace(/^thread:/, "") }, ctx.path);
+                    const loaded = lruStore.getState().sessions[ctx.scopeKey]?.tabs.find(t => t.id === tabId);
+                    return loaded?.htmlPreviewData ?? { path: ctx.path };
+                  }}
+                />
+              </div>
+            </TooltipProvider>
+          );
+        }
+        lruRoot.render(<LruHarness />);
+        return () => {
+          lruRoot.unmount();
+          lruController.dispose();
+          container.remove();
+          delete (window as unknown as Record<string, unknown>).__lruDomApi;
+        };
+      },
+      mountStandalone: props => {
+        const container = document.createElement("div");
+        container.id = "standalone-preview-root";
+        document.body.appendChild(container);
+        const standaloneRoot = createRoot(container);
+        standaloneRoot.render(
+          <TooltipProvider>
+            <FilePreviewStandaloneApp {...props} />
+          </TooltipProvider>,
+        );
+        return () => {
+          standaloneRoot.unmount();
+          container.remove();
+        };
+      },
       setAllowHtmlPreview,
       setAuthEpoch,
       setPreviewResponder: fn => {
@@ -141,62 +320,12 @@ if (root) createRoot(root).render(<HtmlPreviewFixtureApp />);
 let cachedFixtureRoutesPromise = null;
 async function getHtmlFixtureRoutes() {
   if (!cachedFixtureRoutesPromise) {
-    cachedFixtureRoutesPromise = (async () => {
-      const result = await build({
-        root: REPO_ROOT,
-        configFile: false,
-        logLevel: "error",
-        plugins: [
-          {
-            name: "virtual-html-preview-fixture",
-            resolveId(id) {
-              if (id === VIRTUAL_ENTRY_ID) return VIRTUAL_ENTRY_ID;
-              return null;
-            },
-            load(id) {
-              if (id === VIRTUAL_ENTRY_ID) return VIRTUAL_ENTRY_CODE;
-              return null;
-            },
-          },
-          react(),
-          tailwindcss(),
-        ],
-        resolve: {
-          alias: [
-            { find: "@", replacement: WORKSPACE_SRC_ROOT },
-            { find: /^@elves\/ui\/styles\/(.*)$/, replacement: `${path.join(UI_SRC_ROOT, "styles")}/$1` },
-            { find: "@elves/ui", replacement: path.join(UI_SRC_ROOT, "index.ts") },
-          ],
-        },
-        define: { "process.env.NODE_ENV": JSON.stringify("development") },
-        build: {
-          write: false,
-          minify: false,
-          cssCodeSplit: false,
-          rolldownOptions: {
-            input: VIRTUAL_ENTRY_ID,
-            output: {
-              format: "es",
-              entryFileNames: "fixture.js",
-              assetFileNames: assetInfo => (assetInfo.names?.some(n => n.endsWith(".css")) ? "fixture.css" : "assets/[name]-[hash][extname]"),
-            },
-          },
-        },
-      });
-      const outputs = Array.isArray(result) ? result.flatMap(item => item.output) : result.output;
-      const routes = Object.create(null);
-      let hasCss = false;
-      for (const file of outputs) {
-        if (file.fileName === "fixture.css") hasCss = true;
-        const contentType = DEFAULT_HARNESS_MIME_TYPES[path.extname(file.fileName)] ?? "application/octet-stream";
-        routes[`/${file.fileName}`] = { contentType, body: file.type === "chunk" ? file.code : file.source };
-      }
-      routes["/"] = {
-        contentType: "text/html; charset=utf-8",
-        body: `<!doctype html><html><head><meta charset="utf-8">${hasCss ? '<link rel="stylesheet" href="/fixture.css">' : ""}</head><body><div id="root"></div><script type="module" src="/fixture.js"></script></body></html>`,
-      };
-      return routes;
-    })();
+    cachedFixtureRoutesPromise = buildVirtualWorkspaceFixtureRoutes({
+      repoRoot: REPO_ROOT,
+      pluginName: "virtual-html-preview-fixture",
+      virtualEntryId: VIRTUAL_ENTRY_ID,
+      virtualEntryCode: VIRTUAL_ENTRY_CODE,
+    });
   }
   return cachedFixtureRoutesPromise;
 }
@@ -207,14 +336,7 @@ async function withHtmlFixtureBrowser(fn) {
   const routes = await getHtmlFixtureRoutes();
   const server = http.createServer((req, res) => {
     const pathname = new URL(req.url || "/", "http://127.0.0.1").pathname;
-    const hit = routes[pathname];
-    if (!hit) {
-      res.writeHead(404);
-      res.end("not found");
-      return;
-    }
-    res.writeHead(200, { "Content-Type": hit.contentType, "Cache-Control": "no-store" });
-    res.end(hit.body);
+    respondVirtualFixtureRoute(res, routes, pathname);
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   const port = server.address().port;
@@ -248,10 +370,19 @@ async function evalInPage(cdp, expression) {
 }
 
 test("HTML 扩展名与隔离预览地址校验严格拦截非法主机和协议", () => {
-  for (const okPath of ["index.html", "DOCS/PAGE.HTML", "nested/view.htm", "legacy/form.XHTML", "./sub\\demo.html"]) {
+  for (const okPath of [
+    "index.html",
+    "temp/DEMO.HTM",
+    "docs/report.xhtml",
+    "a/b/c.HTML",
+    "DOCS/PAGE.HTML",
+    "nested/view.htm",
+    "legacy/form.XHTML",
+    "./sub\\demo.html",
+  ]) {
     assert.equal(isHtmlFilePath(okPath), true, `应识别为 HTML 文件: ${okPath}`);
   }
-  for (const nonHtml of ["", "app.js", "style.css", "README.md", "demo.html.bak", "report.xml", "html", ".html.txt"]) {
+  for (const nonHtml of ["", "app.js", "style.css", "README.md", "index.html.bak", "demo.html.bak", "report.xml", "html", ".html.txt"]) {
     assert.equal(isHtmlFilePath(nonHtml), false, `不应识别为 HTML 文件: ${nonHtml}`);
   }
 
@@ -260,16 +391,20 @@ test("HTML 扩展名与隔离预览地址校验严格拦截非法主机和协议
   assert.equal(isSafeHtmlPreviewUrl(`http://elves-preview-${VALID_HEX_40.toUpperCase()}.localhost:8080/preview/abc/index.html?reload=1`), true);
 
   const invalidUrls = [
+    // 0. 空字符串
+    "",
     // 1. 非 http 协议
     `https://elves-preview-${VALID_HEX_40}.localhost:45223/preview/lease-1/demo.html`,
     "javascript:alert(1)",
     "data:text/html,<script>alert(1)</script>",
-    // 2. 非 localhost 主机
+    // 2. 非 localhost 主机 / 伪造二级域名
     `http://elves-preview-${VALID_HEX_40}.example.com:45223/preview/lease-1/demo.html`,
+    `http://elves-preview-${VALID_HEX_40}.evil.localhost:45223/preview/lease-1/index.html`,
     "http://127.0.0.1:45223/preview/lease-1/demo.html",
     // 3. 非法前缀
     `http://preview-${VALID_HEX_40}.localhost:45223/preview/lease-1/demo.html`,
     // 4. 非法十六进制长度 / 非十六进制字符
+    "http://elves-preview-short.localhost:45223/preview/lease-1/index.html",
     `http://elves-preview-${VALID_HEX_40.slice(0, 39)}.localhost:45223/preview/lease-1/demo.html`,
     `http://elves-preview-${VALID_HEX_40}a.localhost:45223/preview/lease-1/demo.html`,
     `http://elves-preview-${"g".repeat(40)}.localhost:45223/preview/lease-1/demo.html`,
@@ -472,6 +607,140 @@ test("非桌面端打开 HTML 保持源码模式且绝不请求 HTML 预览租�
     assert.equal(result.hasSandboxBtn, false, "非桌面端不得显示沙盒预览按钮");
     assert.equal(result.hasOpenBrowserBtn, false);
     assert.equal(result.previewRequests, 0, "非桌面端绝不能请求 HTML 预览租约接口");
+
+    // 搬自 6072e9be6 scripts/html-preview.test.mjs:353 & session-files.js:1191（LP-0347）：
+    // 未声明 workspaceHtmlPreview（undefined / 初始 capabilities={}）及组件省略 allowHtmlPreview 时，必须默认关闭 HTML 隔离预览，绝不请求租约。
+    const defaultProbeResult = await evalInPage(
+      cdp,
+      `(async () => {
+        const fx = window.__htmlPreviewFixture;
+        const runtimeCalls = [];
+        const unmountProbe = fx.mountDefaultProbe(async (input, init = {}) => {
+          const url = typeof input === "string" ? input : input.url;
+          const pathname = new URL(url, window.location.origin).pathname;
+          const method = (init.method || "GET").toUpperCase();
+          runtimeCalls.push({ method, pathname });
+          const jsonResp = (data, status = 200) =>
+            new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
+          if (pathname === "/api/session") {
+            return jsonResp({ ok: true, authenticated: true, transport: "remote", device: { id: "dev-omit-html" }, capabilities: {} });
+          }
+          if (pathname === "/api/workspace/preview" || pathname === "/api/workspace/file") {
+            return jsonResp({ ok: true, kind: "text", path: "docs/undeclared.html", text: "<h1>remote</h1>", size: 15 });
+          }
+          if (pathname === "/api/workspace/html-preview-session") {
+            return jsonResp({
+              ok: true,
+              leaseId: "should-not-issue",
+              url: \`http://elves-preview-${VALID_HEX_40}.localhost:45223/preview/should-not-issue/docs/undeclared.html\`,
+            });
+          }
+          return jsonResp({ ok: true });
+        });
+        const standaloneCalls = [];
+        const unmountStandalone = fx.mountStandalone({
+          initialTarget: { kind: "file", path: "temp/standalone-omit.html", threadId: "thread-omit-1" },
+          hostDeps: {
+            allowNonDesktopPreview: true,
+            fetchImpl: async (input, init = {}) => {
+              const url = typeof input === "string" ? input : input.url;
+              const pathname = new URL(url, window.location.origin).pathname;
+              standaloneCalls.push({ method: (init.method || "GET").toUpperCase(), pathname });
+              const jsonResp = (data, status = 200) =>
+                new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
+              if (pathname === "/api/session") {
+                return jsonResp({ transport: "desktop", device: { id: "dev-sa-omit" }, capabilities: { workspaceFilePreview: true } });
+              }
+              if (pathname === "/api/workspace/preview" || pathname === "/api/workspace/file") {
+                return jsonResp({ ok: true, kind: "text", path: "temp/standalone-omit.html", text: "<h1>sa</h1>", size: 11 });
+              }
+              return jsonResp({ ok: true });
+            },
+          },
+        });
+        try {
+          await new Promise(r => setTimeout(r, 180));
+          const api = window.__defaultProbeApi;
+          // 1) 未传 allowHtmlPreview 的 WorkspaceReader 从文件树点击 HTML 文件，应保持源码模式不请求租约
+          api.probeStore.getState().setActiveSessionScope("thread:default-reader");
+          api.probeStore.getState().openTab({ kind: "files" }, "thread:default-reader");
+          await new Promise(r => setTimeout(r, 100));
+          const readerEl = document.querySelector('[data-probe="default-reader"]');
+          const fileRowBtn = [...(readerEl?.querySelectorAll("button") ?? [])].find(b => b.textContent?.includes("default.html"));
+          fileRowBtn?.click();
+          await new Promise(r => setTimeout(r, 100));
+          const readerTabs = api.probeStore.getState().sessions["thread:default-reader"]?.tabs ?? [];
+          const openedReaderTab = readerTabs.find(t => t.path === "docs/default.html");
+
+          // 2) 未传 allowHtmlPreview 的 FileDetailView 不应渲染「预览」切换项
+          const fileDetailEl = document.querySelector('[data-probe="default-file-detail"]');
+          const fileDetailBtns = [...(fileDetailEl?.querySelectorAll("button, [role='radio']") ?? [])].map(b => b.textContent?.trim() || "");
+
+          // 3) 未传 allowHtmlPreview 的 FilesTreeView 不应渲染 HTML 快捷预览按钮
+          const filesTreeEl = document.querySelector('[data-probe="default-files-tree"]');
+          const filesTreeQuickPreview = Boolean(filesTreeEl?.querySelector('[aria-label*="预览"]'));
+
+          // 4) 未传 allowHtmlPreview 的 buildReaderFileContextMenuItems 不应包含 html-preview 项
+          const ctxItems = fx.buildReaderFileContextMenuItems({
+            target: { kind: "file", path: "docs/default.html" },
+            isDesktopClient: true,
+            onOpenInRightTab: () => {},
+            onOpenHtmlPreview: () => {},
+            copyText: () => {},
+          });
+          const hasCtxHtmlPreview = ctxItems.some(item => item.value === "html-preview");
+
+          // 5) useWorkspaceRuntime 在服务端未声明 workspaceHtmlPreview（capabilities={}）时打开 HTML 应保持源码不请求租约
+          api.readerStore.getState().setActiveSessionScope("thread:omit-cap");
+          const rtTabId = await api.runtimeReader.openFileTab({ scopeKey: "thread:omit-cap", threadId: "omit-cap" }, "docs/undeclared.html");
+          const rtTab = api.readerStore.getState().sessions["thread:omit-cap"]?.tabs.find(t => t.id === rtTabId);
+
+          // 6) FilePreviewStandaloneApp 服务端省略 workspaceHtmlPreview 时应保持源码不请求租约
+          const standaloneEl = document.querySelector("#standalone-preview-root");
+          const standaloneFileView = standaloneEl?.querySelector('[data-reader-view="file"]');
+          const standaloneBtns = [...(standaloneFileView?.querySelectorAll("button, [role='radio']") ?? [])].map(b => b.textContent?.trim() || "");
+
+          return {
+            openedReaderTabKind: openedReaderTab?.kind ?? null,
+            readerIframeCount: readerEl?.querySelectorAll("iframe").length ?? -1,
+            defaultPreviewReqs: api.getDefaultPreviewReqs(),
+            fileDetailHasPreview: fileDetailBtns.includes("预览"),
+            filesTreeQuickPreview,
+            hasCtxHtmlPreview,
+            rtTabKind: rtTab?.kind ?? null,
+            rtPreviewLeaseCalls: runtimeCalls.filter(c => c.pathname === "/api/workspace/html-preview-session").length,
+            standaloneHasFileView: Boolean(standaloneFileView),
+            standaloneIframeCount: standaloneEl?.querySelectorAll("iframe").length ?? -1,
+            standaloneHasPreviewToggle: standaloneBtns.includes("预览"),
+            standalonePreviewLeaseCalls: standaloneCalls.filter(c => c.pathname === "/api/workspace/html-preview-session").length,
+          };
+        } finally {
+          unmountStandalone();
+          unmountProbe();
+        }
+      })()`,
+    );
+
+    assert.equal(defaultProbeResult.openedReaderTabKind, "file", "WorkspaceReader 缺省 allowHtmlPreview 时打开 HTML 必须保持源码模式");
+    assert.equal(defaultProbeResult.readerIframeCount, 0, "WorkspaceReader 缺省 allowHtmlPreview 时不得创建 iframe");
+    assert.deepEqual(defaultProbeResult.defaultPreviewReqs, [], "组件缺省 allowHtmlPreview 时绝不触发 HTML 预览加载");
+    assert.equal(defaultProbeResult.fileDetailHasPreview, false, "FileDetailView 缺省 allowHtmlPreview 时不得显示 HTML 预览切换");
+    assert.equal(defaultProbeResult.filesTreeQuickPreview, false, "FilesTreeView 缺省 allowHtmlPreview 时不得显示 HTML 快捷预览按钮");
+    assert.equal(defaultProbeResult.hasCtxHtmlPreview, false, "ReaderFileContextMenu 缺省 allowHtmlPreview 时不得显示 HTML 预览菜单项");
+    assert.equal(defaultProbeResult.rtTabKind, "file", "useWorkspaceRuntime 未声明 workspaceHtmlPreview 时打开 HTML 必须保持源码模式");
+    assert.equal(defaultProbeResult.rtPreviewLeaseCalls, 0, "useWorkspaceRuntime 未声明 workspaceHtmlPreview 时绝不请求租约接口");
+    assert.equal(defaultProbeResult.standaloneHasFileView, true, "独立预览窗省略 workspaceHtmlPreview 时必须保持源码视图");
+    assert.equal(defaultProbeResult.standaloneIframeCount, 0, "独立预览窗省略 workspaceHtmlPreview 时不得创建 iframe");
+    assert.equal(defaultProbeResult.standaloneHasPreviewToggle, false, "独立预览窗省略 workspaceHtmlPreview 时不得显示 HTML 预览切换");
+    assert.equal(defaultProbeResult.standalonePreviewLeaseCalls, 0, "独立预览窗省略 workspaceHtmlPreview 时绝不请求租约接口");
+
+    // 核对 WorkspaceRootApp 与 useWorkspaceRuntime 均严格按 === true 判定 workspaceHtmlPreview（禁止 !== false）
+    const rootAppSrc = readFileSync(path.join(WORKSPACE_SRC_ROOT, "workspace", "WorkspaceRootApp.tsx"), "utf8");
+    const runtimeSrc = readFileSync(path.join(WORKSPACE_SRC_ROOT, "workspace", "runtime", "useWorkspaceRuntime.ts"), "utf8");
+    assert.match(rootAppSrc, /allowHtmlPreview:\s*authState\.capabilities\.workspaceHtmlPreview\s*===\s*true/);
+    assert.doesNotMatch(rootAppSrc, /workspaceHtmlPreview\s*!==\s*false/);
+    assert.match(runtimeSrc, /workspaceHtmlPreview:\s*caps\(\)\.workspaceHtmlPreview\s*===\s*true/);
+    assert.doesNotMatch(runtimeSrc, /workspaceHtmlPreview\s*!==\s*false/);
   });
 });
 
@@ -652,7 +921,7 @@ test("超过 4 MiB 的大日志默认打开末尾并滚至底部，向上滚动�
   });
 });
 
-test("HTML 预览租约签发失败时显示错误降级操作，支持重试恢复或切换查看源码", async () => {
+test("HTML 预览租约签发失败及非法地址/空态降级操作：保留顶部预览/源码切换，降级态提供重试与浏览器打开（搬自 6072e9be6 scripts/html-preview.test.mjs:427 & LP-0187）", async () => {
   await withHtmlFixtureBrowser(async ({ cdp }) => {
     const result = await evalInPage(
       cdp,
@@ -679,6 +948,8 @@ test("HTML 预览租约签发失败时显示错误降级操作，支持重试恢
         const hasRetry = errBtns1.some(b => b.textContent?.includes("重试"));
         const hasSource = errBtns1.some(b => b.textContent?.includes("查看源码"));
         const hasBrowser = errBtns1.some(b => b.textContent?.includes("浏览器打开"));
+        errBtns1.find(b => b.textContent?.includes("浏览器打开"))?.click();
+        const opensAfterError = fx.getExternalOpens().map(item => ({ path: item.path, previewUrl: item.previewUrl ?? null }));
 
         // 重试成功恢复沙箱 iframe
         shouldFail = false;
@@ -686,26 +957,179 @@ test("HTML 预览租约签发失败时显示错误降级操作，支持重试恢
         await new Promise(r => setTimeout(r, 80));
         const recoveredFrameSrc = document.querySelector('[data-reader-view="html-preview"] iframe')?.getAttribute("src") || "";
 
-        // 再次失败并切换查看源码
+        // 再次失败后通过顶部「源码」分段切回源码视图，并确认错误容器已隐藏清除
         shouldFail = true;
         const tabId = fx.store.getState().sessions["thread:err-html"].activeTabId;
         fx.store.getState().updateTab(tabId, { htmlPreviewData: null, loadState: "error", errorMessage: "再次失败" }, "thread:err-html");
         await new Promise(r => setTimeout(r, 40));
         const errBox2 = document.querySelector(".session-files-html-error");
-        [...(errBox2?.querySelectorAll("button") ?? [])].find(b => b.textContent?.includes("查看源码"))?.click();
+        const errBox2Btns = [...(errBox2?.querySelectorAll("button") ?? [])];
+        const secondHasBrowser = errBox2Btns.some(b => b.textContent?.includes("浏览器打开"));
+        const previewHost = document.querySelector('[data-reader-view="html-preview"]');
+        [...(previewHost?.querySelectorAll("button, [role='radio']") ?? [])].find(b => b.textContent?.trim() === "源码")?.click();
         await new Promise(r => setTimeout(r, 80));
+        const visibleErrAfterSource = [...document.querySelectorAll(".session-files-html-error")].some(el => {
+          const keepalive = el.closest("[data-html-keepalive-tab]");
+          return !keepalive || !keepalive.hidden;
+        });
         const sourceText = document.querySelector('[data-reader-view="file"]')?.textContent || "";
 
-        return { errText1, hasRetry, hasSource, hasBrowser, recoveredFrameSrc, sourceText };
+        // 非法预览地址拦截态：提供「浏览器打开」而非「查看源码」
+        const blockedRes = fx.store.getState().openTab(
+          {
+            kind: "html-preview",
+            path: "temp/blocked.html",
+            loadState: "ready",
+            htmlPreviewData: { path: "temp/blocked.html", previewUrl: "http://127.0.0.1:45223/evil.html" },
+          },
+          "thread:err-html",
+        );
+        fx.store.getState().selectTab(blockedRes.tab.id, "thread:err-html");
+        await new Promise(r => setTimeout(r, 60));
+        const blockedHost = document.querySelector('[data-reader-view="html-preview"][data-file-path="temp/blocked.html"]');
+        const blockedBodyBtns = [...(blockedHost?.querySelectorAll(".relative button") ?? [])];
+        const blockedHasSource = blockedBodyBtns.some(b => b.textContent?.includes("查看源码"));
+        const blockedHasBrowser = blockedBodyBtns.some(b => b.textContent?.includes("浏览器打开"));
+        const opensBeforeBlocked = fx.getExternalOpens().length;
+        blockedBodyBtns.find(b => b.textContent?.includes("浏览器打开"))?.click();
+        const opensAfterBlocked = fx
+          .getExternalOpens()
+          .slice(opensBeforeBlocked)
+          .map(item => ({ path: item.path, previewUrl: item.previewUrl ?? null }));
+
+        // 空状态：提供「浏览器打开」而非「查看源码」
+        const emptyRes = fx.store.getState().openTab(
+          {
+            kind: "html-preview",
+            path: "temp/empty.html",
+            loadState: "ready",
+            htmlPreviewData: null,
+          },
+          "thread:err-html",
+        );
+        fx.store.getState().selectTab(emptyRes.tab.id, "thread:err-html");
+        await new Promise(r => setTimeout(r, 60));
+        const emptyHost = document.querySelector('[data-reader-view="html-preview"][data-file-path="temp/empty.html"]');
+        const emptyBodyBtns = [...(emptyHost?.querySelectorAll(".relative button") ?? [])];
+        const emptyHasSource = emptyBodyBtns.some(b => b.textContent?.includes("查看源码"));
+        const emptyHasBrowser = emptyBodyBtns.some(b => b.textContent?.includes("浏览器打开"));
+        const opensBeforeEmpty = fx.getExternalOpens().length;
+        emptyBodyBtns.find(b => b.textContent?.includes("浏览器打开"))?.click();
+        const opensAfterEmpty = fx
+          .getExternalOpens()
+          .slice(opensBeforeEmpty)
+          .map(item => ({ path: item.path, previewUrl: item.previewUrl ?? null }));
+
+        return {
+          errText1,
+          hasRetry,
+          hasSource,
+          hasBrowser,
+          opensAfterError,
+          recoveredFrameSrc,
+          secondHasBrowser,
+          visibleErrAfterSource,
+          sourceText,
+          blockedHasSource,
+          blockedHasBrowser,
+          opensAfterBlocked,
+          emptyHasSource,
+          emptyHasBrowser,
+          opensAfterEmpty,
+        };
       })()`,
     );
 
     assert.match(result.errText1, /不允许在 HTML 预览中访问该路径/);
     assert.equal(result.hasRetry, true);
-    assert.equal(result.hasSource, true);
-    assert.equal(result.hasBrowser, false, "错误降级卡片不再显示浏览器打开按钮");
+    assert.equal(result.hasSource, false, "错误降级卡片不再显示查看源码按钮（LP-0187 用户裁决）");
+    assert.equal(result.hasBrowser, true, "错误降级卡片必须显示浏览器打开按钮（LP-0187 用户裁决）");
+    assert.deepEqual(result.opensAfterError, [{ path: "temp/demo.html", previewUrl: null }]);
     assert.match(result.recoveredFrameSrc, /\/preview\/recovered-\d+\/temp\/demo\.html$/);
+    assert.equal(result.secondHasBrowser, true);
+    assert.equal(result.visibleErrAfterSource, false, "切回源码后错误降级容器不得继续可见");
     assert.match(result.sourceText, /source fallback/);
+    assert.equal(result.blockedHasSource, false, "非法地址拦截态不再显示查看源码按钮");
+    assert.equal(result.blockedHasBrowser, true, "非法地址拦截态必须显示浏览器打开按钮");
+    assert.deepEqual(result.opensAfterBlocked, [{ path: "temp/blocked.html", previewUrl: null }]);
+    assert.equal(result.emptyHasSource, false, "暂无预览内容空态不再显示查看源码按钮");
+    assert.equal(result.emptyHasBrowser, true, "暂无预览内容空态必须显示浏览器打开按钮");
+    assert.deepEqual(result.opensAfterEmpty, [{ path: "temp/empty.html", previewUrl: null }]);
+  });
+});
+
+test("独立预览窗 FilePreviewStandaloneApp HTML 预览降级态点击浏览器打开调用 /api/workspace/open-browser（LP-0187）", async () => {
+  await withHtmlFixtureBrowser(async ({ cdp }) => {
+    const result = await evalInPage(
+      cdp,
+      `(async () => {
+        const fx = window.__htmlPreviewFixture;
+        const requests = [];
+        const unmount = fx.mountStandalone({
+          initialTarget: { kind: "file", path: "temp/standalone.html", threadId: "thread-standalone-1" },
+          hostDeps: {
+            allowNonDesktopPreview: true,
+            fetchImpl: async (input, init = {}) => {
+              const url = typeof input === "string" ? input : input.url;
+              const pathname = new URL(url, window.location.origin).pathname;
+              const method = (init.method || "GET").toUpperCase();
+              const body = typeof init.body === "string" ? JSON.parse(init.body) : null;
+              requests.push({ method, pathname, body });
+              const jsonResp = (data, status = 200) =>
+                new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
+              if (pathname === "/api/session") {
+                return jsonResp({
+                  transport: "desktop",
+                  device: { id: "dev-standalone-1" },
+                  capabilities: { workspaceFilePreview: true, workspaceHtmlPreview: true },
+                });
+              }
+              if (pathname === "/api/workspace/preview" || pathname === "/api/workspace/file") {
+                return jsonResp({ ok: true, kind: "text", path: "temp/standalone.html", text: "<h1>standalone</h1>", size: 19 });
+              }
+              if (pathname === "/api/workspace/html-preview-session" && method === "POST") {
+                return jsonResp({ ok: false, message: "租约签发被拒绝" }, 403);
+              }
+              if (pathname === "/api/workspace/open-browser" && method === "POST") {
+                return jsonResp({ ok: true });
+              }
+              return jsonResp({ ok: true });
+            },
+          },
+        });
+        try {
+          await new Promise(r => setTimeout(r, 200));
+          const standalone = document.querySelector("#standalone-preview-root");
+          const errBox = standalone?.querySelector(".session-files-html-error");
+          const btns = [...(errBox?.querySelectorAll("button") ?? [])];
+          const hasRetry = btns.some(b => b.textContent?.includes("重试"));
+          const hasSource = btns.some(b => b.textContent?.includes("查看源码"));
+          const browserBtn = btns.find(b => b.textContent?.includes("浏览器打开"));
+          browserBtn?.click();
+          await new Promise(r => setTimeout(r, 80));
+          return {
+            hasErrBox: Boolean(errBox),
+            hasRetry,
+            hasSource,
+            hasBrowser: Boolean(browserBtn),
+            openBrowserCalls: requests.filter(r => r.pathname === "/api/workspace/open-browser"),
+          };
+        } finally {
+          unmount();
+        }
+      })()`,
+    );
+
+    assert.equal(result.hasErrBox, true, "独立预览窗租约失败应展示错误降级卡片");
+    assert.equal(result.hasRetry, true);
+    assert.equal(result.hasSource, false, "独立预览窗错误降级卡片不得保留查看源码按钮");
+    assert.equal(result.hasBrowser, true, "独立预览窗错误降级卡片必须提供浏览器打开按钮");
+    assert.equal(result.openBrowserCalls.length, 1, "点击浏览器打开必须调用 POST /api/workspace/open-browser");
+    assert.equal(result.openBrowserCalls[0].method, "POST");
+    assert.deepEqual(result.openBrowserCalls[0].body, {
+      threadId: "thread-standalone-1",
+      path: "temp/standalone.html",
+    });
   });
 });
 
@@ -752,6 +1176,149 @@ test("跨标签 LRU 最多保活 3 个活跃 HTML iframe，切回被淘汰标签
   assert.equal(disposeRes.revokedLeases, 4);
   assert.deepEqual(revoked.map(r => r.leaseId).sort(), ["lru-lease-1", "lru-lease-2", "lru-lease-3", "lru-lease-4"]);
   assert.ok(revoked.every(r => r.reason === "page-dispose"));
+
+  // 搬自 6072e9be6 scripts/html-preview.test.mjs:492-616（LP-0347）：
+  // 真实 React DOM 验证 3 槽 LRU 淘汰挂起占位（/挂起/）、切回自动重建并淘汰次老标签、pagehide 触发 keepalive DELETE 与单标签关闭销毁 iframe。
+  await withHtmlFixtureBrowser(async ({ cdp }) => {
+    const domRes = await evalInPage(
+      cdp,
+      `(async () => {
+        const fx = window.__htmlPreviewFixture;
+        const revokedCalls = [];
+        const keepaliveRevoked = [];
+        let seq = 0;
+        const unmount = fx.mountLruDomHarness(async (input, init = {}) => {
+          const url = typeof input === "string" ? input : input.url;
+          const pathname = new URL(url, window.location.origin).pathname;
+          const method = (init.method || "GET").toUpperCase();
+          const jsonResp = (data, status = 200) =>
+            new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
+          if (pathname === "/api/workspace/html-preview-session" && method === "POST") {
+            seq += 1;
+            const body = typeof init.body === "string" ? JSON.parse(init.body) : {};
+            const leaseId = \`lru-lease-\${seq}\`;
+            return jsonResp({
+              ok: true,
+              leaseId,
+              origin: \`http://elves-preview-${VALID_HEX_40}.localhost:45223\`,
+              url: \`http://elves-preview-${VALID_HEX_40}.localhost:45223/preview/\${leaseId}/\${body.path || "page.html"}\`,
+            });
+          }
+          if (pathname.startsWith("/api/workspace/html-preview-session/") && method === "DELETE") {
+            if (init.keepalive) keepaliveRevoked.push(pathname);
+            revokedCalls.push({ pathname, keepalive: Boolean(init.keepalive) });
+            return jsonResp({ ok: true, removed: true });
+          }
+          return jsonResp({ ok: true });
+        });
+        try {
+          await new Promise(r => setTimeout(r, 80));
+          const { store: lruStore, controller: lruController } = window.__lruDomApi;
+          const root = document.querySelector("#lru-dom-root");
+          const tabIds = [];
+          for (let i = 1; i <= 4; i += 1) {
+            const scopeKey = \`thread:lru-\${i}\`;
+            lruStore.getState().setActiveSessionScope(scopeKey);
+            const id = await lruController.openHtmlPreviewTab({ scopeKey, threadId: \`lru-\${i}\` }, \`temp/page-\${i}.html\`);
+            tabIds.push({ scopeKey, id });
+            await new Promise(r => setTimeout(r, 40));
+          }
+          await new Promise(r => setTimeout(r, 60));
+
+          const slotOf = id => root?.querySelector(\`[data-html-keepalive-tab="\${id}"]\`) ?? null;
+          const slot0Before = slotOf(tabIds[0].id);
+          const slot1Before = slotOf(tabIds[1].id);
+          const slot2Before = slotOf(tabIds[2].id);
+          const slot3Before = slotOf(tabIds[3].id);
+          const frame2Ref = slot2Before?.querySelector("iframe") ?? null;
+          const frame3Ref = slot3Before?.querySelector("iframe") ?? null;
+
+          const after4 = {
+            totalIframes: root?.querySelectorAll("iframe").length ?? -1,
+            slot0Exists: Boolean(slot0Before),
+            slot0Iframe: Boolean(slot0Before?.querySelector("iframe")),
+            slot0Suspended: slot0Before?.getAttribute("data-html-suspended"),
+            slot0Text: slot0Before?.textContent?.trim() || "",
+            slot1Iframe: Boolean(slot1Before?.querySelector("iframe")),
+            slot2Iframe: Boolean(slot2Before?.querySelector("iframe")),
+            slot3Iframe: Boolean(slot3Before?.querySelector("iframe")),
+          };
+
+          // 切回最老被淘汰标签 tabs[0]：自动重建 iframe，淘汰次老隐藏标签 tabs[1]，tabs[2]/tabs[3] 原 iframe 不重建
+          lruStore.getState().setActiveSessionScope(tabIds[0].scopeKey);
+          lruStore.getState().selectTab(tabIds[0].id, tabIds[0].scopeKey);
+          await new Promise(r => setTimeout(r, 80));
+          const slot0After = slotOf(tabIds[0].id);
+          const slot1After = slotOf(tabIds[1].id);
+          const slot2After = slotOf(tabIds[2].id);
+          const slot3After = slotOf(tabIds[3].id);
+
+          const afterRevisit = {
+            totalIframes: root?.querySelectorAll("iframe").length ?? -1,
+            slot0Iframe: Boolean(slot0After?.querySelector("iframe")),
+            slot0Suspended: slot0After?.getAttribute("data-html-suspended"),
+            slot1Exists: Boolean(slot1After),
+            slot1Iframe: Boolean(slot1After?.querySelector("iframe")),
+            slot1Suspended: slot1After?.getAttribute("data-html-suspended"),
+            slot1Text: slot1After?.textContent?.trim() || "",
+            slot2SameFrame: slot2After?.querySelector("iframe") === frame2Ref && Boolean(frame2Ref),
+            slot3SameFrame: slot3After?.querySelector("iframe") === frame3Ref && Boolean(frame3Ref),
+          };
+
+          // 模拟 pagehide 卸载：触发 keepalive DELETE 撤销全部 4 个活跃预览租约
+          window.dispatchEvent(new Event("pagehide"));
+          await new Promise(r => setTimeout(r, 80));
+          const keepaliveAfterPageHide = [...keepaliveRevoked];
+
+          // 单独打开第 5 个标签并关闭：立即销毁 iframe 且调用 DELETE 撤销租约
+          lruStore.getState().setActiveSessionScope("thread:lru-extra");
+          const extraId = await lruController.openHtmlPreviewTab({ scopeKey: "thread:lru-extra", threadId: "lru-extra" }, "temp/extra.html");
+          await new Promise(r => setTimeout(r, 60));
+          const extraSlotBefore = slotOf(extraId);
+          const extraFrame = extraSlotBefore?.querySelector("iframe") ?? null;
+          lruStore.getState().closeTab(extraId, "thread:lru-extra");
+          await new Promise(r => setTimeout(r, 60));
+
+          return {
+            after4,
+            afterRevisit,
+            keepaliveAfterPageHide,
+            extraHadFrame: Boolean(extraFrame),
+            extraFrameConnectedAfterClose: Boolean(extraFrame?.isConnected),
+            extraSlotAfterClose: Boolean(slotOf(extraId)),
+            revokedPaths: revokedCalls.map(c => c.pathname),
+          };
+        } finally {
+          unmount();
+        }
+      })()`,
+    );
+
+    assert.equal(domRes.after4.totalIframes, 3, "DOM 中同时保活的活跃 HTML iframe 最多 3 个");
+    assert.equal(domRes.after4.slot0Exists, true, "超出上限 3 后最老隐藏标签应保留挂起占位容器");
+    assert.equal(domRes.after4.slot0Iframe, false, "超出上限 3 后最老隐藏标签 iframe 应被回收");
+    assert.equal(domRes.after4.slot0Suspended, "true");
+    assert.match(domRes.after4.slot0Text, /挂起/);
+    assert.equal(domRes.after4.slot1Iframe, true);
+    assert.equal(domRes.after4.slot2Iframe, true);
+    assert.equal(domRes.after4.slot3Iframe, true);
+
+    assert.equal(domRes.afterRevisit.totalIframes, 3, "切回被淘汰标签后 DOM 中仍应维持最多 3 个活跃 iframe");
+    assert.equal(domRes.afterRevisit.slot0Iframe, true, "切回被淘汰标签后应自动重建 iframe");
+    assert.equal(domRes.afterRevisit.slot0Suspended, "false");
+    assert.equal(domRes.afterRevisit.slot1Exists, true, "重建后次老隐藏标签应进入挂起占位");
+    assert.equal(domRes.afterRevisit.slot1Iframe, false, "重建后应淘汰下一个最老隐藏标签保持上限 3");
+    assert.equal(domRes.afterRevisit.slot1Suspended, "true");
+    assert.match(domRes.afterRevisit.slot1Text, /挂起/);
+    assert.equal(domRes.afterRevisit.slot2SameFrame, true, "未淘汰标签 tabs[2] 必须复用原 iframe 不重建");
+    assert.equal(domRes.afterRevisit.slot3SameFrame, true, "未淘汰标签 tabs[3] 必须复用原 iframe 不重建");
+
+    assert.equal(domRes.keepaliveAfterPageHide.length, 4, "pagehide 应为全部 4 个活跃预览触发 keepalive 租约撤销");
+    assert.equal(domRes.extraHadFrame, true);
+    assert.equal(domRes.extraFrameConnectedAfterClose, false, "关闭单标签后原 iframe 必须立即从 DOM 销毁");
+    assert.equal(domRes.extraSlotAfterClose, false, "关闭单标签后对应保活容器必须移除");
+    assert.ok(domRes.revokedPaths.includes("/api/workspace/html-preview-session/lru-lease-5"), "关闭单标签必须立即 DELETE 撤销租约");
+  });
 });
 
 test("真实无头 Chromium 验证本机隔离源跨目录资源、独立存储及 Cookie/父窗口/API/导航沙箱边界", async () => {

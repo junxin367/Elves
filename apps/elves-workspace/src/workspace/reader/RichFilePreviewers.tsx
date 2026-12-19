@@ -2,7 +2,17 @@ import { Badge, Button, FileIcon, Icon, StateBlock, StateStage, cn } from "@elve
 import { type CSSProperties, useEffect, useMemo, useState } from "react";
 import { formatByteSize } from "../../../../../assets/harness/format.js";
 import { type ArchiveTreeNode, buildArchiveTree, formatCompressionRatio, isSafeImageSourceUrl } from "./readerModels";
-import type { ReaderFileContent, ReaderFileFormatRequest, ReaderSpreadsheetSheet, ReaderSpreadsheetStyle } from "./readerTypes";
+import type { ReaderFileContent, ReaderFileFormatRequest, ReaderSpreadsheetRow, ReaderSpreadsheetSheet } from "./readerTypes";
+import {
+  SHEET_PAGE_SIZE,
+  buildSpreadsheetMergeState,
+  buildSpreadsheetTableWidth,
+  compactSpreadsheetWidths,
+  originalSpreadsheetWidths,
+  resolveOriginalCellHeightStyle,
+  resolveSafeCellStyle,
+  spreadsheetColumnLabel,
+} from "./spreadsheetLayout";
 
 /*
  * 结构化文档 / 多 Sheet 表格 / 压缩包树预览器，并统一 re-export 媒体、图片与大文件分窗预览器。
@@ -26,37 +36,7 @@ export {
   VIDEO_PREVIEW_LOADING_DELAY_MS,
   closeActiveMediaPreviews,
 } from "./MediaAndImagePreviewers";
-
-const SHEET_PAGE_SIZE = 100;
-const HEX_COLOR_RE = /^#[0-9a-f]{6}$/i;
-
-function spreadsheetColumnLabel(index: number): string {
-  let label = "";
-  for (let value = index + 1; value > 0; value = Math.floor((value - 1) / 26)) {
-    label = String.fromCharCode(65 + ((value - 1) % 26)) + label;
-  }
-  return label;
-}
-
-function resolveSafeCellStyle(style: ReaderSpreadsheetStyle | undefined, wrap: boolean): CSSProperties {
-  if (!style) return { whiteSpace: wrap ? "pre-wrap" : "pre" };
-  const result: CSSProperties = {
-    whiteSpace: wrap || style.wrap ? "pre-wrap" : "pre",
-    fontWeight: style.bold ? 700 : 400,
-    fontStyle: style.italic ? "italic" : "normal",
-    textAlign: style.horizontal ?? "left",
-    verticalAlign: style.vertical ?? "top",
-  };
-  if (style.color && HEX_COLOR_RE.test(style.color)) result.color = style.color;
-  if (style.background && HEX_COLOR_RE.test(style.background)) result.backgroundColor = style.background;
-  if (typeof style.fontSize === "number" && Number.isFinite(style.fontSize) && style.fontSize >= 6 && style.fontSize <= 72) {
-    // 对齐 6072e9be6 session-files.js:367,374：以 9pt 为基准跟随 --file-reading-font-size（6~32px）等比缩放
-    result.fontSize = `calc(var(--file-reading-font-size, 13px) * ${Number((style.fontSize / 9).toFixed(4))})`;
-  }
-  const decorations = [style.underline && "underline", style.strike && "line-through"].filter(Boolean);
-  if (decorations.length > 0) result.textDecoration = decorations.join(" ");
-  return result;
-}
+export { compactSpreadsheetWidths } from "./spreadsheetLayout";
 
 /* ---------- 1. 富文档 / PDF 预览 ---------- */
 
@@ -200,6 +180,71 @@ export interface RichDocumentPreviewerProps {
   readonly onLocalPageChange?: (page: number) => void;
 }
 
+function DocumentTableBlock({ rows }: { readonly rows: ReadonlyArray<ReadonlyArray<string>> }) {
+  const [page, setPage] = useState(0);
+  const maxCols = Math.max(0, ...rows.map(row => row.length));
+  const pageCount = Math.max(1, Math.ceil(rows.length / SHEET_PAGE_SIZE));
+  const safePage = Math.max(0, Math.min(pageCount - 1, page));
+
+  // 按 6072e9be6 恢复（LP-0761）：旧位置 assets/harness/session-files.js:413-416，空表格展示「此表格为空」。
+  if (rows.length === 0 || maxCols === 0) {
+    return <p className="session-files-empty m-0 py-2 text-[length:var(--control-font-size-sm,12px)] text-muted">此表格为空</p>;
+  }
+
+  const start = safePage * SHEET_PAGE_SIZE;
+  const visibleRows = rows.slice(start, start + SHEET_PAGE_SIZE);
+
+  return (
+    <div className="session-files-table-group flex flex-col gap-1.5">
+      {/* 用户要求行数与文件大小同一行；文档的小表不再另占一行，长表翻页控件仍可用。（LP-0761 按 6072e9be6 恢复） */}
+      {pageCount > 1 ? (
+        <div className="session-files-table-pagination flex items-center justify-between gap-2 text-[length:var(--menu-description-font-size,11px)] text-muted tabular-nums">
+          <span>
+            {start + 1}–{start + visibleRows.length} / {rows.length} 行
+          </span>
+          <div className="flex items-center gap-1">
+            <Button
+              variant="secondary"
+              size="sm"
+              compact
+              disabled={safePage <= 0}
+              onClick={() => setPage(p => Math.max(0, p - 1))}
+              className="h-6 min-h-6 min-w-0 px-2"
+            >
+              上一页
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              compact
+              disabled={safePage + 1 >= pageCount}
+              onClick={() => setPage(p => Math.min(pageCount - 1, p + 1))}
+              className="h-6 min-h-6 min-w-0 px-2"
+            >
+              下一页
+            </Button>
+          </div>
+        </div>
+      ) : null}
+      <div className="overflow-x-auto rounded-[6px] border border-line">
+        <table className="w-full border-collapse text-left text-[1em]">
+          <tbody>
+            {visibleRows.map((row, rIdx) => (
+              <tr key={start + rIdx} className="border-b border-line/70 last:border-b-0">
+                {Array.from({ length: maxCols }, (_, cIdx) => (
+                  <td key={cIdx} className="border-r border-line/60 px-2.5 py-1.5 align-top text-fg last:border-r-0">
+                    {row[cIdx] ?? ""}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
 export function RichDocumentPreviewer({ filePath, fileData, onRequestFormat, hideHeader = false, localPage, onLocalPageChange }: RichDocumentPreviewerProps) {
   const doc = fileData.document;
   const sections = doc?.sections ?? [];
@@ -263,24 +308,7 @@ export function RichDocumentPreviewer({ filePath, fileData, onRequestFormat, hid
                     );
                   }
                   if (block.kind === "table") {
-                    const maxCols = Math.max(0, ...block.rows.map(row => row.length));
-                    return (
-                      <div key={bIdx} className="overflow-x-auto rounded-[6px] border border-line">
-                        <table className="w-full border-collapse text-left text-[1em]">
-                          <tbody>
-                            {block.rows.map((row, rIdx) => (
-                              <tr key={rIdx} className="border-b border-line/70 last:border-b-0">
-                                {Array.from({ length: maxCols }, (_, cIdx) => (
-                                  <td key={cIdx} className="border-r border-line/60 px-2.5 py-1.5 align-top text-fg last:border-r-0">
-                                    {row[cIdx] ?? ""}
-                                  </td>
-                                ))}
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    );
+                    return <DocumentTableBlock key={bIdx} rows={block.rows} />;
                   }
                   return (
                     <p key={bIdx} className="m-0 whitespace-pre-wrap text-[1em] leading-[1.65] text-fg">
@@ -327,62 +355,32 @@ function SpreadsheetGrid({ sheet, page, wrap, layout }: { sheet: ReaderSpreadshe
   const visibleRows = sheet.rows.slice(start, start + SHEET_PAGE_SIZE);
   const styles = sheet.styles ?? [];
   const merges = sheet.merges ?? [];
+  const defaultRowHeight = sheet.defaultRowHeight ?? 20;
+  const rowHeight = (row: ReaderSpreadsheetRow): number => row.height ?? defaultRowHeight;
 
   // 用户要求手机行号栏紧凑：实际宽度交给 CSS；总宽与行号 col 共用变量，旋转后不挤压数据列。
   // 按整张工作表最大行号的位数预留空间，长行号完整显示，翻页时宽度不跳变。
   const maxRowNumber = sheet.rows.reduce((acc, row) => Math.max(acc, row.number), sheet.rows.length || 1);
   const rowNumberDigits = String(Math.max(1, maxRowNumber)).length;
 
-  const { covered, anchors, mergedColumns } = useMemo(() => {
-    const nextCovered = new Set<string>();
-    const nextAnchors = new Map<string, { rows: number; cols: number; text: string; styleId?: number }>();
-    const nextMergedCols = new Set<string>();
-    const byNumber = new Map(sheet.rows.map(row => [row.number, row]));
-    for (const merge of merges) {
-      const included = visibleRows.filter(row => row.number >= merge.startRow && row.number <= merge.endRow);
-      if (included.length === 0) continue;
-      const firstRowNum = included[0]?.number ?? merge.startRow;
-      const anchorKey = `${firstRowNum}:${merge.startColumn}`;
-      const originRow = byNumber.get(merge.startRow);
-      nextAnchors.set(anchorKey, {
-        rows: included.length,
-        cols: merge.endColumn - merge.startColumn + 1,
-        text: originRow?.cells[merge.startColumn] ?? "",
-        styleId: originRow?.styleIds?.[merge.startColumn],
-      });
-      for (const row of included) {
-        for (let col = merge.startColumn; col <= merge.endColumn; col += 1) {
-          const cellKey = `${row.number}:${col}`;
-          if (merge.endColumn > merge.startColumn) nextMergedCols.add(cellKey);
-          if (cellKey !== anchorKey) nextCovered.add(cellKey);
-        }
-      }
-    }
-    return { covered: nextCovered, anchors: nextAnchors, mergedColumns: nextMergedCols };
-  }, [merges, sheet.rows, visibleRows]);
+  const { covered, anchors } = useMemo(
+    () => buildSpreadsheetMergeState(sheet.rows, visibleRows, merges, defaultRowHeight),
+    [defaultRowHeight, merges, sheet.rows, visibleRows],
+  );
 
-  // 用户要求合并单元格与稳定首列：按原文件列宽固定网格，合并标题不参与单列自动撑宽。
-  const colWidths = useMemo(() => {
-    return Array.from({ length: sheet.columnCount }, (_, colIdx) => {
-      const declared = sheet.columnWidths?.[colIdx];
-      if (layout === "original" && typeof declared === "number" && Number.isFinite(declared) && declared >= 24) {
-        return Math.min(480, Math.max(48, Math.round(declared)));
-      }
-      let maxChars = 4;
-      for (const row of visibleRows.slice(0, 60)) {
-        if (mergedColumns.has(`${row.number}:${colIdx}`)) continue;
-        const len = (row.cells[colIdx] ?? "").length;
-        if (len > maxChars) maxChars = len;
-      }
-      const upper = layout === "compact" ? 280 : 480;
-      return Math.min(upper, Math.max(48, maxChars * 9 + 20));
-    });
-  }, [layout, mergedColumns, sheet.columnCount, sheet.columnWidths, visibleRows]);
+  // 用户要求合并单元格与稳定首列：按原文件列宽固定网格，合并标题不参与单列自动撑宽。（LP-0332 按 6072e9be6 恢复）
+  const compactWidths = useMemo(
+    () => (layout === "compact" ? compactSpreadsheetWidths(sheet.rows, sheet.columnCount, styles, merges) : null),
+    [layout, merges, sheet.columnCount, sheet.rows, styles],
+  );
+  const originalWidths = useMemo(() => originalSpreadsheetWidths(sheet.columnCount, sheet.columnWidths), [sheet.columnCount, sheet.columnWidths]);
+  const tableWidth = buildSpreadsheetTableWidth(compactWidths, originalWidths);
 
+  // 按 6072e9be6 恢复（LP-0761）：旧位置 assets/harness/session-files.js:413-416，空表统一提示「此表格为空」。
   if (sheet.rows.length === 0 || sheet.columnCount === 0) {
     return (
       <StateStage className="px-4">
-        <StateBlock kind="empty" title="此工作表为空" />
+        <StateBlock kind="empty" title="此表格为空" description="此工作表为空" />
       </StateStage>
     );
   }
@@ -400,13 +398,15 @@ function SpreadsheetGrid({ sheet, page, wrap, layout }: { sheet: ReaderSpreadshe
       className="min-h-0 flex-1 overflow-auto overscroll-contain"
     >
       <table
-        style={{ tableLayout: layout === "original" ? "fixed" : "auto" }}
+        data-layout={layout}
+        data-wrap={String(wrap)}
+        style={{ tableLayout: "fixed", width: tableWidth }}
         className={cn("border-collapse text-left font-mono text-[length:var(--file-reading-font-size,13px)] text-fg", SPREADSHEET_TABLE_MOBILE_VARS)}
       >
         <colgroup>
-          <col className="w-[var(--sheet-row-number-width)]" />
-          {colWidths.map((w, idx) => (
-            <col key={idx} style={{ width: `${w}px` }} />
+          <col className="w-[var(--sheet-row-number-width)]" style={{ width: "var(--sheet-row-number-width,44px)" }} />
+          {originalWidths.map((w, idx) => (
+            <col key={idx} style={{ width: compactWidths?.[idx] || `${w}px` }} />
           ))}
         </colgroup>
         <thead className="sticky top-0 z-10 bg-side">
@@ -433,39 +433,52 @@ function SpreadsheetGrid({ sheet, page, wrap, layout }: { sheet: ReaderSpreadshe
           </tr>
         </thead>
         <tbody>
-          {visibleRows.map(row => (
-            <tr key={row.number} className="border-b border-line/70 hover:bg-hover/50">
-              <th
-                scope="row"
-                className={cn(
-                  "border-r border-line bg-side/60 px-2 py-1 text-right font-normal text-muted tabular-nums select-none",
-                  SPREADSHEET_ROW_NUMBER_MOBILE_CELL,
-                )}
-              >
-                {row.number}
-              </th>
-              {Array.from({ length: sheet.columnCount }, (_, colIdx) => {
-                const cellKey = `${row.number}:${colIdx}`;
-                if (covered.has(cellKey)) return null;
-                const merge = anchors.get(cellKey);
-                const text = merge ? merge.text : (row.cells[colIdx] ?? "");
-                const styleId = merge ? merge.styleId : row.styleIds?.[colIdx];
-                return (
-                  <td
-                    key={colIdx}
-                    rowSpan={merge?.rows}
-                    colSpan={merge?.cols}
-                    data-row={row.number}
-                    data-column={spreadsheetColumnLabel(colIdx)}
-                    style={resolveSafeCellStyle(styleId !== undefined ? styles[styleId] : undefined, wrap)}
-                    className={cn("border-r border-line/60 px-2 py-1 align-top last:border-r-0", layout === "compact" ? "max-w-[280px]" : "max-w-[480px]")}
-                  >
-                    {text}
-                  </td>
-                );
-              })}
-            </tr>
-          ))}
+          {visibleRows.map(row => {
+            const h = rowHeight(row);
+            return (
+              <tr key={row.number} style={layout === "original" ? { height: `${h}px` } : undefined} className="border-b border-line/70 hover:bg-hover/50">
+                <th
+                  scope="row"
+                  className={cn(
+                    "border-r border-line bg-side/60 px-2 py-1 text-right font-normal text-muted tabular-nums select-none",
+                    SPREADSHEET_ROW_NUMBER_MOBILE_CELL,
+                  )}
+                >
+                  <div className="session-files-row-number-label" style={resolveOriginalCellHeightStyle(layout, wrap, h)}>
+                    {row.number}
+                  </div>
+                </th>
+                {Array.from({ length: sheet.columnCount }, (_, colIdx) => {
+                  const cellKey = `${row.number}:${colIdx}`;
+                  if (covered.has(cellKey)) return null;
+                  const merge = anchors.get(cellKey);
+                  const text = merge ? merge.text : (row.cells[colIdx] ?? "");
+                  const styleId = merge ? merge.styleId : row.styleIds?.[colIdx];
+                  const cellStyle = styleId !== undefined ? styles[styleId] : undefined;
+                  const vertical = cellStyle?.vertical;
+                  const contentStyle: CSSProperties = {
+                    ...resolveOriginalCellHeightStyle(layout, wrap, merge ? merge.height : h),
+                    justifyContent: vertical === "middle" ? "center" : vertical === "bottom" ? "flex-end" : "flex-start",
+                  };
+                  return (
+                    <td
+                      key={colIdx}
+                      rowSpan={merge?.rows}
+                      colSpan={merge?.cols}
+                      data-row={row.number}
+                      data-column={spreadsheetColumnLabel(colIdx)}
+                      style={resolveSafeCellStyle(cellStyle, wrap)}
+                      className="border-r border-line/60 px-2 py-1 align-top max-w-[480px] last:border-r-0"
+                    >
+                      <div className="session-files-cell-content flex flex-col" style={contentStyle}>
+                        {text}
+                      </div>
+                    </td>
+                  );
+                })}
+              </tr>
+            );
+          })}
         </tbody>
       </table>
     </div>
@@ -542,7 +555,9 @@ export function SpreadsheetPreviewer({ fileData, wrapLines = false, layout = "co
         {/* 用户要求（UIP-0340 定稿更新）：保留新版工作表栏位置与右侧行列范围及长表翻页控件，去掉与第 2 层信息栏重复的文件容量文本，确保容量文本仅在第 2 层出现 1 次。 */}
         <div className="flex shrink-0 items-center gap-1.5 text-[length:var(--menu-description-font-size,11px)] text-muted tabular-nums">
           <span>
-            {rangeStart}–{rangeEnd} / {currentSheet.rows.length} 行 · {currentSheet.columnCount} 列
+            {currentSheet.rows.length === 0 || currentSheet.columnCount === 0
+              ? `0 / 0 行 · ${currentSheet.columnCount} 列`
+              : `${rangeStart}–${rangeEnd} / ${currentSheet.rows.length} 行 · ${currentSheet.columnCount} 列`}
           </span>
           {currentSheet.truncated ? (
             <Badge variant="warning" size="sm">
@@ -577,7 +592,18 @@ export function SpreadsheetPreviewer({ fileData, wrapLines = false, layout = "co
         </div>
       </div>
 
-      <SpreadsheetGrid sheet={currentSheet} page={safePage} wrap={wrapLines} layout={layout} />
+      <div role="tabpanel" aria-label={currentSheet.name || "工作表"} className="session-files-sheet-panel flex min-h-0 flex-1 flex-col">
+        {/* 按 6072e9be6 恢复（LP-0761）：旧位置 assets/harness/session-files.js:587，截断工作表在正文区展示「此工作表仅显示限额内的内容」。 */}
+        {currentSheet.truncated ? (
+          <p
+            role="status"
+            className="session-files-empty m-0 shrink-0 border-b border-line bg-side/40 px-3 py-1.5 text-[length:var(--control-font-size-sm,12px)] text-warning-text"
+          >
+            此工作表仅显示限额内的内容
+          </p>
+        ) : null}
+        <SpreadsheetGrid sheet={currentSheet} page={safePage} wrap={wrapLines} layout={layout} />
+      </div>
     </div>
   );
 }

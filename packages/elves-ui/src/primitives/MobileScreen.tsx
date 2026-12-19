@@ -148,13 +148,38 @@ export function releaseWorkspaceInertLock(owner: WorkspaceInertOwner | null | un
   }
 }
 
-function hasOccludingTopDialog(currentScreen: HTMLElement | null): boolean {
-  if (typeof document === "undefined") return false;
-  const nativeDialog = document.querySelector("dialog[open]");
+// 按 6072e9be6 恢复（LP-0284）：旧位置 assets/harness/subagent-views.js:900-930 & scripts/workspace-tabs.test.mjs:6191-6215,6254，
+// 拦截打开的模态弹窗、叠在当前屏之上的可见移动端工具整页及 workspace.inert 锁定态；忽略藏于 .workspace-reader-view 内的桌面标签与挂起态 .subagents-mobile-suspended。
+export function hasOccludingTopMobileOverlay(
+  currentScreen: Pick<HTMLElement, "contains" | "compareDocumentPosition"> | null,
+  options: {
+    readonly doc?: Pick<Document, "querySelector" | "querySelectorAll"> | null;
+    readonly workspace?: { readonly inert?: boolean } | null;
+  } = {},
+): boolean {
+  if (options.workspace?.inert === true) return true;
+  const doc = options.doc ?? (typeof document !== "undefined" ? document : null);
+  if (!doc) return false;
+  const nativeDialog = doc.querySelector("dialog[open]");
   if (nativeDialog && (!currentScreen || !currentScreen.contains(nativeDialog))) return true;
-  const openModalPopups = document.querySelectorAll(".elves-dialog-popup:not([data-ending-style])");
+  const openModalPopups = doc.querySelectorAll(".elves-dialog-popup:not([data-ending-style])");
   for (const popup of Array.from(openModalPopups)) {
     if (!currentScreen || !currentScreen.contains(popup)) return true;
+  }
+  const toolScreens = doc.querySelectorAll(".session-tools-screen");
+  for (const screen of Array.from(toolScreens)) {
+    const el = screen as HTMLElement;
+    if (el === (currentScreen as unknown)) continue;
+    if (el.hidden || el.inert) continue;
+    if (el.classList?.contains?.("subagents-mobile-suspended")) continue;
+    if (el.closest?.(".workspace-reader-view")) continue;
+    if (!currentScreen) return true;
+    if (typeof currentScreen.compareDocumentPosition === "function") {
+      const pos = currentScreen.compareDocumentPosition(el);
+      if ((pos & 4) !== 0) return true;
+    } else {
+      return true;
+    }
   }
   return false;
 }
@@ -199,6 +224,8 @@ export interface MobileScreenProps {
   lockWorkspaceInert?: boolean;
   /** 退场完成后归还焦点的目标元素或 Ref */
   restoreFocusTo?: HTMLElement | RefObject<HTMLElement | null> | null;
+  /** 可选同步冲刷信号：递增时立即静默结算在途退场且不抢焦（LP-0285 按 6072e9be6 恢复，不影响默认用法） */
+  flushSignal?: number;
   /** 关闭 Portal 时就地渲染 */
   portal?: boolean;
   portalContainer?: Element | null;
@@ -234,6 +261,7 @@ export function MobileScreen({
   workspaceSelector = ".workspace",
   lockWorkspaceInert = true,
   restoreFocusTo,
+  flushSignal,
   portal = true,
   portalContainer,
   ariaLabel,
@@ -275,7 +303,7 @@ export function MobileScreen({
     },
   );
 
-  const finishCloseCleanup = () => {
+  const finishCloseCleanup = (opts: { readonly restoreFocus?: boolean } = {}) => {
     if (!mountedRef.current) return;
     if (exitTimerRef.current !== null) {
       clearTimeout(exitTimerRef.current);
@@ -285,6 +313,7 @@ export function MobileScreen({
     mountedRef.current = false;
     setMounted(false);
 
+    if (opts.restoreFocus === false) return;
     // 退场完成后再归还焦点（DESIGN.md 第 99.4 条）
     const focusTarget = restoreFocusToRef.current;
     const target = focusTarget && "current" in focusTarget ? focusTarget.current : (focusTarget as HTMLElement | null | undefined);
@@ -292,6 +321,18 @@ export function MobileScreen({
       target.focus({ preventScroll: true });
     }
   };
+
+  const prevFlushSignalRef = useRef<number | undefined>(flushSignal);
+  useEffect(() => {
+    if (flushSignal === undefined || prevFlushSignalRef.current === flushSignal) {
+      prevFlushSignalRef.current = flushSignal;
+      return;
+    }
+    prevFlushSignalRef.current = flushSignal;
+    if (!open && mountedRef.current) {
+      finishCloseCleanup({ restoreFocus: false });
+    }
+  }, [flushSignal, open]);
 
   // 协调 open -> 挂载/220ms 弹入 / 165ms 弹出与底层工作区 inert 引用计数锁。
   // 刻意不将 mounted 放进依赖数组（改为 mountedRef 追踪），避免 setMounted(true) 立即触发 cleanup 取消入场 rAF。
@@ -370,14 +411,16 @@ export function MobileScreen({
       const screen = screenRef.current;
       if (!screen) return;
       if (event.key === "Escape" && closeOnEscape) {
-        if (hasOccludingTopDialog(screen)) return;
+        const ws = workspaceElement ?? (typeof document !== "undefined" ? document.querySelector<HTMLElement>(workspaceSelector) : null);
+        if (hasOccludingTopMobileOverlay(screen, { workspace: ws })) return;
         event.preventDefault();
         event.stopPropagation();
         onCloseRef.current?.("escape");
         return;
       }
       if (event.key === "Tab") {
-        if (hasOccludingTopDialog(screen)) return;
+        const ws = workspaceElement ?? (typeof document !== "undefined" ? document.querySelector<HTMLElement>(workspaceSelector) : null);
+        if (hasOccludingTopMobileOverlay(screen, { workspace: ws })) return;
         trapTabFocus(screen, event);
       }
     };
@@ -385,7 +428,7 @@ export function MobileScreen({
     return () => {
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [mounted, open, closeOnEscape]);
+  }, [mounted, open, closeOnEscape, workspaceElement, workspaceSelector]);
 
   // 打开入场后自动将焦点移入整页容器以便键盘可读（退场不抢焦）
   useEffect(() => {
@@ -415,6 +458,8 @@ export function MobileScreen({
       tabIndex={-1}
       inert={isExiting ? true : undefined}
       data-state={phase}
+      // 按 6072e9be6 恢复（LP-0830）：标注移动端全屏阅读器容器，使全局右键划词引用解析器可识别 Portal 整页选区。
+      data-mobile-fullscreen={isExiting ? undefined : "true"}
       onTransitionEnd={event => {
         if (event.target === event.currentTarget && (event.propertyName === "opacity" || event.propertyName === "transform") && isExiting) {
           finishCloseCleanup();

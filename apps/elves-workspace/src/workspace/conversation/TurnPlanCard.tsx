@@ -1,6 +1,7 @@
 import { Icon, type IconName } from "@elves/ui";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { TURN_PLAN_STATUS_ICON_NAMES, type TurnPlanStep, type TurnPlanStepStatus, formatTurnPlanSummary } from "./conversationCoreModel";
+import { type TrackedSubScrollerController, createTrackedSubScrollerController } from "./ToolOutputViews";
 
 /**
  * 会话轮次尾部任务清单卡片（OPT-034 方案 A + 贯通图标删除线）：
@@ -12,6 +13,8 @@ import { TURN_PLAN_STATUS_ICON_NAMES, type TurnPlanStep, type TurnPlanStepStatus
  * - 用户要求（OPT-034）：
  *   5) 5 种状态图标统一使用 viewBox 0 0 16 16 等光学大小线性圆环（taskCompleted / taskInProgress / taskPending / taskCancelled / taskFailed）；
  *   6) 已完成状态的删除横线须连同图标、间距与文字形成连续贯穿直线，同时保持多行折行悬挂缩进左对齐首行文字。
+ * - 按 6072e9be6 恢复（LP-0823）：旧位置 assets/harness/ui/scroll-follow.js:258-388 & features/conversation/history-state.js:181；
+ *   复用 createTrackedSubScrollerController（reengageThresholdPx=4）补齐 wheel / 纵向滚动条 pointerdown / touch* 手势即刻脱附与方向感知 scroll 回底恢复。
  */
 
 const REENGAGE_BOTTOM_THRESHOLD_PX = 4;
@@ -56,31 +59,69 @@ export function TurnPlanCard({ steps, threadId, planKey, onToggleOpen }: TurnPla
   const storageKey = `${threadId ?? ""}:${planKey}`;
   const [open, setOpen] = useState<boolean>(() => persistedTurnPlanViews.get(storageKey)?.open === true);
   const listRef = useRef<HTMLUListElement | null>(null);
-  const programmaticScrollTopRef = useRef<number | null>(null);
+  const openRef = useRef<boolean>(open);
+  const prevOpenRef = useRef<boolean>(false);
+  const controllerRef = useRef<TrackedSubScrollerController | null>(null);
+  const boundMetaRef = useRef<{ el: HTMLUListElement | null; key: string }>({ el: null, key: "" });
+
+  openRef.current = open;
 
   // 切换 storageKey（如跨会话复用实例或切换轮次）时同步对应的持久化展开态。
   useEffect(() => {
     setOpen(persistedTurnPlanViews.get(storageKey)?.open === true);
   }, [storageKey]);
 
-  const applyScrollPosition = useCallback((el: HTMLUListElement, view: PersistedTurnPlanView) => {
-    const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
-    const target = view.followLatest ? maxScroll : Math.min(view.scrollTop, maxScroll);
-    if (Math.abs(el.scrollTop - target) > 0.5) {
-      programmaticScrollTopRef.current = target;
-      el.scrollTop = target;
-    }
-    view.scrollTop = el.scrollTop;
-  }, []);
-
-  // 展开态首次挂载或任务列表更新时：贴底跟随最新任务，手动上滚时保留原阅读位置。
+  // 按 6072e9be6 恢复（LP-0823）：展开态首次挂载或任务列表更新时贴底跟随最新任务，
+  // 通过共享手势控制器支持 wheel / 纵向滚动条 pointerdown / 触屏 touch* 瞬间脱附，并同步回 persistedTurnPlanViews。
   useLayoutEffect(() => {
-    if (!open) return;
     const el = listRef.current;
     if (!el) return;
+    if (!open) {
+      prevOpenRef.current = false;
+      controllerRef.current?.markHidden();
+      return;
+    }
+
     const view = getOrCreateViewState(storageKey);
-    applyScrollPosition(el, view);
-  }, [open, steps, storageKey, applyScrollPosition]);
+    const existingController = controllerRef.current;
+    if (!existingController || boundMetaRef.current.el !== el || boundMetaRef.current.key !== storageKey) {
+      existingController?.dispose();
+      boundMetaRef.current = { el, key: storageKey };
+      const created = createTrackedSubScrollerController(el, {
+        initialFollow: view.followLatest,
+        initialTop: view.scrollTop,
+        reengageThresholdPx: REENGAGE_BOTTOM_THRESHOLD_PX,
+        isActive: () => openRef.current,
+        onStateChange: next => {
+          const currentView = getOrCreateViewState(storageKey);
+          currentView.followLatest = next.follow;
+          currentView.scrollTop = next.lastTop;
+        },
+      });
+      controllerRef.current = created;
+      prevOpenRef.current = true;
+      created.restorePosition({ force: true });
+      return;
+    }
+
+    if (!prevOpenRef.current) {
+      prevOpenRef.current = true;
+      existingController.setFollow(view.followLatest, { syncTop: view.scrollTop });
+      existingController.restorePosition({ force: true });
+      return;
+    }
+
+    existingController.syncAfterUpdate({ streaming: true });
+  }, [open, steps, storageKey]);
+
+  useEffect(
+    () => () => {
+      controllerRef.current?.dispose();
+      controllerRef.current = null;
+      boundMetaRef.current = { el: null, key: "" };
+    },
+    [],
+  );
 
   const handleSummaryClick = useCallback(
     (event: React.MouseEvent<HTMLElement>) => {
@@ -98,20 +139,6 @@ export function TurnPlanCard({ steps, threadId, planKey, onToggleOpen }: TurnPla
     [open, storageKey, onToggleOpen],
   );
 
-  const handleListScroll = useCallback(() => {
-    const el = listRef.current;
-    if (!el) return;
-    if (programmaticScrollTopRef.current !== null && Math.abs(el.scrollTop - programmaticScrollTopRef.current) <= 1) {
-      programmaticScrollTopRef.current = null;
-      return;
-    }
-    programmaticScrollTopRef.current = null;
-    const view = getOrCreateViewState(storageKey);
-    const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
-    view.scrollTop = el.scrollTop;
-    view.followLatest = maxScroll - el.scrollTop <= REENGAGE_BOTTOM_THRESHOLD_PX;
-  }, [storageKey]);
-
   if (steps.length === 0) return null;
 
   const summaryText = formatTurnPlanSummary(steps);
@@ -122,7 +149,7 @@ export function TurnPlanCard({ steps, threadId, planKey, onToggleOpen }: TurnPla
         <span>{summaryText}</span>
         <Icon name="chevronDown" size={14} className="turn-plan-chevron" />
       </summary>
-      <ul ref={listRef} className="turn-plan" onScroll={handleListScroll}>
+      <ul ref={listRef} className="turn-plan">
         {steps.map((step, index) => (
           <li key={`${index}:${step.step}`} className="turn-plan-item" data-status={step.status}>
             <span className="turn-plan-icon-slot" aria-hidden="true">

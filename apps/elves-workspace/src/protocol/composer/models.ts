@@ -50,44 +50,7 @@ import {
   rememberCachedModelCatalog,
 } from "../session/thread-cache";
 
-export async function loadModels(
-  force: any = false,
-  { includeAvailable = false, syncFromComposer = false, background = false, allowStaleCache = false, context: overrideContext = null }: any = {},
-): Promise<any> {
-  const hasOverride: any = Boolean(overrideContext && typeof overrideContext === "object");
-  const targetInstanceId: any = hasOverride ? overrideContext.instanceId || activeInstanceId() : activeInstanceId();
-  if (!sessionInstanceEnabled(targetInstanceId)) return [];
-
-  const scope: any = privateInputScope(session);
-  const context: any = hasOverride ? modelContext({ ...overrideContext, instanceId: targetInstanceId }) : modelContext();
-  const targetKey: any = modelContextKey(targetInstanceId);
-  const connectionGeneration: any = getNativeConnectionVersion();
-  const settingsVersion: any = modelSettingsVersion;
-  const instanceSettingsVersion: any = getModelSettingsVersion(targetKey);
-
-  // 主面板无覆盖首次直接调用 loadModels 时，若全局镜像尚为空且 modelsScope 尚未切到当前实例，先安全对齐 modelsScope，
-  // 严禁在全局镜像仍持有上一实例数据时跨实例同步拷贝。
-  if (!hasOverride && targetKey === modelContextKey() && typeof modelsScope === "string" && modelsScope !== targetKey && !modelsLoadedAt && !modelsPromise) {
-    setModelsScope(targetKey);
-  }
-  const ownsMainMirror = () => (typeof modelsScope === "string" ? targetKey === modelsScope : targetKey === modelContextKey());
-  const isMainActive = () => ownsMainMirror() && targetKey === modelContextKey();
-  const entry: any = ensureModelCatalogEntry(targetKey);
-  // 校验闭包持有的 entry 仍是当前注册表中的有效槽位，防止硬失效后被移除的孤儿请求在 finally 中覆写新请求的全局 modelsPromise。
-  const isCurrentSlot = () => typeof modelCatalogByKey !== "undefined" && modelCatalogByKey.get(targetKey) === entry;
-  // 实例级有效性（不绑定主面板当前焦点）：供单飞 request 内部读盘/网络落盘使用，
-  // 确保主面板切走实例后在途请求仍能正常回填 entry + L1/L2 并把结果返回给并发等待的侧边面板。
-  const isInstanceValid = () =>
-    !!scope &&
-    privateInputScope(session) === scope &&
-    getNativeConnectionVersion() === connectionGeneration &&
-    modelSettingsVersion === settingsVersion &&
-    getModelSettingsVersion(targetKey) === instanceSettingsVersion &&
-    sessionInstanceEnabled(targetInstanceId) &&
-    isCurrentSlot();
-  // 调用者侧有效性：用于无覆盖主面板调用者的续发与后台刷新判断，防止主面板切走后误替旧实例触发新刷新。
-  const isCurrent = () => isInstanceValid() && (hasOverride || modelContextKey() === targetKey);
-
+function createModelCatalogSlotAdapter(entry: any, targetKey: any, ownsMainMirror: () => boolean, isCurrentSlot: () => boolean) {
   // 统一运行态槽位适配器：仅当 ownsMainMirror()（targetKey === modelsScope）时才允许在全局镜像与 entry 间同步，
   // 彻底杜绝实例切换瞬间把旧实例的全局目录反向拷入新实例。
   if (entry && ownsMainMirror()) {
@@ -108,7 +71,7 @@ export async function loadModels(
     setModelLoadError(entry.error || "");
     if (syncPromise) setModelsPromise(entry.promise);
   };
-  const slot: any = {
+  return {
     getModels: () => (entry ? entry.models : models),
     getDefaults: () => (entry ? entry.defaults : modelDefaults),
     getLoadedAt: () => (entry ? entry.loadedAt : modelsLoadedAt),
@@ -155,6 +118,119 @@ export async function loadModels(
       }
     },
   };
+}
+
+function syncAntigravityNativeCapabilities(context: any, nativeCaps: any): boolean {
+  if (context.backend !== "antigravity" || !nativeCaps) return false;
+  const forkSynced = syncAntigravityForkCapability(context.instanceId, nativeCaps.fork, nativeCaps.forkHistory) === true;
+  const sideSynced = syncAntigravitySideCapability(context.instanceId, nativeCaps.side) === true;
+  return forkSynced || sideSynced;
+}
+
+function clearDisabledUltraSelections(context: any, ownsMainMirror: () => boolean): void {
+  // 其他客户端关闭 Ultra 后仅清理归属同一实例的未提交选择；历史会话中的原生等级仍按原快照展示。
+  if (context.backend === "claude") return;
+  if (ownsMainMirror() && readMainComposerState().selectedEffort === "ultra") {
+    setSelectedEffort("");
+  }
+  for (const pane of getAllRegisteredConversationPanes()) {
+    const paneInstanceId: any = pane?.state?.thread?.instanceId || "";
+    const sameInstance: any = !paneInstanceId || paneInstanceId === context.instanceId;
+    if (sameInstance && pane?.composer?.state?.selectedEffort === "ultra" && pane.backend !== "claude") {
+      pane.composer.state.selectedEffort = "";
+    }
+  }
+}
+
+function applyLoadedModelCatalogResult(params: {
+  readonly result: any;
+  readonly context: any;
+  readonly targetKey: any;
+  readonly scope: any;
+  readonly connectionGeneration: any;
+  readonly slot: any;
+  readonly ownsMainMirror: () => boolean;
+  readonly isMainActive: () => boolean;
+}) {
+  const { result, context, targetKey, scope, connectionGeneration, slot, ownsMainMirror, isMainActive } = params;
+  if (!Array.isArray(result.data) || !result.data.every(isValidModelCatalogEntry)) {
+    throw new Error("模型列表返回格式无效");
+  }
+  // 历史当前模型属于会话展示，不是可用模型目录；不能缓存它或覆盖实例的全局默认值。
+  if (result.catalogComplete === false) {
+    // 仅对同场景未完整回包设退避；若历史请求在途期间主面板已切入新建会话，不能阻断新建入口立即拉取完整目录。
+    if (!context.threadId || !(isMainActive() && readMainSessionState().creating)) {
+      slot.setRetry(Date.now() + catalogRetryMs);
+    }
+    return slot.getModels();
+  }
+  // 用户要求由独立服务按实例决定 Ultra 可见性；网页不能绕过服务返回的关闭状态。
+  const nextModels: any = filterModelUltraReasoningEfforts(result.data, {
+    allowUltra: result.ultraReasoningEnabled !== false,
+    defaultEmptyArray: true,
+  });
+  if (result.ultraReasoningEnabled === false) {
+    clearDisabledUltraSelections(context, ownsMainMirror);
+  }
+  const nextDefaults: any = {
+    model: result.defaultModel || "",
+    reasoningEffort: result.defaultReasoningEffort || "",
+    nativeCapabilities: result.nativeCapabilities,
+    // 模型能力、实例限制共用同一目录及刷新周期；身份标记防止旧授权或运行方式的展示结果串用。
+    fastModeAvailability: result.fastModeAvailability,
+    fastModelAliases: result.fastModelAliases,
+    fastModeOwner: JSON.stringify([scope, context.instanceId, connectionGeneration]),
+  };
+  const loadedAt: any = Date.now();
+  const retryAt: any = result.fastModeAvailability?.available === null ? loadedAt + catalogRetryMs : 0;
+  slot.setCatalog(nextModels, nextDefaults, loadedAt, retryAt, false);
+  if (syncAntigravityNativeCapabilities(context, result.nativeCapabilities)) {
+    scheduleMessages();
+  }
+  const snapshot: any = { version: modelCatalogCacheVersion, models: nextModels, defaults: nextDefaults, loadedAt };
+  rememberCachedModelCatalog(targetKey, snapshot, { maxAge: catalogFallbackMs, force: true });
+  return nextModels;
+}
+
+export async function loadModels(
+  force: any = false,
+  { includeAvailable = false, syncFromComposer = false, background = false, allowStaleCache = false, context: overrideContext = null }: any = {},
+): Promise<any> {
+  const hasOverride: any = Boolean(overrideContext && typeof overrideContext === "object");
+  const targetInstanceId: any = hasOverride ? overrideContext.instanceId || activeInstanceId() : activeInstanceId();
+  if (!sessionInstanceEnabled(targetInstanceId)) return [];
+
+  const scope: any = privateInputScope(session);
+  const context: any = hasOverride ? modelContext({ ...overrideContext, instanceId: targetInstanceId }) : modelContext();
+  const targetKey: any = modelContextKey(targetInstanceId);
+  const connectionGeneration: any = getNativeConnectionVersion();
+  const settingsVersion: any = modelSettingsVersion;
+  const instanceSettingsVersion: any = getModelSettingsVersion(targetKey);
+
+  // 主面板无覆盖首次直接调用 loadModels 时，若全局镜像尚为空且 modelsScope 尚未切到当前实例，先安全对齐 modelsScope，
+  // 严禁在全局镜像仍持有上一实例数据时跨实例同步拷贝。
+  if (!hasOverride && targetKey === modelContextKey() && typeof modelsScope === "string" && modelsScope !== targetKey && !modelsLoadedAt && !modelsPromise) {
+    setModelsScope(targetKey);
+  }
+  const ownsMainMirror = () => (typeof modelsScope === "string" ? targetKey === modelsScope : targetKey === modelContextKey());
+  const isMainActive = () => ownsMainMirror() && targetKey === modelContextKey();
+  const entry: any = ensureModelCatalogEntry(targetKey);
+  // 校验闭包持有的 entry 仍是当前注册表中的有效槽位，防止硬失效后被移除的孤儿请求在 finally 中覆写新请求的全局 modelsPromise。
+  const isCurrentSlot = () => typeof modelCatalogByKey !== "undefined" && modelCatalogByKey.get(targetKey) === entry;
+  // 实例级有效性（不绑定主面板当前焦点）：供单飞 request 内部读盘/网络落盘使用，
+  // 确保主面板切走实例后在途请求仍能正常回填 entry + L1/L2 并把结果返回给并发等待的侧边面板。
+  const isInstanceValid = () =>
+    !!scope &&
+    privateInputScope(session) === scope &&
+    getNativeConnectionVersion() === connectionGeneration &&
+    modelSettingsVersion === settingsVersion &&
+    getModelSettingsVersion(targetKey) === instanceSettingsVersion &&
+    sessionInstanceEnabled(targetInstanceId) &&
+    isCurrentSlot();
+  // 调用者侧有效性：用于无覆盖主面板调用者的续发与后台刷新判断，防止主面板切走后误替旧实例触发新刷新。
+  const isCurrent = () => isInstanceValid() && (hasOverride || modelContextKey() === targetKey);
+
+  const slot: any = createModelCatalogSlotAdapter(entry, targetKey, ownsMainMirror, isCurrentSlot);
 
   const needsBgRefresh = () => slot.getNeedsRevalidate() || catalogNeedsRefresh({ loadedAt: slot.getLoadedAt() });
   const canReuseLoaded = () =>
@@ -163,12 +239,7 @@ export async function loadModels(
     (!includeAvailable || allowStaleCache || !needsBgRefresh()) &&
     !(slot.getDefaults()?.fastModeAvailability?.available === null && Date.now() >= slot.getRetryAt());
 
-  const syncNativeCapabilities = (nativeCaps: any) => {
-    if (context.backend !== "antigravity" || !nativeCaps) return false;
-    const forkSynced = syncAntigravityForkCapability(context.instanceId, nativeCaps.fork, nativeCaps.forkHistory) === true;
-    const sideSynced = syncAntigravitySideCapability(context.instanceId, nativeCaps.side) === true;
-    return forkSynced || sideSynced;
-  };
+  const syncNativeCapabilities = (nativeCaps: any) => syncAntigravityNativeCapabilities(context, nativeCaps);
   const triggerBgReload = () => {
     // Claude 历史会话已有缓存需要后台 SWR 核对时必须透传 includeAvailable:true，
     // 否则后端 session_models 会命中 (!force || !include_available) 直接原样返回旧缓存，把陈旧目录误标为新鲜。
@@ -292,53 +363,16 @@ export async function loadModels(
     if (request) request.force = effectiveForce;
     const result: any = await api("/api/read/models", { ...context, forceReload: effectiveForce, includeAvailable }, undefined, controller?.signal);
     if (controller?.signal?.aborted || !isInstanceValid() || slot.getPromise() !== request) return [];
-    if (!Array.isArray(result.data) || !result.data.every(isValidModelCatalogEntry)) {
-      throw new Error("模型列表返回格式无效");
-    }
-    // 历史当前模型属于会话展示，不是可用模型目录；不能缓存它或覆盖实例的全局默认值。
-    if (result.catalogComplete === false) {
-      // 仅对同场景未完整回包设退避；若历史请求在途期间主面板已切入新建会话，不能阻断新建入口立即拉取完整目录。
-      if (!context.threadId || !(isMainActive() && readMainSessionState().creating)) {
-        slot.setRetry(Date.now() + catalogRetryMs);
-      }
-      return slot.getModels();
-    }
-    // 用户要求由独立服务按实例决定 Ultra 可见性；网页不能绕过服务返回的关闭状态。
-    const nextModels: any = filterModelUltraReasoningEfforts(result.data, {
-      allowUltra: result.ultraReasoningEnabled !== false,
-      defaultEmptyArray: true,
+    return applyLoadedModelCatalogResult({
+      result,
+      context,
+      targetKey,
+      scope,
+      connectionGeneration,
+      slot,
+      ownsMainMirror,
+      isMainActive,
     });
-    // 其他客户端关闭 Ultra 后仅清理归属同一实例的未提交选择；历史会话中的原生等级仍按原快照展示。
-    if (context.backend !== "claude" && result.ultraReasoningEnabled === false) {
-      if (ownsMainMirror() && readMainComposerState().selectedEffort === "ultra") {
-        setSelectedEffort("");
-      }
-      for (const pane of getAllRegisteredConversationPanes()) {
-        const paneInstanceId: any = pane?.state?.thread?.instanceId || "";
-        const sameInstance: any = !paneInstanceId || paneInstanceId === context.instanceId;
-        if (sameInstance && pane?.composer?.state?.selectedEffort === "ultra" && pane.backend !== "claude") {
-          pane.composer.state.selectedEffort = "";
-        }
-      }
-    }
-    const nextDefaults: any = {
-      model: result.defaultModel || "",
-      reasoningEffort: result.defaultReasoningEffort || "",
-      nativeCapabilities: result.nativeCapabilities,
-      // 模型能力、实例限制共用同一目录及刷新周期；身份标记防止旧授权或运行方式的展示结果串用。
-      fastModeAvailability: result.fastModeAvailability,
-      fastModelAliases: result.fastModelAliases,
-      fastModeOwner: JSON.stringify([scope, context.instanceId, connectionGeneration]),
-    };
-    const loadedAt: any = Date.now();
-    const retryAt: any = result.fastModeAvailability?.available === null ? loadedAt + catalogRetryMs : 0;
-    slot.setCatalog(nextModels, nextDefaults, loadedAt, retryAt, false);
-    if (syncNativeCapabilities(result.nativeCapabilities)) {
-      scheduleMessages();
-    }
-    const snapshot: any = { version: modelCatalogCacheVersion, models: nextModels, defaults: nextDefaults, loadedAt };
-    rememberCachedModelCatalog(targetKey, snapshot, { maxAge: catalogFallbackMs, force: true });
-    return nextModels;
   })();
 
   request.force = effectiveForce;

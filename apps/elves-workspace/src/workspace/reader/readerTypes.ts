@@ -249,6 +249,8 @@ export interface ReaderFileContent {
   format?: string;
   unavailableReason?: string;
   unavailableHint?: string;
+  /** 旧版 Harness 不支持 workspaceFilePreview 且文件超 4 MiB 被截断时标记（LP-0745 按 6072e9be6 恢复） */
+  legacyLargeFile?: boolean;
   pdfTextAvailable?: boolean;
   absolutePath?: string;
 }
@@ -322,6 +324,7 @@ export interface ReaderSideSessionData {
   requests?: ReadonlyArray<{ readonly method?: string }>;
   lastTurnOutcome?: { readonly status?: string; readonly kind?: string } | null;
   hasUnreadTurn?: boolean | null;
+  priority?: { readonly attentionState?: string } | null;
   backgroundTaskItems?: ReadonlyArray<unknown>;
   backgroundTasks?: string | ReadonlyArray<unknown>;
   displayStatus?: { readonly state?: unknown; readonly label?: unknown } | null;
@@ -381,6 +384,11 @@ export interface ReaderSubagentsSnapshot {
   loadedAtMs: number;
   connected?: boolean;
   readReason?: string | null;
+  // 按 6072e9be6 恢复（LP-0794）：旧位置 assets/harness/subagent-views.js:400-446，承载子智能体能力与离线冻结时刻状态。
+  subagentsEnabled?: boolean;
+  subagentsPending?: boolean;
+  subagentsCapabilityUnknown?: boolean;
+  frozenNowMs?: number | null;
 }
 
 export type ReaderBackgroundTaskStatus = "running" | "completed" | "failed" | "stopped" | "cancelled" | "unknown";
@@ -419,6 +427,12 @@ export interface ReaderTaskRecordsSnapshot {
 
 export interface ReaderLauncherCapabilities {
   hasTarget?: boolean;
+  // 按 6072e9be6 恢复（LP-0799）：旧位置 assets/harness/task-views.js:395-428 & features/shell.js:818-852
+  hasThread?: boolean;
+  threadId?: string | null;
+  projectId?: string | null;
+  creating?: boolean;
+  relatedViewKind?: string | null;
   canCreateSide?: boolean;
   subagentsEnabled?: boolean;
   subagentsPending?: boolean;
@@ -446,6 +460,9 @@ export interface ReaderFileContextTarget {
   readonly sourceThreadId?: string;
   readonly sourceProjectId?: string;
   readonly changeEntry?: ReaderChangeEntry;
+  // 按 6072e9be6 恢复（LP-0611）：透传权威文件能力（目录判定）与移动端全屏标记。
+  readonly capabilities?: Readonly<Record<string, unknown>> | null;
+  readonly inMobileFullScreen?: boolean;
 }
 
 export type HtmlPreviewLeaseRevokeReason =
@@ -481,6 +498,12 @@ export interface ReaderTab {
   scrollTop: number;
   /** Markdown 等文档视图模式（preview / source） */
   viewMode: ReaderFileViewMode;
+  /** OPT-018：标签页/独立预览窗打开 Markdown（以及本机桌面端 HTML）默认以预览模式展示；仅显式正整数行号或用户手动切换偏好才进入源码。（LP-0764 按 6072e9be6 恢复） */
+  preferredSourceMode?: boolean | null;
+  /** 最近一次由打开/复核流程计算出的视图模式，用于识别外部手动切换 viewMode（LP-0764 按 6072e9be6 恢复） */
+  computedViewMode?: ReaderFileViewMode;
+  /** 行号跳转进入临时源码态前保存的原预览滚动位置，避免被源码滚动污染（LP-0764 按 6072e9be6 恢复） */
+  previewScrollTop?: number;
   wrapLines: boolean;
   /** 代码视图是否显示行号列（默认 true） */
   showLineNumbers?: boolean;
@@ -536,6 +559,9 @@ export interface OpenReaderTabInput {
   section?: ReaderDiffSection;
   line?: number | null;
   viewMode?: ReaderFileViewMode;
+  preferredSourceMode?: boolean | null;
+  computedViewMode?: ReaderFileViewMode;
+  previewScrollTop?: number;
   wrapLines?: boolean;
   showLineNumbers?: boolean;
   spreadsheetLayout?: "compact" | "original";
@@ -575,6 +601,9 @@ export type ReaderTabPatch = Partial<
     | "line"
     | "scrollTop"
     | "viewMode"
+    | "preferredSourceMode"
+    | "computedViewMode"
+    | "previewScrollTop"
     | "wrapLines"
     | "showLineNumbers"
     | "spreadsheetLayout"

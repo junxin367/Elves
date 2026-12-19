@@ -1,34 +1,45 @@
-import { Button, Icon, cn } from "@elves/ui";
+import { Button, Icon, cn, showToast } from "@elves/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { formatSendShortcutLabels } from "../../protocol/composer/composer-rules";
+import type { PromptEditorApprovalElement } from "./ComposerBanners";
 import { type ConversationBackend, type ConversationPaneCapabilities, type InlineQuoteChip, decideSendDisposition } from "./conversationModel";
 import type { PromptComposerProps, PromptEditorBridge, PromptEditorDocSnapshot, PromptEditorHandle, PromptEditorMountOptions } from "./promptComposerTypes";
+import { notifyPromptEndFocusSync, syncPromptSelectionAfterGoalBadge } from "./prosemirrorPromptBridge";
+import {
+  type ClippedRectLike,
+  type ContextMenuPasteResult,
+  type CreatePromptContextMenuPasteHandlerParams,
+  type InlineChipClickContext,
+  type InlineQuotePreviewState,
+  type ProseMirrorEditorFocusContext,
+  collectClipAncestorRects,
+  computeClippedTriggerVisibility,
+  computeQuotePreviewPosition,
+  createPromptContextMenuPasteHandler,
+  handleProseMirrorEditorFocus,
+  handleProseMirrorInlineChipClick,
+  isTouchShortcutDevice,
+  resolveComposerPromptAriaLabel,
+  serializePromptDocSignature,
+  validatePromptComposerSubmission,
+} from "./usePromptComposerLifecycleHelpers";
 
-export function serializePromptDocSignature(snapshot: PromptEditorDocSnapshot): string {
-  const skillsSig = snapshot.skills
-    .map(
-      item =>
-        `${item.name}\u001F${item.path}\u001F${item.displayName ?? ""}\u001F${item.backend ?? ""}\u001F${item.unresolved ? "1" : "0"}\u001F${item._offset ?? ""}\u001F${item._order ?? ""}`,
-    )
-    .join("\u001E");
-  const filesSig = snapshot.fileMentions
-    .map(
-      item =>
-        `${item.projectId ?? ""}\u001F${item.path}\u001F${item.isDir ? "1" : "0"}\u001F${item.unresolved ? "1" : "0"}\u001F${item._offset ?? ""}\u001F${item._order ?? ""}`,
-    )
-    .join("\u001E");
-  const quotesSig = snapshot.inlineQuotes
-    .map(
-      item =>
-        `${item.id}\u001F${item.kind}\u001F${item.text}\u001F${item.role ?? ""}\u001F${item.sourceMessageId ?? ""}\u001F${item.sourceThreadId ?? ""}\u001F${item.language ?? ""}\u001F${item._offset ?? ""}\u001F${item._order ?? ""}`,
-    )
-    .join("\u001E");
-  return `${snapshot.text}\u001D${snapshot.hasGoal ? "1" : "0"}\u001D${snapshot.scheduledAtMs ?? ""}\u001D${skillsSig}\u001D${filesSig}\u001D${quotesSig}`;
-}
-
-export function isTouchShortcutDevice(): boolean {
-  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
-  return window.matchMedia("(hover: none) and (pointer: coarse)").matches;
-}
+export {
+  type ClippedRectLike,
+  type ContextMenuPasteResult,
+  type CreatePromptContextMenuPasteHandlerParams,
+  type InlineChipClickContext,
+  type InlineQuotePreviewState,
+  type ProseMirrorEditorFocusContext,
+  computeClippedTriggerVisibility,
+  computeQuotePreviewPosition,
+  createPromptContextMenuPasteHandler,
+  handleProseMirrorEditorFocus,
+  handleProseMirrorInlineChipClick,
+  isTouchShortcutDevice,
+  resolveComposerPromptAriaLabel,
+  serializePromptDocSignature,
+};
 
 /** C-16：按连接/只读/删除/队列编辑/压缩/目标/运行引导或排队/新建与空闲状态动态推导输入提示语。 */
 export function resolveComposerPlaceholder(props: PromptComposerProps): string {
@@ -55,7 +66,8 @@ export function resolveComposerPlaceholder(props: PromptComposerProps): string {
   } else if (capabilities.readOnly) {
     base = "当前会话仅支持只读查看";
   } else if (!connected) {
-    base = "连接已断开，重连后可继续发送";
+    // 按 6072e9be6 恢复（LP-0348）：旧位置 assets/harness/features/composer/composer-view-model.js:637-638
+    base = "连接已中断，可继续编辑草稿，恢复连接后发送…";
   } else if (editingQueued) {
     base = "编辑待发消息…";
   } else if (explicitPlaceholder && explicitPlaceholder.trim()) {
@@ -67,7 +79,11 @@ export function resolveComposerPlaceholder(props: PromptComposerProps): string {
   } else if (confirmedRunning === true) {
     base = canSteerOnSend || sendMode === "steer" ? "正在回复，输入消息可立即引导…" : "正在回复，输入消息将加入待发队列…";
   } else if (isSidePane) {
-    base = "输入侧边会话消息…";
+    // 按 6072e9be6 恢复（LP-0550）：旧位置 assets/harness/features/conversation/conversation-pane.js:342-344, composer-view-model.js:622-629
+    // OPT-010：侧边会话空闲占位提示按当前 sendShortcut 与触屏/Android 环境动态生成，不再写死文案。
+    const shortcutLabels = formatSendShortcutLabels(props.sendShortcut);
+    const isAndroid = typeof window !== "undefined" && Boolean((window as { ElvesAndroid?: { postMessage?: unknown } }).ElvesAndroid?.postMessage);
+    base = isAndroid || isTouchShortcutDevice() ? shortcutLabels.touchSidePlaceholder : shortcutLabels.sidePlaceholder;
   } else if (backend === "claude") {
     // 按 v0.1.3 基线还原（UIP-0110）：在线新建会话与空闲态复用各实例基线占位文案（桌面与手机共用），不改写为“开始新会话…”
     base = "给 Claude 发送消息…";
@@ -77,7 +93,8 @@ export function resolveComposerPlaceholder(props: PromptComposerProps): string {
     base = "给 Codex 发送消息，输入 / 选择命令或 Skill…";
   }
 
-  if (hasBackgroundTasks && !creating && !deleting && !capabilities.readOnly && connected) {
+  // 用户要求当前会话存在后台任务时，编辑区内所有提示文字（只读、压缩、目标及各实例运行/空闲提示）统一加上“后台任务执行中，”前缀。（LP-0181 按 6072e9be6 恢复：旧位置 assets/harness/features/composer/composer-view-model.js:79-84,616）
+  if (hasBackgroundTasks && !creating && connected && base.length > 0) {
     return base.startsWith("后台任务执行中，") ? base : `后台任务执行中，${base}`;
   }
   return base;
@@ -103,6 +120,8 @@ export function useProseMirrorLifecycle({
   onCompositionStart,
   onCompositionEnd,
   onUndoAtEmptyHistory,
+  compactForDock = false,
+  getRecentFormPointerAt,
   onComposerFocusIntent,
   onComposerBlur,
   onSubmit,
@@ -126,12 +145,16 @@ export function useProseMirrorLifecycle({
   readonly onCompositionStart?: PromptEditorMountOptions["onCompositionStart"];
   readonly onCompositionEnd?: PromptEditorMountOptions["onCompositionEnd"];
   readonly onUndoAtEmptyHistory?: PromptEditorMountOptions["onUndoAtEmptyHistory"];
+  readonly compactForDock?: boolean;
+  readonly getRecentFormPointerAt?: () => number;
   readonly onComposerFocusIntent?: () => void;
   readonly onComposerBlur?: () => void;
   readonly onSubmit: () => void;
 }) {
   const pmHandleRef = useRef<PromptEditorHandle | null>(null);
   const latestDocSignatureFromPmRef = useRef<string | null>(null);
+  const prevHasGoalRef = useRef<boolean>(currentDocSnapshot.hasGoal);
+  const latestCaretOffsetRef = useRef<number>(currentDocSnapshot.text.length);
   const [pmMounted, setPmMounted] = useState(false);
 
   const callbacksRef = useRef({
@@ -142,6 +165,8 @@ export function useProseMirrorLifecycle({
     onCompositionStart,
     onCompositionEnd,
     onUndoAtEmptyHistory,
+    compactForDock,
+    getRecentFormPointerAt,
     onComposerFocusIntent,
     onComposerBlur,
     onSubmit,
@@ -158,6 +183,8 @@ export function useProseMirrorLifecycle({
       onCompositionStart,
       onCompositionEnd,
       onUndoAtEmptyHistory,
+      compactForDock,
+      getRecentFormPointerAt,
       onComposerFocusIntent,
       onComposerBlur,
       onSubmit,
@@ -194,12 +221,26 @@ export function useProseMirrorLifecycle({
         callbacksRef.current.onTextChange(snapshot.text);
         callbacksRef.current.onEditorSnapshotSync?.(snapshot);
       },
-      onSelectionChanged: info => callbacksRef.current.onSelectionChanged?.(info),
+      onSelectionChanged: info => {
+        latestCaretOffsetRef.current = info.caretOffset;
+        callbacksRef.current.onSelectionChanged?.(info);
+      },
       onKeydown: event => callbacksRef.current.onKeydown?.(event),
       onCompositionStart: () => callbacksRef.current.onCompositionStart?.(),
       onCompositionEnd: event => callbacksRef.current.onCompositionEnd?.(event),
       onUndoAtEmptyHistory: () => callbacksRef.current.onUndoAtEmptyHistory?.(),
-      onFocus: () => callbacksRef.current.onComposerFocusIntent?.(),
+      onFocus: () => {
+        const editorEl =
+          (host.querySelector<HTMLElement>('[contenteditable="true"]') as unknown as PromptEditorApprovalElement | null) ??
+          (host as unknown as PromptEditorApprovalElement);
+        handleProseMirrorEditorFocus({
+          editorEl,
+          hostEl: host as unknown as PromptEditorApprovalElement,
+          compactForDock: callbacksRef.current.compactForDock,
+          recentFormPointerAt: callbacksRef.current.getRecentFormPointerAt?.() ?? 0,
+          onComposerFocusIntent: callbacksRef.current.onComposerFocusIntent,
+        });
+      },
       onBlur: () => callbacksRef.current.onComposerBlur?.(),
       onSubmit: () => callbacksRef.current.onSubmit(),
     });
@@ -221,6 +262,8 @@ export function useProseMirrorLifecycle({
 
   useEffect(() => {
     const handle = pmHandleRef.current;
+    const prevHasGoal = prevHasGoalRef.current;
+    prevHasGoalRef.current = currentDocSnapshot.hasGoal;
     if (!handle?.setDoc) return;
     if (latestDocSignatureFromPmRef.current === currentDocSignature) {
       latestDocSignatureFromPmRef.current = null;
@@ -228,16 +271,18 @@ export function useProseMirrorLifecycle({
     }
     latestDocSignatureFromPmRef.current = null;
     handle.setDoc(currentDocSnapshot, { silent: true });
-  }, [currentDocSignature, currentDocSnapshot]);
+    // 用户要求（2026-12-09）：通过左下角「+」菜单点击「目标」后光标必须落在「目标」标签之后（与 `/` 路径一致）。（LP-0506 按 6072e9be6 恢复）
+    if (!prevHasGoal && currentDocSnapshot.hasGoal) {
+      const targetOffset = Math.max(0, Math.min(latestCaretOffsetRef.current, currentDocSnapshot.text.length));
+      syncPromptSelectionAfterGoalBadge(handle, { plainOffset: targetOffset, forceFocus: !isDisabled });
+    } else if (!isDisabled) {
+      // 按 6072e9be6 恢复（LP-0070）：旧位置 assets/harness/features/conversation/selection.js:479,544；
+      // 切换会话并完成最终草稿（含排队编辑接替）写入 ProseMirror 后，同步触发挂起的末尾定位请求。
+      notifyPromptEndFocusSync();
+    }
+  }, [currentDocSignature, currentDocSnapshot, isDisabled]);
 
   return { pmMounted, pmHandleRef };
-}
-
-export interface InlineQuotePreviewState {
-  readonly quote: InlineQuoteChip;
-  readonly left: number;
-  readonly top: number;
-  readonly chipEl: HTMLElement;
 }
 
 /** C-06：在 ProseMirror 编辑区内绑定 4 类行内芯片点击（定时 / Skill / @file / 行内短引用预览含 `.is-previewing`）。 */
@@ -245,26 +290,32 @@ export function useProseMirrorInlineChipClicks({
   pmHostRef,
   pmMounted,
   isDisabled,
+  connected = true,
   inlineQuotes,
   onOpenScheduleDialog,
   onOpenSkillFile,
   onOpenFileMention,
+  onNotice,
 }: {
   readonly pmHostRef: React.RefObject<HTMLDivElement | null>;
   readonly pmMounted: boolean;
   readonly isDisabled: boolean;
+  readonly connected?: boolean;
   readonly inlineQuotes: readonly InlineQuoteChip[];
   readonly onOpenScheduleDialog: () => void;
   readonly onOpenSkillFile?: (path: string) => void;
   readonly onOpenFileMention?: (path: string, options?: { readonly isDir?: boolean; readonly projectId?: string }) => void;
+  readonly onNotice?: (message: string, isError?: boolean) => void;
 }) {
   const [preview, setPreview] = useState<InlineQuotePreviewState | null>(null);
   const inlineQuotesRef = useRef(inlineQuotes);
-  const handlersRef = useRef({ onOpenScheduleDialog, onOpenSkillFile, onOpenFileMention });
+  const connectedRef = useRef(connected);
+  const handlersRef = useRef({ onOpenScheduleDialog, onOpenSkillFile, onOpenFileMention, onNotice });
 
   useEffect(() => {
     inlineQuotesRef.current = inlineQuotes;
-    handlersRef.current = { onOpenScheduleDialog, onOpenSkillFile, onOpenFileMention };
+    connectedRef.current = connected;
+    handlersRef.current = { onOpenScheduleDialog, onOpenSkillFile, onOpenFileMention, onNotice };
   });
 
   const closePreview = useCallback(() => {
@@ -276,6 +327,7 @@ export function useProseMirrorInlineChipClicks({
 
   useEffect(() => {
     if (!preview) return;
+    let trackRaf = 0;
     const handleDocClick = (event: MouseEvent) => {
       const target = event.target as HTMLElement | null;
       if (target?.closest('[data-role="inline-quote-preview-popover"]')) return;
@@ -283,13 +335,57 @@ export function useProseMirrorInlineChipClicks({
       closePreview();
     };
     const handleKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") closePreview();
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        const triggerEl = preview.chipEl;
+        closePreview();
+        if (triggerEl.isConnected && typeof triggerEl.focus === "function") {
+          triggerEl.focus({ preventScroll: true });
+        }
+      }
+    };
+    // 按 6072e9be6 恢复（LP-0654）：旧位置 assets/harness/features/quotes/render.js:370-441
+    // 实时跟踪外层滚屏（含 .messages 等局部裁切容器）与窗口缩放，触发胶囊滑出可视交集立即关闭防止浮层悬空压盖。
+    const syncPositionOrClose = () => {
+      trackRaf = 0;
+      const chip = preview.chipEl;
+      if (!chip.isConnected || typeof chip.getBoundingClientRect !== "function") {
+        closePreview();
+        return;
+      }
+      const rect = chip.getBoundingClientRect();
+      const viewport = { width: window.innerWidth || 1200, height: window.innerHeight || 800 };
+      const clipRects = collectClipAncestorRects(chip);
+      if (!computeClippedTriggerVisibility(rect, clipRects, viewport)) {
+        closePreview();
+        return;
+      }
+      const nextPos = computeQuotePreviewPosition(rect, viewport);
+      setPreview(prev => (prev && prev.chipEl === chip ? { ...prev, left: nextPos.left, top: nextPos.top } : prev));
+    };
+    const onScrollOrResize = (event: Event) => {
+      if (event.type === "scroll" && typeof Node === "function" && event.target instanceof Node) {
+        const popEl = document.querySelector('[data-role="inline-quote-preview-popover"]');
+        if (popEl && popEl.contains(event.target)) return;
+      }
+      if (trackRaf) return;
+      if (typeof requestAnimationFrame === "function") {
+        trackRaf = requestAnimationFrame(syncPositionOrClose);
+      } else {
+        syncPositionOrClose();
+      }
     };
     document.addEventListener("mousedown", handleDocClick);
     document.addEventListener("keydown", handleKey);
+    window.addEventListener("resize", onScrollOrResize, { passive: true });
+    document.addEventListener("scroll", onScrollOrResize, { capture: true, passive: true });
     return () => {
+      if (trackRaf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(trackRaf);
       document.removeEventListener("mousedown", handleDocClick);
       document.removeEventListener("keydown", handleKey);
+      window.removeEventListener("resize", onScrollOrResize);
+      document.removeEventListener("scroll", onScrollOrResize, true);
     };
   }, [closePreview, preview]);
 
@@ -305,70 +401,33 @@ export function useProseMirrorInlineChipClicks({
     };
 
     const handleClick = (event: MouseEvent) => {
-      if (isDisabled || host.getAttribute("aria-disabled") === "true") return;
-      if (Math.hypot(event.clientX - downX, event.clientY - downY) > 6) return;
-      const sel = window.getSelection?.();
-      if (sel && !sel.isCollapsed) return;
-      const target = event.target as HTMLElement | null;
-      if (!target) return;
-
-      const scheduledChip = target.closest<HTMLElement>(".inline-scheduled");
-      if (scheduledChip) {
-        event.preventDefault();
-        handlersRef.current.onOpenScheduleDialog();
-        return;
-      }
-
-      const skillChip = target.closest<HTMLElement>('.inline-skill[data-skill-openable="true"]');
-      if (skillChip) {
-        const skillPath = skillChip.dataset.skillPath || "";
-        if (skillPath) {
-          event.preventDefault();
-          handlersRef.current.onOpenSkillFile?.(skillPath);
-        }
-        return;
-      }
-
-      const fileChip = target.closest<HTMLElement>('.inline-file:not([data-file-mention-unresolved="true"])');
-      if (fileChip) {
-        const filePath = fileChip.dataset.fileMentionPath || fileChip.dataset.path || "";
-        if (filePath) {
-          event.preventDefault();
-          handlersRef.current.onOpenFileMention?.(filePath, {
-            isDir: fileChip.dataset.fileMentionDir === "true",
-            projectId: fileChip.dataset.fileMentionProjectId || undefined,
+      handleProseMirrorInlineChipClick(event, {
+        host,
+        downX,
+        downY,
+        isDisabled,
+        connected: connectedRef.current,
+        inlineQuotes: inlineQuotesRef.current,
+        onOpenScheduleDialog: () => handlersRef.current.onOpenScheduleDialog(),
+        onOpenSkillFile: handlersRef.current.onOpenSkillFile,
+        onOpenFileMention: handlersRef.current.onOpenFileMention,
+        onNotice: (message, isError) => {
+          if (handlersRef.current.onNotice) handlersRef.current.onNotice(message, isError);
+          else showToast(message, { variant: isError ? "error" : "info" });
+        },
+        onToggleQuotePreview: (matched, quoteChip) => {
+          setPreview(prev => {
+            prev?.chipEl.classList.remove("is-previewing");
+            if (prev && prev.chipEl === quoteChip) return null;
+            quoteChip.classList.add("is-previewing");
+            const rect = quoteChip.getBoundingClientRect();
+            const vw = window.innerWidth || 1200;
+            const left = Math.max(8, Math.min(vw - 328, rect.left));
+            const top = Math.max(8, rect.top - 8);
+            return { quote: matched, left, top, chipEl: quoteChip };
           });
-        }
-        return;
-      }
-
-      const quoteChip = target.closest<HTMLElement>(".inline-quote");
-      if (quoteChip) {
-        event.preventDefault();
-        const quoteId = quoteChip.dataset.quoteId || quoteChip.dataset.inlineQuoteId || "";
-        const matched =
-          inlineQuotesRef.current.find(q => q.id === quoteId) ??
-          (quoteChip.textContent?.trim()
-            ? {
-                id: quoteId || "inline-quote-preview",
-                kind: (quoteChip.dataset.kind === "code" ? "code" : "message") as InlineQuoteChip["kind"],
-                text: quoteChip.dataset.quoteText || quoteChip.textContent.trim(),
-                role: quoteChip.dataset.role || undefined,
-              }
-            : null);
-        if (!matched) return;
-
-        setPreview(prev => {
-          prev?.chipEl.classList.remove("is-previewing");
-          if (prev && prev.chipEl === quoteChip) return null;
-          quoteChip.classList.add("is-previewing");
-          const rect = quoteChip.getBoundingClientRect();
-          const vw = window.innerWidth || 1200;
-          const left = Math.max(8, Math.min(vw - 328, rect.left));
-          const top = Math.max(8, rect.top - 8);
-          return { quote: matched, left, top, chipEl: quoteChip };
-        });
-      }
+        },
+      });
     };
 
     host.addEventListener("pointerdown", handlePointerDown);
@@ -413,7 +472,19 @@ export function usePromptComposerSubmission(props: PromptComposerProps) {
     deleting = false,
   } = props;
 
-  const isDisabled = disabled || deleting || !connected || capabilities.readOnly || !capabilities.canSend;
+  // 按 6072e9be6 恢复（LP-0053）：旧位置 assets/harness/features/composer/session-send-controller.js:2002-2013
+  // 同帧同步防重入锁：React prop sending 尚未重渲染前阻断同帧连点重复派发 onSubmit。
+  const submittingSyncRef = useRef(false);
+  const sendingRef = useRef(sending);
+  sendingRef.current = sending;
+  useEffect(() => {
+    if (!sending) submittingSyncRef.current = false;
+  }, [sending]);
+
+  // 按 6072e9be6 恢复（LP-0188）：旧位置 assets/harness/features/composer/composer-editor-bindings.js:384,484-490, composer-view-model.js:596-605
+  // 区分业务只读/禁用（isPromptDisabled）与硬离线（!connected）：硬离线但非业务只读时保持编辑框可编辑与软键盘焦点不踢焦，仅禁用联机发送与联机动作。
+  const isPromptDisabled = disabled || deleting || capabilities.readOnly || !capabilities.canSend;
+  const isDisabled = isPromptDisabled || !connected;
   const currentDocSnapshot = useMemo<PromptEditorDocSnapshot>(
     () => ({ text, skills, fileMentions, inlineQuotes, hasGoal: goalMode, scheduledAtMs }),
     [text, skills, fileMentions, inlineQuotes, goalMode, scheduledAtMs],
@@ -432,8 +503,14 @@ export function usePromptComposerSubmission(props: PromptComposerProps) {
   const lineCount = useMemo(() => (text ? text.split(/\r\n|\r|\n/u).length : 0), [text]);
 
   const submitCurrentPrompt = useCallback(() => {
-    if (isDisabled || sending || !hasSubmittableContent) return;
-    props.onSubmit?.({
+    if (isDisabled || sending || submittingSyncRef.current || !hasSubmittableContent) return;
+    const blockNotice = validatePromptComposerSubmission(props);
+    if (blockNotice) {
+      showToast(blockNotice.message, blockNotice.variant ? { variant: blockNotice.variant } : undefined);
+      return;
+    }
+    submittingSyncRef.current = true;
+    const result = props.onSubmit?.({
       text,
       disposition: sendDisposition,
       modelId: selectedModelId,
@@ -446,7 +523,16 @@ export function usePromptComposerSubmission(props: PromptComposerProps) {
       attachments,
       goalMode,
       scheduledAtMs,
-    });
+    }) as unknown;
+    if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+      void Promise.resolve(result).finally(() => {
+        submittingSyncRef.current = false;
+      });
+    } else {
+      queueMicrotask(() => {
+        if (!sendingRef.current) submittingSyncRef.current = false;
+      });
+    }
   }, [
     attachments,
     fileMentions,
@@ -466,24 +552,38 @@ export function usePromptComposerSubmission(props: PromptComposerProps) {
     text,
   ]);
 
-  return { isDisabled, currentDocSnapshot, currentDocSignature, sendDisposition, hasSubmittableContent, isComposerEmpty, lineCount, submitCurrentPrompt };
+  return {
+    isPromptDisabled,
+    isDisabled,
+    currentDocSnapshot,
+    currentDocSignature,
+    sendDisposition,
+    hasSubmittableContent,
+    isComposerEmpty,
+    lineCount,
+    submitCurrentPrompt,
+  };
 }
 
 export function InlineQuotePreviewPopover({
   preview,
   isDisabled,
   onClose,
+  onLocate,
   onRemove,
 }: {
   readonly preview: InlineQuotePreviewState;
   readonly isDisabled: boolean;
   readonly onClose: () => void;
+  readonly onLocate?: (quote: InlineQuoteChip) => void;
   readonly onRemove: (quoteId: string) => void;
 }) {
+  const canLocate = Boolean(onLocate && (preview.quote.sourceMessageId || preview.quote.sourceThreadId));
   return (
     <div
       role="dialog"
-      aria-label="行内引用预览"
+      // 按 6072e9be6 恢复（LP-0654）：旧位置 assets/harness/features/quotes/render.js:296-297,333-363
+      aria-label="引用内容预览"
       data-role="inline-quote-preview-popover"
       style={{ left: `${preview.left}px`, top: `${preview.top}px` }}
       className="quote-preview-popover fixed z-[350] w-[min(320px,calc(100vw-16px))] -translate-y-full overflow-hidden rounded-[12px] border border-line bg-control text-fg shadow-[0_12px_32px_rgba(0,0,0,0.18)]"
@@ -492,7 +592,7 @@ export function InlineQuotePreviewPopover({
         <span className="text-[length:var(--control-font-size-sm,12px)] font-semibold text-fg">{preview.quote.kind === "code" ? "代码引用" : "行内引用"}</span>
         <button
           type="button"
-          aria-label="关闭行内引用预览"
+          aria-label="关闭引用预览"
           onClick={onClose}
           className="quote-preview-close elves-focus-ring inline-flex h-[26px] w-[26px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-muted hover:bg-hover hover:text-fg"
         >
@@ -510,8 +610,23 @@ export function InlineQuotePreviewPopover({
         </p>
       </div>
       <div className="quote-preview-actions flex items-center justify-end gap-1.5 border-t border-menu-divider px-3 py-1.5">
-        <Button variant="text" size="sm" compact disabled={isDisabled} className="text-danger-text" onClick={() => onRemove(preview.quote.id)}>
-          移除
+        {canLocate ? (
+          <Button
+            variant="secondary"
+            size="sm"
+            compact
+            aria-label="定位到原内容位置"
+            onClick={() => {
+              onClose();
+              onLocate?.(preview.quote);
+            }}
+          >
+            <Icon name="locate" size={14} />
+            定位原内容
+          </Button>
+        ) : null}
+        <Button variant="danger" size="sm" compact aria-label="移除此引用" disabled={isDisabled} onClick={() => onRemove(preview.quote.id)}>
+          移除此引用
         </Button>
       </div>
     </div>

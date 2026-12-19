@@ -1925,6 +1925,162 @@ export function createSessionDataController({
     }
   }
 
+  function syncLoadedThreadToLiveStore(scope: any, threadId: any, latest: any): void {
+    // 立刻同步已存在的 liveStore.thread 与队列版本状态，避免等待 historyRead 期间到达无关实时事件
+    // （如 thread/tokenUsage/updated）经 pullStateFromLiveStore 用旧快照覆写刚提交的 latest。
+    const existingLive: any = scope ? getLiveThreadStore(scope, threadId) : null;
+    if (!existingLive) return;
+    if (!(existingLive.retiredQueueEpochs instanceof Set)) existingLive.retiredQueueEpochs = new Set<any>();
+    for (const retiredEpoch of state.retiredQueueEpochs || []) existingLive.retiredQueueEpochs.add(retiredEpoch);
+    const mergedLiveThread: any = { ...latest };
+    const liveVer: any = isVersionedQueueSnapshot(existingLive.queueSnapshotVersion) ? existingLive.queueSnapshotVersion : null;
+    if (state.queueSnapshotVersion) {
+      const liveQueueEval: any = evaluateQueueSnapshot({
+        currentVersion: liveVer,
+        retiredEpochs: existingLive.retiredQueueEpochs,
+        snapshot: state.queueSnapshotVersion,
+        authoritative: true,
+      });
+      if (liveQueueEval.decision === "apply") {
+        if (liveQueueEval.retireEpoch) existingLive.retiredQueueEpochs.add(liveQueueEval.retireEpoch);
+        existingLive.queueSnapshotVersion = liveQueueEval.nextVersion;
+      } else if (liveVer && existingLive.thread?.id === threadId) {
+        if (Array.isArray(existingLive.thread.queuedMessages)) mergedLiveThread.queuedMessages = existingLive.thread.queuedMessages;
+        if (Array.isArray(existingLive.thread.queuedEdits)) mergedLiveThread.queuedEdits = existingLive.thread.queuedEdits;
+        mergedLiveThread.queueEpoch = liveVer.queueEpoch;
+        mergedLiveThread.queueRevision = liveVer.queueRevision;
+      }
+    }
+    existingLive.thread = mergedLiveThread;
+  }
+
+  function reconcileAndCommitThreadRead(threadId: any, incomingLatest: any, versions: any): any {
+    let latest: any = incomingLatest;
+    const { readVer, usageVer, runtimeVer, goalVer, queueVer, compactionVer, questionVer, fastVer, readMarkVer, transcriptReadVer, requestsReadVersion } =
+      versions;
+    const readSnapshot: any = {
+      readVer,
+      usageVer,
+      runtimeVer,
+      goalVer,
+      queueVer,
+      compactionVer,
+      questionVer,
+      fastVer,
+      transcriptReadVer,
+      requestsReadVersion,
+      usageChanged: usageVer !== state.tokenUsageVersion,
+      runtimeChanged: runtimeVer !== state.statusVersion,
+      goalChanged: goalVer !== state.goalVersion,
+      queueChanged: queueVer !== state.queueVersion,
+      fastChanged: fastVer !== state.fastModeVersion,
+      questionChanged: questionVer !== state.questionVersion,
+    };
+    reconcileThreadReadSnapshot(latest, state.thread, {
+      usageChanged: readSnapshot.usageChanged,
+      notifiedTokenUsage: state.notifiedTokenUsage,
+      runtimeChanged: readSnapshot.runtimeChanged,
+      notifiedStatus: state.notifiedStatus,
+      notifiedPassiveTurnId: state.notifiedPassiveTurnId,
+      notifiedPassiveStartedAtMs: state.notifiedPassiveStartedAtMs,
+      goalChanged: readSnapshot.goalChanged,
+      notifiedGoal: state.notifiedGoal,
+      // 队列快照版本与过期判断统一由下方 mergeThreadReadQueue（唯一纯函数 evaluateQueueSnapshot）承担，
+      // 主面板与侧边面板走完全同一份规则。
+      queueChanged: false,
+      fastChanged: readSnapshot.fastChanged,
+      notifiedFastMode: state.notifiedFastMode,
+      readMarkChanged: readMarkVer !== (state.readMarkVersion ?? 0),
+    });
+    const queueReadOutcome: any = mergeThreadReadQueue(latest, queueVer);
+    if (onReconcileThread) {
+      const reconciled: any = onReconcileThread(latest, state.thread, readSnapshot);
+      if (reconciled && typeof reconciled === "object") latest = reconciled;
+    }
+    latest.compaction = normalizeCompaction(
+      compactionVer === compactionVersion ? reconcileCompaction(threadId, latest.compaction) : currentCompaction(threadId),
+    );
+    if (Array.isArray(latest.transcriptEvents)) {
+      replaceTranscriptEvents(latest.transcriptEvents, transcriptReadVer, {
+        targetMap: state.transcriptEvents,
+        versionsMap: state.itemVersions,
+      });
+    }
+    mergeBlockingRequestsRead(threadId, latest, requestsReadVersion);
+    if (readSnapshot.questionChanged && Array.isArray(state.notifiedQuestions)) {
+      replaceApprovalRequests(latest, state.notifiedQuestions, "async");
+      syncAsyncQuestionsInBlockingState(threadId, state.notifiedQuestions);
+    }
+    state.thread = latest;
+    return { latest, readSnapshot, queueReadOutcome };
+  }
+
+  function resolvePostThreadHistoryRead(scope: any, threadId: any, epoch: any, latest: any, useLiveFreshSkip: any, currentHistoryRead: any): any {
+    if (useLiveFreshSkip && !isDetachedWindow()) {
+      const currentLive: any = scope ? getLiveThreadStore(scope, threadId) : null;
+      if (currentLive) currentLive.thread = { ...latest };
+      const liveIds: any = currentLive?.turns ? [...currentLive.turns.keys()] : [];
+      const lastLiveId: any = liveIds.at(-1) || null;
+      const currentRealIds: any = [...state.turns.keys()].filter((turnId: any) => !turnId.startsWith("remote-confirmed-turn:"));
+      const lastLiveIndex: any = lastLiveId ? currentRealIds.indexOf(lastLiveId) : -1;
+      const addedTurns: any =
+        lastLiveIndex >= 0
+          ? currentRealIds.slice(lastLiveIndex + 1).length
+          : currentLive
+            ? currentRealIds.filter((turnId: any) => !currentLive.turns?.has(turnId)).length
+            : 0;
+      const effectiveStore: any = currentLive
+        ? {
+            ...currentLive,
+            turns: state.turns,
+            knownTurnCount: Number.isInteger(currentLive.knownTurnCount) ? currentLive.knownTurnCount + addedTurns : currentLive.knownTurnCount,
+          }
+        : null;
+      const matched: any = liveThreadMatchesFingerprint(effectiveStore, latest);
+      if (matched !== true || currentLive?.syncState !== "live") {
+        // 补拉前必须开启 transcriptChecking 并中止在途上翻旧页请求，
+        // 确保历史合并清理断层旧缓存并重设 nextCursor，不被过期分页结果覆盖。
+        dispatchLifecycle({ type: "MARK_STALE" });
+        if (state.historyLoadingOlder || state.historyLoadingTurnId != null) abortHistoryRead();
+        return fetchSessionHistory(false, null, { expectedEpoch: epoch });
+      }
+      return currentHistoryRead;
+    }
+    if (!currentHistoryRead && !isDetachedWindow()) {
+      return fetchSessionHistory(false, null, { expectedEpoch: epoch });
+    }
+    return currentHistoryRead;
+  }
+
+  function finalizeAfterThreadAndHistory(request: any, currentCheck: any, canFinalizeExpired: any, latest: any, threadId: any, epoch: any, readVer: any): void {
+    if (onAfterThreadAndHistory) {
+      onAfterThreadAndHistory(latest, { threadId, epoch, readVer, isCurrent: () => isForegroundReadCurrent(request, currentCheck) || canFinalizeExpired });
+      return;
+    }
+    if (
+      (isForegroundReadCurrent(request, currentCheck) || canFinalizeExpired) &&
+      isVisible() &&
+      !document.hidden &&
+      writableMode &&
+      state.historyInitialized &&
+      !state.historyError &&
+      !state.transcriptChecking &&
+      !isActiveThread()
+    ) {
+      // 仅在存在未读且属于首次打开/切入标签，或用户贴底阅读时提交已读（含首次打开已退订/过期临时侧边消蓝点）；
+      // 禁止常规 2 秒轮询无条件刷 POST /api/action/markRead 或消除上翻历史后的新未读提示。
+      if (state.thread?.hasUnreadTurn === true) {
+        const explicitOpen: any = pendingOpenRead;
+        pendingOpenRead = false;
+        if (explicitOpen || state.followMessages) {
+          onMarkVisibleRead?.(explicitOpen);
+        }
+      } else {
+        pendingOpenRead = false;
+      }
+    }
+  }
+
   async function reloadSessionThread({
     allowMissingCheck = false,
     skipInitialHistoryIfFresh = false,
@@ -1981,17 +2137,20 @@ export function createSessionDataController({
         firstRun = false;
         if (!isForegroundReadCurrent(request, currentCheck)) return;
         request.again = false;
-        const readVer: any = ++state.threadReadVersion;
-        const usageVer: any = state.tokenUsageVersion;
-        const runtimeVer: any = state.statusVersion;
-        const goalVer: any = state.goalVersion;
-        const queueVer: any = state.queueVersion;
-        const compactionVer: any = compactionVersion;
-        const questionVer: any = state.questionVersion;
-        const fastVer: any = state.fastModeVersion;
-        const readMarkVer: any = state.readMarkVersion ?? 0;
-        const transcriptReadVer: any = state.messageVersion;
-        const requestsReadVersion: any = blockingRequestState(threadId).generation;
+        const versions: any = {
+          readVer: ++state.threadReadVersion,
+          usageVer: state.tokenUsageVersion,
+          runtimeVer: state.statusVersion,
+          goalVer: state.goalVersion,
+          queueVer: state.queueVersion,
+          compactionVer: compactionVersion,
+          questionVer: state.questionVersion,
+          fastVer: state.fastModeVersion,
+          readMarkVer: state.readMarkVersion ?? 0,
+          transcriptReadVer: state.messageVersion,
+          requestsReadVersion: blockingRequestState(threadId).generation,
+        };
+        const { readVer, questionVer } = versions;
         const useLiveFreshSkip: any = request.skipInitialHistoryIfFresh && state.historyInitialized && !state.transcriptChecking;
         const skipHistoryForDetached: any = isDetachedWindow();
         // 缺失重查期间先等待 /api/read/thread 确认会话有效，再启动历史读取，
@@ -2052,87 +2211,9 @@ export function createSessionDataController({
           if (paneMode === "main") throw new Error("会话返回内容与当前会话不一致");
           return;
         }
-        const readSnapshot: any = {
-          readVer,
-          usageVer,
-          runtimeVer,
-          goalVer,
-          queueVer,
-          compactionVer,
-          questionVer,
-          fastVer,
-          transcriptReadVer,
-          requestsReadVersion,
-          usageChanged: usageVer !== state.tokenUsageVersion,
-          runtimeChanged: runtimeVer !== state.statusVersion,
-          goalChanged: goalVer !== state.goalVersion,
-          queueChanged: queueVer !== state.queueVersion,
-          fastChanged: fastVer !== state.fastModeVersion,
-          questionChanged: questionVer !== state.questionVersion,
-        };
-        reconcileThreadReadSnapshot(latest, state.thread, {
-          usageChanged: readSnapshot.usageChanged,
-          notifiedTokenUsage: state.notifiedTokenUsage,
-          runtimeChanged: readSnapshot.runtimeChanged,
-          notifiedStatus: state.notifiedStatus,
-          notifiedPassiveTurnId: state.notifiedPassiveTurnId,
-          notifiedPassiveStartedAtMs: state.notifiedPassiveStartedAtMs,
-          goalChanged: readSnapshot.goalChanged,
-          notifiedGoal: state.notifiedGoal,
-          // 队列快照版本与过期判断统一由下方 mergeThreadReadQueue（唯一纯函数 evaluateQueueSnapshot）承担，
-          // 主面板与侧边面板走完全同一份规则。
-          queueChanged: false,
-          fastChanged: readSnapshot.fastChanged,
-          notifiedFastMode: state.notifiedFastMode,
-          readMarkChanged: readMarkVer !== (state.readMarkVersion ?? 0),
-        });
-        const queueReadOutcome: any = mergeThreadReadQueue(latest, queueVer);
-        if (onReconcileThread) {
-          const reconciled: any = onReconcileThread(latest, state.thread, readSnapshot);
-          if (reconciled && typeof reconciled === "object") latest = reconciled;
-        }
-        latest.compaction = normalizeCompaction(
-          compactionVer === compactionVersion ? reconcileCompaction(threadId, latest.compaction) : currentCompaction(threadId),
-        );
-        if (Array.isArray(latest.transcriptEvents)) {
-          replaceTranscriptEvents(latest.transcriptEvents, transcriptReadVer, {
-            targetMap: state.transcriptEvents,
-            versionsMap: state.itemVersions,
-          });
-        }
-        mergeBlockingRequestsRead(threadId, latest, requestsReadVersion);
-        if (readSnapshot.questionChanged && Array.isArray(state.notifiedQuestions)) {
-          replaceApprovalRequests(latest, state.notifiedQuestions, "async");
-          syncAsyncQuestionsInBlockingState(threadId, state.notifiedQuestions);
-        }
-        state.thread = latest;
-        // 立刻同步已存在的 liveStore.thread 与队列版本状态，避免等待 historyRead 期间到达无关实时事件
-        // （如 thread/tokenUsage/updated）经 pullStateFromLiveStore 用旧快照覆写刚提交的 latest。
-        const existingLive: any = scope ? getLiveThreadStore(scope, threadId) : null;
-        if (existingLive) {
-          if (!(existingLive.retiredQueueEpochs instanceof Set)) existingLive.retiredQueueEpochs = new Set<any>();
-          for (const epoch of state.retiredQueueEpochs || []) existingLive.retiredQueueEpochs.add(epoch);
-          const mergedLiveThread: any = { ...latest };
-          const liveVer: any = isVersionedQueueSnapshot(existingLive.queueSnapshotVersion) ? existingLive.queueSnapshotVersion : null;
-          if (state.queueSnapshotVersion) {
-            const liveQueueEval: any = evaluateQueueSnapshot({
-              currentVersion: liveVer,
-              retiredEpochs: existingLive.retiredQueueEpochs,
-              snapshot: state.queueSnapshotVersion,
-              authoritative: true,
-            });
-            if (liveQueueEval.decision === "apply") {
-              if (liveQueueEval.retireEpoch) existingLive.retiredQueueEpochs.add(liveQueueEval.retireEpoch);
-              existingLive.queueSnapshotVersion = liveQueueEval.nextVersion;
-            } else if (liveVer && existingLive.thread?.id === threadId) {
-              if (Array.isArray(existingLive.thread.queuedMessages)) mergedLiveThread.queuedMessages = existingLive.thread.queuedMessages;
-              if (Array.isArray(existingLive.thread.queuedEdits)) mergedLiveThread.queuedEdits = existingLive.thread.queuedEdits;
-              mergedLiveThread.queueEpoch = liveVer.queueEpoch;
-              mergedLiveThread.queueRevision = liveVer.queueRevision;
-            }
-          }
-          existingLive.thread = mergedLiveThread;
-        }
+        const { latest: committedLatest, readSnapshot, queueReadOutcome } = reconcileAndCommitThreadRead(threadId, latest, versions);
+        latest = committedLatest;
+        syncLoadedThreadToLiveStore(scope, threadId, latest);
         if (queueReadOutcome.needsReload) {
           void reloadPaneQueue().catch((error: any) => onQueueReloadError?.(error, "队列正在重新核对"));
         }
@@ -2165,37 +2246,7 @@ export function createSessionDataController({
         });
         onSyncTabState?.();
         onSyncPresence?.();
-        if (useLiveFreshSkip && !isDetachedWindow()) {
-          const currentLive: any = scope ? getLiveThreadStore(scope, threadId) : null;
-          if (currentLive) currentLive.thread = { ...latest };
-          const liveIds: any = currentLive?.turns ? [...currentLive.turns.keys()] : [];
-          const lastLiveId: any = liveIds.at(-1) || null;
-          const currentRealIds: any = [...state.turns.keys()].filter((turnId: any) => !turnId.startsWith("remote-confirmed-turn:"));
-          const lastLiveIndex: any = lastLiveId ? currentRealIds.indexOf(lastLiveId) : -1;
-          const addedTurns: any =
-            lastLiveIndex >= 0
-              ? currentRealIds.slice(lastLiveIndex + 1).length
-              : currentLive
-                ? currentRealIds.filter((turnId: any) => !currentLive.turns?.has(turnId)).length
-                : 0;
-          const effectiveStore: any = currentLive
-            ? {
-                ...currentLive,
-                turns: state.turns,
-                knownTurnCount: Number.isInteger(currentLive.knownTurnCount) ? currentLive.knownTurnCount + addedTurns : currentLive.knownTurnCount,
-              }
-            : null;
-          const matched: any = liveThreadMatchesFingerprint(effectiveStore, latest);
-          if (matched !== true || currentLive?.syncState !== "live") {
-            // 补拉前必须开启 transcriptChecking 并中止在途上翻旧页请求，
-            // 确保历史合并清理断层旧缓存并重设 nextCursor，不被过期分页结果覆盖。
-            dispatchLifecycle({ type: "MARK_STALE" });
-            if (state.historyLoadingOlder || state.historyLoadingTurnId != null) abortHistoryRead();
-            historyRead = fetchSessionHistory(false, null, { expectedEpoch: epoch });
-          }
-        } else if (!historyRead && !isDetachedWindow()) {
-          historyRead = fetchSessionHistory(false, null, { expectedEpoch: epoch });
-        }
+        historyRead = resolvePostThreadHistoryRead(scope, threadId, epoch, latest, useLiveFreshSkip, historyRead);
         await historyRead;
         // 仅豁免刚由本轮首读切入 expired/idle_released 的 !blockedByEnded，完整保留 isForegroundReadCurrent() 其余 6 项守卫
         // 与 readVer 代次一致性，防止中途退订中止、面板隐藏、切页或换网后逃逸提交 syncLiveStore / markRead。
@@ -2215,30 +2266,7 @@ export function createSessionDataController({
         if (!isForegroundReadCurrent(request, currentCheck) && !canFinalizeExpired) return;
         syncLiveStore({ broadcast: true });
         if (isDetachedWindow()) continue;
-        if (onAfterThreadAndHistory) {
-          onAfterThreadAndHistory(latest, { threadId, epoch, readVer, isCurrent: () => isForegroundReadCurrent(request, currentCheck) || canFinalizeExpired });
-        } else if (
-          (isForegroundReadCurrent(request, currentCheck) || canFinalizeExpired) &&
-          isVisible() &&
-          !document.hidden &&
-          writableMode &&
-          state.historyInitialized &&
-          !state.historyError &&
-          !state.transcriptChecking &&
-          !isActiveThread()
-        ) {
-          // 仅在存在未读且属于首次打开/切入标签，或用户贴底阅读时提交已读（含首次打开已退订/过期临时侧边消蓝点）；
-          // 禁止常规 2 秒轮询无条件刷 POST /api/action/markRead 或消除上翻历史后的新未读提示。
-          if (state.thread?.hasUnreadTurn === true) {
-            const explicitOpen: any = pendingOpenRead;
-            pendingOpenRead = false;
-            if (explicitOpen || state.followMessages) {
-              onMarkVisibleRead?.(explicitOpen);
-            }
-          } else {
-            pendingOpenRead = false;
-          }
-        }
+        finalizeAfterThreadAndHistory(request, currentCheck, canFinalizeExpired, latest, threadId, epoch, readVer);
       } while (request.again && isForegroundReadCurrent(request, currentCheck));
     })();
     threadRequest = request;

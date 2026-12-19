@@ -1,5 +1,5 @@
 import { utf8ByteLength } from "../../../../../assets/harness/core/object-capabilities.js";
-import { sessionStatusPresentation } from "../../../../../assets/harness/session-status.js";
+import { sessionAttentionState, sessionStatusPresentation } from "../../../../../assets/harness/session-status.js";
 import { displayWorkspaceName, displayWorkspacePath, estimateJsonByteSize, formatDurationCompact, normalizeReaderPath } from "./readerModels";
 import type {
   ReaderChangeEntry,
@@ -302,20 +302,21 @@ export function formatGitBranchLabel(git: ReaderGitBranchInfo | null | undefined
 }
 
 /**
- * 按 v0.1.3 基线还原（UIP-0346）：生成变更列表搜索框下方的仓库与变更计数汇总文案（如「2 个仓库 · 1 项变更」），
- * 告警说明仍交由下方保留的 UIP-0353 告警横条展示，不重复拼接。
+ * 按 6072e9be6 恢复（LP-0777）：旧位置 assets/harness/session-tools/changes-protocol.js:237-244，
+ * 完整还原多仓库截断（部分数据未完整读取。）、单仓库截断（变更较多，仅显示部分文件。）与空变更提示（当前项目没有未提交变更。）。
  */
 export function formatChangesSummaryLine(entries: ReadonlyArray<ReaderChangeEntry>, meta?: Omit<ReaderChangesPayload, "files"> | null): string {
   if (meta?.repositories) {
     if (meta.repositories.length === 0) {
-      return meta.message ? "" : "当前项目未发现 Git 仓库。";
+      return meta.message || "当前项目未发现 Git 仓库。";
     }
-    return `${meta.repositories.length} 个仓库 · ${entries.length} 项变更`;
+    const count = `${meta.repositories.length} 个仓库 · ${entries.length} 项变更`;
+    return meta.truncated ? `${count}\n${meta.message || "部分数据未完整读取。"}` : count;
   }
-  if (entries.length > 0) {
-    return `${entries.length} 项变更`;
+  if (meta?.truncated) {
+    return "变更较多，仅显示部分文件。";
   }
-  return "";
+  return entries.length > 0 ? `${entries.length} 项变更` : "当前项目没有未提交变更。";
 }
 
 /**
@@ -370,13 +371,15 @@ export function groupChangesByRepository(
   meta?: Omit<ReaderChangesPayload, "files"> | null,
   filterQuery = "",
 ): ReadonlyArray<ChangesRepositoryGroup> {
-  const needle = filterQuery.trim().toLowerCase();
+  // 按 6072e9be6 恢复（LP-0782）：旧位置 assets/harness/session-tools/changes-views.js:150-152，
+  // 同时对 WSL/DrvFS 还原后的展示路径、oldPath 展示路径与原始路径执行不区分大小写匹配。
+  const needle = filterQuery.trim().toLocaleLowerCase();
   const visible = needle
     ? entries.filter(item => {
-        const pathMatch = item.path.toLowerCase().includes(needle);
-        const oldMatch = item.oldPath ? item.oldPath.toLowerCase().includes(needle) : false;
-        const repoMatch = item.repository ? item.repository.toLowerCase().includes(needle) : false;
-        return pathMatch || oldMatch || repoMatch;
+        const displayedItemPath = displayWorkspacePath(item.repository ? `${item.repository}/${item.path}` : item.path);
+        const displayedOldPath = item.oldPath ? displayWorkspacePath(item.oldPath) : "";
+        const haystack = `${displayedItemPath} ${displayedOldPath} ${item.path} ${item.oldPath ?? ""} ${item.repository ?? ""}`.toLocaleLowerCase();
+        return haystack.includes(needle);
       })
     : entries;
 
@@ -401,15 +404,14 @@ export function groupChangesByRepository(
           return [...inferred.values()];
         })();
 
-  const useRepoHeader =
-    declaredRepos.length > 1 ||
-    declaredRepos.some(repo => Boolean(repo.path || repo.error || repo.git?.branch || repo.git?.head || repo.git?.detachedHead || repo.git?.unavailable));
-
   const groups: ChangesRepositoryGroup[] = [];
   for (const repo of declaredRepos) {
     const normalizedRepoPath = normalizeReaderPath(repo.path);
     const repoFiles = visible.filter(item => normalizeReaderPath(item.repository) === normalizedRepoPath);
     if (repoFiles.length === 0 && !repo.error) continue;
+    // 按 6072e9be6 恢复（LP-0782）：旧位置 assets/harness/session-tools/changes-views.js:161，
+    // 仅在多仓库、子目录仓库或存在仓库错误时展示仓库分组头，单根无错仓库不重复套一层折叠头。
+    const useRepoHeader = Boolean(declaredRepos.length > 1 || normalizedRepoPath || repo.error);
 
     const bucket = new Map<string, ReaderChangeEntry[]>();
     let additions = 0;
@@ -654,6 +656,8 @@ export interface SideSessionMenuSnapshot {
   readonly completedSubagentCount: number;
   readonly sideThreads: ReadonlyArray<ReaderSideSessionData>;
   readonly backgroundTasks?: ReadonlyArray<ReaderBackgroundTaskItem>;
+  /** 按 6072e9be6 恢复（LP-0771）：兼容旧 Claude 宿主仅返回数量摘要字符串的只读非交互展示。 */
+  readonly backgroundTasksSummary?: string | null;
   readonly subagentsComplete?: boolean;
   readonly subagentsLoading?: boolean;
   readonly subagentsStale?: boolean;
@@ -661,6 +665,8 @@ export interface SideSessionMenuSnapshot {
   readonly sideThreadsComplete?: boolean;
   readonly sideThreadsError?: string | null;
   readonly canCreateSideThread?: boolean;
+  /** 按 6072e9be6 恢复（LP-0768）：无缓存时关联会话刷新失败在菜单底部展示「相关会话读取失败，请重新打开菜单」。 */
+  readonly loadErrorMessage?: string | null;
   readonly loadedAtMs: number;
 }
 
@@ -670,10 +676,11 @@ export interface SideSessionMenuSnapshot {
  * - subagentsError 且返回空数组时，仅在旧快照实际有条目时保留旧快照与旧 loadedAtMs 并标记 subagentsStale=true。
  */
 export function mergeSideSessionMenuSnapshot(previous: SideSessionMenuSnapshot | null | undefined, incoming: SideSessionMenuSnapshot): SideSessionMenuSnapshot {
+  const effectivePrevious = previous?.loadErrorMessage ? null : previous;
   let nextSideThreads = incoming.sideThreads;
-  if (incoming.sideThreadsComplete === false && previous) {
+  if (incoming.sideThreadsComplete === false && effectivePrevious) {
     const existingIds = new Set(incoming.sideThreads.map(item => item.threadId));
-    const preserved = previous.sideThreads.filter(item => item.ephemeral === false && !existingIds.has(item.threadId));
+    const preserved = effectivePrevious.sideThreads.filter(item => item.ephemeral === false && !existingIds.has(item.threadId));
     if (preserved.length > 0) {
       nextSideThreads = [...incoming.sideThreads, ...preserved];
     }
@@ -687,16 +694,16 @@ export function mergeSideSessionMenuSnapshot(previous: SideSessionMenuSnapshot |
 
   if (
     incoming.subagentsError &&
-    previous &&
-    (previous.subagents.length > 0 || previous.completedSubagentCount > 0) &&
+    effectivePrevious &&
+    (effectivePrevious.subagents.length > 0 || effectivePrevious.completedSubagentCount > 0) &&
     incoming.subagents.length === 0 &&
     incoming.completedSubagentCount === 0
   ) {
-    nextSubagents = previous.subagents;
-    nextCompleted = previous.completedSubagents;
-    nextCompletedCount = previous.completedSubagentCount;
+    nextSubagents = effectivePrevious.subagents;
+    nextCompleted = effectivePrevious.completedSubagents;
+    nextCompletedCount = effectivePrevious.completedSubagentCount;
     nextStale = true;
-    nextLoadedAtMs = previous.loadedAtMs;
+    nextLoadedAtMs = effectivePrevious.loadedAtMs;
   }
 
   return {
@@ -706,6 +713,7 @@ export function mergeSideSessionMenuSnapshot(previous: SideSessionMenuSnapshot |
     completedSubagents: nextCompleted,
     completedSubagentCount: nextCompletedCount,
     subagentsStale: nextStale,
+    loadErrorMessage: incoming.loadErrorMessage ?? null,
     loadedAtMs: nextLoadedAtMs,
   };
 }
@@ -861,3 +869,31 @@ export function resolveSideThreadStatusBadge(item: ReaderSideSessionData): {
     tone: "neutral",
   };
 }
+
+// 按 6072e9be6 恢复（LP-0068）：旧位置 scripts/harness-ui-state/08-reconnect-side-drafts.case.mjs:4989-5020
+// 同文档侧边面板执行判断沿用原生状态与等待判断，排队占位、pending 与等待审批/提问均不显示执行中。
+export function isSideThreadNativeRunning(
+  thread: Readonly<{ readonly status?: unknown; readonly sideThreadClosed?: boolean; readonly [key: string]: unknown }> | null | undefined,
+  connected = true,
+): boolean {
+  if (!connected || !thread || thread.sideThreadClosed === true) return false;
+  const rawStatus = thread.status as string | { readonly status?: string | { readonly type?: string }; readonly type?: string } | undefined;
+  const nestedStatus = typeof rawStatus === "object" && rawStatus !== null ? (rawStatus.status ?? rawStatus) : rawStatus;
+  const statusType = typeof nestedStatus === "string" ? nestedStatus : typeof nestedStatus === "object" && nestedStatus !== null ? nestedStatus.type : "";
+  const attention = sessionAttentionState(thread as Parameters<typeof sessionAttentionState>[0]);
+  return ["active", "inProgress", "running"].includes(String(statusType ?? "")) && attention !== "waiting";
+}
+
+// 按 6072e9be6 恢复（LP-0797）：旧位置 assets/harness/task-views.js:340-346；
+// 初始子标签按有内容优先级自动选 output -> summary -> command -> output，且 summary 与 output 相同时不重复切到 summary。
+export function resolveInitialTaskDetailSubTab(
+  task: Pick<ReaderBackgroundTaskItem, "output" | "summary" | "command"> | null | undefined,
+): "output" | "command" | "summary" {
+  if (!task) return "output";
+  if (typeof task.output === "string" && task.output.length > 0) return "output";
+  if (typeof task.summary === "string" && task.summary.length > 0 && task.summary !== task.output) return "summary";
+  if (typeof task.command === "string" && task.command.length > 0) return "command";
+  return "output";
+}
+
+export * from "./readerInteractionModels";

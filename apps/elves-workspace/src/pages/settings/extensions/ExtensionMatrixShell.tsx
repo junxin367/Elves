@@ -143,6 +143,8 @@ const PILL_OFF = "border-line bg-composer text-fg-secondary hover:enabled:bg-com
 const PILL_CLS =
   "elves-focus-ring inline-flex h-[30px] shrink-0 items-center justify-center gap-[5px] rounded-[var(--radius-control,8px)] px-2 cursor-pointer select-none touch-manipulation transition-[background-color,border-color,color] duration-150 disabled:opacity-45 disabled:cursor-not-allowed";
 
+// 按 6072e9be6 恢复（LP-0724 / LP-0717 / LP-0718）：旧位置 assets/harness/features/settings/skills-settings.js:46-127、mcp-settings.js:62-135；
+// 区分 MCP 与 Skills 各自的规则说明 aria-label、搜索 aria-label、只读导入/添加提示、只读/冲突回退提示、冲突编辑提示、0 实例/0 条目计数与无匹配标题。
 const KIND_SPEC = {
   mcp: {
     title: "MCP",
@@ -161,6 +163,19 @@ const KIND_SPEC = {
     changeKey: "mcpChanged" as const,
     dCap: "desktopMcpManagement" as const,
     uCap: "unifiedMcp" as const,
+    infoAriaLabel: "MCP 同步规则说明",
+    searchAriaLabel: "搜索 MCP 服务",
+    importReadOnlyTitle: "只读访问无法导入配置",
+    addReadOnlyTitle: "只读访问无法添加 MCP",
+    readOnlyBadgeTipText: "当前仅可查看各实例同步状态，无法新增、编辑或切换开关。",
+    conflictBadgeDefaultTipText: "原生配置文件已在外部修改，请点击底部「重新读取」核对。",
+    footerConflictFallback: "实例原生配置文件已在外部变化，已暂停写入，请点击右侧「重新读取」核对。",
+    busySpinnerLabel: "正在同步",
+    editConflictTip: "请先重新读取核对配置",
+    noInstancesCountLabel: "0 个实例",
+    zeroItemsCountLabel: "0 个 MCP",
+    noResultsTitle: "没有匹配的 MCP 服务",
+    importDotAriaLabel: (count: number) => `发现 ${count} 个未纳管的 MCP`,
   },
   skill: {
     title: "Skills",
@@ -179,6 +194,19 @@ const KIND_SPEC = {
     changeKey: "skillsChanged" as const,
     dCap: "desktopSkillsManagement" as const,
     uCap: "unifiedSkills" as const,
+    infoAriaLabel: "Skills 统一管理规则说明",
+    searchAriaLabel: "搜索 Skills",
+    importReadOnlyTitle: "只读访问无法导入",
+    addReadOnlyTitle: "只读访问无法添加",
+    readOnlyBadgeTipText: "当前仅可查看各实例 Skills 同步状态，无法新增、编辑或切换开关。",
+    conflictBadgeDefaultTipText: "实例 Skills 目录已在外部修改，请点击底部「重新读取」核对。",
+    footerConflictFallback: "实例 Skills 目录已在外部变化，已暂停写入，请点击右侧「重新读取」核对。",
+    busySpinnerLabel: "正在更新开关状态",
+    editConflictTip: "请先重新读取核对目录",
+    noInstancesCountLabel: "0 个 Skill",
+    zeroItemsCountLabel: "0 个 Skill",
+    noResultsTitle: "没有匹配的 Skill",
+    importDotAriaLabel: (count: number) => `发现 ${count} 个未纳管或存在差异的 Skill`,
   },
 } as const;
 
@@ -552,7 +580,7 @@ function RowTitle({ row, view, isMobile }: { row: PreparedRow; view: MatrixViewP
 function RowActions({ row, view }: { row: PreparedRow; view: MatrixViewProps }) {
   const spec = KIND_SPEC[view.config.kind];
   const locked = view.readOnly || view.conflictPending;
-  const tip = view.readOnly ? "只读访问无法编辑" : view.conflictPending ? `请先重新读取核对${spec.noun}` : spec.edit;
+  const tip = view.readOnly ? "只读访问无法编辑" : view.conflictPending ? spec.editConflictTip : spec.edit;
   // 用户要求（2026-12-10）：MCP 与 Skills 行级更多操作菜单均同时提供「在全部实例开启」与「从全部实例关闭」，
   // 仅作用于当前在线且未处于目标状态的实例，无待切换在线实例时置灰。
   const toEnable = bulkToggleTargetInstances(row.item, view.instances, true);
@@ -770,7 +798,7 @@ function MatrixDesktopTable({ view }: { view: MatrixViewProps }) {
                     <CellTip row={row} inst={inst} view={view}>
                       <span className="inline-flex h-8 w-8 items-center justify-center">
                         {busy ? (
-                          <Spinner size={16} aria-label="正在同步" className="text-status-active" />
+                          <Spinner size={16} aria-label={spec.busySpinnerLabel} className="text-status-active" />
                         ) : (
                           <Checkbox
                             checked={checked}
@@ -844,7 +872,7 @@ function MatrixMobileCards({ view }: { view: MatrixViewProps }) {
                         className={cn("border", PILL_CLS, checked ? PILL_ON : PILL_OFF)}
                       >
                         {busy ? (
-                          <Spinner size={14} className="text-status-active" />
+                          <Spinner size={14} aria-label={KIND_SPEC[view.config.kind].busySpinnerLabel} className="text-status-active" />
                         ) : (
                           <span
                             aria-hidden="true"
@@ -1296,7 +1324,7 @@ function MatrixCardBody({
       <StateBlock
         kind="no-results"
         className="border-0 rounded-none"
-        title={`没有匹配的 ${spec.unit}`}
+        title={spec.noResultsTitle}
         description="当前关键词或状态筛选未匹配到结果，请修改条件或清除筛选。"
         actions={
           <Button variant="secondary" size="sm" onClick={onResetFilter}>
@@ -1346,16 +1374,13 @@ function buildExtensionMatrixChrome(params: {
     filter,
   } = params;
   const statusBadge = isReadOnly ? (
-    <Tooltip delay={350} content={<RichTooltipContent title="只读访问" text={`当前仅可查看各实例 ${spec.title} 同步状态，无法新增、编辑或切换开关。`} />}>
+    <Tooltip delay={350} content={<RichTooltipContent title="只读访问" text={spec.readOnlyBadgeTipText} />}>
       <Badge variant="warning" size="sm">
         只读
       </Badge>
     </Tooltip>
   ) : conflict ? (
-    <Tooltip
-      delay={350}
-      content={<RichTooltipContent title={`外部${spec.noun}已变化`} text={conflict.message || `实例${spec.noun}已在外部修改，请点击底部「重新读取」核对。`} />}
-    >
+    <Tooltip delay={350} content={<RichTooltipContent title={`外部${spec.noun}已变化`} text={conflict.message || spec.conflictBadgeDefaultTipText} />}>
       <Badge variant="warning" size="sm" dot>
         {spec.badge}
       </Badge>
@@ -1371,15 +1396,17 @@ function buildExtensionMatrixChrome(params: {
     ? ""
     : hasError
       ? "读取失败"
-      : !instancesLength || !itemsLength
-        ? `0 个${spec.unit}`
-        : query.trim() || filter !== "all"
-          ? `匹配 ${rowsLength} / ${itemsLength} 个 ${spec.unit}`
-          : `${itemsLength} 个 ${spec.unit}`;
+      : !instancesLength
+        ? spec.noInstancesCountLabel
+        : !itemsLength
+          ? spec.zeroItemsCountLabel
+          : query.trim() || filter !== "all"
+            ? `匹配 ${rowsLength} / ${itemsLength} 个 ${spec.unit}`
+            : `${itemsLength} 个 ${spec.unit}`;
   const footerStatus = loadingInitial ? null : conflict ? (
     <span className="inline-flex items-center gap-1.5 text-warning-text">
       <Icon name="alertTriangle" size={16} className="shrink-0" />
-      <span>{conflict.message || `实例${spec.noun}已在外部变化，已暂停写入，请点击右侧「重新读取」核对。`}</span>
+      <span>{conflict.message || spec.footerConflictFallback}</span>
     </span>
   ) : showImportDot ? (
     <span className="inline-flex items-center gap-1.5 text-info">
@@ -1454,7 +1481,9 @@ export function ExtensionMatrixShell({
   };
   const openCreate = () => guardOpen(() => onOpenCreate(makeCtx(), { instances, existingIds: new Set(items.map(i => i.id)) }));
   const openImport = () => guardOpen(() => onOpenImport(makeCtx(), { discovered, instances }));
-  const lockTip = isReadOnly ? "只读访问无法修改" : conflictPending ? `外部${spec.noun}已变化，请先点击底部「重新读取」核对` : undefined;
+  const conflictActionTip = conflictPending ? `外部${spec.noun}已变化，请先点击底部「重新读取」核对` : undefined;
+  const importLockTip = isReadOnly ? spec.importReadOnlyTitle : conflictActionTip;
+  const addLockTip = isReadOnly ? spec.addReadOnlyTitle : conflictActionTip;
   const { statusBadge, countText, footerStatus } = buildExtensionMatrixChrome({
     spec,
     config,
@@ -1505,7 +1534,7 @@ export function ExtensionMatrixShell({
             <Tooltip delay={350} pinOnClick content={<RichTooltipContent title={config.infoTipTitle} text={config.infoTipText} />}>
               <button
                 type="button"
-                aria-label={`${spec.title} 同步规则说明`}
+                aria-label={spec.infoAriaLabel}
                 className="elves-focus-ring inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full border-0 bg-transparent p-0 text-muted cursor-pointer hover:text-fg"
               >
                 <Icon name="info" size={15} />
@@ -1525,7 +1554,7 @@ export function ExtensionMatrixShell({
                 className="max-[760px]:w-full"
                 leadingIcon={<ExtensionGlyph name="download" size="1em" />}
                 disabled={disableActions}
-                title={lockTip}
+                title={importLockTip}
                 onClick={openImport}
               >
                 从实例导入
@@ -1533,7 +1562,7 @@ export function ExtensionMatrixShell({
               {showImportDot ? (
                 /* 对齐线上基线 .mcp-button-dot：未纳管数量角标使用主题强调蓝（bg-accent-solid），不使用危险红。 */
                 <span
-                  aria-label={`发现 ${discovered.length} 个未纳管的 ${spec.unit}`}
+                  aria-label={spec.importDotAriaLabel(discovered.length)}
                   className={cn(
                     "pointer-events-none absolute -top-1.5 -right-1 inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full border-2 border-bg bg-accent-solid px-1 font-semibold leading-none text-on-accent tabular-nums",
                     FS_XS,
@@ -1549,7 +1578,7 @@ export function ExtensionMatrixShell({
               className="max-[760px]:w-full"
               leadingIcon={<Icon name="plus" size="1em" />}
               disabled={disableActions}
-              title={lockTip}
+              title={addLockTip}
               onClick={openCreate}
             >
               {spec.add}
@@ -1566,7 +1595,7 @@ export function ExtensionMatrixShell({
               size="md"
               disabled={loadingInitial || hasError}
               placeholder={isRemote && config.searchRemotePlaceholder ? config.searchRemotePlaceholder : config.searchPlaceholder}
-              aria-label={`搜索 ${spec.title}`}
+              aria-label={spec.searchAriaLabel}
               clearLabel={`清除 ${spec.title} 搜索`}
               value={query}
               onValueChange={setQuery}

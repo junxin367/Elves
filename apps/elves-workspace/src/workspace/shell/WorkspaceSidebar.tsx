@@ -6,6 +6,7 @@ import {
   type ContextMenuItem,
   type ContextMenuPoint,
   Icon,
+  type IconName,
   MENU_EXIT_DURATION_MS,
   MOTION_ENTER_FALLBACK_MS,
   MOTION_EXIT_FALLBACK_MS,
@@ -25,6 +26,8 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+  type Ref,
   type RefObject,
   useCallback,
   useEffect,
@@ -41,17 +44,29 @@ import {
   type VirtualSidebarProjectGroup,
   VirtualizedSidebarList,
 } from "../../engines/virtual/index";
+import { type PressFreezeGate, createPressFreezeGate } from "../../engines/virtual/sidebarTree";
 import type { WorkspaceInstanceSummary } from "../../stores/sessionStore";
+import { validRelatedThreadId } from "../../protocol/session/capabilities";
+import { MAIN_RECEIPT_OWNER_KEY, type ReceiptStoreHook, sideReceiptOwnerKey, useReceiptStore } from "../../stores/receiptStore";
+import { useThreadLiveStore } from "../../stores/threadLiveStore";
 import {
   DEFAULT_RECENT_LIMIT,
   RECENT_LIMIT_STEP,
   type SidebarDateGroupStrategy,
   type SidebarStoreHook,
+  installSidebarPriorityStorageSync,
   isRecentPriorityPendingState,
   prepareRecentSidebarView,
   projectRecentPriorityReadOnly,
   useSidebarStore,
 } from "../../stores/sidebarStore";
+import {
+  ELVES_FLUSH_DEFERRED_SIDEBAR_EVENT,
+  type DeferredSidebarRootElement,
+  createSidebarHiddenRenderController,
+  isWorkspaceDocumentHidden,
+} from "../runtime/eventsBridge";
+import { resolveInstanceFilterTriggerKeyAction, resolveSidebarSearchKeyAction } from "../runtime/sidebarController";
 import { MobileBottomNav } from "./MobileBottomNav";
 import {
   FolderClosedIcon,
@@ -65,7 +80,7 @@ import {
 } from "./ShellIcons";
 import { SidebarRecentView } from "./SidebarRecentView";
 import { SidebarRenameDialog, type ThreadAutoNamingMode } from "./SidebarRenameDialog";
-import { SidebarThreadActionSlot } from "./SidebarRowBadges";
+import { type RowMenuOpenOptions, SidebarThreadActionSlot, handleRowMenuButtonKeyDown } from "./SidebarRowBadges";
 import { renderOpenInTargetIcon } from "./WorkspaceHeaderControls";
 import {
   OPEN_IN_SUBMENU_CACHE_TTL_MS,
@@ -80,21 +95,30 @@ import {
   buildPriorityHeaderMenuItems,
   buildProjectContextMenuItems,
   buildThreadContextMenuItems,
+  buildThreadRowTitleTooltip,
   copySessionId,
   createSidebarSearchAutoCloseMachine,
   filterAndFlattenSidebar,
   getInstanceFilterSummary,
+  installPriorityHoverResetListeners,
+  installSidebarPressGuard,
   type InstanceFilterSummary,
   type InstanceFilterValue,
   type MainNavRouteId,
+  mergeSelectedThreadRequests,
   normalizeInstanceFilter,
   type PrioritySortMode,
   type ProjectContextActionId,
   resolveInstanceDisplayName,
+  resolvePriorityControlsState,
+  resolvePriorityRemoveState,
   resolveSessionStatus,
+  resolveSidebarThreadUnreadState,
+  resolveThreadBackend,
   resolveThreadSecondaryBadges,
   type SearchPointerArea,
   type ShellPlatform,
+  shouldTriggerPrioritySortSwitch,
   SIDEBAR_SEARCH_AUTO_CLOSE_MS,
   type SidebarProjectEntry,
   type SidebarSearchAutoCloseMachine,
@@ -122,6 +146,8 @@ export interface WorkspaceSidebarProps {
   readonly instances?: readonly WorkspaceInstanceSummary[];
   /** 当前选中的会话 ID */
   readonly selectedThreadId?: string | null;
+  /** 按 6072e9be6 恢复（LP-0049）：当前聚焦的主会话 ID（手机/整页进入侧边或子智能体时为所属主会话 ID；新建或离开会话页为 null） */
+  readonly focusedThreadId?: string | null;
   /** 当前激活的项目 ID */
   readonly activeProjectId?: string | null;
   /** 当前主导航路由（用于移动端底栏高亮） */
@@ -132,8 +158,10 @@ export interface WorkspaceSidebarProps {
   readonly dateGroupStrategy?: SidebarDateGroupStrategy;
   /** 已折叠的项目 ID 集合（受控；未传时由组件内部维护） */
   readonly collapsedProjectIds?: ReadonlySet<string> | readonly string[];
-  /** 置顶分区是否折叠（受控；未传时由组件内部维护） */
+  /** 置顶分区是否折叠（受控；未传时接入 sidebarStore 的 project:pinned） */
   readonly pinnedSectionCollapsed?: boolean;
+  /** 按 6072e9be6 恢复（LP-0005）：项目视图底部「最近」分区是否折叠（受控；未传时接入 sidebarStore 的 project:recent） */
+  readonly recentSectionCollapsed?: boolean;
   /** 实例多选筛选值（受控；未传时由组件内部维护） */
   readonly instanceFilter?: InstanceFilterValue;
   /** 侧栏标题搜索关键词（受控；仅限会话标题/项目名筛选） */
@@ -162,8 +190,14 @@ export interface WorkspaceSidebarProps {
   readonly pinnedSort?: SidebarSortOrder;
   /** 项目视图各项目内会话排序模式（默认 updated_at 降序混排；未传时接入 sidebarStore） */
   readonly projectsSort?: SidebarSortOrder;
+  /** 按 6072e9be6 恢复（LP-0005）：项目视图底部无项目「最近」分区排序模式（未传时接入 sidebarStore.chatsSort） */
+  readonly chatsSort?: SidebarSortOrder;
   /** 优先事项排序模式（default=加入顺序 | status=状态优先；未传时接入 sidebarStore） */
   readonly prioritySort?: PrioritySortMode;
+  /** 可选受控作用域/共享设置就绪态与错误（未传时接入 sidebarStore） */
+  readonly scope?: string;
+  readonly sharedPreferencesReady?: boolean;
+  readonly sharedPreferencesError?: string | null;
   /** 优先事项一键清除/移出请求进行中 */
   readonly priorityClearing?: boolean;
   /** 动态判断指定会话是否允许从优先分组移出（缺省当提供 onRemoveThreadFromPriority 时为 true） */
@@ -190,6 +224,8 @@ export interface WorkspaceSidebarProps {
   readonly canAutoNameThread?: boolean;
   /** 可选外部注入的 SidebarStore 实例（默认使用全局 useSidebarStore） */
   readonly sidebarStore?: SidebarStoreHook;
+  /** 可选外部注入的 ReceiptStore 实例（默认使用全局 useReceiptStore，用于当前选中行审批/问答实时聚合） */
+  readonly receiptStore?: ReceiptStoreHook;
   /** 首次加载态：展示整行纯骨架 SkeletonLine */
   readonly loading?: boolean;
   /** 后台刷新态：保留原列表与滚动位置，顶部叠加 2px 扫描线 */
@@ -229,6 +265,8 @@ export interface WorkspaceSidebarProps {
   readonly onExpandProjectLimit?: (projectId: string, nextLimit: number) => void;
   readonly onToggleProject?: (projectId: string, nextCollapsed: boolean) => void;
   readonly onTogglePinnedSection?: (nextCollapsed: boolean) => void;
+  readonly onToggleRecentSection?: (nextCollapsed: boolean) => void;
+  readonly onDemotionRefreshSidebar?: (demotedIds: readonly string[]) => void;
   readonly onInstanceFilterChange?: (nextFilter: InstanceFilterValue) => void;
   readonly onSearchQueryChange?: (nextQuery: string) => void;
   readonly onNewSession?: () => void;
@@ -237,6 +275,8 @@ export interface WorkspaceSidebarProps {
   readonly onRefreshProject?: (project: SidebarProjectEntry) => void;
   readonly onRetryLoad?: () => void;
   readonly onOpenSettings?: () => void;
+  /** 移动端底栏设置按钮引用：用于从设置页返回后回焦设置入口（LP-0203 按 6072e9be6 恢复） */
+  readonly mobileSettingsButtonRef?: Ref<HTMLButtonElement>;
   readonly onLogout?: () => void;
 
   /* ---- 右键菜单与重命名动作回调 ---- */
@@ -246,8 +286,8 @@ export interface WorkspaceSidebarProps {
   readonly onOpenProjectInExplorer?: (project: SidebarProjectEntry) => void;
   readonly onOpenProjectInLocalApp?: (project: SidebarProjectEntry) => void;
   readonly onRenameThread?: (thread: SidebarThreadEntry) => void;
-  readonly onSubmitRenameThread?: (thread: SidebarThreadEntry, nextTitle: string) => void | Promise<void>;
-  readonly onAutoNameThread?: (thread: SidebarThreadEntry, mode: ThreadAutoNamingMode) => void | Promise<void>;
+  readonly onSubmitRenameThread?: (thread: SidebarThreadEntry, nextTitle: string) => void | boolean | Promise<void | boolean>;
+  readonly onAutoNameThread?: (thread: SidebarThreadEntry, mode: ThreadAutoNamingMode) => void | boolean | Promise<void | boolean>;
   readonly onTogglePinThread?: (thread: SidebarThreadEntry) => void;
   readonly onToggleReadThread?: (thread: SidebarThreadEntry) => void;
   readonly onOpenThreadInWindow?: (thread: SidebarThreadEntry) => void;
@@ -268,8 +308,78 @@ export interface WorkspaceSidebarProps {
 }
 
 type ActiveContextMenuTarget =
-  | { readonly kind: "project"; readonly project: SidebarProjectEntry; readonly point: ContextMenuPoint }
-  | { readonly kind: "thread"; readonly thread: SidebarThreadEntry; readonly inPrioritySection: boolean; readonly point: ContextMenuPoint };
+  | {
+      readonly kind: "project";
+      readonly project: SidebarProjectEntry;
+      readonly point: ContextMenuPoint;
+      readonly restoreFocusOnClose?: boolean;
+      readonly restoreFocusTarget?: HTMLElement | null;
+    }
+  | {
+      readonly kind: "thread";
+      readonly thread: SidebarThreadEntry;
+      readonly inPrioritySection: boolean;
+      readonly point: ContextMenuPoint;
+      readonly restoreFocusOnClose?: boolean;
+      readonly restoreFocusTarget?: HTMLElement | null;
+    };
+
+export interface LiveThreadDeletionConflictSnapshot {
+  readonly sidebarBusy: boolean;
+  readonly selectedThreadId?: string | null;
+  readonly threadLiveById: Readonly<
+    Record<
+      string,
+      | {
+          readonly status?: string | { readonly type?: string | null } | null;
+          readonly compaction?: { readonly state?: string | null; readonly active?: boolean | null } | null;
+        }
+      | undefined
+    >
+  >;
+  readonly receiptOwners: Readonly<
+    Record<
+      string,
+      | {
+          readonly pending?: { readonly threadId?: string | null } | null;
+          readonly activities?: { readonly busy?: boolean | null; readonly stopping?: boolean | null } | null;
+          readonly approvals?: readonly { readonly threadId?: string | null; readonly status?: string | null }[];
+          readonly questions?: readonly { readonly threadId?: string | null; readonly status?: string | null }[];
+        }
+      | undefined
+    >
+  >;
+}
+
+// 按 6072e9be6 恢复（LP-0735）：旧位置 assets/harness/features/sidebar/list.js:194 & thread-deletion.js:167-183；
+// 当调用方未显式传入 deletionConflictIds 时，按目标会话实时执行/停止/待确认回执/压缩/审批/侧栏忙判定删除冲突，绝不误伤其他空闲会话。
+export function hasLiveThreadDeletionConflict(threadId: string, snapshot: LiveThreadDeletionConflictSnapshot): boolean {
+  const id = typeof threadId === "string" ? threadId.trim() : "";
+  if (!id) return false;
+  if (snapshot.sidebarBusy) return true;
+  const liveSlice = snapshot.threadLiveById[id];
+  const mainOwner = snapshot.receiptOwners[MAIN_RECEIPT_OWNER_KEY];
+  const sideOwner = snapshot.receiptOwners[sideReceiptOwnerKey(id)];
+  const selectedIsTarget = snapshot.selectedThreadId === id;
+  const liveStatusType = typeof liveSlice?.status === "string" ? liveSlice.status : liveSlice?.status?.type;
+  if (
+    (selectedIsTarget && (liveStatusType === "inProgress" || mainOwner?.activities?.busy === true || mainOwner?.activities?.stopping === true)) ||
+    sideOwner?.activities?.busy === true ||
+    sideOwner?.activities?.stopping === true
+  ) {
+    return true;
+  }
+  if ((liveSlice?.compaction?.state && liveSlice.compaction.state !== "idle") || liveSlice?.compaction?.active === true) {
+    return true;
+  }
+  for (const owner of Object.values(snapshot.receiptOwners)) {
+    if (!owner) continue;
+    if (owner.pending?.threadId === id) return true;
+    if (owner.approvals?.some(item => item.threadId === id && (item.status === "submitting" || item.status === "confirming"))) return true;
+    if (owner.questions?.some(item => item.threadId === id && (item.status === "submitting" || item.status === "confirming"))) return true;
+  }
+  return false;
+}
 
 /** 侧栏首次加载态纯骨架：遵循 DESIGN.md 第 28 / 102 条，整行纯骨架且不叠放冗余文字。 */
 function SidebarSkeletonList() {
@@ -293,45 +403,48 @@ function SidebarSkeletonList() {
   );
 }
 
+const STANDARD_ACTION_ICONS: Readonly<Record<string, IconName>> = {
+  plus: "plus",
+  pin: "pin",
+  refresh: "refresh",
+  folder: "folder",
+  window: "window",
+  edit: "edit",
+  check: "check",
+  externalLink: "externalLink",
+  copy: "copy",
+  trash: "trash",
+  close: "close",
+};
+
+const CUSTOM_ACTION_ICONS: Readonly<Record<string, () => ReactNode>> = {
+  folderClosed: () => <FolderClosedIcon size={14} />,
+  markRead: () => <MarkReadIcon size={14} />,
+  markUnread: () => <MarkUnreadIcon size={14} />,
+  removeFromGroup: () => <RemoveFromGroupIcon size={14} />,
+  sortOrder: () => <SortOrderIcon size={14} />,
+  sortStatus: () => <SortStatusIcon size={14} />,
+};
+
+function resolveProjectThreadRowMeta(thread: SidebarThreadEntry, deletion: Parameters<typeof buildThreadRowTitleTooltip>[2]) {
+  const status = resolveSessionStatus(thread);
+  return {
+    status,
+    threadBackend: resolveThreadBackend(thread),
+    titleText: thread.title?.trim() || thread.id,
+    titleTooltip: buildThreadRowTitleTooltip(thread, status, deletion),
+    badges: resolveThreadSecondaryBadges(thread, { deletion }),
+  };
+}
+
 function mapActionIcon(icon: string | undefined) {
-  switch (icon) {
-    case "plus":
-      return <Icon name="plus" size={14} />;
-    case "pin":
-      return <Icon name="pin" size={14} />;
-    case "refresh":
-      return <Icon name="refresh" size={14} />;
-    case "folder":
-      return <Icon name="folder" size={14} />;
-    case "folderClosed":
-      return <FolderClosedIcon size={14} />;
-    case "window":
-      return <Icon name="window" size={14} />;
-    case "edit":
-      return <Icon name="edit" size={14} />;
-    case "check":
-      return <Icon name="check" size={14} />;
-    case "markRead":
-      return <MarkReadIcon size={14} />;
-    case "markUnread":
-      return <MarkUnreadIcon size={14} />;
-    case "externalLink":
-      return <Icon name="externalLink" size={14} />;
-    case "copy":
-      return <Icon name="copy" size={14} />;
-    case "trash":
-      return <Icon name="trash" size={14} />;
-    case "close":
-      return <Icon name="close" size={14} />;
-    case "removeFromGroup":
-      return <RemoveFromGroupIcon size={14} />;
-    case "sortOrder":
-      return <SortOrderIcon size={14} />;
-    case "sortStatus":
-      return <SortStatusIcon size={14} />;
-    default:
-      return undefined;
+  if (!icon) return undefined;
+  const standardIcon = Object.hasOwn(STANDARD_ACTION_ICONS, icon) ? STANDARD_ACTION_ICONS[icon] : undefined;
+  if (standardIcon) {
+    return <Icon name={standardIcon} size={14} />;
   }
+  const customIcon = Object.hasOwn(CUSTOM_ACTION_ICONS, icon) ? CUSTOM_ACTION_ICONS[icon] : undefined;
+  return customIcon ? customIcon() : undefined;
 }
 
 /**
@@ -422,113 +535,295 @@ function buildThreadOpenInSubmenuBinding(params: {
   };
 }
 
+export interface SidebarRowPointerDownEventLike {
+  readonly button: number;
+  readonly isPrimary: boolean;
+  readonly pointerType: string;
+  readonly pointerId: number;
+  readonly clientX: number;
+  readonly clientY: number;
+  readonly target: EventTarget | null;
+}
+
+export interface SidebarRowContextMenuEventLike {
+  readonly clientX: number;
+  readonly clientY: number;
+  readonly button?: number;
+  readonly pointerType?: string;
+  readonly pointerId?: number;
+}
+
+export interface SidebarRowMenuGestureControllerOptions {
+  readonly targetWindow?: Pick<Window, "addEventListener"> | null;
+  readonly setTimer?: (callback: () => void, ms: number) => unknown;
+  readonly clearTimer?: (handle: unknown) => void;
+  readonly now?: () => number;
+}
+
 /**
- * 移动端触屏/触控笔 550ms 长按手势绑定（1:1 对齐 actions.js:165-266）：
- * - 移动超过 10px、多指触控或列表滚动时立即取消；
- * - 长按成功弹出菜单后吞掉紧随的合成 click，避免误触发选中会话或展开项目。
+ * 侧栏行右键预热、移动端 550ms 长按及 Android pointercancel -> contextmenu 衔接控制器（LP-0731 按 6072e9be6 恢复：旧位置 assets/harness/features/sidebar/actions.js:165-286）：
+ * - 鼠标右键按下（button===2）与触屏/笔按下均提前预热「打开方式」等异步子菜单；
+ * - 移动超 10px、多指触控或滚动时取消本地定时器并标记 cancelled，防止后续 contextmenu 误弹；
+ * - pointercancel / pointerup 取消本地定时器并设 ended=true，但保留 press 记录供浏览器后续 contextmenu 接管打开；
+ * - 用户反馈（UI-003）：指针右键或触屏长按按坐标展开菜单时传 restoreFocusOnClose: false，防「…」滞留焦点框；键盘触发保留回焦。（LP-0731 按 6072e9be6 恢复）
  */
-function useSidebarLongPress() {
-  const activePressRef = useRef<{ dispose: () => void } | null>(null);
-  const swallowedClickRef = useRef<{ rowKey: string; until: number } | null>(null);
+export function createSidebarRowMenuGestureController(options: SidebarRowMenuGestureControllerOptions = {}) {
+  const targetWindow = options.targetWindow !== undefined ? options.targetWindow : typeof window !== "undefined" ? window : null;
+  const setTimer = options.setTimer ?? ((cb: () => void, ms: number) => setTimeout(cb, ms));
+  const clearTimer = options.clearTimer ?? ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>));
+  const now = options.now ?? (() => Date.now());
 
-  useEffect(() => {
-    return () => {
-      activePressRef.current?.dispose();
-      activePressRef.current = null;
-    };
-  }, []);
+  interface ActivePress {
+    readonly rowKey: string;
+    readonly pointerId: number;
+    opened: boolean;
+    cancelled: boolean;
+    ended: boolean;
+    timer: unknown;
+    readonly open: (point: ContextMenuPoint, openFn: (point: ContextMenuPoint, opts?: RowMenuOpenOptions) => void) => boolean;
+    readonly dispose: () => void;
+  }
 
-  const handleRowPointerDown = useCallback((event: ReactPointerEvent<HTMLElement>, openMenu: (point: ContextMenuPoint) => void, rowKey: string) => {
+  let activePress: ActivePress | null = null;
+  let swallowedClick: { readonly rowKey: string; readonly until: number } | null = null;
+
+  const dispose = () => {
+    activePress?.dispose();
+    activePress = null;
+  };
+
+  const onPointerDown = (
+    event: SidebarRowPointerDownEventLike,
+    params: {
+      readonly rowKey: string;
+      readonly disabled?: boolean;
+      readonly onOpen: (point: ContextMenuPoint, opts?: RowMenuOpenOptions) => void;
+      readonly onPrefetch?: () => void;
+    },
+  ) => {
+    if (params.disabled) return;
+    // 鼠标右键按下（button===2）时提前预热「打开方式」等异步子菜单。（LP-0731 按 6072e9be6 恢复）
+    if (event.button === 2) {
+      params.onPrefetch?.();
+      return;
+    }
     if (!event.isPrimary || event.button !== 0) return;
     if (event.pointerType !== "touch" && event.pointerType !== "pen") return;
-    const target = event.target instanceof Element ? event.target : null;
-    if (target?.closest('[data-row-menu-button="true"]')) return;
+    const targetEl = typeof Element !== "undefined" && event.target instanceof Element ? event.target : null;
+    if (targetEl?.closest('[data-row-menu-button="true"]')) return;
+    if (activePress && !activePress.ended && activePress.pointerId !== event.pointerId) return;
 
-    activePressRef.current?.dispose();
+    activePress?.dispose();
+    params.onPrefetch?.();
+
     const startX = event.clientX;
     const startY = event.clientY;
     const pointerId = event.pointerId;
     const controller = new AbortController();
-    let opened = false;
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
 
-    const dispose = () => {
-      if (timer !== null) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      controller.abort();
-      if (activePressRef.current?.dispose === dispose) {
-        activePressRef.current = null;
+    const press: ActivePress = {
+      rowKey: params.rowKey,
+      pointerId,
+      opened: false,
+      cancelled: false,
+      ended: false,
+      timer: null,
+      open(point, openFn) {
+        if (press.timer !== null) {
+          clearTimer(press.timer);
+          press.timer = null;
+        }
+        if (press.opened || press.cancelled) return false;
+        press.opened = true;
+        swallowedClick = { rowKey: press.rowKey, until: now() + 800 };
+        openFn(point, { restoreFocusOnClose: false });
+        return true;
+      },
+      dispose() {
+        if (press.timer !== null) {
+          clearTimer(press.timer);
+          press.timer = null;
+        }
+        controller.abort();
+        if (activePress === press) {
+          activePress = null;
+        }
+      },
+    };
+
+    const invalidate = () => {
+      press.cancelled = true;
+      if (press.timer !== null) {
+        clearTimer(press.timer);
+        press.timer = null;
       }
     };
 
-    const cancel = () => {
-      cancelled = true;
-      if (timer !== null) {
-        clearTimeout(timer);
-        timer = null;
-      }
-    };
+    activePress = press;
 
-    const triggerOpen = () => {
-      if (opened || cancelled) return;
-      opened = true;
-      swallowedClickRef.current = { rowKey, until: Date.now() + 800 };
-      openMenu({ x: startX, y: startY });
-    };
-
-    activePressRef.current = { dispose };
-
-    if (typeof window !== "undefined") {
-      const onPointerMove = (moveEvent: PointerEvent) => {
-        if (moveEvent.pointerId === pointerId && Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) > LONG_PRESS_MOVE_TOLERANCE_PX) {
-          cancel();
+    if (targetWindow) {
+      const onPointerMove = (moveEvent: Event) => {
+        const pe = moveEvent as PointerEvent;
+        if (pe.pointerId === pointerId && Math.hypot(pe.clientX - startX, pe.clientY - startY) > LONG_PRESS_MOVE_TOLERANCE_PX) {
+          invalidate();
         }
       };
-      const onPointerDownOther = (otherEvent: PointerEvent) => {
-        if (otherEvent.pointerId !== pointerId && (otherEvent.pointerType === "touch" || otherEvent.pointerType === "pen")) {
-          cancel();
+      const onPointerDownOther = (otherEvent: Event) => {
+        const pe = otherEvent as PointerEvent;
+        if (!press.ended && pe.pointerId !== pointerId && (pe.pointerType === "touch" || pe.pointerType === "pen")) {
+          invalidate();
+        } else {
+          press.dispose();
         }
       };
-      const onPointerFinish = (finishEvent: PointerEvent) => {
-        if (finishEvent.pointerId !== pointerId) return;
-        if (opened) {
-          finishEvent.preventDefault();
-          finishEvent.stopPropagation();
+      const onPointerFinish = (finishEvent: Event) => {
+        const pe = finishEvent as PointerEvent;
+        if (pe.pointerId !== pointerId) return;
+        if (press.timer !== null) {
+          clearTimer(press.timer);
+          press.timer = null;
         }
-        dispose();
+        press.ended = true;
+        // 浏览器可能先用 pointercancel 接管长按，再派发 contextmenu。
+        // 取消本地定时器，保留 press 记录由后续 contextmenu 决定是否打开；滑动和多指保持取消。（LP-0731 按 6072e9be6 恢复）
+        if (press.opened) {
+          pe.preventDefault?.();
+          pe.stopPropagation?.();
+        }
       };
       const onScroll = () => {
-        if (!opened) cancel();
+        if (!press.opened) invalidate();
       };
 
-      window.addEventListener("pointermove", onPointerMove, { capture: true, signal: controller.signal });
-      window.addEventListener("pointerdown", onPointerDownOther, { capture: true, signal: controller.signal });
-      window.addEventListener("pointerup", onPointerFinish, { capture: true, signal: controller.signal });
-      window.addEventListener("pointercancel", onPointerFinish, { capture: true, signal: controller.signal });
-      window.addEventListener("scroll", onScroll, { capture: true, signal: controller.signal });
-      window.addEventListener("blur", dispose, { signal: controller.signal });
+      targetWindow.addEventListener("pointermove", onPointerMove, { capture: true, signal: controller.signal });
+      targetWindow.addEventListener("pointerdown", onPointerDownOther, { capture: true, signal: controller.signal });
+      targetWindow.addEventListener("pointerup", onPointerFinish, { capture: true, signal: controller.signal });
+      targetWindow.addEventListener("pointercancel", onPointerFinish, { capture: true, signal: controller.signal });
+      targetWindow.addEventListener("scroll", onScroll, { capture: true, signal: controller.signal });
+      targetWindow.addEventListener("keydown", press.dispose, { capture: true, signal: controller.signal });
+      targetWindow.addEventListener("blur", press.dispose, { signal: controller.signal });
     }
 
-    timer = setTimeout(triggerOpen, LONG_PRESS_DURATION_MS);
-  }, []);
+    press.timer = setTimer(() => {
+      press.open({ x: startX, y: startY }, params.onOpen);
+    }, LONG_PRESS_DURATION_MS);
+  };
 
-  const consumeSwallowedClick = useCallback((rowKey: string): boolean => {
-    const entry = swallowedClickRef.current;
+  const onContextMenu = (
+    event: SidebarRowContextMenuEventLike,
+    params: {
+      readonly rowKey: string;
+      readonly fallbackPoint?: ContextMenuPoint;
+      readonly triggerEl?: HTMLElement | null;
+      readonly onOpen: (point: ContextMenuPoint, opts?: RowMenuOpenOptions) => void;
+    },
+  ): boolean => {
+    const hasPoint =
+      Number.isFinite(event.clientX) && Number.isFinite(event.clientY) && event.clientX >= 0 && event.clientY >= 0 && (event.clientX > 0 || event.clientY > 0);
+    const touchOrPen = (event.pointerType === "touch" || event.pointerType === "pen") && hasPoint;
+    const keyboardTrigger = !touchOrPen && (event.button === -1 || event.pointerType === "" || event.pointerId === -1 || !hasPoint);
+    const point = keyboardTrigger ? (params.fallbackPoint ?? { x: event.clientX, y: event.clientY }) : { x: event.clientX, y: event.clientY };
+
+    if (activePress && activePress.rowKey === params.rowKey) {
+      return activePress.open(point, params.onOpen);
+    }
+    params.onOpen(point, keyboardTrigger ? { restoreFocusOnClose: true, restoreFocusTarget: params.triggerEl ?? null } : { restoreFocusOnClose: false });
+    return true;
+  };
+
+  const consumeRecentContextMenu = (
+    rowKey: string,
+    point: ContextMenuPoint,
+    openFn: (point: ContextMenuPoint, opts?: RowMenuOpenOptions) => void,
+  ): boolean | null => {
+    if (!activePress || activePress.rowKey !== rowKey) return null;
+    return activePress.open(point, openFn);
+  };
+
+  const consumeSwallowedClick = (rowKey: string): boolean => {
+    const entry = swallowedClick;
     if (!entry) return false;
-    if (entry.rowKey === rowKey && Date.now() <= entry.until) {
-      swallowedClickRef.current = null;
+    const current = now();
+    if (entry.rowKey === rowKey && current <= entry.until) {
+      swallowedClick = null;
       return true;
     }
-    if (Date.now() > entry.until) {
-      swallowedClickRef.current = null;
+    if (current > entry.until) {
+      swallowedClick = null;
     }
     return false;
+  };
+
+  return {
+    onPointerDown,
+    onContextMenu,
+    consumeRecentContextMenu,
+    consumeSwallowedClick,
+    dispose,
+  };
+}
+
+function useSidebarLongPress() {
+  const controllerRef = useRef<ReturnType<typeof createSidebarRowMenuGestureController> | null>(null);
+  if (!controllerRef.current) {
+    controllerRef.current = createSidebarRowMenuGestureController();
+  }
+
+  useEffect(() => {
+    return () => {
+      controllerRef.current?.dispose();
+    };
   }, []);
 
-  return { handleRowPointerDown, consumeSwallowedClick };
+  const handleRowPointerDown = useCallback(
+    (
+      event: ReactPointerEvent<HTMLElement>,
+      openMenu: (point: ContextMenuPoint, opts?: RowMenuOpenOptions) => void,
+      rowKey: string,
+      onPrefetch?: () => void,
+    ) => {
+      controllerRef.current?.onPointerDown(event, { rowKey, onOpen: openMenu, onPrefetch });
+    },
+    [],
+  );
+
+  const handleRowContextMenu = useCallback(
+    (event: ReactMouseEvent<HTMLElement>, openMenu: (point: ContextMenuPoint, opts?: RowMenuOpenOptions) => void, rowKey: string) => {
+      const rect = event.currentTarget.getBoundingClientRect();
+      controllerRef.current?.onContextMenu(
+        {
+          clientX: event.clientX,
+          clientY: event.clientY,
+          button: event.button,
+          pointerType: (event.nativeEvent as PointerEvent | undefined)?.pointerType,
+          pointerId: (event.nativeEvent as PointerEvent | undefined)?.pointerId,
+        },
+        {
+          rowKey,
+          fallbackPoint: { x: Math.round(rect.right), y: Math.round(rect.bottom) },
+          triggerEl: event.currentTarget,
+          onOpen: openMenu,
+        },
+      );
+    },
+    [],
+  );
+
+  const consumeRecentContextMenu = useCallback(
+    (rowKey: string, point: ContextMenuPoint, openMenu: (point: ContextMenuPoint, opts?: RowMenuOpenOptions) => void): boolean | null =>
+      controllerRef.current ? controllerRef.current.consumeRecentContextMenu(rowKey, point, openMenu) : null,
+    [],
+  );
+
+  const consumeSwallowedClick = useCallback((rowKey: string): boolean => {
+    return controllerRef.current ? controllerRef.current.consumeSwallowedClick(rowKey) : false;
+  }, []);
+
+  const disposeGesture = useCallback(() => {
+    controllerRef.current?.dispose();
+  }, []);
+
+  return { handleRowPointerDown, handleRowContextMenu, consumeRecentContextMenu, consumeSwallowedClick, disposeGesture };
 }
 
 interface UseSidebarSearchAutoCloseBindingParams {
@@ -750,6 +1045,23 @@ function SidebarToolbar({
   const searchClosing = searchSwap.closing;
   const newSessionRef = useRef<HTMLButtonElement | null>(null);
   const searchSwapMountedRef = useRef(false);
+  // 按 6072e9be6 恢复（LP-0728）：旧位置 assets/harness/features/shell.js:555-560，实例筛选按钮按 ArrowDown/ArrowUp 打开后聚焦首项或末项。
+  const pendingInstanceFocusEdgeRef = useRef<"first" | "last" | null>(null);
+  useEffect(() => {
+    if (!instanceMenuOpen || pendingInstanceFocusEdgeRef.current === null || typeof document === "undefined") return undefined;
+    const edge = pendingInstanceFocusEdgeRef.current;
+    pendingInstanceFocusEdgeRef.current = null;
+    const frame = requestAnimationFrame(() => {
+      const items = document.querySelectorAll<HTMLElement>('.sidebar-instance-filter-popup [role="menuitem"]:not([disabled])');
+      if (items.length === 0) return;
+      const target = edge === "last" ? items[items.length - 1] : items[0];
+      if (target) {
+        target.focus();
+        target.scrollIntoView({ block: "nearest" });
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [instanceMenuOpen]);
   useLayoutEffect(() => {
     if (!searchSwapMountedRef.current) {
       searchSwapMountedRef.current = true;
@@ -799,6 +1111,13 @@ function SidebarToolbar({
                   title={instanceSummary.label}
                   data-sidebar-instance-filter="true"
                   data-backend={instanceSummary.iconBackend}
+                  onKeyDown={event => {
+                    const edge = resolveInstanceFilterTriggerKeyAction(event);
+                    if (!edge) return;
+                    event.preventDefault();
+                    pendingInstanceFocusEdgeRef.current = edge;
+                    if (!instanceMenuOpen) onInstanceMenuOpenChange(true);
+                  }}
                   // 按 v0.1.3 基线还原（UIP-0079 / UIP-0080）：实例筛选按钮悬停与菜单展开态背景恒透明 rgba(0, 0, 0, 0)，全部会话态图标维持 muted 色（rgba(212, 212, 212, 0.675)）不提亮，桌面与手机抽屉共用。
                   className={cn(
                     "relative h-8 min-h-8 w-7 min-w-7 border-0 p-0",
@@ -873,12 +1192,22 @@ function SidebarToolbar({
             data-closing={!searchOpen ? "true" : undefined}
             inert={!searchOpen}
             className="w-full min-w-0"
+            // 用户要求会话搜索有内容时始终显示右侧清除按钮，统一复用 ui/input.js applySearchInput；Esc 保留关闭侧栏搜索栏的既有交互。（LP-0728 按 6072e9be6 恢复）
+            // Esc 监听挂在 searchControl 容器上，同时覆盖输入框与右侧清除按钮焦点。
+            onKeyDown={event => {
+              if (resolveSidebarSearchKeyAction({ key: event.key, isComposing: event.nativeEvent.isComposing, query }) === "close") {
+                event.preventDefault();
+                event.stopPropagation();
+                onCloseSearch();
+              }
+            }}
           >
             {/* 按 v0.1.3 基线还原（UIP-0089 / UIP-0090 / UIP-0091）：外框 36px（md、y=64、输入框 34px）与新建会话等高，无前置放大镜图标，占位符与无障碍名称固定「搜索会话与项目」，左右内边距默认 10px（360px～760px 线性收缩至 5px），保留 12px/1.4 紧凑字号。 */}
             <SearchInput
               ref={searchInputRef}
               size="md"
               showSearchIcon={false}
+              clearOnEscape={false}
               aria-label="搜索会话与项目"
               placeholder="搜索会话与项目"
               className="text-[length:var(--control-font-size-sm,12px)] leading-[1.4]"
@@ -891,11 +1220,6 @@ function SidebarToolbar({
               onCompositionEnd={event => autoCloseMachineRef.current?.onCompositionEnd(event.currentTarget.value)}
               onKeyDown={event => {
                 autoCloseMachineRef.current?.onSearchKeyDown(event.key);
-                if (event.key === "Escape" && !event.nativeEvent.isComposing && query.length === 0) {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  onCloseSearch();
-                }
               }}
               onClear={() => {
                 onQueryChange("");
@@ -935,6 +1259,27 @@ function toOptionalIdSet(source: ReadonlySet<string> | readonly string[] | undef
  * - 行副态完整指示：复用 SidebarRowBadges（9 态主图标、后台任务数、定时发送标签、等待审批/回复、外部占用锁、删除中/待核对态灰显锁定）；
  * - 完整交互：桌面右键 + 键盘 + 移动端 550ms 长按菜单、SidebarRenameDialog 重命名与自动命名、OPT-017 对称已读/未读、4000ms 空搜索自动收起。
  */
+// 按 6072e9be6 恢复（LP-0176）：旧位置 assets/harness/features/sidebar/list.js & 06-sidebar-prompt-queue-receipts.case.mjs:794
+// 外部提供 onViewModeChange 时由 sidebarController.setViewMode 统一执行只读/离线门禁与失败回滚，禁止在组件内提前覆写 sidebarStore；
+// 未提供回调且非受控时，只读态同样禁止改写本地视图。
+export function applySidebarViewModeToggle(params: {
+  readonly effectiveViewMode: SidebarViewMode;
+  readonly controlledViewMode?: SidebarViewMode;
+  readonly readOnly?: boolean;
+  readonly onViewModeChange?: (mode: SidebarViewMode) => void;
+  readonly sidebarStore: SidebarStoreHook;
+}): SidebarViewMode {
+  const nextMode: SidebarViewMode = params.effectiveViewMode === "projects" ? "recent" : "projects";
+  if (params.onViewModeChange) {
+    params.onViewModeChange(nextMode);
+    return nextMode;
+  }
+  if (params.controlledViewMode === undefined && !params.readOnly) {
+    params.sidebarStore.getState().setViewMode(nextMode);
+  }
+  return nextMode;
+}
+
 export function WorkspaceSidebar({
   platform,
   groups,
@@ -942,12 +1287,14 @@ export function WorkspaceSidebar({
   pinnedThreads = [],
   instances = [],
   selectedThreadId = null,
+  focusedThreadId,
   activeProjectId = null,
   activeRoute = "sessions",
   viewMode: controlledViewMode,
   dateGroupStrategy = "calendar",
   collapsedProjectIds,
   pinnedSectionCollapsed,
+  recentSectionCollapsed,
   instanceFilter,
   searchQuery,
   sidebarVisible = true,
@@ -962,7 +1309,11 @@ export function WorkspaceSidebar({
   showPinnedInRecent: controlledShowPinned,
   pinnedSort: controlledPinnedSort,
   projectsSort: controlledProjectsSort,
+  chatsSort: controlledChatsSort,
   prioritySort: controlledPrioritySort,
+  scope: controlledScope,
+  sharedPreferencesReady: controlledSharedPreferencesReady,
+  sharedPreferencesError: controlledSharedPreferencesError,
   priorityClearing = false,
   canRemoveThreadFromPriority,
   nextCursor: controlledNextCursor,
@@ -977,6 +1328,7 @@ export function WorkspaceSidebar({
   hasUnsentDraft,
   canAutoNameThread = false,
   sidebarStore = useSidebarStore,
+  receiptStore = useReceiptStore,
   loading = false,
   revalidating = false,
   error = null,
@@ -1000,6 +1352,8 @@ export function WorkspaceSidebar({
   onExpandProjectLimit,
   onToggleProject,
   onTogglePinnedSection,
+  onToggleRecentSection,
+  onDemotionRefreshSidebar,
   onInstanceFilterChange,
   onSearchQueryChange,
   onNewSession,
@@ -1008,6 +1362,7 @@ export function WorkspaceSidebar({
   onRefreshProject,
   onRetryLoad,
   onOpenSettings,
+  mobileSettingsButtonRef,
   onLogout,
   onNewSessionInProject,
   onTogglePinProject,
@@ -1035,28 +1390,41 @@ export function WorkspaceSidebar({
   const storeShowPinned = sidebarStore(state => state.showPinned);
   const storePinnedSort = sidebarStore(state => state.pinnedSort);
   const storeProjectsSort = sidebarStore(state => state.projectsSort);
+  // 按 6072e9be6 恢复（LP-0005）：旧位置 assets/harness/features/sidebar/list.js:1469,1477；消费 chatsSort 与 sharedPreferencesReady/Error。
+  const storeChatsSort = sidebarStore(state => state.chatsSort);
   const storePrioritySort = sidebarStore(state => state.prioritySort);
+  const storeSharedPreferencesReady = sidebarStore(state => state.sharedPreferencesReady);
+  const storeSharedPreferencesError = sidebarStore(state => state.sharedPreferencesError);
   const storeRecentLimit = sidebarStore(state => state.recentLimit);
   const storeProjectThreadLimit = sidebarStore(state => state.projectThreadLimit);
   const storeExpandedProjectLimits = sidebarStore(state => state.expandedProjectLimits);
+  const storeCollapsedProjectIds = sidebarStore(state => state.collapsedProjectIds);
   const storeCollapsedSectionIds = sidebarStore(state => state.collapsedSectionIds);
   const storeNextCursor = sidebarStore(state => state.nextCursor);
   const storeHasMore = sidebarStore(state => state.hasMore);
   const storeLoadingMore = sidebarStore(state => state.loadingMore);
   const storePriorityIds = sidebarStore(state => state.recentPriorityIds);
   const storeClearableIds = sidebarStore(state => state.recentPriorityClearableIds);
+  const storeSidebarStatusAuthoritative = sidebarStore(state => state.sidebarStatusAuthoritative);
+  const storeSidebarComplete = sidebarStore(state => state.sidebarComplete);
   const storeDeletions = sidebarStore(state => state.deletions);
   const storeScope = sidebarStore(state => state.scope);
   const storeUnreadPendingIds = sidebarStore(state => state.unreadPendingIds);
   const storeDemotionTick = sidebarStore(state => state.priorityDemotionState.demotionTick);
+  const storePressingSidebar = sidebarStore(state => state.priorityDemotionState.pressingSidebar);
   const storePriorityStatusOrder = sidebarStore(state => state.priorityStatusOrder);
   const storePriorityDemotionEntries = sidebarStore(state => state.priorityDemotionState.entries);
+  const mainReceiptOwner = receiptStore(state => state.owners[MAIN_RECEIPT_OWNER_KEY]);
 
   const effectiveViewMode: SidebarViewMode = controlledViewMode ?? storeViewMode;
   const effectiveShowPinned = controlledShowPinned ?? storeShowPinned;
   const effectivePinnedSort: SidebarSortOrder = controlledPinnedSort ?? storePinnedSort;
   const effectiveProjectsSort: SidebarSortOrder = controlledProjectsSort ?? storeProjectsSort;
+  const effectiveChatsSort: SidebarSortOrder = controlledChatsSort ?? storeChatsSort;
   const effectivePrioritySort: PrioritySortMode = controlledPrioritySort ?? storePrioritySort;
+  const effectiveScope = controlledScope !== undefined ? controlledScope : storeScope;
+  const effectiveSharedPreferencesReady = controlledSharedPreferencesReady !== undefined ? controlledSharedPreferencesReady : storeSharedPreferencesReady;
+  const effectiveSharedPreferencesError = controlledSharedPreferencesError !== undefined ? controlledSharedPreferencesError : storeSharedPreferencesError;
   const effectiveNextCursor = controlledNextCursor !== undefined ? controlledNextCursor : storeNextCursor;
   const effectiveHasMore = controlledHasMore !== undefined ? controlledHasMore : storeHasMore;
   const effectiveLoadingMore = controlledLoadingMore !== undefined ? controlledLoadingMore : storeLoadingMore;
@@ -1065,11 +1433,12 @@ export function WorkspaceSidebar({
     typeof projectThreadLimit === "number" && Number.isInteger(projectThreadLimit) && projectThreadLimit > 0 ? projectThreadLimit : storeProjectThreadLimit;
   const effectiveExpandedProjectLimits = controlledExpandedProjectLimits ?? storeExpandedProjectLimits;
 
-  const [uncontrolledCollapsed, setUncontrolledCollapsed] = useState<ReadonlySet<string>>(() => new Set());
-  const effectiveCollapsed = collapsedProjectIds ?? uncontrolledCollapsed;
-
-  const [uncontrolledPinnedCollapsed, setUncontrolledPinnedCollapsed] = useState(false);
-  const effectivePinnedCollapsed = pinnedSectionCollapsed ?? uncontrolledPinnedCollapsed;
+  // 按 6072e9be6 恢复（LP-0738 / LP-0739）：项目折叠集合与顶级分组（project:pinned / project:projects / project:recent）折叠态统一接入 sidebarStore。
+  const storeCollapsedProjectSet = useMemo(() => new Set(storeCollapsedProjectIds), [storeCollapsedProjectIds]);
+  const effectiveCollapsed = collapsedProjectIds ?? storeCollapsedProjectSet;
+  const collapsedSectionSet = useMemo(() => new Set(storeCollapsedSectionIds), [storeCollapsedSectionIds]);
+  const effectivePinnedCollapsed = pinnedSectionCollapsed ?? collapsedSectionSet.has("project:pinned");
+  const effectiveRecentCollapsed = recentSectionCollapsed ?? collapsedSectionSet.has("project:recent");
 
   const [uncontrolledInstanceFilter, setUncontrolledInstanceFilter] = useState<InstanceFilterValue>("all");
   const effectiveInstanceFilter = useMemo(
@@ -1079,6 +1448,7 @@ export function WorkspaceSidebar({
 
   const [uncontrolledQuery, setUncontrolledQuery] = useState("");
   const effectiveQuery = searchQuery !== undefined ? searchQuery : uncontrolledQuery;
+  const isSearchActive = effectiveQuery.trim().length > 0;
   const [searchOpen, setSearchOpen] = useState(() => effectiveQuery.length > 0);
   const [instanceMenuOpen, setInstanceMenuOpen] = useState(false);
   const [priorityOptionsMenuOpen, setPriorityOptionsMenuOpen] = useState(false);
@@ -1089,7 +1459,7 @@ export function WorkspaceSidebar({
   const [contextMenuOpen, setContextMenuOpen] = useState(false);
   const [renameTarget, setRenameTarget] = useState<SidebarThreadEntry | null>(null);
 
-  const { handleRowPointerDown, consumeSwallowedClick } = useSidebarLongPress();
+  const { handleRowPointerDown, handleRowContextMenu, consumeRecentContextMenu, consumeSwallowedClick, disposeGesture } = useSidebarLongPress();
 
   // 同步侧栏弹层开启态到 priorityDemotionState（菜单展开期间挂起过期下沉，关闭后立即结算）
   useEffect(() => {
@@ -1135,18 +1505,21 @@ export function WorkspaceSidebar({
       setLeftPanelSnapshot(null);
       return;
     }
-    if (leftCommitRafRef.current !== null && typeof cancelAnimationFrame === "function") {
-      cancelAnimationFrame(leftCommitRafRef.current);
-      leftCommitRafRef.current = null;
-    }
-    if (leftCommitRaf2Ref.current !== null && typeof cancelAnimationFrame === "function") {
-      cancelAnimationFrame(leftCommitRaf2Ref.current);
-      leftCommitRaf2Ref.current = null;
-    }
-    if (leftFallbackTimerRef.current !== null) {
-      clearTimeout(leftFallbackTimerRef.current);
-      leftFallbackTimerRef.current = null;
-    }
+    const clearLeftTransitionTimers = () => {
+      if (leftCommitRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(leftCommitRafRef.current);
+        leftCommitRafRef.current = null;
+      }
+      if (leftCommitRaf2Ref.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(leftCommitRaf2Ref.current);
+        leftCommitRaf2Ref.current = null;
+      }
+      if (leftFallbackTimerRef.current !== null) {
+        clearTimeout(leftFallbackTimerRef.current);
+        leftFallbackTimerRef.current = null;
+      }
+    };
+    clearLeftTransitionTimers();
     const openChanged = prevSidebarOpenRef.current !== effectiveSidebarOpen;
     prevSidebarOpenRef.current = effectiveSidebarOpen;
     // 跨响应式断点（抽屉 <-> 桌面推栏）时强制 0ms 瞬时收敛，避免拉宽窗口触发误动画；
@@ -1202,18 +1575,7 @@ export function WorkspaceSidebar({
     }
 
     return () => {
-      if (leftCommitRafRef.current !== null && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(leftCommitRafRef.current);
-        leftCommitRafRef.current = null;
-      }
-      if (leftCommitRaf2Ref.current !== null && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(leftCommitRaf2Ref.current);
-        leftCommitRaf2Ref.current = null;
-      }
-      if (leftFallbackTimerRef.current !== null) {
-        clearTimeout(leftFallbackTimerRef.current);
-        leftFallbackTimerRef.current = null;
-      }
+      clearLeftTransitionTimers();
       if (leftActiveTokenRef.current !== null) {
         activeLeftPushController.completeTransition("left", leftActiveTokenRef.current);
         leftActiveTokenRef.current = null;
@@ -1286,37 +1648,55 @@ export function WorkspaceSidebar({
   );
 
   const handleToggleViewMode = useCallback(() => {
-    const nextMode: SidebarViewMode = effectiveViewMode === "projects" ? "recent" : "projects";
-    if (controlledViewMode === undefined) {
-      sidebarStore.getState().setViewMode(nextMode);
-    }
-    onViewModeChange?.(nextMode);
-  }, [controlledViewMode, effectiveViewMode, onViewModeChange, sidebarStore]);
+    applySidebarViewModeToggle({
+      effectiveViewMode,
+      controlledViewMode,
+      readOnly,
+      onViewModeChange,
+      sidebarStore,
+    });
+  }, [controlledViewMode, effectiveViewMode, onViewModeChange, readOnly, sidebarStore]);
 
   const handleToggleProject = useCallback(
     (projectId: string, nextCollapsed: boolean) => {
+      // 按 6072e9be6 恢复（LP-0739）：旧位置 assets/harness/features/sidebar/list.js:1738-1746；搜索态点击项目头短路，不改已保存折叠态。
+      if (isSearchActive) return;
       if (collapsedProjectIds === undefined) {
-        setUncontrolledCollapsed(prev => {
-          const next = new Set(prev);
-          if (nextCollapsed) next.add(projectId);
-          else next.delete(projectId);
-          return next;
-        });
-      }
-      if (nextCollapsed && controlledExpandedProjectLimits === undefined) {
+        sidebarStore.getState().toggleProjectCollapsed(projectId, nextCollapsed);
+      } else if (nextCollapsed && controlledExpandedProjectLimits === undefined) {
         sidebarStore.getState().collapseProjectLimit(projectId);
       }
       onToggleProject?.(projectId, nextCollapsed);
     },
-    [collapsedProjectIds, controlledExpandedProjectLimits, onToggleProject, sidebarStore],
+    [collapsedProjectIds, controlledExpandedProjectLimits, isSearchActive, onToggleProject, sidebarStore],
   );
 
   const handleTogglePinnedSection = useCallback(
     (nextCollapsed: boolean) => {
-      if (pinnedSectionCollapsed === undefined) setUncontrolledPinnedCollapsed(nextCollapsed);
+      // 按 6072e9be6 恢复（LP-0738）：旧位置 assets/harness/features/sidebar/list.js:1692-1696；搜索态点击分组头短路，不改已保存折叠态。
+      if (isSearchActive) return;
+      if (pinnedSectionCollapsed === undefined) sidebarStore.getState().toggleSectionCollapsed("project:pinned", nextCollapsed);
       onTogglePinnedSection?.(nextCollapsed);
     },
-    [onTogglePinnedSection, pinnedSectionCollapsed],
+    [isSearchActive, onTogglePinnedSection, pinnedSectionCollapsed, sidebarStore],
+  );
+
+  const handleToggleProjectsSection = useCallback(
+    (nextCollapsed: boolean) => {
+      if (isSearchActive) return;
+      sidebarStore.getState().toggleSectionCollapsed("project:projects", nextCollapsed);
+    },
+    [isSearchActive, sidebarStore],
+  );
+
+  const handleToggleRecentSection = useCallback(
+    (nextCollapsed: boolean) => {
+      // 按 6072e9be6 恢复（LP-0005 / LP-0738）：项目视图底部「最近」分区折叠态持久化至 sidebarStore（project:recent），搜索态点击短路。
+      if (isSearchActive) return;
+      if (recentSectionCollapsed === undefined) sidebarStore.getState().toggleSectionCollapsed("project:recent", nextCollapsed);
+      onToggleRecentSection?.(nextCollapsed);
+    },
+    [isSearchActive, onToggleRecentSection, recentSectionCollapsed, sidebarStore],
   );
 
   const handleClearFilters = useCallback(() => {
@@ -1328,13 +1708,19 @@ export function WorkspaceSidebar({
   const enabledInstances = useMemo(() => instances.filter(item => item.enabled !== false), [instances]);
   const instanceSummary = useMemo(() => getInstanceFilterSummary(effectiveInstanceFilter, enabledInstances), [effectiveInstanceFilter, enabledInstances]);
 
+  // 按 6072e9be6 恢复（LP-0733）：旧位置 assets/harness/features/sidebar/filters.js:69-79；
+  // 受控持久化模式下将目标筛选交给外部共享设置保存成功后再更新分页与状态；非受控模式下立即更新本地状态并重置分页。
   const handleToggleInstance = useCallback(
     (targetId: string) => {
       const nextFilter = toggleInstanceFilterSelection(effectiveInstanceFilter, targetId, enabledInstances);
+      if (onInstanceFilterChange) {
+        if (instanceFilter === undefined) setUncontrolledInstanceFilter(nextFilter);
+        onInstanceFilterChange(nextFilter);
+        return;
+      }
       if (instanceFilter === undefined) setUncontrolledInstanceFilter(nextFilter);
       sidebarStore.getState().resetRecentLimit();
       sidebarStore.getState().resetExpandedProjectLimits();
-      onInstanceFilterChange?.(nextFilter);
     },
     [effectiveInstanceFilter, enabledInstances, instanceFilter, onInstanceFilterChange, sidebarStore],
   );
@@ -1375,18 +1761,45 @@ export function WorkspaceSidebar({
     ];
   }, [effectiveInstanceFilter, enabledInstances, handleToggleInstance]);
 
+  // 按 6072e9be6 恢复（LP-0005 / LP-0740 / LP-0741）：旧位置 assets/harness/features/sidebar/list.js:1966-1992；
+  // 统一基于 scope / 在线态 / readOnly / sharedPreferencesReady 与 sharedPreferencesError 计算优先事项按钮与菜单门控。
+  const priorityControls = useMemo(
+    () =>
+      resolvePriorityControlsState({
+        scope: effectiveScope,
+        online: anyBackendConnected !== false,
+        readOnly,
+        clearing: priorityClearing,
+        sharedPreferencesReady: effectiveSharedPreferencesReady,
+        sharedPreferencesError: effectiveSharedPreferencesError,
+      }),
+    [anyBackendConnected, effectiveScope, effectiveSharedPreferencesError, effectiveSharedPreferencesReady, priorityClearing, readOnly],
+  );
+
+  // 按 6072e9be6 恢复（LP-0005）：旧位置 assets/harness/features/sidebar/list.js:1477-1483；
+  // 仅当共享偏好已就绪（sharedPreferencesReady=true）且为 default 排序时权威重置本地持久化状态优先序，冷启动未就绪时保护本地缓存不被擦除。
+  useEffect(() => {
+    if (effectivePrioritySort !== "status" && effectiveSharedPreferencesReady) {
+      sidebarStore.getState().resetPriorityStatusOrder(true);
+    }
+  }, [effectivePrioritySort, effectiveSharedPreferencesReady, sidebarStore]);
+
   // 优先事项分组头「更多功能」菜单项（置顶开关 + 加入顺序/状态优先互斥单选）
+  // 按 6072e9be6 恢复（LP-0736 / LP-0741）：旧位置 assets/harness/features/sidebar/list.js:1090-1148,1969-1992；
+  // 透传 accessibleLabel 至 PopoverMenuItem.ariaLabel，点击前二次校验在线与共享设置就绪态，
+  // 且当外部提供 onPrioritySortChange / onToggleShowPinnedInRecent 时不再提前改写 store 导致 beginPendingPrioritySort 短路丢弃服务端写入。
   const priorityMenuItems = useMemo<PopoverMenuItem[]>(() => {
     const descriptors = buildPriorityHeaderMenuItems({
       showPinned: effectiveShowPinned,
       prioritySort: effectivePrioritySort,
-      disabled: readOnly,
-      disabledReason: readOnly ? "只读模式下不可修改" : "",
+      disabled: priorityControls.menuDisabled,
+      disabledReason: priorityControls.menuDisabledReason,
     });
     return descriptors.map(desc => ({
       id: desc.id,
       group: desc.group,
       label: desc.label,
+      ariaLabel: desc.accessibleLabel,
       icon: mapActionIcon(desc.icon),
       // 按 v0.1.3 基线还原（UIP-0086）：透传“置顶”menuitemcheckbox 与排序项 menuitemradio 角色及 aria-checked 状态。
       role: desc.role,
@@ -1394,41 +1807,78 @@ export function WorkspaceSidebar({
       disabled: desc.disabled,
       onSelect: () => {
         keepPriorityMenuOpenRef.current = true;
+        const liveStore = sidebarStore.getState();
+        const liveScope = controlledScope !== undefined ? controlledScope : liveStore.scope;
+        const liveReady = controlledSharedPreferencesReady !== undefined ? controlledSharedPreferencesReady : liveStore.sharedPreferencesReady;
+        if (!liveScope || liveScope !== effectiveScope || anyBackendConnected === false || readOnly || !liveReady) return;
         if (desc.id === "show-pinned") {
           const nextShow = !effectiveShowPinned;
-          if (controlledShowPinned === undefined) sidebarStore.getState().setShowPinned(nextShow);
-          onToggleShowPinnedInRecent?.(nextShow);
+          if (onToggleShowPinnedInRecent) onToggleShowPinnedInRecent(nextShow);
+          else if (controlledShowPinned === undefined) liveStore.setShowPinned(nextShow);
         } else {
           const nextSort: PrioritySortMode = desc.id === "priority-sort-status" ? "status" : "default";
-          if (controlledPrioritySort === undefined) sidebarStore.getState().setPrioritySort(nextSort);
-          onPrioritySortChange?.(nextSort);
+          if (!shouldTriggerPrioritySortSwitch(nextSort, effectivePrioritySort, () => liveStore.hasPendingPrioritySort())) return;
+          if (onPrioritySortChange) onPrioritySortChange(nextSort);
+          else if (controlledPrioritySort === undefined) liveStore.setPrioritySort(nextSort);
         }
       },
     }));
   }, [
+    anyBackendConnected,
     controlledPrioritySort,
+    controlledScope,
+    controlledSharedPreferencesReady,
     controlledShowPinned,
     effectivePrioritySort,
+    effectiveScope,
     effectiveShowPinned,
     onPrioritySortChange,
     onToggleShowPinnedInRecent,
+    priorityControls.menuDisabled,
+    priorityControls.menuDisabledReason,
     readOnly,
     sidebarStore,
   ]);
 
-  // 过滤已彻底删除的会话
+  // 按 6072e9be6 恢复（LP-0738）：旧位置 assets/harness/features/sidebar/list.js:1395-1404；
+  // 提取当前主会话实时待处理审批与提问，仅合并至当前选中行的 requests 字段，不覆盖侧栏条目原有执行/未读状态。
+  const liveSelectedRequests = useMemo(() => {
+    if (!selectedThreadId || !mainReceiptOwner) return null;
+    const requests: { readonly method?: string }[] = [];
+    for (const item of mainReceiptOwner.approvals) {
+      if (!item.threadId || item.threadId === selectedThreadId) requests.push({ method: item.method });
+    }
+    for (const item of mainReceiptOwner.questions) {
+      if (!item.threadId || item.threadId === selectedThreadId) requests.push({ method: item.method });
+    }
+    return requests;
+  }, [mainReceiptOwner, selectedThreadId]);
+
+  // 过滤已彻底删除的会话，并为当前选中行合并正文实时审批/问答请求
   const liveGroups = useMemo(() => {
-    if (deletedThreadIdSet.size === 0) return groups;
+    if (deletedThreadIdSet.size === 0 && !liveSelectedRequests) return groups;
     return groups.map(group => ({
       ...group,
-      threads: (group.threads ?? []).filter(thread => !deletedThreadIdSet.has(thread.id)),
+      threads: (group.threads ?? [])
+        .filter(thread => !deletedThreadIdSet.has(thread.id))
+        .map(thread => mergeSelectedThreadRequests(thread, selectedThreadId, liveSelectedRequests)),
     }));
-  }, [deletedThreadIdSet, groups]);
+  }, [deletedThreadIdSet, groups, liveSelectedRequests, selectedThreadId]);
 
   const livePinnedThreads = useMemo(() => {
-    if (deletedThreadIdSet.size === 0) return pinnedThreads;
-    return pinnedThreads.filter(thread => !deletedThreadIdSet.has(thread.id));
-  }, [deletedThreadIdSet, pinnedThreads]);
+    if (deletedThreadIdSet.size === 0 && !liveSelectedRequests) return pinnedThreads;
+    return pinnedThreads
+      .filter(thread => !deletedThreadIdSet.has(thread.id))
+      .map(thread => mergeSelectedThreadRequests(thread, selectedThreadId, liveSelectedRequests));
+  }, [deletedThreadIdSet, liveSelectedRequests, pinnedThreads, selectedThreadId]);
+
+  const liveRecentThreads = useMemo(() => {
+    if (!recentThreads) return undefined;
+    if (deletedThreadIdSet.size === 0 && !liveSelectedRequests) return recentThreads;
+    return recentThreads
+      .filter(thread => !deletedThreadIdSet.has(thread.id))
+      .map(thread => mergeSelectedThreadRequests(thread, selectedThreadId, liveSelectedRequests));
+  }, [deletedThreadIdSet, liveSelectedRequests, recentThreads, selectedThreadId]);
 
   // S6 BUG ①：pinnedThreads 数组中的条目未必显式自带 pinned: true，统一以 ID 集合核验真实置顶态（对齐旧基线 list.js:1635）。
   const pinnedThreadIdSet = useMemo(() => new Set(livePinnedThreads.map(thread => thread.id)), [livePinnedThreads]);
@@ -1447,25 +1897,32 @@ export function WorkspaceSidebar({
       filterAndFlattenSidebar({
         groups: liveGroups,
         pinnedThreads: livePinnedThreads,
+        recentThreads: liveRecentThreads,
         instances,
         instanceFilter: effectiveInstanceFilter,
         query: effectiveQuery,
         collapsedProjectIds: effectiveCollapsed,
         pinnedSectionCollapsed: effectivePinnedCollapsed,
+        recentSectionCollapsed: effectiveRecentCollapsed,
         pinnedSort: effectivePinnedSort,
         // 按 v0.1.3 基线还原（UIP-0094）：接入 projectsSort（默认 updated_at）按最近活动时间降序混排项目内会话，桌面与手机抽屉共用。
         projectsSort: effectiveProjectsSort,
+        // 按 6072e9be6 恢复（LP-0005）：旧位置 assets/harness/features/sidebar/list.js:1469,1854-1862；项目视图底部「最近」分区按 chatsSort 排序。
+        chatsSort: effectiveChatsSort,
       }),
     [
+      effectiveChatsSort,
       effectiveCollapsed,
       effectiveInstanceFilter,
       effectivePinnedCollapsed,
       effectivePinnedSort,
       effectiveProjectsSort,
       effectiveQuery,
+      effectiveRecentCollapsed,
       instances,
       liveGroups,
       livePinnedThreads,
+      liveRecentThreads,
     ],
   );
 
@@ -1488,39 +1945,126 @@ export function WorkspaceSidebar({
     return undefined;
   }, [controlledPriorityIds, priorityThreadIdSet]);
 
-  const effectiveClearableIdsList = controlledClearableIds ?? storeClearableIds;
+  // 按 6072e9be6 恢复（LP-0035 / LP-0080）：旧位置 assets/harness/features/sidebar/list.js:1879-1896；
+  // 展示缓存态（statusAuthoritative === false）剥离可写清除资格且保持只读投影，防止冷启动误渲染清除按钮或改写 localStorage。
+  const effectiveClearableIdsList = storeSidebarStatusAuthoritative ? (controlledClearableIds ?? storeClearableIds) : [];
 
   const recentPriorityInputs = useMemo(() => {
-    const allSourceThreads: SidebarThreadEntry[] = recentThreads
-      ? [...recentThreads, ...livePinnedThreads]
+    const allSourceThreads: SidebarThreadEntry[] = liveRecentThreads
+      ? [...liveRecentThreads, ...livePinnedThreads]
       : [...liveGroups.flatMap(g => g.threads ?? []), ...livePinnedThreads];
     const byId = new Map<string, SidebarThreadEntry>();
     for (const item of allSourceThreads) {
       if (item?.id && !byId.has(item.id)) byId.set(item.id, item);
     }
-    const baseIds = effectivePriorityIdsList ?? allSourceThreads.filter(item => isRecentPriorityPendingState(item)).map(item => item.id);
+    const liveSelectedRequests =
+      selectedThreadId && mainReceiptOwner
+        ? [
+            ...(mainReceiptOwner.approvals ?? []).filter(req => !req.threadId || req.threadId === selectedThreadId),
+            ...(mainReceiptOwner.questions ?? []).filter(req => !req.threadId || req.threadId === selectedThreadId),
+          ]
+        : [];
+    const enrichItemForPending = (item: SidebarThreadEntry): SidebarThreadEntry =>
+      item.id === selectedThreadId && liveSelectedRequests.length > 0 && !(Array.isArray(item.requests) && item.requests.length > 0)
+        ? ({ ...item, requests: liveSelectedRequests } as SidebarThreadEntry)
+        : item;
+    const baseIds = effectivePriorityIdsList ?? allSourceThreads.filter(item => isRecentPriorityPendingState(enrichItemForPending(item))).map(item => item.id);
     const pendingById = new Map<string, boolean>();
+    let hasUnverified = !storeSidebarStatusAuthoritative;
     for (const id of baseIds) {
-      const item = byId.get(id);
-      if (item) pendingById.set(id, isRecentPriorityPendingState(item));
+      const item = byId.get(id) as (SidebarThreadEntry & { readonly statusUnverified?: boolean }) | undefined;
+      if (item?.statusUnverified === true || (!item && !storeSidebarComplete)) {
+        hasUnverified = true;
+      } else if (item) {
+        pendingById.set(id, isRecentPriorityPendingState(enrichItemForPending(item)));
+      }
     }
-    return { baseIds, pendingById };
-  }, [effectivePriorityIdsList, liveGroups, livePinnedThreads, recentThreads]);
+    return { baseIds, pendingById, hasUnverified };
+  }, [
+    effectivePriorityIdsList,
+    liveGroups,
+    livePinnedThreads,
+    liveRecentThreads,
+    mainReceiptOwner,
+    selectedThreadId,
+    storeSidebarComplete,
+    storeSidebarStatusAuthoritative,
+  ]);
+
+  // 按 6072e9be6 恢复（LP-0192）：旧位置 assets/harness/features/sidebar/list.js:1149-1167,2078-2097 & scripts/session-active-sync.test.mjs:338；
+  // 隐藏态跳过侧栏优先序写盘与 DOM 重排，仅维护 #sidebar-content._sidebarHiddenDeferred 标记；回前台经 flushDeferredSidebarRender 补绘，纯跨页 storage 投影保持只读不回写 localStorage。
+  const deferredFlushProjectionOnlyRef = useRef(false);
+  const [deferredFlushTick, setDeferredFlushTick] = useState(0);
+  const hiddenRenderCtrlRef = useRef<ReturnType<typeof createSidebarHiddenRenderController> | null>(null);
+  if (!hiddenRenderCtrlRef.current) {
+    hiddenRenderCtrlRef.current = createSidebarHiddenRenderController({
+      getDocument: () => (typeof document !== "undefined" ? document : null),
+      getRoot: () => sidebarContentRef.current as DeferredSidebarRootElement | null,
+      onRender: ({ projectionOnly }) => {
+        deferredFlushProjectionOnlyRef.current = projectionOnly;
+        setDeferredFlushTick(v => v + 1);
+      },
+    });
+  }
 
   // 严格在 effect 中结算「状态优先」排序演进与延迟下沉状态机，禁止在 render / useMemo 内触发 Zustand set
+  // 用户要求（2026-12-10）：在“状态优先”保护期（当前聚焦保位或切离/防抖宽限期，尚未沉至执行中/待处理会话之后）内，
+  // “移出分组”与“清除已读会话”同步保持不可用；正式下沉至已消除层时立即解锁，若此前因 5 秒防重复刷新尚缺服务端
+  // recentPriorityClearableIds，则在正式下沉帧主动后台补拉一次侧栏同步解锁并消重 5 秒定时器。（LP-0740 按 6072e9be6 恢复）
   useEffect(() => {
     if (effectiveViewMode !== "recent" || effectivePrioritySort !== "status") return;
+    if (isWorkspaceDocumentHidden()) {
+      hiddenRenderCtrlRef.current?.requestRender({ projectionOnly: false });
+      return;
+    }
     const storeState = sidebarStore.getState();
     if (storeState.prioritySort !== "status") {
       storeState.setPrioritySort("status", { authoritative: false });
     }
+    const isDeferredProjectionOnly = deferredFlushProjectionOnlyRef.current;
+    deferredFlushProjectionOnlyRef.current = false;
+    const canRefreshClearable = Boolean(effectiveScope && anyBackendConnected !== false);
+    // 按 6072e9be6 恢复（LP-0049）：旧位置 assets/harness/features/sidebar/list.js:673-688；
+    // 离开主会话页（activeRoute !== "sessions"）返回 null 触发 4s/10s 下沉；在会话页内（含折叠侧栏或手机合起抽屉）透传所属主会话 focusedThreadId 持续保位。
+    const effectiveFocusedThreadId = activeRoute !== "sessions" ? null : focusedThreadId !== undefined ? focusedThreadId : selectedThreadId;
     sidebarStore.getState().evaluatePriorityStatusOrder({
       baseIds: recentPriorityInputs.baseIds,
       pendingById: recentPriorityInputs.pendingById,
-      focusedThreadId: sidebarVisible ? selectedThreadId : null,
+      focusedThreadId: effectiveFocusedThreadId,
       hasUnsentDraft,
+      readOnlyProjection: isDeferredProjectionOnly || !storeSidebarStatusAuthoritative || !storeSidebarComplete || recentPriorityInputs.hasUnverified,
+      complete: storeSidebarComplete,
+      statusAuthoritative: storeSidebarStatusAuthoritative,
+      hasUnverified: recentPriorityInputs.hasUnverified,
+      canRefreshClearable,
+      onDemotionSettled: demotedIds => {
+        if (!canRefreshClearable || demotedIds.length === 0) return;
+        const knownClearable = new Set(effectiveClearableIdsList);
+        const priorityIdSet = new Set(recentPriorityInputs.baseIds);
+        const missingIds = demotedIds.filter(id => priorityIdSet.has(id) && !knownClearable.has(id));
+        if (missingIds.length === 0) return;
+        if (onDemotionRefreshSidebar) onDemotionRefreshSidebar(missingIds);
+        else sidebarStore.getState().requestPriorityDemotionRefresh(missingIds);
+      },
     });
-  }, [effectivePrioritySort, effectiveViewMode, hasUnsentDraft, recentPriorityInputs, selectedThreadId, sidebarStore, sidebarVisible, storeDemotionTick]);
+  }, [
+    activeRoute,
+    anyBackendConnected,
+    deferredFlushTick,
+    effectiveClearableIdsList,
+    effectivePrioritySort,
+    effectiveScope,
+    effectiveViewMode,
+    focusedThreadId,
+    hasUnsentDraft,
+    onDemotionRefreshSidebar,
+    recentPriorityInputs,
+    selectedThreadId,
+    sidebarStore,
+    storeDemotionTick,
+    storeSidebarComplete,
+    storeSidebarStatusAuthoritative,
+  ]);
 
   const { orderedPriorityIds, protectedPriorityIds } = useMemo(() => {
     if (effectiveViewMode !== "recent" || effectivePrioritySort !== "status") {
@@ -1542,7 +2086,7 @@ export function WorkspaceSidebar({
     () =>
       prepareRecentSidebarView({
         groups: liveGroups,
-        recentThreads,
+        recentThreads: liveRecentThreads,
         pinnedThreads: livePinnedThreads,
         instances,
         instanceFilter: effectiveInstanceFilter,
@@ -1573,14 +2117,26 @@ export function WorkspaceSidebar({
       instances,
       liveGroups,
       livePinnedThreads,
+      liveRecentThreads,
       orderedPriorityIds,
       protectedPriorityIds,
-      recentThreads,
       storeRecentLimit,
     ],
   );
 
-  const collapsedSectionSet = useMemo(() => new Set(storeCollapsedSectionIds), [storeCollapsedSectionIds]);
+  // 按 6072e9be6 恢复（LP-0044）：旧位置 assets/harness/features/sidebar/list.js:1265-1335；
+  // 左键按压侧栏行/分组头/加载更多期间同时冻结项目视图与最近视图后台重排，click 或松手释放后立即提交最新快照。
+  const isPressingNow = storePressingSidebar || sidebarStore.getState().priorityDemotionState.pressingSidebar;
+  const projectTreeFreezeGateRef = useRef<PressFreezeGate<typeof preparedTree> | null>(null);
+  if (!projectTreeFreezeGateRef.current) {
+    projectTreeFreezeGateRef.current = createPressFreezeGate<typeof preparedTree>();
+  }
+  const displayedTree = projectTreeFreezeGateRef.current.resolve(preparedTree, isPressingNow);
+  const recentViewFreezeGateRef = useRef<PressFreezeGate<typeof recentView> | null>(null);
+  if (!recentViewFreezeGateRef.current) {
+    recentViewFreezeGateRef.current = createPressFreezeGate<typeof recentView>();
+  }
+  const displayedRecentView = recentViewFreezeGateRef.current.resolve(recentView, isPressingNow);
 
   const handleExpandProject = useCallback(
     (projectId: string, totalCount: number) => {
@@ -1614,6 +2170,8 @@ export function WorkspaceSidebar({
       const isDeleting = Boolean(deletion && deletion.state !== "confirming" && deletion.state !== "deleted");
       switch (actionId) {
         case "rename":
+          // 按 6072e9be6 恢复（LP-0399）：旧位置 assets/harness/features/sidebar/actions.js:611-612；只读或全局离线时拦截打开重命名弹窗。
+          if (readOnly || anyBackendConnected === false) break;
           // 用户要求从左侧菜单弹窗改名；沿用后端 1–200 字符限制，只有成功回执才能更新各列表和当前标题。
           if (onSubmitRenameThread) setRenameTarget(thread);
           else onRenameThread?.(thread);
@@ -1621,11 +2179,18 @@ export function WorkspaceSidebar({
         case "toggle-pin":
           onTogglePinThread?.(thread);
           break;
-        case "toggle-read":
-          onToggleReadThread?.(thread);
+        case "toggle-read": {
+          // 按 6072e9be6 恢复（LP-0738）：旧位置 assets/harness/features/sidebar/list.js:1647-1649；
+          // 统一右键菜单显示与点击动作的未读口径，避免仅含 unread 标记的会话动作反转。
+          const status = resolveSessionStatus(thread);
+          const underlyingStatus = status.state === "occupied" ? resolveSessionStatus({ ...thread, externalWriter: false }) : status;
+          const isUnread = resolveSidebarThreadUnreadState(thread, underlyingStatus);
+          onToggleReadThread?.(thread.hasUnreadTurn === isUnread ? thread : { ...thread, hasUnreadTurn: isUnread });
           break;
+        }
         case "open-in-window":
-          onOpenThreadInWindow?.(thread);
+          // 按 6072e9be6 恢复（LP-0731）：旧位置 assets/harness/features/sidebar/actions.js:600；仅对合法会话 ID 派发独立窗口打开。
+          if (validRelatedThreadId(thread.id)) onOpenThreadInWindow?.(thread);
           break;
         case "copy-cwd":
           if (onCopyThreadCwd) onCopyThreadCwd(thread);
@@ -1652,6 +2217,7 @@ export function WorkspaceSidebar({
       }
     },
     [
+      anyBackendConnected,
       getThreadDeletion,
       onCheckThreadDeletion,
       onCopyThreadCwd,
@@ -1664,6 +2230,7 @@ export function WorkspaceSidebar({
       onSubmitRenameThread,
       onTogglePinThread,
       onToggleReadThread,
+      readOnly,
     ],
   );
 
@@ -1712,15 +2279,21 @@ export function WorkspaceSidebar({
     const status = resolveSessionStatus(thread);
     const deletion = getThreadDeletion(thread.id);
     const isProtected = protectedPriorityIds.has(thread.id);
-    const clearableByCallback = canRemoveThreadFromPriority ? canRemoveThreadFromPriority(thread) : Boolean(onRemoveThreadFromPriority);
-    const canRemoveFromPriority = !isProtected && !priorityClearing && clearableByCallback;
-    const removeReason = priorityClearing
-      ? "正在移出优先事项"
-      : isProtected
-        ? "保护期内暂不可移出分组，下沉后可移出"
-        : !clearableByCallback
-          ? "仅空闲且已读的会话可移出分组"
-          : "";
+    // 按 6072e9be6 恢复（LP-0741）：旧位置 assets/harness/features/sidebar/list.js:1998-2016（priorityRemoveFor）；
+    // 未传 canRemoveThreadFromPriority 时自动按服务端核验的 recentView.clearablePriorityIds 裁决，并补齐离线/无 scope/保护期/非空闲禁用原因。
+    const clearableByCallback = canRemoveThreadFromPriority
+      ? canRemoveThreadFromPriority(thread)
+      : Boolean(onRemoveThreadFromPriority) && recentView.clearablePriorityIds.includes(thread.id);
+    const priorityRemove = resolvePriorityRemoveState({
+      scope: effectiveScope,
+      online: anyBackendConnected !== false,
+      readOnly,
+      clearing: priorityClearing,
+      protectedPending: isProtected,
+      clearable: clearableByCallback,
+    });
+    const canRemoveFromPriority = !priorityRemove.disabled;
+    const removeReason = priorityRemove.disabledReason;
     // W-01：按目标会话所属后端独立裁决连接可用性，不因主面板选中离线后端而锁死在线后端的会话动作。
     const targetBackendConnected = isThreadBackendConnected ? isThreadBackendConnected(thread) : anyBackendConnected !== false;
 
@@ -1739,7 +2312,14 @@ export function WorkspaceSidebar({
       unreadPending: Boolean(unreadPendingSet?.has(thread.id)),
       deletion,
       deletionCheckPending: Boolean(checkingDeletionSet?.has(thread.id) || sidebarStore.getState().isThreadDeletionChecking(thread.id, storeScope)),
-      deletionConflict: Boolean(deletionConflictSet?.has(thread.id)),
+      deletionConflict: deletionConflictSet
+        ? deletionConflictSet.has(thread.id)
+        : hasLiveThreadDeletionConflict(thread.id, {
+            sidebarBusy,
+            selectedThreadId,
+            threadLiveById: useThreadLiveStore.getState().byThreadId,
+            receiptOwners: receiptStore.getState().owners,
+          }),
     }).map<ContextMenuItem>(desc => {
       if (desc.id === "open-in-local") {
         // S6 BUG ③：恢复「打开方式 >」二级子菜单，结合 openInModel.ts 30s 缓存与按实例过滤。
@@ -1764,9 +2344,11 @@ export function WorkspaceSidebar({
           ...openInSubmenu,
         };
       }
+      // 按 6072e9be6 恢复（LP-0197）：旧位置 assets/harness/features/sidebar/list.js:2002-2016；透传禁用原因至菜单项 title。
       return {
         id: desc.id,
         label: desc.label,
+        title: desc.accessibleLabel,
         icon: mapActionIcon(desc.icon),
         danger: desc.danger,
         disabled: desc.disabled,
@@ -1794,6 +2376,7 @@ export function WorkspaceSidebar({
     dispatchProjectAction,
     dispatchThreadAction,
     effectiveCanOpenInWindow,
+    effectiveScope,
     explorerIconFallback,
     getThreadDeletion,
     isThreadBackendConnected,
@@ -1810,48 +2393,133 @@ export function WorkspaceSidebar({
     priorityClearing,
     protectedPriorityIds,
     readOnly,
+    receiptStore,
+    recentView.clearablePriorityIds,
+    selectedThreadId,
+    sidebarBusy,
     sidebarStore,
     storeScope,
     threadOpenInTargets,
     unreadPendingSet,
   ]);
 
-  const showMultiInstanceBadge = enabledInstances.length > 1;
-  const hasRawData = liveGroups.length > 0 || livePinnedThreads.length > 0 || (recentThreads?.length ?? 0) > 0;
+  // 用户要求 Codex、Claude 与 Antigravity 列表均显示对应品牌，置顶不再用通用聊天图标。（LP-0738 按 6072e9be6 恢复）
+  const showMultiInstanceBadge = true;
+  const hasRawData = liveGroups.length > 0 || livePinnedThreads.length > 0 || (liveRecentThreads?.length ?? 0) > 0;
 
-  const openThreadContextMenu = useCallback((thread: SidebarThreadEntry, inPrioritySection: boolean, point: ContextMenuPoint) => {
-    setContextMenuTarget({ kind: "thread", thread, inPrioritySection, point });
+  const prefetchThreadOpenInTargets = useCallback(
+    (thread: SidebarThreadEntry | undefined | null) => {
+      if (!thread || !canOpenInLocalApp || !onLoadThreadOpenInTargets || rowMenuDisabled) return;
+      const cache = openInTargetsCacheRef.current;
+      if (!cache) return;
+      const contextKey = buildOpenInContextKey({
+        scope: storeScope,
+        threadId: thread.id,
+        cwd: thread.cwd,
+        instanceId: thread.instanceId,
+      });
+      if (cache.peek(contextKey)) return;
+      void cache
+        .getOrFetch(contextKey, async fetchSignal => {
+          const list = await onLoadThreadOpenInTargets(thread, fetchSignal);
+          return { targets: Array.isArray(list) ? [...list] : [] };
+        })
+        .catch(() => {});
+    },
+    [canOpenInLocalApp, onLoadThreadOpenInTargets, rowMenuDisabled, storeScope],
+  );
+
+  const findThreadByRowKey = useCallback(
+    (rowKey: string): SidebarThreadEntry | null => {
+      const idx = rowKey.lastIndexOf(":");
+      const threadId = idx >= 0 ? rowKey.slice(idx + 1) : rowKey;
+      if (!threadId) return null;
+      for (const item of [...(liveRecentThreads ?? []), ...livePinnedThreads]) {
+        if (item.id === threadId) return item;
+      }
+      for (const group of liveGroups) {
+        const hit = (group.threads ?? []).find(item => item.id === threadId);
+        if (hit) return hit;
+      }
+      return null;
+    },
+    [liveGroups, livePinnedThreads, liveRecentThreads],
+  );
+
+  const openThreadContextMenu = useCallback((thread: SidebarThreadEntry, inPrioritySection: boolean, point: ContextMenuPoint, opts?: RowMenuOpenOptions) => {
+    setContextMenuTarget({
+      kind: "thread",
+      thread,
+      inPrioritySection,
+      point,
+      restoreFocusOnClose: opts?.restoreFocusOnClose ?? false,
+      restoreFocusTarget: opts?.restoreFocusTarget ?? null,
+    });
     setContextMenuOpen(true);
   }, []);
+
+  const handleRecentOpenThreadContextMenu = useCallback(
+    (thread: SidebarThreadEntry, inPrioritySection: boolean, point: ContextMenuPoint, opts?: RowMenuOpenOptions) => {
+      if (!opts) {
+        const prefix = inPrioritySection ? "recent:priority:" : "recent:";
+        const candidateKeys = [`${prefix}${thread.id}`, `recent:pinned:${thread.id}`, `recent:regular:${thread.id}`];
+        for (const key of candidateKeys) {
+          const handled = consumeRecentContextMenu(key, point, (pt, openOpts) => openThreadContextMenu(thread, inPrioritySection, pt, openOpts));
+          if (handled !== null) return;
+        }
+      }
+      openThreadContextMenu(thread, inPrioritySection, point, opts);
+    },
+    [consumeRecentContextMenu, openThreadContextMenu],
+  );
+
+  const handleRecentRowPointerDown = useCallback(
+    (event: ReactPointerEvent<HTMLElement>, openMenu: (point: ContextMenuPoint, opts?: RowMenuOpenOptions) => void, rowKey: string) => {
+      handleRowPointerDown(event, openMenu, rowKey, () => prefetchThreadOpenInTargets(findThreadByRowKey(rowKey)));
+    },
+    [findThreadByRowKey, handleRowPointerDown, prefetchThreadOpenInTargets],
+  );
+
+  const buildRowContextMenuHandlers = useCallback(
+    (rowKey: string, openMenuAt: (point: ContextMenuPoint, opts?: RowMenuOpenOptions) => void, onPointerPrefetch?: () => void) => ({
+      onPointerDown: (event: ReactPointerEvent<HTMLDivElement>) => handleRowPointerDown(event, openMenuAt, rowKey, onPointerPrefetch),
+      onContextMenu: (event: ReactMouseEvent<HTMLDivElement>) => {
+        event.preventDefault();
+        event.stopPropagation();
+        handleRowContextMenu(event, openMenuAt, rowKey);
+      },
+      onKeyDown: (event: ReactKeyboardEvent<HTMLDivElement>) => {
+        if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+          event.preventDefault();
+          disposeGesture();
+          const rect = event.currentTarget.getBoundingClientRect();
+          openMenuAt({ x: Math.round(rect.right), y: Math.round(rect.bottom) }, { restoreFocusOnClose: true, restoreFocusTarget: event.currentTarget });
+        }
+      },
+    }),
+    [disposeGesture, handleRowContextMenu, handleRowPointerDown],
+  );
 
   const renderProjectRow = useCallback(
     (row: FlattenedSidebarProjectRow) => {
       const project = row.group as SidebarProjectEntry;
       const rowKey = `project:${project.id}`;
       const isProjectMenuOpen = contextMenuOpen && contextMenuTarget?.kind === "project" && contextMenuTarget.project.id === project.id;
-      const openMenuAt = (point: ContextMenuPoint) => {
-        setContextMenuTarget({ kind: "project", project, point });
+      const openMenuAt = (point: ContextMenuPoint, opts?: RowMenuOpenOptions) => {
+        setContextMenuTarget({
+          kind: "project",
+          project,
+          point,
+          restoreFocusOnClose: opts?.restoreFocusOnClose ?? false,
+          restoreFocusTarget: opts?.restoreFocusTarget ?? null,
+        });
         setContextMenuOpen(true);
       };
       return (
-        <div
-          onPointerDown={event => handleRowPointerDown(event, openMenuAt, rowKey)}
-          onContextMenu={(event: ReactMouseEvent<HTMLDivElement>) => {
-            event.preventDefault();
-            event.stopPropagation();
-            openMenuAt({ x: event.clientX, y: event.clientY });
-          }}
-          onKeyDown={(event: ReactKeyboardEvent<HTMLDivElement>) => {
-            if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
-              event.preventDefault();
-              const rect = event.currentTarget.getBoundingClientRect();
-              openMenuAt({ x: Math.round(rect.right), y: Math.round(rect.bottom) });
-            }
-          }}
-          className="group/project flex min-w-0 flex-1 items-center justify-between gap-2"
-        >
+        <div {...buildRowContextMenuHandlers(rowKey, openMenuAt)} className="group/project flex min-w-0 flex-1 items-center justify-between gap-2">
           {/* 对齐旧基线 sidebar/list.js:1757：项目行仅使用展开/折叠文件夹图标 + 项目名称，不加左侧箭头与右侧数字计数。 */}
-          <span className="inline-flex min-w-0 flex-1 items-center gap-2">
+          {/* 按 6072e9be6 恢复（LP-0739）：旧位置 assets/harness/features/sidebar/list.js:1747,1757；悬浮提示完整项目目录。 */}
+          <span title={project.cwd || project.path || project.name || row.label} className="inline-flex min-w-0 flex-1 items-center gap-2">
             {row.collapsed ? <FolderClosedIcon size={16} className="shrink-0 text-muted" /> : <Icon name="folder" size={16} className="shrink-0 text-muted" />}
             <span className="min-w-0 truncate">{row.label}</span>
           </span>
@@ -1860,6 +2528,7 @@ export function WorkspaceSidebar({
             type="button"
             data-row-menu-button="true"
             disabled={rowMenuDisabled}
+            aria-haspopup="menu"
             aria-expanded={isProjectMenuOpen}
             aria-label={`项目「${row.label}」更多操作`}
             onClick={event => {
@@ -1867,7 +2536,10 @@ export function WorkspaceSidebar({
               event.stopPropagation();
               if (rowMenuDisabled) return;
               const rect = event.currentTarget.getBoundingClientRect();
-              openMenuAt({ x: Math.round(rect.right), y: Math.round(rect.bottom) });
+              openMenuAt({ x: Math.round(rect.right), y: Math.round(rect.bottom) }, { restoreFocusOnClose: true, restoreFocusTarget: event.currentTarget });
+            }}
+            onKeyDown={event => {
+              handleRowMenuButtonKeyDown(event, { disabled: rowMenuDisabled, onOpenMenu: openMenuAt });
             }}
             className={cn(
               // 按 v0.1.3 基线还原（UIP-0074 / UIP-0123，tokens.css:142 & layout.css:273）：项目分组标题行“…”图标继承主前景色 text-fg（深色 rgb(212, 212, 212)）、悬停保持透明无灰底，
@@ -1884,41 +2556,26 @@ export function WorkspaceSidebar({
         </div>
       );
     },
-    [contextMenuOpen, contextMenuTarget, handleRowPointerDown, rowMenuDisabled, showRowMenuAlways],
+    [buildRowContextMenuHandlers, contextMenuOpen, contextMenuTarget, rowMenuDisabled, showRowMenuAlways],
   );
 
   const renderThreadRow = useCallback(
     (row: FlattenedSidebarThreadRow) => {
       const thread = row.thread as SidebarThreadEntry;
       const rowKey = `thread:${row.projectId ?? "pinned"}:${thread.id}`;
-      const status = resolveSessionStatus(thread);
-      const deletion = getThreadDeletion(thread.id);
-      const badges = resolveThreadSecondaryBadges(thread, { deletion });
-      const titleText = thread.title?.trim() || thread.id;
+      const { status, badges, titleText, titleTooltip, threadBackend } = resolveProjectThreadRowMeta(thread, getThreadDeletion(thread.id));
       // S6 BUG ②：项目视图中不存在「优先事项」分组，inPrioritySection 恒为 false，禁止误显「移出分组」（仅最近视图优先事项分组显示）。
-      const openMenuAt = (point: ContextMenuPoint) => openThreadContextMenu(thread, false, point);
+      const openMenuAt = (point: ContextMenuPoint, opts?: RowMenuOpenOptions) => openThreadContextMenu(thread, false, point, opts);
 
       return (
         <div
           data-deletion-locked={badges.isDeletionLocked ? "true" : undefined}
-          onPointerDown={event => handleRowPointerDown(event, openMenuAt, rowKey)}
-          onContextMenu={(event: ReactMouseEvent<HTMLDivElement>) => {
-            event.preventDefault();
-            event.stopPropagation();
-            openMenuAt({ x: event.clientX, y: event.clientY });
-          }}
-          onKeyDown={(event: ReactKeyboardEvent<HTMLDivElement>) => {
-            if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
-              event.preventDefault();
-              const rect = event.currentTarget.getBoundingClientRect();
-              openMenuAt({ x: Math.round(rect.right), y: Math.round(rect.bottom) });
-            }
-          }}
+          {...buildRowContextMenuHandlers(rowKey, openMenuAt, () => prefetchThreadOpenInTargets(thread))}
           className={cn("group/thread flex min-w-0 flex-1 items-center justify-between gap-2", badges.isDeletionLocked && "opacity-60")}
         >
-          {/* 对齐旧基线 sidebar/list.js:1841 与 conversation.css:426：项目/置顶会话行均为单行，品牌图标按文字 1em（13px 且随字号缩放）保留原色。 */}
-          <div className="flex min-w-0 flex-1 items-center gap-[3px]">
-            {showMultiInstanceBadge && thread.backend ? <InstanceBackendIcon backend={thread.backend} size="1em" className="shrink-0" /> : null}
+          {/* 对齐旧基线 sidebar/list.js:1536,1620,1841 与 conversation.css:426：项目/置顶/最近会话行均为单行，始终显示品牌图标与状态/删除悬浮提示。 */}
+          <div title={titleTooltip} className="flex min-w-0 flex-1 items-center gap-[3px]">
+            <InstanceBackendIcon backend={threadBackend} size="1em" className="shrink-0" />
             <span className="min-w-0 flex-1 truncate">{titleText}</span>
           </div>
 
@@ -1937,11 +2594,12 @@ export function WorkspaceSidebar({
       );
     },
     [
+      buildRowContextMenuHandlers,
       contextMenuOpen,
       contextMenuTarget,
       getThreadDeletion,
-      handleRowPointerDown,
       openThreadContextMenu,
+      prefetchThreadOpenInTargets,
       rowMenuDisabled,
       showMultiInstanceBadge,
       showRowMenuAlways,
@@ -1997,6 +2655,73 @@ export function WorkspaceSidebar({
     }
     return undefined;
   }, [sidebarVisible, effectiveViewMode, loading, error]);
+
+  // 按 6072e9be6 恢复（LP-0190 / LP-0192）：旧位置 assets/harness/features/sidebar/list.js:908-926,1149-1167,2078-2097；
+  // 浏览器多标签页/多窗口共享同一授权 scope 时，监听其他页对状态优先序的写入或清空并严格只做只读投影；
+  // 隐藏态收到跨页 storage 时仅标记只读延后重绘，回前台经 flushDeferredSidebarRender 一次性补绘且保持只读不回写 localStorage。
+  useEffect(() => {
+    if (typeof window === "undefined") return undefined;
+    const disposeStorageSync = installSidebarPriorityStorageSync({
+      win: window,
+      doc: typeof document !== "undefined" ? document : null,
+      sidebarStore,
+    });
+    const onHiddenStorage = () => {
+      if (isWorkspaceDocumentHidden()) {
+        hiddenRenderCtrlRef.current?.requestRender({ projectionOnly: true });
+      }
+    };
+    const onFlushDeferred = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ readonly projectionOnly?: boolean }>).detail;
+      deferredFlushProjectionOnlyRef.current = detail?.projectionOnly === true;
+      setDeferredFlushTick(v => v + 1);
+    };
+    const onVisibilityReturn = () => {
+      hiddenRenderCtrlRef.current?.flushDeferred();
+    };
+    window.addEventListener("storage", onHiddenStorage);
+    window.addEventListener(ELVES_FLUSH_DEFERRED_SIDEBAR_EVENT, onFlushDeferred);
+    window.addEventListener("pageshow", onVisibilityReturn);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityReturn);
+    }
+    return () => {
+      disposeStorageSync();
+      window.removeEventListener("storage", onHiddenStorage);
+      window.removeEventListener(ELVES_FLUSH_DEFERRED_SIDEBAR_EVENT, onFlushDeferred);
+      window.removeEventListener("pageshow", onVisibilityReturn);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityReturn);
+      }
+    };
+  }, [sidebarStore]);
+
+  // 按 6072e9be6 恢复（LP-0736）：旧位置 assets/harness/features/sidebar/list.js:1174-1320；
+  // 在 #sidebar-content 上安装完整按压守卫（含 window 级释放、同行 60ms/拖出 0ms/click 立即解锁与 1500ms 兜底），覆盖项目视图与最近视图全部可点击行。
+  useEffect(() => {
+    const content = sidebarContentRef.current;
+    if (!content || typeof window === "undefined") return undefined;
+    return installSidebarPressGuard({
+      root: content,
+      win: window,
+      onPressingChange: pressing => sidebarStore.getState().setSidebarPressing(pressing),
+    });
+  }, [sidebarStore]);
+
+  // 按 6072e9be6 恢复（LP-0737）：旧位置 assets/harness/features/sidebar/list.js:1358-1373；
+  // 窗口失焦或页面切后台（document.hidden）时立即复位 hoveringPriorityArea，防止优先事项沉降永久挂起。
+  useEffect(() => {
+    if (typeof window === "undefined" && typeof document === "undefined") return undefined;
+    const dispose = installPriorityHoverResetListeners({
+      win: typeof window !== "undefined" ? window : null,
+      doc: typeof document !== "undefined" ? document : null,
+      onReset: () => sidebarStore.getState().setPriorityHovering(false),
+    });
+    return () => {
+      dispose();
+      sidebarStore.getState().setPriorityHovering(false);
+    };
+  }, [effectiveViewMode, sidebarStore]);
 
   // 按 v0.1.3 基线还原（UIP-0097 / UIP-0102）：右键菜单容器无障碍名称携带目标标题（「<项目名> 的项目菜单」/「<会话标题> 的会话菜单」），桌面与手机长按共用。
   const contextMenuAriaLabel =
@@ -2114,10 +2839,10 @@ export function WorkspaceSidebar({
             <RevalidatingContainer revalidating={revalidating} className="flex min-h-0 flex-1 flex-col" bodyClassName="flex min-h-0 flex-1 flex-col">
               {effectiveViewMode === "recent" ? (
                 <SidebarRecentView
-                  view={recentView}
+                  view={displayedRecentView}
                   selectedThreadId={selectedThreadId}
                   collapsedSectionIds={collapsedSectionSet}
-                  searchActive={effectiveQuery.trim().length > 0}
+                  searchActive={isSearchActive}
                   showPinned={effectiveShowPinned}
                   showMultiInstanceBadge={showMultiInstanceBadge}
                   readOnly={readOnly}
@@ -2125,12 +2850,16 @@ export function WorkspaceSidebar({
                   showRowMenuAlways={showRowMenuAlways}
                   activeMenuThreadId={contextMenuOpen && contextMenuTarget?.kind === "thread" ? contextMenuTarget.thread.id : null}
                   priorityClearing={priorityClearing}
+                  priorityClearDisabled={priorityControls.clearDisabled}
                   priorityOptionsMenuOpen={priorityOptionsMenuOpen}
                   priorityMenuItems={priorityMenuItems}
                   loadingMore={effectiveLoadingMore}
                   emptyState={emptyStateNode}
                   getThreadDeletion={getThreadDeletion}
-                  onToggleSection={sectionKey => sidebarStore.getState().toggleSectionCollapsed(sectionKey)}
+                  onToggleSection={sectionKey => {
+                    if (isSearchActive) return;
+                    sidebarStore.getState().toggleSectionCollapsed(sectionKey);
+                  }}
                   onClearPriorityRead={ids => onClearPriorityRead?.(ids)}
                   onPriorityOptionsMenuOpenChange={nextOpen => {
                     if (!nextOpen && keepPriorityMenuOpenRef.current) {
@@ -2141,10 +2870,9 @@ export function WorkspaceSidebar({
                     setPriorityOptionsMenuOpen(nextOpen);
                   }}
                   onPriorityAreaHoverChange={(hovering, pointerType) => sidebarStore.getState().setPriorityHovering(hovering, pointerType)}
-                  onSidebarPressChange={pressing => sidebarStore.getState().setSidebarPressing(pressing)}
                   onSelectThread={thread => onSelectThread?.(thread)}
-                  onOpenThreadContextMenu={openThreadContextMenu}
-                  onRowPointerDown={handleRowPointerDown}
+                  onOpenThreadContextMenu={handleRecentOpenThreadContextMenu}
+                  onRowPointerDown={handleRecentRowPointerDown}
                   consumeSwallowedLongPressClick={consumeSwallowedClick}
                   onShowMoreLocalRecent={() => sidebarStore.getState().expandRecentLimit(RECENT_LIMIT_STEP)}
                   onLoadMoreServer={onLoadMore}
@@ -2152,15 +2880,19 @@ export function WorkspaceSidebar({
               ) : (
                 <>
                   <VirtualizedSidebarList
-                    groups={preparedTree.groups}
-                    pinnedThreads={preparedTree.pinnedThreads}
+                    groups={displayedTree.groups}
+                    pinnedThreads={displayedTree.pinnedThreads}
+                    recentThreads={displayedTree.recentThreads}
+                    freezeUpdates={isPressingNow}
                     collapsedProjectIds={effectiveCollapsed}
-                    pinnedSectionCollapsed={effectivePinnedCollapsed}
-                    projectsSectionCollapsed={effectiveQuery.trim().length > 0 ? false : projectsSectionCollapsed}
-                    projectThreadLimit={effectiveQuery.trim().length > 0 ? null : effectiveProjectThreadLimit}
+                    pinnedSectionCollapsed={isSearchActive ? false : effectivePinnedCollapsed}
+                    projectsSectionCollapsed={isSearchActive ? false : projectsSectionCollapsed}
+                    recentSectionCollapsed={isSearchActive ? false : effectiveRecentCollapsed}
+                    searchActive={isSearchActive}
+                    projectThreadLimit={isSearchActive ? null : effectiveProjectThreadLimit}
                     expandedProjectLimits={effectiveExpandedProjectLimits}
                     onExpandProjectLimit={handleExpandProject}
-                    emptyProjectHint={effectiveQuery.trim().length > 0 ? null : resolveEmptyProjectHint}
+                    emptyProjectHint={isSearchActive ? null : resolveEmptyProjectHint}
                     selectedThreadId={selectedThreadId}
                     activeProjectId={activeProjectId}
                     filter={{ keepEmptyProjects: true }}
@@ -2177,7 +2909,8 @@ export function WorkspaceSidebar({
                       handleToggleProject(projectId, nextCollapsed);
                     }}
                     onTogglePinnedSection={handleTogglePinnedSection}
-                    onToggleProjectsSection={() => sidebarStore.getState().toggleSectionCollapsed("project:projects")}
+                    onToggleProjectsSection={handleToggleProjectsSection}
+                    onToggleRecentSection={handleToggleRecentSection}
                     renderProjectRow={renderProjectRow}
                     renderThreadRow={renderThreadRow}
                     emptyState={emptyStateNode}
@@ -2206,7 +2939,14 @@ export function WorkspaceSidebar({
         </div>
 
         {showMobileBottomNav && onOpenSettings ? (
-          <MobileBottomNav platform={platform} activeRoute={activeRoute} onOpenSettings={onOpenSettings} onLogout={onLogout} loggingOut={loggingOut} />
+          <MobileBottomNav
+            platform={platform}
+            activeRoute={activeRoute}
+            onOpenSettings={onOpenSettings}
+            settingsButtonRef={mobileSettingsButtonRef}
+            onLogout={onLogout}
+            loggingOut={loggingOut}
+          />
         ) : null}
 
         {/* 对齐 6072e9be6 features/sidebar/list.js:1666,1797：会话右键菜单固定 224px 宽，项目右键菜单采用 112px 紧凑自适应宽。 */}
@@ -2216,6 +2956,8 @@ export function WorkspaceSidebar({
           items={contextMenuItems}
           width={contextMenuTarget?.kind === "thread" ? 224 : undefined}
           minWidth={contextMenuTarget?.kind === "project" ? COMPACT_CONTEXT_MENU_MIN_WIDTH : undefined}
+          restoreFocusOnClose={contextMenuTarget?.restoreFocusOnClose}
+          restoreFocusTarget={contextMenuTarget?.restoreFocusTarget ?? null}
           onOpenChange={nextOpen => {
             setContextMenuOpen(nextOpen);
             if (!nextOpen) setContextMenuTarget(null);
@@ -2226,12 +2968,16 @@ export function WorkspaceSidebar({
         />
 
         {onSubmitRenameThread ? (
+          // 按 6072e9be6 恢复（LP-0399）：旧位置 assets/harness/channels.js:532 & features/sidebar/actions.js:612,675,738；
+          // 透传全局在线态，离线时禁用重命名保存与自动命名按钮并在提交时拦截报错。
           <SidebarRenameDialog
             open={Boolean(renameTarget)}
             thread={renameTarget}
             readOnly={readOnly}
+            online={anyBackendConnected !== false}
             deletionLocked={renameTarget ? Boolean(getThreadDeletion(renameTarget.id) && getThreadDeletion(renameTarget.id)?.state !== "deleted") : false}
             canAutoName={canAutoNameThread}
+            authScope={effectiveScope}
             onOpenChange={nextOpen => {
               if (!nextOpen) setRenameTarget(null);
             }}

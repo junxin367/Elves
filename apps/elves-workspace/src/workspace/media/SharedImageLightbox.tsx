@@ -5,8 +5,9 @@
 //   150ms 延迟白色星轨“正在加载图片…”、15s 超时文案、失败文案、6px 容差空白关闭、右键“复制图片”与互斥表。
 
 import { Icon, Spinner, cn } from "@elves/ui";
-import { type MouseEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type MouseEvent, type MutableRefObject, type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { type FocusableElementLike, captureDialogFocusTrigger, restoreDialogFocusOnClose } from "../../engines/markdown/mediaActions";
 import { isSafeImageSourceUrl } from "../reader/readerModels";
 import { IMAGE_PREVIEW_LOAD_DELAY_MS, MEDIA_LOAD_TIMEOUT_MS, registerActiveMediaCloser } from "./activeMediaRegistry";
 import { bindMediaPreviewDismiss, fitMediaPreview } from "./mediaPreviewDismiss";
@@ -31,6 +32,7 @@ export interface SharedImageLightboxProps {
   readonly isDesktopClient?: boolean;
   readonly isAndroidContainer?: boolean;
   readonly onCopyStatus?: (result: ImageCopyStatusResult) => void;
+  readonly returnFocusTo?: FocusableElementLike | null;
 }
 
 type LightboxPhase = "loading" | "ready" | "error" | "timeout";
@@ -55,6 +57,27 @@ function closeNativeModalDialog(dialog: HTMLDialogElement): void {
     } catch {}
   }
   dialog.removeAttribute("open");
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0836）：旧位置 assets/harness/workspace-preview.js:292-302。
+ * 原生 `<dialog>` 触发 `close` 事件时无条件清理 `modal-open`、归还焦点给原触发元素 `trigger`，
+ * 并在受控 `open` 仍为 true 时同步通知 `onOpenChange(false)`，避免原生关闭/Esc 漏回焦。
+ */
+export function handleSharedImageLightboxNativeClose(params: {
+  readonly isOpen: boolean;
+  readonly hasOtherOpenDialog: boolean;
+  readonly removeBodyModalClass: () => void;
+  readonly restoreFocusOnce: () => void;
+  readonly notifyClose: () => void;
+}): void {
+  if (!params.hasOtherOpenDialog) {
+    params.removeBodyModalClass();
+  }
+  params.restoreFocusOnce();
+  if (params.isOpen) {
+    params.notifyClose();
+  }
 }
 
 function readLockedSurfaceBg(isDiagram: boolean): string | undefined {
@@ -181,6 +204,127 @@ function ImageLightboxFigure({
   );
 }
 
+interface ImageLightboxDialogLifecycleArgs {
+  readonly open: boolean;
+  readonly safeSrc: string | null;
+  readonly dialogRef: RefObject<HTMLDialogElement | null>;
+  readonly panelRef: RefObject<HTMLElement | null>;
+  readonly viewportRef: RefObject<HTMLDivElement | null>;
+  readonly imageRef: RefObject<HTMLImageElement | null>;
+  readonly layoutHandleRef: MutableRefObject<ReturnType<typeof fitMediaPreview> | null>;
+  readonly onOpenChangeRef: RefObject<(open: boolean) => void>;
+  readonly returnFocusTo: FocusableElementLike | null | undefined;
+  readonly requestClose: () => void;
+}
+
+function useImageLightboxDialogLifecycle({
+  open,
+  safeSrc,
+  dialogRef,
+  panelRef,
+  viewportRef,
+  imageRef,
+  layoutHandleRef,
+  onOpenChangeRef,
+  returnFocusTo,
+  requestClose,
+}: ImageLightboxDialogLifecycleArgs): void {
+  const returnFocusToRef = useRef<FocusableElementLike | null | undefined>(returnFocusTo);
+  returnFocusToRef.current = returnFocusTo;
+  const sessionFocusTriggerRef = useRef<FocusableElementLike | null>(null);
+  const openRef = useRef(open);
+  openRef.current = open;
+
+  useLayoutEffect(() => {
+    if (!open || !safeSrc) return;
+    const dialog = dialogRef.current;
+    const panel = panelRef.current;
+    const viewport = viewportRef.current;
+    if (!dialog || !panel || !viewport) return;
+
+    // 按 6072e9be6 恢复（LP-0345 / LP-0753）：旧位置 assets/harness/workspace-preview.js:299-301
+    // 打开前捕获显式触发器（优先 returnFocusTo，支持点击 .mermaid-diagram-trigger 时焦点未提前落入按钮的场景）或当前活跃元素，
+    // 整个打开会话期间保持触发器引用，关闭时仅在无其他活跃 dialog[open] 时归还触发器焦点。
+    if (!sessionFocusTriggerRef.current) {
+      sessionFocusTriggerRef.current = returnFocusToRef.current ?? captureDialogFocusTrigger();
+    }
+    let focusRestored = false;
+    const restoreFocusOnce = () => {
+      if (focusRestored) return;
+      focusRestored = true;
+      const trigger = sessionFocusTriggerRef.current;
+      sessionFocusTriggerRef.current = null;
+      restoreDialogFocusOnClose(dialog, trigger);
+    };
+    const handleNativeClose = () => {
+      // 按 6072e9be6 恢复（LP-0836）：旧位置 assets/harness/workspace-preview.js:292-302
+      const otherOpen = Array.from(document.querySelectorAll("dialog[open]")).some(el => el !== dialog);
+      handleSharedImageLightboxNativeClose({
+        isOpen: openRef.current,
+        hasOtherOpenDialog: otherOpen,
+        removeBodyModalClass: () => document.body?.classList?.remove("modal-open"),
+        restoreFocusOnce,
+        notifyClose: () => onOpenChangeRef.current(false),
+      });
+    };
+    dialog.addEventListener("close", handleNativeClose);
+    document.body?.classList?.add("modal-open");
+
+    openNativeModalDialog(dialog);
+    const layout = fitMediaPreview(dialog, panel, viewport, null, { fillAvailable: true });
+    layoutHandleRef.current = layout;
+    layout.resize();
+    const disposeDismiss = bindMediaPreviewDismiss(dialog, imageRef.current, viewport, requestClose);
+
+    return () => {
+      dialog.removeEventListener("close", handleNativeClose);
+      disposeDismiss();
+      layout.dispose();
+      layoutHandleRef.current = null;
+      closeNativeModalDialog(dialog);
+      if (!openRef.current) {
+        restoreFocusOnce();
+      }
+    };
+  }, [dialogRef, imageRef, layoutHandleRef, onOpenChangeRef, open, panelRef, requestClose, safeSrc, viewportRef]);
+
+  useEffect(
+    () => () => {
+      if (sessionFocusTriggerRef.current) {
+        const trigger = sessionFocusTriggerRef.current;
+        sessionFocusTriggerRef.current = null;
+        restoreDialogFocusOnClose(dialogRef.current, trigger);
+      }
+    },
+    [dialogRef],
+  );
+}
+
+function useImageLightboxKeyboardNav(
+  open: boolean,
+  safeSrc: string | null,
+  canPrev: boolean,
+  canNext: boolean,
+  onPrev?: () => void,
+  onNext?: () => void,
+): void {
+  useEffect(() => {
+    if (!open || !safeSrc || (!canPrev && !canNext) || typeof window === "undefined") return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      if (event.key === "ArrowLeft" && canPrev) {
+        event.preventDefault();
+        onPrev?.();
+      } else if (event.key === "ArrowRight" && canNext) {
+        event.preventDefault();
+        onNext?.();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [canNext, canPrev, onNext, onPrev, open, safeSrc]);
+}
+
 export function SharedImageLightbox({
   open,
   onOpenChange,
@@ -199,6 +343,7 @@ export function SharedImageLightbox({
   isDesktopClient = false,
   isAndroidContainer = false,
   onCopyStatus,
+  returnFocusTo,
 }: SharedImageLightboxProps) {
   const effectiveAllowSvg = allowSvg || isDiagram;
   const rawCandidate = (originalSrc || src || "").trim();
@@ -272,26 +417,18 @@ export function SharedImageLightbox({
     };
   }, [imageContextMenu.close, isDiagram, loadDelayMs, loadTimeoutMs, open, safeSrc]);
 
-  useLayoutEffect(() => {
-    if (!open || !safeSrc) return;
-    const dialog = dialogRef.current;
-    const panel = panelRef.current;
-    const viewport = viewportRef.current;
-    if (!dialog || !panel || !viewport) return;
-
-    openNativeModalDialog(dialog);
-    const layout = fitMediaPreview(dialog, panel, viewport, null, { fillAvailable: true });
-    layoutHandleRef.current = layout;
-    layout.resize();
-    const disposeDismiss = bindMediaPreviewDismiss(dialog, imageRef.current, viewport, requestClose);
-
-    return () => {
-      disposeDismiss();
-      layout.dispose();
-      layoutHandleRef.current = null;
-      closeNativeModalDialog(dialog);
-    };
-  }, [open, requestClose, safeSrc]);
+  useImageLightboxDialogLifecycle({
+    open,
+    safeSrc,
+    dialogRef,
+    panelRef,
+    viewportRef,
+    imageRef,
+    layoutHandleRef,
+    onOpenChangeRef,
+    returnFocusTo,
+    requestClose,
+  });
 
   useImagePreviewZoom({
     viewportRef,
@@ -300,21 +437,7 @@ export function SharedImageLightbox({
     resetKey: `${safeSrc ?? ""}::${phase}`,
   });
 
-  useEffect(() => {
-    if (!open || !safeSrc || (!canPrev && !canNext) || typeof window === "undefined") return;
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.ctrlKey || event.metaKey || event.altKey) return;
-      if (event.key === "ArrowLeft" && canPrev) {
-        event.preventDefault();
-        onPrev?.();
-      } else if (event.key === "ArrowRight" && canNext) {
-        event.preventDefault();
-        onNext?.();
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [canNext, canPrev, onNext, onPrev, open, safeSrc]);
+  useImageLightboxKeyboardNav(open, safeSrc, canPrev, canNext, onPrev, onNext);
 
   useEffect(() => {
     if (!open || !safeSrc || phase !== "loading") return;

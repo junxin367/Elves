@@ -95,13 +95,62 @@ export function uninstallPageLifecycle(): void {
   setPendingNetworkProbeCancel(null);
 }
 
+// 按 6072e9be6 恢复（LP-0684）：旧位置 assets/harness/app.js:112-113、features/session/side-panel.js:123-135、features/session/page-lifecycle.js:157-189。
+// 页面从 pageLeaving 恢复到前台（resumePage 清零 pageLeaving 后）同步通知已订阅模块重同步事件流与 sidePresence 租约，
+// 彻底消除 pageshow/visibilitychange 监听注册顺序依赖；不随 uninstallPageLifecycle 清空，由订阅方自行退订。
+export interface PageLifecycleResumeDetail {
+  readonly online: boolean;
+  readonly hasSession: boolean;
+}
+const pageResumeListeners = new Set<(detail: PageLifecycleResumeDetail) => void>();
+export function subscribePageLifecycleResume(listener: (detail: PageLifecycleResumeDetail) => void): () => void {
+  pageResumeListeners.add(listener);
+  return () => {
+    pageResumeListeners.delete(listener);
+  };
+}
+function notifyPageLifecycleResumed(detail: PageLifecycleResumeDetail): void {
+  for (const listener of [...pageResumeListeners]) {
+    listener(detail);
+  }
+}
+
 let promptFocusSnapshot: any = null;
+function isPromptDomNode(candidate: any): boolean {
+  return Boolean(
+    candidate &&
+      typeof candidate === "object" &&
+      (typeof candidate.contains === "function" || typeof candidate.focus === "function" || "isConnected" in candidate),
+  );
+}
+// 按 6072e9be6 恢复（LP-0127 / LP-0143）：旧位置 assets/harness/features/session/page-lifecycle.js:72-155
+// pane-registry 中 prompt ref 在 React 架构下可能是 PromptEditorHandle 对象（真实节点位于 .element / .dom / .view.dom）或尚未注册返回 null，
+// 统一解析嵌套节点与可聚焦编辑框节点，并在缺失时回退查询 #prompt/.prompt-editor，避免前台切回焦点恢复失效或 pointerdown 抛 TypeError。
+function resolveMainPromptElement(promptRef: any = getMainPaneRef("prompt")): any {
+  if (promptRef && typeof promptRef === "object") {
+    const nested: any = promptRef.element ?? promptRef.dom ?? promptRef.view?.dom ?? null;
+    if (isPromptDomNode(nested)) return nested;
+    if (typeof promptRef.contains === "function" || "isConnected" in promptRef) return promptRef;
+  }
+  if (typeof document !== "undefined" && typeof document.querySelector === "function") {
+    const domFallback: any = document.querySelector("#prompt, .prompt-editor");
+    if (isPromptDomNode(domFallback)) return domFallback;
+  }
+  return isPromptDomNode(promptRef) ? promptRef : null;
+}
+function isTargetInsidePrompt(promptNode: any, target: any): boolean {
+  if (!promptNode || !target) return false;
+  if (target === promptNode) return true;
+  if (typeof promptNode.contains !== "function") return false;
+  if (typeof Node === "function" && promptNode instanceof Node && !(target instanceof Node)) return false;
+  return Boolean(promptNode.contains(target));
+}
 function rememberPromptFocus(target: any = document.activeElement): any {
   if (!session) {
     promptFocusSnapshot = null;
     return;
   }
-  const prompt: any = getMainPaneRef("prompt");
+  const prompt: any = resolveMainPromptElement();
   if (!prompt) return;
   // 审批/问答状态机主动踢焦（_approvalBlurring）或输入区已进入两行紧凑态时，绝不写入后台焦点快照，
   // 避免切回窗口后把光标强塞进 24px 紧凑框或在键盘模式下静默压扁正在展开的审批/问答卡。
@@ -109,7 +158,7 @@ function rememberPromptFocus(target: any = document.activeElement): any {
     promptFocusSnapshot = null;
     return;
   }
-  if (target === prompt)
+  if (isTargetInsidePrompt(prompt, target))
     promptFocusSnapshot = {
       prompt,
       selection: promptSelection(prompt),
@@ -121,7 +170,7 @@ function rememberPromptFocus(target: any = document.activeElement): any {
 function restorePromptFocus(): any {
   const snapshot: any = promptFocusSnapshot;
   if (!snapshot || document.hidden || document.hasFocus?.() === false) return;
-  const prompt: any = getMainPaneRef("prompt");
+  const prompt: any = resolveMainPromptElement();
   const active: any = document.activeElement;
   if (
     !session ||
@@ -135,7 +184,7 @@ function restorePromptFocus(): any {
     prompt.closest?.("[inert]") ||
     document.querySelector?.("dialog[open]") ||
     !canMainPaneTakeFocus(prompt) ||
-    (active && active !== prompt && active !== document.body && active !== document.documentElement)
+    (active && !isTargetInsidePrompt(prompt, active) && active !== document.body && active !== document.documentElement)
   ) {
     promptFocusSnapshot = null;
     return;
@@ -158,7 +207,7 @@ function installPromptFocusTracking(): any {
     document,
     "focusout",
     (event: any) => {
-      if (event.target !== getMainPaneRef("prompt")) return;
+      if (!isTargetInsidePrompt(resolveMainPromptElement(), event.target)) return;
       if (event.relatedTarget) promptFocusSnapshot = null;
       else rememberPromptFocus(event.target);
     },
@@ -168,8 +217,10 @@ function installPromptFocusTracking(): any {
     document,
     "focusin",
     (event: any) => {
-      const prompt: any = getMainPaneRef("prompt");
-      if (event.target !== prompt && event.target !== document.body && event.target !== document.documentElement) promptFocusSnapshot = null;
+      const prompt: any = resolveMainPromptElement();
+      if (!isTargetInsidePrompt(prompt, event.target) && event.target !== document.body && event.target !== document.documentElement) {
+        promptFocusSnapshot = null;
+      }
     },
     true,
   );
@@ -178,7 +229,7 @@ function installPromptFocusTracking(): any {
     document,
     "pointerdown",
     (event: any) => {
-      if (!getMainPaneRef("prompt")?.contains(event.target)) promptFocusSnapshot = null;
+      if (!isTargetInsidePrompt(resolveMainPromptElement(), event?.target)) promptFocusSnapshot = null;
     },
     true,
   );
@@ -190,6 +241,7 @@ function resumePage({ fromVisibility = false }: any = {}): any {
   setConnectionWasReconnectingBeforeHide(false);
   recordRuntimeDiagnostic("page.resume");
   if (!session) {
+    if (wasLeaving) notifyPageLifecycleResumed({ online: isNetworkOnline(), hasSession: false });
     retryConnectionRecovery();
     return;
   }
@@ -208,9 +260,11 @@ function resumePage({ fromVisibility = false }: any = {}): any {
   const networkOnline: any = isNetworkOnline();
   if (!networkOnline) {
     setConnection(false);
+    notifyPageLifecycleResumed({ online: false, hasSession: true });
     stream?.noteNetworkChange?.({ reason: "offline", online: false, explicit: false, immediate: true });
     return;
   }
+  notifyPageLifecycleResumed({ online: true, hasSession: true });
   resumePendingGoalEditReceipts();
   ensureStream({ suppressErrors: wasLeaving });
   void withRecoveryErrorSilence(() => refreshConnectedSession())

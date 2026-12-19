@@ -9,10 +9,15 @@
 // 8. 主题对比度、6 处 /api/workspace/mention-search 端点契约与 ARCH-R45 表驱动单测。
 
 import assert from "node:assert/strict";
+import { rmSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createServer as createWorkspaceViteServer } from "vite";
 import "./harness-test-safety.mjs";
 
 import { appearanceContrastRatio, appearanceThemeColors, mixColor } from "../assets/harness/features/appearance/theme.js";
@@ -47,7 +52,7 @@ const { parsePastedFileMentionsFromHtml, readAtQuery: protocolReadAtQuery } = aw
 const { composerPrompt } = await importWorkspaceModule("apps/elves-workspace/src/protocol/composer/prompt-serializer.ts");
 const { createMarkdownRenderer } = await importWorkspaceModule("apps/elves-workspace/src/engines/markdown/markdownRenderer.ts");
 const { adaptDraftForProjectSwitch, createNewChatDraftSlot } = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerModel.ts");
-const { getAutocompleteOptionId, routeQuoteForComposer } = await importWorkspaceModule(
+const { getAutocompleteOptionId, queuedMessageInputDraft, routeQuoteForComposer } = await importWorkspaceModule(
   "apps/elves-workspace/src/workspace/conversation/composerFileMentions.ts",
 );
 const { filterFileMentionCandidates } = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerAutocompleteModel.ts");
@@ -826,7 +831,49 @@ test("[第 2 轮架构收敛回归] WSL UNC 气泡属性保留与安全边界、
     true,
   );
 
-  // 4) composerPrompt 产出的 fileMentionRangeSink 含精确 Unicode 码点 promptRange（含 emoji 代理对）
+  // 4) LP-0058（搬自 6072e9be6 scripts/file-mentions.test.mjs:1412-1432）：
+  //    queuedMessageInputDraft：前文手打 @README.md + 同项目 @README.md + 乱序跨项目 fileMentions 均精确匹配恢复
+  assert.equal(typeof queuedMessageInputDraft, "function", "LP-0058：composerFileMentions.ts 必须导出 queuedMessageInputDraft");
+  const restored = queuedMessageInputDraft({
+    text: "手打 @README.md 和 @README.md 再看 @E:/projA/README.md 与 @E:/projA/src/b.ts",
+    context: {
+      skills: [],
+      composerDraft: {
+        text: "手打 @README.md 和  再看  与 ",
+        skills: [],
+        // 故意倒序传入，验证按 (_offset, _order) 分段对齐而非按数组顺序 indexOf
+        fileMentions: [
+          { path: "src/b.ts", projectId: "projA", _offset: 23, _order: 2 },
+          { path: "README.md", projectId: "projA", _offset: 20, _order: 1 },
+          { path: "README.md", _offset: 16, _order: 0 },
+        ],
+      },
+    },
+  });
+  assert.equal(restored.text, "手打 @README.md 和  再看  与 ");
+  assert.equal(restored.fileMentions.length, 3);
+  assert.equal(restored.fileMentions.filter(item => item.projectId === "projA").length, 2);
+
+  // 4b) 跨项目 prompt 不一致时拒绝盲信 composerDraft，旧队列仅按词边界剥离已有结构化 Skill
+  const mismatched = queuedMessageInputDraft({
+    text: "请执行 $audit 和 $fake",
+    context: {
+      skills: [{ name: "audit", path: "skills/audit/SKILL.md" }],
+      composerDraft: {
+        text: "已被篡改的草稿",
+        skills: [{ name: "audit", path: "skills/audit/SKILL.md", _offset: 0 }],
+        fileMentions: [{ path: "README.md", projectId: "projA", _offset: 0, _order: 0 }],
+      },
+    },
+  });
+  assert.equal(mismatched.text, "请执行  和 $fake");
+  assert.deepEqual(
+    mismatched.skills.map(s => ({ name: s.name, path: s.path, _offset: s._offset })),
+    [{ name: "audit", path: "skills/audit/SKILL.md", _offset: 4 }],
+  );
+  assert.deepEqual(mismatched.fileMentions, []);
+
+  // 5) composerPrompt 产出的 fileMentionRangeSink 含精确 Unicode 码点 promptRange（含 emoji 代理对）
   const mentionRanges = [];
   const rawBody = "🚀手打 @README.md ";
   const cpPrompt = composerPrompt(rawBody, [], false, [{ path: "README.md", projectId: "projA", _offset: rawBody.length, _order: 0 }], [], null, mentionRanges);
@@ -1177,4 +1224,4403 @@ test("[ARCH-R45 单元测试] readerModels.ts 与代码注释扫描边界覆盖�
   assert.equal(typeof formatMod.countChar, "function", "format.js 必须导出唯一真源 countChar");
   assert.equal(typeof fileRefMod.scanQuotedStringEnd, "function", "file-reference.js 必须导出唯一真源 scanQuotedStringEnd");
   assert.equal(typeof fileRefMod.normalizeWorkspaceRelativePath, "function", "file-reference.js 必须导出唯一真源 normalizeWorkspaceRelativePath");
+});
+
+async function loadTsxModule(relPath, scope, exportNames) {
+  const { transformWithOxc } = await import("vite");
+  const fullPath = path.join(rootDir, relPath);
+  const src = await readFile(fullPath, "utf8");
+  const transformed = await transformWithOxc(src, fullPath, {
+    lang: "tsx",
+    jsx: { runtime: "classic", pragma: "__h", pragmaFrag: "__Frag" },
+  });
+  const bodyCode = transformed.code
+    .replace(/^\s*import\s+[\s\S]*?;\s*$/gm, "")
+    .replace(/^\s*export\s*\{[\s\S]*?\}(?:\s*from\s*["'][^"']+["'])?;\s*$/gm, "")
+    .replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)\b/g, "");
+  const returnExpr = `{ ${exportNames.map(name => `${name}: typeof ${name} !== "undefined" ? ${name} : undefined`).join(", ")} }`;
+  const keys = Object.keys(scope);
+  const factory = new Function(...keys, `${bodyCode}\nreturn ${returnExpr};`);
+  return factory(...keys.map(k => scope[k]));
+}
+
+async function loadLocalFileMenuExports(extraScope = {}) {
+  const objectCapabilities = await import("../assets/harness/core/object-capabilities.js");
+  const fileRef = await import("../assets/harness/file-reference.js");
+  const openInModel = await importWorkspaceModule("apps/elves-workspace/src/workspace/shell/openInModel.ts");
+  const markdownMod = await importWorkspaceModule("apps/elves-workspace/src/engines/markdown/markdown.ts");
+  return loadTsxModule(
+    "apps/elves-workspace/src/workspace/localFileMenuController.tsx",
+    {
+      __h: (type, props, ...children) => ({ type, props, children }),
+      __Frag: "Fragment",
+      useCallback: fn => fn,
+      useEffect: () => {},
+      useRef: v => ({ current: v }),
+      buildWorkspaceTargetMenuDescriptors: objectCapabilities.buildWorkspaceTargetMenuDescriptors,
+      describeWorkspaceTarget: objectCapabilities.describeWorkspaceTarget,
+      inferWorkspaceTargetFallbackCapabilities: objectCapabilities.inferWorkspaceTargetFallbackCapabilities,
+      utf8ByteLength: objectCapabilities.utf8ByteLength,
+      normalizeWorkspaceRelativePath: fileRef.normalizeWorkspaceRelativePath,
+      resolveActionableFileReference: fileRef.resolveActionableFileReference,
+      FILE_MENU_CAPABILITY_CACHE_TTL_MS: openInModel.FILE_MENU_CAPABILITY_CACHE_TTL_MS,
+      OPEN_IN_SUBMENU_WIDTH: openInModel.OPEN_IN_SUBMENU_WIDTH,
+      renderOpenInTargetIcon: () => null,
+      openAndroidBrowser: async () => {},
+      registerDeferredLocalFileMenuDriver: markdownMod.registerDeferredLocalFileMenuDriver ?? (() => {}),
+      ...extraScope,
+    },
+    [
+      "FILE_MENU_CAPABILITY_WAIT_MS",
+      "buildLocalFileBrowserUrl",
+      "openLocalFileInBrowser",
+      "resolveEffectiveFileBrowserThreadId",
+      "installLocalFileOpenListener",
+      "openDeferredMenuWithClose",
+      "buildLocalFileContextMenuOptions",
+      "createLocalFileReferenceActions",
+      "createDeferredFileMenuController",
+      "independentWindowAvailable",
+      "expandWorkspaceBaseDirs",
+      "resolveFileCopyPaths",
+      "deriveWorkspaceRootFromCapabilities",
+      "createWorkspacePathsExistController",
+      "supportsWorkspacePathsExist",
+      "peekVerifiedFilePath",
+      "probeWorkspacePathsExist",
+      "invalidateWorkspacePathsExist",
+    ],
+  );
+}
+
+async function loadReaderContextMenuExports() {
+  const objectCapabilities = await import("../assets/harness/core/object-capabilities.js");
+  const openInModel = await importWorkspaceModule("apps/elves-workspace/src/workspace/shell/openInModel.ts");
+  const readerModels = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/readerModels.ts");
+  return loadTsxModule(
+    "apps/elves-workspace/src/workspace/reader/ReaderFileContextMenu.tsx",
+    {
+      __h: (type, props, ...children) => ({ type, props, children }),
+      __Frag: "Fragment",
+      COMPACT_CONTEXT_MENU_MIN_WIDTH: 112,
+      ContextMenu: () => null,
+      Icon: () => null,
+      copyClipboardText: () => {},
+      useCallback: fn => fn,
+      useEffect: () => {},
+      useMemo: fn => fn(),
+      useRef: v => ({ current: v }),
+      useState: v => [typeof v === "function" ? v() : v, () => {}],
+      buildWorkspaceTargetMenuDescriptors: objectCapabilities.buildWorkspaceTargetMenuDescriptors,
+      OPEN_IN_SUBMENU_WIDTH: openInModel.OPEN_IN_SUBMENU_WIDTH,
+      renderOpenInTargetIcon: () => null,
+      isHtmlFilePath: readerModels.isHtmlFilePath,
+      normalizeReaderPath: readerModels.normalizeReaderPath,
+    },
+    ["buildReaderFileContextMenuItems"],
+  );
+}
+
+// 旧用例：scripts/harness-ui-state/01-navigation-settings.case.mjs:2945
+test("LP-0135：侧边缓存文件菜单补齐父会话后使用原所属身份，切回父会话不能借用旧侧边绑定", async () => {
+  const mod = await loadLocalFileMenuExports();
+  assert.equal(typeof mod.createLocalFileReferenceActions, "function", "必须导出 createLocalFileReferenceActions");
+  const nativeCalls = [];
+  let selectedId = "side";
+  let thread = null;
+  let relatedView = null;
+  const actions = mod.createLocalFileReferenceActions({
+    getScope: () => "device",
+    getMainState: () => ({ creating: false, selectedId, thread }),
+    getRelatedSessionView: () => relatedView,
+    openFile: () => {},
+    createOpening: (filePath, { getItem }) => ({
+      disabled: !getItem(),
+      submenu: [],
+      openTarget: target => {
+        if (getItem()) nativeCalls.push([getItem().id, filePath, target.target]);
+      },
+    }),
+  });
+  relatedView = { kind: "side", openedFromThreadId: "main" };
+  thread = { id: "side", cwd: "E:/repo", instanceId: "codex:local" };
+  const options = actions.getMenuOptions("./README.md", null);
+  assert.ok(options.length > 0 && options.every(option => !option.disabled));
+  const reveal = options.find(option => option.value === "revealFile");
+  assert.ok(reveal, "应包含 revealFile 动作");
+  reveal.action();
+  assert.deepEqual(nativeCalls, [["main", "./README.md", "fileManager"]]);
+  selectedId = "main";
+  thread = { ...thread, id: "main" };
+  reveal.action();
+  assert.equal(nativeCalls.length, 1, "切回父会话后旧侧边绑定不得再执行");
+  assert.ok(actions.getMenuOptions("./README.md", null).every(option => option.disabled));
+});
+
+// 旧用例：scripts/harness-ui-state/18-skills-effort-approval-deck.case.mjs:1996 & :2518
+test("LP-0152：UI-005 异步能力探测 180ms 单帧直出、缓存复用、慢网兜底原位刷新、子菜单冻结与 Esc/滚动/弹窗仲裁", async () => {
+  const mod = await loadLocalFileMenuExports();
+  assert.equal(typeof mod.createDeferredFileMenuController, "function", "必须导出 createDeferredFileMenuController");
+  assert.equal(mod.FILE_MENU_CAPABILITY_WAIT_MS, 180);
+
+  const deferred = () => {
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+  const nextTick = () => new Promise(res => setTimeout(res, 0));
+  const makeCaps = (overrides = {}) => ({
+    ok: true,
+    exists: true,
+    kind: "file",
+    outsideWorkspace: false,
+    workspaceRelativePath: "assets/fake.svg",
+    canPreview: false,
+    canOpenBrowserDesktop: false,
+    canOpenBrowserAndroid: false,
+    canReveal: true,
+    canOpenIn: true,
+    openInCategory: "nonText",
+    ...overrides,
+  });
+
+  const apiCalls = [];
+  const opened = [];
+  const updated = [];
+  const timers = new Map();
+  let nextTimerId = 0;
+  let activePopup = null;
+  let openDialog = null;
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const addMapListener = (map, type, fn, opts) => {
+    const list = map.get(type) || [];
+    const entry = { fn, once: Boolean(opts?.once) };
+    list.push(entry);
+    map.set(type, list);
+    opts?.signal?.addEventListener?.("abort", () => {
+      const cur = map.get(type);
+      if (cur)
+        map.set(
+          type,
+          cur.filter(item => item !== entry),
+        );
+    });
+  };
+  const fireMapListeners = (map, type, event) => {
+    for (const entry of [...(map.get(type) || [])]) {
+      if (entry.once) {
+        const cur = map.get(type);
+        if (cur)
+          map.set(
+            type,
+            cur.filter(item => item !== entry),
+          );
+      }
+      entry.fn(event);
+    }
+  };
+  const makeTrigger = () => ({ isConnected: true, disabled: false, hidden: false, closest: () => null });
+  const buildOptions = caps =>
+    mod.buildLocalFileContextMenuOptions({
+      path: "assets/fake.svg",
+      kind: "file",
+      capabilities: caps,
+      onOpenFile: () => {},
+      onOpenBrowser: () => {},
+      opening: { disabled: false, submenu: [], revealFile: () => {} },
+      fullPath: "E:\\repo\\assets\\fake.svg",
+      relativePath: "assets/fake.svg",
+    });
+
+  const controller = mod.createDeferredFileMenuController({
+    requestCapabilities: async (payload, signal) => {
+      const def = deferred();
+      apiCalls.push({ payload, signal, def });
+      return def.promise;
+    },
+    host: {
+      isActive: () => Boolean(activePopup),
+      getActiveTrigger: () => activePopup?.trigger ?? null,
+      isSubmenuOpen: () => Boolean(activePopup?.submenu),
+      open: (trigger, options, position) => {
+        activePopup = { trigger, options, position, submenu: null };
+        opened.push({ trigger, values: options.map(o => o.value) });
+        return true;
+      },
+      update: (trigger, options) => {
+        if (activePopup?.trigger !== trigger) return false;
+        activePopup.options = options;
+        updated.push({ trigger, values: options.map(o => o.value) });
+        return true;
+      },
+      close: () => {
+        activePopup = null;
+      },
+    },
+    env: {
+      doc: {
+        addEventListener: (type, fn, opts) => addMapListener(docListeners, type, fn, opts),
+        querySelector: sel => (sel === "dialog[open]" ? openDialog : null),
+      },
+      win: {
+        addEventListener: (type, fn, opts) => addMapListener(winListeners, type, fn, opts),
+      },
+      setTimer: (fn, ms) => {
+        const id = ++nextTimerId;
+        timers.set(id, { fn, ms });
+        return id;
+      },
+      clearTimer: id => timers.delete(id),
+    },
+  });
+
+  // 1) <180ms 快速返回：单帧直出服务端实测结果，不闪现兜底
+  const t1 = makeTrigger();
+  controller.openWithCapabilities({
+    trigger: t1,
+    position: { x: 10, y: 20 },
+    owns: () => true,
+    buildOptions,
+    probe: { cacheKey: "k1", payload: { threadId: "t1", kind: "file", path: "assets/fake.svg" } },
+  });
+  assert.equal(opened.length, 0);
+  assert.equal(controller.hasPending(), true);
+  assert.equal(apiCalls.length, 1);
+  apiCalls[0].def.resolve(makeCaps());
+  await nextTick();
+  assert.equal(opened.length, 1);
+  assert.equal(controller.hasPending(), false);
+  assert.deepEqual(opened[0].values, ["revealFile", "openIn", "copyPath", "copyRelativePath"]);
+
+  // 2) 缓存命中零请求同步单帧直出
+  const t2 = makeTrigger();
+  controller.openWithCapabilities({
+    trigger: t2,
+    position: { x: 15, y: 25 },
+    owns: () => true,
+    buildOptions,
+    probe: { cacheKey: "k1", payload: { threadId: "t1", kind: "file", path: "assets/fake.svg" } },
+  });
+  assert.equal(opened.length, 2);
+  assert.equal(apiCalls.length, 1);
+  assert.deepEqual(opened[1].values, ["revealFile", "openIn", "copyPath", "copyRelativePath"]);
+
+  // 3) >180ms 慢网：先出兜底，回包原位刷新
+  controller.invalidateCache();
+  const t3 = makeTrigger();
+  controller.openWithCapabilities({
+    trigger: t3,
+    position: { x: 30, y: 40 },
+    owns: () => true,
+    buildOptions,
+    probe: { cacheKey: "k-slow", payload: { threadId: "t1", kind: "file", path: "assets/fake.svg" } },
+  });
+  const timerEntry = [...timers.values()].at(-1);
+  assert.equal(timerEntry.ms, 180);
+  timerEntry.fn();
+  assert.equal(opened.length, 3);
+  assert.ok(opened[2].values.includes("openFile"));
+  fireMapListeners(docListeners, "pointerdown", {});
+  assert.equal(apiCalls[1].signal.aborted, false, "兜底弹出后点击菜单内部不得误杀在途探测");
+  apiCalls[1].def.resolve(makeCaps());
+  await nextTick();
+  assert.equal(updated.length, 1);
+  assert.deepEqual(updated[0].values, ["revealFile", "openIn", "copyPath", "copyRelativePath"]);
+
+  // 4) 已展开二级子菜单时冻结迟到原位刷新
+  controller.invalidateCache();
+  const t3b = makeTrigger();
+  controller.openWithCapabilities({
+    trigger: t3b,
+    position: { x: 35, y: 45 },
+    owns: () => true,
+    buildOptions,
+    probe: { cacheKey: "k-slow-sub", payload: { threadId: "t1", kind: "file", path: "assets/fake.svg" } },
+  });
+  [...timers.values()].at(-1).fn();
+  assert.equal(opened.length, 4);
+  activePopup.submenu = { value: "openIn" };
+  apiCalls[2].def.resolve(makeCaps());
+  await nextTick();
+  assert.equal(updated.length, 1, "已展开二级子菜单时冻结迟到原位刷新");
+
+  // 5) 主动取消中止请求且迟到不弹幽灵菜单
+  controller.invalidateCache();
+  const t4 = makeTrigger();
+  const cancel4 = controller.openWithCapabilities({
+    trigger: t4,
+    owns: () => true,
+    buildOptions,
+    probe: { cacheKey: "k-cancel", payload: { threadId: "t1", kind: "file", path: "assets/fake.svg" } },
+  });
+  cancel4();
+  assert.equal(apiCalls[3].signal.aborted, true);
+  apiCalls[3].def.resolve(makeCaps({ canPreview: true }));
+  await nextTick();
+  assert.equal(opened.length, 4);
+
+  // 6) 等待期 Esc / 外部 dialog[open] / 容器滚动 / cancelOnScroll:false / trigger.disabled / closePopup 仲裁
+  const makeEscEvent = () => ({
+    key: "Escape",
+    prevented: false,
+    stoppedImmediate: false,
+    preventDefault() {
+      this.prevented = true;
+    },
+    stopImmediatePropagation() {
+      this.stoppedImmediate = true;
+    },
+  });
+  const tEsc = makeTrigger();
+  controller.openWithCapabilities({
+    trigger: tEsc,
+    owns: () => true,
+    buildOptions,
+    probe: { cacheKey: "k-esc", payload: { threadId: "t1", kind: "file", path: "assets/fake.svg" } },
+  });
+  const escEv = makeEscEvent();
+  assert.equal(controller.handleEscape(escEv), true);
+  assert.equal(apiCalls[4].signal.aborted, true);
+  assert.equal(escEv.prevented, true);
+  assert.equal(escEv.stoppedImmediate, true);
+
+  const tDlg = makeTrigger();
+  controller.openWithCapabilities({
+    trigger: tDlg,
+    owns: () => true,
+    buildOptions,
+    probe: { cacheKey: "k-dlg", payload: { threadId: "t1", kind: "file", path: "assets/fake.svg" } },
+  });
+  openDialog = { id: "external-modal" };
+  const dlgEsc = makeEscEvent();
+  assert.equal(controller.handleEscape(dlgEsc), false);
+  assert.equal(apiCalls[5].signal.aborted, true);
+  assert.equal(dlgEsc.prevented, false);
+  openDialog = null;
+
+  const tScroll = makeTrigger();
+  controller.openWithCapabilities({
+    trigger: tScroll,
+    owns: () => true,
+    buildOptions,
+    probe: { cacheKey: "k-scroll", payload: { threadId: "t1", kind: "file", path: "assets/fake.svg" } },
+  });
+  fireMapListeners(docListeners, "scroll", { target: { contains: () => false } });
+  assert.equal(apiCalls[6].signal.aborted, false, "无关容器滚动不得取消");
+  controller.dismissOutside({ target: tScroll, composedPath: () => [tScroll] });
+  assert.equal(apiCalls[6].signal.aborted, false, "触发器自身 focus/事件不得误取消");
+  fireMapListeners(docListeners, "scroll", { target: { contains: node => node === tScroll } });
+  assert.equal(apiCalls[6].signal.aborted, true, "包含触发器的容器滚动须取消");
+
+  activePopup = { trigger: makeTrigger(), options: [], submenu: null };
+  const tChat = makeTrigger();
+  let onOpenCalls = 0;
+  controller.openWithCapabilities({
+    trigger: tChat,
+    cancelOnScroll: false,
+    owns: () => true,
+    buildOptions,
+    onOpen: () => {
+      onOpenCalls += 1;
+    },
+    probe: { cacheKey: "k-chat", payload: { threadId: "t1", kind: "file", path: "assets/fake.svg" } },
+  });
+  assert.equal(activePopup, null, "启动等待窗前关闭旧 activePopup 消除双态共存");
+  fireMapListeners(docListeners, "scroll", { target: { contains: node => node === tChat } });
+  assert.equal(apiCalls[7].signal.aborted, false, "cancelOnScroll=false 不受滚动取消");
+  tChat.disabled = true;
+  [...timers.values()].at(-1).fn();
+  assert.equal(apiCalls[7].signal.aborted, true, "触发器变 disabled 兜底中止探测");
+  assert.equal(onOpenCalls, 0);
+
+  assert.equal(controller.cancelPending(), false);
+  const tRet = makeTrigger();
+  controller.openWithCapabilities({
+    trigger: tRet,
+    owns: () => true,
+    buildOptions,
+    probe: { cacheKey: "k-ret", payload: { threadId: "t1", kind: "file", path: "assets/fake.svg" } },
+  });
+  assert.equal(controller.cancelPending(), true);
+  assert.equal(controller.cancelPending(), false);
+});
+
+// 旧位置：assets/harness/core/object-capabilities.js:816-1015 & features/local-files.js:24-58
+test("LP-0411：正文本地文件跨端浏览器打开与 ReaderFileContextMenu 标准文案对齐 core/object-capabilities.js", async () => {
+  const androidOpened = [];
+  const requests = [];
+  const localMod = await loadLocalFileMenuExports({
+    openAndroidBrowser: async url => {
+      androidOpened.push(url);
+    },
+  });
+  assert.equal(typeof localMod.buildLocalFileBrowserUrl, "function", "必须导出 buildLocalFileBrowserUrl");
+  assert.equal(typeof localMod.openLocalFileInBrowser, "function", "必须导出 openLocalFileInBrowser");
+
+  // 1) PC 浏览器打开调用 POST /api/workspace/open-browser，不走 Android 内置浏览器
+  await localMod.openLocalFileInBrowser({
+    path: "docs/文件 #1.html",
+    isAndroidContainer: false,
+    threadId: "thread-1",
+    request: async (endpoint, init) => {
+      requests.push([endpoint, init]);
+      return { ok: true };
+    },
+  });
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0][0], "/api/workspace/open-browser");
+  assert.deepEqual(requests[0][1].body, { threadId: "thread-1", path: "docs/文件 #1.html" });
+  assert.equal(androidOpened.length, 0);
+
+  // 2) Android 浏览器打开走 /api/workspace/view/<threadId>/<path>，保留前导斜杠与 ./ 规范化、拒绝 ..
+  await localMod.openLocalFileInBrowser({
+    path: "./docs/文件 #1.html",
+    isAndroidContainer: true,
+    threadId: "thread-1",
+    baseHref: "http://127.0.0.1:45222/#thread=thread-1",
+  });
+  assert.deepEqual(androidOpened, ["http://127.0.0.1:45222/api/workspace/view/thread-1/docs/%E6%96%87%E4%BB%B6%20%231.html"]);
+  assert.equal(
+    localMod.buildLocalFileBrowserUrl("/home/u/repo/a.html", "t1", "http://127.0.0.1:45222/"),
+    "http://127.0.0.1:45222/api/workspace/view/t1/%2Fhome/u/repo/a.html",
+  );
+  assert.throws(() => localMod.buildLocalFileBrowserUrl("../secret.html", "t1", "http://127.0.0.1:45222/"));
+
+  // 3) ReaderFileContextMenu 直接消费 buildWorkspaceTargetMenuDescriptors 标准标签（不再硬编码覆写文案）
+  const readerMenuMod = await loadReaderContextMenuExports();
+  const desktopItems = readerMenuMod.buildReaderFileContextMenuItems({
+    target: { kind: "file", path: "docs/index.html", absolutePath: "E:\\repo\\docs\\index.html" },
+    isDesktopClient: true,
+    isAndroidContainer: false,
+    allowHtmlPreview: false,
+    readOnly: false,
+    onOpenInRightTab: () => {},
+    onOpenIndependentWindow: () => {},
+    onOpenBrowser: () => {},
+    onRevealInFolder: () => {},
+    onOpenInApp: () => {},
+    onQuoteTarget: () => {},
+    copyText: () => {},
+  });
+  assert.deepEqual(
+    desktopItems.map(item => item.label),
+    ["打开文件", "独立窗口打开", "浏览器打开", "在 File Explorer 打开", "打开方式", "引用此文件到输入框", "复制路径", "复制相对路径"],
+  );
+  assert.equal(desktopItems.find(i => i.id === "quote-target")?.separatorBefore, undefined, "引用项上方不额外插入分隔线");
+  assert.equal(desktopItems.find(i => i.id === "copy-absolute-path")?.separatorBefore, true, "仅首个复制项上方带分隔线");
+});
+
+// 旧位置：assets/harness/core/object-capabilities.js:649-860
+test("LP-0414：openInModel 与 ReaderFileContextMenu 统一委托 core/object-capabilities.js 执行格式白名单、体积上限与跨端裁剪", async () => {
+  // 1) openInModel.ts::resolveLocalFileContextActions 委托 describeWorkspaceTarget 拦截不支持格式、超体积、已删变更与只读
+  const exeMenu = resolveLocalFileContextActions({
+    path: "dist/setup.exe",
+    isDesktopClient: true,
+    isWideDesktop: true,
+    isAndroid: false,
+    workspaceOpenIn: true,
+    isDirectory: false,
+    canOpenFile: true,
+    canOpenWindow: true,
+    canOpenBrowser: true,
+    hasAbsolutePath: true,
+    hasRelativePath: true,
+  });
+  assert.deepEqual(
+    exeMenu.actions.map(a => a.id),
+    ["open-explorer", "open-with", "copy-path", "copy-relative-path"],
+    "不可预览二进制 .exe 必须隐藏打开文件/独立窗口/浏览器打开",
+  );
+
+  const androidHugeImg = resolveLocalFileContextActions({
+    path: "assets/large.png",
+    size: 5 * 1024 * 1024,
+    isDesktopClient: false,
+    isWideDesktop: false,
+    isAndroid: true,
+    workspaceOpenIn: false,
+    isDirectory: false,
+    canOpenFile: true,
+    canOpenWindow: true,
+    canOpenBrowser: true,
+    hasAbsolutePath: true,
+    hasRelativePath: true,
+  });
+  assert.equal(
+    androidHugeImg.actions.some(a => a.id === "open-browser"),
+    false,
+    "Android 超 4 MiB 图片隐藏浏览器打开",
+  );
+
+  const hugePdf = resolveLocalFileContextActions({
+    path: "docs/spec.pdf",
+    size: 40 * 1024 * 1024,
+    isDesktopClient: true,
+    isWideDesktop: true,
+    isAndroid: false,
+    workspaceOpenIn: true,
+    isDirectory: false,
+    canOpenFile: true,
+    canOpenWindow: true,
+    canOpenBrowser: true,
+    hasAbsolutePath: true,
+    hasRelativePath: true,
+  });
+  assert.equal(
+    hugePdf.actions.some(a => a.id === "open-file"),
+    false,
+    "超 32 MiB PDF 隐藏打开文件",
+  );
+  assert.equal(
+    hugePdf.actions.some(a => a.id === "open-browser"),
+    true,
+    "桌面端超 32 MiB PDF 保留浏览器打开",
+  );
+
+  const readOnlyHtml = resolveLocalFileContextActions({
+    path: "docs/index.html",
+    readOnly: true,
+    isDesktopClient: false,
+    isWideDesktop: false,
+    isAndroid: false,
+    workspaceOpenIn: false,
+    isDirectory: false,
+    canOpenFile: true,
+    canOpenWindow: false,
+    canOpenBrowser: true,
+    canQuote: true,
+    hasAbsolutePath: true,
+    hasRelativePath: true,
+  });
+  assert.equal(
+    readOnlyHtml.actions.some(a => a.id === "open-browser"),
+    false,
+    "只读会话隐藏宿主机浏览器打开",
+  );
+  assert.equal(
+    readOnlyHtml.actions.some(a => a.id === "quote-file"),
+    false,
+    "只读会话隐藏引用到输入框",
+  );
+
+  // 2) ReaderFileContextMenu 同步执行 PDF/Android 体积上限、只读、工作区外与已删除变更裁剪
+  const readerMenuMod = await loadReaderContextMenuExports();
+  const androidPdf = readerMenuMod.buildReaderFileContextMenuItems({
+    target: { kind: "file", path: "docs/spec.pdf", absolutePath: "E:\\repo\\docs\\spec.pdf" },
+    targetSize: 40 * 1024 * 1024,
+    isDesktopClient: false,
+    isAndroidContainer: true,
+    readOnly: false,
+    onOpenInRightTab: () => {},
+    onOpenBrowser: () => {},
+    onQuoteTarget: () => {},
+    copyText: () => {},
+  });
+  assert.deepEqual(
+    androidPdf.map(i => i.label),
+    ["引用此文件到输入框", "复制路径", "复制相对路径"],
+  );
+});
+
+async function flushTestMicrotasks() {
+  for (let i = 0; i < 6; i += 1) await Promise.resolve();
+}
+
+let lpSsrServer = null;
+let lpSsrCacheDir = null;
+
+async function loadLpSsrModule(modulePath) {
+  if (!lpSsrServer) {
+    lpSsrCacheDir = path.resolve(os.tmpdir(), `elves-vite-lp-aux03-${process.pid}-${Date.now()}`);
+    lpSsrServer = await createWorkspaceViteServer({
+      configFile: path.resolve(rootDir, "apps/elves-workspace/vite.config.ts"),
+      root: path.resolve(rootDir, "apps/elves-workspace"),
+      cacheDir: lpSsrCacheDir,
+      server: { middlewareMode: true, ws: false },
+      appType: "custom",
+      logLevel: "error",
+      optimizeDeps: { noDiscovery: true },
+    });
+  }
+  return lpSsrServer.ssrLoadModule(modulePath);
+}
+
+test.after(async () => {
+  if (lpSsrServer) {
+    await lpSsrServer.close();
+    lpSsrServer = null;
+  }
+  if (lpSsrCacheDir) {
+    rmSync(lpSsrCacheDir, { recursive: true, force: true });
+    lpSsrCacheDir = null;
+  }
+});
+
+// LP-0171（搬自 6072e9be6 scripts/harness-ui-state/04-permissions-composer-theme.case.mjs:4092,4117,4347）：
+// Claude 权限读取失败不自动循环重试、实例不匹配拒绝、显式重读可恢复，空候选不隐藏且待生效说明含原生 reason
+test("LP-0171：Claude 权限目录读取校验防循环与显式重读恢复、空目录保留入口及待生效原因展示", async () => {
+  const auxMod = await loadLpSsrModule("/src/workspace/useWorkspaceRootAux.ts");
+  const menusMod = await loadLpSsrModule("/src/workspace/conversation/ComposerToolbarMenus.tsx");
+  assert.equal(typeof auxMod.createPermissionCatalogController, "function", "LP-0171：useWorkspaceRootAux 必须导出 createPermissionCatalogController");
+
+  let nowMs = 1_700_000_000_000;
+  let reads = 0;
+  const notices = [];
+  const snapshots = [];
+  let apiImpl = async () => {
+    reads += 1;
+    return {
+      instanceId: "claude:wsl:other",
+      backend: "claude",
+      supportedModes: ["bypassPermissions"],
+      settings: { permissionMode: "bypassPermissions" },
+    };
+  };
+  let scope = "device-a";
+  const ctrl = auxMod.createPermissionCatalogController({
+    now: () => nowMs,
+    getScope: () => scope,
+    loadPermissions: (id, signal) => apiImpl(id, signal),
+    onNotice: (msg, isError) => notices.push([msg, isError]),
+    onChange: map => snapshots.push(map),
+  });
+
+  // 1) 实例不匹配必须拒绝，清空候选与默认值，并提示「不匹配」
+  await ctrl.load("claude:wsl:fixture", { explicit: false });
+  assert.equal(reads, 1);
+  const failedEntry = ctrl.get("claude:wsl:fixture");
+  assert.equal(failedEntry?.defaultMode, "");
+  assert.deepEqual(failedEntry?.modes, []);
+  assert.match(String(failedEntry?.error || ""), /不匹配/);
+  assert.match(String(notices.at(-1)?.[0] || ""), /不匹配/);
+  assert.equal(notices.at(-1)?.[1], true);
+
+  // 2) 失败后的页面自动刷新不得形成读取循环
+  await ctrl.load("claude:wsl:fixture", { explicit: false });
+  assert.equal(reads, 1, "失败后的页面刷新不得形成读取循环");
+
+  // 3) 显式重读（点击/键盘打开权限按钮）跳过错误缓存恢复 manual 选项
+  apiImpl = async id => {
+    reads += 1;
+    return {
+      instanceId: id,
+      backend: "claude",
+      supportedModes: ["manual", "acceptEdits", "plan"],
+      settings: { permissionMode: "manual" },
+    };
+  };
+  await ctrl.load("claude:wsl:fixture", { explicit: true });
+  assert.equal(reads, 2);
+  const okEntry = ctrl.get("claude:wsl:fixture");
+  assert.equal(okEntry?.error, undefined);
+  assert.equal(okEntry?.defaultMode, "manual");
+  assert.deepEqual(okEntry?.modes, ["manual", "acceptEdits", "plan"]);
+
+  // 4) 60s 内有效缓存不重复请求，授权切换后缓存失效重新读取
+  await ctrl.load("claude:wsl:fixture", { explicit: false });
+  assert.equal(reads, 2);
+  scope = "device-b";
+  await ctrl.load("claude:wsl:fixture", { explicit: false });
+  assert.equal(reads, 3);
+  ctrl.dispose();
+
+  // 5) Claude 空候选/读取失败时按钮不能消失（保留重读入口）且显示失败提示 title；待生效时含原生 reason 与 data-permission-pending
+  const failedHtml = renderToStaticMarkup(
+    React.createElement(menusMod.ComposerPermissionSelect, {
+      backend: "claude",
+      visible: true,
+      permissionMode: "",
+      supportedModes: [],
+      catalogError: "实例权限读取结果不匹配，请重新读取。",
+    }),
+  );
+  assert.match(failedHtml, /permission-button/, "Claude 权限目录读取失败时按钮必须保留以便点击重读");
+  assert.match(failedHtml, /实例权限读取失败：实例权限读取结果不匹配，请重新读取。；点击重新读取/);
+
+  const pendingHtml = renderToStaticMarkup(
+    React.createElement(menusMod.ComposerPermissionSelect, {
+      backend: "claude",
+      visible: true,
+      permissionMode: "plan",
+      supportedModes: ["default", "acceptEdits", "plan"],
+      pendingMode: "plan",
+      effectiveMode: "acceptEdits",
+      pendingReason: "原生正在等待审批",
+    }),
+  );
+  assert.match(pendingHtml, /data-permission-pending="true"/);
+  assert.match(pendingHtml, /data-permission-mode="plan"/);
+  assert.match(pendingHtml, /已选“计划”，待生效；当前“接受编辑”。原生正在等待审批/);
+
+  const appliedHtml = renderToStaticMarkup(
+    React.createElement(menusMod.ComposerPermissionSelect, {
+      backend: "claude",
+      visible: true,
+      permissionMode: "plan",
+      supportedModes: ["default", "acceptEdits", "plan"],
+      pendingMode: null,
+      effectiveMode: null,
+    }),
+  );
+  assert.match(appliedHtml, /data-permission-pending="false"/);
+  assert.doesNotMatch(appliedHtml, /待生效/);
+});
+
+// LP-0311（搬自 6072e9be6 scripts/harness-ui-state/02-attachments-fast-usage.case.mjs:346,4496,4599,4985,5424）：
+// 正文浏览器菜单跨端与授权失效 + Claude 额度刷新只回 7d 冻结双窗口、旧时间不回退、停用停止读取、新鲜缓存不重扫与预测缺金额不渲染占位
+test("LP-0311：正文浏览器菜单跨端与切授权失效、额度只回 7d 冻结双窗口与预测缺金额无占位", async () => {
+  // 1) 正文浏览器菜单（C2-0178）
+  for (const android of [true, false]) {
+    const opened = [];
+    const requests = [];
+    const notices = [];
+    let deviceId = "device-a";
+    const localMod = await loadLocalFileMenuExports({
+      openAndroidBrowser: async url => {
+        opened.push(["android", url]);
+      },
+    });
+    const actions = localMod.createLocalFileReferenceActions({
+      getScope: () => deviceId,
+      getMainState: () => ({
+        creating: false,
+        selectedId: "thread-1",
+        thread: { id: "thread-1", cwd: "E:/repo" },
+      }),
+      isAndroid: () => android,
+      isReadOnly: () => false,
+      request: async (endpoint, init) => {
+        requests.push([endpoint, init.body]);
+        return { ok: true };
+      },
+      baseHref: "http://127.0.0.1:45222/#thread=thread-1",
+      onNotice: (msg, isErr) => notices.push([msg, isErr]),
+    });
+    assert.equal(
+      actions.getMenuOptions("./README.md", null).find(o => o.value === "openBrowser"),
+      undefined,
+      "非 HTML 文件不展示浏览器打开入口",
+    );
+    const options = actions.getMenuOptions("./index.html", null);
+    const browserOption = options.find(o => o.value === "openBrowser");
+    assert.ok(browserOption, "HTML 文件展示浏览器打开入口");
+    assert.equal(browserOption.disabled, false, "浏览器入口不依赖正文预览回调");
+    browserOption.action();
+    await new Promise(resolve => setImmediate(resolve));
+    if (android) {
+      assert.equal(opened[0]?.[0], "android");
+      assert.equal(new URL(opened[0][1]).pathname, "/api/workspace/view/thread-1/E%3A/repo/index.html");
+      assert.deepEqual(requests, []);
+    } else {
+      assert.deepEqual(requests[0], ["/api/workspace/open-browser", { threadId: "thread-1", path: "E:/repo/index.html" }]);
+      assert.deepEqual(opened, []);
+    }
+    deviceId = "other-device";
+    browserOption.action();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(android ? opened.length : requests.length, 1, "切换授权后旧菜单动作失效");
+    assert.deepEqual(notices, []);
+  }
+
+  // 2) Claude 额度刷新只回 7d 时冻结双窗口、原子替换、旧 observedAtMs 不回退、实例停用不读与缺金额不渲染占位（C2-0241/C2-0243/C2-0249/C2-0262）
+  const auxMod = await loadLpSsrModule("/src/workspace/useWorkspaceRootAux.ts");
+  const footerMod = await loadLpSsrModule("/src/workspace/conversation/ComposerFooterBar.tsx");
+  let nowMs = 1_750_000_000_000;
+  const timers = new Map();
+  let nextTimerId = 1;
+  const reqs = [];
+  const snapshots = [];
+  const makeUsage = (fiveUsed, sevenUsed = 52) => ({
+    source: "claude-native-usage",
+    observedAtMs: nowMs,
+    fiveHour: { usedPercentage: fiveUsed, resetsAt: new Date(nowMs + 3 * 3_600_000).toISOString() },
+    sevenDay: { usedPercentage: sevenUsed, resetsAt: new Date(nowMs + 5 * 86_400_000).toISOString() },
+  });
+  const ctrl = auxMod.createInstanceQuotaController({
+    now: () => nowMs,
+    setTimer: (cb, delayMs) => {
+      const id = nextTimerId++;
+      timers.set(id, { cb, delayMs });
+      return id;
+    },
+    clearTimer: id => timers.delete(id),
+    isDocumentHidden: () => false,
+    requestQuota: params =>
+      new Promise((resolve, reject) => {
+        reqs.push({ params, resolve, reject });
+      }),
+    onChange: s => snapshots.push(s),
+  });
+  const baseInput = {
+    authScope: "scope-a",
+    authenticated: true,
+    connected: true,
+    instanceEnabled: true,
+    activeBackend: "claude",
+    activeInstanceId: "claude:wsl:a",
+    creating: false,
+    selectedThreadId: "thread-1",
+    capabilities: { claudeSubscriptionUsage: true },
+    threadMeta: { id: "thread-1", backend: "claude", instanceId: "claude:wsl:a" },
+  };
+  ctrl.sync(baseInput);
+  const initial = makeUsage(40, 52);
+  reqs[0].resolve({ ok: true, backend: "claude", instanceId: "claude:wsl:a", accountScope: "same-account", usage: initial });
+  await flushTestMicrotasks();
+  const initialObservedAt = initial.observedAtMs;
+  assert.equal(snapshots.at(-1)?.observedAtMs, initialObservedAt, "必须保留原始采集时间 usage.observedAtMs");
+
+  // 刷新只回 7d（缺 fiveHour）：必须冻结原 5h/7d 双窗口并标 historical=true
+  nowMs += 2.5 * 3_600_000;
+  ctrl.sync(baseInput);
+  const partial = makeUsage(70, 80);
+  delete partial.fiveHour;
+  reqs[1].resolve({ ok: true, backend: "claude", instanceId: "claude:wsl:a", accountScope: "same-account", usage: partial });
+  await flushTestMicrotasks();
+  const frozen = snapshots.at(-1);
+  assert.deepEqual(
+    frozen?.windows?.map(w => `${w.short}:${w.remainingPercent}%`),
+    ["5h:60%", "7d:48%"],
+    "刷新只回 7d 时必须冻结原有 5h/7d 双窗口，不得清空或拼接",
+  );
+  assert.equal(frozen?.observedAtMs, initialObservedAt, "冻结态必须保留原采集时间");
+  assert.equal(frozen?.historical, true, "冻结态必须标记 historical=true");
+  const frozenHeader = auxMod.buildExternalQuotaHeaderMeta(frozen, null, frozen.windows, "", false);
+  assert.match(frozenHeader.compactButtonAria, /上次记录/, "冻结态 aria-label 必须标注上次记录");
+  const frozenBarHtml = renderToStaticMarkup(React.createElement(footerMod.ExternalQuotaBar, { quota: frozen }));
+  const frozenBarText = frozenBarHtml.replace(/<[^>]+>/g, "");
+  assert.equal(frozenBarText, "5h60%7d48%", "底栏可见按钮文本不得出现上次记录前缀");
+
+  // 拿到新一对（含无金额仅 Token 的本地指标）后原子替换，并清除上次记录
+  nowMs += 61_000;
+  ctrl.sync(baseInput);
+  const full = makeUsage(50, 80);
+  const end = Date.parse(full.fiveHour.resetsAt);
+  full.fiveHour.metrics = {
+    source: "claude-wsl-local-journal",
+    observedAtMs: full.observedAtMs,
+    windowStartMs: end - 18_000_000,
+    windowEndMs: end,
+    usedTokens: 100,
+    usedCostUsd: null,
+  };
+  reqs[2].resolve({ ok: true, backend: "claude", instanceId: "claude:wsl:a", accountScope: "same-account", usage: full });
+  await flushTestMicrotasks();
+  const replaced = snapshots.at(-1);
+  assert.deepEqual(
+    replaced?.windows?.map(w => `${w.short}:${w.remainingPercent}%`),
+    ["5h:50%", "7d:20%"],
+  );
+  const replacedHeader = auxMod.buildExternalQuotaHeaderMeta(replaced, null, replaced.windows, "", false);
+  assert.doesNotMatch(replacedHeader.compactButtonAria, /上次记录/);
+  const tokenOnlyConsumedHtml = renderToStaticMarkup(
+    React.createElement(footerMod.QuotaMetricBadge, {
+      kind: "consumed",
+      cost: replaced.windows[0].usedCostUsd,
+      tokens: replaced.windows[0].usedTokens,
+      title: "已消耗",
+    }),
+  );
+  const tokenOnlyForecastHtml = renderToStaticMarkup(
+    React.createElement(footerMod.QuotaMetricBadge, {
+      kind: "forecast",
+      cost: replaced.windows[0].estimatedTotalCostUsd,
+      tokens: replaced.windows[0].estimatedTotalTokens,
+      title: "预估总额度",
+    }),
+  );
+  assert.match(tokenOnlyConsumedHtml, /100 Token/);
+  assert.match(tokenOnlyForecastHtml, /200 Token/);
+  assert.doesNotMatch(tokenOnlyForecastHtml, /claude-usage-slash|\$/);
+
+  // 较旧 observedAtMs 不回退已更新的额度
+  nowMs += 61_000;
+  ctrl.sync(baseInput);
+  const stale = { ...makeUsage(10, 10), observedAtMs: initialObservedAt };
+  reqs[3].resolve({ ok: true, backend: "claude", instanceId: "claude:wsl:a", accountScope: "same-account", usage: stale });
+  await flushTestMicrotasks();
+  assert.equal(snapshots.at(-1)?.windows?.[0]?.remainingPercent, 50, "较旧 observedAtMs 响应不得回退新额度");
+
+  // 实例停用时停止读取并隐藏额度
+  ctrl.sync({ ...baseInput, instanceEnabled: false });
+  assert.equal(snapshots.at(-1), null, "实例停用时必须隐藏额度并停止读取");
+  assert.equal(timers.size, 0);
+  ctrl.dispose();
+});
+
+// LP-0317（搬自 6072e9be6 scripts/harness-ui-state/10-workspace-metrics-prosemirror.case.mjs:2359,3695-3797）：
+// 编辑框后台焦点快照恢复与 11 种失效条件防抢焦点 + AGY 2000ms 执行期轮询/结束降频/缓存恢复
+test("LP-0317：编辑框后台焦点快照恢复、11 种失效条件防抢焦点与 AGY 2000ms 轮询缓存恢复", async () => {
+  const composerMod = await loadLpSsrModule("/src/workspace/conversation/PromptComposer.tsx");
+  assert.equal(typeof composerMod.createPromptFocusSnapshotController, "function", "LP-0317：PromptComposer 必须导出 createPromptFocusSnapshotController");
+
+  function makeFocusHarness(initialSelection = { start: 4, end: 9 }) {
+    const docListeners = new Map();
+    const winListeners = new Map();
+    const restores = [];
+    const body = { nodeName: "BODY" };
+    const documentElement = { nodeName: "HTML" };
+    const state = {
+      authenticated: true,
+      selectedId: "thread-1",
+      selectionToken: "tok-1",
+      scope: "device-1",
+      dialog: false,
+      inert: false,
+      compact: false,
+      focusEffective: true,
+      promptOverride: null,
+    };
+    const prompt = {
+      isConnected: true,
+      disabled: false,
+      _approvalBlurring: false,
+      focusCalls: 0,
+      focusOptions: null,
+      contains(target) {
+        return target === this;
+      },
+      closest(sel) {
+        if (sel === "[inert]") return state.inert ? {} : null;
+        if (sel === ".composer.is-compact-for-approval") return state.compact ? {} : null;
+        return null;
+      },
+      focus(opts) {
+        this.focusCalls += 1;
+        this.focusOptions = opts;
+        if (state.focusEffective) documentMock.activeElement = this;
+      },
+    };
+    const documentMock = {
+      hidden: false,
+      focused: true,
+      body,
+      documentElement,
+      activeElement: prompt,
+      hasFocus: () => documentMock.focused,
+      querySelector: sel => (sel === "dialog[open]" && state.dialog ? {} : null),
+      addEventListener: (t, fn) => docListeners.set(t, fn),
+      removeEventListener: t => docListeners.delete(t),
+    };
+    const windowMock = {
+      addEventListener: (t, fn) => winListeners.set(t, fn),
+      removeEventListener: t => winListeners.delete(t),
+    };
+    const ctrl = composerMod.createPromptFocusSnapshotController({
+      doc: documentMock,
+      win: windowMock,
+      isAuthenticated: () => state.authenticated,
+      getPromptElement: () => state.promptOverride ?? prompt,
+      getContextKey: () => ({ threadId: state.selectedId, selectionToken: state.selectionToken, scope: state.scope }),
+      readSelection: () => initialSelection,
+      canTakeFocus: () => true,
+      focusEditor: (el, opts) => {
+        el.focus({ preventScroll: true });
+        if (opts.requireActiveAfterFocus && documentMock.activeElement !== el) return false;
+        if (opts.selection) restores.push([el, opts.selection.start, opts.selection.end]);
+        return true;
+      },
+    });
+    const losePromptFirst = () => {
+      documentMock.activeElement = body;
+      docListeners.get("focusout")({ target: prompt, relatedTarget: null });
+      winListeners.get("blur")();
+    };
+    return {
+      state,
+      document: documentMock,
+      prompt,
+      docListeners,
+      winListeners,
+      restores,
+      rememberPromptFocus: () => winListeners.get("blur")(),
+      restorePromptFocus: () => winListeners.get("focus")(),
+      losePromptFirst,
+      dispose: () => ctrl.dispose(),
+    };
+  }
+
+  // 1) 正常切回前台恢复焦点与选区，连续事件不重复恢复；WebView 未拿到焦点或 focus 未生效时保留快照等待
+  {
+    const h = makeFocusHarness({ start: 4, end: 9 });
+    h.losePromptFirst();
+    h.document.focused = false;
+    h.restorePromptFocus();
+    assert.equal(h.prompt.focusCalls, 0);
+    h.document.focused = true;
+    h.state.focusEffective = false;
+    h.restorePromptFocus();
+    assert.equal(h.prompt.focusCalls, 1);
+    assert.equal(h.restores.length, 0);
+    h.state.focusEffective = true;
+    h.restorePromptFocus();
+    assert.equal(h.prompt.focusCalls, 2);
+    assert.equal(h.prompt.focusOptions?.preventScroll, true);
+    assert.deepEqual(h.restores[0], [h.prompt, 4, 9]);
+    h.restorePromptFocus();
+    assert.equal(h.prompt.focusCalls, 2, "多个前台事件不能重复改写选区");
+    h.dispose();
+  }
+
+  // 2) C2-0900 全部 11 种失效条件：旧编辑框快照不得抢焦点
+  for (const change of [
+    h => {
+      h.state.selectedId = "other";
+    },
+    h => {
+      h.state.selectionToken = "new-selection";
+    },
+    h => {
+      h.state.scope = "device-2";
+    },
+    h => {
+      h.state.promptOverride = { ...h.prompt };
+    },
+    h => {
+      h.state.dialog = true;
+    },
+    h => {
+      h.state.inert = true;
+    },
+    h => {
+      h.prompt.disabled = true;
+    },
+    h => {
+      h.document.activeElement = {};
+    },
+    h => {
+      h.docListeners.get("focusin")({ target: {} });
+    },
+    h => {
+      h.docListeners.get("pointerdown")({ target: {} });
+    },
+    h => {
+      h.docListeners.get("focusout")({ target: h.prompt, relatedTarget: {} });
+    },
+  ]) {
+    const h = makeFocusHarness();
+    h.losePromptFirst();
+    change(h);
+    h.restorePromptFocus();
+    assert.equal(h.prompt.focusCalls, 0);
+    assert.equal(h.restores.length, 0);
+    h.dispose();
+  }
+
+  // 3) C2-0883：AGY 执行期 2000ms 轮询、结束后 15000ms 降频、重开会话在 turns 就绪前先从缓存恢复
+  const auxMod = await loadLpSsrModule("/src/workspace/useWorkspaceRootAux.ts");
+  let nowMs = 1_760_000_000_000;
+  const timers = new Map();
+  let timerSeq = 1;
+  const metricsReqs = [];
+  const persisted = new Map();
+  const snapshots = [];
+  const agyCtrl = auxMod.createSessionMetricsController({
+    now: () => nowMs,
+    setTimer: (cb, ms) => {
+      const id = timerSeq++;
+      timers.set(id, { cb, ms });
+      return id;
+    },
+    clearTimer: id => timers.delete(id),
+    isDocumentHidden: () => false,
+    getCachedMetrics: tid => persisted.get(tid) ?? null,
+    requestMetrics: payload =>
+      new Promise((resolve, reject) => {
+        metricsReqs.push({ payload, resolve, reject });
+      }),
+    onSnapshot: (snap, meta) => {
+      snapshots.push(snap);
+      if (snap && meta?.persist && meta.threadId) persisted.set(meta.threadId, snap);
+    },
+  });
+  const agyBase = {
+    authenticated: true,
+    connected: true,
+    metricsActive: true,
+    capabilities: { sessionMetrics: true },
+    creating: false,
+    authScope: "local",
+    activeBackend: "antigravity",
+    activeInstanceId: "antigravity:local",
+    selectedThreadId: "agy-t1",
+    threadMeta: { id: "agy-t1", backend: "antigravity", instanceId: "antigravity:local" },
+    threadTurns: [{ id: "turn-1" }],
+    isRunning: true,
+    tokenUsageVersion: 0,
+  };
+  agyCtrl.sync(agyBase);
+  assert.equal(metricsReqs.length, 1);
+  metricsReqs[0].resolve({
+    ok: true,
+    threadId: "agy-t1",
+    backend: "antigravity",
+    metrics: { source: "antigravity-acp", turnId: "turn-1", steps: 1, turnTokens: 120, totalTokens: 120 },
+  });
+  await flushTestMicrotasks();
+  assert.equal([...timers.values()].at(-1)?.ms, 2000, "AGY 执行期必须按 2000ms 轮询");
+
+  // 结束转为 idle 后落盘缓存并降频至 15000ms
+  agyCtrl.sync({ ...agyBase, isRunning: false });
+  metricsReqs[1].resolve({
+    ok: true,
+    threadId: "agy-t1",
+    backend: "antigravity",
+    metrics: {
+      source: "antigravity-acp",
+      turnId: "turn-1",
+      steps: 2,
+      timedRequests: 2,
+      requestDurationMs: 4000,
+      timedOutputTokens: 25,
+      turnTokens: 320,
+      totalTokens: 320,
+    },
+  });
+  await flushTestMicrotasks();
+  assert.equal([...timers.values()].at(-1)?.ms, 15000, "AGY 结束后必须降频为 15000ms");
+  assert.equal(persisted.get("agy-t1")?.totalTokens, 320);
+
+  // 重开会话时即使 turns 尚未就绪也先从缓存恢复展示
+  agyCtrl.reset();
+  agyCtrl.sync({ ...agyBase, threadTurns: [], isRunning: false });
+  assert.equal(snapshots.at(-1)?.totalTokens, 320, "重开 AGY 会话在 turns 就绪前须先完整恢复缓存");
+  agyCtrl.dispose();
+});
+
+function createMiniDocumentMock() {
+  const makeNode = (tag, ns = null) => {
+    const attrs = new Map();
+    const children = [];
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      namespaceURI: ns,
+      className: "",
+      dataset: {},
+      children,
+      innerHTML: "",
+      textContent: "",
+      setAttribute(name, value) {
+        attrs.set(name, String(value));
+      },
+      getAttribute(name) {
+        return attrs.has(name) ? attrs.get(name) : null;
+      },
+      append(...items) {
+        children.push(...items);
+      },
+      appendChild(item) {
+        children.push(item);
+        return item;
+      },
+      prepend(...items) {
+        children.unshift(...items);
+      },
+      querySelector(selector) {
+        if (selector.includes("ui-icon")) {
+          return children.find(child => String(child?.className || "").includes("ui-icon")) ?? null;
+        }
+        if (selector === ".message-file-label") {
+          return children.find(child => String(child?.className || "").includes("message-file-label")) ?? null;
+        }
+        return null;
+      },
+      classList: {
+        contains(name) {
+          return String(node.className || "")
+            .split(/\s+/)
+            .includes(name);
+        },
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    return node;
+  };
+  return {
+    createElement: tag => makeNode(tag, null),
+    createElementNS: (ns, tag) => makeNode(tag, ns),
+    createTextNode: text => ({ textContent: String(text) }),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+}
+
+function createMockLocalFileLink(rawPath, { messageFile = false, line = null, labelText = "" } = {}) {
+  const events = new Map();
+  const attrs = new Map();
+  const children = [];
+  const classes = new Set(messageFile ? ["local-file-reference", "message-file-reference"] : ["local-file-reference"]);
+  const link = {
+    tagName: "A",
+    isConnected: true,
+    dataset: { localFilePath: rawPath, ...(line != null ? { localFileLine: String(line) } : {}) },
+    textContent: labelText || rawPath,
+    children,
+    events,
+    attributes: attrs,
+    classList: {
+      contains: name => classes.has(name),
+      add: (...names) => names.forEach(n => classes.add(n)),
+      remove: (...names) => names.forEach(n => classes.delete(n)),
+    },
+    prepend(...nodes) {
+      children.unshift(...nodes);
+    },
+    querySelector(selector) {
+      if (selector.includes("ui-icon")) {
+        return children.find(child => String(child?.className || "").includes("ui-icon")) ?? null;
+      }
+      if (selector === ".message-file-label") {
+        return labelText ? { textContent: labelText } : null;
+      }
+      return null;
+    },
+    contains: node => node === link || children.includes(node),
+    getBoundingClientRect: () => ({ left: 10, bottom: 30, width: 80, height: 18 }),
+    setAttribute(name, value) {
+      attrs.set(name, String(value));
+    },
+    getAttribute(name) {
+      return attrs.has(name) ? attrs.get(name) : null;
+    },
+    addEventListener(name, fn) {
+      const list = events.get(name) || [];
+      list.push(fn);
+      events.set(name, list);
+    },
+    fire(name, extra = {}) {
+      const ev = {
+        button: 0,
+        isPrimary: true,
+        pointerId: 1,
+        pointerType: "mouse",
+        clientX: 12,
+        clientY: 24,
+        prevented: false,
+        stopped: false,
+        immediate: false,
+        preventDefault() {
+          this.prevented = true;
+        },
+        stopPropagation() {
+          this.stopped = true;
+        },
+        stopImmediatePropagation() {
+          this.immediate = true;
+        },
+        ...extra,
+      };
+      for (const fn of events.get(name) || []) {
+        fn(ev);
+        if (ev.immediate) break;
+      }
+      return ev;
+    },
+  };
+  return link;
+}
+
+// LP-0298（搬自 6072e9be6 scripts/harness-ui-state/01-navigation-settings.case.mjs:2431,2452,2491,2625,3024,3032,3043,3054）：
+// 正文文件引用路径解析、Markdown 渲染、前置文档图标绑定、左键复用菜单动作与跨端/侧边原项目身份浏览器打开
+test("LP-0298：正文文件引用解析/渲染/前置文档图标、左键打开与跨端侧边原身份浏览器打开", async () => {
+  const { localFileReference } = await import(pathToFileURL(path.join(assetRoot, "file-reference.js")).href);
+
+  // 1) 旧用例 01-navigation-settings.case.mjs:2431（C2-0165）
+  for (const value of ["README.md", "app.ts", "app.ts:12", "README.md#L10", "LICENSE", "README%2Emd"]) {
+    assert.equal(localFileReference(value, true), null, value);
+  }
+  for (const [value, expectedPath, line] of [
+    ["src/app.ts", "src/app.ts", null],
+    ["./README.md", "./README.md", null],
+    ["docs/guide.markdown", "docs/guide.markdown", null],
+    ["./notes.mdown", "./notes.mdown", null],
+    ["docs/spec.mkd:5", "docs/spec.mkd", 5],
+    ["src\\app.ts:12:3", "src/app.ts", 12],
+    [".\\README.md", "./README.md", null],
+    ["E:\\repo\\app.ts#L9", "E:/repo/app.ts", 9],
+    ["/home/junes/repo/app.ts", "/home/junes/repo/app.ts", null],
+    ["file:///E:/repo/app.ts", "E:/repo/app.ts", null],
+    ["src%2Fapp.ts", "src/app.ts", null],
+  ]) {
+    assert.deepEqual(localFileReference(value), { path: expectedPath, name: expectedPath.split("/").at(-1), line });
+  }
+  for (const value of ["https://example.com/app.ts", "javascript:alert(1)", "file://other-host/app.ts"]) {
+    assert.equal(localFileReference(value, true), null, value);
+  }
+
+  // 2) 旧用例 01-navigation-settings.case.mjs:2452（C2-0166）
+  const fixture = createTestMarkdownRenderer();
+  const plain = fixture.markdown("README.md `app.ts:12` [README.md](README.md)");
+  assert.doesNotMatch(plain, /data-local-file-path|local-file-reference/);
+  assert.match(plain, /README\.md/);
+  assert.match(plain, /<code>app\.ts:12<\/code>/);
+  const files = fixture.markdown("src/app.ts `./README.md` [app.ts](src/app.ts#L12)");
+  assert.equal((files.match(/data-local-file-path=/g) || []).length, 3);
+  assert.match(files, /data-local-file-path="src\/app\.ts" data-local-file-line="12"/);
+  const artifacts = fixture.markdown("[安装包（19.2 MiB）](E:/repo/out/setup.exe) · [便携版](E:/repo/out/portable.exe) · [ ](src/app.ts)");
+  for (const [filePath, label] of [
+    ["E:/repo/out/setup.exe", "安装包（19.2 MiB）"],
+    ["E:/repo/out/portable.exe", "便携版"],
+    ["src/app.ts", "app.ts"],
+  ]) {
+    assert.ok(artifacts.includes(`data-local-file-path="${filePath}" title="${filePath}"><span class="message-file-label">${label}</span>`));
+  }
+  assert.match(
+    fixture.markdown("[**说明** &amp; 示例](./README.md:9)"),
+    /data-local-file-line="9"[^>]*><span class="message-file-label"><strong>说明<\/strong> &amp; 示例<\/span>/,
+  );
+  const imageLabel = fixture.markdown("[![封面](image)](./README.md)", [{ source: "image", url: "/api/images/00000000000000000000" }]);
+  assert.equal((imageLabel.match(/<a\b/g) || []).length, 1, "文件标签里的图像不生成第二个交互目标");
+  assert.doesNotMatch(imageLabel, /<(?:img|button)\b/);
+  assert.match(imageLabel, /class="message-file-label">封面<\/span>/);
+  const webLink = fixture.markdown("[网页](https://example.com/report)");
+  assert.match(webLink, /target="_blank"[^>]*>网页<\/a>/);
+  assert.doesNotMatch(webLink, /message-file-reference/);
+  const documentLink = fixture.markdown("[文档说明](README.md)", [], { fileDocument: true });
+  assert.match(documentLink, /data-local-file-path="README\.md"[^>]*>README\.md<\/a>/, "文件预览文档仍保留原有相对链接和展示");
+  assert.doesNotMatch(documentLink, /message-file-reference/);
+
+  // 3) 旧用例 01-navigation-settings.case.mjs:2491（C2-0167）与 :2625（C2-0168）
+  const { bindLocalFileReferences } = await importWorkspaceModule("apps/elves-workspace/src/engines/markdown/markdown.ts");
+  const prevDoc = globalThis.document;
+  globalThis.document = createMiniDocumentMock();
+  try {
+    const links = [
+      createMockLocalFileLink("README.md", { messageFile: true }),
+      createMockLocalFileLink("app.ts:12"),
+      createMockLocalFileLink("src/app.ts", { messageFile: true }),
+      createMockLocalFileLink("./README.md"),
+    ];
+    bindLocalFileReferences({ querySelectorAll: () => links });
+    bindLocalFileReferences({ querySelectorAll: () => links });
+    assert.equal(links[0].events.size, 0);
+    assert.equal(links[1].events.size, 0);
+    assert.deepEqual(
+      links.map(item => item.children.map(node => node.dataset?.icon || "")),
+      [[], [], ["document"], []],
+      "仅正文真实路径 .message-file-reference 前置一次 document 图标",
+    );
+    assert.equal(links[2].children[0].children[0]?.tagName, "SVG");
+    for (const item of links.slice(2)) {
+      assert.ok(item.events.has("contextmenu"));
+      assert.ok(item.events.has("pointerdown"));
+    }
+
+    // 左键复用右键菜单 openFile、保留行号与禁用校验、Shift+F10 与自动关闭已开菜单
+    const clickLink = createMockLocalFileLink("src/VolcengineTtsHttpClient.java#L12");
+    const opened = [];
+    const menus = [];
+    const closed = [];
+    const state = { disabled: false };
+    const bindClick = () =>
+      bindLocalFileReferences(
+        { querySelectorAll: () => [clickLink] },
+        {
+          openFile: (...args) => opened.push(["fallback", ...args]),
+          getMenuOptions: (p, line) => [{ value: "openFile", label: "打开文件", disabled: state.disabled, action: () => opened.push(["menu", p, line]) }],
+          openPopupMenu: (el, opts, pos) => {
+            menus.push([el, opts, pos]);
+            return () => closed.push(true);
+          },
+        },
+      );
+    bindClick();
+    bindClick();
+    clickLink.fire("click", { button: 2 });
+    assert.equal(opened.length, 0);
+    let otherClicks = 0;
+    clickLink.addEventListener("click", () => {
+      otherClicks += 1;
+    });
+    const firstClick = clickLink.fire("click");
+    assert.equal(firstClick.prevented, true);
+    assert.equal(firstClick.immediate, true);
+    assert.equal(otherClicks, 0);
+    assert.deepEqual(opened, [["menu", "src/VolcengineTtsHttpClient.java", 12]]);
+    assert.equal(menus.length, 0);
+    clickLink.dataset.localFileLine = "31";
+    clickLink.fire("click");
+    assert.deepEqual(opened.at(-1), ["menu", "src/VolcengineTtsHttpClient.java", 31]);
+    state.disabled = true;
+    clickLink.fire("click");
+    assert.equal(opened.length, 2, "菜单禁用时不能回退到独立 openFile 回调");
+    clickLink.fire("contextmenu");
+    clickLink.fire("keydown", { key: "F10", shiftKey: true });
+    assert.equal(menus.length, 2);
+    assert.equal(opened.length, 2);
+    const closedBefore = closed.length;
+    clickLink.fire("click");
+    assert.equal(closed.length, closedBefore + 1, "左键点击须关闭已打开的文件右键菜单");
+    assert.equal(opened.length, 2);
+  } finally {
+    globalThis.document = prevDoc;
+  }
+
+  // 4) 旧用例 01-navigation-settings.case.mjs:3024,3032,3043,3054（C2-0175）
+  const relatedState = await loadLpSsrModule("/src/protocol/session/related-state.ts");
+  const localMod = await loadLpSsrModule("/src/workspace/localFileMenuController.tsx");
+  assert.equal(typeof localMod.resolveEffectiveFileBrowserThreadId, "function", "必须导出 resolveEffectiveFileBrowserThreadId");
+  assert.equal(typeof localMod.installLocalFileOpenListener, "function", "必须导出 installLocalFileOpenListener");
+
+  const prevWindow = globalThis.window;
+  const prevMatchMedia = globalThis.matchMedia;
+  const prevAndroid = globalThis.ElvesAndroid;
+  const listeners = new Map();
+  const openedAndroid = [];
+  const notices = [];
+  const requests = [];
+  const mockWin = {
+    __TAURI__: { core: { invoke() {} } },
+    addEventListener(type, fn) {
+      const list = listeners.get(type) || [];
+      list.push(fn);
+      listeners.set(type, list);
+    },
+    removeEventListener(type, fn) {
+      const list = listeners.get(type) || [];
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+    dispatchEvent(ev) {
+      for (const fn of [...(listeners.get(ev.type) || [])]) fn(ev);
+      return true;
+    },
+  };
+  globalThis.window = mockWin;
+  globalThis.ElvesAndroid = {
+    openBrowser(url) {
+      openedAndroid.push(url);
+    },
+  };
+  try {
+    // 窄版 Windows 客户端与非 Android 窄屏网页仍调用系统默认浏览器 /api/workspace/open-browser
+    globalThis.matchMedia = () => ({ matches: false });
+    relatedState.setRelatedSessionView(null);
+    const reqFn = async (endpoint, init) => {
+      requests.push([endpoint, init.body]);
+      return { ok: true };
+    };
+    await localMod.openLocalFileInBrowser({
+      path: "AGENTS.md",
+      isAndroidContainer: false,
+      selectedThreadId: "thread-1",
+      request: reqFn,
+      onNotice: (...a) => notices.push(a),
+    });
+    assert.deepEqual(requests, [["/api/workspace/open-browser", { threadId: "thread-1", path: "AGENTS.md" }]]);
+    assert.deepEqual(openedAndroid, []);
+
+    // PC / 窄屏侧边会话自动采用 relatedSessionView.openedFromThreadId 原项目身份（而非侧边会话自身 ID）
+    requests.length = 0;
+    relatedState.setRelatedSessionView({ kind: "side", threadId: "side-1", openedFromThreadId: "parent-thread" });
+    assert.equal(
+      localMod.resolveEffectiveFileBrowserThreadId({ creating: false, selectedThreadId: "side-1" }),
+      "parent-thread",
+      "侧边会话未显式传 parentThreadId 时须自动读取 relatedSessionView.openedFromThreadId",
+    );
+    await localMod.openLocalFileInBrowser({
+      path: "README.md",
+      isAndroidContainer: false,
+      selectedThreadId: "side-1",
+      request: reqFn,
+      onNotice: (...a) => notices.push(a),
+    });
+    assert.deepEqual(requests, [["/api/workspace/open-browser", { threadId: "parent-thread", path: "README.md" }]]);
+    assert.deepEqual(openedAndroid, []);
+
+    // Android 无论宽屏/窄屏均使用内置浏览器 /api/workspace/view/<threadId>/<path>，不请求系统浏览器
+    relatedState.setRelatedSessionView(null);
+    const androidLocalMod = await loadLocalFileMenuExports({
+      openAndroidBrowser: async url => {
+        openedAndroid.push(url);
+      },
+    });
+    for (const desktop of [true, false]) {
+      globalThis.matchMedia = () => ({ matches: desktop });
+      requests.length = 0;
+      openedAndroid.length = 0;
+      await androidLocalMod.openLocalFileInBrowser({
+        path: "docs/index.html",
+        isAndroidContainer: true,
+        selectedThreadId: "thread-1",
+        baseHref: "http://127.0.0.1:45222/#thread=thread-1",
+        request: reqFn,
+        onNotice: (...a) => notices.push(a),
+      });
+      assert.deepEqual(requests, []);
+      assert.equal(openedAndroid.length, 1);
+      assert.equal(new URL(openedAndroid[0]).pathname, "/api/workspace/view/thread-1/docs/index.html");
+      assert.deepEqual(notices, []);
+    }
+
+    // elves-open-local-file 自定义事件由 installLocalFileOpenListener 转发到 openLocalFileInBrowser
+    requests.length = 0;
+    relatedState.setRelatedSessionView({ kind: "side", threadId: "side-2", parentThreadId: "parent-from-event" });
+    const disposeListener = localMod.installLocalFileOpenListener({
+      isAndroidContainer: () => false,
+      getSelectedThreadId: () => "side-2",
+      getSelectedProjectId: () => null,
+      isCreating: () => false,
+      request: reqFn,
+      onNotice: (...a) => notices.push(a),
+    });
+    mockWin.dispatchEvent({ type: "elves-open-local-file", detail: { path: "docs/spec.html" } });
+    await flushTestMicrotasks();
+    assert.deepEqual(requests, [["/api/workspace/open-browser", { threadId: "parent-from-event", path: "docs/spec.html" }]]);
+    disposeListener();
+  } finally {
+    relatedState.setRelatedSessionView(null);
+    globalThis.window = prevWindow;
+    globalThis.matchMedia = prevMatchMedia;
+    globalThis.ElvesAndroid = prevAndroid;
+  }
+});
+
+// LP-0754（旧位置 assets/harness/markdown.js:1131-1298 & session-files.js:2096-2120；旧用例 18-skills-effort-approval-deck.case.mjs:1794）：
+// 正文前置文档图标、悬停/按下预热、异步能力探测后展开与关闭同步、跨链接划词放行、文件预览 Markdown 浏览器菜单与左键兜底
+test("LP-0754：Markdown 正文前置图标、异步能力探测关闭与文件预览 Markdown 浏览器菜单", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 50_000 });
+  const markdownMod = await importWorkspaceModule("apps/elves-workspace/src/engines/markdown/markdown.ts");
+  const { bindLocalFileReferences, settlePendingFileReference } = markdownMod;
+  const localMod = await loadLocalFileMenuExports();
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  globalThis.document = createMiniDocumentMock();
+  let mockSelection = null;
+  globalThis.window = {
+    getSelection: () => mockSelection,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  try {
+    // 1) 正文 .message-file-reference 前置 document 图标 + settlePendingFileReference 同步前置 + fileDocument 不插图标
+    const msgLink = createMockLocalFileLink("src/app.ts", { messageFile: true });
+    const docLink = createMockLocalFileLink("README.md", { messageFile: false });
+    const prefetched = [];
+    const openedFallback = [];
+    const popupRecords = [];
+    bindLocalFileReferences(
+      { querySelectorAll: () => [msgLink] },
+      {
+        openFile: (p, l) => openedFallback.push([p, l]),
+        prefetchContextMenu: p => prefetched.push(p),
+        getMenuOptions: (p, l) => [{ value: "copyPath", label: "复制路径", disabled: false, action: () => {} }],
+      },
+    );
+    assert.equal(msgLink.children[0]?.dataset?.icon, "document", "正文 .message-file-reference 必须前置 document 图标");
+    bindLocalFileReferences(
+      { querySelectorAll: () => [docLink] },
+      {
+        allowFilename: true,
+        openFile: (p, l) => openedFallback.push(["doc-file", p, l]),
+        openBrowser: (p, l) => openedFallback.push(["doc-browser", p, l]),
+        openPopupMenu: (_el, opts, pos) => {
+          popupRecords.push({ opts, pos });
+          return () => {};
+        },
+      },
+    );
+    assert.equal(docLink.children.length, 0, "fileDocument 相对链接不插入正文文档图标");
+
+    // 2) 悬停 60ms 防抖预热 / pointerleave 取消 / 右键与触控按下预热
+    msgLink.fire("pointerenter", { pointerType: "mouse" });
+    t.mock.timers.tick(30);
+    msgLink.fire("pointerleave", { pointerType: "mouse" });
+    t.mock.timers.tick(60);
+    assert.equal(prefetched.length, 0, "pointerleave 须取消 60ms 悬停预热");
+    msgLink.fire("pointerenter", { pointerType: "mouse" });
+    t.mock.timers.tick(60);
+    assert.deepEqual(prefetched, ["src/app.ts"]);
+    msgLink.fire("pointerdown", { button: 2, pointerType: "mouse" });
+    msgLink.fire("pointerdown", { button: 0, pointerType: "touch" });
+    assert.equal(prefetched.length, 3);
+
+    // 3) 跨链接划词选区右键放行给全局选区菜单
+    const outsideNode = {};
+    mockSelection = {
+      isCollapsed: false,
+      rangeCount: 1,
+      toString: () => "跨链接文字",
+      getRangeAt: () => ({
+        startContainer: msgLink,
+        endContainer: outsideNode,
+        intersectsNode: node => node === msgLink,
+      }),
+    };
+    const crossEv = msgLink.fire("contextmenu");
+    assert.equal(crossEv.prevented, false, "跨链接非折叠选区右键必须放行");
+    mockSelection = null;
+
+    // 4) 左键点击：不可预览隐藏 openFile 但有其他可用项时仍兜底调用 openFile 避免点死
+    msgLink.fire("click");
+    assert.deepEqual(openedFallback, [["src/app.ts", null]]);
+
+    // 5) settlePendingFileReference 升级隐式链接同样前置 document 图标
+    const pendingEl = createMiniDocumentMock().createElement("code");
+    pendingEl.tagName = "CODE";
+    pendingEl.isConnected = true;
+    pendingEl.dataset.pendingFilePath = "src/demo.ts";
+    pendingEl.textContent = "src/demo.ts";
+    pendingEl.hasAttribute = name => name === "data-pending-file-path";
+    let upgradedLink = null;
+    pendingEl.replaceWith = node => {
+      upgradedLink = node;
+    };
+    assert.equal(settlePendingFileReference(pendingEl, true, { openFile: () => {} }), true);
+    assert.equal(upgradedLink?.children[0]?.dataset?.icon, "document", "隐式路径升级为 .message-file-reference 后须前置 document 图标");
+
+    // 6) 文件预览 Markdown（fileDocument=true）默认右键菜单包含可用「文件」与「浏览器」两项
+    docLink.fire("contextmenu");
+    assert.equal(popupRecords.length, 1);
+    assert.deepEqual(
+      popupRecords[0].opts.map(item => ({ value: item.value, label: item.label, disabled: item.disabled })),
+      [
+        { value: "openFile", label: "文件", disabled: false },
+        { value: "openBrowser", label: "浏览器", disabled: false },
+      ],
+    );
+    popupRecords[0].opts[1].action();
+    assert.deepEqual(openedFallback.at(-1), ["doc-browser", "README.md", null]);
+
+    // 7) 异步探测展开后的菜单在左键点击（closeLocalFileMenu）时须同步关闭，且动态裁剪无悬空分隔线（旧用例 18:1794）
+    const asyncLink = createMockLocalFileLink("docs/guide.html", { messageFile: true });
+    let activeTrigger = null;
+    let closeCalls = 0;
+    let openedOpts = [];
+    const controller = localMod.createDeferredFileMenuController({
+      requestCapabilities: async () => ({
+        ok: true,
+        exists: true,
+        kind: "file",
+        outsideWorkspace: false,
+        workspaceRelativePath: "docs/guide.html",
+        canPreview: true,
+        canOpenBrowserDesktop: true,
+        canOpenBrowserAndroid: true,
+        canReveal: false,
+        canOpenIn: false,
+        openInCategory: "text",
+      }),
+      host: {
+        isActive: () => activeTrigger !== null,
+        getActiveTrigger: () => activeTrigger,
+        isSubmenuOpen: () => false,
+        open: (trigger, opts) => {
+          activeTrigger = trigger;
+          openedOpts = opts;
+          return true;
+        },
+        update: (_trigger, opts) => {
+          openedOpts = opts;
+          return true;
+        },
+        close: () => {
+          if (activeTrigger) closeCalls += 1;
+          activeTrigger = null;
+        },
+      },
+    });
+    const host = {
+      isActive: () => activeTrigger !== null,
+      getActiveTrigger: () => activeTrigger,
+      isSubmenuOpen: () => false,
+      open: (trigger, opts) => {
+        activeTrigger = trigger;
+        openedOpts = opts;
+        return true;
+      },
+      update: (_trigger, opts) => {
+        openedOpts = opts;
+        return true;
+      },
+      close: () => {
+        if (activeTrigger) closeCalls += 1;
+        activeTrigger = null;
+      },
+    };
+    assert.equal(typeof localMod.openDeferredMenuWithClose, "function", "localFileMenuController 必须导出 openDeferredMenuWithClose 并在关闭时收起已展开弹窗");
+    bindLocalFileReferences(
+      { querySelectorAll: () => [asyncLink] },
+      {
+        openFile: () => {},
+        openContextMenu: (link, p, _line, pos, onOpened) =>
+          localMod.openDeferredMenuWithClose(controller, host, {
+            trigger: link,
+            position: pos,
+            cancelOnScroll: false,
+            owns: () => true,
+            buildOptions: cap =>
+              localMod.buildLocalFileContextMenuOptions({
+                valid: true,
+                path: p,
+                kind: cap?.kind || "file",
+                capabilities: cap,
+                android: false,
+                readOnly: false,
+                canOpenFile: true,
+                onOpenFile: () => {},
+                canOpenBrowser: true,
+                onOpenBrowser: () => {},
+                canQuoteFile: true,
+                onQuoteFile: () => {},
+                fullPath: "E:\\repo\\docs\\guide.html",
+                relativePath: "docs/guide.html",
+                onCopyFullPath: () => {},
+                onCopyRelativePath: () => {},
+              }),
+            probe: { cacheKey: "k1", payload: { threadId: "t1", path: p, kind: "file", pathBase: "cwd" } },
+            onOpen: onOpened,
+          }),
+      },
+    );
+    asyncLink.fire("contextmenu");
+    await flushTestMicrotasks();
+    assert.equal(activeTrigger, asyncLink, "缓存未命中时异步探测完成后应单帧展开菜单");
+    assert.deepEqual(
+      openedOpts.map(item => item.value),
+      ["openFile", "openBrowser", "quoteFile", "copyPath", "copyRelativePath"],
+    );
+    assert.equal(openedOpts.find(item => item.value === "copyPath")?.separatorBefore, true);
+    asyncLink.fire("click");
+    assert.equal(closeCalls, 1, "左键点击须关闭经 openContextMenu 异步展开的菜单");
+    assert.equal(activeTrigger, null);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  }
+
+  // 8) FileDetailView（ReaderContentViews.tsx）向 <MarkdownView fileDocument> 传入 onOpenBrowser：
+  // 越界拦截提示「该路径超出了当前项目。」，合法路径优先调用 onOpenExternalHtml，未传时派发 elves-open-local-file
+  const readerStoreMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/readerStore.ts");
+  const readerHelpersMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/readerStoreHelpers.ts");
+  const readerCtrlMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/readerController.ts");
+  const stateSlots = [];
+  let sIdx = 0;
+  const tag = name => Object.assign(props => ({ type: name, props }), { displayName: name });
+  const viewExports = await loadTsxModule(
+    "apps/elves-workspace/src/workspace/reader/ReaderContentViews.tsx",
+    {
+      __h: (type, props, ...children) => ({ type, props: { ...(props || {}), children } }),
+      __Frag: "Fragment",
+      useState: init => {
+        const i = sIdx++;
+        if (!(i in stateSlots)) stateSlots[i] = typeof init === "function" ? init() : init;
+        return [stateSlots[i], v => (stateSlots[i] = typeof v === "function" ? v(stateSlots[i]) : v)];
+      },
+      useRef: v => ({ current: v }),
+      useCallback: fn => fn,
+      useMemo: fn => fn(),
+      useEffect: () => {},
+      useLayoutEffect: () => {},
+      cn: (...parts) => parts.filter(Boolean).join(" "),
+      Badge: tag("Badge"),
+      Button: tag("Button"),
+      FileIcon: tag("FileIcon"),
+      Icon: tag("Icon"),
+      Segmented: tag("Segmented"),
+      StateBlock: tag("StateBlock"),
+      StateStage: tag("StateStage"),
+      copyClipboardText: () => Promise.resolve(),
+      useVirtualizer: () => ({ getTotalSize: () => 0, getVirtualItems: () => [], measure: () => {}, measureElement: () => {}, scrollToIndex: () => {} }),
+      buildFileCodeHighlightKey: () => "",
+      createFileCodeHighlightDriver: () => ({ subscribe: () => () => {}, sync: () => {} }),
+      getHighlightedLineTokens: () => null,
+      MarkdownView: tag("MarkdownView"),
+      useTextIndex: () => ({ length: 0, widest: 0, pending: false, get: () => "" }),
+      PREVIEW_CONTROLS_SHELL_STYLE: readerCtrlMod.PREVIEW_CONTROLS_SHELL_STYLE,
+      invalidateWorkspaceFilePreview: readerCtrlMod.invalidateWorkspaceFilePreview,
+      parseFileWindowRequestError: readerCtrlMod.parseFileWindowRequestError,
+      resolveFileWindowBannerState: readerCtrlMod.resolveFileWindowBannerState,
+      extractCodeSelectionQuote: () => null,
+      TEXT_WINDOW_AUTOLOAD_THRESHOLD_PX: 240,
+      applyTextWindowLayoutSync: () => {},
+      executeTextWindowAutoLoad: () => false,
+      maybeAutofillShortTextViewport: () => {},
+      FileEntryTrailingMeta: tag("FileEntryTrailingMeta"),
+      useRestoredScrollTop: () => ({ ref: { current: null }, handleScroll: () => {} }),
+      ArchiveHeaderActions: tag("ArchiveHeaderActions"),
+      ArchiveHeaderMeta: tag("ArchiveHeaderMeta"),
+      ArchiveTreePreviewer: tag("ArchiveTreePreviewer"),
+      ImageFilePreviewer: tag("ImageFilePreviewer"),
+      MediaFilePreviewer: tag("MediaFilePreviewer"),
+      RichDocumentHeaderActions: tag("RichDocumentHeaderActions"),
+      RichDocumentHeaderMeta: tag("RichDocumentHeaderMeta"),
+      RichDocumentPreviewer: tag("RichDocumentPreviewer"),
+      SharedImageLightbox: tag("SharedImageLightbox"),
+      SpreadsheetPreviewer: tag("SpreadsheetPreviewer"),
+      UnavailableFileCard: tag("UnavailableFileCard"),
+      computeArchiveHeaderState: () => null,
+      computeRichDocumentHeaderState: () => null,
+      computeTextWindowNavigation: readerStoreMod.computeTextWindowNavigation,
+      displayWorkspaceName: readerStoreMod.displayWorkspaceName,
+      displayWorkspacePath: readerStoreMod.displayWorkspacePath,
+      resolveRelativeFileLink: readerStoreMod.resolveRelativeFileLink,
+      computeTextWindowAutoLoadDirection: readerHelpersMod.computeTextWindowAutoLoadDirection,
+      deriveFileDetailViewMeta: readerHelpersMod.deriveFileDetailViewMeta,
+      getParentDirectoryPath: readerHelpersMod.getParentDirectoryPath,
+      markTabManualViewModePreference: readerHelpersMod.markTabManualViewModePreference,
+      resolveDirectoryPreviewTarget: readerHelpersMod.resolveDirectoryPreviewTarget,
+      sortDirectoryPreviewEntries: readerHelpersMod.sortDirectoryPreviewEntries,
+      createPreviewControlsScrollController: () => ({ reset() {}, dispose() {} }),
+      useFileLineHeight: () => 20,
+    },
+    ["FileDetailView"],
+  );
+  const findNodes = (tree, out = []) => {
+    if (!tree || typeof tree !== "object") return out;
+    if (Array.isArray(tree)) {
+      for (const item of tree) findNodes(item, out);
+      return out;
+    }
+    out.push(tree);
+    findNodes(tree.props?.children, out);
+    return out;
+  };
+  const renderFileDetail = props => {
+    sIdx = 0;
+    const tree = viewExports.FileDetailView(props);
+    return findNodes(tree);
+  };
+  const mdTab = {
+    id: "tab-md-lp0754",
+    kind: "file",
+    scopeKey: "thread:thread-md-1",
+    dedupeKey: "file::thread:thread-md-1::docs/index.md",
+    title: "index.md",
+    path: "docs/index.md",
+    scrollTop: 0,
+    viewMode: "preview",
+    wrapLines: false,
+    filterQuery: "",
+    expandedDirs: [],
+    loadState: "ready",
+    errorMessage: null,
+    fileData: { path: "docs/index.md", root: "D:/repo", text: "[预览](./guide.html)", size: 24 },
+    createdAt: 1,
+    lastActiveAt: 1,
+  };
+  const externalOpened = [];
+  const nodes1 = renderFileDetail({
+    tab: mdTab,
+    onChangeViewMode() {},
+    onToggleWrapLines() {},
+    onOpenFileLink() {},
+    onOpenExternalHtml: p => externalOpened.push(p),
+    onScrollTopChange() {},
+  });
+  const mdNode1 = nodes1.find(n => n.type?.displayName === "MarkdownView");
+  assert.ok(mdNode1, "FileDetailView 须渲染 MarkdownView");
+  assert.equal(typeof mdNode1.props.onOpenBrowser, "function", "文件预览 MarkdownView 必须传入 onOpenBrowser 回调");
+  mdNode1.props.onOpenBrowser("../../outside.html");
+  assert.equal(externalOpened.length, 0, "越界路径不得调用 onOpenExternalHtml");
+  const nodesAfterErr = renderFileDetail({
+    tab: mdTab,
+    onChangeViewMode() {},
+    onToggleWrapLines() {},
+    onOpenFileLink() {},
+    onOpenExternalHtml: p => externalOpened.push(p),
+    onScrollTopChange() {},
+  });
+  const errBanner = nodesAfterErr.find(n => n.props?.["data-file-status-banner"] === "true");
+  assert.ok(errBanner, "越界浏览器链接须提示「该路径超出了当前项目。」");
+  mdNode1.props.onOpenBrowser("./guide.html");
+  assert.deepEqual(externalOpened, ["D:/repo/docs/guide.html"], "合法相对路径须基于当前文档真实根目录解析后交给 onOpenExternalHtml");
+
+  // 未传 onOpenExternalHtml 时派发 elves-open-local-file 自定义事件（对齐 6072e9be6 session-files.js:2109-2117）
+  const dispatched = [];
+  const prevWin2 = globalThis.window;
+  globalThis.window = {
+    dispatchEvent(ev) {
+      dispatched.push(ev);
+      return true;
+    },
+  };
+  try {
+    const nodes2 = renderFileDetail({
+      tab: mdTab,
+      onChangeViewMode() {},
+      onToggleWrapLines() {},
+      onOpenFileLink() {},
+      onScrollTopChange() {},
+    });
+    const mdNode2 = nodes2.find(n => n.type?.displayName === "MarkdownView");
+    mdNode2.props.onOpenBrowser("./guide.html");
+    assert.equal(dispatched.length, 1);
+    assert.equal(dispatched[0].type, "elves-open-local-file");
+    assert.deepEqual(dispatched[0].detail, { path: "D:/repo/docs/guide.html", threadId: "thread-md-1", projectId: null });
+  } finally {
+    globalThis.window = prevWin2;
+  }
+});
+
+// LP-0282（搬自 6072e9be6 scripts/workspace-tabs.test.mjs:2805-3103）：
+// 后台任务详情停止状态机（requesting/requested/unknown/明确失败重试/连点去重/响应身份错配/原生 stopRequested）、
+// 自然完成先于停止回执（含迟到失败不覆写）、输出轮询周期、结束未补齐保留最近输出及真实截取标记、
+// 原生运行代次 token 变化清旧输出、阅读位置记忆与贴底跟随、换授权迟到回执不污染新授权。
+test("LP-0282：任务详情停止状态机、自然完成先于回执、输出轮询与代次清旧输出及阅读位置保留", async () => {
+  const readerStoreMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/readerStore.ts");
+  const readerCtrlMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/readerController.ts");
+  const projectorMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/workspaceViewProjectors.ts");
+
+  assert.equal(typeof readerCtrlMod.resolveTaskDetailPollDelayMs, "function", "必须导出 resolveTaskDetailPollDelayMs");
+  assert.equal(typeof readerCtrlMod.createTaskDetailScrollMemory, "function", "必须导出 createTaskDetailScrollMemory");
+
+  const makeHarness = () => {
+    const store = readerStoreMod.createReaderStore();
+    store.getState().setActiveSessionScope("thread:thread-a");
+    let row = {
+      id: "task-a",
+      name: "npm run build",
+      command: "npm run build --watch",
+      kind: "shell",
+      status: "running",
+      canStop: true,
+      token: "run-a",
+      elapsedMs: 92_000,
+      startedAtMs: 1_700_000_000_000,
+      output: "line-1\nline-2\n",
+      outputKind: "live",
+      outputTruncated: true,
+    };
+    const stops = [];
+    let stopper = async () => ({ ok: true, threadId: "thread-a", taskId: "task-a", status: "requested" });
+    const controller = readerCtrlMod.createReaderController({
+      readerStore: store,
+      transport: {
+        request: async endpoint => {
+          if (endpoint === "/api/read/backgroundTaskDetail") {
+            return { ok: true, threadId: "thread-a", taskId: "task-a", task: { ...row } };
+          }
+          return { ok: true };
+        },
+        action: async (name, body) => {
+          if (name === "stopBackgroundTask") {
+            stops.push(body);
+            return stopper(body);
+          }
+          return { ok: true };
+        },
+      },
+    });
+    const opened = store
+      .getState()
+      .openTab({ kind: "task", taskId: "task-a", title: "任务详情", loadState: "ready", taskDetailData: { ...row } }, "thread:thread-a");
+    const getTab = () => store.getState().sessions["thread:thread-a"]?.tabs.find(t => t.id === opened.tab.id);
+    const refresh = async () => {
+      const next = await controller.readTaskDetail("thread-a", "task-a", new AbortController().signal);
+      store.getState().updateTab(opened.tab.id, { taskDetailData: next, loadState: "ready", errorMessage: null }, "thread:thread-a");
+      return next;
+    };
+    return {
+      store,
+      controller,
+      stops,
+      get row() {
+        return row;
+      },
+      set row(v) {
+        row = v;
+      },
+      set stopper(fn) {
+        stopper = fn;
+      },
+      getTab,
+      refresh,
+    };
+  };
+
+  // 1) C2-1479：停止在途 requesting（锁宽 loading + disabled）、重复点击去重、已受理 requested 保持原生执行态、原生终态接替
+  {
+    const h = makeHarness();
+    let resolveStop;
+    h.stopper = () =>
+      new Promise(resolve => {
+        resolveStop = resolve;
+      });
+    const firstStopPromise = h.controller.stopBackgroundTask("thread-a", "task-a", { token: "run-a" });
+    const duringTask = h.getTab().taskDetailData;
+    assert.equal(duringTask.stopState, "requesting", "停止在途须将 tab taskDetailData.stopState 置为 requesting");
+    const duringResolved = projectorMod.resolveReaderTaskViewActions(
+      duringTask,
+      { connected: true, readOnly: false, supportsStop: true },
+      { onStop: () => {} },
+    );
+    assert.equal(duringResolved.stopAction?.label, "正在请求停止", "停止在途 aria-label 须表达「正在请求停止」");
+    assert.equal(duringResolved.stopAction?.loading, true, "停止在途须开启 loading");
+    assert.equal(duringResolved.stopAction?.disabled, true, "停止在途按钮须禁用");
+    assert.equal(duringTask.status, "running", "停止在途保持原生执行状态");
+    // 重复点击不重发
+    const dupRes = await h.controller.stopBackgroundTask("thread-a", "task-a", { token: "run-a" });
+    assert.equal(dupRes.ok, false);
+    assert.equal(h.stops.length, 1, "停止在途重复点击不得重发请求");
+
+    resolveStop({ ok: true, threadId: "thread-a", taskId: "task-a", status: "requested" });
+    await firstStopPromise;
+    const requestedTask = h.getTab().taskDetailData;
+    assert.equal(requestedTask.stopState, "requested", "停止已受理须将 stopState 切为 requested");
+    const reqResolved = projectorMod.resolveReaderTaskViewActions(
+      requestedTask,
+      { connected: true, readOnly: false, supportsStop: true },
+      { onStop: () => {} },
+    );
+    assert.equal(reqResolved.stopAction?.label, "已请求停止");
+    assert.equal(reqResolved.stopAction?.disabled, true);
+    assert.equal(requestedTask.status, "running");
+    assert.equal(h.stops[0].threadId, "thread-a");
+    assert.equal(h.stops[0].token, "run-a");
+
+    // 原生终态接替右侧按钮并清除 pending
+    h.row = { ...h.row, status: "stopped", exitCode: 130, outputKind: "final" };
+    await h.refresh();
+    const endedTask = h.getTab().taskDetailData;
+    assert.equal(endedTask.status, "stopped");
+    assert.equal(endedTask.exitCode, 130);
+    assert.equal(endedTask.stopState, "none");
+    const endedResolved = projectorMod.resolveReaderTaskViewActions(endedTask, { connected: true, readOnly: false, supportsStop: true }, { onStop: () => {} });
+    assert.equal(endedResolved.stopAction, null, "原生终态须隐藏停止按钮");
+    h.controller.dispose();
+  }
+
+  // 2) C2-1480：自然完成先于停止回执（成功/失败）保留完成结果，迟到失败不覆盖也不弹错
+  for (const failure of [false, true]) {
+    const h = makeHarness();
+    let resolveStop;
+    let rejectStop;
+    h.stopper = () =>
+      new Promise((ok, fail) => {
+        resolveStop = ok;
+        rejectStop = fail;
+      });
+    const stopPromise = h.controller.stopBackgroundTask("thread-a", "task-a", { token: "run-a" });
+    h.row = { ...h.row, status: "completed", exitCode: 0, outputKind: "final" };
+    await h.refresh();
+    if (failure) rejectStop(new Error("迟到传输失败"));
+    else resolveStop({ ok: true, threadId: "thread-a", taskId: "task-a", status: "requested" });
+    await stopPromise;
+    const task = h.getTab().taskDetailData;
+    assert.equal(task.status, "completed");
+    assert.equal(task.stopState, "none");
+    assert.equal(task.stopError ?? "", "");
+    h.controller.dispose();
+  }
+
+  // 3) C2-1481：明确停止失败保留错误并允许重试，未知回执禁用按钮（结果待确认）且不重发
+  for (const outcomeUnknown of [false, true]) {
+    const h = makeHarness();
+    h.stopper = async () => {
+      throw Object.assign(new Error("原生停止失败详情"), { code: 409, outcomeUnknown });
+    };
+    await h.controller.stopBackgroundTask("thread-a", "task-a", { token: "run-a" });
+    await h.refresh();
+    const task = h.getTab().taskDetailData;
+    assert.match(task.stopError || "", /原生停止失败详情/);
+    assert.equal(task.status, "running");
+    assert.equal(task.stopState, outcomeUnknown ? "unknown" : "none");
+    const resolved = projectorMod.resolveReaderTaskViewActions(task, { connected: true, readOnly: false, supportsStop: true }, { onStop: () => {} });
+    assert.equal(resolved.stopAction?.disabled, outcomeUnknown);
+    assert.equal(resolved.stopAction?.label, outcomeUnknown ? "结果待确认" : "停止任务");
+    h.stopper = async () => ({ ok: true, threadId: "thread-a", taskId: "task-a", status: "requested" });
+    await h.controller.stopBackgroundTask("thread-a", "task-a", { token: "run-a" });
+    assert.equal(h.stops.length, outcomeUnknown ? 1 : 2, outcomeUnknown ? "未知回执不得重发" : "明确失败须允许重试");
+    h.controller.dispose();
+  }
+
+  // 4) C2-1482：停止响应身份不匹配转 unknown（结果待确认），原生 stopRequested 禁止再派发
+  {
+    const h = makeHarness();
+    h.stopper = async () => ({ ok: true, threadId: "another", taskId: "task-a", status: "requested" });
+    await h.controller.stopBackgroundTask("thread-a", "task-a", { token: "run-a" });
+    const task = h.getTab().taskDetailData;
+    assert.equal(task.stopState, "unknown", "停止响应身份不匹配须转入 unknown");
+    const resolved = projectorMod.resolveReaderTaskViewActions(task, { connected: true, readOnly: false, supportsStop: true }, { onStop: () => {} });
+    assert.equal(resolved.stopAction?.label, "结果待确认");
+    assert.equal(resolved.stopAction?.disabled, true);
+    h.controller.dispose();
+
+    const native = makeHarness();
+    native.row = { ...native.row, stopRequested: true };
+    await native.refresh();
+    await native.controller.stopBackgroundTask("thread-a", "task-a", { token: "run-a" });
+    assert.equal(native.stops.length, 0, "原生已标记 stopRequested 不得再派发停止");
+    native.controller.dispose();
+  }
+
+  // 5) C2-1485 & C2-1486：结束输出未补齐保留最近输出与真实截取标记 + 1000ms 轮询，补齐后切回「输出」停轮询；运行代次变化清旧输出
+  {
+    const h = makeHarness();
+    await h.refresh();
+    const original = h.row.output;
+    h.row = { ...h.row, outputError: "实时读取失败" };
+    await h.refresh();
+    assert.equal(readerCtrlMod.resolveTaskDetailOutputCaption(h.getTab().taskDetailData, { connected: true, ended: false }), "最近输出");
+
+    h.row = {
+      ...h.row,
+      status: "completed",
+      output: undefined,
+      outputKind: "final",
+      outputPending: true,
+      outputError: "原生输出暂不可读",
+      summary: "任务已完成",
+    };
+    await h.refresh();
+    const pendingTask = h.getTab().taskDetailData;
+    assert.equal(pendingTask.output, original, "结束输出未补齐时须保留最近实时输出");
+    assert.equal(pendingTask.outputTruncated, true, "保留最近输出时须保持真实截取标记");
+    assert.equal(readerCtrlMod.resolveTaskDetailOutputCaption(pendingTask, { connected: true, ended: true }), "最近输出");
+    assert.equal(readerCtrlMod.resolveTaskDetailPollDelayMs(pendingTask, { connected: true, loadState: "ready" }), 1000, "outputPending 须按 1000ms 轮询");
+
+    h.row = { ...h.row, output: "最终原文", outputKind: "final", outputTruncated: false, outputPending: false, outputError: "" };
+    await h.refresh();
+    const finalTask = h.getTab().taskDetailData;
+    assert.equal(finalTask.output, "最终原文");
+    assert.equal(finalTask.outputTruncated, false);
+    assert.equal(readerCtrlMod.resolveTaskDetailOutputCaption(finalTask, { connected: true, ended: true }), "输出");
+    assert.equal(readerCtrlMod.resolveTaskDetailPollDelayMs(finalTask, { connected: true, loadState: "ready" }), null, "终态且输出补齐须停止轮询");
+
+    // 运行代次变化清掉旧输出
+    h.row = { id: "task-a", name: "npm run build", status: "running", token: "run-b", canStop: true, output: undefined, outputKind: undefined };
+    await h.refresh();
+    const nextGen = h.getTab().taskDetailData;
+    assert.equal(nextGen.output, undefined, "原生运行代次 token 变化须清掉旧输出");
+    assert.equal(nextGen.outputTruncated, undefined);
+    assert.equal(readerCtrlMod.resolveTaskDetailPollDelayMs(nextGen, { connected: true, loadState: "ready" }), 2000);
+    assert.equal(readerCtrlMod.resolveTaskDetailPollDelayMs(nextGen, { connected: false, loadState: "ready" }), null);
+    h.controller.dispose();
+  }
+
+  // 6) C2-1484：阅读位置记忆（按子标签独立、刷新保持非贴底 scrollTop、贴底自动跟随、代次变化重置）
+  {
+    const mem = readerCtrlMod.createTaskDetailScrollMemory();
+    const el = { scrollTop: 137, scrollLeft: 29, scrollHeight: 800, clientHeight: 200 };
+    mem.remember("output", el);
+    assert.deepEqual(mem.restore("output", { ...el, scrollHeight: 920 }), { scrollTop: 137, scrollLeft: 29 }, "非贴底刷新须保留原阅读位置");
+    const cmdEl = { scrollTop: 45, scrollLeft: 11, scrollHeight: 300, clientHeight: 200 };
+    mem.remember("command", cmdEl);
+    assert.deepEqual(mem.restore("output", { ...el, scrollHeight: 920 }), { scrollTop: 137, scrollLeft: 29 }, "切换子标签再切回须恢复各自阅读位置");
+    const bottomEl = { scrollTop: 600, scrollLeft: 0, scrollHeight: 800, clientHeight: 200 };
+    mem.remember("output", bottomEl);
+    assert.deepEqual(
+      mem.restore("output", { scrollTop: 600, scrollLeft: 0, scrollHeight: 950, clientHeight: 200 }),
+      { scrollTop: 950, scrollLeft: 0 },
+      "处于底部时新输出须自动跟随到底部",
+    );
+    mem.reset();
+    assert.deepEqual(
+      mem.restore("output", { scrollTop: 0, scrollLeft: 0, scrollHeight: 950, clientHeight: 200 }),
+      { scrollTop: 0, scrollLeft: 0 },
+      "代次变化重置后归零",
+    );
+  }
+
+  // 7) C2-1487：换授权后迟到停止回执不能污染新授权
+  {
+    const h = makeHarness();
+    let resolveStop;
+    h.stopper = () =>
+      new Promise(resolve => {
+        resolveStop = resolve;
+      });
+    const stopPromise = h.controller.stopBackgroundTask("thread-a", "task-a", { token: "run-a" });
+    h.controller.handleAuthChanged();
+    h.store.getState().setActiveSessionScope("thread:thread-a");
+    const reopened = h.store
+      .getState()
+      .openTab({ kind: "task", taskId: "task-a", title: "任务详情", loadState: "ready", taskDetailData: { ...h.row } }, "thread:thread-a");
+    resolveStop({ ok: true, threadId: "thread-a", taskId: "task-a", status: "requested" });
+    await stopPromise;
+    const freshTask = h.store.getState().sessions["thread:thread-a"]?.tabs.find(t => t.id === reopened.tab.id)?.taskDetailData;
+    assert.equal(freshTask?.stopState ?? "none", "none", "换授权后迟到停止回执绝不能污染新授权同名任务");
+    h.controller.dispose();
+  }
+
+  // 8) 源码接线校验：TaskDetailView 复制按钮不再被 outputPending 误禁用且接入轮询/滚动记忆与锁宽停止文案；WorkspaceRootApp 透传完整身份守卫
+  const extSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/reader/ReaderExtensionViews.tsx"), "utf8");
+  assert.equal(extSrc.includes("disabled={!activeText || Boolean(task.outputPending)}"), false, "复制按钮仅在无文本时禁用，不得被 outputPending 误禁用");
+  assert.match(extSrc, /stopAction\.loading\s*\?\s*"停止任务"\s*:\s*stopAction\.label/, "停止在途按钮须保持「停止任务」锁宽文案");
+  assert.match(extSrc, /resolveTaskDetailPollDelayMs/, "TaskDetailView 须接入 resolveTaskDetailPollDelayMs 输出轮询");
+  assert.match(extSrc, /createTaskDetailScrollMemory/, "TaskDetailView 须接入 createTaskDetailScrollMemory 阅读位置记忆");
+  const rootSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(rootSrc, /onStopBackgroundTask:[\s\S]{0,360}expectedAuthEpoch/, "WorkspaceRootApp onStopBackgroundTask 须透传 expectedAuthEpoch/scope 身份守卫");
+});
+
+// LP-0297（搬自 6072e9be6 scripts/file-mentions.test.mjs:630-755, 1063-1165, 1477-1565）：
+// WSL UNC ↔ Linux 与 Windows 盘符 ↔ /mnt 路径展开首帧引用、workspaceFileCapabilities 开关与预热去重、
+// data-file-mention-dir="true" 目录链接兜底禁开文件/独立窗口/浏览器，以及正文右键引用透传 sourceProjectId。
+test("LP-0297：WSL/mnt 路径展开首帧引用、workspaceFileCapabilities 开关与预热去重、目录链接兜底禁开与 sourceProjectId 透传", async () => {
+  const localMod = await loadLocalFileMenuExports();
+  assert.equal(typeof localMod.expandWorkspaceBaseDirs, "function", "必须导出 expandWorkspaceBaseDirs");
+  assert.equal(typeof localMod.resolveFileCopyPaths, "function", "必须导出 resolveFileCopyPaths");
+
+  // 1) WSL UNC cwd 遇 Linux 绝对路径 & Windows 盘符 ↔ /mnt 互转
+  const wslDirs = localMod.expandWorkspaceBaseDirs({ cwd: "\\\\wsl.localhost\\Ubuntu\\home\\dev\\repo" });
+  assert.equal(wslDirs.includes("/home/dev/repo"), true, "WSL UNC cwd 必须自动展开 Linux 根路径");
+  const wslResolved = localMod.resolveFileCopyPaths("/home/dev/repo/src/main.rs", { baseDirs: wslDirs });
+  assert.equal(wslResolved.relativePath, "src/main.rs", "WSL UNC cwd 下 Linux 绝对路径须算出工作区相对路径");
+  const winDirs = localMod.expandWorkspaceBaseDirs({ cwd: "E:\\code\\repo" });
+  assert.equal(winDirs.includes("/mnt/e/code/repo"), true, "Windows 盘符 cwd 必须展开 /mnt/<drive> 路径");
+  assert.equal(localMod.resolveFileCopyPaths("/mnt/e/code/repo/docs/a.md", { baseDirs: winDirs }).relativePath, "docs/a.md");
+
+  // 2) createLocalFileReferenceActions：WSL UNC 兜底首帧即现「引用此文件到输入框」，并透传 sourceProjectId
+  const quoted = [];
+  const actions = localMod.createLocalFileReferenceActions({
+    getScope: () => "dev-1",
+    getMainState: () => ({
+      creating: false,
+      selectedId: "t-quote-fast",
+      thread: { id: "t-quote-fast", cwd: "\\\\wsl.localhost\\Ubuntu\\home\\dev\\repo", projectId: "proj-wsl" },
+    }),
+    openFile: () => {},
+    isIndependentWindowAvailable: () => true,
+    onQuoteFile: (relPath, info, sourceProjectId) => {
+      quoted.push({ relPath, isDir: info.isDirectory, sourceProjectId });
+    },
+  });
+  const fallbackOpts = actions.getMenuOptions("/home/dev/repo/src/main.rs", null, null);
+  const quoteOpt = fallbackOpts.find(opt => opt.value === "quoteFile");
+  assert.ok(quoteOpt, "WSL UNC cwd 下 Linux 绝对路径在兜底首帧就应包含引用项");
+  assert.equal(quoteOpt.label, "引用此文件到输入框");
+  quoteOpt.action();
+  assert.deepEqual(quoted, [{ relPath: "src/main.rs", isDir: false, sourceProjectId: "proj-wsl" }], "右键引用须透传所属会话 sourceProjectId");
+
+  // 3) 目录链接 data-file-mention-dir="true"（兜底阶段 cap=null）与服务端 kind="directory" 均禁开文件/独立窗口/浏览器
+  const dirTrigger = { dataset: { fileMentionDir: "true" }, getAttribute: name => (name === "data-file-mention-dir" ? "true" : null) };
+  const dirFallbackOpts = actions.getMenuOptions("src/components", null, null, dirTrigger);
+  assert.equal(
+    dirFallbackOpts.some(item => item.label === "打开文件"),
+    false,
+    "目录链接兜底阶段严禁误放行「打开文件」",
+  );
+  assert.equal(
+    dirFallbackOpts.some(item => item.label === "独立窗口打开"),
+    false,
+    "目录链接兜底阶段严禁误放行「独立窗口打开」",
+  );
+  assert.equal(
+    dirFallbackOpts.some(item => item.label === "浏览器打开"),
+    false,
+    "目录链接兜底阶段严禁误放行「浏览器打开」",
+  );
+  assert.equal(
+    dirFallbackOpts.some(item => item.label === "引用此目录到输入框"),
+    true,
+    "目录链接须保留「引用此目录到输入框」",
+  );
+
+  const fileTrigger = { dataset: { fileMentionDir: "false" }, getAttribute: name => (name === "data-file-mention-dir" ? "false" : null) };
+  const fileFallbackOpts = actions.getMenuOptions("src/app.js", null, null, fileTrigger);
+  assert.equal(
+    fileFallbackOpts.some(item => item.label === "打开文件"),
+    true,
+    "普通文件正常放行「打开文件」",
+  );
+  assert.equal(
+    fileFallbackOpts.some(item => item.label === "独立窗口打开"),
+    true,
+    "桌面普通文件正常放行「独立窗口打开」",
+  );
+
+  // 4) capabilities.workspaceFileCapabilities=false 时绝不发 /api/workspace/file-capabilities；开启时预热与右键去重且缓存 0ms 同步命中
+  const apiCalls = [];
+  let openedMenus = [];
+  let canProbe = false;
+  const ctrl = localMod.createDeferredFileMenuController({
+    canProbe: () => canProbe,
+    requestCapabilities: payload => {
+      let resolveReq;
+      const promise = new Promise(resolve => {
+        resolveReq = resolve;
+      });
+      apiCalls.push({ payload, resolve: resolveReq });
+      return promise;
+    },
+    host: {
+      isActive: () => false,
+      getActiveTrigger: () => null,
+      isSubmenuOpen: () => false,
+      open: (_trigger, options) => {
+        openedMenus.push(options);
+        return true;
+      },
+      update: () => true,
+      close: () => {},
+    },
+  });
+  const trigger = { isConnected: true };
+  ctrl.prefetch({ cacheKey: "k1", payload: { threadId: "t1", path: "src/main.rs" } });
+  ctrl.openWithCapabilities({
+    trigger,
+    probe: { cacheKey: "k1", payload: { threadId: "t1", path: "src/main.rs" } },
+    buildOptions: cap => [{ value: cap ? "server" : "fallback" }],
+  });
+  assert.equal(apiCalls.length, 0, "workspaceFileCapabilities=false 时不得请求 file-capabilities");
+  assert.equal(openedMenus.length, 1);
+
+  canProbe = true;
+  openedMenus = [];
+  ctrl.prefetch({ cacheKey: "k1", payload: { threadId: "t1", path: "src/main.rs" } });
+  assert.equal(apiCalls.length, 1, "开启能力后预热发起一次 file-capabilities 请求");
+  ctrl.openWithCapabilities({
+    trigger,
+    probe: { cacheKey: "k1", payload: { threadId: "t1", path: "src/main.rs" } },
+    buildOptions: cap => [{ value: cap?.workspaceRelativePath || "fallback" }],
+  });
+  assert.equal(apiCalls.length, 1, "紧随预热的右键必须复用同一在途请求");
+  apiCalls[0].resolve({ ok: true, exists: true, kind: "file", outsideWorkspace: false, workspaceRelativePath: "src/main.rs", canPreview: true });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(openedMenus.length, 1);
+  assert.equal(openedMenus[0][0].value, "src/main.rs");
+  ctrl.openWithCapabilities({
+    trigger,
+    probe: { cacheKey: "k1", payload: { threadId: "t1", path: "src/main.rs" } },
+    buildOptions: cap => [{ value: cap?.workspaceRelativePath || "fallback" }],
+  });
+  assert.equal(apiCalls.length, 1, "缓存命中后 0ms 同步弹出不再发包");
+  assert.equal(openedMenus.length, 2);
+
+  // 5) 源码接线校验：localFileMenuController / markdown.ts / MarkdownView.tsx / WorkspaceRootApp.tsx
+  const ctrlSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/localFileMenuController.tsx"), "utf8");
+  assert.match(ctrlSrc, /workspaceFileCapabilities/, "useLocalFileContextMenu 须接入 workspaceFileCapabilities 开关");
+  assert.match(ctrlSrc, /fileMentionDir/, "buildMenuOptionsForCapabilities 须识别触发器 data-file-mention-dir 标记");
+  const mdSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/engines/markdown/markdown.ts"), "utf8");
+  assert.match(mdSrc, /getMenuOptions\(path,\s*line,\s*link\)/, "markdown.ts 须向 getMenuOptions 透传 link 触发节点");
+  const rootSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(
+    rootSrc,
+    /workspaceFileCapabilities:\s*authState\.capabilities\.workspaceFileCapabilities\s*===\s*true/,
+    "WorkspaceRootApp 须透传 workspaceFileCapabilities",
+  );
+  assert.match(rootSrc, /onQuoteFileMention:\s*\(quotePath,\s*isDir,\s*sourceProjectId\)/, "WorkspaceRootApp onQuoteFileMention 须接收并透传 sourceProjectId");
+});
+
+// LP-0608（搬自 6072e9be6 assets/harness/features/local-files.js:24-62, 170-180, 906-930）：
+// independentWindowAvailable 宽屏/桥接双保护（覆盖正文与文件树/变更菜单）、
+// localFileBrowserUrl / openLocalFileInBrowser 跨端校验、Android 携带 threadId 与空消息错误回落。
+test("LP-0608：independentWindowAvailable 宽屏桥接保护、ReaderFileContextMenu 窄屏隐藏独立窗口与 openLocalFileInBrowser 错误回落", async () => {
+  const prevWin = globalThis.window;
+  const androidCalls = [];
+  const notices = [];
+  try {
+    const localMod = await loadLocalFileMenuExports({
+      openAndroidBrowser: async (url, opts) => {
+        androidCalls.push({ url, opts });
+        if (url.includes("reject-empty")) throw new Error("");
+      },
+    });
+    assert.equal(typeof localMod.independentWindowAvailable, "function", "必须导出 independentWindowAvailable");
+
+    // 1) independentWindowAvailable：仅桌面客户端 + Tauri invoke + __ELVES_CLIENT__.openPreview + 宽屏（>760px）返回 true
+    globalThis.window = {
+      __TAURI__: { core: { invoke: () => {} } },
+      __ELVES_CLIENT__: { openPreview: () => {} },
+      matchMedia: () => ({ matches: true }),
+    };
+    assert.equal(localMod.independentWindowAvailable({ isDesktopClient: true }), true, "桌面宽屏具备完整桥接时允许独立窗口");
+    assert.equal(localMod.independentWindowAvailable({ isDesktopClient: false }), false, "远程 PC / 手机 / Android 隐藏独立窗口");
+    globalThis.window.matchMedia = () => ({ matches: false });
+    assert.equal(localMod.independentWindowAvailable({ isDesktopClient: true }), false, "桌面窄屏（<=760px）必须隐藏独立窗口入口");
+    globalThis.window.matchMedia = () => ({ matches: true });
+    globalThis.window.__ELVES_CLIENT__ = {};
+    assert.equal(localMod.independentWindowAvailable({ isDesktopClient: true }), false, "缺 openPreview 桥接时必须隐藏独立窗口");
+
+    // 2) ReaderFileContextMenu：窄屏（<=760px）自动隐藏「独立窗口打开」，宽屏正常展示
+    const readerMenuMod = await loadReaderContextMenuExports();
+    globalThis.window = { matchMedia: () => ({ matches: false }) };
+    const narrowItems = readerMenuMod.buildReaderFileContextMenuItems({
+      target: { kind: "file", path: "docs/index.html", absolutePath: "E:\\repo\\docs\\index.html" },
+      isDesktopClient: true,
+      isAndroidContainer: false,
+      allowHtmlPreview: false,
+      readOnly: false,
+      onOpenInRightTab: () => {},
+      onOpenIndependentWindow: () => {},
+      onOpenBrowser: () => {},
+      onRevealInFolder: () => {},
+      onOpenInApp: () => {},
+      onQuoteTarget: () => {},
+      copyText: () => {},
+    });
+    assert.equal(
+      narrowItems.some(i => i.id === "open-independent-window"),
+      false,
+      "文件树/变更菜单在窄屏下不得展示「独立窗口打开」",
+    );
+    globalThis.window = { matchMedia: () => ({ matches: true }) };
+    const wideItems = readerMenuMod.buildReaderFileContextMenuItems({
+      target: { kind: "file", path: "docs/index.html", absolutePath: "E:\\repo\\docs\\index.html" },
+      isDesktopClient: true,
+      isAndroidContainer: false,
+      allowHtmlPreview: false,
+      readOnly: false,
+      onOpenInRightTab: () => {},
+      onOpenIndependentWindow: () => {},
+      onOpenBrowser: () => {},
+      onRevealInFolder: () => {},
+      onOpenInApp: () => {},
+      onQuoteTarget: () => {},
+      copyText: () => {},
+    });
+    assert.equal(
+      wideItems.some(i => i.id === "open-independent-window"),
+      true,
+      "文件树/变更菜单在桌面宽屏下正常展示「独立窗口打开」",
+    );
+
+    // 3) openLocalFileInBrowser：前置校验提示、Android 透传 threadId 与空 message 错误回落
+    await localMod.openLocalFileInBrowser({
+      path: "",
+      isAndroidContainer: true,
+      threadId: "t-1",
+      onNotice: (msg, isErr) => notices.push([msg, isErr]),
+    });
+    assert.deepEqual(notices.at(-1), ["当前会话没有可用的工作区文件", true]);
+
+    await localMod.openLocalFileInBrowser({
+      path: "../secret.html",
+      isAndroidContainer: true,
+      threadId: "t-1",
+      baseHref: "http://127.0.0.1:45222/",
+      onNotice: (msg, isErr) => notices.push([msg, isErr]),
+    });
+    assert.deepEqual(notices.at(-1), ["文件路径无效", true]);
+
+    await localMod.openLocalFileInBrowser({
+      path: "docs/page.html",
+      isAndroidContainer: true,
+      threadId: "t-1",
+      baseHref: "http://127.0.0.1:45222/",
+      onNotice: (msg, isErr) => notices.push([msg, isErr]),
+    });
+    assert.deepEqual(androidCalls.at(-1), {
+      url: "http://127.0.0.1:45222/api/workspace/view/t-1/docs/page.html",
+      opts: { threadId: "t-1" },
+    });
+
+    await localMod.openLocalFileInBrowser({
+      path: "docs/reject-empty.html",
+      isAndroidContainer: true,
+      threadId: "t-1",
+      baseHref: "http://127.0.0.1:45222/",
+      onNotice: (msg, isErr) => notices.push([msg, isErr]),
+    });
+    assert.deepEqual(notices.at(-1), ["无法打开浏览器", true], "Android 浏览器抛空消息错误须回落「无法打开浏览器」");
+
+    await localMod.openLocalFileInBrowser({
+      path: "docs/page.html",
+      isAndroidContainer: false,
+      threadId: "t-1",
+      request: async () => {
+        throw new Error("");
+      },
+      onNotice: (msg, isErr) => notices.push([msg, isErr]),
+    });
+    assert.deepEqual(notices.at(-1), ["无法打开本地文件", true], "系统浏览器抛空消息错误须回落「无法打开本地文件」");
+  } finally {
+    globalThis.window = prevWin;
+  }
+});
+
+async function importAppHostModuleForTest() {
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  const prevLoc = globalThis.location;
+  if (typeof globalThis.window === "undefined") {
+    globalThis.window = {
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent() {},
+      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+      localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    };
+  }
+  if (typeof globalThis.document === "undefined") {
+    globalThis.document = {
+      documentElement: { dataset: {}, style: { setProperty() {} } },
+      head: { appendChild() {} },
+      querySelector: () => null,
+      getElementById: () => null,
+      createElement: () => ({ rel: "", href: "", setAttribute() {} }),
+      addEventListener() {},
+      removeEventListener() {},
+    };
+  }
+  if (typeof globalThis.location === "undefined") {
+    globalThis.location = new URL("http://127.0.0.1:45222/");
+  }
+  try {
+    return await import(`../assets/harness/app.js?t=${Date.now()}-${Math.random()}`);
+  } finally {
+    globalThis.window = prevWin;
+    globalThis.document = prevDoc;
+    globalThis.location = prevLoc;
+  }
+}
+
+// LP-0250（搬自 6072e9be6 scripts/harness-ui-state/01-navigation-settings.case.mjs:3043,3054）：
+// Android 浏览器打开始终使用内置浏览器不受窗口宽度影响；非 Android 窄屏网页仍请求系统默认浏览器。
+test("LP-0250：Android 浏览器打开始终使用内置浏览器不受宽度影响、非 Android 窄屏仍走系统浏览器且 app.js 注入 openAndroidBrowser", async () => {
+  const appHostMod = await importAppHostModuleForTest();
+  assert.equal(typeof appHostMod.createHostPlatformDeps, "function", "app.js 必须导出 createHostPlatformDeps");
+  const platformDeps = appHostMod.createHostPlatformDeps();
+  assert.equal(typeof platformDeps.openAndroidBrowser, "function", "app.js hostDeps.platform 必须注入 openAndroidBrowser");
+
+  const prevMatchMedia = globalThis.matchMedia;
+  try {
+    // 1) 搬自 01-navigation-settings.case.mjs:3043（原 4 条断言 × 宽/窄屏）
+    for (const desktop of [true, false]) {
+      globalThis.matchMedia = () => ({ matches: desktop });
+      const requests = [];
+      const opened = [];
+      const notices = [];
+      const localMod = await loadLocalFileMenuExports({
+        openAndroidBrowser: async url => {
+          opened.push(["android", url]);
+        },
+      });
+      await localMod.openLocalFileInBrowser({
+        path: "docs/index.html",
+        isAndroidContainer: true,
+        selectedThreadId: "thread-1",
+        baseHref: "http://127.0.0.1:45222/",
+        request: async (endpoint, init) => {
+          requests.push([endpoint, init.body]);
+          return { ok: true };
+        },
+        onNotice: (msg, isErr) => notices.push([msg, isErr]),
+      });
+      assert.deepEqual(requests, []);
+      assert.equal(opened[0]?.[0], "android");
+      assert.equal(new URL(opened[0][1]).pathname, "/api/workspace/view/thread-1/docs/index.html");
+      assert.deepEqual(notices, []);
+    }
+
+    // 2) 搬自 01-navigation-settings.case.mjs:3054（原 2 条断言）
+    globalThis.matchMedia = () => ({ matches: false });
+    const requests = [];
+    const opened = [];
+    const localMod = await loadLocalFileMenuExports({
+      openAndroidBrowser: async url => {
+        opened.push(["android", url]);
+      },
+    });
+    await localMod.openLocalFileInBrowser({
+      path: "docs/index.html",
+      isAndroidContainer: false,
+      selectedThreadId: "thread-1",
+      request: async (endpoint, init) => {
+        requests.push([endpoint, init.body]);
+        return { ok: true };
+      },
+    });
+    assert.deepEqual(requests, [["/api/workspace/open-browser", { threadId: "thread-1", path: "docs/index.html" }]]);
+    assert.deepEqual(opened, []);
+  } finally {
+    globalThis.matchMedia = prevMatchMedia;
+  }
+});
+
+// LP-0251（搬自 6072e9be6 scripts/harness-ui-state/02-attachments-fast-usage.case.mjs:381,398,1425,3827,4205）：
+// Android 路径编码与拒绝父级越界、PC 失败仅提示错误、单会话重同步与无 watchId 门控、Fast 失败核对及额度失败静默退避。
+test("LP-0251：浏览器路径编码与错误边界、无 watchId workspace/changed 门控、Fast 失败核对与额度退避轮询", async () => {
+  // 1) C2-0179（搬自 02-attachments-fast-usage.case.mjs:381，原 6 条断言）
+  {
+    const requests = [];
+    const opened = [];
+    const notices = [];
+    let androidOpenImpl = async url => {
+      opened.push(["android", url]);
+    };
+    const localMod = await loadLocalFileMenuExports({
+      openAndroidBrowser: async (url, opts) => androidOpenImpl(url, opts),
+    });
+    await localMod.openLocalFileInBrowser({
+      path: "/home/junes/文档/文件 #1.html",
+      isAndroidContainer: true,
+      selectedThreadId: "thread-1",
+      baseHref: "http://127.0.0.1:45222/#hash-old",
+      request: async (endpoint, init) => {
+        requests.push([endpoint, init.body]);
+        return { ok: true };
+      },
+      onNotice: (msg, isErr) => notices.push([msg, isErr]),
+    });
+    const url = new URL(opened[0][1]);
+    assert.equal(url.pathname, "/api/workspace/view/thread-1/%2Fhome/junes/%E6%96%87%E6%A1%A3/%E6%96%87%E4%BB%B6%20%231.html");
+    assert.equal(url.hash, "");
+    await localMod.openLocalFileInBrowser({
+      path: "../private.html",
+      isAndroidContainer: true,
+      selectedThreadId: "thread-1",
+      baseHref: "http://127.0.0.1:45222/",
+      onNotice: (msg, isErr) => notices.push([msg, isErr]),
+    });
+    assert.equal(opened.length, 1);
+    assert.equal(notices.at(-1)[0], "文件路径无效");
+    androidOpenImpl = async () => {
+      throw new Error("当前 App 不支持浏览器");
+    };
+    await localMod.openLocalFileInBrowser({
+      path: "./README.md",
+      isAndroidContainer: true,
+      selectedThreadId: "thread-1",
+      baseHref: "http://127.0.0.1:45222/",
+      request: async (endpoint, init) => {
+        requests.push([endpoint, init.body]);
+        return { ok: true };
+      },
+      onNotice: (msg, isErr) => notices.push([msg, isErr]),
+    });
+    assert.deepEqual(requests, []);
+    assert.deepEqual(notices.at(-1), ["当前 App 不支持浏览器", true]);
+  }
+
+  // 2) C2-0180（搬自 02-attachments-fast-usage.case.mjs:398，原 3 条断言）
+  {
+    const opened = [];
+    const notices = [];
+    const localMod = await loadLocalFileMenuExports({
+      openAndroidBrowser: async url => {
+        opened.push(["android", url]);
+      },
+    });
+    await localMod.openLocalFileInBrowser({
+      path: "removed.md",
+      isAndroidContainer: false,
+      selectedThreadId: "thread-1",
+      request: async () => {
+        throw new Error("文件不存在或已被删除");
+      },
+      onNotice: (msg, isErr) => notices.push([msg, isErr]),
+    });
+    assert.deepEqual(opened, []);
+    assert.deepEqual(notices, [["文件不存在或已被删除", true]]);
+    await localMod.openLocalFileInBrowser({
+      path: "AGENTS.md",
+      isAndroidContainer: false,
+      selectedThreadId: null,
+      request: async () => ({ ok: true }),
+      onNotice: (msg, isErr) => notices.push([msg, isErr]),
+    });
+    assert.equal(notices.at(-1)[0], "当前会话没有可用的工作区文件");
+  }
+
+  // 3) C2-0197（搬自 02-attachments-fast-usage.case.mjs:1425，原 11 条断言）
+  {
+    const eventsMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/eventsBridge.ts");
+    const sessionStoreMod = await importWorkspaceModule("apps/elves-workspace/src/stores/sessionStore.ts");
+    const threadLiveMod = await importWorkspaceModule("apps/elves-workspace/src/stores/threadLiveStore.ts");
+    const receiptMod = await importWorkspaceModule("apps/elves-workspace/src/stores/receiptStore.ts");
+    const sidebarMod = await importWorkspaceModule("apps/elves-workspace/src/stores/sidebarStore.ts");
+    const pacerMod = await importWorkspaceModule("apps/elves-workspace/src/stores/streamPacerStore.ts");
+
+    const sessionStore = sessionStoreMod.useSessionStore;
+    const threadLiveStore = threadLiveMod.createThreadLiveStore();
+    const receiptStore = receiptMod.createReceiptStore();
+    const sidebarStore = sidebarMod.createSidebarStore();
+    const streamPacerStore = pacerMod.createStreamPacerExternalStore();
+
+    let reloads = 0;
+    let sidebars = 0;
+    let connections = 0;
+    const workspaceUpdates = [];
+    const bridge = eventsMod.createWorkspaceEventsBridge({
+      sessionStore,
+      threadLiveStore,
+      receiptStore,
+      sidebarStore,
+      streamPacerStore,
+      getSelectedThreadId: () => "selected",
+      onResyncThread: tid => {
+        if (tid === "selected") reloads += 1;
+      },
+      onScheduleSidebarRefresh: () => {
+        sidebars += 1;
+      },
+      onResyncAll: () => {
+        connections += 1;
+        workspaceUpdates.push(undefined);
+      },
+      onWorkspaceChanged: watchId => {
+        workspaceUpdates.push(watchId);
+      },
+    });
+    bridge.receive({ method: "remote/resync", params: { threadId: "background" } });
+    assert.equal(reloads, 0);
+    assert.equal(sidebars, 1);
+    assert.equal(connections, 0);
+    bridge.receive({ method: "remote/resync", params: { threadId: "selected" } });
+    assert.equal(reloads, 1);
+    assert.equal(sidebars, 2);
+    assert.equal(connections, 0);
+    bridge.receive({ method: "remote/resync", params: {} });
+    assert.equal(connections, 1);
+    assert.deepEqual(workspaceUpdates, [undefined]);
+    bridge.receive({ method: "workspace/changed", params: { watchId: "workspace-a" } });
+    assert.deepEqual(workspaceUpdates, [undefined, "workspace-a"]);
+    assert.equal(connections, 1, "工作区变化不刷新会话连接");
+    bridge.receive({ method: "workspace/changed", params: {} });
+    assert.equal(workspaceUpdates.length, 2, "无监听身份的通知不能触发全部页面读取");
+  }
+
+  // 4) C2-0235（搬自 02-attachments-fast-usage.case.mjs:3827，原 4 条断言）
+  {
+    const auxMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
+    let confirmedFast = false;
+    const refreshes = [];
+    const notices = [];
+    const reads = [];
+    let rejectWrite;
+    const ctrl = auxMod.createFastModeController({
+      getContext: () => ({
+        authScope: "scope-fast",
+        backend: "claude",
+        instanceId: "claude:local",
+        creating: false,
+        threadId: "t-fast",
+        modelId: "claude-opus-4-6",
+        nativeConnectionVersion: 1,
+      }),
+      setFastMode: () =>
+        new Promise((_resolve, reject) => {
+          rejectWrite = reject;
+        }),
+      onPersistDraftFast: () => {},
+      onApplyThreadFast: (_tid, enabled) => {
+        confirmedFast = enabled;
+      },
+      onReloadModels: async () => {
+        refreshes.push("models");
+      },
+      onReloadThread: async () => {
+        refreshes.push("thread");
+      },
+      showNotice: msg => {
+        notices.push(msg);
+      },
+    });
+    const op = ctrl.toggle({ nextEnabled: true, supported: true, canDisable: false });
+    rejectWrite(new Error("管理员已关闭 Fast"));
+    await op;
+    await flushTestMicrotasks();
+    assert.equal(confirmedFast, false);
+    assert.deepEqual(refreshes, ["models", "thread"]);
+    assert.deepEqual(notices, ["管理员已关闭 Fast"]);
+    assert.equal(reads.length, 0);
+  }
+
+  // 5) C2-0237（搬自 02-attachments-fast-usage.case.mjs:4205，原 9 条断言 + ComposerCatalogController retryAfterMs 规整）
+  {
+    const auxMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
+    const catalogMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerCatalogController.ts");
+    let nowMs = 1_700_000_000_000;
+    const timers = [];
+    const notices = [];
+    const requests = [];
+    let latestSummary = null;
+    const makeUsage = () => ({
+      source: "claude-native-usage",
+      observedAtMs: nowMs,
+      fiveHour: { usedPercentage: 24, resetsAt: new Date(nowMs + 7_200_000).toISOString() },
+      sevenDay: { usedPercentage: 40, resetsAt: new Date(nowMs + 86_400_000).toISOString() },
+    });
+    const syncInput = {
+      authScope: "scope-quota",
+      authenticated: true,
+      connected: true,
+      instanceEnabled: true,
+      activeBackend: "claude",
+      activeInstanceId: "claude:local",
+      selectedThreadId: "t-quota",
+      creating: false,
+      capabilities: { claudeSubscriptionUsage: true },
+      threadMeta: { id: "t-quota", backend: "claude", instanceId: "claude:local" },
+    };
+    const ctrl = auxMod.createInstanceQuotaController({
+      now: () => nowMs,
+      isDocumentHidden: () => false,
+      setTimer: (cb, delay) => {
+        const entry = { cb, delay, cleared: false };
+        timers.push(entry);
+        return entry;
+      },
+      clearTimer: entry => {
+        if (entry) entry.cleared = true;
+      },
+      requestQuota: () =>
+        new Promise(resolve => {
+          requests.push({ resolve });
+        }),
+      onChange: summary => {
+        latestSummary = summary;
+      },
+    });
+    ctrl.sync(syncInput);
+    const initial = makeUsage();
+    requests[0].resolve({ ok: true, backend: "claude", instanceId: "claude:local", usage: initial });
+    await flushTestMicrotasks();
+    ctrl.refresh({ tipOpen: true });
+
+    nowMs += 60_005;
+    ctrl.sync(syncInput);
+    requests.at(-1).resolve({
+      ok: true,
+      backend: "claude",
+      instanceId: "claude:local",
+      usage: initial,
+      cacheStatus: { error: { kind: "query_failed", message: "目标 CLI 查询超时" }, retryAfterMs: 15000 },
+    });
+    await flushTestMicrotasks();
+    assert.equal(notices.length, 0, "额度异常不得弹出全局错误通知");
+    const fiveHourWin = latestSummary?.windows?.find(w => w.short === "5h");
+    assert.equal(fiveHourWin?.remainingPercent, 76, "应保留原 5h 额度记录（usedPercentage=24 => remainingPercent=76）");
+    assert.equal(latestSummary?.observedAtMs, initial.observedAtMs);
+    assert.equal(ctrl.getDebugState()?.retryAfterMs, 15000, "应解析服务端回传的剩余退避时长");
+    assert.equal(timers.at(-1).delay, 15005);
+    assert.doesNotMatch(JSON.stringify(latestSummary ?? {}), /额度信息异常/, "额度弹窗内不得渲染异常提示文案");
+
+    nowMs += 15_005;
+    ctrl.sync(syncInput);
+    requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: "claude:local", usage: makeUsage(), cacheStatus: { error: null } });
+    await flushTestMicrotasks();
+    assert.equal(ctrl.getDebugState()?.failure, null);
+    assert.equal(ctrl.getDebugState()?.retryAfterMs, null);
+    assert.equal(timers.at(-1).delay, 60005);
+    ctrl.dispose();
+
+    // 同步核对 ComposerCatalogController.loadQuotaUsage 的 retryAfterMs 规整边界 [1000, 60000]
+    const catalogCtrl = catalogMod.createComposerCatalogController({
+      transport: {
+        requestJson: async () => ({
+          ok: true,
+          backend: "claude",
+          instanceId: "claude:clamp",
+          usage: makeUsage(),
+          cacheStatus: { error: { kind: "query_failed", message: "超时" }, retryAfterMs: 250.4 },
+        }),
+      },
+      now: () => nowMs,
+    });
+    const clampedLow = await catalogCtrl.loadQuotaUsage({ backend: "claude", instanceId: "claude:clamp" });
+    assert.equal(clampedLow?.retryAfterMs, 1000, "retryAfterMs 低于 1000ms 时应向上规整为 1000ms");
+  }
+});
+
+// LP-0610（搬自 6072e9be6 scripts/harness-ui-state/18-skills-effort-approval-deck.case.mjs:4030-4200 & features/local-files.js:250-586）：
+// workspacePathsExist 能力门控与双隔离缓存批探活（64条/192KiB/16KiB/400降级/失效保护/多面板不连坐），
+// 以及 probeFileMenuCapabilities 能力门控、LRU 与 rememberOwnerWorkspaceRoot 推导工作区根。
+test("LP-0610：workspacePathsExist 批探活双隔离缓存与 400 降级、probeFileMenuCapabilities 能力门控与工作区根推导", async () => {
+  const localMod = await loadLocalFileMenuExports();
+  assert.equal(typeof localMod.createWorkspacePathsExistController, "function", "必须导出 createWorkspacePathsExistController");
+  assert.equal(typeof localMod.deriveWorkspaceRootFromCapabilities, "function", "必须导出 deriveWorkspaceRootFromCapabilities");
+
+  const apiCalls = [];
+  let pathsExistSupported = false;
+  let ownerActive = true;
+  let apiMode = "ok";
+  let pendingResolve = null;
+
+  const prober = localMod.createWorkspacePathsExistController({
+    isSupported: () => pathsExistSupported,
+    request: async (endpoint, init) => {
+      const payload = init.body;
+      apiCalls.push({ path: endpoint, payload });
+      if (apiMode === "fail") throw new Error("network");
+      if (apiMode === "http400-withDirs" && payload.includeDirectories === true) {
+        const err = new Error("bad request");
+        err.status = 400;
+        throw err;
+      }
+      if (apiMode === "defer") {
+        return new Promise(resolve => {
+          pendingResolve = resolve;
+        });
+      }
+      const results = {};
+      const kinds = {};
+      for (const item of payload.paths) {
+        if (item === "docs") {
+          results[item] = payload.includeDirectories === true;
+          if (payload.includeDirectories === true) kinds[item] = "directory";
+        } else if (item === "/outside/host.txt") {
+          results[item] = payload.includeDirectories !== true;
+          if (results[item]) kinds[item] = "file";
+        } else {
+          results[item] = item.startsWith("src/ok");
+          if (results[item]) kinds[item] = "file";
+        }
+      }
+      return { ok: true, results, kinds };
+    },
+  });
+
+  // 1) workspacePathsExist 能力门控：未开启时零请求
+  assert.equal(prober.supportsWorkspacePathsExist(), false);
+  const disabledRes = await prober.probeWorkspacePathsExist({
+    ownerKey: "owner-1",
+    threadId: "t-1",
+    paths: ["src/ok-1.ts"],
+    owns: () => true,
+  });
+  assert.equal(disabledRes.size, 0);
+  assert.equal(apiCalls.length, 0, "workspacePathsExist 未开启时不得请求 /api/workspace/paths-exist");
+
+  pathsExistSupported = true;
+  assert.equal(prober.supportsWorkspacePathsExist(), true);
+
+  // 2) 同微任务合并成单次 POST /api/workspace/paths-exist（fileOnly 不携带 includeDirectories）
+  const [r1, r2] = await Promise.all([
+    prober.probeWorkspacePathsExist({ ownerKey: "owner-1", threadId: "t-1", paths: ["src/ok-1.ts", "fake/nope.md"], owns: () => ownerActive }),
+    prober.probeWorkspacePathsExist({ ownerKey: "owner-1", threadId: "t-1", paths: ["src/ok-1.ts", "src/ok-2.ts"], owns: () => ownerActive }),
+  ]);
+  assert.equal(apiCalls.length, 1, "同帧多条消息的候选路径应合并为一次批量请求");
+  assert.equal(apiCalls[0].path, "/api/workspace/paths-exist");
+  assert.equal(apiCalls[0].payload.pathBase, "cwd");
+  assert.equal("includeDirectories" in apiCalls[0].payload, false, "fileOnly 探测不得携带 includeDirectories");
+  assert.deepEqual([...apiCalls[0].payload.paths].sort(), ["fake/nope.md", "src/ok-1.ts", "src/ok-2.ts"]);
+  assert.equal(r1.get("src/ok-1.ts"), true);
+  assert.equal(r1.get("fake/nope.md"), false);
+  assert.equal(r2.get("src/ok-2.ts"), true);
+
+  // 3) 命中缓存不再发请求
+  const rCached = await prober.probeWorkspacePathsExist({ ownerKey: "owner-1", threadId: "t-1", paths: ["src/ok-1.ts"], owns: () => ownerActive });
+  assert.equal(apiCalls.length, 1);
+  assert.equal(rCached.get("src/ok-1.ts"), true);
+
+  // 4) 超过 64 项自动拆批（64 + 6）
+  const bulk = Array.from({ length: 70 }, (_, idx) => `src/ok-${idx + 10}.ts`);
+  const rBulk = await prober.probeWorkspacePathsExist({ ownerKey: "owner-1", threadId: "t-1", paths: bulk, owns: () => ownerActive });
+  assert.equal(apiCalls.length, 3, "70 条路径应拆分为 64 + 6 两次批量请求");
+  assert.equal(apiCalls[1].payload.paths.length, 64);
+  assert.equal(apiCalls[2].payload.paths.length, 6);
+  assert.equal(rBulk.size, 70);
+
+  // 5) 网络失败不写负缓存
+  apiMode = "fail";
+  const rFail = await prober.probeWorkspacePathsExist({ ownerKey: "owner-1", threadId: "t-1", paths: ["src/ok-retry.ts"], owns: () => ownerActive });
+  assert.equal(rFail.size, 0);
+  assert.equal(prober.peekVerifiedFilePath("owner-1", "src/ok-retry.ts"), null, "请求失败不得写入负缓存");
+
+  // 6) invalidate 递增 epoch：旧微任务不枪毙同轮新批次，旧在途晚返回不覆盖新批次
+  apiMode = "defer";
+  const inFlight = prober.probeWorkspacePathsExist({ ownerKey: "owner-1", threadId: "t-1", paths: ["src/ok-late.ts"], owns: () => ownerActive });
+  await Promise.resolve();
+  prober.invalidate();
+  const deferredOldResolve = pendingResolve;
+  apiMode = "ok";
+  const oldSameTick = prober.probeWorkspacePathsExist({ ownerKey: "owner-1", threadId: "t-1", paths: ["src/ok-oldtick.ts"], owns: () => ownerActive });
+  prober.invalidate();
+  const newSameTick = prober.probeWorkspacePathsExist({
+    ownerKey: "owner-1",
+    threadId: "t-1",
+    paths: ["src/ok-newtick.ts", "src/ok-late.ts"],
+    owns: () => ownerActive,
+  });
+  deferredOldResolve?.({ ok: true, results: { "src/ok-late.ts": false } });
+  const [rLate, rOldTick, rNewTick] = await Promise.all([inFlight, oldSameTick, newSameTick]);
+  assert.equal(rLate.size, 0);
+  assert.equal(rOldTick.size, 0);
+  assert.equal(rNewTick.get("src/ok-newtick.ts"), true, "同轮 invalidate 后新批次不得被旧微任务枪毙");
+  assert.equal(rNewTick.get("src/ok-late.ts"), true, "旧在途返回不得覆盖或误删新批次结果");
+
+  // 7) 同 ownerKey 双面板并发 & 跨微任务命中 inFlight 后先发面板关闭不连坐后到活跃面板
+  let paneAActive = true;
+  let paneBActive = true;
+  const [rPaneA, rPaneB] = await Promise.all([
+    prober.probeWorkspacePathsExist({ ownerKey: "owner-shared", threadId: "t-shared", paths: ["src/ok-shared-a.ts"], owns: () => paneAActive }),
+    prober.probeWorkspacePathsExist({ ownerKey: "owner-shared", threadId: "t-shared", paths: ["src/ok-shared-b.ts"], owns: () => paneBActive }),
+    Promise.resolve().then(() => {
+      paneAActive = false;
+    }),
+  ]);
+  assert.equal(rPaneB.get("src/ok-shared-b.ts"), true, "同 ownerKey 另一面板仍活跃时不得因关闭方连坐取消");
+  assert.equal(rPaneA.get("src/ok-shared-a.ts"), true);
+
+  apiMode = "defer";
+  let crossTickA = true;
+  let crossTickB = true;
+  const crossP1 = prober.probeWorkspacePathsExist({ ownerKey: "owner-cross", threadId: "t-cross", paths: ["src/ok-cross.ts"], owns: () => crossTickA });
+  await Promise.resolve();
+  const crossP2 = prober.probeWorkspacePathsExist({ ownerKey: "owner-cross", threadId: "t-cross", paths: ["src/ok-cross.ts"], owns: () => crossTickB });
+  crossTickA = false;
+  pendingResolve?.({ ok: true, results: { "src/ok-cross.ts": true } });
+  const [rCross1, rCross2] = await Promise.all([crossP1, crossP2]);
+  assert.equal(rCross2.get("src/ok-cross.ts"), true, "跨微任务命中 inFlight 后原面板关闭不得连坐后到活跃面板");
+  assert.equal(rCross1.get("src/ok-cross.ts"), true);
+
+  // 8) UTF-8 超 16 KiB 单路径直接判 false 不发往后端
+  apiMode = "ok";
+  const hugeUtf8Path = `docs/${"汉".repeat(6000)}.md`;
+  const rHuge = await prober.probeWorkspacePathsExist({
+    ownerKey: "owner-utf8",
+    threadId: "t-utf8",
+    paths: [hugeUtf8Path, "src/ok-utf8.ts"],
+    owns: () => true,
+  });
+  assert.equal(rHuge.get(hugeUtf8Path), false, "超过 16 KiB UTF-8 字节上限的单路径直接判 false 不发往后端");
+  assert.equal(rHuge.get("src/ok-utf8.ts"), true);
+
+  // 9) fileOnly 与 withDirs 双模式缓存隔离 + withDirs 400 自动降级重试且不污染缓存
+  const fileOnlyDir = await prober.probeWorkspacePathsExist({ ownerKey: "owner-iso", threadId: "t-iso", paths: ["docs"], owns: () => true });
+  assert.equal(fileOnlyDir.get("docs"), false);
+  assert.equal(prober.peekVerifiedFilePath("owner-iso", "docs", { includeDirectories: true }), null, "withDirs 不得复用 fileOnly 的 missing");
+  const withDirsDir = await prober.probeWorkspacePathsExist({
+    ownerKey: "owner-iso",
+    threadId: "t-iso",
+    paths: ["docs", "/outside/host.txt"],
+    owns: () => true,
+    includeKinds: true,
+  });
+  assert.deepEqual(withDirsDir.get("docs"), { exists: true, kind: "directory" });
+  assert.equal(withDirsDir.get("/outside/host.txt"), false);
+  assert.equal(prober.peekVerifiedFilePath("owner-iso", "/outside/host.txt"), null, "fileOnly 不得复用 withDirs 的 missing");
+  assert.equal(prober.peekVerifiedFilePath("owner-iso", "docs"), false, "fileOnly 可复用 withDirs 的 directory 正结果返回 false");
+
+  apiMode = "http400-withDirs";
+  const fallbackRes = await prober.probeWorkspacePathsExist({
+    ownerKey: "owner-400",
+    threadId: "t-400",
+    paths: ["src/ok-legacy.ts"],
+    owns: () => true,
+    includeKinds: true,
+  });
+  assert.deepEqual(fallbackRes.get("src/ok-legacy.ts"), { exists: true, kind: "file" }, "withDirs 遇 400 应降级为不带 includeDirectories 重试");
+  assert.equal(prober.peekVerifiedFilePath("owner-400", "src/ok-legacy.ts", { includeDirectories: true }), null, "400 降级结果不得污染 withDirs 缓存");
+  assert.equal(prober.peekVerifiedFilePath("owner-400", "src/ok-legacy.ts"), null, "400 降级结果不得污染 fileOnly 缓存");
+
+  // 10) probeFileMenuCapabilities：workspaceFileCapabilities 门控 + rememberOwnerWorkspaceRoot 推导工作区根
+  assert.equal(localMod.deriveWorkspaceRootFromCapabilities("E:\\repo\\src\\main.rs", "src/main.rs"), "E:/repo");
+  assert.equal(localMod.deriveWorkspaceRootFromCapabilities("/home/dev/repo/src/main.rs", "src/main.rs"), "/home/dev/repo");
+  let fcEnabled = false;
+  let fcCalls = 0;
+  const deferredCtrl = localMod.createDeferredFileMenuController({
+    canProbe: () => fcEnabled,
+    requestCapabilities: async () => {
+      fcCalls += 1;
+      return {
+        ok: true,
+        exists: true,
+        kind: "file",
+        outsideWorkspace: false,
+        workspaceRelativePath: "src/main.rs",
+        canPreview: true,
+        canOpenBrowserDesktop: false,
+        canOpenBrowserAndroid: false,
+        canReveal: true,
+        canOpenIn: false,
+        openInCategory: "text",
+      };
+    },
+    host: {
+      isActive: () => false,
+      getActiveTrigger: () => null,
+      isSubmenuOpen: () => false,
+      open: () => true,
+      update: () => true,
+      close: () => {},
+    },
+  });
+  assert.equal(
+    deferredCtrl.prefetch({
+      cacheKey: "fc-1",
+      payload: { threadId: "t-1", path: "/mnt/e/repo/src/main.rs" },
+      ownerKey: "owner-fc",
+      requestedPath: "/mnt/e/repo/src/main.rs",
+    }),
+    null,
+  );
+  assert.equal(fcCalls, 0, "workspaceFileCapabilities 为 false 时不得发 file-capabilities 请求");
+  fcEnabled = true;
+  await deferredCtrl.prefetch({
+    cacheKey: "fc-1",
+    payload: { threadId: "t-1", path: "/mnt/e/repo/src/main.rs" },
+    ownerKey: "owner-fc",
+    requestedPath: "/mnt/e/repo/src/main.rs",
+  });
+  assert.equal(fcCalls, 1);
+  assert.equal(deferredCtrl.getOwnerWorkspaceRoot("owner-fc"), "/mnt/e/repo", "探测成功后应反推并缓存 ownerWorkspaceRoot");
+  deferredCtrl.invalidateCache();
+  assert.equal(deferredCtrl.getOwnerWorkspaceRoot("owner-fc"), "", "invalidateCache 必须清空 ownerWorkspaceRootCache");
+
+  // 11) createLocalFileReferenceActions 补齐 canVerifyPaths / isOwnerReady / peekPathExists / probePaths 与目录兜底菜单识别
+  apiMode = "ok";
+  const actions = localMod.createLocalFileReferenceActions({
+    getScope: () => "scope-act",
+    getMainState: () => ({
+      creating: false,
+      selectedId: "t-act",
+      thread: { id: "t-act", cwd: "/repo" },
+    }),
+    openFile: () => {},
+    onQuoteFile: () => {},
+    pathsProber: prober,
+    getOwnerWorkspaceRoot: () => "/repo",
+  });
+  assert.equal(actions.canVerifyPaths(), true);
+  assert.equal(actions.isOwnerReady(), true);
+  const probed = await actions.probePaths(["docs", "src/ok-1.ts"], { includeKinds: true });
+  assert.deepEqual(probed.get("docs"), { exists: true, kind: "directory" });
+  assert.deepEqual(actions.peekPathExists("docs", { includeDirectories: true }), { exists: true, kind: "directory" });
+  const dirMenu = actions.getMenuOptions("docs", null, null);
+  assert.equal(
+    dirMenu.find(opt => opt.value === "openFile"),
+    undefined,
+    "兜底菜单复用 peekVerifiedFilePath 识别目录时不得展示「打开文件」",
+  );
+  assert.ok(
+    dirMenu.find(opt => opt.value === "quoteFile"),
+    "目录兜底菜单应展示引用目录项",
+  );
+});
+
+// LP-0757（旧位置 assets/harness/platform.js:180-220,357-425,531-598 & assets/harness/app.js）：
+// platform.js 三项原生桥接（通知监听、App 信息并发复用、Android 内置浏览器校验与回执）及 app.js 透传 openAndroidBrowser。
+test("LP-0757：platform.js 三项原生桥接监听与 app.js 透传 openAndroidBrowser", async () => {
+  const appHostMod = await importAppHostModuleForTest();
+  assert.equal(typeof appHostMod.createHostPlatformDeps, "function", "app.js 必须导出 createHostPlatformDeps");
+  const hostPlatform = appHostMod.createHostPlatformDeps();
+  assert.equal(typeof hostPlatform.openAndroidBrowser, "function", "app.js 必须向 hostDeps.platform 透传 openAndroidBrowser");
+  assert.equal(typeof hostPlatform.androidNotifications?.read, "function");
+  assert.equal(typeof hostPlatform.androidNotifications?.subscribe, "function");
+  assert.equal(typeof hostPlatform.androidDiagnostics?.diagnosticsVersion, "function");
+
+  const prevAndroid = globalThis.ElvesAndroid;
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  const prevLoc = globalThis.location;
+  const listeners = new Set();
+  const posted = [];
+  const fakeBridge = {
+    addEventListener(type, fn) {
+      if (type === "message") listeners.add(fn);
+    },
+    removeEventListener(type, fn) {
+      if (type === "message") listeners.delete(fn);
+    },
+    postMessage(raw) {
+      const msg = JSON.parse(raw);
+      posted.push(msg);
+      queueMicrotask(() => {
+        if (msg.type === "app-info") {
+          for (const fn of [...listeners]) {
+            fn({
+              data: JSON.stringify({
+                type: "app-info",
+                versionName: "0.2.0",
+                versionCode: 20,
+                updateSupported: true,
+                systemBarsVersion: 2,
+                browserVersion: 1,
+                diagnosticsVersion: 1,
+              }),
+            });
+          }
+        } else if (msg.type === "browser-open") {
+          for (const fn of [...listeners]) {
+            fn({ data: JSON.stringify({ type: "browser-open-result", requestId: msg.requestId, ok: true }) });
+          }
+        } else if (msg.type === "notification-settings-get") {
+          for (const fn of [...listeners]) {
+            fn({
+              data: JSON.stringify({
+                type: "notification-settings",
+                requestId: msg.requestId,
+                supported: true,
+                settings: { enabled: true, approval: true, question: true, completed: true, failed: true },
+                permission: "granted",
+                delivery: "connected",
+              }),
+            });
+          }
+        }
+      });
+    },
+  };
+  try {
+    globalThis.ElvesAndroid = fakeBridge;
+    globalThis.location = new URL("http://127.0.0.1:45222/");
+    globalThis.window = {
+      addEventListener() {},
+      removeEventListener() {},
+      getComputedStyle: () => ({ getPropertyValue: () => "", fontSize: "14px" }),
+    };
+    globalThis.document = {
+      documentElement: { dataset: {}, style: {} },
+      body: {},
+    };
+    const platformMod = await import(`../assets/harness/platform.js?lp0757=${Date.now()}`);
+
+    // 1) getAndroidAppInfo 并发复用同一桥接请求
+    const [infoA, infoB] = await Promise.all([platformMod.getAndroidAppInfo(), platformMod.getAndroidAppInfo()]);
+    assert.equal(infoA.browserVersion, 1);
+    assert.equal(infoB.diagnosticsVersion, 1);
+    assert.equal(posted.filter(m => m.type === "app-info").length, 1, "并发调用 getAndroidAppInfo 须复用同一请求");
+
+    // 2) openAndroidBrowser 拒绝跨域/逃出路由/含 query 的 URL，放行同源 /api/workspace/view/ 并收到原生回执
+    await assert.rejects(() => platformMod.openAndroidBrowser("http://evil.example/api/workspace/view/t/a.html"), /本地文件地址无效/);
+    await assert.rejects(() => platformMod.openAndroidBrowser("http://127.0.0.1:45222/api/workspace/view/../../etc/passwd"), /本地文件地址无效/);
+    await assert.rejects(() => platformMod.openAndroidBrowser("http://127.0.0.1:45222/api/workspace/view/t/a.html?foo=1"), /本地文件地址无效/);
+    await platformMod.openAndroidBrowser("http://127.0.0.1:45222/api/workspace/view/t1/docs/index.html", { threadId: "t1" });
+    const browserMsg = posted.find(m => m.type === "browser-open");
+    assert.ok(browserMsg, "openAndroidBrowser 必须经 ElvesAndroid 发送 browser-open 消息");
+    assert.equal(browserMsg.initialUrl, "http://127.0.0.1:45222/api/workspace/view/t1/docs/index.html");
+
+    // 3) ensureNotificationBridgeListener 处理推送与请求响应，取消订阅后释放监听
+    const pushed = [];
+    const unsub = platformMod.subscribeAndroidNotificationSettings(state => pushed.push(state));
+    const settings = await platformMod.getAndroidNotificationSettings();
+    assert.equal(settings.permission, "granted");
+    for (const fn of [...listeners]) {
+      fn({
+        data: JSON.stringify({
+          type: "notification-settings-changed",
+          supported: true,
+          settings: { enabled: false, approval: false, question: false, completed: false, failed: false },
+          permission: "denied",
+          delivery: "permission-required",
+        }),
+      });
+    }
+    assert.equal(pushed.at(-1)?.permission, "denied");
+    unsub();
+    assert.equal(listeners.size, 0, "取消订阅且无在途请求后必须解绑 bridge message 监听");
+  } finally {
+    globalThis.ElvesAndroid = prevAndroid;
+    globalThis.window = prevWin;
+    globalThis.document = prevDoc;
+    globalThis.location = prevLoc;
+  }
+});
+
+/* ==================== LPK-catalog-appear-p1-01：LP-0263 ==================== */
+
+test("LP-0263：[全站右键菜单提速 & @mention 能力降级] 打开方式预热在途去重与同工作区文本编辑器共享缓存、@mention 能力降级与 AbortSignal（搬自 file-mentions.test.mjs:533,780）", async () => {
+  // 1) localFileMenuController：prefetchSubmenu + loadSubmenu 在途去重，且同工作区新文本文件 peekSubmenu 共享通用编辑器（不含 defaultApp）
+  const localMod = await loadLpSsrModule("/src/workspace/localFileMenuController.tsx");
+  assert.equal(typeof localMod.createLocalFileOpenInCache, "function", "localFileMenuController 必须导出 createLocalFileOpenInCache");
+  const openInCalls = [];
+  const readerStub = {
+    peekOpenInTargets: () => null,
+    loadOpenInTargets: (_identity, targetPath, opts = {}) => {
+      const def = Promise.withResolvers();
+      openInCalls.push({ targetPath, signal: opts.signal ?? null, def });
+      return def.promise;
+    },
+    openInApplication: async () => {},
+  };
+  const sharedOpenInCache = localMod.createLocalFileOpenInCache();
+  const buildOpenWith = filePath =>
+    localMod.mapDescriptorsToLocalFileMenuOptions({
+      descriptors: [{ value: "openIn", label: "打开方式", disabled: false }],
+      scopeKey: "dev-1",
+      path: filePath,
+      explorerIconFallback: null,
+      openInCache: sharedOpenInCache,
+      reader: readerStub,
+      readerIdentity: { threadId: "t-openin" },
+      isOwned: () => true,
+      mapOpenInTargetsToSubmenu: (_p, targets) => targets.map(t => ({ value: `open-with-${t.target}`, label: t.label })),
+    })[0];
+
+  const menuA = buildOpenWith("src/a.ts");
+  assert.equal(typeof menuA.prefetchSubmenu, "function", "openWith 菜单项必须提供 prefetchSubmenu");
+  menuA.prefetchSubmenu();
+  assert.equal(openInCalls.length, 1, "prefetchSubmenu 应发起一次 open-in-targets 请求");
+  const submenuPromise = menuA.loadSubmenu({ signal: new AbortController().signal });
+  assert.equal(openInCalls.length, 1, "紧随预热展开二级菜单应复用同一在途请求");
+  openInCalls[0].def.resolve({
+    root: "E:\\repo",
+    targets: [
+      { target: "vscode", label: "VS Code", available: true },
+      { target: "defaultApp", label: "Default app", available: true },
+    ],
+  });
+  const choicesA = await submenuPromise;
+  assert.deepEqual(
+    choicesA.map(c => c.value),
+    ["open-with-vscode", "open-with-defaultApp"],
+  );
+
+  const menuB = buildOpenWith("src/b.ts");
+  const peekB = menuB.peekSubmenu();
+  assert.deepEqual(
+    peekB?.map(c => c.value),
+    ["open-with-vscode"],
+    "同工作区新文本文件应零闪现复用通用编辑器列表且排除 defaultApp",
+  );
+
+  // 2) composerCatalogController.searchFileMentions 按 supportsMentionSearch 能力降级 /api/workspace/files 并透传 AbortSignal
+  const catalogMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerCatalogController.ts");
+  const mentionCalls = [];
+  const ctrl = catalogMod.createComposerCatalogController({
+    transport: {
+      requestJson: async (endpoint, body, opts = {}) => {
+        mentionCalls.push({ endpoint, body, signal: opts.signal ?? null });
+        if (endpoint === "/api/workspace/mention-search") {
+          return { items: [{ path: "src/app.ts", name: "app.ts", isDir: false }] };
+        }
+        return {
+          files: [
+            { path: "src/app.ts", name: "app.ts", kind: "file" },
+            { path: "README.md", name: "README.md", kind: "file" },
+          ],
+        };
+      },
+    },
+  });
+  const sig1 = new AbortController().signal;
+  const hitMention = await ctrl.searchFileMentions({ threadId: "t-1" }, "app", { supportsMentionSearch: true, signal: sig1 });
+  assert.equal(mentionCalls[0].endpoint, "/api/workspace/mention-search");
+  assert.equal(mentionCalls[0].signal, sig1);
+  assert.deepEqual(
+    hitMention.map(x => x.path),
+    ["src/app.ts"],
+  );
+
+  const sig2 = new AbortController().signal;
+  const hitFallback = await ctrl.searchFileMentions({ threadId: "t-1" }, "readme", { supportsMentionSearch: false, signal: sig2 });
+  assert.equal(mentionCalls[1].endpoint, "/api/workspace/files", "旧后端不支持 workspaceMentionSearch 时须降级 /api/workspace/files");
+  assert.equal(mentionCalls[1].signal, sig2, "降级路径同样须透传 AbortSignal");
+  assert.deepEqual(
+    hitFallback.map(x => x.path),
+    ["README.md"],
+  );
+  ctrl.dispose();
+
+  // 3) LP-0263 尾项：WorkspaceReader 与 ReaderTabContentDispatcher 须向 FilesTreeView/ChangesListView 透传 onItemImmediatePrefetch（右键按下零延迟预热）
+  const dispatcherMod = await loadLpSsrModule("/src/workspace/reader/ReaderTabContentDispatcher.tsx");
+  const readerCtrlMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/readerController.ts");
+  const hoverCalls = [];
+  const immediateCalls = [];
+  const cancelCalls = [];
+  const onItemHoverPrefetch = target => hoverCalls.push(target);
+  const onItemImmediatePrefetch = target => immediateCalls.push(target);
+  const onItemHoverCancel = () => cancelCalls.push(1);
+  const baseDispatcherProps = {
+    store: { getState: () => ({ authEpoch: 1, updateTab() {}, setTabScrollTop() {} }) },
+    scopeKey: "thread:t-1",
+    visible: true,
+    hasFilesLoader: true,
+    hasChangesLoader: true,
+    hasFileLoader: true,
+    hasDiffLoader: true,
+    hasSubagentsLoader: false,
+    hasTaskRecordsLoader: false,
+    hasTaskDetailLoader: false,
+    onReloadTab() {},
+    onOpenFile() {},
+    onOpenHtmlPreview() {},
+    onOpenDiff() {},
+    onOpenSubagent() {},
+    onOpenTask() {},
+    onLauncherAction() {},
+    onToggleDir() {},
+    onItemContextMenu() {},
+    onItemHoverPrefetch,
+    onItemImmediatePrefetch,
+    onItemHoverCancel,
+  };
+  const filesEl = dispatcherMod.ReaderTabContentDispatcher({
+    ...baseDispatcherProps,
+    tab: { id: "tab-files", kind: "files", scopeKey: "thread:t-1", title: "文件", expandedDirs: [], filterQuery: "" },
+  });
+  assert.equal(
+    filesEl?.props?.onItemImmediatePrefetch,
+    onItemImmediatePrefetch,
+    "ReaderTabContentDispatcher(files) 必须向 FilesTreeView 透传 onItemImmediatePrefetch",
+  );
+  const changesEl = dispatcherMod.ReaderTabContentDispatcher({
+    ...baseDispatcherProps,
+    tab: { id: "tab-changes", kind: "changes", scopeKey: "thread:t-1", title: "变更", expandedDirs: [], filterQuery: "" },
+  });
+  assert.equal(
+    changesEl?.props?.onItemImmediatePrefetch,
+    onItemImmediatePrefetch,
+    "ReaderTabContentDispatcher(changes) 必须向 ChangesListView 透传 onItemImmediatePrefetch",
+  );
+  const gesture = readerCtrlMod.createWorkspaceRowContextGesture({
+    onItemHoverPrefetch,
+    onItemImmediatePrefetch,
+    onItemHoverCancel,
+  });
+  const target = { kind: "file", path: "src/app.ts" };
+  gesture.onPointerDown({ pointerType: "mouse", button: 2, isPrimary: true, clientX: 10, clientY: 10, currentTarget: null }, target, true);
+  assert.equal(cancelCalls.length, 1, "右键按下应先取消悬停预热定时器");
+  assert.deepEqual(immediateCalls, [target], "右键按下应立即触发 onItemImmediatePrefetch");
+  assert.equal(hoverCalls.length, 0, "右键按下不得回退到 60ms 悬停防抖 onItemHoverPrefetch");
+  gesture.dispose();
+  const readerSource = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/reader/WorkspaceReader.tsx"), "utf8");
+  assert.match(
+    readerSource,
+    /onItemImmediatePrefetch=\{openInPrefetch\.loadNow\}/,
+    "WorkspaceReader 必须将 openInPrefetch.loadNow 作为 onItemImmediatePrefetch 透传",
+  );
+});
+
+/* ==================== LPK-reader-menu-p1-01：LP-0331 ==================== */
+
+test("LP-0331：后台任务 watchTaskList 不支持停轮询与切连接核对、Codex 短任务事件核实与切换丢弃、countBackgroundTasks 单一真源（搬自 01-navigation-settings.case.mjs:2089,2155,2245）", async () => {
+  const readerCtrlMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/readerController.ts");
+  const shellMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/shell/shellModel.ts");
+  assert.equal(typeof readerCtrlMod.createBackgroundTaskWatcher, "function", "readerController 必须导出 createBackgroundTaskWatcher");
+
+  // 1) 搬自 01-navigation-settings.case.mjs:2089：supported:false 清除附带旧终端并停止轮询，切换连接恢复轮询
+  const prevDocument = globalThis.document;
+  const prevSetTimeout = globalThis.setTimeout;
+  const prevClearTimeout = globalThis.clearTimeout;
+  const prevDate = globalThis.Date;
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  };
+  try {
+    const timers = new Map();
+    const listeners = new Map();
+    let nextTimer = 0;
+    let calls = 0;
+    let changes = 0;
+    let scope = { id: "a", connected: true, poll: true, scope: "a:1" };
+    let reply = {
+      ok: true,
+      threadId: "a",
+      supported: false,
+      reason: "无法区分后台任务与普通命令",
+      items: [{ id: "legacy", kind: "shell", status: "running" }],
+    };
+    globalThis.document = {
+      hidden: false,
+      addEventListener: (name, action) => listeners.set(name, action),
+      removeEventListener: name => listeners.delete(name),
+    };
+    globalThis.setTimeout = action => {
+      const id = ++nextTimer;
+      timers.set(id, action);
+      return id;
+    };
+    globalThis.clearTimeout = id => timers.delete(id);
+
+    const readerStub = {
+      readBackgroundTaskList: async () => {
+        calls += 1;
+        return reply;
+      },
+    };
+    const watcher = readerCtrlMod.createBackgroundTaskWatcher({
+      reader: readerStub,
+      getContext: () => scope,
+      onChange: () => {
+        changes += 1;
+      },
+    });
+    try {
+      watcher.value();
+      await flushMicrotasks();
+      assert.equal(calls, 1);
+      assert.equal(changes, 1);
+      assert.equal(watcher.value().supported, false);
+      assert.equal(watcher.value().items.length, 0, "服务明确不支持时不能展示附带的旧终端条目");
+      assert.equal(timers.size, 0, "能力缺失不应每几秒重新查询");
+      assert.match(watcher.value().reason, /普通命令/);
+
+      scope = { ...scope, scope: "a:2" };
+      reply = { ok: true, threadId: "a", items: [{ id: "native", kind: "shell", status: "running" }] };
+      watcher.value();
+      await flushMicrotasks();
+      assert.equal(calls, 2);
+      assert.equal(watcher.value().items[0].id, "native", "换连接后不能沿用旧能力结果");
+      assert.equal(timers.size, 1, "未声明不支持的既有实例继续按原协议读取");
+    } finally {
+      watcher.dispose();
+    }
+    assert.equal(timers.size, 0);
+    assert.equal(listeners.size, 0);
+
+    // 2) 搬自 01-navigation-settings.case.mjs:2155：Codex 短后台任务在慢轮询之间核实，结束及切换时丢弃在途快照
+    let time = 0;
+    let seq = 0;
+    let codexScope = { id: "a", scope: "dev:a", connected: true, poll: true };
+    const pending = [];
+    const timed = new Map();
+    class VirtualDate extends prevDate {
+      static now() {
+        return time;
+      }
+    }
+    globalThis.Date = VirtualDate;
+    globalThis.document = { hidden: false, addEventListener() {}, removeEventListener() {} };
+    globalThis.setTimeout = (fn, delay = 0) => {
+      const id = ++seq;
+      timed.set(id, { at: time + Math.max(0, Number(delay) || 0), fn });
+      return id;
+    };
+    globalThis.clearTimeout = id => timed.delete(id);
+
+    const watcher2 = readerCtrlMod.createBackgroundTaskWatcher({
+      reader: {
+        readBackgroundTaskList: (id, opts) => new Promise(resolve => pending.push({ id, signal: opts?.signal, resolve })),
+      },
+      getContext: () => codexScope,
+      onChange: () => {},
+    });
+    const answer = async (index, items) => {
+      pending[index].resolve({ ok: true, threadId: pending[index].id, items });
+      await flushMicrotasks();
+    };
+    const advance = async until => {
+      for (;;) {
+        const next = [...timed].sort((a, b) => a[1].at - b[1].at)[0];
+        if (!next || next[1].at > until) break;
+        time = next[1].at;
+        timed.delete(next[0]);
+        next[1].fn();
+        await flushMicrotasks();
+      }
+      time = until;
+    };
+    try {
+      const cmd = { type: "commandExecution", id: "call" };
+      const task = { id: "call", status: "running" };
+      watcher2.value();
+      await answer(0, []);
+      watcher2.observe("other", "item/started", cmd);
+      await advance(1500);
+      assert.equal(pending.length, 1);
+      watcher2.observe("a", "item/started", cmd);
+      await advance(2500);
+      assert.equal(pending.length, 2);
+      assert.equal(watcher2.value().items.length, 0, "开始事件不能点亮普通命令");
+      await answer(1, []);
+      watcher2.observe("a", "turn/completed");
+      await advance(2600);
+      assert.equal(pending.length, 3);
+      await answer(2, [task]);
+      assert.equal(watcher2.value().items[0].id, "call");
+      await advance(5100);
+      assert.equal(pending.length, 4);
+      watcher2.observe("a", "item/completed", cmd);
+      await answer(3, [task]);
+      await advance(5200);
+      assert.equal(pending.length, 5);
+      await answer(4, []);
+      assert.equal(watcher2.value().items.length, 0, "结束复核应清空已完成后台任务");
+      await advance(12200);
+      assert.equal(pending.length, 6);
+      codexScope = { id: "b", scope: "dev:b", connected: true, poll: true };
+      watcher2.value();
+      assert.equal(pending[5].signal.aborted, true, "切换会话必须中止旧会话在途读取");
+      await answer(5, [task]);
+      assert.equal(watcher2.value().items, null, "旧会话迟到快照不得污染新会话");
+    } finally {
+      watcher2.dispose();
+    }
+  } finally {
+    globalThis.document = prevDocument;
+    globalThis.setTimeout = prevSetTimeout;
+    globalThis.clearTimeout = prevClearTimeout;
+    globalThis.Date = prevDate;
+  }
+
+  // 3) ReaderController.readBackgroundTaskList 保留 supported/reason，且 refreshBackgroundTasks 在 supported:false 时返回空数组
+  const rc = readerCtrlMod.createReaderController({
+    transport: {
+      request: async () => ({
+        ok: true,
+        threadId: "t-bg",
+        supported: false,
+        reason: "旧宿主不支持",
+        items: [{ id: "legacy", kind: "shell", status: "running" }],
+      }),
+      action: async () => ({}),
+    },
+    store: {
+      authEpoch: 1,
+      getState: () => ({ authEpoch: 1 }),
+    },
+  });
+  assert.equal(typeof rc.readBackgroundTaskList, "function", "ReaderController 必须提供 readBackgroundTaskList");
+  const full = await rc.readBackgroundTaskList("t-bg");
+  assert.equal(full.supported, false);
+  assert.equal(full.reason, "旧宿主不支持");
+  const listWhenUnsupported = await rc.refreshBackgroundTasks("t-bg");
+  assert.deepEqual(listWhenUnsupported, [], "supported:false 时 refreshBackgroundTasks 必须清除旧终端条目");
+  rc.dispose();
+
+  // 4) 搬自 01-navigation-settings.case.mjs:2245：shellModel.countBackgroundTasks 统一单一真源，过滤非 running/ambient/重复项，明确空数组与 0 优先
+  assert.equal(
+    shellMod.countBackgroundTasks({
+      backgroundTasks: [
+        { id: "a", kind: "shell", status: "running" },
+        { id: "a", kind: "shell", status: "running" },
+        { id: "done", kind: "shell", status: "completed" },
+        { id: "amb", kind: "shell", status: "running", ambient: true },
+      ],
+    }),
+    1,
+    "backgroundTasks 数组须委托 normalizeBackgroundTasks 过滤非 running、ambient 与重复项",
+  );
+  assert.equal(shellMod.countBackgroundTasks({ backgroundTaskItems: [], backgroundTasks: "2 shells" }), 0, "明确空列表优先于旧摘要");
+  assert.equal(shellMod.countBackgroundTasks({ backgroundTaskCount: 0, backgroundTasks: "2 shells" }), 0, "显式 0 计数优先于旧摘要");
+  assert.equal(shellMod.countBackgroundTasks({ backgroundTasks: "2 shells, 1 monitor" }), 3);
+  assert.equal(shellMod.countBackgroundTasks({ backgroundTasks: "0 shells" }), 0);
+  assert.equal(shellMod.countBackgroundTasks({ backgroundTasks: "background" }), 0);
+});
+
+/* ==================== LPK-reader-menu-p1-01：LP-0474 ==================== */
+
+test("LP-0474：粘贴 Codex Skill 还原行内芯片并触发 16 项上限与去重提示，且 PromptComposer 接入 onNotice（搬自 composer-editor-bindings.js:142-172）", async () => {
+  const handlersMod = await loadLpSsrModule("/src/workspace/conversation/usePromptComposerHandlers.ts");
+  const composerMod = await loadLpSsrModule("/src/workspace/conversation/PromptComposer.tsx");
+  assert.equal(typeof composerMod.resolvePromptComposerNoticeHandler, "function", "PromptComposer 必须导出 resolvePromptComposerNoticeHandler");
+
+  const resolvedDirect = [];
+  const resolvedFallback = [];
+  const fn1 = composerMod.resolvePromptComposerNoticeHandler({
+    onNotice: (m, e) => resolvedDirect.push({ m, e }),
+    onCopyImageNotice: (m, e) => resolvedFallback.push({ m, e }),
+  });
+  fn1?.("已选择该 Skill", false);
+  assert.deepEqual(resolvedDirect, [{ m: "已选择该 Skill", e: false }]);
+  assert.equal(resolvedFallback.length, 0);
+  const fn2 = composerMod.resolvePromptComposerNoticeHandler({ onCopyImageNotice: (m, e) => resolvedFallback.push({ m, e }) });
+  fn2?.("最多选择 16 项 Skill", true);
+  assert.deepEqual(resolvedFallback, [{ m: "最多选择 16 项 Skill", e: true }]);
+
+  // 通过 createLocalPasteCoordinator 真实粘贴事件触发：重复 Skill、超出 16 项上限、已有 32 文件提及上限、Shift+Ctrl+V 跳过还原
+  const notices = [];
+  const selectedSkills = [];
+  let existingSkills = [{ name: "skill-a", path: "/skills/skill-a/SKILL.md" }];
+  let existingFiles = [];
+  const coordinator = handlersMod.createLocalPasteCoordinator({
+    getBridge: () => null,
+    getAttachments: () => [],
+    isDisabled: () => false,
+    isLocked: () => false,
+    isReading: () => false,
+    setReading: () => {},
+    getVersion: () => 1,
+    getBackend: () => "codex",
+    getExistingSkills: () => existingSkills,
+    getExistingFileMentions: () => existingFiles,
+    getKnownSkillsById: () =>
+      new Map([
+        ["/skills/skill-a/SKILL.md", { name: "skill-a", path: "/skills/skill-a/SKILL.md", displayName: "Skill A" }],
+        ["/skills/skill-new/SKILL.md", { name: "skill-new", path: "/skills/skill-new/SKILL.md", displayName: "Skill New" }],
+      ]),
+    onSelectSkillItem: item => selectedSkills.push(item),
+    onSelectFileMentionItem: () => {},
+    onAddAttachments: () => {},
+    onNotice: (message, isError) => notices.push({ message, isError: Boolean(isError) }),
+  });
+
+  const makePasteEvent = ({ plain = "", html = "" }) => {
+    let prevented = false;
+    return {
+      defaultPrevented: false,
+      target: null,
+      clipboardData: {
+        types: [html ? "text/html" : null, plain ? "text/plain" : null].filter(Boolean),
+        files: [],
+        items: [],
+        getData: type => (type === "text/html" ? html : type === "text/plain" ? plain : ""),
+      },
+      preventDefault() {
+        prevented = true;
+        this.defaultPrevented = true;
+      },
+      get prevented() {
+        return prevented;
+      },
+    };
+  };
+
+  // 1) 粘贴已选 Skill：提示「已选择该 Skill」
+  const dupEv = makePasteEvent({ plain: "[$skill-a](/skills/skill-a/SKILL.md)" });
+  assert.equal(coordinator.handlePaste(dupEv), true);
+  assert.equal(dupEv.prevented, true);
+  assert.deepEqual(notices.at(-1), { message: "已选择该 Skill", isError: false });
+
+  // 2) 已有 16 项 Skill 时再粘贴新 Skill：提示「最多选择 16 项 Skill」且 isError=true
+  existingSkills = Array.from({ length: 16 }, (_, idx) => ({ name: `s${idx}`, path: `/skills/s${idx}/SKILL.md` }));
+  const overEv = makePasteEvent({ plain: "[$skill-new](/skills/skill-new/SKILL.md)" });
+  assert.equal(coordinator.handlePaste(overEv), true);
+  assert.deepEqual(notices.at(-1), { message: "最多选择 16 项 Skill", isError: true });
+
+  // 3) 已有 32 个文件提及（经 getExistingFileMentions）再粘贴行内文件提及 HTML：提示 32 项上限
+  existingFiles = Array.from({ length: 32 }, (_, idx) => ({ path: `src/f${idx}.ts` }));
+  const prevDOMParser = globalThis.DOMParser;
+  try {
+    globalThis.DOMParser = class MockDOMParser {
+      parseFromString() {
+        return {
+          body: {
+            nodeType: 1,
+            tagName: "BODY",
+            childNodes: [
+              {
+                nodeType: 1,
+                tagName: "SPAN",
+                textContent: "@src/extra.ts",
+                childNodes: [],
+                getAttribute: name =>
+                  name === "data-elves-file-mention"
+                    ? "1"
+                    : name === "data-file-mention-path"
+                      ? "src/extra.ts"
+                      : name === "data-file-mention-dir"
+                        ? "false"
+                        : null,
+              },
+            ],
+          },
+        };
+      }
+    };
+    const fileOverEv = makePasteEvent({
+      html: '<span class="inline-file" data-file-mention-path="src/extra.ts">@src/extra.ts</span>',
+    });
+    assert.equal(coordinator.handlePaste(fileOverEv), true);
+    assert.match(notices.at(-1)?.message || "", /最多提及 32 个工作区文件或目录/);
+  } finally {
+    globalThis.DOMParser = prevDOMParser;
+  }
+
+  // 4) Ctrl+Shift+V 纯文本粘贴短窗期内跳过 Skill 还原
+  const beforeCount = notices.length;
+  coordinator.handleShortcut({ ctrlKey: true, shiftKey: true, altKey: false, metaKey: false, key: "V" });
+  const plainEv = makePasteEvent({ plain: "[$skill-new](/skills/skill-new/SKILL.md)" });
+  assert.equal(coordinator.handlePaste(plainEv), false);
+  assert.equal(notices.length, beforeCount);
+
+  // 5) 核对 PromptComposer 与 usePromptComposerHandlers 生产接线透传 onNotice
+  const composerSource = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/PromptComposer.tsx"), "utf8");
+  const handlersSource = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/usePromptComposerHandlers.ts"), "utf8");
+  assert.match(composerSource, /onNotice:\s*effectiveOnNotice/, "PromptComposer 必须将 effectiveOnNotice 传入 usePromptComposerHandlers 与右键粘贴绑定");
+  assert.match(
+    handlersSource,
+    /onNotice:\s*\(message,\s*isError\)\s*=>\s*latestRef\.current\.onNotice\?\.\(message,\s*isError\)/,
+    "usePromptComposerHandlers 必须将 onNotice 透传给 createLocalPasteCoordinator",
+  );
+});
+
+/* ==================== LPK-reader-menu-p1-01：LP-0683 ==================== */
+
+test("LP-0683：侧边会话关闭二次确认、创建模型深度冻结与权限等待、回执严格校验、2s 轮询与 404/502 防重锁定及横幅状态（搬自 08-reconnect-side-drafts.case.mjs:4015 & related.js:1035-1305）", async () => {
+  const relOpMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/relatedOperationController.ts");
+  const readerCtrlMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/readerController.ts");
+  assert.equal(typeof relOpMod.createRelatedOperationController, "function", "必须导出 createRelatedOperationController");
+
+  const storageMap = new Map();
+  const storage = {
+    getItem: k => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => storageMap.set(k, String(v)),
+    removeItem: k => storageMap.delete(k),
+  };
+
+  let connected = true;
+  let selectedId = "main";
+  let selectionToken = 1;
+  let scope = "device-a";
+  let relatedSessionView = null;
+  let readOnly = false;
+  let modelId = "gpt-5.4";
+  let effort = "high";
+  const notices = [];
+  const confirms = [];
+  const mutates = [];
+  const openedSides = [];
+  const closedTabs = [];
+  const retiredIds = [];
+  const sideCreations = [];
+  const receipts = new Map();
+  let confirmReply = true;
+  let mutateImpl = async (action, payload) => {
+    mutates.push({ action, payload });
+    return {
+      ok: true,
+      parentThreadId: "main",
+      threadId: "side-1",
+      thread: { id: "side-1", title: "侧边 1", ephemeral: false },
+      warning: "模型已降级",
+    };
+  };
+  let permissionGate = null;
+  let timerFn = null;
+
+  const ctrl = relOpMod.createRelatedOperationController({
+    storage,
+    isEnabled: () => true,
+    isConnected: () => connected,
+    isReadOnly: () => readOnly,
+    getScope: () => scope,
+    getMainSession: () => ({ selectedId, threadId: selectedId, selectionToken }),
+    getRelatedSessionView: () => relatedSessionView,
+    getRelatedView: id =>
+      id === "side-persist"
+        ? { threadId: "side-persist", kind: "side", parentThreadId: "main", ephemeral: false }
+        : id === "side-temp"
+          ? { threadId: "side-temp", kind: "side", parentThreadId: "main", ephemeral: true }
+          : null,
+    getSelectedModel: () => modelId,
+    getSelectedReasoningEffort: () => effort,
+    awaitPermissionWrite: async () => (permissionGate ? permissionGate : true),
+    confirmAction: async opts => {
+      confirms.push(opts);
+      return confirmReply;
+    },
+    mutate: async (action, payload, opts) => mutateImpl(action, payload, opts),
+    fetchReceipt: async id => {
+      const handler = receipts.get(id);
+      if (typeof handler === "function") return handler();
+      throw Object.assign(new Error("not found"), { code: 404 });
+    },
+    onNotice: (message, isError) => notices.push({ message, isError: Boolean(isError) }),
+    onOpenSideThread: payload => openedSides.push(payload),
+    onCloseSideTab: payload => closedTabs.push(payload),
+    onRetireSideThreads: ids => retiredIds.push(...ids),
+    onShowSideCreation: record => sideCreations.push({ event: "show", id: record.id }),
+    onUpdateSideCreation: record => sideCreations.push({ event: "update", id: record.id, state: record.state, terminalUnknown: record.terminalUnknown }),
+    onDismissSideCreation: record => sideCreations.push({ event: "dismiss", id: record.id }),
+    scheduleTimer: fn => {
+      timerFn = fn;
+      return 1;
+    },
+    clearTimer: () => {
+      timerFn = null;
+    },
+  });
+
+  // 分支 1：关闭持久侧边与临时侧边二次确认文案、危险标记，以及确认期间切会话中止
+  confirmReply = false;
+  await ctrl.runRelatedOperation("closeSideThread", { id: "side-persist", ephemeral: false });
+  assert.equal(confirms.at(-1)?.title, "关闭侧边会话");
+  assert.equal(confirms.at(-1)?.message, "关闭标签后保留持久侧边历史，可从会话菜单重新打开；正在执行的任务继续运行。");
+  assert.equal(confirms.at(-1)?.danger, false);
+  assert.equal(mutates.length, 0);
+
+  await ctrl.runRelatedOperation("closeSideThread", { id: "side-temp", ephemeral: true });
+  assert.equal(confirms.at(-1)?.message, "关闭后，此临时侧边会话及其内容将无法恢复。确定关闭吗？");
+  assert.equal(confirms.at(-1)?.danger, true);
+  assert.equal(mutates.length, 0);
+
+  // 持久侧边确认关闭（ephemeral: false && historyRetained: true）只关标签不终态释放
+  confirmReply = true;
+  mutateImpl = async (action, payload) => {
+    mutates.push({ action, payload });
+    return { ok: true, parentThreadId: "main", threadId: "side-persist", closed: true, ephemeral: false, historyRetained: true };
+  };
+  await ctrl.runRelatedOperation("closeSideThread", { id: "side-persist", ephemeral: false });
+  assert.equal(closedTabs.length, 1);
+  assert.equal(retiredIds.length, 0, "持久侧边关闭保留历史，不得走 retireNativeSideThreads");
+
+  // 临时侧边未确认关闭（closed: false，搬自 08-reconnect-side-drafts.case.mjs:4015）抛无效回执并锁 terminalUnknown
+  mutateImpl = async () => ({ ok: true, parentThreadId: "main", threadId: "side-temp", closed: false });
+  await ctrl.runRelatedOperation("closeSideThread", { id: "side-temp", ephemeral: true });
+  let banners = ctrl.selectBanners({ parentThreadId: "main" });
+  assert.equal(banners.length, 1);
+  assert.match(banners[0].text, /侧边会话回执内容无效，请在本机核对。不会重复执行/);
+  assert.equal(banners[0].checkButton.label, "查回执");
+  assert.equal(banners[0].checkButton.ariaLabel, "查询原操作回执，不会重复创建或关闭");
+  assert.equal(banners[0].clearButton?.label, "已核对，解除锁定");
+  assert.equal(banners[0].clearButton?.ariaLabel, "确认已核对关联会话列表并解除锁定");
+
+  // 再次收到确认关闭（closed: true, ephemeral: true）回执后释放并解除锁定
+  const closeRecordId = banners[0].record.id;
+  receipts.set(closeRecordId, () => ({
+    state: "completed",
+    result: { ok: true, parentThreadId: "main", threadId: "side-temp", closed: true, ephemeral: true },
+  }));
+  await ctrl.resolveRelatedOperation(banners[0].record, { allowSelection: true });
+  assert.deepEqual(retiredIds, ["side-temp"]);
+  assert.equal(ctrl.selectBanners({ parentThreadId: "main" }).length, 0);
+
+  // 分支 2 & 3：新建侧边等权限保存、冻结 model/reasoningEffort、带 warning 提示「侧边会话已创建。<warning>」
+  let releasePerm;
+  permissionGate = new Promise(resolve => {
+    releasePerm = resolve;
+  });
+  mutateImpl = async (action, payload) => {
+    mutates.push({ action, payload });
+    return {
+      ok: true,
+      parentThreadId: "main",
+      threadId: "side-created",
+      thread: { id: "side-created", title: "新侧边", ephemeral: false },
+      warning: "降级为默认深度",
+    };
+  };
+  const createPromise = ctrl.runRelatedOperation("createSideThread");
+  assert.equal(mutates.filter(m => m.action === "createSideThread").length, 0, "权限保存完成前不得发起 createSideThread");
+  releasePerm(true);
+  await createPromise;
+  permissionGate = null;
+  const createCall = mutates.find(m => m.action === "createSideThread");
+  assert.deepEqual(createCall?.payload, { threadId: "main", model: "gpt-5.4", reasoningEffort: "high" });
+  assert.equal(openedSides.length, 1);
+  assert.deepEqual(notices.at(-1), { message: "侧边会话已创建。降级为默认深度", isError: true });
+
+  // 分支 4：新建 502/断网保持非终态仅“查回执”；随后查回执 404 置终态锁定并展示“已核对，解除锁定”，解锁清除记录
+  mutateImpl = async () => {
+    throw Object.assign(new Error("Bad Gateway"), { code: 502, outcomeUnknown: true });
+  };
+  await ctrl.runRelatedOperation("createSideThread");
+  banners = ctrl.selectBanners({ parentThreadId: "main" });
+  assert.equal(banners.length, 1);
+  assert.equal(banners[0].text, "正在确认侧边会话创建结果。");
+  assert.equal(banners[0].clearButton, null, "普通 502 保持非终态，不得过早开放解除锁定");
+  const createRec = banners[0].record;
+  receipts.set(createRec.id, () => {
+    throw Object.assign(new Error("Not Found"), { code: 404 });
+  });
+  await ctrl.resolveRelatedOperation(createRec, { allowSelection: true });
+  banners = ctrl.selectBanners({ parentThreadId: "main" });
+  assert.equal(banners[0].text, "未找到该侧边会话回执（服务可能已重启），请核对关联会话列表后解除锁定。");
+  assert.equal(banners[0].clearButton?.label, "已核对，解除锁定");
+  ctrl.clearTerminalUnknownRelatedOperation(createRec);
+  assert.equal(ctrl.selectBanners({ parentThreadId: "main" }).length, 0);
+
+  // 明确失败清除记录并提示「侧边会话操作未完成」
+  mutateImpl = async () => {
+    throw Object.assign(new Error("pending"), { code: 504, outcomeUnknown: true });
+  };
+  await ctrl.runRelatedOperation("createSideThread");
+  const rec2 = ctrl.selectBanners({ parentThreadId: "main" })[0].record;
+  receipts.set(rec2.id, () => ({ state: "failed", result: {} }));
+  await ctrl.resolveRelatedOperation(rec2, { allowSelection: true });
+  assert.deepEqual(notices.at(-1), { message: "侧边会话操作未完成", isError: true });
+  assert.equal(ctrl.selectBanners({ parentThreadId: "main" }).length, 0);
+
+  // ReaderController.createSideThread 透传冻结的 model 与 reasoningEffort
+  const actionCalls = [];
+  const rc = readerCtrlMod.createReaderController({
+    transport: {
+      request: async () => ({ ok: true, threadId: "main", sideThreads: [], subagents: [] }),
+      action: async (name, payload, opts) => {
+        actionCalls.push({ name, payload, opts });
+        return { ok: true, parentThreadId: "main", threadId: "side-m", thread: { id: "side-m", title: "侧边 M" } };
+      },
+    },
+    store: { authEpoch: 1, getState: () => ({ authEpoch: 1 }) },
+  });
+  await rc.createSideThread("main", { scopeKey: "thread:main", receiptId: "rid-1", model: "gpt-5.4", reasoningEffort: "medium" });
+  assert.deepEqual(actionCalls[0]?.payload, { threadId: "main", model: "gpt-5.4", reasoningEffort: "medium" });
+  rc.dispose();
+  ctrl.dispose();
+});
+
+test("[LP-0611] 统一经 insertWorkspaceFileMentionFromMenu 插入行内 @path 芯片、目录判定、重复提示与手机全屏「已插入 @」", async () => {
+  const auxMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
+  assert.equal(typeof auxMod.insertWorkspaceFileMentionFromMenu, "function", "必须导出 insertWorkspaceFileMentionFromMenu");
+
+  // 1) 桌面文件树/变更列表右键：优先采用 capabilities.kind === "directory"（兼容变更列表 target.kind="change"），透传 projectId，不弹「已插入 @」
+  const calls = [];
+  const notices = [];
+  const resDesktop = auxMod.insertWorkspaceFileMentionFromMenu({
+    relPath: "src/components",
+    capabilities: { kind: "directory" },
+    isDirectory: false,
+    sourceProjectId: "proj-a",
+    inMobileFullScreen: false,
+    showMobileSuccessNotice: true,
+    editorHandle: {
+      insertFileMention: (payload, options) => {
+        calls.push({ payload, options });
+        return { ok: true, path: payload.path, isDir: payload.isDir, baseName: "components" };
+      },
+    },
+    showNotice: (msg, isError) => notices.push({ msg, isError }),
+  });
+  assert.equal(resDesktop?.ok, true);
+  assert.deepEqual(calls[0], {
+    payload: { path: "src/components", isDir: true, projectId: "proj-a" },
+    options: { focus: true, expandApproval: true, silent: true },
+  });
+  assert.equal(notices.length, 0, "桌面非全屏插入成功不弹移动端「已插入 @」提示");
+
+  // 2) 移动端全屏文件/变更页：focus=false / expandApproval=false，不抢焦，成功弹出「已插入 @<baseName>[/]」轻提示
+  const resMobileFile = auxMod.insertWorkspaceFileMentionFromMenu({
+    relPath: "src/app.ts",
+    isDirectory: false,
+    inMobileFullScreen: true,
+    showMobileSuccessNotice: true,
+    editorHandle: {
+      insertFileMention: (payload, options) => {
+        calls.push({ payload, options });
+        return { ok: true, path: payload.path, isDir: payload.isDir, baseName: "app.ts" };
+      },
+    },
+    showNotice: (msg, isError) => notices.push({ msg, isError }),
+  });
+  assert.equal(resMobileFile?.ok, true);
+  assert.deepEqual(calls[1].options, { focus: false, expandApproval: false, silent: true });
+  assert.deepEqual(notices.at(-1), { msg: "已插入 @app.ts", isError: false });
+
+  const resMobileDir = auxMod.insertWorkspaceFileMentionFromMenu({
+    relPath: "src/components/",
+    info: { isDirectory: true },
+    inMobileFullScreen: true,
+    showMobileSuccessNotice: true,
+    editorHandle: {
+      insertFileMention: (payload, options) => {
+        calls.push({ payload, options });
+        return { ok: true, path: payload.path, isDir: payload.isDir };
+      },
+    },
+    showNotice: (msg, isError) => notices.push({ msg, isError }),
+  });
+  assert.equal(resMobileDir?.ok, true);
+  assert.deepEqual(notices.at(-1), { msg: "已插入 @components/", isError: false });
+
+  // 3) 重复引用弹非错误轻提示（!res.duplicate === false）；其他失败弹错误提示（true）
+  const resDup = auxMod.insertWorkspaceFileMentionFromMenu({
+    relPath: "src/app.ts",
+    inMobileFullScreen: true,
+    showMobileSuccessNotice: true,
+    editorHandle: {
+      insertFileMention: () => ({ ok: false, duplicate: true, error: "已引用该文件" }),
+    },
+    showNotice: (msg, isError) => notices.push({ msg, isError }),
+  });
+  assert.equal(resDup?.ok, false);
+  assert.deepEqual(notices.at(-1), { msg: "已引用该文件", isError: false });
+
+  const resErr = auxMod.insertWorkspaceFileMentionFromMenu({
+    relPath: "src/app.ts",
+    inMobileFullScreen: false,
+    editorHandle: {
+      insertFileMention: () => ({ ok: false, error: "只读模式不可编辑" }),
+    },
+    showNotice: (msg, isError) => notices.push({ msg, isError }),
+  });
+  assert.equal(resErr?.ok, false);
+  assert.deepEqual(notices.at(-1), { msg: "只读模式不可编辑", isError: true });
+
+  // 4) 降级无 ProseMirror 句柄时写入草稿 fileMentions（不写 quotes），重复拦截提示，手机全屏成功同样提示「已插入 @」
+  let draft = { fileMentions: [], quotes: [] };
+  let expanded = 0;
+  const fallbackRes1 = auxMod.insertWorkspaceFileMentionFromMenu({
+    relPath: "docs/readme.md",
+    sourceProjectId: "proj-b",
+    inMobileFullScreen: false,
+    updateDraft: fn => {
+      draft = fn(draft);
+    },
+    onExpandComposer: () => {
+      expanded += 1;
+    },
+    showNotice: (msg, isError) => notices.push({ msg, isError }),
+  });
+  assert.equal(fallbackRes1?.ok, true);
+  assert.equal(draft.quotes.length, 0, "不得塞入顶部引用胶囊 quotes");
+  assert.deepEqual(draft.fileMentions, [{ path: "docs/readme.md", isDir: false, projectId: "proj-b" }]);
+  assert.equal(expanded, 1);
+
+  const fallbackDup = auxMod.insertWorkspaceFileMentionFromMenu({
+    relPath: "docs/readme.md",
+    sourceProjectId: "proj-b",
+    inMobileFullScreen: true,
+    showMobileSuccessNotice: true,
+    updateDraft: fn => {
+      draft = fn(draft);
+    },
+    showNotice: (msg, isError) => notices.push({ msg, isError }),
+  });
+  assert.equal(fallbackDup?.ok, false);
+  assert.equal(fallbackDup?.duplicate, true);
+  assert.deepEqual(notices.at(-1), { msg: "该文件已在输入框中引用", isError: false });
+
+  // 5) 源码接线校验：handleQuoteReaderFileTarget / onQuoteFileMention / WorkspaceReader / MobileReaderOverlay
+  const [auxSrc, rootSrc, readerSrc, mobileOverlaySrc] = await Promise.all([
+    readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts"), "utf8"),
+    readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8"),
+    readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/reader/WorkspaceReader.tsx"), "utf8"),
+    readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/reader/MobileReaderOverlay.tsx"), "utf8"),
+  ]);
+  assert.match(
+    auxSrc,
+    /const handleQuoteReaderFileTarget = useCallback\([\s\S]{0,600}insertWorkspaceFileMentionFromMenu\(/,
+    "handleQuoteReaderFileTarget 必须改走 insertWorkspaceFileMentionFromMenu 插入行内 @path",
+  );
+  assert.doesNotMatch(
+    auxSrc,
+    /const handleQuoteReaderFileTarget = useCallback\([\s\S]{0,500}kind:\s*"workspaceFile"/,
+    "handleQuoteReaderFileTarget 不得再将文件树/变更右键引用塞入顶部 workspaceFile 胶囊",
+  );
+  assert.match(
+    rootSrc,
+    /onQuoteFileMention:\s*\(quotePath,\s*isDir,\s*sourceProjectId\)\s*=>\s*\{[\s\S]{0,400}insertWorkspaceFileMentionFromMenu\(/,
+    "正文文件链接 onQuoteFileMention 必须复用 insertWorkspaceFileMentionFromMenu",
+  );
+  assert.match(readerSrc, /inMobileFullScreen:\s*isMobileScreenOpen/, "WorkspaceReader 须向 onQuoteFileTarget 透传 inMobileFullScreen");
+  assert.match(mobileOverlaySrc, /inMobileFullScreen=\{open && !suspended\}/, "MobileReaderOverlay 须向 QuoteSelectionToolbar 透传 inMobileFullScreen");
+});
+
+test("[LP-0667] 手机和 Android 同步拒绝侧边/子智能体/新建等待桌面标签，桌面非法目标与自套不创建面板", async () => {
+  // 搬运旧用例：temp/logic-parity/ref/scripts/workspace-tabs.test.mjs:1753「手机和 Android 拒绝侧边与子智能体标签，桌面非法目标不创建面板」
+  const readerCtrlMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/readerController.ts");
+  const readerStoreMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/readerStore.ts");
+  assert.equal(typeof readerCtrlMod.openDesktopSideThreadTab, "function", "必须导出 openDesktopSideThreadTab");
+  assert.equal(typeof readerCtrlMod.openDesktopSubagentTab, "function", "必须导出 openDesktopSubagentTab");
+  assert.equal(typeof readerCtrlMod.openDesktopSideCreationTab, "function", "必须导出 openDesktopSideCreationTab");
+
+  // 1) 手机窄屏与 Android 容器（即使宽屏平板）同步返回 false / null，绝不创建面板标签也不展开面板
+  for (const env of [
+    { isMobileLayout: true, isAndroidContainer: false },
+    { isMobileLayout: false, isAndroidContainer: true },
+  ]) {
+    const store = readerStoreMod.createReaderStore({ storage: null });
+    const scopeKey = "thread:thread-a";
+    assert.equal(readerCtrlMod.openDesktopSubagentTab({ store, scopeKey, parentThreadId: "thread-a", item: { id: "agent-a" }, ...env }), false);
+    assert.equal(readerCtrlMod.openDesktopSideThreadTab({ store, scopeKey, parentThreadId: "thread-a", item: { threadId: "side-a" }, ...env }), false);
+    assert.equal(readerCtrlMod.openDesktopSideCreationTab({ store, scopeKey, parentThreadId: "thread-a", requestId: "request-a", ...env }), null);
+    assert.equal(store.getState().sessions[scopeKey]?.tabs.length ?? 0, 0);
+    assert.notEqual(store.getState().sessions[scopeKey]?.open, true);
+  }
+
+  // 2) 桌面端非法目标（与主会话同 ID、越界路径）同步返回 false，不创建标签不展开面板
+  const desktopStore = readerStoreMod.createReaderStore({ storage: null });
+  const scopeKey = "thread:thread-a";
+  assert.equal(
+    readerCtrlMod.openDesktopSideThreadTab({
+      store: desktopStore,
+      scopeKey,
+      parentThreadId: "thread-a",
+      item: { threadId: "thread-a" },
+      isMobileLayout: false,
+      isAndroidContainer: false,
+    }),
+    false,
+  );
+  assert.equal(
+    readerCtrlMod.openDesktopSideThreadTab({
+      store: desktopStore,
+      scopeKey,
+      parentThreadId: "thread-a",
+      item: { threadId: "../outside" },
+      isMobileLayout: false,
+      isAndroidContainer: false,
+    }),
+    false,
+  );
+  assert.equal(
+    readerCtrlMod.openDesktopSubagentTab({
+      store: desktopStore,
+      scopeKey,
+      parentThreadId: "thread-a",
+      item: { id: "../outside" },
+      isMobileLayout: false,
+      isAndroidContainer: false,
+    }),
+    false,
+  );
+  assert.equal(desktopStore.getState().sessions[scopeKey]?.tabs.length ?? 0, 0);
+  assert.notEqual(desktopStore.getState().sessions[scopeKey]?.open, true);
+
+  // 3) 桌面端合法目标同步创建标签并打开面板
+  assert.equal(
+    readerCtrlMod.openDesktopSideThreadTab({
+      store: desktopStore,
+      scopeKey,
+      parentThreadId: "thread-a",
+      item: { threadId: "side-a", title: "侧边 A" },
+      isMobileLayout: false,
+      isAndroidContainer: false,
+    }),
+    true,
+  );
+  assert.equal(desktopStore.getState().sessions[scopeKey]?.tabs.length, 1);
+  assert.equal(desktopStore.getState().sessions[scopeKey]?.open, true);
+
+  // 4) 核对 WorkspaceRootApp 桌面端非法 ID 不得 fallthrough 到手机整页，Android 容器明确走整页
+  const rootSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(rootSrc, /openDesktopSideThreadTab\(/, "WorkspaceRootApp openSideTab 须经 openDesktopSideThreadTab 守卫桌面分栏与非法 ID");
+  assert.match(rootSrc, /openDesktopSideCreationTab\(/, "WorkspaceRootApp onShowSideCreation 须经 openDesktopSideCreationTab 守卫桌面等待标签");
+});
+
+test("[LP-0729] 手机/Android 会话菜单浏览器 FRP 校验、菜单失败提示「无法读取会话菜单」与后台任务可见性暂停/恢复", async () => {
+  const readerCtrlMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/readerController.ts");
+  const readerStoreMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/readerStore.ts");
+  assert.equal(typeof readerCtrlMod.openSideMenuAndroidBrowser, "function", "必须导出 openSideMenuAndroidBrowser");
+
+  // 1) C4-1074：未开启 FRP 时弹错误提示且不拉起 Android 浏览器；开启 FRP 时透传主/父会话 threadId
+  const notices = [];
+  const browserCalls = [];
+  await readerCtrlMod.openSideMenuAndroidBrowser({
+    routes: [{ name: "zrok" }],
+    creating: false,
+    selectedThreadId: "t-main",
+    relatedSessionView: null,
+    onNotice: (msg, isError) => notices.push({ msg, isError }),
+    openBrowser: async (url, opts) => {
+      browserCalls.push({ url, opts });
+    },
+  });
+  assert.deepEqual(notices.at(-1), { msg: "浏览器网络要求较高，需要在管理端开启FRP", isError: true });
+  assert.equal(browserCalls.length, 0);
+
+  await readerCtrlMod.openSideMenuAndroidBrowser({
+    routes: [{ name: "FRP" }],
+    creating: false,
+    selectedThreadId: "t-side",
+    relatedSessionView: { openedFromThreadId: "t-parent", parentThreadId: "t-parent" },
+    onNotice: (msg, isError) => notices.push({ msg, isError }),
+    openBrowser: async (url, opts) => {
+      browserCalls.push({ url, opts });
+    },
+  });
+  assert.deepEqual(browserCalls.at(-1), { url: "", opts: { threadId: "t-parent" } });
+
+  await readerCtrlMod.openSideMenuAndroidBrowser({
+    routes: [{ name: "FRP" }],
+    creating: true,
+    selectedThreadId: "t-main",
+    relatedSessionView: null,
+    onNotice: (msg, isError) => notices.push({ msg, isError }),
+    openBrowser: async (url, opts) => {
+      browserCalls.push({ url, opts });
+    },
+  });
+  assert.deepEqual(browserCalls.at(-1), { url: "", opts: { threadId: "" } });
+
+  // 2) C4-1075：无缓存且非静默刷新失败、错误无正文时兜底提示「无法读取会话菜单」
+  const menuNotices = [];
+  const store = readerStoreMod.createReaderStore({ storage: null });
+  const failCtrl = readerCtrlMod.createReaderController({
+    readerStore: store,
+    onNotice: (msg, isError) => menuNotices.push({ msg, isError }),
+    transport: {
+      request: async () => {
+        throw new Error("");
+      },
+      action: async () => ({}),
+    },
+  });
+  await failCtrl.refreshRelatedSnapshot("t-1", { scopeKey: "thread:t-1", force: true, quiet: false });
+  assert.deepEqual(menuNotices.at(-1), { msg: "无法读取会话菜单", isError: true });
+  failCtrl.dispose();
+
+  // 3) C8-0057：createBackgroundTaskWatcher 监听 visibilitychange，页面隐藏中止在途请求、恢复可见立即重查
+  const prevDoc = globalThis.document;
+  const listeners = new Map();
+  let hidden = false;
+  globalThis.document = {
+    get hidden() {
+      return hidden;
+    },
+    addEventListener(type, fn) {
+      listeners.set(type, fn);
+    },
+    removeEventListener(type, fn) {
+      if (listeners.get(type) === fn) listeners.delete(type);
+    },
+  };
+  let readCount = 0;
+  let abortedCount = 0;
+  let pendingResolve = null;
+  try {
+    const watcher = readerCtrlMod.createBackgroundTaskWatcher({
+      reader: {
+        readBackgroundTaskList: (_id, opts) => {
+          readCount += 1;
+          return new Promise((resolve, reject) => {
+            pendingResolve = resolve;
+            opts?.signal?.addEventListener("abort", () => {
+              abortedCount += 1;
+              reject(new DOMException("aborted", "AbortError"));
+            });
+          });
+        },
+      },
+      getContext: () => ({ id: "t-bg", connected: true, poll: true, scope: '["local","t-bg",1]' }),
+      onChange: () => {},
+    });
+    watcher.value();
+    assert.equal(readCount, 1);
+    hidden = true;
+    listeners.get("visibilitychange")?.();
+    assert.equal(abortedCount, 1, "页面隐藏时必须中止在途后台任务轮询");
+    hidden = false;
+    listeners.get("visibilitychange")?.();
+    assert.equal(readCount, 2, "页面恢复可见时必须重新触发后台任务轮询");
+    pendingResolve?.({ ok: true, threadId: "t-bg", supported: true, items: [] });
+    watcher.dispose();
+  } finally {
+    globalThis.document = prevDoc;
+  }
+
+  // 4) 源码接线校验：WorkspaceRootApp 传入 sideSessionMenu.onOpenBrowser 且打开菜单时非静默刷新（quiet: false）
+  const rootSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(rootSrc, /sideSessionMenu=\{\{[\s\S]{0,1600}onOpenBrowser:/, "WorkspaceRootApp 必须向 sideSessionMenu 传入 onOpenBrowser");
+  assert.match(rootSrc, /openSideMenuAndroidBrowser\(/, "WorkspaceRootApp 须经 openSideMenuAndroidBrowser 执行 FRP 校验与打开浏览器");
+  assert.match(
+    rootSrc,
+    /onOpenChange:\s*nextOpen\s*=>\s*\{[\s\S]{0,240}refreshSideMenuData\([^)]*quiet:\s*false/,
+    "用户打开会话菜单刷新失败时不得以 quiet: true 静默吞掉错误提示",
+  );
+});
+
+test("[LP-0799] 新标签页 3×2 入口禁用态区分 hasThread/creating/relatedViewKind 与子智能体能力全部分支，并实时同步", async () => {
+  const readerCtrlMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/readerController.ts");
+  const byId = cap => Object.fromEntries(readerCtrlMod.buildReaderLauncherActions(cap).map(item => [item.id, item.reason]));
+
+  // 1) 新建会话页有项目无会话：changes/files 可用，subagents/records 提示「当前没有可查看的会话」（非「当前会话不支持子智能体」）
+  const newChatReasons = byId({
+    hasTarget: true,
+    hasThread: false,
+    creating: true,
+    threadId: null,
+    projectId: "proj-1",
+    canCreateSide: false,
+    subagentsEnabled: false,
+    taskScopeSupported: false,
+    connected: true,
+  });
+  assert.equal(newChatReasons.changes, "");
+  assert.equal(newChatReasons.files, "");
+  assert.equal(newChatReasons.side, "当前会话不可创建侧边会话");
+  assert.equal(newChatReasons.subagents, "当前没有可查看的会话", "新建会话页 subagents 必须提示当前没有可查看的会话");
+  assert.equal(newChatReasons.records, "当前没有可查看的会话");
+  assert.equal(newChatReasons.terminal, "待接入");
+
+  // 2) 无项目无会话：changes/files 提示「请先选择项目或会话」
+  const emptyReasons = byId({ hasTarget: false, hasThread: false, creating: true, threadId: null, projectId: null });
+  assert.equal(emptyReasons.changes, "请先选择项目或会话");
+  assert.equal(emptyReasons.files, "请先选择项目或会话");
+
+  // 3) 关联视图（relatedViewKind 非空）：subagents 提示「当前没有可查看的会话」
+  const relatedReasons = byId({
+    hasTarget: true,
+    hasThread: true,
+    creating: false,
+    threadId: "t-1",
+    relatedViewKind: "side",
+    subagentsEnabled: true,
+  });
+  assert.equal(relatedReasons.subagents, "当前没有可查看的会话");
+
+  // 4) 子智能体能力等待中 / 离线未知 / 读取失败未知 / 明确不支持 / 支持
+  assert.equal(byId({ hasThread: true, threadId: "t-1", subagentsPending: true }).subagents, "正在读取会话能力");
+  assert.equal(byId({ hasThread: true, threadId: "t-1", subagentsCapabilityUnknown: true, connected: false }).subagents, "当前离线，子智能体能力待核对");
+  assert.equal(byId({ hasThread: true, threadId: "t-1", subagentsCapabilityUnknown: true, connected: true }).subagents, "会话读取失败，子智能体能力待核对");
+  assert.equal(byId({ hasThread: true, threadId: "t-1", subagentsEnabled: false }).subagents, "当前会话不支持子智能体");
+  assert.equal(byId({ hasThread: true, threadId: "t-1", subagentsEnabled: true, canCreateSide: true, taskScopeSupported: true }).subagents, "");
+
+  // 5) 源码接线：ReaderTabContentDispatcher 优先实时 launcherCapabilities，WorkspaceRootApp 传齐全部字段
+  const [dispatcherSrc, rootSrc] = await Promise.all([
+    readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/reader/ReaderTabContentDispatcher.tsx"), "utf8"),
+    readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8"),
+  ]);
+  assert.match(
+    dispatcherSrc,
+    /<LauncherTabView\s+capabilities=\{launcherCapabilities\s*\?\?\s*tab\.launcherData\}/,
+    "LauncherTabView 必须优先消费实时 launcherCapabilities，不被打开瞬间的静态 tab.launcherData 覆盖",
+  );
+  assert.match(
+    rootSrc,
+    /launcherCapabilities:[\s\S]{0,900}relatedViewKind[\s\S]{0,600}subagentsPending[\s\S]{0,200}subagentsCapabilityUnknown/,
+    "WorkspaceRootApp 必须向 launcherCapabilities 补传 relatedViewKind/subagentsPending/subagentsCapabilityUnknown",
+  );
 });

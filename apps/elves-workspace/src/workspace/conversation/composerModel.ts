@@ -15,7 +15,23 @@ import {
   isGemini4XhighModel,
   resolveSupportedReasoningEfforts,
 } from "../../pages/settings/settingsModel";
+import { assignCreationBackend, setCreationInstanceId, setCreationProject } from "../../protocol/composer/creation-state";
+import { creationLocationText, threadLocation } from "../../protocol/session/instances";
 import type { ComposerAttachmentRef, ConversationBackend, FileMentionChip, InlineQuoteChip, SkillChip, TopQuoteCard } from "./conversationCoreModel";
+import {
+  type DraftPersistenceAdapter,
+  type DraftPersistenceAdapterOptions,
+  type DraftPersistenceBacking,
+  type FailedInputRecoveryRecord,
+  NEW_CHAT_DRAFT_KEY,
+  type PersistedDraftRecord,
+  appendSmallInputRecoveryToStorage,
+  buildDraftContentFingerprint,
+  isDraftContentEmpty,
+  normalizeDraftGoalModeValue,
+  readSmallInputRecoveriesFromStorage,
+  removeSmallInputRecoveryFromStorage,
+} from "./composerModelHelpers";
 
 export {
   REASONING_EFFORT_FIELD_LABEL,
@@ -33,11 +49,9 @@ export {
 };
 
 export * from "./composerAutocompleteModel";
+export * from "./composerModelHelpers";
 
 /* ---------- 1. $new 单草稿槽、权限下拉枚举与模型/思考深度裁剪 ---------- */
-
-// 用户要求对齐 Codex App：新建会话使用全局单一草稿槽位 "$new"，切换项目或切换实例不拆分丢失草稿。
-export const NEW_CHAT_DRAFT_KEY = "$new";
 
 // 用户要求：输入区发送/停止按钮固定 28px 圆形（w-7 h-7 rounded-full），模型菜单宽 250–350px（默认 320px）。
 export const COMPOSER_SEND_BUTTON_SIZE_PX = 28;
@@ -343,68 +357,12 @@ export function formatTokenUsageSummary(metrics: SessionTokenUsageMetrics | null
 
 /* ---------- 2. 草稿与失败输入持久化适配器（IndexedDB / LocalStorage 抽象 + $new 单槽） ---------- */
 
-export interface PersistedDraftRecord {
-  readonly key: string;
-  readonly scope: string;
-  readonly text: string;
-  readonly fileMentions: readonly FileMentionChip[];
-  readonly skills: readonly SkillChip[];
-  readonly inlineQuotes: readonly InlineQuoteChip[];
-  readonly quotes: readonly TopQuoteCard[];
-  readonly attachments: readonly ComposerAttachmentRef[];
-  readonly goalMode: boolean;
-  readonly scheduledAtMs: number | null;
-  readonly queueInsertBeforeIds?: readonly string[] | null;
-  readonly updatedAtMs: number;
-}
-
-export interface FailedInputRecoveryRecord {
-  readonly id: string;
-  readonly key: string;
-  readonly scope: string;
-  readonly action: "sendMessage" | "editMessage" | "scheduleMessage" | "queuedWithdraw";
-  readonly reason?: string;
-  readonly draft: Omit<PersistedDraftRecord, "key" | "scope" | "updatedAtMs">;
-  readonly createdAtMs: number;
-}
-
-export interface DraftPersistenceBacking {
-  readonly get: (storageKey: string) => Promise<string | null> | string | null;
-  readonly set: (storageKey: string, value: string) => Promise<void> | void;
-  readonly remove: (storageKey: string) => Promise<void> | void;
-}
-
-export interface DraftPersistenceAdapter {
-  readonly resolveDraftKey: (threadId: string | null | undefined) => string;
-  readonly saveDraft: (
-    scope: string,
-    threadId: string | null | undefined,
-    draft: Omit<PersistedDraftRecord, "key" | "scope" | "updatedAtMs">,
-  ) => Promise<PersistedDraftRecord | null>;
-  readonly loadDraft: (scope: string, threadId: string | null | undefined) => Promise<PersistedDraftRecord | null>;
-  readonly deleteDraft: (scope: string, threadId: string | null | undefined) => Promise<void>;
-  readonly saveFailedRecovery: (record: Omit<FailedInputRecoveryRecord, "createdAtMs">) => Promise<FailedInputRecoveryRecord>;
-  readonly listFailedRecoveries: (scope: string, threadId?: string | null) => Promise<FailedInputRecoveryRecord[]>;
-  readonly removeFailedRecovery: (scope: string, recoveryId: string) => Promise<void>;
-}
-
-export function isDraftContentEmpty(
-  draft: Pick<PersistedDraftRecord, "text" | "fileMentions" | "skills" | "inlineQuotes" | "quotes" | "attachments" | "goalMode" | "scheduledAtMs">,
-): boolean {
-  return !(
-    draft.text.trim().length > 0 ||
-    draft.fileMentions.length > 0 ||
-    draft.skills.length > 0 ||
-    draft.inlineQuotes.length > 0 ||
-    draft.quotes.length > 0 ||
-    draft.attachments.length > 0 ||
-    draft.goalMode === true ||
-    (typeof draft.scheduledAtMs === "number" && draft.scheduledAtMs > 0)
-  );
-}
-
 /** 创建支持异步 IndexedDB / 同步 localStorage 后端的草稿与失败输入持久化适配器（新建会话强制归并至单一 $new 槽）。 */
-export function createDraftPersistenceAdapter(backing: DraftPersistenceBacking, namespace = "elves:drafts:v2"): DraftPersistenceAdapter {
+export function createDraftPersistenceAdapter(
+  backing: DraftPersistenceBacking,
+  namespace = "elves:drafts:v2",
+  options: DraftPersistenceAdapterOptions = {},
+): DraftPersistenceAdapter {
   const resolveDraftKey = (threadId: string | null | undefined): string => {
     const trimmed = typeof threadId === "string" ? threadId.trim() : "";
     if (!trimmed || trimmed === NEW_CHAT_DRAFT_KEY || trimmed.startsWith("$new:")) {
@@ -415,6 +373,8 @@ export function createDraftPersistenceAdapter(backing: DraftPersistenceBacking, 
 
   const draftStorageKey = (scope: string, key: string) => `${namespace}:draft:${scope || "default"}:${key}`;
   const recoveryStorageKey = (scope: string) => `${namespace}:recoveries:${scope || "default"}`;
+  const lastPersistedByStorageKey = new Map<string, { readonly fingerprint: string; readonly record: PersistedDraftRecord | null }>();
+  const EMPTY_DRAFT_FINGERPRINT = "__EMPTY__";
 
   const readRecoveries = async (scope: string): Promise<FailedInputRecoveryRecord[]> => {
     try {
@@ -427,38 +387,72 @@ export function createDraftPersistenceAdapter(backing: DraftPersistenceBacking, 
     }
   };
 
+  const isOwnedScope = (scope: string): boolean => {
+    // 按 6072e9be6 恢复（LP-0141）：旧位置 assets/harness/features/composer/draft-restore.js:203-212
+    // 若当前页 sessionStorage["elves-input-owner"] 已归属其他授权，禁止旧授权写回或删除草稿。
+    if (!options.sessionStorage) return true;
+    const owner = options.sessionStorage.getItem("elves-input-owner");
+    return !owner || owner === (scope || "default");
+  };
+
   return {
     resolveDraftKey,
     async saveDraft(scope, threadId, draft) {
+      if (!isOwnedScope(scope)) return null;
       const key = resolveDraftKey(threadId);
       const storageKey = draftStorageKey(scope, key);
-      if (isDraftContentEmpty(draft)) {
+      const empty = isDraftContentEmpty(draft);
+      const nextFingerprint = empty ? EMPTY_DRAFT_FINGERPRINT : buildDraftContentFingerprint(draft);
+      const cached = lastPersistedByStorageKey.get(storageKey);
+      if (cached && cached.fingerprint === nextFingerprint) {
+        return cached.record;
+      }
+      if (empty) {
+        // 按 6072e9be6 恢复（LP-0141 C2-0742）：旧位置 assets/harness/features/composer/drafts.js:414-431
+        // 切换或卸载时，本页从未加载/编辑过的空稿不得探查或删除另一同 scope 页面已持久化的新稿。
+        if (!cached) {
+          lastPersistedByStorageKey.set(storageKey, { fingerprint: EMPTY_DRAFT_FINGERPRINT, record: null });
+          return null;
+        }
         await backing.remove(storageKey);
+        lastPersistedByStorageKey.set(storageKey, { fingerprint: EMPTY_DRAFT_FINGERPRINT, record: null });
         return null;
       }
-      const record: PersistedDraftRecord = {
+      const normalizedGoalMode = normalizeDraftGoalModeValue(draft.goalMode);
+      const record = {
         ...draft,
+        goalMode: normalizedGoalMode,
         key,
         scope: scope || "default",
         updatedAtMs: Date.now(),
-      };
+      } as unknown as PersistedDraftRecord;
       await backing.set(storageKey, JSON.stringify(record));
+      lastPersistedByStorageKey.set(storageKey, { fingerprint: nextFingerprint, record });
       return record;
     },
     async loadDraft(scope, threadId) {
       const key = resolveDraftKey(threadId);
+      const storageKey = draftStorageKey(scope, key);
       try {
-        const raw = await backing.get(draftStorageKey(scope, key));
-        if (!raw) return null;
+        const raw = await backing.get(storageKey);
+        if (!raw) {
+          lastPersistedByStorageKey.set(storageKey, { fingerprint: EMPTY_DRAFT_FINGERPRINT, record: null });
+          return null;
+        }
         const parsed = JSON.parse(raw) as PersistedDraftRecord;
-        return parsed && typeof parsed.text === "string" ? parsed : null;
+        if (!parsed || typeof parsed.text !== "string") return null;
+        const fp = isDraftContentEmpty(parsed) ? EMPTY_DRAFT_FINGERPRINT : buildDraftContentFingerprint(parsed);
+        lastPersistedByStorageKey.set(storageKey, { fingerprint: fp, record: parsed });
+        return parsed;
       } catch {
         return null;
       }
     },
     async deleteDraft(scope, threadId) {
       const key = resolveDraftKey(threadId);
-      await backing.remove(draftStorageKey(scope, key));
+      const storageKey = draftStorageKey(scope, key);
+      await backing.remove(storageKey);
+      lastPersistedByStorageKey.set(storageKey, { fingerprint: EMPTY_DRAFT_FINGERPRINT, record: null });
     },
     async saveFailedRecovery(input) {
       const scope = input.scope || "default";
@@ -470,21 +464,105 @@ export function createDraftPersistenceAdapter(backing: DraftPersistenceBacking, 
         createdAtMs: Date.now(),
       };
       const next = [...list.filter(item => item.id !== record.id), record].slice(-20);
-      await backing.set(recoveryStorageKey(scope), JSON.stringify(next));
-      return record;
+      try {
+        await backing.set(recoveryStorageKey(scope), JSON.stringify(next));
+        return record;
+      } catch (error) {
+        if (options.sessionStorage) {
+          const fallback: FailedInputRecoveryRecord = { ...record, sessionRecovery: true };
+          const saved = appendSmallInputRecoveryToStorage(options.sessionStorage, fallback, options.getDeviceId?.() ?? "");
+          if (saved) return fallback;
+        }
+        throw error;
+      }
     },
     async listFailedRecoveries(scope, threadId) {
-      const list = await readRecoveries(scope || "default");
-      if (threadId === undefined) return list;
-      const targetKey = resolveDraftKey(threadId);
-      return list.filter(item => item.key === targetKey);
+      const normalizedScope = scope || "default";
+      const list = (await readRecoveries(normalizedScope)).filter(item => item.recoveryReason !== "queue-edit-ended");
+      const legacy = options.sessionStorage ? readSmallInputRecoveriesFromStorage(options.sessionStorage, normalizedScope, options.getDeviceId?.() ?? "") : [];
+      const targetKey = threadId === undefined ? undefined : resolveDraftKey(threadId);
+      const merged: FailedInputRecoveryRecord[] = targetKey === undefined ? [...list] : list.filter(item => item.key === targetKey);
+      if (legacy.length > 0) {
+        const seen = new Set(merged.map(item => item.id));
+        for (const item of legacy) {
+          if (seen.has(item.id) || item.recoveryReason === "queue-edit-ended") continue;
+          if (targetKey !== undefined && item.key !== targetKey) continue;
+          seen.add(item.id);
+          merged.push(item);
+        }
+      }
+      return merged;
     },
     async removeFailedRecovery(scope, recoveryId) {
       const normalizedScope = scope || "default";
+      if (options.sessionStorage) {
+        removeSmallInputRecoveryFromStorage(options.sessionStorage, recoveryId);
+      }
       const list = await readRecoveries(normalizedScope);
       const next = list.filter(item => item.id !== recoveryId);
       if (next.length === 0) await backing.remove(recoveryStorageKey(normalizedScope));
       else await backing.set(recoveryStorageKey(normalizedScope), JSON.stringify(next));
     },
   };
+}
+
+// 按 6072e9be6 恢复（LP-0324 / LP-0503）：将 React 新建会话目标实时同步至 protocol/composer/creation-state，保障慢回执 receiptInView 归属一致。
+export function syncProtocolCreationTarget(input: {
+  readonly projectId?: string | null;
+  readonly backend?: string | null;
+  readonly instanceId?: string | null;
+}): void {
+  setCreationProject(input.projectId ?? "");
+  assignCreationBackend(input.backend || "codex");
+  setCreationInstanceId(input.instanceId || "codex:local");
+}
+
+function readHeaderText(value: unknown): string {
+  return typeof value === "string" && value.trim() ? value.trim() : "";
+}
+
+// 按 6072e9be6 恢复（LP-0577）：旧位置 assets/harness/features/conversation/selection.js:450-456 & history.js:943-946
+// 切换至无缓存与摘要的会话时立即展示「正在打开会话」与「正在读取会话设置…」，待详情返回后更新为真实标题与位置。
+export function resolveSelectionHeaderText(input: {
+  readonly creating: boolean;
+  readonly selectedThreadId: string | null;
+  readonly thread: Readonly<Record<string, unknown>> | null | undefined;
+  readonly summary: Readonly<Record<string, unknown>> | null | undefined;
+  readonly activeInstanceId: string;
+  readonly instances: readonly unknown[];
+  readonly resolvedLocation?: string;
+}): { readonly title: string; readonly subtitle: string } {
+  if (input.creating) {
+    return {
+      title: "新建会话",
+      // 用户要求切换新建会话实例时即时更新顶部本机/WSL 创建说明，与 startNewChat 及 shell.js 保持同步。（LP-0503 按 6072e9be6 恢复）
+      subtitle: creationLocationText(input.activeInstanceId, input.instances),
+    };
+  }
+  if (!input.selectedThreadId) {
+    return { title: "会话", subtitle: "" };
+  }
+  const hasLoadedThread = Boolean(input.thread && input.thread.id === input.selectedThreadId);
+  const loadedTitle =
+    input.thread?.viewKind === "subagent"
+      ? readHeaderText(input.thread.agentName) || readHeaderText(input.thread.title) || "子代理"
+      : readHeaderText(input.thread?.title);
+  const title = loadedTitle || readHeaderText(input.summary?.title) || (hasLoadedThread ? "会话" : "正在打开会话");
+
+  const mergedMeta = input.thread
+    ? {
+        ...(input.summary ?? {}),
+        ...input.thread,
+        wslDistribution: readHeaderText(input.thread.wslDistribution) || readHeaderText(input.summary?.wslDistribution) || undefined,
+        instanceId: readHeaderText(input.thread.instanceId) || readHeaderText(input.summary?.instanceId) || undefined,
+        cwd: readHeaderText(input.thread.cwd) || readHeaderText(input.summary?.cwd) || undefined,
+      }
+    : (input.summary ?? null);
+  const location =
+    readHeaderText(input.resolvedLocation) ||
+    threadLocation(mergedMeta, input.instances) ||
+    readHeaderText(input.thread?.cwd) ||
+    readHeaderText(input.summary?.cwd);
+  const subtitle = location || (hasLoadedThread ? "" : "正在读取会话设置…");
+  return { title, subtitle };
 }

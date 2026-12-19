@@ -1,9 +1,13 @@
 // SharedVideoLightbox 播放与恢复状态机 Hook（方案 A/C、多线路切源、180ms 缓冲胶囊、15s 超时、前后台/关闭释放 Range）。
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { remoteMediaCandidates } from "../../../../../assets/harness/channels.js";
+import { loadVideoPoster } from "../../engines/markdown/mediaActions";
 import { isSafeImageSourceUrl, isSafeMediaStreamUrl } from "../reader/readerModels";
 import { MEDIA_LOAD_TIMEOUT_MS, VIDEO_PREVIEW_LOADING_DELAY_MS, registerActiveMediaCloser, releaseVideoElement } from "./activeMediaRegistry";
 import type { MediaPreviewDimensions, fitMediaPreview } from "./mediaPreviewDismiss";
+
+const REMOTE_VIDEO_ROUTE_PATTERN = /^\/api\/(?:videos\/[a-f0-9]{64}|input-files\/[0-9a-f-]{36}\/(?:[0-9]|1[0-5])\/video)$/u;
 
 export interface UseSharedVideoControllerOptions {
   readonly open: boolean;
@@ -20,15 +24,43 @@ export interface UseSharedVideoControllerOptions {
   readonly layoutHandleRef: React.RefObject<ReturnType<typeof fitMediaPreview> | null>;
 }
 
+const CHANNEL_MEDIA_TOKEN_PATTERN = /^[a-f0-9]{64}$/u;
+
+function isSecondaryChannelVideoUrl(trimmed: string): boolean {
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    if (!REMOTE_VIDEO_ROUTE_PATTERN.test(parsed.pathname)) return false;
+    const token = parsed.searchParams.get("channel_token") || "";
+    return CHANNEL_MEDIA_TOKEN_PATTERN.test(token);
+  } catch {
+    return false;
+  }
+}
+
 function isAllowedVideoSource(raw: string | undefined): boolean {
   if (!raw) return false;
   const trimmed = raw.trim();
   if (trimmed.startsWith("blob:")) return true;
-  return isSafeMediaStreamUrl(trimmed);
+  return isSafeMediaStreamUrl(trimmed) || isSecondaryChannelVideoUrl(trimmed);
 }
 
-function resolveSafeRoutes(providedCandidates: readonly string[] | undefined, src: string): string[] {
-  const rawList = providedCandidates && providedCandidates.length > 0 ? providedCandidates : src ? [src] : [];
+// 按 6072e9be6 恢复（LP-0387）：旧位置 assets/harness/attachments.js:480-520
+export function resolveSafeRoutes(
+  providedCandidates: readonly string[] | undefined,
+  src: string,
+  getRemoteCandidates: (path: string) => readonly string[] = remoteMediaCandidates,
+): string[] {
+  const trimmedSrc = String(src || "").trim();
+  let rawList: readonly string[];
+  if (providedCandidates && providedCandidates.length > 0) {
+    rawList = providedCandidates;
+  } else if (trimmedSrc && REMOTE_VIDEO_ROUTE_PATTERN.test(trimmedSrc)) {
+    const routes = getRemoteCandidates(trimmedSrc);
+    rawList = routes.length > 0 ? routes : [trimmedSrc];
+  } else {
+    rawList = trimmedSrc ? [trimmedSrc] : [];
+  }
   const seen = new Set<string>();
   const out: string[] = [];
   for (const item of rawList) {
@@ -79,22 +111,30 @@ function useSharedVideoLifecycle({
     const ownerDialog = videoRef.current?.closest?.("dialog") ?? null;
     const unregister = registerActiveMediaCloser(stopAndClose, ownerDialog);
     let coverImg: HTMLImageElement | null = null;
+    let posterHandle: ReturnType<typeof loadVideoPoster> | null = null;
     if (safePoster && typeof Image === "function") {
+      // 按 6072e9be6 恢复（LP-0387）：旧位置 assets/harness/attachments.js:485-500
       coverImg = new Image();
-      coverImg.onload = () => {
-        if (closedRef.current) return;
-        onPosterReady();
-        if (!dimensions && coverImg && coverImg.naturalWidth > 0 && coverImg.naturalHeight > 0) {
-          dimsRef.current = { width: coverImg.naturalWidth, height: coverImg.naturalHeight };
-          layoutHandleRef.current?.resize();
-        }
-      };
-      coverImg.onerror = () => {
-        if (closedRef.current) return;
-        onPosterFailed();
-        videoRef.current?.removeAttribute("poster");
-      };
-      coverImg.src = safePoster;
+      posterHandle = loadVideoPoster(
+        coverImg,
+        safePoster,
+        resolvedSrc => {
+          if (closedRef.current) return;
+          if (videoRef.current && resolvedSrc) {
+            videoRef.current.poster = resolvedSrc;
+          }
+          onPosterReady();
+          if (!dimensions && coverImg && coverImg.naturalWidth > 0 && coverImg.naturalHeight > 0) {
+            dimsRef.current = { width: coverImg.naturalWidth, height: coverImg.naturalHeight };
+            layoutHandleRef.current?.resize();
+          }
+        },
+        () => {
+          if (closedRef.current) return;
+          onPosterFailed();
+          videoRef.current?.removeAttribute("poster");
+        },
+      );
     }
 
     const handleVisibilityChange = () => {
@@ -107,6 +147,7 @@ function useSharedVideoLifecycle({
     return () => {
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       window.removeEventListener("pagehide", handlePageHide);
+      posterHandle?.dispose();
       if (coverImg) {
         coverImg.onload = null;
         coverImg.onerror = null;

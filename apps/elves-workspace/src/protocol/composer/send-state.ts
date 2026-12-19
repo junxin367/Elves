@@ -13,18 +13,25 @@ export function setSending(value?: any): any {
 }
 // 用户要求统一收敛三端“同步中…”并修复 AGY 已进入思考/回复后仍持续显示“同步中…”：
 // 只要目标会话已收到本轮非用户输出（思考/回复/工具），或会话详情已加载且处于执行中/本次直发消息已确认可见，
-// 即视为视图已同步到位，立即释放按钮并交给后台静默刷新，不阻塞停止生成与后续排队输入。
+// 即视为视图已同步到位，立即释放按钮并交给后台静默刷新，不阻塞停止生成与后续排队输入。（LP-0486 按 6072e9be6 恢复）
 export function sendSyncSatisfied(submission?: any, { creating = false, selectedId = null, thread = null, turns = null, active = false }: any = {}): any {
   const targetId: any = submission?.threadId || submission?.payload?.threadId || null;
   if (!targetId || creating || selectedId !== targetId) return false;
   const clientId: any = submission?.clientUserMessageId || submission?.payload?.clientUserMessageId || null;
   const turnId: any = submission?.turnId || null;
-  const turnList: any = turns && typeof turns.values === "function" ? [...turns.values()] : [];
+  const turnList: any = Array.isArray(turns) ? turns : turns && typeof turns.values === "function" ? [...turns.values()] : [];
   const matchesUserItem = (item: any) =>
     item?.type === "userMessage" &&
     !item.remotePendingInput &&
     (!clientId || [item.clientId, item.clientUserMessageId, item.serverClientUserMessageId, item.id].includes(clientId));
-  let targetTurn: any = turnId && turns && typeof turns.get === "function" ? turns.get(turnId) || null : null;
+  let targetTurn: any =
+    turnId && turns
+      ? typeof turns.get === "function"
+        ? turns.get(turnId) || null
+        : Array.isArray(turns)
+          ? turns.find((candidate: any) => candidate?.id === turnId) || null
+          : null
+      : null;
   if (!targetTurn && turnList.length) {
     for (let i: any = turnList.length - 1; i >= 0; i--) {
       const candidate: any = turnList[i];

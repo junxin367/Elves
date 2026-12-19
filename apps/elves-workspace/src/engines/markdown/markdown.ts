@@ -1224,7 +1224,7 @@ export interface LocalFileMenuOption {
 export interface LocalFileReferenceBindOptions {
   readonly openFile?: (path: string, line: number | null) => void | Promise<void>;
   readonly openBrowser?: (path: string, line: number | null) => void | Promise<void>;
-  readonly getMenuOptions?: (path: string, line: number | null) => readonly LocalFileMenuOption[];
+  readonly getMenuOptions?: (path: string, line: number | null, trigger?: HTMLAnchorElement | null) => readonly LocalFileMenuOption[];
   readonly openContextMenu?: (
     link: HTMLAnchorElement,
     path: string,
@@ -1239,9 +1239,41 @@ export interface LocalFileReferenceBindOptions {
   readonly allowDetached?: boolean;
 }
 
+export interface DeferredLocalFileMenuHost {
+  readonly isActive: () => boolean;
+  readonly getActiveTrigger: () => HTMLElement | null;
+  readonly isSubmenuOpen: () => boolean;
+  readonly open: (trigger: HTMLAnchorElement, options: readonly LocalFileMenuOption[], position: { x: number; y: number } | null) => boolean;
+  readonly update: (trigger: HTMLAnchorElement, options: readonly LocalFileMenuOption[]) => boolean;
+  readonly close: () => void;
+}
+
+export type DeferredLocalFileMenuDriver = (
+  link: HTMLAnchorElement,
+  path: string,
+  line: number | null,
+  position: { x: number; y: number } | null,
+  host: DeferredLocalFileMenuHost,
+  onOpened?: () => void,
+) => (() => void) | void;
+
+const deferredLocalFileMenuDrivers = new WeakMap<Function, DeferredLocalFileMenuDriver>();
+
+export function registerDeferredLocalFileMenuDriver(getMenuOptionsFn: Function | null | undefined, driver: DeferredLocalFileMenuDriver): void {
+  if (typeof getMenuOptionsFn === "function") {
+    deferredLocalFileMenuDrivers.set(getMenuOptionsFn, driver);
+  }
+}
+
+export function getDeferredLocalFileMenuDriver(getMenuOptionsFn: Function | null | undefined): DeferredLocalFileMenuDriver | null {
+  return typeof getMenuOptionsFn === "function" ? (deferredLocalFileMenuDrivers.get(getMenuOptionsFn) ?? null) : null;
+}
+
 let activeLocalFileMenuCloser: (() => void) | null = null;
 let localFileMenuTrigger: HTMLAnchorElement | null = null;
 let cancelPendingLocalFileMenu: (() => void) | null = null;
+// 按 6072e9be6 恢复（LP-0303 / LP-0152）：通过 WeakMap 维护已绑定链接的最新选项，重复绑定时刷新 openContextMenu / openFile 回调而不叠加监听器。
+const boundLocalFileReferenceOptions = new WeakMap<HTMLAnchorElement, LocalFileReferenceBindOptions>();
 
 function closeLocalFileMenu(): void {
   cancelPendingLocalFileMenu?.();
@@ -1251,69 +1283,226 @@ function closeLocalFileMenu(): void {
   localFileMenuTrigger = null;
 }
 
-// 统一轻量长按手势绑定（保留旧 ui/dom.js::bindLongPressPointerGesture 行为，供本地文件链接触摸长按弹出右键菜单）。
-function bindLongPressGesture(
+export interface LongPressPointerEventLike {
+  readonly pointerId: number;
+  readonly clientX: number;
+  readonly clientY: number;
+  readonly button: number;
+  readonly isPrimary?: boolean;
+  readonly pointerType?: string;
+  readonly currentTarget?: unknown;
+  readonly preventDefault: () => void;
+  readonly stopPropagation?: () => void;
+  readonly stopImmediatePropagation?: () => void;
+  readonly nativeEvent?: { readonly stopImmediatePropagation?: () => void };
+}
+
+export interface LongPressPointerControllerOptions<TEvent extends LongPressPointerEventLike = LongPressPointerEventLike> {
+  readonly onLongPress?: (detail: { x: number; y: number; event: TEvent }) => void;
+  readonly onPressStart?: ((event: TEvent) => void) | null;
+  readonly onSecondaryPointerDown?: ((event: TEvent) => void) | null;
+  readonly canTrigger?: (event: TEvent) => boolean;
+  readonly canOpen?: () => boolean;
+  readonly activePressCleanups?: Set<() => void> | null;
+  readonly cancelOnScroll?: boolean;
+  readonly suppressClickOnCancel?: boolean;
+  readonly delayMs?: number;
+  readonly moveThresholdPx?: number;
+  readonly suppressClickMs?: number;
+  readonly onSuppressClick?: ((untilMs: number) => void) | null;
+  readonly onClearSuppressClick?: (() => void) | null;
+}
+
+export interface LongPressPointerController<TEvent extends LongPressPointerEventLike = LongPressPointerEventLike> {
+  readonly handlePointerDown: (event: TEvent) => void;
+  readonly handlePointerMove: (event: TEvent) => void;
+  readonly handlePointerUp: (event: TEvent) => void;
+  readonly handlePointerCancel: () => void;
+  readonly cancel: (suppressClick?: boolean) => void;
+  readonly wasRecentlyOpened: (windowMs?: number) => boolean;
+}
+
+// 按 6072e9be6 恢复（LP-0810）：旧位置 assets/harness/ui/dom.js:98-191。
+// 统一长按指针手势内核（500ms 定时触发、10px 欧氏位移取消、捕获期滚动取消、canOpen 失活/隐藏拦截、
+// pointerup 已打开时阻断默认与 stopImmediatePropagation、1200ms 防误触点击抑制与 800ms 合成 contextmenu 去重），
+// 供正文文件引用链接（bindLongPressPointerGesture）与工作区列表行（createWorkspaceRowContextGesture）共用，消除重复实现。
+export function createLongPressPointerController<TEvent extends LongPressPointerEventLike = LongPressPointerEventLike>({
+  onLongPress,
+  onPressStart = null,
+  onSecondaryPointerDown = null,
+  canTrigger = event => event.isPrimary !== false && event.button === 0,
+  canOpen = () => true,
+  activePressCleanups = null,
+  cancelOnScroll = false,
+  suppressClickOnCancel = false,
+  delayMs = 500,
+  moveThresholdPx = 10,
+  suppressClickMs = 1200,
+  onSuppressClick = null,
+  onClearSuppressClick = null,
+}: LongPressPointerControllerOptions<TEvent> = {}): LongPressPointerController<TEvent> {
+  let press: {
+    pointerId: number;
+    x: number;
+    y: number;
+    opened: boolean;
+    controller: AbortController | null;
+    scrollCleanup: (() => void) | null;
+    cleanup: () => void;
+    timer: ReturnType<typeof setTimeout>;
+  } | null = null;
+  let lastLongPressOpenedAt = 0;
+
+  const cancel = (suppressClick = false) => {
+    if (!press) return;
+    clearTimeout(press.timer);
+    press.controller?.abort();
+    press.scrollCleanup?.();
+    activePressCleanups?.delete(press.cleanup);
+    if (suppressClick || press.opened) {
+      onSuppressClick?.(Date.now() + suppressClickMs);
+    }
+    press = null;
+  };
+
+  return {
+    handlePointerDown(event) {
+      if (event.button === 2) {
+        onSecondaryPointerDown?.(event);
+        return;
+      }
+      if (!canTrigger(event)) return;
+      cancel(false);
+      // 新的主动点击可以立即打开目标；长按结束后的合成 click 没有新的 pointerdown，仍须抑制。
+      onClearSuppressClick?.();
+      onPressStart?.(event);
+      const controller = cancelOnScroll && typeof AbortController === "function" ? new AbortController() : null;
+      const cleanup = () => cancel(false);
+      const current: NonNullable<typeof press> = {
+        pointerId: event.pointerId,
+        x: event.clientX,
+        y: event.clientY,
+        opened: false,
+        controller,
+        scrollCleanup: null,
+        cleanup,
+        timer: setTimeout(() => {
+          if (press !== current) return;
+          if (!canOpen()) {
+            cancel(false);
+            return;
+          }
+          current.opened = true;
+          lastLongPressOpenedAt = Date.now();
+          onSuppressClick?.(lastLongPressOpenedAt + suppressClickMs);
+          onLongPress?.({ x: current.x, y: current.y, event });
+        }, delayMs),
+      };
+      if (cancelOnScroll && typeof window !== "undefined" && typeof window.addEventListener === "function") {
+        const onScroll = () => {
+          if (!current.opened || !canOpen()) cancel(false);
+        };
+        if (controller) {
+          window.addEventListener("scroll", onScroll, { capture: true, signal: controller.signal });
+        } else {
+          window.addEventListener("scroll", onScroll, { capture: true });
+          current.scrollCleanup = () => window.removeEventListener("scroll", onScroll, true);
+        }
+      }
+      press = current;
+      activePressCleanups?.add(cleanup);
+    },
+    handlePointerMove(event) {
+      if (press && event.pointerId === press.pointerId && Math.hypot(event.clientX - press.x, event.clientY - press.y) > moveThresholdPx) {
+        cancel(suppressClickOnCancel);
+      }
+    },
+    handlePointerUp(event) {
+      if (!press || event.pointerId !== press.pointerId) return;
+      if (press.opened) {
+        event.preventDefault();
+        event.stopImmediatePropagation?.();
+        event.nativeEvent?.stopImmediatePropagation?.();
+      }
+      cancel(press.opened);
+    },
+    handlePointerCancel() {
+      cancel(suppressClickOnCancel);
+    },
+    cancel,
+    wasRecentlyOpened(windowMs = 800) {
+      return Boolean(press?.opened) || (lastLongPressOpenedAt > 0 && Date.now() - lastLongPressOpenedAt < windowMs);
+    },
+  };
+}
+
+export interface LongPressPointerGestureOptions {
+  readonly suppressedUntilKey?: string;
+  readonly onLongPress?: (detail: { x: number; y: number; event: PointerEvent }) => void;
+  readonly onPressStart?: ((event: PointerEvent) => void) | null;
+  readonly onSecondaryPointerDown?: ((event: PointerEvent) => void) | null;
+  readonly canTrigger?: (event: PointerEvent) => boolean;
+  readonly canOpen?: () => boolean;
+  readonly activePressCleanups?: Set<() => void> | null;
+  readonly cancelOnScroll?: boolean;
+  readonly suppressClickOnCancel?: boolean;
+  readonly delayMs?: number;
+  readonly moveThresholdPx?: number;
+  readonly suppressClickMs?: number;
+}
+
+// 按 6072e9be6 恢复（LP-0132 / LP-0135 / LP-0152 / LP-0810）：旧位置 assets/harness/ui/dom.js:98-191。
+// 绑定触摸/笔或主指针的长按手势（500ms 定时触发、10px 欧氏位移取消、pointerup 已打开时阻断默认点击与同级监听、
+// 1200ms 防误触点击抑制、800ms 合成 contextmenu 去重），供工作区列表行与正文文件引用链接共用。
+export function bindLongPressPointerGesture(
   target: HTMLElement,
   {
     suppressedUntilKey,
-    onSecondaryPointerDown,
-    onPressStart,
-    suppressClickOnCancel = false,
     onLongPress,
-  }: {
-    suppressedUntilKey: string;
-    onSecondaryPointerDown?: (event: PointerEvent) => void;
-    onPressStart?: (event: PointerEvent) => void;
-    suppressClickOnCancel?: boolean;
-    onLongPress: (detail: { x: number; y: number; event: PointerEvent }) => void;
-  },
+    onPressStart = null,
+    onSecondaryPointerDown = null,
+    canTrigger = event => event.isPrimary !== false && event.button === 0,
+    canOpen = () => Boolean(target?.isConnected),
+    activePressCleanups = null,
+    cancelOnScroll = false,
+    suppressClickOnCancel = false,
+    delayMs = 500,
+    moveThresholdPx = 10,
+    suppressClickMs = 1200,
+  }: LongPressPointerGestureOptions = {},
 ) {
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  let pointerId: number | null = null;
-  let startX = 0;
-  let startY = 0;
-  let lastOpenedAt = 0;
-
-  const cancel = (suppressClick = false) => {
-    if (timer !== null) {
-      clearTimeout(timer);
-      timer = null;
-    }
-    pointerId = null;
-    if (suppressClick && suppressClickOnCancel) {
-      target.dataset[suppressedUntilKey] = String(Date.now() + 450);
-    }
-  };
-
-  target.addEventListener("pointerdown", event => {
-    if (event.button === 2) {
-      onSecondaryPointerDown?.(event);
-      return;
-    }
-    onPressStart?.(event);
-    if (event.pointerType !== "touch" && event.pointerType !== "pen") return;
-    cancel(false);
-    pointerId = event.pointerId;
-    startX = event.clientX;
-    startY = event.clientY;
-    timer = setTimeout(() => {
-      timer = null;
-      lastOpenedAt = Date.now();
-      target.dataset[suppressedUntilKey] = String(lastOpenedAt + 450);
-      onLongPress({ x: startX, y: startY, event });
-    }, 450);
+  const controller = createLongPressPointerController<PointerEvent>({
+    onLongPress,
+    onPressStart,
+    onSecondaryPointerDown,
+    canTrigger,
+    canOpen,
+    activePressCleanups,
+    cancelOnScroll,
+    suppressClickOnCancel,
+    delayMs,
+    moveThresholdPx,
+    suppressClickMs,
+    onSuppressClick: untilMs => {
+      if (suppressedUntilKey && target?.dataset) {
+        target.dataset[suppressedUntilKey] = String(untilMs);
+      }
+    },
+    onClearSuppressClick: () => {
+      if (suppressedUntilKey && target?.dataset) {
+        delete target.dataset[suppressedUntilKey];
+      }
+    },
   });
 
-  target.addEventListener("pointermove", event => {
-    if (pointerId == null || event.pointerId !== pointerId) return;
-    if (Math.hypot(event.clientX - startX, event.clientY - startY) > 10) cancel(false);
-  });
-  target.addEventListener("pointerup", () => cancel(false));
-  target.addEventListener("pointercancel", () => cancel(false));
+  target.addEventListener("pointerdown", controller.handlePointerDown);
+  target.addEventListener("pointermove", controller.handlePointerMove);
+  target.addEventListener("pointerup", controller.handlePointerUp);
+  target.addEventListener("pointercancel", controller.handlePointerCancel);
 
   return {
-    cancel,
-    wasRecentlyOpened: () => Date.now() - lastOpenedAt < 450,
+    cancel: controller.cancel,
+    wasRecentlyOpened: controller.wasRecentlyOpened,
   };
 }
 
@@ -1336,8 +1525,9 @@ function showLocalFileMenu(link: HTMLAnchorElement, position: { x: number; y: nu
       }) || null;
     return;
   }
+  // 按 6072e9be6 恢复（LP-0297）：透传触发器节点 link，确保兜底阶段识别 data-file-mention-dir="true" 目录标记。
   const menuOptions: readonly LocalFileMenuOption[] = getMenuOptions
-    ? getMenuOptions(path, line)
+    ? getMenuOptions(path, line, link)
     : [
         { value: "openFile", label: "文件", icon: "folder", disabled: typeof openFile !== "function", action: () => openFile?.(path, line) },
         {
@@ -1370,12 +1560,51 @@ function resolveLocalFileLinkReference(link: Element | null, rawPath: string | u
   return localFileReference(rawPath, true, allowFilename, { decode: false });
 }
 
+function createLocalFileDocumentIcon(): HTMLSpanElement | null {
+  if (typeof document === "undefined" || typeof document.createElement !== "function") return null;
+  const node = document.createElement("span");
+  node.className = "ui-icon inline-flex h-[1em] w-[1em] shrink-0 items-center justify-center align-[-0.125em] me-[0.25em]";
+  node.setAttribute("aria-hidden", "true");
+  node.dataset.icon = "document";
+  const svgNS = "http://www.w3.org/2000/svg";
+  if (typeof document.createElementNS === "function" && typeof node.appendChild === "function") {
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", "1em");
+    svg.setAttribute("height", "1em");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.6");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    const outline = document.createElementNS(svgNS, "path");
+    outline.setAttribute("d", "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z");
+    const fold = document.createElementNS(svgNS, "path");
+    fold.setAttribute("d", "M14 2v6h6");
+    svg.appendChild(outline);
+    svg.appendChild(fold);
+    node.appendChild(svg);
+  } else {
+    node.innerHTML =
+      '<svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/></svg>';
+  }
+  return node;
+}
+
 function bindSingleLocalFileReference(link: HTMLAnchorElement, options: LocalFileReferenceBindOptions = {}): boolean {
-  const { openFile, getMenuOptions, prefetchContextMenu, allowFilename = false } = options;
+  const { allowFilename = false } = options;
   // 同时拦住缓存或其他渲染入口留下的纯文件名，不能只依赖 Markdown 新渲染结果。
   if (!link || !resolveLocalFileLinkReference(link, link.dataset?.localFilePath, allowFilename)) return false;
+  boundLocalFileReferenceOptions.set(link, options);
   if (link.dataset.localFileMenuBound === "true") return false;
   link.dataset.localFileMenuBound = "true";
+  const latestOptions = (): LocalFileReferenceBindOptions => boundLocalFileReferenceOptions.get(link) ?? options;
+  // 正文使用现有文档图标，清洗后再插入；文件预览文档内的链接沿用原样式。（LP-0298 / LP-0754 按 6072e9be6 恢复：assets/harness/markdown.js:1192）
+  if (link.classList?.contains?.("message-file-reference") && typeof link.prepend === "function") {
+    const existingIcon = link.querySelector?.(":scope > .ui-icon[data-icon='document']");
+    const docIcon = existingIcon ? null : createLocalFileDocumentIcon();
+    if (docIcon) link.prepend(docIcon);
+  }
   let hoverPrefetchTimer: ReturnType<typeof setTimeout> | null = null;
   const clearHoverPrefetch = () => {
     if (hoverPrefetchTimer !== null) {
@@ -1387,12 +1616,14 @@ function bindSingleLocalFileReference(link: HTMLAnchorElement, options: LocalFil
   // 鼠标短暂停留（60ms 防抖）、右键按下（button===2）或触摸长按开始时提前静默预热 file-capabilities，
   // 让 contextmenu / 长按触发时直接命中缓存并同步渲染含「引用」的完整菜单。
   const triggerPrefetch = () => {
-    if (typeof prefetchContextMenu !== "function" || !link.isConnected) return;
-    const reference = resolveLocalFileLinkReference(link, link.dataset.localFilePath, allowFilename);
-    if (reference) void prefetchContextMenu(reference.path);
+    const currentOpts = latestOptions();
+    if (typeof currentOpts.prefetchContextMenu !== "function" || !link.isConnected) return;
+    const reference = resolveLocalFileLinkReference(link, link.dataset.localFilePath, currentOpts.allowFilename ?? false);
+    if (reference) void currentOpts.prefetchContextMenu(reference.path);
   };
   link.addEventListener("pointerenter", event => {
-    if (event.pointerType !== "mouse" || typeof prefetchContextMenu !== "function") return;
+    const currentOpts = latestOptions();
+    if (event.pointerType !== "mouse" || typeof currentOpts.prefetchContextMenu !== "function") return;
     clearHoverPrefetch();
     hoverPrefetchTimer = setTimeout(() => {
       hoverPrefetchTimer = null;
@@ -1400,7 +1631,7 @@ function bindSingleLocalFileReference(link: HTMLAnchorElement, options: LocalFil
     }, 60);
   });
   link.addEventListener("pointerleave", clearHoverPrefetch);
-  const longPress = bindLongPressGesture(link, {
+  const longPress = bindLongPressPointerGesture(link, {
     suppressedUntilKey: "localFileClickSuppressedUntil",
     onSecondaryPointerDown() {
       clearHoverPrefetch();
@@ -1414,7 +1645,7 @@ function bindSingleLocalFileReference(link: HTMLAnchorElement, options: LocalFil
     suppressClickOnCancel: true,
     onLongPress({ x, y, event }) {
       event.preventDefault();
-      showLocalFileMenu(link, { x, y }, options);
+      showLocalFileMenu(link, { x, y }, latestOptions());
     },
   });
   link.addEventListener("contextmenu", event => {
@@ -1442,7 +1673,7 @@ function bindSingleLocalFileReference(link: HTMLAnchorElement, options: LocalFil
     const touchOrPen = (pointerEvent.pointerType === "touch" || pointerEvent.pointerType === "pen") && hasPoint;
     const keyboardTrigger = !touchOrPen && (event.button === -1 || pointerEvent.pointerType === "" || pointerEvent.pointerId === -1 || !hasPoint);
     const position = keyboardTrigger ? null : { x: event.clientX, y: event.clientY };
-    showLocalFileMenu(link, position, options);
+    showLocalFileMenu(link, position, latestOptions());
   });
   link.addEventListener("keydown", event => {
     if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
@@ -1450,7 +1681,7 @@ function bindSingleLocalFileReference(link: HTMLAnchorElement, options: LocalFil
     event.stopPropagation();
     longPress.cancel(true);
     // 键盘触发文件菜单传 position=null，让弹层按链接锚点自动定位并在 Esc/执行后保留键盘回焦。
-    showLocalFileMenu(link, null, options);
+    showLocalFileMenu(link, null, latestOptions());
   });
   link.addEventListener("click", event => {
     if (event.button > 0) return;
@@ -1463,24 +1694,23 @@ function bindSingleLocalFileReference(link: HTMLAnchorElement, options: LocalFil
     }
     event.preventDefault();
     event.stopImmediatePropagation();
-    const reference = resolveLocalFileLinkReference(link, link.dataset.localFilePath, allowFilename);
+    const currentOpts = latestOptions();
+    const reference = resolveLocalFileLinkReference(link, link.dataset.localFilePath, currentOpts.allowFilename ?? false);
     if (!reference) return;
     closeLocalFileMenu();
     const line = Number(link.dataset.localFileLine) || reference.line || null;
-    try {
-      // 用户要求（UI-005 方案 A）：能触发文件右键菜单的引用左键始终尝试“打开文件”；
-      // 若右键菜单返回了 openFile 项，复用其动作与禁用、会话和授权校验；
-      // 若 openFile 仅因格式不可预览被右键菜单隐藏（且菜单非全禁用/归属失效），仍回调 openFile 进入文件页展示“暂不支持预览此文件”提示，避免左键点死。
-      if (getMenuOptions) {
-        const items = getMenuOptions(reference.path, line) || [];
-        const option = items.find(item => item.value === "openFile");
-        if (option) {
-          if (!option.disabled) void option.action?.();
-        } else if (typeof openFile === "function" && items.some(item => !item.disabled)) {
-          void openFile(reference.path, line);
-        }
-      } else void openFile?.(reference.path, line);
-    } catch {}
+    // 用户要求（UI-005 方案 A）：能触发文件右键菜单的引用左键始终尝试“打开文件”；
+    // 若右键菜单返回了 openFile 项，复用其动作与禁用、会话和授权校验；
+    // 若 openFile 仅因格式不可预览被右键菜单隐藏（且菜单非全禁用/归属失效），仍回调 openFile 进入文件页展示“暂不支持预览此文件”提示，避免左键点死。（LP-0303 按 6072e9be6 恢复）
+    if (currentOpts.getMenuOptions) {
+      const items = currentOpts.getMenuOptions(reference.path, line, link) || [];
+      const option = items.find(item => item.value === "openFile");
+      if (option) {
+        if (!option.disabled) void option.action?.();
+      } else if (typeof currentOpts.openFile === "function" && items.some(item => !item.disabled)) {
+        void currentOpts.openFile(reference.path, line);
+      }
+    } else void currentOpts.openFile?.(reference.path, line);
   });
   return true;
 }
@@ -1626,4 +1856,146 @@ export function settlePendingFileReference(
     element.replaceWith(document.createTextNode(element.textContent || ""));
   }
   return true;
+}
+
+export interface PendingFileReferencesResolveOptions {
+  readonly canVerifyPaths?: () => boolean;
+  readonly isOwnerReady?: () => boolean;
+  readonly getOwnerKey?: () => string | null;
+  readonly ownsKey?: (ownerKey: string | null) => boolean;
+  readonly peekPathExists?: (path: string, options?: { readonly includeDirectories?: boolean }) => ImplicitFileVerdict;
+  readonly probePaths?: (paths: readonly string[], options?: { readonly includeKinds?: boolean }) => Promise<Map<string, ImplicitFileVerdict> | null>;
+  readonly bindOptions?: LocalFileReferenceBindOptions;
+  readonly onSettled?: (settledCount: number) => void;
+}
+
+export interface ImplicitFileRefProberLike {
+  readonly canVerifyPaths?: () => boolean;
+  readonly isOwnerReady?: () => boolean;
+  readonly getOwnerKey?: () => string | null;
+  readonly ownsKey?: (ownerKey: string | null) => boolean;
+  readonly peekPathExists?: (path: string, options?: { readonly includeDirectories?: boolean }) => ImplicitFileVerdict;
+  readonly resolveImplicitFileRef?: (path: string, options?: { readonly includeDirectories?: boolean }) => ImplicitFileVerdict;
+  readonly probePaths?: (paths: readonly string[], options?: { readonly includeKinds?: boolean }) => Promise<Map<string, ImplicitFileVerdict> | null>;
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0610）：旧位置 assets/harness/features/local-files.js:250-450。
+ * 将 workspacePathsExist 能力门控与双桶批量探活器（localFileMenuController）适配为 resolvePendingFileReferencesInRoot 选项。
+ */
+export function createImplicitFileRefResolveOptions(
+  prober: ImplicitFileRefProberLike | null | undefined,
+  extra: {
+    readonly bindOptions?: LocalFileReferenceBindOptions;
+    readonly isDisposed?: () => boolean;
+    readonly onSettled?: (settledCount: number) => void;
+  } = {},
+): PendingFileReferencesResolveOptions {
+  const peekFn = prober?.peekPathExists ?? prober?.resolveImplicitFileRef;
+  return {
+    canVerifyPaths: prober?.canVerifyPaths ? () => prober.canVerifyPaths!() === true : undefined,
+    isOwnerReady: prober?.isOwnerReady,
+    getOwnerKey: prober?.getOwnerKey,
+    ownsKey: key => {
+      if (extra.isDisposed?.()) return false;
+      return prober?.ownsKey ? prober.ownsKey(key) : true;
+    },
+    peekPathExists: peekFn ? (filePath, options) => peekFn.call(prober, filePath, options) : undefined,
+    probePaths: prober?.probePaths ? (paths, options) => prober.probePaths!.call(prober, paths, options) : undefined,
+    bindOptions: extra.bindOptions,
+    onSettled: extra.onSettled,
+  };
+}
+
+function isSettledImplicitFileVerdict(verdict: ImplicitFileVerdict | undefined): verdict is boolean | { readonly exists?: boolean; readonly kind?: string } {
+  if (typeof verdict === "boolean") return true;
+  return verdict !== null && typeof verdict === "object" && typeof verdict.exists === "boolean";
+}
+
+function normalizeOrdinaryImplicitVerdict(verdict: ImplicitFileVerdict | undefined): ImplicitFileVerdict {
+  if (verdict !== null && typeof verdict === "object") {
+    return verdict.exists === true && verdict.kind !== "directory";
+  }
+  return verdict ?? null;
+}
+
+// 按 6072e9be6 恢复（LP-0303）：旧位置 assets/harness/features/messages/media.js:515-613；
+// 对容器内待校验隐式文件路径与 @path 提及执行同步缓存直定 + 异步双桶（withDirs / fileOnly）批量探活与原位定态升级，
+// 跳过流式活跃块（[data-streaming-active-block='true']）并校验会话归属防跨会话串台。
+export async function resolvePendingFileReferencesInRoot(root: ParentNode | null, options: PendingFileReferencesResolveOptions | null = null): Promise<number> {
+  if (!root?.querySelectorAll || !root.querySelector?.("[data-pending-file-path]")) return 0;
+  if (options?.canVerifyPaths && !options.canVerifyPaths()) return 0;
+  if (options?.isOwnerReady && !options.isOwnerReady()) return 0;
+  const pendingNodes = [...root.querySelectorAll<HTMLElement>("[data-pending-file-path]")].filter(el => !el.closest?.("[data-streaming-active-block='true']"));
+  if (!pendingNodes.length) return 0;
+
+  const capturedOwnerKey = options?.getOwnerKey?.() ?? null;
+  const bindOpts = options?.bindOptions ?? {};
+  const mentionNodes: HTMLElement[] = [];
+  const mentionPaths = new Set<string>();
+  const ordinaryNodes: HTMLElement[] = [];
+  const ordinaryPaths = new Set<string>();
+  let settledCount = 0;
+
+  for (const el of pendingNodes) {
+    const path = el.dataset?.pendingFilePath || "";
+    if (!path) continue;
+    const isMention = el.dataset?.pendingFileMention === "true";
+    // 严格拆分两桶探活与缓存：@ 提及走 withDirs（includeDirectories: true），
+    // 普通隐式路径走 fileOnly（includeDirectories: false），恢复 harness_roots 与工作区外绝对路径探测。（LP-0303 按 6072e9be6 恢复）
+    const cached = options?.peekPathExists?.(path, { includeDirectories: isMention });
+    if (isSettledImplicitFileVerdict(cached)) {
+      const verdict = isMention ? cached : normalizeOrdinaryImplicitVerdict(cached);
+      if (settlePendingFileReference(el, verdict, { ...bindOpts, allowDetached: true })) {
+        settledCount += 1;
+      }
+    } else if (isMention) {
+      mentionNodes.push(el);
+      mentionPaths.add(path);
+    } else {
+      ordinaryNodes.push(el);
+      ordinaryPaths.add(path);
+    }
+  }
+
+  if (settledCount > 0) {
+    options?.onSettled?.(settledCount);
+  }
+  if ((!mentionPaths.size && !ordinaryPaths.size) || typeof options?.probePaths !== "function") {
+    return settledCount;
+  }
+
+  const mentionProbe = mentionPaths.size ? options.probePaths([...mentionPaths], { includeKinds: true }) : Promise.resolve(null);
+  const ordinaryProbe = ordinaryPaths.size ? options.probePaths([...ordinaryPaths]) : Promise.resolve(null);
+  const [mentionResults, ordinaryResults] = await Promise.all([mentionProbe, ordinaryProbe]);
+
+  if (capturedOwnerKey && typeof options.ownsKey === "function" && !options.ownsKey(capturedOwnerKey)) {
+    return settledCount;
+  }
+
+  let asyncSettled = 0;
+  if (mentionNodes.length && mentionResults instanceof Map && mentionResults.size) {
+    for (const el of mentionNodes) {
+      if (el.closest?.("[data-streaming-active-block='true']")) continue;
+      const verdict = mentionResults.get(el.dataset?.pendingFilePath || "");
+      if (isSettledImplicitFileVerdict(verdict) && settlePendingFileReference(el, verdict, bindOpts)) {
+        asyncSettled += 1;
+      }
+    }
+  }
+  if (ordinaryNodes.length && ordinaryResults instanceof Map && ordinaryResults.size) {
+    for (const el of ordinaryNodes) {
+      if (el.closest?.("[data-streaming-active-block='true']")) continue;
+      const raw = ordinaryResults.get(el.dataset?.pendingFilePath || "");
+      const verdict = normalizeOrdinaryImplicitVerdict(raw);
+      if (isSettledImplicitFileVerdict(verdict) && settlePendingFileReference(el, verdict, bindOpts)) {
+        asyncSettled += 1;
+      }
+    }
+  }
+  if (asyncSettled > 0) {
+    settledCount += asyncSettled;
+    options.onSettled?.(asyncSettled);
+  }
+  return settledCount;
 }

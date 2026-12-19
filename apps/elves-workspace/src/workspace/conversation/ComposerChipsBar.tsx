@@ -1,7 +1,67 @@
 import { Button, Icon, type IconName, PopoverContent, PopoverRoot, PopoverTrigger, cn } from "@elves/ui";
-import { useState } from "react";
+import { type KeyboardEvent, useEffect, useState } from "react";
+import { getSidebar } from "../../protocol/core/state";
+import { ComposerHoverTooltip } from "./ComposerToolbarMenus";
 import { quoteDisplayLabel, quoteIconName } from "./composerFileMentions";
 import type { FileMentionChip, InlineQuoteChip, SkillChip, TopQuoteCard } from "./conversationCoreModel";
+
+/**
+ * 按 6072e9be6 恢复（LP-0655）：旧位置 assets/harness/features/quotes/render.js:513-524。
+ * 审批/问答展开紧凑态顶部引用汇总文案：单条显示「已引用：<摘录/文件名>」，多条显示「已引用 N 处内容」。
+ */
+export function formatCompactQuotesSummaryLabel(quotes: readonly TopQuoteCard[]): string {
+  if (quotes.length === 1 && quotes[0]) {
+    return `已引用：${quoteDisplayLabel(quotes[0])}`;
+  }
+  return `已引用 ${quotes.length} 处内容`;
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0655）：旧位置 assets/harness/features/quotes/render.js:567-579。
+ * 防止 Enter/Space 聚焦移除按钮时意外冒泡提交外层表单（OPT-010 联动约束），未禁用时同步关闭对应预览浮层并移除引用。
+ */
+export function handleQuoteRemoveKeyDown(
+  event: Pick<KeyboardEvent<HTMLButtonElement>, "key" | "preventDefault" | "stopPropagation">,
+  options: {
+    readonly disabled: boolean;
+    readonly onClosePreview: () => void;
+    readonly onRemove: () => void;
+  },
+): boolean {
+  if (event.key !== "Enter" && event.key !== " ") return false;
+  event.preventDefault();
+  event.stopPropagation();
+  if (!options.disabled) {
+    options.onClosePreview();
+    options.onRemove();
+  }
+  return true;
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0654）：旧位置 assets/harness/features/quotes/render.js:306-311。
+ * 拼接引用预览头部的路径副标题（含跨项目来源项目名与可选行号区间）。
+ */
+export function formatQuotePreviewSubPath(
+  quote: Pick<TopQuoteCard, "sourcePath" | "sourceProjectId" | "lineRange">,
+  resolveProjectName?: (projectId: string) => string,
+): string {
+  const path = quote.sourcePath || "";
+  if (!path) return "";
+  const projName = quote.sourceProjectId ? (resolveProjectName?.(quote.sourceProjectId) ?? "") : "";
+  const basePath = projName ? `${projName} · ${path}` : path;
+  return quote.lineRange ? `${basePath}:${quote.lineRange}` : basePath;
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0654）：旧位置 assets/harness/features/quotes/render.js:320-326。
+ * 工作区整文件/目录引用的实时引用说明文案。
+ */
+export function formatWorkspaceFileQuoteDescription(quote: Pick<TopQuoteCard, "fileKind" | "sourcePath">): string {
+  return quote.fileKind === "folder"
+    ? `实时引用工作区目录：${quote.sourcePath || ""}（不拷贝磁盘副本）`
+    : `实时引用工作区整文件：${quote.sourcePath || ""}（不拷贝磁盘副本）`;
+}
 
 export interface ComposerChipsBarProps {
   readonly fileMentions: readonly FileMentionChip[];
@@ -21,6 +81,7 @@ export interface ComposerChipsBarProps {
   readonly onRemoveQuote?: (quoteId: string) => void;
   readonly onClearAllQuotes?: () => void;
   readonly onJumpToQuoteSource?: (quote: TopQuoteCard) => void;
+  readonly resolveProjectName?: (projectId: string) => string;
   readonly onExpandCompactQuotes?: () => void;
   readonly onClearGoalMode?: () => void;
   readonly onClearScheduledAt?: () => void;
@@ -51,24 +112,49 @@ function quoteIconToneClass(quote: TopQuoteCard): string {
 function TopQuotePill({
   quote,
   disabled,
+  closePreviewSignal = 0,
+  resolveProjectName,
   onJumpToQuoteSource,
   onRemoveQuote,
 }: {
   readonly quote: TopQuoteCard;
   readonly disabled: boolean;
+  readonly closePreviewSignal?: number;
+  readonly resolveProjectName?: (projectId: string) => string;
   readonly onJumpToQuoteSource?: (quote: TopQuoteCard) => void;
   readonly onRemoveQuote?: (quoteId: string) => void;
 }) {
   const [open, setOpen] = useState(false);
+
+  // 按 6072e9be6 恢复（LP-0655）：旧位置 assets/harness/features/quotes/render.js:486-489；
+  // 进入禁用态或触发清空引用时立即关闭当前容器内已打开的引用预览浮层，不误关另一容器预览。
+  useEffect(() => {
+    if (disabled) setOpen(false);
+  }, [disabled]);
+
+  useEffect(() => {
+    if (closePreviewSignal > 0) setOpen(false);
+  }, [closePreviewSignal]);
+
+  const effectiveOpen = !disabled && open;
   const label = quoteDisplayLabel(quote);
   const isMono = Boolean(quote.sourcePath || quote.kind === "code");
   const iconName = mapQuoteChipIcon(quote);
   const iconTone = quoteIconToneClass(quote);
   const canLocate = Boolean(onJumpToQuoteSource && (quote.sourceMessageId || quote.sourcePath));
+  const isWorkspaceFile = quote.kind === "workspaceFile";
   const isCodeBody = quote.kind === "code" || quote.kind === "file" || quote.kind === "diff";
+  const lookupProjectName = (projectId: string): string => {
+    const direct = resolveProjectName?.(projectId);
+    if (direct) return direct;
+    const rawProjects = (getSidebar() as { readonly projects?: ReadonlyArray<{ readonly id?: string; readonly name?: string }> } | null)?.projects ?? [];
+    return rawProjects.find(p => p?.id === projectId)?.name ?? "";
+  };
+  const showSubPath = Boolean(quote.sourcePath && (quote.sourcePath !== (quote.title || label) || quote.sourceProjectId || quote.lineRange));
+  const subPathText = showSubPath ? formatQuotePreviewSubPath(quote, lookupProjectName) : "";
 
   return (
-    <PopoverRoot open={open} onOpenChange={setOpen}>
+    <PopoverRoot open={effectiveOpen} onOpenChange={nextOpen => setOpen(!disabled && nextOpen)}>
       <div
         data-role="top-quote-card"
         data-kind={quote.kind}
@@ -80,35 +166,51 @@ function TopQuotePill({
           "max-[760px]:min-h-[32px] max-[760px]:max-w-[min(100%,140px)] motion-reduce:transition-none",
         )}
       >
-        <PopoverTrigger
-          render={
-            <button
-              type="button"
-              title={quote.sourcePath || label}
-              aria-label={`预览引用 ${label}`}
-              className={cn(
-                "quote-pill-main elves-focus-ring inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-l-[7px] border-0 bg-transparent py-1 pr-1.5 pl-2 text-left text-inherit max-[760px]:min-h-[32px]",
-                open && "is-previewing bg-hover",
-              )}
-            >
-              <Icon name={iconName} size={14} className={cn("quote-pill-icon shrink-0", iconTone)} />
-              {/* 用户要求（2026-12-18 15:30）：引用标签取消 "..." 省略号，改为 .quote-pill-label 20px 右侧透明度渐隐（溢出时生效，不淡化右侧 × 按钮）。 */}
-              <span className={cn("quote-pill-label min-w-0 flex-[0_1_auto] overflow-hidden whitespace-nowrap font-medium", isMono && "is-mono font-mono")}>
-                {label}
-              </span>
-            </button>
-          }
-        />
+        {/* 按 6072e9be6 恢复（LP-0835）：旧位置 assets/harness/ui/tooltip.js:5-160；引用胶囊与降级芯片统一使用主题化 300ms 提示层。 */}
+        <ComposerHoverTooltip content={quote.sourcePath || label} disabled={effectiveOpen} className="min-w-0 flex-[0_1_auto]">
+          <PopoverTrigger
+            disabled={disabled}
+            render={
+              <button
+                type="button"
+                disabled={disabled}
+                title={quote.sourcePath || label}
+                aria-expanded={effectiveOpen ? "true" : "false"}
+                aria-label={`预览引用：${label}`}
+                className={cn(
+                  "quote-pill-main elves-focus-ring inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-l-[7px] border-0 bg-transparent py-1 pr-1.5 pl-2 text-left text-inherit disabled:cursor-not-allowed disabled:opacity-60 max-[760px]:min-h-[32px]",
+                  effectiveOpen && "is-previewing bg-hover",
+                )}
+              >
+                <Icon name={iconName} size={14} className={cn("quote-pill-icon shrink-0", iconTone)} />
+                {/* 用户要求（2026-12-18 15:30）：引用标签取消 "..." 省略号，改为 .quote-pill-label 20px 右侧透明度渐隐（溢出时生效，不淡化右侧 × 按钮）。 */}
+                <span className={cn("quote-pill-label min-w-0 flex-[0_1_auto] overflow-hidden whitespace-nowrap font-medium", isMono && "is-mono font-mono")}>
+                  {label}
+                </span>
+              </button>
+            }
+          />
+        </ComposerHoverTooltip>
 
         {onRemoveQuote ? (
           <button
             type="button"
             disabled={disabled}
             aria-label={`移除引用：${label}`}
+            onKeyDown={event =>
+              handleQuoteRemoveKeyDown(event, {
+                disabled,
+                onClosePreview: () => setOpen(false),
+                onRemove: () => onRemoveQuote(quote.id),
+              })
+            }
             onClick={event => {
+              event.preventDefault();
               event.stopPropagation();
-              setOpen(false);
-              onRemoveQuote(quote.id);
+              if (!disabled) {
+                setOpen(false);
+                onRemoveQuote(quote.id);
+              }
             }}
             className="quote-pill-rm elves-focus-ring relative inline-flex min-h-[26px] w-6 shrink-0 cursor-pointer items-center justify-center rounded-r-[7px] border-0 border-l border-[color-mix(in_srgb,var(--line)_65%,transparent)] bg-transparent p-0 text-muted hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-40 max-[760px]:min-h-[32px] max-[760px]:w-8"
           >
@@ -120,6 +222,8 @@ function TopQuotePill({
       <PopoverContent
         side="top"
         align="start"
+        role="dialog"
+        aria-label="引用内容预览"
         data-role="quote-preview-popover"
         className="quote-preview-popover w-[min(420px,calc(100vw-16px))] overflow-hidden rounded-[12px] border border-line bg-control p-0 text-fg shadow-[0_12px_32px_rgba(0,0,0,0.18)]"
       >
@@ -128,11 +232,8 @@ function TopQuotePill({
             <Icon name={iconName} size={14} className={cn("quote-preview-icon shrink-0", iconTone)} />
             <div className="flex min-w-0 flex-1 flex-col">
               <span className="quote-preview-title truncate text-[length:var(--control-font-size-sm,12px)] font-semibold text-fg">{quote.title || label}</span>
-              {quote.sourcePath ? (
-                <span className="quote-preview-path truncate font-mono text-[length:var(--menu-description-font-size,11px)] text-muted">
-                  {quote.sourcePath}
-                  {quote.lineRange ? `:${quote.lineRange}` : ""}
-                </span>
+              {subPathText ? (
+                <span className="quote-preview-path truncate font-mono text-[length:var(--menu-description-font-size,11px)] text-muted">{subPathText}</span>
               ) : null}
             </div>
           </div>
@@ -147,7 +248,11 @@ function TopQuotePill({
         </div>
 
         <div className="quote-preview-body max-h-[min(280px,42dvh)] overflow-y-auto px-3 py-2.5">
-          {isCodeBody ? (
+          {isWorkspaceFile ? (
+            <p className="quote-preview-meta m-0 text-[length:var(--control-font-size-sm,12px)] leading-[1.6] break-words text-muted select-text">
+              {formatWorkspaceFileQuoteDescription(quote)}
+            </p>
+          ) : isCodeBody ? (
             <pre className="quote-preview-code m-0 font-mono text-[length:var(--control-font-size-sm,12px)] leading-[1.55] break-words whitespace-pre-wrap text-fg select-text">
               {quote.text || quote.preview || ""}
             </pre>
@@ -162,30 +267,32 @@ function TopQuotePill({
           <div className="quote-preview-actions flex items-center justify-end gap-1.5 border-t border-menu-divider bg-[color-mix(in_srgb,var(--text)_2%,var(--control-bg,var(--side)))] px-3 py-2">
             {canLocate ? (
               <Button
-                variant="text"
+                variant="secondary"
                 size="sm"
                 compact
+                aria-label="定位到原内容位置"
                 onClick={() => {
                   setOpen(false);
                   onJumpToQuoteSource?.(quote);
                 }}
               >
-                定位原位置
+                <Icon name="locate" size={14} />
+                定位原内容
               </Button>
             ) : null}
             {onRemoveQuote ? (
               <Button
-                variant="text"
+                variant="danger"
                 size="sm"
                 compact
+                aria-label="移除此引用"
                 disabled={disabled}
-                className="text-danger-text"
                 onClick={() => {
                   setOpen(false);
                   onRemoveQuote(quote.id);
                 }}
               >
-                移除
+                移除此引用
               </Button>
             ) : null}
           </div>
@@ -195,36 +302,51 @@ function TopQuotePill({
   );
 }
 
-function ComposerQuotesStrip({
-  quotes,
-  disabled,
-  compactForDock,
-  onJumpToQuoteSource,
-  onRemoveQuote,
-  onClearAllQuotes,
-  onExpandCompactQuotes,
-}: {
+// 按 6072e9be6 恢复（LP-0012）：导出 ComposerQuotesStrip 供主输入区 ComposerChipsBar 与历史行内编辑器 MessageEditInline 共享复用；
+// 每个 TopQuotePill 持有独立 PopoverRoot 生命周期，组件卸载或清空引用时仅精准销毁当前容器所属的 quote-preview-popover，绝不误关另一容器预览。
+export interface ComposerQuotesStripProps {
   readonly quotes: readonly TopQuoteCard[];
   readonly disabled: boolean;
-  readonly compactForDock: boolean;
+  readonly compactForDock?: boolean;
+  readonly className?: string;
+  readonly dataRole?: string;
   readonly onJumpToQuoteSource?: (quote: TopQuoteCard) => void;
+  readonly resolveProjectName?: (projectId: string) => string;
   readonly onRemoveQuote?: (quoteId: string) => void;
   readonly onClearAllQuotes?: () => void;
   readonly onExpandCompactQuotes?: () => void;
-}) {
+}
+
+export function ComposerQuotesStrip({
+  quotes,
+  disabled,
+  compactForDock = false,
+  className,
+  dataRole = "composer-quotes-strip",
+  onJumpToQuoteSource,
+  resolveProjectName,
+  onRemoveQuote,
+  onClearAllQuotes,
+  onExpandCompactQuotes,
+}: ComposerQuotesStripProps) {
+  const [closePreviewSeq, setClosePreviewSeq] = useState(0);
+
   if (quotes.length === 0) return null;
 
   if (compactForDock) {
+    // 按 6072e9be6 恢复（LP-0655）：旧位置 assets/harness/features/quotes/render.js:513-524；
+    // 审批展开紧凑态单条展示「已引用：<摘录/文件名>」，多条展示「已引用 N 处内容」，并透传 disabled。
     return (
-      <div data-role="composer-quotes-strip" className="composer-context-bar is-compact-summary mb-0.5 flex flex-nowrap items-center overflow-hidden pb-1">
+      <div data-role={dataRole} className={cn("composer-context-bar is-compact-summary mb-0.5 flex flex-nowrap items-center overflow-hidden pb-1", className)}>
         <button
           type="button"
           data-role="quote-compact-summary-pill"
+          disabled={disabled}
           onClick={() => onExpandCompactQuotes?.()}
-          className="quote-compact-summary-pill elves-focus-ring inline-flex min-h-[24px] max-w-full cursor-pointer items-center gap-1.5 rounded-full border border-line bg-[color-mix(in_srgb,var(--text)_5%,var(--composer-bg,var(--side)))] px-2 py-0.5 text-[length:var(--control-font-size-sm,12px)] text-fg hover:bg-hover max-[760px]:min-h-[32px]"
+          className="quote-compact-summary-pill elves-focus-ring inline-flex min-h-[24px] max-w-full cursor-pointer items-center gap-1.5 rounded-full border border-line bg-[color-mix(in_srgb,var(--text)_5%,var(--composer-bg,var(--side)))] px-2 py-0.5 text-[length:var(--control-font-size-sm,12px)] text-fg hover:bg-hover disabled:cursor-not-allowed disabled:opacity-40 max-[760px]:min-h-[32px]"
         >
-          <Icon name="quote" size={12} className="shrink-0 text-muted" />
-          <span className="truncate">已引用 {quotes.length} 处</span>
+          <Icon name="quote" size={12} className="quote-pill-icon shrink-0 text-muted" />
+          <span className="quote-pill-label min-w-0 overflow-hidden whitespace-nowrap">{formatCompactQuotesSummaryLabel(quotes)}</span>
         </button>
       </div>
     );
@@ -241,12 +363,25 @@ function ComposerQuotesStrip({
   };
 
   return (
+    // 按 6072e9be6 恢复（LP-0120）：旧位置 assets/harness/features/composer/composer-dom.js:173-177 & style.css .composer-context-bar；
+    // 单行横滚（flex-nowrap overflow-x-auto）、纯 8px 下留白（mb-2）且无内部分隔线（border-b-0）。
     <div
-      data-role="composer-quotes-strip"
-      className="composer-context-bar mb-2 flex min-w-0 max-w-full flex-nowrap items-center gap-1.5 overflow-x-auto overflow-y-hidden overscroll-x-contain"
+      data-role={dataRole}
+      className={cn(
+        "composer-context-bar mb-2 flex min-w-0 max-w-full flex-nowrap items-center gap-1.5 overflow-x-auto overflow-y-hidden overscroll-x-contain border-b-0",
+        className,
+      )}
     >
       {quotes.map(quote => (
-        <TopQuotePill key={quote.id} quote={quote} disabled={disabled} onJumpToQuoteSource={onJumpToQuoteSource} onRemoveQuote={onRemoveQuote} />
+        <TopQuotePill
+          key={quote.id}
+          quote={quote}
+          disabled={disabled}
+          closePreviewSignal={closePreviewSeq}
+          resolveProjectName={resolveProjectName}
+          onJumpToQuoteSource={onJumpToQuoteSource}
+          onRemoveQuote={onRemoveQuote}
+        />
       ))}
 
       {quotes.length >= 2 && (onClearAllQuotes || onRemoveQuote) ? (
@@ -254,10 +389,18 @@ function ComposerQuotesStrip({
           type="button"
           data-role="quote-clear-all"
           disabled={disabled}
-          onClick={handleClearAll}
+          aria-label="清空全部引用内容"
+          onClick={event => {
+            event.preventDefault();
+            event.stopPropagation();
+            if (!disabled) {
+              setClosePreviewSeq(seq => seq + 1);
+              handleClearAll();
+            }
+          }}
           className="quote-clear-all elves-focus-ring min-h-[28px] shrink-0 cursor-pointer rounded-[6px] border-0 bg-transparent px-2 py-1 text-[length:var(--control-font-size-sm,12px)] whitespace-nowrap text-muted hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-40 max-[760px]:min-h-[32px]"
         >
-          全部清除
+          清空引用
         </button>
       ) : null}
     </div>
@@ -329,7 +472,7 @@ function InlineQuotePreviewChip({
 /**
  * 输入区顶部引用胶囊栏与纯文本降级行内芯片栏（C-05 + C-06 + D-Quote，与 ComposerAttachmentsBar 物理分离）：
  * - 用户拍板 OPT-011（2026-12-08 方案 B）：顶部引用条采用单行横滚 `.composer-context-bar` + 分裂式 `.quote-pill`（PC 最大 220px / 手机 140px），
- *   点击打开预览浮层，>=2 条时显示「全部清除」，审批紧凑态折叠为单枚汇总胶囊；
+ *   点击打开预览浮层，>=2 条时显示「清空引用」，审批紧凑态折叠为单枚汇总胶囊；
  * - C-06：当 `hasProseMirror` 为 true 时，5 类行内原子芯片（目标 / 定时 / `@file` / Skill / 行内短引用）完全由 ProseMirror 文档内部渲染，
  *   此处严禁在编辑器外重复渲染；仅纯 `<textarea>` 回退模式保留外部芯片兜底。
  */
@@ -349,6 +492,7 @@ export function ComposerChipsBar({
   onRemoveQuote,
   onClearAllQuotes,
   onJumpToQuoteSource,
+  resolveProjectName,
   onExpandCompactQuotes,
   onClearGoalMode,
   onClearScheduledAt,
@@ -365,6 +509,7 @@ export function ComposerChipsBar({
         disabled={disabled}
         compactForDock={compactForDock}
         onJumpToQuoteSource={onJumpToQuoteSource}
+        resolveProjectName={resolveProjectName}
         onRemoveQuote={onRemoveQuote}
         onClearAllQuotes={onClearAllQuotes}
         onExpandCompactQuotes={onExpandCompactQuotes}
@@ -418,61 +563,64 @@ export function ComposerChipsBar({
             const baseName = item.path.split("/").at(-1) || item.path;
             const title = item.projectName ? `${item.projectName} · ${item.path}` : item.path;
             return (
-              <span
-                key={`${item.projectId ?? ""}:${item.path}`}
-                title={title}
-                data-file-mention-path={item.path}
-                data-file-mention-unresolved={item.unresolved ? "true" : undefined}
-                className={cn(
-                  "inline-flex h-6 max-w-[200px] items-center gap-1 rounded-[6px] border border-line bg-side px-2 text-[length:var(--menu-description-font-size,11px)] text-fg select-none max-[760px]:max-w-[140px]",
-                  item.unresolved && "opacity-55",
-                )}
-              >
-                <Icon name={item.isDir ? "folderClosed" : "file"} size={12} className="text-info" />
-                <span className="truncate">{item.isDir ? `${baseName}/` : baseName}</span>
-                {onRemoveFileMention ? (
-                  <button
-                    type="button"
-                    disabled={disabled}
-                    aria-label={`移除文件引用 ${baseName}`}
-                    onClick={() => onRemoveFileMention(item.path)}
-                    className="elves-focus-ring inline-grid h-4 w-4 shrink-0 cursor-pointer place-items-center rounded-full border-0 bg-transparent text-muted hover:bg-hover hover:text-fg"
-                  >
-                    <Icon name="close" size={10} />
-                  </button>
-                ) : null}
-              </span>
+              <ComposerHoverTooltip key={`${item.projectId ?? ""}:${item.path}`} content={title} className="max-w-[200px] max-[760px]:max-w-[140px]">
+                <span
+                  title={title}
+                  data-file-mention-path={item.path}
+                  data-file-mention-unresolved={item.unresolved ? "true" : undefined}
+                  className={cn(
+                    "inline-flex h-6 max-w-full items-center gap-1 rounded-[6px] border border-line bg-side px-2 text-[length:var(--menu-description-font-size,11px)] text-fg select-none",
+                    item.unresolved && "opacity-55",
+                  )}
+                >
+                  <Icon name={item.isDir ? "folderClosed" : "file"} size={12} className="text-info" />
+                  <span className="truncate">{item.isDir ? `${baseName}/` : baseName}</span>
+                  {onRemoveFileMention ? (
+                    <button
+                      type="button"
+                      disabled={disabled}
+                      aria-label={`移除文件引用 ${baseName}`}
+                      onClick={() => onRemoveFileMention(item.path)}
+                      className="elves-focus-ring inline-grid h-4 w-4 shrink-0 cursor-pointer place-items-center rounded-full border-0 bg-transparent text-muted hover:bg-hover hover:text-fg"
+                    >
+                      <Icon name="close" size={10} />
+                    </button>
+                  ) : null}
+                </span>
+              </ComposerHoverTooltip>
             );
           })}
 
           {skills.map(skill => {
             const label = skill.displayName || skill.name;
             const unresolved = skill.unresolved || !skill.path;
+            const skillTitle = unresolved ? `${label}（当前项目或实例不可用，发送时自动忽略）` : label;
             return (
-              <span
-                key={`${skill.name}:${skill.path}`}
-                title={unresolved ? `${label}（当前项目或实例不可用，发送时自动忽略）` : label}
-                data-skill-name={skill.name}
-                data-skill-unresolved={unresolved ? "true" : undefined}
-                className={cn(
-                  "inline-flex h-6 max-w-[200px] items-center gap-1 rounded-[6px] border border-line bg-side px-2 text-[length:var(--menu-description-font-size,11px)] text-fg select-none",
-                  unresolved && "opacity-50",
-                )}
-              >
-                <Icon name="sparkles" size={12} className="text-accent-text" />
-                <span className="truncate">{label}</span>
-                {onRemoveSkill ? (
-                  <button
-                    type="button"
-                    disabled={disabled}
-                    aria-label={`移除技能 ${label}`}
-                    onClick={() => onRemoveSkill(skill)}
-                    className="elves-focus-ring inline-grid h-4 w-4 shrink-0 cursor-pointer place-items-center rounded-full border-0 bg-transparent text-muted hover:bg-hover hover:text-fg"
-                  >
-                    <Icon name="close" size={10} />
-                  </button>
-                ) : null}
-              </span>
+              <ComposerHoverTooltip key={`${skill.name}:${skill.path}`} content={skillTitle} className="max-w-[200px]">
+                <span
+                  title={skillTitle}
+                  data-skill-name={skill.name}
+                  data-skill-unresolved={unresolved ? "true" : undefined}
+                  className={cn(
+                    "inline-flex h-6 max-w-full items-center gap-1 rounded-[6px] border border-line bg-side px-2 text-[length:var(--menu-description-font-size,11px)] text-fg select-none",
+                    unresolved && "opacity-50",
+                  )}
+                >
+                  <Icon name="sparkles" size={12} className="text-accent-text" />
+                  <span className="truncate">{label}</span>
+                  {onRemoveSkill ? (
+                    <button
+                      type="button"
+                      disabled={disabled}
+                      aria-label={`移除技能 ${label}`}
+                      onClick={() => onRemoveSkill(skill)}
+                      className="elves-focus-ring inline-grid h-4 w-4 shrink-0 cursor-pointer place-items-center rounded-full border-0 bg-transparent text-muted hover:bg-hover hover:text-fg"
+                    >
+                      <Icon name="close" size={10} />
+                    </button>
+                  ) : null}
+                </span>
+              </ComposerHoverTooltip>
             );
           })}
 

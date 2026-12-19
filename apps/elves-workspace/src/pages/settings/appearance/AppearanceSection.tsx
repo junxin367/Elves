@@ -1,5 +1,5 @@
 import { Button, ConfirmDialog, cn, showToast } from "@elves/ui";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { SettingsAppearanceRuntimeState, SettingsRuntimeBridge } from "../runtimeBridge";
 import { SettingsSection } from "../shared/SettingRow";
 import { BackgroundImageCard } from "./BackgroundImageCard";
@@ -10,6 +10,49 @@ import { TypographyAdvancedCard } from "./TypographyAdvancedCard";
 export interface AppearanceSectionProps {
   bridge: SettingsRuntimeBridge;
   className?: string;
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0333）：旧位置 assets/harness/features/appearance/dialog.js:1784-1796。
+ * 确认恢复默认外观前核对设置页仍挂载打开、无并发背景操作且授权 scope 未变更，任一不满足均中止不改原设置。
+ */
+export function canExecuteAppearanceReset({
+  mounted,
+  confirmOpen,
+  backgroundBusy,
+  resetting,
+  capturedScope,
+  currentScope,
+}: {
+  mounted: boolean;
+  confirmOpen: boolean;
+  backgroundBusy: boolean;
+  resetting: boolean;
+  capturedScope: string;
+  currentScope: string;
+}): boolean {
+  if (!mounted || !confirmOpen || backgroundBusy || resetting) return false;
+  return capturedScope === currentScope;
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0333）：旧位置 assets/harness/features/appearance/dialog.js:1798-1816。
+ * 异步背景删除完成后再次核对组件仍挂载、授权 scope 未变且操作序号仍是最新，防止过期回调覆盖原设置。
+ */
+export function shouldApplyAppearanceResetResult({
+  mounted,
+  capturedScope,
+  currentScope,
+  operation,
+  latestOperation,
+}: {
+  mounted: boolean;
+  capturedScope: string;
+  currentScope: string;
+  operation: number;
+  latestOperation: number;
+}): boolean {
+  return mounted && capturedScope === currentScope && operation === latestOperation;
 }
 
 /**
@@ -24,15 +67,29 @@ export function AppearanceSection({ bridge, className }: AppearanceSectionProps)
   const [backgroundBusy, setBackgroundBusy] = useState<boolean>(false);
   const [resetConfirmOpen, setResetConfirmOpen] = useState<boolean>(false);
   const [resetting, setResetting] = useState<boolean>(false);
+  const mountedRef = useRef<boolean>(true);
+  const backgroundBusyRef = useRef<boolean>(false);
+  const resetConfirmOpenRef = useRef<boolean>(false);
+  const resetScopeRef = useRef<string>(bridge.platform.authorizationScope());
+  const resetOperationRef = useRef<number>(0);
+
+  backgroundBusyRef.current = backgroundBusy;
+  resetConfirmOpenRef.current = resetConfirmOpen;
 
   const refreshAppearanceState = useCallback(() => {
     setAppearanceState({ ...bridge.appearance.getState() });
   }, [bridge]);
 
   useEffect(() => {
+    mountedRef.current = true;
     refreshAppearanceState();
     const onAppearanceChanged = () => refreshAppearanceState();
     if (typeof window !== "undefined") window.addEventListener("elves-appearance-changed", onAppearanceChanged);
+    const unsubscribeShared = bridge.sharedSettings.subscribe(() => {
+      if (resetConfirmOpenRef.current && bridge.platform.authorizationScope() !== resetScopeRef.current) {
+        setResetConfirmOpen(false);
+      }
+    });
     let cancelled = false;
     // 若宿主尚未把已保存背景图同步进内存快照，挂载时按需补读一次确保缩略图与控件启用态准确。
     if (!bridge.appearance.getState().remoteBackground.dataUrl) {
@@ -49,25 +106,63 @@ export function AppearanceSection({ bridge, className }: AppearanceSectionProps)
     }
     return () => {
       cancelled = true;
+      mountedRef.current = false;
+      resetOperationRef.current += 1;
+      unsubscribeShared();
       if (typeof window !== "undefined") window.removeEventListener("elves-appearance-changed", onAppearanceChanged);
     };
   }, [bridge, refreshAppearanceState]);
 
+  const handleOpenResetConfirm = () => {
+    if (backgroundBusyRef.current || resetting) return;
+    resetScopeRef.current = bridge.platform.authorizationScope();
+    setResetConfirmOpen(true);
+  };
+
   const handleConfirmReset = async () => {
-    if (backgroundBusy || resetting) return;
+    const capturedScope = resetScopeRef.current;
+    if (
+      !canExecuteAppearanceReset({
+        mounted: mountedRef.current,
+        confirmOpen: resetConfirmOpenRef.current,
+        backgroundBusy: backgroundBusyRef.current,
+        resetting,
+        capturedScope,
+        currentScope: bridge.platform.authorizationScope(),
+      })
+    ) {
+      if (mountedRef.current) setResetConfirmOpen(false);
+      return;
+    }
+    const operation = ++resetOperationRef.current;
     setResetting(true);
     try {
-      // 用户要求：恢复默认外观仅清空当前客户端配色/字体/字号与背景图，不重置任何服务端共享设置。
+      // 用户要求外观恢复先二次确认；名称明确为“恢复默认外观”，只恢复当前客户端外观，不重置共享设置。（LP-0333 按 6072e9be6 恢复）
       await bridge.appearance.resetAppearanceToDefaults();
+      if (
+        !shouldApplyAppearanceResetResult({
+          mounted: mountedRef.current,
+          capturedScope,
+          currentScope: bridge.platform.authorizationScope(),
+          operation,
+          latestOperation: resetOperationRef.current,
+        })
+      ) {
+        return;
+      }
       bridge.appearance.applyAppearance(true);
       refreshAppearanceState();
       bridge.hostActions.renderSidebar();
       bridge.hostActions.updateComposer();
       setResetConfirmOpen(false);
     } catch (error) {
-      showToast(error instanceof Error && error.message ? error.message : "恢复默认外观失败。", { variant: "danger" });
+      if (mountedRef.current && operation === resetOperationRef.current) {
+        showToast(error instanceof Error && error.message ? error.message : "恢复默认外观失败。", { variant: "danger" });
+      }
     } finally {
-      setResetting(false);
+      if (mountedRef.current && operation === resetOperationRef.current) {
+        setResetting(false);
+      }
     }
   };
 
@@ -76,7 +171,7 @@ export function AppearanceSection({ bridge, className }: AppearanceSectionProps)
       {/* 对齐 6072e9be6 dialog.js:650-651 & features.css:544,1181-1184：标题与右侧按钮同行垂直居中，副标题位于下方 4px/14px 槽位 */}
       <header className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="m-0 text-[1.65rem] font-semibold leading-[1.35] text-fg max-[760px]:text-[1.4rem]">外观</h2>
-        <Button id="appearance-reset" variant="secondary" size="md" disabled={backgroundBusy || resetting} onClick={() => setResetConfirmOpen(true)}>
+        <Button id="appearance-reset" variant="secondary" size="md" disabled={backgroundBusy || resetting} onClick={handleOpenResetConfirm}>
           恢复默认外观
         </Button>
       </header>

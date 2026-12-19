@@ -10,5 +10,4 @@ export { registerHistoryHostHooks } from "./conversation/history";
 export { registerSessionReaderMarkdownHooks } from "./conversation/session-reader";
 export { registerConversationEventsHostHooks } from "./conversation/events";
 export { registerPendingHostHooks } from "./conversation/pending";
-export { registerMessageEditUiHooks } from "./messages/message-edit";
 export { registerRelatedSessionHooks } from "./session/related";

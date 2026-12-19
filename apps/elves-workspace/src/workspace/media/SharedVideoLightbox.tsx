@@ -9,6 +9,7 @@ import { Icon, Spinner, cn } from "@elves/ui";
 import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { createPortal } from "react-dom";
 import { formatMediaTime } from "../../../../../assets/harness/format.js";
+import { type FocusableElementLike, captureDialogFocusTrigger, restoreDialogFocusOnClose } from "../../engines/markdown/mediaActions";
 import { MEDIA_LOAD_TIMEOUT_MS, VIDEO_PREVIEW_LOADING_DELAY_MS } from "./activeMediaRegistry";
 import { type MediaPreviewDimensions, bindMediaPreviewDismiss, fitMediaPreview } from "./mediaPreviewDismiss";
 import { useSharedVideoController } from "./useSharedVideoController";
@@ -26,6 +27,7 @@ export interface SharedVideoLightboxProps {
   readonly loadTimeoutMs?: number;
   readonly onProbeFailure?: (errorCode?: number) => Promise<string | null | undefined>;
   readonly onClose: (lastTime?: number) => void;
+  readonly returnFocusTo?: FocusableElementLike | null;
 }
 
 function openNativeModalDialog(dialog: HTMLDialogElement): void {
@@ -237,6 +239,7 @@ export function SharedVideoLightbox({
   loadTimeoutMs = MEDIA_LOAD_TIMEOUT_MS,
   onProbeFailure,
   onClose,
+  returnFocusTo,
 }: SharedVideoLightboxProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
@@ -269,6 +272,9 @@ export function SharedVideoLightbox({
     layoutHandleRef,
   });
 
+  const returnFocusToRef = useRef<FocusableElementLike | null | undefined>(returnFocusTo);
+  returnFocusToRef.current = returnFocusTo;
+
   // 模态 dialog、等比铺满布局（含严格等宽控件栏）与 6px 容差空白关闭
   useLayoutEffect(() => {
     if (!open || ctrl.safeRoutes.length === 0) return;
@@ -279,6 +285,21 @@ export function SharedVideoLightbox({
     const video = videoRef.current;
     if (!dialog || !panel || !stage || !controls) return;
 
+    // 按 6072e9be6 恢复（LP-0345）：旧位置 assets/harness/attachments.js:804-806
+    // 打开前捕获触发器并记录 modal-open，关闭时仅在无其他活跃 dialog[open] 时归还触发器焦点。
+    const focusTrigger = returnFocusToRef.current ?? captureDialogFocusTrigger();
+    let focusRestored = false;
+    const restoreFocusOnce = () => {
+      if (focusRestored) return;
+      focusRestored = true;
+      restoreDialogFocusOnClose(dialog, focusTrigger);
+    };
+    const handleNativeClose = () => {
+      restoreFocusOnce();
+    };
+    dialog.addEventListener("close", handleNativeClose);
+    document.body?.classList?.add("modal-open");
+
     openNativeModalDialog(dialog);
     const layout = fitMediaPreview(dialog, panel, stage, () => ctrl.dimsRef.current, { fillAvailable: true, alignedControls: controls });
     layoutHandleRef.current = layout;
@@ -287,10 +308,12 @@ export function SharedVideoLightbox({
     playBtnRef.current?.focus({ preventScroll: true });
 
     return () => {
+      dialog.removeEventListener("close", handleNativeClose);
       disposeDismiss();
       layout.dispose();
       layoutHandleRef.current = null;
       closeNativeModalDialog(dialog);
+      restoreFocusOnce();
     };
   }, [ctrl.dimsRef, ctrl.safeRoutes, ctrl.stopAndClose, open]);
 

@@ -1828,3 +1828,241 @@ export function compareInlineAtoms(a?: any, b?: any): any {
   if (a.kindOrder !== b.kindOrder) return a.kindOrder - b.kindOrder;
   return a.index - b.index;
 }
+
+export interface ComposerPermissionControlStateInput {
+  readonly backend: "codex" | "claude" | "antigravity";
+  readonly creating?: boolean;
+  readonly permissionMode?: string;
+  readonly buttonLabel: string;
+  readonly pendingMode?: string | null;
+  readonly effectiveMode?: string | null;
+  readonly effectiveLabel?: string;
+  readonly pendingReason?: string | null;
+  readonly catalogError?: string | null;
+  readonly supportedCount?: number;
+  readonly saving?: boolean;
+  readonly queued?: boolean;
+  readonly waiting?: boolean;
+  readonly nativeDefaultsLoading?: boolean;
+  readonly sessionInstanceEnabled?: boolean;
+  readonly readOnly?: boolean;
+  readonly connected?: boolean;
+  readonly busy?: boolean;
+  readonly stopping?: boolean;
+  readonly hasPendingReceipt?: boolean;
+  readonly editingMessage?: boolean;
+  readonly editingQueued?: boolean;
+  readonly deleting?: boolean;
+  readonly selectedThreadId?: string | null;
+  readonly disabled?: boolean;
+}
+
+export interface ComposerPermissionControlState {
+  readonly showPendingNote: boolean;
+  readonly pendingDescription: string | undefined;
+  readonly triggerTitle: string;
+  readonly saving: boolean;
+  readonly disabled: boolean;
+}
+
+function samePermissionValue(left: string | null | undefined, right: string | null | undefined): boolean {
+  if (!left || !right) return false;
+  return left === right || ((left === "default" || left === "manual") && (right === "default" || right === "manual"));
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0504）：旧位置 assets/harness/features/composer/permissions.js:176-233。
+ * 统一推导权限按钮的待生效说明（含原生权限未知与原生 reason）、10 条悬停 title 与保存/编辑/待回执禁用保护。
+ */
+export function resolveComposerPermissionControlState(input: ComposerPermissionControlStateInput): ComposerPermissionControlState {
+  const backend = input.backend;
+  const creating = input.creating === true;
+  const saving = input.saving === true;
+  const queued = input.queued === true;
+  const waiting = input.waiting === true;
+  const codex = backend === "codex";
+  const antigravity = backend === "antigravity";
+  const isClaude = backend === "claude";
+  const label = input.buttonLabel || "权限";
+  const pendingMode = input.pendingMode ?? null;
+  const effectiveMode = input.effectiveMode ?? null;
+
+  // 用户要求未主动切换时不显示待生效；只有对应切换仍在等待且原生值尚未达到目标才说明。（LP-0504 按 6072e9be6 恢复）
+  const showPendingNote = isClaude && !creating && Boolean(pendingMode) && !samePermissionValue(effectiveMode, pendingMode);
+  const effectiveLabel = input.effectiveLabel || (effectiveMode ? effectiveMode : "");
+  const pendingReason = typeof input.pendingReason === "string" ? input.pendingReason.trim() : "";
+  const pendingDescription = showPendingNote
+    ? `已选“${label}”，待生效；${effectiveLabel ? `当前“${effectiveLabel}”` : "当前权限未知"}。${pendingReason || "原生允许时自动应用，不中断任务。"}`
+    : undefined;
+
+  const catalogError = typeof input.catalogError === "string" ? input.catalogError.trim() : "";
+  const supportedCount = typeof input.supportedCount === "number" ? input.supportedCount : 1;
+  const mode = typeof input.permissionMode === "string" ? input.permissionMode : "";
+  const nativeDefaultsLoading = codex && input.nativeDefaultsLoading === true && !mode;
+
+  const triggerTitle = saving
+    ? "正在保存会话权限"
+    : showPendingNote && pendingDescription
+      ? pendingDescription
+      : queued
+        ? `当前权限：${label}；已有待发消息按原选择执行，仅后续新轮次使用新选择`
+        : waiting
+          ? codex
+            ? `当前权限：${label}；仅后续新轮次生效`
+            : antigravity
+              ? `当前权限：${label}；通过 ACP 实时应用`
+              : `当前权限：${label}；原生允许时切换，无法安全切换时保存待生效，不中断当前任务`
+          : nativeDefaultsLoading
+            ? "正在读取 Codex 服务默认权限"
+            : isClaude && catalogError
+              ? `实例权限读取失败：${catalogError}；点击重新读取`
+              : isClaude && supportedCount === 0
+                ? "暂无法确认该 Claude CLI 支持的权限模式，点击重新读取"
+                : antigravity
+                  ? `当前权限：${label}；通过官方 ACP 协议切换`
+                  : `当前权限：${label}；仅此会话的后续新轮次生效`;
+
+  const disabled = Boolean(
+    input.disabled ||
+      input.sessionInstanceEnabled === false ||
+      input.readOnly === true ||
+      input.connected === false ||
+      input.busy === true ||
+      input.stopping === true ||
+      input.hasPendingReceipt === true ||
+      input.editingMessage === true ||
+      input.editingQueued === true ||
+      input.deleting === true ||
+      saving ||
+      (!creating && input.selectedThreadId !== undefined && !input.selectedThreadId),
+  );
+
+  return {
+    showPendingNote,
+    pendingDescription,
+    triggerTitle,
+    saving,
+    disabled,
+  };
+}
+
+export interface NormalizedComposerAddMenuDescriptor {
+  readonly id: string;
+  readonly label: string;
+  readonly iconKey: "recent" | "compactContext" | "target" | "folderClosed" | "image";
+  readonly description?: string;
+  readonly descriptionPlacement?: "inline" | "below";
+  readonly separatorBefore?: boolean;
+  readonly disabled: boolean;
+  readonly action?: () => void;
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0478 / LP-0123 / LP-0126）：旧位置 assets/harness/features/composer/composer-rules.js:1453-1620。
+ * 统一委托 buildComposerAddMenuOptions 生成有序菜单描述符，供 React ComposerToolbarMenus 直接映射图标渲染。
+ */
+export function resolveComposerAddMenuDescriptors(params: {
+  readonly capabilities: { readonly canUseGoalAndSchedule: boolean; readonly canManageAttachments: boolean };
+  readonly creating?: boolean;
+  readonly isSidePane?: boolean;
+  readonly disabled?: boolean;
+  readonly inlineDescriptions?: boolean;
+  readonly scheduledAtMs?: number | null;
+  readonly scheduledLabel?: string;
+  readonly goalSupported?: boolean;
+  readonly goalMode?: boolean;
+  readonly goalDisabledReason?: string;
+  readonly canCompact?: boolean;
+  readonly compactionDisabled?: boolean;
+  readonly compactUsageText?: string;
+  readonly localFilesSupported?: boolean;
+  readonly localFilesDisabled?: boolean;
+  readonly imagesDisabled?: boolean;
+  readonly guards?: unknown;
+  readonly guardSnapshot?: unknown;
+  readonly onOpenScheduleDialog?: () => void;
+  readonly onTriggerCompaction?: () => void;
+  readonly onToggleGoalMode?: () => void;
+  readonly onPickFilesAndFolders?: () => void;
+  readonly onPickImages?: () => void;
+}): NormalizedComposerAddMenuDescriptor[] {
+  const {
+    capabilities,
+    creating = false,
+    isSidePane = false,
+    disabled = false,
+    inlineDescriptions = true,
+    scheduledAtMs = null,
+    scheduledLabel = "",
+    goalSupported,
+    goalMode = false,
+    goalDisabledReason = "",
+    canCompact = true,
+    compactionDisabled = false,
+    compactUsageText = "",
+    localFilesSupported = true,
+    localFilesDisabled = false,
+    imagesDisabled = false,
+    guards = null,
+    guardSnapshot = null,
+    onOpenScheduleDialog,
+    onTriggerCompaction,
+    onToggleGoalMode,
+    onPickFilesAndFolders,
+    onPickImages,
+  } = params;
+  const showSchedule = Boolean(capabilities.canUseGoalAndSchedule && !isSidePane && onOpenScheduleDialog);
+  // 用户明确要求：临时侧边会话不包含目标模式，仅能力显式开启的持久侧边支持。（LP-0085 按 6072e9be6 恢复）
+  const showGoal = Boolean(
+    (!isSidePane || capabilities.canUseGoalAndSchedule) && (goalSupported !== undefined ? goalSupported : capabilities.canUseGoalAndSchedule),
+  );
+  const rawOptions = buildComposerAddMenuOptions({
+    readOnly: disabled,
+    inlineDescriptions,
+    scheduledSupported: showSchedule,
+    selectedScheduledAt: scheduledAtMs,
+    scheduledLabel: scheduledLabel || "已设置定时",
+    onOpenSchedule: onOpenScheduleDialog ?? null,
+    compactSupported: canCompact,
+    compactUsageText: inlineDescriptions ? (creating ? "开始会话后可用" : compactUsageText || "压缩当前上下文") : compactUsageText,
+    compactDisabled: creating || compactionDisabled || !onTriggerCompaction,
+    onTriggerCompaction: onTriggerCompaction ?? null,
+    goalSupported: showGoal,
+    selectedGoal: goalMode,
+    goalDisabled: Boolean(scheduledAtMs) || Boolean(goalDisabledReason) || !onToggleGoalMode,
+    goalDescription: goalMode ? "点击取消目标模式" : goalDisabledReason || "",
+    onToggleGoal: onToggleGoalMode ?? null,
+    localFilesSupported,
+    localFilesDisabled: localFilesDisabled || !capabilities.canManageAttachments || !onPickFilesAndFolders,
+    onChooseLocalFiles: onPickFilesAndFolders ?? null,
+    imagesDisabled: imagesDisabled || !capabilities.canManageAttachments || !(onPickImages || onPickFilesAndFolders),
+    onChooseImages: onPickImages ?? onPickFilesAndFolders ?? null,
+    guards,
+    guardSnapshot,
+  }) as Array<{
+    readonly value: string;
+    readonly label: string;
+    readonly icon?: "recent" | "compactContext" | "target" | "folderClosed" | "image";
+    readonly description?: string;
+    readonly descriptionPlacement?: "inline" | "below";
+    readonly separatorBefore?: boolean;
+    readonly disabled?: boolean;
+    readonly action?: () => void;
+  }>;
+
+  return rawOptions.map(opt => {
+    const id = opt.value === "scheduled" ? "schedule" : opt.value;
+    const iconKey =
+      opt.icon ?? (id === "schedule" ? "recent" : id === "compact" ? "compactContext" : id === "goal" ? "target" : id === "files" ? "folderClosed" : "image");
+    return {
+      id,
+      label: opt.label,
+      iconKey,
+      ...(opt.description ? { description: opt.description } : {}),
+      ...(opt.descriptionPlacement ? { descriptionPlacement: opt.descriptionPlacement } : {}),
+      ...(opt.separatorBefore ? { separatorBefore: true } : {}),
+      disabled: Boolean(opt.disabled),
+      action: opt.action,
+    };
+  });
+}

@@ -1,15 +1,40 @@
-import { Button, Icon, MobileScreen, cn } from "@elves/ui";
-import { type ReactNode, useRef } from "react";
+import { Button, Icon, MOBILE_SCREEN_EXIT_MS, MobileScreen, cn, copyText } from "@elves/ui";
+import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type FloatingSelectionQuotePayload, QuoteSelectionToolbar } from "../conversation/QuoteSelectionToolbar";
+import {
+  type MobileOverlayBaseContext,
+  type MobileOverlayCoordinator,
+  type MobileOverlayReenterOutcome,
+  getActiveMobileOverlayCoordinator,
+} from "../runtime/readerController";
 import { RemoteBackgroundMirrorLayer } from "../shell/RemoteBackgroundMirrorLayer";
 import { formatSubagentsSummaryLabel } from "./ReaderExtensionViews";
-import { type ReaderTab, displayWorkspaceName, displayWorkspacePath, formatGitBranchLabel } from "./readerStore";
+import {
+  type ReaderTab,
+  displayWorkspaceName,
+  displayWorkspacePath,
+  formatGitBranchLabel,
+  resolveMobileReaderBackLabel,
+  shouldShowMobileReaderQuoteDock,
+} from "./readerStore";
+
+export { resolveMobileReaderBackLabel, shouldShowMobileReaderQuoteDock };
 
 function MobileReaderScreenPane({
   open,
   scopeKey,
   activeTab: incomingTab,
   layer,
+  parentTabKind = null,
   suspended = false,
+  backPending = false,
+  flushSignal,
+  restoreFocusTo = null,
+  isAndroidContainer = false,
+  collectedQuoteCount = 0,
+  onQuoteSelection,
+  onCopySelection,
+  onReturnToConversation,
   onBack,
   onRefresh,
   renderTab,
@@ -20,13 +45,23 @@ function MobileReaderScreenPane({
   readonly scopeKey: string | null;
   readonly activeTab: ReaderTab | null;
   readonly layer: "list" | "detail";
+  readonly parentTabKind?: string | null;
   readonly suspended?: boolean;
+  readonly backPending?: boolean;
+  readonly flushSignal?: number;
+  readonly restoreFocusTo?: HTMLElement | null;
+  readonly isAndroidContainer?: boolean;
+  readonly collectedQuoteCount?: number;
+  readonly onQuoteSelection?: (payload: FloatingSelectionQuotePayload) => void;
+  readonly onCopySelection?: (text: string) => void;
+  readonly onReturnToConversation?: () => void;
   readonly onBack: () => void;
   readonly onRefresh?: () => void;
   readonly renderTab: (scopeKey: string, tab: ReaderTab, visible: boolean) => ReactNode;
   readonly renderHtmlPreview: (scopeKey: string, tab: ReaderTab) => ReactNode;
   readonly className?: string;
 }) {
+  const contentRef = useRef<HTMLDivElement | null>(null);
   // 退场 165ms 期间保留最后一次有效快照，防止 open 切为 false 时整页变空壳滑出（对准基线 .session-tools-screen / .session-tools-file-screen）。
   const lastSnapshotRef = useRef<{ readonly scopeKey: string; readonly tab: ReaderTab } | null>(null);
   if (open && scopeKey && incomingTab) {
@@ -96,6 +131,19 @@ function MobileReaderScreenPane({
           : null;
   const branchLabel = formatGitBranchLabel(branchInfo);
   const branchTitle = branchLabel ? (branchInfo?.branch === branchLabel ? `当前分支：${branchLabel}` : branchLabel) : "";
+  // 按 6072e9be6 恢复（LP-0774 / LP-0330 / LP-0681）：旧位置 assets/harness/session-tools/changes-pages.js:89-96,123-130、
+  // assets/harness/features/session/related.js:180-185 与 scripts/conversation-pane-parity-subagents.test.mjs:963-970，
+  // 区分返回会话、返回主会话与返回列表无障碍名称：单层直达子智能体/侧边整页返回「返回主会话」，双层从子智能体列表进入返回「返回子智能体列表」，
+  // H3 子智能体详情打开文件时返回按钮回退到子智能体会话而不误标「返回文件列表」。
+  const backAriaLabel =
+    layer === "detail" && parentTabKind === "subagent"
+      ? "返回会话"
+      : layer === "list" && (activeTab?.kind === "subagent" || activeTab?.kind === "side")
+        ? "返回主会话"
+        : resolveMobileReaderBackLabel(layer, activeTab?.kind);
+  // 按 6072e9be6 恢复（LP-0191）：子智能体与侧边会话整页由内部 ConversationPane 独立承载 QuoteSelectionToolbar，外层不重复挂载第二个 dock。
+  const quoteToolbarEnabled =
+    open && !suspended && activeTab?.kind !== "subagent" && activeTab?.kind !== "side" && Boolean(onQuoteSelection || collectedQuoteCount > 0);
 
   return (
     <MobileScreen
@@ -103,6 +151,8 @@ function MobileReaderScreenPane({
       onClose={onBack}
       showBackButton={false}
       closeOnEscape={!suspended}
+      flushSignal={flushSignal}
+      restoreFocusTo={restoreFocusTo}
       ariaLabel={headingTitle}
       className={cn("isolate overflow-hidden", suspended && "subagents-mobile-suspended pointer-events-none", className)}
       bodyClassName="overflow-hidden"
@@ -112,7 +162,8 @@ function MobileReaderScreenPane({
       {/* 手机整页头栏（对齐 style.css:3379-3392）：min-h 48px、上下 3px、左 12px / 右 8px、gap 6px，左双行标题/路径+分支，右按页承接 32×32 刷新与 48×32 返回 */}
       <header
         data-slot="mobile-reader-header"
-        inert={suspended ? true : undefined}
+        aria-hidden={suspended ? "true" : undefined}
+        inert={suspended || backPending ? true : undefined}
         className="session-tools-heading flex min-h-[48px] shrink-0 items-center justify-between gap-[6px] border-b border-line bg-[color-mix(in_srgb,var(--bg)_72%,transparent)] py-[3px] pr-2 pl-3 [[data-has-background=true]_&]:backdrop-blur-[10px]"
       >
         <div className="session-tools-heading-copy flex min-w-0 flex-1 flex-col gap-[3px]">
@@ -172,6 +223,8 @@ function MobileReaderScreenPane({
             variant="ghost"
             size="sm"
             compact
+            disabled={backPending}
+            aria-label={backAriaLabel}
             onClick={onBack}
             className="session-tools-back h-8 min-h-8 min-w-[48px] px-[5px] text-[length:var(--control-font-size-sm,12px)] font-medium text-fg"
           >
@@ -181,9 +234,12 @@ function MobileReaderScreenPane({
       </header>
 
       <div
+        ref={contentRef}
         key={activeTab ? `mobile-${layer}::${activeTab.id}` : `mobile-${layer}::empty`}
         data-mobile-stack-layer={layer}
-        inert={suspended ? true : undefined}
+        data-mobile-suspended={suspended ? "true" : undefined}
+        aria-hidden={suspended ? "true" : undefined}
+        inert={suspended || backPending ? true : undefined}
         className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
       >
         {renderScopeKey && activeTab
@@ -191,6 +247,21 @@ function MobileReaderScreenPane({
             ? renderHtmlPreview(renderScopeKey, activeTab)
             : renderTab(renderScopeKey, activeTab, open && !suspended)
           : null}
+        {/* 按 6072e9be6 恢复（LP-0308）：旧位置 scripts/workspace-tabs.test.mjs:7171-7195，
+            移动端全屏工具页接入划词引用与返回条（.quote-mobile-dock），挂起垫底态 .subagents-mobile-suspended 禁止激活返回条。 */}
+        {quoteToolbarEnabled ? (
+          <QuoteSelectionToolbar
+            containerRef={contentRef}
+            enabled={quoteToolbarEnabled}
+            isAndroidContainer={isAndroidContainer}
+            inMobileFullScreen={open && !suspended}
+            collectedQuoteCount={collectedQuoteCount}
+            onReturnToConversationFromMobileScreen={onReturnToConversation ?? onBack}
+            onQuoteSelection={payload => onQuoteSelection?.(payload)}
+            // 按 6072e9be6 恢复（LP-0848）：旧位置 assets/harness/features/quotes/toolbar.js:239-246；透传统一剪贴板复制反馈。
+            onCopySelection={onCopySelection ?? (text => void copyText(text))}
+          />
+        ) : null}
       </div>
     </MobileScreen>
   );
@@ -198,6 +269,8 @@ function MobileReaderScreenPane({
 
 /**
  * 手机端双层独立整页栈（用户要求 2026-12-18 13:46 对准基线 #session-tools-screen z-500 与 #session-tools-file-screen z-501）：
+ * - 用户要求手机端从子代理列表进入子代理详情时不得先隐藏列表露出下层主会话，且全手机端整页动效统一为 220ms；（LP-0795 按 6072e9be6 恢复）
+ * - 用户要求（2026-12-09）：手机端后台任务与文件/变更等整页统一 220ms 右滑进入 / 165ms（75%，不低于 150ms）右滑退出动效，列表进入任务详情采用双层独立 .session-tools-screen 滑入/滑出并保留底层列表滚动位置；仅针对手机端，不影响 PC 多标签页。（LP-0800 按 6072e9be6 恢复）
  * - 第一层承载一级列表（变更/文件/后台任务/子智能体）或直达详情页，从右侧 100% 推入（220ms）/ 推出（165ms）；
  * - 从列表进入二级详情（Diff/文件/HTML预览/任务详情/子智能体详情）时，第一层保持可见垫底（仅置 inert 保活滚动与搜索状态），
  *   第二层作为独立 MobileScreen 从右侧 100% 滑入覆盖，返回时向右 100% 滑出丝滑露出底层列表。
@@ -207,6 +280,18 @@ export function MobileReaderOverlay({
   scopeKey,
   activeTab,
   parentListTab,
+  backPending = false,
+  restoreFocusTo = null,
+  isAndroidContainer = false,
+  collectedQuoteCount = 0,
+  coordinator,
+  exitDurationMs = MOBILE_SCREEN_EXIT_MS,
+  onOverlayExitStart,
+  onOverlayReenter,
+  onOverlayChange,
+  onQuoteSelection,
+  onCopySelection,
+  onReturnToConversation,
   onBack,
   onRefreshTab,
   renderTab,
@@ -216,11 +301,128 @@ export function MobileReaderOverlay({
   readonly scopeKey: string | null;
   readonly activeTab: ReaderTab | null;
   readonly parentListTab: ReaderTab | null;
+  readonly backPending?: boolean;
+  readonly restoreFocusTo?: HTMLElement | null;
+  readonly isAndroidContainer?: boolean;
+  readonly collectedQuoteCount?: number;
+  readonly coordinator?: MobileOverlayCoordinator | null;
+  readonly exitDurationMs?: number;
+  readonly onOverlayExitStart?: () => void;
+  readonly onOverlayReenter?: (matchBaseContext: (base: MobileOverlayBaseContext) => boolean) => MobileOverlayReenterOutcome;
+  readonly onOverlayChange?: (active: boolean) => void;
+  readonly onQuoteSelection?: (payload: FloatingSelectionQuotePayload) => void;
+  readonly onCopySelection?: (text: string) => void;
+  readonly onReturnToConversation?: () => void;
   readonly onBack: () => void;
   readonly onRefreshTab?: (tab: ReaderTab) => (() => void) | undefined;
   readonly renderTab: (scopeKey: string, tab: ReaderTab, visible: boolean) => ReactNode;
   readonly renderHtmlPreview: (scopeKey: string, tab: ReaderTab) => ReactNode;
 }) {
+  // 按 6072e9be6 恢复（LP-0773）：旧位置 assets/harness/session-tools.js:148-177 与 changes-pages.js:440-564，
+  // 解耦同步逻辑关闭（onOverlayExitStart）、165ms 退场期内 popstate 重进裁决（onOverlayReenter）与 165ms 视觉退场结束收尾（onOverlayChange）。
+  const activeCoordinator = coordinator !== undefined ? coordinator : getActiveMobileOverlayCoordinator();
+  const [flushSeq, setFlushSeq] = useState(0);
+  const prevOpenRef = useRef<boolean>(false);
+  const exitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const exitingRef = useRef<boolean>(false);
+  const callbacksRef = useRef({ activeCoordinator, onOverlayExitStart, onOverlayReenter, onOverlayChange });
+  callbacksRef.current = { activeCoordinator, onOverlayExitStart, onOverlayReenter, onOverlayChange };
+
+  if (open && !prevOpenRef.current) {
+    if (exitTimerRef.current !== null) {
+      clearTimeout(exitTimerRef.current);
+      exitTimerRef.current = null;
+    }
+    exitingRef.current = false;
+    activeCoordinator?.onOverlayChange(true);
+    onOverlayChange?.(true);
+  } else if (!open && prevOpenRef.current) {
+    if (exitTimerRef.current !== null) {
+      clearTimeout(exitTimerRef.current);
+      exitTimerRef.current = null;
+    }
+    exitingRef.current = true;
+    activeCoordinator?.onOverlayExitStart();
+    onOverlayExitStart?.();
+    const delay = Number.isFinite(exitDurationMs) && exitDurationMs >= 0 ? exitDurationMs : MOBILE_SCREEN_EXIT_MS;
+    exitTimerRef.current = setTimeout(() => {
+      exitTimerRef.current = null;
+      if (!exitingRef.current) return;
+      exitingRef.current = false;
+      callbacksRef.current.activeCoordinator?.onOverlayChange(false);
+      callbacksRef.current.onOverlayChange?.(false);
+    }, delay);
+  }
+  prevOpenRef.current = open;
+
+  useEffect(() => {
+    const coord = callbacksRef.current.activeCoordinator;
+    const unsubscribeFlush = coord?.subscribeFlushExit(() => {
+      if (exitTimerRef.current !== null) {
+        clearTimeout(exitTimerRef.current);
+        exitTimerRef.current = null;
+      }
+      exitingRef.current = false;
+      // 按 6072e9be6 恢复（LP-0330）：旧位置 scripts/conversation-pane-parity-subagents.test.mjs:866-888,1035-1043，
+      // 同步递增 flushSignal 冲刷底层 MobileScreen 退场定时器，杜绝快速重开覆盖页或 404 强关时残留退场误抢焦。
+      setFlushSeq(seq => seq + 1);
+    });
+    const handlePopState = (event: PopStateEvent) => {
+      if (!exitingRef.current) return;
+      const state = event.state as Record<string, unknown> | null;
+      // 按 6072e9be6 恢复（LP-0330 / LP-0798）：旧位置 assets/harness/subagent-views.js:883-901 与 task-views.js:906-1000，
+      // 165ms 退场期内 popstate 重进裁决须覆盖全部 5 个手机整页路由键（含 elvesSubagentsView 与 elvesTaskView）。
+      const route = (state?.elvesTools ?? state?.elvesFiles ?? state?.elvesSubagentsView ?? state?.elvesTaskView ?? state?.elvesSideCreation) as
+        | { readonly context?: unknown; readonly parentThreadId?: unknown }
+        | undefined;
+      if (!route || typeof route !== "object") return;
+      const matchBase = (base: MobileOverlayBaseContext): boolean => {
+        if (typeof route.parentThreadId === "string" && route.parentThreadId) {
+          return route.parentThreadId === (base.threadId || "");
+        }
+        if (typeof route.context === "string" && route.context) {
+          if (base.threadId) return route.context.includes(base.threadId);
+          if (base.projectId) return route.context.includes(base.projectId);
+        }
+        return true;
+      };
+      const outcome = callbacksRef.current.onOverlayReenter
+        ? callbacksRef.current.onOverlayReenter(matchBase)
+        : (callbacksRef.current.activeCoordinator?.onOverlayReenter(matchBase) ?? "none");
+      if (outcome === "rejected") {
+        event.stopImmediatePropagation?.();
+      } else if (outcome === "cleared") {
+        if (exitTimerRef.current !== null) {
+          clearTimeout(exitTimerRef.current);
+          exitTimerRef.current = null;
+        }
+        exitingRef.current = false;
+      }
+    };
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("popstate", handlePopState, true);
+    }
+    return () => {
+      unsubscribeFlush?.();
+      if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+        window.removeEventListener("popstate", handlePopState, true);
+      }
+      if (exitTimerRef.current !== null) {
+        clearTimeout(exitTimerRef.current);
+        exitTimerRef.current = null;
+      }
+      // 按 6072e9be6 恢复（LP-0330 / LP-0798）：旧位置 scripts/conversation-pane-parity-subagents.test.mjs:1008-1015,1055-1079，
+      // 窄转宽直接卸载 MobileReaderOverlay 时必须同步释放覆盖锁，防止下层主会话与会话菜单永久残留 inert 死锁。
+      const hadActiveOverlay = prevOpenRef.current || exitingRef.current;
+      exitingRef.current = false;
+      if (hadActiveOverlay) {
+        prevOpenRef.current = false;
+        coord?.onOverlayChange(false);
+        callbacksRef.current.onOverlayChange?.(false);
+      }
+    };
+  }, [activeCoordinator]);
+
   const hasDetailLayer = Boolean(open && parentListTab && activeTab);
   const baseTab = hasDetailLayer ? parentListTab : activeTab;
   const detailTab = hasDetailLayer ? activeTab : null;
@@ -233,6 +435,14 @@ export function MobileReaderOverlay({
         activeTab={baseTab}
         layer="list"
         suspended={hasDetailLayer}
+        backPending={backPending && !hasDetailLayer}
+        flushSignal={flushSeq}
+        restoreFocusTo={restoreFocusTo}
+        isAndroidContainer={isAndroidContainer}
+        collectedQuoteCount={collectedQuoteCount}
+        onQuoteSelection={onQuoteSelection}
+        onCopySelection={onCopySelection}
+        onReturnToConversation={onReturnToConversation}
         onBack={onBack}
         onRefresh={baseTab && onRefreshTab ? onRefreshTab(baseTab) : undefined}
         renderTab={renderTab}
@@ -243,6 +453,14 @@ export function MobileReaderOverlay({
         scopeKey={scopeKey}
         activeTab={detailTab}
         layer="detail"
+        parentTabKind={baseTab?.kind ?? null}
+        backPending={backPending}
+        flushSignal={flushSeq}
+        isAndroidContainer={isAndroidContainer}
+        collectedQuoteCount={collectedQuoteCount}
+        onQuoteSelection={onQuoteSelection}
+        onCopySelection={onCopySelection}
+        onReturnToConversation={onReturnToConversation}
         onBack={onBack}
         onRefresh={detailTab && onRefreshTab ? onRefreshTab(detailTab) : undefined}
         renderTab={renderTab}

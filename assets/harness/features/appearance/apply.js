@@ -15,6 +15,7 @@ import {
   automaticThemeLightLuxMin,
   automaticThemeStableMs,
   beginThemeDiagnosticTransition,
+  clearPendingThemeOverrides,
   clearThemeDiagnosticTimers,
   consumeRepairedThemeFallback,
   currentAutomaticThemeLightLux,
@@ -517,12 +518,23 @@ export function createAppearanceRuntimeBridge() {
     },
     setAppearanceThemeMode,
     resetAppearanceToDefaults: async () => {
-      setAppearance(defaultAppearance());
-      await deleteRemoteBackground().catch(() => {});
+      // 用户要求外观恢复先二次确认；名称明确为“恢复默认外观”，只恢复当前客户端外观，不重置共享设置。（LP-0438 按 6072e9be6 恢复）
+      await deleteRemoteBackground();
       setRemoteBackground({ dataUrl: "", name: "" });
       rememberCustomRemoteBackgroundPresence(false);
+      const preserved = Object.fromEntries(
+        ["conversationWidth", "projectThreadLimit", "liveThreadCacheLimit", "sessionTypes", "sessionInstances", "sessionFilter"].map(key => [
+          key,
+          appearance[key],
+        ]),
+      );
+      clearPendingThemeOverrides();
+      setAppearance({ ...defaultAppearance(appearance.theme), ...preserved });
       applyAppearance(true);
     },
+    // 按 6072e9be6 恢复（LP-0428）：旧位置 assets/harness/features/appearance/apply.js:372-378；
+    // 向外观设置页暴露实时缓存的 ambientLightStatus，打开外观页即刻展示当前光照而不先闪显 "-- lux"。
+    getAmbientLightStatus: () => ({ ...ambientLightStatus }),
     subscribeAndroidAmbientLight,
     currentAutomaticThemeLightLux,
     setAutomaticThemeLightLux,

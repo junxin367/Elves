@@ -3,7 +3,15 @@ import { type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouse
 import type { PreparedRecentSidebarView } from "../../stores/sidebarStore";
 import { EraserIcon, InstanceBackendIcon, SlidersHorizontalIcon } from "./ShellIcons";
 import { SidebarThreadActionSlot } from "./SidebarRowBadges";
-import { resolveSessionStatus, resolveThreadProjectName, resolveThreadSecondaryBadges, type SidebarThreadEntry, type ThreadDeletionRecord } from "./shellModel";
+import {
+  buildThreadRowTitleTooltip,
+  resolveSessionStatus,
+  resolveThreadBackend,
+  resolveThreadProjectName,
+  resolveThreadSecondaryBadges,
+  type SidebarThreadEntry,
+  type ThreadDeletionRecord,
+} from "./shellModel";
 
 export interface SidebarRecentViewProps {
   readonly view: PreparedRecentSidebarView;
@@ -20,6 +28,8 @@ export interface SidebarRecentViewProps {
   /** 当前已展开上下文菜单的会话 ID（用于保持行高亮、显现「…」并隐藏状态图标） */
   readonly activeMenuThreadId?: string | null;
   readonly priorityClearing: boolean;
+  /** 按 6072e9be6 恢复（LP-0740 / LP-0741）：清除已读按钮完整禁用态（clearing || !scope || !online || readOnly） */
+  readonly priorityClearDisabled?: boolean;
   readonly priorityOptionsMenuOpen: boolean;
   readonly priorityMenuItems: readonly PopoverMenuItem[];
   readonly loadingMore: boolean;
@@ -29,7 +39,7 @@ export interface SidebarRecentViewProps {
   readonly onClearPriorityRead: (ids: readonly string[]) => void;
   readonly onPriorityOptionsMenuOpenChange: (open: boolean) => void;
   readonly onPriorityAreaHoverChange: (hovering: boolean, pointerType?: string) => void;
-  readonly onSidebarPressChange: (pressing: boolean) => void;
+  readonly onSidebarPressChange?: (pressing: boolean) => void;
   readonly onSelectThread: (thread: SidebarThreadEntry) => void;
   readonly onOpenThreadContextMenu: (thread: SidebarThreadEntry, inPrioritySection: boolean, point: ContextMenuPoint) => void;
   readonly onRowPointerDown: (event: ReactPointerEvent<HTMLElement>, openMenu: (point: ContextMenuPoint) => void, rowKey: string) => void;
@@ -100,6 +110,7 @@ export function SidebarRecentView({
   showRowMenuAlways = false,
   activeMenuThreadId = null,
   priorityClearing,
+  priorityClearDisabled,
   priorityOptionsMenuOpen,
   priorityMenuItems,
   loadingMore,
@@ -109,7 +120,6 @@ export function SidebarRecentView({
   onClearPriorityRead,
   onPriorityOptionsMenuOpenChange,
   onPriorityAreaHoverChange,
-  onSidebarPressChange,
   onSelectThread,
   onOpenThreadContextMenu,
   onRowPointerDown,
@@ -118,6 +128,12 @@ export function SidebarRecentView({
   onLoadMoreServer,
 }: SidebarRecentViewProps) {
   const isSectionExpanded = (sectionKey: string) => searchActive || !collapsedSectionIds.has(sectionKey);
+  // 按 6072e9be6 恢复（LP-0738）：旧位置 assets/harness/features/sidebar/list.js:1692-1696；搜索态点击分组头短路，不篡改已保存折叠态。
+  const handleToggleSection = (sectionKey: string) => {
+    if (searchActive) return;
+    onToggleSection(sectionKey);
+  };
+  const effectivePriorityClearDisabled = priorityClearDisabled ?? (priorityClearing || readOnly);
 
   const renderRecentThreadRow = (thread: SidebarThreadEntry, scopeKey: string, inPrioritySection: boolean) => {
     const rowKey = `${scopeKey}:${thread.id}`;
@@ -125,6 +141,8 @@ export function SidebarRecentView({
     const deletion = getThreadDeletion(thread.id);
     const badges = resolveThreadSecondaryBadges(thread, { deletion });
     const titleText = thread.title?.trim() || thread.id;
+    const titleTooltip = buildThreadRowTitleTooltip(thread, status, deletion);
+    const threadBackend = resolveThreadBackend(thread);
     const projectName = resolveThreadProjectName(thread, view.projectNameById);
     const isSelected = selectedThreadId === thread.id;
     const isMenuOpen = activeMenuThreadId === thread.id;
@@ -163,11 +181,8 @@ export function SidebarRecentView({
         }}
         onKeyDown={handleKeyDown}
         onPointerDown={event => {
-          if (event.button === 0 && event.isPrimary) onSidebarPressChange(true);
           onRowPointerDown(event, openMenuAt, rowKey);
         }}
-        onPointerUp={() => onSidebarPressChange(false)}
-        onPointerCancel={() => onSidebarPressChange(false)}
         onContextMenu={(event: ReactMouseEvent<HTMLDivElement>) => {
           event.preventDefault();
           event.stopPropagation();
@@ -183,10 +198,11 @@ export function SidebarRecentView({
           badges.isDeletionLocked && "opacity-60",
         )}
       >
-        <div className="thread-copy flex min-w-0 flex-1 flex-col justify-center overflow-hidden">
+        <div title={titleTooltip} className="thread-copy flex min-w-0 flex-1 flex-col justify-center overflow-hidden">
           <div className="thread-label flex min-w-0 items-center gap-[3px] leading-[20px]">
+            {/* 用户要求 Codex、Claude 与 Antigravity 列表均显示对应品牌，置顶不再用通用聊天图标；最近列表仅在标题行放图标，与项目/置顶列表共用 1em 尺寸、3px 间距和文字居中对齐规则。（LP-0738 按 6072e9be6 恢复） */}
             {/* 对齐 6072e9be6 conversation.css:426：保留原品牌配色且按文字 1em 缩放，严禁叠加 text-muted 或 opacity-* 覆盖品牌色。 */}
-            {showMultiInstanceBadge && thread.backend ? <InstanceBackendIcon backend={thread.backend} size="1em" className="shrink-0" /> : null}
+            <InstanceBackendIcon backend={threadBackend} size="1em" className="shrink-0" />
             <span className="min-w-0 flex-1 truncate">{titleText}</span>
           </div>
           <span className="thread-project truncate text-[0.78571rem] font-normal leading-[16px] text-muted">{projectName}</span>
@@ -229,7 +245,7 @@ export function SidebarRecentView({
           sectionKey="list:priority"
           label="优先事项"
           expanded={priorityExpanded}
-          onToggle={() => onToggleSection("list:priority")}
+          onToggle={() => handleToggleSection("list:priority")}
           actions={
             <>
               {hasVisibleClearable ? (
@@ -237,7 +253,7 @@ export function SidebarRecentView({
                   <button
                     type="button"
                     data-priority-clear="true"
-                    disabled={priorityClearing || readOnly}
+                    disabled={effectivePriorityClearDisabled}
                     aria-label={priorityClearing ? "正在清除已读会话" : "清除已读会话"}
                     onClick={() => onClearPriorityRead(view.clearablePriorityIds)}
                     // 用户要求（2026-12-18，对齐 6072e9be6 tokens.css:142 & layout.css:273）：优先事项清除图标按钮悬停保持透明无灰底，仅提亮前景并按压降透。
@@ -267,6 +283,19 @@ export function SidebarRecentView({
                     data-priority-options="true"
                     aria-label="优先事项更多功能"
                     title="优先事项更多功能"
+                    // 按 6072e9be6 恢复（LP-0741）：旧位置 assets/harness/features/sidebar/list.js:1957；键盘聚焦按 ArrowDown/ArrowUp 展开菜单。
+                    onKeyDown={event => {
+                      if (
+                        !priorityOptionsMenuOpen &&
+                        !event.altKey &&
+                        !event.ctrlKey &&
+                        !event.metaKey &&
+                        (event.key === "ArrowDown" || event.key === "ArrowUp")
+                      ) {
+                        event.preventDefault();
+                        onPriorityOptionsMenuOpenChange(true);
+                      }
+                    }}
                     // 用户要求（2026-12-18，对齐 6072e9be6 tokens.css:142 & layout.css:217）：优先事项选项图标按钮悬停保持透明无灰底，仅展开态 aria-expanded=true 显示底色。
                     className="priority-options-button elves-focus-ring inline-flex h-[var(--control-inline-size,28px)] w-[var(--control-inline-size,28px)] cursor-pointer items-center justify-center rounded-[var(--radius-control,8px)] border-0 bg-transparent p-0 text-muted hover:text-fg active:enabled:opacity-65 aria-[expanded=true]:bg-hover aria-[expanded=true]:text-fg"
                   >
@@ -287,7 +316,7 @@ export function SidebarRecentView({
       {/* 2. 可选置顶分组（list:pinned）：开启「显示置顶」时始终保留分组标题 */}
       {showPinned ? (
         <section data-section-id="list:pinned">
-          <RecentSectionHeader sectionKey="list:pinned" label="置顶" expanded={pinnedExpanded} onToggle={() => onToggleSection("list:pinned")} />
+          <RecentSectionHeader sectionKey="list:pinned" label="置顶" expanded={pinnedExpanded} onToggle={() => handleToggleSection("list:pinned")} />
           {pinnedExpanded && view.pinnedThreads.length > 0 ? (
             <div className="sidebar-section-body">{view.pinnedThreads.map(thread => renderRecentThreadRow(thread, "pinned", false))}</div>
           ) : null}
@@ -300,7 +329,7 @@ export function SidebarRecentView({
         const expanded = isSectionExpanded(sectionKey);
         return (
           <section key={sectionKey} data-section-id={sectionKey}>
-            <RecentSectionHeader sectionKey={sectionKey} label={group.label} expanded={expanded} onToggle={() => onToggleSection(sectionKey)} />
+            <RecentSectionHeader sectionKey={sectionKey} label={group.label} expanded={expanded} onToggle={() => handleToggleSection(sectionKey)} />
             {expanded ? <div className="sidebar-section-body">{group.items.map(thread => renderRecentThreadRow(thread, group.key, false))}</div> : null}
           </section>
         );

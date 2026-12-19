@@ -13,6 +13,7 @@ import {
   extractInstanceDisplayPreferences,
 } from "../adapter/instanceAdapter";
 import type { InstanceInventoryRow, InstanceSettingsPayload, SettingsInstanceRecord } from "../model/instanceSettingsModel";
+import { readRememberedSettingsInstance, rememberSettingsInstance, resolveInstanceSelectionOnSync } from "../instances/InstanceRuntimeCard";
 import type { SettingsRuntimeBridge } from "../runtimeBridge";
 import { InstanceSelectField } from "../shared/InstanceSelectField";
 import { SettingReadonlyValue, SettingRow, SettingsCard, SettingsPageFooter, SettingsSection } from "../shared/SettingRow";
@@ -444,7 +445,19 @@ function useHooksSettings(props: HooksSectionProps) {
           return;
         }
       }
-      const nextId = rt.selectedId || pickDefaultHookInstance(list);
+      // 按 6072e9be6 恢复（LP-0711）：旧位置 features/settings/instance-settings.js:2911-2940（首次进入优先恢复上次设置页记忆实例，已显式选中目标失效时保留原目标并停止写入）
+      const scope = bridge.platform.authorizationScope();
+      const remembered = !rt.selectedId ? readRememberedSettingsInstance(scope) : "";
+      const decision = resolveInstanceSelectionOnSync({
+        sorted: list,
+        explicitTarget: rt.selectedId,
+        rememberedTarget: remembered,
+        allowUninstalled: false,
+        mode: "show",
+        userSelected: Boolean(rt.selectedId),
+        hasRecord: Boolean(rt.record),
+      });
+      const nextId = decision.kind === "empty" ? pickDefaultHookInstance(list) : decision.instanceId;
       if (nextId !== rt.selectedId) setSelected(nextId);
       await loadHooks(nextId, list, { force });
     },
@@ -508,15 +521,20 @@ export function HooksSection(props: HooksSectionProps) {
         <SettingRow
           title="会话实例"
           control={
+            // 按 6072e9be6 恢复（LP-0711）：旧位置 features/settings/instance-settings.js:1503,2960-2968（扩展页禁用报错及未安装项，切换实例同步写入设置页记忆）
             <InstanceSelectField
               instances={currentInstances}
               value={effectiveSelectedId}
               allowUninstalled={false}
+              allowUnavailable={false}
               disabled={state.saving || state.detecting}
               placeholder={state.detecting ? "正在检测实例…" : "选择会话实例"}
               ariaLabel="选择钩子所属会话实例"
               onValueChange={nextId => {
-                if (nextId !== effectiveSelectedId) setSelected(nextId);
+                if (nextId !== effectiveSelectedId) {
+                  rememberSettingsInstance(nextId, bridge.platform.authorizationScope());
+                  setSelected(nextId);
+                }
               }}
             />
           }

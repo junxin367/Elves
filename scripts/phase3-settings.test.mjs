@@ -6,7 +6,23 @@ import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { maskAccountEmail } from "../assets/harness/format.js";
 import * as harnessBgPresets from "../assets/harness/features/appearance/background-presets.js";
-import { loadHarnessCss } from "./harness-css-helper.mjs";
+import { loadHarnessCss, loadUiStylesheet } from "./harness-css-helper.mjs";
+import {
+  createCodexPermissionRecordFixture,
+  createCodexPermissionsSectionProps,
+  createDeferredEnvReadPromise,
+  createIdleModelVisibilityQueueStub,
+  createInstancesSectionHarnessGlobals,
+  createInstructionsDeferredRequest,
+  createMemoryStorageStub,
+  createMinimalReactHookRunner,
+  createModelVisibilityPickerGlobals,
+  createPermissionsSectionHarnessGlobals,
+  createSettingsPageHarnessGlobals,
+  createSharedSettingsSnapshotFixture,
+  transformTsxFileClassic,
+  triggerOnboardingDialog,
+} from "./fixtures/logic-parity-test-helpers.mjs";
 import { REPO_ROOT, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
 const settingsModel = await importWorkspaceModule("apps/elves-workspace/src/pages/settings/settingsModel.ts");
@@ -23,6 +39,108 @@ const httpClientMod = await importWorkspaceModule("apps/elves-workspace/src/page
 const sharedAdapterMod = await importWorkspaceModule("apps/elves-workspace/src/pages/settings/adapter/sharedAdapter.ts");
 const instAdapterMod = await importWorkspaceModule("apps/elves-workspace/src/pages/settings/adapter/instanceAdapter.ts");
 const extAdapterMod = await importWorkspaceModule("apps/elves-workspace/src/pages/settings/adapter/extensionAdapter.ts");
+const catalogCtrlMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerCatalogController.ts");
+const threadLiveStoreMod = await importWorkspaceModule("apps/elves-workspace/src/stores/threadLiveStore.ts");
+const composerModelMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerModel.ts");
+const composerAutocompleteModelMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerAutocompleteModel.ts");
+const composerFileMentionsMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerFileMentions.ts");
+
+async function loadTsxModuleExports(relPath, exportNames, extraGlobals = {}) {
+  const transformed = await transformTsxFileClassic(REPO_ROOT, relPath);
+  const exportedSymbolMap = new Map();
+  for (const match of transformed.code.matchAll(/\bexport\s+(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z_$][\w$]*)/g)) {
+    exportedSymbolMap.set(match[1], match[1]);
+  }
+  for (const match of transformed.code.matchAll(/^\s*export\s*\{([\s\S]*?)\}\s*;\s*$/gm)) {
+    for (const rawSpec of match[1].split(",")) {
+      const spec = rawSpec.trim();
+      if (!spec || spec.startsWith("type ")) continue;
+      const parts = spec.split(/\s+as\s+/);
+      const localName = parts[0].trim();
+      const exportedName = (parts[1] ?? parts[0]).trim();
+      if (localName && exportedName) exportedSymbolMap.set(exportedName, localName);
+    }
+  }
+  const bodyCode = transformed.code
+    .replace(/^\s*import\s+[\s\S]*?;\s*$/gm, "")
+    .replace(/^\s*export\s*\{[\s\S]*?\}\s*;\s*$/gm, "")
+    .replace(/\bexport\s+(?=function|const|let|var|class|async\s+function)/g, "");
+  const stubNs = () => new Proxy({}, { get: () => () => null });
+  const env = {
+    __h: (type, props, ...children) => ({ type, props: { ...(props || {}), children } }),
+    __Frag: Symbol("Fragment"),
+    cn: (...parts) => parts.filter(Boolean).join(" "),
+    BaseMenu: stubNs(),
+    BasePopover: stubNs(),
+    BaseTooltip: stubNs(),
+    useState: init => [typeof init === "function" ? init() : init, () => {}],
+    useEffect: () => {},
+    useLayoutEffect: () => {},
+    useMemo: fn => fn(),
+    useCallback: fn => fn,
+    useRef: init => ({ current: init }),
+    useId: () => "test-id",
+    createContext: init => ({ Provider: ({ children }) => children, _currentValue: init }),
+    useContext: ctx => ctx?._currentValue,
+    isValidElement: () => false,
+    cloneElement: x => x,
+    MENU_EXIT_DURATION_MS: 120,
+    PROMPT_OPTIMIZATION_EMOJI: "✨️",
+    prefersReducedMotion: () => false,
+    ...extraGlobals,
+  };
+  const keys = Object.keys(env);
+  const exportExpr = exportNames
+    .map(n => {
+      const localName = exportedSymbolMap.get(n);
+      return localName ? `${n}: typeof ${localName} !== "undefined" ? ${localName} : undefined` : `${n}: undefined`;
+    })
+    .join(", ");
+  const factory = new Function(...keys, `${bodyCode}\nreturn { ${exportExpr} };`);
+  return factory(...keys.map(k => env[k]));
+}
+
+const selectMod = await loadTsxModuleExports("packages/elves-ui/src/primitives/Select.tsx", [
+  "resolveSelectFilteredOptions",
+  "resolveSelectTriggerOpenEdge",
+  "Select",
+]);
+const popoverMenuMod = await loadTsxModuleExports("packages/elves-ui/src/primitives/PopoverMenu.tsx", [
+  "resolvePopoverMenuFilteredItems",
+  "shouldShowMenuSearch",
+  "PopoverMenu",
+]);
+const tooltipMod = await loadTsxModuleExports("packages/elves-ui/src/primitives/Tooltip.tsx", [
+  "HOVER_POPUP_DELAY_MS",
+  "resolveSideTooltipPoint",
+  "canOpenHoverTooltip",
+  "registerPinnedTooltipId",
+  "Tooltip",
+]);
+const autocompleteMod = await loadTsxModuleExports(
+  "apps/elves-workspace/src/workspace/conversation/ComposerAutocompleteMenu.tsx",
+  [
+    "resolveSlashMenuDisplayState",
+    "buildAutocompleteQuerySegmentKey",
+    "shouldAcceptAsyncSkillError",
+    "syncAutocompleteMenuScroll",
+    "buildFlattenedAutocompleteEntries",
+    "ComposerAutocompleteMenu",
+  ],
+  {
+    getAutocompleteOptionId: composerFileMentionsMod.getAutocompleteOptionId,
+    filterFileMentionCandidates: composerModelMod.filterFileMentionCandidates,
+    filterSlashAutocompleteItems: composerModelMod.filterSlashAutocompleteItems,
+    resolveSlashMenuDisplayState: composerAutocompleteModelMod.resolveSlashMenuDisplayState,
+    buildAutocompleteQuerySegmentKey: composerAutocompleteModelMod.buildAutocompleteQuerySegmentKey,
+    shouldAcceptAsyncSkillError: composerAutocompleteModelMod.shouldAcceptAsyncSkillError,
+    syncAutocompleteMenuScroll: composerAutocompleteModelMod.syncAutocompleteMenuScroll,
+  },
+);
+const extraCardsMod = await loadTsxModuleExports("apps/elves-workspace/src/pages/settings/instances/ExtraSettingsCards.tsx", [
+  "createClaudeRecapController",
+  "ExtraSettingsCards",
+]);
 
 const {
   applySharedPreferencesToInstances,
@@ -75,7 +193,7 @@ test("clampAppearanceSettings：默认字号与外观边界严格对齐产品规
   assert.equal(defaults.conversationWidth, 950);
   assert.equal(defaults.liveThreadCacheLimit, 4);
   assert.equal(defaults.themePreset, "elver");
-  assert.equal(defaults.themeMode, "system");
+  assert.equal(defaults.themeMode, "manual");
   assert.deepEqual(defaults, DEFAULT_APPEARANCE_SETTINGS);
 
   // 确认内置预设包含 Elver / ChatGPT / VS Code Plus
@@ -127,7 +245,7 @@ test("clampAppearanceSettings：上下越界、小数、字符串与非法输入
   assert.equal(aboveMax.conversationWidth, 3840);
   assert.equal(aboveMax.liveThreadCacheLimit, 20);
 
-  // 小数取整、数字字符串、旧版 "auto" 主题模式与无效字段回退基线
+  // 小数取整、数字字符串、manual/auto 主题模式单一口径与无效字段回退基线
   const base = clampAppearanceSettings({
     themeMode: "dark",
     themePreset: "chatgpt",
@@ -135,6 +253,7 @@ test("clampAppearanceSettings：上下越界、小数、字符串与非法输入
     conversationWidth: 1100,
     backgroundFit: "contain",
   });
+  assert.equal(base.themeMode, "manual");
   const patched = clampAppearanceSettings(
     {
       themeMode: "auto",
@@ -152,7 +271,9 @@ test("clampAppearanceSettings：上下越界、小数、字符串与非法输入
     },
     base,
   );
-  assert.equal(patched.themeMode, "system");
+  assert.equal(patched.themeMode, "auto");
+  assert.equal(clampAppearanceSettings({ themeMode: "system" }, patched).themeMode, "auto");
+  assert.equal(clampAppearanceSettings({ themeMode: "manual" }, patched).themeMode, "manual");
   assert.equal(patched.themePreset, "chatgpt");
   assert.equal(patched.fontSize, 18);
   assert.equal(patched.codeFontSize, 12);
@@ -165,6 +286,142 @@ test("clampAppearanceSettings：上下越界、小数、字符串与非法输入
   assert.equal(patched.liveThreadCacheLimit, 9);
   assert.equal(patched.uiFont, "");
   assert.equal(patched.codeFont, "JetBrains Mono");
+});
+
+// 搬自 6072e9be6 scripts/harness-ui-state/03-files-subagents-filters.case.mjs:2145-2233（LP-0332）
+test("LP-0332：appearanceModel 统一 manual/auto 单一口径并对齐 03-files-subagents-filters.case.mjs:2145-2233 默认配置、阅读字号与多主题色板隔离", async () => {
+  // 1) appearanceModel.ts：DEFAULT_APPEARANCE_SETTINGS.themeMode 与 clampAppearanceSettings 统一 manual/auto 单一口径
+  assert.equal(DEFAULT_APPEARANCE_SETTINGS.themeMode, "manual");
+  assert.equal(clampAppearanceSettings().themeMode, "manual");
+  assert.equal(clampAppearanceSettings({ themeMode: "auto" }).themeMode, "auto");
+  assert.equal(clampAppearanceSettings({ themeMode: "manual" }).themeMode, "manual");
+  assert.equal(clampAppearanceSettings({ themeMode: "system" }).themeMode, "manual");
+  assert.equal(clampAppearanceSettings({ themeMode: "dark" }, { themeMode: "auto" }).themeMode, "auto");
+  assert.deepEqual(appearanceModelMod.resolveStoredAppearanceThemeSelection("auto", "dark"), { themeMode: "auto", theme: "dark" });
+  assert.deepEqual(appearanceModelMod.resolveStoredAppearanceThemeSelection("system", "light"), { themeMode: "auto", theme: "light" });
+  assert.deepEqual(appearanceModelMod.resolveStoredAppearanceThemeSelection("dark", "light"), { themeMode: "manual", theme: "dark" });
+  assert.deepEqual(appearanceModelMod.resolveStoredAppearanceThemeSelection("light", "dark"), { themeMode: "manual", theme: "light" });
+
+  // 2) 搬运 03-files-subagents-filters.case.mjs:2145-2233：真实 theme.js 读取默认配置、阅读字号钳位、旧颜色兼容与多主题色板隔离
+  const themeMod = await import(pathToFileURL(path.join(REPO_ROOT, "assets/harness/features/appearance/theme.js")).href);
+  const origLocalStorage = globalThis.localStorage;
+  const origAppearance = themeMod.appearance;
+  const disk = new Map();
+  globalThis.localStorage = {
+    getItem: key => (disk.has(key) ? disk.get(key) : null),
+    setItem: (key, value) => disk.set(key, String(value)),
+    removeItem: key => disk.delete(key),
+    clear: () => disk.clear(),
+  };
+  try {
+    const loaded = await themeMod.loadBuiltinThemes({
+      force: true,
+      fetchImpl: async url => {
+        const fileName = String(url).split("/").pop();
+        const body = readFileSync(path.join(REPO_ROOT, "assets/harness/themes", fileName), "utf8");
+        return { ok: true, status: 200, text: async () => body, json: async () => JSON.parse(body) };
+      },
+    });
+    assert.equal(loaded.ok, true);
+
+    // 2a) 文件阅读字号默认 13，旧配置和新设置都限制在 6 至 32 且独立于全局字号（原 case:2145-2168）
+    for (const [saved, expected] of [
+      [undefined, 13],
+      [null, 13],
+      [6, 6],
+      [12, 12],
+      [13, 13],
+      [14, 14],
+      [16, 16],
+      [32, 32],
+      [40, 32],
+      [5, 6],
+      ["8", 13],
+    ]) {
+      globalThis.localStorage.setItem("elves-web-appearance", JSON.stringify({ fontSize: 20, fileReadingFontSize: saved }));
+      const next = themeMod.readAppearance();
+      themeMod.setAppearance(next);
+      assert.equal(themeMod.currentFileReadingFontSize(), expected);
+      assert.equal(next.fontSize, 20);
+    }
+    assert.equal(themeMod.defaultAppearance().fileReadingFontSize, 13);
+
+    // 2b) 新会话设置默认仅 Codex、正文 950、界面 14/代码 12/文件阅读 13px、themeMode=manual，兼容旧颜色及隔离主题（原 case:2170-2233）
+    disk.clear();
+    const defaults = themeMod.readAppearance();
+    assert.equal(defaults.themeMode, "manual");
+    assert.equal(defaults.themeMode, DEFAULT_APPEARANCE_SETTINGS.themeMode);
+    assert.deepEqual(JSON.parse(JSON.stringify(defaults.sessionTypes)), {
+      codex: true,
+      claude: false,
+      antigravity: false,
+    });
+    assert.equal(defaults.conversationWidth, 950);
+    assert.equal(defaults.fontSize, 14);
+    assert.equal(defaults.codeFontSize, 12);
+    assert.equal(defaults.fileReadingFontSize, 13);
+    assert.equal(defaults.uiFont, "");
+    assert.equal(defaults.codeFont, "");
+    assert.equal(defaults.themePreset, "elver");
+    assert.deepEqual(JSON.parse(JSON.stringify(defaults.colors)), {
+      light: { background: "#ffffff", foreground: "#1a1c1f", accent: "#0078d4", button: "#16a34a", contrast: 45 },
+      dark: { background: "#222222", foreground: "#d4d4d4", accent: "#0078d4", button: "#16a34a", contrast: 60 },
+    });
+    // 2026-12-17 用户要求默认内置背景透明度由旧 5 调整为 30%，与 DEFAULT_APPEARANCE_SETTINGS 一致
+    assert.equal(defaults.backgroundOpacity, 30);
+    assert.equal(defaults.backgroundOpacity, DEFAULT_APPEARANCE_SETTINGS.backgroundOpacity);
+
+    // 核对 appearanceModel BUILTIN_THEME_PRESETS 与 theme.js 默认色板同源
+    const elverPreset = BUILTIN_THEME_PRESETS.find(item => item.id === "elver");
+    assert.deepEqual(elverPreset?.colors, defaults.colors);
+
+    globalThis.localStorage.setItem(
+      "elves-web-appearance",
+      JSON.stringify({
+        fontSize: 17,
+        codeFontSize: 18,
+        fileReadingFontSize: 15,
+        conversationWidth: 100000,
+        uiFont: "Consolas;url(invalid)",
+        colors: { dark: { background: "#232323" } },
+      }),
+    );
+    const migrated = themeMod.readAppearance();
+    assert.equal(migrated.fontSize, 17);
+    assert.equal(migrated.conversationWidth, 950);
+    assert.equal(migrated.codeFontSize, 18);
+    assert.equal(migrated.fileReadingFontSize, 15);
+    assert.equal(migrated.uiFont, "");
+    assert.equal(migrated.colors.dark.background, "#232323");
+    assert.equal(migrated.palettes["vscode-plus"].dark.background, "#1f1f1f");
+    migrated.palettes["vscode-plus"].dark.background = "#123456";
+    assert.equal(migrated.palettes.chatgpt.dark.background, "#232323");
+
+    globalThis.localStorage.setItem(
+      "elves-web-appearance",
+      JSON.stringify({
+        theme: "dark",
+        themePreset: "vscode-plus",
+        palettes: {
+          elver: { light: { button: "#123456", contrast: 0 } },
+          "vscode-plus": { dark: { button: "#abcdef", contrast: 100 } },
+        },
+        backgroundOpacity: 1,
+      }),
+    );
+    const configured = themeMod.readAppearance();
+    assert.equal(configured.themePreset, "vscode-plus");
+    assert.equal(configured.colors.dark.button, "#abcdef");
+    assert.equal(configured.colors.dark.contrast, 100);
+    assert.equal(configured.palettes.elver.light.button, "#123456");
+    assert.equal(configured.palettes.elver.light.contrast, 0);
+    assert.equal(configured.palettes.elver.dark.button, "#16a34a");
+    assert.equal(configured.palettes.elver.dark.contrast, 60);
+    assert.equal(configured.backgroundOpacity, 1);
+  } finally {
+    themeMod.setAppearance(origAppearance);
+    globalThis.localStorage = origLocalStorage;
+  }
 });
 
 /* ---------- 2. Gemini 4 与通用思考深度能力表 ---------- */
@@ -641,51 +898,11 @@ test("R1-B P0-3：SettingsApiAdapter 真实对接后端 5 组设置端点、回�
     request: async (apiPath, options = {}) => {
       requests.push({ apiPath, method: options.method, body: options.body });
       if (apiPath === "/api/settings/shared" && options.method === "GET") {
-        return {
-          ok: true,
-          snapshot: {
-            epoch: "ep-1",
-            revision: 7,
-            settings: {
-              conversationWidth: 1080,
-              projectThreadLimit: 20,
-              sendShortcut: "enter",
-              sessionSendMode: "steer",
-              conversationNaming: {
-                enabled: true,
-                instanceId: "codex:local",
-                model: "gpt-5.4",
-                systemPrompt: DEFAULT_CONVERSATION_NAMING_PROMPT,
-                maxTitleChars: 42,
-                refreshEnabled: true,
-              },
-            },
-          },
-        };
+        return createSharedSettingsSnapshotFixture({ revision: 7, conversationWidth: 1080, systemPrompt: DEFAULT_CONVERSATION_NAMING_PROMPT });
       }
       if (apiPath === "/api/settings/shared" && options.method === "POST") {
         // 模拟后端跳号返回权威 revision=12（而非盲猜 prev+1=8）
-        return {
-          ok: true,
-          snapshot: {
-            epoch: "ep-1",
-            revision: 12,
-            settings: {
-              conversationWidth: 1200,
-              projectThreadLimit: 20,
-              sendShortcut: "enter",
-              sessionSendMode: "steer",
-              conversationNaming: {
-                enabled: true,
-                instanceId: "codex:local",
-                model: "gpt-5.4",
-                systemPrompt: DEFAULT_CONVERSATION_NAMING_PROMPT,
-                maxTitleChars: 42,
-                refreshEnabled: true,
-              },
-            },
-          },
-        };
+        return createSharedSettingsSnapshotFixture({ revision: 12, conversationWidth: 1200, systemPrompt: DEFAULT_CONVERSATION_NAMING_PROMPT });
       }
       if (apiPath === "/api/settings/conversation-naming") {
         return {
@@ -861,6 +1078,7 @@ test("源码守卫：SettingsPage 满足 4 组 12 子页架构、1000px 上限�
   const pageSource = readFileSync(path.join(settingsDir, "SettingsPage.tsx"), "utf8");
   const generalSource = readFileSync(path.join(settingsDir, "general/GeneralSection.tsx"), "utf8");
   const appearanceSource = readFileSync(path.join(settingsDir, "appearance/AppearanceSection.tsx"), "utf8");
+  const colorOverrideSource = readFileSync(path.join(settingsDir, "appearance/ColorOverrideList.tsx"), "utf8");
   const namingSource = readFileSync(path.join(settingsDir, "agents/ConversationNamingSection.tsx"), "utf8");
   const mcpModalsSource = readFileSync(path.join(settingsDir, "extensions/McpModals.tsx"), "utf8");
   const extShellSource = readFileSync(path.join(settingsDir, "extensions/ExtensionMatrixShell.tsx"), "utf8");
@@ -874,7 +1092,8 @@ test("源码守卫：SettingsPage 满足 4 组 12 子页架构、1000px 上限�
   assert.equal(/setRevision\s*\([^)]*\+\s*1/.test(combinedCodeOnly), false, "禁止盲猜 prev + 1 递增 revision");
   assert.match(generalSource, /projectThreadLimit/, "GeneralSection 必须包含 projectThreadLimit 控制项");
   assert.match(generalSource, /Segmented/);
-  assert.match(appearanceSource, /ColorPickerPopover/);
+  assert.match(appearanceSource, /ColorOverrideList/, "AppearanceSection 必须装配 ColorOverrideList");
+  assert.match(colorOverrideSource, /ColorPickerPopover/, "ColorOverrideList 必须复用 ColorPickerPopover");
   assert.match(appearanceSource, /背景图片/);
   assert.match(extShellSource, /SearchInput/);
   assert.match(extShellSource, /ConfirmDialog/);
@@ -1912,10 +2131,7 @@ test("Phase 3 外观冷启动回归（UIP-0002、UIP-0245）：老版本自定�
 });
 
 test("提示词弹窗 165ms 退场回归（UIP-0256）：关闭置 open=false 且父级清空会话/defaultValue 时保留正文且不闪现占位文案", async () => {
-  const { transformWithOxc } = await import("vite");
-  const promptDialogPath = path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/shared/SettingsPromptDialog.tsx");
   const extraCardsPath = path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/instances/ExtraSettingsCards.tsx");
-  const promptDialogSource = readFileSync(promptDialogPath, "utf8");
   const extraCardsSource = readFileSync(extraCardsPath, "utf8");
 
   // 1. 源码契约：ExtraSettingsCards 关闭弹窗时仅切 promptOpen=false，不得在 165ms 退场起点立即 setPromptSession(null)
@@ -1924,48 +2140,12 @@ test("提示词弹窗 165ms 退场回归（UIP-0256）：关闭置 open=false �
   assert.equal(/onOpenChange=\{open => \{\s*if \(!open\) setPromptSession\(null\)/.test(extraCardsSource), false);
 
   // 2. 在纯 Node 环境中编译并驱动真实 SettingsPromptDialog 组件跨 open=true -> open=false -> open=true 多轮渲染
-  const transformed = await transformWithOxc(promptDialogSource, promptDialogPath, {
-    lang: "tsx",
-    jsx: { runtime: "classic", pragma: "__h", pragmaFrag: "__Frag" },
-  });
+  const transformed = await transformTsxFileClassic(REPO_ROOT, "apps/elves-workspace/src/pages/settings/shared/SettingsPromptDialog.tsx");
   const bodyCode = transformed.code
     .replace(/^\s*import\s+[\s\S]*?;\s*$/gm, "")
     .replace(/\bexport\s+function\s+SettingsPromptDialog\b/, "function SettingsPromptDialog");
 
-  const states = [];
-  const memos = [];
-  const refs = [];
-  let stateIdx = 0;
-  let memoIdx = 0;
-  let refIdx = 0;
-  let dirtyState = false;
-  const hooks = {
-    useState(initial) {
-      const i = stateIdx++;
-      if (!(i in states)) states[i] = typeof initial === "function" ? initial() : initial;
-      const setState = next => {
-        const resolved = typeof next === "function" ? next(states[i]) : next;
-        if (!Object.is(states[i], resolved)) {
-          states[i] = resolved;
-          dirtyState = true;
-        }
-      };
-      return [states[i], setState];
-    },
-    useMemo(factory, deps) {
-      const i = memoIdx++;
-      const prev = memos[i];
-      if (!prev || !deps || prev.deps.length !== deps.length || deps.some((d, k) => !Object.is(d, prev.deps[k]))) {
-        memos[i] = { deps: deps ? [...deps] : [], value: factory() };
-      }
-      return memos[i].value;
-    },
-    useRef(initial) {
-      const i = refIdx++;
-      if (!(i in refs)) refs[i] = { current: initial };
-      return refs[i];
-    },
-  };
+  const { hooks, renderComponent, findNode } = createMinimalReactHookRunner("SettingsPromptDialog 渲染阶段状态更新未收敛");
 
   const ContainerDialog = Symbol("ContainerDialog");
   const ConfirmDialog = Symbol("ConfirmDialog");
@@ -1999,29 +2179,7 @@ test("提示词弹窗 165ms 退场回归（UIP-0256）：关闭置 open=false �
     Frag,
   );
 
-  const renderTree = props => {
-    let tree = null;
-    for (let pass = 0; pass < 10; pass += 1) {
-      stateIdx = 0;
-      memoIdx = 0;
-      refIdx = 0;
-      dirtyState = false;
-      tree = SettingsPromptDialog(props);
-      if (!dirtyState) return tree;
-    }
-    throw new Error("SettingsPromptDialog 渲染阶段状态更新未收敛");
-  };
-
-  const findNode = (node, predicate) => {
-    if (!node || typeof node !== "object") return null;
-    if (predicate(node)) return node;
-    const list = Array.isArray(node.props?.children) ? node.props.children : [node.props?.children];
-    for (const child of list.flat(Infinity)) {
-      const hit = findNode(child, predicate);
-      if (hit) return hit;
-    }
-    return null;
-  };
+  const renderTree = props => renderComponent(SettingsPromptDialog, props);
 
   const defaultPrompt = "You are writing a continuation checkpoint for an agent task that is still in progress.";
   const baseProps = {
@@ -2156,4 +2314,3864 @@ test("2026-12-18 回归：远程会话与扩展/MCP 设置纯图标按钮统一�
   assert.match(matrixSrc, /variant="plain"[\s\S]{0,160}aria-label=\{`\$\{row\.label\} 更多操作`\}/, "扩展矩阵更多操作图标按钮须使用 variant='plain'");
   assert.match(mcpSrc, /variant="plain"[\s\S]{0,180}aria-label=\{row\.visible \? "隐藏值" : "显示值"\}/, "MCP 键值对显隐图标按钮须使用 variant='plain'");
   assert.match(mcpSrc, /variant="plain"[\s\S]{0,180}aria-label="移除此行"/, "MCP 键值对删除行图标按钮须使用 variant='plain'");
+});
+
+/* ---------- 逻辑对齐回归（LPK-settings-01：LP-0072 / LP-0165 / LP-0183 / LP-0429 / LP-0200） ---------- */
+
+async function createNodeTsxHarness(relPath, extraGlobals = {}) {
+  const transformed = await transformTsxFileClassic(REPO_ROOT, relPath);
+  const bodyCode = transformed.code.replace(/^\s*import\s+[\s\S]*?;\s*$/gm, "").replace(/\bexport\s+(?=function|const|class|async\s+function)/g, "");
+
+  const states = [];
+  const setters = [];
+  const memos = [];
+  const refs = [];
+  const effects = [];
+  let sIdx = 0;
+  let mIdx = 0;
+  let rIdx = 0;
+  let eIdx = 0;
+  let dirty = false;
+  let pendingEffects = [];
+
+  const depsChanged = (prev, next) => !prev || !next || prev.length !== next.length || next.some((v, i) => !Object.is(v, prev[i]));
+  const hooks = {
+    useState(initial) {
+      const i = sIdx++;
+      if (!(i in states)) {
+        states[i] = typeof initial === "function" ? initial() : initial;
+        setters[i] = next => {
+          const val = typeof next === "function" ? next(states[i]) : next;
+          if (!Object.is(states[i], val)) {
+            states[i] = val;
+            dirty = true;
+          }
+        };
+      }
+      return [states[i], setters[i]];
+    },
+    useMemo(factory, deps) {
+      const i = mIdx++;
+      if (depsChanged(memos[i]?.deps, deps)) memos[i] = { deps: deps ? [...deps] : null, value: factory() };
+      return memos[i].value;
+    },
+    useCallback(fn, deps) {
+      return hooks.useMemo(() => fn, deps);
+    },
+    useRef(initial) {
+      const i = rIdx++;
+      if (!(i in refs)) refs[i] = { current: initial };
+      return refs[i];
+    },
+    useEffect(fn, deps) {
+      const i = eIdx++;
+      if (depsChanged(effects[i]?.deps, deps)) pendingEffects.push({ i, fn, deps: deps ? [...deps] : null });
+    },
+  };
+
+  const Frag = Symbol("Fragment");
+  const createEl = (type, props, ...children) => ({ type, props: { ...(props || {}), children } });
+  const sym = name => Symbol.for(`elves.test.${name}`);
+  const env = {
+    ...hooks,
+    cn: (...parts) => parts.filter(Boolean).join(" "),
+    __h: createEl,
+    __Frag: Frag,
+    Badge: sym("Badge"),
+    Button: sym("Button"),
+    ConfirmDialog: sym("ConfirmDialog"),
+    ContainerDialog: sym("ContainerDialog"),
+    Icon: sym("Icon"),
+    Input: sym("Input"),
+    RevalidatingContainer: sym("RevalidatingContainer"),
+    Select: sym("Select"),
+    SkeletonBox: sym("SkeletonBox"),
+    SkeletonLine: sym("SkeletonLine"),
+    Spinner: sym("Spinner"),
+    StateBlock: sym("StateBlock"),
+    Switch: sym("Switch"),
+    UnitInput: sym("UnitInput"),
+    showToast: () => {},
+    SettingRow: sym("SettingRow"),
+    SettingReadonlyValue: sym("SettingReadonlyValue"),
+    SettingsCard: sym("SettingsCard"),
+    SettingsSection: sym("SettingsSection"),
+    SettingsPageFooter: ({
+      status,
+      actions,
+      onReload,
+      reloadLabel = "重新读取",
+      reloadAriaLabel,
+      reloadBusyAriaLabel,
+      reloadDisabled = false,
+      reloading = false,
+      onSave,
+      saveLabel = "保存",
+      saveAriaLabel,
+      saveBusyAriaLabel,
+      saveDisabled = false,
+      saving = false,
+    }) =>
+      createEl(
+        sym("SettingsPageFooter"),
+        { status, onReload, onSave },
+        actions ??
+          createEl(
+            Frag,
+            null,
+            onReload
+              ? createEl(
+                  sym("Button"),
+                  {
+                    variant: "secondary",
+                    size: "md",
+                    "aria-label": reloading ? (reloadBusyAriaLabel ?? reloadAriaLabel) : reloadAriaLabel,
+                    loading: reloading,
+                    disabled: reloadDisabled || saving,
+                    onClick: onReload,
+                  },
+                  reloadLabel,
+                )
+              : null,
+            onSave
+              ? createEl(
+                  sym("Button"),
+                  {
+                    variant: "primary",
+                    size: "md",
+                    "aria-label": saving ? (saveBusyAriaLabel ?? saveAriaLabel) : saveAriaLabel,
+                    loading: saving,
+                    disabled: saveDisabled,
+                    onClick: onSave,
+                  },
+                  saveLabel,
+                )
+              : null,
+          ),
+      ),
+    SettingsPromptDialog: sym("SettingsPromptDialog"),
+    InstanceSelectField: sym("InstanceSelectField"),
+    InstanceBrandIcon: sym("InstanceBrandIcon"),
+    ...extraGlobals,
+  };
+  const keys = Object.keys(env);
+  const exportsList = extraGlobals.__exports || [];
+  const factory = new Function(...keys, `${bodyCode}\nreturn { ${exportsList.join(", ")} };`);
+  const mod = factory(...keys.map(k => env[k]));
+
+  const flushEffects = () => {
+    const queue = pendingEffects;
+    pendingEffects = [];
+    for (const item of queue) {
+      effects[item.i]?.cleanup?.();
+      const cleanup = item.fn();
+      effects[item.i] = { deps: item.deps, cleanup: typeof cleanup === "function" ? cleanup : null };
+    }
+  };
+  const render = (Comp, props) => {
+    let tree = null;
+    for (let pass = 0; pass < 12; pass += 1) {
+      sIdx = 0;
+      mIdx = 0;
+      rIdx = 0;
+      eIdx = 0;
+      dirty = false;
+      tree = Comp(props);
+      flushEffects();
+      if (!dirty) return tree;
+    }
+    return tree;
+  };
+  const unmount = () => {
+    for (const item of effects) item?.cleanup?.();
+    effects.length = 0;
+  };
+  return { mod, env, render, unmount };
+}
+
+function expandTree(node) {
+  if (!node || typeof node !== "object") return node;
+  if (Array.isArray(node)) return node.map(expandTree);
+  if (typeof node.type === "function") return expandTree(node.type(node.props || {}));
+  const props = { ...(node.props || {}) };
+  for (const key of ["control", "actions", "leading", "badge", "title", "description", "status"]) {
+    if (props[key] && typeof props[key] === "object") props[key] = expandTree(props[key]);
+  }
+  const rawChildren = Array.isArray(props.children) ? props.children : props.children !== undefined ? [props.children] : [];
+  props.children = rawChildren.flat(Infinity).map(expandTree);
+  return { ...node, props };
+}
+
+function findTreeNodes(root, pred, out = []) {
+  if (!root || typeof root !== "object") return out;
+  if (pred(root)) out.push(root);
+  const props = root.props || {};
+  const extraSlots = [props.control, props.actions, props.leading, props.badge, props.title, props.description, props.status];
+  const children = Array.isArray(props.children) ? props.children : props.children !== undefined ? [props.children] : [];
+  for (const item of [...children, ...extraSlots].flat(Infinity)) findTreeNodes(item, pred, out);
+  return out;
+}
+
+function collectTreeText(node) {
+  if (node == null || typeof node === "boolean") return "";
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(collectTreeText).join("");
+  if (typeof node === "object") {
+    const p = node.props || {};
+    return [p.title, p.description, p.status, p.children, p.control, p.actions].map(collectTreeText).join("");
+  }
+  return "";
+}
+
+test("LP-0072：会话实例 API 子页进入/返回/保存及直接卸载组件时均同步还原外层标题状态（搬自 12-instances-ui-components.case.mjs:1217）", async () => {
+  const titleEvents = [];
+  const InstanceHeaderCard = Symbol("InstanceHeaderCard");
+  const InstanceApiSubpage = Symbol("InstanceApiSubpage");
+  const InstanceRuntimeCard = Symbol("InstanceRuntimeCard");
+  const ExtraSettingsCards = Symbol("ExtraSettingsCards");
+  const ModelVisibilityPicker = Symbol("ModelVisibilityPicker");
+  const InstanceAuthDialogs = Symbol("InstanceAuthDialogs");
+  const InstanceSettingsSkeleton = Symbol("InstanceSettingsSkeleton");
+
+  const codexRecord = {
+    ok: true,
+    instanceId: "codex:local",
+    backend: "codex",
+    readOnly: false,
+    revision: "r1",
+    preferenceRevision: "p1",
+    settings: { todo: true, memories: true, multiAgent: false, goals: true, hiddenModelIds: [] },
+    connection: { mode: "api", apiName: "", apiUrl: "https://api.example.com/v1", canConfigureApi: true },
+    websocket: { state: "custom", enabled: false, canToggle: true, message: "" },
+    runtime: { installed: true, path: "C:\\codex.exe", version: "0.170.0", updateStrategy: "two-step", updating: false },
+  };
+  const codexInstance = { id: "codex:local", backend: "codex", label: "Codex", name: "Codex", installed: true, ready: true, displayed: true };
+
+  const harness = await createNodeTsxHarness("apps/elves-workspace/src/pages/settings/instances/InstancesSection.tsx", {
+    __exports: ["InstancesSection"],
+    isAbortError: () => false,
+    toSettingsApiError: (e, fb) => ({ message: e?.message || fb }),
+    computeInstanceDisplayed: () => true,
+    extractInstanceDisplayPreferences: () => ({}),
+    DEFAULT_LOGIN_OP: { phase: "idle", message: "", output: "" },
+    isLoginOpBusyPhase: () => false,
+    needsLoginWatch: () => false,
+    useInstanceAuthController: () => ({
+      currentLoginOp: { phase: "idle", message: "", output: "" },
+      loginOpsRef: { current: {} },
+      reconcileFor: () => {},
+      flushPendingFocusRefresh: () => {},
+      requestLogin: () => {},
+      requestLogout: () => {},
+      confirmOnboarding: () => {},
+      cancelOnboarding: () => {},
+      confirmLogout: () => {},
+      cancelLogout: () => {},
+      onboardingDialog: null,
+      logoutDialog: null,
+    }),
+    fetchSortedEnvironments: async () => [codexInstance],
+    readRememberedSettingsInstance: () => "codex:local",
+    rememberSettingsInstance: () => {},
+    useInstanceCatalogSync: ({ setInstances, setRecord }) => {
+      // 在初始化后立即装载实例与记录
+      if (!harness._seeded) {
+        harness._seeded = true;
+        setInstances([codexInstance]);
+        setRecord(codexRecord);
+      }
+      return async () => {};
+    },
+    useInstanceRuntimeController: () => ({
+      runtimeOpsRef: { current: {} },
+      currentOp: { phase: "idle", message: "", output: "", failedAction: "" },
+      localBusy: false,
+      remoteUpdating: false,
+      setRuntimeOpFor: () => {},
+      runAction: async () => {},
+    }),
+    notifyModelCatalogHardReset: () => {},
+    useModelVisibilityQueue: createIdleModelVisibilityQueueStub,
+    InstanceHeaderCard,
+    InstanceApiSubpage,
+    InstanceRuntimeCard,
+    ExtraSettingsCards,
+    ModelVisibilityPicker,
+    InstanceAuthDialogs,
+    InstanceSettingsSkeleton,
+  });
+
+  const props = {
+    runtimeBridge: {
+      platform: {
+        isConnected: () => true,
+        readOnly: () => false,
+        authorizationScope: () => "scope-lp0072",
+        capabilities: { desktopInstanceApiSettings: true },
+      },
+      sharedSettings: {
+        getSnapshot: () => ({ settings: {}, revision: "s1", ready: true, notificationsReady: true }),
+        subscribe: () => () => {},
+        sharedSettingsWritable: () => true,
+        saveSharedSettings: async () => {},
+      },
+      hostActions: {
+        syncInstanceCatalog: async () => {},
+        copyText: async () => true,
+      },
+    },
+    adapters: {
+      instance: {
+        readEnvironments: async () => ({ environments: [], types: [], instances: [codexInstance] }),
+        peekInstanceSettings: () => ({ value: codexRecord, blocked: false, fresh: true }),
+        getInstanceSettingsIdentity: () => "id-codex-local",
+        readInstanceSettings: async () => codexRecord,
+        saveInstanceSettings: async () => codexRecord,
+        resetInstanceMemories: async () => codexRecord,
+        invalidateInstanceSettings: () => {},
+      },
+    },
+    selectedInstanceId: "codex:local",
+    onSubpageTitleChange: info => titleEvents.push(info),
+  };
+
+  let tree = harness.render(harness.mod.InstancesSection, props);
+  const headerNode = findTreeNodes(tree, n => n.type === InstanceHeaderCard)[0];
+  assert.ok(headerNode, "主视图应渲染 InstanceHeaderCard");
+
+  // 1) 进入 API 设置子页 -> 同步外层标题
+  headerNode.props.onOpenApiSettings(null);
+  tree = harness.render(harness.mod.InstancesSection, props);
+  assert.deepEqual(titleEvents, [{ instanceId: "codex:local", backend: "codex", label: "Codex" }]);
+  let apiNode = findTreeNodes(tree, n => n.type === InstanceApiSubpage)[0];
+  assert.ok(apiNode, "进入 API 子页后应挂载 InstanceApiSubpage");
+
+  // 2) 点击返回 -> 还原外层标题为 null
+  apiNode.props.onBack();
+  tree = harness.render(harness.mod.InstancesSection, props);
+  assert.deepEqual(titleEvents.at(-1), null);
+
+  // 3) 再次进入并保存 -> 还原外层标题为 null
+  findTreeNodes(tree, n => n.type === InstanceHeaderCard)[0].props.onOpenApiSettings(null);
+  tree = harness.render(harness.mod.InstancesSection, props);
+  assert.deepEqual(titleEvents.at(-1), { instanceId: "codex:local", backend: "codex", label: "Codex" });
+  findTreeNodes(tree, n => n.type === InstanceApiSubpage)[0].props.onSaved();
+  tree = harness.render(harness.mod.InstancesSection, props);
+  assert.equal(titleEvents.at(-1), null);
+
+  // 4) 再次进入 API 子页后直接卸载 InstancesSection -> unmount cleanup 必须通知外层标题还原为 null
+  findTreeNodes(tree, n => n.type === InstanceHeaderCard)[0].props.onOpenApiSettings(null);
+  harness.render(harness.mod.InstancesSection, props);
+  assert.deepEqual(titleEvents.at(-1), { instanceId: "codex:local", backend: "codex", label: "Codex" });
+  harness.unmount();
+  assert.equal(titleEvents.at(-1), null, "进入独立 API 设置子页后直接卸载 InstancesSection 时必须同步调用 onSubpageTitleChange(null)");
+
+  // 5) 边界复核：远程端与 Antigravity 永不放行 API 设置入口，邮箱脱敏一致
+  assert.equal(canOpenInstanceApiSettings({ backend: "codex", installed: true, canConfigureApi: true }, { desktopInstanceApiSettings: false }, false), false);
+  assert.equal(
+    canOpenInstanceApiSettings({ backend: "antigravity", installed: true, canConfigureApi: true }, { desktopInstanceApiSettings: true }, false),
+    false,
+  );
+  assert.equal(maskAccountEmail("user@example.com"), "use***@example.com");
+});
+
+test("LP-0165：实例额外设置原生默认、只读诊断、严检、autoCompactPercent 隐藏左侧预览与 badInput 防误清空（搬自 01-navigation-settings.case.mjs:1189,1345,1603）", async () => {
+  // 1) validateInstanceSettingsResponse 严检：兼容旧服务，拒绝非法 boolean 类型与缺少 readOnlyReason
+  const baseClaude = () => ({
+    ok: true,
+    instanceId: "claude-fixture",
+    backend: "claude",
+    revision: "r",
+    preferenceRevision: "p",
+    readOnly: false,
+    settings: { awaySummaryEnabled: null, promptSuggestionEnabled: null, autoCompactPercent: 85, syncClaudeAiSkills: true },
+  });
+  assert.equal(instModelMod.validateInstanceSettingsResponse(baseClaude(), "claude-fixture", "claude", "general").instanceId, "claude-fixture");
+  const validPayload = {
+    ...baseClaude(),
+    extraSettings: [
+      {
+        id: "autoCompactPercent",
+        kind: "integer",
+        label: "自动压缩阈值",
+        description: "50～98%",
+        group: "缓存与压缩",
+        readOnly: false,
+        min: 50,
+        max: 98,
+        unit: "%",
+        cliPreview: "85%",
+        defaultLabel: "95%",
+        options: [],
+      },
+      {
+        id: "syncClaudeAiSkills",
+        kind: "boolean",
+        label: "同步 Skills",
+        description: "测试",
+        group: "同步",
+        readOnly: false,
+        options: [],
+      },
+    ],
+  };
+  assert.equal(instModelMod.validateInstanceSettingsResponse(validPayload, "claude-fixture", "claude", "general").extraSettings.length, 2);
+
+  const invalidBool = structuredClone(validPayload);
+  invalidBool.settings.syncClaudeAiSkills = "true";
+  assert.throws(() => instModelMod.validateInstanceSettingsResponse(invalidBool, "claude-fixture", "claude", "general"), /额外设置字段无法确认/);
+
+  const invalidReadonly = structuredClone(validPayload);
+  invalidReadonly.extraSettings[1].readOnly = true;
+  assert.throws(() => instModelMod.validateInstanceSettingsResponse(invalidReadonly, "claude-fixture", "claude", "general"), /额外设置字段无法确认/);
+
+  // 2) 编译并运行 ExtraSettingsCards 验证 Claude capabilityError、原生默认首项、只读诊断、autoCompactPercent 隐藏左侧预览与 badInput 拒存
+  const saved = [];
+  const validationErrors = [];
+  const harness = await createNodeTsxHarness("apps/elves-workspace/src/pages/settings/instances/ExtraSettingsCards.tsx", {
+    __exports: ["ExtraSettingsCards"],
+  });
+
+  const claudeTree = expandTree(
+    harness.render(harness.mod.ExtraSettingsCards, {
+      instanceId: "claude:local",
+      record: {
+        instanceId: "claude:local",
+        backend: "claude",
+        readOnly: false,
+        revision: "r1",
+        preferenceRevision: "p1",
+        capabilityError: "配置字段校验超时",
+        settings: {
+          awaySummaryEnabled: null,
+          promptSuggestionEnabled: null,
+          generateMemories: null,
+          reasoningSummary: "detailed",
+          legacyJsRepl: true,
+          invalidValue: null,
+          autoCompactPercent: 85,
+          contextWindow: 600000,
+          promptCacheTtl: "1h",
+        },
+        extraSettings: [
+          {
+            id: "autoCompactPercent",
+            kind: "integer",
+            group: "缓存与压缩",
+            label: "自动压缩阈值",
+            description: "50～98%",
+            readOnly: false,
+            min: 50,
+            max: 98,
+            unit: "%",
+            cliPreview: "85%",
+            defaultLabel: "95%",
+            options: [],
+          },
+          {
+            id: "contextWindow",
+            kind: "integer",
+            group: "缓存与压缩",
+            label: "上下文大小",
+            description: "最低 100,000。",
+            readOnly: false,
+            min: 100000,
+            max: 10000000,
+            unit: "TK",
+            cliPreview: "600,000",
+            defaultLabel: "原生默认",
+            options: [],
+          },
+          {
+            id: "promptCacheTtl",
+            kind: "enum",
+            group: "缓存与压缩",
+            label: "缓存时间",
+            description: "",
+            readOnly: false,
+            options: [
+              { value: "5m", label: "5 分钟" },
+              { value: "1h", label: "1 小时" },
+            ],
+          },
+          { id: "generateMemories", kind: "boolean", group: "记忆", label: "生成记忆", description: "测试", readOnly: false, options: [] },
+          {
+            id: "reasoningSummary",
+            kind: "enum",
+            group: "输出",
+            label: "思考摘要",
+            description: "测试",
+            readOnly: false,
+            options: [{ value: "detailed", label: "详细" }],
+          },
+          { id: "legacyJsRepl", kind: "boolean", group: "诊断", label: "旧开关", description: "", readOnly: true, readOnlyReason: "原生已移除", options: [] },
+          {
+            id: "invalidValue",
+            kind: "enum",
+            group: "诊断",
+            label: "无效配置",
+            description: "",
+            readOnly: true,
+            valueInvalid: true,
+            readOnlyReason: "配置值无效",
+            options: [],
+          },
+        ],
+      },
+      recordIdentity: "id-claude",
+      canWrite: true,
+      canReadPrompt: true,
+      onSaveSetting: async patch => {
+        saved.push(patch);
+        return "";
+      },
+      onRequestResetMemories: () => {},
+      onValidationError: msg => validationErrors.push(msg),
+    }),
+  );
+
+  // Claude 无高级选项时仍必须显示 capabilityError
+  assert.ok(collectTreeText(claudeTree).includes("配置字段校验超时"), "Claude 无高级选项时仍须显示 capabilityError");
+
+  // 枚举/布尔默认首项「使用原生默认」及提交 "" 归一为 null
+  const selects = findTreeNodes(claudeTree, n => n.type === harness.env.Select);
+  const memSel = selects.find(n => n.props.id === "settings-general-generateMemories");
+  const reasoningSel = selects.find(n => n.props.id === "settings-general-reasoningSummary");
+  const ttlSel = selects.find(n => n.props.id === "settings-general-promptCacheTtl");
+  assert.equal(memSel?.props.options[0].label, "使用原生默认");
+  assert.equal(reasoningSel?.props.options[0].label, "使用原生默认");
+  assert.equal(ttlSel?.props.options[0].label, "使用原生默认");
+  reasoningSel.props.onValueChange("");
+  reasoningSel.props.onValueChange("detailed");
+  ttlSel.props.onValueChange("");
+  ttlSel.props.onValueChange("5m");
+  assert.deepEqual(saved.slice(0, 4), [{ reasoningSummary: null }, { reasoningSummary: "detailed" }, { promptCacheTtl: null }, { promptCacheTtl: "5m" }]);
+
+  // 只读诊断分组不渲染任何可写控件，文本与原因准确
+  const diagSection = findTreeNodes(claudeTree, n => n.type === harness.env.SettingsSection && n.props.title === "诊断")[0];
+  assert.ok(diagSection);
+  assert.equal(
+    findTreeNodes(diagSection, n => [harness.env.Input, harness.env.UnitInput, harness.env.Select, harness.env.Switch, harness.env.Button].includes(n.type))
+      .length,
+    0,
+    "只读诊断项不得创建任何可写控件",
+  );
+  const diagRows = findTreeNodes(diagSection, n => n.type === harness.env.SettingRow);
+  assert.equal(collectTreeText(diagRows[0].props.control), "配置值：true");
+  assert.equal(diagRows[0].props.description, "原生已移除");
+  assert.equal(collectTreeText(diagRows[1].props.control), "配置值无效");
+
+  // 自动压缩阈值（autoCompactPercent）即使带 cliPreview 也不得展示左侧预览；上下文大小（contextWindow）展示左侧预览与 TK 单位
+  const cacheSection = findTreeNodes(claudeTree, n => n.type === harness.env.SettingsSection && n.props.title === "缓存与压缩")[0];
+  const cacheRows = findTreeNodes(cacheSection, n => n.type === harness.env.SettingRow);
+  const autoCompactRow = cacheRows.find(r => r.props.title === "自动压缩阈值");
+  const ctxRow = cacheRows.find(r => r.props.title === "上下文大小");
+  assert.equal(
+    findTreeNodes(autoCompactRow.props.control, n => n.type === "span" && n.props.title === "85%").length,
+    0,
+    "autoCompactPercent 不得展示左侧 cliPreview",
+  );
+  assert.equal(findTreeNodes(ctxRow.props.control, n => n.type === "span" && n.props.title === "600,000").length, 1, "contextWindow 应展示左侧 cliPreview");
+
+  // 浏览器 badInput 时（input.value 为空但 validity.badInput=true）必须拒存，不能清空已有配置提交 null
+  const ctxUnitInput = findTreeNodes(ctxRow.props.control, n => n.type === harness.env.UnitInput)[0];
+  assert.equal(ctxUnitInput.props.unit, "TK");
+  const savedBeforeBadInput = saved.length;
+  ctxUnitInput.props.onChange({ target: { value: "" } });
+  ctxUnitInput.props.onBlur({ currentTarget: { value: "", validity: { badInput: true } } });
+  assert.equal(saved.length, savedBeforeBadInput, "浏览器 badInput 时绝不能提交 null 清空已有配置");
+  assert.ok(validationErrors.some(m => m.includes("上下文大小")));
+
+  // AGY 不支持上下文大小与缓存时间时渲染只读纯文本「不支持」且无交互控件
+  const agyHarness = await createNodeTsxHarness("apps/elves-workspace/src/pages/settings/instances/ExtraSettingsCards.tsx", {
+    __exports: ["ExtraSettingsCards"],
+  });
+  const agyTree = expandTree(
+    agyHarness.render(agyHarness.mod.ExtraSettingsCards, {
+      instanceId: "antigravity:local",
+      record: {
+        instanceId: "antigravity:local",
+        backend: "antigravity",
+        readOnly: false,
+        revision: "r1",
+        preferenceRevision: "p1",
+        settings: { contextWindow: null, promptCacheTtl: null },
+        extraSettings: [
+          {
+            id: "contextWindow",
+            kind: "integer",
+            group: "缓存与压缩",
+            label: "上下文大小",
+            description: "",
+            readOnly: true,
+            readOnlyReason: "建议调小下方“自动压缩阈值”。",
+            cliPreview: "不支持",
+            options: [],
+          },
+          {
+            id: "promptCacheTtl",
+            kind: "enum",
+            group: "缓存与压缩",
+            label: "缓存时间",
+            description: "",
+            readOnly: true,
+            readOnlyReason: "",
+            cliPreview: "不支持",
+            options: [],
+          },
+        ],
+      },
+      recordIdentity: "id-agy",
+      canWrite: true,
+      canReadPrompt: true,
+      onSaveSetting: async () => "",
+      onRequestResetMemories: () => {},
+    }),
+  );
+  const agyCache = findTreeNodes(agyTree, n => n.type === agyHarness.env.SettingsSection && n.props.title === "缓存与压缩")[0];
+  const agyRows = findTreeNodes(agyCache, n => n.type === agyHarness.env.SettingRow);
+  assert.equal(collectTreeText(agyRows[0].props.control), "不支持");
+  assert.equal(agyRows[0].props.description, "建议调小下方“自动压缩阈值”。");
+  assert.equal(collectTreeText(agyRows[1].props.control), "不支持");
+  assert.equal(Boolean(agyRows[1].props.description), false);
+  assert.equal(
+    findTreeNodes(agyCache, n =>
+      [agyHarness.env.Input, agyHarness.env.UnitInput, agyHarness.env.Select, agyHarness.env.Switch, agyHarness.env.Button].includes(n.type),
+    ).length,
+    0,
+  );
+});
+
+async function createPermissionsTestDriver(initialInstances, readHandler, saveHandler) {
+  let envInstances = initialInstances;
+  const permHarness = await createNodeTsxHarness("apps/elves-workspace/src/pages/settings/agents/PermissionsSection.tsx", {
+    __exports: ["PermissionsSection"],
+    isAbortError: () => false,
+    toSettingsApiError: (e, fb) => ({ message: e?.message || fb }),
+    CODEX_APPROVAL_POLICY_OPTIONS: permModelMod.CODEX_APPROVAL_POLICY_OPTIONS,
+    CODEX_SANDBOX_MODE_OPTIONS: permModelMod.CODEX_SANDBOX_MODE_OPTIONS,
+    getPermissionModeOptions: permModelMod.getPermissionModeOptions,
+    resolveFallbackPermissionMode: permModelMod.resolveFallbackPermissionMode,
+    sortInstancesForSettings: instModelMod.sortInstancesForSettings,
+  });
+  const props = {
+    runtimeBridge: {
+      platform: { isConnected: () => true, readOnly: () => false },
+      sharedSettings: { subscribe: () => () => {} },
+      hostActions: { rememberInstancePermissionCatalog: () => {}, updateComposer: () => {} },
+    },
+    adapters: {
+      instance: { readEnvironments: async () => ({ environments: [], types: [], instances: envInstances }) },
+      config: {
+        peekPermissions: () => null,
+        readPermissions: readHandler,
+        savePermissions: saveHandler,
+        invalidateInstance: () => {},
+      },
+    },
+  };
+  return {
+    harness: permHarness,
+    render: () => expandTree(permHarness.render(permHarness.mod.PermissionsSection, props)),
+    setInstances: next => {
+      envInstances = next;
+    },
+  };
+}
+
+test("LP-0183：权限页首读纯骨架、无可用实例禁用重读、保存按钮保留 aria-label=保存权限与锁宽 Loading 切换恢复（搬自 14-skeleton-scheduled-redesign.case.mjs:1132,2433）", async () => {
+  let resolveRead = null;
+  let resolveSave = null;
+  const codexPermRes = createCodexPermissionRecordFixture();
+  const driver = await createPermissionsTestDriver(
+    [{ id: "codex:local", backend: "codex", label: "Codex", name: "Codex", installed: true, ready: true, displayed: true }],
+    () =>
+      new Promise(resolve => {
+        resolveRead = resolve;
+      }),
+    () =>
+      new Promise(resolve => {
+        resolveSave = resolve;
+      }),
+  );
+
+  driver.render();
+  await new Promise(r => setImmediate(r));
+  let tree = driver.render();
+
+  // 1) 首读期间：卡片内渲染纯骨架且底栏状态为空（不重复显示“正在读取实例权限…”）
+  const skeletons = findTreeNodes(tree, n => n.type === driver.harness.env.SkeletonBox || n.type === driver.harness.env.SkeletonLine);
+  assert.ok(skeletons.length >= 4, "权限页首读应渲染纯骨架行");
+  const footerSym = Symbol.for("elves.test.SettingsPageFooter");
+  const footerDuringRead = findTreeNodes(tree, n => n.type === footerSym)[0];
+  assert.equal(footerDuringRead.props.status, "", "首读骨架期间底栏状态须为空");
+
+  // 2) 首读完成后：保存按钮位于卡片外底栏，保留文案「保存」且必须带 aria-label="保存权限"
+  resolveRead(codexPermRes);
+  await new Promise(r => setImmediate(r));
+  tree = driver.render();
+  const footer = findTreeNodes(tree, n => n.type === footerSym)[0];
+  const footerButtons = findTreeNodes(footer, n => n.type === driver.harness.env.Button);
+  const reloadBtn = footerButtons.find(b => collectTreeText(b) === "重新读取");
+  const saveBtn = footerButtons.find(b => collectTreeText(b) === "保存");
+  assert.ok(reloadBtn && saveBtn, "底栏应直接提供「重新读取」(secondary) 与「保存」(primary) 按钮");
+  assert.equal(reloadBtn.props.variant, "secondary");
+  assert.equal(saveBtn.props.variant, "primary");
+  assert.equal(saveBtn.props["aria-label"], "保存权限", "权限页保存按钮必须保留 aria-label=保存权限");
+
+  // 3) 点击保存进入 Loading 态：保持「保存」文案 + loading=true + aria-label="正在保存权限"，结束后恢复 aria-label="保存权限"
+  findTreeNodes(tree, n => n.type === driver.harness.env.Select && n.props.id === "permission-global-approvalPolicy")[0].props.onValueChange("never");
+  tree = driver.render();
+  findTreeNodes(tree, n => n.type === driver.harness.env.Button && collectTreeText(n) === "保存")[0].props.onClick();
+  tree = driver.render();
+  const savingBtn = findTreeNodes(tree, n => n.type === driver.harness.env.Button && collectTreeText(n) === "保存")[0];
+  assert.equal(savingBtn.props.loading, true);
+  assert.equal(savingBtn.props["aria-label"], "正在保存权限");
+  resolveSave({ ...codexPermRes, revision: "r2", settings: { approvalPolicy: "never", sandboxMode: "workspace-write" } });
+  await new Promise(r => setImmediate(r));
+  tree = driver.render();
+  const savedBtn = findTreeNodes(tree, n => n.type === driver.harness.env.Button && collectTreeText(n) === "保存")[0];
+  assert.equal(savedBtn.props.loading, false);
+  assert.equal(savedBtn.props["aria-label"], "保存权限", "退出 Loading 后保存按钮须恢复 aria-label=保存权限");
+
+  // 4) 无可用实例时禁用「重新读取」
+  const emptyDriver = await createPermissionsTestDriver(
+    [],
+    async () => codexPermRes,
+    async () => codexPermRes,
+  );
+  emptyDriver.render();
+  await new Promise(r => setImmediate(r));
+  const emptyTree = emptyDriver.render();
+  const emptyReloadBtn = findTreeNodes(emptyTree, n => n.type === emptyDriver.harness.env.Button && collectTreeText(n) === "重新读取")[0];
+  assert.equal(emptyReloadBtn.props.disabled, true, "无可用实例时权限页「重新读取」必须禁用");
+});
+
+test("LP-0429：权限重读确认弹窗原准确文案与 Android 通知权限 denied 引导句恢复（对应 features/appearance/dialog.js:1017,1537）", async () => {
+  const codexPermRes = createCodexPermissionRecordFixture();
+  const driver = await createPermissionsTestDriver(
+    [{ id: "codex:local", backend: "codex", label: "Codex", name: "Codex", installed: true, ready: true, displayed: true }],
+    async () => codexPermRes,
+    async () => codexPermRes,
+  );
+  driver.render();
+  await new Promise(r => setImmediate(r));
+  let tree = driver.render();
+
+  // 1) 修改权限产生未保存修改后，点击「重新读取」弹出原准确确认文案
+  findTreeNodes(tree, n => n.type === driver.harness.env.Select && n.props.id === "permission-global-approvalPolicy")[0].props.onValueChange("never");
+  tree = driver.render();
+  const footer = findTreeNodes(tree, n => n.type === Symbol.for("elves.test.SettingsPageFooter"))[0];
+  const reloadBtn = findTreeNodes(footer, n => n.type === driver.harness.env.Button && collectTreeText(n) === "重新读取")[0];
+  reloadBtn.props.onClick();
+  tree = driver.render();
+  const confirmDialog = findTreeNodes(tree, n => n.type === driver.harness.env.ConfirmDialog)[0];
+  assert.equal(confirmDialog.props.open, true);
+  assert.equal(confirmDialog.props.title, "重新读取实例权限", "重读确认弹窗标题须恢复为「重新读取实例权限」");
+  assert.equal(confirmDialog.props.description, "当前未保存的权限修改将被原生配置替换。", "重读确认弹窗说明须恢复为「当前未保存的权限修改将被原生配置替换。」");
+  assert.equal(confirmDialog.props.confirmLabel, "重新读取");
+
+  // 2) Android 通知权限 denied 引导文案恢复
+  const androidHarness = await createNodeTsxHarness("apps/elves-workspace/src/pages/settings/android/AndroidNotificationsSection.tsx", {
+    __exports: ["AndroidNotificationsSection"],
+    normalizeSharedNotifications: sharedModelMod.normalizeSharedNotifications,
+  });
+  const androidBridge = {
+    platform: {
+      isAndroidContainer: true,
+      isConnected: () => true,
+      readOnly: () => false,
+      androidNotifications: {
+        read: async () => ({ supported: true, permission: "denied", delivery: "permission-required", message: "" }),
+        subscribe: () => () => {},
+        requestPermission: async () => ({ supported: true, permission: "denied", delivery: "permission-required", message: "" }),
+        openSystemSettings: async () => ({ supported: true, permission: "denied", delivery: "permission-required", message: "" }),
+      },
+    },
+    sharedSettings: {
+      getSnapshot: () => ({
+        ready: true,
+        notificationsReady: true,
+        settings: { notifications: { enabled: true, approval: true, question: true, completed: true, failed: false } },
+      }),
+      subscribe: () => () => {},
+      sharedSettingsWritable: () => true,
+      saveSharedSettings: async () => {},
+    },
+  };
+  androidHarness.render(androidHarness.mod.AndroidNotificationsSection, { bridge: androidBridge });
+  await new Promise(r => setImmediate(r));
+  const androidTree = expandTree(androidHarness.render(androidHarness.mod.AndroidNotificationsSection, { bridge: androidBridge }));
+  const statusNode = findTreeNodes(androidTree, n => n.type === "p" && n.props.role === "status")[0];
+  assert.equal(
+    collectTreeText(statusNode),
+    "接收通知已开启；系统通知权限未开启；通知连接等待系统通知权限。当前设备暂不接收通知，请开启系统通知权限。",
+    "Android 通知权限为 denied 时必须完整包含「当前设备暂不接收通知，请开启系统通知权限。」",
+  );
+
+  // 3) 字体检测选项保持一致（首项「系统」+ 保留合法自定义字体）
+  const fontOpts = colorFontMod.detectAvailableFontOptions("JetBrains Mono");
+  assert.equal(fontOpts[0].label, "系统");
+  assert.ok(fontOpts.some(opt => opt.value === "JetBrains Mono"));
+});
+
+test("LP-0200：版本与升级卡片 28px 红色重试标签（重试升级/重试安装）与手机端 <=760px >=32px 触控热区伪元素（搬自 19-scroll-install-focus-catalog.case.mjs:912）", async () => {
+  const runtimeHarness = await createNodeTsxHarness("apps/elves-workspace/src/pages/settings/instances/InstanceRuntimeCard.tsx", {
+    __exports: ["InstanceRuntimeCard"],
+    isAbortError: () => false,
+    toSettingsApiError: (e, fb) => ({ message: e?.message || fb }),
+    applySharedPreferencesToInstances: instAdapterMod.applySharedPreferencesToInstances,
+    extractInstanceDisplayPreferences: instAdapterMod.extractInstanceDisplayPreferences,
+    formatRelativeCheckTime: instModelMod.formatRelativeCheckTime,
+    formatVersionText: instModelMod.formatVersionText,
+    sortInstancesForSettings: instModelMod.sortInstancesForSettings,
+    splitExecutablePath: instModelMod.splitExecutablePath,
+    DEFAULT_LOGIN_OP: { phase: "idle", message: "", output: "" },
+    isLoginOpBusyPhase: () => false,
+  });
+
+  const baseProps = {
+    instanceLabel: "Codex",
+    backend: "codex",
+    runtime: {
+      installed: true,
+      version: "0.170.0",
+      latestVersion: "0.172.0",
+      hasUpdate: true,
+      updating: false,
+      updateStrategy: "two-step",
+      path: "C:\\Users\\dev\\AppData\\Roaming\\npm\\codex.cmd",
+    },
+    disableAutoUpdate: false,
+    readOnly: false,
+    canWrite: true,
+    runtimeOp: { phase: "error", message: "升级失败", output: "EACCES: permission denied", failedAction: "upgrade" },
+    onCheckUpdate: () => {},
+    onUpgrade: () => {},
+    onInstall: () => {},
+    onToggleDisableAutoUpdate: () => {},
+    onCopyText: async () => true,
+  };
+
+  // 1) 升级失败态：重试升级按钮必须是 28px 红色 .instance-version-tag.instance-version-tag--retry 标签
+  const upgradeErrTree = expandTree(runtimeHarness.render(runtimeHarness.mod.InstanceRuntimeCard, baseProps));
+  const retryUpgradeBtn = findTreeNodes(upgradeErrTree, n => n.type === runtimeHarness.env.Button && n.props.id === "settings-general-version-action")[0];
+  assert.ok(retryUpgradeBtn, "升级失败态须渲染 #settings-general-version-action");
+  assert.equal(collectTreeText(retryUpgradeBtn), "重试升级");
+  assert.equal(typeof retryUpgradeBtn.props.className, "string", `重试升级按钮缺少 className（当前=${JSON.stringify(retryUpgradeBtn.props.className)}）`);
+  assert.match(retryUpgradeBtn.props.className, /\binstance-version-tag\b/, "重试升级按钮须带 instance-version-tag 28px 标签类");
+  assert.match(retryUpgradeBtn.props.className, /\binstance-version-tag--retry\b/, "重试升级按钮须带 instance-version-tag--retry 红色标签类");
+
+  // 2) 未安装安装失败态：重试安装按钮必须是 28px 红色 .instance-version-tag.instance-version-tag--retry 标签
+  const installErrTree = expandTree(
+    runtimeHarness.render(runtimeHarness.mod.InstanceRuntimeCard, {
+      ...baseProps,
+      runtime: { installed: false, version: null, latestVersion: null, hasUpdate: false, updating: false, updateStrategy: "installable", path: "" },
+      runtimeOp: { phase: "error", message: "安装失败", output: "network error", failedAction: "install" },
+    }),
+  );
+  const retryInstallBtn = findTreeNodes(installErrTree, n => n.type === runtimeHarness.env.Button && n.props.id === "settings-general-version-action")[0];
+  assert.equal(collectTreeText(retryInstallBtn), "重试安装");
+  assert.equal(typeof retryInstallBtn.props.className, "string", `重试安装按钮缺少 className（当前=${JSON.stringify(retryInstallBtn.props.className)}）`);
+  assert.match(retryInstallBtn.props.className, /\binstance-version-tag\b/, "重试安装按钮须带 instance-version-tag 28px 标签类");
+  assert.match(retryInstallBtn.props.className, /\binstance-version-tag--retry\b/, "重试安装按钮须带 instance-version-tag--retry 红色标签类");
+
+  // 3) 外部托管 / Claude 一步升级 / Antigravity 会话占用
+  const externalTree = expandTree(
+    runtimeHarness.render(runtimeHarness.mod.InstanceRuntimeCard, {
+      ...baseProps,
+      runtime: { ...baseProps.runtime, hasUpdate: false, updateStrategy: "external" },
+      runtimeOp: { phase: "idle", message: "", output: "", failedAction: "" },
+    }),
+  );
+  assert.equal(findTreeNodes(externalTree, n => n.type === runtimeHarness.env.Badge && collectTreeText(n) === "外部托管").length, 1);
+
+  const claudeTree = expandTree(
+    runtimeHarness.render(runtimeHarness.mod.InstanceRuntimeCard, {
+      ...baseProps,
+      backend: "claude",
+      runtime: { ...baseProps.runtime, hasUpdate: false, updateStrategy: "one-step" },
+      runtimeOp: { phase: "idle", message: "", output: "", failedAction: "" },
+    }),
+  );
+  assert.equal(
+    collectTreeText(findTreeNodes(claudeTree, n => n.type === runtimeHarness.env.Button && n.props.id === "settings-general-version-action")[0]),
+    "检查并升级",
+  );
+
+  const agyBlockedTree = expandTree(
+    runtimeHarness.render(runtimeHarness.mod.InstanceRuntimeCard, {
+      ...baseProps,
+      backend: "antigravity",
+      runtime: { ...baseProps.runtime, hasUpdate: false, blockedReason: "当前存在运行中的会话" },
+      runtimeOp: { phase: "idle", message: "", output: "", failedAction: "" },
+    }),
+  );
+  assert.equal(findTreeNodes(agyBlockedTree, n => n.type === runtimeHarness.env.Badge && collectTreeText(n) === "会话占用").length, 1);
+
+  // 4) CSS 结构化契约（同旧用例 19-scroll-install-focus-catalog.case.mjs:928-939）：.instance-version-tag position:relative、.instance-version-tag--retry 与手机端 <=760px ::before >=32px 触控热区
+  const appCss = loadUiStylesheet("app-workspace");
+  assert.equal(
+    appCss.hasDeclaration(".instance-version-tag", "position", "relative"),
+    true,
+    ".instance-version-tag 必须声明 position: relative 以锚定手机端触控热区伪元素",
+  );
+  assert.equal(appCss.hasDeclaration(".instance-version-tag", "height", "28px"), true, ".instance-version-tag 必须保持 28px 高度");
+  assert.equal(appCss.hasDeclaration(".instance-version-tag--retry", "color", "var(--danger)"), true, "必须恢复 .instance-version-tag--retry 红色语义标签样式");
+  const versionTagTouchBefore = appCss.findRules((_raw, _rule, sel) => sel.endsWith(".instance-version-tag::before"), {
+    media: "max-width: 760px",
+  });
+  assert.ok(
+    versionTagTouchBefore.some(
+      rule =>
+        rule.declarations.some(d => d.prop === "content" && d.value === '""') &&
+        rule.declarations.some(d => d.prop === "position" && d.value === "absolute") &&
+        rule.declarations.some(d => d.prop === "inset" && d.value === "-2px 0"),
+    ),
+    "手机端 <=760px 28px 操作标签必须通过透明伪元素满足 >=32px 触控热区",
+  );
+});
+
+/* ---------- 逻辑对齐回归（LPK-settings-02：LP-0719 / LP-0700 / LP-0438 / LP-0436 / LP-0704 / LP-0697） ---------- */
+
+test("LP-0719：自定义指令只读态可读复制、离线实例保留草稿、重读弹窗目标守卫与跨授权/跨实例保存防串写（搬自 04-permissions-composer-theme.case.mjs:4536,4593）", async () => {
+  configAdapterMod.clearAllInstructionDrafts();
+  const makeInstructionsHarness = () =>
+    createNodeTsxHarness("apps/elves-workspace/src/pages/settings/agents/InstructionsSection.tsx", {
+      __exports: ["InstructionsSection"],
+      Textarea: Symbol.for("elves.test.Textarea"),
+      deleteInstructionDraft: configAdapterMod.deleteInstructionDraft,
+      getInstructionDraft: configAdapterMod.getInstructionDraft,
+      hasInstructionDraft: configAdapterMod.hasInstructionDraft,
+      normalizeInstructionText: configAdapterMod.normalizeInstructionText,
+      setInstructionDraft: configAdapterMod.setInstructionDraft,
+      isAbortError: httpClientMod.isAbortError,
+      toSettingsApiError: httpClientMod.toSettingsApiError,
+      sortInstancesForSettings: instModelMod.sortInstancesForSettings,
+    });
+
+  const makeBridgeAndAdapters = ({
+    readOnlyFn = () => false,
+    scopeFn = () => "scope-1",
+    epochFn = () => "e1",
+    connVerFn = () => 1,
+    connectedFn = () => true,
+    request,
+  }) => {
+    const subs = new Set();
+    const bridge = {
+      platform: {
+        isConnected: connectedFn,
+        readOnly: readOnlyFn,
+        authorizationScope: scopeFn,
+        nativeConnectionVersion: connVerFn,
+        capabilities: {},
+      },
+      sharedSettings: {
+        getSnapshot: () => ({ epoch: epochFn(), settings: {} }),
+        subscribe: fn => {
+          subs.add(fn);
+          return () => subs.delete(fn);
+        },
+      },
+    };
+    const http = httpClientMod.createSettingsHttpClient({
+      request: (apiPath, reqOpts = {}) => request(apiPath, reqOpts.body ?? {}, reqOpts),
+    });
+    const instance = instAdapterMod.createInstanceSettingsAdapter(http, {
+      getScope: scopeFn,
+      getEpoch: epochFn,
+      getNativeConnectionVersion: connVerFn,
+      getReadOnly: readOnlyFn,
+    });
+    const config = configAdapterMod.createSettingsConfigAdapter(http, { getScopeKey: scopeFn });
+    return { bridge, adapters: { instance, config }, emitShared: change => subs.forEach(fn => fn(change)) };
+  };
+
+  // 1) 只读态：编辑器必须保持 disabled=false 允许阅读/选中/复制，同时保存按钮禁用
+  {
+    const h = await makeInstructionsHarness();
+    const { bridge, adapters } = makeBridgeAndAdapters({
+      readOnlyFn: () => true,
+      request: async apiPath => {
+        if (apiPath === "/api/settings/environments") {
+          return {
+            environments: [{ id: "local", label: "本机" }],
+            instances: [{ id: "codex:local", backend: "codex", label: "Codex · 本机", environmentId: "local", installed: true }],
+          };
+        }
+        return { instanceId: "codex:local", content: "# 只读指令\n", revision: "r1", exists: true, path: "/fixture/AGENTS.md" };
+      },
+    });
+    h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true });
+    await new Promise(r => setTimeout(r, 15));
+    const tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true }));
+    const textarea = findTreeNodes(tree, n => n.type === h.env.Textarea)[0];
+    const saveBtn = findTreeNodes(tree, n => n.type === h.env.Button && collectTreeText(n) === "保存")[0];
+    assert.ok(textarea, "应渲染自定义指令编辑区");
+    assert.equal(textarea.props.disabled, false, "只读态不得禁用指令编辑器，须允许阅读与复制");
+    assert.equal(saveBtn.props.disabled, true, "只读态保存按钮必须禁用");
+    h.unmount();
+  }
+
+  // 2) 编辑草稿后所选实例在环境检测中消失变为不可用：保留原目标与草稿、标记暂不可用、禁用保存且写入 0 次（同旧用例 4593）
+  {
+    configAdapterMod.clearAllInstructionDrafts();
+    let wslAvailable = true;
+    let writes = 0;
+    const h = await makeInstructionsHarness();
+    const { bridge, adapters } = makeBridgeAndAdapters({
+      request: async (apiPath, body) => {
+        if (apiPath === "/api/settings/environments") {
+          return {
+            environments: wslAvailable
+              ? [
+                  { id: "wsl:test", label: "测试 WSL", executables: { claude: "/fixture/bin/claude" } },
+                  { id: "local", label: "本机" },
+                ]
+              : [{ id: "local", label: "本机" }],
+            instances: [
+              ...(wslAvailable ? [{ id: "claude:wsl:test", backend: "claude", label: "Claude · 测试 WSL", environmentId: "wsl:test", installed: true }] : []),
+              { id: "codex:local", backend: "codex", label: "Codex · 本机", environmentId: "local", installed: true },
+            ],
+          };
+        }
+        if (body && Object.hasOwn(body, "content")) {
+          writes += 1;
+        }
+        return { instanceId: body.instanceId, content: "WSL 指令", revision: "r1", exists: true, path: "/test/CLAUDE.md" };
+      },
+    });
+    h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "claude:wsl:test" });
+    await new Promise(r => setTimeout(r, 15));
+    let tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "claude:wsl:test" }));
+    const textarea = findTreeNodes(tree, n => n.type === h.env.Textarea)[0];
+    textarea.props.onChange({ target: { value: "保留 WSL 草稿" } });
+    tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "claude:wsl:test" }));
+
+    // 模拟所选 WSL 实例下线，切出再切回指令页触发目录刷新
+    wslAvailable = false;
+    adapters.instance.clearAllCaches();
+    h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: false, preferredInstanceId: "claude:wsl:test" });
+    h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "claude:wsl:test" });
+    await new Promise(r => setTimeout(r, 15));
+    tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "claude:wsl:test" }));
+
+    const selectField = findTreeNodes(tree, n => n.type === h.env.InstanceSelectField)[0];
+    const textareaAfter = findTreeNodes(tree, n => n.type === h.env.Textarea)[0];
+    const footerAfter = findTreeNodes(tree, n => n.type === Symbol.for("elves.test.SettingsPageFooter"))[0];
+    const saveBtnAfter = findTreeNodes(tree, n => n.type === h.env.Button && collectTreeText(n) === "保存")[0];
+    assert.equal(selectField.props.value, "claude:wsl:test", "实例消失后不能自动跳成本机");
+    const offlineEntry = selectField.props.instances.find(item => item.id === "claude:wsl:test");
+    assert.ok(offlineEntry, "下拉选项列表须保留已消失的原实例条目");
+    assert.equal(offlineEntry.ready, false, "保留的原实例须标记为不可用");
+    assert.equal(offlineEntry.error, "暂不可用", "保留的原实例说明须为「暂不可用」");
+    assert.equal(textareaAfter.props.value, "保留 WSL 草稿", "原草稿内容不得被清空");
+    assert.equal(footerAfter.props.status, "所选实例暂不可用，草稿已保留。");
+    assert.equal(saveBtnAfter.props.disabled, true);
+    await footerAfter.props.onSave();
+    assert.equal(writes, 0, "不可用实例禁止提交保存");
+    h.unmount();
+  }
+
+  // 3) 重读确认弹窗期间切换实例：确认回调不得删掉他人草稿或发起错误重读
+  {
+    configAdapterMod.clearAllInstructionDrafts();
+    let forceReadCount = 0;
+    const h = await makeInstructionsHarness();
+    const { bridge, adapters } = makeBridgeAndAdapters({
+      request: async (apiPath, body) => {
+        if (apiPath === "/api/settings/environments") {
+          return {
+            environments: [
+              { id: "local", label: "本机" },
+              { id: "wsl:a", label: "WSL A", executables: { claude: "/bin/claude" } },
+            ],
+            instances: [
+              { id: "codex:local", backend: "codex", label: "Codex", environmentId: "local", installed: true },
+              { id: "claude:wsl:a", backend: "claude", label: "Claude", environmentId: "wsl:a", installed: true },
+            ],
+          };
+        }
+        if (body.instanceId === "codex:local") {
+          forceReadCount += 1;
+          return { instanceId: "codex:local", content: "Codex 原文", revision: "c1", exists: true, path: "/codex/AGENTS.md" };
+        }
+        return { instanceId: "claude:wsl:a", content: "Claude 原文", revision: "a1", exists: true, path: "/claude/CLAUDE.md" };
+      },
+    });
+    h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "codex:local" });
+    await new Promise(r => setTimeout(r, 15));
+    let tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "codex:local" }));
+    findTreeNodes(tree, n => n.type === h.env.Textarea)[0].props.onChange({ target: { value: "Codex 草稿" } });
+    tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "codex:local" }));
+    // 点重读触发确认弹窗（快照 target=codex:local）
+    findTreeNodes(tree, n => n.type === Symbol.for("elves.test.SettingsPageFooter"))[0].props.onReload();
+    tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "codex:local" }));
+    const confirmDialog = findTreeNodes(tree, n => n.type === h.env.ConfirmDialog)[0];
+    assert.equal(confirmDialog.props.open, true);
+
+    // 弹窗打开期间切换到 claude:wsl:a 并编辑草稿，然后误点旧确认回调
+    findTreeNodes(tree, n => n.type === h.env.InstanceSelectField)[0].props.onValueChange("claude:wsl:a");
+    await new Promise(r => setTimeout(r, 15));
+    tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "codex:local" }));
+    findTreeNodes(tree, n => n.type === h.env.Textarea)[0].props.onChange({ target: { value: "Claude 宝贵草稿" } });
+    tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "codex:local" }));
+    const readsBeforeConfirm = forceReadCount;
+    const staleConfirm = findTreeNodes(tree, n => n.type === h.env.ConfirmDialog)[0];
+    staleConfirm.props.onConfirm();
+    await new Promise(r => setTimeout(r, 15));
+    tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "codex:local" }));
+    assert.equal(findTreeNodes(tree, n => n.type === h.env.Textarea)[0].props.value, "Claude 宝贵草稿", "弹窗期间切换实例后确认不得覆盖新实例草稿");
+    assert.equal(forceReadCount, readsBeforeConfirm, "目标已变时确认重读不得触发读取");
+    h.unmount();
+  }
+
+  // 4) 保存异步返回时 owner（epoch/连接版本）变更须抛错提示“实例或服务已变化，请重新读取核对指令保存结果。”且不删草稿；scope 变更则静默丢弃
+  {
+    configAdapterMod.clearAllInstructionDrafts();
+    let scope = "scope-save-a";
+    let epoch = "ep-1";
+    let releaseSave = null;
+    const h = await makeInstructionsHarness();
+    const { bridge, adapters } = makeBridgeAndAdapters({
+      scopeFn: () => scope,
+      epochFn: () => epoch,
+      request: createInstructionsDeferredRequest({
+        initialContent: "原文",
+        onSetRelease: fn => {
+          releaseSave = fn;
+        },
+      }),
+    });
+    h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true });
+    await new Promise(r => setTimeout(r, 15));
+    let tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true }));
+    findTreeNodes(tree, n => n.type === h.env.Textarea)[0].props.onChange({ target: { value: "新内容" } });
+    tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true }));
+    const savePromise = findTreeNodes(tree, n => n.type === Symbol.for("elves.test.SettingsPageFooter"))[0].props.onSave();
+    // 保存请求在途期间服务 epoch 变化（模拟服务重启/切实例身份）
+    epoch = "ep-2";
+    releaseSave();
+    await savePromise;
+    tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true }));
+    const footer = findTreeNodes(tree, n => n.type === Symbol.for("elves.test.SettingsPageFooter"))[0];
+    assert.match(footer.props.status, /实例或服务已变化，请重新读取核对指令保存结果。/, "owner 变更时必须按旧版抛错提示用户核对");
+    const fp = JSON.stringify(["codex", "local", "", "", "", ""]);
+    assert.ok(configAdapterMod.hasInstructionDraft(scope, "codex:local", fp), "owner 变更抛错时不得删除未确认草稿");
+    h.unmount();
+
+    // scope 变更场景：静默退出，不更新状态也不清草稿
+    configAdapterMod.clearAllInstructionDrafts();
+    scope = "scope-save-b";
+    epoch = "ep-1";
+    releaseSave = null;
+    const h2 = await makeInstructionsHarness();
+    const ctx2 = makeBridgeAndAdapters({
+      scopeFn: () => scope,
+      epochFn: () => epoch,
+      request: createInstructionsDeferredRequest({
+        initialContent: "原文B",
+        onSetRelease: fn => {
+          releaseSave = fn;
+        },
+      }),
+    });
+    h2.render(h2.mod.InstructionsSection, { runtimeBridge: ctx2.bridge, adapters: ctx2.adapters, active: true });
+    await new Promise(r => setTimeout(r, 15));
+    let t2 = expandTree(h2.render(h2.mod.InstructionsSection, { runtimeBridge: ctx2.bridge, adapters: ctx2.adapters, active: true }));
+    findTreeNodes(t2, n => n.type === h2.env.Textarea)[0].props.onChange({ target: { value: "新内容B" } });
+    t2 = expandTree(h2.render(h2.mod.InstructionsSection, { runtimeBridge: ctx2.bridge, adapters: ctx2.adapters, active: true }));
+    const p2 = findTreeNodes(t2, n => n.type === Symbol.for("elves.test.SettingsPageFooter"))[0].props.onSave();
+    scope = "scope-save-c";
+    releaseSave();
+    await p2;
+    t2 = expandTree(h2.render(h2.mod.InstructionsSection, { runtimeBridge: ctx2.bridge, adapters: ctx2.adapters, active: true }));
+    const f2 = findTreeNodes(t2, n => n.type === Symbol.for("elves.test.SettingsPageFooter"))[0];
+    assert.notEqual(f2.props.status, "已保存至原生指令文件。", "授权 scope 变更后不得更新状态为已保存");
+    assert.ok(configAdapterMod.hasInstructionDraft("scope-save-b", "codex:local", fp), "授权 scope 变更后不得清理原 scope 草稿");
+    h2.unmount();
+  }
+});
+
+test("LP-0700：readEnvironments 排队等待非 force 请求与 owner 变更抛 AbortError，及 configAdapter 授权切换/外部变更中止与分类校验", async () => {
+  // 1) readEnvironments(true) 遇到同 owner 非 force 在途请求须先等待结束再发 force，且 owner 变更抛 AbortError
+  let envScope = "env-scope-1";
+  const envOrder = [];
+  let releaseFirst = null;
+  let releaseSecond = null;
+  const envHttp = httpClientMod.createSettingsHttpClient({
+    request: async (_apiPath, reqOpts = {}) => {
+      const body = reqOpts.body ?? {};
+      envOrder.push({ force: Boolean(body?.force), phase: "start" });
+      if (envOrder.length === 1) {
+        return createDeferredEnvReadPromise(envOrder, body, fn => {
+          releaseFirst = fn;
+        });
+      }
+      return createDeferredEnvReadPromise(envOrder, body, fn => {
+        releaseSecond = fn;
+      });
+    },
+  });
+  const instAdapter = instAdapterMod.createInstanceSettingsAdapter(envHttp, { getScope: () => envScope });
+  const nonForceP = instAdapter.readEnvironments(false);
+  const forceP = instAdapter.readEnvironments(true);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(envOrder.length, 1, "同 owner 已有非 force 在途请求时，force 请求须先等待其结束而不能立即并发覆盖");
+  releaseFirst();
+  await nonForceP;
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(envOrder.length, 3, "旧非 force 结束后应顺序启动新的 force 请求");
+  assert.equal(envOrder[2].force, true);
+  // 第二个请求返回前切换 owner -> 必须抛 AbortError('实例检测结果已失效')
+  envScope = "env-scope-2";
+  releaseSecond();
+  await assert.rejects(forceP, err => err?.name === "AbortError" && /实例检测结果已失效/.test(err.message));
+
+  // 2) 非法设置缓存分类抛 Error('设置缓存分类无效')
+  assert.equal(typeof configAdapterMod.assertValidSettingsCacheCategory, "function", "应导出 assertValidSettingsCacheCategory");
+  assert.doesNotThrow(() => configAdapterMod.assertValidSettingsCacheCategory("instructions"));
+  assert.throws(() => configAdapterMod.assertValidSettingsCacheCategory("invalid-cat"), /设置缓存分类无效/);
+
+  // 3) configAdapter 授权 scope 切换时中止在途请求并抛 AbortError；handleSharedSettingsChange 自动标 blocked 并 abort 在途
+  let cfgScope = "cfg-1";
+  const cfgSignals = [];
+  let releaseCfg = null;
+  const cfgHttp = httpClientMod.createSettingsHttpClient({
+    request: async (_apiPath, reqOpts = {}) => {
+      cfgSignals.push(reqOpts.signal);
+      return new Promise(resolve => {
+        releaseCfg = () =>
+          resolve({
+            instanceId: "codex:local",
+            backend: "codex",
+            path: "/AGENTS.md",
+            revision: "r1",
+            exists: true,
+            content: "hello",
+            readOnly: false,
+            settings: {},
+          });
+      });
+    },
+  });
+  const cfgAdapter = configAdapterMod.createSettingsConfigAdapter(cfgHttp, { getScopeKey: () => cfgScope });
+  const readP = cfgAdapter.readInstructions("codex:local");
+  cfgScope = "cfg-2";
+  // 触发 scope 变化检查或直接响应返回
+  releaseCfg();
+  await assert.rejects(readP, err => err?.name === "AbortError");
+  assert.equal(cfgAdapter.peekInstructions("codex:local"), null, "过期 scope 响应不得写入缓存");
+
+  // 订阅变更自动标 blocked 并 abort 在途请求
+  const readP2 = cfgAdapter.readInstructions("codex:local");
+  const activeSignal = cfgSignals.at(-1);
+  assert.ok(activeSignal, "readInstructions 必须传入内部 AbortSignal");
+  assert.equal(activeSignal.aborted, false);
+  cfgAdapter.handleSharedSettingsChange({ instance: true, instanceId: "codex:local", instructionsChanged: false });
+  assert.equal(activeSignal.aborted, false, "instructionsChanged=false 时不得误中止指令读取");
+  cfgAdapter.handleSharedSettingsChange({ instance: true, instanceId: "codex:local", instructionsChanged: true });
+  assert.equal(activeSignal.aborted, true, "外部实例指令变更必须立即 abort 在途请求");
+  releaseCfg();
+  await assert.rejects(readP2, err => err?.name === "AbortError");
+});
+
+test("LP-0438：恢复默认外观保留共享与本地非外观设置、清空 pending 主题覆盖且不吞 IDB 错误，且打开设置页预读当前实例（搬自 03-files-subagents-filters.case.mjs:2589,2633）", async () => {
+  // 1) apply.js resetAppearanceToDefaults 行为验证
+  const themeMod = await import(pathToFileURL(path.join(REPO_ROOT, "assets/harness/features/appearance/theme.js")).href);
+  const applyMod = await import(pathToFileURL(path.join(REPO_ROOT, "assets/harness/features/appearance/apply.js")).href);
+  const bridge = applyMod.createAppearanceRuntimeBridge();
+
+  const origIndexedDB = globalThis.indexedDB;
+  const origLocalStorage = globalThis.localStorage;
+  const origDocument = globalThis.document;
+  const storageMap = new Map();
+  const styleProps = new Map();
+  globalThis.document = {
+    documentElement: {
+      dataset: {},
+      classList: { add() {}, remove() {} },
+      style: {
+        colorScheme: "",
+        setProperty: (k, v) => styleProps.set(k, v),
+        removeProperty: k => styleProps.delete(k),
+      },
+    },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.localStorage = createMemoryStorageStub(storageMap);
+  let idbDeleteShouldFail = true;
+  globalThis.indexedDB = {
+    open: () => {
+      const req = {};
+      queueMicrotask(() => {
+        if (idbDeleteShouldFail) {
+          req.error = new Error("无法删除背景图片");
+          req.onerror?.();
+          return;
+        }
+        const tx = {
+          objectStore: () => ({
+            delete: () => ({
+              set onsuccess(fn) {
+                queueMicrotask(() => fn?.());
+              },
+              onerror: null,
+            }),
+          }),
+          set oncomplete(fn) {
+            queueMicrotask(() => fn?.());
+          },
+          onerror: null,
+          onabort: null,
+        };
+        req.result = {
+          objectStoreNames: { contains: () => true },
+          transaction: () => tx,
+          close: () => {},
+        };
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  };
+  try {
+    const customState = {
+      ...themeMod.defaultAppearance("dark"),
+      theme: "dark",
+      themePreset: "chatgpt",
+      fontSize: 18,
+      codeFontSize: 15,
+      conversationWidth: 1180,
+      projectThreadLimit: 12,
+      liveThreadCacheLimit: 9,
+      sessionTypes: { codex: true, claude: true, antigravity: false },
+      sessionInstances: ["codex:local"],
+      sessionFilter: "active",
+      backgroundOpacity: 75,
+    };
+    themeMod.setAppearance(customState);
+    themeMod.setRemoteBackground({ dataUrl: "data:image/png;base64,AA==", name: "bg.png" });
+    themeMod.recordAppearanceColorOverride("chatgpt", "dark", "accent", "#ff0000");
+
+    // 1a) IDB 删除失败时必须 reject 并保留原外观与背景，严禁吞错覆盖
+    await assert.rejects(() => bridge.resetAppearanceToDefaults(), /无法删除背景图片/);
+    assert.equal(themeMod.appearance.fontSize, 18, "背景删除失败不得覆盖原字号");
+    assert.equal(themeMod.appearance.themePreset, "chatgpt", "背景删除失败不得覆盖原主题预设");
+    assert.equal(themeMod.remoteBackground.name, "bg.png", "背景删除失败不得清空原背景状态");
+
+    // 1b) IDB 删除成功后保留非外观共享/本地字段与当前明暗 theme，并清空 pending 覆盖
+    idbDeleteShouldFail = false;
+    await bridge.resetAppearanceToDefaults();
+    assert.equal(themeMod.appearance.theme, "dark", "恢复默认外观须保留当前明暗 theme");
+    assert.equal(themeMod.appearance.fontSize, 14, "字号应恢复默认 14px");
+    assert.equal(themeMod.appearance.themePreset, "elver", "主题预设应恢复默认 elver");
+    assert.equal(themeMod.appearance.conversationWidth, 1180, "不得清空 conversationWidth");
+    assert.equal(themeMod.appearance.projectThreadLimit, 12, "不得清空 projectThreadLimit");
+    assert.equal(themeMod.appearance.liveThreadCacheLimit, 9, "不得清空 liveThreadCacheLimit");
+    assert.deepEqual(themeMod.appearance.sessionTypes, { codex: true, claude: true, antigravity: false }, "不得清空 sessionTypes");
+    assert.deepEqual(themeMod.appearance.sessionInstances, ["codex:local"], "不得清空 sessionInstances");
+    assert.equal(themeMod.appearance.sessionFilter, "active", "不得清空 sessionFilter");
+    assert.equal(themeMod.remoteBackground.dataUrl, "");
+    assert.equal(themeMod.hasSavedAppearancePalette(), false, "恢复默认外观须调用 clearPendingThemeOverrides()");
+  } finally {
+    globalThis.indexedDB = origIndexedDB;
+    globalThis.localStorage = origLocalStorage;
+    globalThis.document = origDocument;
+  }
+
+  // 2) SettingsPage 打开挂载时按需预读当前记住的单个实例设置（不扫描其他 CLI）
+  const preloadedCalls = [];
+  let envScanned = 0;
+  const settingsHarness = await createNodeTsxHarness("apps/elves-workspace/src/pages/settings/SettingsPage.tsx", createSettingsPageHarnessGlobals(navMod));
+  const mockBridge = {
+    platform: { isAndroidContainer: false, isConnected: () => true, readOnly: () => false, authorizationScope: () => "scope-preload", capabilities: {} },
+    sharedSettings: { getSnapshot: () => ({ epoch: "e1", settings: {} }), subscribe: () => () => {} },
+    hostActions: {},
+  };
+  const mockAdapters = {
+    instance: {
+      readInstanceSettings: async (id, section, opts) => {
+        preloadedCalls.push({ id, section, opts });
+        return {};
+      },
+      readEnvironments: async () => {
+        envScanned += 1;
+        return { environments: [], types: [], instances: [] };
+      },
+    },
+    config: { readPermissions: async () => ({}), readInstructions: async () => ({}), handleSharedSettingsChange: () => {} },
+    extension: { preloadMcpMatrix: async () => {}, preloadSkillsMatrix: async () => {} },
+    shared: { readConversationNamingDefaults: async () => ({}) },
+  };
+  settingsHarness.render(settingsHarness.mod.SettingsPage, {
+    initialPage: "general",
+    runtimeBridge: mockBridge,
+    adapters: mockAdapters,
+  });
+  assert.deepEqual(preloadedCalls, [{ id: "codex:local", section: "general", opts: { background: true } }], "打开设置页挂载时须预读当前记住的单个实例");
+  assert.equal(envScanned, 0, "打开设置页不得主动扫描全部 CLI 环境");
+  settingsHarness.unmount();
+});
+
+test("LP-0436：连接缺少 capabilities.sendShortcut / sessionSendMode 的旧版服务时禁用分段器并提示更新服务（搬自 send-preferences.test.mjs:918）", async () => {
+  const generalHarness = await createNodeTsxHarness("apps/elves-workspace/src/pages/settings/general/GeneralSection.tsx", {
+    __exports: ["GeneralSection"],
+    DraftInput: Symbol.for("elves.test.DraftInput"),
+    Segmented: Symbol.for("elves.test.Segmented"),
+    APPEARANCE_BOUNDS: appearanceModelMod.APPEARANCE_BOUNDS,
+    PROJECT_THREAD_LIMITS: appearanceModelMod.PROJECT_THREAD_LIMITS,
+    parseAppearanceNumberInput: appearanceModelMod.parseAppearanceNumberInput,
+    formatSendShortcutLabels: sharedModelMod.formatSendShortcutLabels,
+    isMacShortcutPlatform: () => false,
+    normalizeGeneralDisplaySettings: sharedModelMod.normalizeGeneralDisplaySettings,
+    normalizeGeneralSendSettings: sharedModelMod.normalizeGeneralSendSettings,
+    normalizeSendShortcut: sharedModelMod.normalizeSendShortcut,
+    normalizeSessionSendMode: sharedModelMod.normalizeSessionSendMode,
+  });
+
+  const renderWithCaps = (capabilities, connected = true) => {
+    const bridge = {
+      appearance: {
+        getState: () => ({ conversationWidth: 950, projectThreadLimit: 5, liveThreadCacheLimit: 4 }),
+        updateState: () => {},
+        applyAppearance: () => {},
+      },
+      sharedSettings: {
+        getSnapshot: () => ({ ready: true, settings: { sendShortcut: "ctrl_enter", sessionSendMode: "queue" } }),
+        subscribe: () => () => {},
+        saveSharedSettings: async () => ({}),
+        sharedSettingsWritable: () => true,
+      },
+      platform: {
+        isConnected: () => connected,
+        readOnly: () => false,
+        authorizationScope: () => "local",
+        capabilities,
+        pwaState: () => ({ status: "ready", message: "", retryable: false }),
+        subscribePwaState: () => () => {},
+        retryPwaCache: async () => {},
+      },
+      hostActions: { updateComposer: () => {}, renderSidebar: () => {}, pruneLiveThreadStores: () => {} },
+    };
+    return expandTree(generalHarness.render(generalHarness.mod.GeneralSection, { bridge, isMacPlatform: false }));
+  };
+
+  // 1) 旧服务端未声明 sendShortcut / sessionSendMode（undefined）
+  const legacyTree = renderWithCaps({});
+  const legacyRows = findTreeNodes(legacyTree, n => n.type === generalHarness.env.SettingRow);
+  const shortcutRow = legacyRows.find(r => r.props.title === "发送快捷键");
+  const modeRow = legacyRows.find(r => r.props.title === "发送当前");
+  assert.ok(shortcutRow && modeRow, "常规页应渲染「发送快捷键」与「发送当前」行");
+  assert.equal(shortcutRow.props.disabled, true, "缺少 sendShortcut 能力时发送快捷键行必须禁用");
+  assert.equal(modeRow.props.disabled, true, "缺少 sessionSendMode 能力时发送当前行必须禁用");
+  assert.equal(shortcutRow.props.description, "当前服务版本暂不支持切换，请更新服务。");
+  assert.equal(modeRow.props.description, "当前服务版本暂不支持切换，请更新服务。");
+  const legacySegs = findTreeNodes(legacyTree, n => n.type === generalHarness.env.Segmented);
+  assert.equal(
+    legacySegs.every(s => s.props.disabled === true),
+    true,
+    "旧服务端两项分段器均须禁用",
+  );
+
+  // 2) 新服务端显式声明 true 时恢复启用与正常副标题
+  const modernTree = renderWithCaps({ sendShortcut: true, sessionSendMode: true });
+  const modernRows = findTreeNodes(modernTree, n => n.type === generalHarness.env.SettingRow);
+  assert.equal(modernRows.find(r => r.props.title === "发送快捷键").props.disabled, false);
+  assert.equal(modernRows.find(r => r.props.title === "发送当前").props.disabled, false);
+  assert.equal(modernRows.find(r => r.props.title === "发送当前").props.description, "执行中发消息时的处理方式");
+
+  // 3) 离线态禁用分段器但保留正常副标题说明
+  const offlineTree = renderWithCaps({}, false);
+  const offlineRows = findTreeNodes(offlineTree, n => n.type === generalHarness.env.SettingRow);
+  assert.equal(offlineRows.find(r => r.props.title === "发送当前").props.disabled, true);
+  assert.equal(offlineRows.find(r => r.props.title === "发送当前").props.description, "执行中发消息时的处理方式");
+  generalHarness.unmount();
+});
+
+test("LP-0704：ModelVisibilityPicker 触发器响应 ArrowDown/ArrowUp/Home/End 阻止默认滚动、打开菜单并定位首末项", async () => {
+  const pickerHarness = await createNodeTsxHarness(
+    "apps/elves-workspace/src/pages/settings/instances/ModelVisibilityPicker.tsx",
+    createModelVisibilityPickerGlobals(instModelMod, "ModelVisibilityPicker", { shouldShowMenuSearch: (_mode, count) => count >= 6 }),
+  );
+
+  const models = Array.from({ length: 7 }, (_, i) => ({ model: `model-${i}`, displayName: `Model ${i}` }));
+  const props = {
+    models,
+    hiddenModelIds: [],
+    onChangeHiddenModelIds: () => {},
+  };
+
+  for (const key of ["ArrowDown", "ArrowUp", "Home", "End"]) {
+    let tree = expandTree(pickerHarness.render(pickerHarness.mod.ModelVisibilityPicker, props));
+    const trigger = findTreeNodes(tree, n => n.type === pickerHarness.env.PopoverTrigger)[0];
+    assert.equal(typeof trigger.props.onKeyDown, "function", "显示模型触发器必须绑定 onKeyDown");
+
+    // 组合输入态不触发
+    let preventedComposing = false;
+    trigger.props.onKeyDown({
+      key,
+      nativeEvent: { isComposing: true },
+      preventDefault: () => {
+        preventedComposing = true;
+      },
+    });
+    assert.equal(preventedComposing, false, "输入法组合态按方向键不得触发打开");
+
+    let prevented = false;
+    trigger.props.onKeyDown({
+      key,
+      nativeEvent: { isComposing: false },
+      preventDefault: () => {
+        prevented = true;
+      },
+    });
+    assert.equal(prevented, true, `按 ${key} 必须阻止默认滚动`);
+    tree = expandTree(pickerHarness.render(pickerHarness.mod.ModelVisibilityPicker, props));
+    const popoverRoot = findTreeNodes(tree, n => n.type === pickerHarness.env.PopoverRoot)[0];
+    const popoverContent = findTreeNodes(tree, n => n.type === pickerHarness.env.PopoverContent)[0];
+    assert.equal(popoverRoot.props.open, true, `按 ${key} 后须打开多选菜单`);
+    assert.equal(popoverContent.props.initialFocus, false, `按 ${key} 键盘打开须传 focusSearch=false（initialFocus=false）以便焦点落到选项`);
+    // 关闭供下一键测试
+    popoverRoot.props.onOpenChange(false);
+    pickerHarness.render(pickerHarness.mod.ModelVisibilityPicker, props);
+  }
+  pickerHarness.unmount();
+});
+
+test("LP-0697：ModelRequestCombobox 经 Portal 挂载到 body、支持底部不足自动上翻与滚动重定位、并同步 aria-controls 与 aria-activedescendant（搬自 12-instances-ui-components.case.mjs:1724）", async () => {
+  const portals = [];
+  const winListeners = [];
+  const removedListeners = [];
+  const origWindow = globalThis.window;
+  const origDocument = globalThis.document;
+  const fakeBody = { nodeType: 1, tagName: "BODY" };
+  globalThis.document = { body: fakeBody };
+  globalThis.window = {
+    innerWidth: 1024,
+    innerHeight: 768,
+    addEventListener: (type, fn, capture) => winListeners.push({ type, fn, capture: Boolean(capture) }),
+    removeEventListener: (type, fn, capture) => removedListeners.push({ type, fn, capture: Boolean(capture) }),
+  };
+
+  try {
+    const comboHarness = await createNodeTsxHarness(
+      "apps/elves-workspace/src/pages/settings/instances/ModelVisibilityPicker.tsx",
+      createModelVisibilityPickerGlobals(instModelMod, "ModelRequestCombobox", {
+        createPortal: (node, container) => {
+          portals.push({ node, container });
+          return { type: Symbol.for("elves.test.Portal"), props: { container, children: [node] } };
+        },
+      }),
+    );
+
+    // 1) ModelRequestCombobox 渲染、Portal 到 body、底部空间不足自动上翻、滚动重定位、aria-controls / aria-activedescendant 与 Esc 清理（同旧用例 1724-1738）
+    let openState = true;
+    const picked = [];
+    let currentRect = { top: 120, bottom: 152, left: 200, width: 140 };
+    const fakeInputNode = { isConnected: true, getBoundingClientRect: () => currentRect };
+    const baseProps = () => ({
+      value: "",
+      placeholder: "输入或选择",
+      ariaLabel: "实际请求模型",
+      invalid: false,
+      disabled: false,
+      choices: [{ model: "deepseek-reasoner" }, { model: "claude-sonnet-4-6" }],
+      isOpen: openState,
+      onOpenChange: next => {
+        openState = next;
+      },
+      onInputChange: () => {},
+      onPickModel: model => picked.push(model),
+    });
+
+    let tree = expandTree(comboHarness.render(comboHarness.mod.ModelRequestCombobox, baseProps()));
+    const input = findTreeNodes(tree, n => n.type === comboHarness.env.Input)[0];
+    // 绑定模拟 DOM input 节点用于计算定位与上翻
+    if (typeof input.props.ref === "function") input.props.ref(fakeInputNode);
+    tree = expandTree(comboHarness.render(comboHarness.mod.ModelRequestCombobox, baseProps()));
+    assert.equal(input.props["aria-controls"], "instance-api-model-listbox", "组合框输入框必须设置 aria-controls='instance-api-model-listbox'");
+    assert.ok(
+      portals.some(p => p.container === fakeBody),
+      "展开时下拉菜单必须通过 createPortal 挂载到 document.body，避免被表格 overflow-x-auto 裁切",
+    );
+    let listbox = findTreeNodes(tree, n => n.props?.role === "listbox")[0];
+    assert.ok(listbox, "应渲染 role='listbox'");
+    assert.equal(listbox.props.id, "instance-api-model-listbox");
+    assert.match(String(listbox.props.className || ""), /\bfixed\b/, "下拉菜单须使用 fixed 定位脱离表壳裁切");
+    assert.equal(listbox.props["data-direction"], "down", "视口底部充足时应向下展开");
+    assert.equal(listbox.props.style?.width, "160px", "宽度下限应为 160px");
+    assert.ok(
+      winListeners.some(l => l.type === "resize") && winListeners.some(l => l.type === "scroll" && l.capture === true),
+      "展开时须监听 window resize 与捕获阶段 scroll 重定位",
+    );
+
+    // 模拟滚到表格底部行（底部空间 <140 且上方 >180）触发 scroll 重定位自动向上翻转
+    currentRect = { top: 650, bottom: 682, left: 200, width: 240 };
+    const scrollListener = winListeners.find(l => l.type === "scroll" && l.capture === true);
+    scrollListener.fn();
+    tree = expandTree(comboHarness.render(comboHarness.mod.ModelRequestCombobox, baseProps()));
+    listbox = findTreeNodes(tree, n => n.props?.role === "listbox")[0];
+    assert.equal(listbox.props["data-direction"], "up", "底部空间 <140 且上方 >180 时必须自动向上翻转");
+    assert.equal(listbox.props.style?.bottom, `${768 - 650 + 4}px`);
+    assert.equal(listbox.props.style?.maxHeight, "220px");
+
+    // 按 ArrowDown 高亮第 0 项，同步 aria-activedescendant="instance-api-model-opt-0"
+    input.props.onKeyDown({ key: "ArrowDown", nativeEvent: { isComposing: false }, preventDefault: () => {}, stopPropagation: () => {} });
+    tree = expandTree(comboHarness.render(comboHarness.mod.ModelRequestCombobox, baseProps()));
+    const inputAfterDown = findTreeNodes(tree, n => n.type === comboHarness.env.Input)[0];
+    assert.equal(inputAfterDown.props["aria-activedescendant"], "instance-api-model-opt-0");
+    const opt0 = findTreeNodes(tree, n => n.props?.role === "option")[0];
+    assert.equal(opt0.props.id, "instance-api-model-opt-0");
+
+    // 按 Escape 关闭并清除 aria-activedescendant
+    inputAfterDown.props.onKeyDown({ key: "Escape", nativeEvent: { isComposing: false }, preventDefault: () => {}, stopPropagation: () => {} });
+    assert.equal(openState, false);
+    tree = expandTree(comboHarness.render(comboHarness.mod.ModelRequestCombobox, baseProps()));
+    const inputAfterEsc = findTreeNodes(tree, n => n.type === comboHarness.env.Input)[0];
+    assert.equal(inputAfterEsc.props["aria-activedescendant"], undefined);
+
+    // 重新打开后 onMouseDown 选值
+    openState = true;
+    tree = expandTree(comboHarness.render(comboHarness.mod.ModelRequestCombobox, baseProps()));
+    const dsOpt = findTreeNodes(tree, n => n.props?.role === "option" && collectTreeText(n).includes("deepseek-reasoner"))[0];
+    let mdPrevented = false;
+    dsOpt.props.onMouseDown({
+      preventDefault: () => {
+        mdPrevented = true;
+      },
+    });
+    assert.equal(mdPrevented, true);
+    assert.deepEqual(picked, ["deepseek-reasoner"]);
+    assert.equal(openState, false);
+    comboHarness.unmount();
+    assert.ok(removedListeners.some(l => l.type === "resize") && removedListeners.some(l => l.type === "scroll" && l.capture === true));
+  } finally {
+    globalThis.window = origWindow;
+    globalThis.document = origDocument;
+  }
+});
+
+/* ---------- 逻辑对齐回归（LPK-settings-perm-01：LP-0755 / LP-0756 / LP-0702 / LP-0665 / LP-0437） ---------- */
+
+test("LP-0755：SettingsPageFooter 透传保存/重读 busyLabel 且后台重读不阻塞保存，PermissionsSection 校验 ownerKey 一致性", async () => {
+  // 1) SettingsPageFooter 内置按钮支持 saveAriaLabel / saveBusyAriaLabel / reloadBusyAriaLabel，且 reloading 不强制禁用保存按钮
+  const footerHarness = await createNodeTsxHarness("apps/elves-workspace/src/pages/settings/shared/SettingRow.tsx", {
+    __exports: ["SettingsPageFooter"],
+  });
+  const renderFooter = props => expandTree(footerHarness.render(footerHarness.mod.SettingsPageFooter, props));
+  const reloadingTree = renderFooter({
+    status: "尚未保存",
+    onReload: () => {},
+    reloadAriaLabel: "重新读取实例权限",
+    reloadBusyAriaLabel: "正在重新读取",
+    reloading: true,
+    onSave: () => {},
+    saveAriaLabel: "保存权限",
+    saveBusyAriaLabel: "正在保存权限",
+    saving: false,
+    saveDisabled: false,
+  });
+  const reloadBtn1 = findTreeNodes(reloadingTree, n => n.type === footerHarness.env.Button && collectTreeText(n) === "重新读取")[0];
+  const saveBtn1 = findTreeNodes(reloadingTree, n => n.type === footerHarness.env.Button && collectTreeText(n) === "保存")[0];
+  assert.equal(reloadBtn1.props["aria-label"], "正在重新读取", "reloading=true 时重读按钮须切为 busyLabel");
+  assert.equal(saveBtn1.props["aria-label"], "保存权限", "空闲时保存按钮须具备 aria-label=保存权限");
+  assert.equal(saveBtn1.props.disabled, false, "后台重读期间 SettingsPageFooter 不得强制禁用保存按钮");
+
+  const savingTree = renderFooter({
+    status: "",
+    onReload: () => {},
+    onSave: () => {},
+    saveAriaLabel: "保存权限",
+    saveBusyAriaLabel: "正在保存权限",
+    saving: true,
+    saveDisabled: true,
+  });
+  const saveBtn2 = findTreeNodes(savingTree, n => n.type === footerHarness.env.Button && collectTreeText(n) === "保存")[0];
+  assert.equal(saveBtn2.props["aria-label"], "正在保存权限", "saving=true 时保存按钮须切为 busyLabel=正在保存权限");
+
+  // 2) PermissionsSection：后台重读不阻塞保存，且 ownerKey（epoch）变更后禁用字段与保存按钮并拒收迟到编辑
+  let epoch = "e1";
+  let resolveBgRead = null;
+  let readCount = 0;
+  const baseRes = createCodexPermissionRecordFixture({ path: "/codex/config.toml" });
+  const permHarness = await createNodeTsxHarness(
+    "apps/elves-workspace/src/pages/settings/agents/PermissionsSection.tsx",
+    createPermissionsSectionHarnessGlobals(httpClientMod, permModelMod, instModelMod),
+  );
+  let subCb = null;
+  const props = createCodexPermissionsSectionProps({
+    scopeFn: () => "scope-perm",
+    epochFn: () => epoch,
+    subscribeFn: fn => {
+      subCb = fn;
+      return () => {};
+    },
+    hostActions: { rememberInstancePermissionCatalog: () => {}, updateComposer: () => {} },
+    configAdapter: {
+      peekPermissions: () => null,
+      readPermissions: () => {
+        readCount += 1;
+        if (readCount === 1) return Promise.resolve(baseRes);
+        return new Promise(resolve => {
+          resolveBgRead = resolve;
+        });
+      },
+      savePermissions: async () => baseRes,
+      invalidateInstance: () => {},
+    },
+  });
+  permHarness.render(permHarness.mod.PermissionsSection, props);
+  await new Promise(r => setImmediate(r));
+  let tree = expandTree(permHarness.render(permHarness.mod.PermissionsSection, props));
+  const approvalSelect = findTreeNodes(tree, n => n.type === permHarness.env.Select && n.props.id === "permission-global-approvalPolicy")[0];
+  approvalSelect.props.onValueChange("never");
+  tree = expandTree(permHarness.render(permHarness.mod.PermissionsSection, props));
+
+  // 触发非 force 后台重读：保存按钮仍须保持可用（不被后台重读阻塞）
+  subCb({ instance: true, instanceId: "codex:local" });
+  tree = expandTree(permHarness.render(permHarness.mod.PermissionsSection, props));
+  const saveDuringBg = findTreeNodes(tree, n => n.type === permHarness.env.Button && collectTreeText(n) === "保存")[0];
+  assert.equal(saveDuringBg.props.disabled, false, "非 force 后台重读期间不得禁用保存按钮");
+  resolveBgRead?.(baseRes);
+  await new Promise(r => setImmediate(r));
+
+  // ownerKey（epoch）变化后：allowed() 失效，禁用保存按钮和字段选择器，且迟到修改不得写入
+  epoch = "e2";
+  tree = expandTree(permHarness.render(permHarness.mod.PermissionsSection, props));
+  const saveAfterEpoch = findTreeNodes(tree, n => n.type === permHarness.env.Button && collectTreeText(n) === "保存")[0];
+  const selectAfterEpoch = findTreeNodes(tree, n => n.type === permHarness.env.Select && n.props.id === "permission-global-approvalPolicy")[0];
+  assert.equal(saveAfterEpoch.props.disabled, true, "ownerKey 与已加载记录不一致时必须禁用保存按钮");
+  assert.equal(selectAfterEpoch.props.disabled, true, "ownerKey 不一致时必须禁用权限字段控件");
+  selectAfterEpoch.props.onValueChange("on-request");
+  tree = expandTree(permHarness.render(permHarness.mod.PermissionsSection, props));
+  assert.equal(
+    findTreeNodes(tree, n => n.type === permHarness.env.Select && n.props.id === "permission-global-approvalPolicy")[0].props.value,
+    "never",
+    "ownerKey 不一致时迟到选择不得覆写草稿",
+  );
+  permHarness.unmount();
+});
+
+test("LP-0756：权限保存校验授权 scope、ownerKey、backend 非静默兜底与 blocked 自动补读", async () => {
+  // 1) configAdapter：parsePermissionsResponse 不静默兜底未知 backend，savePermissions 校验 expectedBackend 并抛准确文案
+  let nextResponse = null;
+  const cfgHttp = httpClientMod.createSettingsHttpClient({
+    request: async () => nextResponse,
+  });
+  const cfgAdapter = configAdapterMod.createSettingsConfigAdapter(cfgHttp, { getScopeKey: () => "scope-perm-cfg" });
+
+  nextResponse = {
+    instanceId: "claude:local",
+    backend: "invalid-backend",
+    path: "/claude/settings.json",
+    revision: "r1",
+    settings: { permissionMode: "plan" },
+  };
+  await assert.rejects(() => cfgAdapter.readPermissions("claude:local"), /实例权限读取结果不匹配，请重新读取。/, "读取权限时未知 backend 不得静默兜底为 codex");
+
+  nextResponse = { instanceId: "claude:local", backend: "codex", path: "/claude/settings.json", revision: "r2", settings: { permissionMode: "plan" } };
+  await assert.rejects(
+    () =>
+      cfgAdapter.savePermissions({
+        instanceId: "claude:local",
+        expectedRevision: "r1",
+        expectedBackend: "claude",
+        settings: { permissionMode: "plan" },
+      }),
+    /保存结果尚未确认，请重新读取实例权限。/,
+    "保存回执 backend 与目标实例不符时必须抛出「保存结果尚未确认，请重新读取实例权限。」",
+  );
+
+  // 2) PermissionsSection handleSave：4 项保护（scope 切换静默丢弃、ownerKey 变化抛错、backend 错配抛错、blocked 自动补读）
+  const mountPermCase = async ({ saveFn, peekFn, readFn, scopeRef, epochRef }) => {
+    const remembered = [];
+    let composerUpdated = 0;
+    const h = await createNodeTsxHarness(
+      "apps/elves-workspace/src/pages/settings/agents/PermissionsSection.tsx",
+      createPermissionsSectionHarnessGlobals(httpClientMod, permModelMod, instModelMod),
+    );
+    const baseRes = createCodexPermissionRecordFixture({ path: "/codex/config.toml" });
+    const props = createCodexPermissionsSectionProps({
+      scopeFn: () => scopeRef.current,
+      epochFn: () => epochRef.current,
+      hostActions: {
+        rememberInstancePermissionCatalog: (id, raw) => remembered.push({ id, raw }),
+        updateComposer: () => {
+          composerUpdated += 1;
+        },
+      },
+      configAdapter: {
+        peekPermissions: id => (peekFn ? peekFn(id) : null),
+        readPermissions: id => (readFn ? readFn(id) : Promise.resolve(baseRes)),
+        savePermissions: input => saveFn(input, baseRes),
+        invalidateInstance: () => {},
+      },
+    });
+    h.render(h.mod.PermissionsSection, props);
+    await new Promise(r => setImmediate(r));
+    let tree = expandTree(h.render(h.mod.PermissionsSection, props));
+    findTreeNodes(tree, n => n.type === h.env.Select && n.props.id === "permission-global-approvalPolicy")[0].props.onValueChange("never");
+    tree = expandTree(h.render(h.mod.PermissionsSection, props));
+    return {
+      h,
+      props,
+      render: () => expandTree(h.render(h.mod.PermissionsSection, props)),
+      clickSave: () => {
+        const t = expandTree(h.render(h.mod.PermissionsSection, props));
+        const btn = findTreeNodes(t, n => n.type === h.env.Button && collectTreeText(n) === "保存")[0];
+        return btn.props.onClick();
+      },
+      getStats: () => ({ remembered, composerUpdated }),
+    };
+  };
+
+  const mountDeferredPermSaveCase = async () => {
+    const scopeRef = { current: "scope-1" };
+    const epochRef = { current: "e1" };
+    let resolveSave = null;
+    const c = await mountPermCase({
+      scopeRef,
+      epochRef,
+      saveFn: (_input, base) =>
+        new Promise(resolve => {
+          resolveSave = () => resolve({ ...base, revision: "r2", settings: { approvalPolicy: "never", sandboxMode: "workspace-write" } });
+        }),
+    });
+    const saveP = c.clickSave();
+    return { scopeRef, epochRef, c, saveP, resolveSave: () => resolveSave() };
+  };
+
+  // 2a) 授权 scope 切换 -> 静默丢弃，不更新 React 状态、不回调 rememberInstancePermissionCatalog/updateComposer
+  {
+    const { scopeRef, c, saveP, resolveSave } = await mountDeferredPermSaveCase();
+    scopeRef.current = "scope-2";
+    resolveSave();
+    await saveP;
+    const tree = c.render();
+    const footer = findTreeNodes(tree, n => n.type === Symbol.for("elves.test.SettingsPageFooter"))[0];
+    assert.notEqual(footer.props.status, "已保存至实例全局配置。新会话及后续按实例配置加载的操作使用新设置。", "切授权后不得把旧响应写入当前页面状态");
+    assert.equal(c.getStats().composerUpdated, 0, "切授权后不得回调 updateComposer");
+    assert.equal(c.getStats().remembered.length, 1, "切授权后不得再次回调 rememberInstancePermissionCatalog（仅有首读 1 次）");
+    c.h.unmount();
+  }
+
+  // 2b) 同 scope 但 ownerKey（epoch）变化 -> 抛「实例或服务已变化，请重新读取核对权限保存结果。」
+  {
+    const { epochRef, c, saveP, resolveSave } = await mountDeferredPermSaveCase();
+    epochRef.current = "e2";
+    resolveSave();
+    await saveP;
+    const tree = c.render();
+    const footer = findTreeNodes(tree, n => n.type === Symbol.for("elves.test.SettingsPageFooter"))[0];
+    assert.match(footer.props.status, /实例或服务已变化，请重新读取核对权限保存结果。/, "ownerKey 变化时必须提示核对权限保存结果");
+    assert.equal(c.getStats().composerUpdated, 0);
+    c.h.unmount();
+  }
+
+  // 2c) 保存回执 backend 不匹配 -> 抛「保存结果尚未确认，请重新读取实例权限。」
+  {
+    const scopeRef = { current: "scope-1" };
+    const epochRef = { current: "e1" };
+    const c = await mountPermCase({
+      scopeRef,
+      epochRef,
+      saveFn: async (_input, base) => ({ ...base, backend: "claude", revision: "r2", settings: { approvalPolicy: "never", sandboxMode: "workspace-write" } }),
+    });
+    await c.clickSave();
+    const tree = c.render();
+    const footer = findTreeNodes(tree, n => n.type === Symbol.for("elves.test.SettingsPageFooter"))[0];
+    assert.match(footer.props.status, /保存结果尚未确认，请重新读取实例权限。/);
+    c.h.unmount();
+  }
+
+  // 2d) finally 若 cache blocked 自动补读
+  {
+    const scopeRef = { current: "scope-1" };
+    const epochRef = { current: "e1" };
+    let readCalls = 0;
+    let blocked = false;
+    const baseRes = {
+      instanceId: "codex:local",
+      backend: "codex",
+      readOnly: false,
+      revision: "r1",
+      path: "/codex/config.toml",
+      settings: { approvalPolicy: "on-request", sandboxMode: "workspace-write" },
+      raw: {},
+    };
+    const c = await mountPermCase({
+      scopeRef,
+      epochRef,
+      readFn: async () => {
+        readCalls += 1;
+        return baseRes;
+      },
+      peekFn: () => (blocked ? { value: baseRes, fresh: false, blocked: true } : null),
+      saveFn: async (_input, base) => {
+        blocked = true;
+        return { ...base, revision: "r2", settings: { approvalPolicy: "never", sandboxMode: "workspace-write" } };
+      },
+    });
+    assert.equal(readCalls, 1);
+    await c.clickSave();
+    await new Promise(r => setImmediate(r));
+    assert.equal(readCalls, 2, "保存结束时若缓存仍处于 blocked 必须自动触发补读");
+    c.h.unmount();
+  }
+});
+
+test("LP-0702：Antigravity onboardingRequired 确认弹窗切换实例竞态、外部已登录守卫与取消 reconcileFor 结算（搬自 12-instances-ui-components.case.mjs:1001）", async () => {
+  const origWindow = globalThis.window;
+  const origDocument = globalThis.document;
+  globalThis.window = { addEventListener: () => {}, removeEventListener: () => {} };
+  globalThis.document = { visibilityState: "visible", addEventListener: () => {}, removeEventListener: () => {} };
+  try {
+    const toasts = [];
+    const authHarness = await createNodeTsxHarness("apps/elves-workspace/src/pages/settings/instances/InstanceIdentityRow.tsx", {
+      __exports: ["useInstanceAuthController", "InstanceAuthDialogs", "InstanceIdentityRow", "DEFAULT_LOGIN_OP"],
+      maskAccountEmail,
+      toSettingsApiError: httpClientMod.toSettingsApiError,
+      showToast: (msg, opts) => toasts.push({ msg, opts }),
+    });
+
+    const makeAuthDriver = ({ loginInstance, initialSelectedId = "antigravity:wsl", initialRecord }) => {
+      let selectedId = initialSelectedId;
+      let record = initialRecord;
+      let flushCount = 0;
+      const statusMsgs = [];
+      const Host = () => {
+        const auth = authHarness.mod.useInstanceAuthController({
+          active: true,
+          suspended: false,
+          selectedId,
+          selectedLabel: selectedId === "antigravity:wsl" ? "WSL wsl-elves-us" : "Codex",
+          record,
+          busyFlags: { loading: false, detecting: false, saving: false, resettingMemories: false },
+          canOpenDesktopApi: true,
+          scope: "scope-agy",
+          instanceAdapter: { loginInstance, logoutInstance: async () => ({ ok: true }) },
+          runtimeBridge: { hostActions: { invalidateModelCatalog: async () => {} } },
+          onRecordChange: next => {
+            record = next;
+          },
+          onStatusMessage: msg => statusMsgs.push(msg),
+          onResetEmailReveal: () => {},
+          onRequestRefresh: () => {},
+          onFlushExternalRefresh: () => {
+            flushCount += 1;
+          },
+        });
+        return {
+          type: Symbol.for("elves.test.AuthHost"),
+          props: {
+            auth,
+            children: [
+              authHarness.mod.InstanceIdentityRow({
+                backend: record?.backend,
+                connection: record?.connection,
+                loginOp: auth.currentLoginOp,
+                canOpenDesktopApi: true,
+                canOperateIdentity: true,
+                emailRevealed: false,
+                onToggleEmailRevealed: () => {},
+                onOpenApiSettings: () => {},
+                onStartLogin: () => void auth.startLogin(selectedId, false),
+                onStartLogout: () => {},
+              }),
+              authHarness.mod.InstanceAuthDialogs(auth.dialogProps),
+            ],
+          },
+        };
+      };
+      const render = () => expandTree(authHarness.render(Host, {}));
+      return {
+        render,
+        setSelectedId: next => {
+          selectedId = next;
+        },
+        setRecord: next => {
+          record = next;
+        },
+        getFlushCount: () => flushCount,
+        unmount: () => authHarness.unmount(),
+      };
+    };
+
+    const unauthRecord = {
+      instanceId: "antigravity:wsl",
+      backend: "antigravity",
+      connection: { mode: "account", authenticated: false, canLogin: true, canLogout: false, canConfigureApi: false },
+    };
+
+    // 1) 取消弹窗：确认中禁用登录按钮；弹窗文案准确；取消后不再请求且调用 reconcileFor + flushExternalRefresh
+    {
+      const loginCalls = [];
+      const drv = makeAuthDriver({
+        initialRecord: unauthRecord,
+        loginInstance: async (id, opts) => {
+          loginCalls.push({ id, opts });
+          return {
+            ok: true,
+            launched: false,
+            onboardingRequired: true,
+            instanceLabel: "WSL wsl-elves-us",
+            command: "wsl.exe -d wsl-elves-us -u elves-test -- agy",
+          };
+        },
+      });
+      let tree = await triggerOnboardingDialog(drv, authHarness, findTreeNodes);
+      const loginBtnDuring = findTreeNodes(tree, n => n.type === authHarness.env.Button && n.props.id === "settings-general-login-entry")[0];
+      assert.equal(loginBtnDuring.props.disabled, true, "引导确认弹窗打开期间登录按钮应保持禁用");
+      const dialog = findTreeNodes(tree, n => n.type === authHarness.env.ConfirmDialog && n.props.title === "需要先完成 Antigravity 首次引导")[0];
+      assert.equal(dialog.props.open, true);
+      assert.match(dialog.props.description, /WSL wsl-elves-us/);
+      assert.equal(dialog.props.confirmLabel, "打开终端完成登录与引导");
+      assert.equal(dialog.props.cancelLabel, "取消");
+      assert.equal(dialog.props.tone, "info");
+
+      // 模拟弹窗打开期间外部已变为已登录且后台正在补邮箱 -> 取消后 reconcileFor 应跃迁为 hydrating_email 而不是直接清成 idle
+      drv.setRecord({
+        instanceId: "antigravity:wsl",
+        backend: "antigravity",
+        connection: { mode: "account", authenticated: true, plan: "Pro", email: null, emailProbing: true, canLogin: false, canLogout: true },
+      });
+      tree = drv.render();
+      const dialogBeforeCancel = findTreeNodes(tree, n => n.type === authHarness.env.ConfirmDialog && n.props.title === "需要先完成 Antigravity 首次引导")[0];
+      dialogBeforeCancel.props.onCancel();
+      tree = drv.render();
+      const hostAfterCancel = findTreeNodes(tree, n => n.type === Symbol.for("elves.test.AuthHost"))[0];
+      assert.equal(loginCalls.length, 1, "取消弹窗后不得发起第二次登录启动请求");
+      assert.equal(hostAfterCancel.props.auth.currentLoginOp.phase, "hydrating_email", "取消后必须调用 reconcileFor 恢复真实连接态");
+      assert.equal(drv.getFlushCount(), 1);
+      drv.unmount();
+    }
+
+    // 2) 弹窗打开期间外部已登录 -> 即使点击「打开终端完成登录与引导」也不得二次拉起终端（同旧用例 12-instances-ui-components.case.mjs:1100-1129）
+    {
+      const loginCalls = [];
+      const drv = makeAuthDriver({
+        initialRecord: unauthRecord,
+        loginInstance: async (id, opts) => {
+          loginCalls.push({ id, opts });
+          return { ok: true, launched: false, onboardingRequired: true, instanceLabel: "WSL wsl-elves-us", command: "agy" };
+        },
+      });
+      await triggerOnboardingDialog(drv, authHarness, findTreeNodes);
+      drv.setRecord({
+        instanceId: "antigravity:wsl",
+        backend: "antigravity",
+        connection: { mode: "account", authenticated: true, canLogin: false, email: "done@example.com", plan: "Pro" },
+      });
+      const tree = drv.render();
+      const dialog = findTreeNodes(tree, n => n.type === authHarness.env.ConfirmDialog && n.props.title === "需要先完成 Antigravity 首次引导")[0];
+      dialog.props.onConfirm();
+      await new Promise(r => setImmediate(r));
+      assert.equal(loginCalls.length, 1, "弹窗期间外部已登录时点击确认不得再二次拉起终端");
+      assert.equal(drv.getFlushCount(), 1);
+      drv.unmount();
+    }
+
+    // 3) 请求返回 onboardingRequired=true 前用户切换选中实例 -> 不弹出旧实例确认窗且将原实例重置为 idle
+    {
+      let releaseLogin = null;
+      const drv = makeAuthDriver({
+        initialRecord: unauthRecord,
+        loginInstance: () =>
+          new Promise(resolve => {
+            releaseLogin = () => resolve({ ok: true, launched: false, onboardingRequired: true, instanceLabel: "WSL wsl-elves-us", command: "agy" });
+          }),
+      });
+      let tree = drv.render();
+      findTreeNodes(tree, n => n.type === authHarness.env.Button && n.props.id === "settings-general-login-entry")[0].props.onClick();
+      drv.setSelectedId("codex:local");
+      drv.render();
+      releaseLogin();
+      await new Promise(r => setImmediate(r));
+      tree = drv.render();
+      const host = findTreeNodes(tree, n => n.type === Symbol.for("elves.test.AuthHost"))[0];
+      const dialog = findTreeNodes(tree, n => n.type === authHarness.env.ConfirmDialog && n.props.title === "需要先完成 Antigravity 首次引导")[0];
+      assert.equal(dialog.props.open, false, "切走选中实例后不得弹出旧实例的 onboarding 确认弹窗");
+      assert.equal(host.props.auth.loginOps["antigravity:wsl"], undefined, "切走后原实例须重置为 idle");
+      drv.unmount();
+    }
+
+    // 4) 正常确认引导：以 confirmOnboarding=true 发起第二次登录请求并进入 waiting 态
+    {
+      const loginCalls = [];
+      const drv = makeAuthDriver({
+        initialRecord: unauthRecord,
+        loginInstance: async (id, opts) => {
+          loginCalls.push({ id, opts });
+          if (!opts?.confirmOnboarding) {
+            return { ok: true, launched: false, onboardingRequired: true, instanceLabel: "WSL wsl-elves-us", command: "agy" };
+          }
+          return { ok: true, launched: true, onboarding: true, command: "agy", message: "已在终端启动 agy，请依次完成登录与首次引导。" };
+        },
+      });
+      let tree = await triggerOnboardingDialog(drv, authHarness, findTreeNodes);
+      findTreeNodes(tree, n => n.type === authHarness.env.ConfirmDialog && n.props.title === "需要先完成 Antigravity 首次引导")[0].props.onConfirm();
+      await new Promise(r => setImmediate(r));
+      tree = drv.render();
+      assert.equal(loginCalls.length, 2);
+      assert.equal(loginCalls[0].opts?.confirmOnboarding, false);
+      assert.equal(loginCalls[1].opts?.confirmOnboarding, true);
+      assert.ok(collectTreeText(tree).includes("已在终端启动 agy，完成登录与引导后将自动刷新，也可点击重新读取。"));
+      drv.unmount();
+    }
+  } finally {
+    globalThis.window = origWindow;
+    globalThis.document = origDocument;
+  }
+});
+
+test("LP-0665：readEnvironments 携带 displayPrefs 时并发 force=true 仍须排队并按 owner 抛 AbortError，关闭实例同步收敛 sessionFilter", async () => {
+  // 1) instanceAdapter.readEnvironments：传 displayPrefs 时并发 force=true 仍须等待普通在途结束并检查 owner
+  let epoch = "ep-a";
+  let releaseFirst = null;
+  let calls = 0;
+  const http = httpClientMod.createSettingsHttpClient({
+    request: async () => {
+      calls += 1;
+      if (calls === 1) {
+        return new Promise(resolve => {
+          releaseFirst = () =>
+            resolve({
+              environments: [{ id: "local" }],
+              instances: [{ id: "codex:local", backend: "codex", label: "Codex", installed: true, ready: true }],
+            });
+        });
+      }
+      return {
+        environments: [{ id: "local" }],
+        instances: [{ id: "codex:local", backend: "codex", label: "Codex", installed: true, ready: true }],
+      };
+    },
+  });
+  const adapter = instAdapterMod.createInstanceSettingsAdapter(http, { getScope: () => "scope-env", getEpoch: () => epoch });
+  const prefs = { sessionInstances: { "codex:local": true } };
+  const p1 = adapter.readEnvironments(false, undefined, prefs);
+  const p2 = adapter.readEnvironments(true, undefined, prefs);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(calls, 1, "携带 displayPrefs 时同 owner 已有普通在途探测，force=true 必须先等待而非并发覆盖");
+  epoch = "ep-b";
+  releaseFirst();
+  await p1.catch(() => {});
+  await assert.rejects(
+    p2,
+    err => err?.name === "AbortError" && err?.message === "实例检测已失效",
+    "等待结束后 owner 已变更必须抛 AbortError('实例检测已失效')",
+  );
+
+  // 2) InstancesSection.toggleDisplay：关闭实例时同步剔除 sessionFilter 中已关闭实例（全部关闭收敛为 'all'）
+  const savedPatches = [];
+  let sidebarRenders = 0;
+  let composerUpdates = 0;
+  let currentFilter = ["codex:local", "claude:wsl"];
+  const instHarness = await createNodeTsxHarness(
+    "apps/elves-workspace/src/pages/settings/instances/InstancesSection.tsx",
+    createInstancesSectionHarnessGlobals(httpClientMod, instAdapterMod, {
+      useInstanceCatalogSync: params => {
+        if (!params.refs.instancesRef.current.length) {
+          const list = [
+            { id: "codex:local", name: "Codex", label: "Codex", backend: "codex", installed: true, ready: true, displayed: true },
+            { id: "claude:wsl", name: "Claude", label: "Claude", backend: "claude", installed: true, ready: true, displayed: true },
+          ];
+          params.refs.instancesRef.current = list;
+          params.setInstances(list);
+        }
+        return async () => {};
+      },
+    }),
+  );
+
+  const makeProps = () => ({
+    runtimeBridge: {
+      platform: { isConnected: () => true, readOnly: () => false, authorizationScope: () => "scope-inst", capabilities: {} },
+      sharedSettings: {
+        getSnapshot: () => ({
+          revision: 3,
+          epoch: "e1",
+          settings: { sessionInstances: { "codex:local": true, "claude:wsl": true }, sessionFilter: currentFilter },
+        }),
+        subscribe: () => () => {},
+        sharedSettingsWritable: () => true,
+        saveSharedSettings: async patch => {
+          savedPatches.push(patch);
+        },
+      },
+      hostActions: {
+        renderSidebar: () => {
+          sidebarRenders += 1;
+        },
+        updateComposer: () => {
+          composerUpdates += 1;
+        },
+        syncInstanceCatalog: async () => null,
+        copyText: async () => true,
+      },
+    },
+    adapters: {
+      instance: {
+        getInstanceSettingsIdentity: id => id,
+        peekInstanceSettings: () => null,
+        readInstanceSettings: async () => ({ instanceId: "codex:local", backend: "codex", revision: "r1", preferenceRevision: "p1", settings: {} }),
+      },
+    },
+    selectedInstanceId: "codex:local",
+  });
+
+  let tree = expandTree(instHarness.render(instHarness.mod.InstancesSection, makeProps()));
+  tree = expandTree(instHarness.render(instHarness.mod.InstancesSection, makeProps()));
+  const header = findTreeNodes(tree, n => n.type === Symbol.for("elves.test.InstanceHeaderCard"))[0];
+  // 2a) sessionFilter 包含两个实例，关闭 codex:local 后收敛为 ["claude:wsl"]
+  await header.props.onToggleDisplay(false);
+  assert.deepEqual(savedPatches[0].sessionInstances, { "codex:local": false, "claude:wsl": true });
+  assert.deepEqual(savedPatches[0].sessionFilter, ["claude:wsl"], "关闭实例时须同步剔除 sessionFilter 中已关闭的实例");
+  assert.equal(sidebarRenders, 1);
+  assert.equal(composerUpdates, 1);
+
+  // 2b) sessionFilter 仅含 codex:local，关闭后收敛为 "all"
+  currentFilter = ["codex:local"];
+  tree = expandTree(instHarness.render(instHarness.mod.InstancesSection, makeProps()));
+  await findTreeNodes(tree, n => n.type === Symbol.for("elves.test.InstanceHeaderCard"))[0].props.onToggleDisplay(false);
+  assert.equal(savedPatches[1].sessionFilter, "all", "被筛选的唯一实例关闭后 sessionFilter 必须收敛为 all");
+  instHarness.unmount();
+});
+
+test("LP-0437：设置侧栏悬停/聚焦预读校验 sharedSettings scope 一致性，且 naming 分支并行预读已配置命名实例模型目录", async () => {
+  const calls = [];
+  let authScope = "scope-nav-1";
+  let sharedScope = "other-scope";
+  let namingInstanceId = "codex:local";
+  let envInstances = [{ id: "codex:local", backend: "codex", label: "Codex", installed: true, ready: true, error: undefined }];
+
+  const settingsHarness = await createNodeTsxHarness("apps/elves-workspace/src/pages/settings/SettingsPage.tsx", createSettingsPageHarnessGlobals(navMod));
+
+  const bridge = {
+    platform: {
+      isAndroidContainer: false,
+      isConnected: () => true,
+      readOnly: () => false,
+      authorizationScope: () => authScope,
+      capabilities: { conversationNamingMessages: true, unifiedMcp: true, unifiedSkills: true },
+    },
+    sharedSettings: {
+      getSnapshot: () => ({ scope: sharedScope, epoch: "e1", settings: { conversationNaming: { instanceId: namingInstanceId } } }),
+      subscribe: () => () => {},
+    },
+    hostActions: {},
+  };
+  const adapters = {
+    instance: {
+      readInstanceSettings: async () => ({}),
+      peekEnvironments: () => ({ environments: [], types: [], instances: envInstances }),
+    },
+    config: {
+      readPermissions: async id => {
+        calls.push({ type: "permissions", id });
+        return {};
+      },
+      readInstructions: async id => {
+        calls.push({ type: "instructions", id });
+        return {};
+      },
+      handleSharedSettingsChange: () => {},
+    },
+    extension: {
+      preloadMcpMatrix: async () => {
+        calls.push({ type: "mcp" });
+      },
+      preloadSkillsMatrix: async () => {
+        calls.push({ type: "skills" });
+      },
+    },
+    shared: {
+      readConversationNamingDefaults: async (_sig, opts) => {
+        calls.push({ type: "naming-info", opts });
+        return {};
+      },
+      readInstanceModels: async input => {
+        calls.push({ type: "naming-models", input });
+        return { data: [], catalogComplete: true, raw: {} };
+      },
+    },
+  };
+
+  const renderPage = () => expandTree(settingsHarness.render(settingsHarness.mod.SettingsPage, { initialPage: "general", runtimeBridge: bridge, adapters }));
+  let tree = renderPage();
+  const nav = findTreeNodes(tree, n => n.type === Symbol.for("elves.test.SettingsNavSidebar"))[0];
+
+  // 1) sharedSettings scope 与授权 scope 不一致 -> 全部悬停/聚焦预读均不触发
+  nav.props.onPreloadPage("permissions");
+  nav.props.onPreloadPage("naming");
+  nav.props.onPreloadPage("mcp");
+  assert.equal(calls.length, 0, "sharedSettings scope 与当前授权 scope 不一致时不得触发预读");
+
+  // 2) scope 一致且命名实例就绪 -> naming 同时并行预读 naming-info 与 naming-models
+  sharedScope = "scope-nav-1";
+  nav.props.onPreloadPage("naming");
+  assert.deepEqual(calls, [
+    { type: "naming-info", opts: { background: true } },
+    { type: "naming-models", input: { instanceId: "codex:local", backend: "codex", includeAvailable: true, background: true } },
+  ]);
+
+  // 3) 命名实例未就绪（ready=false）-> 仅预读 naming-info，不预读 naming-models
+  calls.length = 0;
+  envInstances = [{ id: "codex:local", backend: "codex", label: "Codex", installed: true, ready: false }];
+  nav.props.onPreloadPage("naming");
+  assert.deepEqual(calls, [{ type: "naming-info", opts: { background: true } }]);
+
+  settingsHarness.unmount();
+});
+
+/* ---------- LPK-catalog-select-01：目录、斜杠菜单、Select/PopoverMenu、Tooltip 与 Claude 回顾行为回归 ---------- */
+
+function createDeferredBox() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+const settleMacro = () => new Promise(resolve => setImmediate(resolve));
+
+function createCatalogTestController({ nowBox, callJson, skillStore, isOnline, isInstanceEnabled, promotePriority, resolveProjectCwd, authEpochBox } = {}) {
+  const liveStore = threadLiveStoreMod.createThreadLiveStore();
+  let reqSeq = 0;
+  const transport = {
+    requestJson: async (url, body, opts) => callJson(url, body, opts),
+    createIdempotencyKey: () => `idem-${++reqSeq}`,
+    getAuthEpoch: () => authEpochBox?.value ?? 1,
+  };
+  const controller = catalogCtrlMod.createComposerCatalogController({
+    transport,
+    threadLiveStore: liveStore,
+    now: () => nowBox.value,
+    skillStore,
+    isOnline,
+    isInstanceEnabled,
+    promotePriority,
+    resolveProjectCwd,
+  });
+  return { controller, liveStore };
+}
+
+function createMemorySkillStore(initial = {}) {
+  const data = new Map(Object.entries(initial));
+  const writes = [];
+  return {
+    data,
+    writes,
+    get: async (owner, key) => data.get(`${owner}|${key}`) ?? null,
+    set: async (owner, key, value) => {
+      writes.push([owner, key, value]);
+      data.set(`${owner}|${key}`, value);
+    },
+    delete: async (owner, key) => {
+      data.delete(`${owner}|${key}`);
+    },
+  };
+}
+
+// 搬自 04-permissions-composer-theme.case.mjs:2632,2653,2675,2699,3074
+test("LP-0169：Claude 回顾状态机按实例/授权隔离与未知结果锁定，及编辑区权限保存 permissionRevision 单调递增守卫", async () => {
+  assert.equal(typeof extraCardsMod.createClaudeRecapController, "function", "ExtraSettingsCards 须导出 createClaudeRecapController");
+
+  // 1) 确认回执后才变更开关状态，等待期间禁用防连点并保持原值
+  const requests = [];
+  const saveGate = createDeferredBox();
+  let scope = "auth-a";
+  let readOnly = false;
+  const instances = [
+    { id: "codex:local", backend: "codex", label: "Codex", ready: true },
+    { id: "claude-a", backend: "claude", label: "Claude A", ready: true },
+    { id: "claude-b", backend: "claude", label: "Claude B", ready: true },
+  ];
+  const makeRecap = (id, enabled = true, revision = "r1") => ({ instanceId: id, backend: "claude", enabled, revision, readOnly: false });
+  const ctrl = extraCardsMod.createClaudeRecapController({
+    api: async (url, body) => {
+      assert.equal(url, "/api/settings/claude-recap");
+      requests.push(JSON.parse(JSON.stringify(body)));
+      return body.operation === "save" ? saveGate.promise : makeRecap(body.instanceId);
+    },
+    getInstances: () => instances,
+    loadInstances: async () => ({ instances }),
+    readOnly: () => readOnly,
+    authorizationScope: () => scope,
+  });
+  await ctrl.show("claude-b");
+  assert.equal(ctrl.getState().checked, true);
+  assert.equal(ctrl.getState().disabled, false);
+  const saving = ctrl.toggle(false);
+  assert.equal(ctrl.getState().disabled, true);
+  assert.equal(ctrl.getState().checked, true, "等待保存期间须保持最后确认的原生状态");
+  assert.deepEqual(requests, [{ instanceId: "claude-b" }, { instanceId: "claude-b", operation: "save", enabled: false, expectedRevision: "r1" }]);
+  saveGate.resolve(makeRecap("claude-b", false, "r2"));
+  await saving;
+  assert.equal(ctrl.getState().checked, false);
+  assert.equal(ctrl.getState().disabled, false);
+  assert.match(ctrl.getState().statusText, /已关闭/);
+
+  // 2) 读取按实例与授权隔离，迟到回包不能覆盖另一实例或已销毁控制器
+  const lateA = createDeferredBox();
+  const isoCtrl = extraCardsMod.createClaudeRecapController({
+    api: async (_url, body) => (body.instanceId === "claude-a" ? lateA.promise : makeRecap("claude-b", false)),
+    getInstances: () => instances,
+    loadInstances: async () => ({ instances }),
+    readOnly: () => false,
+    authorizationScope: () => scope,
+  });
+  const pendingA = isoCtrl.show("claude-a");
+  await Promise.resolve();
+  await isoCtrl.show("claude-b");
+  lateA.resolve(makeRecap("claude-a", true));
+  await pendingA;
+  assert.equal(isoCtrl.getState().checked, false, "迟到 claude-a 回包不得覆盖当前 claude-b");
+  isoCtrl.dispose();
+  await isoCtrl.toggle(true);
+  assert.equal(isoCtrl.getState().disabled, true);
+
+  // 3) 保存结果未知时禁止重复写入，重新读取后恢复；只读访问禁用
+  let saves = 0;
+  const lockCtrl = extraCardsMod.createClaudeRecapController({
+    api: async (_url, body) => {
+      if (body.operation === "save") {
+        saves += 1;
+        throw new Error("结果未知");
+      }
+      return makeRecap(body.instanceId, false, "r2");
+    },
+    getInstances: () => instances,
+    loadInstances: async () => ({ instances }),
+    readOnly: () => readOnly,
+    authorizationScope: () => scope,
+  });
+  await lockCtrl.show("claude-a");
+  await lockCtrl.toggle(true);
+  assert.equal(lockCtrl.getState().checked, false);
+  assert.equal(lockCtrl.getState().disabled, true);
+  assert.match(lockCtrl.getState().statusText, /重新读取核对/);
+  await lockCtrl.toggle(true);
+  assert.equal(saves, 1, "保存结果未知锁定期间不得重复写入");
+  await lockCtrl.show();
+  assert.equal(lockCtrl.getState().disabled, false, "重新读取后解锁");
+  readOnly = true;
+  await lockCtrl.toggle(true);
+  assert.equal(saves, 1, "只读访问禁止保存");
+  assert.equal(lockCtrl.getState().disabled, true);
+
+  // 4) 读取失败、实例不可用或无 Claude 实例时保持未知（indeterminate=true），绝不冒用 Codex
+  readOnly = false;
+  let failReads = 0;
+  const failInstances = [...instances];
+  const failCtrl = extraCardsMod.createClaudeRecapController({
+    api: async () => {
+      failReads += 1;
+      throw new Error("配置格式无效");
+    },
+    getInstances: () => failInstances,
+    loadInstances: async () => ({ instances: failInstances }),
+    readOnly: () => false,
+    authorizationScope: () => scope,
+  });
+  await failCtrl.show("claude-a");
+  assert.equal(failCtrl.getState().disabled, true);
+  assert.equal(failCtrl.getState().indeterminate, true);
+  assert.match(failCtrl.getState().statusText, /配置格式无效/);
+  failInstances.splice(1);
+  await failCtrl.show();
+  assert.equal(failReads, 1);
+  assert.match(failCtrl.getState().statusText, /所选 Claude 实例暂不可用/);
+  const noClaudeCtrl = extraCardsMod.createClaudeRecapController({
+    api: async () => {
+      throw new Error("不应读取 Codex 配置");
+    },
+    getInstances: () => [{ id: "codex:local", backend: "codex", label: "Codex", ready: true }],
+    loadInstances: async () => ({ instances: [{ id: "codex:local", backend: "codex", label: "Codex", ready: true }] }),
+    readOnly: () => false,
+    authorizationScope: () => scope,
+  });
+  await noClaudeCtrl.show("codex:local");
+  assert.match(noClaudeCtrl.getState().statusText, /尚未检测到 Claude/);
+
+  // 5) 编辑区权限保存：permissionRevision 单调递增守卫，迟到低版本绝不覆写高版本选择
+  const nowBox = { value: 10_000 };
+  const revQueue = [
+    { threadId: "thread-a", instanceId: "codex:local", permissionMode: "full-access", permissionRevision: 3 },
+    { threadId: "thread-a", instanceId: "codex:local", permissionMode: "read-only", permissionRevision: 1 },
+  ];
+  const { controller, liveStore } = createCatalogTestController({
+    nowBox,
+    callJson: async () => ({ state: "completed", result: revQueue.shift() }),
+  });
+  await controller.setThreadPermissionMode("thread-a", "codex:local", "full-access");
+  assert.equal(liveStore.getState().byThreadId["thread-a"]?.thread?.permissionMode, "full-access");
+  assert.equal(liveStore.getState().byThreadId["thread-a"]?.thread?.permissionRevision, 3);
+  await controller.setThreadPermissionMode("thread-a", "codex:local", "read-only");
+  assert.equal(
+    liveStore.getState().byThreadId["thread-a"]?.thread?.permissionMode,
+    "full-access",
+    "迟到旧版本 permissionRevision=1 不得覆写 permissionRevision=3",
+  );
+  assert.equal(liveStore.getState().byThreadId["thread-a"]?.thread?.permissionRevision, 3);
+});
+
+// 搬自 04-permissions-composer-theme.case.mjs:3253-3296
+test("LP-0170：Select 与 PopoverMenu 强制搜索支持空目录自定义输入提交，关闭搜索清隐藏查询并恢复焦点", () => {
+  assert.equal(typeof selectMod.resolveSelectFilteredOptions, "function", "Select 须导出 resolveSelectFilteredOptions");
+  assert.equal(typeof popoverMenuMod.resolvePopoverMenuFilteredItems, "function", "PopoverMenu 须导出 resolvePopoverMenuFilteredItems");
+
+  // 1) Select 空目录 + searchMode="on" + selectCustomOption -> 生成并允许提交 custom-model
+  const emptyFiltered = selectMod.resolveSelectFilteredOptions({
+    options: [],
+    appliedQuery: "custom-model",
+    searchLabelOnly: false,
+    selectCustomOption: q => (q ? { value: q, label: q } : null),
+  });
+  assert.deepEqual(
+    emptyFiltered.filteredRegularOptions.map(o => o.value),
+    ["custom-model"],
+    "空目录在显示搜索模式下应返回 selectCustomOption 构造的自定义选项",
+  );
+  // 已有同名项时不重复追加
+  const deduped = selectMod.resolveSelectFilteredOptions({
+    options: [{ value: "custom-model", label: "custom-model" }],
+    appliedQuery: "custom-model",
+    searchLabelOnly: false,
+    selectCustomOption: q => (q ? { value: q, label: q } : null),
+  });
+  assert.equal(deduped.filteredRegularOptions.length, 1, "已存在同 value 选项时不得重复追加自定义项");
+
+  // 2) PopoverMenu 空目录 + selectCustomOption -> 生成自定义菜单项
+  const menuItems = popoverMenuMod.resolvePopoverMenuFilteredItems({
+    items: [],
+    appliedQuery: "custom-model",
+    searchLabelOnly: false,
+    selectCustomOption: q => (q ? { id: q, label: q } : null),
+  });
+  assert.deepEqual(
+    menuItems.map(i => i.id),
+    ["custom-model"],
+  );
+
+  // 3) 校验 Select / PopoverMenu 源码在 searchMode 切回 "off" 时恢复焦点到选项并拦截旧 input 节点迟到事件
+  const selectSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Select.tsx"), "utf8");
+  const popoverSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/PopoverMenu.tsx"), "utf8");
+  assert.match(selectSrc, /selectCustomOption/, "Select.tsx 须支持 selectCustomOption 属性");
+  assert.match(selectSrc, /restoreFocus|searchFocusRemoved/, "Select.tsx 切回 searchMode=off 时须恢复选项焦点");
+  assert.match(popoverSrc, /selectCustomOption/, "PopoverMenu.tsx 须支持 selectCustomOption 属性");
+  assert.match(popoverSrc, /restoreFocus|searchFocusRemoved/, "PopoverMenu.tsx 切回 searchMode=off 时须恢复选项焦点");
+});
+
+// 搬自 10-workspace-metrics-prosemirror.case.mjs:1682,4569,4646,4714,4769,4788
+test("LP-0210：固定 Tooltip 不被其他悬停抢占、Slash 菜单错误态保底栏与查词重置滚动、Skill 目录隔离与指数退避", async () => {
+  // 1) Tooltip 固定态防其他悬停抢占
+  assert.equal(typeof tooltipMod.canOpenHoverTooltip, "function", "Tooltip 须导出 canOpenHoverTooltip 守卫");
+  assert.equal(typeof tooltipMod.registerPinnedTooltipId, "function", "Tooltip 须导出 registerPinnedTooltipId");
+  const releasePin = tooltipMod.registerPinnedTooltipId("pin-compaction-1");
+  try {
+    assert.equal(tooltipMod.canOpenHoverTooltip("other-hover-tip"), false, "固定详情展开期间经过其他提示不得抢占打开");
+    assert.equal(tooltipMod.canOpenHoverTooltip("pin-compaction-1"), true, "同一固定详情自身仍可保持可见");
+  } finally {
+    releasePin();
+  }
+  assert.equal(tooltipMod.canOpenHoverTooltip("other-hover-tip"), true, "固定详情关闭后恢复其他悬停提示");
+
+  // 2) Slash 菜单：Skill 读取失败且有底部命令时仍展示顶部错误态并不隐藏底部命令
+  assert.equal(typeof autocompleteMod.resolveSlashMenuDisplayState, "function", "ComposerAutocompleteMenu 须导出 resolveSlashMenuDisplayState");
+  const errWithFooter = autocompleteMod.resolveSlashMenuDisplayState({
+    isSlash: true,
+    slashErrorMessage: "Skill 暂不可用",
+    loadingSkills: false,
+    skillCount: 0,
+    commandCount: 3,
+  });
+  assert.equal(errWithFooter.phase, "error");
+  assert.equal(errWithFooter.showTopError, true, "有底部命令时 Skill 读取失败仍须展示顶部错误提示");
+  assert.equal(errWithFooter.showFooter, true, "Skill 读取失败不得隐藏底部命令");
+
+  // 3) Claude Skill 目录按同实例同目录共用缓存、与 Codex 隔离、无项目刷新保持同键，连续失败 [60..1800]s 指数退避
+  const nowBox = { value: 1_000_000 };
+  const calls = [];
+  let shouldFail = false;
+  let nextSkills = [{ name: "review", path: "claude-skill:review", command: "review", backend: "claude" }];
+  const { controller } = createCatalogTestController({
+    nowBox,
+    callJson: async (url, body) => {
+      assert.equal(url, "/api/read/skills");
+      calls.push(body);
+      if (shouldFail) throw new Error("thread/read failed");
+      return { backend: body.backend, data: nextSkills, cwd: body.projectId ? "E:\\repo\\demo" : "" };
+    },
+    resolveProjectCwd: projectId => (projectId === "p1" ? "E:\\repo\\demo" : ""),
+  });
+
+  // 同实例同项目：不同会话共享同一缓存键，第二次不发网络请求
+  const s1 = await controller.loadSkills({ backend: "claude", instanceId: "claude:wsl:test", projectId: "p1" });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(
+    s1.skills.map(s => s.name),
+    ["review"],
+  );
+  const s2 = await controller.loadSkills({ backend: "claude", instanceId: "claude:wsl:test", threadId: "t-other", cwd: "e:/repo/demo/" });
+  assert.equal(calls.length, 1, "同实例同归一化目录应复用 Skill 缓存");
+  assert.equal(s2.scopeKey, s1.scopeKey);
+
+  // 与 Codex 缓存键隔离
+  const codexKey = catalogCtrlMod.resolveSkillCatalogCacheKey({ backend: "codex", instanceId: "codex:local", cwd: "e:/repo/demo" });
+  assert.notEqual(codexKey, s1.scopeKey, "Claude 与 Codex 缓存键必须隔离");
+
+  // Claude 无项目刷新保持同一缓存键
+  const pl1 = await controller.loadSkills({ backend: "claude", instanceId: "claude:wsl:test" });
+  nextSkills = [{ name: "simplify", path: "claude-skill:simplify", command: "simplify", backend: "claude" }];
+  const pl2 = await controller.loadSkills({ backend: "claude", instanceId: "claude:wsl:test", forceReload: true });
+  assert.equal(pl2.scopeKey, pl1.scopeKey, "Claude 无项目刷新须保持同一缓存键");
+  assert.equal(pl2.skills[0].name, "simplify");
+
+  // 连续失败指数退避 [60, 120, 240, 480, 960, 1800]s 且 1800s 封顶，显式读取绕过退避并成功后归零
+  shouldFail = true;
+  const delays = [];
+  for (let i = 0; i < 6; i += 1) {
+    const t0 = nowBox.value;
+    await assert.rejects(
+      () => controller.loadSkills({ backend: "claude", instanceId: "claude:wsl:test", projectId: "p1", forceReload: true }),
+      /thread\/read failed/,
+    );
+    delays.push(Math.round((controller.getSkillRetryAt(s1.scopeKey) - t0) / 1000));
+  }
+  assert.deepEqual(delays, [60, 120, 240, 480, 960, 1800]);
+  const tCap = nowBox.value;
+  await assert.rejects(() => controller.loadSkills({ backend: "claude", instanceId: "claude:wsl:test", projectId: "p1", forceReload: true }));
+  assert.equal(Math.round((controller.getSkillRetryAt(s1.scopeKey) - tCap) / 1000), 1800, "封顶后不再增长");
+
+  // 显式读取绕过退避并成功后归零
+  shouldFail = false;
+  nextSkills = [{ name: "review", path: "claude-skill:review", command: "review", backend: "claude" }];
+  const beforeExplicit = calls.length;
+  await controller.loadSkills({ backend: "claude", instanceId: "claude:wsl:test", projectId: "p1", forceReload: true });
+  assert.equal(calls.length, beforeExplicit + 1, "显式读取不受退避限制");
+  assert.equal(controller.getSkillRetryAt(s1.scopeKey), 0, "成功后须归零退避");
+  shouldFail = true;
+  const tReset = nowBox.value;
+  await assert.rejects(() => controller.loadSkills({ backend: "claude", instanceId: "claude:wsl:test", projectId: "p1", forceReload: true }));
+  assert.equal(Math.round((controller.getSkillRetryAt(s1.scopeKey) - tReset) / 1000), 60, "成功后再次失败重新从 60s 开始");
+});
+
+// 搬自 17-history-edit-handoff.case.mjs:3763,3982-4069
+test("LP-0217：冷启动命中新鲜 Skill 磁盘缓存通知已打开菜单，光标跨两处相同 /open 跳转重置索引及异步错误守卫", async () => {
+  // 1) 冷启动读盘命中新鲜缓存：不发远端请求，并通知 subscribeSkillCatalog 监听者
+  const nowBox = { value: 5_000_000 };
+  const cwdKey = catalogCtrlMod.resolveSkillCatalogCacheKey({ backend: "codex", instanceId: "codex:local", cwd: "/repo/app" });
+  const store = createMemorySkillStore({
+    [`auth-1|${cwdKey}`]: {
+      data: [{ name: "open-item", path: "/s/open-item" }],
+      loadedAt: nowBox.value - 10_000,
+      epoch: "",
+      backend: "codex",
+      cwd: "/repo/app",
+    },
+  });
+  let netCalls = 0;
+  const { controller } = createCatalogTestController({
+    nowBox,
+    authEpochBox: { value: "auth-1" },
+    skillStore: store,
+    callJson: async () => {
+      netCalls += 1;
+      throw new Error("新鲜缓存命中时不应发远端请求");
+    },
+  });
+  assert.equal(typeof controller.subscribeSkillCatalog, "function", "composerCatalogController 须导出 subscribeSkillCatalog");
+  const notified = [];
+  controller.subscribeSkillCatalog(event => notified.push(event));
+  const snap = await controller.loadSkills({ backend: "codex", instanceId: "codex:local", threadId: "t1", cwd: "/repo/app" });
+  assert.equal(netCalls, 0, "新鲜本地缓存命中不得发起远端请求");
+  assert.deepEqual(
+    snap.skills.map(s => s.name),
+    ["open-item"],
+  );
+  assert.equal(notified.length, 1, "冷启动读到新鲜 Skill 缓存后必须通知已打开的斜杠菜单");
+  assert.equal(notified[0].scopeKey, cwdKey);
+
+  // 2) 光标在两处相同 /open 之间跳转（start 改变）重置高亮索引为 0
+  assert.equal(typeof autocompleteMod.buildAutocompleteQuerySegmentKey, "function", "ComposerAutocompleteMenu 须导出 buildAutocompleteQuerySegmentKey");
+  const seg1 = autocompleteMod.buildAutocompleteQuerySegmentKey({ trigger: "/", query: "open", raw: "/open", start: 0, end: 5 });
+  const seg2 = autocompleteMod.buildAutocompleteQuerySegmentKey({ trigger: "/", query: "open", raw: "/open", start: 6, end: 11 });
+  assert.notEqual(seg1, seg2, "正文中两处相同 /open 起点不同，查询区段键必须不同以触发索引归零");
+
+  // 3) 异步 Skill 失败回调守卫（valid / ownerChanged / epochChanged / becameUsable）
+  assert.equal(typeof autocompleteMod.shouldAcceptAsyncSkillError, "function", "ComposerAutocompleteMenu 须导出 shouldAcceptAsyncSkillError");
+  assert.equal(
+    autocompleteMod.shouldAcceptAsyncSkillError({ startOwner: "a", currentOwner: "a", startEpoch: 1, currentEpoch: 1, catalogUsableNow: false }),
+    true,
+  );
+  assert.equal(
+    autocompleteMod.shouldAcceptAsyncSkillError({ startOwner: "a", currentOwner: "b", startEpoch: 1, currentEpoch: 1, catalogUsableNow: false }),
+    false,
+  );
+  assert.equal(
+    autocompleteMod.shouldAcceptAsyncSkillError({ startOwner: "a", currentOwner: "a", startEpoch: 1, currentEpoch: 2, catalogUsableNow: false }),
+    false,
+  );
+  assert.equal(
+    autocompleteMod.shouldAcceptAsyncSkillError({ startOwner: "a", currentOwner: "a", startEpoch: 1, currentEpoch: 1, catalogUsableNow: true }),
+    false,
+  );
+});
+
+// 搬自 19-scroll-install-focus-catalog.case.mjs:4569,4644,4672,4719,4742,4793,4816,4916,4927,4976
+test("LP-0219：Skill 持久化缓存 SWR、盘符归一化、projectless 别名、旧 context 校验、离线续热、侧边隔离、冷加载保底栏与多实例保护", async () => {
+  const nowBox = { value: 10_000_000 };
+  const store = createMemorySkillStore();
+  let online = true;
+  const netReqs = [];
+  const { controller } = createCatalogTestController({
+    nowBox,
+    authEpochBox: { value: "auth-1" },
+    skillStore: store,
+    isOnline: () => online,
+    callJson: async (_url, body) => {
+      const gate = createDeferredBox();
+      netReqs.push({ body, gate });
+      return gate.promise;
+    },
+  });
+
+  // 1) Windows 盘符大小写与斜杠归一化同键
+  const kWin1 = catalogCtrlMod.resolveSkillCatalogCacheKey({ backend: "codex", instanceId: "codex:local", cwd: "C:\\Work\\Proj\\" });
+  const kWin2 = catalogCtrlMod.resolveSkillCatalogCacheKey({ backend: "codex", instanceId: "codex:local", cwd: "c:/work/proj" });
+  assert.equal(kWin1, kWin2, "Windows 盘符与分隔符须归一化为同一缓存键");
+
+  // 2) 首次读取落盘，55 分钟后过期命中旧缓存并在后台静默更新，刷新在途保留旧目录
+  const p1 = controller.loadSkills({ backend: "codex", instanceId: "codex:local", threadId: "t1", cwd: "C:\\Work\\Proj" });
+  await settleMacro();
+  assert.equal(netReqs.length, 1);
+  netReqs[0].gate.resolve({ data: [{ name: "v1", path: "/s/v1" }], cwd: "C:\\Work\\Proj" });
+  const r1 = await p1;
+  assert.equal(r1.skills[0].name, "v1");
+
+  // 56 分钟后触发 SWR：立即返回旧目录 v1，后台发起刷新，新结果 v2 到达后替换
+  nowBox.value += 56 * 60 * 1000;
+  const rStale = await controller.loadSkills({ backend: "codex", instanceId: "codex:local", threadId: "t1", cwd: "c:/work/proj" });
+  assert.equal(rStale.skills[0].name, "v1", "55 分钟后 SWR 应立即返回可用旧目录");
+  await settleMacro();
+  assert.equal(netReqs.length, 2, "SWR 应在后台触发静默刷新");
+  netReqs[1].gate.resolve({ data: [{ name: "v2", path: "/s/v2" }], cwd: "C:\\Work\\Proj" });
+  await settleMacro();
+  const rFresh = await controller.loadSkills({ backend: "codex", instanceId: "codex:local", threadId: "t1", cwd: "c:/work/proj" });
+  assert.equal(rFresh.skills[0].name, "v2", "后台刷新完成后须替换为新目录");
+
+  // 3) 旧 context: 键持久化缓存仅在目录匹配时可复用
+  const mismatchKey = "context:codex:codex:local:thread:t-old";
+  store.data.set(`auth-1|${mismatchKey}`, {
+    data: [{ name: "wrong-dir-skill", path: "/s/wrong" }],
+    loadedAt: nowBox.value - 1000,
+    epoch: "",
+    backend: "codex",
+    cwd: "D:\\Other\\Repo",
+  });
+  const okMatch = catalogCtrlMod.isCachedSkillRecordValidForCwd(store.data.get(`auth-1|${mismatchKey}`), "C:\\Work\\Proj");
+  assert.equal(okMatch, false, "旧 context 键记录目录与目标目录不匹配时禁止复用");
+  assert.equal(catalogCtrlMod.isCachedSkillRecordValidForCwd(store.data.get(`auth-1|${mismatchKey}`), "d:/other/repo"), true);
+
+  // 4) 多实例 Claude 未知归属（threadMeta 无 instanceId 且存在多个启用 Claude 实例）不猜测默认实例
+  const ambiguous = catalogCtrlMod.resolveWorkspaceSkillsLoadParams({
+    authenticated: true,
+    creating: false,
+    selectedThreadId: "t-claude-unknown",
+    selectedProjectId: null,
+    activeBackend: "claude",
+    activeInstanceId: "claude:local",
+    capabilities: { claudeSessions: true },
+    threadMeta: { id: "t-claude-unknown" },
+    enabledClaudeInstanceCount: 2,
+  });
+  assert.equal(ambiguous, null, "多实例 Claude 未知会话归属时不得猜测默认实例");
+
+  // 5) 冷加载时即使底部有命令仍显示「正在读取 Skill…」，有 Skill 缓存时零加载占位
+  const coldWithFooter = autocompleteMod.resolveSlashMenuDisplayState({
+    isSlash: true,
+    slashErrorMessage: "",
+    loadingSkills: true,
+    skillCount: 0,
+    commandCount: 3,
+  });
+  assert.equal(coldWithFooter.phase, "loading");
+  assert.equal(coldWithFooter.showColdLoading, true, "冷加载有底部命令时仍须展示顶部「正在读取 Skill…」");
+  assert.equal(coldWithFooter.showFooter, true);
+  const warmWithSkills = autocompleteMod.resolveSlashMenuDisplayState({
+    isSlash: true,
+    slashErrorMessage: "",
+    loadingSkills: true,
+    skillCount: 2,
+    commandCount: 3,
+  });
+  assert.equal(warmWithSkills.showColdLoading, false, "已有 Skill 缓存时静默更新不得显示加载占位");
+});
+
+// 搬自 19-scroll-install-focus-catalog.case.mjs:5019,5033,5081,5131,5190,5251,5270,5326,5373,5402,5457
+test("LP-0220：前景提权、纯 Claude 失效代次落盘、慢盘防覆写、多键退避、侧边共享与强刷继承、AGY forkProbed 守卫与错误态方向键", async () => {
+  const nowBox = { value: 20_000_000 };
+  const store = createMemorySkillStore();
+  const promoted = [];
+  const netCalls = [];
+  const enabledInstances = new Set(["claude:a", "codex:local"]);
+  const { controller } = createCatalogTestController({
+    nowBox,
+    authEpochBox: { value: "auth-1" },
+    skillStore: store,
+    isInstanceEnabled: id => enabledInstances.has(id),
+    promotePriority: (req, priority) => promoted.push({ req, priority }),
+    callJson: async (_url, body, opts) => {
+      const gate = createDeferredBox();
+      netCalls.push({ body, opts, gate });
+      return gate.promise;
+    },
+  });
+
+  // 1) 后台预热在途时前景调用复用请求并提权至 foreground
+  const bg = controller.loadSkills({ backend: "claude", instanceId: "claude:a", projectId: "p1", cwd: "/repo/a", background: true });
+  await settleMacro();
+  assert.equal(netCalls.length, 1);
+  assert.equal(netCalls[0].opts.resourcePriority, "background");
+  const fg = controller.loadSkills({ backend: "claude", instanceId: "claude:a", projectId: "p1", cwd: "/repo/a", background: false });
+  await settleMacro();
+  assert.equal(netCalls.length, 1, "前景打开斜杠菜单应复用在途后台预热");
+  assert.equal(promoted.length, 1, "前景复用后台预热须触发 promotePriority");
+  assert.equal(promoted[0].priority, "foreground");
+  netCalls[0].gate.resolve({ backend: "claude", data: [{ name: "s1", path: "claude-skill:s1", command: "s1", backend: "claude" }], cwd: "/repo/a" });
+  const [bgRes, fgRes] = await Promise.all([bg, fg]);
+  assert.equal(bgRes.skills[0].name, "s1");
+  assert.equal(fgRes.skills[0].name, "s1");
+
+  // 2) 纯 Claude 失效代次落盘 -> 再次读取先展示旧值并后台强刷
+  await controller.invalidateSkillCatalog();
+  const afterInv = await controller.loadSkills({ backend: "claude", instanceId: "claude:a", projectId: "p1", cwd: "/repo/a" });
+  assert.equal(afterInv.skills[0].name, "s1", "失效代次后先展示旧值不闪烁");
+  await settleMacro();
+  assert.equal(netCalls.length, 2, "失效代次后须后台强刷");
+  netCalls[1].gate.resolve({ backend: "claude", data: [{ name: "s2", path: "claude-skill:s2", command: "s2", backend: "claude" }], cwd: "/repo/a" });
+  await settleMacro();
+
+  // 3) 侧边与主面板共享在途请求：主面板切项目不误 abort 侧边请求，强刷替换继承 paneScope 并经 replacedBy 返回新目录
+  const sideReq = controller.loadSkills({
+    backend: "codex",
+    instanceId: "codex:local",
+    threadId: "t-side",
+    cwd: "/repo/shared",
+    paneScope: true,
+    background: true,
+  });
+  await settleMacro();
+  const sideIdx = netCalls.length - 1;
+  controller.abortStaleMainSkillRequests(["other-key"]);
+  assert.equal(netCalls[sideIdx].opts.signal?.aborted, false, "主面板切项目不得误中止侧边共享请求");
+  const forceReq = controller.loadSkills({ backend: "codex", instanceId: "codex:local", threadId: "t-main", cwd: "/repo/shared", forceReload: true });
+  await settleMacro();
+  const forceIdx = netCalls.length - 1;
+  assert.equal(netCalls[sideIdx].opts.signal?.aborted, true, "同键强刷应中止旧请求");
+  controller.abortStaleMainSkillRequests(["other-key"]);
+  assert.equal(netCalls[forceIdx].opts.signal?.aborted, false, "主面板强刷继承侧边 paneScope 标记后，切走不得误中止替代请求");
+  netCalls[forceIdx].gate.resolve({ data: [{ name: "fresh-shared", path: "/s/fresh-shared" }], cwd: "/repo/shared" });
+  const [sideOut, forceOut] = await Promise.all([sideReq, forceReq]);
+  assert.equal(sideOut.skills[0].name, "fresh-shared", "旧请求等待方须经 replacedBy 链拿到新目录");
+  assert.equal(forceOut.skills[0].name, "fresh-shared");
+
+  // 4) 停用的 Antigravity 不探测；启用后旧缓存缺 fork 后台补齐；旧服务端返回仍缺 fork 标 forkProbed=true 停止反复强刷
+  const agyKey = catalogCtrlMod.resolveSkillCatalogCacheKey({ backend: "antigravity", instanceId: "agy:1", cwd: "/repo/agy" });
+  store.data.set(`auth-1|${agyKey}`, {
+    data: [{ name: "wf", path: "antigravity-skill:wf", command: "wf", backend: "antigravity" }],
+    loadedAt: nowBox.value - 1000,
+    epoch: "",
+    backend: "antigravity",
+    cwd: "/repo/agy",
+    nativeCapabilities: {},
+  });
+  const countBeforeDisabledAgy = netCalls.length;
+  const agyDisabled = await controller.loadSkills({ backend: "antigravity", instanceId: "agy:1", projectId: "p-agy", cwd: "/repo/agy" });
+  assert.equal(agyDisabled.skills[0].name, "wf");
+  await settleMacro();
+  assert.equal(netCalls.length, countBeforeDisabledAgy, "停用的 Antigravity 实例不得触发探测");
+
+  enabledInstances.add("agy:1");
+  await controller.loadSkills({ backend: "antigravity", instanceId: "agy:1", projectId: "p-agy", cwd: "/repo/agy" });
+  await settleMacro();
+  assert.equal(netCalls.length, countBeforeDisabledAgy + 1, "启用后缺布尔 fork 的旧缓存应触发一次后台补齐强刷");
+  // 旧服务端成功返回但仍缺 fork 字段 -> 记录 forkProbed=true，下一次不再反复强刷
+  netCalls.at(-1).gate.resolve({
+    backend: "antigravity",
+    data: [{ name: "wf", path: "antigravity-skill:wf", command: "wf", backend: "antigravity" }],
+    cwd: "/repo/agy",
+    nativeCapabilities: {},
+  });
+  await settleMacro();
+  const countAfterProbe = netCalls.length;
+  await controller.loadSkills({ backend: "antigravity", instanceId: "agy:1", projectId: "p-agy", cwd: "/repo/agy" });
+  await settleMacro();
+  assert.equal(netCalls.length, countAfterProbe, "旧服务端缺 fork 时标记 forkProbed=true 后不得反复强刷");
+});
+
+// 搬自 20-theme-session-isolation-mobile.case.mjs:938-949
+test("LP-0221：目录资源内存缓存防慢盘回滚、驱逐代次拦截迟到读盘、停用/断线防 0ms 刷新与 clearCaches 清理读视图", async () => {
+  const nowBox = { value: 30_000_000 };
+  const slowDiskGate = createDeferredBox();
+  const netGate = createDeferredBox();
+  let diskReads = 0;
+  const store = {
+    get: async () => {
+      diskReads += 1;
+      return slowDiskGate.promise;
+    },
+    set: async () => {},
+  };
+  let online = true;
+  const { controller } = createCatalogTestController({
+    nowBox,
+    authEpochBox: { value: "auth-1" },
+    skillStore: store,
+    isOnline: () => online,
+    callJson: async () => netGate.promise,
+  });
+
+  // 1) 慢盘读回较旧 loadedAt 不覆写更新的网络结果
+  const pSlow = controller.loadSkills({ backend: "codex", instanceId: "codex:local", threadId: "t-race", cwd: "/repo/race" });
+  await Promise.resolve();
+  assert.equal(diskReads, 1);
+  // 同时发起强刷拿到最新网络结果（loadedAt = 30_000_500）
+  nowBox.value = 30_000_500;
+  const pNet = controller.loadSkills({ backend: "codex", instanceId: "codex:local", threadId: "t-race", cwd: "/repo/race", forceReload: true });
+  netGate.resolve({ data: [{ name: "newer-net", path: "/s/newer-net" }], cwd: "/repo/race" });
+  const netSnap = await pNet;
+  assert.equal(netSnap.skills[0].name, "newer-net");
+  // 此时慢盘才返回较旧快照（loadedAt = 29_999_000）
+  slowDiskGate.resolve({ data: [{ name: "older-disk", path: "/s/older-disk" }], loadedAt: 29_999_000, epoch: "", backend: "codex", cwd: "/repo/race" });
+  await pSlow;
+  const finalSnap = await controller.loadSkills({ backend: "codex", instanceId: "codex:local", threadId: "t-race", cwd: "/repo/race" });
+  assert.equal(finalSnap.skills[0].name, "newer-net", "慢盘读回较旧 loadedAt 绝不得覆写更新的网络目录");
+
+  // 2) clearCaches 清理读视图并递增驱逐代次，之后不再命中旧内存快照
+  controller.clearCaches();
+  assert.equal(controller.peekCachedSkillCatalog(netSnap.scopeKey), null, "clearCaches 必须清空 Skill 读视图");
+
+  // 3) 断线态不发起新的远端探测
+  online = false;
+  let offlineNetCalls = 0;
+  const { controller: offlineCtrl } = createCatalogTestController({
+    nowBox,
+    authEpochBox: { value: "auth-1" },
+    isOnline: () => false,
+    callJson: async () => {
+      offlineNetCalls += 1;
+      return { data: [] };
+    },
+  });
+  const offSnap = await offlineCtrl.loadSkills({ backend: "codex", instanceId: "codex:local", threadId: "t-off", cwd: "/repo/off", background: true });
+  assert.equal(offlineNetCalls, 0, "断线态后台刷新不得触发远端请求循环");
+  assert.deepEqual(offSnap.skills, []);
+});
+
+// 对应 C7-0066 & C7-0078 规范回归
+test("LP-0369：Tooltip 侧边 6px 定位与固定防抢占、Slash 菜单冷加载/错误态顶部展示且底部命令不收缩", () => {
+  assert.equal(tooltipMod.HOVER_POPUP_DELAY_MS, 300);
+  const pt = tooltipMod.resolveSideTooltipPoint(
+    { pointerType: "mouse", clientX: 204, clientY: 226 },
+    { closest: sel => (sel.includes(".conversation-pane--side") ? {} : null) },
+  );
+  assert.deepEqual(pt, { x: 204, y: 226 }, "非统计侧边鼠标悬停须返回鼠标点供上方 6px 定位");
+
+  const loadingState = autocompleteMod.resolveSlashMenuDisplayState({
+    isSlash: true,
+    slashErrorMessage: "",
+    loadingSkills: true,
+    skillCount: 0,
+    commandCount: 2,
+  });
+  assert.equal(loadingState.showColdLoading, true);
+  assert.equal(loadingState.showFooter, true);
+
+  const errorState = autocompleteMod.resolveSlashMenuDisplayState({
+    isSlash: true,
+    slashErrorMessage: "读取失败",
+    loadingSkills: false,
+    skillCount: 0,
+    commandCount: 2,
+  });
+  assert.equal(errorState.showTopError, true);
+  assert.equal(errorState.showFooter, true);
+
+  // 同查询保留 scrollTop，改查词归零
+  const listEl = { scrollTop: 80 };
+  const footerEl = { scrollTop: 120 };
+  autocompleteMod.syncAutocompleteMenuScroll({ queryChanged: false, activeChanged: false, listEl, footerEl, prevListScrollTop: 80, prevFooterScrollTop: 120 });
+  assert.equal(listEl.scrollTop, 80);
+  assert.equal(footerEl.scrollTop, 120);
+  autocompleteMod.syncAutocompleteMenuScroll({ queryChanged: true, activeChanged: false, listEl, footerEl, prevListScrollTop: 80, prevFooterScrollTop: 120 });
+  assert.equal(listEl.scrollTop, 0);
+  assert.equal(footerEl.scrollTop, 0);
+});
+
+test("[LP-0071] 实例设置连续勾选显示模型串行保存、切只读打断后重读并拦截跨端更高 instanceRevision 冲突（搬自 11-compaction-fork-scheduled.case.mjs:5370）", async () => {
+  const pickerHarness = await createNodeTsxHarness("apps/elves-workspace/src/pages/settings/instances/ModelVisibilityPicker.tsx", {
+    __exports: ["useModelVisibilityQueue"],
+  });
+  const useModelVisibilityQueue = params => pickerHarness.render(pickerHarness.mod.useModelVisibilityQueue, params);
+  const sharedListeners = new Set();
+  const pendingSaves = [];
+  let readOnlyFlag = false;
+  let serverHidden = ["m2"];
+  let serverPrefRev = 1;
+  let serverInstRev = 1;
+  const makeSnap = () => ({
+    instanceId: "codex:local",
+    backend: "codex",
+    revision: "rev-1",
+    preferenceRevision: `pref-${serverPrefRev}`,
+    instanceRevision: serverInstRev,
+    settingsEpoch: "ep-1",
+    readOnly: readOnlyFlag,
+    models: [
+      { id: "m1", model: "m1", displayName: "Model One", hiddenByInstance: serverHidden.includes("m1") },
+      { id: "m2", model: "m2", displayName: "Model Two", hiddenByInstance: serverHidden.includes("m2") },
+      { id: "m3", model: "m3", displayName: "Model Three", hiddenByInstance: serverHidden.includes("m3") },
+    ],
+    settings: { todo: true, memories: false, multiAgent: true, goals: false, ultraReasoningEnabled: false, hiddenModelIds: [...serverHidden] },
+  });
+
+  let readCalls = 0;
+  const http = httpClientMod.createSettingsHttpClient({
+    request: async (url, reqOpts = {}) => {
+      const payload = reqOpts.body ?? {};
+      if (url === "/api/settings/instance" && (!payload.operation || payload.operation === "read")) {
+        readCalls += 1;
+        return makeSnap();
+      }
+      if (url === "/api/settings/instance" && payload.operation === "save") {
+        return await new Promise((resolve, reject) => {
+          pendingSaves.push({ payload, resolve, reject });
+        });
+      }
+      return { instances: [{ id: "codex:local", backend: "codex", label: "Codex", installed: true, ready: true }] };
+    },
+  });
+  const instanceAdapter = instAdapterMod.createInstanceSettingsAdapter(http, {
+    getScope: () => "scope-vis",
+    getEpoch: () => "ep-1",
+    getReadOnly: () => readOnlyFlag,
+  });
+
+  const ModelVisibilityPickerSym = Symbol.for("elves.test.VisPickerLP0071");
+  const ExtraSettingsSym = Symbol.for("elves.test.ExtraSettingsLP0071");
+  let externalRefreshRefExposed = null;
+  let triggerRefreshExposed = null;
+  const instHarness = await createNodeTsxHarness(
+    "apps/elves-workspace/src/pages/settings/instances/InstancesSection.tsx",
+    createInstancesSectionHarnessGlobals(httpClientMod, instAdapterMod, {
+      ExtraSettingsCards: ExtraSettingsSym,
+      fetchSortedEnvironments: async () => [{ id: "codex:local", backend: "codex", label: "Codex", installed: true, ready: true }],
+      useInstanceCatalogSync: params => {
+        externalRefreshRefExposed = params.refs.externalRefreshRef;
+        triggerRefreshExposed = params.triggerRefresh;
+        if (!params.refs.instancesRef.current.length) {
+          const list = [{ id: "codex:local", backend: "codex", label: "Codex", installed: true, ready: true }];
+          params.refs.instancesRef.current = list;
+          params.setInstances(list);
+          params.triggerRefresh("codex:local");
+        }
+        return async () => {};
+      },
+      ModelVisibilityPicker: ModelVisibilityPickerSym,
+      useModelVisibilityQueue,
+    }),
+  );
+
+  const makeProps = () => ({
+    active: true,
+    runtimeBridge: {
+      platform: { isConnected: () => true, readOnly: () => readOnlyFlag, authorizationScope: () => "scope-vis", capabilities: {} },
+      sharedSettings: {
+        getSnapshot: () => ({ revision: 1, epoch: "ep-1", settings: {} }),
+        subscribe: fn => {
+          sharedListeners.add(fn);
+          return () => sharedListeners.delete(fn);
+        },
+        sharedSettingsWritable: () => !readOnlyFlag,
+        saveSharedSettings: async () => {},
+      },
+      hostActions: { renderSidebar: () => {}, updateComposer: () => {}, syncInstanceCatalog: async () => null, copyText: async () => true },
+    },
+    adapters: { instance: instanceAdapter },
+    selectedInstanceId: "codex:local",
+  });
+
+  const flush = async () => {
+    await new Promise(r => setTimeout(r, 10));
+    return expandTree(instHarness.render(instHarness.mod.InstancesSection, makeProps()));
+  };
+  let tree = await flush();
+  tree = await flush();
+
+  const getPicker = t => findTreeNodes(t, n => n.type === ModelVisibilityPickerSym)[0];
+  const getExtra = t => findTreeNodes(t, n => n.type === ExtraSettingsSym)[0];
+  const confirmSave = async (hidden, rev) => {
+    serverHidden = hidden;
+    serverPrefRev = rev;
+    serverInstRev = rev;
+    const req = pendingSaves.shift();
+    if (readOnlyFlag) req.reject(new Error("只读访问不可保存"));
+    else req.resolve(makeSnap());
+    tree = await flush();
+  };
+
+  // 1) 首次勾选立即发出保存，其他控件禁用但多选触发器保持可用
+  getPicker(tree).props.onChangeHiddenModelIds(["m2", "m1"]);
+  tree = await flush();
+  assert.equal(pendingSaves.length, 1, "首次勾选应立即发出保存请求");
+  assert.deepEqual(pendingSaves[0].payload.settings, { hiddenModelIds: ["m2", "m1"] });
+  assert.equal(pendingSaves[0].payload.expectedPreferenceRevision, "pref-1");
+  assert.equal(instanceAdapter.peekInstanceSettings("codex:local", "general", { id: "codex:local", backend: "codex", installed: true })?.blocked, true);
+  assert.equal(getExtra(tree).props.canWrite, false, "保存期间其他控件仍应保持禁用");
+  assert.equal(getPicker(tree).props.disabled, false, "本次显示模型保存期间多选触发器不能因自身缓存失效被禁用");
+
+  // 2) 保存飞行中二次勾选合并排队，不并发请求
+  getPicker(tree).props.onChangeHiddenModelIds(["m2", "m1", "m3"]);
+  tree = await flush();
+  assert.equal(pendingSaves.length, 1, "保存飞行中第二次勾选不能并发重复请求");
+  assert.deepEqual(getPicker(tree).props.hiddenModelIds, ["m2", "m1", "m3"]);
+
+  // 3) 首条保存回执带新 preferenceRevision=pref-2，自动串行发出第二次保存
+  await confirmSave(["m2", "m1"], 2);
+  assert.equal(pendingSaves.length, 1, "第一次保存完成后应自动用新版本发出排队中的第二次保存");
+  assert.deepEqual(pendingSaves[0].payload.settings, { hiddenModelIds: ["m2", "m1", "m3"] });
+  assert.equal(pendingSaves[0].payload.expectedPreferenceRevision, "pref-2");
+  assert.equal(getPicker(tree).props.disabled, false);
+
+  // 4) 第二条完成，其他控件恢复可用
+  await confirmSave(["m2", "m1", "m3"], 3);
+  assert.equal(pendingSaves.length, 0);
+  assert.equal(getPicker(tree).props.disabled, false);
+  assert.equal(getExtra(tree).props.canWrite, true);
+
+  // 5) 切只读时即使处于保存飞行中也立即禁用触发器；只读打断保存后保持禁用直至恢复可写重新读取
+  getPicker(tree).props.onChangeHiddenModelIds(["m2", "m3"]);
+  tree = await flush();
+  assert.equal(pendingSaves.length, 1);
+  readOnlyFlag = true;
+  for (const fn of sharedListeners) fn({ instance: false });
+  tree = await flush();
+  assert.equal(getPicker(tree).props.disabled, true, "只读切换后必须立即禁用多选触发器");
+  await confirmSave(["m2", "m3"], 4);
+  assert.equal(getPicker(tree).props.disabled, true, "只读打断保存后须保持禁用直至重新读取核对");
+
+  // 6) 恢复可写并重读后：连续勾选两项期间收到他端更高 instanceRevision=10 -> 首条回执(rev=5)不得继续发出旧排队保存覆盖他端
+  readOnlyFlag = false;
+  triggerRefreshExposed("codex:local", { force: true });
+  tree = await flush();
+  assert.equal(getPicker(tree).props.disabled, false);
+  getPicker(tree).props.onChangeHiddenModelIds(["m3"]);
+  tree = await flush();
+  assert.equal(pendingSaves.length, 1);
+  getPicker(tree).props.onChangeHiddenModelIds([]);
+  tree = await flush();
+  assert.equal(pendingSaves.length, 1);
+  const readsBeforeConflict = readCalls;
+  for (const fn of sharedListeners) fn({ instance: true, instanceId: "codex:local", epoch: "ep-1", instanceRevision: 10 });
+  if (externalRefreshRefExposed) externalRefreshRefExposed.current = true;
+  await confirmSave(["m3"], 5);
+  assert.equal(pendingSaves.length, 0, "发现他端更晚变更（instanceRevision=10 > 5）时不能继续发出旧的排队保存覆盖他端配置");
+  assert.ok(readCalls > readsBeforeConflict, "拦截跨端冲突后须触发重读对齐他端最新配置");
+  instHarness.unmount();
+});
+
+/* ==================== LPK-catalog-appear-p1-01：LP-0213 & LP-0257 ==================== */
+
+test("LP-0213：Antigravity 原生目标能力按会话和项目隔离、设置事件同步原生能力与常规设置会话缓存数（搬自 13-context-menu-live-store.case.mjs:2676,2911,3901）", async () => {
+  // 1) C2-1043：antigravityCommandSupported("goal") 严格按当前会话/项目工作区 skillCatalogs 隔离，不从跨项目共享 modelCache 泄漏，且 modelCatalogCacheVersion >= 8
+  assert.equal(typeof catalogCtrlMod.resolveAntigravityCommandSupported, "function", "composerCatalogController 必须导出 resolveAntigravityCommandSupported");
+  assert.ok(catalogCtrlMod.modelCatalogCacheVersion >= 8, "AGY 动态能力变更后须递增 modelCatalogCacheVersion 清理旧硬编码缓存");
+
+  let skillGoalA = true;
+  const liveStore = threadLiveStoreMod.createThreadLiveStore();
+  liveStore.getState().ingestThreadMeta("antigravity-1", {
+    id: "antigravity-1",
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    cwd: "E:/repo-a",
+    capabilities: { goalComposer: false },
+  });
+  liveStore.getState().ingestThreadMeta("antigravity-2", {
+    id: "antigravity-2",
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    cwd: "E:/repo-unprobed",
+    capabilities: { goalComposer: true },
+  });
+  const controller = catalogCtrlMod.createComposerCatalogController({
+    transport: {
+      getAuthEpoch: () => 1,
+      requestJson: async (endpoint, body) => {
+        if (endpoint === "/api/read/models") {
+          return {
+            ok: true,
+            catalogComplete: true,
+            defaultModel: "gemini-4-neon",
+            defaultReasoningEffort: "high",
+            nativeCapabilities: { goal: true },
+            data: [{ id: "gemini-4-neon", model: "gemini-4-neon", displayName: "Gemini 4 Neon" }],
+          };
+        }
+        if (endpoint === "/api/read/skills") {
+          if (body.threadId === "antigravity-1") {
+            return { backend: "antigravity", instanceId: "antigravity:local", cwd: "E:/repo-a", data: [], nativeCapabilities: { goal: skillGoalA } };
+          }
+          if (body.projectId === "proj-a") {
+            return { backend: "antigravity", instanceId: "antigravity:local", cwd: "E:/repo-a", data: [], nativeCapabilities: { goal: true } };
+          }
+          if (body.projectId === "proj-b") {
+            return { backend: "antigravity", instanceId: "antigravity:local", cwd: "E:/repo-b", data: [], nativeCapabilities: { goal: false } };
+          }
+        }
+        return { ok: true, data: [] };
+      },
+    },
+    threadLiveStore: liveStore,
+    resolveProjectCwd: projectId => ({ "proj-a": "E:/repo-a", "proj-b": "E:/repo-b", "proj-unprobed": "E:/repo-c" })[projectId],
+  });
+  await controller.loadModels({ backend: "antigravity", instanceId: "antigravity:local" });
+  await controller.loadSkills({ backend: "antigravity", instanceId: "antigravity:local", threadId: "antigravity-1", forceReload: true });
+  await controller.loadSkills({ backend: "antigravity", instanceId: "antigravity:local", projectId: "proj-a", forceReload: true });
+  await controller.loadSkills({ backend: "antigravity", instanceId: "antigravity:local", projectId: "proj-b", forceReload: true });
+
+  const thread1 = { id: "antigravity-1", backend: "antigravity", instanceId: "antigravity:local", cwd: "E:/repo-a", capabilities: { goalComposer: false } };
+  assert.equal(
+    controller.antigravityCommandSupported("goal", { creating: false, threadId: "antigravity-1", thread: thread1, instanceId: "antigravity:local" }),
+    true,
+    "会话未明确探测时沿用当前会话作用域 skillCatalogs 能力",
+  );
+  thread1.nativeCapabilities = { goal: false };
+  assert.equal(
+    controller.antigravityCommandSupported("goal", { creating: false, threadId: "antigravity-1", thread: thread1, instanceId: "antigravity:local" }),
+    false,
+    "当前会话工作区已确认不支持时，不得被目录能力覆盖",
+  );
+  thread1.nativeCapabilities = { goal: null };
+  assert.equal(
+    controller.antigravityCommandSupported("goal", { creating: false, threadId: "antigravity-1", thread: thread1, instanceId: "antigravity:local" }),
+    true,
+    "当前会话能力为 null（尚未探测）时允许回退当前会话工作区目录",
+  );
+  skillGoalA = false;
+  await controller.loadSkills({ backend: "antigravity", instanceId: "antigravity:local", threadId: "antigravity-1", forceReload: true });
+  assert.equal(
+    controller.antigravityCommandSupported("goal", { creating: false, threadId: "antigravity-1", thread: thread1, instanceId: "antigravity:local" }),
+    false,
+    "工作区目录明确不支持时不得借共享 modelDefaults 或旧能力开放",
+  );
+  assert.equal(
+    controller.antigravityCommandSupported("goal", {
+      creating: false,
+      threadId: "antigravity-2",
+      thread: { id: "antigravity-2", backend: "antigravity", instanceId: "antigravity:local", cwd: "E:/repo-unprobed", capabilities: { goalComposer: true } },
+      instanceId: "antigravity:local",
+    }),
+    true,
+    "无工作区目录记录时可回退当前会话 capabilities",
+  );
+  assert.equal(
+    controller.antigravityCommandSupported("goal", {
+      creating: false,
+      threadId: "antigravity-side",
+      thread: { id: "antigravity-side", backend: "antigravity", instanceId: "antigravity:local", ephemeral: true, capabilities: { goalComposer: true } },
+      instanceId: "antigravity:local",
+    }),
+    false,
+    "临时侧边禁用原生目标模式，不得借工作区目录误判开放",
+  );
+  skillGoalA = true;
+  await controller.loadSkills({ backend: "antigravity", instanceId: "antigravity:local", projectId: "proj-a", forceReload: true });
+  assert.equal(
+    controller.antigravityCommandSupported("goal", { creating: true, instanceId: "antigravity:local", projectId: "proj-a", cwd: "E:/repo-a" }),
+    true,
+    "新建会话命中项目 A 的工作区目录时开放",
+  );
+  assert.equal(
+    controller.antigravityCommandSupported("goal", { creating: true, instanceId: "antigravity:local", projectId: "proj-b", cwd: "E:/repo-b" }),
+    false,
+    "切到项目 B 不得被项目 A 或共享 modelDefaults 污染",
+  );
+  assert.equal(
+    controller.antigravityCommandSupported("goal", { creating: true, instanceId: "antigravity:local", projectId: "proj-unprobed", cwd: "E:/repo-c" }),
+    false,
+    "未探测项目即使 modelDefaults.nativeCapabilities.goal=true 也必须保持关闭",
+  );
+  controller.dispose();
+
+  // 2) C2-1046：thread/settings/updated 同步更新 store.thread.nativeCapabilities.goal
+  const eventsBridgeMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/eventsBridge.ts");
+  const { createReceiptStore, createSidebarStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/index.ts");
+  const eventLive = threadLiveStoreMod.createThreadLiveStore();
+  eventLive.getState().ingestThreadMeta("antigravity:t-cap-1", { id: "antigravity:t-cap-1", nativeCapabilities: { goal: false } });
+  const evBridge = eventsBridgeMod.createWorkspaceEventsBridge({
+    threadLiveStore: eventLive,
+    receiptStore: createReceiptStore(),
+    sidebarStore: createSidebarStore(),
+  });
+  evBridge.receive({ method: "thread/settings/updated", params: { threadId: "antigravity:t-cap-1", nativeCapabilities: { goal: true } } });
+  assert.equal(
+    eventLive.getState().byThreadId["antigravity:t-cap-1"]?.thread?.nativeCapabilities?.goal,
+    true,
+    "eventsBridge 须同步 thread/settings/updated 中的 nativeCapabilities.goal",
+  );
+
+  // 3) C2-1052：常规设置「会话缓存数」默认 4、1～20 钳位、非法值回退 4、本端持久化且恢复默认外观不重置
+  const themeMod = await import(pathToFileURL(path.join(REPO_ROOT, "assets/harness/features/appearance/theme.js")).href);
+  const origLocalStorage = globalThis.localStorage;
+  const disk = new Map();
+  globalThis.localStorage = {
+    getItem: k => (disk.has(k) ? disk.get(k) : null),
+    setItem: (k, v) => disk.set(k, String(v)),
+    removeItem: k => disk.delete(k),
+  };
+  try {
+    assert.equal(themeMod.liveThreadCacheDefault, 4);
+    assert.equal(themeMod.liveThreadCacheMin, 1);
+    assert.equal(themeMod.liveThreadCacheMax, 20);
+    assert.equal(themeMod.defaultAppearance().liveThreadCacheLimit, 4);
+    assert.equal(themeMod.readAppearance().liveThreadCacheLimit, 4, "无本地记录时默认保留 4 个会话");
+    disk.set("elves-web-appearance", JSON.stringify({ liveThreadCacheLimit: 0 }));
+    assert.equal(themeMod.readAppearance().liveThreadCacheLimit, 1, "下限钳位到 1");
+    disk.set("elves-web-appearance", JSON.stringify({ liveThreadCacheLimit: 99 }));
+    assert.equal(themeMod.readAppearance().liveThreadCacheLimit, 20, "上限钳位到 20");
+    disk.set("elves-web-appearance", JSON.stringify({ liveThreadCacheLimit: "abc" }));
+    assert.equal(themeMod.readAppearance().liveThreadCacheLimit, 4, "非法值回退默认 4");
+    disk.set("elves-web-appearance", JSON.stringify({ liveThreadCacheLimit: 8 }));
+    const parsed = themeMod.readAppearance();
+    assert.equal(parsed.liveThreadCacheLimit, 8);
+    assert.equal(themeMod.localAppearance(parsed).liveThreadCacheLimit, 8, "应写入本端持久化外观对象");
+    assert.equal(themeMod.defaultAppearance().liveThreadCacheLimit, 4, "默认外观配置应与默认会话缓存数一致");
+  } finally {
+    globalThis.localStorage = origLocalStorage;
+  }
+});
+
+test("LP-0257：OPT-001 回归：新建会话切换实例优先同步命中内存热缓存，未命中时同步登记在途占位绝不显示「模型信息暂不可用」（搬自 19-scroll-install-focus-catalog.case.mjs:3666）", async () => {
+  const flushMicrotasks = async (count = 32) => {
+    for (let i = 0; i < count; i += 1) await Promise.resolve();
+  };
+  const diskStore = new Map();
+  const memoryHotCache = new Map();
+  let resolveApi = null;
+  let apiCalls = 0;
+  const rendered = [];
+
+  const buildCtx = () => {
+    rendered.length = 0;
+    apiCalls = 0;
+    resolveApi = null;
+    let activeSnap = null;
+    let sideNotifies = 0;
+    const instanceId = "antigravity:local";
+    const ctrl = catalogCtrlMod.createComposerCatalogController({
+      transport: {
+        getAuthEpoch: () => 1,
+        requestJson: async endpoint => {
+          if (endpoint === "/api/read/models") {
+            apiCalls += 1;
+            return await new Promise(resolve => {
+              resolveApi = resolve;
+            });
+          }
+          return { ok: true, data: [] };
+        },
+      },
+      modelCatalogCache: {
+        peek: key => memoryHotCache.get(key) ?? null,
+        read: async key => {
+          await Promise.resolve();
+          const hit = diskStore.get(key) ?? null;
+          if (hit) memoryHotCache.set(key, hit);
+          return hit;
+        },
+        remember: (key, snapshot) => {
+          memoryHotCache.set(key, snapshot);
+          diskStore.set(key, snapshot);
+        },
+      },
+    });
+    const labelOf = () => {
+      const matched = activeSnap?.models?.find(m => m.id === "gemini-4-neon" || m.model === "gemini-4-neon");
+      return matched?.displayName || (ctrl.isModelsLoading(instanceId) ? "正在读取模型…" : "模型信息暂不可用");
+    };
+    ctrl.subscribeModelHydrated?.(event => {
+      if (event.instanceId === instanceId) {
+        activeSnap = event.snapshot;
+        sideNotifies += 1;
+      }
+    });
+    const updateComposer = () => {
+      const syncResult = ctrl.syncBackendModels({ backend: "antigravity", instanceId, creating: true });
+      if (syncResult.snapshot) activeSnap = syncResult.snapshot;
+      rendered.push(labelOf());
+      if (syncResult.promise) {
+        void syncResult.promise.then(snap => {
+          activeSnap = snap;
+          rendered.push(labelOf());
+        });
+      }
+    };
+    return {
+      ctrl,
+      updateComposer,
+      resetViewState: () => {
+        activeSnap = null;
+        rendered.length = 0;
+        sideNotifies = 0;
+      },
+      getSideNotifies: () => sideNotifies,
+    };
+  };
+
+  // 场景 A：无任何缓存（首次使用），同步帧立即显示「正在读取模型…」，整个网络探测期间不得显示「模型信息暂不可用」
+  diskStore.clear();
+  memoryHotCache.clear();
+  const ctxMiss = buildCtx();
+  ctxMiss.updateComposer();
+  assert.equal(rendered[0], "正在读取模型…", "同步首帧应为「正在读取模型…」，不得闪出「模型信息暂不可用」");
+  await flushMicrotasks(32);
+  assert.equal(apiCalls, 1);
+  assert.equal(rendered.at(-1), "正在读取模型…", "网络探测在途期间不得停在「模型信息暂不可用」");
+  resolveApi({
+    ok: true,
+    catalogComplete: true,
+    defaultModel: "gemini-4-neon",
+    defaultReasoningEffort: "xhigh",
+    data: [
+      {
+        id: "gemini-4-neon",
+        model: "gemini-4-neon",
+        displayName: "Gemini 4 Neon",
+        supportedReasoningEfforts: [{ reasoningEffort: "xhigh" }],
+      },
+    ],
+  });
+  await flushMicrotasks(32);
+  assert.equal(rendered.at(-1), "Gemini 4 Neon");
+  assert.ok(!rendered.includes("模型信息暂不可用"));
+  ctxMiss.ctrl.dispose();
+
+  // 场景 B：仅存在持久化磁盘缓存（模拟刚重启未预热内存），同步帧显示「正在读取模型…」随后直接从磁盘恢复且不发网络
+  memoryHotCache.clear();
+  const ctxDisk = buildCtx();
+  ctxDisk.updateComposer();
+  assert.equal(rendered[0], "正在读取模型…");
+  await flushMicrotasks(32);
+  assert.equal(apiCalls, 0, "磁盘缓存新鲜时不应发起网络请求");
+  assert.equal(rendered.at(-1), "Gemini 4 Neon");
+  assert.ok(!rendered.includes("模型信息暂不可用"));
+
+  // 场景 C：已预热内存热缓存，切回实例首帧 0ms 直接显示「Gemini 4 Neon」，连「正在读取模型…」都不闪，且通知侧边面板同步刷新
+  ctxDisk.ctrl.clearCaches();
+  ctxDisk.resetViewState();
+  ctxDisk.updateComposer();
+  assert.deepEqual(rendered, ["Gemini 4 Neon"], "命中内存热缓存时同步首帧应直接展示模型名");
+  assert.equal(ctxDisk.getSideNotifies(), 1, "同步命中内存热缓存也应通知侧边会话面板刷新");
+  assert.equal(apiCalls, 0);
+  ctxDisk.ctrl.dispose();
+});
+
+/* ---------- LPK-p0-consistent-tests-02：LP-0211 / LP-0701 ---------- */
+
+test("LP-0211：手机端显示模型多选触发器全宽覆盖（C2-0976）与官方账号身份行眼睛图标明文/脱敏切换（C2-0978）（搬自 11-compaction-fork-scheduled.case.mjs:5309,5354）", async () => {
+  // 1) C2-0976：ModelVisibilityPicker 手机端（<=760px）纵向堆叠行且触发器 w-full 覆盖基础 240px 宽度
+  const pickerHarness = await createNodeTsxHarness(
+    "apps/elves-workspace/src/pages/settings/instances/ModelVisibilityPicker.tsx",
+    createModelVisibilityPickerGlobals(instModelMod, "ModelVisibilityPicker", { shouldShowMenuSearch: (_mode, count) => count >= 6 }),
+  );
+  try {
+    const pickerTree = expandTree(
+      pickerHarness.render(pickerHarness.mod.ModelVisibilityPicker, {
+        id: "settings-model-visibility-lp0211",
+        models: [
+          { model: "gpt-5", displayName: "GPT-5" },
+          { model: "gpt-5-mini", displayName: "GPT-5 Mini" },
+          { model: "o3", displayName: "o3" },
+        ],
+        hiddenModelIds: ["gpt-5-mini"],
+        disabled: false,
+        onChangeHiddenModelIds: () => {},
+      }),
+    );
+    const rowNode = findTreeNodes(pickerTree, n => n.props?.title === "可选模型")[0];
+    assert.ok(rowNode, "必须渲染「可选模型」设置行");
+    assert.equal(rowNode.props.stackOnNarrow, true, "手机端显示模型行必须启用 stackOnNarrow 纵向排列");
+
+    const triggerNode = findTreeNodes(pickerTree, n => n.props?.["aria-label"] === "显示模型")[0];
+    assert.ok(triggerNode, "必须渲染显示模型多选触发器");
+    assert.equal(triggerNode.props.disabled, false);
+    const triggerCls = String(triggerNode.props.className || "");
+    const baseWidthIdx = triggerCls.indexOf("w-[calc(240*var(--ui-narrow-unit,1px))]");
+    const mobileFullIdx = triggerCls.indexOf("max-[760px]:w-full");
+    assert.ok(baseWidthIdx >= 0, "桌面端显示模型触发器必须保留基础 240px 宽度类");
+    assert.ok(mobileFullIdx > baseWidthIdx, "手机端 max-[760px]:w-full 必须位于基础 240px 规则之后以覆盖窄屏宽度");
+    assert.equal(triggerNode.props["aria-description"], "当前状态：已显示 2/3 个模型");
+    assert.equal(triggerNode.props.title, "显示模型：已显示 2/3 个模型");
+  } finally {
+    pickerHarness.unmount();
+  }
+
+  // 2) C2-0978：官方账号默认脱敏（ali***@example.com）与 Pro 标签、账号模式不渲染 API 入口、点击眼睛往返切换明文/脱敏
+  const rowHarness = await createNodeTsxHarness("apps/elves-workspace/src/pages/settings/instances/InstanceIdentityRow.tsx", {
+    __exports: ["InstanceIdentityRow", "DEFAULT_LOGIN_OP"],
+    maskAccountEmail,
+    toSettingsApiError: httpClientMod.toSettingsApiError,
+    showToast: () => {},
+  });
+  try {
+    let emailRevealed = false;
+    const renderIdentity = (overrides = {}) =>
+      expandTree(
+        rowHarness.render(rowHarness.mod.InstanceIdentityRow, {
+          backend: "codex",
+          connection: {
+            mode: "account",
+            authenticated: true,
+            email: "alice@example.com",
+            plan: "Pro",
+            canConfigureApi: true,
+            canLogin: true,
+            canLogout: true,
+          },
+          loginOp: rowHarness.mod.DEFAULT_LOGIN_OP,
+          canOpenDesktopApi: true,
+          canOperateIdentity: true,
+          emailRevealed,
+          onToggleEmailRevealed: () => {
+            emailRevealed = !emailRevealed;
+          },
+          onOpenApiSettings: () => {},
+          onStartLogin: () => {},
+          onStartLogout: () => {},
+          ...overrides,
+        }),
+      );
+
+    const spanText = node =>
+      Array.isArray(node?.props?.children) ? node.props.children.filter(c => typeof c === "string").join("") : String(node?.props?.children ?? "");
+    const findEmailText = tree => findTreeNodes(tree, n => n.type === "span" && spanText(n).includes("@example.com") && n.props?.title)[0];
+    const findEyeButton = tree => findTreeNodes(tree, n => n.props?.["aria-label"] === "显示完整邮箱" || n.props?.["aria-label"] === "隐藏邮箱")[0];
+
+    let tree = renderIdentity();
+    assert.equal(spanText(findEmailText(tree)), "ali***@example.com", "官方账号默认必须脱敏展示邮箱");
+    const planNode = findTreeNodes(tree, n => n.type === "span" && spanText(n) === "Pro")[0];
+    assert.equal(spanText(planNode), "Pro", "官方账号必须渲染订阅计划标签 Pro");
+    assert.equal(findTreeNodes(tree, n => n.props?.id === "settings-general-api-entry").length, 0, "账号模式下不得渲染 API 设置入口按钮");
+
+    const eyeBtn1 = findEyeButton(tree);
+    assert.ok(eyeBtn1, "官方账号邮箱旁必须渲染眼睛图标切换按钮");
+    assert.equal(eyeBtn1.props["aria-label"], "显示完整邮箱");
+    assert.equal(eyeBtn1.props["aria-pressed"], false);
+    assert.equal(findTreeNodes(eyeBtn1, n => n.props?.name === "eye").length, 1);
+
+    // 首次点击眼睛按钮 -> 展开完整明文邮箱并切换为 eyeOff
+    eyeBtn1.props.onClick();
+    tree = renderIdentity();
+    assert.equal(spanText(findEmailText(tree)), "alice@example.com", "点击眼睛图标后必须显示完整明文邮箱");
+    const eyeBtn2 = findEyeButton(tree);
+    assert.equal(eyeBtn2?.props?.["aria-label"], "隐藏邮箱");
+    assert.equal(eyeBtn2?.props?.["aria-pressed"], true);
+    assert.equal(findTreeNodes(eyeBtn2, n => n.props?.name === "eyeOff").length, 1);
+
+    // 再次点击眼睛按钮 -> 恢复脱敏邮箱并切回 eye
+    eyeBtn2.props.onClick();
+    tree = renderIdentity();
+    assert.equal(spanText(findEmailText(tree)), "ali***@example.com", "再次点击眼睛图标后必须恢复脱敏邮箱");
+    assert.equal(findEyeButton(tree)?.props?.["aria-pressed"], false);
+
+    // 对照校验：Codex API 模式展示 API 设置入口，Antigravity 绝不展示 API 设置入口
+    const apiTree = renderIdentity({
+      backend: "codex",
+      connection: { mode: "api", authenticated: true, apiName: "MyGateway", apiUrl: "https://api.example.com", canConfigureApi: true },
+    });
+    assert.equal(findTreeNodes(apiTree, n => n.props?.id === "settings-general-api-entry").length, 1, "Codex API 模式应渲染 API 设置入口");
+    const agyApiTree = renderIdentity({
+      backend: "antigravity",
+      connection: { mode: "api", authenticated: true, email: "alice@example.com", canConfigureApi: true, canLogout: true },
+    });
+    assert.equal(findTreeNodes(agyApiTree, n => n.props?.id === "settings-general-api-entry").length, 0, "Antigravity 不得渲染 API 设置入口");
+  } finally {
+    rowHarness.unmount();
+  }
+});
+
+test("LP-0701：Antigravity 退出登录（含退出期间切换其他实例）无条件清除内存热缓存与 IDB 持久快照防旧邮箱闪现（对照 instance-settings-cache.js:190-225）", async () => {
+  const origWindow = globalThis.window;
+  const origDocument = globalThis.document;
+  globalThis.window = { addEventListener: () => {}, removeEventListener: () => {} };
+  globalThis.document = { visibilityState: "visible", addEventListener: () => {}, removeEventListener: () => {} };
+
+  const persistedStore = new Map();
+  const removeCalls = [];
+  const readCache = {
+    get: async (scope, kind, key) => persistedStore.get(`${scope}\0${kind}\0${key}`) ?? null,
+    put: async (scope, kind, key, value) => {
+      persistedStore.set(`${scope}\0${kind}\0${key}`, value);
+      return true;
+    },
+    remove: async (scope, kind, key) => {
+      removeCalls.push({ scope, kind, key });
+      persistedStore.delete(`${scope}\0${kind}\0${key}`);
+    },
+  };
+
+  const fingerprints = {
+    "antigravity:local": { id: "antigravity:local", backend: "antigravity", environmentId: "local", executable: "agy.exe", installed: true },
+    "codex:local": { id: "codex:local", backend: "codex", environmentId: "local", executable: "codex.exe", installed: true },
+  };
+  const makeLoggedInAgy = () => ({
+    ok: true,
+    instanceId: "antigravity:local",
+    backend: "antigravity",
+    section: "general",
+    installed: true,
+    readOnly: false,
+    revision: "rev-agy-1",
+    preferenceRevision: "pref-agy-1",
+    connection: {
+      mode: "account",
+      authenticated: true,
+      email: "old-agy@example.com",
+      plan: "Pro",
+      canConfigureApi: false,
+      canLogin: true,
+      canLogout: true,
+    },
+    settings: {},
+  });
+  const makeCodexRecord = () => ({
+    ok: true,
+    instanceId: "codex:local",
+    backend: "codex",
+    section: "general",
+    installed: true,
+    readOnly: false,
+    revision: "rev-codex-1",
+    preferenceRevision: "pref-codex-1",
+    connection: { mode: "account", authenticated: true, email: "codex@example.com", plan: "Plus", canLogout: true },
+    settings: {},
+  });
+
+  let releaseLogout = null;
+  let blockAgyRead = false;
+  let agyReadStartedResolve = null;
+  let abortedInflightRead = false;
+  let logoutRequests = 0;
+  let nextAgyReadPayload = makeLoggedInAgy();
+
+  const adapter = instAdapterMod.createInstanceSettingsAdapter(
+    {
+      get: async () => {
+        throw new Error("unexpected GET");
+      },
+      post: async (apiPath, body, opts) => {
+        assert.equal(apiPath, "/api/settings/instance");
+        if (body.operation === "logout") {
+          logoutRequests += 1;
+          if (releaseLogout === "defer") {
+            return await new Promise(resolve => {
+              releaseLogout = resolve;
+            });
+          }
+          return { ok: true, message: "已退出 Antigravity 账号登录。" };
+        }
+        if (!body.operation || body.operation === "read") {
+          if (body.instanceId === "antigravity:local" && blockAgyRead && opts?.signal) {
+            agyReadStartedResolve?.();
+            agyReadStartedResolve = null;
+            return await new Promise((_resolve, reject) => {
+              opts.signal.addEventListener("abort", () => {
+                abortedInflightRead = true;
+                reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+              });
+            });
+          }
+          return body.instanceId === "codex:local" ? makeCodexRecord() : nextAgyReadPayload;
+        }
+        throw new Error(`unexpected op ${body.operation}`);
+      },
+    },
+    {
+      getScope: () => "scope-lp0701",
+      getEpoch: () => "epoch-1",
+      resolveInstance: id => fingerprints[id] ?? null,
+      readCache,
+    },
+  );
+
+  // 1) 适配器层：预热 Antigravity 与 Codex 的内存热缓存和 IDB 持久快照，并启动一笔在途读取
+  adapter.storeInstanceSettings("antigravity:local", "general", makeLoggedInAgy(), fingerprints["antigravity:local"]);
+  adapter.storeInstanceSettings("codex:local", "general", makeCodexRecord(), fingerprints["codex:local"]);
+  await new Promise(r => setImmediate(r));
+  assert.equal(adapter.peekInstanceSettings("antigravity:local", "general")?.value?.connection?.email, "old-agy@example.com");
+  assert.equal(persistedStore.size, 2, "退出前内存与持久化缓存均应存有两台实例快照");
+
+  blockAgyRead = true;
+  const agyReadStarted = new Promise(resolve => {
+    agyReadStartedResolve = resolve;
+  });
+  const inflightRead = adapter.readInstanceSettings("antigravity:local", "general", { force: true }).catch(err => err);
+  await agyReadStarted;
+  blockAgyRead = false;
+
+  await adapter.logoutInstance("antigravity:local");
+  const inflightErr = await inflightRead;
+  assert.equal(logoutRequests, 1);
+  assert.equal(abortedInflightRead, true, "logoutInstance 调用 purgeInstanceSettings 必须中止在途读取，防止迟到旧快照复活");
+  assert.equal(inflightErr?.name, "AbortError");
+  assert.equal(adapter.peekInstanceSettings("antigravity:local", "general"), null, "退出登录后 Antigravity 内存热缓存必须立即清空");
+  assert.equal(removeCalls.length, 1, "退出登录后必须调用持久缓存 remove 清除 Antigravity IDB 快照");
+  assert.equal(
+    [...persistedStore.keys()].some(k => k.includes("antigravity:local")),
+    false,
+    "IDB 持久缓存中不得残留已退出 Antigravity 实例的旧邮箱快照",
+  );
+  assert.equal(
+    adapter.peekInstanceSettings("codex:local", "general")?.value?.connection?.email,
+    "codex@example.com",
+    "清除 Antigravity 缓存不得误伤其他实例缓存",
+  );
+
+  // 切回 Antigravity 读取时不得再从 IDB 预水合旧邮箱
+  const hydratedHits = [];
+  nextAgyReadPayload = {
+    ...makeLoggedInAgy(),
+    connection: { mode: "account", authenticated: false, email: null, plan: null, canConfigureApi: false, canLogin: true, canLogout: false },
+  };
+  const freshAfterLogout = await adapter.readInstanceSettings("antigravity:local", "general", {
+    onHydratedSnapshot: hit => hydratedHits.push(hit),
+  });
+  assert.equal(hydratedHits.length, 0, "退出后切回 Antigravity 不得水合旧邮箱快照");
+  assert.equal(freshAfterLogout.connection?.authenticated, false);
+  assert.equal(freshAfterLogout.connection?.email, null);
+
+  // 2) UI 控制器层（useInstanceAuthController -> runInstanceLogoutFlow）：
+  //    场景 A：退出期间用户切换至 codex:local，仍须无条件清理缓存并硬失效模型目录，不污染新实例 UI；
+  //    场景 B：退出期间停留在当前 Antigravity 实例，立即落位未登录 signedOut 记录、重置明文态并强制刷新。
+  const authHarness = await createNodeTsxHarness("apps/elves-workspace/src/pages/settings/instances/InstanceIdentityRow.tsx", {
+    __exports: ["useInstanceAuthController", "DEFAULT_LOGIN_OP"],
+    maskAccountEmail,
+    toSettingsApiError: httpClientMod.toSettingsApiError,
+    showToast: () => {},
+  });
+  try {
+    const invalidatedCatalogs = [];
+    const recordChanges = [];
+    const refreshCalls = [];
+    let resetEmailRevealCount = 0;
+    let selectedId = "antigravity:local";
+    let record = makeLoggedInAgy();
+
+    const Host = () => {
+      const auth = authHarness.mod.useInstanceAuthController({
+        active: true,
+        suspended: false,
+        selectedId,
+        selectedLabel: selectedId === "antigravity:local" ? "Antigravity" : "Codex",
+        record,
+        busyFlags: { loading: false, detecting: false, saving: false, resettingMemories: false },
+        canOpenDesktopApi: true,
+        scope: "scope-lp0701",
+        instanceAdapter: adapter,
+        runtimeBridge: {
+          hostActions: {
+            invalidateModelCatalog: async (scope, opts) => {
+              invalidatedCatalogs.push({ scope, opts });
+            },
+          },
+        },
+        onRecordChange: next => {
+          record = next;
+          recordChanges.push(next);
+        },
+        onStatusMessage: () => {},
+        onResetEmailReveal: () => {
+          resetEmailRevealCount += 1;
+        },
+        onRequestRefresh: (id, opts) => {
+          refreshCalls.push({ id, opts });
+        },
+      });
+      return { type: Symbol.for("elves.test.LogoutHostLP0701"), props: { auth } };
+    };
+
+    // 场景 A：退出期间切到 codex:local
+    adapter.storeInstanceSettings("antigravity:local", "general", makeLoggedInAgy(), fingerprints["antigravity:local"]);
+    await new Promise(r => setImmediate(r));
+    assert.equal(adapter.peekInstanceSettings("antigravity:local", "general")?.value?.connection?.email, "old-agy@example.com");
+
+    let node = authHarness.render(Host, {});
+    node.props.auth.requestLogout("antigravity:local", "Antigravity", "antigravity");
+    node = authHarness.render(Host, {});
+    releaseLogout = "defer";
+    node.props.auth.dialogProps.onConfirmLogout();
+    await new Promise(r => setImmediate(r));
+
+    // 用户在退出请求飞行中切换到了其他实例 codex:local
+    selectedId = "codex:local";
+    record = makeCodexRecord();
+    authHarness.render(Host, {});
+
+    assert.equal(typeof releaseLogout, "function");
+    releaseLogout({ ok: true, message: "已退出 Antigravity 账号登录。" });
+    releaseLogout = null;
+    for (let i = 0; i < 6; i += 1) await new Promise(r => setImmediate(r));
+
+    assert.equal(adapter.peekInstanceSettings("antigravity:local", "general"), null, "切换其他实例后退出完成仍须无条件清除内存缓存");
+    assert.equal(
+      [...persistedStore.keys()].some(k => k.includes("antigravity:local")),
+      false,
+      "切换其他实例后退出完成仍须无条件清除 IDB 持久快照",
+    );
+    assert.deepEqual(
+      invalidatedCatalogs,
+      [{ scope: "scope-lp0701", opts: { mode: "hard", instanceId: "antigravity:local", notifySidePanes: true } }],
+      "切换其他实例后仍须按 scope + instanceId 硬失效模型目录并通知侧边窗格",
+    );
+    assert.equal(recordChanges.length, 0, "已切走实例时不得向当前新实例覆写未登录记录");
+    assert.equal(refreshCalls.length, 0, "已切走实例时不得误触发当前新实例刷新");
+    assert.equal(resetEmailRevealCount, 0);
+
+    // 场景 B：退出期间停留在 Antigravity 实例 -> 立即落位未登录记录防旧邮箱闪现并强制刷新
+    selectedId = "antigravity:local";
+    record = makeLoggedInAgy();
+    adapter.storeInstanceSettings("antigravity:local", "general", makeLoggedInAgy(), fingerprints["antigravity:local"]);
+    node = authHarness.render(Host, {});
+    node.props.auth.requestLogout("antigravity:local", "Antigravity", "antigravity");
+    node = authHarness.render(Host, {});
+    node.props.auth.dialogProps.onConfirmLogout();
+    for (let i = 0; i < 6; i += 1) await new Promise(r => setImmediate(r));
+
+    assert.equal(resetEmailRevealCount, 1, "当前实例退出成功后必须重置邮箱明文态");
+    assert.equal(recordChanges.length, 1, "当前实例退出成功后必须立即落位未登录记录");
+    assert.equal(recordChanges[0].connection.authenticated, false);
+    assert.equal(recordChanges[0].connection.email, null);
+    assert.equal(recordChanges[0].connection.plan, null);
+    assert.equal(recordChanges[0].connection.canLogout, false);
+    assert.equal(recordChanges[0].connection.canLogin, true);
+    assert.equal(recordChanges[0].connection.canConfigureApi, false);
+    assert.equal(refreshCalls.length, 1);
+    assert.equal(refreshCalls[0].id, "antigravity:local");
+    assert.equal(refreshCalls[0].opts.force, true);
+    assert.equal(refreshCalls[0].opts.keepRecord?.connection?.email, null);
+  } finally {
+    authHarness.unmount();
+    globalThis.window = origWindow;
+    globalThis.document = origDocument;
+  }
 });

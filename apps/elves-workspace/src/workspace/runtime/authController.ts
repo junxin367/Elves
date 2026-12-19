@@ -5,11 +5,16 @@
 // 4. 登出、远程 401 与授权变更统一清理 receiptStore / readerStore / threadLiveStore / sidebarStore / sessionStore 与 streamPacer，
 //    并按场景执行草稿保护（本机 401 保留草稿与未知回执，远程登出/401 清理私有输入）。
 
+import { isNetworkFailure } from "../../../../../assets/harness/channels.js";
 import { operationErrorState, receiptResultState } from "../../protocol/api";
+import { clearLiveThreadStores } from "../../protocol/conversation/live-store";
+import { getSessionLeaseOwners, releaseSessionLease } from "../../protocol/conversation/session-model";
+import { clearAllPaneAttachments, getAllRegisteredConversationPanes } from "../../protocol/core/pane-registry";
 import { setConnected as setCoreConnected, setSession as setCoreSession, setTransportConnected as setCoreTransportConnected } from "../../protocol/core/state";
 import { setAuthenticationRequired as setCoreAuthenticationRequired } from "../../protocol/session/connection-state";
 import type { ReceiptStoreHook, SidebarStoreHook, StreamPacerExternalStore, ThreadLiveStoreHook, ThreadQueueEdit, ThreadQueueMessage } from "../../stores";
 import { streamPacerExternalStore, useReceiptStore, useSessionStore, useSidebarStore, useThreadLiveStore } from "../../stores";
+import { clearStoredPendingReceipts } from "../../stores/receiptStore";
 import type { ReaderStoreHook } from "../reader/readerStore";
 import { useReaderStore } from "../reader/readerStore";
 import { validateReceiptEnvelope } from "./runtimeTransport";
@@ -21,11 +26,27 @@ export const LOGOUT_TIMEOUT_MS = 2_000;
 
 const LOCKED_MSG = "访问密钥连续输错超过3次，登录已锁定。请在本机客户端的远程会话页重新生成并保存密钥后再登录。";
 const REMOTE_CLIENT_ID_KEY = "elves-remote-login-client-id";
+// 按 6072e9be6 恢复（LP-0310）：旧位置 assets/harness/features/session/connection-state.js:15-32
+export const AUTH_REQUIRED_STORAGE_KEY = "elves-auth-required";
+// 按 6072e9be6 恢复（LP-0003）：旧位置 assets/harness/features/composer/draft-restore.js:112,181-192,203-212
+export const INPUT_OWNER_STORAGE_KEY = "elves-input-owner";
+export const LEGACY_FAILED_INPUTS_STORAGE_KEY = "elves-failed-inputs";
+const PRIVATE_SESSION_STORAGE_KEYS = [
+  INPUT_OWNER_STORAGE_KEY,
+  "elves-queue-edits",
+  "elves-question-receipts",
+  "elves-compact-pending",
+  "elves-goal-edit-pending",
+  LEGACY_FAILED_INPUTS_STORAGE_KEY,
+  "elves-thread-deletions",
+] as const;
 
 export interface SimpleStorageLike {
   readonly getItem: (key: string) => string | null;
   readonly setItem: (key: string, value: string) => void;
   readonly removeItem?: (key: string) => void;
+  readonly length?: number;
+  readonly key?: (index: number) => string | null;
 }
 
 export interface TransportRequestOptions {
@@ -34,6 +55,7 @@ export interface TransportRequestOptions {
   readonly resourcePriority?: "foreground" | "background";
   readonly isSidePanel?: boolean;
   readonly timeoutMs?: number;
+  readonly recoveryProbe?: boolean;
 }
 
 export interface ApiErrorLike extends Error {
@@ -117,8 +139,12 @@ export interface AuthControllerState {
   readonly readOnly: boolean;
   readonly loginLocked: boolean;
   readonly authenticated: boolean;
+  // 按 6072e9be6 恢复（LP-0310）：旧位置 assets/harness/features/session/connection-state.js:13-32
+  readonly initialAuthenticationRequired: boolean;
   readonly clientId: string;
   readonly errorMessage: string;
+  // 按 6072e9be6 恢复（LP-0673）：旧位置 assets/harness/features/session/login.js:246-248,400,424,453
+  readonly statusMessage: string;
   readonly wslIcon: string | null;
   readonly capabilities: Readonly<Record<string, boolean | undefined>>;
   readonly sessionSnapshot: SessionSnapshotPayload | null;
@@ -141,6 +167,7 @@ export interface AuthControllerOptions extends BaseRuntimeControllerOptions {
   readonly onSessionConnected?: (session: SessionSnapshotPayload, state: AuthControllerState, sameIdentity: boolean) => Promise<void> | void;
   readonly onAfterAuthReset?: (context: AuthResetContext) => void;
   readonly clientIdStorage?: SimpleStorageLike | null;
+  readonly sessionStorage?: SimpleStorageLike | null;
 }
 
 export type ResolvedRuntimeDeps = ReturnType<typeof resolveRuntimeStores>;
@@ -152,7 +179,22 @@ export function createIdempotencyKey(transport?: Pick<ConversationTransportDeps,
   return `elves-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+const NETWORK_CONNECTION_ERROR_MSG = "无法连接服务，请检查网络和远程访问地址后重试。";
+
+function isAuthNetworkFailure(error: unknown): boolean {
+  if (isNetworkFailure(error)) return true;
+  if (error && typeof error === "object" && "cause" in error) {
+    return isNetworkFailure((error as { readonly cause?: unknown }).cause);
+  }
+  return false;
+}
+
 export function toApiError(error: unknown, fallback = "操作失败"): ApiErrorLike {
+  // 按 6072e9be6 恢复（LP-0404）：旧位置 assets/harness/channels.js:57、features/session/login.js:445 & features/session/connection-state.js:57，
+  // 经 isNetworkFailure 统一判定网络失败并转为中文连接提示，绝不向登录页或连接恢复页透出英文 Failed to fetch。
+  if (isAuthNetworkFailure(error)) {
+    return Object.assign(new Error(NETWORK_CONNECTION_ERROR_MSG), { cause: error }) as ApiErrorLike;
+  }
   if (error instanceof Error) return error as ApiErrorLike;
   return new Error(typeof error === "string" && error.trim() ? error : fallback) as ApiErrorLike;
 }
@@ -353,8 +395,10 @@ class AuthControllerRuntime {
       readOnly: false,
       loginLocked: false,
       authenticated: false,
+      initialAuthenticationRequired: false,
       clientId: resolveRemoteClientId(this.deps.transport, options.clientIdStorage),
       errorMessage: "",
+      statusMessage: "",
       wslIcon: null,
       capabilities: {},
       sessionSnapshot: null,
@@ -362,6 +406,76 @@ class AuthControllerRuntime {
   }
 
   private isNativeClient = (): boolean => this.deps.transport.isElvesClient?.() === true;
+
+  private getSessionStorage(): SimpleStorageLike | null {
+    return resolveBrowserStorage("sessionStorage", this.options.sessionStorage);
+  }
+
+  // 用户要求本机客户端不出现远程密码页；历史 401 标记不能覆盖原生已经建立的本机授权。（LP-0310 按 6072e9be6 恢复）
+  setAuthenticationRequired = (required: boolean): boolean => {
+    const effective = Boolean(required) && !this.isNativeClient();
+    setCoreAuthenticationRequired(effective);
+    const storage = this.getSessionStorage();
+    try {
+      if (effective) storage?.setItem(AUTH_REQUIRED_STORAGE_KEY, "1");
+      else storage?.removeItem?.(AUTH_REQUIRED_STORAGE_KEY);
+    } catch {}
+    if (this.state.initialAuthenticationRequired !== effective) {
+      this.emit({ initialAuthenticationRequired: effective });
+    }
+    return effective;
+  };
+
+  // 按 6072e9be6 恢复（LP-0310）：旧位置 assets/harness/features/session/connection-state.js:15-24
+  restoreAuthenticationRequirement = (): boolean => {
+    // 用户要求本机客户端不出现远程密码页；历史 401 标记不能覆盖原生已经建立的本机授权。（LP-0310 按 6072e9be6 恢复）
+    if (this.isNativeClient()) {
+      this.setAuthenticationRequired(false);
+      return false;
+    }
+    let required = false;
+    const storage = this.getSessionStorage();
+    try {
+      required = storage?.getItem(AUTH_REQUIRED_STORAGE_KEY) === "1";
+    } catch {}
+    setCoreAuthenticationRequired(required);
+    if (this.state.initialAuthenticationRequired !== required) {
+      this.emit({ initialAuthenticationRequired: required });
+    }
+    return required;
+  };
+
+  private readInputOwner(): string {
+    const storage = this.getSessionStorage();
+    if (!storage) return "";
+    try {
+      const owner = storage.getItem(INPUT_OWNER_STORAGE_KEY);
+      return typeof owner === "string" ? owner : "";
+    } catch {
+      return "";
+    }
+  }
+
+  private writeInputOwner(scope: string): void {
+    const storage = this.getSessionStorage();
+    if (!storage || !scope) return;
+    try {
+      storage.setItem(INPUT_OWNER_STORAGE_KEY, scope);
+    } catch {}
+  }
+
+  private clearPrivateSessionStorageKeys(scope?: string): void {
+    const storage = this.getSessionStorage();
+    if (!storage || typeof storage.removeItem !== "function") return;
+    for (const key of PRIVATE_SESSION_STORAGE_KEYS) {
+      try {
+        storage.removeItem(key);
+      } catch {}
+    }
+    // 按 6072e9be6 恢复（LP-0319 C2-0949）：旧位置 assets/harness/features/conversation/receipt-context.js:13-36
+    // 显式登出或换授权时同步清除 elves-pending、历史 elves-pending:side:* 及 v1 待确认回执存储键。
+    clearStoredPendingReceipts(scope || null, storage);
+  }
 
   private emit(patch: Partial<AuthControllerState>): AuthControllerState {
     this.state = { ...this.state, ...patch };
@@ -403,7 +517,31 @@ class AuthControllerRuntime {
     const preserveDrafts = resetOpts.preserveDrafts === true;
     const clearPersistedDrafts = resetOpts.clearPersistedDrafts !== false && !preserveDrafts;
     const nextEpoch = Math.max(this.state.authEpoch, this.deps.receiptStore.getState().authEpoch, this.readerStore.getState().authEpoch) + 1;
-    const context: AuthResetContext = { reason, authEpoch: nextEpoch, previousScope: this.state.authScope, preserveDrafts };
+    // 按 6072e9be6 恢复（LP-0003）：旧位置 assets/harness/features/composer/draft-restore.js:109-113；
+    // 内存 authScope 为空时从 sessionStorage["elves-input-owner"] 回溯前一授权归属。
+    const previousScope = this.state.authScope || this.readInputOwner();
+    const context: AuthResetContext = { reason, authEpoch: nextEpoch, previousScope, preserveDrafts };
+
+    // 按 6072e9be6 恢复（LP-0113）：旧位置 scripts/conversation-pane-parity-lifecycle.test.mjs:401-480 & draft-restore.js:169-177；
+    // 重置前先收集全部活跃主/侧会话 threadId，确保清理阶段彻底撤销 protocol/session-model 租约且不残留 live-store。
+    const leasedThreadIds = new Set<string>();
+    const selectedIdBeforeReset = this.deps.sessionStore.getState().selectedThreadId;
+    if (selectedIdBeforeReset) leasedThreadIds.add(selectedIdBeforeReset);
+    for (const tid of Object.keys(this.deps.liveStore.getState().byThreadId)) {
+      if (tid) leasedThreadIds.add(tid);
+    }
+    for (const readerSession of Object.values(this.readerStore.getState().sessions)) {
+      for (const tab of readerSession?.tabs ?? []) {
+        if ((tab.kind === "side" || tab.kind === "subagent") && tab.threadId) {
+          leasedThreadIds.add(tab.threadId);
+        }
+      }
+    }
+    for (const pane of getAllRegisteredConversationPanes() as readonly { readonly threadId?: unknown }[]) {
+      if (typeof pane?.threadId === "string" && pane.threadId) {
+        leasedThreadIds.add(pane.threadId);
+      }
+    }
 
     if (preserveDrafts && this.options.onPreserveDrafts) {
       await Promise.resolve(this.options.onPreserveDrafts(context)).catch(() => {});
@@ -419,8 +557,9 @@ class AuthControllerRuntime {
     setCoreSession(null);
     setCoreConnected(false);
     setCoreTransportConnected(false);
-    if (reason === "unauthorized" && !this.isNativeClient()) {
-      setCoreAuthenticationRequired(true);
+    // 按 6072e9be6 恢复（LP-0730 / LP-0310）：旧位置 assets/harness/features/shell.js:703 & features/session/connection-state.js:25-32
+    if (reason === "unauthorized" || reason === "logout") {
+      this.setAuthenticationRequired(!this.isNativeClient());
     }
 
     this.emit({
@@ -429,19 +568,36 @@ class AuthControllerRuntime {
       authScope: "",
       readOnly: false,
       authenticated: false,
+      statusMessage: "",
       wslIcon: null,
       capabilities: {},
       sessionSnapshot: null,
     });
 
-    if (!preserveDrafts && this.options.onClearPrivateInputs) {
-      await Promise.resolve(this.options.onClearPrivateInputs({ persisted: clearPersistedDrafts, context })).catch(() => {});
+    if (!preserveDrafts) {
+      // 按 6072e9be6 恢复（LP-0003 / LP-0319 / LP-0113）：旧位置 assets/harness/features/composer/draft-restore.js:169-192；
+      // 切授权、登出或远程 401 时一并清除 sessionStorage 私有键、双面板内存附件、协议层 session-model 租约与 live-store。
+      this.clearPrivateSessionStorageKeys(previousScope);
+      if (previousScope) {
+        for (const tid of leasedThreadIds) {
+          for (const ownerId of getSessionLeaseOwners(previousScope, tid) as readonly string[]) {
+            releaseSessionLease(previousScope, tid, ownerId);
+          }
+        }
+      }
+      clearAllPaneAttachments();
+      clearLiveThreadStores();
+      if (this.options.onClearPrivateInputs) {
+        await Promise.resolve(this.options.onClearPrivateInputs({ persisted: clearPersistedDrafts, context }));
+      }
+      // 登出清理回调或销毁面板后再次确保 live-store 为空，防止敏感会话复活写回。（LP-0113 按 6072e9be6 恢复）
+      clearLiveThreadStores();
     }
     this.options.onAfterAuthReset?.(context);
     return nextEpoch;
   };
 
-  connectSession = async (signal?: AbortSignal): Promise<SessionSnapshotPayload> => {
+  connectSession = async (signal?: AbortSignal, opts?: { readonly recoveryProbe?: boolean }): Promise<SessionSnapshotPayload> => {
     // 手动探测与原生续签并发时，不能在 Cookie 写回前用旧身份另开一轮会话。
     if (this.renewing && this.inFlightNativeRecovery) {
       const session = await this.inFlightNativeRecovery;
@@ -449,31 +605,42 @@ class AuthControllerRuntime {
       if (!session) throw new DOMException("本机授权未恢复", "AbortError");
       return session;
     }
-    return this.readSession(signal);
+    // 按 6072e9be6 恢复（LP-0674）：旧位置 assets/harness/features/session/login.js:695-713；
+    // 连接恢复页点击「重新连接」须作为显式恢复探测越过首屏失败留下的线路退避，真实发出新 GET /api/session 请求。
+    const recoveryProbe = opts?.recoveryProbe === true || this.state.phase === "connection_error";
+    return this.readSession(signal, { recoveryProbe });
   };
 
-  private readSession = async (signal?: AbortSignal): Promise<SessionSnapshotPayload> => {
+  private readSession = async (signal?: AbortSignal, opts?: { readonly recoveryProbe?: boolean }): Promise<SessionSnapshotPayload> => {
     if (this.inFlightConnect) return this.inFlightConnect;
     let generation = this.requests.signal;
     const run = (async () => {
       if (!this.state.authenticated) this.deps.sessionStore.getState().syncFromCoreState({ connecting: true });
-      const latest = await this.deps.transport.requestJson<SessionSnapshotPayload>("/api/session", undefined, { signal });
+      const latest = await this.deps.transport.requestJson<SessionSnapshotPayload>("/api/session", undefined, {
+        signal,
+        ...(opts?.recoveryProbe ? { recoveryProbe: true } : {}),
+      });
       generation.throwIfAborted();
       signal?.throwIfAborted();
       const nextScope = buildSessionAuthScope(latest);
       if (!nextScope) throw new Error("服务端返回了无效的设备会话快照");
       const sameIdentity = this.state.authScope === nextScope && Number.isFinite(latest.device?.createdAtMs);
-      if (this.state.authScope && !sameIdentity) {
+      // 按 6072e9be6 恢复（LP-0003）：旧位置 assets/harness/features/composer/draft-restore.js:201-212；
+      // 刷新后若 sessionStorage["elves-input-owner"] 仍属于旧授权，必须强制隔离清理旧授权残留数据后再写入新 owner。
+      const storedOwner = this.readInputOwner();
+      const ownerChanged = Boolean(storedOwner && storedOwner !== nextScope);
+      if ((this.state.authScope && !sameIdentity) || ownerChanged) {
         // 直接复核也可能发现换设备，必须先让前一身份的 HTTP 结果和事件监听失效。
         if (!this.renewing) generation = this.rotateRequests();
         await this.resetAllStoresForAuthChange("auth-changed", { preserveDrafts: false, clearPersistedDrafts: false });
         generation.throwIfAborted();
       }
+      this.writeInputOwner(nextScope);
       const deviceId = latest.device?.id ?? "";
       this.renewing = false;
       const readOnly = latest.readOnly === true;
       setCoreSession(latest);
-      setCoreAuthenticationRequired(false);
+      this.setAuthenticationRequired(false);
       // /api/session 只确认设备身份，传输与实例在线状态由真实事件流握手后写入。
       this.deps.sessionStore.getState().syncFromCoreState({
         connecting: false,
@@ -490,6 +657,7 @@ class AuthControllerRuntime {
         loginLocked: false,
         authenticated: true,
         errorMessage: "",
+        statusMessage: "",
         // 按 v0.1.3 基线还原（UIP-0265）：保留 /api/session 返回的原生 WSL 彩色企鹅 PNG，供桌面与手机端 MCP/Skills 环境分组复用。
         wslIcon: typeof latest.wslIcon === "string" && latest.wslIcon.trim() ? latest.wslIcon : null,
         capabilities: latest.capabilities ?? {},
@@ -503,7 +671,19 @@ class AuthControllerRuntime {
     try {
       return await run;
     } catch (error) {
-      if (!generation.aborted) this.deps.sessionStore.getState().syncFromCoreState({ connecting: false, connected: false });
+      if (!generation.aborted) {
+        this.deps.sessionStore.getState().syncFromCoreState({ connecting: false, connected: false });
+        // 按 6072e9be6 恢复（LP-0674）：旧位置 assets/harness/features/session/login.js:704-708；
+        // 连接恢复页重试若返回 401 须立即清理并返回登录页，否则更新错误文案留在连接恢复页。
+        if (this.state.phase === "connection_error" && !this.isNativeClient()) {
+          const apiErr = toApiError(error, "无法连接服务，请检查网络和远程访问地址后重试。");
+          if (isDeviceUnauthorizedError(apiErr)) {
+            await this.handleUnauthorized(apiErr);
+          } else {
+            this.emit({ errorMessage: apiErr.message || "无法连接服务，请检查网络和远程访问地址后重试。" });
+          }
+        }
+      }
       throw error;
     } finally {
       if (this.inFlightConnect === run) this.inFlightConnect = null;
@@ -520,6 +700,7 @@ class AuthControllerRuntime {
         loginLocked: locked,
         phase: locked ? "locked" : this.state.authenticated ? "connected" : "unauthenticated",
         errorMessage: locked ? LOCKED_MSG : "",
+        statusMessage: "",
       });
       return { loginLocked: locked };
     } catch {
@@ -529,27 +710,32 @@ class AuthControllerRuntime {
     }
   };
 
+  // 按 6072e9be6 恢复（LP-0673）：旧位置 assets/harness/features/session/login.js:384-463
   loginWithAccessKey = async (rawKey: string, signal?: AbortSignal): Promise<SessionSnapshotPayload> => {
     if (this.isNativeClient()) return this.connectSession(signal);
     const trimmed = rawKey.trim();
     if (!this.state.authenticated && !ACCESS_KEY_PATTERN.test(trimmed)) {
       const msg = "访问密钥需为 8–256 个非空格 ASCII 字符。";
-      this.emit({ phase: "unauthenticated", errorMessage: msg });
+      this.emit({ phase: "unauthenticated", errorMessage: msg, statusMessage: "" });
       throw createLocalApiError(msg, 400);
     }
     if (this.state.loginLocked) {
-      this.emit({ phase: "locked", errorMessage: LOCKED_MSG });
+      this.emit({ phase: "locked", errorMessage: LOCKED_MSG, statusMessage: "" });
       throw createLocalApiError(LOCKED_MSG, 423);
     }
     const ctrl = new AbortController();
     this.activeControllers.add(ctrl);
     const { signal: timedSignal, cleanup } = withTimeoutSignal(signal ?? ctrl.signal, LOGIN_TIMEOUT_MS);
-    this.emit({ phase: "authenticating", errorMessage: "" });
+    this.emit({
+      phase: "authenticating",
+      errorMessage: "",
+      statusMessage: this.state.authenticated ? "密钥已验证，正在加载会话…" : "正在验证访问密钥…",
+    });
     try {
       if (!this.state.authenticated) {
         const clientKind = this.deps.transport.isAndroidContainer?.() ? "android-app" : "browser";
         await this.deps.transport.requestJson("/api/connect", { key: trimmed, clientId: this.state.clientId, clientKind }, { signal: timedSignal });
-        this.emit({ authenticated: true, loginLocked: false });
+        this.emit({ authenticated: true, loginLocked: false, statusMessage: "密钥已验证，正在加载会话…" });
       }
       return await this.connectSession(timedSignal);
     } catch (rawError) {
@@ -562,20 +748,37 @@ class AuthControllerRuntime {
   };
 
   private applyLoginError(error: ApiErrorLike, aborted: boolean): void {
-    if (error.code === 423 && !this.state.authenticated) {
-      this.emit({ phase: "locked", loginLocked: true, errorMessage: LOCKED_MSG });
+    const wasAuthenticated = this.state.authenticated;
+    if (error.code === 423 && !wasAuthenticated) {
+      this.emit({ phase: "locked", loginLocked: true, errorMessage: LOCKED_MSG, statusMessage: "" });
       return;
     }
     if (error.code === 401) {
       this.emit({
         phase: "unauthenticated",
         authenticated: false,
-        errorMessage: this.state.authenticated ? "授权未生效，请重新输入访问密钥。" : "访问密钥错误，请重试。",
+        errorMessage: wasAuthenticated ? "授权未生效，请重新输入访问密钥。" : "访问密钥错误，请重试。",
+        statusMessage: "",
       });
       return;
     }
-    const message = aborted ? "连接超时，请检查网络后重试。" : error.message || "连接失败，请稍后重试。";
-    this.emit({ phase: this.state.authenticated ? "connection_error" : "unauthenticated", errorMessage: message });
+    const invalid = !wasAuthenticated && error.code === 400;
+    // 按 6072e9be6 恢复（LP-0404）：旧位置 assets/harness/features/session/login.js:445，复用 channels.js::isNetworkFailure。
+    const isNetworkError = isAuthNetworkFailure(error) || error.code === 0 || /failed to fetch|networkerror|load failed/i.test(error.message || "");
+    const message = aborted
+      ? "连接超时，请检查网络后重试。"
+      : isNetworkError
+        ? NETWORK_CONNECTION_ERROR_MSG
+        : invalid
+          ? "访问密钥错误，请重试。"
+          : error.message || "连接失败，请稍后重试。";
+    // 按 6072e9be6 恢复（LP-0673）：旧位置 assets/harness/features/session/login.js:428-453；
+    // /api/connect 成功但 /api/session 失败时留在登录表单（phase 保持 unauthenticated，authenticated 保持 true），展示可重新加载提示。
+    this.emit({
+      phase: "unauthenticated",
+      errorMessage: message,
+      statusMessage: wasAuthenticated ? "密钥已验证，可重新加载，无需再次输入。" : "",
+    });
   }
 
   recoverNativeAuth = async (): Promise<SessionSnapshotPayload | null> => {
@@ -594,7 +797,9 @@ class AuthControllerRuntime {
         }
         await this.deps.transport.recoverNativeAuthentication();
         generation.throwIfAborted();
-        return await this.readSession();
+        // 按 6072e9be6 恢复（LP-0671）：旧位置 assets/harness/features/session/login.js:583-642；
+        // 本机连接恢复重试须携带 recoveryProbe 真实发起新 GET /api/session 请求，避免被首屏 503 退避阻断。
+        return await this.readSession(undefined, { recoveryProbe: true });
       } catch (rawError) {
         if (generation.aborted) return null;
         this.renewing = false;
@@ -618,7 +823,7 @@ class AuthControllerRuntime {
     }
     this.abortAllInFlight();
     await this.resetAllStoresForAuthChange("unauthorized", { preserveDrafts: false, clearPersistedDrafts: true });
-    this.emit({ phase: "unauthenticated", authenticated: false, errorMessage: "" });
+    this.emit({ phase: "unauthenticated", authenticated: false, errorMessage: "", statusMessage: "" });
     this.deps.transport.postPlatformMessage?.("auth-required");
     await this.checkLoginStatus();
   };
@@ -629,27 +834,48 @@ class AuthControllerRuntime {
     return this.connectSession(signal);
   };
 
-  logout = async (logoutOpts: { readonly preserveDrafts?: boolean } = {}): Promise<{ readonly revoked: boolean }> => {
-    this.abortAllInFlight();
-    const preserveDrafts = logoutOpts.preserveDrafts === true;
-    await this.resetAllStoresForAuthChange("logout", { preserveDrafts, clearPersistedDrafts: !preserveDrafts });
+  // 按 6072e9be6 恢复（LP-0730 / LP-0674）：旧位置 assets/harness/features/shell.js:687-709、features/session/login.js:714-753
+  logout = async (
+    logoutOpts: { readonly preserveDrafts?: boolean; readonly expectedDeviceId?: string; readonly allowOfflineFallback?: boolean } = {},
+  ): Promise<{ readonly revoked: boolean }> => {
+    if (logoutOpts.expectedDeviceId !== undefined && this.state.deviceId !== logoutOpts.expectedDeviceId) {
+      return { revoked: false };
+    }
     const { signal: timedSignal, cleanup } = withTimeoutSignal(undefined, LOGOUT_TIMEOUT_MS);
     let revoked = false;
     try {
       await this.deps.transport.requestJson("/api/logout", {}, { signal: timedSignal });
       revoked = true;
-    } catch {
-      // 断网时仍保证本地登出完成
+    } catch (error) {
+      if (!logoutOpts.allowOfflineFallback) throw error;
+      // 断网连接恢复页退出时仍完成本地清理，Android 通过 logged-out 桥清除授权 Cookie。
     } finally {
       cleanup();
     }
-    this.emit({ phase: "unauthenticated", authenticated: false, loginLocked: false, errorMessage: "" });
+    this.abortAllInFlight();
+    const preserveDrafts = logoutOpts.preserveDrafts === true;
+    await this.resetAllStoresForAuthChange("logout", { preserveDrafts, clearPersistedDrafts: !preserveDrafts });
+    this.emit({ phase: "unauthenticated", authenticated: false, loginLocked: false, errorMessage: "", statusMessage: "" });
     this.deps.transport.postPlatformMessage?.("logged-out");
     return { revoked };
   };
 
+  // 按 6072e9be6 恢复（LP-0674）：旧位置 assets/harness/features/session/login.js:664-670
+  showConnectionRecovery = (rawError?: unknown): void => {
+    this.abortAllInFlight();
+    const error = toApiError(rawError, "无法连接服务，请检查网络后重试。");
+    this.emit({ phase: "connection_error", errorMessage: error.message || "无法连接服务，请检查网络后重试。", statusMessage: "" });
+  };
+
   bootstrap = async (signal?: AbortSignal): Promise<AuthControllerState> => {
     const generation = this.requests.signal;
+    // 按 6072e9be6 恢复（LP-0310）：旧位置 assets/harness/app.js:91,121 & features/session/connection-state.js:15-32；
+    // 独立桌面客户端启动忽略并清除历史 elves-auth-required 标记；网页/Android 保留密码登录要求，直接进入未认证态而不先请求 /api/session。
+    if (this.restoreAuthenticationRequirement()) {
+      this.emit({ phase: "unauthenticated", authenticated: false, errorMessage: "", statusMessage: "" });
+      await this.checkLoginStatus(signal);
+      return this.state;
+    }
     this.emit({ phase: "checking", errorMessage: "" });
     try {
       await this.connectSession(signal);

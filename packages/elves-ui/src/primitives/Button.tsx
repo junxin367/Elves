@@ -108,12 +108,16 @@ export function Button({
   const isBlocked = disabled || loading;
 
   const handleClick = (event: MouseEvent<HTMLButtonElement>) => {
-    if (isBlocked) {
+    // 按 6072e9be6 恢复（LP-0801）：旧位置 assets/harness/ui/button.js:170
+    const domBusy = typeof event.currentTarget?.getAttribute === "function" && event.currentTarget.getAttribute("aria-busy") === "true";
+    if (isBlocked || isBusy || domBusy) {
       event.preventDefault();
       event.stopPropagation();
       return;
     }
-    onClick?.(event);
+    if (typeof onClick === "function") {
+      onClick(event);
+    }
   };
 
   return (

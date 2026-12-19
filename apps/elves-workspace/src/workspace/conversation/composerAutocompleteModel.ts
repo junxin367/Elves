@@ -1,6 +1,8 @@
 // `/` 斜杠命令/Skill 与 `@` 工作区文件补全、Esc 防复弹抑制、定时发送预设、提示词优化与额度窗口模型。
 // 零 DOM、零 React 依赖，可由 Node 单测直接导入。
 
+import { SLASH_COMMAND_ALIASES, canonicalSkillPathKey, scoreSlashCandidate } from "../../protocol/composer/composer-rules";
+import { queueCapability } from "../../protocol/session/capabilities";
 import type { ConversationBackend } from "./conversationCoreModel";
 
 /* ---------- 1. `/` 与 `@` 触发查询及 Esc 抑制（对齐 composer-rules.js & session-menu-controller.js） ---------- */
@@ -69,8 +71,8 @@ function normalizeSlashSpaces(text: string): string {
 /** 读取光标处的 `/` 补全查询（支持行首及已有文字/空白之后原位触发 `/`）。 */
 export function readSlashQuery(text: string, selectionStart: number, selectionEnd = selectionStart, minStart = 0): ActiveTriggerQuery | null {
   if (selectionStart !== selectionEnd) return null;
-  const cursor = Math.min(text.length, Math.max(0, Math.floor(selectionStart)));
-  const boundary = Math.min(cursor, Math.max(0, Math.floor(minStart)));
+  const cursor = Math.min(text.length, Math.max(0, Number.isFinite(selectionStart) ? Math.floor(selectionStart) : 0));
+  const boundary = Math.min(cursor, Math.max(0, Number.isFinite(minStart) ? Math.floor(minStart) : 0));
   const scanStart = Math.max(boundary, cursor - SLASH_QUERY_MAX_LENGTH - 2);
   const slice = normalizeSlashSpaces(text.slice(scanStart, cursor));
   const pattern = scanStart === boundary ? SLASH_QUERY_PATTERN_BOUNDARY : SLASH_QUERY_PATTERN_MID;
@@ -206,36 +208,337 @@ export function evaluateEscapedMenuSuppression(
   return { nextEntry, blocked: true };
 }
 
+export interface SelectedSkillIdentityLike {
+  readonly name?: string;
+  readonly path?: string;
+  readonly backend?: string;
+  readonly command?: string;
+}
+
+function slashSkillIdentityKey(item: SelectedSkillIdentityLike): string {
+  const pathKey = item.path ? String(canonicalSkillPathKey(item.path) || item.path).toLowerCase() : "";
+  if (pathKey) return `path:${pathKey}`;
+  const backend = String(item.backend ?? "")
+    .trim()
+    .toLowerCase();
+  const cmd = String(item.command ?? item.name ?? "")
+    .trim()
+    .toLowerCase();
+  return cmd ? `cmd:${backend}:${cmd}` : "";
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0534）：旧位置 assets/harness/features/composer/session-menu-controller.js:198-207。
+ * 判定排队编辑态是否阻断 `/` Skill 菜单：仅在 completeInput 且当前会话支持 queuedDraftEditing 时放开。
+ */
+export function isQueuedSkillBlocked(params: {
+  readonly editingQueued?: boolean | { readonly completeInput?: boolean } | null;
+  readonly completeInput?: boolean;
+  readonly threadId?: string | null;
+  readonly thread?: unknown;
+  readonly queuedDraftEditingSupported?: boolean;
+}): boolean {
+  // 用户要求取回后复用 Skill 输入；会话操作命令仍由各自可用条件控制，不能随菜单一起放开。（LP-0534 按 6072e9be6 恢复）
+  if (!params.editingQueued) return false;
+  const completeInput = typeof params.editingQueued === "object" ? params.editingQueued.completeInput === true : params.completeInput === true;
+  if (!completeInput) return true;
+  const supported =
+    params.queuedDraftEditingSupported !== undefined
+      ? params.queuedDraftEditingSupported
+      : Boolean(queueCapability("queuedDraftEditing", params.threadId ?? undefined, params.thread ?? null));
+  return !supported;
+}
+
+export interface BuildBuiltinSlashCommandItemsInput {
+  readonly creating?: boolean;
+  readonly isSidePane?: boolean;
+  readonly readOnly?: boolean;
+  readonly disabled?: boolean;
+  readonly canCompact?: boolean;
+  readonly compactionDisabled?: boolean;
+  readonly compactUsageText?: string;
+  readonly hasCompactHandler?: boolean;
+  readonly goalSupported?: boolean;
+  readonly goalMode?: boolean;
+  readonly goalDisabledReason?: string;
+  readonly scheduledAtMs?: number | null;
+  readonly hasGoalHandler?: boolean;
+  readonly promptOptimizationSupported?: boolean;
+  readonly promptOptimizationStatus?: string;
+  readonly hasPromptOptimizeHandler?: boolean;
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0247 / LP-0534）：旧位置 assets/harness/features/composer/session-menu-controller.js:900-945。
+ * 构造 `/` 菜单底部内置命令组（压缩 / 目标 / 提示词优化），提示词优化独立于 Claude 原生压缩或目标能力，服务未开启时以禁用态展示。
+ */
+export function buildBuiltinSlashCommandItems(params: BuildBuiltinSlashCommandItemsInput): SlashAutocompleteItem[] {
+  const {
+    creating = false,
+    readOnly = false,
+    disabled = false,
+    canCompact = false,
+    compactionDisabled = false,
+    compactUsageText = "",
+    hasCompactHandler = false,
+    goalSupported = false,
+    goalMode = false,
+    goalDisabledReason = "",
+    scheduledAtMs = null,
+    hasGoalHandler = false,
+    promptOptimizationSupported = false,
+    promptOptimizationStatus = "idle",
+    hasPromptOptimizeHandler = false,
+  } = params;
+  const commands: SlashAutocompleteItem[] = [];
+  if (canCompact) {
+    commands.push({
+      id: "compact",
+      kind: "command",
+      name: "压缩",
+      displayName: "压缩",
+      description: creating ? "开始会话后可用" : compactUsageText || "压缩当前上下文",
+      aliases: SLASH_COMMAND_ALIASES.compact,
+      disabled: Boolean(readOnly || disabled || creating || compactionDisabled || !hasCompactHandler),
+    });
+  }
+  // 用户要求临时侧边直接移除“目标”按钮，/ 菜单需同步隐藏；三端新建页均稳定展示禁用态“压缩”（除非实例明确不支持），Antigravity 目标入口按 ACP 动态能力探测开放。（LP-0085 按 6072e9be6 恢复）
+  if (goalSupported) {
+    commands.push({
+      id: "goal",
+      kind: "command",
+      name: "目标",
+      displayName: "目标",
+      description: goalDisabledReason || (goalMode ? "点击取消目标模式" : "设置要持续追求的目标"),
+      aliases: SLASH_COMMAND_ALIASES.goal,
+      disabled: Boolean(readOnly || disabled || scheduledAtMs || goalDisabledReason || !hasGoalHandler),
+    });
+  }
+  // 用户要求在 / 菜单提供提示词优化；独立优化服务不依赖 Claude 原生压缩或目标能力，服务未开启时以禁用态展示。（LP-0534 按 6072e9be6 恢复）
+  commands.push({
+    id: "promptOptimize",
+    kind: "command",
+    name: "提示词优化",
+    displayName: "提示词优化",
+    description: "使用已配置的模型改写当前输入",
+    aliases: SLASH_COMMAND_ALIASES.promptOptimize,
+    disabled: Boolean(readOnly || disabled || !promptOptimizationSupported || promptOptimizationStatus === "running" || !hasPromptOptimizeHandler),
+  });
+  return commands;
+}
+
+/** 按 6072e9be6 恢复（LP-0534）：旧位置 assets/harness/features/composer/session-menu-controller.js:948-960；钳制并跳过禁用项。 */
+export function clampEnabledAutocompleteIndex(
+  entries: readonly { readonly slashItem?: Pick<SlashAutocompleteItem, "disabled"> }[],
+  currentIndex: number,
+): number {
+  if (entries.length === 0) return 0;
+  if (currentIndex >= 0 && currentIndex < entries.length && entries[currentIndex]?.slashItem?.disabled !== true) {
+    return currentIndex;
+  }
+  const firstEnabled = entries.findIndex(entry => entry.slashItem?.disabled !== true);
+  return firstEnabled < 0 ? 0 : firstEnabled;
+}
+
+export function resolveNextEnabledAutocompleteIndex(
+  entries: readonly { readonly slashItem?: Pick<SlashAutocompleteItem, "disabled"> }[],
+  currentIndex: number,
+  delta: 1 | -1,
+): number {
+  if (entries.length === 0) return 0;
+  const enabledIndexes: number[] = [];
+  for (let i = 0; i < entries.length; i += 1) {
+    if (entries[i]?.slashItem?.disabled !== true) enabledIndexes.push(i);
+  }
+  if (enabledIndexes.length === 0) return clampEnabledAutocompleteIndex(entries, currentIndex);
+  const pos = enabledIndexes.indexOf(currentIndex);
+  if (pos < 0) return delta > 0 ? (enabledIndexes[0] ?? 0) : (enabledIndexes[enabledIndexes.length - 1] ?? 0);
+  return enabledIndexes[(pos + delta + enabledIndexes.length) % enabledIndexes.length] ?? 0;
+}
+
+// 按 6072e9be6 恢复（LP-0247）：从斜杠菜单同步触发「提示词优化」时，先把移除 `/query` 后的剩余正文写入一次性同步槽位，
+// 避免在 React 重渲染前由旧闭包读到残留 `/optimize` 的草稿正文。
+let pendingSlashPromptOptimizationText: string | null = null;
+
+export function setPendingSlashPromptOptimizationText(nextText: string | null): void {
+  pendingSlashPromptOptimizationText = nextText;
+}
+
+export function consumePendingSlashPromptOptimizationText(): string | null {
+  const value = pendingSlashPromptOptimizationText;
+  pendingSlashPromptOptimizationText = null;
+  return value;
+}
+
+export type FileMentionMenuPhase = "idle" | "no-project" | "loading" | "error" | "ready";
+
+/**
+ * 按 6072e9be6 恢复（LP-0530）：旧位置 assets/harness/features/composer/session-menu-controller.js:1436-1443。
+ * 生成 @ 文件/目录候选项无障碍标签（目录补尾斜杠 `/`；含 Git 变更时追加 `（变更 <status>）`）。
+ */
+export function resolveFileMentionOptionAccessibleLabel(
+  file: Pick<WorkspaceFileCandidate, "path" | "isDir" | "modified" | "changeStatus"> & { readonly changed?: boolean },
+): string {
+  const relPath = file.isDir ? (file.path.endsWith("/") ? file.path : `${file.path}/`) : file.path;
+  const rawStatus = typeof file.changeStatus === "string" ? file.changeStatus.trim() : "";
+  const status = rawStatus || (file.modified ? "M" : "");
+  const isChanged = Boolean((file.changed === true || file.modified === true || rawStatus) && status);
+  return `${file.isDir ? "目录" : "文件"} ${relPath}${isChanged ? `（变更 ${status}）` : ""}`;
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0530）：旧位置 assets/harness/features/composer/session-menu-controller.js:1419-1433。
+ * 统一裁决 @ 文件候选菜单展示阶段：no-project > error > loading（无列表时）> empty > ready。
+ */
+export function resolveFileMentionMenuDisplayState(params: {
+  readonly hasProject: boolean;
+  readonly filePhase?: FileMentionMenuPhase;
+  readonly fileErrorMessage: string;
+  readonly loadingFiles: boolean;
+  readonly fileCount: number;
+}): {
+  readonly phase: "no-project" | "error" | "loading" | "empty" | "ready";
+  readonly message: string;
+} {
+  if (!params.hasProject || params.filePhase === "no-project") {
+    return { phase: "no-project", message: "请先选择项目文件夹，再使用 @ 引用工作区文件" };
+  }
+  const trimmedErr = params.fileErrorMessage.trim();
+  if (params.filePhase === "error" || trimmedErr) {
+    return { phase: "error", message: trimmedErr || "读取工作区文件失败" };
+  }
+  if ((params.loadingFiles || params.filePhase === "loading") && params.fileCount === 0) {
+    return { phase: "loading", message: "正在搜索工作区文件…" };
+  }
+  if (params.fileCount === 0) {
+    return { phase: "empty", message: "没有匹配的工作区文件或目录" };
+  }
+  return { phase: "ready", message: "" };
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0210 / LP-0219 / LP-0220 / LP-0369）：旧位置 assets/harness/features/composer/session-menu-controller.js:1183-1202。
+ * Skill 读取失败与冷加载顶部提示均不隐藏底部内置命令组；有可用 Skill 缓存时后台静默更新绝不展示加载占位。
+ */
+export function resolveSlashMenuDisplayState(params: {
+  readonly isSlash: boolean;
+  readonly slashErrorMessage: string;
+  readonly loadingSkills: boolean;
+  readonly skillCount: number;
+  readonly commandCount: number;
+}): {
+  readonly phase: "error" | "loading" | "empty" | "ready";
+  readonly showTopError: boolean;
+  readonly showColdLoading: boolean;
+  readonly showEmpty: boolean;
+  readonly showFooter: boolean;
+} {
+  if (!params.isSlash) {
+    return { phase: "ready", showTopError: false, showColdLoading: false, showEmpty: false, showFooter: false };
+  }
+  const hasError = Boolean(params.slashErrorMessage.trim());
+  const showTopError = hasError && params.skillCount === 0;
+  const showColdLoading = !showTopError && params.loadingSkills && params.skillCount === 0;
+  const showEmpty = !showTopError && !showColdLoading && params.skillCount === 0 && params.commandCount === 0;
+  const showFooter = params.commandCount > 0;
+  const phase = showTopError ? "error" : showColdLoading ? "loading" : showEmpty ? "empty" : "ready";
+  return { phase, showTopError, showColdLoading, showEmpty, showFooter };
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0217）：旧位置 assets/harness/features/composer/session-menu-controller.js:1142,1150；
+ * 包含起止偏移与查词，确保正文中两处相同 `/open` 间光标跳转被识别为查询区段变化并重置高亮索引为 0。
+ */
+export function buildAutocompleteQuerySegmentKey(query: ActiveTriggerQuery | null): string {
+  if (!query) return "";
+  return `${query.trigger}:${query.start}:${query.end}:${String(query.raw ?? query.query ?? "").trim()}`;
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0217）：旧位置 scripts/harness-ui-state/17-history-edit-handoff.case.mjs:4024-4068；
+ * 异步 Skill 目录加载失败回调须校验授权 owner、面板 bindingEpoch 与最新目录可用态，防过期错误覆盖当前菜单。
+ */
+export function shouldAcceptAsyncSkillError(params: {
+  readonly startOwner: string;
+  readonly currentOwner: string;
+  readonly startEpoch: number;
+  readonly currentEpoch: number;
+  readonly catalogUsableNow: boolean;
+}): boolean {
+  return params.startOwner === params.currentOwner && params.startEpoch === params.currentEpoch && !params.catalogUsableNow;
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0529）：旧位置 assets/harness/features/composer/session-menu-controller.js:1144-1150,1204-1213。
+ * 同查询重绘保留列表与命令底栏 scrollTop；查询变化时归零并滚入高亮项；键盘移动高亮时将 activeNode 滚入视口（block: "nearest"）。
+ */
+export function syncAutocompleteMenuScroll(params: {
+  readonly queryChanged: boolean;
+  readonly activeChanged: boolean;
+  readonly listEl?: { scrollTop: number } | null;
+  readonly footerEl?: { scrollTop: number } | null;
+  readonly activeNode?: { scrollIntoView?: (options?: ScrollIntoViewOptions) => void } | null;
+  readonly prevListScrollTop?: number;
+  readonly prevFooterScrollTop?: number;
+}): void {
+  if (params.listEl) {
+    params.listEl.scrollTop = params.queryChanged ? 0 : (params.prevListScrollTop ?? params.listEl.scrollTop);
+  }
+  if (params.footerEl) {
+    params.footerEl.scrollTop = params.queryChanged ? 0 : (params.prevFooterScrollTop ?? params.footerEl.scrollTop);
+  }
+  if (params.queryChanged || params.activeChanged) {
+    params.activeNode?.scrollIntoView?.({ block: "nearest" });
+  }
+}
+
 /** 过滤并按相关度排序 `/` 补全候选项（Skill 列表在前，内置命令组固定保留在底部不与 Skill 混排）。 */
+// 按 6072e9be6 恢复（LP-0106 / LP-0534）：旧位置 assets/harness/features/composer/composer-rules.js:483 & session-menu-controller.js:873-898
+// 用户要求在已有文字或文件内容后面输入 / 时同样显示 Skill，并对齐 Codex App 支持多词空格、连写与 CamelHumps 匹配及组内按匹配分排序。（LP-0534 按 6072e9be6 恢复）
 export function filterSlashAutocompleteItems(
   items: readonly SlashAutocompleteItem[],
   rawQuery: string,
+  selectedSkills: readonly SelectedSkillIdentityLike[] = [],
 ): {
   readonly skills: SlashAutocompleteItem[];
   readonly commands: SlashAutocompleteItem[];
 } {
-  const q = normalizeSlashSpaces(rawQuery).trim().toLowerCase();
+  const q = normalizeSlashSpaces(rawQuery).trim();
+  const chosenKeys = new Set<string>();
+  const chosenNames = new Set<string>();
+  for (const selected of selectedSkills) {
+    const key = slashSkillIdentityKey(selected);
+    if (key) chosenKeys.add(key);
+    const nameKey = String(selected.command ?? selected.name ?? "")
+      .trim()
+      .toLowerCase();
+    if (nameKey && !selected.path) chosenNames.add(nameKey);
+  }
+  const isAlreadySelectedSkill = (item: SlashAutocompleteItem): boolean => {
+    if (item.kind !== "skill" || chosenKeys.size + chosenNames.size === 0) return false;
+    const key = slashSkillIdentityKey(item);
+    if (key && chosenKeys.has(key)) return true;
+    const nameKey = String(item.name ?? "")
+      .trim()
+      .toLowerCase();
+    return Boolean(nameKey && chosenNames.has(nameKey));
+  };
   const scoreItem = (item: SlashAutocompleteItem): number => {
     if (!q) return 1;
-    const names = [item.name, item.displayName ?? "", ...(item.aliases ?? [])].map(v => v.toLowerCase()).filter(Boolean);
-    let best = 0;
-    for (const name of names) {
-      if (name === q) best = Math.max(best, 5000);
-      else if (name.startsWith(q)) best = Math.max(best, 4000 - name.length);
-      else if (name.includes(q)) best = Math.max(best, 2500 - name.indexOf(q));
-    }
-    if (best > 0) return best;
-    const desc = (item.description ?? "").toLowerCase();
-    const idx = desc.indexOf(q);
-    return idx >= 0 ? 1000 - Math.min(idx, 500) : 0;
+    const commandAliases =
+      item.kind === "command" && Object.prototype.hasOwnProperty.call(SLASH_COMMAND_ALIASES, item.id)
+        ? SLASH_COMMAND_ALIASES[item.id as keyof typeof SLASH_COMMAND_ALIASES]
+        : [];
+    const names = [item.displayName ?? "", item.name, ...(item.aliases ?? []), ...commandAliases].filter(Boolean);
+    return Number(scoreSlashCandidate(q, { names, description: item.description ?? "" }) ?? 0);
   };
 
   const rank = (kind: "skill" | "command") =>
     items
-      .filter(item => item.kind === kind)
-      .map(item => ({ item, score: scoreItem(item) }))
+      .filter(item => item.kind === kind && !isAlreadySelectedSkill(item))
+      .map((item, order) => ({ item, order, score: scoreItem(item) }))
       .filter(entry => entry.score > 0)
-      .sort((a, b) => b.score - a.score)
+      .sort((a, b) => b.score - a.score || a.order - b.order)
       .map(entry => entry.item);
 
   return { skills: rank("skill"), commands: rank("command") };

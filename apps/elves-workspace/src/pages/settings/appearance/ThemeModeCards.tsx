@@ -22,12 +22,27 @@ const THEME_MODE_ITEMS: ReadonlyArray<{ readonly id: ThemeModeCardId; readonly l
 ];
 
 function formatAmbientLux(status: AndroidAmbientLightStatus): string {
-  // 用户要求：展示当前光照最多保留两位小数，不套用阈值 5～40 范围；无传感器读数时显示 "--"，绝不伪装成 0 lux。
+  // 用户要求展示当前光照：保留最多两位小数，不套用阈值的 5～40 范围；缺少读数时不伪装成 0 lux。（LP-0428 按 6072e9be6 恢复）
   const lux = status.lux;
   if (status.supported && typeof lux === "number" && Number.isFinite(lux) && lux >= 0) {
     return String(Number(lux.toFixed(2)));
   }
   return "--";
+}
+
+function readCachedAmbientLightStatus(bridge: SettingsRuntimeBridge, isAndroid: boolean): AndroidAmbientLightStatus {
+  if (!isAndroid || typeof bridge.appearance.getAmbientLightStatus !== "function") {
+    return { supported: false, lux: null };
+  }
+  const current = bridge.appearance.getAmbientLightStatus();
+  if (!current || typeof current !== "object") {
+    return { supported: false, lux: null };
+  }
+  return {
+    supported: Boolean(current.supported),
+    lux: typeof current.lux === "number" && Number.isFinite(current.lux) ? current.lux : null,
+    ...(current.sampleAgeMs !== undefined ? { sampleAgeMs: current.sampleAgeMs } : {}),
+  };
 }
 
 /**
@@ -37,10 +52,15 @@ function formatAmbientLux(status: AndroidAmbientLightStatus): string {
  */
 export function ThemeModeCards({ bridge, appearanceState, onAppearanceUpdated, className }: ThemeModeCardsProps) {
   const isAndroid = bridge.platform.isAndroidContainer;
-  const [ambientStatus, setAmbientStatus] = useState<AndroidAmbientLightStatus>({ supported: false, lux: null });
+  // 按 6072e9be6 恢复（LP-0428）：旧位置 assets/harness/features/appearance/apply.js:372-391；
+  // 挂载时立即读取已缓存的 ambientLightStatus，避免下次传感器推送前先闪显 "-- lux"。
+  const [ambientStatus, setAmbientStatus] = useState<AndroidAmbientLightStatus>(() => readCachedAmbientLightStatus(bridge, isAndroid));
 
   useEffect(() => {
     if (!isAndroid) return;
+    if (typeof bridge.appearance.getAmbientLightStatus === "function") {
+      setAmbientStatus(readCachedAmbientLightStatus(bridge, true));
+    }
     return bridge.appearance.subscribeAndroidAmbientLight(status => {
       setAmbientStatus(status);
     });
@@ -154,7 +174,8 @@ export function ThemeModeCards({ bridge, appearanceState, onAppearanceUpdated, c
         }
       />
 
-      {/* 用户要求：光照阈值设置仅在 Android App 自动模式下展示，PC 端与独立网页跟随系统颜色不渲染此行。 */}
+      {/* 用户要求光照阈值设置仅在 Android App 自动模式下显示；PC 端与独立 Harness 网页跟随系统颜色，不挂载此行。（LP-0428 按 6072e9be6 恢复） */}
+      {/* 用户要求设置行统一使用非交互 div 容器，避免点击左侧标题误触右侧滑块；无障碍名称由 input aria-label 提供。（LP-0428 按 6072e9be6 恢复） */}
       {showAndroidLuxRow ? (
         <SettingRow
           title="光照阈值"

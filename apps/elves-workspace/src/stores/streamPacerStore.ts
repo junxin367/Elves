@@ -4,7 +4,14 @@
 // 3. 兼容宿主 assets/harness/features/conversation/stream-pacer.js::registerStreamPacerListener 单向投影。
 
 import { useCallback, useSyncExternalStore } from "react";
-import { clearStreamPacer, registerStreamPacerListener, streamPacerRenderState, unregisterStreamPacerListener } from "../protocol/conversation/stream-pacer";
+import {
+  clearStreamPacer,
+  flushStreamPacer,
+  installStreamPacer,
+  registerStreamPacerListener,
+  streamPacerRenderState,
+  unregisterStreamPacerListener,
+} from "../protocol/conversation/stream-pacer";
 
 export type StreamPacerListener = () => void;
 
@@ -424,4 +431,71 @@ export function bindProtocolStreamPacer(options: Omit<BindHostStreamPacerOptions
 export function clearProtocolStreamPacerForThread(threadId: string, store: StreamPacerExternalStore = streamPacerExternalStore): number {
   if (threadId) clearStreamPacer({ keyPrefix: `${threadId}:` });
   return store.clearThreadPacerEntries(threadId);
+}
+
+export interface InstallWorkspaceStreamPacerOptions {
+  readonly store?: StreamPacerExternalStore;
+  readonly document?: Pick<Document, "hidden" | "addEventListener" | "removeEventListener"> | null;
+  readonly matchMedia?:
+    | ((query: string) => {
+        readonly matches: boolean;
+        readonly addEventListener?: (type: string, listener: () => void) => void;
+        readonly removeEventListener?: (type: string, listener: () => void) => void;
+        readonly addListener?: (listener: () => void) => void;
+        readonly removeListener?: (listener: () => void) => void;
+      })
+    | null;
+}
+
+// 按 6072e9be6 恢复（LP-0580）：旧位置 assets/harness/features/conversation/stream-pacer.js:149-166
+// 页面切到后台（visibilitychange -> hidden）或系统动态切换 prefers-reduced-motion: reduce 时立即落定全部流式尾字。
+export function installWorkspaceStreamPacer(options: InstallWorkspaceStreamPacerOptions = {}): () => void {
+  const store = options.store ?? streamPacerExternalStore;
+  const doc = options.document !== undefined ? options.document : typeof document !== "undefined" ? document : null;
+  const matchMediaFn =
+    options.matchMedia !== undefined ? options.matchMedia : typeof globalThis.matchMedia === "function" ? globalThis.matchMedia.bind(globalThis) : null;
+
+  installStreamPacer();
+  const unbindProtocol = bindProtocolStreamPacer({ store });
+  const flushAll = () => {
+    flushStreamPacer();
+    store.clearAllPacerEntries();
+  };
+
+  let disposed = false;
+  const onVisibilityChange = () => {
+    if (!disposed && doc?.hidden) flushAll();
+  };
+  if (doc && typeof doc.addEventListener === "function") {
+    doc.addEventListener("visibilitychange", onVisibilityChange);
+  }
+
+  let query: ReturnType<NonNullable<InstallWorkspaceStreamPacerOptions["matchMedia"]>> | null = null;
+  let motionCleanup: (() => void) | null = null;
+  if (typeof matchMediaFn === "function") {
+    query = matchMediaFn("(prefers-reduced-motion: reduce)");
+    if (query) {
+      const onMotionChange = () => {
+        if (!disposed && query?.matches) flushAll();
+      };
+      if (typeof query.addEventListener === "function") {
+        query.addEventListener("change", onMotionChange);
+        motionCleanup = () => query?.removeEventListener?.("change", onMotionChange);
+      } else if (typeof query.addListener === "function") {
+        query.addListener(onMotionChange);
+        motionCleanup = () => query?.removeListener?.(onMotionChange);
+      }
+    }
+  }
+
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    unbindProtocol();
+    if (doc && typeof doc.removeEventListener === "function") {
+      doc.removeEventListener("visibilitychange", onVisibilityChange);
+    }
+    motionCleanup?.();
+    motionCleanup = null;
+  };
 }

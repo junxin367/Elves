@@ -1,0 +1,363 @@
+import type { ConversationBackend, FileMentionChip, InlineQuoteChip, SkillChip } from "./conversationModel";
+import type { PromptEditorDocSnapshot } from "./PromptComposer";
+
+export {
+  type FileMentionInsertAvailability,
+  type FileMentionInsertInput,
+  type FileMentionInsertOptions,
+  type FileMentionInsertResult,
+  MAX_FILE_MENTIONS,
+  type PromptFileMentionHostContext,
+  attachProseMirrorContextMenuHooks,
+  detachProseMirrorContextMenuHooks,
+  formatFileMentionLimitError,
+  isFileMentionInsertAvailable,
+  prepareFileMentionInsertPayload,
+} from "./prosemirrorPromptExtra";
+
+export interface ProseMirrorExtractedSkill {
+  readonly name: string;
+  readonly path: string;
+  readonly displayName?: string;
+  readonly backend?: string;
+  readonly unresolved?: boolean;
+  readonly _offset?: number;
+  readonly _order?: number;
+}
+
+export interface ProseMirrorExtractedFileMention {
+  readonly path: string;
+  readonly isDir?: boolean;
+  readonly unresolved?: boolean;
+  readonly projectId?: string;
+  readonly _offset?: number;
+  readonly _order?: number;
+}
+
+export interface ProseMirrorExtractedInlineQuote {
+  readonly id: string;
+  readonly kind?: "message" | "code";
+  readonly text: string;
+  readonly role?: string;
+  readonly sourceMessageId?: string;
+  readonly sourceThreadId?: string;
+  readonly language?: string;
+  readonly _offset?: number;
+  readonly _order?: number;
+}
+
+export interface ProseMirrorExtractedState {
+  readonly text: string;
+  readonly skills: readonly ProseMirrorExtractedSkill[];
+  readonly fileMentions: readonly ProseMirrorExtractedFileMention[];
+  readonly inlineQuotes: readonly ProseMirrorExtractedInlineQuote[];
+  readonly hasGoal: boolean;
+  readonly scheduledAtMs: number | null;
+}
+
+export interface ProseMirrorSerializedClipboardRange {
+  readonly plain: string;
+  readonly html: string | null;
+  readonly plainOnly: boolean;
+}
+
+export interface ProseMirrorTransactionLike {
+  readonly doc?: unknown;
+  readonly mapping?: { readonly map: (pos: number, assoc?: number) => number };
+  replaceRange?: (from: number, to: number, slice: unknown) => ProseMirrorTransactionLike;
+  setSelection: (selection: unknown) => ProseMirrorTransactionLike;
+  setMeta: (key: string, value: unknown) => ProseMirrorTransactionLike;
+  scrollIntoView?: () => ProseMirrorTransactionLike;
+}
+
+export interface ProseMirrorEditorViewLike {
+  readonly state: {
+    readonly doc: unknown;
+    readonly selection: {
+      readonly from: number;
+      readonly to: number;
+      readonly empty: boolean;
+      readonly constructor?: { readonly create?: (doc: unknown, from: number, to?: number) => unknown };
+    };
+    readonly tr?: ProseMirrorTransactionLike;
+  };
+  readonly isDestroyed: boolean;
+  readonly composing?: boolean;
+  readonly hasFocus?: () => boolean;
+  readonly dispatch?: (tr: unknown) => void;
+  readonly focus: () => void;
+  readonly destroy: () => void;
+}
+
+export interface ProseMirrorPromptController {
+  readonly view: ProseMirrorEditorViewLike;
+  readonly isComposing?: () => boolean;
+  readonly getDisabled: () => boolean;
+  readonly setDisabled: (next: boolean) => void;
+  readonly syncEditable: () => void;
+  readonly resetState: (doc?: unknown, options?: { silent?: boolean }) => void;
+  readonly undo: () => boolean;
+  readonly redo: () => boolean;
+  readonly closeHistoryGroup: () => void;
+  readonly destroy: () => void;
+}
+
+export interface ProseMirrorPromptHooks {
+  readonly isReadOnly?: () => boolean;
+  readonly allowSkills?: () => boolean;
+  readonly allowedSkillBackend?: () => string;
+  readonly resolveProjectName?: (projectId: string) => string;
+  readonly getCurrentProjectId?: () => string;
+  readonly onDocChanged?: (info: {
+    readonly doc: unknown;
+    readonly state: unknown;
+    readonly extracted: ProseMirrorExtractedState;
+    readonly isHistoryStep: boolean;
+    readonly inputType: string;
+    readonly composing: boolean;
+    readonly syncSource: string;
+  }) => void;
+  readonly onSelectionChanged?: (info: { readonly state: unknown; readonly composing: boolean }) => void;
+  readonly onKeydown?: (view: ProseMirrorEditorViewLike, event: KeyboardEvent) => boolean | undefined;
+  readonly resolveEnterAction?: (event: KeyboardEvent) => "send" | "newline" | "ignore" | "none";
+  readonly onPaste?: (view: ProseMirrorEditorViewLike, event: ClipboardEvent) => boolean | undefined;
+  readonly onDrop?: (view: ProseMirrorEditorViewLike, event: DragEvent) => boolean | undefined;
+  readonly onUndoAtEmptyHistory?: () => void;
+  readonly onCompositionStart?: () => void;
+  readonly onCompositionEnd?: (event: CompositionEvent) => void;
+}
+
+export interface ProseMirrorPromptModule {
+  readonly mountProseMirrorPrompt: (prompt: HTMLElement, hooks?: ProseMirrorPromptHooks) => ProseMirrorPromptController;
+  readonly buildDocFromParts: (
+    text?: string,
+    skills?: ReadonlyArray<unknown>,
+    goalMode?: boolean,
+    scheduledAt?: number | null,
+    fileMentions?: ReadonlyArray<unknown>,
+    inlineQuotes?: ReadonlyArray<unknown>,
+  ) => unknown;
+  readonly extractStateFromDoc: (doc: unknown) => ProseMirrorExtractedState;
+  readonly docToPlainText?: (doc: unknown) => string;
+  readonly pmPosToPlainOffset?: (doc: unknown, targetPos: number) => number;
+  readonly insertPmSkillAtSlash: (
+    prompt: HTMLElement,
+    range: { pmFrom?: number; pmTo?: number; queryStart?: number; queryEnd?: number },
+    skill: unknown,
+  ) => { appendedSpace: boolean; caretPos: number } | null;
+  readonly insertPmFileMentionAtCaret: (prompt: HTMLElement, fileMention: unknown) => unknown;
+  readonly insertPmInlineQuoteAtCaret: (prompt: HTMLElement, rawQuote: unknown) => unknown;
+  readonly removePmInlineQuoteById: (prompt: HTMLElement, quoteId: string) => boolean;
+  readonly plainOffsetToPmPos?: (doc: unknown, targetOffset: number, afterTokens?: boolean) => number;
+  readonly clampInlinePos?: (doc: unknown, pos: number, bias?: number) => number;
+  readonly syncDomSelectionToView?: (view: ProseMirrorEditorViewLike, prompt: HTMLElement) => void;
+  readonly resolvePmDocRange?: (
+    prompt: HTMLElement,
+    rangeOverride?: unknown,
+    options?: { readonly requireNonCollapsed?: boolean },
+  ) => { readonly from: number; readonly to: number } | null;
+  readonly serializePmRangeForClipboard?: (
+    doc: unknown,
+    from: number,
+    to: number,
+    options?: { readonly includePlainOnly?: boolean },
+  ) => ProseMirrorSerializedClipboardRange | null;
+  readonly buildPlainTextSlice?: (text: string) => unknown;
+  readonly pastePmInlineMentions?: (
+    prompt: HTMLElement,
+    parsedInline: unknown,
+    knownById: Map<string, unknown>,
+    options?: { readonly rangeOverride?: unknown; readonly backend?: string },
+  ) => {
+    readonly handled?: boolean;
+    readonly skippedOnly?: boolean;
+    readonly duplicateCount?: number;
+    readonly overflowed?: boolean;
+    readonly skillOverflowed?: boolean;
+    readonly fileOverflowed?: boolean;
+    readonly quoteOverflowed?: boolean;
+  } | null;
+  readonly pastePmCodexSkills?: (
+    prompt: HTMLElement,
+    parsedSkills: unknown,
+    knownById: Map<string, unknown>,
+    options?: { readonly rangeOverride?: unknown },
+  ) => {
+    readonly handled?: boolean;
+    readonly skippedOnly?: boolean;
+    readonly duplicateCount?: number;
+    readonly overflowed?: boolean;
+  } | null;
+}
+
+export type ProseMirrorPromptModuleLoader = () => Promise<ProseMirrorPromptModule>;
+
+export interface ProseMirrorPromptBridgeOptions {
+  /** 可选直接注入宿主已加载的 prosemirror-prompt 模块，零异步延迟挂载且共享单一 promptSchema/promptViews */
+  readonly promptModule?: ProseMirrorPromptModule;
+  /** 可选自定义模块异步加载器（缺省经外部 ESM 动态加载 DEFAULT_PROSEMIRROR_PROMPT_MODULE_URL） */
+  readonly loadPromptModule?: ProseMirrorPromptModuleLoader;
+  /** 外部 ESM 运行时路径，默认 "/features/composer/prosemirror-prompt.js" */
+  readonly moduleUrl?: string;
+  /** 动态读取发送快捷键偏好（默认按 mountOptions.sendShortcut 或 "ctrl_enter"） */
+  readonly getSendShortcut?: () => "enter" | "ctrl_enter";
+  /** 可选项目名解析器，供同名文件芯片显示父目录/项目名消歧 */
+  readonly resolveProjectName?: (projectId: string) => string;
+  /** 可选当前项目 ID 解析器 */
+  readonly getCurrentProjectId?: () => string;
+  /** 可选透传键盘/选区/输入法/粘贴/拖放/空撤销钩子 */
+  readonly onKeydown?: ProseMirrorPromptHooks["onKeydown"];
+  readonly onSelectionChanged?: ProseMirrorPromptHooks["onSelectionChanged"];
+  readonly onCompositionStart?: ProseMirrorPromptHooks["onCompositionStart"];
+  readonly onCompositionEnd?: ProseMirrorPromptHooks["onCompositionEnd"];
+  readonly onPaste?: ProseMirrorPromptHooks["onPaste"];
+  readonly onDrop?: ProseMirrorPromptHooks["onDrop"];
+  readonly onUndoAtEmptyHistory?: ProseMirrorPromptHooks["onUndoAtEmptyHistory"];
+  /** 异步按需加载外部模块失败时的可选回调 */
+  readonly onLoadError?: (error: unknown) => void;
+}
+
+export interface PromptInputMetaRecord {
+  readonly inputType: string;
+  readonly isHistoryStep: boolean;
+  readonly syncSource: string;
+  readonly caretAtEnd: boolean;
+}
+
+export interface MountedProseMirrorRuntime {
+  readonly element: HTMLElement;
+  readonly getModule: () => ProseMirrorPromptModule | null;
+  readonly getController: () => ProseMirrorPromptController | null;
+  readonly isDestroyed: () => boolean;
+}
+
+export function isProseMirrorPromptModule(candidate: unknown): candidate is ProseMirrorPromptModule {
+  if (!candidate || typeof candidate !== "object") return false;
+  const mod = candidate as Partial<ProseMirrorPromptModule>;
+  return typeof mod.mountProseMirrorPrompt === "function" && typeof mod.buildDocFromParts === "function" && typeof mod.extractStateFromDoc === "function";
+}
+
+function normalizeBackendTag(value: unknown): ConversationBackend | "" {
+  return value === "codex" || value === "claude" || value === "antigravity" ? value : "";
+}
+
+export function normalizeExtractedSnapshot(extracted: ProseMirrorExtractedState): PromptEditorDocSnapshot {
+  const skills: SkillChip[] = (Array.isArray(extracted.skills) ? extracted.skills : []).map(item => ({
+    name: String(item.name || ""),
+    path: String(item.path || ""),
+    ...(item.displayName ? { displayName: String(item.displayName) } : {}),
+    ...(normalizeBackendTag(item.backend) ? { backend: normalizeBackendTag(item.backend) } : {}),
+    ...(item.unresolved === true || !item.path ? { unresolved: true } : {}),
+    ...(Number.isFinite(item._offset) ? { _offset: item._offset } : {}),
+    ...(Number.isFinite(item._order) ? { _order: item._order } : {}),
+  }));
+
+  const fileMentions: FileMentionChip[] = (Array.isArray(extracted.fileMentions) ? extracted.fileMentions : []).map(item => ({
+    path: String(item.path || ""),
+    ...(item.isDir === true ? { isDir: true } : {}),
+    ...(item.unresolved === true ? { unresolved: true } : {}),
+    ...(item.projectId ? { projectId: String(item.projectId) } : {}),
+    ...(Number.isFinite(item._offset) ? { _offset: item._offset } : {}),
+    ...(Number.isFinite(item._order) ? { _order: item._order } : {}),
+  }));
+
+  const inlineQuotes: InlineQuoteChip[] = (Array.isArray(extracted.inlineQuotes) ? extracted.inlineQuotes : []).map(item => ({
+    id: String(item.id || ""),
+    kind: item.kind === "code" ? "code" : "message",
+    text: String(item.text || ""),
+    ...(item.role ? { role: String(item.role) } : {}),
+    ...(item.sourceMessageId ? { sourceMessageId: String(item.sourceMessageId) } : {}),
+    ...(item.sourceThreadId ? { sourceThreadId: String(item.sourceThreadId) } : {}),
+    ...(item.language ? { language: String(item.language) } : {}),
+    ...(Number.isFinite(item._offset) ? { _offset: item._offset } : {}),
+    ...(Number.isFinite(item._order) ? { _order: item._order } : {}),
+  }));
+
+  return {
+    text: String(extracted.text ?? ""),
+    skills,
+    fileMentions,
+    inlineQuotes,
+    hasGoal: extracted.hasGoal === true,
+    scheduledAtMs:
+      typeof extracted.scheduledAtMs === "number" && Number.isFinite(extracted.scheduledAtMs) && extracted.scheduledAtMs > 0 ? extracted.scheduledAtMs : null,
+  };
+}
+
+export function resolveEnterBehavior(event: KeyboardEvent, shortcut: "enter" | "ctrl_enter"): "send" | "newline" | "ignore" {
+  if (event.key !== "Enter") return "ignore";
+  if (shortcut === "enter") {
+    if (!event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      return "send";
+    }
+    return "newline";
+  }
+  if ((event.ctrlKey || event.metaKey) && !event.altKey) {
+    return "send";
+  }
+  return "newline";
+}
+
+export function resolveBridgeOptions(
+  first?: ProseMirrorPromptModule | ProseMirrorPromptModuleLoader | ProseMirrorPromptBridgeOptions,
+  extraOptions?: Omit<ProseMirrorPromptBridgeOptions, "promptModule" | "loadPromptModule">,
+): ProseMirrorPromptBridgeOptions {
+  if (typeof first === "function") {
+    return { ...(extraOptions ?? {}), loadPromptModule: first };
+  }
+  if (isProseMirrorPromptModule(first)) {
+    return { ...(extraOptions ?? {}), promptModule: first };
+  }
+  return first ?? {};
+}
+
+/** 从 ProseMirror state 估算纯文本光标偏移量，供 `/` 与 `@` 实时补全查询与 textarea 保持一致行为。 */
+export function computePlainCaretOffsetFromPmState(state: unknown, fallbackLength: number): { readonly caretOffset: number; readonly empty: boolean } {
+  const pmState = state as {
+    readonly doc?: {
+      readonly content?: { readonly size?: number };
+      readonly textBetween?: (from: number, to: number, blockSeparator?: string, leafText?: string) => string;
+    };
+    readonly selection?: { readonly from?: number; readonly to?: number; readonly empty?: boolean };
+  } | null;
+  const from = pmState?.selection?.from;
+  const to = pmState?.selection?.to;
+  const empty = pmState?.selection?.empty !== false && from === to;
+  if (typeof from === "number" && pmState?.doc && typeof pmState.doc.textBetween === "function") {
+    const docSize = typeof pmState.doc.content?.size === "number" ? pmState.doc.content.size : from;
+    const clampedFrom = Math.max(0, Math.min(from, docSize));
+    // 原子芯片在 extractStateFromDoc 中不计入普通文本长度（通过 _offset 锚定），leafText 传空串保持纯文本偏移严格一致
+    const before = pmState.doc.textBetween(0, clampedFrom, "\n", "");
+    return { caretOffset: before.length, empty };
+  }
+  return { caretOffset: fallbackLength, empty };
+}
+
+/**
+ * 在实际编辑器节点（ProseMirror `[contenteditable="true"]` 或 `<textarea>`）上维护 W-30 组合框无障碍属性：
+ * 菜单展开时写入 `aria-autocomplete="list"`、`aria-controls`、`aria-expanded="true"` 与 `aria-activedescendant`；
+ * 菜单收起时清除 `aria-activedescendant` 与 `aria-controls` 并设 `aria-expanded="false"`。
+ */
+export function syncComposerAutocompleteAria(
+  editorElement: HTMLElement | null,
+  state: {
+    readonly expanded: boolean;
+    readonly menuId: string;
+    readonly activeOptionId: string | null;
+  },
+): void {
+  if (!editorElement || typeof editorElement.setAttribute !== "function") return;
+  editorElement.setAttribute("aria-autocomplete", "list");
+  editorElement.setAttribute("aria-expanded", state.expanded ? "true" : "false");
+  if (state.expanded) {
+    editorElement.setAttribute("aria-controls", state.menuId);
+    if (state.activeOptionId) {
+      editorElement.setAttribute("aria-activedescendant", state.activeOptionId);
+    } else {
+      editorElement.removeAttribute("aria-activedescendant");
+    }
+  } else {
+    editorElement.removeAttribute("aria-controls");
+    editorElement.removeAttribute("aria-activedescendant");
+  }
+}

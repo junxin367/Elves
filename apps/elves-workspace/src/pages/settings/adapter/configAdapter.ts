@@ -100,6 +100,7 @@ export interface InstancePermissionsResult {
 export interface SavePermissionsInput {
   instanceId: string;
   expectedRevision: string;
+  expectedBackend?: ExtensionBackend;
   settings: Record<string, string>;
 }
 
@@ -127,6 +128,26 @@ export interface ConfigReadOptions {
   signal?: AbortSignal;
 }
 
+export type SettingsCacheCategory = "permissions" | "instructions" | "naming-models" | "naming-info" | "prompt-opt-info";
+
+const VALID_SETTINGS_CACHE_CATEGORIES = new Set<string>(["permissions", "instructions", "naming-models", "naming-info", "prompt-opt-info"]);
+
+// 按 6072e9be6 恢复（LP-0700）：旧位置 features/settings/instance-settings-cache.js:297-299
+export function assertValidSettingsCacheCategory(name: string): SettingsCacheCategory {
+  if (!VALID_SETTINGS_CACHE_CATEGORIES.has(name)) {
+    throw new Error("设置缓存分类无效");
+  }
+  return name as SettingsCacheCategory;
+}
+
+export interface SharedSettingsCacheChangeEvent {
+  instance?: boolean;
+  instanceId?: string;
+  instructionsChanged?: boolean;
+  epoch?: string;
+  instanceRevision?: number;
+}
+
 export interface SettingsConfigAdapter {
   readPermissions: (instanceId: string, options?: ConfigReadOptions) => Promise<InstancePermissionsResult>;
   savePermissions: (input: SavePermissionsInput, signal?: AbortSignal) => Promise<InstancePermissionsResult>;
@@ -135,27 +156,47 @@ export interface SettingsConfigAdapter {
   peekPermissions: (instanceId: string) => { value: InstancePermissionsResult; fresh: boolean; blocked: boolean } | null;
   peekInstructions: (instanceId: string) => { value: InstanceInstructionsResult; fresh: boolean; blocked: boolean } | null;
   invalidateInstance: (instanceId?: string) => void;
+  handleSharedSettingsChange: (change: SharedSettingsCacheChangeEvent) => void;
   clearCache: () => void;
+  dispose?: () => void;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 }
 
-function normalizeBackend(value: unknown): ExtensionBackend {
-  return value === "claude" || value === "antigravity" ? value : "codex";
+// 按 6072e9be6 恢复（LP-0756）：旧位置 assets/harness/permissions.js:290-297,402-403；严格校验 backend，禁止静默兜底掩盖错配。
+function parseStrictBackend(value: unknown): ExtensionBackend | null {
+  return value === "codex" || value === "claude" || value === "antigravity" ? value : null;
 }
 
-function parsePermissionsResponse(raw: unknown, instanceId: string): InstancePermissionsResult {
+function parsePermissionsResponse(
+  raw: unknown,
+  instanceId: string,
+  options: { mode?: "read" | "save"; expectedBackend?: ExtensionBackend } = {},
+): InstancePermissionsResult {
+  const mode = options.mode ?? "read";
   const root = asRecord(raw);
   const settings = asRecord(root.settings);
-  if (root.instanceId !== instanceId || typeof root.revision !== "string" || typeof root.path !== "string" || !root.settings || Array.isArray(root.settings)) {
+  const backend = parseStrictBackend(root.backend);
+  const hasValidSettings = Boolean(root.settings && typeof root.settings === "object" && !Array.isArray(root.settings));
+  const invalidBackend = backend === null || (options.expectedBackend !== undefined && backend !== options.expectedBackend);
+
+  if (mode === "save") {
+    if (root.instanceId !== instanceId || typeof root.revision !== "string" || !hasValidSettings || invalidBackend) {
+      throw new Error("保存结果尚未确认，请重新读取实例权限。");
+    }
+  } else if (root.instanceId !== instanceId || typeof root.revision !== "string" || typeof root.path !== "string" || !hasValidSettings || invalidBackend) {
     throw new Error("实例权限读取结果不匹配，请重新读取。");
   }
+  if (backend === null) {
+    throw new Error(mode === "save" ? "保存结果尚未确认，请重新读取实例权限。" : "实例权限读取结果不匹配，请重新读取。");
+  }
+
   return {
     instanceId,
-    backend: normalizeBackend(root.backend),
-    path: root.path,
+    backend,
+    path: typeof root.path === "string" ? root.path : "",
     revision: root.revision,
     readOnly: Boolean(root.readOnly),
     supportedModes: Array.isArray(root.supportedModes) ? root.supportedModes.filter((m): m is string => typeof m === "string") : undefined,
@@ -192,63 +233,132 @@ interface ConfigCacheEntry<T> {
   blocked: boolean;
 }
 
-export function createSettingsConfigAdapter(client: SettingsHttpClient, options: { getScopeKey?: () => string } = {}): SettingsConfigAdapter {
+interface ConfigInflightEntry<T> {
+  force: boolean;
+  controller: AbortController;
+  promise: Promise<T>;
+}
+
+function abortInflightMap<T>(map: Map<string, ConfigInflightEntry<T>>, instanceId?: string): void {
+  if (!instanceId) {
+    for (const req of map.values()) req.controller.abort();
+    map.clear();
+    return;
+  }
+  const req = map.get(instanceId);
+  if (req) {
+    req.controller.abort();
+    map.delete(instanceId);
+  }
+}
+
+export interface CreateSettingsConfigAdapterOptions {
+  getScopeKey?: () => string;
+  subscribeSharedSettings?: (listener: (change: SharedSettingsCacheChangeEvent) => void) => () => void;
+}
+
+export function createSettingsConfigAdapter(client: SettingsHttpClient, options: CreateSettingsConfigAdapterOptions = {}): SettingsConfigAdapter {
   const getScopeKey = options.getScopeKey ?? (() => "default");
   let activeScope = "";
   const permCache = new Map<string, ConfigCacheEntry<InstancePermissionsResult>>();
-  const permInflight = new Map<string, Promise<InstancePermissionsResult>>();
+  const permInflight = new Map<string, ConfigInflightEntry<InstancePermissionsResult>>();
   const instCache = new Map<string, ConfigCacheEntry<InstanceInstructionsResult>>();
-  const instInflight = new Map<string, Promise<InstanceInstructionsResult>>();
+  const instInflight = new Map<string, ConfigInflightEntry<InstanceInstructionsResult>>();
 
+  // 按 6072e9be6 恢复（LP-0700）：旧位置 features/settings/instance-settings-cache.js:103-109,242-276,394-416
   const ensureScope = () => {
     const scope = getScopeKey();
     if (scope !== activeScope) {
       activeScope = scope;
+      abortInflightMap(permInflight);
+      abortInflightMap(instInflight);
       permCache.clear();
-      permInflight.clear();
       instCache.clear();
-      instInflight.clear();
     }
     return scope;
   };
 
-  return {
-    readPermissions: async (instanceId, reqOpts = {}) => {
-      const scope = ensureScope();
-      const force = Boolean(reqOpts.force);
-      if (!force) {
-        const cached = permCache.get(instanceId);
-        if (cached && !cached.blocked && Date.now() - cached.loadedAt < CACHE_TTL_MS) {
-          return cached.value;
-        }
-        const inflight = permInflight.get(instanceId);
-        if (inflight) return inflight;
+  const readCachedEntry = <T>(
+    cacheMap: Map<string, ConfigCacheEntry<T>>,
+    inflightMap: Map<string, ConfigInflightEntry<T>>,
+    endpoint: string,
+    instanceId: string,
+    reqOpts: ConfigReadOptions,
+    parse: (raw: unknown, id: string) => T,
+  ): Promise<T> => {
+    const scope = ensureScope();
+    const force = Boolean(reqOpts.force);
+    const existingInflight = inflightMap.get(instanceId);
+    if (existingInflight && !existingInflight.controller.signal.aborted && (!force || existingInflight.force)) {
+      return existingInflight.promise;
+    }
+    if (!force) {
+      const cached = cacheMap.get(instanceId);
+      if (cached && !cached.blocked && Date.now() - cached.loadedAt < CACHE_TTL_MS) {
+        return Promise.resolve(cached.value);
       }
-      const task = client
-        .post("/api/settings/permissions", { instanceId }, { signal: reqOpts.signal, resourcePriority: reqOpts.background ? "background" : "foreground" })
-        .then(raw => {
-          const parsed = parsePermissionsResponse(raw, instanceId);
-          if (getScopeKey() === scope) {
-            permCache.set(instanceId, { value: parsed, loadedAt: Date.now(), blocked: false });
-          }
-          return parsed;
-        })
-        .catch(error => {
-          const existing = permCache.get(instanceId);
+    }
+    existingInflight?.controller.abort();
+    const controller = new AbortController();
+    const onCallerAbort = () => controller.abort();
+    if (reqOpts.signal) {
+      if (reqOpts.signal.aborted) controller.abort();
+      else reqOpts.signal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+    const req: ConfigInflightEntry<T> = { force, controller, promise: null as unknown as Promise<T> };
+    inflightMap.set(instanceId, req);
+    req.promise = client
+      .post(endpoint, { instanceId }, { signal: controller.signal, resourcePriority: reqOpts.background ? "background" : "foreground" })
+      .then(raw => {
+        if (controller.signal.aborted || getScopeKey() !== scope || inflightMap.get(instanceId) !== req) {
+          throw new DOMException("实例设置读取已失效", "AbortError");
+        }
+        const parsed = parse(raw, instanceId);
+        cacheMap.set(instanceId, { value: parsed, loadedAt: Date.now(), blocked: false });
+        return parsed;
+      })
+      .catch(error => {
+        if (inflightMap.get(instanceId) === req && !controller.signal.aborted) {
+          const existing = cacheMap.get(instanceId);
           if (existing) existing.blocked = true;
-          throw error;
-        })
-        .finally(() => {
-          if (permInflight.get(instanceId) === task) permInflight.delete(instanceId);
-        });
-      permInflight.set(instanceId, task);
-      return task;
-    },
+        }
+        throw error;
+      })
+      .finally(() => {
+        if (reqOpts.signal) reqOpts.signal.removeEventListener("abort", onCallerAbort);
+        if (inflightMap.get(instanceId) === req) inflightMap.delete(instanceId);
+      });
+    return req.promise;
+  };
+
+  const markCacheBlocked = <T>(cacheMap: Map<string, ConfigCacheEntry<T>>, inflightMap: Map<string, ConfigInflightEntry<T>>, instanceId?: string) => {
+    abortInflightMap(inflightMap, instanceId);
+    if (!instanceId) {
+      for (const entry of cacheMap.values()) entry.blocked = true;
+      return;
+    }
+    const entry = cacheMap.get(instanceId);
+    if (entry) entry.blocked = true;
+  };
+
+  const handleSharedSettingsChange = (change: SharedSettingsCacheChangeEvent) => {
+    if (!change?.instance) return;
+    ensureScope();
+    markCacheBlocked(permCache, permInflight, change.instanceId);
+    if (change.instructionsChanged !== false) {
+      markCacheBlocked(instCache, instInflight, change.instanceId);
+    }
+  };
+
+  const unsubscribeShared = options.subscribeSharedSettings?.(handleSharedSettingsChange);
+
+  return {
+    readPermissions: (instanceId, reqOpts = {}) =>
+      readCachedEntry(permCache, permInflight, "/api/settings/permissions", instanceId, reqOpts, parsePermissionsResponse),
 
     savePermissions: async (input, signal) => {
       const scope = ensureScope();
-      const existing = permCache.get(input.instanceId);
-      if (existing) existing.blocked = true;
+      markCacheBlocked(permCache, permInflight, input.instanceId);
       const raw = await client.post(
         "/api/settings/permissions",
         {
@@ -259,7 +369,7 @@ export function createSettingsConfigAdapter(client: SettingsHttpClient, options:
         },
         { signal },
       );
-      const parsed = parsePermissionsResponse(raw, input.instanceId);
+      const parsed = parsePermissionsResponse(raw, input.instanceId, { mode: "save", expectedBackend: input.expectedBackend });
       for (const [key, value] of Object.entries(input.settings)) {
         const actual = typeof parsed.settings[key] === "string" ? parsed.settings[key] : "";
         const aliasMatch = key === "permissionMode" && (actual === "manual" || actual === "default") && (value === "manual" || value === "default");
@@ -268,47 +378,18 @@ export function createSettingsConfigAdapter(client: SettingsHttpClient, options:
         }
       }
       if (getScopeKey() === scope) {
+        abortInflightMap(permInflight, input.instanceId);
         permCache.set(input.instanceId, { value: parsed, loadedAt: Date.now(), blocked: false });
       }
       return parsed;
     },
 
-    readInstructions: async (instanceId, reqOpts = {}) => {
-      const scope = ensureScope();
-      const force = Boolean(reqOpts.force);
-      if (!force) {
-        const cached = instCache.get(instanceId);
-        if (cached && !cached.blocked && Date.now() - cached.loadedAt < CACHE_TTL_MS) {
-          return cached.value;
-        }
-        const inflight = instInflight.get(instanceId);
-        if (inflight) return inflight;
-      }
-      const task = client
-        .post("/api/settings/instructions", { instanceId }, { signal: reqOpts.signal, resourcePriority: reqOpts.background ? "background" : "foreground" })
-        .then(raw => {
-          const parsed = parseInstructionsResponse(raw, instanceId);
-          if (getScopeKey() === scope) {
-            instCache.set(instanceId, { value: parsed, loadedAt: Date.now(), blocked: false });
-          }
-          return parsed;
-        })
-        .catch(error => {
-          const existing = instCache.get(instanceId);
-          if (existing) existing.blocked = true;
-          throw error;
-        })
-        .finally(() => {
-          if (instInflight.get(instanceId) === task) instInflight.delete(instanceId);
-        });
-      instInflight.set(instanceId, task);
-      return task;
-    },
+    readInstructions: (instanceId, reqOpts = {}) =>
+      readCachedEntry(instCache, instInflight, "/api/settings/instructions", instanceId, reqOpts, parseInstructionsResponse),
 
     saveInstructions: async (input, signal) => {
       const scope = ensureScope();
-      const existing = instCache.get(input.instanceId);
-      if (existing) existing.blocked = true;
+      markCacheBlocked(instCache, instInflight, input.instanceId);
       const normalizedTarget = normalizeInstructionText(input.content);
       const raw = await client.post(
         "/api/settings/instructions",
@@ -324,6 +405,7 @@ export function createSettingsConfigAdapter(client: SettingsHttpClient, options:
         throw new Error("保存结果无法确认，请重新读取。");
       }
       if (getScopeKey() === scope) {
+        abortInflightMap(instInflight, input.instanceId);
         instCache.set(input.instanceId, { value: parsed, loadedAt: Date.now(), blocked: false });
       }
       return parsed;
@@ -345,22 +427,21 @@ export function createSettingsConfigAdapter(client: SettingsHttpClient, options:
 
     invalidateInstance: instanceId => {
       ensureScope();
-      if (!instanceId) {
-        for (const entry of permCache.values()) entry.blocked = true;
-        for (const entry of instCache.values()) entry.blocked = true;
-        return;
-      }
-      const p = permCache.get(instanceId);
-      if (p) p.blocked = true;
-      const i = instCache.get(instanceId);
-      if (i) i.blocked = true;
+      markCacheBlocked(permCache, permInflight, instanceId);
+      markCacheBlocked(instCache, instInflight, instanceId);
     },
 
+    handleSharedSettingsChange,
+
     clearCache: () => {
+      abortInflightMap(permInflight);
+      abortInflightMap(instInflight);
       permCache.clear();
-      permInflight.clear();
       instCache.clear();
-      instInflight.clear();
+    },
+
+    dispose: () => {
+      unsubscribeShared?.();
     },
   };
 }

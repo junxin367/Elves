@@ -1,13 +1,19 @@
+import { formatByteSize } from "../../../../../assets/harness/format.js";
 import {
+  HTML_PREVIEW_MAX_BYTES,
   READER_DEFAULT_WIDTH,
   READER_PANEL_WIDTH_STORAGE_KEY,
   buildTabDedupeKey,
   clampReaderWidth,
   deriveTabTitle,
+  displayWorkspaceName,
+  displayWorkspacePath,
+  isHtmlFilePath,
   isMarkdownFilePath,
   isValidReaderThreadId,
   normalizeReaderPath,
   normalizeScopeKey,
+  resolveFilePreviewKind,
   sanitizeOptionalId,
 } from "./readerModels";
 import type {
@@ -15,9 +21,12 @@ import type {
   HtmlPreviewLeaseRevokeReason,
   OpenReaderTabInput,
   OpenReaderTabResult,
+  ReaderFileContent,
+  ReaderFileEntry,
   ReaderFileViewMode,
   ReaderHtmlPreviewContent,
   ReaderSessionState,
+  ReaderSideSessionData,
   ReaderStoreState,
   ReaderTab,
   ReaderTabKind,
@@ -38,8 +47,22 @@ export function sanitizeNonNegativeNumber(value: number | undefined, fallback = 
   return Math.round(value * 100) / 100;
 }
 
+// 按 6072e9be6 恢复（LP-0764）：旧位置 assets/harness/session-files.js:1836-1840，记录用户在文件页手动切换的预览/源码偏好，避免被行号临时源码覆盖。
+const manualViewModePreferences = new Map<string, ReaderFileViewMode>();
+
+export function markTabManualViewModePreference(tabId: string, mode: ReaderFileViewMode): void {
+  if (!tabId) return;
+  manualViewModePreferences.set(tabId, mode);
+}
+
+export function consumeTabManualViewModePreference(tabId: string): ReaderFileViewMode | null {
+  const mode = manualViewModePreferences.get(tabId) ?? null;
+  if (mode !== null) manualViewModePreferences.delete(tabId);
+  return mode;
+}
+
 export function sanitizeLineNumber(line: number | null | undefined): number | null {
-  if (typeof line !== "number" || !Number.isInteger(line) || line < 1) return null;
+  if (typeof line !== "number" || !Number.isSafeInteger(line) || line < 1) return null;
   return line;
 }
 
@@ -317,8 +340,43 @@ export function upsertSessionTab(
   if (existingIndex >= 0) {
     const prevTab = existingSession.tabs[existingIndex] as ReaderTab;
     const nextLine = input.line !== undefined ? sanitizeLineNumber(input.line) : prevTab.line;
-    const nextViewMode: ReaderFileViewMode =
-      input.viewMode !== undefined ? input.viewMode : nextLine !== null && isMarkdownFilePath(normalizedPath) ? "source" : prevTab.viewMode;
+    // OPT-018：标签页/独立预览窗打开 Markdown（以及本机桌面端 HTML）默认以预览模式展示；仅显式正整数行号或用户手动切换偏好才进入源码。（LP-0764 按 6072e9be6 恢复）
+    let effectivePreferred: boolean | null = prevTab.preferredSourceMode ?? null;
+    let nextViewMode: ReaderFileViewMode;
+    let nextPreviewScrollTop = prevTab.previewScrollTop ?? 0;
+    let nextScrollTop = prevTab.scrollTop;
+    if (input.kind === "file") {
+      const manualPref = consumeTabManualViewModePreference(prevTab.id);
+      if (manualPref !== null) {
+        effectivePreferred = manualPref === "source";
+      } else if (input.preferredSourceMode !== undefined) {
+        effectivePreferred = input.preferredSourceMode;
+      } else if (input.viewMode !== undefined) {
+        effectivePreferred = input.viewMode === "source";
+      } else if (prevTab.computedViewMode !== undefined && prevTab.viewMode !== prevTab.computedViewMode) {
+        effectivePreferred = prevTab.viewMode === "source";
+      }
+      const effectivePath = prevTab.fileData?.path || normalizedPath;
+      nextViewMode =
+        input.viewMode !== undefined
+          ? input.viewMode
+          : nextLine !== null
+            ? "source"
+            : effectivePreferred !== null
+              ? effectivePreferred
+                ? "source"
+                : "preview"
+              : isMarkdownFilePath(effectivePath)
+                ? "preview"
+                : "source";
+      if (prevTab.viewMode === "preview" && nextLine !== null && nextViewMode === "source") {
+        nextPreviewScrollTop = prevTab.scrollTop;
+      } else if (prevTab.line !== null && prevTab.viewMode === "source" && nextLine === null && nextViewMode === "preview") {
+        nextScrollTop = prevTab.previewScrollTop ?? 0;
+      }
+    } else {
+      nextViewMode = input.viewMode !== undefined ? input.viewMode : prevTab.viewMode;
+    }
     const prevLease = prevTab.htmlPreviewData?.leaseId?.trim();
     const nextLease = input.htmlPreviewData?.leaseId?.trim();
     const replacedHtmlPreview =
@@ -329,7 +387,11 @@ export function upsertSessionTab(
       ...(input.kind === "files" && input.path !== undefined ? { path: normalizedPath } : {}),
       title: input.kind === "task" ? "任务详情" : input.title !== undefined ? deriveTabTitle(input.kind, normalizedPath, input.title) : prevTab.title,
       line: nextLine,
+      scrollTop: nextScrollTop,
       viewMode: nextViewMode,
+      preferredSourceMode: effectivePreferred,
+      computedViewMode: nextViewMode,
+      previewScrollTop: nextPreviewScrollTop,
       wrapLines: input.wrapLines ?? prevTab.wrapLines,
       showLineNumbers: input.showLineNumbers ?? prevTab.showLineNumbers,
       spreadsheetLayout: input.spreadsheetLayout ?? prevTab.spreadsheetLayout,
@@ -375,8 +437,22 @@ export function upsertSessionTab(
   }
 
   const sanitizedLine = sanitizeLineNumber(input.line);
+  // OPT-018：标签页/独立预览窗打开 Markdown（以及本机桌面端 HTML）默认以预览模式展示；仅显式正整数行号或用户手动切换偏好才进入源码。（LP-0764 按 6072e9be6 恢复）
+  const initialPreferredSourceMode: boolean | null =
+    input.preferredSourceMode !== undefined ? input.preferredSourceMode : input.viewMode !== undefined ? input.viewMode === "source" : null;
   const defaultViewMode: ReaderFileViewMode =
-    input.viewMode ?? (input.kind === "file" && isMarkdownFilePath(normalizedPath) && sanitizedLine === null ? "preview" : "source");
+    input.viewMode ??
+    (input.kind === "file"
+      ? sanitizedLine !== null
+        ? "source"
+        : initialPreferredSourceMode !== null
+          ? initialPreferredSourceMode
+            ? "source"
+            : "preview"
+          : isMarkdownFilePath(normalizedPath)
+            ? "preview"
+            : "source"
+      : "source");
 
   // 用户要求 PC 只在外层标签显示“任务详情”，原生长名称保留在详情和标签提示，不挤压关闭按钮；
   // 原“任务记录”统一改名为“后台任务”，并新增“子智能体”列表标签页。
@@ -401,6 +477,9 @@ export function upsertSessionTab(
     line: sanitizedLine,
     scrollTop: 0,
     viewMode: defaultViewMode,
+    preferredSourceMode: initialPreferredSourceMode,
+    computedViewMode: defaultViewMode,
+    previewScrollTop: 0,
     wrapLines: input.wrapLines ?? false,
     showLineNumbers: input.showLineNumbers ?? true,
     spreadsheetLayout: input.spreadsheetLayout ?? "compact",
@@ -529,4 +608,251 @@ export function writeStoredPreferredWidth(storage: ReaderWidthStorageLike | null
   } catch {
     // 忽略无痕/受限环境配额异常
   }
+}
+
+// 按 6072e9be6 恢复（LP-0765）：旧位置 assets/harness/session-files.js:2004，计算目录直接预览的父目录路径。
+export function getParentDirectoryPath(rawPath: string | null | undefined): string {
+  const normalized = String(rawPath ?? "")
+    .replaceAll("\\", "/")
+    .replace(/\/+$/u, "");
+  if (!normalized || normalized === "/") return "";
+  const idx = normalized.lastIndexOf("/");
+  if (idx <= 0) return "";
+  return normalized.slice(0, idx);
+}
+
+// 按 6072e9be6 恢复（LP-0765）：旧位置 assets/harness/session-files.js:1997-2000，按响应真实根目录解析目录条目目标路径。
+export function resolveDirectoryPreviewTarget(relativePath: string, root?: string): string {
+  if (!root) return relativePath;
+  return root.endsWith("/") || root.endsWith("\\") ? `${root}${relativePath}` : `${root}/${relativePath}`;
+}
+
+export function sortDirectoryPreviewEntries(entries: ReadonlyArray<ReaderFileEntry> | null | undefined): ReaderFileEntry[] {
+  return [...(entries ?? [])].sort((a, b) =>
+    a.isDirectory !== b.isDirectory ? (a.isDirectory ? -1 : 1) : a.name.localeCompare(b.name, "zh-Hans-CN", { numeric: true }),
+  );
+}
+
+// 按 6072e9be6 恢复（LP-0764）：旧位置 assets/harness/session-files.js:1864,1939，按后端规范路径推导文件详情页头与预览状态元数据。
+export function deriveFileDetailViewMeta(tab: ReaderTab, fileData: ReaderFileContent | null | undefined, allowHtmlPreview: boolean) {
+  const effectivePath = fileData?.path || tab.path;
+  const previewKind = resolveFilePreviewKind(effectivePath, fileData);
+  const isMarkdown = isMarkdownFilePath(effectivePath);
+  const isHtml = allowHtmlPreview && isHtmlFilePath(effectivePath);
+  const htmlSizeBytes = fileData?.totalBytes ?? fileData?.size ?? 0;
+  const isOversizedHtml = isHtmlFilePath(effectivePath) && htmlSizeBytes > HTML_PREVIEW_MAX_BYTES;
+  const isTextLike = previewKind === "text" || previewKind === "text-window" || previewKind === "markdown";
+  const showMarkdownPreview = previewKind === "markdown" && tab.viewMode === "preview";
+  const displayPath = displayWorkspacePath(tab.path || tab.title);
+  const displayBaseName = displayWorkspaceName((tab.path || tab.title || "").split(/[\\/]/).filter(Boolean).at(-1) || tab.title || "文件");
+  const fileSizeBytes = typeof fileData?.totalBytes === "number" ? fileData.totalBytes : typeof fileData?.size === "number" ? fileData.size : null;
+  const fileSizeLabel = fileSizeBytes !== null ? formatByteSize(fileSizeBytes) : "";
+  return {
+    effectivePath,
+    previewKind,
+    isMarkdown,
+    isHtml,
+    isOversizedHtml,
+    isTextLike,
+    showMarkdownPreview,
+    displayPath,
+    displayBaseName,
+    fileSizeLabel,
+  };
+}
+
+export interface PendingTextWindowScrollComp {
+  readonly tabId: string;
+  readonly prevScrollHeight: number;
+  readonly prevScrollTop: number;
+  readonly prevStart: number;
+  readonly prevEnd: number;
+  readonly direction: "prev" | "next";
+}
+
+export function computeTextWindowScrollCompensation(
+  pending: PendingTextWindowScrollComp | null,
+  tabId: string,
+  curStart: number,
+  curEnd: number,
+  scrollHeight: number,
+): { readonly consumed: boolean; readonly nextScrollTop: number | null } {
+  if (!pending || pending.tabId !== tabId) return { consumed: false, nextScrollTop: null };
+  if (curStart === pending.prevStart && curEnd === pending.prevEnd) return { consumed: false, nextScrollTop: null };
+  if (curStart !== pending.prevStart) {
+    const deltaHeight = scrollHeight - pending.prevScrollHeight;
+    if (deltaHeight !== 0) {
+      return { consumed: true, nextScrollTop: Math.max(0, pending.prevScrollTop + deltaHeight) };
+    }
+  }
+  return { consumed: true, nextScrollTop: null };
+}
+
+export function computeTextWindowAutoLoadDirection(
+  el: { readonly scrollHeight: number; readonly scrollTop: number; readonly clientHeight: number },
+  windowNav: { readonly enabled: boolean; readonly canNext: boolean; readonly canPrev: boolean },
+  thresholdPx: number,
+): "prev" | "next" | null {
+  if (!windowNav.enabled || el.scrollHeight <= el.clientHeight) return null;
+  const remainingBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+  if (remainingBottom <= thresholdPx && windowNav.canNext) return "next";
+  if (el.scrollTop <= thresholdPx && windowNav.canPrev) return "prev";
+  return null;
+}
+
+export function evaluateSecondLineCollapse(scrollTop: number, lastTop: number, thresholdPx: number): boolean | null {
+  const delta = scrollTop - lastTop;
+  if (delta >= thresholdPx) return true;
+  if (delta <= -thresholdPx || scrollTop <= 4) return false;
+  return null;
+}
+
+export function shouldAutoPositionTextWindowTail(
+  visible: boolean,
+  windowNav: { readonly canPrev: boolean; readonly canNext: boolean },
+  tab: Pick<ReaderTab, "id" | "scrollTop" | "line">,
+  el: { readonly scrollHeight: number; readonly clientHeight: number },
+  positionedTabs: ReadonlySet<string>,
+): boolean {
+  return (
+    visible && windowNav.canPrev && !windowNav.canNext && tab.scrollTop === 0 && !tab.line && !positionedTabs.has(tab.id) && el.scrollHeight > el.clientHeight
+  );
+}
+
+export function advanceShortViewportAutofill(
+  current: { readonly tabId: string; readonly count: number; readonly lastEnd: number },
+  tabId: string,
+  windowEnd: number,
+  maxAutofills: number,
+): { readonly tabId: string; readonly count: number; readonly lastEnd: number } | null {
+  const base = current.tabId === tabId ? current : { tabId, count: 0, lastEnd: -1 };
+  if (base.count >= maxAutofills || base.lastEnd === windowEnd) return null;
+  return { tabId, count: base.count + 1, lastEnd: windowEnd };
+}
+
+export function createPendingWindowScrollComp(
+  tabId: string,
+  el: { readonly scrollHeight: number; readonly scrollTop: number } | null,
+  windowNav: { readonly start: number; readonly end: number },
+  direction: "prev" | "next",
+): PendingTextWindowScrollComp | null {
+  if (!el) return null;
+  return {
+    tabId,
+    prevScrollHeight: el.scrollHeight,
+    prevScrollTop: el.scrollTop,
+    prevStart: windowNav.start,
+    prevEnd: windowNav.end,
+    direction,
+  };
+}
+
+// 按 6072e9be6 恢复（LP-0268）：多仓库各仓库与分区折叠状态持久化（旧位置 assets/harness/session-tools/changes-protocol.js:76,206-217）。
+const CHANGES_COLLAPSED_STORAGE_PREFIX = "elves_changes_collapsed:";
+const changesCollapsedCache = new Map<string, Readonly<Record<string, boolean>>>();
+
+export function buildChangesGroupKey(repository: string | undefined, section: string): string {
+  const repo = normalizeReaderPath(repository);
+  return repo ? JSON.stringify([repo, section]) : section;
+}
+
+function sanitizeChangesCollapsedMap(raw: unknown): Readonly<Record<string, boolean>> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const result: Record<string, boolean> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(raw)) {
+    if (count >= 768) break;
+    if (k.length <= 32768 && v === true) {
+      result[k] = true;
+      count += 1;
+    }
+  }
+  return result;
+}
+
+export function readChangesCollapsedState(scopeKey: string): Readonly<Record<string, boolean>> {
+  const key = String(scopeKey || "").trim();
+  if (!key) return {};
+  const cached = changesCollapsedCache.get(key);
+  if (cached) return cached;
+  try {
+    const raw = globalThis.localStorage?.getItem(`${CHANGES_COLLAPSED_STORAGE_PREFIX}${key}`);
+    if (raw) {
+      const parsed = sanitizeChangesCollapsedMap(JSON.parse(raw));
+      changesCollapsedCache.set(key, parsed);
+      return parsed;
+    }
+  } catch {
+    return {};
+  }
+  return {};
+}
+
+export function writeChangesCollapsedState(scopeKey: string, collapsed: Readonly<Record<string, boolean>>): void {
+  const key = String(scopeKey || "").trim();
+  if (!key) return;
+  const sanitized = sanitizeChangesCollapsedMap(collapsed);
+  changesCollapsedCache.set(key, sanitized);
+  try {
+    globalThis.localStorage?.setItem(`${CHANGES_COLLAPSED_STORAGE_PREFIX}${key}`, JSON.stringify(sanitized));
+  } catch {}
+}
+
+/** 按 6072e9be6 恢复（LP-0774）：旧位置 assets/harness/session-tools/changes-pages.js:89-96,123-130。 */
+export function resolveMobileReaderBackLabel(layer: "list" | "detail", activeTabKind?: string | null): string {
+  if (layer === "list") return "返回会话";
+  switch (activeTabKind) {
+    case "diff":
+      return "返回变更列表";
+    case "file":
+    case "html-preview":
+      return "返回文件列表";
+    case "subagent":
+      return "返回子智能体列表";
+    case "task":
+      return "返回后台任务列表";
+    default:
+      return "返回";
+  }
+}
+
+/** 按 6072e9be6 恢复（LP-0308）：旧位置 scripts/workspace-tabs.test.mjs:7171-7195，挂起垫底态不误显移动端引用返回条。 */
+export function shouldShowMobileReaderQuoteDock(options: {
+  readonly open: boolean;
+  readonly suspended: boolean;
+  readonly collectedQuoteCount: number;
+  readonly hasSelectionCandidate: boolean;
+}): boolean {
+  return Boolean(options.open && !options.suspended && !options.hasSelectionCandidate && options.collectedQuoteCount > 0);
+}
+
+function shallowEqualRecordValues(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object" || Array.isArray(a) || Array.isArray(b)) return false;
+  const aRec = a as Record<string, unknown>;
+  const bRec = b as Record<string, unknown>;
+  const aKeys = Object.keys(aRec);
+  const bKeys = Object.keys(bRec);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const key of aKeys) {
+    if (!Object.prototype.hasOwnProperty.call(bRec, key)) return false;
+    if (!Object.is(aRec[key], bRec[key])) return false;
+  }
+  return true;
+}
+
+/** 按 6072e9be6 恢复（LP-0023 / LP-0684）：比较侧边标签数据浅相等，值未变化时早退阻断 React #185 无限重渲染。 */
+export function shallowEqualSideSessionData(prev: ReaderSideSessionData, next: ReaderSideSessionData): boolean {
+  if (Object.is(prev, next)) return true;
+  const prevRec = prev as unknown as Record<string, unknown>;
+  const nextRec = next as unknown as Record<string, unknown>;
+  const keys = new Set([...Object.keys(prevRec), ...Object.keys(nextRec)]);
+  for (const key of keys) {
+    const a = prevRec[key];
+    const b = nextRec[key];
+    if (Object.is(a, b)) continue;
+    if ((key === "displayStatus" || key === "scheduledMessageSummary") && shallowEqualRecordValues(a, b)) continue;
+    return false;
+  }
+  return true;
 }

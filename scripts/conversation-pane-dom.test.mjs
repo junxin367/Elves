@@ -10,9 +10,10 @@
 // 8. VirtualizedTranscript + ConversationPane 虚拟切片、空态 4:6 舞台、250ms 滚轮保护、DETACHED 抑制已读、压缩横幅与多面板同屏隔离。
 import "./harness-test-safety.mjs";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import test from "node:test";
+import test, { after, before, describe } from "node:test";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { build } from "vite";
@@ -30,10 +31,20 @@ const VIRTUAL_ENTRY_CODE = `
 import "@/styles/workspace-app.css";
 import React, { useCallback, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { TooltipProvider } from "@elves/ui";
+import { Button, DateTimePicker, TooltipProvider } from "@elves/ui";
+import { createComposerCatalogController } from "@/workspace/runtime/composerCatalogController";
+import { readModelCatalogForInstance } from "@/protocol/composer/model-catalog";
+import { dispatchOpenSideSession } from "@/workspace/runtime/sidePresenceManager";
+import { resolveComposerReasoningEffortOptions } from "@/workspace/conversation/composerModel";
+import { handleDesktopReaderEscape } from "@/workspace/reader/readerInteractionModels";
+import { createComposerController } from "@/workspace/runtime/composerController";
+import { createApprovalController } from "@/workspace/runtime/approvalController";
 import { ConversationPane } from "@/workspace/conversation/ConversationPane";
+import { resolveDockStageActionGuards } from "@/workspace/conversation/ConversationDockStage";
+import * as ConvPaneMod from "@/workspace/conversation/ConversationPane";
 import { ActivityGroup } from "@/workspace/conversation/ActivityGroup";
 import { ApprovalDock } from "@/workspace/conversation/ApprovalDock";
+import { ComposerChipsBar } from "@/workspace/conversation/ComposerChipsBar";
 import { ElicitationFormCard, splitQuestionOptionDisplay } from "@/workspace/conversation/ElicitationFormCard";
 import {
   GoalBannerCard,
@@ -50,8 +61,29 @@ import {
   TurnErrorNotice,
   hashSubagentVariant,
 } from "@/workspace/conversation/MessageItemViews";
+import { CommandShellBlock, GenericToolOutputBody } from "@/workspace/conversation/ToolOutputViews";
+import { SideSessionView } from "@/workspace/reader/SideSessionView";
+import { createSidePresenceManager } from "@/workspace/runtime/sidePresenceManager";
+import { createReceiptStore, createSidebarStore, createThreadLiveStore } from "@/stores";
 import { UserMessageNavRail, resolveNavScrollBehavior } from "@/workspace/conversation/UserMessageNavRail";
+import * as NavRailMod from "@/workspace/conversation/UserMessageNavRail";
 import { createConversationPaneIdentity } from "@/workspace/conversation/conversationModel";
+import { WorkspaceReader } from "@/workspace/reader/WorkspaceReader";
+import { createReaderStore } from "@/workspace/reader/readerStore";
+import { createConversationController } from "@/workspace/runtime/conversationController";
+import { createWorkspaceEventsBridge } from "@/workspace/runtime/eventsBridge";
+import { workspaceStores } from "@/stores";
+import {
+  extractClaudeQuestionReplies,
+  parseQuestionReplyEntries,
+  projectTurnsToTranscript,
+} from "@/workspace/workspaceViewProjectors";
+import { WorkspaceSidebar } from "@/workspace/shell/WorkspaceSidebar";
+import * as WorkspaceRootMod from "@/workspace/WorkspaceRootApp";
+import { MarkdownView } from "@/engines/markdown";
+import * as GoalStatusMod from "@/protocol/goal/status";
+import * as GoalStateMod from "@/protocol/goal/state";
+import { SESSION_STORE_SYNCING_ERROR_CODE } from "@/protocol/core/store";
 
 const TINY_PNG =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
@@ -452,7 +484,15 @@ function SceneElicitationW28() {
 function SceneAgySteeringEdit() {
   const [phase, setPhase] = useState<"steering" | "late-slow-step" | "promoted" | "after-reply">("steering");
   const [editSaveLog, setEditSaveLog] = useState<unknown[]>([]);
+  const [editCancelCount, setEditCancelCount] = useState(0);
   const [editSubmitting, setEditSubmitting] = useState(false);
+  const [editProgressStage, setEditProgressStage] = useState("");
+  const [editError, setEditError] = useState("");
+  const [showAgyEditor, setShowAgyEditor] = useState(true);
+  const [editOnboarding, setEditOnboarding] = useState<any>(null);
+  const [onboardingDesktop, setOnboardingDesktop] = useState(true);
+  const [onboardingLaunchCalls, setOnboardingLaunchCalls] = useState(0);
+  const [mainQuotes] = useState(() => [{ id: "main-q-1", kind: "message" as const, text: "主输入框引用预览正文", preview: "主输入框引用预览正文" }]);
 
   const pane = useMemo(() => makePane("pane-agy-steer", "main", "antigravity", "thread-agy-steer"), []);
 
@@ -518,9 +558,16 @@ function SceneAgySteeringEdit() {
     (window as any).__sceneSteering = {
       setPhase,
       setEditSubmitting,
+      setEditProgressStage,
+      setEditError,
+      setShowAgyEditor,
+      setEditOnboarding,
+      setOnboardingDesktop,
       getEditSaveLog: () => editSaveLog,
+      getEditCancelCount: () => editCancelCount,
+      getOnboardingLaunchCalls: () => onboardingLaunchCalls,
     };
-  }, [editSaveLog]);
+  }, [editSaveLog, editCancelCount, onboardingLaunchCalls]);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -533,20 +580,83 @@ function SceneAgySteeringEdit() {
         />
       </div>
 
-      <div id="edit-agy-host">
-        <MessageEditInline
-          item={editableQuoteItem}
-          revertsFiles
-          submitting={editSubmitting}
-          onSave={p => setEditSaveLog(prev => [...prev, { kind: "quote", text: p.text, quotes: p.quotes.length }])}
-          onCancel={() => {}}
+      <div id="main-composer-quotes-host">
+        <ComposerChipsBar
+          fileMentions={[]}
+          skills={[]}
+          inlineQuotes={[]}
+          quotes={mainQuotes}
+          goalMode={false}
+          scheduledAtMs={null}
+          disabled={false}
         />
+      </div>
+
+      <div id="edit-agy-host">
+        {showAgyEditor ? (
+          <MessageEditInline
+            item={editableQuoteItem}
+            backend="antigravity"
+            revertsFiles
+            supportsHistoryEdit={false}
+            submitting={editSubmitting}
+            progressStage={editProgressStage}
+            statusMessage={editError}
+            isErrorStatus={Boolean(editError)}
+            onboarding={editOnboarding}
+            isDesktopClient={onboardingDesktop}
+            supportsAgyOnboardingTerminal={onboardingDesktop}
+            onClearError={() => setEditError("")}
+            onLaunchOnboardingTerminal={() => setOnboardingLaunchCalls(c => c + 1)}
+            onCopyOnboardingCommand={() => false}
+            onSave={p => setEditSaveLog(prev => [...prev, { kind: "quote", text: p.text, quotes: p.quotes.length }])}
+            onCancel={() => setEditCancelCount(c => c + 1)}
+          />
+        ) : null}
       </div>
 
       <div id="edit-media-only-host">
         <MessageEditInline
           item={editableMediaOnlyItem}
+          backend="antigravity"
+          supportsHistoryEdit
           onSave={p => setEditSaveLog(prev => [...prev, { kind: "media-only", text: p.text }])}
+          onCancel={() => {}}
+        />
+      </div>
+
+      <div id="edit-claude-media-host">
+        <MessageEditInline
+          item={editableMediaOnlyItem}
+          backend="claude"
+          supportsHistoryEdit
+          selectedModel="claude-opus-5"
+          threadModel="claude-sonnet-4"
+          supportsMessageEditModelSettings={false}
+          onSave={p => setEditSaveLog(prev => [...prev, { kind: "claude-media", text: p.text }])}
+          onCancel={() => {}}
+        />
+      </div>
+
+      <div id="edit-shortcut-host">
+        <MessageEditInline
+          item={{ id: "edit-shortcut-item", turnId: "t-edit-3", role: "user", text: "第一行" }}
+          backend="codex"
+          supportsHistoryEdit
+          sendShortcut="enter"
+          onSave={p => setEditSaveLog(prev => [...prev, { kind: "shortcut-desktop", text: p.text }])}
+          onCancel={() => setEditCancelCount(c => c + 1)}
+        />
+      </div>
+
+      <div id="edit-android-shortcut-host">
+        <MessageEditInline
+          item={{ id: "edit-android-item", turnId: "t-edit-4", role: "user", text: "安卓行" }}
+          backend="codex"
+          supportsHistoryEdit
+          sendShortcut="enter"
+          isAndroidContainer
+          onSave={p => setEditSaveLog(prev => [...prev, { kind: "shortcut-android", text: p.text }])}
           onCancel={() => {}}
         />
       </div>
@@ -906,6 +1016,2155 @@ function SceneVirtualMultiPane() {
   );
 }
 
+function SceneLpkTranscript02() {
+  const [steerState, setSteerState] = useState<{
+    turn: any;
+    active: boolean;
+    compacting: boolean;
+    approvals: any[];
+    activeFlags: string[];
+  }>(() => ({
+    turn: {
+      id: "turn-1",
+      status: "inProgress",
+      turnStartedAtMs: Date.now() - 12000,
+      items: [
+        { id: "u0", type: "userMessage", content: [{ type: "text", text: "原始问题" }] },
+        { id: "t1", type: "reasoning", status: "inProgress", content: ["慢步骤长推理"] },
+        { id: "turn-1-steer-q1", type: "userMessage", pendingSteering: true, content: [{ type: "text", text: "新会话也要放到前面" }] },
+      ],
+    },
+    active: true,
+    compacting: false,
+    approvals: [],
+    activeFlags: [],
+  }));
+
+  const steerPane = useMemo(() => makePane("pane-lp0051", "main", "antigravity", "thread-lp0051"), []);
+  const steerItems = useMemo(
+    () =>
+      projectTurnsToTranscript([steerState.turn], {
+        backend: "antigravity",
+        threadRunning: steerState.active,
+        compacting: steerState.compacting,
+        hasPendingRequests: steerState.approvals.length > 0,
+        activeFlags: steerState.activeFlags,
+      }),
+    [steerState],
+  );
+
+  // LP-0410 / LP-0635：ToolCallDetailCard 补水并发锁、错误语义与折叠丢弃迟到回包
+  const hydrateCallsRef = useRef(0);
+  const pendingHydrateResolversRef = useRef<Array<{ resolve: () => void; reject: (err: unknown) => void }>>([]);
+  const [hydrateMode, setHydrateMode] = useState<"manual" | "plain-error" | "empty-error" | "sync-error" | "ok">("manual");
+  const [toolHydratedOutput, setToolHydratedOutput] = useState<string>("");
+
+  const handleCardHydrate = useCallback(async () => {
+    hydrateCallsRef.current += 1;
+    if (hydrateMode === "manual") {
+      await new Promise<void>((resolve, reject) => {
+        pendingHydrateResolversRef.current.push({ resolve, reject });
+      });
+      return;
+    }
+    if (hydrateMode === "plain-error") {
+      throw new Error("网络断开");
+    }
+    if (hydrateMode === "empty-error") {
+      throw new Error("");
+    }
+    if (hydrateMode === "sync-error") {
+      throw Object.assign(new Error("索引同步中"), { errorCode: SESSION_STORE_SYNCING_ERROR_CODE });
+    }
+    setToolHydratedOutput("完整输出内容：OK");
+  }, [hydrateMode]);
+
+  // LP-0563：turn-end 渲染
+  const turnEndPane = useMemo(() => makePane("pane-lp0563", "main", "claude", "thread-lp0563"), []);
+  const turnEndItems = useMemo(
+    () =>
+      projectTurnsToTranscript(
+        [
+          {
+            id: "t-withdrawn",
+            status: "completed",
+            _nativeEndedWithoutReply: true,
+            _nativeWithdrawn: true,
+            items: [{ id: "u-w", type: "userMessage", text: "撤回消息" }],
+          },
+          {
+            id: "t-no-reply",
+            status: "completed",
+            _nativeEndedWithoutReply: true,
+            items: [{ id: "u-nr", type: "userMessage", text: "无回复消息" }],
+          },
+          {
+            id: "t-interrupted",
+            status: "interrupted",
+            nativeInterruption: { source: "claude", id: "ni-99", text: "[Request interrupted by user]" },
+            items: [{ id: "u-int", type: "userMessage", text: "被中断消息" }],
+          },
+        ],
+        { backend: "claude", threadRunning: false },
+      ),
+    [],
+  );
+
+  // LP-0617：ActivityGroup 外层折叠恢复 .tool-output 滚动位与 historyLoad 补载
+  const historyLoadCallsRef = useRef<Array<{ turnId: string; cursor: string }>>([]);
+  const longOutputText = useMemo(() => Array.from({ length: 60 }, (_, idx) => \`输出行 #\${idx + 1} — 用于撑开 .tool-output 滚动高度\`).join("\\n"), []);
+  const scrollSteps = useMemo(
+    () => [
+      {
+        id: "step-cmd-scroll",
+        kind: "command" as const,
+        title: "cat long.log",
+        command: "cat long.log",
+        status: "completed" as const,
+        output: longOutputText,
+      },
+    ],
+    [longOutputText],
+  );
+  const handleLoadTurnHistory = useCallback((turnId: string, cursor: string) => {
+    historyLoadCallsRef.current.push({ turnId, cursor });
+  }, []);
+
+  React.useEffect(() => {
+    (window as any).__sceneLpk02 = {
+      setSteerState: (next: any) => setSteerState(next),
+      setHydrateMode,
+      getHydrateCalls: () => hydrateCallsRef.current,
+      resetHydrateCalls: () => {
+        hydrateCallsRef.current = 0;
+        pendingHydrateResolversRef.current = [];
+        setToolHydratedOutput("");
+      },
+      resolvePendingHydrate: (index = 0) => pendingHydrateResolversRef.current[index]?.resolve(),
+      rejectPendingHydrate: (message: string, index = 0) => pendingHydrateResolversRef.current[index]?.reject(new Error(message)),
+      getHistoryLoadCalls: () => [...historyLoadCallsRef.current],
+      resetHistoryLoadCalls: () => {
+        historyLoadCallsRef.current = [];
+      },
+    };
+  }, []);
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      <div id="lp0051-host" style={{ height: 420, display: "flex", flexDirection: "column" }}>
+        <ConversationPane
+          pane={steerPane}
+          items={steerItems}
+          isStreaming={steerState.active}
+          confirmedRunning={steerState.active}
+          compacting={steerState.compacting}
+          approvals={steerState.approvals}
+        />
+      </div>
+      <div id="lp0410-0635-host" style={{ width: 640 }}>
+        <ToolCallDetailCard
+          itemId="tool-defer-1"
+          toolCall={{
+            toolName: "run_shell",
+            title: "延迟输出命令卡",
+            command: "cat huge.log",
+            status: "completed",
+            output: toolHydratedOutput || undefined,
+            outputDeferred: !toolHydratedOutput,
+            outputPreview: "预览前 3 行...",
+            deferredByteLen: 65536,
+          }}
+          onHydrateToolOutput={handleCardHydrate}
+        />
+      </div>
+      <div id="lp0563-host" style={{ height: 320, display: "flex", flexDirection: "column" }}>
+        <ConversationPane pane={turnEndPane} items={turnEndItems} />
+      </div>
+      <div id="lp0617-host" style={{ width: 640, display: "flex", flexDirection: "column", gap: 12 }}>
+        <div id="lp0617-uncollapsible">
+          <ActivityGroup groupId="act-uncollapsible" steps={scrollSteps} running={false} collapsible={false} showSummary={true} />
+        </div>
+        <div id="lp0617-scroll-restore">
+          <ActivityGroup groupId="act-scroll-restore" steps={scrollSteps} running={false} collapsible={true} showSummary={true} defaultOpen={false} />
+        </div>
+        <div id="lp0617-history-load">
+          <ActivityGroup
+            groupId="act-history-load"
+            steps={[]}
+            running={false}
+            collapsible={true}
+            showSummary={true}
+            defaultOpen={false}
+            historyLoad={{ turnId: "turn-hist-1", cursor: "cursor-older-1" }}
+            onLoadTurnHistory={handleLoadTurnHistory}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function SceneLpkRootPane02() {
+  const [subScene, setSubScene] = useState<string>("idle");
+
+  // LP-0083: UserMessageNavRail 显示门槛与空闲异步调度零首屏阻塞
+  const [navMounted, setNavMounted] = useState(false);
+  const [navCount, setNavCount] = useState(4);
+  const [navGutter, setNavGutter] = useState(80);
+  const [navDesktopMain, setNavDesktopMain] = useState(true);
+  const navItems = useMemo(
+    () =>
+      Array.from({ length: navCount }, (_, i) => ({
+        id: \`u-nav-\${i}\`,
+        turnId: \`t-nav-\${i}\`,
+        role: "user" as const,
+        text: \`第 \${i + 1} 条用户消息\`,
+      })),
+    [navCount],
+  );
+
+  // LP-0090: 主/侧 × PC/手机 Claude sessionPlan 不回滚 + 缺 threadId 事件零崩溃
+  const [parityCfg, setParityCfg] = useState<{
+    paneKind: "main" | "side" | "subagent";
+    backend: "claude" | "codex";
+    threadId: string;
+    isMobile: boolean;
+  }>({ paneKind: "main", backend: "claude", threadId: "claude-parity-1", isMobile: false });
+  const paritySlice = workspaceStores.threadLive(s => s.byThreadId[parityCfg.threadId]);
+  const parityPane = useMemo(
+    () =>
+      createConversationPaneIdentity({
+        paneId: \`lp0090-\${parityCfg.paneKind}-\${parityCfg.threadId}\`,
+        paneKind: parityCfg.paneKind,
+        backend: parityCfg.backend,
+        threadId: parityCfg.threadId,
+        bindingEpoch: 1,
+        capabilityOverrides: { readOnly: parityCfg.paneKind === "subagent" },
+      }),
+    [parityCfg],
+  );
+  const parityItems = useMemo(
+    () =>
+      projectTurnsToTranscript(paritySlice?.turns, {
+        backend: parityCfg.backend,
+        sessionPlan: paritySlice?.sessionPlan,
+      }),
+    [parityCfg.backend, paritySlice?.sessionPlan, paritySlice?.turns],
+  );
+
+  // LP-0191: 手机全屏文件/变更页留页连续收集 dock 透传 + 子智能体去重
+  const readerStore = useMemo(() => createReaderStore(), []);
+  const [mobileQuoteCount, setMobileQuoteCount] = useState(0);
+  const mobileQuoteLogRef = useRef<any[]>([]);
+  const mobileReturnCountRef = useRef(0);
+
+  // LP-0294: 30 轮虚拟化 .is-settled-turn + 编辑/流式 Pin 防卸载
+  const [vpEditId, setVpEditId] = useState<string | null>("u-t-0");
+  const [vpDeletedT0, setVpDeletedT0] = useState(false);
+  const vpPane = useMemo(() => makePane("pane-lp0294", "main", "claude", "claude:thread-win"), []);
+  const vpItems = useMemo(() => {
+    const out: any[] = [];
+    for (let i = 0; i < 30; i += 1) {
+      if (vpDeletedT0 && i === 0) continue;
+      out.push({
+        id: \`u-t-\${i}\`,
+        turnId: \`t-\${i}\`,
+        role: "user",
+        text: \`第 \${i} 轮用户问题\`,
+        estimatedHeight: 120,
+      });
+      out.push({
+        id: \`a-t-\${i}\`,
+        turnId: \`t-\${i}\`,
+        role: "assistant",
+        text: \`第 \${i} 轮助手回复内容\`,
+        streaming: i === 1,
+        estimatedHeight: 120,
+      });
+    }
+    return out;
+  }, [vpDeletedT0]);
+  const vpApprovals = useMemo(
+    () => [
+      {
+        id: "req-1",
+        turnId: "t-25",
+        kind: "command",
+        title: "审批请求",
+        command: "echo ok",
+        options: [{ id: "allow", label: "允许", decision: "accept" }],
+      },
+    ],
+    [],
+  );
+
+  // LP-0386 & LP-0449: GoalBannerCard recovery 与 onReload
+  const [goalState, setGoalState] = useState<{ activeGoal: any; recovery: any }>({
+    activeGoal: null,
+    recovery: { text: "正在确认目标操作结果。", canCheckReceipt: true, canReload: true, canUnlock: true },
+  });
+  const goalActionLogRef = useRef<string[]>([]);
+  const goalPane = useMemo(() => makePane("pane-lp0386", "main", "codex", "thread-lp0386"), []);
+
+  // LP-0561: forkedFrom + 有消息历史错误重试 + 加载更早按钮与 120px 阈值 + allowFork
+  const [histCfg, setHistCfg] = useState<{
+    paneKind: "main" | "side" | "subagent";
+    allowForkOverride: boolean | undefined;
+    forkedFrom: { threadId: string; title?: string | null } | null;
+    historyError: string | null;
+    historyErrorCode: string | null;
+    hasOlderItems: boolean;
+    itemCount: number;
+  }>({
+    paneKind: "main",
+    allowForkOverride: undefined,
+    forkedFrom: { threadId: "origin-1", title: "很长的源会话标题用于验证折行首行对齐" },
+    historyError: "最新记录拉取失败",
+    historyErrorCode: null,
+    hasOlderItems: true,
+    itemCount: 2,
+  });
+  const histLogRef = useRef<{ forkSelected: string[]; retryCalls: number; olderCalls: number; forkTurnCalls: string[] }>({
+    forkSelected: [],
+    retryCalls: 0,
+    olderCalls: 0,
+    forkTurnCalls: [],
+  });
+  const histPane = useMemo(() => {
+    const base = createConversationPaneIdentity({
+      paneId: \`pane-lp0561-\${histCfg.paneKind}\`,
+      paneKind: histCfg.paneKind,
+      backend: "codex",
+      threadId: "thread-lp0561",
+      bindingEpoch: 1,
+      capabilityOverrides: { readOnly: histCfg.paneKind === "subagent" },
+    });
+    if (histCfg.allowForkOverride === undefined) return base;
+    return { ...base, capabilities: { ...base.capabilities, allowFork: histCfg.allowForkOverride } };
+  }, [histCfg.allowForkOverride, histCfg.paneKind]);
+  const histItems = useMemo(
+    () =>
+      Array.from({ length: histCfg.itemCount }, (_, idx) => ({
+        id: \`h-item-\${idx}\`,
+        turnId: \`h-turn-\${Math.floor(idx / 2)}\`,
+        role: idx % 2 === 0 ? ("user" as const) : ("assistant" as const),
+        text: \`历史消息 \${idx}：\${"较长正文内容 ".repeat(12)}\`,
+        canForkTurn: true,
+        estimatedHeight: 120,
+      })),
+    [histCfg.itemCount],
+  );
+
+  React.useEffect(() => {
+    (window as any).__lpkRootPane02 = {
+      setSubScene,
+      mods: { ConvPaneMod, NavRailMod, WorkspaceRootMod },
+      lp0083: {
+        setNavMounted,
+        setNavCount,
+        setNavGutter,
+        setNavDesktopMain,
+      },
+      lp0090: {
+        setParityCfg,
+        workspaceStores,
+        createConversationController,
+        createWorkspaceEventsBridge,
+      },
+      lp0191: {
+        readerStore,
+        setMobileQuoteCount,
+        getLogs: () => ({ quotes: [...mobileQuoteLogRef.current], returns: mobileReturnCountRef.current }),
+        resetLogs: () => {
+          mobileQuoteLogRef.current = [];
+          mobileReturnCountRef.current = 0;
+          setMobileQuoteCount(0);
+        },
+      },
+      lp0294: {
+        setVpEditId,
+        setVpDeletedT0,
+      },
+      lp0386: {
+        setGoalState,
+        getActions: () => [...goalActionLogRef.current],
+        resetActions: () => {
+          goalActionLogRef.current = [];
+        },
+      },
+      lp0561: {
+        setHistCfg,
+        getLogs: () => ({
+          forkSelected: [...histLogRef.current.forkSelected],
+          retryCalls: histLogRef.current.retryCalls,
+          olderCalls: histLogRef.current.olderCalls,
+          forkTurnCalls: [...histLogRef.current.forkTurnCalls],
+        }),
+        resetLogs: () => {
+          histLogRef.current = { forkSelected: [], retryCalls: 0, olderCalls: 0, forkTurnCalls: [] };
+        },
+      },
+    };
+  }, [readerStore]);
+
+  return (
+    <div id="lpk-root-pane-02-host" data-sub-scene={subScene}>
+      {subScene === "lp0083" ? (
+        <div id="lp0083-host" style={{ position: "relative", width: 420, height: 360 }}>
+          {navMounted ? (
+            <UserMessageNavRail
+              items={navItems}
+              leftGutterPx={navGutter}
+              isDesktopMain={navDesktopMain}
+              ownerScope="local"
+              threadId="thread-threshold"
+              onJumpToMessage={() => {}}
+            />
+          ) : null}
+        </div>
+      ) : null}
+
+      {subScene === "lp0090" ? (
+        <div id="lp0090-host" style={{ height: 520, display: "flex", flexDirection: "column" }}>
+          <ConversationPane
+            pane={parityPane}
+            items={parityItems}
+            isMobileViewport={parityCfg.isMobile}
+            showUserMessageNavRail={false}
+          />
+        </div>
+      ) : null}
+
+      {subScene === "lp0191" ? (
+        <div id="lp0191-host" style={{ position: "relative", width: 390, height: 760 }}>
+          <WorkspaceReader
+            store={readerStore}
+            sessionScopeKey="thread:t-mob"
+            isMobile
+            {...({
+              collectedQuoteCount: mobileQuoteCount,
+              onQuoteSelection: (payload: any) => {
+                mobileQuoteLogRef.current.push(payload);
+                setMobileQuoteCount(c => c + 1);
+              },
+              onReturnToConversation: () => {
+                mobileReturnCountRef.current += 1;
+              },
+            } as any)}
+            onLoadFile={async (_id, filePath) => ({
+              path: filePath,
+              content: "第一行移动端可划词文件源码\\n第二行连续收集测试文本",
+              language: "typescript",
+              sizeBytes: 64,
+              truncated: false,
+            })}
+            renderSubagent={ctx => (
+              <div id="lp0191-subagent-inner" style={{ height: "100%", display: "flex", flexDirection: "column" }}>
+                <ConversationPane
+                  pane={makePane("lp0191-sub", "subagent", "claude", ctx.threadId || "sub-1")}
+                  items={[{ id: "sub-m1", turnId: "sub-t1", role: "assistant", text: "子智能体只读正文内容" }]}
+                  isMobileViewport
+                  inMobileFullScreen
+                  collectedQuoteCount={mobileQuoteCount}
+                  onReturnToConversationFromMobileScreen={() => {
+                    mobileReturnCountRef.current += 1;
+                  }}
+                  onQuoteMessage={payload => {
+                    mobileQuoteLogRef.current.push(payload);
+                    setMobileQuoteCount(c => c + 1);
+                  }}
+                />
+              </div>
+            )}
+          />
+        </div>
+      ) : null}
+
+      {subScene === "lp0294" ? (
+        <div id="lp0294-host" style={{ height: 400, display: "flex", flexDirection: "column" }}>
+          <ConversationPane
+            pane={vpPane}
+            items={vpItems}
+            editingMessageId={vpEditId}
+            approvals={vpApprovals as any}
+            isStreaming
+            confirmedRunning
+            showUserMessageNavRail={false}
+            onEditAndResend={() => {}}
+            onSaveMessageEdit={() => {}}
+            onCancelMessageEdit={() => setVpEditId(null)}
+          />
+        </div>
+      ) : null}
+
+      {subScene === "lp0386_0449" ? (
+        <div id="lp0386-host" style={{ height: 420, display: "flex", flexDirection: "column" }}>
+          <ConversationPane
+            pane={goalPane}
+            items={[{ id: "g-u1", turnId: "g-t1", role: "user", text: "测试目标恢复" }]}
+            activeGoal={goalState.activeGoal}
+            {...({
+              goalRecovery: goalState.recovery,
+              onCheckGoalReceipt: () => goalActionLogRef.current.push("check"),
+              onReloadGoal: () => goalActionLogRef.current.push("reload"),
+              onManualUnlockGoal: () => goalActionLogRef.current.push("unlock"),
+            } as any)}
+            showUserMessageNavRail={false}
+          />
+        </div>
+      ) : null}
+
+      {subScene === "lp0561" ? (
+        <div id="lp0561-host" style={{ height: 360, display: "flex", flexDirection: "column" }}>
+          <ConversationPane
+            pane={histPane}
+            items={histItems}
+            {...({
+              forkedFrom: histCfg.forkedFrom,
+              onSelectForkSource: (originId: string) => histLogRef.current.forkSelected.push(originId),
+            } as any)}
+            historyError={histCfg.historyError}
+            historyErrorCode={histCfg.historyErrorCode}
+            onRetryHistory={() => {
+              histLogRef.current.retryCalls += 1;
+            }}
+            hasOlderItems={histCfg.hasOlderItems}
+            onAtTopLoadOlder={() => {
+              histLogRef.current.olderCalls += 1;
+            }}
+            onForkTurn={turnId => {
+              histLogRef.current.forkTurnCalls.push(turnId);
+            }}
+            showUserMessageNavRail={false}
+          />
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function SceneLpkPaneGoal01() {
+  const [subScene, setSubScene] = useState<string>("lp0605");
+
+  // LP-0605: 侧边紧凑目标条（goalClear / 停止中… / 回执核对与解除锁定）
+  const [sideCfg, setSideCfg] = useState<any>({
+    paneKind: "side",
+    backend: "codex",
+    threadId: "side-goal-t1",
+    readOnly: false,
+    connected: true,
+    goalClear: true,
+    activeGoal: {
+      source: "codex",
+      status: "active",
+      objective: "侧边紧凑目标测试",
+      createdAt: 1700000000,
+      updatedAt: 1700000000,
+      timeUsedSeconds: 12,
+    },
+    pendingRecord: null,
+    currentDeviceId: "dev-1",
+    hasReceiptRequest: false,
+    stopping: false,
+    useCustomCallbacks: true,
+  });
+  const sideActionLogRef = useRef<string[]>([]);
+
+  // LP-0050: ConversationPane 宿主与 UserMessageNavRail 联动（Alt+Arrow 避让 + 点击/拖扫脱附）
+  const navPane = useMemo(() => makePane("lp0050-main", "main", "codex", "thread-lp0050"), []);
+  const navItems = useMemo(
+    () =>
+      Array.from({ length: 6 }, (_, i) => [
+        { id: \`lp0050-u-\${i}\`, turnId: \`lp0050-turn-\${i}\`, role: "user" as const, text: \`用户提问第 \${i + 1} 条用于导览测试\` },
+        { id: \`lp0050-a-\${i}\`, turnId: \`lp0050-turn-\${i}\`, role: "assistant" as const, text: \`助手长回复第 \${i + 1} 条\n\n\${"正文内容占位行 ".repeat(14)}\` },
+      ]).flat(),
+    [],
+  );
+  const navOrderRef = useRef<string[]>([]);
+  const navAnchorRef = useRef<any>(null);
+  const [navAutoFollow, setNavAutoFollow] = useState(true);
+  const navAutoFollowRef = useRef(true);
+  navAutoFollowRef.current = navAutoFollow;
+
+  // LP-0753: Mermaid 触发器焦点归还、触屏长按复制图片与源码/图表切换
+  const mermaidPane = useMemo(() => makePane("lp0753-main", "main", "codex", "thread-lp0753"), []);
+  const mermaidMd = useMemo(() => "\`\`\`mermaid\\nflowchart TD\\n  A[开始] --> B[结束]\\n\`\`\`", []);
+  const mermaidLogsRef = useRef<{ copyStatus: any[]; modeToggles: number }>({ copyStatus: [], modeToggles: 0 });
+  const [mermaidMode, setMermaidMode] = useState<"pane" | "standalone">("pane");
+
+  const sidePane = useMemo(
+    () =>
+      createConversationPaneIdentity({
+        paneId: \`lp0605-\${sideCfg.paneKind}-\${sideCfg.threadId}\`,
+        paneKind: sideCfg.paneKind,
+        backend: sideCfg.backend,
+        threadId: sideCfg.threadId,
+        bindingEpoch: 1,
+        readOnly: sideCfg.readOnly,
+      }),
+    [sideCfg.backend, sideCfg.paneKind, sideCfg.readOnly, sideCfg.threadId],
+  );
+
+  React.useEffect(() => {
+    (window as any).__lpkPaneGoal01 = {
+      setSubScene,
+      mods: { GoalStatusMod, GoalStateMod },
+      lp0605: {
+        setSideCfg,
+        getActions: () => [...sideActionLogRef.current],
+        resetActions: () => {
+          sideActionLogRef.current = [];
+        },
+      },
+      lp0050: {
+        getOrder: () => [...navOrderRef.current],
+        pushOrder: (tag: string) => navOrderRef.current.push(tag),
+        resetOrder: () => {
+          navOrderRef.current = [];
+        },
+        getAnchor: () => navAnchorRef.current,
+        getAutoFollow: () => navAutoFollowRef.current,
+        reengageAutoFollow: () => {
+          setNavAutoFollow(true);
+          navAutoFollowRef.current = true;
+          navAnchorRef.current?.jumpToBottom?.();
+        },
+      },
+      lp0753: {
+        setMermaidMode,
+        getLogs: () => ({ copyStatus: [...mermaidLogsRef.current.copyStatus], modeToggles: mermaidLogsRef.current.modeToggles }),
+        resetLogs: () => {
+          mermaidLogsRef.current = { copyStatus: [], modeToggles: 0 };
+        },
+      },
+    };
+  }, []);
+
+  return (
+    <div id="lpk-pane-goal-01-host" data-sub-scene={subScene}>
+      {subScene === "lp0605" ? (
+        <div id="lp0605-host" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <div id="lp0605-pane-box" style={{ height: 340, display: "flex", flexDirection: "column" }}>
+            <ConversationPane
+              pane={sidePane}
+              items={[{ id: "sg-u1", turnId: "sg-t1", role: "user", text: "侧边紧凑目标会话" }]}
+              connected={sideCfg.connected}
+              activeGoal={sideCfg.activeGoal}
+              threadCapabilities={{ goalClear: sideCfg.goalClear }}
+              {...(sideCfg.useCustomCallbacks
+                ? {
+                    onCancelGoal: () => sideActionLogRef.current.push("cancel"),
+                    onCheckGoalReceipt: () => sideActionLogRef.current.push("check"),
+                    onManualUnlockGoal: () => sideActionLogRef.current.push("unlock"),
+                  }
+                : {})}
+              showUserMessageNavRail={false}
+            />
+          </div>
+          <div id="lp0605-card-box">
+            <GoalBannerCard
+              paneId="lp0605-direct-compact"
+              backend={sideCfg.backend}
+              online={sideCfg.connected}
+              readOnly={sideCfg.readOnly}
+              goal={sideCfg.activeGoal}
+              {...({
+                compact: true,
+                threadCapabilities: { goalClear: sideCfg.goalClear },
+                stopping: sideCfg.stopping,
+                pendingRecord: sideCfg.pendingRecord,
+                currentDeviceId: sideCfg.currentDeviceId,
+                hasReceiptRequest: sideCfg.hasReceiptRequest,
+              } as any)}
+              onCancel={() => sideActionLogRef.current.push("card-cancel")}
+              onCheckReceipt={() => sideActionLogRef.current.push("card-check")}
+              onManualUnlock={() => sideActionLogRef.current.push("card-unlock")}
+            />
+          </div>
+        </div>
+      ) : null}
+
+      {subScene === "lp0050" ? (
+        <div id="lp0050-outer" className="workspace-shell" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <div id="lp0050-host" style={{ width: 1120, height: 520, flexShrink: 0, display: "flex", flexDirection: "column" }}>
+            <ConversationPane
+              pane={navPane}
+              items={navItems}
+              scrollAnchorRef={ctrl => {
+                navAnchorRef.current = ctrl;
+              }}
+              onAutoFollowChange={following => {
+                navAutoFollowRef.current = following;
+                setNavAutoFollow(following);
+                if (!following) navOrderRef.current.push("detachFollow");
+              }}
+              onJumpToMessage={id => {
+                navOrderRef.current.push(\`jump:\${id}\`);
+              }}
+              showUserMessageNavRail
+            />
+          </div>
+          <div id="lp0050-blocked-fixtures">
+            <input id="lp0050-input" />
+            <textarea id="lp0050-textarea" />
+            <select id="lp0050-select">
+              <option value="a">A</option>
+            </select>
+            <div id="lp0050-ce-true" contentEditable="true">
+              <span id="lp0050-ce-true-child">ce</span>
+            </div>
+            <div id="lp0050-ce-empty" contentEditable="">
+              empty
+            </div>
+            <div id="lp0050-ce-plain" contentEditable="plaintext-only">
+              plain
+            </div>
+            <div id="lp0050-prosemirror" className="ProseMirror">
+              <p id="lp0050-prosemirror-child">pm</p>
+            </div>
+            <aside id="lp0050-reader" className="workspace-reader">
+              <div id="lp0050-reader-child">reader</div>
+            </aside>
+            <button id="lp0050-normal-btn" type="button">
+              普通区域
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {subScene === "lp0753" ? (
+        <div id="lp0753-host">
+          {mermaidMode === "pane" ? (
+            <div id="lp0753-pane-box" style={{ height: 420, display: "flex", flexDirection: "column" }}>
+              <ConversationPane
+                pane={mermaidPane}
+                items={[{ id: "mm-a1", turnId: "mm-t1", role: "assistant", text: mermaidMd }]}
+                onCopyImageStatus={res => mermaidLogsRef.current.copyStatus.push(res)}
+                showUserMessageNavRail={false}
+              />
+            </div>
+          ) : (
+            <div id="lp0753-standalone-box" style={{ height: 320, overflow: "auto" }}>
+              <MarkdownView
+                text={mermaidMd}
+                onCopyImageStatus={res => mermaidLogsRef.current.copyStatus.push(res)}
+                onMermaidModeToggle={() => {
+                  mermaidLogsRef.current.modeToggles += 1;
+                }}
+              />
+            </div>
+          )}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function SceneLpkQuestionReplyP001() {
+  const [subScene, setSubScene] = useState<string>("lp0399");
+  const [goalConnected, setGoalConnected] = useState(false);
+  const [sidebarOnline, setSidebarOnline] = useState(true);
+  const [sidebarPlatform, setSidebarPlatform] = useState<"desktop" | "mobile">("desktop");
+  const renameCallsRef = useRef<Array<{ id: string; title: string }>>([]);
+  const autoNameCallsRef = useRef<Array<{ id: string; mode: string }>>([]);
+  const goalActionsRef = useRef<string[]>([]);
+
+  const goalPaneA = useMemo(() => makePane("lp0399-goal-a", "main", "codex", "lp0399-t-a"), []);
+  const goalPaneB = useMemo(() => makePane("lp0399-goal-b", "main", "codex", "lp0399-t-b"), []);
+  const claudePane = useMemo(() => makePane("lp0632-claude", "main", "claude", "lp0632-t-cl"), []);
+  const agyPane = useMemo(() => makePane("lp0632-agy", "main", "antigravity", "lp0632-t-agy"), []);
+  const codexPane = useMemo(() => makePane("lp0631-codex", "main", "codex", "lp0631-t-cx"), []);
+
+  const sidebarGroups = useMemo(
+    () => [
+      {
+        id: "proj-lp0399",
+        name: "在线态回归项目",
+        path: "E:/code/demo",
+        threads: [
+          {
+            id: "t-lp0399-1",
+            title: "离线重命名回归会话",
+            backend: "codex" as const,
+            projectId: "proj-lp0399",
+            updatedAt: BASE_TS,
+          },
+        ],
+      },
+    ],
+    [],
+  );
+
+  const claudeTurns = useMemo(
+    () => [
+      {
+        id: "t-cl-1",
+        status: "completed",
+        items: [
+          { id: "u-cl-real", type: "userMessage", content: [{ type: "text", text: "请帮我评估方案" }] },
+          {
+            id: "cl-ask-1",
+            type: "dynamicToolCall",
+            source: "claude",
+            tool: "AskUserQuestion",
+            status: "completed",
+            arguments: {
+              questions: [
+                { question: "选择方案？", header: "方案" },
+                { question: "提交吗？", header: "提交" },
+              ],
+            },
+            questionAnswers: [
+              {
+                question: "选择方案？",
+                answer: "方案一",
+                images: [
+                  { url: "inline:answer-image" },
+                  { url: "inline:unregistered-orphan" },
+                  { url: "javascript:alert(1)" },
+                ],
+              },
+              { question: "提交吗？", answer: null, images: [] },
+            ],
+            remoteImages: [{ source: "inline:answer-image", url: "/api/images/answer-image-12345678901234567890" }],
+          },
+          {
+            id: "cl-ask-rejected",
+            type: "dynamicToolCall",
+            source: "claude",
+            tool: "AskUserQuestion",
+            status: "completed",
+            arguments: { questions: [{ question: "确认删除？", header: "删除" }] },
+            questionAnswers: [{ question: "确认删除？", answer: null, images: [] }],
+          },
+        ],
+      },
+    ],
+    [],
+  );
+
+  const agyTurns = useMemo(
+    () => [
+      {
+        id: "t-agy-1",
+        status: "completed",
+        items: [
+          { id: "u-agy-real", type: "userMessage", content: [{ type: "text", text: "开始构建" }] },
+          {
+            id: "agy-ask-1",
+            type: "dynamicToolCall",
+            source: "antigravity",
+            tool: "ask_question",
+            status: "completed",
+            arguments: {
+              questions: JSON.stringify([{ question: "选择构建范围？", header: "构建" }, { question: "补充备注？" }]),
+            },
+            questionAnswers: [
+              { question: "选择构建范围？", answer: "仅编译独立客户端 EXE" },
+              { question: "补充备注？", answer: null },
+            ],
+          },
+          {
+            id: "agy-ask-skipped",
+            type: "dynamicToolCall",
+            source: "antigravity",
+            tool: "ask_question",
+            status: "completed",
+            arguments: { questions: JSON.stringify([{ question: "跳过题？" }]) },
+            questionAnswers: [{ question: "跳过题？", answer: null }],
+          },
+          {
+            id: "agy-ask-running",
+            type: "dynamicToolCall",
+            source: "antigravity",
+            tool: "ask_question",
+            status: "inProgress",
+            arguments: { questions: JSON.stringify([{ question: "进行中？" }]) },
+            questionAnswers: [{ question: "进行中？", answer: "是" }],
+          },
+        ],
+      },
+    ],
+    [],
+  );
+
+  const planATurns = useMemo(
+    () => [
+      {
+        id: "t-plana-1",
+        status: "completed",
+        items: [
+          {
+            id: "plana-agy",
+            type: "dynamicToolCall",
+            source: "antigravity",
+            tool: "ask_question",
+            status: "completed",
+            arguments: {
+              questions: JSON.stringify([
+                { question: "1. 技术栈基线？", options: ["(Recommended) 原生 ES Module", "React"] },
+                {
+                  question: "2. 校验范围与长题干折行核对——当手机窄屏下显示超长问题文本时应自然换行不单行截断？",
+                  is_multi_select: true,
+                  options: ["(Recommended) 保留原 DOM 复用, 避免打断 hover", "启用 320ms 空窗宽限"],
+                },
+                { question: "3. 额外说明？", options: [] },
+              ]),
+            },
+            questionAnswers: [
+              { question: "1. 技术栈基线？", answer: "(Recommended) 原生 ES Module" },
+              {
+                question: "2. 校验范围与长题干折行核对——当手机窄屏下显示超长问题文本时应自然换行不单行截断？",
+                answer: "(Recommended) 保留原 DOM 复用, 避免打断 hover, 启用 320ms 空窗宽限, 补测窄屏",
+              },
+              { question: "3. 额外说明？", answer: null },
+            ],
+          },
+          {
+            id: "plana-claude",
+            type: "dynamicToolCall",
+            source: "claude",
+            tool: "AskUserQuestion",
+            status: "completed",
+            arguments: {
+              questions: [{ header: "交互策略", question: "空窗如何处理？", options: [{ label: "延迟 320ms (Recommended)" }] }],
+            },
+            questionAnswers: [
+              {
+                question: "空窗如何处理？",
+                answer: "延迟 320ms (Recommended)",
+                images: [{ url: "inline:pic1" }, { url: "inline:missing-pic" }],
+              },
+            ],
+            remoteImages: [{ source: "inline:pic1", url: TINY_PNG }],
+          },
+        ],
+      },
+    ],
+    [],
+  );
+
+  const claudeItems = useMemo(() => projectTurnsToTranscript(claudeTurns as any, { backend: "claude" }), [claudeTurns]);
+  const agyItems = useMemo(() => projectTurnsToTranscript(agyTurns as any, { backend: "antigravity" }), [agyTurns]);
+  const planAItems = useMemo(() => projectTurnsToTranscript(planATurns as any, { backend: "antigravity" }), [planATurns]);
+  const codexReplyItems = useMemo(
+    () => [
+      {
+        id: "u-codex-q-mutual",
+        turnId: "t-cx-1",
+        role: "user" as const,
+        text: "不应同时显示的裸原始文本",
+        questionReplies: [
+          { question: "构建产物范围？", answer: "仅提交源码 — 不执行推送与安装包构建 (Recommended)" },
+          { question: "补充要求？", answer: "第一行：保持默认\\n第二行：不要改动 — 保留原有配置" },
+        ],
+        questionReplySource: "codex" as const,
+      },
+    ],
+    [],
+  );
+
+  React.useEffect(() => {
+    (window as any).__lpkQuestionReplyP001 = {
+      setSubScene,
+      setGoalConnected,
+      setSidebarOnline,
+      setSidebarPlatform,
+      mods: { extractClaudeQuestionReplies, parseQuestionReplyEntries, projectTurnsToTranscript },
+      getLogs: () => ({
+        renameCalls: [...renameCallsRef.current],
+        autoNameCalls: [...autoNameCallsRef.current],
+        goalActions: [...goalActionsRef.current],
+      }),
+      resetLogs: () => {
+        renameCallsRef.current = [];
+        autoNameCallsRef.current = [];
+        goalActionsRef.current = [];
+      },
+    };
+  }, []);
+
+  return (
+    <div id="lpk-question-reply-host" data-sub-scene={subScene}>
+      {subScene === "lp0399" ? (
+        <div id="lp0399-host" style={{ display: "flex", gap: 12 }}>
+          <div id="lp0399-goal-a-box" style={{ width: 420, height: 280, display: "flex", flexDirection: "column" }}>
+            <ConversationPane
+              pane={goalPaneA}
+              items={[{ id: "g-u1", turnId: "g-t1", role: "user", text: "离线目标面板" }]}
+              connected={goalConnected}
+              activeGoal={{ source: "codex", status: "active", objective: "持续执行目标 A", startedAtMs: Date.now() - 5000 }}
+              onPauseGoal={() => goalActionsRef.current.push("pause")}
+              onResumeGoal={() => goalActionsRef.current.push("resume")}
+              onEditGoal={() => goalActionsRef.current.push("edit")}
+              onCancelGoal={() => goalActionsRef.current.push("cancel")}
+              showUserMessageNavRail={false}
+            />
+          </div>
+          <div id="lp0399-goal-b-box" style={{ width: 420, height: 280, display: "flex", flexDirection: "column" }}>
+            <ConversationPane
+              pane={goalPaneB}
+              items={[{ id: "g-u2", turnId: "g-t2", role: "user", text: "在线目标面板" }]}
+              connected={true}
+              activeGoal={{ source: "codex", status: "active", objective: "持续执行目标 B", startedAtMs: Date.now() - 5000 }}
+              onPauseGoal={() => goalActionsRef.current.push("pause-b")}
+              showUserMessageNavRail={false}
+            />
+          </div>
+          <div id="lp0399-sidebar-box" style={{ width: 320, height: 420, display: "flex" }}>
+            <WorkspaceSidebar
+              platform={sidebarPlatform}
+              groups={sidebarGroups}
+              selectedThreadId="t-lp0399-1"
+              anyBackendConnected={sidebarOnline}
+              canAutoNameThread={true}
+              onSubmitRenameThread={async (thread, nextTitle) => {
+                renameCallsRef.current.push({ id: thread.id, title: nextTitle });
+              }}
+              onAutoNameThread={async (thread, mode) => {
+                autoNameCallsRef.current.push({ id: thread.id, mode });
+              }}
+            />
+          </div>
+        </div>
+      ) : null}
+
+      {subScene === "lp0632" ? (
+        <div id="lp0632-host" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div id="lp0632-claude-box" style={{ height: 420, display: "flex", flexDirection: "column" }}>
+            <ConversationPane
+              pane={claudePane}
+              items={claudeItems}
+              connected={true}
+              onEditAndResend={() => {}}
+              showUserMessageNavRail={false}
+            />
+          </div>
+          <div id="lp0632-agy-box" style={{ height: 420, display: "flex", flexDirection: "column" }}>
+            <ConversationPane
+              pane={agyPane}
+              items={agyItems}
+              connected={true}
+              onEditAndResend={() => {}}
+              showUserMessageNavRail={false}
+            />
+          </div>
+        </div>
+      ) : null}
+
+      {subScene === "lp0631" ? (
+        <div id="lp0631-host" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div id="lp0631-plana-box" style={{ height: 460, display: "flex", flexDirection: "column" }}>
+            <ConversationPane pane={agyPane} items={planAItems} connected={true} showUserMessageNavRail={false} />
+          </div>
+          <div id="lp0631-codex-box" style={{ height: 320, display: "flex", flexDirection: "column" }}>
+            <ConversationPane pane={codexPane} items={codexReplyItems} connected={true} showUserMessageNavRail={false} />
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function SceneLpkConvToolP101() {
+  const [subScene, setSubScene] = useState<string>("idle");
+  const [transportOn, setTransportOn] = useState(true);
+  const [sideMounted, setSideMounted] = useState(false);
+  const [rerenderTick, setRerenderTick] = useState(0);
+  const [cmdMounted, setCmdMounted] = useState(true);
+  const [cardMounted, setCardMounted] = useState(true);
+  const [cmdHydrateOn, setCmdHydrateOn] = useState(true);
+
+  const presenceCallsRef = useRef<any[]>([]);
+  const readMutatesRef = useRef<any[]>([]);
+  const syncStateCallsRef = useRef<any[]>([]);
+  const copiedTextsRef = useRef<string[]>([]);
+  const hydrateCallsRef = useRef<any[]>([]);
+  const pendingHydrateMapRef = useRef<Map<string, { promise: Promise<any>; resolve: (v?: any) => void; reject: (e?: any) => void }>>(new Map());
+  const transportOnRef = useRef(true);
+  transportOnRef.current = transportOn;
+
+  const sidePresence = useMemo(
+    () =>
+      createSidePresenceManager({
+        getScope: () => "dev-presence-lp0028",
+        isSideIdleReleaseEnabled: () => true,
+        isBackendOnline: target => {
+          if (!transportOnRef.current) return false;
+          const b = typeof target === "string" ? (target.startsWith("antigravity-") ? "antigravity" : "codex") : target?.backend;
+          return b === "antigravity";
+        },
+        isMainConnected: () => false,
+        isPageLeaving: () => false,
+        isDocumentHidden: () => false,
+        randomId: () => "view-lp0028-1",
+        requestSidePresence: async payload => {
+          presenceCallsRef.current.push(payload);
+          return { ok: true };
+        },
+      }),
+    [],
+  );
+
+  const sideTransport = useMemo(
+    () => ({
+      request: async (reqPath: string, init?: { body?: any }) => {
+        if (reqPath === "/api/action/markRead") {
+          readMutatesRef.current.push({ reqPath, body: init?.body });
+          return { ok: true };
+        }
+        if (reqPath === "/api/read/thread") {
+          return {
+            thread: {
+              id: "antigravity-side-9",
+              backend: "antigravity",
+              viewKind: "side",
+              serviceSide: true,
+              hasUnreadTurn: true,
+              status: { type: "idle" },
+            },
+          };
+        }
+        if (reqPath === "/api/read/history") {
+          await new Promise(r => setTimeout(r, 120));
+          return { data: [], hasOlder: false, hasNewer: false };
+        }
+        return { ok: true };
+      },
+      subscribeEvents: () => () => {},
+      getAuthEpoch: () => 1,
+    }),
+    [],
+  );
+
+  const sideComposer = useMemo(
+    () => ({
+      loadDraft: async () => null,
+      saveDraft: async () => {},
+      submitMessage: async () => ({ status: "completed" }),
+      stopGeneration: async () => {},
+      pollPendingReceipt: async () => {},
+      abandonPendingReceipt: async () => {},
+    }),
+    [],
+  );
+
+  const sideApproval = useMemo(
+    () => ({
+      getQueuedEditRecoveryState: () => null,
+      withdrawQueuedMessageToDraft: async () => ({ status: "failed" }),
+      reorderQueuedMessages: async () => ({ status: "completed" }),
+      steerQueuedMessage: async () => ({ status: "completed" }),
+      pauseQueuedMessage: async () => ({ status: "completed" }),
+      resumeQueuedMessage: async () => ({ status: "completed" }),
+      removeQueuedMessage: async () => ({ status: "completed" }),
+      checkQueuedMessageEdit: async () => {},
+      resumePendingQueuedMessageEdit: async () => {},
+      dismissQueuedMessageEdit: async () => {},
+      manualUnlockQueuedMessageEdit: async () => {},
+    }),
+    [],
+  );
+
+  const sideContext = useMemo(
+    () => ({
+      scopeKey: "thread:codex-main",
+      threadId: "antigravity-side-9",
+      visible: true,
+      tab: {
+        id: "tab-agy-9",
+        kind: "side" as const,
+        threadId: "antigravity-side-9",
+        title: "AGY 侧边会话",
+        sideSessionData: { threadId: "antigravity-side-9", title: "AGY 侧边会话", backend: "antigravity", ephemeral: true },
+      },
+    }),
+    [],
+  );
+
+  const authState = useMemo(
+    () => ({
+      phase: "connected" as const,
+      authenticated: true,
+      readOnly: false,
+      authScope: "dev-presence-lp0028",
+      deviceId: "dev-presence-lp0028",
+      capabilities: { sideIdleRelease: true, antigravitySessions: true, claudeSessions: false },
+      sessionSnapshot: {
+        device: { id: "dev-presence-lp0028" },
+        serviceConnected: false,
+        capabilities: { sideIdleRelease: true, antigravitySessions: true, claudeSessions: false },
+      },
+    }),
+    [],
+  );
+
+  const liveCtrlRef = useRef<any>(null);
+  const liveStoreRef = useRef<any>(null);
+
+  const startPendingHydrate = useCallback((blobId: string, itemId: string) => {
+    const existing = pendingHydrateMapRef.current.get(blobId);
+    if (existing) return existing.promise;
+    hydrateCallsRef.current.push({ blobId, itemId });
+    let resolveFn!: (v?: any) => void;
+    let rejectFn!: (e?: any) => void;
+    const promise = new Promise<any>((resolve, reject) => {
+      resolveFn = resolve;
+      rejectFn = reject;
+    });
+    const entry = { promise, resolve: resolveFn, reject: rejectFn };
+    pendingHydrateMapRef.current.set(blobId, entry);
+    promise.finally(() => {
+      if (pendingHydrateMapRef.current.get(blobId) === entry) {
+        pendingHydrateMapRef.current.delete(blobId);
+      }
+    }).catch(() => {});
+    return promise;
+  }, []);
+
+  const cmdHydrateHandler = useMemo(() => {
+    if (!cmdHydrateOn) return undefined;
+    const fn: any = () => startPendingHydrate("blob-cmd-lp0636", "step-cmd-lp0636");
+    fn.getPendingHydration = (blobIds: readonly string[]) => {
+      for (const id of blobIds) {
+        const hit = pendingHydrateMapRef.current.get(id);
+        if (hit) return hit.promise;
+      }
+      return null;
+    };
+    return fn;
+  }, [cmdHydrateOn, startPendingHydrate]);
+
+  const cardHydrateHandler = useMemo(() => {
+    const fn: any = (itemId: string) => startPendingHydrate("blob-card-lp0636", itemId);
+    fn.getPendingHydration = (blobIds: readonly string[]) => {
+      for (const id of blobIds) {
+        const hit = pendingHydrateMapRef.current.get(id);
+        if (hit) return hit.promise;
+      }
+      return null;
+    };
+    return fn;
+  }, [startPendingHydrate]);
+
+  React.useEffect(() => {
+    const origClip = navigator.clipboard?.writeText?.bind(navigator.clipboard);
+    try {
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: {
+          writeText: async (text: string) => {
+            copiedTextsRef.current.push(text);
+          },
+        },
+      });
+    } catch {}
+
+    (window as any).__lpkConvToolP101 = {
+      setSubScene,
+      mountLp0028: () => {
+        presenceCallsRef.current = [];
+        readMutatesRef.current = [];
+        syncStateCallsRef.current = [];
+        workspaceStores.session.getState().syncFromCoreState({ connected: false, readOnly: false, transportConnected: true });
+        workspaceStores.threadLive.getState().ingestThreadMeta("antigravity-side-9", {
+          id: "antigravity-side-9",
+          backend: "antigravity",
+          viewKind: "side",
+          serviceSide: true,
+          hasUnreadTurn: true,
+          status: { type: "idle" },
+        });
+        setTransportOn(true);
+        setSideMounted(true);
+      },
+      setTransportOn: (next: boolean) => {
+        workspaceStores.session.getState().syncFromCoreState({ transportConnected: next });
+        setTransportOn(next);
+      },
+      getLp0028State: () => ({
+        presenceCalls: [...presenceCallsRef.current],
+        readMutates: [...readMutatesRef.current],
+        syncStateCalls: [...syncStateCallsRef.current],
+      }),
+      runMainPresenceMobileCheck: () => {
+        const calls: any[] = [];
+        let agyOnline = true;
+        const mgr = createSidePresenceManager({
+          getScope: () => "dev-mobile-lp0028",
+          isSideIdleReleaseEnabled: () => true,
+          isMainConnected: () => true,
+          isBackendOnline: () => agyOnline,
+          isPageLeaving: () => false,
+          isDocumentHidden: () => false,
+          randomId: () => "view-mob-1",
+          requestSidePresence: async payload => {
+            calls.push(payload);
+            return { ok: true };
+          },
+        });
+        const agyThread = { id: "antigravity-side-mob", backend: "antigravity", serviceSide: true };
+        mgr.syncMainSidePresence({ threadId: "antigravity-side-mob", thread: agyThread });
+        agyOnline = false;
+        mgr.syncMainSidePresence({ threadId: "antigravity-side-mob", thread: agyThread });
+        const beforeDispose = [...calls];
+        mgr.dispose();
+        return beforeDispose;
+      },
+      runOfflineReloadReadCheck: async () => {
+        const mutates: any[] = [];
+        const live = createThreadLiveStore();
+        const receipt = createReceiptStore();
+        const sidebar = createSidebarStore();
+        const ctrl = createConversationController({
+          transport: {
+            requestJson: async (reqPath: string, body?: any) => {
+              if (reqPath === "/api/action/markRead") {
+                mutates.push({ reqPath, body });
+                return { ok: true };
+              }
+              if (reqPath === "/api/read/thread") {
+                return {
+                  thread: {
+                    id: "antigravity-side-offline",
+                    backend: "antigravity",
+                    viewKind: "side",
+                    hasUnreadTurn: true,
+                    status: { type: "idle" },
+                  },
+                };
+              }
+              if (reqPath === "/api/read/history") {
+                return { data: [], hasOlder: false, hasNewer: false };
+              }
+              return { ok: true };
+            },
+          },
+          threadLiveStore: live,
+          receiptStore: receipt,
+          sidebarStore: sidebar,
+          paneKind: "side",
+          paneId: "pane-agy-offline",
+          initialThreadId: "antigravity-side-offline",
+          isBackendOnline: () => false,
+        } as any);
+        await ctrl.reloadThread("antigravity-side-offline");
+        await new Promise(r => setTimeout(r, 30));
+        ctrl.dispose();
+        return mutates;
+      },
+      resetLp0636: () => {
+        copiedTextsRef.current = [];
+        hydrateCallsRef.current = [];
+        pendingHydrateMapRef.current.clear();
+        setCmdHydrateOn(true);
+        setCmdMounted(true);
+        setCardMounted(true);
+      },
+      setCmdHydrateOn,
+      setCmdMounted,
+      setCardMounted,
+      bumpRerender: () => setRerenderTick(v => v + 1),
+      getLp0636Logs: () => ({
+        copied: [...copiedTextsRef.current],
+        hydrateCalls: [...hydrateCallsRef.current],
+      }),
+      resolvePendingBlob: (blobId: string) => pendingHydrateMapRef.current.get(blobId)?.resolve({ hydrated: true }),
+      rejectPendingBlob: (blobId: string, msg: string) => pendingHydrateMapRef.current.get(blobId)?.reject(new Error(msg)),
+      runMultiBlobHydrateCheck: async () => {
+        const fetchedBlobs: string[] = [];
+        const live = createThreadLiveStore();
+        const receipt = createReceiptStore();
+        const sidebar = createSidebarStore();
+        live.getState().ingestThreadMeta("thread-multi-blob", { id: "thread-multi-blob", backend: "codex" });
+        live.getState().ingestTurnsPatch("thread-multi-blob", {
+          mode: "replace",
+          turns: [
+            {
+              id: "turn-fc-1",
+              status: "completed",
+              items: [
+                {
+                  id: "fc-multi-1",
+                  type: "fileChange",
+                  status: "completed",
+                  changes: [
+                    { path: "src/a.ts", diff: { deferred: true, blobId: "blob-fc-1", byteLen: 8192, preview: "+const a = 1;" } },
+                    { path: "src/b.ts", diff: { deferred: true, blobId: "blob-fc-2", byteLen: 12288, preview: "+const b = 2;" } },
+                  ],
+                },
+              ],
+            } as any,
+          ],
+          updatedAt: Date.now(),
+        });
+        let releaseFirst!: () => void;
+        const holdFirst = new Promise<void>(r => {
+          releaseFirst = r;
+        });
+        const ctrl = createConversationController({
+          transport: {
+            requestJson: async (reqPath: string, body?: any) => {
+              if (reqPath === "/api/read/hydrateOutput") {
+                fetchedBlobs.push(body.blobId);
+                await holdFirst;
+                return { content: body.blobId === "blob-fc-1" ? "@@ a @@\\n+const a = 1;\\n" : "@@ b @@\\n+const b = 2;\\n" };
+              }
+              return { ok: true };
+            },
+          },
+          threadLiveStore: live,
+          receiptStore: receipt,
+          sidebarStore: sidebar,
+          paneKind: "main",
+          paneId: "pane-multi-blob",
+          initialThreadId: "thread-multi-blob",
+        });
+        liveCtrlRef.current = ctrl;
+        liveStoreRef.current = live;
+        const taskPromise = ctrl.hydrateToolOutput("thread-multi-blob", {
+          blobId: "blob-fc-1",
+          itemId: "fc-multi-1",
+          turnId: "turn-fc-1",
+        });
+        const pendingByFirst = typeof (ctrl as any).getPendingHydration === "function" ? Boolean((ctrl as any).getPendingHydration("thread-multi-blob", ["blob-fc-1"])) : false;
+        const pendingBySecond = typeof (ctrl as any).getPendingHydration === "function" ? Boolean((ctrl as any).getPendingHydration("thread-multi-blob", ["blob-fc-2"])) : false;
+        releaseFirst();
+        const result = await taskPromise;
+        const updatedItem = (live.getState().byThreadId["thread-multi-blob"]?.turns?.[0]?.items?.[0] as any) ?? null;
+        ctrl.dispose();
+        return {
+          fetchedBlobs,
+          pendingByFirst,
+          pendingBySecond,
+          hydrated: result.hydrated,
+          hydratedBlobIds: (result as any).hydratedBlobIds ?? null,
+          diffA: updatedItem?.changes?.[0]?.diff ?? null,
+          diffB: updatedItem?.changes?.[1]?.diff ?? null,
+        };
+      },
+    };
+    return () => {
+      sidePresence.dispose();
+      if (origClip) {
+        try {
+          Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: origClip } });
+        } catch {}
+      }
+    };
+  }, [sidePresence]);
+
+  return (
+    <div id="lpk-conv-tool-p1-01-host" data-sub-scene={subScene} data-tick={rerenderTick}>
+      {subScene === "lp0028" && sideMounted ? (
+        <div id="lp0028-side-box" style={{ width: 460, height: 420, display: "flex", flexDirection: "column" }}>
+          <SideSessionView
+            context={sideContext as any}
+            transport={sideTransport as any}
+            composer={sideComposer as any}
+            approval={sideApproval as any}
+            sidePresence={sidePresence}
+            authState={authState as any}
+            transportConnected={transportOn}
+            fallbackBackend="codex"
+            fallbackInstanceId="codex:local"
+            fallbackInstanceLabel="Codex"
+            fallbackModelId="gpt-5"
+            fallbackReasoningEffort="medium"
+            models={[]}
+            onSyncSideState={(tid, patch, source, scope) => {
+              syncStateCallsRef.current.push({ tid, patch, source, scope });
+            }}
+          />
+        </div>
+      ) : null}
+
+      {subScene === "lp0636" ? (
+        <div id="lp0636-host" style={{ width: 640, display: "flex", flexDirection: "column", gap: 12 }}>
+          <div id="lp0636-cmd-box">
+            {cmdMounted ? (
+              <CommandShellBlock
+                commandText="cargo test --lib"
+                outputText=""
+                outputPreview={"running 120 tests\\ntest ok\\n" + Array.from({ length: 24 }, (_, i) => \`line \${i + 1}\`).join("\\n")}
+                outputDeferred={true}
+                outputTruncated={false}
+                outputSummary="完整输出已延迟存储（64.0 KB），点击加载完整内容"
+                resetKey="step-cmd-lp0636"
+                deferredBlobIds={["blob-cmd-lp0636"]}
+                onHydrate={cmdHydrateHandler}
+              />
+            ) : null}
+          </div>
+          <div id="lp0636-generic-box">
+            <GenericToolOutputBody
+              outputDeferred={true}
+              outputPreview="generic deferred preview line 1"
+              outputSummary="完整输出已延迟存储（128.0 KB），点击加载完整内容"
+              resetKey="step-gen-lp0636"
+            />
+          </div>
+          <div id="lp0636-card-box">
+            {cardMounted ? (
+              <ToolCallDetailCard
+                itemId="card-cmd-lp0636"
+                defaultOpen={true}
+                toolCall={{
+                  toolName: "commandExecution",
+                  title: "运行测试",
+                  command: "cargo check -p elves-harness",
+                  status: "completed",
+                  outputDeferred: true,
+                  deferredBlobId: "blob-card-lp0636",
+                  deferredByteLen: 131072,
+                  outputPreview: "Checking elves-harness...\\nFinished dev",
+                }}
+                onHydrateToolOutput={cardHydrateHandler}
+              />
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function SceneLpkP0DomCatalog01() {
+  const [sub, setSub] = useState<"opt001" | "datetime" | "side-ui">("opt001");
+  const [dtMode, setDtMode] = useState<"datetime" | "date" | "date-range">("datetime");
+  const [dtVal, setDtVal] = useState<string | number | null>("2026-12-01T09:30");
+  const [dtRange, setDtRange] = useState<{ start: number | null; end: number | null }>({ start: null, end: null });
+  const dtChangesRef = useRef<unknown[]>([]);
+
+  const [optBackend, setOptBackend] = useState<"codex" | "claude" | "antigravity">("codex");
+  const [optInst, setOptInst] = useState("codex:local");
+  const [optModels, setOptModels] = useState<any[]>([]);
+  const [optSelected, setOptSelected] = useState("");
+  const [optEffort, setOptEffort] = useState("");
+  const [optText, setOptText] = useState("");
+  const [optTick, setOptTick] = useState(0);
+  const optReqsRef = useRef<any[]>([]);
+  const optDiskRef = useRef<Map<string, any>>(new Map());
+  const optDelayRef = useRef(0);
+  const optHydratedEventsRef = useRef<any[]>([]);
+  const optCatalogRef = useRef<ReturnType<typeof createComposerCatalogController> | null>(null);
+
+  if (!optCatalogRef.current) {
+    const liveStore = createThreadLiveStore();
+    const receiptStore = createReceiptStore();
+    const sidebarStore = createSidebarStore();
+    optCatalogRef.current = createComposerCatalogController({
+      transport: {
+        requestJson: async (reqPath: string, body?: any) => {
+          if (reqPath !== "/api/read/models") return { ok: true };
+          optReqsRef.current.push(body);
+          if (optDelayRef.current > 0) await new Promise(r => setTimeout(r, optDelayRef.current));
+          if (body?.backend === "claude") {
+            const isCold = body.instanceId === "claude:wsl:cold";
+            const id = isCold ? "claude-sonnet-cold" : "claude-opus-x";
+            const name = isCold ? "Claude Sonnet Cold" : "Claude Opus X";
+            return {
+              ok: true,
+              catalogComplete: true,
+              ultraReasoningEnabled: true,
+              defaultModel: id,
+              defaultReasoningEffort: "medium",
+              data: [{ id, model: id, displayName: name, supportedReasoningEfforts: [{ reasoningEffort: "medium", label: "Medium" }] }],
+            };
+          }
+          if (body?.backend === "antigravity") {
+            return {
+              ok: true,
+              catalogComplete: true,
+              defaultModel: "gemini-4-neon",
+              defaultReasoningEffort: "xhigh",
+              data: [
+                {
+                  id: "gemini-4-neon",
+                  model: "gemini-4-neon",
+                  displayName: "Gemini 4 Neon",
+                  supportedReasoningEfforts: [
+                    { reasoningEffort: "high", label: "High" },
+                    { reasoningEffort: "xhigh", label: "XHigh" },
+                  ],
+                },
+              ],
+            };
+          }
+          return {
+            ok: true,
+            catalogComplete: true,
+            ultraReasoningEnabled: true,
+            defaultModel: "gpt-5.4",
+            defaultReasoningEffort: "medium",
+            data: [
+              {
+                id: "gpt-5.4",
+                model: "gpt-5.4",
+                displayName: "GPT-5.4",
+                supportedReasoningEfforts: [{ reasoningEffort: "medium", label: "Medium" }],
+              },
+            ],
+          };
+        },
+        getAuthEpoch: () => 1,
+      } as any,
+      threadLiveStore: liveStore,
+      receiptStore,
+      sidebarStore,
+      modelCatalogCache: {
+        peek: () => null,
+        read: async key => optDiskRef.current.get(key) ?? null,
+        remember: (key, rec) => {
+          optDiskRef.current.set(key, rec);
+        },
+      },
+    });
+  }
+
+  const syncOptInstance = useCallback((nextBackend: "codex" | "claude" | "antigravity", nextInst: string) => {
+    const ctrl = optCatalogRef.current!;
+    setOptBackend(nextBackend);
+    setOptInst(nextInst);
+    const res = ctrl.syncBackendModels({ backend: nextBackend, instanceId: nextInst, creating: true });
+    if (res.snapshot) {
+      setOptModels([...res.snapshot.models]);
+      setOptSelected(res.snapshot.defaultModel);
+      setOptEffort(res.snapshot.defaultReasoningEffort);
+    } else {
+      setOptModels([]);
+      setOptSelected("");
+      setOptEffort("");
+      void res.promise?.then(snap => {
+        if (snap?.models?.length) {
+          setOptModels([...snap.models]);
+          setOptSelected(snap.defaultModel);
+          setOptEffort(snap.defaultReasoningEffort);
+        }
+        setOptTick(v => v + 1);
+      });
+    }
+    setOptTick(v => v + 1);
+  }, []);
+
+  const [sideThreadId, setSideThreadId] = useState("side-persistent-1");
+  const [sideEphemeral, setSideEphemeral] = useState(false);
+  const [sideMountKey, setSideMountKey] = useState(0);
+  const [sideExtraMounted, setSideExtraMounted] = useState(false);
+  const [sideConnCount, setSideConnCount] = useState(0);
+  const [mobileMode, setMobileMode] = useState(false);
+  const [mainThreadId, setMainThreadId] = useState("thread-parent-1");
+  const [mainEpoch, setMainEpoch] = useState(1);
+  const [readerTabOpen, setReaderTabOpen] = useState(false);
+  const sideApiHitsRef = useRef<string[]>([]);
+  const sideThreadOverrideRef = useRef<{ status: number; message: string; reason?: string } | null>(null);
+
+  const sideTransport = useMemo(
+    () =>
+      ({
+        request: async (reqPath: string, opts?: any) => {
+          sideApiHitsRef.current.push(reqPath);
+          const tid = opts?.body?.threadId || sideThreadId;
+          if (reqPath === "/api/read/thread") {
+            const ov = sideThreadOverrideRef.current;
+            if (ov) {
+              const err: any = new Error(ov.message);
+              err.code = ov.status;
+              err.status = ov.status;
+              if (ov.reason) err.reason = ov.reason;
+              throw err;
+            }
+            return {
+              thread: {
+                id: tid,
+                title: tid === "side-ephemeral-1" ? "临时侧边测试" : "持久侧边测试",
+                viewKind: "side",
+                ephemeral: tid === "side-ephemeral-1",
+                status: { type: "idle" },
+                capabilities: { compact: true, goalComposer: tid !== "side-ephemeral-1" },
+                model: "gpt-5.4",
+                reasoningEffort: "medium",
+              },
+            };
+          }
+          if (reqPath === "/api/read/history") {
+            return {
+              data: [{ id: "t-side-1", status: "completed", items: [{ id: "a-side-1", type: "agentMessage", text: "侧边初始回复" }] }],
+              hasOlder: false,
+              hasNewer: false,
+            };
+          }
+          return { ok: true };
+        },
+        requestJson: async (reqPath: string) => ({ ok: true, path: reqPath }),
+        getAuthEpoch: () => 1,
+        getAuthScope: () => "lp0085-scope",
+      }) as any,
+    [sideThreadId],
+  );
+  const sideComposer = useMemo(() => createComposerController({ transport: sideTransport } as any), [sideTransport]);
+  const sideApproval = useMemo(() => createApprovalController({ transport: sideTransport } as any), [sideTransport]);
+  const sidePresence = useMemo(
+    () =>
+      createSidePresenceManager({
+        getScope: () => "lp0085-scope",
+        isSideIdleReleaseEnabled: () => true,
+        isMainConnected: () => true,
+        isBackendOnline: () => true,
+        isPageLeaving: () => false,
+        isDocumentHidden: () => false,
+        requestSidePresence: async () => ({ ok: true }),
+      }),
+    [],
+  );
+
+  React.useEffect(() => {
+    const ctrl = optCatalogRef.current!;
+    const unsub = ctrl.subscribeModelHydrated(ev => {
+      optHydratedEventsRef.current.push(ev);
+      if (ev.instanceId === optInst) {
+        setOptModels([...ev.snapshot.models]);
+        setOptSelected(ev.snapshot.defaultModel);
+        setOptEffort(ev.snapshot.defaultReasoningEffort);
+      }
+      setOptTick(v => v + 1);
+    });
+    return unsub;
+  }, [optInst]);
+
+  React.useEffect(() => {
+    (window as any).__lpkP0Dom01 = {
+      setSub,
+      setDtMode: (m: "datetime" | "date" | "date-range") => {
+        dtChangesRef.current = [];
+        setDtMode(m);
+        if (m === "datetime") setDtVal("2026-12-01T09:30");
+        else if (m === "date") setDtVal("2026-12-01");
+        else setDtRange({ start: null, end: null });
+      },
+      setDtVal: (v: string | null) => setDtVal(v),
+      getDtState: () => ({ val: dtVal, range: dtRange, changes: [...dtChangesRef.current] }),
+      syncOptInstance,
+      setOptDelay: (ms: number) => {
+        optDelayRef.current = ms;
+      },
+      setOptDiskRecord: (key: string, rec: any) => {
+        optDiskRef.current.set(key, rec);
+      },
+      getOptDiskRecord: (key: string) => optDiskRef.current.get(key) ?? null,
+      softInvalidateOpt: () => {
+        optCatalogRef.current!.invalidateModelCatalog(null, false);
+        setOptTick(v => v + 1);
+      },
+      resetOptMemoryOnly: () => {
+        const oldDisk = new Map(optDiskRef.current);
+        optCatalogRef.current!.dispose();
+        optCatalogRef.current = null;
+        optDiskRef.current = oldDisk;
+        setOptModels([]);
+        setOptSelected("");
+        setOptEffort("");
+        setOptTick(v => v + 1);
+      },
+      getOptState: () => ({
+        reqs: [...optReqsRef.current],
+        hydrated: [...optHydratedEventsRef.current],
+        protoEntry: readModelCatalogForInstance(optInst),
+        isLoading: optCatalogRef.current?.isModelsLoading(optInst) ?? false,
+        peeked: optCatalogRef.current?.peekCachedModels(optInst, optBackend, { notifyHydrated: false }) ?? null,
+        selected: optSelected,
+        models: optModels,
+      }),
+      clearOptLogs: () => {
+        optReqsRef.current = [];
+        optHydratedEventsRef.current = [];
+      },
+      mountSide: (tid: string, ephemeral: boolean) => {
+        sideThreadOverrideRef.current = null;
+        sideApiHitsRef.current = [];
+        workspaceStores.threadLive.getState().ingestThreadMeta(tid, {
+          id: tid,
+          title: ephemeral ? "临时侧边测试" : "持久侧边测试",
+          viewKind: "side",
+          ephemeral,
+          status: { type: "idle" },
+          capabilities: { compact: true, goalComposer: !ephemeral },
+          sideIdleReleased: false,
+          sideThreadExpired: false,
+          readOnly: false,
+        });
+        setMobileMode(false);
+        setSideThreadId(tid);
+        setSideEphemeral(ephemeral);
+      },
+      setSideThreadOverride: (ov: { status: number; message: string; reason?: string } | null) => {
+        sideThreadOverrideRef.current = ov;
+      },
+      mountMissingSide: (tid: string, ephemeral: boolean) => {
+        sideApiHitsRef.current = [];
+        workspaceStores.threadLive.getState().removeThread(tid);
+        setMobileMode(false);
+        setSideThreadId(tid);
+        setSideEphemeral(ephemeral);
+        setSideMountKey(k => k + 1);
+      },
+      readSideMissingDomState: (tid: string) => {
+        const host = document.getElementById("lp0085-side-a");
+        const paneEl = host?.querySelector('[data-role="conversation-pane"]');
+        const missingEl = host?.querySelector('[data-role="conversation-missing-error"]');
+        const placeholderTitle = missingEl?.querySelector("strong")?.textContent?.trim() || "";
+        const recheckBtn = missingEl?.querySelector("button") as HTMLButtonElement | null;
+        const formEl = host?.querySelector('[data-role="prompt-composer"]');
+        const expiredBannerEl = host?.querySelector('[data-role="side-expired-banner"]');
+        const turnsCount = workspaceStores.threadLive.getState().byThreadId[tid]?.turns?.length ?? 0;
+        const domMessageCount = host?.querySelectorAll('[data-role="assistant-body"], [data-role="user-bubble"]').length ?? 0;
+        return {
+          placeholderTitle,
+          turnsCount,
+          domMessageCount,
+          formHidden: !formEl,
+          expiredBannerHidden: !expiredBannerEl,
+          isReadOnly: paneEl?.getAttribute("data-readonly") === "true",
+          hasRecheckButton: Boolean(recheckBtn),
+          checking: Boolean(host?.querySelector('[data-role="ui-state-stage"] [aria-busy="true"]')),
+        };
+      },
+      evaluateSideDockGoalGuards: () => {
+        const persistentPane = createConversationPaneIdentity({
+          paneId: "side-persistent-guard",
+          paneKind: "side",
+          backend: "codex",
+          threadId: "side-persistent-1",
+          capabilityOverrides: { canUseGoalAndSchedule: true },
+        });
+        const ephemeralPane = createConversationPaneIdentity({
+          paneId: "side-ephemeral-guard",
+          paneKind: "side",
+          backend: "codex",
+          threadId: "side-ephemeral-1",
+          capabilityOverrides: { canUseGoalAndSchedule: false },
+        });
+        const persistentGuards = resolveDockStageActionGuards({ pane: persistentPane, connected: true });
+        const ephemeralGuards = resolveDockStageActionGuards({ pane: ephemeralPane, connected: true });
+        return {
+          persistentSupportsGoal: persistentGuards.snapshot.supportsGoal,
+          persistentIsTemp: persistentGuards.snapshot.isTemporarySideThread,
+          ephemeralSupportsGoal: ephemeralGuards.snapshot.supportsGoal,
+          ephemeralIsTemp: ephemeralGuards.snapshot.isTemporarySideThread,
+        };
+      },
+      dispatchSideIdle: (tid: string, ephemeral: boolean) => {
+        workspaceStores.threadLive.getState().ingestThreadMeta(tid, {
+          ephemeral,
+          sideIdleReleased: true,
+          ...(ephemeral ? { readOnly: true } : {}),
+        });
+      },
+      setSideExtraMounted,
+      spamConnectTrue: () => {
+        for (let i = 0; i < 15; i++) setSideConnCount(c => c + 1);
+      },
+      getSideApiHits: () => [...sideApiHitsRef.current],
+      broadcastTitleToLive: (tid: string, title: string) => {
+        workspaceStores.threadLive.getState().ingestThreadMeta(tid, { title });
+      },
+      getLiveLeases: (tid: string) => {
+        const owners = workspaceStores.threadLive.getState().sessionLeases?.[tid];
+        return owners ? [...owners] : [];
+      },
+      runDualLeaseCheck: () => {
+        const live = createThreadLiveStore();
+        const receipt = createReceiptStore();
+        const sidebar = createSidebarStore();
+        const mockTransport = { requestJson: async () => ({ ok: true }) } as any;
+        const paneA = createConversationController({
+          transport: mockTransport,
+          threadLiveStore: live,
+          receiptStore: receipt,
+          sidebarStore: sidebar,
+          paneKind: "main",
+          paneId: "pane-main-shared",
+          initialThreadId: "side-persistent-1",
+        });
+        const paneB = createConversationController({
+          transport: mockTransport,
+          threadLiveStore: live,
+          receiptStore: receipt,
+          sidebarStore: sidebar,
+          paneKind: "side",
+          paneId: "pane-side-shared",
+          initialThreadId: "side-persistent-1",
+        });
+        live.getState().ingestThreadMeta("side-persistent-1", { id: "side-persistent-1", title: "双面板同步标题" });
+        const countBefore = live.getState().getSessionLeaseCount("side-persistent-1");
+        const titleB = live.getState().byThreadId["side-persistent-1"]?.thread?.title || "";
+        paneB.dispose();
+        const countAfterB = live.getState().getSessionLeaseCount("side-persistent-1");
+        const hasLeaseAfterB = live.getState().hasSessionLease("side-persistent-1");
+        paneA.dispose();
+        const countAfterA = live.getState().getSessionLeaseCount("side-persistent-1");
+        return { countBefore, titleB, countAfterB, hasLeaseAfterB, countAfterA };
+      },
+      runReaderEscCheck: () => {
+        let mainStops = 0;
+        const btn = document.getElementById("lp0085-non-pane-tab") as HTMLElement | null;
+        btn?.focus();
+        const handled = handleDesktopReaderEscape({
+          target: btn,
+          isMobile: false,
+          isReaderOpen: true,
+          closeActiveSubOverlay: () => false,
+          closeReader: () => false,
+        });
+        if (!handled && btn && !btn.closest(".workspace-reader")) mainStops += 1;
+        return { mainStops, insideReader: Boolean(btn?.closest(".workspace-reader")) };
+      },
+      runMobileSideFlow: async () => {
+        setMobileMode(true);
+        setReaderTabOpen(false);
+        setMainThreadId("thread-parent-1");
+        setMainEpoch(1);
+        workspaceStores.threadLive.getState().ingestTurnsPatch("thread-parent-1", {
+          mode: "replace",
+          turns: [{ id: "pt-1", status: "completed", items: [{ id: "pa-1", type: "agentMessage", text: "父主会话正文 A" }] }],
+          updatedAt: Date.now(),
+        });
+        workspaceStores.threadLive.getState().ingestTurnsPatch("side-shared-1", {
+          mode: "replace",
+          turns: [{ id: "st-1", status: "completed", items: [{ id: "sa-1", type: "agentMessage", text: "侧边初始回复" }] }],
+          updatedAt: Date.now(),
+        });
+        let epoch = 1;
+        const route = await dispatchOpenSideSession(
+          { threadId: "side-shared-1", title: "共享侧边" },
+          {
+            isMobileLayout: true,
+            parentThreadId: "thread-parent-1",
+            openPanelTab: () => {
+              setReaderTabOpen(true);
+              return true;
+            },
+            openMobilePage: async item => {
+              epoch += 1;
+              setMainThreadId(item.threadId);
+              setMainEpoch(epoch);
+            },
+            markRead: async () => {},
+          },
+        );
+        workspaceStores.threadLive.getState().ingestTurnsPatch("side-shared-1", {
+          mode: "upsert",
+          turns: [{ id: "side-turn-mobile", status: "completed", items: [{ id: "side-am1", type: "agentMessage", text: "手机端实时更新" }] }],
+          updatedAt: Date.now(),
+        });
+        const sideEpoch = epoch;
+        return { route, sideEpoch };
+      },
+      returnMobileParent: () => {
+        setMainThreadId("thread-parent-1");
+        setMainEpoch(e => e + 1);
+      },
+      getUi004Efforts: () =>
+        resolveComposerReasoningEffortOptions(
+          {
+            id: "kimi-k3.1-pro",
+            displayName: "Kimi K3.1 Pro",
+            supportedReasoningEfforts: [
+              { reasoningEffort: "minimal", label: "Minimal" },
+              { reasoningEffort: "low", label: "Low" },
+              { reasoningEffort: "medium", label: "Medium" },
+              { reasoningEffort: "high", label: "High" },
+              { reasoningEffort: "xhigh", label: "Xhigh" },
+              { reasoningEffort: "max", label: "Max" },
+              { reasoningEffort: "ultra", label: "Ultra" },
+            ],
+          },
+          { allowUltra: true },
+        ),
+    };
+  }, [dtRange, dtVal, optBackend, optInst, optModels, optSelected, syncOptInstance]);
+
+  const dtDay = (d: number, h = 0) => new Date(2026, 11, d, h).getTime();
+  const mainSlice = workspaceStores.threadLive(s => s.byThreadId[mainThreadId]);
+  const mainItems = useMemo(() => projectTurnsToTranscript(mainSlice?.turns, { backend: "codex" }), [mainSlice?.turns]);
+  const optPane = useMemo(
+    () =>
+      createConversationPaneIdentity({
+        paneId: "main-pane",
+        paneKind: "main",
+        backend: optBackend,
+        threadId: null,
+        bindingEpoch: 1,
+      }),
+    [optBackend],
+  );
+  const ui004Models = useMemo(
+    () => [
+      {
+        id: "kimi-k3.1-pro",
+        model: "kimi-k3.1-pro",
+        displayName: "Kimi K3.1 Pro",
+        supportedReasoningEfforts: [
+          { reasoningEffort: "minimal", label: "Minimal" },
+          { reasoningEffort: "low", label: "Low" },
+          { reasoningEffort: "medium", label: "Medium" },
+          { reasoningEffort: "high", label: "High" },
+          { reasoningEffort: "xhigh", label: "Xhigh" },
+          { reasoningEffort: "max", label: "Max" },
+          { reasoningEffort: "ultra", label: "Ultra" },
+        ],
+      },
+    ],
+    [],
+  );
+
+  return (
+    <div id="lpk-p0-dom-01-host" data-sub={sub} data-opt-tick={optTick} data-conn-tick={sideConnCount}>
+      {sub === "opt001" ? (
+        <div id="lp0085-opt001-pane" style={{ height: 420, display: "flex", flexDirection: "column" }}>
+          <ConversationPane
+            pane={optPane}
+            items={[]}
+            creating
+            selectedInstanceId={optInst}
+            models={optModels}
+            selectedModelId={optSelected}
+            onModelChange={setOptSelected}
+            reasoningEffort={optEffort}
+            onReasoningEffortChange={setOptEffort}
+            composerText={optText}
+            onComposerTextChange={setOptText}
+            connected
+            projects={[{ id: "p-1", name: "TestProj", cwd: "E:/code/test" }]}
+            selectedProjectId="p-1"
+            onSubmitPrompt={() => {}}
+          />
+        </div>
+      ) : null}
+
+      {sub === "datetime" ? (
+        <div id="lp0085-dt-wrap" style={{ width: 320, margin: 24 }}>
+          {dtMode === "datetime" ? (
+            <DateTimePicker
+              id="lp0085-picker"
+              label="发送时间"
+              mode="datetime"
+              triggerMode="icon"
+              size="md"
+              value={dtVal}
+              minMs={dtDay(1, 9)}
+              maxMs={dtDay(2, 9)}
+              presets={[
+                { label: "今天 10:00", resolve: () => dtDay(1, 10) },
+                { label: "超范围预设", resolve: () => dtDay(5, 10) },
+              ]}
+              onChange={(ms, formatted) => {
+                setDtVal(ms);
+                dtChangesRef.current.push(formatted);
+              }}
+            />
+          ) : dtMode === "date" ? (
+            <DateTimePicker
+              id="lp0085-picker"
+              label="发送时间"
+              mode="date"
+              triggerMode="trigger"
+              size="sm"
+              compact
+              value={dtVal}
+              onChange={(ms, formatted) => {
+                setDtVal(ms);
+                dtChangesRef.current.push(formatted);
+              }}
+            />
+          ) : (
+            <DateTimePicker
+              id="lp0085-picker"
+              label="发送时间"
+              mode="date-range"
+              size="lg"
+              placeholder="全部时间"
+              startMs={dtRange.start}
+              endMs={dtRange.end}
+              presets={[{ label: "12月5日至12日", resolve: () => ({ start: dtDay(5), end: dtDay(12) }) }]}
+              onRangeChange={(s, e) => {
+                setDtRange({ start: s, end: e });
+                dtChangesRef.current.push([s, e]);
+              }}
+            />
+          )}
+        </div>
+      ) : null}
+
+      {sub === "side-ui" ? (
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div id="lp0085-ui003-bar" style={{ display: "flex", gap: 8 }}>
+            <Button id="lp0085-ui003-btn" variant="secondary">
+              指针与键盘焦点校验
+            </Button>
+          </div>
+          <div className="workspace-reader" data-open={readerTabOpen ? "true" : "false"}>
+            <button id="lp0085-non-pane-tab" type="button" className="workspace-reader-tab-select">
+              变更列表
+            </button>
+          </div>
+          <div id="lp0085-main-mobile" style={{ height: 220, display: "flex", flexDirection: "column" }}>
+            <ConversationPane
+              pane={createConversationPaneIdentity({
+                paneId: "main-pane",
+                paneKind: "main",
+                backend: "codex",
+                threadId: mainThreadId,
+                bindingEpoch: mainEpoch,
+              })}
+              items={mainItems}
+              models={ui004Models}
+              selectedModelId="kimi-k3.1-pro"
+              reasoningEffort="xhigh"
+              allowUltraEffort
+              connected
+              onSubmitPrompt={() => {}}
+            />
+          </div>
+          {!mobileMode ? (
+            <div style={{ display: "flex", gap: 8 }}>
+              <div id="lp0085-side-a" style={{ height: 340, flex: 1, display: "flex", flexDirection: "column" }}>
+                <SideSessionView
+                  key={\`side-a-\${sideMountKey}\`}
+                  context={{
+                    tab: {
+                      id: "tab-side-a",
+                      kind: "side",
+                      title: sideEphemeral ? "临时侧边测试" : "持久侧边测试",
+                      threadId: sideThreadId,
+                      sideSessionData: { threadId: sideThreadId, ephemeral: sideEphemeral },
+                    } as any,
+                    scopeKey: "lp0085-scope",
+                    threadId: sideThreadId,
+                    visible: true,
+                  }}
+                  transport={sideTransport}
+                  composer={sideComposer}
+                  approval={sideApproval}
+                  sidePresence={sidePresence}
+                  authState={{ authenticated: true, readOnly: false, authScope: "lp0085-scope", deviceId: "dev-1", sessionSnapshot: { device: { id: "dev-1" }, serviceConnected: true, capabilities: { compact: true, goalComposer: true, sideIdleRelease: true, localFiles: true, images: true } }, capabilities: { compact: true, goalComposer: true, sideIdleRelease: true, localFiles: true, images: true } } as any}
+                  transportConnected
+                  fallbackBackend="codex"
+                  fallbackInstanceId="codex:local"
+                  fallbackInstanceLabel="Codex"
+                  fallbackModelId="gpt-5.4"
+                  fallbackReasoningEffort="medium"
+                  models={ui004Models}
+                />
+              </div>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function ConversationDomFixtureApp() {
   const [scene, setScene] = useState<string>("main-layers");
   const runtimeErrorsRef = useRef<string[]>([]);
@@ -938,6 +3197,12 @@ function ConversationDomFixtureApp() {
         {scene === "goal-events" ? <SceneGoalEvents /> : null}
         {scene === "nav-rail" ? <SceneNavRail /> : null}
         {scene === "virtual-multi-pane" ? <SceneVirtualMultiPane /> : null}
+        {scene === "lpk-transcript-02" ? <SceneLpkTranscript02 /> : null}
+        {scene === "lpk-root-pane-02" ? <SceneLpkRootPane02 /> : null}
+        {scene === "lpk-pane-goal-01" ? <SceneLpkPaneGoal01 /> : null}
+        {scene === "lpk-question-reply-p0-01" ? <SceneLpkQuestionReplyP001 /> : null}
+        {scene === "lpk-conv-tool-p1-01" ? <SceneLpkConvToolP101 /> : null}
+        {scene === "lpk-p0-dom-catalog-01" ? <SceneLpkP0DomCatalog01 /> : null}
       </div>
     </TooltipProvider>
   );
@@ -973,6 +3238,7 @@ async function buildConversationFixtureRoutes() {
       alias: [
         { find: "@", replacement: path.join(WORKSPACE_ROOT, "src") },
         { find: /^@elves\/ui\/styles\/(.*)$/, replacement: `${path.join(UI_SRC_ROOT, "styles")}/$1` },
+        { find: /^@elves\/ui\/lib\/(.*)$/, replacement: `${path.join(UI_SRC_ROOT, "lib")}/$1` },
         { find: "@elves/ui", replacement: path.join(UI_SRC_ROOT, "index.ts") },
       ],
     },
@@ -1495,38 +3761,178 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
       })()`);
       assert.equal(replyBelow, true, "针对引导的新助手回复必须渲染在气泡下方");
 
-      // MessageEditInline：AGY 回退提示、/goal + 引用互斥拦截、纯媒体允许提交、提交中星轨彗星锁宽
+      // MessageEditInline：LP-0012 引用预览 Popover 与隔离销毁、LP-0627 AGY 回退提示 / /goal+引用互斥 / 纯媒体按后端分流 / 模型能力 / 引导框、LP-0629 标签/表单/键盘快捷键
       const editCheck = await cdp.eval(`(() => {
         const agyHost = document.getElementById('edit-agy-host');
+        const form = agyHost.querySelector('form.message-editor');
         const revertHint = agyHost.querySelector('[data-role="message-editor-revert-hint"]');
         const hasRevertHint = Boolean(revertHint && revertHint.textContent.includes('回退本轮已修改的文件'));
         const hasHintIcon = Boolean(agyHost.querySelector('.message-editor-hint-icon'));
         const ta = agyHost.querySelector('textarea');
+        const sendBtn = agyHost.querySelector('button.message-editor-send');
+        const cancelBtn = agyHost.querySelector('button.message-editor-cancel');
+        const agyDescribedByHint = Boolean(revertHint?.id && ta.getAttribute('aria-describedby') === revertHint.id && sendBtn.getAttribute('aria-describedby') === revertHint.id);
+        const agyTaLabel = ta.getAttribute('aria-label');
+        const mediaHost = document.getElementById('edit-media-only-host');
+        const mediaTaLabel = mediaHost.querySelector('textarea')?.getAttribute('aria-label');
+        const mediaSaveBtn = mediaHost.querySelector('button.message-editor-send');
+        const mediaSaveDisabled = mediaSaveBtn.disabled;
+        mediaSaveBtn.click();
+
+        const claudeHost = document.getElementById('edit-claude-media-host');
+        const claudeSendBtn = claudeHost.querySelector('button.message-editor-send');
+        const claudeStatus = claudeHost.querySelector('[data-role="message-editor-status"]')?.textContent || '';
+
         const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
         setter.call(ta, '/goal 重写全部模块');
         ta.dispatchEvent(new Event('input', { bubbles: true }));
-        const mediaHost = document.getElementById('edit-media-only-host');
-        const mediaSaveBtn = Array.from(mediaHost.querySelectorAll('button')).find(b => b.textContent.includes('保存'));
-        const mediaSaveDisabled = mediaSaveBtn.disabled;
-        mediaSaveBtn.click();
-        return { hasRevertHint, hasHintIcon, mediaSaveDisabled };
+        return {
+          isForm: Boolean(form),
+          hasRevertHint,
+          hasHintIcon,
+          agyDescribedByHint,
+          agyTaLabel,
+          mediaTaLabel,
+          cancelAria: cancelBtn?.getAttribute('aria-label'),
+          sendAria: sendBtn?.getAttribute('aria-label'),
+          sendType: sendBtn?.getAttribute('type'),
+          sendText: sendBtn?.textContent?.trim(),
+          mediaSaveDisabled,
+          claudeSendDisabled: claudeSendBtn?.disabled,
+          claudeStatus,
+        };
       })()`);
+      assert.equal(editCheck.isForm, true, "LP-0629：行内编辑器外层必须为 <form class='message-editor'>");
       assert.equal(editCheck.hasRevertHint, true, "Antigravity 行内编辑必须展示回退工作区文件提示");
       assert.equal(editCheck.hasHintIcon, true, "回退提示必须使用独立首行等高容器 .message-editor-hint-icon");
-      assert.equal(editCheck.mediaSaveDisabled, false, "纯媒体附件无文字正文消息在行内编辑时必须允许直接重发");
+      assert.equal(editCheck.agyDescribedByHint, true, "LP-0627：textarea 与发送按钮 aria-describedby 必须指向当前可见回退提示");
+      assert.equal(editCheck.agyTaLabel, "编辑最后一条消息", "LP-0629：非 messageEditHistory 会话 textarea aria-label 必须为「编辑最后一条消息」");
+      assert.equal(editCheck.mediaTaLabel, "编辑历史消息", "LP-0629：支持 messageEditHistory 会话 textarea aria-label 必须为「编辑历史消息」");
+      assert.equal(editCheck.cancelAria, "取消编辑消息");
+      assert.equal(editCheck.sendAria, "发送修改后的消息");
+      assert.equal(editCheck.sendType, "submit");
+      assert.equal(editCheck.sendText, "发送");
+      assert.equal(editCheck.mediaSaveDisabled, false, "AGY 纯媒体附件无文字正文消息在行内编辑时必须允许直接重发");
+      assert.equal(editCheck.claudeSendDisabled, true, "LP-0627：Claude 纯图片无文件附件且切换不支持的模型时必须禁用发送");
+      assert.match(editCheck.claudeStatus, /当前服务版本不支持编辑消息时切换模型或思考深度/);
 
-      await waitForPageCondition(cdp, `document.getElementById('edit-agy-host').textContent.includes('目标模式（/goal）不能同时附带引用')`, {
+      await waitForPageCondition(
+        cdp,
+        `document.getElementById('edit-agy-host').textContent.includes('目标模式暂不支持附带引用，请先移除引用或取消目标前缀。')`,
+        { timeoutMs: 2000 },
+      );
+      const conflictCheck = await cdp.eval(`(() => {
+        const agyHost = document.getElementById('edit-agy-host');
+        const sendBtn = agyHost.querySelector('button.message-editor-send');
+        const statusEl = agyHost.querySelector('[data-role="message-editor-status"]');
+        const ta = agyHost.querySelector('textarea');
+        return {
+          disabled: sendBtn.disabled,
+          describedByStatus: Boolean(statusEl?.id && ta.getAttribute('aria-describedby') === statusEl.id),
+        };
+      })()`);
+      assert.equal(conflictCheck.disabled, true, "/goal + 引用组合必须禁用发送按钮");
+      assert.equal(conflictCheck.describedByStatus, true, "LP-0627：状态错误出现时 aria-describedby 必须切换到状态节点");
+
+      // LP-0627：submitting 态验证（form aria-busy、input readOnly、busyLabel、星轨彗星、分阶段进度与 Escape 禁止取消）
+      await cdp.eval(`window.__sceneSteering.setEditProgressStage('rewinding'); window.__sceneSteering.setEditSubmitting(true);`);
+      await waitForPageCondition(cdp, `Boolean(document.querySelector('#edit-agy-host [data-icon="sessionActive"]'))`, { timeoutMs: 2000 });
+      const busyCheck = await cdp.eval(`(() => {
+        const agyHost = document.getElementById('edit-agy-host');
+        const form = agyHost.querySelector('form.message-editor');
+        const ta = agyHost.querySelector('textarea');
+        const sendBtn = agyHost.querySelector('button.message-editor-send');
+        const cancelBtn = agyHost.querySelector('button.message-editor-cancel');
+        const statusEl = agyHost.querySelector('[data-role="message-editor-status"]');
+        ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        return {
+          formAriaBusy: form.getAttribute('aria-busy'),
+          inputReadOnly: ta.readOnly,
+          sendAriaLabel: sendBtn.getAttribute('aria-label'),
+          cancelDisabled: cancelBtn.disabled,
+          statusText: statusEl?.textContent,
+          hasErrorClass: statusEl?.classList.contains('error-text'),
+          cancelCount: window.__sceneSteering.getEditCancelCount(),
+        };
+      })()`);
+      assert.equal(busyCheck.formAriaBusy, "true");
+      assert.equal(busyCheck.inputReadOnly, true);
+      assert.equal(busyCheck.sendAriaLabel, "正在提交修改后的消息");
+      assert.equal(busyCheck.cancelDisabled, true);
+      assert.equal(busyCheck.statusText, "正在回退本轮，请勿重复发送。");
+      assert.equal(busyCheck.hasErrorClass, false);
+      assert.equal(busyCheck.cancelCount, 0, "LP-0629：提交中按 Escape 不得取消编辑");
+
+      await cdp.eval(`window.__sceneSteering.setEditSubmitting(false); window.__sceneSteering.setEditProgressStage('');`);
+      await waitForPageCondition(cdp, `document.querySelector('#edit-agy-host form.message-editor')?.getAttribute('aria-busy') === 'false'`, {
         timeoutMs: 2000,
       });
-      const conflictDisabled = await cdp.eval(
-        `Array.from(document.getElementById('edit-agy-host').querySelectorAll('button')).find(b => b.textContent.includes('保存')).disabled`,
-      );
-      assert.equal(conflictDisabled, true, "/goal + 引用组合必须禁用保存按钮");
 
-      await cdp.eval(`window.__sceneSteering.setEditSubmitting(true)`);
-      await waitForPageCondition(cdp, `Boolean(document.querySelector('#edit-agy-host [data-icon="sessionActive"]'))`, { timeoutMs: 2000 });
+      // LP-0627：AGY 首次引导框（本机桌面端打开终端 + 复制失败展开命令块，以及远程端屏蔽本机终端按钮）
+      await cdp.eval(`window.__sceneSteering.setEditOnboarding({ command: 'agy --login', instanceLabel: '本机 AGY' })`);
+      await waitForPageCondition(cdp, `Boolean(document.querySelector('#edit-agy-host [data-role="message-editor-onboarding"]'))`, { timeoutMs: 2000 });
+      const onboardingDesktopCheck = await cdp.eval(`(() => {
+        const box = document.querySelector('#edit-agy-host [data-role="message-editor-onboarding"]');
+        const openBtn = box.querySelector('button.message-editor-onboarding-open');
+        const copyBtn = box.querySelector('button.message-editor-onboarding-copy');
+        const cmdBefore = Boolean(box.querySelector('[data-role="message-editor-onboarding-cmd"]'));
+        openBtn.click();
+        copyBtn.click();
+        return { hasOpen: Boolean(openBtn), hasCopy: Boolean(copyBtn), cmdBefore };
+      })()`);
+      assert.equal(onboardingDesktopCheck.hasOpen, true);
+      assert.equal(onboardingDesktopCheck.hasCopy, true);
+      assert.equal(onboardingDesktopCheck.cmdBefore, false, "本机桌面端默认不展开命令块");
+      await waitForPageCondition(cdp, `document.querySelector('#edit-agy-host [data-role="message-editor-onboarding-cmd"]')?.textContent === 'agy --login'`, {
+        timeoutMs: 2000,
+      });
+      const launchCalls = await cdp.eval(`window.__sceneSteering.getOnboardingLaunchCalls()`);
+      assert.equal(launchCalls, 1, "点击「打开终端完成引导」必须触发回调");
+
+      await cdp.eval(`window.__sceneSteering.setOnboardingDesktop(false)`);
+      await waitForPageCondition(cdp, `!document.querySelector('#edit-agy-host button.message-editor-onboarding-open')`, { timeoutMs: 2000 });
+      await cdp.eval(`window.__sceneSteering.setEditOnboarding(null)`);
+
+      // LP-0012：行内编辑顶部引用点击预览 Popover，退出编辑（卸载）仅关闭所属预览、绝不误关同页主输入区预览 Popover
+      await cdp.eval(`(() => {
+        document.querySelector('#main-composer-quotes-host button.quote-pill-main')?.click();
+        document.querySelector('#edit-agy-host button.quote-pill-main')?.click();
+      })()`);
+      await waitForPageCondition(
+        cdp,
+        `(() => {
+          const pops = Array.from(document.querySelectorAll('[data-role="quote-preview-popover"]')).map(el => el.textContent || '');
+          return pops.some(t => t.includes('待编辑引用内容')) && pops.some(t => t.includes('主输入框引用预览正文'));
+        })()`,
+        { timeoutMs: 2000 },
+      );
+      await cdp.eval(`window.__sceneSteering.setShowAgyEditor(false)`);
+      await waitForPageCondition(
+        cdp,
+        `(() => {
+          const pops = Array.from(document.querySelectorAll('[data-role="quote-preview-popover"]')).map(el => el.textContent || '');
+          return !pops.some(t => t.includes('待编辑引用内容')) && pops.some(t => t.includes('主输入框引用预览正文'));
+        })()`,
+        { timeoutMs: 2000 },
+      );
+
+      // LP-0629：Enter 模式下桌面 Ctrl+Enter 手动插换行不提交；Android 容器 Enter 换行不误发；空闲 Escape 取消
+      const shortcutCheck = await cdp.eval(`(() => {
+        const deskTa = document.querySelector('#edit-shortcut-host textarea');
+        deskTa.focus();
+        deskTa.setSelectionRange(deskTa.value.length, deskTa.value.length);
+        deskTa.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }));
+        const androidTa = document.querySelector('#edit-android-shortcut-host textarea');
+        androidTa.focus();
+        androidTa.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+        deskTa.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        return { deskValue: deskTa.value };
+      })()`);
+      assert.equal(shortcutCheck.deskValue, "第一行\n", "LP-0629：Enter 模式下 Ctrl+Enter 必须在选区处手动插入换行");
+      await waitForPageCondition(cdp, `window.__sceneSteering.getEditCancelCount() === 1`, { timeoutMs: 2000 });
+
       const saveLog = await cdp.eval(`window.__sceneSteering.getEditSaveLog()`);
-      assert.deepEqual(saveLog, [{ kind: "media-only", text: "" }]);
+      assert.deepEqual(saveLog, [{ kind: "media-only", text: "" }], "桌面 Ctrl+Enter 与 Android Enter 均不得误触发提交");
     });
 
     /* ==================== 6. GoalBannerCard 共享调度器与 TranscriptEventLine ==================== */
@@ -1815,6 +4221,321 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
       assert.equal(detachedCheck.markReadCount, markReadBeforeDetached, "DETACHED 模式下必须显式抑制任何新增自动已读上报");
     });
 
+    /* ==================== 9. LPK-transcript-02：LP-0051 / LP-0410 / LP-0635 / LP-0563 / LP-0617 DOM 验收 ==================== */
+    // 原旧用例：scripts/antigravity-pending-steering.test.mjs:181
+    await t.test(
+      "9a. LP-0051: 双层引导完整阶段（deferWorkingBelow / 并行命令+思考 / itemsNextCursor 键隔离 / 原地晋升复用 pending-thinking / 审批压缩抑制）",
+      async () => {
+        await switchScene("lpk-transcript-02", "#lp0051-host");
+        const userOrigin = { id: "u0", type: "userMessage", content: [{ type: "text", text: "原始问题" }] };
+        const steerBubble = pending => ({
+          id: "turn-1-steer-q1",
+          type: "userMessage",
+          pendingSteering: pending,
+          content: [{ type: "text", text: "新会话也要放到前面" }],
+        });
+        const renderPhase = async ({
+          startedAgoMs,
+          items,
+          status = "inProgress",
+          active = true,
+          extra = {},
+          compacting = false,
+          approvals = [],
+          activeFlags = [],
+        }) => {
+          const now = Date.now();
+          const turn = {
+            id: "turn-1",
+            status,
+            turnStartedAtMs: now - startedAgoMs,
+            ...(status === "completed" ? { turnCompletedAtMs: now } : {}),
+            ...extra,
+            items,
+          };
+          await cdp.eval(`window.__sceneLpk02.setSteerState(${JSON.stringify({ turn, active, compacting, approvals, activeFlags })})`);
+          await cdp.eval(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+          return cdp.eval(`(() => {
+          const host = document.getElementById('lp0051-host');
+          const workingLabels = [...host.querySelectorAll('.working-label')].map(el => ({
+            className: el.className,
+            text: (el.textContent || '').trim(),
+            top: Math.round(el.getBoundingClientRect().top),
+          }));
+          const steerEl = host.querySelector('[data-message-id="turn-1-steer-q1"]');
+          const steerStyle = steerEl ? {
+            pendingSteering: steerEl.getAttribute('data-pending-steering') || '',
+            hasPulse: Boolean(steerEl.querySelector('.animate-pulse, .animate-ping, [data-testid="pending-bubble-pulse"], .pending-badge, .steering-badge')),
+            bubbleText: (steerEl.querySelector('.user-bubble')?.textContent || '').trim(),
+            top: Math.round(steerEl.getBoundingClientRect().top),
+            bottom: Math.round(steerEl.getBoundingClientRect().bottom),
+          } : null;
+          const tailThinkEl = host.querySelector('[data-activity-key="turn-1:pending-thinking"]');
+          const histLoadEl = host.querySelector('[data-activity-key="turn-1:history-load-pending"]');
+          const oldReplyEl = host.querySelector('[data-message-id="m1"]');
+          const newReplyEl = host.querySelector('[data-message-id="m2"]');
+          return {
+            workingLabels,
+            steerStyle,
+            tailThinkRect: tailThinkEl ? { top: Math.round(tailThinkEl.getBoundingClientRect().top), bottom: Math.round(tailThinkEl.getBoundingClientRect().bottom) } : null,
+            hasHistLoadKey: Boolean(histLoadEl),
+            oldReplyRect: oldReplyEl ? { top: Math.round(oldReplyEl.getBoundingClientRect().top), bottom: Math.round(oldReplyEl.getBoundingClientRect().bottom) } : null,
+            newReplyRect: newReplyEl ? { top: Math.round(newReplyEl.getBoundingClientRect().top), bottom: Math.round(newReplyEl.getBoundingClientRect().bottom) } : null,
+          };
+        })()`);
+        };
+
+        // 阶段 1：慢步骤思考中 + 已接单 pendingSteering
+        const phase1 = await renderPhase({
+          startedAgoMs: 12000,
+          items: [userOrigin, { id: "t1", type: "reasoning", status: "inProgress", content: ["慢步骤长推理"] }, steerBubble(true)],
+        });
+        assert.equal(phase1.steerStyle?.bubbleText, "新会话也要放到前面");
+        assert.equal(phase1.steerStyle?.hasPulse, false, "运行中待生效引导无脉冲动画或状态徽章");
+        assert.ok(phase1.tailThinkRect, "底部待生效气泡下方必须挂载 turn-1:pending-thinking 节点");
+        assert.equal(phase1.workingLabels.length, 1, `上下不得重复出现两个“正在思考”流光：${JSON.stringify(phase1.workingLabels)}`);
+        assert.equal(phase1.workingLabels[0].text, "正在思考");
+        assert.ok(phase1.workingLabels[0].top >= phase1.steerStyle.bottom - 4, "唯一“正在思考”应位于待生效气泡下方");
+
+        // 阶段 1b：上方存在进行中命令工具时保留“正在运行命令”，底部保留“正在思考”
+        const phase1b = await renderPhase({
+          startedAgoMs: 20000,
+          items: [userOrigin, { id: "c1", type: "commandExecution", status: "inProgress", command: "cargo test" }, steerBubble(true)],
+        });
+        assert.ok(
+          phase1b.workingLabels.some(item => item.text.includes("正在运行命令")),
+          `上方存在真实进行中命令时应继续显示真实工具进度：${JSON.stringify(phase1b.workingLabels)}`,
+        );
+        assert.ok(
+          phase1b.workingLabels.some(item => item.text === "正在思考" && item.top >= phase1b.steerStyle.bottom - 4),
+          `底部待生效气泡下方仍应显示“正在思考”承接：${JSON.stringify(phase1b.workingLabels)}`,
+        );
+
+        // 阶段 1c：并行命令 + 末尾 reasoning 时上方保留“正在运行命令”且上下仅 1 个“正在思考”
+        const phase1c = await renderPhase({
+          startedAgoMs: 25000,
+          items: [
+            userOrigin,
+            { id: "c1", type: "commandExecution", status: "inProgress", command: "cargo test" },
+            { id: "t2", type: "reasoning", status: "inProgress", content: ["等待命令输出"] },
+            steerBubble(true),
+          ],
+        });
+        const thinking1c = phase1c.workingLabels.filter(item => item.text === "正在思考");
+        assert.equal(thinking1c.length, 1, `并行工具伴随末尾思考时上下只能有一个“正在思考”：${JSON.stringify(phase1c.workingLabels)}`);
+        assert.ok(thinking1c[0].top >= phase1c.steerStyle.bottom - 4);
+        assert.ok(phase1c.workingLabels.some(item => item.text.includes("正在运行命令")));
+
+        // 阶段 1d：带 itemsNextCursor 且无工作项时与底部 pending-thinking 键隔离且仅 1 个“正在思考”
+        const phase1d = await renderPhase({
+          startedAgoMs: 30000,
+          extra: { itemsNextCursor: "older-cursor-1" },
+          items: [userOrigin, steerBubble(true)],
+        });
+        assert.equal(phase1d.hasHistLoadKey, true, "带 itemsNextCursor 的空占位应使用独立键 turn-1:history-load-pending");
+        assert.ok(phase1d.tailThinkRect, "底部待生效引导下方仍应保留独立的 turn-1:pending-thinking 节点");
+        const thinking1d = phase1d.workingLabels.filter(item => item.text === "正在思考");
+        assert.equal(thinking1d.length, 1, `带 historyLoad 的空占位内部不得渲染第二个“正在思考”：${JSON.stringify(phase1d.workingLabels)}`);
+        assert.ok(thinking1d[0].top >= phase1d.steerStyle.bottom - 4);
+
+        // 阶段 2 & 3：迟到正文在气泡上方，转正后清除 data-pending-steering 且纵向位移 <= 4px，复用同一 pending-thinking 节点
+        const doneReasoning = { id: "t1", type: "reasoning", status: "completed", content: ["慢步骤长推理"] };
+        const phase2 = await renderPhase({
+          startedAgoMs: 45000,
+          items: [userOrigin, doneReasoning, { id: "m1", type: "agentMessage", status: "inProgress", text: "旧慢步骤迟到的长回复正文" }, steerBubble(true)],
+        });
+        assert.ok(phase2.oldReplyRect && phase2.steerStyle && phase2.tailThinkRect);
+        assert.ok(phase2.oldReplyRect.bottom <= phase2.steerStyle.top + 4, "旧慢步骤回复必须在引导气泡上方");
+        assert.ok(phase2.tailThinkRect.top >= phase2.steerStyle.bottom - 4);
+
+        const doneOldReply = { id: "m1", type: "agentMessage", status: "completed", text: "旧慢步骤迟到的长回复正文" };
+        const phase3 = await renderPhase({
+          startedAgoMs: 66000,
+          items: [userOrigin, doneReasoning, doneOldReply, steerBubble(false)],
+        });
+        assert.equal(phase3.steerStyle?.pendingSteering, "", "晋升后清除 data-pending-steering");
+        assert.ok(
+          Math.abs(phase3.steerStyle.top - phase2.steerStyle.top) <= 4,
+          `原地晋升纵向位移应 <= 4px：before=${phase2.steerStyle.top}, after=${phase3.steerStyle.top}`,
+        );
+        assert.ok(phase3.tailThinkRect && phase3.tailThinkRect.top >= phase3.steerStyle.bottom - 4, "晋升后同一 pending-thinking 节点继续在气泡下方平滑承接");
+
+        // 阶段 3b：压缩或审批激活时隐藏底部承接节点
+        const phaseSuppressed = await renderPhase({
+          startedAgoMs: 68000,
+          compacting: true,
+          items: [userOrigin, doneReasoning, doneOldReply, steerBubble(true)],
+        });
+        assert.equal(phaseSuppressed.tailThinkRect, null, "压缩锁定时必须隐藏底部 pending-thinking 承接节点");
+
+        // 阶段 4：新回复严格出现在已转正引导气泡下方
+        const phase4 = await renderPhase({
+          startedAgoMs: 75000,
+          status: "completed",
+          active: false,
+          items: [
+            userOrigin,
+            doneReasoning,
+            doneOldReply,
+            steerBubble(false),
+            { id: "m2", type: "agentMessage", status: "completed", text: "明白，已将新会话排到前面" },
+          ],
+        });
+        assert.ok(phase4.newReplyRect && phase4.steerStyle && phase4.newReplyRect.top >= phase4.steerStyle.bottom - 4, "新回复必须出现在已转正引导气泡下方");
+      },
+    );
+
+    await t.test("9b. LP-0410 / LP-0635: ToolCallDetailCard 并发锁、同步/普通失败语义与折叠丢弃迟到回包", async () => {
+      await switchScene("lpk-transcript-02", "#lp0410-0635-host");
+      // 展开卡片
+      await cdp.eval(`document.querySelector('#lp0410-0635-host [data-role="tool-call-detail-card"] > button').click()`);
+      await waitForPageCondition(cdp, `Boolean(document.querySelector('#lp0410-0635-host [data-role="tool-call-deferred-stub"]'))`, { timeoutMs: 2000 });
+
+      // 1) 并发锁：连续触发两次点击，仅发 1 次请求；loading 态挂 .tool-hydrate-loading、禁用且文案与 aria-label 为“正在加载完整输出...”
+      await cdp.eval(`(() => {
+        window.__sceneLpk02.resetHydrateCalls();
+        window.__sceneLpk02.setHydrateMode("manual");
+      })()`);
+      await cdp.eval(`(() => {
+        const btn = document.querySelector('#lp0410-0635-host [data-role="tool-call-deferred-stub"] button');
+        btn.click();
+        btn.click();
+      })()`);
+      await waitForPageCondition(cdp, `Boolean(document.querySelector('#lp0410-0635-host .tool-hydrate-loading'))`, { timeoutMs: 2000 });
+      const loadingState = await cdp.eval(`(() => {
+        const card = document.querySelector('#lp0410-0635-host [data-role="tool-call-detail-card"]');
+        const btn = card.querySelector('[data-role="tool-call-deferred-stub"] button');
+        return {
+          calls: window.__sceneLpk02.getHydrateCalls(),
+          hasLoadingClass: card.classList.contains('tool-hydrate-loading'),
+          disabled: btn.disabled,
+          text: btn.textContent.trim(),
+          ariaLabel: btn.getAttribute('aria-label'),
+        };
+      })()`);
+      assert.equal(loadingState.calls, 1, "补水期间并发锁必须阻止重复请求");
+      assert.equal(loadingState.hasLoadingClass, true);
+      assert.equal(loadingState.disabled, true);
+      assert.equal(loadingState.text, "正在加载完整输出...");
+      assert.equal(loadingState.ariaLabel, "正在加载完整输出...");
+
+      // 2) 折叠卡片置 disposed：收起后清除 .tool-hydrate-loading，迟到拒绝回包必须被丢弃，再次展开不残留旧错误
+      await cdp.eval(`document.querySelector('#lp0410-0635-host [data-role="tool-call-detail-card"] > button').click()`);
+      await waitForPageCondition(cdp, `!document.querySelector('#lp0410-0635-host [data-role="tool-call-body"]')`, { timeoutMs: 2000 });
+      const collapsedLoading = await cdp.eval(
+        `document.querySelector('#lp0410-0635-host [data-role="tool-call-detail-card"]').classList.contains('tool-hydrate-loading')`,
+      );
+      assert.equal(collapsedLoading, false, "卡片折叠时必须清除 .tool-hydrate-loading");
+      await cdp.eval(`window.__sceneLpk02.rejectPendingHydrate("迟到失败不应渲染", 0)`);
+      await cdp.eval(`new Promise(r => setTimeout(r, 40))`);
+      await cdp.eval(`document.querySelector('#lp0410-0635-host [data-role="tool-call-detail-card"] > button').click()`);
+      await waitForPageCondition(cdp, `Boolean(document.querySelector('#lp0410-0635-host [data-role="tool-call-deferred-stub"]'))`, { timeoutMs: 2000 });
+      const afterLateReject = await cdp.eval(`(() => {
+        const stub = document.querySelector('#lp0410-0635-host [data-role="tool-call-deferred-stub"]');
+        return {
+          errorText: stub.querySelector('.tool-hydrate-error')?.textContent?.trim() || '',
+          buttonText: stub.querySelector('button')?.textContent?.trim() || '',
+        };
+      })()`);
+      assert.equal(afterLateReject.errorText, "", "折叠期间迟到的回包错误必须被 disposed 守卫丢弃");
+      assert.equal(afterLateReject.buttonText, "加载完整输出");
+
+      // 3) 普通错误：加“加载完整输出失败：”前缀，按钮恢复原文案“加载完整输出”
+      await cdp.eval(`window.__sceneLpk02.setHydrateMode("plain-error")`);
+      await cdp.eval(`document.querySelector('#lp0410-0635-host [data-role="tool-call-deferred-stub"] button').click()`);
+      await waitForPageCondition(cdp, `Boolean(document.querySelector('#lp0410-0635-host .tool-hydrate-error'))`, { timeoutMs: 2000 });
+      const plainErr = await cdp.eval(`(() => {
+        const stub = document.querySelector('#lp0410-0635-host [data-role="tool-call-deferred-stub"]');
+        return {
+          errorText: stub.querySelector('.tool-hydrate-error')?.textContent?.trim() || '',
+          buttonText: stub.querySelector('button')?.textContent?.trim() || '',
+        };
+      })()`);
+      assert.equal(plainErr.errorText, "加载完整输出失败：网络断开");
+      assert.equal(plainErr.buttonText, "加载完整输出", "普通失败后按钮必须恢复原文案“加载完整输出”");
+
+      // 4) 空错误：兜底带句号“加载完整输出失败，请重试。”
+      await cdp.eval(`window.__sceneLpk02.setHydrateMode("empty-error")`);
+      await cdp.eval(`document.querySelector('#lp0410-0635-host [data-role="tool-call-deferred-stub"] button').click()`);
+      await waitForPageCondition(cdp, `document.querySelector('#lp0410-0635-host .tool-hydrate-error')?.textContent?.includes('请重试。')`, {
+        timeoutMs: 2000,
+      });
+
+      // 5) SESSION_STORE_SYNCING 错误：按钮切换“重试加载完整输出”
+      await cdp.eval(`window.__sceneLpk02.setHydrateMode("sync-error")`);
+      await cdp.eval(`document.querySelector('#lp0410-0635-host [data-role="tool-call-deferred-stub"] button').click()`);
+      await waitForPageCondition(
+        cdp,
+        `document.querySelector('#lp0410-0635-host [data-role="tool-call-deferred-stub"] button')?.textContent?.trim() === '重试加载完整输出'`,
+        { timeoutMs: 2000 },
+      );
+    });
+
+    await t.test("9c. LP-0563: DOM 渲染 turn-end.muted（撤回提示、未回复与中断「已停止」+ 原生中断悬浮说明）", async () => {
+      await switchScene("lpk-transcript-02", "#lp0563-host");
+      const notes = await cdp.eval(`(() => {
+        return [...document.querySelectorAll('#lp0563-host small.turn-end.muted')].map(el => ({
+          text: el.textContent.trim(),
+          nativeId: el.dataset.nativeInterruption || '',
+          title: el.getAttribute('title') || '',
+        }));
+      })()`);
+      assert.equal(notes.length, 3, `应渲染 3 条 turn-end.muted，实测：${JSON.stringify(notes)}`);
+      assert.equal(notes[0].text, "已撤回：Claude 在开始回复前停止，原文已放回原版终端输入框，不会进入对话");
+      assert.equal(notes[1].text, "本轮已结束，未生成回复");
+      assert.equal(notes[2].text, "已停止");
+      assert.equal(notes[2].nativeId, "ni-99");
+      assert.equal(notes[2].title, "Claude 原生中断记录：[Request interrupted by user]");
+    });
+
+    await t.test("9d. LP-0617: ActivityGroup 不可折叠守卫、折叠恢复内部 .tool-output 滚动位与展开触发 historyLoad 补载", async () => {
+      await switchScene("lpk-transcript-02", "#lp0617-host");
+      // 1) !collapsible 时点击 summary 阻止折叠保持展开
+      await cdp.eval(`document.querySelector('#lp0617-uncollapsible summary.activity-summary').click()`);
+      const uncollapsibleOpen = await cdp.eval(`document.querySelector('#lp0617-uncollapsible details.activity-group').open`);
+      assert.equal(uncollapsibleOpen, true, "不可折叠活动组点击摘要不得折叠");
+
+      // 2) 可折叠活动组展开 -> 展开命令组 -> 展开步骤 -> 滚动 .tool-output -> 收起外层再展开 -> 滚动位恢复
+      await cdp.eval(`document.querySelector('#lp0617-scroll-restore summary.activity-summary').click()`);
+      await waitForPageCondition(cdp, `Boolean(document.querySelector('#lp0617-scroll-restore summary.command-group-summary'))`, { timeoutMs: 2000 });
+      await cdp.eval(`document.querySelector('#lp0617-scroll-restore summary.command-group-summary').click()`);
+      await waitForPageCondition(cdp, `Boolean(document.querySelector('#lp0617-scroll-restore details.tool-item > summary'))`, { timeoutMs: 2000 });
+      await cdp.eval(`document.querySelector('#lp0617-scroll-restore details.tool-item > summary').click()`);
+      await waitForPageCondition(cdp, `Boolean(document.querySelector('#lp0617-scroll-restore .tool-output'))`, { timeoutMs: 2000 });
+
+      const scrolledBefore = await cdp.eval(`(() => {
+        const out = document.querySelector('#lp0617-scroll-restore .tool-output');
+        out.scrollTop = 120;
+        out.dispatchEvent(new Event('scroll', { bubbles: false }));
+        return { scrollTop: Math.round(out.scrollTop), scrollHeight: out.scrollHeight, clientHeight: out.clientHeight };
+      })()`);
+      assert.ok(scrolledBefore.scrollTop >= 80, `测试前提：.tool-output 应可滚动，实测 ${JSON.stringify(scrolledBefore)}`);
+
+      // 收起外层活动组再重新展开
+      await cdp.eval(`document.querySelector('#lp0617-scroll-restore summary.activity-summary').click()`);
+      await waitForPageCondition(cdp, `!document.querySelector('#lp0617-scroll-restore details.activity-group').open`, { timeoutMs: 2000 });
+      await cdp.eval(`document.querySelector('#lp0617-scroll-restore summary.activity-summary').click()`);
+      await waitForPageCondition(cdp, `Boolean(document.querySelector('#lp0617-scroll-restore .tool-output'))`, { timeoutMs: 2000 });
+      await cdp.eval(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+      const restoredTop = await cdp.eval(`Math.round(document.querySelector('#lp0617-scroll-restore .tool-output').scrollTop)`);
+      assert.ok(
+        Math.abs(restoredTop - scrolledBefore.scrollTop) <= 4,
+        `外层活动组收起再展开后 .tool-output 滚动位置必须恢复：before=${scrolledBefore.scrollTop}, after=${restoredTop}`,
+      );
+
+      // 3) 携带 historyLoad：默认收起不触发，展开外层自动触发补载，且空步骤展示「较早的过程记录」与加载按钮
+      await cdp.eval(`window.__sceneLpk02.resetHistoryLoadCalls()`);
+      assert.deepEqual(await cdp.eval(`window.__sceneLpk02.getHistoryLoadCalls()`), [], "收起态不得提前触发 historyLoad");
+      await cdp.eval(`document.querySelector('#lp0617-history-load summary.activity-summary').click()`);
+      await waitForPageCondition(cdp, `window.__sceneLpk02.getHistoryLoadCalls().length >= 1`, { timeoutMs: 2000 });
+      const histState = await cdp.eval(`(() => ({
+        calls: window.__sceneLpk02.getHistoryLoadCalls(),
+        summaryText: document.querySelector('#lp0617-history-load .command-group-title')?.textContent?.trim() || '',
+      }))()`);
+      assert.deepEqual(histState.calls[0], { turnId: "turn-hist-1", cursor: "cursor-older-1" });
+      assert.equal(histState.summaryText, "较早的过程记录");
+    });
+
     // 全局零未捕获运行时异常校验
     const runtimeErrors = await cdp.eval(`window.__convDom.getRuntimeErrors()`);
     assert.deepEqual(runtimeErrors, [], "全流程真实浏览器渲染与交互必须零未捕获异常");
@@ -1834,4 +4555,2247 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
       await server.close();
     } catch {}
   }
+});
+
+describe("LPK-root-pane-02: 逻辑对齐行为测试", () => {
+  let server = null;
+  let browser = null;
+  let cdp = null;
+
+  const setViewport = async (width, height, mobile = false) => {
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width,
+      height,
+      deviceScaleFactor: 1,
+      mobile,
+    });
+  };
+
+  const openSubScene = async subScene => {
+    await cdp.eval(`window.__convDom.setScene("lpk-root-pane-02")`);
+    await waitForPageCondition(cdp, `Boolean(window.__lpkRootPane02)`, { timeoutMs: 6000 });
+    await cdp.eval(`window.__lpkRootPane02.setSubScene(${JSON.stringify(subScene)})`);
+    await waitForPageCondition(cdp, `document.getElementById("lpk-root-pane-02-host")?.dataset.subScene === ${JSON.stringify(subScene)}`, { timeoutMs: 4000 });
+  };
+
+  before(async () => {
+    const executable = await findHeadlessBrowserExecutable();
+    if (!executable) {
+      throw new Error("本机未检测到 Chromium/Edge，无法运行 LPK-root-pane-02 真实浏览器验证");
+    }
+    const routes = await buildConversationFixtureRoutes();
+    server = await startFixtureServer(routes);
+    browser = await launchHeadlessBrowserProcess({
+      executablePath: executable,
+      prefix: "elves-lpk-root-pane-02-",
+      windowSize: "1280,860",
+    });
+    cdp = new CdpClient(browser.pageWsUrl);
+    await cdp.send("Page.enable");
+    await cdp.send("Runtime.enable");
+    await setViewport(1280, 860, false);
+    await cdp.send("Page.navigate", { url: `${server.baseUrl}/__conversation-pane-dom-fixture.html` });
+    await waitForPageCondition(cdp, `Boolean(window.__convDom)`, { timeoutMs: 10000 });
+  });
+
+  after(async () => {
+    if (cdp) {
+      try {
+        await cdp.close();
+      } catch {}
+    }
+    if (browser) {
+      try {
+        await browser.close();
+      } catch {}
+    }
+    if (server) {
+      try {
+        await server.close();
+      } catch {}
+    }
+  });
+
+  // 源自旧用例：scripts/user-message-nav.test.mjs:719
+  // "user-message-nav: 显示门槛（0/1/3/4 条、桌面主会话、<48px vs >=48px）与空闲异步调度零首屏阻塞"
+  test("LP-0083: UserMessageNavRail 空闲异步调度零首屏阻塞与显示门槛（0/1/3/4 条、47px vs 48px、桌面主会话）", async () => {
+    await setViewport(1280, 860, false);
+    await openSubScene("lp0083");
+
+    // 拦截 requestIdleCallback / cancelIdleCallback 构造显式空闲队列，还原旧用例同步挂载断言
+    const mountCheck = await cdp.eval(`(() => {
+      const origRIC = window.requestIdleCallback;
+      const origCIC = window.cancelIdleCallback;
+      const idleQueue = [];
+      let nextToken = 1;
+      window.__lp0083OrigRIC = origRIC;
+      window.__lp0083OrigCIC = origCIC;
+      window.__lp0083IdleQueue = idleQueue;
+      window.requestIdleCallback = (cb, opts) => {
+        const id = nextToken++;
+        idleQueue.push({ id, cb, opts, cancelled: false });
+        return id;
+      };
+      window.cancelIdleCallback = id => {
+        const entry = idleQueue.find(item => item.id === id);
+        if (entry) entry.cancelled = true;
+      };
+      window.__lp0083FlushIdle = () => {
+        let ran = 0;
+        while (idleQueue.length) {
+          const item = idleQueue.shift();
+          if (!item.cancelled) {
+            ran += 1;
+            item.cb({ didTimeout: false, timeRemaining: () => 50 });
+          }
+        }
+        return ran;
+      };
+      window.__lpkRootPane02.lp0083.setNavCount(4);
+      window.__lpkRootPane02.lp0083.setNavGutter(80);
+      window.__lpkRootPane02.lp0083.setNavDesktopMain(true);
+      window.__lpkRootPane02.lp0083.setNavMounted(true);
+      return true;
+    })()`);
+    assert.equal(mountCheck, true);
+    await new Promise(r => setTimeout(r, 30));
+
+    try {
+      // 1) 首屏零阻塞：空闲队列未 flush 前，必须已入队 >=1 且同步阶段不渲染刻度
+      const beforeIdle = await cdp.eval(`(() => ({
+        queueLen: window.__lp0083IdleQueue.length,
+        hasRail: Boolean(document.querySelector('#lp0083-host [data-role="user-message-nav-rail"]')),
+        tickCount: document.querySelectorAll('#lp0083-host [data-role="user-msg-nav-tick"]').length,
+        hasScheduleHelper: typeof window.__lpkRootPane02.mods.NavRailMod.scheduleNavIdleTask === "function",
+      }))()`);
+      assert.equal(beforeIdle.hasScheduleHelper, true, "UserMessageNavRail 必须导出 scheduleNavIdleTask 空闲调度原语");
+      assert.ok(beforeIdle.queueLen >= 1, `挂载同步阶段必须通过 requestIdleCallback 入队空闲调度，实得 queueLen=${beforeIdle.queueLen}`);
+      assert.equal(beforeIdle.hasRail, false, "首屏空闲回调执行前不得同步渲染导览刻度栏");
+      assert.equal(beforeIdle.tickCount, 0, "首屏空闲回调执行前不得同步渲染刻度节点");
+
+      // 2) flush 空闲队列后 4 条 + 80px 显示
+      await cdp.eval(`window.__lp0083FlushIdle()`);
+      await waitForPageCondition(cdp, `document.querySelectorAll('#lp0083-host [data-role="user-msg-nav-tick"]').length === 4`, { timeoutMs: 2000 });
+
+      // 3) 0 / 1 / 3 条均隐藏
+      for (const count of [0, 1, 3]) {
+        await cdp.eval(`window.__lpkRootPane02.lp0083.setNavCount(${count})`);
+        await waitForPageCondition(cdp, `!document.querySelector('#lp0083-host [data-role="user-message-nav-rail"]')`, { timeoutMs: 2000 });
+      }
+
+      // 4) 4 条且左留白 47px（< 48px）隐藏；刚好 48px（>= 48px）显示
+      await cdp.eval(`window.__lpkRootPane02.lp0083.setNavCount(4); window.__lpkRootPane02.lp0083.setNavGutter(47)`);
+      await new Promise(r => setTimeout(r, 30));
+      assert.equal(await cdp.eval(`Boolean(document.querySelector('#lp0083-host [data-role="user-message-nav-rail"]'))`), false, "47px 左留白应隐藏");
+
+      await cdp.eval(`window.__lpkRootPane02.lp0083.setNavGutter(48)`);
+      await waitForPageCondition(cdp, `document.querySelectorAll('#lp0083-host [data-role="user-msg-nav-tick"]').length === 4`, { timeoutMs: 2000 });
+      assert.equal(await cdp.eval(`document.querySelector('#lp0083-host [data-role="user-message-nav-rail"]')?.getAttribute('data-entry-count')`), "4");
+
+      // 5) 非桌面主会话立即隐藏
+      await cdp.eval(`window.__lpkRootPane02.lp0083.setNavDesktopMain(false)`);
+      await waitForPageCondition(cdp, `!document.querySelector('#lp0083-host [data-role="user-message-nav-rail"]')`, { timeoutMs: 2000 });
+
+      // 6) scheduleNavIdleTask 取消语义：取消后 readTurnIndex 回调绝不执行
+      const readIndexCancelCheck = await cdp.eval(`(() => {
+        let readIndexCalls = 0;
+        const cancel = window.__lpkRootPane02.mods.NavRailMod.scheduleNavIdleTask(() => {
+          readIndexCalls += 1;
+        });
+        const queuedBeforeCancel = window.__lp0083IdleQueue.length;
+        cancel();
+        window.__lp0083FlushIdle();
+        return { queuedBeforeCancel, readIndexCalls };
+      })()`);
+      assert.ok(readIndexCancelCheck.queuedBeforeCancel >= 1, "scheduleNavIdleTask 须将 readTurnIndex 放入空闲队列");
+      assert.equal(readIndexCancelCheck.readIndexCalls, 0, "取消空闲任务后 readTurnIndex 不得执行");
+
+      // 7) 核对 WorkspaceRootApp 使用 scheduleNavIdleTask 调度 readTurnIndex
+      const rootAppSrc = readFileSync(path.join(WORKSPACE_ROOT, "src", "workspace", "WorkspaceRootApp.tsx"), "utf8");
+      assert.match(rootAppSrc, /scheduleNavIdleTask\(/, "WorkspaceRootApp 必须经 scheduleNavIdleTask 空闲调度 /api/read/turnIndex");
+    } finally {
+      await cdp.eval(`(() => {
+        window.__lpkRootPane02.lp0083.setNavMounted(false);
+        if (window.__lp0083OrigRIC) window.requestIdleCallback = window.__lp0083OrigRIC;
+        if (window.__lp0083OrigCIC) window.cancelIdleCallback = window.__lp0083OrigCIC;
+      })()`);
+    }
+  });
+
+  // 源自旧用例：scripts/conversation-pane-parity-streaming.test.mjs:21,134
+  // [P0-1][R1-BUG1] & [P0-2][R2-BUG01]（主/侧 × PC/手机）
+  test("LP-0090: Claude sessionPlan 在后续轮次与 /api/read/thread 同步后保持可见不回滚 + 缺 threadId 事件零崩溃（主/侧 × PC/手机）", async () => {
+    await openSubScene("lp0090");
+    const matrix = [
+      { label: "PC主面板", paneKind: "main", width: 1280, height: 860, isMobile: false, claudeTid: "claude-parity-pc-main", codexTid: "codex-parity-pc-main" },
+      {
+        label: "PC侧边面板",
+        paneKind: "side",
+        width: 1280,
+        height: 860,
+        isMobile: false,
+        claudeTid: "claude-parity-pc-side",
+        codexTid: "codex-parity-pc-side",
+      },
+      {
+        label: "手机主面板",
+        paneKind: "main",
+        width: 390,
+        height: 844,
+        isMobile: true,
+        claudeTid: "claude-parity-mob-main",
+        codexTid: "codex-parity-mob-main",
+      },
+      {
+        label: "手机关联整页",
+        paneKind: "subagent",
+        width: 390,
+        height: 844,
+        isMobile: true,
+        claudeTid: "claude-subagent-mob-side",
+        codexTid: "codex-parity-mob-side",
+      },
+    ];
+
+    for (const target of matrix) {
+      await setViewport(target.width, target.height, target.isMobile);
+
+      // [P0-1][R1-BUG1]: Claude 会话级计划不回滚
+      const p01Result = await cdp.eval(`(async () => {
+        const { setParityCfg, workspaceStores, createConversationController, createWorkspaceEventsBridge } = window.__lpkRootPane02.lp0090;
+        const tid = ${JSON.stringify(target.claudeTid)};
+        workspaceStores.threadLive.getState().removeThread(tid);
+        const serverTurns = [
+          { id: "cl-turn-1", status: "completed", items: [{ id: "cl-a1", type: "agentMessage", status: "completed", text: "Claude 初始回复" }] },
+        ];
+        let readThreadCalls = 0;
+        const controller = createConversationController({
+          paneKind: ${JSON.stringify(target.paneKind)},
+          paneId: "lp0090-" + tid,
+          initialThreadId: tid,
+          transport: {
+            requestJson: async (reqPath, body) => {
+              if (reqPath === "/api/read/thread") {
+                readThreadCalls += 1;
+                return {
+                  thread: { id: tid, backend: "claude", status: { type: "idle" } },
+                  turns: JSON.parse(JSON.stringify(serverTurns)),
+                };
+              }
+              return {};
+            },
+            isReadOnly: () => ${JSON.stringify(target.paneKind === "subagent")},
+          },
+        });
+        const bridge = createWorkspaceEventsBridge({
+          sessionStore: workspaceStores.session,
+          sidebarStore: workspaceStores.sidebar,
+          threadLiveStore: workspaceStores.threadLive,
+          receiptStore: workspaceStores.receipt,
+          streamPacerStore: workspaceStores.streamPacer,
+          getSelectedThreadId: () => tid,
+        });
+        await controller.reloadThread(tid);
+        setParityCfg({ paneKind: ${JSON.stringify(target.paneKind)}, backend: "claude", threadId: tid, isMobile: ${JSON.stringify(target.isMobile)} });
+
+        // 1) 首轮推送 turn/plan/updated 写入会话级 sessionPlan
+        bridge.receive({
+          method: "turn/plan/updated",
+          params: { threadId: tid, turnId: "cl-turn-1", plan: [{ step: "步骤P0：单源计划不回滚", status: "inProgress" }] },
+        });
+        // 2) 启动二轮 cl-turn-2（无 plan）+ 触发 reloadThread 单源同步（服务端不返回 sessionPlan）
+        serverTurns.push({ id: "cl-turn-2", status: "inProgress", items: [{ id: "cl-a2", type: "agentMessage", status: "inProgress", text: "" }] });
+        bridge.receive({
+          method: "turn/started",
+          params: { threadId: tid, turn: { id: "cl-turn-2", status: "inProgress", items: [] } },
+        });
+        bridge.receive({ method: "thread/status/changed", params: { threadId: tid, status: { type: "idle" } } });
+        await controller.reloadThread(tid);
+
+        // 3) 推送二轮流式正文与完成事件
+        bridge.receive({
+          method: "item/started",
+          params: { threadId: tid, turnId: "cl-turn-2", item: { id: "cl-a2", type: "agentMessage", status: "inProgress", text: "" } },
+        });
+        bridge.receive({
+          method: "item/agentMessage/delta",
+          params: { threadId: tid, turnId: "cl-turn-2", itemId: "cl-a2", delta: "二轮跟进回复" },
+        });
+        bridge.receive({
+          method: "item/completed",
+          params: { threadId: tid, turnId: "cl-turn-2", item: { id: "cl-a2", type: "agentMessage", status: "completed", text: "二轮跟进回复" } },
+        });
+        bridge.receive({ method: "turn/completed", params: { threadId: tid, turn: { id: "cl-turn-2", status: "completed" } } });
+        controller.dispose();
+        return { readThreadCalls, sessionPlan: workspaceStores.threadLive.getState().byThreadId[tid]?.sessionPlan ?? null };
+      })()`);
+      assert.ok(p01Result.readThreadCalls >= 2, `[${target.label}] 须触发 /api/read/thread 重读`);
+      assert.ok(Array.isArray(p01Result.sessionPlan) && p01Result.sessionPlan.length === 1, `[${target.label}] sessionPlan 不得被回滚清空`);
+      await waitForPageCondition(
+        cdp,
+        `(() => {
+          const text = document.querySelector('#lp0090-host')?.textContent || '';
+          const planText = document.querySelector('#lp0090-host .turn-plan')?.textContent || '';
+          return text.includes('二轮跟进回复') && planText.includes('步骤P0：单源计划不回滚');
+        })()`,
+        { timeoutMs: 3000 },
+      );
+
+      // [P0-2][R2-BUG01]: 缺 threadId 的 turn/started（含仅 conversationId 与双缺孤儿）零崩溃且后续流正常
+      const p02Result = await cdp.eval(`(() => {
+        const { setParityCfg, workspaceStores, createWorkspaceEventsBridge } = window.__lpkRootPane02.lp0090;
+        const tid = ${JSON.stringify(target.codexTid)};
+        workspaceStores.threadLive.getState().removeThread(tid);
+        workspaceStores.threadLive.getState().ingestTurnsPatch(tid, {
+          mode: "replace",
+          turns: [{ id: "base-t1", status: "completed", items: [{ id: "base-a1", type: "agentMessage", status: "completed", text: "保留基底消息" }] }],
+        });
+        const bridge = createWorkspaceEventsBridge({
+          sessionStore: workspaceStores.session,
+          sidebarStore: workspaceStores.sidebar,
+          threadLiveStore: workspaceStores.threadLive,
+          receiptStore: workspaceStores.receipt,
+          streamPacerStore: workspaceStores.streamPacer,
+          getSelectedThreadId: () => tid,
+        });
+        setParityCfg({ paneKind: ${JSON.stringify(target.paneKind)}, backend: "codex", threadId: tid, isMobile: ${JSON.stringify(target.isMobile)} });
+        let threw = null;
+        try {
+          bridge.receive({
+            method: "turn/started",
+            params: {
+              conversationId: tid,
+              turn: { id: "p02-conv-turn", status: "inProgress", items: [{ id: "p02-conv-a1", type: "agentMessage", status: "completed", text: "无threadId有conversationId正文" }] },
+            },
+          });
+          bridge.receive({
+            method: "turn/started",
+            params: { turn: { id: "orphan-no-tid", status: "inProgress", items: [] } },
+          });
+          bridge.receive({
+            method: "turn/started",
+            params: { threadId: tid, turn: { id: "p02-turn", status: "inProgress", items: [] } },
+          });
+          bridge.receive({
+            method: "item/started",
+            params: { threadId: tid, turnId: "p02-turn", item: { id: "p02-a1", type: "agentMessage", status: "inProgress", text: "" } },
+          });
+          bridge.receive({
+            method: "item/agentMessage/delta",
+            params: { threadId: tid, turnId: "p02-turn", itemId: "p02-a1", delta: "崩溃免疫流式正文" },
+          });
+        } catch (err) {
+          threw = String(err);
+        }
+        return { threw };
+      })()`);
+      assert.equal(p02Result.threw, null, `[${target.label}] 缺失 threadId 的 turn/started 绝不得抛异常`);
+      await waitForPageCondition(
+        cdp,
+        `(() => {
+          const text = document.querySelector('#lp0090-host')?.textContent || '';
+          return text.includes('无threadId有conversationId正文') && text.includes('崩溃免疫流式正文');
+        })()`,
+        { timeoutMs: 3000 },
+      );
+    }
+    const rootSrc = readFileSync(path.join(WORKSPACE_ROOT, "src", "workspace", "WorkspaceRootApp.tsx"), "utf8");
+    assert.match(rootSrc, /renderSideSession:\s*ctx\s*=>\s*\(\s*<SideSessionView/, "WorkspaceRootApp 必须接入真实 SideSessionView");
+  });
+
+  // 源自旧用例：scripts/quote-references.test.mjs:2441 + LP-0191 tailFixNote
+  test("LP-0191: 手机全屏文件/变更页留页连续收集 dock 透传 + 子智能体不重复挂载 + onOpenExternalHtml 空 URL 回落浏览器打开", async () => {
+    await setViewport(390, 844, true);
+    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+    try {
+      await openSubScene("lp0191");
+
+      // 1) 在手机全屏文件详情页设置已有收集引用计数，验证 .quote-mobile-dock 展示「已引用 N 处」与「返回会话」
+      await cdp.eval(`(() => {
+        const { readerStore, resetLogs, setMobileQuoteCount } = window.__lpkRootPane02.lp0191;
+        resetLogs();
+        const store = readerStore.getState();
+        store.setActiveSessionScope("thread:t-mob");
+        store.openTab({ kind: "file", path: "src/demo.ts", title: "demo.ts" }, "thread:t-mob");
+        store.setPanelOpen(true, "thread:t-mob");
+        setMobileQuoteCount(2);
+      })()`);
+      await waitForPageCondition(cdp, `Boolean(document.querySelector('[data-role="quote-mobile-dock"]'))`, { timeoutMs: 2000 });
+      const dockCheck = await cdp.eval(`(() => {
+        const dock = document.querySelector('[data-role="quote-mobile-dock"]');
+        const returnBtn = dock?.querySelector('button');
+        const text = dock?.textContent || '';
+        returnBtn?.click();
+        return { text, logs: window.__lpkRootPane02.lp0191.getLogs() };
+      })()`);
+      assert.match(dockCheck.text, /已引用\s*2\s*处/, `手机全屏文件页 .quote-mobile-dock 须展示已引用计数，实测：${dockCheck.text}`);
+      assert.match(dockCheck.text, /返回会话/, "手机全屏文件页 .quote-mobile-dock 须提供「返回会话」按钮");
+      assert.equal(dockCheck.logs.returns, 1, "点击「返回会话」必须触发 onReturnToConversation 回调");
+
+      // 2) 切到手机全屏子智能体详情页：由内部 ConversationPane 承载单一 .quote-mobile-dock，外层 MobileReaderOverlay 不重复挂载第二个 dock
+      await cdp.eval(`(() => {
+        const { readerStore } = window.__lpkRootPane02.lp0191;
+        const store = readerStore.getState();
+        store.openTab({ kind: "subagent", threadId: "sub-1", title: "子智能体" }, "thread:t-mob");
+        store.setPanelOpen(true, "thread:t-mob");
+      })()`);
+      await waitForPageCondition(cdp, `Boolean(document.querySelector('#lp0191-subagent-inner'))`, { timeoutMs: 2000 });
+      const subagentDockCount = await cdp.eval(`document.querySelectorAll('[data-role="quote-mobile-dock"]').length`);
+      assert.equal(subagentDockCount, 1, `手机全屏子智能体页只允许挂载 1 个 quote-mobile-dock，实测：${subagentDockCount}`);
+
+      // 3) WorkspaceRootApp 必须向 WorkspaceReader 透传手机留页连续收集 props，且 onOpenExternalHtml 空 previewUrl 回落 localFileMenu.openBrowser(path)
+      const rootSrc = readFileSync(path.join(WORKSPACE_ROOT, "src", "workspace", "WorkspaceRootApp.tsx"), "utf8");
+      assert.match(
+        rootSrc,
+        /collectedQuoteCount:\s*draft\.quotes\.length\s*\+\s*draft\.inlineQuotes\.length/,
+        "WorkspaceRootApp 须向 WorkspaceReader 透传 collectedQuoteCount",
+      );
+      assert.match(rootSrc, /onReturnToConversation:/, "WorkspaceRootApp 须向 WorkspaceReader 透传 onReturnToConversation");
+      assert.match(
+        rootSrc,
+        /onOpenExternalHtml:\s*\(path,\s*previewUrl\)\s*=>[\s\S]{0,220}localFileMenu\.openBrowser\(path\)/,
+        "WorkspaceRootApp.onOpenExternalHtml 在 previewUrl 为空时必须回落 localFileMenu.openBrowser(path)",
+      );
+    } finally {
+      await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: false });
+    }
+  });
+
+  // 源自旧用例：scripts/windowed-transcript.test.mjs:1981
+  // "生产集成：.is-settled-turn 精准标注 + 流式/行内编辑 Pin 防卸载 + 离屏绝不误触发 abortIdleMessageEdit"
+  test("LP-0294: .is-settled-turn 精准标注 + 流式/行内编辑 Pin 防卸载 + 离屏绝不误触发中断", async () => {
+    await setViewport(1280, 860, false);
+    await openSubScene("lp0294");
+    await waitForPageCondition(cdp, `Boolean(document.querySelector('#lp0294-host [role="log"]'))`, { timeoutMs: 3000 });
+
+    // 先滚轮上滑退出自动贴底，再定位到 t-22..t-25 区域（t-0 编辑中与 t-1 流式远在视口上方）
+    await cdp.eval(`(() => {
+      const log = document.querySelector('#lp0294-host [role="log"]');
+      log.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true, cancelable: true }));
+      log.scrollTop = Math.round((log.scrollHeight - log.clientHeight) * 0.78);
+      log.dispatchEvent(new Event('scroll'));
+    })()`);
+    await waitForPageCondition(
+      cdp,
+      `Boolean(document.querySelector('#lp0294-host .message-turn-item[data-row-id="a-t-22"]')) && Boolean(document.querySelector('#lp0294-host .message-turn-item[data-row-id="a-t-25"]'))`,
+      { timeoutMs: 2000 },
+    );
+
+    const snap = await cdp.eval(`(() => {
+      const findRow = id => document.querySelector(\`#lp0294-host .message-turn-item[data-row-id="\${id}"]\`);
+      const editRow = findRow('u-t-0');
+      const streamRow = findRow('a-t-1');
+      const settledRow = findRow('a-t-22');
+      const approvalRow = findRow('a-t-25');
+      return {
+        hasEditRow: Boolean(editRow),
+        hasStreamRow: Boolean(streamRow),
+        editSettled: editRow?.classList.contains('is-settled-turn') ?? null,
+        streamSettled: streamRow?.classList.contains('is-settled-turn') ?? null,
+        hasSettledRow: Boolean(settledRow),
+        settledFlag: settledRow?.classList.contains('is-settled-turn') ?? null,
+        hasApprovalRow: Boolean(approvalRow),
+        approvalSettled: approvalRow?.classList.contains('is-settled-turn') ?? null,
+      };
+    })()`);
+    assert.equal(snap.hasEditRow, true, "行内编辑中的轮次 t-0 必须被 Pin 保留在 DOM 中");
+    assert.equal(snap.hasStreamRow, true, "流式活跃轮次 t-1 必须被 Pin 保留在 DOM 中");
+    assert.equal(snap.editSettled, false, "编辑中轮次绝不得获 .is-settled-turn");
+    assert.equal(snap.streamSettled, false, "流式活跃轮次绝不得获 .is-settled-turn");
+    assert.equal(snap.hasSettledRow, true, "视口内历史终态轮次 t-22 应在 DOM 中");
+    assert.equal(snap.settledFlag, true, "历史终态无审批轮次必须获 .is-settled-turn");
+    assert.equal(snap.hasApprovalRow, true, "含活跃审批轮次 t-25 应在 DOM 中");
+    assert.equal(snap.approvalSettled, false, "含活跃审批轮次绝不得获 .is-settled-turn");
+  });
+
+  // 源自旧代码：assets/harness/features/conversation/history-view.js:1013-1033
+  test("LP-0564: 正在编辑的历史消息从完整记录移除时以精准文案退出并保留草稿，离屏或提交在途绝不误退", async () => {
+    await openSubScene("lp0294");
+    const result = await cdp.eval(`(() => {
+      const fn = window.__lpkRootPane02.mods.WorkspaceRootMod.shouldAbortMissingInlineEdit;
+      if (typeof fn !== "function") return { missingFn: true };
+      const fullTurnsWithT0 = [{ id: "t-0", items: [{ id: "u-t-0", type: "userMessage" }] }, { id: "t-1", items: [{ id: "u-t-1", type: "userMessage" }] }];
+      const fullTurnsWithoutT0 = [{ id: "t-1", items: [{ id: "u-t-1", type: "userMessage" }] }];
+      return {
+        missingFn: false,
+        // 1) 虚拟列表离屏卸载但仍存在于 fullTurns -> 绝不误中断
+        offscreenStillInTurns: fn({
+          editingMessageId: "u-t-0",
+          editingTurnId: "t-0",
+          editingThreadId: "th-1",
+          selectedThreadId: "th-1",
+          editBusy: false,
+          hasInFlightEditPending: false,
+          historyInitialized: true,
+          fullTurns: fullTurnsWithT0,
+          transcriptItems: [],
+        }),
+        // 2) 本地提交在途（editBusy 或 pending editMessage）-> 绝不误中断
+        inFlightPending: fn({
+          editingMessageId: "u-t-0",
+          editingTurnId: "t-0",
+          editingThreadId: "th-1",
+          selectedThreadId: "th-1",
+          editBusy: false,
+          hasInFlightEditPending: true,
+          historyInitialized: true,
+          fullTurns: fullTurnsWithoutT0,
+          transcriptItems: [{ id: "u-t-1" }],
+        }),
+        // 3) 历史未初始化完成 -> 不误中断
+        notInitialized: fn({
+          editingMessageId: "u-t-0",
+          editingTurnId: "t-0",
+          editingThreadId: "th-1",
+          selectedThreadId: "th-1",
+          editBusy: false,
+          hasInFlightEditPending: false,
+          historyInitialized: false,
+          fullTurns: [],
+          transcriptItems: [],
+        }),
+        // 4) 目标消息真正从完整记录移除（仍有其他消息）-> 触发自动退出
+        removedWithOthers: fn({
+          editingMessageId: "u-t-0",
+          editingTurnId: "t-0",
+          editingThreadId: "th-1",
+          selectedThreadId: "th-1",
+          editBusy: false,
+          hasInFlightEditPending: false,
+          historyInitialized: true,
+          fullTurns: fullTurnsWithoutT0,
+          transcriptItems: [{ id: "u-t-1" }],
+        }),
+        // 5) 唯一消息被删除导致完整记录变空 -> 同样触发自动退出
+        removedBecameEmpty: fn({
+          editingMessageId: "u-t-0",
+          editingTurnId: "t-0",
+          editingThreadId: "th-1",
+          selectedThreadId: "th-1",
+          editBusy: false,
+          hasInFlightEditPending: false,
+          historyInitialized: true,
+          fullTurns: [],
+          transcriptItems: [],
+        }),
+      };
+    })()`);
+    assert.equal(result.missingFn, false, "WorkspaceRootApp 必须导出 shouldAbortMissingInlineEdit 判定函数");
+    assert.equal(result.offscreenStillInTurns, false, "被编辑消息仍在完整 turns 中（仅虚拟离屏）绝不得触发中断");
+    assert.equal(result.inFlightPending, false, "本地编辑提交在途绝不得触发中断");
+    assert.equal(result.notInitialized, false, "历史未初始化前不得误触发中断");
+    assert.equal(result.removedWithOthers, true, "目标消息从完整 turns 移除后须触发自动退出");
+    assert.equal(result.removedBecameEmpty, true, "唯一轮次被删除后（fullTurns=[]）仍须触发自动退出");
+
+    const rootSrc = readFileSync(path.join(WORKSPACE_ROOT, "src", "workspace", "WorkspaceRootApp.tsx"), "utf8");
+    assert.match(rootSrc, /正在编辑的历史消息已不在当前记录中/, "WorkspaceRootApp 必须使用「正在编辑的历史消息已不在当前记录中」退出原因文案");
+  });
+
+  // 源自旧代码：assets/harness/features/goal/status.js:716-749,883-907
+  test("LP-0386: 无活跃目标时 GoalBannerCard 仍渲染 .goal-recovery-row 并接入查回执/人工解锁与 recovery 构造", async () => {
+    await setViewport(1280, 860, false);
+    await openSubScene("lp0386_0449");
+
+    // 1) 无 activeGoal 但存在 goalRecovery 时，ConversationPane 必须渲染 GoalBannerCard 与 .goal-recovery-row
+    await waitForPageCondition(cdp, `Boolean(document.querySelector('#lp0386-host [data-role="goal-recovery-row"]'))`, { timeoutMs: 2000 });
+    const rowCheck = await cdp.eval(`(() => {
+      window.__lpkRootPane02.lp0386.resetActions();
+      const row = document.querySelector('#lp0386-host [data-role="goal-recovery-row"]');
+      const buttons = Array.from(row.querySelectorAll('button'));
+      const checkBtn = buttons.find(b => b.textContent?.includes('查回执'));
+      const unlockBtn = buttons.find(b => b.textContent?.includes('已人工确认'));
+      checkBtn?.click();
+      unlockBtn?.click();
+      return {
+        text: row.textContent || '',
+        hasCheck: Boolean(checkBtn),
+        hasUnlock: Boolean(unlockBtn),
+        actions: window.__lpkRootPane02.lp0386.getActions(),
+      };
+    })()`);
+    assert.match(rowCheck.text, /正在确认目标操作结果/);
+    assert.equal(rowCheck.hasCheck, true, "恢复行必须渲染「查回执」按钮");
+    assert.equal(rowCheck.hasUnlock, true, "恢复行必须渲染「已人工确认」按钮");
+    assert.deepEqual(rowCheck.actions, ["check", "unlock"]);
+
+    // 2) 校验 buildActiveGoalRecoveryNotice 分支（unknown 同设备 / 旧设备 / 普通在途 / goalComposerRecoveries）
+    const noticeCheck = await cdp.eval(`(() => {
+      const fn = window.__lpkRootPane02.mods.WorkspaceRootMod.buildActiveGoalRecoveryNotice;
+      if (typeof fn !== "function") return { missingFn: true };
+      return {
+        missingFn: false,
+        sameDeviceUnknown: fn({
+          pendingRecord: { id: "g1", deviceId: "dev-1", state: "unknown" },
+          composerRecovery: null,
+          currentDeviceId: "dev-1",
+          online: true,
+          hasReceiptRequest: false,
+        }),
+        oldDevice: fn({
+          pendingRecord: { id: "g2", deviceId: "dev-old", state: "pending" },
+          composerRecovery: null,
+          currentDeviceId: "dev-1",
+          online: true,
+          hasReceiptRequest: false,
+        }),
+        normalPending: fn({
+          pendingRecord: { id: "g3", deviceId: "dev-1", state: "pending" },
+          composerRecovery: null,
+          currentDeviceId: "dev-1",
+          online: true,
+          hasReceiptRequest: false,
+        }),
+        composerOnly: fn({
+          pendingRecord: null,
+          composerRecovery: { id: "gc1", deviceId: "dev-1", state: "unknown", reason: "创建目标待核对回执" },
+          currentDeviceId: "dev-1",
+          online: true,
+          hasReceiptRequest: false,
+        }),
+      };
+    })()`);
+    assert.equal(noticeCheck.missingFn, false, "WorkspaceRootApp 必须导出 buildActiveGoalRecoveryNotice");
+    assert.equal(noticeCheck.sameDeviceUnknown?.canCheckReceipt, true);
+    assert.equal(noticeCheck.sameDeviceUnknown?.canUnlock, true);
+    assert.equal(noticeCheck.oldDevice?.canCheckReceipt, false);
+    assert.equal(noticeCheck.oldDevice?.canUnlock, true);
+    assert.match(noticeCheck.oldDevice?.text ?? "", /旧设备/);
+    assert.equal(noticeCheck.normalPending, null, "普通在途未就绪回执不得提前展示恢复行");
+    assert.equal(noticeCheck.composerOnly?.text, "创建目标待核对回执");
+  });
+
+  // 源自旧代码：assets/harness/features/approval-requests.js:228 & features/goal/status.js
+  test("LP-0449: GoalBannerCard 恢复行透传 onReload 并在点击「重新读取」时刷新权威状态", async () => {
+    await setViewport(1280, 860, false);
+    await openSubScene("lp0386_0449");
+    await waitForPageCondition(cdp, `Boolean(document.querySelector('#lp0386-host [data-role="goal-recovery-row"]'))`, { timeoutMs: 2000 });
+    const reloadCheck = await cdp.eval(`(() => {
+      window.__lpkRootPane02.lp0386.resetActions();
+      const row = document.querySelector('#lp0386-host [data-role="goal-recovery-row"]');
+      const reloadBtn = Array.from(row.querySelectorAll('button')).find(b => b.textContent?.includes('重新读取'));
+      reloadBtn?.click();
+      return { hasReload: Boolean(reloadBtn), actions: window.__lpkRootPane02.lp0386.getActions() };
+    })()`);
+    assert.equal(reloadCheck.hasReload, true, "恢复行必须渲染「重新读取」按钮（GoalBannerCardProps.onReload）");
+    assert.deepEqual(reloadCheck.actions, ["reload"], "点击「重新读取」必须触发 onReloadGoal 回调");
+
+    const rootSrc = readFileSync(path.join(WORKSPACE_ROOT, "src", "workspace", "WorkspaceRootApp.tsx"), "utf8");
+    assert.match(rootSrc, /onReloadGoal:/, "WorkspaceRootApp 必须向 ConversationPane 透传 onReloadGoal");
+  });
+
+  // 源自旧用例：12-instances-ui-components.case.mjs:3675-3815 & history-view.js:363,398-413,534-544
+  test("LP-0561: forkedFrom 来源横幅与点击跳转 + 有消息历史错误重试条（区分同步中）+ 加载更早按钮与 120px 阈值 + allowFork 门控", async () => {
+    await setViewport(1280, 860, false);
+    await openSubScene("lp0561");
+    await waitForPageCondition(cdp, `Boolean(document.querySelector('#lp0561-host [role="log"]'))`, { timeoutMs: 2000 });
+
+    // 1) forkedFrom 顶部横幅与点击跳转（逐项对应 12-instances-ui-components.case.mjs:3801-3814）
+    await waitForPageCondition(cdp, `Boolean(document.querySelector('#lp0561-host button.fork-source'))`, { timeoutMs: 2000 });
+    const forkBanner = await cdp.eval(`(() => {
+      window.__lpkRootPane02.lp0561.resetLogs();
+      const btn = document.querySelector('#lp0561-host button.fork-source');
+      const iconSlot = btn?.querySelector(':scope > .fork-source-icon');
+      const label = btn?.querySelector(':scope > .fork-source-label');
+      btn?.click();
+      return {
+        type: btn?.type,
+        hasIconSlot: Boolean(iconSlot),
+        iconAriaHidden: iconSlot?.getAttribute('aria-hidden'),
+        iconChildCount: iconSlot?.children.length ?? 0,
+        labelText: label?.textContent || '',
+        forkSelected: window.__lpkRootPane02.lp0561.getLogs().forkSelected,
+      };
+    })()`);
+    assert.equal(forkBanner.type, "button");
+    assert.equal(forkBanner.hasIconSlot, true, ".fork-source 左侧图标应由独立 .fork-source-icon 槽位包裹");
+    assert.equal(forkBanner.iconAriaHidden, "true");
+    assert.equal(forkBanner.iconChildCount, 1);
+    assert.equal(forkBanner.labelText, "继续自聊天：很长的源会话标题用于验证折行首行对齐");
+    assert.deepEqual(forkBanner.forkSelected, ["origin-1"], "点击继续自聊天按钮应跳转到原会话");
+
+    // 1b) 无标题时回退「继续自聊天：原会话」；侧边面板不渲染 .fork-source
+    await cdp.eval(`window.__lpkRootPane02.lp0561.setHistCfg(prev => ({ ...prev, forkedFrom: { threadId: "origin-2", title: "" } }))`);
+    await waitForPageCondition(cdp, `document.querySelector('#lp0561-host .fork-source-label')?.textContent === '继续自聊天：原会话'`, { timeoutMs: 2000 });
+
+    // 2) 已有消息时历史加载失败重试条：普通失败显示「最新记录加载失败，重试」，同步中显示「<msg> · 重试」
+    const plainRetryText = await cdp.eval(`(() => {
+      const btn = document.querySelector('#lp0561-host [data-role="history-load-retry"]');
+      btn?.click();
+      return { text: btn?.textContent?.trim() || '', retries: window.__lpkRootPane02.lp0561.getLogs().retryCalls };
+    })()`);
+    assert.equal(plainRetryText.text, "最新记录加载失败，重试");
+    assert.equal(plainRetryText.retries, 1);
+
+    await cdp.eval(`window.__lpkRootPane02.lp0561.setHistCfg(prev => ({ ...prev, historyError: "会话索引同步中", historyErrorCode: "sessionStoreSyncing" }))`);
+    await waitForPageCondition(
+      cdp,
+      `document.querySelector('#lp0561-host [data-role="history-load-retry"]')?.textContent?.trim() === '会话索引同步中 · 重试'`,
+      { timeoutMs: 2000 },
+    );
+
+    // 3) 顶部「加载更早的消息」按钮（内容不满一屏也可点）+ 滚动至顶部 120px 内自动触发（scrollTop=100 必须触发）
+    const olderBtnCheck = await cdp.eval(`(() => {
+      window.__lpkRootPane02.lp0561.resetLogs();
+      const btn = document.querySelector('#lp0561-host [data-history-page="older"]');
+      btn?.click();
+      return { text: btn?.textContent?.trim() || '', calls: window.__lpkRootPane02.lp0561.getLogs().olderCalls };
+    })()`);
+    assert.equal(olderBtnCheck.text, "加载更早的消息");
+    assert.equal(olderBtnCheck.calls, 1);
+
+    await cdp.eval(`window.__lpkRootPane02.lp0561.setHistCfg(prev => ({ ...prev, itemCount: 20, historyError: null }))`);
+    await waitForPageCondition(cdp, `document.querySelector('#lp0561-host [role="log"]').scrollHeight > 600`, { timeoutMs: 2000 });
+    await cdp.eval(`(() => {
+      window.__lpkRootPane02.lp0561.resetLogs();
+      const log = document.querySelector('#lp0561-host [role="log"]');
+      log.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true, cancelable: true }));
+      log.scrollTop = 300;
+      log.dispatchEvent(new Event('scroll'));
+      log.scrollTop = 100;
+      log.dispatchEvent(new Event('scroll'));
+    })()`);
+    await waitForPageCondition(cdp, `window.__lpkRootPane02.lp0561.getLogs().olderCalls >= 1`, { timeoutMs: 2000 });
+
+    // 4) pane.capabilities.allowFork 统一门控分支入口
+    await cdp.eval(`window.__lpkRootPane02.lp0561.setHistCfg(prev => ({ ...prev, itemCount: 2, allowForkOverride: false }))`);
+    await new Promise(r => setTimeout(r, 50));
+    const forkWhenDisabled = await cdp.eval(`document.querySelectorAll('#lp0561-host [aria-label="分支到新聊天"]').length`);
+    assert.equal(forkWhenDisabled, 0, "pane.capabilities.allowFork=false 时必须屏蔽助手回复的「分支到新聊天」入口");
+
+    const rootSrc = readFileSync(path.join(WORKSPACE_ROOT, "src", "workspace", "WorkspaceRootApp.tsx"), "utf8");
+    assert.doesNotMatch(
+      rootSrc,
+      /historyError:\s*!creating\s*&&\s*selectedThreadId\s*&&\s*threadLoadError\?\.threadId\s*===\s*selectedThreadId\s*&&\s*transcriptItems\.length\s*===\s*0/,
+      "WorkspaceRootApp 已有消息时不得屏蔽 historyError 透传",
+    );
+  });
+});
+
+async function launchDomSuiteSession(prefix) {
+  const executable = await findHeadlessBrowserExecutable();
+  if (!executable) {
+    throw new Error(`本机未检测到 Chromium/Edge，无法运行 ${prefix} 真实浏览器验证`);
+  }
+  const routes = await buildConversationFixtureRoutes();
+  const server = await startFixtureServer(routes);
+  const browser = await launchHeadlessBrowserProcess({ executablePath: executable, prefix, windowSize: "1280,860" });
+  const cdp = new CdpClient(browser.pageWsUrl);
+  await cdp.send("Page.enable");
+  await cdp.send("Runtime.enable");
+  const setViewport = (width, height, mobile = false) => cdp.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile });
+  await setViewport(1280, 860, false);
+  await cdp.send("Page.navigate", { url: `${server.baseUrl}/__conversation-pane-dom-fixture.html` });
+  await waitForPageCondition(cdp, `Boolean(window.__convDom)`, { timeoutMs: 10000 });
+  return {
+    cdp,
+    setViewport,
+    async close() {
+      for (const target of [cdp, browser, server]) {
+        try {
+          await target?.close?.();
+        } catch {}
+      }
+    },
+  };
+}
+
+describe("LPK-pane-goal-01", () => {
+  let session = null;
+
+  const openSubScene = async subScene => {
+    await session.cdp.eval(`window.__convDom.setScene("lpk-pane-goal-01")`);
+    await waitForPageCondition(session.cdp, `Boolean(window.__lpkPaneGoal01)`, { timeoutMs: 6000 });
+    await session.cdp.eval(`window.__lpkPaneGoal01.setSubScene(${JSON.stringify(subScene)})`);
+    await waitForPageCondition(session.cdp, `document.getElementById("lpk-pane-goal-01-host")?.dataset.subScene === ${JSON.stringify(subScene)}`, {
+      timeoutMs: 4000,
+    });
+  };
+
+  before(async () => {
+    session = await launchDomSuiteSession("elves-lpk-pane-goal-01-");
+  });
+
+  after(async () => {
+    await session?.close?.();
+  });
+
+  // 源自旧位置：assets/harness/features/goal/status.js:511-534,609-684,716-809 & scripts/goal-completed-event.test.mjs:393
+  test("LP-0605: 目标编辑弹窗状态提示、侧边紧凑目标条 goalClear/停止目标事务与待确认回执（查回执/解除锁定）", async () => {
+    await session.setViewport(1280, 860, false);
+    await openSubScene("lp0605");
+
+    // 1) 目标编辑弹窗 sync 状态提示全 4 分支 + evaluateCompactGoalState + deleteCompactGoal 事务分支
+    const protoCheck = await session.cdp.eval(`(async () => {
+      const { GoalStatusMod, GoalStateMod } = window.__lpkPaneGoal01.mods;
+      const baseGoal = { source: "codex", status: "active", objective: "旧目标", createdAt: 1700000000 };
+      const baseline = { objective: "旧目标", status: "active", createdAt: 1700000000 };
+      const oldDevPending = { id: "r-old", deviceId: "dev-other", state: "unknown", time: Date.now() - 10_000, payload: { threadId: "t1", operation: "edit", objective: "新目标", expectedCreatedAt: 1700000000, expectedObjective: "旧目标", expectedStatus: "active" } };
+      const readyPending = { ...oldDevPending, id: "r-ready", deviceId: "dev-1", state: "unknown" };
+      const busyPending = { ...oldDevPending, id: "r-busy", deviceId: "dev-1", state: "submitting", time: Date.now() };
+      const sOldDev = GoalStatusMod.evaluateGoalEditorState({ value: "新目标", baseline, currentGoal: baseGoal, isClaude: false, online: true, readOnly: false, pendingRecord: oldDevPending, currentDeviceId: "dev-1", hasReceiptRequest: false });
+      const sReady = GoalStatusMod.evaluateGoalEditorState({ value: "新目标", baseline, currentGoal: baseGoal, isClaude: false, online: true, readOnly: false, pendingRecord: readyPending, currentDeviceId: "dev-1", hasReceiptRequest: false });
+      const sBusy = GoalStatusMod.evaluateGoalEditorState({ value: "新目标", baseline, currentGoal: baseGoal, isClaude: false, online: true, readOnly: false, pendingRecord: busyPending, currentDeviceId: "dev-1", hasReceiptRequest: false });
+      const sChanged = GoalStatusMod.evaluateGoalEditorState({ value: "新目标", baseline, currentGoal: { ...baseGoal, objective: "外部已改" }, isClaude: false, online: true, readOnly: false, pendingRecord: null, currentDeviceId: "dev-1", hasReceiptRequest: false });
+
+      const hasDeleteCompact = typeof GoalStatusMod.deleteCompactGoal === "function";
+      const hasEvaluateCompact = typeof GoalStatusMod.evaluateCompactGoalState === "function";
+      if (!hasDeleteCompact || !hasEvaluateCompact) {
+        return { sOldDev, sReady, sBusy, sChanged, hasDeleteCompact, hasEvaluateCompact };
+      }
+
+      // 缺失有效基线提示「当前目标状态不可更新，请重新读取会话」
+      const notices = [];
+      const noBaselineRes = await GoalStatusMod.deleteCompactGoal("t-nobase", { source: "codex", status: "active", objective: "缺基线" }, {
+        getDeviceId: () => "dev-1",
+        isOnline: () => true,
+        isReadOnly: () => false,
+        onNotice: (msg, isErr) => notices.push({ msg, isErr }),
+        confirm: async () => true,
+        requestApi: async () => { throw new Error("should not call api"); },
+      });
+
+      // goalClear=false 时阻止删除
+      let apiCalledForClearFalse = 0;
+      const clearFalseRes = await GoalStatusMod.deleteCompactGoal("t-clear-false", baseGoal, {
+        getDeviceId: () => "dev-1",
+        isOnline: () => true,
+        isReadOnly: () => false,
+        threadCapabilities: { goalClear: false },
+        confirm: async () => true,
+        requestApi: async () => { apiCalledForClearFalse += 1; return {}; },
+      });
+
+      // 确认弹窗期间基线变化提示「目标已发生变化，请确认当前状态后再操作」
+      let liveGoal = baseGoal;
+      const changedDuringConfirmRes = await GoalStatusMod.deleteCompactGoal("t-changed", baseGoal, {
+        getDeviceId: () => "dev-1",
+        isOnline: () => true,
+        isReadOnly: () => false,
+        getThread: () => ({ id: "t-changed", goal: liveGoal }),
+        confirm: async () => {
+          liveGoal = { ...baseGoal, objective: "刚变了" };
+          return true;
+        },
+        onNotice: (msg, isErr) => notices.push({ msg, isErr }),
+        requestApi: async () => { throw new Error("should not submit after baseline drift"); },
+      });
+
+      // 完整删除事务：忙态切换 -> submitGoalUpdate -> 重载会话
+      const busyTrace = [];
+      const confirmArgs = [];
+      const apiCalls = [];
+      let reloadedId = "";
+      GoalStateMod.clearAllGoalEditState();
+      const okRes = await GoalStatusMod.deleteCompactGoal("t-ok", baseGoal, {
+        getDeviceId: () => "dev-1",
+        randomId: () => "req-compact-del-1",
+        isOnline: () => true,
+        isReadOnly: () => false,
+        getThread: () => ({ id: "t-ok", goal: baseGoal }),
+        confirm: async (title, msg, okLabel, danger) => {
+          confirmArgs.push({ title, msg, okLabel, danger });
+          return true;
+        },
+        onBusyChange: b => busyTrace.push(b),
+        requestApi: async (url, payload, key) => {
+          apiCalls.push({ url, payload, key });
+          return { state: "completed", result: { threadId: "t-ok", goal: null } };
+        },
+        reloadThread: async tid => {
+          reloadedId = tid;
+        },
+      });
+      GoalStateMod.clearAllGoalEditState();
+
+      return {
+        sOldDev, sReady, sBusy, sChanged,
+        hasDeleteCompact, hasEvaluateCompact,
+        notices, noBaselineRes, clearFalseRes, apiCalledForClearFalse,
+        changedDuringConfirmRes, okRes, busyTrace, confirmArgs, apiCalls, reloadedId,
+      };
+    })()`);
+
+    assert.equal(protoCheck.sOldDev.statusText, "回执属于旧设备授权，已锁定重复提交");
+    assert.equal(protoCheck.sOldDev.inputDisabled, true);
+    assert.equal(protoCheck.sOldDev.saveDisabled, true);
+    assert.equal(protoCheck.sReady.statusText, "正在确认目标操作结果。");
+    assert.equal(protoCheck.sBusy.statusText, "正在处理目标操作…");
+    assert.equal(protoCheck.sChanged.statusText, "原生目标已发生变化，当前草稿未丢失；请取消后重新打开编辑。");
+    assert.equal(protoCheck.sChanged.saveDisabled, true);
+
+    assert.equal(protoCheck.hasDeleteCompact, true, "protocol/goal/status.ts 必须导出 deleteCompactGoal");
+    assert.equal(protoCheck.hasEvaluateCompact, true, "protocol/goal/status.ts 必须导出 evaluateCompactGoalState");
+    assert.equal(protoCheck.noBaselineRes, false);
+    assert.equal(protoCheck.notices[0]?.msg, "当前目标状态不可更新，请重新读取会话");
+    assert.equal(protoCheck.clearFalseRes, false);
+    assert.equal(protoCheck.apiCalledForClearFalse, 0, "goalClear=false 必须阻断删除提交");
+    assert.equal(protoCheck.changedDuringConfirmRes, false);
+    assert.equal(protoCheck.notices[1]?.msg, "目标已发生变化，请确认当前状态后再操作");
+    assert.equal(protoCheck.okRes, true);
+    assert.deepEqual(protoCheck.busyTrace, [true, false], "删除提交期间必须置忙态并在结束后释放");
+    assert.equal(protoCheck.confirmArgs[0]?.title, "删除目标");
+    assert.equal(protoCheck.confirmArgs[0]?.msg, "删除当前目标？会话消息会保留。");
+    assert.equal(protoCheck.apiCalls[0]?.url, "/api/action/updateGoal");
+    assert.equal(protoCheck.apiCalls[0]?.payload?.operation, "delete");
+    assert.equal(protoCheck.reloadedId, "t-ok", "紧凑删除成功且无挂起回执时必须重载会话");
+
+    // 2) DOM 验证（桌面 1280×860 & 手机 390×844）：停止目标按钮、停止中…、goalClear=false 隐藏、空目标与有目标回执行「查回执 / 解除锁定」
+    for (const vp of [
+      { label: "桌面", width: 1280, height: 860, mobile: false },
+      { label: "手机", width: 390, height: 844, mobile: true },
+    ]) {
+      await session.setViewport(vp.width, vp.height, vp.mobile);
+      await session.cdp.eval(`window.__lpkPaneGoal01.lp0605.setSideCfg(prev => ({
+        ...prev,
+        backend: "codex",
+        connected: true,
+        readOnly: false,
+        goalClear: true,
+        stopping: false,
+        pendingRecord: null,
+        activeGoal: { source: "codex", status: "active", objective: "侧边紧凑目标测试", createdAt: 1700000000, updatedAt: 1700000000, timeUsedSeconds: 12 },
+      }))`);
+      await waitForPageCondition(session.cdp, `Boolean(document.querySelector('#lp0605-pane-box [aria-label="停止当前目标模式"]'))`, { timeoutMs: 2500 });
+      const activeDom = await session.cdp.eval(`(() => {
+        const stopBtn = document.querySelector('#lp0605-pane-box [aria-label="停止当前目标模式"]');
+        return { text: stopBtn?.textContent?.trim() || '', disabled: stopBtn?.disabled };
+      })()`);
+      assert.equal(activeDom.text, "停止目标", `${vp.label}侧边紧凑目标条按钮文案应为「停止目标」`);
+      assert.equal(activeDom.disabled, false);
+
+      // 忙态切为「停止中…」并禁用
+      await session.cdp.eval(`window.__lpkPaneGoal01.lp0605.setSideCfg(prev => ({ ...prev, stopping: true }))`);
+      await waitForPageCondition(session.cdp, `document.querySelector('#lp0605-card-box [aria-label="停止当前目标模式"]')?.textContent?.trim() === "停止中…"`, {
+        timeoutMs: 2000,
+      });
+      const busyDisabled = await session.cdp.eval(`document.querySelector('#lp0605-card-box [aria-label="停止当前目标模式"]')?.disabled`);
+      assert.equal(busyDisabled, true, "忙态停止按钮必须禁用");
+
+      // goalClear=false 时隐藏停止按钮
+      await session.cdp.eval(`window.__lpkPaneGoal01.lp0605.setSideCfg(prev => ({ ...prev, stopping: false, goalClear: false }))`);
+      await waitForPageCondition(session.cdp, `!document.querySelector('#lp0605-pane-box [aria-label="停止当前目标模式"]')`, { timeoutMs: 2000 });
+
+      // 有目标 + 同设备就绪待核对回执：卡内显示「查回执」和「解除锁定」，停止按钮禁用
+      await session.cdp.eval(`window.__lpkPaneGoal01.lp0605.setSideCfg(prev => ({
+        ...prev,
+        goalClear: true,
+        pendingRecord: { id: "rec-same", deviceId: "dev-1", state: "unknown", time: Date.now() - 10_000, payload: { threadId: "side-goal-t1", operation: "delete", objective: "侧边紧凑目标测试", expectedCreatedAt: 1700000000, expectedObjective: "侧边紧凑目标测试", expectedStatus: "active" } },
+      }))`);
+      await waitForPageCondition(
+        session.cdp,
+        `Array.from(document.querySelectorAll('#lp0605-card-box button')).some(b => b.textContent?.trim() === "解除锁定")`,
+        { timeoutMs: 2000 },
+      );
+      const withPending = await session.cdp.eval(`(() => {
+        const btns = Array.from(document.querySelectorAll('#lp0605-card-box button')).map(b => ({ text: b.textContent?.trim(), label: b.getAttribute('aria-label'), disabled: b.disabled }));
+        return { btns };
+      })()`);
+      assert.ok(
+        withPending.btns.some(b => b.text === "查回执" && !b.disabled),
+        "同设备待核对回执应显示可用「查回执」",
+      );
+      assert.ok(
+        withPending.btns.some(b => b.text === "解除锁定"),
+        "紧凑条解锁按钮文案必须为「解除锁定」",
+      );
+      assert.ok(
+        withPending.btns.some(b => b.text === "停止目标" && b.disabled),
+        "存在待核对回执锁时必须禁用停止按钮",
+      );
+
+      // 空目标 + 旧设备待核对回执：渲染 .goal-recovery-row，文案「目标操作回执属于旧设备授权。」，仅「解除锁定」无「查回执」
+      await session.cdp.eval(`(() => {
+        const { GoalStateMod } = window.__lpkPaneGoal01.mods;
+        GoalStateMod.setGoalEditPendingFor("side-goal-t1", { id: "rec-old-dev", deviceId: "dev-other", state: "unknown", time: Date.now() - 10_000, payload: { threadId: "side-goal-t1", operation: "delete", objective: "旧目标", expectedCreatedAt: 1700000000, expectedObjective: "旧目标", expectedStatus: "active" } });
+        window.__lpkPaneGoal01.lp0605.setSideCfg(prev => ({
+          ...prev,
+          activeGoal: null,
+          pendingRecord: { id: "rec-old-dev", deviceId: "dev-other", state: "unknown", time: Date.now() - 10_000, payload: { threadId: "side-goal-t1", operation: "delete", objective: "旧目标", expectedCreatedAt: 1700000000, expectedObjective: "旧目标", expectedStatus: "active" } },
+        }));
+      })()`);
+      await waitForPageCondition(session.cdp, `Boolean(document.querySelector('#lp0605-card-box [data-role="goal-recovery-row"]'))`, { timeoutMs: 2000 });
+      const oldDevDom = await session.cdp.eval(`(() => {
+        const row = document.querySelector('#lp0605-card-box [data-role="goal-recovery-row"]');
+        const paneRow = document.querySelector('#lp0605-pane-box [data-role="goal-recovery-row"]');
+        const texts = Array.from(row?.querySelectorAll('button') || []).map(b => b.textContent?.trim());
+        return { text: row?.textContent || '', texts, hasPaneRow: Boolean(paneRow) };
+      })()`);
+      assert.match(oldDevDom.text, /目标操作回执属于旧设备授权。/);
+      assert.deepEqual(oldDevDom.texts, ["解除锁定"], "旧设备授权恢复行仅允许「解除锁定」，不得显示「查回执」");
+      assert.equal(oldDevDom.hasPaneRow, true, "ConversationPane 侧边面板空目标存在待核对回执时不得被 activeGoal 短路，必须渲染 .goal-recovery-row");
+
+      await session.cdp.eval(`window.__lpkPaneGoal01.mods.GoalStateMod.clearAllGoalEditState()`);
+    }
+  });
+
+  // 源自旧用例：scripts/user-message-nav.test.mjs:1608
+  // 回归 [P1-3]：Alt+ArrowUp/Down 完整避让各类输入/下拉/富文本/模态框/右侧栏/隐藏容器，且本地点击与拖扫严格先调 onBeforeScrollNavigate
+  test("LP-0050: 回归 [P1-3] Alt+ArrowUp/Down 全量避让与 ConversationPane 宿主点击/拖扫先调 onBeforeScrollNavigate 解除跟底", async () => {
+    await session.setViewport(1280, 860, false);
+    await openSubScene("lp0050");
+    await waitForPageCondition(session.cdp, `document.querySelectorAll('#lp0050-host [data-role="user-msg-nav-tick"]').length === 6`, { timeoutMs: 4000 });
+
+    const p13 = await session.cdp.eval(`(async () => {
+      const api = window.__lpkPaneGoal01.lp0050;
+      const hostEl = document.getElementById('lp0050-host');
+      const outerWrapper = document.getElementById('lp0050-outer');
+      const dispatchAltDown = target => {
+        const evt = new KeyboardEvent('keydown', { key: 'ArrowDown', altKey: true, bubbles: true, cancelable: true });
+        target.dispatchEvent(evt);
+        return evt.defaultPrevented;
+      };
+
+      const blockedPairs = [
+        ['<input>', document.getElementById('lp0050-input')],
+        ['<textarea>', document.getElementById('lp0050-textarea')],
+        ['<select>', document.getElementById('lp0050-select')],
+        ['[contenteditable=true]', document.getElementById('lp0050-ce-true')],
+        ['[contenteditable=true] child', document.getElementById('lp0050-ce-true-child')],
+        ['[contenteditable=""]', document.getElementById('lp0050-ce-empty')],
+        ['[contenteditable=plaintext-only]', document.getElementById('lp0050-ce-plain')],
+        ['.ProseMirror', document.getElementById('lp0050-prosemirror')],
+        ['.ProseMirror child', document.getElementById('lp0050-prosemirror-child')],
+        ['.workspace-reader', document.getElementById('lp0050-reader')],
+        ['.workspace-reader child', document.getElementById('lp0050-reader-child')],
+      ];
+      api.resetOrder();
+      const blockedResults = [];
+      for (const [label, el] of blockedPairs) {
+        const prevented = dispatchAltDown(el);
+        blockedResults.push({ label, prevented, orderLen: api.getOrder().length });
+      }
+
+      // activeElement 为 <input> 时 document 目标同样避让
+      document.getElementById('lp0050-input').focus();
+      const activeInputPrevented = dispatchAltDown(document);
+      document.getElementById('lp0050-input').blur();
+
+      // dialog[open] 避让
+      const openDialog = document.createElement('dialog');
+      openDialog.setAttribute('open', '');
+      document.body.appendChild(openDialog);
+      const dialogPrevented = dispatchAltDown(document.getElementById('lp0050-normal-btn'));
+      openDialog.remove();
+
+      // hidden / inert / 祖先 hidden / display:none 避让
+      hostEl.hidden = true;
+      const hostHiddenPrevented = dispatchAltDown(document.getElementById('lp0050-normal-btn'));
+      hostEl.hidden = false;
+
+      hostEl.setAttribute('inert', '');
+      const hostInertPrevented = dispatchAltDown(document.getElementById('lp0050-normal-btn'));
+      hostEl.removeAttribute('inert');
+
+      outerWrapper.hidden = true;
+      const ancestorHiddenPrevented = dispatchAltDown(document.getElementById('lp0050-normal-btn'));
+      outerWrapper.hidden = false;
+
+      hostEl.style.display = 'none';
+      const displayNonePrevented = dispatchAltDown(document.getElementById('lp0050-normal-btn'));
+      hostEl.style.display = '';
+
+      // 正常状态 Alt+ArrowDown 先解除自动跟底（onBeforeScrollNavigate）再触发导航
+      api.reengageAutoFollow();
+      api.resetOrder();
+      const allowedPrevented = dispatchAltDown(document.getElementById('lp0050-normal-btn'));
+      const altOrder = api.getOrder();
+      const altAutoFollow = api.getAutoFollow();
+
+      // 本地点击刻痕严格先解除自动跟底再跳转
+      const ticks = Array.from(document.querySelectorAll('#lp0050-host [data-role="user-msg-nav-tick"]'));
+      api.reengageAutoFollow();
+      api.resetOrder();
+      ticks[3].click();
+      const clickOrder = api.getOrder();
+      const clickAutoFollow = api.getAutoFollow();
+
+      // 准备拖扫：回到贴底自动跟底状态并返回轨道坐标，由 CDP 派发真实指针拖扫
+      const track = document.querySelector('#lp0050-host [data-role="user-msg-nav-track"]');
+      const rect = track.getBoundingClientRect();
+      api.reengageAutoFollow();
+      api.resetOrder();
+      const logEl = document.querySelector('#lp0050-host [role="log"]');
+      const origScrollTo = logEl.scrollTo?.bind(logEl);
+      logEl.scrollTo = (...args) => {
+        api.pushOrder('scroll');
+        return origScrollTo?.(...args);
+      };
+
+      return {
+        blockedResults,
+        activeInputPrevented,
+        dialogPrevented,
+        hostHiddenPrevented,
+        hostInertPrevented,
+        ancestorHiddenPrevented,
+        displayNonePrevented,
+        allowedPrevented,
+        altOrder,
+        altAutoFollow,
+        clickOrder,
+        clickAutoFollow,
+        trackRect: { x: rect.left + rect.width / 2, y1: rect.top + rect.height * 0.2, y2: rect.top + rect.height * 0.85 },
+      };
+    })()`);
+
+    // 真实 CDP 指针拖扫（mousePressed -> mouseMoved -> mouseReleased）
+    await session.cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: p13.trackRect.x, y: p13.trackRect.y1, button: "left", clickCount: 1 });
+    await new Promise(r => setTimeout(r, 30));
+    await session.cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: p13.trackRect.x, y: p13.trackRect.y2, buttons: 1 });
+    await new Promise(r => setTimeout(r, 30));
+    await session.cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: p13.trackRect.x, y: p13.trackRect.y2, button: "left", clickCount: 1 });
+    const scrubResult = await session.cdp.eval(
+      `({ scrubOrder: window.__lpkPaneGoal01.lp0050.getOrder(), scrubAutoFollow: window.__lpkPaneGoal01.lp0050.getAutoFollow() })`,
+    );
+
+    for (const item of p13.blockedResults) {
+      assert.equal(item.prevented, false, `${item.label} 必须避让 Alt+ArrowDown 不得 preventDefault`);
+      assert.equal(item.orderLen, 0, `${item.label} 不得触发导航或滚动`);
+    }
+    assert.equal(p13.activeInputPrevented, false, "activeElement 为 <input> 时必须避让");
+    assert.equal(p13.dialogPrevented, false, "存在 dialog[open] 时必须避让");
+    assert.equal(p13.hostHiddenPrevented, false, "hostEl.hidden 时必须避让");
+    assert.equal(p13.hostInertPrevented, false, "hostEl.inert 时必须避让");
+    assert.equal(p13.ancestorHiddenPrevented, false, "祖先容器 hidden 时必须避让");
+    assert.equal(p13.displayNonePrevented, false, "hostEl display:none 时必须避让");
+    assert.equal(p13.allowedPrevented, true, "正常状态下 Alt+ArrowDown 应被消费");
+    assert.equal(p13.altOrder[0], "detachFollow", "Alt+ArrowDown 须严格先经 onBeforeScrollNavigate 解除自动跟底");
+    assert.ok(
+      p13.altOrder.some(x => x.startsWith("jump:")),
+      "Alt+ArrowDown 须触发跳转",
+    );
+    assert.equal(p13.altAutoFollow, false);
+    assert.equal(p13.clickOrder[0], "detachFollow", "本地点击刻痕须严格先解除自动跟底");
+    assert.equal(p13.clickAutoFollow, false);
+    assert.equal(scrubResult.scrubOrder[0], "detachFollow", "拖扫定位须严格先解除自动跟底");
+    assert.equal(scrubResult.scrubAutoFollow, false);
+  });
+
+  // 源自旧用例：16-ws-binary-media-collapsed.case.mjs:1330 & markdown-renderer.js:1273-1317 & workspace-preview.js:299-301
+  test("LP-0753: Mermaid 触发器放大关闭焦点归还、触屏长按复制图片、源码/图表切换与 MediaLightboxProps.isDiagram 收敛", async () => {
+    await session.setViewport(1280, 860, false);
+    await openSubScene("lp0753");
+
+    const svgDataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60"><rect width="120" height="60" fill="#fff"/><text x="10" y="30">A</text></svg>')}`;
+
+    // 1) ConversationPane 内：点击已就绪 Mermaid 触发器打开灯箱（isDiagram 生效），关闭后即使点击前焦点在 body 也归还至 .mermaid-diagram-trigger
+    await waitForPageCondition(session.cdp, `Boolean(document.querySelector('#lp0753-pane-box .mermaid-diagram-trigger'))`, { timeoutMs: 4000 });
+    const paneFocusCheck = await session.cdp.eval(`(async () => {
+      const block = document.querySelector('#lp0753-pane-box .mermaid-block');
+      const trigger = block.querySelector('.mermaid-diagram-trigger');
+      const img = trigger.querySelector('.mermaid-diagram');
+      const pre = block.querySelector('pre');
+      const toggle = block.querySelector('.mermaid-source-toggle');
+      img.src = ${JSON.stringify(svgDataUrl)};
+      img.originalImageSource = ${JSON.stringify(svgDataUrl)};
+      img.hidden = false;
+      trigger.hidden = false;
+      pre.hidden = true;
+      toggle.hidden = false;
+      block.classList.add('mermaid-ready');
+
+      // 故意让焦点停在 body，模拟指针点击或未预聚焦触发
+      document.body.focus?.();
+      if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
+      trigger.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+      await new Promise(r => setTimeout(r, 80));
+      const dialog = document.getElementById('image-preview-dialog');
+      const isDiagramClass = Boolean(dialog?.querySelector('.image-preview-diagram'));
+      const closeBtn = dialog?.querySelector('[data-role="media-lightbox-close"]');
+      closeBtn?.click();
+      await new Promise(r => setTimeout(r, 80));
+      return {
+        opened: Boolean(dialog),
+        isDiagramClass,
+        closed: !document.getElementById('image-preview-dialog'),
+        focusedBackToTrigger: document.activeElement === trigger,
+        activeTag: document.activeElement?.tagName || '',
+        activeClass: document.activeElement?.className || '',
+      };
+    })()`);
+    assert.equal(paneFocusCheck.opened, true, "点击已就绪 Mermaid 触发器必须打开共享灯箱");
+    assert.equal(paneFocusCheck.isDiagramClass, true, "Mermaid 流程图灯箱必须带 .image-preview-diagram");
+    assert.equal(paneFocusCheck.closed, true, "点击关闭按钮必须关闭灯箱");
+    assert.equal(
+      paneFocusCheck.focusedBackToTrigger,
+      true,
+      `关闭灯箱后必须归还焦点给 .mermaid-diagram-trigger（实际：${paneFocusCheck.activeTag}.${paneFocusCheck.activeClass}）`,
+    );
+
+    // 2) 手机端（390×844）触屏长按 .mermaid-diagram-trigger 弹出「复制图片」菜单并抑制紧随的合成 click（不误开灯箱）
+    await session.setViewport(390, 844, true);
+    const touchLongPressCheck = await session.cdp.eval(`(async () => {
+      const trigger = document.querySelector('#lp0753-pane-box .mermaid-diagram-trigger');
+      const rect = trigger.getBoundingClientRect();
+      const x = Math.round(rect.left + 20);
+      const y = Math.round(rect.top + 20);
+      trigger.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, isPrimary: true, button: 0, pointerId: 21, pointerType: 'touch', clientX: x, clientY: y }));
+      await new Promise(r => setTimeout(r, 560));
+      const menuAfterHold = Boolean(document.querySelector('[role="menu"] [role="menuitem"]'));
+      const menuLabel = document.querySelector('[role="menu"] [role="menuitem"]')?.textContent?.trim() || '';
+      trigger.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, isPrimary: true, button: 0, pointerId: 21, pointerType: 'touch', clientX: x, clientY: y }));
+      trigger.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+      await new Promise(r => setTimeout(r, 50));
+      const lightboxOpenedBySyntheticClick = Boolean(document.getElementById('image-preview-dialog'));
+      return { menuAfterHold, menuLabel, lightboxOpenedBySyntheticClick };
+    })()`);
+    assert.equal(touchLongPressCheck.menuAfterHold, true, "手机端触屏长按 Mermaid 触发器必须弹出右键菜单");
+    assert.equal(touchLongPressCheck.menuLabel, "复制图片");
+    assert.equal(touchLongPressCheck.lightboxOpenedBySyntheticClick, false, "长按释放后的合成 click 不得误打开放大灯箱");
+
+    // 3) 独立 MarkdownView（未传 onPreviewMedia）：关闭灯箱归还焦点 + 源码/图表切换
+    await session.setViewport(1280, 860, false);
+    await session.cdp.eval(`window.__lpkPaneGoal01.lp0753.setMermaidMode("standalone")`);
+    await waitForPageCondition(session.cdp, `Boolean(document.querySelector('#lp0753-standalone-box .mermaid-diagram-trigger'))`, { timeoutMs: 4000 });
+    const standaloneCheck = await session.cdp.eval(`(async () => {
+      const block = document.querySelector('#lp0753-standalone-box .mermaid-block');
+      const trigger = block.querySelector('.mermaid-diagram-trigger');
+      const img = trigger.querySelector('.mermaid-diagram');
+      const pre = block.querySelector('pre');
+      const toggle = block.querySelector('.mermaid-source-toggle');
+      img.src = ${JSON.stringify(svgDataUrl)};
+      img.originalImageSource = ${JSON.stringify(svgDataUrl)};
+      img.hidden = false;
+      trigger.hidden = false;
+      pre.hidden = true;
+      toggle.hidden = false;
+      block.classList.add('mermaid-ready');
+
+      document.body.focus?.();
+      if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
+      trigger.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+      await new Promise(r => setTimeout(r, 80));
+      document.querySelector('#image-preview-dialog [data-role="media-lightbox-close"]')?.click();
+      await new Promise(r => setTimeout(r, 80));
+      const focusedBack = document.activeElement === trigger;
+
+      window.__lpkPaneGoal01.lp0753.resetLogs();
+      toggle.click();
+      const sourceState = { preHidden: pre.hidden, triggerHidden: trigger.hidden, text: toggle.textContent, label: toggle.getAttribute('aria-label') };
+      toggle.click();
+      const chartState = { preHidden: pre.hidden, triggerHidden: trigger.hidden, text: toggle.textContent, label: toggle.getAttribute('aria-label') };
+      const modeToggles = window.__lpkPaneGoal01.lp0753.getLogs().modeToggles;
+      return { focusedBack, sourceState, chartState, modeToggles };
+    })()`);
+    assert.equal(standaloneCheck.focusedBack, true, "独立 MarkdownView 关闭 Mermaid 灯箱后也必须归还焦点至触发器");
+    assert.equal(standaloneCheck.sourceState.preHidden, false);
+    assert.equal(standaloneCheck.sourceState.triggerHidden, true);
+    assert.equal(standaloneCheck.sourceState.text, "图表");
+    assert.equal(standaloneCheck.chartState.preHidden, true);
+    assert.equal(standaloneCheck.chartState.triggerHidden, false);
+    assert.equal(standaloneCheck.chartState.text, "源码");
+    assert.equal(standaloneCheck.modeToggles, 2);
+
+    // 4) C1b-0067: MediaLightboxProps 收敛为单字段 isDiagram（移除冗余 isFlowchart）
+    const lightboxSrc = readFileSync(path.join(WORKSPACE_ROOT, "src", "workspace", "conversation", "MediaLightbox.tsx"), "utf8");
+    const paneSrc = readFileSync(path.join(WORKSPACE_ROOT, "src", "workspace", "conversation", "ConversationPane.tsx"), "utf8");
+    assert.doesNotMatch(lightboxSrc, /\bisFlowchart\b/, "MediaLightbox.tsx 应移除冗余 isFlowchart，统一使用 isDiagram");
+    assert.match(paneSrc, /isDiagram=\{interactions\.lightboxState\.isFlowchart\}/, "ConversationPane.tsx 应向 MediaLightbox 传入 isDiagram");
+  });
+});
+
+describe("LPK-question-reply-p0-01", () => {
+  let session = null;
+
+  const openSubScene = async subScene => {
+    await session.cdp.eval(`window.__convDom.setScene("lpk-question-reply-p0-01")`);
+    await waitForPageCondition(session.cdp, `Boolean(window.__lpkQuestionReplyP001)`, { timeoutMs: 6000 });
+    await session.cdp.eval(`window.__lpkQuestionReplyP001.setSubScene(${JSON.stringify(subScene)})`);
+    await waitForPageCondition(session.cdp, `document.getElementById("lpk-question-reply-host")?.dataset.subScene === ${JSON.stringify(subScene)}`, {
+      timeoutMs: 4000,
+    });
+  };
+
+  before(async () => {
+    session = await launchDomSuiteSession("elves-lpk-question-reply-p0-01-");
+  });
+
+  after(async () => {
+    await session?.close?.();
+  });
+
+  // 源自旧位置：assets/harness/channels.js:532 & features/goal/status.js:718-972 & features/sidebar/actions.js:612,675,738
+  test("LP-0399: GoalBannerCard 与 SidebarRenameDialog 透传 online，离线时禁用控件并拦截提交（桌面 & 手机）", async () => {
+    await session.setViewport(1280, 860, false);
+    await openSubScene("lp0399");
+    await waitForPageCondition(session.cdp, `Boolean(document.querySelector('#lp0399-goal-a-box .goal-controls button'))`, { timeoutMs: 3000 });
+
+    // 1) ConversationPane connected=false 时 GoalBannerCard 禁用操作按钮，同时不误停另一在线面板
+    const goalOffline = await session.cdp.eval(`(() => {
+      const aBtns = Array.from(document.querySelectorAll('#lp0399-goal-a-box .goal-controls button'));
+      const bBtns = Array.from(document.querySelectorAll('#lp0399-goal-b-box .goal-controls button'));
+      return {
+        aCount: aBtns.length,
+        aAllDisabled: aBtns.length > 0 && aBtns.every(b => b.disabled),
+        bEnabledCount: bBtns.filter(b => !b.disabled).length,
+      };
+    })()`);
+    assert.ok(goalOffline.aCount > 0, "离线面板应渲染目标控制按钮");
+    assert.equal(goalOffline.aAllDisabled, true, "connected=false 时 GoalBannerCard 操作按钮须全部禁用");
+    assert.ok(goalOffline.bEnabledCount > 0, "同屏在线面板的 GoalBannerCard 按钮须保持可用");
+
+    await session.cdp.eval(`window.__lpkQuestionReplyP001.setGoalConnected(true)`);
+    await waitForPageCondition(session.cdp, `Array.from(document.querySelectorAll('#lp0399-goal-a-box .goal-controls button')).some(b => !b.disabled)`, {
+      timeoutMs: 2000,
+    });
+
+    // 2) WorkspaceSidebar 桌面与手机端：打开 SidebarRenameDialog 后断线（anyBackendConnected=false），禁用输入框、保存与自动命名按钮
+    for (const vp of [
+      { platform: "desktop", width: 1280, height: 860, mobile: false },
+      { platform: "mobile", width: 390, height: 844, mobile: true },
+    ]) {
+      await session.setViewport(vp.width, vp.height, vp.mobile);
+      await session.cdp.eval(`(() => {
+        window.__lpkQuestionReplyP001.resetLogs();
+        window.__lpkQuestionReplyP001.setSidebarPlatform(${JSON.stringify(vp.platform)});
+        window.__lpkQuestionReplyP001.setSidebarOnline(true);
+      })()`);
+      await waitForPageCondition(session.cdp, `Boolean(document.querySelector('#lp0399-sidebar-box [data-thread-id="t-lp0399-1"]'))`, { timeoutMs: 3000 });
+
+      // 通过右键菜单打开重命名弹窗（onContextMenu 绑定在行内容容器上，向内部标题 span 派发冒泡事件）
+      await session.cdp.eval(`(() => {
+        const row = document.querySelector('#lp0399-sidebar-box [data-thread-id="t-lp0399-1"]');
+        const target = row?.querySelector('span') || row?.firstElementChild || row;
+        target?.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 80, clientY: 120 }));
+      })()`);
+      await waitForPageCondition(session.cdp, `Array.from(document.querySelectorAll('[role="menuitem"]')).some(el => el.textContent?.includes('重命名'))`, {
+        timeoutMs: 2000,
+      });
+      await session.cdp.eval(`(() => {
+        const item = Array.from(document.querySelectorAll('[role="menuitem"]')).find(el => el.textContent?.includes('重命名'));
+        item.click();
+      })()`);
+      await waitForPageCondition(session.cdp, `Array.from(document.querySelectorAll('[role="dialog"]')).some(el => el.textContent?.includes('重命名会话'))`, {
+        timeoutMs: 2000,
+      });
+
+      // 切换为离线，验证弹窗内保存、重新生成标题、恢复自动命名按钮均被禁用，且提交触发离线错误拦截
+      await session.cdp.eval(`window.__lpkQuestionReplyP001.setSidebarOnline(false)`);
+      await new Promise(r => setTimeout(r, 80));
+      const renameOffline = await session.cdp.eval(`(async () => {
+        const dialog = Array.from(document.querySelectorAll('[role="dialog"]')).find(el => el.textContent?.includes('重命名会话'));
+        const buttons = Array.from(dialog?.querySelectorAll('button') || []);
+        const saveBtn = buttons.find(b => b.textContent?.trim() === '保存');
+        const regenBtn = buttons.find(b => b.textContent?.trim() === '重新生成标题');
+        const resumeBtn = buttons.find(b => b.textContent?.trim() === '恢复自动命名');
+        const form = dialog?.querySelector('form');
+        const input = dialog?.querySelector('input');
+        if (input) {
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+          setter?.call(input, '离线尝试改名');
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        await new Promise(r => setTimeout(r, 30));
+        form?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        await new Promise(r => setTimeout(r, 50));
+        const errText = dialog?.querySelector('[role="alert"]')?.textContent?.trim() || '';
+        return {
+          saveDisabled: Boolean(saveBtn?.disabled),
+          regenDisabled: Boolean(regenBtn?.disabled),
+          resumeDisabled: Boolean(resumeBtn?.disabled),
+          errText,
+          logs: window.__lpkQuestionReplyP001.getLogs(),
+        };
+      })()`);
+      assert.equal(renameOffline.saveDisabled, true, `${vp.platform} 离线时重命名保存按钮必须禁用`);
+      assert.equal(renameOffline.regenDisabled, true, `${vp.platform} 离线时「重新生成标题」按钮必须禁用`);
+      assert.equal(renameOffline.resumeDisabled, true, `${vp.platform} 离线时「恢复自动命名」按钮必须禁用`);
+      assert.equal(renameOffline.errText, "当前无法修改此会话名称，请检查连接和授权后重试。", `${vp.platform} 离线提交须展示离线错误提示`);
+      assert.equal(renameOffline.logs.renameCalls.length, 0, `${vp.platform} 离线提交不得触发 onSubmitRenameThread`);
+
+      // 重新上线后按钮恢复可用并关闭弹窗
+      await session.cdp.eval(`window.__lpkQuestionReplyP001.setSidebarOnline(true)`);
+      await waitForPageCondition(
+        session.cdp,
+        `(() => {
+          const dialog = Array.from(document.querySelectorAll('[role="dialog"]')).find(el => el.textContent?.includes('重命名会话'));
+          const saveBtn = Array.from(dialog?.querySelectorAll('button') || []).find(b => b.textContent?.trim() === '保存');
+          return Boolean(saveBtn && !saveBtn.disabled);
+        })()`,
+        { timeoutMs: 2000 },
+      );
+      await session.cdp.eval(`(() => {
+        const dialog = Array.from(document.querySelectorAll('[role="dialog"]')).find(el => el.textContent?.includes('重命名会话'));
+        const cancelBtn = Array.from(dialog?.querySelectorAll('button') || []).find(b => b.textContent?.trim() === '取消');
+        cancelBtn?.click();
+      })()`);
+      await waitForPageCondition(session.cdp, `!Array.from(document.querySelectorAll('[role="dialog"]')).some(el => el.textContent?.includes('重命名会话'))`, {
+        timeoutMs: 2000,
+      });
+    }
+  });
+
+  // 源自旧用例：09-claude-codex-history-models.case.mjs:4044, 4660 & assets/harness/features/messages/question-reply.js:84-103
+  test("LP-0632: Claude 与 Antigravity 已回答提问渲染独立用户气泡、无障碍标签、受鉴权截图与拒答回退工具卡片", async () => {
+    await session.setViewport(1280, 860, false);
+    await openSubScene("lp0632");
+    await waitForPageCondition(session.cdp, `Boolean(document.querySelector('#lp0632-claude-box [data-message-id="cl-ask-1"]'))`, { timeoutMs: 3000 });
+
+    const check = await session.cdp.eval(`(() => {
+      const { extractClaudeQuestionReplies } = window.__lpkQuestionReplyP001.mods;
+      const clArticle = document.querySelector('#lp0632-claude-box [data-message-id="cl-ask-1"]');
+      const clImgs = Array.from(clArticle?.querySelectorAll('.user-attachments img') || []).map(img => img.getAttribute('src'));
+      const clUnanswered = clArticle?.querySelector('.user-reply-answer.unanswered')?.textContent?.trim() || '';
+      const clHasActionBar = Boolean(clArticle?.querySelector('.message-actions'));
+      const clRealUserHasEdit = Boolean(
+        document.querySelector('#lp0632-claude-box [data-message-id="u-cl-real"] button[aria-label*="编辑"]'),
+      );
+      const clRejectedAsUser = Boolean(document.querySelector('#lp0632-claude-box [data-message-id="cl-ask-rejected"]'));
+
+      const agyArticle = document.querySelector('#lp0632-agy-box [data-message-id="agy-ask-1"]');
+      const agyHeader = agyArticle?.querySelector('.user-reply-header-tag')?.textContent?.trim() || '';
+      const agyUnanswered = agyArticle?.querySelector('.user-reply-answer.unanswered')?.textContent?.trim() || '';
+      const agyHasActionBar = Boolean(agyArticle?.querySelector('.message-actions'));
+      const agySkippedAsUser = Boolean(document.querySelector('#lp0632-agy-box [data-message-id="agy-ask-skipped"]'));
+      const agyRunningAsUser = Boolean(document.querySelector('#lp0632-agy-box [data-message-id="agy-ask-running"]'));
+
+      const claudeExtracted = extractClaudeQuestionReplies({
+        id: 'cl-ask-1',
+        type: 'dynamicToolCall',
+        source: 'claude',
+        tool: 'AskUserQuestion',
+        status: 'completed',
+        arguments: {
+          questions: [
+            { question: '选择方案？', header: '方案' },
+            { question: '提交吗？', header: '提交' },
+          ],
+        },
+        questionAnswers: [
+          {
+            question: '选择方案？',
+            answer: '方案一',
+            images: [{ url: 'inline:answer-image' }, { url: 'inline:unregistered-orphan' }, { url: 'javascript:alert(1)' }],
+          },
+          { question: '提交吗？', answer: null, images: [] },
+        ],
+        remoteImages: [{ source: 'inline:answer-image', url: '/api/images/answer-image-12345678901234567890' }],
+      });
+      const rejectedResult = extractClaudeQuestionReplies({
+        type: 'dynamicToolCall',
+        source: 'claude',
+        tool: 'AskUserQuestion',
+        status: 'completed',
+        questionAnswers: [{ question: '选择方案？', answer: null, images: [] }],
+      });
+      const inProgressResult = extractClaudeQuestionReplies({
+        type: 'dynamicToolCall',
+        source: 'antigravity',
+        tool: 'ask_question',
+        status: 'inProgress',
+        questionAnswers: [{ question: '选择构建范围？', answer: '仅编译独立客户端 EXE' }],
+      });
+
+      return {
+        clClasses: clArticle?.className || '',
+        clAriaLabel: clArticle?.getAttribute('aria-label') || '',
+        clDataItemId: clArticle?.getAttribute('data-item-id') || '',
+        clImgs,
+        clUnanswered,
+        clHasActionBar,
+        clRealUserHasEdit,
+        clRejectedAsUser,
+        agyClasses: agyArticle?.className || '',
+        agyAriaLabel: agyArticle?.getAttribute('aria-label') || '',
+        agyDataItemId: agyArticle?.getAttribute('data-item-id') || '',
+        agyHeader,
+        agyUnanswered,
+        agyHasActionBar,
+        agySkippedAsUser,
+        agyRunningAsUser,
+        claudeExtracted,
+        rejectedResult,
+        inProgressResult,
+      };
+    })()`);
+
+    // Claude 提问回答气泡断言（对应 09-claude-codex-history-models.case.mjs:4044 & question-reply.js:86-89）
+    assert.equal(check.claudeExtracted?.[0]?.answer, "方案一");
+    assert.equal(check.claudeExtracted?.[0]?.images?.length, 1, "未注册 inline: 与不安全 URL 必须在投影层过滤");
+    assert.equal(check.claudeExtracted?.[0]?.images?.[0]?.source, "inline:answer-image");
+    assert.equal(check.claudeExtracted?.[0]?.images?.[0]?.url, "/api/images/answer-image-12345678901234567890");
+    assert.equal(check.claudeExtracted?.[1]?.answer, null);
+    assert.equal(check.clClasses.split(/\s+/).includes("user-message"), true);
+    assert.equal(check.clClasses.split(/\s+/).includes("claude-question-reply"), true, "Claude 提问回答气泡须带 .claude-question-reply 类名");
+    assert.equal(check.clAriaLabel, "你对 Claude 提问的回答", "Claude 提问回答气泡须设置 aria-label");
+    assert.equal(check.clDataItemId, "cl-ask-1", "Claude 提问回答气泡须设置 data-item-id 锚点");
+    assert.deepEqual(check.clImgs, ["/api/images/answer-image-12345678901234567890/thumbnail"], "仅渲染受鉴权注册截图缩略图，过滤未注册 inline: 与不安全 URL");
+    assert.equal(check.clUnanswered, "未回答", "未回答题目须保留并显示「未回答」");
+    assert.equal(check.clHasActionBar, false, "Claude 提问工具回答气泡不得渲染普通 userMessage 的操作栏/编辑按钮");
+    assert.equal(check.clRealUserHasEdit, true, "前置真实用户消息须保留 isLastUserMessage 编辑能力不被问答气泡抢占");
+    assert.equal(check.clRejectedAsUser, false, "拒答时必须回退原工具卡片而非独立用户气泡");
+    assert.equal(check.rejectedResult, null, "拒答或没有结构化答案时返回 null 保留原生工具卡片");
+
+    // Antigravity 提问回答气泡断言（对应 09-claude-codex-history-models.case.mjs:4660 & question-reply.js:86-89）
+    assert.equal(check.agyClasses.split(/\s+/).includes("user-message"), true);
+    assert.equal(check.agyClasses.split(/\s+/).includes("antigravity-question-reply"), true, "Antigravity 提问回答气泡须带 .antigravity-question-reply 类名");
+    assert.equal(check.agyAriaLabel, "你对 Antigravity 提问的回答", "Antigravity 提问回答气泡须设置 aria-label");
+    assert.equal(check.agyDataItemId, "agy-ask-1", "Antigravity 提问回答气泡须设置 data-item-id 锚点");
+    assert.equal(check.agyHeader, "构建");
+    assert.equal(check.agyUnanswered, "未回答");
+    assert.equal(check.agyHasActionBar, false, "Antigravity 提问工具回答气泡不得渲染普通 userMessage 的操作栏/编辑按钮");
+    assert.equal(check.agySkippedAsUser, false, "全部跳过时必须回退工具卡片");
+    assert.equal(check.agyRunningAsUser, false, "未完成时必须回退工具卡片");
+    assert.equal(check.inProgressResult, null);
+  });
+
+  // 源自旧用例：16-ws-binary-media-collapsed.case.mjs:3016 & assets/harness/features/messages/question-reply.js:9-227
+  test("LP-0631: 三实例问答已回答气泡方案 A 完整解析、未注册内联截图安全过滤、与 Markdown 互斥及移动端折行", async () => {
+    for (const vp of [
+      { label: "桌面", width: 1280, height: 860, mobile: false },
+      { label: "手机", width: 390, height: 844, mobile: true },
+    ]) {
+      await session.setViewport(vp.width, vp.height, vp.mobile);
+      await openSubScene("lp0631");
+      await waitForPageCondition(session.cdp, `Boolean(document.querySelector('#lp0631-plana-box [data-message-id="plana-agy"]'))`, { timeoutMs: 3000 });
+
+      const domCheck = await session.cdp.eval(`(() => {
+        const agy = document.querySelector('#lp0631-plana-box [data-message-id="plana-agy"]');
+        const agyPairs = Array.from(agy?.querySelectorAll('.user-question-reply') || []);
+        const q1Style = agyPairs[1]?.querySelector('.user-reply-question') ? getComputedStyle(agyPairs[1].querySelector('.user-reply-question')) : null;
+        const p1Entries = Array.from(agyPairs[1]?.querySelectorAll('.user-reply-entry') || []);
+
+        const cl = document.querySelector('#lp0631-plana-box [data-message-id="plana-claude"]');
+        const clImgs = Array.from(cl?.querySelectorAll('.user-attachments img') || []).map(img => img.getAttribute('src'));
+
+        const cx = document.querySelector('#lp0631-codex-box [data-message-id="u-codex-q-mutual"]');
+        const cxBubbleText = cx?.querySelector('.user-bubble')?.textContent || '';
+        const cxDescs = Array.from(cx?.querySelectorAll('.user-reply-desc') || []).map(el => el.textContent?.trim());
+        const cxHasTitleAttr = Array.from(cx?.querySelectorAll('.user-reply-question') || []).some(el => el.hasAttribute('title'));
+
+        return {
+          agyPairCount: agyPairs.length,
+          p0PrefixBadge: agyPairs[0]?.querySelector('.question-rec-badge--prefix')?.textContent?.trim() || '',
+          p0Label: agyPairs[0]?.querySelector('.question-option-label-text')?.textContent?.trim() || '',
+          p1WhiteSpace: q1Style?.whiteSpace || '',
+          p1EntryCount: p1Entries.length,
+          p1FirstHasDot: Boolean(p1Entries[0]?.querySelector('.user-reply-multi-dot')),
+          p1FirstLabel: p1Entries[0]?.querySelector('.question-option-label-text')?.textContent?.trim() || '',
+          p1SecondLabel: p1Entries[1]?.querySelector('.question-option-label-text')?.textContent?.trim() || '',
+          p1NoteTag: p1Entries[2]?.querySelector('.user-reply-note-tag')?.textContent?.trim() || '',
+          p1NoteText: p1Entries[2]?.querySelector('.question-option-label-text')?.textContent?.trim() || '',
+          p2Unanswered: agyPairs[2]?.querySelector('.user-reply-answer.unanswered')?.textContent?.trim() || '',
+          clHeaderTag: cl?.querySelector('.user-reply-header-tag')?.textContent?.trim() || '',
+          clQuestionText: cl?.querySelector('.user-reply-question-text')?.textContent?.trim() || '',
+          clImgCount: clImgs.length,
+          clImgHasInline: clImgs.some(s => String(s || '').startsWith('inline:')),
+          cxHasRawText: cxBubbleText.includes('不应同时显示的裸原始文本'),
+          cxDescs,
+          cxHasTitleAttr,
+        };
+      })()`);
+
+      assert.equal(domCheck.agyPairCount, 3, `${vp.label} AGY 应渲染 3 题`);
+      assert.equal(domCheck.p0PrefixBadge, "推荐", `${vp.label} 前置推荐徽标须存在`);
+      assert.equal(domCheck.p0Label, "原生 ES Module");
+      assert.notEqual(domCheck.p1WhiteSpace, "nowrap", `${vp.label} 方案 A 长题干必须自然折行`);
+      assert.equal(domCheck.p1EntryCount, 3, `${vp.label} 含内部逗号的多选 + 自由补充须拆为 3 项`);
+      assert.equal(domCheck.p1FirstHasDot, true);
+      assert.equal(domCheck.p1FirstLabel, "保留原 DOM 复用, 避免打断 hover", "选项内逗号不得误拆");
+      assert.equal(domCheck.p1SecondLabel, "启用 320ms 空窗宽限");
+      assert.equal(domCheck.p1NoteTag, "补充");
+      assert.equal(domCheck.p1NoteText, "补测窄屏");
+      assert.equal(domCheck.p2Unanswered, "未回答");
+      assert.equal(domCheck.clHeaderTag, "交互策略");
+      assert.equal(domCheck.clQuestionText, "空窗如何处理？");
+      assert.equal(domCheck.clImgCount, 1, `${vp.label} 未注册的 inline:missing-pic 截图必须被过滤不生成破图`);
+      assert.equal(domCheck.clImgHasInline, false, `${vp.label} 不得向 <img> 透传未解析的 inline: 协议`);
+      assert.equal(domCheck.cxHasRawText, false, `${vp.label} 存在 questionReplies 时必须与 Markdown 正文互斥`);
+      assert.deepEqual(domCheck.cxDescs, ["不执行推送与安装包构建"], "仅单行选项拆出 .user-reply-desc，多行自由输入不误拆");
+      assert.equal(domCheck.cxHasTitleAttr, false, "题干不得设置冗余原生 title");
+    }
+  });
+});
+
+describe("LPK-conv-tool-p1-01", () => {
+  let session = null;
+
+  const openSubScene = async subScene => {
+    await session.cdp.eval(`window.__convDom.setScene("lpk-conv-tool-p1-01")`);
+    await waitForPageCondition(session.cdp, `Boolean(window.__lpkConvToolP101)`, { timeoutMs: 6000 });
+    await session.cdp.eval(`window.__lpkConvToolP101.setSubScene(${JSON.stringify(subScene)})`);
+    await waitForPageCondition(session.cdp, `document.getElementById("lpk-conv-tool-p1-01-host")?.dataset.subScene === ${JSON.stringify(subScene)}`, {
+      timeoutMs: 4000,
+    });
+  };
+
+  before(async () => {
+    session = await launchDomSuiteSession("elves-lpk-conv-tool-p1-01-");
+  });
+
+  after(async () => {
+    await session?.close();
+  });
+
+  // 源自旧用例：scripts/harness-ui-state/20-theme-session-isolation-mobile.case.mjs:4023 & :4181
+  test("LP-0028: 主面板 Codex 离线但传输与 AGY 在线时 SideSessionView 无崩溃续租与立即上报已读，断线释放租约并拦截已读，手机整页按自身后端判活", async () => {
+    await openSubScene("lp0028");
+    await session.cdp.eval(`window.__lpkConvToolP101.mountLp0028()`);
+    await waitForPageCondition(session.cdp, `window.__lpkConvToolP101.getLp0028State().presenceCalls.length >= 1`, { timeoutMs: 3000 });
+    // 在 /api/read/history 120ms 仍在途（transcriptChecking=true）期间，显式打开含未读的 AGY 侧边必须已立即提交 markRead
+    await session.cdp.eval(`new Promise(r => setTimeout(r, 35))`);
+    const duringLoad = await session.cdp.eval(`({
+      state: window.__lpkConvToolP101.getLp0028State(),
+      runtimeErrors: window.__convDom.getRuntimeErrors(),
+    })`);
+    assert.deepEqual(duringLoad.runtimeErrors, [], "挂载 SideSessionView（内联 onSyncSideState）不得触发 React #185 或运行时异常");
+    assert.equal(duringLoad.state.presenceCalls.length, 1, "主面板 Codex 离线但传输与 AGY 在线时，AGY 侧边面板必须正常续租");
+    assert.equal(duringLoad.state.presenceCalls[0].visible, true);
+    assert.equal(duringLoad.state.presenceCalls[0].threadId, "antigravity-side-9");
+    assert.equal(duringLoad.state.readMutates.length, 1, "主面板 Codex 离线但传输与 AGY 在线时，显式打开未读 AGY 侧边应立即上报 markRead");
+    assert.equal(duringLoad.state.readMutates[0].reqPath, "/api/action/markRead");
+    assert.equal(duringLoad.state.readMutates[0].body.threadId, "antigravity-side-9");
+    assert.ok(
+      duringLoad.state.syncStateCalls.some(c => c.tid === "antigravity-side-9" && c.patch?.unread === false && c.patch?.hasUnreadTurn === false),
+      "markRead 成功后必须回调 onSyncSideState 同步清除侧边标签未读态",
+    );
+
+    // 传输层断线：立即释放租约（visible: false）
+    await session.cdp.eval(`window.__lpkConvToolP101.setTransportOn(false)`);
+    await waitForPageCondition(session.cdp, `window.__lpkConvToolP101.getLp0028State().presenceCalls.length >= 2`, { timeoutMs: 3000 });
+    const afterDisconnect = await session.cdp.eval(`window.__lpkConvToolP101.getLp0028State()`);
+    assert.equal(afterDisconnect.presenceCalls.length, 2, "传输层真正断线时，AGY 侧边面板应立即释放租约");
+    assert.equal(afterDisconnect.presenceCalls[1].visible, false);
+
+    // 手机/Android 整页侧边会话（syncMainSidePresence）：主连接在线但目标后端离线时必须释放租约
+    const mobileCalls = await session.cdp.eval(`window.__lpkConvToolP101.runMainPresenceMobileCheck()`);
+    assert.equal(mobileCalls.length, 2, "手机整页侧边在自身后端由在线转离线时应先后发出 visible:true 与 visible:false");
+    assert.equal(mobileCalls[0].visible, true);
+    assert.equal(mobileCalls[1].visible, false, "目标侧边自身后端离线时不得因主连接在线而维持租约");
+
+    // 后端离线时 reloadThread 内部自动触发 reportThreadRead 必须被拦截
+    const offlineMutates = await session.cdp.eval(`window.__lpkConvToolP101.runOfflineReloadReadCheck()`);
+    assert.equal(offlineMutates.length, 0, "侧边面板自身后端离线时，reloadThread 不得误发 /api/action/markRead");
+  });
+
+  // 源自旧用例：object-capabilities.test.mjs:980,1046,1240 & 15-streaming-scheduler-worker.case.mjs:189 & tool-output.js:215-348
+  test("LP-0636: 延迟输出命令卡/通用卡预览与复制文案、无 onHydrate 连续重绘保滚动位、多 blob 补水与虚拟滚动重挂恢复在途 loading 禁用态", async () => {
+    for (const vp of [
+      { label: "桌面", width: 1280, height: 860, mobile: false },
+      { label: "手机", width: 390, height: 844, mobile: true },
+    ]) {
+      await session.setViewport(vp.width, vp.height, vp.mobile);
+      await openSubScene("lp0636");
+      await session.cdp.eval(`window.__lpkConvToolP101.resetLp0636()`);
+      await waitForPageCondition(session.cdp, `Boolean(document.querySelector('#lp0636-cmd-box .command-shell'))`, { timeoutMs: 3000 });
+
+      // 1) CommandShellBlock 延迟态（outputTruncated=false）：标题、复制按钮 aria-label、复制正文、<pre> 展示 previewText 与 summaryText
+      const cmdCheck = await session.cdp.eval(`(async () => {
+        const box = document.querySelector('#lp0636-cmd-box .command-shell');
+        const title = box.querySelector('.command-shell-title span')?.textContent?.trim() || '';
+        const copyBtn = box.querySelector('.command-shell-copy');
+        const copyAria = copyBtn?.getAttribute('aria-label') || '';
+        copyBtn?.click();
+        await new Promise(r => setTimeout(r, 20));
+        const preText = box.querySelector('pre.command-output')?.textContent || '';
+        const summaryText = box.querySelector('.tool-result-empty')?.textContent?.trim() || '';
+        const genBox = document.querySelector('#lp0636-generic-box .generic-tool-body');
+        const genMode = genBox?.getAttribute('data-output-mode') || '';
+        const genPreText = genBox?.querySelector('pre.tool-output')?.textContent || '';
+        const genSummary = genBox?.querySelector('.tool-result-empty')?.textContent?.trim() || '';
+        const genBtnCount = genBox?.querySelectorAll('button').length || 0;
+        return {
+          mode: box.getAttribute('data-output-mode') || '',
+          title,
+          copyAria,
+          copied: window.__lpkConvToolP101.getLp0636Logs().copied,
+          preText,
+          summaryText,
+          genMode,
+          genPreText,
+          genSummary,
+          genBtnCount,
+        };
+      })()`);
+      assert.equal(cmdCheck.mode, "deferred", `${vp.label}: 命令延迟卡必须标 data-output-mode="deferred"`);
+      assert.equal(cmdCheck.title, "Shell · 输出已截取", `${vp.label}: 命令延迟态顶栏必须显示“Shell · 输出已截取”`);
+      assert.equal(cmdCheck.copyAria, "复制已显示的命令输出", `${vp.label}: 延迟态即使 outputTruncated=false 复制按钮也必须是“复制已显示的命令输出”`);
+      assert.match(cmdCheck.copied[0] || "", /^\$ cargo test --lib\nrunning 120 tests\ntest ok/, `${vp.label}: 点击复制必须复制 "$ cmd\\npreviewText"`);
+      assert.match(cmdCheck.preText, /\$ cargo test --lib/, `${vp.label}: <pre> 必须展示命令提示符`);
+      assert.match(cmdCheck.preText, /running 120 tests\ntest ok/, `${vp.label}: <pre> 必须展示 previewText`);
+      assert.match(cmdCheck.summaryText, /64\.0 KB/, `${vp.label}: 下方必须展示 summaryText`);
+      assert.equal(cmdCheck.genMode, "deferred", `${vp.label}: 通用工具无 onHydrate 延迟态也必须标 deferred`);
+      assert.match(cmdCheck.genPreText, /generic deferred preview line 1/, `${vp.label}: 通用工具延迟态 <pre> 必须展示 previewText`);
+      assert.equal(cmdCheck.genSummary, "完整输出已延迟存储（128.0 KB）", `${vp.label}: 无 onHydrate 时摘要不得含“点击加载完整内容”`);
+      assert.equal(cmdCheck.genBtnCount, 0, `${vp.label}: 无 onHydrate 时不得渲染补水按钮`);
+
+      // 2) C8-0034：无 onHydrate 连续重绘保持同一 <pre> 节点与 scrollTop，且不展示误导文案与按钮
+      await session.cdp.eval(`window.__lpkConvToolP101.setCmdHydrateOn(false)`);
+      await waitForPageCondition(session.cdp, `!document.querySelector('#lp0636-cmd-box .command-shell button:not(.command-shell-copy)')`, { timeoutMs: 2000 });
+      const reuseCheck = await session.cdp.eval(`(async () => {
+        const pre = document.querySelector('#lp0636-cmd-box pre.command-output');
+        window.__lp0636PreRef = pre;
+        pre.scrollTop = 40;
+        const topBefore = pre.scrollTop;
+        window.__lpkConvToolP101.bumpRerender();
+        await new Promise(r => setTimeout(r, 30));
+        window.__lpkConvToolP101.bumpRerender();
+        await new Promise(r => setTimeout(r, 30));
+        const preAfter = document.querySelector('#lp0636-cmd-box pre.command-output');
+        const summary = document.querySelector('#lp0636-cmd-box .tool-result-empty')?.textContent?.trim() || '';
+        return {
+          sameNode: preAfter === window.__lp0636PreRef,
+          topBefore,
+          topAfter: preAfter?.scrollTop ?? -1,
+          summary,
+        };
+      })()`);
+      assert.equal(reuseCheck.sameNode, true, `${vp.label}: 无 onHydrate 连续重绘必须复用同一 <pre>`);
+      assert.equal(reuseCheck.topAfter, reuseCheck.topBefore, `${vp.label}: 无 onHydrate 连续重绘不得重置滚动位置`);
+      assert.equal(reuseCheck.summary, "完整输出已延迟存储（64.0 KB）", `${vp.label}: 无 onHydrate 时命令延迟摘要不得含“点击加载完整内容”`);
+
+      // 3) 虚拟列表卸载重挂：CommandShellBlock 与 ToolCallDetailCard 均通过 pendingHydrationLookup 自动恢复“正在加载完整输出...”禁用态并防重复请求
+      await session.cdp.eval(`window.__lpkConvToolP101.setCmdHydrateOn(true)`);
+      await waitForPageCondition(session.cdp, `Boolean(document.querySelector('#lp0636-cmd-box .command-shell button:not(.command-shell-copy)'))`, {
+        timeoutMs: 2000,
+      });
+      const remountCheck = await session.cdp.eval(`(async () => {
+        const cmdBtn = document.querySelector('#lp0636-cmd-box .command-shell button:not(.command-shell-copy)');
+        const cardBtn = document.querySelector('#lp0636-card-box [data-role="tool-call-deferred-stub"] button');
+        cmdBtn.click();
+        cardBtn.click();
+        await new Promise(r => setTimeout(r, 25));
+        // 模拟虚拟列表滑出卸载后再滑回重挂
+        window.__lpkConvToolP101.setCmdMounted(false);
+        window.__lpkConvToolP101.setCardMounted(false);
+        await new Promise(r => setTimeout(r, 25));
+        window.__lpkConvToolP101.setCmdMounted(true);
+        window.__lpkConvToolP101.setCardMounted(true);
+        await new Promise(r => setTimeout(r, 25));
+        const cmdShell = document.querySelector('#lp0636-cmd-box .command-shell');
+        const cmdBtn2 = cmdShell?.querySelector('button:not(.command-shell-copy)');
+        const cardEl = document.querySelector('#lp0636-card-box [data-role="tool-call-detail-card"]');
+        const cardBtn2 = cardEl?.querySelector('[data-role="tool-call-deferred-stub"] button');
+        const cardPreCount = cardEl?.querySelectorAll('pre').length || 0;
+        const cmdLoading = cmdShell?.classList.contains('tool-hydrate-loading') || false;
+        const cmdDisabled = cmdBtn2?.disabled || false;
+        const cmdText = cmdBtn2?.textContent?.trim() || '';
+        const cardLoading = cardEl?.classList.contains('tool-hydrate-loading') || false;
+        const cardDisabled = cardBtn2?.disabled || false;
+        const cardText = cardBtn2?.textContent?.trim() || '';
+        cmdBtn2?.click();
+        cardBtn2?.click();
+        await new Promise(r => setTimeout(r, 20));
+        const callsAfterRemountClick = window.__lpkConvToolP101.getLp0636Logs().hydrateCalls.length;
+        window.__lpkConvToolP101.resolvePendingBlob("blob-cmd-lp0636");
+        window.__lpkConvToolP101.rejectPendingBlob("blob-card-lp0636", "重挂后错误透传");
+        await new Promise(r => setTimeout(r, 35));
+        return {
+          cmdLoading,
+          cmdDisabled,
+          cmdText,
+          cardLoading,
+          cardDisabled,
+          cardText,
+          cardPreCount,
+          callsAfterRemountClick,
+          cmdLoadingAfterResolve: document.querySelector('#lp0636-cmd-box .command-shell')?.classList.contains('tool-hydrate-loading') || false,
+          cardErrAfterReject: document.querySelector('#lp0636-card-box .tool-hydrate-error')?.textContent?.trim() || '',
+        };
+      })()`);
+      assert.equal(remountCheck.cmdLoading, true, `${vp.label}: CommandShellBlock 重挂后必须恢复 .tool-hydrate-loading`);
+      assert.equal(remountCheck.cmdDisabled, true, `${vp.label}: CommandShellBlock 重挂后按钮必须禁用`);
+      assert.equal(remountCheck.cmdText, "正在加载完整输出...", `${vp.label}: CommandShellBlock 重挂后按钮文案必须恢复`);
+      assert.equal(remountCheck.cardLoading, true, `${vp.label}: ToolCallDetailCard 重挂后必须恢复 .tool-hydrate-loading`);
+      assert.equal(remountCheck.cardDisabled, true, `${vp.label}: ToolCallDetailCard 重挂后按钮必须禁用`);
+      assert.equal(remountCheck.cardText, "正在加载完整输出...", `${vp.label}: ToolCallDetailCard 重挂后按钮文案必须恢复`);
+      assert.equal(remountCheck.cardPreCount, 1, `${vp.label}: 命令类 ToolCallDetailCard 延迟态只应渲染 1 个 <pre>，不得重复渲染预览`);
+      assert.equal(remountCheck.callsAfterRemountClick, 2, `${vp.label}: 重挂后点击不得触发重复并发补水请求`);
+      assert.equal(remountCheck.cmdLoadingAfterResolve, false, `${vp.label}: 在途请求 resolve 后重挂组件必须解除 loading`);
+      assert.equal(remountCheck.cardErrAfterReject, "加载完整输出失败：重挂后错误透传", `${vp.label}: 在途请求 reject 后重挂组件必须呈现错误提示`);
+    }
+
+    // 4) conversationController 多 blob 补水与 getPendingHydration 查询
+    const multiBlob = await session.cdp.eval(`window.__lpkConvToolP101.runMultiBlobHydrateCheck()`);
+    assert.deepEqual(multiBlob.fetchedBlobs.sort(), ["blob-fc-1", "blob-fc-2"], "多 blob fileChange 存根必须经 describeToolOutputPipeline 全部补水");
+    assert.equal(multiBlob.pendingByFirst, true, "在途补水期间 getPendingHydration 必须命中首 blob");
+    assert.equal(multiBlob.pendingBySecond, true, "在途补水期间 getPendingHydration 必须命中其余同批 blob");
+    assert.equal(multiBlob.hydrated, true);
+    assert.deepEqual([...(multiBlob.hydratedBlobIds || [])].sort(), ["blob-fc-1", "blob-fc-2"]);
+    assert.equal(multiBlob.diffA, "@@ a @@\n+const a = 1;\n");
+    assert.equal(multiBlob.diffB, "@@ b @@\n+const b = 2;\n");
+  });
+});
+
+describe("LPK-p0-dom-catalog-01", () => {
+  let session = null;
+
+  const openSub = async sub => {
+    await session.cdp.eval(`window.__convDom.setScene("lpk-p0-dom-catalog-01")`);
+    await waitForPageCondition(session.cdp, `Boolean(window.__lpkP0Dom01)`, { timeoutMs: 8000 });
+    await session.cdp.eval(`window.__lpkP0Dom01.setSub(${JSON.stringify(sub)})`);
+    await waitForPageCondition(session.cdp, `document.getElementById("lpk-p0-dom-01-host")?.dataset.sub === ${JSON.stringify(sub)}`, {
+      timeoutMs: 4000,
+    });
+  };
+
+  before(async () => {
+    session = await launchDomSuiteSession("elves-lpk-p0-dom-catalog-01-");
+  });
+
+  after(async () => {
+    await session?.close();
+  });
+
+  // 源自旧用例：scripts/conversation-pane-dom.test.mjs:3885 (C2-0016) & :3992 (C2-0017)
+  test("LP-0085 (OPT-001): 切实例秒显已有目录且 Claude 可发；软失效保留缓存、58分钟磁盘缓存后台静默刷新、冷实例全程显示“正在读取模型…”绝不出现“模型信息暂不可用”", async () => {
+    await openSub("opt001");
+    await session.cdp.eval(`window.__lpkP0Dom01.clearOptLogs(); window.__lpkP0Dom01.setOptDelay(0);`);
+
+    // 1) 首次切入 Claude 加载并落盘，切 Codex 再切回 Claude（网络慢 3s）须 <1500ms 秒显、零多余请求、可发送
+    await session.cdp.eval(`window.__lpkP0Dom01.syncOptInstance("claude", "claude:wsl:test")`);
+    await waitForPageCondition(
+      session.cdp,
+      `(document.querySelector('#lp0085-opt001-pane button[aria-haspopup="menu"][aria-label*="模型"], #lp0085-opt001-pane .composer-model-btn')?.textContent || '').includes('Claude Opus X')`,
+      { timeoutMs: 4000 },
+    );
+    await session.cdp.eval(`window.__lpkP0Dom01.syncOptInstance("codex", "codex:local")`);
+    await waitForPageCondition(
+      session.cdp,
+      `(document.querySelector('#lp0085-opt001-pane button[aria-haspopup="menu"][aria-label*="模型"], #lp0085-opt001-pane .composer-model-btn')?.textContent || '').includes('GPT-5.4')`,
+      { timeoutMs: 4000 },
+    );
+
+    const claudeBefore = await session.cdp.eval(`window.__lpkP0Dom01.getOptState().reqs.filter(r => r.backend === "claude").length`);
+    await session.cdp.eval(`window.__lpkP0Dom01.setOptDelay(3000)`);
+    const t0 = Date.now();
+    await session.cdp.eval(`window.__lpkP0Dom01.syncOptInstance("claude", "claude:wsl:test")`);
+    await waitForPageCondition(
+      session.cdp,
+      `(document.querySelector('#lp0085-opt001-pane button[aria-haspopup="menu"][aria-label*="模型"], #lp0085-opt001-pane .composer-model-btn')?.textContent || '').includes('Claude Opus X')`,
+      { timeoutMs: 1500 },
+    );
+    assert.ok(Date.now() - t0 < 1500, "切回已缓存 Claude 实例应 <1500ms 秒显已有模型");
+    const claudeAfter = await session.cdp.eval(`window.__lpkP0Dom01.getOptState().reqs.filter(r => r.backend === "claude").length`);
+    assert.equal(claudeAfter, claudeBefore, "已有新鲜目录时切回实例不得重复请求模型目录");
+
+    // 1b) C2-0016: 已有目录期间模型菜单直接列出模型且无加载占位；Claude 新会话输入后立即可发送
+    await session.cdp.eval(
+      `document.querySelector('#lp0085-opt001-pane button[aria-haspopup="menu"][aria-label*="模型"], #lp0085-opt001-pane .composer-model-btn')?.click()`,
+    );
+    await waitForPageCondition(
+      session.cdp,
+      `Boolean(document.querySelector('[role="menu"], .elves-menu-popup')) && (document.querySelector('[role="menu"], .elves-menu-popup')?.textContent || '').includes('Claude Opus X')`,
+      { timeoutMs: 2500 },
+    );
+    const optMenu = await session.cdp.eval(`(() => {
+      const m = document.querySelector('[role="menu"], .elves-menu-popup');
+      return { text: m?.textContent || '', hasLoadingPlaceholder: (m?.textContent || '').includes('正在读取可用模型') };
+    })()`);
+    assert.equal(optMenu.hasLoadingPlaceholder, false, "C2-0016: 已有目录时菜单不得显示加载占位");
+    await session.cdp.send("Input.dispatchKeyEvent", {
+      type: "rawKeyDown",
+      key: "Escape",
+      code: "Escape",
+      windowsVirtualKeyCode: 27,
+      nativeVirtualKeyCode: 27,
+    });
+    await session.cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 });
+    await session.cdp.eval(`(() => {
+      const ta = document.querySelector('#lp0085-opt001-pane textarea');
+      if (ta) {
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+        setter?.call(ta, 'OPT-001 验收消息');
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    })()`);
+    await waitForPageCondition(session.cdp, `document.querySelector('#lp0085-opt001-pane button.send-button')?.disabled === false`, { timeoutMs: 1500 });
+
+    // 2) 服务换代软失效 invalidateModelCatalog(null, false) 必须保留内存缓存并仅标 needsRevalidate=true，不得清空缓存
+    await session.cdp.eval(`window.__lpkP0Dom01.softInvalidateOpt()`);
+    const afterSoft = await session.cdp.eval(`window.__lpkP0Dom01.getOptState()`);
+    assert.ok(afterSoft.peeked && afterSoft.peeked.models.length > 0, "软失效(hard=false)必须保留已有模型目录供界面立即可用");
+    assert.equal(afterSoft.peeked.needsRevalidate, true, "软失效(hard=false)应仅标记 needsRevalidate=true 等待后台静默核对");
+
+    // 3) 模拟重启后冷内存 + 58 分钟（>55 分钟仍在 7 天兜底期）Antigravity 磁盘缓存：立即水合展示并后台静默刷新，绝不闪“模型信息暂不可用”
+    await session.cdp.eval(`(() => {
+      window.__lpkP0Dom01.setOptDelay(350);
+      window.__lpkP0Dom01.setOptDiskRecord("antigravity:local", {
+        version: 8,
+        loadedAt: Date.now() - 58 * 60 * 1000,
+        models: [{ id: "gemini-4-neon", model: "gemini-4-neon", displayName: "Gemini 4 Neon", supportedReasoningEfforts: [{ reasoningEffort: "high", label: "High" }, { reasoningEffort: "xhigh", label: "XHigh" }] }],
+        defaults: { model: "gemini-4-neon", reasoningEffort: "xhigh" }
+      });
+      window.__lpkP0Dom01.resetOptMemoryOnly();
+      window.__lpkP0Dom01.clearOptLogs();
+    })()`);
+    await waitForPageCondition(session.cdp, `window.__lpkP0Dom01.getOptState().models.length === 0`, { timeoutMs: 2000 });
+    await session.cdp.eval(`(() => {
+      window.__optLabels = [];
+      const host = document.getElementById("lp0085-opt001-pane");
+      window.__optMo = new MutationObserver(() => {
+        const btn = host?.querySelector('button[aria-haspopup="menu"][aria-label*="模型"], .composer-model-btn');
+        if (btn) window.__optLabels.push((btn.textContent || "").trim());
+      });
+      if (host) window.__optMo.observe(host, { childList: true, subtree: true, characterData: true });
+    })()`);
+    const staleT0 = Date.now();
+    await session.cdp.eval(`window.__lpkP0Dom01.syncOptInstance("antigravity", "antigravity:local")`);
+    await waitForPageCondition(
+      session.cdp,
+      `(document.querySelector('#lp0085-opt001-pane button[aria-haspopup="menu"][aria-label*="模型"], #lp0085-opt001-pane .composer-model-btn')?.textContent || '').includes('Gemini 4 Neon')`,
+      { timeoutMs: 1000 },
+    );
+    assert.ok(Date.now() - staleT0 < 1000, "58 分钟历史磁盘缓存应立即水合展示，不得等待后台刷新");
+    await waitForPageCondition(session.cdp, `window.__lpkP0Dom01.getOptState().reqs.some(r => r.backend === "antigravity")`, { timeoutMs: 2500 });
+    const staleLabels = await session.cdp.eval(`window.__optLabels.slice()`);
+    assert.ok(
+      !staleLabels.some(t => t.includes("模型信息暂不可用")),
+      `58 分钟缓存重启恢复期间绝不得出现“模型信息暂不可用”，实际：${JSON.stringify(staleLabels)}`,
+    );
+
+    // 4) 切到从未缓存过的冷实例（350ms 延迟）：同步在途期间 readModelCatalogForInstance.promise 非空且按钮显示“正在读取模型…”，绝不出现“模型信息暂不可用”
+    await session.cdp.eval(`(() => { window.__optLabels = []; window.__lpkP0Dom01.setOptDelay(450); })()`);
+    await session.cdp.eval(`window.__lpkP0Dom01.syncOptInstance("claude", "claude:wsl:cold")`);
+    const midFlight = await session.cdp.eval(`(() => {
+      const st = window.__lpkP0Dom01.getOptState();
+      const btn = document.querySelector('#lp0085-opt001-pane button[aria-haspopup="menu"][aria-label*="模型"], #lp0085-opt001-pane .composer-model-btn');
+      return {
+        hasProtoPromise: Boolean(st.protoEntry?.promise),
+        btnText: (btn?.textContent || "").trim(),
+      };
+    })()`);
+    assert.equal(midFlight.hasProtoPromise, true, "冷实例加载在途期间 protocol options-state entry.promise 必须同步非空，供 PromptComposer 感知 modelsLoading");
+    assert.match(midFlight.btnText, /正在读取模型/, `冷实例首次加载在途期间按钮应显示“正在读取模型…”，实际：${midFlight.btnText}`);
+    await waitForPageCondition(
+      session.cdp,
+      `(document.querySelector('#lp0085-opt001-pane button[aria-haspopup="menu"][aria-label*="模型"], #lp0085-opt001-pane .composer-model-btn')?.textContent || '').includes('Claude Sonnet Cold')`,
+      { timeoutMs: 3000 },
+    );
+    const coldLabels = await session.cdp.eval(`(() => { window.__optMo?.disconnect(); return window.__optLabels.slice(); })()`);
+    assert.ok(!coldLabels.some(t => t.includes("模型信息暂不可用")), `冷实例加载全程绝不得出现“模型信息暂不可用”，实际：${JSON.stringify(coldLabels)}`);
+  });
+
+  // 源自旧用例：scripts/conversation-pane-dom.test.mjs:5357,5390,5408,5417,5430 (C2-0023 ~ C2-0027)
+  test("LP-0085 (DateTimePicker): 预设上下限与列排布、快捷项/时分实时更新+Esc 撤销回焦、确认保留回焦、仅日期 32px 选日即确认、日期范围 40px 反选排序与 Esc 恢复", async () => {
+    const pressEsc = async () => {
+      await session.cdp.send("Input.dispatchKeyEvent", {
+        type: "rawKeyDown",
+        key: "Escape",
+        code: "Escape",
+        windowsVirtualKeyCode: 27,
+        nativeVirtualKeyCode: 27,
+      });
+      await session.cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 });
+    };
+
+    await openSub("datetime");
+    // C2-0023：预设遵守上下限、根与图标同步 aria-expanded="true"、时间与确定位于日历列内且无原生 <select>/冗余文案
+    await session.cdp.eval(`document.querySelector('#lp0085-picker button[aria-haspopup="dialog"]')?.click()`);
+    await waitForPageCondition(session.cdp, `Boolean(document.querySelector('[role="dialog"][aria-label="选择日期与时间"]'))`, { timeoutMs: 3000 });
+    const layout = await session.cdp.eval(`(() => {
+      const root = document.getElementById("lp0085-picker");
+      const iconBtn = root?.querySelector('button[aria-haspopup="dialog"]');
+      const dlg = document.querySelector('[role="dialog"][aria-label="选择日期与时间"]');
+      const presets = dlg?.querySelector('[data-datetime-presets="true"]');
+      const calCol = presets?.nextElementSibling;
+      const calGrid = calCol?.firstElementChild;
+      const footer = calCol?.lastElementChild;
+      const confirmBtn = footer?.querySelector('button[aria-label="确定选择的时间"]');
+      const hourTrigger = footer?.querySelector('button[aria-label="选择小时"]');
+      const minTrigger = footer?.querySelector('button[aria-label="选择分钟"]');
+      return {
+        expanded: [root?.getAttribute("aria-expanded"), iconBtn?.getAttribute("aria-expanded")],
+        inside: Boolean(
+          presets && calGrid && footer && confirmBtn &&
+          presets.getBoundingClientRect().right <= calGrid.getBoundingClientRect().left + 1 &&
+          Math.abs(footer.offsetWidth - calGrid.offsetWidth) <= 1 &&
+          footer.contains(confirmBtn)
+        ),
+        extra: Boolean(dlg?.querySelector("select")) || /快捷选择|可选范围|UTC\\+/.test(dlg?.textContent || ""),
+        presetDisabled: [...(presets?.querySelectorAll("button") || [])].map(b => b.disabled),
+        hasTimeControls: Boolean(hourTrigger && minTrigger),
+        confirmText: confirmBtn?.textContent?.trim() || "",
+      };
+    })()`);
+    assert.deepEqual(layout.expanded, ["true", "true"], "C2-0023: icon 模式根容器与日历图标按钮展开时均须设置 aria-expanded=true");
+    assert.equal(layout.inside, true, "C2-0023: 快捷列应在日历左侧，底栏与日历等宽且包含确定按钮");
+    assert.equal(layout.extra, false, "C2-0023: 不得含原生 <select> 或快捷选择/可选范围/UTC+ 冗余文案");
+    assert.deepEqual(layout.presetDisabled, [false, true], "C2-0023: 合法预设启用，超范围预设必须禁用");
+    assert.equal(layout.hasTimeControls, true);
+    assert.equal(layout.confirmText, "确定");
+
+    // C2-0024：快捷项和时分下拉实时更新，Esc 撤销并回焦图标按钮
+    await pressEsc();
+    await waitForPageCondition(session.cdp, `!document.querySelector('[role="dialog"][aria-label="选择日期与时间"]')`, { timeoutMs: 2000 });
+    await session.cdp.eval(`window.__lpkP0Dom01.setDtVal("2026-12-01T09:45")`);
+    await session.cdp.eval(`document.querySelector('#lp0085-picker button[aria-haspopup="dialog"]')?.click()`);
+    await waitForPageCondition(session.cdp, `Boolean(document.querySelector('[role="dialog"][aria-label="选择日期与时间"]'))`, { timeoutMs: 2000 });
+    await session.cdp.eval(`document.querySelector('[data-datetime-presets="true"] button')?.click()`);
+    await waitForPageCondition(session.cdp, `document.querySelector('#lp0085-picker input')?.value === "2026-12-01 10:00"`, { timeoutMs: 2000 });
+    await session.cdp.eval(`document.querySelector('[role="dialog"] button[aria-label="选择小时"]')?.click()`);
+    await waitForPageCondition(session.cdp, `Boolean(document.querySelector('[data-datetime-time-popup="true"]'))`, { timeoutMs: 2000 });
+    const popupWidth = await session.cdp.eval(`Math.round(document.querySelector('[data-datetime-time-popup="true"]')?.getBoundingClientRect().width || 0)`);
+    assert.equal(popupWidth, 96, "C2-0023: 时分下拉弹层宽度应为 96px");
+    await session.cdp.eval(`(() => {
+      const opt = [...document.querySelectorAll('[data-datetime-time-popup="true"] [role="option"]')].find(n => (n.textContent || "").includes("14 时"));
+      opt?.click();
+    })()`);
+    await waitForPageCondition(session.cdp, `document.querySelector('#lp0085-picker input')?.value === "2026-12-01 14:00"`, { timeoutMs: 2000 });
+    await pressEsc();
+    await waitForPageCondition(session.cdp, `!document.querySelector('[role="dialog"][aria-label="选择日期与时间"]')`, { timeoutMs: 2000 });
+    const afterEsc = await session.cdp.eval(`(() => ({
+      inputVal: document.querySelector('#lp0085-picker input')?.value || "",
+      focusedIcon: document.activeElement === document.querySelector('#lp0085-picker button[aria-haspopup="dialog"]'),
+    }))()`);
+    assert.equal(afterEsc.inputVal, "2026-12-01 09:45", "C2-0024: 按 Esc 必须撤销未确认修改并恢复打开前原值");
+    assert.equal(afterEsc.focusedIcon, true, "C2-0024: 按 Esc 关闭后必须回焦日历图标按钮");
+
+    // C2-0025：确认保留已选时间并回焦图标
+    await session.cdp.eval(`document.querySelector('#lp0085-picker button[aria-haspopup="dialog"]')?.click()`);
+    await waitForPageCondition(session.cdp, `Boolean(document.querySelector('[role="dialog"][aria-label="选择日期与时间"]'))`, { timeoutMs: 2000 });
+    await session.cdp.eval(`document.querySelector('[role="dialog"] button[aria-label="选择小时"]')?.click()`);
+    await waitForPageCondition(session.cdp, `Boolean(document.querySelector('[data-datetime-time-popup="true"]'))`, { timeoutMs: 2000 });
+    await session.cdp.eval(`(() => {
+      const opt = [...document.querySelectorAll('[data-datetime-time-popup="true"] [role="option"]')].find(n => (n.textContent || "").includes("11 时"));
+      opt?.click();
+    })()`);
+    await waitForPageCondition(session.cdp, `document.querySelector('#lp0085-picker input')?.value === "2026-12-01 11:45"`, { timeoutMs: 2000 });
+    await session.cdp.eval(`document.querySelector('[role="dialog"] button[aria-label="确定选择的时间"]')?.click()`);
+    await waitForPageCondition(session.cdp, `!document.querySelector('[role="dialog"][aria-label="选择日期与时间"]')`, { timeoutMs: 2000 });
+    const afterConfirm = await session.cdp.eval(`(() => ({
+      inputVal: document.querySelector('#lp0085-picker input')?.value || "",
+      focusedIcon: document.activeElement === document.querySelector('#lp0085-picker button[aria-haspopup="dialog"]'),
+    }))()`);
+    assert.equal(afterConfirm.inputVal, "2026-12-01 11:45", "C2-0025: 点击确定后必须保留已选时间");
+    assert.equal(afterConfirm.focusedIcon, true, "C2-0025: 点击确定关闭后必须回焦图标按钮");
+
+    // C2-0026：仅日期时整块打开（32px），无快捷栏和时间底栏，选日即确认并关闭回焦
+    await session.cdp.eval(`window.__lpkP0Dom01.setDtMode("date")`);
+    await waitForPageCondition(session.cdp, `document.getElementById("lp0085-picker")?.dataset.triggerMode === "trigger"`, { timeoutMs: 2000 });
+    const dateTriggerInfo = await session.cdp.eval(`(() => {
+      const el = document.getElementById("lp0085-picker");
+      return { tag: el?.tagName, height: el?.offsetHeight, mode: el?.dataset.triggerMode, hasInput: Boolean(el?.querySelector("input")) };
+    })()`);
+    assert.deepEqual(dateTriggerInfo, { tag: "BUTTON", height: 32, mode: "trigger", hasInput: false }, "C2-0026: 仅日期紧凑 sm 触发器应为 32px 整块按钮");
+    await session.cdp.eval(`document.getElementById("lp0085-picker")?.click()`);
+    await waitForPageCondition(session.cdp, `Boolean(document.querySelector('[role="dialog"][aria-label="选择日期"]'))`, { timeoutMs: 2000 });
+    const dateNoExtra = await session.cdp.eval(`(() => {
+      const dlg = document.querySelector('[role="dialog"][aria-label="选择日期"]');
+      return !dlg?.querySelector('[data-datetime-presets="true"]') && !dlg?.querySelector('button[aria-label="确定选择的时间"]');
+    })()`);
+    assert.equal(dateNoExtra, true, "C2-0026: 仅日期无预设时不得渲染快捷栏与时间底栏");
+    await session.cdp.eval(`document.querySelector('[role="dialog"] button[data-date="2026-12-15"]')?.click()`);
+    await waitForPageCondition(session.cdp, `!document.querySelector('[role="dialog"][aria-label="选择日期"]')`, { timeoutMs: 2000 });
+    const afterDatePick = await session.cdp.eval(`(() => ({
+      text: document.getElementById("lp0085-picker")?.textContent?.trim() || "",
+      focused: document.activeElement === document.getElementById("lp0085-picker"),
+    }))()`);
+    assert.equal(afterDatePick.text, "2026-12-15", "C2-0026: 仅日期选日即确认");
+    assert.equal(afterDatePick.focused, true, "C2-0026: 仅日期选日关闭后必须回焦触发器");
+
+    // C2-0027：日期范围（40px）预设高亮，反选自动排序，Esc 恢复空范围并回焦
+    await session.cdp.eval(`window.__lpkP0Dom01.setDtMode("date-range")`);
+    await waitForPageCondition(session.cdp, `document.getElementById("lp0085-picker")?.offsetHeight === 40`, { timeoutMs: 2000 });
+    await session.cdp.eval(`document.getElementById("lp0085-picker")?.click()`);
+    await waitForPageCondition(session.cdp, `Boolean(document.querySelector('[role="dialog"][aria-label="选择日期范围"]'))`, { timeoutMs: 2000 });
+    await session.cdp.eval(`document.querySelector('[data-datetime-presets="true"] button')?.click()`);
+    await waitForPageCondition(session.cdp, `Boolean(document.querySelector('[role="dialog"] button[data-in-range="true"]'))`, { timeoutMs: 2000 });
+    const [dec5, dec8, dec10, dec12] = await session.cdp.eval(`[5, 8, 10, 12].map(d => new Date(2026, 11, d).getTime())`);
+    const afterPreset = await session.cdp.eval(`window.__lpkP0Dom01.getDtState().range`);
+    assert.deepEqual(afterPreset, { start: dec5, end: dec12 }, "C2-0027: 点击范围预设应立即同步范围并高亮区间");
+    await session.cdp.eval(`document.querySelector('[role="dialog"] button[data-date="2026-12-10"]')?.click()`);
+    await waitForPageCondition(session.cdp, `window.__lpkP0Dom01.getDtState().range.end === null`, { timeoutMs: 2000 });
+    assert.deepEqual(await session.cdp.eval(`window.__lpkP0Dom01.getDtState().range`), { start: dec10, end: null });
+    await session.cdp.eval(`document.querySelector('[role="dialog"] button[data-date="2026-12-08"]')?.click()`);
+    await waitForPageCondition(session.cdp, `window.__lpkP0Dom01.getDtState().range.end !== null`, { timeoutMs: 2000 });
+    assert.deepEqual(
+      await session.cdp.eval(`window.__lpkP0Dom01.getDtState().range`),
+      { start: dec8, end: dec10 },
+      "C2-0027: 反选日期应自动排序为 [dec8, dec10]",
+    );
+    await pressEsc();
+    await waitForPageCondition(session.cdp, `!document.querySelector('[role="dialog"][aria-label="选择日期范围"]')`, { timeoutMs: 2000 });
+    const afterRangeEsc = await session.cdp.eval(`(() => ({
+      range: window.__lpkP0Dom01.getDtState().range,
+      focused: document.activeElement === document.getElementById("lp0085-picker"),
+    }))()`);
+    assert.deepEqual(afterRangeEsc.range, { start: null, end: null }, "C2-0027: 按 Esc 必须恢复打开前空范围");
+    assert.equal(afterRangeEsc.focused, true, "C2-0027: 按 Esc 关闭后必须回焦触发器");
+  });
+
+  // 源自旧用例：scripts/conversation-pane-dom.test.mjs:539,732,785,1335,1762,3712,4333 (C2-0035,0005,0007,0036,0012,0015,0019)
+  test("LP-0085 (侧边 DOM/连接去重/租约共享/手机整页返回/UI-004/UI-003): 多端回归与焦点治理", async () => {
+    await session.setViewport(1280, 860, false);
+    await openSub("side-ui");
+    await session.cdp.eval(`window.__lpkP0Dom01.mountSide("side-persistent-1", false)`);
+    await waitForPageCondition(session.cdp, `Boolean(document.querySelector('#lp0085-side-a textarea, #lp0085-side-a [contenteditable="true"]'))`, {
+      timeoutMs: 4000,
+    });
+
+    // C2-0035: 持久侧边 + 弹层点击展开、图标为非空 SVG，再次点击 + 收起弹层（注：持久侧边目标模式菜单项受 PromptComposer.tsx:327 租约外阻塞，已记 needLease）
+    await session.cdp.eval(`document.querySelector('#lp0085-side-a .composer-add-button')?.click()`);
+    await waitForPageCondition(session.cdp, `Boolean(document.querySelector('.composer-add-popup'))`, { timeoutMs: 2500 });
+    const sideAddOpened = await session.cdp.eval(`(() => {
+      const menu = document.querySelector('.composer-add-popup');
+      const items = [...(menu?.querySelectorAll('button, [role="menuitem"]') || [])];
+      return {
+        itemCount: items.length,
+        hasSvgIcon: items.some(n => Boolean(n.querySelector('svg path, svg circle, svg rect, svg line, svg polyline'))),
+      };
+    })()`);
+    assert.ok(sideAddOpened.itemCount >= 1, "C2-0035: 点击侧边 + 按钮必须展开菜单并渲染操作项");
+    assert.equal(sideAddOpened.hasSvgIcon, true, "C2-0035: 侧边 + 菜单项图标必须是非空 SVG");
+    await session.cdp.eval(`document.querySelector('#lp0085-side-a .composer-add-button')?.click()`);
+    await waitForPageCondition(session.cdp, `!document.querySelector('.composer-add-popup')`, { timeoutMs: 2000 });
+
+    // C2-0035: 持久侧边收到 sideIdleReleased 不得过期，临时侧边必须切入只读过期横幅
+    await session.cdp.eval(`window.__lpkP0Dom01.dispatchSideIdle("side-persistent-1", false)`);
+    const persistAfterIdle = await session.cdp.eval(`(() => ({
+      hasEditor: Boolean(document.querySelector('#lp0085-side-a textarea, #lp0085-side-a [contenteditable="true"]')),
+      hasExpiredBanner: (document.getElementById('lp0085-side-a')?.textContent || '').includes('已闲置退订'),
+    }))()`);
+    assert.equal(persistAfterIdle.hasEditor, true, "C2-0035: 持久侧边收到 sideIdleReleased 必须保持可写");
+    assert.equal(persistAfterIdle.hasExpiredBanner, false, "C2-0035: 持久侧边不得展示临时侧边已闲置退订横幅");
+
+    // C2-0005 [R15]: 重复连接态通知不得触发额外 /api/read/thread 风暴
+    const hitsBefore = await session.cdp.eval(`window.__lpkP0Dom01.getSideApiHits().filter(p => p === "/api/read/thread").length`);
+    await session.cdp.eval(`window.__lpkP0Dom01.spamConnectTrue()`);
+    await new Promise(r => setTimeout(r, 120));
+    const hitsAfter = await session.cdp.eval(`window.__lpkP0Dom01.getSideApiHits().filter(p => p === "/api/read/thread").length`);
+    assert.equal(hitsAfter, hitsBefore, "C2-0005: 重复连接态通知不得触发任何额外 /api/read/thread 请求");
+
+    // C2-0035: 右侧非对话标签按 Esc 不得穿透中断主会话
+    const escRes = await session.cdp.eval(`window.__lpkP0Dom01.runReaderEscCheck()`);
+    assert.equal(escRes.mainStops, 0, "C2-0035: 焦点在右侧非对话标签按 Esc 绝不得触发主会话停止");
+    assert.equal(escRes.insideReader, true);
+
+    // 临时侧边收到 sideIdleReleased 必须转为只读并展示过期横幅、隐藏输入框
+    await session.cdp.eval(`window.__lpkP0Dom01.mountSide("side-ephemeral-1", true)`);
+    await waitForPageCondition(session.cdp, `Boolean(document.querySelector('#lp0085-side-a'))`, { timeoutMs: 2000 });
+    await session.cdp.eval(`window.__lpkP0Dom01.dispatchSideIdle("side-ephemeral-1", true)`);
+    await waitForPageCondition(session.cdp, `!document.querySelector('#lp0085-side-a textarea, #lp0085-side-a [contenteditable="true"]')`, { timeoutMs: 3000 });
+
+    // C2-0007 [Step 1]: 同会话双面板共享 threadLiveStore，事件同步且单面板卸载只释放自身租约
+    const dualLease = await session.cdp.eval(`window.__lpkP0Dom01.runDualLeaseCheck()`);
+    assert.equal(dualLease.countBefore, 2, "C2-0007: 同会话双面板应各自持有独立租约");
+    assert.equal(dualLease.titleB, "双面板同步标题", "C2-0007: 会话标题更新须经共享 store 广播同步给同会话另一面板");
+    assert.equal(dualLease.countAfterB, 1, "C2-0007: 关闭 paneB 后必须只释放 paneB 租约并保留 paneA 租约");
+    assert.equal(dualLease.hasLeaseAfterB, true);
+    assert.equal(dualLease.countAfterA, 0, "C2-0007: 关闭最后一个面板后应归零租约");
+
+    // C2-0015 (UI-004，定时任务属 W1 已删): 同模型会话输入区 6 档中文 + Max/Ultra（过滤 minimal）
+    const ui004 = await session.cdp.eval(`window.__lpkP0Dom01.getUi004Efforts()`);
+    assert.deepEqual(
+      ui004.map(o => o.label),
+      ["轻度", "中", "高", "极高", "Max", "Ultra"],
+      "C2-0015: 会话输入区思考深度必须统一显示中文与 Max/Ultra（过滤 minimal）",
+    );
+    assert.equal(ui004.find(o => o.label === "极高")?.value, "xhigh", "C2-0015: 底层提交协议值须保持原始英文 xhigh");
+
+    // C2-0019 (UI-003): 指针态不误亮蓝框，键盘态展示统一 1px -1px 内描边
+    const ui003 = await session.cdp.eval(`(() => {
+      const btn = document.getElementById("lp0085-ui003-btn");
+      document.documentElement.setAttribute("data-input-modality", "pointer");
+      btn.focus();
+      const pointerOutline = getComputedStyle(btn).outlineStyle;
+      document.documentElement.setAttribute("data-input-modality", "keyboard");
+      btn.blur();
+      btn.focus();
+      return { pointerOutline, hasFocusRingClass: btn.classList.contains("elves-focus-ring") };
+    })()`);
+    assert.equal(ui003.pointerOutline, "none", "C2-0019: 指针态点击按钮不得误亮焦点框");
+    assert.equal(ui003.hasFocusRingClass, true, "C2-0019: 公共交互控件须统一挂接 .elves-focus-ring 1px 内描边");
+
+    // C2-0036 + C2-0012: 手机宽度 390×844 不启右侧分栏、整页切入侧边递增 bindingEpoch、实时更新后返回父会话递增 epoch 且不残留侧边消息
+    await session.setViewport(390, 844, true);
+    const mobileFlow = await session.cdp.eval(`window.__lpkP0Dom01.runMobileSideFlow()`);
+    assert.equal(mobileFlow.route, "mobile-page", "C2-0012: 手机宽度打开侧边必须走整页导航而非右侧分栏");
+    await waitForPageCondition(session.cdp, `(document.getElementById("lp0085-main-mobile")?.textContent || "").includes("手机端实时更新")`, {
+      timeoutMs: 3000,
+    });
+    const mobileSideDom = await session.cdp.eval(`(() => {
+      const pane = document.querySelector("#lp0085-main-mobile [data-binding-epoch]");
+      const readerOpen = document.querySelector(".workspace-reader")?.getAttribute("data-open");
+      return { epoch: Number(pane?.getAttribute("data-binding-epoch") || "0"), readerOpen };
+    })()`);
+    assert.equal(mobileSideDom.readerOpen, "false", "C2-0012: 手机宽度下不得启用 PC 右侧分栏");
+    assert.ok(mobileSideDom.epoch >= 2, "C2-0012: 手机端整页切入侧边必须递增 bindingEpoch");
+
+    await session.cdp.eval(`window.__lpkP0Dom01.returnMobileParent()`);
+    await waitForPageCondition(session.cdp, `(document.getElementById("lp0085-main-mobile")?.textContent || "").includes("父主会话正文 A")`, {
+      timeoutMs: 3000,
+    });
+    const mobileBackDom = await session.cdp.eval(`(() => {
+      const pane = document.querySelector("#lp0085-main-mobile [data-binding-epoch]");
+      const text = document.getElementById("lp0085-main-mobile")?.textContent || "";
+      return { epoch: Number(pane?.getAttribute("data-binding-epoch") || "0"), text };
+    })()`);
+    assert.ok(mobileBackDom.epoch > mobileSideDom.epoch, "C2-0012: 手机端返回父主会话必须再次递增 bindingEpoch");
+    assert.ok(!mobileBackDom.text.includes("手机端实时更新"), "C2-0012: 返回父主会话后正文不得残留侧边实时消息");
+    assert.deepEqual(await session.cdp.eval(`window.__convDom.getRuntimeErrors()`), [], "LP-0085 全程不得产生未捕获运行时异常");
+  });
+
+  // 源自旧用例：scripts/conversation-pane-dom.test.mjs:745 (C2-0006) & :539 (C2-0035 持久侧边目标模式门控)
+  test("LP-0085 (C2-0006/C2-0035): 缺失态重查 404→500→410 全链路（不误进过期、串行防 500 写 turns、410 展示过期横幅）与持久侧边目标模式放行", async () => {
+    await session.setViewport(1280, 860, false);
+    await openSub("side-ui");
+
+    // 1) 未加载临时侧边首读 404 unknown thread -> 必须展示缺失错误占位且锁定只读，绝不误进 SIDE_EXPIRED
+    await session.cdp.eval(`(() => {
+      window.__lpkP0Dom01.setSideThreadOverride({ status: 404, message: "unknown thread: side-ephemeral-1" });
+      window.__lpkP0Dom01.mountMissingSide("side-ephemeral-1", true);
+    })()`);
+    await waitForPageCondition(session.cdp, `Boolean(document.querySelector('#lp0085-side-a [data-role="conversation-missing-error"] button'))`, {
+      timeoutMs: 4000,
+    });
+    const missingState = await session.cdp.eval(`window.__lpkP0Dom01.readSideMissingDomState("side-ephemeral-1")`);
+    assert.match(missingState.placeholderTitle, /不存在|关闭/, "404 后应展示缺失错误占位");
+    assert.equal(missingState.isReadOnly, true, "404 缺失占位态必须锁定只读");
+    assert.equal(missingState.expiredBannerHidden, true, "未加载 404 不得误进 SIDE_EXPIRED 横幅");
+
+    // 2) 重查返回 500 时串行先读 /api/read/thread，绝不并行发起 /api/read/history 或写入 turns，且必须保留缺失错误占位
+    await session.cdp.eval(`window.__lpkP0Dom01.setSideThreadOverride({ status: 500, message: "gateway 500" })`);
+    const hitsBefore500 = await session.cdp.eval(`(() => {
+      const hits = window.__lpkP0Dom01.getSideApiHits();
+      return {
+        thread: hits.filter(p => p === "/api/read/thread").length,
+        history: hits.filter(p => p === "/api/read/history").length,
+      };
+    })()`);
+    await session.cdp.eval(`document.querySelector('#lp0085-side-a [data-role="conversation-missing-error"] button')?.click()`);
+    await waitForPageCondition(session.cdp, `window.__lpkP0Dom01.getSideApiHits().filter(p => p === "/api/read/thread").length > ${hitsBefore500.thread}`, {
+      timeoutMs: 4000,
+    });
+    await waitForPageCondition(session.cdp, `Boolean(document.querySelector('#lp0085-side-a [data-role="conversation-missing-error"] button'))`, {
+      timeoutMs: 4000,
+    });
+    const hitsAfter500 = await session.cdp.eval(`(() => {
+      const hits = window.__lpkP0Dom01.getSideApiHits();
+      return {
+        thread: hits.filter(p => p === "/api/read/thread").length,
+        history: hits.filter(p => p === "/api/read/history").length,
+      };
+    })()`);
+    assert.equal(hitsAfter500.history, hitsBefore500.history, "缺失重查 500 期间绝不能并行发起 /api/read/history");
+    const after500 = await session.cdp.eval(`window.__lpkP0Dom01.readSideMissingDomState("side-ephemeral-1")`);
+    assert.equal(after500.turnsCount, 0, "重查 500 后绝不能被并行 history 写入 turns");
+    assert.match(after500.placeholderTitle, /不存在|关闭/, "重查 500 后必须保留缺失错误占位");
+    assert.equal(after500.isReadOnly, true, "重查 500 后必须保持只读");
+
+    // 3) 再次点击重新检查返回 410（临时侧边过期）-> 必须清空缺失态、写入 sideThreadExpired 并展示过期横幅、隐藏表单
+    await session.cdp.eval(`window.__lpkP0Dom01.setSideThreadOverride({ status: 410, message: "side expired", reason: "side_thread_expired" })`);
+    await session.cdp.eval(`document.querySelector('#lp0085-side-a [data-role="conversation-missing-error"] button')?.click()`);
+    await waitForPageCondition(
+      session.cdp,
+      `(() => {
+        const s = window.__lpkP0Dom01.readSideMissingDomState("side-ephemeral-1");
+        return s.expiredBannerHidden === false && s.formHidden === true;
+      })()`,
+      { timeoutMs: 4000 },
+    );
+    const after410 = await session.cdp.eval(`window.__lpkP0Dom01.readSideMissingDomState("side-ephemeral-1")`);
+    assert.equal(after410.formHidden, true, "缺失重查转 410 过期后输入框必须隐藏");
+    assert.equal(after410.expiredBannerHidden, false, "缺失重查转 410 过期后必须显示侧边过期横幅");
+    assert.equal(after410.isReadOnly, true, "缺失重查转 410 过期后必须保持只读");
+    await session.cdp.eval(`window.__lpkP0Dom01.setSideThreadOverride(null)`);
+
+    // 4) C2-0035 配合门控：ConversationDockStage 对持久侧边放行 supportsGoal，仅对临时侧边屏蔽
+    const dockGoalGuards = await session.cdp.eval(`window.__lpkP0Dom01.evaluateSideDockGoalGuards()`);
+    assert.equal(dockGoalGuards.persistentIsTemp, false, "持久侧边不得被识别为临时侧边");
+    assert.equal(dockGoalGuards.persistentSupportsGoal, true, "C2-0035: ConversationDockStage 必须对持久侧边放行目标模式");
+    assert.equal(dockGoalGuards.ephemeralIsTemp, true, "临时侧边必须标记为 isTemporarySideThread");
+    assert.equal(dockGoalGuards.ephemeralSupportsGoal, false, "临时侧边必须屏蔽目标模式");
+    assert.deepEqual(await session.cdp.eval(`window.__convDom.getRuntimeErrors()`), [], "LP-0085 C2-0006 全程不得产生未捕获运行时异常");
+  });
 });

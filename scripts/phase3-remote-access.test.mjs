@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import { REPO_ROOT, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
 const model = await importWorkspaceModule("apps/elves-workspace/src/pages/remote-access/remoteAccessModel.ts");
@@ -51,8 +52,9 @@ test("常量约束：保留端口固定为 [45221, 45223]，主链路顺序固�
   assert.equal(DEFAULT_REMOTE_ACCESS_SETTINGS.port, 45222);
   assert.equal(DEFAULT_REMOTE_ACCESS_SETTINGS.bindHost, "127.0.0.1");
   assert.equal(DEFAULT_REMOTE_ACCESS_SETTINGS.deviceSessionHours, 0);
-  assert.equal("readOnly" in DEFAULT_REMOTE_ACCESS_SETTINGS, false, "线上基线无 readOnly 开关");
-  assert.equal("allowApprovals" in DEFAULT_REMOTE_ACCESS_SETTINGS, false, "线上基线无 allowApprovals 开关");
+  // 按 6072e9be6 恢复（LP-0662）：默认设置保留 readOnly/allowApprovals 后端透传字段（UI 仍不渲染对应开关，见下方 CoreConfigCard 核验）
+  assert.equal(DEFAULT_REMOTE_ACCESS_SETTINGS.readOnly, false, "默认设置须保留 readOnly: false 后端透传字段");
+  assert.equal(DEFAULT_REMOTE_ACCESS_SETTINGS.allowApprovals, true, "默认设置须保留 allowApprovals: true 后端透传字段");
   assert.equal("selectRevocableOtherDevices" in model, false, "线上基线无批量撤销其他设备函数");
 });
 
@@ -440,4 +442,3081 @@ test("源码结构核验：RemoteAccessPage 接入 @elves/ui 全部核心原语�
     /transition-\[background-color,border-color,opacity\]/,
     "UIP-0057/0058：Input 须沿用 motion-overlays.css @layer base 的 0.15s ease 过渡",
   );
+});
+
+/* ============================================================================
+ * LPK-remote-01 行为逻辑对齐回归测试（LP-0730 / LP-0326 / LP-0659 / LP-0660 / LP-0662 / LP-0712）
+ * ========================================================================== */
+
+const authMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/authController.ts");
+const receiptStoreMod = await importWorkspaceModule("apps/elves-workspace/src/stores/receiptStore.ts");
+const threadLiveStoreMod = await importWorkspaceModule("apps/elves-workspace/src/stores/threadLiveStore.ts");
+const sidebarStoreMod = await importWorkspaceModule("apps/elves-workspace/src/stores/sidebarStore.ts");
+const sidebarListStateMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/sidebar/list-state.ts");
+
+function createMemoryStorage() {
+  const data = new Map();
+  return {
+    data,
+    getItem(key) {
+      return data.has(key) ? data.get(key) : null;
+    },
+    setItem(key, value) {
+      data.set(key, String(value));
+    },
+    removeItem(key) {
+      data.delete(key);
+    },
+  };
+}
+
+test("LP-0730：远程退出先调 /api/logout，失败不清空本地状态与草稿并抛错；确认期 deviceId 变更中止；成功后写 elves-auth-required", async () => {
+  const prevSessionStorage = globalThis.sessionStorage;
+  const memSessionStorage = createMemoryStorage();
+  globalThis.sessionStorage = memSessionStorage;
+  try {
+    // 1) /api/logout 失败：必须抛错且不得清空本地状态/草稿、不得发 logged-out、不得写 elves-auth-required
+    let logoutCalls = 0;
+    let clearedPrivateInputs = 0;
+    const platformMessages = [];
+    const failSidebar = sidebarStoreMod.createSidebarStore();
+    const failAuth = authMod.createAuthController({
+      receiptStore: receiptStoreMod.createReceiptStore(),
+      threadLiveStore: threadLiveStoreMod.createThreadLiveStore(),
+      sidebarStore: failSidebar,
+      onClearPrivateInputs: () => {
+        clearedPrivateInputs += 1;
+      },
+      transport: {
+        isElvesClient: () => false,
+        postPlatformMessage: msg => platformMessages.push(msg),
+        requestJson: async url => {
+          if (url === "/api/session") return { device: { id: "dev-remote-1", createdAtMs: 100 }, readOnly: false };
+          if (url === "/api/logout") {
+            logoutCalls += 1;
+            throw new Error("服务端撤销设备失败");
+          }
+          return {};
+        },
+      },
+    });
+    await failAuth.connectSession();
+    failSidebar.getState().setScope("dev-remote-1");
+    await assert.rejects(() => failAuth.logout({ expectedDeviceId: "dev-remote-1" }), /服务端撤销设备失败/);
+    assert.equal(logoutCalls, 1, "应先发起 /api/logout 请求");
+    assert.equal(failAuth.getState().authenticated, true, "/api/logout 失败时须保持已登录原工作区");
+    assert.equal(failAuth.getState().deviceId, "dev-remote-1", "/api/logout 失败时不得清空 deviceId");
+    assert.equal(failSidebar.getState().scope, "dev-remote-1", "/api/logout 失败时不得重置 sidebarStore");
+    assert.equal(clearedPrivateInputs, 0, "/api/logout 失败时不得清理私有草稿输入");
+    assert.equal(platformMessages.includes("logged-out"), false, "/api/logout 失败时不得派发 logged-out");
+    assert.equal(memSessionStorage.getItem("elves-auth-required"), null, "/api/logout 失败时不得写 elves-auth-required");
+
+    // 2) 确认期间 deviceId 已变更：中止不调用 /api/logout，不登出当前新设备
+    const aborted = await failAuth.logout({ expectedDeviceId: "dev-stale-0" });
+    assert.deepEqual(aborted, { revoked: false }, "确认期 deviceId 变更时须中止不登出");
+    assert.equal(logoutCalls, 1, "deviceId 不匹配时不得请求 /api/logout");
+    assert.equal(failAuth.getState().authenticated, true);
+    failAuth.dispose();
+
+    // 3) /api/logout 成功：按序先调接口，再清理状态/草稿、写 elves-auth-required、发 logged-out 并进入未认证态
+    const callOrder = [];
+    const okSidebar = sidebarStoreMod.createSidebarStore();
+    const okAuth = authMod.createAuthController({
+      receiptStore: receiptStoreMod.createReceiptStore(),
+      threadLiveStore: threadLiveStoreMod.createThreadLiveStore(),
+      sidebarStore: okSidebar,
+      onClearPrivateInputs: () => {
+        callOrder.push("clearPrivateInputs");
+      },
+      transport: {
+        isElvesClient: () => false,
+        postPlatformMessage: msg => callOrder.push(`platform:${msg}`),
+        requestJson: async url => {
+          if (url === "/api/session") return { device: { id: "dev-remote-2", createdAtMs: 200 }, readOnly: false };
+          if (url === "/api/logout") {
+            callOrder.push("api:/api/logout");
+            assert.equal(okAuth.getState().authenticated, true, "调用 /api/logout 期间本地会话尚未被提前清空");
+            return { ok: true };
+          }
+          return {};
+        },
+      },
+    });
+    await okAuth.connectSession();
+    callOrder.length = 0;
+    const res = await okAuth.logout({ expectedDeviceId: "dev-remote-2" });
+    assert.deepEqual(res, { revoked: true });
+    assert.deepEqual(callOrder, ["api:/api/logout", "clearPrivateInputs", "platform:logged-out"]);
+    assert.equal(okAuth.getState().authenticated, false);
+    assert.equal(okAuth.getState().phase, "unauthenticated");
+    assert.equal(memSessionStorage.getItem("elves-auth-required"), "1", "远程登出成功后须写入 elves-auth-required=1");
+    okAuth.dispose();
+  } finally {
+    globalThis.sessionStorage = prevSessionStorage;
+  }
+});
+
+test("LP-0326：第 2 轮审查回归（搬运自 scripts/priority-sort.test.mjs:1361）：跨 epoch/reset token 不碰撞、空缓存冷启动部分快照零落盘、sortStatus 图标几何不重叠", () => {
+  // 1) pendingTargets 跨 epoch 与跨 reset() 迟到回包不得碰撞误清当前周期在途目标
+  const store = sidebarStoreMod.createSidebarStore();
+  let writesCount = 0;
+  store.getState().syncSharedPreferences({ scope: "dev-a", epoch: "epoch-1", ready: true, sidebar: { prioritySort: "default" } });
+  const tok1 = store.getState().beginPendingPrioritySort("status");
+  assert.notEqual(tok1, null);
+  writesCount += 1;
+  assert.equal(writesCount, 1);
+  assert.equal(store.getState().hasPendingPrioritySort(), true);
+
+  // 经授权切换/reset() 后进入 epoch-2，再次发起 status 写入，token 绝不可归零与 tok1 碰撞
+  store.getState().reset();
+  store.getState().syncSharedPreferences({ scope: "dev-a", epoch: "epoch-2", ready: true, sidebar: { prioritySort: "default" } });
+  const tok2 = store.getState().beginPendingPrioritySort("status");
+  assert.notEqual(tok2, null);
+  assert.notEqual(tok2, tok1, "reset() 后新 epoch 分配的 prioritySortToken 不得与旧 epoch 碰撞");
+  writesCount += 1;
+  assert.equal(writesCount, 2);
+  assert.equal(store.getState().hasPendingPrioritySort(), true);
+
+  // 旧周期 epoch-1 的请求迟到结算 -> 不得清掉 epoch-2 的在途目标
+  store.getState().clearPendingPrioritySort(tok1);
+  assert.equal(store.getState().hasPendingPrioritySort(), true, "旧 epoch 迟到请求不得误清当前 epoch 的在途目标");
+  // epoch-2 重复点击 status 继续去重，反向切回 default 不得被吞掉
+  assert.equal(store.getState().beginPendingPrioritySort("status"), null, "epoch-2 在途目标保持有效，重复点击 status 须继续去重");
+  assert.equal(writesCount, 2, "epoch-2 重复点击 status 不应新增写入");
+  const tok3 = store.getState().beginPendingPrioritySort("default");
+  assert.notEqual(tok3, null, "epoch-2 反向切回 default 不得被吞掉");
+  writesCount += 1;
+  assert.equal(writesCount, 3, "epoch-2 反向切回 default 须产生第 3 次写入");
+  store.getState().clearPendingPrioritySort(tok2);
+  assert.equal(store.getState().hasPendingPrioritySort(), true, "旧 token tok2 结算不得清掉 tok3");
+  store.getState().clearPendingPrioritySort(tok3);
+  assert.equal(store.getState().hasPendingPrioritySort(), false);
+
+  // 同步验证 showPinnedToken 跨 reset() 同样不碰撞
+  const pinTok1 = store.getState().beginPendingShowPinned(true);
+  store.getState().reset();
+  store.getState().syncSharedPreferences({ scope: "dev-a", epoch: "epoch-3", ready: true, sidebar: { showPinned: false } });
+  const pinTok2 = store.getState().beginPendingShowPinned(true);
+  assert.notEqual(pinTok2, pinTok1, "reset() 后 showPinnedToken 不得碰撞");
+  store.getState().clearPendingShowPinned(pinTok1);
+  assert.equal(store.getState().pendingTargets.showPinned, true);
+  store.getState().clearPendingShowPinned(pinTok2);
+  assert.equal(store.getState().pendingTargets.showPinned, null);
+
+  // 2) 空 localStorage 冷启动 + complete:false 部分快照（含 statusUnverified 与缺项）零落盘
+  const emptyStorage = createMemoryStorage();
+  const coldStore = sidebarStoreMod.createSidebarStore({ localStorage: emptyStorage });
+  coldStore.getState().syncSharedPreferences({ scope: "dev-cold", epoch: "ep-cold", ready: true, sidebar: { prioritySort: "status" } });
+  const fullThreads = [
+    { id: "t1", title: "未读1", hasUnreadTurn: true, status: { type: "idle" }, priority: { attentionState: "unread" } },
+    { id: "t2", title: "未读2", hasUnreadTurn: true, status: { type: "idle" }, priority: { attentionState: "unread" } },
+    { id: "t3", title: "执行中3", hasUnreadTurn: false, status: { type: "active" }, priority: { attentionState: "active", active: true } },
+  ];
+  // 冷启动剥离缓存（statusAuthoritative: false）期间零落盘
+  const coldSnap = {
+    complete: true,
+    statusAuthoritative: false,
+    recentPriorityIds: ["t1", "t2", "t3"],
+    recent: fullThreads.map(t => ({ ...t, hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle" } })),
+    pinnedThreads: [],
+  };
+  coldStore.getState().syncPrioritySnapshot(coldSnap);
+  coldStore.getState().evaluatePriorityStatusOrder({
+    baseIds: ["t1", "t2", "t3"],
+    pendingById: new Map([
+      ["t1", false],
+      ["t2", false],
+      ["t3", false],
+    ]),
+  });
+  assert.equal(emptyStorage.data.size, 0, "冷启动剥离缓存期间不得写入空本地缓存");
+
+  // 部分首读（complete: false）仅核验了 t3，经 mergeIncompleteSidebar 后 t1/t2 带 statusUnverified: true -> 零落盘且保序
+  const partialRaw = {
+    complete: false,
+    pinnedThreadsComplete: false,
+    recentPriorityIds: ["t1", "t2", "t3"],
+    recent: [structuredClone(fullThreads[2])],
+    pinnedThreads: [],
+  };
+  const mergedPartial = sidebarListStateMod.mergeIncompleteSidebar(coldSnap, partialRaw);
+  coldStore.getState().syncPrioritySnapshot(mergedPartial);
+  const partialRes = coldStore.getState().evaluatePriorityStatusOrder({
+    baseIds: ["t1", "t2", "t3"],
+    pendingById: new Map([["t3", true]]),
+  });
+  assert.equal(emptyStorage.data.size, 0, "存在 statusUnverified 优先事项条目时不得落盘把未读误记为已消除");
+  assert.deepEqual([...partialRes.order], ["t1", "t2", "t3"]);
+
+  // 额外验证直接传 complete: false 时同样零落盘
+  const directStorage = createMemoryStorage();
+  const directStore = sidebarStoreMod.createSidebarStore({ localStorage: directStorage });
+  directStore.getState().syncSharedPreferences({ scope: "dev-direct", epoch: "ep-1", ready: true, sidebar: { prioritySort: "status" } });
+  directStore.getState().evaluatePriorityStatusOrder({
+    baseIds: ["t1", "t2", "t3"],
+    pendingById: new Map([["t3", true]]),
+    complete: false,
+  });
+  assert.equal(directStorage.data.size, 0, "complete === false 时 evaluatePriorityStatusOrder 不得落盘残缺排序");
+
+  // 完整首读到达（complete: true），t1/t2/t3 均已核验 -> 严格保持 ["t1", "t2", "t3"] 且落盘 1 次
+  const fullSnap = {
+    complete: true,
+    recentPriorityIds: ["t1", "t2", "t3"],
+    recent: structuredClone(fullThreads),
+    pinnedThreads: [],
+  };
+  coldStore.getState().syncPrioritySnapshot(fullSnap);
+  const fullRes = coldStore.getState().evaluatePriorityStatusOrder({
+    baseIds: ["t1", "t2", "t3"],
+    pendingById: new Map([
+      ["t1", true],
+      ["t2", true],
+      ["t3", true],
+    ]),
+  });
+  assert.deepEqual([...fullRes.order], ["t1", "t2", "t3"]);
+  assert.equal(emptyStorage.data.size, 1);
+
+  // 3) 图标几何检查：检查 packages/elves-ui/src/primitives/Icon.tsx 中 sortStatus 两圆半径与圆心距满足无描边重叠
+  const iconSource = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Icon.tsx"), "utf8");
+  const sortStatusMatch = iconSource.match(/sortStatus:\s*\(([\s\S]*?)\),/);
+  assert.ok(sortStatusMatch, "Icon.tsx 必须定义 sortStatus 图标");
+  const circles = [...sortStatusMatch[1].matchAll(/<circle\s+cx=\{([\d.]+)\}\s+cy=\{([\d.]+)\}\s+r=\{([\d.]+)\}/g)].map(m => ({
+    cx: Number(m[1]),
+    cy: Number(m[2]),
+    r: Number(m[3]),
+  }));
+  assert.equal(circles.length, 2);
+  const gap = Math.abs(circles[1].cy - circles[0].cy) - (circles[0].r + circles[1].r + 1.6);
+  assert.ok(gap > 0.5, `sortStatus 两圆描边间必须存在正间距，实际为 ${gap}`);
+});
+
+test("LP-0659：点击当前已选中主链路 Tab 或禁用态不得清空 primaryFeedback，切换不同 Tab 才清空反馈", () => {
+  assert.equal(typeof model.resolvePrimaryTabChange, "function", "remoteAccessModel 须导出 resolvePrimaryTabChange");
+  assert.deepEqual(model.resolvePrimaryTabChange("frp", "frp", false), {
+    changed: false,
+    next: "frp",
+    clearFeedback: false,
+  });
+  assert.deepEqual(model.resolvePrimaryTabChange("zrok", "zrok", false), {
+    changed: false,
+    next: "zrok",
+    clearFeedback: false,
+  });
+  assert.deepEqual(model.resolvePrimaryTabChange("frp", "zrok", true), {
+    changed: false,
+    next: "frp",
+    clearFeedback: false,
+  });
+  assert.deepEqual(model.resolvePrimaryTabChange("frp", "zrok", false), {
+    changed: true,
+    next: "zrok",
+    clearFeedback: true,
+  });
+
+  const pageDir = path.join(REPO_ROOT, "apps/elves-workspace/src/pages/remote-access");
+  const primarySource = readFileSync(path.join(pageDir, "PrimaryTunnelCard.tsx"), "utf8");
+  const pageSource = readFileSync(path.join(pageDir, "RemoteAccessPage.tsx"), "utf8");
+  assert.match(primarySource, /resolvePrimaryTabChange\(/, "PrimaryTunnelCard 须通过 resolvePrimaryTabChange 拦截同项点击与键盘同项导航");
+  assert.match(pageSource, /resolvePrimaryTabChange\(/, "RemoteAccessPage onEditingPrimaryChange 须守卫 next === editingPrimary 不误清 primaryFeedback");
+});
+
+test("LP-0660：FRP 服务器地址失焦规范化仅写回归一化主机名，不得清空已有的 primaryFeedback", () => {
+  assert.equal(typeof model.resolveFrpServerBlur, "function", "remoteAccessModel 须导出 resolveFrpServerBlur");
+  const dirtyConfig = {
+    ...DEFAULT_FRP_CONFIG,
+    serverAddr: "  https://frp.example.com:8443/path  ",
+    remotePort: 7443,
+    publicOrigin: "http://frp.example.com:7443",
+  };
+  const blurChanged = model.resolveFrpServerBlur(dirtyConfig);
+  assert.equal(blurChanged.changed, true);
+  assert.equal(blurChanged.nextConfig.serverAddr, "frp.example.com");
+  assert.equal(blurChanged.nextConfig.publicOrigin, "http://frp.example.com:7443");
+  assert.equal(blurChanged.clearFeedback, false, "失焦规范化不得清空 primaryFeedback");
+
+  const cleanConfig = { ...DEFAULT_FRP_CONFIG, serverAddr: "frp.example.com", remotePort: 7443 };
+  const blurNoop = model.resolveFrpServerBlur(cleanConfig);
+  assert.equal(blurNoop.changed, false);
+  assert.equal(blurNoop.clearFeedback, false);
+
+  const pageDir = path.join(REPO_ROOT, "apps/elves-workspace/src/pages/remote-access");
+  const primarySource = readFileSync(path.join(pageDir, "PrimaryTunnelCard.tsx"), "utf8");
+  const pageSource = readFileSync(path.join(pageDir, "RemoteAccessPage.tsx"), "utf8");
+  assert.match(primarySource, /resolveFrpServerBlur\(/, "PrimaryTunnelCard onBlur 须使用 resolveFrpServerBlur");
+  assert.match(primarySource, /preserveFeedback:\s*true/, "PrimaryTunnelCard onBlur 须以 preserveFeedback: true 通知上层保留操作反馈");
+  assert.match(
+    pageSource,
+    /if\s*\(!options\?\.preserveFeedback\)\s*state\.setPrimaryFeedback\(null\)/,
+    "RemoteAccessPage 仅在非 preserveFeedback 时清空 primaryFeedback",
+  );
+});
+
+test("LP-0662：DEFAULT_REMOTE_ACCESS_SETTINGS 须保留 readOnly/allowApprovals 透传默认值，saveSettings 合并后不丢失服务端策略字段", () => {
+  assert.equal(DEFAULT_REMOTE_ACCESS_SETTINGS.readOnly, false, "默认设置须包含 readOnly: false 透传字段");
+  assert.equal(DEFAULT_REMOTE_ACCESS_SETTINGS.allowApprovals, true, "默认设置须包含 allowApprovals: true 透传字段");
+
+  // 从默认值合并后端返回的策略字段后提交 saveSettings 须原样透传
+  const mergedFromServer = makeSettings({ enabled: true, readOnly: true, allowApprovals: false });
+  assert.equal(mergedFromServer.readOnly, true);
+  assert.equal(mergedFromServer.allowApprovals, false);
+  assert.equal(validateRemoteAccessSettings(mergedFromServer), null);
+
+  // 未收到服务端覆盖时构造新对象也不应丢掉 readOnly/allowApprovals
+  const fallbackPayload = makeSettings({ enabled: true });
+  assert.equal("readOnly" in fallbackPayload, true);
+  assert.equal("allowApprovals" in fallbackPayload, true);
+  assert.equal(fallbackPayload.readOnly, false);
+  assert.equal(fallbackPayload.allowApprovals, true);
+});
+
+test("LP-0712：登录/登出取消或失败后经 flushExternalRefreshIfIdle 补拉外部刷新，且保存返回校验实例与授权 scope 归属", () => {
+  const instDir = path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/instances");
+  const identitySource = readFileSync(path.join(instDir, "InstanceIdentityRow.tsx"), "utf8");
+  const sectionSource = readFileSync(path.join(instDir, "InstancesSection.tsx"), "utf8");
+
+  // 1) InstanceIdentityRow 须同步更新 loginOpsRef 并在登录启动/失败、引导取消/守卫、取消登出、登出失败至少 5 处触发外部刷新补拉
+  assert.match(identitySource, /onFlushExternalRefresh\?:\s*\(\)\s*=>\s*void/, "useInstanceAuthController 须支持 onFlushExternalRefresh 回调");
+  const flushCallMatches = identitySource.match(/onFlushExternalRefresh(?:\?\.)?\(\)/g) ?? [];
+  assert.ok(flushCallMatches.length >= 5, `登录/登出取消与结束分支应至少有 5 处触发 onFlushExternalRefresh，实际 ${flushCallMatches.length}`);
+  assert.match(
+    identitySource,
+    /const cancelOnboarding\s*=\s*\(\)\s*=>\s*\{[\s\S]{0,600}onFlushExternalRefresh(?:\?\.)?\(\)/,
+    "取消引导分支须触发 onFlushExternalRefresh",
+  );
+  assert.match(
+    identitySource,
+    /const cancelLogout\s*=\s*\(\)\s*=>\s*\{[\s\S]{0,400}onFlushExternalRefresh(?:\?\.)?\(\)/,
+    "取消登出分支须触发 onFlushExternalRefresh",
+  );
+  assert.match(identitySource, /loginOpsRef\.current\s*=\s*updated/, "setLoginOpFor 须同步更新 loginOpsRef.current，避免紧随补拉误读旧忙态");
+
+  // 2) InstancesSection 须实现 flushExternalRefreshIfIdle（检查 externalRefreshRef 与全套忙标志）并接入 useInstanceAuthController
+  assert.match(sectionSource, /const flushExternalRefreshIfIdle\s*=\s*useCallback\(/, "InstancesSection 须实现 flushExternalRefreshIfIdle");
+  assert.match(sectionSource, /onFlushExternalRefresh:\s*flushExternalRefreshIfIdle/, "useInstanceAuthController 须接入 flushExternalRefreshIfIdle");
+
+  // 3) saveInstancePatch 须在发起前捕获 authorizationScope 并在返回后同时校验实例与授权归属
+  assert.match(sectionSource, /const savedScope\s*=\s*runtimeBridge\.platform\.authorizationScope\(\)/, "saveInstancePatch 发起前须捕获当前授权 scope");
+  assert.match(
+    sectionSource,
+    /runtimeBridge\.platform\.authorizationScope\(\)\s*!==\s*savedScope[\s\S]{0,80}保存结果不属于当前实例或授权。/,
+    "saveInstancePatch 返回后须校验授权 scope 归属并返回「保存结果不属于当前实例或授权。」",
+  );
+});
+
+async function loadTsxModuleInNode(relPath, scope, exportNames) {
+  const { transformWithOxc } = await import("vite");
+  const fullPath = path.join(REPO_ROOT, relPath);
+  const src = readFileSync(fullPath, "utf8");
+  const transformed = await transformWithOxc(src, fullPath, {
+    lang: "tsx",
+    jsx: { runtime: "classic", pragma: "__h", pragmaFrag: "__Frag" },
+  });
+  const bodyCode = transformed.code
+    .replace(/^\s*import\s+[\s\S]*?;\s*$/gm, "")
+    .replace(/^\s*export\s*\{[\s\S]*?\};\s*$/gm, "")
+    .replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)\b/g, "");
+  const returnExpr = `{ ${exportNames.map(name => `${name}: typeof ${name} !== "undefined" ? ${name} : undefined`).join(", ")} }`;
+  const keys = Object.keys(scope);
+  const factory = new Function(...keys, `${bodyCode}\nreturn ${returnExpr};`);
+  return { src, exports: factory(...keys.map(k => scope[k])) };
+}
+
+function createWorkspaceAppTestScope() {
+  const noop = () => {};
+  return {
+    Button: () => null,
+    GlobalTextContextMenu: () => null,
+    Icon: () => null,
+    SkeletonLine: () => null,
+    Tooltip: () => null,
+    cn: (...a) => a.filter(Boolean).join(" "),
+    Suspense: () => null,
+    lazy: () => () => null,
+    useCallback: fn => fn,
+    useEffect: noop,
+    useLayoutEffect: noop,
+    useMemo: fn => fn(),
+    useRef: v => ({ current: v }),
+    useState: v => [typeof v === "function" ? v() : v, noop],
+    setCoreActiveRoute: noop,
+    resolveContextMenuQuoteAction: () => null,
+    DEFAULT_LEFT_PANEL_WIDTH_PX: 260,
+    createPanelPushController: () => ({ getState: () => ({}), subscribe: () => noop, dispose: noop }),
+    createPanelMotionAnchorOrchestrator: () => ({ onLockAnchor: noop, onUnlockAnchor: noop, dispose: noop }),
+    ConversationPane: () => null,
+    installQuoteOverflowObserver: () => noop,
+    READER_DEFAULT_WIDTH: 420,
+    SideSessionMenu: () => null,
+    WorkspaceReader: () => null,
+    resolveEffectiveReaderWidth: w => w,
+    useReaderStore: () => false,
+    ConnectionStateButton: () => null,
+    InstanceBackendIcon: () => null,
+    MOBILE_NAV_BREAKPOINT_PX: 760,
+    MainNavigation: () => null,
+    RelatedSessionHeaderExtras: () => null,
+    WorkspaceOpenInControl: () => null,
+    WorkspaceSessionToolsTrigger: () => null,
+    WorkspaceSidebar: () => null,
+    getMainNavigationPlan: () => ({ useMobileBottomNav: false, useSidebarDrawer: false }),
+    resolveSafeNavRoute: (_p, r) => r,
+    useShellGlobalInput: noop,
+    RemoteBackgroundMirrorLayer: () => null,
+    SettingsStage: () => null,
+    useSettingsStageTransition: () => ({ transition: null, beginEnter: noop, beginLeave: noop, settle: noop }),
+    DeferredPageHost: () => null,
+    loadDeferredModule: async () => ({}),
+    peekDeferredModule: () => undefined,
+    __h: (type, props, ...children) => ({ type, props: { ...(props || {}), children } }),
+    __Frag: "Fragment",
+  };
+}
+
+// 旧用例：scripts/harness-ui-state/01-navigation-settings.case.mjs:549（设置作为主导航页面切换，保留会话节点，返回前提交输入框失焦）
+test("LP-0203（C2-0130）：桌面主导航切离、桌面返回及手机 reducedMotion 返回离开设置页前均须先 blur 提交输入草稿", async () => {
+  const noop = () => {};
+  const origDocument = globalThis.document;
+  const origWindow = globalThis.window;
+
+  try {
+    // 1) SettingsPage.tsx：桌面返回（无 mobile overlay）与手机 reducedMotion 返回均须在 onBack 卸载前先 blur 设置页内焦点
+    const { exports: settingsMod } = await loadTsxModuleInNode(
+      "apps/elves-workspace/src/pages/settings/SettingsPage.tsx",
+      {
+        StateBlock: () => null,
+        TooltipProvider: () => null,
+        cn: (...a) => a.filter(Boolean).join(" "),
+        useCallback: fn => fn,
+        useEffect: noop,
+        useMemo: fn => fn(),
+        useRef: v => ({ current: v }),
+        useState: v => [typeof v === "function" ? v() : v, noop],
+        useOverlayStore: { getState: () => ({ hasOpenOverlay: () => false }) },
+        useSessionStore: { getState: () => ({ instances: [] }) },
+        ConversationNamingSection: () => null,
+        InstructionsSection: () => null,
+        PermissionsSection: () => null,
+        AndroidDiagnosticsSection: () => null,
+        AndroidNotificationsSection: () => null,
+        AppearanceSection: () => null,
+        HooksSection: () => null,
+        McpSection: () => null,
+        SkillsSection: () => null,
+        GeneralSection: () => null,
+        ShortcutsSection: () => null,
+        readRememberedSettingsInstance: () => "",
+        InstancesSection: () => null,
+        getSettingsPageAvailability: () => ({ visible: true }),
+        getSettingsPageNavItem: () => null,
+        getVisibleSettingsNavGroups: () => [],
+        normalizeSettingsPageId: id => id,
+        resolveInitialSettingsPage: () => "general",
+        createNoopSettingsRuntimeBridge: () => ({}),
+        createWorkspaceSettingsAdapters: () => ({}),
+        InstanceBrandIcon: () => null,
+        SettingsNavSidebar: () => null,
+        __h: (type, props, ...children) => ({ type, props: { ...(props || {}), children } }),
+        __Frag: "Fragment",
+      },
+      ["useSettingsBackTransition"],
+    );
+    assert.equal(typeof settingsMod.useSettingsBackTransition, "function");
+
+    // 1a) 桌面端返回（closest('[data-settings-overlay][data-settings-mobile="true"]') 返回 null）
+    let desktopBlurred = false;
+    let desktopBackCalled = false;
+    const desktopInput = {
+      blur() {
+        desktopBlurred = true;
+        assert.equal(desktopBackCalled, false, "桌面返回时 blur 必须在 onBack 之前执行");
+      },
+    };
+    const desktopRoot = {
+      closest: () => null,
+      contains: el => el === desktopInput,
+    };
+    globalThis.document = { activeElement: desktopInput };
+    globalThis.window = {
+      matchMedia: () => ({ matches: false }),
+      addEventListener: noop,
+      removeEventListener: noop,
+    };
+    const desktopHook = settingsMod.useSettingsBackTransition({
+      rootRef: { current: desktopRoot },
+      onBeforeBack: noop,
+      onBack: () => {
+        desktopBackCalled = true;
+      },
+      apiSubpageControllerRef: { current: null },
+    });
+    desktopHook.requestBack();
+    await Promise.resolve();
+    assert.equal(desktopBlurred, true, "桌面返回离开设置页前必须先 blur 设置页内焦点");
+    assert.equal(desktopBackCalled, true, "桌面返回须在 blur 后调用 onBack");
+
+    // 1b) 手机端 reducedMotion 返回
+    let reducedBlurred = false;
+    let reducedBackCalled = false;
+    const reducedInput = {
+      blur() {
+        reducedBlurred = true;
+        assert.equal(reducedBackCalled, false, "手机 reducedMotion 返回时 blur 必须在 onBack 之前执行");
+      },
+    };
+    const mobileScreen = {
+      dataset: {},
+      inert: false,
+      contains: el => el === reducedInput,
+      addEventListener: noop,
+      removeEventListener: noop,
+    };
+    const mobileRoot = {
+      closest: () => mobileScreen,
+      contains: el => el === reducedInput,
+    };
+    globalThis.document = { activeElement: reducedInput };
+    globalThis.window = {
+      matchMedia: query => ({ matches: query === "(prefers-reduced-motion: reduce)" }),
+      addEventListener: noop,
+      removeEventListener: noop,
+    };
+    const reducedHook = settingsMod.useSettingsBackTransition({
+      rootRef: { current: mobileRoot },
+      onBeforeBack: noop,
+      onBack: () => {
+        reducedBackCalled = true;
+      },
+      apiSubpageControllerRef: { current: null },
+    });
+    reducedHook.requestBack();
+    await Promise.resolve();
+    assert.equal(reducedBlurred, true, "手机 reducedMotion 返回离开设置页前必须先 blur 设置页内焦点");
+    assert.equal(reducedBackCalled, true, "手机 reducedMotion 返回须在 blur 后调用 onBack");
+
+    // 1c) 手机端常规滑出返回：blur -> onBeforeBack -> data-settings-leaving="true" + inert=true
+    const order = [];
+    const slideInput = {
+      blur() {
+        order.push("blur");
+      },
+    };
+    const slideListeners = new Map();
+    const slideScreen = {
+      dataset: {},
+      inert: false,
+      contains: el => el === slideInput,
+      addEventListener(type, fn) {
+        slideListeners.set(type, fn);
+      },
+      removeEventListener(type) {
+        slideListeners.delete(type);
+      },
+    };
+    const slideRoot = {
+      closest: () => slideScreen,
+      contains: el => el === slideInput,
+    };
+    globalThis.document = { activeElement: slideInput };
+    globalThis.window = {
+      matchMedia: () => ({ matches: false }),
+      addEventListener: noop,
+      removeEventListener: noop,
+    };
+    const slideHook = settingsMod.useSettingsBackTransition({
+      rootRef: { current: slideRoot },
+      onBeforeBack: () => order.push("beforeBack"),
+      onBack: () => order.push("back"),
+      apiSubpageControllerRef: { current: null },
+    });
+    slideHook.requestBack();
+    await Promise.resolve();
+    assert.deepEqual(order, ["blur", "beforeBack"]);
+    assert.equal(slideScreen.dataset.settingsLeaving, "true");
+    assert.equal(slideScreen.inert, true);
+    slideListeners.get("animationend")?.({ target: slideScreen, animationName: "related-session-exit" });
+    assert.deepEqual(order, ["blur", "beforeBack", "back"]);
+
+    // 2) WorkspaceApp.tsx：桌面端点击左侧主导航切离设置页前，须对设置页内 activeElement 同步调用 blur()
+    const { src: appSrc, exports: appMod } = await loadTsxModuleInNode("apps/elves-workspace/src/workspace/WorkspaceApp.tsx", createWorkspaceAppTestScope(), [
+      "blurSettingsActiveElementBeforeLeave",
+    ]);
+    assert.equal(typeof appMod.blurSettingsActiveElementBeforeLeave, "function", "WorkspaceApp 必须导出 blurSettingsActiveElementBeforeLeave");
+    assert.match(
+      appSrc,
+      /safeRoute === "settings"[\s\S]{0,160}blurSettingsActiveElementBeforeLeave\(/,
+      "handleSelectRoute 切离设置页前必须先调用 blurSettingsActiveElementBeforeLeave",
+    );
+
+    let blurCount = 0;
+    let routeChanged = false;
+    const settingsInput = {
+      blur() {
+        blurCount += 1;
+        assert.equal(routeChanged, false, "blur() 必须在设置页卸载 / 切离路由之前同步触发");
+      },
+    };
+    const outsideInput = {
+      blur() {
+        blurCount += 100;
+      },
+    };
+    const stageNode = {
+      contains(el) {
+        return el === settingsInput;
+      },
+    };
+    const mockRoot = {
+      querySelector(selector) {
+        return selector === '[data-slot="workspace-feature-stage"]' ? stageNode : null;
+      },
+    };
+    globalThis.document = { activeElement: settingsInput };
+    assert.equal(appMod.blurSettingsActiveElementBeforeLeave(mockRoot), true, "焦点位于设置页舞台内时必须执行 blur 并返回 true");
+    assert.equal(blurCount, 1);
+    routeChanged = true;
+
+    globalThis.document = { activeElement: outsideInput };
+    assert.equal(appMod.blurSettingsActiveElementBeforeLeave(mockRoot), false, "焦点不在设置页舞台内时不得误触发 blur");
+    assert.equal(blurCount, 1);
+  } finally {
+    globalThis.document = origDocument;
+    globalThis.window = origWindow;
+  }
+});
+
+// 旧用例：scripts/harness-ui-state/01-navigation-settings.case.mjs:580,606,629（手机网页与 Android 设置返回后回焦设置按钮，桌面回焦目标导航）
+test("LP-0203（C2-0131 / C2-0132 / C2-0133）：设置页返回后手机/Android 回焦侧栏底部设置按钮、桌面回焦目标主导航按钮", async () => {
+  const { src: appSrc, exports: appMod } = await loadTsxModuleInNode("apps/elves-workspace/src/workspace/WorkspaceApp.tsx", createWorkspaceAppTestScope(), [
+    "focusSettingsBackTarget",
+  ]);
+  assert.equal(typeof appMod.focusSettingsBackTarget, "function", "WorkspaceApp 必须导出 focusSettingsBackTarget");
+
+  const focusCalls = [];
+  const makeBtn = id => ({
+    id,
+    focus(opts) {
+      focusCalls.push({ id, opts });
+    },
+  });
+  const mobileSettingsBtn = makeBtn("mobile-settings-ref");
+  const mobileFallbackBtn = makeBtn("mobile-settings-query");
+  const desktopSessionsBtn = makeBtn("desktop-sessions");
+  const desktopRemoteBtn = makeBtn("desktop-remote");
+  const mockAppRoot = {
+    querySelector(selector) {
+      if (selector === '[data-mobile-bottom-nav="true"] button[aria-label="设置"]') return mobileFallbackBtn;
+      if (selector === 'nav[aria-label="主导航"] button[data-nav-route="sessions"]') return desktopSessionsBtn;
+      if (selector === 'nav[aria-label="主导航"] button[data-nav-route="remote-access"]') return desktopRemoteBtn;
+      return null;
+    },
+  };
+
+  // 1) 手机网页 / Android：优先通过透传的 mobileSettingsButton ref 回焦，且传入 { preventScroll: true }
+  const mobileFocused = appMod.focusSettingsBackTarget({
+    mobileNavigation: true,
+    destination: "sessions",
+    mobileSettingsButton: mobileSettingsBtn,
+    appRoot: mockAppRoot,
+  });
+  assert.equal(mobileFocused, mobileSettingsBtn);
+  assert.deepEqual(focusCalls[0], { id: "mobile-settings-ref", opts: { preventScroll: true } });
+
+  // 2) 手机端 ref 暂缺时回退查侧栏底栏设置按钮
+  const mobileFallbackFocused = appMod.focusSettingsBackTarget({
+    mobileNavigation: true,
+    destination: "sessions",
+    mobileSettingsButton: null,
+    appRoot: mockAppRoot,
+  });
+  assert.equal(mobileFallbackFocused, mobileFallbackBtn);
+  assert.deepEqual(focusCalls[1], { id: "mobile-settings-query", opts: { preventScroll: true } });
+
+  // 3) 桌面端 / Windows 窄窗口：回焦返回目标对应的主导航按钮（sessions 或 remote-access）
+  const desktopFocusedSessions = appMod.focusSettingsBackTarget({
+    mobileNavigation: false,
+    destination: "sessions",
+    mobileSettingsButton: mobileSettingsBtn,
+    appRoot: mockAppRoot,
+  });
+  assert.equal(desktopFocusedSessions, desktopSessionsBtn);
+  assert.deepEqual(focusCalls[2], { id: "desktop-sessions", opts: { preventScroll: true } });
+
+  const desktopFocusedRemote = appMod.focusSettingsBackTarget({
+    mobileNavigation: false,
+    destination: "remote-access",
+    mobileSettingsButton: mobileSettingsBtn,
+    appRoot: mockAppRoot,
+  });
+  assert.equal(desktopFocusedRemote, desktopRemoteBtn);
+  assert.deepEqual(focusCalls[3], { id: "desktop-remote", opts: { preventScroll: true } });
+
+  // 4) 核验生产链路：MobileBottomNav -> WorkspaceSidebar -> WorkspaceApp 完整透传 ref 并在路由切回后通过 useLayoutEffect 回焦
+  const mobileNavSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/MobileBottomNav.tsx"), "utf8");
+  const sidebarSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/WorkspaceSidebar.tsx"), "utf8");
+  assert.match(mobileNavSrc, /settingsButtonRef\?:\s*Ref<HTMLButtonElement>/, "MobileBottomNavProps 须声明 settingsButtonRef");
+  assert.match(mobileNavSrc, /ref=\{settingsButtonRef\}/, "MobileBottomNav 设置按钮须绑定 settingsButtonRef");
+  assert.match(sidebarSrc, /mobileSettingsButtonRef\?:\s*Ref<HTMLButtonElement>/, "WorkspaceSidebarProps 须声明 mobileSettingsButtonRef");
+  assert.match(sidebarSrc, /settingsButtonRef=\{mobileSettingsButtonRef\}/, "WorkspaceSidebar 须向 MobileBottomNav 透传 settingsButtonRef");
+  assert.match(appSrc, /mobileSettingsButtonRef=\{mobileSettingsButtonRef\}/, "WorkspaceApp 须向 WorkspaceSidebar 传入 mobileSettingsButtonRef");
+  assert.match(
+    appSrc,
+    /useLayoutEffect\([\s\S]{0,400}focusSettingsBackTarget\(/,
+    "WorkspaceApp 须在路由切回后经 useLayoutEffect 调用 focusSettingsBackTarget 回焦",
+  );
+});
+
+// 旧用例：scripts/conversation-pane.test.mjs:2740（ARCH-R17）及 temp/logic-parity/ref/assets/harness/core/lazy-page.js 全分支
+test("LP-0408（core/lazy-page.js）：loadDeferredModule 依赖预检、并发复用、3 次失败上限 DEFERRED_MODULE_RETRY_EXHAUSTED 与错误恢复文案", async () => {
+  const noop = () => {};
+  const { exports: lazyMod } = await loadTsxModuleInNode(
+    "apps/elves-workspace/src/workspace/lazyModuleLoader.tsx",
+    {
+      Button: () => null,
+      showToast: noop,
+      Component: class {},
+      useCallback: fn => fn,
+      useEffect: noop,
+      useMemo: fn => fn(),
+      useRef: v => ({ current: v }),
+      useState: v => [typeof v === "function" ? v() : v, noop],
+      __h: (type, props, ...children) => ({ type, props: { ...(props || {}), children } }),
+      __Frag: "Fragment",
+    },
+    [
+      "MAX_DEFERRED_MODULE_RETRIES",
+      "DEFERRED_MODULE_RETRY_EXHAUSTED",
+      "DEFERRED_MODULE_RETRY_EXHAUSTED_MESSAGE",
+      "DEFERRED_MODULE_LOAD_FAILED_MESSAGE",
+      "createDeferredModuleLoaderRegistry",
+      "createPendingBackListener",
+    ],
+  );
+
+  assert.equal(lazyMod.MAX_DEFERRED_MODULE_RETRIES, 3);
+  assert.equal(lazyMod.DEFERRED_MODULE_RETRY_EXHAUSTED, "DEFERRED_MODULE_RETRY_EXHAUSTED");
+  assert.equal(lazyMod.DEFERRED_MODULE_RETRY_EXHAUSTED_MESSAGE, "页面模块多次加载失败，请刷新页面后重试。");
+  assert.equal(lazyMod.DEFERRED_MODULE_LOAD_FAILED_MESSAGE, "页面模块加载失败，请重试。");
+
+  const browserLocation = { protocol: "https:", origin: "https://elves.local", href: "https://elves.local/" };
+
+  // 1) 依赖预检：网络异常、302 重定向、非 JS MIME 均拦截且绝不调用 loadModule、不递增重试计数
+  {
+    let loadCalls = 0;
+    let mode = "network";
+    const reg = lazyMod.createDeferredModuleLoaderRegistry({
+      getLocation: () => browserLocation,
+      fetchImpl: async url => {
+        if (mode === "network") throw new Error("offline");
+        if (mode === "redirect")
+          return {
+            ok: true,
+            redirected: true,
+            status: 200,
+            type: "basic",
+            url: "https://elves.local/login",
+            headers: { get: () => "application/javascript" },
+            arrayBuffer: async () => new ArrayBuffer(0),
+          };
+        if (mode === "html")
+          return {
+            ok: true,
+            redirected: false,
+            status: 200,
+            type: "basic",
+            url: `https://elves.local${url}`,
+            headers: { get: () => "text/html; charset=utf-8" },
+            arrayBuffer: async () => new ArrayBuffer(0),
+          };
+        return {
+          ok: true,
+          redirected: false,
+          status: 200,
+          type: "basic",
+          url: `https://elves.local${url}`,
+          headers: { get: () => "application/javascript; charset=utf-8" },
+          arrayBuffer: async () => new ArrayBuffer(4),
+        };
+      },
+    });
+
+    await assert.rejects(
+      reg.loadDeferredModule(
+        "dep-test",
+        async () => {
+          loadCalls += 1;
+          return { ok: true };
+        },
+        { preloadDeps: ["/app/chunk-a.js"] },
+      ),
+      /页面模块暂不可用（网络未连接或请求被拦截），请检查网络后重试。/,
+    );
+    assert.equal(loadCalls, 0);
+    assert.equal(reg.getRetryCount("dep-test"), 0, "预检失败不得递增 import 重试计数");
+
+    mode = "redirect";
+    await assert.rejects(
+      reg.loadDeferredModule(
+        "dep-test",
+        async () => {
+          loadCalls += 1;
+          return { ok: true };
+        },
+        { preloadDeps: ["/app/chunk-a.js"] },
+      ),
+      /页面模块暂不可用（HTTP 200），请检查网络后重试。/,
+    );
+    assert.equal(loadCalls, 0);
+    assert.equal(reg.getRetryCount("dep-test"), 0);
+
+    mode = "html";
+    await assert.rejects(
+      reg.loadDeferredModule(
+        "dep-test",
+        async () => {
+          loadCalls += 1;
+          return { ok: true };
+        },
+        { preloadDeps: ["/app/chunk-a.js"] },
+      ),
+      /页面模块暂不可用（响应类型非 JavaScript），请检查网络后重试。/,
+    );
+    assert.equal(loadCalls, 0);
+    assert.equal(reg.getRetryCount("dep-test"), 0);
+
+    mode = "ok";
+    const loaded = await reg.loadDeferredModule(
+      "dep-test",
+      async retry => {
+        loadCalls += 1;
+        return { retry };
+      },
+      { preloadDeps: ["/app/chunk-a.js"] },
+    );
+    assert.deepEqual(loaded, { retry: 0 });
+    assert.equal(loadCalls, 1);
+    assert.deepEqual(reg.peekDeferredModule("dep-test"), { retry: 0 });
+  }
+
+  // 2) 并发复用同一 inflight 请求 + 搬运 ARCH-R17 连续 3 次失败后抛出 DEFERRED_MODULE_RETRY_EXHAUSTED 不再自动加载
+  {
+    const observedRetries = [];
+    const reg = lazyMod.createDeferredModuleLoaderRegistry({ getLocation: () => null });
+
+    let releaseFirst;
+    const firstGate = new Promise(r => {
+      releaseFirst = r;
+    });
+    const p1 = reg.loadDeferredModule("settings", async retry => {
+      observedRetries.push(retry);
+      await firstGate;
+      throw new Error(`load fail ${retry}`);
+    });
+    const p2 = reg.loadDeferredModule("settings", async retry => {
+      observedRetries.push(retry);
+      return { shouldNotRun: true };
+    });
+    assert.equal(p1, p2, "并发加载同一 cacheKey 必须复用同一在途 Promise");
+    releaseFirst();
+    await assert.rejects(p1, /load fail 0/);
+    assert.deepEqual(observedRetries, [0]);
+    assert.deepEqual(reg.resolveErrorState("settings", new Error("")), {
+      exhausted: false,
+      message: "页面模块加载失败，请重试。",
+      actionLabel: "重试",
+    });
+
+    await assert.rejects(
+      reg.loadDeferredModule("settings", async retry => {
+        observedRetries.push(retry);
+        throw new Error(`load fail ${retry}`);
+      }),
+      /load fail 1/,
+    );
+    assert.deepEqual(observedRetries, [0, 1]);
+    assert.equal(reg.isRetryExhausted("settings"), false);
+
+    await assert.rejects(
+      reg.loadDeferredModule("settings", async retry => {
+        observedRetries.push(retry);
+        throw new Error(`load fail ${retry}`);
+      }),
+      /load fail 2/,
+    );
+    assert.deepEqual(observedRetries, [0, 1, 2]);
+    assert.equal(reg.isRetryExhausted("settings"), true);
+    assert.deepEqual(reg.resolveErrorState("settings", new Error("load fail 2")), {
+      exhausted: true,
+      message: "页面模块多次加载失败，请刷新页面后重试。",
+      actionLabel: "刷新页面",
+    });
+
+    // 第 4 次触发：命中上限，不再调用 loadModule，直接抛出 DEFERRED_MODULE_RETRY_EXHAUSTED
+    await assert.rejects(
+      reg.loadDeferredModule("settings", async retry => {
+        observedRetries.push(retry);
+        return { shouldNotRun: true };
+      }),
+      err => err?.code === "DEFERRED_MODULE_RETRY_EXHAUSTED" && err?.message === "页面模块多次加载失败，请刷新页面后重试。",
+    );
+    assert.deepEqual(observedRetries, [0, 1, 2], "达重试上限后不得再触发加载");
+  }
+
+  // 3) 重试中途成功后清零 retryCount 并缓存模块
+  {
+    const reg = lazyMod.createDeferredModuleLoaderRegistry({ getLocation: () => null });
+    let count = 0;
+    await assert.rejects(
+      reg.loadDeferredModule("remote-access", async () => {
+        count += 1;
+        throw new Error("transient");
+      }),
+      /transient/,
+    );
+    assert.equal(reg.getRetryCount("remote-access"), 1);
+    const mod = await reg.loadDeferredModule("remote-access", async retry => {
+      count += 1;
+      return { ok: true, retry };
+    });
+    assert.deepEqual(mod, { ok: true, retry: 1 });
+    assert.equal(reg.getRetryCount("remote-access"), 0, "加载成功后须清零重试计数");
+    assert.deepEqual(await reg.loadDeferredModule("remote-access", async () => ({ shouldUseCache: false })), { ok: true, retry: 1 });
+    assert.equal(count, 2);
+  }
+});
+
+test("LP-0408（core/lazy-page.js:119-206）：createPendingBackListener 响应 Escape / elves-native-back，且 WorkspaceApp / LoginScreen / registry 全部接入延迟模块恢复边界", async () => {
+  const noop = () => {};
+  const { exports: lazyMod } = await loadTsxModuleInNode(
+    "apps/elves-workspace/src/workspace/lazyModuleLoader.tsx",
+    {
+      Button: () => null,
+      showToast: noop,
+      Component: class {},
+      useCallback: fn => fn,
+      useEffect: noop,
+      useMemo: fn => fn(),
+      useRef: v => ({ current: v }),
+      useState: v => [typeof v === "function" ? v() : v, noop],
+      __h: (type, props, ...children) => ({ type, props: { ...(props || {}), children } }),
+      __Frag: "Fragment",
+    },
+    ["createPendingBackListener", "DeferredPageHost", "createDeferredLazyComponent"],
+  );
+
+  assert.equal(typeof lazyMod.createPendingBackListener, "function");
+  assert.equal(typeof lazyMod.DeferredPageHost, "function");
+  assert.equal(typeof lazyMod.createDeferredLazyComponent, "function");
+
+  // 1) Escape 与 Android elves-native-back 返回监听语义
+  let blocked = false;
+  let backCalls = 0;
+  const escListener = lazyMod.createPendingBackListener({
+    isBlocked: () => blocked,
+    onBack: () => {
+      backCalls += 1;
+    },
+    requiredKey: "Escape",
+  });
+  const nativeBackListener = lazyMod.createPendingBackListener({
+    isBlocked: () => blocked,
+    onBack: () => {
+      backCalls += 10;
+    },
+  });
+
+  const makeEvent = (overrides = {}) => ({
+    key: "Escape",
+    defaultPrevented: false,
+    prevented: false,
+    stopped: false,
+    preventDefault() {
+      this.prevented = true;
+      this.defaultPrevented = true;
+    },
+    stopImmediatePropagation() {
+      this.stopped = true;
+    },
+    ...overrides,
+  });
+
+  const enterEv = makeEvent({ key: "Enter" });
+  escListener(enterEv);
+  assert.equal(backCalls, 0, "非 Escape 键不得触发返回");
+
+  const escEv = makeEvent({ key: "Escape" });
+  escListener(escEv);
+  assert.equal(backCalls, 1);
+  assert.equal(escEv.prevented, true);
+  assert.equal(escEv.stopped, true);
+
+  const nativeEv = makeEvent({ key: undefined });
+  nativeBackListener(nativeEv);
+  assert.equal(backCalls, 11, "Android elves-native-back 必须触发 onBack");
+  assert.equal(nativeEv.prevented, true);
+  assert.equal(nativeEv.stopped, true);
+
+  const preventedEv = makeEvent({ defaultPrevented: true });
+  escListener(preventedEv);
+  nativeBackListener(preventedEv);
+  assert.equal(backCalls, 11, "defaultPrevented 事件不得重复触发返回");
+
+  blocked = true;
+  escListener(makeEvent());
+  nativeBackListener(makeEvent({ key: undefined }));
+  assert.equal(backCalls, 11, "真实页面挂载完成（isBlocked=true）后不得再拦截返回事件");
+
+  // 2) 核验生产入口全部接入 DeferredPageHost / createDeferredLazyComponent（不再使用裸 React.lazy 加载设置页和远程会话页）
+  const appSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceApp.tsx"), "utf8");
+  const loginSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/LoginScreen.tsx"), "utf8");
+  const registrySrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/islands/registry.tsx"), "utf8");
+  const loaderSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/lazyModuleLoader.tsx"), "utf8");
+
+  assert.match(loaderSrc, /window\.addEventListener\("keydown",/, "DeferredPageHost 须在加载/失败期监听 keydown Escape");
+  assert.match(loaderSrc, /window\.addEventListener\("elves-native-back",/, "DeferredPageHost 须在加载/失败期监听 elves-native-back");
+  assert.match(loaderSrc, /location\.reload\(\)/, "DeferredPageHost 达重试上限点击「刷新页面」须调用 location.reload()");
+  assert.match(loaderSrc, /showToast\(/, "DeferredPageHost 加载失败须调用 showToast 提示错误");
+  assert.match(loaderSrc, /role="alert"/, 'DeferredPageHost 错误视图须标记 role="alert"');
+  assert.match(loaderSrc, />\s*返回\s*<\/Button>/, "DeferredPageHost 有 onBack 时须渲染「返回」按钮");
+
+  // 2b) 真实执行 DeferredPageHost 状态流：loading -> 失败1次显示「重试」+「返回」+通知 -> 连续失败3次切「刷新页面」并触发 reloadPage -> 点击「返回」触发 onBack
+  {
+    const toastMessages = [];
+    const windowListeners = new Map();
+    const origWindow = globalThis.window;
+    globalThis.window = {
+      addEventListener(type, fn) {
+        if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+        windowListeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        windowListeners.get(type)?.delete(fn);
+      },
+    };
+    try {
+      let stateSlot;
+      const refs = [];
+      let refIdx = 0;
+      const effects = [];
+      const hostScope = {
+        Button: props => ({ type: "Button", props }),
+        showToast: msg => toastMessages.push(msg),
+        Component: class {},
+        useCallback: fn => fn,
+        useEffect: fn => effects.push(fn),
+        useMemo: fn => fn(),
+        useRef: v => {
+          if (refIdx >= refs.length) refs.push({ current: v });
+          return refs[refIdx++];
+        },
+        useState: init => {
+          if (stateSlot === undefined) stateSlot = typeof init === "function" ? init() : init;
+          return [
+            stateSlot,
+            next => {
+              stateSlot = typeof next === "function" ? next(stateSlot) : next;
+            },
+          ];
+        },
+        __h: (type, props, ...children) => ({ type, props: { ...(props || {}), children } }),
+        __Frag: "Fragment",
+      };
+      const { exports: hostMod } = await loadTsxModuleInNode("apps/elves-workspace/src/workspace/lazyModuleLoader.tsx", hostScope, [
+        "createDeferredModuleLoaderRegistry",
+        "DeferredPageHost",
+      ]);
+      const reg = hostMod.createDeferredModuleLoaderRegistry({ getLocation: () => null });
+      let attempts = 0;
+      let reloads = 0;
+      let backs = 0;
+      const props = {
+        cacheKey: "settings-ui-flow",
+        registry: reg,
+        loadModule: async retry => {
+          attempts += 1;
+          throw new Error(`chunk failed ${retry}`);
+        },
+        renderModule: () => ({ type: "Loaded" }),
+        onBack: () => {
+          backs += 1;
+        },
+        reloadPage: () => {
+          reloads += 1;
+        },
+      };
+      const renderOnce = () => {
+        refIdx = 0;
+        effects.length = 0;
+        const tree = hostMod.DeferredPageHost(props);
+        for (const eff of effects) eff();
+        return tree;
+      };
+      const findNodes = (node, pred, out = []) => {
+        if (!node || typeof node !== "object") return out;
+        if (Array.isArray(node)) {
+          for (const item of node) findNodes(item, pred, out);
+          return out;
+        }
+        if (pred(node)) out.push(node);
+        if (node.props?.children !== undefined) findNodes(node.props.children, pred, out);
+        return out;
+      };
+
+      // 首次挂载：处于 loading，window 已注册 keydown 与 elves-native-back
+      const loadingTree = renderOnce();
+      assert.equal(loadingTree.props.role, "status");
+      assert.ok((windowListeners.get("keydown")?.size ?? 0) >= 1, "加载期间须注册 keydown Escape 监听");
+      assert.ok((windowListeners.get("elves-native-back")?.size ?? 0) >= 1, "加载期间须注册 elves-native-back 监听");
+
+      // 等待第 1 次失败完成
+      await new Promise(r => setTimeout(r, 0));
+      const err1 = renderOnce();
+      assert.equal(err1.props.role, "alert");
+      assert.equal(err1.props["data-exhausted"], "false");
+      assert.equal(toastMessages.at(-1), "chunk failed 0");
+      const buttons1 = findNodes(err1, n => typeof n.type === "function" && n.props?.type === "button");
+      assert.deepEqual(
+        buttons1.map(b => b.props.children.join("")),
+        ["重试", "返回"],
+      );
+
+      // 点击「返回」触发 onBack
+      buttons1[1].props.onClick();
+      assert.equal(backs, 1);
+
+      // 点击「重试」触发第 2 次、第 3 次失败
+      buttons1[0].props.onClick();
+      await new Promise(r => setTimeout(r, 0));
+      const err2 = renderOnce();
+      assert.equal(err2.props["data-exhausted"], "false");
+      const buttons2 = findNodes(err2, n => typeof n.type === "function" && n.props?.type === "button");
+      buttons2[0].props.onClick();
+      await new Promise(r => setTimeout(r, 0));
+
+      const err3 = renderOnce();
+      assert.equal(err3.props["data-exhausted"], "true");
+      assert.equal(toastMessages.at(-1), "页面模块多次加载失败，请刷新页面后重试。");
+      const buttons3 = findNodes(err3, n => typeof n.type === "function" && n.props?.type === "button");
+      assert.deepEqual(
+        buttons3.map(b => b.props.children.join("")),
+        ["刷新页面", "返回"],
+      );
+      assert.equal(attempts, 3);
+
+      // 达上限后点击「刷新页面」调用 reloadPage，不再触发 loadModule
+      buttons3[0].props.onClick();
+      assert.equal(reloads, 1);
+      assert.equal(attempts, 3);
+    } finally {
+      globalThis.window = origWindow;
+    }
+  }
+
+  assert.doesNotMatch(appSrc, /\blazy\(\(\)\s*=>\s*import\("\.\.\/pages\/remote-access\/index"\)/, "WorkspaceApp 不得再用裸 React.lazy 加载远程会话页");
+  assert.doesNotMatch(appSrc, /\blazy\(\(\)\s*=>\s*preloadSettingsModule\(/, "WorkspaceApp 不得再用裸 React.lazy 加载设置页");
+  assert.match(appSrc, /<DeferredPageHost[\s\S]{0,400}cacheKey="remote-access"/, "WorkspaceApp 远程会话页须经 DeferredPageHost 加载");
+  assert.match(appSrc, /<DeferredPageHost[\s\S]{0,400}cacheKey="settings"/, "WorkspaceApp 设置页须经 DeferredPageHost 加载");
+
+  assert.doesNotMatch(loginSrc, /\blazy\(\(\)\s*=>\s*import\("\.\.\/pages\/settings\/index"\)/, "LoginScreen 不得再用裸 React.lazy 加载离线设置页");
+  assert.match(loginSrc, /<DeferredPageHost[\s\S]{0,400}cacheKey="settings"/, "LoginScreen 离线设置页须经 DeferredPageHost 加载并透传 onBack");
+
+  assert.doesNotMatch(registrySrc, /\blazy\(\(\)\s*=>\s*import\("\.\.\/pages\/remote-access\/index"\)/, "registry.tsx 不得再用裸 React.lazy 注册远程会话页");
+  assert.doesNotMatch(registrySrc, /\blazy\(\(\)\s*=>\s*import\("\.\.\/pages\/settings\/index"\)/, "registry.tsx 不得再用裸 React.lazy 注册设置页");
+  assert.match(registrySrc, /createDeferredLazyComponent\([\s\S]{0,200}"remote-access"/, "registry.tsx 远程会话页须经 createDeferredLazyComponent 注册");
+  assert.match(registrySrc, /createDeferredLazyComponent\([\s\S]{0,200}"settings"/, "registry.tsx 设置页须经 createDeferredLazyComponent 注册");
+});
+
+/* ============================================================================
+ * LPK-regression-tails-01：LP-0661（分支 2 尾项）与 LP-0682（分支 4 尾项）
+ * ========================================================================== */
+
+test("[LP-0661] 访问密钥保存按钮输入期不因格式校验禁用，executeSaveKey 对空或非法输入弹 Toast 拦截且合法输入 trim 后保存", async () => {
+  const h = (type, props, ...children) => ({ type, props: { ...(props ?? {}), children } });
+  const Button = props => ({ type: "Button", props });
+  const Icon = props => ({ type: "Icon", props });
+  const SecretActionInput = props => ({ type: "SecretActionInput", props });
+
+  const { exports: cardExports } = await loadTsxModuleInNode(
+    "apps/elves-workspace/src/pages/remote-access/AuthorizedDevicesCard.tsx",
+    {
+      __h: h,
+      __Frag: "Frag",
+      Button,
+      Icon,
+      SecretActionInput,
+      formatRemoteDateTime,
+      validateAccessKey,
+      REMOTE_FIELD_ERROR_CLASS: "err-cls",
+      REMOTE_FIELD_HINT_CLASS: "hint-cls",
+      REMOTE_FIELD_LABEL_CLASS: "label-cls",
+      REMOTE_SECTION_CLASS: "sec-cls",
+    },
+    ["AuthorizedDevicesCard"],
+  );
+
+  const walk = (node, pred, out = []) => {
+    if (!node || typeof node !== "object") return out;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, pred, out);
+      return out;
+    }
+    if (pred(node)) out.push(node);
+    if (node.props?.children !== undefined) walk(node.props.children, pred, out);
+    return out;
+  };
+
+  const baseProps = {
+    credentials: { status: "ok", accessKeyConfigured: true, key: "ExistingKey123" },
+    loginLocked: false,
+    keyValue: "short",
+    keyDirty: true,
+    keyVisible: false,
+    devices: [],
+    busy: false,
+    activeAction: "",
+    onKeyValueChange: () => {},
+    onKeyVisibleChange: () => {},
+    onCopyKey: () => {},
+    onRequestGenerateKey: () => {},
+    onRequestSaveKey: () => {},
+    onRequestRevokeDevice: () => {},
+  };
+
+  // 分支 1：非空且 dirty、但格式不符 8–64 位 ASCII 时，保存按钮保持可点击，输入期不置红错
+  const invalidInputTree = cardExports.AuthorizedDevicesCard(baseProps);
+  const saveBtnInvalid = walk(invalidInputTree, n => n.type === Button && n.props?.["aria-label"] === "保存访问密钥")[0];
+  assert.ok(saveBtnInvalid, "必须渲染「保存访问密钥」按钮");
+  assert.equal(saveBtnInvalid.props.disabled, false, "输入期格式不符时不得提前禁用「保存」按钮（对齐 remote-access.js:1575）");
+  const secretInput = walk(invalidInputTree, n => n.type === SecretActionInput)[0];
+  assert.equal(Boolean(secretInput?.props?.invalid), false, "输入期不得标红 SecretActionInput");
+  const hintParagraphs = walk(invalidInputTree, n => n.type === "p" && n.props?.className === "hint-cls");
+  assert.ok(
+    hintParagraphs.some(p => String(p.props.children.join("")).includes("8–64 位非空格 ASCII 字符；保存后以明文存于本机。")),
+    "下方提示须保持静态说明文案而非输入期行内错误",
+  );
+
+  // 分支 2：空输入/纯空白或未编辑时，保存按钮禁用
+  const emptyTree = cardExports.AuthorizedDevicesCard({ ...baseProps, keyValue: "   ", keyDirty: true });
+  const saveBtnEmpty = walk(emptyTree, n => n.type === Button && n.props?.["aria-label"] === "保存访问密钥")[0];
+  assert.equal(saveBtnEmpty.props.disabled, true, "空/纯空白输入时「保存」按钮须禁用");
+  const cleanTree = cardExports.AuthorizedDevicesCard({ ...baseProps, keyValue: "ValidKey1234", keyDirty: false });
+  const saveBtnClean = walk(cleanTree, n => n.type === Button && n.props?.["aria-label"] === "保存访问密钥")[0];
+  assert.equal(saveBtnClean.props.disabled, true, "未编辑（!keyDirty）时「保存」按钮须禁用");
+
+  // 分支 3 & 4：useRemoteAccessActions.executeSaveKey 拦截空/非法输入并弹 Toast，合法输入 trim 后提交
+  const toasts = [];
+  const setKeyCalls = [];
+  const { exports: actionsExports } = await loadTsxModuleInNode(
+    "apps/elves-workspace/src/pages/remote-access/useRemoteAccessActions.ts",
+    {
+      __h: h,
+      __Frag: "Frag",
+      showToast: (msg, opts) => toasts.push({ msg, opts }),
+      useCallback: fn => fn,
+      REMOTE_ACCESS_DESKTOP_ONLY_MESSAGE: "仅限本机",
+      isRemoteAccessPermissionError: () => false,
+      isZrokEmail: () => false,
+      isZrokToken: () => false,
+      normalizeFrpConfig: v => v,
+      validateAccessKey,
+      validateFixedTunnelName: () => null,
+      validateFrpSaveInput: () => null,
+      validateRemoteAccessSettings: () => null,
+      formatRemoteActionError: err => (err instanceof Error ? err.message : String(err)),
+    },
+    ["useRemoteAccessActions"],
+  );
+
+  const mockState = {
+    refs: {
+      mountedRef: { current: true },
+      abortControllerRef: { current: null },
+      loginLockRevisionRef: { current: 0 },
+      loadedKeyValueRef: { current: "" },
+      keyDirtyRef: { current: true },
+    },
+    settings: {},
+    credentials: { status: "ok", accessKeyConfigured: true },
+    loginLocked: false,
+    setBusy: () => {},
+    setActiveAction: () => {},
+    setPermissionDenied: () => {},
+    setPermissionMessage: () => {},
+    setKeyDirty: () => {},
+    setKeyValue: () => {},
+    setKeyVisible: () => {},
+    setCredentials: () => {},
+    setLoginLocked: () => {},
+    refresh: async () => {},
+  };
+  const actions = actionsExports.useRemoteAccessActions({
+    adapter: {
+      setKey: async key => {
+        setKeyCalls.push(key);
+        return { status: "ok", key, loginLocked: false };
+      },
+    },
+    state: mockState,
+  });
+
+  for (const badKey of ["", "   ", "short", "has space!", "中文访问密钥1234"]) {
+    await actions.executeSaveKey(badKey);
+  }
+  assert.equal(setKeyCalls.length, 0, "空输入或不符合 8–64 位非空格 ASCII 的密钥不得发起 setKey 请求");
+  assert.equal(toasts.length, 5, "每次非法保存尝试都必须弹出错误 Toast");
+  for (const t of toasts) {
+    assert.equal(t.msg, "密钥需为 8–64 个非空格 ASCII 字符。", "非法访问密钥保存提示文案须与 6072e9be6 一致");
+    assert.equal(t.opts?.variant, "danger");
+  }
+
+  await actions.executeSaveKey("  ValidKey1234  ");
+  assert.deepEqual(setKeyCalls, ["ValidKey1234"], "合法访问密钥须 trim 后提交 setKey");
+});
+
+test("[LP-0682] PC 侧边新建终态未知解除锁定按钮具备完整 aria-label 并触发 onConfirmClear", async () => {
+  const h = (type, props, ...children) => ({ type, props: { ...(props ?? {}), children } });
+  const Button = props => ({ type: "Button", props });
+  const Icon = props => ({ type: "Icon", props });
+  const Spinner = props => ({ type: "Spinner", props });
+  const StateBlock = props => ({ type: "StateBlock", props });
+  const StateStage = props => ({ type: "StateStage", props });
+  const noop = () => null;
+
+  const { exports: viewExports } = await loadTsxModuleInNode(
+    "apps/elves-workspace/src/workspace/reader/ReaderExtensionViews.tsx",
+    {
+      __h: h,
+      __Frag: "Frag",
+      Badge: noop,
+      Button,
+      Icon,
+      Segmented: noop,
+      SkeletonBox: noop,
+      SkeletonLine: noop,
+      Spinner,
+      StateBlock,
+      StateStage,
+      cn: (...parts) => parts.filter(Boolean).join(" "),
+      copyClipboardText: async () => true,
+      useEffect: () => {},
+      useMemo: fn => fn(),
+      useRef: v => ({ current: v }),
+      useState: v => [v, () => {}],
+      formatDateTime: () => "",
+      SubagentAvatarIcon: noop,
+      resolveReaderTaskViewActions: () => ({}),
+      computeLiveElapsedMs: () => 0,
+      formatSubagentStatusText: () => "",
+      resolveSideThreadStatusBadge: () => null,
+      sortSubagentsByRecent: arr => arr,
+      formatDurationCompact: () => "",
+    },
+    ["SideCreationStatusView"],
+  );
+
+  const findStateBlock = tree => {
+    const queue = [tree];
+    while (queue.length > 0) {
+      const node = queue.shift();
+      if (!node || typeof node !== "object") continue;
+      if (node.type === StateBlock) return node;
+      if (Array.isArray(node.props?.children)) queue.push(...node.props.children);
+    }
+    return null;
+  };
+
+  // 分支 1：终态未知时渲染「已核对，解除锁定」按钮，携带精确 aria-label 并触发 onConfirmClear(requestId)
+  const cleared = [];
+  const terminalTree = viewExports.SideCreationStatusView({
+    tab: {
+      id: "side-creation:req-pc-1",
+      kind: "side-creation",
+      sideCreationData: { requestId: "req-pc-1", unknown: true, terminalUnknown: true, message: "" },
+    },
+    onConfirmClear: requestId => cleared.push(requestId),
+  });
+  const terminalBlock = findStateBlock(terminalTree);
+  assert.ok(terminalBlock, "SideCreationStatusView 必须渲染 StateBlock");
+  const unlockBtn = terminalBlock.props.actions;
+  assert.ok(unlockBtn && unlockBtn.type === Button, "终态未知必须渲染解除锁定按钮");
+  assert.equal(unlockBtn.props.children.join(""), "已核对，解除锁定");
+  assert.equal(
+    unlockBtn.props["aria-label"],
+    "确认已核对关联会话列表并解除新建锁定",
+    "PC 解除锁定按钮 aria-label 须与 6072e9be6（related.js:928 / reader-tabs.js:45）一致",
+  );
+  unlockBtn.props.onClick();
+  assert.deepEqual(cleared, ["req-pc-1"], "点击解除锁定按钮必须回传原 requestId");
+
+  // 分支 2：非终态未知与创建中不渲染解除锁定按钮
+  const nonTerminalBlock = findStateBlock(
+    viewExports.SideCreationStatusView({
+      tab: { id: "side-creation:req-pc-2", kind: "side-creation", sideCreationData: { requestId: "req-pc-2", unknown: true, terminalUnknown: false } },
+      onConfirmClear: () => {},
+    }),
+  );
+  assert.equal(nonTerminalBlock?.props.actions, undefined, "非终态未知不得提前显示解除锁定按钮");
+
+  const pendingBlock = findStateBlock(
+    viewExports.SideCreationStatusView({
+      tab: { id: "side-creation:req-pc-3", kind: "side-creation", sideCreationData: { requestId: "req-pc-3", unknown: false, terminalUnknown: false } },
+      onConfirmClear: () => {},
+    }),
+  );
+  assert.equal(pendingBlock?.props.actions, undefined, "创建中状态不得显示解除锁定按钮");
+});
+
+// 旧用例：temp/logic-parity/ref/scripts/harness-ui-state/04-permissions-composer-theme.case.mjs:6505（光照滑块仅在自动主题下显示，5至40可保存并在切换模式后保留）
+test("[LP-0428] 外观页光照阈值初始同步已缓存环境光读数、Android/PC 平台分流、滑块边界与系统主题/高对比度/背景图监听", async () => {
+  const themeMod = await import(pathToFileURL(path.join(REPO_ROOT, "assets/harness/features/appearance/theme.js")).href);
+  const applyMod = await import(pathToFileURL(path.join(REPO_ROOT, "assets/harness/features/appearance/apply.js")).href);
+  const bridgeMod = await importWorkspaceModule("apps/elves-workspace/src/pages/settings/runtimeBridge.ts");
+  const modelMod = await importWorkspaceModule("apps/elves-workspace/src/pages/settings/model/appearanceModel.ts");
+
+  // 1) apply.js 桥接与 runtimeBridge 均须暴露 getAmbientLightStatus，实时读取 theme.js 缓存的 ambientLightStatus
+  const runtimeBridge = applyMod.createAppearanceRuntimeBridge();
+  assert.equal(typeof runtimeBridge.getAmbientLightStatus, "function", "createAppearanceRuntimeBridge 必须暴露 getAmbientLightStatus");
+  const noopBridge = bridgeMod.createNoopSettingsRuntimeBridge();
+  assert.equal(typeof noopBridge.appearance.getAmbientLightStatus, "function", "createNoopSettingsRuntimeBridge 必须提供 getAmbientLightStatus");
+  assert.deepEqual(noopBridge.appearance.getAmbientLightStatus(), { supported: false, lux: null });
+
+  const prevAmbient = { ...themeMod.ambientLightStatus };
+  try {
+    themeMod.setAmbientLightStatus({ supported: true, lux: 26.544523, sampleAgeMs: 120 });
+    assert.deepEqual(runtimeBridge.getAmbientLightStatus(), { supported: true, lux: 26.544523, sampleAgeMs: 120 });
+  } finally {
+    themeMod.setAmbientLightStatus(prevAmbient);
+  }
+
+  // 2) ThemeModeCards：Android 自动模式首次渲染立即读取已缓存环境光读数（不再先闪显 "-- lux"），并响应后续推送与滑块拖动
+  let stateSlot = null;
+  let effectCleanup = null;
+  const SettingRowStub = props => ({ type: "SettingRow", props });
+  const SettingsCardStub = props => ({ type: "SettingsCard", props });
+  const { exports: themeCardsMod } = await loadTsxModuleInNode(
+    "apps/elves-workspace/src/pages/settings/appearance/ThemeModeCards.tsx",
+    {
+      cn: (...a) => a.filter(Boolean).join(" "),
+      useState: initial => {
+        if (stateSlot === null) {
+          stateSlot = typeof initial === "function" ? initial() : initial;
+        }
+        return [
+          stateSlot,
+          next => {
+            stateSlot = typeof next === "function" ? next(stateSlot) : next;
+          },
+        ];
+      },
+      useEffect: fn => {
+        effectCleanup?.();
+        effectCleanup = fn() || null;
+      },
+      APPEARANCE_BOUNDS: modelMod.APPEARANCE_BOUNDS,
+      clampAutomaticThemeLightLux: modelMod.clampAutomaticThemeLightLux,
+      SettingRow: SettingRowStub,
+      SettingsCard: SettingsCardStub,
+      __h: (type, props, ...children) => ({ type, props: { ...(props || {}), children } }),
+      __Frag: "Fragment",
+    },
+    ["ThemeModeCards"],
+  );
+
+  const findNodes = (root, predicate, acc = []) => {
+    if (!root || typeof root !== "object") return acc;
+    if (predicate(root)) acc.push(root);
+    const children = root.props?.children;
+    if (Array.isArray(children)) {
+      for (const child of children) findNodes(child, predicate, acc);
+    } else if (children && typeof children === "object") {
+      findNodes(children, predicate, acc);
+    }
+    if (root.props?.control && typeof root.props.control === "object") {
+      findNodes(root.props.control, predicate, acc);
+    }
+    return acc;
+  };
+
+  let ambientCache = { supported: true, lux: 26.544523 };
+  let ambientListener = null;
+  let updatedCount = 0;
+  const androidBridge = bridgeMod.createNoopSettingsRuntimeBridge({
+    platform: { isAndroidContainer: true },
+    appearance: {
+      getAmbientLightStatus: () => ({ ...ambientCache }),
+      subscribeAndroidAmbientLight: listener => {
+        ambientListener = listener;
+        return () => {
+          if (ambientListener === listener) ambientListener = null;
+        };
+      },
+    },
+  });
+  androidBridge.appearance.setAppearanceThemeMode("auto");
+  androidBridge.appearance.setAutomaticThemeLightLux(10);
+
+  // 2a) Android 自动模式打开外观页：首次渲染立即读到 26.54 lux，不闪显 "-- lux"
+  stateSlot = null;
+  const renderAndroid = () =>
+    themeCardsMod.ThemeModeCards({
+      bridge: androidBridge,
+      appearanceState: androidBridge.appearance.getState(),
+      onAppearanceUpdated: () => {
+        updatedCount += 1;
+      },
+    });
+  let tree = renderAndroid();
+  let rows = findNodes(tree, n => n.type === SettingRowStub);
+  assert.equal(rows.length, 2, "Android 自动模式必须渲染主题模式行与光照阈值行");
+  let luxRow = rows[1];
+  assert.equal(luxRow.props.title, "光照阈值");
+  assert.equal(luxRow.props.description, "光线达到此数值后切换为浅色，当前 26.54 lux", "首次挂载须直接展示缓存光照，不得先闪显 -- lux");
+  const rangeInput = findNodes(luxRow, n => n.type === "input")[0];
+  const outputNode = findNodes(luxRow, n => n.type === "output")[0];
+  assert.equal(rangeInput.props.id, "appearance-auto-light-lux");
+  assert.equal(rangeInput.props.min, 5);
+  assert.equal(rangeInput.props.max, 40);
+  assert.equal(rangeInput.props.step, 1);
+  assert.equal(rangeInput.props.value, 10);
+  assert.equal(rangeInput.props["aria-label"], "切换浅色的光照阈值");
+  assert.equal(rangeInput.props.style["--range-fill"], `${(5 / 35) * 100}%`);
+  assert.equal(outputNode.props.htmlFor, "appearance-auto-light-lux");
+  assert.equal(outputNode.props.children.join(""), "10 lux");
+
+  // 2b) 传感器实时读数格式化（两位小数 / 0 / null 不伪装 0 lux）且不覆盖滑块阈值
+  for (const [lux, displayed] of [
+    [26.544523, "26.54"],
+    [79.308532, "79.31"],
+    [0, "0"],
+    [null, "--"],
+  ]) {
+    ambientCache = { supported: lux !== null, lux };
+    ambientListener?.({ supported: lux !== null, lux });
+    tree = renderAndroid();
+    luxRow = findNodes(tree, n => n.type === SettingRowStub)[1];
+    assert.equal(luxRow.props.description, `光线达到此数值后切换为浅色，当前 ${displayed} lux`);
+    assert.equal(findNodes(luxRow, n => n.type === "input")[0].props.value, 10, "实时光照不能覆盖设置的切换阈值");
+  }
+
+  // 2c) 拖动滑块至边界 5 / 40 并验证手动模式隐藏后切回自动保留阈值
+  for (const value of [5, 40]) {
+    const inputNow = findNodes(renderAndroid(), n => n.type === "input")[0];
+    inputNow.props.onChange({ target: { value: String(value) } });
+    tree = renderAndroid();
+    luxRow = findNodes(tree, n => n.type === SettingRowStub)[1];
+    const nextInput = findNodes(luxRow, n => n.type === "input")[0];
+    const nextOutput = findNodes(luxRow, n => n.type === "output")[0];
+    assert.equal(nextOutput.props.children.join(""), `${value} lux`);
+    assert.equal(androidBridge.appearance.currentAutomaticThemeLightLux(), value);
+    assert.equal(nextInput.props.style["--range-fill"], value === 5 ? "0%" : "100%");
+  }
+  assert.ok(updatedCount >= 2);
+  androidBridge.appearance.setAppearanceThemeMode("manual", { theme: "dark" });
+  assert.equal(findNodes(renderAndroid(), n => n.type === SettingRowStub).length, 1, "手动模式必须隐藏光照阈值行");
+  assert.equal(androidBridge.appearance.currentAutomaticThemeLightLux(), 40, "切换手动模式后必须保留光照阈值");
+  androidBridge.appearance.setAppearanceThemeMode("auto");
+  assert.equal(findNodes(renderAndroid(), n => n.type === "input")[0].props.value, 40, "切回自动模式必须恢复保存的阈值");
+
+  // 2d) 非 Android 端（桌面 / 手机网页 / Windows 客户端）自动模式下不挂载光照阈值行
+  stateSlot = null;
+  let nonAndroidSubscribed = false;
+  const pcBridge = bridgeMod.createNoopSettingsRuntimeBridge({
+    platform: { isAndroidContainer: false, isDesktopClient: true },
+    appearance: {
+      getAmbientLightStatus: () => ({ supported: true, lux: 33 }),
+      subscribeAndroidAmbientLight: () => {
+        nonAndroidSubscribed = true;
+        return () => {};
+      },
+    },
+  });
+  pcBridge.appearance.setAppearanceThemeMode("auto");
+  const pcTree = themeCardsMod.ThemeModeCards({
+    bridge: pcBridge,
+    appearanceState: pcBridge.appearance.getState(),
+    onAppearanceUpdated: () => {},
+  });
+  assert.equal(findNodes(pcTree, n => n.type === SettingRowStub).length, 1, "非 Android 端即使自动模式也不得挂载光照阈值行");
+  assert.equal(nonAndroidSubscribed, false, "非 Android 端不得订阅 Android 环境光传感器");
+  effectCleanup?.();
+
+  // 3) apply.js 保留远程背景图片 load 同步、系统主题与高对比度 prefers-contrast: more 监听
+  const applySrc = readFileSync(path.join(REPO_ROOT, "assets/harness/features/appearance/apply.js"), "utf8");
+  assert.match(applySrc, /image\.addEventListener\("load",\s*\(\)\s*=>\s*syncCurrentAndroidSystemBars\(\)\)/, "背景图 load 事件须重新同步 Android 系统栏");
+  assert.match(applySrc, /matchMedia\("\(prefers-color-scheme: dark\)"\)/, "非 Android 自动主题须监听 prefers-color-scheme");
+  assert.match(applySrc, /addEventListener\("elves-system-theme-change"/, "桌面客户端须额外监听 elves-system-theme-change");
+  assert.match(applySrc, /matchMedia\("\(prefers-contrast: more\)"\)/, "全端须监听 prefers-contrast: more 自动重应用主题");
+});
+
+// 旧用例：temp/logic-parity/ref/scripts/harness-ui-state/13-context-menu-live-store.case.mjs:2275-2481（方案 B 统一右键与复制菜单）
+test("[LP-0831] 全局文本右键菜单、#prompt 富文本剪切/复制/粘贴/全选钩子、剪贴板图片/CF_HDROP 粘贴与 WorkspaceApp getQuoteAction", async () => {
+  const clipboardMod = await importWorkspaceModule("packages/elves-ui/src/lib/clipboard.ts");
+  const contextMenuUtilsMod = await importWorkspaceModule("packages/elves-ui/src/components/contextMenuUtils.ts");
+  const { exports: textMenuMod } = await loadTsxModuleInNode(
+    "packages/elves-ui/src/components/TextContextMenu.tsx",
+    {
+      useEffect: () => {},
+      useState: v => [typeof v === "function" ? v() : v, () => {}],
+      createRoot: () => ({ render() {}, unmount() {} }),
+      copyImage: clipboardMod.copyImage,
+      copyRichContent: clipboardMod.copyRichContent,
+      copyText: clipboardMod.copyText,
+      readClipboardText: clipboardMod.readClipboardText,
+      serializeRichSkillSelection: clipboardMod.serializeRichSkillSelection,
+      Icon: props => ({ type: "Icon", props }),
+      showToast: () => {},
+      ContextMenu: props => ({ type: "ContextMenu", props }),
+      COMPACT_CONTEXT_MENU_MIN_WIDTH: contextMenuUtilsMod.COMPACT_CONTEXT_MENU_MIN_WIDTH,
+      platformContextShortcuts: contextMenuUtilsMod.platformContextShortcuts,
+      shouldYieldToNativeTouchMenu: contextMenuUtilsMod.shouldYieldToNativeTouchMenu,
+      __h: (type, props, ...children) => ({ type, props: { ...(props || {}), children } }),
+      __Frag: "Fragment",
+    },
+    ["installTextContextMenu"],
+  );
+  const pmBridgeMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/prosemirrorPromptBridge.ts");
+  const composerAttachmentsMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerAttachments.ts");
+  const composerAutocompleteMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerAutocompleteModel.ts");
+  const composerFileMentionsMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerFileMentions.ts");
+  const localInputsBridgeMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/localInputsBridge.ts");
+  const composerRulesMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/composer/composer-rules.ts");
+  const { exports: handlersMod } = await loadTsxModuleInNode(
+    "apps/elves-workspace/src/workspace/conversation/usePromptComposerHandlers.ts",
+    {
+      showToast: () => {},
+      readClipboardContent: clipboardMod.readClipboardContent,
+      useCallback: fn => fn,
+      useEffect: () => {},
+      useId: () => "uid",
+      useMemo: fn => fn(),
+      useRef: v => ({ current: v }),
+      useState: v => [typeof v === "function" ? v() : v, () => {}],
+      evaluateSlashSuppression: composerRulesMod.evaluateSlashSuppression,
+      parsePastedCodexSkills: composerRulesMod.parsePastedCodexSkills,
+      parsePastedInlineMentionsFromHtml: composerRulesMod.parsePastedInlineMentionsFromHtml,
+      recordSlashSuppression: composerRulesMod.recordSlashSuppression,
+      useStagedImageAutoInline: () => "",
+      buildFlattenedAutocompleteEntries: () => ({ flat: [] }),
+      getAutocompleteOptionId: composerFileMentionsMod.getAutocompleteOptionId,
+      captureDropAttachmentsSync: composerAttachmentsMod.captureDropAttachmentsSync,
+      classifyLocalInputsBatch: composerAttachmentsMod.classifyLocalInputsBatch,
+      dispatchDropAttachments: composerAttachmentsMod.dispatchDropAttachments,
+      foldPastedTextAsync: composerAttachmentsMod.foldPastedTextAsync,
+      hasTransferFiles: composerAttachmentsMod.hasTransferFiles,
+      readImageFilesBatch: composerAttachmentsMod.readImageFilesBatch,
+      applyInlineTriggerReplacement: composerAutocompleteMod.applyInlineTriggerReplacement,
+      buildEscapedMenuSuppressionEntry: composerAutocompleteMod.buildEscapedMenuSuppressionEntry,
+      evaluateEscapedMenuSuppression: composerAutocompleteMod.evaluateEscapedMenuSuppression,
+      readAtQuery: composerAutocompleteMod.readAtQuery,
+      readSlashQuery: composerAutocompleteMod.readSlashQuery,
+      MAX_FILE_MENTIONS: composerFileMentionsMod.MAX_FILE_MENTIONS,
+      MAX_INLINE_QUOTES: composerFileMentionsMod.MAX_INLINE_QUOTES,
+      formatFileMentionToken: composerFileMentionsMod.formatFileMentionToken,
+      getDesktopLocalInputsBridge: localInputsBridgeMod.getDesktopLocalInputsBridge,
+      isImageInputFile: localInputsBridgeMod.isImageInputFile,
+      pickDesktopLocalInputs: localInputsBridgeMod.pickDesktopLocalInputs,
+      getMountedProseMirrorRuntime: pmBridgeMod.getMountedProseMirrorRuntime,
+      __h: (type, props, ...children) => ({ type, props: { ...(props || {}), children } }),
+      __Frag: "Fragment",
+    },
+    ["createLocalPasteCoordinator"],
+  );
+
+  const origWindow = globalThis.window;
+  const origDocument = globalThis.document;
+  const origNavigator = globalThis.navigator;
+  const origEvent = globalThis.Event;
+  const origInputEvent = globalThis.InputEvent;
+  const origClipboardItem = globalThis.ClipboardItem;
+  const origFileReader = globalThis.FileReader;
+  const origCreateImageBitmap = globalThis.createImageBitmap;
+
+  const setGlobalProp = (name, value) => {
+    Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
+  };
+
+  try {
+    // Part A：迁移旧用例 13-context-menu-live-store.case.mjs:2275-2481 至 @elves/ui installTextContextMenu
+    const listeners = new Map();
+    const fakeRoot = {
+      addEventListener: (type, fn) => listeners.set(type, fn),
+      removeEventListener: type => listeners.delete(type),
+    };
+    const notices = [];
+    const copiedTexts = [];
+    let desktopFlag = true;
+    let androidFlag = false;
+    let platformName = "Win32";
+    let clipboardCopyOk = true;
+    let clipboardReadText = "line1\r\nline2";
+    let clipboardReadReject = false;
+    let selectionState = null;
+    let openedMenu = null;
+    let closedCount = 0;
+    let quoteActionResult = null;
+
+    class FakeEvent {
+      constructor(type, init = {}) {
+        this.type = type;
+        this.bubbles = Boolean(init.bubbles);
+      }
+    }
+    class FakeInputEvent extends FakeEvent {
+      constructor(type, init = {}) {
+        super(type, init);
+        this.inputType = init.inputType || "";
+      }
+    }
+
+    setGlobalProp("Event", FakeEvent);
+    setGlobalProp("InputEvent", FakeInputEvent);
+    setGlobalProp("navigator", {
+      get platform() {
+        return platformName;
+      },
+      userAgent: "",
+      clipboard: {
+        writeText: async text => {
+          if (!clipboardCopyOk) throw new Error("copy blocked");
+          copiedTexts.push(text);
+        },
+        readText: async () => {
+          if (clipboardReadReject) throw new Error("read denied");
+          return clipboardReadText;
+        },
+      },
+    });
+    setGlobalProp("document", {
+      body: { append() {} },
+      documentElement: { dataset: {} },
+      dispatchEvent() {},
+      execCommand: () => false,
+    });
+    setGlobalProp("window", {
+      getSelection: () => selectionState,
+      matchMedia: () => ({ matches: false }),
+      innerWidth: 1280,
+      innerHeight: 800,
+    });
+
+    const disposeMenu = textMenuMod.installTextContextMenu({
+      root: fakeRoot,
+      isDesktopClient: () => desktopFlag,
+      isAndroidContainer: () => androidFlag,
+      getQuoteAction: ctx => (typeof quoteActionResult === "function" ? quoteActionResult(ctx) : quoteActionResult),
+      notify: (msg, isError) => notices.push({ msg, isError }),
+      onOpenMenu: req => {
+        openedMenu = req;
+      },
+      onCloseMenu: () => {
+        openedMenu = null;
+        closedCount += 1;
+      },
+    });
+
+    const dispatchContext = event => {
+      openedMenu = null;
+      const ev = {
+        defaultPrevented: false,
+        clientX: 120,
+        clientY: 80,
+        pointerType: "mouse",
+        button: 2,
+        preventDefault() {
+          this.defaultPrevented = true;
+        },
+        ...event,
+      };
+      listeners.get("contextmenu")(ev);
+      return ev;
+    };
+
+    // A1) 正文选区命中坐标弹出方案 B「引用到输入框」+「复制 Ctrl+C」，未命中空白关闭旧弹层且桌面端屏蔽原生菜单
+    const paragraph = {
+      nodeType: 1,
+      tagName: "P",
+      isConnected: true,
+      closest: () => null,
+      getBoundingClientRect: () => ({ left: 100, top: 60, right: 400, bottom: 100, width: 300, height: 40 }),
+    };
+    selectionState = {
+      isCollapsed: false,
+      rangeCount: 1,
+      toString: () => "Elves 选中正文",
+      getRangeAt: () => ({
+        commonAncestorContainer: paragraph,
+        startContainer: paragraph,
+        endContainer: paragraph,
+        getClientRects: () => [{ left: 100, top: 70, right: 220, bottom: 92, width: 120, height: 22 }],
+      }),
+    };
+    let quotedTriggered = false;
+    quoteActionResult = {
+      label: "引用到输入框",
+      action: () => {
+        quotedTriggered = true;
+      },
+    };
+    const evSelected = dispatchContext({ target: paragraph, clientX: 150, clientY: 82 });
+    assert.equal(evSelected.defaultPrevented, true);
+    assert.ok(openedMenu, "选区内右键应弹出 HTML 文本操作菜单");
+    assert.equal(openedMenu.minWidth, 112);
+    assert.deepEqual(
+      openedMenu.items.map(o => [o.id, o.label, o.shortcut ?? ""]),
+      [
+        ["quote", "引用到输入框", ""],
+        ["copy", "复制", "Ctrl+C"],
+      ],
+    );
+    openedMenu.items[0].onSelect();
+    assert.equal(quotedTriggered, true, "点击引用菜单项必须执行 getQuoteAction.action");
+    openedMenu.items[1].onSelect();
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(copiedTexts.at(-1), "Elves 选中正文");
+
+    // 空白处右键关闭已有弹层且桌面端屏蔽原生菜单
+    const beforeClose = closedCount;
+    const evBlank = dispatchContext({ target: paragraph, clientX: 500, clientY: 300 });
+    assert.equal(openedMenu, null, "选区外空白处右键不应弹出复制菜单");
+    assert.equal(closedCount, beforeClose + 1, "空白处右键应关闭先前弹层");
+    assert.equal(evBlank.defaultPrevented, true, "桌面端空白处右键须屏蔽原生菜单");
+
+    // A2) 业务已消费、已打开弹层内部、Android、触屏长按均不被接管
+    dispatchContext({ target: paragraph, clientX: 150, clientY: 82, defaultPrevented: true });
+    assert.equal(openedMenu, null, "业务已消费的 contextmenu 不得被全局菜单覆盖");
+    const insidePopupNode = { nodeType: 1, tagName: "BUTTON", closest: sel => (sel.includes(".ui-popup") ? {} : null) };
+    dispatchContext({ target: insidePopupNode, clientX: 150, clientY: 82 });
+    assert.equal(openedMenu, null, "已打开弹层内部不得嵌套打开新菜单");
+    androidFlag = true;
+    const evAndroid = dispatchContext({ target: paragraph, clientX: 150, clientY: 82 });
+    assert.equal(openedMenu, null);
+    assert.equal(evAndroid.defaultPrevented, false, "Android 容器保留系统原生选字菜单");
+    androidFlag = false;
+    const evTouch = dispatchContext({ target: paragraph, clientX: 150, clientY: 82, pointerType: "touch" });
+    assert.equal(openedMenu, null);
+    assert.equal(evTouch.defaultPrevented, false, "触屏长按保留系统原生选字菜单");
+
+    // A3) 普通 <input>：macOS ⌘ 快捷键、复制失败剪切不删词、复制成功剪切删词、单行去换行、全选、密码框禁用、读取失败提示
+    const inputEvents = [];
+    const textInput = {
+      nodeType: 1,
+      tagName: "INPUT",
+      type: "text",
+      value: "hello world",
+      selectionStart: 0,
+      selectionEnd: 5,
+      readOnly: false,
+      disabled: false,
+      isConnected: true,
+      closest(sel) {
+        return sel.includes("input") ? this : null;
+      },
+      getBoundingClientRect: () => ({ left: 20, top: 20, right: 220, bottom: 56, width: 200, height: 36 }),
+      focus() {},
+      setSelectionRange(s, e) {
+        this.selectionStart = s;
+        this.selectionEnd = e;
+      },
+      setRangeText(rep, s, e, mode) {
+        this.value = this.value.slice(0, s) + rep + this.value.slice(e);
+        const pos = mode === "start" ? s : s + rep.length;
+        this.selectionStart = this.selectionEnd = pos;
+      },
+      select() {
+        this.selectionStart = 0;
+        this.selectionEnd = this.value.length;
+      },
+      dispatchEvent(ev) {
+        inputEvents.push(ev);
+      },
+    };
+    platformName = "MacIntel";
+    dispatchContext({ target: textInput, clientX: 60, clientY: 40 });
+    assert.deepEqual(
+      openedMenu.items.map(o => [o.label, o.shortcut, Boolean(o.disabled), Boolean(o.separatorBefore)]),
+      [
+        ["剪切", "⌘X", false, false],
+        ["复制", "⌘C", false, false],
+        ["粘贴", "⌘V", false, false],
+        ["全选", "⌘A", false, true],
+      ],
+    );
+    clipboardCopyOk = false;
+    openedMenu.items[0].onSelect();
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(textInput.value, "hello world", "剪贴板写入失败时剪切必须保留原文本");
+    clipboardCopyOk = true;
+    openedMenu.items[0].onSelect();
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(textInput.value, " world");
+    assert.equal(inputEvents.at(-1).inputType, "deleteByCut");
+    dispatchContext({ target: textInput, clientX: 60, clientY: 40 });
+    openedMenu.items[2].onSelect();
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(textInput.value, "line1line2 world", "单行 input 粘贴应去除换行符");
+    assert.equal(inputEvents.at(-1).inputType, "insertFromPaste");
+    openedMenu.items[3].onSelect();
+    assert.equal(textInput.selectionStart, 0);
+    assert.equal(textInput.selectionEnd, textInput.value.length);
+    textInput.type = "password";
+    platformName = "Win32";
+    dispatchContext({ target: textInput, clientX: 60, clientY: 40 });
+    assert.equal(openedMenu.items[0].disabled, true, "密码框禁止剪切");
+    assert.equal(openedMenu.items[1].disabled, true, "密码框禁止复制");
+    assert.equal(openedMenu.items[2].disabled, false, "密码框允许粘贴");
+    clipboardReadReject = true;
+    openedMenu.items[2].onSelect();
+    await new Promise(r => setTimeout(r, 0));
+    assert.match(notices.at(-1).msg, /Ctrl\+V/);
+    disposeMenu();
+
+    // Part B：#prompt（ProseMirror 宿主）挂载 handleContextMenuCopy / Cut / captureSelectionRange / selectAllContent / setRangeText / focusForContextMenu
+    const richWrites = [];
+    const plainWrites = [];
+    let allowCopy = true;
+    class FakeClipboardItem {
+      constructor(map) {
+        this.map = map;
+        this.types = Object.keys(map);
+      }
+      async getType(type) {
+        return this.map[type];
+      }
+    }
+    setGlobalProp("ClipboardItem", FakeClipboardItem);
+    setGlobalProp("navigator", {
+      platform: "Win32",
+      userAgent: "",
+      clipboard: {
+        write: async items => {
+          if (!allowCopy) throw new Error("write denied");
+          richWrites.push(items);
+        },
+        writeText: async text => {
+          if (!allowCopy) throw new Error("writeText denied");
+          plainWrites.push(text);
+        },
+      },
+    });
+
+    let docText = "hello skill world";
+    let docSkills = [{ name: "demo", path: "/skills/demo/SKILL.md", _offset: 6 }];
+    let selFrom = 1;
+    let selTo = 12;
+    let focusCount = 0;
+    let closeHistoryCount = 0;
+    const dispatchedTrs = [];
+    const createMockDoc = () => ({
+      content: { size: docText.length + 2 },
+      textBetween: (from, to) => docText.slice(Math.max(0, from - 1), Math.max(0, to - 1)),
+    });
+    const fakeSelCtor = {
+      create: (_doc, from, to = from) => ({ from, to, empty: from === to, constructor: fakeSelCtor }),
+    };
+    const mockView = {
+      isDestroyed: false,
+      composing: false,
+      hasFocus: () => false,
+      focus: () => {
+        focusCount += 1;
+      },
+      destroy: () => {
+        mockView.isDestroyed = true;
+      },
+      dispatch: tr => {
+        dispatchedTrs.push(tr);
+        if (tr.replaced) {
+          const { from, to, text } = tr.replaced;
+          const s = Math.max(0, from - 1);
+          const e = Math.max(s, to - 1);
+          docText = docText.slice(0, s) + text + docText.slice(e);
+          selFrom = selTo = s + text.length + 1;
+        }
+        if (tr.selection) {
+          selFrom = tr.selection.from;
+          selTo = tr.selection.to;
+        }
+      },
+      get state() {
+        const doc = createMockDoc();
+        return {
+          doc,
+          selection: { from: selFrom, to: selTo, empty: selFrom === selTo, constructor: fakeSelCtor },
+          get tr() {
+            const trObj = {
+              doc,
+              metas: {},
+              replaced: null,
+              selection: null,
+              mapping: { map: pos => pos },
+              replaceRange(from, to, slice) {
+                this.replaced = { from, to, text: typeof slice === "string" ? slice : String(slice?.text ?? "") };
+                return this;
+              },
+              setSelection(sel) {
+                this.selection = sel;
+                return this;
+              },
+              setMeta(k, v) {
+                this.metas[k] = v;
+                return this;
+              },
+              scrollIntoView() {
+                return this;
+              },
+            };
+            return trObj;
+          },
+        };
+      },
+    };
+    let serializedMode = "rich";
+    const fakePmModule = {
+      mountProseMirrorPrompt: () => ({
+        view: mockView,
+        getDisabled: () => false,
+        setDisabled() {},
+        syncEditable() {},
+        resetState() {},
+        undo: () => false,
+        redo: () => false,
+        closeHistoryGroup: () => {
+          closeHistoryCount += 1;
+        },
+        destroy: () => {
+          mockView.isDestroyed = true;
+        },
+      }),
+      buildDocFromParts: (text = "", skills = []) => ({ text, skills }),
+      extractStateFromDoc: () => ({
+        text: docText,
+        skills: docSkills,
+        fileMentions: [],
+        inlineQuotes: [],
+        hasGoal: false,
+        scheduledAtMs: null,
+      }),
+      docToPlainText: () => docText,
+      pmPosToPlainOffset: (_doc, pos) => Math.max(0, Math.min(docText.length, pos - 1)),
+      plainOffsetToPmPos: (_doc, offset) => offset + 1,
+      clampInlinePos: (doc, pos) => Math.max(1, Math.min(doc.content.size - 1, pos)),
+      resolvePmDocRange: (_el, rangeOverride, opts) => {
+        const from = Number.isInteger(rangeOverride?.pmFrom) ? rangeOverride.pmFrom : selFrom;
+        const to = Number.isInteger(rangeOverride?.pmTo) ? rangeOverride.pmTo : selTo;
+        if (opts?.requireNonCollapsed && to <= from) return null;
+        return { from, to };
+      },
+      serializePmRangeForClipboard: (_doc, from, to) => {
+        if (to <= from) return null;
+        if (serializedMode === "rich") {
+          return { plain: "hello [$demo](/skills/demo/SKILL.md)", html: '<span data-skill-name="demo">demo</span>', plainOnly: false };
+        }
+        if (serializedMode === "badgeOnly") {
+          return { plain: "", html: null, plainOnly: true };
+        }
+        return { plain: "lineA\nlineB", html: null, plainOnly: true };
+      },
+      buildPlainTextSlice: text => ({ text }),
+      insertPmSkillAtSlash: () => null,
+      insertPmFileMentionAtCaret: () => null,
+      insertPmInlineQuoteAtCaret: () => null,
+      removePmInlineQuoteById: () => false,
+    };
+
+    const hostListeners = new Map();
+    const pmHost = {
+      nodeType: 1,
+      tagName: "DIV",
+      isConnected: true,
+      dataset: {},
+      attributes: new Map([["contenteditable", "true"]]),
+      getAttribute(k) {
+        return this.attributes.get(k) ?? null;
+      },
+      setAttribute(k, v) {
+        this.attributes.set(k, String(v));
+      },
+      removeAttribute(k) {
+        this.attributes.delete(k);
+      },
+      closest: () => null,
+      contains: () => false,
+      addEventListener: (t, fn) => hostListeners.set(t, fn),
+      removeEventListener: t => hostListeners.delete(t),
+      focus() {},
+      blur() {},
+    };
+
+    const bridge = pmBridgeMod.createProseMirrorPromptBridge(fakePmModule);
+    const editorHandle = bridge.createPromptEditor({
+      element: pmHost,
+      placeholder: "输入消息",
+      readOnly: false,
+      disabled: false,
+      allowSkills: true,
+      allowedSkillBackend: "codex",
+      initialSnapshot: { text: docText, skills: docSkills, fileMentions: [], inlineQuotes: [], hasGoal: false, scheduledAtMs: null },
+      onDocChanged() {},
+    });
+
+    assert.equal(typeof pmHost.captureSelectionRange, "function", "ProseMirror 宿主必须挂载 captureSelectionRange");
+    assert.equal(typeof pmHost.focusForContextMenu, "function", "ProseMirror 宿主必须挂载 focusForContextMenu");
+    assert.equal(typeof pmHost.selectAllContent, "function", "ProseMirror 宿主必须挂载 selectAllContent");
+    assert.equal(typeof pmHost.setRangeText, "function", "ProseMirror 宿主必须挂载 setRangeText");
+    assert.equal(typeof pmHost.handleContextMenuCopy, "function", "ProseMirror 宿主必须挂载 handleContextMenuCopy");
+    assert.equal(typeof pmHost.handleContextMenuCut, "function", "ProseMirror 宿主必须挂载 handleContextMenuCut");
+    assert.deepEqual(pmHost.captureSelectionRange(), { pmFrom: 1, pmTo: 12, collapsed: false });
+
+    // B1) 富文本芯片复制走 copyRichContent；仅选前置徽章不覆写剪贴板；多行纯文本按单换行复制
+    serializedMode = "rich";
+    assert.deepEqual(await pmHost.handleContextMenuCopy({ snapshot: { pmRange: { pmFrom: 1, pmTo: 12 } } }), { handled: true });
+    assert.equal(richWrites.length, 1, "含富文本芯片选区复制必须写入富文本 HTML + plain");
+
+    const plainBeforeBadge = plainWrites.length;
+    const richBeforeBadge = richWrites.length;
+    serializedMode = "badgeOnly";
+    assert.deepEqual(await pmHost.handleContextMenuCopy({ snapshot: { pmRange: { pmFrom: 1, pmTo: 2 } } }), { handled: true });
+    assert.equal(plainWrites.length, plainBeforeBadge, "仅选中前置 Goal/Scheduled 徽章时不得覆写剪贴板");
+    assert.equal(richWrites.length, richBeforeBadge);
+
+    serializedMode = "plain";
+    assert.deepEqual(await pmHost.handleContextMenuCopy({ snapshot: { pmRange: { pmFrom: 1, pmTo: 12 } } }), { handled: true });
+    assert.equal(plainWrites.at(-1), "lineA\nlineB", "多行纯文本复制须保持单换行");
+
+    // B2) 剪切：写入失败不删词；跨 await 内容变更中止删词；正常剪切单事务删词并记录 deleteByCut 与独立历史组
+    serializedMode = "rich";
+    allowCopy = false;
+    await pmHost.handleContextMenuCut({ snapshot: { pmRange: { pmFrom: 1, pmTo: 7 } } });
+    assert.equal(docText, "hello skill world", "剪贴板写入失败时剪切不得删除编辑器内容");
+
+    allowCopy = true;
+    // 跨 await 期间内容被改写，必须取消删除
+    const origWrite = globalThis.navigator.clipboard.write;
+    globalThis.navigator.clipboard.write = async items => {
+      await origWrite(items);
+      docText = "mutated during await";
+    };
+    await pmHost.handleContextMenuCut({ snapshot: { pmRange: { pmFrom: 1, pmTo: 7 } } });
+    assert.equal(docText, "mutated during await", "跨 await 文档被修改时剪切不得继续删除");
+    globalThis.navigator.clipboard.write = origWrite;
+
+    docText = "hello skill world";
+    selFrom = 1;
+    selTo = 7;
+    const focusBeforeCut = focusCount;
+    const historyBeforeCut = closeHistoryCount;
+    await pmHost.handleContextMenuCut({ snapshot: { pmRange: { pmFrom: 1, pmTo: 7 } } });
+    assert.equal(docText, "skill world", "正常剪切必须删去选区文本");
+    assert.ok(focusCount > focusBeforeCut, "剪切删词前必须聚焦编辑区");
+    assert.ok(closeHistoryCount > historyBeforeCut, "剪切删词须关闭独立撤销历史组");
+    assert.equal(dispatchedTrs.at(-1)?.metas?.inputType, "deleteByCut");
+
+    // B3) 全选与销毁清理
+    assert.equal(pmHost.selectAllContent(), true);
+    assert.equal(selFrom, 1);
+    assert.equal(selTo, docText.length + 1);
+    editorHandle.destroy();
+    assert.equal(pmHost.handleContextMenuCopy, undefined, "destroy 后须清理宿主 handleContextMenuCopy");
+    assert.equal(pmHost.handleContextMenuCut, undefined, "destroy 后须清理宿主 handleContextMenuCut");
+
+    // Part C：usePromptComposerHandlers pasteFromClipboardBridge 支持桌面 CF_HDROP、剪贴板图片与 16KiB 长文本折叠
+    const addedAttachments = [];
+    const foldCalls = [];
+    let desktopBridge = null;
+    let clipboardItems = [];
+    setGlobalProp("navigator", {
+      platform: "Win32",
+      userAgent: "",
+      clipboard: {
+        read: async () => clipboardItems,
+        readText: async () => "",
+      },
+    });
+    const coordinator = handlersMod.createLocalPasteCoordinator({
+      getBridge: () => desktopBridge,
+      getAttachments: () => [],
+      isDisabled: () => false,
+      isLocked: () => false,
+      isReading: () => false,
+      setReading() {},
+      getVersion: () => 1,
+      allowFileInputs: () => true,
+      canManageAttachments: () => true,
+      isUnifiedStaged: () => false,
+      allowDesktopImages: () => false,
+      onAddAttachments: (next, notice) => addedAttachments.push({ next, notice }),
+      foldPastedTextImpl: async rawText => {
+        foldCalls.push(rawText.length);
+        return {
+          handled: true,
+          attachment: { id: "folded-1", kind: "staged", name: "pasted-text-1.txt", mime: "text/plain", size: rawText.length },
+          notice: "已折叠超长粘贴文本",
+        };
+      },
+    });
+
+    // C1) 剪贴板图片（image/png，无文本）经右键粘贴桥接自动附加图片并返回 true
+    setGlobalProp("createImageBitmap", async () => ({ width: 1, height: 1, close() {} }));
+    setGlobalProp(
+      "FileReader",
+      class FakeFileReader {
+        readAsDataURL(blob) {
+          void blob.arrayBuffer().then(buf => {
+            this.result = `data:${blob.type || "image/png"};base64,${Buffer.from(buf).toString("base64")}`;
+            this.onload?.();
+          });
+        }
+      },
+    );
+    const pngBytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
+    const pngBlob = new Blob([pngBytes], { type: "image/png" });
+    clipboardItems = [{ types: ["image/png"], getType: async () => pngBlob }];
+    const imageAttached = await coordinator.pasteFromClipboardBridge();
+    assert.equal(imageAttached, true, "剪贴板包含位图图片时 pasteFromClipboardBridge 必须附加图片并返回 true");
+    assert.ok(addedAttachments.length > 0 && addedAttachments.at(-1).next.length === 1, "剪贴板图片必须写入附件列表");
+    assert.equal(addedAttachments.at(-1).next[0].mime, "image/png");
+
+    // C2) 16 KiB 超长纯文本右键粘贴自动折叠为附件并返回 true
+    const longText = "A".repeat(16 * 1024 + 10);
+    clipboardItems = [{ types: ["text/plain"], getType: async () => new Blob([longText], { type: "text/plain" }) }];
+    const longFolded = await coordinator.pasteFromClipboardBridge();
+    assert.equal(longFolded, true, "16 KiB 超长纯文本右键粘贴必须折叠为附件并返回 true");
+    assert.equal(foldCalls.at(-1), longText.length);
+
+    // C3) 普通短文本返回 false 交由上层富文本/文本路径处理
+    clipboardItems = [{ types: ["text/plain"], getType: async () => new Blob(["hello"], { type: "text/plain" }) }];
+    assert.equal(await coordinator.pasteFromClipboardBridge(), false, "普通短文本应返回 false 交由文本/芯片粘贴路径");
+
+    // Part D：WorkspaceApp 向 GlobalTextContextMenu 注入 getQuoteAction / isDesktopClient / isAndroidContainer，覆盖正文、文件与 Diff 选区
+    const composerMentionsMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerFileMentions.ts");
+    const wsScope = createWorkspaceAppTestScope();
+    wsScope.resolveContextMenuQuoteAction = composerMentionsMod.resolveContextMenuQuoteAction;
+    wsScope.extractSelectionQuoteCandidate = composerMentionsMod.extractSelectionQuoteCandidate;
+    const idleSide = { open: false, isPreparing: false, isTransitioning: false, isEntering: false, isClosing: false, anchorToken: 0 };
+    wsScope.createPanelPushController = () => ({
+      getState: () => ({ left: idleSide, right: idleSide }),
+      getSideState: () => idleSide,
+      subscribe: () => () => {},
+      completeTransition: () => {},
+      dispose: () => {},
+    });
+    const { exports: wsMod } = await loadTsxModuleInNode("apps/elves-workspace/src/workspace/WorkspaceApp.tsx", wsScope, [
+      "WorkspaceApp",
+      "createWorkspaceContextMenuQuoteResolver",
+    ]);
+    assert.equal(typeof wsMod.createWorkspaceContextMenuQuoteResolver, "function", "WorkspaceApp 必须导出 createWorkspaceContextMenuQuoteResolver");
+
+    const quotedMessages = [];
+    const quotedFiles = [];
+    const quotedDiffs = [];
+    let clearedSelections = 0;
+
+    const makeFakeElement = (attrs = {}, parent = null) => ({
+      nodeType: 1,
+      tagName: attrs.tagName || "DIV",
+      dataset: attrs.dataset || {},
+      className: attrs.className || "",
+      parentElement: parent,
+      getAttribute: k => attrs.attrs?.[k] ?? null,
+      contains(node) {
+        let cur = node;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur.parentElement || null;
+        }
+        return false;
+      },
+      closest(selector) {
+        let cur = this;
+        while (cur) {
+          if (attrs.matchSelector?.(cur, selector)) return cur;
+          cur = cur.parentElement || null;
+        }
+        return null;
+      },
+    });
+
+    const stageRoot = makeFakeElement({ tagName: "DIV" });
+    const messageEl = makeFakeElement(
+      {
+        tagName: "DIV",
+        dataset: { messageId: "msg-1", messageRole: "assistant" },
+        matchSelector: (el, sel) => sel.includes("[data-message-id]") && Boolean(el.dataset.messageId),
+      },
+      stageRoot,
+    );
+    const fileScopeEl = makeFakeElement(
+      {
+        tagName: "DIV",
+        dataset: { quoteFilePath: "src/app.ts", lineNumber: "12" },
+        matchSelector: (el, sel) =>
+          (sel.includes("[data-quote-file-path]") && Boolean(el.dataset.quoteFilePath)) ||
+          (sel.includes("[data-line-number]") && Boolean(el.dataset.lineNumber)),
+      },
+      stageRoot,
+    );
+    const diffScopeEl = makeFakeElement(
+      {
+        tagName: "DIV",
+        dataset: { quoteDiffPath: "src/diff.ts", lineNumber: "45" },
+        matchSelector: (el, sel) =>
+          (sel.includes("[data-quote-diff-path]") && Boolean(el.dataset.quoteDiffPath)) ||
+          (sel.includes("[data-line-number]") && Boolean(el.dataset.lineNumber)),
+      },
+      stageRoot,
+    );
+
+    const setWindowSelection = (targetEl, text) => {
+      setGlobalProp("window", {
+        getSelection: () => ({
+          isCollapsed: false,
+          rangeCount: 1,
+          toString: () => text,
+          getRangeAt: () => ({ commonAncestorContainer: targetEl, startContainer: targetEl, endContainer: targetEl }),
+          removeAllRanges: () => {
+            clearedSelections += 1;
+          },
+        }),
+        matchMedia: () => ({ matches: false }),
+      });
+    };
+
+    const getQuoteAction = wsMod.createWorkspaceContextMenuQuoteResolver({
+      getContainer: () => stageRoot,
+      isSessionsActive: () => true,
+      canQuote: () => true,
+      getVisibleItems: () => [{ id: "msg-1", role: "assistant", text: "完整回复" }],
+      getThreadId: () => "thread-1",
+      onQuoteMessage: payload => quotedMessages.push(payload),
+      onQuoteFileCode: payload => quotedFiles.push(payload),
+      onQuoteDiffSelection: payload => quotedDiffs.push(payload),
+    });
+
+    // D1) 正文消息选区 -> conversation.onQuoteMessage
+    setWindowSelection(messageEl, "引用正文片段");
+    const msgAction = getQuoteAction();
+    assert.equal(msgAction?.label, "引用到输入框");
+    msgAction.action();
+    assert.equal(clearedSelections, 1, "执行引用前必须清空浏览器选区");
+    assert.equal(quotedMessages.length, 1);
+    assert.equal(quotedMessages[0].selectedText, "引用正文片段");
+
+    // D2) 文件源码选区 -> reader.onQuoteFileCode
+    setWindowSelection(fileScopeEl, "const x = 1;");
+    const fileAction = getQuoteAction();
+    assert.equal(fileAction?.label, "引用到输入框");
+    fileAction.action();
+    assert.equal(quotedFiles.length, 1);
+    assert.equal(quotedFiles[0].filePath, "src/app.ts");
+    assert.equal(quotedFiles[0].startLine, 12);
+
+    // D3) Diff 选区 -> reader.onQuoteDiffSelection
+    setWindowSelection(diffScopeEl, "+const y = 2;");
+    const diffAction = getQuoteAction();
+    assert.equal(diffAction?.label, "引用到输入框");
+    diffAction.action();
+    assert.equal(quotedDiffs.length, 1);
+    assert.equal(quotedDiffs[0].filePath, "src/diff.ts");
+
+    // D4) 只读态或非会话路由时返回 null
+    const readOnlyResolver = wsMod.createWorkspaceContextMenuQuoteResolver({
+      getContainer: () => stageRoot,
+      isSessionsActive: () => true,
+      canQuote: () => false,
+      getVisibleItems: () => [],
+      getThreadId: () => "thread-1",
+      onQuoteMessage: () => {},
+    });
+    assert.equal(readOnlyResolver(), null, "只读/无引用能力时不得返回引用菜单项");
+
+    const settingsRouteResolver = wsMod.createWorkspaceContextMenuQuoteResolver({
+      getContainer: () => stageRoot,
+      isSessionsActive: () => false,
+      canQuote: () => true,
+      getVisibleItems: () => [],
+      getThreadId: () => "thread-1",
+      onQuoteMessage: () => {},
+    });
+    assert.equal(settingsRouteResolver(), null, "非会话页激活时不得返回引用菜单项");
+
+    // D5) WorkspaceApp 渲染树中 GlobalTextContextMenu 必须实际传入 getQuoteAction / isDesktopClient / isAndroidContainer
+    const renderedApp = wsMod.WorkspaceApp({
+      navigation: { platform: "desktop", osPlatform: "windows" },
+      sidebar: {},
+      conversation: {
+        pane: { paneId: "main", paneKind: "main", threadId: "t1", capabilities: { canQuote: true } },
+        items: [],
+        onQuoteMessage: () => {},
+      },
+      reader: {
+        onQuoteFileCode: () => {},
+        onQuoteDiffSelection: () => {},
+      },
+    });
+    const menuEl = renderedApp.props.children.find(c => c && typeof c === "object" && c.type === wsScope.GlobalTextContextMenu);
+    assert.ok(menuEl, "WorkspaceApp 必须渲染 GlobalTextContextMenu");
+    assert.equal(typeof menuEl.props.getQuoteAction, "function", "GlobalTextContextMenu 必须传入 getQuoteAction");
+    assert.equal(typeof menuEl.props.isDesktopClient, "function", "GlobalTextContextMenu 必须传入 isDesktopClient");
+    assert.equal(menuEl.props.isDesktopClient(), true);
+    assert.equal(typeof menuEl.props.isAndroidContainer, "function", "GlobalTextContextMenu 必须传入 isAndroidContainer");
+    assert.equal(menuEl.props.isAndroidContainer(), false);
+  } finally {
+    setGlobalProp("window", origWindow);
+    setGlobalProp("document", origDocument);
+    setGlobalProp("navigator", origNavigator);
+    setGlobalProp("Event", origEvent);
+    setGlobalProp("InputEvent", origInputEvent);
+    setGlobalProp("ClipboardItem", origClipboardItem);
+    setGlobalProp("FileReader", origFileReader);
+    setGlobalProp("createImageBitmap", origCreateImageBitmap);
+  }
+});
+
+// LP-0299：搬运旧用例 scripts/harness-ui-state/02-attachments-fast-usage.case.mjs:1939 与 :2652
+test("[LP-0299] 本机 Codex 选择/拖放/截图粘贴/侧边拖放保留大图字节与引用；额外格式转 PNG、JPEG 别名保留、危险 SVG 解码前拒绝", async () => {
+  const attMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerAttachments.ts");
+  const bridgeMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/localInputsBridge.ts");
+  const acMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerAutocompleteModel.ts");
+  const fmMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerFileMentions.ts");
+  const pmMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/prosemirrorPromptBridge.ts");
+  const rulesMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/composer/composer-rules.ts");
+  const { exports: handlersMod } = await loadTsxModuleInNode(
+    "apps/elves-workspace/src/workspace/conversation/usePromptComposerHandlers.ts",
+    {
+      showToast: () => {},
+      readClipboardContent: async () => ({ ok: false, text: "", html: "", images: [] }),
+      useCallback: fn => fn,
+      useEffect: () => {},
+      useId: () => "lp299",
+      useMemo: fn => fn(),
+      useRef: v => ({ current: v }),
+      useState: v => [typeof v === "function" ? v() : v, () => {}],
+      evaluateSlashSuppression: rulesMod.evaluateSlashSuppression,
+      parsePastedCodexSkills: rulesMod.parsePastedCodexSkills,
+      parsePastedInlineMentionsFromHtml: rulesMod.parsePastedInlineMentionsFromHtml,
+      recordSlashSuppression: rulesMod.recordSlashSuppression,
+      useStagedImageAutoInline: () => "",
+      buildFlattenedAutocompleteEntries: () => ({ flat: [] }),
+      getAutocompleteOptionId: fmMod.getAutocompleteOptionId,
+      captureDropAttachmentsSync: attMod.captureDropAttachmentsSync,
+      classifyLocalInputsBatch: attMod.classifyLocalInputsBatch,
+      dispatchDropAttachments: attMod.dispatchDropAttachments,
+      foldPastedTextAsync: attMod.foldPastedTextAsync,
+      hasTransferFiles: attMod.hasTransferFiles,
+      readImageFilesBatch: attMod.readImageFilesBatch,
+      applyInlineTriggerReplacement: acMod.applyInlineTriggerReplacement,
+      buildEscapedMenuSuppressionEntry: acMod.buildEscapedMenuSuppressionEntry,
+      evaluateEscapedMenuSuppression: acMod.evaluateEscapedMenuSuppression,
+      readAtQuery: acMod.readAtQuery,
+      readSlashQuery: acMod.readSlashQuery,
+      MAX_FILE_MENTIONS: fmMod.MAX_FILE_MENTIONS,
+      MAX_INLINE_QUOTES: fmMod.MAX_INLINE_QUOTES,
+      formatFileMentionToken: fmMod.formatFileMentionToken,
+      getDesktopLocalInputsBridge: bridgeMod.getDesktopLocalInputsBridge,
+      isImageInputFile: bridgeMod.isImageInputFile,
+      pickDesktopLocalInputs: bridgeMod.pickDesktopLocalInputs,
+      getMountedProseMirrorRuntime: pmMod.getMountedProseMirrorRuntime,
+      __h: (type, props, ...children) => ({ type, props: { ...(props || {}), children } }),
+      __Frag: "Fragment",
+    },
+    ["createLocalPasteCoordinator"],
+  );
+
+  const origDoc = globalThis.document;
+  const origFr = globalThis.FileReader;
+  const origCib = globalThis.createImageBitmap;
+  const setG = (k, v) => Object.defineProperty(globalThis, k, { configurable: true, writable: true, value: v });
+  const makeTestBlob = (name, data, type) => Object.assign(new Blob([data], { type }), { name });
+
+  try {
+    // Part A：旧用例 02-attachments-fast-usage.case.mjs:1939 四种来源（picker / drop / paste / side-panel-drop）
+    for (const source of ["picker", "drop", "paste", "side-panel-drop"]) {
+      const bytes = new Uint8Array(13 * 1024 * 1024);
+      bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      const file = makeTestBlob("截图.png", bytes, "image/png");
+      file.arrayBuffer = () => assert.fail("本机大图不能整体转成 Base64");
+      const entry = {
+        kind: "file",
+        name: file.name,
+        size: file.size,
+        staged: { id: "00000000-0000-4000-8000-000000000002", index: 0, entries: 1 },
+      };
+      const expectedUrl = bridgeMod.stagedImageUrl(entry);
+      const calls = [];
+      const notices = [];
+      let stagedItems = [];
+      let reading = false;
+      const stageImpl = async (manifest, blobs) => {
+        assert.equal(blobs[0], file);
+        assert.equal(manifest[0].size, file.size);
+        calls.push("stage");
+        return [entry];
+      };
+      const fetchImpl = async (url, opts) => {
+        assert.equal(url, expectedUrl);
+        assert.equal(opts.method, "HEAD");
+        calls.push("verify");
+        return { ok: true, status: 200, headers: new Headers({ "Content-Type": "image/png" }) };
+      };
+      const bridge =
+        source === "side-panel-drop" ? null : { pick: async () => [], pickStaged: async () => [], paste: async () => [], pasteStaged: async () => [] };
+
+      if (source === "picker") {
+        const res = await attMod.readImageFilesBatch([file], {
+          existingAttachments: [],
+          unifiedStagedInputs: false,
+          allowDesktopImages: true,
+          stageTransferredInputsImpl: stageImpl,
+          fetchImpl,
+        });
+        stagedItems = [...res.attachments];
+        notices.push(...res.errors);
+      } else if (source === "drop" || source === "side-panel-drop") {
+        await attMod.dispatchDropAttachments({
+          dataTransfer: { files: [file], items: [{ kind: "file", getAsFile: () => file }], types: ["Files"] },
+          isDisabled: false,
+          canManageAttachments: true,
+          existingCount: 0,
+          existingAttachments: [],
+          unifiedStagedInputs: false,
+          desktopStagedSupported: Boolean(bridge?.pickStaged),
+          allowDesktopImages: true,
+          stageTransferredInputsImpl: stageImpl,
+          fetchImpl,
+          onAddAttachments: (next, notice) => {
+            stagedItems.push(...next);
+            if (notice) notices.push(notice);
+          },
+        });
+      } else {
+        const coord = handlersMod.createLocalPasteCoordinator({
+          getBridge: () => bridge,
+          getAttachments: () => stagedItems,
+          isDisabled: () => false,
+          isLocked: () => false,
+          isReading: () => reading,
+          setReading: next => {
+            reading = next;
+          },
+          getVersion: () => 1,
+          isUnifiedStaged: () => false,
+          allowDesktopImages: () => true,
+          stageTransferredInputsImpl: stageImpl,
+          fetchImpl,
+          onAddAttachments: (next, notice) => {
+            stagedItems.push(...next);
+            if (notice) notices.push(notice);
+          },
+        });
+        let prevented = false;
+        const handled = coord.handlePaste({
+          clipboardData: { files: [file], items: [{ kind: "file", getAsFile: () => file }], types: ["Files"], getData: () => "" },
+          preventDefault() {
+            prevented = true;
+          },
+        });
+        assert.equal(handled, true);
+        assert.equal(prevented, true);
+        for (let i = 0; i < 40 && reading; i += 1) await new Promise(r => setTimeout(r, 5));
+      }
+
+      assert.deepEqual(calls, ["stage", "verify"], `${source} 必须顺序执行 stage -> verify`);
+      assert.deepEqual(notices, [], `${source} 本机大图暂存不应报错`);
+      assert.equal(stagedItems.length, 1);
+      assert.equal(stagedItems[0].kind, "staged-image");
+      assert.deepEqual(
+        { name: stagedItems[0].name, mime: stagedItems[0].mime, size: stagedItems[0].sizeBytes, staged: stagedItems[0].staged },
+        { name: entry.name, mime: "image/png", size: file.size, staged: entry.staged },
+      );
+
+      // 缩略图加载走 /thumbnail，originalImageSource 保留原图地址
+      const thumbnail = {};
+      bridgeMod.loadAttachmentThumbnail(thumbnail, expectedUrl, "image/png");
+      assert.equal(thumbnail.src, `${expectedUrl}/thumbnail`);
+      assert.equal(thumbnail.originalImageSource, expectedUrl);
+
+      // 其他端（非本机 Codex、未启用统一暂存）按 12 MiB 拒绝，不调用 stage/verify
+      const rejectedPicker = await attMod.readImageFilesBatch([file], {
+        existingAttachments: [],
+        unifiedStagedInputs: false,
+        allowDesktopImages: false,
+        stageTransferredInputsImpl: stageImpl,
+        fetchImpl,
+      });
+      assert.match(rejectedPicker.errors.at(-1) || "", /12 MiB/);
+      assert.deepEqual(calls, ["stage", "verify"], `${source} 非本机端不得触发暂存`);
+
+      // readDroppedTransferAttachments 未显式传 unifiedStagedInputs 且 allowDesktopImages=false 时也必须按 12 MiB 拒绝
+      await assert.rejects(
+        () => attMod.readDroppedTransferAttachments({ hasFiles: true, entries: [{ file }], files: [file] }, { allowDesktopImages: false }),
+        /12 MiB/,
+      );
+      assert.deepEqual(calls, ["stage", "verify"]);
+    }
+
+    // 补充：readNativePaste 桥接返回空数组后必须消费 fallbackCaptured，且读取中截图粘贴必须拒绝重入
+    const fallbackBytes = new Uint8Array(13 * 1024 * 1024);
+    fallbackBytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const fallbackFile = makeTestBlob("回退大图.png", fallbackBytes, "image/png");
+    fallbackFile.arrayBuffer = () => assert.fail("回退大图不能整文件转 Base64");
+    const fbCalls = [];
+    const fbAdded = [];
+    let fbReading = false;
+    const fbCoord = handlersMod.createLocalPasteCoordinator({
+      getBridge: () => ({ pick: async () => [], pickStaged: async () => [], paste: async () => [], pasteStaged: async () => [] }),
+      getAttachments: () => [],
+      isDisabled: () => false,
+      isLocked: () => false,
+      isReading: () => fbReading,
+      setReading: next => {
+        fbReading = next;
+      },
+      getVersion: () => 1,
+      isUnifiedStaged: () => false,
+      allowDesktopImages: () => true,
+      stageTransferredInputsImpl: async manifest => {
+        fbCalls.push("stage");
+        return [{ kind: "file", name: manifest[0].name, size: manifest[0].size, staged: { id: "00000000-0000-4000-8000-000000000003", index: 0, entries: 1 } }];
+      },
+      fetchImpl: async () => {
+        fbCalls.push("verify");
+        return { ok: true, status: 200, headers: new Headers({ "Content-Type": "image/png" }) };
+      },
+      onAddAttachments: (next, notice) => fbAdded.push({ next, notice }),
+    });
+    fbCoord.handlePaste({
+      clipboardData: {
+        files: [],
+        items: [{ kind: "file", getAsFile: () => fallbackFile }],
+        types: ["Files"],
+        getData: () => "",
+      },
+      preventDefault() {},
+    });
+    for (let i = 0; i < 40 && (fbReading || fbCalls.length < 2); i += 1) await new Promise(r => setTimeout(r, 5));
+    assert.deepEqual(fbCalls, ["stage", "verify"], "桌面桥接返回空数组后必须回退消费 fallbackCaptured 暂存大图");
+    assert.equal(fbAdded.at(-1)?.next?.[0]?.kind, "staged-image");
+
+    fbReading = true;
+    fbAdded.length = 0;
+    const busyHandled = fbCoord.handlePaste({
+      clipboardData: { files: [fallbackFile], items: [{ kind: "file", getAsFile: () => fallbackFile }], types: ["Files"], getData: () => "" },
+      preventDefault() {},
+    });
+    assert.equal(busyHandled, true);
+    assert.equal(fbAdded.at(-1)?.notice, "当前不能添加图片", "读取中粘贴图片必须拦截并提示当前不能添加图片");
+
+    // Part B：旧用例 02-attachments-fast-usage.case.mjs:2652 额外图片格式解码转 PNG、JPEG 别名保留、危险 SVG 拒绝
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==", "base64");
+    let draws = 0;
+    setG("createImageBitmap", async () => ({ width: 1, height: 1, close() {} }));
+    setG(
+      "FileReader",
+      class Lp299FileReader {
+        readAsDataURL(blob) {
+          void blob.arrayBuffer().then(buf => {
+            this.result = `data:${blob.type || "image/png"};base64,${Buffer.from(buf).toString("base64")}`;
+            this.onload?.();
+          });
+        }
+      },
+    );
+    setG("document", {
+      createElement: tag => {
+        if (tag === "canvas") {
+          return {
+            width: 0,
+            height: 0,
+            getContext: () => ({
+              drawImage() {
+                draws += 1;
+              },
+            }),
+            toBlob: cb => cb(new Blob([png], { type: "image/png" })),
+          };
+        }
+        return {};
+      },
+    });
+    const bmp = Buffer.alloc(14);
+    bmp.write("BM");
+    const avif = Buffer.alloc(24);
+    avif.writeUInt32BE(24);
+    avif.write("ftypavif", 4);
+    const icon = Uint8Array.from([0, 0, 1, 0, 1, 0]);
+    const cursor = Uint8Array.from([0, 0, 2, 0, 1, 0]);
+    for (const [name, content, type] of [
+      ["one.bmp", bmp, "image/x-ms-bmp"],
+      ["one.avif", avif, "image/avif"],
+      ["one.ico", icon, "image/vnd.microsoft.icon"],
+      ["one.cur", cursor, ""],
+      ["one.svg", '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1"/></svg>', "image/svg+xml"],
+    ]) {
+      const res = await attMod.readImageFilesBatch([makeTestBlob(name, content, type)], {
+        existingAttachments: [],
+        unifiedStagedInputs: false,
+        allowDesktopImages: false,
+      });
+      assert.deepEqual(res.errors, [], `${name} 转换不应报错`);
+      const [result] = res.attachments;
+      assert.equal(result.mime, "image/png");
+      assert.equal(result.sizeBytes, png.length);
+      assert.equal(result.name, name);
+      assert.match(result.dataUrl, /^data:image\/png;base64,/);
+    }
+    assert.equal(draws, 5);
+
+    const jpegRes = await attMod.readImageFilesBatch([makeTestBlob("one.jfif", Uint8Array.from([255, 216, 255, 0]), "image/pjpeg")], {
+      existingAttachments: [],
+      unifiedStagedInputs: false,
+      allowDesktopImages: false,
+    });
+    assert.equal(jpegRes.attachments[0]?.mime, "image/jpeg");
+    assert.equal(attMod.isAcceptedImageMime("image/pjpeg"), true, "JPEG 别名 image/pjpeg 必须归一化为 image/jpeg 放行");
+    assert.deepEqual(
+      bridgeMod.validatePastedImages(
+        [
+          { name: "one.jfif", type: "image/pjpeg", size: 1024 },
+          { name: "bad.svg", type: "image/svg+xml", size: 1024 },
+        ],
+        0,
+      ).acceptedIndices,
+      [0],
+      "validatePastedImages 必须归一化 image/pjpeg 并继续拒绝未转换 SVG",
+    );
+
+    for (const body of [
+      "<svg><script>alert(1)</script></svg>",
+      '<svg><image href="file:///secret"/></svg>',
+      '<svg><image href="/api/secret"/></svg>',
+      "<svg><style>rect{fill:url(other.svg)}</style></svg>",
+    ]) {
+      const blocked = await attMod.readImageFilesBatch([makeTestBlob("blocked.svg", body, "image/svg+xml")], {
+        existingAttachments: [],
+        unifiedStagedInputs: false,
+        allowDesktopImages: false,
+      });
+      assert.equal(blocked.attachments.length, 0);
+      assert.match(blocked.errors.at(-1) || "", /SVG/);
+    }
+    assert.equal(draws, 5, "脚本或外部引用不能进入图片解码和转换");
+  } finally {
+    setG("document", origDoc);
+    setG("FileReader", origFr);
+    setG("createImageBitmap", origCib);
+  }
+});
+
+// LP-0772：对应旧实现 assets/harness/session-tools.js:61-98（空面板开 launcher、展开侧边会话自动聚焦输入区）
+test("[LP-0772] 右侧标签面板开关在空面板直开 launcher、展开已有侧边会话自动聚焦输入框，移动端不执行桌面开关", async () => {
+  const wsScope = createWorkspaceAppTestScope();
+  const focusToggleCalls = [];
+  wsScope.focusWorkspaceReaderToggle = () => {
+    focusToggleCalls.push("toggle");
+    return true;
+  };
+  const { exports: wsMod } = await loadTsxModuleInNode("apps/elves-workspace/src/workspace/WorkspaceApp.tsx", wsScope, [
+    "toggleWorkspaceReaderPanel",
+    "focusActiveSideTabComposer",
+  ]);
+  assert.equal(typeof wsMod.toggleWorkspaceReaderPanel, "function", "WorkspaceApp 必须导出 toggleWorkspaceReaderPanel");
+  assert.equal(typeof wsMod.focusActiveSideTabComposer, "function", "WorkspaceApp 必须导出 focusActiveSideTabComposer");
+
+  const makeMockStore = initial => {
+    const state = {
+      sessions: initial,
+      setPanelOpen(open, scopeKey) {
+        if (!state.sessions[scopeKey]) state.sessions[scopeKey] = { open: false, tabs: [], activeTabId: null };
+        state.sessions[scopeKey].open = open;
+      },
+      openTab(tab, scopeKey) {
+        if (!state.sessions[scopeKey]) state.sessions[scopeKey] = { open: false, tabs: [], activeTabId: null };
+        const id = `${tab.kind}:1`;
+        state.sessions[scopeKey].tabs.push({ id, ...tab });
+        state.sessions[scopeKey].activeTabId = id;
+        state.sessions[scopeKey].open = true;
+      },
+    };
+    return { getState: () => state };
+  };
+
+  // 1) 空面板点击显隐开关 -> 自动 openTab({ kind: "launcher" }) 且焦点回到开关，不呈现空占位
+  const emptyStore = makeMockStore({});
+  const resEmpty = wsMod.toggleWorkspaceReaderPanel({
+    isDesktopReaderMode: true,
+    activeScopeKey: "thread:t1",
+    store: emptyStore,
+    launcherCapabilities: { canFiles: true },
+  });
+  assert.equal(resEmpty.action, "open-launcher");
+  assert.equal(emptyStore.getState().sessions["thread:t1"].open, true);
+  assert.equal(emptyStore.getState().sessions["thread:t1"].tabs[0]?.kind, "launcher");
+  assert.equal(focusToggleCalls.length, 1);
+
+  // 2) 展开已有侧边会话标签 -> setPanelOpen(true) + 自动聚焦该侧边会话输入框
+  let composerFocused = 0;
+  let disabledFocused = 0;
+  const sideComposerEl = {
+    disabled: false,
+    getAttribute: () => null,
+    closest: () => null,
+    focus(opts) {
+      composerFocused += 1;
+      this.lastFocusOpts = opts;
+    },
+  };
+  const readOnlyComposerEl = {
+    disabled: true,
+    getAttribute: () => "true",
+    closest: () => null,
+    focus() {
+      disabledFocused += 1;
+    },
+  };
+  const makeFakeDoc = (slotEl, hidden = false) => ({
+    querySelector: sel => {
+      if (sel.includes('data-session-keepalive-scope="thread:t1"') && sel.includes('data-session-keepalive-tab="side:s1"')) {
+        return {
+          hidden,
+          inert: false,
+          getAttribute: attr => (attr === "aria-hidden" && hidden ? "true" : null),
+          querySelector: innerSel => (innerSel.includes("contenteditable") ? slotEl : null),
+        };
+      }
+      return null;
+    },
+  });
+
+  const sideStore = makeMockStore({
+    "thread:t1": {
+      open: false,
+      activeTabId: "side:s1",
+      tabs: [{ id: "side:s1", kind: "side", threadId: "side-1" }],
+    },
+  });
+  const resExpand = wsMod.toggleWorkspaceReaderPanel({
+    isDesktopReaderMode: true,
+    activeScopeKey: "thread:t1",
+    store: sideStore,
+    doc: makeFakeDoc(sideComposerEl, false),
+    scheduleFrame: fn => fn(),
+  });
+  assert.equal(resExpand.action, "expand");
+  assert.equal(sideStore.getState().sessions["thread:t1"].open, true);
+  assert.equal(composerFocused, 1, "展开已有侧边会话标签必须自动聚焦侧边输入框");
+  assert.deepEqual(sideComposerEl.lastFocusOpts, { preventScroll: true });
+
+  // 3) 只读/禁用或隐藏容器不强行聚焦；非 side 标签不误聚焦侧边输入框
+  assert.equal(wsMod.focusActiveSideTabComposer(makeFakeDoc(readOnlyComposerEl, false), "thread:t1", "side:s1"), false);
+  assert.equal(disabledFocused, 0);
+  assert.equal(wsMod.focusActiveSideTabComposer(makeFakeDoc(sideComposerEl, true), "thread:t1", "side:s1"), false);
+
+  // 4) 收起已展开面板 -> setPanelOpen(false) 且不触发侧边聚焦
+  const resCollapse = wsMod.toggleWorkspaceReaderPanel({
+    isDesktopReaderMode: true,
+    activeScopeKey: "thread:t1",
+    store: sideStore,
+    doc: makeFakeDoc(sideComposerEl, false),
+  });
+  assert.equal(resCollapse.action, "collapse");
+  assert.equal(sideStore.getState().sessions["thread:t1"].open, false);
+  assert.equal(composerFocused, 1);
+
+  // 5) 手机/Android 端不执行桌面标签面板开关
+  const mobileStore = makeMockStore({});
+  const resMobile = wsMod.toggleWorkspaceReaderPanel({
+    isDesktopReaderMode: false,
+    activeScopeKey: "thread:t1",
+    store: mobileStore,
+  });
+  assert.equal(resMobile.action, "noop");
+  assert.equal(mobileStore.getState().sessions["thread:t1"], undefined);
+});
+
+/* ---------- LPK-p0-consistent-tests-02：LP-0374 ---------- */
+
+test("LP-0374：登录页共用设置组件与返回恢复（C7-0045）、@elves/ui 动效原语统一收口（C7-0059）与公共 UI 组件零业务依赖边界（C7-0079）", async () => {
+  const { readdirSync } = await import("node:fs");
+  const [motionMod, coreModelMod, readerStoreMod, { createWorkspaceSsrLoader }] = await Promise.all([
+    importWorkspaceModule("packages/elves-ui/src/lib/motion.ts"),
+    importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/conversationCoreModel.ts"),
+    importWorkspaceModule("apps/elves-workspace/src/workspace/reader/readerStore.ts"),
+    import("./fixtures/logic-parity-test-helpers.mjs"),
+  ]);
+
+  // 1) C7-0045：设置页挂载于独立内容区（与管理 iframe 分离），登录页共用同一 SettingsPage，打开设置时保留原登录表单并聚焦返回，离开清理监听订阅
+  const loginSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/LoginScreen.tsx"), "utf8");
+  const workspaceAppSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceApp.tsx"), "utf8");
+  assert.match(loginSrc, /hidden=\{offlineSettings\.loginHidden\}/, "登录页打开设置时必须隐藏而非销毁原登录表单容器");
+  assert.match(loginSrc, /inert=\{settingsOpen \? true : undefined\}/, "登录页打开设置时原登录表单容器必须设 inert 防止底层穿透交互");
+  assert.match(loginSrc, /loadModule=\{\(\) => import\("\.\.\/pages\/settings\/index"\)\}/, "登录页必须复用同一 SettingsPage 模块");
+  assert.match(loginSrc, /<mod\.SettingsPage[\s\S]{0,240}fromLogin=\{true\}/, "登录页必须以 fromLogin={true} 挂载共用 SettingsPage");
+  assert.match(loginSrc, /settingsBtnRef\.current\?\.focus\(\{ preventScroll: true \}\)/, "关闭登录离线设置页返回时必须恢复原登录页设置按钮焦点");
+  assert.match(loginSrc, /document\.removeEventListener\("visibilitychange", onVisibility\)/, "离开登录页轮询监听时必须注销 visibilitychange");
+  assert.match(loginSrc, /window\.removeEventListener\("pagehide", onPageHide\)/, "离开登录页监听时必须注销 pagehide");
+  assert.match(loginSrc, /window\.removeEventListener\("pageshow", onPageShow\)/, "离开登录页监听时必须注销 pageshow");
+  assert.match(loginSrc, /media\.removeEventListener\?\.\("change", sync\)/, "离开登录页时必须注销媒体查询订阅");
+  assert.doesNotMatch(loginSrc, /<iframe\b/, "登录页离线设置区不得复用管理 iframe");
+  assert.match(workspaceAppSrc, /import\("\.\.\/pages\/settings\/index"\)/, "主导航设置区同样经独立内容区挂载同一 SettingsPage 模块");
+
+  // 通过 Vite SSR 渲染 LoginScreen，验证未授权态输出独立登录表单节点与离线「设置」入口（无 iframe）
+  const ssrLoader = createWorkspaceSsrLoader(REPO_ROOT);
+  try {
+    const [server, React, { renderToStaticMarkup }] = await Promise.all([ssrLoader.getSsr(), import("react"), import("react-dom/server")]);
+    const loginMod = await server.ssrLoadModule("/src/workspace/LoginScreen.tsx");
+    const html = renderToStaticMarkup(
+      React.createElement(loginMod.LoginScreen, {
+        authState: {
+          phase: "unauthenticated",
+          mode: "remote",
+          authenticated: false,
+          loginLocked: false,
+          errorMessage: "",
+          statusMessage: "",
+        },
+        isDesktopClient: false,
+        onSubmitAccessKey: async () => {},
+        onCheckLoginStatus: async () => {},
+        onRetryNative: async () => {},
+        onRetryConnection: async () => {},
+      }),
+    );
+    assert.match(html, /data-slot="elves-login-root"/);
+    assert.match(html, /elves-access-key/, "远程未授权态必须渲染原登录密钥表单");
+    assert.match(html, />设置</, "登录页必须提供离线设置入口按钮");
+    assert.doesNotMatch(html, /<iframe\b/, "登录页不得挂载管理 iframe");
+  } finally {
+    await ssrLoader.closeSsr();
+  }
+
+  // 2) C7-0059：@elves/ui/lib/motion.ts 动效常量（220/165/280/205/120/160）与等待原语完整一致
+  assert.equal(motionMod.MOTION_EXIT_RATIO, 0.75);
+  assert.equal(motionMod.MOTION_EXIT_MIN_MS, 150);
+  assert.equal(motionMod.MOTION_ENTER_MS, 220);
+  assert.equal(motionMod.MOTION_EXIT_MS, 165);
+  assert.equal(motionMod.MOTION_ENTER_FALLBACK_MS, 280);
+  assert.equal(motionMod.MOTION_EXIT_FALLBACK_MS, 205);
+  assert.equal(motionMod.MENU_EXIT_DURATION_MS, 120);
+  assert.equal(motionMod.MENU_EXIT_FALLBACK_MS, 160);
+  assert.equal(motionMod.MOTION_EASE_ENTER, "cubic-bezier(0.22, 1, 0.36, 1)");
+  assert.equal(motionMod.MOTION_EASE_EXIT, "cubic-bezier(0.4, 0, 1, 1)");
+  assert.equal(motionMod.computePanelExitDurationMs(220), 165);
+  assert.equal(motionMod.computePanelExitDurationMs(100), 150);
+  assert.equal(motionMod.computePanelExitDurationMs(400), 300);
+  assert.equal(motionMod.computePanelExitDurationMs(0), 150);
+
+  const prevMatchMedia = globalThis.matchMedia;
+  const prevWindow = globalThis.window;
+  try {
+    globalThis.matchMedia = q => ({ matches: q.includes("prefers-reduced-motion: reduce") });
+    assert.equal(motionMod.prefersReducedMotion(), true);
+    assert.equal(motionMod.canAnimateMotion({ addEventListener() {} }), false, "减少动态模式下 canAnimateMotion 必须返回 false");
+
+    globalThis.matchMedia = () => ({ matches: false });
+    globalThis.window = { getComputedStyle: () => ({}) };
+    assert.equal(motionMod.prefersReducedMotion(), false);
+    assert.equal(motionMod.canAnimateMotion({ addEventListener() {} }), true);
+
+    // waitForMotionEnd：过滤非目标元素与非匹配属性，命中后仅触发一次并移除监听
+    const listeners = new Map();
+    const fakeNode = {
+      addEventListener: (name, fn) => listeners.set(name, fn),
+      removeEventListener: (name, fn) => {
+        if (listeners.get(name) === fn) listeners.delete(name);
+      },
+    };
+    let finishedCount = 0;
+    const handle = motionMod.waitForMotionEnd(fakeNode, {
+      type: "transition",
+      name: "opacity",
+      fallbackMs: 5_000,
+      onFinish: () => {
+        finishedCount += 1;
+      },
+    });
+    assert.equal(handle.active, true);
+    listeners.get("transitionend")?.({ target: {}, propertyName: "opacity" });
+    assert.equal(finishedCount, 0, "冒泡自子节点的 transitionend 不得误触发结算");
+    listeners.get("transitionend")?.({ target: fakeNode, propertyName: "transform" });
+    assert.equal(finishedCount, 0, "非目标属性名的 transitionend 不得误触发结算");
+    listeners.get("transitionend")?.({ target: fakeNode, propertyName: "opacity" });
+    assert.equal(finishedCount, 1);
+    assert.equal(listeners.size, 0, "动效结算后必须清理事件监听");
+    handle.finish();
+    assert.equal(finishedCount, 1, "重复 finish() 必须幂等");
+
+    // dismissMenuNode(immediate: true)：移除 id、设 aria-hidden/inert 并卸载节点
+    let removed = false;
+    const attrs = new Map();
+    const menuNode = {
+      id: "tmp-menu-lp0374",
+      inert: false,
+      isConnected: true,
+      dataset: {},
+      classList: { add() {} },
+      removeAttribute: name => {
+        if (name === "id") menuNode.id = "";
+      },
+      setAttribute: (k, v) => attrs.set(k, v),
+      remove: () => {
+        removed = true;
+      },
+    };
+    motionMod.dismissMenuNode(menuNode, { immediate: true });
+    assert.equal(menuNode.id, "");
+    assert.equal(attrs.get("aria-hidden"), "true");
+    assert.equal(menuNode.inert, true);
+    assert.equal(removed, true);
+  } finally {
+    if (prevMatchMedia === undefined) delete globalThis.matchMedia;
+    else globalThis.matchMedia = prevMatchMedia;
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  }
+
+  // 3) C7-0079：@elves/ui 公共 UI 组件零业务依赖、不发起业务会话请求，归属与失效校验统一由业务层承担
+  const uiSrcRoot = path.join(REPO_ROOT, "packages/elves-ui/src");
+  const uiFiles = [];
+  const walkUi = dir => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walkUi(full);
+      else if (/\.(ts|tsx)$/.test(entry.name)) uiFiles.push(full);
+    }
+  };
+  walkUi(uiSrcRoot);
+  assert.ok(uiFiles.length >= 10, "packages/elves-ui/src 应包含公共 UI 组件与原语源码");
+
+  const forbiddenBusinessImportRe = /from\s+["'](?:@\/|.*apps\/elves-workspace|.*workspace\/runtime|.*protocol\/|.*stores\/|.*assets\/harness\/features\/)/;
+  const forbiddenBusinessApiRe = /["'`]\/api\/(?:action\/|threads|settings\/|login|logout|receipts|workspace\/)/;
+  for (const file of uiFiles) {
+    const src = readFileSync(file, "utf8");
+    const rel = path.relative(REPO_ROOT, file);
+    assert.doesNotMatch(src, forbiddenBusinessImportRe, `公共 UI 模块 ${rel} 不得导入任何业务模块`);
+    assert.doesNotMatch(src, forbiddenBusinessApiRe, `公共 UI 模块 ${rel} 不得直接提交会话或设置请求`);
+  }
+
+  // 业务层归属与失效校验实测：会话面板 bindingEpoch/threadId 与侧边阅读器 authEpoch 拦截过期/跨归属写入
+  const mainPane = coreModelMod.createConversationPaneIdentity({
+    paneId: "main-lp0374",
+    paneKind: "main",
+    threadId: "t-current",
+    backend: "codex",
+  });
+  const rebound = coreModelMod.rebindConversationPane(mainPane, "t-next");
+  assert.equal(coreModelMod.isPaneEventStale(rebound, 1, "t-next"), true, "业务层必须拦截过期 bindingEpoch 事件");
+  assert.equal(coreModelMod.isPaneEventStale(rebound, 2, "t-current"), true, "业务层必须拦截跨 threadId 归属事件");
+  assert.equal(coreModelMod.isPaneEventStale(rebound, 2, "t-next"), false);
+
+  const rStore = readerStoreMod.createReaderStore({ storage: null });
+  rStore.getState().setActiveSessionScope("thread:t-next");
+  const staleEpoch = rStore.getState().authEpoch;
+  rStore.getState().openTab({ kind: "side", threadId: "side-lp0374", title: "初始标题" }, "thread:t-next");
+  rStore.getState().disposeAllSessions();
+  rStore.getState().setActiveSessionScope("thread:t-next");
+  rStore.getState().openTab({ kind: "side", threadId: "side-lp0374", title: "新授权标题" }, "thread:t-next");
+  rStore.getState().updateThreadTitleAcrossSessions("side-lp0374", "过期授权标题", "event", staleEpoch);
+  const currentTab = rStore.getState().sessions["thread:t-next"]?.tabs.find(t => t.threadId === "side-lp0374");
+  assert.equal(currentTab?.title, "新授权标题", "业务层 authEpoch 守卫必须拦截过期授权写回标题");
 });

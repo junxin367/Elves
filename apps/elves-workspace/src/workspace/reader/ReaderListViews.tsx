@@ -1,25 +1,50 @@
-import { Badge, Button, FileIcon, Icon, SearchInput, StateBlock, StateStage, cn } from "@elves/ui";
+import { Badge, Button, FileIcon, Icon, SearchInput, Spinner, cn } from "@elves/ui";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { type MouseEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type FlattenedFileTreeRow,
+  type ProjectFileSearchDriver,
+  type ProjectFileSearchState,
+  type WorkspaceRowContextGestureController,
+  createProjectFileSearchDriver,
+  flattenVisibleFileTree,
+} from "../runtime/readerController";
+import {
+  ChangesListEmptyOrErrorState,
+  ChangesSectionItemButton,
+  FilesTreeCacheErrorBanner,
+  FilesTreeEmptyOrErrorState,
+  FilesTreeHtmlQuickActions,
+  useRestoredScrollTop,
+  useWorkspaceRowGesture,
+} from "./ReaderListViewsParts";
+import { formatChangeDirectoryLine } from "./changesModels";
+import { getParentDirectoryPath } from "./readerStoreHelpers";
 import {
   type ChangesRepositoryGroup,
   HTML_PREVIEW_MAX_BYTES,
   type ReaderChangeEntry,
   type ReaderFileContextTarget,
   type ReaderFileEntry,
+  type ReaderFilesPayload,
   type ReaderGitBranchInfo,
   type ReaderTab,
+  buildChangesGroupKey,
   displayWorkspaceName,
   displayWorkspacePath,
+  filterFileTree,
   formatChangesSummaryLine,
   formatFileEntryMetaLabel,
   formatGitBranchLabel,
   groupChangesByRepository,
   isHtmlFilePath,
   normalizeReaderPath,
+  readChangesCollapsedState,
   resolveFileEntryRepositoryBranch,
+  writeChangesCollapsedState,
 } from "./readerStore";
-import { useLongPressContextMenu } from "./useReaderHooks";
+
+export { type FlattenedFileTreeRow, flattenVisibleFileTree, useRestoredScrollTop };
 
 /*
  * 工作区右侧列表类视图（files 文件树 + changes 多仓库变更列表）：
@@ -27,121 +52,8 @@ import { useLongPressContextMenu } from "./useReaderHooks";
  * - ChangesListView：多仓库折叠分组 + Git 分支徽章 + 增删统计 + 截断/错误提示 + 右键菜单。
  */
 
-const NATURAL_COLLATOR = new Intl.Collator("zh-Hans-CN", { numeric: true, sensitivity: "base" });
 // 按 v0.1.3 基线还原（UIP-0328 桌面与手机连带，对齐 style.css:3487,3604-3606）：文件树目录行与文件行统一 30px 固定行高。
 const FILE_TREE_ROW_HEIGHT_PX = 30;
-
-export function useRestoredScrollTop(tabId: string, scrollTop: number, onScrollTopChange: (nextScrollTop: number) => void) {
-  const ref = useRef<HTMLDivElement | null>(null);
-  const lastTabIdRef = useRef<string | null>(null);
-
-  useEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    if (lastTabIdRef.current !== tabId) {
-      el.scrollTop = scrollTop;
-      lastTabIdRef.current = tabId;
-    }
-  }, [tabId, scrollTop]);
-
-  const handleScroll = useCallback(() => {
-    const el = ref.current;
-    if (!el) return;
-    onScrollTopChange(el.scrollTop);
-  }, [onScrollTopChange]);
-
-  return { ref, handleScroll };
-}
-
-function sortFileEntries(entries: ReadonlyArray<ReaderFileEntry>): ReadonlyArray<ReaderFileEntry> {
-  return [...entries].sort((a, b) => {
-    if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
-    const byName = NATURAL_COLLATOR.compare(a.name, b.name);
-    if (byName !== 0) return byName;
-    return NATURAL_COLLATOR.compare(a.path, b.path);
-  });
-}
-
-function filterFileTree(entries: ReadonlyArray<ReaderFileEntry>, query: string): ReadonlyArray<ReaderFileEntry> {
-  const needle = query.trim().toLowerCase();
-  if (!needle) return sortFileEntries(entries);
-  const matched: ReaderFileEntry[] = [];
-  for (const entry of sortFileEntries(entries)) {
-    const selfHit = entry.name.toLowerCase().includes(needle) || entry.path.toLowerCase().includes(needle);
-    if (entry.isDirectory) {
-      const filteredChildren = entry.children ? filterFileTree(entry.children, needle) : [];
-      if (selfHit || filteredChildren.length > 0) {
-        matched.push({ ...entry, children: filteredChildren });
-      }
-    } else if (selfHit) {
-      matched.push(entry);
-    }
-  }
-  return matched;
-}
-
-function formatChangeStatusMeta(status: string): { label: string; badgeText: string; variant: "success" | "warning" | "danger" | "info" | "neutral" } {
-  const code = String(status || "")
-    .trim()
-    .toUpperCase();
-  switch (code) {
-    case "A":
-      return { label: "新增", badgeText: "A 新增", variant: "success" };
-    case "M":
-      return { label: "修改", badgeText: "M 修改", variant: "warning" };
-    case "D":
-      return { label: "删除", badgeText: "D 删除", variant: "danger" };
-    case "R":
-      return { label: "重命名", badgeText: "R 重命名", variant: "info" };
-    case "C":
-      return { label: "复制", badgeText: "C 复制", variant: "info" };
-    case "U":
-      return { label: "冲突", badgeText: "U 冲突", variant: "danger" };
-    case "?":
-    case "??":
-      return { label: "未跟踪", badgeText: "? 未跟踪", variant: "success" };
-    default:
-      return { label: code || "变更", badgeText: code || "变更", variant: "neutral" };
-  }
-}
-
-function splitPathParts(filePath: string): { fileName: string; dirName: string } {
-  const normalized = normalizeReaderPath(filePath);
-  const idx = normalized.lastIndexOf("/");
-  if (idx < 0) return { fileName: normalized, dirName: "" };
-  return {
-    fileName: normalized.slice(idx + 1),
-    dirName: normalized.slice(0, idx),
-  };
-}
-
-export interface FlattenedFileTreeRow {
-  readonly entry: ReaderFileEntry;
-  readonly normalizedPath: string;
-  readonly depth: number;
-  readonly expanded: boolean;
-}
-
-/** 将可见文件树展平为一维虚拟滚动列表，支持 2,000+ 文件 60fps 滚动渲染。 */
-export function flattenVisibleFileTree(
-  nodes: ReadonlyArray<ReaderFileEntry>,
-  expandedSet: ReadonlySet<string>,
-  isFiltering: boolean,
-): ReadonlyArray<FlattenedFileTreeRow> {
-  const flat: FlattenedFileTreeRow[] = [];
-  const walk = (items: ReadonlyArray<ReaderFileEntry>, depth: number) => {
-    for (const node of items) {
-      const normalizedPath = normalizeReaderPath(node.path);
-      const expanded = node.isDirectory ? isFiltering || expandedSet.has(normalizedPath) : false;
-      flat.push({ entry: node, normalizedPath, depth, expanded });
-      if (node.isDirectory && expanded && node.children && node.children.length > 0) {
-        walk(node.children, depth + 1);
-      }
-    }
-  };
-  walk(nodes, 0);
-  return flat;
-}
 
 /**
  * 文件树与目录预览条目右侧元信息（用户要求补齐文件页内容右侧信息，对齐 6072e9be6 session-files.js:1721,2040 与 features.css:966-971）：
@@ -236,12 +148,22 @@ export interface FilesTreeViewProps {
   hideDetailHeader?: boolean;
   allowHtmlPreview?: boolean;
   onFilterChange: (query: string) => void;
+  /** 按 6072e9be6 恢复（LP-0766）：全项目后端递归搜索回调（POST /api/workspace/files 带 query）。 */
+  onSearchFiles?: (query: string, signal: AbortSignal) => Promise<ReaderFilesPayload | null>;
+  /** 按 6072e9be6 恢复（LP-0766）：同 root 命中本地搜索缓存，用于防抖后瞬时回填。 */
+  peekCachedSearch?: (query: string) => ReaderFilesPayload | null;
   onToggleDir: (dirPath: string) => void;
   onOpenFile: (path: string, line?: number | null, preferSource?: boolean) => void;
   onOpenHtmlPreview: (path: string) => void;
   onItemContextMenu?: (event: MouseEvent<HTMLElement>, target: ReaderFileContextTarget) => void;
   onItemHoverPrefetch?: (target: ReaderFileContextTarget) => void;
+  /** 按 6072e9be6 恢复（LP-0761）：右键按下/触屏按压零延迟预热回调（未传时回退 onItemHoverPrefetch）。 */
+  onItemImmediatePrefetch?: (target: ReaderFileContextTarget) => void;
   onItemHoverCancel?: () => void;
+  /** 按 6072e9be6 恢复（LP-0762）：非根子目录视图点击「上级目录」返回父目录（未传时走活跃控制器回退）。 */
+  onNavigateParent?: (parentPath: string) => void;
+  /** 按 6072e9be6 恢复（LP-0767）：展开尚未加载子项的目录时触发按需加载（未传时走活跃控制器）。 */
+  onLoadDirChildren?: (dirPath: string) => Promise<unknown> | void;
   onRefresh?: () => void;
   onScrollTopChange: (scrollTop: number) => void;
 }
@@ -264,26 +186,53 @@ interface FilesTreeRowProps {
   readonly measureElement: (node: HTMLElement | null) => void;
   readonly allowHtmlPreview: boolean;
   readonly tab: ReaderTab;
-  readonly longPress: ReturnType<typeof useLongPressContextMenu>;
+  readonly rowGesture: WorkspaceRowContextGestureController;
   readonly actions: FilesTreeRowActions;
 }
 
-function FilesTreeRow({ flatRow, virtualStart, virtualIndex, measureElement, allowHtmlPreview, tab, longPress, actions }: FilesTreeRowProps) {
-  const { entry: node, normalizedPath, depth, expanded } = flatRow;
-  const rowTitle = displayWorkspacePath(normalizedPath);
+function FilesTreeRow({ flatRow, virtualStart, virtualIndex, measureElement, allowHtmlPreview, tab, rowGesture, actions }: FilesTreeRowProps) {
+  const { entry: node, normalizedPath, depth, expanded, rowKind, statusKind, statusText } = flatRow;
   const depthIndentStyle = depth > 0 ? { paddingLeft: `${6 + depth * 18}px` } : undefined;
-  const ctxTarget: ReaderFileContextTarget = {
+  // 按 6072e9be6 恢复（LP-0767）：旧位置 assets/harness/session-files.js:1733-1739,1758-1760，渲染子目录懒加载与失败状态行。
+  if (rowKind === "status") {
+    return (
+      <div
+        role="none"
+        data-index={virtualIndex}
+        ref={measureElement}
+        className="absolute top-0 left-0 w-full"
+        style={{ transform: `translateY(${virtualStart}px)` }}
+      >
+        <p
+          role="status"
+          data-dir-status={statusKind}
+          data-dir-path={node.path}
+          style={depthIndentStyle}
+          className={cn(
+            "session-files-tree-status m-0 flex h-[30px] items-center truncate pr-2 text-[0.78571rem]",
+            statusKind === "error" ? "error-text text-danger-text" : "text-muted",
+          )}
+        >
+          {statusText || "正在读取目录…"}
+        </p>
+      </div>
+    );
+  }
+  const rowTitle = displayWorkspacePath(normalizedPath);
+  const ctxTarget = {
     kind: node.isDirectory ? "directory" : "file",
     path: normalizedPath,
     absolutePath: node.absolutePath,
     sourceThreadId: tab.sourceThreadId,
     sourceProjectId: tab.sourceProjectId,
-  };
+    ...(typeof node.size === "number" ? { size: node.size } : {}),
+  } as ReaderFileContextTarget;
   // 用户要求：超过 4 MiB 的 HTML 不走隔离预览租约，文件树点击直接以分块源码滚动加载打开。
   const htmlCapable =
     !node.isDirectory && allowHtmlPreview && isHtmlFilePath(normalizedPath) && !(typeof node.size === "number" && node.size > HTML_PREVIEW_MAX_BYTES);
   const isUnsupported = !node.isDirectory && node.kind === "unsupported";
 
+  // 用户要求文件树中的文件与目录右键/手机长按均使用工作区上下文菜单（目录开放「引用此目录到输入框」与路径复制，不含纯文件打开项）；不支持项保持原交互。（LP-0767 按 6072e9be6 恢复）
   return (
     <div
       role="none"
@@ -302,22 +251,31 @@ function FilesTreeRow({ flatRow, virtualStart, virtualIndex, measureElement, all
         title={rowTitle}
         data-path={normalizedPath}
         data-depth={depth}
-        onClick={() =>
-          node.isDirectory
-            ? actions.onToggleDir(normalizedPath)
-            : htmlCapable
-              ? actions.onOpenHtmlPreview(normalizedPath)
-              : actions.onOpenFile(normalizedPath, null, isHtmlFilePath(normalizedPath))
-        }
-        onContextMenu={event => actions.onItemContextMenu?.(event, ctxTarget)}
-        onTouchStart={event => longPress.onTouchStart(event, ctxTarget)}
-        onTouchMove={longPress.onTouchMove}
-        onTouchEnd={longPress.onTouchEnd}
-        onTouchCancel={longPress.onTouchCancel}
-        onPointerEnter={() => {
-          if (!node.isDirectory) actions.onItemHoverPrefetch?.(ctxTarget);
+        onClick={event => {
+          if (rowGesture.shouldSuppressClick(ctxTarget)) {
+            event.preventDefault();
+            event.stopPropagation();
+            return;
+          }
+          if (node.isDirectory) actions.onToggleDir(normalizedPath);
+          else if (htmlCapable) actions.onOpenHtmlPreview(normalizedPath);
+          else actions.onOpenFile(normalizedPath, null, isHtmlFilePath(normalizedPath));
         }}
-        onPointerLeave={() => actions.onItemHoverCancel?.()}
+        onContextMenu={isUnsupported ? undefined : event => rowGesture.onContextMenu(event, ctxTarget)}
+        onKeyDown={isUnsupported ? undefined : event => rowGesture.onKeyDown(event, ctxTarget)}
+        onPointerDown={isUnsupported ? undefined : event => rowGesture.onPointerDown(event, ctxTarget, !node.isDirectory)}
+        onPointerMove={isUnsupported ? undefined : rowGesture.onPointerMove}
+        onPointerUp={isUnsupported ? undefined : rowGesture.onPointerUp}
+        onPointerCancel={isUnsupported ? undefined : rowGesture.onPointerCancel}
+        onPointerEnter={
+          isUnsupported
+            ? undefined
+            : event => {
+                if (event.pointerType !== "mouse") return;
+                if (!node.isDirectory) actions.onItemHoverPrefetch?.(ctxTarget);
+              }
+        }
+        onPointerLeave={isUnsupported ? undefined : () => actions.onItemHoverCancel?.()}
         style={depthIndentStyle}
         className={cn(
           FILE_TREE_ROW_BUTTON_BASE_CLASS,
@@ -360,28 +318,12 @@ function FilesTreeRow({ flatRow, virtualStart, virtualIndex, measureElement, all
         />
       </button>
       {htmlCapable ? (
-        <div className="pointer-events-none absolute top-1/2 right-1.5 flex shrink-0 -translate-y-1/2 items-center gap-1 rounded-[4px] bg-hover pl-1 opacity-0 transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100">
-          <Button
-            variant="ghost"
-            size="sm"
-            compact
-            aria-label={`查看源码：${node.name}`}
-            onClick={() => actions.onOpenFile(normalizedPath)}
-            className="h-6 min-h-6 min-w-0 px-1.5"
-          >
-            源码
-          </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            compact
-            aria-label={`沙盒预览：${node.name}`}
-            onClick={() => actions.onOpenHtmlPreview(normalizedPath)}
-            className="h-6 min-h-6 min-w-0 px-1.5"
-          >
-            预览
-          </Button>
-        </div>
+        <FilesTreeHtmlQuickActions
+          nodeName={node.name}
+          normalizedPath={normalizedPath}
+          onOpenFile={actions.onOpenFile}
+          onOpenHtmlPreview={actions.onOpenHtmlPreview}
+        />
       ) : null}
     </div>
   );
@@ -390,23 +332,51 @@ function FilesTreeRow({ flatRow, virtualStart, virtualIndex, measureElement, all
 export function FilesTreeView({
   tab,
   hideDetailHeader = false,
-  allowHtmlPreview = true,
+  // 按 6072e9be6 恢复（LP-0347）：旧位置 assets/harness/session-files.js:1191，默认关闭 HTML 隔离预览。
+  allowHtmlPreview = false,
   onFilterChange,
+  onSearchFiles,
+  peekCachedSearch,
   onToggleDir,
   onOpenFile,
   onOpenHtmlPreview,
   onItemContextMenu,
   onItemHoverPrefetch,
+  onItemImmediatePrefetch,
   onItemHoverCancel,
+  onNavigateParent,
+  onLoadDirChildren,
   onRefresh,
   onScrollTopChange,
 }: FilesTreeViewProps) {
   const { ref: scrollRef, handleScroll } = useRestoredScrollTop(tab.id, tab.scrollTop, onScrollTopChange);
   // 用户要求“文件”右键/手机长按复用会话同款右键菜单，不在此处再拼一套操作列表；
   // PC 和安卓独立窗口入口由底层按文件类型与平台自动控制。
-  const longPress = useLongPressContextMenu(onItemContextMenu);
+  const rowGesture = useWorkspaceRowGesture({
+    onItemContextMenu,
+    onItemHoverPrefetch,
+    onItemImmediatePrefetch,
+    onItemHoverCancel,
+  });
+  const [searchState, setSearchState] = useState<ProjectFileSearchState>({ searching: false, matches: null, truncated: false, error: null });
+  const [dirLoadTick, setDirLoadTick] = useState(0);
+  const searchDriverRef = useRef<ProjectFileSearchDriver | null>(null);
+  if (!searchDriverRef.current) searchDriverRef.current = createProjectFileSearchDriver(setSearchState);
+
+  useEffect(() => () => searchDriverRef.current?.cancel(), [tab.id]);
+  useEffect(() => searchDriverRef.current?.subscribeDirLoadState(tab.scopeKey, tab.id, () => setDirLoadTick(n => n + 1)), [tab.id, tab.scopeKey]);
+
+  const handleFilterInputChange = useCallback(
+    (nextQuery: string) => {
+      onFilterChange(nextQuery);
+      searchDriverRef.current?.updateQuery(nextQuery, { onSearchFiles, peekCachedSearch });
+    },
+    [onFilterChange, onSearchFiles, peekCachedSearch],
+  );
+
   const entries = tab.filesData ?? [];
   const filesSubPath = tab.filesMeta?.path ?? tab.path;
+  const normalizedFilesSubPath = normalizeReaderPath(filesSubPath);
   const filesHeaderPath = tab.filesMeta?.root
     ? filesSubPath
       ? `${tab.filesMeta.root}/${filesSubPath}`
@@ -415,7 +385,32 @@ export function FilesTreeView({
   const filteredEntries = useMemo(() => filterFileTree(entries, tab.filterQuery), [entries, tab.filterQuery]);
   const expandedSet = useMemo(() => new Set(tab.expandedDirs), [tab.expandedDirs]);
   const isFiltering = tab.filterQuery.trim().length > 0;
-  const flatRows = useMemo(() => flattenVisibleFileTree(filteredEntries, expandedSet, isFiltering), [filteredEntries, expandedSet, isFiltering]);
+  const usingRemoteMatches = isFiltering && searchState.matches !== null;
+  const dirLoadState = useMemo(
+    () => searchDriverRef.current?.getDirLoadState(tab.scopeKey, tab.id) ?? { pending: new Set<string>(), errors: {} },
+    [dirLoadTick, tab.id, tab.scopeKey],
+  );
+  const flatRows = useMemo<ReadonlyArray<FlattenedFileTreeRow>>(
+    () =>
+      usingRemoteMatches
+        ? (searchState.matches ?? []).map(entry => ({ entry, normalizedPath: normalizeReaderPath(entry.path), depth: 0, expanded: false }))
+        : flattenVisibleFileTree(filteredEntries, expandedSet, isFiltering, {
+            pendingDirs: dirLoadState.pending,
+            dirErrors: dirLoadState.errors,
+            showUnloadedPlaceholder: true,
+          }),
+    [dirLoadState.errors, dirLoadState.pending, expandedSet, filteredEntries, isFiltering, searchState.matches, usingRemoteMatches],
+  );
+  useEffect(() => {
+    if (isFiltering || usingRemoteMatches) return;
+    for (const row of flatRows) {
+      if (row.rowKind !== "status" || row.statusKind !== "loading") continue;
+      const dirPath = normalizeReaderPath(row.entry.path);
+      if (!dirPath || dirLoadState.pending.has(dirPath) || dirLoadState.errors[dirPath]) continue;
+      if (onLoadDirChildren) void onLoadDirChildren(dirPath);
+      else void searchDriverRef.current?.loadDirChildren(tab, dirPath);
+    }
+  }, [dirLoadState.errors, dirLoadState.pending, flatRows, isFiltering, onLoadDirChildren, tab, usingRemoteMatches]);
 
   const treeVirtualizer = useVirtualizer({
     count: flatRows.length,
@@ -426,7 +421,28 @@ export function FilesTreeView({
   });
 
   const virtualTreeRows = treeVirtualizer.getVirtualItems();
-  const showTree = entries.length > 0 && flatRows.length > 0;
+  const showTree = (entries.length > 0 || usingRemoteMatches) && flatRows.length > 0;
+  const visibleEntryCount = useMemo(() => flatRows.reduce((sum, row) => sum + (row.rowKind === "status" ? 0 : 1), 0), [flatRows]);
+  const canNavigateParent = !isFiltering && Boolean(normalizedFilesSubPath && normalizedFilesSubPath !== "/");
+  const parentDirPath = canNavigateParent ? getParentDirectoryPath(normalizedFilesSubPath) : "";
+  // 按 6072e9be6 恢复（LP-0762 / LP-0763）：旧位置 assets/harness/session-files.js:1252-1256,1794,1804，展示搜索匹配数、2000 项截断与空目录提示。
+  const metaRightText = searchState.error
+    ? searchState.error
+    : usingRemoteMatches
+      ? searchState.truncated
+        ? "搜索结果较多，仅显示前 2000 项。"
+        : `${searchState.matches?.length ?? 0} 个匹配文件`
+      : isFiltering
+        ? `${visibleEntryCount} 个匹配文件`
+        : tab.filesMeta?.truncated
+          ? "目录较大，仅显示前 2000 项。"
+          : entries.length > 0
+            ? `${visibleEntryCount} 项可见`
+            : tab.loadState === "loading"
+              ? "读取中"
+              : tab.loadState === "error"
+                ? tab.errorMessage || "读取失败"
+                : "此目录为空。";
   const rowActions: FilesTreeRowActions = {
     onToggleDir,
     onOpenFile,
@@ -442,7 +458,7 @@ export function FilesTreeView({
 
       <div className="session-tools-page session-tools-changes flex min-h-0 flex-1 flex-col overflow-hidden">
         {/* 按 v0.1.3 基线还原（UIP-0324 / UIP-0325 / UIP-0326）：52px 页头下方搜索框外边距 10px 14px 0、外框 36px（输入框高 34px、宽 638px、left=1267px、padding-left 10px）、无前置放大镜图标，placeholder 与 aria-label 均为「搜索项目文件」，文件树不重复挂载刷新按钮（保留错误态重试入口）。 */}
-        <div className="flex shrink-0 items-center px-[14px] pt-[10px]">
+        <div className="relative flex shrink-0 items-center px-[14px] pt-[10px]">
           <SearchInput
             size="md"
             showSearchIcon={false}
@@ -450,18 +466,51 @@ export function FilesTreeView({
             placeholder="搜索项目文件"
             aria-label="搜索项目文件"
             clearLabel="清除项目文件搜索"
-            onValueChange={onFilterChange}
+            onValueChange={handleFilterInputChange}
             className="session-tools-file-search-control session-files-search-host min-w-0 flex-1 bg-side text-[length:var(--control-font-size-sm,12px)] leading-[1.4]"
             inputClassName="session-tools-file-search"
           />
+          <span
+            data-file-search-spinner="true"
+            hidden={!searchState.searching}
+            aria-hidden="true"
+            className={cn(
+              "session-files-search-spinner pointer-events-none absolute right-[44px] inline-flex items-center text-muted",
+              !searchState.searching && "hidden",
+            )}
+          >
+            <Spinner size={12} />
+          </span>
         </div>
+
+        {/* 按 6072e9be6 恢复（LP-0762）：旧位置 assets/harness/session-files.js:1132,1144，非根子目录视图提供「上级目录」按钮。 */}
+        {canNavigateParent ? (
+          <div className="flex shrink-0 items-center px-[14px] pt-1.5">
+            <Button
+              variant="ghost"
+              size="sm"
+              compact
+              data-files-parent-button="true"
+              onClick={() => (onNavigateParent ? onNavigateParent(parentDirPath) : void searchDriverRef.current?.navigateParent(tab, parentDirPath))}
+              className="h-7 min-h-7 px-2 text-fg-secondary hover:enabled:text-fg"
+            >
+              上级目录
+            </Button>
+          </div>
+        ) : null}
 
         {/* 遵循 DESIGN.md 第 31.1 条与用户要求：使用常驻固定 28px 元信息栏替代反复显隐的 listStatus，
             搜索或切换目录时文件树顶边坐标 0px 跳动，且不再在搜索框与列表间插入“正在搜索项目文件…”。 */}
         <div className="flex h-7 min-h-7 shrink-0 items-center justify-between gap-2 border-b border-line bg-side/40 px-3 text-[0.78571rem] text-muted">
           <span className="min-w-0 truncate">{tab.sourceProjectId ? `项目 ${tab.sourceProjectId}` : "当前工作区"}</span>
-          <span className="shrink-0 tabular-nums">{entries.length > 0 ? `${flatRows.length} 项可见` : tab.loadState === "loading" ? "读取中" : "0 项"}</span>
+          <span className={cn("shrink-0 tabular-nums", searchState.error && "text-danger-text")}>{metaRightText}</span>
         </div>
+
+        {/* 按 6072e9be6 恢复（LP-0763）：旧位置 assets/harness/session-files.js:1613-1623，
+            已有文件列表缓存时刷新目录失败（非 401/403/404/409/422），标红显示「正在显示上次内容：…」+「重试」按钮。 */}
+        {tab.errorMessage && entries.length > 0 && !usingRemoteMatches ? (
+          <FilesTreeCacheErrorBanner errorMessage={tab.errorMessage} onRefresh={onRefresh} />
+        ) : null}
 
         {/* 按 v0.1.3 基线还原（UIP-0331 桌面与手机连带）：role="tree" 直接挂载在滚动容器自身（width 668px、height 818px、overflow-y auto、padding 2px 6px 12px 6px）。 */}
         <div
@@ -474,42 +523,14 @@ export function FilesTreeView({
             showTree && "session-tools-file-list session-files-list pt-[2px] pr-[6px] pb-[12px] pl-[6px]",
           )}
         >
-          {tab.loadState === "loading" && entries.length === 0 ? (
-            <StateStage className="px-4">
-              <StateBlock kind="loading" title="正在读取项目文件…" />
-            </StateStage>
-          ) : tab.loadState === "error" && entries.length === 0 ? (
-            <StateStage className="px-4">
-              <StateBlock
-                kind="error"
-                title="无法读取项目文件"
-                description={tab.errorMessage || "请检查当前会话或项目目录是否可用。"}
-                actions={
-                  onRefresh ? (
-                    <Button variant="secondary" size="sm" onClick={onRefresh}>
-                      重试
-                    </Button>
-                  ) : undefined
-                }
-              />
-            </StateStage>
-          ) : entries.length === 0 ? (
-            <StateStage className="px-4">
-              <StateBlock kind="empty" title="当前工作区暂无可浏览文件" description="请先选择有效会话或项目目录。" />
-            </StateStage>
-          ) : flatRows.length === 0 ? (
-            <StateStage className="px-4">
-              <StateBlock
-                kind="no-results"
-                title="没有匹配的文件"
-                description={`未找到包含「${tab.filterQuery.trim()}」的路径。`}
-                actions={
-                  <Button variant="secondary" size="sm" onClick={() => onFilterChange("")}>
-                    清除筛选
-                  </Button>
-                }
-              />
-            </StateStage>
+          {!showTree ? (
+            <FilesTreeEmptyOrErrorState
+              tab={tab}
+              entriesCount={entries.length}
+              usingRemoteMatches={usingRemoteMatches}
+              onRefresh={onRefresh}
+              onClearFilter={() => handleFilterInputChange("")}
+            />
           ) : (
             <div role="none" className="relative w-full" style={{ height: `${treeVirtualizer.getTotalSize()}px` }}>
               {virtualTreeRows.map(virtualRow => {
@@ -524,7 +545,7 @@ export function FilesTreeView({
                     measureElement={treeVirtualizer.measureElement}
                     allowHtmlPreview={allowHtmlPreview}
                     tab={tab}
-                    longPress={longPress}
+                    rowGesture={rowGesture}
                     actions={rowActions}
                   />
                 );
@@ -545,6 +566,8 @@ export interface ChangesListViewProps {
   onOpenDiff: (entry: ReaderChangeEntry) => void;
   onItemContextMenu?: (event: MouseEvent<HTMLElement>, target: ReaderFileContextTarget) => void;
   onItemHoverPrefetch?: (target: ReaderFileContextTarget) => void;
+  /** 按 6072e9be6 恢复（LP-0761）：右键按下/触屏按压零延迟预热回调（未传时回退 onItemHoverPrefetch）。 */
+  onItemImmediatePrefetch?: (target: ReaderFileContextTarget) => void;
   onItemHoverCancel?: () => void;
   onRefresh?: () => void;
   onScrollTopChange: (scrollTop: number) => void;
@@ -554,28 +577,26 @@ function ChangesRepoGroupSection({
   repo,
   needle,
   isRepoCollapsed,
-  collapsedSections,
+  collapsedMap,
   sourceThreadId,
   sourceProjectId,
-  longPress,
+  rowGesture,
   onToggleRepo,
   onToggleSection,
   onOpenDiff,
-  onItemContextMenu,
   onItemHoverPrefetch,
   onItemHoverCancel,
 }: {
   readonly repo: ChangesRepositoryGroup;
   readonly needle: string;
   readonly isRepoCollapsed: boolean;
-  readonly collapsedSections: ReadonlySet<string>;
+  readonly collapsedMap: Readonly<Record<string, boolean>>;
   readonly sourceThreadId?: string;
   readonly sourceProjectId?: string;
-  readonly longPress: ReturnType<typeof useLongPressContextMenu>;
+  readonly rowGesture: WorkspaceRowContextGestureController;
   readonly onToggleRepo: (repoKey: string) => void;
   readonly onToggleSection: (sectionKey: string) => void;
   readonly onOpenDiff: (entry: ReaderChangeEntry) => void;
-  readonly onItemContextMenu?: (event: MouseEvent<HTMLElement>, target: ReaderFileContextTarget) => void;
   readonly onItemHoverPrefetch?: (target: ReaderFileContextTarget) => void;
   readonly onItemHoverCancel?: () => void;
 }) {
@@ -634,8 +655,8 @@ function ChangesRepoGroupSection({
           ) : null}
 
           {repo.sections.map(group => {
-            const secKey = `${repo.key}::${group.section}`;
-            const isSecCollapsed = !needle && collapsedSections.has(secKey);
+            const secKey = buildChangesGroupKey(repo.path, group.section);
+            const isSecCollapsed = !needle && collapsedMap[secKey] === true;
             return (
               <section key={secKey} aria-label={`${repo.label} ${group.label}`}>
                 <button
@@ -659,67 +680,22 @@ function ChangesRepoGroupSection({
                 {!isSecCollapsed ? (
                   <div className="py-1">
                     {group.items.map(item => {
-                      const { fileName, dirName } = splitPathParts(item.path);
-                      const statusMeta = formatChangeStatusMeta(item.status);
+                      // 按 6072e9be6 恢复（LP-0782）：旧位置 assets/harness/session-tools/changes-views.js:296-301，保留「{directory} · 原路径：{oldPath}」副行格式。
+                      const directoryLine = formatChangeDirectoryLine(item.path, item.oldPath);
                       const rowKey = `${item.repository ?? ""}::${item.section}::${item.path}`;
-                      const ctxTarget: ReaderFileContextTarget = {
-                        kind: "change",
-                        path: item.path,
-                        repository: item.repository,
-                        section: item.section,
-                        status: item.status,
-                        sourceThreadId,
-                        sourceProjectId,
-                        changeEntry: item,
-                      };
-
                       return (
-                        <button
+                        <ChangesSectionItemButton
                           key={rowKey}
-                          type="button"
-                          title={item.oldPath ? `${displayWorkspacePath(item.oldPath)} → ${displayWorkspacePath(item.path)}` : displayWorkspacePath(item.path)}
-                          onClick={() => onOpenDiff(item)}
-                          onContextMenu={event => onItemContextMenu?.(event, ctxTarget)}
-                          onTouchStart={event => longPress.onTouchStart(event, ctxTarget)}
-                          onTouchMove={longPress.onTouchMove}
-                          onTouchEnd={longPress.onTouchEnd}
-                          onTouchCancel={longPress.onTouchCancel}
-                          onPointerEnter={() => onItemHoverPrefetch?.(ctxTarget)}
-                          onPointerLeave={() => onItemHoverCancel?.()}
-                          className={cn(
-                            "elves-focus-ring flex w-full items-center justify-between gap-2 border-0 bg-transparent px-3 py-1.5 text-left",
-                            "cursor-pointer transition-colors duration-150 hover:bg-hover",
-                          )}
-                        >
-                          <div className="flex min-w-0 flex-1 flex-col">
-                            <div className="flex min-w-0 items-center gap-1.5">
-                              <FileIcon path={item.path} />
-                              <span className="truncate text-[0.92857rem] font-medium text-fg">{displayWorkspaceName(fileName || item.path)}</span>
-                              {!repo.useRepoHeader && item.repository ? (
-                                <Badge variant="neutral" size="sm">
-                                  {item.repository}
-                                </Badge>
-                              ) : null}
-                            </div>
-                            {dirName || item.oldPath ? (
-                              <span className="truncate text-[0.78571rem] text-muted">
-                                {item.oldPath ? `${displayWorkspacePath(item.oldPath)} → ${displayWorkspacePath(item.path)}` : displayWorkspacePath(dirName)}
-                              </span>
-                            ) : null}
-                          </div>
-
-                          <div className="flex shrink-0 items-center gap-2">
-                            {typeof item.additions === "number" || typeof item.deletions === "number" ? (
-                              <span className="inline-flex items-center gap-1 font-mono text-[0.78571rem] tabular-nums">
-                                {typeof item.additions === "number" && item.additions > 0 ? <span className="text-success-text">+{item.additions}</span> : null}
-                                {typeof item.deletions === "number" && item.deletions > 0 ? <span className="text-danger-text">-{item.deletions}</span> : null}
-                              </span>
-                            ) : null}
-                            <Badge variant={statusMeta.variant} size="sm">
-                              {statusMeta.badgeText}
-                            </Badge>
-                          </div>
-                        </button>
+                          item={item}
+                          directoryLine={directoryLine}
+                          useRepoHeader={repo.useRepoHeader}
+                          sourceThreadId={sourceThreadId}
+                          sourceProjectId={sourceProjectId}
+                          rowGesture={rowGesture}
+                          onOpenDiff={onOpenDiff}
+                          onItemHoverPrefetch={onItemHoverPrefetch}
+                          onItemHoverCancel={onItemHoverCancel}
+                        />
                       );
                     })}
                   </div>
@@ -740,15 +716,38 @@ export function ChangesListView({
   onOpenDiff,
   onItemContextMenu,
   onItemHoverPrefetch,
+  onItemImmediatePrefetch,
   onItemHoverCancel,
   onRefresh,
   onScrollTopChange,
 }: ChangesListViewProps) {
   const { ref: scrollRef, handleScroll } = useRestoredScrollTop(tab.id, tab.scrollTop, onScrollTopChange);
   // 用户要求“变更”右键/手机长按使用会话同款右键菜单，独立预览仍保留仓库及暂存分区，不把多仓库同名文件替换成工作区文件预览。
-  const longPress = useLongPressContextMenu(onItemContextMenu);
-  const [collapsedRepos, setCollapsedRepos] = useState<ReadonlySet<string>>(() => new Set());
-  const [collapsedSections, setCollapsedSections] = useState<ReadonlySet<string>>(() => new Set());
+  const rowGesture = useWorkspaceRowGesture({
+    onItemContextMenu,
+    onItemHoverPrefetch,
+    onItemImmediatePrefetch,
+    onItemHoverCancel,
+  });
+  // 按 6072e9be6 恢复（LP-0268）：按作用域/根路径持久化各仓库与分区折叠状态（旧位置 changes-protocol.js:206-217）。
+  const collapseScopeKey = tab.scopeKey || tab.changesMeta?.root || "";
+  const [collapsedMap, setCollapsedMap] = useState<Readonly<Record<string, boolean>>>(() => readChangesCollapsedState(collapseScopeKey));
+  // 按 6072e9be6 恢复（LP-0271）：仅用户手动点击刷新期间禁用刷新按钮并标记 aria-busy 防重入，后台静默更新不禁用（旧位置 13-context-menu-live-store.case.mjs:1435）。
+  const [manualRefreshing, setManualRefreshing] = useState(false);
+  const mountedRef = useRef(true);
+  const manualRefreshingRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    setCollapsedMap(readChangesCollapsedState(collapseScopeKey));
+  }, [collapseScopeKey]);
+
   const entries = tab.changesData ?? [];
   const meta = tab.changesMeta;
   const needle = tab.filterQuery.trim();
@@ -758,23 +757,31 @@ export function ChangesListView({
   const repoGroups = useMemo(() => groupChangesByRepository(entries, meta, tab.filterQuery), [entries, meta, tab.filterQuery]);
   const totalVisibleFiles = useMemo(() => repoGroups.reduce((sum, repo) => sum + repo.fileCount, 0), [repoGroups]);
 
-  const toggleRepo = (repoKey: string) => {
-    setCollapsedRepos(prev => {
-      const next = new Set(prev);
-      if (next.has(repoKey)) next.delete(repoKey);
-      else next.add(repoKey);
-      return next;
-    });
-  };
+  const toggleCollapsedKey = useCallback(
+    (storageKey: string) => {
+      setCollapsedMap(prev => {
+        const next: Record<string, boolean> = { ...prev };
+        if (next[storageKey]) delete next[storageKey];
+        else next[storageKey] = true;
+        writeChangesCollapsedState(collapseScopeKey, next);
+        return next;
+      });
+    },
+    [collapseScopeKey],
+  );
 
-  const toggleSection = (sectionKey: string) => {
-    setCollapsedSections(prev => {
-      const next = new Set(prev);
-      if (next.has(sectionKey)) next.delete(sectionKey);
-      else next.add(sectionKey);
-      return next;
+  const toggleRepo = useCallback((repoKey: string) => toggleCollapsedKey(`repo:${repoKey}`), [toggleCollapsedKey]);
+  const toggleSection = useCallback((sectionKey: string) => toggleCollapsedKey(sectionKey), [toggleCollapsedKey]);
+
+  const handleManualRefresh = useCallback(() => {
+    if (!onRefresh || manualRefreshingRef.current) return;
+    manualRefreshingRef.current = true;
+    setManualRefreshing(true);
+    void Promise.resolve(onRefresh()).finally(() => {
+      manualRefreshingRef.current = false;
+      if (mountedRef.current) setManualRefreshing(false);
     });
-  };
+  }, [onRefresh]);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-reader-view="changes">
@@ -791,9 +798,11 @@ export function ChangesListView({
                 variant="plain"
                 size="sm"
                 iconOnly
+                disabled={manualRefreshing}
+                aria-busy={manualRefreshing ? "true" : undefined}
                 aria-label="刷新变更"
                 title="刷新变更"
-                onClick={onRefresh}
+                onClick={handleManualRefresh}
                 className="session-tools-refresh h-8 w-8 min-h-8 min-w-8 shrink-0 border-0 bg-transparent text-fg"
               >
                 <Icon name="refresh" size={16} />
@@ -819,11 +828,22 @@ export function ChangesListView({
           />
         </div>
 
-        {/* 按 v0.1.3 基线还原（UIP-0346）：恢复搜索框下方仓库与变更数量汇总行（如「2 个仓库 · 1 项变更」），下方保留 UIP-0353 琥珀色告警横条。 */}
+        {/* 按 v0.1.3 基线还原（UIP-0346）并按 6072e9be6 恢复（LP-0777）：恢复搜索框下方仓库与变更数量汇总行及截断换行提示，下方保留 UIP-0353 琥珀色告警横条。 */}
         {changesSummaryText ? (
-          <p role="status" className="session-tools-status m-0 shrink-0 px-[14px] py-2 text-[0.78571rem] leading-[1.7] text-fg-secondary">
+          <p role="status" className="session-tools-status m-0 shrink-0 whitespace-pre-line px-[14px] py-2 text-[0.78571rem] leading-[1.7] text-fg-secondary">
             {changesSummaryText}
           </p>
+        ) : null}
+
+        {/* 按 6072e9be6 恢复（LP-0778）：旧位置 assets/harness/session-tools/changes-store.js:750,850-856，已有缓存但请求失败时明确显示「正在显示上次缓存：...」。 */}
+        {tab.errorMessage && (entries.length > 0 || tab.loadState === "ready") ? (
+          <div
+            role="status"
+            data-changes-cache-notice="true"
+            className="session-tools-status session-tools-cache-note shrink-0 border-b border-line bg-side/50 px-3 py-1.5 text-[length:var(--control-font-size-sm,12px)] text-warning-text"
+          >
+            {tab.errorMessage}
+          </div>
         ) : null}
 
         {meta?.truncated || meta?.message ? (
@@ -833,42 +853,20 @@ export function ChangesListView({
         ) : null}
 
         <div ref={scrollRef} onScroll={handleScroll} className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
-          {tab.loadState === "loading" && entries.length === 0 ? (
-            <StateStage className="px-4">
-              <StateBlock kind="loading" title="正在读取 Git 变更…" />
-            </StateStage>
-          ) : tab.loadState === "error" && entries.length === 0 ? (
-            <StateStage className="px-4">
-              <StateBlock
-                kind="error"
-                title="无法读取 Git 变更"
-                description={tab.errorMessage || "当前目录可能不是 Git 仓库或访问受限。"}
-                actions={
-                  onRefresh ? (
-                    <Button variant="secondary" size="sm" onClick={onRefresh}>
-                      重试
-                    </Button>
-                  ) : undefined
-                }
-              />
-            </StateStage>
-          ) : entries.length === 0 && repoGroups.length === 0 ? (
-            <StateStage className="px-4">
-              <StateBlock kind="empty" title="当前工作区没有未提交变更" description={meta?.message || "工作目录干净，暂无需要查看的差异。"} />
-            </StateStage>
-          ) : totalVisibleFiles === 0 && repoGroups.every(repo => !repo.error) ? (
-            <StateStage className="px-4">
-              <StateBlock
-                kind="no-results"
-                title="没有匹配的变更文件"
-                description={`未找到包含「${needle}」的变更项。`}
-                actions={
-                  <Button variant="secondary" size="sm" onClick={() => onFilterChange("")}>
-                    清除筛选
-                  </Button>
-                }
-              />
-            </StateStage>
+          {(tab.loadState === "loading" && entries.length === 0) ||
+          (tab.loadState === "error" && entries.length === 0) ||
+          (entries.length === 0 && repoGroups.length === 0) ||
+          (totalVisibleFiles === 0 && repoGroups.every(repo => !repo.error)) ? (
+            <ChangesListEmptyOrErrorState
+              tab={tab}
+              entriesCount={entries.length}
+              repoGroupCount={repoGroups.length}
+              needle={needle}
+              emptyDescription={meta?.message || "工作目录干净，暂无需要查看的差异。"}
+              noResultsTitle="没有匹配的变更文件。"
+              onRefresh={onRefresh}
+              onClearFilter={() => onFilterChange("")}
+            />
           ) : (
             <div className="divide-y divide-line">
               {repoGroups.map(repo => (
@@ -876,15 +874,14 @@ export function ChangesListView({
                   key={repo.key}
                   repo={repo}
                   needle={needle}
-                  isRepoCollapsed={!needle && collapsedRepos.has(repo.key)}
-                  collapsedSections={collapsedSections}
+                  isRepoCollapsed={!needle && collapsedMap[`repo:${repo.key}`] === true}
+                  collapsedMap={collapsedMap}
                   sourceThreadId={tab.sourceThreadId}
                   sourceProjectId={tab.sourceProjectId}
-                  longPress={longPress}
+                  rowGesture={rowGesture}
                   onToggleRepo={toggleRepo}
                   onToggleSection={toggleSection}
                   onOpenDiff={onOpenDiff}
-                  onItemContextMenu={onItemContextMenu}
                   onItemHoverPrefetch={onItemHoverPrefetch}
                   onItemHoverCancel={onItemHoverCancel}
                 />

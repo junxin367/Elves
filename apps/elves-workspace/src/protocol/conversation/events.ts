@@ -1,7 +1,14 @@
 import { handleRemoteChannelEvent } from "../../../../../assets/harness/channels.js";
 import { receiveDiagnosticRequest } from "../../../../../assets/harness/diagnostics.js";
 import { notice } from "../ui/host-hooks";
-import { loadSidebar, receiveSharedSettings, renderSidebar, requireAuthentication, resolvePending } from "../core/actions";
+import {
+  loadSidebar,
+  receiveSharedSettings,
+  refreshSkillCatalog as defaultRefreshSkillCatalog,
+  renderSidebar,
+  requireAuthentication,
+  resolvePending,
+} from "../core/actions";
 import { dispatchToSubscribedPanes, getMainConversationPane, getSubscribedConversationPanes, readMainSessionState } from "../core/pane-registry";
 import { getConnected, noteCodexAvailability, session } from "../core/state";
 import { readCache, transcriptCache } from "../core/stores";
@@ -61,13 +68,42 @@ import { sessionMenu, sessionTools } from "../session/shell-hooks";
 import { threadDeleted } from "../sidebar/deletion-state";
 import { applyThreadDeletion } from "../sidebar/thread-deletion";
 
-let eventsHostHooks: any = {};
+// 按 6072e9be6 恢复（LP-0006）：旧位置 assets/harness/core/actions.js:253 & assets/harness/features/messages/message-edit.js:724 & assets/harness/features/session/connection.js:257,264
+export const CONVERSATION_EVENTS_REQUIRED_HOST_HOOKS = Object.freeze([
+  "refreshSkillCatalog",
+  "applyMessageEditProgress",
+  "refreshConnectedSession",
+  "setConnection",
+] as const);
+
+let eventsHostHooks: any = {
+  refreshSkillCatalog: defaultRefreshSkillCatalog,
+};
 export function registerConversationEventsHostHooks(hooks: any = {}): void {
   eventsHostHooks = { ...eventsHostHooks, ...hooks };
 }
-const refreshSkillCatalog = (...args: any[]) => eventsHostHooks.refreshSkillCatalog?.(...args);
+export function getConversationEventsHostHooks(): Readonly<Record<string, any>> {
+  return eventsHostHooks;
+}
+export function createWorkspaceConversationEventsHostHooks(deps: {
+  readonly refreshSkillCatalog: () => Promise<unknown> | unknown;
+  readonly applyMessageEditProgress: (threadId: string, stage: string) => void;
+  readonly refreshConnectedSession: (...args: any[]) => Promise<unknown> | unknown;
+  readonly setConnection: (value?: any, opts?: any) => any;
+}) {
+  return {
+    refreshSkillCatalog: () => Promise.resolve(deps.refreshSkillCatalog()),
+    applyMessageEditProgress: (threadId: string, stage?: string) => deps.applyMessageEditProgress(threadId, typeof stage === "string" ? stage : ""),
+    refreshConnectedSession: (...args: any[]) => Promise.resolve(deps.refreshConnectedSession(...args)),
+    setConnection: (value?: any, opts?: any) => deps.setConnection(value, opts),
+  };
+}
+const refreshSkillCatalog = (...args: any[]) =>
+  Promise.resolve(
+    typeof eventsHostHooks.refreshSkillCatalog === "function" ? eventsHostHooks.refreshSkillCatalog(...args) : defaultRefreshSkillCatalog(...args),
+  );
 const retireScheduledMessageRead = (...args: any[]) => eventsHostHooks.retireScheduledMessageRead?.(...args);
-const refreshConnectedSession = (...args: any[]) => eventsHostHooks.refreshConnectedSession?.(...args);
+const refreshConnectedSession = (...args: any[]) => Promise.resolve(eventsHostHooks.refreshConnectedSession?.(...args));
 const setConnection = (...args: any[]) => eventsHostHooks.setConnection?.(...args);
 const applyMessageEditProgress = (...args: any[]) => eventsHostHooks.applyMessageEditProgress?.(...args);
 

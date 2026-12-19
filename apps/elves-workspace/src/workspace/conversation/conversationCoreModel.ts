@@ -4,7 +4,9 @@
 import { evaluateSendSubmissionPolicy } from "../../protocol/composer/session-send-rules";
 import { WINDOW_MODES } from "../../protocol/conversation/windowed-transcript";
 import type { ActivityStepItem, ActivityStepStatus } from "./activityStreamModel";
+import type { MessageSendStatus } from "./conversationCoreModelHelpers";
 import type { ToolResultPart } from "./toolPresentationModel";
+
 export {
   ACTIVITY_CROSSFADE_MS,
   ACTIVITY_DWELL_MS,
@@ -24,6 +26,24 @@ export {
   type ActivityTransitionInput,
   type ActivityTransitionResult,
 } from "./activityStreamModel";
+
+export {
+  evaluateComposerBusinessReadOnly,
+  reconcileTranscriptItems,
+  resolveComposerHasBackgroundTasks,
+  resolveDockModeOnNavLeave,
+  resolveDockModeOnSessionChange,
+  resolveMainSideThreadsEnabled,
+  resolveMainSubagentsEnabled,
+  shouldShowOptimisticMessageInTranscript,
+  type ComposerBackgroundTasksInput,
+  type DockPanelMode,
+  type EvaluateComposerBusinessReadOnlyInput,
+  type MainRelatedCapabilityInput,
+  type MessageSendStatus,
+  type ReconcileTranscriptOptions,
+  type ReconcileTranscriptResult,
+} from "./conversationCoreModelHelpers";
 
 /* ---------- 1. 多实例会话面板内核模型（main / side / subagent + bindingEpoch） ---------- */
 
@@ -68,7 +88,7 @@ export interface CreateConversationPaneInput {
  * 解析三类会话面板（main / side / subagent）的权威能力集。
  * 产品约束：
  * - subagent 强制只读（canSend: false, canApprove: false, canEditMessages: false），任何外部覆写均不得放开写权限；
- * - side 面板支持独立发送、审批与模型/思考深度切换，但隐藏权限选择并禁用目标/定时模式；
+ * - side 面板支持独立发送、审批与模型/思考深度切换，隐藏权限选择；持久侧边（overrides.canUseGoalAndSchedule === true）开放目标模式，临时侧边保持禁用；
  * - readOnly 覆写为 true 时统一关闭所有写与审批入口，仅保留阅读与划词引用。
  */
 export function resolvePaneCapabilities(paneKind: ConversationPaneKind, overrides: Partial<ConversationPaneCapabilities> = {}): ConversationPaneCapabilities {
@@ -118,7 +138,9 @@ export function resolvePaneCapabilities(paneKind: ConversationPaneKind, override
     canSwitchPermissionMode: isMain ? overrides.canSwitchPermissionMode === true : false,
     canManageAttachments: overrides.canManageAttachments ?? true,
     canUseSkills: overrides.canUseSkills ?? true,
-    canUseGoalAndSchedule: isMain ? (overrides.canUseGoalAndSchedule ?? true) : false,
+    // 按 6072e9be6 恢复（LP-0121）：旧位置 scripts/conversation-pane-dom.test.mjs:618 & protocol/composer/composer-rules.ts:33
+    // 持久侧边会话（ephemeral: false）经 overrides.canUseGoalAndSchedule === true 开放目标模式，临时侧边默认保持禁用。
+    canUseGoalAndSchedule: isMain ? (overrides.canUseGoalAndSchedule ?? true) : overrides.canUseGoalAndSchedule === true,
     canQuote: overrides.canQuote ?? true,
     readOnly: false,
   });
@@ -202,9 +224,9 @@ export interface ReadReportSuppressionOptions {
 }
 
 /**
- * 窗口化历史自动已读上报抑制判定（对齐 windowed-transcript.js & session-reader.js）：
+ * 窗口化历史自动已读上报抑制判定（对齐 windowed-transcript.js & session-reader.js；按 6072e9be6 恢复 LP-0840）：
  * - 处于 DETACHED 历史中间窗口时必须显式抑制自动已读上报，防止翻看旧历史误消最新未读红点；
- * - 页面隐藏、只读设备或手动标为未读时同样抑制自动已读上报。
+ * - 页面隐藏、只读设备、手动标为未读或滚离底部（autoFollow === false）时同样抑制自动已读上报。
  */
 export function shouldSuppressReadReport(options: ReadReportSuppressionOptions | TranscriptWindowMode): boolean {
   const isDetachedMode = (mode: unknown) => mode === "detached" || mode === WINDOW_MODES.DETACHED;
@@ -213,7 +235,7 @@ export function shouldSuppressReadReport(options: ReadReportSuppressionOptions |
   }
   if (!options) return false;
   if (isDetachedMode(options.windowMode) || options.isDetached === true) return true;
-  if (options.isReadOnly === true || options.pageHidden === true || options.manuallyMarkedUnread === true) return true;
+  if (options.isReadOnly === true || options.pageHidden === true || options.manuallyMarkedUnread === true || options.autoFollow === false) return true;
   return false;
 }
 
@@ -257,17 +279,6 @@ export function decideSendDisposition(input: SendDispositionInput): SendDisposit
     configuredSendMode: "queue",
   });
   return policy.willQueueSubmission ? "enqueue" : "direct";
-}
-
-export type MessageSendStatus = "idle" | "sending" | "guiding" | "queued" | "unknown" | "failed" | "confirmed" | "native_received";
-
-/**
- * 远程会话正文准入守卫（AGENTS.md「远程会话发送与显示约束」硬要求）：
- * - 发送中（sending）、引导中（guiding）、仅确认入队（queued）、结果未知（unknown）、失败（failed）与空闲（idle）一律返回 false；
- * - 只有收到成功回执（confirmed）或同一原生消息已接收证据（native_received）才返回 true。
- */
-export function shouldShowOptimisticMessageInTranscript(sendStatus: MessageSendStatus | string | null | undefined): boolean {
-  return sendStatus === "confirmed" || sendStatus === "native_received";
 }
 
 export type TranscriptRole = "user" | "assistant" | "system" | "activity" | "error" | "tool" | "subagent" | "edited_files" | "turn_plan" | "compaction";
@@ -497,224 +508,4 @@ export interface TranscriptItem {
   readonly canForkTurn?: boolean;
   readonly editVersions?: readonly TranscriptEditVersion[];
   readonly activeVersionIndex?: number;
-}
-
-export interface ReconcileTranscriptOptions {
-  /** 明确由编辑回退、会话删除等操作指定移除的条目 ID（可匹配 id / nativeId / clientReceiptId） */
-  readonly explicitRemovalIds?: ReadonlyArray<string> | ReadonlySet<string>;
-}
-
-export interface ReconcileTranscriptResult {
-  /** 合并对账后的权威正文列表 */
-  readonly items: TranscriptItem[];
-  /** 结果未知的在途回执列表（不冒充正文成功，严禁自动重发） */
-  readonly preservedReceipts: TranscriptItem[];
-  /** 本次已被原生消息接替去重的旧条目 ID */
-  readonly replacedByNativeIds: string[];
-  /** 本次因 explicitRemovalIds 显式移除的条目 ID */
-  readonly removedIds: string[];
-}
-
-function toIdSet(ids?: ReadonlyArray<string> | ReadonlySet<string>): Set<string> {
-  const out = new Set<string>();
-  if (!ids) return out;
-  for (const id of ids) {
-    const trimmed = typeof id === "string" ? id.trim() : "";
-    if (trimmed) out.add(trimmed);
-  }
-  return out;
-}
-
-function collectTranscriptIdentities(item: TranscriptItem): string[] {
-  const ids: string[] = [];
-  if (item.nativeId && item.nativeId.trim()) ids.push(`native:${item.nativeId.trim()}`);
-  if (item.clientReceiptId && item.clientReceiptId.trim()) ids.push(`receipt:${item.clientReceiptId.trim()}`);
-  if (item.id && item.id.trim()) ids.push(`id:${item.id.trim()}`);
-  return ids;
-}
-
-function matchesRemovalSet(item: TranscriptItem, removalIds: ReadonlySet<string>): boolean {
-  if (removalIds.size === 0) return false;
-  if (item.id && removalIds.has(item.id)) return true;
-  if (item.nativeId && removalIds.has(item.nativeId)) return true;
-  if (item.clientReceiptId && removalIds.has(item.clientReceiptId)) return true;
-  return false;
-}
-
-function isConfirmedTranscriptItem(item: TranscriptItem): boolean {
-  if (item.outcomeUnknown === true) return false;
-  if (item.sendStatus === undefined) return true;
-  return shouldShowOptimisticMessageInTranscript(item.sendStatus);
-}
-
-function isUnknownOutcomeItem(item: TranscriptItem): boolean {
-  return item.outcomeUnknown === true || item.sendStatus === "unknown";
-}
-
-function mergeNativeReplacement(nativeItem: TranscriptItem, previousConfirmed: TranscriptItem): TranscriptItem {
-  return {
-    ...nativeItem,
-    clientReceiptId: nativeItem.clientReceiptId ?? previousConfirmed.clientReceiptId ?? null,
-    sendStatus: "native_received",
-    outcomeUnknown: false,
-    autoRetryAllowed: false,
-    attachments: nativeItem.attachments?.length ? nativeItem.attachments : previousConfirmed.attachments,
-    media: nativeItem.media?.length ? nativeItem.media : previousConfirmed.media,
-    fileMentions: nativeItem.fileMentions?.length ? nativeItem.fileMentions : previousConfirmed.fileMentions,
-    skills: nativeItem.skills?.length ? nativeItem.skills : previousConfirmed.skills,
-    inlineQuotes: nativeItem.inlineQuotes?.length ? nativeItem.inlineQuotes : previousConfirmed.inlineQuotes,
-    quotes: nativeItem.quotes?.length ? nativeItem.quotes : previousConfirmed.quotes,
-  };
-}
-
-function findIdentityIndex(identities: readonly string[], indexMap: ReadonlyMap<string, number>): number {
-  for (const identity of identities) {
-    const idx = indexMap.get(identity);
-    if (idx !== undefined) return idx;
-  }
-  return -1;
-}
-
-function rebuildIdentityIndex(items: readonly TranscriptItem[], indexMap: Map<string, number>): void {
-  indexMap.clear();
-  for (let idx = 0; idx < items.length; idx += 1) {
-    const row = items[idx];
-    if (!row) continue;
-    for (const identity of collectTranscriptIdentities(row)) {
-      indexMap.set(identity, idx);
-    }
-  }
-}
-
-/**
- * 会话正文增量对账器（AGENTS.md「远程会话发送与显示约束」硬要求）：
- * 1. 已确认并展示的消息不得因空队列、迟到快照、空快照或历史暂未同步而消失；
- * 2. 原生消息到达后按稳定身份（nativeId / clientReceiptId / id）接替已确认投影并去重，同时保留已确认的附件与引用防闪烁；
- * 3. 发送中、引导中、仅入队的消息严禁提前进入正文；
- * 4. 结果未知时保留原回执在 preservedReceipts（强制 autoRetryAllowed: false），不展示假成功、不自动重发；
- * 5. 只有 explicitRemovalIds（编辑回退、删除等显式操作）可移除已确认条目。
- */
-export function reconcileTranscriptItems(
-  current: readonly TranscriptItem[],
-  snapshot: readonly TranscriptItem[],
-  options: ReconcileTranscriptOptions = {},
-): ReconcileTranscriptResult {
-  const removalIds = toIdSet(options.explicitRemovalIds);
-  const removedIds: string[] = [];
-  const replacedByNativeIds: string[] = [];
-  const preservedReceipts: TranscriptItem[] = [];
-  const receiptKeySeen = new Set<string>();
-
-  const pushUnknownReceipt = (item: TranscriptItem) => {
-    const key = item.clientReceiptId || item.id;
-    if (!key || receiptKeySeen.has(key)) return;
-    receiptKeySeen.add(key);
-    preservedReceipts.push({ ...item, sendStatus: "unknown", outcomeUnknown: true, autoRetryAllowed: false });
-  };
-
-  const currentConfirmedByIdentity = new Map<string, TranscriptItem>();
-  for (const item of current) {
-    if (matchesRemovalSet(item, removalIds)) {
-      removedIds.push(item.id);
-      continue;
-    }
-    if (isConfirmedTranscriptItem(item)) {
-      for (const identity of collectTranscriptIdentities(item)) {
-        currentConfirmedByIdentity.set(identity, item);
-      }
-    }
-  }
-
-  const resultItems: TranscriptItem[] = [];
-  const resultIndexByIdentity = new Map<string, number>();
-
-  for (const rawItem of snapshot) {
-    if (matchesRemovalSet(rawItem, removalIds)) {
-      if (!removedIds.includes(rawItem.id)) removedIds.push(rawItem.id);
-      continue;
-    }
-    if (isUnknownOutcomeItem(rawItem)) {
-      pushUnknownReceipt(rawItem);
-      continue;
-    }
-    if (!isConfirmedTranscriptItem(rawItem)) continue;
-
-    const identities = collectTranscriptIdentities(rawItem);
-    const isNative = Boolean(rawItem.nativeId) || rawItem.sendStatus === "native_received";
-    const existingIndex = findIdentityIndex(identities, resultIndexByIdentity);
-
-    if (existingIndex >= 0) {
-      const existing = resultItems[existingIndex];
-      if (existing) {
-        const existingIsNative = Boolean(existing.nativeId) || existing.sendStatus === "native_received";
-        if (isNative && !existingIsNative) {
-          const merged = mergeNativeReplacement(rawItem, existing);
-          resultItems[existingIndex] = merged;
-          replacedByNativeIds.push(existing.id);
-          for (const identity of collectTranscriptIdentities(merged)) resultIndexByIdentity.set(identity, existingIndex);
-        } else if (isNative) {
-          const merged = { ...existing, ...rawItem, sendStatus: "native_received" as const };
-          resultItems[existingIndex] = merged;
-          for (const identity of collectTranscriptIdentities(merged)) resultIndexByIdentity.set(identity, existingIndex);
-        }
-      }
-      continue;
-    }
-
-    let previousMatch: TranscriptItem | undefined;
-    for (const identity of identities) {
-      const found = currentConfirmedByIdentity.get(identity);
-      if (found) {
-        previousMatch = found;
-        break;
-      }
-    }
-
-    const finalItem =
-      isNative && previousMatch && previousMatch.sendStatus === "confirmed" && !previousMatch.nativeId
-        ? (() => {
-            replacedByNativeIds.push(previousMatch.id);
-            return mergeNativeReplacement(rawItem, previousMatch);
-          })()
-        : rawItem;
-
-    const nextIdx = resultItems.length;
-    resultItems.push(finalItem);
-    for (const identity of collectTranscriptIdentities(finalItem)) resultIndexByIdentity.set(identity, nextIdx);
-    if (previousMatch) {
-      for (const identity of collectTranscriptIdentities(previousMatch)) resultIndexByIdentity.set(identity, nextIdx);
-    }
-  }
-
-  const preservedMissing: Array<{ item: TranscriptItem; anchorNextIds: string[] }> = [];
-  for (let i = 0; i < current.length; i += 1) {
-    const item = current[i];
-    if (!item || matchesRemovalSet(item, removalIds)) continue;
-    const identities = collectTranscriptIdentities(item);
-    const alreadyInResult = identities.some(identity => resultIndexByIdentity.has(identity));
-    if (isUnknownOutcomeItem(item)) {
-      if (!alreadyInResult) pushUnknownReceipt(item);
-      continue;
-    }
-    if (!isConfirmedTranscriptItem(item) || alreadyInResult) continue;
-    const anchorNextIds: string[] = [];
-    for (let j = i + 1; j < current.length; j += 1) {
-      const nextItem = current[j];
-      if (!nextItem) continue;
-      for (const id of collectTranscriptIdentities(nextItem)) anchorNextIds.push(id);
-    }
-    preservedMissing.push({ item, anchorNextIds });
-  }
-
-  for (const entry of preservedMissing) {
-    let insertAt = resultItems.length;
-    for (const anchorId of entry.anchorNextIds) {
-      const idx = resultIndexByIdentity.get(anchorId);
-      if (idx !== undefined && idx < insertAt) insertAt = idx;
-    }
-    resultItems.splice(insertAt, 0, entry.item);
-    rebuildIdentityIndex(resultItems, resultIndexByIdentity);
-  }
-
-  return { items: resultItems, preservedReceipts, replacedByNativeIds, removedIds };
 }

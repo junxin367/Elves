@@ -6,13 +6,72 @@ import { receiptBelongsHere, receiptNotice, receiptStorageKey } from "./receipt-
 import { goalComposerAction, goalComposerRecoveries, hydrateGoalComposerRecord } from "../goal/state";
 import { queuedEditActions } from "../queue/state";
 
-let pendingStoreHooks: any = { recoveryScope: null };
+// 按 6072e9be6 恢复（LP-0008）：旧位置 assets/harness/features/goal/composer.js:20-53 & assets/harness/features/conversation/pending-store.js:72
+export const PENDING_STORE_REQUIRED_HOST_HOOKS = Object.freeze(["getRecoveryScope", "goalComposerStorageRecord", "validGoalComposerDraft"] as const);
+
+export function validGoalComposerDraft(value?: any): boolean {
+  return (
+    typeof value?.text === "string" &&
+    Array.isArray(value.skills) &&
+    validSkillSelection(value.skills) &&
+    Array.isArray(value.attachments) &&
+    typeof value.goalMode === "string" &&
+    /^[a-zA-Z0-9-]{1,100}$/.test(value.goalMode)
+  );
+}
+
+export function goalComposerStorageRecord(record?: any): any {
+  if (record?.recoveryRef) {
+    const { draft, scheduledMessageData, ...metadata } = record;
+    const { images, files, ...payload } = record.payload || {};
+    return { ...metadata, payload };
+  }
+  if (!goalComposerAction(record?.action, record?.payload) || !validGoalComposerDraft(record.draft)) return record;
+  let imageIndex = 0;
+  return {
+    ...record,
+    draft: {
+      ...record.draft,
+      attachments: record.draft.attachments.map((entry: any) => {
+        if (!["inline", "staged-image"].includes(entry.kind)) return entry;
+        const index = imageIndex++;
+        const image = record.payload.images?.[index];
+        if (entry.kind !== "inline") return entry;
+        if (!image || image.dataUrl !== entry.dataUrl) return entry;
+        const { dataUrl, ...metadata } = entry;
+        return { ...metadata, goalImageIndex: index };
+      }),
+    },
+  };
+}
+
+let pendingStoreHooks: any = {
+  recoveryScope: null,
+  goalComposerStorageRecord,
+  validGoalComposerDraft,
+};
 export function registerPendingStoreHooks(hooks: any = {}): void {
   pendingStoreHooks = { ...pendingStoreHooks, ...hooks };
 }
+export function getPendingStoreHooks(): Readonly<Record<string, any>> {
+  return pendingStoreHooks;
+}
+export function createWorkspacePendingStoreHostHooks(deps: { readonly getRecoveryScope: () => string | null }): {
+  readonly getRecoveryScope: () => string | null;
+  readonly goalComposerStorageRecord: typeof goalComposerStorageRecord;
+  readonly validGoalComposerDraft: typeof validGoalComposerDraft;
+} {
+  return {
+    getRecoveryScope: () => deps.getRecoveryScope(),
+    goalComposerStorageRecord,
+    validGoalComposerDraft,
+  };
+}
 const getRecoveryScope = () => pendingStoreHooks.getRecoveryScope?.() ?? pendingStoreHooks.recoveryScope ?? null;
-const goalComposerStorageRecord = (record?: any) => pendingStoreHooks.goalComposerStorageRecord?.(record) ?? record;
-const validGoalComposerDraft = (draft?: any) => pendingStoreHooks.validGoalComposerDraft?.(draft) ?? Boolean(draft && typeof draft === "object");
+const resolveGoalComposerStorageRecord = (record?: any) =>
+  typeof pendingStoreHooks.goalComposerStorageRecord === "function" ? pendingStoreHooks.goalComposerStorageRecord(record) : goalComposerStorageRecord(record);
+const resolveValidGoalComposerDraft = (draft?: any) =>
+  typeof pendingStoreHooks.validGoalComposerDraft === "function" ? pendingStoreHooks.validGoalComposerDraft(draft) : validGoalComposerDraft(draft);
 
 // 从会话存储恢复未完成的写操作回执；校验失败时记为无效，交由恢复流程提示用户。
 export function restoreStoredPending(): any {
@@ -48,7 +107,7 @@ export function restoreStoredPending(): any {
                         (stored.action !== "setGoal" || (stored.payload.goalMode === true && typeof stored.payload.threadId === "string")) &&
                         (stored.payload.goalMode !== true ||
                           (goalComposerAction(stored.action, stored.payload) &&
-                            (validGoalComposerDraft(stored.draft) || typeof stored.recoveryRef === "string"))))
+                            (resolveValidGoalComposerDraft(stored.draft) || typeof stored.recoveryRef === "string"))))
             ? stored
             : { id: stored.id, payload: stored.payload, deviceId: stored.deviceId, invalid: true },
         );
@@ -64,7 +123,7 @@ export function savePending(value?: any, previous: any = pending): any {
   const remaining: any = allReceipts().filter((r: any) => r.id !== id);
   if (value) remaining.push(value);
   try {
-    const entries: any = remaining.map(goalComposerStorageRecord);
+    const entries: any = remaining.map(resolveGoalComposerStorageRecord);
     if (entries.length) sessionStorage.setItem(receiptStorageKey, JSON.stringify(entries.length === 1 ? entries[0] : entries));
     else sessionStorage.removeItem(receiptStorageKey);
   } catch (error: any) {
@@ -73,7 +132,7 @@ export function savePending(value?: any, previous: any = pending): any {
   }
   if (value) installReceipt(value);
   else {
-    const scope: any = previous?.getRecoveryScope() || getRecoveryScope();
+    const scope: any = previous?.recoveryScope || getRecoveryScope();
     if (previous?.recoveryRef && scope) void recoveryStore.remove(scope, "active", previous.recoveryRef).catch(() => {});
     if (previous?.recoveryRef && scope && ![...goalComposerRecoveries.values()].some((record: any) => record.id === previous.id))
       void recoveryStore.remove(scope, "pending", previous.recoveryRef).catch(() => {});

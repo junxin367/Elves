@@ -1,5 +1,97 @@
-import type { ConversationBackend, FileMentionChip, InlineQuoteChip, SkillChip } from "./conversationModel";
+import { isAppleTouchShortcutPlatform, isTouchOnlyShortcutEnvironment, resolveSendShortcutAction } from "../../protocol/composer/composer-rules";
 import type { PromptEditorBridge, PromptEditorDocSnapshot, PromptEditorHandle, PromptEditorMountOptions } from "./PromptComposer";
+import {
+  type AutoFocusEnvOptions,
+  type PromptEndFocusContextSnapshot,
+  type PromptEndFocusController,
+  authorizePromptElementFocus,
+  canAutoFocusPrompt,
+  canInsertFileMention,
+  canInsertFileMentionByHandle,
+  consumePromptInputMeta,
+  createPromptEndFocusController,
+  fileMentionHostByElement,
+  focusPromptEditorAtEnd,
+  getMountedProseMirrorRuntime,
+  lastInputMetaByElement,
+  mountedRuntimeByElement,
+  mountedRuntimeByHandle,
+  notifyPromptEndFocusSync,
+  pasteHandlerByElement,
+  pendingFocusEndByHandle,
+  registerPromptEndFocusSyncListener,
+  registerPromptFileMentionHostContext,
+  registerProseMirrorPasteHandler,
+  shouldAutoFocusEmptyPrompt,
+  syncPromptSelectionAfterGoalBadge,
+} from "./prosemirrorPromptBridgeHelpers";
+import {
+  type FileMentionInsertInput,
+  type FileMentionInsertOptions,
+  type FileMentionInsertResult,
+  MAX_FILE_MENTIONS,
+  type MountedProseMirrorRuntime,
+  type PromptFileMentionHostContext,
+  type PromptInputMetaRecord,
+  type ProseMirrorEditorViewLike,
+  type ProseMirrorExtractedFileMention,
+  type ProseMirrorExtractedInlineQuote,
+  type ProseMirrorExtractedSkill,
+  type ProseMirrorExtractedState,
+  type ProseMirrorPromptBridgeOptions,
+  type ProseMirrorPromptController,
+  type ProseMirrorPromptHooks,
+  type ProseMirrorPromptModule,
+  type ProseMirrorPromptModuleLoader,
+  attachProseMirrorContextMenuHooks,
+  computePlainCaretOffsetFromPmState,
+  detachProseMirrorContextMenuHooks,
+  formatFileMentionLimitError,
+  isFileMentionInsertAvailable,
+  isProseMirrorPromptModule,
+  normalizeExtractedSnapshot,
+  prepareFileMentionInsertPayload,
+  resolveBridgeOptions,
+  resolveEnterBehavior,
+  syncComposerAutocompleteAria,
+} from "./prosemirrorPromptHelpers";
+
+export type {
+  AutoFocusEnvOptions,
+  FileMentionInsertInput,
+  FileMentionInsertOptions,
+  FileMentionInsertResult,
+  MountedProseMirrorRuntime,
+  PromptEndFocusContextSnapshot,
+  PromptEndFocusController,
+  PromptFileMentionHostContext,
+  PromptInputMetaRecord,
+  ProseMirrorEditorViewLike,
+  ProseMirrorExtractedFileMention,
+  ProseMirrorExtractedInlineQuote,
+  ProseMirrorExtractedSkill,
+  ProseMirrorExtractedState,
+  ProseMirrorPromptBridgeOptions,
+  ProseMirrorPromptController,
+  ProseMirrorPromptHooks,
+  ProseMirrorPromptModule,
+  ProseMirrorPromptModuleLoader,
+};
+
+export {
+  canAutoFocusPrompt,
+  canInsertFileMention,
+  consumePromptInputMeta,
+  createPromptEndFocusController,
+  focusPromptEditorAtEnd,
+  getMountedProseMirrorRuntime,
+  notifyPromptEndFocusSync,
+  registerPromptEndFocusSyncListener,
+  registerPromptFileMentionHostContext,
+  registerProseMirrorPasteHandler,
+  shouldAutoFocusEmptyPrompt,
+  syncPromptSelectionAfterGoalBadge,
+};
 
 /**
  * 宿主原生 ProseMirror 提示词模块运行时 ESM 路径：
@@ -8,148 +100,45 @@ import type { PromptEditorBridge, PromptEditorDocSnapshot, PromptEditorHandle, P
  */
 export const DEFAULT_PROSEMIRROR_PROMPT_MODULE_URL = "/features/composer/prosemirror-prompt.js";
 
-export interface ProseMirrorExtractedSkill {
-  readonly name: string;
-  readonly path: string;
-  readonly displayName?: string;
-  readonly backend?: string;
-  readonly unresolved?: boolean;
-  readonly _offset?: number;
-  readonly _order?: number;
-}
-
-export interface ProseMirrorExtractedFileMention {
-  readonly path: string;
-  readonly isDir?: boolean;
-  readonly unresolved?: boolean;
-  readonly projectId?: string;
-  readonly _offset?: number;
-  readonly _order?: number;
-}
-
-export interface ProseMirrorExtractedInlineQuote {
-  readonly id: string;
-  readonly kind?: "message" | "code";
-  readonly text: string;
-  readonly role?: string;
-  readonly sourceMessageId?: string;
-  readonly sourceThreadId?: string;
-  readonly language?: string;
-  readonly _offset?: number;
-  readonly _order?: number;
-}
-
-export interface ProseMirrorExtractedState {
-  readonly text: string;
-  readonly skills: readonly ProseMirrorExtractedSkill[];
-  readonly fileMentions: readonly ProseMirrorExtractedFileMention[];
-  readonly inlineQuotes: readonly ProseMirrorExtractedInlineQuote[];
-  readonly hasGoal: boolean;
-  readonly scheduledAtMs: number | null;
-}
-
-export interface ProseMirrorEditorViewLike {
-  readonly state: {
-    readonly doc: unknown;
-    readonly selection: { readonly from: number; readonly to: number; readonly empty: boolean };
-  };
-  readonly isDestroyed: boolean;
-  readonly focus: () => void;
-  readonly destroy: () => void;
-}
-
-export interface ProseMirrorPromptController {
-  readonly view: ProseMirrorEditorViewLike;
-  readonly getDisabled: () => boolean;
-  readonly setDisabled: (next: boolean) => void;
-  readonly syncEditable: () => void;
-  readonly resetState: (doc?: unknown, options?: { silent?: boolean }) => void;
-  readonly undo: () => boolean;
-  readonly redo: () => boolean;
-  readonly closeHistoryGroup: () => void;
-  readonly destroy: () => void;
-}
-
-export interface ProseMirrorPromptHooks {
-  readonly isReadOnly?: () => boolean;
-  readonly allowSkills?: () => boolean;
-  readonly allowedSkillBackend?: () => string;
-  readonly resolveProjectName?: (projectId: string) => string;
-  readonly getCurrentProjectId?: () => string;
-  readonly onDocChanged?: (info: {
-    readonly doc: unknown;
-    readonly state: unknown;
-    readonly extracted: ProseMirrorExtractedState;
-    readonly isHistoryStep: boolean;
-    readonly inputType: string;
-    readonly composing: boolean;
-    readonly syncSource: string;
-  }) => void;
-  readonly onSelectionChanged?: (info: { readonly state: unknown; readonly composing: boolean }) => void;
-  readonly onKeydown?: (view: ProseMirrorEditorViewLike, event: KeyboardEvent) => boolean | undefined;
-  readonly resolveEnterAction?: (event: KeyboardEvent) => "send" | "newline" | "ignore" | "none";
-  readonly onPaste?: (view: ProseMirrorEditorViewLike, event: ClipboardEvent) => boolean | undefined;
-  readonly onDrop?: (view: ProseMirrorEditorViewLike, event: DragEvent) => boolean | undefined;
-  readonly onUndoAtEmptyHistory?: () => void;
-  readonly onCompositionStart?: () => void;
-  readonly onCompositionEnd?: (event: CompositionEvent) => void;
-}
-
-export interface ProseMirrorPromptModule {
-  readonly mountProseMirrorPrompt: (prompt: HTMLElement, hooks?: ProseMirrorPromptHooks) => ProseMirrorPromptController;
-  readonly buildDocFromParts: (
-    text?: string,
-    skills?: ReadonlyArray<unknown>,
-    goalMode?: boolean,
-    scheduledAt?: number | null,
-    fileMentions?: ReadonlyArray<unknown>,
-    inlineQuotes?: ReadonlyArray<unknown>,
-  ) => unknown;
-  readonly extractStateFromDoc: (doc: unknown) => ProseMirrorExtractedState;
-  readonly insertPmSkillAtSlash: (
-    prompt: HTMLElement,
-    range: { pmFrom?: number; pmTo?: number; queryStart?: number; queryEnd?: number },
-    skill: unknown,
-  ) => { appendedSpace: boolean; caretPos: number } | null;
-  readonly insertPmFileMentionAtCaret: (prompt: HTMLElement, fileMention: unknown) => unknown;
-  readonly insertPmInlineQuoteAtCaret: (prompt: HTMLElement, rawQuote: unknown) => unknown;
-  readonly removePmInlineQuoteById: (prompt: HTMLElement, quoteId: string) => boolean;
-}
-
-export type ProseMirrorPromptModuleLoader = () => Promise<ProseMirrorPromptModule>;
-
-export interface ProseMirrorPromptBridgeOptions {
-  /** 可选直接注入宿主已加载的 prosemirror-prompt 模块，零异步延迟挂载且共享单一 promptSchema/promptViews */
-  readonly promptModule?: ProseMirrorPromptModule;
-  /** 可选自定义模块异步加载器（缺省经外部 ESM 动态加载 DEFAULT_PROSEMIRROR_PROMPT_MODULE_URL） */
-  readonly loadPromptModule?: ProseMirrorPromptModuleLoader;
-  /** 外部 ESM 运行时路径，默认 "/features/composer/prosemirror-prompt.js" */
-  readonly moduleUrl?: string;
-  /** 动态读取发送快捷键偏好（默认按 mountOptions.sendShortcut 或 "ctrl_enter"） */
-  readonly getSendShortcut?: () => "enter" | "ctrl_enter";
-  /** 可选项目名解析器，供同名文件芯片显示父目录/项目名消歧 */
-  readonly resolveProjectName?: (projectId: string) => string;
-  /** 可选当前项目 ID 解析器 */
-  readonly getCurrentProjectId?: () => string;
-  /** 可选透传键盘/选区/输入法/粘贴/拖放/空撤销钩子 */
-  readonly onKeydown?: ProseMirrorPromptHooks["onKeydown"];
-  readonly onSelectionChanged?: ProseMirrorPromptHooks["onSelectionChanged"];
-  readonly onCompositionStart?: ProseMirrorPromptHooks["onCompositionStart"];
-  readonly onCompositionEnd?: ProseMirrorPromptHooks["onCompositionEnd"];
-  readonly onPaste?: ProseMirrorPromptHooks["onPaste"];
-  readonly onDrop?: ProseMirrorPromptHooks["onDrop"];
-  readonly onUndoAtEmptyHistory?: ProseMirrorPromptHooks["onUndoAtEmptyHistory"];
-  /** 异步按需加载外部模块失败时的可选回调 */
-  readonly onLoadError?: (error: unknown) => void;
-}
-
 const pendingModuleLoads = new Map<string, Promise<ProseMirrorPromptModule>>();
 const resolvedModuleCache = new Map<string, ProseMirrorPromptModule>();
 
-function isProseMirrorPromptModule(candidate: unknown): candidate is ProseMirrorPromptModule {
-  if (!candidate || typeof candidate !== "object") return false;
-  const mod = candidate as Partial<ProseMirrorPromptModule>;
-  return typeof mod.mountProseMirrorPrompt === "function" && typeof mod.buildDocFromParts === "function" && typeof mod.extractStateFromDoc === "function";
+export interface InsertProseMirrorSkillResult {
+  readonly inserted: boolean;
+  readonly appendedSpace?: boolean;
+  readonly caretPos?: number;
+  readonly plainCaretOffset?: number;
+}
+
+/**
+ * 参考 Codex App（insertMentionNodeInRange）：单条 ProseMirror 事务完成
+ * 删除 /query + 插入原子 skillMention + 右侧非水平空白自动补 1 个真实空格，Ctrl+Z 一步完整撤回。（LP-0119 按 6072e9be6 恢复）
+ * 旧位置：assets/harness/features/composer/session-menu-controller.js:1046-1061。
+ */
+export function insertProseMirrorSkillAtSlash(
+  pmHost: HTMLElement | null | undefined,
+  range: { readonly pmFrom?: number; readonly pmTo?: number; readonly queryStart?: number; readonly queryEnd?: number },
+  skill: { readonly name: string; readonly path?: string; readonly displayName?: string; readonly backend?: string },
+): InsertProseMirrorSkillResult {
+  const runtime = getMountedProseMirrorRuntime(pmHost ?? null);
+  if (!runtime || runtime.isDestroyed()) return { inserted: false };
+  const pmModule = runtime.getModule();
+  const controller = runtime.getController();
+  if (!pmModule || !controller || controller.view.isDestroyed || typeof pmModule.insertPmSkillAtSlash !== "function") {
+    return { inserted: false };
+  }
+  const res = pmModule.insertPmSkillAtSlash(runtime.element, range, skill);
+  if (!res) return { inserted: false };
+  if (!controller.view.isDestroyed && typeof controller.view.focus === "function") {
+    controller.view.focus();
+  }
+  const plainCaretOffset = computePlainCaretOffsetFromPmState(controller.view.state, 0).caretOffset;
+  return {
+    inserted: true,
+    appendedSpace: Boolean(res.appendedSpace),
+    caretPos: res.caretPos,
+    plainCaretOffset,
+  };
 }
 
 /**
@@ -183,112 +172,12 @@ export function loadProseMirrorPromptModule(moduleUrl: string = DEFAULT_PROSEMIR
   return loadPromise;
 }
 
-function normalizeBackendTag(value: unknown): ConversationBackend | "" {
-  return value === "codex" || value === "claude" || value === "antigravity" ? value : "";
-}
-
-function normalizeExtractedSnapshot(extracted: ProseMirrorExtractedState): PromptEditorDocSnapshot {
-  const skills: SkillChip[] = (Array.isArray(extracted.skills) ? extracted.skills : []).map(item => ({
-    name: String(item.name || ""),
-    path: String(item.path || ""),
-    ...(item.displayName ? { displayName: String(item.displayName) } : {}),
-    ...(normalizeBackendTag(item.backend) ? { backend: normalizeBackendTag(item.backend) } : {}),
-    ...(item.unresolved === true || !item.path ? { unresolved: true } : {}),
-    ...(Number.isFinite(item._offset) ? { _offset: item._offset } : {}),
-    ...(Number.isFinite(item._order) ? { _order: item._order } : {}),
-  }));
-
-  const fileMentions: FileMentionChip[] = (Array.isArray(extracted.fileMentions) ? extracted.fileMentions : []).map(item => ({
-    path: String(item.path || ""),
-    ...(item.isDir === true ? { isDir: true } : {}),
-    ...(item.unresolved === true ? { unresolved: true } : {}),
-    ...(item.projectId ? { projectId: String(item.projectId) } : {}),
-    ...(Number.isFinite(item._offset) ? { _offset: item._offset } : {}),
-    ...(Number.isFinite(item._order) ? { _order: item._order } : {}),
-  }));
-
-  const inlineQuotes: InlineQuoteChip[] = (Array.isArray(extracted.inlineQuotes) ? extracted.inlineQuotes : []).map(item => ({
-    id: String(item.id || ""),
-    kind: item.kind === "code" ? "code" : "message",
-    text: String(item.text || ""),
-    ...(item.role ? { role: String(item.role) } : {}),
-    ...(item.sourceMessageId ? { sourceMessageId: String(item.sourceMessageId) } : {}),
-    ...(item.sourceThreadId ? { sourceThreadId: String(item.sourceThreadId) } : {}),
-    ...(item.language ? { language: String(item.language) } : {}),
-    ...(Number.isFinite(item._offset) ? { _offset: item._offset } : {}),
-    ...(Number.isFinite(item._order) ? { _order: item._order } : {}),
-  }));
-
-  return {
-    text: String(extracted.text ?? ""),
-    skills,
-    fileMentions,
-    inlineQuotes,
-    hasGoal: extracted.hasGoal === true,
-    scheduledAtMs:
-      typeof extracted.scheduledAtMs === "number" && Number.isFinite(extracted.scheduledAtMs) && extracted.scheduledAtMs > 0 ? extracted.scheduledAtMs : null,
-  };
-}
-
 function buildProseMirrorDoc(snapshot: PromptEditorDocSnapshot, promptModule?: Pick<ProseMirrorPromptModule, "buildDocFromParts">): unknown {
   const mod = promptModule ?? resolvedModuleCache.get(DEFAULT_PROSEMIRROR_PROMPT_MODULE_URL);
   if (!mod || typeof mod.buildDocFromParts !== "function") {
     throw new Error("buildProseMirrorDoc 需要传入已加载的 prosemirror-prompt 模块或先完成 loadProseMirrorPromptModule()");
   }
   return mod.buildDocFromParts(snapshot.text, snapshot.skills, snapshot.hasGoal, snapshot.scheduledAtMs, snapshot.fileMentions, snapshot.inlineQuotes);
-}
-
-function resolveEnterBehavior(event: KeyboardEvent, shortcut: "enter" | "ctrl_enter"): "send" | "newline" | "ignore" {
-  if (event.key !== "Enter") return "ignore";
-  if (shortcut === "enter") {
-    if (!event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
-      return "send";
-    }
-    return "newline";
-  }
-  if ((event.ctrlKey || event.metaKey) && !event.altKey) {
-    return "send";
-  }
-  return "newline";
-}
-
-function resolveBridgeOptions(
-  first?: ProseMirrorPromptModule | ProseMirrorPromptModuleLoader | ProseMirrorPromptBridgeOptions,
-  extraOptions?: Omit<ProseMirrorPromptBridgeOptions, "promptModule" | "loadPromptModule">,
-): ProseMirrorPromptBridgeOptions {
-  if (typeof first === "function") {
-    return { ...(extraOptions ?? {}), loadPromptModule: first };
-  }
-  if (isProseMirrorPromptModule(first)) {
-    return { ...(extraOptions ?? {}), promptModule: first };
-  }
-  return first ?? {};
-}
-
-/** 从 ProseMirror state 估算纯文本光标偏移量，供 `/` 与 `@` 实时补全查询与 textarea 保持一致行为。 */
-function computePlainCaretOffsetFromPmState(state: unknown, fallbackLength: number): { readonly caretOffset: number; readonly empty: boolean } {
-  const pmState = state as {
-    readonly doc?: {
-      readonly content?: { readonly size?: number };
-      readonly textBetween?: (from: number, to: number, blockSeparator?: string, leafText?: string) => string;
-    };
-    readonly selection?: { readonly from?: number; readonly to?: number; readonly empty?: boolean };
-  } | null;
-  const from = pmState?.selection?.from;
-  const to = pmState?.selection?.to;
-  const empty = pmState?.selection?.empty !== false && from === to;
-  if (typeof from === "number" && pmState?.doc && typeof pmState.doc.textBetween === "function") {
-    const docSize = typeof pmState.doc.content?.size === "number" ? pmState.doc.content.size : from;
-    const clampedFrom = Math.max(0, Math.min(from, docSize));
-    try {
-      // 原子芯片在 extractStateFromDoc 中不计入普通文本长度（通过 _offset 锚定），leafText 传空串保持纯文本偏移严格一致
-      const before = pmState.doc.textBetween(0, clampedFrom, "\n", "");
-      return { caretOffset: before.length, empty };
-    } catch {
-      return { caretOffset: fallbackLength, empty };
-    }
-  }
-  return { caretOffset: fallbackLength, empty };
 }
 
 function mountLoadedProseMirrorController(
@@ -320,28 +209,374 @@ function mountLoadedProseMirrorController(
       mountOptions.onCompositionEnd?.(event);
       bridgeOptions.onCompositionEnd?.(event);
     },
-    onPaste: bridgeOptions.onPaste,
+    onPaste: (view, event) => {
+      const registered = pasteHandlerByElement.get(mountOptions.element);
+      if (registered && registered(event) === true) return true;
+      return bridgeOptions.onPaste?.(view, event);
+    },
     onDrop: bridgeOptions.onDrop,
     onUndoAtEmptyHistory: () => {
       mountOptions.onUndoAtEmptyHistory?.();
       bridgeOptions.onUndoAtEmptyHistory?.();
     },
-    onDocChanged: ({ state, extracted, composing }) => {
+    onDocChanged: ({ state, extracted, composing, inputType, isHistoryStep, syncSource }) => {
       const snapshot = normalizeExtractedSnapshot(extracted);
+      const caret = computePlainCaretOffsetFromPmState(state, snapshot.text.length);
+      lastInputMetaByElement.set(mountOptions.element, {
+        inputType: String(inputType || ""),
+        isHistoryStep: Boolean(isHistoryStep),
+        syncSource: String(syncSource || "user"),
+        caretAtEnd: caret.empty && caret.caretOffset === snapshot.text.length,
+      });
       onSnapshotUpdated(snapshot);
       mountOptions.onDocChanged(snapshot);
-      const caret = computePlainCaretOffsetFromPmState(state, snapshot.text.length);
       mountOptions.onSelectionChanged?.({ caretOffset: caret.caretOffset, empty: caret.empty, composing });
     },
     resolveEnterAction: event => {
+      // 按 6072e9be6 恢复（LP-0131）：旧位置 assets/harness/features/composer/composer-editor-bindings.js:204-255；
+      // 统一经 resolveSendShortcutAction 仲裁换行/发送/防重与触屏软键盘；当已挂载 mountOptions.onKeydown 时发送键由
+      // handleNonMenuComposerKeyDown 按 blockedBy / quoteConflictReason 三类分工仲裁，此处不再绕过 onKeydown 直接提交。
       const shortcut = bridgeOptions.getSendShortcut?.() ?? mountOptions.getSendShortcut?.() ?? mountOptions.sendShortcut ?? "ctrl_enter";
-      const action = resolveEnterBehavior(event, shortcut);
-      if (action === "send") {
+      const isAndroid = typeof window !== "undefined" && Boolean((window as { ElvesAndroid?: { postMessage?: unknown } }).ElvesAndroid?.postMessage);
+      const rawAction = resolveSendShortcutAction(event, {
+        mode: shortcut,
+        isComposing: false,
+        allowShiftEnterNewline: true,
+        touchOnly: isAndroid || isTouchOnlyShortcutEnvironment(),
+        isAppleTouch: isAppleTouchShortcutPlatform(),
+      }) as "send" | "newline" | "ignore" | "none";
+      const action = rawAction === "none" ? resolveEnterBehavior(event, shortcut) : rawAction;
+      if (action === "send" && !mountOptions.onKeydown) {
         mountOptions.onSubmit?.();
       }
       return action;
     },
   });
+}
+
+interface PromptEditorMutableState {
+  destroyed: boolean;
+  activeModule: ProseMirrorPromptModule | null;
+  activeController: ProseMirrorPromptController | null;
+  latestSnapshot: PromptEditorDocSnapshot;
+  latestDocSilent: boolean;
+  pendingReset: { doc: unknown; options?: { readonly silent?: boolean } } | null;
+  latestDisabled: boolean;
+  pendingFocus: boolean;
+  readonly pendingOps: Array<(mod: ProseMirrorPromptModule, controller: ProseMirrorPromptController) => void>;
+}
+
+function buildPromptEditorHandle(mountOptions: PromptEditorMountOptions, state: PromptEditorMutableState, cleanupListeners: () => void): PromptEditorHandle {
+  const { element } = mountOptions;
+  const handle: PromptEditorHandle = {
+    get view() {
+      return state.activeController?.view;
+    },
+    getSnapshot: () => {
+      if (state.activeController && state.activeModule) {
+        return normalizeExtractedSnapshot(state.activeModule.extractStateFromDoc(state.activeController.view.state.doc));
+      }
+      return state.latestSnapshot;
+    },
+    setDoc: (snapshot, options) => {
+      state.latestSnapshot = snapshot;
+      state.latestDocSilent = options?.silent ?? true;
+      state.pendingReset = null;
+      if (state.activeController && state.activeModule) {
+        const nextDoc = buildProseMirrorDoc(snapshot, state.activeModule);
+        state.activeController.resetState(nextDoc, { silent: state.latestDocSilent });
+      }
+    },
+    resetState: (doc, options) => {
+      if (state.activeController) {
+        state.activeController.resetState(doc, options);
+      } else {
+        state.pendingReset = { doc, options };
+      }
+    },
+    setDisabled: disabled => {
+      state.latestDisabled = disabled;
+      state.activeController?.setDisabled(disabled);
+    },
+    syncEditable: () => {
+      state.activeController?.syncEditable();
+    },
+    focus: () => {
+      const controller = state.activeController;
+      if (controller) {
+        if (!controller.view.isDestroyed) {
+          controller.view.focus();
+        }
+      } else if (!state.destroyed) {
+        state.pendingFocus = true;
+      }
+    },
+    blur: () => {
+      state.pendingFocus = false;
+      element.blur();
+    },
+    undo: () => state.activeController?.undo() ?? false,
+    redo: () => state.activeController?.redo() ?? false,
+    insertFileMention: ((raw: FileMentionInsertInput, options: FileMentionInsertOptions = {}): FileMentionInsertResult => {
+      // 用户选择方案 A：暴露统一工作区文件/目录提及插入入口（供文件树/变更列表右键及外部触发复用），
+      // 经 normalizeFileMentionPath 安全校验 + insertPmFileMentionAtCaret 单事务插入，按需展开审批/折叠输入区与聚焦。（LP-0475 按 6072e9be6 恢复）
+      const hostCtx = fileMentionHostByElement.get(element);
+      const emitError = (error: string, limitReached?: boolean): FileMentionInsertResult => {
+        if (options.silent !== true) {
+          hostCtx?.notify?.(error, true);
+        }
+        return limitReached ? { ok: false, limitReached: true, error } : { ok: false, error };
+      };
+      const prepared = prepareFileMentionInsertPayload(raw, {
+        destroyed: state.destroyed,
+        readOnly: mountOptions.readOnly,
+        disabled: state.latestDisabled || state.activeController?.getDisabled() === true,
+        hasTarget: hostCtx?.hasTarget ? hostCtx.hasTarget() : true,
+        isCreating: hostCtx?.isCreating ? hostCtx.isCreating() : false,
+        currentProjectId: hostCtx?.getCurrentProjectId?.() ?? mountOptions.getCurrentProjectId?.() ?? "",
+      });
+      if (!prepared.ok) {
+        return emitError(prepared.error);
+      }
+      const shouldFocus = options.focus !== false;
+      const focusAfterInsert = (controller: ProseMirrorPromptController | null) => {
+        if (!shouldFocus) return;
+        authorizePromptElementFocus(
+          element,
+          controller,
+          () => state.destroyed,
+          () => {
+            state.pendingFocus = true;
+          },
+        );
+      };
+      if (options.expandApproval !== false) {
+        hostCtx?.expandApproval?.();
+      }
+      if (state.activeController && state.activeModule) {
+        const inserted = state.activeModule.insertPmFileMentionAtCaret(element, prepared.payload) as { readonly limitReached?: boolean } | null | undefined;
+        if (inserted?.limitReached || (!inserted && (state.latestSnapshot.fileMentions || []).length >= MAX_FILE_MENTIONS)) {
+          return emitError(formatFileMentionLimitError(MAX_FILE_MENTIONS), true);
+        }
+        hostCtx?.closeFileMentionMenu?.();
+        focusAfterInsert(state.activeController);
+        return { ok: true, path: prepared.payload.path, isDir: prepared.payload.isDir, baseName: prepared.baseName };
+      }
+      if ((state.latestSnapshot.fileMentions || []).length >= MAX_FILE_MENTIONS) {
+        return emitError(formatFileMentionLimitError(MAX_FILE_MENTIONS), true);
+      }
+      state.pendingOps.push((mod, controller) => {
+        const inserted = mod.insertPmFileMentionAtCaret(element, prepared.payload) as { readonly limitReached?: boolean } | null | undefined;
+        if (inserted?.limitReached) {
+          emitError(formatFileMentionLimitError(MAX_FILE_MENTIONS), true);
+          return;
+        }
+        hostCtx?.closeFileMentionMenu?.();
+        focusAfterInsert(controller);
+      });
+      return { ok: true, path: prepared.payload.path, isDir: prepared.payload.isDir, baseName: prepared.baseName };
+    }) as PromptEditorHandle["insertFileMention"],
+    insertSkill: skill => {
+      if (state.activeController && state.activeModule) {
+        const { from, to } = state.activeController.view.state.selection;
+        state.activeModule.insertPmSkillAtSlash(element, { pmFrom: from, pmTo: to }, skill);
+      } else if (!state.destroyed) {
+        state.pendingOps.push((mod, controller) => {
+          const { from, to } = controller.view.state.selection;
+          mod.insertPmSkillAtSlash(element, { pmFrom: from, pmTo: to }, skill);
+        });
+      }
+    },
+    insertInlineQuote: quote => {
+      // 用户要求（2026-12-09）：引用文件/短文本插入芯片后，焦点与可见光标必须准确落在插入芯片之后（末尾）；
+      // 失焦期间 ProseMirror.dispatch() 不会写回浏览器 DOM Selection，聚焦前先快照权威选区，聚焦后再经 view.focus() 强制 domSel.sync()。
+      // 同理，通过左下角「+」菜单点击「目标」/「定时发送」改写文档后光标必须落在标签之后（与 `/` 路径一致），显式调用 view.focus() 强制同步 DOM 选区。
+      if (state.activeController && state.activeModule) {
+        state.activeModule.insertPmInlineQuoteAtCaret(element, quote);
+        if (!state.activeController.view.isDestroyed) {
+          state.activeController.view.focus();
+        }
+      } else if (!state.destroyed) {
+        state.pendingOps.push((mod, controller) => {
+          mod.insertPmInlineQuoteAtCaret(element, quote);
+          if (!controller.view.isDestroyed) {
+            controller.view.focus();
+          }
+        });
+      }
+    },
+    removeInlineQuoteById: quoteId => {
+      if (state.activeController && state.activeModule) {
+        return state.activeModule.removePmInlineQuoteById(element, quoteId);
+      }
+      if (!state.destroyed) {
+        state.pendingOps.push(mod => {
+          mod.removePmInlineQuoteById(element, quoteId);
+        });
+      }
+      return false;
+    },
+    destroy: () => {
+      state.destroyed = true;
+      state.pendingFocus = false;
+      state.pendingReset = null;
+      state.pendingOps.length = 0;
+      lastInputMetaByElement.delete(element);
+      mountedRuntimeByElement.delete(element);
+      mountedRuntimeByHandle.delete(handle);
+      canInsertFileMentionByHandle.delete(handle);
+      detachProseMirrorContextMenuHooks(element);
+      cleanupListeners();
+      state.activeController?.destroy();
+      state.activeController = null;
+      state.activeModule = null;
+    },
+  };
+  return handle;
+}
+
+function createPromptEditorInstance(
+  mountOptions: PromptEditorMountOptions,
+  bridgeOptions: ProseMirrorPromptBridgeOptions,
+  moduleUrl: string,
+): PromptEditorHandle {
+  const { element } = mountOptions;
+  element.dataset.placeholder = mountOptions.placeholder;
+
+  const state: PromptEditorMutableState = {
+    destroyed: false,
+    activeModule: null,
+    activeController: null,
+    latestSnapshot: mountOptions.initialSnapshot,
+    latestDocSilent: true,
+    pendingReset: null,
+    latestDisabled: mountOptions.disabled,
+    pendingFocus: false,
+    pendingOps: [],
+  };
+
+  const emitLiveSelectionForAutocomplete = () => {
+    if (state.destroyed || !state.activeController || state.activeController.view.isDestroyed) return;
+    const caret = computePlainCaretOffsetFromPmState(state.activeController.view.state, state.latestSnapshot.text.length);
+    const composing = Boolean(state.activeController.isComposing?.() || state.activeController.view.composing);
+    mountOptions.onSelectionChanged?.({ caretOffset: caret.caretOffset, empty: caret.empty, composing });
+  };
+
+  // 用户要求（UI-006）：恢复焦点后 /query 与 @query 无需补空格就能显示；focus 不保证伴随 selectionchange。（LP-0531 按 6072e9be6 恢复）
+  const handleFocus = () => {
+    mountOptions.onFocus?.();
+    queueMicrotask(() => {
+      emitLiveSelectionForAutocomplete();
+    });
+  };
+  const handleBlur = () => mountOptions.onBlur?.();
+  const handleDocumentSelectionChange = () => {
+    if (state.destroyed || !state.activeController || state.activeController.view.isDestroyed || typeof document === "undefined") return;
+    const active = document.activeElement;
+    const focusedInHost = active === element || (typeof element.contains === "function" && active != null && element.contains(active));
+    if (!focusedInHost) return;
+    state.activeModule?.syncDomSelectionToView?.(state.activeController.view, element);
+    emitLiveSelectionForAutocomplete();
+  };
+  element.addEventListener("focus", handleFocus);
+  element.addEventListener("blur", handleBlur);
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("selectionchange", handleDocumentSelectionChange);
+  }
+
+  const cleanupListeners = () => {
+    element.removeEventListener("focus", handleFocus);
+    element.removeEventListener("blur", handleBlur);
+    if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+      document.removeEventListener("selectionchange", handleDocumentSelectionChange);
+    }
+  };
+
+  const runtimeRecord: MountedProseMirrorRuntime = {
+    element,
+    getModule: () => state.activeModule,
+    getController: () => state.activeController,
+    isDestroyed: () => state.destroyed,
+  };
+  mountedRuntimeByElement.set(element, runtimeRecord);
+
+  // 按 6072e9be6 恢复（LP-0831）：旧位置 assets/harness/features/composer/composer-editor-bindings.js:604-669 & prompt-edit-history.js:92-143；
+  // 在宿主节点挂载 #prompt 右键剪切/复制、选区快照、受控聚焦、全选与单事务区间替换钩子。
+  attachProseMirrorContextMenuHooks(element, {
+    getModule: () => state.activeModule,
+    getController: () => state.activeController,
+    isDestroyed: () => state.destroyed,
+    isReadOnly: () => mountOptions.readOnly,
+    isDisabled: () => state.latestDisabled,
+  });
+
+  const handle = buildPromptEditorHandle(mountOptions, state, cleanupListeners);
+
+  const mountWithModule = (pmModule: ProseMirrorPromptModule) => {
+    if (state.destroyed) return;
+    state.activeModule = pmModule;
+    const controller = mountLoadedProseMirrorController(pmModule, mountOptions, bridgeOptions, snapshot => {
+      state.latestSnapshot = snapshot;
+    });
+    state.activeController = controller;
+
+    if (state.pendingReset) {
+      controller.resetState(state.pendingReset.doc, state.pendingReset.options);
+      state.pendingReset = null;
+    } else {
+      const initialDoc = buildProseMirrorDoc(state.latestSnapshot, pmModule);
+      controller.resetState(initialDoc, { silent: state.latestDocSilent });
+    }
+    controller.setDisabled(state.latestDisabled);
+
+    if (state.pendingOps.length > 0) {
+      const queued = state.pendingOps.splice(0);
+      for (const op of queued) {
+        if (state.destroyed) return;
+        op(pmModule, controller);
+      }
+    }
+    if (state.pendingFocus && !state.destroyed && !controller.view.isDestroyed) {
+      state.pendingFocus = false;
+      if (pendingFocusEndByHandle.has(handle)) {
+        pendingFocusEndByHandle.delete(handle);
+        focusPromptEditorAtEnd(handle);
+      } else {
+        controller.view.focus();
+      }
+    }
+    if (!state.destroyed && !controller.view.isDestroyed) {
+      notifyPromptEndFocusSync();
+    }
+  };
+
+  const syncModule = bridgeOptions.promptModule ?? (bridgeOptions.loadPromptModule ? undefined : resolvedModuleCache.get(moduleUrl));
+  if (syncModule) {
+    mountWithModule(syncModule);
+  } else {
+    const loader = bridgeOptions.loadPromptModule ?? (() => loadProseMirrorPromptModule(moduleUrl));
+    void loader()
+      .then(loaded => {
+        if (state.destroyed || !isProseMirrorPromptModule(loaded)) return;
+        mountWithModule(loaded);
+      })
+      .catch(error => {
+        if (state.destroyed) return;
+        bridgeOptions.onLoadError?.(error);
+      });
+  }
+
+  mountedRuntimeByHandle.set(handle, runtimeRecord);
+  canInsertFileMentionByHandle.set(handle, () => {
+    const hostCtx = fileMentionHostByElement.get(element);
+    return isFileMentionInsertAvailable({
+      destroyed: state.destroyed,
+      readOnly: mountOptions.readOnly,
+      disabled: state.latestDisabled || state.activeController?.getDisabled() === true,
+      hasTarget: hostCtx?.hasTarget ? hostCtx.hasTarget() : true,
+    });
+  });
+  return handle;
 }
 
 /**
@@ -357,186 +592,9 @@ export function createProseMirrorPromptBridge(
 ): PromptEditorBridge {
   const bridgeOptions = resolveBridgeOptions(moduleOrLoaderOrOptions, extraOptions);
   const moduleUrl = bridgeOptions.moduleUrl ?? DEFAULT_PROSEMIRROR_PROMPT_MODULE_URL;
-
-  const createPromptEditor = (mountOptions: PromptEditorMountOptions): PromptEditorHandle => {
-    const { element } = mountOptions;
-    element.dataset.placeholder = mountOptions.placeholder;
-
-    let destroyed = false;
-    let activeModule: ProseMirrorPromptModule | null = null;
-    let activeController: ProseMirrorPromptController | null = null;
-
-    let latestSnapshot: PromptEditorDocSnapshot = mountOptions.initialSnapshot;
-    let latestDocSilent = true;
-    let pendingReset: { doc: unknown; options?: { readonly silent?: boolean } } | null = null;
-    let latestDisabled = mountOptions.disabled;
-    let pendingFocus = false;
-    const pendingOps: Array<(mod: ProseMirrorPromptModule, controller: ProseMirrorPromptController) => void> = [];
-
-    const handleFocus = () => mountOptions.onFocus?.();
-    const handleBlur = () => mountOptions.onBlur?.();
-    element.addEventListener("focus", handleFocus);
-    element.addEventListener("blur", handleBlur);
-
-    const mountWithModule = (pmModule: ProseMirrorPromptModule) => {
-      if (destroyed) return;
-      activeModule = pmModule;
-      const controller = mountLoadedProseMirrorController(pmModule, mountOptions, bridgeOptions, snapshot => {
-        latestSnapshot = snapshot;
-      });
-      activeController = controller;
-
-      if (pendingReset) {
-        controller.resetState(pendingReset.doc, pendingReset.options);
-        pendingReset = null;
-      } else {
-        const initialDoc = buildProseMirrorDoc(latestSnapshot, pmModule);
-        controller.resetState(initialDoc, { silent: latestDocSilent });
-      }
-      controller.setDisabled(latestDisabled);
-
-      if (pendingOps.length > 0) {
-        const queued = pendingOps.splice(0);
-        for (const op of queued) {
-          if (destroyed) return;
-          op(pmModule, controller);
-        }
-      }
-      if (pendingFocus && !destroyed && !controller.view.isDestroyed) {
-        pendingFocus = false;
-        controller.view.focus();
-      }
-    };
-
-    const syncModule = bridgeOptions.promptModule ?? (bridgeOptions.loadPromptModule ? undefined : resolvedModuleCache.get(moduleUrl));
-    if (syncModule) {
-      mountWithModule(syncModule);
-    } else {
-      const loader = bridgeOptions.loadPromptModule ?? (() => loadProseMirrorPromptModule(moduleUrl));
-      void loader()
-        .then(loaded => {
-          if (destroyed || !isProseMirrorPromptModule(loaded)) return;
-          mountWithModule(loaded);
-        })
-        .catch(error => {
-          if (destroyed) return;
-          bridgeOptions.onLoadError?.(error);
-        });
-    }
-
-    return {
-      get view() {
-        return activeController?.view;
-      },
-      getSnapshot: () => {
-        if (activeController && activeModule) {
-          return normalizeExtractedSnapshot(activeModule.extractStateFromDoc(activeController.view.state.doc));
-        }
-        return latestSnapshot;
-      },
-      setDoc: (snapshot, options) => {
-        latestSnapshot = snapshot;
-        latestDocSilent = options?.silent ?? true;
-        pendingReset = null;
-        if (activeController && activeModule) {
-          const nextDoc = buildProseMirrorDoc(snapshot, activeModule);
-          activeController.resetState(nextDoc, { silent: latestDocSilent });
-        }
-      },
-      resetState: (doc, options) => {
-        if (activeController) {
-          activeController.resetState(doc, options);
-        } else {
-          pendingReset = { doc, options };
-        }
-      },
-      setDisabled: disabled => {
-        latestDisabled = disabled;
-        activeController?.setDisabled(disabled);
-      },
-      syncEditable: () => {
-        activeController?.syncEditable();
-      },
-      focus: () => {
-        const controller = activeController;
-        if (controller) {
-          if (!controller.view.isDestroyed) {
-            controller.view.focus();
-          }
-        } else if (!destroyed) {
-          pendingFocus = true;
-        }
-      },
-      blur: () => {
-        pendingFocus = false;
-        element.blur();
-      },
-      undo: () => activeController?.undo() ?? false,
-      redo: () => activeController?.redo() ?? false,
-      insertFileMention: mention => {
-        if (activeController && activeModule) {
-          activeModule.insertPmFileMentionAtCaret(element, mention);
-        } else if (!destroyed) {
-          pendingOps.push(mod => {
-            mod.insertPmFileMentionAtCaret(element, mention);
-          });
-        }
-      },
-      insertSkill: skill => {
-        if (activeController && activeModule) {
-          const { from, to } = activeController.view.state.selection;
-          activeModule.insertPmSkillAtSlash(element, { pmFrom: from, pmTo: to }, skill);
-        } else if (!destroyed) {
-          pendingOps.push((mod, controller) => {
-            const { from, to } = controller.view.state.selection;
-            mod.insertPmSkillAtSlash(element, { pmFrom: from, pmTo: to }, skill);
-          });
-        }
-      },
-      insertInlineQuote: quote => {
-        // 用户要求（2026-12-09）：引用文件/短文本插入芯片后，焦点与可见光标必须准确落在插入芯片之后（末尾）；
-        // 失焦期间 ProseMirror.dispatch() 不会写回浏览器 DOM Selection，聚焦前先快照权威选区，聚焦后再经 view.focus() 强制 domSel.sync()。
-        // 同理，通过左下角「+」菜单点击「目标」/「定时发送」改写文档后光标必须落在标签之后（与 `/` 路径一致），显式调用 view.focus() 强制同步 DOM 选区。
-        if (activeController && activeModule) {
-          activeModule.insertPmInlineQuoteAtCaret(element, quote);
-          if (!activeController.view.isDestroyed) {
-            activeController.view.focus();
-          }
-        } else if (!destroyed) {
-          pendingOps.push((mod, controller) => {
-            mod.insertPmInlineQuoteAtCaret(element, quote);
-            if (!controller.view.isDestroyed) {
-              controller.view.focus();
-            }
-          });
-        }
-      },
-      removeInlineQuoteById: quoteId => {
-        if (activeController && activeModule) {
-          return activeModule.removePmInlineQuoteById(element, quoteId);
-        }
-        if (!destroyed) {
-          pendingOps.push(mod => {
-            mod.removePmInlineQuoteById(element, quoteId);
-          });
-        }
-        return false;
-      },
-      destroy: () => {
-        destroyed = true;
-        pendingFocus = false;
-        pendingReset = null;
-        pendingOps.length = 0;
-        element.removeEventListener("focus", handleFocus);
-        element.removeEventListener("blur", handleBlur);
-        activeController?.destroy();
-        activeController = null;
-        activeModule = null;
-      },
-    };
+  return {
+    createPromptEditor: (mountOptions: PromptEditorMountOptions) => createPromptEditorInstance(mountOptions, bridgeOptions, moduleUrl),
   };
-
-  return { createPromptEditor };
 }
 
 let defaultPromptBridge: PromptEditorBridge | null = null;
@@ -564,33 +622,4 @@ export function createProseMirrorPromptEditor(mountOptions: PromptEditorMountOpt
   return defaultPromptBridge.createPromptEditor(mountOptions);
 }
 
-/**
- * 在实际编辑器节点（ProseMirror `[contenteditable="true"]` 或 `<textarea>`）上维护 W-30 组合框无障碍属性：
- * 菜单展开时写入 `aria-autocomplete="list"`、`aria-controls`、`aria-expanded="true"` 与 `aria-activedescendant`；
- * 菜单收起时清除 `aria-activedescendant` 与 `aria-controls` 并设 `aria-expanded="false"`。
- */
-export function syncComposerAutocompleteAria(
-  editorElement: HTMLElement | null,
-  state: {
-    readonly expanded: boolean;
-    readonly menuId: string;
-    readonly activeOptionId: string | null;
-  },
-): void {
-  if (!editorElement || typeof editorElement.setAttribute !== "function") return;
-  editorElement.setAttribute("aria-autocomplete", "list");
-  editorElement.setAttribute("aria-expanded", state.expanded ? "true" : "false");
-  if (state.expanded) {
-    editorElement.setAttribute("aria-controls", state.menuId);
-    if (state.activeOptionId) {
-      editorElement.setAttribute("aria-activedescendant", state.activeOptionId);
-    } else {
-      editorElement.removeAttribute("aria-activedescendant");
-    }
-  } else {
-    editorElement.removeAttribute("aria-controls");
-    editorElement.removeAttribute("aria-activedescendant");
-  }
-}
-
-export { buildProseMirrorDoc, normalizeExtractedSnapshot };
+export { buildProseMirrorDoc, normalizeExtractedSnapshot, syncComposerAutocompleteAria };

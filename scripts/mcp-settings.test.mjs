@@ -17,6 +17,7 @@ import {
 import { createSharedWorkspaceIslandBrowser, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
 const extensionModel = await importWorkspaceModule("apps/elves-workspace/src/pages/settings/model/extensionMatrixModel.ts");
+const { validateInstanceSettingsResponse } = await importWorkspaceModule("apps/elves-workspace/src/pages/settings/model/instanceSettingsModel.ts");
 const {
   MATRIX_ICON_ONLY_THRESHOLD,
   bulkToggleTargetInstances,
@@ -842,4 +843,594 @@ test("MCP 行级更多菜单全开/全关、并发调度、snapshotSeq 防回滚
 
   const allToasts = await sharedBrowser.cdp.eval("window.__SETTINGS_TEST__.getToasts()");
   assert.ok(allToasts.length >= 3 && allToasts.every(t => t.variant === "danger"), "MCP 设置页弹出的通知必须全部为异常通知");
+});
+
+// 共享夹具：构建最小合规的实例设置响应，避免在 LP-0704~LP-0710 回归用例中重复样板。
+function makeCodexSettingsPayload(overrides = {}) {
+  const base = {
+    ok: true,
+    instanceId: "codex:local",
+    backend: "codex",
+    readOnly: false,
+    revision: "rev-1",
+    preferenceRevision: "pref-1",
+    connection: { mode: "account", authenticated: true, email: "dev@example.com", plan: "Pro", canLogout: true, canLogin: false, canConfigureApi: true },
+    runtime: {
+      installed: true,
+      version: "0.1.0",
+      path: "C:\\tools\\codex.exe",
+      updateStrategy: "two-step",
+      hasUpdate: true,
+      latestVersion: "0.2.0",
+    },
+    settings: {
+      todo: true,
+      memories: true,
+      memoriesAllowTools: null,
+      multiAgent: null,
+      goals: false,
+      persistentSideThreads: false,
+      disableAutoUpdate: false,
+      ultraReasoningEnabled: false,
+      hiddenModelIds: [],
+      compactionModelEnabled: false,
+      compactionModel: "session",
+      compactionModelMode: "always",
+    },
+    models: [{ model: "gpt-5", displayName: "GPT-5", hiddenByInstance: false, supportedReasoningEfforts: [{ reasoningEffort: "high" }] }],
+    extraSettings: [],
+  };
+  return {
+    ...base,
+    ...overrides,
+    connection: overrides.connection ? { ...base.connection, ...overrides.connection } : base.connection,
+    runtime: overrides.runtime ? { ...base.runtime, ...overrides.runtime } : base.runtime,
+    settings: overrides.settings ? { ...base.settings, ...overrides.settings } : base.settings,
+  };
+}
+
+function makeCompactionModelExtra(enabledValue) {
+  return {
+    id: "compactionModel",
+    group: "缓存与压缩",
+    kind: "enum",
+    label: "手动压缩模型",
+    description: "仅用于手动压缩，完成后自动切回原模型。",
+    readOnly: false,
+    enabledKey: "compactionModelEnabled",
+    enabledValue,
+    modeKey: "compactionModelMode",
+    modeValue: "always",
+    modeOptions: [
+      { value: "always", label: "默认使用", description: "手动压缩时始终切换" },
+      { value: "cache_expired", label: "缓存失效使用", description: "无有效缓存时切换" },
+    ],
+    options: [
+      { value: "session", label: "跟随会话模型" },
+      { value: "gemini-3.8-flash", label: "Gemini 3.8 Flash" },
+    ],
+  };
+}
+
+async function mountInstancesFixture({ instances, apiHandlerSource, desktop = true }) {
+  await mountSettingsIslandInBrowser(sharedBrowser, {
+    initialPage: "instances",
+    desktop,
+    apiHandlerSource: `async (path, body) => {
+      const state = window.__SETTINGS_TEST__;
+      if (path === "/api/settings/environments") {
+        return { ok: true, environments: [], instances: ${JSON.stringify(instances)} };
+      }
+      return (${apiHandlerSource})(path, body, state);
+    }`,
+  });
+}
+
+test("LP-0704 会话实例页底部重新读取按钮具备无障碍名称「重新读取当前实例设置」（旧用例 12-instances-ui-components）", async () => {
+  const payload = makeCodexSettingsPayload();
+  await mountInstancesFixture({
+    instances: [{ id: "codex:local", backend: "codex", label: "Codex", installed: true, ready: true }],
+    apiHandlerSource: `async () => (${JSON.stringify(payload)})`,
+  });
+  await sharedBrowser.waitFor("Boolean(document.getElementById('settings-general-multiAgent'))");
+  const reloadAria = await sharedBrowser.cdp.eval(`(() => {
+    const btn = [...document.querySelectorAll("button")].find(b => (b.textContent || "").trim() === "重新读取");
+    return btn ? btn.getAttribute("aria-label") : null;
+  })()`);
+  assert.equal(reloadAria, "重新读取当前实例设置");
+});
+
+test("LP-0705 实例开关保留原生默认 indeterminate 三态，且退出登录按钮具备无障碍名称（旧用例 12-instances-ui-components）", async () => {
+  const agyPayload = makeCodexSettingsPayload({
+    instanceId: "antigravity:local",
+    backend: "antigravity",
+    connection: { mode: "account", authenticated: true, email: "user@example.com", plan: "Ultra", canLogout: true, canConfigureApi: false },
+    settings: { hiddenModelIds: [], persistentSideThreads: false, disableAutoUpdate: false },
+  });
+  const codexPayload = makeCodexSettingsPayload();
+  await mountInstancesFixture({
+    instances: [{ id: "antigravity:local", backend: "antigravity", label: "Antigravity", installed: true, ready: true }],
+    apiHandlerSource: `async (_path, body, state) => {
+      if (body?.operation === "logout") {
+        return new Promise(resolve => {
+          state.pendingResolvers.logout = () => resolve({ ok: true });
+        });
+      }
+      return ${JSON.stringify(agyPayload)};
+    }`,
+  });
+  await sharedBrowser.waitFor("Boolean(document.getElementById('settings-general-logout-entry'))");
+  assert.equal(
+    await sharedBrowser.cdp.eval("document.getElementById('settings-general-logout-entry')?.getAttribute('aria-label')"),
+    "退出登录",
+    "退出按钮常态应具备 aria-label='退出登录'",
+  );
+  await sharedBrowser.cdp.eval("document.getElementById('settings-general-logout-entry').click()");
+  await sharedBrowser.waitFor(
+    "Boolean([...document.querySelectorAll('[role=\"alertdialog\"] button, [role=\"dialog\"] button')].find(b => (b.textContent || '').trim() === '退出登录'))",
+  );
+  await sharedBrowser.cdp.eval(
+    "[...document.querySelectorAll('[role=\"alertdialog\"] button, [role=\"dialog\"] button')].find(b => (b.textContent || '').trim() === '退出登录').click()",
+  );
+  await sharedBrowser.waitFor("Boolean(window.__SETTINGS_TEST__.pendingResolvers.logout)");
+  assert.equal(
+    await sharedBrowser.cdp.eval("document.getElementById('settings-general-logout-entry')?.getAttribute('aria-label')"),
+    "正在退出 Antigravity 账号",
+    "Antigravity 退出中应具备 aria-label='正在退出 Antigravity 账号'",
+  );
+  await sharedBrowser.cdp.eval("window.__SETTINGS_TEST__.pendingResolvers.logout()");
+  await sharedBrowser.waitFor("document.getElementById('settings-general-logout-entry')?.getAttribute('aria-busy') !== 'true'");
+
+  // 切换到 Codex 实例，核对原生默认 null 开关呈 indeterminate（role=checkbox + aria-checked=mixed）
+  await mountInstancesFixture({
+    instances: [{ id: "codex:local", backend: "codex", label: "Codex", installed: true, ready: true }],
+    apiHandlerSource: `async () => (${JSON.stringify(codexPayload)})`,
+  });
+  await sharedBrowser.waitFor("Boolean(document.querySelector('[aria-label=\"子智能体（V2 模式），使用原生默认\"]'))");
+  const switchStates = await sharedBrowser.cdp.eval(`(() => {
+    const read = label => {
+      const el = document.querySelector(\`[aria-label="\${label}"]\`);
+      return { role: el?.getAttribute("role"), checked: el?.getAttribute("aria-checked") };
+    };
+    return {
+      multiAgent: read("子智能体（V2 模式），使用原生默认"),
+      allowTools: read("允许从使用工具的聊天中生成记忆，使用原生默认") || read("允许从使用工具的聊天中生成记忆"),
+    };
+  })()`);
+  assert.deepEqual(switchStates.multiAgent, { role: "checkbox", checked: "mixed" }, "multiAgent=null 应呈原生默认 indeterminate 第三态");
+  assert.deepEqual(switchStates.allowTools, { role: "checkbox", checked: "mixed" }, "memoriesAllowTools=null 且记忆开启时应呈 indeterminate 第三态");
+
+  // 无可选实例时，「显示此实例」开关呈 indeterminate 第三态
+  await mountInstancesFixture({ instances: [], apiHandlerSource: "async () => ({ ok: true })" });
+  await sharedBrowser.waitFor("Boolean(document.querySelector('[aria-label=\"显示此实例\"]'))");
+  const displayState = await sharedBrowser.cdp.eval(`(() => {
+    const el = document.querySelector('[aria-label="显示此实例"]');
+    return { role: el?.getAttribute("role"), checked: el?.getAttribute("aria-checked") };
+  })()`);
+  assert.deepEqual(displayState, { role: "checkbox", checked: "mixed" }, "无可选实例时显示开关应呈 indeterminate 第三态");
+});
+
+test("LP-0706 手动压缩模型策略控件具备策略提示与键盘展开，手机端开关位于首行右侧，且工具记忆保留原生默认三态（旧用例 01-navigation-settings）", async () => {
+  const disabledPayload = makeCodexSettingsPayload({
+    settings: { compactionModelEnabled: false, compactionModel: "session", compactionModelMode: "always", memories: true, memoriesAllowTools: null },
+    extraSettings: [makeCompactionModelExtra(false)],
+  });
+  await mountInstancesFixture({
+    instances: [{ id: "codex:local", backend: "codex", label: "Codex", installed: true, ready: true }],
+    apiHandlerSource: `async (_path, body, state) => {
+      state.saved ||= [];
+      if (body?.operation === "save") {
+        state.saved.push(structuredClone(body.settings));
+        state.current = { ...state.current, settings: { ...state.current.settings, ...body.settings } };
+        return state.current;
+      }
+      state.current ||= ${JSON.stringify(disabledPayload)};
+      return state.current;
+    }`,
+  });
+  await sharedBrowser.waitFor("Boolean(document.getElementById('settings-general-compactionModelMode'))");
+  const disabledCheck = await sharedBrowser.cdp.eval(`(() => {
+    const sw = document.querySelector('[aria-label="启用手动压缩模型"]');
+    const mode = document.getElementById("settings-general-compactionModelMode");
+    const model = document.getElementById("settings-general-compactionModel");
+    return {
+      swChecked: sw?.getAttribute("aria-checked"),
+      modeDisabled: Boolean(mode?.disabled),
+      modelDisabled: Boolean(model?.disabled),
+      modeHasPopup: mode?.getAttribute("aria-haspopup"),
+      modeAriaDesc: mode?.getAttribute("aria-description"),
+      modeTitle: mode?.getAttribute("title"),
+    };
+  })()`);
+  assert.equal(disabledCheck.swChecked, "false");
+  assert.equal(disabledCheck.modeDisabled, true);
+  assert.equal(disabledCheck.modelDisabled, true);
+  assert.equal(disabledCheck.modeHasPopup, "menu");
+  assert.equal(disabledCheck.modeAriaDesc, "当前策略：默认使用");
+  assert.equal(disabledCheck.modeTitle, "手动压缩模型策略：默认使用 · 手动压缩时始终切换");
+
+  // 开启独立开关后，通过键盘 End 展开策略菜单并聚焦末项，点击切换为 cache_expired
+  await sharedBrowser.cdp.eval("document.querySelector('[aria-label=\"启用手动压缩模型\"]').click()");
+  await sharedBrowser.waitFor("document.getElementById('settings-general-compactionModelMode')?.disabled === false");
+  await sharedBrowser.cdp.eval(`(() => {
+    const mode = document.getElementById("settings-general-compactionModelMode");
+    mode.focus();
+    mode.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true, cancelable: true }));
+  })()`);
+  await sharedBrowser.waitFor('Boolean(document.querySelector(\'[role="menu"] [role^="menuitem"]\'))');
+  const focusedMenuLabel = await sharedBrowser.cdp.eval(`(() => {
+    const active = document.activeElement;
+    return active?.getAttribute("aria-label") || (active?.textContent || "").trim();
+  })()`);
+  assert.equal(focusedMenuLabel, "缓存失效使用", "按 End 键打开策略菜单时应定位到末项");
+  await sharedBrowser.cdp.eval(`(() => {
+    const items = [...document.querySelectorAll('[role="menu"] [role^="menuitem"]')];
+    items[1]?.click();
+  })()`);
+  await sharedBrowser.waitFor("window.__SETTINGS_TEST__.saved.some(s => s.compactionModelMode === 'cache_expired')");
+  assert.equal(
+    await sharedBrowser.cdp.eval("document.getElementById('settings-general-compactionModelMode')?.getAttribute('aria-description')"),
+    "当前策略：缓存失效使用",
+  );
+
+  // 手机端（390px）：开关位于首行右侧与标题同行，模型与策略控件落在次行
+  await sharedBrowser.cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+  try {
+    await new Promise(r => setTimeout(r, 80));
+    const mobileGeo = await sharedBrowser.cdp.eval(`(() => {
+      const sw = document.querySelector('[aria-label="启用手动压缩模型"]');
+      const model = document.getElementById("settings-general-compactionModel");
+      const row = sw?.closest("[data-compaction-model-row]");
+      const title = row?.querySelector("[data-compaction-model-title]");
+      const copy = title?.parentElement;
+      if (!sw || !model || !title || !copy) return null;
+      const sr = sw.getBoundingClientRect();
+      const cr = copy.getBoundingClientRect();
+      const mr = model.getBoundingClientRect();
+      return { swTop: sr.top, swBottom: sr.bottom, swLeft: sr.left, copyTop: cr.top, copyBottom: cr.bottom, copyRight: cr.right, modelTop: mr.top };
+    })()`);
+    assert.ok(mobileGeo, "手机端手动压缩模型行应渲染独立布局容器");
+    assert.ok(mobileGeo.swTop >= mobileGeo.copyTop - 2 && mobileGeo.swBottom <= mobileGeo.copyBottom + 2, "手机端开关应与标题说明位于同一首行");
+    assert.ok(mobileGeo.swLeft >= mobileGeo.copyRight - 4, "手机端开关应位于首行右侧");
+    assert.ok(mobileGeo.modelTop >= mobileGeo.copyBottom - 2, "手机端模型与策略选择器应位于次行");
+  } finally {
+    await sharedBrowser.cdp.send("Emulation.clearDeviceMetricsOverride");
+  }
+});
+
+test("LP-0707 升级/安装失败详情弹窗具备无障碍标签并将初始焦点落在关闭按钮（旧用例 19-scroll-install-focus-catalog）", async () => {
+  const payload = makeCodexSettingsPayload();
+  await mountInstancesFixture({
+    instances: [{ id: "codex:local", backend: "codex", label: "Codex", installed: true, ready: true }],
+    apiHandlerSource: `async (_path, body) => {
+      if (body?.operation === "upgrade") {
+        return { ...${JSON.stringify(payload)}, upgradeResult: { ok: false, upgraded: false, message: "升级失败：EACCES", output: "npm ERR! code EACCES" } };
+      }
+      return ${JSON.stringify(payload)};
+    }`,
+  });
+  await sharedBrowser.waitFor("Boolean(document.getElementById('settings-general-version-action'))");
+  await sharedBrowser.cdp.eval("document.getElementById('settings-general-version-action').click()");
+  await sharedBrowser.waitFor("Boolean([...document.querySelectorAll('button')].find(b => (b.textContent || '').trim() === '查看详情'))");
+  await sharedBrowser.cdp.eval("[...document.querySelectorAll('button')].find(b => (b.textContent || '').trim() === '查看详情').click()");
+  await sharedBrowser.waitFor("Boolean(document.querySelector('[role=\"dialog\"] pre'))");
+  await new Promise(r => setTimeout(r, 80));
+  const dialogCheck = await sharedBrowser.cdp.eval(`(() => {
+    const dlg = document.querySelector('[role="dialog"]');
+    const copyBtn = [...dlg.querySelectorAll("button")].find(b => (b.textContent || "").trim() === "复制日志");
+    const closeBtn = [...dlg.querySelectorAll("button")].find(b => (b.textContent || "").trim() === "关闭");
+    return {
+      preText: dlg.querySelector("pre")?.textContent || "",
+      copyAria: copyBtn?.getAttribute("aria-label"),
+      closeAria: closeBtn?.getAttribute("aria-label"),
+      activeIsClose: document.activeElement === closeBtn,
+    };
+  })()`);
+  assert.match(dialogCheck.preText, /EACCES/);
+  assert.equal(dialogCheck.copyAria, "复制升级输出日志");
+  assert.equal(dialogCheck.closeAria, "关闭升级失败详情弹窗");
+  assert.equal(dialogCheck.activeIsClose, true, "失败详情弹窗打开后初始焦点必须落在关闭按钮");
+});
+
+test("LP-0708 版本与升级卡片忙碌态按钮与查看详情按钮具备完整无障碍名称（旧用例 19-scroll-install-focus-catalog）", async () => {
+  const twoStepPayload = makeCodexSettingsPayload({
+    runtime: { installed: true, version: "0.1.0", path: "C:\\tools\\codex.exe", updateStrategy: "two-step", hasUpdate: false },
+  });
+  await mountInstancesFixture({
+    instances: [{ id: "codex:local", backend: "codex", label: "Codex", installed: true, ready: true }],
+    apiHandlerSource: `async (_path, body, state) => {
+      if (body?.operation === "checkUpdate") {
+        return new Promise(resolve => {
+          state.pendingResolvers.check = () =>
+            resolve({ ...${JSON.stringify(twoStepPayload)}, runtime: { ...${JSON.stringify(twoStepPayload.runtime)}, hasUpdate: true, latestVersion: "0.2.0" } });
+        });
+      }
+      if (body?.operation === "upgrade") {
+        return new Promise(resolve => {
+          state.pendingResolvers.upgrade = () =>
+            resolve({ ...${JSON.stringify(twoStepPayload)}, upgradeResult: { ok: false, message: "升级失败", output: "err output" } });
+        });
+      }
+      return ${JSON.stringify(twoStepPayload)};
+    }`,
+  });
+  await sharedBrowser.waitFor("Boolean(document.getElementById('settings-general-version-action'))");
+  await sharedBrowser.cdp.eval("document.getElementById('settings-general-version-action').click()");
+  await sharedBrowser.waitFor("Boolean(window.__SETTINGS_TEST__.pendingResolvers.check)");
+  assert.equal(await sharedBrowser.cdp.eval("document.getElementById('settings-general-version-action')?.getAttribute('aria-label')"), "正在检查更新");
+  await sharedBrowser.cdp.eval("window.__SETTINGS_TEST__.pendingResolvers.check()");
+  await sharedBrowser.waitFor("(document.getElementById('settings-general-version-action')?.textContent || '').includes('升级')");
+  await sharedBrowser.cdp.eval("document.getElementById('settings-general-version-action').click()");
+  await sharedBrowser.waitFor("Boolean(window.__SETTINGS_TEST__.pendingResolvers.upgrade)");
+  assert.equal(await sharedBrowser.cdp.eval("document.getElementById('settings-general-version-action')?.getAttribute('aria-label')"), "正在升级");
+  await sharedBrowser.cdp.eval("window.__SETTINGS_TEST__.pendingResolvers.upgrade()");
+  await sharedBrowser.waitFor("Boolean([...document.querySelectorAll('button')].find(b => (b.textContent || '').trim() === '查看详情'))");
+  assert.equal(
+    await sharedBrowser.cdp.eval("[...document.querySelectorAll('button')].find(b => (b.textContent || '').trim() === '查看详情')?.getAttribute('aria-label')"),
+    "查看升级失败详细输出",
+  );
+
+  // 未安装可安装场景：安装中 aria-label='正在安装'，安装失败详情按钮 aria-label='查看安装失败详细输出'
+  const installPayload = makeCodexSettingsPayload({
+    runtime: { installed: false, updateStrategy: "installable", installDescription: "一键安装" },
+  });
+  await mountInstancesFixture({
+    instances: [{ id: "codex:local", backend: "codex", label: "Codex", installed: false, ready: false }],
+    apiHandlerSource: `async (_path, body, state) => {
+      if (body?.operation === "install") {
+        return new Promise(resolve => {
+          state.pendingResolvers.install = () =>
+            resolve({ ...${JSON.stringify(installPayload)}, installResult: { ok: false, installed: false, message: "安装失败", output: "Invoke-WebRequest error" } });
+        });
+      }
+      return ${JSON.stringify(installPayload)};
+    }`,
+  });
+  await sharedBrowser.waitFor("Boolean(document.getElementById('settings-general-version-action'))");
+  await sharedBrowser.cdp.eval("document.getElementById('settings-general-version-action').click()");
+  await sharedBrowser.waitFor("Boolean(window.__SETTINGS_TEST__.pendingResolvers.install)");
+  assert.equal(await sharedBrowser.cdp.eval("document.getElementById('settings-general-version-action')?.getAttribute('aria-label')"), "正在安装");
+  await sharedBrowser.cdp.eval("window.__SETTINGS_TEST__.pendingResolvers.install()");
+  await sharedBrowser.waitFor("Boolean([...document.querySelectorAll('button')].find(b => (b.textContent || '').trim() === '查看详情'))");
+  assert.equal(
+    await sharedBrowser.cdp.eval("[...document.querySelectorAll('button')].find(b => (b.textContent || '').trim() === '查看详情')?.getAttribute('aria-label')"),
+    "查看安装失败详细输出",
+  );
+});
+
+test("LP-0710 实例响应严格校验 models/inventory 行字段，且清空 Codex 记忆校验 scope/identity 与外部补拉", async () => {
+  // 1) validateInstanceSettingsResponse：general 页 models 与 Codex ultraReasoningEnabled 校验
+  const validGeneral = makeCodexSettingsPayload();
+  assert.equal(validateInstanceSettingsResponse(validGeneral, "codex:local", "codex", "general").instanceId, "codex:local");
+  for (const bad of [
+    { ...validGeneral, models: "not-array" },
+    { ...validGeneral, models: [{ displayName: "缺 model 字段" }] },
+    { ...validGeneral, models: [{ model: "gpt-5", hiddenByInstance: "yes" }] },
+    { ...validGeneral, models: [{ model: "gpt-5", displayName: 123 }] },
+    { ...validGeneral, models: [{ model: "gpt-5", supportedReasoningEfforts: [{}] }] },
+    { ...validGeneral, settings: { ...validGeneral.settings, ultraReasoningEnabled: "true" } },
+  ]) {
+    assert.throws(() => validateInstanceSettingsResponse(bad, "codex:local", "codex", "general"), /实例模型设置字段不完整，请重新读取。/);
+  }
+
+  // 2) validateInstanceSettingsResponse：非 general 页 inventory.data 逐行校验
+  const validHooks = {
+    ok: true,
+    instanceId: "codex:local",
+    backend: "codex",
+    readOnly: false,
+    revision: "r1",
+    preferenceRevision: "p1",
+    settings: {},
+    inventory: { enabled: true, data: [{ id: "h1", name: "Hook 1", canToggle: true, enabled: true, defaultEnabled: false }] },
+  };
+  assert.equal(validateInstanceSettingsResponse(validHooks, "codex:local", "codex", "hooks").instanceId, "codex:local");
+  for (const badRow of [null, {}, { name: "no-id", canToggle: true }, { id: "h1", enabled: "yes" }, { id: "h1", defaultEnabled: 1 }]) {
+    assert.throws(
+      () => validateInstanceSettingsResponse({ ...validHooks, inventory: { enabled: true, data: [badRow] } }, "codex:local", "codex", "hooks"),
+      /实例扩展列表字段不完整，请重新读取。/,
+    );
+  }
+
+  // 3) resetCodexMemories：外部刷新标记在 finally 补拉 + identity/scope 变化保护
+  const payload = makeCodexSettingsPayload();
+  await mountInstancesFixture({
+    instances: [{ id: "codex:local", backend: "codex", label: "Codex", installed: true, ready: true }],
+    apiHandlerSource: `async (_path, body, state) => {
+      if (body?.operation === "resetMemories") {
+        return new Promise(resolve => {
+          state.pendingResolvers.resetMem = () => resolve(${JSON.stringify(payload)});
+        });
+      }
+      return ${JSON.stringify(payload)};
+    }`,
+  });
+  await sharedBrowser.waitFor("Boolean(document.getElementById('settings-general-resetMemories'))");
+  const readsBefore = await sharedBrowser.cdp.eval(
+    "window.__SETTINGS_TEST__.requests.filter(r => r.path === '/api/settings/instance' && !r.body?.operation).length",
+  );
+  await sharedBrowser.cdp.eval("document.getElementById('settings-general-resetMemories').click()");
+  await sharedBrowser.waitFor(
+    "Boolean([...document.querySelectorAll('[role=\"alertdialog\"] button, [role=\"dialog\"] button')].find(b => (b.textContent || '').trim() === '确认删除'))",
+  );
+  await sharedBrowser.cdp.eval(
+    "[...document.querySelectorAll('[role=\"alertdialog\"] button, [role=\"dialog\"] button')].find(b => (b.textContent || '').trim() === '确认删除').click()",
+  );
+  await sharedBrowser.waitFor("Boolean(window.__SETTINGS_TEST__.pendingResolvers.resetMem)");
+  await sharedBrowser.cdp.eval("window.__SETTINGS_TEST__.emitSharedChange({ instance: true, instanceId: 'codex:local' })");
+  await sharedBrowser.cdp.eval("window.__SETTINGS_TEST__.pendingResolvers.resetMem()");
+  await sharedBrowser.waitFor(
+    `window.__SETTINGS_TEST__.requests.filter(r => r.path === '/api/settings/instance' && !r.body?.operation).length > ${readsBefore}`,
+  );
+  assert.ok(
+    await sharedBrowser.cdp.eval(
+      `window.__SETTINGS_TEST__.requests.filter(r => r.path === '/api/settings/instance' && !r.body?.operation).length > ${readsBefore}`,
+    ),
+    "resetCodexMemories 期间收到外部实例变更事件时，finally 必须补拉刷新",
+  );
+
+  // identity 与 scope 变化保护（在独立挂载实例中分别切换 nativeConnectionVersion 与 authorizationScope）
+  await sharedBrowser.reset();
+  const guardResult = await sharedBrowser.cdp.eval(`(async () => {
+    const runCase = async mode => {
+      let scope = "scope-1";
+      let connVer = 1;
+      let resolveReset = null;
+      const payload = ${JSON.stringify(payload)};
+      const bridge = {
+        async request(path, body) {
+          if (path === "/api/settings/environments") {
+            return { ok: true, environments: [], instances: [{ id: "codex:local", backend: "codex", label: "Codex", installed: true, ready: true }] };
+          }
+          if (body?.operation === "resetMemories") {
+            return new Promise(resolve => { resolveReset = () => resolve(payload); });
+          }
+          return payload;
+        },
+        appearance: { getState: () => ({}), updateState: () => ({}), applyAppearance() {}, listAppearanceThemes: () => [], resolveThemePalette: () => ({}), appearanceThemeColors: () => ({}), appearanceButtonColor: () => null, readRemoteBackground: async () => null, saveRemoteBackground: async () => {}, clearRemoteBackground: async () => {}, setAppearanceThemeMode() {}, resetAppearanceToDefaults: async () => {}, subscribeAndroidAmbientLight: () => () => {}, currentAutomaticThemeLightLux: () => 20, setAutomaticThemeLightLux: () => true, selectAppearanceThemePreset: () => true, recordAppearanceColorOverride() {} },
+        sharedSettings: { getSnapshot: () => ({ scope, ready: true, saving: false, notificationsReady: false, error: "", revision: 1, epoch: "e1", instanceRevision: 1, settings: { sessionInstances: null, sessionTypes: { codex: true } }, stored: {} }), subscribe: () => () => {}, saveSharedSettings: async () => ({}), refreshSharedSettings: async () => ({}), sharedSettingsWritable: () => true },
+        platform: { isDesktopClient: true, isAndroidContainer: false, isMobileViewport: () => false, isConnected: () => true, readOnly: () => false, authorizationScope: () => scope, nativeConnectionVersion: () => connVer, capabilities: { instanceSettings: true, desktopInstanceApiSettings: true }, wslIcon: null, pwaState: () => ({ status: "ready", message: "", retryable: false }), subscribePwaState: () => () => {}, retryPwaCache: async () => {}, androidNotifications: { read: async () => ({}), requestPermission: async () => ({}), openSystemSettings: async () => ({}), subscribe: () => () => {} }, androidDiagnostics: { diagnosticsVersion: async () => null, exportDiagnostics: async () => {}, sendDiagnostics: async () => {} } },
+        hostActions: { updateComposer() {}, loadModels: async () => {}, refreshSkillCatalog: async () => {}, pruneLiveThreadStores() {}, rememberInstancePermissionCatalog() {}, invalidateModelCatalog: async () => {}, syncInstanceCatalog: async () => [], renderSidebar() {}, copyText: async () => true, openExternalHelp() {}, setInstanceDisplay: async () => {}, getActiveInstanceId: () => "codex:local", clearUltraEffortInPanes() {}, onBeforeBack() {}, onBack() {} },
+      };
+      await window.__ISLAND__.mount("settings-page", { initialPage: "instances", runtimeBridge: bridge }, "appearance-screen");
+      const wait = async fn => { for (let i = 0; i < 60; i++) { if (fn()) return; await new Promise(r => setTimeout(r, 25)); } throw new Error("timeout"); };
+      await wait(() => Boolean(document.getElementById("settings-general-resetMemories")));
+      document.getElementById("settings-general-resetMemories").click();
+      await wait(() => Boolean([...document.querySelectorAll('[role="alertdialog"] button, [role="dialog"] button')].find(b => (b.textContent || "").trim() === "确认删除")));
+      [...document.querySelectorAll('[role="alertdialog"] button, [role="dialog"] button')].find(b => (b.textContent || "").trim() === "确认删除").click();
+      await wait(() => Boolean(resolveReset));
+      if (mode === "identity") connVer = 2;
+      if (mode === "scope") scope = "scope-2";
+      resolveReset();
+      await new Promise(r => setTimeout(r, 120));
+      const statusText = document.querySelector("footer [role='status']")?.textContent || "";
+      window.__ISLAND__.unmount();
+      return statusText;
+    };
+    return { identityStatus: await runCase("identity"), scopeStatus: await runCase("scope") };
+  })()`);
+  assert.equal(guardResult.identityStatus, "实例或服务已变化，请重新读取核对结果。");
+  assert.doesNotMatch(guardResult.scopeStatus, /已删除本机上的全部 Codex 记忆/, "授权 scope 变化后应静默忽略返回结果，不得写入成功提示");
+});
+
+test("LP-0714 MCP 编辑弹窗点击添加环境变量与添加请求头后自动聚焦新行首输入框", async () => {
+  const server = { id: "context7", transport: "stdio", command: "npx", args: ["-y", "context7"], env: {}, enabled: { "codex:local": true } };
+  await mountSettingsIslandInBrowser(sharedBrowser, {
+    initialPage: "mcp",
+    apiHandlerSource: `async () => ({ ok: true, snapshotSeq: 1, desktopManagement: true, remoteMasked: false, readOnly: false, instances: ${JSON.stringify(LOCAL_3)}, servers: ${JSON.stringify([server])}, discovered: [] })`,
+  });
+  await sharedBrowser.waitFor("Boolean(document.querySelector('button[aria-label=\"编辑 context7\"]'))");
+  await sharedBrowser.cdp.eval("document.querySelector('button[aria-label=\"编辑 context7\"]').click()");
+  await sharedBrowser.waitFor("Boolean(document.querySelector('[role=\"dialog\"]'))");
+
+  // stdio: 连续点击「添加环境变量」，每次都自动聚焦新行变量名输入框
+  await sharedBrowser.cdp.eval("[...document.querySelectorAll('[role=\"dialog\"] button')].find(b => (b.textContent || '').includes('添加环境变量')).click()");
+  await sharedBrowser.waitFor('Boolean(document.querySelector(\'[role="dialog"] input[aria-label="变量名（如 API_KEY） 1"]\'))');
+  assert.equal(
+    await sharedBrowser.cdp.eval("document.activeElement?.getAttribute('aria-label')"),
+    "变量名（如 API_KEY） 1",
+    "添加第 1 条环境变量后应自动聚焦其变量名输入框",
+  );
+  await sharedBrowser.cdp.eval("[...document.querySelectorAll('[role=\"dialog\"] button')].find(b => (b.textContent || '').includes('添加环境变量')).click()");
+  await sharedBrowser.waitFor('Boolean(document.querySelector(\'[role="dialog"] input[aria-label="变量名（如 API_KEY） 2"]\'))');
+  assert.equal(
+    await sharedBrowser.cdp.eval("document.activeElement?.getAttribute('aria-label')"),
+    "变量名（如 API_KEY） 2",
+    "添加第 2 条环境变量后应自动聚焦新行变量名输入框",
+  );
+
+  // http: 点击「添加请求头」后自动聚焦 Header 名称输入框
+  await sharedBrowser.cdp.eval("[...document.querySelectorAll('[role=\"dialog\"] [role=\"tab\"]')].find(t => (t.textContent || '').includes('http')).click()");
+  await sharedBrowser.waitFor('Boolean(document.querySelector(\'[role="dialog"] input[aria-label="服务 URL 地址"]\'))');
+  await sharedBrowser.cdp.eval("[...document.querySelectorAll('[role=\"dialog\"] button')].find(b => (b.textContent || '').includes('添加请求头')).click()");
+  await sharedBrowser.waitFor('Boolean(document.querySelector(\'[role="dialog"] input[aria-label="Header 名称（如 Authorization） 1"]\'))');
+  assert.equal(
+    await sharedBrowser.cdp.eval("document.activeElement?.getAttribute('aria-label')"),
+    "Header 名称（如 Authorization） 1",
+    "添加请求头后应自动聚焦其 Header 名称输入框",
+  );
+});
+
+test("LP-0715 原生配置映射预览弹窗差异块位于代码预览下方、含覆盖说明、同步后回收焦点且失败兜底与滚动可见（旧用例 mcp-settings）", async () => {
+  const server = {
+    id: "context7",
+    transport: "stdio",
+    command: "npx",
+    args: ["-y", "context7"],
+    env: {},
+    enabled: { "codex:local": true },
+    instanceDiffs: [{ instanceId: "claude:local", summary: ["环境变量不同"], targetPreview: "npx -y context7" }],
+  };
+  await mountSettingsIslandInBrowser(sharedBrowser, {
+    initialPage: "mcp",
+    apiHandlerSource: `async (_path, body) => {
+      const state = window.__SETTINGS_TEST__;
+      state.servers ||= ${JSON.stringify([server])};
+      if (body?.action === "preview") {
+        return { ok: true, previews: { codexToml: "[mcp_servers.context7]", claudeJson: "{}", antigravityJson: "{}" } };
+      }
+      if (body?.action === "sync") {
+        if (state.failSyncEmpty) {
+          state.failSyncEmpty = false;
+          throw new Error("");
+        }
+        state.servers[0].instanceDiffs = [];
+        return { ok: true, snapshotSeq: 2, desktopManagement: true, remoteMasked: false, readOnly: false, instances: ${JSON.stringify(LOCAL_3)}, servers: state.servers, discovered: [] };
+      }
+      return { ok: true, snapshotSeq: 1, desktopManagement: true, remoteMasked: false, readOnly: false, instances: ${JSON.stringify(LOCAL_3)}, servers: state.servers, discovered: [] };
+    }`,
+  });
+  await sharedBrowser.waitFor("Boolean(document.querySelector('button[aria-label=\"context7 更多操作\"]'))");
+  await browserClickRowMenuAction(sharedBrowser, "context7", "查看原生配置映射");
+  await sharedBrowser.waitFor("(document.querySelector('[role=\"dialog\"]')?.textContent || '').includes('同步到全部已开启实例')");
+
+  const layoutCheck = await sharedBrowser.cdp.eval(`(() => {
+    const dlg = document.querySelector('[role="dialog"]');
+    const pre = dlg.querySelector("pre");
+    const syncBtn = [...dlg.querySelectorAll("button")].find(b => (b.textContent || "").includes("同步到全部已开启实例"));
+    return {
+      hasNote: (dlg.textContent || "").includes("所有实例共用统一仓库配置；同步后将用上方原生映射覆盖上述已开启的在线实例。"),
+      diffAfterPre: Boolean(pre && syncBtn && (pre.compareDocumentPosition(syncBtn) & Node.DOCUMENT_POSITION_FOLLOWING)),
+    };
+  })()`);
+  assert.equal(layoutCheck.hasNote, true, "映射预览弹窗差异块必须展示覆盖说明文案");
+  assert.equal(layoutCheck.diffAfterPre, true, "映射预览弹窗差异块必须位于代码预览 <pre> 下方");
+
+  // 同步失败（空错误消息）：展示兜底文案并调用 scrollIntoView
+  await sharedBrowser.cdp.eval(`(() => {
+    window.__SETTINGS_TEST__.failSyncEmpty = true;
+    window.__SETTINGS_TEST__.scrollCalledOnAlert = false;
+    const orig = Element.prototype.scrollIntoView;
+    window.__SETTINGS_TEST__._origScrollIntoView = orig;
+    Element.prototype.scrollIntoView = function(...args) {
+      if (this.getAttribute("role") === "alert") window.__SETTINGS_TEST__.scrollCalledOnAlert = true;
+      return orig.apply(this, args);
+    };
+    const btn = [...document.querySelectorAll('[role="dialog"] button')].find(b => (b.textContent || "").includes("同步到全部已开启实例"));
+    btn.focus();
+    btn.click();
+  })()`);
+  await sharedBrowser.waitFor('Boolean(document.querySelector(\'[role="dialog"] [role="alert"]\'))');
+  const failCheck = await sharedBrowser.cdp.eval(`(() => {
+    const txt = (document.querySelector('[role="dialog"] [role="alert"]')?.textContent || "").trim();
+    const scrolled = Boolean(window.__SETTINGS_TEST__.scrollCalledOnAlert);
+    Element.prototype.scrollIntoView = window.__SETTINGS_TEST__._origScrollIntoView;
+    return { txt, scrolled };
+  })()`);
+  assert.equal(failCheck.txt, "同步失败，请重新读取核对后重试");
+  assert.equal(failCheck.scrolled, true, "同步失败错误提示必须滚动到可视区");
+
+  // 同步成功清空差异块：若焦点在差异块内，必须回收焦点到关闭按钮
+  await sharedBrowser.cdp.eval(`(() => {
+    const btn = [...document.querySelectorAll('[role="dialog"] button')].find(b => (b.textContent || "").includes("同步到全部已开启实例"));
+    btn.focus();
+    btn.click();
+  })()`);
+  await sharedBrowser.waitFor("!(document.querySelector('[role=\"dialog\"]')?.textContent || '').includes('同步到全部已开启实例')");
+  await new Promise(r => setTimeout(r, 60));
+  const focusRecovered = await sharedBrowser.cdp.eval(`(() => {
+    const closeBtn = [...document.querySelectorAll('[role="dialog"] button')].find(b => (b.textContent || "").trim() === "关闭");
+    return document.activeElement === closeBtn;
+  })()`);
+  assert.equal(focusRecovered, true, "同步清空差异块后焦点必须回收到关闭按钮");
 });

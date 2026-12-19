@@ -1,28 +1,43 @@
-import { ContextMenu, type ContextMenuItem, type ContextMenuPoint, Icon, PopoverContent, PopoverRoot, PopoverTrigger, Spinner, cn } from "@elves/ui";
-import { type MouseEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type ContextMenuPoint, Icon, PopoverContent, PopoverRoot, PopoverTrigger, cn } from "@elves/ui";
+import { type KeyboardEvent, type MouseEvent, type PointerEvent as ReactPointerEvent, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { SubagentAvatarIcon } from "../conversation/SubagentAvatarIcon";
+import { resolveSideMenuPendingSubagents } from "../runtime/readerController";
 import {
   type SideSessionMenuSnapshot,
-  computeLiveElapsedMs,
   formatSubagentStatusText,
   mergeSideSessionMenuSnapshot,
+  normalizeSideMenuBackgroundTasks,
   resolveSideThreadStatusBadge,
   sortSubagentsByRecent,
 } from "./changesModels";
-import { READER_MOBILE_BREAKPOINT_PX, formatDurationCompact } from "./readerModels";
-import type { ReaderBackgroundTaskItem, ReaderSideSessionData, ReaderSubagentItem } from "./readerTypes";
+import { SideSessionMenuBackgroundSection } from "./SideSessionMenuBackgroundSection";
+import { SideSessionMenuQuickTools, SideSessionMenuSideContext, type SideSessionMenuProps, SideSessionStatusMark } from "./SideSessionMenuParts";
+import { READER_MOBILE_BREAKPOINT_PX } from "./readerModels";
+import type { ReaderBackgroundTaskItem, ReaderSideSessionData } from "./readerTypes";
 import {
   SIDE_MENU_EDGE_GAP_PX,
   type SideMenuBoundsResult,
   type SideMenuLayoutBounds,
   type SideMenuVirtualAnchor,
   computeSideMenuBounds,
+  createSideThreadLongPressController,
   detectMobileMenuDismissMode,
+  formatBackgroundTaskElapsedDisplay,
+  resolveBackgroundTaskIconName,
+  resolveSideMenuFooterStatus,
   useMobileSideMenuDismiss,
   useSideMenuBoundsPosition,
 } from "./sideSessionMenuHooks";
 
-export { SIDE_MENU_EDGE_GAP_PX, type SideMenuBoundsResult, computeSideMenuBounds };
+export {
+  SIDE_MENU_EDGE_GAP_PX,
+  type SideMenuBoundsResult,
+  type SideSessionMenuProps,
+  computeSideMenuBounds,
+  formatBackgroundTaskElapsedDisplay,
+  resolveBackgroundTaskIconName,
+  resolveSideMenuFooterStatus,
+};
 
 /*
  * 顶栏关联会话 / 子智能体 / 后台任务悬浮入口菜单（对齐 assets/harness/session-menu.js）：
@@ -56,54 +71,18 @@ const SIDE_MENU_ITEM_CLASS =
 const SIDE_MENU_GROUP_HEADER_CLASS =
   "flex items-center justify-between gap-[var(--menu-item-gap,8px)] px-[var(--menu-item-padding-inline,10px)] py-[var(--menu-item-padding-block,5px)]";
 
-export interface SideSessionMenuProps {
-  readonly snapshot?: SideSessionMenuSnapshot | null;
-  readonly previousSnapshot?: SideSessionMenuSnapshot | null;
-  readonly coveredBackgroundTasks?: ReadonlyArray<ReaderBackgroundTaskItem> | null;
-  readonly connected?: boolean;
-  readonly readOnly?: boolean;
-  /** 是否存在已选中的会话（新建会话未选中时为 false） */
-  readonly hasSelectedThread?: boolean;
-  /** 是否被移动端关联整页覆盖（保留主会话身份且冻结位置跟踪） */
-  readonly covered?: boolean;
-  /** 所属会话工作区是否处于可见路由；切离会话页时立即关闭弹层防止锚点隐藏残留于左上角（UIP-0274） */
-  readonly workspaceVisible?: boolean;
-  /** 是否存在真实可见的全屏工具覆盖层（不含挂起垫底列表）；存在时外部点击不误关下层菜单 */
-  readonly hasVisibleFullscreenTool?: boolean;
-  /** 跨后端冷加载期间保活挂起态，禁止将旧子智能体列表清空覆写 */
-  readonly keepPendingSubagents?: boolean;
-  /** 授权纪元：变化时立即清理跨会话阅读位置缓存 */
-  readonly authEpoch?: number;
-  readonly isDesktopClient?: boolean;
-  readonly isAndroidContainer?: boolean;
-  readonly isMobileLayout?: boolean;
-  readonly subagentsEnabled?: boolean;
-  readonly sideThreadsEnabled?: boolean;
-  readonly createSidePending?: boolean;
-  readonly open?: boolean;
-  readonly onOpenChange?: (open: boolean) => void;
-  readonly onOpenFiles?: () => void;
-  readonly onOpenChanges?: () => void;
-  readonly onOpenBrowser?: () => void;
-  readonly onOpenTaskRecords?: () => void;
-  readonly onOpenTask?: (task: ReaderBackgroundTaskItem) => void;
-  readonly onOpenSubagent?: (agent: ReaderSubagentItem) => void;
-  readonly onOpenSubagentsList?: () => void;
-  readonly onOpenSideThread?: (side: ReaderSideSessionData) => void;
-  readonly onCreateSideThread?: () => void;
-  readonly onRenameSideThread?: (side: ReaderSideSessionData) => void;
-  readonly onCloseSideThread?: (side: ReaderSideSessionData) => void;
-  readonly onBackgroundTasksSync?: (runningTasks: ReadonlyArray<ReaderBackgroundTaskItem>) => void;
-  readonly triggerClassName?: string;
-}
-
 export function SideSessionMenu({
   snapshot,
   previousSnapshot,
   coveredBackgroundTasks,
+  backgroundScope,
+  backgroundListError,
+  clock,
   connected = true,
+  canRead = true,
   readOnly = false,
   hasSelectedThread = true,
+  sideThreadView = false,
   covered = false,
   workspaceVisible = true,
   hasVisibleFullscreenTool = false,
@@ -122,6 +101,7 @@ export function SideSessionMenu({
   onOpenBrowser,
   onOpenTaskRecords,
   onOpenTask,
+  onSyncBackgroundTasks,
   onOpenSubagent,
   onOpenSubagentsList,
   onOpenSideThread,
@@ -129,6 +109,7 @@ export function SideSessionMenu({
   onRenameSideThread,
   onCloseSideThread,
   onBackgroundTasksSync,
+  loadErrorMessage,
   triggerClassName,
 }: SideSessionMenuProps) {
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
@@ -143,8 +124,30 @@ export function SideSessionMenu({
     [controlledOpen, onOpenChange],
   );
 
-  const [subagentsExpanded, setSubagentsExpanded] = useState(true);
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  // 按 6072e9be6 恢复（LP-0769）：旧位置 assets/harness/session-menu.js:828-845，按所属会话记忆子智能体折叠态并在收起时回焦切换钮。
+  const [subagentsExpandedByThread, setSubagentsExpandedByThread] = useState<Readonly<Record<string, boolean>>>({});
+  const subagentsContentId = useId();
+  const subagentsToggleRef = useRef<HTMLButtonElement | null>(null);
+  const subagentsContentRef = useRef<HTMLDivElement | null>(null);
+  const readClock = clock ?? (() => Date.now());
+  const clockRef = useRef(readClock);
+  clockRef.current = readClock;
+  const [nowMs, setNowMs] = useState(() => readClock());
+  const bgSyncRef = useRef<{
+    retiredSources: WeakSet<object>;
+    source: unknown;
+    scope: string;
+    summary: string;
+    connected: boolean;
+    sampledAtMs: number;
+  }>({
+    retiredSources: new WeakSet<object>(),
+    source: null,
+    scope: "",
+    summary: "",
+    connected: false,
+    sampledAtMs: readClock(),
+  });
   const [sideCtxMenu, setSideCtxMenu] = useState<{ open: boolean; item: ReaderSideSessionData | null; point: ContextMenuPoint | null }>({
     open: false,
     item: null,
@@ -165,12 +168,14 @@ export function SideSessionMenu({
   const scrollTopByThreadRef = useRef<Map<string, number>>(new Map());
   // 用户要求关联整页叠在原菜单上；被覆盖时保留主会话身份，不能改成子页菜单，授权变化仍立即清理。
   const frozenSnapshotRef = useRef<SideSessionMenuSnapshot | null>(null);
+  const preservedSubagentsRef = useRef<SideSessionMenuSnapshot | null>(null);
   const lastAuthEpochRef = useRef(authEpoch);
 
   if (lastAuthEpochRef.current !== authEpoch) {
     lastAuthEpochRef.current = authEpoch;
     scrollTopByThreadRef.current.clear();
     frozenSnapshotRef.current = null;
+    preservedSubagentsRef.current = null;
   }
 
   // 更换授权时强制关闭常驻会话菜单，防止旧授权菜单跨身份残留。
@@ -179,6 +184,7 @@ export function SideSessionMenu({
     if (prevAuthEpochEffectRef.current !== authEpoch) {
       prevAuthEpochEffectRef.current = authEpoch;
       restoreFocusOnCloseRef.current = false;
+      setSubagentsExpandedByThread({});
       setOpen(false);
     }
   }, [authEpoch, setOpen]);
@@ -191,25 +197,21 @@ export function SideSessionMenu({
     if (isOpen) setOpen(false);
   }, [isOpen, setOpen, workspaceVisible]);
 
-  const effectiveSnapshot = useMemo(() => {
-    if (covered && frozenSnapshotRef.current) {
-      return frozenSnapshotRef.current;
-    }
+  const resolvedMenu = useMemo(() => {
+    if (covered && frozenSnapshotRef.current)
+      return { snapshot: frozenSnapshotRef.current, effectiveSubagentsEnabled: subagentsEnabled, nextPreserved: preservedSubagentsRef.current };
     const base = !snapshot ? (previousSnapshot ?? null) : mergeSideSessionMenuSnapshot(previousSnapshot, snapshot);
-    if (keepPendingSubagents && base && previousSnapshot && base.subagents.length === 0 && previousSnapshot.subagents.length > 0) {
-      return {
-        ...base,
-        subagents: previousSnapshot.subagents,
-        completedSubagents: previousSnapshot.completedSubagents,
-        completedSubagentCount: previousSnapshot.completedSubagentCount,
-      };
-    }
-    return base;
-  }, [covered, keepPendingSubagents, previousSnapshot, snapshot]);
-
-  if (!covered) {
-    frozenSnapshotRef.current = effectiveSnapshot;
-  }
+    return resolveSideMenuPendingSubagents({
+      base,
+      previousSnapshot,
+      preservedSnapshot: preservedSubagentsRef.current,
+      subagentsEnabled,
+      keepPendingSubagents,
+    });
+  }, [covered, keepPendingSubagents, previousSnapshot, snapshot, subagentsEnabled]);
+  const { snapshot: effectiveSnapshot, effectiveSubagentsEnabled } = resolvedMenu;
+  if (!covered) frozenSnapshotRef.current = effectiveSnapshot;
+  preservedSubagentsRef.current = resolvedMenu.nextPreserved;
 
   const mobileDismissMode = detectMobileMenuDismissMode(isDesktopClient, isAndroidContainer, isMobileLayout);
   const isNarrowViewport = isMobileLayout ?? (typeof window !== "undefined" ? window.innerWidth <= READER_MOBILE_BREAKPOINT_PX : false);
@@ -217,13 +219,45 @@ export function SideSessionMenu({
   // Android 容器（含横屏/平板宽屏）无桌面标签栏，与 <=760px 窄屏统一走移动端菜单模式（保留浏览器/后台任务入口、不附加桌面快捷键提示）。
   const isMobileMenuMode = isAndroidContainer || isNarrowViewport;
 
-  const runningTasks = useMemo(
-    () => (effectiveSnapshot?.backgroundTasks ?? []).filter(item => item.status === "running"),
-    [effectiveSnapshot?.backgroundTasks],
+  // 按 6072e9be6 恢复（LP-0021 / LP-0771）：旧位置 assets/harness/session-menu.js:508-544,576-635；
+  // - 相同任务快照引用不重置 sampledAtMs 计时基准；
+  // - 断线（connected=false）或切换 scope 时立即清空并把旧快照对象加入 retiredSources；
+  // - 重新连上事件通道不等于已取得新快照；断线/会话切换前的同一份记录不得重新点亮运行提示。
+  const currentBgScope = backgroundScope ?? effectiveSnapshot?.threadId ?? "";
+  const bgLive = Boolean(currentBgScope) && connected;
+  const rawBgTasks = bgLive ? (effectiveSnapshot?.backgroundTasks ?? null) : null;
+  const rawBgSummary = bgLive ? (effectiveSnapshot?.backgroundTasksSummary ?? "") : "";
+  const bgSource: unknown = bgLive ? (Array.isArray(rawBgTasks) ? rawBgTasks : rawBgSummary ? effectiveSnapshot : null) : null;
+  const bgSync = bgSyncRef.current;
+  if ((!bgLive || bgSync.scope !== currentBgScope) && bgSync.source && typeof bgSync.source === "object") {
+    bgSync.retiredSources.add(bgSync.source as object);
+  }
+  if (bgSync.source !== bgSource || bgSync.scope !== currentBgScope || bgSync.summary !== rawBgSummary || bgSync.connected !== bgLive) {
+    bgSync.source = bgSource;
+    bgSync.scope = currentBgScope;
+    bgSync.summary = rawBgSummary;
+    bgSync.connected = bgLive;
+    bgSync.sampledAtMs = readClock();
+  }
+  const bgFresh = !bgSource || typeof bgSource !== "object" || !bgSync.retiredSources.has(bgSource as object);
+  const effectiveBgTasksInput = bgLive && bgFresh ? (rawBgTasks ?? undefined) : undefined;
+  const effectiveBgSummaryInput = bgLive && bgFresh ? rawBgSummary : undefined;
+  const bgSampledAtMs = bgSync.sampledAtMs;
+  const currentNowMs = clock ? readClock() : nowMs;
+
+  const backgroundModel = useMemo(
+    () => normalizeSideMenuBackgroundTasks(effectiveBgTasksInput, effectiveBgSummaryInput),
+    [effectiveBgSummaryInput, effectiveBgTasksInput],
   );
+  const runningTasks = useMemo(
+    () => (Array.isArray(effectiveBgTasksInput) ? effectiveBgTasksInput.filter(item => item.status === "running") : []),
+    [effectiveBgTasksInput],
+  );
+  const runningTasksRef = useRef(runningTasks);
+  runningTasksRef.current = runningTasks;
   const syncedTasks = useMemo(
-    () => resolveVisibleBackgroundTasks(runningTasks, coveredBackgroundTasks, covered),
-    [covered, coveredBackgroundTasks, runningTasks],
+    () => resolveVisibleBackgroundTasks(runningTasks, connected ? coveredBackgroundTasks : [], covered),
+    [connected, covered, coveredBackgroundTasks, runningTasks],
   );
   useEffect(() => {
     onBackgroundTasksSync?.(syncedTasks);
@@ -231,14 +265,14 @@ export function SideSessionMenu({
 
   // 用户要求（2026-12-17）：会话菜单内子智能体分组按最近执行时间倒序排列。
   const activeSubagents = useMemo(
-    () => (subagentsEnabled ? sortSubagentsByRecent(effectiveSnapshot?.subagents ?? []) : []),
-    [effectiveSnapshot?.subagents, subagentsEnabled],
+    () => (effectiveSubagentsEnabled ? sortSubagentsByRecent(effectiveSnapshot?.subagents ?? []) : []),
+    [effectiveSnapshot?.subagents, effectiveSubagentsEnabled],
   );
   const completedSubagents = useMemo(
-    () => (subagentsEnabled ? sortSubagentsByRecent(effectiveSnapshot?.completedSubagents ?? []) : []),
-    [effectiveSnapshot?.completedSubagents, subagentsEnabled],
+    () => (effectiveSubagentsEnabled ? sortSubagentsByRecent(effectiveSnapshot?.completedSubagents ?? []) : []),
+    [effectiveSnapshot?.completedSubagents, effectiveSubagentsEnabled],
   );
-  const completedSubagentCount = subagentsEnabled ? (effectiveSnapshot?.completedSubagentCount ?? 0) : 0;
+  const completedSubagentCount = effectiveSubagentsEnabled ? (effectiveSnapshot?.completedSubagentCount ?? 0) : 0;
   const sideThreads = sideThreadsEnabled ? (effectiveSnapshot?.sideThreads ?? []) : [];
   const hasUnreadSideThread = useMemo(() => sideThreads.some(item => resolveSideThreadStatusBadge(item).state === "unread"), [sideThreads]);
   const hasLiveTimers = effectiveOpen && !covered && connected && (activeSubagents.length > 0 || runningTasks.length > 0);
@@ -248,13 +282,25 @@ export function SideSessionMenu({
   // React 列表项绑定稳定业务 key，仅原位更新计时文本与禁用状态，绝不销毁重建按钮节点。
   useEffect(() => {
     if (!hasLiveTimers) return;
-    setNowMs(Date.now());
-    const timer = setInterval(() => setNowMs(Date.now()), CODEX_SERVICE_POLL_INTERVAL_MS);
+    setNowMs(clockRef.current());
+    const timer = setInterval(() => setNowMs(clockRef.current()), CODEX_SERVICE_POLL_INTERVAL_MS);
     return () => clearInterval(timer);
   }, [hasLiveTimers]);
 
   // 恢复所属会话的菜单阅读滚动位置
   const snapshotThreadId = effectiveSnapshot?.threadId || "__default__";
+  const snapshotThreadIdRef = useRef(snapshotThreadId);
+  snapshotThreadIdRef.current = snapshotThreadId;
+  const subagentsExpanded = subagentsExpandedByThread[snapshotThreadId] !== false;
+  const toggleSubagentsExpanded = useCallback(() => {
+    setSubagentsExpandedByThread(prev => {
+      const nextExpanded = prev[snapshotThreadId] === false;
+      if (!nextExpanded && typeof document !== "undefined" && subagentsContentRef.current?.contains(document.activeElement)) {
+        subagentsToggleRef.current?.focus();
+      }
+      return { ...prev, [snapshotThreadId]: nextExpanded };
+    });
+  }, [snapshotThreadId]);
   useEffect(() => {
     if (!effectiveOpen) return;
     const el = scrollContainerRef.current;
@@ -296,45 +342,125 @@ export function SideSessionMenu({
     action?.();
   };
 
-  const activeBadgeCount = runningTasks.length + activeSubagents.length;
+  const hasBackgroundItems = backgroundModel.items.length > 0;
+  // 按 6072e9be6 恢复（LP-0331）：旧位置 assets/harness/background-tasks.js:127-139（updateSessionMenuAria），
+  // 独立组合后台任务计数、后台拉取错误与侧边未读提示，全部归零恢复「会话菜单」。
+  const effectiveBgListError = connected && typeof backgroundListError === "string" ? backgroundListError.trim() : "";
+  const triggerAriaLabel =
+    "会话菜单" +
+    (hasBackgroundItems
+      ? Number.isSafeInteger(backgroundModel.count) && (backgroundModel.count as number) > 0
+        ? `，${backgroundModel.count} 个后台任务正在执行`
+        : "，有后台任务正在执行"
+      : "") +
+    (!hasBackgroundItems && effectiveBgListError ? "，后台任务列表暂不可获取" : "") +
+    (hasUnreadSideThread ? "，有未读的侧边会话" : "");
+  const triggerTitle = effectiveBgListError ? `${triggerAriaLabel}\n${effectiveBgListError}` : triggerAriaLabel;
   const canCreateSide = Boolean(
     sideThreadsEnabled && connected && !readOnly && !createSidePending && effectiveSnapshot?.canCreateSideThread !== false && onCreateSideThread,
   );
 
-  const sideContextItems = useMemo<ReadonlyArray<ContextMenuItem>>(() => {
-    if (!sideCtxMenu.item || readOnly || !connected) return [];
-    const target = sideCtxMenu.item;
-    const list: ContextMenuItem[] = [];
-    if (onRenameSideThread) {
-      list.push({
-        id: "rename-side",
-        label: "重命名",
-        icon: <Icon name="edit" size={14} />,
-        onSelect: () => onRenameSideThread(target),
-      });
-    }
-    if (onCloseSideThread) {
-      list.push({
-        id: "close-side",
-        label: "关闭会话",
-        icon: <Icon name="close" size={14} />,
-        danger: true,
-        separatorBefore: list.length > 0,
-        onSelect: () => onCloseSideThread(target),
-      });
-    }
-    return list;
-  }, [connected, onCloseSideThread, onRenameSideThread, readOnly, sideCtxMenu.item]);
+  const canMutateSideThreads = Boolean(!readOnly && connected && (onRenameSideThread || onCloseSideThread));
+  const canMutateSideThreadsRef = useRef(canMutateSideThreads);
+  canMutateSideThreadsRef.current = canMutateSideThreads;
+  const effectiveOpenRef = useRef(effectiveOpen);
+  effectiveOpenRef.current = effectiveOpen;
 
-  const openSideContext = (event: MouseEvent<HTMLButtonElement>, item: ReaderSideSessionData) => {
-    if (readOnly || !connected || (!onRenameSideThread && !onCloseSideThread)) return;
-    event.preventDefault();
-    event.stopPropagation();
-    setSideCtxMenu({ open: true, item, point: { x: event.clientX, y: event.clientY } });
+  // 按 6072e9be6 恢复（LP-0770）：旧位置 assets/harness/session-menu.js:1140-1181,1445-1648。
+  // 侧边会话行统一支持 500ms 长按、2000ms suppressedClick 防松手误开、右键及 ContextMenu / Shift+F10 键盘操作菜单。
+  const sideLongPressRef = useRef<ReturnType<typeof createSideThreadLongPressController<ReaderSideSessionData>> | null>(null);
+  if (!sideLongPressRef.current) {
+    sideLongPressRef.current = createSideThreadLongPressController<ReaderSideSessionData>({
+      canMutate: () => effectiveOpenRef.current && canMutateSideThreadsRef.current,
+      onOpenContext: ({ item, point }) => {
+        setSideCtxMenu({ open: true, item, point });
+      },
+    });
+  }
+
+  useEffect(() => {
+    const ctrl = sideLongPressRef.current;
+    if (!ctrl || typeof window === "undefined") return;
+    if (!effectiveOpen || covered) {
+      ctrl.cancelPress();
+      return;
+    }
+    const onGlobalPointerDown = (event: PointerEvent) => ctrl.handleGlobalPointerDown(event);
+    const onGlobalPointerMove = (event: PointerEvent) => ctrl.handlePointerMove(event);
+    const onGlobalPointerEnd = (event: PointerEvent) => {
+      const res = ctrl.handlePointerEnd(event);
+      if (res.prevented) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+    };
+    const onGlobalScroll = () => ctrl.cancelPress({ suppress: true, blockContext: true });
+    const onGlobalBlur = () => ctrl.cancelPress({ suppress: true, blockContext: true });
+    window.addEventListener("pointerdown", onGlobalPointerDown, true);
+    window.addEventListener("pointermove", onGlobalPointerMove, true);
+    window.addEventListener("pointerup", onGlobalPointerEnd, true);
+    window.addEventListener("pointercancel", onGlobalPointerEnd, true);
+    window.addEventListener("scroll", onGlobalScroll, { capture: true, passive: true });
+    window.addEventListener("blur", onGlobalBlur);
+    return () => {
+      ctrl.cancelPress();
+      window.removeEventListener("pointerdown", onGlobalPointerDown, true);
+      window.removeEventListener("pointermove", onGlobalPointerMove, true);
+      window.removeEventListener("pointerup", onGlobalPointerEnd, true);
+      window.removeEventListener("pointercancel", onGlobalPointerEnd, true);
+      window.removeEventListener("scroll", onGlobalScroll, true);
+      window.removeEventListener("blur", onGlobalBlur);
+    };
+  }, [covered, effectiveOpen]);
+
+  useEffect(() => {
+    return () => {
+      sideLongPressRef.current?.dispose();
+    };
+  }, []);
+
+  const handleSidePointerDown = (event: ReactPointerEvent<HTMLButtonElement>, item: ReaderSideSessionData) => {
+    sideLongPressRef.current?.handlePointerDown(event, item);
   };
 
-  const loadedAtMs = effectiveSnapshot?.loadedAtMs ?? nowMs;
-  const subagentDegradedMessage = !subagentsEnabled
+  const openSideContext = (event: MouseEvent<HTMLButtonElement>, item: ReaderSideSessionData) => {
+    if (!canMutateSideThreads) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const nativeEvent = event.nativeEvent as globalThis.MouseEvent & { pointerType?: string; pointerId?: number };
+    const rect = event.currentTarget.getBoundingClientRect();
+    sideLongPressRef.current?.handleContextMenu(
+      {
+        clientX: event.clientX,
+        clientY: event.clientY,
+        button: event.button,
+        pointerType: nativeEvent.pointerType,
+        pointerId: nativeEvent.pointerId,
+      },
+      item,
+      rect,
+    );
+  };
+
+  const handleSideKeyDown = (event: KeyboardEvent<HTMLButtonElement>, item: ReaderSideSessionData) => {
+    if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const rect = event.currentTarget.getBoundingClientRect();
+    sideLongPressRef.current?.handleKeyDown(event, item, rect);
+  };
+
+  const handleSideClick = (event: MouseEvent<HTMLButtonElement>, item: ReaderSideSessionData) => {
+    if (sideLongPressRef.current?.shouldSuppressClick(item.threadId)) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    handleMenuSubpageNavigate(() => onOpenSideThread?.(item));
+  };
+
+  const loadedAtMs = effectiveSnapshot?.loadedAtMs ?? currentNowMs;
+  const subagentDegradedMessage = !effectiveSubagentsEnabled
     ? null
     : effectiveSnapshot?.subagentsError
       ? `子智能体读取失败${effectiveSnapshot.subagentsStale ? "，当前显示上次结果" : ""}：${effectiveSnapshot.subagentsError}`
@@ -353,10 +479,20 @@ export function SideSessionMenu({
         : "持久侧边列表尚未完整，请重新读取。"
       : null;
 
-  // 用户要求 PC 布局（宽于 760px）顶部只展示变更与文件（无浏览器与固定后台任务行，运行中后台任务独立成组）；
+  // 用户要求 PC 布局（宽于 760px）不显示浏览器；手机保留，跨断点缩放时由现有 resize 重渲染同步。（LP-0769 按 6072e9be6 恢复）
   // 手机窄屏（<=760px）与 Android 容器保留浏览器与后台任务入口（对齐 6072e9be6 session-menu.js:101-102,602-606,775-783）。
   const showMobileBrowserItem = Boolean(onOpenBrowser && !isDesktopClient && isMobileMenuMode);
   const showMobileTaskRecordsItem = Boolean(onOpenTaskRecords && isMobileMenuMode && hasSelectedThread);
+  // 按 6072e9be6 恢复（LP-0768）：旧位置 assets/harness/session-menu.js:958-966,1245，
+  // 授权正常且在线时，无缓存关联会话刷新失败在菜单底部展示「相关会话读取失败，请重新打开菜单」。
+  const hasRealSnapshot = Boolean(effectiveSnapshot && !effectiveSnapshot.loadErrorMessage);
+  const baseFooterStatusMessage = resolveSideMenuFooterStatus({
+    canRead,
+    connected,
+    hasSelectedThread,
+    hasSnapshot: hasRealSnapshot,
+  });
+  const footerStatusMessage = baseFooterStatusMessage || loadErrorMessage || effectiveSnapshot?.loadErrorMessage || "";
   const isMacPlatform =
     typeof navigator !== "undefined" &&
     /Mac/i.test((navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData?.platform || navigator.platform || "");
@@ -395,17 +531,20 @@ export function SideSessionMenu({
               id="open-session-tools"
               type="button"
               data-action="open-session-tools"
-              data-has-background-tasks={runningTasks.length > 0 ? "true" : "false"}
+              data-has-background-tasks={hasBackgroundItems ? "true" : "false"}
+              data-background-task-count={hasBackgroundItems && backgroundModel.count != null ? String(backgroundModel.count) : undefined}
+              data-background-list-error={effectiveBgListError || undefined}
               data-has-unread-side-thread={hasUnreadSideThread ? "true" : "false"}
-              aria-label={activeBadgeCount > 0 ? `会话菜单（${activeBadgeCount} 项进行中）` : "会话菜单"}
+              data-active-subagent-count={activeSubagents.length > 0 ? String(activeSubagents.length) : undefined}
+              aria-label={triggerAriaLabel}
               aria-haspopup="menu"
               aria-expanded={effectiveOpen}
-              title="会话菜单"
+              title={triggerTitle}
               className={cn(
                 // 按 v0.1.3 基线还原（UIP-0009 / UIP-0025，baseline-src style.css:468,534,2909 & tokens.css:142）：#open-session-tools 常态使用主前景色 var(--text)（暗色 rgb(212,212,212)、浅色 rgb(26,28,31)），悬停保持透明无灰底（仅展开态 aria-expanded=true 有底色），并移除 transition-colors 沿用基线 0.15s ease 过渡避免多余 outline-color 动效（桌面与手机共用）。
                 "session-tools-trigger elves-focus-ring relative inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-[8px] border-0 bg-transparent p-0 text-fg active:enabled:opacity-65 aria-[expanded=true]:bg-hover",
                 hasUnreadSideThread && "has-unread-side-thread",
-                runningTasks.length > 0 && "has-background-tasks",
+                hasBackgroundItems && "has-background-tasks",
                 triggerClassName,
               )}
             >
@@ -439,119 +578,63 @@ export function SideSessionMenu({
           <div className="flex flex-col" data-side-session-menu="true">
             {/* 1. 顶部快捷工具区（对齐 6072e9be6 session-menu.js:73,508,602-606,775-784：纯文字左对齐无左侧图标，桌面变更/文件与手机浏览器/后台任务统一声明 role="menuitem"（UIP-0023）） */}
             {onOpenChanges || onOpenFiles || showMobileBrowserItem || showMobileTaskRecordsItem ? (
-              <div className="flex flex-col">
-                {onOpenChanges ? (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    data-menu-key="changes"
-                    onClick={() => handleMenuSubpageNavigate(onOpenChanges)}
-                    className={SIDE_MENU_ITEM_CLASS}
-                  >
-                    <span className="min-w-0 flex-1 truncate">变更</span>
-                  </button>
-                ) : null}
-                {onOpenFiles ? (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    data-menu-key="files"
-                    onClick={() => handleMenuSubpageNavigate(onOpenFiles)}
-                    className={SIDE_MENU_ITEM_CLASS}
-                  >
-                    <span className="min-w-0 flex-1 truncate">文件</span>
-                  </button>
-                ) : null}
-                {showMobileBrowserItem ? (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    data-menu-key="browser"
-                    onClick={() => handleMenuSubpageNavigate(onOpenBrowser)}
-                    className={SIDE_MENU_ITEM_CLASS}
-                  >
-                    <span className="min-w-0 flex-1 truncate">浏览器</span>
-                  </button>
-                ) : null}
-                {/* 用户要求窄屏会话菜单的原“任务记录”统一改名为“后台任务”，紧随“浏览器”并保留原有会话与能力条件（menuKey 保留兼容）。 */}
-                {showMobileTaskRecordsItem ? (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    data-menu-key="records"
-                    onClick={() => handleMenuSubpageNavigate(onOpenTaskRecords)}
-                    className={SIDE_MENU_ITEM_CLASS}
-                  >
-                    <span className="min-w-0 flex-1 truncate">后台任务</span>
-                  </button>
-                ) : null}
-              </div>
+              <SideSessionMenuQuickTools
+                itemClassName={SIDE_MENU_ITEM_CLASS}
+                onOpenChanges={onOpenChanges}
+                onOpenFiles={onOpenFiles}
+                showMobileBrowserItem={showMobileBrowserItem}
+                onOpenBrowser={onOpenBrowser}
+                showMobileTaskRecordsItem={showMobileTaskRecordsItem}
+                onOpenTaskRecords={onOpenTaskRecords}
+                onNavigate={handleMenuSubpageNavigate}
+              />
             ) : null}
 
-            {/* 2. 运行中后台任务分组（仅存在运行中后台任务时展示） */}
-            {runningTasks.length > 0 ? (
-              <section
-                role="group"
-                aria-label="后台任务"
-                className="mt-[var(--menu-padding,4px)] flex flex-col border-t border-line pt-[var(--menu-padding,4px)]"
-              >
-                <div className={SIDE_MENU_GROUP_HEADER_CLASS}>
-                  <span className="text-[length:var(--menu-description-font-size,11px)] font-medium text-muted">后台任务</span>
-                  <span className="font-mono text-[length:var(--menu-description-font-size,11px)] text-muted tabular-nums">{runningTasks.length}</span>
-                </div>
-                {runningTasks.map(task => {
-                  const elapsed = computeLiveElapsedMs(task, nowMs, loadedAtMs);
-                  return (
-                    <button
-                      key={task.id}
-                      type="button"
-                      role="menuitem"
-                      disabled={!onOpenTask}
-                      onClick={() => handleMenuSubpageNavigate(() => onOpenTask?.(task))}
-                      className={SIDE_MENU_ITEM_CLASS}
-                    >
-                      <span className="min-w-0 flex-1 truncate" title={task.name || task.command || "后台任务"}>
-                        {task.name || task.command || "后台任务"}
-                      </span>
-                      <span className="shrink-0 font-mono text-[length:var(--menu-description-font-size,11px)] text-muted tabular-nums">
-                        {formatDurationCompact(elapsed)}
-                      </span>
-                    </button>
-                  );
-                })}
-              </section>
-            ) : null}
+            {/* 2. 运行中后台任务分组（仅存在运行中后台任务或纯摘要字符串时展示，LP-0771 按 6072e9be6 恢复） */}
+            <SideSessionMenuBackgroundSection
+              backgroundModel={backgroundModel}
+              runningTasks={runningTasks}
+              runningTasksRef={runningTasksRef}
+              snapshotThreadId={snapshotThreadId}
+              snapshotThreadIdRef={snapshotThreadIdRef}
+              itemClassName={SIDE_MENU_ITEM_CLASS}
+              groupHeaderClassName={SIDE_MENU_GROUP_HEADER_CLASS}
+              getTaskIconName={task => resolveBackgroundTaskIconName(task.kind)}
+              formatElapsed={task => formatBackgroundTaskElapsedDisplay(task, currentNowMs, bgSampledAtMs)}
+              onSyncBackgroundTasks={onSyncBackgroundTasks}
+              onOpenTask={onOpenTask}
+              onNavigate={handleMenuSubpageNavigate}
+            />
 
             {/* 3. 子智能体分组 */}
             {/* 用户要求服务模式中的侧边会话和子智能体只置灰，不增加提示。 */}
             <section
               role="group"
               aria-label="子智能体"
-              aria-disabled={!subagentsEnabled ? "true" : undefined}
-              className={cn("mt-[var(--menu-padding,4px)] flex flex-col border-t border-line pt-[var(--menu-padding,4px)]", !subagentsEnabled && "opacity-45")}
+              aria-disabled={!effectiveSubagentsEnabled ? "true" : undefined}
+              className={cn(
+                "mt-[var(--menu-padding,4px)] flex flex-col border-t border-line pt-[var(--menu-padding,4px)]",
+                !effectiveSubagentsEnabled && "opacity-45",
+              )}
             >
               <div
-                onClick={
-                  subagentsEnabled
-                    ? () => {
-                        setSubagentsExpanded(v => !v);
-                      }
-                    : undefined
-                }
-                className={cn(SIDE_MENU_GROUP_HEADER_CLASS, subagentsEnabled && "cursor-pointer")}
+                onClick={effectiveSubagentsEnabled ? toggleSubagentsExpanded : undefined}
+                className={cn(SIDE_MENU_GROUP_HEADER_CLASS, effectiveSubagentsEnabled && "cursor-pointer")}
               >
                 <span className="text-[length:var(--menu-description-font-size,11px)] font-medium text-muted">子智能体</span>
-                {subagentsEnabled ? (
+                {effectiveSubagentsEnabled ? (
                   /* 按 v0.1.3 基线还原（UIP-0023 / UIP-0024 / UIP-0322，style.css:3444-3446 & session-menu.js:632-638）：分组头部操作按钮声明 role="menuitem" 并恢复 display: flex、line-height: 11px（leading-none）与 13.75×13.75px（100%）SVG，桌面与手机共用。 */
                   <button
+                    ref={subagentsToggleRef}
                     type="button"
                     role="menuitem"
+                    aria-controls={subagentsContentId}
                     aria-expanded={subagentsExpanded}
                     aria-label={subagentsExpanded ? "收起子智能体" : "展开子智能体"}
                     title={subagentsExpanded ? "收起子智能体" : "展开子智能体"}
                     onClick={event => {
                       event.stopPropagation();
-                      setSubagentsExpanded(v => !v);
+                      toggleSubagentsExpanded();
                     }}
                     className="elves-focus-ring flex size-[1.25em] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 text-[length:var(--menu-description-font-size,11px)] leading-none text-muted"
                   >
@@ -565,21 +648,22 @@ export function SideSessionMenu({
                 ) : null}
               </div>
 
-              {subagentsEnabled && subagentsExpanded ? (
-                <>
+              {effectiveSubagentsEnabled ? (
+                <div ref={subagentsContentRef} id={subagentsContentId} hidden={!subagentsExpanded} className="flex flex-col">
                   {activeSubagents.map(agent => {
-                    const st = formatSubagentStatusText(agent, false, nowMs, loadedAtMs);
+                    const st = formatSubagentStatusText(agent, false, currentNowMs, loadedAtMs);
                     return (
                       <button
                         key={agent.id}
                         type="button"
                         role="menuitem"
+                        data-menu-key={`subagent:${agent.id}`}
                         disabled={!onOpenSubagent}
                         onClick={() => handleMenuSubpageNavigate(() => onOpenSubagent?.(agent))}
                         className={SIDE_MENU_ITEM_CLASS}
                       >
                         <span className="flex min-w-0 flex-1 items-center gap-[var(--menu-item-gap,8px)]">
-                          {/* 用户要求（6072e9be6 shell.js:808,957）：会话菜单运行中子智能体行前复用与正文卡片同源的 12 色几何图标，并带 6s 轻缓自旋。 */}
+                          {/* 用户要求在会话菜单运行中子智能体行前显示与正文同源的彩色图标。（LP-0769 按 6072e9be6 恢复） */}
                           <SubagentAvatarIcon
                             name={agent.name || agent.title || agent.id}
                             running={st.pulsing || agent.status === "active"}
@@ -590,18 +674,22 @@ export function SideSessionMenu({
                             {agent.name || agent.title || "子智能体"}
                           </span>
                         </span>
-                        <span className="shrink-0 font-mono text-[length:var(--menu-description-font-size,11px)] text-muted tabular-nums">{st.label}</span>
+                        <span title="执行时间" className="shrink-0 font-mono text-[length:var(--menu-description-font-size,11px)] text-muted tabular-nums">
+                          {st.label}
+                        </span>
                       </button>
                     );
                   })}
 
                   {/* 用户要求“xxx 完成”行不加右箭头图标，点击不再在会话菜单原地展开，改为打开子智能体列表标签页（手机为独立列表整页）。 */}
+                  {/* 手机/Android 侧边会话整页中不嵌套打开子智能体列表，避免层级遮挡与会话身份错配。（LP-0769 按 6072e9be6 恢复） */}
                   {/* 按 v0.1.3 基线还原（UIP-0023 / UIP-0320，style.css:3439,3476,3479 & session-menu.js:675-693）：声明 role="menuitem"，保持 space-between 图标居左、「N 完成」计数右对齐，桌面与手机共用。 */}
                   {completedSubagentCount > 0 ? (
                     <button
                       type="button"
                       role="menuitem"
-                      disabled={!onOpenSubagentsList}
+                      data-menu-key="open-subagents-list"
+                      disabled={!onOpenSubagentsList || sideThreadView}
                       aria-label={`查看子智能体列表（${completedSubagentCount} 完成）`}
                       onClick={() => handleMenuSubpageNavigate(onOpenSubagentsList)}
                       className={cn(SIDE_MENU_ITEM_CLASS, "text-fg-secondary")}
@@ -630,7 +718,7 @@ export function SideSessionMenu({
                       {subagentDegradedMessage}
                     </p>
                   ) : null}
-                </>
+                </div>
               ) : null}
             </section>
 
@@ -676,42 +764,20 @@ export function SideSessionMenu({
                         key={item.threadId}
                         type="button"
                         role="menuitem"
+                        data-menu-key={`side:${item.threadId}`}
+                        aria-haspopup="menu"
+                        aria-expanded={sideCtxMenu.open && sideCtxMenu.item?.threadId === item.threadId}
                         data-state={badge.state}
                         aria-label={badge.state !== "idle" ? `${sideTitle}，${badge.label}` : sideTitle}
                         title={badge.state !== "idle" ? `${sideTitle}，${badge.label}` : sideTitle}
+                        onPointerDown={event => handleSidePointerDown(event, item)}
                         onContextMenu={event => openSideContext(event, item)}
-                        onClick={() => handleMenuSubpageNavigate(() => onOpenSideThread?.(item))}
-                        className={SIDE_MENU_ITEM_CLASS}
+                        onKeyDown={event => handleSideKeyDown(event, item)}
+                        onClick={event => handleSideClick(event, item)}
+                        className={cn(SIDE_MENU_ITEM_CLASS, "session-related-menu-thread")}
                       >
                         <span className="min-w-0 flex-1 truncate">{sideTitle}</span>
-                        {badge.state === "unread" ? (
-                          <span
-                            role="img"
-                            aria-label={badge.label}
-                            title={badge.label}
-                            className="h-[6px] w-[6px] shrink-0 rounded-full bg-[var(--accent-indicator)]"
-                          />
-                        ) : badge.state === "active" ? (
-                          <Spinner size={12} aria-label={badge.label} className="shrink-0 text-[color:var(--session-status-active,var(--accent-indicator))]" />
-                        ) : badge.state === "error" ? (
-                          <Icon name="errorCircle" size={14} className="shrink-0 text-danger" />
-                        ) : badge.state !== "idle" ? (
-                          <span
-                            role="img"
-                            aria-label={badge.label}
-                            title={badge.label}
-                            className={cn(
-                              "h-[6px] w-[6px] shrink-0 rounded-full",
-                              badge.tone === "warning"
-                                ? "bg-warning-text"
-                                : badge.tone === "danger"
-                                  ? "bg-danger"
-                                  : badge.tone === "info"
-                                    ? "bg-[var(--session-status-scheduled,var(--accent-indicator))]"
-                                    : "bg-[var(--session-status-reply,var(--text-secondary))]",
-                            )}
-                          />
-                        ) : null}
+                        <SideSessionStatusMark badge={badge} />
                       </button>
                     );
                   })}
@@ -728,31 +794,31 @@ export function SideSessionMenu({
               ) : null}
             </section>
 
-            {/* 5. 离线降级提示 */}
-            {/* 用户要求新建会话时不显示选会话提示；已有会话仍保留授权异常说明。 */}
-            {!connected && hasSelectedThread ? (
+            {/* 5. 授权不可用 / 离线降级提示 */}
+            {/* 用户要求新建会话时不显示选会话提示；已有会话仍保留授权异常说明。（LP-0769 按 6072e9be6 恢复） */}
+            {footerStatusMessage ? (
               <p
                 role="status"
                 className="m-0 rounded-[6px] bg-side px-[var(--menu-item-padding-inline,10px)] py-1.5 text-[length:var(--menu-description-font-size,11px)] text-warning-text"
               >
-                {effectiveSnapshot ? "当前离线，显示上次记录" : "当前离线，连接后读取相关会话"}
+                {footerStatusMessage}
               </p>
             ) : null}
           </div>
         </PopoverContent>
       </PopoverRoot>
 
-      <ContextMenu
-        items={sideContextItems}
-        open={sideCtxMenu.open && sideContextItems.length > 0}
-        anchorPoint={sideCtxMenu.point}
-        onOpenChange={nextOpen => {
-          if (!nextOpen) setSideCtxMenu({ open: false, item: null, point: null });
-        }}
-        isDesktopClient={isDesktopClient}
-        isAndroidContainer={isAndroidContainer}
-        ariaLabel="侧边会话操作"
-      />
+      {sideCtxMenu.open && sideCtxMenu.item && !readOnly && connected ? (
+        <SideSessionMenuSideContext
+          item={sideCtxMenu.item}
+          point={sideCtxMenu.point}
+          isDesktopClient={isDesktopClient}
+          isAndroidContainer={isAndroidContainer}
+          onRenameSideThread={onRenameSideThread}
+          onCloseSideThread={onCloseSideThread}
+          onClose={() => setSideCtxMenu({ open: false, item: null, point: null })}
+        />
+      ) : null}
     </>
   );
 }

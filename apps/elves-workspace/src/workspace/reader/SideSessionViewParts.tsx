@@ -1,0 +1,745 @@
+import { type MutableRefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { sessionAttentionState, sessionStatusPresentation } from "../../../../../assets/harness/session-status.js";
+import { isMissingThreadErrorForSession } from "../../protocol/conversation/session-model";
+import { session as coreSession } from "../../protocol/core/state";
+import { SESSION_STORE_SYNCING_ERROR_CODE, isSessionStoreSyncingError } from "../../protocol/core/store";
+import { privateInputScope } from "../../protocol/session/capabilities";
+import { workspaceStores } from "../../stores";
+import type { ReceiptOwnerSlice } from "../../stores/receiptStore";
+import type { ApprovalDecisionExtra } from "../conversation/ApprovalDock";
+import { type MissingThreadState, executeMissingThreadRecheck } from "../conversation/ConversationPaneHelpers";
+import type {
+  ApprovalDecision,
+  ComposerModelCapability,
+  ConversationBackend,
+  ConversationPaneProps,
+  PromptEditorBridge,
+  PromptEditorHandle,
+  QueueDisplayItem,
+  QueuedEditRecoveryState,
+} from "../conversation/index";
+import {
+  type PanePromptOptimizationContext,
+  type PromptOptimizationRunnerViewState,
+  buildPanePromptOptimizationViewProps,
+  createPanePromptOptimizationRunner,
+} from "../conversation/promptOptimizationState";
+import { selectRecallableLastQueuedMessage } from "../conversation/queuedWithdrawModel";
+import type { CompactionStateSnapshot } from "../conversation/transcriptFeaturesModel";
+import type { ApprovalController } from "../runtime/approvalController";
+import type { AuthControllerState } from "../runtime/authController";
+import type { ComposerController, ComposerDraftPayload } from "../runtime/composerController";
+import type { RuntimeTransport } from "../runtime/runtimeTransport";
+import type { SidePresenceManager } from "../runtime/sidePresenceManager";
+import {
+  EMPTY_COMPOSER_DRAFT,
+  buildQuestionAnswerMap,
+  inferConversationBackend,
+  type projectDockEntries,
+  readNonEmptyString,
+  resolveBackendConnected,
+} from "../workspaceViewProjectors";
+import type { ReaderSessionSlotContext } from "./ReaderExtensionViews";
+import type { ReaderSideSessionData } from "./readerStore";
+import type { SidePaneRuntimeHandle } from "./SideSessionView";
+
+export interface SideSessionViewProps {
+  readonly context: ReaderSessionSlotContext;
+  readonly transport: RuntimeTransport;
+  readonly composer: ComposerController;
+  readonly approval: ApprovalController;
+  readonly sidePresence: SidePresenceManager;
+  readonly authState: AuthControllerState;
+  readonly transportConnected: boolean;
+  readonly fallbackBackend: ConversationBackend;
+  readonly fallbackInstanceId: string;
+  readonly fallbackInstanceLabel: string;
+  readonly fallbackModelId: string;
+  readonly fallbackReasoningEffort: string;
+  readonly models: ReadonlyArray<ComposerModelCapability>;
+  readonly isDesktopClient?: boolean;
+  readonly isAndroidContainer?: boolean;
+  readonly createPromptEditor?: PromptEditorBridge["createPromptEditor"];
+  readonly onCopyText?: (value: string) => void;
+  readonly onNotice?: (message: string, isError?: boolean) => void;
+  readonly onSyncSideState?: (threadId: string, patch: Partial<ReaderSideSessionData>, source?: "pane" | "related" | "event", scopeKey?: string) => void;
+  readonly onRegisterSidePane?: (threadId: string, handle: SidePaneRuntimeHandle) => () => void;
+}
+
+export const INITIAL_MISSING_STATE: MissingThreadState = { missing: false, checking: false, reason: "" };
+
+/**
+ * 用户要求（2026-12-08）：侧边会话与主会话完全共用同一套排队消息渲染、拖拽/键盘排序、按钮（引导/重试/恢复）与 ⋯ 更多菜单，
+ * 不显示多余的排队数量头，且按 pane 隔离操作与排队编辑状态。（LP-0516 按 6072e9be6 恢复：旧位置 assets/harness/features/composer/session-aux-controller.js:238-253）
+ */
+export function resolveSideQueuePanelProps(params: {
+  readonly isMissing: boolean;
+  readonly queuedMessages: readonly QueueDisplayItem[];
+  readonly queuedEditRecovery: QueuedEditRecoveryState | null;
+  readonly queueSendNowSupported: boolean;
+}) {
+  if (params.isMissing) {
+    return {
+      queuedMessages: [] as readonly QueueDisplayItem[],
+      queuedEditRecovery: null as QueuedEditRecoveryState | null,
+      queueSendNowSupported: false,
+    };
+  }
+  return {
+    queuedMessages: params.queuedMessages,
+    queuedEditRecovery: params.queuedEditRecovery,
+    queueSendNowSupported: params.queueSendNowSupported,
+  };
+}
+
+function stripMissingSideLiveFields(raw: Readonly<Record<string, unknown>> | undefined): Record<string, unknown> {
+  if (!raw) return {};
+  const next: Record<string, unknown> = { ...raw };
+  for (const field of [
+    "status",
+    "running",
+    "waiting",
+    "requests",
+    "pendingRequests",
+    "hasPendingRequests",
+    "hasUnreadTurn",
+    "unread",
+    "externalWriter",
+    "lastTurnOutcome",
+    "sideThreadAttention",
+    "priority",
+    "displayStatus",
+    "backgroundTasks",
+    "backgroundTaskItems",
+    "backgroundTaskSummary",
+    "scheduledMessageSummary",
+    "scheduledMessageRevision",
+  ]) {
+    delete next[field];
+  }
+  return next;
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0023 / LP-0552）：旧位置 assets/harness/features/conversation/conversation-pane.js:1138-1176
+ * - 用户要求侧边标签显示真实执行状态：沿用原生状态及等待判断，不把发送中、排队或待确认占位当成执行中。（LP-0552 按 6072e9be6 恢复）
+ * - 用户要求命名和确认关闭同步外层标签；这些变化即使没有伴随运行/未读变化，也不能被去重丢弃。（LP-0552 按 6072e9be6 恢复）
+ */
+export function buildSideTabStateSyncPayload(params: {
+  readonly threadId: string;
+  readonly rawThread: Readonly<Record<string, unknown>> | undefined;
+  readonly tabTitle: string;
+  readonly paneOnline: boolean;
+  readonly missing: boolean;
+  readonly externalWriter: boolean;
+  readonly composerReady?: boolean;
+}): { readonly signature: string; readonly patch: Partial<ReaderSideSessionData> } {
+  const { threadId, rawThread, tabTitle, paneOnline, missing, externalWriter, composerReady = false } = params;
+  const effectiveThread: Record<string, unknown> = missing ? stripMissingSideLiveFields(rawThread) : { ...(rawThread ?? {}), externalWriter };
+  const rawStatus = effectiveThread.status as string | { readonly status?: string | { readonly type?: string }; readonly type?: string } | undefined;
+  const nestedStatus = typeof rawStatus === "object" && rawStatus !== null ? (rawStatus.status ?? rawStatus) : rawStatus;
+  const statusType = typeof nestedStatus === "string" ? nestedStatus : typeof nestedStatus === "object" && nestedStatus !== null ? nestedStatus.type : "";
+  const attention = sessionAttentionState(effectiveThread);
+  // 用户确认侧边完整同步审批、回复、后台任务等展示状态，不借正文未读表达待处理请求。（LP-0552 按 6072e9be6 恢复）
+  const displayStatus = sessionStatusPresentation(effectiveThread);
+  const unread = !missing && (typeof effectiveThread.hasUnreadTurn === "boolean" ? effectiveThread.hasUnreadTurn : attention === "unread");
+  const title = readNonEmptyString(rawThread?.title) ?? tabTitle;
+  const closed = rawThread?.sideThreadClosed === true;
+  // 用户要求侧边标签显示真实执行状态：沿用原生状态及等待判断，不把发送中、排队或待确认占位当成执行中。（LP-0552 按 6072e9be6 恢复）
+  const running = paneOnline && !closed && !missing && ["active", "inProgress", "running"].includes(String(statusType ?? "")) && attention !== "waiting";
+  const scheduledRev = rawThread?.scheduledMessageRevision;
+  const scheduled =
+    !missing && typeof scheduledRev === "number" && Number.isSafeInteger(scheduledRev)
+      ? {
+          scheduledMessageSummary: rawThread?.scheduledMessageSummary as ReaderSideSessionData["scheduledMessageSummary"],
+          scheduledMessageRevision: scheduledRev,
+        }
+      : {};
+  // 用户要求命名和确认关闭同步外层标签；这些变化即使没有伴随运行/未读变化，也不能被去重丢弃。（LP-0552 按 6072e9be6 恢复）
+  const signature = JSON.stringify([threadId, running, unread, displayStatus, scheduled, composerReady, title, closed, externalWriter]);
+  return {
+    signature,
+    patch: {
+      threadId,
+      title,
+      running,
+      unread,
+      hasUnreadTurn: unread,
+      displayStatus,
+      externalWriter,
+      ...scheduled,
+      ...(closed ? { closed: true } : {}),
+    },
+  };
+}
+
+export function buildSideApprovalOptions(decision: ApprovalDecision, extra?: ApprovalDecisionExtra) {
+  return {
+    decision,
+    optionId: extra?.optionId,
+    optionIndex: extra?.optionIndex,
+    feedback: extra?.feedback,
+  };
+}
+
+type ProjectedDockEntries = ReturnType<typeof projectDockEntries>;
+
+export function createSideDockActionHandlers(params: {
+  readonly approval: ApprovalController;
+  readonly ownerKey: string;
+  readonly threadId: string;
+  readonly receiptOwner: ReceiptOwnerSlice | undefined;
+  readonly questions: ProjectedDockEntries["questions"];
+  readonly elicitations: ProjectedDockEntries["elicitations"];
+  readonly paneOnline?: boolean;
+  readonly onReloadSide?: () => Promise<unknown> | void;
+}): Pick<
+  ConversationPaneProps,
+  "onApproveDecision" | "onSubmitQuestion" | "onSkipQuestion" | "onCancelQuestion" | "onCheckAsyncReceipt" | "onUnlockAsyncReceipt" | "onSubmitElicitation"
+> {
+  const { approval, ownerKey, threadId, receiptOwner, questions, elicitations, paneOnline, onReloadSide } = params;
+  const cancelOrDecline = (id: string, kind: string, method?: string) =>
+    kind === "cancel" ? approval.cancelElicitation(ownerKey, threadId, id, method) : approval.declineElicitation(ownerKey, threadId, id, method);
+
+  return {
+    onApproveDecision: (id, decision, extra?: ApprovalDecisionExtra) => {
+      const raw = receiptOwner?.approvals.find(a => a.id === id);
+      if (raw) void approval.submitApproval(ownerKey, threadId, raw, buildSideApprovalOptions(decision, extra));
+    },
+    onSubmitQuestion: payload => {
+      const raw = receiptOwner?.questions.find(q => q.id === payload.requestId);
+      if (!raw) return;
+      const projected = questions.find(q => q.id === payload.requestId);
+      const map = buildQuestionAnswerMap(
+        payload.answers,
+        payload.customInputs,
+        projected?.questions.map(q => q.id),
+      );
+      void (raw.isAsync
+        ? approval.submitAsyncQuestion(ownerKey, threadId, raw, map, { fields: projected?.questions })
+        : approval.submitBlockingQuestion(ownerKey, threadId, raw, map, projected?.questions));
+    },
+    onSkipQuestion: id => {
+      const raw = receiptOwner?.questions.find(q => q.id === id);
+      if (!raw) return;
+      void (raw.isAsync
+        ? approval.submitAsyncQuestion(ownerKey, threadId, raw, null, { skip: true })
+        : raw.method === "item/tool/requestUserInput"
+          ? approval.skipBlockingQuestion(ownerKey, threadId, raw)
+          : cancelOrDecline(id, "cancel", raw.method));
+    },
+    onCancelQuestion: (id, kind) => {
+      const raw = receiptOwner?.questions.find(q => q.id === id);
+      if (!raw) return;
+      void (raw.isAsync
+        ? approval.submitAsyncQuestion(ownerKey, threadId, raw, null, { skip: true })
+        : raw.method === "item/tool/requestUserInput"
+          ? approval.skipBlockingQuestion(ownerKey, threadId, raw)
+          : cancelOrDecline(id, kind, raw.method));
+    },
+    // 按 6072e9be6 恢复（LP-0229）：旧位置 assets/harness/features/approvals.js:139-186
+    // 侧边面板异步问答 404/unknown 同步开放「查回执」与「已人工确认」；侧边解锁同步刷新主/侧面板审批区与侧栏并在线重读主/侧会话。
+    onCheckAsyncReceipt: () => {
+      void approval.recoverAsyncQuestionReceipts().catch(() => {});
+    },
+    onUnlockAsyncReceipt: id => {
+      approval.dismissAsyncQuestionReceipt(threadId, id, {
+        online: paneOnline,
+        onReload: onReloadSide,
+        reloadMain: true,
+      });
+    },
+    onSubmitElicitation: payload => {
+      const raw = elicitations.find(e => e.id === payload.requestId);
+      if (payload.action === "accept" && raw) {
+        void approval.submitElicitationForm(ownerKey, threadId, raw, payload.content ?? {});
+        return;
+      }
+      void cancelOrDecline(payload.requestId, payload.action === "accept" ? "cancel" : payload.action, raw?.method);
+    },
+  };
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0074）：旧位置 assets/harness/features/queue/queued-edit.js:762-814；
+ * 侧边会话空框按 ↑ 跳过压缩项（compact）、已投递 accepted 项及非 queued 项，Claude 无 remoteQueue 时返回 null。
+ */
+export function selectSideRecallableQueuedMessage<T extends Readonly<Record<string, unknown>>>(
+  messages: readonly T[] | null | undefined,
+  opts: { readonly backend?: ConversationBackend; readonly remoteQueue?: boolean } = {},
+): T | null {
+  if (opts.backend === "claude" && opts.remoteQueue !== true) return null;
+  return selectRecallableLastQueuedMessage(messages);
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0120）：旧位置 scripts/quote-references.test.mjs:855 & docs/product-standards/core/product-behavior.md:842。
+ * 点击顶部引用栏「清空引用」仅清空顶部 quotes，绝不误删上传附件与正文行内短引用（inlineQuotes）。
+ */
+export function clearTopQuotesOnlyFromDraft<T extends { readonly quotes: readonly unknown[] }>(draft: T): T {
+  return { ...draft, quotes: [] };
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0027）：旧位置 assets/harness/features/conversation/compaction.js & scripts/harness-ui-state/19-scroll-install-focus-catalog.case.mjs:3193-3310。
+ * 投影侧边会话压缩状态至 CompactionStatusBanner 统一输入，正常压缩态不弹横幅，未知/旧设备授权异常态展示侧边恢复横幅。
+ */
+export function projectSideCompactionState(
+  compaction: Readonly<Record<string, unknown>> | null | undefined,
+  currentDeviceId = "",
+): {
+  readonly compacting: boolean;
+  readonly compactionState: CompactionStateSnapshot | null;
+} {
+  if (!compaction) return { compacting: false, compactionState: null };
+  const rawState = compaction.state;
+  const recordState: CompactionStateSnapshot["state"] =
+    rawState === "pending" || rawState === "running" || rawState === "unknown" ? rawState : compaction.active === true ? "running" : "idle";
+  if (recordState === "idle") return { compacting: false, compactionState: null };
+  const deviceId = readNonEmptyString(compaction.deviceId) ?? null;
+  const normalizedCurrentDevice = currentDeviceId.trim() || null;
+  const deviceMismatch = compaction.deviceMismatch === true || Boolean(deviceId && normalizedCurrentDevice && deviceId !== normalizedCurrentDevice);
+  return {
+    compacting: true,
+    compactionState: {
+      state: recordState,
+      receiptId: readNonEmptyString(compaction.receiptId) ?? null,
+      acknowledged: compaction.acknowledged === true,
+      nativeConfirmed: Boolean(compaction.turnId || compaction.itemId),
+      deviceId,
+      currentDeviceId: normalizedCurrentDevice,
+      deviceMismatch,
+      sendReason: readNonEmptyString(compaction.sendReason) ?? null,
+      message: readNonEmptyString(compaction.message),
+      invalid: compaction.invalid === true,
+      recoveryUnavailable: compaction.recoveryUnavailable === true,
+      receiptMissing: compaction.receiptMissing === true,
+      receiptState: readNonEmptyString(compaction.receiptState) ?? null,
+      recoveryState: readNonEmptyString(compaction.recoveryState) ?? null,
+    },
+  };
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0027）：为侧边会话提供独立压缩查回执、重新读取与人工解锁回调，仅作用于当前侧边会话，绝不误触主会话重绘。
+ */
+export function createSideCompactionHandlers(params: {
+  readonly threadId: string;
+  readonly sideController: {
+    readonly checkCompactionReceipt: (threadId: string) => Promise<unknown>;
+    readonly manuallyUnlockCompaction: (threadId: string, options?: { readonly onUnlocked?: () => void }) => Promise<boolean>;
+  };
+  readonly loadSideThread: (forceReload?: boolean) => Promise<unknown>;
+  readonly touchThread: (threadId: string) => void;
+}): {
+  readonly onCheckCompactionReceipt: () => void;
+  readonly onReloadCompaction: () => void;
+  readonly onManualUnlockCompaction: () => void;
+} {
+  const { threadId, sideController, loadSideThread, touchThread } = params;
+  return {
+    onCheckCompactionReceipt: () => {
+      if (!threadId) return;
+      void sideController.checkCompactionReceipt(threadId);
+    },
+    onReloadCompaction: () => {
+      if (!threadId) return;
+      void loadSideThread(true);
+    },
+    onManualUnlockCompaction: () => {
+      if (!threadId) return;
+      void sideController.manuallyUnlockCompaction(threadId, {
+        onUnlocked: () => {
+          touchThread(threadId);
+        },
+      });
+    },
+  };
+}
+
+// 按 6072e9be6 恢复（LP-0024）：旧位置 assets/harness/features/conversation/events.js & 09-claude-codex-history-models.case.mjs:3470-3502
+// 侧边面板与主会话共用可见跟随未读规则：仅在可见且处于跟随底部态（autoFollow !== false）时自动提交已读，滚离底部看历史必须保留未读蓝点。
+export function shouldAutoMarkSidePaneRead(params: {
+  readonly visible: boolean;
+  readonly threadId: string;
+  readonly hasUnread: boolean;
+  readonly isRunning: boolean;
+  readonly paneOnline: boolean;
+  readonly missing: boolean;
+  readonly autoFollow: boolean;
+}): boolean {
+  return Boolean(params.visible && params.threadId && params.hasUnread && !params.isRunning && params.paneOnline && !params.missing && params.autoFollow);
+}
+
+/** 独立读取与保存当前侧边草稿，绝不改写主会话草稿（LP-0023 / LP-0029）。 */
+export function useSideSessionDraft(composer: ComposerController, threadId: string) {
+  const [draft, setDraft] = useState<ComposerDraftPayload>(EMPTY_COMPOSER_DRAFT);
+  const draftDirtyRef = useRef(false);
+
+  useEffect(() => {
+    if (!threadId) return;
+    let active = true;
+    draftDirtyRef.current = false;
+    void composer
+      .loadDraft(threadId)
+      .then(loaded => {
+        if (active) setDraft(loaded ? { ...EMPTY_COMPOSER_DRAFT, ...loaded } : EMPTY_COMPOSER_DRAFT);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [composer, threadId]);
+
+  useEffect(() => {
+    if (!threadId || !draftDirtyRef.current) return;
+    const timer = setTimeout(() => {
+      draftDirtyRef.current = false;
+      void composer.saveDraft(threadId, draft).catch(() => {});
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [composer, draft, threadId]);
+
+  const updateDraft = useCallback((updater: (prev: ComposerDraftPayload) => ComposerDraftPayload) => {
+    draftDirtyRef.current = true;
+    setDraft(prev => updater(prev));
+  }, []);
+
+  const clearDraft = useCallback(() => {
+    draftDirtyRef.current = false;
+    setDraft(EMPTY_COMPOSER_DRAFT);
+  }, []);
+
+  return { draft, updateDraft, clearDraft };
+}
+
+/** 侧边会话历史加载、缺失态与重新检查 Hook。 */
+export function useSideThreadLoader(params: {
+  readonly threadId: string;
+  readonly visible: boolean;
+  readonly hasTurns: boolean;
+  readonly isEphemeral?: boolean;
+  readonly rawThread?: Readonly<Record<string, unknown>>;
+  readonly authScope?: string;
+  readonly paneOnlineRef: MutableRefObject<boolean>;
+  readonly sideController: {
+    readonly reloadThread: (threadId: string, opts?: { readonly allowMissingCheck?: boolean }) => Promise<unknown>;
+  };
+}) {
+  const { threadId, visible, hasTurns, isEphemeral, rawThread, authScope, paneOnlineRef, sideController } = params;
+  const [loading, setLoading] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [errorCode, setErrorCode] = useState<string | null>(null);
+  const [missingState, setMissingState] = useState<MissingThreadState>(INITIAL_MISSING_STATE);
+  const loadedThreadRef = useRef("");
+  const rawThreadRef = useRef(rawThread);
+  rawThreadRef.current = rawThread;
+  const isEphemeralRef = useRef(isEphemeral);
+  isEphemeralRef.current = isEphemeral;
+  const authScopeRef = useRef(authScope);
+  authScopeRef.current = authScope;
+
+  useEffect(() => {
+    setMissingState(INITIAL_MISSING_STATE);
+    setErrorMessage(null);
+    setErrorCode(null);
+  }, [threadId]);
+
+  const loadSideThread = useCallback(
+    async (force = false) => {
+      if (!threadId) return;
+      if (!force && loadedThreadRef.current === threadId && hasTurns) return;
+      setLoading(true);
+      setErrorMessage(null);
+      setErrorCode(null);
+      try {
+        await sideController.reloadThread(threadId);
+        loadedThreadRef.current = threadId;
+        setMissingState(INITIAL_MISSING_STATE);
+      } catch (err) {
+        // 按 6072e9be6 恢复（LP-0085）：旧位置 assets/harness/features/conversation/session-reader.js:1860,1992
+        // 侧边缺失判定统一对齐 isMissingThreadErrorForSession（支持 scope/ephemeral 与未加载 404）。
+        const effectiveThread = rawThreadRef.current
+          ? typeof isEphemeralRef.current === "boolean" && rawThreadRef.current.ephemeral !== isEphemeralRef.current
+            ? { ...rawThreadRef.current, ephemeral: isEphemeralRef.current }
+            : rawThreadRef.current
+          : typeof isEphemeralRef.current === "boolean"
+            ? { ephemeral: isEphemeralRef.current }
+            : null;
+        const expectedScope = privateInputScope(coreSession) ?? (authScopeRef.current || null);
+        if (isMissingThreadErrorForSession(err, threadId, "side", effectiveThread, expectedScope)) {
+          loadedThreadRef.current = threadId;
+          setMissingState({
+            missing: true,
+            checking: false,
+            reason: err instanceof Error ? err.message : "",
+          });
+        } else {
+          setErrorMessage(err instanceof Error ? err.message : "读取侧边会话失败");
+          setErrorCode(isSessionStoreSyncingError(err) ? SESSION_STORE_SYNCING_ERROR_CODE : null);
+        }
+      } finally {
+        setLoading(false);
+      }
+    },
+    [hasTurns, sideController, threadId],
+  );
+
+  const handleRecheckMissing = useCallback(async () => {
+    if (!threadId) return;
+    await executeMissingThreadRecheck({
+      checking: missingState.checking,
+      paneOnline: paneOnlineRef.current,
+      currentReason: missingState.reason,
+      reloadThread: async () => {
+        // 按 6072e9be6 恢复（LP-0085）：旧位置 assets/harness/features/conversation/conversation-pane.js:1352
+        // 缺失态点击「重新检查」透传 allowMissingCheck: true，串行先查 /api/read/thread 防 500 破坏占位。
+        await sideController.reloadThread(threadId, { allowMissingCheck: true });
+        loadedThreadRef.current = threadId;
+      },
+      onStateChange: setMissingState,
+    });
+  }, [missingState.checking, missingState.reason, paneOnlineRef, sideController, threadId]);
+
+  useEffect(() => {
+    if (!visible || !threadId || loadedThreadRef.current === threadId) return;
+    void loadSideThread(false);
+  }, [loadSideThread, threadId, visible]);
+
+  return { loading, errorMessage, errorCode, missingState, loadSideThread, handleRecheckMissing };
+}
+
+/** 派生侧边会话所属后端、实例、模型/思考深度同步、只读与过期/闲置退订元数据 Hook。 */
+export function useSideSessionMeta(params: {
+  readonly threadId: string;
+  readonly rawThread: Readonly<Record<string, unknown>> | undefined;
+  readonly sideSessionData: ReaderSideSessionData | null | undefined;
+  readonly authState: AuthControllerState;
+  readonly transportConnected: boolean;
+  readonly fallbackBackend: ConversationBackend;
+  readonly fallbackInstanceId: string;
+  readonly fallbackInstanceLabel: string;
+  readonly fallbackModelId: string;
+  readonly fallbackReasoningEffort: string;
+}) {
+  const {
+    threadId,
+    rawThread,
+    sideSessionData,
+    authState,
+    transportConnected,
+    fallbackBackend,
+    fallbackInstanceId,
+    fallbackInstanceLabel,
+    fallbackModelId,
+    fallbackReasoningEffort,
+  } = params;
+  const [selectedModelId, setSelectedModelId] = useState(fallbackModelId);
+  const [reasoningEffort, setReasoningEffort] = useState(fallbackReasoningEffort);
+
+  const backend = useMemo<ConversationBackend>(() => {
+    const rawKind = readNonEmptyString(rawThread?.backend) ?? readNonEmptyString(rawThread?.sessionType);
+    return rawKind ? inferConversationBackend(rawKind, threadId) : fallbackBackend;
+  }, [fallbackBackend, rawThread?.backend, rawThread?.sessionType, threadId]);
+
+  const instanceId = readNonEmptyString(rawThread?.instanceId) ?? fallbackInstanceId;
+  const instanceDisplayName = readNonEmptyString(rawThread?.instanceName) ?? fallbackInstanceLabel;
+  const threadModelId = readNonEmptyString(rawThread?.model) ?? null;
+  const threadEffort = readNonEmptyString(rawThread?.reasoningEffort) ?? null;
+
+  useEffect(() => {
+    if (threadModelId) setSelectedModelId(threadModelId);
+  }, [threadModelId]);
+
+  useEffect(() => {
+    if (threadEffort) setReasoningEffort(threadEffort);
+  }, [threadEffort]);
+
+  // 按 6072e9be6 恢复（LP-0028）：侧边面板按自身所属后端独立判活，主面板 Codex 离线但传输与 AGY 在线时不连坐。
+  const paneOnline = useMemo(
+    () => resolveBackendConnected(rawThread ?? { id: threadId, backend }, { transportConnected, session: authState.sessionSnapshot }),
+    [authState.sessionSnapshot, backend, rawThread, threadId, transportConnected],
+  );
+
+  const isEphemeral = rawThread?.ephemeral !== false && sideSessionData?.ephemeral !== false;
+  const isIdleReleased = isEphemeral && rawThread?.sideIdleReleased === true;
+  const isExpired = isEphemeral && (rawThread?.sideThreadExpired === true || isIdleReleased);
+  const isClosed = rawThread?.sideThreadClosed === true;
+  const sideExpiredMode: "expired" | "idle_released" | null = isIdleReleased ? "idle_released" : isExpired ? "expired" : null;
+  const isReadOnly = authState.readOnly || rawThread?.readOnly === true || isExpired || isClosed;
+  const hasUnread = rawThread?.hasUnreadTurn === true;
+  const threadCwd = readNonEmptyString(rawThread?.cwd);
+
+  return {
+    backend,
+    instanceId,
+    instanceDisplayName,
+    selectedModelId,
+    setSelectedModelId,
+    reasoningEffort,
+    setReasoningEffort,
+    paneOnline,
+    isEphemeral,
+    isClosed,
+    sideExpiredMode,
+    isReadOnly,
+    hasUnread,
+    threadCwd,
+  };
+}
+
+/** 侧边会话首次聚焦与多面板在线租约同步 Hook。 */
+export function useSidePanePresenceAndFocus(params: {
+  readonly paneId: string;
+  readonly threadId: string;
+  readonly visible: boolean;
+  readonly isReadOnly: boolean;
+  readonly missing: boolean;
+  readonly paneOnline: boolean;
+  readonly rawThread: Readonly<Record<string, unknown>> | undefined;
+  readonly authScope?: string;
+  readonly sideIdleRelease: unknown;
+  readonly sidePresence: SidePresenceManager;
+  readonly visibleRef: MutableRefObject<boolean>;
+  readonly editorHandleRef: MutableRefObject<PromptEditorHandle | null>;
+}) {
+  const { paneId, threadId, visible, isReadOnly, missing, paneOnline, rawThread, authScope, sideIdleRelease, sidePresence, visibleRef, editorHandleRef } =
+    params;
+  const initialFocusDoneRef = useRef(false);
+
+  // 按 6072e9be6 恢复（LP-0029 C2-1454）：首次显式打开可写侧边标签时触发输入区聚焦；后续切回保活标签不乱抢焦点。
+  useEffect(() => {
+    if (!visible || isReadOnly || initialFocusDoneRef.current) return;
+    initialFocusDoneRef.current = true;
+    editorHandleRef.current?.focus?.();
+  }, [editorHandleRef, isReadOnly, visible]);
+
+  // 按 6072e9be6 恢复（LP-0028 / LP-0684）：多面板侧边在线租约管理，按 ownerId 独立 30s 续租并在隐藏/离页/断线/卸载时释放。
+  useEffect(() => {
+    if (!threadId) return;
+    if (missing) {
+      sidePresence.releasePaneSidePresence(paneId);
+      return;
+    }
+    sidePresence.syncPaneSidePresence(paneId, {
+      threadId,
+      getThread: () => (workspaceStores.threadLive.getState().byThreadId[threadId]?.thread as Record<string, unknown> | undefined) ?? null,
+      isVisible: () => visibleRef.current,
+    });
+  }, [authScope, sideIdleRelease, missing, paneId, paneOnline, rawThread, sidePresence, threadId, visible, visibleRef]);
+
+  useEffect(() => () => sidePresence.releasePaneSidePresence(paneId), [paneId, sidePresence]);
+}
+
+/** 查找侧边会话延迟加载的工具输出目标（主项或活动步骤）。 */
+export function findSideHydrateToolTarget(items: ConversationPaneProps["items"], itemId: string): { readonly blobId: string; readonly turnId?: string } | null {
+  const direct = items.find(it => it.id === itemId);
+  if (direct?.toolCall?.deferredBlobId) {
+    return { blobId: direct.toolCall.deferredBlobId, turnId: direct.turnId ?? undefined };
+  }
+  for (const it of items) {
+    const stepFromList = it.activitySteps?.find(s => s.id === itemId && s.deferredBlobId);
+    const entryMatch = it.activityEntries?.find(e => e.kind === "step" && e.step.id === itemId && e.step.deferredBlobId);
+    const blobId = stepFromList?.deferredBlobId ?? (entryMatch?.kind === "step" ? entryMatch.step.deferredBlobId : undefined);
+    if (blobId) {
+      return { blobId, turnId: it.turnId ?? undefined };
+    }
+  }
+  return null;
+}
+
+/** 构造侧边会话草稿编辑与文件打开回调集合。 */
+export function createSideDraftAndFileHandlers(params: {
+  readonly updateDraft: (updater: (prev: ComposerDraftPayload) => ComposerDraftPayload) => void;
+  readonly onNotice?: (message: string, isError?: boolean) => void;
+  readonly onOpenFile?: ReaderSessionSlotContext["onOpenFile"];
+}): Pick<
+  ConversationPaneProps,
+  | "onComposerTextChange"
+  | "onEditorSnapshotSync"
+  | "onRemoveFileMention"
+  | "onRemoveSkill"
+  | "onRemoveInlineQuote"
+  | "onRemoveQuote"
+  | "onRemoveAttachment"
+  | "onAddAttachments"
+  | "onOpenSkillFile"
+  | "onOpenFileMention"
+  | "onOpenFileLink"
+> {
+  const { updateDraft, onNotice, onOpenFile } = params;
+  return {
+    onComposerTextChange: text => updateDraft(p => ({ ...p, text })),
+    onEditorSnapshotSync: snapshot =>
+      updateDraft(p => ({
+        ...p,
+        text: snapshot.text,
+        skills: snapshot.skills,
+        fileMentions: snapshot.fileMentions,
+        inlineQuotes: snapshot.inlineQuotes,
+        goalMode: snapshot.hasGoal,
+        scheduledAtMs: snapshot.scheduledAtMs,
+      })),
+    onRemoveFileMention: filePath => updateDraft(p => ({ ...p, fileMentions: p.fileMentions.filter(i => i.path !== filePath) })),
+    onRemoveSkill: skill => updateDraft(p => ({ ...p, skills: p.skills.filter(i => i.name !== skill.name || i.path !== skill.path) })),
+    onRemoveInlineQuote: id => updateDraft(p => ({ ...p, inlineQuotes: p.inlineQuotes.filter(i => i.id !== id) })),
+    onRemoveQuote: id => updateDraft(p => ({ ...p, quotes: p.quotes.filter(i => i.id !== id) })),
+    onRemoveAttachment: id => updateDraft(p => ({ ...p, attachments: p.attachments.filter(i => i.id !== id) })),
+    onAddAttachments: (next, noticeMsg) => {
+      updateDraft(p => ({ ...p, attachments: [...p.attachments, ...next] }));
+      if (noticeMsg) onNotice?.(noticeMsg);
+    },
+    onOpenSkillFile: onOpenFile ? path => onOpenFile(path) : undefined,
+    onOpenFileMention: onOpenFile
+      ? (filePath, opts) => {
+          if (!opts?.isDir) onOpenFile(filePath);
+        }
+      : undefined,
+    onOpenFileLink: onOpenFile ? (filePath, line) => onOpenFile(filePath, line) : undefined,
+  };
+}
+
+/** 按 6072e9be6 恢复（LP-0645）：旧位置 assets/harness/features/queue/queue.js:975-979；侧边队列写操作统一捕获 409 与网络异常并经 onNotice 提示。 */
+export function notifySideQueueOutcome(
+  promise: Promise<{ readonly status?: string; readonly error?: string }>,
+  onNotice?: (message: string, isError?: boolean) => void,
+): void {
+  void promise.then(
+    outcome => {
+      if (outcome?.status === "failed" && outcome.error) onNotice?.(outcome.error, true);
+    },
+    err => {
+      onNotice?.(err instanceof Error && err.message ? err.message : "队列操作失败", true);
+    },
+  );
+}
+
+/** 按 6072e9be6 恢复（LP-0113）：旧位置 assets/harness/features/composer/session-composer.js:159 & session-send-controller.js:589-1091；侧边会话独立提示词优化与零抢焦守卫。 */
+export function useSidePromptOptimization(ctx: PanePromptOptimizationContext) {
+  const [view, setView] = useState<PromptOptimizationRunnerViewState>({ status: "idle", canUndo: false });
+  const ctxRef = useRef<PanePromptOptimizationContext>(ctx);
+  ctxRef.current = { ...ctx, onViewChange: setView };
+  const runnerRef = useRef<ReturnType<typeof createPanePromptOptimizationRunner> | null>(null);
+  if (!runnerRef.current) runnerRef.current = createPanePromptOptimizationRunner(() => ctxRef.current);
+
+  useEffect(() => {
+    runnerRef.current?.syncView();
+  }, [ctx.ownerScope, ctx.supported, ctx.draftKey, ctx.readOnly, ctx.blocked, ctx.visible, ctx.draft]);
+
+  useEffect(
+    () => () => {
+      runnerRef.current?.dispose();
+      runnerRef.current = null;
+    },
+    [],
+  );
+
+  const promptOptimization = useMemo(
+    () => buildPanePromptOptimizationViewProps(ctx, view),
+    [ctx.isAndroidContainer, ctx.readOnly, ctx.settingsSupported, ctx.showNotice, ctx.supported, view],
+  );
+  const onTriggerPromptOptimization = useCallback(() => void runnerRef.current?.triggerWithValidation(), []);
+  const onCancelPromptOptimization = useCallback(() => runnerRef.current?.cancel(), []);
+  const onUndoPromptOptimization = useCallback(() => runnerRef.current?.undo(), []);
+  return { promptOptimization, onTriggerPromptOptimization, onCancelPromptOptimization, onUndoPromptOptimization };
+}

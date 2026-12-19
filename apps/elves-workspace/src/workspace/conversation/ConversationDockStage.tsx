@@ -1,64 +1,409 @@
-import { cn } from "@elves/ui";
+import { Button, cn } from "@elves/ui";
+import { type ComponentProps, useEffect, useRef } from "react";
+import { buildComposerGuardSnapshot, evaluateComposerGuards } from "../../../../../assets/harness/core/action-guards.js";
+import { fitFloatingApprovalArea } from "../../protocol/composer/composer-rules";
+import type { RelatedOperationBannerItem, RelatedOperationRecord } from "../runtime/relatedOperationController";
 import { ApprovalDock } from "./ApprovalDock";
-import { GoalStatusBar, ScheduledMessagesListBar } from "./ComposerAuxBars";
-import type { ComposerMetricsSnapshot, ContextWindowUsageInput, ExternalQuotaSummary } from "./ComposerFooterBar";
+import { GoalComposerRecoveryBanner } from "./ComposerAuxBars";
+import { ClaudeGoalNoticeBanner } from "./ComposerBanners";
+import type { ExternalQuotaSummary } from "./ComposerFooterBar";
+import type { SlashAutocompleteItem } from "./composerAutocompleteModel";
+import {
+  APPROVAL_OUTSIDE_EXEMPT_SELECTOR,
+  type ConversationDockStageOptionalExtras,
+  DockComposerContextBar,
+  type QuestionOptionDisplay,
+  QuestionOptionLabelContent,
+  attachApprovalComposerFocusListeners,
+  createApprovalComposerFocusOverlayDescriptor,
+  focusInvalidElicitationField,
+  focusPromptEditorWithGuard,
+  formatQuestionOptionAriaLabel,
+  isApprovalOutsideClickExempt,
+  resizePromptEditorInput,
+  resolveDockHasBackgroundTasks,
+  shouldRestoreApprovalFromMessageClick,
+  splitQuestionOptionDisplay,
+  useDockSlashCommands,
+} from "./ConversationDockStageParts";
 import type {
   ApprovalDockMode,
   ApprovalRequestItem,
   ComposerAttachmentRef,
   ElicitationRequestItem,
-  PromptOptimizationSettings,
   QuestionRequestItem,
+  TopQuoteCard,
   transitionApprovalDockMode,
 } from "./conversationModel";
 import type { ConversationPaneProps } from "./conversationPaneTypes";
 import { CompactionStatusBanner } from "./MessageItemViews";
 import { PromptComposer, type PromptSubmitPayload } from "./PromptComposer";
-import { type QueueDisplayItem, QueueSection } from "./QueueSection";
+import type { QueueDisplayItem } from "./QueueSection";
+
+export {
+  APPROVAL_OUTSIDE_EXEMPT_SELECTOR,
+  QuestionOptionLabelContent,
+  attachApprovalComposerFocusListeners,
+  createApprovalComposerFocusOverlayDescriptor,
+  focusInvalidElicitationField,
+  focusPromptEditorWithGuard,
+  formatQuestionOptionAriaLabel,
+  isApprovalOutsideClickExempt,
+  resizePromptEditorInput,
+  resolveDockHasBackgroundTasks,
+  shouldRestoreApprovalFromMessageClick,
+  splitQuestionOptionDisplay,
+};
+export type { ConversationDockStageOptionalExtras, QuestionOptionDisplay };
+
+export interface ApprovalAreaViewportFitOptions {
+  readonly containerTop?: number;
+  readonly clearWhenEmpty?: boolean;
+}
+
+// 按 6072e9be6 恢复（LP-0235 / LP-0077）：旧位置 assets/harness/features/composer/composer-rules.js:1382-1410 & 08-reconnect-side-drafts.case.mjs:5236
+// 文档流 .composer-dock-stage 随 visualViewport 与 innerHeight 动态收窄 --approval-available-height（保底 120px）与 --approval-lift: 0px，
+// 普通审批扣减队列高度，问答叠压（is-qa-overlap）释放队列扣减，保留正文阅读空间。
+export function syncApprovalAreaViewportFit(root: unknown, options: ApprovalAreaViewportFitOptions = {}): void {
+  let resolvedContainerTop = options.containerTop;
+  if (resolvedContainerTop === undefined && root && typeof root === "object") {
+    const el = root as { readonly closest?: (selector: string) => { readonly getBoundingClientRect?: () => { readonly top?: number } } | null };
+    const host = el.closest?.(".conversation-pane, .workspace-main") ?? null;
+    const top = host?.getBoundingClientRect?.().top;
+    if (typeof top === "number" && Number.isFinite(top)) {
+      resolvedContainerTop = top;
+    }
+  }
+  fitFloatingApprovalArea(root, resolvedContainerTop !== undefined ? { ...options, containerTop: resolvedContainerTop } : options);
+}
+
+export function attachApprovalAreaViewportFit(root: HTMLElement | null, options: ApprovalAreaViewportFitOptions = {}): () => void {
+  if (!root || typeof window === "undefined") return () => {};
+  const run = () => {
+    syncApprovalAreaViewportFit(root, options);
+  };
+  run();
+  const vv = window.visualViewport;
+  window.addEventListener("resize", run);
+  vv?.addEventListener?.("resize", run);
+  vv?.addEventListener?.("scroll", run);
+  let observer: ResizeObserver | null = null;
+  if (typeof ResizeObserver === "function") {
+    observer = new ResizeObserver(() => {
+      run();
+    });
+    const stage = root.parentElement;
+    if (stage) {
+      observer.observe(stage);
+      const queueContext = stage.querySelector?.(".composer-context");
+      if (queueContext) observer.observe(queueContext);
+    }
+    const composerArea = stage?.closest?.(".composer-area");
+    if (composerArea && composerArea !== stage) observer.observe(composerArea);
+  }
+  return () => {
+    window.removeEventListener("resize", run);
+    vv?.removeEventListener?.("resize", run);
+    vv?.removeEventListener?.("scroll", run);
+    observer?.disconnect();
+  };
+}
 
 /**
- * 预留给协调者统一在 `conversationPaneTypes.ts` / `WorkspaceRootApp.tsx` 接入的可选扩展回调与状态字段：
- * 全部声明为可选，确保未更新 `ConversationPaneProps` 时保持 100% 编译兼容。
+ * 按 6072e9be6 恢复（LP-0405）：旧位置 assets/harness/core/action-guards.js:1015；
+ * 为主/侧边底部停靠区与输入区构造集中式 action-guards 门禁快照与全套裁决结果（排除 W1 定时发送）。
  */
-export interface ConversationDockStageOptionalExtras {
-  readonly onPauseQueued?: (item: QueueDisplayItem) => void;
-  readonly onResumeQueued?: (item: QueueDisplayItem) => void;
-  readonly queueSendNowSupported?: boolean;
-  readonly onRecallLastQueuedMessage?: () => void;
-  readonly editingQueued?: boolean;
-  readonly onUndoQueuedEdit?: () => void;
-  readonly onPreviewAttachmentVideo?: (attachment: ComposerAttachmentRef) => void;
-  readonly onCopyImageNotice?: (message: string, isError?: boolean) => void;
-  readonly onClearAllQuotes?: () => void;
-  readonly onOpenSkillFile?: (path: string) => void;
-  readonly onOpenFileMention?: (path: string, options?: { readonly isDir?: boolean; readonly projectId?: string }) => void;
-  readonly onQuotaRefresh?: (options: { readonly manual: boolean; readonly verifyAccount: boolean }) => void;
-  readonly contextWindowInfo?: ContextWindowUsageInput | null;
-  readonly composerMetrics?: ComposerMetricsSnapshot | null;
-  readonly activeTurnDurationMs?: number | null;
-  readonly hasBackgroundTasks?: boolean;
+export function resolveDockStageActionGuards(input: {
+  readonly pane: ConversationPaneProps["pane"];
   readonly connected?: boolean;
   readonly deleting?: boolean;
+  readonly creating?: boolean;
+  readonly confirmedRunning?: boolean | "unknown" | null;
   readonly compacting?: boolean;
-  readonly canCompact?: boolean;
-  readonly compactionDisabled?: boolean;
-  readonly onTriggerCompaction?: () => void;
-  readonly onToggleGoalMode?: () => void;
-  readonly goalDisabledReason?: string;
-  readonly onPickImages?: () => void;
-  readonly sendMode?: "steer" | "queue";
-  readonly canSteerOnSend?: boolean;
-  readonly sendStatusText?: string;
-  readonly mobileScrollCollapsed?: boolean;
-  readonly hasProject?: boolean;
-  readonly loadingSkills?: boolean;
-  readonly permissionPendingMode?: string | null;
-  readonly permissionEffectiveMode?: string | null;
-  readonly supportedPermissionModes?: readonly string[] | null;
-  readonly allowBypassPermission?: boolean;
-  readonly sessionPermissionsSupported?: boolean;
-  readonly promptOptimizationDefaultSystemPrompt?: string;
-  readonly onSavePromptOptimizationSettings?: (settings: PromptOptimizationSettings) => void | Promise<void>;
+  readonly sending?: boolean;
+  readonly editingMessage?: boolean;
+  readonly editingQueued?: boolean;
+  readonly queuedEditState?: "starting" | "editing" | "" | null;
+  readonly permissionsSaving?: boolean;
+  readonly fastSaving?: boolean;
+  readonly quotaLimited?: boolean;
+  readonly instanceDisabled?: boolean;
+  readonly externalWriter?: boolean;
+  readonly sideExpiredMode?: boolean | string | null;
+  readonly pendingReceipts?: readonly { readonly kind?: string }[];
+  readonly goalMode?: boolean;
+  readonly hasDraft?: boolean;
+  readonly queuedCount?: number;
+}) {
+  const isSidePane = input.pane.paneKind === "side";
+  const hasRealPending = (input.pendingReceipts ?? []).some(item => item.kind !== "failed_recovery" && item.kind !== "instance_disabled");
+  const snapshot = buildComposerGuardSnapshot({
+    threadId: input.creating ? null : input.pane.threadId,
+    connected: input.connected !== false,
+    instanceEnabled: input.instanceDisabled !== true,
+    readOnly: input.pane.capabilities.readOnly || !input.pane.capabilities.canSend,
+    ownedElsewhere: input.externalWriter === true,
+    closed: Boolean(input.sideExpiredMode),
+    deleting: input.deleting === true,
+    creating: input.creating === true,
+    hasThread: !input.creating && Boolean(input.pane.threadId),
+    backend: input.pane.backend,
+    running: input.confirmedRunning === true,
+    compacting: input.compacting === true,
+    busySending: input.sending === true,
+    pendingReceipt: hasRealPending,
+    quotaLimited: input.quotaLimited === true,
+    hasQueuedMessages: (input.queuedCount ?? 0) > 0,
+    queuedCount: input.queuedCount ?? 0,
+    goalMode: input.goalMode === true,
+    scheduling: false,
+    scheduledAtMs: null,
+    editingMessage: input.editingMessage === true,
+    editingQueued: input.editingQueued === true,
+    editingQueuedLoading: input.queuedEditState === "starting",
+    isSideThread: isSidePane,
+    isTemporarySideThread: isSidePane && !input.pane.capabilities.canUseGoalAndSchedule,
+    // 按 6072e9be6 恢复（LP-0085 C2-0035）：旧位置 scripts/conversation-pane-dom.test.mjs:618-659；仅对临时侧边屏蔽目标模式，持久侧边放行。
+    supportsGoal: !(isSidePane && !input.pane.capabilities.canUseGoalAndSchedule) && input.pane.capabilities.canUseGoalAndSchedule,
+    supportsScheduled: false,
+    hasDraft: input.hasDraft !== false,
+    permissionsSaving: input.permissionsSaving === true,
+    fastSaving: input.fastSaving === true,
+  });
+  return evaluateComposerGuards(snapshot);
+}
+
+export interface RelatedOperationStatusBannersProps {
+  readonly banners?: readonly RelatedOperationBannerItem[] | null;
+  readonly onCheck?: (record: RelatedOperationRecord) => void | Promise<void>;
+  readonly onClear?: (record: RelatedOperationRecord) => void;
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0683）：旧位置 assets/harness/features/session/related.js:1265-1305（renderRelatedOperationStatus）。
+ * 在主会话输入区上方展示侧边会话创建/关闭待确认横幅，非终态仅允许「查回执」，仅终态 unknown 开放「已核对，解除锁定」。
+ */
+export function RelatedOperationStatusBanners({ banners, onCheck, onClear }: RelatedOperationStatusBannersProps) {
+  if (!banners || banners.length === 0) return null;
+  return (
+    <>
+      {banners.map(banner => (
+        <div
+          key={banner.key}
+          role="status"
+          data-role="related-operation-banner"
+          className="pending-banner mb-1.5 flex flex-wrap items-center gap-2 rounded-[10px] border border-line bg-control px-3 py-1.5 text-[12px] leading-[1.45] text-fg-secondary"
+        >
+          <span className="min-w-0 flex-1">{banner.text}</span>
+          <div className="flex shrink-0 items-center gap-1">
+            <Button
+              type="button"
+              variant="text"
+              size="sm"
+              compact
+              aria-label={banner.checkButton.ariaLabel}
+              disabled={banner.checkButton.disabled}
+              onClick={() => void onCheck?.(banner.record)}
+            >
+              {banner.checkButton.label}
+            </Button>
+            {banner.clearButton ? (
+              <Button
+                type="button"
+                variant="text"
+                size="sm"
+                compact
+                aria-label={banner.clearButton.ariaLabel}
+                disabled={banner.clearButton.disabled}
+                onClick={() => onClear?.(banner.record)}
+              >
+                {banner.clearButton.label}
+              </Button>
+            ) : null}
+          </div>
+        </div>
+      ))}
+    </>
+  );
+}
+
+function buildDockPromptComposerBaseProps(params: {
+  readonly props: ConversationPaneProps & Partial<ConversationDockStageOptionalExtras>;
+  readonly isSidePane: boolean;
+  readonly compactComposerForDock: boolean;
+  readonly dockGuards: ReturnType<typeof resolveDockStageActionGuards>;
+  readonly effectiveGoalDisabledReason: string;
+  readonly effectiveSlashItems: readonly SlashAutocompleteItem[];
+  readonly handleExecuteSlashCommand: (item: SlashAutocompleteItem) => void;
+  readonly hasActiveDock: boolean;
+  readonly dispatchDockEvent: (event: Parameters<typeof transitionApprovalDockMode>[1]) => void;
+  readonly onSubmitPrompt: (payload: PromptSubmitPayload) => void;
+  readonly onPreviewAttachmentImage: (attachment: ComposerAttachmentRef) => void;
+  readonly onJumpToQuoteSource?: (quote: TopQuoteCard) => void;
+}): Omit<ComponentProps<typeof PromptComposer>, "onPreviewAttachmentVideo" | "onPermissionOpenIntent" | "hasBackgroundTasks"> {
+  const {
+    props,
+    isSidePane,
+    compactComposerForDock,
+    dockGuards,
+    effectiveGoalDisabledReason,
+    effectiveSlashItems,
+    handleExecuteSlashCommand,
+    hasActiveDock,
+    dispatchDockEvent,
+    onSubmitPrompt,
+    onPreviewAttachmentImage,
+    onJumpToQuoteSource,
+  } = params;
+  const { pane } = props;
+  return {
+    paneId: pane.paneId,
+    isSidePane,
+    backend: pane.backend,
+    capabilities: pane.capabilities,
+    suppressTopContextBars: true,
+    text: props.composerText ?? "",
+    onTextChange: nextText => props.onComposerTextChange?.(nextText),
+    fileMentions: props.fileMentions,
+    skills: props.skills,
+    inlineQuotes: props.inlineQuotes,
+    quotes: props.quotes,
+    attachments: props.attachments,
+    stagedImageDowngradeNote: props.stagedImageDowngradeNote,
+    goalMode: props.goalMode,
+    scheduledAtMs: props.scheduledAtMs,
+    onRemoveFileMention: props.onRemoveFileMention,
+    onRemoveSkill: props.onRemoveSkill,
+    onRemoveInlineQuote: props.onRemoveInlineQuote,
+    onRemoveQuote: props.onRemoveQuote,
+    onClearAllQuotes: props.onClearAllQuotes,
+    onJumpToQuoteSource: onJumpToQuoteSource ?? props.onJumpToQuoteSource,
+    onRemoveAttachment: props.onRemoveAttachment,
+    onAddAttachments: props.onAddAttachments,
+    onPreviewAttachmentImage,
+    onCopyImageNotice: props.onCopyImageNotice,
+    onOpenSkillFile: props.onOpenSkillFile,
+    onOpenFileMention: props.onOpenFileMention,
+    onClearGoalMode: props.onClearGoalMode,
+    onClearScheduledAt: props.onClearScheduledAt,
+    onSetScheduledAt: props.onSetScheduledAt,
+    onEditorSnapshotSync: props.onEditorSnapshotSync,
+    editorHandleRef: props.composerEditorHandleRef,
+    models: props.models,
+    selectedModelId: props.selectedModelId,
+    onModelChange: props.onModelChange,
+    reasoningEffort: props.reasoningEffort,
+    onReasoningEffortChange: props.onReasoningEffortChange,
+    allowUltraEffort: props.allowUltraEffort,
+    permissionMode: props.permissionMode,
+    onPermissionModeChange: props.onPermissionModeChange,
+    permissionPendingMode: props.permissionPendingMode,
+    permissionEffectiveMode: props.permissionEffectiveMode,
+    permissionPendingReason: props.permissionPendingReason,
+    permissionCatalogError: props.permissionCatalogError,
+    supportedPermissionModes: props.supportedPermissionModes,
+    allowBypassPermission: props.allowBypassPermission,
+    sessionPermissionsSupported: props.sessionPermissionsSupported,
+    tokenUsage: props.tokenUsage,
+    contextWindowInfo: props.contextWindowInfo,
+    composerMetrics: props.composerMetrics,
+    activeTurnDurationMs: props.activeTurnDurationMs,
+    confirmedRunning: props.confirmedRunning,
+    pendingLaunchToken: props.pendingLaunchToken,
+    activeLaunchToken: props.activeLaunchToken,
+    hasStaleQueueOnly: props.hasStaleQueueOnly,
+    sending: props.sending,
+    sendShortcut: props.sendShortcut,
+    sendMode: props.sendMode,
+    canSteerOnSend: props.canSteerOnSend,
+    sendStatusText: props.sendStatusText,
+    compactForDock: compactComposerForDock,
+    mobileScrollCollapsed: props.mobileScrollCollapsed,
+    placeholder: props.composerPlaceholder,
+    connected: props.connected,
+    deleting: props.deleting,
+    compacting: props.compacting,
+    compactionInProgress: props.compactionInProgress,
+    compactionSendReason: props.compactionSendReason,
+    editingMessage: props.editingMessage,
+    editingQueued: props.editingQueued,
+    editingQueuedRecord: props.editingQueuedRecord,
+    queuedEditState: props.queuedEditState,
+    permissionsSaving: props.permissionsSaving,
+    fastSaving: props.fastSaving ?? props.fastMode?.loading === true,
+    quotaLimited: props.quotaLimited,
+    guards: dockGuards,
+    guardSnapshot: dockGuards.snapshot,
+    activeEditId: props.activeEditId,
+    pendingEditRequest: props.pendingEditRequest,
+    onUndoQueuedEdit: props.onUndoQueuedEdit,
+    onRecallLastQueuedMessage: props.onRecallLastQueuedMessage,
+    hasProject: props.hasProject,
+    loadingSkills: props.loadingSkills,
+    canCompact: props.canCompact,
+    compactionDisabled: props.compactionDisabled,
+    onTriggerCompaction: props.onTriggerCompaction,
+    onToggleGoalMode: props.onToggleGoalMode,
+    goalDisabledReason: effectiveGoalDisabledReason,
+    onPickImages: props.onPickImages,
+    onSubmit: onSubmitPrompt,
+    onStop: props.onStopRun,
+    onComposerFocusIntent: () => {
+      if (hasActiveDock) dispatchDockEvent("composer-focus");
+    },
+    createPromptEditor: props.createPromptEditor,
+    creating: props.creating,
+    projects: props.projects,
+    selectedProjectId: props.selectedProjectId,
+    onProjectChange: props.onProjectChange,
+    gitBranch: props.gitBranch,
+    instances: props.instances,
+    selectedInstanceId: props.selectedInstanceId,
+    onInstanceChange: props.onInstanceChange,
+    externalWriter: props.externalWriter,
+    externalWriterDescription: props.externalWriterDescription,
+    canReleaseExternalWriter: props.canReleaseExternalWriter,
+    externalWriterReleaseConfirmDescription: props.externalWriterReleaseConfirmDescription,
+    externalWriterButtonVariant: props.externalWriterButtonVariant,
+    semanticIds: props.pane.paneKind === "main",
+    externalWriterRetrying: props.externalWriterRetrying,
+    externalWriterReleasing: props.externalWriterReleasing,
+    onRetryExternalWriter: props.onRetryExternalWriter,
+    onReleaseExternalWriter: props.onReleaseExternalWriter,
+    sideExpiredMode: props.sideExpiredMode,
+    pendingReceipts: props.pendingReceipts,
+    instanceDisabled: props.instanceDisabled,
+    claudeGoalNotice: props.claudeGoalNotice,
+    onCheckPendingReceipt: props.onCheckPendingReceipt,
+    onManualConfirmPendingReceipt: props.onManualConfirmPendingReceipt,
+    onGiveUpPendingReceipt: props.onGiveUpPendingReceipt,
+    slashItems: effectiveSlashItems,
+    workspaceFiles: props.workspaceFiles,
+    loadingWorkspaceFiles: props.loadingWorkspaceFiles,
+    onSearchWorkspaceFiles: props.onSearchWorkspaceFiles,
+    onExecuteSlashCommand: handleExecuteSlashCommand,
+    onSelectSkillItem: props.onSelectSkillItem,
+    onSelectFileMentionItem: props.onSelectFileMentionItem,
+    scheduledMessages: props.scheduledMessages,
+    onEditScheduledMessage: props.onEditScheduledMessage,
+    onCancelScheduledMessage: props.onCancelScheduledMessage,
+    activeGoal: props.activeGoal,
+    onPauseGoal: props.onPauseGoal,
+    onResumeGoal: props.onResumeGoal,
+    onEditGoal: props.onEditGoal,
+    onCancelGoal: props.onCancelGoal,
+    promptOptimization: props.promptOptimization,
+    promptOptimizationDefaultSystemPrompt: props.promptOptimizationDefaultSystemPrompt,
+    onTriggerPromptOptimization: props.onTriggerPromptOptimization,
+    onCancelPromptOptimization: props.onCancelPromptOptimization,
+    onUndoPromptOptimization: props.onUndoPromptOptimization,
+    onUpdatePromptOptimizationSettings: props.onUpdatePromptOptimizationSettings,
+    onSavePromptOptimizationSettings: props.onSavePromptOptimizationSettings,
+    fastMode: props.fastMode,
+    onToggleFastMode: props.onToggleFastMode,
+    quotaSummary: props.quotaSummary as ExternalQuotaSummary | null | undefined,
+    onQuotaRefresh: props.onQuotaRefresh,
+  };
 }
 
 export interface ConversationDockStageProps {
@@ -73,6 +418,8 @@ export interface ConversationDockStageProps {
   readonly compactComposerForDock: boolean;
   readonly onSubmitPrompt: (payload: PromptSubmitPayload) => void;
   readonly onPreviewAttachmentImage: (attachment: ComposerAttachmentRef) => void;
+  readonly onPreviewAttachmentVideo?: (attachment: ComposerAttachmentRef) => void;
+  readonly onJumpToQuoteSource?: (quote: TopQuoteCard) => void;
 }
 
 /**
@@ -94,21 +441,78 @@ export function ConversationDockStage({
   compactComposerForDock,
   onSubmitPrompt,
   onPreviewAttachmentImage,
+  onPreviewAttachmentVideo,
+  onJumpToQuoteSource,
 }: ConversationDockStageProps) {
   const { pane } = props;
   const isSidePane = pane.paneKind === "side";
   const queuedItems = (props.queuedMessages ?? []) as readonly QueueDisplayItem[];
   const scheduledItems = props.scheduledMessages ?? [];
-  const showRecovery = Boolean(
-    props.queuedEditRecovery && props.queuedEditRecovery.editState !== "committed" && props.queuedEditRecovery.editState !== "canceled",
-  );
+  // 按 6072e9be6 恢复（LP-0647）：旧位置 assets/harness/features/queue/queued-edit-recovery.js:231-232
+  // editState 为 committed 或 canceled 时不隐藏恢复横幅，继续展示已完成编辑核对提醒。
+  const showRecovery = Boolean(props.queuedEditRecovery);
   const hasComposerContextContent = queuedItems.length > 0 || showRecovery || scheduledItems.length > 0 || Boolean(props.activeGoal);
-  const hasQuestions = pane.capabilities.canApprove && effectiveQuestions.length > 0;
-  // 对齐 6072e9be6 approval-deck-render.js：仅当问答层与排队/目标/定时消息栏同时存在时才启用 .is-qa-overlap 叠压与浮层阴影
-  const isQaOverlap = hasQuestions && hasComposerContextContent;
+  const approvalReadOnly = pane.capabilities.readOnly || !pane.capabilities.canApprove;
+  // 用户要求问答与审核弹窗迁移至底部文档流避免遮挡正文，且问答（展开与收起）叠在消息队列上方、审核避让消息队列；（LP-0467 按 6072e9be6 恢复）
+  const hasQuestionLayer = effectiveQuestions.length > 0 || effectiveElicitations.length > 0;
+  // 对齐 6072e9be6 approval-deck-render.js：仅当问答/表单层与排队/目标/定时消息栏同时存在时才启用 .is-qa-overlap 叠压与浮层阴影
+  const isQaOverlap = hasQuestionLayer && hasComposerContextContent;
   const isApprovalCollapsed = currentDockMode !== "card";
-  const waitingForForm = effectiveQuestions.length > 0 || effectiveElicitations.length > 0;
-  const composerDisabled = Boolean(props.deleting || props.connected === false || pane.capabilities.readOnly || !pane.capabilities.canSend);
+  // 用户要求普通消息不能被原生当成问答答案；表单等待期间仍可编辑、删除和排序队列。（LP-0645 按 6072e9be6 恢复）
+  const waitingForForm = effectiveElicitations.some(item => item.method === "item/tool/requestUserInput");
+  const hasQueueRegion = queuedItems.length > 0 || showRecovery;
+  // 按 6072e9be6 恢复（LP-0405）：主/侧边底部停靠区统一经 core/action-guards.js::evaluateComposerGuards 推导门禁状态并透传至 PromptComposer。
+  const dockGuards = resolveDockStageActionGuards({
+    pane,
+    connected: props.connected,
+    deleting: props.deleting,
+    creating: props.creating,
+    confirmedRunning: props.confirmedRunning,
+    compacting: props.compacting,
+    sending: props.sending,
+    editingMessage: props.editingMessage,
+    editingQueued: props.editingQueued,
+    queuedEditState: props.queuedEditState,
+    permissionsSaving: props.permissionsSaving,
+    fastSaving: props.fastSaving ?? props.fastMode?.loading === true,
+    quotaLimited: props.quotaLimited,
+    instanceDisabled: props.instanceDisabled,
+    externalWriter: props.externalWriter,
+    sideExpiredMode: props.sideExpiredMode,
+    pendingReceipts: props.pendingReceipts,
+    goalMode: props.goalMode,
+    queuedCount: queuedItems.length,
+  });
+  // 按 6072e9be6 恢复（LP-0488）：旧位置 assets/harness/features/composer/composer.js:86-165；
+  // deleting 与 instanceDisabled 同步进入同源门禁禁用，目标禁用原因回落 dockGuards.startGoal.reason。
+  const composerDisabled = Boolean(
+    props.deleting || props.instanceDisabled || props.connected === false || pane.capabilities.readOnly || !pane.capabilities.canSend,
+  );
+  const effectiveGoalDisabledReason = props.goalDisabledReason || (!dockGuards.startGoal.allowed ? dockGuards.startGoal.reason : "");
+  const approvalAreaRef = useRef<HTMLDivElement | null>(null);
+  const { effectiveSlashItems, handleExecuteSlashCommand } = useDockSlashCommands(props, isSidePane, composerDisabled, effectiveGoalDisabledReason);
+  const promptComposerBaseProps = buildDockPromptComposerBaseProps({
+    props,
+    isSidePane,
+    compactComposerForDock,
+    dockGuards,
+    effectiveGoalDisabledReason,
+    effectiveSlashItems,
+    handleExecuteSlashCommand,
+    hasActiveDock,
+    dispatchDockEvent,
+    onSubmitPrompt,
+    onPreviewAttachmentImage,
+    onJumpToQuoteSource,
+  });
+
+  useEffect(() => {
+    if (!hasActiveDock) {
+      if (approvalAreaRef.current) syncApprovalAreaViewportFit(approvalAreaRef.current, { clearWhenEmpty: true });
+      return;
+    }
+    return attachApprovalAreaViewportFit(approvalAreaRef.current, { clearWhenEmpty: true });
+  }, [hasActiveDock, isQaOverlap, isApprovalCollapsed, hasComposerContextContent, queuedItems.length]);
 
   return (
     <div
@@ -119,24 +523,49 @@ export function ConversationDockStage({
       )}
     >
       <div className="flex w-full min-w-0 flex-col">
+        {/* 按 6072e9be6 恢复（LP-0549）：旧位置 assets/harness/features/conversation/compaction.js:180-239；透传 online、canReload、isClaude 与 nativeCommands。 */}
         <CompactionStatusBanner
           compaction={props.compactionState}
           showInProgressBanner={props.showCompactionInProgressBanner}
+          online={props.compactionOnline ?? props.connected ?? true}
+          canReload={props.compactionCanReload ?? Boolean(pane.threadId)}
+          isClaude={props.compactionIsClaude ?? pane.backend === "claude"}
+          nativeCommands={props.compactionNativeCommands}
           onCheckReceipt={props.onCheckCompactionReceipt}
           onReload={props.onReloadCompaction}
           onManualUnlock={props.onManualUnlockCompaction}
         />
 
-        {/* Q-01 + Q-06：.composer-dock-stage 承载 .approval-area 与统一 .composer-context，问答态有队列时启用 Grid 1/1 叠压 */}
+        {/* 按 6072e9be6 恢复（LP-0138 尾项）：旧位置 assets/harness/features/claude-notices.js:31-53 */}
+        <ClaudeGoalNoticeBanner notice={props.claudeGoalNotice} />
+
+        {/* 按 6072e9be6 恢复（LP-0598）：旧位置 assets/harness/features/goal/composer-submission.js:238-346 */}
+        {props.goalComposerRecovery?.model ? <GoalComposerRecoveryBanner {...props.goalComposerRecovery} /> : null}
+
+        {/* 按 6072e9be6 恢复（LP-0683）：旧位置 assets/harness/features/session/related.js:1265-1305 */}
+        <RelatedOperationStatusBanners
+          banners={props.relatedOperationBanners}
+          onCheck={props.onCheckRelatedOperation}
+          onClear={props.onClearRelatedOperation}
+        />
+
+        {/* Q-01 + Q-06 + LP-0241：.composer-dock-stage 承载 .approval-area 与统一 .composer-context，同步 has-active-approval / is-qa-overlap / is-approval-collapsed */}
         <div
           className={cn(
             "composer-dock-stage relative flex min-w-0 flex-col",
+            hasActiveDock && "has-active-approval",
             isQaOverlap && "is-qa-overlap",
-            isQaOverlap && isApprovalCollapsed && "is-approval-collapsed",
+            hasActiveDock && isApprovalCollapsed && "is-approval-collapsed",
           )}
         >
-          {pane.capabilities.canApprove && hasActiveDock ? (
-            <div aria-live="polite" aria-label="待处理审批与问答" className="approval-area relative z-[6] min-w-0">
+          {/* 按 6072e9be6 恢复（LP-0452、LP-0455、LP-0241）：透传异步问答查回执/解锁回调、backendOnline、合并只读审批态及 has-active-question 标记 */}
+          {hasActiveDock ? (
+            <div
+              ref={approvalAreaRef}
+              aria-live="polite"
+              aria-label="待处理审批与问答"
+              className={cn("approval-area relative z-[6] min-w-0", hasQuestionLayer && "has-active-question")}
+            >
               <ApprovalDock
                 approvals={effectiveApprovals}
                 questions={effectiveQuestions}
@@ -148,197 +577,36 @@ export function ConversationDockStage({
                 onSubmitQuestion={props.onSubmitQuestion}
                 onSkipQuestion={props.onSkipQuestion}
                 onCancelQuestion={props.onCancelQuestion}
+                onCheckAsyncReceipt={props.onCheckAsyncReceipt}
+                onUnlockAsyncReceipt={props.onUnlockAsyncReceipt}
                 onSubmitElicitation={props.onSubmitElicitation}
+                onCheckBlockingStatus={props.onCheckBlockingStatus}
                 isMobileViewport={props.isMobileViewport}
-                readOnly={pane.capabilities.readOnly}
+                readOnly={approvalReadOnly}
+                backendOnline={props.connected !== false}
               />
             </div>
           ) : null}
 
           {hasComposerContextContent ? (
-            <div
-              data-role="composer-context"
-              className="composer-context mx-[12px] -mb-[1px] flex max-h-[min(32dvh,260px)] flex-col overflow-hidden rounded-t-[14px] rounded-b-none border border-b-0 border-line bg-control max-[760px]:mx-[8px]"
-            >
-              <QueueSection
-                items={queuedItems}
-                backend={pane.backend}
-                supportsRemoteQueue={props.supportsRemoteQueue}
-                supportsQueueSendNow={props.queueSendNowSupported}
-                active={props.confirmedRunning === true}
-                compacting={props.compacting}
-                waitingForForm={waitingForForm}
-                readOnly={pane.capabilities.readOnly}
-                busy={props.queueBusy}
-                recovery={props.queuedEditRecovery}
-                onReorderQueued={props.onReorderQueued}
-                onEditQueued={props.onEditQueued}
-                onSteerQueued={props.onSteerQueued}
-                onPauseQueued={props.onPauseQueued}
-                onResumeQueued={props.onResumeQueued}
-                onDeleteQueued={props.onDeleteQueued}
-                onCheckQueuedEdit={props.onCheckQueuedEdit}
-                onCopyRecoveryDraft={props.onCopyRecoveryDraft}
-                onResumeQueuedEdit={props.onResumeQueuedEdit}
-                onDismissQueuedEdit={props.onDismissQueuedEdit}
-                onManualUnlockQueuedEdit={props.onManualUnlockQueuedEdit}
-              />
-
-              <ScheduledMessagesListBar
-                items={scheduledItems}
-                disabled={composerDisabled}
-                embedded
-                onEditScheduled={props.onEditScheduledMessage}
-                onCancelScheduled={props.onCancelScheduledMessage}
-              />
-
-              <GoalStatusBar
-                goal={props.activeGoal}
-                disabled={composerDisabled}
-                embedded
-                onPause={props.onPauseGoal}
-                onResume={props.onResumeGoal}
-                onEdit={props.onEditGoal}
-                onCancel={props.onCancelGoal}
-              />
-            </div>
+            <DockComposerContextBar
+              props={props}
+              queuedItems={queuedItems}
+              scheduledItems={scheduledItems}
+              hasQueueRegion={hasQueueRegion}
+              waitingForForm={waitingForForm}
+              composerDisabled={composerDisabled}
+            />
           ) : null}
         </div>
 
-        {pane.capabilities.canSend ? (
+        {/* 按 6072e9be6 恢复（LP-0085）：旧位置 scripts/conversation-pane-dom.test.mjs:745；sideExpiredMode 过期只读态与 externalWriter 态仍挂载 PromptComposer 渲染 [data-role="side-expired-banner"] 等替代横幅。 */}
+        {pane.capabilities.canSend || Boolean(props.sideExpiredMode) || props.externalWriter === true ? (
           <PromptComposer
-            paneId={pane.paneId}
-            isSidePane={isSidePane}
-            backend={pane.backend}
-            capabilities={pane.capabilities}
-            suppressTopContextBars
-            text={props.composerText ?? ""}
-            onTextChange={nextText => props.onComposerTextChange?.(nextText)}
-            fileMentions={props.fileMentions}
-            skills={props.skills}
-            inlineQuotes={props.inlineQuotes}
-            quotes={props.quotes}
-            attachments={props.attachments}
-            stagedImageDowngradeNote={props.stagedImageDowngradeNote}
-            goalMode={props.goalMode}
-            scheduledAtMs={props.scheduledAtMs}
-            onRemoveFileMention={props.onRemoveFileMention}
-            onRemoveSkill={props.onRemoveSkill}
-            onRemoveInlineQuote={props.onRemoveInlineQuote}
-            onRemoveQuote={props.onRemoveQuote}
-            onClearAllQuotes={props.onClearAllQuotes}
-            onJumpToQuoteSource={props.onJumpToQuoteSource}
-            onRemoveAttachment={props.onRemoveAttachment}
-            onAddAttachments={props.onAddAttachments}
-            onPreviewAttachmentImage={onPreviewAttachmentImage}
-            onPreviewAttachmentVideo={props.onPreviewAttachmentVideo}
-            onCopyImageNotice={props.onCopyImageNotice}
-            onOpenSkillFile={props.onOpenSkillFile}
-            onOpenFileMention={props.onOpenFileMention}
-            onClearGoalMode={props.onClearGoalMode}
-            onClearScheduledAt={props.onClearScheduledAt}
-            onSetScheduledAt={props.onSetScheduledAt}
-            onEditorSnapshotSync={props.onEditorSnapshotSync}
-            editorHandleRef={props.composerEditorHandleRef}
-            models={props.models}
-            selectedModelId={props.selectedModelId}
-            onModelChange={props.onModelChange}
-            reasoningEffort={props.reasoningEffort}
-            onReasoningEffortChange={props.onReasoningEffortChange}
-            allowUltraEffort={props.allowUltraEffort}
-            permissionMode={props.permissionMode}
-            onPermissionModeChange={props.onPermissionModeChange}
-            permissionPendingMode={props.permissionPendingMode}
-            permissionEffectiveMode={props.permissionEffectiveMode}
-            supportedPermissionModes={props.supportedPermissionModes}
-            allowBypassPermission={props.allowBypassPermission}
-            sessionPermissionsSupported={props.sessionPermissionsSupported}
-            tokenUsage={props.tokenUsage}
-            contextWindowInfo={props.contextWindowInfo}
-            composerMetrics={props.composerMetrics}
-            activeTurnDurationMs={props.activeTurnDurationMs}
-            confirmedRunning={props.confirmedRunning}
-            pendingLaunchToken={props.pendingLaunchToken}
-            activeLaunchToken={props.activeLaunchToken}
-            hasStaleQueueOnly={props.hasStaleQueueOnly}
-            sending={props.sending}
-            sendShortcut={props.sendShortcut}
-            sendMode={props.sendMode}
-            canSteerOnSend={props.canSteerOnSend}
-            sendStatusText={props.sendStatusText}
-            compactForDock={compactComposerForDock}
-            mobileScrollCollapsed={props.mobileScrollCollapsed}
-            placeholder={props.composerPlaceholder}
-            connected={props.connected}
-            deleting={props.deleting}
-            compacting={props.compacting}
-            editingQueued={props.editingQueued}
-            onUndoQueuedEdit={props.onUndoQueuedEdit}
-            onRecallLastQueuedMessage={props.onRecallLastQueuedMessage}
-            hasBackgroundTasks={props.hasBackgroundTasks}
-            hasProject={props.hasProject}
-            loadingSkills={props.loadingSkills}
-            canCompact={props.canCompact}
-            compactionDisabled={props.compactionDisabled}
-            onTriggerCompaction={props.onTriggerCompaction}
-            onToggleGoalMode={props.onToggleGoalMode}
-            goalDisabledReason={props.goalDisabledReason}
-            onPickImages={props.onPickImages}
-            onSubmit={onSubmitPrompt}
-            onStop={props.onStopRun}
-            onComposerFocusIntent={() => {
-              if (hasActiveDock) dispatchDockEvent("composer-focus");
-            }}
-            createPromptEditor={props.createPromptEditor}
-            creating={props.creating}
-            projects={props.projects}
-            selectedProjectId={props.selectedProjectId}
-            onProjectChange={props.onProjectChange}
-            gitBranch={props.gitBranch}
-            instances={props.instances}
-            selectedInstanceId={props.selectedInstanceId}
-            onInstanceChange={props.onInstanceChange}
-            externalWriter={props.externalWriter}
-            externalWriterDescription={props.externalWriterDescription}
-            canReleaseExternalWriter={props.canReleaseExternalWriter}
-            externalWriterReleaseConfirmDescription={props.externalWriterReleaseConfirmDescription}
-            externalWriterButtonVariant={props.externalWriterButtonVariant}
-            semanticIds={props.pane.paneKind === "main"}
-            externalWriterRetrying={props.externalWriterRetrying}
-            externalWriterReleasing={props.externalWriterReleasing}
-            onRetryExternalWriter={props.onRetryExternalWriter}
-            onReleaseExternalWriter={props.onReleaseExternalWriter}
-            sideExpiredMode={props.sideExpiredMode}
-            pendingReceipts={props.pendingReceipts}
-            onCheckPendingReceipt={props.onCheckPendingReceipt}
-            onManualConfirmPendingReceipt={props.onManualConfirmPendingReceipt}
-            onGiveUpPendingReceipt={props.onGiveUpPendingReceipt}
-            slashItems={props.slashItems}
-            workspaceFiles={props.workspaceFiles}
-            loadingWorkspaceFiles={props.loadingWorkspaceFiles}
-            onSearchWorkspaceFiles={props.onSearchWorkspaceFiles}
-            onExecuteSlashCommand={props.onExecuteSlashCommand}
-            onSelectSkillItem={props.onSelectSkillItem}
-            onSelectFileMentionItem={props.onSelectFileMentionItem}
-            scheduledMessages={props.scheduledMessages}
-            onEditScheduledMessage={props.onEditScheduledMessage}
-            onCancelScheduledMessage={props.onCancelScheduledMessage}
-            activeGoal={props.activeGoal}
-            onPauseGoal={props.onPauseGoal}
-            onResumeGoal={props.onResumeGoal}
-            onEditGoal={props.onEditGoal}
-            onCancelGoal={props.onCancelGoal}
-            promptOptimization={props.promptOptimization}
-            promptOptimizationDefaultSystemPrompt={props.promptOptimizationDefaultSystemPrompt}
-            onTriggerPromptOptimization={props.onTriggerPromptOptimization}
-            onCancelPromptOptimization={props.onCancelPromptOptimization}
-            onUndoPromptOptimization={props.onUndoPromptOptimization}
-            onUpdatePromptOptimizationSettings={props.onUpdatePromptOptimizationSettings}
-            onSavePromptOptimizationSettings={props.onSavePromptOptimizationSettings}
-            fastMode={props.fastMode}
-            onToggleFastMode={props.onToggleFastMode}
-            quotaSummary={props.quotaSummary as ExternalQuotaSummary | null | undefined}
-            onQuotaRefresh={props.onQuotaRefresh}
+            {...promptComposerBaseProps}
+            onPreviewAttachmentVideo={props.onPreviewAttachmentVideo ?? onPreviewAttachmentVideo}
+            onPermissionOpenIntent={props.onPermissionOpenIntent}
+            hasBackgroundTasks={resolveDockHasBackgroundTasks(props)}
           />
         ) : null}
       </div>

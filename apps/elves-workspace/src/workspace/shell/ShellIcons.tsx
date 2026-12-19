@@ -1,4 +1,4 @@
-import { Icon, Spinner, Tooltip, cn } from "@elves/ui";
+import { Icon, type IconName, Spinner, Tooltip, cn } from "@elves/ui";
 import type { ReactNode } from "react";
 import type { ResolvedSessionStatus } from "./shellModel";
 
@@ -12,16 +12,27 @@ interface SimpleIconProps {
   readonly className?: string;
 }
 
-export function ChatNavIcon({ size = 20, className }: SimpleIconProps) {
-  return <Icon name="chat" size={size} className={className} />;
+function createSimpleIcon(name: IconName, defaultSize: number | string, strokeWidth?: number) {
+  return function ShellIcon({ size = defaultSize, className }: SimpleIconProps) {
+    return <Icon name={name} size={size} strokeWidth={strokeWidth} className={className} />;
+  };
 }
 
-export function LogoutNavIcon({ size = 16, className }: SimpleIconProps) {
-  return <Icon name="logout" size={size} className={className} />;
+export const ChatNavIcon = createSimpleIcon("chat", 20);
+export const LogoutNavIcon = createSimpleIcon("logout", 16);
+export const AllSessionsFilterIcon = createSimpleIcon("allSessions", 14);
+export const RecentViewIcon = createSimpleIcon("recent", 15, 1.5);
+export const FolderClosedIcon = createSimpleIcon("folderClosed", 15);
+export const EraserIcon = createSimpleIcon("eraser", 14);
+export const SlidersHorizontalIcon = createSimpleIcon("slidersHorizontal", 14);
+export const RemoveFromGroupIcon = createSimpleIcon("removeFromGroup", 14);
+
+export function SortOrderIcon({ size = 14, className }: SimpleIconProps) {
+  return <Icon name="sortOrder" size={size} className={className} />;
 }
 
-export function AllSessionsFilterIcon({ size = 14, className }: SimpleIconProps) {
-  return <Icon name="allSessions" size={size} className={className} />;
+export function SortStatusIcon({ size = 14, className }: SimpleIconProps) {
+  return <Icon name="sortStatus" size={size} className={className} />;
 }
 
 export interface InstanceBackendIconProps {
@@ -106,34 +117,6 @@ export function SessionStatusIndicator({ status, className }: SessionStatusIndic
       </span>
     </Tooltip>
   );
-}
-
-export function RecentViewIcon({ size = 15, className }: SimpleIconProps) {
-  return <Icon name="recent" size={size} strokeWidth={1.5} className={className} />;
-}
-
-export function FolderClosedIcon({ size = 15, className }: SimpleIconProps) {
-  return <Icon name="folderClosed" size={size} className={className} />;
-}
-
-export function EraserIcon({ size = 14, className }: SimpleIconProps) {
-  return <Icon name="eraser" size={size} className={className} />;
-}
-
-export function SlidersHorizontalIcon({ size = 14, className }: SimpleIconProps) {
-  return <Icon name="slidersHorizontal" size={size} className={className} />;
-}
-
-export function SortOrderIcon({ size = 14, className }: SimpleIconProps) {
-  return <Icon name="sortOrder" size={size} className={className} />;
-}
-
-export function SortStatusIcon({ size = 14, className }: SimpleIconProps) {
-  return <Icon name="sortStatus" size={size} className={className} />;
-}
-
-export function RemoveFromGroupIcon({ size = 14, className }: SimpleIconProps) {
-  return <Icon name="removeFromGroup" size={size} className={className} />;
 }
 
 /** OPT-017：对称“标记为已读”图标，与 MarkUnreadIcon 同圆心外轮廓零跳变。 */

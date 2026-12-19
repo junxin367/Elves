@@ -149,6 +149,8 @@ async function startMockHarnessServer() {
     claudeModels: null,
     rejectApiSave: false,
     sharedEpoch: "shared-e2e",
+    sharedRevision: 1,
+    sharedInstanceRevision: 1,
     modelReads: [],
     contextProbe: false,
     metricsReads: [],
@@ -211,7 +213,26 @@ async function startMockHarnessServer() {
   let port = 0;
 
   const pushEvent = event => {
-    const text = JSON.stringify(event);
+    let payload = event;
+    if (event?.method === "remote/settingsChanged" && event.params?.kind === "instance") {
+      const eventEpoch = event.params.epoch;
+      if (!eventEpoch || eventEpoch === state.sharedEpoch) {
+        const nextRev =
+          typeof event.params.instanceRevision === "number"
+            ? Math.max(state.sharedInstanceRevision + 1, event.params.instanceRevision)
+            : state.sharedInstanceRevision + 1;
+        state.sharedInstanceRevision = nextRev;
+        payload = {
+          ...event,
+          params: {
+            ...event.params,
+            epoch: eventEpoch || state.sharedEpoch,
+            instanceRevision: nextRev,
+          },
+        };
+      }
+    }
+    const text = JSON.stringify(payload);
     for (const client of wsClients) client.sendText(text);
   };
 
@@ -297,21 +318,38 @@ async function startMockHarnessServer() {
       return { status: 200, data: { tasks: [], records: [] } };
     }
     if (pathname === "/api/settings/shared") {
-      if (body.patch?.sessionInstances) state.displayedInstances = body.patch.sessionInstances;
+      const patch = body.patch && typeof body.patch === "object" ? body.patch : null;
+      if (patch) {
+        if (patch.sessionInstances !== undefined) state.displayedInstances = patch.sessionInstances;
+        state.sharedRevision += 1;
+      }
       return {
         status: 200,
         data: {
           ok: true,
           snapshot: {
-            revision: 1,
+            revision: state.sharedRevision,
             epoch: state.sharedEpoch,
-            instanceRevision: 1,
+            instanceRevision: state.sharedInstanceRevision,
+            stored: { sessionInstances: state.displayedInstances },
             settings: {
+              sessionTypes: { codex: true, claude: true, antigravity: false },
               sessionInstances: state.displayedInstances,
+              sessionFilter: "all",
               conversationWidth: 950,
               projectThreadLimit: 10,
               sendShortcut: "enter",
-              sessionSendMode: "direct",
+              sessionSendMode: "queue",
+              sidebar: {
+                mode: null,
+                chats: null,
+                projects: null,
+                pinned: null,
+                showPinned: false,
+                prioritySort: "default",
+              },
+              newChat: {},
+              notifications: { enabled: false, approval: true, question: true, completed: true, failed: false },
               conversationNaming: {
                 enabled: true,
                 instanceId: "codex:local",
@@ -472,6 +510,9 @@ async function startMockHarnessServer() {
           serviceConnected: !state.agyOnly,
           sharedSettings: handleReadApi("/api/settings/shared").data.snapshot,
           readOnly: state.readOnly,
+          allowApprovals: !state.readOnly,
+          claudeAllowApprovals: !state.readOnly,
+          antigravityAllowApprovals: !state.readOnly,
           serverVersion: "1.9.0-e2e",
           appVersion: "1.9.0-e2e",
           device: { id: isDesktop ? "dev-desktop-local" : "dev-remote-web", createdAtMs: 1734000000000 },
@@ -547,6 +588,14 @@ async function startMockHarnessServer() {
       }
       if (pathname === "/api/settings/instance") {
         const record = buildInstanceSettingsRecord(body.instanceId, body.section);
+        if (Array.isArray(record.models)) {
+          record.models = record.models.map(item => ({
+            model: item.model || item.id,
+            displayName: item.displayName || item.label || item.model || item.id,
+            ...(item.description != null ? { description: item.description } : {}),
+            ...(item.hiddenByInstance != null ? { hiddenByInstance: item.hiddenByInstance } : {}),
+          }));
+        }
         if (state.apiModels && body.instanceId === "codex:local" && record.connection) {
           record.connection.mode = "api";
           record.models = state.apiModels;
@@ -1716,13 +1765,13 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
         })()`);
         await waitFor(
           ctx.cdp,
-          `Array.from(document.querySelectorAll('[role="alertdialog"] button, [role="dialog"] button')).some(b => b.textContent?.trim() === "退出登录")`,
+          `Array.from(document.querySelectorAll('[role="alertdialog"] button, [role="dialog"] button')).some(b => b.textContent?.trim() === "退出")`,
           { label: "弹出退出确认弹窗", mock },
         );
         await new Promise(r => setTimeout(r, 260));
         const confirmClickInfo = await ctx.cdp.eval(`(() => {
           const btns = Array.from(document.querySelectorAll('[role="alertdialog"] button, [role="dialog"] button'));
-          const btn = btns.find(b => b.textContent?.trim() === "退出登录");
+          const btn = btns.find(b => b.textContent?.trim() === "退出");
           if (!btn) return null;
           const r = btn.getBoundingClientRect();
           const cx = r.left + r.width / 2;

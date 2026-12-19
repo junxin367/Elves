@@ -40,6 +40,32 @@ function defaultNow(): number {
   return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
 }
 
+interface FenceTrackerState {
+  marker: string;
+  len: number;
+}
+
+const FENCE_LINE_RE = /^(`{3,}|~{3,})(.*)$/u;
+
+/** 推进单行围栏代码块开关状态；返回该行是否匹配围栏开/闭标记。 */
+function stepFenceTrackerState(trimmedLine: string, state: FenceTrackerState): boolean {
+  const fenceMatch = FENCE_LINE_RE.exec(trimmedLine);
+  if (!fenceMatch) return false;
+  const marker = fenceMatch[1]![0]!;
+  const len = fenceMatch[1]!.length;
+  const info = fenceMatch[2] ?? "";
+  if (!state.marker) {
+    if (!(marker === "`" && info.includes("`"))) {
+      state.marker = marker;
+      state.len = len;
+    }
+  } else if (marker === state.marker && len >= state.len && !info.trim()) {
+    state.marker = "";
+    state.len = 0;
+  }
+  return true;
+}
+
 /**
  * 窄范围引用式链接定义嗅探（mayDefine）：
  * 仅扫描围栏代码块之外、位于行首 0~3 空格处的 `[label]:` 候选行，避免代码内 `if seen[key]:` 误伤；
@@ -47,31 +73,12 @@ function defaultNow(): number {
  */
 export function mayDefineLinkReference(segment: string): boolean {
   if (!segment || !segment.includes("]:")) return false;
-  let openMarker = "";
-  let openLen = 0;
+  const fence: FenceTrackerState = { marker: "", len: 0 };
   const lines = segment.split("\n");
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? "";
-    const trimmed = line.trimStart();
-    const fenceMatch = /^(`{3,}|~{3,})(.*)$/u.exec(trimmed);
-    if (fenceMatch) {
-      const m = fenceMatch[1]![0]!;
-      const len = fenceMatch[1]!.length;
-      const info = fenceMatch[2] ?? "";
-      if (!openMarker) {
-        if (!(m === "`" && info.includes("`"))) {
-          openMarker = m;
-          openLen = len;
-        }
-        continue;
-      }
-      if (m === openMarker && len >= openLen && !info.trim()) {
-        openMarker = "";
-        openLen = 0;
-      }
-      continue;
-    }
-    if (openMarker) continue;
+    if (stepFenceTrackerState(line.trimStart(), fence)) continue;
+    if (fence.marker) continue;
     if (LINK_DEF_LINE_RE.test(line)) return true;
   }
   return false;
@@ -98,34 +105,18 @@ function tailNeedsStreamingRepair(tail: string): boolean {
  * 校验前缀切片是否满足 Invariant 1（围栏与行内反引号归零）与 Invariant 5（无未闭合跨行 HTML 标签/注释）。
  */
 function isPrefixCodeAndHtmlClosed(slice: string): boolean {
-  let openMarker = "";
-  let openLen = 0;
+  const fence: FenceTrackerState = { marker: "", len: 0 };
   let inlineCodeLen = 0;
 
   const lines = slice.split("\n");
   for (let idx = 0; idx < lines.length; idx++) {
     const rawLine = lines[idx] ?? "";
-    const wasFenced = openMarker !== "";
-    const trimmed = rawLine.trimStart();
-    const fenceMatch = /^(`{3,}|~{3,})(.*)$/u.exec(trimmed);
-    if (fenceMatch) {
-      const m = fenceMatch[1]![0]!;
-      const len = fenceMatch[1]!.length;
-      const info = fenceMatch[2] ?? "";
-      if (!openMarker) {
-        if (!(m === "`" && info.includes("`"))) {
-          openMarker = m;
-          openLen = len;
-        }
-      } else if (m === openMarker && len >= openLen && !info.trim()) {
-        openMarker = "";
-        openLen = 0;
-      }
-    }
-    if ((!wasFenced && openMarker !== "") || (openMarker === "" && !rawLine.trim())) {
+    const wasFenced = fence.marker !== "";
+    stepFenceTrackerState(rawLine.trimStart(), fence);
+    if ((!wasFenced && fence.marker !== "") || (fence.marker === "" && !rawLine.trim())) {
       inlineCodeLen = 0;
     }
-    if (!wasFenced && openMarker === "") {
+    if (!wasFenced && fence.marker === "") {
       let i = rawLine.indexOf("`");
       while (i >= 0) {
         let slashes = 0;
@@ -146,7 +137,7 @@ function isPrefixCodeAndHtmlClosed(slice: string): boolean {
       }
     }
   }
-  if (openMarker !== "" || inlineCodeLen !== 0) return false;
+  if (fence.marker !== "" || inlineCodeLen !== 0) return false;
 
   // Invariant 5：无未闭合跨行 HTML 标签/注释（<details>/<pre>/<script>/<style>/<textarea>/<!--/<?/<![CDATA[）
   if (slice.includes("<")) {
@@ -271,8 +262,7 @@ function buildBlockFromMarkedToken(
  */
 function findSafeLongChunkSplit(text: string, startOffset: number, targetEnd: number): number {
   if (targetEnd >= text.length) return text.length;
-  let openMarker = "";
-  let openLen = 0;
+  const fence: FenceTrackerState = { marker: "", len: 0 };
   let pos = startOffset;
   let lastSafe = -1;
   let prevWasBlank = false;
@@ -282,24 +272,10 @@ function findSafeLongChunkSplit(text: string, startOffset: number, targetEnd: nu
     const hasNl = nl >= 0;
     const lineEnd = hasNl ? nl : text.length;
     const line = text.slice(pos, lineEnd);
-    const trimmed = line.trimStart();
 
-    const fenceMatch = /^(`{3,}|~{3,})(.*)$/u.exec(trimmed);
-    if (fenceMatch) {
-      const m = fenceMatch[1]![0]!;
-      const len = fenceMatch[1]!.length;
-      const info = fenceMatch[2] ?? "";
-      if (!openMarker) {
-        if (!(m === "`" && info.includes("`"))) {
-          openMarker = m;
-          openLen = len;
-        }
-      } else if (m === openMarker && len >= openLen && !info.trim()) {
-        openMarker = "";
-        openLen = 0;
-      }
+    if (stepFenceTrackerState(line.trimStart(), fence)) {
       prevWasBlank = false;
-    } else if (!openMarker) {
+    } else if (!fence.marker) {
       const isBlank = line.trim() === "";
       if (isBlank && hasNl) {
         prevWasBlank = true;
@@ -587,6 +563,60 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
     }
   }
 
+  function resolveSingleTailBlockId(kind: "code" | "table"): string {
+    const prevBlock = tailBlocks.length === 1 && tailBlocks[0]?.kind === kind ? tailBlocks[0] : null;
+    return prevBlock ? prevBlock.id : nextBlockId(kind);
+  }
+
+  function commitSingleTailBlockSnapshot(nextBlock: MarkdownBlock, nextText: string, effectiveText: string, streaming: boolean): IncrementalMarkdownSnapshot {
+    tailBlocks = Object.freeze([nextBlock]);
+    prevSource = nextText;
+    prevStreaming = streaming;
+    const allBlocks = settledBlocks.length === 0 ? tailBlocks : Object.freeze([...settledBlocks, nextBlock]);
+    currentSnapshot = Object.freeze({
+      settledBlocks,
+      tailBlocks,
+      blocks: allBlocks,
+      boundary,
+      hasDefinitions: false,
+      source: nextText,
+      effectiveText,
+      streaming,
+      stats: makeStats(),
+    });
+    return currentSnapshot;
+  }
+
+  function freezeSettledSingleBlock(frozenBlock: MarkdownBlock, nextNonBlankOffset: number): void {
+    settledBlocks = settledBlocks.length === 0 ? Object.freeze([frozenBlock]) : Object.freeze([...settledBlocks, frozenBlock]);
+    boundary = nextNonBlankOffset;
+    tailBlocks = EMPTY_BLOCKS;
+  }
+
+  function tryAdvanceCodeCheckpoint(nextText: string, checkpoint: CodePrefixCheckpoint, streaming: boolean) {
+    const res = advanceCodePrefixCheckpoint(nextText, checkpoint);
+    if (res.kind === "matched" && res.checkpoint && res.state) {
+      codePrefixCheckpoint = res.checkpoint;
+      codePrefixHits++;
+      const nextBlock = buildCodeBlockFromFenceState(resolveSingleTailBlockId("code"), res.state);
+      return { snapshot: commitSingleTailBlockSnapshot(nextBlock, nextText, nextText, streaming), res };
+    }
+    return { snapshot: null, res };
+  }
+
+  function tryAdvanceTableCheckpoint(effectiveForTable: string, nextText: string, checkpoint: TablePrefixCheckpoint, streaming: boolean) {
+    const res = advanceTablePrefixCheckpoint(effectiveForTable, checkpoint, renderer, remoteImages, renderOptions, null, streaming);
+    totalLexedChars += res.lexedChars;
+    lastUpdateLexedChars += res.lexedChars;
+    if (res.kind === "matched" && res.checkpoint && res.state) {
+      tablePrefixCheckpoint = res.checkpoint;
+      tablePrefixHits++;
+      const nextBlock = buildTableBlockFromPrefixState(resolveSingleTailBlockId("table"), res.state, !streaming);
+      return { snapshot: commitSingleTailBlockSnapshot(nextBlock, nextText, effectiveForTable, streaming), res };
+    }
+    return { snapshot: null, res };
+  }
+
   function update(nextTextInput: string, updateOptions: IncrementalUpdateOptions = {}): IncrementalMarkdownSnapshot {
     const nextText = String(nextTextInput ?? "");
     const streaming = Boolean(updateOptions.streaming);
@@ -607,40 +637,13 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
     // A. Algorithm ②: CodePrefix（顶层围栏代码块行级检查点，NSH PR #4216）
     // ------------------------------------------------------------------------
     if (codePrefixCheckpoint) {
-      const res = advanceCodePrefixCheckpoint(nextText, codePrefixCheckpoint);
-      if (res.kind === "matched" && res.checkpoint && res.state) {
-        codePrefixCheckpoint = res.checkpoint;
-        codePrefixHits++;
-        const prevCodeBlock = tailBlocks.length === 1 && tailBlocks[0]?.kind === "code" ? tailBlocks[0] : null;
-        const blockId = prevCodeBlock ? prevCodeBlock.id : nextBlockId("code");
-        const nextBlock = buildCodeBlockFromFenceState(blockId, res.state);
-        tailBlocks = Object.freeze([nextBlock]);
-        prevSource = nextText;
-        prevStreaming = streaming;
-        const allBlocks = settledBlocks.length === 0 ? tailBlocks : Object.freeze([...settledBlocks, nextBlock]);
-        currentSnapshot = Object.freeze({
-          settledBlocks,
-          tailBlocks,
-          blocks: allBlocks,
-          boundary,
-          hasDefinitions: false,
-          source: nextText,
-          effectiveText: `${nextText.slice(0, boundary)}${nextText.slice(boundary)}`,
-          streaming,
-          stats: makeStats(),
-        });
-        return currentSnapshot;
-      }
+      const { snapshot, res } = tryAdvanceCodeCheckpoint(nextText, codePrefixCheckpoint, streaming);
+      if (snapshot) return snapshot;
 
       // 围栏闭合后出现空行 + 新块：直接冻结该闭合代码块进 settledBlocks 并推进 boundary，避免重分词整块代码
       if (res.hasTrailingBlankLineAfterClose && res.state && typeof res.nextNonBlankOffset === "number") {
-        const prevCodeBlock = tailBlocks.length === 1 && tailBlocks[0]?.kind === "code" ? tailBlocks[0] : null;
-        const blockId = prevCodeBlock ? prevCodeBlock.id : nextBlockId("code");
-        const frozenCode = buildCodeBlockFromFenceState(blockId, res.state);
-        settledBlocks = settledBlocks.length === 0 ? Object.freeze([frozenCode]) : Object.freeze([...settledBlocks, frozenCode]);
-        boundary = res.nextNonBlankOffset;
+        freezeSettledSingleBlock(buildCodeBlockFromFenceState(resolveSingleTailBlockId("code"), res.state), res.nextNonBlankOffset);
         codePrefixCheckpoint = null;
-        tailBlocks = EMPTY_BLOCKS;
       } else {
         // 遇到 Tab 缩进、紧邻闭合后无空行新块或混合围栏字符：锁存并回退到边界后通用 marked 解析
         codePrefixCheckpoint = null;
@@ -659,40 +662,11 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
         effectiveForTable.length >= tablePrefixCheckpoint.committedEndOffset &&
         nextText.slice(boundary, tablePrefixCheckpoint.committedEndOffset) === effectiveForTable.slice(boundary, tablePrefixCheckpoint.committedEndOffset);
       if (prefixUntouched) {
-        const res = advanceTablePrefixCheckpoint(effectiveForTable, tablePrefixCheckpoint, renderer, remoteImages, renderOptions, null, streaming);
-        totalLexedChars += res.lexedChars;
-        lastUpdateLexedChars += res.lexedChars;
-        if (res.kind === "matched" && res.checkpoint && res.state) {
-          tablePrefixCheckpoint = res.checkpoint;
-          tablePrefixHits++;
-          const prevTable = tailBlocks.length === 1 && tailBlocks[0]?.kind === "table" ? tailBlocks[0] : null;
-          const blockId = prevTable ? prevTable.id : nextBlockId("table");
-          const nextBlock = buildTableBlockFromPrefixState(blockId, res.state, !streaming);
-          tailBlocks = Object.freeze([nextBlock]);
-          prevSource = nextText;
-          prevStreaming = streaming;
-          const allBlocks = settledBlocks.length === 0 ? tailBlocks : Object.freeze([...settledBlocks, nextBlock]);
-          currentSnapshot = Object.freeze({
-            settledBlocks,
-            tailBlocks,
-            blocks: allBlocks,
-            boundary,
-            hasDefinitions: false,
-            source: nextText,
-            effectiveText: effectiveForTable,
-            streaming,
-            stats: makeStats(),
-          });
-          return currentSnapshot;
-        }
+        const { snapshot, res } = tryAdvanceTableCheckpoint(effectiveForTable, nextText, tablePrefixCheckpoint, streaming);
+        if (snapshot) return snapshot;
         if (res.hasTrailingBlankLineAfterClose && res.state && typeof res.nextNonBlankOffset === "number") {
-          const prevTable = tailBlocks.length === 1 && tailBlocks[0]?.kind === "table" ? tailBlocks[0] : null;
-          const blockId = prevTable ? prevTable.id : nextBlockId("table");
-          const frozenTable = buildTableBlockFromPrefixState(blockId, res.state, true);
-          settledBlocks = settledBlocks.length === 0 ? Object.freeze([frozenTable]) : Object.freeze([...settledBlocks, frozenTable]);
-          boundary = res.nextNonBlankOffset;
+          freezeSettledSingleBlock(buildTableBlockFromPrefixState(resolveSingleTailBlockId("table"), res.state, true), res.nextNonBlankOffset);
           tablePrefixCheckpoint = null;
-          tailBlocks = EMPTY_BLOCKS;
         } else {
           tablePrefixCheckpoint = null;
         }
@@ -711,30 +685,8 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
     if (!codePrefixCheckpoint && !tablePrefixCheckpoint) {
       const codeSeed = tryCreateCodePrefixCheckpoint(nextText, boundary, resolveAuthoritativeFenceLang);
       if (codeSeed) {
-        const res = advanceCodePrefixCheckpoint(nextText, codeSeed);
-        if (res.kind === "matched" && res.checkpoint && res.state) {
-          codePrefixCheckpoint = res.checkpoint;
-          codePrefixHits++;
-          const prevCodeBlock = tailBlocks.length === 1 && tailBlocks[0]?.kind === "code" ? tailBlocks[0] : null;
-          const blockId = prevCodeBlock ? prevCodeBlock.id : nextBlockId("code");
-          const nextBlock = buildCodeBlockFromFenceState(blockId, res.state);
-          tailBlocks = Object.freeze([nextBlock]);
-          prevSource = nextText;
-          prevStreaming = streaming;
-          const allBlocks = settledBlocks.length === 0 ? tailBlocks : Object.freeze([...settledBlocks, nextBlock]);
-          currentSnapshot = Object.freeze({
-            settledBlocks,
-            tailBlocks,
-            blocks: allBlocks,
-            boundary,
-            hasDefinitions: false,
-            source: nextText,
-            effectiveText: `${nextText.slice(0, boundary)}${rawTail}`,
-            streaming,
-            stats: makeStats(),
-          });
-          return currentSnapshot;
-        }
+        const { snapshot } = tryAdvanceCodeCheckpoint(nextText, codeSeed, streaming);
+        if (snapshot) return snapshot;
       }
     }
 
@@ -745,32 +697,8 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
       totalLexedChars += seeded.lexedChars;
       lastUpdateLexedChars += seeded.lexedChars;
       if (seeded.checkpoint) {
-        const res = advanceTablePrefixCheckpoint(effectiveForTable, seeded.checkpoint, renderer, remoteImages, renderOptions, null, streaming);
-        totalLexedChars += res.lexedChars;
-        lastUpdateLexedChars += res.lexedChars;
-        if (res.kind === "matched" && res.checkpoint && res.state) {
-          tablePrefixCheckpoint = res.checkpoint;
-          tablePrefixHits++;
-          const prevTable = tailBlocks.length === 1 && tailBlocks[0]?.kind === "table" ? tailBlocks[0] : null;
-          const blockId = prevTable ? prevTable.id : nextBlockId("table");
-          const nextBlock = buildTableBlockFromPrefixState(blockId, res.state, !streaming);
-          tailBlocks = Object.freeze([nextBlock]);
-          prevSource = nextText;
-          prevStreaming = streaming;
-          const allBlocks = settledBlocks.length === 0 ? tailBlocks : Object.freeze([...settledBlocks, nextBlock]);
-          currentSnapshot = Object.freeze({
-            settledBlocks,
-            tailBlocks,
-            blocks: allBlocks,
-            boundary,
-            hasDefinitions: false,
-            source: nextText,
-            effectiveText: effectiveForTable,
-            streaming,
-            stats: makeStats(),
-          });
-          return currentSnapshot;
-        }
+        const { snapshot } = tryAdvanceTableCheckpoint(effectiveForTable, nextText, seeded.checkpoint, streaming);
+        if (snapshot) return snapshot;
       }
     }
 

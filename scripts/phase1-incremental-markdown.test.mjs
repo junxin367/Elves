@@ -12,16 +12,25 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { Marked, Renderer, marked } from "marked";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
+const WORKSPACE_SRC_DIR = path.join(REPO_ROOT, "apps/elves-workspace/src");
 const MARKDOWN_ENGINE_DIR = path.join(REPO_ROOT, "apps/elves-workspace/src/engines/markdown");
 const HIGHLIGHT_ENGINE_DIR = path.join(REPO_ROOT, "apps/elves-workspace/src/engines/highlight");
 const PANEL_ENGINE_DIR = path.join(REPO_ROOT, "apps/elves-workspace/src/engines/panel");
-const BASELINE_HARNESS_DIR = path.join(REPO_ROOT, "temp/baseline-6072e9be6/assets/harness");
+const DEFAULT_BASELINE_HARNESS_DIR = path.join(REPO_ROOT, "temp/baseline-6072e9be6/assets/harness");
+const WORKTREE_BASELINE_HARNESS_DIR = path.resolve(REPO_ROOT, "../../temp/baseline-6072e9be6/assets/harness");
+const BASELINE_HARNESS_DIR =
+  existsSync(DEFAULT_BASELINE_HARNESS_DIR) || path.basename(path.dirname(REPO_ROOT)) !== ".worktrees"
+    ? DEFAULT_BASELINE_HARNESS_DIR
+    : WORKTREE_BASELINE_HARNESS_DIR;
 
-// Node 22 原生 TS 剥离执行辅助：将 engines/{markdown,highlight} 内部无扩展名相对导入解析到 .ts 源码，零构建产物依赖。
+// Node 22 原生 TS 剥离执行辅助：将 engines/{markdown,highlight} 与 workspace 纯 .ts 内部无扩展名相对导入解析到 .ts 源码，零构建产物依赖。
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier.endsWith(".css")) {
       return { shortCircuit: true, url: "data:text/javascript,export default '';" };
+    }
+    if (specifier === "@elves/ui") {
+      return { shortCircuit: true, url: pathToFileURL(path.join(REPO_ROOT, "packages/elves-ui/src/lib/clipboard.ts")).href };
     }
     if (
       context.parentURL &&
@@ -32,7 +41,7 @@ registerHooks({
       !specifier.endsWith(".mjs")
     ) {
       const parentPath = fileURLToPath(context.parentURL);
-      if (parentPath.startsWith(MARKDOWN_ENGINE_DIR) || parentPath.startsWith(HIGHLIGHT_ENGINE_DIR)) {
+      if (parentPath.startsWith(WORKSPACE_SRC_DIR)) {
         const candidate = path.resolve(path.dirname(parentPath), `${specifier}.ts`);
         if (existsSync(candidate)) {
           return { shortCircuit: true, url: pathToFileURL(candidate).href };
@@ -1024,4 +1033,1312 @@ test("7. 源码与清理守卫：零 WASM、零行内 style=、已删自写模�
   // 7f. 入口需求注释（第 3.1 节第 3 条）存在
   const mdIndexSrc = readFileSync(path.join(MARKDOWN_ENGINE_DIR, "index.ts"), "utf8");
   assert.match(mdIndexSrc, /高亮只用 shiki.*Diff 只用 @pierre\/diffs.*不加公式/, "engines/markdown/index.ts 必须保留用户需求注释");
+});
+
+// ============================================================================
+// LPK-media-01（6072e9be6 功能逻辑对齐恢复测试：LP-0118 / LP-0117 / LP-0362 / LP-0387 / LP-0389 / LP-0342 / LP-0345）
+// ============================================================================
+
+const mediaActionsMod = await import(`${markdownDirUrl}/mediaActions.ts`);
+const sharedVideoCtrlMod = await import(pathToFileURL(path.join(WORKSPACE_SRC_DIR, "workspace/media/useSharedVideoController.ts")).href);
+const clipboardLibMod = await import(pathToFileURL(path.join(REPO_ROOT, "packages/elves-ui/src/lib/clipboard.ts")).href);
+
+function createMediaTestNode(tagName, initialClassName = "", textContent = "") {
+  const attrs = new Map();
+  const classes = new Set(initialClassName ? initialClassName.split(/\s+/).filter(Boolean) : []);
+  const children = [];
+  const listeners = new Map();
+  const node = {
+    tagName: tagName.toUpperCase(),
+    textContent,
+    hidden: false,
+    isConnected: true,
+    parentElement: null,
+    parentNode: null,
+    children,
+    dataset: {},
+    style: {},
+    clientHeight: 400,
+    scrollHeight: 400,
+    scrollTop: 0,
+    focusCalls: 0,
+    focusOpts: null,
+    open: false,
+    get className() {
+      return [...classes].join(" ");
+    },
+    set className(val) {
+      classes.clear();
+      String(val || "")
+        .split(/\s+/)
+        .filter(Boolean)
+        .forEach(n => classes.add(n));
+    },
+    classList: {
+      add: (...names) => names.forEach(n => classes.add(n)),
+      remove: (...names) => names.forEach(n => classes.delete(n)),
+      toggle: (name, force) => {
+        const shouldHave = force === undefined ? !classes.has(name) : Boolean(force);
+        if (shouldHave) classes.add(name);
+        else classes.delete(name);
+        return shouldHave;
+      },
+      contains: name => classes.has(name),
+    },
+    setAttribute(name, value) {
+      attrs.set(name, String(value));
+      if (name === "open") this.open = true;
+      if (name === "id") this.id = String(value);
+      if (name === "class") {
+        this.className = String(value);
+      }
+    },
+    getAttribute(name) {
+      return attrs.has(name) ? attrs.get(name) : null;
+    },
+    hasAttribute(name) {
+      return attrs.has(name);
+    },
+    removeAttribute(name) {
+      attrs.delete(name);
+      if (name === "open") this.open = false;
+    },
+    append(...items) {
+      for (const item of items) {
+        if (!item) continue;
+        item.parentElement = this;
+        item.parentNode = this;
+        children.push(item);
+      }
+    },
+    insertBefore(item, ref) {
+      item.parentElement = this;
+      item.parentNode = this;
+      const idx = ref ? children.indexOf(ref) : -1;
+      if (idx >= 0) children.splice(idx, 0, item);
+      else children.push(item);
+      return item;
+    },
+    replaceWith(next) {
+      const parent = this.parentElement;
+      if (!parent) return;
+      const idx = parent.children.indexOf(this);
+      if (idx >= 0) {
+        next.parentElement = parent;
+        next.parentNode = parent;
+        parent.children.splice(idx, 1, next);
+      }
+      this.parentElement = null;
+      this.parentNode = null;
+      this.isConnected = false;
+    },
+    remove() {
+      const parent = this.parentElement;
+      if (parent) {
+        const idx = parent.children.indexOf(this);
+        if (idx >= 0) parent.children.splice(idx, 1);
+      }
+      this.parentElement = null;
+      this.parentNode = null;
+      this.isConnected = false;
+    },
+    after(sibling) {
+      const parent = this.parentElement;
+      if (!parent) return;
+      const idx = parent.children.indexOf(this);
+      sibling.parentElement = parent;
+      sibling.parentNode = parent;
+      if (idx >= 0) parent.children.splice(idx + 1, 0, sibling);
+      else parent.children.push(sibling);
+    },
+    get firstElementChild() {
+      return children[0] || null;
+    },
+    contains(other) {
+      let cur = other;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    },
+    matches(sel) {
+      const matchSimple = (el, part) => {
+        if (part.startsWith("#")) return el.id === part.slice(1);
+        if (part.startsWith(".")) return el.classList.contains(part.slice(1));
+        const attrMatch = part.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/);
+        if (attrMatch) {
+          const [, k, v] = attrMatch;
+          return v === undefined ? el.hasAttribute(k) : el.getAttribute(k) === v;
+        }
+        return el.tagName === part.toUpperCase();
+      };
+      return sel
+        .split(",")
+        .map(s => s.trim())
+        .some(part => {
+          const tokens = part.split(/\s+/).filter(Boolean);
+          if (tokens.length === 1) return matchSimple(this, tokens[0]);
+          if (!matchSimple(this, tokens[tokens.length - 1])) return false;
+          let cur = this.parentElement;
+          let idx = tokens.length - 2;
+          while (cur && idx >= 0) {
+            if (matchSimple(cur, tokens[idx])) idx -= 1;
+            cur = cur.parentElement;
+          }
+          return idx < 0;
+        });
+    },
+    closest(sel) {
+      let cur = this;
+      while (cur) {
+        if (cur.matches(sel)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    },
+    querySelectorAll(sel) {
+      const result = [];
+      const walk = el => {
+        for (const child of el.children) {
+          if (child.matches(sel)) result.push(child);
+          walk(child);
+        }
+      };
+      walk(this);
+      return result;
+    },
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] || null;
+    },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn);
+    },
+    dispatchEvent(event) {
+      const type = event?.type || "";
+      if (type === "error") this.onerror?.(event);
+      if (type === "load") this.onload?.(event);
+      for (const fn of listeners.get(type) || []) fn(event);
+      return true;
+    },
+    focus(opts) {
+      this.focusCalls += 1;
+      this.focusOpts = opts || null;
+    },
+    decode: async () => {},
+  };
+  let currentSrcVal = "";
+  Object.defineProperty(node, "src", {
+    get() {
+      return attrs.get("src") || "";
+    },
+    set(val) {
+      const str = String(val);
+      attrs.set("src", str);
+      currentSrcVal = str.startsWith("http") || str.startsWith("data:") ? str : `http://127.0.0.1:45223${str.startsWith("/") ? str : `/${str}`}`;
+    },
+  });
+  Object.defineProperty(node, "currentSrc", {
+    get() {
+      return currentSrcVal;
+    },
+    set(val) {
+      currentSrcVal = String(val || "");
+    },
+  });
+  return node;
+}
+
+test("LP-0118: 正文悬停：视频卡片保留「预览视频：」无障碍说明并避免重复原生 title（搬自 16-ws-binary-media-collapsed.case.mjs:2041）", () => {
+  const videoId = "a".repeat(64);
+  const videoHtml = videoPreviewMarkup({ url: `/api/videos/${videoId}`, poster: `/api/videos/${videoId}/poster`, name: "demo.mp4" });
+  assert.doesNotMatch(videoHtml, /\stitle="/, "视频卡片按钮不得设置重复原生 title");
+  assert.doesNotMatch(videoHtml, /\saria-label="/, "视频卡片内联 HTML 不依赖会被 DOMPurify 剥离的 aria-label");
+
+  assert.equal(typeof mediaActionsMod.formatVideoPreviewAriaLabel, "function", "mediaActions 须导出 formatVideoPreviewAriaLabel");
+  assert.equal(mediaActionsMod.formatVideoPreviewAriaLabel("demo.mp4"), "预览视频：demo.mp4");
+  assert.equal(mediaActionsMod.formatVideoPreviewAriaLabel(""), "预览视频：视频");
+
+  const mdViewSrc = readFileSync(path.join(MARKDOWN_ENGINE_DIR, "MarkdownView.tsx"), "utf8");
+  const mediaLightboxSrc = readFileSync(path.join(WORKSPACE_SRC_DIR, "workspace/conversation/MediaLightbox.tsx"), "utf8");
+  assert.doesNotMatch(mdViewSrc, /播放视频：\$\{/, "MarkdownView 视频卡片 aria-label 不得改为「播放视频：」");
+  assert.doesNotMatch(mediaLightboxSrc, /播放视频：\$\{/, "MediaLightbox 视频卡片 aria-label 不得改为「播放视频：」");
+  assert.match(mdViewSrc, /formatVideoPreviewAriaLabel/, "MarkdownView 视频卡片须使用 formatVideoPreviewAriaLabel（预览视频：）");
+  assert.match(mediaLightboxSrc, /formatVideoPreviewAriaLabel/, "MediaLightbox 视频卡片须使用 formatVideoPreviewAriaLabel（预览视频：）");
+});
+
+test("LP-0117 / LP-0362: 图片复制剪贴板：内联 data: PNG/SVG 绕过 fetch，同源远程图片走 remoteMediaCandidates 多通道回退与降级重试（搬自 13-context-menu-live-store.case.mjs:1988）", async () => {
+  assert.equal(typeof mediaActionsMod.resolveClipboardImageCandidates, "function", "mediaActions 须导出 resolveClipboardImageCandidates");
+
+  // 多通道候选解析：/api/images/ 与 /api/input-files/ 走 remoteMediaCandidates，其余原样单地址
+  const fakeRoutes = p => [p, `https://secondary.example${p}?channel_token=${"a".repeat(64)}`];
+  assert.deepEqual(mediaActionsMod.resolveClipboardImageCandidates("/api/images/aaaaaaaaaaaaaaaaaaaaaaaa", fakeRoutes), [
+    "/api/images/aaaaaaaaaaaaaaaaaaaaaaaa",
+    `https://secondary.example/api/images/aaaaaaaaaaaaaaaaaaaaaaaa?channel_token=${"a".repeat(64)}`,
+  ]);
+  assert.deepEqual(mediaActionsMod.resolveClipboardImageCandidates("/api/input-files/11111111-2222-3333-4444-555555555555/0/image", fakeRoutes), [
+    "/api/input-files/11111111-2222-3333-4444-555555555555/0/image",
+    `https://secondary.example/api/input-files/11111111-2222-3333-4444-555555555555/0/image?channel_token=${"a".repeat(64)}`,
+  ]);
+  assert.deepEqual(mediaActionsMod.resolveClipboardImageCandidates("/api/workspace/media/abc", fakeRoutes), ["/api/workspace/media/abc"]);
+
+  // 搬自 13-context-menu-live-store.case.mjs:1988 全量 16 项断言 + 多通道自动切源
+  const notices = [];
+  const fetches = [];
+  const writes = [];
+  const loadedImgSrcs = [];
+  let createBitmapCalls = 0;
+  let failPromiseItem = false;
+  let failFirstCandidate = false;
+  class FakeClipboardItem {
+    constructor(data) {
+      this.data = data;
+    }
+  }
+  class FakeImage {
+    set src(value) {
+      loadedImgSrcs.push(value);
+      this.naturalWidth = 24;
+      this.naturalHeight = 24;
+      queueMicrotask(() => this.onload?.());
+    }
+  }
+  const fakeCanvas = () => ({
+    width: 0,
+    height: 0,
+    getContext: () => ({ drawImage() {} }),
+    toBlob: (cb, type) => cb(new Blob([new Uint8Array([137, 80, 78, 71])], { type })),
+  });
+
+  const origImage = globalThis.Image;
+  const origClipboardItem = globalThis.ClipboardItem;
+  const origDoc = globalThis.document;
+  const origNav = globalThis.navigator;
+  const origFetch = globalThis.fetch;
+  const origCreateBitmap = globalThis.createImageBitmap;
+  try {
+    globalThis.Image = FakeImage;
+    globalThis.ClipboardItem = FakeClipboardItem;
+    globalThis.document = { createElement: tag => (tag === "canvas" ? fakeCanvas() : {}) };
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: {
+        clipboard: {
+          write: async items => {
+            const raw = items[0].data["image/png"];
+            if (failPromiseItem && typeof raw?.then === "function") throw new TypeError("Promise unsupported");
+            const resolved = await raw;
+            writes.push({ wasPromise: typeof raw?.then === "function", type: resolved.type, size: resolved.size });
+          },
+        },
+      },
+    });
+    globalThis.fetch = async url => {
+      fetches.push(url);
+      if (url.startsWith("data:")) throw new TypeError("Refused by CSP connect-src");
+      if (failFirstCandidate && fetches.length === 1) return { ok: false, status: 503 };
+      return {
+        ok: true,
+        status: 200,
+        blob: async () => new Blob([new Uint8Array([255, 216, 255])], { type: "image/jpeg" }),
+      };
+    };
+    globalThis.createImageBitmap = async () => {
+      createBitmapCalls += 1;
+      return { width: 32, height: 32, close() {} };
+    };
+
+    const opts = {
+      notify: (msg, err) => notices.push({ msg, err: !!err }),
+      resolveImageCandidates: src => mediaActionsMod.resolveClipboardImageCandidates(src, fakeRoutes),
+    };
+
+    // 1) 内联 data:image/png：直接内存解码，零 fetch，同步传 Promise
+    const pngData = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+    assert.equal(await clipboardLibMod.copyImage({ originalImageSource: pngData }, opts), true);
+    assert.equal(fetches.length, 0, "data: PNG 不得走 fetch 避免被 CSP connect-src 拦截");
+    assert.equal(writes[0].wasPromise, true);
+    assert.equal(writes[0].type, "image/png");
+    assert.equal(notices.at(-1).msg, "图片已复制");
+
+    // 2) 内联 data:image/svg+xml（非 base64 URL 编码）：零 fetch，跳过 createImageBitmap，走 data: Image + canvas 转 PNG
+    const svgEncoded = "data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20width%3D'16'%20height%3D'16'%2F%3E";
+    assert.equal(await clipboardLibMod.copyImage({ originalImageSource: svgEncoded }, opts), true);
+    assert.equal(fetches.length, 0, "data: SVG 不得走 fetch");
+    assert.equal(createBitmapCalls, 0, "SVG 不得调用会抛解码错的 createImageBitmap");
+    assert.equal(loadedImgSrcs[0], svgEncoded, "SVG 须直接以 data: URL 载入 Image 以满足 img-src CSP");
+    assert.equal(writes[1].type, "image/png");
+
+    // 3) 同源 /api/images/... JPEG + 主通道 503 自动回退次通道 + 老环境不支持 ClipboardItem Promise 降级为 Blob 写入
+    failPromiseItem = true;
+    failFirstCandidate = true;
+    const imgUrl = "/api/images/aaaaaaaaaaaaaaaaaaaaaaaa";
+    assert.equal(await clipboardLibMod.copyImage({ originalImageSource: imgUrl }, opts), true);
+    assert.deepEqual(fetches, [imgUrl, `https://secondary.example${imgUrl}?channel_token=${"a".repeat(64)}`]);
+    assert.equal(createBitmapCalls, 1);
+    assert.equal(writes[2].wasPromise, false, "不支持 Promise 形式的 ClipboardItem 时应回退为 Blob 写入");
+    assert.equal(writes[2].type, "image/png");
+    assert.equal(notices.at(-1).msg, "图片已复制");
+  } finally {
+    globalThis.Image = origImage;
+    globalThis.ClipboardItem = origClipboardItem;
+    globalThis.document = origDoc;
+    Object.defineProperty(globalThis, "navigator", { configurable: true, value: origNav });
+    globalThis.fetch = origFetch;
+    globalThis.createImageBitmap = origCreateBitmap;
+  }
+
+  // 确认业务 copyImage 调用全部传入 resolveImageCandidates，且 MarkdownView 统一经 useImageContextMenu 复用（LP-0814）
+  for (const relPath of [
+    "apps/elves-workspace/src/engines/markdown/mediaActions.ts",
+    "apps/elves-workspace/src/workspace/media/useImageContextMenu.tsx",
+    "apps/elves-workspace/src/workspace/conversation/ComposerAttachmentsBar.tsx",
+  ]) {
+    const src = readFileSync(path.join(REPO_ROOT, relPath), "utf8");
+    assert.match(src, /resolveImageCandidates:\s*resolveClipboardImageCandidates/, `${relPath} 的 copyImage 调用必须传入 resolveClipboardImageCandidates`);
+  }
+  const mdViewCopySrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/markdown/MarkdownView.tsx"), "utf8");
+  assert.match(mdViewCopySrc, /useImageContextMenu\(/, "MarkdownView 正文图片与 Mermaid 须统一复用 useImageContextMenu");
+});
+
+test("LP-0387: 视频封面 loadVideoPoster 多线路回退与竞态校验 + VideoLightbox 多线路 candidates 解析", () => {
+  assert.equal(typeof mediaActionsMod.loadVideoPoster, "function", "mediaActions 须导出 loadVideoPoster");
+  assert.equal(typeof sharedVideoCtrlMod.resolveSafeRoutes, "function", "useSharedVideoController 须导出 resolveSafeRoutes");
+
+  const origLocation = globalThis.location;
+  globalThis.location = { origin: "http://127.0.0.1:45223", href: "http://127.0.0.1:45223/" };
+  try {
+    const videoId = "b".repeat(64);
+    const posterPath = `/api/videos/${videoId}/poster`;
+    const secondaryPoster = `https://secondary.example${posterPath}?channel_token=${"c".repeat(64)}`;
+    const img = createMediaTestNode("img", "message-video-poster");
+    const loadedCalls = [];
+    let failedCalls = 0;
+
+    mediaActionsMod.loadVideoPoster(
+      img,
+      posterPath,
+      src => loadedCalls.push(src),
+      () => {
+        failedCalls += 1;
+      },
+      () => [posterPath, secondaryPoster],
+    );
+    assert.equal(img.crossOrigin, "anonymous");
+    assert.equal(img.getAttribute("src"), posterPath, "首跳应尝试主通道封面");
+
+    // 迟到的旧请求 currentSrc 不匹配时，onerror 与 onload 均不得误触发
+    img.currentSrc = "http://127.0.0.1:45223/stale-poster";
+    img.onerror();
+    assert.equal(img.getAttribute("src"), posterPath, "旧请求竞态 onerror 不得误切源");
+    img.onload();
+    assert.equal(loadedCalls.length, 0, "旧请求竞态 onload 不得误判成功");
+
+    // 主通道真实失败 -> 自动切第二条线路
+    img.currentSrc = `http://127.0.0.1:45223${posterPath}`;
+    img.onerror();
+    assert.equal(img.getAttribute("src"), secondaryPoster, "主通道失败后须自动回退次通道封面");
+
+    // 次通道成功 -> 显示图片并回调 loaded
+    img.hidden = true;
+    img.currentSrc = secondaryPoster;
+    img.onload();
+    assert.equal(img.hidden, false);
+    assert.deepEqual(loadedCalls, [secondaryPoster]);
+    assert.equal(failedCalls, 0);
+
+    // 全部线路失败 -> 隐藏封面并回调 failed
+    const img2 = createMediaTestNode("img", "message-video-poster");
+    let failed2 = 0;
+    mediaActionsMod.loadVideoPoster(
+      img2,
+      posterPath,
+      () => {},
+      () => {
+        failed2 += 1;
+      },
+      () => [posterPath, secondaryPoster],
+    );
+    img2.onerror();
+    assert.equal(img2.getAttribute("src"), secondaryPoster);
+    img2.onerror();
+    assert.equal(img2.hidden, true);
+    assert.equal(failed2, 1, "全部候选失败后必须隐藏图片并回调 failed");
+
+    // VideoLightbox / useSharedVideoController 多线路 candidates 解析
+    const videoSrc = `/api/videos/${videoId}`;
+    const secondaryVideo = `https://secondary.example${videoSrc}?channel_token=${"d".repeat(64)}`;
+    assert.deepEqual(
+      sharedVideoCtrlMod.resolveSafeRoutes(undefined, videoSrc, () => [videoSrc, secondaryVideo]),
+      [videoSrc, secondaryVideo],
+      "未显式传入 candidates 时远程视频须经 remoteMediaCandidates 展开多线路",
+    );
+    assert.deepEqual(
+      sharedVideoCtrlMod.resolveSafeRoutes([secondaryVideo, videoSrc], videoSrc, () => [videoSrc]),
+      [secondaryVideo, videoSrc],
+      "显式传入 candidates 时须优先保留调用方顺序",
+    );
+  } finally {
+    if (origLocation === undefined) delete globalThis.location;
+    else globalThis.location = origLocation;
+  }
+
+  for (const relPath of [
+    "apps/elves-workspace/src/engines/markdown/MarkdownView.tsx",
+    "apps/elves-workspace/src/workspace/conversation/MediaLightbox.tsx",
+    "apps/elves-workspace/src/workspace/media/useSharedVideoController.ts",
+  ]) {
+    const src = readFileSync(path.join(REPO_ROOT, relPath), "utf8");
+    assert.match(src, /loadVideoPoster/, `${relPath} 必须复用 loadVideoPoster 多线路封面加载`);
+  }
+});
+
+test("LP-0389: 图片加载失败恢复 startImageRecovery / retryOriginalImage（缩略图→原图及多通道候选自动降级）", async () => {
+  assert.equal(typeof mediaActionsMod.buildImageRecoveryCandidates, "function", "mediaActions 须导出 buildImageRecoveryCandidates");
+  assert.equal(typeof mediaActionsMod.startImageRecovery, "function", "mediaActions 须导出 startImageRecovery");
+  assert.equal(typeof mediaActionsMod.retryOriginalImage, "function", "mediaActions 须导出 retryOriginalImage");
+  assert.equal(typeof mediaActionsMod.loadAttachmentThumbnail, "function", "mediaActions 须导出 loadAttachmentThumbnail");
+
+  const fakeRoutes = p => [p, `https://secondary.example${p}?channel_token=${"e".repeat(64)}`];
+  const imgUrl = "/api/images/12345678901234567890";
+  const thumbUrl = `${imgUrl}/thumbnail`;
+
+  // 1) 非 GIF 远程图片：先全部线路 /thumbnail，再全部线路原图
+  assert.deepEqual(mediaActionsMod.buildImageRecoveryCandidates(imgUrl, "image/png", fakeRoutes), [
+    thumbUrl,
+    `https://secondary.example${thumbUrl}?channel_token=${"e".repeat(64)}`,
+    imgUrl,
+    `https://secondary.example${imgUrl}?channel_token=${"e".repeat(64)}`,
+  ]);
+
+  // 2) GIF 远程图片：跳过 /thumbnail，直接多线路原图
+  assert.deepEqual(mediaActionsMod.buildImageRecoveryCandidates(imgUrl, "image/gif", fakeRoutes), [
+    imgUrl,
+    `https://secondary.example${imgUrl}?channel_token=${"e".repeat(64)}`,
+  ]);
+
+  // 3) 旧版桌面暂存路径 /api/desktop/input-files/...：只走本地缩略图，不借用远程线路
+  const legacyDesktop = "/api/desktop/input-files/11111111-2222-3333-4444-555555555555/0/image";
+  assert.deepEqual(mediaActionsMod.buildImageRecoveryCandidates(legacyDesktop, "image/png", fakeRoutes), [`${legacyDesktop}/thumbnail`]);
+
+  // 4) startImageRecovery + retryOriginalImage 逐条降级并在耗尽后标 failed
+  const img = createMediaTestNode("img", "message-image");
+  mediaActionsMod.loadAttachmentThumbnail(img, imgUrl, "image/png", fakeRoutes);
+  assert.equal(img.originalImageSource, imgUrl);
+  assert.equal(img.crossOrigin, "anonymous");
+  assert.equal(img.getAttribute("data-remote-media"), imgUrl);
+  assert.equal(img.getAttribute("src"), thumbUrl, "首跳须加载主通道缩略图");
+  assert.equal(img.attachmentRecovery.failed, false);
+
+  img.onerror();
+  assert.equal(img.getAttribute("src"), `https://secondary.example${thumbUrl}?channel_token=${"e".repeat(64)}`, "主缩略图失败切次通道缩略图");
+  assert.equal(img.attachmentRecovery.failed, false);
+
+  img.onerror();
+  assert.equal(img.getAttribute("src"), imgUrl, "缩略图全败自动回退主通道原图");
+  assert.equal(img.attachmentRecovery.failed, false);
+
+  img.onerror();
+  assert.equal(img.getAttribute("src"), `https://secondary.example${imgUrl}?channel_token=${"e".repeat(64)}`, "主原图失败回退次通道原图");
+  assert.equal(img.attachmentRecovery.failed, false);
+
+  img.onerror();
+  assert.equal(img.attachmentRecovery.failed, true, "全部候选耗尽后才标记 failed");
+
+  // 5) 空候选立即标 failed 并异步派发 error 事件
+  const emptyImg = createMediaTestNode("img", "message-image");
+  let asyncErrCount = 0;
+  emptyImg.addEventListener("error", () => {
+    asyncErrCount += 1;
+  });
+  mediaActionsMod.startImageRecovery(emptyImg, imgUrl, []);
+  assert.equal(emptyImg.attachmentRecovery.failed, true);
+  await Promise.resolve();
+  assert.equal(asyncErrCount, 1);
+
+  const mdViewSrc = readFileSync(path.join(MARKDOWN_ENGINE_DIR, "MarkdownView.tsx"), "utf8");
+  const mediaLightboxSrc = readFileSync(path.join(WORKSPACE_SRC_DIR, "workspace/conversation/MediaLightbox.tsx"), "utf8");
+  assert.match(mdViewSrc, /loadAttachmentThumbnail|startImageRecovery/, "MarkdownView 正文图片须接入 startImageRecovery/loadAttachmentThumbnail");
+  assert.match(mediaLightboxSrc, /buildImageRecoveryCandidates/, "MediaLightbox MessageImageThumb 须接入缩略图→原图多通道恢复队列");
+});
+
+test("LP-0342: Mermaid 独立容器观察器、主题切换自动重绘与文件滚动区布局事务（搬自 06-sidebar-prompt-queue-receipts.case.mjs:4718,4748,4918）", async () => {
+  assert.equal(typeof mediaActionsMod.resolveMermaidObserverRoot, "function", "mediaActions 须导出 resolveMermaidObserverRoot");
+  assert.equal(typeof mediaActionsMod.subscribeMermaidThemeChange, "function", "mediaActions 须导出 subscribeMermaidThemeChange");
+  assert.equal(typeof mediaActionsMod.mountMermaidBlockWithRoot, "function", "mediaActions 须导出 mountMermaidBlockWithRoot");
+
+  // 1) resolveMermaidObserverRoot 分别解析到消息滚动区与文件滚动区，不退化为 .mermaid-block 自身
+  const messagesScroll = createMediaTestNode("div", "messages");
+  messagesScroll.id = "messages";
+  const msgMd = createMediaTestNode("div", "markdown");
+  const msgBlock = createMediaTestNode("div", "code-block mermaid-block");
+  const msgHeader = createMediaTestNode("div", "code-header");
+  msgHeader.append(createMediaTestNode("span", "", "mermaid"), createMediaTestNode("button", "copy-code"));
+  const msgPre = createMediaTestNode("pre");
+  msgPre.append(createMediaTestNode("code", "", "flowchart TD; message --> B"));
+  msgBlock.append(msgHeader, msgPre);
+  msgMd.append(msgBlock);
+  messagesScroll.append(msgMd);
+
+  const fileScroll = createMediaTestNode("div", "min-h-0 flex-1 overflow-auto overscroll-contain");
+  const fileMd = createMediaTestNode("div", "markdown session-files-markdown");
+  const fileBlock = createMediaTestNode("div", "code-block mermaid-block");
+  const fileHeader = createMediaTestNode("div", "code-header");
+  fileHeader.append(createMediaTestNode("span", "", "mermaid"), createMediaTestNode("button", "copy-code"));
+  const filePre = createMediaTestNode("pre");
+  filePre.append(createMediaTestNode("code", "", "flowchart TD; file --> B"));
+  fileBlock.append(fileHeader, filePre);
+  fileMd.append(fileBlock);
+  fileScroll.append(fileMd);
+
+  assert.equal(mediaActionsMod.resolveMermaidObserverRoot(msgBlock), messagesScroll, "消息块须以 #messages 滚动容器作为观察根");
+  assert.equal(mediaActionsMod.resolveMermaidObserverRoot(fileBlock), fileScroll, "文件块须以文件滚动区作为观察根");
+
+  // 2) 消息与文件分别创建 2 个独立 IntersectionObserver，打开/关闭文件不干扰消息观察器；主题切换自动重绘且文件走自身布局事务
+  const observers = [];
+  class FakeIntersectionObserver {
+    constructor(cb, options) {
+      this.cb = cb;
+      this.options = options;
+      this.blocks = new Set();
+      this.disconnected = false;
+      observers.push(this);
+    }
+    observe(target) {
+      this.blocks.add(target);
+    }
+    unobserve(target) {
+      this.blocks.delete(target);
+    }
+    disconnect() {
+      this.disconnected = true;
+      this.blocks.clear();
+    }
+  }
+
+  const mutationObservers = [];
+  class FakeMutationObserver {
+    constructor(cb) {
+      this.cb = cb;
+      this.disconnected = false;
+      mutationObservers.push(this);
+    }
+    observe(target, opts) {
+      this.target = target;
+      this.opts = opts;
+    }
+    disconnect() {
+      this.disconnected = true;
+    }
+  }
+
+  const mqlListeners = new Set();
+  const fakeDoc = {
+    body: createMediaTestNode("body"),
+    documentElement: { dataset: { theme: "light" } },
+    createElement: tag => createMediaTestNode(tag),
+  };
+  const fakeWin = {
+    matchMedia: () => ({
+      matches: false,
+      addEventListener: (_t, fn) => mqlListeners.add(fn),
+      removeEventListener: (_t, fn) => mqlListeners.delete(fn),
+    }),
+  };
+
+  const origIO = globalThis.IntersectionObserver;
+  const origMO = globalThis.MutationObserver;
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  const origDOMParser = globalThis.DOMParser;
+  const origXMLSerializer = globalThis.XMLSerializer;
+  try {
+    globalThis.IntersectionObserver = FakeIntersectionObserver;
+    globalThis.MutationObserver = FakeMutationObserver;
+    globalThis.document = fakeDoc;
+    globalThis.window = fakeWin;
+    globalThis.DOMParser = class FakeDOMParser {
+      parseFromString(text) {
+        const vbMatch = String(text).match(/viewBox="([^"]+)"/);
+        const svgEl = createMediaTestNode("svg");
+        svgEl.localName = "svg";
+        if (vbMatch) svgEl.setAttribute("viewBox", vbMatch[1]);
+        svgEl._raw = String(text);
+        return { documentElement: svgEl };
+      }
+    };
+    globalThis.XMLSerializer = class FakeXMLSerializer {
+      serializeToString(el) {
+        return el._raw || '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 80" width="120" height="80"></svg>';
+      }
+    };
+
+    const renderedSources = [];
+    const layoutCalls = [];
+    const renderer = createMarkdownRenderer({
+      marked,
+      Marked,
+      Renderer,
+      createDOMPurify: () => ({ addHook() {}, sanitize: s => String(s ?? "") }),
+      loadMermaid: async () => ({
+        default: {
+          initialize() {},
+          mermaidAPI: {
+            defaultConfig: {},
+            render: async (_id, source) => {
+              renderedSources.push(source);
+              return { svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 80" width="120" height="80"></svg>' };
+            },
+          },
+        },
+      }),
+    });
+
+    const unmountMsg = mediaActionsMod.mountMermaidBlockWithRoot({
+      blockEl: msgBlock,
+      fileDocument: false,
+      isVisible: () => true,
+      renderMermaidBlocks: renderer.renderMermaidBlocks,
+      releaseMermaidBlocks: renderer.releaseMermaidBlocks,
+      withStableLayout: (root, change) => {
+        layoutCalls.push({ kind: "msg", root });
+        change();
+      },
+      doc: fakeDoc,
+      win: fakeWin,
+    });
+    const unmountFile = mediaActionsMod.mountMermaidBlockWithRoot({
+      blockEl: fileBlock,
+      fileDocument: true,
+      isVisible: () => true,
+      renderMermaidBlocks: renderer.renderMermaidBlocks,
+      releaseMermaidBlocks: renderer.releaseMermaidBlocks,
+      withStableLayout: (root, change) => {
+        layoutCalls.push({ kind: "file", root });
+        change();
+      },
+      doc: fakeDoc,
+      win: fakeWin,
+    });
+
+    assert.equal(observers.length, 2, "消息区与文件预览区须分别创建 2 个独立的 IntersectionObserver");
+    assert.equal(observers[0].disconnected, false);
+    assert.equal(observers[0].options.root, messagesScroll);
+    assert.equal(observers[1].options.root, fileScroll);
+
+    // 触发进入可视区并等待完成渲染
+    observers[0].cb([{ target: msgBlock, isIntersecting: true }]);
+    observers[1].cb([{ target: fileBlock, isIntersecting: true }]);
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(msgBlock.classList.contains("mermaid-ready"), true);
+    assert.equal(fileBlock.classList.contains("mermaid-ready"), true);
+    assert.ok(
+      layoutCalls.some(c => c.kind === "file" && c.root === fileScroll),
+      "文件 Mermaid 渲染必须使用文件滚动容器自己的布局事务",
+    );
+
+    // 主题切换（data-theme = dark）触发自动重绘，不重建 observer（复用原 2 个）
+    const keyBefore = fileBlock.mermaidKey;
+    fakeDoc.documentElement.dataset.theme = "dark";
+    assert.ok(mutationObservers.length >= 1, "须注册 data-theme MutationObserver");
+    for (const mo of mutationObservers) if (!mo.disconnected) mo.cb();
+    assert.equal(observers.length, 2, "主题刷新重扫须复用现有容器观察器");
+    observers[1].cb([{ target: fileBlock, isIntersecting: true }]);
+    await new Promise(r => setTimeout(r, 20));
+    assert.notEqual(fileBlock.mermaidKey, keyBefore, "切换主题后文件图表须自动更新为新主题 mermaidKey");
+
+    // 卸载文件预览（如切源码/切目录/关闭文件）：仅断开文件观察器，消息观察器保持活跃；之后主题变化不再扫描文件
+    unmountFile();
+    assert.equal(observers[1].disconnected, true, "关闭文件须断开文件观察器");
+    assert.equal(observers[0].disconnected, false, "关闭文件不得断开消息观察器");
+    const countBefore = renderedSources.length;
+    const msgKeyBefore = msgBlock.mermaidKey;
+    fakeDoc.documentElement.dataset.theme = "dark";
+    for (const mo of mutationObservers) if (!mo.disconnected) mo.cb();
+    assert.equal(observers.length, 2, "卸载后的文件容器不得在主题变化时重建观察器");
+    observers[0].cb([{ target: msgBlock, isIntersecting: true }]);
+    await new Promise(r => setTimeout(r, 20));
+    assert.notEqual(msgBlock.mermaidKey, msgKeyBefore, "仅仍挂载的消息图表须更新为新主题");
+    assert.equal(renderedSources.length, countBefore + 1, "仅仍挂载的消息图表响应新主题，已卸载文件图表不再渲染");
+
+    unmountMsg();
+    assert.equal(observers[0].disconnected, true);
+
+    // 3) 搬自 06-sidebar-prompt-queue-receipts.case.mjs:4748：文件关闭与主题更新后，迟到的旧任务不得写回或清除新 mermaidKey
+    const pendingRenders = new Map();
+    const deferredRenderer = createMarkdownRenderer({
+      marked,
+      Marked,
+      Renderer,
+      createDOMPurify: () => ({ addHook() {}, sanitize: s => String(s ?? "") }),
+      loadMermaid: async () => ({
+        default: {
+          initialize() {},
+          mermaidAPI: {
+            defaultConfig: {},
+            render: (_id, source) => {
+              let resolveFn;
+              const promise = new Promise(resolve => {
+                resolveFn = resolve;
+              });
+              pendingRenders.set(source, resolveFn);
+              return promise;
+            },
+          },
+        },
+      }),
+    });
+    const staleFileScroll = createMediaTestNode("div", "min-h-0 flex-1 overflow-auto");
+    const staleFileBlock = createMediaTestNode("div", "code-block mermaid-block");
+    const staleHeader = createMediaTestNode("div", "code-header");
+    staleHeader.append(createMediaTestNode("span", "", "mermaid"), createMediaTestNode("button", "copy-code"));
+    const stalePre = createMediaTestNode("pre");
+    stalePre.append(createMediaTestNode("code", "", "flowchart TD; staleFile --> B"));
+    staleFileBlock.append(staleHeader, stalePre);
+    staleFileScroll.append(staleFileBlock);
+
+    const unmountStale = mediaActionsMod.mountMermaidBlockWithRoot({
+      blockEl: staleFileBlock,
+      fileDocument: true,
+      isVisible: () => true,
+      renderMermaidBlocks: deferredRenderer.renderMermaidBlocks,
+      releaseMermaidBlocks: deferredRenderer.releaseMermaidBlocks,
+      doc: fakeDoc,
+      win: fakeWin,
+    });
+    const staleObs = observers.at(-1);
+    staleObs.cb([{ target: staleFileBlock, isIntersecting: true }]);
+    await new Promise(r => setTimeout(r, 10));
+    unmountStale();
+    assert.equal(staleObs.disconnected, true, "关闭文件容器后观察器须断开");
+    pendingRenders.get("flowchart TD; staleFile --> B")?.({ svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50"></svg>' });
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal(staleFileBlock.classList.contains("mermaid-ready"), false, "已释放文件容器的迟到旧任务不能写回内容");
+  } finally {
+    globalThis.IntersectionObserver = origIO;
+    globalThis.MutationObserver = origMO;
+    globalThis.document = origDoc;
+    globalThis.window = origWin;
+    if (origDOMParser === undefined) delete globalThis.DOMParser;
+    else globalThis.DOMParser = origDOMParser;
+    if (origXMLSerializer === undefined) delete globalThis.XMLSerializer;
+    else globalThis.XMLSerializer = origXMLSerializer;
+  }
+
+  const mdViewSrc = readFileSync(path.join(MARKDOWN_ENGINE_DIR, "MarkdownView.tsx"), "utf8");
+  assert.match(mdViewSrc, /mountMermaidBlockWithRoot/, "MarkdownView 必须接入 mountMermaidBlockWithRoot");
+});
+
+test("LP-0345: Mermaid 安全 SVG 校验、触发器交互、共享媒体预览关闭焦点归还与多弹窗保护（搬自 16-ws-binary-media-collapsed.case.mjs:1237,1330,1335）", () => {
+  // 1) safeInlineImageSource({ allowSvg: true }) 全量安全校验（搬自 1237-1295）
+  const validFlowchartSvg = '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"><rect width="120" height="80"/></svg>';
+  const validUtf8Url = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(validFlowchartSvg)}`;
+  assert.equal(safeInlineImageSource(validUtf8Url, { allowSvg: true }), validUtf8Url, "应放行 Mermaid 产出的合法 UTF-8 SVG data URL");
+  assert.equal(safeInlineImageSource(validUtf8Url, { allowSvg: false }), null, "未显式开启 allowSvg 时仍不得放行 SVG");
+
+  for (const unsafeSvg of [
+    '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
+    '<!DOCTYPE svg><svg xmlns="http://www.w3.org/2000/svg"></svg>',
+    '<?xml-stylesheet type="text/css" href="https://evil.example/a.css"?><svg xmlns="http://www.w3.org/2000/svg"></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><div>x</div></foreignObject></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><a href="https://evil.example"><rect/></a></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><style>@import url(https://evil.example/a.css);</style></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><style>@imp/**/ort url(https://evil.example/a.css);</style></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><style>rect{fill:u/**/rl(https://evil.example/a.svg)}</style></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><style>rect{fill:\\75rl(https://evil.example/a.svg)}</style></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><rect style="fill:url(/api/secret)"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><rect fill="url(https://evil.example/a.svg#g)"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><rect style="fill:url(https://evil.example/a.svg)"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><meta xmlns="http://www.w3.org/1999/xhtml" http-equiv="refresh" content="0;url=https://evil.example"/></svg>',
+  ]) {
+    assert.equal(
+      safeInlineImageSource(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(unsafeSvg)}`, { allowSvg: true }),
+      null,
+      `必须拦截不安全 SVG：${unsafeSvg}`,
+    );
+  }
+  const redosSvg = `<svg xmlns="http://www.w3.org/2000/svg"><rect style="fill:url(${" ".repeat(100_000)}x)"/></svg>`;
+  const t0 = performance.now();
+  assert.equal(
+    safeInlineImageSource(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(redosSvg)}`, { allowSvg: true }),
+    null,
+    "超长空白畸形 url(...) 必须拦截",
+  );
+  assert.ok(performance.now() - t0 < 500, "SVG 校验必须是线性复杂度，不能触发 ReDoS");
+  const internalUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><path marker-end="url(#flowchart-v2-pointEnd)"/></svg>')}`;
+  assert.equal(safeInlineImageSource(internalUrl, { allowSvg: true }), internalUrl, "内部 # 锚点 url(#...) 必须放行");
+
+  // 1b) 触发器交互与源码/图表切换（搬自 16-ws-binary-media-collapsed.case.mjs:921-1003）
+  {
+    const origDoc2 = globalThis.document;
+    const origIO2 = globalThis.IntersectionObserver;
+    try {
+      const mDoc = {
+        documentElement: { dataset: { theme: "light" } },
+        body: createMediaTestNode("body"),
+        createElement: tag => createMediaTestNode(tag),
+      };
+      globalThis.document = mDoc;
+      globalThis.IntersectionObserver = undefined;
+      const mRenderer = createMarkdownRenderer({
+        marked,
+        Marked,
+        Renderer,
+        createDOMPurify: () => ({ addHook() {}, sanitize: s => String(s ?? "") }),
+      });
+      const root = createMediaTestNode("div", "messages");
+      const block = createMediaTestNode("div", "code-block mermaid-block");
+      const header = createMediaTestNode("div", "code-header");
+      header.append(createMediaTestNode("span", "", "mermaid"), createMediaTestNode("button", "copy-code"));
+      const pre = createMediaTestNode("pre");
+      pre.append(createMediaTestNode("code", "", "flowchart TD\n  A[开始] --> B[结束]"));
+      block.append(header, pre);
+      root.append(block);
+      mDoc.body.append(root);
+
+      const previews = [];
+      mRenderer.renderMermaidBlocks(
+        root,
+        undefined,
+        fn => fn(),
+        (trigger, img) => previews.push({ trigger, img }),
+      );
+      const trigger = block.querySelector(".mermaid-diagram-trigger");
+      const initialImg = block.querySelector(".mermaid-diagram");
+      const toggle = block.querySelector(".mermaid-source-toggle");
+      assert.ok(trigger, "Mermaid 图表应由原生 button.mermaid-diagram-trigger 包裹");
+      assert.equal(trigger.getAttribute("aria-haspopup"), "dialog");
+      assert.equal(trigger.getAttribute("aria-label"), "放大查看流程图");
+      assert.equal(trigger.title || "", "", "流程图触发器不得设置原生 title");
+      assert.equal(trigger.hidden, true, "渲染就绪前应隐藏触发按钮");
+
+      trigger.onclick({ button: 0, preventDefault() {} });
+      assert.equal(previews.length, 0, "图表未就绪前点击不得触发预览");
+
+      const renderedImg = createMediaTestNode("img", "mermaid-diagram");
+      renderedImg.alt = "流程图";
+      renderedImg.isDiagram = true;
+      renderedImg.originalImageSource = validUtf8Url;
+      renderedImg.src = validUtf8Url;
+      initialImg.replaceWith(renderedImg);
+      block.classList.add("mermaid-ready");
+      pre.hidden = true;
+      trigger.hidden = false;
+      renderedImg.hidden = false;
+
+      let prevented = false;
+      trigger.onclick({
+        button: 0,
+        preventDefault() {
+          prevented = true;
+        },
+      });
+      assert.equal(prevented, true);
+      assert.equal(previews.length, 1, "点击就绪流程图必须调用共享预览回调");
+      assert.equal(previews[0].trigger, trigger);
+      assert.equal(previews[0].img, renderedImg, "应传入替换后的最新图表 img 节点");
+
+      toggle.onclick();
+      assert.equal(pre.hidden, false);
+      assert.equal(trigger.hidden, true, "切到源码视图时触发按钮必须同步隐藏");
+      toggle.onclick();
+      assert.equal(pre.hidden, true);
+      assert.equal(trigger.hidden, false, "切回图表视图时触发按钮必须恢复显示");
+    } finally {
+      globalThis.document = origDoc2;
+      globalThis.IntersectionObserver = origIO2;
+    }
+  }
+
+  // 2) 共享媒体预览关闭焦点归还与多弹窗异步 onclose 焦点保护（搬自 1005-1105）
+  assert.equal(typeof mediaActionsMod.captureDialogFocusTrigger, "function", "mediaActions 须导出 captureDialogFocusTrigger");
+  assert.equal(typeof mediaActionsMod.restoreDialogFocusOnClose, "function", "mediaActions 须导出 restoreDialogFocusOnClose");
+
+  const body = createMediaTestNode("body");
+  const trigger = createMediaTestNode("button");
+  const currentDialog = createMediaTestNode("dialog", "image-preview-dialog");
+  currentDialog.id = "image-preview-dialog";
+  const otherDialog = createMediaTestNode("dialog");
+  body.append(trigger, currentDialog, otherDialog);
+
+  const fakeDoc = {
+    body,
+    documentElement: createMediaTestNode("html"),
+    activeElement: trigger,
+    querySelectorAll(sel) {
+      if (sel.includes("dialog[open]")) return body.children.filter(c => c.tagName === "DIALOG" && c.open);
+      return [];
+    },
+  };
+
+  // 打开前捕获触发元素
+  const captured = mediaActionsMod.captureDialogFocusTrigger(fakeDoc);
+  assert.equal(captured, trigger, "打开前须捕获当前聚焦触发元素");
+
+  // 场景 A：存在其他打开的 dialog[open] 时，异步 onclose 不得抢回焦点且保留 modal-open
+  otherDialog.open = true;
+  fakeDoc.activeElement = null;
+  const focusBefore = trigger.focusCalls;
+  assert.equal(mediaActionsMod.restoreDialogFocusOnClose(currentDialog, captured, fakeDoc), false);
+  assert.equal(trigger.focusCalls, focusBefore, "存在其他活跃弹窗时 onclose 不得抢回焦点");
+  assert.equal(body.classList.contains("modal-open"), true, "仍有其他打开弹窗时须保留 body.modal-open");
+
+  // 场景 B：无其他打开的 dialog[open] 时，关闭归还焦点（preventScroll: true）并清除 modal-open
+  otherDialog.open = false;
+  fakeDoc.activeElement = body;
+  assert.equal(mediaActionsMod.restoreDialogFocusOnClose(currentDialog, captured, fakeDoc), true);
+  assert.equal(trigger.focusCalls, focusBefore + 1, "无其他活跃弹窗时关闭应归还触发器焦点");
+  assert.deepEqual(trigger.focusOpts, { preventScroll: true });
+  assert.equal(body.classList.contains("modal-open"), false);
+
+  // 场景 C：焦点已主动移至页面其他控件时，不得强行夺回
+  const otherInput = createMediaTestNode("input");
+  body.append(otherInput);
+  fakeDoc.activeElement = otherInput;
+  assert.equal(mediaActionsMod.restoreDialogFocusOnClose(currentDialog, captured, fakeDoc), false);
+  assert.equal(trigger.focusCalls, focusBefore + 1);
+
+  for (const relPath of [
+    "apps/elves-workspace/src/workspace/media/SharedImageLightbox.tsx",
+    "apps/elves-workspace/src/workspace/media/SharedVideoLightbox.tsx",
+  ]) {
+    const src = readFileSync(path.join(REPO_ROOT, relPath), "utf8");
+    assert.match(src, /captureDialogFocusTrigger/, `${relPath} 必须在打开前捕获触发元素`);
+    assert.match(src, /restoreDialogFocusOnClose/, `${relPath} 必须在关闭时归还触发器焦点并保护其他活跃弹窗`);
+  }
+});
+
+test("LP-0814: 图片右键菜单统一接入、键盘触发首项聚焦与回焦及模态 dialog 内菜单交互（搬自 conversation-pane-dom.test.mjs:4872-4884,4994-5009）", async () => {
+  const os = await import("node:os");
+  const { rmSync } = await import("node:fs");
+  const { createServer } = await import("vite");
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+
+  const cacheDir = path.join(os.tmpdir(), `elves-vite-lp0814-${process.pid}-${Date.now()}`);
+  const viteServer = await createServer({
+    configFile: path.join(REPO_ROOT, "apps/elves-workspace/vite.config.ts"),
+    root: path.join(REPO_ROOT, "apps/elves-workspace"),
+    cacheDir,
+    server: { middlewareMode: true, ws: false },
+    appType: "custom",
+    logLevel: "error",
+    optimizeDeps: { noDiscovery: true },
+  });
+
+  const origDocument = globalThis.document;
+  if (!globalThis.document?.documentElement) {
+    globalThis.document = {
+      ...origDocument,
+      documentElement: { dataset: {} },
+    };
+  }
+  try {
+    const contextMenuMod = await viteServer.ssrLoadModule(path.join(REPO_ROOT, "packages/elves-ui/src/components/ContextMenu.tsx"));
+    const mediaMenuMod = await viteServer.ssrLoadModule(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/media/useImageContextMenu.tsx"));
+    const composerBarMod = await viteServer.ssrLoadModule(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerAttachmentsBar.tsx"));
+    const paneHelpersMod = await viteServer.ssrLoadModule(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPaneHelpers.tsx"));
+
+    // 1) ContextMenu 键盘触发识别与打开首项聚焦/回焦计划（对齐 ui/popup.js:197-232 与 conversation-pane-dom.test.mjs:4873-4884,4995-5009）
+    assert.equal(typeof contextMenuMod.isKeyboardContextMenuTrigger, "function", "ContextMenu 须导出 isKeyboardContextMenuTrigger");
+    assert.equal(typeof contextMenuMod.resolveContextMenuOpenFocusPlan, "function", "ContextMenu 须导出 resolveContextMenuOpenFocusPlan");
+
+    assert.equal(contextMenuMod.isKeyboardContextMenuTrigger({ clientX: 0, clientY: 0, button: 2 }), true, "(0,0) contextmenu 必须判为键盘触发");
+    assert.equal(
+      contextMenuMod.isKeyboardContextMenuTrigger({ clientX: 220, clientY: 140, button: -1, pointerType: "", pointerId: -1 }),
+      true,
+      "真实 Chromium 非零坐标 button=-1 / pointerType='' / pointerId=-1 必须判为键盘触发",
+    );
+    assert.equal(
+      contextMenuMod.isKeyboardContextMenuTrigger({ clientX: 240, clientY: 160, button: 2, pointerType: "mouse", pointerId: 1 }),
+      false,
+      "鼠标右键有限坐标不得误判为键盘触发",
+    );
+    assert.equal(
+      contextMenuMod.isKeyboardContextMenuTrigger({ clientX: 120, clientY: 180, button: -1, pointerType: "touch", pointerId: 1 }),
+      false,
+      "触屏有限坐标不得误判为键盘触发",
+    );
+
+    const copyActions = [{ id: "copyImage", label: "复制图片" }];
+    const keyFocusPlan = contextMenuMod.resolveContextMenuOpenFocusPlan({ keyboardTriggered: true, actions: copyActions });
+    assert.deepEqual(keyFocusPlan, { targetIndex: 0, shouldFocusFirst: true, shouldRestoreFocus: true }, "键盘触发菜单打开必须聚焦首项并保留回焦");
+    const pointerFocusPlan = contextMenuMod.resolveContextMenuOpenFocusPlan({ keyboardTriggered: false, actions: copyActions });
+    assert.deepEqual(pointerFocusPlan, { targetIndex: -1, shouldFocusFirst: false, shouldRestoreFocus: false }, "指针右键打开菜单不得抢焦点也不得回焦");
+
+    // 2) useImageContextMenu 统一坐标与触发解析（兼容 (0,0)、Chromium 非零坐标键盘事件、鼠标右键与触屏）
+    assert.equal(typeof mediaMenuMod.resolveImageContextMenuTrigger, "function", "useImageContextMenu 须导出 resolveImageContextMenuTrigger");
+    const imgThumbBtn = {
+      id: "img-thumb-btn",
+      isConnected: true,
+      disabled: false,
+      focusCalls: 0,
+      focusOpts: null,
+      hasAttribute: () => false,
+      getBoundingClientRect: () => ({ left: 80, top: 60, width: 100, height: 40, right: 180, bottom: 100 }),
+      focus(opts) {
+        this.focusCalls += 1;
+        this.focusOpts = opts ?? null;
+      },
+    };
+    const fakeDoc = { body: {}, documentElement: {}, activeElement: imgThumbBtn };
+
+    // P1-3：键盘 (0,0) contextmenu 定位到触发元素并捕获回焦目标
+    const zeroKeyRes = mediaMenuMod.resolveImageContextMenuTrigger({ clientX: 0, clientY: 0, button: 2, currentTarget: imgThumbBtn }, imgThumbBtn, fakeDoc);
+    assert.equal(zeroKeyRes.isKeyboard, true, "键盘 (0,0) contextmenu 必须识别为 keyboardTriggered");
+    assert.deepEqual(zeroKeyRes.point, { x: 92, y: 104 }, "键盘 (0,0) 必须回退到触发元素锚点而非 (0,0)");
+    assert.equal(zeroKeyRes.restoreFocusTarget, imgThumbBtn, "键盘打开图片菜单必须记录回焦目标 img-thumb-btn");
+
+    // 真实 Chromium 非零坐标键盘 PointerEvent（button=-1, pointerType='', pointerId=-1）
+    const nonZeroKeyRes = mediaMenuMod.resolveImageContextMenuTrigger(
+      { clientX: 220, clientY: 140, button: -1, pointerType: "", pointerId: -1, currentTarget: imgThumbBtn },
+      imgThumbBtn,
+      fakeDoc,
+    );
+    assert.equal(nonZeroKeyRes.isKeyboard, true, "Chromium 非零坐标键盘 PointerEvent 必须识别为 keyboardTriggered");
+    assert.deepEqual(nonZeroKeyRes.point, { x: 92, y: 104 }, "Chromium 非零坐标键盘触发锚点应回退至触发元素矩形");
+    assert.equal(nonZeroKeyRes.restoreFocusTarget, imgThumbBtn, "Chromium 非零坐标键盘触发必须记录回焦目标");
+
+    // 鼠标右键指针事件：使用指针坐标，不记录回焦目标
+    const mouseRes = mediaMenuMod.resolveImageContextMenuTrigger(
+      { clientX: 240, clientY: 160, button: 2, pointerType: "mouse", pointerId: 1, currentTarget: imgThumbBtn },
+      imgThumbBtn,
+      fakeDoc,
+    );
+    assert.equal(mouseRes.isKeyboard, false);
+    assert.deepEqual(mouseRes.point, { x: 240, y: 160 });
+    assert.equal(mouseRes.restoreFocusTarget, null, "指针右键不得设置回焦目标");
+
+    // 3) 模态 <dialog> 内 DialogInlineImageMenu 键盘首项聚焦、Esc 阻断冒泡回焦、Enter/Space 激活与指针不回焦
+    assert.equal(typeof mediaMenuMod.DialogInlineImageMenu, "function", "useImageContextMenu 须导出 DialogInlineImageMenu");
+    assert.equal(typeof mediaMenuMod.handleDialogInlineImageMenuKeyDown, "function", "useImageContextMenu 须导出 handleDialogInlineImageMenuKeyDown");
+    assert.equal(typeof mediaMenuMod.restoreImageContextMenuFocus, "function", "useImageContextMenu 须导出 restoreImageContextMenuFocus");
+
+    const keyDialogHtml = renderToStaticMarkup(
+      React.createElement(mediaMenuMod.DialogInlineImageMenu, {
+        open: true,
+        point: { x: 92, y: 104 },
+        ariaLabel: "图片操作",
+        keyboardTriggered: true,
+        restoreFocusTarget: null,
+        onClose: () => {},
+        onCopy: () => {},
+      }),
+    );
+    assert.equal(keyDialogHtml.includes('popover="manual"'), true, "模态 dialog 内菜单须使用 popover=manual 提升顶层");
+    assert.equal(keyDialogHtml.includes("min-width:112px"), true, "模态 dialog 内图片菜单须保持 112px 紧凑下限");
+    assert.equal(keyDialogHtml.includes("复制图片"), true, "模态 dialog 内图片菜单须包含唯一项「复制图片」");
+    assert.equal(keyDialogHtml.includes('data-highlighted="true"'), true, "键盘触发打开模态内菜单时首项「复制图片」须处于高亮态");
+
+    const pointerDialogHtml = renderToStaticMarkup(
+      React.createElement(mediaMenuMod.DialogInlineImageMenu, {
+        open: true,
+        point: { x: 240, y: 160 },
+        ariaLabel: "图片操作",
+        keyboardTriggered: false,
+        restoreFocusTarget: null,
+        onClose: () => {},
+        onCopy: () => {},
+      }),
+    );
+    assert.equal(pointerDialogHtml.includes('data-highlighted="true"'), false, "指针右键打开模态内菜单不得预高亮首项");
+
+    // 验证 Esc 阻断冒泡（不误关父 dialog）并按 keyboardTriggered 决定是否回焦触发器
+    let closeCount = 0;
+    let copyCount = 0;
+    const menuItemEl = {
+      textContent: "复制图片",
+      isConnected: true,
+      disabled: false,
+      focusCalls: 0,
+      focus() {
+        this.focusCalls += 1;
+      },
+    };
+    const makeKeyEvent = key => {
+      const ev = {
+        key,
+        prevented: false,
+        stopped: false,
+        immediateStopped: false,
+        preventDefault() {
+          this.prevented = true;
+        },
+        stopPropagation() {
+          this.stopped = true;
+        },
+        stopImmediatePropagation() {
+          this.immediateStopped = true;
+        },
+      };
+      return ev;
+    };
+
+    const escEvent = makeKeyEvent("Escape");
+    mediaMenuMod.handleDialogInlineImageMenuKeyDown(escEvent, {
+      menuItemEl,
+      onCopy: () => {
+        copyCount += 1;
+      },
+      onCloseWithRestore: () => {
+        closeCount += 1;
+        mediaMenuMod.restoreImageContextMenuFocus(true, imgThumbBtn);
+      },
+    });
+    assert.equal(escEvent.prevented, true);
+    assert.equal(escEvent.stopped, true);
+    assert.equal(escEvent.immediateStopped, true, "模态 dialog 内按 Esc 须 stopImmediatePropagation 避免误关父 dialog");
+    assert.equal(closeCount, 1);
+    assert.equal(imgThumbBtn.focusCalls, 1, "键盘打开模态内图片菜单按 Esc 须回焦触发器");
+    assert.deepEqual(imgThumbBtn.focusOpts, { preventScroll: true });
+
+    // 指针右键打开时关闭不得回焦触发器
+    assert.equal(mediaMenuMod.restoreImageContextMenuFocus(false, imgThumbBtn), false);
+    assert.equal(imgThumbBtn.focusCalls, 1, "指针右键打开图片菜单关闭不得回焦触发器");
+
+    // 方向键聚焦「复制图片」菜单项，Enter 激活复制并关闭
+    const arrowEvent = makeKeyEvent("ArrowDown");
+    mediaMenuMod.handleDialogInlineImageMenuKeyDown(arrowEvent, {
+      menuItemEl,
+      onCopy: () => {
+        copyCount += 1;
+      },
+      onCloseWithRestore: () => {
+        closeCount += 1;
+      },
+    });
+    assert.equal(arrowEvent.prevented, true);
+    assert.equal(menuItemEl.focusCalls, 1, "方向键须聚焦「复制图片」菜单项");
+
+    const enterEvent = makeKeyEvent("Enter");
+    mediaMenuMod.handleDialogInlineImageMenuKeyDown(enterEvent, {
+      menuItemEl,
+      onCopy: () => {
+        copyCount += 1;
+      },
+      onCloseWithRestore: () => {
+        closeCount += 1;
+      },
+    });
+    assert.equal(enterEvent.prevented, true);
+    assert.equal(copyCount, 1, "键盘 Enter 须执行复制图片");
+    assert.equal(closeCount, 2, "键盘 Enter 执行后须关闭菜单");
+
+    const tabEvent = makeKeyEvent("Tab");
+    mediaMenuMod.handleDialogInlineImageMenuKeyDown(tabEvent, {
+      menuItemEl,
+      onCopy: () => {
+        copyCount += 1;
+      },
+      onCloseWithRestore: () => {
+        closeCount += 1;
+      },
+    });
+    assert.equal(closeCount, 3, "按 Tab 须关闭模态内图片菜单");
+
+    // 4) 所有图片入口统一复用 useImageContextMenu，消除分散实现与事件截断缺陷
+    const composerBarSrc = readFileSync(path.join(WORKSPACE_SRC_DIR, "workspace/conversation/ComposerAttachmentsBar.tsx"), "utf8");
+    const paneHelpersSrc = readFileSync(path.join(WORKSPACE_SRC_DIR, "workspace/conversation/ConversationPaneHelpers.tsx"), "utf8");
+    const mdViewSrc = readFileSync(path.join(MARKDOWN_ENGINE_DIR, "MarkdownView.tsx"), "utf8");
+    const mediaMenuSrc = readFileSync(path.join(WORKSPACE_SRC_DIR, "workspace/media/useImageContextMenu.tsx"), "utf8");
+
+    assert.match(composerBarSrc, /useImageContextMenu\(/, "ComposerAttachmentsBar 图片缩略图必须复用 useImageContextMenu");
+    assert.doesNotMatch(
+      composerBarSrc,
+      /<ContextMenu[\s\S]*?<div\s+onContextMenu=\{event => \{\s*event\.stopPropagation\(\);/,
+      "ComposerAttachmentsBar 不得在 ContextMenu 内层 stopPropagation 阻断右键弹出",
+    );
+    assert.match(paneHelpersSrc, /useImageContextMenu\(/, "ImageViewGroupBlock 缩略图必须复用 useImageContextMenu");
+    assert.doesNotMatch(paneHelpersSrc, /const \[imgMenu,\s*setImgMenu\]/, "ImageViewGroupBlock 不得保留重复的 imgMenu 状态实现");
+    assert.match(mdViewSrc, /useImageContextMenu\(/, "MarkdownView 正文图片与 Mermaid 必须复用 useImageContextMenu");
+    assert.match(mediaMenuSrc, /resolveImageCandidates:\s*resolveClipboardImageCandidates/, "useImageContextMenu 必须透传 resolveClipboardImageCandidates");
+
+    // SSR 渲染回归：ComposerAttachmentsBar 与 ImageViewGroupBlock 接入 useImageContextMenu 后渲染无异常
+    const barHtml = renderToStaticMarkup(
+      React.createElement(composerBarMod.ComposerAttachmentsBar, {
+        attachments: [
+          {
+            id: "att-img-1",
+            kind: "staged-image",
+            name: "demo.png",
+            mime: "image/png",
+            previewUrl: "/api/input-files/00000000-0000-4000-8000-000000000055/0/image/thumbnail",
+          },
+        ],
+      }),
+    );
+    assert.equal(barHtml.includes("composer-attachment-preview"), true, "ComposerAttachmentsBar 接入 useImageContextMenu 后须正常渲染图片预览按钮");
+
+    const ivHtml = renderToStaticMarkup(
+      React.createElement(paneHelpersMod.ImageViewGroupBlock, {
+        steps: [
+          {
+            id: "iv-lp0814",
+            kind: "imageView",
+            status: "completed",
+            title: "查看图像",
+            imagePaths: ["E:/shots/demo.png"],
+            remoteImages: [{ source: "E:/shots/demo.png", url: "/api/images/abcdefghijklmnopqrst1234" }],
+          },
+        ],
+      }),
+    );
+    assert.equal(ivHtml.includes('data-role="image-view-thumb"'), true, "ImageViewGroupBlock 接入 useImageContextMenu 后须正常渲染看图缩略图");
+
+    // 5) 函数式 image 延迟取最新节点（兼容 Mermaid 换肤替换内部 <img>）与多通道回退
+    const origNav = globalThis.navigator;
+    const origClipItem = globalThis.ClipboardItem;
+    const origFetch = globalThis.fetch;
+    const copiedBlobs = [];
+    const fetchedUrls = [];
+    const png1 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+    const png2 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let currentDiagramImg = { originalImageSource: png1 };
+    const lazyGetter = () => currentDiagramImg;
+    // 模拟 Mermaid 换肤替换了内部 <img>
+    currentDiagramImg = { originalImageSource: png2 };
+    try {
+      Object.defineProperty(globalThis, "navigator", {
+        configurable: true,
+        value: {
+          clipboard: {
+            async write(items) {
+              const entry = items[0];
+              const val = await entry.data["image/png"];
+              copiedBlobs.push(val);
+            },
+          },
+        },
+      });
+      globalThis.ClipboardItem = class MockClipboardItem {
+        constructor(data) {
+          this.data = data;
+        }
+      };
+      globalThis.fetch = async url => {
+        fetchedUrls.push(String(url));
+        return { ok: true, blob: async () => new Blob([new Uint8Array([137, 80, 78, 71])], { type: "image/png" }) };
+      };
+      const copyRes = await mediaActionsMod.copyImageElementToClipboard(lazyGetter);
+      assert.equal(copyRes.ok, true, "函数式 image 延迟取最新节点须成功复制");
+      assert.equal(fetchedUrls.length, 0, "内联 data: PNG 换肤后复制不得走 fetch");
+      assert.equal(copiedBlobs.length, 1);
+      const expectedBytes = Buffer.from(png2.split(",")[1], "base64");
+      const actualBytes = Buffer.from(await copiedBlobs[0].arrayBuffer());
+      assert.deepEqual(actualBytes, expectedBytes, "复制内容必须为换肤后的最新 Mermaid 图表而非旧节点");
+    } finally {
+      Object.defineProperty(globalThis, "navigator", { configurable: true, value: origNav });
+      globalThis.ClipboardItem = origClipItem;
+      globalThis.fetch = origFetch;
+    }
+  } finally {
+    globalThis.document = origDocument;
+    await viteServer.close();
+    rmSync(cacheDir, { recursive: true, force: true });
+  }
 });

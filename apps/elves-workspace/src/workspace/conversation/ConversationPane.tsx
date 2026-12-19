@@ -1,10 +1,12 @@
-import { ContextMenu, type ContextMenuItem, type ContextMenuPoint, Icon, cn } from "@elves/ui";
-import { type MouseEvent, useCallback, useMemo, useRef, useState } from "react";
-import { MarkdownView, type RemoteImageAssetLike, type RemoteVideoAssetLike } from "../../engines/markdown";
-import { VirtualizedTranscript } from "../../engines/virtual";
+import { type ContextMenuItem, Icon, cn, copyText } from "@elves/ui";
+import { useCallback, useEffect, useMemo, useRef } from "react";
+import { canForkOrRewind } from "../../../../../assets/harness/core/action-guards.js";
+import { MarkdownView } from "../../engines/markdown";
+import { type ScrollAnchorController, VirtualizedTranscript } from "../../engines/virtual";
+import { notice as protocolNotice } from "../../protocol/ui/host-hooks";
+import { resolveUserMessageSkillOptions } from "../workspaceViewProjectors";
 import { ConversationDockStage } from "./ConversationDockStage";
 import {
-  MessageRowContentLayers,
   type MessageRowProps,
   MessageVersionPager,
   QuestionRepliesContent,
@@ -12,63 +14,122 @@ import {
   buildMessageRowProps,
   renderSpecialRoleRow,
 } from "./ConversationMessageRow";
+import { usePaneComposerScroll, usePaneMessageActionCaps, usePaneReadAndDockLifecycle, useTranscriptStageHistoryActions } from "./ConversationPaneActions";
 import {
   ConversationDefaultEmptyState,
   PreservedReceiptsFooter,
   SubagentMetaHeader,
   notifyCopyImageStatus,
-  useConversationDockController,
   useConversationPaneInteractions,
 } from "./ConversationPaneHelpers";
 import {
-  type ConversationPaneIdentity,
-  type TranscriptItem,
-  collapseTranscriptRetryErrorItems,
-  formatReasoningEffortLabel,
-  shouldShowOptimisticMessageInTranscript,
-} from "./conversationModel";
-import type { ConversationPaneProps, MessageQuoteSelectionPayload } from "./conversationPaneTypes";
+  type ConversationPaneProps,
+  type ConversationTranscriptStageProps,
+  DetachedReturnLatestBar,
+  MessageRowShell,
+  type PaneMessageRowProps,
+  TranscriptStageHeader,
+  TranscriptTurnRowWrapper,
+  buildRetryMarkdownMediaAsset,
+  useMessageBubbleBindings,
+  usePaneGoalController,
+  usePaneMediaAndJumpActions,
+  usePaneSendTimingEffects,
+} from "./ConversationPaneParts";
+import { formatReasoningEffortLabel } from "./conversationModel";
+import {
+  bindConversationPaneFocusTracking,
+  detachAutoFollowBeforeScrollNavigate,
+  executeCopyTranscriptItem,
+  isPaneAllowForkEnabled,
+  resolveLiveTurnEditFlags,
+  resolvePaneCollectedQuoteCount,
+} from "./conversationPaneModel";
 import { GoalBannerCard } from "./GoalBannerCard";
 import { MediaLightbox, VideoLightbox } from "./MediaLightbox";
-import type { PromptSubmitPayload } from "./PromptComposer";
 import { QuoteSelectionToolbar } from "./QuoteSelectionToolbar";
-import { StaticUserQuotesBar } from "./StaticUserQuotesBar";
-import {
-  type ExtendedTranscriptItem,
-  collectUserFileCapsules,
-  evaluateMessageContextMenuEvent,
-  readSelectionWithinNode,
-  resolveMarkdownVideoTarget,
-} from "./UserMessageLayers";
+import { StaticUserQuotesBar, dispatchQuoteSelectionInPane } from "./StaticUserQuotesBar";
+import { readSelectionWithinNode } from "./UserMessageLayers";
 import { UserMessageNavRail } from "./UserMessageNavRail";
 
-export type { ConversationPaneProps, MessageQuoteSelectionPayload } from "./conversationPaneTypes";
+export type { ConversationPaneProps } from "./ConversationPaneParts";
+export type { MessageQuoteSelectionPayload } from "./conversationPaneTypes";
+export type { ResolvePaneMessageActionsInput } from "./ConversationPaneActions";
+export type {
+  BindConversationPaneFocusOptions,
+  ComposerScrollController,
+  ComposerScrollControllerOptions,
+  ConversationPaneFocusHandle,
+  ConversationPaneFocusRootLike,
+} from "./conversationPaneModel";
+export { HistoryLoadButton } from "./ConversationPaneParts";
+export { resolvePaneMessageActions } from "./ConversationPaneActions";
+export { dispatchQuoteSelectionInPane, enhanceInlineQuoteElements, resolveInlineQuoteActivation } from "./StaticUserQuotesBar";
+export {
+  bindConversationPaneFocusTracking,
+  collectConversationPinnedItemIds,
+  computeSettledTranscriptItemIds,
+  createComposerScrollController,
+  detachAutoFollowBeforeScrollNavigate,
+  executeCopyTranscriptItem,
+  isPaneAllowForkEnabled,
+  observeConversationPaneSendTimingMessages,
+  observeConversationPaneSendTimingQueue,
+  resolvePaneCollectedQuoteCount,
+  resolveTranscriptItemCopyText,
+  shouldSuppressPaneAutoRead,
+} from "./conversationPaneModel";
 
 function MessageTextBubble({ rowProps, isUser }: { readonly rowProps: MessageRowProps; readonly isUser: boolean }) {
   const { item } = rowProps;
-  const questionReplies = item.questionReplies ?? [];
-  const hasVisibleBody =
-    item.text.trim().length > 0 || questionReplies.length > 0 || (isUser && ((item.skills?.length ?? 0) > 0 || (item.inlineQuotes?.length ?? 0) > 0));
-  const remoteImages = item.remoteImages as readonly RemoteImageAssetLike[] | undefined;
-  const remoteVideos = item.remoteVideos as readonly RemoteVideoAssetLike[] | undefined;
+  const {
+    bubbleRef,
+    threadRecord,
+    questionReplies,
+    hasVisibleBody,
+    remoteImages,
+    remoteVideos,
+    bubbleHandlers,
+    handleOpenSkillFile,
+    handleActivateInlineQuote,
+  } = useMessageBubbleBindings(rowProps, isUser);
+  // 按 6072e9be6 恢复（LP-0639）：旧位置 assets/harness/features/messages/user-content.js:209-298；
+  // 统一解析三端（Codex / Claude / Antigravity）用户消息正文行内 Skill 选项并透传给 MarkdownView。
+  const userSkillOpts = useMemo(
+    () =>
+      isUser && item.text && questionReplies.length === 0
+        ? resolveUserMessageSkillOptions(item, rowProps.pane.threadId, {
+            backend: rowProps.pane.backend,
+            thread: (threadRecord as Readonly<Record<string, unknown>> | null) ?? null,
+            instanceId: typeof threadRecord?.instanceId === "string" ? threadRecord.instanceId : null,
+          })
+        : {},
+    [isUser, item, questionReplies.length, rowProps.pane.backend, rowProps.pane.threadId, threadRecord],
+  );
+  const stripSkillItem = useMemo(() => {
+    if (!isUser || !item.skills?.length || !item.text || (!userSkillOpts.skills?.length && !userSkillOpts.slashSkills?.length)) return item;
+    const inlineNames = new Set((userSkillOpts.skills ?? []).map(s => s.name));
+    const remaining = item.skills.filter(s => !(inlineNames.has(s.name) && (item.text.includes(`$${s.name}`) || /SKILL\.md\b/iu.test(item.text))));
+    return remaining.length === item.skills.length ? item : { ...item, skills: remaining };
+  }, [isUser, item, userSkillOpts.skills, userSkillOpts.slashSkills]);
+  // 按 6072e9be6 恢复（LP-0622）：旧位置 assets/harness/features/messages/media.js:188-205,232-237；
+  // 正文 Markdown 图片失败占位点击触发所属轮次单轮刷新，并透传 retryOwnerKey 与 mediaReadVersion 支撑版本推进自动重载。
+  const handleRetryMarkdownMedia = useMemo(
+    () =>
+      rowProps.onRetryMedia
+        ? (source: string, alt: string) => rowProps.onRetryMedia!(buildRetryMarkdownMediaAsset(source, alt, remoteImages), item)
+        : undefined,
+    [item, remoteImages, rowProps.onRetryMedia],
+  );
 
   // 用户拍板 OPT-011（items.js:126,144）：空正文仅引用或仅附件时不产生空 .user-bubble 外框
   if (isUser && !hasVisibleBody) return null;
 
-  const handleBubbleClick = (event: MouseEvent<HTMLDivElement>) => {
-    if (!(event.target instanceof Element)) return;
-    const previewBtn = event.target.closest("button.message-video-preview");
-    if (!(previewBtn instanceof HTMLElement)) return;
-    const videoTarget = resolveMarkdownVideoTarget(previewBtn, remoteVideos);
-    if (!videoTarget) return;
-    event.preventDefault();
-    rowProps.onPreviewVideo(videoTarget);
-  };
-
   return (
     <div
+      ref={bubbleRef}
       data-role={isUser ? "user-bubble" : "assistant-body"}
-      onClick={handleBubbleClick}
+      {...bubbleHandlers}
       className={cn(
         "max-w-full text-[length:var(--font-size,14px)] text-fg select-text",
         // 用户要求（6072e9be6:conversation.css:14,18,381,839,943）：
@@ -81,417 +142,314 @@ function MessageTextBubble({ rowProps, isUser }: { readonly rowProps: MessageRow
       )}
     >
       {/* 用户要求（user-content.js:212 & conversation.css:31）：无底框行内 Skill 标签统一到三端用户气泡；有效路径支持点击打开 SKILL.md */}
-      {isUser ? <UserInlineSkillsStrip item={item} onOpenFileLink={rowProps.onOpenFileLink} /> : null}
-
-      {/* 用户要求（question-reply.js:9）：经远程会话发出的提问回复以独立用户气泡可见，未作答题目显示“未回答” */}
-      <QuestionRepliesContent questionReplies={questionReplies} />
-
-      {/* 用户要求（user-content.js:139）：保留提问原文，不对服务端分离后的 displayText 做破坏性正则裁剪 */}
-      {item.text ? (
+      {isUser ? <UserInlineSkillsStrip item={stripSkillItem} onOpenFileLink={rowProps.onOpenFileLink} /> : null}
+      {/* 按 6072e9be6 恢复（LP-0631）：旧位置 assets/harness/features/messages/items.js:39-44 & question-reply.js:9-11；
+          存在结构化问答回复时仅按方案 A 渲染问答气泡，与 Markdown 正文互斥。 */}
+      {questionReplies.length > 0 ? (
+        <QuestionRepliesContent questionReplies={questionReplies} />
+      ) : item.text ? (
         <MarkdownView
           text={item.text}
           streaming={item.streaming === true}
           userMessage={isUser}
+          skills={isUser ? userSkillOpts.skills : undefined}
+          slashSkills={isUser ? userSkillOpts.slashSkills : undefined}
+          skillLink={isUser ? userSkillOpts.skillLink : undefined}
           inlineQuotes={item.inlineQuotes}
           remoteImages={remoteImages}
           remoteVideos={remoteVideos}
           onPreviewMedia={rowProps.onPreviewMarkdownMedia}
+          retryOwnerKey={rowProps.retryOwnerKey}
+          mediaReadVersion={rowProps.mediaReadVersion}
+          onRetryMedia={handleRetryMarkdownMedia}
           onCopyImageStatus={rowProps.onCopyImageStatus ?? notifyCopyImageStatus}
           onOpenFileLink={rowProps.onOpenFileLink}
+          onOpenSkillFile={handleOpenSkillFile}
+          onActivateInlineQuote={handleActivateInlineQuote}
+          onNotice={rowProps.onNotice}
           onOpenBrowser={rowProps.onOpenBrowser}
           getFileMenuOptions={rowProps.getFileMenuOptions}
           openFileContextMenu={rowProps.openFileContextMenu}
           prefetchFileContextMenu={rowProps.prefetchFileContextMenu}
+          verifyImplicitFileRefs={rowProps.verifyImplicitFileRefs}
+          resolveImplicitFileRef={rowProps.resolveImplicitFileRef}
+          probeImplicitFileRefs={rowProps.probeImplicitFileRefs}
+          implicitFileRefOwnerKey={rowProps.implicitFileRefOwnerKey}
           onCopyCode={rowProps.onCopyCode}
           renderMermaidBlock={rowProps.renderMermaidBlock}
           onMermaidModeToggle={rowProps.onToggleActivity}
         />
       ) : null}
-
       {isUser ? <MessageVersionPager item={item} onSwitchMessageEditVersion={rowProps.onSwitchMessageEditVersion} /> : null}
     </div>
   );
 }
 
-interface ControlledMenuState {
-  readonly open: boolean;
-  readonly point: ContextMenuPoint;
-  readonly items: readonly ContextMenuItem[];
-  readonly ariaLabel: string;
-  readonly minWidth?: number;
-}
-
-/**
- * 构建并驱动消息行受控右键菜单（对齐 S6 正文右键 & I-04）：
- * 1) 右键点击图片、视频、Mermaid、本地文件链接或子菜单已处理事件时绝不劫持拦截；
- * 2) 当消息内存在非空正文选区时弹出旧版选区右键菜单（引用到输入框 + 复制 Ctrl+C），不得被外层覆写成「复制全文 / 分支到新聊天」；
- * 3) 仅无选区且非媒体/文件链接处弹出消息级右键菜单。
- */
-function useMessageRowContextMenu({
-  rowRef,
-  item,
-  pane,
-  hasCopyableText,
-  canEditThisUserMessage,
-  canForkThisTurn,
-  onCopyFullText,
-  onEditAndResend,
-  onForkAction,
-  onQuoteMessage,
-}: {
-  readonly rowRef: React.RefObject<HTMLDivElement | null>;
-  readonly item: ExtendedTranscriptItem;
-  readonly pane: ConversationPaneIdentity;
-  readonly hasCopyableText: boolean;
-  readonly canEditThisUserMessage: boolean;
-  readonly canForkThisTurn: boolean;
-  readonly onCopyFullText: () => void;
-  readonly onEditAndResend?: (item: TranscriptItem) => void;
-  readonly onForkAction: () => void;
-  readonly onQuoteMessage?: (payload: MessageQuoteSelectionPayload) => void;
-}) {
+export function MessageRow(props: PaneMessageRowProps) {
+  const { item, pane } = props;
+  const rowRef = useRef<HTMLDivElement | null>(null);
   const capturedSelectionRef = useRef("");
-  const [menuState, setMenuState] = useState<ControlledMenuState>({
-    open: false,
-    point: { x: 0, y: 0 },
-    items: [],
-    ariaLabel: "消息操作菜单",
-  });
+  const handleCopyFullText = useCallback(() => {
+    executeCopyTranscriptItem(item, { onCopyMessageText: props.onCopyMessageText, onNotice: props.onNotice });
+  }, [item, props.onCopyMessageText, props.onNotice]);
 
-  const handleQuoteSelection = useCallback(() => {
-    const selected = capturedSelectionRef.current || readSelectionWithinNode(rowRef.current) || item.text || "";
-    if (!selected.trim()) return;
-    onQuoteMessage?.({ message: item, selectedText: selected.trim() });
-  }, [item, onQuoteMessage, rowRef]);
+  const isUser = item.role === "user";
+  const isPendingSteering = isUser && item.pendingSteering === true;
+  // 用户要求（2026-12-07）：支持持久 Codex 与宣告了 ACP `session/fork` 能力的 Antigravity 主会话；
+  // Antigravity 运行中、被动唤醒、压缩中或存在待处理审批/问答时不可分支，保持与服务端 409 校验一致；
+  // Codex 主会话允许在运行中从已结束历史回复分支；离线、只读、Claude、侧边会话与子智能体统一经 describeMessageObject 单源裁决。（LP-0110 / LP-0193 / LP-0230 / LP-0237 / LP-0561 按 6072e9be6 恢复）
+  const allowFork = isPaneAllowForkEnabled(pane);
+  const forkSupported = allowFork && (pane.backend === "codex" ? item.canForkTurn !== false : pane.backend === "antigravity" && item.canForkTurn === true);
+  const actionCaps = usePaneMessageActionCaps(props, forkSupported, canForkOrRewind);
+
+  const handleForkAction = useCallback(() => {
+    if (!actionCaps.canFork || !item.turnId) return;
+    props.onForkTurn?.(item.turnId, item);
+  }, [actionCaps.canFork, item, props]);
 
   const messageMenuItems = useMemo<ContextMenuItem[]>(() => {
     const entries: ContextMenuItem[] = [
-      {
-        id: "copy-full",
-        label: "复制全文",
-        icon: <Icon name="copy" size={14} />,
-        disabled: !hasCopyableText,
-        onSelect: onCopyFullText,
-      },
+      { id: "copy-full", label: "复制全文", icon: <Icon name="copy" size={14} />, disabled: !actionCaps.canCopy, onSelect: handleCopyFullText },
     ];
-    if (pane.capabilities.canQuote && onQuoteMessage) {
+    if (pane.capabilities.canQuote && props.onQuoteMessage) {
       entries.push({
         id: "quote-selection",
         label: "引用所选内容",
         icon: <Icon name="info" size={14} />,
         disabled: !item.text,
-        onSelect: handleQuoteSelection,
+        onSelect: () => {
+          const selected = capturedSelectionRef.current || readSelectionWithinNode(rowRef.current) || item.text || "";
+          if (selected.trim()) props.onQuoteMessage?.({ message: item, selectedText: selected.trim() });
+        },
       });
     }
-    if (canEditThisUserMessage && onEditAndResend) {
+    if (actionCaps.canEdit && props.onEditAndResend) {
       entries.push({
         id: "edit-resend",
         label: "编辑并从此处重发",
         icon: <Icon name="edit" size={14} />,
         separatorBefore: true,
-        onSelect: () => onEditAndResend(item),
+        onSelect: () => props.onEditAndResend?.(item),
       });
     }
-    if (canForkThisTurn && item.turnId) {
+    if (actionCaps.forkVisible && item.turnId) {
       entries.push({
         id: "fork-turn",
         label: "分支到新聊天",
         icon: <Icon name="gitBranch" size={14} />,
-        separatorBefore: !(canEditThisUserMessage && onEditAndResend),
-        onSelect: onForkAction,
+        disabled: actionCaps.forkDisabled,
+        separatorBefore: !(actionCaps.canEdit && props.onEditAndResend),
+        onSelect: handleForkAction,
       });
     }
     return entries;
-  }, [
-    canEditThisUserMessage,
-    canForkThisTurn,
-    handleQuoteSelection,
-    hasCopyableText,
-    item,
-    onCopyFullText,
-    onEditAndResend,
-    onForkAction,
-    onQuoteMessage,
-    pane.capabilities.canQuote,
-  ]);
-
-  const handleArticleContextMenu = useCallback(
-    (event: MouseEvent<HTMLElement>) => {
-      const evaluated = evaluateMessageContextMenuEvent({
-        event,
-        container: rowRef.current,
-        item,
-        threadId: pane.threadId,
-        canQuote: pane.capabilities.canQuote,
-        onQuoteMessage,
-        messageMenuItems,
-      });
-      if (!evaluated) return;
-      capturedSelectionRef.current = evaluated.selectedText;
-      setMenuState({
-        open: true,
-        point: evaluated.point,
-        items: evaluated.items,
-        ariaLabel: evaluated.ariaLabel,
-        minWidth: evaluated.minWidth,
-      });
-    },
-    [item, messageMenuItems, onQuoteMessage, pane.capabilities.canQuote, pane.threadId, rowRef],
-  );
-
-  const handleMenuOpenChange = useCallback((nextOpen: boolean) => {
-    setMenuState(prev => ({ ...prev, open: nextOpen }));
-  }, []);
-
-  return { menuState, handleArticleContextMenu, handleMenuOpenChange };
-}
-
-function MessageRow(props: MessageRowProps) {
-  const { item, pane, isDesktopClient, isAndroidContainer, isHighlighted, isEditing } = props;
-  const rowRef = useRef<HTMLDivElement | null>(null);
-
-  const handleCopyFullText = useCallback(() => {
-    const content = item.text || item.errorMessage || item.errorPayload?.message || "";
-    if (!content) return;
-    if (props.onCopyMessageText) props.onCopyMessageText(content, item);
-    else if (typeof globalThis.navigator?.clipboard?.writeText === "function") void globalThis.navigator.clipboard.writeText(content);
-  }, [item, props]);
-
-  const isUser = item.role === "user";
-  const isPendingSteering = isUser && item.pendingSteering === true;
-  const hasCopyableText = Boolean(item.text || item.errorMessage || item.errorPayload?.message);
-  const canEditThisUserMessage =
-    !pane.capabilities.readOnly && pane.capabilities.canEditMessages && isUser && !item.outcomeUnknown && item.sendStatus !== "unknown" && !isPendingSteering;
-
-  // 用户要求（AGENTS.md Antigravity 约束 & fork.js:26 & message-actions.js:124）：
-  // - Antigravity 会话从 Fork 菜单与操作中明确排除（pane.backend === "antigravity" 一律禁止 Fork）；
-  // - 仅持久 Codex 主会话的已结束助手回复支持通过回复下方 ⋯ 菜单或消息右键菜单触发“分支到新聊天”；
-  // - 侧边会话、子智能体、流式未完成回复与用户消息均不开放 Fork。
-  const canForkThisTurn = Boolean(
-    !pane.capabilities.readOnly &&
-      pane.paneKind === "main" &&
-      pane.backend === "codex" &&
-      item.role === "assistant" &&
-      !item.streaming &&
-      item.canForkTurn !== false &&
-      item.turnId &&
-      props.onForkTurn,
-  );
-
-  const handleForkAction = useCallback(() => {
-    if (pane.backend === "antigravity" || !canForkThisTurn || !item.turnId) return;
-    props.onForkTurn?.(item.turnId, item);
-  }, [canForkThisTurn, item, pane.backend, props]);
-
-  const userFileCapsules = useMemo(() => (isUser ? collectUserFileCapsules(item) : []), [isUser, item]);
-  const { menuState, handleArticleContextMenu, handleMenuOpenChange } = useMessageRowContextMenu({
-    rowRef,
-    item,
-    pane,
-    hasCopyableText,
-    canEditThisUserMessage,
-    canForkThisTurn,
-    onCopyFullText: handleCopyFullText,
-    onEditAndResend: props.onEditAndResend,
-    onForkAction: handleForkAction,
-    onQuoteMessage: props.onQuoteMessage,
-  });
+  }, [actionCaps, handleCopyFullText, handleForkAction, item, pane.capabilities.canQuote, props]);
 
   const specialRow = renderSpecialRoleRow(props);
   if (specialRow) return specialRow;
-
-  const hasQuotesLayer = isUser && !isEditing && (item.quotes?.length ?? 0) > 0;
+  const hasQuotesLayer = isUser && !props.isEditing && (item.quotes?.length ?? 0) > 0;
 
   return (
-    <div className={cn("w-full pt-[6px] pb-[20px]", isUser && "max-[760px]:pb-[14px]")}>
-      {/* 用户要求（items.js:59 & conversation.css:838,846,1674）：已发送用户消息采用「图片 → 文件 → 引用 → 正文气泡」四层独立兄弟结构（gap 8px）；助手消息正文与操作栏之间零额外 gap。 */}
-      <article
-        ref={rowRef}
-        data-message-id={item.id}
-        data-native-id={item.nativeId ?? undefined}
-        data-turn-id={item.turnId ?? undefined}
-        data-message-role={item.role}
-        data-pending-steering={isPendingSteering ? "true" : undefined}
-        data-highlighted={isHighlighted ? "true" : "false"}
-        onContextMenu={handleArticleContextMenu}
-        className={cn(
-          "message group/msg flex w-full min-w-0 flex-col rounded-[12px] transition-colors duration-300 motion-reduce:transition-none",
-          isUser ? "user-message items-end gap-2" : "agent-message items-start gap-0",
-          isHighlighted && "user-msg-nav-flash bg-accent-solid/10 ring-1 ring-accent-solid/45",
-        )}
-      >
-        <MessageRowContentLayers
-          props={props}
-          isUser={isUser}
-          isPendingSteering={isPendingSteering}
-          hasCopyableText={hasCopyableText}
-          canEditThisUserMessage={canEditThisUserMessage}
-          canForkThisTurn={canForkThisTurn}
-          userFileCapsules={userFileCapsules}
-          quotesSlot={hasQuotesLayer ? <StaticUserQuotesBar quotes={item.quotes!} onJumpToQuoteSource={props.onJumpToQuoteSource} /> : null}
-          textBubbleSlot={<MessageTextBubble rowProps={props} isUser={isUser} />}
-          onCopyFullText={handleCopyFullText}
-          onForkAction={handleForkAction}
-        />
-      </article>
-
-      <ContextMenu
-        open={menuState.open}
-        anchorPoint={menuState.point}
-        items={menuState.items}
-        minWidth={menuState.minWidth}
-        isDesktopClient={isDesktopClient}
-        isAndroidContainer={isAndroidContainer}
-        ariaLabel={menuState.ariaLabel}
-        onOpenChange={handleMenuOpenChange}
-      />
-    </div>
+    <MessageRowShell
+      props={props}
+      rowRef={rowRef}
+      capturedSelectionRef={capturedSelectionRef}
+      isUser={isUser}
+      isPendingSteering={isPendingSteering}
+      actionCaps={actionCaps}
+      messageMenuItems={messageMenuItems}
+      // 按 6072e9be6 恢复（LP-0656）：旧位置 assets/harness/features/quotes/render.js:626-669，静态引用条透传会话级定位处理器且缺省时亦可直接定位
+      quotesSlot={hasQuotesLayer ? <StaticUserQuotesBar quotes={item.quotes!} onJumpToQuoteSource={props.onJumpToQuoteSource} /> : null}
+      textBubbleSlot={<MessageTextBubble rowProps={props} isUser={isUser} />}
+      onCopyFullText={handleCopyFullText}
+      onForkAction={handleForkAction}
+    />
   );
 }
 
-function ConversationTranscriptStage({
-  props,
-  transcriptHostRef,
-  visibleItems,
-  retryChainSummary,
-  sessionKey,
-  nonAbsorbingResizeToken,
-  userSendSignal,
-  hasActiveDock,
-  interactions,
-  onToggleActivity,
-  onTranscriptAreaClick,
-}: {
-  readonly props: ConversationPaneProps;
-  readonly transcriptHostRef: React.RefObject<HTMLDivElement | null>;
-  readonly visibleItems: readonly TranscriptItem[];
-  readonly retryChainSummary: ReturnType<typeof collapseTranscriptRetryErrorItems>;
-  readonly sessionKey: string;
-  readonly nonAbsorbingResizeToken: number;
-  readonly userSendSignal: number;
-  readonly hasActiveDock: boolean;
-  readonly interactions: ReturnType<typeof useConversationPaneInteractions>;
-  readonly onToggleActivity: () => void;
-  readonly onTranscriptAreaClick: () => void;
-}) {
-  const {
-    pane,
-    preservedReceipts = [],
-    windowMode = "live_tail",
-    onReturnToLatest,
-    isStreaming = false,
-    confirmedRunning = false,
-    hasOlderItems = false,
-    isLoadingOlder = false,
-    onAtTopLoadOlder,
-    onCheckReceiptStatus,
-    scrollAnchorRef,
-    onAutoFollowChange,
-    isAndroidContainer = false,
-    isMobileViewport = false,
-    creating = false,
-    historyError,
-    onRetryHistory,
-    emptyState,
-  } = props;
-
+function ConversationTranscriptStage({ props, refs, state, handlers }: ConversationTranscriptStageProps) {
+  const { pane, preservedReceipts = [], windowMode = "live_tail", isStreaming = false, confirmedRunning = false } = props;
+  const { isLoadingOlder = false, isAndroidContainer = false, isMobileViewport = false, creating = false } = props;
   const isRunning = confirmedRunning === true || isStreaming;
+  const isCompacting = props.compacting === true || ["pending", "running", "unknown"].includes(props.compactionState?.state ?? "");
+  const history = useTranscriptStageHistoryActions({
+    props,
+    visibleItems: state.visibleItems,
+    isRunning,
+    highlightedMessageId: state.interactions.highlightedMessageId,
+    transcriptHostRef: refs.transcriptHostRef,
+    localScrollAnchorRef: refs.localScrollAnchorRef,
+  });
+  const { onExpandComposerForQuote } = handlers;
+  const { handleLoadTurnOlderItems, handleScrollToVirtualTurn } = history;
+
+  // 按 6072e9be6 恢复（LP-0556 / LP-0825）：旧位置 assets/harness/features/conversation/conversation-pane.js:3170-3173,883-921
+  const handleBeforeScrollNavigate = useCallback(() => {
+    detachAutoFollowBeforeScrollNavigate(refs.localScrollAnchorRef.current, props.onAutoFollowChange);
+    refs.localScrollAnchorRef.current?.beginProgrammaticNavigation({ smooth: false, durationMs: 160 });
+  }, [props.onAutoFollowChange, refs.localScrollAnchorRef]);
+
+  const effectiveInteractions = useMemo(
+    () => ({ ...state.interactions, handleJumpToMessage: handlers.onJumpToMessageWithLock, handleJumpToQuoteSource: handlers.onJumpToQuoteSource }),
+    [handlers.onJumpToMessageWithLock, handlers.onJumpToQuoteSource, state.interactions],
+  );
+  const isBlockedFromReengage = useCallback(() => handlers.isComposerScrollCollapsed() || windowMode === "detached", [handlers, windowMode]);
+  const handleBottomScrollWhileBlocked = useCallback(() => {
+    if (windowMode !== "detached") props.onExpandComposerAtBottom?.();
+  }, [props, windowMode]);
 
   return (
     <div
       id={pane.paneKind === "main" ? "messages" : undefined}
-      ref={transcriptHostRef}
-      className="relative flex min-h-0 flex-1 flex-col"
-      onClick={onTranscriptAreaClick}
+      ref={refs.transcriptHostRef}
+      className="messages relative flex min-h-0 flex-1 flex-col"
+      onClick={handlers.onTranscriptAreaClick}
     >
       <UserMessageNavRail
-        items={visibleItems}
-        leftGutterPx={interactions.leftGutterPx}
+        items={state.visibleItems}
+        leftGutterPx={state.interactions.leftGutterPx}
         isDesktopMain={pane.paneKind === "main" && !isMobileViewport && !isAndroidContainer}
         enabled={props.showUserMessageNavRail !== false}
         ownerScope={props.navOwnerScope || pane.paneId}
         threadId={pane.threadId}
-        activeMessageId={interactions.highlightedMessageId}
-        onJumpToMessage={interactions.handleJumpToMessage}
+        activeMessageId={state.interactions.highlightedMessageId}
+        remoteEntries={props.navRemoteEntries}
+        readTurnIndex={props.onReadTurnIndex}
+        onNavGutterEligibleChange={props.onNavGutterEligibleChange}
+        syncErrorMessage={props.navSyncErrorMessage}
+        syncLoading={props.navSyncLoading}
+        onRetrySync={props.onNavRetrySync}
+        onBeforeScrollNavigate={handleBeforeScrollNavigate}
+        onJumpToMessage={handlers.onJumpToMessageWithLock}
+        onJumpToRemoteTurn={props.onJumpToRemoteTurn}
+        onScrollToVirtualTurn={handleScrollToVirtualTurn}
+        // 按 6072e9be6 恢复（LP-0593）：旧位置 assets/harness/features/conversation/user-message-nav.js:11,14,786；透传导航错误提示并兜底全局 protocolNotice。
+        onNotice={props.onNavNotice ?? props.onQuoteNotice ?? protocolNotice}
       />
 
       {pane.capabilities.canQuote && props.onQuoteMessage ? (
         <QuoteSelectionToolbar
-          containerRef={transcriptHostRef}
+          containerRef={refs.transcriptHostRef}
           enabled={pane.capabilities.canQuote}
           isAndroidContainer={isAndroidContainer}
+          inMobileFullScreen={props.inMobileFullScreen}
+          collectedQuoteCount={resolvePaneCollectedQuoteCount(props)}
+          onReturnToConversationFromMobileScreen={props.onReturnToConversationFromMobileScreen}
+          // 按 6072e9be6 恢复（LP-0657 / LP-0848）：旧位置 assets/harness/features/quotes/toolbar.js:187,239-246；
+          // 手机全屏留页收集不抢先展开底层输入区；桌面划词复制走统一 copyText（带降级与 Toast 反馈）。
+          onCopySelection={props.onCopySelection ?? (text => void copyText(text))}
           onQuoteSelection={payload => {
-            const targetItem = visibleItems.find(entry => entry.id === payload.messageId) ?? visibleItems.at(-1);
-            if (!targetItem) return;
-            props.onQuoteMessage?.({
-              message: targetItem,
-              selectedText: payload.text,
-              kind: payload.kind,
-              role: payload.role,
-              sourcePath: payload.sourcePath,
-              sourceProjectId: payload.sourceProjectId,
-              sourceThreadId: payload.sourceThreadId ?? pane.threadId ?? undefined,
-              lineStart: payload.lineStart,
-              lineEnd: payload.lineEnd,
-              language: payload.language,
-              inMobileFullScreen: payload.inMobileFullScreen,
+            if (!payload.inMobileFullScreen) onExpandComposerForQuote();
+            dispatchQuoteSelectionInPane({
+              payload,
+              visibleItems: state.visibleItems,
+              threadId: pane.threadId,
+              hasActiveDock: state.hasActiveDock,
+              dispatchDockEvent: state.dispatchDockEvent,
+              onQuoteMessage: props.onQuoteMessage,
             });
           }}
         />
       ) : null}
 
       <VirtualizedTranscript
-        items={visibleItems}
-        sessionKey={sessionKey}
+        items={state.visibleItems}
+        sessionKey={state.sessionKey}
         isStreaming={isStreaming}
         isRunning={confirmedRunning === true}
-        hasOlderItems={hasOlderItems}
+        hasOlderItems={props.hasOlderItems === true}
         isLoadingOlder={isLoadingOlder}
-        onAtTopLoadOlder={onAtTopLoadOlder}
-        nonAbsorbingResizeToken={nonAbsorbingResizeToken}
-        userSendSignal={userSendSignal}
-        scrollAnchorRef={scrollAnchorRef}
-        onAutoFollowChange={onAutoFollowChange}
+        historyLoadingTurnId={history.loadingTurnId}
+        pinnedItemIds={history.pinnedItemIds}
+        settledItemIds={history.settledItemIds}
+        onAtTopLoadOlder={props.onAtTopLoadOlder}
+        nonAbsorbingResizeToken={state.nonAbsorbingResizeToken}
+        userSendSignal={state.userSendSignal}
+        isBlockedFromReengage={isBlockedFromReengage}
+        onBottomScrollWhileBlocked={handleBottomScrollWhileBlocked}
+        onUserScrollDelta={handlers.onUserScrollDelta}
+        onBeforeJumpToBottom={handlers.onBeforeJumpToBottom}
+        isDetached={windowMode === "detached"}
+        onReturnToLatest={props.onReturnToLatest}
+        onReachedBottomRead={handlers.onReachedBottomRead}
+        scrollAnchorRef={refs.handleScrollAnchorRef}
+        onAutoFollowChange={props.onAutoFollowChange}
         scrollContainerClassName={pane.paneKind === "main" ? "conversation-messages-scroller--main" : "px-3 py-5"}
-        footer={<PreservedReceiptsFooter preservedReceipts={preservedReceipts} onCheckReceiptStatus={onCheckReceiptStatus} />}
+        header={
+          <TranscriptStageHeader
+            pane={pane}
+            forkedFrom={props.forkedFrom}
+            historyError={props.historyError}
+            historyErrorCode={props.historyErrorCode}
+            visibleItemsLength={state.visibleItems.length}
+            onRetryHistory={props.onRetryHistory}
+            onSelectForkSource={props.onSelectForkSource}
+            anyHistoryLoading={history.anyHistoryLoading}
+            isLoadingOlder={isLoadingOlder}
+            loadingTurnId={history.loadingTurnId}
+            onRetryTopHistory={history.handleRetryTopHistory}
+          />
+        }
+        footer={<PreservedReceiptsFooter preservedReceipts={preservedReceipts} onCheckReceiptStatus={props.onCheckReceiptStatus} />}
         emptyState={
-          /* 用户要求（S5 & history-view.js:289 & conversation.css:471）：无边框默认空态/欢迎页/加载失败态，置于 StateStage 4/6 线 */
-          emptyState ?? <ConversationDefaultEmptyState pane={pane} creating={creating} historyError={historyError} onRetryHistory={onRetryHistory} />
+          /* 用户要求（S5 & history-view.js:289 & conversation.css:471 & LP-0551 / LP-0552）：首读纯结构骨架屏、缺失态重新检查与历史同步中错误标题 */
+          props.emptyState ?? (
+            <ConversationDefaultEmptyState
+              pane={pane}
+              creating={creating}
+              historyLoading={props.historyLoading}
+              historyInitialized={props.historyInitialized}
+              historyError={props.historyError}
+              historyErrorCode={props.historyErrorCode}
+              onRetryHistory={props.onRetryHistory}
+              missingThreadError={props.missingThreadError}
+              missingThreadChecking={props.missingThreadChecking}
+              onRecheckMissingThread={props.onRecheckMissingThread}
+            />
+          )
         }
         renderItem={(item, idx) => {
-          const nextItem = visibleItems[idx + 1];
-          // 对齐 6072e9be6 conversation.css:14：每轮（.turn）底部保留 24px 间隔，避免贴底滚动与轮次边界出现约 24px 垂直错位。
+          const nextItem = state.visibleItems[idx + 1];
           const isTurnBoundary = Boolean(item.turnId) && (!nextItem || nextItem.turnId !== item.turnId);
-          const row = (
-            <MessageRow
-              {...buildMessageRowProps({
-                props,
-                item,
-                isLastItem: idx === visibleItems.length - 1,
-                isRunning,
-                hasActiveDock,
-                collapsedRetryCount: retryChainSummary.latestErrorItemId === item.id ? retryChainSummary.collapsedCount : 0,
-                interactions,
-                onToggleActivity,
-              })}
-            />
+          const showTurnGapButton = Boolean(item.turnId) && history.firstGapItemIdByTurn.get(item.turnId!) === item.id;
+          const liveFlags = resolveLiveTurnEditFlags(history.liveSlice, item);
+          return (
+            <TranscriptTurnRowWrapper
+              showTurnGapButton={showTurnGapButton}
+              turnId={item.turnId ?? undefined}
+              anyHistoryLoading={history.anyHistoryLoading}
+              isLoadingOlder={isLoadingOlder}
+              loadingTurnId={history.loadingTurnId}
+              onLoadTurnOlderItems={handleLoadTurnOlderItems}
+              isTurnBoundary={isTurnBoundary}
+            >
+              <MessageRow
+                {...buildMessageRowProps({
+                  props,
+                  item,
+                  isLastItem: idx === state.visibleItems.length - 1,
+                  isLastUserMessage: item.role === "user" && item.id === history.lastUserMessageId,
+                  isLastVisibleTurn: Boolean(item.turnId && item.turnId === history.lastVisibleTurnId),
+                  isRunning,
+                  hasActiveDock: state.hasActiveDock,
+                  collapsedRetryCount: state.retryChainSummary.latestErrorItemId === item.id ? state.retryChainSummary.collapsedCount : 0,
+                  interactions: effectiveInteractions,
+                  onToggleActivity: handlers.onToggleActivity,
+                  onLoadOlderTurnItems: handleLoadTurnOlderItems,
+                })}
+                connected={props.connected !== false}
+                compacting={isCompacting}
+                messageEditReady={liveFlags.messageEditReady}
+                editableMessage={liveFlags.editableMessage}
+                itemEditable={liveFlags.itemEditable}
+                threadRequestsCount={liveFlags.threadRequestsCount}
+              />
+            </TranscriptTurnRowWrapper>
           );
-          return isTurnBoundary ? <div className="w-full pb-6">{row}</div> : row;
         }}
       />
 
-      {windowMode === "detached" ? (
-        <div data-role="detached-return-latest-bar" className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center px-4">
-          <button
-            type="button"
-            onClick={onReturnToLatest}
-            className="elves-focus-ring pointer-events-auto inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-line bg-surface px-3.5 py-1.5 text-[length:var(--control-font-size-sm,12px)] font-medium text-fg shadow-md hover:bg-hover"
-          >
-            <Icon name="arrowDown" size={13} />
-            <span>返回最新消息</span>
-          </button>
-        </div>
-      ) : null}
+      {windowMode === "detached" ? <DetachedReturnLatestBar onReturnToLatest={props.onReturnToLatest} /> : null}
     </div>
   );
 }
@@ -510,30 +468,18 @@ function ConversationTranscriptStage({
  * - 用户要求（history-state.js:139,148,155,169,179 & conversation.css:582,591）：
  *   任务清单（Todo）仅统计原生计划快照、全实例默认收起、按内容宽度占位（PC 展开最小 350px/最大 100%，明细高上限 120px，默认看底部待办，折叠行仅留 aria-label 不设冗余 title）。
  */
-export function ConversationPane(props: ConversationPaneProps) {
-  const {
-    pane,
-    items,
-    windowMode = "live_tail",
-    onMarkRead,
-    approvals = [],
-    questions = [],
-    elicitations = [],
-    dockRequestOrder,
-    dockMode: controlledDockMode,
-    onDockModeChange,
-    models = [],
-    selectedModelId = "",
-    reasoningEffort = "",
-    activeGoal = null,
-    isDesktopClient = false,
-    isAndroidContainer = false,
-    className,
-  } = props;
-
-  const [nonAbsorbingResizeToken, setNonAbsorbingResizeToken] = useState(0);
-  const [userSendSignal, setUserSendSignal] = useState(0);
+export function ConversationPane(props: ConversationPaneProps & { readonly mediaReadVersion?: number }) {
+  const { pane, windowMode = "live_tail", models = [], selectedModelId = "", reasoningEffort = "", activeGoal = null, className } = props;
+  const isDesktopClient = props.isDesktopClient === true;
+  const isAndroidContainer = props.isAndroidContainer === true;
+  const lightboxTriggerRef = useRef<HTMLElement | null>(null);
+  const paneRootRef = useRef<HTMLElement | null>(null);
+  const latestPaneRef = useRef(pane);
+  latestPaneRef.current = pane;
   const transcriptHostRef = useRef<HTMLDivElement | null>(null);
+  const composerDockRef = useRef<HTMLDivElement | null>(null);
+  const localScrollAnchorRef = useRef<ScrollAnchorController | null>(null);
+  const jumpingToBottomRef = useRef<boolean>(false);
 
   const interactions = useConversationPaneInteractions({
     transcriptHostRef,
@@ -543,49 +489,64 @@ export function ConversationPane(props: ConversationPaneProps) {
     onJumpToQuoteSource: props.onJumpToQuoteSource,
     onOpenVideo: props.onOpenVideo,
   });
-
-  const dock = useConversationDockController({
-    pane,
-    windowMode,
-    itemsCount: items.length,
-    onMarkRead,
-    approvals,
-    questions,
-    elicitations,
-    requestOrder: dockRequestOrder,
-    controlledDockMode,
-    onDockModeChange,
+  const { paneInteractions, handleJumpToQuoteSource, handleJumpToMessageWithLock } = usePaneMediaAndJumpActions({
+    props,
+    interactions,
+    transcriptHostRef,
+    localScrollAnchorRef,
+    lightboxTriggerRef,
   });
-
-  const { visibleItems, retryChainSummary } = useMemo(() => {
-    const confirmed = items.filter(item => !item.outcomeUnknown && (item.sendStatus === undefined || shouldShowOptimisticMessageInTranscript(item.sendStatus)));
-    const summary = collapseTranscriptRetryErrorItems(confirmed, pane.backend);
-    const filtered = summary.suppressedErrorItemIds.size > 0 ? confirmed.filter(item => !summary.suppressedErrorItemIds.has(item.id)) : confirmed;
-    return { visibleItems: filtered, retryChainSummary: summary };
-  }, [items, pane.backend]);
-
-  const handleToggleActivity = useCallback(() => setNonAbsorbingResizeToken(prev => prev + 1), []);
-  const handleTranscriptAreaClick = useCallback(() => {
-    if (dock.currentDockMode !== "composer-focus") return;
-    const sel = typeof window !== "undefined" && typeof window.getSelection === "function" ? window.getSelection() : null;
-    if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return;
-    dock.dispatchDockEvent("composer-blur-outside");
-  }, [dock]);
-
-  const handlePromptSubmit = useCallback(
-    (payload: PromptSubmitPayload) => {
-      setUserSendSignal(prev => prev + 1);
-      dock.dispatchDockEvent("composer-submitted");
-      props.onSubmitPrompt?.(payload);
-    },
-    [dock, props],
-  );
+  const goalCtrl = usePaneGoalController(props);
+  // 透传 autoFollow 变更守卫与 dock 生命周期（LP-0840 / LP-0554）
+  const lifecycle = usePaneReadAndDockLifecycle({ props, localScrollAnchorRef, jumpingToBottomRef });
+  const { dock } = lifecycle;
 
   const selectedModel = useMemo(() => models.find(m => m.id === selectedModelId) ?? null, [models, selectedModelId]);
   const sessionKey = `${pane.paneId}:${pane.threadId ?? "$new"}:${pane.bindingEpoch}`;
+  const scrollCtrl = usePaneComposerScroll({
+    props,
+    sessionKey,
+    hasActiveDock: dock.hasActiveDock,
+    compactComposerForDock: dock.compactComposerForDock,
+    transcriptHostRef,
+    composerDockRef,
+    localScrollAnchorRef,
+    jumpingToBottomRef,
+  });
+  const { composerScrollController } = scrollCtrl;
+
+  const isComposerScrollCollapsed = useCallback(
+    () => (props.mobileScrollCollapsed !== undefined ? props.mobileScrollCollapsed === true : composerScrollController.isCollapsed()),
+    [composerScrollController, props.mobileScrollCollapsed],
+  );
+  const effectiveStageProps = useMemo<ConversationPaneProps & { readonly mediaReadVersion?: number }>(
+    () => ({
+      ...props,
+      mobileScrollCollapsed: props.mobileScrollCollapsed ?? scrollCtrl.internalMobileScrollCollapsed,
+      onAutoFollowChange: lifecycle.handlePaneAutoFollowChange,
+      onExpandComposerAtBottom: scrollCtrl.handleExpandComposerAtBottom,
+    }),
+    [lifecycle.handlePaneAutoFollowChange, props, scrollCtrl.handleExpandComposerAtBottom, scrollCtrl.internalMobileScrollCollapsed],
+  );
+
+  usePaneSendTimingEffects({
+    threadId: pane.threadId,
+    transcriptHostRef,
+    composerDockRef,
+    visibleItems: lifecycle.visibleItems,
+    queuedMessages: props.queuedMessages,
+  });
+
+  // 按 6072e9be6 恢复（LP-0555）：旧位置 assets/harness/features/conversation/conversation-pane.js:1986-1999
+  // 在会话面板根节点以 capture 阶段跟踪 pointerdown / focusin，实时同步当前焦点会话面板。
+  useEffect(() => {
+    const binding = bindConversationPaneFocusTracking(paneRootRef.current, { getPane: () => latestPaneRef.current });
+    return () => binding.dispose();
+  }, [pane.paneId, pane.paneKind]);
 
   return (
     <section
+      ref={paneRootRef}
       data-role="conversation-pane"
       data-pane-id={pane.paneId}
       data-pane-kind={pane.paneKind}
@@ -606,7 +567,8 @@ export function ConversationPane(props: ConversationPaneProps) {
         />
       ) : null}
 
-      {activeGoal ? (
+      {/* 按 6072e9be6 恢复（LP-0386 / LP-0399 / LP-0449 / LP-0605 / LP-0606）：旧位置 assets/harness/channels.js:532 & features/goal/status.js:716-749,883-962；透传 online、editing、pendingRecord 并在无活跃目标但存在待核对回执恢复记录时保留 .goal-recovery-row。 */}
+      {activeGoal || props.goalRecovery || goalCtrl.mainGoalPendingRecord || (goalCtrl.isCompactGoalPane && goalCtrl.compactGoalState?.pendingVisible) ? (
         <div
           className={cn(
             "w-full shrink-0 pt-2",
@@ -617,33 +579,68 @@ export function ConversationPane(props: ConversationPaneProps) {
             paneId={pane.paneId}
             goal={activeGoal}
             backend={pane.backend}
+            compact={goalCtrl.isCompactGoalPane}
+            threadCapabilities={props.threadCapabilities ?? null}
+            editing={goalCtrl.isCompactGoalPane ? false : goalCtrl.mainGoalEditing}
+            stopping={goalCtrl.isCompactGoalPane ? goalCtrl.compactGoalStopping : false}
+            pendingRecord={goalCtrl.isCompactGoalPane ? goalCtrl.compactPendingRecord : goalCtrl.mainGoalPendingRecord}
+            currentDeviceId={goalCtrl.compactCurrentDeviceId}
+            hasReceiptRequest={goalCtrl.isCompactGoalPane ? goalCtrl.compactHasReceiptRequest : false}
+            online={props.connected !== false}
             readOnly={pane.capabilities.readOnly}
+            recovery={props.goalRecovery ?? null}
             onPause={props.onPauseGoal}
             onResume={props.onResumeGoal}
             onEdit={props.onEditGoal}
-            onCancel={props.onCancelGoal}
+            onCancel={goalCtrl.isCompactGoalPane ? goalCtrl.handleCompactCancelGoal : props.onCancelGoal}
+            onCheckReceipt={goalCtrl.isCompactGoalPane ? goalCtrl.handleCompactCheckGoalReceipt : props.onCheckGoalReceipt}
+            onReload={props.onReloadGoal}
+            onManualUnlock={goalCtrl.isCompactGoalPane ? goalCtrl.handleCompactUnlockGoal : props.onManualUnlockGoal}
           />
         </div>
       ) : null}
 
       <ConversationTranscriptStage
-        props={props}
-        transcriptHostRef={transcriptHostRef}
-        visibleItems={visibleItems}
-        retryChainSummary={retryChainSummary}
-        sessionKey={sessionKey}
-        nonAbsorbingResizeToken={nonAbsorbingResizeToken}
-        userSendSignal={userSendSignal}
-        hasActiveDock={dock.hasActiveDock}
-        interactions={interactions}
-        onToggleActivity={handleToggleActivity}
-        onTranscriptAreaClick={handleTranscriptAreaClick}
+        props={effectiveStageProps}
+        refs={{ transcriptHostRef, localScrollAnchorRef, handleScrollAnchorRef: lifecycle.handleScrollAnchorRef }}
+        state={{
+          visibleItems: lifecycle.visibleItems,
+          retryChainSummary: lifecycle.retryChainSummary,
+          sessionKey,
+          nonAbsorbingResizeToken: lifecycle.nonAbsorbingResizeToken,
+          userSendSignal: lifecycle.userSendSignal,
+          hasActiveDock: dock.hasActiveDock,
+          dispatchDockEvent: dock.dispatchDockEvent,
+          interactions: paneInteractions,
+        }}
+        handlers={{
+          onJumpToMessageWithLock: handleJumpToMessageWithLock,
+          onJumpToQuoteSource: handleJumpToQuoteSource,
+          onToggleActivity: lifecycle.handleToggleActivity,
+          onTranscriptAreaClick: lifecycle.handleTranscriptAreaClick,
+          onUserScrollDelta: scrollCtrl.handleUserScrollDelta,
+          onBeforeJumpToBottom: scrollCtrl.handleBeforeJumpToBottom,
+          onReachedBottomRead: lifecycle.handleReachedBottomRead,
+          isComposerScrollCollapsed,
+          onExpandComposerForQuote: scrollCtrl.handleExpandComposerForQuote,
+        }}
       />
 
-      {!pane.capabilities.readOnly && (pane.capabilities.canApprove || pane.capabilities.canSend) ? (
-        <div data-role="composer-dock-stage" className="w-full shrink-0">
+      {/* 按 6072e9be6 恢复（LP-0085）：旧位置 scripts/conversation-pane-dom.test.mjs:745；过期只读态（sideExpiredMode）或外部占用（externalWriter）仍放行挂载 ConversationDockStage 展示替代横幅。 */}
+      {pane.paneKind !== "subagent" &&
+      (dock.hasActiveDock ||
+        Boolean(props.sideExpiredMode) ||
+        props.externalWriter === true ||
+        (!pane.capabilities.readOnly && (pane.capabilities.canApprove || pane.capabilities.canSend))) ? (
+        <div
+          ref={composerDockRef}
+          data-role="composer-dock-stage"
+          className="w-full shrink-0"
+          onFocus={() => composerScrollController.expand()}
+          onClick={scrollCtrl.handleDockStageClick}
+        >
           <ConversationDockStage
-            props={props}
+            props={effectiveStageProps}
             currentDockMode={dock.currentDockMode}
             updateDockMode={dock.updateDockMode}
             dispatchDockEvent={dock.dispatchDockEvent}
@@ -652,23 +649,31 @@ export function ConversationPane(props: ConversationPaneProps) {
             effectiveElicitations={dock.effectiveElicitations}
             hasActiveDock={dock.hasActiveDock}
             compactComposerForDock={dock.compactComposerForDock}
-            onSubmitPrompt={handlePromptSubmit}
+            onSubmitPrompt={lifecycle.handlePromptSubmit}
             onPreviewAttachmentImage={interactions.handlePreviewAttachmentImage}
+            onPreviewAttachmentVideo={interactions.handlePreviewAttachmentVideo}
+            onJumpToQuoteSource={handleJumpToQuoteSource}
           />
         </div>
       ) : null}
 
+      {/* 按 6072e9be6 恢复（LP-0390 / LP-0753）：透传 allowSvg 放行安全内联 SVG 与流程图预览，收敛单字段 isDiagram 并透传 returnFocusTo 归还触发器焦点 */}
       <MediaLightbox
         open={interactions.lightboxState.open}
-        onOpenChange={open => interactions.setLightboxState(prev => ({ ...prev, open }))}
+        onOpenChange={open => {
+          if (!open) lightboxTriggerRef.current = null;
+          interactions.setLightboxState(prev => ({ ...prev, open }));
+        }}
         src={interactions.lightboxState.src}
         alt={interactions.lightboxState.alt}
         items={interactions.lightboxState.items}
         activeIndex={interactions.lightboxState.activeIndex}
         onActiveIndexChange={activeIndex => interactions.setLightboxState(prev => ({ ...prev, activeIndex }))}
-        isFlowchart={interactions.lightboxState.isFlowchart}
+        isDiagram={interactions.lightboxState.isFlowchart}
+        allowSvg={interactions.lightboxState.allowSvg}
         isDesktopClient={isDesktopClient}
         isAndroidContainer={isAndroidContainer}
+        returnFocusTo={lightboxTriggerRef.current}
       />
 
       <VideoLightbox

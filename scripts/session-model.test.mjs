@@ -1,8 +1,10 @@
 // SessionModel 正交生命周期状态机、持久/临时侧边分流、多面板租约与共享历史页合并单元测试。
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import "./harness-test-safety.mjs";
-import { ensureWorkspaceTsHooks } from "./workspace-ts-test-loader.mjs";
+import { ensureWorkspaceTsHooks, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 ensureWorkspaceTsHooks();
 const noop = () => {};
 function createMemoryStorage(initial = {}) {
@@ -3234,5 +3236,648 @@ test("队列原地切入 sending/outcome-unknown、退回 paused 或隐藏 direc
     liveStoreMod.clearLiveThreadStores(scope);
     stateMod.setSession(prevSession);
     stateMod.setConnected(prevConnected);
+  }
+});
+
+/* ---------- LPK-conv-goal-ctrl-p0-01 行为恢复测试（LP-0088 / LP-0141 / LP-0675） ---------- */
+
+// LP-0088：旧用例搬自 temp/logic-parity/ref/scripts/conversation-pane-parity-lifecycle.test.mjs:484
+test("[LP-0088] 临时侧边 404/410 过期保留正文并可续读历史，持久侧边 503 notLoaded 不误判过期（PC 侧边面板与手机整页）", async () => {
+  const { createConversationController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/conversationController.ts");
+  const { createReceiptStore, createThreadLiveStore, useSessionStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/index.ts");
+  const { createSidebarStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/sidebarStore.ts");
+  const relatedMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/session/related.ts");
+  const relatedStateMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/session/related-state.ts");
+  const capabilitiesMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/session/capabilities.ts");
+  const stateMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/core/state.ts");
+  const actionsMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/core/actions.ts");
+  const paneRegMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/core/pane-registry.ts");
+
+  const prevSession = stateMod.session;
+  const prevRelatedView = relatedStateMod.relatedSessionView;
+  const prevMainPane = paneRegMod.getMainConversationPane();
+  const prevHooks = relatedMod.getRelatedSessionHooks();
+  const scope = "dev-lp0088";
+  stateMod.setSession({ device: { id: scope }, serviceConnected: true });
+  const expectedScope = capabilitiesMod.privateInputScope(stateMod.session);
+  let renderMessagesCount = 0;
+  let renderSidebarCount = 0;
+  actionsMod.registerActions({
+    renderMessages: () => {
+      renderMessagesCount += 1;
+    },
+    renderSidebar: () => {
+      renderSidebarCount += 1;
+    },
+  });
+
+  try {
+    // --- 8A. PC 侧边面板：临时侧边 404 过期保留正文与草稿并可续读新历史 ---
+    const liveStore = createThreadLiveStore();
+    const receiptStore = createReceiptStore();
+    const sidebarStore = createSidebarStore();
+    const sideId = "codex-ephem-side-lp0088";
+    const releasedPresence = [];
+    liveStore.getState().ingestThreadMeta(sideId, {
+      id: sideId,
+      title: "临时侧边",
+      viewKind: "side",
+      parentThreadId: "main-parent",
+      ephemeral: true,
+      hasUnreadTurn: true,
+    });
+    liveStore.getState().ingestTurnsPatch(sideId, {
+      mode: "replace",
+      turns: [{ id: "turn-base", status: "completed", items: [{ id: "msg-base", type: "agentMessage", text: "保留基底消息" }] }],
+      updatedAt: 1,
+    });
+
+    let readThreadHandler = async () => {
+      throw Object.assign(new Error("会话已关闭或不存在"), { code: 404, status: 404 });
+    };
+    let readHistoryHandler = async () => ({
+      threadId: sideId,
+      data: [
+        { id: "turn-base", status: "completed", items: [{ id: "msg-base", type: "agentMessage", text: "保留基底消息" }] },
+        { id: "ephem-late-turn", status: "completed", items: [{ id: "ephem-late-msg", type: "agentMessage", text: "过期后补读到的最终回复" }] },
+      ],
+      nextCursor: null,
+      totalTurns: 2,
+    });
+
+    const sideCtrl = createConversationController({
+      paneId: "side-pane-lp0088",
+      paneKind: "side",
+      initialThreadId: sideId,
+      transport: {
+        getAuthScope: () => scope,
+        requestJson: async (reqPath, body) => {
+          if (reqPath === "/api/read/thread") return readThreadHandler(body);
+          if (reqPath === "/api/read/history") return readHistoryHandler(body);
+          return {};
+        },
+      },
+      threadLiveStore: liveStore,
+      receiptStore,
+      sessionStore: useSessionStore,
+      sidebarStore,
+      lifecycleHooks: {
+        onReleasePresence: id => releasedPresence.push(id),
+      },
+    });
+
+    const expireRes = await sideCtrl.reloadThread(sideId);
+    assert.equal(expireRes.ok, false);
+    assert.equal(expireRes.expired, true, "[PC][M1] 临时侧边 404 应进入过期态而非抛 missing 覆盖正文");
+    const afterExpireSlice = liveStore.getState().byThreadId[sideId];
+    assert.equal(afterExpireSlice.thread.sideThreadExpired, true, "[PC][M1] 临时侧边 404 必须置 sideThreadExpired=true");
+    assert.equal(afterExpireSlice.thread.readOnly, true, "[PC][M1] 临时侧边 404 必须置 readOnly=true");
+    assert.equal(afterExpireSlice.thread.hasUnreadTurn, false);
+    assert.ok(
+      afterExpireSlice.turns.some(t => t.items.some(i => i.text === "保留基底消息")),
+      "[PC][M1] 临时侧边 404 过期不得清除已保留正文",
+    );
+    assert.deepEqual(releasedPresence, [sideId], "[PC][M1] 临时侧边 404 过期须释放在线租约");
+
+    // 过期后仍可经 loadHistory 续读服务保留的新历史
+    assert.equal(typeof sideCtrl.loadHistory, "function", "ConversationController 须提供 loadHistory 续读入口");
+    const continued = await sideCtrl.loadHistory(sideId);
+    assert.equal(continued.ok, true, "[PC][M1] 临时侧边过期后仍须允许续读已落盘历史");
+    const afterContinueSlice = liveStore.getState().byThreadId[sideId];
+    assert.equal(afterContinueSlice.thread.sideThreadExpired, true, "[PC][M1] 续读历史后必须保持只读过期态");
+    assert.ok(
+      afterContinueSlice.turns.some(t => t.items.some(i => i.text === "过期后补读到的最终回复")),
+      "[PC][M1] 续读历史必须合并新回复正文",
+    );
+
+    // PC 侧边面板不在主面板 relatedSessionView 中时，related.isMissingThreadError 也须正确识别临时/持久侧边
+    const relatedHooksPc = relatedMod.createWorkspaceRelatedSessionHostHooks({
+      getThread: id => liveStore.getState().byThreadId[id]?.thread ?? null,
+    });
+    relatedMod.registerRelatedSessionHooks(relatedHooksPc);
+    assert.equal(
+      relatedMod.isMissingThreadError({ code: 404, message: "会话已关闭或不存在", readThreadId: sideId, readThreadScope: expectedScope }, sideId),
+      true,
+      "[PC][M1] PC 临时侧边中文 404 须命中 isMissingThreadError",
+    );
+
+    // --- 8B. PC 侧边面板：持久侧边 503 thread not loaded 绝不误判过期 ---
+    const persistId = "codex-persist-side-lp0088";
+    liveStore.getState().ingestThreadMeta(persistId, {
+      id: persistId,
+      title: "持久侧边",
+      viewKind: "side",
+      parentThreadId: "main-parent",
+      ephemeral: false,
+    });
+    liveStore.getState().ingestTurnsPatch(persistId, {
+      mode: "replace",
+      turns: [{ id: "turn-p1", status: "completed", items: [{ id: "msg-p1", type: "agentMessage", text: "保留基底消息" }] }],
+      updatedAt: 2,
+    });
+    readHistoryHandler = async () => {
+      throw Object.assign(new Error(`thread not loaded: ${persistId}`), { code: 503, status: 503 });
+    };
+    const persistSideCtrl = createConversationController({
+      paneId: "side-pane-persist-lp0088",
+      paneKind: "side",
+      initialThreadId: persistId,
+      transport: {
+        getAuthScope: () => scope,
+        requestJson: async (reqPath, body) => {
+          if (reqPath === "/api/read/thread") return readThreadHandler(body);
+          if (reqPath === "/api/read/history") return readHistoryHandler(body);
+          return {};
+        },
+      },
+      threadLiveStore: liveStore,
+      receiptStore,
+      sessionStore: useSessionStore,
+      sidebarStore,
+    });
+    const persistRes = await persistSideCtrl.loadHistory(persistId);
+    assert.equal(persistRes.ok, false);
+    assert.equal(persistRes.notLoaded, true, "[PC][M1] 持久侧边 503 notLoaded 须识别为可恢复 notLoaded 态");
+    const persistSlice = liveStore.getState().byThreadId[persistId];
+    assert.notEqual(persistSlice.thread.sideThreadExpired, true, "[PC][M1] 持久侧边 503 notLoaded 绝不得误判过期");
+    assert.equal(persistSlice.status?.type, "notLoaded", "[PC][M1] 持久侧边 503 须写入 notLoaded 状态");
+    assert.ok(
+      persistSlice.turns.some(t => t.items.some(i => i.text === "保留基底消息")),
+      "[PC][M1] 持久侧边 503 notLoaded 必须保留正文",
+    );
+    assert.equal(
+      relatedMod.isMissingThreadError(
+        { code: 503, message: `thread not loaded: ${persistId}`, readThreadId: persistId, readThreadScope: expectedScope },
+        persistId,
+      ),
+      false,
+      "[PC][M1] 持久侧边 503 notLoaded 不得命中 isMissingThreadError",
+    );
+
+    // --- 8C. 手机整页：临时侧边 404 过期同步写入 liveStore、隐藏表单并显示过期横幅且保留正文 ---
+    const mobSideId = "codex-mob-side-lp0088";
+    liveStore.getState().ingestThreadMeta(mobSideId, {
+      id: mobSideId,
+      title: "手机临时侧边",
+      viewKind: "side",
+      parentThreadId: "main-parent",
+      ephemeral: true,
+    });
+    liveStore.getState().ingestTurnsPatch(mobSideId, {
+      mode: "replace",
+      turns: [{ id: "turn-m1", status: "completed", items: [{ id: "msg-m1", type: "agentMessage", text: "保留基底消息" }] }],
+      updatedAt: 3,
+    });
+    const fakeForm = { hidden: false };
+    const fakeBannerLabel = { textContent: "" };
+    const fakeBannerDesc = { textContent: "" };
+    const fakeExpiredBanner = {
+      hidden: true,
+      querySelector: sel => (sel === "strong" ? fakeBannerLabel : sel === "span" ? fakeBannerDesc : null),
+    };
+    const fakeMainPane = {
+      id: "main-lp0088",
+      mode: "main",
+      primaryMain: true,
+      visible: true,
+      disposed: false,
+      get threadId() {
+        return mobSideId;
+      },
+      refs: { form: fakeForm, expiredBanner: fakeExpiredBanner, ownershipBanner: { hidden: true }, pendingArea: { hidden: false } },
+      state: {
+        selectedId: mobSideId,
+        threadId: mobSideId,
+        thread: { id: mobSideId, viewKind: "side", parentThreadId: "main-parent", ephemeral: true },
+        turns: new Map([["turn-m1", { id: "turn-m1" }]]),
+        creating: false,
+      },
+      setThread(next) {
+        this.state.thread = next;
+      },
+      setHistoryState() {},
+    };
+    paneRegMod.registerMainConversationPane(fakeMainPane);
+    relatedStateMod.setRelatedSessionView({
+      scope: expectedScope,
+      threadId: mobSideId,
+      parentThreadId: "main-parent",
+      openedFromThreadId: "main-parent",
+      kind: "side",
+      name: "手机临时侧边",
+      ephemeral: true,
+    });
+    const mobHooks = relatedMod.createWorkspaceRelatedSessionHostHooks({
+      getSelectedThreadId: () => mobSideId,
+      getThread: id => liveStore.getState().byThreadId[id]?.thread ?? null,
+      onRetireExpiredSideThread: (id, meta) => {
+        liveStore.getState().ingestThreadMeta(id, { ...meta, updatedAt: Date.now() });
+      },
+    });
+    relatedMod.registerRelatedSessionHooks(mobHooks);
+
+    const mainCtrl = createConversationController({
+      paneId: "main-pane-lp0088",
+      paneKind: "main",
+      initialThreadId: mobSideId,
+      transport: {
+        getAuthScope: () => scope,
+        requestJson: async reqPath => {
+          if (reqPath === "/api/read/thread") {
+            throw Object.assign(new Error("会话已关闭或不存在"), { code: 404, status: 404 });
+          }
+          return { threadId: mobSideId, data: [], nextCursor: null };
+        },
+      },
+      threadLiveStore: liveStore,
+      receiptStore,
+      sessionStore: useSessionStore,
+      sidebarStore,
+    });
+    await assert.rejects(() => mainCtrl.reloadThread(mobSideId), /会话已关闭或不存在/);
+    const mobSlice = liveStore.getState().byThreadId[mobSideId];
+    assert.equal(mobSlice.thread.sideThreadExpired, true, "[Mobile][M1] 手机整页临时侧边 404 须同步写入 liveStore.sideThreadExpired=true");
+    assert.equal(fakeForm.hidden, true, "[Mobile][M1] 手机整页临时侧边 404 过期后表单必须隐藏");
+    assert.equal(fakeExpiredBanner.hidden, false, "[Mobile][M1] 手机整页临时侧边 404 过期后必须显示过期横幅");
+    assert.equal(fakeBannerLabel.textContent, "侧边会话已过期");
+    assert.ok(renderMessagesCount >= 1 && renderSidebarCount >= 1, "[Mobile][M1] 过期收敛须刷新正文与侧栏");
+    assert.ok(
+      mobSlice.turns.some(t => t.items.some(i => i.text === "保留基底消息")),
+      "[Mobile][M1] 手机整页临时侧边 404 过期不得清除已保留正文",
+    );
+
+    sideCtrl.dispose();
+    persistSideCtrl.dispose();
+    mainCtrl.dispose();
+  } finally {
+    relatedMod.registerRelatedSessionHooks(prevHooks);
+    relatedStateMod.setRelatedSessionView(prevRelatedView);
+    if (prevMainPane) paneRegMod.registerMainConversationPane(prevMainPane);
+    stateMod.setSession(prevSession);
+  }
+});
+
+// LP-0141：旧用例搬自 temp/logic-parity/ref/scripts/harness-ui-state/08-reconnect-side-drafts.case.mjs:5294,5299,5194,4664,5944
+test("[LP-0141] 同 scope 多标签空稿/未编辑旧稿卸载不删不覆他页新稿、离开创建父会话仅清本页本记录历史键、租约全同步与返回父会话缓存隔离", async () => {
+  const { createDraftPersistenceAdapter } = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerModel.ts");
+  const relatedMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/session/related.ts");
+  const relatedStateMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/session/related-state.ts");
+  const { createConversationController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/conversationController.ts");
+  const { createReceiptStore, createThreadLiveStore, useSessionStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/index.ts");
+  const { createSidebarStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/sidebarStore.ts");
+
+  const makeDraft = text => ({
+    text,
+    fileMentions: [],
+    skills: [],
+    inlineQuotes: [],
+    quotes: [],
+    attachments: [],
+    goalMode: false,
+    scheduledAtMs: null,
+  });
+
+  // 1) C2-0742：同 scope 旧空稿页面 B 卸载/切换不删除另一页 A 已持久化的新稿
+  {
+    const disk = new Map();
+    const writes = [];
+    const makeBacking = page => ({
+      get: key => (disk.has(key) ? disk.get(key) : null),
+      set: (key, val) => {
+        writes.push({ page, kind: "set", key });
+        disk.set(key, val);
+      },
+      remove: key => {
+        writes.push({ page, kind: "remove", key });
+        disk.delete(key);
+      },
+    });
+    const pageA = createDraftPersistenceAdapter(makeBacking("A"), "elves:drafts:test");
+    const pageB = createDraftPersistenceAdapter(makeBacking("B"), "elves:drafts:test");
+    await pageA.saveDraft("scope-1", "main", makeDraft("QUEUE_EDIT_UNSENT_AFTER_REFRESH_保留"));
+    // 页面 B 从未编辑且保持空稿，直接卸载/切换调用 saveDraft(empty)
+    await pageB.saveDraft("scope-1", "main", makeDraft(""));
+    const stored = JSON.parse(disk.get("elves:drafts:test:draft:scope-1:main") || "null");
+    assert.equal(stored?.text, "QUEUE_EDIT_UNSENT_AFTER_REFRESH_保留", "旧空稿页面卸载/切换绝不得删除另一页刚持久化的新稿");
+    assert.equal(
+      writes.some(w => w.page === "B"),
+      false,
+      "未编辑空稿页面 B 必须零写入零删除",
+    );
+  }
+
+  // 2) C2-0743：同 scope 旧非空稿页面 B 未编辑时卸载/切换不覆盖另一页 A 的新稿，且主动清空自己仍删除；跨 owner scope 拒绝覆写
+  {
+    const disk = new Map();
+    const writes = [];
+    const makeBacking = page => ({
+      get: key => (disk.has(key) ? disk.get(key) : null),
+      set: (key, val) => {
+        writes.push({ page, kind: "set", key });
+        disk.set(key, val);
+      },
+      remove: key => {
+        writes.push({ page, kind: "remove", key });
+        disk.delete(key);
+      },
+    });
+    const seed = createDraftPersistenceAdapter(makeBacking("seed"), "elves:drafts:test2");
+    await seed.saveDraft("scope-1", "main", makeDraft("两页最初共同恢复的原稿"));
+    writes.length = 0;
+
+    const pageA = createDraftPersistenceAdapter(makeBacking("A"), "elves:drafts:test2");
+    const pageB = createDraftPersistenceAdapter(makeBacking("B"), "elves:drafts:test2");
+    const loadedA = await pageA.loadDraft("scope-1", "main");
+    const loadedB = await pageB.loadDraft("scope-1", "main");
+    assert.equal(loadedA?.text, "两页最初共同恢复的原稿");
+    assert.equal(loadedB?.text, "两页最初共同恢复的原稿");
+
+    await pageA.saveDraft("scope-1", "main", makeDraft("A后来编辑的新稿"));
+    // 页面 B 未编辑，卸载/切换保存原稿 -> 零写入，不覆写 A 的新稿
+    await pageB.saveDraft("scope-1", "main", makeDraft("两页最初共同恢复的原稿"));
+    assert.equal(JSON.parse(disk.get("elves:drafts:test2:draft:scope-1:main")).text, "A后来编辑的新稿");
+    assert.equal(
+      writes.some(w => w.page === "B"),
+      false,
+      "未编辑旧非空稿页面 B 卸载/切换不得覆写另一页新稿",
+    );
+
+    // 另一页 elves-input-owner 已切到其他授权时，旧授权 scope 写草稿必须拦截
+    const tabStorage = createMemoryStorage({ "elves-input-owner": "scope-other" });
+    const guarded = createDraftPersistenceAdapter(makeBacking("G"), "elves:drafts:test2", { sessionStorage: tabStorage });
+    await guarded.saveDraft("scope-1", "main", makeDraft("旧授权迟到写回"));
+    assert.equal(JSON.parse(disk.get("elves:drafts:test2:draft:scope-1:main")).text, "A后来编辑的新稿", "elves-input-owner 不匹配时不得覆写草稿");
+    assert.equal(
+      writes.some(w => w.page === "G"),
+      false,
+    );
+  }
+
+  // 3) C2-0736：离开创建父会话仅清理本页本记录的 history.state[sideCreationHistoryKey]
+  assert.equal(typeof relatedMod.clearOwnedSideCreationHistory, "function", "related.ts 须导出 clearOwnedSideCreationHistory");
+  const creationKey = relatedStateMod.sideCreationHistoryKey;
+  const owner = relatedStateMod.relatedNavigationOwner;
+  for (const mismatch of [{ owner: "other-page" }, { requestId: "other-operation" }]) {
+    const foreign = { owner, requestId: "op-1", ...mismatch };
+    let state = { keep: { source: "unrelated" }, [creationKey]: foreign };
+    let replaced = 0;
+    const fakeWin = {
+      location: { href: "http://127.0.0.1/#thread=main" },
+      history: {
+        get state() {
+          return state;
+        },
+        replaceState(next) {
+          replaced += 1;
+          state = next;
+        },
+      },
+    };
+    const clearedForeign = relatedMod.clearOwnedSideCreationHistory({ record: { id: "op-1" } }, fakeWin);
+    assert.equal(clearedForeign, false, "非本页或非本记录的 sideCreationHistoryKey 绝不得被清理");
+    assert.equal(replaced, 0);
+    assert.deepEqual(state[creationKey], foreign);
+    assert.deepEqual(state.keep, { source: "unrelated" });
+  }
+  {
+    let state = { keep: { source: "unrelated" }, [creationKey]: { owner, requestId: "op-1" } };
+    let replaced = 0;
+    const fakeWin = {
+      location: { href: "http://127.0.0.1/#thread=main" },
+      history: {
+        get state() {
+          return state;
+        },
+        replaceState(next) {
+          replaced += 1;
+          state = next;
+        },
+      },
+    };
+    const clearedOwn = relatedMod.clearOwnedSideCreationHistory({ record: { id: "op-1" } }, fakeWin);
+    assert.equal(clearedOwn, true, "匹配本页本记录的 sideCreationHistoryKey 必须清理");
+    assert.equal(replaced, 1);
+    assert.equal(creationKey in state, false);
+    assert.deepEqual(state.keep, { source: "unrelated" });
+  }
+
+  // 4) C2-0723 + C2-0762：syncMainSidePresenceFromHooks 同步所有同文档侧边租约；从侧边返回父会话时迟到侧边详情不覆盖父缓存
+  const runtimeSrc = readFileSync(path.join(import.meta.dirname, "../apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"), "utf8");
+  assert.match(
+    runtimeSrc,
+    /syncMainSidePresenceFromHooks[\s\S]{0,400}syncAllSidePresences/,
+    "useWorkspaceRuntime.ts 的 syncMainSidePresenceFromHooks 必须同步所有同文档侧边面板租约",
+  );
+
+  const liveStore = createThreadLiveStore();
+  const receiptStore = createReceiptStore();
+  const sidebarStore = createSidebarStore();
+  liveStore.getState().ingestThreadMeta("main", {
+    id: "main",
+    title: "M",
+    goal: { objective: "主目标", status: "paused" },
+    queuedMessages: [{ id: "main-q", text: "主会话排队" }],
+  });
+  const pendingReads = [];
+  const mainCtrl = createConversationController({
+    paneId: "main-lp0141",
+    paneKind: "main",
+    transport: {
+      getAuthScope: () => "scope-1",
+      requestJson: (reqPath, body) => {
+        if (reqPath === "/api/read/history") return Promise.resolve({ threadId: body?.threadId, data: [], nextCursor: null });
+        let resolve;
+        const promise = new Promise(r => {
+          resolve = r;
+        });
+        pendingReads.push({ path: reqPath, body, resolve });
+        return promise;
+      },
+    },
+    threadLiveStore: liveStore,
+    receiptStore,
+    sessionStore: useSessionStore,
+    sidebarStore,
+  });
+  const openSide = mainCtrl.selectAndLoadThread("side");
+  const returnMain = mainCtrl.selectAndLoadThread("main", { replaceHistory: true });
+  await flushMicrotasks();
+  assert.equal(useSessionStore.getState().selectedThreadId, "main", "返回父会话立即切换选中态，不等待网络响应");
+  assert.equal(liveStore.getState().byThreadId.main.thread.goal.objective, "主目标");
+  assert.equal(liveStore.getState().byThreadId.main.thread.queuedMessages[0].text, "主会话排队");
+  assert.deepEqual(
+    pendingReads.map(r => r.body.threadId),
+    ["side", "main"],
+  );
+  pendingReads[1].resolve({ thread: { id: "main", title: "M", goal: null, queuedMessages: [] } });
+  await returnMain;
+  pendingReads[0].resolve({
+    thread: { id: "side", title: "迟到侧边", goal: { objective: "不能覆盖", status: "active" }, queuedMessages: [{ id: "side-q", text: "不能覆盖" }] },
+  });
+  await openSide;
+  assert.equal(useSessionStore.getState().selectedThreadId, "main");
+  assert.equal(liveStore.getState().byThreadId.main.thread.goal, null);
+  assert.equal(liveStore.getState().byThreadId.main.thread.queuedMessages.length, 0);
+  mainCtrl.dispose();
+});
+
+// LP-0675：源自 temp/logic-parity/ref/assets/harness/features/session/native-projects.js:10-56
+test("[LP-0675] 原生添加文件夹统一校验非法 projectId/requestId、侧栏缺失提示、授权失效静默与双入口透传 showConversationPage", async () => {
+  const { createServer } = await import("vite");
+  const repoRoot = path.resolve(import.meta.dirname, "..");
+  const ssrServer = await createServer({
+    configFile: path.join(repoRoot, "apps/elves-workspace/vite.config.ts"),
+    root: path.join(repoRoot, "apps/elves-workspace"),
+    server: { middlewareMode: true, ws: false },
+    appType: "custom",
+    logLevel: "error",
+    optimizeDeps: { noDiscovery: true },
+  });
+  const prevClient = globalThis.__ELVES_CLIENT__;
+
+  try {
+    const runtimeMod = await ssrServer.ssrLoadModule("/src/workspace/runtime/useWorkspaceRuntime.ts");
+    assert.equal(typeof runtimeMod.runWorkspaceNativeProjectBridge, "function", "useWorkspaceRuntime 须导出 runWorkspaceNativeProjectBridge");
+
+    const validProjectId = `elves-project-${"a".repeat(64)}`;
+    const validProjectId2 = `elves-project-${"b".repeat(64)}`;
+    // 1) 非法 projectId / requestId 抛错并提示「原生项目选择无效，请重新添加文件夹。」，且不退役 requestId
+    for (const badPayload of [
+      { projectId: "bad-id", requestId: "req-1" },
+      { projectId: validProjectId, requestId: "" },
+      { projectId: validProjectId, requestId: "r".repeat(101) },
+    ]) {
+      const acks = [];
+      const notices = [];
+      globalThis.__ELVES_CLIENT__ = {
+        projectNavigation: async ack => {
+          if (ack) {
+            acks.push(ack);
+            return null;
+          }
+          return badPayload;
+        },
+      };
+      await runtimeMod.runWorkspaceNativeProjectBridge({
+        auth: { getState: () => ({ authenticated: true, readOnly: false, authScope: "s1", authEpoch: 1 }) },
+        sidebar: { loadSidebar: async () => ({ projects: [] }) },
+        isSessionWindow: false,
+        onReady: () => {},
+        showNotice: (msg, isError) => notices.push({ msg, isError }),
+      });
+      assert.deepEqual(acks, [], "非法载荷绝不得退役 requestId");
+      assert.deepEqual(notices, [{ msg: "原生项目选择无效，请重新添加文件夹。", isError: true }]);
+    }
+
+    // 2) 刷新侧栏后列表不含所选 projectId -> 提示「所选文件夹尚未出现在项目列表，请刷新后重试。」且不退役以便重试
+    {
+      const acks = [];
+      const notices = [];
+      globalThis.__ELVES_CLIENT__ = {
+        projectNavigation: async ack => {
+          if (ack) {
+            acks.push(ack);
+            return null;
+          }
+          return { projectId: validProjectId, requestId: "req-missing" };
+        },
+      };
+      await runtimeMod.runWorkspaceNativeProjectBridge({
+        auth: { getState: () => ({ authenticated: true, readOnly: false, authScope: "s1", authEpoch: 1 }) },
+        sidebar: { loadSidebar: async () => ({ projects: [{ id: validProjectId2 }] }) },
+        isSessionWindow: false,
+        onReady: () => {},
+        showNotice: (msg, isError) => notices.push({ msg, isError }),
+      });
+      assert.deepEqual(acks, [], "项目尚未出现在列表时不得退役 requestId");
+      assert.deepEqual(notices, [{ msg: "所选文件夹尚未出现在项目列表，请刷新后重试。", isError: true }]);
+    }
+
+    // 3) 授权在异步读取期间变更 -> 迟到错误静默，不弹旧授权错误提示
+    {
+      let authState = { authenticated: true, readOnly: false, authScope: "s1", authEpoch: 1 };
+      const notices = [];
+      globalThis.__ELVES_CLIENT__ = {
+        projectNavigation: async () => ({ projectId: validProjectId, requestId: "req-auth-changed" }),
+      };
+      await runtimeMod.runWorkspaceNativeProjectBridge({
+        auth: { getState: () => authState },
+        sidebar: {
+          loadSidebar: async () => {
+            authState = { authenticated: true, readOnly: false, authScope: "s2", authEpoch: 2 };
+            throw new Error("旧授权拉取失败");
+          },
+        },
+        isSessionWindow: false,
+        onReady: () => {},
+        showNotice: (msg, isError) => notices.push({ msg, isError }),
+      });
+      assert.deepEqual(notices, [], "授权变更后迟到失败不得弹错误通知");
+    }
+
+    // 4) showConversationPage 返回 false 中止且不退役；正常多条队列 while 循环全部消费并逐条退役
+    {
+      const acks = [];
+      const opened = [];
+      let pageChecks = 0;
+      globalThis.__ELVES_CLIENT__ = {
+        projectNavigation: async ack => {
+          if (ack) {
+            acks.push(ack);
+            return null;
+          }
+          return { projectId: validProjectId, requestId: "req-blocked-page" };
+        },
+      };
+      await runtimeMod.runWorkspaceNativeProjectBridge({
+        auth: { getState: () => ({ authenticated: true, readOnly: false, authScope: "s1", authEpoch: 1 }) },
+        sidebar: { loadSidebar: async () => ({ projects: [{ id: validProjectId }] }) },
+        isSessionWindow: false,
+        onReady: pid => opened.push(pid),
+        showConversationPage: () => {
+          pageChecks += 1;
+          return false;
+        },
+        showNotice: () => {},
+      });
+      assert.equal(pageChecks, 1);
+      assert.deepEqual(opened, []);
+      assert.deepEqual(acks, [], "showConversationPage 返回 false 时不得打开也不得退役");
+    }
+
+    {
+      const queue = [
+        { projectId: validProjectId, requestId: "req-q1" },
+        { projectId: validProjectId2, requestId: "req-q2" },
+      ];
+      const acks = [];
+      const opened = [];
+      globalThis.__ELVES_CLIENT__ = {
+        projectNavigation: async ack => {
+          if (ack) acks.push(ack);
+          return queue.shift() ?? null;
+        },
+      };
+      await runtimeMod.runWorkspaceNativeProjectBridge({
+        auth: { getState: () => ({ authenticated: true, readOnly: false, authScope: "s1", authEpoch: 1 }) },
+        sidebar: { loadSidebar: async () => ({ projects: [{ id: validProjectId }, { id: validProjectId2 }] }) },
+        isSessionWindow: false,
+        onReady: pid => opened.push(pid),
+        showConversationPage: () => true,
+        showNotice: () => {},
+      });
+      assert.deepEqual(opened, [validProjectId, validProjectId2]);
+      assert.deepEqual(acks, ["req-q1", "req-q2"]);
+    }
+
+    // 5) 源码门禁：useWorkspaceRuntime.ts 中 onAuthReady 与 elves:project-added/focus 两处入口均调用 runWorkspaceNativeProjectBridge 且透传 showConversationPage
+    const runtimeSrc = readFileSync(path.join(import.meta.dirname, "../apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"), "utf8");
+    const callMatches = runtimeSrc.match(/runWorkspaceNativeProjectBridge\s*\(/g) ?? [];
+    assert.ok(callMatches.length >= 2, "useWorkspaceRuntime.ts 的授权就绪与原生事件两处入口均须调用 runWorkspaceNativeProjectBridge");
+    assert.equal((runtimeSrc.match(/showConversationPage:\s*\(\)\s*=>/g) ?? []).length >= 2, true, "两处入口均须透传 showConversationPage");
+  } finally {
+    if (prevClient === undefined) delete globalThis.__ELVES_CLIENT__;
+    else globalThis.__ELVES_CLIENT__ = prevClient;
+    await ssrServer.close();
   }
 });

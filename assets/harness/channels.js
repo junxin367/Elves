@@ -301,6 +301,7 @@ export async function requestRemote(path, options, consume, measurements = chann
   if (action && (options.method !== "POST" || !/^[a-zA-Z0-9-]{1,100}$/.test(headers.get("Idempotency-Key") || "")))
     throw notSubmitted("请求参数无效，操作未提交。");
   if (options.signal?.aborted) throw notSubmitted("请求已取消，操作未提交。");
+  const { recoveryProbe = false, ...fetchOptions } = options;
   const pathname = target.pathname;
   const read =
     (options.method === "GET" &&
@@ -315,10 +316,25 @@ export async function requestRemote(path, options, consume, measurements = chann
         /^\/api\/receipts\/[a-zA-Z0-9-]{1,100}$/.test(pathname))) ||
     (options.method === "POST" &&
       (/^\/api\/read\/[a-zA-Z]+$/.test(pathname) || WORKSPACE_READ_ENDPOINT_BY_PATH.has(pathname) || pathname === "/api/settings/environments"));
-  let candidates = orderedRoutes(
-    routes().filter(route => supportsRequest(route, path, options.method)),
-    measurements,
+  // 保留调用方显式标脏（如次通道 WS 断连/401/503）的故障源，避免 remainingRoutes 或冷却回退复活已标脏次通道并误挂 8s 强杀。
+  const excludedByCaller = new Set(
+    (Array.isArray(measurements) ? measurements : [])
+      .filter(item => item?.status === "unavailable" && typeof item.origin === "string")
+      .map(item => item.origin),
   );
+  const eligible = routes().filter(route => supportsRequest(route, path, options.method));
+  let candidates = orderedRoutes(eligible, measurements);
+  if (!candidates.length && read) {
+    // 按 6072e9be6 恢复（LP-0671 / LP-0674）：旧位置 assets/harness/features/session/login.js:583-642,695-713；
+    // 首屏 GET /api/session 503 或断网失败将主路由置为 failures>0 后，显式恢复探测（recoveryProbe）或冷却期满的只读请求
+    // 须允许重新探测同源线路，避免永久死锁于“当前没有可用的请求线路”；仍严格遵守 429/Retry-After 限流窗与调用方排除集合。
+    const now = Date.now();
+    const fallbackEligible = eligible.filter(route => !excludedByCaller.has(route.origin));
+    candidates =
+      pathname === "/api/session" && options.method === "GET" && recoveryProbe === true
+        ? fallbackEligible.filter(route => health(route).retryAfterUntil <= now)
+        : orderedRoutes(fallbackEligible, measurements, { allowCooldownProbe: true });
+  }
   if (!candidates.length) throw notSubmitted("当前没有可用的请求线路，请等待连接恢复后重试。");
   const observedGeneration = generation;
   const expectedServer = configuration?.serverId;
@@ -326,12 +342,6 @@ export async function requestRemote(path, options, consume, measurements = chann
   headers.set("ngrok-skip-browser-warning", "1");
   let failure;
   const attempted = new Set();
-  // 保留调用方显式标脏（如次通道 WS 断连/401/503）的故障源，避免 remainingRoutes 回退全局测量复活已标脏次通道并误挂 8s 强杀。
-  const excludedByCaller = new Set(
-    (Array.isArray(measurements) ? measurements : [])
-      .filter(item => item?.status === "unavailable" && typeof item.origin === "string")
-      .map(item => item.origin),
-  );
   const remainingRoutes = () =>
     attempted.size >= 2
       ? []
@@ -373,7 +383,7 @@ export async function requestRemote(path, options, consume, measurements = chann
       listeners.add(routeChanged);
       routeChanged();
     }
-    const attemptOptions = { ...options, signal: controller?.signal || options.signal };
+    const attemptOptions = { ...fetchOptions, signal: controller?.signal || fetchOptions.signal };
     const attemptHeaders = new Headers(headers);
     if (route.token) attemptHeaders.set("Authorization", `Bearer ${route.token}`);
     let receivedResponse = false;
@@ -501,7 +511,7 @@ function connectionProbe(route, options) {
             state.measurement = state.retryAt > Date.now() ? { status: "unavailable" } : { status: "ready", milliseconds: result.milliseconds };
             changed();
           }
-        } else failedRoute(route, response, entry.sequence);
+        } else if (route.token || response.status !== 401) failedRoute(route, response, entry.sequence);
       }
       trace.finish(response.ok ? null : Object.assign(new Error("连接测速失败"), { code: response.status }));
       return result;
@@ -524,10 +534,11 @@ function connectionProbe(route, options) {
 
 export async function raceRemoteRead(path, options, consume, onLatency = null, { recoveryProbe = false } = {}) {
   prepareRemoteTunnelAccess();
-  if (path !== "/api/session" || options.method !== "GET" || typeof onLatency !== "function") return requestRemote(path, options, consume);
+  const forwardOptions = recoveryProbe ? { ...options, recoveryProbe: true } : options;
+  if (path !== "/api/session" || options.method !== "GET" || typeof onLatency !== "function") return requestRemote(path, forwardOptions, consume);
   if (options.signal?.aborted) throw options.signal.reason || new DOMException("连接已取消", "AbortError");
   // 显式点击仍发起只读探测，不把可能滞后的浏览器 online 标记当成服务不可达的结论。
-  if (globalThis.document?.hidden || (!browserNetworkAvailable() && !recoveryProbe)) return requestRemote(path, options, consume);
+  if (globalThis.document?.hidden || (!browserNetworkAvailable() && !recoveryProbe)) return requestRemote(path, forwardOptions, consume);
   const available = routes();
   const active = orderedRoutes(available)[0];
   const now = Date.now();

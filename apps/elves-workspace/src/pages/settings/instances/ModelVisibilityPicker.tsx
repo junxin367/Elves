@@ -15,6 +15,7 @@ import {
   useOverlayRegistration,
 } from "@elves/ui";
 import { type CompositionEvent, type KeyboardEvent, type ReactNode, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { type ClaudeApiMappingRow, type InstanceApiModelChoice, type InstanceApiValidationErrors, getClaudeRoleLabel } from "../model/instanceSettingsModel";
 import type { SettingsRuntimeBridge } from "../runtimeBridge";
 import { SettingRow, SettingsCard, SettingsSection } from "../shared/SettingRow";
@@ -174,6 +175,20 @@ function ModelVisibilityMenuBody({
         ref={listRef}
         role="menu"
         aria-label="可选模型列表"
+        onKeyDown={event => {
+          if (event.nativeEvent?.isComposing) return;
+          if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+          const items = Array.from(listRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemcheckbox"]:not(:disabled)') ?? []);
+          if (!items.length) return;
+          event.preventDefault();
+          const currentIndex = items.indexOf(document.activeElement as HTMLButtonElement);
+          let nextIndex = 0;
+          if (event.key === "Home") nextIndex = 0;
+          else if (event.key === "End") nextIndex = items.length - 1;
+          else if (event.key === "ArrowDown") nextIndex = currentIndex >= 0 ? (currentIndex + 1) % items.length : 0;
+          else nextIndex = currentIndex >= 0 ? (currentIndex - 1 + items.length) % items.length : items.length - 1;
+          items[nextIndex]?.focus({ preventScroll: false });
+        }}
         className="flex max-h-[300px] min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain p-[var(--menu-padding,4px)]"
       >
         {models.length === 0 ? (
@@ -256,6 +271,7 @@ export function ModelVisibilityPicker({
   id = "settings-general-hiddenModelIds",
 }: ModelVisibilityPickerProps) {
   const [open, setOpen] = useState(false);
+  const [openedByKeyboard, setOpenedByKeyboard] = useState(false);
   const [inputValue, setInputValue] = useState("");
   const [appliedQuery, setAppliedQuery] = useState("");
   const [stickySearchVisible, setStickySearchVisible] = useState(false);
@@ -265,6 +281,7 @@ export function ModelVisibilityPicker({
   const popupRef = useRef<HTMLDivElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const isComposingRef = useRef(false);
+  const pendingFocusEdgeRef = useRef<"first" | "last" | "default" | null>(null);
 
   const hiddenSet = useMemo(() => new Set(hiddenModelIds), [hiddenModelIds]);
   const summary = useMemo(() => buildVisibilitySummary(models, hiddenModelIds), [models, hiddenModelIds]);
@@ -279,6 +296,21 @@ export function ModelVisibilityPicker({
     if (open && searchVisible && !stickySearchVisible) setStickySearchVisible(true);
   }, [open, searchVisible, stickySearchVisible]);
 
+  // 按 6072e9be6 恢复（LP-0704）：旧位置 features/settings/instance-settings.js:508-514（键盘展开后按 Home/End/方向键聚焦首末项）
+  useEffect(() => {
+    if (!open || !pendingFocusEdgeRef.current) return;
+    const edge = pendingFocusEdgeRef.current;
+    pendingFocusEdgeRef.current = null;
+    const focusEdgeItem = () => {
+      const items = Array.from(listRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemcheckbox"]:not(:disabled)') ?? []);
+      if (!items.length) return;
+      const target = edge === "last" ? items[items.length - 1] : items[0];
+      target?.focus?.({ preventScroll: false });
+    };
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(focusEdgeItem);
+    else queueMicrotask(focusEdgeItem);
+  }, [open]);
+
   const handleOpenChange = (nextOpen: boolean) => {
     if (triggerDisabled && nextOpen) return;
     setOpen(nextOpen);
@@ -286,9 +318,21 @@ export function ModelVisibilityPicker({
       setStickySearchVisible(shouldShowMenuSearch("auto", models.length, false));
     } else {
       isComposingRef.current = false;
+      pendingFocusEdgeRef.current = null;
+      setOpenedByKeyboard(false);
       setInputValue("");
       setAppliedQuery("");
       setStickySearchVisible(false);
+    }
+  };
+
+  const handleTriggerKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
+    if (triggerDisabled || event.nativeEvent?.isComposing) return;
+    if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Home" || event.key === "End") {
+      event.preventDefault();
+      pendingFocusEdgeRef.current = event.key === "Home" ? "first" : event.key === "End" ? "last" : "default";
+      setOpenedByKeyboard(true);
+      handleOpenChange(true);
     }
   };
 
@@ -342,6 +386,7 @@ export function ModelVisibilityPicker({
                 aria-label="显示模型"
                 aria-description={`当前状态：${summary}`}
                 title={`显示模型：${summary}`}
+                onKeyDown={handleTriggerKeyDown}
                 className={cn(
                   // 对齐 6072e9be6 features.css:1622：显示模型多选触发器复用 --settings-model-width（240px，360～760px 连续收缩）
                   "elves-focus-ring inline-flex h-9 min-h-9 w-[calc(240*var(--ui-narrow-unit,1px))] max-w-full shrink-0 items-center justify-between gap-2",
@@ -361,7 +406,7 @@ export function ModelVisibilityPicker({
                 ref={popupRef}
                 open={open}
                 anchorRef={triggerRef}
-                initialFocus={searchVisible ? searchInputRef : true}
+                initialFocus={openedByKeyboard ? false : searchVisible ? searchInputRef : true}
                 style={{ minWidth: `${MODEL_MENU_MIN_WIDTH}px`, maxWidth: `min(${MODEL_MENU_MAX_WIDTH}px, calc(100vw - 16px))` }}
                 className="w-[min(320px,calc(100vw-16px))]"
               >
@@ -436,17 +481,92 @@ export interface ModelRequestComboboxProps {
   inputRef?: (node: HTMLInputElement | null) => void;
 }
 
+const COMBO_LISTBOX_ID = "instance-api-model-listbox";
+
+export interface ComboMenuPosition {
+  direction: "up" | "down";
+  width: number;
+  left: number;
+  top?: number;
+  bottom?: number;
+  maxHeight: number;
+}
+
+// 按 6072e9be6 恢复（LP-0697）：旧位置 features/settings/instance-api-settings.js:588-606
+export function computeComboMenuPosition(
+  rect: Pick<DOMRect, "top" | "bottom" | "left" | "width">,
+  viewportWidth = 1024,
+  viewportHeight = 768,
+): ComboMenuPosition {
+  const spaceBelow = viewportHeight - rect.bottom - 12;
+  const menuHeight = Math.min(220, Math.max(120, spaceBelow));
+  const width = Math.max(160, rect.width);
+  const left = Math.max(8, Math.min(rect.left, viewportWidth - rect.width - 8));
+  if (spaceBelow < 140 && rect.top > 180) {
+    return {
+      direction: "up",
+      width,
+      left,
+      bottom: viewportHeight - rect.top + 4,
+      maxHeight: Math.min(220, rect.top - 16),
+    };
+  }
+  return {
+    direction: "down",
+    width,
+    left,
+    top: rect.bottom + 4,
+    maxHeight: menuHeight,
+  };
+}
+
 /** 可输入且带预设过滤下拉列表的模型 ID 组合框（供实例 API 设置表格复用）。 */
 export function ModelRequestCombobox(props: ModelRequestComboboxProps) {
   const { value, placeholder, ariaLabel, invalid, disabled, choices, isOpen, onOpenChange, onInputChange, onPickModel, inputRef } = props;
   const [highlighted, setHighlighted] = useState(-1);
+  const [menuPos, setMenuPos] = useState<ComboMenuPosition | null>(null);
   const blurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const localInputRef = useRef<HTMLInputElement | null>(null);
+  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   useEffect(() => {
     return () => {
       if (blurTimerRef.current !== null) clearTimeout(blurTimerRef.current);
     };
   }, []);
+
+  const assignInputRef = useCallback(
+    (node: HTMLInputElement | null) => {
+      localInputRef.current = node;
+      inputRef?.(node);
+    },
+    [inputRef],
+  );
+
+  const repositionMenu = useCallback(() => {
+    const node = localInputRef.current;
+    if (!node || typeof node.getBoundingClientRect !== "function") return;
+    const rect = node.getBoundingClientRect();
+    const vw = typeof window !== "undefined" ? window.innerWidth || 1024 : 1024;
+    const vh = typeof window !== "undefined" ? window.innerHeight || 768 : 768;
+    setMenuPos(computeComboMenuPosition(rect, vw, vh));
+  }, []);
+
+  // 按 6072e9be6 恢复（LP-0697）：旧位置 features/settings/instance-api-settings.js:467-474,588-606,1179-1205
+  useEffect(() => {
+    if (!isOpen) {
+      setHighlighted(-1);
+      return;
+    }
+    repositionMenu();
+    if (typeof window === "undefined") return;
+    window.addEventListener("resize", repositionMenu);
+    window.addEventListener("scroll", repositionMenu, true);
+    return () => {
+      window.removeEventListener("resize", repositionMenu);
+      window.removeEventListener("scroll", repositionMenu, true);
+    };
+  }, [isOpen, repositionMenu]);
 
   const query = value.trim().toLowerCase();
   const filtered = useMemo(() => choices.filter(item => !query || item.model.toLowerCase().includes(query)), [choices, query]);
@@ -457,11 +577,20 @@ export function ModelRequestCombobox(props: ModelRequestComboboxProps) {
     }
   }, [filtered.length, highlighted]);
 
+  useEffect(() => {
+    if (isOpen && highlighted >= 0) {
+      optionRefs.current[highlighted]?.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [isOpen, highlighted]);
+
+  const activeDescendantId = isOpen && highlighted >= 0 && filtered[highlighted] ? `instance-api-model-opt-${highlighted}` : undefined;
+
   const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.nativeEvent.isComposing) return;
     if (event.key === "Escape" && isOpen) {
       event.preventDefault();
       event.stopPropagation();
+      setHighlighted(-1);
       onOpenChange(false);
     } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
@@ -472,20 +601,83 @@ export function ModelRequestCombobox(props: ModelRequestComboboxProps) {
     } else if (event.key === "Enter" && isOpen && highlighted >= 0 && filtered[highlighted]) {
       event.preventDefault();
       onPickModel(filtered[highlighted].model);
+      setHighlighted(-1);
       onOpenChange(false);
     }
   };
 
+  const resolvedPos: ComboMenuPosition =
+    menuPos ??
+    (localInputRef.current && typeof localInputRef.current.getBoundingClientRect === "function"
+      ? computeComboMenuPosition(
+          localInputRef.current.getBoundingClientRect(),
+          typeof window !== "undefined" ? window.innerWidth || 1024 : 1024,
+          typeof window !== "undefined" ? window.innerHeight || 768 : 768,
+        )
+      : { direction: "down", width: 160, left: 8, top: 8, maxHeight: 220 });
+
+  const listboxNode = isOpen ? (
+    <div
+      id={COMBO_LISTBOX_ID}
+      role="listbox"
+      aria-label="选择实际请求模型"
+      data-direction={resolvedPos.direction}
+      style={{
+        width: `${resolvedPos.width}px`,
+        left: `${resolvedPos.left}px`,
+        ...(resolvedPos.direction === "up" ? { bottom: `${resolvedPos.bottom}px` } : { top: `${resolvedPos.top}px` }),
+        maxHeight: `${resolvedPos.maxHeight}px`,
+      }}
+      className="elves-menu-popup fixed z-50 flex flex-col overflow-y-auto overscroll-contain p-1"
+    >
+      {filtered.length === 0 ? (
+        <div className="px-2.5 py-2 text-[length:var(--menu-description-font-size,11px)] text-muted">无预设匹配，可直接使用当前输入值</div>
+      ) : (
+        filtered.map((choice, idx) => {
+          const selected = choice.model.toLowerCase() === query;
+          return (
+            <button
+              key={choice.model}
+              ref={node => {
+                optionRefs.current[idx] = node;
+              }}
+              id={`instance-api-model-opt-${idx}`}
+              type="button"
+              role="option"
+              aria-selected={selected}
+              onMouseDown={event => {
+                event.preventDefault();
+                onPickModel(choice.model);
+                setHighlighted(-1);
+                onOpenChange(false);
+              }}
+              onMouseEnter={() => setHighlighted(idx)}
+              className={cn(
+                "elves-focus-ring flex w-full items-center justify-between gap-2 rounded-[6px] border-0 bg-transparent px-2.5 py-1.5 text-left font-mono text-[length:var(--code-font-size,12px)] text-fg cursor-pointer select-none",
+                idx === highlighted && "bg-hover",
+              )}
+            >
+              <span className="min-w-0 flex-1 truncate">{choice.model}</span>
+              {selected ? <span aria-hidden="true">✓</span> : null}
+            </button>
+          );
+        })
+      )}
+    </div>
+  ) : null;
+
   return (
     <div className="relative min-w-0">
       <Input
-        ref={inputRef}
+        ref={assignInputRef}
         type="text"
         size="sm"
         maxLength={200}
         spellCheck={false}
         role="combobox"
         aria-autocomplete="list"
+        aria-controls={COMBO_LISTBOX_ID}
+        aria-activedescendant={activeDescendantId}
         aria-expanded={isOpen}
         aria-label={ariaLabel}
         placeholder={placeholder}
@@ -513,42 +705,7 @@ export function ModelRequestCombobox(props: ModelRequestComboboxProps) {
         }}
         className="font-mono text-[length:var(--code-font-size,12px)]"
       />
-      {isOpen ? (
-        <div
-          role="listbox"
-          aria-label="选择实际请求模型"
-          className="elves-menu-popup absolute top-[calc(100%+4px)] left-0 z-50 flex max-h-[220px] min-w-full flex-col overflow-y-auto overscroll-contain p-1"
-        >
-          {filtered.length === 0 ? (
-            <div className="px-2.5 py-2 text-[length:var(--menu-description-font-size,11px)] text-muted">无预设匹配，可直接使用当前输入值</div>
-          ) : (
-            filtered.map((choice, idx) => {
-              const selected = choice.model.toLowerCase() === query;
-              return (
-                <button
-                  key={choice.model}
-                  type="button"
-                  role="option"
-                  aria-selected={selected}
-                  onMouseDown={event => {
-                    event.preventDefault();
-                    onPickModel(choice.model);
-                    onOpenChange(false);
-                  }}
-                  onMouseEnter={() => setHighlighted(idx)}
-                  className={cn(
-                    "elves-focus-ring flex w-full items-center justify-between gap-2 rounded-[6px] border-0 bg-transparent px-2.5 py-1.5 text-left font-mono text-[length:var(--code-font-size,12px)] text-fg cursor-pointer select-none",
-                    idx === highlighted && "bg-hover",
-                  )}
-                >
-                  <span className="min-w-0 flex-1 truncate">{choice.model}</span>
-                  {selected ? <span aria-hidden="true">✓</span> : null}
-                </button>
-              );
-            })
-          )}
-        </div>
-      ) : null}
+      {listboxNode ? (typeof document !== "undefined" && document.body ? createPortal(listboxNode, document.body) : listboxNode) : null}
     </div>
   );
 }
@@ -594,7 +751,7 @@ export interface SharedApiModelTableProps {
   openComboRow: number;
   onOpenComboRowChange: (rowIndex: number) => void;
   onRemoveRow: (index: number) => void;
-  setFieldRef: (key: string, node: HTMLInputElement | null) => void;
+  setFieldRef: (key: string, node: HTMLElement | null) => void;
 }
 
 export interface ClaudeMappingsTableProps extends SharedApiModelTableProps {
@@ -664,6 +821,7 @@ export function ClaudeMappingsTable(props: ClaudeMappingsTableProps) {
             <td className="px-2 py-2 text-center align-middle">
               {isCustom ? (
                 <Button
+                  ref={node => setFieldRef(`remove-${index}`, node)}
                   variant="ghost"
                   size="sm"
                   iconOnly

@@ -1,4 +1,4 @@
-import { formatSessionIdForCopy } from "../../../../../assets/harness/session-id-copy.js";
+import { copySessionId as copyFormattedSessionId, formatSessionIdForCopy } from "../../../../../assets/harness/session-id-copy.js";
 import { readMainSessionState } from "../core/pane-registry";
 import { getPageLeaving, getSidebar, session, setSidebar } from "../core/state";
 import { api, promoteReadPriority } from "../api";
@@ -54,6 +54,93 @@ export function registerSidebarListPriorityHooks(hooks: any = {}): void {
   if (typeof hooks.applicationIcon === "function") applicationIconHook = hooks.applicationIcon;
   if (typeof hooks.reconcileSelectedThread === "function") reconcileSelectedThreadHook = hooks.reconcileSelectedThread;
   if (typeof hooks.markVisibleThreadRead === "function") markVisibleThreadReadHook = hooks.markVisibleThreadRead;
+}
+
+export function getSidebarListPriorityHooks() {
+  return {
+    getActivePopup: activePopupGetter,
+    renderSidebar: renderSidebarHook,
+    threadHasUnsentDraft: threadHasUnsentDraftHook,
+    copyText: copyTextHook,
+    copySessionId: copySessionIdHook,
+    applicationIcon: applicationIconHook,
+    reconcileSelectedThread: reconcileSelectedThreadHook,
+    markVisibleThreadRead: markVisibleThreadReadHook,
+  };
+}
+
+// 供侧栏“状态优先”排序切离缓冲判断会话是否存在未发送草稿（含非空文本、Skill、工作区文件提及、行内短引用、附件、引用与目标）。（LP-0017 按 6072e9be6 恢复）
+export function hasUnsentDraftPayload(draft: any): boolean {
+  if (!draft || typeof draft !== "object") return false;
+  return Boolean(
+    String(draft.text || "").trim() ||
+      draft.skills?.length ||
+      draft.fileMentions?.length ||
+      draft.inlineQuotes?.length ||
+      draft.attachments?.length ||
+      draft.quotes?.length ||
+      draft.goalMode,
+  );
+}
+
+export function readStoredThreadHasUnsentDraft(id: unknown, scope: string | null | undefined): boolean {
+  if (typeof id !== "string" || !id.trim()) return false;
+  if (typeof localStorage === "undefined" || typeof localStorage.getItem !== "function") return false;
+  const resolvedScope = (scope && scope.trim()) || "default";
+  try {
+    const raw = localStorage.getItem(`elves:drafts:v2:draft:${resolvedScope}:${id.trim()}`);
+    if (!raw) return false;
+    return hasUnsentDraftPayload(JSON.parse(raw));
+  } catch {
+    return false;
+  }
+}
+
+export interface WorkspaceSidebarListPriorityHostDeps {
+  readonly getActivePopup?: () => unknown;
+  readonly renderSidebar?: () => void;
+  readonly threadHasUnsentDraft?: (id?: string) => boolean;
+  readonly getScope?: () => string | null | undefined;
+  readonly copyText?: (text: string) => Promise<boolean> | boolean;
+  readonly applicationIcon?: (target?: any) => unknown;
+  readonly reconcileSelectedThread?: (row?: any) => unknown;
+  readonly markVisibleThreadRead?: (id?: string) => Promise<unknown> | unknown;
+}
+
+// 按 6072e9be6 恢复（LP-0017）：旧位置 assets/harness/features/sidebar/list.js:92,666,728,826 & session-id-copy.js:127 & features/composer/drafts.js:286
+export function createWorkspaceSidebarListPriorityHostHooks(deps: WorkspaceSidebarListPriorityHostDeps = {}) {
+  const writeClipboard = async (text: string): Promise<boolean> => {
+    if (!text) return false;
+    if (typeof deps.copyText === "function") return Boolean(await deps.copyText(text));
+    if (typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function") {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  };
+  return {
+    getActivePopup: () => {
+      if (typeof deps.getActivePopup === "function") return deps.getActivePopup();
+      if (typeof document !== "undefined" && typeof document.querySelector === "function") {
+        return document.querySelector('[role="menu"], .context-menu, .popover-menu, dialog[open]') ?? null;
+      }
+      return null;
+    },
+    renderSidebar: () => deps.renderSidebar?.(),
+    threadHasUnsentDraft: (id?: any) => {
+      if (typeof deps.threadHasUnsentDraft === "function") return Boolean(deps.threadHasUnsentDraft(id));
+      return readStoredThreadHasUnsentDraft(id, deps.getScope?.() ?? privateInputScope(session));
+    },
+    copyText: writeClipboard,
+    copySessionId: async (item?: any) => copyFormattedSessionId(item, { writeText: text => writeClipboard(text) }),
+    applicationIcon: (target?: any) => (typeof deps.applicationIcon === "function" ? deps.applicationIcon(target) : null),
+    reconcileSelectedThread: (row?: any) => deps.reconcileSelectedThread?.(row),
+    markVisibleThreadRead: (id?: any) => Promise.resolve(deps.markVisibleThreadRead?.(id)),
+  };
 }
 const renderSidebar = () => renderSidebarHook();
 const threadHasUnsentDraft = (id?: any) => threadHasUnsentDraftHook(id);
@@ -822,16 +909,30 @@ function clearPersistedPriorityStatusOrder(scope?: any, storage: any = undefined
 }
 
 // 浏览器多标签页/多窗口共享同一授权 scope 时，监听其他页对状态优先序的写入或清空：
-// 严格只做只读投影重绘，绝不在 storage 回调中回写或删写 localStorage，杜绝跨页乒乓循环与陈旧快照覆写新序。
-export function installSidebarPrioritySortSync(): any {
-  if (typeof window?.addEventListener !== "function") return;
-  window.addEventListener("storage", (event: any) => {
-    const scope: any = privateInputScope(session);
+// 严格只做只读投影重绘，绝不在 storage 回调中回写或删写 localStorage，杜绝跨页乒乓循环与陈旧快照覆写新序。（LP-0017 按 6072e9be6 恢复）
+export function installSidebarPrioritySortSync(options: { readonly sidebarStore?: any } = {}): () => void {
+  if (typeof window?.addEventListener !== "function") return () => {};
+  const onStorage = (event: any) => {
+    const storeState = options.sidebarStore?.getState?.();
+    const scope: any = privateInputScope(session) || storeState?.scope || null;
     const key: any = recentPriorityOrderStorageKey(scope);
     if (!key || (event.key !== null && event.key !== key)) return;
     priorityStatusOrderCache = { scope: null, mode: null, state: null, observedRaw: null };
-    if (event.newValue === null) clearPriorityDemotionState(null);
-    if (document.hidden || sidebarFilters.prioritySort !== "status" || event.newValue === null) return;
+    if (event.newValue === null) {
+      clearPriorityDemotionState(null);
+      storeState?.resetPriorityStatusOrder?.(false);
+    }
+    const isStatusSort = sidebarFilters.prioritySort === "status" || storeState?.prioritySort === "status";
+    if ((typeof document !== "undefined" && document.hidden) || !isStatusSort || event.newValue === null) return;
+    if (options.sidebarStore && typeof options.sidebarStore.setState === "function") {
+      const parsed = parsePersistedPriorityStatusOrder(event.newValue);
+      if (parsed) {
+        options.sidebarStore.setState((s: any) => ({
+          priorityStatusOrder: { order: parsed.order, pending: Object.fromEntries(parsed.pending) },
+          revision: (Number(s?.revision) || 0) + 1,
+        }));
+      }
+    }
     if (!$("#sidebar-content")) return;
     priorityStatusStorageProjectionOnly = true;
     try {
@@ -839,7 +940,9 @@ export function installSidebarPrioritySortSync(): any {
     } finally {
       priorityStatusStorageProjectionOnly = false;
     }
-  });
+  };
+  window.addEventListener("storage", onStorage);
+  return () => window.removeEventListener("storage", onStorage);
 }
 
 // 用户要求优先事项“状态优先”按会话状态优先排序，未读会话与正在处理排队消息的会话同样属于待处理状态会话；

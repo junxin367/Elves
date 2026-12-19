@@ -1,52 +1,33 @@
 import { Icon, type IconName, cn } from "@elves/ui";
-import { Fragment, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, type UIEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { formatDurationMs } from "../../../../../assets/harness/format.js";
-import { type CopyImageResult, MarkdownView } from "../../engines/markdown";
+import { MarkdownView } from "../../engines/markdown";
 import { useThemeStore } from "../../stores/themeStore";
-import { type ActivityBodyEntry, type ActivityExtraBodyEntry, splitMixedActivityBlocks } from "../workspaceViewProjectors";
+import { activityGroupCacheApi, captureTrackedToolScrollers, readActivityGroupUiCache, splitMixedActivityBlocks } from "../workspaceViewProjectors";
+import type { ActivityGroupProps, ActivityHistoryLoadMeta } from "./conversationPaneTypes";
 import { ImageViewGroupBlock } from "./ConversationPaneHelpers";
-import { CommandShellBlock, GenericToolOutputBody } from "./ToolOutputViews";
+import { CommandShellBlock, GenericToolOutputBody, PaginatedMarkdownOutputBody, ReasoningOutputBody, SkillReadRow } from "./ToolOutputViews";
+import { TOOL_OUTPUT_PAGE_CHARS, resolveBackendTruncatedNote } from "./toolPresentationModel";
 import {
   ACTIVITY_EXIT_MS,
   type ActivityDisplayState,
   type ActivityStepItem,
-  type TranscriptMediaAsset,
   computeActivityDisplayTransition,
-  createInitialActivityDisplayState,
   flushPendingActivityTransition,
   formatBackgroundCommandLabel,
-  formatFileChangeBasenames,
-  formatReadableToolTitle,
-  normalizeActivityStepKind,
   resolveActivityCrossfadeMs,
-  resolveReasoningStepTitle,
-  resolveWebSearchQuery,
   summarizeActivitySteps,
 } from "./conversationModel";
+import { resolveActivityStepDisplayMeta, resolveCommandGroupBlockRunning, resolveCommandGroupHistoryPresentation } from "./activityStreamModel";
 import { ActivityFoldChevron, ActivityStepStateGlyph, TOOL_PRESENTATION_ICON_MAP } from "./MessageItemViews";
 
-export interface ActivityGroupProps {
-  readonly groupId: string;
-  readonly steps: readonly ActivityStepItem[];
-  readonly entries?: readonly ActivityBodyEntry[];
-  readonly running?: boolean;
-  readonly durationMs?: number | null;
-  readonly startedAtMs?: number | null;
-  readonly collapsible?: boolean;
-  readonly showSummary?: boolean;
-  readonly summaryLabel?: string | null;
-  readonly workCount?: number;
-  readonly defaultOpen?: boolean;
-  readonly pausedForApproval?: boolean;
-  readonly onToggleOpen?: (open: boolean) => void;
-  readonly renderExtraEntry?: (entry: ActivityExtraBodyEntry) => ReactNode;
-  readonly onOpenFileLink?: (path: string, line?: number | null) => void;
-  readonly onCopyCode?: (code: string, language: string) => void;
-  readonly onHydrateToolOutput?: (stepId: string) => void | Promise<void>;
-  readonly onOpenMediaImage?: (asset: TranscriptMediaAsset, allMedia: readonly TranscriptMediaAsset[]) => void;
-  readonly onCopyImageStatus?: (result: CopyImageResult) => void;
-  readonly className?: string;
-}
+export {
+  clearActivityGroupUiStateForTest,
+  convergeActivityGroupOnLock,
+  flushActivityGroupPendingTransitions,
+  readActivityGroupUiCache,
+} from "../workspaceViewProjectors";
+export type { ActivityGroupProps, ActivityHistoryLoadMeta };
 
 type ActivityStepHandlers = Pick<ActivityGroupProps, "onOpenFileLink" | "onCopyCode" | "onHydrateToolOutput" | "onOpenMediaImage">;
 
@@ -56,7 +37,7 @@ interface ExitingTitleGhost {
   readonly fading: boolean;
 }
 
-// 用户要求（activity-state.js:116）：会话活动耗时从 1 秒开始显示，显式使用中文格式（如“已处理 3分35秒”“用时 1秒”）。
+// 用户要求会话活动耗时从 1 秒开始显示，并通过统一耗时工具显式使用中文格式（如“已处理 3分35秒”“用时 1秒”）；（LP-0615 按 6072e9be6 恢复）
 function formatActivityDuration(durationMs: number | null | undefined, running: boolean): string {
   if (typeof durationMs !== "number" || !Number.isFinite(durationMs) || durationMs < 0) return "";
   const formatted = formatDurationMs(durationMs, { precision: "seconds", minSeconds: 1, locale: "zh", fallback: "" });
@@ -67,201 +48,159 @@ const nowTimestampMs = () => (typeof performance !== "undefined" && typeof perfo
 
 /** 第 3 层单步工具/思考折叠项（<details class="tool-item" data-command-group-item>，对齐基线 v0.1.3 items.js & tool-output.js）。 */
 function ActivityStepItemDetails({
+  groupId,
   step,
-  onOpenFileLink,
-  onCopyCode,
-  onHydrateToolOutput,
-  onOpenMediaImage,
-}: { readonly step: ActivityStepItem } & ActivityStepHandlers) {
-  const [open, setOpen] = useState(false);
-  const kind = normalizeActivityStepKind(step.kind);
-  const isGenericTool = kind === "tool" || kind === "dynamicToolCall";
-  const isRichWebSearch = kind === "webSearch" && (step.source === "claude" || step.source === "antigravity");
-  const isRunning = step.status === "running" || step.status === "inProgress";
-  const isFailed = step.status === "failed";
-  const isInterrupted = step.status === "interrupted";
-  const isCompactSummary = isGenericTool || kind === "reasoning";
-  const showChevron = isGenericTool || kind === "command" || kind === "reasoning";
-  const hideReasoningGlyph = kind === "reasoning" && !isRunning;
-
-  const reasoningBody = useMemo(() => {
-    if (kind !== "reasoning") return "";
-    const rawTitle = (step.title || "").trim();
-    const rawDetail = (step.detail || "").trim();
-    const isDefaultReasoningLabel = !rawTitle || rawTitle === "思考过程" || rawTitle === "正在思考" || rawTitle === "已完成思考" || rawTitle === "思考";
-    if (!isDefaultReasoningLabel && rawTitle && !rawDetail.includes(rawTitle)) {
-      return rawDetail ? `${rawTitle}\n\n${rawDetail}` : rawTitle;
-    }
-    return rawDetail || (isDefaultReasoningLabel ? "" : rawTitle);
-  }, [kind, step.detail, step.title]);
-
-  const genericToolTitle = isGenericTool ? formatReadableToolTitle(step) : "";
-  const backgroundLabel = kind === "command" ? formatBackgroundCommandLabel(step.backgroundStatus) : "";
-
-  const summaryPrefix =
-    kind === "reasoning"
-      ? resolveReasoningStepTitle(step.status)
-      : kind === "command"
-        ? isRunning && !step.backgroundStatus
-          ? "正在运行"
-          : backgroundLabel || (step.status === "completed" ? "已运行" : "执行命令")
-        : kind === "webSearch"
-          ? "搜索网页"
-          : kind === "fileChange"
-            ? "修改文件"
-            : genericToolTitle;
-
-  const summaryMeta =
-    kind === "command"
-      ? (step.command || (step.title !== "执行命令" ? step.title : "")).trim()
-      : kind === "webSearch"
-        ? resolveWebSearchQuery(step)
-        : kind === "fileChange"
-          ? formatFileChangeBasenames(step)
-          : "";
-
-  // 对齐基线 v0.1.3 items.js:234,297-298：通用工具运行态靠流光提示不叠“进行中”；非通用工具运行态（未转后台）展示“进行中”。
-  const statusTag =
-    !isGenericTool && isRunning && !step.backgroundStatus
-      ? "进行中"
-      : kind === "command" && typeof step.exitCode === "number" && step.exitCode !== 0
-        ? `退出码 ${step.exitCode}`
-        : isFailed
-          ? "失败"
-          : isInterrupted
-            ? "已中断"
-            : step.status === "unknown"
-              ? "状态未知"
-              : "";
-
-  const summaryAriaLabel = isGenericTool
-    ? isRunning
-      ? `${genericToolTitle}，执行中`
-      : statusTag
-        ? `${genericToolTitle}，${statusTag}`
-        : genericToolTitle
-    : undefined;
+  handlers,
+}: {
+  readonly groupId: string;
+  readonly step: ActivityStepItem;
+  readonly handlers: ActivityStepHandlers;
+}) {
+  const [open, setOpen] = useState(() => readActivityGroupUiCache(groupId)?.openSteps.has(step.id) === true);
+  const meta = useMemo(() => resolveActivityStepDisplayMeta(step, formatBackgroundCommandLabel(step.backgroundStatus)), [step]);
 
   return (
     <details
       open={open}
       data-command-group-item={step.id}
       data-step-id={step.id}
-      data-step-kind={kind}
-      data-running={isRunning ? "true" : "false"}
-      aria-busy={isGenericTool ? isRunning : undefined}
+      data-step-kind={meta.kind}
+      data-running={meta.isRunning ? "true" : "false"}
+      aria-busy={meta.isGenericTool ? meta.isRunning : undefined}
       className={cn(
         // 对齐 6072e9be6 conversation.css:15,671,791：保留 1px 透明边框以与基线行高逐像素一致（含 2px 上下边框盒高）。
         "tool-item min-w-0 rounded-[4px] border border-transparent text-muted",
-        isGenericTool && "generic-tool-item",
-        kind === "command" && "command-item",
-        kind === "reasoning" && "reasoning-item",
-        isRunning && "running",
-        isFailed && "failed is-failed text-danger-text",
-        isInterrupted && "interrupted opacity-[0.72]",
+        meta.isGenericTool && "generic-tool-item",
+        meta.kind === "command" && "command-item",
+        meta.kind === "reasoning" && "reasoning-item",
+        meta.isRunning && "running",
+        meta.isFailed && "failed is-failed text-danger-text",
+        meta.isInterrupted && "interrupted opacity-[0.72]",
       )}
     >
+      {/* 用户要求减少会话正文非必要默认 hover，工具/思考/命令折叠行不再设置原生 title，仅保留 aria-label。（LP-0620 按 6072e9be6 恢复） */}
       <summary
-        aria-label={summaryAriaLabel}
+        aria-label={meta.summaryAriaLabel}
         onClick={event => {
           event.preventDefault();
-          setOpen(prev => !prev);
+          setOpen(prev => {
+            const next = !prev;
+            const cache = readActivityGroupUiCache(groupId, true)!;
+            if (next) cache.openSteps.add(step.id);
+            else cache.openSteps.delete(step.id);
+            return next;
+          });
         }}
         className={cn(
           "flex cursor-pointer list-none items-center gap-[6px] min-h-[28px] py-[3px] px-0 text-[1rem] leading-[1.45] text-inherit select-none [-webkit-user-select:none] [&::-webkit-details-marker]:hidden",
-          isCompactSummary ? "w-fit max-w-full" : "w-full min-w-0",
+          meta.isCompactSummary ? "w-fit max-w-full" : "w-full min-w-0",
         )}
       >
-        {!hideReasoningGlyph ? (
+        {!meta.hideReasoningGlyph ? (
           <span className="inline-flex h-[14px] w-[14px] shrink-0 items-center justify-center">
-            <ActivityStepStateGlyph step={step} kind={kind} status={step.status} isGenericTool={isGenericTool} />
+            <ActivityStepStateGlyph step={step} kind={meta.kind} status={step.status} isGenericTool={meta.isGenericTool} />
           </span>
         ) : null}
 
-        {isGenericTool ? (
+        {meta.isGenericTool ? (
           <>
-            <span className={cn("tool-description min-w-0 truncate text-[1rem]", isRunning && "working-label")}>{genericToolTitle}</span>
-            {statusTag ? <small className="tool-status-label shrink-0 text-[0.78571rem] text-muted">{statusTag}</small> : null}
+            <span className={cn("tool-description min-w-0 truncate text-[1rem]", meta.isRunning && "working-label")}>{meta.genericToolTitle}</span>
+            {meta.statusTag ? <small className="tool-status-label shrink-0 text-[0.78571rem] text-muted">{meta.statusTag}</small> : null}
           </>
         ) : (
           <>
-            <strong className="shrink-0 font-normal text-inherit">{summaryPrefix}</strong>
-            {summaryMeta ? (
+            <strong className="shrink-0 font-normal text-inherit">{meta.summaryPrefix}</strong>
+            {meta.summaryMeta ? (
               // 6072e9be6 items.js:252 & conversation.css:677-678：命令参数用 0.92857rem 等宽字体，运行中工具描述带 working-label 流光。
               <span
                 className={cn(
                   "tool-description min-w-0 flex-1 truncate text-inherit",
-                  kind === "command" && "font-mono text-[0.92857rem]",
-                  isRunning && "working-label",
+                  meta.kind === "command" && "font-mono text-[0.92857rem]",
+                  meta.isRunning && "working-label",
                 )}
               >
-                {summaryMeta}
+                {meta.summaryMeta}
               </span>
-            ) : !isCompactSummary ? (
+            ) : !meta.isCompactSummary ? (
               <span className="min-w-0 flex-1" />
             ) : null}
-            {statusTag ? <small className="shrink-0 text-[0.78571rem] text-muted">{statusTag}</small> : null}
+            {meta.statusTag ? <small className="shrink-0 text-[0.78571rem] text-muted">{meta.statusTag}</small> : null}
           </>
         )}
 
-        {showChevron ? <ActivityFoldChevron open={open} className={cn(kind === "command" ? "command-chevron" : "tool-chevron", "opacity-70")} /> : null}
+        {meta.showChevron ? (
+          <ActivityFoldChevron open={open} className={cn(meta.kind === "command" ? "command-chevron" : "tool-chevron", "opacity-70")} />
+        ) : null}
       </summary>
 
       {open ? (
-        kind === "command" ? (
+        meta.kind === "command" ? (
           <CommandShellBlock
             commandText={(step.command || step.title || "").trim()}
             outputText={step.output || step.detail || ""}
             outputPreview={step.outputPreview}
             outputDeferred={step.outputDeferred}
-            outputTruncated={step.backgroundOutputTruncated}
+            outputTruncated={Boolean(step.backgroundOutputTruncated || step.backendTruncated)}
+            outputSummary={step.outputSummary}
+            streaming={meta.isRunning}
+            resetKey={step.id}
             backgroundSummary={step.backgroundSummary}
-            onHydrate={onHydrateToolOutput ? () => onHydrateToolOutput(step.id) : undefined}
+            onHydrate={handlers.onHydrateToolOutput ? () => handlers.onHydrateToolOutput!(step.id) : undefined}
             className="tool-body mt-1.5"
           />
-        ) : kind === "reasoning" ? (
-          <div className="tool-body mt-1 text-fg-secondary select-text">
-            {reasoningBody ? (
-              <div className="tool-output reasoning-output markdown">
-                <MarkdownView text={reasoningBody} streaming={isRunning} onOpenFileLink={onOpenFileLink} onCopyCode={onCopyCode} />
-              </div>
-            ) : (
-              <p className="m-0 text-muted">{isRunning ? "正在思考…" : "无详细思考内容。"}</p>
-            )}
-          </div>
-        ) : isGenericTool || isRichWebSearch ? (
+        ) : meta.kind === "reasoning" ? (
+          <ReasoningOutputBody
+            text={meta.reasoningBody}
+            streaming={meta.isRunning}
+            resetKey={step.id}
+            onOpenFileLink={handlers.onOpenFileLink}
+            onCopyCode={handlers.onCopyCode}
+          />
+        ) : meta.kind === "fileChange" && !(step.outputDeferred && !step.detail) ? (
+          // 用户明确要求（2026-12-18 15:38）：fileChange diff 保留新版效果（带 diff 顶栏、复制按钮与语法高亮的 MarkdownView 代码块）；
+          // 同时按 6072e9be6 恢复（LP-0637 / LP-0410）超 20,000 字分页、后端截断提示与延迟输出存根补水。
+          step.detail && step.detail.length > TOOL_OUTPUT_PAGE_CHARS ? (
+            <PaginatedMarkdownOutputBody
+              text={step.detail}
+              streaming={meta.isRunning}
+              resetKey={step.id}
+              backendTruncated={step.backendTruncated}
+              outputSummary={step.outputSummary}
+              onOpenFileLink={handlers.onOpenFileLink}
+              onCopyCode={handlers.onCopyCode}
+            />
+          ) : (
+            <div
+              data-output-mode={step.backendTruncated ? "truncated" : undefined}
+              className="tool-body generic-tool-body mt-1.5 flex flex-col gap-1.5 text-fg-secondary select-text [&_.code-block]:my-0"
+            >
+              {step.detail ? (
+                <MarkdownView text={step.detail} streaming={meta.isRunning} onOpenFileLink={handlers.onOpenFileLink} onCopyCode={handlers.onCopyCode} />
+              ) : (
+                <p className="m-0 text-muted">{meta.isRunning ? "执行中…" : "无额外输出内容。"}</p>
+              )}
+              {step.backendTruncated ? (
+                <p className="tool-result-empty muted m-0 text-[0.85714rem] text-muted">
+                  {resolveBackendTruncatedNote(step.backendTruncated, step.outputSummary)}
+                </p>
+              ) : null}
+            </div>
+          )
+        ) : (
           // 用户要求（2026-12-18 15:38）：通用工具与 Claude/Antigravity 网页搜索展开态 1:1 对回基线 tool-output.js，
           // 不再渲染入参 JSON，统一左侧零缩进以「纯文本」结果卡片与图片结果呈现。
           <GenericToolOutputBody
             parts={step.resultParts}
-            output={step.output}
+            output={meta.isGenericTool || meta.isRichWebSearch ? step.output : step.output || step.detail}
             error={step.error}
-            running={isRunning}
+            running={meta.isRunning}
             outputDeferred={step.outputDeferred}
             outputPreview={step.outputPreview}
-            onHydrate={onHydrateToolOutput ? () => onHydrateToolOutput(step.id) : undefined}
-            onOpenMediaImage={onOpenMediaImage}
-          />
-        ) : kind === "fileChange" ? (
-          // 用户明确要求（2026-12-18 15:38）：fileChange diff 保留新版效果（带 diff 顶栏、复制按钮与语法高亮的 MarkdownView 代码块），
-          // 左侧零缩进、顶部 6px 间距，消除 diff 代码块自带垂直外边距。
-          <div className="tool-body generic-tool-body mt-1.5 flex flex-col gap-1.5 text-fg-secondary select-text [&_.code-block]:my-0">
-            {step.detail ? (
-              <MarkdownView text={step.detail} streaming={isRunning} onOpenFileLink={onOpenFileLink} onCopyCode={onCopyCode} />
-            ) : (
-              <p className="m-0 text-muted">{isRunning ? "执行中…" : "无额外输出内容。"}</p>
-            )}
-          </div>
-        ) : (
-          <GenericToolOutputBody
-            parts={step.resultParts}
-            output={step.output || step.detail}
-            error={step.error}
-            running={isRunning}
-            outputDeferred={step.outputDeferred}
-            outputPreview={step.outputPreview}
-            onHydrate={onHydrateToolOutput ? () => onHydrateToolOutput(step.id) : undefined}
-            onOpenMediaImage={onOpenMediaImage}
+            outputSummary={step.outputSummary}
+            backendTruncated={step.backendTruncated}
+            resetKey={step.id}
+            onHydrate={handlers.onHydrateToolOutput ? () => handlers.onHydrateToolOutput!(step.id) : undefined}
+            onOpenMediaImage={handlers.onOpenMediaImage}
           />
         )
       ) : null}
@@ -270,29 +209,29 @@ function ActivityStepItemDetails({
 }
 
 function useActivitySmoothedDisplay({
+  groupId,
+  blockId,
   steps,
   running,
+  preferActiveTool,
   pausedForApproval,
   reducedMotion,
   titleMeasureRef,
 }: {
+  readonly groupId: string;
+  readonly blockId: string;
   readonly steps: readonly ActivityStepItem[];
   readonly running: boolean;
+  readonly preferActiveTool: boolean;
   readonly pausedForApproval: boolean;
   readonly reducedMotion: boolean;
   readonly titleMeasureRef: React.RefObject<HTMLSpanElement | null>;
 }) {
   const [pageHidden, setPageHidden] = useState(() => (typeof document !== "undefined" ? document.hidden === true : false));
-  const targetPresentation = useMemo(() => summarizeActivitySteps(steps, running), [steps, running]);
-  const [displayState, setDisplayState] = useState<ActivityDisplayState>(() => {
-    const initial = createInitialActivityDisplayState();
-    return computeActivityDisplayTransition({
-      current: initial,
-      target: targetPresentation,
-      nowMs: nowTimestampMs(),
-      reducedMotion: true,
-    }).nextState;
-  });
+  const targetPresentation = useMemo(() => summarizeActivitySteps(steps, running, { preferActiveTool }), [steps, running, preferActiveTool]);
+  const [displayState, setDisplayState] = useState<ActivityDisplayState>(() =>
+    activityGroupCacheApi.initCommandState(groupId, blockId, targetPresentation, nowTimestampMs(), pausedForApproval),
+  );
   const [exitingGhost, setExitingGhost] = useState<ExitingTitleGhost | null>(null);
   const [enteringActive, setEnteringActive] = useState(false);
 
@@ -312,27 +251,29 @@ function useActivitySmoothedDisplay({
     return () => document.removeEventListener("visibilitychange", handleVisibilityChange);
   }, []);
 
+  const clearCrossfadeTimers = () => {
+    if (crossfadeTimerRef.current !== null) {
+      clearTimeout(crossfadeTimerRef.current);
+      crossfadeTimerRef.current = null;
+    }
+    if (crossfadeRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(crossfadeRafRef.current);
+      crossfadeRafRef.current = null;
+    }
+  };
+
   useEffect(
     () => () => {
       if (dwellTimerRef.current !== null) clearTimeout(dwellTimerRef.current);
-      if (crossfadeTimerRef.current !== null) clearTimeout(crossfadeTimerRef.current);
-      if (crossfadeRafRef.current !== null && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(crossfadeRafRef.current);
-      }
+      displayStateRef.current = activityGroupCacheApi.flushOnUnmount(groupId, blockId, displayStateRef.current, nowTimestampMs());
+      clearCrossfadeTimers();
     },
-    [],
+    [blockId, groupId],
   );
 
   useEffect(() => {
     const triggerCrossfade = (prevText: string | undefined, crossfadeMs: number) => {
-      if (crossfadeTimerRef.current !== null) {
-        clearTimeout(crossfadeTimerRef.current);
-        crossfadeTimerRef.current = null;
-      }
-      if (crossfadeRafRef.current !== null && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(crossfadeRafRef.current);
-        crossfadeRafRef.current = null;
-      }
+      clearCrossfadeTimers();
       if (crossfadeMs <= 0 || !prevText) {
         setExitingGhost(null);
         setEnteringActive(false);
@@ -342,16 +283,13 @@ function useActivitySmoothedDisplay({
       // 首帧以 opacity-100（fading: false）挂载离场幽灵节点，下一动画帧切至 opacity-0，确保真实触发 ACTIVITY_EXIT_MS 交叉淡出
       setExitingGhost({ text: prevText, widthPx: measuredWidth && measuredWidth > 0 ? measuredWidth : null, fading: false });
       setEnteringActive(true);
-      if (typeof requestAnimationFrame === "function") {
-        crossfadeRafRef.current = requestAnimationFrame(() => {
-          crossfadeRafRef.current = null;
-          setExitingGhost(prev => (prev ? { ...prev, fading: true } : null));
-          setEnteringActive(false);
-        });
-      } else {
+      const finishEnter = () => {
+        crossfadeRafRef.current = null;
         setExitingGhost(prev => (prev ? { ...prev, fading: true } : null));
         setEnteringActive(false);
-      }
+      };
+      if (typeof requestAnimationFrame === "function") crossfadeRafRef.current = requestAnimationFrame(finishEnter);
+      else finishEnter();
       crossfadeTimerRef.current = setTimeout(() => {
         crossfadeTimerRef.current = null;
         setExitingGhost(null);
@@ -376,18 +314,15 @@ function useActivitySmoothedDisplay({
     });
 
     displayStateRef.current = transition.nextState;
+    activityGroupCacheApi.persistCommandState(groupId, blockId, transition.nextState);
     setDisplayState(transition.nextState);
 
     if (transition.action === "commit-crossfade") {
       triggerCrossfade(prevCommittedText, transition.crossfadeMs);
       return;
     }
-
     if (transition.action === "commit-immediate" || transition.action === "commit-inline") {
-      if (crossfadeTimerRef.current !== null) {
-        clearTimeout(crossfadeTimerRef.current);
-        crossfadeTimerRef.current = null;
-      }
+      clearCrossfadeTimers();
       setExitingGhost(null);
       setEnteringActive(false);
       return;
@@ -399,13 +334,14 @@ function useActivitySmoothedDisplay({
         const beforeFlushText = displayStateRef.current.committed?.text;
         const flushed = flushPendingActivityTransition(displayStateRef.current, nowTimestampMs(), reducedMotion);
         displayStateRef.current = flushed.nextState;
+        activityGroupCacheApi.persistCommandState(groupId, blockId, flushed.nextState);
         setDisplayState(flushed.nextState);
         if (flushed.action === "commit-crossfade") {
           triggerCrossfade(beforeFlushText, flushed.crossfadeMs);
         }
       }, transition.waitMs);
     }
-  }, [targetPresentation, reducedMotion, pageHidden, pausedForApproval, titleMeasureRef]);
+  }, [blockId, groupId, targetPresentation, reducedMotion, pageHidden, pausedForApproval, titleMeasureRef]);
 
   return { committed: displayState.committed ?? targetPresentation, exitingGhost, enteringActive };
 }
@@ -436,56 +372,85 @@ function CommandGroupStateIcon({ name, reducedMotion }: { readonly name: IconNam
   );
 }
 
-/** 第 2 层过程步级分组折叠容器（<details class="command-group">，保留 420ms/320ms/180ms 节流与 T-D6 选区边界）。 */
-function CommandGroupBlock({
-  steps,
-  running,
-  defaultOpen,
-  pausedForApproval,
-  reducedMotion,
-  onToggle,
-  onOpenFileLink,
-  onCopyCode,
-  onHydrateToolOutput,
-  onOpenMediaImage,
-}: {
+interface CommandGroupBlockProps {
+  readonly groupId: string;
+  readonly blockId: string;
   readonly steps: readonly ActivityStepItem[];
   readonly running: boolean;
+  readonly preferActiveTool?: boolean;
+  readonly historyLoad?: ActivityHistoryLoadMeta | null;
+  readonly onLoadTurnHistory?: (turnId: string, cursor: string) => void | Promise<void>;
   readonly defaultOpen: boolean;
   readonly pausedForApproval: boolean;
   readonly reducedMotion: boolean;
   readonly onToggle?: (open: boolean) => void;
-} & ActivityStepHandlers) {
-  const [open, setOpen] = useState(defaultOpen);
+  readonly handlers: ActivityStepHandlers;
+}
+
+/** 第 2 层过程步级分组折叠容器（<details class="command-group">，保留 420ms/320ms/180ms 节流与 T-D6 选区边界）。 */
+function CommandGroupBlock({
+  groupId,
+  blockId,
+  steps,
+  running,
+  preferActiveTool = false,
+  historyLoad = null,
+  onLoadTurnHistory,
+  defaultOpen,
+  pausedForApproval,
+  reducedMotion,
+  onToggle,
+  handlers,
+}: CommandGroupBlockProps) {
+  const [open, setOpen] = useState(() => defaultOpen || readActivityGroupUiCache(groupId)?.openCommandGroups.has(blockId) === true);
   const titleMeasureRef = useRef<HTMLSpanElement | null>(null);
   const { committed, exitingGhost, enteringActive } = useActivitySmoothedDisplay({
+    groupId,
+    blockId,
     steps,
     running,
+    preferActiveTool,
     pausedForApproval,
     reducedMotion,
     titleMeasureRef,
   });
+  const {
+    isHistoryOnly,
+    presentation: displayPresentation,
+    ariaLabel: summaryAriaLabel,
+  } = resolveCommandGroupHistoryPresentation(committed, steps.length, Boolean(historyLoad));
   const crossfadeDurationMs = resolveActivityCrossfadeMs(reducedMotion);
   const exitDurationMs = reducedMotion ? 0 : ACTIVITY_EXIT_MS;
-  const summaryAriaLabel = committed.description ? `${committed.text}，${committed.description}` : committed.text;
 
   return (
     <details
       open={open}
-      data-running={committed.active ? "true" : "false"}
-      data-thinking={committed.thinking ? "true" : "false"}
+      aria-busy={displayPresentation.active ? "true" : "false"}
+      data-running={displayPresentation.active ? "true" : "false"}
+      data-thinking={displayPresentation.thinking ? "true" : "false"}
       data-reduced-motion={reducedMotion ? "true" : "false"}
-      className={cn("command-group min-w-0 mt-[2px] mb-2 text-muted [overflow-x:clip]", committed.active && "running", committed.thinking && "thinking-group")}
+      className={cn(
+        "command-group min-w-0 mt-[2px] mb-2 text-muted [overflow-x:clip]",
+        displayPresentation.active && "running",
+        displayPresentation.thinking && "thinking-group",
+      )}
     >
+      {/* 用户要求减少会话正文鼠标悬停时弹出的冗余浏览器默认 title，过程/思考汇总行仅保留 aria-label。（LP-0616 / LP-0620 按 6072e9be6 恢复） */}
       <summary
         aria-label={summaryAriaLabel}
         onClick={event => {
           event.preventDefault();
-          setOpen(prev => {
-            const next = !prev;
-            onToggle?.(next);
-            return next;
-          });
+          const next = !open;
+          const cache = readActivityGroupUiCache(groupId, true)!;
+          if (next) cache.openCommandGroups.add(blockId);
+          else cache.openCommandGroups.delete(blockId);
+          setOpen(next);
+          // 按 6072e9be6 恢复（LP-0616）：旧位置 assets/harness/features/messages/activity.js:324-330；
+          // 展开携带 historyLoad 的过程分组时触发补载较早过程记录，收起时卸载面板子节点；副作用放于事件处理外层防重复触发。
+          if (next && historyLoad) {
+            void onLoadTurnHistory?.(historyLoad.turnId, historyLoad.cursor);
+          }
+          onToggle?.(next);
         }}
         className={cn(
           // 对齐 6072e9be6 conversation.css:615-616 & 按 v0.1.3 基线还原（UIP-0150 手机连带、UIP-0164 手机连带）：width:fit-content 三列网格，触屏 hover:none 与 <=760px 均保证 32px 最小点击高度并启用 touch-action: manipulation，悬停文字提亮无灰底。
@@ -501,11 +466,11 @@ function CommandGroupBlock({
           className="command-group-state relative grid h-4 w-4 shrink-0 place-items-center text-muted [&>*]:col-start-1 [&>*]:row-start-1"
           aria-hidden="true"
         >
-          <CommandGroupStateIcon name={TOOL_PRESENTATION_ICON_MAP[committed.icon]} reducedMotion={reducedMotion} />
+          <CommandGroupStateIcon name={TOOL_PRESENTATION_ICON_MAP[displayPresentation.icon]} reducedMotion={reducedMotion} />
         </span>
 
         <span className="command-group-title-stage relative flex min-w-0 items-center overflow-hidden">
-          {exitingGhost ? (
+          {exitingGhost && !isHistoryOnly ? (
             <span
               aria-hidden="true"
               data-exiting-fading={exitingGhost.fading ? "true" : "false"}
@@ -529,12 +494,12 @@ function CommandGroupBlock({
             style={{ transitionDuration: `${crossfadeDurationMs}ms` }}
             className={cn(
               "command-group-title block min-w-0 truncate font-normal transition-opacity ease-out motion-reduce:transition-none",
-              enteringActive ? "opacity-0" : "opacity-100",
+              enteringActive && !isHistoryOnly ? "opacity-0" : "opacity-100",
               // 运行中标题使用 working-label 文字流光（6072e9be6 activity.js:143），底色 var(--muted)，减少动态效果时由样式回退为继承色。
-              committed.active ? "working-label" : "text-inherit",
+              displayPresentation.active ? "working-label" : "text-inherit",
             )}
           >
-            {committed.text}
+            {displayPresentation.text}
           </span>
         </span>
 
@@ -549,19 +514,23 @@ function CommandGroupBlock({
           // 第 3 层展开卡片 .tool-body 二级缩进统一保持 0px（桌面与手机共用）。
           className="command-group-panel mt-[2px] mb-[6px] flex min-w-0 flex-col py-0 pr-0 pl-[22px] text-[1rem] select-text"
         >
+          {historyLoad ? (
+            <button
+              type="button"
+              data-history-page="older"
+              data-turn-id={historyLoad.turnId}
+              onClick={() => void onLoadTurnHistory?.(historyLoad.turnId, historyLoad.cursor)}
+              className="history-load elves-focus-ring mb-1 w-fit cursor-pointer rounded-[6px] border border-line bg-transparent px-2.5 py-1 text-[length:var(--control-font-size-sm,12px)] text-muted select-none hover:bg-hover hover:text-fg"
+            >
+              加载更早的过程记录
+            </button>
+          ) : null}
           {steps.length === 0 ? (
-            <div className="py-1 text-muted">暂无详细步骤记录</div>
+            historyLoad ? null : (
+              <div className="py-1 text-muted">暂无详细步骤记录</div>
+            )
           ) : (
-            steps.map(step => (
-              <ActivityStepItemDetails
-                key={step.id}
-                step={step}
-                onOpenFileLink={onOpenFileLink}
-                onCopyCode={onCopyCode}
-                onHydrateToolOutput={onHydrateToolOutput}
-                onOpenMediaImage={onOpenMediaImage}
-              />
-            ))
+            steps.map(step => <ActivityStepItemDetails key={step.id} groupId={groupId} step={step} handlers={handlers} />)
           )}
         </div>
       ) : null}
@@ -578,6 +547,7 @@ function CommandGroupBlock({
  */
 export function ActivityGroup({
   groupId,
+  activityKey,
   steps,
   entries,
   running = false,
@@ -589,6 +559,10 @@ export function ActivityGroup({
   workCount,
   defaultOpen = false,
   pausedForApproval = false,
+  compacting = false,
+  deferWorkingBelow = false,
+  historyLoad = null,
+  onLoadTurnHistory,
   onToggleOpen,
   renderExtraEntry,
   onOpenFileLink,
@@ -602,6 +576,8 @@ export function ActivityGroup({
   const effectiveCollapsible = collapsible && showSummary;
   const [manualOpen, setManualOpen] = useState(defaultOpen);
   const outerOpen = effectiveCollapsible ? manualOpen : true;
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const prevOuterOpenRef = useRef(outerOpen);
   const shouldTick = showSummary && running && typeof startedAtMs === "number" && Number.isFinite(startedAtMs) && startedAtMs > 0;
   const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
   useEffect(() => {
@@ -617,16 +593,69 @@ export function ActivityGroup({
 
   const effectiveDurationMs = shouldTick ? Math.max(liveNowMs - startedAtMs, 0) : durationMs;
   const renderBlocks = useMemo(() => splitMixedActivityBlocks(entries, steps), [entries, steps]);
+  const locked = pausedForApproval || compacting;
   const durationLabel = formatActivityDuration(effectiveDurationMs, running);
   // 按 v0.1.3 基线还原（UIP-0126 / activity-state.js:103-119）：有耗时时直接展示「用时 X分Y秒 / 已处理 X秒」，无耗时统一展示「活动」（桌面与手机共用）。
   const outerTitle = summaryLabel || durationLabel || "活动";
   const effectiveWorkCount = workCount ?? (entries ? entries.length : steps.length);
   const summaryAriaLabel = `${outerTitle}${effectiveWorkCount > 0 ? `，${effectiveWorkCount} 条记录` : ""}${running ? "，仍在处理" : ""}`;
+  const effectiveWorking = running && !locked;
+
+  useLayoutEffect(() => {
+    const wasOpen = prevOuterOpenRef.current;
+    prevOuterOpenRef.current = outerOpen;
+    activityGroupCacheApi.syncLifecycle(
+      groupId,
+      bodyRef.current,
+      wasOpen,
+      outerOpen,
+      locked,
+      reducedMotion,
+      renderBlocks,
+      nowTimestampMs(),
+      historyLoad,
+      onLoadTurnHistory,
+    );
+  }, [groupId, historyLoad, locked, onLoadTurnHistory, outerOpen, reducedMotion, renderBlocks]);
+
+  const handleBodyScrollCapture = (event: UIEvent<HTMLDivElement>) => {
+    const target = event.target;
+    if (target instanceof HTMLElement && target.classList.contains("tool-output")) {
+      captureTrackedToolScrollers(bodyRef.current, groupId, false);
+    }
+  };
+
+  const stepHandlers: ActivityStepHandlers = { onOpenFileLink, onCopyCode, onHydrateToolOutput, onOpenMediaImage };
+  let pendingHistoryLoad: ActivityHistoryLoadMeta | null = historyLoad;
+  const renderCommandGroup = (
+    blockId: string,
+    blockSteps: readonly ActivityStepItem[],
+    blockRunning: boolean,
+    attachedHistory: ActivityHistoryLoadMeta | null,
+    preferActiveTool = false,
+  ) => (
+    <CommandGroupBlock
+      key={blockId}
+      groupId={groupId}
+      blockId={blockId}
+      steps={blockSteps}
+      running={blockRunning}
+      preferActiveTool={preferActiveTool}
+      historyLoad={attachedHistory}
+      onLoadTurnHistory={onLoadTurnHistory}
+      defaultOpen={defaultOpen}
+      pausedForApproval={locked}
+      reducedMotion={reducedMotion}
+      onToggle={onToggleOpen}
+      handlers={stepHandlers}
+    />
+  );
 
   return (
     <details
       open={outerOpen}
       data-activity-group-id={groupId}
+      data-activity-key={activityKey || groupId}
       data-running={running ? "true" : "false"}
       aria-busy={running || undefined}
       // 按 v0.1.3 基线还原（UIP-0126、UIP-0127 / activity.js:405-420 & style.css:2186-2195）：
@@ -646,6 +675,9 @@ export function ActivityGroup({
           if (!effectiveCollapsible) return;
           setManualOpen(prev => {
             const next = !prev;
+            if (!next) {
+              captureTrackedToolScrollers(bodyRef.current, groupId, true);
+            }
             onToggleOpen?.(next);
             return next;
           });
@@ -665,78 +697,43 @@ export function ActivityGroup({
 
       {/* 按 v0.1.3 基线还原（UIP-0164、UIP-0127 / activity.js:375,428 & style.css:2193-2195）：
           始终保留块级 .activity-body 节点（收起态内容置空零渲染开销），续接组顶部零内边距（pt-0），常规组 pt-2（桌面与手机共用）。 */}
-      <div className={cn("activity-body min-w-0", showSummary ? "pt-2" : "pt-0")}>
+      <div ref={bodyRef} onScrollCapture={handleBodyScrollCapture} className={cn("activity-body min-w-0", showSummary ? "pt-2" : "pt-0")}>
         {outerOpen ? (
           renderBlocks.length === 0 ? (
-            running ? (
+            historyLoad ? (
+              renderCommandGroup("history", [], false, historyLoad)
+            ) : effectiveWorking && !deferWorkingBelow ? (
               <div
                 role="status"
                 className="thinking-status working-label flex min-h-[26px] max-[760px]:min-h-[32px] [@media(hover:none)]:min-h-[32px] items-center text-muted"
               >
                 正在思考
               </div>
-            ) : (
-              <CommandGroupBlock
-                steps={[]}
-                running={false}
-                defaultOpen={defaultOpen}
-                pausedForApproval={pausedForApproval}
-                reducedMotion={reducedMotion}
-                onToggle={onToggleOpen}
-                onOpenFileLink={onOpenFileLink}
-                onCopyCode={onCopyCode}
-                onHydrateToolOutput={onHydrateToolOutput}
-              />
+            ) : deferWorkingBelow ? null : (
+              renderCommandGroup("empty", [], false, null)
             )
           ) : (
-            renderBlocks.map((block, idx) => {
-              if (block.kind === "extra") {
-                return <Fragment key={block.id}>{renderExtraEntry?.(block.entry) ?? null}</Fragment>;
+            (() => {
+              const renderedBlocks = renderBlocks.map((block, idx) => {
+                if (block.kind === "extra") {
+                  return <Fragment key={block.id}>{renderExtraEntry?.(block.entry) ?? null}</Fragment>;
+                }
+                if (block.kind === "image-view-group") {
+                  return <ImageViewGroupBlock key={block.id} steps={block.steps} onOpenMediaImage={onOpenMediaImage} onCopyImageStatus={onCopyImageStatus} />;
+                }
+                if (block.kind === "skill-read") {
+                  return <SkillReadRow key={block.id} id={block.step.id} title={block.step.title} status={block.step.status} />;
+                }
+                const blockRunning = resolveCommandGroupBlockRunning(block.steps, effectiveWorking, deferWorkingBelow, idx === renderBlocks.length - 1);
+                const attachedHistory = pendingHistoryLoad;
+                pendingHistoryLoad = null;
+                return renderCommandGroup(block.id, block.steps, blockRunning, attachedHistory, deferWorkingBelow);
+              });
+              if (pendingHistoryLoad) {
+                renderedBlocks.unshift(renderCommandGroup("history", [], false, pendingHistoryLoad));
               }
-              if (block.kind === "image-view-group") {
-                return <ImageViewGroupBlock key={block.id} steps={block.steps} onOpenMediaImage={onOpenMediaImage} onCopyImageStatus={onCopyImageStatus} />;
-              }
-              if (block.kind === "skill-read") {
-                const skillRunning = block.step.status === "running" || block.step.status === "inProgress";
-                const skillFailed = block.step.status === "failed";
-                const skillInterrupted = block.step.status === "interrupted";
-                return (
-                  <div
-                    key={block.id}
-                    data-step-id={block.step.id}
-                    data-step-kind="skill"
-                    // 对齐基线 v0.1.3 style.css:2178-2185：1rem muted 单行展示，失败用 danger、中断 opacity 0.72，运行中图标提亮至次主色。
-                    data-running={skillRunning ? "true" : "false"}
-                    className={cn(
-                      "skill-read-item mb-1 flex min-h-[28px] min-w-0 items-center gap-[7px] text-[1rem] leading-[1.5] text-muted",
-                      skillRunning && "running",
-                      skillFailed && "failed text-danger-text",
-                      skillInterrupted && "interrupted opacity-[0.72]",
-                    )}
-                  >
-                    {/* 对齐基线 v0.1.3 style.css:2181-2184：技能读取行双层技能卡图标固定 16px，运行中提亮至次主色。 */}
-                    <Icon name="skillCard" size={16} className={cn("skill-read-icon shrink-0", skillRunning && "text-fg-secondary")} />
-                    <span className="skill-read-label min-w-0 truncate">{block.step.title || "已读取技能"}</span>
-                  </div>
-                );
-              }
-              const blockHasActiveStep = block.steps.some(step => step.status === "running" || step.status === "inProgress");
-              return (
-                <CommandGroupBlock
-                  key={block.id}
-                  steps={block.steps}
-                  running={running && (blockHasActiveStep || idx === renderBlocks.length - 1)}
-                  defaultOpen={defaultOpen}
-                  pausedForApproval={pausedForApproval}
-                  reducedMotion={reducedMotion}
-                  onToggle={onToggleOpen}
-                  onOpenFileLink={onOpenFileLink}
-                  onCopyCode={onCopyCode}
-                  onHydrateToolOutput={onHydrateToolOutput}
-                  onOpenMediaImage={onOpenMediaImage}
-                />
-              );
-            })
+              return renderedBlocks;
+            })()
           )
         ) : null}
       </div>

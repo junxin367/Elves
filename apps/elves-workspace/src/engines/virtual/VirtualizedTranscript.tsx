@@ -14,7 +14,10 @@ import {
 } from "react";
 import { LAYOUT_MOTION_FREEZE_CLASS, LAYOUT_MOTION_FROZEN_ATTR, LAYOUT_MOTION_VISIBLE_CLASS, isElementOffscreenFrozen } from "../panel/offscreenFreeze";
 import { useThemeStore } from "../../stores/themeStore";
+import { mountTaskPlanScroll, taskPlanScrollHandled } from "../../workspace/conversation/taskPlanScroll";
 import {
+  BLOCKED_EXPAND_EXTRA_TOLERANCE_PX,
+  BLOCKED_EXPAND_HOLD_MS,
   BOTTOM_SNAP_THRESHOLD_PX,
   canNestedVerticalScrollConsume,
   createScrollAnchorController,
@@ -115,7 +118,7 @@ export interface VirtualizedTranscriptProps<T extends TranscriptRowItem = Transc
   readonly hasOlderItems?: boolean;
   /** 是否正在加载更早历史分页 */
   readonly isLoadingOlder?: boolean;
-  /** 触发顶部加载更早历史的距离阈值（px），默认 64 */
+  /** 触发顶部加载更早历史的距离阈值（px），按 6072e9be6 恢复为 120（LP-0561） */
   readonly topLoadThresholdPx?: number;
   /** 无消息时的空态内容 */
   readonly emptyState?: ReactNode;
@@ -140,6 +143,29 @@ export interface VirtualizedTranscriptProps<T extends TranscriptRowItem = Transc
   readonly nonAbsorbingResizeToken?: number | string;
   /** 外部递增信号，表示用户刚发送或编辑提交了消息（立即恢复贴底跟随并清零缓冲） */
   readonly userSendSignal?: number;
+  /** 按 6072e9be6 恢复（LP-0824）：是否因输入区折叠或 DETACHED 阻止重附着 */
+  readonly isBlockedFromReengage?: () => boolean;
+  /** 按 6072e9be6 恢复（LP-0824）：处于 blocked 状态且用户主动触底下滑时的解锁回调 */
+  readonly onBottomScrollWhileBlocked?: () => void;
+  /** 按 6072e9be6 恢复（LP-0559）：当前正在加载过程记录的轮次 ID，用于顶部与轮次断层按钮禁用态联动 */
+  readonly historyLoadingTurnId?: string | null;
+  /** 按 6072e9be6 恢复（LP-0592）：需要钉住防虚拟卸载的条目 ID 列表（编辑中、流式活跃、跳转锚点） */
+  readonly pinnedItemIds?: readonly string[];
+  /** 按 6072e9be6 恢复（LP-0294）：历史终态且无流式、无编辑、无活跃审批的条目 ID 集合，用于精准标注 .is-settled-turn */
+  readonly settledItemIds?: ReadonlySet<string>;
+  /** 按 6072e9be6 恢复（LP-0523 / LP-0581 / LP-0554）：单一手势管线向宿主透传实际进入会话容器的纵向滚动位移，并支持回传移动端展开时的额外底边容差 */
+  readonly onUserScrollDelta?: (
+    deltaY: number,
+    meta: { readonly scrollTop: number; readonly scrollHeight: number; readonly clientHeight: number; readonly source: "wheel" | "touch" | "taskPlan" },
+  ) => { readonly expandedNow?: boolean; readonly extraTolerance?: number } | void;
+  /** 按 6072e9be6 恢复（LP-0523）：点击「回到底部」前通知宿主先展开折叠输入区 */
+  readonly onBeforeJumpToBottom?: () => void;
+  /** 按 6072e9be6 恢复（LP-0554）：是否处于 DETACHED 历史分离窗口（悬浮回底按钮始终可达并直接回归实时尾端） */
+  readonly isDetached?: boolean;
+  /** 按 6072e9be6 恢复（LP-0554）：DETACHED 模式下点击悬浮回底按钮时调用的 returnToLiveTail 回调 */
+  readonly onReturnToLatest?: () => void;
+  /** 按 6072e9be6 恢复（LP-0554）：LIVE_TAIL 模式下点击悬浮回底按钮滚底完成后触发的到达底部已读上报回调 */
+  readonly onReachedBottomRead?: () => void;
   /** 回到底部按钮常规无障碍文案 */
   readonly jumpToBottomLabel?: string;
   /** 回到底部按钮执行中无障碍文案 */
@@ -148,9 +174,215 @@ export interface VirtualizedTranscriptProps<T extends TranscriptRowItem = Transc
   readonly "aria-label"?: string;
 }
 
+// 按 6072e9be6 恢复（LP-0554）：旧位置 assets/harness/features/conversation/conversation-pane.js:1106-1109
+// 只要处于 DETACHED 分离历史窗口（无论 hasNewer 布尔值如何），悬浮回底按钮始终保持可达，杜绝无出口 DETACHED 死锁。
+export function shouldShowJumpToBottomButton(input: {
+  readonly isDetached?: boolean;
+  readonly showJumpToBottom: boolean;
+  readonly itemsLength: number;
+}): boolean {
+  return (input.isDetached === true || input.showJumpToBottom) && input.itemsLength > 0;
+}
+
 const DEFAULT_OVERSCAN = 6;
 const DEFAULT_ESTIMATED_ITEM_HEIGHT_PX = 120;
-const DEFAULT_TOP_LOAD_THRESHOLD_PX = 64;
+// 按 6072e9be6 恢复（LP-0561）：旧位置 assets/harness/features/conversation/history-view.js:538-544 & display-cache-and-recovery.md:20；顶部触发加载更早历史阈值为 120px。
+const DEFAULT_TOP_LOAD_THRESHOLD_PX = 120;
+
+export interface SelectionPinnedIndexRange {
+  readonly start: number;
+  readonly end: number;
+}
+
+interface SelectionNodeLike {
+  readonly nodeType?: number;
+  readonly parentElement?: SelectionNodeLike | null;
+  readonly dataset?: Record<string, string | undefined>;
+  readonly getAttribute?: (name: string) => string | null;
+}
+
+interface SelectionLike {
+  readonly isCollapsed?: boolean;
+  readonly anchorNode?: SelectionNodeLike | null;
+  readonly focusNode?: SelectionNodeLike | null;
+  readonly rangeCount?: number;
+  readonly getRangeAt?: (index: number) => {
+    readonly startContainer?: SelectionNodeLike | null;
+    readonly endContainer?: SelectionNodeLike | null;
+  };
+}
+
+interface SelectionRootLike {
+  readonly contains?: (node: never) => boolean;
+}
+
+function rootContainsNode(rootEl: SelectionRootLike, node: unknown): boolean {
+  if (typeof rootEl.contains !== "function") return true;
+  return (rootEl.contains as (n: unknown) => boolean)(node);
+}
+
+function findRowIndexForSelectionNode<T extends TranscriptRowItem>(
+  rawNode: SelectionNodeLike | null | undefined,
+  rootEl: SelectionRootLike,
+  items: readonly T[],
+): number {
+  let cur: SelectionNodeLike | null | undefined = rawNode;
+  while (cur) {
+    if (cur === (rootEl as unknown)) return -1;
+    const rawIdx = cur.dataset?.index ?? cur.getAttribute?.("data-index");
+    if (rawIdx !== undefined && rawIdx !== null && rawIdx !== "") {
+      const parsed = Number(rawIdx);
+      if (Number.isInteger(parsed) && parsed >= 0 && parsed < items.length) return parsed;
+    }
+    const rowId = cur.dataset?.rowId ?? cur.getAttribute?.("data-row-id") ?? cur.dataset?.messageId ?? cur.getAttribute?.("data-message-id");
+    if (rowId) {
+      const idx = items.findIndex(item => item.id === rowId);
+      if (idx >= 0) return idx;
+    }
+    cur = cur.parentElement;
+  }
+  return -1;
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0160）：旧位置 assets/harness/features/conversation/conversation-pane.js:1075-1091,1819 & windowed-transcript.test.mjs:2033
+ * 收集当前位于滚动容器内的跨多轮划词选区起止及全部中间行索引区间，防止滚离视口后被虚拟列表卸载。
+ */
+export function collectSelectionPinnedIndexRange<T extends TranscriptRowItem>(
+  selection: SelectionLike | null | undefined,
+  rootEl: SelectionRootLike | null | undefined,
+  items: readonly T[],
+): SelectionPinnedIndexRange | null {
+  if (!selection || selection.isCollapsed || !rootEl || items.length === 0) return null;
+  const endpoints: Array<SelectionNodeLike | null | undefined> = [selection.anchorNode, selection.focusNode];
+  if (typeof selection.rangeCount === "number" && selection.rangeCount > 0 && typeof selection.getRangeAt === "function") {
+    const range = selection.getRangeAt(0);
+    if (range) endpoints.push(range.startContainer, range.endContainer);
+  }
+  let minIdx = Infinity;
+  let maxIdx = -1;
+  for (const node of endpoints) {
+    if (!node) continue;
+    if (!rootContainsNode(rootEl, node)) continue;
+    const idx = findRowIndexForSelectionNode(node, rootEl, items);
+    if (idx >= 0) {
+      if (idx < minIdx) minIdx = idx;
+      if (idx > maxIdx) maxIdx = idx;
+    }
+  }
+  if (!Number.isFinite(minIdx) || maxIdx < 0) return null;
+  return { start: minIdx, end: maxIdx };
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0160）：将活跃划词选区 Pin 区间并入虚拟渲染连续区间；选区折叠后 pinnedRange=null 自动回收离屏行。
+ */
+export function mergeSelectionPinnedRange(baseIndices: readonly number[], pinnedRange: SelectionPinnedIndexRange | null, totalCount: number): number[] {
+  if (!pinnedRange || totalCount <= 0) return [...baseIndices];
+  const clampedStart = Math.max(0, Math.min(totalCount - 1, pinnedRange.start));
+  const clampedEnd = Math.max(clampedStart, Math.min(totalCount - 1, pinnedRange.end));
+  const nextStart = baseIndices.length > 0 ? Math.min(baseIndices[0]!, clampedStart) : clampedStart;
+  const nextEnd = baseIndices.length > 0 ? Math.max(baseIndices[baseIndices.length - 1]!, clampedEnd) : clampedEnd;
+  const merged: number[] = [];
+  for (let i = nextStart; i <= nextEnd; i += 1) {
+    merged.push(i);
+  }
+  return merged;
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0592）：旧位置 assets/harness/features/conversation/windowed-transcript.js:738-780 & history-view.js:454-522
+ * 合并视口窗口、跨轮划词连续选区与受保护 Pin 行（编辑中、流式活跃、跳转/阅读锚点），任意距离均不卸载且不盲目挂载中间无关轮次。
+ */
+export function mergePinnedTranscriptIndices(
+  baseIndices: readonly number[],
+  {
+    pinnedIndices,
+    selectionRange,
+    totalCount,
+  }: {
+    readonly pinnedIndices: readonly number[];
+    readonly selectionRange: SelectionPinnedIndexRange | null;
+    readonly totalCount: number;
+  },
+): number[] {
+  const withSelection = mergeSelectionPinnedRange(baseIndices, selectionRange, totalCount);
+  if (pinnedIndices.length === 0 || totalCount <= 0) return withSelection;
+  const indexSet = new Set<number>(withSelection);
+  for (const idx of pinnedIndices) {
+    if (Number.isInteger(idx) && idx >= 0 && idx < totalCount) {
+      indexSet.add(idx);
+    }
+  }
+  if (indexSet.size === withSelection.length) return withSelection;
+  return [...indexSet].sort((a, b) => a - b);
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0559）：旧位置 assets/harness/features/conversation/history-state.js:94-129
+ * 统一裁决顶部历史分页、失败重试与轮次断层加载按钮的禁用态、加载中文字切换与无冗余 title 约束。
+ */
+export function resolveHistoryLoadButtonState(
+  button: {
+    readonly label: string;
+    readonly historyPage?: "older" | "newer" | "";
+    readonly turnId?: string;
+  },
+  state: {
+    readonly loading?: boolean;
+    readonly loadingTurnId?: string | null;
+    readonly loadingOlder?: boolean;
+  },
+): { readonly disabled: boolean; readonly text: string; readonly ariaLabel: string } {
+  const loading = Boolean(state.loading);
+  const loadingTurnId = state.loadingTurnId || "";
+  const turnId = button.turnId || "";
+  const historyPage = button.historyPage || "";
+  const requested = loadingTurnId
+    ? turnId === loadingTurnId
+    : state.loadingOlder
+      ? historyPage === "older" && !turnId
+      : historyPage === "newer"
+        ? false
+        : !historyPage;
+  return {
+    disabled: loading,
+    text: loading && requested ? "加载中…" : button.label,
+    ariaLabel: button.label,
+  };
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0160）：旧位置 assets/harness/features/conversation/conversation-pane.js:1819,3063
+ * 监听 document selectionchange 同步活跃跨轮划词选区 Pin 范围，dispose 时彻底移除监听。
+ */
+export function installTranscriptSelectionPinListener<T extends TranscriptRowItem>(
+  doc:
+    | {
+        readonly getSelection?: () => SelectionLike | null;
+        readonly addEventListener?: (type: string, listener: () => void) => void;
+        readonly removeEventListener?: (type: string, listener: () => void) => void;
+      }
+    | null
+    | undefined,
+  getScrollEl: () => SelectionRootLike | null,
+  getItems: () => readonly T[],
+  onRangeChange: (next: SelectionPinnedIndexRange | null) => void,
+): () => void {
+  if (!doc || typeof doc.addEventListener !== "function") return () => {};
+  let prev: SelectionPinnedIndexRange | null = null;
+  const handleSelectionChange = () => {
+    const sel = typeof doc.getSelection === "function" ? doc.getSelection() : typeof globalThis.getSelection === "function" ? globalThis.getSelection() : null;
+    const next = collectSelectionPinnedIndexRange(sel, getScrollEl(), getItems());
+    if ((prev?.start ?? -1) === (next?.start ?? -1) && (prev?.end ?? -1) === (next?.end ?? -1)) return;
+    prev = next;
+    onRangeChange(next);
+  };
+  doc.addEventListener("selectionchange", handleSelectionChange);
+  return () => {
+    doc.removeEventListener?.("selectionchange", handleSelectionChange);
+  };
+}
 
 function isEditableEventTarget(target: EventTarget | null): boolean {
   if (typeof Element !== "function" || !(target instanceof Element)) return false;
@@ -235,33 +467,97 @@ function applyDetachedScrollRestore(el: HTMLElement, controller: ScrollAnchorCon
   return maxScrollTop >= targetScrollTop - 1 && Math.abs(el.scrollTop - targetScrollTop) < 1;
 }
 
-/** 绑定原生滚轮/触控/滚动条/滚动事件（从 VirtualizedTranscript 拆出，保持主组件紧凑可读） */
+/** 绑定原生滚轮/触控/滚动条/滚动事件与任务清单嵌套交接（从 VirtualizedTranscript 拆出，保持主组件紧凑可读） */
 function useTranscriptScrollListeners({
   scrollContainerRef,
+  sessionKey,
   controller,
   anchorExecutor,
   touchPointRef,
   pendingRestoreRef,
+  isBlockedRef,
+  onBottomBlockedRef,
+  onUserScrollDeltaRef,
   maybeTriggerTopLoadOlder,
   onAfterScroll,
 }: {
   readonly scrollContainerRef: RefObject<HTMLDivElement | null>;
+  readonly sessionKey: string | null;
   readonly controller: ScrollAnchorController;
   readonly anchorExecutor: TranscriptAnchorExecutor;
   readonly touchPointRef: RefObject<{ x: number; y: number } | null>;
   readonly pendingRestoreRef: RefObject<TranscriptScrollSnapshot | null>;
+  readonly isBlockedRef: RefObject<(() => boolean) | undefined>;
+  readonly onBottomBlockedRef: RefObject<(() => void) | undefined>;
+  readonly onUserScrollDeltaRef: RefObject<
+    | ((
+        deltaY: number,
+        meta: { readonly scrollTop: number; readonly scrollHeight: number; readonly clientHeight: number; readonly source: "wheel" | "touch" | "taskPlan" },
+      ) => { readonly expandedNow?: boolean; readonly extraTolerance?: number } | void)
+    | undefined
+  >;
   readonly maybeTriggerTopLoadOlder: (scrollEl: HTMLElement, isProgrammatic: boolean, scrollingUp: boolean) => void;
   readonly onAfterScroll: (el: HTMLElement) => void;
 }): void {
-  // 原生滚轮、触控、滚动条拖拽与滚动事件绑定（passive 零阻塞，严格识别内部可滚子容器）
+  // 用户要求流式输出期间手动滚动（尤其鼠标滚轮上滚）立即接管阅读位置，不再被自动拉回最新内容：（LP-0554 按 6072e9be6 恢复）
+  // 统一在同一手势管线内先联动移动端输入区折叠/展开并施加展开容差，再做 24px 方向感知贴底复核与 250ms 滚轮连续性分层。
   useEffect(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
 
     const wheelLayerTracker = createWheelScrollLayerTracker();
+    const notifyUserScrollDelta = (
+      deltaY: number,
+      meta: { readonly scrollTop: number; readonly scrollHeight: number; readonly clientHeight: number; readonly source: "wheel" | "touch" | "taskPlan" },
+    ) => {
+      const gestureResult = onUserScrollDeltaRef.current?.(deltaY, meta);
+      const extraTolerance =
+        typeof gestureResult?.extraTolerance === "number" && gestureResult.extraTolerance > 0
+          ? gestureResult.extraTolerance
+          : gestureResult?.expandedNow === true
+            ? BLOCKED_EXPAND_EXTRA_TOLERANCE_PX
+            : 0;
+      if (extraTolerance > 0) {
+        controller.armExtraTolerance(extraTolerance, BLOCKED_EXPAND_HOLD_MS);
+      }
+    };
+
+    // 按 6072e9be6 恢复（LP-0581）：挂载任务清单与所属会话之间的滚轮（250ms 同轮锁定）及触屏惯性交接控制器
+    const taskPlanScrollHandle = mountTaskPlanScroll(el, {
+      getScope: () => sessionKey ?? "",
+      onConversationScroll: (used, meta) => {
+        if (used < 0) {
+          pendingRestoreRef.current = null;
+          anchorExecutor.onUserScrollIntent();
+          controller.onUserScrollIntent("up");
+          notifyUserScrollDelta(used, {
+            scrollTop: el.scrollTop,
+            scrollHeight: el.scrollHeight,
+            clientHeight: el.clientHeight,
+            source: "taskPlan",
+          });
+        } else if (used > 0 || meta.atBottomDown) {
+          pendingRestoreRef.current = null;
+          anchorExecutor.onUserScrollIntent();
+          controller.onUserScrollIntent("down");
+          const effectiveDelta = used > 0 ? used : Math.max(0, meta.remaining ?? meta.totalDelta);
+          if (effectiveDelta > 0) {
+            notifyUserScrollDelta(effectiveDelta, {
+              scrollTop: el.scrollTop,
+              scrollHeight: el.scrollHeight,
+              clientHeight: el.clientHeight,
+              source: "taskPlan",
+            });
+          }
+          if (meta.atBottomDown && isBlockedRef.current?.()) {
+            onBottomBlockedRef.current?.();
+          }
+        }
+      },
+    });
 
     const handleWheel = (event: WheelEvent) => {
-      if (event.defaultPrevented || event.ctrlKey || event.metaKey) return;
+      if (event.defaultPrevented || taskPlanScrollHandled(event) || event.ctrlKey || event.metaKey) return;
       if (!Number.isFinite(event.deltaY) || event.deltaY === 0 || Math.abs(event.deltaX) > Math.abs(event.deltaY)) {
         return;
       }
@@ -274,6 +570,13 @@ function useTranscriptScrollListeners({
       pendingRestoreRef.current = null;
       anchorExecutor.onUserScrollIntent();
       controller.onUserScrollIntent(event.deltaY < 0 ? "up" : "down");
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? el.clientHeight : 1;
+      notifyUserScrollDelta(event.deltaY * unit, {
+        scrollTop: el.scrollTop,
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+        source: "wheel",
+      });
     };
 
     const handleTouchStart = (event: TouchEvent) => {
@@ -282,7 +585,7 @@ function useTranscriptScrollListeners({
     };
 
     const handleTouchMove = (event: TouchEvent) => {
-      if (event.defaultPrevented || event.touches.length !== 1 || !touchPointRef.current) return;
+      if (event.defaultPrevented || taskPlanScrollHandled(event) || event.touches.length !== 1 || !touchPointRef.current) return;
       const touch = event.touches[0];
       if (!touch) return;
       const dx = touch.clientX - touchPointRef.current.x;
@@ -296,6 +599,12 @@ function useTranscriptScrollListeners({
       pendingRestoreRef.current = null;
       anchorExecutor.onUserScrollIntent();
       controller.onUserScrollIntent(scrollDelta < 0 ? "up" : "down");
+      notifyUserScrollDelta(scrollDelta, {
+        scrollTop: el.scrollTop,
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+        source: "touch",
+      });
     };
 
     const clearTouch = () => {
@@ -337,6 +646,7 @@ function useTranscriptScrollListeners({
     el.addEventListener("scroll", handleScroll, { passive: true });
 
     return () => {
+      taskPlanScrollHandle.dispose();
       el.removeEventListener("wheel", handleWheel);
       el.removeEventListener("touchstart", handleTouchStart);
       el.removeEventListener("touchmove", handleTouchMove);
@@ -345,7 +655,19 @@ function useTranscriptScrollListeners({
       el.removeEventListener("pointerdown", handlePointerDown);
       el.removeEventListener("scroll", handleScroll);
     };
-  }, [anchorExecutor, controller, maybeTriggerTopLoadOlder, onAfterScroll, pendingRestoreRef, scrollContainerRef, touchPointRef]);
+  }, [
+    anchorExecutor,
+    controller,
+    isBlockedRef,
+    maybeTriggerTopLoadOlder,
+    onAfterScroll,
+    onBottomBlockedRef,
+    onUserScrollDeltaRef,
+    pendingRestoreRef,
+    scrollContainerRef,
+    sessionKey,
+    touchPointRef,
+  ]);
 }
 
 /** 创建并配置会话正文虚拟列表实例（A2：关闭 TanStack 滚动补偿，并在阅读态保活锚点行连续区间） */
@@ -359,6 +681,8 @@ function useTranscriptVirtualizer<T extends TranscriptRowItem>({
   savedItemSizesRef,
   scrollContainerRef,
   runtimeItemsRef,
+  pinnedItemIdsRef,
+  selectionPinnedRangeRef,
   controller,
   anchorExecutor,
 }: {
@@ -371,6 +695,8 @@ function useTranscriptVirtualizer<T extends TranscriptRowItem>({
   readonly savedItemSizesRef: RefObject<ReadonlyMap<string, number> | null>;
   readonly scrollContainerRef: RefObject<HTMLDivElement | null>;
   readonly runtimeItemsRef: RefObject<readonly T[]>;
+  readonly pinnedItemIdsRef: RefObject<ReadonlySet<string>>;
+  readonly selectionPinnedRangeRef: RefObject<SelectionPinnedIndexRange | null>;
   readonly controller: ScrollAnchorController;
   readonly anchorExecutor: TranscriptAnchorExecutor;
 }) {
@@ -411,28 +737,34 @@ function useTranscriptVirtualizer<T extends TranscriptRowItem>({
     [controller, scrollContainerRef],
   );
 
-  // 阅读态下扩展连续区间保活当前阅读锚点行，确保前插历史时浏览器排版后的同帧 ResizeObserver 能直接对齐原锚点行
+  // 按 6072e9be6 恢复（LP-0592 / LP-0160）：保活当前阅读锚点、正在行内编辑、流式活跃、跳转锚点与跨轮划词选区行
   const rangeExtractor = useCallback(
     (range: Parameters<typeof defaultRangeExtractor>[0]) => {
-      const base = defaultRangeExtractor(range);
-      if (base.length === 0 || controller.getState().autoFollow) return base;
-      const anchor = anchorExecutor.getReadingAnchor();
-      if (!anchor) return base;
-      const anchorIdx = runtimeItemsRef.current.findIndex(item => item.id === anchor.rowId);
-      if (anchorIdx < 0) return base;
-      const first = base[0]!;
-      const last = base[base.length - 1]!;
-      if (anchorIdx >= first && anchorIdx <= last) return base;
-      const nextStart = Math.min(first, anchorIdx);
-      const nextEnd = Math.max(last, anchorIdx);
-      if (nextEnd - nextStart > 120) return base;
-      const extended: number[] = [];
-      for (let i = nextStart; i <= nextEnd; i += 1) {
-        extended.push(i);
+      const indices = defaultRangeExtractor(range);
+      const currentItems = runtimeItemsRef.current;
+      const pinnedIndices: number[] = [];
+      if (indices.length > 0 && !controller.getState().autoFollow) {
+        const anchor = anchorExecutor.getReadingAnchor();
+        if (anchor) {
+          const anchorIdx = currentItems.findIndex(item => item.id === anchor.rowId);
+          if (anchorIdx >= 0) pinnedIndices.push(anchorIdx);
+        }
       }
-      return extended;
+      const externalPins = pinnedItemIdsRef.current;
+      for (let i = 0; i < currentItems.length; i += 1) {
+        const item = currentItems[i] as (T & { readonly streaming?: boolean }) | undefined;
+        if (!item) continue;
+        if (externalPins.has(item.id) || item.streaming === true) {
+          pinnedIndices.push(i);
+        }
+      }
+      return mergePinnedTranscriptIndices(indices, {
+        pinnedIndices,
+        selectionRange: selectionPinnedRangeRef.current,
+        totalCount: currentItems.length,
+      });
     },
-    [anchorExecutor, controller, runtimeItemsRef],
+    [anchorExecutor, controller, pinnedItemIdsRef, runtimeItemsRef, selectionPinnedRangeRef],
   );
 
   const virtualizer = useVirtualizer({
@@ -661,6 +993,16 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
   onAutoFollowChange,
   nonAbsorbingResizeToken,
   userSendSignal,
+  isBlockedFromReengage,
+  onBottomScrollWhileBlocked,
+  historyLoadingTurnId = null,
+  pinnedItemIds,
+  settledItemIds,
+  onUserScrollDelta,
+  onBeforeJumpToBottom,
+  isDetached = false,
+  onReturnToLatest,
+  onReachedBottomRead,
   jumpToBottomLabel = "跳转到最新消息",
   runningJumpToBottomLabel = "会话正在执行，跳转到最新消息",
   // 按 v0.1.3 基线还原（UIP-0138）：正文滚动容器默认无障碍名称恢复为「会话消息」（桌面与手机共用）
@@ -673,8 +1015,34 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
   const snapshotStorageKey = normalizeTranscriptScrollSnapshotKey(sessionKey);
   const resolvedInitialSnapshot = initialScrollSnapshot ?? (snapshotStorageKey ? scrollSnapshotStore.get(snapshotStorageKey) : null);
   const hasInitialDetachedRestore = Boolean(resolvedInitialSnapshot && !resolvedInitialSnapshot.autoFollow);
-  const [controller] = useState<ScrollAnchorController>(() => createScrollAnchorController({ initialAutoFollow: !hasInitialDetachedRestore }));
+  const isBlockedRef = useRef(isBlockedFromReengage);
+  isBlockedRef.current = isBlockedFromReengage;
+  const onBottomBlockedRef = useRef(onBottomScrollWhileBlocked);
+  onBottomBlockedRef.current = onBottomScrollWhileBlocked;
+  const onUserScrollDeltaRef = useRef(onUserScrollDelta);
+  onUserScrollDeltaRef.current = onUserScrollDelta;
+  const onBeforeJumpToBottomRef = useRef(onBeforeJumpToBottom);
+  onBeforeJumpToBottomRef.current = onBeforeJumpToBottom;
+  const isDetachedRef = useRef(isDetached);
+  isDetachedRef.current = isDetached;
+  const onReturnToLatestRef = useRef(onReturnToLatest);
+  onReturnToLatestRef.current = onReturnToLatest;
+  const onReachedBottomReadRef = useRef(onReachedBottomRead);
+  onReachedBottomReadRef.current = onReachedBottomRead;
+  const pinnedItemIdSet = useMemo(() => new Set<string>(pinnedItemIds ?? []), [pinnedItemIds]);
+  const pinnedItemIdsRef = useRef<ReadonlySet<string>>(pinnedItemIdSet);
+  pinnedItemIdsRef.current = pinnedItemIdSet;
+  const [localLoadingOlder, setLocalLoadingOlder] = useState(false);
+  const [controller] = useState<ScrollAnchorController>(() =>
+    createScrollAnchorController({
+      initialAutoFollow: !hasInitialDetachedRestore,
+      isBlockedFromReengage: () => isBlockedRef.current?.() === true,
+      onBottomScrollWhileBlocked: () => onBottomBlockedRef.current?.(),
+    }),
+  );
   const [anchorState, setAnchorState] = useState<ScrollAnchorState>(() => controller.getState());
+  const selectionPinnedRangeRef = useRef<SelectionPinnedIndexRange | null>(null);
+  const [, setSelectionPinTick] = useState(0);
 
   const prevAutoFollowRef = useRef<boolean>(anchorState.autoFollow);
   const prevSessionKeyRef = useRef<string | null>(sessionKey);
@@ -737,6 +1105,20 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
     };
   }, [anchorExecutor]);
 
+  // 按 6072e9be6 恢复（LP-0160）：监听 document selectionchange 自动 Pin 跨轮划词选区，释放后回收，卸载清理监听
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    return installTranscriptSelectionPinListener(
+      document,
+      () => scrollContainerRef.current,
+      () => runtimeItemsRef.current,
+      next => {
+        selectionPinnedRangeRef.current = next;
+        setSelectionPinTick(tick => tick + 1);
+      },
+    );
+  }, []);
+
   // 订阅纯状态机变更（使用 useLayoutEffect 确保早于下方会话切回恢复钩子注册，防止首帧 restore 触发的 showJumpToBottom 更新被订阅前丢失）
   useLayoutEffect(() => {
     const syncState = (nextState: ScrollAnchorState) => {
@@ -766,6 +1148,8 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
     savedItemSizesRef,
     scrollContainerRef,
     runtimeItemsRef,
+    pinnedItemIdsRef,
+    selectionPinnedRangeRef,
     controller,
     anchorExecutor,
   });
@@ -843,10 +1227,14 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
 
   useTranscriptScrollListeners({
     scrollContainerRef,
+    sessionKey,
     controller,
     anchorExecutor,
     touchPointRef,
     pendingRestoreRef,
+    isBlockedRef,
+    onBottomBlockedRef,
+    onUserScrollDeltaRef,
     maybeTriggerTopLoadOlder,
     onAfterScroll: handleAfterScroll,
   });
@@ -857,6 +1245,14 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
   );
 
   const handleJumpToBottomClick = useCallback(() => {
+    // 按 6072e9be6 恢复（LP-0554）：旧位置 assets/harness/features/conversation/conversation-pane.js:1823-1840
+    // DETACHED 模式点击回底按钮直接走 returnToLiveTail 回归实时尾端，不走本地滚底也不上报已读；
+    // LIVE_TAIL 模式展开折叠输入区、恢复 autoFollow、清收缩缓冲并滚底后触发 triggerReachedBottomRead。
+    if (isDetachedRef.current && typeof onReturnToLatestRef.current === "function") {
+      onReturnToLatestRef.current();
+      return;
+    }
+    onBeforeJumpToBottomRef.current?.();
     pendingRestoreRef.current = null;
     controller.jumpToBottom();
     const el = scrollContainerRef.current;
@@ -864,14 +1260,31 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
     pinContainerToBottom(el, { force: true });
     anchorExecutor.syncBaseline();
     persistCurrentSnapshot(sessionKey, el);
+    onReachedBottomReadRef.current?.();
   }, [anchorExecutor, controller, persistCurrentSnapshot, pinContainerToBottom, sessionKey]);
+
+  const effectiveOlderLoading = isLoadingOlder || localLoadingOlder;
+  const anyHistoryLoading = effectiveOlderLoading || Boolean(historyLoadingTurnId);
+  const olderButtonState = resolveHistoryLoadButtonState(
+    { label: "加载更早的消息", historyPage: "older", turnId: "" },
+    { loading: anyHistoryLoading, loadingOlder: effectiveOlderLoading, loadingTurnId: historyLoadingTurnId },
+  );
+  const handleManualLoadOlderClick = useCallback(() => {
+    if (!onAtTopLoadOlder || anyHistoryLoading || olderLoadInFlightRef.current) return;
+    olderLoadInFlightRef.current = true;
+    setLocalLoadingOlder(true);
+    Promise.resolve(onAtTopLoadOlder()).finally(() => {
+      olderLoadInFlightRef.current = false;
+      setLocalLoadingOlder(false);
+    });
+  }, [anyHistoryLoading, onAtTopLoadOlder]);
 
   // 直接消费容器上的 CSS 变量 --messages-shrink-buffer，与 applyShrinkBufferCssVar 同帧生效，消除 1 帧渲染脱节
   const spacerStyle: CSSProperties = {
     height: "var(--messages-shrink-buffer, 0px)",
   };
 
-  const showButton = anchorState.showJumpToBottom && items.length > 0;
+  const showButton = shouldShowJumpToBottomButton({ isDetached, showJumpToBottom: anchorState.showJumpToBottom, itemsLength: items.length });
   const buttonLabel = isRunning ? runningJumpToBottomLabel : jumpToBottomLabel;
   const buttonTitle = isRunning ? "会话正在执行，回到最新消息" : "回到最新消息";
 
@@ -898,6 +1311,24 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
       >
         {header}
 
+        {/* 按 6072e9be6 恢复（LP-0559）：顶部可见历史分页加载按钮，带可见文字不重复弹出原生 title 提示，仅保留 aria-label */}
+        {hasOlderItems && items.length > 0 && onAtTopLoadOlder ? (
+          <button
+            type="button"
+            data-role="history-load-older"
+            data-history-load="true"
+            data-history-page="older"
+            data-turn-id=""
+            data-label="加载更早的消息"
+            aria-label={olderButtonState.ariaLabel}
+            disabled={olderButtonState.disabled}
+            onClick={handleManualLoadOlderClick}
+            className="load-more history-load elves-focus-ring mx-auto my-2 flex min-w-[128px] cursor-pointer items-center justify-center rounded-full border border-line bg-surface px-3.5 py-1.5 text-[length:var(--control-font-size-sm,12px)] font-medium text-fg-secondary hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-55"
+          >
+            {olderButtonState.text}
+          </button>
+        ) : null}
+
         {items.length === 0 ? (
           (emptyState ?? null)
         ) : (
@@ -908,6 +1339,8 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
             bottomSpacerPx={bottomSpacerPx}
             virtualItems={virtualItems}
             items={items}
+            pinnedItemIdSet={pinnedItemIdSet}
+            settledItemIds={settledItemIds}
             handleMeasureVirtualRow={handleMeasureVirtualRow}
             renderItem={renderItem}
           />
@@ -944,6 +1377,8 @@ function TranscriptRowsList<T extends TranscriptRowItem>({
   bottomSpacerPx,
   virtualItems,
   items,
+  pinnedItemIdSet,
+  settledItemIds,
   handleMeasureVirtualRow,
   renderItem,
 }: {
@@ -951,11 +1386,52 @@ function TranscriptRowsList<T extends TranscriptRowItem>({
   readonly contentClassName?: string;
   readonly topSpacerPx: number;
   readonly bottomSpacerPx: number;
-  readonly virtualItems: ReadonlyArray<{ readonly key: string | number | bigint; readonly index: number }>;
+  readonly virtualItems: ReadonlyArray<{ readonly key: string | number | bigint; readonly index: number; readonly start: number; readonly end: number }>;
   readonly items: readonly T[];
+  readonly pinnedItemIdSet: ReadonlySet<string>;
+  readonly settledItemIds?: ReadonlySet<string>;
   readonly handleMeasureVirtualRow: (node: HTMLDivElement | null) => (() => void) | undefined;
   readonly renderItem: (item: T, index: number) => ReactNode;
 }) {
+  const renderedNodes: ReactNode[] = [];
+  for (let i = 0; i < virtualItems.length; i += 1) {
+    const virtualRow = virtualItems[i]!;
+    const prevRow = i > 0 ? virtualItems[i - 1]! : null;
+    if (prevRow && virtualRow.index > prevRow.index + 1) {
+      const gapHeight = Math.max(0, virtualRow.start - prevRow.end);
+      if (gapHeight > 0) {
+        renderedNodes.push(
+          <div
+            key={`gap:${prevRow.index}:${virtualRow.index}`}
+            data-role="transcript-spacer"
+            data-edge="gap"
+            aria-hidden="true"
+            className="pointer-events-none w-full shrink-0"
+            style={{ height: `${gapHeight}px` }}
+          />,
+        );
+      }
+    }
+    const item = items[virtualRow.index];
+    if (!item) continue;
+    const itemMeta = item as T & { readonly turnId?: string | null; readonly streaming?: boolean };
+    const isPinned = pinnedItemIdSet.has(item.id) || itemMeta.streaming === true;
+    // 按 6072e9be6 恢复（LP-0294）：旧位置 assets/harness/features/conversation/history-view.js:952-967；仅给历史终态非活跃非编辑无审批条目加 .is-settled-turn。
+    const isSettled = Boolean(settledItemIds?.has(item.id)) && !isPinned;
+    renderedNodes.push(
+      <div
+        key={String(virtualRow.key)}
+        data-index={virtualRow.index}
+        data-row-id={item.id}
+        data-turn-id={itemMeta.turnId ?? undefined}
+        data-pinned={isPinned ? "true" : undefined}
+        ref={handleMeasureVirtualRow}
+        className={cn("message-turn-item w-full shrink-0", isSettled && "is-settled-turn")}
+      >
+        {renderItem(item, virtualRow.index)}
+      </div>,
+    );
+  }
   return (
     <div ref={listContainerRef} data-role="virtual-transcript-list" className={cn("messages-virtual-list flex w-full flex-col", contentClassName)}>
       <div
@@ -965,21 +1441,7 @@ function TranscriptRowsList<T extends TranscriptRowItem>({
         className="pointer-events-none w-full shrink-0"
         style={{ height: `${topSpacerPx}px` }}
       />
-      {virtualItems.map(virtualRow => {
-        const item = items[virtualRow.index];
-        if (!item) return null;
-        return (
-          <div
-            key={String(virtualRow.key)}
-            data-index={virtualRow.index}
-            data-row-id={item.id}
-            ref={handleMeasureVirtualRow}
-            className="message-turn-item w-full shrink-0"
-          >
-            {renderItem(item, virtualRow.index)}
-          </div>
-        );
-      })}
+      {renderedNodes}
       <div
         data-role="transcript-spacer"
         data-edge="bottom"

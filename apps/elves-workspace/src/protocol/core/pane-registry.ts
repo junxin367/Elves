@@ -428,8 +428,12 @@ export function getLastActiveWritablePane(): any {
 // 统一焦点守卫：异步操作完成后的 focus()/setPromptSelection() 仅允许当前活动且可见的归属面板执行，
 // 防止后台面板或非聚焦面板在双面板同屏时抢走焦点或改写另一面板选区；
 // 面板外的非编辑触发按钮（如侧栏会话行 .thread-row）不阻断目标会话面板自动接管焦点。
+// 按 6072e9be6 恢复（LP-0143）：旧位置 scripts/harness-ui-state/10-workspace-metrics-prosemirror.case.mjs:3695,3725 & features/session/page-lifecycle.js:94-160；
+// React 主面板适配器（primaryMain=true）未显式传递 visible/root 时按 isWorkspaceVisible() 与 target 包含关系判定，避免切回前台恢复焦点恒被拦截。
 export function canPaneTakeFocus(pane?: any, prompt: any = null): any {
-  if (!pane || pane.disposed || !pane.visible) return false;
+  if (!pane || pane.disposed) return false;
+  const paneVisible: boolean = pane.visible === undefined && pane.primaryMain === true ? isWorkspaceVisible() : Boolean(pane.visible);
+  if (!paneVisible) return false;
   const target: any = prompt || pane.refs?.prompt || null;
   if (!target?.isConnected || target.disabled) return false;
   if (typeof document !== "undefined") {
@@ -437,7 +441,7 @@ export function canPaneTakeFocus(pane?: any, prompt: any = null): any {
     if (target.closest?.("[hidden],[inert]") || document.querySelector?.("dialog[open]")) return false;
     const activeEl: any = document.activeElement;
     if (activeEl && activeEl !== document.body && activeEl !== document.documentElement) {
-      if (pane.root?.contains?.(activeEl)) return true;
+      if (activeEl === target || target.contains?.(activeEl) || pane.root?.contains?.(activeEl)) return true;
       const activeOwner: any = conversationPaneFromNode(activeEl);
       if (activeOwner && activeOwner !== pane) return false;
       const isEditableOutside: any =
@@ -597,9 +601,17 @@ export function getAllRegisteredConversationPanes(): any {
   return getAllConversationPanes();
 }
 
+// 按 6072e9be6 恢复（LP-0113）：旧位置 assets/harness/core/pane-registry.js:596-600
+// 登出或授权失效时统一清理主/侧面板附件（优先调用面板 clearAttachments，同时兼容挂载 attachments 控制器的面板）。
 export function clearAllPaneAttachments(options: any = {}): any {
   for (const pane of getAllConversationPanes()) {
-    invokePaneSafely(pane, "attachments.clear", (p: any) => p.clearAttachments?.(options));
+    invokePaneSafely(pane, "attachments.clear", (p: any) => {
+      if (typeof p.clearAttachments === "function") {
+        p.clearAttachments(options);
+      } else {
+        p.attachments?.clear?.(options);
+      }
+    });
   }
 }
 

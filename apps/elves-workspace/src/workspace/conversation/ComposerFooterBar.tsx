@@ -1,36 +1,63 @@
 import { Icon, PopoverContent, PopoverRoot, PopoverTrigger, cn } from "@elves/ui";
 import { type CSSProperties, type KeyboardEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import {
-  formatExactTokenCount,
-  formatQuotaResetCompact,
-  formatTokenCount,
-  isValidNonNegativeNumber,
-  maskAccountEmail,
-} from "../../../../../assets/harness/format.js";
+import { isValidNonNegativeNumber, maskAccountEmail } from "../../../../../assets/harness/format.js";
 import {
   bindComposerFooterMetricsLayout,
   buildComposerMetricsPresentation,
-  composerMetricsCacheCountdown,
-  composerMetricsCompact,
-  composerMetricsFieldAccessibleLabel,
-  contextUsage,
+  buildContextUsageRingPresentation,
+  composerMetricsCacheAccessibleLabel,
+  createComposerMetricsCacheTimerController,
+  createComposerMetricsDurationTimerController,
+  resolveComposerMetricsCacheCountdown,
 } from "../../protocol/composer/metrics";
-import { formatQuotaResetHoverTitle, formatQuotaSubscriptionBadge, formatQuotaUsd, resolveModelQuotaGroupId } from "../useWorkspaceRootAux";
-import { sortAntigravityQuotaGroups } from "./composerModel";
+import { getPageLeaving } from "../../protocol/core/state";
+import {
+  type ContextUsageInteractionDeps,
+  type ExternalQuotaGroupExtra,
+  type ExternalQuotaSummary,
+  type ExternalQuotaWindowExtra,
+  type QuotaRefreshRequestOptions,
+  buildExternalQuotaHeaderMeta,
+  buildExternalQuotaWindowMeta,
+  createContextUsageInteractionController,
+  resolveModelQuotaGroupId,
+  resolveQuotaTabKeyIndex,
+} from "../useWorkspaceRootAux";
+import { ComposerMetricsDetailBody, ExternalQuotaBarWindowPills, MetricsDetailFieldRow } from "./ComposerFooterBarParts";
+import { ComposerHoverTooltip } from "./ComposerToolbarMenus";
+import { ComposerMetricsBarGroups, QuotaMetricBadge, RollingMetricNumber, shouldPreventQuotaTriggerPointerDown } from "./RollingMetricNumber";
 import {
   type ComposerBillingRow,
   type ComposerBillingSummary,
   type ComposerMetricsSnapshot,
   type ContextWindowUsageInput,
-  type MetricsDetailUsageField,
   buildMetricsUsageFields,
   deriveMetricsSnapshot,
-  formatMetricsFee,
   resolveContextUsageInput,
 } from "./composerFooterHelpers";
-import type { InstanceQuotaSummary, QuotaGroupSummary, QuotaWindowMetric, SessionTokenUsageMetrics } from "./conversationModel";
+import { sortAntigravityQuotaGroups } from "./composerModel";
+import type { SessionTokenUsageMetrics } from "./conversationModel";
 
-export type { ComposerBillingRow, ComposerBillingSummary, ComposerMetricsSnapshot, ContextWindowUsageInput };
+export {
+  ComposerMetricsDetailBody,
+  ExternalQuotaBarWindowPills,
+  MetricsDetailFieldRow,
+  QuotaMetricBadge,
+  createContextUsageInteractionController,
+  shouldPreventQuotaTriggerPointerDown,
+};
+export type { ComposerMetricsDetailBodyProps, ExternalQuotaBarWindowPillsProps } from "./ComposerFooterBarParts";
+export type {
+  ComposerBillingRow,
+  ComposerBillingSummary,
+  ComposerMetricsSnapshot,
+  ContextUsageInteractionDeps,
+  ContextWindowUsageInput,
+  ExternalQuotaGroupExtra,
+  ExternalQuotaSummary,
+  ExternalQuotaWindowExtra,
+  QuotaRefreshRequestOptions,
+};
 
 /* ---------- 1. 上下文占用圆环（C-13 + S4：仅 18px 圆环 + 6.5px 环内数字，空态隐藏） ---------- */
 
@@ -40,90 +67,115 @@ export interface ContextUsageRingButtonProps {
   readonly className?: string;
 }
 
-const CONTEXT_RING_HOVER_DELAY_MS = 300;
+export const CONTEXT_RING_HOVER_DELAY_MS = 300;
+export const CONTEXT_RING_LEAVE_DELAY_MS = 120;
+// 按 6072e9be6 恢复（LP-0469）：旧位置 assets/harness/features/composer/composer-dom.js:224,290,297
+export const CONTEXT_INFO_INITIAL_ARIA_LABEL = "查看上下文用量";
+export const COMPOSER_METRICS_INITIAL_ARIA_LABEL = "会话 Token 统计";
+export const CLAUDE_USAGE_INITIAL_ARIA_LABEL = "查看 Claude 账号信息";
+
+// 按 6072e9be6 恢复（LP-0100）：旧位置 assets/harness/features/composer/metrics.js:615-645；
+// 仅当存在至少一项真实可展示底栏数值（速度/步数/本轮或总用量）时返回 true，AGY 全部未知时隐藏底栏并关闭旧明细。
+export function isComposerMetricsDisplayable(snapshot: ComposerMetricsSnapshot | null | undefined, activeTurnDurationMs: number | null = null): boolean {
+  return Boolean(snapshot && buildComposerMetricsPresentation(snapshot, { activeTurnDurationMs }));
+}
+
+// 按 6072e9be6 恢复（LP-0270）：旧位置 assets/harness/features/composer/metrics.js:372-383,629,754-765,898-918
+// 用户要求（2026-12-09）：新一轮已发起但新轮 Token 数据尚未更新时，点击弹窗仍须正常打开并继续显示上一轮已有数据，
+// 待新一轮数据返回后再无缝刷新为新一轮数据；切换会话立即关闭并清空旧弹窗与读秒计时器。（LP-0270 按 6072e9be6 恢复）
+export function resolveComposerMetricsPopoverState(params: {
+  readonly desiredOpen: boolean;
+  readonly openSessionKey: string;
+  readonly sessionKey: string;
+  readonly snapshot: ComposerMetricsSnapshot | null | undefined;
+  readonly activeTurnDurationMs?: number | null;
+  readonly cacheCountdown?: { readonly label: string } | null;
+  readonly now?: number;
+  readonly connected?: boolean;
+  readonly canLiveTick?: boolean;
+}) {
+  const presentation = buildComposerMetricsPresentation(params.snapshot, {
+    activeTurnDurationMs: params.activeTurnDurationMs ?? null,
+    cacheCountdown: params.cacheCountdown ?? null,
+    now: params.now,
+  });
+  const visible = Boolean(params.snapshot && presentation);
+  const open = Boolean(params.desiredOpen && visible && params.openSessionKey === params.sessionKey);
+  const usage = visible && params.snapshot ? buildMetricsUsageFields(params.snapshot) : null;
+  const detailKey =
+    usage && presentation && params.snapshot
+      ? JSON.stringify([params.snapshot.turnId ?? null, usage.title, usage.fields, usage.totals, presentation.orderedTimings])
+      : null;
+  const shouldRunDurationTimer = Boolean(open && presentation?.turnDuration?.live && params.connected !== false && params.canLiveTick !== false);
+  return { open, sessionKey: params.sessionKey, detailKey, shouldRunDurationTimer, presentation, usage };
+}
 
 /**
- * 上下文占用圆环与单行气泡（C-13，对齐 6072e9be6 features/composer/metrics.js:954-967,1025-1064 与 conversation.css:231-235,275-279）：
+ * 上下文占用圆环与单行气泡（C-13，对齐 6072e9be6 features/composer/metrics.js:954-967,1025-1064,1098-1152 与 conversation.css:231-235,275-279）：
  * - 按钮固定 28×28px（触屏 32×36px），常驻渲染 18px `.context-usage-ring`（conic-gradient 已达 2px / 未达 1px），
  *   无数据时显示「—」并保持工具栏右侧提示词优化图标坐标稳定，有数据时显示 `${usage.percent}%`；
- * - 用户要求与 Codex 一致，气泡只显示单行正文色（text-fg）用量、百分比和容量；hover 至少延迟 300ms 显示，点击可固定/收起。
+ * - 用户要求与 Codex 一致，气泡只显示单行正文色（text-fg）用量、百分比和容量；hover 至少延迟 300ms 显示，移出 120ms 宽限，键盘聚焦即时展开，点击可固定/收起。
  */
 export function ContextUsageRingButton({ contextWindowInfo, tokenUsage, className }: ContextUsageRingButtonProps) {
   const [open, setOpen] = useState(false);
-  const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pinnedByClickRef = useRef(false);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const interactionRef = useRef<ReturnType<typeof createContextUsageInteractionController> | null>(null);
+  if (!interactionRef.current) {
+    interactionRef.current = createContextUsageInteractionController({
+      getOpen: () => openRef.current,
+      setOpen,
+      getInputModality: () => (typeof document !== "undefined" ? (document.documentElement?.dataset?.inputModality ?? "") : ""),
+      isTriggerFocused: () => typeof document !== "undefined" && triggerRef.current != null && document.activeElement === triggerRef.current,
+      isPromptFocused: () => {
+        if (typeof document === "undefined") return false;
+        const active = document.activeElement as HTMLElement | null;
+        return Boolean(active && (active.classList?.contains("prompt-editor") || active.closest?.(".prompt-editor")));
+      },
+    });
+  }
 
   const resolvedInput = useMemo(() => resolveContextUsageInput(contextWindowInfo, tokenUsage), [contextWindowInfo, tokenUsage]);
-  const usage = useMemo(() => (resolvedInput ? contextUsage(resolvedInput) : null), [resolvedInput]);
+  // 按 6072e9be6 恢复（LP-0469 / UI-011）：显式传入 null 视为已明确无用量数据，仅未传参（undefined）保留初始「查看上下文用量」。
+  const hasExplicitInput = contextWindowInfo !== undefined || tokenUsage !== undefined;
+  const { usage, singleLineText, ariaLabel, percent } = useMemo(
+    () => buildContextUsageRingPresentation(resolvedInput, hasExplicitInput, CONTEXT_INFO_INITIAL_ARIA_LABEL),
+    [resolvedInput, hasExplicitInput],
+  );
 
   useEffect(() => {
+    const ctrl = interactionRef.current;
     return () => {
-      if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current);
+      ctrl?.dispose();
     };
   }, []);
 
-  const clearHoverTimer = () => {
-    if (hoverTimerRef.current) {
-      clearTimeout(hoverTimerRef.current);
-      hoverTimerRef.current = null;
-    }
-  };
-
-  const rawLastTokens = resolvedInput?.last?.totalTokens;
-  const hasKnownLastTokens = typeof rawLastTokens === "number" && Number.isFinite(rawLastTokens) && rawLastTokens >= 0;
-
-  // 对齐 6072e9be6 metrics.js:966,1035：无数据时仍保留 28×28px 占位并渲染「—」空环，保证左侧提示词优化按钮位置与旧基线完全对齐。
-  const singleLineText = usage
-    ? `${formatTokenCount(usage.used)} / ${usage.percent}%，${formatTokenCount(usage.total)}`
-    : hasKnownLastTokens
-      ? `${formatTokenCount(rawLastTokens!)} Token，容量尚未提供`
-      : "上下文信息尚未提供";
-  const ariaLabel = usage
-    ? `${singleLineText}。上次请求占用 ${formatExactTokenCount(usage.used)} / ${formatExactTokenCount(usage.total)} Token。`
-    : hasKnownLastTokens
-      ? `${singleLineText}。上次请求占用 ${formatExactTokenCount(rawLastTokens!)} Token；容量未知。`
-      : "上下文信息尚未提供。暂无上下文用量数据。";
-
-  const percent = usage ? Math.max(0, Math.min(100, Number(usage.percent))) : 0;
   const ringStyle: CSSProperties = {
     ["--context-progress" as string]: `${percent}%`,
     // 同时提供内联 conic-gradient，确保单测源码守卫与未加载外部 CSS 场景下仍精确呈环
     background: `radial-gradient(circle closest-side, var(--composer-bg, var(--side)) calc(100% - 2px), transparent calc(100% - 1.5px)), conic-gradient(var(--text-secondary) ${percent}%, transparent 0), radial-gradient(circle closest-side, var(--composer-bg, var(--side)) calc(100% - 1px), transparent calc(100% - 0.5px)), var(--line)`,
   };
 
+  const interaction = interactionRef.current;
+
   return (
-    <PopoverRoot
-      open={open}
-      onOpenChange={nextOpen => {
-        clearHoverTimer();
-        if (!nextOpen) pinnedByClickRef.current = false;
-        setOpen(nextOpen);
-      }}
-    >
+    <PopoverRoot open={open} onOpenChange={nextOpen => interaction.onExternalOpenChange(nextOpen)}>
       <PopoverTrigger
         render={
           <button
+            ref={triggerRef}
             type="button"
             data-role="context-usage-ring"
             data-usage-percent={usage ? String(usage.percent) : "unknown"}
             aria-label={ariaLabel}
-            onMouseEnter={() => {
-              clearHoverTimer();
-              hoverTimerRef.current = setTimeout(() => {
-                hoverTimerRef.current = null;
-                setOpen(true);
-              }, CONTEXT_RING_HOVER_DELAY_MS);
-            }}
-            onMouseLeave={() => {
-              clearHoverTimer();
-              if (!pinnedByClickRef.current) setOpen(false);
-            }}
-            onClick={() => {
-              clearHoverTimer();
-              const next = !open;
-              pinnedByClickRef.current = next;
-              setOpen(next);
-            }}
+            onPointerEnter={event => interaction.onPointerEnter(event)}
+            onPointerMove={event => interaction.onPointerMove(event)}
+            onPointerLeave={() => interaction.onPointerLeave()}
+            onFocus={() => interaction.onFocus()}
+            onBlur={() => interaction.onBlur()}
+            onPointerDown={event => interaction.onPointerDown(event)}
+            onClick={() => interaction.onClick()}
             className={cn(
               // 用户要求（2026-12-17）：编辑器中上下文进度圆圈悬停时不显示 hover 背景。
               // 按 v0.1.3 基线还原（UIP-0233 手机/触屏连带，baseline-src style.css:1354）：粗指针触屏端同步使用 32×36px 点击热区。
@@ -138,6 +190,9 @@ export function ContextUsageRingButton({ contextWindowInfo, tokenUsage, classNam
           </button>
         }
       />
+      {/* 用户要求与 Codex 一致，只显示用量、百分比和容量，不再增加 Claude 或压缩配置说明行。（LP-0498 按 6072e9be6 恢复） */}
+      {/* 用户要求用量文字颜色对齐 Codex 正文，不能沿用 muted 提示色；仍只显示原有单行用量。（LP-0498 按 6072e9be6 恢复） */}
+      {/* 用户要求 hover 触发气泡弹窗至少延迟 300ms 后再显示，避免鼠标经过上下文环时立即闪出。（LP-0498 按 6072e9be6 恢复） */}
       {/* 按 v0.1.3 基线还原（UIP-0229/UIP-0230/UIP-0231/UIP-0232/UIP-0235，baseline-src metrics.js:852 & style.css:1312）：左对齐圆环（align="start"）、role="tooltip"、overflow: auto、宽 max-content（min 140px / max 300px）、圆角 12px、字号 11.2px（0.8×--font-size）/ 行高 17.92px（1.6），桌面与手机共用。 */}
       {/* 用户要求（UIP-0234，对齐 UIP-0190）：关闭仅保留 120ms 纯 opacity（1→0）淡出，禁止位移或缩放，打开保持基线 0ms 即时显现（桌面与手机共用）。 */}
       <PopoverContent
@@ -146,6 +201,8 @@ export function ContextUsageRingButton({ contextWindowInfo, tokenUsage, classNam
         align="start"
         data-role="context-usage-popover"
         data-exit-motion="fade"
+        onPointerEnter={() => interaction.onTooltipPointerEnter()}
+        onPointerLeave={() => interaction.onTooltipPointerLeave()}
         className="context-usage-tooltip w-max min-w-[min(140px,calc(100vw-16px))] max-w-[min(300px,calc(100vw-16px))] gap-[5px] overflow-auto rounded-[var(--radius-popup,12px)] border border-line bg-control px-3 py-2.5 text-[length:calc(var(--font-size,14px)*0.8)] leading-[1.6] [overflow-wrap:anywhere]"
       >
         <div className="context-usage-value font-semibold tabular-nums text-fg select-text">{singleLineText}</div>
@@ -155,52 +212,6 @@ export function ContextUsageRingButton({ contextWindowInfo, tokenUsage, classNam
 }
 
 /* ---------- 2. 外置左下 Token 统计条与 2 列 subgrid 明细 Popover（C-15） ---------- */
-
-// 按 v0.1.3 基线还原（UIP-0171）：以 inline-grid 同格不可见伪元素（"999.9k / $99.99" 与 "99.9M / $99.99"，字重固定 400）稳住双列宽度 293.84px（内容 267.84px），桌面与手机共用。
-const METRICS_DETAIL_VALUE_CLASS =
-  "composer-metrics-detail-value ml-auto inline-grid min-w-0 max-w-full justify-items-end text-right " +
-  "before:[grid-area:1/1] before:invisible before:pointer-events-none before:select-none before:whitespace-pre before:max-w-full before:overflow-clip before:font-normal before:content-['999.9k_/_$99.99'] " +
-  "after:[grid-area:1/1] after:invisible after:pointer-events-none after:select-none after:whitespace-pre after:max-w-full after:overflow-clip after:font-normal after:content-['99.9M_/_$99.99']";
-const METRICS_DETAIL_TEXT_CLASS = "composer-metrics-detail-text [grid-area:1/1] max-w-full whitespace-pre-wrap [overflow-wrap:anywhere]";
-
-/** 会话统计悬浮卡分项与汇总行共用单格渲染（含稳宽伪元素与完整无障碍朗读标签）。 */
-function MetricsDetailFieldRow({
-  field,
-  hasBillingCost,
-  isTotal = false,
-  spanFull = false,
-}: {
-  readonly field: MetricsDetailUsageField;
-  readonly hasBillingCost: boolean;
-  readonly isTotal?: boolean;
-  readonly spanFull?: boolean;
-}) {
-  return (
-    <div
-      role="listitem"
-      aria-label={composerMetricsFieldAccessibleLabel(field.label, field.tokens, hasBillingCost ? field.costUsd : null)}
-      className={cn(
-        "composer-metrics-detail-field flex min-w-0 flex-wrap content-start items-baseline justify-between gap-x-[var(--detail-gap)] gap-y-0",
-        isTotal && "font-semibold text-fg",
-        spanFull && "col-span-full",
-      )}
-    >
-      <span className={cn("composer-metrics-detail-label shrink-0 whitespace-nowrap", !isTotal && "text-muted")}>{field.label}</span>
-      <span className={cn(METRICS_DETAIL_VALUE_CLASS, !isTotal && "text-fg")}>
-        <span className={METRICS_DETAIL_TEXT_CLASS}>
-          {hasBillingCost ? (
-            <>
-              <span>{composerMetricsCompact(field.tokens)}</span>
-              <span className={cn("composer-metrics-detail-fee", !isTotal && "text-muted")}> / {formatMetricsFee(field.costUsd)}</span>
-            </>
-          ) : (
-            formatExactTokenCount(field.tokens)
-          )}
-        </span>
-      </span>
-    </div>
-  );
-}
 
 /**
  * 输入框外侧左下会话 Token 统计条与 2 列 subgrid `$` 明细 Popover（C-15，对齐 metrics.js:620-871 与 conversation.css:137-164,281-314）：
@@ -212,39 +223,116 @@ export function ComposerMetricsStrip({
   tokenUsage,
   activeTurnDurationMs = null,
   isSidePane = false,
+  connected = true,
+  sessionKey = "",
 }: {
   readonly metrics?: ComposerMetricsSnapshot | null;
   readonly tokenUsage?: SessionTokenUsageMetrics | null;
   readonly activeTurnDurationMs?: number | null;
   readonly isSidePane?: boolean;
+  readonly connected?: boolean;
+  readonly sessionKey?: string;
 }) {
   const snapshot = useMemo(() => deriveMetricsSnapshot(metrics, tokenUsage), [metrics, tokenUsage]);
+  // 按 6072e9be6 恢复（LP-0270）：旧位置 assets/harness/features/composer/metrics.js:372-383；
+  // 弹窗打开态绑定当前 sessionKey，切换会话时同步收起旧弹窗并停止读秒，防止跨会话残留。
+  const [detailPopover, setDetailPopover] = useState<{ readonly open: boolean; readonly sessionKey: string }>(() => ({ open: false, sessionKey }));
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const cacheCountdown = useMemo(() => (snapshot ? composerMetricsCacheCountdown(snapshot, nowMs) : null), [snapshot, nowMs]);
+  // 按 6072e9be6 恢复（LP-0352）：旧位置 assets/harness/features/composer/metrics.js:774-776；无总用量时隐藏缓存倒计时且不创建计时器。
+  const cacheCountdown = useMemo(() => resolveComposerMetricsCacheCountdown(snapshot, nowMs), [snapshot, nowMs]);
   // 按 v0.1.3 基线还原（UIP-0173，baseline-src ui/tooltip.js:55-59,68）：锚定首组文字 .composer-metric-group（桌面 x=499px、手机与侧边一致）并保留 6px 上下间距（y=778.84px）。
   const firstGroupRef = useRef<HTMLSpanElement | null>(null);
+  const cacheTimerCtrlRef = useRef<ReturnType<typeof createComposerMetricsCacheTimerController> | null>(null);
+  if (!cacheTimerCtrlRef.current) {
+    cacheTimerCtrlRef.current = createComposerMetricsCacheTimerController({
+      onTick: () => setNowMs(Date.now()),
+    });
+  }
+  const durationTimerCtrlRef = useRef<ReturnType<typeof createComposerMetricsDurationTimerController> | null>(null);
+  if (!durationTimerCtrlRef.current) {
+    durationTimerCtrlRef.current = createComposerMetricsDurationTimerController({
+      onTick: () => setNowMs(Date.now()),
+    });
+  }
+
+  // 按 6072e9be6 恢复（LP-0352）：旧位置 assets/harness/features/composer/metrics.js:351-352,375,748-749,914-918
+  // 切换会话、页面隐藏（document.hidden）、离线（connected=false）或页面离开（pageLeaving / pagehide）时立即清理旧缓存倒计时定时器。
+  useEffect(() => {
+    const ctrl = cacheTimerCtrlRef.current;
+    if (!ctrl) return;
+    return ctrl.attach();
+  }, []);
 
   useEffect(() => {
-    if (!cacheCountdown?.nextUpdateMs) return;
-    const timer = setTimeout(() => setNowMs(Date.now()), cacheCountdown.nextUpdateMs);
-    return () => clearTimeout(timer);
-  }, [cacheCountdown]);
+    cacheTimerCtrlRef.current?.sync({ snapshot, sessionKey, connected, now: nowMs });
+  }, [snapshot, sessionKey, connected, nowMs]);
 
   // 按 v0.1.3 基线还原（UIP-0167）：透传由轮次记录补齐的工具/压缩耗时并按 8 项基线顺序展示（桌面与手机共用）。
-  const presentation = buildComposerMetricsPresentation(snapshot, { activeTurnDurationMs, cacheCountdown });
-  if (!snapshot || !presentation) return null;
+  // 用户要求工具和压缩耗时只进入对应轮次的 Token 弹窗，不改底栏及其他页面；未返回字段整项省略。（LP-0498 按 6072e9be6 恢复）
+  // 用户要求（2026-12-09）：新一轮已发起但新轮 Token 数据尚未更新时，点击弹窗仍须正常打开并继续显示上一轮已有数据，待新一轮数据返回后再无缝刷新为新一轮数据。（LP-0498 按 6072e9be6 恢复）
+  // 用户要求无数据时隐藏；首次取得数值直接展示，不从虚构的零开始计数。（LP-0496 按 6072e9be6 恢复）
+  const canLiveTick = (typeof document === "undefined" || !document.hidden) && !getPageLeaving();
+  const popoverState = resolveComposerMetricsPopoverState({
+    desiredOpen: detailPopover.open,
+    openSessionKey: detailPopover.sessionKey,
+    sessionKey,
+    snapshot,
+    activeTurnDurationMs,
+    cacheCountdown,
+    now: nowMs,
+    connected,
+    canLiveTick,
+  });
+  const { open: detailOpen, presentation, detailKey, usage } = popoverState;
+  const visible = Boolean(snapshot && presentation && usage);
+  const turnDuration = presentation?.turnDuration ?? null;
 
-  const { title: detailTitle, fields: usageFields, totals: totalFields, hasBillingCost } = buildMetricsUsageFields(snapshot);
-  const { barParts, orderedTimings, modelDurationDetail, summaryAria } = presentation;
+  // 按 6072e9be6 恢复（LP-0320 / LP-0270）：旧位置 assets/harness/features/composer/metrics.js:372-383,898-913
+  // 仅在弹窗展开且本轮运行中时本地每秒刷新“本轮耗时”，不发起额外统计请求；切换会话、关闭或终态立即停表。
+  useEffect(() => {
+    const ctrl = durationTimerCtrlRef.current;
+    if (!ctrl) return;
+    ctrl.sync({ open: detailOpen && visible, turnDuration, isOnline: connected !== false, canLiveTick });
+    return () => ctrl.stop();
+  }, [detailOpen, visible, connected, sessionKey, canLiveTick, turnDuration?.live, turnDuration?.durationMs]);
+
+  // 按 6072e9be6 恢复（LP-0100 / LP-0270）：切换会话或统计全部未知隐藏底栏时立即关闭旧明细弹层并停表，避免残留旧弹窗。
+  useEffect(() => {
+    if (detailPopover.open && (!visible || detailPopover.sessionKey !== sessionKey)) {
+      durationTimerCtrlRef.current?.stop();
+      setDetailPopover({ open: false, sessionKey });
+    }
+  }, [detailPopover.open, detailPopover.sessionKey, sessionKey, visible]);
+
+  if (!visible || !snapshot || !presentation || !usage) return null;
+
+  const { title: detailTitle, fields: usageFields, totals: totalFields, hasBillingCost } = usage;
+  const { orderedTimings, modelDurationDetail, summaryAria } = presentation;
+  // 用户要求（2026-12-09）：删除底栏缓存项悬停气泡弹窗，不再写入 DOM title，估算依据仅保留在无障碍 aria-label 中。（LP-0498 按 6072e9be6 恢复）
+  const cacheExpirySource = (snapshot as { readonly cacheExpirySource?: string | null }).cacheExpirySource ?? null;
+  const cacheAriaLabel = composerMetricsCacheAccessibleLabel(cacheCountdown, cacheExpirySource);
+  const hasCacheCountdown = Boolean(cacheCountdown?.label && isValidNonNegativeNumber(cacheCountdown.amount));
+  const hasPrimaryGroups =
+    (isValidNonNegativeNumber(snapshot.tokensPerSecond) && snapshot.tokensPerSecond > 0) ||
+    (isValidNonNegativeNumber(snapshot.steps) && snapshot.steps > 0) ||
+    isValidNonNegativeNumber(snapshot.turnTokens) ||
+    isValidNonNegativeNumber(snapshot.totalTokens);
+  const metricsResetKey = `${snapshot.source ?? ""}:${isSidePane ? "side" : "main"}`;
 
   return (
-    <PopoverRoot>
+    <PopoverRoot
+      open={detailOpen}
+      onOpenChange={nextOpen => {
+        if (nextOpen) setNowMs(Date.now());
+        setDetailPopover({ open: nextOpen, sessionKey });
+      }}
+    >
       <PopoverTrigger
         render={
           <button
             type="button"
             data-role="composer-metrics-trigger"
-            aria-label={summaryAria}
+            aria-label={summaryAria || COMPOSER_METRICS_INITIAL_ARIA_LABEL}
             className={cn(
               // 按 v0.1.3 基线还原（UIP-0180）：主面板（桌面与手机共用）绝对定位在左侧 12px，按 --composer-quota-width 预留右侧额度区宽度并支持溢出 10px 渐隐遮罩；手机 <=760px 组间距收紧为 7px。
               "composer-metrics elves-focus-ring pointer-events-auto inline-flex min-w-0 cursor-pointer items-center border-0 bg-transparent py-0 pr-0 text-[length:calc(var(--font-size,14px)*0.785714)] leading-[20px] tabular-nums whitespace-nowrap text-fg select-none",
@@ -253,11 +341,19 @@ export function ComposerMetricsStrip({
                 : "absolute top-0 left-[12px] h-[20px] max-w-[calc(100%_-_24px_-_var(--composer-quota-width,0px))] gap-[10px] overflow-hidden pl-0.5 max-[760px]:gap-[7px] data-[overflow=true]:[mask-image:linear-gradient(to_right,#000_calc(100%-10px),transparent)]",
             )}
           >
-            {barParts.map((part, idx) => (
-              <span key={part} ref={idx === 0 ? firstGroupRef : undefined} className="composer-metric-group shrink-0 whitespace-pre">
-                {part}
+            <ComposerMetricsBarGroups snapshot={snapshot} cacheCountdown={null} isSidePane={isSidePane} firstGroupRef={firstGroupRef} />
+            {hasCacheCountdown && cacheCountdown ? (
+              <span
+                key="cache"
+                ref={!hasPrimaryGroups ? firstGroupRef : undefined}
+                aria-label={cacheAriaLabel ?? undefined}
+                className="composer-metric-group inline-flex shrink-0 items-center whitespace-pre"
+              >
+                <span>{"缓存 "}</span>
+                <RollingMetricNumber value={cacheCountdown.amount} format={String} resetKey={`${metricsResetKey}:cache:${cacheCountdown.unit}`} />
+                <span>{cacheCountdown.unit}</span>
               </span>
-            ))}
+            ) : null}
           </button>
         }
       />
@@ -272,142 +368,33 @@ export function ComposerMetricsStrip({
         sideOffset={6}
         aria-label="Token 统计"
         data-role="composer-metrics-popover"
+        data-metrics-key={detailKey ?? undefined}
         data-exit-motion="fade"
         className="composer-metrics-detail block max-h-[calc(100dvh-16px)] w-max min-w-0 max-w-[calc(100vw-16px)] overflow-auto overscroll-contain rounded-[12px] border border-line bg-control p-0 text-[length:var(--menu-description-font-size,11px)] leading-[1.6] text-fg select-text [box-shadow:0_4px_16px_#0002] [scrollbar-width:thin] [--detail-pad:12px] [--detail-gutter:16px] [--detail-gap:8px] max-[340px]:[--detail-pad:7px] max-[340px]:[--detail-gutter:8px] max-[340px]:[--detail-gap:5px]"
       >
         {/* 按 v0.1.3 基线还原（UIP-0174，baseline-src style.css:1318）：标题行保持 position: sticky; top: 0; z-index: 1 随悬浮卡内部滚动吸顶（桌面与手机共用）。 */}
         <div className="composer-metrics-detail-header sticky top-0 z-[1] flex items-center bg-control px-[var(--detail-pad)] pt-2.5 pb-[7px] [contain:inline-size]">
-          <strong title={detailTitle} className="min-w-0 flex-1 truncate font-semibold text-fg">
-            {detailTitle}
-          </strong>
+          {/* 按 6072e9be6 恢复（LP-0835）：旧位置 assets/harness/ui/tooltip.js:5-160；底栏统计与额度弹层悬停项统一改用主题化 300ms 提示层。 */}
+          <ComposerHoverTooltip content={detailTitle} className="min-w-0 flex-1">
+            <strong title={detailTitle} className="w-full min-w-0 truncate font-semibold text-fg">
+              {detailTitle}
+            </strong>
+          </ComposerHoverTooltip>
         </div>
 
-        <div className="composer-metrics-detail-body grid grid-cols-2 gap-x-[var(--detail-gutter)] px-[var(--detail-pad)] pb-[11px] tabular-nums">
-          {usageFields.length > 0 || totalFields.length > 0 ? (
-            <div role="list" aria-label="Token 和估算费用" className="composer-metrics-detail-usage col-span-full grid grid-cols-subgrid gap-y-[3px]">
-              {usageFields.map(field => (
-                <MetricsDetailFieldRow key={field.slot} field={field} hasBillingCost={hasBillingCost} />
-              ))}
-
-              {totalFields.length > 0 ? (
-                <div
-                  role="presentation"
-                  className={cn(
-                    // 按 v0.1.3 基线还原（UIP-0166 / baseline-src style.css:1330）：汇总行仅顶边 1px dashed color-mix(var(--line) 72%)，
-                    // 右/下/左边 0px none，汇总行高 23.59px / 卡片高 191.16px；跳过 Preflight 时禁用四边 border-dashed 防止 3px 粗虚线围框（桌面与手机共用）。
-                    "composer-metrics-detail-totals col-span-full grid grid-cols-subgrid",
-                    usageFields.length > 0 && "mt-1 pt-[5px] [border-top:1px_dashed_color-mix(in_srgb,var(--line)_72%,transparent)]",
-                  )}
-                >
-                  {totalFields.map(field => (
-                    <MetricsDetailFieldRow key={field.slot} field={field} hasBillingCost={hasBillingCost} isTotal spanFull={totalFields.length === 1} />
-                  ))}
-                </div>
-              ) : null}
-            </div>
-          ) : null}
-
-          {orderedTimings.length > 0 ? (
-            <div
-              className={cn(
-                "composer-metrics-detail-timings col-span-full grid grid-cols-subgrid gap-y-[3px]",
-                (usageFields.length > 0 || totalFields.length > 0) && "mt-2 border-t border-line pt-[7px]",
-              )}
-            >
-              {orderedTimings.map(([label, val]: readonly [string, string]) => (
-                <span
-                  key={label}
-                  data-metric-timing={label}
-                  className="composer-metrics-detail-timing-item flex min-w-0 flex-wrap content-start items-baseline justify-between gap-x-[var(--detail-gap)] gap-y-0"
-                >
-                  <span className="composer-metrics-detail-label shrink-0 whitespace-nowrap text-muted">{label}</span>
-                  <b
-                    className="ml-auto max-w-full text-right font-normal text-fg whitespace-normal [overflow-wrap:anywhere]"
-                    aria-label={label === "模型耗时" && modelDurationDetail ? modelDurationDetail : undefined}
-                  >
-                    {val}
-                  </b>
-                </span>
-              ))}
-            </div>
-          ) : null}
-        </div>
+        <ComposerMetricsDetailBody
+          usageFields={usageFields}
+          totalFields={totalFields}
+          hasBillingCost={hasBillingCost}
+          orderedTimings={orderedTimings}
+          modelDurationDetail={modelDurationDetail}
+        />
       </PopoverContent>
     </PopoverRoot>
   );
 }
 
 /* ---------- 3. 外置底栏右侧：Claude / AGY 5h/7d 额度条 + 固定 320px 详情弹层（3px 轨 + 蓝/紫行） ---------- */
-
-export interface ExternalQuotaWindowExtra extends QuotaWindowMetric {
-  readonly usedCostUsd?: number | null;
-  readonly usedTokens?: number | null;
-  readonly consumedPending?: boolean;
-  readonly estimatedTotalCostUsd?: number | null;
-  readonly estimatedTotalTokens?: number | null;
-  readonly forecastCarriedOver?: boolean;
-  readonly timeZone?: string | null;
-  readonly hostLocal?: boolean;
-}
-
-export interface ExternalQuotaGroupExtra extends QuotaGroupSummary {
-  readonly description?: string;
-  readonly windows: readonly ExternalQuotaWindowExtra[];
-}
-
-export interface ExternalQuotaSummary extends InstanceQuotaSummary {
-  readonly subscriptionType?: string | null;
-  readonly timeZone?: string | null;
-  readonly hostLocal?: boolean;
-  readonly historical?: boolean;
-  readonly windows?: readonly ExternalQuotaWindowExtra[];
-  readonly groups?: readonly ExternalQuotaGroupExtra[];
-}
-
-/** 按 v0.1.3 基线还原（UIP-0184/UIP-0186）：已消耗（#4998e3）与预估总额度（#ae86e8）共用指标项（12px 图标 + 费用 / Token）。 */
-function QuotaMetricBadge({
-  kind,
-  cost,
-  tokens,
-  title,
-}: {
-  readonly kind: "consumed" | "forecast";
-  readonly cost: number | null | undefined;
-  readonly tokens: number | null | undefined;
-  readonly title: string;
-}) {
-  const costText = isValidNonNegativeNumber(cost) ? formatQuotaUsd(cost) : null;
-  const tokenText = isValidNonNegativeNumber(tokens) ? formatTokenCount(tokens) : null;
-  if (!costText && !tokenText) return null;
-  const ariaParts = [costText, tokenText].filter((part): part is string => part !== null);
-  const exactSuffix = isValidNonNegativeNumber(tokens) ? ` Token（精确 ${formatExactTokenCount(tokens)} Token）` : "";
-  const isForecast = kind === "forecast";
-  return (
-    <span
-      className={cn("claude-usage-metric inline-flex items-center gap-1", isForecast ? "claude-usage-forecast" : "claude-usage-consumed")}
-      title={title}
-      aria-label={`${isForecast ? "预估总额度" : "已消耗"} ${ariaParts.join(" / ")}${exactSuffix}`}
-    >
-      <span
-        className={cn(
-          "ui-icon inline-flex h-3 w-3 shrink-0 items-center justify-center rounded-[4px]",
-          isForecast ? "bg-[color-mix(in_srgb,#ae86e8_16%,transparent)] text-[#ae86e8]" : "bg-[color-mix(in_srgb,#4998e3_16%,transparent)] text-[#4998e3]",
-        )}
-      >
-        <Icon name={isForecast ? "usageForecast" : "usageConsumed"} size={12} strokeWidth={1.8} />
-      </span>
-      {costText && tokenText ? (
-        <>
-          <span>{costText}</span>
-          <span className="claude-usage-slash text-muted">/</span>
-          <span>{tokenText}</span>
-        </>
-      ) : (
-        <span>{costText ?? `${tokenText} Token`}</span>
-      )}
-    </span>
-  );
-}
 
 /** 按 v0.1.3 基线还原（UIP-0186）：Antigravity 模型分组分段条（290×30px、2 列等分 140×24px、150ms ease 背景/字色过渡）。 */
 function QuotaGroupTabList({
@@ -421,18 +408,7 @@ function QuotaGroupTabList({
 }) {
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
-    const count = groups.length;
-    if (count < 2) return;
-    const nextIdx =
-      event.key === "ArrowRight"
-        ? (index + 1) % count
-        : event.key === "ArrowLeft"
-          ? (index - 1 + count) % count
-          : event.key === "Home"
-            ? 0
-            : event.key === "End"
-              ? count - 1
-              : -1;
+    const nextIdx = resolveQuotaTabKeyIndex(event.key, index, groups.length);
     const next = nextIdx >= 0 ? groups[nextIdx] : null;
     if (!next) return;
     event.preventDefault();
@@ -450,28 +426,29 @@ function QuotaGroupTabList({
       {groups.map((group, idx) => {
         const selected = group.id === activeGroupId;
         return (
-          <button
-            key={group.id}
-            ref={node => {
-              tabRefs.current[idx] = node;
-            }}
-            type="button"
-            role="tab"
-            aria-selected={selected}
-            tabIndex={selected ? 0 : -1}
-            title={group.description || undefined}
-            onClick={() => onSelect(group.id)}
-            onKeyDown={event => onKeyDown(event, idx)}
-            className={cn(
-              "ui-segmented-item claude-usage-group-tab elves-focus-ring h-6 min-w-0 cursor-pointer truncate whitespace-nowrap rounded-[5px] border-0 px-2 py-0 text-center text-[length:var(--menu-description-font-size,11px)] leading-[24px] select-none touch-manipulation",
-              "transition-[background-color,color,box-shadow] duration-[var(--duration-control-color,var(--duration-control,150ms))] [transition-timing-function:ease] motion-reduce:transition-none",
-              selected
-                ? "bg-control font-semibold text-fg shadow-[0_1px_2px_rgba(0,0,0,0.133)]"
-                : "bg-transparent font-medium text-muted hover:bg-[color-mix(in_srgb,var(--text)_4%,transparent)] hover:text-fg",
-            )}
-          >
-            {group.label}
-          </button>
+          <ComposerHoverTooltip key={group.id} content={group.description || undefined} className="min-w-0 w-full">
+            <button
+              ref={node => {
+                tabRefs.current[idx] = node;
+              }}
+              type="button"
+              role="tab"
+              aria-selected={selected}
+              tabIndex={selected ? 0 : -1}
+              title={group.description || undefined}
+              onClick={() => onSelect(group.id)}
+              onKeyDown={event => onKeyDown(event, idx)}
+              className={cn(
+                "ui-segmented-item claude-usage-group-tab elves-focus-ring h-6 w-full min-w-0 cursor-pointer truncate whitespace-nowrap rounded-[5px] border-0 px-2 py-0 text-center text-[length:var(--menu-description-font-size,11px)] leading-[24px] select-none touch-manipulation",
+                "transition-[background-color,color,box-shadow] duration-[var(--duration-control-color,var(--duration-control,150ms))] [transition-timing-function:ease] motion-reduce:transition-none",
+                selected
+                  ? "bg-control font-semibold text-fg shadow-[0_1px_2px_rgba(0,0,0,0.133)]"
+                  : "bg-transparent font-medium text-muted hover:bg-[color-mix(in_srgb,var(--text)_4%,transparent)] hover:text-fg",
+              )}
+            >
+              {group.label}
+            </button>
+          </ComposerHoverTooltip>
         );
       })}
     </div>
@@ -492,7 +469,7 @@ export function ExternalQuotaBar({
 }: {
   readonly quota: ExternalQuotaSummary | null | undefined;
   readonly selectedModelId?: string;
-  readonly onOpenRefresh?: (options: { readonly manual: boolean; readonly verifyAccount: boolean }) => void;
+  readonly onOpenRefresh?: (options: QuotaRefreshRequestOptions) => void;
   readonly className?: string;
 }) {
   const sortedGroups = useMemo(() => sortAntigravityQuotaGroups(quota?.groups) as readonly ExternalQuotaGroupExtra[], [quota?.groups]);
@@ -522,20 +499,13 @@ export function ExternalQuotaBar({
 
   const nowMs = Date.now();
   const maskedEmail = quota.accountEmail ? maskAccountEmail(quota.accountEmail) : "";
-  const displayedEmail = quota.accountEmail ? (emailRevealed ? quota.accountEmail : maskedEmail) : "账号信息";
-  const rawSubscriptionType = (quota.subscriptionType ?? quota.subscriptionLabel ?? "").trim();
-  const subscriptionBadge = formatQuotaSubscriptionBadge(rawSubscriptionType, quota.backend);
-  const subscriptionTitle =
-    quota.backend === "antigravity"
-      ? `所属 Antigravity 实例官方返回的订阅等级：${subscriptionBadge}`
-      : quota.hostLocal === true
-        ? `本机 Claude CLI 返回的订阅类型：${rawSubscriptionType}`
-        : `所属 WSL Claude CLI 返回的订阅类型：${rawSubscriptionType}`;
-  const brandName = quota.backend === "antigravity" ? "Antigravity" : "Claude";
-  const localLabel =
-    quota.backend === "antigravity" ? "仅此实例本地原生转录日志" : quota.hostLocal === true ? "仅此本机 Claude 原生日志" : "仅此 WSL 本地原生日志";
-  const historical = quota.historical === true || barWindows[0]?.historical === true;
-  const compactButtonAria = `${brandName} ${maskedEmail ? `登录账号 ${maskedEmail}，` : "账号信息，"}${barGroup ? `${barGroup.label} 分组，` : ""}${historical ? "上次记录，" : ""}${barWindows.map(w => `${w.short} ${Math.round(w.remainingPercent)}%`).join("，")}，查看重置时间`;
+  const { displayedEmail, subscriptionBadge, subscriptionTitle, localLabel, compactButtonAria, quotaIdentityKey } = buildExternalQuotaHeaderMeta(
+    quota,
+    barGroup,
+    barWindows,
+    maskedEmail,
+    emailRevealed,
+  );
 
   return (
     <PopoverRoot
@@ -545,8 +515,11 @@ export function ExternalQuotaBar({
         if (!nextOpen) {
           setEmailRevealed(false);
           setSelectedGroupId("");
+          // 用户要求仅展开时扫描本地日志；关闭、切换授权/实例后丢弃迟到结果，详情失败不影响百分比。（LP-0464 按 6072e9be6 恢复）
+          onOpenRefresh?.({ manual: false, verifyAccount: false, tipOpen: false });
         } else {
-          onOpenRefresh?.({ manual: true, verifyAccount: quota.backend === "antigravity" });
+          // 用户要求缓存优先：先构造完整额度与已缓存数字，再展示弹层，刷新在后台进行。（LP-0463 按 6072e9be6 恢复）
+          onOpenRefresh?.({ manual: true, verifyAccount: quota.backend === "antigravity", tipOpen: true });
         }
       }}
     >
@@ -555,7 +528,13 @@ export function ExternalQuotaBar({
           <button
             type="button"
             data-role="claude-usage-trigger"
-            aria-label={compactButtonAria}
+            aria-label={compactButtonAria || CLAUDE_USAGE_INITIAL_ARIA_LABEL}
+            // 用户要求仅点击展开/收起，悬停和聚焦不打开；键盘通过按钮原生 Enter/空格激活。（LP-0463 按 6072e9be6 恢复）
+            onPointerDown={event => {
+              if (shouldPreventQuotaTriggerPointerDown(event, typeof document !== "undefined" ? document.activeElement : null)) {
+                event.preventDefault();
+              }
+            }}
             className={cn(
               // 按 v0.1.3 基线还原（UIP-0181/UIP-0186/UIP-0187）：5h/7d 触发器组间距 5px（桌面与手机一致）、高 20px、总宽 85.28px（右对齐 x=1337.72）。
               "claude-usage claude-usage-btn elves-focus-ring pointer-events-auto inline-flex h-[20px] cursor-pointer items-center justify-end gap-[5px] border-0 bg-transparent px-0.5 py-0",
@@ -563,19 +542,7 @@ export function ExternalQuotaBar({
               className,
             )}
           >
-            {barWindows.map(win => (
-              <span
-                key={`${barGroup?.id ?? ""}:${win.key}`}
-                data-role="quota-window-pill"
-                className="claude-usage-window inline-flex items-center gap-[5px] whitespace-nowrap"
-              >
-                <span>{win.short}</span>
-                <span className="claude-usage-percent inline-flex items-center font-normal">
-                  <span>{Math.round(win.remainingPercent)}</span>
-                  <span>%</span>
-                </span>
-              </span>
-            ))}
+            <ExternalQuotaBarWindowPills barWindows={barWindows} barGroupId={barGroup?.id ?? ""} quotaIdentityKey={quotaIdentityKey} />
           </button>
         }
       />
@@ -591,56 +558,53 @@ export function ExternalQuotaBar({
         className="claude-usage-tooltip block w-[320px] max-w-[calc(100vw-16px)] overflow-auto rounded-[10px] border border-menu-divider bg-control p-[14px] text-[length:var(--control-font-size-sm,12px)] leading-[1.5] text-fg"
       >
         <div className="claude-usage-title mb-3 flex items-center gap-2 text-[length:var(--control-font-size-md,13px)] leading-[1.5] font-semibold whitespace-nowrap">
-          <span
-            data-role="quota-account-email"
-            title={quota.accountEmail ? displayedEmail : undefined}
-            aria-label={quota.accountEmail ? `登录账号：${displayedEmail}` : undefined}
-            className="claude-usage-title-text min-w-0 flex-[0_1_auto] truncate text-fg"
-          >
-            {displayedEmail}
-          </span>
-          {quota.accountEmail ? (
-            <button
-              type="button"
-              data-role="quota-email-toggle"
-              title={emailRevealed ? "隐藏完整邮箱" : "显示完整邮箱"}
-              aria-label={emailRevealed ? "隐藏完整邮箱" : "显示完整邮箱"}
-              aria-pressed={emailRevealed}
-              onClick={() => setEmailRevealed(prev => !prev)}
-              className="claude-usage-account-toggle elves-focus-ring inline-grid h-5 w-6 shrink-0 cursor-pointer place-items-center rounded-[4px] border-0 bg-transparent p-0 text-muted hover:bg-hover hover:text-fg"
+          <ComposerHoverTooltip content={quota.accountEmail ? displayedEmail : undefined} className="min-w-0 flex-[0_1_auto]">
+            <span
+              data-role="quota-account-email"
+              title={quota.accountEmail ? displayedEmail : undefined}
+              aria-label={quota.accountEmail ? `登录账号：${displayedEmail}` : undefined}
+              className="claude-usage-title-text max-w-full min-w-0 truncate text-fg"
             >
-              <Icon name={emailRevealed ? "eyeOff" : "eye"} size={14} />
-            </button>
+              {displayedEmail}
+            </span>
+          </ComposerHoverTooltip>
+          {quota.accountEmail ? (
+            <ComposerHoverTooltip content={emailRevealed ? "隐藏完整邮箱" : "显示完整邮箱"} className="shrink-0">
+              <button
+                type="button"
+                data-role="quota-email-toggle"
+                title={emailRevealed ? "隐藏完整邮箱" : "显示完整邮箱"}
+                aria-label={emailRevealed ? "隐藏完整邮箱" : "显示完整邮箱"}
+                aria-pressed={emailRevealed}
+                onClick={() => setEmailRevealed(prev => !prev)}
+                className="claude-usage-account-toggle elves-focus-ring inline-grid h-5 w-6 shrink-0 cursor-pointer place-items-center rounded-[4px] border-0 bg-transparent p-0 text-muted hover:bg-hover hover:text-fg"
+              >
+                <Icon name={emailRevealed ? "eyeOff" : "eye"} size={14} />
+              </button>
+            </ComposerHoverTooltip>
           ) : null}
           {subscriptionBadge ? (
-            <span
-              title={subscriptionTitle}
-              aria-label={`订阅等级：${subscriptionBadge}`}
-              className="ui-badge ui-badge--neutral ui-badge--sm claude-usage-subscription ml-auto inline-block h-5 max-w-[128px] min-w-0 flex-[0_1_auto] truncate rounded-[6px] border border-[color-mix(in_srgb,#ad83e7_45%,transparent)] bg-[color-mix(in_srgb,#ad83e7_15%,transparent)] px-1.5 text-[length:var(--menu-description-font-size,11px)] font-semibold leading-[18px] text-[color-mix(in_srgb,#ad83e7_65%,var(--text))]"
-            >
-              {subscriptionBadge}
-            </span>
+            <ComposerHoverTooltip content={subscriptionTitle} className="ml-auto max-w-[128px] min-w-0 flex-[0_1_auto]">
+              <span
+                title={subscriptionTitle}
+                aria-label={`订阅等级：${subscriptionBadge}`}
+                className="ui-badge ui-badge--neutral ui-badge--sm claude-usage-subscription inline-block h-5 max-w-full min-w-0 truncate rounded-[6px] border border-[color-mix(in_srgb,#ad83e7_45%,transparent)] bg-[color-mix(in_srgb,#ad83e7_15%,transparent)] px-1.5 text-[length:var(--menu-description-font-size,11px)] font-semibold leading-[18px] text-[color-mix(in_srgb,#ad83e7_65%,var(--text))]"
+              >
+                {subscriptionBadge}
+              </span>
+            </ComposerHoverTooltip>
           ) : null}
         </div>
 
         {sortedGroups.length > 1 && tipGroup ? <QuotaGroupTabList groups={sortedGroups} activeGroupId={tipGroup.id} onSelect={setSelectedGroupId} /> : null}
 
         {tipWindows.map((win, index) => {
-          const resetStaticFull = win.resetAtMs == null ? win.usedPercent === 0 : win.resetAtMs <= nowMs;
-          const resetCompact = resetStaticFull ? win.short : formatQuotaResetCompact(win.resetAtMs, nowMs, { fullWindow: win.short });
-          const rawResetTitle = resetStaticFull
-            ? win.key === "sevenDay"
-              ? "7天"
-              : "5小时"
-            : formatQuotaResetHoverTitle(win.resetAtMs, win.timeZone ?? quota.timeZone, win.hostLocal ?? quota.hostLocal, nowMs);
-          const resetTitle = rawResetTitle || (win.resetAtMs != null ? ((win.hostLocal ?? quota.hostLocal) ? "当前环境时区未知" : "目标 WSL 时区未知") : "");
-          const hasForecast =
-            (isValidNonNegativeNumber(win.estimatedTotalCostUsd) && win.estimatedTotalCostUsd > 0) ||
-            (isValidNonNegativeNumber(win.estimatedTotalTokens) && win.estimatedTotalTokens > 0);
-          const hasConsumed = isValidNonNegativeNumber(win.usedCostUsd) || isValidNonNegativeNumber(win.usedTokens);
-          const consumedTitle = `${win.consumedPending ? "本窗口已消耗（本地统计同步中）" : "本窗口已消耗"}；${localLabel}；金额按公开模型价格估算${isValidNonNegativeNumber(win.usedTokens) ? `；精确 ${formatExactTokenCount(win.usedTokens)} Token` : ""}`;
-          const forecastTitle = `${win.forecastCarriedOver ? "预估总额度（沿用上一周期预估，新周期产生有效消耗后自动更新）" : "预估总额度（已消耗 ÷ 原生已用比例）"}；${localLabel}；金额按公开模型价格估算${isValidNonNegativeNumber(win.estimatedTotalTokens) ? `；精确 ${formatExactTokenCount(win.estimatedTotalTokens)} Token` : ""}`;
-          const remainingPct = Math.min(100, Math.max(0, win.remainingPercent));
+          const { resetCompact, resetTitle, hasForecast, hasConsumed, consumedTitle, forecastTitle, remainingPct } = buildExternalQuotaWindowMeta(
+            quota,
+            win,
+            localLabel,
+            nowMs,
+          );
 
           return (
             <section key={win.key} className={cn("claude-usage-section block", index > 0 && "mt-4")}>
@@ -663,17 +627,35 @@ export function ExternalQuotaBar({
               <div className="claude-usage-metrics mt-2 flex items-center justify-between gap-x-3 text-[length:var(--menu-description-font-size,11px)] leading-[1.5] tabular-nums whitespace-nowrap text-[color-mix(in_srgb,var(--text)_75%,var(--muted))]">
                 {hasForecast && hasConsumed ? (
                   <div className="claude-usage-stats flex min-w-0 items-center gap-2.5">
-                    <QuotaMetricBadge kind="consumed" cost={win.usedCostUsd} tokens={win.usedTokens} title={consumedTitle} />
-                    <QuotaMetricBadge kind="forecast" cost={win.estimatedTotalCostUsd} tokens={win.estimatedTotalTokens} title={forecastTitle} />
+                    <ComposerHoverTooltip content={consumedTitle}>
+                      <QuotaMetricBadge
+                        kind="consumed"
+                        cost={win.usedCostUsd}
+                        tokens={win.usedTokens}
+                        title={consumedTitle}
+                        resetKey={`${quotaIdentityKey}:${tipGroup?.id ?? ""}:${win.key}:consumed`}
+                      />
+                    </ComposerHoverTooltip>
+                    <ComposerHoverTooltip content={forecastTitle}>
+                      <QuotaMetricBadge
+                        kind="forecast"
+                        cost={win.estimatedTotalCostUsd}
+                        tokens={win.estimatedTotalTokens}
+                        title={forecastTitle}
+                        resetKey={`${quotaIdentityKey}:${tipGroup?.id ?? ""}:${win.key}:forecast`}
+                      />
+                    </ComposerHoverTooltip>
                   </div>
                 ) : null}
-                <span
-                  className="claude-usage-reset ml-auto shrink-0 text-right text-[length:var(--menu-description-font-size,11px)] text-muted"
-                  title={resetTitle || undefined}
-                  aria-label={resetTitle ? `重置时间：${resetTitle}` : undefined}
-                >
-                  {resetCompact}
-                </span>
+                <ComposerHoverTooltip content={resetTitle || undefined} className="ml-auto shrink-0">
+                  <span
+                    className="claude-usage-reset shrink-0 text-right text-[length:var(--menu-description-font-size,11px)] text-muted"
+                    title={resetTitle || undefined}
+                    aria-label={resetTitle ? `重置时间：${resetTitle}` : undefined}
+                  >
+                    {resetCompact}
+                  </span>
+                </ComposerHoverTooltip>
               </div>
             </section>
           );
@@ -691,8 +673,10 @@ export interface ComposerFooterBarProps {
   readonly activeTurnDurationMs?: number | null;
   readonly quota?: ExternalQuotaSummary | null;
   readonly selectedModelId?: string;
-  readonly onQuotaRefresh?: (options: { readonly manual: boolean; readonly verifyAccount: boolean }) => void;
+  readonly onQuotaRefresh?: (options: QuotaRefreshRequestOptions) => void;
   readonly isSidePane?: boolean;
+  readonly connected?: boolean;
+  readonly sessionKey?: string;
   readonly className?: string;
 }
 
@@ -710,16 +694,23 @@ export function ComposerFooterBar({
   selectedModelId,
   onQuotaRefresh,
   isSidePane = false,
+  connected = true,
+  sessionKey = "",
   className,
 }: ComposerFooterBarProps) {
   const footerRef = useRef<HTMLDivElement | null>(null);
-  const hasMetrics = Boolean(deriveMetricsSnapshot(metrics, tokenUsage));
+  const derivedSnapshot = deriveMetricsSnapshot(metrics, tokenUsage);
+  const hasMetrics = isComposerMetricsDisplayable(derivedSnapshot, activeTurnDurationMs ?? null);
   const hasQuota = Boolean(quota && ((quota.windows?.length ?? 0) > 0 || (quota.groups?.some(group => group.windows.length > 0) ?? false)));
 
   // 按 v0.1.3 基线还原（UIP-0180）：主面板（桌面与手机共用）按右侧额度触发器实测宽度 + 2px 写入 --composer-quota-width，
-  // 驱动左侧统计触发器 max-width: calc(100% - 24px - var(--composer-quota-width, 0px))，溢出时同步开启 10px 柔和渐隐。
+  // 驱动左侧统计触发器 max-width: calc(100% - 24px - var(--composer-quota-width, 0px))，溢出时同步开启 10px 柔和渐隐；重置时清除残留 data-overflow。
   useLayoutEffect(() => {
-    if (!hasMetrics) return;
+    if (!hasMetrics) {
+      const btn = footerRef.current?.querySelector<HTMLElement>('[data-role="composer-metrics-trigger"]');
+      if (btn) delete btn.dataset.overflow;
+      return;
+    }
     return bindComposerFooterMetricsLayout(footerRef.current, isSidePane);
   }, [hasMetrics, hasQuota, isSidePane, metrics, tokenUsage, quota, selectedModelId]);
 
@@ -737,7 +728,14 @@ export function ComposerFooterBar({
         className,
       )}
     >
-      <ComposerMetricsStrip metrics={metrics} tokenUsage={tokenUsage} activeTurnDurationMs={activeTurnDurationMs} isSidePane={isSidePane} />
+      <ComposerMetricsStrip
+        metrics={metrics}
+        tokenUsage={tokenUsage}
+        activeTurnDurationMs={activeTurnDurationMs}
+        isSidePane={isSidePane}
+        connected={connected}
+        sessionKey={sessionKey}
+      />
       <ExternalQuotaBar
         quota={quota}
         selectedModelId={selectedModelId}

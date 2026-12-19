@@ -1,6 +1,5 @@
 import { Button, Icon, Spinner, StateBlock, StateStage, cn } from "@elves/ui";
 import { type CSSProperties, useCallback, useEffect, useRef, useState } from "react";
-import { formatByteSize } from "../../../../../assets/harness/format.js";
 import {
   IMAGE_PREVIEW_LOAD_DELAY_MS,
   MEDIA_LOAD_TIMEOUT_MS,
@@ -14,8 +13,9 @@ import {
   useImageContextMenu,
 } from "../media";
 import { FileVideoPreviewer } from "./FileVideoPreviewer";
-import { UnavailableFileCard, type UnavailableFileCardProps } from "./MediaLightboxDialogs";
+import { UnavailableFileCard, type UnavailableFileCardProps, probeWorkspaceMediaHead, startMediaPlayback } from "./MediaLightboxDialogs";
 import { isSafeImageSourceUrl, isSafeMediaStreamUrl } from "./readerModels";
+import { formatChangeByteSize } from "./readerStore";
 import type { ReaderDiffContent, ReaderFileContent, ReaderImageDiffSide } from "./readerTypes";
 
 /*
@@ -39,6 +39,8 @@ export {
 };
 
 /* ---------- 1. 文件页静态图片预览（I-09 / I-10） ---------- */
+// 用户要求文件页内图片仅作静态完整展示、禁止页内滚动与滚轮缩放；点击图片后复用现有图片预览弹窗（#image-preview-dialog），
+// PC 端弹窗覆盖整个 Harness 可视区域并完整展示图片，右键继续保留“复制图片”。（LP-0746 按 6072e9be6 恢复）
 
 export interface ImageFilePreviewerProps {
   readonly filePath: string;
@@ -47,6 +49,7 @@ export interface ImageFilePreviewerProps {
   readonly sourceOwner?: string;
   readonly isDesktopClient?: boolean;
   readonly isAndroidContainer?: boolean;
+  readonly onInvalidate?: (status: number) => void;
   readonly onOpenInDefaultApp?: (path: string) => void;
   readonly onDownloadFile?: (path: string) => void;
 }
@@ -58,6 +61,7 @@ export function ImageFilePreviewer({
   sourceOwner,
   isDesktopClient = false,
   isAndroidContainer = false,
+  onInvalidate,
   onOpenInDefaultApp,
   onDownloadFile,
 }: ImageFilePreviewerProps) {
@@ -122,44 +126,56 @@ export function ImageFilePreviewer({
     }
   }, [safeSrc, sourceResetKey, status]);
 
+  // 按 6072e9be6 恢复（LP-0746）：旧位置 assets/harness/file-preview.js:307-334，HEAD 401/403/404/409/410 通知外层失效并清缓存
   const handleImageError = useCallback(async () => {
     const reqKey = sourceResetKey;
+    setLightboxOpen(false);
+    if (safeSrc && !safeSrc.startsWith("data:")) {
+      headCtrlRef.current?.abort();
+      const ctrl = new AbortController();
+      headCtrlRef.current = ctrl;
+      try {
+        const reply = await fetch(safeSrc, {
+          method: "HEAD",
+          credentials: "same-origin",
+          cache: "no-store",
+          redirect: "error",
+          signal: ctrl.signal,
+        });
+        if (ctrl.signal.aborted) return;
+        if ([401, 403, 404, 409, 410].includes(reply.status)) {
+          if (onInvalidate) {
+            onInvalidate(reply.status);
+            return;
+          }
+          setLoadState({
+            key: reqKey,
+            status: "error",
+            // 按 6072e9be6 恢复（LP-0765）：旧位置 assets/harness/session-files.js:1986
+            errorMessage: reply.status === 401 || reply.status === 403 ? "文件访问授权已失效" : "文件已变化或不可用，请重新打开",
+            naturalSize: fallbackNaturalSize,
+          });
+          return;
+        }
+      } catch {
+        if (ctrl.signal.aborted) return;
+      }
+    }
     setLoadState({
       key: reqKey,
       status: "error",
       errorMessage: "图片载入失败，请检查线路后重试。",
       naturalSize: fallbackNaturalSize,
     });
-    if (!safeSrc || safeSrc.startsWith("data:")) return;
-    headCtrlRef.current?.abort();
-    const ctrl = new AbortController();
-    headCtrlRef.current = ctrl;
-    try {
-      const reply = await fetch(safeSrc, {
-        method: "HEAD",
-        credentials: "same-origin",
-        cache: "no-store",
-        redirect: "error",
-        signal: ctrl.signal,
-      });
-      if (ctrl.signal.aborted) return;
-      let nextMessage: string | null = null;
-      if (reply.status === 401 || reply.status === 403) nextMessage = "访问授权已失效，请重新登录后重试。";
-      else if (reply.status === 404 || reply.status === 409 || reply.status === 410) nextMessage = "图片文件已变更或不再可用，请刷新后重试。";
-      if (nextMessage) {
-        setLoadState(prev => (prev.key === reqKey && prev.status === "error" ? { ...prev, errorMessage: nextMessage } : prev));
-      }
-    } catch {
-      // 网络中断时保留默认错误提示
-    }
-  }, [fallbackNaturalSize, safeSrc, sourceResetKey]);
+  }, [fallbackNaturalSize, onInvalidate, safeSrc, sourceResetKey]);
 
   if (!safeSrc) {
     return (
       <StateStage className="px-4">
+        {/* 按 6072e9be6 恢复（LP-0765）：旧位置 assets/harness/session-files.js:2168 */}
         <StateBlock
           kind="permission"
-          title="已拦截不受信任的图片地址"
+          title="图片预览数据无效，请刷新后重试。"
           description="图片预览仅允许安全的图片 Data URL（含安全静态 SVG / ICO）或同源受控路径。"
           actions={
             onOpenInDefaultApp ? (
@@ -218,7 +234,7 @@ export function ImageFilePreviewer({
         <>
           {status === "loading" ? (
             <p role="status" className="file-preview-status my-auto px-4 py-3 text-center text-[length:var(--control-font-size-sm,12px)] text-muted">
-              正在加载图片…
+              {errorMessage || "正在加载图片…"}
             </p>
           ) : null}
 
@@ -237,7 +253,10 @@ export function ImageFilePreviewer({
               aria-haspopup="dialog"
               aria-label={filePath ? `放大查看图片：${filePath}` : "放大查看图片"}
               title={filePath ? `点击查看图片：${filePath}` : "点击查看图片"}
-              onClick={() => setLightboxOpen(true)}
+              onClick={() => {
+                if (status !== "ready") return;
+                setLightboxOpen(true);
+              }}
               onContextMenu={event => {
                 imageContextMenu.openForImage(event, () => {
                   const node = imgRef.current;
@@ -261,12 +280,21 @@ export function ImageFilePreviewer({
                 style={imgStyle}
                 onLoad={event => {
                   const img = event.currentTarget;
-                  const nextSize = img.naturalWidth > 0 && img.naturalHeight > 0 ? { w: img.naturalWidth, h: img.naturalHeight } : fallbackNaturalSize;
+                  // 按 6072e9be6 恢复（LP-0746）：旧位置 assets/harness/file-preview.js:295-299，0x0 尺寸拦截保持隐藏视口并提示重新打开
+                  if (!img.naturalWidth || !img.naturalHeight) {
+                    setLoadState({
+                      key: sourceResetKey,
+                      status: "loading",
+                      errorMessage: "无法确认图片尺寸，请重新打开文件。",
+                      naturalSize: null,
+                    });
+                    return;
+                  }
                   setLoadState({
                     key: sourceResetKey,
                     status: "ready",
                     errorMessage: "",
-                    naturalSize: nextSize,
+                    naturalSize: { w: img.naturalWidth, h: img.naturalHeight },
                   });
                 }}
                 onError={() => {
@@ -303,45 +331,135 @@ export interface MediaFilePreviewerProps {
   readonly kind: "audio" | "video";
   readonly fileData: ReaderFileContent;
   readonly visible?: boolean;
+  readonly onInvalidate?: (status: number) => void;
   readonly onOpenVideoPreview?: (payload: { src: string; poster?: string; title: string; initialTime: number; autoplay: boolean }) => void;
   readonly onOpenInDefaultApp?: (path: string) => void;
   readonly onDownloadFile?: (path: string) => void;
 }
 
-function FileAudioPlayer({ filePath, mediaUrl, visible }: { readonly filePath: string; readonly mediaUrl: string; readonly visible: boolean }) {
+// 按 6072e9be6 恢复（LP-0747 / LP-0750 / LP-0751）：旧位置 assets/harness/file-preview.js:380-515,1039-1152，音频复用 HEAD 探活、进度记忆、stalled 守卫与不重置 15s 超时
+function FileAudioPlayer({
+  filePath,
+  mediaUrl,
+  fileVersion,
+  visible,
+  onInvalidate,
+}: {
+  readonly filePath: string;
+  readonly mediaUrl: string;
+  readonly fileVersion?: string;
+  readonly visible: boolean;
+  readonly onInvalidate?: (status: number) => void;
+}) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const probeCtrlRef = useRef<AbortController | null>(null);
+  const rememberedTimeRef = useRef(0);
+  const retiredRef = useRef(false);
+  const suspendedRef = useRef(false);
+  const overlayKindRef = useRef<"none" | "loading" | "error">("none");
   const [retrySeq, setRetrySeq] = useState(0);
   const [overlay, setOverlay] = useState<{ kind: "none" | "loading" | "error"; message: string }>({ kind: "none", message: "" });
   const delayRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  const setOverlayState = useCallback((next: { kind: "none" | "loading" | "error"; message: string }) => {
+    overlayKindRef.current = next.kind;
+    setOverlay(next);
+  }, []);
+
   const clearTimers = useCallback(() => {
-    if (delayRef.current) clearTimeout(delayRef.current);
-    if (timeoutRef.current) clearTimeout(timeoutRef.current);
+    if (delayRef.current !== null) clearTimeout(delayRef.current);
+    if (timeoutRef.current !== null) clearTimeout(timeoutRef.current);
     delayRef.current = null;
     timeoutRef.current = null;
   }, []);
 
-  const scheduleLoading = useCallback(() => {
+  const remember = useCallback((target?: HTMLAudioElement | null) => {
+    const el = target ?? audioRef.current;
+    if (!el || !el.readyState || !Number.isFinite(el.currentTime)) return;
+    rememberedTimeRef.current = el.ended ? 0 : el.currentTime;
+  }, []);
+
+  const suspendAudio = useCallback(() => {
+    const el = audioRef.current;
+    if (!suspendedRef.current) remember(el);
+    suspendedRef.current = true;
+    probeCtrlRef.current?.abort();
     clearTimers();
-    delayRef.current = setTimeout(() => {
-      setOverlay(prev => (prev.kind === "error" ? prev : { kind: "loading", message: "正在加载…" }));
-    }, VIDEO_PREVIEW_LOADING_DELAY_MS);
-    timeoutRef.current = setTimeout(() => {
-      setOverlay({ kind: "error", message: "音频加载超时，请重试。" });
-    }, MEDIA_LOAD_TIMEOUT_MS);
-  }, [clearTimers]);
+    setOverlayState({ kind: "none", message: "" });
+    releaseVideoElement(el as unknown as HTMLVideoElement | null);
+  }, [clearTimers, remember, setOverlayState]);
+
+  const onBufferWait = useCallback(
+    (target?: HTMLAudioElement | null) => {
+      const el = target ?? audioRef.current;
+      if (retiredRef.current || suspendedRef.current || !el || el.paused || overlayKindRef.current === "error") return;
+      if (overlayKindRef.current !== "loading" && delayRef.current === null) {
+        delayRef.current = setTimeout(() => {
+          delayRef.current = null;
+          const current = audioRef.current ?? el;
+          if (retiredRef.current || suspendedRef.current || !current || current.paused || overlayKindRef.current === "error" || current.readyState >= 3) {
+            return;
+          }
+          setOverlayState({ kind: "loading", message: "正在加载…" });
+        }, VIDEO_PREVIEW_LOADING_DELAY_MS);
+      }
+      // 不因重复 waiting/stalled 重置 15s 超时起点（LP-0751）
+      if (timeoutRef.current === null) {
+        timeoutRef.current = setTimeout(() => {
+          timeoutRef.current = null;
+          const current = audioRef.current ?? el;
+          if (retiredRef.current || suspendedRef.current || !current || current.paused) return;
+          current.pause();
+          setOverlayState({ kind: "error", message: "播放暂时中断，请检查线路后重试。" });
+        }, MEDIA_LOAD_TIMEOUT_MS);
+      }
+    },
+    [setOverlayState],
+  );
 
   useEffect(() => {
-    if (!visible) {
-      clearTimers();
-      releaseVideoElement(audioRef.current as unknown as HTMLVideoElement | null);
+    retiredRef.current = false;
+    const el = audioRef.current as (HTMLAudioElement & { disableRemotePlayback?: boolean }) | null;
+    if (el) el.disableRemotePlayback = true;
+    return () => {
+      retiredRef.current = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    rememberedTimeRef.current = 0;
+    setOverlayState({ kind: "none", message: "" });
+  }, [fileVersion, mediaUrl]);
+
+  useEffect(() => {
+    const docHidden = typeof document !== "undefined" && document.hidden;
+    if (!visible || docHidden) {
+      suspendAudio();
+    } else {
+      suspendedRef.current = false;
     }
     return () => {
-      clearTimers();
-      releaseVideoElement(audioRef.current as unknown as HTMLVideoElement | null);
+      suspendAudio();
     };
-  }, [clearTimers, visible]);
+  }, [suspendAudio, visible]);
+
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (retiredRef.current) return;
+      if (typeof document !== "undefined" && document.hidden) {
+        suspendAudio();
+      } else if (visible && suspendedRef.current) {
+        suspendedRef.current = false;
+        const el = audioRef.current;
+        if (el && el.getAttribute("src") !== mediaUrl) {
+          el.src = mediaUrl;
+        }
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, [mediaUrl, suspendAudio, visible]);
 
   return (
     <div className="file-media-viewport relative grid min-h-0 flex-1 place-items-center overflow-hidden p-4" data-reader-preview="audio">
@@ -353,23 +471,87 @@ function FileAudioPlayer({ filePath, mediaUrl, visible }: { readonly filePath: s
         <audio
           key={`${mediaUrl}:${retrySeq}`}
           ref={audioRef}
+          tabIndex={0}
           controls
           preload="none"
           controlsList="nodownload noremoteplayback"
-          aria-label={`音频预览：${filePath}`}
+          aria-label={`音频：${filePath}`}
           src={visible ? mediaUrl : undefined}
-          onWaiting={scheduleLoading}
+          onContextMenu={event => event.preventDefault()}
+          onLoadedMetadata={event => {
+            const el = event.currentTarget;
+            if (retiredRef.current || suspendedRef.current) return;
+            if (rememberedTimeRef.current > 0) {
+              const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : rememberedTimeRef.current;
+              el.currentTime = Math.min(rememberedTimeRef.current, dur);
+            }
+          }}
+          onPlay={() => {
+            const isVisible = visible && (typeof document === "undefined" || !document.hidden);
+            if (!isVisible) {
+              suspendAudio();
+              return;
+            }
+            if (overlayKindRef.current === "error") setOverlayState({ kind: "none", message: "" });
+          }}
+          onWaiting={event => onBufferWait(event.currentTarget)}
+          onStalled={event => {
+            if (event.currentTarget.readyState >= 3) return;
+            onBufferWait(event.currentTarget);
+          }}
+          onCanPlay={event => {
+            if (event.currentTarget.readyState >= 3) {
+              clearTimers();
+              if (overlayKindRef.current === "loading") setOverlayState({ kind: "none", message: "" });
+            }
+          }}
           onPlaying={() => {
             clearTimers();
-            setOverlay({ kind: "none", message: "" });
+            setOverlayState({ kind: "none", message: "" });
           }}
-          onPause={() => {
-            clearTimers();
-            setOverlay(prev => (prev.kind === "loading" ? { kind: "none", message: "" } : prev));
+          onTimeUpdate={event => {
+            const el = event.currentTarget;
+            if ((overlayKindRef.current === "loading" || delayRef.current !== null || timeoutRef.current !== null) && el.readyState >= 3) {
+              clearTimers();
+              if (overlayKindRef.current === "loading") setOverlayState({ kind: "none", message: "" });
+            }
+            remember(el);
           }}
-          onError={() => {
+          onPause={event => {
             clearTimers();
-            setOverlay({ kind: "error", message: "浏览器无法解码该音频格式或 Range 流读取中断。" });
+            remember(event.currentTarget);
+            if (overlayKindRef.current === "loading") setOverlayState({ kind: "none", message: "" });
+          }}
+          onEnded={() => {
+            clearTimers();
+            rememberedTimeRef.current = 0;
+            if (overlayKindRef.current === "loading") setOverlayState({ kind: "none", message: "" });
+          }}
+          onError={event => {
+            const el = event.currentTarget;
+            if (retiredRef.current || suspendedRef.current || !el.getAttribute("src")) return;
+            remember(el);
+            clearTimers();
+            probeCtrlRef.current?.abort();
+            const ctrl = new AbortController();
+            probeCtrlRef.current = ctrl;
+            void probeWorkspaceMediaHead(mediaUrl, el.error?.code, ctrl.signal).then(result => {
+              if (!result || retiredRef.current) return;
+              if (result.kind === "invalidate") {
+                suspendAudio();
+                if (onInvalidate) {
+                  onInvalidate(result.status);
+                  return;
+                }
+                setOverlayState({
+                  kind: "error",
+                  // 按 6072e9be6 恢复（LP-0765）：旧位置 assets/harness/session-files.js:1986
+                  message: result.status === 401 || result.status === 403 ? "文件访问授权已失效" : "文件已变化或不可用，请重新打开",
+                });
+                return;
+              }
+              setOverlayState({ kind: "error", message: result.reason });
+            });
           }}
           className="file-audio-player block w-full"
         />
@@ -389,8 +571,18 @@ function FileAudioPlayer({ filePath, mediaUrl, visible }: { readonly filePath: s
               size="sm"
               compact
               onClick={() => {
-                setOverlay({ kind: "none", message: "" });
+                audioRef.current?.focus?.({ preventScroll: true });
+                setOverlayState({ kind: "none", message: "" });
                 setRetrySeq(n => n + 1);
+                const el = audioRef.current;
+                if (el) {
+                  suspendedRef.current = false;
+                  void startMediaPlayback(el, {
+                    isRetired: () => retiredRef.current,
+                    isSuspended: () => suspendedRef.current,
+                    onFailure: reason => setOverlayState({ kind: "error", message: reason }),
+                  });
+                }
               }}
             >
               重试
@@ -402,7 +594,15 @@ function FileAudioPlayer({ filePath, mediaUrl, visible }: { readonly filePath: s
   );
 }
 
-export function MediaFilePreviewer({ filePath, kind, fileData, visible = true, onOpenVideoPreview, onOpenInDefaultApp }: MediaFilePreviewerProps) {
+export function MediaFilePreviewer({
+  filePath,
+  kind,
+  fileData,
+  visible = true,
+  onInvalidate,
+  onOpenVideoPreview,
+  onOpenInDefaultApp,
+}: MediaFilePreviewerProps) {
   const safeMediaUrl = isSafeMediaStreamUrl(fileData.mediaUrl) ? fileData.mediaUrl?.trim() : null;
   const safePosterUrl = fileData.posterUrl && isSafeImageSourceUrl(fileData.posterUrl) ? fileData.posterUrl.trim() : undefined;
 
@@ -435,12 +635,13 @@ export function MediaFilePreviewer({ filePath, kind, fileData, visible = true, o
         widthHint={fileData.width}
         heightHint={fileData.height}
         visible={visible}
+        onInvalidate={onInvalidate}
         onOpenVideoPreview={onOpenVideoPreview}
       />
     );
   }
 
-  return <FileAudioPlayer filePath={filePath} mediaUrl={safeMediaUrl} visible={visible} />;
+  return <FileAudioPlayer filePath={filePath} mediaUrl={safeMediaUrl} fileVersion={fileData.fileVersion} visible={visible} onInvalidate={onInvalidate} />;
 }
 
 /* ---------- 3. 变更页图片前后并排对比视图（I-10 / I-11） ---------- */
@@ -490,9 +691,10 @@ export function ImageDiffPreviewer({ filePath, diffData, visible = true, isDeskt
 
   const renderCard = (sideKey: "before" | "after", heading: string, side: ReaderImageDiffSide | null | undefined, src: string | null) => {
     const failed = Boolean(decodeErrors[sideKey]);
+    // 按 6072e9be6 恢复（LP-0776）：旧位置 assets/harness/session-tools/changes-protocol.js:46-49，非有限 size 展示「大小未知」
     const meta = [
       side?.mime || null,
-      typeof side?.size === "number" ? formatByteSize(side.size) : null,
+      side?.exists ? formatChangeByteSize(side.size) : null,
       side?.width && side?.height ? `${side.width}×${side.height}` : null,
     ]
       .filter(Boolean)
@@ -505,9 +707,10 @@ export function ImageDiffPreviewer({ filePath, diffData, visible = true, isDeskt
         className="session-tools-image-card m-0 flex min-w-0 flex-col items-center gap-2 rounded-[8px] border border-line bg-transparent p-3"
       >
         <figcaption className="w-full text-left text-[0.85714rem] font-medium text-fg-secondary">{heading}</figcaption>
+        {/* 按 6072e9be6 恢复（LP-0781）：旧位置 assets/harness/session-tools/changes-views.js:485,507 */}
         <div className="flex min-h-[160px] w-full flex-1 items-center justify-center">
           {side?.exists === false ? (
-            <span className="text-[0.85714rem] text-muted">无此版本</span>
+            <span className="text-[0.85714rem] text-muted">此侧不存在文件</span>
           ) : failed ? (
             <span role="alert" className="text-center text-[0.85714rem] text-muted">
               图片无法解码，请刷新后重试。
@@ -540,11 +743,11 @@ export function ImageDiffPreviewer({ filePath, diffData, visible = true, isDeskt
               />
             </button>
           ) : (
-            <span className="text-[0.85714rem] text-muted">图片预览不可用，可能超出读取限制或来源不受信任。</span>
+            <span className="text-[0.85714rem] text-muted">图片预览不可用，可能超出读取大小限制。</span>
           )}
         </div>
         <small className="w-full truncate text-center font-mono text-[0.78571rem] text-muted tabular-nums">
-          {side?.exists === false ? "无此版本" : meta || "图片"}
+          {side?.exists === false ? "此侧不存在文件" : meta || "图片"}
         </small>
       </figure>
     );

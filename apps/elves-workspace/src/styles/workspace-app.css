@@ -938,8 +938,9 @@
   border-color: var(--line);
 }
 
-/* 对齐 6072e9be6 features.css:1357-1371：实例版本与升级 28px 语义标签按钮（中性抬升 / 绿色可升级 / 蓝色忙碌不降透明度） */
+/* 对齐 6072e9be6 features.css:1357-1373,1691-1692（LP-0200）：实例版本与升级 28px 语义标签按钮（中性抬升 / 绿色可升级 / 红色重试 / 蓝色忙碌不降透明度，手机端透明外扩伪元素满足 >=32px 触控热区） */
 .instance-version-tag {
+  position: relative;
   height: 28px;
   min-height: 28px;
   border-color: var(--line);
@@ -957,12 +958,32 @@
 .instance-version-tag--upgrade:hover:not(:disabled) {
   background: color-mix(in srgb, var(--green) 22%, transparent);
 }
+.instance-version-tag--retry {
+  border-color: color-mix(in srgb, var(--danger) 40%, transparent);
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  color: var(--danger);
+}
+.instance-version-tag--retry:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--danger) 56%, transparent);
+  background: color-mix(in srgb, var(--danger) 20%, transparent);
+}
+.instance-version-tag--retry:active:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 28%, transparent);
+}
 .instance-version-tag--busy {
   border-color: color-mix(in srgb, var(--info) 34%, transparent);
   background: color-mix(in srgb, var(--info) 12%, transparent);
   color: var(--info);
   opacity: 1;
   cursor: wait;
+}
+@media (max-width: 760px) {
+  /* 手机端保持 28px 轻巧标签视觉，通过透明外扩伪元素满足 DESIGN.md >=32px 触控热区要求。（LP-0200 按 6072e9be6 恢复） */
+  .instance-version-tag::before {
+    content: "";
+    position: absolute;
+    inset: -2px 0;
+  }
 }
 
 /* 输入框拖拽附件虚线提示与后台任务活跃光晕（C-02） */

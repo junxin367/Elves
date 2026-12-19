@@ -138,7 +138,7 @@ export function syncGoalLiveTimer(): any {
     if (!online || root.hidden || binding.isActive?.() === false || !goalSupportsLiveTimer(goal)) {
       continue;
     }
-    binding.onTick?.(root, goal);
+    (binding.onTick || updateGoalDurationView)(root, goal);
     anyActive = true;
   }
   if (!anyActive) {
@@ -320,6 +320,124 @@ export function goalEditBaseline(goal?: any): any {
 export function sameGoalEditBaseline(goal?: any, baseline?: any): any {
   const current: any = goalEditBaseline(goal);
   return !!current && !!baseline && current.objective === baseline.objective && current.status === baseline.status && current.createdAt === baseline.createdAt;
+}
+
+export interface GoalLiveMetricsView {
+  readonly duration: string | null;
+  readonly tokensUsed: string | null;
+  readonly tokenBudget: string | null;
+  readonly tokensRemaining: string | null;
+  readonly iterations: string | null;
+  readonly exactTitles: {
+    readonly tokensUsed: string;
+    readonly tokenBudget: string;
+    readonly tokensRemaining: string;
+  };
+  readonly hasAny: boolean;
+}
+
+// 按 6072e9be6 恢复（LP-0604）：旧位置 assets/harness/features/goal/state.js:325-346
+export function fitGoalEditor(
+  options: {
+    readonly dialog?: any;
+    readonly viewport?: { readonly width: number; readonly height: number; readonly offsetTop?: number };
+    readonly resetBase?: boolean;
+  } = {},
+): any {
+  const viewport: any = options.viewport ?? (typeof window !== "undefined" ? window.visualViewport : null);
+  const width: any = options.viewport ? options.viewport.width : typeof window !== "undefined" ? window.innerWidth : 0;
+  const height: any = options.viewport ? options.viewport.height : viewport?.height || (typeof window !== "undefined" ? window.innerHeight : 0);
+  if (options.resetBase) {
+    goalEditorBaseViewport = { width, height };
+  } else {
+    // 同一宽度下保留键盘收起时的高度；转屏后重新建立基准。
+    goalEditorBaseViewport = {
+      width,
+      height: width === goalEditorBaseViewport.width ? Math.max(goalEditorBaseViewport.height, height) : height,
+    };
+  }
+  const dialog: any = options.dialog ?? $("#goal-edit-dialog");
+  if (!dialog?.open) return;
+  if (width <= 760) {
+    if (dialog.goalEditorViewportWidth === width) return;
+    dialog.goalEditorViewportWidth = width;
+    // 打开时锁定尺寸，后续键盘引起的 visualViewport resize/scroll 不再改变弹窗。
+    dialog.style.setProperty("--goal-edit-viewport-height", `${goalEditorBaseViewport.height}px`);
+    return;
+  }
+  delete dialog.goalEditorViewportWidth;
+  dialog.style.setProperty("--goal-edit-viewport-height", `${height}px`);
+  dialog.style.setProperty("--goal-edit-viewport-top", `${viewport?.offsetTop || 0}px`);
+}
+
+// 按 6072e9be6 恢复（LP-0125 / LP-0601）：旧位置 assets/harness/features/goal/state.js:347-397
+export function resolveGoalLiveMetrics(goal?: any, now: any = Date.now()): GoalLiveMetricsView {
+  const duration: any = formatGoalDuration(goalDurationSeconds(goal, now));
+  const tokensUsed: any = formatGoalTokens(goal?.tokensUsed);
+  const tokenBudgetFormatted: any = formatGoalTokens(goal?.tokenBudget);
+  const tokensRemainingRaw: any = tokenBudgetFormatted != null && tokensUsed != null ? Math.max(0, goal.tokenBudget - goal.tokensUsed) : null;
+  const tokenBudget: any = goal?.tokenBudget == null ? (["claude", "antigravity"].includes(goal?.source) ? null : "无上限") : tokenBudgetFormatted;
+  const tokensRemaining: any = tokensRemainingRaw != null ? formatGoalTokens(tokensRemainingRaw) : null;
+  // 方案 A（2026-12-01）：Antigravity 走原生 /goal，不编造宿主轮次计数，仅在 Claude 原生明确报告时显示。（LP-0125 / LP-0601 按 6072e9be6 恢复）
+  const iterations: any = goal?.source === "claude" && Number.isSafeInteger(goal.iterations) && goal.iterations >= 0 ? String(goal.iterations) : null;
+  const exactTitles = {
+    tokensUsed: tokensUsed != null ? `${formatExactTokenCount(goal?.tokensUsed)} Token` : "",
+    tokenBudget: tokenBudgetFormatted != null ? `${formatExactTokenCount(goal?.tokenBudget)} Token` : "",
+    tokensRemaining: tokensRemainingRaw != null ? `${formatExactTokenCount(tokensRemainingRaw)} Token` : "",
+  };
+  const hasAny = tokensUsed != null || tokenBudget != null || tokensRemaining != null || iterations != null || duration != null;
+  return { duration, tokensUsed, tokenBudget, tokensRemaining, iterations, exactTitles, hasAny };
+}
+
+export function updateGoalDurationView(root?: any, goal?: any): any {
+  const duration: any = formatGoalDuration(goalDurationSeconds(goal));
+  const durationNode: any = root.querySelector(".goal-duration");
+  if (durationNode) {
+    if (durationNode.textContent !== (duration || "")) durationNode.textContent = duration || "";
+    durationNode.hidden = duration == null;
+  }
+  const row: any = root.querySelector(".goal-metric-duration");
+  if (row) {
+    row.hidden = duration == null;
+    const output: any = row.querySelector("dd");
+    if (output && duration != null && output.textContent !== duration) output.textContent = duration;
+  }
+  return duration;
+}
+
+// 按 6072e9be6 恢复（LP-0125 / LP-0601）：旧位置 assets/harness/features/goal/state.js:362-397
+export function updateGoalLiveView(root?: any, goal?: any, { syncTimer = true }: any = {}): any {
+  const duration: any = updateGoalDurationView(root, goal);
+  const resolved = resolveGoalLiveMetrics(goal);
+  const values: Record<string, string | null> = {
+    "tokens-used": resolved.tokensUsed,
+    "token-budget": resolved.tokenBudget,
+    "tokens-remaining": resolved.tokensRemaining,
+    iterations: resolved.iterations,
+    duration,
+  };
+  const exactTitles: Record<string, string> = {
+    "tokens-used": resolved.exactTitles.tokensUsed,
+    "token-budget": resolved.exactTitles.tokenBudget,
+    "tokens-remaining": resolved.exactTitles.tokensRemaining,
+  };
+  const metrics: any = root.querySelector(".goal-metrics");
+  if (metrics) {
+    let visible = 0;
+    for (const [key, value] of Object.entries(values)) {
+      const row: any = root.querySelector(`.goal-metric-${key}`);
+      if (!row) continue;
+      row.hidden = value == null;
+      const output: any = row.querySelector("dd");
+      if (output && value != null) {
+        output.textContent = value;
+        if (Object.hasOwn(exactTitles, key)) output.title = exactTitles[key];
+      }
+      if (value != null) visible++;
+    }
+    metrics.hidden = visible === 0;
+  }
+  if (syncTimer) syncGoalLiveTimer();
 }
 export function setSelectedGoal(value?: any): any {
   const st: any = getMainPaneComposer()?.state;

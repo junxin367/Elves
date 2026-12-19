@@ -6,39 +6,30 @@
 // 5. 用户要求 Codex MCP 保留原生默认值语义且右侧只保留开关，不重复显示“已开启/已关闭”状态文案；
 // 6. 用户要求（R24-Q1）：MCP 写操作对齐 Skills 静默成功策略，正常完成不再弹出信息通知，仅失败、冲突或部分同步失败保留异常通知。
 
-import { Badge, Tooltip, showToast } from "@elves/ui";
-import { useCallback, useState } from "react";
-import type { ExtensionAdapter, ExtensionMatrixInstanceWithRevision, ImportExtensionItem } from "../adapter/extensionAdapter";
-import { type ExtensionMatrixEntry, type McpDraftInput, formatMcpTargetPreview, formatSyncReportSuffix } from "../model/extensionMatrixModel";
-import type { SettingsRuntimeBridge } from "../runtimeBridge";
-import { type ExtensionMatrixMutationContext, ExtensionMatrixShell, type ExtensionMatrixShellConfig, RichTooltipContent } from "./ExtensionMatrixShell";
+import { Badge, Tooltip } from "@elves/ui";
+import { useCallback } from "react";
+import type { ExtensionMatrixInstanceWithRevision } from "../adapter/extensionAdapter";
+import { type ExtensionMatrixEntry, type McpDraftInput, formatMcpTargetPreview } from "../model/extensionMatrixModel";
+import { type ExtensionMatrixMutationContext, type ExtensionMatrixShellConfig, RichTooltipContent } from "./ExtensionMatrixShell";
+import {
+  type ExtensionSectionBaseProps,
+  ExtensionSectionMatrixView,
+  runGuardedExtensionMutation,
+  showPartialSyncFailureToast,
+  useCopyExtensionContent,
+  useExtensionSaveAndImportHandlers,
+  useExtensionSectionModals,
+} from "./ExtensionSectionShared";
 import { McpEditModal, McpImportModal, McpPreviewModal } from "./McpModals";
 
-export interface McpSectionProps {
-  bridge: SettingsRuntimeBridge;
-  adapter: ExtensionAdapter;
-  active?: boolean;
-  className?: string;
-}
+export interface McpSectionProps extends ExtensionSectionBaseProps {}
 
-type ModalState =
-  | { kind: "none" }
-  | {
-      kind: "edit";
-      mode: "create" | "edit";
-      server: ExtensionMatrixEntry | null;
-      ctx: ExtensionMatrixMutationContext;
-      instances: ExtensionMatrixInstanceWithRevision[];
-      existingIds: Set<string>;
-    }
-  | { kind: "import"; ctx: ExtensionMatrixMutationContext; discovered: unknown[]; instances: ExtensionMatrixInstanceWithRevision[] }
-  | {
-      kind: "preview";
-      server: ExtensionMatrixEntry;
-      ctx: ExtensionMatrixMutationContext;
-      instances: ExtensionMatrixInstanceWithRevision[];
-      canManage: boolean;
-    };
+interface McpInspectState {
+  server: ExtensionMatrixEntry;
+  ctx: ExtensionMatrixMutationContext;
+  instances: ExtensionMatrixInstanceWithRevision[];
+  canManage: boolean;
+}
 
 const MCP_SHELL_CONFIG: ExtensionMatrixShellConfig = {
   kind: "mcp",
@@ -101,128 +92,59 @@ const MCP_SHELL_CONFIG: ExtensionMatrixShellConfig = {
 };
 
 export function McpSection({ bridge, adapter, active = true, className }: McpSectionProps) {
-  const [modal, setModal] = useState<ModalState>({ kind: "none" });
-  const closeModal = useCallback(() => setModal({ kind: "none" }), []);
+  const { modal, closeModal, openCreate, openEdit, openImport, openInspect, editModalCommon, importModalCommon } = useExtensionSectionModals<McpInspectState>();
 
-  const handleSave = useCallback(
-    async ({ mode, draft }: { mode: "create" | "edit"; draft: McpDraftInput }) => {
-      if (modal.kind !== "edit") return;
-      const { ctx } = modal;
-      if (!ctx.canDesktopManage() || ctx.isConflictPending()) {
-        throw new Error(ctx.getConflictMessage() || "当前无法保存，请关闭弹窗并重新读取核对");
-      }
-      await ctx.runGuardedExclusiveMutation({
-        scopeChangedMessage: "当前访问权限或会话状态已变化，请关闭弹窗并重新读取后再保存",
-        execute: async ({ expectedRegistryRevision, expectedInstanceRevisions }) => {
-          const res = await adapter.upsertMcp({ mode, draft, expectedRegistryRevision, expectedInstanceRevisions });
-          ctx.applyAndRender(res);
-          // 用户要求（2026-12-10 & R24-Q1）：保存/添加成功后列表已有即时状态反馈，关闭正常信息通知，仅部分实例同步失败时保留异常通知。
-          if (res.syncReport?.failed?.length) {
-            const verb = mode === "edit" ? "保存" : "添加";
-            showToast(`已${verb} MCP「${draft.id.trim()}」${formatSyncReportSuffix(res.syncReport)}`, { variant: "danger" });
-          }
-        },
-      });
-    },
-    [adapter, modal],
-  );
-
-  const handleImport = useCallback(
-    async (items: ImportExtensionItem[]) => {
-      if (modal.kind !== "import") return;
-      const { ctx } = modal;
-      if (!ctx.canDesktopManage() || ctx.isConflictPending()) {
-        throw new Error(ctx.getConflictMessage() || "当前无法导入，请关闭弹窗并重新读取核对");
-      }
-      await ctx.runGuardedExclusiveMutation({
-        scopeChangedMessage: "当前访问权限或会话状态已变化，请关闭弹窗并重新读取后再导入",
-        execute: async ({ expectedRegistryRevision, expectedInstanceRevisions }) => {
-          const res = await adapter.importMcp({ items, expectedRegistryRevision, expectedInstanceRevisions });
-          ctx.applyAndRender(res);
-          // 用户要求（2026-12-10 & R24-Q1）：导入成功后弹窗关闭且列表即已刷新，不再弹出正常信息通知，仅部分同步失败时保留异常通知。
-          if (res.syncReport?.failed?.length) {
-            const count = res.importedCount ?? items.length;
-            showToast(`已导入 ${count} 个 MCP 服务${formatSyncReportSuffix(res.syncReport)}`, { variant: "danger" });
-          }
-        },
-      });
-    },
-    [adapter, modal],
-  );
+  const { handleSave, handleImport } = useExtensionSaveAndImportHandlers<McpDraftInput, McpInspectState>({
+    modal,
+    upsert: adapter.upsertMcp,
+    importItems: adapter.importMcp,
+    formatSavePrefix: (mode, draft) => `已${mode === "edit" ? "保存" : "添加"} MCP「${draft.id.trim()}」`,
+    formatImportPrefix: count => `已导入 ${count} 个 MCP 服务`,
+  });
 
   const handleSync = useCallback(
     async (server: ExtensionMatrixEntry): Promise<ExtensionMatrixEntry | null> => {
-      if (modal.kind !== "preview") return null;
-      const { ctx } = modal;
-      if (!ctx.canDesktopManage() || ctx.isConflictPending()) {
-        throw new Error(ctx.getConflictMessage() || "当前无法同步，请先重新读取核对");
-      }
-      return ctx.runGuardedExclusiveMutation({
+      if (modal.kind !== "inspect") return null;
+      return runGuardedExtensionMutation(modal.ctx, {
+        conflictFallback: "当前无法同步，请先重新读取核对",
         scopeChangedMessage: "当前访问权限或会话状态已变化，请关闭弹窗并重新读取后再同步",
         execute: async ({ expectedRegistryRevision, expectedInstanceRevisions }) => {
           const res = await adapter.syncMcp({ id: server.id, expectedRegistryRevision, expectedInstanceRevisions });
-          ctx.applyAndRender(res);
+          modal.ctx.applyAndRender(res);
           // 用户要求（R24-Q1）：同步正常完成不再弹出信息通知，仅部分实例同步失败时保留异常通知。
-          if (res.syncReport?.failed?.length) {
-            showToast(`已将「${server.id}」统一配置同步至已开启实例${formatSyncReportSuffix(res.syncReport)}`, { variant: "danger" });
-          }
-          return ctx.getSnapshot()?.entries.find(s => s.id === server.id) ?? null;
+          showPartialSyncFailureToast(res.syncReport, `已将「${server.id}」统一配置同步至已开启实例`);
+          return modal.ctx.getSnapshot()?.entries.find(s => s.id === server.id) ?? null;
         },
       });
     },
     [adapter, modal],
   );
 
-  const handleCopySnippet = useCallback(
-    async (text: string) => {
-      if (!text) return;
-      try {
-        await bridge.hostActions.copyText(text, { silent: true });
-        showToast("已复制原生配置片段", { variant: "success" });
-      } catch {
-        showToast("复制失败，请手动选中复制", { variant: "danger" });
-      }
-    },
-    [bridge],
-  );
+  const handleCopySnippet = useCopyExtensionContent(bridge, "已复制原生配置片段");
 
   return (
     <>
-      <ExtensionMatrixShell
+      <ExtensionSectionMatrixView
         bridge={bridge}
         adapter={adapter}
         config={MCP_SHELL_CONFIG}
         active={active}
         className={className}
-        onOpenCreate={(ctx, { instances, existingIds }) => setModal({ kind: "edit", mode: "create", server: null, ctx, instances, existingIds })}
-        onOpenEdit={(server, ctx, { instances, existingIds }) => setModal({ kind: "edit", mode: "edit", server, ctx, instances, existingIds })}
-        onOpenImport={(ctx, { discovered, instances }) => setModal({ kind: "import", ctx, discovered, instances })}
-        onOpenInspect={(server, ctx, { instances, canManage }) => setModal({ kind: "preview", server, ctx, instances, canManage })}
+        onOpenCreate={openCreate}
+        onOpenEdit={openEdit}
+        onOpenImport={openImport}
+        onOpenInspect={(server, ctx, { instances, canManage }) => openInspect({ server, ctx, instances, canManage })}
       />
 
-      <McpEditModal
-        open={modal.kind === "edit"}
-        mode={modal.kind === "edit" ? modal.mode : "create"}
-        server={modal.kind === "edit" ? modal.server : null}
-        instances={modal.kind === "edit" ? modal.instances : []}
-        existingIds={modal.kind === "edit" ? modal.existingIds : new Set()}
-        onSave={handleSave}
-        onClose={closeModal}
-      />
+      <McpEditModal {...editModalCommon} server={modal.kind === "edit" ? modal.entry : null} onSave={handleSave} />
 
-      <McpImportModal
-        open={modal.kind === "import"}
-        discovered={modal.kind === "import" ? modal.discovered : []}
-        instances={modal.kind === "import" ? modal.instances : []}
-        onImport={handleImport}
-        onClose={closeModal}
-      />
+      <McpImportModal {...importModalCommon} onImport={handleImport} />
 
       <McpPreviewModal
-        open={modal.kind === "preview"}
-        server={modal.kind === "preview" ? modal.server : null}
-        instances={modal.kind === "preview" ? modal.instances : []}
-        canSync={modal.kind === "preview" ? modal.canManage : false}
+        open={modal.kind === "inspect"}
+        server={modal.kind === "inspect" ? modal.server : null}
+        instances={modal.kind === "inspect" ? modal.instances : []}
+        canSync={modal.kind === "inspect" ? modal.canManage : false}
         fetchPreview={adapter.previewMcp}
         onSync={handleSync}
         onCopy={handleCopySnippet}

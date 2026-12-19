@@ -1,4 +1,5 @@
 import { Icon, Spinner, cn } from "@elves/ui";
+import type { Ref } from "react";
 import { LogoutNavIcon } from "./ShellIcons";
 import { canShowLogoutAction, MOBILE_BOTTOM_NAV_HEIGHT_PX, type MainNavRouteId, type ShellPlatform } from "./shellModel";
 
@@ -9,6 +10,8 @@ export interface MobileBottomNavProps {
   readonly activeRoute: MainNavRouteId;
   /** 点击左侧「设置」按钮 */
   readonly onOpenSettings: () => void;
+  /** 移动端底栏设置按钮引用：用于从设置页返回后回焦设置入口（LP-0203 按 6072e9be6 恢复） */
+  readonly settingsButtonRef?: Ref<HTMLButtonElement>;
   /** 点击右侧「退出登录」按钮 */
   readonly onLogout?: () => void;
   /** 退出请求进行中（锁定宽度并防重复点击） */
@@ -28,7 +31,16 @@ export interface MobileBottomNavProps {
  * - 用户要求手机恢复旧版底部两个独立按钮；PC 网页保留菜单，Windows 仍直接打开设置。
  * - 固定左「设置」、右「退出登录」双按钮；桌面本机客户端（platform === "desktop"）绝不渲染。
  */
-export function MobileBottomNav({ platform, activeRoute, onOpenSettings, onLogout, loggingOut = false, disabled = false, className }: MobileBottomNavProps) {
+export function MobileBottomNav({
+  platform,
+  activeRoute,
+  onOpenSettings,
+  settingsButtonRef,
+  onLogout,
+  loggingOut = false,
+  disabled = false,
+  className,
+}: MobileBottomNavProps) {
   // 桌面本机客户端严禁显示退出登录与手机底部导航栏
   if (!canShowLogoutAction(platform)) {
     return null;
@@ -57,8 +69,10 @@ export function MobileBottomNav({ platform, activeRoute, onOpenSettings, onLogou
       )}
     >
       <button
+        ref={settingsButtonRef}
         type="button"
         disabled={disabled}
+        data-nav-route="settings"
         aria-current={isSettingsActive ? "page" : undefined}
         aria-label="设置"
         onClick={onOpenSettings}

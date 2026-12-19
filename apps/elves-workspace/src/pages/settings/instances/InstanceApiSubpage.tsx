@@ -283,7 +283,7 @@ function ApiConnectionFields({
   isClaude: boolean;
   form: ReturnType<typeof useInstanceApiForm>;
   busy: boolean;
-  setFieldRef: (key: string, node: HTMLInputElement | null) => void;
+  setFieldRef: (key: string, node: HTMLElement | null) => void;
 }) {
   const [keyVisible, setKeyVisible] = useState(false);
   const updateField = (field: "name" | "url" | "key" | "authMode", value: string) => {
@@ -542,9 +542,19 @@ function ApiModelsSection({
   isClaude: boolean;
   busy: boolean;
   form: ReturnType<typeof useInstanceApiForm>;
-  focusField: (key: string) => void;
-  setFieldRef: (key: string, node: HTMLInputElement | null) => void;
+  focusField: (key: string, options?: FocusOptions) => boolean;
+  setFieldRef: (key: string, node: HTMLElement | null) => void;
 }) {
+  const pendingRemoveFocusKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const key = pendingRemoveFocusKeyRef.current;
+    if (!key) return;
+    pendingRemoveFocusKeyRef.current = null;
+    if (!focusField(key, { preventScroll: true })) {
+      focusField("add-model", { preventScroll: true });
+    }
+  }, [form.draft.mappings.length, focusField]);
   const knownContextMap = useMemo(() => {
     const map = new Map<string, number>();
     for (const item of form.modelChoices) {
@@ -596,7 +606,14 @@ function ApiModelsSection({
             {isClaude ? form.draft.mappings.length : form.draft.models.length}
           </Badge>
         </div>
-        <Button variant="secondary" size="md" leadingIcon={<Icon name="plus" size="1em" />} disabled={busy} onClick={handleAddRow}>
+        <Button
+          ref={node => setFieldRef("add-model", node)}
+          variant="secondary"
+          size="md"
+          leadingIcon={<Icon name="plus" size="1em" />}
+          disabled={busy}
+          onClick={handleAddRow}
+        >
           手动添加
         </Button>
       </div>
@@ -612,8 +629,15 @@ function ApiModelsSection({
             form.setDraft(prev => ({ ...prev, mappings: prev.mappings.map((row, i) => (i === idx ? fn(row) : row)) }));
             clearModelError();
           }}
+          // 按 6072e9be6 恢复（LP-0698）：旧位置 assets/harness/features/settings/instance-api-settings.js:813-823；
+          // 删除 Claude 自定义行时清除 modelError，并将焦点恢复至下一自定义行删除按钮或「手动添加」按钮。
           onRemoveRow={idx => {
+            const fixedCount = 4;
+            const nextLen = form.draft.mappings.length - 1;
+            const remainingCustom = nextLen - fixedCount;
+            pendingRemoveFocusKeyRef.current = remainingCustom > 0 ? `remove-${Math.min(idx, nextLen - 1)}` : "add-model";
             form.setOpenComboRow(-1);
+            clearModelError();
             form.setDraft(prev => ({ ...prev, mappings: prev.mappings.filter((_, i) => i !== idx) }));
           }}
           setFieldRef={setFieldRef}
@@ -635,8 +659,11 @@ function ApiModelsSection({
             form.setOpenComboRow(-1);
             form.setDraft(prev => ({ ...prev, models: moveListItem(prev.models, from, to) }));
           }}
+          // 按 6072e9be6 恢复（LP-0699）：旧位置 assets/harness/features/settings/instance-api-settings.js:929-934；
+          // 删除 Codex 模型行时同步清除 modelError，避免删除非法行后错误提示残留。
           onRemoveRow={idx => {
             form.setOpenComboRow(-1);
+            clearModelError();
             form.setDraft(prev => ({ ...prev, models: prev.models.filter((_, i) => i !== idx) }));
           }}
           setFieldRef={setFieldRef}
@@ -658,12 +685,17 @@ export function InstanceApiSubpage(props: InstanceApiSubpageProps) {
   const isClaude = backend === "claude";
   const desktopAllowed = capabilities.desktopInstanceApiSettings === true && !readOnly;
 
-  const fieldRefs = useRef<Map<string, HTMLInputElement | null>>(new Map());
-  const setFieldRef = useCallback((key: string, node: HTMLInputElement | null) => {
+  const fieldRefs = useRef<Map<string, HTMLElement | null>>(new Map());
+  const setFieldRef = useCallback((key: string, node: HTMLElement | null) => {
     if (node) fieldRefs.current.set(key, node);
     else fieldRefs.current.delete(key);
   }, []);
-  const focusField = useCallback((key: string) => fieldRefs.current.get(key)?.focus(), []);
+  const focusField = useCallback((key: string, options?: FocusOptions): boolean => {
+    const node = fieldRefs.current.get(key);
+    if (!node) return false;
+    node.focus(options);
+    return true;
+  }, []);
 
   const form = useInstanceApiForm({ instanceId, backend, desktopAllowed, instanceAdapter, onBack, onSaved, controllerRef });
 
@@ -691,6 +723,9 @@ export function InstanceApiSubpage(props: InstanceApiSubpageProps) {
       else if (err.url) focusField("url");
       else if (err.key) focusField("key");
       else if (err.modelRowIndex >= 0 && err.modelField) focusField(`${err.modelField}-${err.modelRowIndex}`);
+      // 按 6072e9be6 恢复（LP-0699）：旧位置 assets/harness/features/settings/instance-api-settings.js:1066-1069,1098-1101；
+      // Codex 0 模型校验失败（modelRowIndex=-1）时聚焦「手动添加」按钮。
+      else if (err.model) focusField("add-model");
     });
   };
 

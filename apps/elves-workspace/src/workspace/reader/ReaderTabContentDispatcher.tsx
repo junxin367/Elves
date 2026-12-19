@@ -1,5 +1,7 @@
-import type { MouseEvent, ReactNode } from "react";
+import { cn } from "@elves/ui";
+import { type MouseEvent, type ReactNode, useLayoutEffect, useRef } from "react";
 import type { DiffSelectionQuotePayload } from "../../engines/diff";
+import { type ReaderTargetIdentity, peekWorkspaceProjectSearchCache, searchWorkspaceProjectFiles } from "../runtime/readerController";
 import { ChangesListView, DiffDetailView, FileDetailView, FilesTreeView, type ReaderCodeQuotePayload } from "./ReaderContentViews";
 import { hasDiffWrapPreference, readDiffWrapPreference, writeDiffWrapPreference } from "./changesModels";
 import {
@@ -23,6 +25,53 @@ import type {
   ReaderSubagentItem,
   ReaderTab,
 } from "./readerStore";
+
+// 按 6072e9be6 恢复（LP-0281）：PC 右侧普通标签（文件/变更/详情/列表等）切标签、折叠面板或切会话时隐藏保活不卸载，
+// 切回可见时在布局提交阶段精准恢复阅读容器 scrollTop（旧位置 assets/harness/session-tools/reader-tabs.js:506）。
+export function KeepAliveContentTabSlot({
+  scopeKey,
+  tabId,
+  scrollTop,
+  visible,
+  children,
+}: {
+  readonly scopeKey: string;
+  readonly tabId: string;
+  readonly scrollTop: number;
+  readonly visible: boolean;
+  readonly children: ReactNode;
+}) {
+  const slotRef = useRef<HTMLDivElement | null>(null);
+  const wasVisibleRef = useRef(visible);
+
+  useLayoutEffect(() => {
+    const becameVisible = visible && !wasVisibleRef.current;
+    wasVisibleRef.current = visible;
+    if (!becameVisible || scrollTop <= 0) return;
+    const host = slotRef.current;
+    if (!host) return;
+    const scrollTarget = host.querySelector<HTMLElement>('[role="tree"], [data-reader-scroll], .overflow-auto, .overflow-y-auto');
+    if (scrollTarget && scrollTarget.scrollTop !== scrollTop) {
+      scrollTarget.scrollTop = scrollTop;
+    }
+  }, [visible, scrollTop]);
+
+  return (
+    <div
+      ref={slotRef}
+      data-tab-keepalive-scope={scopeKey}
+      data-tab-keepalive-tab={tabId}
+      data-keepalive-visible={visible ? "true" : "false"}
+      hidden={!visible}
+      aria-hidden={!visible ? "true" : undefined}
+      inert={!visible}
+      // 保持隐藏保活标签几何尺寸不被 display:none 归零，避免虚拟滚动 ResizeObserver 误测 0px 导致切回时 scrollTop 漂移，同时通过 visibility/pointer-events/inert 彻底隔离可见性与焦点。
+      className={cn("min-h-0 flex-1 flex-col", visible ? "relative flex" : "pointer-events-none invisible absolute inset-0 -z-10 flex")}
+    >
+      {children}
+    </div>
+  );
+}
 
 export interface ReaderTabContentDispatcherProps {
   readonly store: ReaderStoreHook;
@@ -62,6 +111,8 @@ export interface ReaderTabContentDispatcherProps {
   readonly onToggleDir: (scopeKey: string, tab: ReaderTab, dirPath: string) => void;
   readonly onItemContextMenu: (event: MouseEvent<HTMLElement>, target: ReaderFileContextTarget) => void;
   readonly onItemHoverPrefetch: (target: ReaderFileContextTarget) => void;
+  // 按 6072e9be6 恢复（LP-0263）：旧位置 assets/harness/session-files.js:110-136 & scripts/file-mentions.test.mjs:780，透传右键按下零延迟预热回调。
+  readonly onItemImmediatePrefetch?: (target: ReaderFileContextTarget) => void;
   readonly onItemHoverCancel: () => void;
   readonly onOpenInDefaultApp?: (path: string) => void;
   readonly onOpenExternalHtml?: (path: string, previewUrl?: string) => void;
@@ -108,6 +159,7 @@ export function ReaderTabContentDispatcher({
   onToggleDir,
   onItemContextMenu,
   onItemHoverPrefetch,
+  onItemImmediatePrefetch,
   onItemHoverCancel,
   onOpenInDefaultApp,
   onOpenExternalHtml,
@@ -123,7 +175,14 @@ export function ReaderTabContentDispatcher({
   const inheritedSource = { sourceThreadId: tab.sourceThreadId, sourceProjectId: tab.sourceProjectId };
 
   switch (tab.kind) {
-    case "files":
+    case "files": {
+      const searchTarget: ReaderTargetIdentity = {
+        scopeKey,
+        threadId: scopeKey.startsWith("thread:") ? scopeKey.slice(7) : undefined,
+        projectId: scopeKey.startsWith("new:") ? scopeKey.slice(4) : undefined,
+        sourceThreadId: tab.sourceThreadId,
+        sourceProjectId: tab.sourceProjectId,
+      };
       return (
         <FilesTreeView
           tab={tab}
@@ -131,6 +190,10 @@ export function ReaderTabContentDispatcher({
           hideDetailHeader={hideDetailHeader}
           allowHtmlPreview={allowHtmlPreview}
           onFilterChange={query => store.getState().updateTab(tab.id, { filterQuery: query }, scopeKey)}
+          // 按 6072e9be6 恢复（LP-0766）：旧位置 assets/harness/session-files.js:1766-1815,2367-2382，
+          // 接入后端 POST /api/workspace/files 全项目递归搜索与同 root 缓存命中。
+          onSearchFiles={hasFilesLoader ? (query, signal) => searchWorkspaceProjectFiles(searchTarget, query, signal) : undefined}
+          peekCachedSearch={hasFilesLoader ? query => peekWorkspaceProjectSearchCache(searchTarget, query, tab.filesMeta?.root) : undefined}
           onToggleDir={dirPath => onToggleDir(scopeKey, tab, dirPath)}
           onOpenFile={(filePath, line, preferSource) =>
             onOpenFile(scopeKey, filePath, line, { ...inheritedSource, ...(preferSource ? { preferSource: true } : {}) })
@@ -138,11 +201,13 @@ export function ReaderTabContentDispatcher({
           onOpenHtmlPreview={filePath => onOpenHtmlPreview(scopeKey, filePath, inheritedSource)}
           onItemContextMenu={onItemContextMenu}
           onItemHoverPrefetch={onItemHoverPrefetch}
+          onItemImmediatePrefetch={onItemImmediatePrefetch}
           onItemHoverCancel={onItemHoverCancel}
           onRefresh={hasFilesLoader ? () => onReloadTab(scopeKey, tab, { force: true }) : undefined}
           onScrollTopChange={scrollTop => store.getState().setTabScrollTop(tab.id, scrollTop, scopeKey)}
         />
       );
+    }
     case "changes":
       return (
         <ChangesListView
@@ -153,6 +218,7 @@ export function ReaderTabContentDispatcher({
           onOpenDiff={entry => onOpenDiff(scopeKey, entry, inheritedSource)}
           onItemContextMenu={onItemContextMenu}
           onItemHoverPrefetch={onItemHoverPrefetch}
+          onItemImmediatePrefetch={onItemImmediatePrefetch}
           onItemHoverCancel={onItemHoverCancel}
           onRefresh={hasChangesLoader ? () => onReloadTab(scopeKey, tab, { force: true }) : undefined}
           onScrollTopChange={scrollTop => store.getState().setTabScrollTop(tab.id, scrollTop, scopeKey)}
@@ -217,23 +283,36 @@ export function ReaderTabContentDispatcher({
       );
     }
     case "launcher":
-      return <LauncherTabView capabilities={tab.launcherData ?? launcherCapabilities} onChooseAction={action => onLauncherAction(scopeKey, tab.id, action)} />;
-    case "subagents":
+      // 按 6072e9be6 恢复（LP-0799）：旧位置 assets/harness/task-views.js:395-434，优先消费实时 launcherCapabilities，避免被打开瞬间的静态快照覆盖。
+      return <LauncherTabView capabilities={launcherCapabilities ?? tab.launcherData} onChooseAction={action => onLauncherAction(scopeKey, tab.id, action)} />;
+    case "subagents": {
+      const subagentsThreadId = tab.sourceThreadId || (scopeKey.startsWith("thread:") ? scopeKey.slice(7) : "");
       return (
         <SubagentsListView
           tab={tab}
           // 定制要求（UIP-0359 手机连带）：移动端由 MobileReaderOverlay 独立提供整页顶栏，透传 hideDetailHeader 避免双页头与双刷新按钮叠加。
           hideDetailHeader={hideDetailHeader}
+          // 按 6072e9be6 恢复（LP-0794）：旧位置 assets/harness/subagent-views.js:248-251,400-490，透传连接、子智能体能力、可见态与会话 ID 驱动离线冻结与 owned 守卫。
+          connected={connected}
+          visible={visible}
+          subagentsEnabled={launcherCapabilities?.subagentsEnabled}
+          subagentsPending={launcherCapabilities?.subagentsPending}
+          subagentsCapabilityUnknown={launcherCapabilities?.subagentsCapabilityUnknown}
+          threadId={subagentsThreadId}
           onOpenSubagent={agent => onOpenSubagent(scopeKey, agent)}
           onRefresh={hasSubagentsLoader ? () => onReloadTab(scopeKey, tab, { force: true }) : undefined}
         />
       );
+    }
     case "records":
       return (
         <TaskRecordsListView
           tab={tab}
           // 定制要求（UIP-0363 手机连带）：移动端由 MobileReaderOverlay 独立提供整页顶栏，透传 hideDetailHeader 避免双页头与双刷新按钮叠加。
           hideDetailHeader={hideDetailHeader}
+          // 按 6072e9be6 恢复（LP-0798）：旧位置 assets/harness/task-views.js:594-642,663-670，透传 connected 与 visible 驱动断线提示与行点击 owned 守卫。
+          connected={connected}
+          visible={visible}
           onOpenTask={task => onOpenTask(scopeKey, task)}
           onRefresh={hasTaskRecordsLoader ? () => onReloadTab(scopeKey, tab, { force: true }) : undefined}
         />

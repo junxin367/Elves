@@ -51,6 +51,74 @@ function dedupAgyAskQuestionOnCompleted(turn?: any): any {
   });
 }
 
+function agyAskQuestionTitleKey(entry: any): string {
+  return JSON.stringify(
+    (Array.isArray(entry?.questionAnswers) ? entry.questionAnswers : []).map((answer: any) => String(answer?.question || "").trim()).filter(Boolean),
+  );
+}
+
+// 按 6072e9be6 恢复（LP-0236）：旧位置 assets/harness/features/conversation/live-ingest.js:89-138 & 09-claude-codex-history-models.case.mjs:4687
+// Antigravity 问答实时事件按题干双向精准去重：正序原位替换保序、反序忽略迟到 fallback、不误删不同题目。
+export function applyAgyAskQuestionDedupe(
+  items: any[],
+  item: any,
+  existingIndex = -1,
+): { readonly skipInsertFallback: boolean; readonly replacedFallbackInPlace: boolean; readonly index: number } {
+  const isAgyAskWithAnswers =
+    item?.type === "dynamicToolCall" &&
+    item?.source === "antigravity" &&
+    item?.tool === "ask_question" &&
+    Array.isArray(item.questionAnswers) &&
+    typeof item.id === "string";
+  if (!isAgyAskWithAnswers) {
+    return { skipInsertFallback: false, replacedFallbackInPlace: false, index: existingIndex };
+  }
+  const key = agyAskQuestionTitleKey(item);
+  if (key === "[]") {
+    return { skipInsertFallback: false, replacedFallbackInPlace: false, index: existingIndex };
+  }
+  if (item.id.startsWith("agy-question-reply-")) {
+    const hasNativeSameTitle = items.some(
+      (candidate: any) =>
+        candidate !== item &&
+        candidate?.type === "dynamicToolCall" &&
+        candidate?.source === "antigravity" &&
+        candidate?.tool === "ask_question" &&
+        typeof candidate.id === "string" &&
+        !candidate.id.startsWith("agy-question-reply-") &&
+        agyAskQuestionTitleKey(candidate) === key,
+    );
+    return { skipInsertFallback: hasNativeSameTitle, replacedFallbackInPlace: false, index: existingIndex };
+  }
+  let nextIndex = existingIndex;
+  let replacedFallbackInPlace = false;
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const candidate: any = items[i];
+    if (candidate === item) continue;
+    if (typeof candidate?.id === "string" && candidate.id.startsWith("agy-question-reply-") && agyAskQuestionTitleKey(candidate) === key) {
+      if (nextIndex < 0) {
+        items[i] = item;
+        replacedFallbackInPlace = true;
+      } else {
+        items.splice(i, 1);
+        if (i < nextIndex) nextIndex -= 1;
+      }
+      break;
+    }
+  }
+  return { skipInsertFallback: false, replacedFallbackInPlace, index: nextIndex };
+}
+
+export function reconcileAgyAskQuestionItems(items: any[], item: any): any[] {
+  const existingIndex = items.findIndex((entry: any) => entry?.id === item?.id);
+  const { skipInsertFallback, replacedFallbackInPlace, index } = applyAgyAskQuestionDedupe(items, item, existingIndex);
+  if (!skipInsertFallback && !replacedFallbackInPlace) {
+    if (index >= 0) items[index] = item;
+    else items.push(item);
+  }
+  return items;
+}
+
 function pendingSteeringInsertIndex(items?: any): any {
   let index: any = items.length;
   while (index > 0 && items[index - 1]?.pendingSteering === true) index -= 1;
@@ -86,55 +154,11 @@ function applyItemToTurn(store?: any, turn?: any, method?: any, params?: any): a
     previous.completedAtMs > item.completedAtMs
   )
     item = mergeItemProjection(item, previous);
-  const isAgyAskWithAnswers: any =
-    item.type === "dynamicToolCall" &&
-    item.source === "antigravity" &&
-    item.tool === "ask_question" &&
-    Array.isArray(item.questionAnswers) &&
-    typeof item.id === "string";
-  const agyQuestionKey = (entry: any) =>
-    JSON.stringify(
-      (Array.isArray(entry?.questionAnswers) ? entry.questionAnswers : []).map((answer: any) => String(answer?.question || "").trim()).filter(Boolean),
-    );
-  let skipInsertFallback: any = false;
-  if (isAgyAskWithAnswers && item.id.startsWith("agy-question-reply-")) {
-    const key: any = agyQuestionKey(item);
-    if (
-      key !== "[]" &&
-      turn.items.some(
-        (candidate: any) =>
-          candidate !== item &&
-          candidate?.type === "dynamicToolCall" &&
-          candidate?.source === "antigravity" &&
-          candidate?.tool === "ask_question" &&
-          typeof candidate.id === "string" &&
-          !candidate.id.startsWith("agy-question-reply-") &&
-          agyQuestionKey(candidate) === key,
-      )
-    )
-      skipInsertFallback = true;
-  }
+  const agyDedup = applyAgyAskQuestionDedupe(turn.items, item, index);
+  const skipInsertFallback = agyDedup.skipInsertFallback;
+  index = agyDedup.index;
   if (!skipInsertFallback) {
-    let replacedFallbackInPlace: any = false;
-    if (isAgyAskWithAnswers && !item.id.startsWith("agy-question-reply-")) {
-      const key: any = agyQuestionKey(item);
-      if (key !== "[]") {
-        for (let i: any = turn.items.length - 1; i >= 0; i--) {
-          const candidate: any = turn.items[i];
-          if (candidate === item) continue;
-          if (typeof candidate?.id === "string" && candidate.id.startsWith("agy-question-reply-") && agyQuestionKey(candidate) === key) {
-            if (index < 0) {
-              turn.items[i] = item;
-              replacedFallbackInPlace = true;
-            } else {
-              turn.items.splice(i, 1);
-              if (i < index) index--;
-            }
-            break;
-          }
-        }
-      }
-    }
+    const replacedFallbackInPlace = agyDedup.replacedFallbackInPlace;
     if (!replacedFallbackInPlace) {
       if (index < 0) {
         if (item.pendingSteering === true) {

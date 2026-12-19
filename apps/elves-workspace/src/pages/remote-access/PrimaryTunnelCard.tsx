@@ -16,8 +16,9 @@ import {
   isZrokEmail,
   isZrokToken,
   normalizeFrpConfig,
-  normalizeFrpServerAddress,
   patchFrpConfigWithAutoOrigin,
+  resolveFrpServerBlur,
+  resolvePrimaryTabChange,
   validateFixedTunnelName,
 } from "./remoteAccessModel";
 import {
@@ -52,7 +53,7 @@ export interface PrimaryTunnelCardProps {
   frpToken: string;
   loadedFrpToken: string | undefined;
   frpTokenVisible: boolean;
-  onFrpConfigChange: (next: FrpConfig, nextCustomOrigin: boolean) => void;
+  onFrpConfigChange: (next: FrpConfig, nextCustomOrigin: boolean, options?: { readonly preserveFeedback?: boolean }) => void;
   onFrpTokenChange: (nextToken: string) => void;
   onFrpTokenVisibleChange: (visible: boolean) => void;
   zrokValue: string;
@@ -68,8 +69,8 @@ export interface PrimaryTunnelCardProps {
   secondarySlot?: ReactNode;
 }
 
-// 用户要求：公网入口主链路切换器恢复线上基线的下划线 Tab + `/` 分隔符（不采用 Segmented 胶囊框），
-// 固定按 frp / zrok 顺序展示（frp 在前、zrok 在后），支持 ArrowLeft / ArrowRight / Home / End 键盘导航；查看表单不改变运行中主链路。
+// 用户要求：公网入口主链路面包屑固定按 frp / zrok 顺序展示（frp 在前、zrok 在后）；（LP-0659 按 6072e9be6 恢复）
+// 恢复线上基线的下划线 Tab + `/` 分隔符（不采用 Segmented 胶囊框），支持 ArrowLeft / ArrowRight / Home / End 键盘导航；查看表单不改变运行中主链路。
 const PRIMARY_PROVIDER_TABS: ReadonlyArray<{
   value: PrimaryProvider;
   label: string;
@@ -97,7 +98,9 @@ function PrimaryProviderTabs({ value, disabled, onChange }: { value: PrimaryProv
     event.preventDefault();
     const target = PRIMARY_PROVIDER_TABS[nextIndex];
     if (!target) return;
-    onChange(target.value);
+    // 按 6072e9be6 恢复（LP-0659）：旧位置 assets/harness/features/remote-access.js:436-457
+    const decision = resolvePrimaryTabChange(value, target.value, disabled);
+    if (decision.changed) onChange(decision.next);
     buttonRefs.current[nextIndex]?.focus();
   };
 
@@ -123,7 +126,10 @@ function PrimaryProviderTabs({ value, disabled, onChange }: { value: PrimaryProv
               tabIndex={selected ? 0 : -1}
               disabled={disabled}
               title={tab.title}
-              onClick={() => onChange(tab.value)}
+              onClick={() => {
+                const decision = resolvePrimaryTabChange(value, tab.value, disabled);
+                if (decision.changed) onChange(decision.next);
+              }}
               onKeyDown={event => handleKeyDown(event, index)}
               className={cn(
                 // 按 v0.1.3 基线还原（UIP-0055 / UIP-0056）：主链路标签按钮行高为 normal，移除 Tailwind transition 覆盖以沿用 motion-overlays.css 的 background-color/border-color/opacity 0.15s ease。
@@ -158,7 +164,7 @@ interface FrpTunnelPanelProps {
   frpTokenVisible: boolean;
   primaryPending: boolean;
   computedOrigin: string;
-  onFrpConfigChange: (next: FrpConfig, nextCustomOrigin: boolean) => void;
+  onFrpConfigChange: (next: FrpConfig, nextCustomOrigin: boolean, options?: { readonly preserveFeedback?: boolean }) => void;
   onFrpTokenChange: (nextToken: string) => void;
   onFrpTokenVisibleChange: (visible: boolean) => void;
   onCopyText: (value: string, scope: "primary" | "status") => void;
@@ -205,9 +211,10 @@ function FrpTunnelPanel({
               onFrpConfigChange(patchFrpConfigWithAutoOrigin(frpConfig, { serverAddr: event.target.value }, customPublicOrigin), customPublicOrigin);
             }}
             onBlur={() => {
-              const normalized = normalizeFrpServerAddress(frpConfig.serverAddr);
-              if (normalized !== frpConfig.serverAddr) {
-                onFrpConfigChange(patchFrpConfigWithAutoOrigin(frpConfig, { serverAddr: normalized }, customPublicOrigin), customPublicOrigin);
+              // 按 6072e9be6 恢复（LP-0660）：旧位置 assets/harness/features/remote-access.js:619-626
+              const blurResult = resolveFrpServerBlur(frpConfig);
+              if (blurResult.changed) {
+                onFrpConfigChange(blurResult.nextConfig, customPublicOrigin, { preserveFeedback: true });
               }
             }}
           />

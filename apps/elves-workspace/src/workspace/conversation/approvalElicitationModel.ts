@@ -1,6 +1,9 @@
 // 审批 / 提问三态停靠与 MCP Elicitation JSON Schema 动态表单校验纯 TS 模型（零 DOM/React 依赖）。
 // 对齐 assets/harness/features/elicitation-form.js 与 docs/product-standards/core/product-behavior.md。
 
+import { type ApprovalMcpToolPresentation, type ApprovalNativeDialogInfo, validateElicitationStringFormat } from "./approvalDialogHelpers";
+export * from "./approvalDialogHelpers";
+
 /* ---------- 1. 审批 / 提问三态停靠模型（ApprovalDock） ---------- */
 
 // 用户要求（docs/product-standards/core/product-behavior.md 第 124-131 行）：
@@ -10,8 +13,13 @@
 export const APPROVAL_DOCK_COLLAPSED_HEIGHT_PX = 38;
 export const APPROVAL_DOCK_MOBILE_ACTION_HEIGHT_PX = 34;
 export const APPROVAL_DOCK_MOBILE_BREAKPOINT_PX = 760;
+// 用户要求（2026-12-07 / OPT-023）多题问答点击当前题目选项后，从最后一次点击起计时 3 秒自动进入下一题；
+// 重复点击或切换/增删多选项会重置计时，取消至未选、滚动选项区、进入自由输入、手动翻题/收起或到达末题时取消计时。（LP-0442 按 6072e9be6 恢复）
 export const QUESTION_AUTO_ADVANCE_MS = 3000;
 export const QUESTION_SEGMENT_MAX_COUNT = 6;
+// 按 6072e9be6 恢复（LP-0108）：旧位置 assets/harness/features/approval-deck.js & protocol/session/session-lifecycle-hooks.ts:417
+// 页面挂起、切后台或生命周期显式调用 cancelAllQuestionAutoAdvance() 时通过此事件立即取消全部活跃问答卡的 3 秒自动跳题计时。
+export const QUESTION_AUTO_ADVANCE_CANCEL_EVENT = "elves:cancel-question-auto-advance";
 
 export type ApprovalDockMode = "card" | "composer-focus" | "manual-collapse";
 export type ApprovalDockEvent = "composer-focus" | "composer-blur-outside" | "escape" | "composer-submitted" | "manual-collapse" | "expand";
@@ -33,13 +41,16 @@ export interface ApprovalNativeOption {
 
 export interface ApprovalRequestItem {
   readonly id: string;
-  readonly kind: "command" | "file" | "mcp" | "plan" | "permission";
+  readonly kind: "command" | "file" | "mcp" | "plan" | "permission" | "native_dialog" | "unknown";
+  readonly method?: string;
   readonly title: string;
   readonly description?: string;
   readonly reason?: string;
   readonly command?: string;
   readonly cwd?: string;
   readonly planMarkdown?: string;
+  readonly nativeDialog?: ApprovalNativeDialogInfo;
+  readonly mcpToolApproval?: ApprovalMcpToolPresentation;
   readonly riskLevel?: "normal" | "high";
   readonly allowAlways?: boolean;
   readonly availableDecisions?: readonly string[];
@@ -67,6 +78,8 @@ export interface QuestionFieldItem {
   readonly required?: boolean;
   readonly multiSelect?: boolean;
   readonly allowCustomInput?: boolean;
+  /** 按 6072e9be6 恢复（LP-0458）：旧位置 assets/harness/features/approvals.js:646，区分 Antigravity optionsOnly 边界提示 */
+  readonly optionsOnly?: boolean;
   readonly isSecret?: boolean;
   readonly options?: readonly QuestionOptionItem[];
 }
@@ -78,6 +91,16 @@ export interface QuestionRequestItem {
   readonly questions: readonly QuestionFieldItem[];
   /** 是否为 Codex 异步提问（remote/requestUserInputAsync）：对齐旧版默认预选首项且不展示 header 徽章 */
   readonly isAsync?: boolean;
+  /** 按 6072e9be6 恢复（LP-0458）：旧位置 assets/harness/features/approvals.js:567,661，全题 optionsOnly 时左侧按钮文案为「取消」 */
+  readonly allOptionsOnly?: boolean;
+  /** 按 6072e9be6 恢复（LP-0452）：旧位置 assets/harness/features/approvals.js:52,132-191，异步问答提交态（pending/unknown） */
+  readonly submissionState?: "pending" | "unknown";
+  /** 按 6072e9be6 恢复（LP-0452）：旧位置 assets/harness/features/approvals.js:134,190，异步问答本地回执是否为跳过 */
+  readonly receiptSkip?: boolean;
+  /** 按 6072e9be6 恢复（LP-0452）：旧位置 assets/harness/features/approvals.js:135，存在本地回执时展示「查回执 / 已人工确认」 */
+  readonly hasLocalReceipt?: boolean;
+  /** 按 6072e9be6 恢复（LP-0460）：旧位置 assets/harness/features/approvals.js:381,776-780，Claude 原生提问已提交确认中 */
+  readonly nativeQuestionSubmitted?: boolean;
   readonly allowSkip?: boolean;
   readonly allowCancel?: boolean;
   readonly allowDeny?: boolean;
@@ -92,6 +115,14 @@ export function resolveQuestionFieldPrompt(field: QuestionFieldItem | null | und
   const prompt = typeof field.prompt === "string" ? field.prompt.trim() : "";
   if (prompt) return prompt;
   return typeof field.question === "string" ? field.question.trim() : "";
+}
+
+/** 按 6072e9be6 恢复（LP-0453）：旧位置 assets/harness/features/approvals.js:201，Codex 异步问答默认标题为「Codex 需要你回答」。 */
+export function resolveQuestionCardTitle(request: QuestionRequestItem | null | undefined): string {
+  if (!request) return "";
+  const raw = typeof request.title === "string" ? request.title.trim() : "";
+  if (raw) return raw;
+  return request.isAsync === true ? "Codex 需要你回答" : "";
 }
 
 /* ---------- 2. MCP Elicitation JSON Schema 动态表单模型 ---------- */
@@ -164,6 +195,9 @@ export interface ElicitationRequestItem {
   readonly id: string;
   /** 上游协议方法名（默认 mcpServer/elicitation/request；AGY nativeForm 保留 item/tool/requestUserInput） */
   readonly method?: string;
+  readonly mode?: string;
+  /** 按 6072e9be6 恢复（LP-0460）：旧位置 assets/harness/features/approvals.js:741-770，无 requestedSchema 的 form/openai/form 走原始 JSON 回答模式 */
+  readonly rawJsonMode?: boolean;
   readonly title?: string;
   readonly message?: string;
   readonly serverName?: string;
@@ -214,17 +248,6 @@ export interface ActiveDockLayerResolution {
   readonly activeRequestId: string | null;
   /** 提问或 Elicitation 表单覆盖审批层时恒为 true，严格不叠加额外高度 */
   readonly overlaysWithoutExtraHeight: boolean;
-}
-
-const AGY_PLACEHOLDER_INTROS = new Set(["the agent has a question.", "the agent has a question", "agent has a question."]);
-
-/** 过滤 Antigravity 通用英文占位导语，避免在卡片顶部占据无效空行。 */
-export function sanitizeQuestionIntro(intro: string | null | undefined): string {
-  const trimmed = typeof intro === "string" ? intro.trim() : "";
-  if (!trimmed) return "";
-  if (AGY_PLACEHOLDER_INTROS.has(trimmed.toLowerCase())) return "";
-  if (/^The agent has (?:a|\d+) questions?\.?$|^The agent has questions\.?$/i.test(trimmed)) return "";
-  return trimmed;
 }
 
 /**
@@ -595,32 +618,6 @@ export function buildInitialElicitationDraft(fields: readonly ElicitationFieldSp
   return draft;
 }
 
-function validateStringFormat(value: string, format: string | undefined): string | null {
-  if (!format || !value) return null;
-  const lower = format.toLowerCase();
-  if (lower === "email") {
-    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/u.test(value) ? null : "请输入有效的邮箱地址";
-  }
-  if (lower === "uri" || lower === "url") {
-    try {
-      const parsed = new URL(value);
-      return parsed.protocol === "http:" || parsed.protocol === "https:" ? null : "请输入以 http:// 或 https:// 开头的链接";
-    } catch {
-      return "请输入有效的链接地址";
-    }
-  }
-  if (lower === "date") {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return "请输入 YYYY-MM-DD 格式日期";
-    const parsed = Date.parse(`${value}T00:00:00Z`);
-    return Number.isFinite(parsed) ? null : "日期无效";
-  }
-  if (lower === "date-time") {
-    const parsed = Date.parse(value);
-    return Number.isFinite(parsed) ? null : "请输入有效的 ISO 日期时间";
-  }
-  return null;
-}
-
 /**
  * 校验并序列化 MCP Elicitation 表单草稿（对齐 elicitation-form.js::elicitationContent）：
  * - 严格按 JSON Schema 校验必填、数字/整数、范围、字符长度（按 Unicode 码点计数）、枚举、多选上下限、format 与 pattern；
@@ -643,7 +640,10 @@ export function validateElicitationDraft(
     }
   };
 
-  const readDraft = (id: string): unknown => (draft instanceof Map ? draft.get(id) : (draft as Readonly<Record<string, unknown>>)[id]);
+  // 按 6072e9be6 恢复（LP-0098）：旧位置 assets/harness/features/elicitation-form.js:473-520 & 09-claude-codex-history-models.case.mjs:4610-4658
+  // 普通对象草稿须经 Object.hasOwn 读取以防 __proto__ 误读原型；允许 schema 显式声明的空字符串选项与无 minLength 必填空文本。
+  const readDraft = (id: string): unknown =>
+    draft instanceof Map ? draft.get(id) : Object.hasOwn(draft, id) ? (draft as Readonly<Record<string, unknown>>)[id] : undefined;
 
   for (const field of fields) {
     let value = readDraft(field.id);
@@ -651,7 +651,6 @@ export function validateElicitationDraft(
       value === undefined ||
       value === null ||
       (typeof value === "string" && !value.trim() && (field.kind === "number" || field.kind === "integer" || (field.kind === "string" && !field.required))) ||
-      (typeof value === "string" && value.length === 0 && field.kind === "singleSelect") ||
       (Array.isArray(value) && value.length === 0 && !field.required);
 
     if (isEmpty) {
@@ -661,7 +660,7 @@ export function validateElicitationDraft(
 
     const optionValues = (field.options ?? []).map(o => o.value);
     if (field.kind === "multiSelect") {
-      if (!Array.isArray(value) || new Set(value).size !== value.length || value.some(item => !optionValues.includes(String(item)))) {
+      if (!Array.isArray(value) || new Set(value).size !== value.length || value.some(item => typeof item !== "string" || !optionValues.includes(item))) {
         recordError(field.id, `请检查「${field.question}」的选项`);
         continue;
       }
@@ -696,10 +695,6 @@ export function validateElicitationDraft(
         recordError(field.id, `请检查「${field.question}」的回答`);
         continue;
       }
-      if (field.required && !value.trim()) {
-        recordError(field.id, `请回答：${field.question}`);
-        continue;
-      }
       if (field.kind === "singleSelect" && !optionValues.includes(value)) {
         recordError(field.id, `「${field.question}」选项不在允许范围内`);
         continue;
@@ -709,7 +704,7 @@ export function validateElicitationDraft(
         recordError(field.id, `「${field.question}」文本长度超出限制`);
         continue;
       }
-      const formatError = validateStringFormat(value, field.format);
+      const formatError = validateElicitationStringFormat(value, field.format);
       if (formatError) {
         recordError(field.id, formatError);
         continue;

@@ -13,7 +13,7 @@ import {
   readClipboardText,
   serializeRichSkillSelection,
 } from "../lib/clipboard";
-import { Icon } from "../primitives/Icon";
+import { Icon, type IconName } from "../primitives/Icon";
 import { showToast } from "../primitives/Toast";
 import { ContextMenu, type ContextMenuItem, type ContextMenuPoint } from "./ContextMenu";
 import { COMPACT_CONTEXT_MENU_MIN_WIDTH, type ContextShortcuts, platformContextShortcuts, shouldYieldToNativeTouchMenu } from "./contextMenuUtils";
@@ -68,6 +68,8 @@ export interface TextContextPasteHookResult {
 
 export interface TextContextQuoteAction {
   label?: string;
+  // 按 6072e9be6 恢复（LP-0830）：旧位置 assets/harness/ui/text-context-menu.js:507，允许引用动作指定图标键（默认 quote）。
+  icon?: IconName;
   action: () => void | Promise<void>;
 }
 
@@ -689,7 +691,7 @@ export function installTextContextMenu({
               {
                 id: "quote",
                 label: quoteAction.label || "引用到输入框",
-                icon: <Icon name="quote" size="1em" />,
+                icon: <Icon name={quoteAction.icon || "quote"} size="1em" />,
                 onSelect: () => {
                   void quoteAction.action();
                 },

@@ -227,11 +227,31 @@ function McpKeyValueTable({
   onToggleVis: (uid: number) => void;
   onRemove: (uid: number) => void;
 }) {
+  // 按 6072e9be6 恢复（LP-0714）：旧位置 assets/harness/features/settings/mcp-modals.js:344-354,384-394
+  const pendingFocusLastRef = useRef(false);
+  const keyInputRefs = useRef<Map<number, HTMLInputElement>>(new Map());
+
+  useEffect(() => {
+    if (!pendingFocusLastRef.current || rows.length === 0) return;
+    pendingFocusLastRef.current = false;
+    const lastUid = rows[rows.length - 1]?.uid;
+    if (lastUid != null) keyInputRefs.current.get(lastUid)?.focus();
+  }, [rows]);
+
   return (
     <div className="flex flex-col gap-2">
       <div className="flex items-center justify-between gap-2">
         <span className={cn("font-medium text-fg", FS_SM)}>{label}</span>
-        <Button variant="secondary" size="sm" leadingIcon={<Icon name="plus" size="1em" />} disabled={disabled} onClick={onAdd}>
+        <Button
+          variant="secondary"
+          size="sm"
+          leadingIcon={<Icon name="plus" size="1em" />}
+          disabled={disabled}
+          onClick={() => {
+            pendingFocusLastRef.current = true;
+            onAdd();
+          }}
+        >
           {addLabel}
         </Button>
       </div>
@@ -243,6 +263,10 @@ function McpKeyValueTable({
               className="grid grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)_auto_auto] items-center gap-1.5 max-[560px]:grid-cols-[minmax(0,1fr)_auto_auto]"
             >
               <Input
+                ref={node => {
+                  if (node) keyInputRefs.current.set(row.uid, node);
+                  else keyInputRefs.current.delete(row.uid);
+                }}
                 size="sm"
                 className="font-mono"
                 spellCheck={false}
@@ -485,6 +509,8 @@ export function McpEditModal({ open, mode, server = null, instances, existingIds
   const idInputRef = useRef<HTMLInputElement | null>(null);
   const cmdInputRef = useRef<HTMLInputElement | null>(null);
   const urlInputRef = useRef<HTMLInputElement | null>(null);
+  const formBodyRef = useRef<HTMLDivElement | null>(null);
+  const formErrorRef = useRef<HTMLDivElement | null>(null);
   const pendingEditFocusRef = useRef(false);
   const uidRef = useRef(1);
   const nextUid = () => {
@@ -494,6 +520,7 @@ export function McpEditModal({ open, mode, server = null, instances, existingIds
   const [form, setForm] = useState<McpFormState>(() => buildInitialMcpForm(false, null, [], nextUid));
   const [initialSig, setInitialSig] = useState("");
   const [errors, setErrors] = useState(EMPTY_ERRORS);
+  const [validationFailSeq, setValidationFailSeq] = useState(0);
   const [saving, setSaving] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
 
@@ -504,9 +531,25 @@ export function McpEditModal({ open, mode, server = null, instances, existingIds
     setForm(init);
     setInitialSig(mcpFormSignature(init));
     setErrors(EMPTY_ERRORS);
+    setValidationFailSeq(0);
     setSaving(false);
     setConfirmDiscard(false);
   }, [instances, isEdit, open, server]);
+
+  // 按 6072e9be6 恢复（LP-0689）：旧位置 assets/harness/features/settings/extension-modals-common.js:213-244；
+  // 校验失败时自动聚焦首个 [aria-invalid="true"] 输入框；无非法输入框（如仅 env/header 校验失败）时将错误节点滚入视口。
+  useEffect(() => {
+    if (!open || validationFailSeq === 0) return;
+    const bodyEl = formBodyRef.current;
+    if (!bodyEl) return;
+    const firstInvalid = bodyEl.querySelector<HTMLElement>('[aria-invalid="true"]');
+    if (firstInvalid) firstInvalid.focus();
+    else bodyEl.querySelector<HTMLElement>('[role="alert"]')?.scrollIntoView?.({ block: "nearest" });
+  }, [open, validationFailSeq]);
+
+  useEffect(() => {
+    if (open && errors.form) formErrorRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [errors.form, open]);
 
   useEffect(() => {
     if (!open || !isEdit || !pendingEditFocusRef.current) return;
@@ -543,6 +586,7 @@ export function McpEditModal({ open, mode, server = null, instances, existingIds
     const check = validateMcpDraft(draft, { mode: isEdit ? "update" : "create", existingIds });
     if (!check.valid) {
       setErrors({ ...check.errors, form: "" });
+      setValidationFailSeq(seq => seq + 1);
       return;
     }
     setSaving(true);
@@ -551,7 +595,8 @@ export function McpEditModal({ open, mode, server = null, instances, existingIds
       await onSave({ mode: isEdit ? "edit" : "create", draft });
       onClose();
     } catch (err) {
-      setErrors(p => ({ ...p, form: err instanceof Error && err.message ? err.message : "保存失败，请重试" }));
+      const msg = err instanceof Error ? err.message.trim() : "";
+      setErrors(p => ({ ...p, form: msg && msg !== "请求 /api/settings/mcp 失败" ? msg : "保存失败，请核对后重试" }));
     } finally {
       setSaving(false);
     }
@@ -595,7 +640,7 @@ export function McpEditModal({ open, mode, server = null, instances, existingIds
           </>
         }
       >
-        <div className="flex flex-col gap-3">
+        <div ref={formBodyRef} className="flex flex-col gap-3">
           <ModalFieldSlot label="服务名称（ID）" required hint={isEdit ? "服务名称不可修改" : "仅支持字母、数字及 - _ . @"} error={errors.id} reserveError>
             <Input
               ref={idInputRef}
@@ -672,7 +717,7 @@ export function McpEditModal({ open, mode, server = null, instances, existingIds
             />
           ) : null}
           {errors.form ? (
-            <div role="alert" className={ERR_TEXT}>
+            <div ref={formErrorRef} role="alert" className={ERR_TEXT}>
               {errors.form}
             </div>
           ) : null}
@@ -873,6 +918,13 @@ export function McpImportModal({ open, discovered, instances, onImport, onClose 
   const [chosenSources, setChosenSources] = useState<Record<string, string>>({});
   const [importing, setImporting] = useState(false);
   const [error, setError] = useState("");
+  const importErrorRef = useRef<HTMLDivElement | null>(null);
+
+  // 按 6072e9be6 恢复（LP-0690）：旧位置 assets/harness/features/settings/extension-modals-common.js:325；
+  // 导入失败后将错误节点滚入视口。
+  useEffect(() => {
+    if (open && error) importErrorRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [error, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -892,7 +944,8 @@ export function McpImportModal({ open, discovered, instances, onImport, onClose 
       );
       onClose();
     } catch (err) {
-      setError(err instanceof Error && err.message ? err.message : "导入失败，请重新读取后重试");
+      const msg = err instanceof Error ? err.message.trim() : "";
+      setError(msg && msg !== "请求 /api/settings/mcp 失败" ? msg : "导入失败，请重新读取后重试");
     } finally {
       setImporting(false);
     }
@@ -914,15 +967,21 @@ export function McpImportModal({ open, discovered, instances, onImport, onClose 
       footer={
         <div className="flex w-full items-center justify-between gap-2">
           <span className={cn("text-muted tabular-nums", FS_XS)}>{items.length > 0 ? `已选择 ${selectedIds.size} / ${items.length} 项` : ""}</span>
+          {/* 按 6072e9be6 恢复（LP-0690）：旧位置 assets/harness/features/settings/extension-modals-common.js:300-348；
+              splitFooter 模式下关闭按钮固定为「关闭」，主按钮始终渲染（空列表或 0 选中禁用）且文案保持「导入所选」。 */}
           <div className="flex items-center gap-2">
             <Button variant="secondary" size="md" disabled={importing} onClick={onClose}>
-              取消
+              关闭
             </Button>
-            {items.length > 0 ? (
-              <Button variant="primary" size="md" loading={importing} disabled={selectedIds.size === 0} onClick={() => void handleConfirm()}>
-                {importing ? "正在导入" : `导入所选（${selectedIds.size}）`}
-              </Button>
-            ) : null}
+            <Button
+              variant="primary"
+              size="md"
+              loading={importing}
+              disabled={items.length === 0 || selectedIds.size === 0}
+              onClick={() => void handleConfirm()}
+            >
+              {importing ? "正在导入" : "导入所选"}
+            </Button>
           </div>
         </div>
       }
@@ -952,7 +1011,7 @@ export function McpImportModal({ open, discovered, instances, onImport, onClose 
             />
           ))}
           {error ? (
-            <div role="alert" className={ERR_TEXT}>
+            <div ref={importErrorRef} role="alert" className={ERR_TEXT}>
               {error}
             </div>
           ) : null}
@@ -984,6 +1043,10 @@ export function McpPreviewModal({ open, server, instances, canSync, fetchPreview
   const [diffs, setDiffs] = useState<readonly McpInstanceDiff[]>([]);
   const [syncing, setSyncing] = useState(false);
   const [syncError, setSyncError] = useState("");
+  const diffHostRef = useRef<HTMLDivElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const syncErrorRef = useRef<HTMLDivElement | null>(null);
+  const pendingFocusCloseRef = useRef(false);
 
   const hasWsl = useMemo(() => instances.some(i => i.isWsl), [instances]);
   const serverId = server?.id ?? "";
@@ -995,7 +1058,18 @@ export function McpPreviewModal({ open, server, instances, canSync, fetchPreview
     setDiffs(server.instanceDiffs ?? []);
     setSyncing(false);
     setSyncError("");
+    pendingFocusCloseRef.current = false;
   }, [open, server]);
+
+  useEffect(() => {
+    if (!pendingFocusCloseRef.current || syncing || diffs.length > 0) return;
+    pendingFocusCloseRef.current = false;
+    closeBtnRef.current?.focus();
+  }, [syncing, diffs.length]);
+
+  useEffect(() => {
+    if (syncError) syncErrorRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [syncError]);
 
   useEffect(() => {
     if (!open || !serverId) return;
@@ -1017,15 +1091,22 @@ export function McpPreviewModal({ open, server, instances, canSync, fetchPreview
 
   const snippet = previews ? (tab === "codex" ? previews.codexToml : tab === "claude" ? previews.claudeJson : previews.antigravityJson) || "" : "";
 
+  // 按 6072e9be6 恢复（LP-0715）：旧位置 assets/harness/features/settings/mcp-modals.js:640-690
   const handleSync = async () => {
     if (!server || !onSync || syncing) return;
+    const hadSyncFocus = typeof document !== "undefined" && Boolean(diffHostRef.current?.contains(document.activeElement));
     setSyncing(true);
     setSyncError("");
     try {
       const updated = await onSync(server);
-      setDiffs(updated?.instanceDiffs ?? []);
+      const nextDiffs = updated?.instanceDiffs ?? [];
+      if (nextDiffs.length === 0 && (hadSyncFocus || (typeof document !== "undefined" && Boolean(diffHostRef.current?.contains(document.activeElement))))) {
+        pendingFocusCloseRef.current = true;
+      }
+      setDiffs(nextDiffs);
     } catch (err) {
-      setSyncError(err instanceof Error && err.message ? err.message : "同步失败，请重试");
+      const msg = err instanceof Error ? err.message.trim() : "";
+      setSyncError(msg && msg !== "请求 /api/settings/mcp 失败" ? msg : "同步失败，请重新读取核对后重试");
     } finally {
       setSyncing(false);
     }
@@ -1054,7 +1135,7 @@ export function McpPreviewModal({ open, server, instances, canSync, fetchPreview
           >
             复制片段
           </Button>
-          <Button variant="primary" size="md" disabled={syncing} onClick={onClose}>
+          <Button ref={closeBtnRef} variant="primary" size="md" disabled={syncing} onClick={onClose}>
             关闭
           </Button>
         </div>
@@ -1079,24 +1160,6 @@ export function McpPreviewModal({ open, server, instances, canSync, fetchPreview
             </label>
           ) : null}
         </div>
-        {diffs.length > 0 ? (
-          <McpInstanceDiffsCallout
-            diffs={diffs}
-            instances={instances}
-            action={
-              canSync && onSync ? (
-                <Button variant="secondary" size="sm" loading={syncing} onClick={() => void handleSync()}>
-                  同步到全部已开启实例
-                </Button>
-              ) : null
-            }
-          />
-        ) : null}
-        {syncError ? (
-          <div role="alert" className={ERR_TEXT}>
-            {syncError}
-          </div>
-        ) : null}
         <pre
           className={cn(
             "m-0 max-h-[340px] overflow-auto rounded-[var(--radius-control,8px)] border border-line bg-composer/60 p-3 font-mono leading-[1.5] text-fg select-text whitespace-pre-wrap break-all",
@@ -1105,6 +1168,28 @@ export function McpPreviewModal({ open, server, instances, canSync, fetchPreview
         >
           {loading ? "正在生成原生映射预览…" : loadError || snippet || "（无内容）"}
         </pre>
+        {/* 按 6072e9be6 恢复（LP-0715）：差异块置于代码预览下方并附统一仓库覆盖说明，同步清空后焦点回收到关闭按钮 */}
+        {diffs.length > 0 ? (
+          <div ref={diffHostRef}>
+            <McpInstanceDiffsCallout
+              diffs={diffs}
+              instances={instances}
+              note="所有实例共用统一仓库配置；同步后将用上方原生映射覆盖上述已开启的在线实例。"
+              action={
+                canSync && onSync ? (
+                  <Button variant="secondary" size="sm" loading={syncing} onClick={() => void handleSync()}>
+                    同步到全部已开启实例
+                  </Button>
+                ) : null
+              }
+            />
+          </div>
+        ) : null}
+        {syncError ? (
+          <div ref={syncErrorRef} role="alert" className={ERR_TEXT}>
+            {syncError}
+          </div>
+        ) : null}
       </div>
     </ContainerDialog>
   );

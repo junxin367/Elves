@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { connectionRttDescription } from "../../protocol/session/connection-state";
 import { InstanceBackendIcon } from "./ShellIcons";
 import {
+  OPEN_IN_INSTANCE_CLI_IDS,
   OPEN_IN_SUBMENU_WIDTH,
   canShowWorkspaceOpenIn,
   computeOpenInMenuPosition,
@@ -55,7 +56,10 @@ export interface WorkspaceOpenInState {
   /** File Explorer 原生 PNG 兜底图标（由会话状态提供）。 */
   explorerIconFallback?: string | null;
   /** 拉取最新 Open in 列表（用于下拉打开与启动前复核）；可返回列表或含 root 的结果对象。 */
-  onFetchTargets?: (signal?: AbortSignal) => Promise<readonly OpenInTargetItem[] | { readonly root?: string; readonly targets: readonly OpenInTargetItem[] }>;
+  onFetchTargets?: (
+    signal?: AbortSignal,
+    options?: { readonly force?: boolean },
+  ) => Promise<readonly OpenInTargetItem[] | { readonly root?: string; readonly targets: readonly OpenInTargetItem[] }>;
   /** 触发打开指定应用；若返回 { ok, warning, error, preferredTarget } 将按基线静默忽略前台未确认 warning。 */
   onOpenTarget?: (
     target: OpenInTargetItem,
@@ -123,7 +127,26 @@ export interface RelatedSessionHeaderState {
   modelLabel?: string;
   effortLabel?: string;
   readOnly?: boolean;
+  /** 按 6072e9be6 恢复（LP-0681）：退出期间置禁用态防止重复触发返回。 */
+  backPending?: boolean;
+  /** 按 6072e9be6 恢复（LP-0681）：从挂起的手机子智能体列表进入时返回无障碍文案切为「返回子智能体列表」。 */
+  returnsToSubagentList?: boolean;
+  /** 可选自定义返回无障碍文案。 */
+  backAriaLabel?: string;
+  /** 仅显式开启时展示顶栏只读徽章（默认按 related.js:186-188 在整页顶栏隐藏）。 */
+  showReadonlyBadge?: boolean;
   onBack?: () => void;
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0681）：旧位置 assets/harness/features/session/related.js:180-185。
+ * 区分从挂起子智能体列表进入（返回子智能体列表）与主会话进入/直达 URL（返回主会话）。
+ */
+export function resolveRelatedSessionBackAriaLabel(state: Pick<RelatedSessionHeaderState, "kind" | "returnsToSubagentList" | "backAriaLabel">): string {
+  if (typeof state.backAriaLabel === "string" && state.backAriaLabel.trim()) {
+    return state.backAriaLabel.trim();
+  }
+  return state.kind === "subagent" && state.returnsToSubagentList === true ? "返回子智能体列表" : "返回主会话";
 }
 
 /**
@@ -369,11 +392,17 @@ function readStoredOpenInPreference(scope: string, root: string): string | null 
   }
 }
 
-function writeStoredOpenInPreference(scope: string, root: string, targetId: string): void {
-  if (!root || !targetId || typeof window === "undefined") return;
+// 按 6072e9be6 恢复（LP-0676）：旧位置 assets/harness/features/session/open-in.js:317-321，
+// 保存首选打开方式失败时不得用空 catch 吞错，必须提示「应用启动请求已提交，但首选打开方式未能保存。」。
+export function persistWorkspaceOpenInPreference(scope: string, root: string, targetId: string, onNoticeError?: (message: string) => void): boolean {
+  if (!root || !targetId || typeof window === "undefined") return false;
   try {
     window.localStorage.setItem(openInPreferenceStorageKey(scope, root), targetId);
-  } catch {}
+    return true;
+  } catch {
+    onNoticeError?.("应用启动请求已提交，但首选打开方式未能保存。");
+    return false;
+  }
 }
 
 /**
@@ -387,10 +416,17 @@ export function WorkspaceOpenInControl({ state, className }: { state: WorkspaceO
   const [fetchLoading, setFetchLoading] = useState(false);
   const [fetchError, setFetchError] = useState<string | null>(null);
   const [preferredId, setPreferredId] = useState<string | null>(state.preferredTargetId ?? null);
-  const [pendingCliDialog, setPendingCliDialog] = useState<{ readonly target: OpenInTargetItem; readonly title: string; readonly message: string } | null>(
-    null,
-  );
+  const [pendingCliDialog, setPendingCliDialog] = useState<{
+    readonly target: OpenInTargetItem;
+    readonly title: string;
+    readonly message: string;
+    readonly contextKey: string;
+    readonly authScope: string;
+  } | null>(null);
   const [releasingCli, setReleasingCli] = useState(false);
+  const [opening, setOpening] = useState(false);
+  const openingRef = useRef(false);
+  const activeFetchAbortRef = useRef<AbortController | null>(null);
   const groupRef = useRef<HTMLDivElement | null>(null);
   const [menuPos, setMenuPos] = useState<{ left: number; top: number } | null>(null);
   const authScope = state.authScope || "local";
@@ -424,16 +460,38 @@ export function WorkspaceOpenInControl({ state, className }: { state: WorkspaceO
   }, [activeRoot, authScope, state.preferredTargetId]);
 
   const threadContextKey = effectiveThread ? `${effectiveThread.id}::${effectiveThread.cwd ?? ""}::${effectiveThread.instanceId ?? ""}` : "";
+  const latestIdentityRef = useRef({ threadContextKey, authScope, visible });
+  latestIdentityRef.current = { threadContextKey, authScope, visible };
+
+  // 按 6072e9be6 恢复（LP-0196）：会话、授权域或可见能力变化时立即关闭过期的 CLI 占用确认弹窗。
+  useEffect(() => {
+    setPendingCliDialog(prev => (prev && (prev.contextKey !== threadContextKey || prev.authScope !== authScope || !visible) ? null : prev));
+  }, [authScope, threadContextKey, visible]);
+
+  const cancelActiveFetch = useCallback(() => {
+    activeFetchAbortRef.current?.abort();
+    activeFetchAbortRef.current = null;
+  }, []);
 
   const loadTargetsNow = useCallback(
-    async (signal?: AbortSignal): Promise<readonly OpenInTargetItem[] | null> => {
+    async (
+      signal?: AbortSignal,
+      opts?: { readonly force?: boolean; readonly notifyError?: boolean; readonly rethrow?: boolean },
+    ): Promise<{ readonly root: string; readonly targets: readonly OpenInTargetItem[] } | null> => {
       const fetcher = fetchTargetsRef.current;
-      if (!fetcher) return state.targets ?? null;
+      if (!fetcher) return state.targets ? { root: effectiveThread?.cwd || "", targets: state.targets } : null;
+      cancelActiveFetch();
+      const ownController = typeof AbortController === "function" ? new AbortController() : null;
+      activeFetchAbortRef.current = ownController;
+      const onExternalAbort = () => ownController?.abort();
+      if (signal?.aborted) ownController?.abort();
+      else signal?.addEventListener?.("abort", onExternalAbort, { once: true });
+      const effectiveSignal = ownController?.signal ?? signal;
       setFetchLoading(true);
       setFetchError(null);
       try {
-        const res = await Promise.resolve(fetcher(signal));
-        if (signal?.aborted) return null;
+        const res = await Promise.resolve(fetcher(effectiveSignal, opts));
+        if (effectiveSignal?.aborted) return null;
         const normalized = Array.isArray(res)
           ? { root: effectiveThread?.cwd || "", targets: res }
           : res && typeof res === "object" && Array.isArray((res as { targets?: unknown }).targets)
@@ -443,16 +501,26 @@ export function WorkspaceOpenInControl({ state, className }: { state: WorkspaceO
         if (normalized.root && state.preferredTargetId === undefined) {
           setPreferredId(readStoredOpenInPreference(authScope, normalized.root));
         }
-        return normalized.targets;
+        return normalized;
       } catch (err) {
-        if (signal?.aborted) return null;
-        setFetchError(err instanceof Error ? err.message : "加载应用列表失败");
+        if (effectiveSignal?.aborted || (err instanceof Error && err.name === "AbortError")) return null;
+        const msg = err instanceof Error && err.message.trim() ? err.message.trim() : "无法读取工作区应用";
+        setFetchError(msg);
+        // 按 6072e9be6 恢复（LP-0677）：旧位置 assets/harness/features/session/open-in.js:488-494，主动展开菜单/重试失败时弹出 toast。
+        if (opts?.notifyError) {
+          state.onNoticeError?.(msg);
+        }
+        if (opts?.rethrow) throw new Error(msg);
         return null;
       } finally {
-        if (!signal?.aborted) setFetchLoading(false);
+        signal?.removeEventListener?.("abort", onExternalAbort);
+        if (ownController && activeFetchAbortRef.current === ownController) {
+          activeFetchAbortRef.current = null;
+        }
+        if (!effectiveSignal?.aborted) setFetchLoading(false);
       }
     },
-    [authScope, effectiveThread?.cwd, state.preferredTargetId, state.targets],
+    [authScope, cancelActiveFetch, effectiveThread?.cwd, state, state.preferredTargetId, state.targets],
   );
 
   // 当宿主仅传 onFetchTargets 而未预传 targets 时，按会话上下文静默预拉可用打开目标；加载中保留上次可用图标避免切换会话时按钮闪隐。
@@ -514,6 +582,26 @@ export function WorkspaceOpenInControl({ state, className }: { state: WorkspaceO
     return () => window.removeEventListener("resize", handleResize);
   }, [menuOpen, syncLeftAlignedPosition]);
 
+  // 按 6072e9be6 恢复（LP-0677）：旧位置 assets/harness/features/session/open-in.js:543-552，
+  // 监听 window.blur 自动关菜单，监听 document.visibilitychange 在页面隐藏时关菜单并取消在途应用列表读取。
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof document === "undefined") return;
+    const handleBlur = () => setMenuOpen(false);
+    const handleVisibility = () => {
+      if (document.hidden) {
+        setMenuOpen(false);
+        cancelActiveFetch();
+      }
+    };
+    window.addEventListener("blur", handleBlur);
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      window.removeEventListener("blur", handleBlur);
+      document.removeEventListener("visibilitychange", handleVisibility);
+      cancelActiveFetch();
+    };
+  }, [cancelActiveFetch]);
+
   const executeOpenTarget = useCallback(
     async (target: OpenInTargetItem, releaseElvesOwnership = false) => {
       try {
@@ -525,51 +613,133 @@ export function WorkspaceOpenInControl({ state, className }: { state: WorkspaceO
             return;
           }
           const nextPref = normalized.preferredTarget || target.target;
+          const openedRoot =
+            typeof (res as { root?: unknown }).root === "string" && (res as { root: string }).root ? (res as { root: string }).root : activeRoot;
           setPreferredId(nextPref);
-          if (activeRoot) writeStoredOpenInPreference(authScope, activeRoot, nextPref);
+          if (openedRoot) persistWorkspaceOpenInPreference(authScope, openedRoot, nextPref, state.onNoticeError);
         } else {
           setPreferredId(target.target);
-          if (activeRoot) writeStoredOpenInPreference(authScope, activeRoot, target.target);
+          if (activeRoot) persistWorkspaceOpenInPreference(authScope, activeRoot, target.target, state.onNoticeError);
         }
       } catch (error) {
-        const msg = error instanceof Error ? error.message : String(error || "无法打开工作区");
+        const msg = error instanceof Error && error.message.trim() ? error.message.trim() : String(error || "无法打开工作区");
         state.onNoticeError?.(msg);
       }
     },
     [activeRoot, authScope, state],
   );
 
+  // 按 6072e9be6 恢复（LP-0196 / LP-0677）：旧位置 assets/harness/features/session/open-in.js:496-516,797-808；
+  // 点击首选主按钮或菜单任一应用前均设 opening 防连点并强刷最新可用列表，复核上下文与目标可用性后再裁决或派发。
   const handleActivateTarget = useCallback(
-    (target: OpenInTargetItem) => {
+    async (target: OpenInTargetItem | null) => {
+      if (openingRef.current) return;
+      const startContextKey = threadContextKey;
+      const startAuthScope = authScope;
+      const isStillSameContext = () =>
+        latestIdentityRef.current.visible &&
+        latestIdentityRef.current.threadContextKey === startContextKey &&
+        latestIdentityRef.current.authScope === startAuthScope;
+      if (!isStillSameContext()) return;
+
+      openingRef.current = true;
+      setOpening(true);
       setMenuOpen(false);
-      const decision = resolveOpenInCliOccupancyDecision({
-        targetId: target.target,
-        targetLabel: target.label,
-        occupancy: target.occupancy,
-        externalWriter: effectiveThread?.externalWriter ?? null,
-        elvesOwnsSession: state.elvesOwnsSession,
-        sessionRunning: Boolean(effectiveThread?.running || effectiveThread?.hasActiveTurn || effectiveThread?.status === "running"),
-      });
-      if (decision.kind === "blocked_external" || decision.kind === "blocked_running") {
-        state.onNoticeError?.(decision.message);
-        return;
+      try {
+        let latestTargets: readonly OpenInTargetItem[] = filteredTargets;
+        let latestRoot = activeRoot;
+        if (fetchTargetsRef.current) {
+          const fresh = await loadTargetsNow(undefined, { force: true, rethrow: true });
+          if (!isStillSameContext() || !fresh) return;
+          latestRoot = fresh.root || latestRoot;
+          latestTargets = filterOpenInTargetsForInstance(fresh.targets, {
+            backend: effectiveThread?.backend,
+            instanceId: effectiveThread?.instanceId,
+            wslDistribution: effectiveThread?.wslDistribution,
+          });
+        }
+
+        let effectiveTarget: OpenInTargetItem | null = null;
+        if (target) {
+          effectiveTarget = latestTargets.find(item => item.target === target.target) ?? null;
+          if (!effectiveTarget) {
+            state.onNoticeError?.("该应用已不可用，请重新选择打开方式。");
+            return;
+          }
+        } else {
+          const storedPref =
+            state.preferredTargetId !== undefined ? state.preferredTargetId : latestRoot ? readStoredOpenInPreference(authScope, latestRoot) : preferredId;
+          effectiveTarget =
+            (storedPref ? latestTargets.find(item => item.target === storedPref) : null) ??
+            latestTargets.find(item => item.preferred || item.isDefault) ??
+            latestTargets[0] ??
+            null;
+          if (!effectiveTarget) {
+            state.onNoticeError?.("未找到可用的打开方式，请重新选择应用。");
+            return;
+          }
+        }
+
+        const decision = resolveOpenInCliOccupancyDecision({
+          targetId: effectiveTarget.target,
+          targetLabel: effectiveTarget.label,
+          occupancy: effectiveTarget.occupancy,
+          externalWriter: effectiveThread?.externalWriter ?? null,
+          elvesOwnsSession: state.elvesOwnsSession,
+          sessionRunning: Boolean(effectiveThread?.running || effectiveThread?.hasActiveTurn || effectiveThread?.status === "running"),
+        });
+        if (decision.kind === "blocked_external" || decision.kind === "blocked_running") {
+          state.onNoticeError?.(decision.message);
+          return;
+        }
+        if (decision.kind === "confirm_release") {
+          setPendingCliDialog({
+            target: effectiveTarget,
+            title: decision.title,
+            message: decision.message,
+            contextKey: startContextKey,
+            authScope: startAuthScope,
+          });
+          return;
+        }
+        await executeOpenTarget(effectiveTarget, false);
+      } catch (error) {
+        if (isStillSameContext() && !(error instanceof Error && error.name === "AbortError")) {
+          const msg = error instanceof Error && error.message.trim() ? error.message.trim() : "无法打开工作区";
+          state.onNoticeError?.(msg);
+        }
+      } finally {
+        openingRef.current = false;
+        setOpening(false);
       }
-      if (decision.kind === "confirm_release") {
-        setPendingCliDialog({ target, title: decision.title, message: decision.message });
-        return;
-      }
-      void executeOpenTarget(target, false);
     },
-    [effectiveThread?.externalWriter, effectiveThread?.hasActiveTurn, effectiveThread?.running, effectiveThread?.status, executeOpenTarget, state],
+    [
+      activeRoot,
+      authScope,
+      effectiveThread?.backend,
+      effectiveThread?.externalWriter,
+      effectiveThread?.hasActiveTurn,
+      effectiveThread?.instanceId,
+      effectiveThread?.running,
+      effectiveThread?.status,
+      effectiveThread?.wslDistribution,
+      executeOpenTarget,
+      filteredTargets,
+      loadTargetsNow,
+      preferredId,
+      state,
+      threadContextKey,
+    ],
   );
 
   const handleToggleMenu = useCallback(
     (nextOpen: boolean) => {
+      if (nextOpen && openingRef.current) return;
       setMenuOpen(nextOpen);
       if (nextOpen) {
         syncLeftAlignedPosition();
         if (fetchTargetsRef.current) {
-          void loadTargetsNow();
+          void loadTargetsNow(undefined, { force: true, notifyError: true });
         }
       }
     },
@@ -580,6 +750,10 @@ export function WorkspaceOpenInControl({ state, className }: { state: WorkspaceO
   // 切换会话加载中或加载失败时保持按钮可见，允许用户打开下拉重试，避免切会话先隐后显闪动。
   if (!visible) return null;
   if (filteredTargets.length === 0 && !fetchLoading && !fetchError) return null;
+
+  // 用户要求去掉弹出菜单顶部的 Open in 描述：只展示应用列表，保留按钮的无障碍名称。（LP-0677 按 6072e9be6 恢复）
+  const primaryAriaLabel = primaryTarget?.label ? `用 ${primaryTarget.label} 打开工作区` : "用首选应用打开工作区";
+  const primaryTitle = primaryTarget?.label ? primaryAriaLabel : fetchError || primaryAriaLabel;
 
   const menuItems: PopoverMenuItem[] =
     filteredTargets.length > 0
@@ -598,7 +772,7 @@ export function WorkspaceOpenInControl({ state, className }: { state: WorkspaceO
                 id: "open-in-retry",
                 label: "重新加载应用列表",
                 icon: <Icon name="refresh" className="size-[1em] text-muted" />,
-                onSelect: () => void loadTargetsNow(),
+                onSelect: () => void loadTargetsNow(undefined, { force: true, notifyError: true }),
               },
             ]
           : [{ id: "open-in-empty", label: "未检测到可用应用", disabled: true }];
@@ -617,15 +791,17 @@ export function WorkspaceOpenInControl({ state, className }: { state: WorkspaceO
           className,
         )}
       >
-        <Tooltip content={primaryTarget ? `在 ${primaryTarget.label} 中打开` : "打开方式"} delay={300}>
+        <Tooltip content={primaryTitle} delay={300}>
           <button
             type="button"
             data-action="open-in-primary"
-            aria-label={primaryTarget ? `在 ${primaryTarget.label} 中打开` : "打开方式"}
-            disabled={!primaryTarget && fetchLoading}
+            title={primaryTitle}
+            aria-label={primaryAriaLabel}
+            aria-busy={opening ? "true" : "false"}
+            disabled={opening || (!primaryTarget && fetchLoading)}
             onClick={() => {
-              if (primaryTarget) handleActivateTarget(primaryTarget);
-              else handleToggleMenu(true);
+              if (primaryTarget) return handleActivateTarget(null);
+              handleToggleMenu(true);
             }}
             className="workspace-open-in-primary elves-focus-ring inline-grid h-[26px] w-[30px] shrink-0 cursor-pointer place-items-center border-0 bg-transparent p-0 text-inherit transition-colors hover:enabled:bg-[color-mix(in_oklab,var(--text)_10%,transparent)] disabled:cursor-not-allowed disabled:opacity-50"
           >
@@ -658,7 +834,8 @@ export function WorkspaceOpenInControl({ state, className }: { state: WorkspaceO
               aria-label="选择打开方式"
               aria-haspopup="menu"
               aria-expanded={menuOpen}
-              className="workspace-open-in-arrow elves-focus-ring inline-grid h-[26px] w-[14px] shrink-0 cursor-pointer place-items-center border-0 border-l border-[color-mix(in_srgb,var(--line)_48%,transparent)] bg-transparent p-0 text-inherit transition-colors hover:enabled:bg-[color-mix(in_oklab,var(--text)_10%,transparent)]"
+              disabled={opening}
+              className="workspace-open-in-arrow elves-focus-ring inline-grid h-[26px] w-[14px] shrink-0 cursor-pointer place-items-center border-0 border-l border-[color-mix(in_srgb,var(--line)_48%,transparent)] bg-transparent p-0 text-inherit transition-colors hover:enabled:bg-[color-mix(in_oklab,var(--text)_10%,transparent)] disabled:cursor-not-allowed disabled:opacity-50"
             >
               {/* 对齐 6072e9be6 features.css:555-557：Open in 下拉箭头固定 10px 并按 2.24 补偿描边，展开时旋转 180°。 */}
               <Icon
@@ -684,9 +861,18 @@ export function WorkspaceOpenInControl({ state, className }: { state: WorkspaceO
         confirmLoading={releasingCli}
         onConfirm={async () => {
           if (!pendingCliDialog) return;
+          const dialog = pendingCliDialog;
+          if (
+            !latestIdentityRef.current.visible ||
+            latestIdentityRef.current.threadContextKey !== dialog.contextKey ||
+            latestIdentityRef.current.authScope !== dialog.authScope
+          ) {
+            setPendingCliDialog(null);
+            return;
+          }
           setReleasingCli(true);
           try {
-            await executeOpenTarget(pendingCliDialog.target, true);
+            await executeOpenTarget(dialog.target, true);
             setPendingCliDialog(null);
           } finally {
             setReleasingCli(false);
@@ -900,8 +1086,10 @@ export function WorkspaceSessionToolsTrigger({
 /**
  * 关联会话整页顶栏附加元素（侧边会话 / 只读子智能体）。
  * 用户要求（UI-004）：可见名称与无障碍/悬停文案统一称“思考深度”，不混用旧称。
+ * 按 6072e9be6 恢复（LP-0681）：旧位置 assets/harness/features/session/related.js:176-188。
  */
 export function RelatedSessionHeaderExtras({ state }: { state: RelatedSessionHeaderState }) {
+  const backAriaLabel = resolveRelatedSessionBackAriaLabel(state);
   return (
     <div data-slot="related-session-header-extras" className="flex shrink-0 items-center gap-1.5">
       {state.modelLabel || state.effortLabel ? (
@@ -915,7 +1103,8 @@ export function RelatedSessionHeaderExtras({ state }: { state: RelatedSessionHea
           {state.effortLabel ? <span className="text-muted">· 思考深度 {state.effortLabel}</span> : null}
         </span>
       ) : null}
-      {state.kind === "subagent" || state.readOnly ? (
+      {/* 手机/Android 整页关联子代理保留原顶栏与返回按钮，隐藏只读徽章（PC 右侧只读子代理徽章由同文档 ConversationPane 元信息条渲染）。（LP-0681 按 6072e9be6 恢复） */}
+      {state.showReadonlyBadge === true && (state.kind === "subagent" || state.readOnly) ? (
         <span
           id="related-session-readonly-badge"
           className="inline-flex h-6 items-center rounded-[6px] border border-line bg-side px-2 text-[length:var(--menu-description-font-size,11px)] text-muted"
@@ -929,6 +1118,8 @@ export function RelatedSessionHeaderExtras({ state }: { state: RelatedSessionHea
           type="button"
           variant="ghost"
           size="sm"
+          disabled={Boolean(state.backPending)}
+          aria-label={backAriaLabel}
           onClick={state.onBack}
           className="h-7 px-2 text-[length:var(--control-font-size-sm,12px)]"
         >

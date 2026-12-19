@@ -47,7 +47,18 @@ interface BackdropPressState {
   blockNextOutsidePress: boolean;
 }
 
-function createBackdropDismissGuard(): BackdropDismissGuard {
+// 按 6072e9be6 恢复（LP-0807）：旧位置 assets/harness/ui/dialog.js:106-107
+export function hasActiveMenuPopup(root: Pick<Document, "querySelector"> | null = typeof document !== "undefined" ? document : null): boolean {
+  if (!root || typeof root.querySelector !== "function") return false;
+  return Boolean(
+    root.querySelector(
+      '#active-popup:not(.ui-menu-closing), .ui-popup:not(.ui-menu-closing), .elves-menu-popup:not([data-ending-style]):not(.ui-menu-closing):not([aria-hidden="true"])',
+    ),
+  );
+}
+
+export function createBackdropDismissGuard(options?: { hasOpenPopup?: () => boolean }): BackdropDismissGuard {
+  const checkOpenPopup = options?.hasOpenPopup ?? hasActiveMenuPopup;
   const state: BackdropPressState = {
     activePointers: new Set<number>(),
     primaryPointerId: null,
@@ -73,8 +84,8 @@ function createBackdropDismissGuard(): BackdropDismissGuard {
       const isDirectBackdrop = event.target === event.currentTarget;
       const isPrimaryButton = event.pointerType !== "mouse" || event.button === 0;
 
-      if (state.activePointers.size > 1 || !isDirectBackdrop || !isPrimaryButton) {
-        // 多点触控、非左键或按压起点位于弹窗内容区内：污染本次手势并拦截后续 outside-press 关闭
+      if (state.activePointers.size > 1 || !isDirectBackdrop || !isPrimaryButton || checkOpenPopup()) {
+        // 多点触控、非左键、子浮层展开或按压起点位于弹窗内容区内：污染本次手势并拦截后续 outside-press 关闭
         state.tainted = true;
         state.startedOnBackdrop = false;
         state.blockNextOutsidePress = true;
@@ -109,7 +120,7 @@ function createBackdropDismissGuard(): BackdropDismissGuard {
     handleBackdropPointerUp(event) {
       state.activePointers.delete(event.pointerId);
       const isDirectBackdrop = event.target === event.currentTarget;
-      if (!state.startedOnBackdrop || state.tainted || !isDirectBackdrop) {
+      if (!state.startedOnBackdrop || state.tainted || !isDirectBackdrop || checkOpenPopup()) {
         state.blockNextOutsidePress = true;
       } else if (state.primaryPointerId === null || event.pointerId === state.primaryPointerId) {
         const dx = event.clientX - state.startX;
@@ -173,7 +184,7 @@ function createBackdropDismissGuard(): BackdropDismissGuard {
     },
 
     shouldCancelOutsidePress() {
-      const shouldCancel = state.tainted || state.blockNextOutsidePress || state.activePointers.size > 0;
+      const shouldCancel = state.tainted || state.blockNextOutsidePress || state.activePointers.size > 0 || checkOpenPopup();
       state.blockNextOutsidePress = false;
       state.tainted = false;
       return shouldCancel;
@@ -663,7 +674,7 @@ export interface ContainerDialogProps {
   closeLabel?: string;
   /** 关闭按钮图标变体：默认 "default"（0 0 16 16）；"baseline" 复用 v0.1.3 基线 24×24 线性关闭图标（UIP-0292） */
   closeIconVariant?: DialogCloseIconVariant;
-  /** 含表单或未保存内容时建议传 false 禁用遮罩点击关闭（DESIGN.md 第 87 条） */
+  /** 是否允许点击遮罩关闭，默认 false（表单类弹窗防止误触丢失编辑内容）；只读弹窗可显式传 true（DESIGN.md 第 87 条） */
   closeOnBackdropClick?: boolean;
   initialFocus?: BaseDialog.Popup.Props["initialFocus"];
   finalFocus?: BaseDialog.Popup.Props["finalFocus"];
@@ -685,7 +696,8 @@ export function ContainerDialog({
   showCloseButton = true,
   closeLabel = "关闭",
   closeIconVariant = "default",
-  closeOnBackdropClick = true,
+  // 按 6072e9be6 恢复（LP-0807）：旧位置 assets/harness/ui/dialog.js:172,187（默认禁用点击遮罩关闭）
+  closeOnBackdropClick = false,
   initialFocus,
   finalFocus,
   actionsRef,

@@ -1,6 +1,6 @@
 import { StateBlock, TooltipProvider, cn } from "@elves/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useOverlayStore } from "../../stores/index";
+import { useOverlayStore, useSessionStore } from "../../stores/index";
 import { ConversationNamingSection } from "./agents/ConversationNamingSection";
 import { InstructionsSection } from "./agents/InstructionsSection";
 import { PermissionsSection } from "./agents/PermissionsSection";
@@ -77,6 +77,28 @@ function isReducedMotionPreferred(): boolean {
   } catch {
     return false;
   }
+}
+
+function resolveReadyNamingTarget(namingId: string, adapters: WorkspaceSettingsAdapters): { id: string; backend: "codex" | "claude" } | null {
+  if (!namingId) return null;
+  const cachedEnv = typeof adapters.instance.peekEnvironments === "function" ? adapters.instance.peekEnvironments() : null;
+  if (cachedEnv) {
+    const found = cachedEnv.instances.find(
+      item =>
+        item.id === namingId &&
+        item.installed &&
+        item.ready &&
+        !item.error &&
+        item.backend !== "antigravity" &&
+        !(item.backend === "claude" && item.connectionMode !== "api"),
+    );
+    return found && (found.backend === "codex" || found.backend === "claude") ? { id: found.id, backend: found.backend } : null;
+  }
+  const storeInstances = useSessionStore.getState().instances;
+  const found = storeInstances.find(
+    item => item.id === namingId && item.connected === true && item.backend !== "antigravity" && !(item.backend === "claude" && item.connectionMode !== "api"),
+  );
+  return found && (found.backend === "codex" || found.backend === "claude") ? { id: found.id, backend: found.backend } : null;
 }
 
 function shouldYieldEscapeToTarget(target: EventTarget | null): boolean {
@@ -175,14 +197,19 @@ function useSettingsBackTransition({
     if (leavingRef.current) return;
     // 滑出动画作用于宿主 SettingsStage（[data-settings-overlay][data-settings-mobile="true"]，规则见 workspace-app.css）；桌面端无该节点直接返回。
     const screen = rootRef.current?.closest?.('[data-settings-overlay][data-settings-mobile="true"]') as HTMLElement | null;
+    // 数值框失焦时保存有效值；主动切页时先失焦，再卸载设置，不能吞掉最后一次编辑。（LP-0203 按 6072e9be6 恢复）
+    const activeContainer = screen ?? rootRef.current;
+    if (typeof document !== "undefined" && activeContainer && activeContainer.contains(document.activeElement)) {
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (activeEl && typeof activeEl.blur === "function") {
+        activeEl.blur();
+      }
+    }
     if (!screen || isReducedMotionPreferred()) {
-      onBack?.();
+      if (typeof onBack === "function") onBack();
       return;
     }
     leavingRef.current = true;
-    if (typeof document !== "undefined" && screen.contains(document.activeElement)) {
-      (document.activeElement as HTMLElement | null)?.blur?.();
-    }
     onBeforeBack?.();
     screen.dataset.settingsLeaving = "true";
     screen.inert = true;
@@ -291,6 +318,7 @@ export function SettingsPage({
   const rootRef = useRef<HTMLDivElement | null>(null);
   const contentScrollRef = useRef<HTMLDivElement | null>(null);
   const apiSubpageControllerRef = useRef<InstanceApiSubpageHandle | null>(null);
+  const preloadedInstanceScopeRef = useRef<string | null>(null);
 
   const navContext = useMemo<SettingsNavigationContext>(
     () => ({
@@ -321,8 +349,23 @@ export function SettingsPage({
       setReadOnly(bridge.platform.readOnly());
     };
     syncPlatformState();
-    return bridge.sharedSettings.subscribe(syncPlatformState);
-  }, [bridge, fromLogin]);
+    return bridge.sharedSettings.subscribe(change => {
+      syncPlatformState();
+      // 按 6072e9be6 恢复（LP-0700）：未挂载权限/指令子页时外部实例变更同样须将缓存标为 blocked 并中止在途请求。
+      adapters.config.handleSharedSettingsChange?.(change);
+    });
+  }, [adapters.config, bridge, fromLogin]);
+
+  // 用户要求可行时提前准备实例设置；只预读本次当前实例，点击实例页时复用缓存或同一请求，不扫描其他 CLI。（LP-0438 按 6072e9be6 恢复）
+  useEffect(() => {
+    if (fromLogin || !connected) return;
+    const scope = bridge.platform.authorizationScope();
+    if (preloadedInstanceScopeRef.current === scope) return;
+    const targetInstance = selectedInstanceId || readRememberedSettingsInstance(scope);
+    if (!targetInstance) return;
+    preloadedInstanceScopeRef.current = scope;
+    void adapters.instance.readInstanceSettings(targetInstance, "general", { background: true }).catch(() => {});
+  }, [adapters.instance, bridge.platform, connected, fromLogin, selectedInstanceId]);
 
   useEffect(() => {
     if (!onRegisterLeaveGuard) return;
@@ -358,11 +401,16 @@ export function SettingsPage({
     [apiSubpageHeader, commitPageChange, currentPage, guardApiSubpageLeave],
   );
 
-  // 用户要求可提前准备的设置按操作意图预读：只在导航悬停或聚焦时准备目标，不因打开设置扫描全部 CLI；
+  // 用户要求可提前准备的设置按操作意图预读：只在导航悬停或聚焦时准备目标，不因打开设置扫描全部 CLI。（LP-0437 按 6072e9be6 恢复）
   // 预读会话实例时只预读本次当前记住的单个实例，点击实例页时复用缓存或同一请求，不扫描其他 CLI。
   const preloadPageOnIntent = useCallback(
     (pageId: SettingsPageId) => {
       if (fromLogin || !bridge.platform.isConnected()) return;
+      const authScope = bridge.platform.authorizationScope();
+      const sharedSnap = bridge.sharedSettings.getSnapshot();
+      // 按 6072e9be6 恢复（LP-0437）：旧位置 assets/harness/features/appearance/dialog.js:1597-1630；
+      // 预读前校验共享设置 scope 与当前授权 scope 一致，且 naming 分支并行预读命名默认值与已配置命名实例模型目录。
+      if (!authScope || sharedSnap.scope !== authScope) return;
       if (pageId === "mcp") {
         if (bridge.platform.capabilities.unifiedMcp !== false) void adapters.extension.preloadMcpMatrix().catch(() => {});
         return;
@@ -371,7 +419,7 @@ export function SettingsPage({
         if (bridge.platform.capabilities.unifiedSkills !== false) void adapters.extension.preloadSkillsMatrix().catch(() => {});
         return;
       }
-      const targetInstance = selectedInstanceId || readRememberedSettingsInstance(bridge.platform.authorizationScope());
+      const targetInstance = selectedInstanceId || readRememberedSettingsInstance(authScope);
       if (pageId === "instances" && targetInstance) {
         void adapters.instance.readInstanceSettings(targetInstance, "general", { background: true }).catch(() => {});
       } else if (pageId === "permissions" && targetInstance) {
@@ -379,7 +427,26 @@ export function SettingsPage({
       } else if (pageId === "instructions" && targetInstance) {
         void adapters.config.readInstructions(targetInstance, { background: true }).catch(() => {});
       } else if (pageId === "naming" && bridge.platform.capabilities.conversationNamingMessages !== false) {
-        void adapters.shared.readConversationNamingDefaults(undefined, { background: true }).catch(() => {});
+        const namingConfig = sharedSnap.settings.conversationNaming;
+        const namingId =
+          namingConfig &&
+          typeof namingConfig === "object" &&
+          !Array.isArray(namingConfig) &&
+          typeof (namingConfig as Record<string, unknown>).instanceId === "string"
+            ? String((namingConfig as Record<string, unknown>).instanceId).trim()
+            : "";
+        const namingTarget = namingId ? resolveReadyNamingTarget(namingId, adapters) : null;
+        void Promise.all([
+          adapters.shared.readConversationNamingDefaults(undefined, { background: true }),
+          namingTarget
+            ? adapters.shared.readInstanceModels({
+                instanceId: namingTarget.id,
+                backend: namingTarget.backend,
+                includeAvailable: true,
+                background: true,
+              })
+            : Promise.resolve(null),
+        ]).catch(() => {});
       }
     },
     [adapters, bridge, fromLogin, selectedInstanceId],

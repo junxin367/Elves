@@ -98,10 +98,19 @@ export function enrichTurnTranscriptEvents(turn?: any, eventsMap: any = readMain
     );
   const pending: any = [];
   let initialCompaction: any = null;
+  const isAfterClaudeAfterTurnCompaction = (list: readonly any[], index: number): boolean =>
+    index > 0 &&
+    list
+      .slice(0, index)
+      .some((candidate: any, candidateIndex: number) => candidate?.backend === "claude" && compactionAfterTurn(candidate, list, candidateIndex));
   const events: any = [...(eventsMap?.values?.() || [])].filter((entry: any) => entry.turnId === turn.id);
   const eventIds = new Set<any>(events.map((entry: any) => entry.item.id));
-  for (const item of items) {
-    if (item.type === "modelChanged" && !eventIds.has(item.id)) events.push({ item, beforeItemId: item.beforeItemId || null });
+  for (let itemIndex = 0; itemIndex < items.length; itemIndex++) {
+    const item = items[itemIndex];
+    // 位于 Claude afterTurn 压缩之后的无 beforeItemId modelChanged 属于压缩后续接事件，不得重排至 userMessage 之前（须留原位归入 afterTurnEvents）。
+    if (item.type === "modelChanged" && !eventIds.has(item.id) && (item.beforeItemId || !isAfterClaudeAfterTurnCompaction(items, itemIndex))) {
+      events.push({ item, beforeItemId: item.beforeItemId || null });
+    }
   }
   const beforeInput = () => {
     let index: any = items.findIndex((item: any) => item.type === "userMessage");
@@ -116,8 +125,8 @@ export function enrichTurnTranscriptEvents(turn?: any, eventsMap: any = readMain
         entry.item.type === "contextCompaction" || entry.item.type === "goalCompleted"
           ? mergeItemProjection(items[existing], entry.item)
           : { ...items[existing], ...entry.item };
-      // Claude 同一轮中途换配置时保留原生请求位置，不能把后半轮的变化提前到用户问题之前。
-      if (item.type !== "modelChanged" || item.remoteInlineEvent) {
+      // Claude 同一轮中途换配置或位于 afterTurn 压缩之后的无锚点变更保留原生位置，不能把后半轮/压缩后的变化提前到用户问题之前。
+      if (item.type !== "modelChanged" || item.remoteInlineEvent || (!entry.beforeItemId && isAfterClaudeAfterTurnCompaction(items, existing))) {
         items[existing] = item;
         continue;
       }
@@ -131,7 +140,7 @@ export function enrichTurnTranscriptEvents(turn?: any, eventsMap: any = readMain
       const entry: any = pending[index];
       const insertion: any = entry.beforeItemId
         ? items.findIndex((item: any) => item.id === entry.beforeItemId)
-        : entry.item.type === "modelChanged" && !entry.item.remoteInlineEvent
+        : entry.item.type === "modelChanged" && !entry.item.remoteInlineEvent && !isAfterClaudeAfterTurnCompaction(items, items.length)
           ? beforeInput()
           : items.length;
       if (insertion < 0) {
@@ -144,7 +153,10 @@ export function enrichTurnTranscriptEvents(turn?: any, eventsMap: any = readMain
     }
     if (inserted) continue;
     for (const entry of pending.splice(0)) {
-      const insertion: any = ["modelChanged", "modelRerouted"].includes(entry.item.type) && !entry.item.remoteInlineEvent ? beforeInput() : items.length;
+      const insertion: any =
+        ["modelChanged", "modelRerouted"].includes(entry.item.type) && !entry.item.remoteInlineEvent && !isAfterClaudeAfterTurnCompaction(items, items.length)
+          ? beforeInput()
+          : items.length;
       items.splice(insertion, 0, entry.item);
     }
   }

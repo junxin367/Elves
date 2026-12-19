@@ -1,12 +1,14 @@
 import { cn } from "@elves/ui";
-import { type KeyboardEvent, type RefObject, useLayoutEffect, useRef } from "react";
+import { type KeyboardEvent, type RefObject, useEffect, useLayoutEffect, useRef } from "react";
 import { GoalStatusBar, ScheduledMessagesListBar } from "./ComposerAuxBars";
 import { ExternalOwnershipBanner, NewChatCreationBar, PendingReceiptsBanner, SideExpiredBanner } from "./ComposerBanners";
 import { buildAttachmentsFromBrowserFiles } from "./conversationModel";
 import type { PromptComposerProps, PromptEditorBridge } from "./promptComposerTypes";
+import { consumePromptInputMeta } from "./prosemirrorPromptBridge";
 
 const PROMPT_EDITOR_MIN_HEIGHT_PX = 80;
 const PROMPT_EDITOR_MAX_HEIGHT_PX = 180;
+const COMPACT_EXPAND_TIMEOUT_MS = 280;
 
 // 按 v0.1.3 基线还原（UIP-0191、UIP-0110）：ProseMirror 直接挂载在 div#prompt 上并运行时维护 ProseMirror / is-empty / goal-only 类名；
 // React 侧 className 必须保持静态常量，紧凑态与禁用态改由 data-compact / aria-disabled 属性驱动，防止状态变化时覆写 className 抹除占位文案与排版规则（桌面与手机共用）。
@@ -67,26 +69,209 @@ export function ComposerTopBanners({ props, isDisabled }: { readonly props: Prom
   );
 }
 
-/** 对齐 6072e9be6 prompt-editor.js::resizeEditorInput：80px 起步动态增高至 180px，超限才出现纵向滚动条并自动滚底跟随。 */
-function syncPromptEditorHeight(el: HTMLElement | null, compactForDock: boolean): void {
-  if (!el) return;
+export interface PromptEditorSizingElement {
+  isConnected?: boolean;
+  _approvalTransitioning?: boolean;
+  scrollHeight: number;
+  scrollTop: number;
+  offsetHeight?: number;
+  value?: string;
+  selectionStart?: number | null;
+  selectionEnd?: number | null;
+  style: { height: string; overflowY: string };
+  contains?: (node: Node | null) => boolean;
+  getBoundingClientRect?: () => { readonly height: number };
+  addEventListener?: (type: string, listener: (event: TransitionEvent) => void) => void;
+  removeEventListener?: (type: string, listener: (event: TransitionEvent) => void) => void;
+}
+
+export interface SyncPromptEditorHeightOptions {
+  readonly followEnd?: boolean;
+  readonly text?: string;
+  readonly isFocused?: boolean;
+  readonly selectionAtEnd?: boolean;
+  readonly onCancelTransition?: () => void;
+}
+
+/**
+ * 用户要求末尾输入仍保持光标可见；撤销/重做沿用已恢复的滚动位置，不能当作新输入跟随。（LP-0471 按 6072e9be6 恢复）
+ * 旧位置：assets/harness/features/composer/composer-editor-bindings.js:102-117。
+ */
+export function shouldFollowEndForPromptInput(
+  event?: { readonly inputType?: string; readonly isHistoryStep?: boolean; readonly syncSource?: string } | null,
+): boolean {
+  if (event?.syncSource === "silent" || event?.syncSource === "programmatic" || event?.syncSource === "reset") {
+    return false;
+  }
+  if (event?.isHistoryStep === true) return false;
+  return !["historyUndo", "historyRedo"].includes(String(event?.inputType ?? ""));
+}
+
+function readPromptEditorBounds(
+  el: PromptEditorSizingElement,
+  getComputedStyleFn?: typeof globalThis.getComputedStyle,
+): { readonly minHeight: number; readonly maxHeight: number } {
+  const getter = getComputedStyleFn ?? (typeof getComputedStyle === "function" ? getComputedStyle : undefined);
+  let minHeight = PROMPT_EDITOR_MIN_HEIGHT_PX;
+  let maxHeight = PROMPT_EDITOR_MAX_HEIGHT_PX;
+  if (getter && (typeof Element === "undefined" || el instanceof Element || !("nodeType" in el))) {
+    const style = getter(el as unknown as Element) as
+      | CSSStyleDeclaration
+      | { readonly minHeight?: string; readonly maxHeight?: string; getPropertyValue?: (name: string) => string }
+      | null;
+    if (style) {
+      const parsedMin = parseFloat(style.minHeight ?? "");
+      if (Number.isFinite(parsedMin) && parsedMin > 0) minHeight = parsedMin;
+      const cssVar = typeof style.getPropertyValue === "function" ? parseFloat(style.getPropertyValue("--prompt-editor-max-height")) : Number.NaN;
+      if (Number.isFinite(cssVar) && cssVar > 0) {
+        maxHeight = cssVar;
+      } else {
+        const parsedMax = parseFloat(style.maxHeight ?? "");
+        if (Number.isFinite(parsedMax) && parsedMax > 0) maxHeight = parsedMax;
+      }
+    }
+  }
+  return { minHeight, maxHeight };
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0465 / LP-0471 / LP-0506 / LP-0143）：旧位置 assets/harness/features/composer/prompt-editor.js:824-876。
+ * - 紧凑态不写死内联高度并归零 scrollTop；
+ * - 展开 240ms 过渡期间（_approvalTransitioning）被动重算早退不打断动画，仅用户输入 followEnd 立刻解锁跟手重算；
+ * - 用户要求手动滚动不被末尾光标拉回；仅实际输入或切换会话后的一次末尾定位请求跟随，普通刷新、撤销及其他草稿恢复保留阅读位置。（LP-0506 / LP-0143 按 6072e9be6 恢复）
+ * - height=auto 的测量可能重置滚动位置，主输入框与历史消息编辑框都须在重算后恢复。（LP-0143 按 6072e9be6 恢复）
+ */
+export function syncPromptEditorHeight(el: PromptEditorSizingElement | null, compactForDock: boolean, options: SyncPromptEditorHeightOptions = {}): void {
+  if (!el || el.isConnected === false) return;
   if (compactForDock) {
     // 紧凑态严禁写死内联 height，交由 CSS `max(24px, 1.7em)` + 240ms 平滑过渡控制，同时归零滚顶避免伪滚动条与裁切第一行
+    el._approvalTransitioning = false;
     el.style.height = "";
     el.style.overflowY = "";
     el.scrollTop = 0;
     return;
   }
-  el.style.height = `${PROMPT_EDITOR_MIN_HEIGHT_PX}px`;
-  const maxHeight = PROMPT_EDITOR_MAX_HEIGHT_PX;
-  const measured = Math.max(PROMPT_EDITOR_MIN_HEIGHT_PX, el.scrollHeight);
+  if (el._approvalTransitioning) {
+    if (!options.followEnd) return;
+    el._approvalTransitioning = false;
+    options.onCancelTransition?.();
+  }
+
+  const prevScrollTop = el.scrollTop;
+  const rawValue = typeof options.text === "string" ? options.text : typeof el.value === "string" ? el.value : "";
+  const isFocused =
+    options.isFocused !== undefined
+      ? options.isFocused
+      : typeof document !== "undefined" &&
+        (document.activeElement === (el as unknown as Element) || (typeof el.contains === "function" && el.contains(document.activeElement)));
+  const caretAtEnd =
+    options.selectionAtEnd !== undefined
+      ? options.selectionAtEnd
+      : typeof el.selectionStart === "number" && typeof el.selectionEnd === "number"
+        ? el.selectionStart === el.selectionEnd && el.selectionEnd === rawValue.length
+        : false;
+  const followCaret = Boolean(options.followEnd) && isFocused && caretAtEnd;
+
+  el.style.height = "auto";
+  const { minHeight, maxHeight } = readPromptEditorBounds(el);
+  const measured = Math.max(minHeight, el.scrollHeight);
   const nextHeight = Math.min(measured, maxHeight);
   el.style.height = `${nextHeight}px`;
-  const overflows = measured > maxHeight + 1;
+  const overflows = measured > maxHeight;
   el.style.overflowY = overflows ? "auto" : "hidden";
-  if (overflows) {
-    el.scrollTop = el.scrollHeight;
+  if (!overflows) {
+    el.scrollTop = 0;
+  } else {
+    el.scrollTop = followCaret ? el.scrollHeight : prevScrollTop;
   }
+}
+
+export interface CompactExpandTransitionControllerDeps {
+  readonly setTimeout?: typeof globalThis.setTimeout;
+  readonly clearTimeout?: typeof globalThis.clearTimeout;
+  readonly matchMedia?: typeof globalThis.matchMedia;
+  readonly getComputedStyle?: typeof globalThis.getComputedStyle;
+  readonly getActiveElement?: () => Element | null;
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0465）：旧位置 assets/harness/features/composer/composer-approval-focus.js:118-146,165-199。
+ * 协调审批/问答弹窗收起后输入区从两行紧凑态向 80px~180px 展开的单段 240ms 过渡（监听 transitionend[height] + 280ms 超时兜底）。
+ */
+export function createCompactExpandTransitionController(deps: CompactExpandTransitionControllerDeps = {}) {
+  const setTimer = deps.setTimeout ?? globalThis.setTimeout;
+  const clearTimer = deps.clearTimeout ?? globalThis.clearTimeout;
+  const matchMediaFn = deps.matchMedia ?? (typeof matchMedia === "function" ? matchMedia : undefined);
+  const getStyleFn = deps.getComputedStyle ?? (typeof getComputedStyle === "function" ? getComputedStyle : undefined);
+  const getActiveEl = deps.getActiveElement ?? (() => (typeof document !== "undefined" ? document.activeElement : null));
+
+  let phase: "idle" | "transitioning" = "idle";
+  let timer: ReturnType<typeof globalThis.setTimeout> | null = null;
+  let endHandler: ((event: TransitionEvent) => void) | null = null;
+  let activeTarget: PromptEditorSizingElement | null = null;
+
+  const finishCompactExpandTransition = (el: PromptEditorSizingElement | null, { resize = true }: { readonly resize?: boolean } = {}) => {
+    if (timer !== null) {
+      clearTimer(timer);
+      timer = null;
+    }
+    const target = el ?? activeTarget;
+    if (endHandler && target?.removeEventListener) {
+      target.removeEventListener("transitionend", endHandler);
+    }
+    endHandler = null;
+    activeTarget = null;
+    phase = "idle";
+    if (target?._approvalTransitioning) {
+      target._approvalTransitioning = false;
+      if (resize && target.isConnected !== false) {
+        const active = getActiveEl();
+        const isFocused = active === (target as unknown as Element) || (typeof target.contains === "function" && active != null && target.contains(active));
+        syncPromptEditorHeight(target, false, { followEnd: isFocused, isFocused });
+      }
+    }
+  };
+
+  const startCompactExpandTransition = (el: PromptEditorSizingElement | null) => {
+    if (!el) return;
+    finishCompactExpandTransition(el, { resize: false });
+    const reducedMotion = Boolean(matchMediaFn && matchMediaFn("(prefers-reduced-motion: reduce)")?.matches === true);
+    if (reducedMotion || el.isConnected === false) {
+      el.style.height = "";
+      const active = getActiveEl();
+      const isFocused = active === (el as unknown as Element) || (typeof el.contains === "function" && active != null && el.contains(active));
+      syncPromptEditorHeight(el, false, { followEnd: isFocused, isFocused });
+      return;
+    }
+    const expandFromHeight = Math.max(24, Math.round(el.getBoundingClientRect?.().height || 24));
+    let maxH = PROMPT_EDITOR_MAX_HEIGHT_PX;
+    if (getStyleFn) {
+      const parsed = parseFloat(getStyleFn(el as unknown as Element).getPropertyValue("--prompt-editor-max-height"));
+      if (Number.isFinite(parsed) && parsed > 0) maxH = parsed;
+    }
+    const expandTargetHeight = Math.round(Math.min(maxH, Math.max(PROMPT_EDITOR_MIN_HEIGHT_PX, el.scrollHeight || PROMPT_EDITOR_MIN_HEIGHT_PX)));
+    el.style.height = `${expandFromHeight}px`;
+    el.style.overflowY = "hidden";
+    phase = "transitioning";
+    activeTarget = el;
+    el._approvalTransitioning = true;
+    void el.offsetHeight;
+    el.style.height = `${expandTargetHeight}px`;
+    endHandler = event => {
+      if (event.target === (el as unknown as EventTarget) && event.propertyName === "height") {
+        finishCompactExpandTransition(el, { resize: true });
+      }
+    };
+    el.addEventListener?.("transitionend", endHandler);
+    timer = setTimer(() => finishCompactExpandTransition(el, { resize: true }), COMPACT_EXPAND_TIMEOUT_MS);
+  };
+
+  return {
+    startCompactExpandTransition,
+    finishCompactExpandTransition,
+    getPhase: () => phase,
+    dispose: (el: PromptEditorSizingElement | null) => finishCompactExpandTransition(el, { resize: false }),
+  };
 }
 
 /**
@@ -128,11 +313,61 @@ export function ComposerEditorSurface({
   readonly onTextareaKeyDown: (event: KeyboardEvent<HTMLTextAreaElement>) => void;
 }) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const prevCompactRef = useRef<boolean>(compactForDock);
+  const pendingTextareaInputRef = useRef<{ readonly followEnd: boolean; readonly selectionAtEnd: boolean } | null>(null);
+  const expandTransitionRef = useRef<ReturnType<typeof createCompactExpandTransitionController> | null>(null);
+  if (!expandTransitionRef.current) {
+    expandTransitionRef.current = createCompactExpandTransitionController();
+  }
 
   useLayoutEffect(() => {
-    const target = createPromptEditor ? pmHostRef.current : textareaRef.current;
-    syncPromptEditorHeight(target, compactForDock);
+    const target = (createPromptEditor ? pmHostRef.current : textareaRef.current) as PromptEditorSizingElement | null;
+    const wasCompact = prevCompactRef.current;
+    prevCompactRef.current = compactForDock;
+    const transitionCtrl = expandTransitionRef.current;
+    if (!target) return;
+
+    if (compactForDock) {
+      transitionCtrl?.finishCompactExpandTransition(target, { resize: false });
+      syncPromptEditorHeight(target, true);
+      return;
+    }
+    if (wasCompact && !compactForDock) {
+      transitionCtrl?.startCompactExpandTransition(target);
+      return;
+    }
+
+    const pmMeta = createPromptEditor ? consumePromptInputMeta(pmHostRef.current) : null;
+    const taMeta = !createPromptEditor ? pendingTextareaInputRef.current : null;
+    pendingTextareaInputRef.current = null;
+    const followEnd = pmMeta ? shouldFollowEndForPromptInput(pmMeta) : taMeta ? taMeta.followEnd : false;
+    const selectionAtEnd = pmMeta ? pmMeta.caretAtEnd : taMeta ? taMeta.selectionAtEnd : undefined;
+    syncPromptEditorHeight(target, false, {
+      followEnd,
+      text,
+      selectionAtEnd,
+      onCancelTransition: () => transitionCtrl?.finishCompactExpandTransition(target, { resize: false }),
+    });
   }, [compactForDock, createPromptEditor, pmHostRef, text]);
+
+  useEffect(() => {
+    return () => {
+      const target = (createPromptEditor ? pmHostRef.current : textareaRef.current) as PromptEditorSizingElement | null;
+      expandTransitionRef.current?.dispose(target);
+    };
+  }, [createPromptEditor, pmHostRef]);
+
+  // 用户要求（UI-006）：恢复焦点后 /query 与 @query 无需补空格就能显示；focus 不保证伴随 selectionchange。（LP-0531 按 6072e9be6 恢复）
+  useEffect(() => {
+    if (createPromptEditor || typeof document === "undefined") return;
+    const handleSelectionChange = () => {
+      const el = textareaRef.current;
+      if (!el || document.activeElement !== el) return;
+      onCaretPosChange(el.selectionStart ?? el.value.length);
+    };
+    document.addEventListener("selectionchange", handleSelectionChange);
+    return () => document.removeEventListener("selectionchange", handleSelectionChange);
+  }, [createPromptEditor, onCaretPosChange]);
 
   const showDraftBadge = compactForDock && lineCount > 1 && text.trim().length > 0;
 
@@ -172,12 +407,27 @@ export function ComposerEditorSurface({
             disabled={isDisabled}
             placeholder={placeholder}
             rows={compactForDock ? 1 : 3}
-            onFocus={() => onFocusIntent?.()}
+            onFocus={event => {
+              onFocusIntent?.();
+              const el = event.currentTarget;
+              queueMicrotask(() => {
+                if (textareaRef.current !== el) return;
+                onCaretPosChange(el.selectionStart ?? el.value.length);
+              });
+            }}
             onBlur={() => onBlur?.()}
             onSelect={event => onCaretPosChange(event.currentTarget.selectionStart ?? text.length)}
             onChange={event => {
-              onTextChange(event.target.value);
-              onCaretPosChange(event.currentTarget.selectionStart ?? event.target.value.length);
+              const nextVal = event.target.value;
+              const selStart = event.currentTarget.selectionStart ?? nextVal.length;
+              const selEnd = event.currentTarget.selectionEnd ?? selStart;
+              const nativeInputType = (event.nativeEvent as InputEvent | undefined)?.inputType;
+              pendingTextareaInputRef.current = {
+                followEnd: shouldFollowEndForPromptInput({ inputType: nativeInputType }),
+                selectionAtEnd: selStart === selEnd && selEnd === nextVal.length,
+              };
+              onTextChange(nextVal);
+              onCaretPosChange(selStart);
             }}
             onKeyDown={onTextareaKeyDown}
             className={cn(
@@ -254,7 +504,8 @@ export function ComposerBlockedFallback({ props }: { readonly props: PromptCompo
           semanticIds={isMainPane}
           retrying={props.externalWriterRetrying}
           releasing={props.externalWriterReleasing}
-          disabled={Boolean(props.disabled)}
+          // 按 6072e9be6 恢复（LP-0198）：旧位置 assets/harness/features/composer/session-send-controller.js:1388-1398；离线时同步禁用重试与关闭其他占用按钮。
+          disabled={Boolean(props.disabled) || props.connected === false}
           onRetry={props.onRetryExternalWriter}
           onRelease={props.onReleaseExternalWriter}
           className={props.className}

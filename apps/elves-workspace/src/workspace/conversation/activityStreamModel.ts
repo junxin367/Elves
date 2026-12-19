@@ -291,7 +291,12 @@ export function summarizeOuterActivityLabel(steps: readonly ActivityStepItem[], 
 }
 
 /** 将过程步骤列表归约为折叠摘要行展示模型（含运行态当前步骤、空窗思考兜底与结束态汇总）。 */
-export function summarizeActivitySteps(steps: readonly ActivityStepItem[], running: boolean): ActivityPresentation {
+export function summarizeActivitySteps(
+  steps: readonly ActivityStepItem[],
+  running: boolean,
+  options?: { readonly preferActiveTool?: boolean },
+): ActivityPresentation {
+  const preferActiveTool = options?.preferActiveTool === true;
   const kinds = steps.map(step => normalizeActivityStepKind(step.kind));
   const commandCount = kinds.filter(k => k === "command").length;
   const fileCount = kinds.filter(k => k === "fileChange").length;
@@ -310,10 +315,12 @@ export function summarizeActivitySteps(steps: readonly ActivityStepItem[], runni
       .filter(Boolean),
   );
 
+  // 按 6072e9be6 恢复（LP-0615）：旧位置 assets/harness/features/messages/activity-state.js:263；
+  // 无具体路径时展示“有文件修改”，避免多条 fileChange 修改同一文件时以条目数冒充文件数。
   const description = [
     commandCount ? `${commandCount} 条命令` : "",
     toolCount ? `${toolCount} 次工具调用` : "",
-    fileCount ? (changedPaths.size ? `${changedPaths.size} 个文件修改` : `${fileCount} 个文件修改`) : "",
+    fileCount ? (changedPaths.size ? `${changedPaths.size} 个文件修改` : "有文件修改") : "",
     searchCount ? `${searchCount} 次网页搜索` : "",
     imageCount ? `${imageCount} 次查看图像` : "",
     skillCount ? `${skillCount} 项技能` : "",
@@ -323,13 +330,22 @@ export function summarizeActivitySteps(steps: readonly ActivityStepItem[], runni
     .filter(Boolean)
     .join("，");
 
-  if (running) {
-    const latest = steps[steps.length - 1];
+  // 按 6072e9be6 恢复（LP-0051）：旧位置 assets/harness/features/messages/activity-state.js:218-235；
+  // 底部已挂载待生效引导并把“正在思考”下移承接时（preferActiveTool=true），
+  // 仅以最后一个进行中的非思考工具项作为活跃摘要，避免并行工具伴随末尾思考项导致上下重复渲染“正在思考”。
+  const preferredTool =
+    running && preferActiveTool
+      ? ([...steps].reverse().find(step => normalizeActivityStepKind(step.kind) !== "reasoning" && isStepInProgress(step.status)) ?? null)
+      : null;
+  const effectiveRunning = running && (!preferActiveTool || Boolean(preferredTool));
+
+  if (effectiveRunning) {
+    const latest = preferActiveTool ? preferredTool : steps[steps.length - 1];
     if (!latest) {
       return { text: "正在思考", kind: "idle-gap-thinking", itemId: "idle-gap-empty", active: true, thinking: true, icon: "thinking", description };
     }
     const latestKind = normalizeActivityStepKind(latest.kind);
-    if (latestKind !== "reasoning" && !isStepInProgress(latest.status)) {
+    if (!preferActiveTool && latestKind !== "reasoning" && !isStepInProgress(latest.status)) {
       return { text: "正在思考", kind: "idle-gap-thinking", itemId: `idle-gap:${latest.id}`, active: true, thinking: true, icon: "thinking", description };
     }
     if (latestKind === "reasoning") {
@@ -433,7 +449,7 @@ export function computeActivityDisplayTransition(input: ActivityTransitionInput)
   const bypass = reducedMotion || pageHidden || pausedForApproval;
   const prev = current.committed;
 
-  if (bypass || !prev || !target.active) {
+  if (bypass || !prev || !prev.active || !target.active) {
     const visualChanged = prev !== null && !sameVisualPresentation(prev, target);
     const crossfadeMs = !bypass && visualChanged ? resolveActivityCrossfadeMs(reducedMotion) : 0;
     return {
@@ -531,5 +547,139 @@ export function flushPendingActivityTransition(current: ActivityDisplayState, no
     action: crossfadeMs > 0 ? "commit-crossfade" : "commit-immediate",
     waitMs: 0,
     crossfadeMs,
+  };
+}
+
+/** 按 6072e9be6 恢复（LP-0051）：旧位置 assets/harness/features/messages/activity.js:479-490；判定中层命令组是否处于活跃流光态。 */
+export function resolveCommandGroupBlockRunning(
+  steps: readonly ActivityStepItem[],
+  effectiveWorking: boolean,
+  deferWorkingBelow: boolean,
+  isLastBlock: boolean,
+): boolean {
+  if (!effectiveWorking) return false;
+  if (deferWorkingBelow) {
+    return steps.some(step => normalizeActivityStepKind(step.kind) !== "reasoning" && isStepInProgress(step.status));
+  }
+  return isLastBlock || steps.some(step => isStepInProgress(step.status));
+}
+
+/** 按 6072e9be6 恢复（LP-0617）：空步骤且携带较早过程记录分页时展示「较早的过程记录」。 */
+export function resolveCommandGroupHistoryPresentation(
+  committed: ActivityPresentation,
+  stepsLength: number,
+  hasHistoryLoad: boolean,
+): { readonly isHistoryOnly: boolean; readonly presentation: ActivityPresentation; readonly ariaLabel: string } {
+  const isHistoryOnly = stepsLength === 0 && hasHistoryLoad;
+  const presentation = isHistoryOnly
+    ? { ...committed, text: "较早的过程记录", description: "展开后加载较早的过程记录", active: false, thinking: false }
+    : committed;
+  const ariaLabel = presentation.description ? `${presentation.text}，${presentation.description}` : presentation.text;
+  return { isHistoryOnly, presentation, ariaLabel };
+}
+
+export interface ActivityStepDisplayMeta {
+  readonly kind: Exclude<ActivityStepKind, "idle-gap-thinking" | "summary">;
+  readonly isGenericTool: boolean;
+  readonly isRichWebSearch: boolean;
+  readonly isRunning: boolean;
+  readonly isFailed: boolean;
+  readonly isInterrupted: boolean;
+  readonly isCompactSummary: boolean;
+  readonly showChevron: boolean;
+  readonly hideReasoningGlyph: boolean;
+  readonly reasoningBody: string;
+  readonly genericToolTitle: string;
+  readonly summaryPrefix: string;
+  readonly summaryMeta: string;
+  readonly statusTag: string;
+  readonly summaryAriaLabel?: string;
+}
+
+/** 计算第 3 层单步工具/思考折叠项的展示文案、状态标签与可访问性描述（零 React/DOM 依赖）。 */
+export function resolveActivityStepDisplayMeta(step: ActivityStepItem, backgroundLabel: string): ActivityStepDisplayMeta {
+  const kind = normalizeActivityStepKind(step.kind);
+  const isGenericTool = kind === "tool" || kind === "dynamicToolCall";
+  const isRichWebSearch = kind === "webSearch" && (step.source === "claude" || step.source === "antigravity");
+  const isRunning = isStepInProgress(step.status);
+  const isFailed = step.status === "failed";
+  const isInterrupted = step.status === "interrupted";
+  const isCompactSummary = isGenericTool || kind === "reasoning";
+  const showChevron = isGenericTool || kind === "command" || kind === "reasoning";
+  const hideReasoningGlyph = kind === "reasoning" && !isRunning;
+
+  let reasoningBody = "";
+  if (kind === "reasoning") {
+    const rawTitle = (step.title || "").trim();
+    const rawDetail = (step.detail || "").trim();
+    const isDefaultReasoningLabel = !rawTitle || rawTitle === "思考过程" || rawTitle === "正在思考" || rawTitle === "已完成思考" || rawTitle === "思考";
+    if (!isDefaultReasoningLabel && rawTitle && !rawDetail.includes(rawTitle)) {
+      reasoningBody = rawDetail ? `${rawTitle}\n\n${rawDetail}` : rawTitle;
+    } else {
+      reasoningBody = rawDetail || (isDefaultReasoningLabel ? "" : rawTitle);
+    }
+  }
+
+  const genericToolTitle = isGenericTool ? formatReadableToolTitle(step) : "";
+  const summaryPrefix =
+    kind === "reasoning"
+      ? resolveReasoningStepTitle(step.status)
+      : kind === "command"
+        ? isRunning && !step.backgroundStatus
+          ? "正在运行"
+          : backgroundLabel || (step.status === "completed" ? "已运行" : "执行命令")
+        : kind === "webSearch"
+          ? "搜索网页"
+          : kind === "fileChange"
+            ? "修改文件"
+            : genericToolTitle;
+
+  const summaryMeta =
+    kind === "command"
+      ? (step.command || (step.title !== "执行命令" ? step.title : "")).trim()
+      : kind === "webSearch"
+        ? resolveWebSearchQuery(step)
+        : kind === "fileChange"
+          ? formatFileChangeBasenames(step)
+          : "";
+
+  // 对齐基线 v0.1.3 items.js:234,297-298：通用工具运行态靠流光提示不叠“进行中”；非通用工具运行态（未转后台）展示“进行中”。
+  const statusTag =
+    !isGenericTool && isRunning && !step.backgroundStatus
+      ? "进行中"
+      : kind === "command" && typeof step.exitCode === "number" && step.exitCode !== 0
+        ? `退出码 ${step.exitCode}`
+        : isFailed
+          ? "失败"
+          : isInterrupted
+            ? "已中断"
+            : step.status === "unknown"
+              ? "状态未知"
+              : "";
+
+  const summaryAriaLabel = isGenericTool
+    ? isRunning
+      ? `${genericToolTitle}，执行中`
+      : statusTag
+        ? `${genericToolTitle}，${statusTag}`
+        : genericToolTitle
+    : undefined;
+
+  return {
+    kind,
+    isGenericTool,
+    isRichWebSearch,
+    isRunning,
+    isFailed,
+    isInterrupted,
+    isCompactSummary,
+    showChevron,
+    hideReasoningGlyph,
+    reasoningBody,
+    genericToolTitle,
+    summaryPrefix,
+    summaryMeta,
+    statusTag,
+    summaryAriaLabel,
   };
 }

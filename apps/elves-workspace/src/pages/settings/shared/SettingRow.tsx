@@ -211,11 +211,18 @@ export interface SettingsPageFooterProps {
   /** 内置「重新读取」按钮回调 */
   onReload?: () => void;
   reloadLabel?: string;
+  /** 按 6072e9be6 恢复（LP-0704）：旧位置 assets/harness/features/settings/instance-settings.js:480-486 */
+  reloadAriaLabel?: string;
+  /** 按 6072e9be6 恢复（LP-0755）：旧位置 assets/harness/permissions.js:196 */
+  reloadBusyAriaLabel?: string;
   reloadDisabled?: boolean;
   reloading?: boolean;
   /** 内置「保存」按钮回调 */
   onSave?: () => void;
   saveLabel?: string;
+  /** 按 6072e9be6 恢复（LP-0755）：旧位置 assets/harness/permissions.js:157,193 */
+  saveAriaLabel?: string;
+  saveBusyAriaLabel?: string;
   saveDisabled?: boolean;
   saving?: boolean;
   className?: string;
@@ -241,10 +248,14 @@ export function SettingsPageFooter({
   actions,
   onReload,
   reloadLabel = "重新读取",
+  reloadAriaLabel,
+  reloadBusyAriaLabel,
   reloadDisabled = false,
   reloading = false,
   onSave,
   saveLabel = "保存",
+  saveAriaLabel,
+  saveBusyAriaLabel,
   saveDisabled = false,
   saving = false,
   className,
@@ -265,12 +276,27 @@ export function SettingsPageFooter({
         {actions ?? (
           <>
             {onReload ? (
-              <Button variant="secondary" size="md" loading={reloading} disabled={reloadDisabled || saving} onClick={onReload}>
+              <Button
+                variant="secondary"
+                size="md"
+                aria-label={reloading ? (reloadBusyAriaLabel ?? reloadAriaLabel) : reloadAriaLabel}
+                loading={reloading}
+                disabled={reloadDisabled || saving}
+                onClick={onReload}
+              >
                 {reloadLabel}
               </Button>
             ) : null}
+            {/* 按 6072e9be6 恢复（LP-0755）：旧位置 assets/harness/permissions.js:157,192-193，保存按钮保留 aria-label 与 busyLabel 且不被后台重读强制禁用。 */}
             {onSave ? (
-              <Button variant="primary" size="md" loading={saving} disabled={saveDisabled || reloading} onClick={onSave}>
+              <Button
+                variant="primary"
+                size="md"
+                aria-label={saving ? (saveBusyAriaLabel ?? saveAriaLabel) : saveAriaLabel}
+                loading={saving}
+                disabled={saveDisabled}
+                onClick={onSave}
+              >
                 {saveLabel}
               </Button>
             ) : null}

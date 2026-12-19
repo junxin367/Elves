@@ -61,6 +61,16 @@ import { relatedSessionView, relatedThreadViews, threadSideCapabilities, threadS
 export const threadDisplays = new Map<any, any>();
 export const cachedModelCatalogs = new Map<any, any>();
 const modelCatalogMemoryCache: any = createTimestampedMemoryCache({ store: cachedModelCatalogs });
+// 按 6072e9be6 恢复（LP-0068）：旧位置 assets/harness/core/stores.js & features/session/thread-cache.js:123-132
+// 统一协议层与宿主注入的 readCache 实例，避免 app.js 与 protocol/core/stores.ts 各自持有独立未激活实例导致 thread 缓存无法落盘。
+let activeReadCache: any = readCache;
+export function bindReadCache(nextCache?: any): any {
+  activeReadCache = nextCache || readCache;
+  return activeReadCache;
+}
+export function getActiveReadCache(): any {
+  return activeReadCache;
+}
 // 软失效逻辑水印与写序号：追踪全量（按 scope）与单实例（按 [scope, cacheId]）软失效序号/时间戳及网络写序号，
 // 防止在途 readCachedModelCatalog / restoreReadViews 吞掉软失效标记，并防止异步磁盘补标覆盖或误标脏并发新快照。
 const modelCatalogSoftStaleAll = new Map<any, any>();
@@ -95,9 +105,9 @@ export function discardPersistentThreadDisplay(id?: any): any {
     positionRevision = readingPositionRevision;
   if (!scope || scope !== privateInputScope(session)) return;
   void (async () => {
-    await readCache.remove(scope, "transcript", id);
-    await readCache.remove(scope, "thread", id);
-    const position = await readCache.get(scope, "view", "last");
+    await activeReadCache.remove(scope, "transcript", id);
+    await activeReadCache.remove(scope, "thread", id);
+    const position = await activeReadCache.get(scope, "view", "last");
     if (
       generation === readGeneration &&
       scope === readScope &&
@@ -105,7 +115,7 @@ export function discardPersistentThreadDisplay(id?: any): any {
       positionRevision === readingPositionRevision &&
       position?.threadId === id
     )
-      await readCache.remove(scope, "view", "last");
+      await activeReadCache.remove(scope, "view", "last");
   })().catch(() => {});
 }
 export function persistentThreadDisplayAllowed(id?: any, value?: any): any {
@@ -128,7 +138,7 @@ export function cacheDisplayData(kind?: any, id?: any, value?: any, options?: an
   }
   if (kind === "sidebar") value = { ...value, sideThreadIds: [], unreadSideThreads: [] };
   if (kind === "view") readingPositionRevision++;
-  void readCache.put(readScope, kind, id, value, options).catch(() => {});
+  void activeReadCache.put(readScope, kind, id, value, options).catch(() => {});
 }
 export function threadDisplayKey(id?: any): any {
   return JSON.stringify([privateInputScope(session), id]);
@@ -145,28 +155,30 @@ export const workspaceViewCache: any = {
   async get(scope?: any, kind?: any, id?: any): Promise<any> {
     if (!ownsWorkspaceCache(scope, kind)) return null;
     const generation = readGeneration;
-    const value = await readCache.get(scope, kind, id);
+    const value = await activeReadCache.get(scope, kind, id);
     return generation === readGeneration && ownsWorkspaceCache(scope, kind) ? value : null;
   },
   put(scope?: any, kind?: any, id?: any, value?: any): any {
-    return ownsWorkspaceCache(scope, kind) ? readCache.put(scope, kind, id, value) : Promise.resolve(false);
+    return ownsWorkspaceCache(scope, kind) ? activeReadCache.put(scope, kind, id, value) : Promise.resolve(false);
   },
   remove(scope?: any, kind?: any, id?: any): any {
-    return ownsWorkspaceCache(scope, kind) ? readCache.remove(scope, kind, id) : Promise.resolve();
+    return ownsWorkspaceCache(scope, kind) ? activeReadCache.remove(scope, kind, id) : Promise.resolve();
   },
 };
 export const relatedMenuCache: any = {
   async get(scope?: any, id?: any): Promise<any> {
     if (!scope || scope !== readScope || scope !== privateInputScope(session)) return null;
     const generation = readGeneration;
-    const value = await readCache.get(scope, "session-menu", id);
+    const value = await activeReadCache.get(scope, "session-menu", id);
     return generation === readGeneration && scope === readScope && scope === privateInputScope(session) ? value : null;
   },
   put(scope?: any, id?: any, value?: any): any {
-    return scope && scope === readScope && scope === privateInputScope(session) ? readCache.put(scope, "session-menu", id, value) : Promise.resolve(false);
+    return scope && scope === readScope && scope === privateInputScope(session)
+      ? activeReadCache.put(scope, "session-menu", id, value)
+      : Promise.resolve(false);
   },
   remove(scope?: any, id?: any): any {
-    return scope && scope === readScope && scope === privateInputScope(session) ? readCache.remove(scope, "session-menu", id) : Promise.resolve();
+    return scope && scope === readScope && scope === privateInputScope(session) ? activeReadCache.remove(scope, "session-menu", id) : Promise.resolve();
   },
 };
 // 用户要求模型能力共用目录；缺失 Fast 元数据或未过滤 Ultra 的早期旧缓存（< minDisplayableModelCatalogVersion）必须拒收重读。
@@ -333,7 +345,7 @@ export function removeCachedModelCatalog(scope?: any, targetId?: any): any {
   if (!scope || typeof targetId !== "string" || !targetId) return Promise.resolve();
   const cacheId: any = modelCatalogCacheKey(targetId);
   modelCatalogMemoryCache.evict(modelCatalogMemoryKey(scope, cacheId));
-  return readCache.remove(scope, "models", cacheId);
+  return activeReadCache.remove(scope, "models", cacheId);
 }
 export function clearCachedModelCatalogs(scope?: any, fallbackTargets: any = []): any {
   if (!scope) return Promise.resolve();
@@ -344,12 +356,12 @@ export function clearCachedModelCatalogs(scope?: any, fallbackTargets: any = [])
       return false;
     }
   });
-  if (typeof readCache?.invalidate === "function") {
-    return readCache.invalidate(scope, "models");
+  if (typeof activeReadCache?.invalidate === "function") {
+    return activeReadCache.invalidate(scope, "models");
   }
   return Promise.all(
     (Array.isArray(fallbackTargets) ? fallbackTargets : []).map((target: any) =>
-      readCache.remove(scope, "models", modelCatalogCacheKey(target)).catch(() => {}),
+      activeReadCache.remove(scope, "models", modelCatalogCacheKey(target)).catch(() => {}),
     ),
   );
 }
@@ -390,10 +402,10 @@ export function markCachedModelCatalogStale(scope?: any, targetId: any = null): 
     typeof modelCatalogMemoryCache.snapshotEvictVersions === "function" ? modelCatalogMemoryCache.snapshotEvictVersions() : new Map<any, any>();
   const persistStale = (cacheId?: any, record?: any) => {
     if (!record || record.version !== modelCatalogCacheVersion) return null;
-    if (scope !== readScope || scope !== privateInputScope(session) || typeof readCache?.put !== "function") return null;
+    if (scope !== readScope || scope !== privateInputScope(session) || typeof activeReadCache?.put !== "function") return null;
     const remainingMs: any = Math.max(0, (Number(record.loadedAt) || 0) + catalogFallbackMs - Date.now());
     if (remainingMs <= 0) return null;
-    return readCache.put(scope, "models", cacheId, record, { maxAge: remainingMs }).catch(() => {});
+    return activeReadCache.put(scope, "models", cacheId, record, { maxAge: remainingMs }).catch(() => {});
   };
   const updatedIds = new Set<any>();
   const persistTasks: any = [];
@@ -434,19 +446,19 @@ export function markCachedModelCatalogStale(scope?: any, targetId: any = null): 
   if (scope === readScope && scope === privateInputScope(session)) {
     const generation = readGeneration;
     const isCurrentBackfill = () => generation === readGeneration && scope === readScope && scope === privateInputScope(session);
-    if (targetCacheId && !updatedIds.has(targetCacheId) && typeof readCache?.get === "function") {
+    if (targetCacheId && !updatedIds.has(targetCacheId) && typeof activeReadCache?.get === "function") {
       persistTasks.push(
         backfillStaleDiskModelCache({
-          readEntries: async () => [{ id: targetCacheId, value: await readCache.get(scope, "models", targetCacheId).catch(() => null) }],
+          readEntries: async () => [{ id: targetCacheId, value: await activeReadCache.get(scope, "models", targetCacheId).catch(() => null) }],
           isCurrent: isCurrentBackfill,
           canBackfill: canBackfillDiskRecord,
           persistStale,
         }),
       );
-    } else if (!targetCacheId && typeof readCache?.list === "function") {
+    } else if (!targetCacheId && typeof activeReadCache?.list === "function") {
       persistTasks.push(
         backfillStaleDiskModelCache({
-          readEntries: () => readCache.list(scope, "models").catch(() => []),
+          readEntries: () => activeReadCache.list(scope, "models").catch(() => []),
           isCurrent: isCurrentBackfill,
           updatedIds,
           canBackfill: canBackfillDiskRecord,
@@ -494,7 +506,7 @@ export async function readCachedModelCatalog(contextKey?: any): Promise<any> {
   const raw = await modelCatalogMemoryCache.readThroughDisk(
     modelCatalogMemoryKey(owner, cacheId),
     async () => {
-      const disk = await optionalCachedRead(readCache.get(owner, "models", cacheId), 150);
+      const disk = await optionalCachedRead(activeReadCache.get(owner, "models", cacheId), 150);
       const normalized: any = disk ? normalizeCachedModelCatalog(disk) : null;
       if (!normalized) return null;
       // 无论软失效发生在读盘途中（watermark 变化），还是读盘抢在异步磁盘补标落盘前（loadedAt <= staleAt），
@@ -655,5 +667,5 @@ export function clearReadViews(): any {
   setModelDefaults({ model: "", reasoningEffort: "" });
   setModelLoadError("");
   setModelsScope("");
-  return readCache.clear(previousScope).catch(() => {});
+  return activeReadCache.clear(previousScope).catch(() => {});
 }

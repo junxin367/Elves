@@ -1,54 +1,31 @@
-import { ContextMenu, type ContextMenuItem, type ContextMenuPoint, Icon, PopoverMenu, type PopoverMenuItem, Spinner, cn } from "@elves/ui";
-import { type DragEvent, type KeyboardEvent, type PointerEvent as ReactPointerEvent, useEffect, useRef, useState } from "react";
-import { QueuedEditRecoveryBanner, QueuedInlineAttachments } from "./QueueRowParts";
-import type { ConversationBackend } from "./conversationCoreModel";
+import { type ContextMenuItem, type ContextMenuPoint, Icon, type PopoverMenuItem, cn } from "@elves/ui";
+import { type KeyboardEvent, type PointerEvent as ReactPointerEvent, useEffect, useRef, useState } from "react";
+import { performAndroidHapticFeedback } from "../../../../../assets/harness/platform.js";
+import { QueuedEditRecoveryBanner, QueuedInlineAttachments, createQueuePointerDragController } from "./QueueRowParts";
 import {
-  type QueuedEditRecoveryState,
-  type QueuedMessageItem,
-  canReorderQueuedMessages,
-  moveQueuedMessageByDelta,
-  moveQueuedMessageByIndex,
-} from "./transcriptFeaturesModel";
+  QUEUE_DRAG_NOTICE_DEFAULT,
+  type QueueDisplayItem,
+  type QueueExtendedFields,
+  type QueueSectionProps,
+  QueuedRowControls,
+  focusReorderedQueueHandle,
+  isKeyboardContextMenuTrigger,
+  isQueueSectionReorderAllowed,
+  observeQueueSectionSendTiming,
+  resolveQueuedRowStates,
+} from "./QueueSectionParts";
+import type { ConversationBackend } from "./conversationCoreModel";
+import { moveQueuedMessageByDelta, moveQueuedMessageByIndex } from "./transcriptFeaturesModel";
 
-/** 队列展示项兼容扩展字段（向后兼容基础 QueuedMessageItem）。 */
-export interface QueueExtendedFields {
-  readonly action?: "compact" | "message";
-  readonly manualPaused?: boolean;
-  readonly paused?: boolean;
-  readonly pausedReason?: string;
-  readonly remoteDeliveryState?: "accepted" | "queued";
-  readonly awaitingReceipt?: boolean;
-  readonly pendingAction?: "steerQueued" | "pauseQueued" | "resumeQueued";
-  readonly canSendNow?: boolean;
-}
-
-export type QueueDisplayItem = QueuedMessageItem & QueueExtendedFields;
-
-export interface QueueSectionProps {
-  readonly items: readonly QueueDisplayItem[];
-  readonly backend?: ConversationBackend;
-  readonly supportsRemoteQueue?: boolean;
-  /** Claude 非 remoteQueue 会话是否开放第 0 行「立即执行全部」 */
-  readonly supportsQueueSendNow?: boolean;
-  readonly active?: boolean;
-  readonly compacting?: boolean;
-  readonly waitingForForm?: boolean;
-  readonly readOnly?: boolean;
-  readonly busy?: boolean;
-  readonly recovery?: QueuedEditRecoveryState | null;
-  readonly onReorderQueued?: (nextOrderIds: readonly string[]) => void;
-  readonly onEditQueued?: (item: QueueDisplayItem) => void;
-  readonly onSteerQueued?: (item: QueueDisplayItem) => void;
-  readonly onPauseQueued?: (item: QueueDisplayItem) => void;
-  readonly onResumeQueued?: (item: QueueDisplayItem) => void;
-  readonly onDeleteQueued?: (itemId: string) => void;
-  readonly onCheckQueuedEdit?: (editId: string) => void;
-  readonly onCopyRecoveryDraft?: (draftText: string) => void;
-  readonly onResumeQueuedEdit?: (editId: string) => void;
-  readonly onDismissQueuedEdit?: (editId: string) => void;
-  readonly onManualUnlockQueuedEdit?: (editId: string) => void;
-  readonly className?: string;
-}
+export {
+  focusReorderedQueueHandle,
+  isKeyboardContextMenuTrigger,
+  isQueueSectionReorderAllowed,
+  observeQueueSectionSendTiming,
+  type QueueDisplayItem,
+  type QueueExtendedFields,
+  type QueueSectionProps,
+};
 
 const POINTER_DRAG_THRESHOLD_PX = 4;
 const TOUCH_LONG_PRESS_MS = 240;
@@ -68,11 +45,6 @@ interface QueuedMessageRowProps {
   readonly isDragging: boolean;
   readonly isDragTarget: boolean;
   readonly onPointerDragStart: (event: ReactPointerEvent<HTMLElement>, itemId: string, fromHandle: boolean) => void;
-  readonly onDragStart: (event: DragEvent<HTMLDivElement>) => void;
-  readonly onDragOver: (event: DragEvent<HTMLDivElement>) => void;
-  readonly onDragLeave: () => void;
-  readonly onDrop: (event: DragEvent<HTMLDivElement>) => void;
-  readonly onDragEnd: () => void;
   readonly onKeyDown: (event: KeyboardEvent<HTMLElement>, allowPlainArrow: boolean) => void;
   readonly onSteerQueued?: (item: QueueDisplayItem) => void;
   readonly onPauseQueued?: (item: QueueDisplayItem) => void;
@@ -81,7 +53,7 @@ interface QueuedMessageRowProps {
   readonly onDeleteQueued?: (itemId: string) => void;
 }
 
-function resolveQueuedRowPresentation(params: {
+export function resolveQueuedRowPresentation(params: {
   readonly item: QueueDisplayItem;
   readonly index: number;
   readonly backend: ConversationBackend;
@@ -97,87 +69,12 @@ function resolveQueuedRowPresentation(params: {
   readonly onEditQueued?: (item: QueueDisplayItem) => void;
   readonly onDeleteQueued?: (itemId: string) => void;
 }) {
-  const { item, index, backend, supportsRemoteQueue, supportsQueueSendNow, active, compacting, waitingForForm, readOnly, busy } = params;
-  const compact = item.action === "compact";
-  const accepted = item.status === "accepted" || item.remoteDeliveryState === "accepted";
-  const awaitingReceipt = item.awaitingReceipt === true;
-  const pendingAction = item.pendingAction;
-  const steering = item.status === "steering" || pendingAction === "steerQueued";
-  const pausing = pendingAction === "pauseQueued";
-  const resuming = pendingAction === "resumeQueued";
-  const pendingInFlight = steering || pausing || resuming;
+  const { item } = params;
+  const states = resolveQueuedRowStates(params);
+  const { compact, accepted, awaitingReceipt, pendingInFlight, unavailable, alreadyPaused } = states;
 
-  // 用户要求（queue.js:572）：手动暂停单条消息不论是否执行中均变为“重试”并调 resumeQueued；非手动暂停空闲时显示“重试”。
-  const manualPaused = !accepted && !awaitingReceipt && !pendingInFlight && item.manualPaused === true;
-  const retryable =
-    manualPaused ||
-    (!active && !accepted && !awaitingReceipt && !pendingInFlight && typeof item.pausedReason === "string" && item.pausedReason.trim().length > 0);
-  const alreadyPaused =
-    typeof item.paused === "boolean" ? item.paused : manualPaused || (typeof item.pausedReason === "string" && item.pausedReason.trim().length > 0);
-
-  const isClaudeNativeOnly = backend === "claude" && !supportsRemoteQueue;
-  const showClaudeSendAll = isClaudeNativeOnly && supportsQueueSendNow && index === 0 && !readOnly;
-  const showPerRowControls = !readOnly && !isClaudeNativeOnly;
-
-  const primaryLabel = accepted
-    ? "已发送"
-    : steering
-      ? compact
-        ? "执行中"
-        : "引导中"
-      : pausing
-        ? "暂停中"
-        : resuming
-          ? "恢复中"
-          : awaitingReceipt
-            ? "待确认"
-            : retryable
-              ? "重试"
-              : compact
-                ? active
-                  ? "等待执行"
-                  : "执行"
-                : "引导";
-
-  const primaryDisabled =
-    readOnly ||
-    busy ||
-    accepted ||
-    awaitingReceipt ||
-    pendingInFlight ||
-    item.canSteer === false ||
-    item.canSendNow === false ||
-    (!manualPaused && (waitingForForm || compacting || (compact && active)));
-
-  const primaryTitle = retryable
-    ? item.pausedReason || "已暂停自动发送，点击重试恢复"
-    : waitingForForm && !manualPaused
-      ? "请先回答或取消当前问题表单"
-      : undefined;
-
-  const topQuotesCount = item.quotes?.length ?? 0;
-  const previewText = (item.displayPrompt || item.prompt || "").trim() || (topQuotesCount > 0 ? `含 ${topQuotesCount} 处引用` : "待执行消息");
-
-  // 菜单项：保留「暂停消息」（未暂停时暂停，已手动暂停且有恢复回调时显示「恢复发送」）与「删除消息 / 移除已发送记录」
-  const pauseOrResumeItem: PopoverMenuItem | null =
-    !accepted && (params.onPauseQueued || (manualPaused && params.onResumeQueued))
-      ? manualPaused && params.onResumeQueued
-        ? {
-            id: "resume",
-            label: "恢复发送",
-            icon: <Icon name="play" size={14} />,
-            disabled: readOnly || busy || awaitingReceipt || pendingInFlight,
-            onSelect: () => params.onResumeQueued?.(item),
-          }
-        : {
-            id: "pause",
-            label: "暂停消息",
-            icon: <Icon name="pauseMenu" size={14} />,
-            disabled: readOnly || busy || alreadyPaused || awaitingReceipt || pendingInFlight || item.canSendNow === false || !params.onPauseQueued,
-            onSelect: () => params.onPauseQueued?.(item),
-          }
-      : null;
-
+  // 用户要求消息队列菜单使用“暂停消息”“删除消息”，操作仍作用于当前单条消息。（LP-0644 按 6072e9be6 恢复）
+  // 用户要求在“消息队列更多”菜单删除项上方提供单条暂停功能；已暂停、待确认或不可操作的消息不再重复暂停。（LP-0644 按 6072e9be6 恢复）
   const menuItems: PopoverMenuItem[] = [
     ...(!compact && params.onEditQueued
       ? [
@@ -185,12 +82,23 @@ function resolveQueuedRowPresentation(params: {
             id: "edit",
             label: "编辑消息",
             icon: <Icon name="edit" size={14} />,
-            disabled: readOnly || busy || accepted || awaitingReceipt || pendingInFlight || item.canEdit === false,
+            // 用户要求（2026-12-09）：点击“编辑消息”直接将排队项取出为当前端普通草稿，不再受旧编辑事务身份或编辑栈上限限制。（LP-0644 按 6072e9be6 恢复）
+            disabled: accepted || awaitingReceipt || pendingInFlight || unavailable || item.canEdit === false,
             onSelect: () => params.onEditQueued?.(item),
           },
         ]
       : []),
-    ...(pauseOrResumeItem ? [pauseOrResumeItem] : []),
+    ...(!accepted && params.onPauseQueued
+      ? [
+          {
+            id: "pause",
+            label: "暂停消息",
+            icon: <Icon name="pauseMenu" size={14} />,
+            disabled: alreadyPaused || awaitingReceipt || pendingInFlight || unavailable || item.canSendNow === false,
+            onSelect: () => params.onPauseQueued?.(item),
+          },
+        ]
+      : []),
     ...(params.onDeleteQueued
       ? [
           {
@@ -198,7 +106,7 @@ function resolveQueuedRowPresentation(params: {
             label: accepted ? "移除已发送记录" : "删除消息",
             icon: <Icon name="trash" size={14} />,
             danger: true,
-            disabled: readOnly || busy || pendingInFlight || item.canDelete === false,
+            disabled: pendingInFlight || unavailable || item.canDelete === false,
             onSelect: () => params.onDeleteQueued?.(item.id),
           },
         ]
@@ -215,21 +123,23 @@ function resolveQueuedRowPresentation(params: {
   }));
 
   return {
-    compact,
-    accepted,
-    awaitingReceipt,
-    pendingInFlight,
-    manualPaused,
-    retryable,
-    alreadyPaused,
-    isClaudeNativeOnly,
-    showClaudeSendAll,
-    showPerRowControls,
-    primaryLabel,
-    primaryDisabled,
-    primaryTitle,
-    topQuotesCount,
-    previewText,
+    compact: states.compact,
+    accepted: states.accepted,
+    awaitingReceipt: states.awaitingReceipt,
+    pendingInFlight: states.pendingInFlight,
+    manualPaused: states.manualPaused,
+    retryable: states.retryable,
+    alreadyPaused: states.alreadyPaused,
+    isClaudeNativeOnly: states.isClaudeNativeOnly,
+    showClaudeSendAll: states.showClaudeSendAll,
+    showPerRowControls: states.showPerRowControls,
+    primaryLabel: states.primaryLabel,
+    primaryAriaLabel: states.primaryAriaLabel,
+    primaryDisabled: states.primaryDisabled,
+    primaryTitle: states.primaryTitle,
+    menuDisabled: states.menuDisabled,
+    topQuotesCount: states.topQuotesCount,
+    previewText: states.previewText,
     menuItems,
     contextMenuItems,
   };
@@ -250,11 +160,6 @@ function QueuedMessageRow({
   isDragging,
   isDragTarget,
   onPointerDragStart,
-  onDragStart,
-  onDragOver,
-  onDragLeave,
-  onDrop,
-  onDragEnd,
   onKeyDown,
   onSteerQueued,
   onPauseQueued,
@@ -277,8 +182,10 @@ function QueuedMessageRow({
     showClaudeSendAll,
     showPerRowControls,
     primaryLabel,
+    primaryAriaLabel,
     primaryDisabled,
     primaryTitle,
+    menuDisabled,
     topQuotesCount,
     previewText,
     menuItems,
@@ -300,6 +207,22 @@ function QueuedMessageRow({
     onDeleteQueued,
   });
 
+  // 按 6072e9be6 恢复（LP-0062 C2-0468）：队列项确认/表单状态变化时收起陈旧行内菜单，防止触发过时写操作。
+  useEffect(() => {
+    setMoreMenuOpen(false);
+    setContextPoint(null);
+  }, [
+    item.pendingAction,
+    item.awaitingReceipt,
+    item.manualPaused,
+    item.paused,
+    item.remoteDeliveryState,
+    item.submissionStatus,
+    waitingForForm,
+    compacting,
+    busy,
+  ]);
+
   const handlePrimaryClick = () => {
     if (primaryDisabled) return;
     if (manualPaused) {
@@ -317,18 +240,13 @@ function QueuedMessageRow({
       data-message-id={item.id}
       data-reorderable={reorderAllowed ? "true" : "false"}
       data-paused={alreadyPaused ? "true" : undefined}
-      draggable={reorderAllowed}
+      aria-grabbed={isDragging ? "true" : undefined}
       onPointerDown={event => {
         if (!reorderAllowed || event.pointerType !== "mouse") return;
         const target = event.target as HTMLElement | null;
         if (target?.closest("button,a,input,textarea,select")) return;
         onPointerDragStart(event, item.id, false);
       }}
-      onDragStart={onDragStart}
-      onDragOver={onDragOver}
-      onDragLeave={onDragLeave}
-      onDrop={onDrop}
-      onDragEnd={onDragEnd}
       onKeyDown={event => onKeyDown(event, false)}
       onContextMenu={event => {
         if (readOnly || isClaudeNativeOnly || (backend === "claude" && accepted) || contextMenuItems.length === 0) return;
@@ -336,6 +254,21 @@ function QueuedMessageRow({
         if (target?.closest(".queued-drag-handle")) return;
         event.preventDefault();
         event.stopPropagation();
+        const nativeEvt = event.nativeEvent as PointerEvent | MouseEvent;
+        // 按 6072e9be6 恢复（LP-0644）：键盘右键锚定到该行更多按钮展开菜单，指针右键按指针坐标弹出。
+        if (
+          isKeyboardContextMenuTrigger({
+            clientX: event.clientX,
+            clientY: event.clientY,
+            button: nativeEvt?.button,
+            pointerType: (nativeEvt as PointerEvent | undefined)?.pointerType,
+            pointerId: (nativeEvt as PointerEvent | undefined)?.pointerId,
+          })
+        ) {
+          setContextPoint(null);
+          if (!menuDisabled) setMoreMenuOpen(true);
+          return;
+        }
         setMoreMenuOpen(false);
         setContextPoint({ x: event.clientX, y: event.clientY });
       }}
@@ -352,10 +285,12 @@ function QueuedMessageRow({
         <button
           type="button"
           data-role="queued-drag-handle"
-          aria-label={`拖动或按上下方向键调整第 ${index + 1} 条排队消息顺序`}
+          aria-label="拖动调整排队顺序"
           aria-keyshortcuts="ArrowUp ArrowDown"
           title="拖动消息或左侧手柄排序；手机请长按手柄，也可使用上下方向键"
           disabled={!reorderAllowed}
+          onClick={event => event.preventDefault()}
+          onDragStart={event => event.preventDefault()}
           onPointerDown={event => {
             if (reorderAllowed) onPointerDragStart(event, item.id, true);
           }}
@@ -384,83 +319,36 @@ function QueuedMessageRow({
 
       <p className={cn("queued-message-text m-0 min-w-0 flex-1 truncate text-[1rem] leading-[1.4] text-muted", alreadyPaused && "opacity-80")}>{previewText}</p>
 
-      {showClaudeSendAll ? (
-        <button
-          type="button"
-          data-role="queued-send-all-btn"
-          title="停止当前回复并执行全部排队消息，保留原版 CLI 未发送草稿"
-          disabled={!active || readOnly || busy || compacting || awaitingReceipt || accepted}
-          onClick={() => onSteerQueued?.(item)}
-          className="queued-steer-button elves-focus-ring inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[7px] border-0 bg-transparent px-[7px] text-[length:var(--control-font-size-sm,12px)] text-muted hover:enabled:bg-hover hover:enabled:text-fg disabled:cursor-not-allowed disabled:opacity-45"
-        >
-          <Icon name="play" size={14} />
-          <span>立即执行全部</span>
-        </button>
-      ) : null}
-
-      {showPerRowControls ? (
-        <div className="flex shrink-0 items-center gap-0.5">
-          {onSteerQueued || onResumeQueued ? (
-            <button
-              type="button"
-              data-role="queued-steer-btn"
-              data-action={manualPaused ? "resume" : retryable ? "retry" : compact ? "compact" : "steer"}
-              disabled={primaryDisabled}
-              title={primaryTitle}
-              aria-label={primaryLabel}
-              onClick={handlePrimaryClick}
-              className={cn(
-                "queued-steer-button elves-focus-ring inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[7px] border-0 bg-transparent px-[7px] text-[length:var(--control-font-size-sm,12px)] hover:enabled:bg-hover hover:enabled:text-fg disabled:cursor-not-allowed disabled:opacity-45",
-                manualPaused ? "text-warning-text" : "text-muted",
-              )}
-            >
-              {pendingInFlight ? (
-                <Spinner size={12} data-icon="sessionActive" />
-              ) : (
-                <Icon name={retryable ? "retry" : compact ? "compactContext" : "steer"} size={14} />
-              )}
-              <span>{primaryLabel}</span>
-            </button>
-          ) : null}
-
-          {menuItems.length > 0 && !(backend === "claude" && accepted) ? (
-            <PopoverMenu
-              open={moreMenuOpen}
-              onOpenChange={setMoreMenuOpen}
-              items={menuItems}
-              side="top"
-              menuWidth={112}
-              popupAutoWidth
-              trigger={
-                <button
-                  type="button"
-                  data-role="queued-more-btn"
-                  aria-label="排队消息操作"
-                  disabled={busy}
-                  // 用户要求（2026-12-18，对齐 6072e9be6 tokens.css:142 & conversation.css:1269）：排队行「…」纯图标按钮悬停保持透明无灰底，仅提亮前景并按压降透。
-                  className="queued-menu-button elves-focus-ring inline-grid h-7 w-7 max-[760px]:h-8 max-[760px]:w-8 shrink-0 cursor-pointer place-items-center rounded-[7px] border-0 bg-transparent p-0 text-muted hover:enabled:text-fg active:enabled:opacity-65 disabled:cursor-not-allowed disabled:opacity-40"
-                >
-                  <Icon name="moreHorizontal" size={16} />
-                </button>
-              }
-            />
-          ) : null}
-        </div>
-      ) : null}
-
-      {/* Q-05：整行右键在鼠标 (clientX, clientY) 就地弹出 3 项菜单 */}
-      {contextPoint ? (
-        <ContextMenu
-          open
-          anchorPoint={contextPoint}
-          onOpenChange={open => {
-            if (!open) setContextPoint(null);
-          }}
-          items={contextMenuItems}
-          minWidth={112}
-          ariaLabel="排队消息右键菜单"
-        />
-      ) : null}
+      <QueuedRowControls
+        item={item}
+        backend={backend}
+        active={active}
+        readOnly={readOnly}
+        busy={busy}
+        compacting={compacting}
+        compact={compact}
+        accepted={accepted}
+        awaitingReceipt={awaitingReceipt}
+        pendingInFlight={pendingInFlight}
+        manualPaused={manualPaused}
+        retryable={retryable}
+        showClaudeSendAll={showClaudeSendAll}
+        showPerRowControls={showPerRowControls}
+        primaryLabel={primaryLabel}
+        primaryAriaLabel={primaryAriaLabel}
+        primaryDisabled={primaryDisabled}
+        primaryTitle={primaryTitle}
+        menuDisabled={menuDisabled}
+        menuItems={menuItems}
+        contextMenuItems={contextMenuItems}
+        moreMenuOpen={moreMenuOpen}
+        setMoreMenuOpen={setMoreMenuOpen}
+        contextPoint={contextPoint}
+        setContextPoint={setContextPoint}
+        hasPrimaryAction={Boolean(onSteerQueued || onResumeQueued)}
+        onPrimaryClick={handlePrimaryClick}
+        onClaudeSendAll={() => onSteerQueued?.(item)}
+      />
     </div>
   );
 }
@@ -474,8 +362,10 @@ function QueuedMessageRow({
  * - Q-05：`⋯` 按钮（28/32px）+ 整行右键 `(clientX, clientY)` 就地弹出 3 项菜单；
  * - 支持鼠标 4px 拖动、触屏长按 240ms 指针拖拽、HTML5 拖拽以及方向键 / `Alt+↑/↓` 键盘重排。
  */
+// 用户要求侧边会话与主会话共用同一套排队消息展示、拖拽/键盘排序、引导/重试按钮与更多/右键操作菜单。（LP-0642 按 6072e9be6 恢复）
 export function QueueSection({
   items,
+  threadId = null,
   backend = "codex",
   supportsRemoteQueue = true,
   supportsQueueSendNow = false,
@@ -484,7 +374,10 @@ export function QueueSection({
   waitingForForm = false,
   readOnly = false,
   busy = false,
+  paneVisible = true,
+  paneDisposed = false,
   recovery = null,
+  onNotice,
   onReorderQueued,
   onEditQueued,
   onSteerQueued,
@@ -500,147 +393,122 @@ export function QueueSection({
 }: QueueSectionProps) {
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
+  const sectionRef = useRef<HTMLElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
-  const pointerCleanupRef = useRef<(() => void) | null>(null);
+  const pendingFocusHandleIdRef = useRef<string | null>(null);
+  const renderStartedAt = typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
+  const latestItemsRef = useRef(items);
+  latestItemsRef.current = items;
+  const latestCallbacksRef = useRef({ onReorderQueued, onNotice });
+  latestCallbacksRef.current = { onReorderQueued, onNotice };
+  const latestPaneActiveRef = useRef(!paneDisposed && paneVisible !== false);
+  latestPaneActiveRef.current = !paneDisposed && paneVisible !== false;
+  const dragControllerRef = useRef<ReturnType<typeof createQueuePointerDragController> | null>(null);
+
+  if (!dragControllerRef.current) {
+    dragControllerRef.current = createQueuePointerDragController({
+      pointerDragThresholdPx: POINTER_DRAG_THRESHOLD_PX,
+      touchLongPressMs: TOUCH_LONG_PRESS_MS,
+      onStateChange: ({ draggingId: nextDragging, dragOverId: nextOver }) => {
+        setDraggingId(nextDragging);
+        setDragOverId(nextOver);
+      },
+      onCommit: (sourceId, targetId) => {
+        if (!latestPaneActiveRef.current) return;
+        const current = latestItemsRef.current;
+        const fromIndex = current.findIndex(item => item.id === sourceId);
+        const toIndex = current.findIndex(item => item.id === targetId);
+        if (fromIndex >= 0 && toIndex >= 0) {
+          latestCallbacksRef.current.onReorderQueued?.(moveQueuedMessageByIndex(current, fromIndex, toIndex).map(item => item.id));
+        }
+      },
+      onCancelNotice: message => {
+        const notify = latestCallbacksRef.current.onNotice ?? QUEUE_DRAG_NOTICE_DEFAULT;
+        notify(message, false);
+      },
+    });
+  }
+
+  const itemIdsKey = items.map(item => item.id).join("\u0000");
+
+  useEffect(() => {
+    dragControllerRef.current?.handleItemsChanged(items.map(item => item.id));
+    if (pendingFocusHandleIdRef.current) {
+      const targetId = pendingFocusHandleIdRef.current;
+      pendingFocusHandleIdRef.current = null;
+      focusReorderedQueueHandle(listRef.current, targetId);
+    }
+  }, [itemIdsKey]);
+
+  // 按 6072e9be6 恢复（LP-0052）：每次队列 DOM 提交后上报队列渲染/移除观察。
+  useEffect(() => {
+    if (paneDisposed || !paneVisible || !sectionRef.current) return;
+    const now = typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
+    observeQueueSectionSendTiming(threadId, sectionRef.current, Math.max(0, now - renderStartedAt));
+  }, [itemIdsKey, paneDisposed, paneVisible, threadId]);
+
+  useEffect(() => {
+    if (paneDisposed || !paneVisible) {
+      dragControllerRef.current?.finish({ commit: false });
+      setDraggingId(null);
+      setDragOverId(null);
+    }
+  }, [paneDisposed, paneVisible]);
 
   useEffect(() => {
     return () => {
-      pointerCleanupRef.current?.();
+      dragControllerRef.current?.finish({ commit: false });
     };
   }, []);
 
-  const showRecovery = Boolean(recovery && recovery.editState !== "committed" && recovery.editState !== "canceled");
+  // 按 6072e9be6 恢复（LP-0647）：旧位置 assets/harness/features/queue/queued-edit-recovery.js:231-232
+  // committed / canceled 态保留恢复横幅并展示核对提醒，不再直接隐藏。
+  const showRecovery = Boolean(recovery);
   if (items.length === 0 && !showRecovery) return null;
 
-  const reorderAllowed = Boolean(onReorderQueued) && canReorderQueuedMessages(items, { readOnly, busy, backend, supportsRemoteQueue });
+  const reorderAllowed = isQueueSectionReorderAllowed(items, {
+    hasOnReorder: Boolean(onReorderQueued),
+    readOnly,
+    busy,
+    backend,
+    supportsRemoteQueue,
+    paneVisible,
+    paneDisposed,
+  });
 
   const commitReorder = (nextItems: readonly QueueDisplayItem[]) => {
     onReorderQueued?.(nextItems.map(item => item.id));
   };
 
   const handlePointerDragStart = (event: ReactPointerEvent<HTMLElement>, sourceId: string, fromHandle: boolean) => {
-    if (!reorderAllowed || typeof window === "undefined") return;
-    if (event.pointerType === "mouse" && event.button !== 0) return;
-    if (event.pointerType === "touch" && !fromHandle) return;
-    pointerCleanupRef.current?.();
-
-    const startX = event.clientX;
-    const startY = event.clientY;
-    const pointerId = event.pointerId;
-    let engaged = false;
-    let currentOverId: string | null = null;
-    let touchTimer: ReturnType<typeof setTimeout> | null = null;
-
-    const cleanup = () => {
-      if (touchTimer) {
-        clearTimeout(touchTimer);
-        touchTimer = null;
-      }
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onEnd);
-      window.removeEventListener("pointercancel", onCancel);
-      pointerCleanupRef.current = null;
-    };
-
-    const resolveTargetRowId = (clientY: number): string | null => {
-      const rows = listRef.current?.querySelectorAll<HTMLElement>("[data-role='queued-message-row']");
-      if (!rows || rows.length === 0) return null;
-      for (const row of rows) {
-        const rect = row.getBoundingClientRect();
-        if (clientY >= rect.top && clientY <= rect.bottom) {
-          return row.dataset.messageId || null;
-        }
-      }
-      return null;
-    };
-
-    const engage = () => {
-      if (engaged) return;
-      engaged = true;
-      setDraggingId(sourceId);
-    };
-
-    if (event.pointerType === "touch") {
-      touchTimer = setTimeout(engage, TOUCH_LONG_PRESS_MS);
-    }
-
-    const onMove = (moveEvent: PointerEvent) => {
-      if (moveEvent.pointerId !== pointerId) return;
-      const dist = Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY);
-      if (!engaged) {
-        if (event.pointerType === "touch") {
-          if (dist > 10) cleanup();
-          return;
-        }
-        if (dist < POINTER_DRAG_THRESHOLD_PX) return;
-        engage();
-      }
-      const targetId = resolveTargetRowId(moveEvent.clientY);
-      if (targetId && targetId !== sourceId) {
-        currentOverId = targetId;
-        setDragOverId(targetId);
-      }
-    };
-
-    const onEnd = (upEvent: PointerEvent) => {
-      if (upEvent.pointerId !== pointerId) return;
-      cleanup();
-      if (engaged && currentOverId && currentOverId !== sourceId) {
-        const fromIndex = items.findIndex(item => item.id === sourceId);
-        const toIndex = items.findIndex(item => item.id === currentOverId);
-        if (fromIndex >= 0 && toIndex >= 0) {
-          commitReorder(moveQueuedMessageByIndex(items, fromIndex, toIndex));
-        }
-      }
-      setDraggingId(null);
-      setDragOverId(null);
-    };
-
-    const onCancel = () => {
-      cleanup();
-      setDraggingId(null);
-      setDragOverId(null);
-    };
-
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onEnd);
-    window.addEventListener("pointercancel", onCancel);
-    pointerCleanupRef.current = cleanup;
-  };
-
-  const handleDragStart = (event: DragEvent<HTMLDivElement>, id: string) => {
     if (!reorderAllowed) return;
-    setDraggingId(id);
-    event.dataTransfer.effectAllowed = "move";
-    event.dataTransfer.setData("text/plain", id);
-  };
-
-  const handleDragOver = (event: DragEvent<HTMLDivElement>, targetId: string) => {
-    if (!reorderAllowed || !draggingId || draggingId === targetId) return;
-    event.preventDefault();
-    event.dataTransfer.dropEffect = "move";
-    setDragOverId(targetId);
-  };
-
-  const handleDrop = (event: DragEvent<HTMLDivElement>, targetId: string) => {
-    event.preventDefault();
-    const sourceId = draggingId || event.dataTransfer.getData("text/plain");
-    setDraggingId(null);
-    setDragOverId(null);
-    if (!reorderAllowed || !sourceId || sourceId === targetId) return;
-    const fromIndex = items.findIndex(item => item.id === sourceId);
-    const toIndex = items.findIndex(item => item.id === targetId);
-    if (fromIndex < 0 || toIndex < 0) return;
-    commitReorder(moveQueuedMessageByIndex(items, fromIndex, toIndex));
+    dragControllerRef.current?.start(
+      {
+        pointerId: event.pointerId,
+        pointerType: event.pointerType,
+        button: event.button,
+        isPrimary: event.isPrimary,
+        clientX: event.clientX,
+        clientY: event.clientY,
+        isTrusted: event.nativeEvent?.isTrusted === true,
+        preventDefault: () => event.preventDefault(),
+      },
+      sourceId,
+      fromHandle,
+      items.map(item => item.id),
+      listRef.current,
+    );
   };
 
   const handleRowKeyDown = (event: KeyboardEvent<HTMLElement>, item: QueueDisplayItem, allowPlainArrow: boolean) => {
-    if (!reorderAllowed) return;
+    if (!reorderAllowed || dragControllerRef.current?.isActive()) return;
     if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
     if (!allowPlainArrow && !event.altKey) return;
     event.preventDefault();
     const moved = moveQueuedMessageByDelta(items, item.id, event.key === "ArrowUp" ? -1 : 1);
     if (moved.changed) {
+      if (event.nativeEvent?.isTrusted === true) performAndroidHapticFeedback("drag-tick");
+      pendingFocusHandleIdRef.current = item.id;
       commitReorder(moved.items);
     }
   };
@@ -652,6 +520,7 @@ export function QueueSection({
 
   return (
     <section
+      ref={sectionRef}
       data-role="queue-section"
       aria-label={sectionAriaLabel}
       className={cn("queued-area flex w-full min-w-0 flex-col", draggingId && "queue-reordering", className)}
@@ -693,16 +562,6 @@ export function QueueSection({
               isDragging={draggingId === item.id}
               isDragTarget={dragOverId === item.id && draggingId !== item.id}
               onPointerDragStart={handlePointerDragStart}
-              onDragStart={event => handleDragStart(event, item.id)}
-              onDragOver={event => handleDragOver(event, item.id)}
-              onDragLeave={() => {
-                if (dragOverId === item.id) setDragOverId(null);
-              }}
-              onDrop={event => handleDrop(event, item.id)}
-              onDragEnd={() => {
-                setDraggingId(null);
-                setDragOverId(null);
-              }}
               onKeyDown={(event, allowPlainArrow) => handleRowKeyDown(event, item, allowPlainArrow)}
               onSteerQueued={onSteerQueued}
               onPauseQueued={onPauseQueued}

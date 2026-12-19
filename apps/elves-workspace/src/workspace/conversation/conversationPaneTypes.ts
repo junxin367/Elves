@@ -1,12 +1,17 @@
 import type { MutableRefObject, ReactNode, RefObject } from "react";
-import type { MarkdownViewProps, MermaidBlockRenderProps } from "../../engines/markdown";
+import type { CopyImageResult, MarkdownViewProps, MermaidBlockRenderProps } from "../../engines/markdown";
 import type { ScrollAnchorController } from "../../engines/virtual";
-import type { QuestionSubmissionPayload } from "./ApprovalDock";
+import type { MessageEditCapabilities, MessageEditOnboardingState } from "../../protocol/messages/message-edit";
+import type { ActivityBodyEntry, ActivityExtraBodyEntry } from "../workspaceViewProjectors";
+import type { ApprovalDecisionExtra, QuestionSubmissionPayload } from "./ApprovalDock";
 import type { ConversationDockStageOptionalExtras } from "./ConversationDockStage";
 import type { NewChatInstanceOption, NewChatProjectOption, PendingReceiptItem } from "./ComposerBanners";
+import type { GoalRecoveryNotice } from "./GoalBannerCard";
+import type { MediaRetryResult } from "./MediaLightbox";
 import type { MessageEditSavePayload } from "./MessageEditInline";
 import type {
   ActiveGoalSnapshot,
+  ActivityStepItem,
   ApprovalDecision,
   ApprovalDockMode,
   ApprovalRequestItem,
@@ -57,6 +62,12 @@ export interface VideoPreviewTarget {
   readonly title: string;
 }
 
+/** 按 6072e9be6 恢复（LP-0561）：分支来源会话元数据，用于正文顶部「继续自聊天」跳转横幅。 */
+export interface ForkSourceInfo {
+  readonly threadId: string;
+  readonly title?: string | null;
+}
+
 export interface ConversationPaneProps extends Partial<ConversationDockStageOptionalExtras> {
   /** 多实例会话面板权威身份（main / side / subagent + bindingEpoch + capabilities） */
   readonly pane: ConversationPaneIdentity;
@@ -74,10 +85,18 @@ export interface ConversationPaneProps extends Partial<ConversationDockStageOpti
   readonly activeLaunchToken?: string | null;
   readonly hasStaleQueueOnly?: boolean;
   readonly sending?: boolean;
+  /** 按 6072e9be6 恢复（LP-0193）：旧位置 assets/harness/features/conversation/history-view.js:700-733；透传面板级运行态与会话能力供 describeMessageObject 单源裁决。 */
+  readonly busy?: boolean;
+  readonly stopping?: boolean;
+  readonly hasPendingReceipt?: boolean;
+  readonly threadCapabilities?: Readonly<Record<string, boolean | undefined>> | null;
+  readonly forkHistorySupported?: boolean;
   /** 分页加载更早历史 */
   readonly hasOlderItems?: boolean;
   readonly isLoadingOlder?: boolean;
   readonly onAtTopLoadOlder?: () => void | Promise<void>;
+  /** 按 6072e9be6 恢复（LP-0617）：旧位置 assets/harness/features/messages/activity.js:402；展开活动组时按需加载该轮较早过程记录 */
+  readonly onLoadOlderTurnItems?: (turnId: string, cursor: string) => void | Promise<void>;
   /** 排队消息区与断线编辑恢复 */
   readonly queuedMessages?: readonly QueuedMessageItem[];
   readonly supportsRemoteQueue?: boolean;
@@ -98,7 +117,7 @@ export interface ConversationPaneProps extends Partial<ConversationDockStageOpti
   readonly onCheckCompactionReceipt?: () => void;
   readonly onReloadCompaction?: () => void;
   readonly onManualUnlockCompaction?: () => void;
-  /** 审批、提问与 MCP Elicitation 队列（仅非只读且 canApprove 面板展示） */
+  /** 审批、提问与 MCP Elicitation 队列（只读或无审批权限时以只读卡片展示内容与无权提示） */
   readonly approvals?: readonly ApprovalRequestItem[];
   readonly questions?: readonly QuestionRequestItem[];
   readonly elicitations?: readonly ElicitationRequestItem[];
@@ -106,10 +125,14 @@ export interface ConversationPaneProps extends Partial<ConversationDockStageOpti
   readonly dockRequestOrder?: readonly string[];
   readonly dockMode?: ApprovalDockMode;
   readonly onDockModeChange?: (nextMode: ApprovalDockMode) => void;
-  readonly onApproveDecision?: (requestId: string, decision: ApprovalDecision, extra?: { readonly optionId?: string }) => void;
+  // 按 6072e9be6 恢复（LP-0456）：完整透传 ApprovalDecisionExtra（optionId / optionIndex / feedback）。
+  readonly onApproveDecision?: (requestId: string, decision: ApprovalDecision, extra?: ApprovalDecisionExtra) => void;
   readonly onSubmitQuestion?: (payload: QuestionSubmissionPayload) => void;
   readonly onCancelQuestion?: (requestId: string, kind: "cancel" | "deny") => void;
   readonly onSkipQuestion?: (requestId: string) => void;
+  // 按 6072e9be6 恢复（LP-0452）：异步问答 unknown 态「查回执」「已人工确认」解除锁定宿主回调。
+  readonly onCheckAsyncReceipt?: (requestId: string) => void;
+  readonly onUnlockAsyncReceipt?: (requestId: string) => void;
   readonly onSubmitElicitation?: (payload: ElicitationSubmissionPayload) => void;
   /** 输入区受控状态与模型配置（subagent 只读面板自动隐藏） */
   readonly composerText?: string;
@@ -143,6 +166,9 @@ export interface ConversationPaneProps extends Partial<ConversationDockStageOpti
   readonly onPermissionModeChange?: (mode: string) => void;
   readonly tokenUsage?: SessionTokenUsageMetrics | null;
   readonly sendShortcut?: "enter" | "ctrl_enter";
+  /** 按 6072e9be6 恢复（LP-0082）：共享会话发送方式与执行中直发引导状态透传 */
+  readonly sendMode?: "steer" | "queue";
+  readonly canSteerOnSend?: boolean;
   readonly composerPlaceholder?: string;
   readonly onSubmitPrompt?: (payload: PromptSubmitPayload) => void;
   readonly onStopRun?: () => void;
@@ -181,10 +207,15 @@ export interface ConversationPaneProps extends Partial<ConversationDockStageOpti
   readonly onEditScheduledMessage?: (item: ScheduledMessageItem) => void;
   readonly onCancelScheduledMessage?: (itemId: string) => void;
   readonly activeGoal?: ActiveGoalSnapshot | null;
+  /** 按 6072e9be6 恢复（LP-0386 / LP-0449）：无活跃目标或待核对目标回执时在顶部目标条展示恢复行与核对/刷新/解锁操作 */
+  readonly goalRecovery?: GoalRecoveryNotice | null;
   readonly onPauseGoal?: () => void;
   readonly onResumeGoal?: () => void;
   readonly onEditGoal?: () => void;
   readonly onCancelGoal?: () => void;
+  readonly onCheckGoalReceipt?: () => void;
+  readonly onReloadGoal?: () => void;
+  readonly onManualUnlockGoal?: () => void;
   readonly promptOptimization?: PromptOptimizationState | null;
   readonly onTriggerPromptOptimization?: () => void;
   readonly onCancelPromptOptimization?: () => void;
@@ -202,6 +233,19 @@ export interface ConversationPaneProps extends Partial<ConversationDockStageOpti
   readonly onEditAndResend?: (item: TranscriptItem) => void;
   readonly editingMessageId?: string | null;
   readonly editingSubmitting?: boolean;
+  /** 按 6072e9be6 恢复（LP-0627、LP-0629）：行内编辑态能力、锁定/陈旧、进度、错误与 AGY 首次引导透传契约 */
+  readonly threadModelId?: string | null;
+  readonly threadReasoningEffort?: string | null;
+  readonly editingCapabilities?: MessageEditCapabilities | null;
+  readonly editingLocked?: boolean;
+  readonly editingPending?: boolean;
+  readonly editingUnavailable?: boolean;
+  readonly editingError?: string | null;
+  readonly editingProgressStage?: string | null;
+  readonly editingOnboarding?: MessageEditOnboardingState | null;
+  readonly onClearEditingError?: () => void;
+  readonly onLaunchEditingOnboardingTerminal?: () => void | Promise<void>;
+  readonly onCopyEditingOnboardingCommand?: (command: string) => boolean | Promise<boolean>;
   readonly onSaveMessageEdit?: (payload: MessageEditSavePayload) => void;
   readonly onCancelMessageEdit?: () => void;
   readonly onSwitchMessageEditVersion?: (item: TranscriptItem, versionIndex: number) => void;
@@ -213,14 +257,24 @@ export interface ConversationPaneProps extends Partial<ConversationDockStageOpti
   readonly onRetryTurnError?: (item: TranscriptItem) => void;
   readonly navOwnerScope?: string;
   readonly showUserMessageNavRail?: boolean;
+  /** 按 6072e9be6 恢复（LP-0584 / LP-0587）：透传远端目录加载中禁态与导航失败 Toast 通知回调。 */
+  readonly navSyncLoading?: boolean;
+  readonly onNavNotice?: (message: string, isError?: boolean) => void;
   readonly onJumpToMessage?: (messageId: string, entry?: UserMessageNavEntry) => void;
   readonly onOpenFileLink?: (path: string, line?: number | null) => void;
   readonly onOpenBrowser?: MarkdownViewProps["onOpenBrowser"];
   readonly getFileMenuOptions?: MarkdownViewProps["getFileMenuOptions"];
   readonly openFileContextMenu?: MarkdownViewProps["openFileContextMenu"];
   readonly prefetchFileContextMenu?: MarkdownViewProps["prefetchFileContextMenu"];
+  /** 按 6072e9be6 恢复（LP-0303）：隐式文件引用批量校验（/api/workspace/paths-exist）与原位升级回调透传 */
+  readonly verifyImplicitFileRefs?: MarkdownViewProps["verifyImplicitFileRefs"];
+  readonly resolveImplicitFileRef?: MarkdownViewProps["resolveImplicitFileRef"];
+  readonly probeImplicitFileRefs?: MarkdownViewProps["probeImplicitFileRefs"];
+  readonly implicitFileRefOwnerKey?: MarkdownViewProps["implicitFileRefOwnerKey"];
   readonly onCopyImageStatus?: MarkdownViewProps["onCopyImageStatus"];
-  readonly onRetryMedia?: (asset: TranscriptMediaAsset, item?: TranscriptItem) => void;
+  /** 按 6072e9be6 恢复（LP-0266）：绑定会话/选择代次/设备授权标识并返回 Promise 的图片重读契约 */
+  readonly retryOwnerKey?: string;
+  readonly onRetryMedia?: (asset: TranscriptMediaAsset, item?: TranscriptItem) => void | MediaRetryResult | Promise<MediaRetryResult>;
   readonly onOpenVideo?: (target: VideoPreviewTarget) => void;
   readonly onCopyCode?: (code: string, language: string) => void;
   readonly onCheckReceiptStatus?: (receipt: TranscriptItem) => void;
@@ -233,6 +287,46 @@ export interface ConversationPaneProps extends Partial<ConversationDockStageOpti
   /** 会话历史加载失败文案（无框内联展示 errorCircle + 文案 + 重试按钮，对齐 6072e9be6） */
   readonly historyError?: string | null;
   readonly onRetryHistory?: () => void;
+  /** 按 6072e9be6 恢复（LP-0566）：旧位置 assets/harness/features/conversation/history.js:809-832；历史未初始化时不误显空会话 */
+  readonly historyInitialized?: boolean;
+  /** 按 6072e9be6 恢复（LP-0657 / LP-0848）：旧位置 assets/harness/features/quotes/toolbar.js:239-246；划词工具条复制回调 */
+  readonly onCopySelection?: (text: string) => void;
+  /** 按 6072e9be6 恢复（LP-0561）：分支来源会话横幅（「继续自聊天：<原会话>」）及点击跳转回调 */
+  readonly forkedFrom?: ForkSourceInfo | null;
+  readonly onSelectForkSource?: (originThreadId: string) => void;
   readonly emptyState?: ReactNode;
+  readonly className?: string;
+}
+
+export interface ActivityHistoryLoadMeta {
+  readonly turnId: string;
+  readonly cursor: string;
+}
+
+export interface ActivityGroupProps {
+  readonly groupId: string;
+  readonly activityKey?: string;
+  readonly steps: readonly ActivityStepItem[];
+  readonly entries?: readonly ActivityBodyEntry[];
+  readonly running?: boolean;
+  readonly durationMs?: number | null;
+  readonly startedAtMs?: number | null;
+  readonly collapsible?: boolean;
+  readonly showSummary?: boolean;
+  readonly summaryLabel?: string | null;
+  readonly workCount?: number;
+  readonly defaultOpen?: boolean;
+  readonly pausedForApproval?: boolean;
+  readonly compacting?: boolean;
+  readonly deferWorkingBelow?: boolean;
+  readonly historyLoad?: ActivityHistoryLoadMeta | null;
+  readonly onLoadTurnHistory?: (turnId: string, cursor: string) => void | Promise<void>;
+  readonly onToggleOpen?: (open: boolean) => void;
+  readonly renderExtraEntry?: (entry: ActivityExtraBodyEntry) => ReactNode;
+  readonly onOpenFileLink?: (path: string, line?: number | null) => void;
+  readonly onCopyCode?: (code: string, language: string) => void;
+  readonly onHydrateToolOutput?: (stepId: string) => void | Promise<void>;
+  readonly onOpenMediaImage?: (asset: TranscriptMediaAsset, allMedia: readonly TranscriptMediaAsset[]) => void;
+  readonly onCopyImageStatus?: (result: CopyImageResult) => void;
   readonly className?: string;
 }

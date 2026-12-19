@@ -1,0 +1,509 @@
+import { Icon, Spinner } from "@elves/ui";
+import { useEffect, useRef } from "react";
+import { FastModeToggle, PromptOptimizationControls, ScheduledSendDialog } from "./ComposerAuxBars";
+import { shouldResetSlashSuppressionForOptimization } from "./ComposerBanners";
+import { ComposerPermissionSelect } from "./ComposerToolbarMenus";
+import type { DerivedComposerSnapshot } from "./composerViewModel";
+import type { SendDisposition } from "./conversationModel";
+import type { PromptComposerSendControls } from "./promptComposerGuards";
+import { type PromptComposerExtendedProps, resolvePromptComposerPermissionSelectProps } from "./promptComposerModel";
+import type { PromptComposerProps, PromptEditorHandle } from "./promptComposerTypes";
+import type { usePromptComposerHandlers } from "./usePromptComposerHandlers";
+import { InlineQuotePreviewPopover, type InlineQuotePreviewState } from "./usePromptComposerLifecycle";
+
+/** 按 6072e9be6 恢复（LP-0107 / UI-006）：应用优化结果或恢复原文写回编辑区时同步重置斜杠抑制与光标位置。 */
+export function usePromptOptimizationSlashReset(
+  promptOptimization: PromptComposerProps["promptOptimization"],
+  textLength: number,
+  resetSlashSuppression: () => void,
+  setCaretPos: (pos: number) => void,
+): void {
+  const prevPromptOptRef = useRef<{ readonly status?: string; readonly optimizedText?: string } | null>({
+    status: promptOptimization?.status,
+    optimizedText: promptOptimization?.optimizedText,
+  });
+
+  useEffect(() => {
+    const nextOpt = promptOptimization ? { status: promptOptimization.status, optimizedText: promptOptimization.optimizedText } : null;
+    if (shouldResetSlashSuppressionForOptimization(prevPromptOptRef.current, nextOpt)) {
+      resetSlashSuppression();
+      setCaretPos(textLength);
+    }
+    prevPromptOptRef.current = nextOpt;
+  }, [promptOptimization?.optimizedText, promptOptimization?.status, resetSlashSuppression, setCaretPos, textLength]);
+}
+
+export interface ComposerToolbarRowProps {
+  readonly props: PromptComposerExtendedProps;
+  readonly viewModel: DerivedComposerSnapshot;
+  readonly sendControls: PromptComposerSendControls;
+  readonly modelBtnDisabled: boolean;
+  readonly modelsLoading: boolean;
+  readonly modelLoadError: string;
+  readonly goalSupported: boolean;
+  readonly localFilesSupported: boolean;
+  readonly localFilesDisabled: boolean;
+  readonly imagesDisabled: boolean;
+  readonly isDisabled: boolean;
+  readonly sending: boolean;
+  readonly showStopButton: boolean;
+  readonly hasSubmittableContent: boolean;
+  readonly sendDisposition: SendDisposition;
+  readonly compactForDock: boolean;
+  readonly mobileScrollCollapsed: boolean;
+  readonly onTriggerAttach: () => void;
+  readonly onOpenScheduleDialog: () => void;
+  readonly onSubmitCurrent: () => void;
+  readonly onSendButtonPointerDown?: (event: React.PointerEvent<HTMLButtonElement>) => void;
+  readonly onRestoreEditorFocus: () => void;
+  readonly onCloseAutocompleteMenus?: () => void;
+  readonly selectedThreadId?: string | null;
+  readonly threadMeta?: Readonly<Record<string, unknown>> | null;
+  readonly permissionsSaving: boolean;
+  readonly fastSaving: boolean;
+  readonly onUndoPromptOptimization?: () => void;
+}
+
+export function buildComposerToolbarRowProps(input: {
+  readonly props: PromptComposerExtendedProps;
+  readonly viewState: {
+    readonly viewModel: DerivedComposerSnapshot;
+    readonly modelBtnDisabled: boolean;
+    readonly goalSupported: boolean;
+    readonly localFilesSupported: boolean;
+    readonly imagesDisabled: boolean;
+    readonly showStopButton: boolean;
+    readonly selectedThreadId: string | null;
+    readonly threadMeta: Readonly<Record<string, unknown>> | null;
+  };
+  readonly sendControls: PromptComposerSendControls;
+  readonly modelsLoading: boolean;
+  readonly modelLoadError: string;
+  readonly isDisabled: boolean;
+  readonly hasSubmittableContent: boolean;
+  readonly sendDisposition: SendDisposition;
+  readonly compactForDock: boolean;
+  readonly mobileScrollCollapsed: boolean;
+  readonly handlers: ReturnType<typeof usePromptComposerHandlers>;
+  readonly onOpenScheduleDialog: () => void;
+  readonly onSubmitCurrent: () => void;
+  readonly onSendButtonPointerDown?: (event: React.PointerEvent<HTMLButtonElement>) => void;
+  readonly onRestoreEditorFocus: () => void;
+  readonly onCloseAutocompleteMenus?: () => void;
+  readonly permissionsSaving: boolean;
+  readonly fastSaving: boolean;
+}): Omit<ComposerToolbarRowProps, "localFilesDisabled"> {
+  const { props, viewState, handlers, ...rest } = input;
+  return {
+    ...rest,
+    props,
+    viewModel: viewState.viewModel,
+    modelBtnDisabled: viewState.modelBtnDisabled,
+    goalSupported: viewState.goalSupported,
+    localFilesSupported: viewState.localFilesSupported,
+    imagesDisabled: viewState.imagesDisabled,
+    sending: props.sending === true,
+    showStopButton: viewState.showStopButton,
+    selectedThreadId: viewState.selectedThreadId,
+    threadMeta: viewState.threadMeta,
+    onTriggerAttach: () => void handlers.handleTriggerAttach(),
+    onUndoPromptOptimization: props.onUndoPromptOptimization
+      ? () => {
+          handlers.resetSlashSuppression();
+          props.onUndoPromptOptimization?.();
+        }
+      : undefined,
+  };
+}
+
+export function buildComposerAddMenuBaseProps(toolbar: ComposerToolbarRowProps, addMenuGuardSnapshot: unknown) {
+  const { props, isDisabled, selectedThreadId, threadMeta, goalSupported, localFilesSupported, imagesDisabled, onOpenScheduleDialog, onTriggerAttach } =
+    toolbar;
+  const { backend, capabilities, contextWindowInfo = null, creating = false, isSidePane = false, goalMode = false, scheduledAtMs = null } = props;
+  return {
+    backend,
+    capabilities,
+    creating,
+    isSidePane,
+    disabled: isDisabled,
+    connected: props.connected ?? true,
+    threadId: selectedThreadId,
+    thread: threadMeta,
+    instanceId: props.selectedInstanceId,
+    projectId: props.selectedProjectId,
+    scheduledAtMs,
+    goalSupported,
+    goalMode,
+    goalDisabledReason: props.goalDisabledReason,
+    canCompact: props.canCompact,
+    compactionDisabled: props.compactionDisabled,
+    contextWindowInfo,
+    localFilesSupported,
+    imagesDisabled,
+    guards: props.guards,
+    guardSnapshot: addMenuGuardSnapshot,
+    onOpenScheduleDialog: props.onSetScheduledAt ? onOpenScheduleDialog : undefined,
+    onTriggerCompaction: props.onTriggerCompaction,
+    onToggleGoalMode: props.onToggleGoalMode ?? (goalMode ? props.onClearGoalMode : undefined),
+    onPickFilesAndFolders: props.onAddAttachments ? onTriggerAttach : undefined,
+    onPickImages: props.onPickImages ?? (props.onAddAttachments ? onTriggerAttach : undefined),
+    onOpenIntent: props.onComposerFocusIntent,
+  };
+}
+
+export function buildComposerModelMenuBaseProps(toolbar: ComposerToolbarRowProps) {
+  const { props, viewModel, modelBtnDisabled, modelsLoading, modelLoadError, onRestoreEditorFocus } = toolbar;
+  const { capabilities, models = [], selectedModelId = "", reasoningEffort = "", allowUltraEffort = true } = props;
+  return {
+    isMainPane: props.paneId === "main-pane",
+    models,
+    selectedModelId,
+    reasoningEffort,
+    allowUltraEffort,
+    canSwitchEffort: capabilities.canSwitchReasoningEffort,
+    disabled: modelBtnDisabled,
+    connected: props.connected ?? true,
+    modelsLoading,
+    modelLoadError,
+    showUnavailable: true,
+    modelButtonInitialLabel: props.paneId === "main-pane" ? "正在读取模型…" : "选择模型",
+    nativeChangeState: viewModel.model.nativeChangeState,
+    onModelChange: (nextModelId: string, nextEffort?: string) => {
+      props.onModelChange?.(nextModelId);
+      if (nextEffort && nextEffort !== reasoningEffort) {
+        props.onReasoningEffortChange?.(nextEffort);
+      }
+    },
+    onReasoningEffortChange: props.onReasoningEffortChange,
+    onRestoreEditorFocus,
+    onOpenIntent: props.onComposerFocusIntent,
+  };
+}
+
+export function buildComposerFormSurfaceProps(params: {
+  readonly props: PromptComposerExtendedProps;
+  readonly handlers: ReturnType<typeof usePromptComposerHandlers>;
+  readonly isDisabled: boolean;
+  readonly isPromptDisabled: boolean;
+  readonly isAttachmentLocked: boolean;
+  readonly allowStagedVideoPreview: boolean;
+  readonly projectNameById: ReadonlyMap<string, string>;
+  readonly pmHostRef: React.RefObject<HTMLDivElement | null>;
+  readonly placeholder: string;
+  readonly compactForDock: boolean;
+  readonly mobileScrollCollapsed: boolean;
+  readonly lineCount: number;
+}) {
+  const {
+    props,
+    handlers,
+    isDisabled,
+    isPromptDisabled,
+    isAttachmentLocked,
+    allowStagedVideoPreview,
+    projectNameById,
+    pmHostRef,
+    placeholder,
+    compactForDock,
+    mobileScrollCollapsed,
+    lineCount,
+  } = params;
+  const {
+    paneId,
+    text,
+    onTextChange,
+    fileMentions = [],
+    skills = [],
+    inlineQuotes = [],
+    quotes = [],
+    attachments = [],
+    goalMode = false,
+    scheduledAtMs = null,
+    createPromptEditor,
+  } = props;
+
+  return {
+    autocomplete: {
+      menuId: handlers.autocompleteMenuId,
+      activeQuery: handlers.activeTriggerQuery,
+      slashItems: props.slashItems,
+      workspaceFiles: props.workspaceFiles,
+      activeIndex: handlers.autocompleteIndex,
+      onActiveIndexChange: handlers.setAutocompleteIndex,
+      onSelectSlashItem: handlers.handleSelectSlashItem,
+      onSelectFileMention: handlers.handleSelectFileMention,
+      loadingFiles: props.loadingWorkspaceFiles,
+      loadingSkills: props.loadingSkills,
+      hasProject: props.hasProject ?? (props.creating ? Boolean(props.selectedProjectId) : true),
+    },
+    attachments: {
+      attachments,
+      disabled: isDisabled,
+      locked: isAttachmentLocked,
+      removableRemote: Boolean(props.editingQueued),
+      reading: handlers.isReadingAttachments,
+      allowStagedVideoPreview,
+      onRemoveAttachment: props.onRemoveAttachment,
+      onPreviewImage: props.onPreviewAttachmentImage,
+      onPreviewVideo: props.onPreviewAttachmentVideo,
+      onCopyImageNotice: props.onCopyImageNotice,
+    },
+    chips: {
+      fileMentions,
+      skills,
+      inlineQuotes,
+      quotes,
+      goalMode,
+      scheduledAtMs,
+      disabled: isDisabled,
+      hasProseMirror: Boolean(createPromptEditor),
+      compactForDock,
+      onRemoveFileMention: props.onRemoveFileMention,
+      onRemoveSkill: props.onRemoveSkill,
+      onRemoveInlineQuote: props.onRemoveInlineQuote,
+      onRemoveQuote: props.onRemoveQuote,
+      onClearAllQuotes: props.onClearAllQuotes,
+      onJumpToQuoteSource: props.onJumpToQuoteSource,
+      resolveProjectName: (id: string) => projectNameById.get(id) ?? "",
+      onExpandCompactQuotes: props.onComposerFocusIntent,
+      onClearGoalMode: props.onClearGoalMode,
+      onClearScheduledAt: props.onClearScheduledAt,
+    },
+    editor: {
+      isMainPane: paneId === "main-pane",
+      createPromptEditor,
+      pmHostRef,
+      placeholder,
+      compactForDock,
+      mobileScrollCollapsed,
+      text,
+      isDisabled: isPromptDisabled,
+      lineCount,
+      onTextChange,
+      onBlur: props.onComposerBlur,
+      onCaretPosChange: handlers.setCaretPos,
+      onTextareaKeyDown: handlers.handleTextareaKeyDown,
+    },
+  };
+}
+
+export interface ComposerToolbarLeadingControlsProps {
+  readonly props: PromptComposerExtendedProps;
+  readonly isDisabled: boolean;
+  readonly sending: boolean;
+  readonly selectedThreadId?: string | null;
+  readonly threadMeta?: Readonly<Record<string, unknown>> | null;
+  readonly permissionsSaving: boolean;
+}
+
+/** 底部工具栏左侧权限选择按钮与额外前置操作区 */
+export function ComposerToolbarLeadingControls({
+  props,
+  isDisabled,
+  sending,
+  selectedThreadId,
+  threadMeta,
+  permissionsSaving,
+}: ComposerToolbarLeadingControlsProps) {
+  const {
+    backend,
+    capabilities,
+    // 按 v0.1.3 基线还原（UIP-0107 / permissions.js:98）：新建 Codex 会话未显式传入权限时不默认回落 "configured"，由 /api/read/newSessionDefaults 与共享记忆决定（桌面“完全访问”85px、手机纯图标同源着色）。
+    permissionMode = backend === "codex" ? (props.creating ? "" : "configured") : "default",
+    isSidePane = false,
+  } = props;
+
+  const permissionVisible =
+    props.sessionPermissionsSupported !== undefined ? props.sessionPermissionsSupported && !isSidePane : capabilities.canSwitchPermissionMode;
+  const permissionControlProps = resolvePromptComposerPermissionSelectProps(props, {
+    selectedThreadId,
+    threadMeta,
+    isDisabled,
+    sending,
+    permissionsSaving,
+  });
+
+  return (
+    <>
+      {/* 用户要求权限紧邻“+”；小屏折叠为 28×36px 纯图标，侧边与未开启 sessionPermissions 的服务隐藏 */}
+      <ComposerPermissionSelect
+        backend={backend}
+        isSidePane={isSidePane}
+        visible={permissionVisible}
+        permissionMode={permissionMode}
+        supportedModes={props.supportedPermissionModes}
+        pendingMode={props.permissionPendingMode}
+        effectiveMode={props.permissionEffectiveMode}
+        pendingReason={props.permissionPendingReason}
+        catalogError={props.permissionCatalogError}
+        allowBypass={props.allowBypassPermission}
+        {...permissionControlProps}
+        onPermissionModeChange={props.onPermissionModeChange}
+        onOpenIntent={() => {
+          props.onComposerFocusIntent?.();
+          props.onPermissionOpenIntent?.();
+        }}
+      />
+
+      {props.extraLeadingActions}
+    </>
+  );
+}
+
+/** 底部工具栏右侧提示词优化控件 */
+export function ComposerToolbarOptimizationControl({
+  props,
+  isDisabled,
+  onUndoPromptOptimization,
+}: {
+  readonly props: PromptComposerExtendedProps;
+  readonly isDisabled: boolean;
+  readonly onUndoPromptOptimization?: () => void;
+}) {
+  if (!props.promptOptimization) return null;
+  const models = props.models ?? [];
+  return (
+    <PromptOptimizationControls
+      state={props.promptOptimization}
+      disabled={isDisabled}
+      hasPromptText={props.text.trim().length > 0}
+      instances={props.promptOptimizationInstances ?? props.instances}
+      models={props.promptOptimizationModels ?? models}
+      defaultSystemPrompt={props.promptOptimizationDefaultSystemPrompt}
+      onTrigger={props.onTriggerPromptOptimization}
+      onCancel={props.onCancelPromptOptimization}
+      onUndo={onUndoPromptOptimization ?? props.onUndoPromptOptimization}
+      onUpdateSettings={props.onUpdatePromptOptimizationSettings}
+      onSaveSettings={props.onSavePromptOptimizationSettings}
+    />
+  );
+}
+
+/** 底部工具栏右侧 Fast 开关 */
+export function ComposerToolbarFastToggle({ props, isDisabled }: { readonly props: PromptComposerExtendedProps; readonly isDisabled: boolean }) {
+  /* 按 v0.1.3 基线还原（UIP-0109）：透传 evaluateFastModePolicy 判定的 disabled/loading/reason 至桌面与手机共用 Fast 开关 */
+  if (!props.fastMode || props.fastMode.visible === false || !props.onToggleFastMode) return null;
+  return (
+    <FastModeToggle
+      enabled={props.fastMode.enabled}
+      loading={props.fastMode.loading}
+      disabled={isDisabled || props.fastMode.disabled}
+      reason={props.fastMode.reason}
+      onToggle={props.onToggleFastMode}
+    />
+  );
+}
+
+export function ComposerSendButtonIcon({
+  sendControls,
+  showStopButton,
+  isSteerAction,
+}: {
+  readonly sendControls: PromptComposerSendControls;
+  readonly showStopButton: boolean;
+  readonly isSteerAction: boolean;
+}) {
+  if (sendControls.showSendingSpinner) {
+    return <Spinner size={16} data-icon="sessionActive" className="text-primary-fg" />;
+  }
+  if (showStopButton && sendControls.queuedEditState !== "starting") {
+    return <Icon name="stop" size={18} strokeWidth={1.8} />;
+  }
+  if (isSteerAction) {
+    return <Icon name="steer" size={18} strokeWidth={1.8} />;
+  }
+  return <Icon name="arrowUp" size={18} strokeWidth={1.8} />;
+}
+
+export function ComposerHiddenFileInput({
+  fileInputRef,
+  disabled,
+  onChange,
+}: {
+  readonly fileInputRef: React.RefObject<HTMLInputElement | null>;
+  readonly disabled: boolean;
+  readonly onChange: React.ChangeEventHandler<HTMLInputElement>;
+}) {
+  return (
+    <>
+      {/* Android 原生有按 image/* 单一类型识别的有序图片选择器；保留兼容，桌面额外列出常被漏判的扩展名。（LP-0392 按 6072e9be6 恢复） */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept={
+          typeof window !== "undefined" && (window as { ElvesAndroid?: unknown }).ElvesAndroid
+            ? "image/*"
+            : "image/*,.apng,.jfif,.jpe,.avif,.bmp,.svg,.ico,.cur"
+        }
+        multiple
+        hidden
+        aria-hidden="true"
+        disabled={disabled}
+        onChange={onChange}
+      />
+    </>
+  );
+}
+
+export interface PromptComposerOverlaysProps {
+  readonly props: PromptComposerExtendedProps;
+  readonly isDisabled: boolean;
+  readonly scheduledAtMs: number | null;
+  readonly scheduleDialogOpen: boolean;
+  readonly onScheduleDialogOpenChange: (open: boolean) => void;
+  readonly inlineQuotePreview: InlineQuotePreviewState | null;
+  readonly closeInlineQuotePreview: () => void;
+  readonly pmHandleRef: React.RefObject<PromptEditorHandle | null>;
+}
+
+/** 输入区外部浮层：ProseMirror 行内引用点击预览浮层 + 定时发送弹窗 */
+export function PromptComposerOverlays({
+  props,
+  isDisabled,
+  scheduledAtMs,
+  scheduleDialogOpen,
+  onScheduleDialogOpenChange,
+  inlineQuotePreview,
+  closeInlineQuotePreview,
+  pmHandleRef,
+}: PromptComposerOverlaysProps) {
+  return (
+    <>
+      {/* C-06：ProseMirror 内部 `.inline-quote` 点击预览浮层（联动 `.is-previewing`） */}
+      {inlineQuotePreview ? (
+        <InlineQuotePreviewPopover
+          preview={inlineQuotePreview}
+          isDisabled={isDisabled}
+          onClose={closeInlineQuotePreview}
+          onLocate={
+            props.onJumpToQuoteSource
+              ? quote =>
+                  props.onJumpToQuoteSource?.({
+                    id: quote.id,
+                    kind: quote.kind === "code" ? "code" : "message",
+                    text: quote.text,
+                    role: quote.role,
+                    sourceMessageId: quote.sourceMessageId,
+                    sourceThreadId: quote.sourceThreadId,
+                  })
+              : undefined
+          }
+          onRemove={targetId => {
+            const removed = pmHandleRef.current?.removeInlineQuoteById?.(targetId);
+            if (!removed) props.onRemoveInlineQuote?.(targetId);
+            closeInlineQuotePreview();
+          }}
+        />
+      ) : null}
+
+      {props.onSetScheduledAt ? (
+        <ScheduledSendDialog
+          open={scheduleDialogOpen}
+          onOpenChange={onScheduleDialogOpenChange}
+          initialAtMs={scheduledAtMs}
+          onConfirm={props.onSetScheduledAt}
+        />
+      ) : null}
+    </>
+  );
+}

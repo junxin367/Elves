@@ -1,6 +1,7 @@
 import { create } from "zustand";
+import { normalizeSessionStatus } from "../../../../../assets/harness/session-status.js";
 import { workerRuntime } from "../../workers/runtime/workerRuntime";
-import { clampReaderWidth, normalizeScopeKey, sanitizeOptionalId } from "./readerModels";
+import { clampReaderWidth, normalizeReaderPath, normalizeScopeKey, sanitizeOptionalId } from "./readerModels";
 import {
   type CloseTabMode,
   type ReaderWidthStorageLike,
@@ -13,10 +14,19 @@ import {
   revokeHtmlLeasesFromTabs,
   sanitizeLineNumber,
   sanitizeNonNegativeNumber,
+  shallowEqualSideSessionData,
   upsertSessionTab,
   writeStoredPreferredWidth,
 } from "./readerStoreHelpers";
-import type { HtmlPreviewLeaseRevokeHandler, ReaderSessionState, ReaderSideSessionData, ReaderStoreHook, ReaderStoreState, ReaderTab } from "./readerTypes";
+import type {
+  HtmlPreviewLeaseRevokeHandler,
+  ReaderFileEntry,
+  ReaderSessionState,
+  ReaderSideSessionData,
+  ReaderStoreHook,
+  ReaderStoreState,
+  ReaderTab,
+} from "./readerTypes";
 
 /*
  * Elves 右侧可调宽多标签工作区阅读面板 Zustand Store（严格落实 AGENTS.md「远程会话发送与显示约束」第四段）：
@@ -27,8 +37,101 @@ import type { HtmlPreviewLeaseRevokeHandler, ReaderSessionState, ReaderSideSessi
 
 export * from "./changesModels";
 export * from "./readerModels";
-export type { ReaderWidthStorageLike } from "./readerStoreHelpers";
+export {
+  type ReaderWidthStorageLike,
+  buildChangesGroupKey,
+  readChangesCollapsedState,
+  resolveMobileReaderBackLabel,
+  shouldShowMobileReaderQuoteDock,
+  writeChangesCollapsedState,
+} from "./readerStoreHelpers";
 export * from "./readerTypes";
+
+const NATURAL_COLLATOR = new Intl.Collator("zh-Hans-CN", { numeric: true, sensitivity: "base" });
+
+export function sortFileEntries(entries: ReadonlyArray<ReaderFileEntry>): ReadonlyArray<ReaderFileEntry> {
+  return [...entries].sort((a, b) => {
+    if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
+    const byName = NATURAL_COLLATOR.compare(a.name, b.name);
+    if (byName !== 0) return byName;
+    return NATURAL_COLLATOR.compare(a.path, b.path);
+  });
+}
+
+export function filterFileTree(entries: ReadonlyArray<ReaderFileEntry>, query: string): ReadonlyArray<ReaderFileEntry> {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return sortFileEntries(entries);
+  const matched: ReaderFileEntry[] = [];
+  for (const entry of sortFileEntries(entries)) {
+    const selfHit = entry.name.toLowerCase().includes(needle) || entry.path.toLowerCase().includes(needle);
+    if (entry.isDirectory) {
+      const filteredChildren = entry.children ? filterFileTree(entry.children, needle) : [];
+      if (selfHit || filteredChildren.length > 0) {
+        matched.push({ ...entry, children: filteredChildren });
+      }
+    } else if (selfHit) {
+      matched.push(entry);
+    }
+  }
+  return matched;
+}
+
+export function splitChangePathParts(filePath: string): { fileName: string; dirName: string } {
+  const normalized = normalizeReaderPath(filePath);
+  const idx = normalized.lastIndexOf("/");
+  if (idx < 0) return { fileName: normalized, dirName: "" };
+  return {
+    fileName: normalized.slice(idx + 1),
+    dirName: normalized.slice(0, idx),
+  };
+}
+
+// 按 6072e9be6 恢复（LP-0776）：旧位置 assets/harness/session-tools/changes-protocol.js:9-25,46-53。
+const CHANGE_STATUS_LABEL_MAP: Readonly<
+  Record<string, { readonly label: string; readonly prefix: string | null; readonly variant: "success" | "warning" | "danger" | "info" | "neutral" }>
+> = {
+  A: { label: "新增", prefix: "A", variant: "success" },
+  M: { label: "修改", prefix: "M", variant: "warning" },
+  D: { label: "删除", prefix: "D", variant: "danger" },
+  R: { label: "重命名", prefix: "R", variant: "info" },
+  C: { label: "复制", prefix: "C", variant: "info" },
+  U: { label: "冲突", prefix: "U", variant: "danger" },
+  T: { label: "类型变化", prefix: "T", variant: "info" },
+  "?": { label: "新增", prefix: "?", variant: "success" },
+  "??": { label: "新增", prefix: "?", variant: "success" },
+  added: { label: "新增", prefix: null, variant: "success" },
+  modified: { label: "修改", prefix: null, variant: "warning" },
+  deleted: { label: "删除", prefix: null, variant: "danger" },
+  renamed: { label: "重命名", prefix: null, variant: "info" },
+  copied: { label: "复制", prefix: null, variant: "info" },
+  conflicted: { label: "冲突", prefix: null, variant: "danger" },
+  untracked: { label: "新增", prefix: null, variant: "success" },
+};
+
+export function formatChangeStatusMeta(status: string): { label: string; badgeText: string; variant: "success" | "warning" | "danger" | "info" | "neutral" } {
+  const raw = String(status || "").trim();
+  const hit = CHANGE_STATUS_LABEL_MAP[raw] ?? CHANGE_STATUS_LABEL_MAP[raw.toUpperCase()] ?? CHANGE_STATUS_LABEL_MAP[raw.toLowerCase()];
+  if (hit) {
+    return {
+      label: hit.label,
+      badgeText: hit.prefix ? `${hit.prefix} ${hit.label}` : hit.label,
+      variant: hit.variant,
+    };
+  }
+  const fallback = raw || "变更";
+  return { label: fallback, badgeText: fallback, variant: "neutral" };
+}
+
+/** 按 6072e9be6 恢复（LP-0776）：旧位置 assets/harness/session-tools/changes-protocol.js:51-53。 */
+export function formatChangeStatusLabel(status: string): string {
+  return formatChangeStatusMeta(status).label;
+}
+
+/** 按 6072e9be6 恢复（LP-0776）：旧位置 assets/harness/session-tools/changes-protocol.js:46-49。 */
+export function formatChangeByteSize(size: unknown): string {
+  if (typeof size !== "number" || !Number.isFinite(size)) return "大小未知";
+  return size < 1024 ? `${size} B` : size < 1024 * 1024 ? `${(size / 1024).toFixed(1)} KiB` : `${(size / 1024 / 1024).toFixed(1)} MiB`;
+}
 
 export interface CreateReaderStoreOptions {
   /** 可选自定义存储对象（默认使用 globalThis.localStorage） */
@@ -56,6 +159,8 @@ export function createReaderStore(storeOptions: CreateReaderStoreOptions = {}): 
   const titleOriginByThread = new Map<string, { title: string; source: "pane" | "related" | "event"; lastRelatedTitle?: string }>();
   /** 记录每个侧边线程最近一次定时摘要版本，防止已取消定时的旧快照复活时钟图标 */
   const scheduledRevisionByThread = new Map<string, number>();
+  /** 记录每个侧边线程按来源最近一次观测状态签名，防止菜单缓存重复旧状态倒退覆盖同文档面板新状态（LP-0201 按 6072e9be6 恢复） */
+  const observedStateByThread = new Map<string, Map<string, string>>();
 
   return create<ReaderStoreState>()((set, get) => {
     const resolveScopeKey = (explicitScopeKey?: string): string | null =>
@@ -106,6 +211,7 @@ export function createReaderStore(storeOptions: CreateReaderStoreOptions = {}): 
           workerRuntime.reset();
           titleOriginByThread.clear();
           scheduledRevisionByThread.clear();
+          observedStateByThread.clear();
           if (hasSessions) set({ sessions: {} });
         }
         return { authEpoch: currentEpoch, abortedRequests, revokedLeases };
@@ -116,6 +222,7 @@ export function createReaderStore(storeOptions: CreateReaderStoreOptions = {}): 
       const revokedLeases = revokeHtmlLeasesFromTabs(collectAllTabs(currentState.sessions), revokeHtmlLeaseHandler, "auth-changed");
       titleOriginByThread.clear();
       scheduledRevisionByThread.clear();
+      observedStateByThread.clear();
       set({ authEpoch: resolvedEpoch, sessions: {} });
       return { authEpoch: resolvedEpoch, abortedRequests, revokedLeases };
     };
@@ -185,9 +292,32 @@ export function createReaderStore(storeOptions: CreateReaderStoreOptions = {}): 
         // 按会话类型和 ID 复用已有标签，不切换主会话、不重载或重发，手机和 Android 继续走整页。
         const existingSession = state.sessions[scopeKey] ?? createEmptySessionState(scopeKey, state.preferredWidth);
         registry.ensureScopeGeneration(scopeKey);
-        const upserted = upsertSessionTab(existingSession, input, scopeKey, nextClock(), allocateTabId, allocateLauncherNonce);
+        // 按 6072e9be6 恢复（LP-0267）：PC 只隐藏等待面板时仍登记并接替创建结果，保留面板隐藏状态（旧位置 08-reconnect-side-drafts.case.mjs:4445）。
+        const replaceSideWaitIdx =
+          input.kind === "side" && input.replaceTabId
+            ? existingSession.tabs.findIndex(tab => tab.id === input.replaceTabId && tab.kind === "side-creation")
+            : -1;
+        const replaceSideWaitId = replaceSideWaitIdx >= 0 ? (existingSession.tabs[replaceSideWaitIdx]?.id ?? null) : null;
+        const effectiveInput = replaceSideWaitId && input.autoOpen === undefined && !existingSession.open ? { ...input, autoOpen: false } : input;
+        const upserted = upsertSessionTab(existingSession, effectiveInput, scopeKey, nextClock(), allocateTabId, allocateLauncherNonce);
         if (!upserted) return null;
-        const { nextSession, result, replacedHtmlPreview, removedLauncherId } = upserted;
+        let { nextSession } = upserted;
+        const { result, replacedHtmlPreview, removedLauncherId } = upserted;
+        if (replaceSideWaitId) {
+          registry.abortMatching(entry => entry.scopeKey === scopeKey && entry.tabId === replaceSideWaitId, "reader-tab-closed");
+          const replacedTabs = nextSession.tabs.filter(tab => tab.id !== replaceSideWaitId);
+          if (!result.reused) {
+            const createdIdx = replacedTabs.findIndex(tab => tab.id === result.tab.id);
+            if (createdIdx >= 0) {
+              const [createdTab] = replacedTabs.splice(createdIdx, 1);
+              if (createdTab) replacedTabs.splice(Math.min(replaceSideWaitIdx, replacedTabs.length), 0, createdTab);
+            }
+          }
+          nextSession = {
+            ...nextSession,
+            tabs: replacedTabs,
+          };
+        }
         if (result.tab.kind === "side" && result.tab.threadId && result.tab.title) {
           const prevOrigin = titleOriginByThread.get(result.tab.threadId);
           if (!prevOrigin) {
@@ -256,6 +386,10 @@ export function createReaderStore(storeOptions: CreateReaderStoreOptions = {}): 
       updateSideTabState: (rawThreadId, patch, explicitScopeKey, source = "related") => {
         const threadId = sanitizeOptionalId(rawThreadId);
         if (!threadId) return false;
+        // 按 6072e9be6 恢复（LP-0201）：非法 displayStatus 直接忽略，不污染现有侧边状态（旧位置 reader-tabs.js:520）。
+        const hasDisplayStatus = patch.displayStatus !== undefined && patch.displayStatus !== null;
+        const normalizedDisplay = hasDisplayStatus ? normalizeSessionStatus(patch.displayStatus) : null;
+        if (hasDisplayStatus && normalizedDisplay === null) return false;
         // 仅当收到严格布尔 closed === true 时移除对应侧边标签，非布尔值不误关
         if (patch.closed === true) {
           return get().closeThreadTab(threadId, explicitScopeKey, "side") > 0;
@@ -284,6 +418,23 @@ export function createReaderStore(storeOptions: CreateReaderStoreOptions = {}): 
           scheduledRevisionByThread.set(threadId, incomingRev);
         }
 
+        // 目录重复返回旧状态时不覆盖同文档侧边面板的新状态（LP-0201 按 6072e9be6 恢复：旧位置 reader-tabs.js:353-358）。
+        let observed = observedStateByThread.get(threadId);
+        if (!observed) {
+          observed = new Map<string, string>();
+          observedStateByThread.set(threadId, observed);
+        }
+        const incomingSignature = JSON.stringify({
+          displayStatus: normalizedDisplay,
+          externalWriter: typeof patch.externalWriter === "boolean" ? patch.externalWriter : null,
+          running: typeof patch.running === "boolean" ? patch.running : null,
+          unread: typeof patch.unread === "boolean" ? patch.unread : typeof patch.hasUnreadTurn === "boolean" ? patch.hasUnreadTurn : null,
+        });
+        const skipStaleRelatedState = source === "related" && observed.has("pane") && observed.get("related") === incomingSignature;
+        if (source === "pane" || source === "related") {
+          observed.set(source, incomingSignature);
+        }
+
         let updatedAny = false;
         set(curr => {
           let nextSessions: Record<string, ReaderSessionState> | null = null;
@@ -303,7 +454,36 @@ export function createReaderStore(storeOptions: CreateReaderStoreOptions = {}): 
               delete sanitizedPatch.running;
             }
             if (typeof sanitizedPatch.unread !== "boolean") {
+              if (typeof sanitizedPatch.hasUnreadTurn === "boolean") {
+                sanitizedPatch.unread = sanitizedPatch.hasUnreadTurn;
+              } else {
+                delete sanitizedPatch.unread;
+              }
+            }
+            if (skipStaleRelatedState) {
+              delete sanitizedPatch.displayStatus;
+              delete sanitizedPatch.displayState;
+              delete sanitizedPatch.displayLabel;
+              delete sanitizedPatch.externalWriter;
+              delete sanitizedPatch.running;
               delete sanitizedPatch.unread;
+              delete sanitizedPatch.hasUnreadTurn;
+            } else if (normalizedDisplay) {
+              sanitizedPatch.displayStatus = normalizedDisplay;
+              // 按 6072e9be6 恢复（LP-0201）：占用锁解除后收到非 occupied 权威状态时清除残留 externalWriter，恢复剩余状态展示（旧位置 reader-tabs.js:346-370）。
+              if (normalizedDisplay.state !== "occupied" && sanitizedPatch.externalWriter !== true) {
+                sanitizedPatch.externalWriter = false;
+              } else if (normalizedDisplay.state === "occupied") {
+                sanitizedPatch.externalWriter = true;
+              }
+              if (patch.displayState === undefined) {
+                sanitizedPatch.displayState = undefined;
+              }
+              if (patch.displayLabel === undefined) {
+                sanitizedPatch.displayLabel = undefined;
+              }
+            } else if (source === "related" && patch.externalWriter === false && prevData.displayStatus?.state === "occupied") {
+              sanitizedPatch.displayStatus = null;
             }
             const nextTitle = resolveEffectiveSideTitle(threadId, prev.title, sanitizedPatch.title, source);
             const nextSideData: ReaderSideSessionData = {
@@ -312,6 +492,10 @@ export function createReaderStore(storeOptions: CreateReaderStoreOptions = {}): 
               threadId,
               title: nextTitle,
             };
+            // 按 6072e9be6 恢复（LP-0023 / LP-0684）：值未变化时浅相等早退，不创建新 sessions 引用也不触发订阅者重渲染。
+            if (nextTitle === prev.title && shallowEqualSideSessionData(prevData, nextSideData)) {
+              continue;
+            }
             const nextTabs = session.tabs.slice();
             nextTabs[idx] = { ...prev, title: nextTitle, sideSessionData: nextSideData };
             if (!nextSessions) nextSessions = { ...curr.sessions };
@@ -553,10 +737,24 @@ export function createReaderStore(storeOptions: CreateReaderStoreOptions = {}): 
           }
         }
 
+        // 按 6072e9be6 恢复（LP-0283）：旧位置 assets/harness/task-views.js:572-576，
+        // 任务详情读取失败（含身份错配）时，将非终态运行中任务降级为 unknown 且 canStop=false 并同步 reason，防止停止按钮继续可点。
+        let resolvedTaskDetailData = patch.taskDetailData !== undefined ? patch.taskDetailData : prevTab.taskDetailData;
+        if (prevTab.kind === "task" && patch.loadState === "error" && patch.taskDetailData === undefined && prevTab.taskDetailData) {
+          const prevTask = prevTab.taskDetailData;
+          const isTerminal =
+            prevTask.status === "completed" || prevTask.status === "failed" || prevTask.status === "stopped" || prevTask.status === "cancelled";
+          const nextReason = patch.errorMessage || prevTask.reason || "后台任务读取失败";
+          resolvedTaskDetailData = isTerminal
+            ? { ...prevTask, reason: nextReason }
+            : { ...prevTask, status: "unknown", canStop: false, outputKind: "recent", reason: nextReason };
+        }
+
         const nextTabs = session.tabs.slice();
         nextTabs[idx] = {
           ...prevTab,
           ...patch,
+          taskDetailData: resolvedTaskDetailData,
           scrollTop: patch.scrollTop !== undefined ? sanitizeNonNegativeNumber(patch.scrollTop, prevTab.scrollTop) : prevTab.scrollTop,
           line: patch.line !== undefined ? sanitizeLineNumber(patch.line) : prevTab.line,
         };
@@ -606,6 +804,7 @@ export function createReaderStore(storeOptions: CreateReaderStoreOptions = {}): 
         const revokedLeases = revokeHtmlLeasesFromTabs(collectAllTabs(currentState.sessions), revokeHtmlLeaseHandler, "page-dispose");
         titleOriginByThread.clear();
         scheduledRevisionByThread.clear();
+        observedStateByThread.clear();
         set({ authEpoch: nextEpoch, activeScopeKey: null, sessions: {} });
         return { abortedRequests, revokedLeases };
       },
@@ -617,3 +816,65 @@ export function createReaderStore(storeOptions: CreateReaderStoreOptions = {}): 
 
 /** 全局工作区右侧多标签阅读面板 Zustand Store 单例 */
 export const useReaderStore: ReaderStoreHook = createReaderStore();
+
+const TERMINAL_TASK_STATUSES = new Set(["completed", "failed", "stopped", "cancelled"]);
+
+// 按 6072e9be6 恢复（LP-0283）：旧位置 assets/harness/task-views.js:476-508,760-778，
+// 派发停止任务前严格校验授权代际、当前活动作用域与任务标签状态，未通知刷新前更换会话身份或身份错配时绝不派发停止请求。
+export function guardTaskDetailStopDispatch(
+  state: Pick<ReaderStoreState, "authEpoch" | "activeScopeKey" | "sessions">,
+  params: {
+    readonly ownerScopeKey: string;
+    readonly tabId: string;
+    readonly expectedAuthEpoch: number;
+    readonly externalAuthPending?: boolean;
+  },
+): boolean {
+  if (params.externalAuthPending) return false;
+  if (state.authEpoch !== params.expectedAuthEpoch) return false;
+  if (state.activeScopeKey !== params.ownerScopeKey) return false;
+  const session = state.sessions[params.ownerScopeKey];
+  if (!session || !session.open) return false;
+  const tab = session.tabs.find(item => item.id === params.tabId);
+  if (!tab || tab.kind !== "task" || tab.loadState === "error") return false;
+  const data = tab.taskDetailData;
+  if (!data || data.canStop === false || Boolean(data.reason)) return false;
+  if (data.status && TERMINAL_TASK_STATUSES.has(data.status)) return false;
+  return true;
+}
+
+const MOBILE_READER_PARENT_BY_KIND: Partial<Record<ReaderTab["kind"], ReaderTab["kind"]>> = {
+  file: "files",
+  "html-preview": "files",
+  diff: "changes",
+  subagent: "subagents",
+  task: "records",
+};
+
+// 按 6072e9be6 恢复（LP-0284）：旧位置 scripts/workspace-tabs.test.mjs:5308,6104，
+// 手机端子智能体详情内打开文件时优先回溯到来源 subagent 详情（再逐级退回挂起的 subagents 列表），避免丢失挂起返回栈。
+export function resolveMobileReaderParentTab(effectiveIsMobile: boolean, activeTab: ReaderTab | null, sessionTabs: ReadonlyArray<ReaderTab>): ReaderTab | null {
+  if (!effectiveIsMobile || !activeTab) return null;
+  if ((activeTab.kind === "file" || activeTab.kind === "html-preview") && activeTab.sourceThreadId) {
+    const sourceSubagent = sessionTabs.find(item => item.kind === "subagent" && item.threadId === activeTab.sourceThreadId && item.id !== activeTab.id);
+    if (sourceSubagent) return sourceSubagent;
+  }
+  const parentKind = MOBILE_READER_PARENT_BY_KIND[activeTab.kind];
+  if (!parentKind) return null;
+  return sessionTabs.find(item => item.kind === parentKind && item.id !== activeTab.id) ?? null;
+}
+
+export function partitionKeepAliveTabs(sessions: Readonly<Record<string, ReaderSessionState>>): {
+  readonly sessionTabs: ReadonlyArray<{ readonly scopeKey: string; readonly tab: ReaderTab }>;
+  readonly contentTabs: ReadonlyArray<{ readonly scopeKey: string; readonly tab: ReaderTab }>;
+} {
+  const sessionTabs: Array<{ readonly scopeKey: string; readonly tab: ReaderTab }> = [];
+  const contentTabs: Array<{ readonly scopeKey: string; readonly tab: ReaderTab }> = [];
+  for (const [scopeKey, session] of Object.entries(sessions)) {
+    for (const tab of session.tabs) {
+      if (tab.kind === "side" || tab.kind === "subagent") sessionTabs.push({ scopeKey, tab });
+      else if (tab.kind !== "html-preview") contentTabs.push({ scopeKey, tab });
+    }
+  }
+  return { sessionTabs, contentTabs };
+}

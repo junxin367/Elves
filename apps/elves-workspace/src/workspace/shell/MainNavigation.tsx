@@ -1,5 +1,6 @@
 import { Badge, Button, Icon, PopoverMenu, type PopoverMenuItem, Tooltip, cn } from "@elves/ui";
 import { useEffect, useMemo, useState } from "react";
+import { canTriggerDesktopUpdateAction } from "./desktopUpdateModel";
 import { MobileBottomNav } from "./MobileBottomNav";
 import { ChatNavIcon, LogoutNavIcon } from "./ShellIcons";
 import {
@@ -125,13 +126,14 @@ function DesktopUpdateNavButton({ snapshot, visible, onTrigger }: DesktopUpdateN
   const percent = clampUpdateDownloadPercent(snapshot.progressPercent);
   const badgeText = formatDesktopUpdateBadgeText(snapshot);
   const tooltipText = formatDesktopUpdateTooltipText(snapshot);
+  const isChecking = status === "checking";
   const isDownloading = status === "downloading";
   const isVerifying = status === "verifying";
   const isReady = status === "ready";
   const isLaunching = status === "launching";
   const isError = status === "error";
   const isAvailable = status === "available";
-  const isBusy = isDownloading || isVerifying || isLaunching;
+  const isBusy = isChecking || isDownloading || isVerifying || isLaunching;
 
   const dashOffset = isVerifying ? 0 : isLaunching ? 42 : computeRingDashOffset(snapshot.progressPercent);
 
@@ -149,7 +151,9 @@ function DesktopUpdateNavButton({ snapshot, visible, onTrigger }: DesktopUpdateN
           data-desktop-update="true"
           data-state={status}
           onClick={() => {
-            if (!visible || isDownloading || isVerifying || isLaunching) return;
+            // 按 6072e9be6 恢复（LP-0593）：旧位置 assets/harness/features/desktop-update.js:354-361；
+            // checking / downloading / verifying / launching 均拦截点击防误触发，不弹出正常进度提示。
+            if (!visible || !canTriggerDesktopUpdateAction(snapshot)) return;
             onTrigger?.();
           }}
           style={{

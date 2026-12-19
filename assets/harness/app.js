@@ -12,6 +12,7 @@ import {
   getAndroidNotificationSettings,
   installAndroidClickHapticFeedback,
   isAndroidContainer,
+  openAndroidBrowser,
   openAndroidNotificationSystemSettings,
   postPlatformMessage,
   requestAndroidNotificationPermission,
@@ -76,12 +77,50 @@ function subscribeWorkspaceEvents(listener, bindStream) {
   return () => stream.close();
 }
 
+// 按 6072e9be6 恢复（LP-0075）：旧位置 assets/harness/features/api.js:175-245
+// 完整透传 buildError/onChannelFailure 与 dedupeKey/callerSignal，保证单通道 WS 504 语义、次通道隔离及后台 P3 升格复用。
+export function createHostTransportDeps() {
+  return {
+    readOverWs: ({ action, payload, signal, buildError, onChannelFailure }) =>
+      readJsonOverWsOrFallback({ action, payload, signal, buildError, onChannelFailure }),
+    scheduleRequest: ({ path, priority, dedupeKey, signal, callerSignal, isSidePanel, run }) =>
+      runScheduledRequest({
+        priority: classifyApiPriority(path, { resourcePriority: priority }),
+        dedupeKey,
+        signal,
+        callerSignal,
+        isSidePanel,
+        run,
+      }),
+  };
+}
+
+// 按 6072e9be6 恢复（LP-0250 / LP-0757）：旧位置 assets/harness/platform.js:531-598 & features/local-files.js:43-58
+// 向工作区宿主依赖完整透传 Android 原生通知、诊断与内置浏览器桥接（含 openAndroidBrowser）。
+export function createHostPlatformDeps() {
+  return {
+    isAndroidContainer,
+    openAndroidBrowser,
+    postPlatformMessage,
+    subscribeAndroidAmbientLight,
+    androidNotifications: {
+      read: getAndroidNotificationSettings,
+      requestPermission: requestAndroidNotificationPermission,
+      openSystemSettings: openAndroidNotificationSystemSettings,
+      subscribe: subscribeAndroidNotificationSettings,
+    },
+    androidDiagnostics: {
+      diagnosticsVersion: async () => (await getAndroidAppInfo())?.diagnosticsVersion ?? null,
+      exportDiagnostics: exportAndroidDiagnostics,
+      sendDiagnostics: sendAndroidDiagnostics,
+    },
+  };
+}
+
 function buildHostDeps(createPromptEditor) {
   const { isSessionWindow, initialThreadId } = resolveSessionWindowOptions();
   return {
-    readOverWs: ({ action, payload, signal }) => readJsonOverWsOrFallback({ action, payload, signal }),
-    scheduleRequest: ({ path, priority, signal, isSidePanel, run }) =>
-      runScheduledRequest({ priority: classifyApiPriority(path, { resourcePriority: priority }), signal, isSidePanel, run }),
+    ...createHostTransportDeps(),
     activateRemoteChannels: deviceId => {
       activeDeviceId = deviceId || "";
       activateRemoteChannels(deviceId);
@@ -92,22 +131,7 @@ function buildHostDeps(createPromptEditor) {
       clearRemoteChannels();
     },
     subscribeEvents: subscribeWorkspaceEvents,
-    platform: {
-      isAndroidContainer,
-      postPlatformMessage,
-      subscribeAndroidAmbientLight,
-      androidNotifications: {
-        read: getAndroidNotificationSettings,
-        requestPermission: requestAndroidNotificationPermission,
-        openSystemSettings: openAndroidNotificationSystemSettings,
-        subscribe: subscribeAndroidNotificationSettings,
-      },
-      androidDiagnostics: {
-        diagnosticsVersion: async () => (await getAndroidAppInfo())?.diagnosticsVersion ?? null,
-        exportDiagnostics: exportAndroidDiagnostics,
-        sendDiagnostics: sendAndroidDiagnostics,
-      },
-    },
+    platform: createHostPlatformDeps(),
     pwa: {
       pwaState: getPwaCacheState,
       subscribePwaState: listener => {
@@ -152,22 +176,24 @@ async function bootWorkspace() {
   }
 }
 
-window.addEventListener("elves-notice", event => showFallbackNotice(event.detail?.message, event.detail?.error === true));
-installAndroidClickHapticFeedback();
-document.documentElement.dataset.inputModality = "pointer";
-startAppearance();
-postPlatformMessage("ready");
-configureAndroidDiagnostics({
-  getSession: () => ({ deviceId: activeDeviceId }),
-  upload: async (requestId, bundle) => {
-    const response = await fetch("/api/diagnostics", {
-      method: "POST",
-      credentials: "same-origin",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ requestId, bundle }),
-    });
-    if (!response.ok) throw new Error(`诊断上传失败（HTTP ${response.status}）`);
-    return response.json().catch(() => ({}));
-  },
-});
-void bootWorkspace();
+if (typeof window !== "undefined" && typeof document !== "undefined" && document.getElementById("app")) {
+  window.addEventListener("elves-notice", event => showFallbackNotice(event.detail?.message, event.detail?.error === true));
+  installAndroidClickHapticFeedback();
+  document.documentElement.dataset.inputModality = "pointer";
+  startAppearance();
+  postPlatformMessage("ready");
+  configureAndroidDiagnostics({
+    getSession: () => ({ deviceId: activeDeviceId }),
+    upload: async (requestId, bundle) => {
+      const response = await fetch("/api/diagnostics", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ requestId, bundle }),
+      });
+      if (!response.ok) throw new Error(`诊断上传失败（HTTP ${response.status}）`);
+      return response.json().catch(() => ({}));
+    },
+  });
+  void bootWorkspace();
+}

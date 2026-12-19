@@ -1,5 +1,7 @@
+import { backgroundTaskCount, normalizeBackgroundTasks } from "../../../../../assets/harness/background-tasks.js";
 import { normalizeUnixTimestampMs } from "../../../../../assets/harness/format.js";
 import { copySessionId, formatSessionIdForCopy as rawFormatSessionIdForCopy } from "../../../../../assets/harness/session-id-copy.js";
+import { sessionStatusPresentation, sessionWaitingDetails } from "../../../../../assets/harness/session-status.js";
 import { type FlattenedSidebarItem, flattenSidebarTree, type VirtualSidebarProjectGroup, type VirtualSidebarThread } from "../../engines/virtual/sidebarTree";
 import type { SidebarThreadSummary, WorkspaceInstanceSummary } from "../../stores/sessionStore";
 
@@ -418,100 +420,21 @@ export function normalizeSessionVisualState(raw: unknown): SessionVisualState | 
   }
 }
 
-function extractStatusType(status: unknown): string {
-  if (typeof status === "string") return status;
-  if (!status || typeof status !== "object") return "";
-  const record = status as { status?: unknown; type?: unknown };
-  if (record.status !== undefined) {
-    return extractStatusType(record.status);
-  }
-  return typeof record.type === "string" ? record.type : "";
-}
-
-function extractActiveFlags(status: unknown): readonly string[] {
-  if (!status || typeof status !== "object") return [];
-  const record = status as { status?: unknown; activeFlags?: unknown };
-  const target = record.status && typeof record.status === "object" ? (record.status as { activeFlags?: unknown }) : record;
-  if (!Array.isArray(target.activeFlags)) return [];
-  return target.activeFlags.filter((flag): flag is string => typeof flag === "string");
-}
-
-function resolveWaitingFlags(item: SessionStatusInput): { approval: boolean; reply: boolean; unknown: boolean } {
-  const requests = Array.isArray(item.requests) ? item.requests : [];
-  const flags = extractActiveFlags(item.status);
-  const side = item.sideThreadAttention;
-  const own = item.priority?.attentionState;
-
-  let approval = false;
-  let reply = false;
-  let unknown = false;
-
-  for (const req of requests) {
-    const method = req?.method;
-    if (method === "item/tool/requestUserInput" || method === "remote/requestUserInputAsync") {
-      reply = true;
-    } else if (
-      method === "item/commandExecution/requestApproval" ||
-      method === "item/fileChange/requestApproval" ||
-      method === "item/permissions/requestApproval"
-    ) {
-      approval = true;
-    } else {
-      unknown = true;
-    }
-  }
-
-  if (requests.length === 0 && (!own || own === "waiting")) {
-    if (flags.includes("waitingOnUserInput")) reply = true;
-    if (flags.includes("waitingOnApproval")) approval = true;
-  }
-
-  if (own === "reply" || own === "waitingInput" || side?.reply === true) reply = true;
-  if (own === "approval" || own === "waitingApproval" || side?.approval === true) approval = true;
-  if (side?.waitingUnknown === true || (side?.waiting === true && !side.approval && !side.reply)) unknown = true;
-
-  const statusType = extractStatusType(item.status);
-  if (!reply && !approval && (own === "waiting" || item.waiting === true || (!own && statusType === "waiting"))) {
-    unknown = true;
-  }
-
-  return { approval, reply, unknown };
-}
-
+// 按 6072e9be6 恢复（LP-0338 / LP-0331）：旧位置 assets/harness/session-status.js:175-178 & background-tasks.js:26-81；
+// 后台任务计数统一委托 assets/harness/background-tasks.js 单一真源，消除双份推导；
+// 明确空列表（[]）与显式 0 计数优先于旧摘要，明细数组过滤非 running、ambient 与重复项。
 export function countBackgroundTasks(item: SessionStatusInput): number {
   if (Array.isArray(item.backgroundTaskItems)) {
-    const seen = new Set<string>();
-    let count = 0;
-    for (const raw of item.backgroundTaskItems) {
-      if (!raw || typeof raw !== "object") continue;
-      const entry = raw as { id?: unknown; status?: unknown; ambient?: unknown };
-      if (typeof entry.id !== "string" || !entry.id.trim() || seen.has(entry.id)) continue;
-      if (entry.status != null && entry.status !== "running") continue;
-      if (entry.ambient === true) continue;
-      seen.add(entry.id);
-      count += 1;
-    }
-    return count;
+    return backgroundTaskCount(normalizeBackgroundTasks(item.backgroundTaskItems, "")) ?? 0;
   }
-  if (typeof item.backgroundTaskCount === "number" && Number.isSafeInteger(item.backgroundTaskCount) && item.backgroundTaskCount > 0) {
+  if (typeof item.backgroundTaskCount === "number" && Number.isSafeInteger(item.backgroundTaskCount) && item.backgroundTaskCount >= 0) {
     return item.backgroundTaskCount;
   }
   if (Array.isArray(item.backgroundTasks)) {
-    return item.backgroundTasks.length;
+    return backgroundTaskCount(normalizeBackgroundTasks(item.backgroundTasks, "")) ?? 0;
   }
   if (typeof item.backgroundTasks === "string") {
-    const text = item.backgroundTasks.trim();
-    if (!text) return 0;
-    const parts = text.split(/\s*,\s*/).map(part => /^(\d+)\s+(?:local\s+|background\s+)?(shell|monitor|agent|task)s?$/i.exec(part));
-    if (parts.every(Boolean)) {
-      let total = 0;
-      for (const match of parts) {
-        const n = Number(match?.[1]);
-        if (Number.isSafeInteger(n) && n > 0) total += n;
-      }
-      return total;
-    }
-    return 1;
+    return backgroundTaskCount(normalizeBackgroundTasks(undefined, item.backgroundTasks)) ?? 0;
   }
   return 0;
 }
@@ -528,11 +451,20 @@ function formatScheduledSendTime(nextSendAtMs: number, nowMs: number): string {
   return `${month}-${day} ${hh}:${mm}`;
 }
 
+function adaptStatusInputForLegacy(item: SessionStatusInput): SessionStatusInput {
+  const own = item.priority?.attentionState;
+  if (own !== "waitingApproval" && own !== "waitingInput" && own !== "running") return item;
+  const mappedOwn = own === "waitingApproval" ? "approval" : own === "waitingInput" ? "reply" : "active";
+  return { ...item, priority: { ...item.priority, attentionState: mappedOwn } };
+}
+
 /**
  * 从会话条目解析 9 态状态展示信息（含优先级裁决、无障碍文案、图标键与彗星环开关）。
+ * 按 6072e9be6 恢复（LP-0338）：旧位置 assets/harness/session-status.js:124-270；
+ * 统一委托 assets/harness/session-status.js::sessionStatusPresentation 单一真源，
  * 严格保持：`occupied > waitingApproval > waitingInput > running > error > unread > background > scheduled > idle`。
  */
-export function resolveSessionStatus(item: SessionStatusInput | null | undefined, nowMs: number = Date.now()): ResolvedSessionStatus {
+export function resolveSessionStatus(item: SessionStatusInput | null | undefined, nowMs?: number): ResolvedSessionStatus {
   if (!item) {
     const def = SESSION_STATUS_DEFINITIONS.idle;
     return { ...def, ariaLabel: def.defaultAriaLabel };
@@ -548,82 +480,36 @@ export function resolveSessionStatus(item: SessionStatusInput | null | undefined
     }
   }
 
-  // 1. 被其他客户端占用（只认后端明确 externalWriter === true）
-  if (item.externalWriter === true) {
-    const def = SESSION_STATUS_DEFINITIONS.occupied;
-    return { ...def, ariaLabel: def.defaultAriaLabel };
+  const presented = sessionStatusPresentation(adaptStatusInputForLegacy(item) as unknown as Parameters<typeof sessionStatusPresentation>[0]);
+  const visualState = normalizeSessionVisualState(presented.state) ?? "idle";
+  if (visualState === "scheduled" && typeof nowMs === "number") {
+    const scheduled = item.scheduledMessageSummary;
+    if (
+      scheduled &&
+      typeof scheduled.count === "number" &&
+      Number.isSafeInteger(scheduled.count) &&
+      scheduled.count > 0 &&
+      typeof scheduled.nextSendAtMs === "number" &&
+      Number.isSafeInteger(scheduled.nextSendAtMs) &&
+      scheduled.nextSendAtMs > 0
+    ) {
+      const def = SESSION_STATUS_DEFINITIONS.scheduled;
+      const timeText = formatScheduledSendTime(scheduled.nextSendAtMs, nowMs);
+      const ariaLabel = scheduled.count > 1 ? `待定时发送 ${scheduled.count} 条，最近：${timeText}` : `待定时发送 · ${timeText}`;
+      return { ...def, ariaLabel };
+    }
   }
 
-  // 2 & 3. 等待审批 / 等待回复（审批优先于回复，未知请求保留三点气泡不猜成审批）
-  const waiting = resolveWaitingFlags(item);
-  if (waiting.approval || waiting.reply || waiting.unknown) {
-    const state: SessionVisualState = waiting.approval ? "waitingApproval" : "waitingInput";
-    const def = SESSION_STATUS_DEFINITIONS[state];
-    const ariaLabel = waiting.unknown || waiting.approval === waiting.reply ? "等待你的回复或审批" : waiting.approval ? "等待你的审批" : "等待你的回复";
-    return { ...def, ariaLabel };
+  if (visualState !== "idle") {
+    const def = SESSION_STATUS_DEFINITIONS[visualState];
+    return { ...def, ariaLabel: presented.label || def.defaultAriaLabel };
   }
 
-  // 4. 执行中（启用 sessionActive 星轨彗星动效）
-  const own = item.priority?.attentionState;
-  const statusType = extractStatusType(item.status);
-  const statusIsRunning = statusType === "active" || statusType === "inProgress" || statusType === "running";
-  const isActive =
-    typeof item.priority?.active === "boolean"
-      ? item.priority.active
-      : own === "active" || own === "running" || (!own && (statusIsRunning || item.running === true));
-  if (item.sideThreadAttention?.active === true || isActive) {
-    const def = SESSION_STATUS_DEFINITIONS.running;
-    return { ...def, ariaLabel: def.defaultAriaLabel };
-  }
-
-  // 5. 执行异常（区分执行失败、触发流量限制、侧边会话异常）
-  const outcomeKind = item.lastTurnOutcome?.kind;
-  const isError =
-    item.lastTurnOutcome?.status === "failed" ||
-    outcomeKind === "failed" ||
-    outcomeKind === "rateLimit" ||
-    own === "error" ||
-    item.sideThreadAttention?.error === true;
-  if (isError) {
-    const def = SESSION_STATUS_DEFINITIONS.error;
-    const ariaLabel =
-      outcomeKind === "rateLimit"
-        ? "触发流量限制"
-        : item.sideThreadAttention?.error && item.lastTurnOutcome?.status !== "failed"
-          ? "侧边会话执行异常"
-          : "执行失败";
-    return { ...def, ariaLabel };
-  }
-
-  // 6. 正文未读
-  if (item.sideThreadAttention?.unread === true || item.hasUnreadTurn === true || item.unread === true || (item.hasUnreadTurn == null && own === "unread")) {
-    const def = SESSION_STATUS_DEFINITIONS.unread;
-    return { ...def, ariaLabel: def.defaultAriaLabel };
-  }
-
-  // 7. 原生后台任务
+  // 兼容仅传入计数摘要字段的简化测试/视图条目
   const bgCount = countBackgroundTasks(item);
-  if (item.sideThreadAttention?.background === true || bgCount > 0) {
+  if (bgCount > 0) {
     const def = SESSION_STATUS_DEFINITIONS.background;
-    const ariaLabel = bgCount > 0 ? `后台任务运行中 · ${bgCount} 项` : def.defaultAriaLabel;
-    return { ...def, ariaLabel };
-  }
-
-  // 8. 待定时发送
-  const scheduled = item.scheduledMessageSummary;
-  if (
-    scheduled &&
-    typeof scheduled.count === "number" &&
-    Number.isSafeInteger(scheduled.count) &&
-    scheduled.count > 0 &&
-    typeof scheduled.nextSendAtMs === "number" &&
-    Number.isSafeInteger(scheduled.nextSendAtMs) &&
-    scheduled.nextSendAtMs > 0
-  ) {
-    const def = SESSION_STATUS_DEFINITIONS.scheduled;
-    const timeText = formatScheduledSendTime(scheduled.nextSendAtMs, nowMs);
-    const ariaLabel = scheduled.count > 1 ? `待定时发送 ${scheduled.count} 条，最近：${timeText}` : `待定时发送 · ${timeText}`;
-    return { ...def, ariaLabel };
+    return { ...def, ariaLabel: `后台任务运行中 · ${bgCount} 项` };
   }
   if (typeof item.scheduledMessageCount === "number" && Number.isSafeInteger(item.scheduledMessageCount) && item.scheduledMessageCount > 0) {
     const def = SESSION_STATUS_DEFINITIONS.scheduled;
@@ -631,7 +517,6 @@ export function resolveSessionStatus(item: SessionStatusInput | null | undefined
     return { ...def, ariaLabel };
   }
 
-  // 9. 空闲
   const def = SESSION_STATUS_DEFINITIONS.idle;
   return { ...def, ariaLabel: def.defaultAriaLabel };
 }
@@ -695,8 +580,9 @@ export function resolveInstanceDisplayName(instance: WorkspaceInstanceSummary): 
 
 /**
  * 规范化实例多选筛选值：
- * - `"all"` 与空列表等价为 `"all"`；
+ * - 用户要求“全部会话”与实例多选互斥：以 all 或实例 ID 数组保存，旧的单选字符串仍可迁移。（LP-0733 按 6072e9be6 恢复）
  * - 多选数组按输入顺序去重并过滤非法或已禁用的实例 ID；
+ * - 旧类型选择优先迁到设为显示的原默认实例，其次同类型首个设为显示的实例；同类型全部关闭时保留默认实例筛选为空，不能意外扩大到其它类型；
  * - 不同 WSL 实例严格按完整 `instanceId` 区分，互不混入。
  */
 export function normalizeInstanceFilter(
@@ -707,7 +593,8 @@ export function normalizeInstanceFilter(
   const rawList = Array.isArray(raw) ? raw : [raw];
   if (rawList.includes("all")) return "all";
 
-  const enabledIds = instances && instances.length > 0 ? new Set(instances.filter(item => item.enabled !== false).map(item => item.id)) : null;
+  const hasInstances = Boolean(instances && instances.length > 0);
+  const enabledIds = hasInstances ? new Set(instances!.filter(item => item.enabled !== false).map(item => item.id)) : null;
 
   const unique: string[] = [];
   const seen = new Set<string>();
@@ -715,10 +602,39 @@ export function normalizeInstanceFilter(
     if (typeof item !== "string") continue;
     const trimmed = item.trim();
     if (!trimmed || !INSTANCE_ID_PATTERN.test(trimmed)) continue;
-    if (enabledIds !== null && !enabledIds.has(trimmed)) continue;
-    if (seen.has(trimmed)) continue;
-    seen.add(trimmed);
-    unique.push(trimmed);
+    if (trimmed.includes(":")) {
+      if (enabledIds !== null && !enabledIds.has(trimmed)) {
+        // 若该实例所属 backend 全部实例均已关闭，保留该筛选 ID 避免幂等规范化时意外回退 "all" 扩大到其他类型。（LP-0733 按 6072e9be6 恢复）
+        const matched = instances!.find(instance => instance.id === trimmed);
+        const backendAllDisabled = Boolean(
+          matched?.backend && !instances!.some(instance => instance.backend === matched.backend && instance.enabled !== false),
+        );
+        if (!backendAllDisabled) continue;
+      }
+      if (seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      unique.push(trimmed);
+      continue;
+    }
+    if (!hasInstances) {
+      if (seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      unique.push(trimmed);
+      continue;
+    }
+    // 旧类型选择优先迁到设为显示的原默认实例，其次同类型首个设为显示的实例。
+    // 同类型全部关闭时保留默认实例筛选为空，不能意外扩大到其它类型。（LP-0733 按 6072e9be6 恢复）
+    const matching = instances!.filter(instance => instance.backend === trimmed);
+    const enabledMatching = matching.filter(instance => instance.enabled !== false);
+    const picked =
+      enabledMatching.find(instance => instance.legacyDefault === true) ??
+      enabledMatching[0] ??
+      matching.find(instance => instance.legacyDefault === true) ??
+      matching[0];
+    if (picked?.id && !seen.has(picked.id)) {
+      seen.add(picked.id);
+      unique.push(picked.id);
+    }
   }
   return unique.length > 0 ? unique : "all";
 }
@@ -739,8 +655,9 @@ export function toggleInstanceFilterSelection(
   const target = instances.find(item => item.id === targetId && item.enabled !== false);
   if (!target) return normalizeInstanceFilter(current, instances);
 
+  const enabledIds = new Set(instances.filter(item => item.enabled !== false).map(item => item.id));
   const normalized = normalizeInstanceFilter(current, instances);
-  const nextSet = new Set<string>(normalized === "all" ? [] : normalized);
+  const nextSet = new Set<string>(normalized === "all" ? [] : normalized.filter(id => enabledIds.has(id)));
   if (nextSet.has(targetId)) {
     nextSet.delete(targetId);
   } else {
@@ -806,12 +723,19 @@ export interface FilterSidebarTreeParams {
   readonly pinnedSort?: SidebarSortOrder;
   /** 项目视图各项目内会话排序模式（默认 updated_at，对齐旧基线 preferences.projects） */
   readonly projectsSort?: SidebarSortOrder;
+  /** 按 6072e9be6 恢复（LP-0005）：旧位置 assets/harness/features/sidebar/list.js:1469,1854-1862；项目视图底部无项目归属「最近」会话与排序/折叠状态 */
+  readonly recentThreads?: readonly SidebarThreadEntry[];
+  readonly chatsSort?: SidebarSortOrder;
+  readonly recentSectionCollapsed?: boolean;
+  readonly recentSectionLabel?: string;
   readonly deduplicatePinnedFromProjects?: boolean;
 }
 
 export interface PreparedSidebarTreeData {
   readonly groups: readonly SidebarProjectEntry[];
   readonly pinnedThreads: readonly SidebarThreadEntry[];
+  /** 按 6072e9be6 恢复（LP-0005）：项目视图底部无项目归属且未置顶的「最近」分区会话列表（已按 chatsSort 排序） */
+  readonly recentThreads: readonly SidebarThreadEntry[];
   readonly flattenedItems: readonly FlattenedSidebarItem[];
   readonly hasActiveFilter: boolean;
   readonly totalProjectCount: number;
@@ -832,26 +756,32 @@ function isInstanceAllowed(
   return true;
 }
 
-function matchesSidebarTitleQuery(
-  queryLower: string,
-  thread: Pick<SidebarThreadSummary, "id" | "nativeId" | "title" | "cwd">,
-  group: Pick<SidebarProjectEntry, "name" | "path" | "cwd"> | null,
-): boolean {
-  if (!queryLower) return true;
-  if (typeof thread.title === "string" && thread.title.toLowerCase().includes(queryLower)) return true;
-  if (group && typeof group.name === "string" && group.name.toLowerCase().includes(queryLower)) return true;
-  if (typeof thread.id === "string" && thread.id.toLowerCase().includes(queryLower)) return true;
-  if (typeof thread.nativeId === "string" && thread.nativeId.toLowerCase().includes(queryLower)) return true;
-  if (typeof thread.cwd === "string" && thread.cwd.toLowerCase().includes(queryLower)) return true;
-  return false;
+// 按 6072e9be6 恢复（LP-0739）：旧位置 assets/harness/features/sidebar/list.js:1497-1504；搜索词与路径字段统一将 \ 与 / 归一化为空格。
+export function normalizeSidebarSearchQuery(query: string): string {
+  return query
+    .trim()
+    .toLowerCase()
+    .replace(/[\\/]+/g, " ");
 }
 
-function matchesProjectTitleQuery(queryLower: string, group: Pick<SidebarProjectEntry, "id" | "name" | "path" | "cwd">): boolean {
+function matchesSidebarTitleQuery(
+  queryLower: string,
+  thread: Pick<SidebarThreadEntry, "id" | "nativeId" | "title" | "cwd" | "roots">,
+  group: Pick<SidebarProjectEntry, "name" | "path" | "cwd" | "roots"> | null,
+): boolean {
   if (!queryLower) return true;
-  if (typeof group.name === "string" && group.name.toLowerCase().includes(queryLower)) return true;
-  if (typeof group.path === "string" && group.path.toLowerCase().includes(queryLower)) return true;
-  if (typeof group.cwd === "string" && group.cwd.toLowerCase().includes(queryLower)) return true;
-  return group.id.toLowerCase().includes(queryLower);
+  const haystack = `${thread.title ?? ""} ${group?.name ?? ""} ${thread.cwd ?? ""} ${(thread.roots ?? []).join(" ")} ${thread.id} ${thread.nativeId ?? ""}`
+    .toLowerCase()
+    .replace(/[\\/]+/g, " ");
+  return haystack.includes(queryLower);
+}
+
+function matchesProjectTitleQuery(queryLower: string, group: Pick<SidebarProjectEntry, "id" | "name" | "path" | "cwd" | "roots">): boolean {
+  if (!queryLower) return true;
+  const haystack = `${group.name ?? ""} ${group.path ?? ""} ${group.cwd ?? ""} ${(group.roots ?? []).join(" ")} ${group.id}`
+    .toLowerCase()
+    .replace(/[\\/]+/g, " ");
+  return haystack.includes(queryLower);
 }
 
 /**
@@ -869,6 +799,7 @@ export function filterAndFlattenSidebar(params: FilterSidebarTreeParams): Prepar
   const {
     groups,
     pinnedThreads = [],
+    recentThreads = [],
     instances,
     instanceFilter = "all",
     query = "",
@@ -877,18 +808,29 @@ export function filterAndFlattenSidebar(params: FilterSidebarTreeParams): Prepar
     pinnedSectionLabel = "置顶",
     pinnedSort = "manual",
     projectsSort = "updated_at",
+    chatsSort = "updated_at",
+    recentSectionCollapsed = false,
+    recentSectionLabel = "最近",
     deduplicatePinnedFromProjects = true,
   } = params;
 
-  const queryLower = query.trim().toLowerCase();
+  const queryLower = normalizeSidebarSearchQuery(query);
+  const searchActive = queryLower.length > 0;
   const enabledInstanceIds = instances && instances.length > 0 ? new Set(instances.filter(item => item.enabled !== false).map(item => item.id)) : null;
   const normalizedFilter = normalizeInstanceFilter(instanceFilter, instances);
   const selectedInstanceIds = normalizedFilter === "all" ? null : new Set(normalizedFilter);
-  const hasActiveFilter = queryLower.length > 0 || selectedInstanceIds !== null;
+  const hasActiveFilter = searchActive || selectedInstanceIds !== null;
 
   const groupById = new Map<string, SidebarProjectEntry>();
+  const allPinnedIds = new Set<string>();
+  for (const thread of pinnedThreads) {
+    if (thread?.id) allPinnedIds.add(thread.id);
+  }
   for (const group of groups) {
     groupById.set(group.id, group);
+    for (const thread of group.threads ?? []) {
+      if (thread?.pinned === true) allPinnedIds.add(thread.id);
+    }
   }
 
   // 1. 过滤显式置顶会话，再按 preferences.pinned（默认 manual 保持后端顺序，updated_at 按最近活动时间降序）排序
@@ -910,19 +852,21 @@ export function filterAndFlattenSidebar(params: FilterSidebarTreeParams): Prepar
       isInstanceAllowed(group.instanceId, enabledInstanceIds, selectedInstanceIds) ||
       group.projectInstanceIds?.some(id => isInstanceAllowed(id, enabledInstanceIds, selectedInstanceIds));
     const projectTitleMatched = matchesProjectTitleQuery(queryLower, group);
-    const matchedThreads: SidebarThreadEntry[] = [];
-
+    const availableThreads: SidebarThreadEntry[] = [];
     for (const thread of group.threads ?? []) {
       const effectiveInstanceId = thread.instanceId ?? group.instanceId;
       if (!isInstanceAllowed(effectiveInstanceId, enabledInstanceIds, selectedInstanceIds)) continue;
-      if (!matchesSidebarTitleQuery(queryLower, thread, group)) continue;
-      matchedThreads.push(thread);
+      availableThreads.push(thread);
     }
+    // 按 6072e9be6 恢复（LP-0739）：旧位置 assets/harness/features/sidebar/list.js:1729；
+    // 搜索命中项目名/路径/roots 时展示该项目下全部符合实例筛选的会话。
+    const matchedThreads =
+      searchActive && projectTitleMatched ? availableThreads : availableThreads.filter(thread => matchesSidebarTitleQuery(queryLower, thread, group));
 
     // 保留条件：
     // - 项目下有匹配会话；或
-    // - 项目自身所属实例命中筛选，且（无搜索词 或 项目名称命中搜索词）
-    const shouldKeepGroup = matchedThreads.length > 0 || (projectInstanceVisible && (queryLower.length === 0 || projectTitleMatched));
+    // - 项目自身所属实例命中筛选，且（无搜索词 或 项目名称/路径/roots 命中搜索词）
+    const shouldKeepGroup = matchedThreads.length > 0 || (projectInstanceVisible && (!searchActive || projectTitleMatched));
     if (!shouldKeepGroup) continue;
 
     // 按 v0.1.3 基线还原（UIP-0094）：项目视图项目内会话按 projectsSort（默认 updated_at）降序混排，不再按后端实例分组顺序直出。
@@ -934,11 +878,28 @@ export function filterAndFlattenSidebar(params: FilterSidebarTreeParams): Prepar
     });
   }
 
+  // 3. 按 6072e9be6 恢复（LP-0005 / LP-0738）：旧位置 assets/harness/features/sidebar/list.js:1854-1862；
+  // 项目视图底部「最近」分区收录不属于任何项目且未置顶的会话，应用实例/搜索筛选并按 chatsSort 排序。
+  const matchedUnassigned: SidebarThreadEntry[] = [];
+  const seenUnassignedIds = new Set<string>();
+  for (const thread of recentThreads) {
+    if (!thread || thread.projectId || allPinnedIds.has(thread.id) || seenUnassignedIds.has(thread.id)) continue;
+    seenUnassignedIds.add(thread.id);
+    if (!isInstanceAllowed(thread.instanceId, enabledInstanceIds, selectedInstanceIds)) continue;
+    if (!matchesSidebarTitleQuery(queryLower, thread, null)) continue;
+    matchedUnassigned.push(thread);
+  }
+  const scopedRecentThreads = sortSidebarThreads(matchedUnassigned, chatsSort);
+
   const flattenedItems = flattenSidebarTree(scopedGroups, {
     pinnedThreads: scopedPinnedThreads,
+    recentThreads: scopedRecentThreads,
     collapsedProjectIds,
     pinnedSectionCollapsed,
     pinnedSectionLabel,
+    recentSectionCollapsed,
+    recentSectionLabel,
+    searchActive,
     deduplicatePinnedFromProjects,
     filter: {
       // 作用域与关键词已在上方精确过滤完毕，此处保持已筛选空项目可见
@@ -948,6 +909,7 @@ export function filterAndFlattenSidebar(params: FilterSidebarTreeParams): Prepar
 
   const totalThreadCount =
     scopedPinnedThreads.length +
+    scopedRecentThreads.length +
     scopedGroups.reduce((sum, group) => {
       const pinnedIds = new Set(scopedPinnedThreads.map(item => item.id));
       const groupThreads = (group.threads ?? []).filter(t => !deduplicatePinnedFromProjects || !pinnedIds.has(t.id));
@@ -957,6 +919,7 @@ export function filterAndFlattenSidebar(params: FilterSidebarTreeParams): Prepar
   return {
     groups: scopedGroups,
     pinnedThreads: scopedPinnedThreads,
+    recentThreads: scopedRecentThreads,
     flattenedItems,
     hasActiveFilter,
     totalProjectCount: scopedGroups.length,
@@ -1497,7 +1460,7 @@ export function buildThreadContextMenuItems(params: BuildThreadMenuParams): read
   // 用户要求（OPT-017）：穿透 externalWriter 检查真实运行/等待态，
   // 防止被其他客户端占用叠加执行中/等待态的主会话误显菜单项并点击报 409。
   const underlyingStatus = status.state === "occupied" ? resolveSessionStatus({ ...thread, externalWriter: false }) : status;
-  const isUnread = Boolean(thread.unread || thread.hasUnreadTurn === true || underlyingStatus.state === "unread");
+  const isUnread = resolveSidebarThreadUnreadState(thread, underlyingStatus);
   const hideToggleRead = underlyingStatus.state === "running" || underlyingStatus.state === "waitingApproval" || underlyingStatus.state === "waitingInput";
 
   const isPinned = Boolean(params.isPinned ?? thread.pinned);
@@ -1709,7 +1672,7 @@ export function resolveThreadSecondaryBadges(
     scheduledLabel = fallbackScheduledCount > 1 ? `待定时发送 ${fallbackScheduledCount} 条` : "待定时发送";
   }
 
-  const waiting = resolveWaitingFlags(thread);
+  const waiting = sessionWaitingDetails(adaptStatusInputForLegacy(thread) as unknown as Parameters<typeof sessionWaitingDetails>[0]);
   let waitingKind: ThreadSecondaryBadges["waitingKind"] = null;
   let waitingLabel = "";
   if (waiting.approval || waiting.reply || waiting.unknown) {
@@ -1887,4 +1850,362 @@ export function formatSidebarRelativeTime(timestampMs: number | null | undefined
     return `${mm}/${dd}`;
   }
   return `${date.getFullYear()}/${mm}/${dd}`;
+}
+
+/* ============================================================================
+ * 8. 侧栏品牌归属、行悬停提示、选中行实时请求聚合、优先事项控制门控与按压/悬停守卫
+ * ========================================================================== */
+
+/**
+ * 用户要求 Codex、Claude 与 Antigravity 列表均显示对应品牌，置顶不再用通用聊天图标；
+ * 最近列表仅在标题行放图标，与项目/置顶列表共用 1em 尺寸、3px 间距和文字居中对齐规则。（LP-0738 按 6072e9be6 恢复）
+ */
+export function resolveThreadBackend(thread: Pick<SidebarThreadEntry, "id" | "backend">): "codex" | "claude" | "antigravity" {
+  if (thread.backend === "claude" || /^claude-/i.test(thread.id)) return "claude";
+  if (thread.backend === "antigravity" || /^antigravity-/i.test(thread.id)) return "antigravity";
+  return "codex";
+}
+
+/**
+ * 用户要求当前主会话收到审批或问答立即提醒；正文里的新请求优先于尚未刷新的目录快照，所以选中会话只借用 thread.requests。
+ * 执行与未读必须以侧栏条目为准：它随 turn/started、turn/completed、readState 事件和已读回执实时更新。（LP-0738 按 6072e9be6 恢复）
+ */
+export function mergeSelectedThreadRequests<T extends SidebarThreadEntry>(
+  thread: T,
+  selectedThreadId: string | null | undefined,
+  liveRequests: ReadonlyArray<{ readonly method?: string }> | null | undefined,
+): T {
+  if (!selectedThreadId || thread.id !== selectedThreadId || !Array.isArray(liveRequests)) return thread;
+  return { ...thread, requests: liveRequests };
+}
+
+/**
+ * 状态位悬停会让出给“…”按钮；占用、等待、异常、后台与定时提示同步到标题提示，鼠标仍可查看。（LP-0738 按 6072e9be6 恢复）
+ * 删除提交中/待核对态同步拼接对应删除状态说明。
+ */
+export function buildThreadRowTitleTooltip(
+  thread: Pick<SidebarThreadEntry, "id" | "title">,
+  status: ResolvedSessionStatus,
+  deletion?: ThreadDeletionRecord | null,
+): string {
+  const baseTitle = thread.title?.trim() || thread.id;
+  const deleting = Boolean(deletion && deletion.state !== "confirming" && deletion.state !== "deleted");
+  if (deleting) {
+    return `${baseTitle} · ${deletion?.state === "submitting" ? "正在删除会话…" : "待核对删除结果"}`;
+  }
+  if (
+    status.state === "occupied" ||
+    status.state === "waitingApproval" ||
+    status.state === "waitingInput" ||
+    status.state === "error" ||
+    status.state === "background" ||
+    status.state === "scheduled"
+  ) {
+    return status.ariaLabel ? `${baseTitle} · ${status.ariaLabel}` : baseTitle;
+  }
+  return baseTitle;
+}
+
+/** 统一侧栏会话右键菜单显示与点击切换的未读态口径（LP-0738 按 6072e9be6 恢复：旧位置 assets/harness/features/sidebar/list.js:1647-1649）。 */
+export function resolveSidebarThreadUnreadState(
+  thread: Pick<SidebarThreadEntry, "unread" | "hasUnreadTurn">,
+  underlyingStatus?: ResolvedSessionStatus,
+): boolean {
+  return Boolean(thread.unread || thread.hasUnreadTurn === true || underlyingStatus?.state === "unread");
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0736）：旧位置 assets/harness/features/sidebar/list.js:1090-1095（createPrioritySortSwitchAction）。
+ * 重复点击当前已选排序项且无在途切换时短路，存在在途切换时允许反向切回。
+ */
+export function shouldTriggerPrioritySortSwitch(
+  targetSort: PrioritySortMode,
+  currentSort: PrioritySortMode,
+  allowPendingSortSwitch: boolean | (() => boolean) = false,
+): boolean {
+  const allowPending = typeof allowPendingSortSwitch === "function" ? allowPendingSortSwitch() : allowPendingSortSwitch === true;
+  return currentSort !== targetSort || allowPending;
+}
+
+export interface PriorityControlsStateInput {
+  readonly scope: string;
+  readonly online: boolean;
+  readonly readOnly: boolean;
+  readonly clearing: boolean;
+  readonly sharedPreferencesReady: boolean;
+  readonly sharedPreferencesError?: string | null;
+}
+
+export interface PriorityControlsState {
+  readonly clearDisabled: boolean;
+  readonly menuDisabled: boolean;
+  readonly menuDisabledReason: string;
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0005 / LP-0740 / LP-0741）：旧位置 assets/harness/features/sidebar/list.js:1966-1976。
+ * 统一计算优先事项顶部「清除已读会话」按钮与「优先事项更多功能」菜单的禁用态与说明文案。
+ */
+export function resolvePriorityControlsState(input: PriorityControlsStateInput): PriorityControlsState {
+  const hasScope = Boolean(input.scope && input.scope.trim());
+  const clearDisabled = input.clearing || !hasScope || !input.online || input.readOnly;
+  const menuDisabled = !hasScope || !input.online || input.readOnly || !input.sharedPreferencesReady;
+  const menuDisabledReason = input.readOnly
+    ? "只读模式下不可修改"
+    : !hasScope || !input.online
+      ? "当前离线，暂不可修改"
+      : !input.sharedPreferencesReady
+        ? input.sharedPreferencesError?.trim() || "共享设置尚未就绪，暂不可修改"
+        : "";
+  return { clearDisabled, menuDisabled, menuDisabledReason };
+}
+
+export interface PriorityFocusedThreadInput {
+  readonly activeRoute?: MainNavRouteId | string | null;
+  readonly creating?: boolean;
+  readonly selectedThreadId?: string | null;
+  readonly relatedSessionView?: { readonly parentThreadId?: string | null; readonly openedFromThreadId?: string | null } | null;
+  readonly threadMeta?: { readonly parentThreadId?: string | null; readonly openedFromThreadId?: string | null } | null;
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0049）：旧位置 assets/harness/features/sidebar/list.js:673-688（focusedRecentPriorityThreadId）。
+ * 离开主会话页或新建态返回 null；手机/整页进入当前主会话的侧边会话或子智能体时，仍视为正在处理所属主会话，避免误触发主会话切离下沉。
+ */
+export function resolvePriorityFocusedThreadId(input: PriorityFocusedThreadInput): string | null {
+  if (input.activeRoute && input.activeRoute !== "sessions") return null;
+  if (input.creating === true) return null;
+  const relatedOwner =
+    input.relatedSessionView?.parentThreadId ||
+    input.relatedSessionView?.openedFromThreadId ||
+    input.threadMeta?.parentThreadId ||
+    input.threadMeta?.openedFromThreadId;
+  if (typeof relatedOwner === "string" && relatedOwner.trim()) return relatedOwner.trim();
+  return typeof input.selectedThreadId === "string" && input.selectedThreadId.trim() ? input.selectedThreadId.trim() : null;
+}
+
+export interface ThreadAutoNamingGateInput {
+  readonly capabilities?: Readonly<Record<string, boolean | undefined>> | null;
+  readonly sharedSettings?: {
+    readonly ready?: boolean;
+    readonly scope?: string | null;
+    readonly settings?: { readonly conversationNaming?: { readonly enabled?: boolean } | null } | null;
+  } | null;
+  readonly currentScope?: string | null;
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0732）：旧位置 assets/harness/features/sidebar/actions.js:671。
+ * 仅当后端声明 conversationNamingMessages === true 且共享设置已开启 conversationNaming.enabled 时，重命名弹窗才展示自动命名入口。
+ */
+export function canShowThreadAutoNamingActions(input: ThreadAutoNamingGateInput): boolean {
+  if (input.capabilities?.conversationNamingMessages !== true) return false;
+  const shared = input.sharedSettings;
+  if (!shared) return false;
+  if (input.currentScope && shared.scope && shared.scope !== input.currentScope) return false;
+  return shared.settings?.conversationNaming?.enabled === true;
+}
+
+export interface PriorityRemoveStateInput {
+  readonly scope: string;
+  readonly online: boolean;
+  readonly readOnly: boolean;
+  readonly clearing: boolean;
+  readonly protectedPending: boolean;
+  readonly clearable: boolean;
+}
+
+export interface PriorityRemoveState {
+  readonly disabled: boolean;
+  readonly disabledReason: string;
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0741）：旧位置 assets/harness/features/sidebar/list.js:1998-2016（priorityRemoveFor）。
+ * 统一计算优先事项分组内会话右键「移出分组」的禁用态与原因文案。
+ */
+export function resolvePriorityRemoveState(input: PriorityRemoveStateInput): PriorityRemoveState {
+  const hasScope = Boolean(input.scope && input.scope.trim());
+  const disabled = input.clearing || !hasScope || !input.online || input.readOnly || input.protectedPending || !input.clearable;
+  const disabledReason = input.clearing
+    ? "正在移出优先事项"
+    : !hasScope || !input.online
+      ? "当前离线，暂不可移出分组"
+      : input.protectedPending
+        ? "保护期内暂不可移出分组，下沉后可移出"
+        : !input.clearable
+          ? "仅空闲且已读的会话可移出分组"
+          : "";
+  return { disabled, disabledReason };
+}
+
+interface SidebarPressEventTargetLike {
+  readonly isConnected?: boolean;
+  addEventListener: (type: string, listener: (event: unknown) => void, options?: boolean | AddEventListenerOptions) => void;
+  removeEventListener: (type: string, listener: (event: unknown) => void, options?: boolean | EventListenerOptions) => void;
+}
+
+interface SidebarPressElementLike {
+  readonly nodeType?: number;
+  readonly parentElement?: SidebarPressElementLike | null;
+  closest?: (selector: string) => SidebarPressElementLike | null;
+  contains?: (other: unknown) => boolean;
+}
+
+export interface SidebarPressGuardOptions {
+  readonly root: SidebarPressEventTargetLike;
+  readonly win: SidebarPressEventTargetLike;
+  readonly onPressingChange: (pressing: boolean) => void;
+  readonly setTimer?: (callback: () => void, ms: number) => unknown;
+  readonly clearTimer?: (timerId: unknown) => void;
+}
+
+export const SIDEBAR_PRESS_GUARD_SAFETY_MS = 1500;
+export const SIDEBAR_PRESS_GUARD_SAME_ROW_FLUSH_MS = 60;
+const SIDEBAR_PRESS_ANCHOR_SELECTOR =
+  '.thread-row, .project-header, .section-label, .load-more, [data-row-kind="thread"], [data-row-kind="project"], [data-row-kind="section"], [data-row-kind="project-load-more"], [data-section-header], [data-sidebar-load-more="true"], [data-sidebar-show-more-recent="true"]';
+
+/**
+ * 点击会话行或分组头期间（pointerdown 至 pointerup/click）若后台 SSE、轮询或切回窗口触发重排，
+ * 在 #sidebar-content 上安装按压守卫，覆盖会话行、项目头、分组头与加载更多按钮；
+ * 行内 pointerup 延后 60ms 兜底释放，拖出释放/pointercancel/blur 0ms 释放，click 捕获立即解锁，1500ms 兜底自动释放。（LP-0736 按 6072e9be6 恢复）
+ */
+export function installSidebarPressGuard(options: SidebarPressGuardOptions): () => void {
+  const { root, win, onPressingChange } = options;
+  const setTimer = options.setTimer ?? ((cb: () => void, ms: number) => setTimeout(cb, ms));
+  const clearTimer = options.clearTimer ?? ((id: unknown) => clearTimeout(id as ReturnType<typeof setTimeout>));
+
+  let active = false;
+  let pointerId: number | null = null;
+  let pressedAnchor: SidebarPressElementLike | null = null;
+  let safetyTimer: unknown = null;
+  let flushTimer: unknown = null;
+  let disposed = false;
+
+  const clearTimers = () => {
+    if (safetyTimer !== null) {
+      clearTimer(safetyTimer);
+      safetyTimer = null;
+    }
+    if (flushTimer !== null) {
+      clearTimer(flushTimer);
+      flushTimer = null;
+    }
+  };
+
+  const releaseNow = () => {
+    clearTimers();
+    const wasActive = active;
+    active = false;
+    pointerId = null;
+    pressedAnchor = null;
+    if (wasActive) onPressingChange(false);
+  };
+
+  const scheduleRelease = (delayMs = 0) => {
+    if (!active) return;
+    clearTimers();
+    flushTimer = setTimer(() => {
+      flushTimer = null;
+      releaseNow();
+    }, delayMs);
+  };
+
+  const resolveElement = (rawTarget: unknown): SidebarPressElementLike | null => {
+    const candidate = rawTarget as SidebarPressElementLike | null | undefined;
+    if (!candidate) return null;
+    return candidate.nodeType === 1 ? candidate : (candidate.parentElement ?? null);
+  };
+
+  const onPointerDown = (rawEvent: unknown) => {
+    if (disposed || root.isConnected === false) {
+      dispose();
+      return;
+    }
+    const event = rawEvent as { isPrimary?: boolean; button?: number; pointerId?: number; target?: unknown };
+    if (event.isPrimary === false || (event.button != null && event.button !== 0)) return;
+    const target = resolveElement(event.target);
+    const anchor = target?.closest?.(SIDEBAR_PRESS_ANCHOR_SELECTOR) ?? null;
+    if (!anchor) return;
+    clearTimers();
+    active = true;
+    pointerId = typeof event.pointerId === "number" ? event.pointerId : null;
+    pressedAnchor = anchor;
+    onPressingChange(true);
+    safetyTimer = setTimer(() => {
+      safetyTimer = null;
+      releaseNow();
+    }, SIDEBAR_PRESS_GUARD_SAFETY_MS);
+  };
+
+  const onClick = () => {
+    if (disposed || root.isConnected === false) {
+      dispose();
+      return;
+    }
+    if (active) releaseNow();
+  };
+
+  const onPointerRelease = (rawEvent: unknown) => {
+    if (disposed || root.isConnected === false) {
+      dispose();
+      return;
+    }
+    if (!active) return;
+    const event = rawEvent as { type?: string; pointerId?: number; target?: unknown };
+    if (pointerId !== null && typeof event.pointerId === "number" && event.pointerId !== pointerId) return;
+    const target = resolveElement(event.target);
+    const sameRowUp = event.type === "pointerup" && Boolean(pressedAnchor && target && (pressedAnchor === target || pressedAnchor.contains?.(target) === true));
+    scheduleRelease(sameRowUp ? SIDEBAR_PRESS_GUARD_SAME_ROW_FLUSH_MS : 0);
+  };
+
+  const onWindowBlur = () => {
+    if (disposed || root.isConnected === false) {
+      dispose();
+      return;
+    }
+    if (active) scheduleRelease(0);
+  };
+
+  root.addEventListener("pointerdown", onPointerDown, true);
+  root.addEventListener("click", onClick, true);
+  win.addEventListener("pointerup", onPointerRelease, true);
+  win.addEventListener("pointercancel", onPointerRelease, true);
+  win.addEventListener("blur", onWindowBlur, false);
+
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    root.removeEventListener("pointerdown", onPointerDown, true);
+    root.removeEventListener("click", onClick, true);
+    win.removeEventListener("pointerup", onPointerRelease, true);
+    win.removeEventListener("pointercancel", onPointerRelease, true);
+    win.removeEventListener("blur", onWindowBlur, false);
+    releaseNow();
+  }
+
+  return dispose;
+}
+
+export interface PriorityHoverResetOptions {
+  readonly win?: SidebarPressEventTargetLike | null;
+  readonly doc?: (SidebarPressEventTargetLike & { readonly hidden?: boolean }) | null;
+  readonly onReset: () => void;
+}
+
+/**
+ * 指针悬停在“优先事项”分组标题或列表体期间挂起到期沉降，窗口失焦或页面切后台（document.hidden）时立即复位。（LP-0737 按 6072e9be6 恢复）
+ */
+export function installPriorityHoverResetListeners(options: PriorityHoverResetOptions): () => void {
+  const { win, doc, onReset } = options;
+  const onBlur = () => onReset();
+  const onVisibilityChange = () => {
+    if (doc?.hidden === true) onReset();
+  };
+  win?.addEventListener("blur", onBlur, false);
+  doc?.addEventListener("visibilitychange", onVisibilityChange, false);
+  return () => {
+    win?.removeEventListener("blur", onBlur, false);
+    doc?.removeEventListener("visibilitychange", onVisibilityChange, false);
+  };
 }

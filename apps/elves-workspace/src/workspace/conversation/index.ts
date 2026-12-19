@@ -70,10 +70,13 @@ export { QueueSection, type QueueDisplayItem, type QueueSectionProps } from "./Q
 export {
   MessageQuotesBar,
   QuoteSelectionToolbar,
+  handleMessageQuotePillClick,
   type FloatingSelectionQuotePayload,
+  type MessageQuotePillClickEventLike,
   type MessageQuotesBarProps,
   type QuoteSelectionToolbarProps,
 } from "./QuoteSelectionToolbar";
+export { StaticUserQuotesBar, type StaticUserQuotesBarProps } from "./StaticUserQuotesBar";
 export {
   TURN_PLAN_STATUS_ICON_MAP,
   TurnPlanCard,

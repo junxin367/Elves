@@ -5,6 +5,7 @@
 // 4. 上下文压缩横幅状态直接委托 src/protocol/conversation/compaction.ts。
 
 import { extractEditableQuotesFromItem, normalizeQuoteNewlines, splitQuotesByPlacement } from "../../../../../assets/harness/features/quotes/model.js";
+import { pendingFeedbackReady as protocolPendingFeedbackReady } from "../../protocol/composer/send-state";
 import { compactionInProgress } from "../../protocol/conversation/compaction";
 import {
   USER_MSG_NAV_BOOKMARK_STORAGE_KEY as PROTOCOL_USER_MSG_NAV_BOOKMARK_STORAGE_KEY,
@@ -326,7 +327,28 @@ export interface CompactionStateSnapshot {
   readonly acknowledged?: boolean;
   readonly nativeConfirmed?: boolean;
   readonly deviceMismatch?: boolean;
+  readonly deviceId?: string | null;
+  readonly currentDeviceId?: string | null;
+  readonly sendReason?: string | null;
+  readonly invalid?: boolean;
+  readonly recoveryUnavailable?: boolean;
+  readonly receiptMissing?: boolean;
+  readonly receiptState?: string | null;
+  readonly recoveryState?: string | null;
   readonly message?: string;
+}
+
+export interface CompactionNativeCommandLike {
+  readonly name?: string;
+  readonly state?: string;
+}
+
+export interface ResolveCompactionBannerOptions {
+  readonly showInProgressBanner?: boolean;
+  readonly enforcePendingFeedbackReady?: boolean;
+  readonly isClaude?: boolean;
+  readonly nativeCommands?: readonly CompactionNativeCommandLike[] | null;
+  readonly pendingFeedbackReady?: (record: CompactionStateSnapshot) => boolean;
 }
 
 export interface CompactionBannerModel {
@@ -338,42 +360,71 @@ export interface CompactionBannerModel {
   readonly showManualUnlock: boolean;
 }
 
-/** 解析上下文压缩状态横幅（结合 `protocol/conversation/compaction.ts::compactionUnconfirmed`）。 */
+const HIDDEN_COMPACTION_BANNER: CompactionBannerModel = {
+  visible: false,
+  tone: "info",
+  text: "",
+  showCheckReceipt: false,
+  showReload: false,
+  showManualUnlock: false,
+};
+
+/**
+ * 解析上下文压缩状态横幅（结合 `protocol/conversation/compaction.ts::compactionUnconfirmed`）。
+ * 按 6072e9be6 恢复（LP-0549）：旧位置 assets/harness/features/conversation/compaction.js:180-239。
+ * - 用户要求（2026-12-07）：彻底去除输入区正常压缩及与正文/占位符/按钮提示重复的横幅（不采用屏蔽方式），
+ *   主会话与侧边会话统一复用此函数；仅在旧设备授权异常或回执结果未知/待确认需要人工核对解锁时渲染恢复横幅。（LP-0549 按 6072e9be6 恢复）
+ * - 用户要求：Claude 已受理、尚未开始不是异常，空闲多久都不提示；真实结果未知或授权异常仍保留恢复入口。（LP-0549 按 6072e9be6 恢复）
+ */
 export function resolveCompactionBannerState(
   compaction: CompactionStateSnapshot | null | undefined,
-  options: { readonly showInProgressBanner?: boolean } = {},
+  options: ResolveCompactionBannerOptions = {},
 ): CompactionBannerModel {
   if (!compaction || compaction.state === "idle") {
-    return { visible: false, tone: "info", text: "", showCheckReceipt: false, showReload: false, showManualUnlock: false };
+    return HIDDEN_COMPACTION_BANNER;
   }
-  if (compaction.deviceMismatch) {
+  const unavailable = Boolean(
+    compaction.deviceMismatch || (compaction.deviceId && compaction.currentDeviceId && compaction.deviceId !== compaction.currentDeviceId),
+  );
+  if (unavailable) {
+    const defaultText = compaction.sendReason
+      ? `${compaction.sendReason}不会自动重发压缩请求。`
+      : "压缩回执属于旧设备授权，不会自动重发压缩请求；请重新读取或在本机核对后人工解除锁定。";
     return {
       visible: true,
       tone: "warning",
-      text: compaction.message || "压缩回执属于旧设备授权，不会自动重发压缩请求；请重新读取或在本机核对后人工解除锁定。",
+      text: compaction.message || defaultText,
       showCheckReceipt: false,
       showReload: true,
       showManualUnlock: true,
     };
   }
-  const protocolState = {
-    state: compaction.state === "running" ? "active" : compaction.state,
-    receiptId: compaction.receiptId ?? null,
-    acknowledged: compaction.acknowledged,
-    nativeConfirmed: compaction.nativeConfirmed,
-    deviceMismatch: compaction.deviceMismatch,
-  };
-  if (compaction.state === "unknown") {
-    return {
-      visible: true,
-      tone: "warning",
-      text: compaction.message || "压缩结果仍待确认，不会自动重发压缩请求；请查回执、重新读取或在本机核对后手动解锁。",
-      showCheckReceipt: Boolean(compaction.receiptId),
-      showReload: true,
-      showManualUnlock: true,
-    };
+  // 用户要求：Claude 已受理、尚未开始不是异常，空闲多久都不提示；真实结果未知或授权异常仍保留恢复入口。（LP-0549 按 6072e9be6 恢复）
+  if (
+    options.isClaude === true &&
+    compaction.state === "pending" &&
+    options.nativeCommands?.some(command => command?.name === "compact" && command?.state === "pending")
+  ) {
+    return HIDDEN_COMPACTION_BANNER;
   }
-  if (compaction.state === "pending" && !compaction.acknowledged && !compaction.nativeConfirmed) {
+  const enforceFeedbackGate = options.enforcePendingFeedbackReady === true || options.showInProgressBanner === false;
+  const feedbackReady =
+    typeof options.pendingFeedbackReady === "function" ? options.pendingFeedbackReady(compaction) : Boolean(protocolPendingFeedbackReady(compaction));
+  const awaitingReceipt = compaction.state === "unknown" || (compaction.state === "pending" && !compaction.acknowledged && !compaction.nativeConfirmed);
+  if (awaitingReceipt) {
+    if (enforceFeedbackGate && !feedbackReady) {
+      return HIDDEN_COMPACTION_BANNER;
+    }
+    if (compaction.state === "unknown") {
+      return {
+        visible: true,
+        tone: "warning",
+        text: compaction.message || "压缩结果仍待确认，不会自动重发压缩请求；请查回执、重新读取或在本机核对后手动解锁。",
+        showCheckReceipt: Boolean(compaction.receiptId),
+        showReload: true,
+        showManualUnlock: true,
+      };
+    }
     return {
       visible: true,
       tone: "warning",
@@ -383,6 +434,16 @@ export function resolveCompactionBannerState(
       showManualUnlock: false,
     };
   }
+  if (options.showInProgressBanner === false) {
+    return HIDDEN_COMPACTION_BANNER;
+  }
+  const protocolState = {
+    state: compaction.state === "running" ? "active" : compaction.state,
+    receiptId: compaction.receiptId ?? null,
+    acknowledged: compaction.acknowledged,
+    nativeConfirmed: compaction.nativeConfirmed,
+    deviceMismatch: compaction.deviceMismatch,
+  };
   if (compaction.state === "running" || compactionInProgress(protocolState) || options.showInProgressBanner) {
     return {
       visible: true,
@@ -393,5 +454,5 @@ export function resolveCompactionBannerState(
       showManualUnlock: false,
     };
   }
-  return { visible: false, tone: "info", text: "", showCheckReceipt: false, showReload: false, showManualUnlock: false };
+  return HIDDEN_COMPACTION_BANNER;
 }

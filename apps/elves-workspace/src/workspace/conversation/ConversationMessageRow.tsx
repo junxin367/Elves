@@ -1,66 +1,37 @@
-import { Icon, Spinner, cn } from "@elves/ui";
-import type { ReactNode } from "react";
-import {
-  MarkdownView,
-  type MarkdownViewProps,
-  type MediaPreviewTarget,
-  type MermaidBlockRenderProps,
-  type RemoteImageAssetLike,
-  type RemoteVideoAssetLike,
-} from "../../engines/markdown";
-import type { ActivityExtraBodyEntry } from "../workspaceViewProjectors";
+import { Spinner } from "@elves/ui";
+import { type ReactNode, useContext } from "react";
+import { MarkdownView, type RemoteImageAssetLike, type RemoteVideoAssetLike } from "../../engines/markdown";
+import { session as protocolSession } from "../../protocol/core/state";
+import { useThreadLiveStore } from "../../stores/threadLiveStore";
+import { type ActivityExtraBodyEntry, parseReconnectingStatusItem } from "../workspaceViewProjectors";
 import { ActivityGroup } from "./ActivityGroup";
-import type { ConversationPaneIdentity, TopQuoteCard, TranscriptItem, TranscriptMediaAsset } from "./conversationModel";
-import type { ConversationPaneProps, MessageQuoteSelectionPayload, VideoPreviewTarget } from "./conversationPaneTypes";
-import type { useConversationPaneInteractions } from "./ConversationPaneHelpers";
+import {
+  type MessageRowProps,
+  MessageVersionPager,
+  type ParsedQuestionReplyEntries,
+  QuestionRepliesContent,
+  UserInlineSkillsStrip,
+  buildMessageRowProps,
+  parseQuestionReplyEntries,
+  resolveRowSubagentCardState,
+  resolveSubagentCardState,
+} from "./ConversationMessageRowParts";
+import type { TranscriptMediaAsset } from "./conversationModel";
 import { MessageMediaStrip } from "./MediaLightbox";
-import { MessageEditInline, type MessageEditSavePayload } from "./MessageEditInline";
-import { CompactionDivider, EditedFilesSummaryCard, SubagentCard, ToolCallDetailCard, TurnErrorNotice } from "./MessageItemViews";
+import { MessageEditInline } from "./MessageEditInline";
+import { CompactionDivider, EditedFilesSummaryCard, ReconnectingStatusNotice, SubagentCard, ToolCallDetailCard, TurnErrorNotice } from "./MessageItemViews";
 import { TranscriptEventLine } from "./TranscriptEventLine";
 import { TurnPlanCard } from "./TurnPlanCard";
-import { type ExtendedTranscriptItem, MessageActionBar, UserFileAttachmentsStrip, type UserFileCapsuleEntry } from "./UserMessageLayers";
+import {
+  MessageActionBar,
+  MessageActionCapabilitiesContext,
+  UserFileAttachmentsStrip,
+  type UserFileCapsuleEntry,
+  resolveConversationMessageActions,
+} from "./UserMessageLayers";
 
-export interface MessageRowProps {
-  readonly item: ExtendedTranscriptItem;
-  readonly isLastItem: boolean;
-  readonly pane: ConversationPaneIdentity;
-  readonly isRunning: boolean;
-  readonly pausedForApproval: boolean;
-  readonly isDesktopClient: boolean;
-  readonly isAndroidContainer: boolean;
-  readonly isHighlighted: boolean;
-  readonly isEditing: boolean;
-  readonly editingSubmitting: boolean;
-  readonly sendShortcut: "enter" | "ctrl_enter";
-  readonly retryingTurnError: boolean;
-  readonly collapsedRetryCount: number;
-  readonly onToggleActivity: () => void;
-  readonly onCopyMessageText?: (text: string, item: TranscriptItem) => void;
-  readonly onQuoteMessage?: (payload: MessageQuoteSelectionPayload) => void;
-  readonly onJumpToQuoteSource?: (quote: TopQuoteCard) => void;
-  readonly onEditAndResend?: (item: TranscriptItem) => void;
-  readonly onSaveMessageEdit?: (payload: MessageEditSavePayload) => void;
-  readonly onCancelMessageEdit?: () => void;
-  readonly onSwitchMessageEditVersion?: (item: TranscriptItem, versionIndex: number) => void;
-  readonly onForkTurn?: (turnId: string, item: TranscriptItem) => void;
-  readonly onHydrateToolOutput?: (itemId: string) => void | Promise<void>;
-  readonly onOpenDiff?: (path: string) => void;
-  readonly onOpenSubagent?: (subagentId: string) => void;
-  readonly onRetryTurnError?: (item: TranscriptItem) => void;
-  readonly onOpenMediaImage: (asset: TranscriptMediaAsset, allMedia: readonly TranscriptMediaAsset[]) => void;
-  readonly onOpenMediaVideo: (asset: TranscriptMediaAsset) => void;
-  readonly onPreviewMarkdownMedia: (target: MediaPreviewTarget) => void;
-  readonly onPreviewVideo: (target: VideoPreviewTarget) => void;
-  readonly onRetryMedia?: (asset: TranscriptMediaAsset, item?: TranscriptItem) => void;
-  readonly onCopyImageStatus?: MarkdownViewProps["onCopyImageStatus"];
-  readonly onOpenFileLink?: (path: string, line?: number | null) => void;
-  readonly onOpenBrowser?: MarkdownViewProps["onOpenBrowser"];
-  readonly getFileMenuOptions?: MarkdownViewProps["getFileMenuOptions"];
-  readonly openFileContextMenu?: MarkdownViewProps["openFileContextMenu"];
-  readonly prefetchFileContextMenu?: MarkdownViewProps["prefetchFileContextMenu"];
-  readonly onCopyCode?: (code: string, language: string) => void;
-  readonly renderMermaidBlock?: (props: MermaidBlockRenderProps) => ReactNode;
-}
+export { MessageVersionPager, QuestionRepliesContent, UserInlineSkillsStrip, buildMessageRowProps, parseQuestionReplyEntries, resolveSubagentCardState };
+export type { MessageRowProps, ParsedQuestionReplyEntries };
 
 function renderActivityExtraEntry(entry: ActivityExtraBodyEntry, props: MessageRowProps): ReactNode {
   if (entry.kind === "commentary") {
@@ -81,12 +52,34 @@ function renderActivityExtraEntry(entry: ActivityExtraBodyEntry, props: MessageR
             remoteImages={entry.remoteImages as readonly RemoteImageAssetLike[] | undefined}
             remoteVideos={entry.remoteVideos as readonly RemoteVideoAssetLike[] | undefined}
             onPreviewMedia={props.onPreviewMarkdownMedia}
+            retryOwnerKey={props.retryOwnerKey}
+            mediaReadVersion={props.mediaReadVersion}
+            onRetryMedia={
+              props.onRetryMedia
+                ? (source, alt) => {
+                    const remoteList = entry.remoteImages as readonly RemoteImageAssetLike[] | undefined;
+                    const matched = remoteList?.find(asset => asset.url === source || asset.source === source);
+                    const targetAsset: TranscriptMediaAsset & { readonly source?: string } = {
+                      id: matched?.source || source,
+                      kind: "image",
+                      url: matched?.url || source,
+                      alt: alt || "图片附件",
+                      ...(matched?.source ? { source: matched.source } : {}),
+                    };
+                    return props.onRetryMedia!(targetAsset, { ...props.item, id: entry.id });
+                  }
+                : undefined
+            }
             onCopyImageStatus={props.onCopyImageStatus}
             onOpenFileLink={props.onOpenFileLink}
             onOpenBrowser={props.onOpenBrowser}
             getFileMenuOptions={props.getFileMenuOptions}
             openFileContextMenu={props.openFileContextMenu}
             prefetchFileContextMenu={props.prefetchFileContextMenu}
+            verifyImplicitFileRefs={props.verifyImplicitFileRefs}
+            resolveImplicitFileRef={props.resolveImplicitFileRef}
+            probeImplicitFileRefs={props.probeImplicitFileRefs}
+            implicitFileRefOwnerKey={props.implicitFileRefOwnerKey}
             onCopyCode={props.onCopyCode}
             renderMermaidBlock={props.renderMermaidBlock}
             onMermaidModeToggle={props.onToggleActivity}
@@ -96,26 +89,37 @@ function renderActivityExtraEntry(entry: ActivityExtraBodyEntry, props: MessageR
     );
   }
   if (entry.kind === "subagent") {
+    const resolved = resolveRowSubagentCardState(entry.subagent, props);
     return (
       <SubagentCard
-        subagent={entry.subagent}
-        canOpenInSidePanel={props.pane.paneKind === "main"}
+        subagent={resolved.subagent}
+        canOpenInSidePanel={resolved.canOpenInSidePanel}
         onOpenSubagent={props.onOpenSubagent}
         // 按 v0.1.3 基线还原（UIP-0129 / style.css:2594）：活动组内子智能体卡片保持 4px 底边距并承接主面板点击打开。
         className="mb-1"
       />
     );
   }
-  return <TurnErrorNotice error={{ message: entry.message, additionalDetails: entry.additionalDetails }} canRetry={false} className="py-1" />;
+  const reconnecting = parseReconnectingStatusItem(entry.message, entry.additionalDetails);
+  if (reconnecting) {
+    return <ReconnectingStatusNotice itemId={entry.id} label={reconnecting.label} detail={reconnecting.detail} className="py-1" />;
+  }
+  // 按 6072e9be6 恢复（LP-0097）：旧位置 scripts/harness-ui-state/09-claude-codex-history-models.case.mjs:3101-3213；
+  // 透传 entry.errorPayload（含 isActivityError: true），让活动组内过程错误走 ActivityErrorRow 紧凑无边框行而非轮次终态卡片。
+  return (
+    <TurnErrorNotice error={entry.errorPayload ?? { message: entry.message, additionalDetails: entry.additionalDetails }} canRetry={false} className="py-1" />
+  );
 }
 
 function renderRowActivityGroup(props: MessageRowProps, fallbackGroupId: string): ReactNode {
   const { item, pausedForApproval } = props;
   return (
     <div className="w-full">
-      {/* 按 v0.1.3 基线还原（UIP-0126、UIP-0127、UIP-0128、UIP-0129）：透传整轮耗时、混合活动条目、折叠/续接标志与活动组内非步骤条目渲染器（桌面与手机共用）。 */}
+      {/* 按 v0.1.3 基线还原（UIP-0126、UIP-0127、UIP-0128、UIP-0129）及 6072e9be6 恢复（LP-0051 / LP-0617）：
+          透传整轮耗时、混合活动条目、折叠/续接标志、deferWorkingBelow、compacting 与 historyLoad 补载回调（桌面与手机共用）。 */}
       <ActivityGroup
         groupId={item.activityGroupId || fallbackGroupId}
+        activityKey={item.activityKey || item.activityGroupId || fallbackGroupId}
         steps={item.activitySteps ?? []}
         entries={item.activityEntries}
         running={item.activityRunning === true}
@@ -126,6 +130,10 @@ function renderRowActivityGroup(props: MessageRowProps, fallbackGroupId: string)
         summaryLabel={item.activitySummaryLabel ?? null}
         workCount={item.activityWorkCount}
         pausedForApproval={pausedForApproval}
+        compacting={props.compacting === true}
+        deferWorkingBelow={item.activityDeferWorkingBelow === true}
+        historyLoad={item.activityHistoryLoad ?? null}
+        onLoadTurnHistory={props.onLoadOlderTurnItems}
         onToggleOpen={props.onToggleActivity}
         renderExtraEntry={entry => renderActivityExtraEntry(entry, props)}
         onOpenFileLink={props.onOpenFileLink}
@@ -175,9 +183,10 @@ export function renderSpecialRoleRow(props: MessageRowProps): ReactNode | null {
     );
   }
   if (item.role === "subagent" && item.subagent) {
+    const resolved = resolveRowSubagentCardState(item.subagent, props);
     return (
       <div className="w-full mb-1">
-        <SubagentCard subagent={item.subagent} canOpenInSidePanel={pane.paneKind === "main"} onOpenSubagent={props.onOpenSubagent} />
+        <SubagentCard subagent={resolved.subagent} canOpenInSidePanel={resolved.canOpenInSidePanel} onOpenSubagent={props.onOpenSubagent} />
       </div>
     );
   }
@@ -197,6 +206,22 @@ export function renderSpecialRoleRow(props: MessageRowProps): ReactNode | null {
     );
   }
   if (item.role === "system") {
+    // 按 6072e9be6 恢复（LP-0563）：旧位置 assets/harness/features/conversation/history-view.js:895-913；
+    // Claude 原生撤回/未回复结束提示与轮次中断“已停止”标记以 <small class="turn-end muted"> 呈现并保留原生中断悬浮说明。
+    if (item.turnEndNote) {
+      return (
+        <div className="w-full py-0.5">
+          <small
+            data-role="turn-end-note"
+            data-native-interruption={item.turnEndNote.nativeInterruptionId || undefined}
+            title={item.turnEndNote.nativeInterruptionTitle || undefined}
+            className="turn-end muted block text-[length:var(--control-font-size-sm,12px)] text-muted select-text"
+          >
+            {item.turnEndNote.text}
+          </small>
+        </div>
+      );
+    }
     // 用户要求（history-view.js:754,776,904）：压缩记录、目标已完成事件行（方案 A 置于附属卡片之后）与中断“已停止”紧凑时间线行统一经 TranscriptEventLine 渲染
     if (item.eventPayload) {
       return (
@@ -212,13 +237,25 @@ export function renderSpecialRoleRow(props: MessageRowProps): ReactNode | null {
     );
   }
   if (item.role === "error") {
+    // 按 6072e9be6 恢复（LP-0621）：旧位置 assets/harness/features/messages/items.js:170-217；
+    // Reconnecting X/Y 错误条目渲染为中文化重连状态条（纯文本行或可展开链接化详情），不走普通 TurnErrorNotice。
+    const reconnecting = item.reconnectingStatus ?? parseReconnectingStatusItem(item.errorMessage ?? item.text, item.errorPayload?.additionalDetails);
+    if (reconnecting) {
+      return (
+        <div className="w-full py-1">
+          <ReconnectingStatusNotice itemId={item.id} label={reconnecting.label} detail={reconnecting.detail} />
+        </div>
+      );
+    }
     // 用户要求（history-view.js:797）：报错独立成行展示，位于最终回复之后的 error 项随尾部时间线留在回复正下方独占一行，不并入前置折叠活动。
+    // 按 6072e9be6 恢复（LP-0542）：旧位置 assets/harness/features/composer/session-send-controller.js:2291-2326，显式透传 canRetry 避免绕过 codexTurnRetry 严格门控。
     const errorInput = item.errorPayload ?? item.errorMessage ?? item.text ?? "执行出错";
     return (
       <div className="w-full py-1.5">
         <TurnErrorNotice
           error={errorInput}
           backend={pane.backend}
+          canRetry={item.errorPayload?.canRetry}
           retrying={props.retryingTurnError}
           collapsedRetryCount={props.collapsedRetryCount}
           onRetry={props.onRetryTurnError ? () => props.onRetryTurnError?.(item) : undefined}
@@ -229,103 +266,68 @@ export function renderSpecialRoleRow(props: MessageRowProps): ReactNode | null {
   return null;
 }
 
-export function MessageVersionPager({
-  item,
-  onSwitchMessageEditVersion,
-}: {
-  readonly item: TranscriptItem;
-  readonly onSwitchMessageEditVersion?: (item: TranscriptItem, versionIndex: number) => void;
-}) {
-  const versions = item.editVersions ?? [];
-  if (versions.length <= 1 || !onSwitchMessageEditVersion) return null;
-  const activeVersionIdx = item.activeVersionIndex ?? Math.max(0, versions.length - 1);
+// 按 6072e9be6 恢复（LP-0012、LP-0627、LP-0629）：行内编辑器按需读取单源线程与会话能力，同时允许外部 props 显式覆盖。
+function InlineMessageEditorSlot({ props }: { readonly props: MessageRowProps }) {
+  const { item, pane, isDesktopClient, isAndroidContainer, editingSubmitting } = props;
+  const threadRecord = useThreadLiveStore(state => (pane.threadId ? (state.byThreadId[pane.threadId]?.thread ?? null) : null));
+  const threadCaps = threadRecord?.capabilities;
+  const sessionCaps = protocolSession?.capabilities as Record<string, boolean | undefined> | undefined;
+
+  const supportsHistoryEdit = props.editingCapabilities?.messageEditHistory ?? threadCaps?.messageEditHistory === true;
+  const revertsFiles = props.editingCapabilities?.messageEditRevertsFiles ?? threadCaps?.messageEditRevertsFiles ?? pane.backend === "antigravity";
+  const supportsMessageEditModelSettings =
+    props.editingCapabilities?.messageEditModelSettings ?? (threadCaps?.messageEditModelSettings === true || sessionCaps?.messageEditModelSettings === true);
+  const supportsAgyOnboardingTerminal = props.editingCapabilities?.agyOnboardingTerminal ?? sessionCaps?.agyOnboardingTerminal === true;
+  const threadModel = props.threadModelId !== undefined ? props.threadModelId : (threadRecord?.model ?? undefined);
+  const threadReasoningEffort = props.threadReasoningEffort !== undefined ? props.threadReasoningEffort : (threadRecord?.reasoningEffort ?? undefined);
+  const threadCwd = typeof threadRecord?.cwd === "string" ? threadRecord.cwd : "";
 
   return (
-    <div
-      data-role="message-version-pager"
-      className="mt-1.5 flex items-center justify-end gap-1 text-[length:var(--menu-description-font-size,11px)] text-muted select-none"
-    >
-      <button
-        type="button"
-        aria-label="上一历史版本"
-        disabled={activeVersionIdx <= 0}
-        onClick={() => onSwitchMessageEditVersion(item, activeVersionIdx - 1)}
-        className="elves-focus-ring inline-grid h-5 w-5 cursor-pointer place-items-center rounded border-0 bg-transparent text-muted hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-35"
-      >
-        <Icon name="chevronLeft" size={11} />
-      </button>
-      <span className="tabular-nums">
-        {activeVersionIdx + 1}/{versions.length}
-      </span>
-      <button
-        type="button"
-        aria-label="下一历史版本"
-        disabled={activeVersionIdx >= versions.length - 1}
-        onClick={() => onSwitchMessageEditVersion(item, activeVersionIdx + 1)}
-        className="elves-focus-ring inline-grid h-5 w-5 cursor-pointer place-items-center rounded border-0 bg-transparent text-muted hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-35"
-      >
-        <Icon name="chevronRight" size={11} />
-      </button>
+    <div className="w-full max-w-[85%]">
+      <MessageEditInline
+        item={item}
+        backend={pane.backend}
+        threadId={pane.threadId}
+        threadCwd={threadCwd}
+        sendShortcut={props.sendShortcut}
+        submitting={editingSubmitting}
+        pending={props.editingPending}
+        locked={props.editingLocked}
+        unavailable={props.editingUnavailable}
+        supportsHistoryEdit={supportsHistoryEdit}
+        revertsFiles={revertsFiles}
+        supportsMessageEditModelSettings={supportsMessageEditModelSettings}
+        selectedModel={props.selectedModelId}
+        selectedEffort={props.reasoningEffort}
+        threadModel={threadModel}
+        threadReasoningEffort={threadReasoningEffort}
+        statusMessage={props.editingError ?? ""}
+        isErrorStatus={Boolean(props.editingError)}
+        progressStage={props.editingProgressStage}
+        onboarding={props.editingOnboarding}
+        isDesktopClient={isDesktopClient}
+        isAndroidContainer={isAndroidContainer}
+        supportsAgyOnboardingTerminal={supportsAgyOnboardingTerminal}
+        onSave={props.onSaveMessageEdit!}
+        onCancel={props.onCancelMessageEdit!}
+        onClearError={props.onClearEditingError}
+        onJumpToQuoteSource={props.onJumpToQuoteSource}
+        onLaunchOnboardingTerminal={props.onLaunchEditingOnboardingTerminal}
+        onCopyOnboardingCommand={props.onCopyEditingOnboardingCommand}
+        onSwitchVersion={props.onSwitchMessageEditVersion}
+      />
     </div>
   );
 }
 
-export function UserInlineSkillsStrip({
-  item,
-  onOpenFileLink,
-}: {
-  readonly item: ExtendedTranscriptItem;
-  readonly onOpenFileLink?: (path: string, line?: number | null) => void;
-}) {
-  if (!item.skills || item.skills.length === 0) return null;
-  return (
-    <div className="mb-1 flex flex-wrap items-center gap-1.5">
-      {item.skills.map(skill => (
-        <button
-          key={`${skill.name}:${skill.path}`}
-          type="button"
-          disabled={!skill.path || !onOpenFileLink}
-          onClick={() => {
-            if (skill.path) onOpenFileLink?.(skill.path);
-          }}
-          className={cn(
-            "inline-skill border-0 bg-transparent p-0 text-[length:var(--font-size,14px)] font-medium text-accent-text",
-            skill.path && onOpenFileLink ? "cursor-pointer hover:underline decoration-dashed" : "cursor-default",
-          )}
-        >
-          {skill.displayName || skill.name}
-        </button>
-      ))}
-    </div>
-  );
-}
-
-export function QuestionRepliesContent({
-  questionReplies,
-}: {
-  readonly questionReplies: ReadonlyArray<{ readonly question: string; readonly answer: string }>;
-}) {
-  if (questionReplies.length === 0) return null;
-  return (
-    <div data-role="question-reply-bubble" className="flex flex-col gap-1.5">
-      {questionReplies.map((qr, idx) => (
-        <div key={idx} className="flex flex-col gap-0.5">
-          <span className="text-[length:var(--control-font-size-sm,12px)] text-muted">{qr.question}</span>
-          <span className="font-medium text-fg">{qr.answer.trim() || "未回答"}</span>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-/** 渲染单条消息内的活动组、用户四层结构（1 媒体 → 2 文件 → 3 引用槽位 → 4 编辑框/正文槽位）、引导指示器、操作栏与整轮末尾编辑文件汇总卡。 */
+/**
+ * 渲染单条消息内的活动组、用户四层结构（1 媒体 → 2 文件 → 3 引用槽位 → 4 编辑框/正文槽位）、引导指示器、操作栏与整轮末尾编辑文件汇总卡。
+ * 用户要求已发送用户消息采用「图片 → 文件 → 引用 → 会话」四层结构：（LP-0621 按 6072e9be6 恢复）
+ */
 export function MessageRowContentLayers({
   props,
   isUser,
   isPendingSteering,
-  hasCopyableText,
-  canEditThisUserMessage,
-  canForkThisTurn,
   userFileCapsules,
   quotesSlot,
   textBubbleSlot,
@@ -344,8 +346,25 @@ export function MessageRowContentLayers({
   readonly onCopyFullText: () => void;
   readonly onForkAction: () => void;
 }) {
-  const { item, isLastItem, pane, isRunning, isDesktopClient, isAndroidContainer, isEditing, editingSubmitting } = props;
+  const { item, isLastItem, pane, isRunning, isDesktopClient, isAndroidContainer, isEditing } = props;
+  const contextCaps = useContext(MessageActionCapabilitiesContext);
+  // 按 6072e9be6 恢复（LP-0412）：旧位置 assets/harness/core/object-capabilities.js:1058-1205；
+  // 消除视图层手写 canCopy/canEdit/canFork 双份实现，无外层 Context 时直接委托 resolveConversationMessageActions（describeMessageObject 单一真源）。
+  const effectiveActionCaps =
+    contextCaps ??
+    resolveConversationMessageActions({
+      item,
+      pane,
+      isRunning,
+      compacting: Boolean(props.compacting),
+      hasPendingRequests: Boolean(props.pausedForApproval),
+      editingMessage: isEditing,
+      hasEditHandler: Boolean(props.onEditAndResend),
+      hasForkHandler: Boolean(props.onForkTurn),
+    });
   const hasMediaLayer = isUser && (item.media?.length ?? 0) > 0;
+  const missingImagePlaceholders = isUser ? (item.missingImagePlaceholders ?? []) : [];
+  const hasMissingImagePlaceholders = missingImagePlaceholders.length > 0;
   const hasFileLayer = isUser && userFileCapsules.length > 0;
 
   return (
@@ -354,16 +373,34 @@ export function MessageRowContentLayers({
         ? renderRowActivityGroup(props, `${item.id}:activity`)
         : null}
 
-      {/* 第 1 层：图片或视频缩略图（.user-attachments）；按 v0.1.3 基线还原（UIP-0154）：不传 justify-end 覆盖容器主轴 flow-start，靠右位置由外层 .user-message（items-end）承担 */}
+      {/* 第 1 层：图片或视频缩略图（.user-attachments）及缺失本地图片占位；按 v0.1.3 基线还原（UIP-0154）：不传 justify-end 覆盖容器主轴 flow-start，靠右位置由外层 .user-message（items-end）承担 */}
       {hasMediaLayer ? (
         <MessageMediaStrip
           media={item.media!}
           onOpenImage={props.onOpenMediaImage}
           onOpenVideo={props.onOpenMediaVideo}
-          onRetryMedia={props.onRetryMedia ? asset => props.onRetryMedia?.(asset, item) : undefined}
+          retryOwnerKey={props.retryOwnerKey}
+          mediaReadVersion={props.mediaReadVersion}
+          onRetryMedia={props.onRetryMedia ? asset => props.onRetryMedia!(asset, item) : undefined}
           isDesktopClient={isDesktopClient}
           isAndroidContainer={isAndroidContainer}
         />
+      ) : null}
+      {hasMissingImagePlaceholders ? (
+        <div
+          data-role="user-missing-image-placeholders"
+          className="user-attachments flex min-w-0 max-w-full flex-nowrap items-center justify-start gap-2 overflow-x-auto overflow-y-hidden [scrollbar-width:thin]"
+        >
+          {missingImagePlaceholders.map(placeholder => (
+            <span
+              key={placeholder.id}
+              data-role="attachment-placeholder"
+              className="attachment-placeholder inline-flex items-center rounded-[8px] border border-dashed border-line bg-side px-2.5 py-1.5 text-[0.85714rem] text-muted select-text"
+            >
+              {placeholder.label}
+            </span>
+          ))}
+        </div>
       ) : null}
 
       {/* 第 2 层：文件/文件夹胶囊（.user-file-attachments，与第 1 层物理分离） */}
@@ -373,24 +410,11 @@ export function MessageRowContentLayers({
       {quotesSlot}
 
       {/* 第 4 层：正文气泡或原地行内编辑器 */}
-      {isUser && isEditing && props.onSaveMessageEdit && props.onCancelMessageEdit ? (
-        <div className="w-full max-w-[85%]">
-          <MessageEditInline
-            item={item}
-            sendShortcut={props.sendShortcut}
-            submitting={editingSubmitting}
-            revertsFiles={pane.backend === "antigravity"}
-            onSave={props.onSaveMessageEdit}
-            onCancel={props.onCancelMessageEdit}
-            onSwitchVersion={props.onSwitchMessageEditVersion}
-          />
-        </div>
-      ) : (
-        textBubbleSlot
-      )}
+      {isUser && isEditing && props.onSaveMessageEdit && props.onCancelMessageEdit ? <InlineMessageEditorSlot props={props} /> : textBubbleSlot}
 
-      {/* 用户要求（history-view.js:586）：Antigravity 运行中引导双层模型，待落盘引导气泡复用标准用户气泡（无徽章无脉冲），进行中指示器移至气泡下方承接 */}
-      {isPendingSteering && isLastItem && isRunning ? (
+      {/* 用户要求（history-view.js:586,938-949）：Antigravity 运行中引导双层模型，待落盘引导气泡复用标准用户气泡（无徽章无脉冲），
+          进行中指示器移至气泡下方承接，压缩锁定或审批/提问等待时抑制渲染。（LP-0051 按 6072e9be6 恢复） */}
+      {isPendingSteering && isLastItem && isRunning && !props.pausedForApproval && !props.compacting ? (
         <div
           data-role="pending-steering-indicator"
           role="status"
@@ -401,14 +425,19 @@ export function MessageRowContentLayers({
         </div>
       ) : null}
 
-      {/* 按 v0.1.3 基线还原（UIP-0128 / message-actions.js:49）：活动组内中间过程说明（commentary）不渲染底部操作栏（桌面与手机共用）。 */}
-      {!isEditing && !(!isUser && item.isCommentary === true) ? (
+      {/* 按 v0.1.3 基线还原（UIP-0128 / message-actions.js:49）与 6072e9be6 恢复（LP-0632 / history-view.js:663）：
+          活动组内中间过程说明（commentary）与 Claude/Antigravity dynamicToolCall 提问回答气泡不渲染底部操作栏（桌面与手机共用）。 */}
+      {!isEditing &&
+      !(!isUser && item.isCommentary === true) &&
+      !(isUser && (item.questionReplySource === "claude" || item.questionReplySource === "antigravity")) ? (
         <MessageActionBar
           item={item}
           isUser={isUser}
-          canCopy={hasCopyableText && (isUser || !item.streaming)}
-          canEdit={Boolean(canEditThisUserMessage && props.onEditAndResend)}
-          canFork={canForkThisTurn}
+          canCopy={effectiveActionCaps.canCopy}
+          canEdit={effectiveActionCaps.canEdit}
+          canFork={effectiveActionCaps.forkVisible}
+          forkDisabled={effectiveActionCaps.forkDisabled}
+          forkDisabledReason={effectiveActionCaps.forkDisabledReason}
           onCopy={onCopyFullText}
           onEdit={props.onEditAndResend ? () => props.onEditAndResend?.(item) : undefined}
           onFork={onForkAction}
@@ -422,67 +451,4 @@ export function MessageRowContentLayers({
       ) : null}
     </>
   );
-}
-
-/** 将会话面板与交互回调统一装配为单条 MessageRowProps，避免在主面板逐字段重复透传。 */
-export function buildMessageRowProps({
-  props,
-  item,
-  isLastItem,
-  isRunning,
-  hasActiveDock,
-  collapsedRetryCount,
-  interactions,
-  onToggleActivity,
-}: {
-  readonly props: ConversationPaneProps;
-  readonly item: TranscriptItem;
-  readonly isLastItem: boolean;
-  readonly isRunning: boolean;
-  readonly hasActiveDock: boolean;
-  readonly collapsedRetryCount: number;
-  readonly interactions: ReturnType<typeof useConversationPaneInteractions>;
-  readonly onToggleActivity: () => void;
-}): MessageRowProps {
-  return {
-    item: item as ExtendedTranscriptItem,
-    isLastItem,
-    pane: props.pane,
-    isRunning,
-    pausedForApproval: hasActiveDock,
-    isDesktopClient: props.isDesktopClient === true,
-    isAndroidContainer: props.isAndroidContainer === true,
-    isHighlighted: interactions.highlightedMessageId === item.id,
-    isEditing: props.editingMessageId === item.id,
-    editingSubmitting: Boolean(props.editingSubmitting),
-    sendShortcut: props.sendShortcut ?? "ctrl_enter",
-    retryingTurnError: props.retryingTurnErrorId === item.id,
-    collapsedRetryCount,
-    onToggleActivity,
-    onCopyMessageText: props.onCopyMessageText,
-    onQuoteMessage: props.onQuoteMessage,
-    onJumpToQuoteSource: interactions.handleJumpToQuoteSource,
-    onEditAndResend: props.onEditAndResend,
-    onSaveMessageEdit: props.onSaveMessageEdit,
-    onCancelMessageEdit: props.onCancelMessageEdit,
-    onSwitchMessageEditVersion: props.onSwitchMessageEditVersion,
-    onForkTurn: props.onForkTurn,
-    onHydrateToolOutput: props.onHydrateToolOutput,
-    onOpenDiff: props.onOpenDiff,
-    onOpenSubagent: props.onOpenSubagent,
-    onRetryTurnError: props.onRetryTurnError,
-    onOpenMediaImage: interactions.handleOpenMediaImage,
-    onOpenMediaVideo: interactions.handleOpenMediaVideo,
-    onPreviewMarkdownMedia: interactions.handlePreviewMarkdownMedia,
-    onPreviewVideo: interactions.handlePreviewVideo,
-    onRetryMedia: props.onRetryMedia,
-    onCopyImageStatus: props.onCopyImageStatus,
-    onOpenFileLink: props.onOpenFileLink,
-    onOpenBrowser: props.onOpenBrowser,
-    getFileMenuOptions: props.getFileMenuOptions,
-    openFileContextMenu: props.openFileContextMenu,
-    prefetchFileContextMenu: props.prefetchFileContextMenu,
-    onCopyCode: props.onCopyCode,
-    renderMermaidBlock: props.renderMermaidBlock,
-  };
 }

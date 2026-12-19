@@ -8,6 +8,7 @@ import { compactionLocked, compactions, persistCompactions } from "../conversati
 import { clearThreadInlineError } from "../conversation/history-state";
 import { removeLiveThreadStore } from "../conversation/live-store";
 import { allReceipts, receiptForPayload } from "../conversation/receipt-registry";
+import { persistGoalComposerRecoveries as persistGoalComposerRecoveriesSingleSource } from "../conversation/pending";
 import { savePending } from "../conversation/pending-store";
 import {
   goalComposerAction,
@@ -20,15 +21,26 @@ import {
   stopGoalLiveTimerFor,
 } from "../goal/state";
 import { clearSentMessageDisplays } from "../queue/sent-display";
-import { queuedActionBusy, queuedEditChain, queuedEditChecks, queuedEdits } from "../queue/state";
+import { queuedActionBusy, queuedEditChain, queuedEditChecks, queuedEdits, sanitizeQueuedEdit } from "../queue/state";
 import { antigravityThreadId, privateInputScope } from "../session/capabilities";
 import { returnToParentSession } from "../session/related";
 import { relatedBackPending, relatedSessionView } from "../session/related-state";
-import { cacheDisplayData, readScope, sidebarSnapshot, threadDisplayKey, threadDisplays } from "../session/thread-cache";
+import { cacheDisplayData, readScope, sidebarSnapshot, threadDisplayKey, threadDisplays, threadEphemeralState } from "../session/thread-cache";
 import { sessionMenu, sessionTools } from "../session/shell-hooks";
 import { sidebarBusy } from "./actions";
 import { clearManualUnreadHold } from "./list-state";
 import { clearThreadDeletionPoll, filterDeletedSidebar, setThreadDeletion, threadDeleted, threadDeletionKey, threadDeletions } from "./deletion-state";
+
+// 按 6072e9be6 恢复（LP-0018）：旧位置 assets/harness/features/sidebar/thread-deletion.js:93-123
+export const THREAD_DELETION_REQUIRED_HOST_HOOKS = Object.freeze([
+  "deleteDraft",
+  "getRecoveryScope",
+  "persistSmallInputRecoveries",
+  "persistQueuedEditDraft",
+  "persistQueuedEdits",
+  "persistGoalComposerRecoveries",
+  "cancelPromptOptimizationsForThread",
+] as const);
 
 let deletionHostHooks: any = {
   failedInputRecoveries: new Map<any, any>(),
@@ -38,17 +50,125 @@ let deletionHostHooks: any = {
 export function registerThreadDeletionHostHooks(hooks: any = {}): void {
   deletionHostHooks = { ...deletionHostHooks, ...hooks };
 }
+export function getThreadDeletionHostHooks(): Readonly<Record<string, any>> {
+  return deletionHostHooks;
+}
+const getFailedInputRecoveries = () => deletionHostHooks.failedInputRecoveries;
+const getReadMarkRequests = () => deletionHostHooks.readMarkRequests;
 const deleteDraft = (...args: any[]) => deletionHostHooks.deleteDraft?.(...args);
-const failedInputRecoveries: any = deletionHostHooks.failedInputRecoveries;
+const clearFailedRecoveriesForThread = (...args: any[]) => deletionHostHooks.clearFailedRecoveriesForThread?.(...args);
 const persistQueuedEditDraft = (...args: any[]) => deletionHostHooks.persistQueuedEditDraft?.(...args) ?? Promise.resolve();
 const persistQueuedEdits = (...args: any[]) => deletionHostHooks.persistQueuedEdits?.(...args);
 const persistSmallInputRecoveries = (...args: any[]) => deletionHostHooks.persistSmallInputRecoveries?.(...args);
 const persistGoalComposerRecoveries = () => deletionHostHooks.persistGoalComposerRecoveries?.() ?? false;
 const cancelPromptOptimizationsForThread = (...args: any[]) => deletionHostHooks.cancelPromptOptimizationsForThread?.(...args);
-const readMarkRequests: any = deletionHostHooks.readMarkRequests;
 const getRecoveryScope = () => deletionHostHooks.getRecoveryScope?.() ?? deletionHostHooks.recoveryScope ?? null;
 
-export function applyThreadDeletion(id?: any, deviceId: any = session?.device.id): any {
+export interface WorkspaceThreadDeletionHostDeps {
+  readonly composer: {
+    readonly deleteDraft: (threadId: string | null | undefined) => Promise<void>;
+    readonly clearFailedRecoveriesForThread: (threadId: string) => Promise<number>;
+    readonly cancelPromptOptimizationsForThread: (threadId: string, opts?: { readonly notifyServer?: boolean }) => number;
+  };
+  readonly getCurrentDeviceId: () => string;
+  readonly getRecoveryScope: () => string | null;
+  readonly getSelectedThreadId: () => string | null;
+  readonly getActiveSideView?: (
+    threadId: string,
+  ) => { readonly kind?: string; readonly threadId?: string; readonly parentThreadId?: string; readonly openedFromThreadId?: string } | null;
+  readonly isParentThreadDeleted?: (parentId: string) => boolean;
+  readonly returnToParentSession?: (parentId: string) => Promise<unknown> | unknown;
+  readonly onNotice?: (message: string, isError?: boolean) => void;
+  readonly failedInputRecoveries?: Map<any, any>;
+  readonly readMarkRequests?: Set<any>;
+}
+
+// 按 6072e9be6 恢复（LP-0018）：统一构造生产宿主删除回调，覆盖草稿、失败输入恢复、目标恢复、提示词优化与连续排队编辑栈清理。
+export function createWorkspaceThreadDeletionHostHooks(deps: WorkspaceThreadDeletionHostDeps) {
+  const failedInputRecoveries = deps.failedInputRecoveries ?? deletionHostHooks.failedInputRecoveries ?? new Map<any, any>();
+  const readMarkRequests = deps.readMarkRequests ?? deletionHostHooks.readMarkRequests ?? new Set<any>();
+  const reportNotice = (message: string, isError = false) => {
+    if (typeof deps.onNotice === "function") deps.onNotice(message, isError);
+    else notice(message, isError);
+  };
+  const resolveStorage = (): Storage | null => (typeof globalThis.sessionStorage !== "undefined" ? globalThis.sessionStorage : null);
+
+  // 按 6072e9be6 恢复（LP-0018 / LP-0493）：旧位置 assets/harness/features/composer/drafts.js:483-517
+  const persistQueuedEditDraftImpl = async (edit: any, remove = false) => {
+    const scope = deps.getRecoveryScope();
+    const deviceId = deps.getCurrentDeviceId();
+    if (!scope || !deviceId || edit?.deviceId !== deviceId || threadEphemeralState(edit?.threadId) === true) return;
+    if (remove) {
+      await recoveryStore.remove(scope, "queue-edit", edit.editId);
+    } else {
+      const value = { ...sanitizeQueuedEdit(edit), recoveryScope: scope };
+      await recoveryStore.put(scope, [{ kind: "queue-edit", id: edit.editId, value }]);
+    }
+  };
+
+  return {
+    failedInputRecoveries,
+    readMarkRequests,
+    getCurrentDeviceId: () => deps.getCurrentDeviceId(),
+    getSelectedThreadId: () => deps.getSelectedThreadId(),
+    getActiveSideView: deps.getActiveSideView,
+    isParentThreadDeleted: deps.isParentThreadDeleted,
+    returnToParentSession: deps.returnToParentSession,
+    // 按 6072e9be6 恢复（LP-0018）：旧位置 assets/harness/features/composer/drafts.js:256
+    deleteDraft: (threadId: string) => {
+      void deps.composer.deleteDraft(threadId).catch((error: unknown) => {
+        reportNotice(error instanceof Error ? error.message : "清理草稿失败。", true);
+      });
+    },
+    clearFailedRecoveriesForThread: (threadId: string) => {
+      void deps.composer.clearFailedRecoveriesForThread(threadId).catch((error: unknown) => {
+        reportNotice(error instanceof Error ? error.message : "清理失败恢复记录失败。", true);
+      });
+    },
+    getRecoveryScope: () => deps.getRecoveryScope(),
+    // 按 6072e9be6 恢复（LP-0018）：旧位置 assets/harness/features/composer/drafts.js:375
+    persistSmallInputRecoveries: () => {
+      const serialized = JSON.stringify([...failedInputRecoveries.values()].filter((record: any) => record?.sessionRecovery));
+      if (serialized.length > 256 * 1024) throw Object.assign(new Error("小文字恢复记录已达到会话存储上限。"), { name: "QuotaExceededError" });
+      resolveStorage()?.setItem("elves-failed-inputs", serialized);
+    },
+    persistQueuedEditDraft: persistQueuedEditDraftImpl,
+    // 按 6072e9be6 恢复（LP-0018 / LP-0493）：旧位置 assets/harness/features/composer/drafts.js:518-531
+    persistQueuedEdits: (required = false, threadIdOverride: string | null = null) => {
+      try {
+        const storage = resolveStorage();
+        if (!storage) {
+          if (required) throw new Error("storage unavailable");
+        } else if (queuedEdits.size) {
+          storage.setItem("elves-queue-edits", JSON.stringify([...queuedEdits.values()].map(edit => sanitizeQueuedEdit(edit))));
+        } else {
+          storage.removeItem("elves-queue-edits");
+        }
+      } catch {
+        if (required) throw new Error("无法保存队列编辑草稿，操作未提交。请允许此网页使用浏览器会话存储。");
+        reportNotice("无法保存队列编辑草稿，请保持页面打开并完成发送。", true);
+      }
+      const targetId = threadIdOverride || deps.getSelectedThreadId() || readMainSessionState().selectedId;
+      const currentDeviceId = deps.getCurrentDeviceId() || (typeof session !== "undefined" ? session?.device?.id : null);
+      const targetEdit = targetId ? queuedEdits.get(targetId) : null;
+      if (targetId && currentDeviceId && targetEdit?.deviceId === currentDeviceId) {
+        void persistQueuedEditDraftImpl(targetEdit).catch(() => {});
+      }
+    },
+    // 按 6072e9be6 恢复（LP-0018 / LP-0600）：统一复用 protocol/conversation/pending.ts 单源 persistGoalComposerRecoveries（含 pending 重叠过滤与 goalImageIndex 去重）。
+    persistGoalComposerRecoveries: (required = false) =>
+      persistGoalComposerRecoveriesSingleSource(required, {
+        storage: resolveStorage(),
+        onNotice: reportNotice,
+      }),
+    // 按 6072e9be6 恢复（LP-0018）：旧位置 assets/harness/features/composer/prompt-optimization-state.js:128
+    cancelPromptOptimizationsForThread: (threadId: string, opts?: { readonly notifyServer?: boolean }) =>
+      deps.composer.cancelPromptOptimizationsForThread(threadId, opts),
+  };
+}
+
+export function applyThreadDeletion(id?: any, deviceId: any = deletionHostHooks.getCurrentDeviceId?.() ?? session?.device.id): any {
+  const activeDeviceId = deletionHostHooks.getCurrentDeviceId?.() ?? session?.device?.id;
   transcriptCache.remove(deviceId, id);
   if (session?.device.id === deviceId) removeLiveThreadStore(privateInputScope(session), id);
   if (session?.device.id === deviceId) threadDisplays.delete(threadDisplayKey(id));
@@ -59,36 +179,45 @@ export function applyThreadDeletion(id?: any, deviceId: any = session?.device.id
   const key: any = threadDeletionKey(id, deviceId),
     previous: any = threadDeletions.get(key);
   setThreadDeletion(key, { ...previous, deviceId, threadId: id, state: "deleted" });
-  if (session?.device.id !== deviceId) return;
+  if (activeDeviceId !== deviceId) return;
   clearSentMessageDisplays(id);
   clearThreadInlineError(id);
   sessionMenu?.removeThread(id);
   if (typeof sessionTools !== "undefined") sessionTools?.removeThreadContext?.(id);
-  if (readMainSessionState().selectedId === id) {
-    const activeSide: any =
+  const currentSelectedId = deletionHostHooks.getSelectedThreadId?.() ?? readMainSessionState().selectedId;
+  if (currentSelectedId === id) {
+    const protocolSide: any =
       typeof relatedSessionView !== "undefined" && relatedSessionView?.kind === "side" && relatedSessionView.threadId === id ? relatedSessionView : null;
+    const hostSide: any = !protocolSide ? deletionHostHooks.getActiveSideView?.(id) : null;
+    const activeSide: any = protocolSide || (hostSide?.kind === "side" && hostSide.threadId === id ? hostSide : null);
     const parentId: any = activeSide ? activeSide.openedFromThreadId || activeSide.parentThreadId || "" : "";
-    if (activeSide && parentId && !threadDeleted(parentId)) {
-      // 手机/Android 整页正在查看侧边时被关闭或单删：优先退回所属父会话并保留提示，绝不抢占跳进「新建会话」页。
+    const parentDeleted: boolean = parentId ? threadDeleted(parentId, deviceId) || deletionHostHooks.isParentThreadDeleted?.(parentId) === true : false;
+    if (activeSide && parentId && !parentDeleted) {
+      // 手机/Android 整页正在查看侧边时被关闭或单删：优先退回所属父会话并保留提示，绝不抢占跳进「新建会话」页。（LP-0018 按 6072e9be6 恢复）
       if (typeof relatedBackPending === "undefined" || !relatedBackPending) {
         stopGoalLiveTimerFor(getMainPaneRef("goalArea"));
         const isAgy: any = antigravityThreadId(id);
         notice(isAgy ? "此侧边会话已关闭或删除" : "此侧边会话已删除");
-        void returnToParentSession();
+        if (typeof deletionHostHooks.returnToParentSession === "function") void deletionHostHooks.returnToParentSession(parentId);
+        else void returnToParentSession();
       }
     } else {
       stopGoalLiveTimerFor(getMainPaneRef("goalArea"));
       showWelcome();
     }
   }
-  // showWelcome 会先保存当前草稿；永久删除后再清理，避免把草稿重新留在内存。
+  // showWelcome 会先保存当前草稿；永久删除后再清理，避免把草稿重新留在内存。（LP-0018 按 6072e9be6 恢复）
   deleteDraft(id);
-  for (const [recoveryId, record] of failedInputRecoveries) {
-    if (record.deviceId !== deviceId || record.payload?.threadId !== id) continue;
-    failedInputRecoveries.delete(recoveryId);
-    if (getRecoveryScope() && !record.sessionRecovery)
-      void recoveryStore.remove(getRecoveryScope(), "failed", recoveryId).catch((error: any) => notice(error.message, true));
+  const failedInputRecoveries = getFailedInputRecoveries();
+  if (failedInputRecoveries) {
+    for (const [recoveryId, record] of failedInputRecoveries) {
+      if (record.deviceId !== deviceId || record.payload?.threadId !== id) continue;
+      failedInputRecoveries.delete(recoveryId);
+      if (getRecoveryScope() && !record.sessionRecovery)
+        void recoveryStore.remove(getRecoveryScope(), "failed", recoveryId).catch((error: any) => notice(error.message, true));
+    }
   }
+  clearFailedRecoveriesForThread(id);
   try {
     persistSmallInputRecoveries();
   } catch (error: any) {
@@ -101,7 +230,7 @@ export function applyThreadDeletion(id?: any, deviceId: any = session?.device.id
   cancelPaneOptimizationsForThread(id);
   // 后台未打开面板的会话也可能存在在途提示词优化，删除会话时统一按 threadId 取消并清理。
   cancelPromptOptimizationsForThread(id);
-  readMarkRequests.delete(id);
+  getReadMarkRequests()?.delete(id);
   clearManualUnreadHold(id);
   const queuedEdit: any = queuedEdits.get(id);
   if (queuedEdit) {
@@ -148,10 +277,12 @@ export function applyThreadDeletion(id?: any, deviceId: any = session?.device.id
       savePending(null, record);
   filterDeletedSidebar(getSidebar());
   if (getSidebar()) cacheDisplayData("sidebar", "main", sidebarSnapshot(getSidebar()));
-  const hash = new URLSearchParams(location.hash.slice(1));
-  if (hash.get("thread") === id) {
-    hash.delete("thread");
-    history.replaceState(null, "", `${location.pathname}${location.search}${hash.size ? `#${hash}` : ""}`);
+  if (typeof location !== "undefined" && typeof history !== "undefined") {
+    const hash = new URLSearchParams(location.hash.slice(1));
+    if (hash.get("thread") === id) {
+      hash.delete("thread");
+      history.replaceState(null, "", `${location.pathname}${location.search}${hash.size ? `#${hash}` : ""}`);
+    }
   }
   renderSidebar();
   updateComposer();

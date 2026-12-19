@@ -1,6 +1,6 @@
 import { ContextMenu, type ContextMenuItem, type ContextMenuPoint, FileIcon, Icon, type IconName, Spinner, cn, pulseEnteringAttribute } from "@elves/ui";
 import { type KeyboardEvent, type MouseEvent, type ReactNode, type WheelEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { resolveSideThreadStatusBadge } from "./changesModels";
+import { resolveReaderTabKeyAction, resolveSideThreadStatusBadge } from "./changesModels";
 import type { ReaderSessionDisplayState, ReaderTab, ReaderTabKind } from "./readerStore";
 
 /** 新增标签入场兜底超时（6072e9be6 reader-tabs.js:291：160ms 入场动画 + 40ms）。 */
@@ -34,6 +34,12 @@ export interface ReaderTabBarProps {
 }
 
 const WHEEL_LINE_PX = 16;
+
+// 按 6072e9be6 恢复（LP-0283）：旧位置 scripts/workspace-tabs.test.mjs:3720-3735，
+// 切会话或隐藏面板后，迟到的旧标签右键菜单动作绝不能关闭标签。
+export function shouldAcceptTabMenuAction(capturedScopeKey: string, currentScopeKey: string, panelOpen: boolean): boolean {
+  return Boolean(capturedScopeKey) && capturedScopeKey === currentScopeKey && panelOpen;
+}
 
 export function getReaderTabIconName(kind: ReaderTabKind): IconName {
   switch (kind) {
@@ -348,6 +354,8 @@ export function ReaderTabBar({
   const tabItemRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const tabButtonRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const contextTriggerIdxRef = useRef<number>(-1);
+  const liveMenuGuardRef = useRef({ scopeKey, panelOpen });
+  liveMenuGuardRef.current = { scopeKey, panelOpen };
   const knownTabsRef = useRef<{ readonly scopeKey: string; readonly ids: ReadonlySet<string>; readonly panelOpen: boolean } | null>(null);
   const [contextMenu, setContextMenu] = useState<TabContextMenuState>({
     open: false,
@@ -386,10 +394,15 @@ export function ReaderTabBar({
     }
   }, [activeTabId, scopeKey]);
 
-  // 切换会话时自动收起可能打开的标签右键菜单
+  // 按 6072e9be6 恢复（LP-0283）：旧位置 scripts/workspace-tabs.test.mjs:3720-3784，
+  // 切换会话、切换标签页或隐藏右侧面板时自动收起已打开的标签右键菜单。
   useEffect(() => {
-    setContextMenu(prev => (prev.open ? { open: false, tabId: null, point: null } : prev));
-  }, [scopeKey]);
+    setContextMenu(prev => {
+      if (!prev.open) return prev;
+      contextTriggerIdxRef.current = -1;
+      return { open: false, tabId: null, point: null };
+    });
+  }, [scopeKey, activeTabId, panelOpen]);
 
   // 用户要求标签右键菜单严格 4 项（无“关闭当前”），全部关闭使用正常文本色+顶分隔线（T-05）
   const contextMenuItems = useMemo<ReadonlyArray<ContextMenuItem>>(() => {
@@ -397,6 +410,11 @@ export function ReaderTabBar({
     const targetIdx = tabs.findIndex(tab => tab.id === contextMenu.tabId);
     if (targetIdx < 0) return [];
     const targetId = contextMenu.tabId;
+    const capturedScopeKey = scopeKey;
+    const guardMenuAction = (fn: () => void) => () => {
+      if (!shouldAcceptTabMenuAction(capturedScopeKey, liveMenuGuardRef.current.scopeKey, liveMenuGuardRef.current.panelOpen)) return;
+      fn();
+    };
     const hasOthers = tabs.length > 1;
     const hasLeft = targetIdx > 0;
     const hasRight = targetIdx < tabs.length - 1;
@@ -407,31 +425,31 @@ export function ReaderTabBar({
         label: "关闭其他标签页",
         icon: <Icon name="closeOthers" size={14} />,
         disabled: !hasOthers,
-        onSelect: () => onCloseOtherTabs(targetId),
+        onSelect: guardMenuAction(() => onCloseOtherTabs(targetId)),
       },
       {
         id: "close-left",
         label: "关闭左侧标签页",
         icon: <Icon name="closeLeft" size={14} />,
         disabled: !hasLeft || !onCloseTabsToLeft,
-        onSelect: () => onCloseTabsToLeft?.(targetId),
+        onSelect: guardMenuAction(() => onCloseTabsToLeft?.(targetId)),
       },
       {
         id: "close-right",
         label: "关闭右侧标签页",
         icon: <Icon name="closeRight" size={14} />,
         disabled: !hasRight,
-        onSelect: () => onCloseTabsToRight(targetId),
+        onSelect: guardMenuAction(() => onCloseTabsToRight(targetId)),
       },
       {
         id: "close-all",
         label: "关闭全部标签页",
         icon: <Icon name="closeCircle" size={14} />,
         separatorBefore: true,
-        onSelect: () => onCloseAllTabs(),
+        onSelect: guardMenuAction(() => onCloseAllTabs()),
       },
     ];
-  }, [contextMenu.tabId, tabs, onCloseOtherTabs, onCloseTabsToLeft, onCloseTabsToRight, onCloseAllTabs]);
+  }, [contextMenu.tabId, scopeKey, tabs, onCloseOtherTabs, onCloseTabsToLeft, onCloseTabsToRight, onCloseAllTabs]);
 
   const handleTablistWheel = (event: WheelEvent<HTMLDivElement>) => {
     // 用户要求标签栏滚轮横向浏览：保留触控板主滚动方向，普通竖向滚轮映射到横向。
@@ -463,39 +481,29 @@ export function ReaderTabBar({
     });
   };
 
+  // 按 6072e9be6 恢复（LP-0789）：旧位置 assets/harness/session-tools/reader-tabs.js:700-720，
+  // 先拦截 altKey / ctrlKey / metaKey 修饰键组合不抢快捷键，再处理方向键/Home/End/Delete/ContextMenu/Shift+F10。
   const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number, tabId: string) => {
-    if (tabs.length === 0) return;
-    if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+    const action = resolveReaderTabKeyAction(event, index, tabs.length);
+    if (!action) return;
+    if (action.type === "context-menu") {
       event.preventDefault();
       event.stopPropagation();
       openContextMenuAtElement(event.currentTarget, tabId, index);
       return;
     }
-
-    let nextIdx = -1;
-    if (event.key === "ArrowRight") {
-      nextIdx = (index + 1) % tabs.length;
-    } else if (event.key === "ArrowLeft") {
-      nextIdx = (index - 1 + tabs.length) % tabs.length;
-    } else if (event.key === "Home") {
-      nextIdx = 0;
-    } else if (event.key === "End") {
-      nextIdx = tabs.length - 1;
-    } else if (event.key === "Delete") {
+    if (action.type === "close") {
       event.preventDefault();
       event.stopPropagation();
       onCloseTab(tabId);
       return;
-    } else {
-      return;
     }
-
-    const nextTab = tabs[nextIdx];
+    const nextTab = tabs[action.nextIndex];
     if (!nextTab) return;
     event.preventDefault();
     event.stopPropagation();
     onSelectTab(nextTab.id);
-    tabButtonRefs.current[nextIdx]?.focus();
+    tabButtonRefs.current[action.nextIndex]?.focus();
   };
 
   // 用户要求标签页支持右键菜单（关闭其他、关闭左侧、关闭右侧、关闭全部标签页）；

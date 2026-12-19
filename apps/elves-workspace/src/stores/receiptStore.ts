@@ -12,6 +12,7 @@ import { mcpToolApprovalPresentation, replaceApprovalRequests, requestsSnapshotI
 import { claudeGiveUpDelayMs, pendingFeedbackReady } from "../protocol/composer/send-state";
 import { evaluateSendSubmissionPolicy } from "../protocol/composer/session-send-rules";
 import { acceptedSendItem } from "../protocol/conversation/pending-state";
+import { receiptById, removeReceipt } from "../protocol/conversation/receipt-registry";
 import { session as protocolSession, setSession as setProtocolSession } from "../protocol/core/state";
 import { confirmSendDisplay, sentMessageDisplays, sentMessageIdentities, withSentMessageDisplays } from "../protocol/queue/sent-display";
 import { privateInputScope } from "../protocol/session/capabilities";
@@ -26,9 +27,42 @@ import type { ThreadTurnItem, ThreadTurnRecord } from "./threadLiveStore";
 export const MAIN_RECEIPT_OWNER_KEY = "main" as const;
 /** Claude / AGY 明确送达未知后开放「放弃等待」的默认时长（直接引用 `protocol/composer/send-state.ts::claudeGiveUpDelayMs`） */
 export const DEFAULT_ABANDONABLE_AFTER_MS: number = claudeGiveUpDelayMs;
+// 按 6072e9be6 恢复（LP-0289）：旧位置 assets/harness/features/conversation/pending.js:154-176
+// 待确认回执（含历史编辑与普通发送草稿）按授权域跨刷新持久化存储键前缀。
+export const PENDING_RECEIPTS_STORAGE_KEY_PREFIX = "elves:pending-receipts:v1:" as const;
+// 按 6072e9be6 恢复（LP-0319）：旧位置 assets/harness/features/conversation/receipt-context.js:11-36
+export const LEGACY_PENDING_STORAGE_KEY = "elves-pending" as const;
+export const LEGACY_GOAL_RECEIPT_STORAGE_KEY = "elves-goal-composer-recoveries" as const;
+
+export interface PendingReceiptStorageLike {
+  readonly getItem: (key: string) => string | null;
+  readonly setItem: (key: string, value: string) => void;
+  readonly removeItem?: (key: string) => void;
+  readonly length?: number;
+  readonly key?: (index: number) => string | null;
+}
 
 export type ReceiptOwnerKey = typeof MAIN_RECEIPT_OWNER_KEY | `side:${string}` | (string & {});
-export type PendingReceiptState = "sending" | "queued" | "unknown";
+export type PendingReceiptState = "sending" | "queued" | "unknown" | "failed";
+
+export interface PendingReceiptDraftSnapshot {
+  readonly text: string;
+  readonly fileMentions?: readonly unknown[];
+  readonly skills?: readonly unknown[];
+  readonly inlineQuotes?: readonly unknown[];
+  readonly quotes?: readonly unknown[];
+  readonly attachments?: readonly unknown[];
+  readonly goalMode?: boolean | null;
+  readonly scheduledAtMs?: number | null;
+}
+
+export interface PendingReceiptEditPayload {
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly messageId: string;
+  readonly clientUserMessageId: string;
+  readonly historyHead?: string;
+}
 
 export interface PendingReceiptEntry {
   readonly clientMessageId: string;
@@ -44,6 +78,25 @@ export interface PendingReceiptEntry {
   readonly invalid?: boolean;
   readonly recoveryUnavailable?: boolean;
   readonly agySending?: boolean;
+  // 按 6072e9be6 恢复（LP-0289）：旧位置 assets/harness/features/conversation/pending.js:135-144
+  readonly draft?: PendingReceiptDraftSnapshot | null;
+  readonly editPayload?: PendingReceiptEditPayload | null;
+  readonly scope?: string | null;
+  // 按 6072e9be6 恢复（LP-0319）：旧位置 11-compaction-fork-scheduled.case.mjs:2036,2838
+  readonly projectId?: string | null;
+  readonly instanceId?: string | null;
+  readonly sourceThreadId?: string | null;
+  readonly turnId?: string | null;
+  // 按 6072e9be6 恢复（LP-0492 / LP-0568 / LP-0570 / LP-0571）：旧位置 assets/harness/features/conversation/pending.js:116-166
+  readonly recoveryRef?: string | null;
+  readonly deviceId?: string | null;
+  readonly selectionToken?: string | null;
+  readonly operationScope?: string | null;
+  readonly messageId?: string | null;
+  readonly editId?: string | null;
+  readonly returnDraft?: boolean;
+  readonly goalMode?: boolean;
+  readonly backend?: string | null;
 }
 
 export interface PendingReceiptInput {
@@ -59,6 +112,22 @@ export interface PendingReceiptInput {
   readonly invalid?: boolean;
   readonly recoveryUnavailable?: boolean;
   readonly agySending?: boolean;
+  readonly draft?: PendingReceiptDraftSnapshot | null;
+  readonly editPayload?: PendingReceiptEditPayload | null;
+  readonly scope?: string | null;
+  readonly projectId?: string | null;
+  readonly instanceId?: string | null;
+  readonly sourceThreadId?: string | null;
+  readonly turnId?: string | null;
+  readonly recoveryRef?: string | null;
+  readonly deviceId?: string | null;
+  readonly selectionToken?: string | null;
+  readonly operationScope?: string | null;
+  readonly messageId?: string | null;
+  readonly editId?: string | null;
+  readonly returnDraft?: boolean;
+  readonly goalMode?: boolean;
+  readonly backend?: string | null;
   readonly authEpoch?: number;
 }
 
@@ -67,6 +136,22 @@ export interface ReceiptActivityState {
   readonly stopping: boolean;
   readonly sending: boolean;
   readonly activeTurnId: string | null;
+}
+
+export interface ReceiptTargetIdentity {
+  readonly threadId?: string | null;
+  readonly creating?: boolean;
+  readonly projectId?: string | null;
+  readonly backend?: string | null;
+  readonly instanceId?: string | null;
+}
+
+export interface ReceiptActivityToken {
+  readonly id: string;
+  readonly ownerKey: string;
+  readonly targetKey: string;
+  readonly kind: "send" | "write" | "stop";
+  readonly authEpoch: number;
 }
 
 export interface DeferredErrorEntry {
@@ -153,6 +238,8 @@ export interface ReconcileConfirmedMessagesOptions {
   readonly explicitRemovalIds?: ReadonlyArray<string> | ReadonlySet<string>;
   /** 后端权威全量轮次顺序（AGY / Claude）：已被原生接替且滚出窗口的旧轮不再孤立补插提问（对齐 AGY-010） */
   readonly knownTurnIds?: ReadonlyArray<string> | ReadonlySet<string> | null;
+  /** 按 6072e9be6 恢复（LP-0065）：按目标会话隔离已确认展示池，切到其他会话时不串显原会话引导正文 */
+  readonly threadId?: string | null;
 }
 
 export interface ReconcileConfirmedMessagesResult {
@@ -168,6 +255,29 @@ export interface IngestRequestsOptions {
   readonly threadId?: string | null;
   readonly requestsEpoch?: string | null;
   readonly requestsRevision?: number | null;
+  readonly authEpoch?: number;
+  /** 按 6072e9be6 恢复（LP-0234）：读取发起前采集的线程请求代次，用于识别迟到旧读并阻止复活已答问题 */
+  readonly readGeneration?: number | null;
+  /** 按 6072e9be6 恢复（LP-0238）：显式 requestsKnown === false 时跳过请求覆写，不抹除共存异步提问 */
+  readonly requestsKnown?: boolean;
+}
+
+export interface ThreadRequestTracker {
+  readonly generation: number;
+  readonly completedIds: readonly string[];
+  readonly epoch: string | null;
+  // 按 6072e9be6 恢复（LP-0235）：旧位置 assets/harness/features/approval-requests.js:46-116
+  // 主会话与侧边会话按 threadId 共享请求快照版本与已退役 epoch，防止旧版本快照在不同面板复活已处理请求。
+  readonly revision: number | null;
+  readonly retiredEpochs: readonly string[];
+  // 按 6072e9be6 恢复（LP-0229）：旧位置 assets/harness/features/approval-requests.js:45-64,100-102,128-143
+  // 记录最近一次权威快照确认存活的异步问题 ID 与单调序号，供 approvalController 自动清理已消失问题的本地回执锁与草稿。
+  readonly authoritativeAsyncQuestionIds?: readonly string[] | null;
+  readonly asyncSnapshotSeq?: number;
+}
+
+export interface ResolveRequestOptions {
+  readonly threadId?: string | null;
   readonly authEpoch?: number;
 }
 
@@ -194,11 +304,22 @@ export interface ReceiptOwnerSlice {
 export interface ReceiptStoreOptions {
   readonly now?: () => number;
   readonly initialAuthEpoch?: number;
+  readonly storage?: PendingReceiptStorageLike | null;
+  readonly scope?: string;
 }
 
 export interface ReceiptStoreState {
   readonly authEpoch: number;
+  readonly persistenceScope: string;
   readonly owners: Readonly<Record<string, ReceiptOwnerSlice>>;
+  // 按 6072e9be6 恢复（LP-0258）：旧位置 assets/harness/features/conversation/receipt-context.js:45-216
+  // 主面板按当前会话/新建目标隔离并发写活动与待确认回执，防止跨会话切页串显发送态或互相覆盖。
+  readonly targetActivities: Readonly<Record<string, readonly ReceiptActivityToken[]>>;
+  readonly pendingsByTarget: Readonly<Record<string, PendingReceiptEntry>>;
+  // 按 6072e9be6 恢复（LP-0227 / LP-0234）：按 threadId 追踪提前结案的 completedIds 与单调代次 generation（随授权变更重置）。
+  readonly threadRequestTrackers: Readonly<Record<string, ThreadRequestTracker>>;
+  readonly setPersistenceScope: (scope: string) => void;
+  readonly hydratePersistedPending: (scope?: string, options?: { readonly mainThreadId?: string | null }) => number;
   readonly setPending: (ownerKey: ReceiptOwnerKey, entry: PendingReceiptInput | null) => boolean;
   readonly updatePendingState: (
     ownerKey: ReceiptOwnerKey,
@@ -209,14 +330,27 @@ export interface ReceiptStoreState {
   readonly clearPending: (ownerKey: ReceiptOwnerKey, clientMessageId?: string) => boolean;
   readonly setActivity: (ownerKey: ReceiptOwnerKey, patch: Partial<ReceiptActivityState>, authEpoch?: number) => boolean;
   readonly clearActivity: (ownerKey: ReceiptOwnerKey) => boolean;
+  readonly beginTargetActivity: (ownerKey: ReceiptOwnerKey, targetKey: string, kind?: "send" | "write" | "stop", authEpoch?: number) => () => void;
+  readonly getActivityForTarget: (ownerKey: ReceiptOwnerKey, targetKey: string) => ReceiptActivityState;
+  readonly getPendingForTarget: (ownerKey: ReceiptOwnerKey, targetKey: string) => PendingReceiptEntry | null;
+  readonly findPendingByReceiptId: (ownerKey: ReceiptOwnerKey, receiptId: string) => PendingReceiptEntry | null;
   readonly pushDeferredError: (ownerKey: ReceiptOwnerKey, entry: DeferredErrorInput) => boolean;
   readonly dismissDeferredError: (ownerKey: ReceiptOwnerKey, turnId: string) => boolean;
   readonly consumeDeferredErrors: (ownerKey: ReceiptOwnerKey) => readonly DeferredErrorEntry[];
+  // 按 6072e9be6 恢复（LP-0065 / LP-0078）：按 threadId 隔离延迟错误补显，已删除/退役会话的旧错误直接丢弃不覆盖成功提示。
+  readonly consumeDeferredErrorsForThread: (
+    ownerKey: ReceiptOwnerKey,
+    threadId: string,
+    options?: { readonly isRetired?: (threadId: string) => boolean },
+  ) => readonly DeferredErrorEntry[];
+  readonly discardDeferredErrorsForThread: (threadId: string) => number;
   readonly clearDeferredErrors: (ownerKey: ReceiptOwnerKey) => boolean;
   readonly setApprovalsAndQuestions: (ownerKey: ReceiptOwnerKey, input: SetApprovalsAndQuestionsInput) => boolean;
   readonly ingestProtocolRequests: (ownerKey: ReceiptOwnerKey, rawRequests: readonly RawProtocolRequest[], options?: IngestRequestsOptions) => boolean;
   readonly resetOwnerRequests: (ownerKey: ReceiptOwnerKey) => boolean;
-  readonly resolveRequest: (ownerKey: ReceiptOwnerKey, requestId: string | number) => boolean;
+  readonly getThreadRequestGeneration: (threadId: string) => number;
+  readonly recordResolvedRequest: (threadId: string, requestId: string | number, authEpoch?: number) => boolean;
+  readonly resolveRequest: (ownerKey: ReceiptOwnerKey, requestId: string | number, options?: ResolveRequestOptions) => boolean;
   readonly recordConfirmedMessage: (ownerKey: ReceiptOwnerKey, record: ConfirmedMessageRecord, authEpoch?: number) => boolean;
   readonly removeConfirmedMessages: (ownerKey: ReceiptOwnerKey, ids: ReadonlyArray<string>) => number;
   readonly reconcileOwnerTurns: (
@@ -264,6 +398,65 @@ export function normalizeReceiptOwnerKey(ownerKey: string | null | undefined): s
   if (typeof ownerKey !== "string") return "";
   const trimmed = ownerKey.trim();
   return trimmed.length > 0 ? trimmed : "";
+}
+
+// 按 6072e9be6 恢复（LP-0258）：旧位置 assets/harness/features/conversation/receipt-context.js:45-55
+// 统一计算回执与发送活动的目标归属键：已有会话按 threadId 隔离，新建会话按 [backend, instanceId, projectId] 隔离。
+export function buildReceiptTargetKey(target: ReceiptTargetIdentity | null | undefined): string {
+  if (!target) return "";
+  const tid = typeof target.threadId === "string" ? target.threadId.trim() : "";
+  if (tid) return JSON.stringify(["thread", tid]);
+  if (target.creating === true || "projectId" in target || "backend" in target || "instanceId" in target) {
+    const backend = typeof target.backend === "string" && target.backend.trim() ? target.backend.trim() : "codex";
+    const instanceId = typeof target.instanceId === "string" && target.instanceId.trim() ? target.instanceId.trim() : `${backend}:local`;
+    const projectId = typeof target.projectId === "string" ? target.projectId.trim() : "";
+    return JSON.stringify(["new", backend, instanceId, projectId]);
+  }
+  return "";
+}
+
+function pendingEntryTargetKey(entry: Pick<PendingReceiptEntry, "threadId" | "action" | "backend" | "instanceId" | "projectId"> | null | undefined): string {
+  if (!entry) return "";
+  const tid = typeof entry.threadId === "string" ? entry.threadId.trim() : "";
+  if (tid) return buildReceiptTargetKey({ threadId: tid });
+  if (entry.action === "create") {
+    return buildReceiptTargetKey({
+      creating: true,
+      backend: entry.backend ?? "codex",
+      instanceId: entry.instanceId ?? "",
+      projectId: entry.projectId ?? "",
+    });
+  }
+  return "";
+}
+
+function makeTargetBucketKey(ownerKey: string, targetKey: string): string {
+  return `${ownerKey}::${targetKey}`;
+}
+
+const STABLE_ACTIVITY_STATE_CACHE: Readonly<Record<string, ReceiptActivityState>> = Object.freeze({
+  "000": IDLE_RECEIPT_ACTIVITY,
+  "100": Object.freeze({ busy: true, stopping: false, sending: false, activeTurnId: null }),
+  "010": Object.freeze({ busy: false, stopping: true, sending: false, activeTurnId: null }),
+  "001": Object.freeze({ busy: false, stopping: false, sending: true, activeTurnId: null }),
+  "110": Object.freeze({ busy: true, stopping: true, sending: false, activeTurnId: null }),
+  "101": Object.freeze({ busy: true, stopping: false, sending: true, activeTurnId: null }),
+  "011": Object.freeze({ busy: false, stopping: true, sending: true, activeTurnId: null }),
+  "111": Object.freeze({ busy: true, stopping: true, sending: true, activeTurnId: null }),
+});
+
+function stableActivityState(busy: boolean, stopping: boolean, sending: boolean): ReceiptActivityState {
+  const key = `${busy ? "1" : "0"}${stopping ? "1" : "0"}${sending ? "1" : "0"}`;
+  return STABLE_ACTIVITY_STATE_CACHE[key] ?? IDLE_RECEIPT_ACTIVITY;
+}
+
+/**
+ * 判定待确认回执记录是否属于可沿用普通失败恢复入口的输入记录（send / create / editMessage 且携带草稿）。
+ * 按 6072e9be6 恢复（LP-0289）：旧位置 assets/harness/features/composer/draft-restore.js::ordinaryInputRecord
+ */
+export function isOrdinaryInputPendingRecord(entry: PendingReceiptEntry | null | undefined): boolean {
+  if (!entry?.draft) return false;
+  return entry.action === "send" || entry.action === "create" || entry.action === "editMessage";
 }
 
 /**
@@ -481,9 +674,11 @@ export function reconcileConfirmedMessages(
   const matchedClientMessageIds: string[] = [];
   const preservedClientMessageIds: string[] = [];
 
+  const filterThreadId = typeof options.threadId === "string" && options.threadId.trim() ? options.threadId.trim() : null;
   const eligibleConfirmed: ConfirmedMessageRecord[] = [];
   for (const record of confirmed) {
     if (!record || typeof record.clientMessageId !== "string" || !record.clientMessageId.trim()) continue;
+    if (filterThreadId && record.threadId && record.threadId !== filterThreadId) continue;
     const identities = collectConfirmedRecordIdentities(record);
     if (identities.some(id => removalSet.has(id))) {
       removedIds.push(record.clientMessageId);
@@ -516,7 +711,7 @@ export function reconcileConfirmedMessages(
     return { ...turn, items: nextItems };
   });
 
-  const targetThreadId = eligibleConfirmed.find(r => typeof r.threadId === "string" && r.threadId)?.threadId || "__receipt_store_reconcile__";
+  const targetThreadId = filterThreadId || eligibleConfirmed.find(r => typeof r.threadId === "string" && r.threadId)?.threadId || "__receipt_store_reconcile__";
   const knownTurnIds = options.knownTurnIds ? [...options.knownTurnIds] : undefined;
 
   // 在同步隔离区内委托 `protocol/queue/sent-display.ts::withSentMessageDisplays`，结束后严格还原全局状态。
@@ -671,7 +866,18 @@ function pendingEntriesEqual(left: PendingReceiptEntry | null, right: PendingRec
     left.receiptMissing === right.receiptMissing &&
     left.invalid === right.invalid &&
     left.recoveryUnavailable === right.recoveryUnavailable &&
-    left.agySending === right.agySending
+    left.agySending === right.agySending &&
+    left.draft === right.draft &&
+    left.editPayload === right.editPayload &&
+    left.recoveryRef === right.recoveryRef &&
+    left.deviceId === right.deviceId &&
+    left.selectionToken === right.selectionToken &&
+    left.operationScope === right.operationScope &&
+    left.messageId === right.messageId &&
+    left.editId === right.editId &&
+    left.returnDraft === right.returnDraft &&
+    left.goalMode === right.goalMode &&
+    left.backend === right.backend
   );
 }
 
@@ -711,12 +917,343 @@ function advanceBlockingRequestVersion(
   return { accepted: true, nextVersion: incomingVersion, nextRetired };
 }
 
+function resolvePendingStorage(custom?: PendingReceiptStorageLike | null): PendingReceiptStorageLike | null {
+  if (custom !== undefined) return custom;
+  const g = globalThis as { readonly localStorage?: PendingReceiptStorageLike; readonly sessionStorage?: PendingReceiptStorageLike };
+  if (g.localStorage && typeof g.localStorage.getItem === "function" && typeof g.localStorage.setItem === "function") {
+    return g.localStorage;
+  }
+  if (g.sessionStorage && typeof g.sessionStorage.getItem === "function" && typeof g.sessionStorage.setItem === "function") {
+    return g.sessionStorage;
+  }
+  return null;
+}
+
+function normalizePersistenceScope(scope?: string | null): string {
+  const trimmed = typeof scope === "string" ? scope.trim() : "";
+  return trimmed || "default";
+}
+
+function pendingStorageKey(scope: string): string {
+  return `${PENDING_RECEIPTS_STORAGE_KEY_PREFIX}${normalizePersistenceScope(scope)}`;
+}
+
+function legacyRecordScope(raw: Record<string, unknown>): string | null {
+  if (typeof raw.operationScope === "string" && raw.operationScope.trim()) return raw.operationScope.trim();
+  if (typeof raw.scope === "string" && raw.scope.trim()) return raw.scope.trim();
+  return null;
+}
+
+function readLegacyPendingArray(storage: PendingReceiptStorageLike | null, scope: string, mainThreadId?: string | null): Record<string, PendingReceiptEntry> {
+  if (!storage) return {};
+  const raw = storage.getItem(LEGACY_PENDING_STORAGE_KEY);
+  if (!raw) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return {};
+  }
+  const list = Array.isArray(parsed) ? parsed : parsed && typeof parsed === "object" ? [parsed] : [];
+  const out: Record<string, PendingReceiptEntry> = {};
+  for (const item of list) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const recScope = legacyRecordScope(rec);
+    if (recScope && recScope !== scope) continue;
+    const id = typeof rec.id === "string" ? rec.id.trim() : "";
+    if (!id) continue;
+    const payload = rec.payload && typeof rec.payload === "object" && !Array.isArray(rec.payload) ? (rec.payload as Record<string, unknown>) : null;
+    const threadId = typeof payload?.threadId === "string" ? payload.threadId.trim() : typeof rec.threadId === "string" ? rec.threadId.trim() : null;
+    // 按 6072e9be6 恢复（LP-0057 / LP-0060）：未指定 mainThreadId 且旧 elves-pending 仅存单条记录时归属 main，
+    // 避免冷重载选中会话前把主面板待确认回执误拆为 side:* 并与 v1 主键重复水合。
+    const ownerKey: ReceiptOwnerKey =
+      !threadId || (mainThreadId ? threadId === mainThreadId : list.length === 1) ? MAIN_RECEIPT_OWNER_KEY : sideReceiptOwnerKey(threadId);
+    const clientMessageId = typeof payload?.clientUserMessageId === "string" && payload.clientUserMessageId.trim() ? payload.clientUserMessageId.trim() : id;
+    const rawState = typeof rec.receiptState === "string" ? rec.receiptState : typeof rec.state === "string" ? rec.state : "unknown";
+    const state: PendingReceiptState = rawState === "queued" || rawState === "failed" || rawState === "sending" ? rawState : "unknown";
+    out[ownerKey] = Object.freeze({
+      clientMessageId,
+      createdAt: typeof rec.time === "number" && Number.isFinite(rec.time) ? rec.time : Date.now(),
+      state,
+      abandonableAfterMs: DEFAULT_ABANDONABLE_AFTER_MS,
+      error: typeof rec.error === "string" ? rec.error : null,
+      receiptId: id,
+      threadId,
+      action: typeof rec.action === "string" ? rec.action : undefined,
+      draft: rec.draft && typeof rec.draft === "object" && !Array.isArray(rec.draft) ? (rec.draft as PendingReceiptDraftSnapshot) : null,
+      projectId: typeof payload?.projectId === "string" ? payload.projectId : null,
+      instanceId: typeof payload?.instanceId === "string" ? payload.instanceId : null,
+      sourceThreadId: typeof payload?.sourceThreadId === "string" ? payload.sourceThreadId : threadId,
+      turnId: typeof payload?.turnId === "string" ? payload.turnId : null,
+      recoveryRef: typeof rec.recoveryRef === "string" ? rec.recoveryRef : null,
+      deviceId: typeof rec.deviceId === "string" ? rec.deviceId : null,
+      selectionToken: typeof rec.selectionToken === "string" ? rec.selectionToken : null,
+      operationScope: recScope,
+      messageId: typeof payload?.messageId === "string" ? payload.messageId : null,
+      editId: typeof payload?.editId === "string" ? payload.editId : typeof rec.editId === "string" ? rec.editId : null,
+      returnDraft: payload?.returnDraft === true ? true : undefined,
+      goalMode: payload?.goalMode === true ? true : undefined,
+      backend: typeof payload?.backend === "string" ? payload.backend : null,
+      scope: recScope ?? scope,
+    });
+  }
+  return out;
+}
+
+// 按 6072e9be6 恢复（LP-0060）：合并 v1 与旧版 elves-pending 时按 receiptId/clientMessageId 去重，禁止把同一回执水合为双份 owner。
+function mergeHydratedPendingEntries(
+  v1Entries: Record<string, PendingReceiptEntry>,
+  legacyEntries: Record<string, PendingReceiptEntry>,
+): Record<string, PendingReceiptEntry> {
+  const seenIds = new Set<string>();
+  for (const entry of Object.values(v1Entries)) {
+    if (entry.receiptId) seenIds.add(entry.receiptId);
+    if (entry.clientMessageId) seenIds.add(entry.clientMessageId);
+  }
+  const merged: Record<string, PendingReceiptEntry> = { ...v1Entries };
+  for (const [ownerKey, entry] of Object.entries(legacyEntries)) {
+    if (Object.hasOwn(merged, ownerKey)) continue;
+    if ((entry.receiptId && seenIds.has(entry.receiptId)) || (entry.clientMessageId && seenIds.has(entry.clientMessageId))) {
+      continue;
+    }
+    merged[ownerKey] = entry;
+    if (entry.receiptId) seenIds.add(entry.receiptId);
+    if (entry.clientMessageId) seenIds.add(entry.clientMessageId);
+  }
+  return merged;
+}
+
+function removeLegacyRecordsFromSingleStorage(
+  storage: PendingReceiptStorageLike | null | undefined,
+  targetScope: string | null,
+  clearedIds: ReadonlySet<string>,
+): void {
+  if (!storage || clearedIds.size === 0) return;
+  const raw = storage.getItem(LEGACY_PENDING_STORAGE_KEY);
+  if (!raw) return;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return;
+  }
+  const list = Array.isArray(parsed) ? parsed : parsed && typeof parsed === "object" ? [parsed] : [];
+  let changed = false;
+  const kept = list.filter(item => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return true;
+    const rec = item as Record<string, unknown>;
+    const recScope = legacyRecordScope(rec);
+    if (targetScope && recScope && recScope !== targetScope) return true;
+    const recId = typeof rec.id === "string" ? rec.id.trim() : "";
+    const payload = rec.payload && typeof rec.payload === "object" && !Array.isArray(rec.payload) ? (rec.payload as Record<string, unknown>) : null;
+    const recClientId = typeof payload?.clientUserMessageId === "string" ? payload.clientUserMessageId.trim() : "";
+    if ((recId && clearedIds.has(recId)) || (recClientId && clearedIds.has(recClientId))) {
+      changed = true;
+      return false;
+    }
+    return true;
+  });
+  if (!changed) return;
+  if (kept.length === 0) {
+    storage.removeItem?.(LEGACY_PENDING_STORAGE_KEY);
+  } else {
+    storage.setItem(LEGACY_PENDING_STORAGE_KEY, JSON.stringify(Array.isArray(parsed) ? kept : kept[0]));
+  }
+}
+
+// 按 6072e9be6 恢复（LP-0057 / LP-0060）：结案清除待确认回执时同步移除旧版 elves-pending 与 receipt-registry 中的同 ID 记录，防重连/重载复燃。
+function removeSettledPendingFromLegacyAndRegistry(
+  storage: PendingReceiptStorageLike | null,
+  targetScope: string | null,
+  entries: readonly PendingReceiptEntry[],
+  syncBrowserSessionStorage: boolean,
+): void {
+  if (entries.length === 0) return;
+  const clearedIds = new Set<string>();
+  for (const entry of entries) {
+    if (entry.receiptId) clearedIds.add(entry.receiptId);
+    if (entry.clientMessageId) clearedIds.add(entry.clientMessageId);
+  }
+  if (clearedIds.size === 0) return;
+  removeLegacyRecordsFromSingleStorage(storage, targetScope, clearedIds);
+  if (syncBrowserSessionStorage) {
+    const g = globalThis as { readonly sessionStorage?: PendingReceiptStorageLike };
+    if (g.sessionStorage && g.sessionStorage !== storage && typeof g.sessionStorage.getItem === "function") {
+      removeLegacyRecordsFromSingleStorage(g.sessionStorage, targetScope, clearedIds);
+    }
+  }
+  for (const id of clearedIds) {
+    const protoRec = receiptById(id);
+    if (protoRec) removeReceipt(protoRec);
+  }
+}
+
+// 按 6072e9be6 恢复（LP-0319）：旧位置 assets/harness/features/conversation/receipt-context.js:13-40
+// 显式清理授权时同步移除 elves-pending、历史 elves-pending:side:*、elves-goal-composer-recoveries 及 v1 持久化键，保留不属于本次失效授权的记录。
+export function clearStoredPendingReceipts(scope?: string | null, customStorage?: PendingReceiptStorageLike | null): void {
+  const storage = resolvePendingStorage(customStorage);
+  if (!storage || typeof storage.removeItem !== "function") return;
+  const targetScope = typeof scope === "string" && scope.trim() ? scope.trim() : null;
+  if (targetScope) {
+    storage.removeItem(pendingStorageKey(targetScope));
+  }
+  const bases = [LEGACY_PENDING_STORAGE_KEY, LEGACY_GOAL_RECEIPT_STORAGE_KEY];
+  const keys = new Set<string>(bases);
+  const len = typeof storage.length === "number" ? storage.length : 0;
+  if (typeof storage.key === "function") {
+    for (let i = 0; i < len; i += 1) {
+      const k = storage.key(i);
+      if (!k) continue;
+      if (bases.some(base => k.startsWith(`${base}:side:`))) keys.add(k);
+      if (!targetScope && k.startsWith(PENDING_RECEIPTS_STORAGE_KEY_PREFIX)) keys.add(k);
+    }
+  }
+  for (const key of keys) {
+    if (key.startsWith(PENDING_RECEIPTS_STORAGE_KEY_PREFIX)) {
+      storage.removeItem(key);
+      continue;
+    }
+    const raw = storage.getItem(key);
+    if (!raw) continue;
+    if (!targetScope) {
+      storage.removeItem(key);
+      continue;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      storage.removeItem(key);
+      continue;
+    }
+    const list = Array.isArray(parsed) ? parsed : parsed && typeof parsed === "object" ? [parsed] : [];
+    const kept = list.filter(entry => {
+      if (!entry || typeof entry !== "object") return false;
+      const recScope = legacyRecordScope(entry as Record<string, unknown>);
+      return Boolean(recScope && recScope !== targetScope);
+    });
+    if (kept.length === 0) {
+      storage.removeItem(key);
+    } else if (kept.length !== list.length) {
+      storage.setItem(key, JSON.stringify(Array.isArray(parsed) ? kept : kept[0]));
+    }
+  }
+}
+
+export interface PendingOwnerMatchContext {
+  readonly scope?: string | null;
+  readonly creating?: boolean;
+  readonly selectedThreadId?: string | null;
+  readonly projectId?: string | null;
+  readonly instanceId?: string | null;
+}
+
+// 按 6072e9be6 恢复（LP-0319 C2-0948）：旧位置 assets/harness/features/conversation/receipt-context.js
+// 新建首条回执按项目+实例+授权隔离，已有会话按 threadId+授权隔离，非法无归属记录绝不命中当前草稿。
+export function isPendingOwnerMatch(entry: PendingReceiptEntry | null | undefined, ctx: PendingOwnerMatchContext): boolean {
+  if (!entry || entry.invalid === true) return false;
+  const targetScope = typeof ctx.scope === "string" ? ctx.scope.trim() : "";
+  const entryScope = typeof entry.scope === "string" ? entry.scope.trim() : "";
+  if (!targetScope || !entryScope || entryScope !== targetScope) return false;
+  if (entry.action === "create") {
+    if (!ctx.creating) return false;
+    const entryProject = typeof entry.projectId === "string" ? entry.projectId.trim() : "";
+    const entryInstance = typeof entry.instanceId === "string" ? entry.instanceId.trim() : "";
+    const ctxProject = typeof ctx.projectId === "string" ? ctx.projectId.trim() : "";
+    const ctxInstance = typeof ctx.instanceId === "string" ? ctx.instanceId.trim() : "";
+    if (!entryInstance || !ctxInstance || entryInstance !== ctxInstance) return false;
+    return entryProject === ctxProject;
+  }
+  if (ctx.creating) return false;
+  const entryThread = typeof entry.threadId === "string" ? entry.threadId.trim() : "";
+  const ctxThread = typeof ctx.selectedThreadId === "string" ? ctx.selectedThreadId.trim() : "";
+  return Boolean(entryThread && ctxThread && entryThread === ctxThread);
+}
+
+// 按 6072e9be6 恢复（LP-0319 C2-0950）：旧位置 11-compaction-fork-scheduled.case.mjs:2890
+// 三种实例正常等待只用原会话的发送按钮，不覆盖其他会话、换授权记录和真实执行中的停止入口。
+export function isReceiptSending(entry: PendingReceiptEntry | null | undefined, ctx: PendingOwnerMatchContext & { readonly active?: boolean }): boolean {
+  if (!entry || ctx.active === true) return false;
+  if (!isPendingOwnerMatch(entry, ctx)) return false;
+  if (entry.agySending === true) return entry.state !== "unknown" && entry.state !== "failed";
+  return entry.state === "sending";
+}
+
+function readPersistedPendingMap(storage: PendingReceiptStorageLike | null, scope: string): Record<string, PendingReceiptEntry> {
+  if (!storage) return {};
+  const raw = storage.getItem(pendingStorageKey(scope));
+  if (!raw) return {};
+  const parsed: unknown = JSON.parse(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+  const out: Record<string, PendingReceiptEntry> = {};
+  for (const [ownerKey, value] of Object.entries(parsed as Record<string, unknown>)) {
+    const normalizedOwner = normalizeReceiptOwnerKey(ownerKey);
+    if (!normalizedOwner || !value || typeof value !== "object" || Array.isArray(value)) continue;
+    const rec = value as Partial<PendingReceiptEntry>;
+    const clientMessageId = typeof rec.clientMessageId === "string" ? rec.clientMessageId.trim() : "";
+    if (!clientMessageId) continue;
+    const state: PendingReceiptState =
+      rec.state === "queued" || rec.state === "unknown" || rec.state === "sending" || rec.state === "failed" ? rec.state : "unknown";
+    out[normalizedOwner] = Object.freeze({
+      clientMessageId,
+      createdAt: typeof rec.createdAt === "number" && Number.isFinite(rec.createdAt) ? rec.createdAt : Date.now(),
+      state,
+      abandonableAfterMs: typeof rec.abandonableAfterMs === "number" && Number.isFinite(rec.abandonableAfterMs) ? rec.abandonableAfterMs : null,
+      error: typeof rec.error === "string" ? rec.error : null,
+      receiptId: typeof rec.receiptId === "string" ? rec.receiptId : null,
+      threadId: typeof rec.threadId === "string" ? rec.threadId : null,
+      action: typeof rec.action === "string" ? rec.action : undefined,
+      receiptMissing: rec.receiptMissing === true ? true : undefined,
+      invalid: rec.invalid === true ? true : undefined,
+      recoveryUnavailable: rec.recoveryUnavailable === true ? true : undefined,
+      agySending: rec.agySending === true ? true : undefined,
+      draft: rec.draft && typeof rec.draft === "object" ? rec.draft : null,
+      editPayload: rec.editPayload && typeof rec.editPayload === "object" ? rec.editPayload : null,
+      projectId: typeof rec.projectId === "string" ? rec.projectId : null,
+      instanceId: typeof rec.instanceId === "string" ? rec.instanceId : null,
+      sourceThreadId: typeof rec.sourceThreadId === "string" ? rec.sourceThreadId : null,
+      turnId: typeof rec.turnId === "string" ? rec.turnId : null,
+      recoveryRef: typeof rec.recoveryRef === "string" ? rec.recoveryRef : null,
+      deviceId: typeof rec.deviceId === "string" ? rec.deviceId : null,
+      selectionToken: typeof rec.selectionToken === "string" ? rec.selectionToken : null,
+      operationScope: typeof rec.operationScope === "string" ? rec.operationScope : null,
+      messageId: typeof rec.messageId === "string" ? rec.messageId : null,
+      editId: typeof rec.editId === "string" ? rec.editId : null,
+      returnDraft: rec.returnDraft === true ? true : undefined,
+      goalMode: rec.goalMode === true ? true : undefined,
+      backend: typeof rec.backend === "string" ? rec.backend : null,
+      scope: typeof rec.scope === "string" ? rec.scope : scope,
+    });
+  }
+  return out;
+}
+
+function writePersistedPendingMap(storage: PendingReceiptStorageLike | null, scope: string, owners: Readonly<Record<string, ReceiptOwnerSlice>>): void {
+  if (!storage) return;
+  const map: Record<string, PendingReceiptEntry> = {};
+  let count = 0;
+  for (const [ownerKey, slice] of Object.entries(owners)) {
+    if (!slice?.pending) continue;
+    map[ownerKey] = slice.pending;
+    count += 1;
+  }
+  const key = pendingStorageKey(scope);
+  if (count === 0) {
+    storage.removeItem?.(key);
+    return;
+  }
+  storage.setItem(key, JSON.stringify(map));
+}
+
 /**
  * 创建多面板隔离的写操作回执、活动态、审批/提问与已发送消息守卫 Store。
  */
 export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptStoreHook {
   const now = options.now ?? (() => Date.now());
   const initialEpoch = typeof options.initialAuthEpoch === "number" && Number.isSafeInteger(options.initialAuthEpoch) ? options.initialAuthEpoch : 1;
+  const initialScope = normalizePersistenceScope(options.scope);
+  const getStorage = () => resolvePendingStorage(options.storage);
 
   return create<ReceiptStoreState>()((set, get) => {
     const isStaleAuthEpoch = (incomingAuthEpoch?: number): boolean => {
@@ -737,9 +1274,173 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
       });
     };
 
+    const persistCurrentPending = (scopeOverride?: string | null): void => {
+      const targetScope = scopeOverride ? normalizePersistenceScope(scopeOverride) : get().persistenceScope;
+      writePersistedPendingMap(getStorage(), targetScope, get().owners);
+    };
+
+    const requestListsSignature = (approvals: readonly ReceiptApprovalEntry[], questions: readonly ReceiptQuestionEntry[]): string =>
+      JSON.stringify([
+        approvals.map(a => [a.id, a.method, a.status, a.threadId]),
+        questions.map(q => {
+          const params = q.params;
+          return [
+            q.id,
+            q.method,
+            q.status,
+            q.threadId,
+            params ? (params.submissionState ?? null) : null,
+            params ? (params.receiptSkip ?? null) : null,
+            params ? (params.hasLocalReceipt ?? null) : null,
+          ];
+        }),
+      ]);
+
+    const normalizedThreadKey = (rawThreadId?: string | null): string | null => {
+      if (typeof rawThreadId !== "string") return null;
+      const trimmed = rawThreadId.trim();
+      return trimmed ? trimmed : null;
+    };
+
+    const requestCompletedKey = (requestId: string | number): string => JSON.stringify(requestId);
+
+    const recordThreadCompleted = (threadId: string, requestId: string | number): ThreadRequestTracker => {
+      const currentTrackers = get().threadRequestTrackers;
+      const prev = currentTrackers[threadId] ?? { generation: 0, completedIds: [], epoch: null, revision: null, retiredEpochs: [] };
+      const key = requestCompletedKey(requestId);
+      const nextCompleted = prev.completedIds.includes(key) ? prev.completedIds : [...prev.completedIds, key];
+      const targetId = String(requestId ?? "").trim();
+      const prevAsyncIds = prev.authoritativeAsyncQuestionIds ?? null;
+      const asyncRemoved = Boolean(prevAsyncIds && targetId && prevAsyncIds.includes(targetId));
+      const nextAsyncIds = asyncRemoved ? Object.freeze(prevAsyncIds!.filter(id => id !== targetId)) : prevAsyncIds;
+      const nextTracker: ThreadRequestTracker = Object.freeze({
+        generation: prev.generation + 1,
+        completedIds: nextCompleted,
+        epoch: prev.epoch,
+        revision: prev.revision,
+        retiredEpochs: prev.retiredEpochs,
+        authoritativeAsyncQuestionIds: nextAsyncIds,
+        asyncSnapshotSeq: asyncRemoved ? (prev.asyncSnapshotSeq ?? 0) + 1 : (prev.asyncSnapshotSeq ?? 0),
+      });
+      set({
+        threadRequestTrackers: {
+          ...currentTrackers,
+          [threadId]: nextTracker,
+        },
+      });
+      return nextTracker;
+    };
+
+    let activityTokenSeq = 0;
+
+    const aggregateOwnerActivityFromTargets = (
+      ownerKey: string,
+      targetMap: Readonly<Record<string, readonly ReceiptActivityToken[]>>,
+      prevActiveTurnId: string | null,
+    ): ReceiptActivityState => {
+      const prefix = `${ownerKey}::`;
+      let busy = false;
+      let stopping = false;
+      let sending = false;
+      for (const [bucketKey, tokens] of Object.entries(targetMap)) {
+        if (!bucketKey.startsWith(prefix) || tokens.length === 0) continue;
+        for (const token of tokens) {
+          if (token.kind === "stop") stopping = true;
+          else busy = true;
+          if (token.kind === "send") sending = true;
+        }
+      }
+      if (!prevActiveTurnId) return stableActivityState(busy, stopping, sending);
+      return Object.freeze({ busy, stopping, sending, activeTurnId: prevActiveTurnId });
+    };
+
+    const pickRemainingPendingForOwner = (ownerKey: string, pendingMap: Readonly<Record<string, PendingReceiptEntry>>): PendingReceiptEntry | null => {
+      const prefix = `${ownerKey}::`;
+      for (const [bucketKey, entry] of Object.entries(pendingMap)) {
+        if (bucketKey.startsWith(prefix)) return entry;
+      }
+      return null;
+    };
+
     return {
       authEpoch: initialEpoch,
+      persistenceScope: initialScope,
       owners: {},
+      targetActivities: {},
+      pendingsByTarget: {},
+      threadRequestTrackers: {},
+
+      setPersistenceScope: rawScope => {
+        const nextScope = normalizePersistenceScope(rawScope);
+        if (nextScope !== get().persistenceScope) {
+          set({ persistenceScope: nextScope });
+        }
+      },
+
+      // 按 6072e9be6 恢复（LP-0289 / LP-0319）：旧位置 assets/harness/features/conversation/pending.js:465-510
+      // 页面刷新重连后从存储恢复未结案的待确认回执（同时兼容旧版同文档 elves-pending 主会话+侧边数组，sending 态收敛为 unknown 以便立刻核对 /api/receipts/:id）。
+      hydratePersistedPending: (rawScope, hydrateOptions) => {
+        const storage = getStorage();
+        const targetScope = normalizePersistenceScope(rawScope ?? get().persistenceScope);
+        if (targetScope !== get().persistenceScope) {
+          set({ persistenceScope: targetScope });
+        }
+        if (!storage) return 0;
+        let entries = readPersistedPendingMap(storage, targetScope);
+        if (Object.keys(entries).length === 0 && targetScope !== "default") {
+          const fallbackEntries = readPersistedPendingMap(storage, "default");
+          if (Object.keys(fallbackEntries).length > 0) {
+            entries = fallbackEntries;
+            storage.removeItem?.(pendingStorageKey("default"));
+          }
+        }
+        const legacyEntries = readLegacyPendingArray(storage, targetScope, hydrateOptions?.mainThreadId);
+        if (Object.keys(legacyEntries).length > 0) {
+          entries = mergeHydratedPendingEntries(entries, legacyEntries);
+        }
+        if (options.storage === undefined) {
+          const g = globalThis as { readonly sessionStorage?: PendingReceiptStorageLike };
+          if (g.sessionStorage && g.sessionStorage !== storage && typeof g.sessionStorage.getItem === "function") {
+            const sessionLegacy = readLegacyPendingArray(g.sessionStorage, targetScope, hydrateOptions?.mainThreadId);
+            if (Object.keys(sessionLegacy).length > 0) {
+              entries = mergeHydratedPendingEntries(entries, sessionLegacy);
+            }
+          }
+        }
+        const currentOwners = get().owners;
+        const currentTargetPendings = get().pendingsByTarget;
+        let nextOwners: Record<string, ReceiptOwnerSlice> | null = null;
+        let nextTargetPendings: Record<string, PendingReceiptEntry> | null = null;
+        let hydratedCount = 0;
+        for (const [ownerKey, entry] of Object.entries(entries)) {
+          const existing = (nextOwners ?? currentOwners)[ownerKey];
+          if (existing?.pending && existing.pending.clientMessageId === entry.clientMessageId) continue;
+          const recoveredEntry: PendingReceiptEntry = Object.freeze({
+            ...entry,
+            state: entry.state === "sending" ? "unknown" : entry.state,
+            abandonableAfterMs: entry.abandonableAfterMs ?? DEFAULT_ABANDONABLE_AFTER_MS,
+            agySending: false,
+            scope: targetScope,
+          });
+          const base = existing ?? createInitialOwnerSlice(ownerKey);
+          if (!nextOwners) nextOwners = { ...currentOwners };
+          nextOwners[ownerKey] = { ...base, pending: recoveredEntry };
+          const targetKey = pendingEntryTargetKey(recoveredEntry);
+          if (targetKey) {
+            if (!nextTargetPendings) nextTargetPendings = { ...currentTargetPendings };
+            nextTargetPendings[makeTargetBucketKey(ownerKey, targetKey)] = recoveredEntry;
+          }
+          hydratedCount += 1;
+        }
+        if (hydratedCount > 0 && nextOwners) {
+          set({
+            owners: nextOwners,
+            ...(nextTargetPendings ? { pendingsByTarget: nextTargetPendings } : {}),
+          });
+          writePersistedPendingMap(storage, targetScope, nextOwners);
+        }
+        return hydratedCount;
+      },
 
       setPending: (rawOwnerKey, input) => {
         const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
@@ -749,13 +1450,35 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
         const existing = get().owners[ownerKey];
         if (!input) {
           if (!existing || existing.pending === null) return false;
-          commitOwner(ownerKey, { ...existing, pending: null });
+          const clearedEntry = existing.pending;
+          const prevTargetKey = pendingEntryTargetKey(clearedEntry);
+          const currentTargetPendings = get().pendingsByTarget;
+          const bucketKey = prevTargetKey ? makeTargetBucketKey(ownerKey, prevTargetKey) : "";
+          const nextTargetPendings = bucketKey && Object.hasOwn(currentTargetPendings, bucketKey) ? { ...currentTargetPendings } : null;
+          if (nextTargetPendings && bucketKey) delete nextTargetPendings[bucketKey];
+          const fallbackPending = nextTargetPendings ? pickRemainingPendingForOwner(ownerKey, nextTargetPendings) : null;
+          set({
+            owners: {
+              ...get().owners,
+              [ownerKey]: { ...existing, pending: fallbackPending },
+            },
+            ...(nextTargetPendings ? { pendingsByTarget: nextTargetPendings } : {}),
+          });
+          persistCurrentPending(clearedEntry.scope);
+          if (clearedEntry.scope && clearedEntry.scope !== get().persistenceScope) {
+            persistCurrentPending(get().persistenceScope);
+          }
+          removeSettledPendingFromLegacyAndRegistry(getStorage(), clearedEntry.scope ?? get().persistenceScope, [clearedEntry], options.storage === undefined);
           return true;
         }
 
         const clientMessageId = typeof input.clientMessageId === "string" ? input.clientMessageId.trim() : "";
         if (!clientMessageId) return false;
 
+        const entryScope = input.scope ? normalizePersistenceScope(input.scope) : get().persistenceScope;
+        if (input.scope && entryScope !== get().persistenceScope) {
+          set({ persistenceScope: entryScope });
+        }
         const base = existing ?? createInitialOwnerSlice(ownerKey);
         const nextEntry: PendingReceiptEntry = Object.freeze({
           clientMessageId,
@@ -770,12 +1493,39 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
           invalid: input.invalid,
           recoveryUnavailable: input.recoveryUnavailable,
           agySending: input.agySending,
+          draft: input.draft ?? null,
+          editPayload: input.editPayload ?? null,
+          projectId: input.projectId ?? null,
+          instanceId: input.instanceId ?? null,
+          sourceThreadId: input.sourceThreadId ?? null,
+          turnId: input.turnId ?? null,
+          recoveryRef: input.recoveryRef ?? null,
+          deviceId: input.deviceId ?? null,
+          selectionToken: input.selectionToken ?? null,
+          operationScope: input.operationScope ?? null,
+          messageId: input.messageId ?? null,
+          editId: input.editId ?? null,
+          returnDraft: input.returnDraft === true ? true : undefined,
+          goalMode: input.goalMode === true ? true : undefined,
+          backend: input.backend ?? null,
+          scope: entryScope,
         });
 
-        if (existing && pendingEntriesEqual(existing.pending, nextEntry)) {
+        const nextTargetKey = pendingEntryTargetKey(nextEntry);
+        const bucketKey = nextTargetKey ? makeTargetBucketKey(ownerKey, nextTargetKey) : "";
+        const existingTargetEntry = bucketKey ? get().pendingsByTarget[bucketKey] : undefined;
+        if (existing && pendingEntriesEqual(existing.pending, nextEntry) && (!bucketKey || pendingEntriesEqual(existingTargetEntry ?? null, nextEntry))) {
           return false;
         }
-        commitOwner(ownerKey, { ...base, pending: nextEntry });
+        const nextTargetPendings = bucketKey ? { ...get().pendingsByTarget, [bucketKey]: nextEntry } : get().pendingsByTarget;
+        set({
+          owners: {
+            ...get().owners,
+            [ownerKey]: { ...base, pending: nextEntry },
+          },
+          pendingsByTarget: nextTargetPendings,
+        });
+        persistCurrentPending(entryScope);
         return true;
       },
 
@@ -783,28 +1533,102 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
         const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
         if (!ownerKey || !clientMessageId || isStaleAuthEpoch(authEpoch)) return false;
         const existing = get().owners[ownerKey];
-        if (!existing?.pending || existing.pending.clientMessageId !== clientMessageId) return false;
+        const currentTargetPendings = get().pendingsByTarget;
+        const prefix = `${ownerKey}::`;
+        let matchedBucketKey = "";
+        let matchedTargetEntry: PendingReceiptEntry | null = null;
+        for (const [bucketKey, entry] of Object.entries(currentTargetPendings)) {
+          if (bucketKey.startsWith(prefix) && entry.clientMessageId === clientMessageId) {
+            matchedBucketKey = bucketKey;
+            matchedTargetEntry = entry;
+            break;
+          }
+        }
+        const ownerMatches = Boolean(existing?.pending && existing.pending.clientMessageId === clientMessageId);
+        const sourceEntry = ownerMatches ? existing!.pending! : matchedTargetEntry;
+        if (!sourceEntry) return false;
+        // 按 6072e9be6 恢复（LP-0037 C2-0603）：旧位置 features/conversation/pending.js:440 & 06-sidebar:6031
+        // 发送已明确进入 failed 态后，草稿恢复出错不得再次把回执改回 unknown 或 sending。
+        if (sourceEntry.state === "failed" && patch.state !== undefined && patch.state !== "failed") {
+          return false;
+        }
 
         const nextEntry: PendingReceiptEntry = Object.freeze({
-          ...existing.pending,
+          ...sourceEntry,
           ...patch,
-          clientMessageId: existing.pending.clientMessageId,
+          clientMessageId: sourceEntry.clientMessageId,
         });
-        if (pendingEntriesEqual(existing.pending, nextEntry)) return false;
-        commitOwner(ownerKey, { ...existing, pending: nextEntry });
+        if (pendingEntriesEqual(sourceEntry, nextEntry)) return false;
+        const nextTargetPendings = matchedBucketKey ? { ...currentTargetPendings, [matchedBucketKey]: nextEntry } : currentTargetPendings;
+        set({
+          ...(ownerMatches && existing ? { owners: { ...get().owners, [ownerKey]: { ...existing, pending: nextEntry } } } : {}),
+          pendingsByTarget: nextTargetPendings,
+        });
+        persistCurrentPending(nextEntry.scope);
         return true;
       },
 
       clearPending: (rawOwnerKey, clientMessageId) => {
         const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
         if (!ownerKey) return false;
-        const existing = get().owners[ownerKey];
-        if (!existing?.pending) return false;
-        // 传入 clientMessageId 时执行严格身份核对，防止慢回执清理误杀新发起的发送请求
-        if (clientMessageId !== undefined && existing.pending.clientMessageId !== clientMessageId) {
+        const currentOwners = get().owners;
+        const existing = currentOwners[ownerKey];
+        const currentTargetPendings = get().pendingsByTarget;
+        const prefix = `${ownerKey}::`;
+        let removedTarget = false;
+        let clearedScope: string | null | undefined = existing?.pending?.scope;
+        const clearedEntries: PendingReceiptEntry[] = [];
+        const matchesId = (entry: PendingReceiptEntry): boolean =>
+          clientMessageId === undefined || entry.clientMessageId === clientMessageId || entry.receiptId === clientMessageId;
+        const nextTargetPendings: Record<string, PendingReceiptEntry> = { ...currentTargetPendings };
+        for (const [bucketKey, entry] of Object.entries(currentTargetPendings)) {
+          if (!bucketKey.startsWith(prefix)) continue;
+          if (matchesId(entry)) {
+            delete nextTargetPendings[bucketKey];
+            removedTarget = true;
+            clearedEntries.push(entry);
+            if (!clearedScope) clearedScope = entry.scope;
+          }
+        }
+        const ownerMatches = Boolean(existing?.pending && matchesId(existing.pending));
+        if (ownerMatches && existing?.pending) {
+          clearedEntries.push(existing.pending);
+        }
+        if (!ownerMatches && !removedTarget) {
           return false;
         }
-        commitOwner(ownerKey, { ...existing, pending: null });
+        const clearedIds = new Set<string>();
+        for (const entry of clearedEntries) {
+          if (entry.clientMessageId) clearedIds.add(entry.clientMessageId);
+          if (entry.receiptId) clearedIds.add(entry.receiptId);
+        }
+        const nextOwners: Record<string, ReceiptOwnerSlice> = { ...currentOwners };
+        if (existing && ownerMatches) {
+          nextOwners[ownerKey] = { ...existing, pending: pickRemainingPendingForOwner(ownerKey, nextTargetPendings) };
+        }
+        if (clientMessageId !== undefined && clearedIds.size > 0) {
+          for (const [bucketKey, entry] of Object.entries(nextTargetPendings)) {
+            if (clearedIds.has(entry.clientMessageId) || (entry.receiptId && clearedIds.has(entry.receiptId))) {
+              delete nextTargetPendings[bucketKey];
+              removedTarget = true;
+            }
+          }
+          for (const [otherKey, slice] of Object.entries(nextOwners)) {
+            if (otherKey === ownerKey || !slice?.pending) continue;
+            if (clearedIds.has(slice.pending.clientMessageId) || (slice.pending.receiptId && clearedIds.has(slice.pending.receiptId))) {
+              nextOwners[otherKey] = { ...slice, pending: pickRemainingPendingForOwner(otherKey, nextTargetPendings) };
+            }
+          }
+        }
+        set({
+          owners: nextOwners,
+          pendingsByTarget: removedTarget ? nextTargetPendings : currentTargetPendings,
+        });
+        persistCurrentPending(clearedScope);
+        if (clearedScope && clearedScope !== get().persistenceScope) {
+          persistCurrentPending(get().persistenceScope);
+        }
+        removeSettledPendingFromLegacyAndRegistry(getStorage(), clearedScope ?? get().persistenceScope, clearedEntries, options.storage === undefined);
         return true;
       },
 
@@ -839,9 +1663,140 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
         const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
         if (!ownerKey) return false;
         const existing = get().owners[ownerKey];
-        if (!existing || existing.activities === IDLE_RECEIPT_ACTIVITY) return false;
-        commitOwner(ownerKey, { ...existing, activities: IDLE_RECEIPT_ACTIVITY });
+        const currentTargets = get().targetActivities;
+        const prefix = `${ownerKey}::`;
+        let clearedTargets = false;
+        const nextTargets: Record<string, readonly ReceiptActivityToken[]> = { ...currentTargets };
+        for (const bucketKey of Object.keys(currentTargets)) {
+          if (bucketKey.startsWith(prefix)) {
+            delete nextTargets[bucketKey];
+            clearedTargets = true;
+          }
+        }
+        if ((!existing || existing.activities === IDLE_RECEIPT_ACTIVITY) && !clearedTargets) return false;
+        set({
+          ...(existing ? { owners: { ...get().owners, [ownerKey]: { ...existing, activities: IDLE_RECEIPT_ACTIVITY } } } : {}),
+          ...(clearedTargets ? { targetActivities: nextTargets } : {}),
+        });
         return true;
+      },
+
+      // 按 6072e9be6 恢复（LP-0258）：旧位置 assets/harness/features/conversation/receipt-context.js:184-216
+      // 按目标归属键登记/释放写活动令牌，并发发送彼此独立且单会话结束绝不误清仍在途的其他会话活动态。
+      beginTargetActivity: (rawOwnerKey, rawTargetKey, kind = "write", authEpoch) => {
+        const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
+        if (!ownerKey || isStaleAuthEpoch(authEpoch)) return () => {};
+        const targetKey = typeof rawTargetKey === "string" ? rawTargetKey.trim() : "";
+        const effectiveEpoch = typeof authEpoch === "number" ? authEpoch : get().authEpoch;
+        const token: ReceiptActivityToken = Object.freeze({
+          id: `act-${++activityTokenSeq}`,
+          ownerKey,
+          targetKey,
+          kind,
+          authEpoch: effectiveEpoch,
+        });
+        const bucketKey = makeTargetBucketKey(ownerKey, targetKey || "*");
+        const currentTargets = get().targetActivities;
+        const nextTargets: Record<string, readonly ReceiptActivityToken[]> = {
+          ...currentTargets,
+          [bucketKey]: [...(currentTargets[bucketKey] ?? []), token],
+        };
+        const base = getOrCreateOwner(ownerKey);
+        const aggregated = aggregateOwnerActivityFromTargets(ownerKey, nextTargets, base.activities.activeTurnId);
+        set({
+          targetActivities: nextTargets,
+          owners: { ...get().owners, [ownerKey]: { ...base, activities: aggregated } },
+        });
+        let released = false;
+        return () => {
+          if (released) return;
+          released = true;
+          const st = get();
+          if (st.authEpoch !== effectiveEpoch) return;
+          const bucket = st.targetActivities[bucketKey];
+          if (!bucket || !bucket.some(item => item.id === token.id)) return;
+          const remaining = bucket.filter(item => item.id !== token.id);
+          const updatedTargets: Record<string, readonly ReceiptActivityToken[]> = { ...st.targetActivities };
+          if (remaining.length > 0) updatedTargets[bucketKey] = remaining;
+          else delete updatedTargets[bucketKey];
+          const curOwner = st.owners[ownerKey];
+          const nextOwners = curOwner
+            ? {
+                ...st.owners,
+                [ownerKey]: {
+                  ...curOwner,
+                  activities: aggregateOwnerActivityFromTargets(ownerKey, updatedTargets, curOwner.activities.activeTurnId),
+                },
+              }
+            : st.owners;
+          set({
+            targetActivities: updatedTargets,
+            owners: nextOwners,
+          });
+        };
+      },
+
+      getActivityForTarget: (rawOwnerKey, rawTargetKey) => {
+        const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
+        if (!ownerKey) return IDLE_RECEIPT_ACTIVITY;
+        const targetKey = typeof rawTargetKey === "string" ? rawTargetKey.trim() : "";
+        const st = get();
+        const prefix = `${ownerKey}::`;
+        let hasAnyOwnerToken = false;
+        for (const [bucketKey, tokens] of Object.entries(st.targetActivities)) {
+          if (bucketKey.startsWith(prefix) && tokens.length > 0) {
+            hasAnyOwnerToken = true;
+            break;
+          }
+        }
+        if (!hasAnyOwnerToken) {
+          return st.owners[ownerKey]?.activities ?? IDLE_RECEIPT_ACTIVITY;
+        }
+        if (!targetKey) return IDLE_RECEIPT_ACTIVITY;
+        const matched = st.targetActivities[makeTargetBucketKey(ownerKey, targetKey)];
+        if (!matched || matched.length === 0) return IDLE_RECEIPT_ACTIVITY;
+        let busy = false;
+        let stopping = false;
+        let sending = false;
+        for (const token of matched) {
+          if (token.kind === "stop") stopping = true;
+          else busy = true;
+          if (token.kind === "send") sending = true;
+        }
+        return stableActivityState(busy, stopping, sending);
+      },
+
+      getPendingForTarget: (rawOwnerKey, rawTargetKey) => {
+        const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
+        if (!ownerKey) return null;
+        const targetKey = typeof rawTargetKey === "string" ? rawTargetKey.trim() : "";
+        const st = get();
+        if (targetKey) {
+          const direct = st.pendingsByTarget[makeTargetBucketKey(ownerKey, targetKey)];
+          if (direct) return direct;
+        }
+        const ownerPending = st.owners[ownerKey]?.pending ?? null;
+        if (!ownerPending) return null;
+        const entryKey = pendingEntryTargetKey(ownerPending);
+        if (!entryKey) return targetKey ? null : ownerPending;
+        return entryKey === targetKey ? ownerPending : null;
+      },
+
+      findPendingByReceiptId: (rawOwnerKey, rawReceiptId) => {
+        const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
+        const receiptId = typeof rawReceiptId === "string" ? rawReceiptId.trim() : "";
+        if (!ownerKey || !receiptId) return null;
+        const st = get();
+        const ownerPending = st.owners[ownerKey]?.pending ?? null;
+        if (ownerPending && (ownerPending.receiptId === receiptId || ownerPending.clientMessageId === receiptId)) {
+          return ownerPending;
+        }
+        const prefix = `${ownerKey}::`;
+        for (const [bucketKey, entry] of Object.entries(st.pendingsByTarget)) {
+          if (!bucketKey.startsWith(prefix)) continue;
+          if (entry.receiptId === receiptId || entry.clientMessageId === receiptId) return entry;
+        }
+        return null;
       },
 
       pushDeferredError: (rawOwnerKey, input) => {
@@ -905,6 +1860,63 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
         return consumed;
       },
 
+      // 按 6072e9be6 恢复（LP-0065 / LP-0078）：旧位置 scripts/harness-ui-state/06-sidebar:5048 & 20-theme:3569-3784
+      // 仅消费目标会话的延迟错误并保留其他会话待补显记录；已退役/删除会话的错误直接丢弃，不覆盖删除成功提示。
+      consumeDeferredErrorsForThread: (rawOwnerKey, rawThreadId, consumeOptions = {}) => {
+        const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
+        const targetId = normalizedThreadKey(rawThreadId);
+        if (!ownerKey || !targetId) return EMPTY_DEFERRED_ERRORS;
+        const existing = get().owners[ownerKey];
+        if (!existing || existing.deferredErrors.length === 0) return EMPTY_DEFERRED_ERRORS;
+        const isRetired = consumeOptions.isRetired;
+        const matched: DeferredErrorEntry[] = [];
+        const remaining: DeferredErrorEntry[] = [];
+        for (const item of existing.deferredErrors) {
+          const itemThreadId = normalizedThreadKey(item.threadId);
+          if (itemThreadId && isRetired?.(itemThreadId)) {
+            continue;
+          }
+          if (itemThreadId === targetId) {
+            matched.push(item);
+          } else {
+            remaining.push(item);
+          }
+        }
+        if (remaining.length !== existing.deferredErrors.length) {
+          commitOwner(ownerKey, {
+            ...existing,
+            deferredErrors: remaining.length > 0 ? remaining : EMPTY_DEFERRED_ERRORS,
+          });
+        }
+        return matched.length > 0 ? matched : EMPTY_DEFERRED_ERRORS;
+      },
+
+      // 按 6072e9be6 恢复（LP-0065 C2-0588）：旧位置 scripts/harness-ui-state/06-sidebar:5048
+      // 会话删除/退役后立即清理该会话在全部面板中已入队的延迟错误，避免迟到提示覆盖删除成功通知。
+      discardDeferredErrorsForThread: rawThreadId => {
+        const targetId = normalizedThreadKey(rawThreadId);
+        if (!targetId) return 0;
+        const currentOwners = get().owners;
+        let nextOwners: Record<string, ReceiptOwnerSlice> | null = null;
+        let removedCount = 0;
+        for (const [ownerKey, slice] of Object.entries(currentOwners)) {
+          if (slice.deferredErrors.length === 0) continue;
+          const remaining = slice.deferredErrors.filter(item => normalizedThreadKey(item.threadId) !== targetId);
+          const diff = slice.deferredErrors.length - remaining.length;
+          if (diff === 0) continue;
+          removedCount += diff;
+          if (!nextOwners) nextOwners = { ...currentOwners };
+          nextOwners[ownerKey] = {
+            ...slice,
+            deferredErrors: remaining.length > 0 ? remaining : EMPTY_DEFERRED_ERRORS,
+          };
+        }
+        if (nextOwners) {
+          set({ owners: nextOwners });
+        }
+        return removedCount;
+      },
+
       clearDeferredErrors: rawOwnerKey => {
         const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
         if (!ownerKey) return false;
@@ -922,10 +1934,22 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
         const versionCheck = advanceBlockingRequestVersion(base, input.requestsEpoch, input.requestsRevision);
         if (!versionCheck.accepted) return false;
 
+        const nextApprovals = input.approvals ? [...input.approvals] : base.approvals;
+        const nextQuestions = input.questions ? [...input.questions] : base.questions;
+        const versionChanged =
+          versionCheck.nextVersion?.epoch !== base.blockingRequestsVersion?.epoch ||
+          versionCheck.nextVersion?.revision !== base.blockingRequestsVersion?.revision ||
+          versionCheck.nextRetired.length !== base.retiredRequestEpochs.length;
+        // 按 6072e9be6 恢复（LP-0068）：旧位置 scripts/harness-ui-state/08-reconnect-side-drafts.case.mjs:4929-4984
+        // 审批与提问签名及版本均未变化时跳过提交，避免无变化触发重复侧栏重绘。
+        if (!versionChanged && requestListsSignature(base.approvals, base.questions) === requestListsSignature(nextApprovals, nextQuestions)) {
+          return false;
+        }
+
         commitOwner(ownerKey, {
           ...base,
-          approvals: input.approvals ? [...input.approvals] : base.approvals,
-          questions: input.questions ? [...input.questions] : base.questions,
+          approvals: nextApprovals.length > 0 ? nextApprovals : EMPTY_APPROVALS,
+          questions: nextQuestions.length > 0 ? nextQuestions : EMPTY_QUESTIONS,
           blockingRequestsVersion: versionCheck.nextVersion,
           retiredRequestEpochs: versionCheck.nextRetired,
         });
@@ -935,18 +1959,74 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
       ingestProtocolRequests: (rawOwnerKey, rawRequests, ingestOptions = {}) => {
         const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
         if (!ownerKey || !Array.isArray(rawRequests) || isStaleAuthEpoch(ingestOptions.authEpoch)) return false;
+        // 按 6072e9be6 恢复（LP-0238）：旧位置 assets/harness/features/approval-requests.js:66
+        if (ingestOptions.requestsKnown === false) return false;
 
         const base = getOrCreateOwner(ownerKey);
         const partition = ingestOptions.partition ?? "all";
+        const threadId = normalizedThreadKey(ingestOptions.threadId);
+        const tracker = threadId ? get().threadRequestTrackers[threadId] : undefined;
+        const hasReadGeneration = typeof ingestOptions.readGeneration === "number";
+        const isStaleReadGeneration = hasReadGeneration && tracker !== undefined && ingestOptions.readGeneration !== tracker.generation;
+        const incomingEpoch = typeof ingestOptions.requestsEpoch === "string" && ingestOptions.requestsEpoch.trim() ? ingestOptions.requestsEpoch.trim() : null;
+        const incomingRevision =
+          typeof ingestOptions.requestsRevision === "number" && Number.isSafeInteger(ingestOptions.requestsRevision) ? ingestOptions.requestsRevision : null;
+        const incomingVersioned = incomingEpoch !== null && incomingRevision !== null;
+
+        let effectiveCompletedIds: readonly string[] = tracker?.completedIds ?? [];
+        let nextTrackerEpoch: string | null = tracker?.epoch ?? null;
+        let nextTrackerRevision: number | null = tracker?.revision ?? null;
+        let nextTrackerRetiredEpochs: readonly string[] = tracker?.retiredEpochs ?? EMPTY_RETIRED_REQUEST_EPOCHS;
+        if (threadId && incomingVersioned && partition !== "async") {
+          // 按 6072e9be6 恢复（LP-0235）：旧位置 assets/harness/features/approval-requests.js:46-116
+          // 按 threadId 跨主会话与侧边会话共享 requestsEpoch / requestsRevision 门控，防止旧快照在不同面板复活已处理请求。
+          if (tracker?.retiredEpochs.includes(incomingEpoch)) {
+            return false;
+          }
+          if (tracker?.epoch === incomingEpoch && tracker.revision !== null && incomingRevision < tracker.revision) {
+            return false;
+          }
+          if (incomingEpoch !== tracker?.epoch) {
+            // 仅当 tracker 之前已有另一个旧 epoch 时，跨 requestsEpoch 的迟到旧读直接拒绝；
+            // 若之前为 null（例如首读在途或未打开线程先收到 serverRequest/resolved），继续过滤 completedIds 以保留未结案的审批与问题（LP-0227 / LP-0234）。
+            if (tracker?.epoch !== null && tracker?.epoch !== undefined) {
+              if (isStaleReadGeneration) return false;
+              effectiveCompletedIds = [];
+              nextTrackerRetiredEpochs = [...nextTrackerRetiredEpochs, tracker.epoch];
+            }
+            nextTrackerEpoch = incomingEpoch;
+            nextTrackerRevision = incomingRevision;
+          } else {
+            nextTrackerRevision = tracker.revision !== null ? Math.max(tracker.revision, incomingRevision) : incomingRevision;
+          }
+        } else if (threadId && incomingVersioned && incomingEpoch !== tracker?.epoch) {
+          if (tracker?.epoch !== null && tracker?.epoch !== undefined) {
+            if (isStaleReadGeneration) return false;
+            effectiveCompletedIds = [];
+          }
+          nextTrackerEpoch = incomingEpoch;
+        }
+
         let nextVersion = base.blockingRequestsVersion;
         let nextRetired = base.retiredRequestEpochs;
+        let versionChanged = false;
 
         if (partition !== "async") {
           const versionCheck = advanceBlockingRequestVersion(base, ingestOptions.requestsEpoch, ingestOptions.requestsRevision);
           if (!versionCheck.accepted) return false;
+          versionChanged =
+            versionCheck.nextVersion?.epoch !== base.blockingRequestsVersion?.epoch ||
+            versionCheck.nextVersion?.revision !== base.blockingRequestsVersion?.revision ||
+            versionCheck.nextRetired.length !== base.retiredRequestEpochs.length;
           nextVersion = versionCheck.nextVersion;
           nextRetired = versionCheck.nextRetired;
         }
+
+        // 按 6072e9be6 恢复（LP-0227 / LP-0234）：过滤已提前结案（serverRequest/resolved 或问答已回复）的请求，零 TypeError 且不复活已处理项。
+        const filteredRawRequests =
+          effectiveCompletedIds.length > 0
+            ? rawRequests.filter(req => !effectiveCompletedIds.includes(requestCompletedKey(req?.id as string | number)))
+            : rawRequests;
 
         // 直接委托原样迁移真源 `protocol/approval-state.ts::replaceApprovalRequests` 按 blocking / async / all 分区替换，互不抹除另一分区请求。
         const target = {
@@ -955,15 +2035,51 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
             ...base.questions.map(q => ({ id: q.id, method: q.method, threadId: q.threadId, status: q.status, params: q.params })),
           ],
         };
+        const hasTrackedEpoch = tracker?.epoch !== null && tracker?.epoch !== undefined;
+        const sameVersionStaleRead =
+          isStaleReadGeneration &&
+          incomingVersioned &&
+          hasTrackedEpoch &&
+          tracker.epoch === incomingEpoch &&
+          tracker.revision !== null &&
+          incomingRevision <= tracker.revision;
         if (partition === "all") {
-          replaceApprovalRequests(target, rawRequests, "blocking");
-          replaceApprovalRequests(target, rawRequests, "async");
+          replaceApprovalRequests(target, filteredRawRequests, "blocking");
+          // 按 6072e9be6 恢复（LP-0229）：旧位置 assets/harness/features/approval-requests.js:128-144
+          // 同一 requestsEpoch/requestsRevision 下，仅当本次读取期间无更新快照/结案推进（!isStaleReadGeneration）时同步异步问答，
+          // 防止陈旧读取复活其他端已回答的异步问答（即便本地已清空异步列表也不复活）；首次加载尚未建立 epoch 时仍写入已过滤 completedIds 的剩余题。
+          if ((!isStaleReadGeneration || (!hasTrackedEpoch && base.questions.length === 0)) && !sameVersionStaleRead) {
+            replaceApprovalRequests(target, filteredRawRequests, "async");
+          }
         } else {
-          replaceApprovalRequests(target, rawRequests, partition);
+          replaceApprovalRequests(target, filteredRawRequests, partition);
         }
         const mergedClassified = classifyProtocolRequests(target.requests, ingestOptions.threadId ?? null);
         const nextApprovals = mergedClassified.approvals;
         const nextQuestions = mergedClassified.questions;
+        const prevSig = requestListsSignature(base.approvals, base.questions);
+        const nextSig = requestListsSignature(nextApprovals, nextQuestions);
+        const listChanged = prevSig !== nextSig;
+        const includesAsyncSnapshot =
+          partition !== "blocking" && (incomingVersioned || ingestOptions.requestsKnown === true) && !isStaleReadGeneration && !sameVersionStaleRead;
+
+        if (!listChanged && (isStaleReadGeneration || !versionChanged)) {
+          if (threadId && includesAsyncSnapshot) {
+            const currentTrackers = get().threadRequestTrackers;
+            const prevTracker = currentTrackers[threadId] ?? { generation: 0, completedIds: [], epoch: null, revision: null, retiredEpochs: [] };
+            set({
+              threadRequestTrackers: {
+                ...currentTrackers,
+                [threadId]: Object.freeze({
+                  ...prevTracker,
+                  authoritativeAsyncQuestionIds: Object.freeze(nextQuestions.filter(q => q.isAsync).map(q => q.id)),
+                  asyncSnapshotSeq: (prevTracker.asyncSnapshotSeq ?? 0) + 1,
+                }),
+              },
+            });
+          }
+          return false;
+        }
 
         commitOwner(ownerKey, {
           ...base,
@@ -972,7 +2088,27 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
           blockingRequestsVersion: nextVersion,
           retiredRequestEpochs: nextRetired,
         });
-        return true;
+        if (threadId) {
+          const currentTrackers = get().threadRequestTrackers;
+          const prevTracker = currentTrackers[threadId] ?? { generation: 0, completedIds: [], epoch: null, revision: null, retiredEpochs: [] };
+          set({
+            threadRequestTrackers: {
+              ...currentTrackers,
+              [threadId]: Object.freeze({
+                generation: listChanged ? prevTracker.generation + 1 : prevTracker.generation,
+                completedIds: effectiveCompletedIds,
+                epoch: nextTrackerEpoch ?? prevTracker.epoch,
+                revision: nextTrackerRevision ?? prevTracker.revision,
+                retiredEpochs: nextTrackerRetiredEpochs.length > 0 ? nextTrackerRetiredEpochs : prevTracker.retiredEpochs,
+                authoritativeAsyncQuestionIds: includesAsyncSnapshot
+                  ? Object.freeze(nextQuestions.filter(q => q.isAsync).map(q => q.id))
+                  : (prevTracker.authoritativeAsyncQuestionIds ?? null),
+                asyncSnapshotSeq: includesAsyncSnapshot ? (prevTracker.asyncSnapshotSeq ?? 0) + 1 : (prevTracker.asyncSnapshotSeq ?? 0),
+              }),
+            },
+          });
+        }
+        return listChanged || versionChanged;
       },
 
       resetOwnerRequests: rawOwnerKey => {
@@ -1000,16 +2136,71 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
         return true;
       },
 
-      resolveRequest: (rawOwnerKey, requestId) => {
+      getThreadRequestGeneration: rawThreadId => {
+        const tid = normalizedThreadKey(rawThreadId);
+        return tid ? (get().threadRequestTrackers[tid]?.generation ?? 0) : 0;
+      },
+
+      // 按 6072e9be6 恢复（LP-0227 / LP-0234）：旧位置 assets/harness/features/approval-requests.js:164-195
+      // 未打开线程收到 serverRequest/resolved 时，在 requests===null 下零崩溃记录 completedIds 并递增 generation，同时同步清理已挂载 owner。
+      recordResolvedRequest: (rawThreadId, requestId, authEpoch) => {
+        if (isStaleAuthEpoch(authEpoch)) return false;
+        const tid = normalizedThreadKey(rawThreadId);
+        const targetId = String(requestId ?? "").trim();
+        if (!tid || !targetId) return false;
+
+        const prevCompleted = get().threadRequestTrackers[tid]?.completedIds ?? [];
+        const completedKey = requestCompletedKey(requestId);
+        const alreadyRecorded = prevCompleted.includes(completedKey);
+        recordThreadCompleted(tid, requestId);
+
+        const currentOwners = get().owners;
+        let nextOwners: Record<string, ReceiptOwnerSlice> | null = null;
+        let removedAny = false;
+        for (const [ownerKey, slice] of Object.entries(currentOwners)) {
+          const matchesThread = (entry: { readonly threadId: string | null }) => entry.threadId === null || entry.threadId === tid;
+          const hasApproval = slice.approvals.some(item => item.id === targetId && matchesThread(item));
+          const hasQuestion = slice.questions.some(item => item.id === targetId && matchesThread(item));
+          if (!hasApproval && !hasQuestion) continue;
+          if (!nextOwners) nextOwners = { ...currentOwners };
+          const nextApprovals = hasApproval ? slice.approvals.filter(item => !(item.id === targetId && matchesThread(item))) : slice.approvals;
+          const nextQuestions = hasQuestion ? slice.questions.filter(item => !(item.id === targetId && matchesThread(item))) : slice.questions;
+          nextOwners[ownerKey] = {
+            ...slice,
+            approvals: nextApprovals.length > 0 ? nextApprovals : EMPTY_APPROVALS,
+            questions: nextQuestions.length > 0 ? nextQuestions : EMPTY_QUESTIONS,
+          };
+          removedAny = true;
+        }
+        if (nextOwners) {
+          set({ owners: nextOwners });
+        }
+        return removedAny || !alreadyRecorded;
+      },
+
+      resolveRequest: (rawOwnerKey, requestId, resolveOptions) => {
+        if (isStaleAuthEpoch(resolveOptions?.authEpoch)) return false;
         const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
         const targetId = String(requestId ?? "").trim();
         if (!ownerKey || !targetId) return false;
         const existing = get().owners[ownerKey];
-        if (!existing) return false;
 
-        const hasApproval = existing.approvals.some(item => item.id === targetId);
-        const hasQuestion = existing.questions.some(item => item.id === targetId);
-        if (!hasApproval && !hasQuestion) return false;
+        const matchedApproval = existing?.approvals.find(item => item.id === targetId);
+        const matchedQuestion = existing?.questions.find(item => item.id === targetId);
+        const inferredThreadId =
+          normalizedThreadKey(resolveOptions?.threadId) ??
+          normalizedThreadKey(ownerKey.startsWith("side:") ? ownerKey.slice("side:".length) : null) ??
+          normalizedThreadKey(matchedApproval?.threadId) ??
+          normalizedThreadKey(matchedQuestion?.threadId);
+
+        if (inferredThreadId) {
+          recordThreadCompleted(inferredThreadId, requestId);
+        }
+        if (!existing) return Boolean(inferredThreadId);
+
+        const hasApproval = Boolean(matchedApproval);
+        const hasQuestion = Boolean(matchedQuestion);
+        if (!hasApproval && !hasQuestion) return Boolean(inferredThreadId);
 
         const nextApprovals = hasApproval ? existing.approvals.filter(item => item.id !== targetId) : existing.approvals;
         const nextQuestions = hasQuestion ? existing.questions.filter(item => item.id !== targetId) : existing.questions;
@@ -1088,9 +2279,20 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
         if (!ownerKey) return false;
         const currentOwners = get().owners;
         if (!Object.hasOwn(currentOwners, ownerKey)) return false;
+        const hadPending = Boolean(currentOwners[ownerKey]?.pending);
         const nextOwners = { ...currentOwners };
         delete nextOwners[ownerKey];
-        set({ owners: nextOwners });
+        const prefix = `${ownerKey}::`;
+        const nextTargets: Record<string, readonly ReceiptActivityToken[]> = { ...get().targetActivities };
+        for (const key of Object.keys(nextTargets)) {
+          if (key.startsWith(prefix)) delete nextTargets[key];
+        }
+        const nextTargetPendings: Record<string, PendingReceiptEntry> = { ...get().pendingsByTarget };
+        for (const key of Object.keys(nextTargetPendings)) {
+          if (key.startsWith(prefix)) delete nextTargetPendings[key];
+        }
+        set({ owners: nextOwners, targetActivities: nextTargets, pendingsByTarget: nextTargetPendings });
+        if (hadPending) persistCurrentPending();
         return true;
       },
 
@@ -1103,6 +2305,9 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
         set({
           authEpoch: resolvedEpoch,
           owners: {},
+          targetActivities: {},
+          pendingsByTarget: {},
+          threadRequestTrackers: {},
         });
         return resolvedEpoch;
       },

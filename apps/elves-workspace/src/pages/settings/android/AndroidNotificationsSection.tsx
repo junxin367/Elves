@@ -23,7 +23,8 @@ const CATEGORY_ITEMS: ReadonlyArray<{ readonly key: Exclude<NotificationToggleKe
 
 const PERMISSION_META: Readonly<Record<string, StatusMeta>> = {
   granted: { text: "系统通知权限已开启", badge: "已开启", variant: "success" },
-  denied: { text: "系统通知权限未开启，当前设备暂不接收通知", badge: "未开启", variant: "danger" },
+  // 按 6072e9be6 恢复（LP-0429）：旧位置 assets/harness/features/appearance/dialog.js:1005
+  denied: { text: "系统通知权限未开启", badge: "未开启", variant: "danger" },
   prompt: { text: "尚未申请系统通知权限", badge: "待申请", variant: "warning" },
 };
 
@@ -57,7 +58,8 @@ function getDeliveryMeta(delivery: string, enabled: boolean): StatusMeta {
 function buildNotificationSummary(androidState: AndroidNotificationSettingsState, settings: SharedNotificationSettings): string {
   const perm = getPermissionMeta(androidState.permission);
   const del = getDeliveryMeta(androidState.delivery, settings.enabled);
-  const deniedSuffix = androidState.permission === "denied" ? "请前往系统通知设置开启权限。" : "";
+  // 按 6072e9be6 恢复（LP-0429）：旧位置 assets/harness/features/appearance/dialog.js:1016-1019
+  const deniedSuffix = androidState.permission === "denied" ? "当前设备暂不接收通知，请开启系统通知权限。" : "";
   const extra = androidState.message ? ` ${androidState.message}` : "";
   return `接收通知${settings.enabled ? "已开启" : "已关闭"}；${perm.text}；${del.text}。${deniedSuffix}${extra}`;
 }

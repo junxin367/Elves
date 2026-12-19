@@ -180,6 +180,92 @@ interface TimeUnitOption {
 }
 
 /**
+ * 按 6072e9be6 恢复（LP-0103）：旧位置 assets/harness/ui/datetime.js:1165-1190 & core/overlay-coordinator.js（分层关闭 popup(20) -> datetime(30) 与归属子下拉防互斥）。
+ */
+export function resolveDateTimeOverlayDismiss({
+  reason,
+  openTimePopupCount,
+}: {
+  reason?: string;
+  openTimePopupCount: number;
+}): "ignore" | "close-time-popup" | "close-escape" | "close" {
+  if (reason === "superseded" && openTimePopupCount > 0) return "ignore";
+  if (reason === "escape" || reason === "escape-key") {
+    return openTimePopupCount > 0 ? "close-time-popup" : "close-escape";
+  }
+  return "close";
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0260）：旧位置 assets/harness/ui/datetime.js:847-858（输入合法日期即时同步、失焦规范化，输入非法日期立即置空值并保留原文）。
+ */
+export function resolveDirectTextEdit(
+  rawText: string,
+  {
+    mode,
+    minMs,
+    maxMs,
+    currentValueMs,
+    normalizeOnValid,
+  }: {
+    mode: "date" | "datetime";
+    minMs: number | null;
+    maxMs: number | null;
+    currentValueMs: number | null;
+    normalizeOnValid: boolean;
+  },
+): {
+  kind: "empty" | "invalid" | "valid";
+  nextValueMs: number | null;
+  emitChange: boolean;
+  nextInputText: string;
+  invalid: boolean;
+  preserveInvalidText: boolean;
+} {
+  const raw = rawText.trim();
+  if (!raw) {
+    return {
+      kind: "empty",
+      nextValueMs: null,
+      emitChange: currentValueMs !== null,
+      nextInputText: normalizeOnValid ? "" : rawText,
+      invalid: false,
+      preserveInvalidText: false,
+    };
+  }
+  const parsed = parseDateTimeMs(raw, mode);
+  if (parsed == null) {
+    return {
+      kind: "invalid",
+      nextValueMs: null,
+      emitChange: currentValueMs !== null,
+      nextInputText: rawText,
+      invalid: normalizeOnValid,
+      preserveInvalidText: true,
+    };
+  }
+  const clamped = clampToBounds(parsed, minMs, maxMs, mode);
+  if (clamped == null) {
+    return {
+      kind: "invalid",
+      nextValueMs: null,
+      emitChange: currentValueMs !== null,
+      nextInputText: rawText,
+      invalid: normalizeOnValid,
+      preserveInvalidText: true,
+    };
+  }
+  return {
+    kind: "valid",
+    nextValueMs: clamped,
+    emitChange: clamped !== currentValueMs,
+    nextInputText: normalizeOnValid ? formatDisplayValue(clamped, mode) : rawText,
+    invalid: false,
+    preserveInvalidText: false,
+  };
+}
+
+/**
  * 日历底栏专用的小时/分钟公共 Select（基于 Base UI Select，禁用原生 <select>），
  * 固定 32px 高度与底栏「确定」按钮严格等高对齐，单列紧凑宽度确保 326px 日历列内不越界。
  */
@@ -188,22 +274,46 @@ function TimeUnitSelect({
   value,
   options,
   onValueChange,
+  onOpenChange,
+  registerCloser,
 }: {
   ariaLabel: string;
   value: string;
   options: ReadonlyArray<TimeUnitOption>;
   onValueChange: (nextValue: string) => void;
+  onOpenChange?: (nextOpen: boolean) => void;
+  registerCloser?: (closer: (() => void) | null) => void;
 }) {
   const overlayZ = useOverlayZIndex();
   const [unitOpen, setUnitOpen] = useState(false);
+  const unitOpenRef = useRef(false);
   const unitTriggerRef = useRef<HTMLButtonElement | null>(null);
   const unitPopupRef = useRef<HTMLDivElement | null>(null);
   const activeOption = options.find(opt => opt.value === value);
 
+  const setUnitOpenTracked = (nextOpen: boolean) => {
+    if (unitOpenRef.current !== nextOpen) {
+      unitOpenRef.current = nextOpen;
+      onOpenChange?.(nextOpen);
+    }
+    setUnitOpen(nextOpen);
+  };
+
+  useEffect(() => {
+    registerCloser?.(() => setUnitOpenTracked(false));
+    return () => {
+      registerCloser?.(null);
+      if (unitOpenRef.current) {
+        unitOpenRef.current = false;
+        onOpenChange?.(false);
+      }
+    };
+  }, [onOpenChange, registerCloser]);
+
   useOverlayRegistration(
     unitOpen,
     () => {
-      setUnitOpen(false);
+      setUnitOpenTracked(false);
     },
     {
       kind: "menu",
@@ -214,7 +324,7 @@ function TimeUnitSelect({
   return (
     <BaseSelect.Root
       open={unitOpen}
-      onOpenChange={setUnitOpen}
+      onOpenChange={setUnitOpenTracked}
       value={value}
       onValueChange={next => {
         if (typeof next === "string") onValueChange(next);
@@ -553,6 +663,8 @@ function DateTimePopoverFooter({
   onMinuteChange,
   onClearRange,
   onConfirm,
+  onTimePopupOpenChange,
+  registerTimePopupCloser,
 }: {
   mode: DateTimeMode;
   selectedHour: number;
@@ -566,6 +678,8 @@ function DateTimePopoverFooter({
   onMinuteChange: (nextMinute: number) => void;
   onClearRange: () => void;
   onConfirm: () => void;
+  onTimePopupOpenChange?: (nextOpen: boolean) => void;
+  registerTimePopupCloser?: (slot: "hour" | "minute", closer: (() => void) | null) => void;
 }) {
   if (mode === "datetime") {
     return (
@@ -580,6 +694,8 @@ function DateTimePopoverFooter({
               ariaLabel="选择小时"
               value={String(selectedHour)}
               options={hourOptions}
+              onOpenChange={onTimePopupOpenChange}
+              registerCloser={closer => registerTimePopupCloser?.("hour", closer)}
               onValueChange={nextStr => {
                 const nextHour = Number(nextStr);
                 if (Number.isInteger(nextHour)) onHourChange(nextHour);
@@ -592,6 +708,8 @@ function DateTimePopoverFooter({
               ariaLabel="选择分钟"
               value={String(selectedMinute)}
               options={minuteOptions}
+              onOpenChange={onTimePopupOpenChange}
+              registerCloser={closer => registerTimePopupCloser?.("minute", closer)}
               onValueChange={nextStr => {
                 const nextMinute = Number(nextStr);
                 if (Number.isInteger(nextMinute)) onMinuteChange(nextMinute);
@@ -698,6 +816,10 @@ function DateTimeTrigger({
         data-size={size}
         data-disabled={disabled ? "true" : undefined}
         data-invalid={isInvalid ? "true" : undefined}
+        // 按 6072e9be6 恢复（LP-0260）：旧位置 assets/harness/ui/datetime.js:247-255（icon 模式同步在根容器与内部输入框透传 aria-invalid）
+        aria-invalid={isInvalid ? "true" : undefined}
+        // 按 6072e9be6 恢复（LP-0085 C2-0023）：旧位置 assets/harness/ui/datetime.js & scripts/conversation-pane-dom.test.mjs:5366（icon 模式根容器与日历图标按钮同步维护 aria-expanded）
+        aria-expanded={isOpen ? "true" : "false"}
         data-empty={!inputText.trim() ? "true" : "false"}
         className={cn(
           "relative inline-flex w-full min-w-[60px] max-w-full items-center",
@@ -726,6 +848,8 @@ function DateTimeTrigger({
           onKeyDown={onInputKeyDown}
           style={{ paddingLeft: padX }}
           className={cn(
+            // 按 6072e9be6 恢复（LP-0806）：旧位置 assets/harness/ui/datetime.js:831（保留 ui-datetime-input 类名以联动 Alt+ArrowDown 键盘导航模态切换）
+            "ui-datetime-input",
             "h-full min-h-0 min-w-0 flex-1 border-0 bg-transparent pr-0 text-inherit font-inherit text-[length:inherit]",
             "leading-[1.2] tabular-nums outline-none shadow-none placeholder:text-muted disabled:cursor-not-allowed",
           )}
@@ -880,6 +1004,9 @@ export function DateTimePicker({
   const dayButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const snapshotRef = useRef<SnapshotState>({ valueMs: currentValueMs, startMs: currentStartMs, endMs: currentEndMs, inputText });
   const prevOpenRef = useRef(currentOpen);
+  const preserveInvalidInputRef = useRef(false);
+  const openTimePopupCountRef = useRef(0);
+  const timePopupClosersRef = useRef<{ hour: (() => void) | null; minute: (() => void) | null }>({ hour: null, minute: null });
 
   // 通用日期时间浮层未显式指定 align 时遵循可视区域 65%/35% 水平展开方向（管理器等显式传 align 的例外保持不变）。
   const { align: resolvedAlign, syncNow: syncAutoAlign } = useAutoMenuHorizontalAlign({
@@ -890,7 +1017,12 @@ export function DateTimePicker({
   });
 
   useEffect(() => {
+    if (currentValueMs !== null) {
+      preserveInvalidInputRef.current = false;
+    }
     if (!inputFocused) {
+      // 按 6072e9be6 恢复（LP-0260）：旧位置 assets/harness/ui/datetime.js:847-858（非法输入置空值后保留用户原文不被受控同步清空）
+      if (preserveInvalidInputRef.current && currentValueMs === null) return;
       setInputText(formatDisplayValue(currentValueMs, safeMode));
       setTextParseInvalid(false);
     }
@@ -932,6 +1064,11 @@ export function DateTimePicker({
     onOpenChange?.(nextOpen);
   };
 
+  // 按 6072e9be6 恢复（LP-0260）：旧位置 assets/harness/ui/datetime.js:950-975（禁用状态切换为 true 时立即关闭已打开的日期浮层）
+  useEffect(() => {
+    if (disabled && currentOpen) setOpenState(false);
+  }, [disabled, currentOpen]);
+
   const restoreTriggerFocus = () => {
     const target = safeTriggerMode === "icon" ? iconButtonRef.current : triggerButtonRef.current;
     target?.focus({ preventScroll: true });
@@ -956,6 +1093,7 @@ export function DateTimePicker({
     const nextDate = new Date(clamped);
     setViewYear(nextDate.getFullYear());
     setViewMonth(nextDate.getMonth());
+    preserveInvalidInputRef.current = false;
     setInputText(formatDisplayValue(clamped, safeMode));
     setTextParseInvalid(false);
     if (clamped !== currentValueMs) emitSingleChange(clamped);
@@ -996,6 +1134,7 @@ export function DateTimePicker({
       if (isRange) {
         if (snap.startMs !== currentStartMs || snap.endMs !== currentEndMs) emitRangeChange(snap.startMs, snap.endMs);
       } else {
+        preserveInvalidInputRef.current = false;
         if (snap.valueMs !== currentValueMs) emitSingleChange(snap.valueMs);
         setInputText(snap.inputText);
         setTextParseInvalid(false);
@@ -1008,14 +1147,30 @@ export function DateTimePicker({
     setOpenState(false);
   };
 
+  const handleTimePopupOpenChange = (nextOpen: boolean) => {
+    openTimePopupCountRef.current = Math.max(0, openTimePopupCountRef.current + (nextOpen ? 1 : -1));
+  };
+
+  const registerTimePopupCloser = (slot: "hour" | "minute", closer: (() => void) | null) => {
+    timePopupClosersRef.current[slot] = closer;
+  };
+
   useOverlayRegistration(
     currentOpen,
     reason => {
-      if (reason === "escape" || reason === "escape-key") {
+      const action = resolveDateTimeOverlayDismiss({ reason, openTimePopupCount: openTimePopupCountRef.current });
+      if (action === "ignore") return false;
+      if (action === "close-time-popup") {
+        timePopupClosersRef.current.hour?.();
+        timePopupClosersRef.current.minute?.();
+        return true;
+      }
+      if (action === "close-escape") {
         handleOpenChange(false, { reason: "escape-key" } as BasePopover.Root.ChangeEventDetails);
       } else {
         handleOpenChange(false);
       }
+      return true;
     },
     {
       kind: "popover",
@@ -1029,26 +1184,31 @@ export function DateTimePicker({
 
   const applyDirectText = (rawText: string, normalizeOnValid: boolean) => {
     if (disabled) return;
-    const raw = rawText.trim();
-    if (!raw) {
+    const result = resolveDirectTextEdit(rawText, {
+      mode: effectiveGranularity,
+      minMs,
+      maxMs,
+      currentValueMs,
+      normalizeOnValid,
+    });
+    preserveInvalidInputRef.current = result.preserveInvalidText;
+    if (result.kind === "empty") {
       setTextParseInvalid(false);
-      if (currentValueMs !== null) emitSingleChange(null);
-      if (normalizeOnValid) setInputText("");
+      if (result.emitChange) emitSingleChange(null);
+      if (normalizeOnValid) setInputText(result.nextInputText);
       return;
     }
-    const parsed = parseDateTimeMs(raw, safeMode);
-    if (parsed == null) {
+    if (result.kind === "invalid") {
+      if (result.emitChange) emitSingleChange(null);
       if (normalizeOnValid) setTextParseInvalid(true);
       return;
     }
-    const clamped = clampToBounds(parsed, minMs, maxMs, safeMode);
-    if (clamped == null) return;
     setTextParseInvalid(false);
-    const nextDate = new Date(clamped);
+    const nextDate = new Date(result.nextValueMs as number);
     setViewYear(nextDate.getFullYear());
     setViewMonth(nextDate.getMonth());
-    if (normalizeOnValid) setInputText(formatDisplayValue(clamped, safeMode));
-    if (clamped !== currentValueMs) emitSingleChange(clamped);
+    if (normalizeOnValid) setInputText(result.nextInputText);
+    if (result.emitChange) emitSingleChange(result.nextValueMs);
   };
 
   const handleInputChange = (event: ChangeEvent<HTMLInputElement>) => {
@@ -1243,6 +1403,8 @@ export function DateTimePicker({
                     setOpenState(false);
                     restoreTriggerFocus();
                   }}
+                  onTimePopupOpenChange={handleTimePopupOpenChange}
+                  registerTimePopupCloser={registerTimePopupCloser}
                 />
               </div>
             </div>

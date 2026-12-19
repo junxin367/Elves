@@ -1,349 +1,206 @@
-import {
-  COMPACT_CONTEXT_MENU_MIN_WIDTH,
-  type ContextMenuItem,
-  type ContextMenuPoint,
-  FileIcon,
-  Icon,
-  PopoverMenu,
-  type PopoverMenuItem,
-  cn,
-  copyRichContent,
-  copyText,
-  platformContextShortcuts,
-  selectionContainsPoint,
-  serializeRichSkillSelection,
-  showToast,
-} from "@elves/ui";
-import { type MouseEvent, useMemo, useState } from "react";
-import * as quotesModelModule from "../../../../../assets/harness/features/quotes/model.js";
+import { Icon, PopoverMenu, type PopoverMenuItem, cn } from "@elves/ui";
+import { createContext, useContext, useEffect, useMemo, useState } from "react";
+import { buildMessageMenuDescriptors, describeMessageObject } from "../../../../../assets/harness/core/object-capabilities.js";
 import { formatMessageTimestamp } from "../../../../../assets/harness/format.js";
-import type { RemoteVideoAssetLike } from "../../engines/markdown";
-import { extractSelectionQuoteCandidate, isMentionOwnedByInlineFileMentions } from "./composerFileMentions";
-import type { TopQuoteCard, TranscriptItem } from "./conversationModel";
-import type { MessageQuoteSelectionPayload, VideoPreviewTarget } from "./conversationPaneTypes";
-import type { TranscriptEventPayload } from "./TranscriptEventLine";
+import { messageActionState } from "../../protocol/messages/message-actions";
+import type { ConversationPaneIdentity, TranscriptItem } from "./conversationModel";
+import type { ExtendedTranscriptItem } from "./UserMessageLayerParts";
 
-interface QuotesModelRuntimeExt {
-  readonly isMentionOwnedByWorkspaceQuotes?: (mentionPath: string, quotedRefs: readonly unknown[], threadCwd?: string) => boolean;
-  readonly quotePreviewText?: (quote: unknown) => string;
-  readonly quoteShortLabel?: (quote: unknown) => string;
+export {
+  type EvaluatedMessageContextMenu,
+  type ExtendedTranscriptItem,
+  NON_MESSAGE_MENU_TARGET_SELECTOR,
+  type QuestionReplyEntry,
+  type ReconnectingStatusInfo,
+  UserFileAttachmentsStrip,
+  type UserFileCapsuleEntry,
+  type UserMissingImagePlaceholder,
+  buildBodySelectionMenuItems,
+  collectUserFileCapsules,
+  evaluateMessageContextMenuEvent,
+  readSelectionWithinNode,
+  resolveContextMenuAnchorPoint,
+  resolveMarkdownVideoTarget,
+  resolveQuoteIconMeta,
+  resolveStaticQuoteDisplayText,
+} from "./UserMessageLayerParts";
+
+export interface ConversationMessageActionCapabilities {
+  readonly canCopy: boolean;
+  readonly copyDisabledReason: string;
+  readonly canQuote: boolean;
+  readonly canEdit: boolean;
+  readonly canFork: boolean;
+  readonly forkVisible: boolean;
+  readonly forkDisabled: boolean;
+  readonly forkDisabledReason: string;
+  readonly canRewind: boolean;
+  readonly sentAtMs: number | null;
+  readonly disabledReasons: Readonly<Record<string, string>>;
 }
 
-const quotesModelRuntime = quotesModelModule as unknown as QuotesModelRuntimeExt;
+export const MessageActionCapabilitiesContext = createContext<ConversationMessageActionCapabilities | null>(null);
 
-export interface ExtendedTranscriptItem extends TranscriptItem {
-  readonly pendingSteering?: boolean;
-  readonly eventPayload?: TranscriptEventPayload;
-  readonly questionReplies?: ReadonlyArray<{ readonly question: string; readonly answer: string }>;
+export interface ResolveConversationMessageActionsInput {
+  readonly item: ExtendedTranscriptItem;
+  readonly pane: ConversationPaneIdentity;
+  readonly connected?: boolean;
+  readonly isRunning?: boolean;
+  readonly compacting?: boolean;
+  readonly hasPendingRequests?: boolean;
+  readonly isLastUserMessage?: boolean;
+  readonly isLastVisibleTurn?: boolean;
+  readonly editingMessage?: boolean;
+  readonly editingQueuedMessage?: boolean;
+  readonly forkSupported?: boolean;
+  readonly rewindSupported?: boolean;
+  readonly hasEditHandler?: boolean;
+  readonly hasForkHandler?: boolean;
+  readonly describeMessage?: typeof describeMessageObject;
 }
 
-export const NON_MESSAGE_MENU_TARGET_SELECTOR =
-  'img, .message-image, .message-image-link, .mermaid-diagram-trigger, .message-video-preview, video, .local-file-reference, .local-file-link, [data-local-file-path], a.message-file-mention, [role="menu"]';
+export interface ConversationMessageMenuHandlers {
+  readonly placement?: "all" | "inline" | "overflow";
+  readonly includeDisabled?: boolean;
+  readonly onCopy?: (msg: unknown) => void;
+  readonly onQuote?: (msg: unknown) => void;
+  readonly onEdit?: (msg: unknown) => void;
+  readonly onFork?: (turnId: string | null, msg: unknown) => void;
+  readonly onRewind?: (msg: unknown) => void;
+}
 
-export function resolveContextMenuAnchorPoint(
-  clientX: number,
-  clientY: number,
-  target: EventTarget | null,
-  fallbackContainer: HTMLElement | null,
-): ContextMenuPoint {
-  if (clientX !== 0 || clientY !== 0) return { x: clientX, y: clientY };
-  const rect = (target instanceof Element ? target : fallbackContainer)?.getBoundingClientRect();
-  return rect ? { x: Math.round(rect.left + 8), y: Math.round(rect.bottom + 4) } : { x: 16, y: 16 };
+export interface BuildConversationMessageMenuInput extends ResolveConversationMessageActionsInput {
+  readonly handlers?: ConversationMessageMenuHandlers;
+}
+
+function buildMessageCapabilityArgs(input: ResolveConversationMessageActionsInput) {
+  const {
+    item,
+    pane,
+    connected = true,
+    isRunning = false,
+    compacting = false,
+    hasPendingRequests = false,
+    isLastUserMessage,
+    isLastVisibleTurn = true,
+    editingMessage = false,
+    editingQueuedMessage = false,
+    forkSupported: explicitForkSupported,
+    rewindSupported,
+  } = input;
+  const isUser = item.role === "user";
+  const isPendingSteering = isUser && item.pendingSteering === true;
+  const isAntigravity = pane.backend === "antigravity";
+  const hasCopyableContent = Boolean(item.text || (item.questionReplies && item.questionReplies.length > 0) || item.errorMessage || item.errorPayload?.message);
+  const editSupported =
+    !pane.capabilities.readOnly && pane.capabilities.canEditMessages && !item.outcomeUnknown && item.sendStatus !== "unknown" && !isPendingSteering;
+  const forkSupported =
+    typeof explicitForkSupported === "boolean"
+      ? explicitForkSupported
+      : pane.paneKind === "main" && (pane.backend === "codex" ? item.canForkTurn !== false : isAntigravity && item.canForkTurn === true);
+
+  const messageForDescriptor = {
+    ...item,
+    type: isUser ? "userMessage" : item.role === "assistant" ? "agentMessage" : item.role,
+    hasCopyableContent,
+    ...(typeof item.createdAtMs === "number" ? { sentAtMs: item.createdAtMs } : {}),
+  };
+
+  const env = {
+    backend: pane.backend,
+    readOnly: pane.capabilities.readOnly,
+    connected,
+    sessionAvailable: Boolean(pane.threadId),
+    inActivity: !isUser && item.isCommentary === true,
+    isSideThread: pane.paneKind === "side",
+    isSubagent: pane.paneKind === "subagent",
+    streaming: isUser ? false : item.streaming === true,
+    completed: isUser ? true : item.streaming !== true,
+    turnInProgress: isAntigravity ? isRunning : false,
+    compacting,
+    hasPendingRequests,
+    editingMessage,
+    editingQueuedMessage,
+    isLastUserMessage: typeof isLastUserMessage === "boolean" ? isLastUserMessage : isUser && editSupported,
+    isLastVisibleTurn,
+    editSupported,
+    forkSupported,
+    ...(typeof rewindSupported === "boolean" ? { rewindSupported } : {}),
+    quoteSupported: pane.capabilities.canQuote,
+    turnId: item.turnId ?? null,
+  };
+
+  return { messageForDescriptor, env };
 }
 
 /**
- * 构建正文非空选区右键菜单（对齐 S6 正文右键 & 6072e9be6:ui/text-context-menu.js）：
- * 仅展示「引用到输入框」+「复制（Ctrl+C / ⌘C）」，不被外层消息级菜单覆写。
+ * 按 6072e9be6 恢复（LP-0110、LP-0412）：旧位置 assets/harness/core/object-capabilities.js:1058-1205 & features/conversation/history-view.js:685-720；
+ * React 生产渲染链路统一经 protocol/messages/message-actions.ts::messageActionState -> core/object-capabilities.js::describeMessageObject
+ * 单源裁决用户/助手/系统消息的复制、引用、编辑、分支、回溯可见态、禁用态与中文禁用原因。
  */
-export function buildBodySelectionMenuItems({
-  container,
-  selection,
-  selectedText,
-  item,
-  threadId,
-  canQuote,
-  onQuoteMessage,
-}: {
-  readonly container: HTMLElement | null;
-  readonly selection: Selection | null;
-  readonly selectedText: string;
-  readonly item: TranscriptItem;
-  readonly threadId: string | null;
-  readonly canQuote: boolean;
-  readonly onQuoteMessage?: (payload: MessageQuoteSelectionPayload) => void;
-}): readonly ContextMenuItem[] {
-  const shortcuts = platformContextShortcuts();
-  const range = selection && selection.rangeCount > 0 ? selection.getRangeAt(0) : null;
-  const richSkillCopy = range ? serializeRichSkillSelection(range) : null;
-  const extractedCandidate = container ? extractSelectionQuoteCandidate(container) : null;
-  const entries: ContextMenuItem[] = [];
+export function resolveConversationMessageActions(input: ResolveConversationMessageActionsInput): ConversationMessageActionCapabilities {
+  const { hasEditHandler = false, hasForkHandler = false, describeMessage = describeMessageObject } = input;
+  const { messageForDescriptor, env } = buildMessageCapabilityArgs(input);
 
-  if (canQuote && onQuoteMessage) {
-    entries.push({
-      id: "quote-to-composer",
-      label: "引用到输入框",
-      icon: <Icon name="quote" size="1em" />,
-      onSelect: () => {
-        const q = extractedCandidate?.quote;
-        onQuoteMessage({
-          message: item,
-          selectedText: q?.text || selectedText,
-          kind: q?.kind ?? "message",
-          role: q?.role ?? item.role,
-          sourcePath: q?.sourcePath,
-          sourceProjectId: q?.sourceProjectId,
-          sourceThreadId: q?.sourceThreadId ?? threadId ?? undefined,
-          lineStart: q?.lineStart,
-          lineEnd: q?.lineEnd,
-          language: q?.language,
-          inMobileFullScreen: extractedCandidate?.inMobileFullScreen,
-        });
-      },
-    });
-  }
+  let capturedDisabledReasons: Readonly<Record<string, string>> = {};
+  let capturedCanQuote = false;
+  let capturedCanRewind = false;
+  const wrappedDescribe: typeof describeMessageObject = (msg, descEnv) => {
+    const desc = describeMessage(msg, descEnv);
+    if (desc?.disabledReasons && typeof desc.disabledReasons === "object") {
+      capturedDisabledReasons = desc.disabledReasons;
+    }
+    capturedCanQuote = Boolean(desc?.canQuote);
+    capturedCanRewind = Boolean(desc?.canRewind);
+    return desc;
+  };
 
-  entries.push({
-    id: "copy-selection",
-    label: "复制",
-    icon: <Icon name="copy" size="1em" />,
-    shortcut: shortcuts.copy,
-    ariaKeyShortcuts: shortcuts.copyAria,
-    onSelect: () => {
-      const notify = (message: string, isError?: boolean) => showToast(message, { variant: isError ? "danger" : "default" });
-      void (richSkillCopy ? copyRichContent(richSkillCopy, { notify }) : copyText(selectedText, { notify }));
-    },
+  const state = messageActionState({
+    item: messageForDescriptor,
+    ...env,
+    describeMessage: wrappedDescribe,
   });
 
-  return entries;
-}
-
-export interface EvaluatedMessageContextMenu {
-  readonly open: true;
-  readonly point: ContextMenuPoint;
-  readonly items: readonly ContextMenuItem[];
-  readonly ariaLabel: string;
-  readonly minWidth?: number;
-  readonly selectedText: string;
-}
-
-/** 评估消息行右键事件：放行图片/视频/文件链接与子菜单，优先匹配正文非空选区菜单，否则打开消息级菜单。 */
-export function evaluateMessageContextMenuEvent({
-  event,
-  container,
-  item,
-  threadId,
-  canQuote,
-  onQuoteMessage,
-  messageMenuItems,
-}: {
-  readonly event: MouseEvent<HTMLElement>;
-  readonly container: HTMLElement | null;
-  readonly item: TranscriptItem;
-  readonly threadId: string | null;
-  readonly canQuote: boolean;
-  readonly onQuoteMessage?: (payload: MessageQuoteSelectionPayload) => void;
-  readonly messageMenuItems: readonly ContextMenuItem[];
-}): EvaluatedMessageContextMenu | null {
-  if (event.defaultPrevented) return null;
-  if (event.target instanceof Element && event.target.closest(NON_MESSAGE_MENU_TARGET_SELECTOR)) {
-    return null;
-  }
-
-  const selection = typeof window !== "undefined" && typeof window.getSelection === "function" ? window.getSelection() : null;
-  const selectedText = readSelectionWithinNode(container);
-  const keyboardTrigger = event.clientX === 0 && event.clientY === 0;
-  const selectionHit = Boolean(selectedText) && (keyboardTrigger || selectionContainsPoint(selection, event.clientX, event.clientY, event.target));
-
-  event.preventDefault();
-  const point = resolveContextMenuAnchorPoint(event.clientX, event.clientY, event.target, container);
-
-  if (selectionHit) {
-    return {
-      open: true,
-      point,
-      items: buildBodySelectionMenuItems({ container, selection, selectedText, item, threadId, canQuote, onQuoteMessage }),
-      ariaLabel: "文本操作",
-      minWidth: COMPACT_CONTEXT_MENU_MIN_WIDTH,
-      selectedText,
-    };
-  }
-
+  const disabledReasons = capturedDisabledReasons;
+  const forkVisible = Boolean(state.canFork) && hasForkHandler;
+  const forkDisabled = forkVisible ? Boolean(state.forkDisabled) : true;
   return {
-    open: true,
-    point,
-    items: messageMenuItems,
-    ariaLabel: "消息操作菜单",
-    minWidth: COMPACT_CONTEXT_MENU_MIN_WIDTH,
-    selectedText,
+    canCopy: Boolean(state.canCopy),
+    copyDisabledReason: disabledReasons.copy ?? "",
+    canQuote: capturedCanQuote,
+    canEdit: Boolean(state.canEdit) && hasEditHandler,
+    canFork: forkVisible && !forkDisabled,
+    forkVisible,
+    forkDisabled,
+    forkDisabledReason: disabledReasons.fork ?? "",
+    canRewind: capturedCanRewind,
+    sentAtMs: typeof state.sentAtMs === "number" && Number.isFinite(state.sentAtMs) ? state.sentAtMs : null,
+    disabledReasons,
   };
-}
-
-export function resolveMarkdownVideoTarget(button: HTMLElement, remoteVideos?: readonly RemoteVideoAssetLike[]): VideoPreviewTarget | null {
-  const posterImg = button.querySelector("img.message-video-poster");
-  const poster = posterImg?.getAttribute("data-remote-media") || posterImg?.getAttribute("src") || "";
-  const matched = (remoteVideos ?? []).find(video => video.poster === poster || (video.url && poster === `${video.url}/poster`));
-  const src = matched?.url || (poster.endsWith("/poster") ? poster.slice(0, -"/poster".length) : "");
-  if (!src) return null;
-  const labelText = button.querySelector(".message-video-name")?.textContent?.trim() || matched?.name || "视频预览";
-  return { src, poster: matched?.poster || poster || undefined, title: labelText };
-}
-
-export function readSelectionWithinNode(container: HTMLElement | null): string {
-  if (!container || typeof window === "undefined" || typeof window.getSelection !== "function") return "";
-  const selection = window.getSelection();
-  if (!selection || selection.isCollapsed || selection.rangeCount === 0) return "";
-  const range = selection.getRangeAt(0);
-  if (!container.contains(range.commonAncestorContainer)) return "";
-  return selection.toString().trim();
-}
-
-function toQuoteModelRef(quote: TopQuoteCard) {
-  return {
-    id: quote.id,
-    kind: quote.kind,
-    text: quote.text,
-    preview: quote.preview,
-    title: quote.title,
-    role: quote.role,
-    path: quote.sourcePath,
-    lineRange: quote.lineRange,
-    lineStart: quote.lineStart,
-    lineEnd: quote.lineEnd,
-    location: quote.location,
-    fileKind: quote.fileKind,
-  };
-}
-
-// 用户要求（quotes/render.js:23 & conversation.css:1674）：
-// 去除所有已发送引用胶囊中的来源/角色信息描述（如“AI 回复”“我的消息”“思考过程”“错误详情”等）：
-// - 带 sourcePath 的文件/Diff/文档/工作区整文件引用保持展示等宽文件名/路径与行号；
-// - 无 sourcePath 的消息/代码引用直接展示单行摘录文本，仅当摘录为空时兜底回退。
-export function resolveStaticQuoteDisplayText(quote: TopQuoteCard): string {
-  const ref = toQuoteModelRef(quote);
-  if (quote.sourcePath) {
-    const short = quotesModelRuntime.quoteShortLabel?.(ref);
-    if (short) return short;
-    const base = quote.sourcePath.split(/[\\/]/).at(-1) || quote.sourcePath;
-    return quote.lineRange ? `${base} ${quote.lineRange}` : base;
-  }
-  const preview = quotesModelRuntime.quotePreviewText?.(ref) || quote.preview || quote.text || "";
-  const singleLine = preview.replace(/\s+/g, " ").trim();
-  return singleLine || "引用内容";
-}
-
-export function resolveQuoteIconMeta(quote: TopQuoteCard): { readonly name: "file" | "terminal" | "alertTriangle" | "quote"; readonly colorClass: string } {
-  if (quote.role === "error") return { name: "alertTriangle", colorClass: "text-danger-text" };
-  if (quote.kind === "diff") return { name: "file", colorClass: "text-warning-text" };
-  if (quote.kind === "file" || quote.kind === "workspaceFile") return { name: "file", colorClass: "text-accent-text" };
-  if (quote.kind === "code") return { name: "terminal", colorClass: "text-accent-text" };
-  return { name: "quote", colorClass: "text-muted" };
-}
-
-export interface UserFileCapsuleEntry {
-  readonly key: string;
-  readonly path: string;
-  readonly name: string;
-  readonly isDir: boolean;
-}
-
-export function collectUserFileCapsules(item: TranscriptItem): readonly UserFileCapsuleEntry[] {
-  const quotedRefs = (item.quotes ?? []).map(toQuoteModelRef);
-  const rawPrompt = String(item.text ?? "");
-  const rawCandidates: Array<{ path: string; name: string; isDir: boolean; isUploadAttachment: boolean }> = [];
-
-  for (const mention of item.fileMentions ?? []) {
-    if (!mention.path) continue;
-    rawCandidates.push({
-      path: mention.path,
-      name: mention.path.split(/[\\/]/).at(-1) || mention.path,
-      isDir: mention.isDir === true,
-      isUploadAttachment: false,
-    });
-  }
-
-  for (const att of item.attachments ?? []) {
-    if (att.kind !== "file" && att.kind !== "folder") continue;
-    rawCandidates.push({
-      path: att.path || att.name,
-      name: att.name || (att.path ? att.path.split(/[\\/]/).at(-1) || att.path : "文件"),
-      isDir: att.kind === "folder",
-      isUploadAttachment: true,
-    });
-  }
-
-  const seen = new Set<string>();
-  const result: UserFileCapsuleEntry[] = [];
-  for (const entry of rawCandidates) {
-    if (!entry.isUploadAttachment) {
-      // 用户拍板 OPT-011（items.js:54,112,116）：工作区原位整文件/目录引用与正文行内 `@path` 芯片不在文件胶囊层重复渲染（上传暂存附件不受影响）
-      if (quotedRefs.length > 0 && quotesModelRuntime.isMentionOwnedByWorkspaceQuotes?.(entry.path, quotedRefs, "")) {
-        continue;
-      }
-      if (rawPrompt && isMentionOwnedByInlineFileMentions(entry.path, rawPrompt, "")) {
-        continue;
-      }
-    }
-    const dedupKey = `${entry.path}\u0000${entry.name}`;
-    if (seen.has(dedupKey)) continue;
-    seen.add(dedupKey);
-    result.push({ key: dedupKey, path: entry.path, name: entry.name, isDir: entry.isDir });
-  }
-  return result;
 }
 
 /**
- * 用户消息第 2 层：文件/文件夹胶囊层（.user-file-attachments，对齐 items.js:59 & conversation.css:846）：
- * - 与第 1 层图片/视频（.user-attachments）物理分离，避免被 80px/50px 图片高度拉高；
- * - 单行横向滚动（flex-nowrap overflow-x-auto），单胶囊保持 32px 紧凑高度且 flex-none 不压缩，
- *   桌面端 max-w 200px、手机 <=760px 收紧至 168px；图标复用 @elves/ui FileIcon 按格式着浅深双色，不设原生 title。
+ * 按 6072e9be6 恢复（LP-0413）：旧位置 assets/harness/core/object-capabilities.js:1315-1395；
+ * 统一委托 buildMessageMenuDescriptors 生成消息动作/菜单描述符（复制、引用消息、编辑、分支到新聊天、回溯到此消息）。
  */
-export function UserFileAttachmentsStrip({
-  files,
-  onOpenFileLink,
-}: {
-  readonly files: readonly UserFileCapsuleEntry[];
-  readonly onOpenFileLink?: (path: string, line?: number | null) => void;
-}) {
-  if (files.length === 0) return null;
-  return (
-    <div
-      data-role="user-file-attachments"
-      className="user-file-attachments flex max-w-full flex-nowrap items-center gap-1.5 overflow-x-auto [scrollbar-width:thin]"
-    >
-      {files.map(entry => {
-        const accessibleLabel = `${entry.isDir ? "文件夹" : "文件"}：${entry.name}`;
-        const content = (
-          <>
-            {/* 对齐 6072e9be6 conversation.css:853：已发送文件胶囊图标固定 16px。 */}
-            <FileIcon path={entry.path} folder={entry.isDir} size={16} />
-            <span className="min-w-0 truncate">{entry.name}</span>
-          </>
-        );
-        const pillClass =
-          "message-file-attachment elves-focus-ring inline-flex min-h-8 max-w-[min(100%,200px)] max-[760px]:max-w-[168px] flex-none items-center gap-1.5 rounded-[16px] border border-line bg-[color-mix(in_srgb,var(--text)_6%,var(--side))] px-2.5 py-[5px] text-[0.85714rem] leading-[20px] text-fg select-none [-webkit-user-select:none]";
-        if (onOpenFileLink && !entry.isDir) {
-          return (
-            <button
-              key={entry.key}
-              type="button"
-              data-role="user-file-capsule"
-              data-file-path={entry.path}
-              aria-label={accessibleLabel}
-              onClick={() => onOpenFileLink(entry.path)}
-              className={cn(pillClass, "cursor-pointer hover:bg-hover")}
-            >
-              {content}
-            </button>
-          );
-        }
-        return (
-          <span key={entry.key} data-role="user-file-capsule" data-file-path={entry.path} aria-label={accessibleLabel} className={pillClass}>
-            {content}
-          </span>
-        );
-      })}
-    </div>
-  );
+export function buildConversationMessageMenuDescriptors(input: BuildConversationMessageMenuInput) {
+  const { messageForDescriptor, env } = buildMessageCapabilityArgs(input);
+  return buildMessageMenuDescriptors(messageForDescriptor, env, input.handlers);
+}
+
+function useMidnightTimestampTick(enabled: boolean): number {
+  const [tickNowMs, setTickNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (!enabled) return;
+    const now = new Date();
+    const nextMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 1, 0);
+    const delayMs = Math.max(1000, nextMidnight.getTime() - now.getTime());
+    const timer = setTimeout(() => setTickNowMs(Date.now()), delayMs);
+    return () => clearTimeout(timer);
+  }, [enabled, tickNowMs]);
+
+  return tickNowMs;
 }
 
 /**
@@ -351,7 +208,7 @@ export function UserFileAttachmentsStrip({
  * - 用户要求相邻图标可见图形净距视觉对齐“图标到日期”的净距（gap:0，按钮宽 26px / 移动 28px，紧邻按钮一侧的 .message-time 留白 7px / 移动 8px）；
  * - 用户要求（UI-003，conversation.css:997,1007）：悬停消息操作栏与回复 ⋯ 按钮仅在悬停、菜单展开或键盘导航态 :focus-visible 下可见，
  *   避免鼠标点完复制/编辑移开后仍因 :focus-within 滞留不消失；触屏始终可见；
- * - 用户要求（message-actions.js:124）：仅通过已结束 Codex 主会话回复下方 ⋯ 菜单提供“分支到新聊天”，侧边/子智能体与 Antigravity 不创建该按钮。
+ * - 用户要求仅通过回复下方 ⋯ 菜单提供“分支到新聊天”（输入区 /fork 已统一移除）；不支持的侧边/子智能体不创建按钮。（LP-0625 按 6072e9be6 恢复）
  */
 export function MessageActionBar({
   item,
@@ -359,6 +216,9 @@ export function MessageActionBar({
   canCopy,
   canEdit,
   canFork,
+  forkDisabled,
+  forkDisabledReason,
+  nowMs,
   onCopy,
   onEdit,
   onFork,
@@ -368,29 +228,72 @@ export function MessageActionBar({
   readonly canCopy: boolean;
   readonly canEdit: boolean;
   readonly canFork: boolean;
+  readonly forkDisabled?: boolean;
+  readonly forkDisabledReason?: string;
+  /** 按 6072e9be6 恢复（LP-0625）：可选当前毫秒时间戳；未传时在本地 0 点自动触发刷新，避免跨日/跨 7 天沿用过期相对时间。 */
+  readonly nowMs?: number;
   readonly onCopy: () => void;
   readonly onEdit?: () => void;
   readonly onFork?: () => void;
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
-  const timestamp = useMemo(() => formatMessageTimestamp(item.createdAtMs), [item.createdAtMs]);
+  const contextCaps = useContext(MessageActionCapabilitiesContext);
+  const effectiveSentAtMs = contextCaps?.sentAtMs ?? item.createdAtMs;
+  const shouldTickMidnight = nowMs === undefined && typeof effectiveSentAtMs === "number" && Number.isFinite(effectiveSentAtMs);
+  const midnightTickNowMs = useMidnightTimestampTick(shouldTickMidnight);
+  const effectiveNowMs = nowMs ?? midnightTickNowMs;
+  // 按 6072e9be6 恢复（LP-0625）：旧位置 assets/harness/features/messages/message-actions.js:76-80；
+  // 将相对时间依赖与当前日期锚点纳入记忆化，确保跨本地 0 点与跨 7 天重绘即时刷新。
+  const timestamp = useMemo(() => formatMessageTimestamp(effectiveSentAtMs, effectiveNowMs), [effectiveSentAtMs, effectiveNowMs]);
 
-  if (!canCopy && !canEdit && !canFork && !timestamp) return null;
+  const effectiveCanCopy = contextCaps ? contextCaps.canCopy : canCopy;
+  const effectiveCanEdit = contextCaps ? contextCaps.canEdit : canEdit;
+  const effectiveForkVisible = contextCaps ? contextCaps.forkVisible : canFork;
+  const effectiveForkDisabled = forkDisabled !== undefined ? forkDisabled : contextCaps ? contextCaps.forkDisabled : false;
+  const effectiveForkDisabledReason = forkDisabledReason ?? contextCaps?.forkDisabledReason ?? "";
 
-  const hasButtons = canCopy || canEdit || canFork;
-  const forkMenuItems: PopoverMenuItem[] = canFork
-    ? [
+  if (!effectiveCanCopy && !effectiveCanEdit && !effectiveForkVisible && !timestamp) return null;
+
+  const hasButtons = effectiveCanCopy || effectiveCanEdit || effectiveForkVisible;
+  // 按 6072e9be6 恢复（LP-0413、LP-0625）：旧位置 assets/harness/core/object-capabilities.js:1366-1377 & features/messages/message-actions.js:124-130；
+  // 助手回复 ⋯ 溢出菜单统一由 buildMessageMenuDescriptors 生成描述符并透传 disabled / disabledReason。
+  const forkMenuItems: PopoverMenuItem[] = effectiveForkVisible
+    ? buildMessageMenuDescriptors(
         {
-          id: "fork-turn",
-          label: "分支到新聊天",
-          // 按 v0.1.3 基线还原（UIP-0149）：助手回复 ⋯ 菜单「分支到新聊天」图标尺寸 13px×13px（外层 .menu-icon 保持 1em 缩放，桌面与手机共用）
-          icon: <Icon name="gitBranch" size="13px" />,
-          onSelect: () => {
+          ...item,
+          type: isUser ? "userMessage" : "agentMessage",
+          turnId: item.turnId ?? "turn-action",
+        },
+        {
+          completed: true,
+          streaming: false,
+          inActivity: false,
+          isSideThread: false,
+          isSubagent: false,
+          forkSupported: true,
+          forkDisabled: effectiveForkDisabled,
+          turnId: item.turnId ?? "turn-action",
+        },
+        {
+          placement: "overflow",
+          onFork: () => {
+            if (effectiveForkDisabled) return;
             setMenuOpen(false);
             onFork?.();
           },
         },
-      ]
+      ).map(desc => ({
+        id: "fork-turn",
+        label: desc.label,
+        // 按 v0.1.3 基线还原（UIP-0149）：助手回复 ⋯ 菜单「分支到新聊天」图标尺寸 13px×13px（外层 .menu-icon 保持 1em 缩放，桌面与手机共用）
+        icon: <Icon name="gitBranch" size="13px" />,
+        disabled: Boolean(desc.disabled),
+        description: desc.disabled ? effectiveForkDisabledReason || desc.disabledReason || undefined : undefined,
+        onSelect: () => {
+          if (desc.disabled) return;
+          desc.action?.();
+        },
+      }))
     : [];
 
   // 用户要求（6072e9be6:conversation.css:4,988-1058）：
@@ -445,7 +348,8 @@ export function MessageActionBar({
           </time>
         ) : null}
 
-        {canCopy ? (
+        {/* 按 6072e9be6 保持（LP-0216 / message-actions.js:109 & 16-ws-binary-media-collapsed.case.mjs:2152）：消息底部纯图标操作按钮须保留 title 与 aria-label。 */}
+        {effectiveCanCopy ? (
           <button
             type="button"
             data-action="copy"
@@ -459,14 +363,14 @@ export function MessageActionBar({
           </button>
         ) : null}
 
-        {canEdit && onEdit ? (
+        {effectiveCanEdit && onEdit ? (
           <button type="button" data-action="edit" title="编辑并再次发送" aria-label="编辑并再次发送" onClick={onEdit} className={actionBtnClass}>
             {/* 对齐 6072e9be6 conversation.css:1006：消息操作栏编辑图标统一 16px。 */}
             <Icon name="edit" size={16} />
           </button>
         ) : null}
 
-        {canFork && onFork ? (
+        {effectiveForkVisible && onFork ? (
           <PopoverMenu
             items={forkMenuItems}
             open={menuOpen}
@@ -480,6 +384,7 @@ export function MessageActionBar({
                 type="button"
                 data-action="more"
                 data-role="message-more-button"
+                data-fork-disabled={effectiveForkDisabled ? "true" : "false"}
                 title="更多操作"
                 aria-label="更多操作"
                 aria-haspopup="menu"

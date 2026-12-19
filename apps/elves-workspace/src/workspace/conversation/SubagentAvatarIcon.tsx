@@ -138,7 +138,7 @@ export function SubagentAvatarIcon({ name, running = false, colorOverride, class
         strokeLinecap="round"
         aria-hidden="true"
         focusable="false"
-        className="block h-full w-full overflow-visible"
+        className={cn("block h-full w-full overflow-visible", running && "animate-[spin_6s_linear_infinite] motion-reduce:animate-none")}
       >
         <SubagentGeometricGlyph variant={variant} />
       </svg>

@@ -84,25 +84,48 @@ export function SidebarRowBadges({ status, badges, includePrimaryStatus = true, 
         </Tooltip>
       ) : null}
 
-      {/* 被外部占用叠加待审批/待回复时，补充轻量等待标记提示（不覆盖最高优先级外部占用锁） */}
-      {status.state === "occupied" && badges.waitingKind ? (
-        <Tooltip content={badges.waitingLabel} side="right">
-          <span
-            data-waiting-overlay={badges.waitingKind}
-            aria-label={badges.waitingLabel}
-            className={cn(
-              "inline-flex h-[18px] shrink-0 items-center rounded-[5px] px-1 text-[length:var(--menu-description-font-size,11px)] font-medium leading-none",
-              badges.waitingKind === "approval" ? "bg-[color-mix(in_srgb,var(--warning)_14%,transparent)] text-warning-text" : "bg-hover text-status-reply",
-            )}
-          >
-            {badges.waitingKind === "approval" ? "待审批" : "待回复"}
-          </span>
-        </Tooltip>
-      ) : null}
-
+      {/* 按 6072e9be6 恢复（LP-0233）：旧位置 docs/product-standards/sessions/workspace-tools-and-side-sessions.md:150；同一位置只显示一种状态，外部占用锁优先于审批/回复与未读，不叠加等待文字胶囊。 */}
       {showPrimaryStatus ? <SessionStatusIndicator status={status} /> : null}
     </span>
   );
+}
+
+export interface RowMenuOpenOptions {
+  readonly restoreFocusOnClose?: boolean;
+  readonly restoreFocusTarget?: HTMLElement | null;
+  readonly focusEdge?: "first" | "last";
+}
+
+export interface RowMenuButtonKeyEventLike {
+  readonly key: string;
+  readonly currentTarget: { readonly getBoundingClientRect: () => { readonly right: number; readonly bottom: number } };
+  readonly preventDefault: () => void;
+  readonly stopPropagation: () => void;
+}
+
+// 按 6072e9be6 恢复（LP-0731）：旧位置 assets/harness/features/sidebar/actions.js:152 & ui/popup.js:1116-1123；
+// 键盘聚焦侧栏行「…」按钮时按 ArrowDown / ArrowUp 展开菜单并聚焦首项或末项，关闭后回焦触发按钮。
+export function handleRowMenuButtonKeyDown(
+  event: RowMenuButtonKeyEventLike,
+  params: {
+    readonly disabled?: boolean;
+    readonly onOpenMenu: (point: ContextMenuPoint, options?: RowMenuOpenOptions) => void;
+  },
+): boolean {
+  if (params.disabled) return false;
+  if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return false;
+  event.preventDefault();
+  event.stopPropagation();
+  const rect = event.currentTarget.getBoundingClientRect();
+  params.onOpenMenu(
+    { x: Math.round(rect.right), y: Math.round(rect.bottom) },
+    {
+      restoreFocusOnClose: true,
+      restoreFocusTarget: event.currentTarget as unknown as HTMLElement,
+      focusEdge: event.key === "ArrowUp" ? "last" : "first",
+    },
+  );
+  return true;
 }
 
 export interface SidebarThreadActionSlotProps {
@@ -114,7 +137,7 @@ export interface SidebarThreadActionSlotProps {
   readonly hideMenuOnTouch?: boolean;
   /** 当前会话行的上下文菜单是否处于展开态 */
   readonly menuOpen?: boolean;
-  readonly onOpenMenu: (point: ContextMenuPoint) => void;
+  readonly onOpenMenu: (point: ContextMenuPoint, options?: RowMenuOpenOptions) => void;
 }
 
 /**
@@ -137,10 +160,7 @@ export function SidebarThreadActionSlot({
   const canSwapWithMenu = !disabled && !hideMenuOnTouch;
   const menuLabel = `${titleText} 的会话菜单`;
   const hasSecondaryBadges =
-    badges.backgroundTaskCount > 0 ||
-    badges.scheduledMessageCount > 0 ||
-    (badges.deletionState !== null && badges.deletionLabel.length > 0) ||
-    (status.state === "occupied" && Boolean(badges.waitingKind));
+    badges.backgroundTaskCount > 0 || badges.scheduledMessageCount > 0 || (badges.deletionState !== null && badges.deletionLabel.length > 0);
 
   return (
     <div className="flex shrink-0 items-center">
@@ -175,7 +195,10 @@ export function SidebarThreadActionSlot({
             event.stopPropagation();
             if (disabled) return;
             const rect = event.currentTarget.getBoundingClientRect();
-            onOpenMenu({ x: Math.round(rect.right), y: Math.round(rect.bottom) });
+            onOpenMenu({ x: Math.round(rect.right), y: Math.round(rect.bottom) }, { restoreFocusOnClose: true, restoreFocusTarget: event.currentTarget });
+          }}
+          onKeyDown={event => {
+            handleRowMenuButtonKeyDown(event, { disabled, onOpenMenu });
           }}
           className={cn(
             // 按 v0.1.3 基线还原（UIP-0072 / UIP-0073 / UIP-0075，tokens.css:142 & layout.css:273）：会话行“…”按钮改用主前景色 text-fg（深色 rgb(212, 212, 212)、浅色 rgb(26, 28, 31)）、悬停保持透明无灰底，

@@ -10,6 +10,7 @@
 import {
   WORKSPACE_READER_SELECTOR,
   dismissOverlaysOutside,
+  dismissUnfocusedOverlays,
   eventPathNodes,
   handleOverlayEscape,
   pathMatchesSelector,
@@ -21,6 +22,9 @@ import { relatedSessionView, sideCreationView } from "./session/related-state";
 import { $ } from "./ui/host-hooks";
 
 export const BASE_OUTSIDE_DISMISS_OVERLAY_KINDS = ["popup", "datetime", "tooltip", "model-menu"] as const;
+// 按 6072e9be6 恢复（LP-0032）：旧位置 assets/harness/features/global-input.js:51,54-57,120-124
+export const POINTERDOWN_EXTRA_DISMISS_OVERLAY_KINDS = ["skill-menu", "file-mention-menu"] as const;
+export const MODEL_MENU_FOCUS_SELECTOR = ".model-button,.model-settings";
 
 export function syncFocusedPaneAndDismissOutsideOverlays(event: any, extraKinds: readonly string[] = []): void {
   const targetPane = resolvePaneFromEvent(event);
@@ -29,6 +33,20 @@ export function syncFocusedPaneAndDismissOutsideOverlays(event: any, extraKinds:
     Array.isArray(extraKinds) && extraKinds.length ? [...BASE_OUTSIDE_DISMISS_OVERLAY_KINDS, ...extraKinds] : [...BASE_OUTSIDE_DISMISS_OVERLAY_KINDS];
   dismissOverlaysOutside(event, { kinds });
   dismissOverlaysOutside(event, { kinds: ["quote-preview"] });
+}
+
+export function shouldCheckModelMenuFocusOnFocusOut(event: { readonly target?: any; readonly relatedTarget?: any } | null | undefined): boolean {
+  return Boolean(event?.target?.closest?.(MODEL_MENU_FOCUS_SELECTOR) && !event?.relatedTarget?.closest?.(MODEL_MENU_FOCUS_SELECTOR));
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0032）：旧位置 assets/harness/features/global-input.js:54-57,120-124。
+ * 窗口失焦或焦点离开模型菜单区域时，在微任务中仅收起失焦的 model-menu，不误关常驻或非模型浮层。
+ */
+export function checkModelMenuFocus(options?: Parameters<typeof dismissUnfocusedOverlays>[0]): void {
+  queueMicrotask(() => {
+    dismissUnfocusedOverlays({ ...options, kinds: ["model-menu"] });
+  });
 }
 
 export interface EscapeArbitrationHooks {

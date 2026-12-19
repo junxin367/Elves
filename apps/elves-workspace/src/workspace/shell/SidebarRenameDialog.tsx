@@ -12,9 +12,11 @@ export interface SidebarRenameDialogProps {
   readonly deletionLocked?: boolean;
   /** 是否允许展示「重新生成标题 / 恢复自动命名」入口（对齐 actions.js:671） */
   readonly canAutoName?: boolean;
+  /** 按 6072e9be6 恢复（LP-0732）：旧位置 assets/harness/features/sidebar/actions.js:622-624；授权 scope 变化时自动取消并关闭弹窗。 */
+  readonly authScope?: string;
   readonly onOpenChange: (open: boolean) => void;
-  readonly onSubmitRename: (thread: SidebarThreadEntry, nextTitle: string) => void | Promise<void>;
-  readonly onAutoName?: (thread: SidebarThreadEntry, mode: ThreadAutoNamingMode) => void | Promise<void>;
+  readonly onSubmitRename: (thread: SidebarThreadEntry, nextTitle: string) => void | boolean | Promise<void | boolean>;
+  readonly onAutoName?: (thread: SidebarThreadEntry, mode: ThreadAutoNamingMode) => void | boolean | Promise<void | boolean>;
 }
 
 /**
@@ -30,6 +32,7 @@ export function SidebarRenameDialog({
   online = true,
   deletionLocked = false,
   canAutoName = false,
+  authScope,
   onOpenChange,
   onSubmitRename,
   onAutoName,
@@ -39,6 +42,9 @@ export function SidebarRenameDialog({
   const formId = useId();
   const inputRef = useRef<HTMLInputElement | null>(null);
   const mountedRef = useRef(true);
+  const openScopeRef = useRef<string | undefined>(undefined);
+  const liveScopeRef = useRef<string | undefined>(authScope);
+  liveScopeRef.current = authScope;
 
   const [value, setValue] = useState("");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -52,7 +58,11 @@ export function SidebarRenameDialog({
   }, []);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      openScopeRef.current = undefined;
+      return;
+    }
+    openScopeRef.current = authScope;
     setValue(thread?.title ?? "");
     setErrorMessage(null);
     setSaving(false);
@@ -62,6 +72,15 @@ export function SidebarRenameDialog({
     });
     return () => cancelAnimationFrame(frame);
   }, [open, thread?.id, thread?.title]);
+
+  // 按 6072e9be6 恢复（LP-0732）：旧位置 assets/harness/features/sidebar/actions.js:682-685,757-760；
+  // 授权 scope 在弹窗打开期间发生切换时立即取消并关闭重命名弹窗。
+  useEffect(() => {
+    if (!open || openScopeRef.current === undefined || authScope === openScopeRef.current) return;
+    setSaving(false);
+    setErrorMessage(null);
+    onOpenChange(false);
+  }, [authScope, onOpenChange, open]);
 
   const controlsDisabled = saving || readOnly || !online || deletionLocked;
   const showAutoNameRow = Boolean(canAutoName && onAutoName && thread);
@@ -92,15 +111,21 @@ export function SidebarRenameDialog({
       return;
     }
 
+    const submitScope = liveScopeRef.current;
     setSaving(true);
     setErrorMessage(null);
     try {
-      await onSubmitRename(thread, validation.trimmed);
-      if (mountedRef.current) {
+      const outcome = await onSubmitRename(thread, validation.trimmed);
+      if (!mountedRef.current) return;
+      if (submitScope !== liveScopeRef.current) {
+        onOpenChange(false);
+        return;
+      }
+      if (outcome !== false) {
         onOpenChange(false);
       }
     } catch (error) {
-      if (mountedRef.current) {
+      if (mountedRef.current && submitScope === liveScopeRef.current) {
         const message = error instanceof Error && error.message ? error.message : "重命名失败，请重试。";
         setErrorMessage(message);
         inputRef.current?.focus();
@@ -114,15 +139,21 @@ export function SidebarRenameDialog({
 
   const handleAutoName = async (mode: ThreadAutoNamingMode) => {
     if (controlsDisabled || !thread || !onAutoName) return;
+    const submitScope = liveScopeRef.current;
     setSaving(true);
     setErrorMessage(null);
     try {
-      await onAutoName(thread, mode);
-      if (mountedRef.current) {
+      const outcome = await onAutoName(thread, mode);
+      if (!mountedRef.current) return;
+      if (submitScope !== liveScopeRef.current) {
+        onOpenChange(false);
+        return;
+      }
+      if (outcome !== false) {
         onOpenChange(false);
       }
     } catch (error) {
-      if (mountedRef.current) {
+      if (mountedRef.current && submitScope === liveScopeRef.current) {
         const message = error instanceof Error && error.message ? error.message : "命名请求尚未确认，请稍后核对。";
         setErrorMessage(message);
       }

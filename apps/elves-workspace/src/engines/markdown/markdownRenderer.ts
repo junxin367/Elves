@@ -23,12 +23,16 @@ export interface SkillDescriptorLike {
 }
 
 export interface InlineQuoteInputLike {
+  readonly id?: string;
   readonly placement?: string;
   readonly promptRange?: readonly [number, number];
   readonly kind?: string;
   readonly role?: string;
   readonly preview?: string;
   readonly text?: string;
+  readonly sourceMessageId?: string;
+  readonly sourceThreadId?: string;
+  readonly language?: string;
 }
 
 export interface InlineQuoteSlot {

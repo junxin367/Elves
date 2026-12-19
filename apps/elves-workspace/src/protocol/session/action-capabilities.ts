@@ -1,29 +1,44 @@
 // 会话动作能力：已发送消息能否编辑、Claude 原生命令是否可用；依赖关联会话视图与模型目录，因此不放在 capabilities.js。
 
 import { readMainSessionState } from "../core/pane-registry";
-import { modelContextKey } from "../composer/model-catalog";
+import { modelContextKey, readModelCatalogForInstance } from "../composer/model-catalog";
 import { modelDefaults, modelsScope } from "../composer/options-state";
 import { readSkillCatalogRecordForContext } from "../composer/skill-context";
 import { antigravityThreadId, claudeThreadId, threadReadOnly } from "./capabilities";
 import { relatedViewForThread } from "./related";
 
+// 按 6072e9be6 恢复（LP-0061）：旧位置 scripts/harness-ui-state/04-permissions-composer-theme.case.mjs:7068-7140；
+// 严格按当前实例上下文读取 Claude 原生命令能力目录，禁止跨实例目录覆盖或旧 print 会话借用。
+function resolveClaudeNativeCapabilities(context: any = null): any {
+  if (context?.nativeCapabilities && typeof context.nativeCapabilities === "object") {
+    return context.nativeCapabilities;
+  }
+  const explicitInstanceId: string = typeof context?.instanceId === "string" ? context.instanceId.trim() : "";
+  const contextKey: any = explicitInstanceId ? (explicitInstanceId === "codex:local" ? "codex" : explicitInstanceId) : modelContextKey();
+  if (modelsScope === contextKey) {
+    return modelDefaults.nativeCapabilities ?? null;
+  }
+  if (explicitInstanceId) {
+    return readModelCatalogForInstance(explicitInstanceId)?.defaults?.nativeCapabilities ?? null;
+  }
+  return null;
+}
+
 export function claudeCommandSupported(name?: any, context: any = null): any {
   const mainState: any = context ? null : readMainSessionState();
   const creating: any = context ? context.creating === true : mainState.creating;
   const thread: any = context ? context.thread : mainState.thread;
-  // 原生命令只接入共享 CLI 会话，旧 print 会话不能借用实例目录的能力开放入口。
+  // 原生命令只接入共享 CLI 会话，旧 print 会话不能借用实例目录的能力开放入口。（LP-0061 按 6072e9be6 恢复）
   if (!creating && thread?.capabilities?.queue !== true) return false;
-  const contextKey: any = context?.instanceId ? (context.instanceId === "codex:local" ? "codex" : context.instanceId) : modelContextKey();
-  const catalog: any = modelsScope === contextKey ? modelDefaults.nativeCapabilities : null;
+  const catalog: any = resolveClaudeNativeCapabilities(context);
   return typeof catalog?.[name] === "boolean" ? catalog[name] : !creating && thread?.capabilities?.[name === "goal" ? "goalComposer" : name] === true;
 }
 // 新建会话三端均不可执行压缩，统一在 + 与 / 菜单稳定展示禁用态“压缩”（与“定时发送”一致）；
-// 仅在当前 Claude 实例目录已明确返回 compact === false 时隐藏，避免目录加载前后菜单跳动。
+// 仅在当前 Claude 实例目录已明确返回 compact === false 时隐藏，避免目录加载前后菜单跳动。（LP-0061 按 6072e9be6 恢复）
 export function claudeCompactMenuVisible(context: any = null): any {
   const creating: any = context ? context.creating === true : readMainSessionState().creating;
   if (creating) {
-    const contextKey: any = context?.instanceId ? (context.instanceId === "codex:local" ? "codex" : context.instanceId) : modelContextKey();
-    const catalog: any = modelsScope === contextKey ? modelDefaults.nativeCapabilities : null;
+    const catalog: any = resolveClaudeNativeCapabilities(context);
     return catalog?.compact !== false;
   }
   return claudeCommandSupported("compact", context);

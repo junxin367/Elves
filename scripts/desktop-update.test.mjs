@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import test, { after } from "node:test";
 import "./harness-test-safety.mjs";
 import { createModalTestDom } from "./extension-settings-test-helper.mjs";
-import { importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
+import { REPO_ROOT, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
+const desktopUpdateMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/shell/desktopUpdateModel.ts");
 const {
   UPDATE_RING_CIRCUMFERENCE,
   computeRingDashOffset,
@@ -14,7 +17,7 @@ const {
   isSameVersionPatchUpdate,
   mountDesktopUpdateControl,
   shouldShowDesktopUpdateButton,
-} = await importWorkspaceModule("apps/elves-workspace/src/workspace/shell/desktopUpdateModel.ts");
+} = desktopUpdateMod;
 
 function matchesSimpleSelector(node, selector) {
   if (!node || typeof node !== "object") return false;
@@ -360,4 +363,311 @@ test("迟到的初始 getUpdateState 不覆盖已先到的实时事件，且按 
   } finally {
     env.restore();
   }
+});
+
+let sharedSsrServer = null;
+async function getDesktopUpdateSsrServer() {
+  if (!sharedSsrServer) {
+    const { createServer } = await import("vite");
+    sharedSsrServer = await createServer({
+      configFile: path.join(REPO_ROOT, "apps/elves-workspace/vite.config.ts"),
+      root: path.join(REPO_ROOT, "apps/elves-workspace"),
+      server: { middlewareMode: true, ws: false },
+      appType: "custom",
+      logLevel: "error",
+    });
+  }
+  return sharedSsrServer;
+}
+
+after(async () => {
+  if (sharedSsrServer) {
+    await sharedSsrServer.close();
+    sharedSsrServer = null;
+  }
+});
+
+// LP-0593（旧用例对照：ref/scripts/desktop-update.test.mjs:77,260 & ref/assets/harness/features/desktop-update.js:262-368）
+test("[LP-0593] 生产桌面更新控制器统一处理 initialFetch/stateSeq/checking 拦截与 triggerAction 返回快照错误通知", async () => {
+  assert.equal(typeof desktopUpdateMod.canTriggerDesktopUpdateAction, "function", "desktopUpdateModel 须导出 canTriggerDesktopUpdateAction");
+  assert.equal(typeof desktopUpdateMod.createDesktopUpdateController, "function", "desktopUpdateModel 须导出 createDesktopUpdateController");
+
+  // 1) checking / downloading / verifying / launching 均拦截点击；available / ready / error / idle 允许触发
+  for (const busyStatus of ["checking", "downloading", "verifying", "launching"]) {
+    assert.equal(desktopUpdateMod.canTriggerDesktopUpdateAction({ status: busyStatus }), false, `${busyStatus} 态不得触发更新动作`);
+  }
+  for (const actionableStatus of ["available", "ready", "error", "idle"]) {
+    assert.equal(desktopUpdateMod.canTriggerDesktopUpdateAction({ status: actionableStatus }), true, `${actionableStatus} 态应允许触发更新动作`);
+  }
+
+  // 2) 迟到 initialFetch 不覆盖实时状态，乱序旧 stateSeq 被丢弃，triggerAction 返回快照经 applySnapshot 处理错误提示
+  const snapshots = [];
+  const notices = [];
+  let resolveInitial;
+  let triggerCalls = 0;
+  let nextTriggerResult = null;
+  let triggerError = null;
+  let subscribedListener = null;
+  const controller = desktopUpdateMod.createDesktopUpdateController({
+    bridge: {
+      getState: () =>
+        new Promise(resolve => {
+          resolveInitial = resolve;
+        }),
+      triggerAction: async () => {
+        triggerCalls += 1;
+        if (triggerError) throw triggerError;
+        return nextTriggerResult;
+      },
+      subscribe: listener => {
+        subscribedListener = listener;
+        return () => {
+          subscribedListener = null;
+        };
+      },
+    },
+    onSnapshot: snap => snapshots.push(snap),
+    onNotice: (msg, isError) => notices.push({ msg, isError }),
+    targetWindow: null,
+  });
+
+  try {
+    // 实时事件先于初始 getState 到达（stateSeq=3, available）
+    subscribedListener?.({ stateSeq: 3, status: "available", currentVersion: "0.1.0", latestVersion: "0.2.0", noticeSeq: 1 });
+    assert.equal(controller.getSnapshot().status, "available");
+
+    // 迟到的初始 getState 返回（stateSeq=0, idle）：不得回退覆盖实时事件
+    resolveInitial({ stateSeq: 0, status: "idle", currentVersion: "0.1.0", noticeSeq: 0 });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(controller.getSnapshot().status, "available", "迟到初始 getState 不得覆盖已先到的实时状态");
+
+    // 乱序更旧 stateSeq=2 被忽略
+    subscribedListener?.({ stateSeq: 2, status: "idle", currentVersion: "0.1.0", noticeSeq: 0 });
+    assert.equal(controller.getSnapshot().status, "available", "乱序更旧 stateSeq 必须丢弃");
+
+    // checking / downloading / verifying / launching 状态下 triggerAction 均被拦截
+    for (const [idx, busyStatus] of ["checking", "downloading", "verifying", "launching"].entries()) {
+      subscribedListener?.({ stateSeq: 4 + idx, status: busyStatus, currentVersion: "0.1.0", latestVersion: "0.2.0", noticeSeq: 1 });
+      await controller.triggerAction();
+    }
+    assert.equal(triggerCalls, 0, "checking/downloading/verifying/launching 均不得调用 bridge.triggerAction");
+    assert.equal(notices.length, 0);
+
+    // available 状态点击触发：bridge 返回带 noticeIsError=true 的快照，必须经 applySnapshot 弹出错误通知
+    subscribedListener?.({ stateSeq: 8, status: "available", currentVersion: "0.1.0", latestVersion: "0.2.0", noticeSeq: 1 });
+    nextTriggerResult = {
+      stateSeq: 9,
+      status: "error",
+      visibleOnError: true,
+      error: "校验失败",
+      noticeSeq: 2,
+      noticeMessage: "安装包校验失败：SHA256 不匹配",
+      noticeIsError: true,
+    };
+    await controller.triggerAction();
+    assert.equal(triggerCalls, 1);
+    assert.equal(controller.getSnapshot().status, "error");
+    assert.deepEqual(notices, [{ msg: "安装包校验失败：SHA256 不匹配", isError: true }]);
+
+    // error 状态重试点击：返回正常态 noticeIsError=false 不弹正常轻提示
+    nextTriggerResult = {
+      stateSeq: 10,
+      status: "downloading",
+      latestVersion: "0.2.0",
+      progressPercent: 12,
+      noticeSeq: 3,
+      noticeMessage: "开始下载新版本",
+      noticeIsError: false,
+    };
+    await controller.triggerAction();
+    assert.equal(triggerCalls, 2);
+    assert.equal(controller.getSnapshot().status, "downloading");
+    assert.equal(notices.length, 1, "正常态 noticeIsError=false 不得弹出轻提示");
+
+    // ready 状态触发抛空异常时提示默认错误文案
+    subscribedListener?.({ stateSeq: 11, status: "ready", latestVersion: "0.2.0", noticeSeq: 3 });
+    triggerError = new Error("");
+    await controller.triggerAction();
+    assert.equal(triggerCalls, 3);
+    assert.equal(notices.length, 2);
+    assert.deepEqual(notices[1], { msg: "更新操作失败，请稍后重试", isError: true });
+    assert.ok(snapshots.length >= 4);
+  } finally {
+    controller.dispose();
+  }
+
+  // 3) 校验生产 React 组件（MainNavigation.tsx）与运行时（useWorkspaceRuntime.ts）已接入单源控制器与 checking 拦截
+  const navSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/MainNavigation.tsx"), "utf8");
+  const runtimeSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"), "utf8");
+  assert.match(navSrc, /canTriggerDesktopUpdateAction\s*\(\s*snapshot\s*\)/, "MainNavigation.tsx 必须复用 canTriggerDesktopUpdateAction 拦截 checking 等忙态");
+  assert.match(runtimeSrc, /createDesktopUpdateController\s*\(/, "useWorkspaceRuntime.ts 必须经 createDesktopUpdateController 单源管理更新状态与通知");
+  assert.doesNotMatch(
+    runtimeSrc,
+    /triggerDesktopUpdate\s*:\s*async[\s\S]{0,160}setDesktopUpdate\s*\(\s*next\s*\)/,
+    "triggerDesktopUpdate 不得绕过 applySnapshot 直接 setDesktopUpdate(next)",
+  );
+
+  // 4) 平台分支核验：仅 desktop 主窗口挂载更新按钮，web / pwa / android / 独立会话窗口均不挂载
+  const server = await getDesktopUpdateSsrServer();
+  const [ReactMod, { renderToStaticMarkup }, { MainNavigation }, { TooltipProvider }] = await Promise.all([
+    import("react"),
+    import("react-dom/server"),
+    server.ssrLoadModule("/src/workspace/shell/MainNavigation.tsx"),
+    server.ssrLoadModule("@elves/ui"),
+  ]);
+  const React = ReactMod.default;
+  const renderNav = props =>
+    renderToStaticMarkup(
+      React.createElement(
+        TooltipProvider,
+        null,
+        React.createElement(MainNavigation, {
+          activeRoute: "sessions",
+          onSelectRoute: () => {},
+          desktopUpdate: { status: "available", currentVersion: "0.1.0", latestVersion: "0.2.0" },
+          autoSwitchMobile: false,
+          ...props,
+        }),
+      ),
+    );
+  assert.ok(renderNav({ platform: "desktop", isSessionWindow: false }).includes('id="desktop-update-button"'), "桌面主窗口须挂载更新按钮");
+  assert.equal(renderNav({ platform: "desktop", isSessionWindow: true }).includes('id="desktop-update-button"'), false, "独立会话窗口不得挂载更新按钮");
+  for (const nonDesktop of ["web", "pwa", "android"]) {
+    assert.equal(renderNav({ platform: nonDesktop }).includes('id="desktop-update-button"'), false, `${nonDesktop} 端不得挂载桌面更新按钮`);
+  }
+});
+
+// LP-0593 C1b-0082（旧位置：ref/assets/harness/features/conversation/user-message-nav.js:11,14,786）
+test("[LP-0593] UserMessageNavRail 未显式传 onNotice 时默认回落全局 protocolNotice，ConversationPane 透传含 protocolNotice 兜底", async () => {
+  const server = await getDesktopUpdateSsrServer();
+  const [navMod, hooksMod] = await Promise.all([
+    server.ssrLoadModule("/src/workspace/conversation/UserMessageNavRail.tsx"),
+    server.ssrLoadModule("/src/protocol/ui/host-hooks.ts"),
+  ]);
+  const notices = [];
+  hooksMod.registerProtocolUiHooks({
+    notice: (msg, isError) => notices.push({ msg, isError: Boolean(isError) }),
+  });
+  try {
+    const entry = {
+      id: "turn-remote-1",
+      ordinal: 1,
+      messageId: "msg-remote-1",
+      turnId: "turn-remote-1",
+      turnSeq: 1,
+      userPreview: "远端历史消息",
+      replyPreview: "",
+      loaded: false,
+      bookmarkKey: "turn-remote-1",
+    };
+    const ac = new AbortController();
+
+    // 1) 未传 onNotice 且不支持远端跳转 -> 回落全局 protocolNotice
+    const r1 = await navMod.runRemoteNavEntryJump({ entry, signal: ac.signal });
+    assert.equal(r1.ok, false);
+    assert.deepEqual(notices[0], { msg: "当前会话暂不支持加载该轮历史消息", isError: true });
+
+    // 2) 未传 onNotice 且目标已删除 -> 回落全局 protocolNotice
+    const r2 = await navMod.runRemoteNavEntryJump({
+      entry,
+      signal: ac.signal,
+      onJumpToRemoteTurn: async () => ({ ok: true, found: false }),
+    });
+    assert.equal(r2.ok, false);
+    assert.deepEqual(notices[1], { msg: "目标消息已被删除或回退，无法定位", isError: true });
+
+    // 3) 未传 onNotice 且跳转抛错 -> 回落全局 protocolNotice
+    const r3 = await navMod.runRemoteNavEntryJump({
+      entry,
+      signal: ac.signal,
+      onJumpToRemoteTurn: async () => {
+        throw new Error("网络断开");
+      },
+    });
+    assert.equal(r3.ok, false);
+    assert.equal(notices.length, 3);
+    assert.equal(notices[2].isError, true);
+    assert.match(notices[2].msg, /网络断开|定位目标历史消息失败/);
+  } finally {
+    hooksMod.registerProtocolUiHooks({ notice: undefined });
+  }
+
+  const paneSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPane.tsx"), "utf8");
+  assert.match(
+    paneSrc,
+    /<UserMessageNavRail[\s\S]*?onNotice=\{props\.onNavNotice \?\? props\.onQuoteNotice \?\? protocolNotice\}/,
+    "ConversationPane 必须向 UserMessageNavRail 透传含 protocolNotice 兜底的 onNotice",
+  );
+});
+
+// 回归 ①：useWorkspaceRuntime.ts 冷启动 sharedSettings snapshot.ready === false 不得将默认 Codex 实例判为 enabled: false
+test("[回归] useWorkspaceRuntime 冷启动 sharedSettings.ready === false 时保留默认 Codex 实例且不自动开启 AGY", async () => {
+  const server = await getDesktopUpdateSsrServer();
+  const runtimeMod = await server.ssrLoadModule("/src/workspace/runtime/useWorkspaceRuntime.ts");
+  assert.equal(typeof runtimeMod.projectCatalogInstances, "function", "useWorkspaceRuntime 须导出 projectCatalogInstances");
+
+  const catalog = [
+    {
+      id: "codex:local",
+      backend: "codex",
+      label: "Codex 本机",
+      ready: true,
+      installed: true,
+      legacyDefault: true,
+      distribution: "",
+      connectionMode: "account",
+    },
+    {
+      id: "claude:local",
+      backend: "claude",
+      label: "Claude 本机",
+      ready: true,
+      installed: true,
+      legacyDefault: false,
+      distribution: "",
+      connectionMode: "account",
+    },
+    {
+      id: "antigravity:local",
+      backend: "antigravity",
+      label: "Antigravity 本机",
+      ready: true,
+      installed: true,
+      legacyDefault: false,
+      distribution: "",
+      connectionMode: "account",
+    },
+  ];
+
+  // 1) 冷启动 sharedSettings.ready === false：Codex legacyDefault 保持启用，AGY / Claude 不自动启用
+  const cold = runtimeMod.projectCatalogInstances(catalog, { ready: false, settings: {} });
+  assert.deepEqual(
+    cold.map(item => [item.id, item.enabled]),
+    [
+      ["codex:local", true],
+      ["claude:local", false],
+      ["antigravity:local", false],
+    ],
+  );
+
+  // 2) 只安装 AGY 且 sharedSettings.ready === false：AGY 仍默认关闭，绝不自动开启检测到的 AGY
+  const agyOnly = runtimeMod.projectCatalogInstances([catalog[2]], { ready: false, settings: {} });
+  assert.deepEqual(
+    agyOnly.map(item => [item.id, item.enabled]),
+    [["antigravity:local", false]],
+  );
+
+  // 3) sharedSettings.ready === true：严格按服务端 sessionInstances 偏好裁决
+  const hydrated = runtimeMod.projectCatalogInstances(catalog, {
+    ready: true,
+    settings: { sessionInstances: { "codex:local": false, "antigravity:local": true } },
+  });
+  assert.deepEqual(
+    hydrated.map(item => [item.id, item.enabled]),
+    [
+      ["codex:local", false],
+      ["claude:local", false],
+      ["antigravity:local", true],
+    ],
+  );
 });

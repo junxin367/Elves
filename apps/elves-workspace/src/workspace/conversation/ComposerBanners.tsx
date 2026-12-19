@@ -1,6 +1,62 @@
 import { Button, ConfirmDialog, Icon, Select, type SelectOption, Spinner, cn } from "@elves/ui";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { buildWorkspaceProjectOptions } from "../../protocol/composer/creation-state";
+import { getMainConversationPane } from "../../protocol/core/pane-registry";
+import { getNativeConnectionVersion } from "../../protocol/core/state";
+import { isElvesClient } from "../../protocol/ui/host-hooks";
+import {
+  CLAUDE_GIVE_UP_DELAY_MS,
+  canRestoreFailedRecovery,
+  describeFailedRecoveryBanner,
+  resolvePendingReceiptBannerView,
+  shouldResetSlashSuppressionForOptimization,
+} from "../runtime/composerController";
+import { type ClaudeGoalNoticeBannerModel, isClaudeGoalNoticeExpanded, setClaudeGoalNoticeExpanded } from "../workspaceViewProjectors";
+import { ComposerHoverTooltip } from "./ComposerToolbarMenus";
 import type { ConversationBackend, TranscriptItem } from "./conversationCoreModel";
+
+export { canRestoreFailedRecovery, describeFailedRecoveryBanner, shouldResetSlashSuppressionForOptimization };
+
+export interface PromptEditorApprovalElement {
+  isConnected?: boolean;
+  disabled?: boolean;
+  scrollTop?: number;
+  scrollHeight?: number;
+  style?: { height: string; overflowY: string };
+  closest?: (selector: string) => unknown;
+  focus?: (options?: { preventScroll?: boolean }) => void;
+  blur?: () => void;
+  _approvalBlurring?: boolean;
+  _authorizedEditFocusAt?: number;
+  _approvalTransitioning?: boolean;
+}
+
+// 审批/问答状态机主动移出编辑器焦点时统一调用此入口（LP-0241 按 6072e9be6 恢复）：
+// 标记程序性失焦，防止 page-lifecycle 监听把审批踢焦误记为后台焦点快照并在切回窗口后抢焦/误压扁卡片。
+export function blurPromptForApproval(
+  prompt: PromptEditorApprovalElement | null | undefined,
+  doc: { activeElement?: unknown } | null = typeof document !== "undefined" ? document : null,
+): boolean {
+  if (!prompt || (doc && doc.activeElement !== prompt)) return false;
+  prompt._approvalBlurring = true;
+  try {
+    prompt.blur?.();
+  } finally {
+    prompt._approvalBlurring = false;
+  }
+  return true;
+}
+
+// 按 6072e9be6 恢复（LP-0241）：旧位置 assets/harness/features/composer/composer-approval-focus.js:324-328
+export function isUserInitiatedCompactFocus(params: {
+  readonly nowMs?: number;
+  readonly recentFormPointerAt?: number;
+  readonly authorizedEditFocusAt?: number;
+  readonly inputModality?: string | null;
+}): boolean {
+  const now = params.nowMs ?? Date.now();
+  return now - (params.recentFormPointerAt ?? 0) <= 250 || now - (params.authorizedEditFocusAt ?? 0) <= 250 || params.inputModality === "keyboard";
+}
 
 /* ---------- 1. 新建会话项目与环境选择条（N-01 ~ N-05，与 .composer 顶部 1px 无缝阶梯叠合） ---------- */
 
@@ -8,6 +64,53 @@ export interface NewChatProjectOption {
   readonly id: string;
   readonly name: string;
   readonly path?: string;
+  readonly cwd?: string;
+  readonly roots?: readonly string[];
+  readonly synthetic?: boolean;
+}
+
+// 用户要求项目搜索按数量自动显示；PC 在打开时有搜索框才直接聚焦，少量选项与触屏继续聚焦选项。（LP-0467 按 6072e9be6 恢复）
+export function shouldFocusProjectSearchOnOpen(): boolean {
+  const isAndroid =
+    typeof globalThis !== "undefined" && typeof (globalThis as { ElvesAndroid?: { postMessage?: unknown } }).ElvesAndroid?.postMessage === "function";
+  if (isAndroid) return false;
+  if (isElvesClient()) return true;
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
+  return window.matchMedia("(hover: hover) and (pointer: fine)").matches;
+}
+
+// 按 6072e9be6 恢复（LP-0490）：旧位置 assets/harness/features/composer/creation-state.js:31-63
+// 统一复用 protocol/composer/creation-state.ts::buildWorkspaceProjectOptions，过滤无效与 synthetic 历史工作目录、空名称兜底 project.id、重名按 roots/cwd 生成副标题并支持已保存项目回退。
+export function buildNewChatProjectSelectOptions(
+  projects: readonly (NewChatProjectOption | null | undefined)[],
+  selectedProjectId: string | null = null,
+): SelectOption<string>[] {
+  const normalized = Array.isArray(projects) ? projects.map(project => (project ? { ...project, cwd: project.cwd ?? project.path } : project)) : [];
+  const rawOptions = buildWorkspaceProjectOptions(normalized, {
+    nonePosition: "footer",
+    selectedId: selectedProjectId ?? "",
+  }) as Array<{
+    readonly value: string;
+    readonly label: string;
+    readonly description?: string;
+    readonly searchLabelOnly?: boolean;
+    readonly icon?: string;
+    readonly footer?: boolean;
+    readonly header?: boolean;
+  }>;
+  return rawOptions.map(opt => {
+    const isPinnedEdge = Boolean(opt.footer || opt.header);
+    return {
+      value: opt.value || NO_PROJECT_OPTION_VALUE,
+      label: opt.label,
+      // 对齐 6072e9be6 shared-ui.css:422 & conversation.css:443：菜单项图标 1em 随菜单字号缩放，项目图标用 muted。
+      icon: opt.icon === "close" ? <Icon name="close" size="1em" className="text-muted" /> : <Icon name="folder" size="1em" className="text-muted" />,
+      description: opt.description || undefined,
+      searchLabelOnly: opt.searchLabelOnly === true ? true : undefined,
+      pinned: opt.footer ? "footer" : opt.header ? "header" : undefined,
+      excludeFromSearchThreshold: isPinnedEdge ? true : undefined,
+    };
+  });
 }
 
 export interface NewChatInstanceOption {
@@ -56,38 +159,8 @@ export function NewChatCreationBar({
   disabled = false,
   className,
 }: NewChatCreationBarProps) {
-  const duplicateNames = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const project of projects) {
-      const key = project.name;
-      counts.set(key, (counts.get(key) ?? 0) + 1);
-    }
-    return counts;
-  }, [projects]);
-
-  const projectOptions = useMemo<SelectOption<string>[]>(
-    () => [
-      ...projects.map(project => {
-        const isDup = (duplicateNames.get(project.name) ?? 0) > 1;
-        return {
-          value: project.id,
-          label: project.name,
-          // 对齐 6072e9be6 shared-ui.css:422 & conversation.css:443：菜单项图标 1em 随菜单字号缩放，项目图标用 muted。
-          icon: <Icon name="folder" size="1em" className="text-muted" />,
-          description: isDup ? project.path : undefined,
-          searchLabelOnly: true,
-        };
-      }),
-      {
-        value: NO_PROJECT_OPTION_VALUE,
-        label: "不在项目中工作",
-        icon: <Icon name="close" size="1em" className="text-muted" />,
-        pinned: "footer",
-        excludeFromSearchThreshold: true,
-      },
-    ],
-    [duplicateNames, projects],
-  );
+  const projectControlRef = useRef<HTMLDivElement | null>(null);
+  const projectOptions = useMemo(() => buildNewChatProjectSelectOptions(projects, selectedProjectId), [projects, selectedProjectId]);
 
   const instanceOptions = useMemo<SelectOption<string>[]>(
     () =>
@@ -101,7 +174,12 @@ export function NewChatCreationBar({
   );
 
   const hasSelectedProject = Boolean(selectedProjectId);
+  // 用户要求“不在项目中工作”不显示分支标签；同时清空旧项目文字，避免切换时短暂残留。（LP-0501 按 6072e9be6 恢复）
   const showBranch = Boolean(hasSelectedProject && gitBranch);
+  const isSpecialBranchLabel =
+    typeof gitBranch === "string" &&
+    (gitBranch === "读取分支…" || gitBranch === "分支不可用" || gitBranch === "无 Git 分支" || gitBranch.startsWith("分离 HEAD · "));
+  const branchTitle = showBranch && gitBranch ? (isSpecialBranchLabel ? gitBranch : `当前分支：${gitBranch}`) : undefined;
 
   return (
     <div
@@ -114,6 +192,7 @@ export function NewChatCreationBar({
       )}
     >
       <div
+        ref={projectControlRef}
         data-role="new-chat-project-control"
         data-selected={hasSelectedProject ? "true" : undefined}
         className="new-chat-project-control group/proj relative inline-flex min-w-0 max-w-[min(100%,320px)] shrink"
@@ -129,7 +208,7 @@ export function NewChatCreationBar({
           width="auto"
           side="top"
           searchMode="auto"
-          focusSearchOnOpen
+          focusSearchOnOpen={shouldFocusProjectSearchOnOpen()}
           searchLabelOnly
           searchPlaceholder="搜索项目名称"
           emptyText="没有匹配的项目，请修改搜索条件"
@@ -161,38 +240,52 @@ export function NewChatCreationBar({
         />
 
         {hasSelectedProject && !disabled && onProjectChange ? (
-          <button
-            type="button"
-            data-role="clear-new-chat-project"
-            aria-label="不在项目中工作"
-            title="不在项目中工作"
-            onClick={event => {
-              event.stopPropagation();
-              onProjectChange(null);
-            }}
-            className={cn(
-              "new-chat-project-clear elves-focus-ring pointer-events-none absolute top-1/2 left-[6px] z-[2] grid h-[22px] w-[22px] -translate-y-1/2 cursor-pointer place-items-center rounded-full border-0 bg-transparent p-1 text-muted opacity-0",
-              "group-hover/proj:pointer-events-auto group-hover/proj:opacity-100 group-focus-within/proj:pointer-events-auto group-focus-within/proj:opacity-100 hover:text-fg",
-              "[&_svg_circle]:fill-current [&_svg_circle]:stroke-none [&_svg_path]:stroke-[var(--side)]",
-            )}
+          // 按 6072e9be6 恢复（LP-0835）：旧位置 assets/harness/ui/tooltip.js:5-160；新建项目清除按钮与分支徽章改用主题化 300ms 提示层。
+          <ComposerHoverTooltip
+            content="不在项目中工作"
+            className="pointer-events-none absolute top-1/2 left-[6px] z-[2] -translate-y-1/2 group-hover/proj:pointer-events-auto group-focus-within/proj:pointer-events-auto"
           >
-            <Icon name="closeCircle" size={14} />
-          </button>
+            <button
+              type="button"
+              data-role="clear-new-chat-project"
+              aria-label="不在项目中工作"
+              title="不在项目中工作"
+              onClick={event => {
+                event.stopPropagation();
+                onProjectChange(null);
+                // 按 6072e9be6 恢复（LP-0467）：旧位置 assets/harness/features/composer/composer-dom.js:68-74，清除项目后将焦点归还至 #project-select
+                projectControlRef.current?.querySelector<HTMLElement>('#project-select, button[aria-label="新会话项目"]')?.focus();
+              }}
+              className={cn(
+                "new-chat-project-clear elves-focus-ring grid h-[22px] w-[22px] cursor-pointer place-items-center rounded-full border-0 bg-transparent p-1 text-muted opacity-0",
+                "group-hover/proj:opacity-100 group-focus-within/proj:opacity-100 hover:text-fg",
+                "[&_svg_circle]:fill-current [&_svg_circle]:stroke-none [&_svg_path]:stroke-[var(--side)]",
+              )}
+            >
+              <Icon name="closeCircle" size={14} />
+            </button>
+          </ComposerHoverTooltip>
         ) : null}
       </div>
 
       {showBranch ? (
-        <span
-          data-role="new-chat-git-branch"
-          aria-live="polite"
-          title={gitBranch ?? undefined}
-          className="new-chat-branch ml-2 inline-flex max-w-[min(45%,24em)] min-w-0 items-center gap-1 rounded-[5px] border border-line bg-side px-1.5 py-0.5 text-[0.75rem] leading-[1.35] text-muted select-none"
-        >
-          <Icon name="gitBranch" size={13} className="shrink-0" />
-          <span className="min-w-0 truncate">{gitBranch}</span>
-        </span>
+        <ComposerHoverTooltip content={branchTitle} className="ml-2 max-w-[min(45%,24em)] min-w-0">
+          <span
+            data-role="new-chat-git-branch"
+            aria-live="polite"
+            title={branchTitle}
+            aria-label={branchTitle}
+            className="new-chat-branch inline-flex max-w-full min-w-0 items-center gap-1 rounded-[5px] border border-line bg-side px-1.5 py-0.5 text-[0.75rem] leading-[1.35] text-muted select-none"
+          >
+            <Icon name="gitBranch" size={13} className="shrink-0" />
+            <span className="min-w-0 truncate">{gitBranch}</span>
+          </span>
+        </ComposerHoverTooltip>
       ) : null}
 
+      {/* 用户要求类型按钮去掉箭头、保留品牌图标和名称；列表中的两类会话也共用相同标识。（LP-0467 按 6072e9be6 恢复） */}
+      {/* 类型菜单原先使用非搜索菜单的 200px 宽度；用户要求将它作为最小宽度，内容较长时自然撑开。（LP-0467 按 6072e9be6 恢复） */}
+      {/* 用户指定入口位于分支右侧，仅新建时可选；已有会话不渲染后端切换入口。（LP-0467 按 6072e9be6 恢复） */}
       {instanceOptions.length > 0 ? (
         <Select
           id="new-chat-backend"
@@ -228,6 +321,7 @@ export function NewChatCreationBar({
 /* ---------- 2. 外部占用锁提示横幅（C-17：rounded-[18px] + 20px 裸 lock 图标 + 纯文本按钮） ---------- */
 
 export interface ExternalOwnershipBannerProps {
+  readonly contextKey?: string;
   readonly description?: string;
   readonly canRelease?: boolean;
   readonly releaseConfirmDescription?: string;
@@ -250,6 +344,7 @@ export interface ExternalOwnershipBannerProps {
  * - 用户要求关闭其他占用前必须确认：它会结束别的应用的进程，弹窗写明影响范围；Elves 自己的会话进程不受影响。
  */
 export function ExternalOwnershipBanner({
+  contextKey,
   description = "请先在那边关闭会话，才能在这里继续。",
   canRelease = false,
   releaseConfirmDescription = "将结束正在使用这个会话的其他进程。它们正在执行的任务会被中断，未保存的内容可能丢失；Elves 自己的会话进程不受影响。结束后可在这里继续使用该会话。",
@@ -263,10 +358,22 @@ export function ExternalOwnershipBanner({
   className,
 }: ExternalOwnershipBannerProps) {
   const [confirmReleaseOpen, setConfirmReleaseOpen] = useState(false);
+  const openedConfirmRef = useRef<{
+    readonly contextKey: string | undefined;
+    readonly onRelease: (() => void) | undefined;
+    readonly bindingToken: unknown;
+    readonly connVersion: unknown;
+  } | null>(null);
   const busy = retrying || releasing;
   const showRelease = Boolean(canRelease && onRelease);
   const hasActions = Boolean(onRetry || showRelease);
   const isTextBtn = buttonVariant === "text";
+
+  // 弹窗期间会话、授权或连接可能已变化；确认后重新核对，不能把旧确认用于另一个会话。（LP-0198 按 6072e9be6 恢复）
+  useEffect(() => {
+    setConfirmReleaseOpen(false);
+    openedConfirmRef.current = null;
+  }, [canRelease, contextKey, disabled, onRelease]);
 
   return (
     <>
@@ -314,7 +421,15 @@ export function ExternalOwnershipBanner({
                 aria-busy={releasing ? "true" : "false"}
                 disabled={disabled || busy}
                 loading={releasing}
-                onClick={() => setConfirmReleaseOpen(true)}
+                onClick={() => {
+                  openedConfirmRef.current = {
+                    contextKey,
+                    onRelease,
+                    bindingToken: getMainConversationPane()?.state?.bindingToken ?? "",
+                    connVersion: getNativeConnectionVersion(),
+                  };
+                  setConfirmReleaseOpen(true);
+                }}
                 className={cn("whitespace-nowrap", isTextBtn && "min-h-[32px] min-w-[calc(6em+18px)] text-danger hover:text-danger")}
               >
                 {releasing ? "关闭中…" : "关闭其他占用"}
@@ -327,14 +442,28 @@ export function ExternalOwnershipBanner({
       {showRelease ? (
         <ConfirmDialog
           open={confirmReleaseOpen}
-          onOpenChange={setConfirmReleaseOpen}
+          onOpenChange={next => {
+            if (!next) openedConfirmRef.current = null;
+            setConfirmReleaseOpen(next);
+          }}
           title="关闭其他占用"
           description={releaseConfirmDescription}
           confirmLabel="关闭其他占用"
           cancelLabel="取消"
           tone="danger"
           onConfirm={() => {
+            const opened = openedConfirmRef.current;
+            openedConfirmRef.current = null;
             setConfirmReleaseOpen(false);
+            if (
+              opened &&
+              (opened.contextKey !== contextKey ||
+                opened.onRelease !== onRelease ||
+                opened.bindingToken !== (getMainConversationPane()?.state?.bindingToken ?? "") ||
+                opened.connVersion !== getNativeConnectionVersion())
+            ) {
+              return;
+            }
             onRelease?.();
           }}
         />
@@ -380,7 +509,19 @@ export function SideExpiredBanner({ mode, className }: SideExpiredBannerProps) {
   );
 }
 
-/* ---------- 4. 待确认回执区（发送中 / 结果未知 / 超时「放弃等待」，严禁提前入正文） ---------- */
+/* ---------- 4. 待确认回执区与失败输入恢复横幅（发送中 / 结果未知 / 超时「放弃等待」/ 失败恢复「恢复输入」「忽略」） ---------- */
+
+export interface FailedRecoveryBannerItem {
+  readonly id: string;
+  readonly action?: string;
+  readonly recoveryReason?: string;
+  readonly isComposerEmpty: boolean;
+  readonly allowCreating: boolean;
+  readonly restoreDisabled: boolean;
+  readonly restoring?: boolean;
+  readonly onRestore: () => void;
+  readonly onDismiss: () => void;
+}
 
 export interface PendingReceiptItem {
   readonly id: string;
@@ -390,52 +531,160 @@ export interface PendingReceiptItem {
   readonly createdAtMs?: number;
   readonly allowGiveUp?: boolean;
   readonly receipt?: TranscriptItem;
+  // 按 6072e9be6 恢复（LP-0522 / LP-0261 / LP-0518）：复用 .pending-area 承载失败输入恢复横幅与未启用实例提示。
+  readonly kind?: "pending" | "failed_recovery" | "instance_disabled";
+  readonly failedRecovery?: FailedRecoveryBannerItem;
+  readonly bannerText?: string;
+  readonly unavailable?: boolean;
+  readonly autoSettledByHarness?: boolean;
+  readonly showCheckButton?: boolean;
+  readonly showManualConfirmButton?: boolean;
+  readonly checkLabel?: string;
+  readonly checkAriaLabel?: string;
+  readonly checkDisabled?: boolean;
+  readonly manualConfirmLabel?: string;
+  readonly manualConfirmAriaLabel?: string;
+  readonly createdGoalThreadId?: string | null;
+  readonly onOpenCreatedGoalThread?: (threadId: string) => void;
+  readonly useGoalManualResolve?: boolean;
 }
 
 export interface PendingReceiptsBannerProps {
   readonly receipts: readonly PendingReceiptItem[];
   readonly backend?: ConversationBackend;
+  readonly connected?: boolean;
+  readonly instanceDisabled?: boolean;
+  readonly claudeGoalNotice?: ClaudeGoalNoticeBannerModel | null;
   readonly giveUpTimeoutMs?: number;
   readonly nowMs?: number;
   readonly onCheckReceipt?: (receipt: PendingReceiptItem) => void;
   readonly onManualConfirm?: (receipt: PendingReceiptItem) => void;
   readonly onGiveUpWaiting?: (receipt: PendingReceiptItem) => void;
+  readonly onOpenCreatedGoalThread?: (threadId: string) => void;
   readonly className?: string;
 }
 
-const DEFAULT_GIVE_UP_DELAY_MS = 15_000;
+/**
+ * 按 6072e9be6 恢复（LP-0138）：旧位置 assets/harness/features/claude-notices.js:31-53；
+ * 用户要求（2026-12-07）：去除输入区与顶部目标栏/回执横幅重复的 nativeCommands(goal) 提示；
+ * 后台任务已收口至会话菜单，压缩异常统一走 CompactionStatusBanner；此处仅保留目标暂停/结束的原生原因折叠说明并在重绘时保持展开态。
+ */
+export function ClaudeGoalNoticeBanner({ notice }: { readonly notice: ClaudeGoalNoticeBannerModel | null | undefined }) {
+  const [expanded, setExpanded] = useState(() => (notice ? isClaudeGoalNoticeExpanded(notice.key) : false));
+  const lastKeyRef = useRef(notice?.key ?? "");
+
+  if (!notice) return null;
+  if (lastKeyRef.current !== notice.key) {
+    lastKeyRef.current = notice.key;
+    const restored = isClaudeGoalNoticeExpanded(notice.key);
+    if (restored !== expanded) setExpanded(restored);
+  }
+
+  return (
+    <details
+      data-role="claude-goal-notice"
+      open={expanded}
+      onToggle={event => {
+        const el = event.currentTarget;
+        if (el.isConnected === false) return;
+        setExpanded(el.open);
+        setClaudeGoalNoticeExpanded(notice.key, el.open);
+      }}
+      className="pending-banner rounded-[8px] border border-line bg-side px-3 py-2 text-[0.78571rem] leading-[1.6] text-fg"
+    >
+      <summary className="cursor-pointer font-medium text-fg select-none">{notice.summary}</summary>
+      <div className="approval-description mt-1.5 break-words whitespace-pre-wrap text-muted select-text">{notice.text}</div>
+    </details>
+  );
+}
 
 /**
  * 待确认回执区（AGENTS.md 远程会话发送与显示硬约束 + 对齐 session-aux-controller.js:439,602 & composer-dom.js:21）：
  * - 承载发送中（sending）、引导中（guiding）及结果未知（unknown）的在途回执；
- * - 绝不冒充正文成功、绝不自动重发；超过等待阈值后提供「放弃等待」将原文恢复至输入框；
+ * - 绝不冒充正文成功、绝不自动重发；Claude/AGY 满 3 分钟（180s）提供「放弃等待」将原文恢复至输入框；
  * - 用户要求 Claude 与 Antigravity 的发送/编辑由 Harness 自动结案，不显示“查回执”或“已人工确认”；
  * - 用户明确要求移除“排队消息已在其他操作中完成”提示，不再渲染任何 queue-edit-ended 恢复横幅。
  */
 export function PendingReceiptsBanner({
   receipts,
   backend,
-  giveUpTimeoutMs = DEFAULT_GIVE_UP_DELAY_MS,
+  connected,
+  instanceDisabled = false,
+  claudeGoalNotice = null,
+  giveUpTimeoutMs = CLAUDE_GIVE_UP_DELAY_MS,
   nowMs,
   onCheckReceipt,
   onManualConfirm,
   onGiveUpWaiting,
+  onOpenCreatedGoalThread,
   className,
 }: PendingReceiptsBannerProps) {
-  if (receipts.length === 0) return null;
+  if (receipts.length === 0 && !claudeGoalNotice && !instanceDisabled) return null;
   const currentNow = nowMs ?? Date.now();
-
+  // 用户要求（2026-12-07）：去除输入区与其他界面位置重复的状态横幅：
+  // 会话删除核对由侧边栏会话行菜单承担，无项目新建与目标模式拦截说明由发送按钮/菜单提示承担，不再在 pendingArea 重复展示。（LP-0518 按 6072e9be6 恢复）
   return (
     <div data-role="pending-receipts-banner" className={cn("pending-area mb-2 flex w-full flex-col gap-1.5", className)}>
+      {instanceDisabled ? (
+        <div
+          role="status"
+          data-role="instance-disabled-banner"
+          className="pending-banner rounded-[8px] border border-line bg-side px-3 py-2 text-[0.78571rem] leading-[1.8] text-fg"
+        >
+          此会话实例尚未启用。可在「设置 → 会话实例」中启用对应运行环境。
+        </div>
+      ) : null}
+      <ClaudeGoalNoticeBanner notice={claudeGoalNotice} />
       {receipts.map(item => {
-        const isUnknown = item.status === "unknown";
-        const effectiveBackend = item.backend ?? backend;
-        const autoSettledByHarness = effectiveBackend === "claude" || effectiveBackend === "antigravity";
-        const timedOut =
-          item.allowGiveUp === true ||
-          (typeof item.createdAtMs === "number" && Number.isFinite(item.createdAtMs) && currentNow - item.createdAtMs >= giveUpTimeoutMs);
-        const label = isUnknown ? "消息发送结果待核对（不会自动重发）" : item.status === "guiding" ? "正在引导发送消息" : "正在发送并确认送达回执";
-
+        if (item.kind === "instance_disabled") {
+          return (
+            <div
+              key={item.id}
+              role="status"
+              data-role="instance-disabled-banner"
+              className="pending-banner rounded-[8px] border border-line bg-side px-3 py-2 text-[0.78571rem] leading-[1.8] text-fg"
+            >
+              {item.bannerText || item.text || "此会话实例尚未启用。可在「设置 → 会话实例」中启用对应运行环境。"}
+            </div>
+          );
+        }
+        if (item.kind === "failed_recovery" && item.failedRecovery) {
+          const rec = item.failedRecovery;
+          const desc = describeFailedRecoveryBanner(rec, rec.isComposerEmpty);
+          if (!desc) return null;
+          return (
+            <div
+              key={item.id}
+              role="status"
+              data-role="failed-recovery-row"
+              data-recovery-id={rec.id}
+              className="pending-banner flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-l-[3px] border-warning-text/45 border-l-warning-text bg-warning-text/10 px-3 py-2 text-[0.78571rem] leading-[1.8] text-fg"
+            >
+              <span className="flex min-w-0 flex-1 items-center gap-2">
+                <Icon name="alertTriangle" size={14} className="shrink-0 text-warning-text" />
+                <span className="min-w-0 break-words">{desc}</span>
+              </span>
+              {/* 主会话与侧边面板统一开放「忽略」入口，允许用户在不清空当前草稿的前提下丢弃不再需要的恢复记录。（LP-0261 / LP-0522 按 6072e9be6 恢复） */}
+              <div className="flex shrink-0 items-center gap-1">
+                <Button
+                  variant="text"
+                  size="sm"
+                  compact
+                  aria-label="恢复保留的输入，不会自动发送"
+                  disabled={rec.restoreDisabled || rec.restoring === true}
+                  onClick={rec.onRestore}
+                >
+                  恢复输入
+                </Button>
+                <Button variant="text" size="sm" compact aria-label="丢弃保留的恢复草稿" onClick={rec.onDismiss}>
+                  忽略
+                </Button>
+              </div>
+            </div>
+          );
+        }
+        const view = resolvePendingReceiptBannerView(item, { backend, connected, giveUpTimeoutMs, nowMs: currentNow });
+        const openGoalHandler = item.onOpenCreatedGoalThread ?? onOpenCreatedGoalThread;
         return (
           <div
             key={item.id}
@@ -444,29 +693,36 @@ export function PendingReceiptsBanner({
             data-receipt-status={item.status}
             className={cn(
               "pending-banner flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-l-[3px] px-3 py-2 text-[0.78571rem] leading-[1.8] text-fg",
-              isUnknown ? "border-warning-text/45 border-l-warning-text bg-warning-text/10" : "border-line border-l-accent-solid bg-side",
+              view.isUnknown ? "border-warning-text/45 border-l-warning-text bg-warning-text/10" : "border-line border-l-accent-solid bg-side",
             )}
           >
             <span className="flex min-w-0 flex-1 items-center gap-2">
-              {isUnknown ? <Icon name="alertTriangle" size={14} className="shrink-0 text-warning-text" /> : <Spinner size={13} data-icon="sessionActive" />}
-              <span className="truncate">
-                {label}：{item.text}
-              </span>
+              {view.isUnknown ? (
+                <Icon name="alertTriangle" size={14} className="shrink-0 text-warning-text" />
+              ) : (
+                <Spinner size={13} data-icon="sessionActive" />
+              )}
+              <span className="truncate">{view.displayCopy}</span>
             </span>
 
             <div className="flex shrink-0 items-center gap-1">
-              {!autoSettledByHarness && onCheckReceipt ? (
-                <Button variant="text" size="sm" compact onClick={() => onCheckReceipt(item)}>
-                  核对状态
+              {view.showCheck && onCheckReceipt ? (
+                <Button variant="text" size="sm" compact aria-label={item.checkAriaLabel} disabled={view.checkDisabled} onClick={() => onCheckReceipt(item)}>
+                  {item.checkLabel ?? "查回执"}
                 </Button>
               ) : null}
-              {!autoSettledByHarness && isUnknown && onManualConfirm ? (
-                <Button variant="text" size="sm" compact onClick={() => onManualConfirm(item)}>
-                  已人工确认
+              {view.createdGoalThreadId && openGoalHandler ? (
+                <Button variant="text" size="sm" aria-label="打开已创建的会话，只读取数据" onClick={() => openGoalHandler(view.createdGoalThreadId!)}>
+                  打开已创建会话
                 </Button>
               ) : null}
-              {timedOut && onGiveUpWaiting ? (
-                <Button variant="text" size="sm" compact onClick={() => onGiveUpWaiting(item)}>
+              {view.showManual && onManualConfirm ? (
+                <Button variant="text" size="sm" compact aria-label={view.manualConfirmAriaLabel} onClick={() => onManualConfirm(item)}>
+                  {item.manualConfirmLabel ?? "已人工确认"}
+                </Button>
+              ) : null}
+              {view.canGiveUp && onGiveUpWaiting ? (
+                <Button variant="text" size="sm" compact aria-label={view.giveUpAriaLabel} onClick={() => onGiveUpWaiting(item)}>
                   放弃等待
                 </Button>
               ) : null}

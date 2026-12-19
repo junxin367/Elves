@@ -1,31 +1,77 @@
+import { readClipboardContent } from "@elves/ui";
+import { type ClipboardEvent, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useStagedImageAutoInline } from "./ComposerAttachmentsBar";
 import {
-  type ClipboardEvent,
-  type DragEvent,
-  type KeyboardEvent as ReactKeyboardEvent,
-  type RefObject,
-  useCallback,
-  useEffect,
-  useId,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
-import { buildFlattenedAutocompleteEntries, getAutocompleteOptionId } from "./ComposerAutocompleteMenu";
-import { captureDropAttachmentsSync, foldPastedTextToAttachment } from "./composerAttachments";
+  type FoldPastedTextOptions,
+  type FoldPastedTextResult,
+  captureDropAttachmentsSync,
+  classifyLocalInputsBatch,
+  dispatchDropAttachments,
+  foldPastedTextAsync,
+  hasTransferFiles,
+  readImageFilesBatch,
+} from "./composerAttachments";
+import type { SlashAutocompleteItem, WorkspaceFileCandidate } from "./composerAutocompleteModel";
+import type { ComposerAttachmentRef, ConversationBackend, FileMentionChip, InlineQuoteChip, SkillChip } from "./conversationCoreModel";
+import { getDesktopLocalInputsBridge, isImageInputFile } from "./localInputsBridge";
 import {
-  type ActiveTriggerQuery,
-  type EscapedMenuSuppressionEntry,
-  type SlashAutocompleteItem,
-  type WorkspaceFileCandidate,
-  applyInlineTriggerReplacement,
-  buildEscapedMenuSuppressionEntry,
-  evaluateEscapedMenuSuppression,
-  readAtQuery,
-  readSlashQuery,
-} from "./composerAutocompleteModel";
-import { formatFileMentionToken } from "./composerFileMentions";
-import type { ComposerAttachmentRef, ConversationBackend, FileMentionChip, SkillChip } from "./conversationCoreModel";
-import { buildAttachmentsFromBrowserFiles, getDesktopLocalInputsBridge, pickDesktopLocalInputs, validatePastedImages } from "./localInputsBridge";
+  type ApplyPastedMentionsOptions,
+  type LocalPasteCoordinatorParams,
+  MAX_CODEX_SKILLS,
+  type PasteNoticeRecord,
+  type PastedCodexSkillsPayload,
+  type PastedInlineMentionsPayload,
+  type SelectSlashSkillItemOptions,
+  type SelectSlashSkillItemResult,
+  applyPastedCodexSkills,
+  applyPastedInlineMentions,
+  handlePastedTextAndMentions,
+  indexKnownSkillsByPath,
+  runVersionedDesktopAttach,
+  selectSlashSkillItem,
+  useComposerAttachmentCallbacks,
+} from "./usePromptComposerInputHelpers";
+import {
+  type ExecuteSlashCommandOptions,
+  SILENT_KEY_BLOCKED_STATES,
+  collectSlashBoundaryOffsets,
+  executeSlashCommandItem,
+  handleAutocompleteMenuKey,
+  handleNonMenuComposerKeyDown,
+  isSlashQuerySuppressed,
+  recordCommittedSlashSuppression,
+  resolveUnsuppressedSlashQuery,
+  useComposerAutocomplete,
+  useComposerKeyboardHandlers,
+} from "./usePromptComposerKeyHandlers";
+
+export {
+  MAX_CODEX_SKILLS,
+  SILENT_KEY_BLOCKED_STATES,
+  applyPastedCodexSkills,
+  applyPastedInlineMentions,
+  collectSlashBoundaryOffsets,
+  executeSlashCommandItem,
+  handleAutocompleteMenuKey,
+  handleNonMenuComposerKeyDown,
+  indexKnownSkillsByPath,
+  isSlashQuerySuppressed,
+  recordCommittedSlashSuppression,
+  resolveUnsuppressedSlashQuery,
+  runVersionedDesktopAttach,
+  selectSlashSkillItem,
+};
+
+export type {
+  ApplyPastedMentionsOptions,
+  ExecuteSlashCommandOptions,
+  LocalPasteCoordinatorParams,
+  PasteNoticeRecord,
+  PastedCodexSkillsPayload,
+  PastedInlineMentionsPayload,
+  SelectSlashSkillItemOptions,
+  SelectSlashSkillItemResult,
+};
 
 export interface UsePromptComposerHandlersOptions {
   readonly paneId?: string;
@@ -35,8 +81,16 @@ export interface UsePromptComposerHandlersOptions {
   readonly isDisabled: boolean;
   readonly canManageAttachments: boolean;
   readonly unifiedStagedInputs?: boolean;
+  readonly allowFileInputs?: boolean;
+  readonly allowDesktopImages?: boolean;
+  readonly canReadDesktopImages?: boolean;
+  readonly editingLocked?: boolean;
+  readonly skills?: readonly SkillChip[];
+  readonly fileMentions?: readonly FileMentionChip[];
+  readonly inlineQuotes?: readonly InlineQuoteChip[];
   readonly attachments: readonly ComposerAttachmentRef[];
   readonly onAddAttachments?: (next: readonly ComposerAttachmentRef[], notice?: string) => void;
+  readonly onRemoveAttachment?: (attachmentId: string) => void;
   readonly slashItems: readonly SlashAutocompleteItem[];
   readonly workspaceFiles: readonly WorkspaceFileCandidate[];
   readonly onSearchWorkspaceFiles?: (query: string) => void;
@@ -44,407 +98,524 @@ export interface UsePromptComposerHandlersOptions {
   readonly onSelectSkillItem?: (skill: SkillChip) => void;
   readonly onSelectFileMentionItem?: (mention: FileMentionChip) => void;
   readonly sendShortcut: "enter" | "ctrl_enter";
+  readonly blockedBy?: string;
+  readonly quoteConflictReason?: string;
+  readonly sendDisabled?: boolean;
+  readonly primaryButtonAction?: "sending" | "stop" | "send";
+  readonly hasInput?: boolean;
+  readonly pmHostRef?: RefObject<HTMLDivElement | null>;
+  readonly onNotice?: (message: string, isError?: boolean) => void;
   readonly onSubmit: () => void;
   readonly onRecallLastQueuedMessage?: () => void;
-  /** 编辑排队消息态且回退至取回基线时按 Ctrl+Z 归还原队列位置 */
   readonly editingQueued?: boolean;
   readonly onUndoQueuedEdit?: () => void;
-  /** 是否无可见草稿内容（含芯片、引用、附件等），用于决定空框 ArrowUp 是否可撤回队尾 */
   readonly isComposerEmpty?: boolean;
   readonly fileInputRef: RefObject<HTMLInputElement | null>;
 }
 
-/**
- * 剪贴板粘贴处理（对齐 composer-editor-bindings.js:285,305 与 session-send-controller.js:1789）：
- * - 用户要求图片、文件、目录可粘贴；独立客户端补读 CF_HDROP，网页只读取本次剪贴板授予的对象；
- * - 用户要求浏览器也能发送拖入/粘贴的文件；只检查服务能力，不再要求本机路径读取桥；
- * - 用户要求超长粘贴文本自动折叠为文件附件；仅未触发折叠（如被条件跳过）且会话与编辑模式均未变化时回退插入，
- *   期间若用户继续打字则按最新光标位置插入，避免过期选区覆写正文。
- */
-function handleAttachmentClipboardPaste(
-  event: ClipboardEvent<HTMLElement>,
-  attachments: readonly ComposerAttachmentRef[],
-  unifiedStagedInputs: boolean,
-  onAddAttachments: (next: readonly ComposerAttachmentRef[], notice?: string) => void,
-): void {
-  const files = Array.from(event.clipboardData?.files ?? []);
-  if (files.length > 0) {
-    const existingImages = attachments.filter(a => a.kind === "image" || a.kind === "staged-image").length;
-    const validation = validatePastedImages(files, existingImages);
-    if (validation.acceptedIndices.length > 0) {
-      event.preventDefault();
-      const acceptedFiles = validation.acceptedIndices.map(i => files[i]).filter((f): f is File => Boolean(f));
-      const built = buildAttachmentsFromBrowserFiles(acceptedFiles, { existingCount: attachments.length });
-      onAddAttachments(built.attachments, [...validation.rejectedReasons, ...built.errors].join("；") || undefined);
-    } else if (validation.rejectedReasons.length > 0) {
-      event.preventDefault();
-      onAddAttachments([], validation.rejectedReasons.join("；"));
-    }
-    return;
-  }
-
-  const plainText = event.clipboardData?.getData("text/plain") ?? "";
-  if (!plainText) return;
-  const folded = foldPastedTextToAttachment(plainText, {
-    allowFileInputs: true,
-    existingAttachments: attachments,
-    unifiedStagedInputs,
-  });
-  if (folded.handled) {
-    event.preventDefault();
-    if (folded.attachment) {
-      onAddAttachments([folded.attachment], folded.notice);
-    } else if (folded.error) {
-      onAddAttachments([], folded.error);
-    }
+async function runGuardedPasteTask(params: LocalPasteCoordinatorParams, task: (isCurrent: () => boolean) => Promise<void>): Promise<void> {
+  const version = params.getVersion();
+  const isCurrent = () => params.getVersion() === version;
+  params.setReading(true);
+  try {
+    await task(isCurrent);
+  } finally {
+    if (isCurrent()) params.setReading(false);
   }
 }
 
-/**
- * 补全菜单键盘与抑制控制（对齐 session-menu-controller.js:163,215,1900 与 composer-editor-bindings.js:402）：
- * - 用户要求对齐 Codex App 的 Slash 抑制机制并防 Claude/Antigravity 原位插入 `/command ` 后复弹：
- *   按面板隔离维护复合抑制容器，同步核对 composer-rules.js 的 evaluateSlashSuppression / recordSlashSuppression；
- * - 用户要求（UI-006）：中文输入法组合字母时实时显示 `/` 与 `@` 查询，临时组合预览不能改写 Esc/已插入命令的抑制，
- *   确认键仍由 ProseMirror 的 IME 保护交给输入法；恢复焦点后 `/query` 与 `@query` 无需补空格就能显示。
- */
-type KeyEventLike = Pick<KeyboardEvent, "key" | "altKey" | "ctrlKey" | "metaKey" | "shiftKey" | "preventDefault"> & {
-  readonly isComposing?: boolean;
-  readonly nativeEvent?: { readonly isComposing?: boolean };
-};
+async function readNativePasteInputs(params: LocalPasteCoordinatorParams, fallbackCaptured: readonly unknown[] = []): Promise<boolean> {
+  const bridge = params.getBridge();
+  if (!bridge || params.isDisabled() || params.isLocked() || params.isReading()) return false;
+  let attached = false;
+  await runGuardedPasteTask(params, async isCurrent => {
+    try {
+      const canStage = Boolean(params.isUnifiedStaged?.() || params.allowDesktopImages?.());
+      const raw = typeof bridge.pasteStaged === "function" ? await bridge.pasteStaged(canStage) : await bridge.paste();
+      if (!isCurrent()) return;
+      if (Array.isArray(raw) && raw.length > 0) {
+        const classified = await classifyLocalInputsBatch(raw as readonly Record<string, unknown>[], {
+          existingAttachments: params.getAttachments(),
+          allowStaged: typeof bridge.pickStaged === "function" || Boolean(params.isUnifiedStaged?.()),
+          classifyImages: true,
+          canStageImages: canStage,
+          unifiedStagedInputs: params.isUnifiedStaged?.(),
+          allowDesktopImages: params.allowDesktopImages?.(),
+          stageTransferredInputsImpl: params.stageTransferredInputsImpl,
+          fetchImpl: params.fetchImpl,
+          isCurrent,
+        });
+        if (!isCurrent() || classified.aborted) return;
+        const next = [...classified.files, ...classified.images];
+        if (next.length > 0) {
+          attached = true;
+          params.onAddAttachments(next);
+        }
+      } else if (fallbackCaptured.length > 0) {
+        // 按 6072e9be6 恢复（LP-0299）：旧位置 assets/harness/attachments.js:2016-2019,2276；桥接为空时复用已同步捕获的入口，不得丢弃。
+        params.setReading(false);
+        await dispatchDropAttachments({
+          dataTransfer: null,
+          captured: { hasFiles: true, entries: fallbackCaptured, files: [] },
+          isDisabled: params.isDisabled(),
+          canManageAttachments: true,
+          existingCount: params.getAttachments().length,
+          existingAttachments: params.getAttachments(),
+          unifiedStagedInputs: params.isUnifiedStaged?.(),
+          desktopStagedSupported: typeof bridge.pickStaged === "function",
+          allowDesktopImages: params.allowDesktopImages?.(),
+          stageTransferredInputsImpl: params.stageTransferredInputsImpl,
+          fetchImpl: params.fetchImpl,
+          isCurrent,
+          onAddAttachments: params.onAddAttachments,
+        });
+        attached = true;
+      }
+    } catch (error) {
+      if (isCurrent()) {
+        params.onAddAttachments([], (error instanceof Error ? error.message : String(error || "")) || "无法读取剪贴板附件");
+      }
+    }
+  });
+  return attached;
+}
 
-function handleAutocompleteMenuKey(
-  event: KeyEventLike,
-  params: {
-    readonly activeTriggerQuery: ActiveTriggerQuery;
-    readonly flatEntries: ReturnType<typeof buildFlattenedAutocompleteEntries>["flat"];
-    readonly autocompleteIndex: number;
-    readonly text: string;
-    readonly backend: ConversationBackend;
-    readonly setAutocompleteIndex: React.Dispatch<React.SetStateAction<number>>;
-    readonly onSelectSlashItem: (item: SlashAutocompleteItem, query: ActiveTriggerQuery) => void;
-    readonly onSelectFileMention: (file: WorkspaceFileCandidate, query: ActiveTriggerQuery) => void;
-    readonly onEscapeTrigger: (entry: EscapedMenuSuppressionEntry | null, trigger: "/" | "@") => void;
-  },
-): boolean {
-  const { activeTriggerQuery, flatEntries, autocompleteIndex } = params;
-  if (event.key === "Escape") {
-    event.preventDefault();
-    params.onEscapeTrigger(buildEscapedMenuSuppressionEntry(activeTriggerQuery, params.text, params.backend), activeTriggerQuery.trigger);
-    return true;
+// 按 6072e9be6 恢复（LP-0831）：旧位置 assets/harness/attachments.js:2287-2326；
+// 右键粘贴先读桌面 CF_HDROP 桥接，再读浏览器剪贴板位图图片与 16 KiB 长文本自动折叠；短文本与富文本芯片返回 false 交由上层解析。
+async function pasteFromContextMenuClipboard(
+  params: LocalPasteCoordinatorParams,
+  foldAsync: (rawText: string, options: FoldPastedTextOptions) => Promise<FoldPastedTextResult>,
+): Promise<boolean> {
+  const isDisposedNow = () => (typeof params.isDisposed === "function" ? params.isDisposed() : false);
+  if (isDisposedNow() || params.isDisabled() || params.isLocked()) return false;
+  if (await readNativePasteInputs(params)) return true;
+  const canAttach = typeof params.canManageAttachments === "function" ? params.canManageAttachments() : true;
+  if (!canAttach) return false;
+  const version = params.getVersion();
+  const clip = await readClipboardContent();
+  if (isDisposedNow() || params.getVersion() !== version || params.isDisabled() || params.isLocked()) {
+    return false;
   }
-  if (flatEntries.length === 0) return false;
-  if (event.key === "ArrowDown") {
-    event.preventDefault();
-    params.setAutocompleteIndex(prev => (prev + 1) % flatEntries.length);
-    return true;
+  if (!clip.ok) return false;
+  const unifiedStaged = typeof params.isUnifiedStaged === "function" ? params.isUnifiedStaged() : undefined;
+  const desktopImages = typeof params.allowDesktopImages === "function" ? params.allowDesktopImages() : undefined;
+  if (clip.images.length > 0 && !clip.text) {
+    if (params.isReading()) return false;
+    const imageFiles = clip.images.map((item, idx) => {
+      if (typeof File === "function" && item instanceof File) return item;
+      const mime = item.type || "image/png";
+      const ext =
+        mime
+          .split("/")[1]
+          ?.split(";")[0]
+          ?.replace(/[^a-z0-9]/gi, "") || "png";
+      return typeof File === "function"
+        ? new File([item], `clipboard-image-${idx + 1}.${ext}`, { type: mime })
+        : Object.assign(item, { name: `clipboard-image-${idx + 1}.${ext}` });
+    }) as File[];
+    let imageHandled = false;
+    await runGuardedPasteTask(params, async isCurrent => {
+      const res = await readImageFilesBatch(imageFiles, {
+        existingAttachments: params.getAttachments(),
+        unifiedStagedInputs: unifiedStaged,
+        allowDesktopImages: desktopImages,
+        isDisabled: params.isDisabled(),
+        isLocked: params.isLocked(),
+        removableRemote: Boolean(params.getEditingQueued?.()),
+        isReading: false,
+        isCurrent,
+      });
+      if (!isCurrent() || res.aborted) return;
+      if (res.attachments.length > 0 || res.errors.length > 0) {
+        imageHandled = true;
+        params.onAddAttachments(res.attachments, res.errors.join("；") || undefined);
+      }
+    });
+    return imageHandled;
   }
-  if (event.key === "ArrowUp") {
-    event.preventDefault();
-    params.setAutocompleteIndex(prev => (prev - 1 + flatEntries.length) % flatEntries.length);
-    return true;
-  }
-  if (event.key === "Enter" || event.key === "Tab") {
-    const chosen = flatEntries[autocompleteIndex];
-    if (!chosen) return false;
-    event.preventDefault();
-    if (chosen.slashItem) params.onSelectSlashItem(chosen.slashItem, activeTriggerQuery);
-    else if (chosen.fileItem) params.onSelectFileMention(chosen.fileItem, activeTriggerQuery);
-    return true;
+  const allowFiles = typeof params.allowFileInputs === "function" ? params.allowFileInputs() : true;
+  if (clip.text && allowFiles) {
+    const normalized = clip.text.replace(/\r\n?/g, "\n");
+    if (normalized.length >= 16 * 1024) {
+      if (params.isReading()) {
+        params.onAddAttachments([], "附件正在读取，请稍后再粘贴长文本");
+        return true;
+      }
+      let folded = false;
+      const bridge = params.getBridge();
+      const pasteQueuedEdit = params.getEditingQueued ? params.getEditingQueued() : undefined;
+      const pasteEditingMessage = params.allowEdit?.() === true ? params.getEditingMessage?.() : null;
+      await runGuardedPasteTask(params, async isCurrent => {
+        // 按 6072e9be6 恢复（LP-0553 / C1b-0053）：剪贴板桥接粘贴长文本同样校验完整 isStillCurrent（版本、销毁态与编辑态）。
+        const isStillCurrent = () =>
+          isCurrent() &&
+          !params.isDisposed?.() &&
+          !(params.getEditingQueued && params.getEditingQueued() !== pasteQueuedEdit) &&
+          !(params.allowEdit?.() === true && params.getEditingMessage?.() !== pasteEditingMessage);
+        const res = await foldAsync(normalized, {
+          allowFileInputs: allowFiles,
+          existingAttachments: params.getAttachments(),
+          unifiedStagedInputs: unifiedStaged,
+          desktopStagedSupported: Boolean(bridge && typeof bridge.pickStaged === "function"),
+          isStillCurrent,
+        });
+        if (!isStillCurrent() || res.aborted) return;
+        if (res.attachment) {
+          folded = true;
+          params.onAddAttachments([res.attachment], res.notice);
+        } else if (res.error) {
+          folded = true;
+          params.onAddAttachments([], res.error);
+        }
+      });
+      return folded;
+    }
   }
   return false;
 }
 
 /**
- * 封装 PromptComposer 的交互控制器与状态协作约定：
- * - `/` 与 `@` 实时补全查询、↑/↓/Enter/Tab 键盘导航、Esc 防复弹抑制及 W-30 `aria-activedescendant` ID 计算；
- * - 桌面 `__ELVES_LOCAL_INPUTS__` 桥接（pickStaged → pickAny → pick(false)）、浏览器同步拖放捕获与 16 KiB 超长文本粘贴折叠；
- * - 同步遵循输入区全链路用户约定（对齐原 composer-editor-bindings.js:103,597 / warm.js:1 / drafts.js:82 / draft-restore.js:258,575 /
- *   session-composer.js:39 / prompt-optimization-state.js:1 / prompt-optimization.js:31,61,113,745,771 / scheduled-message.js:157,160,264,318,668 /
- *   session-send-controller.js:467,577,1030,1128,1193,1208,1517,1591,1611,1658,2254）：
- *   1) 滚动与预热：用户要求末尾输入仍保持光标可见，撤销/重做沿用已恢复的滚动位置不当作新输入跟随；开始输入时提前启动 Claude CLI（warm.js）以缩短首条消息 6–29 秒冷启动等待；
- *   2) 业务只读与断网隔离：用户要求手机端 Wi-Fi 切换和断线波动不能直接踢焦收起软键盘或将断线误显示为“当前会话仅支持只读查看”，发送/停止/审批仍由联机状态保护；用户要求未启用类型不可发起新输入；打开旧深链仍可查看历史，不会因此停止原生正在执行的任务；
- *   3) 单草稿槽与模型回执：用户要求新建会话使用全局单一草稿 `$new`（优先读 `$new` 并将旧 `$new:*` 同步占位迁移清理），切换项目或实例不清空正文与附件；拒绝原生模型切换后显示原模型，送达后交给原生设置状态展示，菜单新选择带独立版本防迟到回执覆盖；用户要求新建沿用有效的模型和深度；目录未就绪时不能把已记住的模型误判为失效；用户要求新建会话恢复三项记忆，已有可用模型目录（含超过 55 分钟但在 7 天回退期内快照）直接复用并后台静默刷新，发送不等待网络刷新；
- *   4) 发送计时与停止语义：用户要求按阶段统计不同实例发送耗时（仅采集结构化耗时与元数据不记录正文）；用户要求 AGY 停止只按真实回执提示：取消通知写入仅表示已请求，不能提前显示“已停止”，Claude 沿用既有强制结束及清理回执，AGY 的轮次结束等待原生事件；
- *   5) Fast 开关与提示词优化：用户要求选择不支持 Fast 的模型时隐藏按钮、切回支持模型恢复原偏好；用户要求编辑消息或队列草稿时也可选择 Fast；只锁实际保存、提交待确认及不可写状态，不以编辑标记禁用；用户要求 Fast 保持现有即时切换流程，不得套用模型/思考深度等待任务结束的规则，只展示会话开关状态；用户要求提示词优化仅开放 Codex 与 Claude 实例（默认 codex:local）；用户要求 Codex 优化沿用模型目录返回的思考深度并遵循实例 Ultra 开关防御，Claude 仍受 Claude 支持集合约束；提示词优化按 [ownerScope, draftKey, queuedEditId] 追踪，用户要求触发提示词优化后，切换会话、新建会话、切换侧边标签或导航页等操作不能中断优化，且优化结果必须可靠写回原会话草稿（含前景面板、后台草稿与排队编辑草稿），同时不得覆盖其他会话草稿；用户要求仅 PC 网页和 Windows 客户端打开设置弹窗，手机/Android 保持原行为；用户要求模型输入同时支持搜索与手填名称，不能在目录很少或为空时隐藏搜索框；用户要求跨整行开关行使用非交互 div，点击标题与说明文字不误触右侧开关；用户要求：首次未手动选择模型时直接打开设置弹窗让用户选择实例与模型，不改动当前输入草稿；
- *   6) 定时发送交互：用户要求触发器顶部的标题不触发日期时间组件（不通过 `<label>` 转发点击或聚焦），无障碍名称由 trigger 的 aria-label 提供；用户要求替换原生 datetime-local 为统一公共日期时间组件 ui/datetime.js（左侧无标题快捷栏 + 右侧日历 + 底部双自定义 Select 与确定同行）；用户要求空输入时光标在定时标签后，有内容时标签置顶且保留原编辑位置；用户要求撤回到统一编辑框：先读取并可靠备份完整数据，再原子撤回，不再打开内容编辑弹窗；用户要求与排队消息一致：更多图标展开“编辑 / 删除”，不再把删除作为单击入口。
+ * 剪贴板粘贴与 Ctrl+V CF_HDROP 协调器（按 6072e9be6 恢复 LP-0114 C2-0211/C2-0217 & LP-0394）：
+ * 旧位置 assets/harness/attachments.js:2241-2326。
+ * - 用户要求图片、文件、目录可粘贴；独立客户端补读 CF_HDROP，网页只读取本次剪贴板授予的对象；
+ * - Ctrl+V 与 DOM paste 去重只添加一次，纯文字与纯图片不被本机文件粘贴拦截；
+ * - 读取中再次粘贴长文本返回 handled=true 并提示「附件正在读取，请稍后再粘贴长文本」。
  */
-export function usePromptComposerHandlers({
-  paneId,
-  backend,
-  text,
-  onTextChange,
-  isDisabled,
-  canManageAttachments,
-  unifiedStagedInputs = true,
-  attachments,
-  onAddAttachments,
-  slashItems,
-  workspaceFiles,
-  onSearchWorkspaceFiles,
-  onExecuteSlashCommand,
-  onSelectSkillItem,
-  onSelectFileMentionItem,
-  sendShortcut,
-  onSubmit,
-  onRecallLastQueuedMessage,
-  editingQueued = false,
-  onUndoQueuedEdit,
-  isComposerEmpty,
-  fileInputRef,
-}: UsePromptComposerHandlersOptions) {
-  const reactUid = useId();
-  const autocompleteMenuId = useMemo(() => `composer-autocomplete-${(paneId || reactUid).replace(/[^A-Za-z0-9_-]/g, "_")}`, [paneId, reactUid]);
-  const [caretPos, setCaretPos] = useState(text.length);
-  const [autocompleteIndex, setAutocompleteIndex] = useState(0);
-  const [escapedSlash, setEscapedSlash] = useState<EscapedMenuSuppressionEntry | null>(null);
-  const [escapedAt, setEscapedAt] = useState<EscapedMenuSuppressionEntry | null>(null);
-  const [dragOver, setDragOver] = useState(false);
-  const isComposingRef = useRef(false);
-  const queuedEditBaselineRef = useRef<string | null>(null);
+export function createLocalPasteCoordinator(params: LocalPasteCoordinatorParams) {
+  let pasteShortcutCounter = 0;
+  let plainTextPasteUntil = 0;
+  const schedule = params.scheduleTimer ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
+  const foldAsync = params.foldPastedTextImpl ?? foldPastedTextAsync;
+  const runGuarded = (task: (isCurrent: () => boolean) => Promise<void>) => runGuardedPasteTask(params, task);
 
-  useEffect(() => {
-    if (editingQueued) {
-      if (queuedEditBaselineRef.current === null) {
-        queuedEditBaselineRef.current = text;
-      }
-    } else {
-      queuedEditBaselineRef.current = null;
-    }
-  }, [editingQueued, text]);
-
-  const rawSlashQuery = useMemo(() => (slashItems.length > 0 ? readSlashQuery(text, caretPos, caretPos) : null), [caretPos, slashItems.length, text]);
-  const rawAtQuery = useMemo(
-    () => (workspaceFiles.length > 0 || onSearchWorkspaceFiles ? readAtQuery(text, caretPos, caretPos) : null),
-    [caretPos, onSearchWorkspaceFiles, text, workspaceFiles.length],
-  );
-
-  const activeTriggerQuery = useMemo<ActiveTriggerQuery | null>(() => {
-    if (isDisabled) return null;
-    if (rawSlashQuery) {
-      if (!evaluateEscapedMenuSuppression(escapedSlash, "/", rawSlashQuery, text, backend).blocked) return rawSlashQuery;
-    }
-    if (rawAtQuery) {
-      if (!evaluateEscapedMenuSuppression(escapedAt, "@", rawAtQuery, text, backend).blocked) return rawAtQuery;
-    }
-    return null;
-  }, [backend, escapedAt, escapedSlash, isDisabled, rawAtQuery, rawSlashQuery, text]);
-
-  const autocompleteEntries = useMemo(
-    () => buildFlattenedAutocompleteEntries(activeTriggerQuery, slashItems, workspaceFiles),
-    [activeTriggerQuery, slashItems, workspaceFiles],
-  );
-
-  const activeAutocompleteOptionId = useMemo(() => {
-    if (!activeTriggerQuery || autocompleteEntries.flat.length === 0) return null;
-    const clampedIdx = Math.max(0, Math.min(autocompleteIndex, autocompleteEntries.flat.length - 1));
-    const entry = autocompleteEntries.flat[clampedIdx];
-    return entry ? getAutocompleteOptionId(autocompleteMenuId, entry.id) : null;
-  }, [activeTriggerQuery, autocompleteEntries.flat, autocompleteIndex, autocompleteMenuId]);
-
-  useEffect(() => {
-    if (activeTriggerQuery?.trigger === "@") onSearchWorkspaceFiles?.(activeTriggerQuery.query);
-  }, [activeTriggerQuery, onSearchWorkspaceFiles]);
-
-  const handleSelectSlashItem = useCallback(
-    (item: SlashAutocompleteItem, query: ActiveTriggerQuery) => {
-      if (item.kind === "command") {
-        const { nextText, nextCaret } = applyInlineTriggerReplacement(text, query, "");
-        onTextChange(nextText);
-        setCaretPos(nextCaret);
-        onExecuteSlashCommand?.(item);
-        return;
-      }
-      const { nextText, nextCaret } = applyInlineTriggerReplacement(text, query, `/${item.name} `);
-      onTextChange(nextText);
-      setCaretPos(nextCaret);
-      if (item.path) {
-        onSelectSkillItem?.({ name: item.name, path: item.path, displayName: item.displayName, backend: item.backend });
-      }
-    },
-    [onExecuteSlashCommand, onSelectSkillItem, onTextChange, text],
-  );
-
-  const handleSelectFileMention = useCallback(
-    (file: WorkspaceFileCandidate, query: ActiveTriggerQuery) => {
-      // 直接复用 assets/harness/features/composer/file-mentions.js::formatFileMentionToken 单一真源
-      const token = `${formatFileMentionToken(file.path, Boolean(file.isDir))} `;
-      const { nextText, nextCaret } = applyInlineTriggerReplacement(text, query, token);
-      onTextChange(nextText);
-      setCaretPos(nextCaret);
-      onSelectFileMentionItem?.({ path: file.path, isDir: file.isDir, projectId: file.projectId, projectName: file.projectName });
-    },
-    [onSelectFileMentionItem, onTextChange, text],
-  );
-
-  const handleTriggerAttach = useCallback(async () => {
-    if (isDisabled || !canManageAttachments || !onAddAttachments) return;
-    const bridge = getDesktopLocalInputsBridge();
-    if (bridge) {
-      const picked = await pickDesktopLocalInputs(bridge);
-      if (picked.attachments.length > 0 || picked.notice) {
-        onAddAttachments(picked.attachments, picked.notice);
-      }
+  const handleShortcut = (event: Pick<KeyboardEvent, "ctrlKey" | "altKey" | "shiftKey" | "key" | "repeat"> & { readonly metaKey?: boolean }) => {
+    if ((event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey && event.key.toLowerCase() === "v") {
+      // 对齐 Codex App Shift+Paste 纯文本粘贴模式：短窗期内跳过 Skill Markdown/HTML 还原，按字面纯文本粘贴。（LP-0471 按 6072e9be6 恢复）
+      plainTextPasteUntil = Date.now() + 250;
       return;
     }
-    fileInputRef.current?.click();
-  }, [canManageAttachments, fileInputRef, isDisabled, onAddAttachments]);
+    if (!params.getBridge() || !event.ctrlKey || event.altKey || event.shiftKey || event.key.toLowerCase() !== "v" || event.repeat) return;
+    const version = params.getVersion();
+    const shortcut = ++pasteShortcutCounter;
+    schedule(() => {
+      if (params.getVersion() === version && shortcut === pasteShortcutCounter) void readNativePasteInputs(params);
+    }, 0);
+  };
+
+  const handlePaste = (event: { readonly clipboardData?: DataTransfer | null; readonly target?: EventTarget | null; preventDefault(): void }): boolean => {
+    ++pasteShortcutCounter;
+    const data = event.clipboardData;
+    const files = Array.from(data?.files ?? []);
+    const plainText = (data?.getData?.("text/plain") ?? "").replace(/\r\n?/g, "\n");
+    const html = data?.getData?.("text/html") ?? "";
+    let fileTransfer = false;
+    let capturedEntries: readonly unknown[] = [];
+    if (data) {
+      try {
+        fileTransfer = hasTransferFiles(data);
+        if (fileTransfer) capturedEntries = captureDropAttachmentsSync(data).entries;
+      } catch (error) {
+        event.preventDefault();
+        params.onAddAttachments([], error instanceof Error && error.message ? error.message : "无法读取粘贴的附件");
+        return true;
+      }
+    }
+    const onlyImages =
+      files.length > 0 &&
+      files.every(isImageInputFile) &&
+      capturedEntries.every(c => {
+        const cand = c as { entry?: { isDirectory?: boolean }; handle?: unknown; file?: File };
+        return !cand.entry?.isDirectory && !cand.handle && Boolean(cand.file) && isImageInputFile(cand.file);
+      });
+    const canAttach = params.canManageAttachments ? params.canManageAttachments() : true;
+    if (onlyImages) {
+      if (!canAttach) return false;
+      event.preventDefault();
+      // 按 6072e9be6 恢复（LP-0299）：旧位置 assets/harness/attachments.js:1840-1845,2241-2246；读取中拒绝重入，透传暂存校验链路。
+      if (params.isReading()) {
+        params.onAddAttachments([], "当前不能添加图片");
+        return true;
+      }
+      void runGuarded(async isCurrent => {
+        const res = await readImageFilesBatch(files, {
+          existingAttachments: params.getAttachments(),
+          unifiedStagedInputs: params.isUnifiedStaged?.(),
+          allowDesktopImages: params.allowDesktopImages?.(),
+          stageTransferredInputsImpl: params.stageTransferredInputsImpl,
+          fetchImpl: params.fetchImpl,
+          isDisabled: params.isDisabled(),
+          isLocked: params.isLocked(),
+          removableRemote: Boolean(params.getEditingQueued?.()),
+          isReading: false,
+          isCurrent,
+        });
+        if (!isCurrent() || res.aborted) return;
+        if (res.attachments.length > 0 || res.errors.length > 0) params.onAddAttachments(res.attachments, res.errors.join("；") || undefined);
+      });
+      return true;
+    }
+    if ((plainText || html) && !fileTransfer) {
+      return handlePastedTextAndMentions({
+        event,
+        plainText,
+        html,
+        canAttach,
+        params,
+        runGuarded,
+        foldAsync,
+        consumeForcePlainPaste: () => {
+          const force = Date.now() <= plainTextPasteUntil;
+          plainTextPasteUntil = 0;
+          return force;
+        },
+      });
+    }
+    if (!canAttach) return false;
+    if (!params.getBridge()) {
+      if (!fileTransfer) return false;
+      event.preventDefault();
+      const version = params.getVersion();
+      // 按 6072e9be6 恢复（LP-0299）：无桌面桥接（含侧边面板）粘贴时须透传 allowDesktopImages 与已捕获入口。
+      void dispatchDropAttachments({
+        dataTransfer: data,
+        captured: { hasFiles: true, entries: capturedEntries, files },
+        isDisabled: params.isDisabled(),
+        canManageAttachments: true,
+        existingCount: params.getAttachments().length,
+        existingAttachments: params.getAttachments(),
+        unifiedStagedInputs: params.isUnifiedStaged?.(),
+        desktopStagedSupported: false,
+        allowDesktopImages: params.allowDesktopImages?.(),
+        stageTransferredInputsImpl: params.stageTransferredInputsImpl,
+        fetchImpl: params.fetchImpl,
+        isCurrent: () => params.getVersion() === version,
+        onAddAttachments: params.onAddAttachments,
+      });
+      return true;
+    }
+    event.preventDefault();
+    void readNativePasteInputs(params, capturedEntries);
+    return true;
+  };
+
+  return {
+    handleShortcut,
+    handlePaste,
+    pasteFromClipboardBridge: () => pasteFromContextMenuClipboard(params, foldAsync),
+  };
+}
+
+/**
+ * 封装 PromptComposer 的补全、附件读取锁、防串页版本守卫、CF_HDROP 粘贴与键盘交互控制器。
+ * 用户要求对齐 Slash 抑制、中文 IME 实时联想、桌面 __ELVES_LOCAL_INPUTS__ 桥接、16 KiB 长文本折叠与切会话防串页。
+ */
+export function usePromptComposerHandlers(options: UsePromptComposerHandlersOptions) {
+  const {
+    paneId,
+    backend,
+    text,
+    isDisabled,
+    canManageAttachments,
+    unifiedStagedInputs = true,
+    allowFileInputs = true,
+    allowDesktopImages = false,
+    canReadDesktopImages = false,
+    editingLocked = false,
+    attachments,
+    onAddAttachments,
+    onRemoveAttachment,
+    sendShortcut,
+    blockedBy,
+    quoteConflictReason,
+    sendDisabled,
+    primaryButtonAction,
+    hasInput,
+    onNotice,
+    onSubmit,
+    onRecallLastQueuedMessage,
+    editingQueued = false,
+    onUndoQueuedEdit,
+    isComposerEmpty,
+    fileInputRef,
+  } = options;
+
+  const [isComposing, setIsComposing] = useState(false);
+  const ac = useComposerAutocomplete({ ...options, isComposing });
+  const [dragOver, setDragOver] = useState(false);
+  const [isReadingAttachments, setIsReadingAttachmentsState] = useState(false);
+  const isComposingRef = useRef(false);
+  const isReadingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const attachmentVersionRef = useRef(0);
+  const latestSnapshot = {
+    backend,
+    text,
+    caretPos: ac.caretPos,
+    editingQueued,
+    canManageAttachments,
+    attachments,
+    isDisabled,
+    editingLocked,
+    unifiedStagedInputs,
+    allowFileInputs,
+    allowDesktopImages,
+    slashItems: options.slashItems,
+    skills: options.skills,
+    fileMentions: options.fileMentions,
+    inlineQuotes: options.inlineQuotes,
+    onTextChange: options.onTextChange,
+    onSelectSkillItem: options.onSelectSkillItem,
+    onSelectFileMentionItem: options.onSelectFileMentionItem,
+    onAddAttachments,
+    onNotice,
+  };
+  const latestRef = useRef(latestSnapshot);
+  latestRef.current = latestSnapshot;
+
+  const setReading = useCallback((next: boolean) => {
+    isReadingRef.current = next;
+    setIsReadingAttachmentsState(next);
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    attachmentVersionRef.current += 1;
+    setReading(false);
+    return () => {
+      mountedRef.current = false;
+      attachmentVersionRef.current += 1;
+    };
+  }, [paneId, setReading]);
+
+  const stagedImageDowngradeNote = useStagedImageAutoInline({
+    attachments,
+    unifiedStagedInputs,
+    allowDesktopImages,
+    canReadDesktopImages,
+    isDisabled,
+    editingLocked,
+    isReadingRef,
+    versionRef: attachmentVersionRef,
+    setIsReading: setReading,
+    onRemoveAttachment,
+    onAddAttachments,
+  });
+
+  const localPasteCoordinator = useMemo(
+    () =>
+      createLocalPasteCoordinator({
+        getBridge: getDesktopLocalInputsBridge,
+        getAttachments: () => latestRef.current.attachments,
+        isDisabled: () => latestRef.current.isDisabled,
+        isLocked: () => latestRef.current.editingLocked,
+        isReading: () => isReadingRef.current,
+        setReading,
+        getVersion: () => attachmentVersionRef.current,
+        allowFileInputs: () => latestRef.current.allowFileInputs,
+        canManageAttachments: () => latestRef.current.canManageAttachments && Boolean(latestRef.current.onAddAttachments),
+        isUnifiedStaged: () => latestRef.current.unifiedStagedInputs,
+        allowDesktopImages: () => latestRef.current.allowDesktopImages,
+        getBackend: () => latestRef.current.backend,
+        getEditingQueued: () => latestRef.current.editingQueued,
+        isDisposed: () => !mountedRef.current,
+        getText: () => latestRef.current.text,
+        getSelection: () => ({ start: latestRef.current.caretPos, end: latestRef.current.caretPos }),
+        getExistingSkills: () => latestRef.current.skills ?? [],
+        getExistingFileMentions: () => latestRef.current.fileMentions ?? [],
+        getExistingInlineQuotes: () => latestRef.current.inlineQuotes ?? [],
+        getKnownSkillsById: () => indexKnownSkillsByPath(latestRef.current.slashItems),
+        onSelectSkillItem: skill => latestRef.current.onSelectSkillItem?.(skill),
+        onSelectFileMentionItem: mention => latestRef.current.onSelectFileMentionItem?.(mention),
+        // 按 6072e9be6 恢复（LP-0474）：旧位置 assets/harness/features/composer/composer-editor-bindings.js:142-172，透传粘贴 Skill 上限与去重提示。
+        onNotice: (message, isError) => latestRef.current.onNotice?.(message, isError),
+        onFallbackInsertText: (inserted, range) => {
+          const current = latestRef.current.text;
+          const next = `${current.slice(0, range.start)}${inserted}${current.slice(range.end)}`;
+          latestRef.current.onTextChange(next);
+          ac.setCaretPos(range.start + inserted.length);
+        },
+        onAddAttachments: (next, notice) => latestRef.current.onAddAttachments?.(next, notice),
+      }),
+    [ac.setCaretPos, setReading],
+  );
+
+  const { handleTriggerAttach, handleFileInputChange, handleDrop } = useComposerAttachmentCallbacks({
+    isDisabled,
+    canManageAttachments,
+    unifiedStagedInputs,
+    allowDesktopImages,
+    editingLocked,
+    editingQueued,
+    attachments,
+    onAddAttachments,
+    fileInputRef,
+    isReadingRef,
+    mountedRef,
+    attachmentVersionRef,
+    setReading,
+    setDragOver,
+  });
+
+  const handleRawPaste = useCallback(
+    (event: Pick<globalThis.ClipboardEvent, "clipboardData" | "target" | "preventDefault" | "defaultPrevented">): boolean => {
+      if (isDisabled || event.defaultPrevented) return false;
+      return localPasteCoordinator.handlePaste(event);
+    },
+    [isDisabled, localPasteCoordinator],
+  );
 
   const handlePaste = useCallback(
     (event: ClipboardEvent<HTMLElement>) => {
-      if (isDisabled || !canManageAttachments || !onAddAttachments) return;
-      handleAttachmentClipboardPaste(event, attachments, unifiedStagedInputs, onAddAttachments);
+      if (isDisabled || event.defaultPrevented) return;
+      localPasteCoordinator.handlePaste(event);
     },
-    [attachments, canManageAttachments, isDisabled, onAddAttachments, unifiedStagedInputs],
+    [isDisabled, localPasteCoordinator],
   );
 
-  const handleDrop = useCallback(
-    (event: DragEvent<HTMLElement>) => {
-      event.preventDefault();
-      setDragOver(false);
-      if (isDisabled || !canManageAttachments || !onAddAttachments) return;
-      const captured = captureDropAttachmentsSync(event.dataTransfer);
-      if (!captured.hasFiles || captured.files.length === 0) return;
-      const built = buildAttachmentsFromBrowserFiles(captured.files, { existingCount: attachments.length });
-      if (built.attachments.length > 0 || built.errors.length > 0) {
-        onAddAttachments(built.attachments, built.errors.join("；") || undefined);
-      }
-    },
-    [attachments.length, canManageAttachments, isDisabled, onAddAttachments],
-  );
-
-  const handleSelectionChanged = useCallback((info: { readonly caretOffset: number; readonly empty: boolean; readonly composing: boolean }) => {
-    setCaretPos(info.caretOffset);
-  }, []);
-
+  const handleSelectionChanged = useCallback((info: { readonly caretOffset: number }) => ac.setCaretPos(info.caretOffset), [ac.setCaretPos]);
   const handleCompositionStart = useCallback(() => {
     isComposingRef.current = true;
+    setIsComposing(true);
   }, []);
-
   const handleCompositionEnd = useCallback(() => {
     isComposingRef.current = false;
+    setIsComposing(false);
   }, []);
+  // 取回后的消息即为普通草稿，Ctrl+Z 遵循普通编辑区撤销历史，不再自动回插队列。（LP-0470 按 6072e9be6 恢复：旧位置 queued-edit.js:756-759）
+  const handleUndoAtEmptyHistory = useCallback(() => {}, []);
 
-  const handleUndoAtEmptyHistory = useCallback(() => {
-    if (editingQueued && onUndoQueuedEdit) {
-      onUndoQueuedEdit();
-    }
-  }, [editingQueued, onUndoQueuedEdit]);
-
-  /**
-   * 统一编辑器键盘拦截（C-09）：
-   * ProseMirror `onKeydown` 与 `<textarea>` `onKeyDown` 共用同一套 `/`、`@` 导航、空框 `ArrowUp` 队列撤回与编辑队列 `Ctrl+Z` 归还规则。
-   */
-  const handleSharedKeyDown = useCallback(
-    (event: KeyEventLike, source: "prosemirror" | "textarea"): boolean => {
-      const composing = Boolean(isComposingRef.current || event.isComposing || event.nativeEvent?.isComposing);
-      if (composing || isDisabled) return false;
-
-      if (activeTriggerQuery) {
-        const handled = handleAutocompleteMenuKey(event, {
-          activeTriggerQuery,
-          flatEntries: autocompleteEntries.flat,
-          autocompleteIndex,
-          text,
-          backend,
-          setAutocompleteIndex,
-          onSelectSlashItem: handleSelectSlashItem,
-          onSelectFileMention: handleSelectFileMention,
-          onEscapeTrigger: (entry, trigger) => {
-            if (trigger === "/") setEscapedSlash(entry);
-            else setEscapedAt(entry);
-          },
-        });
-        if (handled) return true;
-      }
-
-      // 用户要求参考 Codex App：空输入框且无弹出菜单打开时，按上方向键快捷取回最后一条可编辑的排队消息；
-      // 同步约定：输入历史已回到取回基线时，再按 Ctrl+Z 自动将当前排队编辑放回原队列位置。
-      const composerEmptyNow = isComposerEmpty !== undefined ? isComposerEmpty : !text;
-      if (event.key === "ArrowUp" && composerEmptyNow && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && onRecallLastQueuedMessage) {
-        event.preventDefault();
-        onRecallLastQueuedMessage();
-        return true;
-      }
-
-      if (
-        source === "textarea" &&
-        editingQueued &&
-        onUndoQueuedEdit &&
-        (event.ctrlKey || event.metaKey) &&
-        !event.altKey &&
-        !event.shiftKey &&
-        event.key.toLowerCase() === "z" &&
-        queuedEditBaselineRef.current !== null &&
-        text === queuedEditBaselineRef.current
-      ) {
-        event.preventDefault();
-        onUndoQueuedEdit();
-        return true;
-      }
-
-      // 用户要求（2026-12-08）：发送按钮处于禁用态时按 state.blockedBy 与 state.quoteConflictReason 分工处理快捷键：
-      // 1) 引用冲突（quotes-conflict，或 goal 态同时存在 quoteConflictReason）直接弹出提示并阻断，绝不穿透提交；
-      // 2) 纯锁定态（SILENT_KEY_BLOCKED_STATES，及非队列编辑下的 empty）静默阻断；
-      // 3) 其余前置校验提示态（goal / project-required / images-loading / fast-saving / permissions-saving / pending-receipt / compaction-* / images-unsupported / files-unsupported / claude-running 及队列编辑下的 empty）放行执行提交前置校验弹 notice(...) 且不穿透后端。
-      //
-      // 草稿/锚点与发送切会话隔离约束（对齐 draft-restore.js:258,575 / drafts.js:41 / session-send-controller.js:1903,2283,2392）：
-      // - 用户要求新建会话采用全局单一草稿 `$new`（对齐 Codex App）：优先读取新键 `$new`；若本地尚未迁移，则将首条非空旧 `$new:*` 记录同步占位到内存 `$new`，再异步落盘并清理全部历史旧 `$new:*` 孤儿键，避免异步 await 期间被并发恢复或用户输入竞态覆盖；
-      // - 用户要求拒绝原生模型切换后显示原模型；送达后交给原生设置状态展示，不保留已提交的本地覆盖值；菜单后来做出的新选择有独立版本，迟到回执不能清掉新草稿的模型或等级，复用 composer-rules 单一权威判定函数并传递 allowModelReset: false 避免重复清理；
-      // - 用户要求（2026-12-10）：排队消息取回为普通草稿时记录原队列位置锚点（后续消息 ID 列表），仅在草稿保持可见内容且普通发送重新进入队列时按锚点插回原队列位置，不影响空闲直发、目标模式、定时发送或新建会话，清空草稿后自动清除；
-      // - 用户要求（AGY-003）：点击停止后的最后一条消息必须仍可编辑，停止收尾解除 stopping 门禁后须立即触发消息重渲染避免停留在无编辑按钮的旧 DOM；
-      // - 用户要求（2026-12-08）：A 会话在发送中时，切换到其他已有会话或新建会话不得显示“发送中”或无法使用；切会话/重绑时立即清除旧会话遗留在主面板上的局部发送、停止与压缩提交展示态，切回原会话时由按归属隔离的 receipt-context 活动表自动恢复状态与防重保护。
-      if (source === "textarea" && event.key === "Enter") {
-        const shouldSend =
-          sendShortcut === "enter" ? !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey : (event.ctrlKey || event.metaKey) && !event.altKey;
-        if (shouldSend) {
-          event.preventDefault();
-          onSubmit();
-          return true;
-        }
-      }
-      return false;
-    },
-    [
-      activeTriggerQuery,
-      autocompleteEntries.flat,
-      autocompleteIndex,
-      backend,
-      editingQueued,
-      handleSelectFileMention,
-      handleSelectSlashItem,
-      isComposerEmpty,
-      isDisabled,
-      onRecallLastQueuedMessage,
-      onSubmit,
-      onUndoQueuedEdit,
-      sendShortcut,
-      text,
-    ],
-  );
-
-  const handleProseMirrorKeyDown = useCallback((event: KeyboardEvent) => handleSharedKeyDown(event, "prosemirror"), [handleSharedKeyDown]);
-
-  const handleTextareaKeyDown = useCallback(
-    (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
-      handleSharedKeyDown(event, "textarea");
-    },
-    [handleSharedKeyDown],
-  );
+  const { handleProseMirrorKeyDown, handleTextareaKeyDown } = useComposerKeyboardHandlers({
+    ac,
+    backend,
+    text,
+    isDisabled,
+    isComposerEmpty,
+    editingQueued,
+    sendShortcut,
+    blockedBy,
+    quoteConflictReason,
+    sendDisabled,
+    primaryButtonAction,
+    hasInput,
+    isComposingRef,
+    onShortcut: localPasteCoordinator.handleShortcut,
+    onNotice,
+    onRecallLastQueuedMessage,
+    onUndoQueuedEdit,
+    onSubmit,
+  });
 
   return {
-    caretPos,
-    setCaretPos,
-    autocompleteMenuId,
-    activeAutocompleteOptionId,
-    autocompleteIndex,
-    setAutocompleteIndex,
-    activeTriggerQuery,
+    ...ac,
     dragOver,
     setDragOver,
-    handleSelectSlashItem,
-    handleSelectFileMention,
+    isReadingAttachments,
+    stagedImageDowngradeNote,
     handleTriggerAttach,
+    handleFileInputChange,
     handlePaste,
+    handleRawPaste,
+    pasteFromClipboardBridge: localPasteCoordinator.pasteFromClipboardBridge,
     handleDrop,
     handleTextareaKeyDown,
     handleProseMirrorKeyDown,

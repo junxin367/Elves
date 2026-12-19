@@ -12,15 +12,15 @@ const PIERRE_DIFF_WORKER_ENTRY = fileURLToPath(import.meta.resolve("@pierre/diff
 // 构建期按需裁剪 Shiki / @pierre/diffs 中永不触发的 WASM 引擎、闲置主题与 170+ 冷门语言包（零修改 node_modules）：
 // 1. 生产 CSP（script-src 'self'）禁用了 wasm-eval，且已锁死 preferredHighlighter: "shiki-js" 与 createJavaScriptRegexEngine；
 // 2. 主题固定使用 github-light-high-contrast / github-dark-high-contrast（保留 github-light/dark 兜底）；
-// 3. 保留开发场景高频 50+ 主流语言及其别名，未收录冷门语言（如 emacs-lisp 790kB / wolfram 262kB）自动降级纯文本，
-//    同时把产物总体积与 chunk 数稳定控制在 build-workspace.mjs（8 MiB）与 sw.js（512 文件）预算内。
+// 3. 保留开发场景高频主流语言及其别名，未收录冷门语言（如 emacs-lisp 790kB / wolfram 262kB）自动降级纯文本；
+//    用户明确授权（2026-12-19，LP-0882）：额外裁剪 cpp（含别名 c++/hpp）、php 与 objective-c（含别名 objc/obj-c）语言包，
+//    以将产物总体积与 chunk 数稳定控制在 build-workspace.mjs（8 MiB）与 sw.js（512 文件）预算内。
 const KEPT_SHIKI_THEMES = new Set(["github-light-high-contrast", "github-dark-high-contrast", "github-light", "github-dark"]);
 
 const KEPT_SHIKI_LANGS = [
   "bat",
   "c",
   "cmake",
-  "cpp",
   "csharp",
   "css",
   "dart",
@@ -46,9 +46,7 @@ const KEPT_SHIKI_LANGS = [
   "make",
   "markdown",
   "nginx",
-  "objective-c",
   "perl",
-  "php",
   "powershell",
   "prisma",
   "proto",
@@ -76,7 +74,6 @@ const KEPT_SHIKI_LANG_ALIASES: Readonly<Record<string, string>> = {
   bash: "shellscript",
   batch: "bat",
   "c#": "csharp",
-  "c++": "cpp",
   cjs: "javascript",
   cs: "csharp",
   cts: "typescript",
@@ -85,7 +82,6 @@ const KEPT_SHIKI_LANG_ALIASES: Readonly<Record<string, string>> = {
   golang: "go",
   gql: "graphql",
   h: "c",
-  hpp: "cpp",
   htm: "html",
   js: "javascript",
   kt: "kotlin",
@@ -94,8 +90,6 @@ const KEPT_SHIKI_LANG_ALIASES: Readonly<Record<string, string>> = {
   md: "markdown",
   mjs: "javascript",
   mts: "typescript",
-  objc: "objective-c",
-  "obj-c": "objective-c",
   patch: "diff",
   ps: "powershell",
   ps1: "powershell",
@@ -117,6 +111,8 @@ const VIRTUAL_PIERRE_THEMES_ID = "\0elves-pierre-themes";
 const VIRTUAL_UNUSED_WASM_ID = "\0elves-unused-wasm-stub";
 const VIRTUAL_UNUSED_HIGHLIGHTS_ID = "\0elves-unused-highlights-stub";
 const VIRTUAL_UNUSED_PIERRE_THEMES_ID = "\0elves-unused-pierre-themes-stub";
+const VIRTUAL_UNUSED_SHIKI_LANG_ID = "\0elves-unused-shiki-lang-stub";
+const PRUNED_SHIKI_LANGS = new Set(["cpp", "cpp-macro", "php", "objective-c"]);
 
 function pruneUnusedShikiAndWasmAssets({ workerBundle = false }: { readonly workerBundle?: boolean } = {}): Plugin {
   return {
@@ -131,6 +127,15 @@ function pruneUnusedShikiAndWasmAssets({ workerBundle = false }: { readonly work
       if (source.startsWith("@shikijs/themes/")) {
         const themeId = source.slice("@shikijs/themes/".length);
         if (!KEPT_SHIKI_THEMES.has(themeId)) return VIRTUAL_UNUSED_PIERRE_THEMES_ID;
+      }
+      // 同步拦截 @shikijs/langs 内部语言包（如 ruby.mjs）对用户明确裁剪语言（cpp/php/objective-c）的嵌套静态导入，避免 789 KB cpp 语法被内联回保留语言 chunk。
+      if (source.startsWith("@shikijs/langs/")) {
+        const langId = source.slice("@shikijs/langs/".length).replace(/\.m?js$/, "");
+        if (PRUNED_SHIKI_LANGS.has(langId)) return VIRTUAL_UNUSED_SHIKI_LANG_ID;
+      }
+      if (importer && importer.replaceAll("\\", "/").includes("/@shikijs/langs/") && source.startsWith("./")) {
+        const langId = source.slice(2).replace(/\.m?js$/, "");
+        if (PRUNED_SHIKI_LANGS.has(langId)) return VIRTUAL_UNUSED_SHIKI_LANG_ID;
       }
       if (
         importer &&
@@ -192,6 +197,9 @@ function pruneUnusedShikiAndWasmAssets({ workerBundle = false }: { readonly work
       }
       if (id === VIRTUAL_UNUSED_PIERRE_THEMES_ID) {
         return `export default {}; export const themes = { getTheme: () => undefined, hasTheme: () => false, getThemes: () => [], getThemeNames: () => [] }; export const bundledThemes = {}; export const bundledLanguages = {}; export const bundledLanguagesBase = {}; export const bundledLanguagesAlias = {}; export const bundledLanguagesInfo = []; export class LiveTokenizer {} export const codeToTokens = () => []; export const isSupportedLanguage = () => false; export const registerLanguages = () => {};`;
+      }
+      if (id === VIRTUAL_UNUSED_SHIKI_LANG_ID) {
+        return `export default [];`;
       }
       return null;
     },

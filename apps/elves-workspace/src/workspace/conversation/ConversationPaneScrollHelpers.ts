@@ -1,0 +1,408 @@
+import { showToast } from "@elves/ui";
+import { type RefObject, useCallback, useEffect, useRef, useState } from "react";
+import type { CopyImageResult, MediaPreviewTarget } from "../../engines/markdown";
+import {
+  type ActivityStepItem,
+  type ComposerAttachmentRef,
+  type ConversationPaneIdentity,
+  type TopQuoteCard,
+  type TranscriptItem,
+  type TranscriptMediaAsset,
+  type TranscriptWindowMode,
+  USER_MSG_NAV_FLASH_MS,
+  type UserMessageNavEntry,
+  shouldSuppressReadReport,
+} from "./conversationModel";
+import type { VideoPreviewTarget } from "./conversationPaneTypes";
+import { buildStagedVideoUrl, safeInlineSvgSource } from "./localInputsBridge";
+
+// 按 6072e9be6 恢复（LP-0390）：计算 MediaLightbox allowSvg 标记，放行安全内联 SVG 与流程图
+export function shouldAllowSvgInLightbox(src: string | undefined, isFlowchart = false): boolean {
+  if (isFlowchart) return true;
+  return Boolean(safeInlineSvgSource(src));
+}
+
+// 按 6072e9be6 恢复（LP-0524）：编辑区已暂存视频附件构造统一视频预览灯箱目标（Range 播放 + 封面）
+export function buildAttachmentVideoPreviewTarget(attachment: ComposerAttachmentRef): VideoPreviewTarget | null {
+  const src = buildStagedVideoUrl(attachment, false) || attachment.previewUrl || "";
+  if (!src) return null;
+  const poster = buildStagedVideoUrl(attachment, true) || attachment.posterUrl;
+  return { src, poster, title: attachment.name || "视频预览" };
+}
+
+export function notifyCopyImageStatus(res: CopyImageResult) {
+  showToast(res.message, { variant: res.ok ? "default" : "danger" });
+}
+
+/** 按 6072e9be6 恢复（LP-0552）：旧位置 assets/harness/features/conversation/conversation-pane.js:1374-1378，区分会话记录同步中与普通加载失败标题。 */
+export function resolveHistoryErrorTitle(errorCode?: string | null): string {
+  const normalized = typeof errorCode === "string" ? errorCode.trim() : "";
+  if (normalized === "sessionStoreSyncing" || normalized === "session_store_syncing") {
+    return "会话记录同步中";
+  }
+  return "最新消息加载失败";
+}
+
+export interface MissingThreadState {
+  readonly missing: boolean;
+  readonly checking: boolean;
+  readonly reason: string;
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0552）：旧位置 assets/harness/features/conversation/conversation-pane.js:1340-1368
+ * 侧边/子智能体记录缺失“重新检查”完整保护状态机：
+ * 离线不擦除缺失保护并提示离线文案；检查中保持 missing=true + checking=true；失败保留缺失保护并展示失败提示。
+ */
+export async function executeMissingThreadRecheck(params: {
+  readonly checking: boolean;
+  readonly paneOnline: boolean;
+  readonly currentReason?: string;
+  readonly reloadThread: () => Promise<unknown>;
+  readonly onStateChange: (next: MissingThreadState) => void;
+}): Promise<boolean> {
+  if (params.checking) return false;
+  if (!params.paneOnline) {
+    params.onStateChange({
+      missing: true,
+      checking: false,
+      reason: "当前已离线，请待连接恢复后再重新检查。",
+    });
+    return false;
+  }
+  // 借助正交状态模型：检查开始仅推进 checking=true，availability 天然保持 missing=true，绝不擦除缺失保护。（LP-0552 按 6072e9be6 恢复）
+  params.onStateChange({
+    missing: true,
+    checking: true,
+    reason: params.currentReason ?? "",
+  });
+  try {
+    await params.reloadThread();
+    params.onStateChange({ missing: false, checking: false, reason: "" });
+    return true;
+  } catch (error) {
+    const rawMsg = error instanceof Error ? error.message.trim() : "";
+    params.onStateChange({
+      missing: true,
+      checking: false,
+      reason: rawMsg || "重新检查会话失败，请稍后重试。",
+    });
+    return false;
+  }
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0552）：旧位置 assets/harness/features/conversation/conversation-pane.js:924-938
+ * 供导航栏拖扫（Scrub）命中本地已加载但 DOM 已被虚拟卸载的轮次时同步估算偏移，严禁触发远程补载。
+ */
+export function estimateVirtualTurnScrollTop(items: readonly TranscriptItem[], targetTurnId: string, scrollHeight: number, clientHeight = 0): number {
+  if (!targetTurnId || items.length === 0) return -1;
+  const targetIndex = items.findIndex(item => item.turnId === targetTurnId);
+  if (targetIndex < 0) return -1;
+  const maxScroll = Math.max(0, scrollHeight - Math.max(0, clientHeight));
+  const ratio = items.length <= 1 ? 0 : targetIndex / (items.length - 1);
+  return Math.max(0, Math.round(ratio * maxScroll) - 24);
+}
+
+/** 按 6072e9be6 恢复（LP-0552）：拖扫命中本地已加载轮次时即时估算偏移滚动并解除自动贴底，未加载轮次返回 false 不触发远程补载。 */
+export function scrollTranscriptToVirtualTurn(params: {
+  readonly turnId: string;
+  readonly items: readonly TranscriptItem[];
+  readonly scroller: { scrollTop: number; readonly scrollHeight: number; readonly clientHeight: number } | null | undefined;
+  readonly findRenderedTurnNode?: (turnId: string) => { readonly scrollIntoView?: (opts?: ScrollIntoViewOptions) => void } | null;
+  readonly onDetachAutoFollow?: () => void;
+  readonly onBeginProgrammaticNav?: () => void;
+}): boolean {
+  const { turnId, items, scroller, findRenderedTurnNode, onDetachAutoFollow, onBeginProgrammaticNav } = params;
+  if (!turnId || !scroller) return false;
+  const hasLocalTurn = items.some(item => item.turnId === turnId);
+  if (!hasLocalTurn) return false;
+  onDetachAutoFollow?.();
+  onBeginProgrammaticNav?.();
+  const renderedNode = findRenderedTurnNode?.(turnId) ?? null;
+  if (renderedNode && typeof renderedNode.scrollIntoView === "function") {
+    renderedNode.scrollIntoView({ block: "start", behavior: "auto" });
+    return true;
+  }
+  const targetTop = estimateVirtualTurnScrollTop(items, turnId, scroller.scrollHeight, scroller.clientHeight);
+  if (targetTop < 0) return false;
+  scroller.scrollTop = targetTop;
+  return true;
+}
+
+export interface ImageViewEntry {
+  readonly id: string;
+  readonly url: string;
+  readonly alt: string;
+  readonly pathLabel: string;
+}
+
+// 按 6072e9be6 恢复（LP-0624）：旧位置 assets/harness/features/messages/media.js:1079-1133
+// 按每条 imagePaths / source 路径配对 remoteImages，有图默认 alt="已检查的图片"，无图保留路径并渲染「图片预览不可用」占位。
+export function collectImageViewEntries(steps: readonly ActivityStepItem[]): readonly ImageViewEntry[] {
+  const out: ImageViewEntry[] = [];
+  for (const step of steps) {
+    const remoteList = Array.isArray(step.remoteImages) ? step.remoteImages : [];
+    const rawPaths = Array.isArray(step.imagePaths) && step.imagePaths.length > 0 ? step.imagePaths : step.source ? [step.source] : [];
+    const validPaths = rawPaths.filter(p => typeof p === "string" && p.trim().length > 0);
+    if (validPaths.length > 0) {
+      const matchedIndexes = new Set<number>();
+      validPaths.forEach((pathItem, idx) => {
+        const matchIdx = remoteList.findIndex(raw => String((raw as Record<string, unknown>).source || "").trim() === pathItem);
+        const rec = matchIdx >= 0 ? (remoteList[matchIdx] as Record<string, unknown>) : null;
+        if (matchIdx >= 0) matchedIndexes.add(matchIdx);
+        const url = rec ? String(rec.url || rec.dataUrl || rec.src || "").trim() : "";
+        out.push({ id: `${step.id}-p-${idx}`, url, alt: "已检查的图片", pathLabel: pathItem });
+      });
+      remoteList.forEach((raw, idx) => {
+        if (matchedIndexes.has(idx)) return;
+        const rec = raw as Record<string, unknown>;
+        const url = String(rec.url || rec.dataUrl || rec.src || "").trim();
+        const pathLabel = String(rec.source || rec.name || step.title || "").trim();
+        out.push({ id: `${step.id}-r-${idx}`, url, alt: "已检查的图片", pathLabel });
+      });
+      continue;
+    }
+    if (remoteList.length > 0) {
+      remoteList.forEach((raw, idx) => {
+        const rec = raw as Record<string, unknown>;
+        const url = String(rec.url || rec.dataUrl || rec.src || "").trim();
+        const pathLabel = String(rec.source || rec.name || step.title || "").trim();
+        out.push({ id: `${step.id}-r-${idx}`, url, alt: "已检查的图片", pathLabel });
+      });
+      continue;
+    }
+    if (step.imageUrl) {
+      out.push({ id: `${step.id}-u`, url: step.imageUrl, alt: "已检查的图片", pathLabel: step.source || step.title || "" });
+    }
+  }
+  return out;
+}
+
+export function useConversationPaneInteractions({
+  transcriptHostRef,
+  threadId,
+  bindingEpoch,
+  onJumpToMessage,
+  onJumpToQuoteSource,
+  onOpenVideo,
+}: {
+  readonly transcriptHostRef: RefObject<HTMLDivElement | null>;
+  readonly threadId: string | null;
+  readonly bindingEpoch: number;
+  readonly onJumpToMessage?: (messageId: string, entry?: UserMessageNavEntry) => void;
+  readonly onJumpToQuoteSource?: (quote: TopQuoteCard) => void;
+  readonly onOpenVideo?: (target: VideoPreviewTarget) => void;
+}) {
+  const [leftGutterPx, setLeftGutterPx] = useState(0);
+  const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
+  const [lightboxState, setLightboxState] = useState<{
+    open: boolean;
+    src: string;
+    alt: string;
+    items: readonly TranscriptMediaAsset[];
+    activeIndex: number;
+    isFlowchart: boolean;
+    allowSvg: boolean;
+  }>({
+    open: false,
+    src: "",
+    alt: "",
+    items: [],
+    activeIndex: 0,
+    isFlowchart: false,
+    allowSvg: false,
+  });
+  const [videoLightboxState, setVideoLightboxState] = useState<{
+    open: boolean;
+    src: string;
+    poster?: string;
+    title: string;
+  }>({
+    open: false,
+    src: "",
+    poster: undefined,
+    title: "",
+  });
+
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // 用户要求（I-07 / V-02）：切换会话 threadId 或 bindingEpoch 时自动关闭当前打开的图片/视频灯箱，避免跨会话残留预览
+  useEffect(() => {
+    setLightboxState(prev => (prev.open ? { ...prev, open: false } : prev));
+    setVideoLightboxState(prev => (prev.open ? { ...prev, open: false } : prev));
+  }, [threadId, bindingEpoch]);
+
+  useEffect(() => {
+    const host = transcriptHostRef.current;
+    if (!host || typeof ResizeObserver === "undefined") return;
+    const updateGutter = () => {
+      const width = host.clientWidth;
+      setLeftGutterPx(Math.max(0, (width - Math.min(width, 950)) / 2));
+    };
+    updateGutter();
+    const observer = new ResizeObserver(updateGutter);
+    observer.observe(host);
+    return () => observer.disconnect();
+  }, [transcriptHostRef]);
+
+  useEffect(
+    () => () => {
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    },
+    [],
+  );
+
+  const handleJumpToMessage = useCallback(
+    (messageId: string, entry?: UserMessageNavEntry) => {
+      setHighlightedMessageId(messageId);
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = setTimeout(() => {
+        setHighlightedMessageId(prev => (prev === messageId ? null : prev));
+      }, USER_MSG_NAV_FLASH_MS);
+
+      const host = transcriptHostRef.current;
+      if (host) {
+        const escaped = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(messageId) : messageId.replace(/"/g, '\\"');
+        const targetEl = host.querySelector(`[data-message-id="${escaped}"]`);
+        if (targetEl instanceof HTMLElement) targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+      onJumpToMessage?.(messageId, entry);
+    },
+    [onJumpToMessage, transcriptHostRef],
+  );
+
+  const handleJumpToQuoteSource = useCallback(
+    (quote: TopQuoteCard) => {
+      if (quote.sourceMessageId) handleJumpToMessage(quote.sourceMessageId);
+      onJumpToQuoteSource?.(quote);
+    },
+    [handleJumpToMessage, onJumpToQuoteSource],
+  );
+
+  const handleOpenMediaImage = useCallback((asset: TranscriptMediaAsset, allMedia: readonly TranscriptMediaAsset[]) => {
+    const images = allMedia.filter(entry => entry.kind === "image" && Boolean(entry.url));
+    const idx = Math.max(
+      0,
+      images.findIndex(entry => entry.id === asset.id),
+    );
+    setLightboxState({
+      open: true,
+      src: asset.url,
+      alt: asset.alt || "预览图片",
+      items: images,
+      activeIndex: idx,
+      isFlowchart: false,
+      allowSvg: shouldAllowSvgInLightbox(asset.url, false),
+    });
+  }, []);
+
+  const handlePreviewMarkdownMedia = useCallback((target: MediaPreviewTarget) => {
+    if (!target.src) return;
+    const item: TranscriptMediaAsset = { id: target.src, kind: "image", url: target.src, alt: target.alt || "预览图片" };
+    const isFlowchart = target.kind === "mermaid";
+    setLightboxState({
+      open: true,
+      src: target.src,
+      alt: target.alt || "预览图片",
+      items: [item],
+      activeIndex: 0,
+      isFlowchart,
+      allowSvg: shouldAllowSvgInLightbox(target.src, isFlowchart),
+    });
+  }, []);
+
+  const handlePreviewAttachmentImage = useCallback((attachment: ComposerAttachmentRef) => {
+    const src = attachment.previewUrl || attachment.dataUrl || "";
+    if (!src) return;
+    const item: TranscriptMediaAsset = { id: attachment.id, kind: "image", url: src, alt: attachment.name };
+    setLightboxState({
+      open: true,
+      src,
+      alt: attachment.name,
+      items: [item],
+      activeIndex: 0,
+      isFlowchart: false,
+      allowSvg: shouldAllowSvgInLightbox(src, false),
+    });
+  }, []);
+
+  const handlePreviewVideo = useCallback(
+    (target: VideoPreviewTarget) => {
+      if (!target.src) return;
+      if (onOpenVideo) {
+        onOpenVideo(target);
+        return;
+      }
+      setVideoLightboxState({
+        open: true,
+        src: target.src,
+        poster: target.poster,
+        title: target.title || "视频预览",
+      });
+    },
+    [onOpenVideo],
+  );
+
+  const handleOpenMediaVideo = useCallback(
+    (asset: TranscriptMediaAsset) => {
+      if (!asset.url) return;
+      handlePreviewVideo({
+        src: asset.url,
+        poster: asset.posterUrl,
+        title: asset.name || asset.alt || "视频附件",
+      });
+    },
+    [handlePreviewVideo],
+  );
+
+  const handlePreviewAttachmentVideo = useCallback(
+    (attachment: ComposerAttachmentRef) => {
+      const target = buildAttachmentVideoPreviewTarget(attachment);
+      if (target) handlePreviewVideo(target);
+    },
+    [handlePreviewVideo],
+  );
+
+  const closeVideoLightbox = useCallback(() => {
+    setVideoLightboxState(prev => (prev.open ? { ...prev, open: false } : prev));
+  }, []);
+
+  return {
+    leftGutterPx,
+    highlightedMessageId,
+    lightboxState,
+    setLightboxState,
+    videoLightboxState,
+    closeVideoLightbox,
+    handleJumpToMessage,
+    handleJumpToQuoteSource,
+    handleOpenMediaImage,
+    handlePreviewMarkdownMedia,
+    handlePreviewAttachmentImage,
+    handlePreviewAttachmentVideo,
+    handlePreviewVideo,
+    handleOpenMediaVideo,
+  };
+}
+
+// 按 6072e9be6 恢复（LP-0554 / LP-0638）：旧位置 assets/harness/features/conversation/conversation-pane.js:1757-1764 & features/messages/user-content.js:374
+// 到达底部已读上报守卫：仅 capabilities.readReceipts && !DETACHED && !readOnly && !isActiveThread && autoFollow !== false 时上报已读。
+export function canTriggerPaneReachedBottomRead(input: {
+  readonly pane: ConversationPaneIdentity & { readonly capabilities: ConversationPaneIdentity["capabilities"] & { readonly readReceipts?: boolean } };
+  readonly windowMode: TranscriptWindowMode;
+  readonly isRunning?: boolean;
+  readonly isActiveThread?: boolean;
+  readonly autoFollow?: boolean;
+  readonly visible?: boolean;
+}): boolean {
+  if (input.windowMode === "detached") return false;
+  if (input.visible === false) return false;
+  if (input.autoFollow === false) return false;
+  if (!input.pane.threadId) return false;
+  const readReceipts = typeof input.pane.capabilities.readReceipts === "boolean" ? input.pane.capabilities.readReceipts : input.pane.paneKind !== "subagent";
+  if (!readReceipts) return false;
+  if (shouldSuppressReadReport({ windowMode: input.windowMode, isReadOnly: input.pane.capabilities.readOnly, autoFollow: input.autoFollow })) return false;
+  if (input.isRunning === true || input.isActiveThread === true) return false;
+  return true;
+}

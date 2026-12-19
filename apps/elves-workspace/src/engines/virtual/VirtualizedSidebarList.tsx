@@ -9,6 +9,8 @@ import {
   type FlattenedSidebarSectionRow,
   type FlattenedSidebarThreadRow,
   type FlattenSidebarTreeOptions,
+  type PressFreezeGate,
+  createPressFreezeGate,
   flattenSidebarTree,
   SIDEBAR_EMPTY_PROJECT_ROW_HEIGHT_PX,
   SIDEBAR_LOAD_MORE_ROW_HEIGHT_PX,
@@ -50,10 +52,14 @@ export interface VirtualizedSidebarListProps {
   readonly groups: readonly VirtualSidebarProjectGroup[];
   /** 置顶会话列表 */
   readonly pinnedThreads?: readonly VirtualSidebarThread[];
+  /** 按 6072e9be6 恢复（LP-0005）：旧位置 assets/harness/features/sidebar/list.js:1854-1862；项目视图底部无项目归属「最近」会话列表 */
+  readonly recentThreads?: readonly VirtualSidebarThread[];
   /** 已折叠的项目 ID 集合 */
   readonly collapsedProjectIds?: ReadonlySet<string> | readonly string[] | null;
   /** 关键词或完整筛选条件 */
   readonly filter?: string | SidebarTreeFilter | null;
+  /** 外部预过滤时显式声明是否处于搜索态（搜索态强制展开全部折叠分区与项目） */
+  readonly searchActive?: boolean;
   /** 置顶分区标题文案，默认“置顶” */
   readonly pinnedSectionLabel?: string;
   /** 置顶分区是否折叠 */
@@ -64,6 +70,10 @@ export interface VirtualizedSidebarListProps {
   readonly projectsSectionLabel?: string;
   /** 项目顶级分组是否折叠 */
   readonly projectsSectionCollapsed?: boolean;
+  /** 项目视图底部「最近」分区标题文案，默认“最近” */
+  readonly recentSectionLabel?: string;
+  /** 项目视图底部「最近」分区是否折叠 */
+  readonly recentSectionCollapsed?: boolean;
   /** 是否在原项目下隐藏已置顶会话，默认 `true` */
   readonly deduplicatePinnedFromProjects?: boolean;
   /** 按 v0.1.3 基线还原（UIP-0092）：项目视图每组默认展示条数（非搜索态生效） */
@@ -90,12 +100,16 @@ export interface VirtualizedSidebarListProps {
   readonly onTogglePinnedSection?: (nextCollapsed: boolean) => void;
   /** 切换“项目”顶级分组折叠/展开状态 */
   readonly onToggleProjectsSection?: (nextCollapsed: boolean) => void;
+  /** 切换项目视图底部「最近」分区折叠/展开状态 */
+  readonly onToggleRecentSection?: (nextCollapsed: boolean) => void;
   /** 自定义分区标题行内容 */
   readonly renderSectionRow?: (row: FlattenedSidebarSectionRow, context: SidebarRowRenderContext) => ReactNode;
   /** 自定义项目标题行内容 */
   readonly renderProjectRow?: (row: FlattenedSidebarProjectRow, context: SidebarRowRenderContext) => ReactNode;
   /** 自定义会话行内容 */
   readonly renderThreadRow?: (row: FlattenedSidebarThreadRow, context: SidebarRowRenderContext) => ReactNode;
+  /** 按 6072e9be6 恢复（LP-0044）：按压期间冻结平铺列表重排，待 click/松手解锁后立即补绘最新快照 */
+  readonly freezeUpdates?: boolean;
   /** 无结果空态 */
   readonly emptyState?: ReactNode;
   /** 滚动容器类名 */
@@ -105,7 +119,7 @@ export interface VirtualizedSidebarListProps {
 }
 
 type DisplaySidebarSectionRow = Omit<FlattenedSidebarSectionRow, "sectionId"> & {
-  readonly sectionId: "pinned" | "projects";
+  readonly sectionId: "pinned" | "projects" | "recent";
 };
 
 type DisplaySidebarItem = Exclude<FlattenedSidebarItem, FlattenedSidebarSectionRow> | DisplaySidebarSectionRow;
@@ -245,10 +259,12 @@ function ChevronIcon({ collapsed }: { readonly collapsed: boolean }) {
   );
 }
 
-function isRowInteractive(item: DisplaySidebarItem, hasPinnedToggle: boolean, hasProjectsToggle: boolean): boolean {
+function isRowInteractive(item: DisplaySidebarItem, hasPinnedToggle: boolean, hasProjectsToggle: boolean, hasRecentToggle: boolean): boolean {
   if (item.kind === "empty-project") return false;
   if (item.kind === "section") {
-    return item.sectionId === "projects" ? hasProjectsToggle : hasPinnedToggle;
+    if (item.sectionId === "projects") return hasProjectsToggle;
+    if (item.sectionId === "recent") return hasRecentToggle;
+    return hasPinnedToggle;
   }
   return true;
 }
@@ -259,31 +275,38 @@ function findNextInteractiveIndex(
   step: 1 | -1,
   hasPinnedToggle: boolean,
   hasProjectsToggle: boolean,
+  hasRecentToggle: boolean,
 ): number {
   const len = items.length;
   if (len === 0) return -1;
   let idx = startIndex + step;
   while (idx >= 0 && idx < len) {
     const item = items[idx];
-    if (item && isRowInteractive(item, hasPinnedToggle, hasProjectsToggle)) return idx;
+    if (item && isRowInteractive(item, hasPinnedToggle, hasProjectsToggle, hasRecentToggle)) return idx;
     idx += step;
   }
   return -1;
 }
 
-function findEdgeInteractiveIndex(items: readonly DisplaySidebarItem[], edge: "first" | "last", hasPinnedToggle: boolean, hasProjectsToggle: boolean): number {
+function findEdgeInteractiveIndex(
+  items: readonly DisplaySidebarItem[],
+  edge: "first" | "last",
+  hasPinnedToggle: boolean,
+  hasProjectsToggle: boolean,
+  hasRecentToggle: boolean,
+): number {
   const len = items.length;
   if (len === 0) return -1;
   if (edge === "first") {
     for (let i = 0; i < len; i++) {
       const item = items[i];
-      if (item && isRowInteractive(item, hasPinnedToggle, hasProjectsToggle)) return i;
+      if (item && isRowInteractive(item, hasPinnedToggle, hasProjectsToggle, hasRecentToggle)) return i;
     }
     return -1;
   }
   for (let i = len - 1; i >= 0; i--) {
     const item = items[i];
-    if (item && isRowInteractive(item, hasPinnedToggle, hasProjectsToggle)) return i;
+    if (item && isRowInteractive(item, hasPinnedToggle, hasProjectsToggle, hasRecentToggle)) return i;
   }
   return -1;
 }
@@ -313,13 +336,17 @@ function isInteractiveDescendantEvent(target: EventTarget | null, currentTarget:
 export function VirtualizedSidebarList({
   groups,
   pinnedThreads,
+  recentThreads,
   collapsedProjectIds,
   filter,
+  searchActive: explicitSearchActive,
   pinnedSectionLabel = "置顶",
   pinnedSectionCollapsed = false,
   showProjectsSection = true,
   projectsSectionLabel = "项目",
   projectsSectionCollapsed = false,
+  recentSectionLabel = "最近",
+  recentSectionCollapsed = false,
   deduplicatePinnedFromProjects = true,
   projectThreadLimit = null,
   expandedProjectLimits = null,
@@ -333,9 +360,11 @@ export function VirtualizedSidebarList({
   onToggleProject,
   onTogglePinnedSection,
   onToggleProjectsSection,
+  onToggleRecentSection,
   renderSectionRow,
   renderProjectRow,
   renderThreadRow,
+  freezeUpdates = false,
   emptyState,
   className,
   "aria-label": ariaLabel = "会话与项目侧栏列表",
@@ -344,15 +373,19 @@ export function VirtualizedSidebarList({
   const rowControlRefs = useRef<Map<string, HTMLElement>>(new Map());
   const pendingFocusKeyRef = useRef<string | null>(null);
 
-  const searchActive = hasSearchFilterQuery(filter);
+  const searchActive = explicitSearchActive === true || hasSearchFilterQuery(filter);
 
-  const flatItems = useMemo(() => {
+  const liveFlatItems = useMemo(() => {
     const baseItems = flattenSidebarTree(groups, {
       pinnedThreads,
+      recentThreads,
       collapsedProjectIds,
       filter,
+      searchActive,
       pinnedSectionLabel,
       pinnedSectionCollapsed,
+      recentSectionLabel,
+      recentSectionCollapsed,
       deduplicatePinnedFromProjects,
       projectThreadLimit,
       expandedProjectLimits,
@@ -369,6 +402,7 @@ export function VirtualizedSidebarList({
   }, [
     groups,
     pinnedThreads,
+    recentThreads,
     collapsedProjectIds,
     filter,
     pinnedSectionLabel,
@@ -376,6 +410,8 @@ export function VirtualizedSidebarList({
     showProjectsSection,
     projectsSectionLabel,
     projectsSectionCollapsed,
+    recentSectionLabel,
+    recentSectionCollapsed,
     searchActive,
     deduplicatePinnedFromProjects,
     projectThreadLimit,
@@ -383,23 +419,32 @@ export function VirtualizedSidebarList({
     emptyProjectHint,
   ]);
 
+  // 按 6072e9be6 恢复（LP-0044）：旧位置 assets/harness/features/sidebar/list.js:1265-1335；
+  // 左键按压项目视图行/分组头/加载更多期间冻结 flatItems 重排，松手或 click 解锁后立即提交最新条目。
+  const pressFreezeGateRef = useRef<PressFreezeGate<readonly DisplaySidebarItem[]> | null>(null);
+  if (!pressFreezeGateRef.current) {
+    pressFreezeGateRef.current = createPressFreezeGate<readonly DisplaySidebarItem[]>();
+  }
+  const flatItems = pressFreezeGateRef.current.resolve(liveFlatItems, freezeUpdates);
+
   const hasPinnedToggle = typeof onTogglePinnedSection === "function";
   const hasProjectsToggle = typeof onToggleProjectsSection === "function";
+  const hasRecentToggle = typeof onToggleRecentSection === "function";
 
   // 维护当前键盘 roving focus 所在行的稳定键
   const [focusedKey, setFocusedKey] = useState<string | null>(null);
 
   const effectiveFocusedKey = useMemo(() => {
-    if (focusedKey && flatItems.some(item => item.key === focusedKey && isRowInteractive(item, hasPinnedToggle, hasProjectsToggle))) {
+    if (focusedKey && flatItems.some(item => item.key === focusedKey && isRowInteractive(item, hasPinnedToggle, hasProjectsToggle, hasRecentToggle))) {
       return focusedKey;
     }
     if (selectedThreadId) {
       const selectedRow = flatItems.find(item => item.kind === "thread" && item.threadId === selectedThreadId);
       if (selectedRow) return selectedRow.key;
     }
-    const firstIndex = findEdgeInteractiveIndex(flatItems, "first", hasPinnedToggle, hasProjectsToggle);
+    const firstIndex = findEdgeInteractiveIndex(flatItems, "first", hasPinnedToggle, hasProjectsToggle, hasRecentToggle);
     return firstIndex >= 0 ? (flatItems[firstIndex]?.key ?? null) : null;
-  }, [flatItems, focusedKey, hasPinnedToggle, hasProjectsToggle, selectedThreadId]);
+  }, [flatItems, focusedKey, hasPinnedToggle, hasProjectsToggle, hasRecentToggle, selectedThreadId]);
 
   const estimateSize = useCallback(
     (index: number) => {
@@ -512,11 +557,12 @@ export function VirtualizedSidebarList({
   }, []);
 
   const toggleSectionById = useCallback(
-    (sectionId: "pinned" | "projects", nextCollapsed: boolean) => {
+    (sectionId: "pinned" | "projects" | "recent", nextCollapsed: boolean) => {
       if (sectionId === "projects") onToggleProjectsSection?.(nextCollapsed);
+      else if (sectionId === "recent") onToggleRecentSection?.(nextCollapsed);
       else onTogglePinnedSection?.(nextCollapsed);
     },
-    [onTogglePinnedSection, onToggleProjectsSection],
+    [onTogglePinnedSection, onToggleProjectsSection, onToggleRecentSection],
   );
 
   const handleRowKeyDown = useCallback(
@@ -530,25 +576,25 @@ export function VirtualizedSidebarList({
       switch (event.key) {
         case "ArrowDown": {
           event.preventDefault();
-          const nextIndex = findNextInteractiveIndex(flatItems, index, 1, hasPinnedToggle, hasProjectsToggle);
+          const nextIndex = findNextInteractiveIndex(flatItems, index, 1, hasPinnedToggle, hasProjectsToggle, hasRecentToggle);
           if (nextIndex >= 0) moveFocusToIndex(nextIndex);
           break;
         }
         case "ArrowUp": {
           event.preventDefault();
-          const prevIndex = findNextInteractiveIndex(flatItems, index, -1, hasPinnedToggle, hasProjectsToggle);
+          const prevIndex = findNextInteractiveIndex(flatItems, index, -1, hasPinnedToggle, hasProjectsToggle, hasRecentToggle);
           if (prevIndex >= 0) moveFocusToIndex(prevIndex);
           break;
         }
         case "Home": {
           event.preventDefault();
-          const firstIndex = findEdgeInteractiveIndex(flatItems, "first", hasPinnedToggle, hasProjectsToggle);
+          const firstIndex = findEdgeInteractiveIndex(flatItems, "first", hasPinnedToggle, hasProjectsToggle, hasRecentToggle);
           if (firstIndex >= 0) moveFocusToIndex(firstIndex);
           break;
         }
         case "End": {
           event.preventDefault();
-          const lastIndex = findEdgeInteractiveIndex(flatItems, "last", hasPinnedToggle, hasProjectsToggle);
+          const lastIndex = findEdgeInteractiveIndex(flatItems, "last", hasPinnedToggle, hasProjectsToggle, hasRecentToggle);
           if (lastIndex >= 0) moveFocusToIndex(lastIndex);
           break;
         }
@@ -556,7 +602,7 @@ export function VirtualizedSidebarList({
           if (item.kind === "project" && !item.collapsed) {
             event.preventDefault();
             onToggleProject?.(item.projectId, true, item);
-          } else if (item.kind === "section" && !item.collapsed && isRowInteractive(item, hasPinnedToggle, hasProjectsToggle)) {
+          } else if (item.kind === "section" && !item.collapsed && isRowInteractive(item, hasPinnedToggle, hasProjectsToggle, hasRecentToggle)) {
             event.preventDefault();
             toggleSectionById(item.sectionId, true);
           } else if ((item.kind === "thread" && item.projectId && !item.isPinnedSection) || item.kind === "project-load-more") {
@@ -573,7 +619,7 @@ export function VirtualizedSidebarList({
           if (item.kind === "project" && item.collapsed) {
             event.preventDefault();
             onToggleProject?.(item.projectId, false, item);
-          } else if (item.kind === "section" && item.collapsed && isRowInteractive(item, hasPinnedToggle, hasProjectsToggle)) {
+          } else if (item.kind === "section" && item.collapsed && isRowInteractive(item, hasPinnedToggle, hasProjectsToggle, hasRecentToggle)) {
             event.preventDefault();
             toggleSectionById(item.sectionId, false);
           }
@@ -588,7 +634,7 @@ export function VirtualizedSidebarList({
             onSelectThread?.(item.thread, item);
           } else if (item.kind === "project") {
             onToggleProject?.(item.projectId, !item.collapsed, item);
-          } else if (item.kind === "section" && isRowInteractive(item, hasPinnedToggle, hasProjectsToggle)) {
+          } else if (item.kind === "section" && isRowInteractive(item, hasPinnedToggle, hasProjectsToggle, hasRecentToggle)) {
             toggleSectionById(item.sectionId, !item.collapsed);
           }
           break;
@@ -597,7 +643,7 @@ export function VirtualizedSidebarList({
           break;
       }
     },
-    [flatItems, hasPinnedToggle, hasProjectsToggle, moveFocusToIndex, onSelectThread, onToggleProject, toggleSectionById],
+    [flatItems, hasPinnedToggle, hasProjectsToggle, hasRecentToggle, moveFocusToIndex, onSelectThread, onToggleProject, toggleSectionById],
   );
 
   const handleRowActivateClick = useCallback((event: MouseEvent<HTMLElement>, action: () => void) => {
@@ -640,7 +686,7 @@ export function VirtualizedSidebarList({
           const rowTabIndex = isFocused ? 0 : -1;
 
           if (item.kind === "section") {
-            const canToggleSection = isRowInteractive(item, hasPinnedToggle, hasProjectsToggle);
+            const canToggleSection = isRowInteractive(item, hasPinnedToggle, hasProjectsToggle, hasRecentToggle);
             const context: SidebarRowRenderContext = {
               index: virtualRow.index,
               isSelected: false,
@@ -802,8 +848,8 @@ export function VirtualizedSidebarList({
               data-pinned-section={item.isPinnedSection ? "true" : "false"}
               data-selected={isSelected ? "true" : "false"}
               ref={virtualizer.measureElement}
-              // 对齐 6072e9be6 layout.css:220,269：置顶会话行上下保留 1px 间距（总 34px、高亮胶囊 32px），项目子会话行零间距紧排（32px）。
-              className={cn("absolute top-0 left-0 w-full", item.isPinnedSection && "py-[1px]")}
+              // 对齐 6072e9be6 layout.css:220,269：置顶与无项目「最近」分区会话行上下保留 1px 间距（总 34px、高亮胶囊 32px），项目子会话行零间距紧排（32px）。
+              className={cn("absolute top-0 left-0 w-full", (item.isPinnedSection || item.projectId === null) && "py-[1px]")}
               style={{ transform: `translateY(${virtualRow.start}px)` }}
             >
               <div

@@ -1175,10 +1175,16 @@ test("测试 14：全量补齐代码质量与架构守卫（单文件 <= 900 行
   assert.match(mediaPreviewSrc, /ImageDiffPreviewer/, "必须提供图片 Diff 并排对比视图");
 
   const ctxMenuSrc = sources.get("ReaderFileContextMenu.tsx") ?? "";
+  const objectCapsSrc = readFileSync(path.join(REPO_ROOT, "assets/harness/core/object-capabilities.js"), "utf8");
   assert.match(ctxMenuSrc, /<ContextMenu/, "文件右键菜单必须基于 @elves/ui ContextMenu");
-  assert.match(ctxMenuSrc, /复制相对路径/);
-  assert.match(ctxMenuSrc, /复制绝对路径/);
-  assert.match(ctxMenuSrc, /定位所在文件夹/);
+  // 对齐 LP-0411 恢复的 object-capabilities.js 统一描述符委托与标准文案（「复制路径」/「复制相对路径」/「在 File Explorer 打开」）
+  assert.match(ctxMenuSrc, /buildWorkspaceTargetMenuDescriptors/, "文件右键菜单必须委托 object-capabilities.js 统一构建描述符");
+  assert.match(ctxMenuSrc, /case "copyPath":/);
+  assert.match(ctxMenuSrc, /case "copyRelativePath":/);
+  assert.match(ctxMenuSrc, /case "revealFile":/);
+  assert.match(objectCapsSrc, /addCopy\("copyPath",\s*"复制路径"/);
+  assert.match(objectCapsSrc, /addCopy\("copyRelativePath",\s*"复制相对路径"/);
+  assert.match(objectCapsSrc, /value:\s*"revealFile",\s*label:\s*"在 File Explorer 打开"/);
   assert.match(ctxMenuSrc, /useOpenInAppsPrefetch/);
 
   const sideMenuSrc = sources.get("SideSessionMenu.tsx") ?? "";
@@ -1424,7 +1430,9 @@ test("文件查看精简工具栏（无复制/复制路径/行号/沙盒预览/�
     /session-tools-line-gutter-track.*border-r border-line bg-\[color-mix\(in_srgb,var\(--side\)_70%,transparent\)\]/,
     "行号列配色与右边框必须对齐 v0.1.3 基线并全高贯通",
   );
-  assert.doesNotMatch(htmlViewSrc, /安全沙盒|浏览器打开/, "HtmlPreviewView 不得显示安全沙盒徽章与浏览器打开按钮");
+  assert.doesNotMatch(htmlViewSrc, /安全沙盒/, "HtmlPreviewView 不得显示安全沙盒徽章");
+  assert.doesNotMatch(htmlViewSrc, />\s*查看源码\s*<\/Button>/, "HtmlPreviewView 降级态不得保留「查看源码」按钮（LP-0187 用户裁决已改为浏览器打开）");
+  assert.match(htmlViewSrc, /onOpenExternal\([\s\S]*?>\s*浏览器打开\s*<\/Button>/, "HtmlPreviewView 降级态必须提供「浏览器打开」按钮并调用 onOpenExternal");
   assert.match(htmlViewSrc, /<Segmented<ReaderFileViewMode>[\s\S]*?label:\s*"预览"[\s\S]*?label:\s*"源码"/, "HTML 预览与 MD 保持统一预览/源码分段切换");
   assert.doesNotMatch(
     fileViewSrc,
@@ -1665,9 +1673,15 @@ test("Diff 内容去除头信息显示：stripDiffFileHeaders 与主 Diff 引擎
   assert.equal(html.includes("data-diffs-header"), false, "主 Diff 渲染不得包含库内置文件头节点");
   assert.equal(html.includes("@@ -214,3 +214,4 @@"), true, "主 Diff 渲染必须保留 @@ 差异块头");
 
-  // 5. 会话内联编辑差异回退路径必须调用 stripDiffFileHeaders
+  // 5. 会话内联编辑差异回退路径经 B.6 恢复的 formatEditedFileRecordsText 调用 stripDiffFileHeaders
   const msgViewsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/MessageItemViews.tsx"), "utf8");
-  assert.match(msgViewsSrc, /stripDiffFileHeaders\(file\.diff\)/, "EditedFilesSummaryCard 内联 diff 必须剥离文件头信息");
+  const projectorsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/workspaceViewProjectors.ts"), "utf8");
+  assert.match(msgViewsSrc, /formatEditedFileRecordsText\(file\)/, "EditedFilesSummaryCard 内联 diff 必须通过 formatEditedFileRecordsText 渲染");
+  assert.match(
+    projectorsSrc,
+    /export function formatEditedFileRecordsText[\s\S]*?stripDiffFileHeaders\(record\.diff\)/,
+    "formatEditedFileRecordsText 内联 diff 必须调用 stripDiffFileHeaders 剥离文件头信息",
+  );
 });
 
 test("UIP-0324 / UIP-0346 / UIP-0347：文件树与变更列表 52px 页头元数据透传、汇总行、Windows 长路径前缀兼容与移动端去重", async t => {
@@ -1703,7 +1717,8 @@ test("UIP-0324 / UIP-0346 / UIP-0347：文件树与变更列表 52px 页头元�
   assert.equal(formatGitBranchLabel({ branch: null, detachedHead: "0123456789abcdef0123456789abcdef01234567" }), "分离 HEAD · 01234567");
   assert.equal(formatGitBranchLabel({ branch: null, detachedHead: null }), "无 Git 分支");
   assert.equal(formatGitBranchLabel(null), "");
-  assert.equal(formatChangesSummaryLine(changeFiles, changesMeta), "2 个仓库 · 1 项变更");
+  assert.equal(formatChangesSummaryLine(changeFiles, changesMeta), "2 个仓库 · 1 项变更\n部分仓库或文件未能完整读取，请查看仓库状态后刷新。");
+  assert.equal(formatChangesSummaryLine(changeFiles, { ...changesMeta, truncated: false }), "2 个仓库 · 1 项变更");
   assert.equal(formatChangesSummaryLine(changeFiles, { root: "/repo" }), "1 项变更");
 
   // 3. UIP-0324：readerController.loadDirectory 透传 /api/workspace/files 的 root 与 git 元数据，并在 notModified 静默复核后保持不丢失
@@ -1863,7 +1878,7 @@ test("UIP-0308：图片预览加载态 .file-image-viewport 互斥隐藏不与 f
     "useEffect",
     "useRef",
     "useState",
-    "formatByteSize",
+    "formatChangeByteSize",
     "IMAGE_PREVIEW_LOAD_DELAY_MS",
     "MEDIA_LOAD_TIMEOUT_MS",
     "SharedImageLightbox",
@@ -1873,6 +1888,8 @@ test("UIP-0308：图片预览加载态 .file-image-viewport 互斥隐藏不与 f
     "releaseVideoElement",
     "useImageContextMenu",
     "FileVideoPreviewer",
+    "probeWorkspaceMediaHead",
+    "startMediaPlayback",
     "UnavailableFileCard",
     "isSafeImageSourceUrl",
     "isSafeMediaStreamUrl",
@@ -1891,7 +1908,7 @@ test("UIP-0308：图片预览加载态 .file-image-viewport 互斥隐藏不与 f
     hooks.useEffect,
     hooks.useRef,
     hooks.useState,
-    n => `${n} B`,
+    readerStoreMod.formatChangeByteSize,
     200,
     15000,
     stub("SharedImageLightbox"),
@@ -1901,6 +1918,8 @@ test("UIP-0308：图片预览加载态 .file-image-viewport 互斥隐藏不与 f
     () => {},
     () => ({ close() {}, openForImage() {}, contextMenuNode: null }),
     stub("FileVideoPreviewer"),
+    async () => null,
+    async () => {},
     stub("UnavailableFileCard"),
     isSafeImageSourceUrl,
     isSafeMediaStreamUrl,
@@ -2408,5 +2427,4399 @@ test("2026-12-18 回归：阅读器头栏、会话菜单与各子页刷新纯图
   ]) {
     const src = readFileSync(path.join(READER_DIR, file), "utf8");
     assert.match(src, new RegExp(`variant="plain"[\\s\\S]{0,260}${label}`), `${file} 刷新纯图标按钮须使用 variant="plain"`);
+  }
+});
+
+// ============================================================================
+// LPK-reader-02 逻辑对齐恢复回归用例（LP-0308 / LP-0336 / LP-0769 / LP-0770 /
+// LP-0774 / LP-0775 / LP-0776 / LP-0778）
+// ============================================================================
+
+function createDeferredChangesTransport({
+  revision,
+  defaultFiles,
+  holdList = false,
+  ignoreAbort = false,
+  diffVarName = "opened",
+  diffValue = body => `${body.section}:${body.path}`,
+}) {
+  let currentFiles = defaultFiles;
+  let currentRevision = revision;
+  let shouldHoldList = holdList;
+  let shouldIgnoreAbort = ignoreAbort;
+  const deferredLists = [];
+  const changeRequests = [];
+  const listRequests = [];
+
+  const transport = {
+    request: async (endpoint, options = {}) => {
+      const body = options.body || {};
+      const signal = options.signal;
+      if (endpoint === "/api/workspace/changes") {
+        listRequests.push({ body, signal });
+        const buildPayload = () => ({
+          ok: true,
+          root: "D:/workspace",
+          revision: currentRevision,
+          truncated: false,
+          files: currentFiles.map(item => ({ ...item })),
+        });
+        if (!shouldHoldList) return buildPayload();
+        return new Promise((resolve, reject) => {
+          const entry = {
+            body,
+            signal,
+            resolve: () => resolve(buildPayload()),
+            reject,
+          };
+          const onAbort = () => {
+            if (!shouldIgnoreAbort) {
+              const err = new Error("Aborted");
+              err.name = "AbortError";
+              reject(err);
+            }
+          };
+          if (signal?.aborted) {
+            onAbort();
+          } else {
+            signal?.addEventListener("abort", onAbort, { once: true });
+          }
+          deferredLists.push(entry);
+        });
+      }
+      if (endpoint === "/api/workspace/change") {
+        changeRequests.push({ ...body });
+        return {
+          ok: true,
+          root: "D:/workspace",
+          revision: currentRevision,
+          path: body.path,
+          section: body.section,
+          repository: body.repository,
+          kind: "text",
+          truncated: false,
+          diff: `@@ -1 +1 @@\n-const ${diffVarName} = "old";\n+const ${diffVarName} = "${diffValue(body)}";\n`,
+        };
+      }
+      throw new Error(`unexpected endpoint: ${endpoint}`);
+    },
+    action: async () => ({}),
+  };
+
+  return {
+    transport,
+    deferredLists,
+    changeRequests,
+    listRequests,
+    setDefaultFiles(next) {
+      currentFiles = next;
+    },
+    setRevision(next) {
+      currentRevision = next;
+    },
+    setHoldList(next) {
+      shouldHoldList = next;
+    },
+    setIgnoreAbort(next) {
+      shouldIgnoreAbort = next;
+    },
+  };
+}
+
+async function waitForCount(list, count, message) {
+  const deadline = Date.now() + 2000;
+  while (list.length < count) {
+    if (Date.now() > deadline) throw new Error(`${message} (actual=${list.length})`);
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+}
+
+test("[LP-0308] openChange 跨分区回退（含旧缓存清理）、无差异关闭临时空标签返 false、异步竞态中止与移动端挂起不误显引用返回条", async () => {
+  // 旧用例来源：temp/logic-parity/ref/scripts/workspace-tabs.test.mjs:9580
+  // 「[W5-4 回归] api.openChange 列表新对象引用直接命中、跨分区回退（含旧缓存清理）及异步切换中止竞态」
+  // 与 scripts/workspace-tabs.test.mjs:7171 「UI-007/UI-008 全链路协同顺序回归（下）」
+  const revA = "1".repeat(64);
+  const revB = "2".repeat(64);
+  const desktopRemote = createDeferredChangesTransport({
+    revision: revA,
+    defaultFiles: [
+      { path: "src/app.js", section: "unstaged", status: "M" },
+      { path: "src/staged-only.js", section: "staged", status: "M" },
+    ],
+    holdList: false,
+    diffVarName: "opened",
+    diffValue: reqBody => `${reqBody.section}:${reqBody.path}`,
+  });
+  const dStore = createReaderStore({ storage: null });
+  const dScope = "thread:lp-0308-desktop";
+  dStore.getState().setActiveSessionScope(dScope);
+  const dCtrl = createReaderController({ readerStore: dStore, transport: desktopRemote.transport });
+
+  // 1) 列表同 key 新对象引用直接命中
+  const directOk = await dCtrl.openChange({ scopeKey: dScope, threadId: "lp-0308-desktop" }, { path: "src/app.js", section: "unstaged" });
+  assert.equal(directOk, true, "同 key 列表新对象引用命中时 openChange 须返回 true");
+  assert.equal(dStore.getState().sessions[dScope].tabs.length, 1, "命中变更后标签应保留，不得误判失败并关闭");
+  assert.equal(desktopRemote.changeRequests.length, 1);
+  assert.equal(desktopRemote.changeRequests[0].path, "src/app.js");
+  assert.equal(desktopRemote.changeRequests[0].section, "unstaged");
+  const directTab = dStore.getState().sessions[dScope].tabs[0];
+  assert.equal(directTab.path, "src/app.js");
+  assert.equal(directTab.section, "unstaged");
+  assert.match(directTab.diffData?.diffText || "", /const opened = "unstaged:src\/app\.js"/);
+
+  // 2) 跨分区回退命中：请求默认 unstaged 分区但变更实际在 staged
+  const fallbackOk = await dCtrl.openChange({ scopeKey: dScope, threadId: "lp-0308-desktop" }, { path: "src/staged-only.js", section: "unstaged" });
+  assert.equal(fallbackOk, true, "跨分区回退命中 staged 变更时 openChange 须返回 true");
+  assert.equal(dStore.getState().sessions[dScope].tabs.length, 2, "跨分区命中后应保留新打开的变更标签");
+  assert.equal(desktopRemote.changeRequests.length, 2);
+  assert.equal(desktopRemote.changeRequests[1].path, "src/staged-only.js");
+  assert.equal(desktopRemote.changeRequests[1].section, "staged");
+  const fallbackTab = dStore.getState().sessions[dScope].tabs[1];
+  assert.equal(fallbackTab.path, "src/staged-only.js");
+  assert.equal(fallbackTab.section, "staged");
+  assert.match(fallbackTab.diffData?.diffText || "", /const opened = "staged:src\/staged-only\.js"/);
+
+  // 3) 所有分区均无差异的文件：返回 false，不请求详情且自动关闭临时空标签
+  const missingOk = await dCtrl.openChange({ scopeKey: dScope, threadId: "lp-0308-desktop" }, { path: "src/no-diff.js", section: "unstaged" });
+  assert.equal(missingOk, false, "全部分区均无差异时 openChange 须返回 false 供降级打开文件");
+  assert.equal(dStore.getState().sessions[dScope].tabs.length, 2, "无差异文件的临时空标签应自动关闭");
+  assert.equal(desktopRemote.changeRequests.length, 2, "无差异文件不得发起 /api/workspace/change 请求");
+  dCtrl.dispose();
+
+  // 4) 移动端共享单实例：旧分区缓存失效时的跨分区回退 + 异步切换/关闭竞态
+  const mobileRemote = createDeferredChangesTransport({
+    revision: revA,
+    defaultFiles: [{ path: "src/moved.js", section: "unstaged", status: "M" }],
+    holdList: false,
+    ignoreAbort: false,
+    diffVarName: "mobile",
+    diffValue: reqBody => `${reqBody.section}:${reqBody.path}`,
+  });
+  const mStore = createReaderStore({ storage: null });
+  const mScope = "thread:lp-0308-mobile";
+  mStore.getState().setActiveSessionScope(mScope);
+  const mCtrl = createReaderController({ readerStore: mStore, transport: mobileRemote.transport });
+  const mTarget = { scopeKey: mScope, threadId: "lp-0308-mobile" };
+
+  // 4a) 先打开 src/moved.js (unstaged) 写详情缓存，随后移至 staged，再以 unstaged 打开须成功跨分区回退返回 true
+  assert.equal(await mCtrl.openChange(mTarget, { path: "src/moved.js", section: "unstaged" }, { singleInstance: true }), true);
+  mobileRemote.setDefaultFiles([{ path: "src/moved.js", section: "staged", status: "M" }]);
+  mobileRemote.setRevision(revB);
+  const movedFallbackOk = await mCtrl.openChange(mTarget, { path: "src/moved.js", section: "unstaged" }, { singleInstance: true });
+  assert.equal(movedFallbackOk, true, "旧分区缓存失效但目标仍在另一分区时，清理旧缓存不得误杀跨分区回退");
+  assert.equal(mobileRemote.changeRequests.at(-1).section, "staged");
+  const movedActive = mStore.getState().sessions[mScope].tabs.find(t => t.id === mStore.getState().sessions[mScope].activeTabId);
+  assert.match(movedActive?.diffData?.diffText || "", /mobile = "staged:src\/moved\.js"/);
+
+  // 4b) 异步刷新期间用户真正切换到另一文件：旧 openChange 必须中止返回 false、不请求旧文件 diff、不误关新目标
+  mobileRemote.setDefaultFiles([
+    { path: "src/first.js", section: "unstaged", status: "M" },
+    { path: "src/second.js", section: "unstaged", status: "M" },
+  ]);
+  mobileRemote.setRevision("3".repeat(64));
+  mobileRemote.setHoldList(true);
+  const beforeRaceRequests = mobileRemote.changeRequests.length;
+  const firstPromise = mCtrl.openChange(mTarget, { path: "src/first.js", section: "unstaged" }, { singleInstance: true });
+  await waitForCount(mobileRemote.deferredLists, 1, "应捕获第 1 次挂起列表请求");
+  const secondPromise = mCtrl.openChange(mTarget, { path: "src/second.js", section: "unstaged" }, { singleInstance: true });
+  await waitForCount(mobileRemote.deferredLists, 2, "应捕获第 2 次挂起列表请求");
+  assert.equal(mobileRemote.deferredLists[0].signal?.aborted, true, "切换到新文件时应中止前一次挂起的列表请求");
+  assert.equal(await firstPromise, false, "异步刷新期间切换到另一文件时旧 openChange 须返回 false");
+  mobileRemote.deferredLists[1].resolve();
+  assert.equal(await secondPromise, true, "新目标 openChange 不得被旧请求返 false 误关");
+  assert.deepEqual(
+    mobileRemote.changeRequests.slice(beforeRaceRequests).map(item => item.path),
+    ["src/second.js"],
+    "竞态中止的旧目标绝不能再发 /api/workspace/change 请求",
+  );
+  const activeRaceTab = mStore.getState().sessions[mScope].tabs.find(t => t.id === mStore.getState().sessions[mScope].activeTabId);
+  assert.equal(activeRaceTab?.path, "src/second.js");
+  assert.match(activeRaceTab?.diffData?.diffText || "", /mobile = "unstaged:src\/second\.js"/);
+
+  // 4c) 忽略 AbortError 迟到回包：语义主键与代次守卫拦截返回 false
+  mobileRemote.setIgnoreAbort(true);
+  const beforeLateRequests = mobileRemote.changeRequests.length;
+  const lateFirstPromise = mCtrl.openChange(mTarget, { path: "src/first.js", section: "unstaged" }, { singleInstance: true });
+  await waitForCount(mobileRemote.deferredLists, 3, "应捕获第 3 次挂起列表请求");
+  const lateSecondPromise = mCtrl.openChange(mTarget, { path: "src/second.js", section: "unstaged" }, { singleInstance: true });
+  await waitForCount(mobileRemote.deferredLists, 4, "应捕获第 4 次挂起列表请求");
+  mobileRemote.deferredLists[2].resolve();
+  assert.equal(await lateFirstPromise, false, "切走目标后旧列表迟到回包须由守卫拦截返回 false");
+  mobileRemote.deferredLists[3].resolve();
+  assert.equal(await lateSecondPromise, true);
+  assert.deepEqual(
+    mobileRemote.changeRequests.slice(beforeLateRequests).map(item => item.path),
+    ["src/second.js"],
+    "迟到回包的旧目标绝不能发起 /api/workspace/change",
+  );
+
+  // 4d) 异步刷新期间关闭移动端面板：须中止返回 false 且不拉取详情
+  mobileRemote.setIgnoreAbort(false);
+  const beforeCloseRequests = mobileRemote.changeRequests.length;
+  const closingPromise = mCtrl.openChange(mTarget, { path: "src/first.js", section: "unstaged" }, { singleInstance: true });
+  await waitForCount(mobileRemote.deferredLists, 5, "应捕获第 5 次挂起列表请求");
+  mStore.getState().setPanelOpen(false, mScope);
+  mobileRemote.deferredLists[4].resolve();
+  assert.equal(await closingPromise, false, "异步刷新期间退出全屏页时 openChange 须中止返回 false");
+  assert.equal(mobileRemote.changeRequests.length, beforeCloseRequests, "退出页面后不得继续拉取差异详情");
+  mCtrl.dispose();
+
+  // 5) 移动端全屏工具页引用返回条（.quote-mobile-dock）与挂起垫底态保护（C2-1518）
+  const mobileOverlaySrc = readFileSync(path.join(READER_DIR, "MobileReaderOverlay.tsx"), "utf8");
+  assert.match(mobileOverlaySrc, /QuoteSelectionToolbar/, "MobileReaderOverlay 必须接入 QuoteSelectionToolbar 承载移动端全屏引用返回条");
+  assert.match(mobileOverlaySrc, /inMobileFullScreen=\{open && !suspended\}/, "挂起垫底态 .subagents-mobile-suspended 不得激活移动端引用返回条");
+  assert.equal(typeof readerStoreMod.shouldShowMobileReaderQuoteDock, "function", "readerStore 须导出 shouldShowMobileReaderQuoteDock");
+  assert.equal(
+    readerStoreMod.shouldShowMobileReaderQuoteDock({ open: true, suspended: true, collectedQuoteCount: 1, hasSelectionCandidate: false }),
+    false,
+    "挂起垫底态不得误触发移动端全屏引用返回条",
+  );
+  assert.equal(
+    readerStoreMod.shouldShowMobileReaderQuoteDock({ open: true, suspended: false, collectedQuoteCount: 1, hasSelectionCandidate: false }),
+    true,
+    "真实覆盖中的非挂起全屏工具页应正常展示移动端全屏引用返回条",
+  );
+  assert.equal(
+    readerStoreMod.shouldShowMobileReaderQuoteDock({ open: true, suspended: false, collectedQuoteCount: 1, hasSelectionCandidate: true }),
+    false,
+    "划词确认条展示期间须隐藏返回条防遮挡",
+  );
+});
+
+test("[LP-0336] 会话菜单 12px 定位、PC 短窗口 300px / 手机 65% / 偏移视口 / 底边 maxHeight 0px 钳位与挂起/后台停帧重对齐", async () => {
+  // 旧用例来源：temp/logic-parity/ref/scripts/harness-ui-state/03-files-subagents-filters.case.mjs:5495,5544,5591
+  const hooksMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/sideSessionMenuHooks.ts");
+  const hooksSrc = readFileSync(path.join(READER_DIR, "sideSessionMenuHooks.ts"), "utf8");
+
+  // 1) computeSideMenuBounds 底边空间不足时安全钳位至 0px（不得硬编码 Math.max(120, ...) 溢出视口）
+  const tight = hooksMod.computeSideMenuBounds({ right: 800, bottom: 440 }, { bottom: 430 }, 800, 440);
+  assert.equal(tight.top, 442);
+  assert.equal(tight.maxHeight, 0, "底边空间不足时 maxHeight 必须安全钳位至 0px 不溢出视口");
+
+  // 2) computeSideMenuLayout：PC 短窗口、手机 65%、偏移 visualViewport、窄区缩小、底边 0px
+  assert.equal(typeof hooksMod.computeSideMenuLayout, "function", "必须导出 computeSideMenuLayout");
+  const desktopShort = hooksMod.computeSideMenuLayout({
+    mainRect: { left: 0, right: 1200, bottom: 500 },
+    headerRect: { bottom: 64 },
+    view: { left: 0, top: 0, width: 1200, height: 500 },
+    isDesktopClient: false,
+    isNarrowViewport: false,
+  });
+  assert.equal(desktopShort.width, 300, "PC 短窗口（高 500px）必须保持 300px 宽度");
+
+  const phone = hooksMod.computeSideMenuLayout({
+    mainRect: { left: 0, right: 390, bottom: 844 },
+    headerRect: { bottom: 64 },
+    view: { left: 0, top: 0, width: 390, height: 844 },
+    isDesktopClient: false,
+    isNarrowViewport: true,
+  });
+  assert.equal(phone.width, 253.5, "手机端须按 65% 视口宽度计算为 253.5px");
+  assert.equal(phone.left, 124.5, "手机端距主会话右缘 12px 时 left 须为 124.5px");
+
+  const offsetView = hooksMod.computeSideMenuLayout({
+    mainRect: { left: 0, right: 1200, bottom: 800 },
+    headerRect: { bottom: 64 },
+    view: { left: 100, top: 40, width: 700, height: 400 },
+    isDesktopClient: false,
+    isNarrowViewport: false,
+  });
+  assert.equal(offsetView.left, 488, "偏移视口下可见主会话右侧保留 12px");
+  assert.equal(offsetView.top, 76);
+  assert.equal(offsetView.maxHeight, 320);
+
+  const narrowed = hooksMod.computeSideMenuLayout({
+    mainRect: { left: 650, right: 1200, bottom: 800 },
+    headerRect: { bottom: 64 },
+    view: { left: 100, top: 40, width: 700, height: 400 },
+    isDesktopClient: false,
+    isNarrowViewport: false,
+  });
+  assert.equal(narrowed.width, 126, "区域变窄时缩小菜单，左右各保留 12px");
+  assert.equal(narrowed.left, 662);
+
+  const zeroBottom = hooksMod.computeSideMenuLayout({
+    mainRect: { left: 650, right: 1200, bottom: 800 },
+    headerRect: { bottom: 430 },
+    view: { left: 100, top: 40, width: 700, height: 400 },
+    isDesktopClient: false,
+    isNarrowViewport: false,
+  });
+  assert.equal(zeroBottom.top, 442);
+  assert.equal(zeroBottom.maxHeight, 0, "底边空间不足时不溢出视口");
+
+  // 3) createSideMenuPositionTracker：无 resize 跟踪、静止不写、挂起/后台停帧、恢复可见重对齐
+  assert.equal(typeof hooksMod.createSideMenuPositionTracker, "function", "必须导出 createSideMenuPositionTracker");
+  const frames = new Map();
+  let nextFrameId = 1;
+  const writes = [];
+  let hidden = false;
+  let mainRect = { left: 0, right: 1200, bottom: 800 };
+  let headerRect = { top: 0, bottom: 64 };
+  let triggerRect = { left: 1100, top: 20, right: 1132, bottom: 52, width: 32, height: 32 };
+  const docListeners = new Map();
+  const fakeDoc = {
+    get hidden() {
+      return hidden;
+    },
+    addEventListener(type, fn) {
+      docListeners.set(type, fn);
+    },
+    removeEventListener(type, fn) {
+      if (docListeners.get(type) === fn) docListeners.delete(type);
+    },
+  };
+  const tracker = hooksMod.createSideMenuPositionTracker({
+    doc: fakeDoc,
+    requestFrame: fn => {
+      const id = nextFrameId++;
+      frames.set(id, fn);
+      return id;
+    },
+    cancelFrame: id => {
+      frames.delete(id);
+    },
+    readMetrics: () => ({
+      triggerRect,
+      mainRect,
+      headerRect,
+      view: { left: 0, top: 0, width: 1200, height: 800 },
+      isDesktopClient: false,
+      isNarrowViewport: false,
+    }),
+    onApply: layout => writes.push(layout),
+  });
+  const stepFrame = () => {
+    const entries = [...frames.entries()];
+    frames.clear();
+    for (const [, fn] of entries) fn();
+  };
+
+  tracker.start();
+  tracker.start();
+  assert.equal(frames.size, 1, "重复启动不能累积跟踪任务");
+  assert.equal(writes.at(-1).left, 888);
+  assert.equal(writes.at(-1).top, 76);
+  const initialWrites = writes.length;
+  stepFrame();
+  assert.equal(writes.length, initialWrites, "布局不变时只读锚点，不反复写样式");
+
+  // 分栏边界变化无 resize 也跟随
+  for (const [left, width, expectedLeft] of [
+    [280, 440, 408],
+    [0, 720, 408],
+    [280, 680, 648],
+    [0, 1200, 888],
+  ]) {
+    mainRect = { left, right: left + width, bottom: 800 };
+    stepFrame();
+    assert.equal(writes.at(-1).left, expectedLeft, "只改变主会话边界、按钮不动时也必须跟随");
+    assert.equal(writes.at(-1).top, 76);
+  }
+  headerRect = { top: 0, bottom: 80 };
+  stepFrame();
+  assert.equal(writes.at(-1).top, 92);
+  headerRect = { top: 10, bottom: 90 };
+  stepFrame();
+  assert.equal(writes.at(-1).top, 102, "标题栏移动与高度变化均保持底部 12px");
+
+  // 挂起停帧，恢复后按新布局重对齐
+  tracker.setSuspended(true);
+  assert.equal(frames.size, 0, "挂起时必须取消跟踪帧");
+  mainRect = { left: 0, right: 700, bottom: 800 };
+  tracker.setSuspended(false);
+  stepFrame();
+  assert.equal(writes.at(-1).left, 388);
+  assert.equal(frames.size, 1);
+
+  // 切后台（visibilitychange -> hidden）停帧，切回可见立即重对齐
+  hidden = true;
+  docListeners.get("visibilitychange")?.();
+  assert.equal(frames.size, 0, "页面切后台时必须取消跟踪帧");
+  mainRect = { left: 0, right: 600, bottom: 800 };
+  hidden = false;
+  docListeners.get("visibilitychange")?.();
+  assert.equal(writes.at(-1).left, 288, "页面恢复可见后必须立即重新对齐");
+  assert.equal(frames.size, 1, "页面恢复可见后必须重新启动跟踪帧");
+
+  tracker.dispose();
+  assert.equal(frames.size, 0, "强制关闭后必须清空跟踪帧");
+  assert.match(hooksSrc, /visibilitychange/, "useSideMenuBoundsPosition 必须监听 document.visibilitychange");
+});
+
+test("[LP-0769] 会话菜单后台任务图标与耗时提示、子智能体按会话记忆折叠与回焦、sideThreadView 禁用完成项及当前授权不可用", async () => {
+  const sideMenuSrc = readFileSync(path.join(READER_DIR, "SideSessionMenu.tsx"), "utf8");
+  const sideMenuMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/sideSessionMenuHooks.ts");
+
+  // 1) 后台任务左侧图标映射与耗时展示/title
+  assert.equal(typeof sideMenuMod.resolveBackgroundTaskIconName, "function", "须导出 resolveBackgroundTaskIconName");
+  assert.equal(sideMenuMod.resolveBackgroundTaskIconName("shell"), "terminal");
+  assert.equal(sideMenuMod.resolveBackgroundTaskIconName("bash"), "terminal");
+  assert.equal(sideMenuMod.resolveBackgroundTaskIconName("monitor"), "eye");
+  assert.equal(sideMenuMod.resolveBackgroundTaskIconName("agent"), "model");
+  assert.equal(sideMenuMod.resolveBackgroundTaskIconName("task"), "queue");
+  assert.equal(sideMenuMod.resolveBackgroundTaskIconName(undefined), "queue");
+
+  assert.equal(typeof sideMenuMod.formatBackgroundTaskElapsedDisplay, "function", "须导出 formatBackgroundTaskElapsedDisplay");
+  const knownElapsed = sideMenuMod.formatBackgroundTaskElapsedDisplay({ id: "t1", status: "running", elapsedMs: 65000 }, 1000, 1000);
+  assert.equal(knownElapsed.title, "执行时间");
+  assert.match(knownElapsed.text, /1m5s/);
+  const unknownElapsed = sideMenuMod.formatBackgroundTaskElapsedDisplay({ id: "t2", status: "running" }, 1000, 1000);
+  assert.equal(unknownElapsed.text, "—", "未知开始时间时后台任务耗时须显示 —");
+  assert.equal(unknownElapsed.title, "未获取到任务开始时间", "未知开始时间时 title 须为「未获取到任务开始时间」");
+
+  // 2) 底部状态行：已有会话且授权不可用显示“当前授权不可用”，新建态不显示
+  assert.equal(typeof sideMenuMod.resolveSideMenuFooterStatus, "function", "须导出 resolveSideMenuFooterStatus");
+  assert.equal(sideMenuMod.resolveSideMenuFooterStatus({ canRead: false, connected: true, hasSelectedThread: true, hasSnapshot: false }), "当前授权不可用");
+  assert.equal(
+    sideMenuMod.resolveSideMenuFooterStatus({ canRead: false, connected: true, hasSelectedThread: false, hasSnapshot: false }),
+    "",
+    "新建态无 threadId 时不得显示授权不可用提示",
+  );
+  assert.equal(
+    sideMenuMod.resolveSideMenuFooterStatus({ canRead: true, connected: false, hasSelectedThread: true, hasSnapshot: true }),
+    "当前离线，显示上次记录",
+  );
+  assert.equal(
+    sideMenuMod.resolveSideMenuFooterStatus({ canRead: true, connected: false, hasSelectedThread: true, hasSnapshot: false }),
+    "当前离线，连接后读取相关会话",
+  );
+
+  // 3) 组件源码契约：后台任务图标、时间 title、子智能体按会话记忆折叠+回焦、sideThreadView 禁用“N 完成”、保留 C3-0258/C3-0259 注释
+  assert.match(sideMenuSrc, /resolveBackgroundTaskIconName\(task\.kind\)/, "后台任务行须渲染左侧任务图标");
+  assert.match(sideMenuSrc, /formatBackgroundTaskElapsedDisplay\(/, "后台任务行须使用 formatBackgroundTaskElapsedDisplay 展示耗时与 title");
+  assert.match(sideMenuSrc, /title="执行时间"/, '运行中子智能体时间节点须设置 title="执行时间"');
+  assert.match(sideMenuSrc, /subagentsExpandedByThread/, "子智能体折叠态须按会话记忆而非单份全局 state");
+  assert.match(sideMenuSrc, /subagentsContentRef\.current\?\.contains\(document\.activeElement\)/, "收起子智能体分组时若焦点在子项内须回焦切换按钮");
+  assert.match(sideMenuSrc, /disabled=\{!onOpenSubagentsList \|\| sideThreadView\}/, "手机侧边整页（sideThreadView）须禁用「N 完成」入口");
+  assert.match(sideMenuSrc, /用户要求 PC 布局（宽于 760px）不显示浏览器/, "须保留 C3-0258 用户注释原文");
+  assert.match(sideMenuSrc, /用户要求在会话菜单运行中子智能体行前显示与正文同源的彩色图标/, "须保留 C3-0259 用户注释原文");
+});
+
+test("[LP-0770] 侧边会话 500ms 长按操作菜单、2000ms suppressedClick 防误开、移动/多指/滚动取消与键盘 ContextMenu/Shift+F10", async () => {
+  const hooksMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/sideSessionMenuHooks.ts");
+  const sideMenuSrc = readFileSync(path.join(READER_DIR, "SideSessionMenu.tsx"), "utf8");
+  const hooksSrc = readFileSync(path.join(READER_DIR, "sideSessionMenuHooks.ts"), "utf8");
+
+  assert.equal(typeof hooksMod.createSideThreadLongPressController, "function", "必须导出 createSideThreadLongPressController");
+
+  let fakeNow = 10_000;
+  let timerSeq = 1;
+  const timers = new Map();
+  const openedContexts = [];
+  let canMutate = true;
+
+  const ctrl = hooksMod.createSideThreadLongPressController({
+    now: () => fakeNow,
+    setTimer: (fn, delay) => {
+      const id = timerSeq++;
+      timers.set(id, { fn, at: fakeNow + delay, delay });
+      return id;
+    },
+    clearTimer: id => {
+      timers.delete(id);
+    },
+    canMutate: () => canMutate,
+    onOpenContext: payload => openedContexts.push(payload),
+  });
+  const advanceTimers = ms => {
+    fakeNow += ms;
+    for (const [id, entry] of [...timers.entries()]) {
+      if (entry.at <= fakeNow) {
+        timers.delete(id);
+        entry.fn();
+      }
+    }
+  };
+
+  // 1) 长按 500ms 触发操作菜单 + 2000ms suppressedClick 防松手误开侧边会话
+  ctrl.handlePointerDown({ pointerId: 1, isPrimary: true, button: 0, clientX: 80, clientY: 120 }, { threadId: "s-1" });
+  advanceTimers(499);
+  assert.equal(openedContexts.length, 0, "未满 500ms 不得提前打开操作菜单");
+  advanceTimers(1);
+  assert.equal(openedContexts.length, 1, "满 500ms 须触发侧边会话操作菜单");
+  assert.deepEqual(openedContexts[0], { item: { threadId: "s-1" }, point: { x: 80, y: 120 } });
+  const finishRes = ctrl.handlePointerEnd({ type: "pointerup", pointerId: 1 });
+  assert.equal(finishRes.prevented, true, "长按已触发菜单后的 pointerup 须拦截默认点击");
+  assert.equal(ctrl.shouldSuppressClick("s-1"), true, "长按触发后 2000ms 内同按钮 click 须被 suppressedClick 拦截");
+  assert.equal(ctrl.shouldSuppressClick("s-1"), false, "suppressedClick 消费后自动清空");
+
+  // 2) 按下期间移动 >10px 取消长按并设置 suppressedClick 与 blockedContext
+  ctrl.handlePointerDown({ pointerId: 2, isPrimary: true, button: 0, clientX: 50, clientY: 50 }, { threadId: "s-2" });
+  ctrl.handlePointerMove({ pointerId: 2, clientX: 65, clientY: 50 });
+  advanceTimers(600);
+  assert.equal(openedContexts.length, 1, "移动超过 10px 须取消长按不弹出操作菜单");
+  assert.equal(
+    ctrl.handleContextMenu(
+      { clientX: 65, clientY: 50, button: 2, pointerType: "touch", pointerId: 2 },
+      { threadId: "s-2" },
+      { left: 10, right: 200, top: 40, bottom: 72 },
+    ),
+    false,
+    "移动取消后 2000ms 内 blockedContext 须拦截冗余 contextmenu",
+  );
+  assert.equal(ctrl.shouldSuppressClick("s-2"), true, "移动取消后应抑制随后的误点 click");
+
+  // 3) 键盘 ContextMenu 与 Shift+F10 打开菜单
+  fakeNow += 2500;
+  assert.equal(
+    ctrl.handleKeyDown({ key: "ContextMenu", shiftKey: false }, { threadId: "s-1" }, { left: 10, right: 200, top: 40, bottom: 72 }),
+    true,
+    "ContextMenu 键须打开侧边会话操作菜单",
+  );
+  assert.equal(
+    ctrl.handleKeyDown({ key: "F10", shiftKey: true }, { threadId: "s-1" }, { left: 10, right: 200, top: 40, bottom: 72 }),
+    true,
+    "Shift+F10 须打开侧边会话操作菜单",
+  );
+  assert.equal(openedContexts.length, 3);
+
+  // 4) 只读时禁止触发长按与键盘菜单
+  canMutate = false;
+  ctrl.handlePointerDown({ pointerId: 3, isPrimary: true, button: 0, clientX: 30, clientY: 30 }, { threadId: "s-3" });
+  advanceTimers(600);
+  assert.equal(openedContexts.length, 3, "只读或离线时不得触发长按操作菜单");
+  assert.equal(ctrl.handleKeyDown({ key: "ContextMenu", shiftKey: false }, { threadId: "s-3" }, { left: 10, right: 200, top: 40, bottom: 72 }), false);
+  ctrl.dispose();
+
+  // 5) 组件接线与 C3-0260 用户注释
+  assert.match(sideMenuSrc, /createSideThreadLongPressController/, "SideSessionMenu 必须接入侧边会话长按与键盘菜单控制器");
+  assert.match(sideMenuSrc, /onPointerDown=\{/, "侧边会话按钮须绑定 onPointerDown");
+  assert.match(sideMenuSrc, /onKeyDown=\{/, "侧边会话按钮须绑定 onKeyDown 支持 ContextMenu / Shift+F10");
+  assert.match(sideMenuSrc, /aria-haspopup="menu"/, '侧边会话按钮须声明 aria-haspopup="menu"');
+  assert.match(
+    hooksSrc,
+    /用户要求（2026-12-09）：手机端打开会话菜单后，点击、滑动或滚动主会话区域中菜单以外的位置均关闭会话菜单/,
+    "sideSessionMenuHooks.ts 须保留 C3-0260 用户注释原文",
+  );
+});
+
+test("[LP-0774] 移动端变更/详情返回按钮无障碍名、DiffDetailView 文件差异容器与自动换行无障碍名及滚动收起控制栏", async () => {
+  const mobileOverlaySrc = readFileSync(path.join(READER_DIR, "MobileReaderOverlay.tsx"), "utf8");
+  const diffViewSrc = readFileSync(path.join(READER_DIR, "DiffDetailView.tsx"), "utf8");
+
+  // 1) MobileReaderOverlay 返回按钮区分 aria-label
+  assert.equal(typeof readerStoreMod.resolveMobileReaderBackLabel, "function", "readerStore 须导出 resolveMobileReaderBackLabel");
+  assert.equal(readerStoreMod.resolveMobileReaderBackLabel("list", "changes"), "返回会话");
+  assert.equal(readerStoreMod.resolveMobileReaderBackLabel("detail", "diff"), "返回变更列表");
+  assert.equal(readerStoreMod.resolveMobileReaderBackLabel("detail", "file"), "返回文件列表");
+  assert.equal(readerStoreMod.resolveMobileReaderBackLabel("detail", "subagent"), "返回子智能体列表");
+  assert.equal(readerStoreMod.resolveMobileReaderBackLabel("detail", "task"), "返回后台任务列表");
+  assert.match(mobileOverlaySrc, /aria-label=\{backAriaLabel\}/, "MobileReaderOverlay 返回按钮须绑定区分层级的 aria-label");
+
+  // 2) DiffDetailView 无障碍容器名与换行按钮无障碍名/title（保留 UIP-0335 新版可见文案「换行」）
+  assert.match(diffViewSrc, /aria-label="文件差异"/, 'DiffDetailView 差异详情正文区须声明 aria-label="文件差异"');
+  assert.match(diffViewSrc, /aria-label="切换差异自动换行"/, 'DiffDetailView 自动换行按钮须声明 aria-label="切换差异自动换行"');
+  assert.match(diffViewSrc, /title="切换差异自动换行"/, 'DiffDetailView 自动换行按钮须声明 title="切换差异自动换行"');
+
+  // 3) 滚动收起控制栏控制器（对齐 6072e9be6 session-files.js:829-902 mountPreviewControlsScroll）
+  const hooksMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/sideSessionMenuHooks.ts");
+  assert.equal(typeof hooksMod.createPreviewControlsScrollController, "function", "sideSessionMenuHooks 须导出 createPreviewControlsScrollController");
+  const styleMap = new Map();
+  const shell = {
+    inert: false,
+    style: {
+      pointerEvents: "",
+      setProperty: (k, v) => styleMap.set(k, v),
+      removeProperty: k => styleMap.delete(k),
+    },
+  };
+  const bodyListeners = new Map();
+  const controlsListeners = new Map();
+  const body = {
+    scrollHeight: 1000,
+    clientHeight: 400,
+    scrollTop: 50,
+    addEventListener: (t, fn) => bodyListeners.set(t, fn),
+    removeEventListener: (t, fn) => {
+      if (bodyListeners.get(t) === fn) bodyListeners.delete(t);
+    },
+  };
+  const controls = {
+    hidden: false,
+    scrollHeight: 40,
+    addEventListener: (t, fn) => controlsListeners.set(t, fn),
+    removeEventListener: (t, fn) => {
+      if (controlsListeners.get(t) === fn) controlsListeners.delete(t);
+    },
+  };
+  const ctrl = hooksMod.createPreviewControlsScrollController({ shell, body, controls, isActive: () => true });
+  // 上滑 40px（distance = max(80, 40) = 80）→ reveal = 0.5
+  bodyListeners.get("wheel")({ deltaY: 40, deltaX: 0, deltaMode: 0, ctrlKey: false, defaultPrevented: false, target: body });
+  assert.equal(styleMap.get("--preview-controls-reveal"), "0.5");
+  assert.equal(styleMap.get("--preview-controls-rows"), "0.5fr");
+  assert.equal(shell.inert, false);
+  // 继续上滑 40px → reveal = 0，置 inert 与 pointerEvents: none
+  bodyListeners.get("wheel")({ deltaY: 40, deltaX: 0, deltaMode: 0, ctrlKey: false, defaultPrevented: false, target: body });
+  assert.equal(styleMap.get("--preview-controls-reveal"), "0");
+  assert.equal(shell.inert, true, "完全收起时须置 inert=true");
+  assert.equal(shell.style.pointerEvents, "none", "完全收起时须禁用 pointerEvents");
+  // focusin 立即展开
+  controlsListeners.get("focusin")();
+  assert.equal(styleMap.get("--preview-controls-reveal"), "1");
+  assert.equal(styleMap.has("--preview-controls-rows"), false);
+  assert.equal(shell.inert, false);
+  // 短文件上滑不收起
+  body.scrollHeight = 400;
+  bodyListeners.get("wheel")({ deltaY: 80, deltaX: 0, deltaMode: 0, ctrlKey: false, defaultPrevented: false, target: body });
+  assert.equal(styleMap.get("--preview-controls-reveal"), "1", "短文件上滑不得收起控制栏");
+  // Ctrl 缩放不收起
+  body.scrollHeight = 1000;
+  bodyListeners.get("wheel")({ deltaY: 80, deltaX: 0, deltaMode: 0, ctrlKey: true, defaultPrevented: false, target: body });
+  assert.equal(styleMap.get("--preview-controls-reveal"), "1", "Ctrl 缩放不得收起控制栏");
+  ctrl.dispose();
+  assert.equal(bodyListeners.size, 0, "dispose 须移除全部滚动监听");
+});
+
+test("[LP-0775] openChange 外部直达跨分区回退（含多仓库隔离）与全分区无差异降级提示", async () => {
+  const rev = "4".repeat(64);
+  const diffCalls = [];
+  const store = createReaderStore({ storage: null });
+  const scope = "thread:lp-0775";
+  store.getState().setActiveSessionScope(scope);
+  const ctrl = createReaderController({
+    readerStore: store,
+    transport: {
+      request: async (endpoint, options = {}) => {
+        const body = options.body || {};
+        if (endpoint === "/api/workspace/changes") {
+          return {
+            ok: true,
+            root: "D:/repo",
+            revision: rev,
+            truncated: false,
+            repositories: [
+              { path: "pkg-a", root: "D:/repo/pkg-a", fileCount: 1, truncated: false, error: null },
+              { path: "pkg-b", root: "D:/repo/pkg-b", fileCount: 1, truncated: false, error: null },
+            ],
+            files: [
+              { path: "index.ts", repository: "pkg-a", section: "staged", status: "M" },
+              { path: "index.ts", repository: "pkg-b", section: "unstaged", status: "M" },
+            ],
+          };
+        }
+        if (endpoint === "/api/workspace/change") {
+          diffCalls.push(body);
+          return {
+            ok: true,
+            root: "D:/repo",
+            revision: rev,
+            path: body.path,
+            repository: body.repository,
+            section: body.section,
+            kind: "text",
+            truncated: false,
+            diff: `+${body.repository}:${body.section}`,
+          };
+        }
+        throw new Error(`unexpected ${endpoint}`);
+      },
+      action: async () => ({}),
+    },
+  });
+
+  // 1) 请求 pkg-a 的 unstaged，列表仅存在 pkg-a 的 staged -> 仅回退到 pkg-a 的 staged，不误串到 pkg-b
+  const hitA = await ctrl.openChange({ scopeKey: scope, threadId: "lp-0775" }, { path: "index.ts", repository: "pkg-a", section: "unstaged" });
+  assert.equal(hitA, true);
+  assert.equal(diffCalls.length, 1);
+  assert.equal(diffCalls[0].repository, "pkg-a");
+  assert.equal(diffCalls[0].section, "staged");
+  const tabA = store.getState().sessions[scope].tabs[0];
+  assert.equal(tabA.repository, "pkg-a");
+  assert.equal(tabA.section, "staged");
+  assert.equal(tabA.diffData?.diffText, "+pkg-a:staged");
+
+  // 2) 全部分区均无差异 -> 返回 false，不发 /api/workspace/change，临时空标签自动关闭
+  const miss = await ctrl.openChange({ scopeKey: scope, threadId: "lp-0775" }, { path: "gone.ts", repository: "pkg-a", section: "unstaged" });
+  assert.equal(miss, false);
+  assert.equal(diffCalls.length, 1, "全分区无差异时不得发 /api/workspace/change");
+  assert.equal(store.getState().sessions[scope].tabs.length, 1, "临时空标签须自动关闭");
+  ctrl.dispose();
+});
+
+test("[LP-0776] Git 变更状态映射（含 T 类型变化、? 新增与英文状态名）及非有限字节数展示「大小未知」", async () => {
+  // 旧源码来源：assets/harness/session-tools/changes-protocol.js:9-25,46-53
+  const { formatChangeStatusMeta, formatChangeStatusLabel, formatChangeByteSize } = readerStoreMod;
+  assert.equal(typeof formatChangeStatusLabel, "function", "readerStore 须导出 formatChangeStatusLabel");
+  assert.equal(typeof formatChangeByteSize, "function", "readerStore 须导出 formatChangeByteSize");
+
+  const expectedLabels = [
+    ["A", "新增"],
+    ["M", "修改"],
+    ["D", "删除"],
+    ["R", "重命名"],
+    ["C", "复制"],
+    ["U", "冲突"],
+    ["T", "类型变化"],
+    ["?", "新增"],
+    ["??", "新增"],
+    ["added", "新增"],
+    ["modified", "修改"],
+    ["deleted", "删除"],
+    ["renamed", "重命名"],
+    ["copied", "复制"],
+    ["conflicted", "冲突"],
+    ["untracked", "新增"],
+  ];
+  for (const [input, expected] of expectedLabels) {
+    assert.equal(formatChangeStatusMeta(input).label, expected, `formatChangeStatusMeta("${input}").label 须为「${expected}」`);
+    assert.equal(formatChangeStatusLabel(input), expected, `formatChangeStatusLabel("${input}") 须为「${expected}」`);
+  }
+  assert.equal(formatChangeStatusMeta("T").badgeText, "T 类型变化");
+  assert.equal(formatChangeStatusMeta("?").badgeText, "? 新增");
+
+  assert.equal(formatChangeByteSize(undefined), "大小未知");
+  assert.equal(formatChangeByteSize(null), "大小未知");
+  assert.equal(formatChangeByteSize(Number.NaN), "大小未知");
+  assert.equal(formatChangeByteSize(Number.POSITIVE_INFINITY), "大小未知");
+  assert.equal(formatChangeByteSize(512), "512 B");
+  assert.equal(formatChangeByteSize(1536), "1.5 KiB");
+  assert.equal(formatChangeByteSize(2 * 1024 * 1024), "2.0 MiB");
+
+  const diffViewSrc = readFileSync(path.join(READER_DIR, "DiffDetailView.tsx"), "utf8");
+  assert.match(diffViewSrc, /formatChangeByteSize\(value\?\.size\)/, "DiffDetailView 非文本元信息须使用 formatChangeByteSize 展示大小及「大小未知」");
+
+  // LP-0776 补全：ImageDiffPreviewer 对存在但 size 非有限的图片边须渲染「大小未知」，有限值按 formatChangeByteSize 展示
+  const mediaHarness = await createTsxHarness("MediaAndImagePreviewers.tsx", ["ImageDiffPreviewer"]);
+  const pngData = "data:image/png;base64,iVBORw0KGgo=";
+  const diffTree = mediaHarness.render("ImageDiffPreviewer", {
+    filePath: "assets/icon.png",
+    diffData: {
+      path: "assets/icon.png",
+      section: "unstaged",
+      diffText: "",
+      kind: "image",
+      before: { exists: true, mime: "image/png", size: undefined, dataUrl: pngData },
+      after: { exists: true, mime: "image/png", size: 1536, dataUrl: pngData },
+    },
+  });
+  const beforeCard = mediaHarness.find(diffTree, n => n.props?.["data-image-diff-side"] === "before");
+  const afterCard = mediaHarness.find(diffTree, n => n.props?.["data-image-diff-side"] === "after");
+  assert.ok(beforeCard && afterCard, "ImageDiffPreviewer 须渲染修改前与修改后两张图片卡片");
+  const beforeSmall = mediaHarness.find(beforeCard, n => n.type === "small");
+  const afterSmall = mediaHarness.find(afterCard, n => n.type === "small");
+  assert.equal(mediaHarness.textOf(beforeSmall), "image/png · 大小未知", "ImageDiffPreviewer 缺失或非有限 size 时须展示「大小未知」");
+  assert.equal(mediaHarness.textOf(afterSmall), "image/png · 1.5 KiB", "ImageDiffPreviewer 有限 size 须经 formatChangeByteSize 格式化");
+});
+
+test("[LP-0778] 变更请求 45s 超时/取消/非 JSON/断网文案、有缓存降级显示上次缓存、工作目录变化清缓存与划词选区暂缓重绘", async () => {
+  // 旧源码来源：assets/harness/session-tools/changes-store.js:316-400,745-773,828-858
+  const controllerMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/readerController.ts");
+  assert.equal(controllerMod.CHANGES_REQUEST_TIMEOUT_MS, 45_000, "变更请求默认超时须为 45000ms");
+  assert.equal(typeof controllerMod.formatChangesRequestError, "function", "须导出 formatChangesRequestError");
+
+  // 1) 超时 / 非 JSON / 网络失败文案映射
+  assert.equal(controllerMod.formatChangesRequestError(new Error("timeout"), { timedOut: true }), "服务响应超时，请检查电脑端服务后重试。");
+  assert.equal(
+    controllerMod.formatChangesRequestError(Object.assign(new Error("响应读取失败"), { status: 502, responseReadFailed: true })),
+    "无法读取服务响应（HTTP 502）",
+  );
+  assert.equal(controllerMod.formatChangesRequestError(new TypeError("Failed to fetch")), "无法连接电脑端服务，请检查远程连接后重试。");
+
+  // 2) 有缓存失败保留旧数据并设置「正在显示上次缓存：...」；超时真实触发；root 变化清空旧详情缓存并提示；划词选区暂缓重绘
+  const rev1 = "5".repeat(64);
+  const rev2 = "6".repeat(64);
+  const rev3 = "7".repeat(64);
+  let mode = "ok-root-1";
+  let readingChanges = false;
+  let readingDiff = false;
+  const store = createReaderStore({ storage: null });
+  const scope = "thread:lp-0778";
+  store.getState().setActiveSessionScope(scope);
+  const ctrl = createReaderController({
+    readerStore: store,
+    changesTimeoutMs: 25,
+    isReadingSelection: kind => (kind === "changes" ? readingChanges : readingDiff),
+    transport: {
+      request: async (endpoint, options = {}) => {
+        const signal = options.signal;
+        if (mode === "timeout") {
+          return new Promise((_resolve, reject) => {
+            signal?.addEventListener(
+              "abort",
+              () => {
+                const err = new Error("Aborted");
+                err.name = "AbortError";
+                reject(err);
+              },
+              { once: true },
+            );
+          });
+        }
+        if (mode === "network-error") {
+          throw new TypeError("Failed to fetch");
+        }
+        if (mode === "bad-json") {
+          throw Object.assign(new Error("响应读取失败，请检查网络后重试。"), { status: 503, responseReadFailed: true });
+        }
+        if (endpoint === "/api/workspace/changes") {
+          if (mode === "ok-root-1") {
+            return {
+              ok: true,
+              root: "D:/root-a",
+              revision: rev1,
+              truncated: false,
+              files: [{ path: "a.ts", section: "unstaged", status: "M" }],
+            };
+          }
+          if (mode === "ok-root-1-v2") {
+            return {
+              ok: true,
+              root: "D:/root-a",
+              revision: rev2,
+              truncated: false,
+              files: [
+                { path: "a.ts", section: "unstaged", status: "M" },
+                { path: "b.ts", section: "unstaged", status: "A" },
+              ],
+            };
+          }
+          if (mode === "ok-root-2") {
+            return {
+              ok: true,
+              root: "D:/root-b",
+              revision: rev3,
+              truncated: false,
+              files: [{ path: "c.ts", section: "unstaged", status: "M" }],
+            };
+          }
+        }
+        if (endpoint === "/api/workspace/change") {
+          return {
+            ok: true,
+            root: mode === "ok-root-2" ? "D:/root-b" : "D:/root-a",
+            revision: mode === "ok-root-1-v2" ? rev2 : rev1,
+            path: options.body?.path || "a.ts",
+            section: options.body?.section || "unstaged",
+            kind: "text",
+            truncated: false,
+            diff: mode === "ok-root-1-v2" ? "+v2" : "+v1",
+          };
+        }
+        throw new Error(`unexpected ${endpoint}`);
+      },
+      action: async () => ({}),
+    },
+  });
+
+  const target = { scopeKey: scope, threadId: "lp-0778" };
+  const listTabId = await ctrl.openChangesTab(target);
+  const diffTabId = await ctrl.openDiffTab(target, { path: "a.ts", section: "unstaged" });
+  const getTab = id => store.getState().sessions[scope].tabs.find(t => t.id === id);
+  assert.equal(getTab(listTabId).changesData.length, 1);
+  assert.equal(getTab(diffTabId).diffData.diffText, "+v1");
+
+  // 2a) 有缓存遇 45s 超时：保留旧列表并明确提示「正在显示上次缓存：服务响应超时，请检查电脑端服务后重试。」
+  mode = "timeout";
+  await ctrl.loadChanges(target, listTabId, { fresh: true });
+  assert.equal(getTab(listTabId).loadState, "ready");
+  assert.equal(getTab(listTabId).changesData.length, 1, "超时失败后须保留旧列表");
+  assert.equal(getTab(listTabId).errorMessage, "正在显示上次缓存：服务响应超时，请检查电脑端服务后重试。");
+
+  // 2b) 有缓存遇断网：Diff 保留旧内容并提示「正在显示上次缓存：无法连接电脑端服务，请检查远程连接后重试。」
+  mode = "network-error";
+  await ctrl.loadDiff(target, diffTabId, { path: "a.ts", section: "unstaged" }, { fresh: true });
+  assert.equal(getTab(diffTabId).loadState, "ready");
+  assert.equal(getTab(diffTabId).diffData.diffText, "+v1");
+  assert.equal(getTab(diffTabId).errorMessage, "正在显示上次缓存：无法连接电脑端服务，请检查远程连接后重试。");
+
+  // 2c) 有缓存遇非 JSON 503：提示「正在显示上次缓存：无法读取服务响应（HTTP 503）」
+  mode = "bad-json";
+  await ctrl.loadChanges(target, listTabId, { fresh: true });
+  assert.equal(getTab(listTabId).errorMessage, "正在显示上次缓存：无法读取服务响应（HTTP 503）");
+
+  // 3) 划词选区期间暂缓覆盖重绘，选区结束后自动回放
+  mode = "ok-root-1-v2";
+  readingChanges = true;
+  await ctrl.loadChanges(target, listTabId, { fresh: true });
+  assert.equal(getTab(listTabId).changesData.length, 1, "划词选区期间列表刷新须暂缓覆盖 DOM 数据");
+  readingChanges = false;
+  assert.equal(typeof ctrl.flushDeferredChangesUpdates, "function", "须导出 flushDeferredChangesUpdates");
+  ctrl.flushDeferredChangesUpdates();
+  assert.equal(getTab(listTabId).changesData.length, 2, "选区结束后须回放暂缓的列表更新");
+
+  readingDiff = true;
+  await ctrl.loadDiff(target, diffTabId, { path: "a.ts", section: "unstaged" }, { fresh: true });
+  assert.equal(getTab(diffTabId).diffData.diffText, "+v1", "划词选区期间差异刷新须暂缓覆盖 DOM 数据");
+  readingDiff = false;
+  ctrl.flushDeferredChangesUpdates();
+  assert.equal(getTab(diffTabId).diffData.diffText, "+v2", "选区结束后须回放暂缓的差异更新");
+
+  // 4) 刷新列表发现工作目录 root 变化：清空旧详情缓存并向已打开 Diff 标签提示「工作目录已变化，请返回列表后重新打开文件。」
+  mode = "ok-root-2";
+  await ctrl.loadChanges(target, listTabId, { fresh: true });
+  assert.equal(getTab(listTabId).changesMeta.root, "D:/root-b");
+  assert.equal(getTab(diffTabId).diffData, null, "工作目录变化后必须清空旧详情数据");
+  assert.equal(getTab(diffTabId).errorMessage, "工作目录已变化，请返回列表后重新打开文件。");
+  ctrl.dispose();
+
+  // 5) ReaderListViews 与 DiffDetailView 必须在有缓存数据时渲染 tab.errorMessage 告警条
+  const listViewsSrc = readFileSync(path.join(READER_DIR, "ReaderListViews.tsx"), "utf8");
+  const diffViewSrc = readFileSync(path.join(READER_DIR, "DiffDetailView.tsx"), "utf8");
+  assert.match(listViewsSrc, /data-changes-cache-notice="true"/, "ChangesListView 须在已有缓存数据时渲染缓存降级告警条");
+  assert.match(diffViewSrc, /data-diff-cache-notice="true"/, "DiffDetailView 须在已有差异数据时渲染缓存降级/目录变化告警条");
+});
+
+// 共享 TSX 轻量渲染测试夹具（供 LP-0745 / LP-0746 / LP-0747 / LP-0749 / LP-0750 / LP-0751 / LP-0776 共用）
+async function createTsxHarness(fileName, exportNames, extraScope = {}) {
+  const { transformWithOxc } = await import("vite");
+  const filePath = path.join(READER_DIR, fileName);
+  const src = readFileSync(filePath, "utf8");
+  const transformed = await transformWithOxc(src, filePath, {
+    lang: "tsx",
+    jsx: { runtime: "classic", pragma: "__h", pragmaFrag: "__Frag" },
+  });
+  const bodyCode = transformed.code
+    .replace(/^\s*import\s+[\s\S]*?;\s*$/gm, "")
+    .replace(/^\s*export\s*\{[\s\S]*?\}(?:\s*from\s*["'][^"']+["'])?;\s*$/gm, "")
+    .replace(/\bexport\s+(?=async\s+function|function|const)\b/g, "");
+
+  const states = [];
+  const refs = [];
+  const memos = [];
+  const effects = [];
+  const pendingEffects = [];
+  let stateIdx = 0;
+  let refIdx = 0;
+  let memoIdx = 0;
+  let effectIdx = 0;
+  const hooks = {
+    useState(initial) {
+      const i = stateIdx++;
+      if (!(i in states)) states[i] = typeof initial === "function" ? initial() : initial;
+      const setState = next => {
+        states[i] = typeof next === "function" ? next(states[i]) : next;
+      };
+      return [states[i], setState];
+    },
+    useRef(initial) {
+      const i = refIdx++;
+      if (!(i in refs)) refs[i] = { current: initial };
+      return refs[i];
+    },
+    useCallback(fn) {
+      return fn;
+    },
+    useMemo(fn, deps) {
+      const i = memoIdx++;
+      const prev = memos[i];
+      const changed = !prev || !deps || prev.deps.length !== deps.length || deps.some((d, k) => !Object.is(d, prev.deps[k]));
+      if (changed) memos[i] = { deps: deps ? [...deps] : [], value: fn() };
+      return memos[i].value;
+    },
+    useEffect(fn, deps) {
+      const i = effectIdx++;
+      const prev = effects[i];
+      const changed = !prev || !deps || prev.deps.length !== deps.length || deps.some((d, k) => !Object.is(d, prev.deps[k]));
+      if (changed) {
+        effects[i] = { deps: deps ? [...deps] : [], cleanup: prev?.cleanup ?? null };
+        pendingEffects.push({ idx: i, fn });
+      }
+    },
+  };
+  const Frag = Symbol("Fragment");
+  const stub = name => {
+    const fn = props => ({ type: name, props });
+    fn.displayName = name;
+    return fn;
+  };
+  const createEl = (type, props, ...children) => ({ type, props: { ...(props || {}), children } });
+  const winListeners = new Map();
+  const docListeners = new Map();
+  const fakeWindow = {
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn);
+    },
+    dispatchEvent(ev) {
+      for (const fn of winListeners.get(ev.type) ?? []) fn(ev);
+    },
+  };
+  const fakeDocument = {
+    hidden: false,
+    fullscreenElement: null,
+    activeElement: null,
+    exitFullscreen: () => Promise.resolve(),
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      docListeners.get(type)?.delete(fn);
+    },
+    dispatchEvent(ev) {
+      for (const fn of docListeners.get(ev.type) ?? []) fn(ev);
+    },
+  };
+  const { formatChangeByteSize } = readerStoreMod;
+  const formatMod = await importWorkspaceModule("assets/harness/format.js");
+  let sharedMediaDialogs = null;
+  if (fileName !== "MediaLightboxDialogs.tsx") {
+    sharedMediaDialogs = (
+      await createTsxHarness("MediaLightboxDialogs.tsx", ["FileVideoControlsBar", "probeWorkspaceMediaHead", "startMediaPlayback", "UnavailableFileCard"])
+    ).exports;
+  }
+  const baseScope = {
+    window: fakeWindow,
+    document: fakeDocument,
+    Badge: stub("Badge"),
+    Button: stub("Button"),
+    Icon: stub("Icon"),
+    Spinner: stub("Spinner"),
+    StateBlock: stub("StateBlock"),
+    StateStage: stub("StateStage"),
+    cn: (...parts) => parts.filter(Boolean).join(" "),
+    useState: hooks.useState,
+    useRef: hooks.useRef,
+    useCallback: hooks.useCallback,
+    useMemo: hooks.useMemo,
+    useEffect: hooks.useEffect,
+    formatByteSize: formatMod.formatByteSize,
+    formatMediaTime: formatMod.formatMediaTime,
+    formatDiffLineRangeLabel: (start, end) => (start === end ? `L${start}` : `L${start}-L${end}`),
+    formatChangeByteSize,
+    IMAGE_PREVIEW_LOAD_DELAY_MS: 200,
+    MEDIA_LOAD_TIMEOUT_MS: 15000,
+    VIDEO_PREVIEW_LOADING_DELAY_MS: 180,
+    activeMediaDialogClosers: new Set(),
+    closeActiveMediaPreviews: () => {},
+    releaseVideoElement: el => {
+      if (!el) return;
+      el.pause?.();
+      el.removeAttribute?.("src");
+      el.load?.();
+    },
+    useImageContextMenu: () => ({ close() {}, openForImage() {}, contextMenuNode: null }),
+    SharedImageLightbox: stub("SharedImageLightbox"),
+    SharedVideoLightbox: stub("SharedVideoLightbox"),
+    FileVideoPreviewer: stub("FileVideoPreviewer"),
+    UnavailableFileCard: sharedMediaDialogs?.UnavailableFileCard ?? stub("UnavailableFileCard"),
+    ...(sharedMediaDialogs
+      ? {
+          FileVideoControlsBar: sharedMediaDialogs.FileVideoControlsBar,
+          probeWorkspaceMediaHead: sharedMediaDialogs.probeWorkspaceMediaHead,
+          startMediaPlayback: sharedMediaDialogs.startMediaPlayback,
+        }
+      : {}),
+    isSafeImageSourceUrl,
+    isSafeMediaStreamUrl,
+    __h: createEl,
+    __Frag: Frag,
+    ...extraScope,
+  };
+  const scopeKeys = Object.keys(baseScope);
+  const scopeVals = scopeKeys.map(k => baseScope[k]);
+  const returnObj = `{ ${exportNames.map(n => `${n}: typeof ${n} !== "undefined" ? ${n} : undefined`).join(", ")} }`;
+  const loaded = new Function(...scopeKeys, `${bodyCode}\nreturn ${returnObj};`)(...scopeVals);
+
+  const find = (node, predicate) => {
+    if (!node || typeof node !== "object") return null;
+    if (predicate(node)) return node;
+    const list = Array.isArray(node.props?.children) ? node.props.children : [node.props?.children];
+    for (const child of list.flat(Infinity)) {
+      const hit = find(child, predicate);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  const findAll = (node, predicate, acc = []) => {
+    if (!node || typeof node !== "object") return acc;
+    if (predicate(node)) acc.push(node);
+    const list = Array.isArray(node.props?.children) ? node.props.children : [node.props?.children];
+    for (const child of list.flat(Infinity)) findAll(child, predicate, acc);
+    return acc;
+  };
+  const textOf = node => {
+    if (node == null || typeof node === "boolean") return "";
+    if (typeof node === "string" || typeof node === "number") return String(node);
+    if (Array.isArray(node)) return node.map(textOf).join("");
+    if (typeof node === "object" && node.props) return textOf(node.props.children);
+    return "";
+  };
+  const expand = node => {
+    if (!node || typeof node !== "object") return node;
+    if (Array.isArray(node)) return node.map(expand);
+    if (typeof node.type === "function") return expand(node.type(node.props || {}));
+    if (node.props && "children" in node.props) {
+      return { ...node, props: { ...node.props, children: expand(node.props.children) } };
+    }
+    return node;
+  };
+  const render = (name, props) => {
+    stateIdx = 0;
+    refIdx = 0;
+    memoIdx = 0;
+    effectIdx = 0;
+    return expand(loaded[name](props));
+  };
+  const flushEffects = () => {
+    while (pendingEffects.length > 0) {
+      const { idx, fn } = pendingEffects.shift();
+      effects[idx].cleanup?.();
+      const cleanup = fn();
+      effects[idx].cleanup = typeof cleanup === "function" ? cleanup : null;
+    }
+  };
+  const unmount = () => {
+    for (const eff of effects) eff?.cleanup?.();
+  };
+  return { exports: loaded, render, flushEffects, unmount, find, findAll, textOf };
+}
+
+function makeFakeMediaElement(tagName = "video") {
+  const attrs = new Map();
+  const listeners = new Map();
+  const el = {
+    tagName: tagName.toUpperCase(),
+    paused: true,
+    ended: false,
+    muted: false,
+    volume: 1,
+    currentTime: 0,
+    duration: 30,
+    readyState: 0,
+    videoWidth: 1080,
+    videoHeight: 1920,
+    preload: "none",
+    error: null,
+    pauseCalls: 0,
+    loadCalls: 0,
+    playCalls: 0,
+    focusCalls: 0,
+    playImpl: () => {
+      el.paused = false;
+      return Promise.resolve();
+    },
+    get src() {
+      return attrs.get("src") ?? "";
+    },
+    set src(value) {
+      attrs.set("src", String(value));
+    },
+    getAttribute(name) {
+      return attrs.has(name) ? attrs.get(name) : null;
+    },
+    setAttribute(name, value) {
+      attrs.set(name, String(value));
+    },
+    removeAttribute(name) {
+      attrs.delete(name);
+    },
+    pause() {
+      el.pauseCalls += 1;
+      el.paused = true;
+    },
+    load() {
+      el.loadCalls += 1;
+    },
+    play() {
+      el.playCalls += 1;
+      return el.playImpl();
+    },
+    focus() {
+      el.focusCalls += 1;
+    },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn);
+    },
+  };
+  return el;
+}
+
+test("[LP-0745] 不可预览降级卡通用原因归一化、保留真实原因与旧服务大文件/PDF提取文字/通用格式引导", async () => {
+  // 旧源码来源：assets/harness/file-preview.js:203-244, session-files.js:1990-1993
+  const harness = await createTsxHarness("MediaLightboxDialogs.tsx", ["UnavailableFileCard", "resolveUnavailableFileCopy"]);
+  const { resolveUnavailableFileCopy } = harness.exports;
+  assert.equal(typeof resolveUnavailableFileCopy, "function", "MediaLightboxDialogs 须导出 resolveUnavailableFileCopy");
+
+  // 1) 三句通用服务端原因与空原因归一化为「当前不支持 {FORMAT} 格式的内容预览。」并追加通用应用引导
+  for (const rawMsg of ["仅提供文件信息，不展开或执行此类型的文件。", "此文件类型暂不支持内容预览", "此文件为二进制格式，暂不支持内容预览。", ""]) {
+    const tree = harness.render("UnavailableFileCard", {
+      filePath: "design/banner.psd",
+      fileData: { path: "design/banner.psd", text: "", binary: true, unavailableReason: rawMsg },
+    });
+    const text = harness.textOf(harness.find(tree, n => n.type === "p"));
+    assert.ok(text.includes("当前不支持 PSD 格式的内容预览。"), `通用原因 "${rawMsg}" 须归一化为「当前不支持 PSD 格式的内容预览。」，实际: ${text}`);
+    assert.ok(text.includes("可使用支持该格式的应用打开。"), `通用不支持格式须追加「可使用支持该格式的应用打开。」，实际: ${text}`);
+  }
+
+  // 2) 无有效短扩展名时归一化为「当前暂不支持此文件的内容预览。」
+  const noExtTree = harness.render("UnavailableFileCard", {
+    filePath: "Makefile",
+    fileData: { path: "Makefile", text: "", unavailableReason: "此文件类型暂不支持内容预览" },
+  });
+  assert.ok(
+    harness.textOf(harness.find(noExtTree, n => n.type === "p")).includes("当前暂不支持此文件的内容预览。"),
+    "无有效扩展名时须归一化为「当前暂不支持此文件的内容预览。」",
+  );
+
+  // 3) 超限/加密/损坏等服务端真实原因原样保留，不改写也不追加「可使用支持该格式的应用打开。」
+  const realErrTree = harness.render("UnavailableFileCard", {
+    filePath: "secret/contract.pdf",
+    fileData: { path: "secret/contract.pdf", text: "", unavailableReason: "文档已加密，需要密码解锁。" },
+  });
+  const realText = harness.textOf(harness.find(realErrTree, n => n.type === "p"));
+  assert.equal(realText, "文档已加密，需要密码解锁。");
+
+  // 4) legacyLargeFile 追加「更新 Harness 后可使用分块预览。」；pdfTextAvailable 追加「可尝试上方的“提取文字”。」
+  const legacyTree = harness.render("UnavailableFileCard", {
+    filePath: "logs/huge.bin",
+    fileData: { path: "logs/huge.bin", text: "", unavailableReason: "文件过大，暂不支持预览。", legacyLargeFile: true },
+  });
+  assert.ok(
+    harness.textOf(harness.find(legacyTree, n => n.type === "p")).includes("更新 Harness 后可使用分块预览。"),
+    "legacyLargeFile 须追加「更新 Harness 后可使用分块预览。」",
+  );
+
+  const pdfRequests = [];
+  const pdfTree = harness.render("UnavailableFileCard", {
+    filePath: "docs/scan.pdf",
+    fileData: { path: "docs/scan.pdf", text: "", unavailableReason: "PDF 渲染受限。", pdfTextAvailable: true },
+    onRequestFormat: req => pdfRequests.push(req),
+  });
+  assert.ok(
+    harness.textOf(harness.find(pdfTree, n => n.type === "p")).includes("可尝试上方的“提取文字”。"),
+    "pdfTextAvailable 须追加「可尝试上方的“提取文字”。」",
+  );
+  const extractBtn = harness.find(pdfTree, n => n.type === "Button" && harness.textOf(n).includes("提取文字"));
+  assert.ok(extractBtn, "pdfTextAvailable 时须提供「提取文字」按钮");
+  extractBtn.props.onClick();
+  assert.deepEqual(pdfRequests, [{ representation: "text" }]);
+
+  // 5) readerController 在旧服务 (!workspaceFilePreview) 遇超 4MiB 截断不可预览文件时标记 legacyLargeFile 且不篡改空原因
+  const store = createReaderStore({ storage: null });
+  const scope = "thread:lp-0745";
+  store.getState().setActiveSessionScope(scope);
+  const ctrl = createReaderController({
+    readerStore: store,
+    getCapabilities: () => ({ workspaceFilePreview: false }),
+    transport: {
+      request: async () => ({
+        ok: true,
+        kind: "unsupported",
+        path: "logs/big.dat",
+        format: "dat",
+        size: 5 * 1024 * 1024,
+        truncated: true,
+      }),
+      action: async () => ({}),
+    },
+  });
+  const tabId = await ctrl.openFileTab({ scopeKey: scope, threadId: "lp-0745" }, "logs/big.dat");
+  const fileData = store.getState().sessions[scope].tabs.find(t => t.id === tabId)?.fileData;
+  assert.equal(fileData?.legacyLargeFile, true, "旧服务超 4MiB 截断文件须标记 legacyLargeFile");
+  assert.equal(fileData?.unavailableReason, undefined, "服务端未返回具体原因时不得伪造非通用文案阻断归一化");
+  ctrl.dispose();
+});
+
+test("[LP-0746] 文件图片 0x0 尺寸拦截、onerror 401/404 通知外层失效与 startMediaPlayback 自动播放拦截提示", async t => {
+  // 旧用例来源：scripts/harness-ui-state/13-context-menu-live-store.case.mjs:2098-2140、scripts/workspace-tabs.test.mjs:4212-4262
+  const origFetch = globalThis.fetch;
+  let headStatus = 401;
+  const headCalls = [];
+  globalThis.fetch = async (url, init) => {
+    headCalls.push({ url, method: init?.method });
+    return { status: headStatus, ok: headStatus >= 200 && headStatus < 300 };
+  };
+  t.after(() => {
+    globalThis.fetch = origFetch;
+  });
+
+  const mediaUrl = `/api/workspace/media/${"c".repeat(64)}`;
+  const invalidated = [];
+  const imgHarness = await createTsxHarness("MediaAndImagePreviewers.tsx", ["ImageFilePreviewer"]);
+  const props = {
+    filePath: "docs/wide.png",
+    fileData: { path: "docs/wide.png", text: "", imageUrl: mediaUrl },
+    onInvalidate: status => invalidated.push(status),
+  };
+
+  // 1) onload 但 naturalWidth/naturalHeight 为 0：保持隐藏视口并提示「无法确认图片尺寸，请重新打开文件。」
+  let tree = imgHarness.render("ImageFilePreviewer", props);
+  let img = imgHarness.find(tree, n => n.type === "img");
+  img.props.onLoad({ currentTarget: { naturalWidth: 0, naturalHeight: 0 } });
+  tree = imgHarness.render("ImageFilePreviewer", props);
+  const zeroViewport = imgHarness.find(tree, n => String(n.props?.className ?? "").includes("file-image-viewport"));
+  const zeroStatus = imgHarness.find(tree, n => n.type === "p" && n.props?.role === "status");
+  assert.equal(zeroViewport?.props?.hidden, true, "0x0 图片不得标记 ready 展示破损框");
+  assert.equal(imgHarness.textOf(zeroStatus), "无法确认图片尺寸，请重新打开文件。");
+
+  // 2) onerror 且 HEAD 返回 401 / 404：调用 onInvalidate 通知外层失效
+  img = imgHarness.find(tree, n => n.type === "img");
+  headStatus = 401;
+  await img.props.onError();
+  await Promise.resolve();
+  assert.deepEqual(invalidated, [401], "HEAD 401 须调用 onInvalidate(401)");
+
+  headStatus = 404;
+  await img.props.onError();
+  await Promise.resolve();
+  assert.deepEqual(invalidated, [401, 404], "HEAD 404 须调用 onInvalidate(404)");
+
+  // 3) readerController.invalidateWorkspaceFilePreview：401 清缓存、置错「文件访问授权已失效」并触发 onUnauthorized；404 清缓存不触发 onUnauthorized
+  const controllerMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/readerController.ts");
+  assert.equal(typeof controllerMod.invalidateWorkspaceFilePreview, "function", "readerController 须导出 invalidateWorkspaceFilePreview");
+  const store = createReaderStore({ storage: null });
+  const scope = "thread:lp-0746";
+  store.getState().setActiveSessionScope(scope);
+  const unauthErrors = [];
+  let previewCalls = 0;
+  const ctrl = controllerMod.createReaderController({
+    readerStore: store,
+    transport: {
+      onUnauthorized: err => unauthErrors.push(err),
+      request: async () => {
+        previewCalls += 1;
+        return { ok: true, kind: "picture", path: "docs/wide.png", resource: mediaUrl, mime: "image/png", width: 200, height: 100 };
+      },
+      action: async () => ({}),
+    },
+  });
+  const tabId = await ctrl.openFileTab({ scopeKey: scope, threadId: "lp-0746" }, "docs/wide.png");
+  const snap1 = store.getState().sessions[scope].tabs.find(tab => tab.id === tabId)?.fileData;
+  assert.equal(controllerMod.invalidateWorkspaceFilePreview(scope, tabId, 401, snap1), true);
+  assert.equal(store.getState().sessions[scope].tabs.find(tab => tab.id === tabId)?.fileData, null);
+  assert.equal(store.getState().sessions[scope].tabs.find(tab => tab.id === tabId)?.errorMessage, "文件访问授权已失效");
+  assert.equal(unauthErrors.length, 1, "401 失效须触发 onUnauthorized");
+
+  await ctrl.loadFile({ scopeKey: scope, threadId: "lp-0746" }, tabId, "docs/wide.png");
+  assert.equal(previewCalls, 2, "401 失效后必须清空外层文件缓存重新拉取");
+  const snap2 = store.getState().sessions[scope].tabs.find(tab => tab.id === tabId)?.fileData;
+  assert.equal(controllerMod.invalidateWorkspaceFilePreview(scope, tabId, 404, snap2), true);
+  assert.equal(store.getState().sessions[scope].tabs.find(tab => tab.id === tabId)?.errorMessage, "文件已变化或不可用，请重新打开");
+  assert.equal(unauthErrors.length, 1, "404 失效不得误触发 onUnauthorized");
+  ctrl.dispose();
+
+  // 4) startMediaPlayback 与 FileVideoPreviewer：自动播放被策略拒绝（非 AbortError 且 !media.error）直接提示「请点击播放器中的播放按钮继续。」
+  const videoHarness = await createTsxHarness("FileVideoPreviewer.tsx", ["FileVideoPreviewer", "startMediaPlayback"]);
+  const { startMediaPlayback } = videoHarness.exports;
+  assert.equal(typeof startMediaPlayback, "function", "FileVideoPreviewer 须导出 startMediaPlayback");
+  const failures = [];
+  await startMediaPlayback(
+    { error: null, play: () => Promise.reject(Object.assign(new Error("blocked"), { name: "NotAllowedError" })) },
+    { isRetired: () => false, isSuspended: () => false, onFailure: msg => failures.push(msg) },
+  );
+  assert.deepEqual(failures, ["请点击播放器中的播放按钮继续。"]);
+
+  await startMediaPlayback(
+    { error: null, play: () => Promise.reject(Object.assign(new Error("aborted"), { name: "AbortError" })) },
+    { isRetired: () => false, isSuspended: () => false, onFailure: msg => failures.push(msg) },
+  );
+  assert.equal(failures.length, 1, "AbortError 不得触发自动播放失败提示");
+
+  const fakeVideo = makeFakeMediaElement("video");
+  fakeVideo.playImpl = () => Promise.reject(Object.assign(new Error("blocked"), { name: "NotAllowedError" }));
+  const vProps = { filePath: "demos/clip.mp4", mediaUrl, visible: true };
+  let vTree = videoHarness.render("FileVideoPreviewer", vProps);
+  videoHarness.find(vTree, n => n.type === "video").props.ref.current = fakeVideo;
+  videoHarness.flushEffects();
+  const headCountBefore = headCalls.length;
+  const playBtn = videoHarness.find(vTree, n => String(n.props?.className ?? "").includes("file-video-overlay-play"));
+  playBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  await new Promise(resolve => setImmediate(resolve));
+  vTree = videoHarness.render("FileVideoPreviewer", vProps);
+  const errOverlay = videoHarness.find(vTree, n => String(n.props?.className ?? "").includes("file-video-error"));
+  assert.ok(
+    videoHarness.textOf(errOverlay).includes("请点击播放器中的播放按钮继续。"),
+    `自动播放拦截须显示「请点击播放器中的播放按钮继续。」，实际: ${videoHarness.textOf(errOverlay)}`,
+  );
+  assert.equal(headCalls.length, headCountBefore, "自动播放被策略拦截且无 media.error 时不得误发起 HEAD 探活");
+  videoHarness.unmount();
+});
+
+test("[LP-0747] 音视频禁止右键下载菜单、全屏按钮 aria-haspopup/路径标签与音频 HEAD 探活/进度记忆/stalled 监听", async t => {
+  // 旧用例来源：scripts/workspace-tabs.test.mjs:4550-4700, 5016-5051
+  const origFetch = globalThis.fetch;
+  let headStatus = 429;
+  globalThis.fetch = async () => ({ status: headStatus, ok: headStatus >= 200 && headStatus < 300 });
+  t.after(() => {
+    globalThis.fetch = origFetch;
+  });
+
+  const resource = `/api/workspace/media/${"d".repeat(64)}`;
+  const videoHarness = await createTsxHarness("FileVideoPreviewer.tsx", ["FileVideoPreviewer", "probeWorkspaceMediaHead", "startMediaPlayback"]);
+  const vTree = videoHarness.render("FileVideoPreviewer", { filePath: "demos/vertical.mp4", mediaUrl: resource, visible: true });
+  const videoNode = videoHarness.find(vTree, n => n.type === "video");
+  assert.equal(videoNode.props["aria-label"], "视频：demos/vertical.mp4", "video aria-label 须与基线「视频：{path}」一致");
+  let vPrevented = false;
+  assert.equal(typeof videoNode.props.onContextMenu, "function", "<video> 须绑定 onContextMenu 阻止原生菜单");
+  videoNode.props.onContextMenu({
+    preventDefault: () => {
+      vPrevented = true;
+    },
+  });
+  assert.equal(vPrevented, true);
+
+  const fsBtn = videoHarness.find(vTree, n => n.type === "button" && n.props?.title === "全屏查看");
+  assert.ok(fsBtn, "全屏按钮 title 须为「全屏查看」");
+  assert.equal(fsBtn.props["aria-haspopup"], "dialog", "全屏按钮须带 aria-haspopup=dialog");
+  assert.equal(fsBtn.props["aria-label"], "在弹窗中全屏查看视频：demos/vertical.mp4");
+
+  // 音频播放器：aria-label、contextmenu、进度记忆恢复、HEAD 探活（429 / 401 invalidate）
+  const audioInvalidated = [];
+  const audioHarness = await createTsxHarness("MediaAndImagePreviewers.tsx", ["MediaFilePreviewer"], {
+    probeWorkspaceMediaHead: videoHarness.exports.probeWorkspaceMediaHead,
+    startMediaPlayback: videoHarness.exports.startMediaPlayback,
+  });
+  const fakeAudio = makeFakeMediaElement("audio");
+  const aProps = {
+    filePath: "demos/voice.mp3",
+    kind: "audio",
+    fileData: { path: "demos/voice.mp3", text: "", mediaUrl: resource, mime: "audio/mpeg", fileVersion: "v1" },
+    visible: true,
+    onInvalidate: status => audioInvalidated.push(status),
+  };
+  let aTree = audioHarness.render("MediaFilePreviewer", aProps);
+  let audioNode = audioHarness.find(aTree, n => n.type === "audio");
+  audioNode.props.ref.current = fakeAudio;
+  audioHarness.flushEffects();
+  assert.equal(audioNode.props["aria-label"], "音频：demos/voice.mp3");
+  let aPrevented = false;
+  assert.equal(typeof audioNode.props.onContextMenu, "function", "<audio> 须绑定 onContextMenu 阻止原生菜单");
+  audioNode.props.onContextMenu({
+    preventDefault: () => {
+      aPrevented = true;
+    },
+  });
+  assert.equal(aPrevented, true);
+  assert.equal(typeof audioNode.props.onStalled, "function", "<audio> 须绑定 onStalled 监听");
+
+  // 记住播放进度并在切走隐藏再切回 loadedmetadata 时恢复
+  fakeAudio.readyState = 2;
+  fakeAudio.currentTime = 14.5;
+  fakeAudio.duration = 60;
+  audioNode.props.onTimeUpdate?.({ currentTarget: fakeAudio });
+  audioNode.props.onPause?.({ currentTarget: fakeAudio });
+  aTree = audioHarness.render("MediaFilePreviewer", { ...aProps, visible: false });
+  audioHarness.flushEffects();
+  fakeAudio.currentTime = 0;
+  aTree = audioHarness.render("MediaFilePreviewer", { ...aProps, visible: true });
+  audioNode = audioHarness.find(aTree, n => n.type === "audio");
+  audioNode.props.ref.current = fakeAudio;
+  audioHarness.flushEffects();
+  audioNode.props.onLoadedMetadata?.({ currentTarget: fakeAudio });
+  assert.equal(fakeAudio.currentTime, 14.5, "音频切走返回后须按记忆进度恢复 currentTime");
+
+  // onError HEAD 探活：429 展示限流提示；401 触发 onInvalidate
+  fakeAudio.src = resource;
+  headStatus = 429;
+  audioNode.props.onError({ currentTarget: fakeAudio });
+  await new Promise(resolve => setImmediate(resolve));
+  aTree = audioHarness.render("MediaFilePreviewer", aProps);
+  assert.ok(
+    audioHarness.textOf(aTree).includes("当前设备的播放请求过多，请暂停其他媒体后重试。"),
+    `音频 429 须显示限流提示，实际: ${audioHarness.textOf(aTree)}`,
+  );
+
+  headStatus = 401;
+  audioNode = audioHarness.find(aTree, n => n.type === "audio");
+  audioNode.props.onError({ currentTarget: fakeAudio });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(audioInvalidated, [401], "音频 HEAD 401 须通知外层 onInvalidate(401)");
+  audioHarness.unmount();
+});
+
+test("[LP-0749] 视频进度条 pointercancel/blur 复位 seeking、原生 play 不可见卸载与 stalled 守卫", async t => {
+  // 旧用例来源：scripts/workspace-tabs.test.mjs:4965-4990、assets/harness/file-preview.js:985-1087
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const resource = `/api/workspace/media/${"e".repeat(64)}`;
+  const harness = await createTsxHarness("FileVideoPreviewer.tsx", ["FileVideoPreviewer"]);
+  const fakeVideo = makeFakeMediaElement("video");
+  const props = { filePath: "demos/video.mp4", mediaUrl: resource, durationHint: 60, visible: true };
+  let tree = harness.render("FileVideoPreviewer", props);
+  harness.find(tree, n => n.type === "video").props.ref.current = fakeVideo;
+  harness.flushEffects();
+
+  // 1) pointercancel 与 blur 立即复位 seeking，后续 timeupdate 正常推进进度条
+  let slider = harness.find(tree, n => n.type === "input" && n.props?.type === "range");
+  assert.equal(typeof slider.props.onPointerCancel, "function", "进度条须绑定 onPointerCancel");
+  assert.equal(typeof slider.props.onBlur, "function", "进度条须绑定 onBlur");
+  slider.props.onInput({ currentTarget: { value: "12" } });
+  slider.props.onPointerCancel();
+  fakeVideo.currentTime = 25;
+  fakeVideo.readyState = 3;
+  harness.find(tree, n => n.type === "video").props.onTimeUpdate({ currentTarget: fakeVideo });
+  tree = harness.render("FileVideoPreviewer", props);
+  slider = harness.find(tree, n => n.type === "input" && n.props?.type === "range");
+  assert.equal(slider.props.value, 25, "pointercancel 后 seeking 须复位并允许 timeupdate 更新进度");
+
+  slider.props.onInput({ currentTarget: { value: "5" } });
+  slider.props.onBlur();
+  fakeVideo.currentTime = 30;
+  harness.find(tree, n => n.type === "video").props.onTimeUpdate({ currentTarget: fakeVideo });
+  tree = harness.render("FileVideoPreviewer", props);
+  assert.equal(harness.find(tree, n => n.type === "input" && n.props?.type === "range").props.value, 30, "blur 后 seeking 须复位");
+
+  // 2) video 原生 onPlay：不可见时立即卸载释放连接
+  const hiddenProps = { ...props, visible: false };
+  let hiddenTree = harness.render("FileVideoPreviewer", hiddenProps);
+  const hiddenVideo = harness.find(hiddenTree, n => n.type === "video");
+  assert.equal(typeof hiddenVideo.props.onPlay, "function", "<video> 须绑定 onPlay 拦截不可见态原生播放");
+  fakeVideo.src = resource;
+  fakeVideo.paused = false;
+  hiddenVideo.props.onPlay({ currentTarget: fakeVideo });
+  assert.equal(fakeVideo.getAttribute("src"), null, "不可见态触发原生 play 必须立即 unload 释放媒体源");
+  assert.equal(fakeVideo.paused, true);
+
+  // 3) stalled 在 readyState >= 3 或 paused 态不触发加载或 15s 超时
+  tree = harness.render("FileVideoPreviewer", props);
+  harness.flushEffects();
+  const vNode = harness.find(tree, n => n.type === "video");
+  fakeVideo.paused = false;
+  fakeVideo.readyState = 3;
+  vNode.props.onStalled({ currentTarget: fakeVideo });
+  t.mock.timers.tick(16_000);
+  tree = harness.render("FileVideoPreviewer", props);
+  assert.equal(
+    String(harness.find(tree, n => String(n.props?.className ?? "").includes("file-video-error")).props.className).includes("is-visible"),
+    false,
+    "readyState >= 3 时 stalled 不得触发 15s 超时报错",
+  );
+
+  fakeVideo.paused = true;
+  fakeVideo.readyState = 1;
+  harness.find(tree, n => n.type === "video").props.onWaiting({ currentTarget: fakeVideo });
+  harness.find(tree, n => n.type === "video").props.onStalled({ currentTarget: fakeVideo });
+  t.mock.timers.tick(16_000);
+  tree = harness.render("FileVideoPreviewer", props);
+  assert.equal(
+    String(harness.find(tree, n => String(n.props?.className ?? "").includes("file-video-error")).props.className).includes("is-visible"),
+    false,
+    "暂停态触发 waiting/stalled 不得在 15s 后误报超时",
+  );
+  harness.unmount();
+});
+
+test("[LP-0750] 视频 pause 记进度、timeupdate(readyState>=3) 清残留缓冲定时器与 error 记进度/401 失效", async t => {
+  // 旧用例来源：scripts/workspace-tabs.test.mjs:4951-5015、assets/harness/file-preview.js:1100-1128
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({ status: 401, ok: false });
+  t.after(() => {
+    globalThis.fetch = origFetch;
+  });
+
+  const resource = `/api/workspace/media/${"f".repeat(64)}`;
+  const invalidated = [];
+  const harness = await createTsxHarness("FileVideoPreviewer.tsx", ["FileVideoPreviewer"]);
+  const fakeVideo = makeFakeMediaElement("video");
+  const props = { filePath: "demos/video.mp4", mediaUrl: resource, durationHint: 60, visible: true, onInvalidate: s => invalidated.push(s) };
+  let tree = harness.render("FileVideoPreviewer", props);
+  harness.find(tree, n => n.type === "video").props.ref.current = fakeVideo;
+  harness.flushEffects();
+
+  // 1) waiting 后 100ms 内 timeupdate(readyState>=3) 必须同时清除 180ms 加载与 15s 超时定时器
+  fakeVideo.paused = false;
+  fakeVideo.readyState = 1;
+  harness.find(tree, n => n.type === "video").props.onWaiting({ currentTarget: fakeVideo });
+  t.mock.timers.tick(100);
+  fakeVideo.readyState = 3;
+  fakeVideo.currentTime = 8.5;
+  harness.find(tree, n => n.type === "video").props.onTimeUpdate({ currentTarget: fakeVideo });
+  t.mock.timers.tick(15_500);
+  tree = harness.render("FileVideoPreviewer", props);
+  assert.equal(
+    String(harness.find(tree, n => String(n.props?.className ?? "").includes("file-video-error")).props.className).includes("is-visible"),
+    false,
+    "timeupdate(readyState>=3) 清除缓冲定时器后不得遗留 15s 超时报错",
+  );
+
+  // 2) onPause 保存当前播放进度（即使未再次触发 timeupdate）
+  fakeVideo.currentTime = 19.2;
+  fakeVideo.readyState = 3;
+  fakeVideo.paused = true;
+  harness.find(tree, n => n.type === "video").props.onPause({ currentTarget: fakeVideo });
+  // 模拟隐藏重挂：suspendSource 时若 currentTime 已归零，之前 onPause 记住的 19.2 仍须保留并在 loadedmetadata 恢复
+  fakeVideo.readyState = 0;
+  fakeVideo.currentTime = 0;
+  tree = harness.render("FileVideoPreviewer", { ...props, visible: false });
+  harness.flushEffects();
+  tree = harness.render("FileVideoPreviewer", props);
+  harness.find(tree, n => n.type === "video").props.ref.current = fakeVideo;
+  harness.flushEffects();
+  fakeVideo.duration = 60;
+  harness.find(tree, n => n.type === "video").props.onLoadedMetadata({ currentTarget: fakeVideo });
+  assert.equal(fakeVideo.currentTime, 19.2, "onPause 必须记录 currentTime 以便恢复播放位置");
+
+  // 3) onError 记进度 + HEAD 401 通知外层 onInvalidate(401)
+  fakeVideo.src = resource;
+  fakeVideo.readyState = 2;
+  fakeVideo.currentTime = 22.4;
+  fakeVideo.error = { code: 2 };
+  harness.find(tree, n => n.type === "video").props.onError({ currentTarget: fakeVideo });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(invalidated, [401], "视频 onError HEAD 401 须通知外层 onInvalidate(401)");
+  assert.equal(fakeVideo.getAttribute("src"), null, "视频 401 失效时须卸载媒体源");
+  harness.unmount();
+});
+
+test("[LP-0751] 音视频缓冲 15s 不因重复 waiting/stalled 重置起点且超时提示「播放暂时中断，请检查线路后重试。」", async t => {
+  // 旧用例来源：scripts/workspace-tabs.test.mjs:4990-5050、assets/harness/file-preview.js:1072-1082
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const resource = `/api/workspace/media/${"1".repeat(64)}`;
+
+  // 1) 视频：t=0 waiting -> t=10s 再次 stalled/waiting（不重置起点）-> 再过 5s 即触发「播放暂时中断，请检查线路后重试。」
+  const vHarness = await createTsxHarness("FileVideoPreviewer.tsx", ["FileVideoPreviewer", "probeWorkspaceMediaHead", "startMediaPlayback"]);
+  const fakeVideo = makeFakeMediaElement("video");
+  const vProps = { filePath: "demos/net.mp4", mediaUrl: resource, visible: true };
+  let vTree = vHarness.render("FileVideoPreviewer", vProps);
+  vHarness.find(vTree, n => n.type === "video").props.ref.current = fakeVideo;
+  vHarness.flushEffects();
+  fakeVideo.paused = false;
+  fakeVideo.readyState = 1;
+  vHarness.find(vTree, n => n.type === "video").props.onWaiting({ currentTarget: fakeVideo });
+  t.mock.timers.tick(10_000);
+  vHarness.find(vTree, n => n.type === "video").props.onStalled({ currentTarget: fakeVideo });
+  vHarness.find(vTree, n => n.type === "video").props.onWaiting({ currentTarget: fakeVideo });
+  t.mock.timers.tick(5_000);
+  vTree = vHarness.render("FileVideoPreviewer", vProps);
+  const vErr = vHarness.find(vTree, n => String(n.props?.className ?? "").includes("file-video-error"));
+  assert.equal(String(vErr.props.className).includes("is-visible"), true, "视频重复 stalled 不得重置 15s 超时起点");
+  assert.ok(
+    vHarness.textOf(vErr).includes("播放暂时中断，请检查线路后重试。"),
+    `视频 15s 超时文案须为「播放暂时中断，请检查线路后重试。」，实际: ${vHarness.textOf(vErr)}`,
+  );
+  assert.equal(fakeVideo.paused, true);
+  vHarness.unmount();
+
+  // 2) 音频：t=0 waiting -> t=10s 再次 waiting/stalled（不重置起点）-> 再过 5s 即触发「播放暂时中断，请检查线路后重试。」
+  const aHarness = await createTsxHarness("MediaAndImagePreviewers.tsx", ["MediaFilePreviewer"], {
+    probeWorkspaceMediaHead: vHarness.exports.probeWorkspaceMediaHead,
+    startMediaPlayback: vHarness.exports.startMediaPlayback,
+  });
+  const fakeAudio = makeFakeMediaElement("audio");
+  const aProps = {
+    filePath: "demos/net.mp3",
+    kind: "audio",
+    fileData: { path: "demos/net.mp3", text: "", mediaUrl: resource, mime: "audio/mpeg" },
+    visible: true,
+  };
+  let aTree = aHarness.render("MediaFilePreviewer", aProps);
+  aHarness.find(aTree, n => n.type === "audio").props.ref.current = fakeAudio;
+  aHarness.flushEffects();
+  fakeAudio.paused = false;
+  fakeAudio.readyState = 1;
+  aHarness.find(aTree, n => n.type === "audio").props.onWaiting({ currentTarget: fakeAudio });
+  t.mock.timers.tick(10_000);
+  aHarness.find(aTree, n => n.type === "audio").props.onWaiting({ currentTarget: fakeAudio });
+  aHarness.find(aTree, n => n.type === "audio").props.onStalled?.({ currentTarget: fakeAudio });
+  t.mock.timers.tick(5_000);
+  aTree = aHarness.render("MediaFilePreviewer", aProps);
+  assert.ok(
+    aHarness.textOf(aTree).includes("播放暂时中断，请检查线路后重试。"),
+    `音频重复 waiting 不得重置 15s 起点且须使用基线文案，实际: ${aHarness.textOf(aTree)}`,
+  );
+  assert.equal(fakeAudio.paused, true);
+  aHarness.unmount();
+});
+
+test("[LP-0332] spreadsheetLayout.ts 拆分保持纯表格列宽/行高布局行为一致并由 RichFilePreviewers.tsx re-export", async () => {
+  const layoutMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/spreadsheetLayout.ts");
+  assert.equal(typeof layoutMod.compactSpreadsheetWidths, "function", "spreadsheetLayout.ts 必须导出 compactSpreadsheetWidths");
+  assert.equal(typeof layoutMod.resolveOriginalCellHeightStyle, "function", "spreadsheetLayout.ts 必须导出 resolveOriginalCellHeightStyle");
+  assert.equal(typeof layoutMod.spreadsheetColumnLabel, "function", "spreadsheetLayout.ts 必须导出 spreadsheetColumnLabel");
+  assert.equal(typeof layoutMod.resolveSafeCellStyle, "function", "spreadsheetLayout.ts 必须导出 resolveSafeCellStyle");
+  assert.equal(typeof layoutMod.buildSpreadsheetMergeState, "function", "spreadsheetLayout.ts 必须导出 buildSpreadsheetMergeState");
+
+  // 列标第 1 列 A、第 27 列 AA（03-files-subagents-filters.case.mjs:294）
+  assert.equal(layoutMod.spreadsheetColumnLabel(0), "A");
+  assert.equal(layoutMod.spreadsheetColumnLabel(26), "AA");
+
+  // 原始布局文件行高（wrap=false 使用 height，wrap=true 使用 minHeight 允许增高，compact 解除固定高度）
+  assert.deepEqual(layoutMod.resolveOriginalCellHeightStyle("original", false, 80), { height: "79px" });
+  assert.deepEqual(layoutMod.resolveOriginalCellHeightStyle("original", true, 80), { minHeight: "79px" });
+  assert.equal(layoutMod.resolveOriginalCellHeightStyle("compact", true, 80), undefined);
+
+  // 合并标题等宽分摊与 480px 封顶（03-files-subagents-filters.case.mjs:534）
+  const measure = text => text.length * 10;
+  const rows = [
+    { number: 1, cells: ["合并标题".repeat(10), "", "短"] },
+    { number: 2, cells: ["A", "B", "多".repeat(100)] },
+  ];
+  const widths = layoutMod.compactSpreadsheetWidths(rows, 3, [], [{ startRow: 1, endRow: 1, startColumn: 0, endColumn: 1 }], measure);
+  assert.equal(widths[0], widths[1], "合并标题不能只撑宽 A 列");
+  assert.match(widths[0], /^clamp\(48px,calc\(/);
+  assert.match(widths[2], /,480px\)$/);
+
+  // 单元格安全样式与 wrap 控制
+  const styled = layoutMod.resolveSafeCellStyle({ bold: true, color: "#FFFFFF", background: "#17365D", fontSize: 18 }, false);
+  assert.equal(styled.whiteSpace, "pre");
+  assert.equal(styled.color, "#FFFFFF");
+  assert.equal(styled.backgroundColor, "#17365D");
+  assert.equal(styled.fontWeight, 700);
+  assert.equal(layoutMod.resolveSafeCellStyle(undefined, true).whiteSpace, "pre-wrap");
+
+  // RichFilePreviewers.tsx 必须 <= 900 行并从 ./spreadsheetLayout re-export compactSpreadsheetWidths
+  const richSrc = readFileSync(path.join(READER_DIR, "RichFilePreviewers.tsx"), "utf8");
+  assert.ok(richSrc.split("\n").length <= 900, `RichFilePreviewers.tsx 行数必须 <= 900，实际 ${richSrc.split("\n").length}`);
+  assert.match(richSrc, /export\s*\{[^}]*\bcompactSpreadsheetWidths\b[^}]*\}\s*from\s*["']\.\/spreadsheetLayout["']/);
+});
+
+// 共享 FilesTreeView 轻量测试夹具（供 LP-0762 / LP-0767 共用）
+async function createFilesTreeTestHarness(controllerMod) {
+  const helpersMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/readerStoreHelpers.ts");
+  const listPartsHarness = await createTsxHarness(
+    "ReaderListViewsParts.tsx",
+    [
+      "ChangesListEmptyOrErrorState",
+      "ChangesSectionItemButton",
+      "FilesTreeCacheErrorBanner",
+      "FilesTreeEmptyOrErrorState",
+      "FilesTreeHtmlQuickActions",
+      "useRestoredScrollTop",
+      "useWorkspaceRowGesture",
+    ],
+    { ...readerStoreMod, ...helpersMod, ...controllerMod },
+  );
+  return createTsxHarness("ReaderListViews.tsx", ["FilesTreeView"], {
+    ...readerStoreMod,
+    ...helpersMod,
+    ...controllerMod,
+    ...listPartsHarness.exports,
+    SearchInput: Object.assign(props => ({ type: "SearchInput", props }), { displayName: "SearchInput" }),
+    FileIcon: Object.assign(props => ({ type: "FileIcon", props }), { displayName: "FileIcon" }),
+    useVirtualizer: ({ count }) => ({
+      getTotalSize: () => count * 30,
+      getVirtualItems: () => Array.from({ length: count }, (_, index) => ({ index, key: `r-${index}`, start: index * 30 })),
+      measureElement: () => {},
+    }),
+  });
+}
+
+test("[LP-0762] 上级目录导航、目录截断与空目录元信息、表格布局无障碍标签、HTML 降级态浏览器打开与错误映射", async () => {
+  // 旧代码来源：assets/harness/session-files.js:1096,1132,1152-1185,1204-1234,1252-1256
+  const controllerMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/readerController.ts");
+  const listHarness = await createFilesTreeTestHarness(controllerMod);
+
+  const makeFilesTab = (overrides = {}) => ({
+    id: "tab-files-lp-0762",
+    kind: "files",
+    scopeKey: "thread:lp-0762",
+    dedupeKey: "files::thread:lp-0762",
+    title: "文件",
+    path: "",
+    scrollTop: 0,
+    viewMode: "preview",
+    wrapLines: false,
+    filterQuery: "",
+    expandedDirs: [],
+    loadState: "ready",
+    errorMessage: null,
+    filesData: [],
+    filesMeta: { root: "D:/repo", path: "", truncated: false },
+    createdAt: 1,
+    lastActiveAt: 1,
+    ...overrides,
+  });
+
+  // 1) 非根子目录视图提供「上级目录」按钮并可返回父目录；根目录不显示
+  const parentTargets = [];
+  const subDirTree = listHarness.render("FilesTreeView", {
+    tab: makeFilesTab({
+      path: "src/components",
+      filesMeta: { root: "D:/repo", path: "src/components", truncated: false },
+      filesData: [{ path: "src/components/App.tsx", name: "App.tsx", isDirectory: false, kind: "file", size: 128 }],
+    }),
+    onFilterChange() {},
+    onToggleDir() {},
+    onOpenFile() {},
+    onOpenHtmlPreview() {},
+    onNavigateParent: p => parentTargets.push(p),
+    onScrollTopChange() {},
+  });
+  const parentBtn = listHarness.find(subDirTree, n => n.type === "Button" && listHarness.textOf(n).includes("上级目录"));
+  assert.ok(parentBtn, "非根子目录视图必须渲染「上级目录」按钮");
+  parentBtn.props.onClick();
+  assert.deepEqual(parentTargets, ["src"], "点击「上级目录」必须导航到父目录 src");
+
+  const rootTree = listHarness.render("FilesTreeView", {
+    tab: makeFilesTab({
+      path: "",
+      filesMeta: { root: "D:/repo", path: "", truncated: false },
+      filesData: [{ path: "README.md", name: "README.md", isDirectory: false, kind: "file", size: 64 }],
+    }),
+    onFilterChange() {},
+    onToggleDir() {},
+    onOpenFile() {},
+    onOpenHtmlPreview() {},
+    onScrollTopChange() {},
+  });
+  assert.equal(
+    listHarness.find(rootTree, n => n.type === "Button" && listHarness.textOf(n).includes("上级目录")),
+    null,
+    "工作区根目录视图不应显示「上级目录」按钮",
+  );
+
+  // 2) 目录 2000 项截断与空目录元信息文案
+  const truncatedTree = listHarness.render("FilesTreeView", {
+    tab: makeFilesTab({
+      filesMeta: { root: "D:/repo", path: "", truncated: true },
+      filesData: [{ path: "a.ts", name: "a.ts", isDirectory: false, kind: "file", size: 10 }],
+    }),
+    onFilterChange() {},
+    onToggleDir() {},
+    onOpenFile() {},
+    onOpenHtmlPreview() {},
+    onScrollTopChange() {},
+  });
+  assert.equal(
+    listHarness.textOf(truncatedTree).includes("目录较大，仅显示前 2000 项。"),
+    true,
+    "truncated 目录须在元信息栏提示「目录较大，仅显示前 2000 项。」",
+  );
+
+  const emptyDirTree = listHarness.render("FilesTreeView", {
+    tab: makeFilesTab({
+      filesMeta: { root: "D:/repo", path: "empty", truncated: false },
+      filesData: [],
+      loadState: "ready",
+    }),
+    onFilterChange() {},
+    onToggleDir() {},
+    onOpenFile() {},
+    onOpenHtmlPreview() {},
+    onScrollTopChange() {},
+  });
+  assert.equal(listHarness.textOf(emptyDirTree).includes("此目录为空。"), true, "空目录须在元信息栏提示「此目录为空。」");
+  listHarness.unmount();
+
+  // 3) 表格布局切换按钮补齐 aria-label="切换原始布局和紧凑布局"，同时保持 UIP-0335「换行」文案
+  const contentSrc = readFileSync(path.join(READER_DIR, "ReaderContentViews.tsx"), "utf8");
+  assert.ok(contentSrc.split("\n").length <= 900, `ReaderContentViews.tsx 行数必须 <= 900，实际 ${contentSrc.split("\n").length}`);
+  assert.match(contentSrc, /aria-label="切换原始布局和紧凑布局"/, '表格布局切换按钮须声明 aria-label="切换原始布局和紧凑布局"');
+
+  // 4) HTML 预览保留新版顶栏与分段切换（严格遵守 LP-0187），降级态「浏览器打开」按钮补齐 aria-label
+  const htmlHarness = await createTsxHarness("HtmlPreviewView.tsx", ["HtmlPreviewView"], {
+    ...readerStoreMod,
+    FileIcon: Object.assign(props => ({ type: "FileIcon", props }), { displayName: "FileIcon" }),
+    Segmented: Object.assign(props => ({ type: "Segmented", props }), { displayName: "Segmented" }),
+  });
+  const openedExternal = [];
+  const htmlErrTree = htmlHarness.render("HtmlPreviewView", {
+    tab: {
+      id: "tab-html-lp-0762",
+      kind: "html-preview",
+      scopeKey: "thread:lp-0762",
+      dedupeKey: "html-preview::thread:lp-0762::demo.html",
+      title: "demo.html",
+      path: "demo.html",
+      scrollTop: 0,
+      viewMode: "preview",
+      wrapLines: false,
+      filterQuery: "",
+      expandedDirs: [],
+      loadState: "error",
+      errorMessage: "预览加载失败",
+      htmlPreviewData: null,
+      createdAt: 1,
+      lastActiveAt: 1,
+    },
+    onOpenSource() {},
+    onOpenExternal: (p, url) => openedExternal.push({ p, url }),
+  });
+  const isBtn = n => n.type === "Button" || n.type?.displayName === "Button";
+  const htmlStateBlock = htmlHarness.find(htmlErrTree, n => n.type === "StateBlock");
+  const browserActionBtn = htmlHarness.find(htmlStateBlock?.props?.actions, n => isBtn(n) && htmlHarness.textOf(n).includes("浏览器打开"));
+  assert.ok(browserActionBtn, "HTML 降级态必须保持「浏览器打开」按钮（LP-0187）");
+  assert.equal(browserActionBtn.props["aria-label"], "在系统默认浏览器中打开当前 HTML 文件", "降级态「浏览器打开」按钮须声明无障碍标签");
+  assert.equal(
+    htmlHarness.find(htmlStateBlock?.props?.actions, n => isBtn(n) && htmlHarness.textOf(n).includes("查看源码")),
+    null,
+    "HTML 降级态不得回退为「查看源码」（LP-0187）",
+  );
+  browserActionBtn.props.onClick();
+  assert.deepEqual(openedExternal, [{ p: "demo.html", url: undefined }]);
+  const htmlReadyTree = htmlHarness.render("HtmlPreviewView", {
+    tab: {
+      id: "tab-html-lp-0762-ready",
+      kind: "html-preview",
+      scopeKey: "thread:lp-0762",
+      dedupeKey: "html-preview::thread:lp-0762::ok.html",
+      title: "ok.html",
+      path: "ok.html",
+      scrollTop: 0,
+      viewMode: "preview",
+      wrapLines: false,
+      filterQuery: "",
+      expandedDirs: [],
+      loadState: "ready",
+      errorMessage: null,
+      htmlPreviewData: { path: "ok.html", html: "<h1>ok</h1>" },
+      createdAt: 1,
+      lastActiveAt: 1,
+    },
+    onOpenSource() {},
+    onOpenExternal() {},
+  });
+  assert.equal(
+    htmlHarness.find(htmlReadyTree, n => isBtn(n) && htmlHarness.textOf(n).includes("浏览器打开")),
+    null,
+    "正常预览顶栏必须保持 LP-0187 裁决不添加「浏览器打开」按钮",
+  );
+  htmlHarness.unmount();
+
+  // 5) readerController.openFileInBrowser 与 navigateFilesDirectory 逻辑
+  const store = readerStoreMod.createReaderStore();
+  const requests = [];
+  const notices = [];
+  const unauthorizedCalls = [];
+  let mode = "ok";
+  const controller = controllerMod.createReaderController({
+    readerStore: store,
+    transport: {
+      async request(endpoint, init) {
+        requests.push({ endpoint, body: init?.body });
+        if (endpoint === "/api/workspace/files") {
+          return {
+            ok: true,
+            root: "D:/repo",
+            path: init?.body?.path ?? "",
+            revision: `rev-${init?.body?.path ?? "root"}`,
+            files: [{ path: `${init?.body?.path ? `${init.body.path}/` : ""}index.ts`, name: "index.ts", kind: "file", size: 12 }],
+          };
+        }
+        if (endpoint === "/api/workspace/open-browser") {
+          if (mode === "http500") {
+            throw Object.assign(new Error(""), { status: 500 });
+          }
+          if (mode === "http401") {
+            throw Object.assign(new Error(""), { status: 401 });
+          }
+          if (mode === "unknown") {
+            throw new Error("");
+          }
+          return { ok: true };
+        }
+        return { ok: true };
+      },
+      onUnauthorized(err) {
+        unauthorizedCalls.push(err);
+      },
+    },
+    onNotice(msg, isError) {
+      notices.push({ msg, isError });
+    },
+  });
+
+  try {
+    assert.equal(typeof controller.openFileInBrowser, "function", "readerController 必须提供 openFileInBrowser");
+    assert.equal(typeof controller.navigateFilesDirectory, "function", "readerController 必须提供 navigateFilesDirectory");
+
+    // 缺少目标或路径提示「当前会话没有可用的工作区文件」
+    const missingRes = await controller.openFileInBrowser({}, "");
+    assert.equal(missingRes.ok, false);
+    assert.equal(notices.at(-1)?.msg, "当前会话没有可用的工作区文件");
+
+    // 正常打开（含 outsideWorkspace 路径拼接）
+    const okRes = await controller.openFileInBrowser({ scopeKey: "thread:t1", threadId: "t1" }, "", {
+      fileData: { outsideWorkspace: true, root: "C:/harness", path: "docs/a.html" },
+    });
+    assert.equal(okRes.ok, true);
+    assert.deepEqual(requests.at(-1), {
+      endpoint: "/api/workspace/open-browser",
+      body: { threadId: "t1", path: "C:/harness/docs/a.html" },
+    });
+
+    // HTTP 500 空消息 -> 浏览器打开失败（HTTP 500）
+    mode = "http500";
+    const err500 = await controller.openFileInBrowser({ scopeKey: "thread:t1", threadId: "t1" }, "demo.html");
+    assert.equal(err500.ok, false);
+    assert.equal(notices.at(-1)?.msg, "浏览器打开失败（HTTP 500）");
+
+    // HTTP 401 -> 触发 onUnauthorized 并提示错误
+    mode = "http401";
+    const err401 = await controller.openFileInBrowser({ scopeKey: "thread:t1", threadId: "t1" }, "demo.html");
+    assert.equal(err401.ok, false);
+    assert.equal(unauthorizedCalls.length, 1, "401 必须调用 transport.onUnauthorized");
+    assert.equal(notices.at(-1)?.msg, "浏览器打开失败（HTTP 401）");
+
+    // 未知异常无消息 -> 回落「无法在浏览器中打开该文件」
+    mode = "unknown";
+    const errUnknown = await controller.openFileInBrowser({ scopeKey: "thread:t1", threadId: "t1" }, "demo.html");
+    assert.equal(errUnknown.ok, false);
+    assert.equal(notices.at(-1)?.msg, "无法在浏览器中打开该文件");
+
+    // navigateFilesDirectory 更新子目录路径并重新请求父目录
+    const tabId = await controller.openFilesTab({ scopeKey: "thread:t1", threadId: "t1" }, { path: "src/components" });
+    assert.ok(tabId);
+    await controller.navigateFilesDirectory({ scopeKey: "thread:t1", threadId: "t1" }, tabId, "src");
+    const updatedTab = store.getState().sessions["thread:t1"].tabs.find(t => t.id === tabId);
+    assert.equal(updatedTab?.filesMeta?.path, "src", "navigateFilesDirectory 须更新 filesMeta.path 为目标父目录");
+    assert.equal(
+      requests.some(r => r.endpoint === "/api/workspace/files" && r.body?.path === "src"),
+      true,
+      "navigateFilesDirectory 须向后端请求父目录 src",
+    );
+  } finally {
+    controller.dispose();
+  }
+});
+
+test("[LP-0767] 文件树 unsupported 项不绑上下文菜单及展开未加载目录懒加载与状态行", async () => {
+  // 旧代码来源：assets/harness/session-files.js:636-638,1678-1696,1730-1765
+  const controllerMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/readerController.ts");
+
+  // 1) OPT-018 5 种 Markdown 扩展名统一识别
+  for (const ext of [".md", ".mdx", ".markdown", ".mdown", ".mkd"]) {
+    assert.equal(readerStoreMod.isMarkdownFilePath(`docs/guide${ext}`), true, `${ext} 应识别为 Markdown`);
+  }
+  assert.equal(readerStoreMod.isMarkdownFilePath("docs/guide.txt"), false);
+
+  // 2) flattenVisibleFileTree 对展开且未加载 children 的目录输出「正在读取目录…」/失败状态行
+  const unloadedTree = [{ path: "src", name: "src", isDirectory: true, kind: "directory" }];
+  const loadingRows = controllerMod.flattenVisibleFileTree(unloadedTree, new Set(["src"]), false, {
+    pendingDirs: new Set(["src"]),
+  });
+  assert.equal(loadingRows.length, 2, "展开未加载目录须附加状态行");
+  assert.equal(loadingRows[1].rowKind, "status");
+  assert.equal(loadingRows[1].statusKind, "loading");
+  assert.equal(loadingRows[1].statusText, "正在读取目录…");
+  assert.equal(loadingRows[1].depth, 1);
+
+  const errorRows = controllerMod.flattenVisibleFileTree(unloadedTree, new Set(["src"]), false, {
+    dirErrors: { src: "权限不足" },
+  });
+  assert.equal(errorRows.length, 2);
+  assert.equal(errorRows[1].rowKind, "status");
+  assert.equal(errorRows[1].statusKind, "error");
+  assert.equal(errorRows[1].statusText, "权限不足");
+
+  const filteringRows = controllerMod.flattenVisibleFileTree(unloadedTree, new Set(["src"]), true, {
+    showUnloadedPlaceholder: true,
+  });
+  assert.equal(filteringRows.length, 1, "搜索态不得插入「正在读取目录…」状态行");
+
+  const loadedEmptyTree = [{ path: "empty", name: "empty", isDirectory: true, kind: "directory", children: [] }];
+  const loadedEmptyRows = controllerMod.flattenVisibleFileTree(loadedEmptyTree, new Set(["empty"]), false, {
+    showUnloadedPlaceholder: true,
+  });
+  assert.equal(loadedEmptyRows.length, 1, "已加载的空目录（children=[]）不得再显示「正在读取目录…」");
+
+  // 3) FilesTreeView：unsupported 行不绑定上下文菜单/长按/悬停预热；普通文件与目录正常绑定；展开未加载目录渲染「正在读取目录…」
+  const listHarness = await createFilesTreeTestHarness(controllerMod);
+
+  const ctxEvents = [];
+  const tree = listHarness.render("FilesTreeView", {
+    tab: {
+      id: "tab-files-lp-0767",
+      kind: "files",
+      scopeKey: "thread:lp-0767",
+      dedupeKey: "files::thread:lp-0767",
+      title: "文件",
+      path: "",
+      scrollTop: 0,
+      viewMode: "preview",
+      wrapLines: false,
+      filterQuery: "",
+      expandedDirs: ["src"],
+      loadState: "ready",
+      errorMessage: null,
+      filesMeta: { root: "D:/repo", path: "", truncated: false },
+      filesData: [
+        { path: "src", name: "src", isDirectory: true, kind: "directory" },
+        { path: "README.md", name: "README.md", isDirectory: false, kind: "file", size: 64 },
+        { path: "blob.bin", name: "blob.bin", isDirectory: false, kind: "unsupported", size: 2048 },
+      ],
+      createdAt: 1,
+      lastActiveAt: 1,
+    },
+    onFilterChange() {},
+    onToggleDir() {},
+    onOpenFile() {},
+    onOpenHtmlPreview() {},
+    onItemContextMenu: (_ev, target) => ctxEvents.push(target),
+    onScrollTopChange() {},
+  });
+
+  const unsupportedBtn = listHarness.find(tree, n => n.type === "button" && n.props?.["data-path"] === "blob.bin");
+  const dirBtn = listHarness.find(tree, n => n.type === "button" && n.props?.["data-path"] === "src");
+  const fileBtn = listHarness.find(tree, n => n.type === "button" && n.props?.["data-path"] === "README.md");
+  assert.ok(unsupportedBtn && dirBtn && fileBtn);
+  assert.equal(unsupportedBtn.props.disabled, true);
+  assert.equal(unsupportedBtn.props.onContextMenu, undefined, "unsupported 文件项不得绑定 onContextMenu");
+  assert.equal(unsupportedBtn.props.onPointerDown, undefined, "unsupported 文件项不得绑定长按 onPointerDown");
+  assert.equal(unsupportedBtn.props.onKeyDown, undefined, "unsupported 文件项不得绑定键盘上下文菜单 onKeyDown");
+  assert.equal(typeof dirBtn.props.onContextMenu, "function", "目录项必须绑定 onContextMenu");
+  assert.equal(typeof fileBtn.props.onContextMenu, "function", "普通文件项必须绑定 onContextMenu");
+  dirBtn.props.onContextMenu({ preventDefault() {}, stopPropagation() {} });
+  fileBtn.props.onContextMenu({ preventDefault() {}, stopPropagation() {} });
+  assert.deepEqual(
+    ctxEvents.map(item => ({ kind: item.kind, path: item.path })),
+    [
+      { kind: "directory", path: "src" },
+      { kind: "file", path: "README.md" },
+    ],
+  );
+
+  const loadingStatusNode = listHarness.find(tree, n => String(n.props?.className ?? "").includes("session-files-tree-status"));
+  assert.ok(loadingStatusNode, "展开未加载目录必须在子层级渲染 session-files-tree-status 状态行");
+  assert.equal(listHarness.textOf(loadingStatusNode).includes("正在读取目录…"), true);
+  listHarness.unmount();
+
+  // 4) readerController.loadDirectoryChildren 懒加载、并发去重、结果合并及失败状态记录
+  const store = readerStoreMod.createReaderStore();
+  let resolveSrc;
+  const srcRequests = [];
+  const controller = controllerMod.createReaderController({
+    readerStore: store,
+    transport: {
+      async request(endpoint, init) {
+        if (endpoint === "/api/workspace/files") {
+          const dir = init?.body?.path ?? "";
+          if (dir === "") {
+            return {
+              ok: true,
+              root: "D:/repo",
+              path: "",
+              revision: "r1",
+              files: [
+                { path: "src", name: "src", kind: "directory" },
+                { path: "broken", name: "broken", kind: "directory" },
+              ],
+            };
+          }
+          if (dir === "src") {
+            srcRequests.push(dir);
+            return await new Promise(resolve => {
+              resolveSrc = () =>
+                resolve({
+                  ok: true,
+                  root: "D:/repo",
+                  path: "src",
+                  revision: "r-src",
+                  files: [{ path: "src/main.ts", name: "main.ts", kind: "file", size: 42 }],
+                });
+            });
+          }
+          if (dir === "broken") {
+            throw Object.assign(new Error("目录拒绝访问"), { status: 403 });
+          }
+        }
+        return { ok: true };
+      },
+    },
+  });
+
+  try {
+    assert.equal(typeof controller.loadDirectoryChildren, "function", "readerController 必须提供 loadDirectoryChildren");
+    const target = { scopeKey: "thread:lazy-1", threadId: "lazy-1" };
+    const tabId = await controller.openFilesTab(target);
+    assert.ok(tabId);
+
+    const p1 = controller.loadDirectoryChildren(target, tabId, "src");
+    const p2 = controller.loadDirectoryChildren(target, tabId, "src");
+    assert.equal(srcRequests.length, 1, "同一目录并发懒加载必须去重");
+    const inflightState = controllerMod.getWorkspaceDirectoryLoadState("thread:lazy-1", tabId);
+    assert.equal(inflightState.pending.has("src"), true, "加载期间 pending 集合应包含 src");
+
+    resolveSrc();
+    await Promise.all([p1, p2]);
+    const doneTab = store.getState().sessions["thread:lazy-1"].tabs.find(t => t.id === tabId);
+    const srcNode = doneTab?.filesData?.find(item => item.path === "src");
+    assert.deepEqual(
+      srcNode?.children?.map(item => item.path),
+      ["src/main.ts"],
+      "懒加载完成后必须将子项合并回对应目录节点",
+    );
+    assert.equal(controllerMod.getWorkspaceDirectoryLoadState("thread:lazy-1", tabId).pending.has("src"), false);
+
+    // 失败时记录该目录错误消息供状态行展示
+    await controller.loadDirectoryChildren(target, tabId, "broken");
+    const failedState = controllerMod.getWorkspaceDirectoryLoadState("thread:lazy-1", tabId);
+    assert.equal(failedState.errors.broken, "目录拒绝访问", "懒加载失败须记录目录错误文案");
+
+    // WorkspaceReader.tsx 展开目录必须触发 loadWorkspaceDirectoryChildren 且单文件 <= 900 行
+    const readerSrc = readFileSync(path.join(READER_DIR, "WorkspaceReader.tsx"), "utf8");
+    assert.ok(readerSrc.split("\n").length <= 900, `WorkspaceReader.tsx 行数必须 <= 900，实际 ${readerSrc.split("\n").length}`);
+    assert.match(readerSrc, /loadWorkspaceDirectoryChildren/, "WorkspaceReader.toggleDirInScope 展开目录须触发子目录懒加载");
+  } finally {
+    controller.dispose();
+  }
+});
+
+// ============================================================================
+// LPK-task-views-p1-01：LP-0676 / LP-0677 / LP-0794 / LP-0798 行为回归测试
+// ============================================================================
+
+async function createHeaderControlsHarness(extraScope = {}) {
+  const openInModelMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/shell/openInModel.ts");
+  const connectionStateMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/session/connection-state.ts");
+  const stubComp = name => {
+    const fn = props => ({ type: name, props });
+    fn.displayName = name;
+    return fn;
+  };
+  return createTsxHarness("../shell/WorkspaceHeaderControls.tsx", ["WorkspaceOpenInControl", "persistWorkspaceOpenInPreference"], {
+    ConfirmDialog: stubComp("ConfirmDialog"),
+    PopoverMenu: stubComp("PopoverMenu"),
+    Tooltip: stubComp("Tooltip"),
+    InstanceBackendIcon: stubComp("InstanceBackendIcon"),
+    connectionRttDescription: connectionStateMod.connectionRttDescription,
+    OPEN_IN_INSTANCE_CLI_IDS: openInModelMod.OPEN_IN_INSTANCE_CLI_IDS,
+    OPEN_IN_SUBMENU_WIDTH: openInModelMod.OPEN_IN_SUBMENU_WIDTH,
+    canShowWorkspaceOpenIn: openInModelMod.canShowWorkspaceOpenIn,
+    computeOpenInMenuPosition: openInModelMod.computeOpenInMenuPosition,
+    filterOpenInTargetsForInstance: openInModelMod.filterOpenInTargetsForInstance,
+    formatConnectionIndicatorText: openInModelMod.formatConnectionIndicatorText,
+    normalizeOpenInLaunchResult: openInModelMod.normalizeOpenInLaunchResult,
+    resolveOpenInCliOccupancyDecision: openInModelMod.resolveOpenInCliOccupancyDecision,
+    resolveOpenInFallbackIconKind: openInModelMod.resolveOpenInFallbackIconKind,
+    resolveOpenInNativeIcon: openInModelMod.resolveOpenInNativeIcon,
+    ...extraScope,
+  });
+}
+
+async function createReaderExtHarness(extraScope = {}) {
+  const controllerMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/readerController.ts");
+  const projectorMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/workspaceViewProjectors.ts");
+  const formatMod = await importWorkspaceModule("assets/harness/format.js");
+  const stubComp = name => {
+    const fn = props => ({ type: name, props });
+    fn.displayName = name;
+    return fn;
+  };
+  return createTsxHarness("ReaderExtensionViews.tsx", ["SubagentsListView", "TaskRecordsListView", "TaskDetailView", "resolveInitialTaskDetailSubTab"], {
+    Segmented: stubComp("Segmented"),
+    SkeletonBox: stubComp("SkeletonBox"),
+    SkeletonLine: stubComp("SkeletonLine"),
+    SubagentAvatarIcon: stubComp("SubagentAvatarIcon"),
+    copyClipboardText: async () => true,
+    formatDateTime: formatMod.formatDateTime,
+    formatResponsiveDateTimeParts: formatMod.formatResponsiveDateTimeParts,
+    formatDurationCompact,
+    computeLiveElapsedMs,
+    formatSubagentStatusText,
+    resolveInitialTaskDetailSubTab: readerStoreMod.resolveInitialTaskDetailSubTab,
+    resolveSideThreadStatusBadge,
+    sortSubagentsByRecent,
+    applyTaskDetailScrollSync: controllerMod.applyTaskDetailScrollSync,
+    buildReaderLauncherActions: controllerMod.buildReaderLauncherActions,
+    buildTaskDetailTabOptions: controllerMod.buildTaskDetailTabOptions,
+    createTaskDetailScrollMemory: controllerMod.createTaskDetailScrollMemory,
+    formatSubagentsSummaryLabel: controllerMod.formatSubagentsSummaryLabel,
+    isOwnedVisibleRowEvent: controllerMod.isOwnedVisibleRowEvent,
+    resolveSubagentsViewState: controllerMod.resolveSubagentsViewState,
+    resolveTaskDetailOutputCaption: controllerMod.resolveTaskDetailOutputCaption,
+    resolveTaskDetailPollDelayMs: controllerMod.resolveTaskDetailPollDelayMs,
+    resolveTaskDetailViewState: controllerMod.resolveTaskDetailViewState,
+    resolveTaskRecordsViewState: controllerMod.resolveTaskRecordsViewState,
+    resolveTaskStatusBadgeVariant: controllerMod.resolveTaskStatusBadgeVariant,
+    scheduleTaskDetailPoll: controllerMod.scheduleTaskDetailPoll,
+    resolveReaderTaskViewActions: projectorMod.resolveReaderTaskViewActions,
+    ...extraScope,
+  });
+}
+
+// 搬运旧用例：03-files-subagents-filters.case.mjs:5133-5207 + assets/harness/features/session/open-in.js:173-340
+test("[LP-0676] open-in 目标严格校验、存储禁用报错、45s 超时与首选写入失败提示", async () => {
+  const store = createReaderStore({ storage: null });
+  const requestOpts = [];
+  const controller = createReaderController({
+    readerStore: store,
+    sessionStorage: null,
+    getAuthScope: () => "scope-1",
+    transport: {
+      request: async (endpoint, opts) => {
+        requestOpts.push({ endpoint, opts });
+        if (endpoint === "/api/workspace/open-in-targets") {
+          if (opts.body?.path === "mismatch.ts") {
+            return { ok: true, root: "E:/repo", path: "other.ts", targets: [] };
+          }
+          return {
+            ok: true,
+            root: "E:/repo",
+            ...(opts.body?.path ? { path: opts.body.path } : {}),
+            targets: [
+              { target: "vscode", label: "VS Code", available: true },
+              { target: "vscode", label: "VS Code Dup", available: true },
+              { target: "rider", label: "Rider Without AvailableFlag" },
+              { target: "sublimeText", label: "Sublime", available: false },
+              { target: "powershell", label: "x".repeat(81), available: true },
+              { target: "defaultApp", label: "Default app", available: true },
+            ],
+          };
+        }
+        return { state: "completed", result: { target: opts.body.target, root: "E:/repo" } };
+      },
+    },
+  });
+
+  try {
+    // 1) normalizeTargets 严格过滤 available === true、去重、label <= 80、非文件场景过滤 defaultApp、文件路径不一致拒绝
+    const res = await controller.loadOpenInTargets({ threadId: "t-1" });
+    assert.deepEqual(
+      res.targets.map(item => item.target),
+      ["vscode"],
+      "loadOpenInTargets 必须严格仅放行 available === true、label<=80、去重且非文件不含 defaultApp 的项",
+    );
+    await assert.rejects(
+      controller.loadOpenInTargets({ threadId: "t-1" }, "mismatch.ts"),
+      /应用列表与所选文件不一致，请重新打开文件菜单。/,
+      "文件菜单返回路径与所选文件不一致时必须抛错",
+    );
+
+    // 2) 客户端存储不可用（sessionStorage: null）时必须抛错，不得静默跳过持久回执保护
+    await assert.rejects(
+      controller.openInApplication({ threadId: "t-1" }, "vscode"),
+      /无法保留工作区打开请求，请允许客户端存储后重试。/,
+      "sessionStorage 不可用时必须抛出存储保留失败提示",
+    );
+  } finally {
+    controller.dispose();
+  }
+
+  // 3) 正常 sessionStorage 下发起 /api/workspace/open-in 须携带 45000ms 超时
+  const memMap = new Map();
+  const memStorage = {
+    getItem: k => (memMap.has(k) ? memMap.get(k) : null),
+    setItem: (k, v) => memMap.set(k, String(v)),
+    removeItem: k => memMap.delete(k),
+  };
+  const openOpts = [];
+  const ctrl2 = createReaderController({
+    readerStore: createReaderStore({ storage: null }),
+    sessionStorage: memStorage,
+    getAuthScope: () => "scope-1",
+    randomId: () => "req-45s",
+    transport: {
+      request: async (endpoint, opts) => {
+        openOpts.push({ endpoint, opts });
+        return { state: "completed", result: { target: opts.body.target, root: "E:/real-root" } };
+      },
+    },
+  });
+  try {
+    await ctrl2.openInApplication({ threadId: "t-1" }, "vscode");
+    assert.equal(openOpts[0].opts.timeoutMs, 45_000, "/api/workspace/open-in 必须设置 45000ms 超时");
+  } finally {
+    ctrl2.dispose();
+  }
+
+  // 4) 首选打开方式写入 localStorage 失败不得用空 catch 吞错，必须提示「应用启动请求已提交，但首选打开方式未能保存。」
+  const notices = [];
+  const throwingLocalStorage = {
+    getItem: () => null,
+    setItem: () => {
+      throw new Error("QuotaExceededError");
+    },
+  };
+  const headerHarness = await createHeaderControlsHarness({
+    window: {
+      innerWidth: 1280,
+      innerHeight: 800,
+      localStorage: throwingLocalStorage,
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+  try {
+    const props = {
+      state: {
+        workspaceOpenIn: true,
+        isDesktopClient: true,
+        authScope: "scope-1",
+        thread: { id: "t-1", cwd: "E:/fallback-root", backend: "codex", instanceId: "codex:local" },
+        targets: [{ target: "vscode", label: "VS Code", available: true }],
+        onOpenTarget: async () => ({ ok: true, target: "vscode", root: "E:/opened-root" }),
+        onNoticeError: msg => notices.push(msg),
+      },
+    };
+    const tree = headerHarness.render("WorkspaceOpenInControl", props);
+    headerHarness.flushEffects();
+    const primaryBtn = headerHarness.find(tree, n => n.props?.["data-action"] === "open-in-primary");
+    assert.ok(primaryBtn, "必须渲染主按钮");
+    await primaryBtn.props.onClick();
+    assert.ok(
+      notices.includes("应用启动请求已提交，但首选打开方式未能保存。"),
+      `localStorage.setItem 失败必须提示首选未能保存，实际 notices=${JSON.stringify(notices)}`,
+    );
+  } finally {
+    headerHarness.unmount();
+  }
+});
+
+// 搬运旧用例：assets/harness/features/session/open-in.js:342-555,797-808
+test("[LP-0677] 顶栏 Open in 主按钮文案、菜单加载失败提示、启动前全目标强刷校验、防连点及失焦/隐藏自动取消", async () => {
+  const winListeners = new Map();
+  const docListeners = new Map();
+  const fakeWin = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    localStorage: { getItem: () => null, setItem() {} },
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn);
+    },
+    dispatchEvent(ev) {
+      for (const fn of winListeners.get(ev.type) ?? []) fn(ev);
+    },
+  };
+  const fakeDoc = {
+    hidden: false,
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      docListeners.get(type)?.delete(fn);
+    },
+    dispatchEvent(ev) {
+      for (const fn of docListeners.get(ev.type) ?? []) fn(ev);
+    },
+  };
+
+  const notices = [];
+  const fetchCalls = [];
+  const openCalls = [];
+  let fetchMode = "initial";
+  let pendingFetchSignal = null;
+  let resolveSlowOpen = null;
+
+  const h = await createHeaderControlsHarness({ window: fakeWin, document: fakeDoc });
+  const baseState = () => ({
+    workspaceOpenIn: true,
+    isDesktopClient: true,
+    authScope: "scope-1",
+    thread: { id: "t-open", cwd: "E:/repo", backend: "codex", instanceId: "codex:local" },
+    onFetchTargets: async (signal, opts) => {
+      fetchCalls.push({ force: Boolean(opts?.force), signal });
+      if (fetchMode === "fail") throw new Error("");
+      if (fetchMode === "hang") {
+        pendingFetchSignal = signal;
+        return await new Promise(() => {});
+      }
+      if (fetchMode === "empty") return { root: "E:/repo", targets: [] };
+      if (fetchMode === "only-explorer") return { root: "E:/repo", targets: [{ target: "fileManager", label: "File Explorer", available: true }] };
+      return {
+        root: "E:/repo",
+        targets: [
+          { target: "vscode", label: "VS Code", available: true },
+          { target: "fileManager", label: "File Explorer", available: true },
+        ],
+      };
+    },
+    onOpenTarget: async target => {
+      openCalls.push(target.target);
+      if (resolveSlowOpen === "hold") {
+        return await new Promise(resolve => {
+          resolveSlowOpen = () => resolve({ ok: true, target: target.target, root: "E:/repo" });
+        });
+      }
+      return { ok: true, target: target.target, root: "E:/repo" };
+    },
+    onNoticeError: msg => notices.push(msg),
+  });
+
+  try {
+    // 1) 首帧无 targets 加载中时主按钮无障碍文案须为「用首选应用打开工作区」
+    let tree = h.render("WorkspaceOpenInControl", { state: { ...baseState(), targets: undefined } });
+    h.flushEffects();
+    await new Promise(r => setImmediate(r));
+    tree = h.render("WorkspaceOpenInControl", { state: baseState() });
+    const primaryAfterLoad = h.find(tree, n => n.props?.["data-action"] === "open-in-primary");
+    assert.equal(primaryAfterLoad.props["aria-label"], "用 VS Code 打开工作区", "有首选时主按钮 aria-label 须为「用 <label> 打开工作区」");
+    assert.equal(primaryAfterLoad.props.title, "用 VS Code 打开工作区", "有首选时主按钮 title 须同步为「用 <label> 打开工作区」");
+
+    // 无首选态检查默认文案
+    const emptyH = await createHeaderControlsHarness({ window: fakeWin, document: fakeDoc });
+    try {
+      const emptyTree = emptyH.render("WorkspaceOpenInControl", {
+        state: {
+          ...baseState(),
+          onFetchTargets: () => new Promise(() => {}),
+        },
+      });
+      emptyH.flushEffects();
+      const emptyTree2 = emptyH.render("WorkspaceOpenInControl", {
+        state: {
+          ...baseState(),
+          onFetchTargets: () => new Promise(() => {}),
+        },
+      });
+      const defaultPrimary = emptyH.find(emptyTree2, n => n.props?.["data-action"] === "open-in-primary");
+      assert.equal(defaultPrimary?.props?.["aria-label"], "用首选应用打开工作区", "默认主按钮 aria-label 须为「用首选应用打开工作区」");
+      assert.equal(emptyTree === null || Boolean(defaultPrimary), true);
+    } finally {
+      emptyH.unmount();
+    }
+
+    // 2) 打开下拉菜单加载失败时，必须提供「重新加载应用列表」并弹出 toast「无法读取工作区应用」
+    fetchMode = "fail";
+    const popMenu = h.find(tree, n => n.type === "PopoverMenu");
+    assert.ok(popMenu, "必须渲染 PopoverMenu");
+    popMenu.props.onOpenChange(true);
+    await new Promise(r => setImmediate(r));
+    assert.ok(notices.includes("无法读取工作区应用"), `下拉菜单加载失败必须 toast「无法读取工作区应用」，实际=${JSON.stringify(notices)}`);
+
+    // 3) 点击首选主按钮（非 CLI 目标 vscode）时也必须先强制刷新再启动，且启动期间禁用 primary/arrow 防连点
+    fetchMode = "initial";
+    notices.length = 0;
+    fetchCalls.length = 0;
+    resolveSlowOpen = "hold";
+    tree = h.render("WorkspaceOpenInControl", { state: baseState() });
+    const primaryClickPromise = h.find(tree, n => n.props?.["data-action"] === "open-in-primary").props.onClick();
+    await new Promise(r => setImmediate(r));
+    tree = h.render("WorkspaceOpenInControl", { state: baseState() });
+    const busyPrimary = h.find(tree, n => n.props?.["data-action"] === "open-in-primary");
+    const busyArrow = h.find(tree, n => n.type === "PopoverMenu").props.trigger;
+    assert.equal(busyPrimary.props.disabled, true, "启动进行中主按钮必须禁用防连点");
+    assert.equal(busyArrow.props.disabled, true, "启动进行中箭头按钮必须禁用防连点");
+    assert.equal(busyPrimary.props["aria-busy"], "true", "启动进行中主按钮必须设置 aria-busy=true");
+    assert.equal(
+      fetchCalls.some(c => c.force === true),
+      true,
+      "点击非 CLI 主按钮启动前也必须 force:true 强刷最新列表",
+    );
+    resolveSlowOpen();
+    await primaryClickPromise;
+
+    // 4) 菜单选中项在强刷后已消失须提示「该应用已不可用，请重新选择打开方式。」且不得启动
+    fetchMode = "initial";
+    tree = h.render("WorkspaceOpenInControl", { state: baseState() });
+    h.find(tree, n => n.type === "PopoverMenu").props.onOpenChange(true);
+    await new Promise(r => setImmediate(r));
+    tree = h.render("WorkspaceOpenInControl", { state: baseState() });
+    const vscodeMenuItem = h.find(tree, n => n.type === "PopoverMenu").props.items.find(i => i.id === "open-in-vscode");
+    assert.ok(vscodeMenuItem);
+    fetchMode = "only-explorer";
+    notices.length = 0;
+    openCalls.length = 0;
+    await vscodeMenuItem.onSelect();
+    assert.ok(
+      notices.includes("该应用已不可用，请重新选择打开方式。"),
+      `选中项消失时必须提示「该应用已不可用，请重新选择打开方式。」，实际=${JSON.stringify(notices)}`,
+    );
+    assert.equal(openCalls.length, 0);
+
+    // 5) window.blur 自动关菜单；document.hidden 自动关菜单并中止在途读取
+    fetchMode = "hang";
+    pendingFetchSignal = null;
+    tree = h.render("WorkspaceOpenInControl", { state: baseState() });
+    h.find(tree, n => n.type === "PopoverMenu").props.onOpenChange(true);
+    tree = h.render("WorkspaceOpenInControl", { state: baseState() });
+    h.flushEffects();
+    assert.equal(h.find(tree, n => n.type === "PopoverMenu").props.open, true);
+    fakeWin.dispatchEvent({ type: "blur" });
+    tree = h.render("WorkspaceOpenInControl", { state: baseState() });
+    assert.equal(h.find(tree, n => n.type === "PopoverMenu").props.open, false, "window.blur 必须自动关闭 Open in 菜单");
+
+    h.find(tree, n => n.type === "PopoverMenu").props.onOpenChange(true);
+    tree = h.render("WorkspaceOpenInControl", { state: baseState() });
+    h.flushEffects();
+    fakeDoc.hidden = true;
+    fakeDoc.dispatchEvent({ type: "visibilitychange" });
+    tree = h.render("WorkspaceOpenInControl", { state: baseState() });
+    assert.equal(h.find(tree, n => n.type === "PopoverMenu").props.open, false, "document.hidden 必须自动关闭 Open in 菜单");
+    assert.equal(pendingFetchSignal?.aborted, true, "document.hidden 必须取消在途 open-in-targets 读取");
+
+    // 6) 主按钮强刷后列表为空须提示「未找到可用的打开方式，请重新选择应用。」且不得启动
+    fakeDoc.hidden = false;
+    fetchMode = "empty";
+    notices.length = 0;
+    openCalls.length = 0;
+    tree = h.render("WorkspaceOpenInControl", { state: baseState() });
+    await h.find(tree, n => n.props?.["data-action"] === "open-in-primary").props.onClick();
+    assert.ok(
+      notices.includes("未找到可用的打开方式，请重新选择应用。"),
+      `无可用首选时必须提示「未找到可用的打开方式，请重新选择应用。」，实际=${JSON.stringify(notices)}`,
+    );
+    assert.equal(openCalls.length, 0);
+  } finally {
+    h.unmount();
+  }
+
+  // 7) 右键菜单 executeThreadContextOpenIn：强刷后所选应用已消失时必须拦截并提示「该应用已不可用，请重新选择打开方式。」
+  const controllerMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/readerController.ts");
+  const ctxNotices = [];
+  let ctxOpens = 0;
+  const ctxRes = await controllerMod.executeThreadContextOpenIn({
+    thread: { id: "t-ctx", instanceId: "codex:local" },
+    target: { target: "vscode", label: "VS Code" },
+    getContextSnapshot: () => ({
+      authScope: "scope-1",
+      transport: "desktop",
+      workspaceOpenIn: true,
+      isThreadAvailable: () => true,
+      currentInstanceId: "codex:local",
+    }),
+    loadFreshTargets: async () => [{ target: "fileManager", label: "File Explorer", available: true }],
+    confirmRelease: async () => true,
+    openInApplication: async () => {
+      ctxOpens += 1;
+    },
+    onNotice: msg => ctxNotices.push(msg),
+  });
+  assert.equal(ctxRes.ok, false);
+  assert.equal(ctxOpens, 0, "强刷后应用已不可用时右键菜单不得派发启动");
+  assert.ok(ctxNotices.includes("该应用已不可用，请重新选择打开方式。"));
+});
+
+// 搬运旧用例：workspace-tabs.test.mjs:5894-6077 + assets/harness/subagent-views.js:21-40,248-251,404-490
+test("[LP-0794] 子智能体列表响应身份校验、离线/能力未知冻结耗时与降级提示、不支持/无会话/失败文案及 owned 点击防护", async () => {
+  const controllerMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/readerController.ts");
+  assert.equal(typeof controllerMod.normalizeSubagentsSnapshot, "function", "必须导出 normalizeSubagentsSnapshot");
+
+  // 1) normalizeSubagentsSnapshot 严格校验 ok/threadId/数组元素 id
+  for (const bad of [
+    null,
+    { ok: false, threadId: "t-1", subagents: [] },
+    { ok: true, threadId: "other", subagents: [] },
+    { ok: true, threadId: "t-1", subagents: null },
+    { ok: true, threadId: "t-1", subagents: [{ id: "" }] },
+    { ok: true, threadId: "t-1", subagents: [], completedSubagents: [{ name: "missing-id" }] },
+  ]) {
+    assert.throws(
+      () => controllerMod.normalizeSubagentsSnapshot(bad, "t-1"),
+      /子智能体列表响应身份或内容无效/,
+      `畸形响应 ${JSON.stringify(bad)} 必须抛出「子智能体列表响应身份或内容无效」`,
+    );
+  }
+  const validSnap = controllerMod.normalizeSubagentsSnapshot(
+    { ok: true, threadId: "t-1", subagents: [{ id: "sa-1", name: "Worker" }], completedSubagents: [{ id: "sa-2", name: "Done" }] },
+    "t-1",
+  );
+  assert.equal(validSnap.completedSubagentCount, 1);
+
+  // 2) refreshRelatedSnapshot 无缓存失败时必须同步把已打开的 subagents 标签置为 error 并写入默认文案「子智能体列表读取失败」
+  const store = createReaderStore({ storage: null });
+  store.getState().setActiveSessionScope("thread:t-sub");
+  const openedSub = store.getState().openTab({ kind: "subagents" }, "thread:t-sub");
+  const failCtrl = createReaderController({
+    readerStore: store,
+    transport: {
+      request: async () => {
+        throw new Error("");
+      },
+    },
+  });
+  try {
+    await failCtrl.refreshRelatedSnapshot("t-sub", { scopeKey: "thread:t-sub", tabId: openedSub.tab.id, quiet: true });
+    const subTabAfter = store.getState().sessions["thread:t-sub"].tabs.find(t => t.id === openedSub.tab.id);
+    assert.equal(subTabAfter.loadState, "error", "无缓存刷新失败时 subagents 标签必须置为 error");
+    assert.equal(subTabAfter.errorMessage, "子智能体列表读取失败", "无自定义错误文案时须回落「子智能体列表读取失败」");
+  } finally {
+    failCtrl.dispose();
+  }
+
+  // 3) SubagentsListView 离线冻结耗时、4 条离线/能力未知文案、不支持/无会话/失败文案及 owned 点击防护
+  let fakeNow = 1_000_000;
+  const fakeDoc = { hidden: false, addEventListener() {}, removeEventListener() {} };
+  const h = await createReaderExtHarness({ document: fakeDoc });
+  const baseSnap = {
+    threadId: "t-sub",
+    subagents: [{ id: "sa-run", name: "Alpha", status: "active", elapsedMs: 5000 }],
+    completedSubagents: [{ id: "sa-done", name: "Beta", status: "completed", outcome: "completed" }],
+    completedSubagentCount: 1,
+    loadedAtMs: 1_000_000,
+  };
+  const makeTab = (overrides = {}) => ({
+    id: "tab-sub",
+    kind: "subagents",
+    scopeKey: "thread:t-sub",
+    dedupeKey: "subagents",
+    title: "子智能体",
+    path: "",
+    scrollTop: 0,
+    viewMode: "preview",
+    wrapLines: true,
+    filterQuery: "",
+    expandedDirs: [],
+    loadState: "ready",
+    errorMessage: null,
+    subagentsData: baseSnap,
+    createdAt: 1,
+    lastActiveAt: 1,
+    ...overrides,
+  });
+
+  try {
+    const opened = [];
+    // 在线推进 3s -> 8s
+    fakeNow = 1_003_000;
+    let tree = h.render("SubagentsListView", {
+      tab: makeTab(),
+      connected: true,
+      visible: true,
+      now: () => fakeNow,
+      onOpenSubagent: a => opened.push(a.id),
+    });
+    assert.match(h.textOf(tree), /执行中 · 8s/);
+
+    // 离线态（有缓存）：冻结在 1_003_000，显示「连接已断开，当前显示上次记录」，再推进 5s 耗时不变
+    tree = h.render("SubagentsListView", {
+      tab: makeTab(),
+      connected: false,
+      visible: true,
+      now: () => fakeNow,
+      onOpenSubagent: a => opened.push(a.id),
+    });
+    const statusTextOffline = h.textOf(h.find(tree, n => n.props?.role === "status"));
+    assert.match(statusTextOffline, /连接已断开，当前显示上次记录/);
+    const frozenRowLabel = h.find(tree, n => n.props?.["data-subagent-id"] === "sa-run")?.props?.["aria-label"];
+    fakeNow = 1_008_000;
+    tree = h.render("SubagentsListView", {
+      tab: makeTab(),
+      connected: false,
+      visible: true,
+      now: () => fakeNow,
+      onOpenSubagent: a => opened.push(a.id),
+    });
+    assert.equal(h.find(tree, n => n.props?.["data-subagent-id"] === "sa-run")?.props?.["aria-label"], frozenRowLabel, "离线冻结期间重渲染不得继续叠加耗时");
+
+    // 离线态（无缓存）：提示「连接已断开，子智能体状态待核对」且不显示「暂无子智能体」
+    const hOffEmpty = await createReaderExtHarness({ document: fakeDoc });
+    try {
+      const offEmptyTree = hOffEmpty.render("SubagentsListView", {
+        tab: makeTab({ subagentsData: null }),
+        connected: false,
+        now: () => fakeNow,
+      });
+      assert.match(hOffEmpty.textOf(offEmptyTree), /连接已断开，子智能体状态待核对/);
+      assert.equal(hOffEmpty.textOf(offEmptyTree).includes("暂无子智能体"), false);
+    } finally {
+      hOffEmpty.unmount();
+    }
+
+    // 能力未知（有缓存 & 无缓存）
+    tree = h.render("SubagentsListView", {
+      tab: makeTab(),
+      connected: true,
+      subagentsCapabilityUnknown: true,
+      now: () => fakeNow,
+    });
+    assert.match(h.textOf(tree), /会话读取失败，当前显示上次记录/);
+
+    const hUnkEmpty = await createReaderExtHarness({ document: fakeDoc });
+    try {
+      const unkEmptyTree = hUnkEmpty.render("SubagentsListView", {
+        tab: makeTab({ subagentsData: null }),
+        connected: true,
+        subagentsCapabilityUnknown: true,
+        now: () => fakeNow,
+      });
+      assert.match(hUnkEmpty.textOf(unkEmptyTree), /会话读取失败，子智能体能力待核对/);
+      assert.equal(hUnkEmpty.textOf(unkEmptyTree).includes("暂无子智能体"), false);
+    } finally {
+      hUnkEmpty.unmount();
+    }
+
+    // 不支持子智能体
+    tree = h.render("SubagentsListView", {
+      tab: makeTab(),
+      connected: true,
+      subagentsEnabled: false,
+      now: () => fakeNow,
+    });
+    assert.match(h.textOf(tree), /当前会话不支持子智能体/);
+    assert.equal(
+      h.find(tree, n => n.props?.["data-subagent-id"] === "sa-run"),
+      null,
+      "不支持子智能体时必须清空列表",
+    );
+
+    // 无 threadId
+    tree = h.render("SubagentsListView", {
+      tab: makeTab({ scopeKey: "new:proj-1", subagentsData: null }),
+      connected: true,
+      now: () => fakeNow,
+    });
+    assert.match(h.textOf(tree), /当前会话无法读取子智能体/);
+    assert.equal(h.textOf(tree).includes("暂无子智能体"), false);
+
+    // 刷新失败无缓存默认文案「子智能体列表读取失败」
+    tree = h.render("SubagentsListView", {
+      tab: makeTab({ subagentsData: null, loadState: "error", errorMessage: null }),
+      connected: true,
+      now: () => fakeNow,
+    });
+    assert.match(h.textOf(tree), /子智能体列表读取失败/);
+
+    // 行点击 owned() 守卫：visible=false 或祖先 hidden/inert 时不得触发 onOpenSubagent
+    opened.length = 0;
+    tree = h.render("SubagentsListView", {
+      tab: makeTab(),
+      connected: true,
+      visible: false,
+      now: () => fakeNow,
+      onOpenSubagent: a => opened.push(a.id),
+    });
+    const rowHidden = h.find(tree, n => n.props?.["data-subagent-id"] === "sa-run");
+    rowHidden.props.onClick({ currentTarget: { closest: () => null } });
+    assert.equal(opened.length, 0, "visible=false 时点击行不得触发 onOpenSubagent");
+
+    tree = h.render("SubagentsListView", {
+      tab: makeTab(),
+      connected: true,
+      visible: true,
+      now: () => fakeNow,
+      onOpenSubagent: a => opened.push(a.id),
+    });
+    const rowVis = h.find(tree, n => n.props?.["data-subagent-id"] === "sa-run");
+    rowVis.props.onClick({ currentTarget: { closest: () => ({ hidden: true }) } });
+    assert.equal(opened.length, 0, "祖先 hidden/inert 时点击行不得触发 onOpenSubagent");
+    rowVis.props.onClick({ currentTarget: { closest: () => null } });
+    assert.deepEqual(opened, ["sa-run"]);
+  } finally {
+    h.unmount();
+  }
+});
+
+// 搬运旧用例：workspace-tabs.test.mjs:2941-2976 + assets/harness/task-views.js:352,567-642,663-791
+test("[LP-0798] 后台任务记录校验与空态、详情截断 aria-label、断线降级、r.task 为空与停止后自动刷新", async () => {
+  const store = createReaderStore({ storage: null });
+  store.getState().setActiveSessionScope("thread:t-task");
+  let detailCalls = 0;
+  let recordsResponse = { ok: true, threadId: "t-task", records: [{ id: "r1", status: "running" }] };
+  let detailResponse = { ok: true, threadId: "t-task", taskId: "task-1", task: null };
+  const ctrl = createReaderController({
+    readerStore: store,
+    transport: {
+      request: async endpoint => {
+        if (endpoint === "/api/read/backgroundTaskRecords") return recordsResponse;
+        if (endpoint === "/api/read/backgroundTaskDetail") {
+          detailCalls += 1;
+          return detailResponse;
+        }
+        return { ok: true };
+      },
+      action: async () => ({ ok: true, threadId: "t-task", taskId: "task-1", status: "requested" }),
+    },
+  });
+
+  try {
+    // 1) readTaskRecords 拒绝无 threadId、ok=false、threadId 不匹配、非数组或含未结束记录
+    await assert.rejects(ctrl.readTaskRecords("", new AbortController().signal), /当前会话无法读取后台任务/);
+    await assert.rejects(ctrl.readTaskRecords("t-task", new AbortController().signal), /后台任务响应身份或内容无效/, "含未结束状态记录必须被拒绝");
+    recordsResponse = { ok: false, threadId: "t-task", records: [] };
+    await assert.rejects(ctrl.readTaskRecords("t-task", new AbortController().signal), /后台任务响应身份或内容无效/);
+    recordsResponse = { ok: true, threadId: "wrong", records: [] };
+    await assert.rejects(ctrl.readTaskRecords("t-task", new AbortController().signal), /后台任务响应身份或内容无效/);
+
+    // 2) readTaskDetail 当 r.task === null 时必须抛「未取得此任务的原生状态」（而非响应身份无效）
+    await assert.rejects(ctrl.readTaskDetail("t-task", "task-1", new AbortController().signal), /未取得此任务的原生状态/);
+
+    // 3) stopBackgroundTask 完成后必须立即触发详情刷新
+    detailResponse = {
+      ok: true,
+      threadId: "t-task",
+      taskId: "task-1",
+      task: { id: "task-1", status: "running", canStop: true, token: "tok-1", output: "line1\n", outputKind: "live" },
+    };
+    store.getState().openTab(
+      {
+        kind: "task",
+        taskId: "task-1",
+        title: "任务详情",
+        loadState: "ready",
+        taskDetailData: detailResponse.task,
+      },
+      "thread:t-task",
+    );
+    detailCalls = 0;
+    await ctrl.stopBackgroundTask("t-task", "task-1", { token: "tok-1" });
+    await new Promise(r => setImmediate(r));
+    assert.equal(detailCalls >= 1, true, "stopBackgroundTask 完成后必须立即触发详情刷新");
+  } finally {
+    ctrl.dispose();
+  }
+
+  // 4) TaskRecordsListView 与 TaskDetailView 渲染行为核对
+  const h = await createReaderExtHarness({ document: { hidden: false, addEventListener() {}, removeEventListener() {} } });
+  const makeRecordsTab = (overrides = {}) => ({
+    id: "tab-rec",
+    kind: "records",
+    scopeKey: "thread:t-task",
+    dedupeKey: "records",
+    title: "后台任务",
+    path: "",
+    scrollTop: 0,
+    viewMode: "preview",
+    wrapLines: true,
+    filterQuery: "",
+    expandedDirs: [],
+    loadState: "ready",
+    errorMessage: null,
+    taskRecordsData: { threadId: "t-task", records: [], supported: true, reason: null },
+    createdAt: 1,
+    lastActiveAt: 1,
+    ...overrides,
+  });
+  const makeDetailTab = (overrides = {}) => ({
+    id: "tab-det",
+    kind: "task",
+    taskId: "task-1",
+    scopeKey: "thread:t-task",
+    dedupeKey: "task:task-1",
+    title: "任务详情",
+    path: "",
+    scrollTop: 0,
+    viewMode: "preview",
+    wrapLines: true,
+    filterQuery: "",
+    expandedDirs: [],
+    loadState: "ready",
+    errorMessage: null,
+    taskDetailData: {
+      id: "task-1",
+      name: "build",
+      status: "running",
+      canStop: true,
+      token: "tok-1",
+      output: "hello\n",
+      outputKind: "live",
+      outputTruncated: true,
+    },
+    createdAt: 1,
+    lastActiveAt: 1,
+    ...overrides,
+  });
+
+  try {
+    // 记录列表空态文案「暂无已确认的结束记录」，有 reason 时不显示空态
+    const emptyRecTree = h.render("TaskRecordsListView", { tab: makeRecordsTab(), connected: true });
+    assert.match(h.textOf(emptyRecTree), /暂无已确认的结束记录/);
+
+    const reasonRecTree = h.render("TaskRecordsListView", {
+      tab: makeRecordsTab({ taskRecordsData: { threadId: "t-task", records: [], supported: true, reason: "上游暂不可读" } }),
+      connected: true,
+    });
+    assert.equal(h.textOf(reasonRecTree).includes("暂无已确认的结束记录"), false, "存在异常 reason 时不得伪装为空列表");
+
+    // 断线与无会话文案
+    const offlineRecTree = h.render("TaskRecordsListView", { tab: makeRecordsTab(), connected: false });
+    assert.match(h.textOf(offlineRecTree), /连接已断开，任务状态待核对/);
+
+    const noThreadRecTree = h.render("TaskRecordsListView", {
+      tab: makeRecordsTab({ scopeKey: "new:p1", taskRecordsData: null }),
+      connected: true,
+    });
+    assert.match(h.textOf(noThreadRecTree), /当前会话无法读取后台任务/);
+
+    // 详情输出截取：Segmented output 选项必须带 ariaLabel="实时输出（已截取）"
+    const detailTree = h.render("TaskDetailView", { tab: makeDetailTab(), connected: true, onStopTask: () => {} });
+    const segmented = h.find(detailTree, n => n.type === "Segmented");
+    assert.ok(segmented, "必须渲染 Segmented 切换器");
+    const outputOpt = segmented.props.options.find(opt => opt.value === "output");
+    assert.equal(outputOpt.ariaLabel, "实时输出（已截取）", "输出截取时 output 标签 ariaLabel 须为「实时输出（已截取）」");
+
+    // 断线查看运行中详情：提示「连接已断开，任务状态待核对」，状态降级 unknown（状态待核对），隐藏停止按钮，输出标题降级为「最近输出」
+    const offlineDetailTree = h.render("TaskDetailView", { tab: makeDetailTab(), connected: false, onStopTask: () => {} });
+    assert.match(h.textOf(offlineDetailTree), /连接已断开，任务状态待核对/);
+    assert.match(h.textOf(offlineDetailTree), /状态待核对/);
+    const offlineSeg = h.find(offlineDetailTree, n => n.type === "Segmented");
+    assert.equal(offlineSeg.props.options.find(opt => opt.value === "output").label, "最近输出");
+    assert.equal(offlineSeg.props.options.find(opt => opt.value === "output").ariaLabel, "最近输出（已截取）");
+    assert.equal(
+      h.find(offlineDetailTree, n => n.type === "Button" && n.props?.variant === "danger"),
+      null,
+      "断线降级为 unknown 后必须隐藏停止按钮",
+    );
+
+    // 详情无 task 时显示「未取得此任务的原生状态」
+    const missingDetailTree = h.render("TaskDetailView", { tab: makeDetailTab({ taskDetailData: null }), connected: true });
+    assert.match(h.textOf(missingDetailTree), /未取得此任务的原生状态/);
+  } finally {
+    h.unmount();
+  }
+});
+
+// LPK-reader-shell-p1-01：LP-0330 / LP-0609 / LP-0798 行为回归测试
+async function createMobileOverlayHarness(extraScope = {}) {
+  const { displayWorkspaceName, displayWorkspacePath, formatGitBranchLabel, resolveMobileReaderBackLabel, shouldShowMobileReaderQuoteDock } = readerStoreMod;
+  const stub = name => Object.assign(props => ({ type: name, props }), { displayName: name });
+  return createTsxHarness("MobileReaderOverlay.tsx", ["MobileReaderOverlay"], {
+    MOBILE_SCREEN_EXIT_MS: 165,
+    MobileScreen: stub("MobileScreen"),
+    QuoteSelectionToolbar: stub("QuoteSelectionToolbar"),
+    RemoteBackgroundMirrorLayer: stub("RemoteBackgroundMirrorLayer"),
+    copyText: () => Promise.resolve(),
+    getActiveMobileOverlayCoordinator: () => null,
+    formatSubagentsSummaryLabel: (a, c) => (a ? `${a} 运行中` : c ? `${c} 已完成` : ""),
+    displayWorkspaceName,
+    displayWorkspacePath,
+    formatGitBranchLabel,
+    resolveMobileReaderBackLabel,
+    shouldShowMobileReaderQuoteDock,
+    ...extraScope,
+  });
+}
+
+// 搬运旧用例：ref/scripts/conversation-pane-parity-subagents.test.mjs:544-1080 (Suite-13)
+test("[LP-0330] 手机端子智能体 H1→H2→H3 多层栈回退/前进、退场期 elvesSubagentsView 重进与窄转宽卸载释放覆盖锁", async () => {
+  const modelsMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/readerInteractionModels.ts");
+  const hooksH = await createTsxHarness(
+    "useReaderHooks.ts",
+    ["resolveMobileReaderStack", "resolveMobileReaderBackTargetTab", "resolveMobileReaderRootRouteKind"],
+    {
+      useLayoutEffect: () => {},
+      createPanelPushController: () => ({}),
+      createReaderResizeSessionController: () => ({}),
+      useMobileReaderHistoryBack: () => ({ backPending: false, requestBack() {} }),
+      ...readerStoreMod,
+    },
+  );
+  const hooksMod = hooksH.exports;
+  assert.equal(typeof hooksMod.resolveMobileReaderStack, "function", "useReaderHooks 须导出 resolveMobileReaderStack");
+  assert.equal(typeof hooksMod.resolveMobileReaderBackTargetTab, "function", "useReaderHooks 须导出 resolveMobileReaderBackTargetTab");
+  assert.equal(typeof hooksMod.resolveMobileReaderRootRouteKind, "function", "useReaderHooks 须导出 resolveMobileReaderRootRouteKind");
+
+  const listTab = { id: "tab-subagents", kind: "subagents", scopeKey: "thread:p1", title: "子智能体", path: "" };
+  const subTab = { id: "tab-sub-1", kind: "subagent", threadId: "sub-1", scopeKey: "thread:p1", title: "子代理 1", path: "" };
+  const fileTab = { id: "tab-file-1", kind: "file", path: "src/demo.js", sourceThreadId: "sub-1", scopeKey: "thread:p1", title: "demo.js" };
+  const allTabs = [listTab, subTab, fileTab];
+
+  // 1) H1 -> H2 -> H3 完整 3 层栈解析与稳定根 routeKind（避免 H2->H3 切 routeKey 销毁控制器）
+  const stack3 = hooksMod.resolveMobileReaderStack(true, fileTab, allTabs);
+  assert.deepEqual(
+    stack3.map(t => t.id),
+    ["tab-subagents", "tab-sub-1", "tab-file-1"],
+    "H1->H2->H3 须解析为 3 层完整栈",
+  );
+  assert.equal(hooksMod.resolveMobileReaderRootRouteKind(stack3, fileTab), "subagents", "H3 须沿用栈底根类型 subagents 保持 elvesSubagentsView");
+  assert.equal(modelsMod.resolveMobileReaderRouteKey(hooksMod.resolveMobileReaderRootRouteKind(stack3, fileTab)), "elvesSubagentsView");
+  assert.equal(hooksMod.resolveMobileReaderBackTargetTab(stack3, 2)?.id, "tab-sub-1", "H3 退回 depth=2 须落到 H2 子智能体详情");
+  assert.equal(hooksMod.resolveMobileReaderBackTargetTab(stack3, 1)?.id, "tab-subagents", "H3 跳层退回 depth=1 须落到 H1 列表页");
+  assert.equal(hooksMod.resolveMobileReaderBackTargetTab(stack3, 0), null, "退回 depth=0 须返回主会话");
+
+  // 2) 驱动 history 状态机完成 H1->H2->H3 -> native-back(H2) -> native-back(H1) -> forward(H2) -> forward(H3) -> native-back 到 H0
+  const entries = [{ state: null }];
+  let idx = 0;
+  const popListeners = [];
+  const fakeHistory = {
+    get state() {
+      return entries[idx]?.state ?? null;
+    },
+    pushState(data) {
+      entries.splice(idx + 1);
+      entries.push({ state: data });
+      idx = entries.length - 1;
+    },
+    replaceState(data) {
+      entries[idx] = { state: data };
+    },
+    back() {
+      if (idx > 0) {
+        idx -= 1;
+        const ev = { state: entries[idx].state };
+        for (const fn of popListeners) fn(ev);
+      }
+    },
+    forward() {
+      if (idx + 1 < entries.length) {
+        idx += 1;
+        const ev = { state: entries[idx].state };
+        for (const fn of popListeners) fn(ev);
+      }
+    },
+  };
+  let active = listTab;
+  const ctrl = modelsMod.createMobileReaderHistoryController({
+    routeKey: modelsMod.resolveMobileReaderRouteKey(hooksMod.resolveMobileReaderRootRouteKind([listTab], listTab)),
+    parentThreadId: "p1",
+    history: fakeHistory,
+    getHref: () => "http://127.0.0.1/#thread=p1",
+    getCurrentDepth: () => hooksMod.resolveMobileReaderStack(true, active, allTabs).length,
+    onPopToDepth: targetDepth => {
+      active = hooksMod.resolveMobileReaderBackTargetTab(hooksMod.resolveMobileReaderStack(true, active, allTabs), targetDepth);
+    },
+    onForwardToItem: item => {
+      active = allTabs.find(t => t.id === item.tabId) ?? active;
+    },
+  });
+  popListeners.push(ev => ctrl.handlePopState(ev));
+  ctrl.syncDepth(1, { kind: "subagents", tabId: listTab.id });
+  active = subTab;
+  ctrl.syncDepth(2, { kind: "subagent", tabId: subTab.id, threadId: "sub-1" });
+  active = fileTab;
+  ctrl.syncDepth(3, { kind: "file", tabId: fileTab.id, path: "src/demo.js" });
+  assert.equal(fakeHistory.state.elvesSubagentsView.depth, 3);
+  ctrl.handleNativeBack({ defaultPrevented: false, preventDefault() {} });
+  assert.equal(active?.id, "tab-sub-1", "H3 原生返回须回到 H2 子智能体详情");
+  ctrl.handleNativeBack({ defaultPrevented: false, preventDefault() {} });
+  assert.equal(active?.id, "tab-subagents", "H2 原生返回须回到 H1 子智能体列表");
+  fakeHistory.forward();
+  assert.equal(active?.id, "tab-sub-1", "H1 history.forward() 须回到 H2 子智能体详情");
+  fakeHistory.forward();
+  assert.equal(active?.id, "tab-file-1", "H2 history.forward() 须回到 H3 文件详情");
+  ctrl.dispose();
+
+  // 3) MobileReaderOverlay：垫底 aria-hidden/inert、H3 父层为 subagent 的返回标签、退场期 elvesSubagentsView popstate 重进、flushSignal 与窄转宽卸载释放覆盖锁
+  const overlayEvents = [];
+  const reenterCalls = [];
+  let flushCb = null;
+  const mockCoord = {
+    onOverlayChange: flag => overlayEvents.push(flag),
+    onOverlayExitStart: () => overlayEvents.push("exit-start"),
+    onOverlayReenter: matcher => {
+      reenterCalls.push(matcher({ threadId: "p1", projectId: "" }));
+      return "cleared";
+    },
+    subscribeFlushExit: fn => {
+      flushCb = fn;
+      return () => {
+        flushCb = null;
+      };
+    },
+  };
+  const winPopListeners = new Set();
+  const h = await createMobileOverlayHarness({
+    window: {
+      addEventListener(type, fn) {
+        if (type === "popstate") winPopListeners.add(fn);
+      },
+      removeEventListener(type, fn) {
+        if (type === "popstate") winPopListeners.delete(fn);
+      },
+    },
+  });
+  try {
+    // H2：列表垫底 suspended（inert + aria-hidden + subagents-mobile-suspended），详情返回按钮为「返回子智能体列表」
+    const h2Tree = h.render("MobileReaderOverlay", {
+      open: true,
+      scopeKey: "thread:p1",
+      activeTab: subTab,
+      parentListTab: listTab,
+      coordinator: mockCoord,
+      onBack: () => {},
+      renderTab: () => null,
+      renderHtmlPreview: () => null,
+    });
+    h.flushEffects();
+    const screensH2 = h.findAll(h2Tree, n => n.type === "MobileScreen");
+    assert.equal(screensH2.length, 2);
+    assert.match(screensH2[0].props.className, /subagents-mobile-suspended/, "垫底层须挂载 subagents-mobile-suspended 类");
+    const listContentLayer = h.find(h2Tree, n => n.props?.["data-mobile-stack-layer"] === "list");
+    assert.equal(listContentLayer?.props?.inert, true, "垫底层内容须置 inert");
+    assert.equal(listContentLayer?.props?.["aria-hidden"], "true", "垫底层须置 aria-hidden='true'");
+    const detailBackBtnH2 = h.findAll(h2Tree, n => n.type === "Button" && n.props?.className?.includes("session-tools-back"))[1];
+    assert.equal(detailBackBtnH2?.props?.["aria-label"], "返回子智能体列表");
+
+    // H3：子智能体详情打开文件时，返回按钮不得误标为「返回文件列表」
+    const h3Tree = h.render("MobileReaderOverlay", {
+      open: true,
+      scopeKey: "thread:p1",
+      activeTab: fileTab,
+      parentListTab: subTab,
+      coordinator: mockCoord,
+      onBack: () => {},
+      renderTab: () => null,
+      renderHtmlPreview: () => null,
+    });
+    const detailBackBtnH3 = h.findAll(h3Tree, n => n.type === "Button" && n.props?.className?.includes("session-tools-back"))[1];
+    assert.equal(detailBackBtnH3?.props?.["aria-label"], "返回会话", "H3 文件层父层为 subagent 时返回按钮须为「返回会话」而非「返回文件列表」");
+
+    // 退场期内收到 elvesSubagentsView popstate 须命中 onOverlayReenter 并取消退场
+    h.render("MobileReaderOverlay", {
+      open: false,
+      scopeKey: "thread:p1",
+      activeTab: listTab,
+      parentListTab: null,
+      coordinator: mockCoord,
+      exitDurationMs: 500,
+      onBack: () => {},
+      renderTab: () => null,
+      renderHtmlPreview: () => null,
+    });
+    for (const fn of winPopListeners) {
+      fn({ state: { elvesSubagentsView: { owner: "o1", depth: 1, parentThreadId: "p1" } } });
+    }
+    assert.deepEqual(reenterCalls, [true], "165ms 退场期内 popstate 携带 elvesSubagentsView 须触发 onOverlayReenter 裁决");
+
+    // subscribeFlushExit 触发时须递增 flushSignal 透传给 MobileScreen
+    assert.equal(typeof flushCb, "function", "MobileReaderOverlay 须订阅 subscribeFlushExit");
+    flushCb();
+    const afterFlushTree = h.render("MobileReaderOverlay", {
+      open: true,
+      scopeKey: "thread:p1",
+      activeTab: listTab,
+      parentListTab: null,
+      coordinator: mockCoord,
+      onBack: () => {},
+      renderTab: () => null,
+      renderHtmlPreview: () => null,
+    });
+    const screensAfterFlush = h.findAll(afterFlushTree, n => n.type === "MobileScreen");
+    assert.ok((screensAfterFlush[0]?.props?.flushSignal ?? 0) > 0, "subscribeFlushExit 须递增 flushSignal 透传给 MobileScreen");
+
+    // 窄转宽直接卸载 MobileReaderOverlay：必须释放覆盖锁（触发 onOverlayChange(false)）防主会话/菜单永久 inert
+    overlayEvents.length = 0;
+    h.unmount();
+    assert.equal(overlayEvents.includes(false), true, "MobileReaderOverlay 卸载（窄转宽）时必须触发 onOverlayChange(false) 解锁下层主会话与菜单");
+  } finally {
+    h.unmount();
+  }
+});
+
+// 覆盖旧逻辑：ref/assets/harness/features/local-files.js:60-64 & session-files.js:2105-2119
+test("[LP-0609] 文件预览 Markdown 链接浏览器打开解析 new: 新建项目与侧边/跨项目来源并派发 elves-open-local-file", async () => {
+  const readerHelpersMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/readerStoreHelpers.ts");
+  const readerCtrlMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/readerController.ts");
+  const stub = name => Object.assign(props => ({ type: name, props }), { displayName: name });
+  const dispatched = [];
+  const fakeWin = {
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent(ev) {
+      dispatched.push(ev);
+      return true;
+    },
+  };
+  const h = await createTsxHarness("ReaderContentViews.tsx", ["FileDetailView"], {
+    window: fakeWin,
+    useLayoutEffect: () => {},
+    Segmented: stub("Segmented"),
+    FileIcon: stub("FileIcon"),
+    MarkdownView: stub("MarkdownView"),
+    FileEntryTrailingMeta: stub("FileEntryTrailingMeta"),
+    ArchiveHeaderActions: stub("ArchiveHeaderActions"),
+    ArchiveHeaderMeta: stub("ArchiveHeaderMeta"),
+    ArchiveTreePreviewer: stub("ArchiveTreePreviewer"),
+    ImageFilePreviewer: stub("ImageFilePreviewer"),
+    MediaFilePreviewer: stub("MediaFilePreviewer"),
+    RichDocumentHeaderActions: stub("RichDocumentHeaderActions"),
+    RichDocumentHeaderMeta: stub("RichDocumentHeaderMeta"),
+    RichDocumentPreviewer: stub("RichDocumentPreviewer"),
+    SpreadsheetPreviewer: stub("SpreadsheetPreviewer"),
+    copyClipboardText: () => Promise.resolve(),
+    useVirtualizer: () => ({ getTotalSize: () => 0, getVirtualItems: () => [], measure() {}, measureElement() {}, scrollToIndex() {} }),
+    buildFileCodeHighlightKey: () => "",
+    createFileCodeHighlightDriver: () => ({ subscribe: () => () => {}, sync() {} }),
+    getHighlightedLineTokens: () => null,
+    useTextIndex: () => ({ length: 0, widest: 0, pending: false, get: () => "" }),
+    PREVIEW_CONTROLS_SHELL_STYLE: readerCtrlMod.PREVIEW_CONTROLS_SHELL_STYLE,
+    invalidateWorkspaceFilePreview: readerCtrlMod.invalidateWorkspaceFilePreview,
+    parseFileWindowRequestError: readerCtrlMod.parseFileWindowRequestError,
+    resolveFileWindowBannerState: readerCtrlMod.resolveFileWindowBannerState,
+    extractCodeSelectionQuote: () => null,
+    TEXT_WINDOW_AUTOLOAD_THRESHOLD_PX: 240,
+    applyTextWindowLayoutSync: () => {},
+    executeTextWindowAutoLoad: () => false,
+    maybeAutofillShortTextViewport: () => {},
+    useRestoredScrollTop: () => ({ ref: { current: null }, handleScroll() {} }),
+    computeArchiveHeaderState: () => null,
+    computeRichDocumentHeaderState: () => null,
+    computeTextWindowNavigation: readerStoreMod.computeTextWindowNavigation,
+    displayWorkspaceName: readerStoreMod.displayWorkspaceName,
+    displayWorkspacePath: readerStoreMod.displayWorkspacePath,
+    resolveRelativeFileLink: readerStoreMod.resolveRelativeFileLink,
+    computeTextWindowAutoLoadDirection: readerHelpersMod.computeTextWindowAutoLoadDirection,
+    deriveFileDetailViewMeta: readerHelpersMod.deriveFileDetailViewMeta,
+    getParentDirectoryPath: readerHelpersMod.getParentDirectoryPath,
+    markTabManualViewModePreference: readerHelpersMod.markTabManualViewModePreference,
+    resolveDirectoryPreviewTarget: readerHelpersMod.resolveDirectoryPreviewTarget,
+    sortDirectoryPreviewEntries: readerHelpersMod.sortDirectoryPreviewEntries,
+    createPreviewControlsScrollController: () => ({ reset() {}, dispose() {} }),
+    useFileLineHeight: () => 20,
+  });
+  const baseTab = {
+    id: "tab-md-lp0609",
+    kind: "file",
+    scopeKey: "new:proj-new-1",
+    dedupeKey: "file::docs/readme.md",
+    title: "readme.md",
+    path: "docs/readme.md",
+    scrollTop: 0,
+    viewMode: "preview",
+    wrapLines: false,
+    filterQuery: "",
+    expandedDirs: [],
+    loadState: "ready",
+    errorMessage: null,
+    fileData: { path: "docs/readme.md", root: "D:/repo", text: "[文档](./guide.html)", size: 24 },
+    createdAt: 1,
+    lastActiveAt: 1,
+  };
+  try {
+    // 1) 新建项目作用域 new:<projectId> 须在 elves-open-local-file 事件中准确携带 projectId
+    const newProjTree = h.render("FileDetailView", {
+      tab: baseTab,
+      onChangeViewMode() {},
+      onToggleWrapLines() {},
+      onOpenFileLink() {},
+      onScrollTopChange() {},
+    });
+    const mdNewProj = h.find(newProjTree, n => n.type === "MarkdownView");
+    mdNewProj.props.onOpenBrowser("./guide.html");
+    assert.equal(dispatched.length, 1);
+    assert.equal(dispatched[0].type, "elves-open-local-file");
+    assert.deepEqual(dispatched[0].detail, { path: "D:/repo/docs/guide.html", threadId: null, projectId: "proj-new-1" });
+
+    // 2) 侧边会话来源（sourceThreadId）即使传入 onOpenExternalHtml，也不得借用当前主会话，须派发带 sourceThreadId 的 elves-open-local-file
+    dispatched.length = 0;
+    const externalCalls = [];
+    const sideTree = h.render("FileDetailView", {
+      tab: { ...baseTab, scopeKey: "thread:main-1", sourceThreadId: "side-9" },
+      onChangeViewMode() {},
+      onToggleWrapLines() {},
+      onOpenFileLink() {},
+      onOpenExternalHtml: p => externalCalls.push(p),
+      onScrollTopChange() {},
+    });
+    h.find(sideTree, n => n.type === "MarkdownView").props.onOpenBrowser("./guide.html");
+    assert.equal(externalCalls.length, 0, "侧边会话 Markdown 链接不得走无来源的 onOpenExternalHtml 借用主会话");
+    assert.deepEqual(dispatched[0]?.detail, { path: "D:/repo/docs/guide.html", threadId: "side-9", projectId: null });
+
+    // 3) 跨项目来源（sourceProjectId）同样派发带 sourceProjectId 的 elves-open-local-file
+    dispatched.length = 0;
+    const crossProjTree = h.render("FileDetailView", {
+      tab: { ...baseTab, scopeKey: "thread:main-1", sourceProjectId: "proj-ext-7" },
+      onChangeViewMode() {},
+      onToggleWrapLines() {},
+      onOpenFileLink() {},
+      onOpenExternalHtml: p => externalCalls.push(p),
+      onScrollTopChange() {},
+    });
+    h.find(crossProjTree, n => n.type === "MarkdownView").props.onOpenBrowser("./guide.html");
+    assert.equal(externalCalls.length, 0, "跨项目来源 Markdown 链接不得走无来源的 onOpenExternalHtml 借用主会话");
+    assert.deepEqual(dispatched[0]?.detail, { path: "D:/repo/docs/guide.html", threadId: null, projectId: "proj-ext-7" });
+
+    // 4) 端到端验证 installLocalFileOpenListener 接收上述事件后按原 projectId 请求 /api/workspace/open-browser
+    const listeners = new Map();
+    const apiCalls = [];
+    const listenerH = await createTsxHarness("../localFileMenuController.tsx", ["installLocalFileOpenListener"], {
+      window: {
+        addEventListener(type, fn) {
+          listeners.set(type, fn);
+        },
+        removeEventListener(type) {
+          listeners.delete(type);
+        },
+        location: { href: "http://127.0.0.1:45223/" },
+      },
+      localFileBrowserUrl: p => p,
+      openAndroidBrowser: () => Promise.resolve(),
+      createDeferredFileMenuController: () => ({}),
+      createPortal: n => n,
+    });
+    const dispose = listenerH.exports.installLocalFileOpenListener({
+      isAndroidContainer: () => false,
+      getSelectedThreadId: () => "main-1",
+      getSelectedProjectId: () => null,
+      isCreating: () => false,
+      request: async (endpoint, init) => {
+        apiCalls.push({ endpoint, body: init?.body });
+        return { ok: true };
+      },
+      onNotice() {},
+    });
+    listeners.get("elves-open-local-file")({ detail: dispatched[0].detail });
+    await new Promise(r => setImmediate(r));
+    assert.equal(apiCalls.length, 1);
+    assert.equal(apiCalls[0].endpoint, "/api/workspace/open-browser");
+    assert.deepEqual(apiCalls[0].body, { projectId: "proj-ext-7", path: "D:/repo/docs/guide.html" });
+    dispose();
+  } finally {
+    h.unmount();
+  }
+});
+
+// 补齐 LP-0798 收尾：ReaderTabContentDispatcher 透传 records 的 connected/visible 与 MobileReaderOverlay 后台任务 elvesTaskView 双层返回
+test("[LP-0798] ReaderTabContentDispatcher 透传 records 的 connected/visible 与移动端 elvesTaskView 退场重进收尾", async () => {
+  const stub = name => Object.assign(props => ({ type: name, props }), { displayName: name });
+  const dispatcherH = await createTsxHarness("ReaderTabContentDispatcher.tsx", ["ReaderTabContentDispatcher"], {
+    FilesTreeView: stub("FilesTreeView"),
+    ChangesListView: stub("ChangesListView"),
+    FileDetailView: stub("FileDetailView"),
+    DiffDetailView: stub("DiffDetailView"),
+    LauncherTabView: stub("LauncherTabView"),
+    SubagentsListView: stub("SubagentsListView"),
+    TaskRecordsListView: stub("TaskRecordsListView"),
+    TaskDetailView: stub("TaskDetailView"),
+    SideCreationStatusView: stub("SideCreationStatusView"),
+    SessionSlotView: stub("SessionSlotView"),
+    peekWorkspaceProjectSearchCache: () => null,
+    searchWorkspaceProjectFiles: () => Promise.resolve([]),
+    hasDiffWrapPreference: () => false,
+    readDiffWrapPreference: () => false,
+    writeDiffWrapPreference: () => {},
+  });
+  const recordsTab = { id: "tab-rec-1", kind: "records", scopeKey: "thread:t-1", title: "后台任务", path: "" };
+  const taskTab = { id: "tab-task-1", kind: "task", taskId: "tk-1", scopeKey: "thread:t-1", title: "任务详情", path: "" };
+  try {
+    const store = createReaderStore({ storage: null });
+    const tree = dispatcherH.render("ReaderTabContentDispatcher", {
+      store,
+      scopeKey: "thread:t-1",
+      tab: recordsTab,
+      visible: false,
+      connected: false,
+      allowHtmlPreview: true,
+      hasFilesLoader: false,
+      hasChangesLoader: false,
+      hasFileLoader: false,
+      hasDiffLoader: false,
+      hasSubagentsLoader: false,
+      hasTaskRecordsLoader: true,
+      hasTaskDetailLoader: true,
+      onReloadTab() {},
+      onOpenFile() {},
+      onOpenHtmlPreview() {},
+      onOpenDiff() {},
+      onOpenSubagent() {},
+      onOpenTask() {},
+      onLauncherAction() {},
+      onToggleDir() {},
+      onItemContextMenu() {},
+      onItemHoverPrefetch() {},
+      onItemHoverCancel() {},
+    });
+    const recNode = dispatcherH.find(tree, n => n.type === "TaskRecordsListView");
+    assert.ok(recNode, "records 标签须渲染 TaskRecordsListView");
+    assert.equal(recNode.props.connected, false, "ReaderTabContentDispatcher 须向 TaskRecordsListView 透传 connected");
+    assert.equal(recNode.props.visible, false, "ReaderTabContentDispatcher 须向 TaskRecordsListView 透传 visible");
+  } finally {
+    dispatcherH.unmount();
+  }
+
+  // MobileReaderOverlay：records -> task 双层整页与 elvesTaskView 退场期 popstate 重进裁决
+  const reenterHits = [];
+  const winPops = new Set();
+  const mockCoord = {
+    onOverlayChange() {},
+    onOverlayExitStart() {},
+    onOverlayReenter: matcher => {
+      reenterHits.push(matcher({ threadId: "t-1", projectId: "" }));
+      return "cleared";
+    },
+    subscribeFlushExit: () => () => {},
+  };
+  const overlayH = await createMobileOverlayHarness({
+    window: {
+      addEventListener(type, fn) {
+        if (type === "popstate") winPops.add(fn);
+      },
+      removeEventListener(type, fn) {
+        if (type === "popstate") winPops.delete(fn);
+      },
+    },
+  });
+  try {
+    const tree = overlayH.render("MobileReaderOverlay", {
+      open: true,
+      scopeKey: "thread:t-1",
+      activeTab: taskTab,
+      parentListTab: recordsTab,
+      coordinator: mockCoord,
+      onBack: () => {},
+      renderTab: () => null,
+      renderHtmlPreview: () => null,
+    });
+    overlayH.flushEffects();
+    const backBtns = overlayH.findAll(tree, n => n.type === "Button" && n.props?.className?.includes("session-tools-back"));
+    assert.equal(backBtns[1]?.props?.["aria-label"], "返回后台任务列表", "手机端后台任务详情层返回按钮须为「返回后台任务列表」");
+
+    overlayH.render("MobileReaderOverlay", {
+      open: false,
+      scopeKey: "thread:t-1",
+      activeTab: recordsTab,
+      parentListTab: null,
+      coordinator: mockCoord,
+      exitDurationMs: 500,
+      onBack: () => {},
+      renderTab: () => null,
+      renderHtmlPreview: () => null,
+    });
+    for (const fn of winPops) {
+      fn({ state: { elvesTaskView: { owner: "o-task", depth: 1, parentThreadId: "t-1" } } });
+    }
+    assert.deepEqual(reenterHits, [true], "后台任务整页 165ms 退场期内 popstate 携带 elvesTaskView 须命中 onOverlayReenter");
+  } finally {
+    overlayH.unmount();
+  }
+});
+
+// LPK-ui-shell-p1-01：LP-0340 / LP-0726 / LP-0830 回归测试（搬运旧用例与分支覆盖）
+test("[LP-0340] 后台任务图标仅接受原生明细/摘要、能力失效清除旧详情并停轮询、手机任务详情页头与骨架、inert 锁及跨后端 subagentsEnabled", async t => {
+  // 1) 搬运旧用例：ref/scripts/workspace-tabs.test.mjs:2461-2484（后台图标只接受原生任务明细或摘要，空明细撤下旧摘要且不会覆盖未读）
+  const { sessionStatusPresentation } = await importWorkspaceModule("assets/harness/session-status.js");
+  for (const item of [
+    { queuedMessages: [{ id: "queued" }], turns: [{ status: "completed" }] },
+    { backgroundTaskItems: [], backgroundTasks: "3 shells" },
+    { backgroundTaskItems: [{ id: "done", status: "completed" }] },
+    { backgroundTaskItems: [{ id: "ambient", status: "running", ambient: true }] },
+    { backgroundTasks: "0 shells" },
+  ]) {
+    assert.equal(sessionStatusPresentation(item).state, "idle");
+  }
+  assert.equal(sessionStatusPresentation({ backgroundTasks: "2 shells, 1 monitor" }).label, "后台任务运行中 · 3 项");
+  assert.equal(sessionStatusPresentation({ hasUnreadTurn: true, backgroundTasks: "1 shell" }).state, "unread");
+
+  const snapshot = { backgroundTaskItems: [{ id: "task", status: "running" }] };
+  const sideStore = createReaderStore({ storage: null });
+  sideStore.getState().setActiveSessionScope("thread:main-bg");
+  const openedSide = sideStore.getState().openTab(
+    {
+      kind: "side",
+      threadId: "background-side",
+      title: "后台侧边",
+      sideSessionData: { threadId: "background-side", ...snapshot, hasUnreadTurn: true },
+    },
+    "thread:main-bg",
+  ).tab;
+  assert.equal(resolveSideThreadStatusBadge(openedSide.sideSessionData).state, "unread");
+  sideStore.getState().updateSideTabState("background-side", { ...snapshot, hasUnreadTurn: false });
+  const sideAfterRead = sideStore.getState().sessions["thread:main-bg"].tabs.find(tab => tab.id === openedSide.id);
+  assert.equal(resolveSideThreadStatusBadge(sideAfterRead.sideSessionData).state, "background");
+  sideStore.getState().updateSideTabState("background-side", { backgroundTaskItems: [] });
+  const sideAfterClear = sideStore.getState().sessions["thread:main-bg"].tabs.find(tab => tab.id === openedSide.id);
+  assert.equal(resolveSideThreadStatusBadge(sideAfterClear.sideSessionData).state, "idle");
+
+  // 2) 搬运旧用例：ref/scripts/workspace-tabs.test.mjs:2779-2803（后台任务能力失效清除旧记录、名称与详情内容，不再展示停止按钮或轮询）
+  const scheduledPolls = [];
+  const extH = await createReaderExtHarness({
+    scheduleTaskDetailPoll: (delayMs, onTick) => {
+      scheduledPolls.push(delayMs);
+      if (delayMs === null || !onTick) return () => {};
+      return () => {};
+    },
+  });
+  try {
+    const runningTask = {
+      id: "task-a",
+      name: "npm run watch",
+      command: "npm run watch",
+      status: "running",
+      canStop: true,
+      token: "tok-1",
+      output: "listening on 45223",
+      outputKind: "live",
+    };
+    // 2a) 列表：从有记录切到 supported:false 后清除旧记录并提示「普通命令」
+    const recTabOk = {
+      id: "t-rec",
+      kind: "records",
+      scopeKey: "thread:t-1",
+      title: "后台任务",
+      path: "",
+      loadState: "ready",
+      taskRecordsData: { threadId: "t-1", supported: true, records: [{ ...runningTask, status: "completed", exitCode: 0 }], loadedAtMs: 1000 },
+    };
+    const recBefore = extH.render("TaskRecordsListView", { tab: recTabOk, connected: true });
+    assert.equal(extH.findAll(recBefore, n => n.type === "button" && String(n.props?.className ?? "").includes("task-record")).length, 1);
+    const recAfter = extH.render("TaskRecordsListView", {
+      tab: {
+        ...recTabOk,
+        taskRecordsData: { threadId: "t-1", supported: false, reason: "无法区分后台任务与普通命令", records: [], loadedAtMs: 2000 },
+      },
+      connected: true,
+    });
+    assert.equal(extH.findAll(recAfter, n => n.type === "button" && String(n.props?.className ?? "").includes("task-record")).length, 0);
+    assert.match(extH.textOf(recAfter), /普通命令/);
+
+    // 2b) 详情：运行中展示名称、正文、停止按钮与 2000ms 轮询；能力失效（supported:false）后清空旧名称与正文、隐藏停止按钮并停止轮询
+    const detailTabRunning = {
+      id: "t-det",
+      kind: "task",
+      taskId: "task-a",
+      scopeKey: "thread:t-1",
+      title: "任务详情",
+      path: "",
+      loadState: "ready",
+      taskDetailData: runningTask,
+    };
+    let stopClicks = 0;
+    const detBefore = extH.render("TaskDetailView", {
+      tab: detailTabRunning,
+      connected: true,
+      onStopTask: () => {
+        stopClicks += 1;
+      },
+      onRefresh: () => {},
+    });
+    extH.flushEffects();
+    assert.ok(extH.textOf(detBefore).includes("listening on 45223"), "运行中详情应显示正文内容");
+    assert.ok(
+      extH.find(detBefore, n => n.type === "Button" && n.props?.variant === "danger"),
+      "运行中详情应显示停止按钮",
+    );
+    assert.equal(scheduledPolls.at(-1), 2000, "运行中详情应调度 2000ms 轮询");
+
+    scheduledPolls.length = 0;
+    const detAfter = extH.render("TaskDetailView", {
+      tab: {
+        ...detailTabRunning,
+        taskDetailData: { ...runningTask, supported: false, reason: "无法区分后台任务与普通命令" },
+      },
+      connected: true,
+      onStopTask: () => {
+        stopClicks += 1;
+      },
+      onRefresh: () => {},
+    });
+    extH.flushEffects();
+    assert.equal(extH.textOf(detAfter).includes("npm run watch"), false, "能力失效后必须清除旧任务名称");
+    assert.equal(extH.textOf(detAfter).includes("listening on 45223"), false, "能力失效后必须清除旧详情输出");
+    assert.equal(
+      extH.find(detAfter, n => n.type === "Button" && n.props?.variant === "danger"),
+      null,
+      "能力失效后不得再展示停止按钮",
+    );
+    assert.equal(
+      extH.find(detAfter, n => n.type === "pre"),
+      null,
+      "能力失效后必须隐藏详情内容区",
+    );
+    assert.match(extH.textOf(detAfter), /普通命令/, "能力失效后须展示不支持原因提示");
+    assert.equal(scheduledPolls.at(-1), null, "能力失效后必须停止任务详情轮询（delayMs === null）");
+    assert.equal(stopClicks, 0);
+
+    // 3) 搬运旧用例：ref/scripts/workspace-tabs.test.mjs:5235-5306（任务记录与详情首次纯骨架无“正在读取…”，静默刷新亮标题微旋转环）
+    const recColdTree = extH.render("TaskRecordsListView", {
+      tab: { id: "t-cold", kind: "records", scopeKey: "thread:t-1", title: "后台任务", path: "", loadState: "loading", taskRecordsData: null },
+      connected: true,
+    });
+    assert.equal(extH.findAll(recColdTree, n => String(n.props?.className ?? "").includes("task-record-skeleton")).length, 4);
+    assert.equal(extH.textOf(recColdTree).includes("正在读取"), false);
+    const recSilentTree = extH.render("TaskRecordsListView", { tab: { ...recTabOk, loadState: "loading" }, connected: true });
+    assert.equal(extH.findAll(recSilentTree, n => n.type === "button" && String(n.props?.className ?? "").includes("task-record")).length, 1);
+    assert.ok(
+      extH.find(recSilentTree, n => n.type === "Spinner"),
+      "已有记录静默刷新仅亮标题微旋转环",
+    );
+
+    const detColdTree = extH.render("TaskDetailView", {
+      tab: {
+        id: "t-det-cold",
+        kind: "task",
+        taskId: "task-a",
+        scopeKey: "thread:t-1",
+        title: "任务详情",
+        path: "",
+        loadState: "loading",
+        taskDetailData: null,
+      },
+      connected: true,
+    });
+    assert.equal(detColdTree.props?.["data-task-detail-skeleton"], "true");
+    assert.equal(extH.textOf(detColdTree).includes("正在读取"), false);
+  } finally {
+    extH.unmount();
+  }
+
+  // 4) 搬运旧用例：ref/scripts/workspace-tabs.test.mjs:3119-3149（手机任务详情页头固定「任务详情」与「返回」，不带原生长名称，返回播 165ms 退场且不停止任务）
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const overlayEvents = [];
+  let mobileBackClicks = 0;
+  const mobileH = await createMobileOverlayHarness();
+  try {
+    const longName = "很长的原生命令".repeat(40);
+    const taskTab = {
+      id: "m-task",
+      kind: "task",
+      taskId: "task-a",
+      scopeKey: "thread:t-1",
+      title: "任务详情",
+      path: "",
+      taskDetailData: { id: "task-a", name: longName, status: "running" },
+    };
+    const recTab = { id: "m-rec", kind: "records", scopeKey: "thread:t-1", title: "后台任务", path: "" };
+    const mTree = mobileH.render("MobileReaderOverlay", {
+      open: true,
+      scopeKey: "thread:t-1",
+      activeTab: taskTab,
+      parentListTab: recTab,
+      onOverlayChange: active => overlayEvents.push(active),
+      onBack: () => {
+        mobileBackClicks += 1;
+      },
+      renderTab: () => null,
+      renderHtmlPreview: () => null,
+    });
+    mobileH.flushEffects();
+    const headers = mobileH.findAll(mTree, n => n.type === "header" && n.props?.["data-slot"] === "mobile-reader-header");
+    assert.equal(mobileH.textOf(headers[0]).includes("后台任务"), true);
+    assert.equal(mobileH.textOf(headers[1]).includes("任务详情"), true);
+    assert.equal(mobileH.textOf(headers[1]).includes("返回"), true);
+    assert.equal(mobileH.textOf(headers[1]).includes(longName), false, "手机任务详情页头不得带原生长名称");
+    const backBtns = mobileH.findAll(mTree, n => n.type === "Button" && String(n.props?.className ?? "").includes("session-tools-back"));
+    backBtns[1].props.onClick();
+    assert.equal(mobileBackClicks, 1);
+    assert.deepEqual(overlayEvents, [true]);
+    mobileH.render("MobileReaderOverlay", {
+      open: false,
+      scopeKey: "thread:t-1",
+      activeTab: recTab,
+      parentListTab: null,
+      onOverlayChange: active => overlayEvents.push(active),
+      onBack: () => {},
+      renderTab: () => null,
+      renderHtmlPreview: () => null,
+    });
+    assert.deepEqual(overlayEvents, [true], "退场 165ms 结束前不得提前通知 onOverlayChange(false)");
+    t.mock.timers.tick(165);
+    assert.deepEqual(overlayEvents, [true, false], "165ms 退场完成后须通知 onOverlayChange(false)");
+  } finally {
+    mobileH.unmount();
+  }
+
+  // 5) 搬运旧用例：ref/scripts/workspace-tabs.test.mjs:3253-3289（新标签原位替换、记录按会话复用、切会话隔离）
+  const tabStore = createReaderStore({ storage: null });
+  tabStore.getState().setActiveSessionScope("thread:a");
+  const fileTab = tabStore.getState().openTab({ kind: "file", path: "README.md" }, "thread:a").tab;
+  tabStore.getState().setTabScrollTop(fileTab.id, 47, "thread:a");
+  const l1 = tabStore.getState().openTab({ kind: "launcher" }, "thread:a").tab;
+  const l2 = tabStore.getState().openTab({ kind: "launcher" }, "thread:a").tab;
+  const recOpened = tabStore.getState().openTab({ kind: "records", replaceTabId: l1.id }, "thread:a").tab;
+  assert.equal(tabStore.getState().sessions["thread:a"].tabs[0].id, fileTab.id);
+  assert.equal(tabStore.getState().sessions["thread:a"].tabs[1].id, recOpened.id);
+  assert.equal(tabStore.getState().sessions["thread:a"].tabs[1].title, "后台任务");
+  const recReuse = tabStore.getState().openTab({ kind: "records", replaceTabId: l2.id }, "thread:a").tab;
+  assert.equal(recReuse.id, recOpened.id);
+  assert.equal(tabStore.getState().sessions["thread:a"].tabs.length, 2);
+  assert.equal(tabStore.getState().sessions["thread:a"].tabs[0].scrollTop, 47);
+  tabStore.getState().setActiveSessionScope("thread:b");
+  assert.equal(tabStore.getState().sessions["thread:b"]?.tabs?.length ?? 0, 0);
+  tabStore.getState().setActiveSessionScope("thread:a");
+  assert.equal(tabStore.getState().sessions["thread:a"].tabs.length, 2);
+
+  // 6) 搬运旧用例：ref/scripts/workspace-tabs.test.mjs:6685-6754（MobileScreen inert 锁排除 .workspace-reader 并锁 .main-navigation）
+  class FakeHtmlElement {
+    constructor(cls = "") {
+      this.classList = {
+        _set: new Set(cls.split(/\s+/).filter(Boolean)),
+        contains(name) {
+          return this._set.has(name);
+        },
+      };
+      this.inert = false;
+      this.children = [];
+      this.parentElement = null;
+    }
+    append(...nodes) {
+      for (const n of nodes) {
+        n.parentElement = this;
+        this.children.push(n);
+      }
+    }
+    querySelector(sel) {
+      if (sel === ":scope > .main-navigation") return this.children.find(c => c.classList.contains("main-navigation")) ?? null;
+      return null;
+    }
+  }
+  const origHTMLElement = globalThis.HTMLElement;
+  globalThis.HTMLElement = FakeHtmlElement;
+  try {
+    const mobileScreenH = await createTsxHarness(
+      "../../../../../packages/elves-ui/src/primitives/MobileScreen.tsx",
+      ["acquireWorkspaceInertLock", "releaseWorkspaceInertLock"],
+      {
+        createPortal: n => n,
+        MOTION_ENTER_MS: 220,
+        MOTION_EXIT_MS: 165,
+        MOTION_EXIT_FALLBACK_MS: 205,
+        prefersReducedMotion: () => false,
+        OverlayLayerProvider: ({ children }) => children,
+        useOverlayRegistration: () => {},
+        useId: () => "ms-id",
+      },
+    );
+    const shell = new FakeHtmlElement("remote-shell");
+    const mainNav = new FakeHtmlElement("main-navigation");
+    const ws = new FakeHtmlElement("workspace");
+    const conv = new FakeHtmlElement("conversation");
+    const reader = new FakeHtmlElement("workspace-reader");
+    reader.inert = true;
+    ws.append(conv, reader);
+    shell.append(mainNav, ws);
+    const owner = Symbol("task-screen");
+    mobileScreenH.exports.acquireWorkspaceInertLock(ws, owner);
+    assert.equal(conv.inert, true);
+    assert.equal(mainNav.inert, true, "移动端后台任务整页须锁定同级 .main-navigation");
+    reader.inert = false;
+    mobileScreenH.exports.releaseWorkspaceInertLock(owner);
+    assert.equal(conv.inert, false);
+    assert.equal(mainNav.inert, false);
+    assert.equal(reader.inert, false, "销毁不得把 .workspace-reader 回写为旧 inert=true");
+  } finally {
+    globalThis.HTMLElement = origHTMLElement;
+  }
+});
+
+test("[LP-0726] WorkspaceApp 渲染 relatedHeader 关联会话顶栏返回按钮并捕获异步返回错误弹 toast", async () => {
+  // 旧代码来源：ref/assets/harness/features/shell.js:161,166,171,181
+  const stub = name => Object.assign(props => ({ type: name, props }), { displayName: name });
+  const toasts = [];
+  const idleSide = { open: false, isPreparing: false, isTransitioning: false, isEntering: false, isClosing: false, anchorToken: 0 };
+  const wsH = await createTsxHarness("../WorkspaceApp.tsx", ["WorkspaceApp"], {
+    useLayoutEffect: () => {},
+    GlobalTextContextMenu: stub("GlobalTextContextMenu"),
+    SkeletonLine: stub("SkeletonLine"),
+    Tooltip: stub("Tooltip"),
+    copyText: () => Promise.resolve(true),
+    showToast: (message, opts) => toasts.push({ message, opts }),
+    DEFAULT_LEFT_PANEL_WIDTH_PX: 272,
+    createPanelMotionAnchorOrchestrator: () => ({ capture: () => {}, dispose: () => {} }),
+    createPanelPushController: () => ({
+      getState: () => ({ left: idleSide, right: idleSide }),
+      getSideState: () => idleSide,
+      subscribe: () => () => {},
+      completeTransition: () => {},
+      dispose: () => {},
+    }),
+    setCoreActiveRoute: () => {},
+    resolveContextMenuQuoteAction: () => null,
+    ConversationPane: stub("ConversationPane"),
+    notifyQuoteAdded: () => {},
+    installQuoteOverflowObserver: () => () => {},
+    focusWorkspaceReaderToggle: () => {},
+    READER_DEFAULT_WIDTH: 480,
+    SideSessionMenu: stub("SideSessionMenu"),
+    WorkspaceReader: stub("WorkspaceReader"),
+    resolveEffectiveReaderWidth: () => 480,
+    useReaderStore: selector => selector({ sessions: {}, activeScopeKey: null }),
+    ConnectionStateButton: stub("ConnectionStateButton"),
+    InstanceBackendIcon: stub("InstanceBackendIcon"),
+    MOBILE_NAV_BREAKPOINT_PX: 760,
+    MainNavigation: stub("MainNavigation"),
+    RelatedSessionHeaderExtras: stub("RelatedSessionHeaderExtras"),
+    WorkspaceOpenInControl: stub("WorkspaceOpenInControl"),
+    WorkspaceSessionToolsTrigger: stub("WorkspaceSessionToolsTrigger"),
+    WorkspaceSidebar: stub("WorkspaceSidebar"),
+    getMainNavigationPlan: () => ({ useMobileBottomNav: false, allowedRoutes: ["sessions"] }),
+    resolveSafeNavRoute: r => r,
+    useShellGlobalInput: () => {},
+    DeferredPageHost: stub("DeferredPageHost"),
+    loadDeferredModule: () => Promise.resolve({}),
+    peekDeferredModule: () => undefined,
+    RemoteBackgroundMirrorLayer: stub("RemoteBackgroundMirrorLayer"),
+    SettingsStage: stub("SettingsStage"),
+    useSettingsStageTransition: () => ({ mounted: false, phase: "closed" }),
+  });
+  try {
+    const baseProps = {
+      activeRoute: "sessions",
+      navigation: { platform: "web", osPlatform: "windows", isSessionWindow: false },
+      sidebar: { items: [] },
+      conversation: { pane: { capabilities: { canQuote: true }, threadId: "side-1" }, items: [] },
+      sessionTools: { hidden: false },
+      relatedHeader: {
+        kind: "side",
+        onBack: () => Promise.reject(new Error("返回父会话失败")),
+      },
+    };
+    const tree = wsH.render("WorkspaceApp", baseProps);
+    const extras = wsH.find(tree, n => n.type === "RelatedSessionHeaderExtras");
+    assert.ok(extras, "传入 relatedHeader 时必须渲染 RelatedSessionHeaderExtras");
+    const toolsTrigger = wsH.find(tree, n => n.type === "WorkspaceSessionToolsTrigger");
+    assert.equal(toolsTrigger.props.state.hidden, true, "关联会话整页须隐藏 #open-session-tools");
+    assert.equal(toolsTrigger.props.showEmptyTrigger, false, "关联会话整页须关闭空触发占位");
+    await extras.props.state.onBack();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(toasts.length, 1, "点击关联会话返回异步失败须弹出 toast 提示");
+    assert.equal(toasts[0].message, "返回父会话失败");
+    assert.equal(toasts[0].opts?.variant, "danger");
+  } finally {
+    wsH.unmount();
+  }
+});
+
+test("[LP-0830] MobileScreen 标注 data-mobile-fullscreen、WorkspaceApp 全屏阅读器选区右键引用与 TextContextMenu 自定义引用图标", async () => {
+  // 旧代码来源：ref/assets/harness/ui/text-context-menu.js:500-511,537-543 & ref/assets/harness/app.js:106
+  // 1) MobileScreen 非退出态挂 data-mobile-fullscreen="true"，退出态撤下
+  const mobileScreenH = await createTsxHarness("../../../../../packages/elves-ui/src/primitives/MobileScreen.tsx", ["MobileScreen"], {
+    createPortal: n => n,
+    MOTION_ENTER_MS: 220,
+    MOTION_EXIT_MS: 165,
+    MOTION_EXIT_FALLBACK_MS: 205,
+    prefersReducedMotion: () => true,
+    OverlayLayerProvider: ({ children }) => children,
+    useOverlayRegistration: () => {},
+    useId: () => "ms-lp-0830",
+  });
+  try {
+    const openNode = mobileScreenH.render("MobileScreen", { open: true, portal: false, ariaLabel: "文件预览", children: "内容" });
+    assert.equal(openNode.props?.["data-mobile-fullscreen"], "true", "MobileScreen 打开态须声明 data-mobile-fullscreen=true");
+  } finally {
+    mobileScreenH.unmount();
+  }
+
+  // 2) WorkspaceApp.createWorkspaceContextMenuQuoteResolver 扫描 Portal 中的 .session-tools-screen 全屏阅读器选区
+  const composerMentionsMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerFileMentions.ts");
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  try {
+    const queriedSelectors = [];
+    const portalScreen = {
+      nodeType: 1,
+      tagName: "DIV",
+      dataset: { mobileFullscreen: "true", quoteFilePath: "src/app.ts", lineNumber: "12" },
+      className: "session-tools-screen elves-mobile-screen",
+      parentElement: null,
+      getAttribute: k => (k === "data-quote-file-path" ? "src/app.ts" : k === "data-mobile-fullscreen" ? "true" : null),
+      contains(node) {
+        return node === this || node === textNode;
+      },
+      closest(sel) {
+        if (sel.includes("data-quote-file-path") || sel.includes("data-mobile-fullscreen") || sel.includes("data-line-number")) return this;
+        return null;
+      },
+    };
+    const textNode = { nodeType: 3, parentElement: portalScreen };
+    const fakeRange = {
+      collapsed: false,
+      commonAncestorContainer: textNode,
+      startContainer: textNode,
+      endContainer: textNode,
+      toString: () => "const ok = true;",
+    };
+    let removedRanges = 0;
+    const mockWin = {
+      getSelection: () => ({
+        isCollapsed: false,
+        rangeCount: 1,
+        toString: () => "const ok = true;",
+        getRangeAt: () => fakeRange,
+        removeAllRanges: () => {
+          removedRanges += 1;
+        },
+      }),
+    };
+    const mockDoc = {
+      querySelectorAll(sel) {
+        queriedSelectors.push(sel);
+        if (sel.includes(".session-tools-screen")) return [portalScreen];
+        return [];
+      },
+    };
+    globalThis.window = mockWin;
+    globalThis.document = mockDoc;
+    const wsH = await createTsxHarness("../WorkspaceApp.tsx", ["createWorkspaceContextMenuQuoteResolver"], {
+      useLayoutEffect: () => {},
+      window: mockWin,
+      document: mockDoc,
+      resolveContextMenuQuoteAction: composerMentionsMod.resolveContextMenuQuoteAction,
+      notifyQuoteAdded: () => {},
+    });
+    const quotedFiles = [];
+    const resolver = wsH.exports.createWorkspaceContextMenuQuoteResolver({
+      getContainer: () => ({ contains: () => false }),
+      isSessionsActive: () => true,
+      canQuote: () => true,
+      getVisibleItems: () => [],
+      getThreadId: () => "t-1",
+      onQuoteFileCode: payload => quotedFiles.push(payload),
+    });
+    const action = resolver();
+    assert.ok(
+      queriedSelectors.some(s => s.includes(".session-tools-screen")),
+      "须扫描 .session-tools-screen Portal 全屏阅读器容器",
+    );
+    assert.ok(action, "Portal .session-tools-screen 内文件选区右键必须解析出「引用到输入框」动作");
+    action.action();
+    assert.equal(removedRanges, 1, "执行引用后须清空原选区");
+    assert.equal(quotedFiles.length, 1);
+    assert.equal(quotedFiles[0].filePath, "src/app.ts");
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.window = origWin;
+  }
+
+  // 3) TextContextMenu.installTextContextMenu 透传 getQuoteAction 返回的自定义 icon（对齐 ref/assets/harness/ui/text-context-menu.js:507）
+  const ctxUtilsMod = await importWorkspaceModule("packages/elves-ui/src/components/contextMenuUtils.ts");
+  const openedMenus = [];
+  const ctxListeners = new Map();
+  const origWin2 = globalThis.window;
+  try {
+    const fakeRange = {
+      collapsed: false,
+      getClientRects: () => [{ left: 0, right: 200, top: 0, bottom: 40, width: 200, height: 40 }],
+    };
+    const mockWin2 = {
+      matchMedia: () => ({ matches: false }),
+      getSelection: () => ({
+        isCollapsed: false,
+        rangeCount: 1,
+        toString: () => "引用正文",
+        getRangeAt: () => fakeRange,
+      }),
+    };
+    globalThis.window = mockWin2;
+    const textMenuH = await createTsxHarness("../../../../../packages/elves-ui/src/components/TextContextMenu.tsx", ["installTextContextMenu"], {
+      window: mockWin2,
+      createRoot: () => ({ render() {}, unmount() {} }),
+      copyImage: async () => true,
+      copyRichContent: async () => true,
+      copyText: async () => true,
+      readClipboardText: async () => ({ ok: true, text: "" }),
+      serializeRichSkillSelection: () => null,
+      showToast: () => {},
+      ContextMenu: () => null,
+      COMPACT_CONTEXT_MENU_MIN_WIDTH: ctxUtilsMod.COMPACT_CONTEXT_MENU_MIN_WIDTH,
+      platformContextShortcuts: ctxUtilsMod.platformContextShortcuts,
+      shouldYieldToNativeTouchMenu: ctxUtilsMod.shouldYieldToNativeTouchMenu,
+    });
+    const root = {
+      addEventListener: (type, fn) => ctxListeners.set(type, fn),
+      removeEventListener: type => ctxListeners.delete(type),
+    };
+    const dispose = textMenuH.exports.installTextContextMenu({
+      root,
+      isDesktopClient: () => true,
+      isAndroidContainer: () => false,
+      getQuoteAction: () => ({ label: "引用到输入框", icon: "code", action: () => {} }),
+      onOpenMenu: req => openedMenus.push(req),
+      onCloseMenu: () => {},
+    });
+    let prevented = false;
+    ctxListeners.get("contextmenu")({
+      defaultPrevented: false,
+      pointerType: "mouse",
+      button: 2,
+      clientX: 40,
+      clientY: 20,
+      target: { nodeType: 1, closest: () => null },
+      preventDefault() {
+        prevented = true;
+      },
+    });
+    assert.equal(prevented, true);
+    assert.equal(openedMenus.length, 1);
+    const quoteItem = openedMenus[0].items.find(i => i.id === "quote");
+    assert.ok(quoteItem, "右键菜单须包含引用项");
+    assert.equal(quoteItem.icon?.props?.name, "code", "TextContextMenu 须采用 getQuoteAction 返回的自定义 icon");
+    dispose();
+  } finally {
+    globalThis.window = origWin2;
+  }
+});
+
+test("[LP-0797] TaskDetailView 执行信息栏、响应式开始时间、右侧退出码槽位、子标签初始优先级、自动换行图标与停止回执无障碍态", async () => {
+  // 旧代码来源：ref/assets/harness/task-views.js:53-60,102-267,297-357
+  const h = await createReaderExtHarness();
+  try {
+    const startedAtMs = Date.UTC(2026, 11, 18, 10, 20, 30);
+    // 1) 运行中任务：aria-label="执行信息"、耗时 aria-label/title、响应式开始时间 + "开始"、停止按钮 stop 图标与停止结果待核对无障碍名、初始选中 summary
+    const unknownStopTab = {
+      id: "tab-task-lp0797",
+      kind: "task",
+      taskId: "task-1",
+      scopeKey: "thread:t-1",
+      title: "构建任务",
+      path: "",
+      loadState: "ready",
+      taskDetailData: {
+        id: "task-1",
+        name: "运行构建",
+        status: "running",
+        elapsedMs: 12_000,
+        startedAtMs,
+        output: "",
+        summary: "阶段性结果摘要",
+        command: "npm run build",
+        canStop: false,
+        stopRequested: true,
+        stopState: "unknown",
+        token: "tok-1",
+      },
+    };
+    const tree1 = h.render("TaskDetailView", { tab: unknownStopTab, connected: true, onStopTask: () => {} });
+    assert.ok(String(tree1.props?.className ?? "").includes("@container"), "TaskDetailView 根节点须开启 @container 容器查询");
+    const factsEl = h.find(tree1, n => n.props?.["aria-label"] === "执行信息");
+    assert.ok(factsEl, '执行信息栏须声明 aria-label="执行信息"');
+    assert.match(String(factsEl.props?.title ?? ""), /开始/, "执行信息栏 title 须包含完整开始时间与「开始」");
+    const durationEl = h.find(factsEl, n => n.props?.["aria-label"] === "耗时");
+    assert.ok(durationEl, '耗时节点须声明 aria-label="耗时"');
+    assert.match(String(durationEl.props?.title ?? ""), /^耗时 /, "耗时节点 title 须以「耗时 」开头");
+    const timeEl = h.find(factsEl, n => n.type === "time");
+    assert.ok(timeEl?.props?.dateTime && timeEl?.props?.["aria-label"], "开始时间须使用 <time dateTime aria-label>");
+    assert.ok(
+      h.find(timeEl, n => String(n.props?.className ?? "").includes("task-detail-date")),
+      "须含完整日期响应式片段",
+    );
+    assert.ok(
+      h.find(timeEl, n => String(n.props?.className ?? "").includes("task-detail-short-date")),
+      "须含短日期响应式片段",
+    );
+    assert.ok(h.textOf(factsEl).includes("开始"), "开始时间旁须附「开始」后缀");
+
+    const actionSlot = h.find(tree1, n => String(n.props?.className ?? "").includes("task-detail-action"));
+    assert.ok(actionSlot, "须存在右侧固定动作槽 .task-detail-action");
+    const stopBtn = h.find(actionSlot, n => n.type === "Button" && n.props?.variant === "danger");
+    assert.ok(stopBtn, "已请求/未知停止态下即使 canStop=false 仍须保留状态按钮");
+    assert.equal(stopBtn.props?.leadingIcon?.props?.name, "stop", "停止按钮须携带 stop 图标");
+    assert.equal(stopBtn.props?.["aria-label"], "停止结果待核对", "未知停止回执态须声明 aria-label=停止结果待核对");
+    assert.equal(h.textOf(stopBtn).trim(), "结果待确认", "未知停止回执态可见文案须为「结果待确认」");
+
+    const segmented1 = h.find(tree1, n => n.type === "Segmented");
+    assert.equal(segmented1?.props?.value, "summary", "无输出有结果摘要时初始子标签须自动选中 summary");
+    const wrapBtn = h.find(tree1, n => n.type === "Button" && n.props?.["aria-label"] === "自动换行");
+    assert.ok(wrapBtn, '自动换行按钮须声明 aria-label="自动换行"');
+    assert.equal(wrapBtn.props?.title, "自动换行");
+    assert.equal(wrapBtn.props?.["aria-pressed"], true);
+    assert.ok(
+      h.find(wrapBtn, n => n.type === "Icon" && n.props?.name === "wrapText"),
+      "自动换行按钮须包含 wrapText 图标",
+    );
+    const copyBtn = h.find(tree1, n => n.type === "Button" && String(n.props?.["aria-label"] ?? "").startsWith("复制"));
+    assert.equal(copyBtn?.props?.["aria-label"], "复制结果摘要", "复制按钮须随当前子标签动态更新无障碍名");
+
+    // 2) 终态任务：退出码移入右侧槽位（不混排在左侧执行信息栏），超 6 位隐藏「退出码」文字前缀，代次变化后按 command 自动切签
+    const endedTab = {
+      ...unknownStopTab,
+      taskDetailData: {
+        id: "task-1",
+        name: "运行构建",
+        status: "failed",
+        elapsedMs: 15_000,
+        startedAtMs,
+        exitCode: 137,
+        output: "",
+        summary: "",
+        command: "npm run build",
+        token: "tok-2",
+      },
+    };
+    const tree2 = h.render("TaskDetailView", { tab: endedTab, connected: true, onStopTask: () => {} });
+    const facts2 = h.find(tree2, n => n.props?.["aria-label"] === "执行信息");
+    const actionSlot2 = h.find(tree2, n => String(n.props?.className ?? "").includes("task-detail-action"));
+    assert.equal(h.textOf(facts2).includes("退出码"), false, "退出码不得混排在左侧执行信息栏");
+    const exitEl = h.find(actionSlot2, n => String(n.props?.className ?? "").includes("task-detail-exit"));
+    assert.ok(exitEl, "终态退出码须与停止按钮共用右侧固定槽位 .task-detail-action");
+    assert.equal(exitEl.props?.title, "退出码 137");
+    assert.equal(exitEl.props?.["aria-label"], "退出码 137");
+    assert.ok(
+      h.find(exitEl, n => String(n.props?.className ?? "").includes("task-detail-exit-label")),
+      "短退出码须显示「退出码」标签",
+    );
+    assert.equal(h.find(tree2, n => n.type === "Segmented")?.props?.value, "command", "token 变更后无输出无摘要有命令须自动选中 command");
+
+    const longExitTab = {
+      ...endedTab,
+      taskDetailData: { ...endedTab.taskDetailData, exitCode: 1234567 },
+    };
+    const tree3 = h.render("TaskDetailView", { tab: longExitTab, connected: true });
+    const longExitEl = h.find(tree3, n => String(n.props?.className ?? "").includes("task-detail-exit"));
+    assert.equal(longExitEl?.props?.title, "退出码 1234567");
+    assert.equal(
+      h.find(longExitEl, n => String(n.props?.className ?? "").includes("task-detail-exit-label")),
+      null,
+      "退出码超过 6 位时须隐藏「退出码」前缀标签",
+    );
+
+    // 3) 纯函数 resolveInitialTaskDetailSubTab 优先级核对（output -> summary -> command -> output）
+    assert.equal(typeof h.exports.resolveInitialTaskDetailSubTab, "function", "ReaderExtensionViews 须导出 resolveInitialTaskDetailSubTab");
+    assert.equal(h.exports.resolveInitialTaskDetailSubTab({ output: "line1", summary: "sum", command: "echo 1" }), "output");
+    assert.equal(h.exports.resolveInitialTaskDetailSubTab({ output: "", summary: "构建摘要", command: "npm run build" }), "summary");
+    assert.equal(h.exports.resolveInitialTaskDetailSubTab({ output: "", summary: "", command: "npm run build" }), "command");
+    assert.equal(h.exports.resolveInitialTaskDetailSubTab({ output: "", summary: "", command: "" }), "output");
+  } finally {
+    h.unmount();
+  }
+});
+
+test("[LP-0536] composerViewModel 透传真实 thread.quotaLimited 门禁原因并统一评估发送/引导/排队/编辑/分支能力", async () => {
+  // 旧代码来源：ref/assets/harness/features/composer/session-send-controller.js:233-286 (commit 19f0b7025)
+  const vmMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerViewModel.ts");
+
+  // 1) buildPromptComposerRuntimeView 遇到 threadMeta.quotaLimited=true 须同时给出 blockedBy="quota-limited" 与真实额度受限 sendTitle
+  const runtimeView = vmMod.buildPromptComposerRuntimeView(
+    {
+      paneId: "main",
+      backend: "codex",
+      capabilities: { readOnly: false, canSend: true, canApprove: true, canUseGoalAndSchedule: true, canManageAttachments: true, canEditMessages: true },
+      text: "hello",
+      connected: true,
+      creating: false,
+      confirmedRunning: false,
+      models: [],
+    },
+    {
+      selectedThreadId: "t-quota",
+      sessionCapabilities: { sessionSendMode: true },
+      threadMeta: { id: "t-quota", quotaLimited: true },
+    },
+  );
+  assert.equal(runtimeView.viewModel.blockedBy, "quota-limited");
+  assert.match(runtimeView.viewModel.sendTitle, /当前额度受限/, "quotaLimited=true 时 sendTitle 须展示真实额度受限原因");
+
+  // 2) evaluateComposerThreadActionGuards 移除硬编码 quotaLimited: false，统一经 action-guards 评估 send/steer/queue/editLastMessage/forkOrRewind
+  assert.equal(typeof vmMod.evaluateComposerThreadActionGuards, "function", "composerViewModel 须导出 evaluateComposerThreadActionGuards");
+  const limitedGuards = vmMod.evaluateComposerThreadActionGuards({
+    thread: { id: "t-quota", quotaLimited: true, editableMessage: { turnId: "u1" }, capabilities: { queue: true, forkThread: true } },
+    threadId: "t-quota",
+    backend: "codex",
+    connected: true,
+    hasThread: true,
+    hasDraft: true,
+    running: true,
+    supportsSteer: true,
+    supportsQueue: true,
+    supportsEdit: true,
+    supportsFork: true,
+    hasForkTarget: true,
+  });
+  assert.equal(limitedGuards.snapshot.quotaLimited, true, "必须透传真实 thread.quotaLimited，不得硬编码 false");
+  assert.equal(limitedGuards.send.allowed, false);
+  assert.equal(limitedGuards.send.code, "quota_limited");
+  assert.equal(limitedGuards.steer.allowed, false);
+  assert.equal(limitedGuards.steer.code, "quota_limited");
+  assert.equal(limitedGuards.queue.allowed, true, "运行中排队门禁由 canQueueMessage 独立裁决");
+  assert.equal(limitedGuards.editLastMessage.allowed, false, "运行中由 canEditLastMessage 拦截编辑末条");
+  assert.equal(limitedGuards.forkOrRewind.allowed, false, "运行中由 canForkOrRewind 拦截分支");
+
+  const normalGuards = vmMod.evaluateComposerThreadActionGuards({
+    thread: { id: "t-ok", quotaLimited: false, editableMessage: { turnId: "u1" }, capabilities: { queue: true, forkThread: true } },
+    threadId: "t-ok",
+    backend: "codex",
+    connected: true,
+    hasThread: true,
+    hasDraft: true,
+    running: false,
+    supportsEdit: true,
+    supportsFork: true,
+    hasForkTarget: true,
+  });
+  assert.equal(normalGuards.snapshot.quotaLimited, false);
+  assert.equal(normalGuards.send.allowed, true);
+  assert.equal(normalGuards.editLastMessage.allowed, true);
+  assert.equal(normalGuards.forkOrRewind.allowed, true);
+});
+
+test("[LP-0068] 审批无变化去重与侧边隔离、侧边九状态原生执行判断、文档流审批避让队列高度及目标队列缓存隔离", async () => {
+  // 搬运旧用例：ref/scripts/harness-ui-state/08-reconnect-side-drafts.case.mjs:4929,4989,5214,5222,5254,5411,5431,5459,5923
+  const receiptMod = await importWorkspaceModule("apps/elves-workspace/src/stores/receiptStore.ts");
+  const changesMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/changesModels.ts");
+  const composerRulesMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/composer/composer-rules.ts");
+  const dockH = await createTsxHarness("../conversation/ConversationDockStage.tsx", ["syncApprovalAreaViewportFit"], {
+    fitFloatingApprovalArea: composerRulesMod.fitFloatingApprovalArea,
+  });
+
+  // 1) 旧用例 4929：setApprovalsAndQuestions 无变化时跳过提交（返回 false），且按 ownerKey 隔离 main 与 side:<threadId>
+  const rStore = receiptMod.createReceiptStore({ storage: null });
+  let notifyCount = 0;
+  const unsub = rStore.subscribe(() => {
+    notifyCount += 1;
+  });
+  try {
+    const first = rStore.getState().setApprovalsAndQuestions("main", { approvals: [], questions: [] });
+    assert.equal(first, false, "初始空态再次写入相同空审批列表须跳过重绘（返回 false）");
+    assert.equal(notifyCount, 0);
+    const req = {
+      id: "form-1",
+      method: "item/tool/requestUserInput",
+      kind: "elicitation",
+      threadId: "main",
+      isAsync: false,
+      isElicitation: true,
+      mode: "form",
+      status: "pending",
+      params: { nativeForm: true },
+    };
+    assert.equal(rStore.getState().setApprovalsAndQuestions("main", { approvals: [], questions: [req] }), true);
+    assert.equal(notifyCount, 1);
+    assert.equal(rStore.getState().setApprovalsAndQuestions("main", { approvals: [], questions: [req] }), false, "审批内容未变化时不得重复触发订阅通知");
+    assert.equal(notifyCount, 1);
+    assert.equal(
+      rStore.getState().setApprovalsAndQuestions(receiptMod.sideReceiptOwnerKey("side-a"), {
+        approvals: [
+          {
+            id: "side-app",
+            method: "item/commandExecution/requestApproval",
+            kind: "command",
+            threadId: "side-a",
+            isElicitation: false,
+            status: "pending",
+            params: {},
+          },
+        ],
+        questions: [],
+      }),
+      true,
+    );
+    assert.equal(rStore.getState().owners.main.questions.length, 1, "侧边面板审批变化不得污染主会话审批区");
+    assert.equal(rStore.getState().owners["side:side-a"].approvals.length, 1);
+  } finally {
+    unsub();
+  }
+
+  // 2) 旧用例 4989：同文档侧边九状态与原生执行判断（排除排队占位与等待用户，明确已读覆盖旧 priority，审批优先未读）
+  assert.equal(typeof changesMod.isSideThreadNativeRunning, "function", "changesModels 须导出 isSideThreadNativeRunning");
+  assert.equal(changesMod.isSideThreadNativeRunning({ id: "side-a", status: { type: "active" } }), true);
+  assert.equal(changesMod.isSideThreadNativeRunning({ id: "side-a", status: { type: "idle" }, queuedMessages: [{ text: "尚未执行" }] }), false);
+  assert.equal(changesMod.isSideThreadNativeRunning({ id: "side-a", status: { type: "pending" } }), false);
+  assert.equal(changesMod.isSideThreadNativeRunning({ id: "side-a", status: { type: "running" } }), true);
+  assert.equal(changesMod.isSideThreadNativeRunning({ id: "side-a", status: { type: "active", activeFlags: ["waitingOnApproval"] } }), false);
+  assert.equal(changesMod.isSideThreadNativeRunning({ id: "side-a", status: "active" }), true);
+  assert.equal(changesMod.isSideThreadNativeRunning({ id: "side-a", status: "active" }, false), false);
+  assert.equal(changesMod.isSideThreadNativeRunning({ id: "side-a", status: "active", sideThreadClosed: true }), false);
+  assert.equal(
+    changesMod.resolveSideThreadStatusBadge({ threadId: "side-a", hasUnreadTurn: false, priority: { attentionState: "unread" } }).state,
+    "idle",
+    "明确的已读状态优先于尚未更新的 priority",
+  );
+  assert.equal(changesMod.resolveSideThreadStatusBadge({ threadId: "side-a", hasUnreadTurn: true }).state, "unread");
+  assert.equal(
+    changesMod.resolveSideThreadStatusBadge({
+      threadId: "side-a",
+      hasUnreadTurn: true,
+      requests: [{ method: "item/commandExecution/requestApproval" }],
+    }).state,
+    "approval",
+  );
+
+  // 3) 旧用例 5214 / 5222 / 5254：文档流 .composer-dock-stage 问答覆盖态忽略队列高度，普通审批动态扣减可见队列高度
+  const prevWin = globalThis.window;
+  try {
+    globalThis.window = { innerHeight: 900, visualViewport: { offsetTop: 0, height: 900 } };
+    const makeDockDom = ({ queueHeight, queueHidden = false, qaOverlap }) => {
+      const styles = new Map();
+      const stageClasses = new Set(["composer-dock-stage", ...(qaOverlap ? ["is-qa-overlap"] : [])]);
+      const queueBox = { height: queueHeight };
+      const queueEl = { hidden: queueHidden, getBoundingClientRect: () => queueBox };
+      const anchorEl = { getBoundingClientRect: () => ({ height: 84 }) };
+      const composerArea = { querySelector: sel => (sel === ".composer-anchor" ? anchorEl : null) };
+      const stage = {
+        classList: { contains: c => stageClasses.has(c), add: c => stageClasses.add(c), remove: c => stageClasses.delete(c) },
+        closest: sel => (sel === ".composer-area" ? composerArea : null),
+        querySelector: sel => (sel === ".composer-context" ? queueEl : null),
+      };
+      const root = {
+        isConnected: true,
+        childElementCount: 1,
+        parentElement: stage,
+        style: { setProperty: (k, v) => styles.set(k, v), removeProperty: k => styles.delete(k) },
+      };
+      return { root, stage, queueEl, queueBox, styles };
+    };
+    const hQa = makeDockDom({ queueHeight: 36, qaOverlap: true });
+    dockH.exports.syncApprovalAreaViewportFit(hQa.root, { containerTop: 0 });
+    assert.equal(hQa.styles.get("--approval-lift"), "0px");
+    assert.equal(hQa.styles.get("--approval-available-height"), "596px");
+
+    const hOrd = makeDockDom({ queueHeight: 60, qaOverlap: false });
+    dockH.exports.syncApprovalAreaViewportFit(hOrd.root, { containerTop: 0 });
+    assert.equal(hOrd.styles.get("--approval-lift"), "0px");
+    assert.equal(hOrd.styles.get("--approval-available-height"), "536px");
+    hOrd.queueEl.hidden = true;
+    dockH.exports.syncApprovalAreaViewportFit(hOrd.root, { containerTop: 0 });
+    assert.equal(hOrd.styles.get("--approval-available-height"), "596px");
+    hOrd.queueEl.hidden = false;
+    hOrd.queueBox.height = 0;
+    dockH.exports.syncApprovalAreaViewportFit(hOrd.root, { containerTop: 0 });
+    assert.equal(hOrd.styles.get("--approval-available-height"), "596px");
+
+    const hDyn = makeDockDom({ queueHeight: 36, qaOverlap: false });
+    dockH.exports.syncApprovalAreaViewportFit(hDyn.root, { containerTop: 0 });
+    assert.equal(hDyn.styles.get("--approval-available-height"), "560px");
+    hDyn.queueBox.height = 177;
+    dockH.exports.syncApprovalAreaViewportFit(hDyn.root, { containerTop: 0 });
+    assert.equal(hDyn.styles.get("--approval-available-height"), "419px");
+    hDyn.stage.classList.add("is-qa-overlap");
+    dockH.exports.syncApprovalAreaViewportFit(hDyn.root, { containerTop: 0 });
+    assert.equal(hDyn.styles.get("--approval-lift"), "0px");
+    assert.equal(hDyn.styles.get("--approval-available-height"), "596px");
+  } finally {
+    globalThis.window = prevWin;
+    dockH.unmount();
   }
 });

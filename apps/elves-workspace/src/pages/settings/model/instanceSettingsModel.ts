@@ -387,11 +387,37 @@ export function validateInstanceSettingsResponse(
       throw new Error("禁用自动升级开关字段无效，请重新读取。");
     }
   }
-  if (section !== "general") {
+  // 按 6072e9be6 恢复（LP-0710）：旧位置 assets/harness/features/settings/instance-settings.js:2416-2449
+  if (section === "general" && raw.models != null) {
+    if (
+      !Array.isArray(raw.models) ||
+      raw.models.some(
+        model =>
+          !isPlainRecord(model) ||
+          typeof model.model !== "string" ||
+          (model.hiddenByInstance != null && typeof model.hiddenByInstance !== "boolean") ||
+          (model.displayName != null && typeof model.displayName !== "string") ||
+          (model.supportedReasoningEfforts != null &&
+            (!Array.isArray(model.supportedReasoningEfforts) ||
+              model.supportedReasoningEfforts.some(effort => !isPlainRecord(effort) || typeof effort.reasoningEffort !== "string"))),
+      ) ||
+      (raw.backend === "codex" && typeof values.ultraReasoningEnabled !== "boolean")
+    ) {
+      throw new Error("实例模型设置字段不完整，请重新读取。");
+    }
+  } else if (section !== "general") {
     const inv = raw.inventory;
     if (
       !isPlainRecord(inv) ||
       !Array.isArray(inv.data) ||
+      inv.data.some(
+        row =>
+          !isPlainRecord(row) ||
+          typeof (row.name || row.id || row.path) !== "string" ||
+          (row.canToggle === true && typeof row.id !== "string") ||
+          (row.enabled != null && typeof row.enabled !== "boolean") ||
+          (row.defaultEnabled != null && typeof row.defaultEnabled !== "boolean"),
+      ) ||
       (section === "hooks" && (!Object.prototype.hasOwnProperty.call(inv, "enabled") || (inv.enabled !== null && typeof inv.enabled !== "boolean")))
     ) {
       throw new Error("实例扩展列表字段不完整，请重新读取。");

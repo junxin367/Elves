@@ -1,7 +1,7 @@
 import { Button, Icon } from "@elves/ui";
 import { SecretActionInput } from "./SecretActionInput";
-import { type RemoteAccessCredentialsResponse, type RemoteAccessDevice, formatRemoteDateTime, validateAccessKey } from "./remoteAccessModel";
-import { REMOTE_FIELD_ERROR_CLASS, REMOTE_FIELD_HINT_CLASS, REMOTE_FIELD_LABEL_CLASS, REMOTE_SECTION_CLASS } from "./remoteAccessStyles";
+import { type RemoteAccessCredentialsResponse, type RemoteAccessDevice, formatRemoteDateTime } from "./remoteAccessModel";
+import { REMOTE_FIELD_HINT_CLASS, REMOTE_FIELD_LABEL_CLASS, REMOTE_SECTION_CLASS } from "./remoteAccessStyles";
 
 export interface AuthorizedDevicesCardProps {
   credentials: RemoteAccessCredentialsResponse | null;
@@ -44,9 +44,9 @@ export function AuthorizedDevicesCard({
   onRequestRevokeDevice,
 }: AuthorizedDevicesCardProps) {
   const oneYearLater = Date.now() + ONE_YEAR_MS;
-  // 对 keyValue.trim() 统一校验，允许用户粘贴带前后空白/换行的合法访问密钥并启用保存按钮。
+  // 按 6072e9be6 恢复（LP-0661）：旧位置 assets/harness/features/remote-access.js:852,1252-1257,1575
+  // 对 keyValue.trim() 判定非空启用「保存」，输入期不因格式校验提前禁用按钮或显示行内红错，点击保存后由保存流程校验并弹 Toast 提示。
   const trimmedKey = keyValue.trim();
-  const keyValidationError = keyDirty && trimmedKey.length > 0 ? validateAccessKey(trimmedKey) : null;
 
   const keyPlaceholder = credentials?.accessKeyConfigured
     ? credentials.key
@@ -87,7 +87,6 @@ export function AuthorizedDevicesCard({
             maxLength={64}
             value={keyValue}
             placeholder={keyPlaceholder}
-            invalid={Boolean(keyValidationError)}
             disabled={busy}
             visible={keyVisible}
             onVisibleChange={onKeyVisibleChange}
@@ -108,7 +107,7 @@ export function AuthorizedDevicesCard({
             variant="primary"
             size="md"
             loading={activeAction === "saveKey"}
-            disabled={busy || !keyDirty || !trimmedKey || Boolean(keyValidationError)}
+            disabled={busy || !keyDirty || !trimmedKey}
             aria-label="保存访问密钥"
             onClick={onRequestSaveKey}
           >
@@ -116,9 +115,7 @@ export function AuthorizedDevicesCard({
           </Button>
         </div>
 
-        <p className={keyValidationError ? REMOTE_FIELD_ERROR_CLASS : REMOTE_FIELD_HINT_CLASS}>
-          {keyValidationError ?? "8–64 位非空格 ASCII 字符；保存后以明文存于本机。"}
-        </p>
+        <p className={REMOTE_FIELD_HINT_CLASS}>8–64 位非空格 ASCII 字符；保存后以明文存于本机。</p>
       </div>
 
       {/* 按 v0.1.3 基线还原（UIP-0059）：.remote-access-devices 容器仅 margin-top 16px、border-top 0px none；空态采用 .remote-access-hint 样式，1px solid var(--line) 顶线仅画在每条 .remote-access-device 设备行且 <640px 保持不折行 */}

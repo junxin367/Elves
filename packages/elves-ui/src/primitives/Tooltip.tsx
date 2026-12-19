@@ -1,6 +1,19 @@
 import { Popover as BasePopover } from "@base-ui/react/popover";
 import { Tooltip as BaseTooltip } from "@base-ui/react/tooltip";
-import { type MouseEvent, type ReactElement, type ReactNode, cloneElement, isValidElement, useEffect, useId, useRef, useState } from "react";
+import {
+  type FocusEvent,
+  type MouseEvent,
+  type PointerEvent as ReactPointerEvent,
+  type ReactElement,
+  type ReactNode,
+  cloneElement,
+  isValidElement,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { cn } from "../lib/cn";
 import { useOverlayRegistration, useOverlayZIndex } from "./OverlayLayerContext";
 
@@ -86,6 +99,57 @@ function isRectOutsideViewport(rect: DOMRect): boolean {
   const right = left + (view?.width ?? window.innerWidth);
   const bottom = top + (view?.height ?? window.innerHeight);
   return rect.width <= 0 || rect.height <= 0 || rect.top >= bottom || rect.bottom <= top || rect.left >= right || rect.right <= left;
+}
+
+// 按 6072e9be6 恢复（LP-0210）：旧位置 assets/harness/ui/tooltip.js:42-69；
+// 固定气泡随滚动和布局更新保留重定位，仅当原触发器隐藏/卸载或离开消息滚动区与 visualViewport 交集时才关闭。
+function isPinAnchorVisible(trigger: HTMLElement | null): boolean {
+  if (!trigger || !trigger.isConnected || trigger.closest("[hidden],[inert]")) return false;
+  if (typeof window === "undefined") return true;
+  const anchor = trigger.getBoundingClientRect();
+  const view = window.visualViewport;
+  const left = view?.offsetLeft ?? 0;
+  const top = view?.offsetTop ?? 0;
+  const right = left + (view?.width ?? window.innerWidth);
+  const bottom = top + (view?.height ?? window.innerHeight);
+  const messages = trigger.closest("#messages,.messages")?.getBoundingClientRect();
+  return !(
+    anchor.width <= 0 ||
+    anchor.height <= 0 ||
+    anchor.top >= Math.min(bottom, messages?.bottom ?? bottom) ||
+    anchor.bottom <= Math.max(top, messages?.top ?? top) ||
+    anchor.left >= Math.min(right, messages ? messages.left + messages.width : right) ||
+    anchor.left + anchor.width <= Math.max(left, messages?.left ?? left)
+  );
+}
+
+// 按 6072e9be6 恢复（LP-0210 / LP-0369）：旧位置 assets/harness/ui/tooltip.js:272-276；
+// 已展开固定详情（pinOnClick）期间，鼠标经过页面上其他普通悬停提示不得抢占打开，关闭后恢复。
+const activePinnedTooltipIds = new Set<string>();
+
+export function registerPinnedTooltipId(pinId: string): () => void {
+  if (!pinId) return () => {};
+  activePinnedTooltipIds.add(pinId);
+  return () => {
+    activePinnedTooltipIds.delete(pinId);
+  };
+}
+
+export function canOpenHoverTooltip(pinId?: string): boolean {
+  if (activePinnedTooltipIds.size === 0) return true;
+  return Boolean(pinId && activePinnedTooltipIds.has(pinId));
+}
+
+// 按 6072e9be6 恢复（LP-0210）：旧位置 assets/harness/ui/tooltip.js:418-423；
+// 非统计侧边悬停以鼠标悬停点为锚（上方 6px、居中），触屏或主会话仍以触发元素为锚。
+export function resolveSideTooltipPoint(
+  event: { readonly pointerType?: string; readonly clientX?: number; readonly clientY?: number },
+  trigger: { readonly closest?: (selector: string) => unknown } | null | undefined,
+): { readonly x: number; readonly y: number } | null {
+  if (event.pointerType !== "mouse" || typeof event.clientX !== "number" || typeof event.clientY !== "number") return null;
+  if (!Number.isFinite(event.clientX) || !Number.isFinite(event.clientY)) return null;
+  if (!trigger?.closest?.(".conversation-pane--side, .workspace.related-session-view:not(.related-session-readonly)")) return null;
+  return { x: event.clientX, y: event.clientY };
 }
 
 interface ClickPinnedTooltipProps {
@@ -238,6 +302,63 @@ function ClickPinnedTooltip({
   );
 }
 
+/**
+ * 按 6072e9be6 恢复（LP-0210）：旧位置 assets/harness/ui/tooltip.js:42-69,225-228,324-386；
+ * 管理 pinOnClick 固定提示的外部点击、Esc 拦截传播、滚动/视口可见性检查与隐藏/卸载关闭，不因 window.blur 关闭。
+ */
+function usePinnedTooltipLifecycle(pinned: boolean, pinId: string, triggerRef: { readonly current: HTMLElement | null }, onDismiss: () => void) {
+  const onDismissRef = useRef(onDismiss);
+  onDismissRef.current = onDismiss;
+  useEffect(() => {
+    if (!pinned || typeof document === "undefined") return;
+    const dismiss = () => onDismissRef.current();
+    const checkPinnedVisibility = () => {
+      const trigger = triggerRef.current ?? (document.querySelector(`[data-tooltip-pin-trigger="${pinId}"]`) as HTMLElement | null);
+      if (!isPinAnchorVisible(trigger)) dismiss();
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.isComposing) {
+        // 先收起已点击展开的详情，不让同一次 Esc 退出侧边会话。
+        dismiss();
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.closest?.(`[data-tooltip-pin-id="${pinId}"]`) || target?.closest?.(`[data-tooltip-pin-trigger="${pinId}"]`)) return;
+      dismiss();
+    };
+    const onScroll = (event: Event) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.closest?.(`[data-tooltip-pin-id="${pinId}"]`)) return;
+      checkPinnedVisibility();
+    };
+    const observer =
+      typeof MutationObserver === "function"
+        ? new MutationObserver(() => {
+            checkPinnedVisibility();
+          })
+        : null;
+    observer?.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["hidden", "inert", "disabled"] });
+    document.addEventListener("keydown", onKeyDown, true);
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", checkPinnedVisibility);
+    window.visualViewport?.addEventListener("resize", checkPinnedVisibility);
+    window.visualViewport?.addEventListener("scroll", checkPinnedVisibility);
+    return () => {
+      observer?.disconnect();
+      document.removeEventListener("keydown", onKeyDown, true);
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", checkPinnedVisibility);
+      window.visualViewport?.removeEventListener("resize", checkPinnedVisibility);
+      window.visualViewport?.removeEventListener("scroll", checkPinnedVisibility);
+    };
+  }, [pinId, pinned, triggerRef]);
+}
+
 /*
  * 用户要求 hover 信息跟随主题配色；浏览器原生 title 无法应用网页主题，编辑区及关联菜单改用可访问的普通提示层。
  * 全部会话事件行（压缩、目标已完成、切换模型等）统一复用同一提示层并支持点击固定（pinOnClick）；
@@ -267,44 +388,81 @@ export function Tooltip({
   const [pinned, setPinned] = useState(false);
   const pinnedRef = useRef(false);
   const [hoverOpen, setHoverOpen] = useState(Boolean(defaultOpen));
+  const hoverOpenRef = useRef(Boolean(defaultOpen));
+  const [sideHoverPoint, setSideHoverPoint] = useState<{ readonly x: number; readonly y: number } | null>(null);
+  const triggerRef = useRef<HTMLElement | null>(null);
+  const popupRef = useRef<HTMLDivElement | null>(null);
+  const onOpenChangeRef = useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
+
+  const dismissPinnedState = () => {
+    pinnedRef.current = false;
+    hoverOpenRef.current = false;
+    setPinned(false);
+    setHoverOpen(false);
+    setSideHoverPoint(null);
+    onOpenChangeRef.current?.(false);
+  };
+
+  // 按 6072e9be6 恢复（LP-0210）：旧位置 assets/harness/ui/tooltip.js:344-349,434；
+  // 将 pinOnClick 固定提示接入全局浮层栈，确保在设置页或侧边会话中按 Escape 先收起固定提示、不穿透退出外层页面。
+  useOverlayRegistration(
+    pinned,
+    reason => {
+      if (reason === "escape" || reason === "outside") {
+        dismissPinnedState();
+        return true;
+      }
+      return false;
+    },
+    {
+      kind: "popover",
+      containsNode: node => Boolean(popupRef.current?.contains(node) || triggerRef.current?.contains(node)),
+    },
+  );
 
   useEffect(() => {
-    if (!pinned || typeof document === "undefined") return;
-    const dismissPinned = () => {
-      pinnedRef.current = false;
-      setPinned(false);
+    hoverOpenRef.current = hoverOpen;
+  }, [hoverOpen]);
+
+  // 按 6072e9be6 恢复（LP-0210）：旧位置 assets/harness/ui/tooltip.js:381-384；普通悬停气泡在窗口失焦时自动关闭，固定气泡不关闭。
+  useEffect(() => {
+    if (!hoverOpen || pinned || open !== undefined || typeof window === "undefined") return;
+    const onWindowBlur = () => {
+      if (pinnedRef.current) return;
+      hoverOpenRef.current = false;
       setHoverOpen(false);
-      onOpenChange?.(false);
+      setSideHoverPoint(null);
+      onOpenChangeRef.current?.(false);
     };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !event.isComposing) {
-        dismissPinned();
-      }
+    window.addEventListener("blur", onWindowBlur);
+    return () => window.removeEventListener("blur", onWindowBlur);
+  }, [hoverOpen, open, pinned]);
+
+  usePinnedTooltipLifecycle(pinned, pinId, triggerRef, dismissPinnedState);
+
+  useEffect(() => {
+    if (!pinned) return;
+    return registerPinnedTooltipId(pinId);
+  }, [pinId, pinned]);
+
+  const sideVirtualAnchor = useMemo(() => {
+    if (!sideHoverPoint || pinned) return undefined;
+    const { x, y } = sideHoverPoint;
+    return {
+      getBoundingClientRect: () => ({
+        x,
+        y,
+        left: x,
+        top: y,
+        right: x,
+        bottom: y,
+        width: 0,
+        height: 0,
+        toJSON: () => ({}),
+      }),
     };
-    // 按 v0.1.3 基线还原（UIP-0282 手机连带 / ui/tooltip.js:464-495）：点按固定后点击触发器自身由 click 切换，点击气泡外部、滚动页面或窗口失焦立即收起。
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target as HTMLElement | null;
-      if (target?.closest?.(`[data-tooltip-pin-id="${pinId}"]`) || target?.closest?.(`[data-tooltip-pin-trigger="${pinId}"]`)) return;
-      dismissPinned();
-    };
-    const onScroll = (event: Event) => {
-      const target = event.target as HTMLElement | null;
-      if (target?.closest?.(`[data-tooltip-pin-id="${pinId}"]`)) return;
-      dismissPinned();
-    };
-    document.addEventListener("keydown", onKeyDown, true);
-    document.addEventListener("pointerdown", onPointerDown, true);
-    document.addEventListener("scroll", onScroll, true);
-    window.addEventListener("resize", dismissPinned);
-    window.addEventListener("blur", dismissPinned);
-    return () => {
-      document.removeEventListener("keydown", onKeyDown, true);
-      document.removeEventListener("pointerdown", onPointerDown, true);
-      document.removeEventListener("scroll", onScroll, true);
-      window.removeEventListener("resize", dismissPinned);
-      window.removeEventListener("blur", dismissPinned);
-    };
-  }, [onOpenChange, pinId, pinned]);
+  }, [pinned, sideHoverPoint]);
 
   const hasContent = content !== null && content !== undefined && content !== "";
   if (disabled || !hasContent) {
@@ -332,12 +490,15 @@ export function Tooltip({
   const effectiveDelay = normalizeTooltipDelay(delay);
   const allowPointerInteraction = Boolean(interactive || hoverable || pinned);
   const effectiveCloseDelay = closeDelay ?? (interactive && hoverable ? TOOLTIP_HOVER_BRIDGE_DELAY_MS : 0);
-  const resolvedAlign = align ?? "center";
-  const effectiveOpen = open !== undefined ? open : pinOnClick ? hoverOpen || pinned : undefined;
+  const resolvedAlign = sideVirtualAnchor ? "center" : (align ?? "center");
+  const effectiveOpen = open !== undefined ? open : pinOnClick ? hoverOpen || pinned : hoverOpen;
 
   const handleOpenChange: BaseTooltip.Root.Props["onOpenChange"] = nextOpen => {
     if (pinOnClick && pinnedRef.current && !nextOpen) return;
-    if (pinOnClick) setHoverOpen(nextOpen);
+    if (nextOpen && !pinnedRef.current && !canOpenHoverTooltip(pinId)) return;
+    hoverOpenRef.current = nextOpen;
+    setHoverOpen(nextOpen);
+    if (!nextOpen) setSideHoverPoint(null);
     onOpenChange?.(nextOpen);
   };
 
@@ -345,6 +506,8 @@ export function Tooltip({
     if (!pinOnClick) return;
     const nextPinned = !pinnedRef.current;
     pinnedRef.current = nextPinned;
+    hoverOpenRef.current = nextPinned;
+    setSideHoverPoint(null);
     setPinned(nextPinned);
     setHoverOpen(nextPinned);
     onOpenChange?.(nextPinned);
@@ -355,29 +518,61 @@ export function Tooltip({
   };
 
   const rawElement = isValidElement(children) ? (children as ReactElement<Record<string, unknown>>) : undefined;
+  const handleTriggerPointerEnter = (event: ReactPointerEvent<HTMLElement>) => {
+    if (!pinnedRef.current) {
+      setSideHoverPoint(resolveSideTooltipPoint(event, event.currentTarget));
+    }
+    const existing = rawElement?.props?.onPointerEnter as ((e: ReactPointerEvent<HTMLElement>) => void) | undefined;
+    existing?.(event);
+  };
+  const handleTriggerPointerMove = (event: ReactPointerEvent<HTMLElement>) => {
+    // 300ms 等待期间采用最后悬停点；弹出后保留原位置避免小幅移动引起气泡抖动。
+    if (!pinnedRef.current && !hoverOpenRef.current) {
+      const pt = resolveSideTooltipPoint(event, event.currentTarget);
+      if (pt) setSideHoverPoint(pt);
+    }
+    const existing = rawElement?.props?.onPointerMove as ((e: ReactPointerEvent<HTMLElement>) => void) | undefined;
+    existing?.(event);
+  };
+  const handleTriggerFocus = (event: FocusEvent<HTMLElement>) => {
+    setSideHoverPoint(null);
+    const existing = rawElement?.props?.onFocus as ((e: FocusEvent<HTMLElement>) => void) | undefined;
+    existing?.(event);
+  };
+
   const triggerElement = rawElement
-    ? pinOnClick
-      ? cloneElement(rawElement, {
-          onClick: handleTriggerClick,
-          "aria-expanded": pinned ? "true" : "false",
-          "data-tooltip-pin-trigger": pinId,
-        })
-      : rawElement
+    ? cloneElement(rawElement, {
+        onPointerEnter: handleTriggerPointerEnter,
+        onPointerMove: handleTriggerPointerMove,
+        onFocus: handleTriggerFocus,
+        ...(pinOnClick
+          ? {
+              onClick: handleTriggerClick,
+              "aria-expanded": pinned ? "true" : "false",
+              "data-tooltip-pin-trigger": pinId,
+            }
+          : {}),
+      })
     : undefined;
 
   const pinnedAsDialog = pinned && Boolean(ariaLabel);
 
   return (
-    <BaseTooltip.Root
-      open={effectiveOpen}
-      defaultOpen={pinOnClick ? undefined : defaultOpen}
-      onOpenChange={handleOpenChange}
-      disableHoverablePopup={!allowPointerInteraction}
-    >
+    <BaseTooltip.Root open={effectiveOpen} defaultOpen={undefined} onOpenChange={handleOpenChange} disableHoverablePopup={!allowPointerInteraction}>
       {triggerElement ? (
-        <BaseTooltip.Trigger delay={effectiveDelay} closeDelay={effectiveCloseDelay} render={triggerElement} />
+        <BaseTooltip.Trigger
+          ref={(node: HTMLElement | null) => {
+            triggerRef.current = node;
+          }}
+          delay={effectiveDelay}
+          closeDelay={effectiveCloseDelay}
+          render={triggerElement}
+        />
       ) : (
         <BaseTooltip.Trigger
+          ref={(node: HTMLElement | null) => {
+            triggerRef.current = node;
+          }}
           delay={effectiveDelay}
           closeDelay={effectiveCloseDelay}
           render={
@@ -385,6 +580,9 @@ export function Tooltip({
               tabIndex={0}
               className="inline-flex items-center"
               data-tooltip-pin-trigger={pinOnClick ? pinId : undefined}
+              onPointerEnter={handleTriggerPointerEnter}
+              onPointerMove={handleTriggerPointerMove}
+              onFocus={handleTriggerFocus}
               onClick={pinOnClick ? handleTriggerClick : undefined}
             />
           }
@@ -393,9 +591,17 @@ export function Tooltip({
         </BaseTooltip.Trigger>
       )}
       <BaseTooltip.Portal>
-        <BaseTooltip.Positioner side={side} align={resolvedAlign} sideOffset={sideOffset} collisionPadding={8} className={overlayZ.tooltip}>
+        <BaseTooltip.Positioner
+          anchor={sideVirtualAnchor}
+          side={side}
+          align={resolvedAlign}
+          sideOffset={sideVirtualAnchor ? 6 : sideOffset}
+          collisionPadding={8}
+          className={overlayZ.tooltip}
+        >
           {/* 按 v0.1.3 基线还原（UIP-0282 / UIP-0288，style.css:1313,4573）：最大宽度 min(310px, calc(100vw - 16px))，普通悬停保持 pointer-events: none。 */}
           <BaseTooltip.Popup
+            ref={popupRef}
             data-tooltip-pinned={pinned ? "true" : undefined}
             data-tooltip-pin-id={pinned ? pinId : undefined}
             data-tooltip-interactive={interactive || hoverable ? "true" : undefined}

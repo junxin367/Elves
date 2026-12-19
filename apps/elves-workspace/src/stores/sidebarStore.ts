@@ -10,6 +10,7 @@
 // - `protocol/sidebar/search-auto-close.ts`（SIDEBAR_SEARCH_AUTO_CLOSE_DELAY_MS）
 
 import { create, type StoreApi, type UseBoundStore } from "zustand";
+import { createSidebarPreferenceStore } from "../../../../assets/harness/recovery-store.js";
 import {
   parseRestoredThreadDeletionRecords as protocolParseRestoredThreadDeletionRecords,
   threadDeletionKey as protocolThreadDeletionKey,
@@ -39,6 +40,7 @@ import {
   clientUnreadThreadCount as protocolClientUnreadThreadCount,
   isMainSidebarThreadItem as protocolIsMainSidebarThreadItem,
   manualUnreadHoldKey as protocolManualUnreadHoldKey,
+  sidebarActiveQueueFromSnapshot as protocolSidebarActiveQueueFromSnapshot,
   sidebarRecentDateGroups as protocolSidebarRecentDateGroups,
 } from "../protocol/sidebar/list-state";
 import { SIDEBAR_SEARCH_AUTO_CLOSE_DELAY_MS } from "../protocol/sidebar/search-auto-close";
@@ -268,7 +270,9 @@ export interface PriorityClearableSnapshot {
   readonly recentPriorityClearableIds?: readonly string[];
   readonly recentPriorityClearableComplete?: boolean;
   readonly complete?: boolean;
+  readonly statusAuthoritative?: boolean;
   readonly sideThreadsComplete?: boolean;
+  readonly sideThreadParents?: Readonly<Record<string, string>>;
   readonly recent?: readonly SidebarThreadEntry[];
   readonly pinnedThreads?: readonly SidebarThreadEntry[];
 }
@@ -729,12 +733,22 @@ export interface SidebarStoreState {
   recentPriorityIds: ReadonlyArray<string>;
   recentPriorityClearableIds: ReadonlyArray<string>;
   recentPriorityClearableComplete: boolean;
+  // 按 6072e9be6 恢复（LP-0035 / LP-0080）：旧位置 assets/harness/features/sidebar/list.js:1879-1896；
+  // 暴露冷启动展示缓存状态（statusAuthoritative）与目录完整性（complete），供 WorkspaceSidebar 透传只读投影与隐藏展示缓存清除按钮。
+  sidebarStatusAuthoritative: boolean;
+  sidebarComplete: boolean;
+  // 按 6072e9be6 恢复（LP-0080）：旧位置 assets/harness/features/sidebar/list-state.js:591-612；
+  // 维护侧边会话到父会话的映射以实时聚合 sideThreadAttention.activeQueue。
+  sideThreadParents: Readonly<Record<string, string>>;
   priorityEpoch: string | null;
   priorityRevision: number | null;
   priorityClearingScope: string | null;
   priorityStatusOrder: PriorityStatusOrderRecord | null;
   priorityDemotionState: PriorityDemotionState;
   priorityRefreshSuppressions: Readonly<Record<string, number>>;
+  /** 按 6072e9be6 恢复（LP-0740）：旧位置 assets/harness/features/sidebar/list.js:1919-1928；状态优先正式下沉且缺服务端清除资格时的后台补拉信号 */
+  priorityDemotionRefreshSeq: number;
+  lastDemotionRefreshIds: ReadonlyArray<string>;
 
   /* ---- 会话删除事务状态机 ---- */
   deletions: Readonly<Record<string, ThreadDeletionRecord>>;
@@ -755,12 +769,19 @@ export interface SidebarStoreState {
 
   /* ---- Actions: 作用域与视图偏好 ---- */
   setScope: (scope: string) => void;
+  restoreLocalPreferences: (scopeOverride?: string) => SharedSidebarPreferences;
+  persistLocalPreferences: (patch: Partial<SharedSidebarPreferences> & Readonly<Record<string, unknown>>, scopeOverride?: string) => SharedSidebarPreferences;
+  ownsPreferenceStorageEvent: (event: { readonly key?: string | null }, scopeOverride?: string | null) => boolean;
+  handleSidebarPreferenceStorageEvent: (event: { readonly key?: string | null; readonly newValue?: string | null }) => boolean;
   syncSharedPreferences: (params: {
     readonly scope: string;
     readonly epoch?: string;
     readonly ready?: boolean;
     readonly error?: string | null;
     readonly sidebar?: SharedSidebarPreferences | null;
+    /** 按 6072e9be6 恢复（LP-0733）：同步共享设置中的 sessionFilter 偏好至 sidebarStore。 */
+    readonly sessionFilter?: InstanceFilterValue | string | null;
+    readonly instances?: readonly WorkspaceInstanceSummary[];
   }) => void;
   setViewMode: (mode: SidebarViewMode) => void;
   toggleViewMode: () => SidebarViewMode;
@@ -774,7 +795,7 @@ export interface SidebarStoreState {
   clearPendingShowPinned: (token: number) => void;
 
   /* ---- Actions: 搜索、筛选、折叠与分页 ---- */
-  setInstanceFilter: (filter: InstanceFilterValue) => void;
+  setInstanceFilter: (filter: InstanceFilterValue | string, instances?: readonly WorkspaceInstanceSummary[]) => void;
   setSearchOpen: (open: boolean) => void;
   setSearchQuery: (query: string) => void;
   closeSearchIfEmpty: () => boolean;
@@ -791,6 +812,10 @@ export interface SidebarStoreState {
 
   /* ---- Actions: 优先事项与状态优先下沉保护 ---- */
   syncPrioritySnapshot: (snapshot: PriorityClearableSnapshot, freshReturnedIds?: ReadonlySet<string> | null) => void;
+  syncSideActiveQueue: (
+    threadId: string,
+    snapshot: unknown,
+  ) => { readonly hasActiveQueue: boolean; readonly parentThreadId: string | null; readonly parentHasActiveQueue: boolean };
   setPriorityClearingScope: (scope: string | null) => void;
   applyPriorityClearResult: (
     result: PriorityClearReceiptResult,
@@ -798,13 +823,27 @@ export interface SidebarStoreState {
   ) => { readonly applied: boolean; readonly needsBackgroundRefresh: boolean };
   removeFromPriorityLocally: (threadIds: readonly string[]) => void;
   registerPriorityRefreshSuppression: (key: string, ttlMs?: number) => void;
+  clearPriorityRefreshSuppression: (key: string) => void;
   isPriorityRefreshSuppressed: (key: string) => boolean;
+  /**
+   * 浏览器多标签页/多窗口共享同一授权 scope 时，监听其他页对状态优先序的写入或清空：
+   * 严格只做只读投影重绘，绝不在 storage 回调中回写或删写 localStorage，杜绝跨页乒乓循环与陈旧快照覆写新序。（LP-0190 按 6072e9be6 恢复）
+   */
+  handlePriorityOrderStorageEvent: (
+    event: { readonly key?: string | null; readonly newValue?: string | null },
+    options?: { readonly documentHidden?: boolean },
+  ) => "ignored" | "deferred" | "cleared" | "projected";
   evaluatePriorityStatusOrder: (params: {
     readonly baseIds: readonly string[];
     readonly pendingById: ReadonlyMap<string, boolean>;
     readonly focusedThreadId?: string | null;
     readonly hasUnsentDraft?: (threadId: string) => boolean;
     readonly readOnlyProjection?: boolean;
+    readonly complete?: boolean;
+    readonly statusAuthoritative?: boolean;
+    readonly hasUnverified?: boolean;
+    /** 按 6072e9be6 恢复（LP-0740）：离线或页面隐藏时为 false，禁止在未补拉时提前清除 deferredReadRefreshIds */
+    readonly canRefreshClearable?: boolean;
     readonly onDemotionSettled?: (demotedIds: readonly string[]) => void;
   }) => {
     readonly order: readonly string[];
@@ -812,6 +851,7 @@ export interface SidebarStoreState {
     readonly demotedIds: ReadonlySet<string>;
     readonly protectedIds: ReadonlySet<string>;
   };
+  requestPriorityDemotionRefresh: (demotedIds: readonly string[]) => void;
   setPriorityHovering: (hovering: boolean, pointerType?: string) => void;
   setSidebarPressing: (pressing: boolean) => void;
   setSidebarPopupOpen: (open: boolean) => void;
@@ -899,14 +939,56 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
 
   const getLocalStorage = () => resolveBrowserStorage("localStorage", options.localStorage);
   const getSessionStorage = () => resolveBrowserStorage("sessionStorage", options.sessionStorage);
+  // 按 6072e9be6 恢复（LP-0310）：旧位置 assets/harness/recovery-store.js:5-44；
+  // 复用 SidebarPreferenceStore 执行按授权 scope 隔离的本地持久化、未知字段/损坏 JSON/未来版本过滤、空 scope 校验与 storage 事件匹配。
+  const getPreferenceStore = () => {
+    const storage = getLocalStorage();
+    return (
+      createSidebarPreferenceStore as unknown as (opts?: { readonly storage?: StorageLike | null; readonly prefix?: string }) => {
+        readonly read: (scope: string) => SharedSidebarPreferences;
+        readonly write: (scope: string, patch: Readonly<Record<string, unknown>>) => SharedSidebarPreferences;
+        readonly ownsStorageEvent: (scope: string | null | undefined, event: { readonly key?: string | null }) => boolean;
+      }
+    )({ storage });
+  };
+  const buildLocalPreferencePatch = (prefs: SharedSidebarPreferences, current: SidebarStoreState): Partial<SidebarStoreState> | null => {
+    if (!prefs || Object.keys(prefs).length === 0) return null;
+    const patch: {
+      viewMode?: SidebarViewMode;
+      chatsSort?: SidebarSortOrder;
+      projectsSort?: SidebarSortOrder;
+      pinnedSort?: SidebarSortOrder;
+      showPinned?: boolean;
+      prioritySort?: PrioritySortMode;
+    } = {};
+    if (prefs.mode === "project" || prefs.mode === "list") {
+      patch.viewMode = fromSharedSidebarMode(prefs.mode, current.viewMode);
+    }
+    if (prefs.chats === "manual" || prefs.chats === "updated_at") patch.chatsSort = prefs.chats;
+    if (prefs.projects === "manual" || prefs.projects === "updated_at") patch.projectsSort = prefs.projects;
+    if (prefs.pinned === "manual" || prefs.pinned === "updated_at") patch.pinnedSort = prefs.pinned;
+    // 用户要求最近视图可勾选显示“置顶”分组；仅保存本客户端选择，不改变会话实际置顶状态。（LP-0310 按 6072e9be6 恢复）
+    if (typeof prefs.showPinned === "boolean") patch.showPinned = prefs.showPinned;
+    // 用户要求最近会话“优先事项”支持在“加入顺序”（default）与“状态优先”（status）之间互斥切换。（LP-0310 按 6072e9be6 恢复）
+    if (prefs.prioritySort === "default" || prefs.prioritySort === "status") patch.prioritySort = prefs.prioritySort;
+    return Object.keys(patch).length > 0 ? patch : null;
+  };
 
   // 运行时定时器句柄表（独立于 Zustand 不可变状态快照，避免不可序列化对象进入 state）
   const demotionTimers = new Map<string, unknown>();
   let popupRecheckTimer: unknown = null;
   const readSuppressionTimers = new Map<string, unknown>();
   let readSuppressionTokenSeq = 0;
+  // 按 6072e9be6 恢复（LP-0326）：旧位置 assets/harness/features/sidebar/actions.js:329
+  // token 永不归零，避免切 epoch 或授权 A -> B -> A 切回后旧周期迟到请求误清当前在途目标。
+  let prioritySortTokenSeq = 0;
+  let showPinnedTokenSeq = 0;
+  let prioritySnapshotReadOnly = false;
+  const sideActiveQueues = new Map<string, boolean>();
   const deletionPollTimers = new Map<string, unknown>();
   let observedPriorityStorageRaw: string | null = null;
+  let deferredPressPriorityInput: Parameters<SidebarStoreState["evaluatePriorityStatusOrder"]>[0] | null = null;
+  let deferredPressStorageEvent: { readonly newValue: string | null } | null = null;
   const selectedReconciler = createSelectedThreadReconciler({ now });
 
   const clearDemotionTimers = () => {
@@ -942,19 +1024,35 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
     }
   };
 
-  const persistPriorityStatusOrder = (scope: string, orderRecord: PriorityStatusOrderRecord) => {
+  const readRawPersistedPriorityOrder = (scope: string): { readonly available: boolean; readonly raw: string | null } => {
     const storage = getLocalStorage();
     const key = recentPriorityOrderStorageKey(scope);
-    if (!storage || !key) return;
+    if (!storage || !key) return { available: false, raw: null };
+    try {
+      const raw = storage.getItem(key);
+      return { available: true, raw: typeof raw === "string" ? raw : null };
+    } catch {
+      return { available: false, raw: null };
+    }
+  };
+
+  const persistPriorityStatusOrder = (
+    scope: string,
+    orderRecord: PriorityStatusOrderRecord,
+    observedDiskRaw: string | null,
+  ): { readonly serialized: string; readonly persisted: boolean } => {
+    const storage = getLocalStorage();
+    const key = recentPriorityOrderStorageKey(scope);
+    if (!storage || !key) return { serialized: "", persisted: false };
     const order = orderRecord.order.slice(0, PRIORITY_STATUS_SORT_MAX_IDS);
     const pending = order.filter(id => orderRecord.pending[id] === true);
     const serialized = JSON.stringify({ version: 1, order, pending });
-    if (serialized === observedPriorityStorageRaw) return;
+    if (serialized === observedDiskRaw) return { serialized, persisted: true };
     try {
       storage.setItem(key, serialized);
-      observedPriorityStorageRaw = serialized;
+      return { serialized, persisted: true };
     } catch {
-      // 忽略配额异常并保留原观察值，防止下一帧误判为跨页修改
+      return { serialized, persisted: false };
     }
   };
 
@@ -999,12 +1097,17 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
     recentPriorityIds: [] as ReadonlyArray<string>,
     recentPriorityClearableIds: [] as ReadonlyArray<string>,
     recentPriorityClearableComplete: true,
+    sidebarStatusAuthoritative: true,
+    sidebarComplete: true,
+    sideThreadParents: {} as Readonly<Record<string, string>>,
     priorityEpoch: null as string | null,
     priorityRevision: null as number | null,
     priorityClearingScope: null as string | null,
     priorityStatusOrder: null as PriorityStatusOrderRecord | null,
     priorityDemotionState: createInitialDemotionState(),
     priorityRefreshSuppressions: {} as Readonly<Record<string, number>>,
+    priorityDemotionRefreshSeq: 0,
+    lastDemotionRefreshIds: [] as ReadonlyArray<string>,
 
     deletions: {} as Readonly<Record<string, ThreadDeletionRecord>>,
     deletionCheckingKeys: [] as ReadonlyArray<string>,
@@ -1089,27 +1192,91 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
         clearAllDeletionPollTimers();
         selectedReconciler.reset();
         observedPriorityStorageRaw = null;
-        set(state => ({
-          scope: normalized,
-          expandedProjectLimits: {},
-          collapsedSectionIds: [],
-          readRefreshSuppressions: {},
-          deferredReadRefreshIds: [],
-          priorityRefreshSuppressions: {},
-          priorityStatusOrder: null,
-          priorityDemotionState: { ...createInitialDemotionState(), scope: normalized || null },
-          lastReconcileSignal: null,
-          pendingTargets: {
-            ...state.pendingTargets,
+        prioritySnapshotReadOnly = false;
+        sideActiveQueues.clear();
+        deferredPressPriorityInput = null;
+        deferredPressStorageEvent = null;
+        let restoredLocalPrefs: SharedSidebarPreferences = {};
+        if (normalized && getLocalStorage()) {
+          try {
+            restoredLocalPrefs = getPreferenceStore().read(normalized);
+          } catch {}
+        }
+        set(state => {
+          const localPatch = buildLocalPreferencePatch(restoredLocalPrefs, state);
+          return {
             scope: normalized,
-            prioritySort: null,
-            showPinned: null,
-          },
-          revision: state.revision + 1,
-        }));
+            ...(localPatch ?? {}),
+            sharedPreferencesReady: false,
+            sharedPreferencesError: null,
+            collapsedProjectIds: [],
+            expandedProjectLimits: {},
+            collapsedSectionIds: [],
+            readRefreshSuppressions: {},
+            deferredReadRefreshIds: [],
+            priorityRefreshSuppressions: {},
+            priorityStatusOrder: null,
+            priorityDemotionState: { ...createInitialDemotionState(), scope: normalized || null },
+            lastDemotionRefreshIds: [],
+            lastReconcileSignal: null,
+            pendingTargets: {
+              ...state.pendingTargets,
+              scope: normalized,
+              prioritySort: null,
+              showPinned: null,
+            },
+            revision: state.revision + 1,
+          };
+        });
       },
 
-      syncSharedPreferences: ({ scope, epoch = "", ready = true, error = null, sidebar }) => {
+      // 按 6072e9be6 恢复（LP-0310）：旧位置 assets/harness/recovery-store.js:5-44
+      restoreLocalPreferences: scopeOverride => {
+        const targetScope = scopeOverride !== undefined ? scopeOverride : get().scope;
+        const prefs = getPreferenceStore().read(targetScope);
+        const current = get();
+        const patch = buildLocalPreferencePatch(prefs, current);
+        if (patch) {
+          set(state => ({ ...patch, revision: state.revision + 1 }));
+        }
+        return prefs;
+      },
+
+      persistLocalPreferences: (patch, scopeOverride) => {
+        const targetScope = scopeOverride !== undefined ? scopeOverride : get().scope;
+        const persisted = getPreferenceStore().write(targetScope, patch);
+        const current = get();
+        if (!current.scope || current.scope === targetScope) {
+          const nextPatch = buildLocalPreferencePatch(persisted, current);
+          if (nextPatch) {
+            set(state => ({ ...nextPatch, revision: state.revision + 1 }));
+          }
+        }
+        return persisted;
+      },
+
+      ownsPreferenceStorageEvent: (event, scopeOverride) => {
+        const targetScope = scopeOverride !== undefined ? scopeOverride : get().scope;
+        return getPreferenceStore().ownsStorageEvent(targetScope, event);
+      },
+
+      handleSidebarPreferenceStorageEvent: event => {
+        const currentScope = get().scope;
+        if (!currentScope || !getPreferenceStore().ownsStorageEvent(currentScope, event)) return false;
+        let prefs: SharedSidebarPreferences = {};
+        try {
+          prefs = getPreferenceStore().read(currentScope);
+        } catch {
+          return false;
+        }
+        const patch = buildLocalPreferencePatch(prefs, get());
+        if (patch) {
+          set(state => ({ ...patch, revision: state.revision + 1 }));
+        }
+        return true;
+      },
+
+      syncSharedPreferences: ({ scope, epoch = "", ready = true, error = null, sidebar, sessionFilter, instances }) => {
         const current = get();
         const scopeChanged = scope !== current.scope;
         const epochChanged = epoch !== current.sharedPreferencesEpoch;
@@ -1128,6 +1295,8 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
         const nextShowPinned = typeof sidebar?.showPinned === "boolean" ? sidebar.showPinned : scopeChanged ? false : current.showPinned;
         const nextPrioritySort: PrioritySortMode =
           sidebar?.prioritySort === "status" ? "status" : sidebar?.prioritySort === "default" ? "default" : scopeChanged ? "default" : current.prioritySort;
+        const nextInstanceFilter: InstanceFilterValue =
+          sessionFilter !== undefined ? normalizeInstanceFilter(sessionFilter, instances) : scopeChanged ? "all" : current.instanceFilter;
 
         if (ready && nextPrioritySort !== "status") {
           clearDemotionTimers();
@@ -1152,6 +1321,7 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
                 : state.pinnedSort,
           showPinned: nextShowPinned,
           prioritySort: nextPrioritySort,
+          instanceFilter: nextInstanceFilter,
           ...(ready && nextPrioritySort !== "status"
             ? {
                 priorityStatusOrder: null,
@@ -1212,7 +1382,7 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
         const effectiveCurrent = state.pendingTargets.prioritySort ?? state.prioritySort;
         // 连点同项不发重复写入，在途反向切回则保留最后一次操作
         if (effectiveCurrent === target) return null;
-        const token = state.pendingTargets.prioritySortToken + 1;
+        const token = ++prioritySortTokenSeq;
         set(s => ({
           pendingTargets: {
             ...s.pendingTargets,
@@ -1228,7 +1398,13 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
 
       clearPendingPrioritySort: token => {
         const state = get();
-        if (state.pendingTargets.prioritySortToken !== token) return;
+        if (
+          state.pendingTargets.scope !== state.scope ||
+          state.pendingTargets.epoch !== state.sharedPreferencesEpoch ||
+          state.pendingTargets.prioritySortToken !== token
+        ) {
+          return;
+        }
         set(s => ({
           pendingTargets: { ...s.pendingTargets, prioritySort: null },
           revision: s.revision + 1,
@@ -1238,8 +1414,7 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
       hasPendingPrioritySort: () => get().pendingTargets.prioritySort !== null,
 
       beginPendingShowPinned: target => {
-        const state = get();
-        const token = state.pendingTargets.showPinnedToken + 1;
+        const token = ++showPinnedTokenSeq;
         set(s => ({
           pendingTargets: {
             ...s.pendingTargets,
@@ -1255,15 +1430,21 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
 
       clearPendingShowPinned: token => {
         const state = get();
-        if (state.pendingTargets.showPinnedToken !== token) return;
+        if (
+          state.pendingTargets.scope !== state.scope ||
+          state.pendingTargets.epoch !== state.sharedPreferencesEpoch ||
+          state.pendingTargets.showPinnedToken !== token
+        ) {
+          return;
+        }
         set(s => ({
           pendingTargets: { ...s.pendingTargets, showPinned: null },
           revision: s.revision + 1,
         }));
       },
 
-      setInstanceFilter: filter => {
-        const normalized = normalizeInstanceFilter(filter);
+      setInstanceFilter: (filter, instances) => {
+        const normalized = normalizeInstanceFilter(filter, instances);
         // 对齐 filters.js:74-75：切换实例筛选时重置最近条数与项目内展开上限
         set(state => ({
           instanceFilter: normalized,
@@ -1393,8 +1574,33 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
           recentPriorityClearableIds: state.recentPriorityClearableIds,
           recentPriorityClearableComplete: state.recentPriorityClearableComplete,
         };
-        const mergedClearableIds = preserveClearableIdsOnConcurrentUpdate(prevSnapshot, snapshot, freshReturnedIds);
+        const isDisplayCacheSnapshot = snapshot.statusAuthoritative === false;
+        const mergedClearableIds = isDisplayCacheSnapshot ? [] : preserveClearableIdsOnConcurrentUpdate(prevSnapshot, snapshot, freshReturnedIds);
         const nextPriorityIds = Array.isArray(snapshot.recentPriorityIds) ? [...new Set(snapshot.recentPriorityIds)] : state.recentPriorityIds;
+        // 按 6072e9be6 恢复（LP-0326 / LP-0035 / LP-0080）：旧位置 assets/harness/features/sidebar/list.js:1879-1890
+        // 冷启动缓存、mergeIncompleteSidebar 保留的未核验条目，以及 complete:false 目录尚未补齐的缺项，
+        // 均保持只读投影，防止把未加载或剥离状态的待处理会话误落盘为已消除；展示缓存阶段同时清空可写清除资格。
+        let hasUnverifiedPriority = isDisplayCacheSnapshot;
+        if (!hasUnverifiedPriority && (snapshot.complete === false || snapshot.recent || snapshot.pinnedThreads)) {
+          if (snapshot.complete === false && !snapshot.recent && !snapshot.pinnedThreads) {
+            hasUnverifiedPriority = true;
+          } else {
+            const mergedById = new Map<string, SidebarThreadEntry & { readonly statusUnverified?: boolean }>();
+            for (const item of [...(snapshot.recent ?? []), ...(snapshot.pinnedThreads ?? [])]) {
+              if (item?.id && !mergedById.has(item.id)) {
+                mergedById.set(item.id, item as SidebarThreadEntry & { readonly statusUnverified?: boolean });
+              }
+            }
+            for (const id of nextPriorityIds) {
+              const item = mergedById.get(id);
+              if (item?.statusUnverified === true || (!item && snapshot.complete === false)) {
+                hasUnverifiedPriority = true;
+                break;
+              }
+            }
+          }
+        }
+        prioritySnapshotReadOnly = hasUnverifiedPriority;
         const nextClearableComplete = snapshot.recentPriorityClearableComplete !== false;
         const nextEpoch =
           typeof snapshot.priorityEpoch === "string" && snapshot.priorityEpoch
@@ -1414,15 +1620,42 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
           );
         }
 
+        const nextSideThreadParents =
+          snapshot.sideThreadParents && typeof snapshot.sideThreadParents === "object" ? { ...snapshot.sideThreadParents } : state.sideThreadParents;
+        if (snapshot.sideThreadParents && typeof snapshot.sideThreadParents === "object") {
+          for (const sideId of [...sideActiveQueues.keys()]) {
+            if (!Object.hasOwn(nextSideThreadParents, sideId)) sideActiveQueues.delete(sideId);
+          }
+        }
+
         set(s => ({
           recentPriorityIds: nextPriorityIds,
           recentPriorityClearableIds: mergedClearableIds,
           recentPriorityClearableComplete: nextClearableComplete,
+          sidebarStatusAuthoritative: !isDisplayCacheSnapshot,
+          sidebarComplete: snapshot.complete !== false,
+          sideThreadParents: nextSideThreadParents,
           priorityEpoch: nextEpoch,
           priorityRevision: nextRev,
           deferredReadRefreshIds: nextDeferred,
           revision: s.revision + 1,
         }));
+      },
+
+      // 按 6072e9be6 恢复（LP-0080）：旧位置 assets/harness/features/sidebar/list-state.js:577-612（applySidebarThreadQueue）
+      // 统一委托 sidebarActiveQueueFromSnapshot 计算活跃队列态，并按 sideThreadParents 聚合父会话 sideThreadAttention.activeQueue。
+      syncSideActiveQueue: (threadId, snapshot) => {
+        const hasActiveQueue = Boolean(protocolSidebarActiveQueueFromSnapshot(snapshot));
+        const parents = get().sideThreadParents;
+        const rawParent = typeof threadId === "string" && threadId ? parents[threadId] : undefined;
+        const parentThreadId = typeof rawParent === "string" && rawParent && rawParent !== threadId ? rawParent : null;
+        if (!parentThreadId) {
+          return { hasActiveQueue, parentThreadId: null, parentHasActiveQueue: false };
+        }
+        if (hasActiveQueue) sideActiveQueues.set(threadId, true);
+        else sideActiveQueues.delete(threadId);
+        const parentHasActiveQueue = Object.entries(parents).some(([sideId, ownerId]) => ownerId === parentThreadId && sideActiveQueues.get(sideId) === true);
+        return { hasActiveQueue, parentThreadId, parentHasActiveQueue };
       },
 
       setPriorityClearingScope: scope => {
@@ -1485,13 +1718,77 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
         set(state => ({ priorityRefreshSuppressions: next, revision: state.revision + 1 }));
       },
 
+      // 按 6072e9be6 恢复（LP-0036）：旧位置 assets/harness/features/sidebar/list.js:564,571,615,619；
+      // clearRecentPriority 未生效、作用域切换或请求失败时撤销预先登记的回声抑制键，避免误抑后续广播。
+      clearPriorityRefreshSuppression: key => {
+        if (!key || !Object.hasOwn(get().priorityRefreshSuppressions, key)) return;
+        const next = { ...get().priorityRefreshSuppressions };
+        delete next[key];
+        set(state => ({ priorityRefreshSuppressions: next, revision: state.revision + 1 }));
+      },
+
       isPriorityRefreshSuppressed: key => {
         if (!key) return false;
         const exp = get().priorityRefreshSuppressions[key];
         return typeof exp === "number" && exp >= now();
       },
 
-      evaluatePriorityStatusOrder: ({ baseIds, pendingById, focusedThreadId = null, hasUnsentDraft, readOnlyProjection = false, onDemotionSettled }) => {
+      // 浏览器多标签页/多窗口共享同一授权 scope 时，监听其他页对状态优先序的写入或清空：
+      // 严格只做只读投影重绘，绝不在 storage 回调中回写或删写 localStorage，杜绝跨页乒乓循环与陈旧快照覆写新序。（LP-0190 按 6072e9be6 恢复）
+      handlePriorityOrderStorageEvent: (event, opts = {}) => {
+        const state = get();
+        const scope = state.scope;
+        const key = recentPriorityOrderStorageKey(scope);
+        const eventKey = event?.key ?? null;
+        if (!key || (eventKey !== null && eventKey !== key)) return "ignored";
+        const nextRaw = typeof event?.newValue === "string" ? event.newValue : null;
+        if (state.priorityDemotionState.pressingSidebar && opts.documentHidden !== true && state.prioritySort === "status") {
+          deferredPressStorageEvent = { newValue: nextRaw };
+          return "deferred";
+        }
+        observedPriorityStorageRaw = null;
+        if (nextRaw === null) {
+          clearDemotionTimers();
+          set(s => ({
+            priorityStatusOrder: null,
+            priorityDemotionState: { ...s.priorityDemotionState, entries: {} },
+            revision: s.revision + 1,
+          }));
+          return "cleared";
+        }
+        if (opts.documentHidden === true || state.prioritySort !== "status") {
+          if (state.priorityStatusOrder !== null) {
+            set(s => ({ priorityStatusOrder: null, revision: s.revision + 1 }));
+          }
+          return "ignored";
+        }
+        const parsed = parsePersistedPriorityStatusOrder(nextRaw);
+        if (parsed) {
+          observedPriorityStorageRaw = parsed.observedRaw;
+          set(s => ({
+            priorityStatusOrder: { order: parsed.order, pending: parsed.pending },
+            revision: s.revision + 1,
+          }));
+        } else {
+          observedPriorityStorageRaw = nextRaw;
+          set(s => ({ priorityStatusOrder: null, revision: s.revision + 1 }));
+        }
+        return "projected";
+      },
+
+      evaluatePriorityStatusOrder: input => {
+        const {
+          baseIds,
+          pendingById,
+          focusedThreadId = null,
+          hasUnsentDraft,
+          readOnlyProjection = false,
+          complete,
+          statusAuthoritative,
+          hasUnverified = false,
+          canRefreshClearable = true,
+          onDemotionSettled,
+        } = input;
         const state = get();
         const scope = state.scope;
 
@@ -1504,20 +1801,42 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
           };
         }
 
-        // 只读投影（冷启动缓存或目录不完整）：严格只读取已保存次序，不覆写状态机或 localStorage
-        if (readOnlyProjection) {
-          let knownOrder = state.priorityStatusOrder?.order ?? null;
-          if (!knownOrder) {
-            const storage = getLocalStorage();
-            const key = recentPriorityOrderStorageKey(scope);
-            if (storage && key) {
-              try {
-                const parsed = parsePersistedPriorityStatusOrder(storage.getItem(key));
-                knownOrder = parsed?.order ?? null;
-              } catch {
-                knownOrder = null;
-              }
+        // 按 6072e9be6 恢复（LP-0190 / LP-0044）：旧位置 assets/harness/features/sidebar/list.js:1265-1335, 1388；
+        // 按压守卫激活期间延后权威重排与落盘，待松手解锁后再按是否夹杂权威刷新决定只读投影或权威演进。
+        if (state.priorityDemotionState.pressingSidebar) {
+          if (!readOnlyProjection) {
+            deferredPressPriorityInput = input;
+          }
+          return {
+            order: projectRecentPriorityReadOnly(state.priorityStatusOrder?.order ?? null, baseIds),
+            effectivePending: pendingById,
+            demotedIds: new Set<string>(),
+            protectedIds: new Set<string>(Object.keys(state.priorityDemotionState.entries)),
+          };
+        }
+
+        const { available, raw } = scope ? readRawPersistedPriorityOrder(scope) : { available: false, raw: null };
+
+        // 只读投影（冷启动缓存、未核验条目或目录不完整）：严格只读取已保存次序，不覆写状态机或 localStorage
+        const effectiveReadOnlyProjection =
+          readOnlyProjection || prioritySnapshotReadOnly || complete === false || statusAuthoritative === false || hasUnverified === true;
+        if (effectiveReadOnlyProjection) {
+          let knownOrder: readonly string[] | null = null;
+          let externalOrder: PriorityStatusOrderRecord | null = null;
+          if (state.priorityStatusOrder && (!available || raw === observedPriorityStorageRaw)) {
+            knownOrder = state.priorityStatusOrder.order;
+          } else if (available) {
+            const parsed = parsePersistedPriorityStatusOrder(raw);
+            if (parsed) {
+              knownOrder = parsed.order;
+              externalOrder = { order: parsed.order, pending: parsed.pending };
+              observedPriorityStorageRaw = parsed.observedRaw;
+            } else {
+              observedPriorityStorageRaw = raw;
             }
+          }
+          if (externalOrder) {
+            set(s => ({ priorityStatusOrder: externalOrder, revision: s.revision + 1 }));
           }
           return {
             order: projectRecentPriorityReadOnly(knownOrder, baseIds),
@@ -1527,23 +1846,21 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
           };
         }
 
-        // 从内存或 localStorage 恢复上一帧演进态
-        let previous = state.priorityStatusOrder;
-        if (!previous && scope) {
-          const storage = getLocalStorage();
-          const key = recentPriorityOrderStorageKey(scope);
-          if (storage && key) {
-            try {
-              const raw = storage.getItem(key);
-              const parsed = parsePersistedPriorityStatusOrder(raw);
-              if (parsed) {
-                previous = { order: parsed.order, pending: parsed.pending };
-                observedPriorityStorageRaw = parsed.observedRaw;
-              }
-            } catch {
-              // 忽略存储读取异常
-            }
+        // 从内存或 localStorage 恢复上一帧演进态：仅当磁盘未发生外部改写（raw === observedPriorityStorageRaw）时复用内存态，
+        // 配额满时 observedPriorityStorageRaw 保留陈旧磁盘 raw 以防回滚，外部标签页改写磁盘时仍能立即感知。（LP-0190 按 6072e9be6 恢复）
+        let previous: PriorityStatusOrderRecord | null = null;
+        if (state.priorityStatusOrder && (!available || raw === observedPriorityStorageRaw)) {
+          previous = state.priorityStatusOrder;
+        } else if (available) {
+          const parsed = parsePersistedPriorityStatusOrder(raw);
+          if (parsed) {
+            previous = { order: parsed.order, pending: parsed.pending };
+            observedPriorityStorageRaw = parsed.observedRaw;
+          } else {
+            observedPriorityStorageRaw = raw;
           }
+        } else {
+          observedPriorityStorageRaw = null;
         }
 
         const currentNow = now();
@@ -1562,7 +1879,10 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
             if (pendingById.has(id)) initialEffective.set(id, pendingById.get(id) === true);
           }
           const nextOrder = reconcileRecentPriorityStatusState(null, baseIds, initialEffective);
-          if (scope) persistPriorityStatusOrder(scope, nextOrder);
+          if (scope) {
+            const { serialized, persisted } = persistPriorityStatusOrder(scope, nextOrder, available ? raw : null);
+            observedPriorityStorageRaw = available ? (persisted ? serialized : raw) : null;
+          }
           set(s => ({
             priorityStatusOrder: nextOrder,
             priorityDemotionState: { ...s.priorityDemotionState, scope: scope || null, entries: {} },
@@ -1620,10 +1940,15 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
         }
 
         const nextOrder = reconcileRecentPriorityStatusState(previous, baseIds, effectivePending);
-        if (scope) persistPriorityStatusOrder(scope, nextOrder);
+        if (scope) {
+          // 配额满导致 setItem 失败时保留本次观察到的磁盘 raw，避免下一帧误判为跨页修改而将内存最新序回滚到旧快照。（LP-0190 按 6072e9be6 恢复）
+          const { serialized, persisted } = persistPriorityStatusOrder(scope, nextOrder, available ? raw : null);
+          observedPriorityStorageRaw = available ? (persisted ? serialized : raw) : null;
+        }
 
-        // 若有正式下沉的会话，同步从 deferredReadRefreshIds 消重
-        const nextDeferred = demotedIds.size > 0 ? state.deferredReadRefreshIds.filter(id => !demotedIds.has(id)) : state.deferredReadRefreshIds;
+        // 若有正式下沉的会话且当前在线可补拉，同步从 deferredReadRefreshIds 消重；离线未补拉时保留待补拉标记（LP-0740 按 6072e9be6 恢复）
+        const nextDeferred =
+          demotedIds.size > 0 && canRefreshClearable !== false ? state.deferredReadRefreshIds.filter(id => !demotedIds.has(id)) : state.deferredReadRefreshIds;
 
         set(s => ({
           priorityStatusOrder: nextOrder,
@@ -1637,6 +1962,15 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
         }
 
         return { order: nextOrder.order, effectivePending, demotedIds, protectedIds };
+      },
+
+      requestPriorityDemotionRefresh: demotedIds => {
+        if (!Array.isArray(demotedIds) || demotedIds.length === 0) return;
+        set(state => ({
+          priorityDemotionRefreshSeq: state.priorityDemotionRefreshSeq + 1,
+          lastDemotionRefreshIds: [...demotedIds],
+          revision: state.revision + 1,
+        }));
       },
 
       setPriorityHovering: (hovering, pointerType) => {
@@ -1658,7 +1992,36 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
           priorityDemotionState: { ...state.priorityDemotionState, pressingSidebar: next },
           revision: state.revision + 1,
         }));
-        if (!next) triggerDemotionCheckIfUnblocked();
+        if (!next) {
+          const pendingAuth = deferredPressPriorityInput;
+          const pendingStorage = deferredPressStorageEvent;
+          deferredPressPriorityInput = null;
+          deferredPressStorageEvent = null;
+          if (pendingAuth) {
+            if (pendingStorage) {
+              observedPriorityStorageRaw = null;
+              if (pendingStorage.newValue === null) {
+                clearDemotionTimers();
+                set(s => ({
+                  priorityStatusOrder: null,
+                  priorityDemotionState: { ...s.priorityDemotionState, entries: {} },
+                  revision: s.revision + 1,
+                }));
+              }
+            }
+            get().evaluatePriorityStatusOrder(pendingAuth);
+            return;
+          }
+          if (pendingStorage) {
+            const scope = get().scope;
+            const key = recentPriorityOrderStorageKey(scope);
+            if (key) {
+              get().handlePriorityOrderStorageEvent({ key, newValue: pendingStorage.newValue }, { documentHidden: false });
+            }
+            return;
+          }
+          triggerDemotionCheckIfUnblocked();
+        }
       },
 
       setSidebarPopupOpen: open => {
@@ -1691,6 +2054,8 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
 
       resetPriorityStatusOrder: (authoritative = true) => {
         clearDemotionTimers();
+        deferredPressPriorityInput = null;
+        deferredPressStorageEvent = null;
         if (authoritative) clearPersistedPriorityOrder(get().scope);
         set(state => ({
           priorityStatusOrder: null,
@@ -2086,6 +2451,8 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
         clearReadSuppressionTimers();
         clearAllDeletionPollTimers();
         selectedReconciler.reset();
+        deferredPressPriorityInput = null;
+        deferredPressStorageEvent = null;
       },
 
       reset: () => {
@@ -2094,6 +2461,10 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
         clearAllDeletionPollTimers();
         selectedReconciler.reset();
         observedPriorityStorageRaw = null;
+        prioritySnapshotReadOnly = false;
+        sideActiveQueues.clear();
+        deferredPressPriorityInput = null;
+        deferredPressStorageEvent = null;
         set(state => ({
           ...createInitialState(),
           revision: state.revision + 1,
@@ -2122,6 +2493,66 @@ export function createSidebarSearchAutoCloseController(
       options.onAutoClose?.();
     },
   });
+}
+
+/**
+ * 浏览器多标签页/多窗口共享同一授权 scope 时，监听其他页对状态优先序的写入或清空：
+ * 严格只做只读投影重绘，绝不在 storage 回调中回写或删写 localStorage，杜绝跨页乒乓循环与陈旧快照覆写新序。（LP-0190 / LP-0224 按 6072e9be6 恢复）
+ */
+export function installSidebarPriorityStorageSync(options: {
+  readonly win?: {
+    addEventListener: (type: string, listener: (event: unknown) => void) => void;
+    removeEventListener: (type: string, listener: (event: unknown) => void) => void;
+  } | null;
+  readonly doc?: {
+    readonly hidden?: boolean;
+    readonly documentElement?: {
+      readonly getAttribute?: (name: string) => string | null;
+      readonly dataset?: { readonly pageHidden?: string };
+    } | null;
+  } | null;
+  readonly sidebarStore: SidebarStoreHook;
+}): () => void {
+  const { win, doc, sidebarStore } = options;
+  if (!win || typeof win.addEventListener !== "function") return () => {};
+  // 按 6072e9be6 恢复（LP-0224 / LP-0811）：旧位置 assets/harness/ui/icons.js:255-262；同时检查 document.hidden 与 data-page-hidden="true"。
+  const isDocHidden = () => {
+    if (!doc) return false;
+    if (doc.hidden === true) return true;
+    const root = doc.documentElement;
+    if (!root) return false;
+    if (typeof root.getAttribute === "function") return root.getAttribute("data-page-hidden") === "true";
+    return root.dataset?.pageHidden === "true";
+  };
+  const onStorage = (rawEvent: unknown) => {
+    const event = (rawEvent ?? {}) as { readonly key?: string | null; readonly newValue?: string | null };
+    sidebarStore.getState().handlePriorityOrderStorageEvent(event, { documentHidden: isDocHidden() });
+  };
+  win.addEventListener("storage", onStorage);
+  return () => {
+    win.removeEventListener("storage", onStorage);
+  };
+}
+
+// 按 6072e9be6 恢复（LP-0310）：旧位置 assets/harness/recovery-store.js:40-42；
+// 浏览器多标签页共享同一授权 scope 时，监听侧栏偏好 storage 事件只读同步内存态，绝不回写 localStorage。
+export function installSidebarPreferenceStorageSync(options: {
+  readonly win?: {
+    addEventListener: (type: string, listener: (event: unknown) => void) => void;
+    removeEventListener: (type: string, listener: (event: unknown) => void) => void;
+  } | null;
+  readonly sidebarStore: SidebarStoreHook;
+}): () => void {
+  const { win, sidebarStore } = options;
+  if (!win || typeof win.addEventListener !== "function") return () => {};
+  const onStorage = (rawEvent: unknown) => {
+    const event = (rawEvent ?? {}) as { readonly key?: string | null; readonly newValue?: string | null };
+    sidebarStore.getState().handleSidebarPreferenceStorageEvent(event);
+  };
+  win.addEventListener("storage", onStorage);
+  return () => {
+    win.removeEventListener("storage", onStorage);
+  };
 }
 
 /** 工作区全局共享侧栏状态 Store 单例 */

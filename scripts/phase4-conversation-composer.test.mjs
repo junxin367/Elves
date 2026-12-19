@@ -616,7 +616,7 @@ test("源码合规守卫：核心对话目录满足全部规范与零违规边�
 
   assert.match(dockSource, /h-\[38px\]/, "ApprovalDock 折叠胶囊条必须固定高 38px");
   assert.match(dockSource, /h-\[34px\]/, "ApprovalDock 移动端操作条必须固定高 34px");
-  assert.match(dockSource, /MobileScreen/, "ApprovalDock 移动端必须集成 @elves/ui MobileScreen 底部操作板");
+  assert.match(dockSource, /approval-mobile-sheet/, "ApprovalDock 移动端必须提供底部审批操作表（LPK-approvals-01 已对齐 6072e9be6）");
   assert.match(dockSource, /approval-split-button/, "ApprovalDock PC 端必须提供 Split Button 审批");
   assert.equal(/className=[^\n]*\babsolute\b[^\n]*approval-card/.test(dockSource), false, "ApprovalDock 卡片严禁绝对定位遮挡上方正文");
 
@@ -2810,4 +2810,13245 @@ test("2026-12-18 回归：目标卡操作、排队行更多菜单与正文工具
   assert.doesNotMatch(queueSrc, /queued-menu-button[^"]*hover:(?:enabled:)?bg-hover/, "待发送队列「…」图标按钮悬停不得叠加灰底");
   assert.doesNotMatch(itemViewsSrc, /tool-item[\s\S]{0,600}hover:bg-hover/, "正文工具折叠卡头悬停不得叠加灰底");
   assert.doesNotMatch(helpersSrc, /image-view-item[\s\S]{0,420}hover:bg-hover/, "正文看图折叠头悬停不得叠加灰底");
+});
+
+/* ---------- 17. LP-0012 / LP-0627 / LP-0629 历史消息行内编辑功能逻辑对齐 ---------- */
+
+test("[LP-0012] 行内编辑引用预览 Popover 复用与未接通空壳钩子清理", async () => {
+  const protocolEditSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/protocol/messages/message-edit.ts"), "utf8");
+  const protocolIndexSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/protocol/index.ts"), "utf8");
+  const chipsBarSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerChipsBar.tsx"), "utf8");
+  const editInlineSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/MessageEditInline.tsx"), "utf8");
+  const rowSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationMessageRow.tsx"), "utf8");
+
+  // 1) 清理 protocol/messages/message-edit.ts 与 protocol/index.ts 中生产代码从未调用的空壳注册钩子
+  assert.equal(protocolEditSrc.includes("registerMessageEditUiHooks"), false, "LP-0012：不得残留未接通空壳 registerMessageEditUiHooks");
+  assert.equal(protocolEditSrc.includes("closeQuotePreviewPopoverHook"), false, "LP-0012：不得残留空函数 closeQuotePreviewPopoverHook");
+  assert.equal(protocolIndexSrc.includes("registerMessageEditUiHooks"), false, "LP-0012：protocol/index.ts 不得继续导出已移除的空壳钩子");
+
+  // 2) ComposerChipsBar 导出 ComposerQuotesStrip 供 MessageEditInline 复用，且保留 >=32x32px 触屏热区与 quote-preview-popover
+  assert.match(chipsBarSrc, /export function ComposerQuotesStrip\b/, "LP-0012：ComposerChipsBar 必须导出 ComposerQuotesStrip");
+  assert.match(chipsBarSrc, /data-role="quote-preview-popover"/, "LP-0012：ComposerQuotesStrip 必须内置引用预览 Popover");
+  assert.match(chipsBarSrc, /max-\[760px\]:min-h-\[32px\] max-\[760px\]:w-8/, "LP-0012：触屏端 × 按钮热区必须 >=32x32px");
+
+  // 3) MessageEditInline 复用 ComposerQuotesStrip，彻底移除静态 edit-quote-pill
+  assert.match(editInlineSrc, /ComposerQuotesStrip/, "LP-0012：MessageEditInline 必须复用 ComposerQuotesStrip 以提供点击预览与隔离卸载");
+  assert.equal(editInlineSrc.includes('data-role="edit-quote-pill"'), false, "LP-0012：不得保留无法预览的静态 edit-quote-pill 实现");
+
+  // 4) ConversationMessageRow 透传 onJumpToQuoteSource 供行内编辑引用预览定位原位置
+  assert.match(
+    rowSrc,
+    /<MessageEditInline[\s\S]*?onJumpToQuoteSource=\{props\.onJumpToQuoteSource\}/,
+    "LP-0012：ConversationMessageRow 必须向 MessageEditInline 透传 onJumpToQuoteSource",
+  );
+});
+
+test("[LP-0627] updateMessageEditor 全分支：模型能力校验、/goal+行内引用动态对齐、按后端区分纯附件重发、锁宽进度与 AGY 引导框（含旧用例 02-attachments-fast-usage:871,1048）", async () => {
+  const protocolMessageEdit = await importWorkspaceModule("apps/elves-workspace/src/protocol/messages/message-edit.ts");
+  assert.equal(typeof protocolMessageEdit.evaluateMessageEditState, "function", "LP-0627：必须导出 evaluateMessageEditState 单源判定函数");
+  assert.equal(typeof protocolMessageEdit.hasMessageEditPreservedAttachments, "function", "LP-0627：必须导出 hasMessageEditPreservedAttachments");
+  assert.equal(typeof protocolMessageEdit.resolveMessageEditOnboardingView, "function", "LP-0627：必须导出 resolveMessageEditOnboardingView");
+  assert.equal(typeof protocolMessageEdit.formatMessageEditProgressText, "function", "LP-0627：必须导出 formatMessageEditProgressText");
+
+  const { evaluateMessageEditState, formatMessageEditProgressText, resolveMessageEditOnboardingView } = protocolMessageEdit;
+
+  // 1) 分支 1（C5-0018）：切换模型/思考深度但未声明 messageEditModelSettings -> 禁用发送并提示
+  const unsupportedModel = evaluateMessageEditState({
+    text: "修改后的问题",
+    originalText: "原问题",
+    quotes: [],
+    inlineQuotes: [],
+    backend: "codex",
+    selectedModel: "gpt-5.4",
+    threadModel: "gpt-5.3",
+    selectedEffort: "high",
+    threadReasoningEffort: "high",
+    supportsMessageEditModelSettings: false,
+  });
+  assert.equal(unsupportedModel.unsupportedModelSettings, true);
+  assert.equal(unsupportedModel.sendDisabled, true);
+  assert.equal(unsupportedModel.statusText, "当前服务版本不支持编辑消息时切换模型或思考深度，请更新程序后再发送。");
+  assert.equal(unsupportedModel.isErrorStatus, true);
+
+  const supportedModel = evaluateMessageEditState({
+    text: "修改后的问题",
+    originalText: "原问题",
+    quotes: [],
+    inlineQuotes: [],
+    backend: "codex",
+    selectedModel: "gpt-5.4",
+    threadModel: "gpt-5.3",
+    selectedEffort: "xhigh",
+    threadReasoningEffort: "high",
+    supportsMessageEditModelSettings: true,
+  });
+  assert.equal(supportedModel.unsupportedModelSettings, false);
+  assert.equal(supportedModel.sendDisabled, false);
+  assert.equal(supportedModel.statusText, "");
+
+  // 2) 分支 2（C3-0177）：/goal + 顶部块级引用 & 动态 reconcileInlineQuotesForPlainEdit 行内短引用互斥与精确旧文案
+  const topQuoteConflict = evaluateMessageEditState({
+    text: "/goal 重写全部模块",
+    originalText: "原始提问",
+    quotes: [{ id: "q1", kind: "message", text: "待编辑引用内容" }],
+    inlineQuotes: [],
+    backend: "antigravity",
+  });
+  assert.equal(topQuoteConflict.goalQuoteConflict, true);
+  assert.equal(topQuoteConflict.sendDisabled, true);
+  assert.equal(topQuoteConflict.statusText, "目标模式暂不支持附带引用，请先移除引用或取消目标前缀。");
+
+  const inlineOrig = "请分析「关键报错信息」的原因";
+  const inlineQuotes = [{ id: "iq-1", kind: "message", text: "关键报错信息", placement: "inline", promptRange: [3, 11] }];
+  const inlineConflict = evaluateMessageEditState({
+    text: "/goal 请分析「关键报错信息」的原因",
+    originalText: inlineOrig,
+    quotes: [],
+    inlineQuotes,
+    backend: "codex",
+  });
+  assert.equal(inlineConflict.activeInlineQuotes.length, 1);
+  assert.equal(inlineConflict.goalQuoteConflict, true);
+  assert.equal(inlineConflict.sendDisabled, true);
+  assert.equal(inlineConflict.statusText, "目标模式暂不支持附带引用，请先移除引用或取消目标前缀。");
+
+  // 删掉正文里的行内短引用词后，动态 reconcile 解除拦截
+  const inlineRemoved = evaluateMessageEditState({
+    text: "/goal 请分析这段逻辑的原因",
+    originalText: inlineOrig,
+    quotes: [],
+    inlineQuotes,
+    backend: "codex",
+  });
+  assert.equal(inlineRemoved.activeInlineQuotes.length, 0);
+  assert.equal(inlineRemoved.goalQuoteConflict, false);
+  assert.equal(inlineRemoved.sendDisabled, false);
+
+  // 3) 分支 3（C3-0178）：纯图片/媒体/文件附件无文字重发，区分 Claude vs AGY/Codex 且排除引用与正文 @path 的 mention
+  const agyImageOnly = evaluateMessageEditState({
+    text: "",
+    originalText: "",
+    quotes: [],
+    inlineQuotes: [],
+    backend: "antigravity",
+    media: [{ id: "img-1", kind: "image", url: "data:image/png;base64,AA==" }],
+  });
+  assert.equal(agyImageOnly.hasPreservedAttachments, true);
+  assert.equal(agyImageOnly.sendDisabled, false);
+
+  const claudeImageOnly = evaluateMessageEditState({
+    text: "",
+    originalText: "",
+    quotes: [],
+    inlineQuotes: [],
+    backend: "claude",
+    media: [{ id: "img-1", kind: "image", url: "data:image/png;base64,AA==" }],
+  });
+  assert.equal(claudeImageOnly.hasPreservedAttachments, false, "Claude 仅凭 fileAttachments 放行，纯图片不得误放行空发送");
+  assert.equal(claudeImageOnly.sendDisabled, true);
+
+  const claudeFileOnly = evaluateMessageEditState({
+    text: "",
+    originalText: "",
+    quotes: [],
+    inlineQuotes: [],
+    backend: "claude",
+    attachments: [{ id: "f-1", kind: "file", name: "spec.pdf", path: "docs/spec.pdf" }],
+  });
+  assert.equal(claudeFileOnly.hasPreservedAttachments, true, "Claude 纯文件附件消息必须允许直接重发");
+  assert.equal(claudeFileOnly.sendDisabled, false);
+
+  const deletedInlineMentionOnly = evaluateMessageEditState({
+    text: "",
+    originalText: "请查看 @src/app.ts",
+    quotes: [],
+    inlineQuotes: [],
+    backend: "codex",
+    attachments: [{ id: "m-1", kind: "file", name: "app.ts", path: "src/app.ts" }],
+  });
+  assert.equal(deletedInlineMentionOnly.hasPreservedAttachments, false, "归属原正文 @path 提及的附件被删正文后不得残留放行空发送");
+  assert.equal(deletedInlineMentionOnly.sendDisabled, true);
+
+  const deletedQuoteFileOnly = evaluateMessageEditState({
+    text: "",
+    originalText: "请看这个文件",
+    quotes: [],
+    inlineQuotes: [],
+    quotedReferences: [{ kind: "workspaceFile", path: "src/main.ts" }],
+    backend: "codex",
+    attachments: [{ id: "qf-1", kind: "file", name: "main.ts", path: "src/main.ts" }],
+  });
+  assert.equal(deletedQuoteFileOnly.hasPreservedAttachments, false, "归属原 workspaceFile 引用的附件移除后不得残留放行空发送");
+  assert.equal(deletedQuoteFileOnly.sendDisabled, true);
+
+  // 4) 分支 4（C3-0179 + 旧用例 02-attachments-fast-usage:871,1048）：回退提示让位、unavailable 只读、submitting 锁宽 busyLabel 与分阶段进度
+  const agyIdle = evaluateMessageEditState({
+    text: "最后问题",
+    originalText: "最后问题",
+    quotes: [],
+    inlineQuotes: [],
+    backend: "antigravity",
+    revertsFiles: true,
+  });
+  assert.equal(agyIdle.showRevertHint, true, "AGY 回退文件提示应在按钮行左侧可见");
+  assert.equal(agyIdle.statusText, "");
+
+  const agyError = evaluateMessageEditState({
+    text: "最后问题",
+    originalText: "最后问题",
+    quotes: [],
+    inlineQuotes: [],
+    backend: "antigravity",
+    revertsFiles: true,
+    error: "回退失败",
+  });
+  assert.equal(agyError.showRevertHint, false, "出现错误时左侧回退提示必须让位于状态文本");
+  assert.equal(agyError.statusText, "回退失败");
+  assert.equal(agyError.isErrorStatus, true);
+
+  const codexIdle = evaluateMessageEditState({
+    text: "最后问题",
+    originalText: "最后问题",
+    quotes: [],
+    inlineQuotes: [],
+    backend: "codex",
+    revertsFiles: false,
+  });
+  assert.equal(codexIdle.showRevertHint, false, "不回退文件的引擎必须隐藏回退提示");
+
+  const staleUnavailable = evaluateMessageEditState({
+    text: "修改后的问题",
+    originalText: "原问题",
+    quotes: [],
+    inlineQuotes: [],
+    backend: "antigravity",
+    unavailable: true,
+  });
+  assert.equal(staleUnavailable.inputReadOnly, true, "unavailable 时输入框必须只读");
+  assert.equal(staleUnavailable.sendDisabled, true);
+  assert.equal(staleUnavailable.statusText, "会话状态已变化，暂不能重新发送。可取消后重新编辑。");
+
+  const submittingState = evaluateMessageEditState({
+    text: "修改后的问题",
+    originalText: "旧问题",
+    quotes: [],
+    inlineQuotes: [],
+    backend: "antigravity",
+    revertsFiles: true,
+    submitting: true,
+    progressStage: "",
+  });
+  assert.equal(submittingState.formAriaBusy, true);
+  assert.equal(submittingState.inputReadOnly, true);
+  assert.equal(submittingState.cancelDisabled, true);
+  assert.equal(submittingState.sendDisabled, true);
+  assert.equal(submittingState.sendAriaLabel, "正在提交修改后的消息");
+  assert.equal(submittingState.statusText, "正在确认送达，请勿重复发送。");
+  assert.equal(submittingState.isErrorStatus, false, "进行态提示不应标红为错误");
+  assert.equal(submittingState.showRevertHint, false);
+  assert.equal(formatMessageEditProgressText("rewinding"), "正在回退本轮，请勿重复发送。");
+  assert.equal(formatMessageEditProgressText("reconnecting"), "正在重新连接，请勿重复发送。");
+  assert.equal(formatMessageEditProgressText("sending"), "正在发送并确认送达，请勿重复发送。");
+
+  // 5) 分支 5：agyOnboarding 四端分支（Windows 本机桌面 vs 远程桌面/手机/Android）
+  const onboardingBase = {
+    message: "未完成引导",
+    command: "agy",
+    instanceLabel: "本机 AGY",
+    launching: false,
+    launched: false,
+    launchError: "",
+    revealCommand: false,
+  };
+  const desktopOnboarding = resolveMessageEditOnboardingView(onboardingBase, {
+    isDesktopClient: true,
+    supportsAgyOnboardingTerminal: true,
+    locked: false,
+    unavailable: false,
+  });
+  assert.equal(desktopOnboarding?.canLaunchTerminal, true);
+  assert.equal(desktopOnboarding?.showOpenButton, true);
+  assert.equal(desktopOnboarding?.showCopyButton, true);
+  assert.equal(desktopOnboarding?.copyVariant, "text");
+  assert.equal(desktopOnboarding?.showCommand, false, "本机桌面默认折叠命令块");
+  assert.equal(desktopOnboarding?.text, "当前 Antigravity 实例（本机 AGY）尚未完成首次 CLI 引导，无法执行编辑。请先打开终端完成引导并关闭终端后重试。");
+
+  const desktopLaunching = evaluateMessageEditState({
+    text: "继续编辑",
+    originalText: "原文",
+    quotes: [],
+    inlineQuotes: [],
+    backend: "antigravity",
+    revertsFiles: true,
+    isDesktopClient: true,
+    supportsAgyOnboardingTerminal: true,
+    onboarding: { ...onboardingBase, launching: true },
+  });
+  assert.equal(desktopLaunching.sendDisabled, true, "onboarding.launching 期间必须禁用发送按钮");
+  assert.equal(desktopLaunching.showRevertHint, false, "引导区可见时必须隐藏回退文件提示");
+  assert.equal(desktopLaunching.onboardingView?.openBusy, true);
+  assert.equal(desktopLaunching.onboardingView?.openBusyLabel, "正在打开引导终端");
+
+  const desktopLaunchErr = resolveMessageEditOnboardingView(
+    { ...onboardingBase, launchError: "启动终端失败" },
+    { isDesktopClient: true, supportsAgyOnboardingTerminal: true, locked: false, unavailable: false },
+  );
+  assert.equal(desktopLaunchErr?.showCommand, true, "打开终端失败时必须展开命令块");
+  assert.equal(desktopLaunchErr?.text, "启动终端失败；也可复制下方命令在终端手动完成引导。");
+
+  const remoteOnboarding = resolveMessageEditOnboardingView(onboardingBase, {
+    isDesktopClient: false,
+    supportsAgyOnboardingTerminal: false,
+    locked: false,
+    unavailable: false,
+  });
+  assert.equal(remoteOnboarding?.canLaunchTerminal, false);
+  assert.equal(remoteOnboarding?.showOpenButton, false, "远程桌面/手机/Android 必须屏蔽本机终端按钮");
+  assert.equal(remoteOnboarding?.showCopyButton, true);
+  assert.equal(remoteOnboarding?.copyVariant, "secondary");
+  assert.equal(remoteOnboarding?.showCommand, true, "远程端必须直接展示引导命令");
+  assert.equal(
+    remoteOnboarding?.text,
+    "当前 Antigravity 实例（本机 AGY）尚未完成首次 CLI 引导，无法执行编辑。请在宿主机终端运行以下命令完成引导并退出后重试：",
+  );
+});
+
+test("[LP-0629] messageEditor 标签文案、Escape 锁定、IME/Android/触屏与 Enter 模式下 Ctrl+Enter 手动插换行", async () => {
+  const protocolMessageEdit = await importWorkspaceModule("apps/elves-workspace/src/protocol/messages/message-edit.ts");
+  assert.equal(typeof protocolMessageEdit.resolveMessageEditKeyAction, "function", "LP-0629：必须导出 resolveMessageEditKeyAction");
+  assert.equal(typeof protocolMessageEdit.resolveMessageEditTextareaLabel, "function", "LP-0629：必须导出 resolveMessageEditTextareaLabel");
+
+  const { resolveMessageEditKeyAction, resolveMessageEditTextareaLabel } = protocolMessageEdit;
+  const resolveSendShortcut = protocolComposerRules.resolveSendShortcutAction;
+
+  // 1) textarea aria-label 区分历史编辑 vs 最后一条编辑
+  assert.equal(resolveMessageEditTextareaLabel(true), "编辑历史消息");
+  assert.equal(resolveMessageEditTextareaLabel(false), "编辑最后一条消息");
+
+  // 2) IME（isComposing 或 keyCode === 229）必须跳过
+  assert.equal(resolveMessageEditKeyAction({ key: "Enter", isComposing: true }, { sendShortcut: "enter", resolveSendShortcut }), "ime-ignore");
+  assert.equal(resolveMessageEditKeyAction({ key: "Enter", keyCode: 229 }, { sendShortcut: "enter", resolveSendShortcut }), "ime-ignore");
+  assert.equal(resolveMessageEditKeyAction({ key: "Escape", keyCode: 229 }, { sendShortcut: "enter", resolveSendShortcut }), "ime-ignore");
+
+  // 3) Escape 仅在未锁定时取消编辑，提交中/pending 严禁取消
+  assert.equal(resolveMessageEditKeyAction({ key: "Escape" }, { locked: false, resolveSendShortcut }), "cancel");
+  assert.equal(resolveMessageEditKeyAction({ key: "Escape" }, { locked: true, resolveSendShortcut }), "none");
+
+  // 4) OPT-010：Enter 模式桌面端 Enter 发送、Shift+Enter 换行、Ctrl/⌘+Enter 手动插换行（只读时拦截）
+  assert.equal(resolveMessageEditKeyAction({ key: "Enter" }, { sendShortcut: "enter", touchOnly: false, resolveSendShortcut }), "send");
+  assert.equal(
+    resolveMessageEditKeyAction({ key: "Enter", shiftKey: true }, { sendShortcut: "enter", touchOnly: false, resolveSendShortcut }),
+    "newline-native",
+  );
+  assert.equal(
+    resolveMessageEditKeyAction({ key: "Enter", ctrlKey: true }, { sendShortcut: "enter", touchOnly: false, resolveSendShortcut }),
+    "newline-manual",
+  );
+  assert.equal(
+    resolveMessageEditKeyAction({ key: "Enter", metaKey: true }, { sendShortcut: "enter", touchOnly: false, resolveSendShortcut }),
+    "newline-manual",
+  );
+  assert.equal(
+    resolveMessageEditKeyAction({ key: "Enter", ctrlKey: true }, { sendShortcut: "enter", touchOnly: false, inputReadOnly: true, resolveSendShortcut }),
+    "newline-blocked",
+    "readOnly 态严禁 Ctrl+Enter 改写文本",
+  );
+
+  // 5) Android 容器与纯触屏环境下 Enter 始终换行不误发
+  assert.equal(
+    resolveMessageEditKeyAction({ key: "Enter" }, { sendShortcut: "enter", isAndroidContainer: true, resolveSendShortcut }),
+    "newline-native",
+    "Android 容器下 Enter 必须换行不得误提交",
+  );
+  assert.equal(
+    resolveMessageEditKeyAction({ key: "Enter" }, { sendShortcut: "enter", touchOnly: true, resolveSendShortcut }),
+    "newline-native",
+    "纯触屏环境下 Enter 必须换行不得误提交",
+  );
+
+  // 6) Ctrl+Enter 模式：Enter 换行、Ctrl/⌘+Enter 发送
+  assert.equal(resolveMessageEditKeyAction({ key: "Enter" }, { sendShortcut: "ctrl_enter", touchOnly: false, resolveSendShortcut }), "newline-native");
+  assert.equal(resolveMessageEditKeyAction({ key: "Enter", ctrlKey: true }, { sendShortcut: "ctrl_enter", touchOnly: false, resolveSendShortcut }), "send");
+  assert.equal(resolveMessageEditKeyAction({ key: "Enter", metaKey: true }, { sendShortcut: "ctrl_enter", touchOnly: false, resolveSendShortcut }), "send");
+});
+
+/* ---------- 18. LPK-edit-02（LP-0424 / LP-0001 / LP-0286 / LP-0288 / LP-0289 / LP-0626 / LP-0628 / LP-0847） ---------- */
+
+function createMemoryBacking() {
+  const map = new Map();
+  return {
+    map,
+    get: key => map.get(key) ?? null,
+    set: (key, value) => {
+      map.set(key, value);
+    },
+    remove: key => {
+      map.delete(key);
+    },
+  };
+}
+
+async function createEditRuntimeFixture(requestImpl, extra = {}) {
+  const stores = await importWorkspaceModule("apps/elves-workspace/src/stores/index.ts");
+  const convMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/conversationController.ts");
+  const compMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerController.ts");
+  const bridgeMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/eventsBridge.ts");
+  const liveStore = stores.createThreadLiveStore();
+  const receiptStore = stores.createReceiptStore({ initialAuthEpoch: 1 });
+  const sidebarStore = stores.createSidebarStore();
+  const draftBacking = createMemoryBacking();
+  const calls = [];
+  const transport = {
+    requestJson: async (apiPath, body, opts) => {
+      calls.push({ path: apiPath, body, opts });
+      return requestImpl(apiPath, body, opts);
+    },
+    randomId: extra.randomId ?? (() => "req-edit-1"),
+    getAuthScope: () => "scope-1",
+    getAuthEpoch: () => receiptStore.getState().authEpoch,
+    isReadOnly: () => extra.readOnly === true,
+    isElvesClient: () => extra.isDesktopClient === true,
+  };
+  const composer = compMod.createComposerController({
+    transport,
+    threadLiveStore: liveStore,
+    receiptStore,
+    draftBacking,
+    ...(extra.composerOptions ?? {}),
+  });
+  const conversation = convMod.createConversationController({
+    transport,
+    threadLiveStore: liveStore,
+    receiptStore,
+    initialThreadId: extra.initialThreadId ?? null,
+    ...(extra.conversationOptions ?? {}),
+  });
+  const eventsBridge = bridgeMod.createWorkspaceEventsBridge({
+    threadLiveStore: liveStore,
+    receiptStore,
+    sidebarStore,
+    getSelectedThreadId: () => extra.getSelectedThreadId?.() ?? conversation.getPaneIdentity().threadId,
+    ...(extra.bridgeOptions ?? {}),
+  });
+  return { stores, convMod, compMod, bridgeMod, liveStore, receiptStore, sidebarStore, draftBacking, calls, composer, conversation, eventsBridge };
+}
+
+test("[LP-0424] runtimeTransport 透传 agyOnboardingRequired 的 errorCode/onboardingCommand/instanceLabel/conflictInstanceId 与 details", async () => {
+  const rtMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/runtimeTransport.ts");
+
+  // 1) HTTP 409 响应通过 buildErrorFromResponse 构造 RuntimeApiError，完整保留 4 个业务字段与 details
+  const transport = rtMod.createFetchRuntimeTransport({
+    baseUrl: "http://127.0.0.1:45223",
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          ok: false,
+          message: "当前 Antigravity 实例尚未完成首次 CLI 引导",
+          errorCode: "agyOnboardingRequired",
+          onboardingCommand: "agy",
+          instanceLabel: "本机 AGY",
+          conflictInstanceId: "agy-conflict-1",
+        }),
+        { status: 409, headers: { "Content-Type": "application/json" } },
+      ),
+  });
+  await assert.rejects(
+    () => transport.request("/api/action/editMessage", { method: "POST", body: { threadId: "agy:1" } }),
+    err => {
+      assert.equal(err instanceof rtMod.RuntimeApiError, true);
+      assert.equal(err.status, 409);
+      assert.equal(err.errorCode, "agyOnboardingRequired");
+      assert.equal(err.onboardingCommand, "agy");
+      assert.equal(err.instanceLabel, "本机 AGY");
+      assert.equal(err.conflictInstanceId, "agy-conflict-1");
+      assert.equal(err.details?.onboardingCommand, "agy");
+      return true;
+    },
+  );
+
+  // 2) toRuntimeApiError 包裹 hostApi 抛出的普通 Error 对象时，不丢失 onboardingCommand / instanceLabel / conflictInstanceId / details
+  const hostErr = Object.assign(new Error("需先引导"), {
+    code: 409,
+    errorCode: "agyOnboardingRequired",
+    onboardingCommand: "wsl -d Ubuntu -- agy",
+    instanceLabel: "WSL AGY",
+    conflictInstanceId: "agy-conflict-2",
+    details: { extra: "kept" },
+  });
+  const wrapped = rtMod.toRuntimeApiError(hostErr);
+  assert.equal(wrapped.errorCode, "agyOnboardingRequired");
+  assert.equal(wrapped.onboardingCommand, "wsl -d Ubuntu -- agy");
+  assert.equal(wrapped.instanceLabel, "WSL AGY");
+  assert.equal(wrapped.conflictInstanceId, "agy-conflict-2");
+  assert.deepEqual(wrapped.details, { extra: "kept" });
+
+  // 3) /api/action/* 返回 state=failed 回执信封时，unwrapActionReceipt 同样透传上述字段
+  const receiptTransport = rtMod.createFetchRuntimeTransport({
+    baseUrl: "http://127.0.0.1:45223",
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          requestId: "rid-1",
+          state: "failed",
+          result: {
+            ok: false,
+            code: 409,
+            message: "尚未完成引导",
+            errorCode: "agyOnboardingRequired",
+            onboardingCommand: "agy --init",
+            instanceLabel: "远程 AGY",
+            conflictInstanceId: "agy-conflict-3",
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+  });
+  await assert.rejects(
+    () => receiptTransport.action("editMessage", { threadId: "agy:1" }, { receiptId: "rid-1" }),
+    err => {
+      assert.equal(err.errorCode, "agyOnboardingRequired");
+      assert.equal(err.onboardingCommand, "agy --init");
+      assert.equal(err.instanceLabel, "远程 AGY");
+      assert.equal(err.conflictInstanceId, "agy-conflict-3");
+      return true;
+    },
+  );
+});
+
+test("[LP-0001] 编辑 agy 消息遇 agyOnboardingRequired 实时/断线重连回执、本机打开终端引导与四端接线（附录 B.2）", async () => {
+  const onboardingEvents = [];
+  const fx = await createEditRuntimeFixture(
+    async (apiPath, body) => {
+      if (apiPath === "/api/action/editMessage") {
+        if (body.prompt === "触发回退后失败") {
+          const err = Object.assign(new Error("历史已回退，修改后的消息未发送"), {
+            code: 409,
+            errorCode: "agyOnboardingRequired",
+            onboardingCommand: "agy",
+            instanceLabel: "本机 AGY",
+          });
+          throw err;
+        }
+        return {
+          requestId: "req-edit-1",
+          state: "failed",
+          result: {
+            ok: false,
+            code: 409,
+            message: "当前 Antigravity 实例尚未完成首次 CLI 引导",
+            errorCode: "agyOnboardingRequired",
+            onboardingCommand: "agy",
+            instanceLabel: "本机 AGY",
+          },
+        };
+      }
+      if (apiPath === "/api/receipts/rid-agy-poll") {
+        return {
+          requestId: "rid-agy-poll",
+          state: "failed",
+          result: {
+            ok: false,
+            code: 409,
+            message: "重连确认：未完成首次引导",
+            errorCode: "agyOnboardingRequired",
+            onboardingCommand: "wsl -d dev -- agy",
+            instanceLabel: "WSL AGY",
+          },
+        };
+      }
+      if (apiPath === "/api/workspace/open-agy-onboarding") {
+        return { ok: true, message: "已在终端启动 Antigravity CLI，请完成首次引导并关闭终端后点击发送重试。" };
+      }
+      return { ok: true };
+    },
+    {
+      initialThreadId: "agy:thread-1",
+      isDesktopClient: true,
+      composerOptions: {
+        onAgyOnboardingFailure: (threadId, detail) => {
+          onboardingEvents.push({ source: "poll", threadId, detail });
+          return true;
+        },
+      },
+    },
+  );
+
+  // 1) 实时提交 editMessage 遇 agyOnboardingRequired（未回退）：返回结构化引导字段且不写入失败恢复横幅
+  const realtimeOut = await fx.conversation.submitMessageEdit({
+    threadId: "agy:thread-1",
+    turnId: "turn-1",
+    messageId: "msg-1",
+    prompt: "重新提问",
+    clientUserMessageId: "cid-agy-1",
+  });
+  assert.equal(realtimeOut.status, "failed");
+  assert.equal(realtimeOut.errorCode, "agyOnboardingRequired");
+  assert.equal(realtimeOut.onboardingCommand, "agy");
+  assert.equal(realtimeOut.instanceLabel, "本机 AGY");
+  assert.equal(realtimeOut.revertedBeforeFail, false);
+  const recoveriesAfterOnboarding = await fx.composer.listFailedRecoveries("agy:thread-1");
+  assert.equal(recoveriesAfterOnboarding.length, 0, "未回退的 agyOnboardingRequired 不得写入冗余失败恢复横幅");
+
+  // 2) 若已发生历史回退后失败，revertedBeforeFail 必须为 true，不得留在引导区
+  const revertedOut = await fx.conversation.submitMessageEdit({
+    threadId: "agy:thread-1",
+    turnId: "turn-1",
+    messageId: "msg-1",
+    prompt: "触发回退后失败",
+    clientUserMessageId: "cid-agy-2",
+  });
+  assert.equal(revertedOut.status, "failed");
+  assert.equal(revertedOut.revertedBeforeFail, true);
+
+  // 3) 断线重连后 pollPendingReceipt 收到 editMessage 的 agyOnboardingRequired：清除 pending 并触发 onAgyOnboardingFailure
+  fx.receiptStore.getState().setPending("main", {
+    clientMessageId: "cid-agy-poll",
+    receiptId: "rid-agy-poll",
+    threadId: "agy:thread-1",
+    action: "editMessage",
+    state: "unknown",
+    draft: {
+      text: "重连编辑文本",
+      fileMentions: [],
+      skills: [],
+      inlineQuotes: [],
+      quotes: [],
+      attachments: [],
+      goalMode: false,
+      scheduledAtMs: null,
+    },
+    editPayload: { threadId: "agy:thread-1", turnId: "turn-1", messageId: "msg-1", clientUserMessageId: "cid-agy-poll" },
+  });
+  const pollOut = await fx.composer.pollPendingReceipt("main", "rid-agy-poll", {
+    threadId: "agy:thread-1",
+    clientUserMessageId: "cid-agy-poll",
+  });
+  assert.equal(pollOut.state, "failed");
+  assert.equal(pollOut.errorCode, "agyOnboardingRequired");
+  assert.equal(pollOut.onboardingCommand, "wsl -d dev -- agy");
+  assert.equal(pollOut.instanceLabel, "WSL AGY");
+  assert.equal(pollOut.retainedAgyOnboarding, true);
+  assert.equal(fx.receiptStore.getState().owners.main?.pending ?? null, null, "挂载引导区前必须先清除 pending");
+  assert.equal(onboardingEvents.length, 1);
+  assert.equal(onboardingEvents[0].detail.onboardingCommand, "wsl -d dev -- agy");
+
+  // 4) 本机桌面端调用 openAgyOnboardingTerminal -> POST /api/workspace/open-agy-onboarding
+  assert.equal(typeof fx.conversation.openAgyOnboardingTerminal, "function", "LP-0001：必须提供 openAgyOnboardingTerminal 方法");
+  const launchRes = await fx.conversation.openAgyOnboardingTerminal("agy:thread-1");
+  assert.equal(launchRes.message, "已在终端启动 Antigravity CLI，请完成首次引导并关闭终端后点击发送重试。");
+  assert.ok(
+    fx.calls.some(call => call.path === "/api/workspace/open-agy-onboarding" && call.body?.threadId === "agy:thread-1"),
+    "LP-0001：必须调用 POST /api/workspace/open-agy-onboarding",
+  );
+
+  // 5) 生产接线：useWorkspaceRuntime 登记 registerPendingHostHooks.applyAgyOnboardingFailure，WorkspaceRootApp 接入引导区 props
+  const runtimeSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"), "utf8");
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(runtimeSrc, /registerPendingHostHooks\([\s\S]*?applyAgyOnboardingFailure\s*:/, "LP-0001：生产启动必须登记真实 applyAgyOnboardingFailure");
+  assert.match(rootSrc, /agyOnboardingRequired/, "LP-0001：WorkspaceRootApp 必须识别 agyOnboardingRequired 并挂载引导状态");
+  assert.match(rootSrc, /editingOnboarding\s*:/, "LP-0001：WorkspaceRootApp 必须透传 editingOnboarding");
+  assert.match(rootSrc, /onLaunchEditingOnboardingTerminal\s*:/, "LP-0001：WorkspaceRootApp 必须透传 onLaunchEditingOnboardingTerminal");
+  assert.match(rootSrc, /onCopyEditingOnboardingCommand\s*:/, "LP-0001：WorkspaceRootApp 必须透传 onCopyEditingOnboardingCommand");
+});
+
+test("[LP-0286] 空闲历史行内编辑在目标消失或外部新轮次/压缩时自动退出并保留未提交修改，提交在途中绝不误退（搬自 cross-device-recovery-audit:627）", async () => {
+  const abortedEvents = [];
+  const notices = [];
+  let activeEdit = null;
+  const fx = await createEditRuntimeFixture(
+    async apiPath => {
+      if (apiPath === "/api/read/thread") {
+        return { thread: { id: "t-edit", backend: "codex", status: { type: "idle" } } };
+      }
+      if (apiPath === "/api/read/history") {
+        // 裁剪后只剩 turn-1，turn-2（编辑目标）已消失
+        return {
+          threadId: "t-edit",
+          data: [{ id: "turn-1", status: "completed", items: [{ id: "m-1", type: "userMessage", text: "第一轮" }] }],
+        };
+      }
+      return { ok: true };
+    },
+    {
+      initialThreadId: "t-edit",
+      conversationOptions: {
+        getActiveMessageEdit: () => activeEdit,
+        onAbortIdleMessageEdit: async (threadId, opts) => {
+          if (!activeEdit || activeEdit.threadId !== threadId || activeEdit.submitting) return false;
+          const pending = fx.receiptStore.getState().owners.main?.pending;
+          if (pending && pending.action === "editMessage" && pending.threadId === threadId) return false;
+          const snapshot = activeEdit;
+          activeEdit = null;
+          const saved = await fx.composer.saveAbortedMessageEditRecovery({
+            threadId,
+            text: snapshot.text,
+            originalText: snapshot.originalText,
+            quotes: snapshot.quotes,
+            originalQuotes: snapshot.originalQuotes,
+            reason: opts?.reason ?? "",
+          });
+          abortedEvents.push({ threadId, reason: opts?.reason ?? "", saved });
+          if (opts?.reason) notices.push(saved ? `${opts.reason}，你未提交的编辑内容已保留。` : `${opts.reason}，已退出历史消息编辑。`);
+          return true;
+        },
+      },
+      bridgeOptions: {
+        onAbortIdleMessageEdit: (threadId, opts) => {
+          abortedEvents.push({ source: "eventsBridge", threadId, reason: opts?.reason ?? "" });
+        },
+      },
+    },
+  );
+
+  assert.equal(typeof fx.composer.saveAbortedMessageEditRecovery, "function", "LP-0286：composerController 必须提供 saveAbortedMessageEditRecovery");
+
+  // 1) 提交在途（submitting: true）绝不被自动退出
+  activeEdit = {
+    threadId: "t-edit",
+    turnId: "turn-2",
+    messageId: "m-2",
+    text: "修改中",
+    originalText: "原文",
+    quotes: [],
+    originalQuotes: [],
+    submitting: true,
+  };
+  await fx.conversation.reloadThread("t-edit");
+  assert.ok(activeEdit, "提交在途的行内编辑不得被历史裁剪自动退出");
+  assert.equal(abortedEvents.length, 0);
+
+  // 2) 空闲态目标轮次在历史裁剪中消失 -> 自动退出并保存未提交修改文字与引用（id 前缀 aborted-edit-）
+  activeEdit = {
+    threadId: "t-edit",
+    turnId: "turn-2",
+    messageId: "m-2",
+    text: "已修改未提交内容",
+    originalText: "原文",
+    quotes: [{ id: "q1", kind: "message", text: "引用片段" }],
+    originalQuotes: [],
+    submitting: false,
+  };
+  await fx.conversation.reloadThread("t-edit");
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(activeEdit, null, "目标轮次被裁剪后空闲编辑态必须自动退出");
+  const savedRecoveries = await fx.composer.listFailedRecoveries("t-edit");
+  assert.equal(savedRecoveries.length, 1, "未提交的编辑内容必须写入失败输入恢复横幅");
+  assert.match(savedRecoveries[0].id, /^aborted-edit-/);
+  assert.equal(savedRecoveries[0].action, "editMessage");
+  assert.equal(savedRecoveries[0].draft.text, "已修改未提交内容");
+  assert.equal(savedRecoveries[0].draft.quotes.length, 1);
+  assert.match(notices.at(-1) ?? "", /已保留/);
+
+  // 3) eventsBridge 收到外部 turn/started 与 contextCompaction 均须触发 onAbortIdleMessageEdit
+  fx.eventsBridge.receive({
+    method: "turn/started",
+    params: { threadId: "t-edit", turn: { id: "turn-new", status: "inProgress", items: [] } },
+  });
+  fx.eventsBridge.receive({
+    method: "item/started",
+    params: { threadId: "t-edit", turnId: "turn-new", item: { id: "cmp-1", type: "contextCompaction" } },
+  });
+  const bridgeAborts = abortedEvents.filter(item => item.source === "eventsBridge");
+  assert.equal(bridgeAborts.length, 2, "eventsBridge 收到 turn/started 与 contextCompaction 时均须触发 onAbortIdleMessageEdit");
+  assert.equal(bridgeAborts[0].threadId, "t-edit");
+  assert.equal(bridgeAborts[1].threadId, "t-edit");
+
+  // 4) 生产启动路径登记 registerMessageEditRecovery
+  const runtimeSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"), "utf8");
+  assert.match(runtimeSrc, /registerMessageEditRecovery\(/, "LP-0286：useWorkspaceRuntime 必须登记 registerMessageEditRecovery");
+});
+
+test("[LP-0288] AGY 点击停止后释放 stopping 恢复消息编辑按钮、按真实回执提示与跨会话隔离（搬自 05-goal-queue-compaction:3452）", async () => {
+  const notices = [];
+  const renderSnapshots = [];
+  let stopResponder = async () => ({ ok: true, threadId: "antigravity-stop-edit-1", stopRequested: true });
+  const fx = await createEditRuntimeFixture(async (apiPath, body) => {
+    if (apiPath === "/api/action/stop") return stopResponder(body);
+    return { ok: true };
+  });
+
+  const computeCanEdit = (phase, threadId, threadReady) => {
+    const stopping = fx.receiptStore.getState().owners.main?.activities.stopping === true;
+    const canEdit = fx.compMod.canEditMessagesForActivity({ readOnly: false, stopping, threadReady });
+    const snap = { phase, stopping, canEdit };
+    renderSnapshots.push(snap);
+    return snap;
+  };
+
+  assert.equal(typeof fx.compMod.canEditMessagesForActivity, "function", "LP-0288：必须导出 canEditMessagesForActivity 门控函数");
+
+  // 1) 正常停止：reloadThread 期间 stopping=true 禁编辑，finally 释放 stopping=false 后触发 onAfterStop 恢复可编辑，并按 AGY 真实回执提示
+  let currentThreadId = "antigravity-stop-edit-1";
+  let currentEpoch = 1;
+  await fx.composer.stopGeneration("main", currentThreadId, {
+    backend: "antigravity",
+    bindingEpoch: currentEpoch,
+    getBindingEpoch: () => currentEpoch,
+    getCurrentThreadId: () => currentThreadId,
+    reloadThread: async () => {
+      computeCanEdit("inside-reloadThread", currentThreadId, true);
+    },
+    onAfterStop: tid => {
+      computeCanEdit("after-stop-finally", tid, true);
+    },
+    onNotice: (msg, isErr) => notices.push({ msg, isErr: Boolean(isErr) }),
+  });
+  assert.equal(fx.receiptStore.getState().owners.main?.activities.stopping, false);
+  assert.equal(renderSnapshots.length, 2, "finally 解除 stopping 后必须补调一次 onAfterStop");
+  assert.deepEqual(renderSnapshots[0], { phase: "inside-reloadThread", stopping: true, canEdit: false });
+  assert.deepEqual(renderSnapshots[1], { phase: "after-stop-finally", stopping: false, canEdit: true });
+  assert.deepEqual(notices.at(-1), { msg: "已请求停止", isErr: false });
+
+  // 2) 停止失败分支同样必须在解除 stopping 后补调 onAfterStop 并提示错误
+  const failRenders = [];
+  stopResponder = async () => {
+    throw new Error("停止失败");
+  };
+  await fx.composer.stopGeneration("main", currentThreadId, {
+    backend: "antigravity",
+    bindingEpoch: currentEpoch,
+    getBindingEpoch: () => currentEpoch,
+    getCurrentThreadId: () => currentThreadId,
+    reloadThread: async () => {},
+    onAfterStop: () => failRenders.push(fx.receiptStore.getState().owners.main?.activities.stopping === true),
+    onNotice: (msg, isErr) => notices.push({ msg, isErr: Boolean(isErr) }),
+  });
+  assert.deepEqual(failRenders, [false], "停止失败退出 finally 时同样应在 stopping=false 后重绘消息");
+  assert.deepEqual(notices.at(-1), { msg: "停止失败", isErr: true });
+
+  // 3) 停止进行中从会话 A 切换到会话 B 并在 B 上发起独立停止，A 返回时绝不误清 B 的 stopping 或误派发 onAfterStop
+  let resolveA;
+  let resolveB;
+  const switchRenders = [];
+  stopResponder = body =>
+    new Promise(resolve => {
+      if (body.threadId === "antigravity-stop-a") resolveA = resolve;
+      else resolveB = resolve;
+    });
+  currentThreadId = "antigravity-stop-a";
+  currentEpoch = 10;
+  const stopA = fx.composer.stopGeneration("main", "antigravity-stop-a", {
+    backend: "antigravity",
+    bindingEpoch: currentEpoch,
+    getBindingEpoch: () => currentEpoch,
+    getCurrentThreadId: () => currentThreadId,
+    reloadThread: async () => {},
+    onAfterStop: tid => switchRenders.push(tid),
+    onNotice: (msg, isErr) => notices.push({ msg, isErr: Boolean(isErr) }),
+  });
+  assert.equal(fx.receiptStore.getState().owners.main?.activities.stopping, true);
+
+  currentThreadId = "antigravity-stop-b";
+  currentEpoch = 11;
+  fx.receiptStore.getState().setActivity("main", { stopping: false });
+  const stopB = fx.composer.stopGeneration("main", "antigravity-stop-b", {
+    backend: "antigravity",
+    bindingEpoch: currentEpoch,
+    getBindingEpoch: () => currentEpoch,
+    getCurrentThreadId: () => currentThreadId,
+    reloadThread: async () => {},
+    onAfterStop: tid => switchRenders.push(tid),
+    onNotice: (msg, isErr) => notices.push({ msg, isErr: Boolean(isErr) }),
+  });
+  assert.equal(fx.receiptStore.getState().owners.main?.activities.stopping, true);
+
+  resolveA({ ok: true, threadId: "antigravity-stop-a", stopRequested: true });
+  await stopA;
+  assert.equal(fx.receiptStore.getState().owners.main?.activities.stopping, true, "旧会话 A 停止收尾不得误清当前会话 B 进行中的 stopping");
+  assert.deepEqual(switchRenders, [], "旧会话 A 停止收尾不得向已切换的会话 B 误触发 onAfterStop");
+
+  resolveB({ ok: true, threadId: "antigravity-stop-b", stopped: true });
+  await stopB;
+  assert.equal(fx.receiptStore.getState().owners.main?.activities.stopping, false);
+  assert.deepEqual(switchRenders, ["antigravity-stop-b"]);
+  assert.deepEqual(notices.at(-1), { msg: "本轮已结束", isErr: false });
+
+  // 4) WorkspaceRootApp.tsx 必须将 stopping 接入 paneIdentity.capabilities.canEditMessages 门控
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(rootSrc, /canEditMessages\s*:/, "LP-0288：WorkspaceRootApp 必须向 paneIdentity 传入受 stopping 门控的 canEditMessages");
+});
+
+test("[LP-0289] 历史编辑提交前持久保存修改文字，不能把普通输入框草稿误作编辑内容（搬自 06-sidebar-prompt-queue-receipts:5620）", async () => {
+  let resolveEdit;
+  const ordinaryDraft = {
+    text: "操作期间保留的普通草稿",
+    fileMentions: [],
+    skills: [],
+    inlineQuotes: [],
+    quotes: [],
+    attachments: [],
+    goalMode: false,
+    scheduledAtMs: null,
+  };
+  let editRequestCount = 0;
+  const fx = await createEditRuntimeFixture(
+    async apiPath => {
+      if (apiPath === "/api/action/editMessage") {
+        editRequestCount += 1;
+        if (editRequestCount === 1) {
+          return new Promise(resolve => {
+            resolveEdit = resolve;
+          });
+        }
+        return { requestId: "req-edit-2", state: "failed", result: { ok: false, message: "编辑提交被拒绝" } };
+      }
+      return { ok: true };
+    },
+    {
+      initialThreadId: "main",
+      conversationOptions: {
+        draftBacking: undefined,
+      },
+    },
+  );
+  // 注入共享 draftBacking，验证持久化记录与失败恢复衔接
+  const convWithPersistence = fx.convMod.createConversationController({
+    transport: {
+      requestJson: async (apiPath, body, opts) => {
+        if (apiPath === "/api/action/editMessage") {
+          editRequestCount += 1;
+          if (editRequestCount === 1) {
+            return new Promise(resolve => {
+              resolveEdit = resolve;
+            });
+          }
+          return { requestId: "req-edit-2", state: "failed", result: { ok: false, message: "编辑提交被拒绝" } };
+        }
+        return { ok: true };
+      },
+      randomId: () => `req-edit-${editRequestCount + 1}`,
+      getAuthScope: () => "scope-1",
+      getAuthEpoch: () => fx.receiptStore.getState().authEpoch,
+    },
+    threadLiveStore: fx.liveStore,
+    receiptStore: fx.receiptStore,
+    initialThreadId: "main",
+    draftBacking: fx.draftBacking,
+  });
+
+  await fx.composer.saveDraft("main", ordinaryDraft);
+
+  const payload = {
+    threadId: "main",
+    turnId: "old-turn",
+    messageId: "old-message",
+    prompt: "修改后的历史问题",
+    quotes: [{ id: "q1", kind: "message", text: "引用内容" }],
+    historyHead: "native-head",
+    clientUserMessageId: "edited-client",
+  };
+  const submission = convWithPersistence.submitMessageEdit(payload);
+  await Promise.resolve();
+  await Promise.resolve();
+
+  const pendingEntry = fx.receiptStore.getState().owners.main?.pending;
+  assert.ok(pendingEntry, "提交期间必须登记 pending 记录");
+  assert.equal(pendingEntry.draft?.text, payload.prompt, "pending 持久化记录必须保存修改后的 payload.prompt");
+  assert.equal(pendingEntry.draft?.quotes?.length, 1, "pending 持久化记录必须保存编辑引用");
+  assert.equal(pendingEntry.editPayload?.clientUserMessageId, "edited-client");
+  assert.equal((await fx.composer.loadDraft("main"))?.text, ordinaryDraft.text, "编辑提交前不能覆盖原有普通草稿");
+  const receiptStoreMod = await importWorkspaceModule("apps/elves-workspace/src/stores/receiptStore.ts");
+  assert.equal(
+    typeof receiptStoreMod.isOrdinaryInputPendingRecord === "function" && receiptStoreMod.isOrdinaryInputPendingRecord(pendingEntry),
+    true,
+    "失败后的编辑文字可沿用普通草稿恢复",
+  );
+
+  resolveEdit({
+    requestId: "req-edit-1",
+    state: "completed",
+    result: { ok: true, threadId: "main", deliveryState: "accepted", clientUserMessageId: "edited-client", turnId: "new-turn" },
+  });
+  await submission;
+  assert.equal((await fx.composer.loadDraft("main"))?.text, ordinaryDraft.text, "编辑提交成功后原有普通草稿仍完整保留");
+
+  // 失败路径：自动写入失败输入恢复横幅，且仍不覆盖普通草稿
+  const failOut = await convWithPersistence.submitMessageEdit({
+    ...payload,
+    prompt: "失败需要恢复的历史问题",
+    clientUserMessageId: "edited-client-fail",
+  });
+  assert.equal(failOut.status, "failed");
+  const recoveries = await fx.composer.listFailedRecoveries("main");
+  assert.equal(recoveries.length, 1, "编辑失败后必须写入失败输入恢复记录");
+  assert.equal(recoveries[0].action, "editMessage");
+  assert.equal(recoveries[0].draft.text, "失败需要恢复的历史问题");
+  assert.equal((await fx.composer.loadDraft("main"))?.text, ordinaryDraft.text, "失败恢复不得覆盖原有普通草稿");
+});
+
+test("[LP-0626] thread/editProgress 分阶段进度文案与三实例确认送达后原位原子切换（搬自 02-attachments-fast-usage:1048 & C3-0176）", async () => {
+  const progressLog = [];
+  const protocolMessageEdit = await importWorkspaceModule("apps/elves-workspace/src/protocol/messages/message-edit.ts");
+  let resolveEdit;
+  const fx = await createEditRuntimeFixture(
+    async apiPath => {
+      if (apiPath === "/api/action/editMessage") {
+        return new Promise(resolve => {
+          resolveEdit = resolve;
+        });
+      }
+      return { ok: true };
+    },
+    {
+      initialThreadId: "antigravity-progress",
+      bridgeOptions: {
+        onMessageEditProgress: (threadId, stage) => {
+          progressLog.push({ threadId, stage, text: protocolMessageEdit.formatMessageEditProgressText(stage) });
+        },
+      },
+    },
+  );
+
+  // 1) 预置 3 轮历史，编辑第 2 轮（turn-2），验证确认送达后 turn-1 原位保留、turn-2/turn-3 旧分支移除、同帧写入新消息且本地回退回声不清屏
+  fx.liveStore.getState().ingestTurnsPatch("antigravity-progress", {
+    mode: "replace",
+    turns: [
+      { id: "turn-1", status: "completed", items: [{ id: "u-1", type: "userMessage", text: "第一轮" }] },
+      { id: "turn-2", status: "completed", items: [{ id: "u-2", type: "userMessage", text: "第二轮旧问题" }] },
+      { id: "turn-3", status: "completed", items: [{ id: "u-3", type: "userMessage", text: "第三轮旧分支" }] },
+    ],
+  });
+
+  const submitPromise = fx.conversation.submitMessageEdit({
+    threadId: "antigravity-progress",
+    turnId: "turn-2",
+    messageId: "u-2",
+    prompt: "第二轮修改后的问题",
+    clientUserMessageId: "edit-cid-1",
+  });
+  await Promise.resolve();
+
+  // 2) 分阶段进度事件：thread/editProgress 转发至 onMessageEditProgress
+  fx.eventsBridge.receive({ method: "thread/editProgress", params: { threadId: "antigravity-progress", stage: "rewinding" } });
+  fx.eventsBridge.receive({ method: "thread/editProgress", params: { threadId: "antigravity-progress", stage: "reconnecting" } });
+  fx.eventsBridge.receive({ method: "thread/editProgress", params: { threadId: "antigravity-progress", stage: "sending" } });
+  assert.deepEqual(
+    progressLog.map(entry => [entry.threadId, entry.stage, entry.text]),
+    [
+      ["antigravity-progress", "rewinding", "正在回退本轮，请勿重复发送。"],
+      ["antigravity-progress", "reconnecting", "正在重新连接，请勿重复发送。"],
+      ["antigravity-progress", "sending", "正在发送并确认送达，请勿重复发送。"],
+    ],
+  );
+
+  // 3) 本地编辑在途收到本次编辑自己的 remote/threadReverted 回声 -> 吸收回声，不得整页清空 turn-1
+  fx.eventsBridge.receive({ method: "remote/threadReverted", params: { threadId: "antigravity-progress" } });
+  assert.equal(
+    fx.liveStore.getState().byThreadId["antigravity-progress"]?.turns.some(t => t.id === "turn-1"),
+    true,
+    "本地编辑在途收到自身 remote/threadReverted 回声时必须保留编辑前历史轮次，不得清屏",
+  );
+
+  // 4) 编辑确认送达 -> 同帧原子裁剪旧分支（turn-2/turn-3）并切入新轮次（turn-2-new），turn-1 原位保留
+  resolveEdit({
+    requestId: "req-edit-1",
+    state: "completed",
+    result: {
+      ok: true,
+      threadId: "antigravity-progress",
+      turnId: "turn-2-new",
+      messageId: "u-2-new",
+      item: { id: "u-2-new", type: "userMessage", text: "第二轮修改后的问题", clientId: "edit-cid-1" },
+    },
+  });
+  const outcome = await submitPromise;
+  assert.equal(outcome.status, "completed");
+  const finalTurns = fx.liveStore.getState().byThreadId["antigravity-progress"]?.turns ?? [];
+  assert.deepEqual(
+    finalTurns.map(t => t.id),
+    ["turn-1", "turn-2-new"],
+    "确认送达后必须原位保留 turn-1、移除旧分支 turn-2/turn-3 并同帧写入新轮 turn-2-new",
+  );
+  assert.equal(finalTurns[1].items[0]?.text, "第二轮修改后的问题");
+
+  // 5) 生产启动路径接入 registerConversationEventsHostHooks.applyMessageEditProgress
+  const runtimeSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"), "utf8");
+  assert.match(
+    runtimeSrc,
+    /registerConversationEventsHostHooks\([\s\S]*?applyMessageEditProgress\s*:/,
+    "LP-0626：useWorkspaceRuntime 必须登记真实 applyMessageEditProgress",
+  );
+});
+
+test("[LP-0628] WorkspaceRootApp 透传 updateMessageEditor 全能力、messageEditRevertsFiles 门控与陈旧检测", async () => {
+  const convMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/conversationController.ts");
+  assert.equal(typeof convMod.isMessageEditStale, "function", "LP-0628：必须导出 isMessageEditStale 陈旧判定函数");
+
+  // 1) 历史编辑模式（messageEditHistory=true）：editHistoryHead 变化即判定陈旧（unavailable）
+  assert.equal(
+    convMod.isMessageEditStale(
+      { turnId: "t1", messageId: "m1", historyHead: "head-1" },
+      { capabilities: { messageEditHistory: true }, editHistoryHead: "head-2" },
+    ),
+    true,
+  );
+  assert.equal(
+    convMod.isMessageEditStale(
+      { turnId: "t1", messageId: "m1", historyHead: "head-1" },
+      { capabilities: { messageEditHistory: true }, editHistoryHead: "head-1" },
+    ),
+    false,
+  );
+  // 2) 单条编辑模式（AGY）：editableMessage 变更即判定陈旧
+  assert.equal(
+    convMod.isMessageEditStale(
+      { turnId: "t1", messageId: "m1", historyHead: "head-1" },
+      { capabilities: { messageEditHistory: false }, editableMessage: { turnId: "t2", messageId: "m2" }, editHistoryHead: "head-1" },
+    ),
+    true,
+  );
+
+  // 3) WorkspaceRootApp 严格按 thread.capabilities.messageEditRevertsFiles === true 构造 editingCapabilities 并透传全部状态行 props
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(rootSrc, /messageEditRevertsFiles\s*:/, "LP-0628：WorkspaceRootApp 必须显式读取 messageEditRevertsFiles 能力");
+  assert.match(rootSrc, /messageEditModelSettings\s*:/, "LP-0628：WorkspaceRootApp 必须显式读取 messageEditModelSettings 能力");
+  assert.match(rootSrc, /agyOnboardingTerminal\s*:/, "LP-0628：WorkspaceRootApp 必须显式读取 agyOnboardingTerminal 能力");
+  assert.match(rootSrc, /editingCapabilities(?:\s*:|\s*,)/, "LP-0628：WorkspaceRootApp 必须透传 editingCapabilities");
+  assert.match(rootSrc, /editingProgressStage\s*:/, "LP-0628：WorkspaceRootApp 必须透传 editingProgressStage");
+  assert.match(rootSrc, /editingUnavailable(?:\s*:|\s*,)/, "LP-0628：WorkspaceRootApp 必须透传 editingUnavailable");
+  assert.match(rootSrc, /editingLocked(?:\s*:|\s*,)/, "LP-0628：WorkspaceRootApp 必须透传 editingLocked");
+  assert.match(rootSrc, /editingPending(?:\s*:|\s*,)/, "LP-0628：WorkspaceRootApp 必须透传 editingPending");
+  assert.match(rootSrc, /threadModelId\s*:/, "LP-0628：WorkspaceRootApp 必须透传 threadModelId");
+  assert.match(rootSrc, /threadReasoningEffort\s*:/, "LP-0628：WorkspaceRootApp 必须透传 threadReasoningEffort");
+});
+
+test("[LP-0847] WorkspaceRootApp 向行内编辑框透传 editingError（映射 statusMessage/isErrorStatus）与 onClearEditingError", async () => {
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(rootSrc, /editingError\s*:/, "LP-0847：WorkspaceRootApp 必须向 ConversationPane 透传 editingError");
+  assert.match(rootSrc, /onClearEditingError\s*:/, "LP-0847：WorkspaceRootApp 必须向 ConversationPane 透传 onClearEditingError");
+
+  // 验证真实编辑失败链路下，普通错误不静默吞掉而是带回 error 供行内编辑状态栏（statusMessage/isErrorStatus）展示
+  const fx = await createEditRuntimeFixture(
+    async () => ({
+      requestId: "req-edit-1",
+      state: "failed",
+      result: { ok: false, message: "后端拒绝编辑：消息已变更" },
+    }),
+    { initialThreadId: "codex-err-1" },
+  );
+  const out = await fx.conversation.submitMessageEdit({
+    threadId: "codex-err-1",
+    turnId: "t-1",
+    messageId: "m-1",
+    prompt: "新文本",
+    clientUserMessageId: "cid-err-1",
+  });
+  assert.equal(out.status, "failed");
+  assert.equal(out.error, "后端拒绝编辑：消息已变更");
+  const protocolMessageEdit = await importWorkspaceModule("apps/elves-workspace/src/protocol/messages/message-edit.ts");
+  const evaluated = protocolMessageEdit.evaluateMessageEditState({
+    text: "新文本",
+    originalText: "旧文本",
+    revertsFiles: true,
+    error: out.error,
+  });
+  assert.equal(evaluated.statusText, "后端拒绝编辑：消息已变更");
+  assert.equal(evaluated.isErrorStatus, true);
+  assert.equal(evaluated.showRevertHint, false, "存在状态错误文案时必须替代左侧回退提示");
+});
+
+let sharedComposerSsrServer = null;
+async function getComposerSsrServer() {
+  if (!sharedComposerSsrServer) {
+    const { createServer } = await import("vite");
+    sharedComposerSsrServer = await createServer({
+      configFile: path.join(REPO_ROOT, "apps/elves-workspace/vite.config.ts"),
+      root: path.join(REPO_ROOT, "apps/elves-workspace"),
+      server: { middlewareMode: true, ws: false },
+      appType: "custom",
+      logLevel: "error",
+      optimizeDeps: { noDiscovery: true },
+    });
+  }
+  return sharedComposerSsrServer;
+}
+
+test.after(async () => {
+  if (sharedComposerSsrServer) {
+    await sharedComposerSsrServer.close();
+    sharedComposerSsrServer = null;
+  }
+});
+
+// LP-0242：旧用例原样搬自 temp/logic-parity/ref/scripts/harness-ui-state/20-theme-session-isolation-mobile.case.mjs:3644「跨会话隔离：按目标后端判断审批权限」
+test("[LP-0242] 跨会话隔离：按目标后端判断审批权限，并在 WorkspaceRootApp 接入 paneIdentity.capabilities.canApprove", async () => {
+  const server = await getComposerSsrServer();
+  const rootMod = await server.ssrLoadModule("/src/workspace/WorkspaceRootApp.tsx");
+  assert.equal(typeof rootMod.resolvePaneApprovalsAllowed, "function", "LP-0242：WorkspaceRootApp 必须导出 resolvePaneApprovalsAllowed");
+
+  const sessionObj = {
+    allowApprovals: false,
+    claudeAllowApprovals: true,
+    antigravityAllowApprovals: true,
+    capabilities: { claudeSessions: true, antigravitySessions: true },
+  };
+  // 原旧用例 4 条断言逐条对应：主面板为禁用审批的 Codex 时，主面板保持 false，传入 AGY/Claude 会话对象或 threadId 分别独立读取对应开关返回 true
+  assert.equal(rootMod.resolvePaneApprovalsAllowed({ id: "codex-main", backend: "codex" }, sessionObj, false), false, "主面板 Codex 禁用审批时保持 false");
+  assert.equal(
+    rootMod.resolvePaneApprovalsAllowed({ id: "antigravity-side-1", backend: "antigravity" }, sessionObj, false),
+    true,
+    "主面板在 Codex 时，侧边 Antigravity 会话仍应独立读取 antigravityAllowApprovals",
+  );
+  assert.equal(rootMod.resolvePaneApprovalsAllowed("antigravity-side-1", sessionObj, false), true, "仅传 threadId 时也能识别 Antigravity 审批权限");
+  assert.equal(
+    rootMod.resolvePaneApprovalsAllowed({ id: "claude-00000000-0000-0000-0000-000000000001", backend: "claude" }, sessionObj, false),
+    true,
+    "主面板在 Codex 时，侧边 Claude 会话应独立读取 claudeAllowApprovals",
+  );
+  assert.equal(
+    rootMod.resolvePaneApprovalsAllowed({ id: "claude-00000000-0000-0000-0000-000000000001", backend: "claude" }, sessionObj, true),
+    false,
+    "全局只读时即使后端允许审批也必须返回 false",
+  );
+
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(rootSrc, /resolveApprovalsAllowed/, "LP-0242：WorkspaceRootApp 生产代码必须调用 resolveApprovalsAllowed");
+  assert.match(rootSrc, /capabilityOverrides\s*:\s*\{[\s\S]*?canApprove\s*:/, "LP-0242：createConversationPaneIdentity 必须传入按所属后端判定的 canApprove");
+});
+
+// LP-0314：旧用例原样搬自 temp/logic-parity/ref/scripts/harness-ui-state/07-ownership-deletion-send-recovery.case.mjs:4703「同授权切到另一会话后原发送成功仍清理原稿，不清当前会话新稿」
+test("[LP-0314] 同授权切到另一会话后原发送成功仍清理原稿，不清当前会话新稿", async () => {
+  const server = await getComposerSsrServer();
+  const rootMod = await server.ssrLoadModule("/src/workspace/WorkspaceRootApp.tsx");
+  assert.equal(typeof rootMod.isSameComposerSendTarget, "function", "LP-0314：WorkspaceRootApp 必须导出 isSameComposerSendTarget 守卫");
+
+  const { createComposerController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerController.ts");
+  const { createReceiptStore, createThreadLiveStore, useSessionStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/index.ts");
+
+  const kv = new Map();
+  const liveStore = createThreadLiveStore();
+  const receiptStore = createReceiptStore();
+  useSessionStore.setState({ connected: true, readOnly: false, deviceId: "dev-1", selectedThreadId: "main" });
+
+  let resolveSend = null;
+  const composer = createComposerController({
+    threadLiveStore: liveStore,
+    receiptStore,
+    draftBacking: {
+      get: k => kv.get(k) ?? null,
+      set: (k, v) => {
+        kv.set(k, v);
+      },
+      remove: k => {
+        kv.delete(k);
+      },
+    },
+    transport: {
+      getAuthScope: () => "scope-1",
+      getAuthEpoch: () => receiptStore.getState().authEpoch,
+      isReadOnly: () => false,
+      randomId: () => "id-314",
+      requestJson: () =>
+        new Promise(resolve => {
+          resolveSend = resolve;
+        }),
+    },
+  });
+
+  await composer.saveDraft("main", { ...viewProjectors.EMPTY_COMPOSER_DRAFT, text: "主会话原稿" });
+  const sentTarget = { creating: false, threadId: "main", authEpoch: 1, authScope: "scope-1" };
+  const sendPromise = composer.submitMessage({
+    ownerKey: "main",
+    creating: false,
+    threadId: "main",
+    backend: "codex",
+    draft: { ...viewProjectors.EMPTY_COMPOSER_DRAFT, text: "主会话原稿" },
+  });
+  await Promise.resolve();
+
+  // 发送在途切到 control 并键入新草稿
+  let currentTarget = { creating: false, threadId: "control", authEpoch: 1, authScope: "scope-1" };
+  let editorDraftText = "另一会话的新稿";
+  await composer.saveDraft("control", { ...viewProjectors.EMPTY_COMPOSER_DRAFT, text: editorDraftText });
+
+  resolveSend({
+    requestId: "id-314",
+    state: "completed",
+    result: { ok: true, threadId: "main", turnId: "turn-main-1", messageId: "msg-main-1" },
+  });
+  const outcome = await sendPromise;
+  assert.equal(outcome.status, "completed");
+
+  if (rootMod.isSameComposerSendTarget(sentTarget, currentTarget)) {
+    editorDraftText = "";
+  }
+  assert.equal(await composer.loadDraft("main"), null, "原会话 main 的持久化草稿必须清理");
+  assert.equal((await composer.loadDraft("control"))?.text, "另一会话的新稿", "当前会话 control 持久化草稿必须完整保留");
+  assert.equal(editorDraftText, "另一会话的新稿", "当前编辑器输入内容必须完整保留");
+  assert.equal(rootMod.isSameComposerSendTarget(sentTarget, { creating: false, threadId: "main", authEpoch: 1, authScope: "scope-1" }), true);
+  assert.equal(rootMod.isSameComposerSendTarget(sentTarget, { creating: false, threadId: "main", authEpoch: 2, authScope: "scope-1" }), false);
+
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(rootSrc, /isSameComposerSendTarget\(/, "LP-0314：WorkspaceRootApp handleSubmitPrompt 必须在清空编辑器草稿前校验当前活跃目标");
+});
+
+// LP-0328：旧用例对齐 temp/logic-parity/ref/scripts/user-message-nav.test.mjs:992「user-message-nav: 书签持久化、跨会话/跨授权隔离、点击不冒泡不跳转、无稳定键禁用」
+test("[LP-0328] user-message-nav 书签跨授权隔离：WorkspaceRootApp 透传 navOwnerScope=authState.authScope", async () => {
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const server = await getComposerSsrServer();
+  const { NavPreviewBubble } = await server.ssrLoadModule("/src/workspace/conversation/UserMessageNavPreview.tsx");
+  const navProtocol = await importWorkspaceModule("apps/elves-workspace/src/protocol/conversation/user-message-nav.ts");
+  const kv = new Map();
+  const storage = {
+    getItem: k => kv.get(k) ?? null,
+    setItem: (k, v) => {
+      kv.set(k, String(v));
+    },
+  };
+  const store = navProtocol.createBookmarkStore({ storage });
+  assert.equal(store.toggle("scope-alpha", "thread-bm-1", "turn-1"), true);
+  assert.deepEqual(store.list("scope-alpha", "thread-bm-1"), ["turn-1"]);
+  assert.ok(storage.getItem(navProtocol.USER_MSG_NAV_BOOKMARK_STORAGE_KEY)?.includes("turn-1"));
+
+  // 同 threadId 切换不同授权作用域 -> 严格隔离为空
+  assert.deepEqual(store.list("scope-beta", "thread-bm-1"), [], "不同授权查看同 ID 会话书签必须隔离为空");
+
+  // 切到另一会话 -> 严格隔离为空
+  assert.deepEqual(store.list("scope-alpha", "thread-bm-2"), [], "不同会话书签必须隔离为空");
+
+  // 重新挂载新实例回到原 scope + threadId -> 书签从持久化恢复
+  const restored = navProtocol.createBookmarkStore({ storage });
+  assert.deepEqual(restored.list("scope-alpha", "thread-bm-1"), ["turn-1"], "重新回到原授权作用域与会话时须从持久化恢复书签");
+
+  // 无稳定键条目 -> 书签按钮禁用（disabled + aria-disabled="true"）
+  const disabledPreviewHtml = renderToStaticMarkup(
+    React.createElement(NavPreviewBubble, {
+      entry: { id: "u-no-key", messageId: "u-no-key", bookmarkKey: "", preview: "无稳定键消息", index: 4, loaded: true, artifacts: [] },
+      bookmarked: false,
+      topOffsetPx: 100,
+      loading: false,
+      errorText: "",
+      bookmarkBtnRef: { current: null },
+      onToggleBookmark: () => {},
+      onJump: () => {},
+      onRetryRemote: () => {},
+      onKeyDown: () => {},
+      onMouseEnter: () => {},
+      onMouseLeave: () => {},
+    }),
+  );
+  assert.match(disabledPreviewHtml, /disabled=""/, "无稳定键条目书签按钮必须禁用");
+  assert.match(disabledPreviewHtml, /aria-disabled="true"/, "无稳定键条目书签按钮须带 aria-disabled=true");
+
+  // 生产宿主 WorkspaceRootApp 必须向 ConversationPane 透传 navOwnerScope（含 authState.authScope）
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(rootSrc, /navOwnerScope\s*:\s*authState\.authScope/, "LP-0328：WorkspaceRootApp 必须透传 navOwnerScope={authState.authScope}");
+});
+
+test("[LP-0452] 异步问答宿主接线：ConversationDockStage 透传查回执/解锁/backendOnline，WorkspaceRootApp 绑定 controller", async () => {
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const server = await getComposerSsrServer();
+  const { ConversationDockStage } = await server.ssrLoadModule("/src/workspace/conversation/ConversationDockStage.tsx");
+  const pane = createConversationPaneIdentity({ paneId: "main-pane", paneKind: "main", threadId: "t-async-1", backend: "codex" });
+
+  // 后端离线（connected: false）+ unknown 异步问答 -> 透传 backendOnline=false 禁用查回执并展示离线/确认文案
+  const html = renderToStaticMarkup(
+    React.createElement(ConversationDockStage, {
+      props: {
+        pane,
+        items: [],
+        connected: false,
+        onCheckAsyncReceipt: () => {},
+        onUnlockAsyncReceipt: () => {},
+      },
+      currentDockMode: "card",
+      updateDockMode: () => {},
+      dispatchDockEvent: () => {},
+      effectiveApprovals: [],
+      effectiveQuestions: [
+        {
+          id: "q-async-unknown",
+          isAsync: true,
+          status: "confirming",
+          submissionState: "unknown",
+          hasLocalReceipt: true,
+          receiptSkip: false,
+          questions: [{ id: "f1", prompt: "是否继续？" }],
+        },
+      ],
+      effectiveElicitations: [],
+      hasActiveDock: true,
+      compactComposerForDock: false,
+      onSubmitPrompt: () => {},
+      onPreviewAttachmentImage: () => {},
+    }),
+  );
+  assert.ok(html.includes("正在确认回答结果。"), "unknown 异步问答须展示确认状态文案");
+  assert.ok(html.includes("查回执") && html.includes("已人工确认"), "unknown 异步问答须展示「查回执」与「已人工确认」");
+  assert.match(
+    html,
+    /disabled=""[^>]*aria-label="只查询原问答提交回执，不会重复提交"|aria-label="只查询原问答提交回执，不会重复提交"[^>]*disabled=""/,
+    "LP-0452：ConversationDockStage 必须透传 backendOnline={props.connected !== false} 使离线态禁用查回执",
+  );
+
+  const typesSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/conversationPaneTypes.ts"), "utf8");
+  const stageSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationDockStage.tsx"), "utf8");
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(typesSrc, /onCheckAsyncReceipt\?:/, "conversationPaneTypes 须声明 onCheckAsyncReceipt");
+  assert.match(typesSrc, /onUnlockAsyncReceipt\?:/, "conversationPaneTypes 须声明 onUnlockAsyncReceipt");
+  assert.match(
+    stageSrc,
+    /backendOnline=\{props\.connected !== false\}/,
+    "ConversationDockStage 须向 ApprovalDock 透传 backendOnline={props.connected !== false}",
+  );
+  assert.match(stageSrc, /onCheckAsyncReceipt=\{props\.onCheckAsyncReceipt\}/, "ConversationDockStage 须透传 onCheckAsyncReceipt");
+  assert.match(stageSrc, /onUnlockAsyncReceipt=\{props\.onUnlockAsyncReceipt\}/, "ConversationDockStage 须透传 onUnlockAsyncReceipt");
+  assert.match(
+    rootSrc,
+    /onCheckAsyncReceipt\s*:[\s\S]*?recoverAsyncQuestionReceipts/,
+    "WorkspaceRootApp 须接入 onCheckAsyncReceipt -> recoverAsyncQuestionReceipts",
+  );
+  assert.match(
+    rootSrc,
+    /onUnlockAsyncReceipt\s*:[\s\S]*?dismissAsyncQuestionReceipt/,
+    "WorkspaceRootApp 须接入 onUnlockAsyncReceipt -> dismissAsyncQuestionReceipt",
+  );
+});
+
+test("[LP-0455] 只读或无远程审批权限的非子智能体面板仍渲染审批/问答卡片与无权提示（subagent 除外）", async () => {
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const server = await getComposerSsrServer();
+  const { useConversationDockController } = await server.ssrLoadModule("/src/workspace/conversation/ConversationPaneHelpers.tsx");
+  const { ConversationDockStage } = await server.ssrLoadModule("/src/workspace/conversation/ConversationDockStage.tsx");
+
+  const sampleApproval = {
+    id: "ap-ro-1",
+    kind: "unknown",
+    method: "custom/unknownApproval",
+    title: "等待你的授权",
+    description: "ls -la",
+  };
+  const sampleQuestion = {
+    id: "q-ro-1",
+    isAsync: true,
+    questions: [{ id: "f1", prompt: "请确认环境" }],
+  };
+
+  function HarnessDockProbe({ pane, approvals = [], questions = [] }) {
+    const dock = useConversationDockController({
+      pane,
+      windowMode: "live_tail",
+      itemsCount: 1,
+      approvals,
+      questions,
+      elicitations: [],
+    });
+    return React.createElement(
+      "div",
+      {
+        "data-effective-approvals": String(dock.effectiveApprovals.length),
+        "data-effective-questions": String(dock.effectiveQuestions.length),
+        "data-has-active-dock": String(dock.hasActiveDock),
+      },
+      React.createElement(ConversationDockStage, {
+        props: { pane, items: [], connected: true },
+        currentDockMode: dock.currentDockMode,
+        updateDockMode: dock.updateDockMode,
+        dispatchDockEvent: dock.dispatchDockEvent,
+        effectiveApprovals: dock.effectiveApprovals,
+        effectiveQuestions: dock.effectiveQuestions,
+        effectiveElicitations: dock.effectiveElicitations,
+        hasActiveDock: dock.hasActiveDock,
+        compactComposerForDock: dock.compactComposerForDock,
+        onSubmitPrompt: () => {},
+        onPreviewAttachmentImage: () => {},
+      }),
+    );
+  }
+
+  // 1) 主面板可写但单后端禁用审批（canApprove: false, readOnly: false）-> 仍展示审批内容与「此设备没有远程审批权限。」
+  const noApprovePane = createConversationPaneIdentity({
+    paneId: "main-pane",
+    paneKind: "main",
+    threadId: "t-ro-1",
+    backend: "codex",
+    capabilityOverrides: { readOnly: false, canApprove: false },
+  });
+  const noApproveHtml = renderToStaticMarkup(React.createElement(HarnessDockProbe, { pane: noApprovePane, approvals: [sampleApproval] }));
+  assert.ok(noApproveHtml.includes('data-effective-approvals="1"'), "无审批权限主面板不得清空 effectiveApprovals");
+  assert.ok(noApproveHtml.includes('data-has-active-dock="true"'), "无审批权限主面板须保持 hasActiveDock=true");
+  assert.ok(noApproveHtml.includes("等待你的授权"), "无审批权限主面板须渲染审批标题");
+  assert.ok(noApproveHtml.includes("此设备没有远程审批权限。"), "无审批权限主面板须在底部提示「此设备没有远程审批权限。」");
+
+  // 2) 只读主面板收到问答请求 -> 仍展示问答内容与「此设备没有问答回复权限，请使用有权限的远程设备处理。」
+  const readOnlyPane = createConversationPaneIdentity({
+    paneId: "main-pane",
+    paneKind: "main",
+    threadId: "t-ro-2",
+    backend: "codex",
+    capabilityOverrides: { readOnly: true },
+  });
+  const readOnlyQHtml = renderToStaticMarkup(React.createElement(HarnessDockProbe, { pane: readOnlyPane, questions: [sampleQuestion] }));
+  assert.ok(readOnlyQHtml.includes('data-effective-questions="1"'), "只读主面板不得清空 effectiveQuestions");
+  assert.ok(readOnlyQHtml.includes("此设备没有问答回复权限，请使用有权限的远程设备处理。"), "只读主面板问答须展示无权提示");
+
+  // 3) subagent 面板强制不展示任何审批/问答
+  const subagentPane = createConversationPaneIdentity({ paneId: "sub-1", paneKind: "subagent", threadId: "t-sub-1", backend: "codex" });
+  const subHtml = renderToStaticMarkup(React.createElement(HarnessDockProbe, { pane: subagentPane, approvals: [sampleApproval], questions: [sampleQuestion] }));
+  assert.ok(subHtml.includes('data-effective-approvals="0"'), "subagent 面板必须清空 effectiveApprovals");
+  assert.ok(subHtml.includes('data-has-active-dock="false"'), "subagent 面板 hasActiveDock 必须为 false");
+});
+
+test("[LP-0456] Claude nativeDialog 审批回调完整透传 optionId / optionIndex / feedback 到 approval.submitApproval", async () => {
+  const server = await getComposerSsrServer();
+  const rootMod = await server.ssrLoadModule("/src/workspace/WorkspaceRootApp.tsx");
+  assert.equal(typeof rootMod.buildApprovalSubmitOptions, "function", "LP-0456：WorkspaceRootApp 必须导出 buildApprovalSubmitOptions 透传辅助");
+
+  const { createApprovalController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/approvalController.ts");
+  const { createReceiptStore, createThreadLiveStore, useSessionStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/index.ts");
+
+  const posted = [];
+  const receiptStore = createReceiptStore();
+  const liveStore = createThreadLiveStore();
+  useSessionStore.setState({ connected: true, readOnly: false, deviceId: "dev-1" });
+  const approvalCtrl = createApprovalController({
+    threadLiveStore: liveStore,
+    receiptStore,
+    transport: {
+      getAuthEpoch: () => receiptStore.getState().authEpoch,
+      isReadOnly: () => false,
+      randomId: () => `req-456-${posted.length + 1}`,
+      requestJson: async (apiPath, body) => {
+        posted.push({ apiPath, body });
+        return { requestId: `req-456-${posted.length}`, state: "completed", result: { ok: true, requests: [] } };
+      },
+    },
+  });
+
+  const planReq = { id: "nd-plan-1", method: "claude/nativeDialog/requestApproval", params: { nativeDialog: { kind: "plan", state: "waiting" } } };
+  await approvalCtrl.submitApproval("main", "claude:t-1", planReq, rootMod.buildApprovalSubmitOptions("allow_once", { optionIndex: 2 }));
+  await approvalCtrl.submitApproval("main", "claude:t-1", planReq, rootMod.buildApprovalSubmitOptions("deny", { feedback: "补充边界处理" }));
+
+  assert.equal(posted[0].apiPath, "/api/action/approve");
+  assert.equal(posted[0].body.decision, "accept");
+  assert.equal(posted[0].body.option, 2, "Claude 计划审批批准项必须透传原生 optionIndex -> option");
+  assert.equal(posted[1].body.decision, "decline");
+  assert.equal(posted[1].body.feedback, "补充边界处理", "Claude 计划修改意见必须透传 feedback");
+
+  const typesSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/conversationPaneTypes.ts"), "utf8");
+  assert.match(typesSrc, /onApproveDecision\?[\s\S]*?ApprovalDecisionExtra/, "conversationPaneTypes.onApproveDecision 须使用完整 ApprovalDecisionExtra 类型");
+});
+
+test("[LP-0730] 远程退出宿主接线：确认框文案、expectedDeviceId 校验与失败错误提示（WorkspaceRootApp / LoginScreen）", async () => {
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  const loginSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/LoginScreen.tsx"), "utf8");
+
+  // 1) 确认框文案对齐 6072e9be6 shell.js:689：「退出 / 将撤销当前浏览器的访问授权；再次进入需要重新输入访问密钥。 / 退出」
+  assert.match(rootSrc, /将撤销当前浏览器的访问授权；再次进入需要重新输入访问密钥。/, "LP-0730：WorkspaceRootApp 退出确认文案必须与 6072e9be6 一致");
+  assert.match(loginSrc, /将撤销当前浏览器的访问授权；再次进入需要重新输入访问密钥。/, "LP-0730：LoginScreen 退出确认文案必须与 6072e9be6 一致");
+
+  // 2) 打开确认框时快照 deviceId 并向 auth.logout 透传 expectedDeviceId，且捕获 /api/logout 失败弹错误提示不吞错也不产生未处理拒绝
+  assert.match(
+    rootSrc,
+    /kind\s*:\s*"logout"\s*,\s*expectedDeviceId\s*:\s*authState\.deviceId/,
+    "LP-0730：WorkspaceRootApp 打开退出确认框时须快照 authState.deviceId",
+  );
+  assert.match(
+    rootSrc,
+    /auth\s*\.logout\(\{\s*expectedDeviceId\s*:\s*confirmState\.expectedDeviceId\s*\}\)/,
+    "LP-0730：WorkspaceRootApp 确认退出须传 expectedDeviceId",
+  );
+  assert.match(rootSrc, /auth\s*\.logout\([\s\S]*?\.catch\([\s\S]*?showNotice\(/, "LP-0730：WorkspaceRootApp 须捕获 logout 失败并调用 showNotice 提示错误");
+
+  assert.match(loginSrc, /expectedDeviceId/, "LP-0730：LoginScreen 须快照并透传 expectedDeviceId 给 onLogout");
+  assert.match(loginSrc, /onLogout\([\s\S]*?\.catch\([\s\S]*?showToast\(/, "LP-0730：LoginScreen 须捕获 onLogout 失败并提示错误");
+});
+
+// LP-0004（附录 B.6 / 旧位置 assets/harness/features/messages/edited-files.js:16-37,435,464-490）
+test("[LP-0004] 已编辑文件卡点击文件行在卡片内展开修改记录、跨卸载保留展开态并按会话 cwd 显示相对路径", async () => {
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const server = await getComposerSsrServer();
+  const itemViews = await server.ssrLoadModule("/src/workspace/conversation/MessageItemViews.tsx");
+  const { EditedFilesSummaryCard, formatEditedFileRecordsText, setEditedFileRowOpenStateForTest, clearEditedFilesOpenStateForTest } = itemViews;
+
+  assert.equal(typeof formatEditedFileRecordsText, "function", "MessageItemViews 必须导出 formatEditedFileRecordsText");
+  assert.equal(typeof setEditedFileRowOpenStateForTest, "function", "MessageItemViews 必须导出展开状态持久化读写辅助");
+
+  // 1) 相对 cwd 显示路径（Windows 与 POSIX 路径）
+  const winTurns = [
+    {
+      id: "turn-win-1",
+      status: "completed",
+      items: [
+        { id: "a-1", type: "agentMessage", text: "done", status: "completed", phase: "final_answer" },
+        {
+          id: "fc-1",
+          type: "fileChange",
+          status: "completed",
+          changes: [
+            {
+              path: "E:\\code\\proj\\src\\app.ts",
+              kind: "move",
+              diff: "diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-old\n+new",
+            },
+            { path: "E:\\code\\proj\\src\\empty.ts", kind: "add", diff: "" },
+          ],
+        },
+      ],
+    },
+  ];
+  const projected = viewProjectors.projectTurnsToTranscript(winTurns, { backend: "codex", cwd: "E:\\code\\proj" });
+  const cardItem = projected.find(it => it.role === "edited_files");
+  assert.ok(cardItem && cardItem.editedFiles?.length === 2, "应投影出包含 2 个文件的 edited_files 汇总卡");
+  assert.equal(cardItem.editedFiles[0].displayPath, "src/app.ts", "Windows 路径应相对 cwd 去除工作目录前缀");
+  assert.equal(cardItem.editedFiles[1].displayPath, "src/empty.ts", "无 diff 文件也应相对 cwd 显示");
+
+  // 2) 多条修改记录格式（记录 N · 新增/修改/删除/移动 + 去除 diff 文件头 + 空 diff 兜底文案）
+  const singleMove = formatEditedFileRecordsText({
+    path: "E:\\code\\proj\\src\\app.ts",
+    displayPath: "src/app.ts",
+    kind: "rename",
+    records: [
+      { kind: "move", diff: "diff --git a/src/app.ts b/src/app.ts\nindex 111..222 100644\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-old\n+new" },
+    ],
+  });
+  assert.equal(singleMove, "移动\n@@ -1 +1 @@\n-old\n+new", "单条移动记录应显示「移动」且去除 diff 文件头");
+
+  const multiRecords = formatEditedFileRecordsText({
+    path: "/repo/src/multi.ts",
+    displayPath: "src/multi.ts",
+    kind: "update",
+    records: [
+      { kind: "create", diff: "+const a = 1;" },
+      { kind: "update", diff: "" },
+      { kind: "delete", diff: "-const a = 1;" },
+      { kind: "rename", diff: "" },
+    ],
+  });
+  assert.equal(
+    multiRecords,
+    "记录 1 · 新增\n+const a = 1;\n\n记录 2 · 修改\n该次修改未提供差异内容。\n\n记录 3 · 删除\n-const a = 1;\n\n记录 4 · 移动\n该次修改未提供差异内容。",
+    "多条记录必须按操作顺序展示「记录 N · 类型」与空 diff 兜底文案",
+  );
+
+  // 3) 卡片内文件行必须是 <details class="edited-files-row"> 而非打开未暂存 diff 的 <button>；且跨虚拟列表卸载/重挂保留展开状态
+  clearEditedFilesOpenStateForTest();
+  const sampleFiles = [
+    { path: "E:\\code\\proj\\src\\app.ts", displayPath: "src/app.ts", kind: "rename", records: [{ kind: "move", diff: "+new" }] },
+    { path: "E:\\code\\proj\\src\\empty.ts", displayPath: "src/empty.ts", kind: "add", records: [{ kind: "add", diff: "" }] },
+    { path: "E:\\code\\proj\\src\\c.ts", displayPath: "src/c.ts", kind: "update", records: [{ kind: "update", diff: "+c" }] },
+    { path: "E:\\code\\proj\\src\\d.ts", displayPath: "src/d.ts", kind: "delete", records: [{ kind: "delete", diff: "-d" }] },
+  ];
+  const closedHtml = renderToStaticMarkup(
+    React.createElement(EditedFilesSummaryCard, {
+      files: sampleFiles,
+      onOpenDiff: () => {
+        throw new Error("不得再渲染打开未暂存 diff 的按钮分支");
+      },
+    }),
+  );
+  assert.doesNotMatch(closedHtml, /<button[^>]*data-role="edited-file-row"/, "已编辑文件行禁止再渲染打开未暂存 diff 的按钮分支");
+  assert.match(closedHtml, /<details[^>]*data-role="edited-file-row"[^>]*class="edited-files-row/, "每个文件行必须渲染为 <details class=edited-files-row>");
+  assert.match(closedHtml, /<summary[^>]*title="src\/app\.ts"/, "文件行 summary 必须保留完整相对路径 title 悬停说明");
+  assert.match(closedHtml, /再显示 1 个文件/, "超过 3 个文件时必须显示展开按钮");
+
+  // 模拟展开第 2 个无 diff 文件行并跨虚拟列表卸载重挂：必须恢复 open 状态并展示标题与兜底文案
+  setEditedFileRowOpenStateForTest(sampleFiles, "E:\\code\\proj\\src\\empty.ts", true);
+  const reopenedHtml = renderToStaticMarkup(React.createElement(EditedFilesSummaryCard, { files: sampleFiles }));
+  assert.match(reopenedHtml, /<details[^>]*data-file-path="E:\\code\\proj\\src\\empty\.ts"[^>]*open=""/, "卸载重挂后已展开的文件行必须保持 open");
+  assert.match(reopenedHtml, /此轮文件修改记录（按操作顺序）/, "展开详情必须包含标题「此轮文件修改记录（按操作顺序）」");
+  assert.match(reopenedHtml, /新增[\s\S]*该次修改未提供差异内容。/, "无 diff 文件展开后必须显示「该次修改未提供差异内容。」");
+  clearEditedFilesOpenStateForTest();
+
+  // 4) 生产宿主接线：WorkspaceRootApp 与 SubagentSessionView 必须传 cwd，且 WorkspaceRootApp 必须删除 onOpenDiff
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  const subagentSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SubagentSessionView.tsx"), "utf8");
+  const itemViewsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/MessageItemViews.tsx"), "utf8");
+  assert.doesNotMatch(rootSrc, /onOpenDiff\s*:\s*path\s*=>[\s\S]*?openDiffTab/, "WorkspaceRootApp 不得再向已编辑文件卡传入打开未暂存 diff 的 onOpenDiff");
+  assert.match(
+    rootSrc,
+    /projectTurnsToTranscript\(\s*threadSlice\?\.turns\s*,\s*\{[\s\S]*?\bcwd\b/,
+    "WorkspaceRootApp 调用 projectTurnsToTranscript 必须传入 cwd",
+  );
+  assert.match(
+    subagentSrc,
+    /projectTurnsToTranscript\(\s*threadSlice\?\.turns\s*,\s*\{[\s\S]*?\bcwd\b/,
+    "SubagentSessionView 调用 projectTurnsToTranscript 必须传入 cwd",
+  );
+  assert.match(itemViewsSrc, /onToggle=\{[\s\S]*?onToggleOpen\?\.\(\)/, "EditedFilesSummaryCard 文件行 <details> onToggle 必须触发 onToggleOpen 锚定");
+});
+
+// LP-0583（旧位置 assets/harness/features/composer/session-send-controller.js:2291-2326 & turn-error.js:432-445 & 16-ws-binary-media-collapsed.case.mjs:2015-2017）
+test("[LP-0583] Codex 终态限额/过载重试按钮严格按 codexTurnRetry 能力、最新轮次、非只读与空闲态门控", async () => {
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const server = await getComposerSsrServer();
+  const { TurnErrorNotice } = await server.ssrLoadModule("/src/workspace/conversation/MessageItemViews.tsx");
+
+  assert.equal(typeof viewProjectors.canRetryFailedTurn, "function", "workspaceViewProjectors 必须导出 canRetryFailedTurn");
+
+  const turns = [
+    {
+      id: "t-old",
+      status: "failed",
+      items: [{ id: "u-1", type: "userMessage", text: "hi" }],
+      error: { message: "Rate limit exceeded", statusCode: 429, codexErrorInfo: "usageLimitExceeded" },
+    },
+    {
+      id: "t-last",
+      status: "failed",
+      items: [{ id: "u-2", type: "userMessage", text: "again" }],
+      error: { message: "Server overloaded", statusCode: 529, codexErrorInfo: "serverOverloaded" },
+    },
+  ];
+
+  // 1) 未声明 codexTurnRetry 能力或未传 retryGate 时：所有轮次 canRetry 必须为 false
+  const noCapItems = viewProjectors.projectTurnsToTranscript(turns, { backend: "codex", threadId: "th-1" });
+  const noCapErrors = noCapItems.filter(it => it.role === "error");
+  assert.equal(noCapErrors.length, 2);
+  assert.equal(noCapErrors[0].errorPayload?.canRetry, false, "未声明 codexTurnRetry 时历史轮次不得开放重试");
+  assert.equal(noCapErrors[1].errorPayload?.canRetry, false, "未声明 codexTurnRetry 时最新轮次也不得开放重试");
+
+  // 2) 声明 codexTurnRetry=true + Codex + 在线 + 非只读 + 空闲：仅最新轮次 canRetry=true，历史轮次为 false
+  const allowedGate = {
+    codexTurnRetrySupported: true,
+    connected: true,
+    instanceReady: true,
+    readOnly: false,
+    deleting: false,
+    sending: false,
+    stopping: false,
+    fastSaving: false,
+    busy: false,
+    hasPendingReceipt: false,
+    compacting: false,
+    hasPendingRequests: false,
+  };
+  const okItems = viewProjectors.projectTurnsToTranscript(turns, {
+    backend: "codex",
+    threadId: "th-1",
+    threadRunning: false,
+    retryGate: allowedGate,
+  });
+  const okErrors = okItems.filter(it => it.role === "error");
+  assert.equal(okErrors[0].errorPayload?.canRetry, false, "非最新轮次绝不渲染重试按钮");
+  assert.equal(okErrors[1].errorPayload?.canRetry, true, "满足全部门控的 Codex 最新轮次限额/过载错误应开放重试");
+
+  // 3) 只读、运行中、离线、压缩中、存在审批、Claude/AGY 实例、非限额/过载错误均必须拦截
+  const blockedCases = [
+    ["只读态", { backend: "codex", threadRunning: false, retryGate: { ...allowedGate, readOnly: true } }],
+    ["运行中", { backend: "codex", threadRunning: true, retryGate: allowedGate }],
+    ["离线态", { backend: "codex", threadRunning: false, retryGate: { ...allowedGate, connected: false } }],
+    ["压缩中", { backend: "codex", threadRunning: false, retryGate: { ...allowedGate, compacting: true } }],
+    ["存在待处理审批", { backend: "codex", threadRunning: false, retryGate: { ...allowedGate, hasPendingRequests: true } }],
+    ["Claude 实例", { backend: "claude", threadRunning: false, retryGate: allowedGate }],
+    ["Antigravity 实例", { backend: "antigravity", threadRunning: false, retryGate: allowedGate }],
+  ];
+  for (const [label, opts] of blockedCases) {
+    const items = viewProjectors.projectTurnsToTranscript(turns, { threadId: "th-1", ...opts });
+    const latestErr = items.filter(it => it.role === "error").at(-1);
+    assert.equal(latestErr?.errorPayload?.canRetry, false, `${label} 绝不得开放重试按钮`);
+  }
+
+  // 4) 正在提交本次重试期间（sending/busy 为 true 且 retryingTurnErrorId 命中本错误项），保留按钮处于加载禁用态避免闪烁
+  const retryingItems = viewProjectors.projectTurnsToTranscript(turns, {
+    backend: "codex",
+    threadId: "th-1",
+    threadRunning: false,
+    retryGate: { ...allowedGate, sending: true, busy: true, retryingTurnErrorId: "turn-error-t-last" },
+  });
+  assert.equal(retryingItems.filter(it => it.role === "error").at(-1)?.errorPayload?.canRetry, true, "正在重试本轮期间应保留按钮以免界面闪烁");
+
+  // 5) 渲染断言（搬自旧用例 16-ws-binary-media-collapsed.case.mjs:2015-2017）：无原生 title，保留 aria-label="重试"/"正在重试"
+  const retryBtnHtml = renderToStaticMarkup(React.createElement(TurnErrorNotice, { error: okErrors[1].errorPayload, backend: "codex", onRetry: () => {} }));
+  assert.match(retryBtnHtml, /data-role="turn-error-retry-button"/, "允许重试时应渲染内联重试按钮");
+  assert.match(retryBtnHtml, /aria-label="重试"/, "重试按钮必须保留 aria-label=重试");
+  assert.doesNotMatch(retryBtnHtml, /data-role="turn-error-retry-button"[^>]*\stitle="/, "带文字的重试按钮不得设置原生 title");
+
+  const blockedBtnHtml = renderToStaticMarkup(React.createElement(TurnErrorNotice, { error: okErrors[0].errorPayload, backend: "codex", onRetry: () => {} }));
+  assert.doesNotMatch(blockedBtnHtml, /data-role="turn-error-retry-button"/, "canRetry=false 时绝不得渲染重试按钮");
+
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(rootSrc, /authState\.capabilities\.codexTurnRetry\s*===\s*true/, "WorkspaceRootApp 必须读取 authState.capabilities.codexTurnRetry 能力门控");
+});
+
+// LP-0535（旧位置 assets/harness/features/composer/session-menu-controller.js:1478-1509）
+test("[LP-0535] 输入框 @ 提及搜索按 capabilities.workspaceMentionSearch 分流 mention-search 或降级 /api/workspace/files", async () => {
+  const { createComposerCatalogController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerCatalogController.ts");
+  const { createThreadLiveStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/index.ts");
+
+  const calls = [];
+  const catalog = createComposerCatalogController({
+    transport: {
+      getScope: () => "scope-1",
+      getAuthEpoch: () => 1,
+      randomId: () => "r-1",
+      requestJson: async (apiPath, body) => {
+        calls.push({ apiPath, body });
+        if (apiPath === "/api/workspace/mention-search") {
+          return { items: [{ path: "src/index.ts", name: "index.ts", kind: "file" }] };
+        }
+        if (apiPath === "/api/workspace/files") {
+          return {
+            files: [
+              { path: "src/app.ts", name: "app.ts", kind: "file" },
+              { path: "README.md", name: "README.md", kind: "file" },
+            ],
+          };
+        }
+        return {};
+      },
+    },
+    threadLiveStore: createThreadLiveStore(),
+  });
+
+  const supportedList = await catalog.searchFileMentions({ threadId: "t-1" }, "idx", { supportsMentionSearch: true });
+  assert.equal(calls[0].apiPath, "/api/workspace/mention-search");
+  assert.equal(calls[0].body.limit, 60);
+  assert.equal(supportedList.length, 1);
+  assert.equal(supportedList[0].path, "src/index.ts");
+
+  const fallbackList = await catalog.searchFileMentions({ threadId: "t-1" }, "app", { supportsMentionSearch: false });
+  assert.equal(calls[1].apiPath, "/api/workspace/files", "未声明 workspaceMentionSearch 时必须降级调用 /api/workspace/files");
+  assert.deepEqual(
+    fallbackList.map(it => it.path),
+    ["src/app.ts"],
+    "降级 /api/workspace/files 后必须按 query 在前端做子串过滤",
+  );
+
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(
+    rootSrc,
+    /searchFileMentions\(\s*target\s*,\s*query\s*,\s*\{[\s\S]*?supportsMentionSearch\s*:\s*authState\.capabilities\.workspaceMentionSearch\s*===\s*true/,
+    "WorkspaceRootApp 必须读取 authState.capabilities.workspaceMentionSearch === true 并传给 composer.searchFileMentions",
+  );
+});
+
+// LP-0230：搬自旧用例 temp/logic-parity/ref/scripts/harness-core-primitives.test.mjs:3468
+// 「[R1-P1] ARCH-003：fork.js::forkAvailable 真实经由 core/action-guards.js::canForkOrRewind 裁决」
+test("[LP-0230] 分支可用性真实经由 core/action-guards.js::canForkOrRewind 裁决（AGY 空闲放行、审批/运行拦截；Codex 运行中放行、离线/只读拦截）", async () => {
+  assert.equal(typeof viewProjectors.evaluateThreadForkGuard, "function", "workspaceViewProjectors 必须导出 evaluateThreadForkGuard");
+
+  // 旧断言 1：AGY 空闲且联网可读写且声明 fork 能力 -> 放行（true）
+  assert.equal(
+    viewProjectors.evaluateThreadForkGuard({
+      thread: { id: "t-agy", nativeId: "n-agy", backend: "antigravity", status: { type: "idle" }, requests: [], capabilities: { forkThread: true } },
+      connected: true,
+      readOnly: false,
+    }),
+    true,
+    "AGY 空闲且联网可读写时应经 canForkOrRewind 放行",
+  );
+
+  // 旧断言 2：AGY 存在待处理审批请求 -> 被 canForkOrRewind 拦截（false）
+  assert.equal(
+    viewProjectors.evaluateThreadForkGuard({
+      thread: {
+        id: "t-agy",
+        nativeId: "n-agy",
+        backend: "antigravity",
+        status: { type: "idle" },
+        requests: [{ id: "req-1" }],
+        capabilities: { forkThread: true },
+      },
+      connected: true,
+      readOnly: false,
+    }),
+    false,
+    "Antigravity 存在待处理审批时必须禁用分支",
+  );
+
+  // 旧断言 3：AGY 运行中 -> 拦截（false）
+  assert.equal(
+    viewProjectors.evaluateThreadForkGuard({
+      thread: { id: "t-agy", nativeId: "n-agy", backend: "antigravity", status: { type: "running" }, requests: [], capabilities: { forkThread: true } },
+      connected: true,
+      readOnly: false,
+    }),
+    false,
+    "Antigravity 运行中必须禁用分支",
+  );
+
+  // 旧断言 4：Codex 运行中允许从历史终态回复分支（true）
+  assert.equal(
+    viewProjectors.evaluateThreadForkGuard({
+      thread: { id: "t-codex", backend: "codex", status: { type: "running" }, requests: [], capabilities: { forkThread: true } },
+      connected: true,
+      readOnly: false,
+    }),
+    true,
+    "Codex 运行中允许分支（由消息终态控制）",
+  );
+
+  // 旧断言 5：Codex 离线时必须由 canForkOrRewind 拦截（false）
+  assert.equal(
+    viewProjectors.evaluateThreadForkGuard({
+      thread: { id: "t-codex", backend: "codex", status: { type: "running" }, requests: [], capabilities: { forkThread: true } },
+      connected: false,
+      readOnly: false,
+    }),
+    false,
+    "离线时必须由 canForkOrRewind 拦截分支",
+  );
+
+  // 旧断言 6：Codex 只读会话必须由 canForkOrRewind 拦截（false）
+  assert.equal(
+    viewProjectors.evaluateThreadForkGuard({
+      thread: { id: "t-codex", backend: "codex", status: { type: "running" }, requests: [], capabilities: { forkThread: true } },
+      connected: true,
+      readOnly: true,
+    }),
+    false,
+    "只读会话必须由 canForkOrRewind 拦截分支",
+  );
+
+  // 生产 UI ConversationPane 必须接入 canForkOrRewind，且不得硬编码排除 antigravity 或忽略 connected=false
+  const paneSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPane.tsx"), "utf8");
+  assert.match(paneSrc, /canForkOrRewind/, "ConversationPane 必须通过 core/action-guards.js::canForkOrRewind 裁决分支");
+  assert.doesNotMatch(paneSrc, /if\s*\(\s*pane\.backend\s*===\s*"antigravity"/, "ConversationPane 不得硬编码禁用 antigravity 分支");
+});
+
+// LP-0237：搬自旧用例 temp/logic-parity/ref/scripts/harness-ui-state/11-compaction-fork-scheduled.case.mjs:2083
+// 「AGY 主会话按 ACP session/fork 能力开放分支，受运行/压缩/审批门控并按实例同步能力」
+test("[LP-0237] AGY 主会话按 ACP session/fork 与 forkHistory 开放分支，受运行/压缩/审批门控并按实例隔离同步（兼容乱序到达）", async () => {
+  assert.equal(
+    typeof viewProjectors.computeAntigravityForkCapabilityPatch,
+    "function",
+    "workspaceViewProjectors 必须导出 computeAntigravityForkCapabilityPatch",
+  );
+
+  let thread = {
+    id: "antigravity-main-1",
+    nativeId: "native-1",
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    viewKind: "main",
+    capabilities: { forkThread: false, forkHistory: false },
+    nativeCapabilities: { goal: false, compact: true, fork: null },
+  };
+  const applySync = (instanceId, supported, forkHistorySupported) => {
+    const patch = viewProjectors.computeAntigravityForkCapabilityPatch(thread, instanceId, supported, forkHistorySupported);
+    if (!patch) return false;
+    thread = { ...thread, ...patch };
+    return true;
+  };
+  let turns = [
+    { id: "t0", status: "completed", items: [{ id: "a0", type: "agentMessage", text: "earlier", status: "completed", phase: "final_answer" }] },
+    { id: "t1", status: "completed", items: [{ id: "a1", type: "agentMessage", text: "latest", status: "completed", phase: "final_answer" }] },
+  ];
+  const forkAvailableNow = () => viewProjectors.evaluateThreadForkGuard({ thread, turns, connected: true, readOnly: false });
+  const forkAllowed = () => thread.viewKind !== "subagent" && thread.capabilities?.forkThread === true;
+  const forkHistoryAllowed = () => thread.capabilities?.forkHistory === true;
+
+  // 1) 未宣告 fork 能力时不开放；跨实例探测不得串改；同实例 1.5.27 仅最新轮次可分支，1.5.28+ 同步开放历史轮次分支
+  assert.equal(forkAllowed(), false);
+  assert.equal(forkHistoryAllowed(), false);
+  assert.equal(applySync("antigravity:wsl:other", true), false, "跨实例探测结果不得串改当前实例");
+  assert.equal(forkAllowed(), false);
+  assert.equal(applySync("antigravity:local", true), true);
+  assert.equal(forkAllowed(), true);
+  assert.equal(forkAvailableNow(), true);
+  assert.equal(forkHistoryAllowed(), false, "旧版未声明 forkHistory 时禁止较早历史轮次分支");
+
+  const items1527 = viewProjectors.projectTurnsToTranscript(turns, {
+    backend: "antigravity",
+    threadId: thread.id,
+    forkGate: { thread, connected: true, readOnly: false },
+  });
+  const assistants1527 = items1527.filter(it => it.role === "assistant");
+  assert.equal(assistants1527[0].canForkTurn, false, "1.5.27 未声明 forkHistory 时较早历史轮次不得开放分支");
+  assert.equal(assistants1527[1].canForkTurn, true, "1.5.27 声明 fork=true 时最新终态轮次应开放分支");
+
+  assert.equal(applySync("antigravity:local", true, true), true);
+  assert.equal(forkHistoryAllowed(), true, "1.5.28+ 声明 forkHistory=true 后应同步开放历史轮次分支");
+  const items1528 = viewProjectors.projectTurnsToTranscript(turns, {
+    backend: "antigravity",
+    threadId: thread.id,
+    forkGate: { thread, connected: true, readOnly: false },
+  });
+  const assistants1528 = items1528.filter(it => it.role === "assistant");
+  assert.equal(assistants1528[0].canForkTurn, true, "1.5.28+ 声明 forkHistory=true 后较早历史轮次也应开放分支");
+  assert.equal(assistants1528[1].canForkTurn, true);
+
+  assert.equal(applySync("antigravity:local", true, false), true);
+  assert.equal(forkHistoryAllowed(), false, "降级声明 forkHistory=false 后应收回历史轮次分支");
+
+  // 1b) 分批乱序到达：先收到 forkHistory=true、再收到 fork=true，随后 fork=false 再恢复 fork=true
+  thread = {
+    ...thread,
+    capabilities: { forkThread: false, forkHistory: false },
+    nativeCapabilities: { goal: false, compact: true, fork: null },
+  };
+  assert.equal(applySync("antigravity:local", undefined, true), true);
+  assert.equal(thread.nativeCapabilities.forkHistory, true);
+  assert.equal(forkHistoryAllowed(), false, "fork 尚未就绪前保持关闭");
+  assert.equal(applySync("antigravity:local", true), true);
+  assert.equal(forkAllowed(), true);
+  assert.equal(forkHistoryAllowed(), true, "随后收到 fork=true 后应根据已保存的 nativeCapabilities.forkHistory 开放历史轮次分支");
+  assert.equal(applySync("antigravity:local", false), true);
+  assert.equal(forkHistoryAllowed(), false, "fork 变为 false 时必须同步收回 forkHistory");
+  assert.equal(applySync("antigravity:local", true), true);
+  assert.equal(forkHistoryAllowed(), true, "fork 恢复 true 时应继续保持历史轮次分支可用");
+
+  // 2) 运行中、被动唤醒、压缩中、存在审批或进行中轮次时，forkAvailable 必须为 false
+  thread = { ...thread, status: { type: "active" } };
+  assert.equal(forkAvailableNow(), false);
+  thread = { ...thread, status: { type: "idle" }, passiveActiveTurnId: "t2" };
+  assert.equal(forkAvailableNow(), false);
+  thread = { ...thread, passiveActiveTurnId: null, compaction: { state: "running" } };
+  assert.equal(forkAvailableNow(), false);
+  thread = { ...thread, compaction: { state: "idle" }, requests: [{ id: "req-1" }] };
+  assert.equal(forkAvailableNow(), false);
+  thread = { ...thread, requests: [] };
+  turns = [{ id: "t1", status: "inProgress", items: [] }];
+  assert.equal(forkAvailableNow(), false);
+  turns = [{ id: "t1", status: "completed", items: [{ id: "a1", type: "agentMessage", text: "ok", status: "completed", phase: "final_answer" }] }];
+  assert.equal(forkAvailableNow(), true);
+
+  // 3) 空 nativeId、缺失 nativeId 或子智能体禁止开放分支
+  thread = { ...thread, nativeId: "", capabilities: { forkThread: false, forkHistory: false }, nativeCapabilities: { fork: null } };
+  assert.equal(applySync("antigravity:local", true), true);
+  assert.equal(thread.capabilities.forkThread, false, "尚无 nativeId 时不得误开 forkThread");
+
+  thread = {
+    id: "antigravity-main-1",
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    viewKind: "main",
+    capabilities: { forkThread: false, forkHistory: false },
+    nativeCapabilities: { fork: null },
+  };
+  assert.equal(applySync("antigravity:local", true), true);
+  assert.equal(thread.capabilities.forkThread, false, "缺失 nativeId（undefined）时不得误开 forkThread");
+
+  thread = { ...thread, nativeId: "native-1", viewKind: "subagent", capabilities: { forkThread: true, forkHistory: false } };
+  assert.equal(forkAvailableNow(), false, "子智能体必须禁止开放分支");
+});
+
+// LP-0556（旧位置 assets/harness/features/conversation/conversation-pane.js:3170-3173）
+test("[LP-0556] UserMessageNavRail 跳转前解除自动贴底跟随（ConversationPane 传入 onBeforeScrollNavigate）", async () => {
+  const { createScrollAnchorController } = await importWorkspaceModule("apps/elves-workspace/src/engines/virtual/scrollAnchor.ts");
+  const server = await getComposerSsrServer();
+  const paneMod = await server.ssrLoadModule("/src/workspace/conversation/ConversationPane.tsx");
+  assert.equal(typeof paneMod.detachAutoFollowBeforeScrollNavigate, "function", "ConversationPane 必须导出 detachAutoFollowBeforeScrollNavigate");
+
+  const controller = createScrollAnchorController({ initialAutoFollow: true });
+  assert.equal(controller.getState().autoFollow, true);
+  const autoFollowChanges = [];
+  controller.subscribe(state => autoFollowChanges.push(state.autoFollow));
+  const callbackChanges = [];
+  paneMod.detachAutoFollowBeforeScrollNavigate(controller, val => callbackChanges.push(val));
+  assert.equal(controller.getState().autoFollow, false, "跳转前必须将 scrollAnchorController.autoFollow 置为 false");
+  assert.deepEqual(autoFollowChanges, [false], "scrollAnchorController 订阅方必须收到 autoFollow=false");
+
+  // controller 尚未挂载时仍需通过 onAutoFollowChange(false) 同步脱离跟随
+  const fallbackChanges = [];
+  paneMod.detachAutoFollowBeforeScrollNavigate(null, val => fallbackChanges.push(val));
+  assert.deepEqual(fallbackChanges, [false], "无 controller 引用时也必须通知 onAutoFollowChange(false)");
+
+  const paneSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPane.tsx"), "utf8");
+  assert.match(paneSrc, /<UserMessageNavRail[\s\S]*?onBeforeScrollNavigate=\{/, "ConversationPane 渲染 UserMessageNavRail 时必须传入 onBeforeScrollNavigate");
+});
+
+// LP-0200（搬自旧用例 temp/logic-parity/ref/scripts/harness-ui-state/19-scroll-install-focus-catalog.case.mjs:914-916）
+test("[LP-0200] runtimeTransport 对 /api/settings/instance 的 upgrade 与 install 放宽 11 分钟（660000ms）超时", async () => {
+  const rtMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/runtimeTransport.ts");
+  assert.equal(typeof rtMod.resolveDefaultRequestTimeoutMs, "function", "runtimeTransport 必须导出 resolveDefaultRequestTimeoutMs");
+
+  assert.equal(
+    rtMod.resolveDefaultRequestTimeoutMs("/api/settings/instance", { operation: "upgrade" }, 32),
+    11 * 60_000,
+    "/api/settings/instance upgrade 必须放宽至 11 分钟（660000ms）",
+  );
+  assert.equal(
+    rtMod.resolveDefaultRequestTimeoutMs("/api/settings/instance", { operation: "install" }, 32),
+    11 * 60_000,
+    "/api/settings/instance install 必须放宽至 11 分钟（660000ms）",
+  );
+  assert.equal(
+    rtMod.resolveDefaultRequestTimeoutMs("/api/settings/instance", { operation: "checkUpdate" }, 32),
+    45_000,
+    "普通 /api/settings/instance 操作保持 45 秒超时",
+  );
+
+  // 端到端验证 createFetchRuntimeTransport 实际调度的 setTimeout 时长
+  const scheduledTimeouts = [];
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    scheduledTimeouts.push(ms);
+    return origSetTimeout(fn, ms, ...args);
+  };
+  try {
+    const transport = rtMod.createFetchRuntimeTransport({
+      fetchImpl: async () => new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } }),
+    });
+    await transport.request("/api/settings/instance", { body: { operation: "upgrade", instanceId: "codex:local" } });
+    await transport.request("/api/settings/instance", { body: { operation: "install", instanceId: "claude:local" } });
+    await transport.request("/api/settings/instance", { body: { operation: "checkUpdate", instanceId: "codex:local" } });
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  }
+  assert.deepEqual(scheduledTimeouts, [660_000, 660_000, 45_000], "createFetchRuntimeTransport 必须按 operation 实际调度 11 分钟与 45 秒超时");
+});
+
+// LPK-approvals-02 收尾 ①：ConversationPane.tsx:643 放行非 subagent 只读面板挂载审批/问答卡
+test("[LPK-approvals-02] ConversationPane 允许非 subagent 只读面板挂载只读审批/问答卡，subagent 仍禁止挂载", async () => {
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const server = await getComposerSsrServer();
+  const { ConversationPane } = await server.ssrLoadModule("/src/workspace/conversation/ConversationPane.tsx");
+
+  const readOnlyMainPane = createConversationPaneIdentity({
+    paneId: "main-pane-ro",
+    paneKind: "main",
+    threadId: "t-ro-1",
+    backend: "codex",
+    capabilityOverrides: { readOnly: true },
+  });
+  const pendingApproval = {
+    id: "apr-ro-1",
+    method: "item/commandExecution/requestApproval",
+    kind: "command",
+    title: "执行只读查看审批",
+    summary: "echo hi",
+  };
+  const roHtml = renderToStaticMarkup(
+    React.createElement(ConversationPane, {
+      pane: readOnlyMainPane,
+      items: [],
+      approvals: [pendingApproval],
+    }),
+  );
+  assert.equal(readOnlyMainPane.capabilities.readOnly, true);
+  assert.match(roHtml, /data-role="composer-dock-stage"/, "非 subagent 只读面板存在待处理审批时必须挂载 composer-dock-stage 展示只读审批卡");
+  assert.match(roHtml, /执行只读查看审批/, "只读面板应渲染待处理审批卡内容");
+
+  const subagentPane = createConversationPaneIdentity({
+    paneId: "subagent-pane-1",
+    paneKind: "subagent",
+    threadId: "t-sub-1",
+    backend: "codex",
+    capabilityOverrides: { readOnly: true },
+  });
+  const subHtml = renderToStaticMarkup(
+    React.createElement(ConversationPane, {
+      pane: subagentPane,
+      items: [],
+      approvals: [pendingApproval],
+    }),
+  );
+  assert.doesNotMatch(subHtml, /data-role="composer-dock-stage"/, "subagent 只读面板不得挂载 composer-dock-stage");
+});
+
+/* ---------- 17. LPK-attachments-01（LP-0114 / LP-0390 / LP-0391 / LP-0392 / LP-0394 / LP-0524 / LP-0624 / LP-0117） ---------- */
+
+const LP_ATT_PNG_BYTES = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==", "base64");
+
+function makeLpLocalInputFixtures() {
+  return [
+    { kind: "file", name: "需求说明.txt", size: 6, files: [{ path: "需求说明.txt", data: Buffer.from("hello\n").toString("base64") }], directories: [] },
+    {
+      kind: "folder",
+      name: "参考资料",
+      size: 3,
+      files: [{ path: "子目录/a.txt", data: Buffer.from("abc").toString("base64") }],
+      directories: ["子目录", "空子目录"],
+    },
+    { kind: "folder", name: "空目录", size: 0, files: [], directories: [] },
+  ];
+}
+
+function makeLpAttachmentBlob(name, content = "x", type = "") {
+  return Object.assign(new Blob([content], { type }), { name });
+}
+
+function withFakeImageGlobals(overrides, run) {
+  const prev = {
+    FileReader: globalThis.FileReader,
+    createImageBitmap: globalThis.createImageBitmap,
+    Image: globalThis.Image,
+    document: globalThis.document,
+    window: globalThis.window,
+  };
+  const restore = () => {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete globalThis[k];
+      else globalThis[k] = v;
+    }
+  };
+  for (const [k, v] of Object.entries(overrides)) {
+    if (v === undefined) delete globalThis[k];
+    else globalThis[k] = v;
+  }
+  return Promise.resolve().then(run).finally(restore);
+}
+
+class LpFakeFileReader {
+  readAsDataURL(blob) {
+    void blob.arrayBuffer().then(bytes => {
+      this.result = `data:${blob.type};base64,${Buffer.from(bytes).toString("base64")}`;
+      this.onload?.();
+    });
+  }
+}
+
+test("[LP-0114] 本地附件验证、40MiB流式暂存、切实例自动转内联、7MiB远程暂存、16KiB长文本折叠、原生剪贴板分类与混选防串页（搬自 02-attachments-fast-usage.case.mjs）", async () => {
+  const bridgeMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/localInputsBridge.ts");
+  const attMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerAttachments.ts");
+  const server = await getComposerSsrServer();
+  const handlersMod = await server.ssrLoadModule("/src/workspace/conversation/usePromptComposerHandlers.ts");
+  const { ComposerAttachmentsBar } = await server.ssrLoadModule("/src/workspace/conversation/ComposerAttachmentsBar.tsx");
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+
+  // 1) C2-0198: validateLocalInputs 保留文件/嵌套目录/空目录，拒绝越界、同名冲突、错误大小、>16 项、>12 MiB
+  assert.equal(typeof bridgeMod.validateLocalInputs, "function", "localInputsBridge 必须导出 validateLocalInputs");
+  const fixtures = makeLpLocalInputFixtures();
+  const copied = bridgeMod.validateLocalInputs(fixtures);
+  assert.deepEqual(copied, fixtures);
+  copied[1].directories.push("另一个目录");
+  assert.equal(fixtures[1].directories.length, 2);
+  for (const mutate of [
+    x => {
+      x.name = "../escape";
+    },
+    x => {
+      x.files[0].path = "C:/escape";
+    },
+    x => {
+      x.files[0].path = "../escape";
+    },
+    x => {
+      x.files[0].data = "bad";
+    },
+    x => {
+      x.size += 1;
+    },
+    x => {
+      x.directories.push("子目录/A.TXT");
+    },
+    x => {
+      x.files.push({ path: "子目录/a.txt/child", data: "" });
+    },
+  ]) {
+    const candidate = structuredClone(fixtures[1]);
+    mutate(candidate);
+    assert.throws(() => bridgeMod.validateLocalInputs([candidate]), /无效|大小|越界|冲突/);
+  }
+  assert.throws(() => bridgeMod.validateLocalInputs(Array.from({ length: 17 }, () => fixtures[0])), /16/);
+  const tooLargeFolder = {
+    kind: "folder",
+    name: "too-large",
+    size: 12 * 1024 * 1024 + 1,
+    files: [
+      { path: "one", data: Buffer.alloc(6 * 1024 * 1024).toString("base64") },
+      { path: "two", data: Buffer.alloc(6 * 1024 * 1024 + 1).toString("base64") },
+    ],
+    directories: [],
+  };
+  assert.throws(() => bridgeMod.validateLocalInputs([tooLargeFolder]), /12 MiB/);
+  // pickDesktopLocalInputs 对越界/损坏载荷也必须走 validateLocalInputs 拦截
+  await assert.rejects(
+    () =>
+      bridgeMod.pickDesktopLocalInputs({
+        pickAny: async () => [{ ...structuredClone(fixtures[1]), size: 999 }],
+        pick: async () => [],
+        paste: async () => [],
+      }),
+    /大小|无效/,
+  );
+
+  // 2) C2-0199: 普通网页无本机附件入口，本机窗口使用注入的原生入口
+  assert.equal(bridgeMod.getDesktopLocalInputsBridge({ __TAURI__: { core: { invoke() {} } } }), null);
+  const rawBridge = { pick() {}, paste() {} };
+  assert.equal(bridgeMod.getDesktopLocalInputsBridge({ __ELVES_LOCAL_INPUTS__: rawBridge }), rawBridge);
+
+  // 3) C2-0202: 本机附件拖入 40 MiB 只流式暂存不读入内存，保留 staged 引用并校验 512 上限，远程仍以 12 MiB 拒绝
+  const big40File = makeLpAttachmentBlob("大文件.bin", new Uint8Array(40 * 1024 * 1024 + 17));
+  big40File.arrayBuffer = () => assert.fail("本机不能整文件读进 WebView 内存");
+  const staged40Ref = {
+    kind: "file",
+    name: big40File.name,
+    size: big40File.size,
+    staged: { id: "00000000-0000-4000-8000-000000000001", index: 0, entries: 1 },
+  };
+  const stageCalls = [];
+  const dropStaged = await attMod.readDroppedTransferAttachments(
+    { hasFiles: true, entries: [{ file: big40File }], files: [big40File] },
+    {
+      unifiedStagedInputs: true,
+      stageTransferredInputsImpl: async (manifest, blobs, signal, opts) => {
+        stageCalls.push({ manifest, blobs, signal, opts });
+        return [staged40Ref];
+      },
+    },
+  );
+  assert.deepEqual(dropStaged.errors, []);
+  assert.equal(stageCalls.length, 1);
+  assert.equal(stageCalls[0].blobs[0], big40File);
+  assert.deepEqual(stageCalls[0].manifest[0].files, [{ path: big40File.name, size: big40File.size }]);
+  assert.deepEqual(dropStaged.attachments[0]?.staged, staged40Ref.staged);
+  assert.throws(() => bridgeMod.validateLocalInputs([staged40Ref]), /引用无效/);
+  assert.throws(
+    () =>
+      bridgeMod.validateLocalInputs([staged40Ref, { ...staged40Ref, kind: "folder", staged: { ...staged40Ref.staged, entries: 510 } }], { allowStaged: true }),
+    /512/,
+  );
+  await assert.rejects(
+    () => attMod.readDroppedTransferAttachments({ hasFiles: true, entries: [{ file: big40File }], files: [big40File] }, { unifiedStagedInputs: false }),
+    /12 MiB/,
+  );
+
+  // 4) C2-0204: 本机 Codex 暂存原图切 Claude/AGY 后自动转内联，超限图保留并提示，切走时中断迟到结果
+  assert.equal(typeof attMod.canInlineStagedImages, "function", "composerAttachments 必须导出 canInlineStagedImages");
+  assert.equal(typeof attMod.inlineStagedImages, "function", "composerAttachments 必须导出 inlineStagedImages");
+  await withFakeImageGlobals({ FileReader: LpFakeFileReader, createImageBitmap: async () => ({ width: 1, height: 1, close() {} }) }, async () => {
+    const validStaged = {
+      id: "staged-1",
+      kind: "staged-image",
+      name: "截图.png",
+      mime: "image/png",
+      sizeBytes: LP_ATT_PNG_BYTES.length,
+      staged: { id: "00000000-0000-4000-8000-000000000010", index: 0, entries: 1 },
+    };
+    const oversizedStaged = {
+      id: "staged-2",
+      kind: "staged-image",
+      name: "大图.png",
+      mime: "image/png",
+      sizeBytes: 6 * 1024 * 1024,
+      staged: { id: "00000000-0000-4000-8000-000000000011", index: 0, entries: 1 },
+    };
+    const fetched = [];
+    const mockFetch = async (url, options) => {
+      fetched.push({ url, signal: options?.signal });
+      return { ok: true, headers: new Headers({ "Content-Type": "image/png" }), blob: async () => new Blob([LP_ATT_PNG_BYTES], { type: "image/png" }) };
+    };
+    assert.equal(
+      attMod.canInlineStagedImages({ attachments: [validStaged], unifiedStagedInputs: false, canStageImages: false, canReadDesktopImages: false }),
+      false,
+    );
+    assert.equal(
+      attMod.canInlineStagedImages({ attachments: [validStaged], unifiedStagedInputs: false, canStageImages: false, canReadDesktopImages: true }),
+      true,
+    );
+    const res1 = await attMod.inlineStagedImages([validStaged], { fetchImpl: mockFetch });
+    assert.equal(res1.changed, true);
+    assert.equal(fetched.length, 1);
+    assert.equal(fetched[0].url, "/api/input-files/00000000-0000-4000-8000-000000000010/0/image");
+    assert.equal(res1.note, "");
+    assert.equal(res1.nextAttachments[0].kind, "image");
+    assert.equal(res1.nextAttachments[0].staged, undefined);
+    assert.equal(/^data:image\/png;base64,/.test(res1.nextAttachments[0].dataUrl), true);
+    const res2 = await attMod.inlineStagedImages([validStaged, oversizedStaged], { fetchImpl: mockFetch });
+    assert.equal(fetched.length, 2, "超过 5 MiB 的暂存图在预检拦截，不下载原图");
+    assert.equal(res2.nextAttachments[0].staged, undefined);
+    assert.deepEqual(res2.nextAttachments[1].staged, oversizedStaged.staged);
+    assert.equal(/大图\.png.*5 MiB/.test(res2.note), true);
+    let current = true;
+    let resolvePendingFetch;
+    const pending = attMod.inlineStagedImages([validStaged], {
+      isCurrent: () => current,
+      fetchImpl: () =>
+        new Promise(resolve => {
+          resolvePendingFetch = () =>
+            resolve({ ok: true, headers: new Headers({ "Content-Type": "image/png" }), blob: async () => new Blob([LP_ATT_PNG_BYTES], { type: "image/png" }) });
+        }),
+    });
+    current = false;
+    resolvePendingFetch();
+    const resAbort = await pending;
+    assert.equal(resAbort.changed, false);
+    assert.equal(resAbort.aborted, true);
+  });
+
+  // 5) C2-0205: 统一暂存架构下远程上传 7 MiB 大图经 /api/input-files 暂存并 HEAD 校验，稳定键不变
+  assert.equal(typeof attMod.readImageFilesBatch, "function", "composerAttachments 必须导出 readImageFilesBatch");
+  const big7Bytes = new Uint8Array(7 * 1024 * 1024);
+  big7Bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const big7File = makeLpAttachmentBlob("高分截图.png", big7Bytes, "image/png");
+  big7File.arrayBuffer = () => assert.fail("统一暂存大图不能整体转成 Base64");
+  const stagedEndpoints = [];
+  const headCalls = [];
+  const batch7 = await attMod.readImageFilesBatch([big7File], {
+    existingAttachments: [],
+    unifiedStagedInputs: true,
+    stageTransferredInputsImpl: async (_manifest, blobs, _signal, opts) => {
+      assert.equal(blobs[0], big7File);
+      stagedEndpoints.push(opts?.endpoint);
+      return [{ kind: "file", name: "高分截图.png", size: big7Bytes.length, staged: { id: "00000000-0000-4000-8000-000000000099", index: 0, entries: 1 } }];
+    },
+    fetchImpl: async (url, opts) => {
+      headCalls.push({ url, method: opts?.method });
+      return { ok: true, status: 200, headers: new Headers({ "Content-Type": "image/png" }) };
+    },
+  });
+  assert.deepEqual(batch7.errors, []);
+  assert.deepEqual(stagedEndpoints, ["/api/input-files"]);
+  assert.deepEqual(headCalls, [{ url: "/api/input-files/00000000-0000-4000-8000-000000000099/0/image", method: "HEAD" }]);
+  assert.equal(batch7.attachments[0].kind, "staged-image");
+  assert.equal(
+    attMod.canInlineStagedImages({ attachments: batch7.attachments, unifiedStagedInputs: true, canStageImages: true, canReadDesktopImages: true }),
+    false,
+  );
+
+  // 6) C2-0207: 超长粘贴文本异步折叠为递增命名 .txt 附件，含正文或 staged 上传，读取中防重入
+  assert.equal(typeof attMod.foldPastedTextAsync, "function", "composerAttachments 必须导出 foldPastedTextAsync");
+  const longText = "日志行\n".repeat(5000);
+  const foldUploads = [];
+  let foldSeq = 0;
+  const mockFoldStage = async (manifest, _blobs, _sig, opts) => {
+    foldUploads.push({ name: manifest[0].name, size: manifest[0].size, endpoint: opts?.endpoint });
+    return [
+      {
+        kind: "file",
+        name: manifest[0].name,
+        size: manifest[0].size,
+        staged: { id: `00000000-0000-4000-8000-0000000000${String(++foldSeq).padStart(2, "0")}`, index: 0, entries: 1 },
+      },
+    ];
+  };
+  const f1 = await attMod.foldPastedTextAsync(longText, {
+    allowFileInputs: true,
+    unifiedStagedInputs: true,
+    existingAttachments: [],
+    stageTransferredInputsImpl: mockFoldStage,
+  });
+  const f2 = await attMod.foldPastedTextAsync(longText, {
+    allowFileInputs: true,
+    unifiedStagedInputs: true,
+    existingAttachments: [f1.attachment],
+    stageTransferredInputsImpl: mockFoldStage,
+  });
+  assert.equal(f1.handled, true);
+  assert.equal(f2.handled, true);
+  assert.deepEqual(
+    foldUploads.map(u => u.name),
+    ["pasted-text-1.txt", "pasted-text-2.txt"],
+  );
+  assert.equal(foldUploads[0].endpoint, "/api/input-files");
+  // 内联模式必须保留 base64 文件载荷，不得丢失文本正文
+  const fInline = attMod.foldPastedTextToAttachment(longText, { allowFileInputs: true, unifiedStagedInputs: false, existingAttachments: [] });
+  assert.equal(fInline.handled, true);
+  assert.ok(
+    Array.isArray(fInline.attachment?.files) && fInline.attachment.files.length === 1 && fInline.attachment.files[0].data.length > 0,
+    "内联长文本折叠必须携带正文 base64 载荷",
+  );
+  // 读取中再次粘贴长文本
+  const fReading = await attMod.foldPastedTextAsync(longText, { allowFileInputs: true, isReading: true, existingAttachments: [] });
+  assert.equal(fReading.handled, true);
+  assert.equal(fReading.error, "附件正在读取，请稍后再粘贴长文本");
+
+  // 7) C2-0211 & C2-0217: 原生剪贴板混合图片与目录分类，Ctrl+V 去重与仅目录 CF_HDROP 恢复
+  assert.equal(typeof attMod.classifyLocalInputsBatch, "function", "composerAttachments 必须导出 classifyLocalInputsBatch");
+  await withFakeImageGlobals({ FileReader: LpFakeFileReader, createImageBitmap: async () => ({ width: 1, height: 1, close() {} }) }, async () => {
+    const mixedRaw = [
+      {
+        kind: "file",
+        name: "剪贴图.png",
+        size: LP_ATT_PNG_BYTES.length,
+        files: [{ path: "剪贴图.png", data: LP_ATT_PNG_BYTES.toString("base64") }],
+        directories: [],
+      },
+      ...fixtures,
+    ];
+    const classified = await attMod.classifyLocalInputsBatch(mixedRaw, {
+      classifyImages: true,
+      canStageImages: false,
+      allowStaged: false,
+      existingAttachments: [],
+    });
+    assert.equal(classified.images.length, 1);
+    assert.equal(classified.images[0].name, "剪贴图.png");
+    assert.equal(classified.files.length, 3);
+    assert.deepEqual(classified.files[1].directories, ["子目录", "空子目录"]);
+  });
+  assert.equal(typeof handlersMod.createLocalPasteCoordinator, "function", "usePromptComposerHandlers 必须导出 createLocalPasteCoordinator");
+  let nativePasteCalls = 0;
+  const timers = [];
+  const addedBatches = [];
+  const coordinator = handlersMod.createLocalPasteCoordinator({
+    getBridge: () => ({
+      pick: async () => [],
+      paste: async () => {
+        nativePasteCalls += 1;
+        return fixtures;
+      },
+    }),
+    getAttachments: () => [],
+    isDisabled: () => false,
+    isLocked: () => false,
+    isReading: () => false,
+    setReading: () => {},
+    getVersion: () => 1,
+    scheduleTimer: fn => {
+      timers.push(fn);
+      return timers.length;
+    },
+    onAddAttachments: next => addedBatches.push(next),
+  });
+  coordinator.handleShortcut({ key: "v", ctrlKey: true, altKey: false, shiftKey: false, repeat: false });
+  assert.equal(coordinator.handlePaste({ clipboardData: { files: [], getData: () => "" }, preventDefault() {} }), true);
+  await Promise.resolve();
+  for (const fn of timers.splice(0)) fn();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(nativePasteCalls, 1, "Ctrl+V + DOM paste 去重只调用一次原生 paste");
+  // 普通文字和纯图片不拦截
+  assert.equal(
+    coordinator.handlePaste({
+      clipboardData: { files: [], getData: t => (t === "text/plain" ? "C:\\普通文字路径.txt" : "") },
+      preventDefault() {
+        assert.fail("普通文字不应被拦截");
+      },
+    }),
+    false,
+  );
+  // 仅目录剪贴板无 DOM paste 时走延时 CF_HDROP 恢复
+  coordinator.handleShortcut({ key: "v", ctrlKey: true, altKey: false, shiftKey: false, repeat: false });
+  assert.equal(timers.length, 1);
+  timers.shift()();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(nativePasteCalls, 2, "仅目录剪贴板无 DOM paste 时必须从原生 CF_HDROP 恢复");
+
+  // 8) C2-0213: 图片转 PNG 后重检单张 5 MiB 与合计 12 MiB，超限保留原有附件
+  let convertedSize = 5 * 1024 * 1024;
+  await withFakeImageGlobals(
+    {
+      FileReader: LpFakeFileReader,
+      createImageBitmap: async () => ({ width: 1, height: 1, close() {} }),
+      document: {
+        createElement: tag =>
+          tag === "canvas"
+            ? {
+                getContext: () => ({ drawImage() {} }),
+                toBlob: cb => cb(new Blob([LP_ATT_PNG_BYTES, new Uint8Array(convertedSize - LP_ATT_PNG_BYTES.length)], { type: "image/png" })),
+              }
+            : {},
+      },
+    },
+    async () => {
+      const existingInline = [
+        {
+          id: "keep-1",
+          kind: "image",
+          name: "保留.png",
+          mime: "image/png",
+          sizeBytes: LP_ATT_PNG_BYTES.length,
+          dataUrl: `data:image/png;base64,${LP_ATT_PNG_BYTES.toString("base64")}`,
+        },
+      ];
+      const bmp = Buffer.alloc(14);
+      bmp.write("BM");
+      const over12 = await attMod.readImageFilesBatch(
+        Array.from({ length: 3 }, (_, i) => makeLpAttachmentBlob(`${i}.bmp`, bmp, "image/bmp")),
+        { existingAttachments: existingInline, unifiedStagedInputs: false },
+      );
+      assert.equal(over12.attachments.length, 0, "转换后超 12 MiB 应整批拒绝并保留原附件");
+      assert.equal(/12 MiB/.test(over12.errors.join("；")), true);
+      convertedSize = 6 * 1024 * 1024;
+      const over5 = await attMod.readImageFilesBatch([makeLpAttachmentBlob("large.bmp", bmp, "image/bmp")], {
+        existingAttachments: existingInline,
+        unifiedStagedInputs: false,
+      });
+      assert.equal(over5.attachments.length, 0);
+      assert.equal(/5 MiB/.test(over5.errors.join("；")), true);
+    },
+  );
+
+  // 9) C2-0214 & C2-0215: 文件/文件夹渲染两种图标与下方 figcaption，混选取消与切会话迟到防污染
+  const barHtml = renderToStaticMarkup(
+    React.createElement(ComposerAttachmentsBar, {
+      attachments: [
+        { id: "f-1", kind: "file", name: "需求说明.txt", sizeBytes: 6 },
+        { id: "d-1", kind: "folder", name: "参考资料", sizeBytes: 3 },
+      ],
+      onRemoveAttachment: () => {},
+    }),
+  );
+  assert.equal(/<figcaption[^>]*>需求说明\.txt<\/figcaption>/.test(barHtml), true);
+  assert.equal(/<figcaption[^>]*>参考资料<\/figcaption>/.test(barHtml), true);
+  assert.equal(/data-file-icon="folder"/.test(barHtml), true);
+  let resolveSlowPick;
+  let currentVer = 1;
+  const pickAdded = [];
+  const slowPickPromise = handlersMod.runVersionedDesktopAttach({
+    bridge: {
+      pickAny: () =>
+        new Promise(resolve => {
+          resolveSlowPick = resolve;
+        }),
+      pick: async () => [],
+      paste: async () => [],
+    },
+    version: currentVer,
+    isCurrent: () => currentVer === 1,
+    onAddAttachments: next => pickAdded.push(next),
+  });
+  currentVer = 2; // 切换会话
+  resolveSlowPick(fixtures);
+  await slowPickPromise;
+  assert.equal(pickAdded.length, 0, "切会话后迟到的混选结果不得写入新会话附件");
+});
+
+test("[LP-0390] loadAttachmentThumbnail 旧桌面与统一暂存/GIF缩略图、图片解码尺寸校验与 MediaLightbox allowSvg 传递", async () => {
+  const bridgeMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/localInputsBridge.ts");
+  const server = await getComposerSsrServer();
+  const helpersMod = await server.ssrLoadModule("/src/workspace/conversation/ConversationPaneHelpers.tsx");
+
+  // 1) loadAttachmentThumbnail & resolveAttachmentThumbnailCandidates
+  assert.equal(typeof bridgeMod.resolveAttachmentThumbnailCandidates, "function", "localInputsBridge 必须导出 resolveAttachmentThumbnailCandidates");
+  assert.equal(typeof bridgeMod.loadAttachmentThumbnail, "function", "localInputsBridge 必须导出 loadAttachmentThumbnail");
+  const legacyThumb = bridgeMod.resolveAttachmentThumbnailCandidates(
+    "/api/desktop/input-files/00000000-0000-4000-8000-000000000001/0/image",
+    "image/png",
+    url => [url, `https://tunnel.example${url}`],
+  );
+  assert.deepEqual(
+    legacyThumb.candidates,
+    ["/api/desktop/input-files/00000000-0000-4000-8000-000000000001/0/image/thumbnail"],
+    "旧版 /api/desktop/input-files/ 仅尝试 /thumbnail 不走远程线路",
+  );
+  const unifiedThumb = bridgeMod.resolveAttachmentThumbnailCandidates("/api/input-files/00000000-0000-4000-8000-000000000002/0/image", "image/png", url => [
+    url,
+    `https://tunnel.example${url}`,
+  ]);
+  assert.deepEqual(unifiedThumb.candidates, [
+    "/api/input-files/00000000-0000-4000-8000-000000000002/0/image/thumbnail",
+    "https://tunnel.example/api/input-files/00000000-0000-4000-8000-000000000002/0/image/thumbnail",
+    "/api/input-files/00000000-0000-4000-8000-000000000002/0/image",
+    "https://tunnel.example/api/input-files/00000000-0000-4000-8000-000000000002/0/image",
+  ]);
+  const gifThumb = bridgeMod.resolveAttachmentThumbnailCandidates("/api/images/abcdefghijklmnopqrst1234", "image/gif", url => [url]);
+  assert.equal(gifThumb.candidates[0], "/api/images/abcdefghijklmnopqrst1234", "GIF 跳过 /thumbnail 直接使用原图");
+
+  // 2) dataUrl / decodeInputImage / checkImageDimensions
+  assert.equal(typeof bridgeMod.blobToDataUrl, "function", "localInputsBridge 必须导出 blobToDataUrl");
+  assert.equal(typeof bridgeMod.decodeInputImage, "function", "localInputsBridge 必须导出 decodeInputImage");
+  assert.equal(typeof bridgeMod.checkImageDimensions, "function", "localInputsBridge 必须导出 checkImageDimensions");
+  await withFakeImageGlobals(
+    {
+      FileReader: class {
+        readAsDataURL() {
+          queueMicrotask(() => this.onerror?.());
+        }
+      },
+    },
+    async () => {
+      await assert.rejects(() => bridgeMod.blobToDataUrl(new Blob(["x"]), "image/png"), /无法读取图片/);
+    },
+  );
+  await withFakeImageGlobals({ createImageBitmap: undefined, Image: undefined }, async () => {
+    await assert.rejects(
+      () => bridgeMod.decodeInputImage(new Blob([LP_ATT_PNG_BYTES], { type: "image/png" })),
+      /当前客户端无法解码此图片格式，请转换为 PNG 或 JPEG/,
+    );
+  });
+  await withFakeImageGlobals(
+    {
+      FileReader: LpFakeFileReader,
+      createImageBitmap: undefined,
+      Image: class {
+        set src(_v) {
+          queueMicrotask(() => this.onerror?.());
+        }
+      },
+    },
+    async () => {
+      await assert.rejects(
+        () => bridgeMod.decodeInputImage(new Blob([LP_ATT_PNG_BYTES], { type: "image/png" })),
+        /图片内容损坏，或当前客户端无法解码此格式，请转换为 PNG 或 JPEG/,
+      );
+    },
+  );
+  assert.throws(() => bridgeMod.checkImageDimensions({ width: 16385, height: 100 }), /图片尺寸过大，最大边不能超过 16384 像素/);
+  assert.throws(() => bridgeMod.checkImageDimensions({ width: 10001, height: 10001 }), /图片尺寸过大，最大边不能超过 16384 像素/);
+
+  // 3) safeInlineImageSource & lightboxState allowSvg 计算
+  assert.equal(typeof bridgeMod.safeInlineImageSource, "function", "localInputsBridge 必须导出 safeInlineImageSource");
+  const safeSvg = `data:image/svg+xml;base64,${Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>').toString("base64")}`;
+  assert.equal(bridgeMod.safeInlineImageSource(safeSvg), null);
+  assert.equal(bridgeMod.safeInlineImageSource(safeSvg, { allowSvg: true }), safeSvg);
+  assert.equal(typeof helpersMod.shouldAllowSvgInLightbox, "function", "ConversationPaneHelpers 必须导出 shouldAllowSvgInLightbox 计算 allowSvg");
+  assert.equal(helpersMod.shouldAllowSvgInLightbox(safeSvg, false), true);
+  assert.equal(helpersMod.shouldAllowSvgInLightbox("https://example.com/a.png", false), false);
+});
+
+test("[LP-0391] convertInputImage/validateSvgBytes/readImageFile 与队列单行双附件无缩略图降级及多文件完整说明", async () => {
+  const bridgeMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/localInputsBridge.ts");
+  const server = await getComposerSsrServer();
+  const { QueuedInlineAttachments } = await server.ssrLoadModule("/src/workspace/conversation/QueueRowParts.tsx");
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+
+  // 1) readImageFile 全部魔数/空文件/超限/扩展格式与 SVG 校验错误文案
+  assert.equal(typeof bridgeMod.readImageFile, "function", "localInputsBridge 必须导出 readImageFile");
+  await assert.rejects(() => bridgeMod.readImageFile(null), /请选择图片文件/);
+  await assert.rejects(() => bridgeMod.readImageFile(makeLpAttachmentBlob("empty.png", "", "image/png")), /图片文件为空/);
+  await assert.rejects(
+    () => bridgeMod.readImageFile(makeLpAttachmentBlob("big.png", new Uint8Array(5 * 1024 * 1024 + 1), "image/png")),
+    /单张图片不能超过 5 MiB/,
+  );
+  await assert.rejects(
+    () => bridgeMod.readImageFile(makeLpAttachmentBlob("note.txt", "plain", "text/plain")),
+    /支持 PNG、JPEG、GIF、WebP、BMP、AVIF、SVG、ICO\/CUR/,
+  );
+  await assert.rejects(
+    () => bridgeMod.readImageFile(makeLpAttachmentBlob("fake.png", Uint8Array.from([0xff, 0xd8, 0xff, 0xe0]), "image/png")),
+    /图片扩展类型与实际内容不一致/,
+  );
+
+  let draws = 0;
+  await withFakeImageGlobals(
+    {
+      FileReader: LpFakeFileReader,
+      createImageBitmap: async () => ({ width: 2, height: 2, close() {} }),
+      document: {
+        createElement: tag =>
+          tag === "canvas"
+            ? {
+                getContext: () => ({
+                  drawImage() {
+                    draws += 1;
+                  },
+                }),
+                toBlob: cb => cb(new Blob([LP_ATT_PNG_BYTES], { type: "image/png" })),
+              }
+            : {},
+      },
+    },
+    async () => {
+      const bmp = Buffer.alloc(14);
+      bmp.write("BM");
+      const avif = Buffer.alloc(24);
+      avif.writeUInt32BE(24);
+      avif.write("ftypavif", 4);
+      const ico = Uint8Array.from([0, 0, 1, 0, 1, 0]);
+      for (const [name, content, type] of [
+        ["a.bmp", bmp, "image/x-ms-bmp"],
+        ["a.avif", avif, "image/avif"],
+        ["a.ico", ico, "image/vnd.microsoft.icon"],
+        ["a.svg", '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1"/></svg>', "image/svg+xml"],
+      ]) {
+        const res = await bridgeMod.readImageFile(makeLpAttachmentBlob(name, content, type));
+        assert.equal(res.mime, "image/png");
+        assert.equal(res.name, name);
+      }
+      assert.equal(draws, 4);
+      const unnamed = await bridgeMod.readImageFile(new Blob([LP_ATT_PNG_BYTES], { type: "image/png" }));
+      assert.equal(unnamed.name, "图片.png");
+      await assert.rejects(
+        () => bridgeMod.readImageFile(makeLpAttachmentBlob("x.svg", "<svg><script>alert(1)</script></svg>", "image/svg+xml")),
+        /SVG 含不支持的脚本、动态内容或外部资源/,
+      );
+      await assert.rejects(() => bridgeMod.readImageFile(makeLpAttachmentBlob("y.svg", '<svg><image href="file:///secret"/></svg>', "image/svg+xml")), /SVG/);
+      assert.equal(draws, 4, "危险 SVG 不得进入 canvas 转换");
+    },
+  );
+
+  // 2) QueuedInlineAttachments 无缩略图 URL 降级芯片「图片：…」及多文件完整说明「共 N 个文件附件：…」
+  const html = renderToStaticMarkup(
+    React.createElement(QueuedInlineAttachments, {
+      attachments: [
+        { id: "i1", kind: "image", name: "截图1.png" },
+        { id: "f1", kind: "file", name: "报告.md" },
+        { id: "f2", kind: "folder", name: "设计稿" },
+      ],
+    }),
+  );
+  assert.equal(html.includes("queued-message-image-fallback"), true, "无缩略图 URL 时应渲染 .queued-message-image-fallback 芯片");
+  assert.equal(html.includes("图片：截图1.png"), true, "单张无缩略图图片芯片 title/aria-label 应包含「图片：…」");
+  assert.equal(html.includes("共 2 个文件附件：报告.md、设计稿"), true, "多文件芯片 title/aria-label 应包含「共 N 个文件附件：…」");
+});
+
+test("[LP-0392] verifyStagedImage HEAD校验与旧桌面回退、12MiB内联总量、待发送附件 aria-label 与编辑锁定态移除控制", async () => {
+  const attMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerAttachments.ts");
+  const server = await getComposerSsrServer();
+  const { ComposerAttachmentsBar } = await server.ssrLoadModule("/src/workspace/conversation/ComposerAttachmentsBar.tsx");
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+
+  // 1) verifyStagedImage
+  assert.equal(typeof attMod.verifyStagedImage, "function", "composerAttachments 必须导出 verifyStagedImage");
+  await assert.rejects(() => attMod.verifyStagedImage({ name: "a.png", size: 10 }, "image/png"), /暂存图片回执不完整，请重新添加/);
+  const calls = [];
+  const fallbackEntry = await attMod.verifyStagedImage(
+    { name: "a.png", size: 10, staged: { id: "00000000-0000-4000-8000-000000000033", index: 0, entries: 1 } },
+    "image/png",
+    {
+      unifiedStagedInputs: false,
+      allowDesktopImages: true,
+      fetchImpl: async url => {
+        calls.push(url);
+        if (calls.length === 1) return { ok: false, status: 404, headers: new Headers() };
+        return { ok: true, status: 200, headers: new Headers({ "Content-Type": "image/png" }) };
+      },
+    },
+  );
+  assert.equal(fallbackEntry.legacyDesktop, true);
+  assert.deepEqual(calls, [
+    "/api/input-files/00000000-0000-4000-8000-000000000033/0/image",
+    "/api/desktop/input-files/00000000-0000-4000-8000-000000000033/0/image",
+  ]);
+  await assert.rejects(
+    () =>
+      attMod.verifyStagedImage({ name: "a.png", size: 10, staged: { id: "00000000-0000-4000-8000-000000000034", index: 0, entries: 1 } }, "image/png", {
+        fetchImpl: async () => ({ ok: true, status: 200, headers: new Headers({ "Content-Type": "image/jpeg" }) }),
+      }),
+    /暂存图片无法读取、格式不一致或尺寸过大/,
+  );
+
+  // 2) validateAttachmentBatch 12 MiB 内联总量上限
+  assert.equal(typeof attMod.validateAttachmentBatch, "function", "composerAttachments 必须导出 validateAttachmentBatch");
+  assert.throws(
+    () =>
+      attMod.validateAttachmentBatch(
+        [{ id: "1", kind: "image", name: "a.png", sizeBytes: 7 * 1024 * 1024 }],
+        [],
+        [{ id: "2", kind: "image", name: "b.png", sizeBytes: 6 * 1024 * 1024 }],
+      ),
+    /图片总大小不能超过 12 MiB/,
+  );
+
+  // 3) ComposerAttachmentsBar aria-label="待发送附件" 与编辑锁定态/removableRemote 分支
+  const lockedHtml = renderToStaticMarkup(
+    React.createElement(ComposerAttachmentsBar, {
+      attachments: [
+        { id: "r1", kind: "image", name: "原图.png", previewUrl: "/api/images/abcdefghijklmnopqrst1234", isRemote: true },
+        { id: "f1", kind: "file", name: "说明.txt" },
+      ],
+      locked: true,
+      removableRemote: true,
+      onRemoveAttachment: () => {},
+    }),
+  );
+  assert.equal(lockedHtml.includes('aria-label="待发送附件"'), true, '待发送附件容器必须具备 aria-label="待发送附件"');
+  assert.equal(/aria-label="移除[^"]*原图\.png"/.test(lockedHtml), true, "排队编辑锁定态开启 removableRemote 时允许移除原 remote 图片");
+  assert.equal(/aria-label="移除[^"]*说明\.txt"/.test(lockedHtml), false, "锁定态下非 remote 附件不得渲染移除按钮");
+});
+
+test("[LP-0394] inlineStagedImages 全部错误与降级提示，拖入/粘贴/剪贴板异常及读取中长文本防重入", async () => {
+  const attMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerAttachments.ts");
+  const server = await getComposerSsrServer();
+  const handlersMod = await server.ssrLoadModule("/src/workspace/conversation/usePromptComposerHandlers.ts");
+
+  assert.equal(typeof attMod.inlineStagedImages, "function", "composerAttachments 必须导出 inlineStagedImages");
+  const res = await attMod.inlineStagedImages(
+    [
+      {
+        id: "s1",
+        kind: "staged-image",
+        name: "超大.png",
+        mime: "image/png",
+        sizeBytes: 6 * 1024 * 1024,
+        staged: { id: "00000000-0000-4000-8000-000000000041", index: 0, entries: 1 },
+      },
+      { id: "s2", kind: "staged-image", name: "坏引用.png", mime: "image/png", sizeBytes: 100 },
+      {
+        id: "s3",
+        kind: "staged-image",
+        name: "已失效.png",
+        mime: "image/png",
+        sizeBytes: 100,
+        staged: { id: "00000000-0000-4000-8000-000000000042", index: 0, entries: 1 },
+      },
+    ],
+    { fetchImpl: async () => ({ ok: false, status: 404, headers: new Headers() }) },
+  );
+  assert.equal(res.note.includes("超大.png：单张图片不能超过 5 MiB"), true);
+  assert.equal(res.note.includes("坏引用.png：本机图片引用无效，请重新添加"), true);
+  assert.equal(res.note.includes("已失效.png：本机图片暂存已失效，请重新添加"), true);
+  assert.equal(res.note.includes("。当前实例仅支持单张不超过 5 MiB、总计不超过 12 MiB 的内联图片，原图已保留，可移除后发送或切回本机 Codex。"), true);
+
+  // 合计超过 12 MiB
+  const resTotal = await attMod.inlineStagedImages(
+    [
+      { id: "in1", kind: "image", name: "已有.png", mime: "image/png", sizeBytes: 10 * 1024 * 1024 },
+      {
+        id: "s4",
+        kind: "staged-image",
+        name: "超总计.png",
+        mime: "image/png",
+        sizeBytes: 3 * 1024 * 1024,
+        staged: { id: "00000000-0000-4000-8000-000000000043", index: 0, entries: 1 },
+      },
+    ],
+    { fetchImpl: async () => assert.fail("超合计上限应在预检拦截") },
+  );
+  assert.equal(resTotal.note.includes("超总计.png：图片总大小不能超过 12 MiB"), true);
+
+  // 拖入/粘贴/剪贴板异常与读取中长文本防重入
+  const notices = [];
+  await attMod.dispatchDropAttachments({
+    dataTransfer: {
+      types: ["Files"],
+      get items() {
+        throw new Error("");
+      },
+    },
+    isDisabled: false,
+    canManageAttachments: true,
+    existingCount: 0,
+    onAddAttachments: (_n, msg) => notices.push(msg),
+  });
+  assert.equal(notices.at(-1), "无法读取拖入的附件");
+
+  const pasteNotices = [];
+  let readingFlag = true;
+  const coordinator = handlersMod.createLocalPasteCoordinator({
+    getBridge: () => ({
+      pick: async () => [],
+      paste: async () => {
+        throw new Error("");
+      },
+    }),
+    getAttachments: () => [],
+    isDisabled: () => false,
+    isLocked: () => false,
+    isReading: () => readingFlag,
+    setReading: next => {
+      readingFlag = next;
+    },
+    getVersion: () => 1,
+    onAddAttachments: (_n, msg) => pasteNotices.push(msg),
+  });
+  assert.equal(
+    coordinator.handlePaste({
+      clipboardData: {
+        types: ["Files"],
+        get items() {
+          throw new Error("");
+        },
+        files: [],
+        getData: () => "",
+      },
+      preventDefault() {},
+    }),
+    true,
+  );
+  assert.equal(pasteNotices.at(-1), "无法读取粘贴的附件");
+  assert.equal(
+    coordinator.handlePaste({
+      clipboardData: { files: [], types: ["text/plain"], getData: t => (t === "text/plain" ? "A".repeat(17000) : "") },
+      preventDefault() {},
+    }),
+    true,
+  );
+  assert.equal(pasteNotices.at(-1), "附件正在读取，请稍后再粘贴长文本");
+  readingFlag = false;
+  await coordinator.pasteFromClipboardBridge();
+  assert.equal(pasteNotices.at(-1), "无法读取剪贴板附件");
+});
+
+test("[LP-0524] capabilities.stagedVideoPreview 控制暂存视频封面请求、播放角标、降级文件图标与视频灯箱目标构造", async () => {
+  const server = await getComposerSsrServer();
+  const { ComposerAttachmentsBar } = await server.ssrLoadModule("/src/workspace/conversation/ComposerAttachmentsBar.tsx");
+  const helpersMod = await server.ssrLoadModule("/src/workspace/conversation/ConversationPaneHelpers.tsx");
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+
+  const stagedVideo = {
+    id: "v1",
+    kind: "file",
+    name: "录屏演示.mp4",
+    sizeBytes: 2048,
+    staged: { id: "00000000-0000-4000-8000-000000000077", index: 0, entries: 1 },
+  };
+  const enabledHtml = renderToStaticMarkup(
+    React.createElement(ComposerAttachmentsBar, {
+      attachments: [stagedVideo],
+      allowStagedVideoPreview: true,
+      onPreviewVideo: () => {},
+    }),
+  );
+  assert.equal(enabledHtml.includes("/api/input-files/00000000-0000-4000-8000-000000000077/0/video/poster"), true, "能力开启时应渲染视频 poster 封面");
+  assert.equal(enabledHtml.includes("composer-video-play-badge"), true, "能力开启时应叠加播放角标");
+
+  const disabledHtml = renderToStaticMarkup(
+    React.createElement(ComposerAttachmentsBar, {
+      attachments: [stagedVideo],
+      allowStagedVideoPreview: false,
+      onPreviewVideo: () => {},
+    }),
+  );
+  assert.equal(disabledHtml.includes("/video/poster"), false, "旧后端未声明 stagedVideoPreview 时不得请求 /video/poster");
+  assert.equal(disabledHtml.includes("composer-video-play-badge"), false, "未声明能力时应降级为普通文件图标且无播放角标");
+
+  assert.equal(typeof helpersMod.buildAttachmentVideoPreviewTarget, "function", "ConversationPaneHelpers 必须导出 buildAttachmentVideoPreviewTarget");
+  assert.deepEqual(helpersMod.buildAttachmentVideoPreviewTarget(stagedVideo), {
+    src: "/api/input-files/00000000-0000-4000-8000-000000000077/0/video",
+    poster: "/api/input-files/00000000-0000-4000-8000-000000000077/0/video/poster",
+    title: "录屏演示.mp4",
+  });
+});
+
+test("[LP-0624] ImageViewGroupBlock 缩略图默认 alt=已检查的图片、保留路径悬停 title 及缺失图渲染图片预览不可用占位", async () => {
+  const server = await getComposerSsrServer();
+  const { ImageViewGroupBlock } = await server.ssrLoadModule("/src/workspace/conversation/ConversationPaneHelpers.tsx");
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+
+  const html = renderToStaticMarkup(
+    React.createElement(ImageViewGroupBlock, {
+      steps: [
+        {
+          id: "iv-1",
+          kind: "imageView",
+          status: "completed",
+          title: "查看图像",
+          imagePaths: ["E:/shots/ok.png", "E:/shots/missing.png"],
+          remoteImages: [{ source: "E:/shots/ok.png", url: "/api/images/abcdefghijklmnopqrst1234" }],
+        },
+      ],
+    }),
+  );
+  assert.equal(html.includes('alt="已检查的图片"'), true, "有图缩略图默认 alt 必须为「已检查的图片」");
+  assert.equal(html.includes('title="E:/shots/ok.png"'), true, "有图项必须保留路径悬停 title 说明");
+  assert.equal(html.includes('title="E:/shots/missing.png"'), true, "无图项也必须保留路径悬停 title 说明");
+  assert.equal(html.includes("图片预览不可用"), true, "同一步骤中无 remoteImages 匹配的路径必须渲染「图片预览不可用」占位而不漏项");
+});
+
+test("[LP-0117] ComposerAttachmentsBar 右键复制图片使用原图地址并传入 resolveImageCandidates 多通道回退", async () => {
+  const bridgeMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/localInputsBridge.ts");
+  const server = await getComposerSsrServer();
+  const barMod = await server.ssrLoadModule("/src/workspace/conversation/ComposerAttachmentsBar.tsx");
+
+  assert.equal(typeof bridgeMod.resolveAttachmentOriginalImageSrc, "function", "localInputsBridge 必须导出 resolveAttachmentOriginalImageSrc");
+  assert.equal(typeof barMod.copyComposerAttachmentImage, "function", "ComposerAttachmentsBar 必须导出 copyComposerAttachmentImage");
+  const att = {
+    id: "st-img-1",
+    kind: "staged-image",
+    name: "原图.png",
+    mime: "image/png",
+    previewUrl: "/api/input-files/00000000-0000-4000-8000-000000000055/0/image/thumbnail",
+    staged: { id: "00000000-0000-4000-8000-000000000055", index: 0, entries: 1 },
+  };
+  assert.equal(bridgeMod.resolveAttachmentOriginalImageSrc(att), "/api/input-files/00000000-0000-4000-8000-000000000055/0/image");
+
+  const captured = [];
+  await barMod.copyComposerAttachmentImage(att, {
+    copyImageImpl: async (target, opts) => {
+      captured.push({ target, opts });
+      return { ok: true, message: "图片已复制" };
+    },
+  });
+  assert.equal(captured.length, 1);
+  assert.equal(captured[0].target.src, "/api/input-files/00000000-0000-4000-8000-000000000055/0/image", "复制图片必须使用原图地址而非 /thumbnail");
+  assert.equal(typeof captured[0].opts.resolveImageCandidates, "function", "必须向 copyImage 传入 resolveImageCandidates 多通道回退解析器");
+});
+
+/* ---------- 提示词优化逻辑对齐回归（LP-0244 / LP-0245 / LP-0248 / LP-0249 / LP-0507 / LP-0508 / LP-0509 / LP-0511） ---------- */
+
+function createDeferredBox() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function createSharedSettingsStub(initial = {}) {
+  const listeners = new Set();
+  const state = {
+    scope: initial.scope ?? "dev-scope",
+    ready: initial.ready ?? true,
+    saving: false,
+    notificationsReady: true,
+    error: initial.error ?? "",
+    revision: initial.revision ?? 3,
+    epoch: initial.epoch ?? "epoch-1",
+    instanceRevision: 1,
+    settings: {
+      promptOptimization: {
+        instanceId: "codex:local",
+        model: "",
+        reasoningEffort: "medium",
+        style: "concise",
+        includeRecentContext: false,
+        prompts: { concise: "精简默认", structured: "结构默认", coding: "编程默认" },
+      },
+      ...(initial.settings || {}),
+    },
+    stored: {},
+  };
+  const saves = [];
+  let refreshCount = 0;
+  let refreshImpl = initial.refreshImpl ?? (async () => state);
+  let saveImpl =
+    initial.saveImpl ??
+    (async (patch, opts) => {
+      saves.push({ patch: structuredClone(patch), options: structuredClone(opts) });
+      state.revision += 1;
+      if (patch?.promptOptimization) {
+        state.settings.promptOptimization = {
+          ...state.settings.promptOptimization,
+          ...patch.promptOptimization,
+          ...(patch.promptOptimization.prompts ? { prompts: { ...state.settings.promptOptimization.prompts, ...patch.promptOptimization.prompts } } : {}),
+        };
+      }
+      return structuredClone(state);
+    });
+  return {
+    state,
+    listeners,
+    saves,
+    get refreshCount() {
+      return refreshCount;
+    },
+    setRefreshImpl(fn) {
+      refreshImpl = fn;
+    },
+    setSaveImpl(fn) {
+      saveImpl = fn;
+    },
+    emit(change = { preferences: true }) {
+      for (const fn of [...listeners]) fn(change);
+    },
+    bridge: {
+      getSnapshot: () => state,
+      subscribe: fn => {
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
+      refreshSharedSettings: async force => {
+        refreshCount += 1;
+        return refreshImpl(force);
+      },
+      saveSharedSettings: (patch, opts) => saveImpl(patch, opts),
+    },
+  };
+}
+
+const LP_PROMPT_OPT_DEFAULTS = {
+  instanceId: "codex:local",
+  model: "",
+  reasoningEffort: "medium",
+  style: "concise",
+  includeRecentContext: false,
+  prompts: { concise: "默认简洁模板", structured: "默认结构化模板", coding: "默认编程模板" },
+};
+
+const LP_PROMPT_OPT_INSTANCES = [
+  { id: "codex:local", backend: "codex", label: "Codex", ready: true, disabled: false },
+  { id: "claude:wsl:test", backend: "claude", label: "Claude API", ready: true, disabled: false, connectionMode: "api" },
+  { id: "claude:account", backend: "claude", label: "Claude 账号", ready: true, disabled: false, connectionMode: "account" },
+  { id: "antigravity:local", backend: "antigravity", label: "Antigravity", ready: true, disabled: false },
+];
+
+test("[LP-0244] OPT-001：提示词优化设置优先使用已有持久化模型目录，后台核对不覆盖用户已选模型与思考深度（搬自 conversation-pane-dom.test.mjs:4204）", async () => {
+  const auxMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
+  const catalogMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerCatalogController.ts");
+  assert.equal(typeof auxMod.createPromptOptimizationDialogEngine, "function", "useWorkspaceRootAux 必须导出 createPromptOptimizationDialogEngine");
+
+  const efforts = [
+    { reasoningEffort: "medium", label: "Medium" },
+    { reasoningEffort: "high", label: "High" },
+    { reasoningEffort: "xhigh", label: "Xhigh" },
+  ];
+  const cachedModels = [
+    { id: "kimi-k3.1-pro", model: "kimi-k3.1-pro", displayName: "Kimi K3.1 Pro", supportedReasoningEfforts: efforts },
+    { id: "kimi-k3.1-fast", model: "kimi-k3.1-fast", displayName: "Kimi K3.1 Fast", supportedReasoningEfforts: efforts },
+  ];
+  const slowNet = createDeferredBox();
+  let networkStarted = 0;
+  let networkFinished = 0;
+  const shared = createSharedSettingsStub();
+  const engine = auxMod.createPromptOptimizationDialogEngine({
+    sharedSettings: shared.bridge,
+    getInstances: () => LP_PROMPT_OPT_INSTANCES,
+    getReadOnly: () => false,
+    getSettingsSupported: () => true,
+    getIsAndroidContainer: () => false,
+    fetchDefaults: async () => ({ defaults: LP_PROMPT_OPT_DEFAULTS }),
+    readCachedModels: async instanceId => (instanceId === "codex:local" ? { models: cachedModels, defaultModel: "kimi-k3.1-pro", allowUltra: true } : null),
+    fetchModelsFromServer: async () => {
+      networkStarted += 1;
+      const res = await slowNet.promise;
+      networkFinished += 1;
+      return res;
+    },
+    showNotice: () => {},
+  });
+
+  const openPromise = engine.open();
+  await new Promise(resolve => setImmediate(resolve));
+  // 1) 命中缓存后立即可选、不显示“正在读取模型…”、不禁用保存按钮
+  const snapCached = engine.getState();
+  assert.equal(snapCached.loadingModels, false, "命中已有模型目录缓存后 loadingModels 必须立即为 false");
+  assert.equal(snapCached.modelSelection.value, "kimi-k3.1-pro", "命中缓存应立即选中默认模型 kimi-k3.1-pro");
+  assert.equal(
+    snapCached.modelSelection.options.some(opt => opt.label.includes("正在读取模型")),
+    false,
+    "命中缓存不得停留在「正在读取模型…」",
+  );
+  assert.equal(snapCached.canSave, true, "命中缓存期间保存按钮不得因后台核对而禁用");
+  assert.equal(networkStarted, 1, "命中缓存后仍须并行向服务端发起后台核对");
+
+  // 2) 后台核对返回前用户改选思考深度为 xhigh，回包后必须保留用户选择
+  engine.selectEffort("xhigh");
+  slowNet.resolve({
+    models: [
+      ...cachedModels,
+      { id: "kimi-k3.1-refreshed", model: "kimi-k3.1-refreshed", displayName: "Kimi K3.1 Refreshed", supportedReasoningEfforts: efforts },
+    ],
+    defaultModel: "kimi-k3.1-pro",
+    allowUltra: true,
+  });
+  await openPromise;
+  assert.equal(networkFinished, 1, "提示词优化弹窗应在后台完成服务端目录核对");
+  const snapRefreshed = engine.getState();
+  assert.equal(
+    snapRefreshed.modelSelection.options.some(opt => opt.value === "kimi-k3.1-refreshed"),
+    true,
+    "后台核对回包后应刷新模型选项列表",
+  );
+  assert.equal(snapRefreshed.effortSelection.value, "xhigh", "后台核对返回后不得覆盖用户刚选的思考深度 xhigh");
+  assert.equal(snapRefreshed.modelSelection.value, "kimi-k3.1-pro", "模型选择应保持 kimi-k3.1-pro");
+
+  // 3) 已有缓存时后台刷新失败静默保留目录，不清空不报错
+  const failAfterCache = createDeferredBox();
+  const engineCacheFail = auxMod.createPromptOptimizationDialogEngine({
+    sharedSettings: shared.bridge,
+    getInstances: () => LP_PROMPT_OPT_INSTANCES,
+    getReadOnly: () => false,
+    getSettingsSupported: () => true,
+    getIsAndroidContainer: () => false,
+    fetchDefaults: async () => ({ defaults: LP_PROMPT_OPT_DEFAULTS }),
+    readCachedModels: async () => ({ models: cachedModels, defaultModel: "kimi-k3.1-pro", allowUltra: true }),
+    fetchModelsFromServer: () => failAfterCache.promise,
+    showNotice: () => {},
+  });
+  const p2 = engineCacheFail.open();
+  await new Promise(resolve => setImmediate(resolve));
+  failAfterCache.reject(new Error("后台核对超时"));
+  await p2;
+  assert.equal(engineCacheFail.getState().modelSelection.value, "kimi-k3.1-pro", "已有缓存时后台失败不得清空当前模型");
+  assert.equal(engineCacheFail.getState().statusText, "", "已有缓存时后台刷新失败不弹底栏错误");
+
+  // 4) 无缓存时显示「正在读取模型…」并禁用控件和保存按钮；失败时展示错误提示
+  const noCacheDeferred = createDeferredBox();
+  const engineNoCache = auxMod.createPromptOptimizationDialogEngine({
+    sharedSettings: shared.bridge,
+    getInstances: () => LP_PROMPT_OPT_INSTANCES,
+    getReadOnly: () => false,
+    getSettingsSupported: () => true,
+    getIsAndroidContainer: () => false,
+    fetchDefaults: async () => ({ defaults: LP_PROMPT_OPT_DEFAULTS }),
+    readCachedModels: async () => null,
+    fetchModelsFromServer: () => noCacheDeferred.promise,
+    showNotice: () => {},
+  });
+  const p3 = engineNoCache.open();
+  await new Promise(resolve => setImmediate(resolve));
+  const loadingSnap = engineNoCache.getState();
+  assert.equal(loadingSnap.loadingModels, true, "无缓存时 loadingModels 必须为 true");
+  assert.equal(loadingSnap.modelSelection.options[0]?.label, "正在读取模型…", "无缓存加载中须显示「正在读取模型…」");
+  assert.equal(loadingSnap.canSave, false, "无缓存加载模型期间保存按钮必须禁用");
+  noCacheDeferred.reject(new Error("CLI 不可达"));
+  await p3;
+  assert.equal(engineNoCache.getState().loadingModels, false);
+  assert.equal(engineNoCache.getState().statusIsError, true, "无缓存拉取失败不得静默吞错");
+  assert.equal(/CLI 不可达|无法读取所选实例的模型列表/.test(engineNoCache.getState().statusText), true, "无缓存拉取失败须显示错误文案");
+
+  // 5) ComposerCatalogController 必须暴露 readCachedModelsForInstance 供弹窗读取已有目录缓存
+  const mockCatalog = catalogMod.createComposerCatalogController({
+    transport: {
+      request: async () => ({ ok: true, data: cachedModels, defaultModel: "kimi-k3.1-pro", ultraReasoningEnabled: true, catalogComplete: true }),
+      requestJson: async () => ({ ok: true, data: cachedModels, defaultModel: "kimi-k3.1-pro", ultraReasoningEnabled: true, catalogComplete: true }),
+      nextIdempotencyKey: () => "k-1",
+    },
+  });
+  assert.equal(typeof mockCatalog.readCachedModelsForInstance, "function", "composerCatalogController 必须暴露 readCachedModelsForInstance");
+  await mockCatalog.loadModels({ backend: "codex", instanceId: "codex:local", includeAvailable: true });
+  const hit = await mockCatalog.readCachedModelsForInstance("codex:local", "codex");
+  assert.equal(hit?.models?.[0]?.id, "kimi-k3.1-pro", "loadModels 成功后 readCachedModelsForInstance 应命中该实例缓存");
+  mockCatalog.dispose();
+  engine.close();
+  engineCacheFail.close();
+  engineNoCache.close();
+});
+
+test('[LP-0245] 模型菜单宽度：提示词优化优化模型 Select 配置 menuWidth="model" 与 #prompt-optimization-model（搬自 04-permissions-composer-theme.case.mjs:4068）', () => {
+  const auxBarsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerAuxBars.tsx"), "utf8");
+  const modelSelectMatch = auxBarsSrc.match(/<Select\b[^>]*?ariaLabel="优化模型"[^>]*?\/>/);
+  assert.ok(modelSelectMatch, "应能定位提示词优化弹窗中的优化模型 <Select>");
+  assert.equal(/menuWidth="model"/.test(modelSelectMatch[0]), true, '优化模型 Select 必须配置统一模型菜单宽度 menuWidth="model"（250px~350px）');
+  assert.equal(/id="prompt-optimization-model"/.test(modelSelectMatch[0]), true, "优化模型 Select 必须保留稳定标识 #prompt-optimization-model");
+});
+
+test("[LP-0248] 提示词优化弹窗：首读骨架、切换实例、expectedRevision 保存、首读失败重试、跨端冲突重读、只读切换与 model_required 自动弹窗（搬自 14-skeleton-scheduled-redesign.case.mjs:1287,2480,2540,2613）", async () => {
+  const auxMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
+  const server = await getComposerSsrServer();
+  const auxBarsMod = await server.ssrLoadModule("/src/workspace/conversation/ComposerAuxBars.tsx");
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+
+  assert.equal(typeof auxMod.createPromptOptimizationDialogEngine, "function", "必须导出 createPromptOptimizationDialogEngine");
+  assert.equal(
+    typeof auxBarsMod.PromptOptimizationDialogBody,
+    "function",
+    "ComposerAuxBars 必须导出可独立验证骨架/错误态/表单渲染的 PromptOptimizationDialogBody",
+  );
+
+  // --- 子场景 1 & 2（搬自 1287 & 2480）：首读骨架 + 切实例 + 按打开时 expectedRevision 保存 + 关窗取消订阅 ---
+  const firstRead = createDeferredBox();
+  const modelCalls = [];
+  const shared1 = createSharedSettingsStub({ revision: 3 });
+  const notices1 = [];
+  const engine1 = auxMod.createPromptOptimizationDialogEngine({
+    sharedSettings: shared1.bridge,
+    getInstances: () => LP_PROMPT_OPT_INSTANCES,
+    getReadOnly: () => false,
+    getSettingsSupported: () => true,
+    getIsAndroidContainer: () => false,
+    fetchDefaults: () => firstRead.promise,
+    readCachedModels: async () => null,
+    fetchModelsFromServer: async (instanceId, backend) => {
+      modelCalls.push({ instanceId, backend });
+      if (backend === "claude") {
+        return {
+          models: [
+            {
+              id: "claude-sonnet-4-6",
+              model: "claude-sonnet-4-6",
+              displayName: "Claude Sonnet 4.6",
+              supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "medium" }, { reasoningEffort: "high" }, { reasoningEffort: "max" }],
+            },
+          ],
+          defaultModel: "claude-sonnet-4-6",
+          allowUltra: true,
+        };
+      }
+      return {
+        models: [
+          {
+            id: "gpt-6-luna",
+            model: "gpt-6-luna",
+            displayName: "GPT-6 Luna",
+            supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "medium" }, { reasoningEffort: "high" }],
+          },
+        ],
+        defaultModel: "gpt-6-luna",
+        allowUltra: true,
+      };
+    },
+    showNotice: (msg, isErr) => notices1.push({ msg, isErr: Boolean(isErr) }),
+  });
+
+  const open1 = engine1.open();
+  assert.equal(engine1.getState().phase, "loading", "首读期间必须处于 loading 态");
+  assert.equal(engine1.getState().canSave, false, "首读期间保存按钮必须禁用");
+  const skelHtml = renderToStaticMarkup(React.createElement(auxBarsMod.PromptOptimizationDialogBody, { dialog: engine1.getState() }));
+  assert.equal(skelHtml.includes("prompt-optimization-settings-skeleton"), true, "首读期间须渲染 .prompt-optimization-settings-skeleton");
+  assert.equal((skelHtml.match(/ui-skel--ctrl/g) || []).length, 4, "首读骨架须渲染 4 个 Select 控件占位（.ui-skel--ctrl）");
+  assert.equal(/ui-skel--ctrl[^>]*style="[^"]*width:\s*100%/.test(skelHtml), false, "骨架 Select 占位不得写行内 width:100%");
+
+  firstRead.resolve({ ok: true, defaults: LP_PROMPT_OPT_DEFAULTS });
+  await open1;
+  assert.equal(engine1.getState().phase, "ready", "数据到达后应切换为真实表单 ready 态");
+  assert.equal(engine1.getState().draft.instanceId, "codex:local", "默认选中本机 Codex 实例");
+  assert.deepEqual(
+    engine1.getState().instanceOptionSpecs.map(o => o.value),
+    ["codex:local", "claude:wsl:test"],
+    "实例下拉仅开放 Codex 与 API 接入模式的 Claude，排除 Antigravity 与 Claude 账号登录（W6）",
+  );
+  assert.equal(engine1.getState().modelSelection.value, "gpt-6-luna", "加载 Codex 目录后应默认预选该实例默认模型");
+  const formHtml = renderToStaticMarkup(React.createElement(auxBarsMod.PromptOptimizationDialogBody, { dialog: engine1.getState() }));
+  assert.equal(formHtml.includes("prompt-optimization-settings-skeleton"), false, "数据到达后不得再渲染骨架");
+  assert.equal(formHtml.includes("prompt-optimization-context-row"), true, "上下文行应使用非交互 div.prompt-optimization-context-row");
+  assert.equal(/<label[^>]*prompt-optimization-context/.test(formHtml), false, "不应使用整行 label 包裹开关");
+
+  // 切换到 Claude API 实例：自动联动拉取 Claude 模型目录并支持 Max
+  await engine1.selectInstance("claude:wsl:test");
+  assert.equal(modelCalls.at(-1)?.instanceId, "claude:wsl:test");
+  assert.equal(engine1.getState().modelSelection.value, "claude-sonnet-4-6");
+  assert.equal(
+    engine1.getState().effortSelection.options.some(o => o.value === "max"),
+    true,
+    "切到 Claude 模型后思考深度应支持 Max",
+  );
+  assert.equal(engine1.getState().canSave, true, "选好实例与模型后保存按钮应可用");
+
+  // 点击保存：保存中 saving=true，经 saveSharedSettings 携带打开时 expectedRevision=3 与差异 patch，关窗取消订阅
+  const saveDeferred = createDeferredBox();
+  let seenSavingTrue = false;
+  shared1.setSaveImpl(async (patch, opts) => {
+    seenSavingTrue = engine1.getState().saving === true;
+    shared1.saves.push({ patch: structuredClone(patch), options: structuredClone(opts) });
+    return saveDeferred.promise;
+  });
+  const saveP = engine1.save();
+  assert.equal(engine1.getState().saving, true, "保存进行中 saving 必须为 true");
+  assert.equal(engine1.close(), false, "保存期间禁止关闭弹窗");
+  saveDeferred.resolve(structuredClone(shared1.state));
+  await saveP;
+  assert.equal(seenSavingTrue, true);
+  assert.equal(shared1.saves.length, 1, "保存应经统一 saveSharedSettings 写入");
+  assert.equal(shared1.saves[0].options.expectedRevision, 3, "保存必须携带打开时的 expectedRevision=3");
+  assert.equal(shared1.saves[0].patch.promptOptimization.instanceId, "claude:wsl:test");
+  assert.equal(shared1.saves[0].patch.promptOptimization.model, "claude-sonnet-4-6");
+  assert.equal(engine1.getState().open, false, "保存成功后应关闭弹窗");
+  assert.equal(shared1.listeners.size, 0, "关闭弹窗后必须取消共享设置订阅");
+
+  // --- 子场景 3（搬自 2540）：首读失败重试、跨端同步、脏改冲突重读（含确认框）与运行期只读切换 ---
+  let readAttempt = 0;
+  let readOnlyFlag = false;
+  const shared2 = createSharedSettingsStub({ revision: 5 });
+  const engine2 = auxMod.createPromptOptimizationDialogEngine({
+    sharedSettings: shared2.bridge,
+    getInstances: () => LP_PROMPT_OPT_INSTANCES,
+    getReadOnly: () => readOnlyFlag,
+    getSettingsSupported: () => true,
+    getIsAndroidContainer: () => false,
+    fetchDefaults: async () => {
+      readAttempt += 1;
+      if (readAttempt === 1) throw new Error("后端超时");
+      return { ok: true, defaults: LP_PROMPT_OPT_DEFAULTS };
+    },
+    readCachedModels: async () => null,
+    fetchModelsFromServer: async () => ({
+      models: [{ id: "gpt-6-luna", model: "gpt-6-luna", displayName: "GPT-6 Luna", supportedReasoningEfforts: [{ reasoningEffort: "medium" }] }],
+      defaultModel: "gpt-6-luna",
+      allowUltra: true,
+    }),
+    showNotice: () => {},
+  });
+
+  await engine2.open();
+  assert.equal(engine2.getState().phase, "error", "首读失败必须进入 error 态");
+  const errHtml = renderToStaticMarkup(React.createElement(auxBarsMod.PromptOptimizationDialogBody, { dialog: engine2.getState() }));
+  assert.equal(errHtml.includes("无法读取提示词优化设置"), true, "首读失败须渲染紧凑错误状态块");
+  assert.equal(errHtml.includes("重试"), true, "错误状态块须提供重试按钮");
+  await engine2.retryLoad();
+  assert.equal(engine2.getState().phase, "ready", "点击重试成功后应恢复真实表单");
+
+  // 本端未编辑时远端变更：同步自定义模型、风格、模板与标题
+  shared2.state.settings.promptOptimization = {
+    ...shared2.state.settings.promptOptimization,
+    model: "custom-remote-model",
+    style: "coding",
+    prompts: { concise: "c", structured: "s", coding: "远端编程模板" },
+  };
+  shared2.state.revision += 1;
+  shared2.emit({ preferences: true });
+  assert.equal(engine2.getState().draft.style, "coding", "远端切风格必须同步更新 style");
+  assert.equal(engine2.getState().promptHeadingText, "编程系统提示词", "远端切风格必须同步更新提示词标题");
+  assert.equal(engine2.getState().modelSelection.value, "custom-remote-model", "远端自定义模型必须补入选项并选中");
+  assert.equal(engine2.getState().activeSystemPrompt, "远端编程模板");
+
+  // 本端脏改后远端更新：保留草稿，展示重新读取按钮，点击需二次确认，确认后载入最新模板不置空
+  engine2.setPromptText("本地未保存草稿");
+  shared2.state.settings.promptOptimization = {
+    ...shared2.state.settings.promptOptimization,
+    prompts: { concise: "c", structured: "s", coding: "另一端最新模板" },
+  };
+  shared2.state.revision += 1;
+  shared2.emit({ preferences: true });
+  assert.equal(engine2.getState().needsReload, true, "有未保存草稿时远端更新必须展示「重新读取」按钮");
+  assert.equal(engine2.getState().activeSystemPrompt, "本地未保存草稿", "有未保存草稿时不得自动覆盖本地编辑内容");
+  await engine2.requestReload();
+  assert.equal(engine2.getState().reloadConfirmOpen, true, "存在未保存改动点击重新读取时必须弹出确认对话框");
+  await engine2.confirmReload();
+  assert.equal(engine2.getState().reloadConfirmOpen, false);
+  assert.equal(engine2.getState().activeSystemPrompt, "另一端最新模板", "重新读取后不得因未重置 activeStyle 清空系统提示词");
+
+  // 运行期切换只读/可写
+  readOnlyFlag = true;
+  engine2.setReadOnly(true);
+  assert.equal(engine2.getState().open, true, "运行期切为只读不得关闭销毁弹窗");
+  assert.equal(engine2.getState().canSave, false, "运行期切为只读后保存按钮必须禁用");
+  assert.equal(engine2.getState().canResetDefault, false, "运行期切为只读后恢复默认按钮必须禁用");
+  assert.equal(/只读/.test(engine2.getState().statusText), true, "运行期切为只读必须展示只读错误文案");
+  readOnlyFlag = false;
+  engine2.setReadOnly(false);
+  assert.equal(engine2.getState().canResetDefault, true, "切回可写后恢复默认按钮应恢复可用");
+  assert.equal(engine2.getState().statusText, "", "切回可写后必须清除只读错误文案");
+  engine2.close();
+
+  // --- 子场景 4（搬自 2613）：缺少模型收到 model_required 后桌面端自动弹窗保留草稿，手机/Android 端弹错误提示 ---
+  assert.equal(typeof auxMod.handlePromptOptimizationModelRequired, "function", "必须导出 handlePromptOptimizationModelRequired");
+  const openedDesktop = [];
+  const desktopNotices = [];
+  auxMod.handlePromptOptimizationModelRequired({
+    isAndroidContainer: false,
+    isMobileViewport: false,
+    readOnly: false,
+    settingsSupported: true,
+    message: "未配置模型",
+    onOpenSettings: initialStatus => openedDesktop.push(initialStatus),
+    showNotice: (msg, isErr) => desktopNotices.push({ msg, isErr: Boolean(isErr) }),
+  });
+  assert.equal(openedDesktop.length, 1, "PC/Windows 端收到 model_required 应自动打开提示词优化设置弹窗");
+  assert.equal(/请先选择提示词优化的会话实例和模型/.test(openedDesktop[0] || ""), true, "自动弹窗必须展示底栏引导提示");
+  assert.equal(desktopNotices.length, 0);
+
+  const openedMobile = [];
+  const mobileNotices = [];
+  auxMod.handlePromptOptimizationModelRequired({
+    isAndroidContainer: true,
+    isMobileViewport: true,
+    readOnly: false,
+    settingsSupported: true,
+    message: "",
+    onOpenSettings: initialStatus => openedMobile.push(initialStatus),
+    showNotice: (msg, isErr) => mobileNotices.push({ msg, isErr: Boolean(isErr) }),
+  });
+  assert.equal(openedMobile.length, 0, "手机/Android 端收到 model_required 不得打开设置弹窗");
+  assert.equal(mobileNotices.length, 1);
+  assert.equal(mobileNotices[0].isErr, true);
+  assert.equal(/PC 端|选择会话实例和模型/.test(mobileNotices[0].msg || ""), true, "手机/Android 端应提示前往 PC 端选择实例和模型");
+});
+
+test("[LP-0249] UI-004：提示词优化限制 Ultra、Codex 目录外回退 4 档并按标准顺序保留手工模型已保存档位（搬自 18-skills-effort-approval-deck.case.mjs:1132）", async () => {
+  const auxMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
+
+  // 1) Codex ultraReasoningEnabled=false 且目录返回 [high, ultra, low]：过滤 ultra 并按标准顺序输出中文
+  const gpt5Cap = {
+    id: "gpt-5",
+    model: "gpt-5",
+    displayName: "GPT-5",
+    supportedReasoningEfforts: [{ reasoningEffort: "high" }, { reasoningEffort: "ultra" }, { reasoningEffort: "low" }],
+  };
+  const codexNoUltra = auxMod.resolvePromptOptimizationEffortSelection({
+    effortOptions: resolveComposerReasoningEffortOptions(gpt5Cap, { allowMinimal: true }),
+    selectedModelCap: gpt5Cap,
+    backend: "codex",
+    allowUltra: false,
+    savedEffort: "high",
+  });
+  assert.deepEqual(
+    codexNoUltra.options.map(o => ({ value: o.value, label: o.label })),
+    [
+      { value: "low", label: "轻度" },
+      { value: "high", label: "高" },
+    ],
+    "提示词优化须遵守 ultraReasoningEnabled=false 并按标准顺序输出中文",
+  );
+  assert.equal(codexNoUltra.value, "high");
+
+  // 2) Codex 目录外手工模型 + 已保存 MAX：回退 [low, medium, high, xhigh] 并保留规范化 max 按标准顺序排列
+  const customModelRes = auxMod.resolvePromptOptimizationEffortSelection({
+    effortOptions: resolveComposerReasoningEffortOptions(null, { allowMinimal: true }),
+    selectedModelCap: null,
+    backend: "codex",
+    allowUltra: true,
+    savedEffort: "MAX",
+  });
+  assert.deepEqual(
+    customModelRes.options.map(o => ({ value: o.value, label: o.label })),
+    [
+      { value: "low", label: "轻度" },
+      { value: "medium", label: "中" },
+      { value: "high", label: "高" },
+      { value: "xhigh", label: "极高" },
+      { value: "max", label: "Max" },
+    ],
+    "手填目录外 Codex 模型应回退 [low, medium, high, xhigh] 并保留规范化 max 按标准顺序排列",
+  );
+  assert.equal(customModelRes.value, "max", "手填目录外模型的已保存思考深度应规范化保留为 max");
+
+  // 3) 目录外已保存 minimal 时也必须按标准顺序排在 low 之前，不能直接追加末尾
+  const minimalOrderRes = auxMod.resolvePromptOptimizationEffortSelection({
+    effortOptions: resolveComposerReasoningEffortOptions(null, { allowMinimal: true }),
+    selectedModelCap: null,
+    backend: "codex",
+    allowUltra: true,
+    savedEffort: "minimal",
+  });
+  assert.deepEqual(
+    minimalOrderRes.options.map(o => o.value),
+    ["minimal", "low", "medium", "high", "xhigh"],
+    "目录外保留已保存档位 minimal 必须按标准顺序排在 low 之前",
+  );
+
+  // 4) 手填自定义模型选项校验
+  assert.equal(typeof auxMod.buildPromptOptimizationCustomModelOption, "function", "必须导出 buildPromptOptimizationCustomModelOption");
+  assert.deepEqual(auxMod.buildPromptOptimizationCustomModelOption("  custom-model-outside-catalog  "), {
+    value: "custom-model-outside-catalog",
+    label: "custom-model-outside-catalog",
+    description: "使用此模型名称",
+  });
+  assert.equal(auxMod.buildPromptOptimizationCustomModelOption("   "), null);
+  assert.equal(auxMod.buildPromptOptimizationCustomModelOption("bad\0model"), null);
+  assert.equal(auxMod.buildPromptOptimizationCustomModelOption("a".repeat(257)), null);
+});
+
+test("[LP-0507] 提示词优化跨会话运行态注册表：切走后台完成、切回前完成、并发优化、排队编辑、64条上限修剪与删除/换授权清理（搬自 06-sidebar-prompt-queue-receipts.case.mjs:4409）", async () => {
+  const stateMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/promptOptimizationState.ts");
+  const auxMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
+  const composerMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerController.ts");
+
+  assert.equal(typeof stateMod.promptOptimizationScopeKey, "function");
+  assert.equal(typeof stateMod.promptOptimizationSignature, "function");
+  assert.equal(typeof stateMod.clampPromptOptimizationSkills, "function");
+  assert.equal(typeof stateMod.clampPromptOptimizationFileMentions, "function");
+  assert.equal(typeof stateMod.clampPromptOptimizationInlineQuotes, "function");
+  assert.equal(typeof stateMod.prunePromptOptimizations, "function");
+  assert.equal(typeof stateMod.registerPromptOptimizationHost, "function");
+  assert.equal(typeof stateMod.cancelPromptOptimizationForScope, "function");
+  assert.equal(typeof stateMod.cancelPromptOptimizationsForThread, "function");
+  assert.equal(typeof stateMod.clearPromptOptimizations, "function");
+  assert.equal(typeof auxMod.createPromptOptimizationRunner, "function", "useWorkspaceRootAux 必须导出 createPromptOptimizationRunner");
+
+  stateMod.clearPromptOptimizations({ notifyServer: false });
+
+  // 0) 64 条上限修剪（保留 pending，淘汰最早的 optimized 记录）
+  for (let i = 0; i < 66; i += 1) {
+    const key = stateMod.promptOptimizationScopeKey("scope-prune", `thread-${i}`, null);
+    stateMod.promptOptimizations.set(key, {
+      scopeKey: key,
+      ownerScope: "scope-prune",
+      draftKey: `thread-${i}`,
+      queuedEditId: null,
+      state: i === 0 ? "pending" : "optimized",
+    });
+  }
+  stateMod.prunePromptOptimizations();
+  assert.equal(stateMod.promptOptimizations.size, 64, "prunePromptOptimizations 须将记录修剪至最多 64 条");
+  assert.equal(
+    stateMod.promptOptimizations.has(stateMod.promptOptimizationScopeKey("scope-prune", "thread-0", null)),
+    true,
+    "修剪时不得淘汰仍在 pending 中的优化任务",
+  );
+  stateMod.clearPromptOptimizations({ notifyServer: false });
+
+  // 构建可跨会话/并发/排队编辑复用的轻量运行器夹具
+  function makeRunnerHarness() {
+    let activeScope = "thread-a";
+    let ownerScope = "device-1";
+    let queuedEditId = null;
+    let rebinding = false;
+    const draftMap = new Map();
+    const queuedEdits = new Map();
+    const queuedPersistCalls = [];
+    const cancelServerCalls = [];
+    const notices = [];
+    let currentDraft = { text: "", skills: [], fileMentions: [], inlineQuotes: [] };
+    let respond = async () => ({ status: "completed", requestId: "req-1", text: "优化结果" });
+
+    const runner = auxMod.createPromptOptimizationRunner({
+      getOwnerScope: () => ownerScope,
+      getActiveDraftKey: () => activeScope,
+      getActiveQueuedEditId: () => queuedEditId,
+      isRebinding: () => rebinding,
+      getActiveDraft: () => currentDraft,
+      applyActiveDraft: next => {
+        currentDraft = next;
+      },
+      loadBackgroundDraft: async draftKey => draftMap.get(draftKey) ?? null,
+      saveBackgroundDraft: async (draftKey, next) => {
+        draftMap.set(draftKey, structuredClone(next));
+      },
+      loadQueuedEdit: (threadId, editId) => {
+        const rec = queuedEdits.get(threadId);
+        return rec && rec.editId === editId ? rec : null;
+      },
+      saveQueuedEdit: async (_threadId, nextEdit) => {
+        queuedEdits.set(nextEdit.threadId, nextEdit);
+        queuedPersistCalls.push("session", `idb:${nextEdit.editId}`);
+      },
+      optimizePrompt: params => respond(params),
+      cancelPromptOptimization: async reqId => {
+        cancelServerCalls.push(reqId);
+      },
+      onModelRequired: () => {},
+      showNotice: (msg, isErr) => notices.push({ msg, isErr: Boolean(isErr) }),
+    });
+
+    const switchScope = (nextScope, { remember = true, nextQueuedEditId = null } = {}) => {
+      if (remember && !queuedEditId) draftMap.set(activeScope, structuredClone(currentDraft));
+      activeScope = nextScope;
+      queuedEditId = nextQueuedEditId;
+      currentDraft = structuredClone(draftMap.get(nextScope) ?? { text: "", skills: [], fileMentions: [], inlineQuotes: [] });
+      runner.syncView();
+    };
+
+    return {
+      runner,
+      draftMap,
+      queuedEdits,
+      queuedPersistCalls,
+      cancelServerCalls,
+      notices,
+      getCurrentDraft: () => currentDraft,
+      setCurrentDraft: d => {
+        currentDraft = d;
+      },
+      setRespond: fn => {
+        respond = fn;
+      },
+      setRebinding: v => {
+        rebinding = v;
+      },
+      setQueuedEditId: v => {
+        queuedEditId = v;
+      },
+      setActiveScopeRaw: v => {
+        activeScope = v;
+      },
+      switchScope,
+    };
+  }
+
+  // 1) 会话 A 优化 -> 切 B -> 后台完成写回 A 草稿与钳位偏移 -> B 不受影响 -> 切回 A 恢复淡绿态 -> 撤销还原原文与原偏移
+  {
+    const h = makeRunnerHarness();
+    h.setCurrentDraft({
+      text: "这是一段很长的原始提示词草稿",
+      skills: [{ name: "fixture-skill", path: "/fixtures/skill", _offset: 14 }],
+      fileMentions: [],
+      inlineQuotes: [],
+    });
+    const respA = createDeferredBox();
+    h.setRespond(() => respA.promise);
+    const taskA = h.runner.trigger();
+    assert.equal(h.runner.getViewState().status, "loading");
+
+    h.switchScope("thread-b");
+    h.setCurrentDraft({ text: "会话 B 正在写的消息", skills: [], fileMentions: [], inlineQuotes: [] });
+    assert.equal(h.runner.getViewState().status, "idle", "会话 B 按钮应独立为 idle");
+    assert.equal(h.cancelServerCalls.length, 0, "切会话绝不能取消原优化");
+
+    respA.resolve({ status: "completed", requestId: "req-a", text: "精简优化稿" });
+    await taskA;
+    assert.equal(h.getCurrentDraft().text, "会话 B 正在写的消息", "后台完成绝不能覆盖当前会话 B 的输入框");
+    assert.equal(h.draftMap.get("thread-a")?.text, "精简优化稿", "后台原会话草稿应已替换为优化结果");
+    assert.equal(h.draftMap.get("thread-a")?.skills?.[0]?._offset, 5, "后台写回后 Skill 偏移应钳位到新正文长度");
+
+    h.switchScope("thread-a");
+    assert.equal(h.getCurrentDraft().text, "精简优化稿");
+    assert.equal(h.runner.getViewState().status, "applied", "切回会话 A 后应保留淡绿色恢复原提示词状态");
+
+    h.runner.undo();
+    assert.equal(h.getCurrentDraft().text, "这是一段很长的原始提示词草稿");
+    assert.equal(h.getCurrentDraft().skills[0]._offset, 14, "恢复原文时应还原原始 Skill 偏移");
+    assert.equal(h.runner.getViewState().status, "idle");
+    h.runner.dispose();
+  }
+
+  // 2) 会话 A 优化 -> 切 B -> 完成前切回 A（经历 rebind 中间帧不误取消）-> 完成后直接替换前景编辑器
+  {
+    const h = makeRunnerHarness();
+    h.setCurrentDraft({ text: "待优化 A", skills: [], fileMentions: [], inlineQuotes: [] });
+    const respA = createDeferredBox();
+    h.setRespond(() => respA.promise);
+    const taskA = h.runner.trigger();
+    h.switchScope("thread-b");
+    h.setCurrentDraft({ text: "会话 B 文本", skills: [], fileMentions: [], inlineQuotes: [] });
+    // rebind 中间帧：scope 已切回 thread-a 但草稿尚未 restore
+    h.setRebinding(true);
+    h.setActiveScopeRaw("thread-a");
+    h.runner.syncView();
+    assert.equal(h.cancelServerCalls.length, 0, "rebind 中间帧不得误判用户改稿取消优化");
+    h.setRebinding(false);
+    h.setCurrentDraft(structuredClone(h.draftMap.get("thread-a")));
+    h.runner.syncView();
+    assert.equal(h.runner.getViewState().status, "loading", "切回仍在优化中的会话 A 应继续显示 loading");
+    respA.resolve({ status: "completed", requestId: "req-a2", text: "A 前景优化结果" });
+    await taskA;
+    assert.equal(h.getCurrentDraft().text, "A 前景优化结果", "切回后完成后必须正常替换前景编辑器");
+    assert.equal(h.runner.getViewState().status, "applied");
+    h.runner.dispose();
+  }
+
+  // 3) 会话 A 与会话 B 并发发起优化互不干扰
+  {
+    const h = makeRunnerHarness();
+    const pendingByInput = new Map();
+    h.setRespond(params => {
+      const d = createDeferredBox();
+      pendingByInput.set(params.input, d);
+      return d.promise;
+    });
+    h.setCurrentDraft({ text: "原文 A", skills: [], fileMentions: [], inlineQuotes: [] });
+    const taskA = h.runner.trigger();
+    h.switchScope("thread-b");
+    h.setCurrentDraft({ text: "原文 B", skills: [], fileMentions: [], inlineQuotes: [] });
+    const taskB = h.runner.trigger();
+    assert.equal(h.runner.getViewState().status, "loading");
+
+    pendingByInput.get("原文 A").resolve({ status: "completed", requestId: "req-ca", text: "优化 A" });
+    await taskA;
+    assert.equal(h.draftMap.get("thread-a")?.text, "优化 A");
+    assert.equal(h.getCurrentDraft().text, "原文 B", "A 完成不得影响正在优化中的 B");
+    assert.equal(h.runner.getViewState().status, "loading");
+
+    pendingByInput.get("原文 B").resolve({ status: "completed", requestId: "req-cb", text: "优化 B" });
+    await taskB;
+    assert.equal(h.getCurrentDraft().text, "优化 B");
+    assert.equal(h.runner.getViewState().status, "applied");
+    h.runner.dispose();
+  }
+
+  // 4) 排队消息编辑中触发优化 -> 切走 -> 后台写回 queuedEdit 并落盘，不覆盖普通草稿
+  {
+    const h = makeRunnerHarness();
+    const edit = {
+      threadId: "thread-q",
+      editId: "qedit-1",
+      state: "editing",
+      text: "排队原稿",
+      skills: [{ name: "fixture-skill", path: "/fixtures/skill", _offset: 4 }],
+      fileMentions: [],
+      inlineQuotes: [],
+    };
+    h.queuedEdits.set("thread-q", edit);
+    h.draftMap.set("thread-q", { text: "普通草稿不应被覆盖", skills: [], fileMentions: [], inlineQuotes: [] });
+    h.setActiveScopeRaw("thread-q");
+    h.setQueuedEditId("qedit-1");
+    h.setCurrentDraft({ text: "排队原稿", skills: [...edit.skills], fileMentions: [], inlineQuotes: [] });
+    const respQ = createDeferredBox();
+    h.setRespond(() => respQ.promise);
+    const taskQ = h.runner.trigger();
+
+    h.switchScope("thread-other", { remember: false, nextQueuedEditId: null });
+    h.setCurrentDraft({ text: "其他会话草稿", skills: [], fileMentions: [], inlineQuotes: [] });
+
+    respQ.resolve({ status: "completed", requestId: "req-q", text: "优化后的排队消息" });
+    await taskQ;
+    assert.equal(h.queuedEdits.get("thread-q")?.text, "优化后的排队消息", "排队编辑优化完成后应写回对应 queuedEdit 记录");
+    assert.equal(h.draftMap.get("thread-q")?.text, "普通草稿不应被覆盖", "排队编辑优化不得覆盖普通草稿");
+    assert.equal(h.getCurrentDraft().text, "其他会话草稿");
+    assert.equal(
+      h.queuedPersistCalls.includes("session") && h.queuedPersistCalls.includes("idb:qedit-1"),
+      true,
+      "后台排队编辑更新后应持久化到 sessionStorage 与 IndexedDB",
+    );
+    h.runner.dispose();
+  }
+
+  // 5) 删除后台会话取消在途优化并通知服务端；切换授权仅本地丢弃不发取消请求
+  {
+    const h = makeRunnerHarness();
+    h.setActiveScopeRaw("thread-del");
+    h.setCurrentDraft({ text: "待删会话草稿", skills: [], fileMentions: [], inlineQuotes: [] });
+    const respDel = createDeferredBox();
+    h.setRespond(() => respDel.promise);
+    const taskDel = h.runner.trigger();
+    h.switchScope("thread-keep");
+
+    const canceled = stateMod.cancelPromptOptimizationsForThread("thread-del", { notifyServer: true });
+    assert.equal(canceled, 1);
+    assert.equal(h.cancelServerCalls.length, 1, "删除后台会话应主动取消该会话的在途优化并通知服务端");
+    respDel.resolve({ status: "completed", requestId: "req-del", text: "不应写回" });
+    await taskDel;
+    assert.equal(h.draftMap.get("thread-del")?.text, "待删会话草稿", "取消后的迟到结果不得写回");
+
+    h.setActiveScopeRaw("thread-auth");
+    h.setCurrentDraft({ text: "旧授权草稿", skills: [], fileMentions: [], inlineQuotes: [] });
+    const respAuth = createDeferredBox();
+    h.setRespond(() => respAuth.promise);
+    const taskAuth = h.runner.trigger();
+    const callsBefore = h.cancelServerCalls.length;
+    stateMod.clearPromptOptimizations({ notifyServer: false });
+    assert.equal(h.cancelServerCalls.length, callsBefore, "切换授权清理不得携带新凭据发送 cancelPromptOptimize");
+    respAuth.resolve({ status: "completed", requestId: "req-auth", text: "旧授权结果" });
+    await taskAuth;
+    assert.equal(h.getCurrentDraft().text, "旧授权草稿");
+
+    // 验证 ComposerController.cancelPromptOptimizationsForThread 同步清理 promptOptimizationState 注册表
+    const key = stateMod.promptOptimizationScopeKey("s1", "thread-cc", null);
+    stateMod.promptOptimizations.set(key, { scopeKey: key, ownerScope: "s1", draftKey: "thread-cc", queuedEditId: null, state: "optimized" });
+    const cc = composerMod.createComposerController({
+      transport: { request: async () => ({}), requestJson: async () => ({}), nextIdempotencyKey: () => "k-cc" },
+    });
+    assert.equal(cc.cancelPromptOptimizationsForThread("thread-cc") >= 1, true, "ComposerController 删会话须联动清理 promptOptimizationState 注册表");
+    assert.equal(stateMod.promptOptimizations.has(key), false);
+    cc.dispose();
+    h.runner.dispose();
+  }
+});
+
+test("[LP-0508] 提示词优化运行期切换只读保持弹窗打开、禁用控件与保存/恢复默认并展示/清除只读状态文案", async () => {
+  const auxMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
+  const auxBarsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerAuxBars.tsx"), "utf8");
+
+  assert.equal(auxMod.PROMPT_OPTIMIZATION_READ_ONLY_STATUS, "当前设备为只读模式，无法保存修改。");
+  // 源码不变量：ContainerDialog 不能因 state.readOnly !== true 被直接条件卸载
+  assert.equal(
+    /canOpenSettings\s*=\s*[\s\S]*?state\.readOnly\s*!==\s*true[\s\S]*?\{canOpenSettings\s*\?\s*\(\s*<ContainerDialog/.test(auxBarsSrc),
+    false,
+    "运行期切换只读时不得通过 canOpenSettings 卸载关闭提示词优化设置弹窗",
+  );
+
+  let readOnly = false;
+  const shared = createSharedSettingsStub({ revision: 1 });
+  const engine = auxMod.createPromptOptimizationDialogEngine({
+    sharedSettings: shared.bridge,
+    getInstances: () => LP_PROMPT_OPT_INSTANCES,
+    getReadOnly: () => readOnly,
+    getSettingsSupported: () => true,
+    getIsAndroidContainer: () => false,
+    fetchDefaults: async () => ({ defaults: LP_PROMPT_OPT_DEFAULTS }),
+    readCachedModels: async () => null,
+    fetchModelsFromServer: async () => ({
+      models: [{ id: "gpt-6-luna", model: "gpt-6-luna", displayName: "GPT-6 Luna", supportedReasoningEfforts: [{ reasoningEffort: "medium" }] }],
+      defaultModel: "gpt-6-luna",
+      allowUltra: true,
+    }),
+    showNotice: () => {},
+  });
+  await engine.open();
+  readOnly = true;
+  engine.setReadOnly(true);
+  assert.equal(engine.getState().open, true);
+  assert.equal(engine.getState().controlsDisabled, true);
+  assert.equal(engine.getState().canSave, false);
+  assert.equal(engine.getState().canResetDefault, false);
+  assert.equal(engine.getState().statusText, "当前设备为只读模式，无法保存修改。");
+  assert.equal(engine.getState().statusIsError, true);
+
+  // 只读状态下调用保存必须阻断且保持只读文案
+  await engine.save();
+  assert.equal(shared.saves.length, 0);
+  assert.equal(engine.getState().statusText, "当前设备为只读模式，无法保存修改。");
+
+  readOnly = false;
+  engine.setReadOnly(false);
+  assert.equal(engine.getState().controlsDisabled, false);
+  assert.equal(engine.getState().canResetDefault, true);
+  assert.equal(engine.getState().statusText, "");
+  engine.close();
+});
+
+test("[LP-0509] 提示词优化右键打开门控提示、弹窗防误触关闭与底栏状态区/无障碍标签完整恢复", async () => {
+  const auxMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
+  const auxBarsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerAuxBars.tsx"), "utf8");
+
+  // 1) 右键打开时只读与服务端不支持分别给出明确 notice
+  const shared = createSharedSettingsStub();
+  const noticesRo = [];
+  const engineRo = auxMod.createPromptOptimizationDialogEngine({
+    sharedSettings: shared.bridge,
+    getInstances: () => LP_PROMPT_OPT_INSTANCES,
+    getReadOnly: () => true,
+    getSettingsSupported: () => true,
+    getIsAndroidContainer: () => false,
+    fetchDefaults: async () => ({ defaults: LP_PROMPT_OPT_DEFAULTS }),
+    readCachedModels: async () => null,
+    fetchModelsFromServer: async () => ({ models: [], defaultModel: "", allowUltra: true }),
+    showNotice: (msg, isErr) => noticesRo.push({ msg, isErr: Boolean(isErr) }),
+  });
+  await engineRo.open();
+  assert.equal(engineRo.getState().open, false);
+  assert.deepEqual(noticesRo, [{ msg: "当前设备为只读模式", isErr: false }]);
+
+  const noticesUnsupported = [];
+  const engineUnsupported = auxMod.createPromptOptimizationDialogEngine({
+    sharedSettings: shared.bridge,
+    getInstances: () => LP_PROMPT_OPT_INSTANCES,
+    getReadOnly: () => false,
+    getSettingsSupported: () => false,
+    getIsAndroidContainer: () => false,
+    fetchDefaults: async () => ({ defaults: LP_PROMPT_OPT_DEFAULTS }),
+    readCachedModels: async () => null,
+    fetchModelsFromServer: async () => ({ models: [], defaultModel: "", allowUltra: true }),
+    showNotice: (msg, isErr) => noticesUnsupported.push({ msg, isErr: Boolean(isErr) }),
+  });
+  await engineUnsupported.open();
+  assert.equal(engineUnsupported.getState().open, false);
+  assert.deepEqual(noticesUnsupported, [{ msg: "当前服务尚不支持提示词优化设置，请更新服务后再试", isErr: true }]);
+
+  // 2) ContainerDialog 必须防误触关闭、配置 closeLabel、包含底栏 status 区与按钮 aria-label
+  assert.equal(/closeOnBackdropClick=\{false\}/.test(auxBarsSrc), true, "表单类弹窗必须显式禁用点击遮罩关闭（DESIGN.md 第 87 条）");
+  assert.equal(/closeLabel="关闭提示词优化设置"/.test(auxBarsSrc), true, '关闭按钮必须配置 closeLabel="关闭提示词优化设置"');
+  assert.equal(/role="status"/.test(auxBarsSrc), true, '底栏左侧必须包含 role="status" 状态区');
+  assert.equal(/aria-label="重新读取提示词优化设置"/.test(auxBarsSrc), true, '重新读取按钮必须带 aria-label="重新读取提示词优化设置"');
+  assert.equal(/aria-label="取消修改"/.test(auxBarsSrc), true, '取消按钮必须带 aria-label="取消修改"');
+  assert.equal(/aria-label="保存提示词优化设置"/.test(auxBarsSrc), true, '保存按钮必须带 aria-label="保存提示词优化设置"');
+});
+
+test("[LP-0511] 提示词优化模型不可用/失败反馈、epoch 变化/冲突重读、表单校验、无改动漂移检测与 409 保存失败恢复", async () => {
+  const auxMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
+
+  // 1) 实例不可用：显示「暂无可用模型」、思考深度中等、底栏红字提示
+  const unavailableInstances = [{ id: "codex:local", backend: "codex", label: "Codex", ready: false, disabled: true }];
+  const shared1 = createSharedSettingsStub({ revision: 2 });
+  const engUnavail = auxMod.createPromptOptimizationDialogEngine({
+    sharedSettings: shared1.bridge,
+    getInstances: () => unavailableInstances,
+    getReadOnly: () => false,
+    getSettingsSupported: () => true,
+    getIsAndroidContainer: () => false,
+    fetchDefaults: async () => ({ defaults: LP_PROMPT_OPT_DEFAULTS }),
+    readCachedModels: async () => null,
+    fetchModelsFromServer: async () => ({ models: [], defaultModel: "", allowUltra: true }),
+    showNotice: () => {},
+  });
+  await engUnavail.open();
+  assert.equal(engUnavail.getState().modelSelection.options[0]?.label, "暂无可用模型");
+  assert.equal(engUnavail.getState().effortSelection.value, "medium");
+  assert.equal(engUnavail.getState().statusText, "所选实例暂不可用，请重新选择 Codex 或 Claude 实例。");
+  assert.equal(engUnavail.getState().statusIsError, true);
+  engUnavail.close();
+
+  // 2) 无缓存读取模型失败：展示默认兜底文案「无法读取所选实例的模型列表」
+  const engModelFail = auxMod.createPromptOptimizationDialogEngine({
+    sharedSettings: shared1.bridge,
+    getInstances: () => LP_PROMPT_OPT_INSTANCES,
+    getReadOnly: () => false,
+    getSettingsSupported: () => true,
+    getIsAndroidContainer: () => false,
+    fetchDefaults: async () => ({ defaults: LP_PROMPT_OPT_DEFAULTS }),
+    readCachedModels: async () => null,
+    fetchModelsFromServer: async () => {
+      throw new Error("");
+    },
+    showNotice: () => {},
+  });
+  await engModelFail.open();
+  assert.equal(engModelFail.getState().statusText, "无法读取所选实例的模型列表");
+  assert.equal(engModelFail.getState().modelSelection.options[0]?.label, "选择模型或输入名称");
+  engModelFail.close();
+
+  // 3) 表单校验全分支：空模板、空模型、超 20000 字
+  assert.equal(typeof auxMod.validatePromptOptimizationDraft, "function");
+  assert.deepEqual(
+    auxMod.validatePromptOptimizationDraft({
+      selectedInstanceReady: false,
+      model: "gpt-6-luna",
+      reasoningEffort: "medium",
+      prompts: LP_PROMPT_OPT_DEFAULTS.prompts,
+    }),
+    { ok: false, error: "所选实例暂不可用，请重新选择 Codex 或 Claude 实例。" },
+  );
+  assert.deepEqual(
+    auxMod.validatePromptOptimizationDraft({
+      selectedInstanceReady: true,
+      model: "gpt-6-luna",
+      reasoningEffort: "medium",
+      prompts: { concise: "   ", structured: "s", coding: "k" },
+    }),
+    { ok: false, error: "各风格系统提示词不能为空" },
+  );
+  assert.deepEqual(
+    auxMod.validatePromptOptimizationDraft({
+      selectedInstanceReady: true,
+      model: "   ",
+      reasoningEffort: "medium",
+      prompts: LP_PROMPT_OPT_DEFAULTS.prompts,
+    }),
+    { ok: false, error: "请选择模型或输入模型名称" },
+  );
+  assert.deepEqual(
+    auxMod.validatePromptOptimizationDraft({
+      selectedInstanceReady: true,
+      model: "gpt-6-luna",
+      reasoningEffort: "medium",
+      prompts: { concise: "字".repeat(20001), structured: "s", coding: "k" },
+    }),
+    { ok: false, error: "请检查思考深度及模板长度（最多 20000 字）" },
+  );
+
+  // 4) 跨端冲突、epoch 变化、重读失败、无改动漂移、保存回执空快照与 409 失败保留修改
+  const shared = createSharedSettingsStub({
+    revision: 4,
+    epoch: "ep-1",
+    settings: {
+      promptOptimization: {
+        instanceId: "codex:local",
+        model: "gpt-6-luna",
+        reasoningEffort: "medium",
+        style: "concise",
+        includeRecentContext: false,
+        prompts: { ...LP_PROMPT_OPT_DEFAULTS.prompts },
+      },
+    },
+  });
+  const notices = [];
+  const engine = auxMod.createPromptOptimizationDialogEngine({
+    sharedSettings: shared.bridge,
+    getInstances: () => LP_PROMPT_OPT_INSTANCES,
+    getReadOnly: () => false,
+    getSettingsSupported: () => true,
+    getIsAndroidContainer: () => false,
+    fetchDefaults: async () => ({ defaults: LP_PROMPT_OPT_DEFAULTS }),
+    readCachedModels: async () => null,
+    fetchModelsFromServer: async () => ({
+      models: [{ id: "gpt-6-luna", model: "gpt-6-luna", displayName: "GPT-6 Luna", supportedReasoningEfforts: [{ reasoningEffort: "medium" }] }],
+      defaultModel: "gpt-6-luna",
+      allowUltra: true,
+    }),
+    showNotice: (msg, isErr) => notices.push({ msg, isErr: Boolean(isErr) }),
+  });
+
+  await engine.open();
+  // 本地脏改后远端修改：提示冲突并点亮重新读取
+  engine.setPromptText("草稿改动");
+  shared.state.settings.promptOptimization = { ...shared.state.settings.promptOptimization, model: "gpt-6-other" };
+  shared.emit({ preferences: true });
+  assert.equal(engine.getState().needsReload, true);
+  assert.equal(engine.getState().statusText, "其他客户端已修改提示词优化设置，当前未保存内容已保留；保存时将核对冲突，也可点击“重新读取”。");
+
+  // 点击重新读取失败不吞错
+  shared.setRefreshImpl(async () => {
+    throw new Error("");
+  });
+  await engine.requestReload();
+  await engine.confirmReload();
+  assert.equal(engine.getState().needsReload, true);
+  assert.equal(engine.getState().statusText, "重新读取共享设置失败，请重试。");
+
+  // 恢复原值无 patch 但远端已漂移：阻断保存并提示
+  engine.setPromptText(LP_PROMPT_OPT_DEFAULTS.prompts.concise);
+  await engine.save();
+  assert.equal(engine.getState().needsReload, true);
+  assert.equal(engine.getState().statusText, "设置已在其他客户端更新，请点击“重新读取”核对后再修改。");
+
+  // 服务重连 epoch 变化：提示重新读取
+  shared.state.epoch = "ep-2";
+  shared.emit({ preferences: true });
+  assert.equal(engine.getState().needsReload, true);
+  assert.equal(engine.getState().statusText, "服务已重新连接，请点击“重新读取”核对最新设置。");
+
+  // 刷新成功后测试保存 409 失败与保存回执空快照
+  shared.setRefreshImpl(async () => shared.state);
+  await engine.requestReload();
+  await engine.confirmReload();
+  engine.setPromptText("409待保留草稿");
+  shared.setSaveImpl(async () => {
+    const err = Object.assign(new Error(""), { code: 409 });
+    throw err;
+  });
+  await engine.save();
+  assert.equal(engine.getState().open, true, "保存失败必须保留弹窗");
+  assert.equal(engine.getState().activeSystemPrompt, "409待保留草稿", "保存失败必须保留用户修改内容");
+  assert.equal(engine.getState().needsReload, true, "409 冲突必须点亮重新读取");
+  assert.equal(engine.getState().statusText, "保存失败，修改内容已保留");
+
+  // 保存返回空快照：提示保存结果未确认
+  shared.setSaveImpl(async () => null);
+  await engine.save();
+  assert.equal(engine.getState().open, true);
+  assert.equal(engine.getState().needsReload, true);
+  assert.equal(engine.getState().statusText, "服务已重新连接，保存结果未确认，请点击“重新读取”核对最新设置。");
+
+  // 正常保存成功：关闭弹窗并展示「提示词优化设置已保存」
+  shared.setSaveImpl(async () => structuredClone(shared.state));
+  await engine.save();
+  assert.equal(engine.getState().open, false);
+  assert.deepEqual(notices.at(-1), { msg: "提示词优化设置已保存", isErr: false });
+});
+
+/* ---------- LPK-composer-aux-01 逻辑对齐回归（LP-0099 / LP-0100 / LP-0109 / LP-0500 / LP-0505 / LP-0537 / LP-0538 / LP-0539） ---------- */
+
+function createAbortableCatalogTransport(responder) {
+  const requests = [];
+  const transport = {
+    requestJson: async (path, body, opts = {}) => {
+      const box = createDeferredBox();
+      const entry = { path, body: { ...(body ?? {}) }, opts, aborted: false, deferred: box };
+      opts?.signal?.addEventListener?.("abort", () => {
+        entry.aborted = true;
+        box.reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+      });
+      requests.push(entry);
+      if (typeof responder === "function") {
+        const custom = responder(entry, requests);
+        if (custom !== undefined) return await custom;
+      }
+      return await box.promise;
+    },
+  };
+  return { requests, transport };
+}
+
+// 搬自 09-claude-codex-history-models.case.mjs:5108,5182,5226,5261,5385,5494,5527,5543,5727,5751,5763,5807,5828,5846,5860
+test("[LP-0099] 模型目录隔离、历史补读合并、防切会话错探、失败留旧目录重试、模型搜索三档策略、Claude 别名与确认态及回执释放", async () => {
+  const { createComposerCatalogController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerCatalogController.ts");
+  const auxMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
+  const server = await getComposerSsrServer();
+  const uiMod = await server.ssrLoadModule("@elves/ui");
+
+  // 1) C2-0822：新建切换 Codex -> Claude，迟到 Codex 模型不覆盖 Claude，第 2 次读取携带 backend="claude" 与 projectId="shared-project"
+  let clock = 1_700_000_000_000;
+  const switchMock = createAbortableCatalogTransport();
+  const switchCat = createComposerCatalogController({ transport: switchMock.transport, now: () => clock });
+  const codexReq = switchCat.loadModels({ backend: "codex", instanceId: "codex:local", projectId: "shared-project", forceReload: true });
+  const claudeReq = switchCat.loadModels({ backend: "claude", instanceId: "claude:wsl:test", projectId: "shared-project", forceReload: true });
+  assert.equal(switchMock.requests[1].body.backend, "claude");
+  assert.equal(switchMock.requests[1].body.projectId, "shared-project");
+  switchMock.requests[1].deferred.resolve({ data: [{ model: "haiku" }], defaultModel: "haiku" });
+  const claudeSnap = await claudeReq;
+  switchMock.requests[0].deferred.resolve({ data: [{ model: "codex-model" }], defaultModel: "codex-model" });
+  await codexReq;
+  assert.equal(claudeSnap.models[0].model, "haiku");
+  assert.equal(claudeSnap.defaultModel, "haiku");
+  const claudeCached = await switchCat.loadModels({ backend: "claude", instanceId: "claude:wsl:test", projectId: "shared-project" });
+  assert.equal(claudeCached.models[0].model, "haiku");
+  assert.equal(claudeCached.defaultModel, "haiku");
+
+  // 2) C2-0823：模型搜索共用三档策略，隐藏模型与思考深度不计数且关闭后重新判断
+  const entries10 = Array.from({ length: 10 }, (_, index) => ({
+    id: `model-${index}`,
+    model: `model-${index}`,
+    displayName: `模型 ${index}`,
+    supportedReasoningEfforts: ["low", "medium", "high", "xhigh"].map(reasoningEffort => ({ reasoningEffort })),
+    hidden: index >= 8,
+  }));
+  const countVisible = list => list.filter(m => m.hidden !== true).length;
+  assert.equal(uiMod.shouldShowMenuSearch("auto", countVisible(entries10), false), false, "只计算 8 个可见模型，不加隐藏模型或思考深度");
+  entries10[8].hidden = false;
+  assert.equal(uiMod.shouldShowMenuSearch("auto", countVisible(entries10), false), true, "9 个可见模型时展示搜索框");
+  assert.equal(uiMod.shouldShowMenuSearch("auto", 1, true), true, "过滤后及同次展开缩小目录仍锁存保留搜索框");
+  assert.equal(uiMod.shouldShowMenuSearch("auto", 1, false), false, "关闭重开后重新判断并隐藏搜索框");
+  assert.equal(uiMod.shouldShowMenuSearch("on", 0, false), true, "强制 on 即使空目录也展示搜索框");
+  assert.equal(uiMod.shouldShowMenuSearch("off", 20, true), false, "强制 off 隐藏搜索框");
+
+  // 3) C2-0824/0826/0831/0835/0836/0837/0840/0841：Claude 确认期状态机、别名精确优先、Codex 不扩展别名与回执定向释放
+  assert.equal(typeof auxMod.resolveClaudePendingSetting, "function", "LP-0099 必须导出 resolveClaudePendingSetting");
+  assert.equal(typeof auxMod.resolveComposerModelSelection, "function", "LP-0099 必须导出 resolveComposerModelSelection");
+  assert.equal(typeof auxMod.clearSubmittedModelChoice, "function", "LP-0099 必须导出 clearSubmittedModelChoice");
+
+  const claudeAliasModels = [
+    {
+      id: "opus",
+      model: "opus",
+      resolvedModel: "claude-opus-5-5",
+      equivalentModels: ["claude-opus-5-5-alias"],
+      defaultReasoningEffort: "high",
+      supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max"].map(reasoningEffort => ({ reasoningEffort })),
+    },
+    {
+      id: "sonnet",
+      model: "sonnet",
+      defaultReasoningEffort: "medium",
+      supportedReasoningEfforts: ["low", "medium", "high"].map(reasoningEffort => ({ reasoningEffort })),
+    },
+    { id: "haiku", model: "haiku", supportedReasoningEfforts: [] },
+  ];
+
+  // C2-0836：Claude 确认期间展示待切换选择，拒绝后恢复原模型，迟到 applied 不覆盖用户新草稿
+  const threadConfirming = {
+    id: "claude-t1",
+    backend: "claude",
+    model: "sonnet",
+    nativeSettings: { changes: { model: { id: "switch", requested: "opus", previous: "sonnet", state: "confirmation" } } },
+  };
+  assert.equal(auxMod.resolveClaudePendingSetting(threadConfirming, "model")?.state, "confirmation");
+  assert.equal(
+    auxMod.resolveComposerModelSelection({ backend: "claude", creating: false, thread: threadConfirming, models: claudeAliasModels }).modelId,
+    "opus",
+  );
+  threadConfirming.nativeSettings.changes.model.state = "rejected";
+  assert.equal(
+    auxMod.resolveComposerModelSelection({ backend: "claude", creating: false, thread: threadConfirming, models: claudeAliasModels }).modelId,
+    "sonnet",
+  );
+  threadConfirming.nativeSettings.changes.model.state = "applied";
+  threadConfirming.model = "opus";
+  assert.equal(
+    auxMod.resolveComposerModelSelection({
+      backend: "claude",
+      creating: false,
+      thread: threadConfirming,
+      models: claudeAliasModels,
+      selectedModel: "legacy-haiku",
+    }).modelId,
+    "legacy-haiku",
+    "迟到的原生结果不能覆盖新草稿选择",
+  );
+
+  // C2-0835 / C2-0840 / C2-0841：精确匹配优先于别名、未知不猜测、Codex 不扩展别名、新建记住完整 ID 复用别名目录
+  const withExact = [...claudeAliasModels, { id: "claude-opus-5-5", model: "claude-opus-5-5", supportedReasoningEfforts: [{ reasoningEffort: "low" }] }];
+  assert.equal(
+    auxMod.resolveComposerModelSelection({
+      backend: "claude",
+      creating: false,
+      thread: { id: "t-exact", model: "claude-opus-5-5" },
+      models: withExact,
+    }).model?.id,
+    "claude-opus-5-5",
+  );
+  assert.equal(
+    auxMod.resolveComposerModelSelection({
+      backend: "claude",
+      creating: false,
+      thread: { id: "t-unknown", model: "claude-opus-unreported" },
+      models: claudeAliasModels,
+    }).model,
+    null,
+  );
+  assert.equal(
+    auxMod.resolveComposerModelSelection({
+      backend: "codex",
+      creating: false,
+      thread: { id: "t-codex", model: "claude-opus-5-5" },
+      models: claudeAliasModels,
+    }).model,
+    null,
+    "Codex 不扩展 Claude 别名规则",
+  );
+  const rememberedAlias = auxMod.resolveComposerModelSelection({
+    backend: "claude",
+    creating: true,
+    models: claudeAliasModels,
+    modelDefaults: { model: "opus", reasoningEffort: "high" },
+    rememberedNewChat: { model: "claude-opus-5-5" },
+  });
+  assert.equal(rememberedAlias.model?.id, "opus");
+  assert.equal(rememberedAlias.effort, "high");
+
+  // C2-0824 / C2-0826：Claude 新建记住 Max、已有会话改低档不覆盖新建偏好、原生目录移除 Max/High 后回退到合法档位和模型
+  const solModels = [
+    {
+      id: "gpt-6.1-sol",
+      model: "gpt-6.1-sol",
+      defaultReasoningEffort: "high",
+      supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }, { reasoningEffort: "max" }],
+    },
+    { id: "haiku", model: "haiku", defaultReasoningEffort: "low", supportedReasoningEfforts: [{ reasoningEffort: "low" }] },
+  ];
+  const newSol = auxMod.resolveComposerModelSelection({
+    backend: "claude",
+    creating: true,
+    models: solModels,
+    modelDefaults: { model: "gpt-6.1-sol", reasoningEffort: "high" },
+    rememberedNewChat: { model: "gpt-6.1-sol", reasoningEffort: "max" },
+  });
+  assert.equal(newSol.modelId, "gpt-6.1-sol");
+  assert.equal(newSol.effort, "max");
+  const degradedModels = [
+    { id: "gpt-6.1-sol", model: "gpt-6.1-sol", defaultReasoningEffort: "low", supportedReasoningEfforts: [{ reasoningEffort: "low" }] },
+    solModels[1],
+  ];
+  assert.equal(
+    auxMod.resolveComposerModelSelection({
+      backend: "claude",
+      creating: true,
+      models: degradedModels,
+      modelDefaults: { model: "gpt-6.1-sol", reasoningEffort: "high" },
+      rememberedNewChat: { model: "gpt-6.1-sol", reasoningEffort: "max" },
+    }).effort,
+    "low",
+    "已失效的 Max 及原生旧默认 High 均不能继续发送",
+  );
+  const removedSol = auxMod.resolveComposerModelSelection({
+    backend: "claude",
+    creating: true,
+    models: [solModels[1]],
+    modelDefaults: { model: "haiku", reasoningEffort: "low" },
+    rememberedNewChat: { model: "gpt-6.1-sol", reasoningEffort: "max" },
+  });
+  assert.equal(removedSol.modelId, "haiku");
+  assert.equal(removedSol.effort, "low");
+
+  // C2-0831：Codex 切模型保留仍受支持深度，目标不支持时才用默认值
+  const codexModels = [
+    {
+      id: "gpt-second",
+      model: "gpt-second",
+      defaultReasoningEffort: "xhigh",
+      supportedReasoningEfforts: [{ reasoningEffort: "high" }, { reasoningEffort: "xhigh" }],
+    },
+    { id: "gpt-small", model: "gpt-small", defaultReasoningEffort: "low", supportedReasoningEfforts: [{ reasoningEffort: "low" }] },
+  ];
+  assert.equal(auxMod.pickEffortOnModelSwitch(codexModels[0], "high", true), "high");
+  assert.equal(auxMod.pickEffortOnModelSwitch(codexModels[1], "high", true), "low");
+
+  // C2-0837：Claude 发送回执释放已提交模型草稿，迟到回执不清除后来选择
+  assert.deepEqual(
+    auxMod.clearSubmittedModelChoice({ selectedModel: "opus", selectedEffort: "max", modelChoiceVersion: 3 }, { version: 3, model: "opus", effort: "max" }),
+    { selectedModel: "", selectedEffort: "", modelChoiceVersion: 3 },
+  );
+  assert.deepEqual(
+    auxMod.clearSubmittedModelChoice({ selectedModel: "opus", selectedEffort: "high", modelChoiceVersion: 4 }, { version: 3, model: "opus", effort: "max" }),
+    { selectedModel: "opus", selectedEffort: "high", modelChoiceVersion: 4 },
+    "即使重新选择相同模型，旧回执也不能清掉新等级",
+  );
+
+  // 4) C2-0842..0846：历史当前模型不入共用目录、点击补读合并、切会话防错探、失败留旧目录重开可重试
+  const fullCatalog = {
+    data: [
+      { model: "history-haiku", supportedReasoningEfforts: [] },
+      { model: "fixture-opus", supportedReasoningEfforts: [{ reasoningEffort: "max" }] },
+      { model: "fixture-sonnet", supportedReasoningEfforts: [{ reasoningEffort: "high" }] },
+    ],
+    defaultModel: "fixture-opus",
+    defaultReasoningEffort: "",
+  };
+  const histMock = createAbortableCatalogTransport();
+  const histCat = createComposerCatalogController({ transport: histMock.transport, now: () => clock });
+  const histRead = histCat.loadModels({ backend: "claude", instanceId: "claude:wsl:history", threadId: "claude-t1", includeAvailable: false });
+  assert.equal(histMock.requests[0].body.includeAvailable, false);
+  histMock.requests[0].deferred.resolve({ data: [fullCatalog.data[0]], catalogComplete: false, defaultModel: "history-haiku", defaultReasoningEffort: "high" });
+  await histRead;
+  assert.equal(await histCat.readCachedModelsForInstance("claude:wsl:history", "claude"), null, "单个历史模型不能污染实例的共用目录缓存");
+
+  // 点击菜单在历史读取在途时补读并合并重复请求（C2-0844）
+  const hist2 = histCat.loadModels({ backend: "claude", instanceId: "claude:wsl:history", threadId: "claude-t1", includeAvailable: false });
+  const open1 = histCat.loadModels({ backend: "claude", instanceId: "claude:wsl:history", threadId: "claude-t1", includeAvailable: true });
+  const open2 = histCat.loadModels({ backend: "claude", instanceId: "claude:wsl:history", threadId: "claude-t1", includeAvailable: true });
+  assert.equal(histMock.requests.length, 2, "进行中的历史读取时不应并发重复发第 2 次");
+  histMock.requests[1].deferred.resolve({ data: [fullCatalog.data[0]], catalogComplete: false });
+  await hist2;
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(histMock.requests.length, 3, "历史读取结束后应补发 1 次 includeAvailable:true 并合并两次菜单点击");
+  assert.equal(histMock.requests[2].body.includeAvailable, true);
+  histMock.requests[2].deferred.resolve(fullCatalog);
+  const [snap1, snap2] = await Promise.all([open1, open2]);
+  assert.equal(snap1.models.length, 3);
+  assert.equal(snap2.models.length, 3);
+
+  // 同实例新建与多个历史会话共用完整目录缓存零额外请求（C2-0843）
+  const beforeReuse = histMock.requests.length;
+  const reuseHist = await histCat.loadModels({ backend: "claude", instanceId: "claude:wsl:history", threadId: "claude-t2" });
+  const reuseNew = await histCat.loadModels({ backend: "claude", instanceId: "claude:wsl:history", projectId: "another-project" });
+  assert.equal(histMock.requests.length, beforeReuse);
+  assert.equal(reuseHist.models.length, 3);
+  assert.equal(reuseNew.models.length, 3);
+  assert.equal(reuseNew.defaultReasoningEffort, "", "历史会话的等级不能污染新建默认值");
+
+  // C2-0845：历史读取期间切会话（调用方 signal 中止）后，旧菜单不替新实例发起能力探测
+  const switchOutMock = createAbortableCatalogTransport();
+  const switchOutCat = createComposerCatalogController({ transport: switchOutMock.transport, now: () => clock });
+  const pendingHist = switchOutCat.loadModels({ backend: "claude", instanceId: "claude:wsl:a", threadId: "t-a", includeAvailable: false });
+  const menuAbort = new AbortController();
+  const abandonedMenu = switchOutCat.loadModels({
+    backend: "claude",
+    instanceId: "claude:wsl:a",
+    threadId: "t-a",
+    includeAvailable: true,
+    signal: menuAbort.signal,
+  });
+  menuAbort.abort();
+  switchOutMock.requests[0].deferred.resolve({ data: [fullCatalog.data[0]], catalogComplete: false });
+  await Promise.allSettled([pendingHist, abandonedMenu]);
+  assert.equal(switchOutMock.requests.length, 1, "切换会话中止旧菜单后不能补发能力探测");
+
+  // C2-0846：读取失败保留旧目录并记录错误，重开菜单重试成功后清空错误
+  clock += 58 * 60 * 1000;
+  const failReq = histCat.loadModels({ backend: "claude", instanceId: "claude:wsl:history", threadId: "claude-t1", includeAvailable: true });
+  await Promise.resolve();
+  histMock.requests.at(-1).deferred.reject(new Error("模拟原生模型目录读取失败"));
+  await assert.rejects(failReq, /模拟原生模型目录读取失败/);
+  assert.equal(histCat.getModelLoadError("claude:wsl:history"), "模拟原生模型目录读取失败");
+  const retained = await histCat.loadModels({ backend: "claude", instanceId: "claude:wsl:history", allowStaleCache: true });
+  assert.equal(retained.models[0].model, "history-haiku", "失败后仍保留旧目录");
+  const retryReq = histCat.loadModels({ backend: "claude", instanceId: "claude:wsl:history", threadId: "claude-t1", includeAvailable: true });
+  await Promise.resolve();
+  histMock.requests.at(-1).deferred.resolve(fullCatalog);
+  const retried = await retryReq;
+  assert.equal(retried.models.length, 3);
+  assert.equal(histCat.getModelLoadError("claude:wsl:history"), "");
+});
+
+// 搬自 10-workspace-metrics-prosemirror.case.mjs:1725,1969,2116,2431
+test("[LP-0100] 会话底栏统计步数在前、本机接收时刻换算不续期、重复同步单请求与 AGY 全未知隐藏关闭旧明细", async () => {
+  const auxMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
+  const server = await getComposerSsrServer();
+  const footerMod = await server.ssrLoadModule("/src/workspace/conversation/ComposerFooterBar.tsx");
+  const metricsMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/composer/metrics.ts");
+
+  // 1) C2-0867：单位一致、步数在前、非法字段归一化为 null、source="estimated" 拒绝
+  assert.equal(metricsMod.composerMetricsCompact(1_000_000_000), "1B");
+  assert.equal(metricsMod.composerMetricsCompact(1_000_000), "1M");
+  assert.equal(metricsMod.composerMetricsCompact(12_400), "12.4k");
+  assert.equal(metricsMod.composerMetricsCompact(null), "—");
+  const baseRaw = (over = {}) => ({
+    source: "codex-rollout",
+    turnId: "turn-current",
+    inputTokens: 800_000,
+    outputTokens: 200_000,
+    turnTokens: 1_000_000,
+    totalTokens: 5_000_000,
+    steps: 20,
+    tokensPerSecond: 48,
+    timedRequests: 20,
+    timedOutputTokens: 200_000,
+    requestDurationMs: 4_166_667,
+    cacheHitRate: 0.968,
+    ...over,
+  });
+  for (const invalid of [-1, Number.NaN, Number.POSITIVE_INFINITY, "20", true, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(metricsMod.normalizeComposerMetrics(baseRaw({ steps: invalid })).steps, null);
+  }
+  assert.equal(metricsMod.normalizeComposerMetrics(baseRaw({ steps: 0 })).steps, 0);
+  assert.equal(metricsMod.normalizeComposerMetrics(baseRaw({ cacheHitRate: 0 })).cacheHitRate, 0);
+  assert.equal(metricsMod.normalizeComposerMetrics(baseRaw({ source: "codex-side" })).source, "codex-side");
+  for (const invalid of [-0.1, 1.1, Number.NaN, Number.POSITIVE_INFINITY, "0.5", true]) {
+    assert.equal(metricsMod.normalizeComposerMetrics(baseRaw({ cacheHitRate: invalid })).cacheHitRate, null);
+  }
+  assert.equal(metricsMod.normalizeComposerMetrics(baseRaw({ source: "estimated" })), null);
+
+  // 2) C2-0873 + C2-0877：重复 sync 不增加读取、background 优先级、本机接收时刻换算且同观察轮询/重读不续期
+  let clock = 1_700_000_100_000;
+  const requests = [];
+  const snapshots = [];
+  const timers = new Map();
+  let nextTimerId = 1;
+  const ctrl = auxMod.createSessionMetricsController({
+    now: () => clock,
+    setTimer: (cb, ms) => {
+      const id = nextTimerId++;
+      timers.set(id, { cb, ms });
+      return id;
+    },
+    clearTimer: id => timers.delete(id),
+    isDocumentHidden: () => false,
+    requestMetrics: (payload, opts) => {
+      const box = createDeferredBox();
+      requests.push({ payload, opts, box });
+      return box.promise;
+    },
+    onSnapshot: value => snapshots.push(value),
+  });
+  const baseInput = {
+    authenticated: true,
+    connected: true,
+    metricsActive: true,
+    capabilities: { sessionMetrics: true },
+    creating: false,
+    authScope: "scope-1",
+    activeBackend: "codex",
+    activeInstanceId: "codex:local",
+    selectedThreadId: "t-metrics",
+    threadMeta: { id: "t-metrics", backend: "codex", instanceId: "codex:local" },
+    threadTurns: [{ id: "turn-current", status: "inProgress" }],
+    isRunning: true,
+    tokenUsageVersion: 1,
+  };
+  for (let i = 0; i < 10; i++) ctrl.sync(baseInput);
+  assert.equal(requests.length, 1, "重复同步/输入不得增加 sessionMetrics 读取");
+  assert.equal(requests[0].opts.resourcePriority, "background");
+  requests[0].box.resolve({
+    ok: true,
+    threadId: "t-metrics",
+    backend: "codex",
+    metrics: baseRaw({ cacheRemainingMs: 3_300_000, cacheExpiresAtMs: 1, cacheObservedAtMs: 200, cacheExpirySource: "request" }),
+  });
+  await new Promise(r => setImmediate(r));
+  const firstSnap = snapshots.at(-1);
+  assert.equal(firstSnap.cacheExpiresAtMs, clock + 3_300_000, "以控制器本机接收时刻换算截止时间");
+  assert.equal(Object.hasOwn(firstSnap, "cacheRemainingMs"), false);
+  const firstExpiry = firstSnap.cacheExpiresAtMs;
+  clock += 2_001;
+  ctrl.sync(baseInput);
+  requests[1].box.resolve({
+    ok: true,
+    threadId: "t-metrics",
+    backend: "codex",
+    metrics: baseRaw({ cacheRemainingMs: 3_300_000, cacheObservedAtMs: 200, cacheExpirySource: "request" }),
+  });
+  await new Promise(r => setImmediate(r));
+  assert.equal(snapshots.at(-1).cacheExpiresAtMs, firstExpiry, "同一观察轮询不得续期");
+  clock += 3_000;
+  assert.equal(metricsMod.normalizeComposerMetrics(snapshots.at(-1)).cacheExpiresAtMs, firstExpiry, "存档重读不得续期");
+  clock += 2_001;
+  ctrl.sync(baseInput);
+  requests[2].box.resolve({
+    ok: true,
+    threadId: "t-metrics",
+    backend: "codex",
+    metrics: baseRaw({ cacheRemainingMs: 3_600_000, cacheObservedAtMs: 300, cacheExpirySource: "response" }),
+  });
+  await new Promise(r => setImmediate(r));
+  assert.ok(snapshots.at(-1).cacheExpiresAtMs > firstExpiry, "新的真实缓存观察允许续期");
+  for (const remaining of [-1, 86_400_001, Number.NaN, Number.POSITIVE_INFINITY, "300000"]) {
+    assert.equal(metricsMod.normalizeComposerMetrics(baseRaw({ cacheRemainingMs: remaining })).cacheExpiresAtMs, null);
+  }
+  ctrl.dispose();
+
+  // 3) C2-0884：AGY 不完整统计不把尾部小计当总量，全部未知时隐藏底栏并关闭旧明细
+  assert.equal(typeof footerMod.isComposerMetricsDisplayable, "function", "LP-0100 必须导出 isComposerMetricsDisplayable");
+  const agyAllUnknown = metricsMod.normalizeComposerMetrics({
+    source: "antigravity-acp",
+    turnId: "turn-current",
+    totalIncomplete: true,
+    inputTokens: null,
+    outputTokens: null,
+    turnTokens: null,
+    totalTokens: null,
+    steps: null,
+    tokensPerSecond: null,
+  });
+  assert.ok(agyAllUnknown, "AGY 全部未知但含 totalIncomplete 时仍生成撤销快照");
+  assert.equal(footerMod.isComposerMetricsDisplayable(agyAllUnknown), false, "AGY 全部未知时必须隐藏底栏并关闭旧明细");
+  const agyPartial = metricsMod.normalizeComposerMetrics({
+    source: "antigravity-acp",
+    turnId: "turn-current",
+    totalIncomplete: true,
+    inputTokens: 90,
+    outputTokens: 10,
+    cachedInputTokens: 0,
+    turnTokens: 100,
+    totalTokens: null,
+    steps: 1,
+    tokensPerSecond: null,
+  });
+  assert.equal(footerMod.isComposerMetricsDisplayable(agyPartial), true);
+  assert.deepEqual(metricsMod.buildComposerMetricsPresentation(agyPartial)?.barParts, ["本轮 1步 100"]);
+});
+
+// 原样搬自 19-scroll-install-focus-catalog.case.mjs:3904
+test("[LP-0109] OPT-001 回归：强刷升级不吞 forceReload、超 55 分钟发送不阻塞、后台核对失败不污染错误提示，且新建清除历史退避", async () => {
+  const { createComposerCatalogController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerCatalogController.ts");
+  let clock = 1_700_000_000_000;
+  let failNextApi = false;
+  const opusResp = () => ({
+    data: [{ id: "claude-opus-5-5", model: "claude-opus-5-5", displayName: "Opus 5.5" }],
+    defaultModel: "claude-opus-5-5",
+  });
+  const mock = createAbortableCatalogTransport(entry => {
+    if (failNextApi) {
+      failNextApi = false;
+      throw new Error("后台刷新临时失败");
+    }
+    return entry.deferred.promise;
+  });
+  const cat = createComposerCatalogController({ transport: mock.transport, now: () => clock });
+
+  // 1) 同上下文非强刷在途时，forceReload:true 立即中止旧请求并发送 forceReload:true，旧调用方跟随替代请求收到完整目录
+  const normal = cat.loadModels({ backend: "claude", instanceId: "claude:local", forceReload: false });
+  await Promise.resolve();
+  assert.equal(mock.requests.length, 1);
+  assert.equal(mock.requests[0].body.forceReload, false);
+  const forced = cat.loadModels({ backend: "claude", instanceId: "claude:local", forceReload: true });
+  await Promise.resolve();
+  assert.equal(mock.requests[0].aborted, true, "强刷应立即中止同上下文的非强刷在途请求");
+  assert.equal(mock.requests.length, 2);
+  assert.equal(mock.requests[1].body.forceReload, true, "forceReload:true 不得被旧非强刷请求吞掉");
+  mock.requests[1].deferred.resolve(opusResp());
+  const [normalSnap, forcedSnap] = await Promise.all([normal, forced]);
+  assert.equal(normalSnap.models.length, 1, "被同上下文强刷升级中止的旧调用方应跟随替代请求收到目录");
+  assert.equal(forcedSnap.models.length, 1);
+
+  // 2) 超 55 分钟（58 分钟，但在 7 天内）带 allowStaleCache:true 立即返回不阻塞，后台静默核对失败不污染错误提示
+  clock += 58 * 60 * 1000;
+  failNextApi = true;
+  const beforeBg = mock.requests.length;
+  const fastSnap = await cat.loadModels({ backend: "claude", instanceId: "claude:local", includeAvailable: true, allowStaleCache: true });
+  assert.equal(fastSnap.models.length, 1, "超 55 分钟目录带 allowStaleCache 应立即复用不阻塞发送");
+  await new Promise(r => setImmediate(r));
+  assert.equal(mock.requests.length, beforeBg + 1, "应已在后台触发静默刷新");
+  assert.equal(cat.getModelLoadError("claude:local"), "", "已有可用目录时后台刷新失败不得覆盖 modelLoadError");
+
+  // 3) 历史 Claude 会话返回 catalogComplete:false 写入 60s 退避后，清除退避立即补读完整目录且无 threadId
+  cat.clearCaches();
+  const histReq = cat.loadModels({ backend: "claude", instanceId: "claude:local", threadId: "claude-history-done", includeAvailable: false });
+  await Promise.resolve();
+  mock.requests.at(-1).deferred.resolve({ data: opusResp().data, catalogComplete: false });
+  await histReq;
+  assert.equal(typeof cat.clearModelCatalogBackoff, "function", "LP-0109 必须导出 clearModelCatalogBackoff");
+  cat.clearModelCatalogBackoff("claude:local");
+  const beforeStartNew = mock.requests.length;
+  const newChatReq = cat.loadModels({ backend: "claude", instanceId: "claude:local" });
+  await Promise.resolve();
+  assert.equal(mock.requests.length, beforeStartNew + 1, "clearModelCatalogBackoff 后必须立即补读目录");
+  assert.equal(mock.requests.at(-1).body.threadId, undefined);
+  mock.requests.at(-1).deferred.resolve(opusResp());
+  const newChatSnap = await newChatReq;
+  assert.equal(newChatSnap.models.length, 1);
+
+  // 4) 替代请求抛出真实非 AbortError 异常时必须透传给跟随方
+  cat.clearCaches();
+  const waitingReq = cat.loadModels({ backend: "claude", instanceId: "claude:local", forceReload: false });
+  await Promise.resolve();
+  failNextApi = true;
+  const forcedFail = cat.loadModels({ backend: "claude", instanceId: "claude:local", forceReload: true });
+  await assert.rejects(forcedFail, /后台刷新临时失败/);
+  await assert.rejects(waitingReq, /后台刷新临时失败/, "替代请求抛出的非 AbortError 异常必须透传给跟随方");
+});
+
+test("[LP-0500] remoteFastKey 按 6 维上下文隔离并拦截切会话/重连过时回包，新建态持久化 Fast 偏好", async () => {
+  const auxMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
+  assert.equal(typeof auxMod.buildRemoteFastKey, "function", "LP-0500 必须导出 buildRemoteFastKey");
+  assert.equal(typeof auxMod.createFastModeController, "function", "LP-0500 必须导出 createFastModeController");
+
+  const keyA = auxMod.buildRemoteFastKey({
+    capabilities: { fastMode: true, serviceFastMode: true },
+    backend: "codex",
+    authScope: "scope-1",
+    instanceId: "codex:local",
+    draftKey: "thread-a",
+    modelId: "gpt-6-luna",
+    selectionVersion: 1,
+    nativeConnectionVersion: 1,
+    creating: false,
+    selectedThreadId: "thread-a",
+  });
+  const keyB = auxMod.buildRemoteFastKey({
+    capabilities: { fastMode: true, serviceFastMode: true },
+    backend: "codex",
+    authScope: "scope-1",
+    instanceId: "codex:local",
+    draftKey: "thread-a",
+    modelId: "gpt-6-luna",
+    selectionVersion: 1,
+    nativeConnectionVersion: 2,
+    creating: false,
+    selectedThreadId: "thread-a",
+  });
+  assert.ok(keyA && keyB && keyA !== keyB, "连接版本变化必须生成不同的 remoteFastKey");
+  assert.equal(
+    auxMod.buildRemoteFastKey({
+      capabilities: { fastMode: true, serviceFastMode: false },
+      backend: "codex",
+      authScope: "scope-1",
+      instanceId: "codex:local",
+      draftKey: "$new",
+      modelId: "gpt-6-luna",
+      selectionVersion: 1,
+      nativeConnectionVersion: 1,
+      creating: true,
+      selectedThreadId: null,
+    }),
+    "",
+  );
+
+  // 新建态持久化到草稿；已有会话在途切换连接版本/实例后丢弃过时回包与错误提示
+  let ctx = {
+    authScope: "scope-1",
+    backend: "codex",
+    instanceId: "codex:local",
+    creating: true,
+    threadId: null,
+    modelId: "gpt-6-luna",
+    nativeConnectionVersion: 1,
+  };
+  const persistedDraftFast = [];
+  const appliedOverrides = [];
+  const notices = [];
+  const pendingSetFast = [];
+  const ctrl = auxMod.createFastModeController({
+    getContext: () => ctx,
+    setFastMode: (threadId, enabled, extra) => {
+      const box = createDeferredBox();
+      pendingSetFast.push({ threadId, enabled, extra, box });
+      return box.promise;
+    },
+    onPersistDraftFast: enabled => persistedDraftFast.push(enabled),
+    onApplyThreadFast: (threadId, enabled) => appliedOverrides.push({ threadId, enabled }),
+    onReloadModels: async () => {},
+    onReloadThread: async () => {},
+    showNotice: (msg, isErr) => notices.push({ msg, isErr: Boolean(isErr) }),
+  });
+
+  await ctrl.toggle({ nextEnabled: true, supported: true, canDisable: false });
+  assert.deepEqual(persistedDraftFast, [true], "新建态切换 Fast 必须持久化到草稿");
+
+  ctx = { ...ctx, creating: false, threadId: "thread-a" };
+  const inflight = ctrl.toggle({ nextEnabled: true, supported: true, canDisable: false });
+  ctx = { ...ctx, nativeConnectionVersion: 2 };
+  pendingSetFast[0].box.reject(new Error("旧连接失败"));
+  await inflight;
+  assert.equal(notices.length, 0, "连接版本变化后不得弹出旧连接的失败提示");
+  assert.equal(appliedOverrides.length, 0, "在途切换上下文后不得污染新会话 Fast 状态");
+});
+
+test("[LP-0505] changeComposerPermissions：新建写草稿+共享记忆，已有会话禁乐观改写、写入锁与严格回执校验", async () => {
+  const { createComposerCatalogController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerCatalogController.ts");
+  const auxMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
+  assert.equal(typeof auxMod.createPermissionModeController, "function", "LP-0505 必须导出 createPermissionModeController");
+
+  // 1) 回执 instanceId / permissionMode / threadId 任一不匹配必须抛「会话权限保存结果尚未确认，请重新读取会话后核对。」
+  const mismatchCat = createComposerCatalogController({
+    transport: {
+      requestJson: async () => ({
+        state: "completed",
+        result: { threadId: "t-perm", instanceId: "other:inst", permissionMode: "plan" },
+      }),
+    },
+  });
+  await assert.rejects(() => mismatchCat.setThreadPermissionMode("t-perm", "claude:local", "plan"), /会话权限保存结果尚未确认，请重新读取会话后核对。/);
+
+  // 2) 新建态同时写入草稿（含 permissionMode 与 permissionBackend）与共享记忆
+  const savedDraftPatches = [];
+  const remembered = [];
+  const applied = [];
+  const notices = [];
+  let ctx = { authScope: "scope-1", backend: "claude", instanceId: "claude:local", creating: true, threadId: null };
+  const pendingWrites = [];
+  const permCtrl = auxMod.createPermissionModeController({
+    getContext: () => ctx,
+    persistNewChatDraftPermission: patch => savedDraftPatches.push(patch),
+    rememberNewChat: patch => remembered.push(patch),
+    setThreadPermissionMode: (threadId, instanceId, mode) => {
+      const box = createDeferredBox();
+      pendingWrites.push({ threadId, instanceId, mode, box });
+      return box.promise;
+    },
+    onConfirmedThreadPermission: (threadId, mode) => applied.push({ threadId, mode }),
+    showNotice: (msg, isErr) => notices.push({ msg, isErr: Boolean(isErr) }),
+  });
+
+  await permCtrl.change("plan");
+  assert.deepEqual(savedDraftPatches, [{ permissionMode: "plan", permissionBackend: "claude" }]);
+  assert.deepEqual(remembered, [{ permissionMode: "plan" }]);
+
+  // 3) 已有会话：请求前不乐观改写、写入期间登记锁、授权域切换丢弃迟到回包、成功后再确认并提示
+  ctx = { ...ctx, creating: false, threadId: "t-perm" };
+  const writePromise = permCtrl.change("acceptEdits");
+  assert.equal(permCtrl.isSaving("t-perm"), true, "保存期间必须锁定该会话权限按钮并阻塞发送");
+  assert.equal(applied.length, 0, "请求确认前绝不得预先乐观改写已确认权限");
+  pendingWrites[0].box.resolve({ threadId: "t-perm", instanceId: "claude:local", permissionMode: "acceptEdits", appliesTo: "immediate" });
+  await writePromise;
+  assert.equal(permCtrl.isSaving("t-perm"), false);
+  assert.deepEqual(applied, [{ threadId: "t-perm", mode: "acceptEdits" }]);
+  assert.deepEqual(notices.at(-1), { msg: "会话权限已生效。", isErr: false });
+
+  // 切换 authScope 后迟到失败静默丢弃
+  const staleWrite = permCtrl.change("plan");
+  ctx = { ...ctx, authScope: "scope-2" };
+  pendingWrites[1].box.reject(new Error("旧授权域错误"));
+  await staleWrite;
+  assert.equal(notices.length, 1, "切换授权域后不得向新会话弹出旧错误提示");
+});
+
+test("[LP-0537] 提示词优化完成前景/后台/排队提示与 Token 数、按钮文案与移动端右键隐藏、不支持能力提示及手动改草稿取消 pending", async () => {
+  const { createComposerCatalogController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerCatalogController.ts");
+  const auxMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
+
+  // 1) optimizePrompt 透传 totalTokens
+  const optCat = createComposerCatalogController({
+    transport: {
+      requestJson: async () => ({
+        state: "completed",
+        result: { state: "completed", text: "优化后的提示词", totalTokens: 1200 },
+      }),
+    },
+  });
+  const outcome = await optCat.optimizePrompt({ input: "原提示词" });
+  assert.equal(outcome.status, "completed");
+  assert.equal(outcome.totalTokens, 1200, "optimizePrompt 必须透传 totalTokens");
+
+  // 2) 前景/后台/排队编辑完成提示文案与 Token 后缀
+  assert.equal(typeof auxMod.formatPromptOptimizationAppliedNotice, "function", "LP-0537 必须导出 formatPromptOptimizationAppliedNotice");
+  assert.equal(auxMod.formatPromptOptimizationAppliedNotice("foreground", 1200), "提示词已优化，再次点击可恢复原文。当前使用 1.2k Token");
+  assert.equal(auxMod.formatPromptOptimizationAppliedNotice("draft-background", 500), "原会话提示词已优化，切回后可查看或恢复原文。当前使用 500 Token");
+  assert.equal(auxMod.formatPromptOptimizationAppliedNotice("queued-background", 0), "原会话排队消息提示词已优化，切回后可查看或恢复原文");
+
+  // 3) 按钮元数据：完成态 ariaLabel="恢复原提示词"、不支持能力提示、PC 非窄屏才拼「（右键设置）」
+  const doneDesktop = auxMod.resolvePromptOptimizeButtonMeta(
+    { status: "applied", canUndo: true, supported: true, settingsSupported: true, isAndroidContainer: false },
+    true,
+    { isNarrowViewport: false },
+  );
+  assert.equal(doneDesktop.ariaLabel, "恢复原提示词");
+  assert.equal(doneDesktop.title, "恢复原提示词（右键设置）");
+
+  const idleMobile = auxMod.resolvePromptOptimizeButtonMeta(
+    { status: "idle", canUndo: false, supported: true, settingsSupported: true, isAndroidContainer: false },
+    true,
+    { isNarrowViewport: true },
+  );
+  assert.equal(idleMobile.title, "优化提示词", "手机窄屏不得显示（右键设置）");
+
+  const idleAndroid = auxMod.resolvePromptOptimizeButtonMeta(
+    { status: "idle", canUndo: false, supported: true, settingsSupported: true, isAndroidContainer: true },
+    true,
+    { isNarrowViewport: false },
+  );
+  assert.equal(idleAndroid.title, "优化提示词", "Android 容器不得显示（右键设置）");
+
+  const unsupported = auxMod.resolvePromptOptimizeButtonMeta(
+    { status: "idle", canUndo: false, supported: false, settingsSupported: false, isAndroidContainer: false },
+    false,
+    { isNarrowViewport: false },
+  );
+  assert.equal(unsupported.disabled, true);
+  assert.equal(unsupported.title, "当前远程服务尚不支持提示词优化");
+});
+
+test("[LP-0538] 提示词优化按钮防抢焦 onPointerDown、空输入点击提示及 Fast fastOwner 校验与按会话隔离写入", async () => {
+  const auxMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
+  const auxBarsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerAuxBars.tsx"), "utf8");
+
+  // 1) optimizeBtn onPointerDown 防抢编辑器焦点 + 空输入点击不再被 hasPromptText 静默吞掉
+  assert.equal(typeof auxMod.shouldPreventOptimizeButtonPointerDown, "function", "LP-0538 必须导出 shouldPreventOptimizeButtonPointerDown");
+  const editorNode = { classList: { contains: cls => cls === "prompt-editor" }, closest: () => null };
+  assert.equal(auxMod.shouldPreventOptimizeButtonPointerDown({ isPrimary: true, button: 0 }, editorNode), true);
+  assert.equal(auxMod.shouldPreventOptimizeButtonPointerDown({ isPrimary: true, button: 2 }, editorNode), false);
+  assert.equal(
+    auxMod.shouldPreventOptimizeButtonPointerDown({ isPrimary: true, button: 0 }, { classList: { contains: () => false }, closest: () => null }),
+    false,
+  );
+  assert.match(auxBarsSrc, /onPointerDown=/, "ComposerAuxBars 提示词优化按钮必须绑定 onPointerDown 防抢焦");
+  assert.doesNotMatch(auxBarsSrc, /else if \(hasPromptText\) onTrigger\?\.\(\)/, "空输入点击优化按钮不得被 hasPromptText 静默吞掉");
+
+  // 2) computeFastState：fastOwner 不匹配时目录未就绪；按会话 prefKey 隔离写入，A 写入不阻塞 B
+  const ownerA = JSON.stringify(["scope-1", "codex:local", 1]);
+  const ownerB = JSON.stringify(["scope-1", "codex:local", 2]);
+  const mismatchedFast = auxMod.resolveComposerFastModeView({
+    capabilities: { fastMode: true, serviceFastMode: true },
+    backend: "codex",
+    creating: false,
+    selectedThreadId: "thread-a",
+    selectedModelId: "gpt-6-luna",
+    modelCatalog: {
+      models: [{ id: "gpt-6-luna", model: "gpt-6-luna" }],
+      loadedAt: Date.now(),
+      ready: true,
+      fastModeAvailability: { available: true },
+      fastModeOwner: ownerA,
+      error: "",
+    },
+    fastOwner: ownerB,
+    preference: false,
+    writing: false,
+    connected: true,
+    readOnly: false,
+  });
+  assert.equal(mismatchedFast.state?.loading, true, "fastOwner 不匹配时目录视为未就绪");
+  assert.equal(mismatchedFast.state?.disabled, true);
+
+  let ctx = {
+    authScope: "scope-1",
+    backend: "codex",
+    instanceId: "codex:local",
+    creating: false,
+    threadId: "thread-a",
+    modelId: "gpt-6-luna",
+    nativeConnectionVersion: 1,
+  };
+  const pendingCalls = [];
+  const fastCtrl = auxMod.createFastModeController({
+    getContext: () => ctx,
+    setFastMode: (threadId, enabled) => {
+      const box = createDeferredBox();
+      pendingCalls.push({ threadId, enabled, box });
+      return box.promise;
+    },
+    onPersistDraftFast: () => {},
+    onApplyThreadFast: () => {},
+    onReloadModels: async () => {},
+    onReloadThread: async () => {},
+    showNotice: () => {},
+  });
+  const writeA = fastCtrl.toggle({ nextEnabled: true, supported: true, canDisable: false });
+  assert.equal(fastCtrl.isWritingForCurrent(), true, "会话 A 保存中应锁定会话 A");
+  ctx = { ...ctx, threadId: "thread-b" };
+  assert.equal(fastCtrl.isWritingForCurrent(), false, "会话 A 保存中绝不得阻塞会话 B");
+  pendingCalls[0].box.resolve({ threadId: "thread-a", model: "gpt-6-luna", supported: true, enabled: true });
+  await writeA;
+});
+
+test("[LP-0539] fastBtn.onclick 失败或未确认后回滚并触发 loadModels(true) 与当前会话 reloadThread()", async () => {
+  const auxMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
+  assert.equal(typeof auxMod.createFastModeController, "function", "LP-0539 必须导出 createFastModeController");
+
+  let ctx = {
+    authScope: "scope-1",
+    backend: "codex",
+    instanceId: "codex:local",
+    creating: false,
+    threadId: "thread-fast-fail",
+    modelId: "gpt-6-luna",
+    nativeConnectionVersion: 1,
+  };
+  const notices = [];
+  const modelReloads = [];
+  const threadReloads = [];
+  const ctrl = auxMod.createFastModeController({
+    getContext: () => ctx,
+    setFastMode: async () => ({ threadId: "thread-fast-fail", model: "gpt-6-luna", supported: false, enabled: false }),
+    onPersistDraftFast: () => {},
+    onApplyThreadFast: () => {},
+    onReloadModels: async force => {
+      modelReloads.push(force);
+    },
+    onReloadThread: async threadId => {
+      threadReloads.push(threadId);
+    },
+    showNotice: (msg, isErr) => notices.push({ msg, isErr: Boolean(isErr) }),
+  });
+
+  await ctrl.toggle({ nextEnabled: true, supported: true, canDisable: false });
+  assert.equal(notices.length, 1);
+  assert.match(notices[0].msg, /Fast 设置尚未确认/);
+  assert.equal(notices[0].isErr, true);
+  assert.deepEqual(modelReloads, [true], "Fast 失败或未确认后必须触发 loadModels(true) 强制刷新模型目录");
+  assert.deepEqual(threadReloads, ["thread-fast-fail"], "同会话 Fast 失败后必须触发 reloadThread() 同步真实状态");
+});
+
+/* ==================== LPK-composer-aux-02：发送/回执/底栏/分支/队列取回逻辑对齐测试 ==================== */
+
+// LP-0041：旧用例搬自 scripts/harness-ui-state/10-workspace-metrics-prosemirror.case.mjs:359「项目选择只保留已保存项目，真实同名项目显示路径，合成项目不参与重名判断」
+test("[LP-0041] 项目选择只保留已保存项目，真实同名项目显示路径，合成项目不参与重名判断", async () => {
+  const creationMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/composer/creation-state.ts");
+  const server = await getComposerSsrServer();
+  const bannersMod = await server.ssrLoadModule("/src/workspace/conversation/ComposerBanners.tsx");
+  const projects = [
+    { id: "saved-z", name: "同名项目", roots: ["C:\\repo\\one"] },
+    { id: "saved-a", name: "同名项目", roots: ["D:\\repo\\two"] },
+    { id: "saved-unique", name: "唯一项目", roots: ["E:\\repo\\unique"] },
+    { id: "workspace-old", name: "唯一项目", roots: ["C:\\tmp\\unique"], synthetic: true },
+  ];
+
+  // 原样断言 1~5：真源 buildWorkspaceProjectOptions
+  const options = creationMod.buildWorkspaceProjectOptions(projects);
+  assert.deepEqual(
+    Array.from(options, option => option.value),
+    ["saved-z", "saved-a", "saved-unique", ""],
+  );
+  assert.deepEqual(
+    Array.from(options.slice(0, 3), option => option.description),
+    ["C:\\repo\\one", "D:\\repo\\two", ""],
+  );
+  assert.ok(
+    options.slice(0, 3).every(option => option.searchText === undefined && option.searchLabelOnly === true),
+    "项目选择选项不得注入路径 searchText，且须仅按项目名搜索",
+  );
+  assert.equal(options.at(-1).label, "不在项目中工作");
+  assert.deepEqual(options, creationMod.buildWorkspaceProjectOptions(projects.filter(project => !project.synthetic)));
+
+  // 同步核对 ComposerBanners.tsx 的 buildNewChatProjectSelectOptions 已复用真源且行为一致
+  const uiOptions = bannersMod.buildNewChatProjectSelectOptions(projects);
+  assert.deepEqual(
+    Array.from(uiOptions, option => option.value),
+    ["saved-z", "saved-a", "saved-unique", bannersMod.NO_PROJECT_OPTION_VALUE],
+  );
+  assert.deepEqual(
+    Array.from(uiOptions.slice(0, 3), option => option.description ?? ""),
+    ["C:\\repo\\one", "D:\\repo\\two", ""],
+  );
+  assert.ok(uiOptions.slice(0, 3).every(option => option.searchText === undefined && option.searchLabelOnly === true));
+  assert.equal(uiOptions.at(-1).label, "不在项目中工作");
+  assert.deepEqual(
+    uiOptions.map(o => ({ value: o.value, label: o.label, description: o.description, searchLabelOnly: o.searchLabelOnly })),
+    bannersMod.buildNewChatProjectSelectOptions(projects.filter(project => !project.synthetic)).map(o => ({
+      value: o.value,
+      label: o.label,
+      description: o.description,
+      searchLabelOnly: o.searchLabelOnly,
+    })),
+  );
+});
+
+// LP-0231：旧用例搬自 scripts/harness-ui-state/04-permissions-composer-theme.case.mjs:4251「Codex 四种权限选择后编辑区入口同步图标和短标题，重复选择不重新保存」
+test("[LP-0231] Codex 四种权限选择后编辑区入口同步图标和短标题，重复选择不重新保存", async () => {
+  const auxMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
+  const choices = [
+    ["auto", "permissionAsk", "请求批准"],
+    ["guardian-approvals", "shield", "帮我批准"],
+    ["full-access", "permissionFull", "完全访问"],
+    ["configured", "settings", "自定义"],
+  ];
+
+  const codexOptions = PERMISSION_MODES_BY_BACKEND.codex;
+  for (const [mode, iconName, shortTitle] of choices) {
+    const opt = codexOptions.find(item => item.value === mode);
+    assert.ok(opt, `Codex 权限目录必须包含 ${mode}`);
+    assert.equal(opt.icon, iconName);
+    assert.equal(opt.shortLabel ?? opt.label, shortTitle);
+  }
+
+  let currentMode = "";
+  let creating = true;
+  let persistCount = 0;
+  let rememberCount = 0;
+  const networkWrites = [];
+  const ctrl = auxMod.createPermissionModeController({
+    getContext: () => ({
+      authScope: "device-a",
+      backend: "codex",
+      instanceId: "codex:local",
+      creating,
+      threadId: creating ? null : "thread-perm-1",
+      currentMode,
+    }),
+    persistNewChatDraftPermission: patch => {
+      persistCount += 1;
+      currentMode = patch.permissionMode;
+    },
+    rememberNewChat: () => {
+      rememberCount += 1;
+    },
+    setThreadPermissionMode: async (threadId, instanceId, mode) => {
+      networkWrites.push({ threadId, instanceId, mode });
+      return { appliesTo: "next_turn" };
+    },
+    onConfirmedThreadPermission: (_threadId, mode) => {
+      currentMode = mode;
+    },
+    showNotice: () => {},
+  });
+
+  // 1) 新建会话依次切换四种权限，每次变更返回 true，重复选择同一值返回 false 且不触发多余保存或网络写入
+  for (const [mode] of choices) {
+    const beforePersist = persistCount;
+    const beforeRemember = rememberCount;
+    assert.equal(await ctrl.change(mode), true, `切换到新权限 ${mode} 应返回 true`);
+    assert.equal(persistCount, beforePersist + 1);
+    assert.equal(rememberCount, beforeRemember + 1);
+    assert.equal(await ctrl.change(mode), false, `重复选择同一权限 ${mode} 应返回 false 且不重新保存`);
+    assert.equal(persistCount, beforePersist + 1, "重复选择不得重复写入草稿");
+    assert.equal(rememberCount, beforeRemember + 1, "重复选择不得重复写入共享记忆");
+  }
+  assert.equal(networkWrites.length, 0);
+
+  // 2) 已有会话重复选择当前已生效权限，返回 false 且不发起多余 setThreadPermissionMode 请求
+  creating = false;
+  currentMode = "auto";
+  assert.equal(await ctrl.change("auto"), false, "已有会话重复选择当前权限应返回 false");
+  assert.equal(networkWrites.length, 0, "已有会话重复选择同值不得发起多余网络写入");
+  assert.equal(await ctrl.change("guardian-approvals"), true, "已有会话切换到新权限应返回 true");
+  assert.equal(networkWrites.length, 1);
+  assert.equal(await ctrl.change("guardian-approvals"), false, "已确认生效后再次选同值应返回 false");
+  assert.equal(networkWrites.length, 1);
+});
+
+// LP-0313：旧用例搬自 scripts/harness-ui-state/06-sidebar-prompt-queue-receipts.case.mjs:5733,6140
+test("[LP-0313] 已收到原生消息时回执立即确认，慢查询、旧授权和发送占位不能误判", async () => {
+  const reads = [];
+  const late = createDeferredBox();
+  const fx = await createEditRuntimeFixture(async (apiPath, body) => {
+    reads.push({ apiPath, body });
+    return late.promise;
+  });
+
+  fx.liveStore.getState().ingestThreadMeta("thread-a", { id: "thread-a", backend: "codex" });
+  fx.receiptStore.getState().setPending("main", {
+    clientMessageId: "client-a",
+    receiptId: "rid-a",
+    threadId: "thread-a",
+    action: "send",
+    state: "unknown",
+    authEpoch: 1,
+  });
+
+  // 1) 发起慢查询：在等待期间原生真实用户消息落盘到 liveStore
+  const waiting = fx.composer.pollPendingReceipt("main", "rid-a", { threadId: "thread-a", clientUserMessageId: "client-a" });
+  assert.equal(reads.length, 1);
+  fx.liveStore.getState().ingestTurnsPatch("thread-a", {
+    turns: [
+      {
+        id: "turn-1",
+        status: "inProgress",
+        items: [{ id: "server-user", type: "userMessage", clientId: "client-a", text: "你好" }],
+      },
+    ],
+    mode: "replace",
+  });
+
+  // 2) 原生消息已到达 -> pollPendingReceipt 立即确认，不再发起第二次查询
+  const accepted = await fx.composer.pollPendingReceipt("main", "rid-a", { threadId: "thread-a", clientUserMessageId: "client-a" });
+  assert.equal(accepted.state, "completed");
+  assert.equal(accepted.confirmed, true);
+  assert.equal(accepted.messageId, "server-user");
+  assert.equal(reads.length, 1, "无需再查询已确认的原生消息");
+  assert.equal(fx.receiptStore.getState().owners.main.pending, null);
+
+  // 3) 慢查询迟到返回不应覆盖或报错
+  late.resolve({ state: "unknown", result: { confirmed: false } });
+  const lateResult = await waiting;
+  assert.equal(lateResult.state, "unknown");
+
+  // 4) 切错 threadId 或旧授权 epoch 不得误判
+  fx.receiptStore.getState().setPending("main", {
+    clientMessageId: "client-a",
+    receiptId: "rid-b",
+    threadId: "thread-a",
+    action: "send",
+    state: "unknown",
+    authEpoch: 1,
+  });
+  const wrongThread = await fx.composer.pollPendingReceipt("main", "rid-b", { threadId: "other-thread", clientUserMessageId: "client-a" });
+  assert.equal(wrongThread.state, "unknown");
+  fx.receiptStore.getState().resetForAuthChange();
+  const staleEpoch = await fx.composer.pollPendingReceipt("main", "rid-b", { threadId: "thread-a", clientUserMessageId: "client-a" });
+  assert.equal(staleEpoch.state, "unknown");
+
+  // 5) 4 种占位/未准入轮次不得被原生消息快速路径误判为已确认
+  const epoch2 = fx.receiptStore.getState().authEpoch;
+  for (const [idx, turnPatch] of [
+    { id: "turn-p1", pendingUserMessageAdmission: true, items: [{ id: "server-user", type: "userMessage", clientId: "client-p" }] },
+    { id: "", items: [{ id: "server-user", type: "userMessage", clientId: "client-p" }] },
+    { id: "turn-p3", items: [{ id: "server-user", type: "userMessage", clientId: "client-p", remotePendingInput: true }] },
+    { id: "turn-p4", items: [{ id: "server-user", type: "steeringUserMessage", clientId: "client-p", status: "pending" }] },
+  ].entries()) {
+    const readsBefore = reads.length;
+    const rid = `rid-placeholder-${idx}`;
+    const placeholderBox = createDeferredBox();
+    const pfx = await createEditRuntimeFixture(async (apiPath, body) => {
+      reads.push({ apiPath, body });
+      return placeholderBox.promise;
+    });
+    pfx.liveStore.getState().ingestThreadMeta("thread-p", { id: "thread-p", backend: "codex" });
+    pfx.liveStore.getState().ingestTurnsPatch("thread-p", { turns: [turnPatch], mode: "replace" });
+    pfx.receiptStore.getState().setPending("main", {
+      clientMessageId: "client-p",
+      receiptId: rid,
+      threadId: "thread-p",
+      action: "send",
+      state: "unknown",
+      authEpoch: 1,
+    });
+    const pendingCheck = pfx.composer.pollPendingReceipt("main", rid, { threadId: "thread-p", clientUserMessageId: "client-p" });
+    assert.equal(reads.length, readsBefore + 1, `占位场景 #${idx} 不得跳过回执查询误判为已确认`);
+    placeholderBox.resolve({ state: "unknown", result: {} });
+    const res = await pendingCheck;
+    assert.equal(res.state, "unknown");
+    assert.notEqual(res.confirmed, true);
+  }
+  assert.ok(epoch2 >= 2);
+
+  // 6) C2-0608：旧授权可靠请求报错前切换新授权并建立 newPending -> 旧请求迟到错误不改 newPending、不额外查回执
+  const slowSend = createDeferredBox();
+  const sendCalls = [];
+  const fx2 = await createEditRuntimeFixture(async (apiPath, body) => {
+    sendCalls.push({ apiPath, body });
+    return slowSend.promise;
+  });
+  const op = fx2.composer.submitMessage({
+    creating: false,
+    threadId: "main",
+    backend: "codex",
+    draft: { text: "原提交", skills: [] },
+    clientUserMessageId: "old-client-1",
+  });
+  await Promise.resolve();
+  assert.equal(sendCalls.length, 1);
+  fx2.receiptStore.getState().resetForAuthChange();
+  const nextEpoch = fx2.receiptStore.getState().authEpoch;
+  fx2.receiptStore.getState().setPending("main", {
+    clientMessageId: "new-client-1",
+    receiptId: "new-original-receipt",
+    threadId: "main",
+    action: "send",
+    state: "unknown",
+    authEpoch: nextEpoch,
+  });
+  slowSend.reject(Object.assign(new Error("old response failed"), { code: 503 }));
+  const out = await op;
+  assert.equal(out.status, "cancelled");
+  assert.equal(fx2.receiptStore.getState().owners.main.pending?.receiptId, "new-original-receipt");
+  assert.equal(sendCalls.length, 1);
+});
+
+// LP-0320：旧用例搬自 scripts/harness-ui-state/12-instances-ui-components.case.mjs:614「Token 弹窗本轮耗时按墙钟刷新，工具等待期间保留后端仍能确认的请求前缀」
+test("[LP-0320] Token 弹窗本轮耗时按墙钟刷新，展开启 1s 计时器原地更新且零额外请求，关闭停表，完成后冻结", async () => {
+  const metricsMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/composer/metrics.ts");
+  const server = await getComposerSsrServer();
+  const footerMod = await server.ssrLoadModule("/src/workspace/conversation/ComposerFooterBar.tsx");
+  const footerSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerFooterBar.tsx"), "utf8");
+
+  assert.equal(typeof metricsMod.createComposerMetricsDurationTimerController, "function", "LP-0320 必须导出 createComposerMetricsDurationTimerController");
+
+  let now = 3_000_000;
+  const startMs = now - 2_463_000; // 41m3s
+  const inProgressTurn = { id: "turn-current", status: "inProgress", turnStartedAtMs: startMs, items: [] };
+  const rawMetrics = metricsMod.normalizeComposerMetrics({
+    source: "codex-rollout",
+    turnId: "turn-current",
+    durationMs: 673_000,
+    outputTokens: 99,
+    timedOutputTokens: 99,
+    timedRequests: 1,
+    requestDurationMs: 1000,
+    requestTimingSource: "proxy",
+    generationDurationMs: 207_000,
+    totalTokens: 1000,
+  });
+
+  // 1) 运行中轮次经 enrichComposerMetricsWithTurnTimings 绑定 turnDurationContext，按墙钟显示 41m3s 而非后端滞后 11m13s
+  const enriched = metricsMod.enrichComposerMetricsWithTurnTimings(rawMetrics, [inProgressTurn], {
+    isRunning: true,
+    thread: { id: "thread-a" },
+  });
+  const pres = metricsMod.buildComposerMetricsPresentation(enriched, { now });
+  assert.ok(pres, "必须产出底栏统计视图");
+  assert.equal(pres.orderedTimings.find(([label]) => label === "本轮耗时")?.[1], "41m3s", "执行中本轮耗时应与正文已处理墙钟一致，而非停留在 11m13s");
+  assert.equal(pres.turnDuration?.live, true, "进行中轮次应标记 turnDuration.live = true");
+
+  // 2) 弹窗未展开不启动 1s 计时器；展开启动 1s 计时器并原地推进至 41m4s（零额外请求）；关闭立即停表
+  const timers = new Map();
+  let nextTimerId = 1;
+  const ticks = [];
+  const timerCtrl = metricsMod.createComposerMetricsDurationTimerController({
+    setTimer: (cb, delay) => {
+      const id = nextTimerId++;
+      timers.set(id, { cb, delay });
+      return id;
+    },
+    clearTimer: id => {
+      timers.delete(id);
+    },
+    onTick: () => ticks.push(now),
+  });
+
+  timerCtrl.sync({ open: false, turnDuration: pres.turnDuration });
+  assert.equal(timers.size, 0, "弹窗未展开时不启动每秒计时器");
+
+  timerCtrl.sync({ open: true, turnDuration: pres.turnDuration });
+  assert.equal(timers.size, 1, "弹窗展开且运行中应启动每秒读秒计时器");
+  const [[tickId, task]] = [...timers.entries()];
+  timers.delete(tickId);
+  now += task.delay;
+  task.cb();
+  const nextPres = metricsMod.buildComposerMetricsPresentation(enriched, { now });
+  assert.equal(nextPres.orderedTimings.find(([label]) => label === "本轮耗时")?.[1], "41m4s", "每秒推进应原地更新本轮耗时至 41m4s");
+  assert.equal(ticks.length, 1);
+
+  timerCtrl.sync({ open: false, turnDuration: nextPres.turnDuration });
+  assert.equal(timers.size, 0, "关闭弹窗必须立即停止本地读秒计时器");
+
+  // 3) 多步仅结算已配对前缀：27 步输出 170 中仅 99 已配对、1000ms -> 99tk/s
+  const paired = metricsMod.normalizeComposerMetrics({
+    source: "codex-rollout",
+    turnId: "turn-current",
+    steps: 27,
+    turnTokens: 3_900_000,
+    outputTokens: 170,
+    timedRequests: 20,
+    timedOutputTokens: 99,
+    requestDurationMs: 1000,
+    requestTimingSource: "proxy",
+    durationMs: 673_000,
+  });
+  assert.equal(paired.tokensPerSecond, 99, "仅按配对的 99 个输出 token 和 1 秒计算");
+  assert.match(metricsMod.buildComposerMetricsPresentation(paired, { now }).barParts[0], /^99tk\/s$/);
+
+  // 4) 轮次完成后冻结为精确终态起止（41m40s）；非被动唤醒转活跃不倒退且不启动读秒
+  const completedTurn = { id: "turn-current", status: "completed", turnStartedAtMs: startMs, turnCompletedAtMs: startMs + 2_500_000, items: [] };
+  const enrichedDone = metricsMod.enrichComposerMetricsWithTurnTimings(rawMetrics, [completedTurn], { isRunning: false, thread: { id: "thread-a" } });
+  const donePres = metricsMod.buildComposerMetricsPresentation(enrichedDone, { now });
+  assert.equal(donePres.orderedTimings.find(([label]) => label === "本轮耗时")?.[1], "41m40s");
+  assert.equal(donePres.turnDuration?.live, false);
+
+  const enrichedActiveNotPassive = metricsMod.enrichComposerMetricsWithTurnTimings(rawMetrics, [completedTurn], {
+    isRunning: true,
+    thread: { id: "thread-a" },
+  });
+  const activeNotPassivePres = metricsMod.buildComposerMetricsPresentation(enrichedActiveNotPassive, { now });
+  assert.equal(activeNotPassivePres.orderedTimings.find(([label]) => label === "本轮耗时")?.[1], "41m40s");
+  assert.equal(activeNotPassivePres.turnDuration?.live, false, "已完成轮次在非被动唤醒时不得启动读秒");
+
+  // 5) AGY 被动唤醒按 passiveStartedAtMs 计时，不沿用旧 turnStartedAtMs
+  const enrichedPassive = metricsMod.enrichComposerMetricsWithTurnTimings(rawMetrics, [completedTurn], {
+    isRunning: true,
+    thread: { id: "thread-a", passiveActiveTurnId: "turn-current", passiveStartedAtMs: now - 12_000 },
+  });
+  const passivePres = metricsMod.buildComposerMetricsPresentation(enrichedPassive, { now });
+  assert.equal(passivePres.orderedTimings.find(([label]) => label === "本轮耗时")?.[1], "12s");
+  assert.equal(passivePres.turnDuration?.live, true);
+
+  // 6) Codex 流式输出 final_answer 期间按 final.startedAtMs 冻结，不回跳到滞后 durationMs
+  const finalTurn = {
+    id: "turn-current",
+    status: "inProgress",
+    turnStartedAtMs: startMs,
+    items: [{ id: "final-1", type: "agentMessage", phase: "final_answer", text: "最终答复", startedAtMs: startMs + 2_463_000 }],
+  };
+  const enrichedFinal = metricsMod.enrichComposerMetricsWithTurnTimings(rawMetrics, [finalTurn], { isRunning: true, thread: { id: "thread-a" } });
+  const finalPres = metricsMod.buildComposerMetricsPresentation(enrichedFinal, { now });
+  assert.equal(finalPres.orderedTimings.find(([label]) => label === "本轮耗时")?.[1], "41m3s");
+  assert.equal(finalPres.turnDuration?.live, false);
+
+  // 7) ComposerFooterBar 接入 1s 计时器（在 detailOpen && turnDuration?.live 时刷新 nowMs）
+  assert.ok(typeof footerMod.ComposerMetricsStrip === "function");
+  assert.match(footerSrc, /turnDuration\?\.live|createComposerMetricsDurationTimerController/, "ComposerMetricsStrip 必须在弹窗展开且本轮运行中启动 1s 计时器");
+});
+
+// LP-0498：按 6072e9be6 assets/harness/features/composer/metrics.js:814-821,1082-1122
+test("[LP-0498] 底栏缓存项不写 DOM title 仅写入无障碍估算依据 aria-label，上下文环气泡移入保持可见（120ms 宽限）", async () => {
+  const metricsMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/composer/metrics.ts");
+  const server = await getComposerSsrServer();
+  const footerMod = await server.ssrLoadModule("/src/workspace/conversation/ComposerFooterBar.tsx");
+  const React = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+
+  assert.equal(typeof metricsMod.composerMetricsCacheAccessibleLabel, "function", "LP-0498 必须导出 composerMetricsCacheAccessibleLabel");
+
+  const cases = [
+    ["response", "响应缓存明细"],
+    ["request", "请求缓存配置"],
+    ["model-default", "模型默认规则"],
+    [null, "已有缓存证据"],
+  ];
+  for (const [source, expectedBasis] of cases) {
+    const label = metricsMod.composerMetricsCacheAccessibleLabel({ label: "缓存 3分" }, source);
+    assert.equal(label, `缓存 3分，按${expectedBasis}估算`);
+
+    const html = renderToStaticMarkup(
+      React.createElement(footerMod.ComposerMetricsStrip, {
+        metrics: {
+          source: "claude-native",
+          turnId: "t-cache",
+          totalTokens: 1200,
+          cacheExpiresAtMs: Date.now() + 185_000,
+          cacheExpirySource: source,
+        },
+      }),
+    );
+    assert.ok(html.includes(`aria-label="缓存 3分，按${expectedBasis}估算"`), `底栏缓存项必须渲染无障碍 aria-label（${expectedBasis}），实际 HTML：${html}`);
+    assert.equal(html.includes('title="缓存'), false, "底栏缓存项不得写入 DOM title 弹窗");
+  }
+
+  // 上下文环气泡指针移入保持可见（120ms 关闭宽限）+ 300ms hover 延迟
+  const timers = new Map();
+  let tid = 1;
+  let open = false;
+  const ctrl = footerMod.createContextUsageInteractionController({
+    getOpen: () => open,
+    setOpen: next => {
+      open = next;
+    },
+    getInputModality: () => "pointer",
+    isTriggerFocused: () => false,
+    isPromptFocused: () => false,
+    setTimeout: (cb, ms) => {
+      const id = tid++;
+      timers.set(id, { cb, ms });
+      return id;
+    },
+    clearTimeout: id => {
+      timers.delete(id);
+    },
+  });
+  ctrl.onPointerEnter({ pointerType: "mouse" });
+  assert.equal(open, false, "hover 必须至少延迟 300ms 再展开");
+  const [hoverEntry] = [...timers.entries()];
+  assert.equal(hoverEntry[1].ms, 300);
+  timers.delete(hoverEntry[0]);
+  hoverEntry[1].cb();
+  assert.equal(open, true);
+
+  // 鼠标离开触发器 -> 120ms 关闭宽限，期间移入气泡必须取消关闭定时器保持可见
+  ctrl.onPointerLeave();
+  assert.equal(open, true, "离开触发器应有 120ms 宽限，不得立即关闭");
+  const [closeEntry] = [...timers.entries()];
+  assert.equal(closeEntry[1].ms, 120);
+  ctrl.onTooltipPointerEnter();
+  assert.equal(timers.size, 0, "指针移入气泡必须取消 120ms 关闭定时器");
+  assert.equal(open, true);
+
+  // 鼠标离开气泡 -> 120ms 后关闭
+  ctrl.onTooltipPointerLeave();
+  assert.equal(timers.size, 1);
+  const [tipClose] = [...timers.entries()];
+  assert.equal(tipClose[1].ms, 120);
+  timers.delete(tipClose[0]);
+  tipClose[1].cb();
+  assert.equal(open, false);
+});
+
+// LP-0501：旧用例搬自 scripts/harness-ui-state/04-permissions-composer-theme.case.mjs:5091-5155
+test("[LP-0501] 新建页切换项目或授权不串分支、显示读取分支占位、15 秒缓存、失败显示分支不可用与不在项目中工作清空", async () => {
+  const auxMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
+  const server = await getComposerSsrServer();
+  const bannersMod = await server.ssrLoadModule("/src/workspace/conversation/ComposerBanners.tsx");
+  const React = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+
+  assert.equal(typeof auxMod.createNewChatBranchController, "function", "LP-0501 必须导出 createNewChatBranchController");
+
+  let now = 1_000_000;
+  let state = {
+    authenticated: true,
+    creating: true,
+    projectId: "alpha",
+    authScope: "device-a:1",
+    nativeConnectionVersion: 1,
+    selectionToken: "selection-alpha",
+  };
+  const reads = [];
+  let badge = { label: null, title: null, git: null };
+
+  const ctrl = auxMod.createNewChatBranchController({
+    getContext: () => state,
+    now: () => now,
+    requestWorkspaceContext: (payload, signal) => {
+      const box = createDeferredBox();
+      reads.push({ path: "/api/workspace/context", payload, signal, response: box });
+      return box.promise;
+    },
+    onChange: next => {
+      badge = next;
+    },
+  });
+
+  // 1) 切项目中止旧请求、显示“读取分支…”，只传 { projectId }
+  const first = ctrl.refresh();
+  assert.equal(badge.label, "读取分支…");
+  state = { ...state, projectId: "beta", selectionToken: "selection-beta" };
+  const second = ctrl.refresh();
+  assert.equal(reads[0].signal.aborted, true, "切项目必须 AbortController.abort() 中止旧请求");
+  reads[0].response.resolve({ ok: true, git: { branch: "old-alpha", detachedHead: null } });
+  await first;
+  assert.equal(badge.label, "读取分支…", "迟到旧响应不得覆盖新项目加载态");
+  reads[1].response.resolve({ ok: true, git: { branch: "feature/界面优化", detachedHead: null } });
+  await second;
+  assert.equal(badge.label, "feature/界面优化");
+  assert.equal(badge.title, "当前分支：feature/界面优化");
+  assert.deepEqual(reads[1].payload, { projectId: "beta" });
+
+  // 2) 15 秒后切换授权重新查询，旧授权晚到响应不得串入
+  now += 15_000;
+  const prevAuth = ctrl.refresh();
+  state = { ...state, authScope: "device-a:2" };
+  const newAuth = ctrl.refresh();
+  reads[2].response.resolve({ ok: true, git: { branch: "old-authorization", detachedHead: null } });
+  await prevAuth;
+  assert.equal(badge.label, "读取分支…");
+  reads[3].response.resolve({ ok: true, git: { branch: "main", detachedHead: null } });
+  await newAuth;
+  assert.equal(badge.label, "main");
+
+  // 3) 并发共享读取、15 秒内缓存复用、超 15 秒刷新、失败显示“分支不可用”、未选项目清空
+  now += 15_000;
+  const r1 = ctrl.refresh();
+  const r2 = ctrl.refresh();
+  assert.equal(reads.length, 5, "并发渲染应共享当前读取");
+  assert.equal(r1, r2);
+  reads[4].response.resolve({ ok: true, git: { branch: "main", detachedHead: null } });
+  await r1;
+  ctrl.refresh();
+  assert.equal(reads.length, 5, "15 秒内重复渲染不重复启动 Git");
+  now += 15_000;
+  const updated = ctrl.refresh();
+  reads[5].response.resolve({ ok: true, git: { branch: "release/next", detachedHead: null } });
+  await updated;
+  assert.equal(badge.label, "release/next");
+
+  state = { ...state, selectionToken: "reopened-new-chat" };
+  const reopened = ctrl.refresh();
+  reads[6].response.reject(new Error("后台暂不可用"));
+  await reopened;
+  assert.equal(badge.label, "分支不可用", "查询失败不能继续冒充当前分支");
+
+  state = { ...state, projectId: null };
+  ctrl.refresh();
+  assert.equal(badge.label, null);
+  assert.equal(reads.length, 7);
+
+  // 4) NewChatCreationBar 渲染校验 title 与 aria-label（真实分支名带“当前分支：”，占位/特殊态原样输出）
+  const branchHtml = renderToStaticMarkup(
+    React.createElement(bannersMod.NewChatCreationBar, {
+      projects: [{ id: "beta", name: "Beta" }],
+      selectedProjectId: "beta",
+      gitBranch: "feature/界面优化",
+      instances: [],
+      selectedInstanceId: "",
+    }),
+  );
+  assert.ok(branchHtml.includes('title="当前分支：feature/界面优化"'));
+  assert.ok(branchHtml.includes('aria-label="当前分支：feature/界面优化"'));
+
+  const loadingHtml = renderToStaticMarkup(
+    React.createElement(bannersMod.NewChatCreationBar, {
+      projects: [{ id: "beta", name: "Beta" }],
+      selectedProjectId: "beta",
+      gitBranch: "读取分支…",
+      instances: [],
+      selectedInstanceId: "",
+    }),
+  );
+  assert.ok(loadingHtml.includes("读取分支…"));
+  assert.ok(loadingHtml.includes('aria-label="读取分支…"'));
+});
+
+// LP-0650：按 6072e9be6 assets/harness/features/queue/queued-edit.js:1-2,161-231,529-625
+test("[LP-0650] 排队消息取回作为普通草稿不做编辑态限制，旧服务连接在删队列前先本地化附件并精确拦截不可取回项", async () => {
+  const withdrawMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/queuedWithdrawModel.ts");
+  const auxSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts"), "utf8");
+
+  assert.equal(typeof withdrawMod.fallbackOrdinaryDraftFromMessage, "function", "LP-0650 必须导出 fallbackOrdinaryDraftFromMessage");
+  assert.equal(typeof withdrawMod.withdrawQueuedMessageToOrdinaryDraft, "function", "LP-0650 必须导出 withdrawQueuedMessageToOrdinaryDraft");
+
+  // 1) 取回排队消息后绝不得调用 setEditingQueued(true) 进入受限编辑态
+  assert.doesNotMatch(auxSrc, /setEditingQueued\(true\)/, "LP-0650：排队消息取回后必须直接作为普通草稿，禁止 setEditingQueued(true)");
+
+  // 2) 旧服务（queuedWithdrawDraft=false）不可取回远程文件：先抛 notSubmitted 精确提示，绝不调用后端删除队列
+  let removeCalls = 0;
+  const notices = [];
+  const fileFailRes = await withdrawMod.withdrawQueuedMessageToOrdinaryDraft({
+    supportsQueuedWithdrawDraft: false,
+    message: {
+      id: "q-file",
+      prompt: "带文件",
+      context: { fileAttachments: [{ kind: "file", name: "doc.pdf", size: 120, source: "remote:file-1" }] },
+    },
+    withdrawFromServer: async () => {
+      removeCalls += 1;
+      return { status: "completed" };
+    },
+    showNotice: (msg, isErr) => notices.push({ msg, isErr }),
+  });
+  assert.equal(fileFailRes.ok, false);
+  assert.equal(removeCalls, 0, "旧服务附件无法取回时绝不得删除原队列项");
+  assert.equal(notices.at(-1)?.msg, "当前运行的服务版本暂不支持将该文件附件取回为普通草稿，请更新服务后重试");
+
+  // 3) 本设备已暂存 remote-file / remote-folder 可成功还原为 staged 附件
+  const stagedDraft = await withdrawMod.fallbackOrdinaryDraftFromMessage({
+    id: "q-staged",
+    prompt: "本地暂存",
+    context: {
+      fileAttachments: [
+        { kind: "file", name: "a.txt", size: 42, source: "remote:s1", staged: { token: "tok-1", kind: "file" } },
+        { kind: "folder", name: "dir", size: 0, source: "remote:s2", staged: { token: "tok-2", kind: "folder" } },
+      ],
+    },
+  });
+  assert.equal(stagedDraft.attachments.length, 2);
+  assert.equal(stagedDraft.attachments[0].kind, "file");
+  assert.deepEqual(stagedDraft.attachments[0].staged, { token: "tok-1", kind: "file" });
+  assert.equal(stagedDraft.attachments[1].kind, "folder");
+
+  // 4) 远程图片 4 条精确错误分支（缺地址 / 超 5MiB / 不支持 MIME / fetch !ok）
+  await assert.rejects(
+    () =>
+      withdrawMod.fallbackOrdinaryDraftFromMessage({
+        id: "q-img-no-url",
+        prompt: "缺地址",
+        remoteImages: [{ source: "img-1", name: "a.png", url: "" }],
+      }),
+    err => err.notSubmitted === true && err.message === "原排队图片地址缺失，尚未取回，请刷新后重试",
+  );
+
+  const hugeBase64 = "A".repeat(Math.ceil(((5 * 1024 * 1024 + 16) * 4) / 3));
+  await assert.rejects(
+    () =>
+      withdrawMod.fallbackOrdinaryDraftFromMessage({
+        id: "q-img-huge",
+        prompt: "超大图片",
+        remoteImages: [{ source: "img-2", name: "big.png", url: `data:image/png;base64,${hugeBase64}`, mime: "image/png" }],
+      }),
+    err => err.notSubmitted === true && err.message === "原排队图片体积超过内联限制，请更新服务后重试",
+  );
+
+  await assert.rejects(
+    () =>
+      withdrawMod.fallbackOrdinaryDraftFromMessage({
+        id: "q-img-bad-mime",
+        prompt: "不支持格式",
+        remoteImages: [{ source: "img-3", name: "vec.svg", url: "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=", mime: "image/svg+xml" }],
+      }),
+    err => err.notSubmitted === true && err.message === "原排队图片格式不支持本地内联取回，请更新服务后重试",
+  );
+
+  await assert.rejects(
+    () =>
+      withdrawMod.fallbackOrdinaryDraftFromMessage(
+        {
+          id: "q-img-fetch-fail",
+          prompt: "拉取失败",
+          remoteImages: [{ source: "img-4", name: "x.png", url: "/api/media/x.png", mime: "image/png" }],
+        },
+        { fetchImpl: async () => ({ ok: false }) },
+      ),
+    err => err.notSubmitted === true && err.message === "无法读取原排队图片，尚未取回，请刷新后重试",
+  );
+
+  // 5) 有效远程图片经 fetch 转为 base64 dataUrl inline 附件，且保留 skills / fileMentions / inlineQuotes / quotes
+  const pngBytes = new Uint8Array([137, 80, 78, 71]);
+  const okDraft = await withdrawMod.fallbackOrdinaryDraftFromMessage(
+    {
+      id: "q-img-ok",
+      prompt: "帮我看图",
+      remoteImages: [{ source: "img-5", name: "shot.png", url: "/api/media/shot.png", mime: "image/png" }],
+      context: {
+        composerDraft: {
+          text: "帮我看图",
+          skills: [{ name: "audit", path: "/skills/audit/SKILL.md" }],
+          fileMentions: [{ path: "src/app.ts", label: "app.ts" }],
+          inlineQuotes: [{ id: "iq-1", kind: "message", text: "短引" }],
+          quotes: [{ id: "tq-1", kind: "file", text: "长引", path: "src/app.ts" }],
+        },
+        skills: [{ name: "audit", path: "/skills/audit/SKILL.md" }],
+      },
+    },
+    {
+      fetchImpl: async () => ({
+        ok: true,
+        headers: { get: () => "image/png" },
+        arrayBuffer: async () => pngBytes.buffer,
+      }),
+    },
+  );
+  assert.equal(okDraft.text, "帮我看图");
+  assert.equal(okDraft.skills.length, 1);
+  assert.equal(okDraft.fileMentions.length, 1);
+  assert.equal(okDraft.inlineQuotes.length, 1);
+  assert.equal(okDraft.quotes.length, 1);
+  assert.equal(okDraft.attachments.length, 1);
+  assert.equal(okDraft.attachments[0].kind, "inline");
+  assert.match(okDraft.attachments[0].dataUrl, /^data:image\/png;base64,/);
+});
+
+// LP-0790：按 6072e9be6 assets/harness/skill-path.js:222-226 & session-send-controller.js:1944
+test("[LP-0790] Codex 发送载荷与草稿归一化复用 isCodexPayloadSkill 过滤空路径、命令型及跨后端 Skill", async () => {
+  const sentPayloads = [];
+  const fx = await createEditRuntimeFixture(async (apiPath, body) => {
+    sentPayloads.push({ apiPath, body });
+    return { state: "completed", result: { ok: true, threadId: "t-skill", turnId: "turn-s1", messageId: "m-s1" } };
+  });
+
+  const mixedSkills = [
+    { name: "valid-codex", path: "/repo/.agents/skills/valid/SKILL.md", backend: "codex" },
+    { name: "empty-path", path: "   ", backend: "codex" },
+    { name: "claude-cmd", path: "claude-skill:review", backend: "codex" },
+    { name: "agy-cmd", path: "antigravity-skill:plan" },
+    { name: "claude-backend", path: "/repo/.claude/skills/x/SKILL.md", backend: "claude" },
+    { name: "agy-backend", path: "/repo/.gemini/skills/y/SKILL.md", backend: "antigravity" },
+  ];
+
+  const ok = await fx.composer.submitMessage({
+    creating: false,
+    threadId: "t-skill",
+    backend: "codex",
+    draft: { text: "执行技能", skills: mixedSkills },
+  });
+  assert.equal(ok.status, "completed");
+  assert.equal(sentPayloads.length, 1);
+  assert.deepEqual(
+    sentPayloads[0].body.skills,
+    [{ name: "valid-codex", path: "/repo/.agents/skills/valid/SKILL.md" }],
+    "Codex 发送载荷必须通过 isCodexPayloadSkill 过滤空路径、命令型路径及 Claude/Antigravity 跨后端 Skill",
+  );
+
+  // 全部为失效/命令型/跨后端技能时，发送载荷不得附带 skills 字段；失败恢复记录中的 draft.skills 亦不得保留空路径失效技能
+  const failFx = await createEditRuntimeFixture(async (apiPath, body) => {
+    sentPayloads.push({ apiPath, body });
+    throw Object.assign(new Error("rejected"), { code: 400 });
+  });
+  const failed = await failFx.composer.submitMessage({
+    creating: false,
+    threadId: "t-skill-fail",
+    backend: "codex",
+    draft: {
+      text: "失效技能测试",
+      skills: [
+        { name: "empty-path", path: "" },
+        { name: "claude-cmd", path: "claude-skill:review" },
+        { name: "agy-backend", path: "/repo/a/SKILL.md", backend: "antigravity" },
+      ],
+    },
+  });
+  assert.equal(failed.status, "failed");
+  assert.equal(sentPayloads.at(-1).body.skills, undefined, "过滤后无合法 Codex Skill 时载荷不得包含 skills 字段");
+  const recoveries = await failFx.composer.listFailedRecoveries("t-skill-fail");
+  assert.equal(recoveries.length, 1);
+  assert.deepEqual(recoveries[0].draft.skills, [], "normalizeDraft 必须过滤空路径与非 Codex 载荷失效技能项");
+});
+
+// LP-0172：旧用例搬自 scripts/harness-ui-state/04-permissions-composer-theme.case.mjs:5096,5130
+test("[LP-0172] 新建页分支随 15 秒轮询定时刷新，切项目/重开递增 selectionToken 不沿用错误状态且授权隔离", async () => {
+  const auxMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
+  assert.equal(typeof auxMod.createNewChatBranchPoller, "function", "LP-0172 必须导出 createNewChatBranchPoller 负责 15 秒轮询刷新");
+  assert.equal(typeof auxMod.shouldBumpNewChatBranchSelectionToken, "function", "LP-0172 必须导出 shouldBumpNewChatBranchSelectionToken");
+
+  // 1) 重开新建页或切项目时均递增 selectionToken，使重新选回曾读取失败的项目时不滞留旧错
+  assert.equal(auxMod.shouldBumpNewChatBranchSelectionToken({ prevCreating: false, nextCreating: true, prevProjectId: "p1", nextProjectId: "p1" }), true);
+  assert.equal(auxMod.shouldBumpNewChatBranchSelectionToken({ prevCreating: true, nextCreating: true, prevProjectId: "p1", nextProjectId: "p2" }), true);
+  assert.equal(auxMod.shouldBumpNewChatBranchSelectionToken({ prevCreating: true, nextCreating: true, prevProjectId: "p2", nextProjectId: "p2" }), false);
+
+  // 2) 15 秒定时轮询：停留在新建页时每隔 15 秒触发一次 refresh()，且切走项目/退出新建/销毁时立即清掉旧定时器
+  let nowMs = 1_000_000;
+  let badge = { label: null, title: null, git: null };
+  let ctx = { authenticated: true, creating: true, projectId: "alpha", authScope: "auth-1", nativeConnectionVersion: 1, selectionToken: 1 };
+  const reads = [];
+  const ctrl = auxMod.createNewChatBranchController({
+    getContext: () => ctx,
+    requestWorkspaceContext: (payload, signal) =>
+      new Promise((resolve, reject) => {
+        reads.push({ payload, signal, resolve, reject });
+      }),
+    onChange: next => {
+      badge = next;
+    },
+    now: () => nowMs,
+  });
+
+  const intervals = new Map();
+  let nextIntervalId = 1;
+  const poller = auxMod.createNewChatBranchPoller({
+    intervalMs: 15_000,
+    onTick: () => void ctrl.refresh(),
+    setIntervalFn: (fn, ms) => {
+      const id = nextIntervalId++;
+      intervals.set(id, { fn, ms });
+      return id;
+    },
+    clearIntervalFn: id => {
+      intervals.delete(id);
+    },
+  });
+
+  // 首次读取 + 启动轮询
+  const p1 = ctrl.refresh();
+  poller.sync(true);
+  assert.equal(intervals.size, 1, "处于新建页并选中项目时必须挂载 15 秒分支轮询定时器");
+  assert.equal([...intervals.values()][0].ms, 15_000);
+  reads[0].resolve({ ok: true, git: { branch: "main", detachedHead: null } });
+  await p1;
+  assert.equal(badge.label, "main");
+
+  // 15 秒内触发不重复发请求；满 15 秒轮询 tick 刷新为 release/next
+  nowMs += 10_000;
+  [...intervals.values()][0].fn();
+  assert.equal(reads.length, 1, "15 秒内轮询不重复启动 Git");
+  nowMs += 5_000;
+  [...intervals.values()][0].fn();
+  assert.equal(reads.length, 2, "满 15 秒后轮询必须重新拉取当前分支");
+  reads[1].resolve({ ok: true, git: { branch: "release/next", detachedHead: null } });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(badge.label, "release/next");
+
+  // 读取失败后切换项目再切回（selectionToken 递增），立即重新拉取而非沿用旧错
+  ctx = { ...ctx, selectionToken: 2 };
+  const pFail = ctrl.refresh();
+  reads[2].reject(new Error("后台暂不可用"));
+  await pFail;
+  assert.equal(badge.label, "分支不可用");
+  ctx = { ...ctx, selectionToken: 3 };
+  const pRecover = ctrl.refresh();
+  assert.equal(reads.length, 4, "重新打开/切回递增 selectionToken 后不得沿用 15 秒错误快照");
+  reads[3].resolve({ ok: true, git: { branch: "hotfix/1", detachedHead: null } });
+  await pRecover;
+  assert.equal(badge.label, "hotfix/1");
+
+  // 退出新建页或未选项目停止轮询并清空标签
+  poller.sync(false);
+  assert.equal(intervals.size, 0, "未选项目或离开新建页必须立即清理轮询定时器");
+  ctx = { ...ctx, projectId: null };
+  ctrl.refresh();
+  assert.equal(badge.label, null);
+
+  // 确认 useWorkspaceRootAux 源码已接入轮询与切项目 selectionToken 递增
+  const auxSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts"), "utf8");
+  assert.match(auxSrc, /createNewChatBranchPoller/, "useWorkspaceRootAux 必须接入 createNewChatBranchPoller 随轮询刷新新建页分支");
+  assert.match(auxSrc, /shouldBumpNewChatBranchSelectionToken/, "useWorkspaceRootAux 必须使用 shouldBumpNewChatBranchSelectionToken 隔离切项目与重开");
+});
+
+// LP-0137：旧用例搬自 scripts/harness-ui-state/02-attachments-fast-usage.case.mjs:4636,4699,4867,5001,5029,5112,5163,5191,5362,5453,5567,6045
+test("[LP-0137] Claude 额度刷新在途跨重置时间与 72h 过期立即转入历史态、缺失重置显示时间未知、预估两态与滚动动效", async () => {
+  const auxMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
+  const server = await getComposerSsrServer();
+  const rollingMod = await server.ssrLoadModule("/src/workspace/conversation/RollingMetricNumber.tsx");
+
+  let nowMs = Date.parse("2026-12-10T10:00:00Z");
+  const timers = new Map();
+  let nextTimerId = 1;
+  const requests = [];
+  const emitted = [];
+
+  const ctrl = auxMod.createInstanceQuotaController({
+    now: () => nowMs,
+    setTimer: (cb, ms) => {
+      const id = nextTimerId++;
+      timers.set(id, { cb, at: nowMs + ms, delay: ms });
+      return id;
+    },
+    clearTimer: id => {
+      timers.delete(id);
+    },
+    isDocumentHidden: () => false,
+    requestQuota: req =>
+      new Promise((resolve, reject) => {
+        requests.push({ req, resolve, reject });
+      }),
+    onChange: summary => {
+      emitted.push(summary);
+    },
+  });
+
+  const makeUsage = (used5 = 24, reset5DeltaMs = 90_000, used7 = 52) => ({
+    source: "claude-native-usage",
+    observedAtMs: nowMs,
+    timeZone: "America/Los_Angeles",
+    subscriptionType: "max",
+    fiveHour: { usedPercentage: used5, resetsAt: new Date(nowMs + reset5DeltaMs).toISOString() },
+    sevenDay: { usedPercentage: used7, resetsAt: Math.floor((nowMs + 3 * 86400_000) / 1000) },
+  });
+  const baseInput = {
+    authScope: "auth-1",
+    authenticated: true,
+    connected: true,
+    activeBackend: "claude",
+    activeInstanceId: "claude:wsl:a",
+    creating: false,
+    selectedThreadId: "t-1",
+    capabilities: { claudeSubscriptionUsage: true },
+  };
+
+  // 1) 首读成功：验证底栏 aria-label 不含「剩余」、按未取整比例保留 usedPercent、双时区与「时间未知」
+  ctrl.sync(baseInput);
+  assert.equal(requests.length, 1);
+  requests[0].resolve({ ok: true, backend: "claude", instanceId: "claude:wsl:a", accountScope: "acc-1", usage: makeUsage(12.4, 90_000, 52) });
+  await new Promise(r => setTimeout(r, 0));
+  const s1 = emitted.at(-1);
+  assert.ok(s1 && s1.windows.length === 2);
+  assert.equal(s1.windows[0].remainingPercent, 88, "底栏剩余比例取整为 88%");
+  assert.equal(s1.windows[0].usedPercent, 12.4, "内部必须保留未取整 usedPercentage 供预测反推");
+  const headerMeta1 = auxMod.buildExternalQuotaHeaderMeta(s1, null, s1.windows, "", false);
+  assert.match(headerMeta1.compactButtonAria, /5h 88%.*7d 48%/);
+  assert.doesNotMatch(headerMeta1.compactButtonAria, /剩余/);
+  assert.equal(headerMeta1.subscriptionBadge, "Max");
+
+  // 缺失 resetsAt 且已消耗（>0%）显示「时间未知」并清空 title
+  const missingMeta = auxMod.buildExternalQuotaWindowMeta(s1, { ...s1.windows[0], resetAtMs: null, usedPercent: 30 }, "仅此 WSL 本地原生日志", nowMs);
+  assert.equal(missingMeta.resetCompact, "时间未知");
+  assert.equal(missingMeta.resetTitle, "");
+
+  // 2) C2-0255：61 秒后发起后台刷新（保持在途 pending），随后推进跨过 5h 重置时刻（+35s）
+  nowMs += 61_000;
+  ctrl.sync(baseInput);
+  assert.equal(requests.length, 2, "60 秒后应发起后台刷新且处于在途 pending");
+  const beforeResetEmitCount = emitted.length;
+  // 找到对应重置时间（nowMs + 29_000）的定时器并推进触发
+  const resetTimer = [...timers.values()].find(t => t.at <= Date.parse("2026-12-10T10:02:00Z"));
+  assert.ok(resetTimer, "刷新在途时必须为窗口重置时刻安排定时器");
+  nowMs = resetTimer.at + 10;
+  resetTimer.cb();
+  assert.equal(requests.length, 2, "刷新在途跨过重置时间不得并发第二请求");
+  assert.ok(emitted.length > beforeResetEmitCount, "刷新在途跨过重置时间必须立即重新 emit 历史态快照");
+  const sHist = emitted.at(-1);
+  assert.equal(sHist.historical, true, "跨过重置时间必须立即转入 historical=true，不得伪造满额");
+  assert.equal(sHist.windows[0].remainingPercent, 88, "转入历史态后保留 5h 原百分比");
+  const histHeader = auxMod.buildExternalQuotaHeaderMeta(sHist, null, sHist.windows, "", false);
+  assert.match(histHeader.compactButtonAria, /上次记录/, "历史态 aria-label 必须标明「上次记录」");
+
+  // 3) C2-0264：滚动数字动效首次无动画、同单位递增向上滚、递减向下滚、dispose 只取消对应节点、reduced-motion 禁用动画
+  const makeFakeEl = tag => {
+    const el = {
+      tag,
+      className: "",
+      textContent: "",
+      dataset: {},
+      children: [],
+      attributes: new Map(),
+      classList: {
+        add: c => {
+          if (!el.className.split(" ").includes(c)) el.className = `${el.className} ${c}`.trim();
+        },
+        remove: c => {
+          el.className = el.className
+            .split(" ")
+            .filter(x => x && x !== c)
+            .join(" ");
+        },
+      },
+      setAttribute: (k, v) => el.attributes.set(k, String(v)),
+      append: (...nodes) => el.children.push(...nodes),
+      remove: () => {
+        el.removed = true;
+      },
+      animate: (frames, opts) => {
+        const anim = { target: el, frames, opts, cancelled: false, finished: new Promise(() => {}), cancel: () => (anim.cancelled = true) };
+        anims.push(anim);
+        return anim;
+      },
+    };
+    return el;
+  };
+  const anims = [];
+  const domEnv = { document: { createElement: makeFakeEl }, matchMedia: () => ({ matches: false }) };
+  const tipState = {};
+  const barState = {};
+  rollingMod.syncRollingMetricNumber(tipState, "forecast", 53.5, auxMod.formatQuotaUsd, domEnv);
+  rollingMod.syncRollingMetricNumber(barState, "5h", 76, String, domEnv);
+  assert.equal(anims.length, 0, "首次展示不触发滚动动画");
+  rollingMod.syncRollingMetricNumber(tipState, "forecast", 58.0, auxMod.formatQuotaUsd, domEnv);
+  rollingMod.syncRollingMetricNumber(barState, "5h", 70, String, domEnv);
+  assert.ok(anims.length > 0, "刷新数值后应触发滚动轨道动画");
+  const barAnim = anims.at(-1);
+  rollingMod.disposeRollingMetricNumbers(tipState);
+  assert.equal(barAnim.cancelled, false, "关闭弹层释放弹层动画不得取消底栏滚动动画");
+
+  const reducedAnims = [];
+  const reducedEnv = {
+    document: {
+      createElement: tag => ({ ...makeFakeEl(tag), animate: () => reducedAnims.push(1) }),
+    },
+    matchMedia: () => ({ matches: true }),
+  };
+  const reducedState = {};
+  rollingMod.syncRollingMetricNumber(reducedState, "forecast", 53.5, auxMod.formatQuotaUsd, reducedEnv);
+  rollingMod.syncRollingMetricNumber(reducedState, "forecast", 58.0, auxMod.formatQuotaUsd, reducedEnv);
+  assert.equal(reducedAnims.length, 0, "prefers-reduced-motion 下必须直接更新文本不启动动画");
+  ctrl.dispose();
+});
+
+// LP-0350：旧用例搬自 scripts/harness-ui-state/02-attachments-fast-usage.case.mjs:5292
+test("[LP-0350] Claude 等级随实例缓存恢复（60s 新鲜期短路不重发）、跟随新响应更新为 Pro、未返回时不沿用旧等级且按实例隔离", async () => {
+  const auxMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
+  const catalogMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerCatalogController.ts");
+
+  let nowMs = Date.parse("2026-12-10T10:00:00Z");
+  const calls = [];
+  const nextResponses = [];
+  const controller = catalogMod.createComposerCatalogController({
+    transport: {
+      requestJson: async (apiPath, body) => {
+        calls.push({ apiPath, body });
+        return nextResponses.shift();
+      },
+      callJson: async () => ({}),
+    },
+    now: () => nowMs,
+  });
+
+  const makePayload = (subType, extra = {}) => ({
+    ok: true,
+    backend: "claude",
+    instanceId: "claude:wsl:a",
+    accountScope: "acc-tier",
+    ...extra,
+    usage: {
+      source: "claude-native-usage",
+      observedAtMs: nowMs,
+      subscriptionType: subType,
+      fiveHour: { usedPercentage: 24, resetsAt: new Date(nowMs + 2 * 3600_000).toISOString() },
+      sevenDay: { usedPercentage: 52, resetsAt: new Date(nowMs + 3 * 86400_000).toISOString() },
+    },
+  });
+
+  // 1) 首读通过 profile + usage 返回 max；60s 内再次调用 loadQuotaUsage 必须命中新鲜缓存不重发请求
+  nextResponses.push(makePayload("max", { profile: { subscriptionType: "max", accountEmail: "u@example.com" } }));
+  const snap1 = await controller.loadQuotaUsage({ backend: "claude", instanceId: "claude:wsl:a" });
+  const memory = { accountScope: null, accountEmail: null, subscriptionType: null, details: {}, lastForecasts: {} };
+  const parsed1 = auxMod.parseQuotaUsageSnapshot(snap1, memory, nowMs);
+  assert.equal(auxMod.formatQuotaSubscriptionBadge(parsed1.subscriptionType, "claude"), "Max");
+  assert.equal(calls.length, 1);
+
+  nowMs += 30_000;
+  const cachedSnap = await controller.loadQuotaUsage({ backend: "claude", instanceId: "claude:wsl:a" });
+  assert.equal(calls.length, 1, "60 秒新鲜期内再次读取同实例额度必须复用缓存，不得重复发 /api/read/claudeUsage");
+  assert.equal(auxMod.formatQuotaSubscriptionBadge(auxMod.parseQuotaUsageSnapshot(cachedSnap, memory, nowMs).subscriptionType, "claude"), "Max");
+
+  // 2) 超过 60s 刷新：新响应仅在 usage.subscriptionType 返回 "pro"（无 profile 字段），不得被旧 profile.subscriptionType="max" 遮盖
+  nowMs += 31_000;
+  nextResponses.push(makePayload("pro"));
+  const snap2 = await controller.loadQuotaUsage({ backend: "claude", instanceId: "claude:wsl:a" });
+  assert.equal(calls.length, 2);
+  const parsed2 = auxMod.parseQuotaUsageSnapshot(snap2, memory, nowMs);
+  assert.equal(
+    auxMod.formatQuotaSubscriptionBadge(parsed2.subscriptionType, "claude"),
+    "Pro",
+    "新响应 usage.subscriptionType='pro' 必须更新为 Pro，不能被旧 profile 遮盖",
+  );
+  assert.equal(memory.subscriptionType, "pro");
+
+  // 3) 再次超过 60s 刷新：新响应 subscriptionType 为 null（无等级），必须隐藏且清零 memory.subscriptionType，不得沿用旧 Max/Pro
+  nowMs += 61_000;
+  nextResponses.push(makePayload(null));
+  const snap3 = await controller.loadQuotaUsage({ backend: "claude", instanceId: "claude:wsl:a" });
+  const parsed3 = auxMod.parseQuotaUsageSnapshot(snap3, memory, nowMs);
+  assert.equal(parsed3.subscriptionType, null, "新响应未返回等级时必须隐藏，不得沿用旧 Max/Pro");
+  assert.equal(auxMod.formatQuotaSubscriptionBadge(parsed3.subscriptionType, "claude"), "");
+  assert.equal(memory.subscriptionType, null, "等级缺失时 memory.subscriptionType 必须清零");
+  assert.equal(parsed3.windows.length, 2, "等级缺失不影响有效额度窗口展示");
+
+  // 4) 另一实例按实例严格隔离，不读取旧实例缓存
+  assert.equal(controller.getCachedQuotaUsage("claude", "claude:wsl:another"), null, "另一实例不得显示旧实例的等级与额度缓存");
+});
+
+// LP-0510：旧用例搬自 scripts/conversation-pane-dom.test.mjs:4204
+test("[LP-0510] 提示词优化 OPT-001 空目录缓存即时生效、后台核对保留当前选择与 ComposerAuxBars 模型 Select 接通自定义手填", async () => {
+  const auxMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
+  const auxBarsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerAuxBars.tsx"), "utf8");
+
+  // 1) ComposerAuxBars 中优化模型 Select 必须传入 selectCustomOption 以支持目录外及空目录手填模型名称
+  assert.match(
+    auxBarsSrc,
+    /id="prompt-optimization-model"[\s\S]*?selectCustomOption=\{/,
+    "LP-0510：ComposerAuxBars 的 #prompt-optimization-model Select 必须接通 selectCustomOption",
+  );
+
+  // 2) 空目录缓存快照（cached.models = []）也应即时进入缓存展示并提示“所选实例未返回可用模型…”，不空等网络
+  let resolveNetwork;
+  const engine = auxMod.createPromptOptimizationDialogEngine({
+    sharedSettings: {
+      getSnapshot: () => ({ ready: true, revision: 1, epoch: "e1", settings: { promptOptimization: { instanceId: "codex:local", model: "" } } }),
+      subscribe: () => () => {},
+      refreshSharedSettings: async () => ({ ok: true }),
+      saveSharedSettings: async () => ({ ok: true }),
+    },
+    getInstances: () => [{ id: "codex:local", backend: "codex", label: "Codex", ready: true }],
+    getReadOnly: () => false,
+    getSettingsSupported: () => true,
+    getIsAndroidContainer: () => false,
+    fetchDefaults: async () => ({
+      defaults: {
+        instanceId: "codex:local",
+        model: "",
+        reasoningEffort: "medium",
+        style: "concise",
+        includeRecentContext: false,
+        prompts: { concise: "c", structured: "s", coding: "d" },
+      },
+    }),
+    readCachedModels: async () => ({ models: [], defaultModel: "" }),
+    fetchModelsFromServer: () =>
+      new Promise(resolve => {
+        resolveNetwork = resolve;
+      }),
+    showNotice: () => {},
+  });
+
+  const openPromise = engine.open();
+  await new Promise(r => setTimeout(r, 10));
+  const mid = engine.getState();
+  assert.equal(mid.loadingModels, false, "命中空目录缓存快照后必须立即结束 loadingModels，允许用户手填模型名称");
+  assert.equal(mid.modelSelection.options[0]?.label, "选择模型或输入名称");
+  assert.equal(mid.statusText, "所选实例未返回可用模型，可手动输入模型名称或检查该实例 CLI。");
+  resolveNetwork({ models: [{ id: "gpt-6-luna", displayName: "GPT-6 Luna" }], defaultModel: "gpt-6-luna", allowUltra: true });
+  await openPromise;
+  assert.equal(engine.getState().modelSelection.value, "gpt-6-luna");
+  engine.dispose();
+});
+
+// LP-0512：旧用例搬自 scripts/harness-ui-state/14-skeleton-scheduled-redesign.case.mjs:2480
+test("[LP-0512] 提示词优化弹窗：手填自定义模型选项校验、恢复默认回焦 textarea 与保留 W5(UIP-0220) 上下文新版文案", async () => {
+  const auxMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
+  const server = await getComposerSsrServer();
+  const selectMod = await server.ssrLoadModule(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Select.tsx"));
+  const auxBarsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerAuxBars.tsx"), "utf8");
+
+  // 1) Select + buildPromptOptimizationCustomModelOption 联动：手填合法名称生成「使用此模型名称」选项，超 256 字或含 \0 返回 null
+  const customOpt = auxMod.buildPromptOptimizationCustomModelOption("  my-custom-model-v1  ");
+  assert.deepEqual(customOpt, { value: "my-custom-model-v1", label: "my-custom-model-v1", description: "使用此模型名称" });
+  assert.equal(auxMod.buildPromptOptimizationCustomModelOption("a".repeat(257)), null);
+  assert.equal(auxMod.buildPromptOptimizationCustomModelOption("bad\0model"), null);
+  const filtered = selectMod.resolveSelectFilteredOptions({
+    options: [{ value: "gpt-6-luna", label: "GPT-6 Luna" }],
+    appliedQuery: "my-custom-model-v1",
+    selectCustomOption: auxMod.buildPromptOptimizationCustomModelOption,
+  });
+  assert.ok(
+    filtered.filteredRegularOptions.some(o => o.value === "my-custom-model-v1" && o.description === "使用此模型名称"),
+    "Select 必须通过 selectCustomOption 产出目录外手填模型候选项",
+  );
+
+  // 2) ComposerAuxBars 恢复默认按钮点击后必须回焦系统提示词 textarea，且保持 W5 UIP-0220 上下文新版文案不动
+  assert.match(auxBarsSrc, /结合近期对话上下文/, "W5 (UIP-0220)：必须保留新版上下文开关标题文案");
+  assert.match(auxBarsSrc, /携带本会话近期消息辅助补全意图/, "W5 (UIP-0220)：必须保留新版上下文开关副文案");
+  assert.match(auxBarsSrc, /ref=\{dialog\.textareaRef\}|textareaRef/, "LP-0512：系统提示词 textarea 必须绑定 ref 以支持恢复默认后回焦");
+
+  // 3) 校验触发恢复默认回调会调用 focusTextarea 钩子（等价 textarea.focus()）
+  let focusedCount = 0;
+  assert.equal(typeof auxMod.focusPromptOptimizationTextarea, "function", "LP-0512 必须导出 focusPromptOptimizationTextarea 供恢复默认后回焦");
+  auxMod.focusPromptOptimizationTextarea({
+    focus: () => {
+      focusedCount += 1;
+    },
+  });
+  assert.equal(focusedCount, 1, "点击恢复默认后必须触发 textarea.focus()");
+});
+
+// LP-0513：旧用例搬自 scripts/harness-ui-state/14-skeleton-scheduled-redesign.case.mjs:2540
+test("[LP-0513] 提示词优化首读与重试完成后自动聚焦模型（禁用时聚焦实例）控件及错误重试链路", async () => {
+  const auxMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
+  assert.equal(typeof auxMod.focusInitialPromptOptimizationControl, "function", "LP-0513 必须导出 focusInitialPromptOptimizationControl");
+
+  const calls = [];
+  const mkBtn = (id, disabled) => ({
+    id,
+    disabled,
+    focus: () => calls.push(id),
+  });
+  // 模型控件可用时聚焦 #prompt-optimization-model
+  const docEnabled = {
+    getElementById: id => (id === "prompt-optimization-model" ? mkBtn(id, false) : id === "prompt-optimization-instance" ? mkBtn(id, false) : null),
+  };
+  assert.equal(auxMod.focusInitialPromptOptimizationControl(docEnabled), "prompt-optimization-model");
+  assert.deepEqual(calls, ["prompt-optimization-model"]);
+
+  // 模型控件禁用时回退聚焦 #prompt-optimization-instance
+  const calls2 = [];
+  const docDisabled = {
+    getElementById: id => ({
+      id,
+      disabled: id === "prompt-optimization-model",
+      focus: () => calls2.push(id),
+    }),
+  };
+  assert.equal(auxMod.focusInitialPromptOptimizationControl(docDisabled), "prompt-optimization-instance");
+  assert.deepEqual(calls2, ["prompt-optimization-instance"]);
+
+  // 确认 usePromptOptimizationDialogController 在首读/重试完成进入 ready && !loadingModels 时调用 focusInitialPromptOptimizationControl
+  const auxSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts"), "utf8");
+  assert.match(auxSrc, /focusInitialPromptOptimizationControl\(/, "usePromptOptimizationDialogController 必须在首读完成后自动聚焦模型或实例控件");
+});
+
+// LP-0544：旧用例搬自 scripts/harness-ui-state/14-skeleton-scheduled-redesign.case.mjs:2613
+test("[LP-0544] 提示词优化触发全分支：空输入/10万字拦截、model_required 分端处理、未确认安抚文案与后台会话失败前缀", async () => {
+  const auxMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
+  const catalogMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerCatalogController.ts");
+
+  // 1) 回执未确认（receipt.state !== "completed" 且无服务端 message）默认返回“未能确认提示词优化请求，原输入未改动”
+  const unconfirmedCtrl = catalogMod.createComposerCatalogController({
+    transport: {
+      requestJson: async () => ({}),
+      callJson: async () => ({ state: "unknown", result: {} }),
+    },
+  });
+  const unconfirmedRes = await unconfirmedCtrl.optimizePrompt({ input: "测试提示词", requestId: "req-unconfirmed" });
+  assert.equal(unconfirmedRes.status, "failed");
+  assert.equal(unconfirmedRes.message, "未能确认提示词优化请求，原输入未改动", "回执未确认必须携带「原输入未改动」安抚文案");
+
+  // 2) 后台会话失败必须加前缀“原会话提示词优化失败：”，前台失败不加前缀
+  assert.equal(typeof auxMod.formatPromptOptimizationFailureNotice, "function", "LP-0544 必须导出 formatPromptOptimizationFailureNotice");
+  assert.equal(
+    auxMod.formatPromptOptimizationFailureNotice("未能确认提示词优化请求，原输入未改动", { isForeground: true }),
+    "未能确认提示词优化请求，原输入未改动",
+  );
+  assert.equal(
+    auxMod.formatPromptOptimizationFailureNotice("未能确认提示词优化请求，原输入未改动", { isForeground: false }),
+    "原会话提示词优化失败：未能确认提示词优化请求，原输入未改动",
+  );
+  assert.equal(auxMod.formatPromptOptimizationFailureNotice("", { isForeground: false }), "原会话提示词优化失败：提示词优化失败，原输入未改动");
+
+  // 3) model_required 四端处理：PC/Windows 自动打开设置弹窗带底栏引导，手机/Android 弹 PC 端设置提示
+  const pcOpened = [];
+  const pcNotices = [];
+  assert.equal(
+    auxMod.handlePromptOptimizationModelRequired({
+      isAndroidContainer: false,
+      isMobileViewport: false,
+      readOnly: false,
+      settingsSupported: true,
+      onOpenSettings: s => pcOpened.push(s),
+      showNotice: (m, e) => pcNotices.push({ m, e }),
+    }),
+    true,
+  );
+  assert.deepEqual(pcOpened, ["请先选择提示词优化的会话实例和模型，保存后即可使用。"]);
+  assert.equal(pcNotices.length, 0);
+
+  const mobileNotices = [];
+  assert.equal(
+    auxMod.handlePromptOptimizationModelRequired({
+      isAndroidContainer: true,
+      isMobileViewport: true,
+      readOnly: false,
+      settingsSupported: true,
+      onOpenSettings: () => assert.fail("手机/Android 端不得自动弹出设置弹窗"),
+      showNotice: (m, e) => mobileNotices.push({ m, e }),
+    }),
+    false,
+  );
+  assert.deepEqual(mobileNotices, [{ m: "请先在 PC 端打开提示词优化设置选择会话实例和模型", e: true }]);
+
+  // 4) 确认 useWorkspaceRootAux 在优化失败提示处接入了 formatPromptOptimizationFailureNotice
+  const auxSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts"), "utf8");
+  assert.match(auxSrc, /formatPromptOptimizationFailureNotice\(/, "useWorkspaceRootAux 必须按前后台会话区分提示词优化失败前缀");
+});
+
+// LP-0835：旧实现 ref/assets/harness/ui/tooltip.js:5-160 & 旧用例 10-workspace-metrics-prosemirror.case.mjs:1470
+test("[LP-0835] 编辑区与底栏提示统一接入主题化 300ms Tooltip 并抑制原生 title，保留需求注释与异步状态更新", async () => {
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const server = await getComposerSsrServer();
+  const [auxMod, attMod, bannersMod, chipsMod, footerMod, menuMod, toolbarMod, uiMod] = await Promise.all([
+    server.ssrLoadModule("/src/workspace/conversation/ComposerAuxBars.tsx"),
+    server.ssrLoadModule("/src/workspace/conversation/ComposerAttachmentsBar.tsx"),
+    server.ssrLoadModule("/src/workspace/conversation/ComposerBanners.tsx"),
+    server.ssrLoadModule("/src/workspace/conversation/ComposerChipsBar.tsx"),
+    server.ssrLoadModule("/src/workspace/conversation/ComposerFooterBar.tsx"),
+    server.ssrLoadModule("/src/workspace/conversation/ComposerAutocompleteMenu.tsx"),
+    server.ssrLoadModule("/src/workspace/conversation/ComposerToolbarMenus.tsx"),
+    server.ssrLoadModule("/../../packages/elves-ui/src/primitives/Tooltip.tsx"),
+  ]);
+
+  assert.equal(uiMod.HOVER_POPUP_DELAY_MS, 300, "输入区 hover 气泡必须至少延迟 300ms 后显示");
+
+  // 1) 原需求注释与 6 份编辑区源码均接入 ComposerHoverTooltip（禁止裸露 HTML title）
+  const targetFiles = [
+    "ComposerAuxBars.tsx",
+    "ComposerAttachmentsBar.tsx",
+    "ComposerBanners.tsx",
+    "ComposerChipsBar.tsx",
+    "ComposerFooterBar.tsx",
+    "ComposerAutocompleteMenu.tsx",
+  ];
+  const sources = Object.fromEntries(
+    targetFiles.map(file => [file, readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation", file), "utf8")]),
+  );
+  for (const file of targetFiles) {
+    assert.match(sources[file], /import\s*\{[^}]*ComposerHoverTooltip[^}]*\}\s*from\s*"\.\/ComposerToolbarMenus"/, `${file} 必须导入 ComposerHoverTooltip`);
+    assert.match(sources[file], /<ComposerHoverTooltip\b/, `${file} 必须使用 ComposerHoverTooltip 包裹提示目标`);
+  }
+  assert.ok(
+    Object.values(sources).some(src =>
+      src.includes("用户要求 hover 信息跟随 Codex 配色；浏览器原生 title 无法应用网页主题，编辑区改用可访问的普通提示层。（LP-0835 按 6072e9be6 恢复）"),
+    ),
+    "LP-0835 必须恢复 ui/tooltip.js:6 原需求注释",
+  );
+
+  // 2) 各文件核心节点包裹校验（含异步 Fast 状态、附件/移除、新建分支与清除、引用/芯片、底栏额度/详情、Slash 技能）
+  assert.match(sources["ComposerAuxBars.tsx"], /<ComposerHoverTooltip[\s\S]*?data-role="prompt-optimize-btn"/, "提示词优化按钮必须包裹 ComposerHoverTooltip");
+  assert.match(
+    sources["ComposerAuxBars.tsx"],
+    /<ComposerHoverTooltip[\s\S]*?prompt-optimization-settings-status/,
+    "优化设置状态文案必须包裹 ComposerHoverTooltip",
+  );
+  assert.match(sources["ComposerAuxBars.tsx"], /<ComposerHoverTooltip[\s\S]*?data-role="composer-fast-toggle"/, "Fast 开关必须包裹 ComposerHoverTooltip");
+  assert.match(
+    sources["ComposerAttachmentsBar.tsx"],
+    /<ComposerHoverTooltip[\s\S]*?composer-video-preview-trigger/,
+    "视频附件预览必须包裹 ComposerHoverTooltip",
+  );
+  assert.match(
+    sources["ComposerAttachmentsBar.tsx"],
+    /<ComposerHoverTooltip[\s\S]*?composer-local-attachment-icon/,
+    "文件/文件夹附件图标必须包裹 ComposerHoverTooltip",
+  );
+  assert.match(sources["ComposerAttachmentsBar.tsx"], /<ComposerHoverTooltip[\s\S]*?<figcaption/, "附件标题 figcaption 必须包裹 ComposerHoverTooltip");
+  assert.match(sources["ComposerAttachmentsBar.tsx"], /<ComposerHoverTooltip[\s\S]*?composer-attachment-remove/, "附件移除按钮必须包裹 ComposerHoverTooltip");
+  assert.match(sources["ComposerBanners.tsx"], /<ComposerHoverTooltip[\s\S]*?data-role="clear-new-chat-project"/, "清除项目按钮必须包裹 ComposerHoverTooltip");
+  assert.match(sources["ComposerBanners.tsx"], /<ComposerHoverTooltip[\s\S]*?data-role="new-chat-git-branch"/, "Git 分支徽章必须包裹 ComposerHoverTooltip");
+  assert.match(
+    sources["ComposerChipsBar.tsx"],
+    /<ComposerHoverTooltip[\s\S]*?disabled=\{effectiveOpen\}[\s\S]*?quote-pill-main/,
+    "引用胶囊必须包裹 ComposerHoverTooltip 且预览展开时禁用悬停",
+  );
+  assert.match(sources["ComposerChipsBar.tsx"], /<ComposerHoverTooltip[\s\S]*?data-file-mention-path=/, "文件引用芯片必须包裹 ComposerHoverTooltip");
+  assert.match(sources["ComposerChipsBar.tsx"], /<ComposerHoverTooltip[\s\S]*?data-skill-name=/, "Skill 芯片必须包裹 ComposerHoverTooltip");
+  assert.match(sources["ComposerFooterBar.tsx"], /<ComposerHoverTooltip[\s\S]*?\{detailTitle\}/, "Token 统计详情标题必须包裹 ComposerHoverTooltip");
+  assert.match(sources["ComposerFooterBar.tsx"], /<ComposerHoverTooltip[\s\S]*?claude-usage-group-tab/, "额度分组 Tab 必须包裹 ComposerHoverTooltip");
+  assert.match(
+    sources["ComposerFooterBar.tsx"],
+    /<ComposerHoverTooltip[\s\S]*?data-role="quota-account-email"/,
+    "额度弹层账号邮箱必须包裹 ComposerHoverTooltip",
+  );
+  assert.match(
+    sources["ComposerFooterBar.tsx"],
+    /<ComposerHoverTooltip[\s\S]*?data-role="quota-email-toggle"/,
+    "额度弹层邮箱显隐按钮必须包裹 ComposerHoverTooltip",
+  );
+  assert.match(sources["ComposerFooterBar.tsx"], /<ComposerHoverTooltip[\s\S]*?claude-usage-subscription/, "额度弹层订阅徽章必须包裹 ComposerHoverTooltip");
+  assert.match(
+    sources["ComposerFooterBar.tsx"],
+    /<ComposerHoverTooltip[\s\S]*?<QuotaMetricBadge[\s\S]*?kind="consumed"/,
+    "额度已消耗指标必须包裹 ComposerHoverTooltip",
+  );
+  assert.match(
+    sources["ComposerFooterBar.tsx"],
+    /<ComposerHoverTooltip[\s\S]*?<QuotaMetricBadge[\s\S]*?kind="forecast"/,
+    "额度预测指标必须包裹 ComposerHoverTooltip",
+  );
+  assert.match(sources["ComposerFooterBar.tsx"], /<ComposerHoverTooltip[\s\S]*?claude-usage-reset/, "额度重置时间必须包裹 ComposerHoverTooltip");
+  assert.match(sources["ComposerAutocompleteMenu.tsx"], /<ComposerHoverTooltip[\s\S]*?skill-option/, "Slash 技能选项必须包裹 ComposerHoverTooltip");
+
+  // 3) 运行时原生 title 抑制与恢复（对应 10-workspace-metrics-prosemirror.case.mjs:1481-1514）
+  const attrs = new Map([["title", "本会话 Fast 已关闭，点击开启"]]);
+  const triggerEl = {
+    hasAttribute: k => attrs.has(k),
+    getAttribute: k => attrs.get(k) ?? null,
+    setAttribute: (k, v) => attrs.set(k, v),
+    removeAttribute: k => attrs.delete(k),
+  };
+  const savedFast = toolbarMod.suppressNativeTitleForTooltip(triggerEl);
+  assert.equal(savedFast, "本会话 Fast 已关闭，点击开启");
+  assert.equal(triggerEl.hasAttribute("title"), false, "悬停/等待期间不得保留原生 title");
+  toolbarMod.restoreNativeTitleForTooltip(triggerEl, "本会话 Fast 已开启，点击关闭");
+  assert.equal(triggerEl.getAttribute("title"), "本会话 Fast 已开启，点击关闭", "移出后恢复最新状态文案");
+
+  // 4) SSR 渲染健全性：Fast/附件/分支/引用/底栏/Slash 均正常渲染且不泄露非法结构
+  const fastOffHtml = renderToStaticMarkup(React.createElement(auxMod.FastModeToggle, { enabled: false, onToggle: () => {} }));
+  const fastOnHtml = renderToStaticMarkup(React.createElement(auxMod.FastModeToggle, { enabled: true, onToggle: () => {} }));
+  assert.ok(fastOffHtml.includes('title="本会话 Fast 已关闭，点击开启"'));
+  assert.ok(fastOnHtml.includes('title="本会话 Fast 已开启，点击关闭"'));
+  const attHtml = renderToStaticMarkup(
+    React.createElement(attMod.ComposerAttachmentsBar, {
+      attachments: [
+        { id: "v1", kind: "video", name: "demo.mp4", path: "demo.mp4" },
+        { id: "f1", kind: "file", name: "notes.txt", path: "docs/notes.txt" },
+      ],
+      onRemoveAttachment: () => {},
+      onPreviewVideo: () => {},
+    }),
+  );
+  assert.ok(attHtml.includes('title="预览视频 demo.mp4"'));
+  assert.ok(attHtml.includes("<figcaption") && attHtml.includes(">notes.txt</figcaption>"));
+  assert.ok(attHtml.includes('title="移除视频"'));
+  const branchHtml = renderToStaticMarkup(
+    React.createElement(bannersMod.NewChatCreationBar, {
+      projects: [{ id: "p1", name: "Proj" }],
+      selectedProjectId: "p1",
+      gitBranch: "main",
+      instances: [],
+      selectedInstanceId: "",
+      onProjectChange: () => {},
+    }),
+  );
+  assert.ok(branchHtml.includes('title="当前分支：main"'));
+  assert.ok(branchHtml.includes('title="不在项目中工作"'));
+  const chipsHtml = renderToStaticMarkup(
+    React.createElement(chipsMod.ComposerChipsBar, {
+      fileMentions: [{ path: "src/app.ts", isDir: false }],
+      skills: [{ name: "audit", path: "/skills/audit" }],
+      inlineQuotes: [],
+      quotes: [{ id: "q1", kind: "file", title: "app.ts", sourcePath: "src/app.ts", text: "code" }],
+      goalMode: false,
+      scheduledAtMs: null,
+      disabled: false,
+      hasProseMirror: false,
+    }),
+  );
+  assert.ok(chipsHtml.includes('title="src/app.ts"'));
+  assert.ok(chipsHtml.includes('title="audit"'));
+  const metricsHtml = renderToStaticMarkup(
+    React.createElement(footerMod.ComposerMetricsStrip, {
+      metrics: { source: "codex-rollout", tokensPerSecond: 12, turnTokens: 500, totalTokens: 1500 },
+    }),
+  );
+  assert.doesNotMatch(metricsHtml, /data-role="composer-metrics-trigger"[^>]*\stitle="/, "底栏 Token 统计入口保持仅点击触发、不写原生 title");
+  const slashHtml = renderToStaticMarkup(
+    React.createElement(menuMod.ComposerAutocompleteMenu, {
+      activeQuery: { trigger: "/", start: 0, end: 1, raw: "/", query: "" },
+      slashItems: [{ id: "s1", kind: "skill", name: "review", description: "代码审查技能" }],
+      activeIndex: 0,
+      onActiveIndexChange: () => {},
+      onSelectSlashItem: () => {},
+      onSelectFileMention: () => {},
+    }),
+  );
+  assert.ok(slashHtml.includes('title="代码审查技能"'));
+  const atHtml = renderToStaticMarkup(
+    React.createElement(menuMod.ComposerAutocompleteMenu, {
+      activeQuery: { trigger: "@", start: 0, end: 1, raw: "@", query: "" },
+      workspaceFiles: [{ path: "src/index.ts", isDir: false }],
+      activeIndex: 0,
+      onActiveIndexChange: () => {},
+      onSelectSlashItem: () => {},
+      onSelectFileMention: () => {},
+    }),
+  );
+  assert.doesNotMatch(atHtml, /file-mention-option[^>]*\stitle="/, "@ 文件补全选项继续禁止 hover title");
+});
+
+// LP-0146：旧用例搬自 scripts/harness-ui-state/12-instances-ui-components.case.mjs:877,899,920,946,1803（来源 C8 fix 6e065cf2f）
+test("[LP-0146] 任务清单滚轮/触摸边界交接（小数像素、行列页换算、越界后段交接、换会话停惯性、释放清理）与用量数字同/跨单位滚动", async () => {
+  const server = await getComposerSsrServer();
+  const scrollMod = await server.ssrLoadModule("/src/workspace/conversation/taskPlanScroll.ts");
+  const rollingMod = await server.ssrLoadModule("/src/workspace/conversation/RollingMetricNumber.tsx");
+
+  const runWithTaskPlanHarness = fn => {
+    class FakeNode {
+      constructor(parent = null) {
+        this.parentElement = parent;
+        this.isConnected = true;
+        this.open = true;
+        this.clientHeight = 120;
+        this.scrollHeight = 600;
+        this.top = 0;
+        this.listeners = new Map();
+        const classes = new Set();
+        this.classList = {
+          add: v => classes.add(v),
+          remove: v => classes.delete(v),
+          contains: v => classes.has(v),
+        };
+      }
+      get scrollTop() {
+        return this.top;
+      }
+      set scrollTop(v) {
+        this.top = Math.round(Math.max(0, Math.min(this.scrollHeight - this.clientHeight, v)));
+      }
+      addEventListener(name, cb) {
+        this.listeners.set(name, cb);
+      }
+      removeEventListener(name, cb) {
+        if (this.listeners.get(name) === cb) this.listeners.delete(name);
+      }
+      contains(node) {
+        for (; node; node = node.parentElement) if (node === this) return true;
+        return false;
+      }
+      closest() {
+        for (let node = this; node; node = node.parentElement) if (node.plan) return node;
+        return null;
+      }
+      getBoundingClientRect() {
+        return this.plan ? { top: 150, bottom: 270 } : { top: 0, bottom: 300 };
+      }
+    }
+    let now = 0;
+    let scope = 1;
+    let frameId = 0;
+    const root = new FakeNode();
+    const list = new FakeNode(new FakeNode(root));
+    const frames = new Map();
+    const deltas = [];
+    root.clientHeight = 300;
+    root.scrollHeight = 1800;
+    root.scrollTop = 500;
+    list.plan = true;
+    list.scrollTop = 160;
+    const windowObj = new FakeNode();
+    const documentObj = new FakeNode();
+    documentObj.hidden = false;
+    windowObj.getSelection = () => ({ isCollapsed: true });
+
+    const orig = {
+      perfNow: performance.now,
+      Element: globalThis.Element,
+      window: globalThis.window,
+      document: globalThis.document,
+      getComputedStyle: globalThis.getComputedStyle,
+      raf: globalThis.requestAnimationFrame,
+      caf: globalThis.cancelAnimationFrame,
+    };
+    performance.now = () => now;
+    globalThis.Element = FakeNode;
+    globalThis.window = windowObj;
+    globalThis.document = documentObj;
+    globalThis.getComputedStyle = node => ({ overflowY: node.overflow || "visible", lineHeight: "20px", fontSize: "14px" });
+    globalThis.requestAnimationFrame = cb => {
+      frames.set(++frameId, cb);
+      return frameId;
+    };
+    globalThis.cancelAnimationFrame = id => frames.delete(id);
+
+    const controller = scrollMod.mountTaskPlanScroll(root, {
+      getScope: () => String(scope),
+      onConversationScroll: delta => deltas.push(delta),
+    });
+    const wheel = (deltaY, options = {}) => {
+      const event = {
+        target: list,
+        deltaY,
+        deltaX: 0,
+        deltaMode: 0,
+        cancelable: true,
+        defaultPrevented: false,
+        preventDefault() {
+          this.defaultPrevented = true;
+        },
+        ...options,
+      };
+      root.listeners.get("wheel")?.(event);
+      return event;
+    };
+    const touch = (type, y, options = {}) => {
+      const event = {
+        target: list,
+        touches: type === "touchend" ? [] : [{ identifier: 1, clientX: 80, clientY: y }],
+        defaultPrevented: false,
+        ...options,
+      };
+      root.listeners.get(type)?.(event);
+      return event;
+    };
+    try {
+      fn({
+        root,
+        list,
+        window: windowObj,
+        document: documentObj,
+        frames,
+        deltas,
+        controller,
+        wheel,
+        touch,
+        advance: ms => (now += ms),
+        nextScope: () => ++scope,
+        frame() {
+          now += 16;
+          const pending = [...frames.values()];
+          frames.clear();
+          pending.forEach(cb => cb(now));
+        },
+        handled: event => scrollMod.taskPlanScrollHandled(event),
+        node: parent => new FakeNode(parent),
+      });
+    } finally {
+      controller.dispose();
+      performance.now = orig.perfNow;
+      globalThis.Element = orig.Element;
+      globalThis.window = orig.window;
+      globalThis.document = orig.document;
+      globalThis.getComputedStyle = orig.getComputedStyle;
+      globalThis.requestAnimationFrame = orig.raf;
+      globalThis.cancelAnimationFrame = orig.caf;
+    }
+  };
+
+  // 1) 原样搬运 12-instances-ui-components.case.mjs:877（9 asserts）
+  runWithTaskPlanHarness(h => {
+    h.list.scrollTop = 460;
+    assert.equal(h.wheel(80).defaultPrevented, true);
+    assert.equal(h.list.scrollTop, 480);
+    assert.equal(h.root.scrollTop, 560);
+    assert.deepEqual(h.deltas, [60]);
+    h.wheel(-40);
+    assert.equal(h.list.scrollTop, 480);
+    assert.equal(h.root.scrollTop, 520);
+    h.advance(251);
+    h.wheel(-40);
+    assert.equal(h.list.scrollTop, 440);
+    assert.equal(h.root.scrollTop, 520);
+    h.list.scrollTop = 460;
+    h.wheel(80);
+    h.nextScope();
+    h.wheel(-40);
+    assert.equal(h.list.scrollTop, 440, "新会话不能继承前次交给外层的状态");
+  });
+
+  // 2) 原样搬运 12-instances-ui-components.case.mjs:899（小数累计 + 行/页换算 + 修饰键/横向/不可取消/已阻止/其他可滚子控件放行）
+  runWithTaskPlanHarness(h => {
+    for (let i = 0; i < 4; i++) h.wheel(0.25);
+    assert.equal(h.list.scrollTop, 161, "不能把四次小数位移都舍入丢弃");
+    h.wheel(2, { deltaMode: 1 });
+    assert.equal(h.list.scrollTop, 201);
+    h.wheel(1, { deltaMode: 2 });
+    assert.equal(h.list.scrollTop, 321);
+    for (const options of [{ ctrlKey: true }, { metaKey: true }, { shiftKey: true }, { deltaX: 100 }, { cancelable: false }, { defaultPrevented: true }]) {
+      const before = h.list.scrollTop;
+      const event = h.wheel(40, options);
+      assert.equal(h.list.scrollTop, before);
+      assert.equal(h.handled(event), false);
+    }
+    const code = h.node(h.root);
+    code.overflow = "auto";
+    assert.equal(h.wheel(50, { target: code }).defaultPrevented, false);
+    assert.equal(h.root.scrollTop, 500);
+  });
+
+  // 3) 原样搬运 12-instances-ui-components.case.mjs:920（触摸越界仅交接后段 + 换会话中止惯性）
+  runWithTaskPlanHarness(h => {
+    h.touch("touchstart", 240);
+    h.advance(16);
+    const first = h.touch("touchmove", 200);
+    assert.equal(h.list.scrollTop, 200);
+    assert.equal(h.root.scrollTop, 500);
+    assert.equal(h.handled(first), true);
+    h.advance(16);
+    h.touch("touchmove", 100);
+    assert.equal(h.list.scrollTop, 250);
+    assert.equal(h.root.scrollTop, 550);
+    assert.deepEqual(h.deltas, [50]);
+    h.advance(16);
+    h.touch("touchmove", 120);
+    assert.equal(h.list.scrollTop, 250);
+    assert.equal(h.root.scrollTop, 530);
+    h.touch("touchend");
+    assert.equal(h.frames.size, 1);
+    h.nextScope();
+    h.frame();
+    assert.equal(h.frames.size, 0);
+    assert.equal(h.root.scrollTop, 530);
+  });
+
+  // 4) 原样搬运 12-instances-ui-components.case.mjs:946（正文起始滚动不被清单接管 + dispose 全量撤销监听）
+  runWithTaskPlanHarness(h => {
+    const event = h.wheel(40, { target: h.root });
+    assert.equal(event.defaultPrevented, false);
+    h.root.scrollTop += 40;
+    h.wheel(80);
+    assert.equal(h.list.scrollTop, 160);
+    assert.equal(h.root.scrollTop, 620);
+    h.controller.dispose();
+    assert.equal(h.root.classList.contains("task-plan-scroll-enabled"), false);
+    assert.equal(h.root.listeners.size, 0);
+    assert.equal(h.window.listeners.size, 0);
+    assert.equal(h.document.listeners.size, 0);
+  });
+
+  // 5) 原样搬运 12-instances-ui-components.case.mjs:1803（M -> B 跨单位整体过渡与 B 同单位逐位滚动）
+  const anims = [];
+  const makeSpan = () => {
+    const el = {
+      className: "",
+      textContent: "",
+      dataset: {},
+      children: [],
+      classList: { add: () => {}, remove: () => {} },
+      setAttribute: () => {},
+      append: (...nodes) => el.children.push(...nodes),
+      remove: () => {},
+      animate: (frames, opts) => {
+        const anim = { target: el, frames, opts, finished: new Promise(() => {}), cancel: () => {} };
+        anims.push(anim);
+        return anim;
+      },
+    };
+    return el;
+  };
+  const rollEnv = { document: { createElement: makeSpan }, matchMedia: () => ({ matches: false }) };
+  const rollState = {};
+  const node = rollingMod.syncRollingMetricNumber(rollState, "total", 999_900_000, protocolMetrics.composerMetricsCompact, rollEnv);
+  assert.equal(node.children[0].textContent, "999.9M");
+  const beforeCross = anims.length;
+  rollingMod.syncRollingMetricNumber(rollState, "total", 1_000_000_000, protocolMetrics.composerMetricsCompact, rollEnv);
+  assert.equal(node.children[0].textContent, "1B");
+  assert.equal(anims.length, beforeCross + 1, "M -> B 跨单位应触发整体过渡");
+  const beforeRoll = anims.length;
+  rollingMod.syncRollingMetricNumber(rollState, "total", 1_200_000_000, protocolMetrics.composerMetricsCompact, rollEnv);
+  assert.equal(node.children[0].textContent, "1.2B");
+  assert.ok(
+    anims.slice(beforeRoll).some(a => a.target.className === "composer-metric-track"),
+    "B 单位内变化应逐位滚动",
+  );
+});
+
+// LP-0264：旧用例原样搬自 scripts/harness-ui-state/02-attachments-fast-usage.case.mjs:5665
+// 「编辑底部额度变化时原地复用逐位数字滚动动效，切换实例/账号/模型分组不误滚且尊重减少动效」（完整 31 条断言，真 React 19 createRoot + ExternalQuotaBar + createInstanceQuotaController）
+test("[LP-0264] 编辑底部额度变化时原地复用逐位数字滚动动效，切换实例/账号/模型分组不误滚且尊重减少动效", async () => {
+  const React = (await import("react")).default;
+  const { flushSync } = await import("react-dom");
+  const { createRoot } = await import("react-dom/client");
+  const server = await getComposerSsrServer();
+  const footerMod = await server.ssrLoadModule("/src/workspace/conversation/ComposerFooterBar.tsx");
+  const auxMod = await server.ssrLoadModule("/src/workspace/useWorkspaceRootAux.ts");
+
+  const inSubtree = (node, root) => {
+    for (let cur = node; cur; cur = cur.parentNode) if (cur === root) return true;
+    return false;
+  };
+  const usageBarPercent = (trigger, label) => {
+    const row = trigger?.children.find(r => r.children[0]?.textContent === label);
+    return row ? row.children[1]?.textContent : "";
+  };
+  const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+
+  const savedGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    matchMedia: globalThis.matchMedia,
+    HTMLElement: globalThis.HTMLElement,
+    HTMLButtonElement: globalThis.HTMLButtonElement,
+    HTMLIFrameElement: globalThis.HTMLIFrameElement,
+    Element: globalThis.Element,
+    Node: globalThis.Node,
+  };
+
+  function createQuotaDomHarness({ reducedMotion = false, backend = "claude", instance = "claude:wsl:a", selectedModel = "" } = {}) {
+    class FakeNode {}
+    class FakeElement extends FakeNode {}
+    class FakeHTMLElement extends FakeElement {}
+    class FakeHTMLButtonElement extends FakeHTMLElement {}
+    class FakeHTMLIFrameElement extends FakeHTMLElement {}
+    const animations = [];
+    const doc = {
+      nodeType: 9,
+      ownerDocument: null,
+      addEventListener() {},
+      removeEventListener() {},
+      documentElement: null,
+      body: null,
+      activeElement: null,
+      createElement(tag) {
+        const upper = String(tag).toUpperCase();
+        const el = upper === "BUTTON" ? new FakeHTMLButtonElement() : new FakeHTMLElement();
+        Object.assign(el, {
+          nodeType: 1,
+          tagName: upper,
+          nodeName: upper,
+          ownerDocument: doc,
+          parentNode: null,
+          childNodes: [],
+          style: {},
+          dataset: {},
+          className: "",
+          attributes: new Map(),
+        });
+        Object.defineProperties(el, {
+          children: { get: () => el.childNodes.filter(c => c.nodeType === 1) },
+          firstChild: { get: () => el.childNodes[0] ?? null },
+          lastChild: { get: () => el.childNodes[el.childNodes.length - 1] ?? null },
+          nextSibling: {
+            get: () => {
+              if (!el.parentNode) return null;
+              const idx = el.parentNode.childNodes.indexOf(el);
+              return idx >= 0 ? (el.parentNode.childNodes[idx + 1] ?? null) : null;
+            },
+          },
+          textContent: {
+            get: () => el.childNodes.map(c => c.textContent).join(""),
+            set: v => {
+              for (const c of el.childNodes) c.parentNode = null;
+              el.childNodes = v === "" || v == null ? [] : [doc.createTextNode(String(v))];
+              for (const c of el.childNodes) c.parentNode = el;
+            },
+          },
+        });
+        el.classList = {
+          add(...cls) {
+            const set = new Set(
+              String(el.className || "")
+                .split(/\s+/)
+                .filter(Boolean),
+            );
+            for (const c of cls) if (c) set.add(c);
+            el.className = [...set].join(" ");
+          },
+          remove(...cls) {
+            const drop = new Set(cls);
+            el.className = String(el.className || "")
+              .split(/\s+/)
+              .filter(c => c && !drop.has(c))
+              .join(" ");
+          },
+          contains: c =>
+            String(el.className || "")
+              .split(/\s+/)
+              .includes(c),
+        };
+        el.setAttribute = (k, v) => {
+          el.attributes.set(k, String(v));
+          if (k === "class") el.className = String(v);
+        };
+        el.getAttribute = k => el.attributes.get(k) ?? null;
+        el.removeAttribute = k => el.attributes.delete(k);
+        el.hasAttribute = k => el.attributes.has(k);
+        el.addEventListener = () => {};
+        el.removeEventListener = () => {};
+        el.appendChild = child => {
+          if (child.parentNode) child.parentNode.removeChild(child);
+          child.parentNode = el;
+          el.childNodes.push(child);
+          return child;
+        };
+        el.insertBefore = (child, before) => {
+          if (!before) return el.appendChild(child);
+          if (child.parentNode) child.parentNode.removeChild(child);
+          const idx = el.childNodes.indexOf(before);
+          child.parentNode = el;
+          if (idx < 0) el.childNodes.push(child);
+          else el.childNodes.splice(idx, 0, child);
+          return child;
+        };
+        el.removeChild = child => {
+          const idx = el.childNodes.indexOf(child);
+          if (idx >= 0) el.childNodes.splice(idx, 1);
+          child.parentNode = null;
+          return child;
+        };
+        el.append = (...nodes) => {
+          for (const n of nodes) el.appendChild(typeof n === "string" ? doc.createTextNode(n) : n);
+        };
+        el.remove = () => {
+          if (el.parentNode) el.parentNode.removeChild(el);
+        };
+        el.animate = (frames, opts) => {
+          const anim = {
+            target: el,
+            frames,
+            opts,
+            cancelled: false,
+            finished: new Promise(() => {}),
+            cancel() {
+              this.cancelled = true;
+            },
+          };
+          animations.push(anim);
+          return anim;
+        };
+        return el;
+      },
+      createTextNode(text) {
+        const node = new FakeNode();
+        node.nodeType = 3;
+        node.nodeName = "#text";
+        node.ownerDocument = doc;
+        node.parentNode = null;
+        node._value = String(text);
+        Object.defineProperties(node, {
+          nodeValue: {
+            get: () => node._value,
+            set: v => {
+              node._value = String(v);
+            },
+          },
+          textContent: {
+            get: () => node._value,
+            set: v => {
+              node._value = String(v);
+            },
+          },
+        });
+        return node;
+      },
+      createElementNS: (_ns, tag) => doc.createElement(tag),
+    };
+    doc.documentElement = doc.createElement("html");
+    doc.body = doc.createElement("body");
+    doc.defaultView = {
+      document: doc,
+      matchMedia: () => ({ matches: reducedMotion }),
+      addEventListener() {},
+      removeEventListener() {},
+      navigator: { userAgent: "" },
+      HTMLElement: FakeHTMLElement,
+      HTMLButtonElement: FakeHTMLButtonElement,
+      HTMLIFrameElement: FakeHTMLIFrameElement,
+      Element: FakeElement,
+      Node: FakeNode,
+    };
+    globalThis.window = doc.defaultView;
+    globalThis.document = doc;
+    globalThis.matchMedia = doc.defaultView.matchMedia;
+    globalThis.HTMLElement = FakeHTMLElement;
+    globalThis.HTMLButtonElement = FakeHTMLButtonElement;
+    globalThis.HTMLIFrameElement = FakeHTMLIFrameElement;
+    globalThis.Element = FakeElement;
+    globalThis.Node = FakeNode;
+
+    let nowMs = Date.parse("2026-12-10T10:00:00Z");
+    const requests = [];
+    const container = doc.createElement("div");
+    const root = createRoot(container);
+    let latestSummary = null;
+    const h = {
+      backend,
+      instance,
+      selectedModel,
+      animations,
+      requests,
+      now: () => nowMs,
+      advance: ms => {
+        nowMs += ms;
+      },
+      get trigger() {
+        return container.children[0] ?? null;
+      },
+      render() {
+        flushSync(() => {
+          root.render(React.createElement(footerMod.ExternalQuotaBar, { quota: latestSummary, selectedModelId: h.selectedModel }));
+        });
+      },
+      usage: (used5, used7 = 52) => ({
+        source: "claude-native-usage",
+        observedAtMs: nowMs,
+        subscriptionType: "max",
+        fiveHour: { usedPercentage: used5, resetsAt: new Date(nowMs + 3_600_000).toISOString() },
+        sevenDay: { usedPercentage: used7, resetsAt: new Date(nowMs + 86_400_000).toISOString() },
+      }),
+      syncClaudeUsage() {
+        ctrl.sync({
+          authScope: "auth-1",
+          authenticated: true,
+          connected: true,
+          activeBackend: h.backend,
+          activeInstanceId: h.instance,
+          creating: false,
+          selectedThreadId: "t-1",
+          capabilities: { claudeSubscriptionUsage: true, antigravityUsage: true },
+        });
+        h.render();
+      },
+      dispose() {
+        ctrl.dispose();
+        flushSync(() => root.unmount());
+      },
+    };
+    const ctrl = auxMod.createInstanceQuotaController({
+      now: () => nowMs,
+      setTimer: () => 1,
+      clearTimer: () => {},
+      isDocumentHidden: () => false,
+      requestQuota: req => new Promise((resolve, reject) => requests.push({ req, resolve, reject })),
+      onChange: summary => {
+        latestSummary = summary;
+        h.render();
+      },
+    });
+    return h;
+  }
+
+  try {
+    // 1) Claude 底栏：首显无动画 -> 下降原地复用并向下滚 -> 2位升3位向上滚 -> 换号取消旧动画不误滚 -> 换实例不误滚且后续刷新正常滚
+    const h = createQuotaDomHarness();
+    try {
+      h.syncClaudeUsage();
+      h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-1", usage: h.usage(24) });
+      await flush();
+      assert.equal(usageBarPercent(h.trigger, "5h"), "76%");
+      assert.equal(usageBarPercent(h.trigger, "7d"), "48%");
+      assert.equal(h.animations.length, 0, "首次显示底栏额度不触发滚动动画");
+      const row5h = h.trigger.children[0];
+      const row7d = h.trigger.children[1];
+      const percent5h = row5h.children[1];
+      const number5h = percent5h.children[0];
+
+      // 同实例剩余额度下降（76% -> 70%）：原地复用节点并向下滚动，未变化的 7d 不动画
+      h.advance(61_000);
+      h.syncClaudeUsage();
+      h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-1", usage: h.usage(30) });
+      await flush();
+      assert.equal(usageBarPercent(h.trigger, "5h"), "70%");
+      assert.equal(usageBarPercent(h.trigger, "7d"), "48%");
+      assert.equal(h.trigger.children[0], row5h, "常规数值更新必须原地复用窗口节点避免动画轨道闪断");
+      assert.equal(h.trigger.children[1], row7d);
+      assert.equal(row5h.children[1], percent5h);
+      assert.equal(percent5h.children[0], number5h);
+      const downTracks = h.animations.filter(a => a.target.className === "composer-metric-track" && inSubtree(a.target, percent5h));
+      assert.ok(downTracks.length > 0, "剩余比例下降应触发逐位滚动");
+      assert.ok(
+        downTracks.every(a => a.frames[1].transform === "translateY(0em)" && a.frames[0].transform !== "translateY(0em)"),
+        "剩余比例下降时向下滚动",
+      );
+      assert.equal(h.animations.filter(a => inSubtree(a.target, row7d)).length, 0, "未变化的 7d 不应触发滚动");
+
+      // 窗口重置剩余比例增大（70% -> 100%，2 位升 3 位）：原地向上滚动并取消旧动画
+      const beforeUp = h.animations.length;
+      h.advance(61_000);
+      h.syncClaudeUsage();
+      h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-1", usage: h.usage(0) });
+      await flush();
+      assert.equal(usageBarPercent(h.trigger, "5h"), "100%");
+      assert.equal(h.trigger.children[0], row5h);
+      const upTracks = h.animations.slice(beforeUp).filter(a => a.target.className === "composer-metric-track" && inSubtree(a.target, percent5h));
+      assert.ok(upTracks.length > 0, "剩余比例上升应触发逐位滚动");
+      assert.ok(
+        upTracks.every(a => a.frames[0].transform === "translateY(0em)"),
+        "剩余比例增大时向上滚动",
+      );
+
+      // 切换账号时释放旧动画，不从旧账号数值滚到新账号数值
+      const activeBeforeSwitch = h.animations.slice(beforeUp);
+      const beforeAccountSwitch = h.animations.length;
+      h.advance(61_000);
+      h.syncClaudeUsage();
+      h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-2", usage: h.usage(65) });
+      await flush();
+      assert.equal(usageBarPercent(h.trigger, "5h"), "35%");
+      assert.ok(
+        activeBeforeSwitch.every(a => a.cancelled),
+        "切换账号应立即取消旧动画",
+      );
+      assert.equal(h.animations.length, beforeAccountSwitch, "切换账号首帧直接展示，不跨账号误滚动");
+
+      // 切换实例时即使目标实例缓存与当前签名相同，也须释放旧动画并在切入后继续支持后续滚动
+      const beforeInstanceSwitch = h.animations.length;
+      h.instance = "claude:wsl:b";
+      h.syncClaudeUsage();
+      h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-b", usage: h.usage(65) });
+      await flush();
+      assert.equal(usageBarPercent(h.trigger, "5h"), "35%");
+      assert.equal(h.animations.length, beforeInstanceSwitch, "切换实例首帧不误滚动");
+      h.advance(61_000);
+      h.syncClaudeUsage();
+      h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-b", usage: h.usage(70) });
+      await flush();
+      assert.equal(usageBarPercent(h.trigger, "5h"), "30%");
+      assert.ok(
+        h.animations.slice(beforeInstanceSwitch).some(a => a.target.className === "composer-metric-track" && inSubtree(a.target, h.trigger)),
+        "切换实例后同实例再次刷新必须正常滚动",
+      );
+    } finally {
+      h.dispose();
+    }
+
+    // 2) Antigravity 切换模型分组时不跨分组误滚动，同分组刷新正常滚动
+    const agy = createQuotaDomHarness({ backend: "antigravity", instance: "antigravity:local", selectedModel: "gemini-2.5-pro" });
+    try {
+      const agyUsage = (geminiUsed, thirdPartyUsed) => ({
+        source: "antigravity-native-usage",
+        observedAtMs: agy.now(),
+        subscriptionType: "Google AI Pro",
+        groups: [
+          {
+            id: "gemini",
+            label: "Gemini",
+            observedAtMs: agy.now(),
+            fiveHour: { usedPercentage: geminiUsed, resetsAt: agy.now() + 3_600_000 },
+            sevenDay: { usedPercentage: 20, resetsAt: agy.now() + 86_400_000 },
+          },
+          {
+            id: "thirdParty",
+            label: "Claude · GPT",
+            observedAtMs: agy.now(),
+            fiveHour: { usedPercentage: thirdPartyUsed, resetsAt: agy.now() + 3_600_000 },
+            sevenDay: { usedPercentage: 40, resetsAt: agy.now() + 86_400_000 },
+          },
+        ],
+      });
+      agy.syncClaudeUsage();
+      agy.requests.at(-1).resolve({
+        ok: true,
+        backend: "antigravity",
+        instanceId: agy.instance,
+        accountScope: "agy-1",
+        usage: agyUsage(10, 60),
+      });
+      await flush();
+      assert.equal(usageBarPercent(agy.trigger, "5h"), "90%");
+      assert.equal(agy.animations.length, 0);
+      agy.selectedModel = "claude-sonnet-4-6";
+      agy.syncClaudeUsage();
+      assert.equal(usageBarPercent(agy.trigger, "5h"), "40%");
+      assert.equal(agy.animations.length, 0, "AGY 切换模型分组不得跨分组误滚动");
+      agy.advance(61_000);
+      agy.syncClaudeUsage();
+      agy.requests.at(-1).resolve({
+        ok: true,
+        backend: "antigravity",
+        instanceId: agy.instance,
+        accountScope: "agy-1",
+        usage: agyUsage(10, 65),
+      });
+      await flush();
+      assert.equal(usageBarPercent(agy.trigger, "5h"), "35%");
+      assert.ok(
+        agy.animations.some(a => a.target.className === "composer-metric-track" && inSubtree(a.target, agy.trigger)),
+        "AGY 同模型分组内刷新应触发逐位滚动",
+      );
+    } finally {
+      agy.dispose();
+    }
+
+    // 3) 减少动态效果时底栏直接更新不触发动画
+    const reduced = createQuotaDomHarness({ reducedMotion: true });
+    try {
+      reduced.syncClaudeUsage();
+      reduced.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: reduced.instance, usage: reduced.usage(24) });
+      await flush();
+      reduced.advance(61_000);
+      reduced.syncClaudeUsage();
+      reduced.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: reduced.instance, usage: reduced.usage(30) });
+      await flush();
+      assert.equal(usageBarPercent(reduced.trigger, "5h"), "70%");
+      assert.equal(reduced.animations.length, 0, "减少动态效果时底栏额度不启动动画");
+    } finally {
+      reduced.dispose();
+    }
+    await flush();
+  } finally {
+    for (const [k, v] of Object.entries(savedGlobals)) {
+      if (v === undefined) delete globalThis[k];
+      else globalThis[k] = v;
+    }
+  }
+});
+
+/* ---------- 17. LPK-root-approval-p0-01 行为恢复测试（LP-0065 / LP-0078 / LP-0175 / LP-0526 / LP-0528） ---------- */
+
+async function createP0ApprovalFixture({
+  threadId = "main",
+  backend = "codex",
+  deviceId = "device-a",
+  active = true,
+  online = true,
+  readOnly = false,
+  queuedMessages = [{ id: "queued-a", text: "原队列正文" }],
+  storageMap = new Map(),
+  onRequest = null,
+} = {}) {
+  const { createApprovalController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/approvalController.ts");
+  const { createReceiptStore, createThreadLiveStore, useSessionStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/index.ts");
+  const storage = {
+    getItem: key => (storageMap.has(key) ? storageMap.get(key) : null),
+    setItem: (key, val) => storageMap.set(key, String(val)),
+    removeItem: key => storageMap.delete(key),
+  };
+  const receiptStore = createReceiptStore({ storage, scope: `scope:${deviceId}` });
+  const liveStore = createThreadLiveStore();
+  const sessionStore = useSessionStore;
+  sessionStore.setState({
+    authenticated: true,
+    connected: online,
+    readOnly,
+    deviceId,
+    selectedThreadId: threadId,
+  });
+  liveStore.getState().ingestThreadMeta(threadId, {
+    id: threadId,
+    backend,
+    status: active ? "running" : "idle",
+    queuedMessages,
+  });
+  liveStore.getState().ingestQueueSnapshot(threadId, { messages: queuedMessages, authoritative: true });
+  const calls = [];
+  const notices = [];
+  const reloads = [];
+  const scheduleReloads = [];
+  let seq = 0;
+  let threadActive = active;
+  let currentDeviceId = deviceId;
+  let selectedId = threadId;
+  let isOnline = online;
+  let isReadOnly = readOnly;
+  let recoveryGen = 1;
+  let confirmImpl = async () => true;
+  const retiredIds = new Set();
+  const transport = {
+    randomId: () => `rec-${++seq}`,
+    requestJson: async (reqPath, body, opts = {}) => {
+      const entry = { path: reqPath, body, idempotencyKey: opts?.idempotencyKey };
+      calls.push(entry);
+      if (onRequest) return onRequest(entry, calls.length - 1);
+      return { requestId: opts?.idempotencyKey || `rec-${seq}`, state: "completed", result: { ok: true, threadId } };
+    },
+  };
+  const controller = createApprovalController({
+    transport,
+    receiptStore,
+    threadLiveStore: liveStore,
+    sessionStore,
+    storage,
+    queueHooks: {
+      onNotice: (msg, err) => notices.push({ message: msg, error: Boolean(err) }),
+      onReloadThread: async tid => {
+        reloads.push(tid);
+      },
+      onScheduleReload: tid => {
+        scheduleReloads.push(tid);
+      },
+      isThreadActive: () => threadActive,
+      isThreadRetired: tid => retiredIds.has(tid),
+      getDeviceId: () => currentDeviceId,
+      getRecoveryScope: () => `scope:${currentDeviceId}`,
+      getRecoveryGeneration: () => recoveryGen,
+      getSelectedThreadId: () => selectedId,
+      isBackendOnline: () => isOnline,
+      isThreadReadOnly: () => isReadOnly,
+      confirmAction: (title, body, label, danger, kind) => confirmImpl(title, body, label, danger, kind),
+    },
+  });
+  return {
+    controller,
+    receiptStore,
+    liveStore,
+    sessionStore,
+    storage,
+    storageMap,
+    calls,
+    notices,
+    reloads,
+    scheduleReloads,
+    retiredIds,
+    setActive: v => {
+      threadActive = v;
+      liveStore.getState().ingestThreadMeta(threadId, { status: v ? "running" : "idle" });
+    },
+    setDeviceId: v => {
+      currentDeviceId = v;
+      sessionStore.setState({ deviceId: v });
+    },
+    setSelectedId: v => {
+      selectedId = v;
+      sessionStore.setState({ selectedThreadId: v });
+    },
+    setOnline: v => {
+      isOnline = v;
+      sessionStore.setState({ connected: v });
+    },
+    setReadOnly: v => {
+      isReadOnly = v;
+      sessionStore.setState({ readOnly: v });
+    },
+    bumpGeneration: () => {
+      recoveryGen += 1;
+    },
+    setConfirm: fn => {
+      confirmImpl = fn;
+    },
+    setOnRequest: fn => {
+      onRequest = fn;
+    },
+  };
+}
+
+test("[LP-0065] 队列回执核对校验 messageId/旧快照/空闲补刷、排队压缩不伪造正文、引导确认防消失与 404/409/持久化恢复（旧用例 06-sidebar:5048-6126）", async () => {
+  // 1) C2-0588: 详情错误已进入延迟队列后再删除会话，必须丢弃旧错误不覆盖删除成功提示
+  {
+    const { createReceiptStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/index.ts");
+    const store = createReceiptStore();
+    store.getState().pushDeferredError("main", { turnId: "err-main", threadId: "main", message: "Codex 操作失败：thread not loaded: main" });
+    assert.equal(typeof store.getState().discardDeferredErrorsForThread, "function", "receiptStore 须提供 discardDeferredErrorsForThread");
+    assert.equal(typeof store.getState().consumeDeferredErrorsForThread, "function", "receiptStore 须提供 consumeDeferredErrorsForThread");
+    const dropped = store.getState().discardDeferredErrorsForThread("main");
+    assert.equal(dropped, 1, "删除会话后应丢弃该会话已入队的延迟错误");
+    assert.deepEqual(store.getState().consumeDeferredErrorsForThread("main", "main"), []);
+
+    store.getState().pushDeferredError("main", { turnId: "err-live", threadId: "main", message: "Codex 操作失败：thread not loaded: main" });
+    const kept = store.getState().consumeDeferredErrorsForThread("main", "main", { isRetired: () => false });
+    assert.equal(kept.length, 1);
+    assert.equal(kept[0].message, "Codex 操作失败：thread not loaded: main");
+  }
+
+  // 2) C2-0589: pauseQueued / resumeQueued 回执核对校验 messageId、兼容旧快照、空闲补刷、404 不误判引导成功、人工解锁代次校验、失败刷新队列跳过 401/notSubmitted
+  {
+    // 2a) pauseQueued 回执带 messageId 成功核对
+    const f1 = await createP0ApprovalFixture({
+      onRequest: entry => {
+        if (entry.path === "/api/action/pauseQueued") throw Object.assign(new Error("网络中断"), { code: 0 });
+        return {
+          requestId: entry.path.split("/").pop(),
+          state: "completed",
+          result: {
+            ok: true,
+            threadId: "main",
+            messageId: "queued-a",
+            queueEpoch: "current",
+            queueRevision: 2,
+            queuedMessages: [{ id: "queued-a", text: "原队列正文", manualPaused: true, pausedReason: "已暂停自动发送，点击重试恢复" }],
+          },
+        };
+      },
+    });
+    await f1.controller.pauseQueuedMessage("main", "main", "queued-a");
+    assert.equal(f1.receiptStore.getState().owners.main?.pending?.action, "pauseQueued", "网络中断后 pauseQueued 须保留持久化 pending");
+    await f1.controller.recoverPendingActions();
+    assert.equal(f1.receiptStore.getState().owners.main?.pending, null, "messageId 匹配的 pauseQueued 回执核对后须清除 pending");
+    assert.equal(f1.liveStore.getState().byThreadId.main?.queue.messages[0]?.manualPaused, true);
+
+    // 2b) resumeQueued 兼容无 messageId 但含 queuedMessages 快照的旧回执，且空闲态触发 onScheduleReload
+    const f2 = await createP0ApprovalFixture({
+      active: false,
+      queuedMessages: [{ id: "queued-a", text: "原队列正文", manualPaused: true }],
+      onRequest: entry => {
+        if (entry.path === "/api/action/resumeQueued") throw Object.assign(new Error("网络中断"), { code: 0 });
+        return {
+          requestId: entry.path.split("/").pop(),
+          state: "completed",
+          result: {
+            ok: true,
+            threadId: "main",
+            queueEpoch: "current",
+            queueRevision: 3,
+            queuedMessages: [{ id: "queued-a", text: "原队列正文", manualPaused: false, pausedReason: null }],
+          },
+        };
+      },
+    });
+    await f2.controller.resumeQueuedMessage("main", "main", "queued-a");
+    await f2.controller.recoverPendingActions();
+    assert.equal(f2.receiptStore.getState().owners.main?.pending, null, "兼容无 messageId 但含队列快照的旧版 resumeQueued 回执不得死锁");
+    assert.ok(f2.scheduleReloads.includes("main"), "空闲态回执恢复 resumeQueued 应触发 onScheduleReload");
+
+    // 2c) messageId 显式不匹配必须拒绝放行并保留 pending
+    const f3 = await createP0ApprovalFixture({
+      onRequest: entry => {
+        if (entry.path === "/api/action/pauseQueued") throw Object.assign(new Error("网络中断"), { code: 0 });
+        return {
+          requestId: entry.path.split("/").pop(),
+          state: "completed",
+          result: { ok: true, threadId: "main", messageId: "other-msg", queueEpoch: "current", queueRevision: 2, queuedMessages: [] },
+        };
+      },
+    });
+    await f3.controller.pauseQueuedMessage("main", "main", "queued-a");
+    await f3.controller.recoverPendingActions();
+    assert.equal(f3.receiptStore.getState().owners.main?.pending?.action, "pauseQueued", "messageId 不匹配必须拒绝放行");
+
+    // 2d) Antigravity / Claude 下 pauseQueued 查回执 404 不得误走 steerQueued 历史确认，置 receiptMissing=true 且开放人工确认（确认期间换代次拒绝误解锁）
+    const f4 = await createP0ApprovalFixture({
+      threadId: "antigravity-thread-1",
+      backend: "antigravity",
+      onRequest: entry => {
+        if (entry.path === "/api/action/pauseQueued") throw Object.assign(new Error("网络中断"), { code: 0 });
+        if (entry.path.startsWith("/api/receipts/")) throw Object.assign(new Error("not found"), { code: 404 });
+        return { ok: true, threadId: "antigravity-thread-1", queuedMessages: [] };
+      },
+    });
+    await f4.controller.pauseQueuedMessage("main", "antigravity-thread-1", "queued-a");
+    await f4.controller.recoverPendingActions();
+    assert.equal(f4.receiptStore.getState().owners.main?.confirmedMessages.length ?? 0, 0, "pauseQueued 遇 404 不得误判为引导成功");
+    assert.equal(f4.receiptStore.getState().owners.main?.pending?.receiptMissing, true, "pauseQueued 404 须标记 receiptMissing=true");
+    assert.equal(f4.calls.length, 2, "非 steerQueued 遇 404 不应再发 /api/read/queue 或 /api/read/history");
+
+    const confirmTitles = [];
+    f4.setConfirm(async title => {
+      confirmTitles.push(title);
+      return true;
+    });
+    assert.equal(typeof f4.controller.manualUnlockPendingQueueReceipt, "function", "approvalController 须提供 manualUnlockPendingQueueReceipt");
+    const unlocked = await f4.controller.manualUnlockPendingQueueReceipt("main");
+    assert.equal(unlocked, true);
+    assert.equal(confirmTitles[0], "解除队列操作锁定");
+    assert.equal(f4.receiptStore.getState().owners.main?.pending, null);
+    assert.ok(
+      f4.calls.some(c => c.path === "/api/read/queue"),
+      "人工确认解锁队列回执后应刷新队列同步服务端状态",
+    );
+
+    // 2e) 确认弹窗期间切换授权代次拒绝误解锁
+    const f5 = await createP0ApprovalFixture();
+    f5.receiptStore.getState().setPending("main", {
+      clientMessageId: "corrupted-rec",
+      receiptId: "corrupted-rec",
+      action: "resumeQueued",
+      threadId: "main",
+      messageId: "queued-a",
+      deviceId: "device-a",
+      invalid: true,
+      state: "unknown",
+    });
+    f5.setConfirm(async () => {
+      f5.bumpGeneration();
+      return true;
+    });
+    const blockedUnlock = await f5.controller.manualUnlockPendingQueueReceipt("main");
+    assert.equal(blockedUnlock, false, "确认弹窗期间切换授权代次不得误清 pending");
+    assert.ok(f5.receiptStore.getState().owners.main?.pending);
+    assert.equal(f5.calls.length, 0);
+
+    // 2f) resumeQueued 直接 409 或回执核对 failed 自动刷新队列；401/断连与 notSubmitted 不得误刷队列
+    const f6 = await createP0ApprovalFixture({
+      onRequest: entry => {
+        if (entry.path === "/api/action/resumeQueued") throw Object.assign(new Error("该消息因异常或重启已暂停"), { code: 409 });
+        return { ok: true, threadId: "main", queuedMessages: [{ id: "queued-a", text: "原队列正文", paused: true }] };
+      },
+    });
+    await f6.controller.resumeQueuedMessage("main", "main", "queued-a");
+    assert.equal(f6.receiptStore.getState().owners.main?.pending, null);
+    assert.ok(
+      f6.calls.some(c => c.path === "/api/read/queue"),
+      "resumeQueued 直接 409 失败后必须刷新队列",
+    );
+
+    const f8 = await createP0ApprovalFixture({
+      onRequest: () => {
+        throw Object.assign(new Error("登录已失效"), { code: 401 });
+      },
+    });
+    await f8.controller.resumeQueuedMessage("main", "main", "queued-a");
+    assert.equal(f8.calls.filter(c => c.path === "/api/read/queue").length, 0, "401 不得误触发 reloadQueue");
+
+    const f9 = await createP0ApprovalFixture({
+      onRequest: () => {
+        throw Object.assign(new Error("会话正在删除"), { code: 409, notSubmitted: true });
+      },
+    });
+    await f9.controller.pauseQueuedMessage("main", "main", "queued-a");
+    assert.equal(f9.calls.filter(c => c.path === "/api/read/queue").length, 0, "notSubmitted 本地拦截不得误触发 reloadQueue");
+  }
+
+  // 3) C2-0590: 排队压缩仅在空闲时重试，成功回执绝不伪造用户正文
+  {
+    const fc = await createP0ApprovalFixture({
+      active: true,
+      queuedMessages: [{ id: "queued-compact", action: "compact", text: "压缩上下文" }],
+      onRequest: () => ({
+        requestId: "rec-1",
+        state: "completed",
+        result: { ok: true, threadId: "main", queueEpoch: "current", queueRevision: 2, queuedMessages: [] },
+      }),
+    });
+    await fc.controller.steerQueuedMessage("main", "main", "queued-compact");
+    assert.equal(fc.calls.length, 0, "繁忙期间排队压缩不得发出引导请求");
+    fc.setActive(false);
+    await fc.controller.steerQueuedMessage("main", "main", "queued-compact");
+    assert.equal(fc.calls.length, 1, "空闲态排队压缩应正常执行");
+    assert.equal(fc.receiptStore.getState().owners.main?.confirmedMessages.length ?? 0, 0, "排队压缩成功回执绝不伪造用户正文");
+    assert.equal(fc.liveStore.getState().byThreadId.main?.queue.messages.length, 0);
+  }
+
+  // 4) C2-0592/0593/0594/0596: 引导确认前不展示正文、原生按身份接替不凭同文误判、历史空档不移除、跨线程不串显
+  {
+    const { createReceiptStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/index.ts");
+    const store = createReceiptStore();
+    // 确认前（sending）绝不录入正文
+    assert.equal(store.getState().recordConfirmedMessage("main", { clientMessageId: "c-steer", threadId: "main", status: "sending", text: "补充正文" }), false);
+    assert.equal(store.getState().reconcileOwnerTurns("main", [], { threadId: "main" }).turns.length, 0);
+
+    // 确认后展示 1 份，且空历史与同文不同 clientId 初始问题不会移除或误匹配
+    assert.equal(
+      store
+        .getState()
+        .recordConfirmedMessage("main", { clientMessageId: "restored-client", messageId: "queued-a", threadId: "main", status: "confirmed", text: "补充正文" }),
+      true,
+    );
+    const sameTextInitial = [
+      {
+        id: "active-turn",
+        status: "inProgress",
+        items: [{ id: "original", type: "userMessage", clientId: "initial-client", content: [{ type: "text", text: "补充正文" }] }],
+      },
+    ];
+    const rSameText = store.getState().reconcileOwnerTurns("main", sameTextInitial, { threadId: "main" });
+    assert.equal(rSameText.turns.flatMap(t => t.items).length, 2, "同文初始问题不能被误判为引导已送达");
+
+    // 携带 restoreMessage.id === queued-a 的原生正文接替，只保留 2 条（初始 + 原生引导）不重复插入
+    const withNativeSteer = [
+      {
+        id: "active-turn",
+        status: "inProgress",
+        items: [
+          ...sameTextInitial[0].items,
+          {
+            id: "server-steer",
+            type: "userMessage",
+            clientId: "restored-client",
+            restoreMessage: { id: "queued-a" },
+            content: [{ type: "text", text: "补充正文" }],
+          },
+        ],
+      },
+    ];
+    const rNative = store.getState().reconcileOwnerTurns("main", withNativeSteer, { threadId: "main" });
+    assert.equal(rNative.turns.flatMap(t => t.items).length, 2, "原生引导正文到达后按身份接替不得重复插入");
+
+    // 历史空档不移除已确认正文；切到其他线程（threadId: "other"）不串显 main 的确认消息
+    const rGap = store.getState().reconcileOwnerTurns("main", [], { threadId: "main" });
+    assert.equal(rGap.turns.flatMap(t => t.items).length, 1, "历史空档不得移除已确认引导正文");
+    const rOtherThread = store.getState().reconcileOwnerTurns("main", [], { threadId: "other" });
+    assert.equal(rOtherThread.turns.flatMap(t => t.items).length, 0, "切到其他线程不得串显原线程已确认正文");
+  }
+
+  // 5) C2-0599/0600/0601/0604/0605/0606/0607: 队列 unknown 持久化刷新恢复、在途并发 404 不置 receiptMissing、明确 409 立即解锁、Claude 404 核对队列+历史、正常引导非阻塞重读
+  {
+    const sharedStorage = new Map();
+    const fUnknown = await createP0ApprovalFixture({
+      storageMap: sharedStorage,
+      onRequest: entry => ({ requestId: entry.idempotencyKey, state: "unknown", result: { ok: false, outcomeUnknown: true } }),
+    });
+    const outUnknown = await fUnknown.controller.removeQueuedMessage("main", "main", "queued-a");
+    assert.equal(outUnknown.status, "unknown");
+    const savedId = fUnknown.receiptStore.getState().owners.main?.pending?.receiptId;
+    assert.ok(savedId, "removeQueued unknown 后须持久化保存原回执 ID");
+    // 未知期间再次操作不得发起新写请求
+    const dupOut = await fUnknown.controller.removeQueuedMessage("main", "main", "queued-a");
+    assert.equal(dupOut.status, "pending");
+    assert.equal(fUnknown.calls.length, 1, "unknown 锁定期间不得重复提交队列写请求");
+
+    // 模拟刷新页面后恢复：只查原回执，不发 /api/action/*
+    const fReopened = await createP0ApprovalFixture({
+      storageMap: sharedStorage,
+      onRequest: entry => ({
+        requestId: savedId,
+        state: "completed",
+        result: { ok: true, threadId: "main", messageId: "queued-a", queuedMessages: [] },
+      }),
+    });
+    fReopened.receiptStore.getState().hydratePersistedPending("scope:device-a", { mainThreadId: "main" });
+    assert.equal(fReopened.receiptStore.getState().owners.main?.pending?.receiptId, savedId, "刷新后须恢复同一原回执 ID");
+    await fReopened.controller.recoverPendingActions();
+    assert.equal(fReopened.receiptStore.getState().owners.main?.pending, null);
+    assert.equal(fReopened.calls.filter(c => c.path.startsWith("/api/action/")).length, 0, "刷新恢复绝不重发写请求");
+    assert.equal(fReopened.calls[0]?.path, `/api/receipts/${savedId}`);
+
+    // 在途并发读取 404 不置 receiptMissing、不弹错
+    let resolveInFlight;
+    const fInFlight = await createP0ApprovalFixture({
+      onRequest: entry => {
+        if (entry.path === "/api/action/steerQueued") {
+          return new Promise(res => {
+            resolveInFlight = res;
+          });
+        }
+        throw Object.assign(new Error("未找到"), { code: 404 });
+      },
+    });
+    const steerPromise = fInFlight.controller.steerQueuedMessage("main", "main", "queued-a");
+    await Promise.resolve();
+    const inFlightRecId = fInFlight.receiptStore.getState().owners.main?.pending?.receiptId;
+    assert.ok(inFlightRecId);
+    await fInFlight.controller.verifySteerQueuedReceipt("main", "main", "queued-a", inFlightRecId);
+    assert.notEqual(fInFlight.receiptStore.getState().owners.main?.pending?.receiptMissing, true, "写请求在途时并发 404 不得标记 receiptMissing");
+    assert.equal(fInFlight.notices.length, 0);
+    resolveInFlight({ requestId: inFlightRecId, state: "completed", result: { ok: true, threadId: "main", messageId: "queued-a", queuedMessages: [] } });
+    await steerPromise;
+    assert.equal(fInFlight.receiptStore.getState().owners.main?.pending, null);
+    assert.equal(fInFlight.calls.filter(c => c.path.startsWith("/api/action/")).length, 1);
+
+    // Claude 404 回执缺失核对 /api/read/queue + /api/read/history（已送达释放 / 未送达置 receiptMissing=true）
+    for (const delivered of [true, false]) {
+      const claudeId = "claude-12345678-1234-1234-1234-123456789abc";
+      const fc404 = await createP0ApprovalFixture({
+        threadId: claudeId,
+        backend: "claude",
+        onRequest: entry => {
+          if (entry.path === "/api/action/steerQueued")
+            return { requestId: entry.idempotencyKey, state: "unknown", result: { ok: false, outcomeUnknown: true } };
+          if (entry.path.startsWith("/api/receipts/")) throw Object.assign(new Error("missing"), { code: 404 });
+          if (entry.path === "/api/read/queue") return { ok: true, threadId: claudeId, queuedMessages: [{ id: "other-message" }] };
+          if (entry.path === "/api/read/history") {
+            return {
+              ok: true,
+              threadId: claudeId,
+              data: [{ id: "t1", items: [{ id: "u1", type: "userMessage", clientId: delivered ? "queued-a" : "unrelated" }] }],
+            };
+          }
+          return { ok: true };
+        },
+      });
+      const out = await fc404.controller.steerQueuedMessage("main", claudeId, "queued-a");
+      const verify = await fc404.controller.verifySteerQueuedReceipt("main", claudeId, "queued-a", out.receiptId);
+      if (delivered) {
+        assert.equal(verify.confirmed, true);
+        assert.equal(fc404.receiptStore.getState().owners.main?.pending, null);
+      } else {
+        assert.equal(verify.confirmed, false);
+        assert.equal(fc404.receiptStore.getState().owners.main?.pending?.receiptMissing, true, "未命中原生记录须置 receiptMissing=true 保锁");
+      }
+      assert.equal(fc404.calls.filter(c => c.path.startsWith("/api/action/")).length, 1);
+      assert.equal(fc404.notices.length, 0);
+    }
+
+    // 正常可靠引导立即释放 pending 并异步触发 thread 重读，仅 1 次请求
+    let resolveReload;
+    const fFast = await createP0ApprovalFixture({
+      onRequest: entry => ({
+        requestId: entry.idempotencyKey,
+        state: "completed",
+        result: { ok: true, threadId: "main", messageId: "queued-a", queuedMessages: [] },
+      }),
+    });
+    fFast.controller.setQueueRuntimeHooks({
+      onReloadThread: tid => {
+        fFast.reloads.push(tid);
+        return new Promise(res => {
+          resolveReload = res;
+        });
+      },
+    });
+    const fastOut = await fFast.controller.steerQueuedMessage("main", "main", "queued-a");
+    assert.equal(fastOut.status, "completed");
+    assert.equal(fFast.receiptStore.getState().owners.main?.pending, null);
+    assert.deepEqual(fFast.reloads, ["main"]);
+    assert.equal(fFast.calls.length, 1);
+    resolveReload?.();
+  }
+});
+
+test("[LP-0078] 跨会话隔离：新建切换顺序、排队忙态隔离、隐藏/销毁面板禁拖拽、重排预览隔离与后台压缩/队列失败切回补显（旧用例 20-theme:3365-4230）", async () => {
+  const server = await getComposerSsrServer();
+  const rootMod = await server.ssrLoadModule("/src/workspace/WorkspaceRootApp.tsx");
+  const queueMod = await server.ssrLoadModule("/src/workspace/conversation/QueueSection.tsx");
+
+  // 1) C2-1315: changeCreationProject / setCreationBackend 先 bumpBinding 再 syncReceiptSelection 并清空旧默认
+  assert.equal(typeof rootMod.runNewChatTargetSwitch, "function", "WorkspaceRootApp 须导出 runNewChatTargetSwitch");
+  const order = [];
+  let defaultsCleared = false;
+  rootMod.runNewChatTargetSwitch({
+    bumpBinding: () => order.push("bumpBinding"),
+    syncReceiptSelection: () => order.push("syncReceiptSelection"),
+    clearCreationDefaults: () => {
+      defaultsCleared = true;
+      order.push("clearCreationDefaults");
+    },
+    applyTarget: () => order.push("applyTarget"),
+  });
+  assert.deepEqual(order.slice(0, 2), ["bumpBinding", "syncReceiptSelection"], "必须先 bumpBinding 再 syncReceiptSelection");
+  assert.equal(defaultsCleared, true, "切换新建目标须清空旧默认设置");
+
+  // 2) C2-1315: hasQueuedActionBusyForThread 按 threadId 隔离；clearPending 立即通知订阅方
+  let releaseBusy;
+  const fBusy = await createP0ApprovalFixture({
+    threadId: "thread-a",
+    onRequest: () =>
+      new Promise(res => {
+        releaseBusy = res;
+      }),
+  });
+  assert.equal(typeof fBusy.controller.hasQueuedActionBusyForThread, "function", "approvalController 须导出 hasQueuedActionBusyForThread");
+  const busyTask = fBusy.controller.pauseQueuedMessage("main", "thread-a", "queued-a");
+  await Promise.resolve();
+  assert.equal(fBusy.controller.hasQueuedActionBusyForThread("thread-a"), true);
+  assert.equal(fBusy.controller.hasQueuedActionBusyForThread("thread-b"), false);
+  releaseBusy({ requestId: "rec-1", state: "completed", result: { ok: true, threadId: "thread-a", messageId: "queued-a", queuedMessages: [] } });
+  await busyTask;
+  assert.equal(fBusy.controller.hasQueuedActionBusyForThread("thread-a"), false);
+
+  let notifyCount = 0;
+  const unsub = fBusy.receiptStore.subscribe(() => {
+    notifyCount += 1;
+  });
+  fBusy.receiptStore.getState().setPending("main", { clientMessageId: "rec-clear-1", receiptId: "rec-clear-1", threadId: "thread-a", state: "unknown" });
+  const beforeRemove = notifyCount;
+  fBusy.receiptStore.getState().clearPending("main", "rec-clear-1");
+  assert.ok(notifyCount > beforeRemove, "clearPending 必须同步通知订阅方刷新输入区");
+  unsub();
+
+  // 3) C2-1318 & C2-1320: 会话 A/B 重排预览隔离 + 隐藏/销毁面板禁拖拽
+  assert.equal(typeof fBusy.controller.setQueueReorderPreview, "function", "approvalController 须导出 setQueueReorderPreview");
+  assert.equal(typeof fBusy.controller.getQueueDisplayMessages, "function", "approvalController 须导出 getQueueDisplayMessages");
+  fBusy.controller.setQueueReorderPreview("thread-a", { expectedMessageIds: ["a1", "a2"], messageIds: ["a2", "a1"] });
+  fBusy.controller.setQueueReorderPreview("thread-b", { expectedMessageIds: ["b1", "b2"], messageIds: ["b2", "b1"] });
+  assert.deepEqual(
+    fBusy.controller.getQueueDisplayMessages("thread-a", [{ id: "a1" }, { id: "a2" }]).map(m => m.id),
+    ["a2", "a1"],
+  );
+  assert.deepEqual(
+    fBusy.controller.getQueueDisplayMessages("thread-b", [{ id: "b1" }, { id: "b2" }]).map(m => m.id),
+    ["b2", "b1"],
+  );
+
+  assert.equal(typeof queueMod.isQueueSectionReorderAllowed, "function", "QueueSection 须导出 isQueueSectionReorderAllowed");
+  const twoItems = [{ id: "m1" }, { id: "m2" }];
+  assert.equal(queueMod.isQueueSectionReorderAllowed(twoItems, { hasOnReorder: true, paneVisible: true, paneDisposed: false }), true);
+  assert.equal(
+    queueMod.isQueueSectionReorderAllowed(twoItems, { hasOnReorder: true, paneVisible: false, paneDisposed: false }),
+    false,
+    "隐藏侧边面板必须禁用拖拽排序",
+  );
+  assert.equal(
+    queueMod.isQueueSectionReorderAllowed(twoItems, { hasOnReorder: true, paneVisible: true, paneDisposed: true }),
+    false,
+    "已销毁侧边面板必须禁用拖拽排序",
+  );
+
+  // 4) C2-1318 & C2-1320: 后台会话 A 压缩/reloadQueue 失败不串显到主面板 B，切回 A 后补显；AbortError 静默忽略
+  assert.equal(typeof rootMod.dispatchThreadScopedNotice, "function", "WorkspaceRootApp 须导出 dispatchThreadScopedNotice");
+  const fIso = await createP0ApprovalFixture({
+    threadId: "thread-a",
+    onRequest: entry => {
+      if (entry.path === "/api/read/queue") throw new Error("网络抖动");
+      return { ok: true };
+    },
+  });
+  fIso.setSelectedId("thread-b");
+  rootMod.dispatchThreadScopedNotice({
+    targetThreadId: "thread-a",
+    activeThreadId: "thread-b",
+    message: "会话 A 压缩超时失败",
+    isError: true,
+    showNotice: (msg, err) => fIso.notices.push({ message: msg, error: Boolean(err) }),
+    pushDeferred: (tid, msg) => fIso.receiptStore.getState().pushDeferredError("main", { turnId: `compaction:${tid}`, threadId: tid, message: msg }),
+  });
+  assert.equal(fIso.notices.length, 0, "切到会话 B 后不得弹出原会话 A 的压缩失败提示");
+  const flushedA = fIso.receiptStore.getState().consumeDeferredErrorsForThread("main", "thread-a");
+  assert.equal(flushedA.length, 1, "切回会话 A 后应补显延迟的压缩失败提示");
+  assert.equal(flushedA[0].message, "会话 A 压缩超时失败");
+
+  // reloadQueue 失败在后台会话 A 不串显到 B，切回 A 补显；AbortError 静默
+  fIso.setSelectedId("thread-b");
+  await fIso.controller.reorderQueuedMessages("main", "thread-a", ["queued-a"], ["queued-a"]);
+  fIso.controller.setQueueRuntimeHooks({ getSelectedThreadId: () => "thread-b" });
+  await fIso.controller.reloadQueue("thread-a").catch(err => {
+    rootMod.dispatchThreadScopedNotice({
+      targetThreadId: "thread-a",
+      activeThreadId: "thread-b",
+      message: `队列顺序同步失败：${err.message}`,
+      isError: true,
+      showNotice: (msg, e) => fIso.notices.push({ message: msg, error: Boolean(e) }),
+      pushDeferred: (tid, msg) => fIso.receiptStore.getState().pushDeferredError("main", { turnId: `queue:${tid}`, threadId: tid, message: msg }),
+    });
+  });
+  assert.equal(fIso.notices.length, 0, "隐藏/后台会话 A 的 reloadQueue 失败不得串显到当前会话 B");
+  const flushedQueueA = fIso.receiptStore.getState().consumeDeferredErrorsForThread("main", "thread-a");
+  assert.equal(flushedQueueA.length, 1);
+  assert.match(flushedQueueA[0].message, /队列顺序同步失败：网络抖动/);
+
+  const abortErr = Object.assign(new Error("切换会话"), { name: "AbortError" });
+  const abortNotices = [];
+  rootMod.dispatchThreadScopedNotice({
+    targetThreadId: "thread-a",
+    activeThreadId: "thread-a",
+    error: abortErr,
+    message: abortErr.message,
+    isError: true,
+    showNotice: msg => abortNotices.push(msg),
+    pushDeferred: () => abortNotices.push("deferred"),
+  });
+  assert.equal(abortNotices.length, 0, "切会话中止产生的 AbortError 不得弹出错误提示");
+
+  // 5) C2-1327: MessageRowContentLayers 四层独立渲染顺序（图片 -> 文件 -> 引用 -> 会话），无图片省略图片层
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const React = await import("react");
+  const { MessageRowContentLayers } = await server.ssrLoadModule("/src/workspace/conversation/ConversationMessageRow.tsx");
+  const basePane = { paneId: "main-pane", backend: "codex", capabilities: {} };
+  const makeLayerHtml = withImage =>
+    renderToStaticMarkup(
+      React.createElement(MessageRowContentLayers, {
+        props: {
+          item: {
+            id: "u-1",
+            role: "user",
+            text: "主体提问内容",
+            media: withImage ? [{ id: "img-1", kind: "image", name: "shot.png", src: "data:image/png;base64,AA==" }] : [],
+          },
+          isLastItem: false,
+          pane: basePane,
+          isRunning: false,
+          isDesktopClient: false,
+          isAndroidContainer: false,
+          isEditing: false,
+        },
+        isUser: true,
+        isPendingSteering: false,
+        hasCopyableText: true,
+        canEditThisUserMessage: false,
+        canForkThisTurn: false,
+        userFileCapsules: [{ id: "f-1", name: "report.pdf", path: "/tmp/report.pdf", isDir: false }],
+        quotesSlot: React.createElement("div", { className: "message-quotes-bar" }, "被引用片段"),
+        textBubbleSlot: React.createElement("div", { className: "user-bubble" }, "主体提问内容"),
+        onCopyFullText: () => {},
+        onForkAction: () => {},
+      }),
+    );
+  const htmlFull = makeLayerHtml(true);
+  const idxImg = htmlFull.indexOf("user-attachments");
+  const idxFile = htmlFull.indexOf("user-file-attachments");
+  const idxQuote = htmlFull.indexOf("message-quotes-bar");
+  const idxBody = htmlFull.indexOf("主体提问内容");
+  assert.ok(idxImg >= 0 && idxFile > idxImg && idxQuote > idxFile && idxBody > idxQuote, "用户消息须严格按 图片 -> 文件 -> 引用 -> 会话 四层顺序渲染");
+  const htmlNoImg = makeLayerHtml(false);
+  assert.equal(htmlNoImg.includes("user-attachments"), false, "无图片时须省略图片层");
+});
+
+test("[LP-0175] 目标只读/预算受限/删除确认变更防护、压缩发送锁与问答回执核对（原生断开/只读放行、后台/跨设备拦截）（旧用例 05-goal:1205,3366,3882）", async () => {
+  const server = await getComposerSsrServer();
+  const goalCardMod = await server.ssrLoadModule("/src/workspace/conversation/GoalBannerCard.tsx");
+  const { changeGoalState } = await importWorkspaceModule("apps/elves-workspace/src/protocol/goal/status.ts");
+
+  // 1) C2-0450: 只读、预算受限（budgetLimited）与用量受限（usageLimited）禁用切换并展示提示，删除确认期间目标变化拒绝派发
+  assert.equal(typeof goalCardMod.resolveGoalBannerControlState, "function", "GoalBannerCard 须导出 resolveGoalBannerControlState");
+  const readOnlyCtrl = goalCardMod.resolveGoalBannerControlState({
+    goal: { objective: "目标1", status: "active", createdAt: 100 },
+    readOnly: true,
+    online: true,
+  });
+  assert.equal(readOnlyCtrl.toggleDisabled, true);
+  assert.equal(readOnlyCtrl.deleteDisabled, true);
+
+  const budgetCtrl = goalCardMod.resolveGoalBannerControlState({
+    goal: { objective: "目标1", status: "budgetLimited", createdAt: 100 },
+    readOnly: false,
+    online: true,
+  });
+  assert.equal(budgetCtrl.toggleDisabled, true, "budgetLimited 必须禁用暂停/恢复切换按钮");
+  assert.equal(budgetCtrl.toggleTitle, "目标预算已用尽");
+  assert.equal(budgetCtrl.deleteDisabled, false, "budgetLimited 仍属于可编辑/可删除状态");
+
+  const usageCtrl = goalCardMod.resolveGoalBannerControlState({
+    goal: { objective: "目标1", status: "usageLimited", createdAt: 100 },
+    readOnly: false,
+    online: true,
+  });
+  assert.equal(usageCtrl.toggleDisabled, true, "usageLimited 必须禁用暂停/恢复切换按钮");
+  assert.equal(usageCtrl.toggleTitle, "当前用量受限");
+
+  // approvalController.submitGoalOperation 对 budgetLimited pause/resume 同样拦截 0 请求
+  const fGoal = await createP0ApprovalFixture();
+  const budgetOutcome = await fGoal.controller.submitGoalOperation("main", {
+    threadId: "main",
+    operation: "pause",
+    objective: "目标1",
+    expectedCreatedAt: 100,
+    expectedObjective: "目标1",
+    expectedStatus: "budgetLimited",
+  });
+  assert.equal(budgetOutcome.status, "failed");
+  assert.equal(fGoal.calls.length, 0, "budgetLimited 切换操作不得派发 updateGoal 请求");
+
+  // 删除确认期间目标替换为另一个目标：零请求且保留最新目标
+  const goalThread = { id: "main", goal: { objective: "原目标", status: "active", createdAt: 100 } };
+  const goalCalls = [];
+  await changeGoalState("delete", "main", goalThread.goal, {
+    requestApi: async (...args) => {
+      goalCalls.push(args);
+      return { state: "completed", result: { threadId: "main", goal: null } };
+    },
+    getThread: () => goalThread,
+    isOnline: () => true,
+    isReadOnly: () => false,
+    getDeviceId: () => "device-a",
+    confirm: async () => {
+      goalThread.goal = { objective: "另一个目标", status: "active", createdAt: 200 };
+      return true;
+    },
+    onNotice: () => {},
+  });
+  assert.equal(goalCalls.length, 0, "删除确认期间目标已变化必须拦截零请求");
+  assert.equal(goalThread.goal.objective, "另一个目标");
+
+  // 2) C2-0495: 未确认/未知压缩保留发送锁定，已确认压缩仍受只读与离线限制
+  const promptComposerMod = await server.ssrLoadModule("/src/workspace/conversation/PromptComposer.tsx");
+  const { resolveCompactionBannerState } = model;
+  assert.equal(resolveCompactionBannerState({ state: "pending", receiptId: "r-1" }).visible, true);
+  assert.equal(resolveCompactionBannerState({ state: "unknown", receiptId: "r-1" }).showCheckReceipt, true);
+  assert.equal(
+    promptComposerMod.resolvePromptComposerSendControls({
+      isDisabled: false,
+      isPromptDisabled: false,
+      sending: false,
+      showStopButton: false,
+      hasSubmittableContent: true,
+      isSteerAction: false,
+      sendDisposition: { mode: "send", reason: "" },
+      compacting: true,
+      compactionQueueSendSupported: false,
+    }).sendDisabled,
+    true,
+    "未确认或未知压缩态下禁用发送",
+  );
+  assert.equal(
+    promptComposerMod.resolvePromptComposerSendControls({
+      isDisabled: true,
+      isPromptDisabled: true,
+      sending: false,
+      showStopButton: true,
+      hasSubmittableContent: false,
+      isSteerAction: false,
+      sendDisposition: { mode: "send", reason: "" },
+      compacting: true,
+    }).sendDisabled,
+    true,
+    "已确认压缩在只读或离线条件下同样禁用停止按钮",
+  );
+
+  // 3) C2-0506: 问答回执核对（elves-question-receipts）可在原生断开或只读时进行，但后台页（document.hidden）和其他设备记录零请求
+  const savedDoc = globalThis.document;
+  try {
+    for (const situation of ["native-unavailable", "read-only", "hidden", "other-device"]) {
+      const storageMap = new Map([
+        [
+          "elves-question-receipts",
+          JSON.stringify([
+            {
+              id: "receipt-a",
+              deviceId: "device-a",
+              threadId: "thread-a",
+              requestId: "question-a",
+              state: "pending",
+            },
+          ]),
+        ],
+      ]);
+      const fq = await createP0ApprovalFixture({
+        threadId: "thread-a",
+        deviceId: situation === "other-device" ? "device-b" : "device-a",
+        online: false,
+        readOnly: situation === "read-only",
+        storageMap,
+        onRequest: () => ({ requestId: "receipt-a", state: "pending", result: null }),
+      });
+      globalThis.document = { hidden: situation === "hidden" };
+      await fq.controller.recoverAsyncQuestionReceipts();
+      assert.equal(fq.calls.length, ["hidden", "other-device"].includes(situation) ? 0 : 1, `问答回执核对场景 ${situation}`);
+    }
+  } finally {
+    if (savedDoc === undefined) delete globalThis.document;
+    else globalThis.document = savedDoc;
+  }
+});
+
+test("[LP-0526] IME 组合预览不改写 Esc/已插入 Slash 抑制与模型菜单按需刷新/聚焦选中项（旧位置 session-menu-controller.js:209-218,531-541,694-753）", async () => {
+  const server = await getComposerSsrServer();
+  const handlersMod = await server.ssrLoadModule("/src/workspace/conversation/usePromptComposerHandlers.ts");
+  const menusMod = await server.ssrLoadModule("/src/workspace/conversation/ComposerToolbarMenus.tsx");
+
+  // 1) C3-0109: IME 组合态预览 /fai 实时展示候选，但不改写既有 Esc / committed 抑制；退出组合后仍按原抑制状态判定
+  assert.equal(typeof handlersMod.resolveUnsuppressedSlashQuery, "function", "usePromptComposerHandlers 须导出 resolveUnsuppressedSlashQuery");
+  const scope = "main:codex";
+  const committedSup = handlersMod.recordCommittedSlashSuppression(null, { start: 0, prefix: "/help ", scope });
+  // 组合态中用户临时预览 /fai，必须实时返回候选且保留原 committedSup 不被清空
+  const previewQuery = { trigger: "/", start: 6, end: 10, query: "fai" };
+  const duringIme = handlersMod.resolveUnsuppressedSlashQuery(committedSup, previewQuery, {
+    promptText: "/help /fai",
+    scope,
+    isComposing: true,
+  });
+  assert.deepEqual(duringIme.query, previewQuery, "IME 组合态输入 /fai 须实时返回候选");
+  assert.equal(duringIme.nextSuppressed, committedSup, "IME 临时组合预览不得改写既有 suppressedSlash");
+
+  // 取消 IME 输入回到已插入命令处（光标位于 `/help ` 尾空格及之后，end >= start + prefix.length），原 committed 抑制依然有效
+  const backToCommitted = handlersMod.resolveUnsuppressedSlashQuery(
+    duringIme.nextSuppressed,
+    { trigger: "/", start: 0, end: 6, query: "help " },
+    {
+      promptText: "/help ",
+      scope,
+      isComposing: false,
+    },
+  );
+  assert.equal(backToCommitted.query, null, "取消组合回到原已插入命令处仍应保持抑制");
+
+  // Esc 抑制在 IME 临时组合（例如清掉斜杠的临时状态）期间同样不被覆盖
+  const escSup = protocolComposerRules.recordSlashSuppression(null, { reason: "escaped", start: 0, queryRaw: "fai", tailLen: 0, scope });
+  const imeTempCleared = handlersMod.resolveUnsuppressedSlashQuery(escSup, null, { promptText: "", scope, isComposing: true });
+  assert.equal(imeTempCleared.nextSuppressed, escSup, "IME 组合期临时清空文本不得覆盖原 Esc 抑制");
+  const afterCancelIme = handlersMod.resolveUnsuppressedSlashQuery(
+    imeTempCleared.nextSuppressed,
+    { trigger: "/", start: 0, end: 4, query: "fai" },
+    {
+      promptText: "/fai",
+      scope,
+      isComposing: false,
+    },
+  );
+  assert.equal(afterCancelIme.query, null, "取消 IME 后原 Esc 抑制仍须生效");
+
+  // 2) C3-0110 & C10-0287: 打开模型菜单按需刷新判定（无缓存 / needsRevalidate / Claude / Antigravity / 缓存超 60 秒）与聚焦已选中项
+  assert.equal(typeof menusMod.shouldRefreshModelsOnMenuOpen, "function", "ComposerToolbarMenus 须导出 shouldRefreshModelsOnMenuOpen");
+  assert.equal(menusMod.shouldRefreshModelsOnMenuOpen({ cached: false, backend: "codex", loadedAt: 0, now: 10_000 }), true);
+  assert.equal(menusMod.shouldRefreshModelsOnMenuOpen({ cached: true, needsRevalidate: true, backend: "codex", loadedAt: 9_000, now: 10_000 }), true);
+  assert.equal(menusMod.shouldRefreshModelsOnMenuOpen({ cached: true, backend: "claude", loadedAt: 9_500, now: 10_000 }), true);
+  assert.equal(menusMod.shouldRefreshModelsOnMenuOpen({ cached: true, backend: "antigravity", loadedAt: 9_500, now: 10_000 }), true);
+  assert.equal(menusMod.shouldRefreshModelsOnMenuOpen({ cached: true, backend: "codex", loadedAt: 10_000, now: 70_001 }), true);
+  assert.equal(menusMod.shouldRefreshModelsOnMenuOpen({ cached: true, backend: "codex", loadedAt: 10_000, now: 30_000 }), false);
+
+  assert.equal(typeof menusMod.focusSelectedModelMenuOption, "function", "ComposerToolbarMenus 须导出 focusSelectedModelMenuOption");
+  let focusedItem = null;
+  const optA = { disabled: false, focus: () => (focusedItem = "optA") };
+  const optSelected = { disabled: false, focus: () => (focusedItem = "optSelected") };
+  const fakeMenu = {
+    contains: () => false,
+    querySelector: sel => (sel.includes('aria-checked="true"') ? optSelected : optA),
+  };
+  const fakeDoc = { hidden: false, activeElement: null, querySelector: () => null };
+  assert.equal(menusMod.focusSelectedModelMenuOption(fakeMenu, fakeDoc), true);
+  assert.equal(focusedItem, "optSelected", "打开已缓存模型菜单应聚焦当前已选中项");
+});
+
+test("[LP-0528] 模型菜单加载占位「正在读取可用模型…」、失败顶部错误提示与 ArrowDown/ArrowUp/Home/End 键盘导航（旧位置 session-menu-controller.js:732-774）", async () => {
+  const server = await getComposerSsrServer();
+  const menusMod = await server.ssrLoadModule("/src/workspace/conversation/ComposerToolbarMenus.tsx");
+
+  // 1) C4-0384 & C4-0385: 加载中占位与失败顶部错误文案推导
+  assert.equal(typeof menusMod.resolveModelMenuOpenNotice, "function", "ComposerToolbarMenus 须导出 resolveModelMenuOpenNotice");
+  const loadingNotice = menusMod.resolveModelMenuOpenNotice({ cached: false, loading: true, error: "" });
+  assert.equal(loadingNotice.loadingText, "正在读取可用模型…", "无缓存打开模型菜单须显示「正在读取可用模型…」");
+  assert.equal(loadingNotice.errorText, "");
+
+  const errNoticeDefault = menusMod.resolveModelMenuOpenNotice({ cached: true, loading: false, error: new Error("") });
+  assert.equal(errNoticeDefault.errorText, "读取模型失败", "无详细错误信息时默认显示「读取模型失败」");
+  const errNoticeCustom = menusMod.resolveModelMenuOpenNotice({ cached: true, loading: false, error: "网关超时" });
+  assert.equal(errNoticeCustom.errorText, "网关超时", "有详细错误信息时优先展示原错误文案");
+
+  // 2) C10-0288: modelMenu.onkeydown 忽略 IME、忽略搜索框 Home/End，并在模型与思考深度全部未禁用项间循环移动焦点
+  assert.equal(typeof menusMod.handleModelMenuKeyDown, "function", "ComposerToolbarMenus 须导出 handleModelMenuKeyDown");
+  const focusLog = [];
+  const makeChoice = id => ({
+    id,
+    disabled: false,
+    focus() {
+      fakeDoc.activeElement = this;
+      focusLog.push(id);
+    },
+  });
+  const m1 = makeChoice("model-1");
+  const m2 = makeChoice("model-2");
+  const e1 = makeChoice("effort-low");
+  const e2 = makeChoice("effort-high");
+  const fakeDoc = { activeElement: null };
+  const fakeMenu = { querySelectorAll: () => [m1, m2, e1, e2] };
+
+  const fireKey = (key, extra = {}) => {
+    let prevented = false;
+    const handled = menusMod.handleModelMenuKeyDown(
+      { key, isComposing: false, target: null, preventDefault: () => (prevented = true), ...extra },
+      fakeMenu,
+      fakeDoc,
+    );
+    return { handled, prevented };
+  };
+
+  // IME 组合期间忽略
+  assert.equal(fireKey("ArrowDown", { isComposing: true }).handled, false);
+  // 搜索框内 Home / End 忽略
+  const searchTarget = { classList: { contains: cls => cls === "model-search" || cls === "menu-search" }, tagName: "INPUT" };
+  assert.equal(fireKey("Home", { target: searchTarget }).handled, false);
+  assert.equal(fireKey("End", { target: searchTarget }).handled, false);
+
+  // 未聚焦时 ArrowDown -> 首项，继续 ArrowDown 跨过模型组进入思考深度组并循环回首项
+  assert.deepEqual(fireKey("ArrowDown"), { handled: true, prevented: true });
+  assert.equal(fakeDoc.activeElement, m1);
+  fireKey("ArrowDown");
+  assert.equal(fakeDoc.activeElement, m2);
+  fireKey("ArrowDown");
+  assert.equal(fakeDoc.activeElement, e1);
+  fireKey("End");
+  assert.equal(fakeDoc.activeElement, e2);
+  fireKey("ArrowDown");
+  assert.equal(fakeDoc.activeElement, m1, "尾项按 ArrowDown 须循环回到首项");
+  fireKey("ArrowUp");
+  assert.equal(fakeDoc.activeElement, e2, "首项按 ArrowUp 须循环回到尾项");
+  fireKey("Home");
+  assert.equal(fakeDoc.activeElement, m1);
+});
+
+/* ---------- LPK-send-aux-p0-01: LP-0519 / LP-0520 / LP-0521 / LP-0543 / LP-0545 / LP-0547 ---------- */
+
+async function createSendAuxTestFixture({ callImpl, now = () => 1_000_000, readOnly = false, scope = "scope-aux" } = {}) {
+  const composerMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerController.ts");
+  const storesMod = await importWorkspaceModule("apps/elves-workspace/src/stores/index.ts");
+  const historyStateMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/conversation/history-state.ts");
+  const liveStore = storesMod.createThreadLiveStore();
+  const receiptStore = storesMod.createReceiptStore({ initialAuthEpoch: 1 });
+  const sidebarStore = storesMod.createSidebarStore();
+  const sessionStore = storesMod.useSessionStore;
+  sessionStore.getState().syncFromCoreState({ selectedThreadId: null, connected: true, readOnly: false, deviceId: "dev-aux" });
+  const calls = [];
+  const notices = [];
+  const unreadCleared = [];
+  const reloadedThreads = [];
+  const reloadedQueues = [];
+  let seq = 0;
+  let currentScope = scope;
+  const mem = new Map();
+  const composer = composerMod.createComposerController({
+    transport: {
+      requestJson: async (reqPath, payload, opts) => {
+        calls.push({ reqPath, payload, opts });
+        if (typeof callImpl === "function") return await callImpl(reqPath, payload, opts);
+        return { state: "completed", result: { ok: true } };
+      },
+      getAuthScope: () => currentScope,
+      isReadOnly: () => readOnly,
+      randomId: () => `aux-id-${++seq}`,
+      now,
+    },
+    threadLiveStore: liveStore,
+    receiptStore,
+    sessionStore,
+    recoveryStore: null,
+    draftBacking: {
+      get: k => mem.get(k) ?? null,
+      set: (k, v) => mem.set(k, v),
+      remove: k => mem.delete(k),
+    },
+    onNotice: (message, isError = false) => notices.push({ message, isError }),
+    onClearThreadUnread: (tid, sc) => unreadCleared.push({ tid, sc }),
+    onReloadThread: async tid => {
+      reloadedThreads.push(tid);
+    },
+    queueHooks: {
+      reloadQueue: async tid => {
+        reloadedQueues.push(tid);
+      },
+    },
+  });
+  return {
+    composerMod,
+    storesMod,
+    historyStateMod,
+    liveStore,
+    receiptStore,
+    sidebarStore,
+    sessionStore,
+    composer,
+    calls,
+    notices,
+    unreadCleared,
+    reloadedThreads,
+    reloadedQueues,
+    setScope: next => {
+      currentScope = next;
+    },
+  };
+}
+
+// 对齐 6072e9be6 assets/harness/features/composer/session-aux-controller.js:471-521（LP-0519）
+test("[LP-0519] 待确认回执区：队列编辑专属恢复文案/禁通用按钮、查回执离线禁用与无障碍文案、打开已创建会话及 fullGoalControls 已人工核对", async () => {
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const server = await getComposerSsrServer();
+  const bannersMod = await server.ssrLoadModule("/src/workspace/conversation/ComposerBanners.tsx");
+  const composerMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerController.ts");
+
+  assert.equal(typeof composerMod.decoratePendingReceiptItems, "function", "composerController 须导出 decoratePendingReceiptItems");
+  assert.equal(typeof composerMod.resolvePendingReceiptBannerView, "function", "composerController 须导出 resolvePendingReceiptBannerView");
+
+  // 1) 队列编辑待确认回执：仅展示「正在确认队列编辑结果。」且不渲染通用查回执/已人工确认
+  const qEditPending = { clientMessageId: "q-ed-1", receiptId: "r-q-ed", state: "unknown", action: "editQueued", threadId: "t-1", createdAt: 100 };
+  const qEditItems = composerMod.decoratePendingReceiptItems(viewProjectors.projectPendingReceipts(qEditPending), qEditPending, {
+    allowCreating: true,
+    fullGoalControls: true,
+    currentThreadId: "t-1",
+    connected: true,
+  });
+  assert.equal(qEditItems[0].bannerText, "正在确认队列编辑结果。");
+  assert.equal(qEditItems[0].showCheckButton, false);
+  assert.equal(qEditItems[0].showManualConfirmButton, false);
+
+  // 2) 查回执按钮：按操作类型输出无障碍文案，离线时禁用 disabled
+  const goalPending = {
+    clientMessageId: "g-1",
+    receiptId: "r-g-1",
+    state: "unknown",
+    action: "create",
+    goalMode: true,
+    createdAt: 100,
+    goalSubmission: { action: "create", phase: "goalSet", threadId: "t-created-goal", firstTurnAccepted: true, goalSet: "unknown" },
+  };
+  const goalItemsOffline = composerMod.decoratePendingReceiptItems(viewProjectors.projectPendingReceipts(goalPending), goalPending, {
+    allowCreating: true,
+    fullGoalControls: true,
+    currentThreadId: "t-other",
+    connected: false,
+  });
+  assert.equal(goalItemsOffline[0].checkDisabled, true, "离线时查回执按钮必须禁用");
+  assert.equal(goalItemsOffline[0].createdGoalThreadId, "t-created-goal", "目标已创建不同会话时须暴露打开已创建会话 ID");
+  assert.equal(goalItemsOffline[0].useGoalManualResolve, true, "fullGoalControls 主会话目标回执须走 manuallyResolveGoalComposer");
+  assert.equal(goalItemsOffline[0].manualConfirmAriaLabel, "在本机核对后解除目标提交锁定");
+
+  const goalHtml = renderToStaticMarkup(
+    React.createElement(bannersMod.PendingReceiptsBanner, {
+      receipts: goalItemsOffline,
+      backend: "codex",
+      connected: false,
+      onCheckReceipt: () => {},
+      onManualConfirm: () => {},
+      onOpenCreatedGoalThread: () => {},
+    }),
+  );
+  assert.match(goalHtml, /aria-label="查询原目标提交回执，不会再次提交"/);
+  assert.match(goalHtml, /disabled=""[^>]*aria-label="查询原目标提交回执，不会再次提交"|aria-label="查询原目标提交回执，不会再次提交"[^>]*disabled=""/);
+  assert.match(goalHtml, /打开已创建会话/);
+  assert.match(goalHtml, /aria-label="打开已创建的会话，只读取数据"/);
+  assert.match(goalHtml, /已人工核对/);
+  assert.match(goalHtml, /aria-label="在本机核对后解除目标提交锁定"/);
+
+  // 3) 已位于目标新会话或侧边面板（allowCreating=false / fullGoalControls=false）时不显示「打开已创建会话」且不走 goalManualResolve
+  const sameThreadGoalItems = composerMod.decoratePendingReceiptItems(viewProjectors.projectPendingReceipts(goalPending), goalPending, {
+    allowCreating: true,
+    fullGoalControls: false,
+    currentThreadId: "t-created-goal",
+    connected: true,
+  });
+  assert.equal(sameThreadGoalItems[0].createdGoalThreadId, null, "已在目标创建会话时不显示打开已创建会话");
+  assert.equal(sameThreadGoalItems[0].useGoalManualResolve, false, "非 fullGoalControls 不走主会话目标专属核对");
+  assert.equal(sameThreadGoalItems[0].manualConfirmAriaLabel, "确认检查会话后解除锁定");
+
+  // 4) WorkspaceRootApp 接线检查：离线禁用、打开已创建会话、manuallyResolveGoalComposer
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(rootSrc, /decoratePendingReceiptItems/, "WorkspaceRootApp 必须调用 decoratePendingReceiptItems");
+  assert.match(rootSrc, /manuallyResolveGoalComposer/, "WorkspaceRootApp 必须接入 runtime.manuallyResolveGoalComposer");
+});
+
+// 对齐 6072e9be6 assets/harness/features/composer/session-aux-controller.js:522-598（LP-0520）
+test("[LP-0520] 待确认回执区：非 Claude/AGY 已人工确认二次弹窗与代次校验、重载队列/会话，及 Claude/AGY 3 分钟放弃等待门槛", async () => {
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const server = await getComposerSsrServer();
+  const bannersMod = await server.ssrLoadModule("/src/workspace/conversation/ComposerBanners.tsx");
+
+  // 1) Claude/AGY 放弃等待门槛必须为 180_000ms（3 分钟），非 Claude/AGY 永不展示「放弃等待」
+  const codexLong = viewProjectors.projectPendingReceipts({
+    clientMessageId: "cx-1",
+    receiptId: "r-cx-1",
+    state: "unknown",
+    action: "send",
+    backend: "codex",
+    receiptMissing: true,
+    createdAt: 10_000,
+  });
+  const codexHtml = renderToStaticMarkup(
+    React.createElement(bannersMod.PendingReceiptsBanner, {
+      receipts: codexLong,
+      backend: "codex",
+      nowMs: 10_000 + 300_000,
+      onGiveUpWaiting: () => {},
+    }),
+  );
+  assert.doesNotMatch(codexHtml, /放弃等待/, "Codex 非 Claude/AGY 回执绝不得展示「放弃等待」");
+
+  const claudeItem = viewProjectors.projectPendingReceipts({
+    clientMessageId: "cl-1",
+    receiptId: "r-cl-1",
+    state: "unknown",
+    action: "send",
+    backend: "claude",
+    createdAt: 10_000,
+  });
+  const claude20sHtml = renderToStaticMarkup(
+    React.createElement(bannersMod.PendingReceiptsBanner, {
+      receipts: claudeItem,
+      backend: "claude",
+      nowMs: 10_000 + 20_000,
+      onGiveUpWaiting: () => {},
+    }),
+  );
+  assert.doesNotMatch(claude20sHtml, /放弃等待/, "Claude 未满 180 秒（如 20 秒）不得提前展示「放弃等待」");
+
+  const claude180sHtml = renderToStaticMarkup(
+    React.createElement(bannersMod.PendingReceiptsBanner, {
+      receipts: claudeItem,
+      backend: "claude",
+      nowMs: 10_000 + 180_000,
+      onGiveUpWaiting: () => {},
+    }),
+  );
+  assert.match(claude180sHtml, /放弃等待/, "Claude 满 180 秒须展示「放弃等待」");
+  assert.match(claude180sHtml, /aria-label="放弃等待并把输入恢复到输入框，不会重发；若消息其实已送达，再次发送会重复"/);
+
+  // 2) manualConfirmPendingReceipt：队列 / 目标 / 普通发送三种二次确认文案、取消保留、代次变更中止、确认后清回执并重载
+  const fx = await createSendAuxTestFixture();
+  assert.equal(typeof fx.composer.manualConfirmPendingReceipt, "function", "composerController 须提供 manualConfirmPendingReceipt");
+  fx.sessionStore.getState().syncFromCoreState({ selectedThreadId: "t-m1", connected: true, deviceId: "dev-1" });
+
+  const confirmCalls = [];
+  let confirmResult = true;
+  const mockConfirm = async (title, body, label, danger) => {
+    confirmCalls.push({ title, body, label, danger });
+    return confirmResult;
+  };
+
+  // 2a) 队列操作回执 -> 解除队列操作锁定 -> reloadQueue
+  fx.receiptStore.getState().setPending("main", {
+    clientMessageId: "q-m1",
+    receiptId: "r-q-m1",
+    threadId: "t-m1",
+    action: "steerQueued",
+    state: "unknown",
+    receiptMissing: true,
+    createdAt: 1000,
+  });
+  const okQueue = await fx.composer.manualConfirmPendingReceipt("main", { confirm: mockConfirm });
+  assert.equal(okQueue, true);
+  assert.equal(confirmCalls[0].title, "解除队列操作锁定");
+  assert.equal(confirmCalls[0].body, "请先检查本机或网页会话中的队列状态。解除锁定不会重复提交该队列操作；仅在已核对结果后继续。");
+  assert.equal(confirmCalls[0].label, "已核对，解除锁定");
+  assert.equal(confirmCalls[0].danger, true);
+  assert.equal(fx.receiptStore.getState().owners.main?.pending, null);
+  assert.deepEqual(fx.reloadedQueues, ["t-m1"]);
+
+  // 2b) 目标提交回执 -> 核对目标提交
+  fx.receiptStore.getState().setPending("main", {
+    clientMessageId: "g-m1",
+    receiptId: "r-g-m1",
+    threadId: "t-m1",
+    action: "setGoal",
+    goalMode: true,
+    state: "unknown",
+    createdAt: 1000,
+  });
+  confirmResult = false;
+  const cancelGoal = await fx.composer.manualConfirmPendingReceipt("main", { confirm: mockConfirm });
+  assert.equal(cancelGoal, false, "取消确认不得解除锁定");
+  assert.equal(confirmCalls[1].title, "核对目标提交");
+  assert.equal(confirmCalls[1].body, "请先检查本机或网页会话中的目标状态。解除锁定不会重复提交该目标；仅在已核对结果后继续。");
+  assert.ok(fx.receiptStore.getState().owners.main?.pending, "取消后原回执仍须保留");
+
+  // 2c) 普通发送回执 -> 弹窗期间代次变化中止，未变化则清除并 reloadThread
+  fx.receiptStore.getState().clearPending("main");
+  fx.receiptStore.getState().setPending("main", {
+    clientMessageId: "s-m1",
+    receiptId: "r-s-m1",
+    threadId: "t-m1",
+    action: "send",
+    state: "unknown",
+    createdAt: 1000,
+  });
+  let gen = 1;
+  const staleConfirm = await fx.composer.manualConfirmPendingReceipt("main", {
+    getRecoveryGeneration: () => gen,
+    confirm: async (title, body, label, danger) => {
+      confirmCalls.push({ title, body, label, danger });
+      gen = 2;
+      return true;
+    },
+  });
+  assert.equal(staleConfirm, false, "确认期间 recoveryGeneration 变化必须中止解锁");
+  assert.equal(confirmCalls[2].title, "解除发送锁定");
+  assert.equal(confirmCalls[2].body, "请先检查本机或网页会话。解除锁定不会重发，但再次发送可能重复执行；仅在已核对结果后继续。");
+  assert.ok(fx.receiptStore.getState().owners.main?.pending);
+
+  confirmResult = true;
+  const okSend = await fx.composer.manualConfirmPendingReceipt("main", { getRecoveryGeneration: () => gen, confirm: mockConfirm });
+  assert.equal(okSend, true);
+  assert.equal(fx.receiptStore.getState().owners.main?.pending, null);
+  assert.deepEqual(fx.reloadedThreads, ["t-m1"]);
+
+  // 3) WorkspaceRootApp 接线检查：必须传 onManualConfirmPendingReceipt
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(rootSrc, /onManualConfirmPendingReceipt:/, "WorkspaceRootApp 必须传入 onManualConfirmPendingReceipt");
+  fx.composer.dispose();
+});
+
+// 对齐 6072e9be6 assets/harness/features/composer/session-aux-controller.js:564-598（LP-0521）
+test("[LP-0521] 放弃等待送达结果：二次确认「放弃并恢复输入」、先恢复原输入草稿再清回执、失败保留回执并还原编辑态", async () => {
+  let nowMs = 500_000;
+  const fx = await createSendAuxTestFixture({ now: () => nowMs });
+  assert.equal(typeof fx.composer.giveUpPendingReceipt, "function", "composerController 须提供 giveUpPendingReceipt");
+
+  // 1) 未满 180 秒或非 Claude/AGY 直接拒绝
+  fx.receiptStore.getState().setPending("main", {
+    clientMessageId: "cl-g1",
+    receiptId: "r-cl-g1",
+    threadId: "claude-1",
+    action: "send",
+    backend: "claude",
+    state: "unknown",
+    createdAt: nowMs - 100_000,
+    draft: { text: "需要安全恢复的文本" },
+  });
+  assert.equal(await fx.composer.giveUpPendingReceipt("main", { confirm: async () => true }), false, "未满 180s 不得触发放弃等待");
+
+  // 2) 满 180 秒：弹窗文案对齐「放弃等待送达结果」/「放弃并恢复输入」，确认后恢复输入再清回执
+  nowMs += 90_000;
+  const dialogs = [];
+  const okGiveUp = await fx.composer.giveUpPendingReceipt("main", {
+    confirm: async (title, body, label, danger) => {
+      dialogs.push({ title, body, label, danger });
+      return true;
+    },
+  });
+  assert.equal(okGiveUp, true);
+  assert.equal(dialogs.length, 1);
+  assert.equal(dialogs[0].title, "放弃等待送达结果");
+  assert.equal(dialogs[0].body, "等待较久仍无法确认这条消息是否送达。放弃后内容会恢复到输入框，不会自动重发；如果它其实已经送达，再次发送会重复。");
+  assert.equal(dialogs[0].label, "放弃并恢复输入");
+  assert.equal(dialogs[0].danger, true);
+  assert.equal(fx.receiptStore.getState().owners.main?.pending, null, "恢复成功后才清除回执");
+  const savedRecoveries = await fx.composer.listFailedRecoveries("claude-1");
+  assert.equal(savedRecoveries.length, 1, "放弃等待后必须把原输入恢复到失败恢复区供恢复至输入框");
+  assert.equal(savedRecoveries[0].draft.text, "需要安全恢复的文本");
+
+  // 3) 历史编辑回执：恢复失败时必须还原 editingMessage、保留原回执并提示「输入恢复失败，原请求回执已保留，请勿重新发送。」
+  fx.receiptStore.getState().setPending("main", {
+    clientMessageId: "agy-e1",
+    receiptId: "r-agy-e1",
+    threadId: "antigravity-1",
+    action: "editMessage",
+    backend: "antigravity",
+    state: "unknown",
+    createdAt: nowMs - 200_000,
+    draft: { text: "修改后的历史正文" },
+  });
+  let editState = { threadId: "antigravity-1", messageId: "m-1" };
+  let afterEditClearedCount = 0;
+  const failGiveUp = await fx.composer.giveUpPendingReceipt("main", {
+    allowEdit: true,
+    editingThreadId: "antigravity-1",
+    confirm: async () => true,
+    onClearEditingMessage: () => {
+      const prev = editState;
+      editState = null;
+      return prev;
+    },
+    onRestoreEditingMessage: prev => {
+      editState = prev;
+    },
+    onAfterEditCleared: () => {
+      afterEditClearedCount += 1;
+    },
+    onRecoverDraft: async () => {
+      throw new Error("");
+    },
+  });
+  assert.equal(failGiveUp, false, "恢复失败必须中止结案");
+  assert.deepEqual(editState, { threadId: "antigravity-1", messageId: "m-1" }, "恢复失败必须还原 editingMessage");
+  assert.equal(afterEditClearedCount, 0);
+  assert.ok(fx.receiptStore.getState().owners.main?.pending, "恢复失败必须保留原请求回执");
+  assert.equal(fx.notices.at(-1)?.message, "输入恢复失败，原请求回执已保留，请勿重新发送。");
+  assert.equal(fx.notices.at(-1)?.isError, true);
+
+  // 4) 编辑恢复成功：清 editingMessage、触发 onAfterEditCleared、清除回执
+  const okEditGiveUp = await fx.composer.giveUpPendingReceipt("main", {
+    allowEdit: true,
+    editingThreadId: "antigravity-1",
+    confirm: async () => true,
+    onClearEditingMessage: () => {
+      const prev = editState;
+      editState = null;
+      return prev;
+    },
+    onAfterEditCleared: () => {
+      afterEditClearedCount += 1;
+    },
+  });
+  assert.equal(okEditGiveUp, true);
+  assert.equal(editState, null);
+  assert.equal(afterEditClearedCount, 1);
+  assert.equal(fx.receiptStore.getState().owners.main?.pending, null);
+  fx.composer.dispose();
+});
+
+// 对齐 6072e9be6 assets/harness/features/composer/session-send-controller.js:2328-2381（LP-0543）
+test("[LP-0543] retryFailedTurn：前置安全门控、防重入与活动锁、清行内错误、成功后清未读重载、失败捕获提示「重试失败」", async () => {
+  let rejectNext = null;
+  let holdPromise = null;
+  let releaseHold = null;
+  const fx = await createSendAuxTestFixture({
+    callImpl: async reqPath => {
+      if (reqPath !== "/api/action/retryTurn") return { ok: true };
+      if (holdPromise) await holdPromise;
+      if (rejectNext) {
+        const err = rejectNext;
+        rejectNext = null;
+        throw err;
+      }
+      return { ok: true };
+    },
+  });
+  const tid = "codex-retry-1";
+  fx.sessionStore.getState().syncFromCoreState({ selectedThreadId: tid, connected: true, readOnly: false });
+  fx.liveStore.getState().putLiveSnapshot(tid, { thread: { id: tid, backend: "codex", status: { type: "idle" } }, turns: [] });
+
+  // 1) 前置安全门控：离线 / 实例未启用 / 只读 / 删除锁 / 压缩锁 / 活跃轮次 / fastSaving / pending 均阻断
+  const blockedCases = [
+    ["离线", { online: false }],
+    ["实例未启用", { instanceReady: false }],
+    ["只读", { readOnly: true }],
+    ["删除锁", { deletionLocked: true }],
+    ["已删除", { deleted: true }],
+    ["快速模式保存中", { fastSaving: true }],
+    ["压缩锁", { compactionLocked: true }],
+    ["活跃轮次", { activeThread: true }],
+  ];
+  for (const [label, opts] of blockedCases) {
+    const ok = await fx.composer.retryFailedTurn(tid, "turn-1", opts);
+    assert.equal(ok, false, `${label} 时必须阻止 retryFailedTurn`);
+  }
+  assert.equal(fx.calls.length, 0, "门控拦截不得发出 /api/action/retryTurn");
+
+  // 2) 重入锁 + 活动态锁 + 清行内错误 + 成功后清未读并重载会话
+  fx.historyStateMod.setThreadInlineError(tid, { message: "旧行内错误" });
+  holdPromise = new Promise(resolve => {
+    releaseHold = resolve;
+  });
+  let epoch = 1;
+  const p1 = fx.composer.retryFailedTurn(tid, "turn-1", {
+    bindingEpoch: 1,
+    getBindingEpoch: () => epoch,
+    getCurrentThreadId: () => tid,
+  });
+  assert.equal(fx.historyStateMod.threadInlineError(tid), null, "发起重试须先清除旧行内错误");
+  assert.equal(fx.receiptStore.getState().owners.main?.activities.busy, true, "重试进行中须登记 busy 锁");
+  const concurrent = await fx.composer.retryFailedTurn(tid, "turn-1");
+  assert.equal(concurrent, false, "同会话重试在途必须拦截并发重入");
+  releaseHold();
+  holdPromise = null;
+  assert.equal(await p1, true);
+  assert.equal(fx.calls.length, 1);
+  assert.equal(fx.receiptStore.getState().owners.main?.activities.busy, false, "完成后须释放 busy 锁");
+  assert.equal(fx.unreadCleared.length, 1, "重试成功后须清除未读");
+  assert.deepEqual(fx.reloadedThreads, [tid], "同作用域/同代次/同会话下须重载会话");
+
+  // 3) 失败捕获异常并提示 error.message || 「重试失败」，pendingFeedback 不弹冗余提示
+  rejectNext = new Error("");
+  const failEmpty = await fx.composer.retryFailedTurn(tid, "turn-2");
+  assert.equal(failEmpty, false, "重试失败须捕获异常并返回 false，不得抛出未捕获拒绝");
+  assert.equal(fx.notices.at(-1)?.message, "重试失败");
+  assert.equal(fx.notices.at(-1)?.isError, true);
+
+  rejectNext = Object.assign(new Error("自定义错误"), { pendingFeedback: true });
+  const prevNoticeLen = fx.notices.length;
+  assert.equal(await fx.composer.retryFailedTurn(tid, "turn-3"), false);
+  assert.equal(fx.notices.length, prevNoticeLen, "pendingFeedback 错误不弹冗余重试失败提示");
+  fx.composer.dispose();
+});
+
+// 对齐 6072e9be6 assets/harness/features/composer/session-send-controller.js:2115-2220（LP-0545）
+test("[LP-0545] sendSessionMessage#part4：OPT-017 发送后清手动未读保护与蓝点、424 仅顶部 Toast「账号未登录」、普通阻断失败写正文内联错误条与 pendingFeedback 兜底", async () => {
+  let nextAction = async () => ({ state: "completed", result: { ok: true, threadId: "t-545", deliveryState: "accepted" } });
+  const fx = await createSendAuxTestFixture({
+    callImpl: async (reqPath, payload) => nextAction(reqPath, payload),
+  });
+  const tid = "t-545";
+  fx.sessionStore.getState().syncFromCoreState({ selectedThreadId: tid, connected: true, deviceId: "dev-545" });
+
+  // 1) OPT-017：已有会话直发/入队成功后解除手动未读保护并清除本地未读蓝点
+  fx.sidebarStore.getState().holdManualUnread(tid, "scope-aux");
+  fx.sessionStore.setState({
+    sidebar: {
+      threads: [{ id: tid, title: "未读会话", hasUnreadTurn: true, priority: { attentionState: "unread", active: false } }],
+      pinned: [{ id: tid, title: "未读会话", hasUnreadTurn: true }],
+      projects: [{ id: "p1", name: "P1", threads: [{ id: tid, title: "未读会话", hasUnreadTurn: true }] }],
+    },
+  });
+  assert.equal(typeof fx.composerMod.clearLocalThreadUnreadAfterSend, "function", "composerController 须导出 clearLocalThreadUnreadAfterSend");
+  const okSend = await fx.composer.submitMessage({ creating: false, threadId: tid, backend: "codex", draft: { text: "hello" } });
+  assert.equal(okSend.status, "completed");
+  assert.equal(fx.unreadCleared.length, 1, "发送受理后须触发 onClearThreadUnread");
+  fx.composerMod.clearLocalThreadUnreadAfterSend(tid, {
+    scope: "scope-aux",
+    sidebarStore: fx.sidebarStore,
+    sessionStore: fx.sessionStore,
+    liveStore: fx.liveStore,
+  });
+  assert.equal(fx.sidebarStore.getState().isManualUnreadHeld(tid, "scope-aux"), false, "必须解除手动未读保护");
+  assert.equal(fx.sessionStore.getState().sidebar.threads[0].hasUnreadTurn, false, "必须清除最近会话未读蓝点");
+  assert.equal(fx.sessionStore.getState().sidebar.pinned[0].hasUnreadTurn, false, "必须清除置顶会话未读蓝点");
+  assert.equal(fx.sessionStore.getState().sidebar.projects[0].threads[0].hasUnreadTurn, false, "必须清除项目下会话未读蓝点");
+
+  // 2) 账号未登录（424 / backendAuthRequired）：无论新建还是已有会话，仅顶部 Toast「账号未登录」，绝不写正文内联错误条
+  fx.historyStateMod.clearThreadInlineError(tid);
+  nextAction = async () => {
+    throw Object.assign(new Error("CLI 未登录，请先运行 login"), { code: 424, backendAuthRequired: true });
+  };
+  const authFailExisting = await fx.composer.submitMessage({ creating: false, threadId: tid, backend: "claude", draft: { text: "hi" } });
+  assert.equal(authFailExisting.status, "failed");
+  assert.equal(authFailExisting.error, "账号未登录", "424 失败须规范为顶部 Toast 文案「账号未登录」");
+  assert.equal(authFailExisting.backendAuthRequired, true);
+  assert.equal(authFailExisting.inlineError, false);
+  assert.equal(authFailExisting.suppressNotice, false);
+  assert.equal(fx.historyStateMod.threadInlineError(tid), null, "账号未登录绝不得写入会话正文内联错误条");
+
+  const authFailNew = await fx.composer.submitMessage({ creating: true, projectId: "p1", backend: "claude", draft: { text: "new" } });
+  assert.equal(authFailNew.error, "账号未登录");
+  assert.equal(authFailNew.backendAuthRequired, true);
+  assert.equal(authFailNew.inlineError, false);
+
+  // 3) 已有会话普通阻断失败（明确失败的 HTTP 502）：写入 threadInlineError 在正文渲染错误条，不重复弹顶部 Toast
+  nextAction = async () => {
+    throw Object.assign(new Error("上游网关 502 失败"), { code: 502, operationState: "failed" });
+  };
+  const inlineFail = await fx.composer.submitMessage({ creating: false, threadId: tid, backend: "codex", draft: { text: "boom" } });
+  assert.equal(inlineFail.status, "failed");
+  assert.equal(inlineFail.inlineError, true, "已有会话 502 失败须走正文内联错误条");
+  assert.equal(inlineFail.suppressNotice, true, "正文内联错误条场景不再重复弹顶部 Toast");
+  const storedInline = fx.historyStateMod.threadInlineError(tid);
+  assert.ok(storedInline, "必须调用 setThreadInlineError 写入会话内联错误");
+  assert.equal(storedInline.statusCode, 502);
+  assert.equal(storedInline.inlineSendFailure, true);
+  assert.equal(storedInline.source, "codex");
+
+  // 4) pendingFeedback 且无具体原因时兜底「操作结果待确认」
+  nextAction = async () => ({ state: "pending", result: { ok: false } });
+  const pendingOut = await fx.composer.submitMessage({ creating: false, threadId: tid, backend: "codex", draft: { text: "slow" } });
+  assert.equal(pendingOut.status, "pending");
+  assert.equal(pendingOut.error, "操作结果待确认", "pending/unknown 无原因时须兜底「操作结果待确认」");
+
+  // 5) WorkspaceRootApp 接线检查：读取 threadInlineError 渲染正文内联错误条 & OPT-017 清未读
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(rootSrc, /threadInlineError\(/, "WorkspaceRootApp 必须读取 threadInlineError 渲染正文内联错误条");
+  assert.match(rootSrc, /clearLocalThreadUnreadAfterSend/, "WorkspaceRootApp 发送受理后须清理手动未读保护与蓝点");
+  fx.historyStateMod.clearThreadInlineError(tid);
+  fx.composer.dispose();
+});
+
+// 搬自旧用例 scripts/harness-ui-state/11-compaction-fork-scheduled.case.mjs:2951-3059（LP-0547）
+test("[LP-0547] warmSessionOnInput：90 秒节流续期、10 项前置门控（含非 Claude 与 externalWriter）、失败静默及 WorkspaceRootApp 输入接线", async () => {
+  const makeWarmHarness = async (overrides = {}) => {
+    let nowMs = 1_000_000;
+    const fx = await createSendAuxTestFixture({
+      now: () => nowMs,
+      readOnly: overrides.readOnly === true,
+      callImpl: overrides.callImpl ?? (async () => ({ ok: true })),
+    });
+    const tid = overrides.selectedId === undefined ? "claude-thread" : overrides.selectedId;
+    fx.sessionStore.getState().syncFromCoreState({
+      selectedThreadId: tid,
+      connected: overrides.connected !== false,
+      readOnly: overrides.sessionReadOnly === true,
+    });
+    if (overrides.busy === true) {
+      fx.receiptStore.getState().setActivity("main", { busy: true, sending: true });
+    }
+    const baseThread = overrides.thread === undefined ? { id: "claude-thread", backend: "claude", status: { type: "idle" } } : overrides.thread;
+    const thread = baseThread && overrides.externalWriter === true ? { ...baseThread, externalWriter: true } : baseThread;
+    if (tid && thread) {
+      fx.liveStore.getState().putLiveSnapshot(tid, {
+        thread,
+        turns: overrides.active ? [{ id: "turn-active", status: "inProgress", items: [] }] : [],
+      });
+    }
+    const run = () =>
+      fx.composer.warmSessionOnInput({
+        threadId: tid,
+        backend: overrides.backend ?? "claude",
+        text: overrides.text === undefined ? "写一半的消息" : overrides.text,
+        creating: overrides.creating === true,
+        capabilities: overrides.capabilities === undefined ? { warmSession: true } : overrides.capabilities,
+      });
+    return {
+      fx,
+      calls: fx.calls,
+      advance: ms => {
+        nowMs += ms;
+      },
+      warmSessionOnInput: run,
+    };
+  };
+
+  // 旧用例 1（11-compaction-fork-scheduled.case.mjs:3006）：同一会话 90 秒最多提交一次，输入持续时在收回前续期
+  const h1 = await makeWarmHarness();
+  h1.warmSessionOnInput();
+  h1.warmSessionOnInput();
+  assert.deepEqual(
+    h1.calls.map(c => ({ reqPath: c.reqPath, payload: c.payload })),
+    [{ reqPath: "/api/action/warmSession", payload: { threadId: "claude-thread" } }],
+  );
+  h1.advance(89_000);
+  h1.warmSessionOnInput();
+  assert.equal(h1.calls.length, 1, "90 秒内不重复提交，不是每个按键一次请求");
+  h1.advance(2_000);
+  h1.warmSessionOnInput();
+  assert.equal(h1.calls.length, 2, "服务端 2 分钟收回未使用的预热 CLI，输入持续时续一次");
+  h1.fx.composer.dispose();
+
+  // 旧用例 2（11-compaction-fork-scheduled.case.mjs:3019）：只在可写、空闲、有文字且服务端声明能力时提交（全部 10 种拦截场景）
+  const cases = {
+    没有声明能力的旧服务端: { capabilities: {} },
+    未连接: { connected: false },
+    新建会话: { creating: true },
+    正在发送: { busy: true },
+    "不是 Claude 会话": { backend: "codex" },
+    会话详情尚未载入: { thread: { id: "other", backend: "claude" } },
+    "只读（设备只读）": { readOnly: true },
+    "只读（被别的应用占用）": { externalWriter: true },
+    会话正在执行: { active: true },
+    编辑框没有文字: { text: "   \n" },
+    没有选中会话: { selectedId: null },
+  };
+  for (const [name, overrides] of Object.entries(cases)) {
+    const h = await makeWarmHarness(overrides);
+    h.warmSessionOnInput();
+    assert.equal(h.calls.length, 0, name);
+    h.fx.composer.dispose();
+  }
+
+  // 旧用例 3（11-compaction-fork-scheduled.case.mjs:3039）：请求失败静默，不提示也不影响输入，失败后仍按 90 秒限频
+  let attempts = 0;
+  const h3 = await makeWarmHarness({
+    callImpl: async () => {
+      attempts += 1;
+      throw new Error("服务端暂时不可用");
+    },
+  });
+  h3.warmSessionOnInput();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(attempts, 1);
+  assert.equal(h3.fx.notices.length, 0);
+  h3.advance(89_000);
+  h3.warmSessionOnInput();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(attempts, 1, "失败后仍按间隔限频，不会被每个按键重试");
+  h3.advance(2_000);
+  h3.warmSessionOnInput();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(attempts, 2);
+  h3.fx.composer.dispose();
+
+  // 4) WorkspaceRootApp 输入事件必须调用 composer.warmSessionOnInput
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(rootSrc, /composer\.warmSessionOnInput\(/, "WorkspaceRootApp 输入事件必须调用 composer.warmSessionOnInput");
+});
+
+// 尾项接线核对（LP-0198 删除确认弹窗文案/按钮/confirming 锁 + LP-0518 projectPendingReceipts 透传）
+test("[LP-0198/LP-0518] WorkspaceRootApp 删除确认弹窗文案与 confirming 锁及 projectPendingReceipts 透传选项", () => {
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(
+    rootSrc,
+    /将永久删除「\$\{confirmState\.thread\.title \|\| "未命名会话"\}」及其原生会话历史与草稿，不可恢复；项目文件不受影响。/,
+    "LP-0198：主会话删除确认文案须保留永久删除、原生会话历史与草稿、不可恢复与项目文件不受影响",
+  );
+  assert.match(rootSrc, /confirmState\?\.kind === "delete"[\s\S]{0,40}"删除会话"/, "LP-0198：删除确认主按钮文案须为「删除会话」");
+  assert.match(rootSrc, /beginDeletionConfirm\(/, "LP-0198：打开删除确认弹窗前须登记 confirming 锁");
+  assert.match(rootSrc, /cancelDeletionConfirm\(/, "LP-0198：取消或退出删除确认弹窗须释放 confirming 锁");
+  assert.match(
+    rootSrc,
+    /projectPendingReceipts\(receiptOwner\?\.pending,\s*\{[\s\S]{0,220}currentDeviceId[\s\S]{0,220}backend[\s\S]{0,220}instanceDisabled/,
+    "LP-0518：WorkspaceRootApp 须向 projectPendingReceipts 透传 currentDeviceId、backend 与 instanceDisabled",
+  );
+});
+
+// ==================== LPK-queue-root-p0-01：LP-0062 / LP-0643 / LP-0644 / LP-0598 / LP-0575 ====================
+
+test("[LP-0062] 队列投影/菜单/压缩提交与 Claude 能力透传（搬运 05-goal-queue-compaction.case.mjs:1324-1872）", async () => {
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const server = await getComposerSsrServer();
+  const queueMod = await server.ssrLoadModule("/src/workspace/conversation/QueueSection.tsx");
+  const rootMod = await server.ssrLoadModule("/src/workspace/WorkspaceRootApp.tsx");
+  const compactionMod = await server.ssrLoadModule("/src/protocol/conversation/compaction.ts");
+  const coreStateMod = await server.ssrLoadModule("/src/protocol/core/state.ts");
+  const { projectQueuedMessages } = viewProjectors;
+
+  assert.equal(typeof queueMod.resolveQueuedRowPresentation, "function", "QueueSection 须导出 resolveQueuedRowPresentation");
+  assert.equal(typeof rootMod.resolveCompactionSubmitBlockReason, "function", "WorkspaceRootApp 须导出 resolveCompactionSubmitBlockReason");
+
+  const noop = () => {};
+  const rowPres = (item, opts = {}) =>
+    queueMod.resolveQueuedRowPresentation({
+      item,
+      index: opts.index ?? 0,
+      backend: opts.backend ?? "codex",
+      supportsRemoteQueue: opts.supportsRemoteQueue ?? false,
+      supportsQueueSendNow: opts.supportsQueueSendNow ?? false,
+      active: opts.active ?? false,
+      compacting: opts.compacting ?? false,
+      waitingForForm: opts.waitingForForm ?? false,
+      readOnly: opts.readOnly ?? false,
+      busy: opts.busy ?? false,
+      onEditQueued: noop,
+      onPauseQueued: noop,
+      onResumeQueued: noop,
+      onDeleteQueued: noop,
+    });
+
+  // 1) C2-0456：排队压缩按操作展示，可删除和重排，执行中不能引导或编辑
+  const compactMsgs = projectQueuedMessages([
+    { id: "compact", action: "compact", text: "压缩上下文", submission: { status: "queued" } },
+    { id: "ordinary", text: "普通消息", submission: { status: "queued" } },
+  ]);
+  assert.equal(compactMsgs[0].canSendNow, true, "缺省 canSendNow 必须默认为 true");
+  const compactActive = rowPres(compactMsgs[0], { active: true });
+  assert.equal(compactActive.primaryDisabled, true);
+  assert.deepEqual(
+    compactActive.menuItems.map(m => m.id),
+    ["pause", "remove"],
+  );
+  assert.equal(queueMod.isQueueSectionReorderAllowed(compactMsgs, { hasOnReorder: true }), true);
+  assert.equal(rowPres(compactMsgs[0], { active: false }).primaryDisabled, false);
+
+  // 2) C2-0457：已接受的本地队列残留不算待执行，不提供引导/编辑/重排，保留明确移除入口
+  const mixedAccepted = projectQueuedMessages([
+    { id: "consumed", clientUserMessageId: "client-a", text: "已接受的原消息", submission: { status: "queued" }, remoteDeliveryState: "accepted" },
+    { id: "waiting", clientUserMessageId: "client-b", text: "尚未执行的消息", submission: { status: "queued" } },
+  ]);
+  const acceptedHtml = renderToStaticMarkup(
+    React.createElement(queueMod.QueueSection, {
+      items: mixedAccepted,
+      supportsRemoteQueue: false,
+      active: false,
+      onReorderQueued: noop,
+      onSteerQueued: noop,
+      onEditQueued: noop,
+      onPauseQueued: noop,
+      onDeleteQueued: noop,
+    }),
+  );
+  assert.ok(acceptedHtml.includes('aria-label="原生消息队列，1 条待执行，1 条已发送待同步"'));
+  assert.equal(queueMod.isQueueSectionReorderAllowed(mixedAccepted, { hasOnReorder: true }), false, "含 accepted 残留项时不得允许重排");
+  const acceptedPres = rowPres(mixedAccepted[0]);
+  assert.equal(acceptedPres.primaryDisabled, true);
+  assert.equal(acceptedPres.primaryAriaLabel, "消息已发送，队列记录待同步");
+  assert.equal(acceptedPres.menuDisabled, false);
+  assert.equal(acceptedPres.menuItems.find(m => m.id === "edit")?.disabled, true);
+  assert.equal(acceptedPres.menuItems.find(m => m.id === "remove")?.label, "移除已发送记录");
+  assert.equal(rowPres(mixedAccepted[1]).primaryDisabled, false);
+
+  // 3) C2-0458 & C2-0459：普通队列 & 主/侧边压缩期间仅禁引导，编辑/删除/排序可用
+  const normalPair = projectQueuedMessages([
+    { id: "a", text: "待执行-a", submission: { status: "queued" } },
+    { id: "b", text: "待执行-b", submission: { status: "queued" } },
+  ]);
+  const normalHtml = renderToStaticMarkup(
+    React.createElement(queueMod.QueueSection, {
+      items: normalPair,
+      supportsRemoteQueue: false,
+      onReorderQueued: noop,
+      onSteerQueued: noop,
+      onEditQueued: noop,
+      onPauseQueued: noop,
+      onDeleteQueued: noop,
+    }),
+  );
+  assert.ok(normalHtml.includes('aria-label="原生消息队列，2 条待执行"'));
+  for (const item of normalPair) {
+    const p = rowPres(item);
+    assert.equal(p.primaryDisabled, false);
+    assert.equal(p.menuItems.find(m => m.id === "edit")?.disabled, false);
+    assert.equal(p.menuItems.find(m => m.id === "remove")?.label, "删除消息");
+    const c = rowPres(item, { compacting: true });
+    assert.equal(c.primaryDisabled, true);
+    assert.equal(c.menuDisabled, false);
+    assert.equal(c.menuItems.find(m => m.id === "edit")?.disabled, false);
+    assert.equal(c.menuItems.find(m => m.id === "remove")?.disabled, false);
+  }
+  assert.equal(queueMod.isQueueSectionReorderAllowed(normalPair, { hasOnReorder: true }), true);
+
+  // 4) C2-0460：compactionQueueSendReason 已确认压缩放行、未知回执与旧授权拦截，且接入 WorkspaceRootApp 提交路径
+  const prevSession = coreStateMod.session;
+  try {
+    coreStateMod.setSession({ device: { id: "dev-lp62" }, capabilities: { compactionQueueSend: true } });
+    compactionMod.compactions.set("side-lp62", { state: "running", nativeConfirmed: true, threadId: "side-lp62" });
+    assert.equal(rootMod.resolveCompactionSubmitBlockReason({ creating: false, threadId: "side-lp62", compactionLocked: true }), "");
+    compactionMod.compactions.set("side-lp62", { state: "unknown", threadId: "side-lp62" });
+    assert.match(rootMod.resolveCompactionSubmitBlockReason({ creating: false, threadId: "side-lp62", compactionLocked: true }), /结果仍待确认/);
+    compactionMod.compactions.set("side-lp62", { state: "running", deviceId: "old-dev", threadId: "side-lp62" });
+    assert.match(rootMod.resolveCompactionSubmitBlockReason({ creating: false, threadId: "side-lp62", compactionLocked: true }), /旧设备授权/);
+  } finally {
+    compactionMod.compactions.delete("side-lp62");
+    coreStateMod.setSession(prevSession);
+  }
+
+  // 5) C2-0461 & C2-0462：Claude 非 remoteQueue（queueSendNow）与 remoteQueue 双模式
+  const claudeNative = projectQueuedMessages([
+    { id: "a", text: "待执行-a" },
+    { id: "b", text: "待执行-b" },
+  ]);
+  const claudeSendAllHtml = renderToStaticMarkup(
+    React.createElement(queueMod.QueueSection, {
+      items: claudeNative,
+      backend: "claude",
+      supportsRemoteQueue: false,
+      supportsQueueSendNow: true,
+      active: true,
+      onReorderQueued: noop,
+      onSteerQueued: noop,
+      onEditQueued: noop,
+      onPauseQueued: noop,
+      onDeleteQueued: noop,
+    }),
+  );
+  assert.equal((claudeSendAllHtml.match(/立即执行全部/g) ?? []).length, 1);
+  assert.equal(claudeSendAllHtml.includes('data-role="queued-more-btn"'), false);
+  assert.equal(claudeSendAllHtml.includes('data-reorderable="true"'), false);
+  const claudeNoSendAllHtml = renderToStaticMarkup(
+    React.createElement(queueMod.QueueSection, {
+      items: claudeNative,
+      backend: "claude",
+      supportsRemoteQueue: false,
+      supportsQueueSendNow: false,
+      active: true,
+      onSteerQueued: noop,
+    }),
+  );
+  assert.equal(claudeNoSendAllHtml.includes("立即执行全部"), false);
+
+  const claudeRemote = projectQueuedMessages([
+    { id: "B", text: "待发送-B", submission: { status: "queued" } },
+    { id: "C", text: "待发送-C", submission: { status: "queued" } },
+    { id: "D", text: "待发送-D", submission: { status: "queued" } },
+  ]);
+  const claudeRemoteHtml = renderToStaticMarkup(
+    React.createElement(queueMod.QueueSection, {
+      items: claudeRemote,
+      backend: "claude",
+      supportsRemoteQueue: true,
+      supportsQueueSendNow: false,
+      active: true,
+      onReorderQueued: noop,
+      onSteerQueued: noop,
+      onEditQueued: noop,
+      onPauseQueued: noop,
+      onDeleteQueued: noop,
+    }),
+  );
+  assert.ok(claudeRemoteHtml.includes('aria-label="远程待发送队列，3 条待执行"'));
+  assert.equal(queueMod.isQueueSectionReorderAllowed(claudeRemote, { hasOnReorder: true, backend: "claude", supportsRemoteQueue: true }), true);
+  const claudeAccepted = projectQueuedMessages([
+    { id: "B", text: "已接收", remoteDeliveryState: "accepted", submission: { status: "accepted" }, canSendNow: false },
+  ]);
+  const claudeAcceptedHtml = renderToStaticMarkup(
+    React.createElement(queueMod.QueueSection, {
+      items: claudeAccepted,
+      backend: "claude",
+      supportsRemoteQueue: true,
+      active: true,
+      onSteerQueued: noop,
+      onEditQueued: noop,
+      onPauseQueued: noop,
+      onDeleteQueued: noop,
+    }),
+  );
+  assert.equal(claudeAcceptedHtml.includes('data-role="queued-more-btn"'), false);
+  assert.equal(rowPres(claudeAccepted[0], { backend: "claude", supportsRemoteQueue: true, active: true }).primaryDisabled, true);
+
+  // 6) C2-0463 & C2-0464 & C2-0465 & C2-0467：原生暂停、恢复执行、手动暂停、系统暂停与 recovering 过渡态
+  for (const submission of [undefined, { status: "queued" }]) {
+    const [pausedMsg] = projectQueuedMessages([{ id: "orig", text: "原图文消息", pausedReason: "原生准备失败", ...(submission ? { submission } : {}) }]);
+    const idleP = rowPres(pausedMsg, { active: false });
+    assert.equal(idleP.primaryLabel, "重试");
+    assert.equal(idleP.primaryAriaLabel, "重试此队列消息");
+    assert.equal(idleP.primaryTitle, "原生准备失败");
+    assert.equal(idleP.primaryDisabled, false);
+    const activeP = rowPres(pausedMsg, { active: true });
+    assert.equal(activeP.primaryLabel, "引导");
+    assert.equal(activeP.primaryAriaLabel, "引导此队列消息");
+    assert.equal(activeP.primaryDisabled, false);
+  }
+  const [normalM, manualM, compactManualM, sysPausedM, recoveringM] = projectQueuedMessages([
+    { id: "m1", text: "第一条", submission: { status: "queued" }, canSendNow: true },
+    { id: "m2", text: "手动暂停", manualPaused: true, pausedReason: "已暂停自动发送，点击重试恢复", submission: { status: "queued" }, canSendNow: true },
+    {
+      id: "m3",
+      action: "compact",
+      text: "压缩上下文",
+      manualPaused: true,
+      pausedReason: "已暂停自动发送，点击重试恢复",
+      submission: { status: "queued" },
+      canSendNow: true,
+    },
+    {
+      id: "m-sys",
+      text: "系统暂停",
+      paused: true,
+      manualPaused: false,
+      pausedReason: "上一轮执行出错，队列已暂停",
+      submission: { status: "queued" },
+      canSendNow: true,
+    },
+    {
+      id: "m-rec",
+      text: "恢复核对中",
+      paused: false,
+      manualPaused: false,
+      pausedReason: "上次任务状态待核对",
+      submission: { status: "queued" },
+      canSendNow: true,
+    },
+  ]);
+  for (const active of [true, false]) {
+    const nm = rowPres(normalM, { active });
+    assert.deepEqual(
+      nm.menuItems.map(o => o.label),
+      ["编辑消息", "暂停消息", "删除消息"],
+    );
+    assert.equal(nm.menuItems[1].disabled, false);
+    const mm = rowPres(manualM, { active });
+    assert.equal(mm.primaryLabel, "重试");
+    assert.equal(mm.primaryDisabled, false);
+    assert.equal(mm.menuItems[1].label, "暂停消息", "手动暂停菜单项必须保持「暂停消息」并禁用，绝不替换为「恢复发送」");
+    assert.equal(mm.menuItems[1].disabled, true);
+    const cm = rowPres(compactManualM, { active });
+    assert.deepEqual(
+      cm.menuItems.map(o => o.label),
+      ["暂停消息", "删除消息"],
+    );
+    assert.equal(cm.primaryLabel, "重试");
+    assert.equal(cm.primaryDisabled, false);
+  }
+  assert.equal(rowPres(sysPausedM, { active: true }).menuItems[1].disabled, true, "系统暂停项在执行中必须禁用暂停菜单");
+  assert.equal(rowPres(recoveringM, { active: true }).menuItems[1].disabled, false, "显式 paused:false 的 recovering 过渡项允许单条暂停");
+
+  // 7) C2-0469 & C2-0470：receiptStore pending / checking / unknown / outcome-unknown 精确区分
+  const [nativeUnknown] = projectQueuedMessages([{ id: "q-unk", text: "原消息", pausedReason: "旧异常", submission: { status: "outcome-unknown" } }]);
+  assert.equal(rowPres(nativeUnknown).primaryLabel, "待确认");
+  assert.equal(rowPres(nativeUnknown).primaryDisabled, true);
+
+  for (const [action, expectedText] of [
+    ["pauseQueued", "暂停中"],
+    ["resumeQueued", "恢复中"],
+    ["steerQueued", "引导中"],
+  ]) {
+    const [inFlight] = projectQueuedMessages([{ id: "m1", text: "原引导", submission: { status: "sending" } }], {
+      threadId: "main",
+      activeReceipt: { action, threadId: "main", messageId: "m1", receiptState: "pending" },
+    });
+    const pIn = rowPres(inFlight);
+    assert.equal(pIn.pendingInFlight, true);
+    assert.equal(pIn.primaryLabel, expectedText);
+    assert.equal(pIn.primaryDisabled, true);
+  }
+  for (const state of ["checking", "unknown"]) {
+    const [uncertain] = projectQueuedMessages([{ id: "m1", text: "原引导", submission: { status: "sending" } }], {
+      threadId: "main",
+      activeReceipt: { action: "steerQueued", threadId: "main", messageId: "m1", receiptState: state },
+    });
+    const pUn = rowPres(uncertain);
+    assert.equal(pUn.awaitingReceipt, true);
+    assert.equal(pUn.primaryLabel, "待确认");
+    assert.equal(pUn.primaryDisabled, true);
+  }
+  const [nativeOverridesPending] = projectQueuedMessages([{ id: "m1", text: "原引导", submission: { status: "outcome-unknown" } }], {
+    threadId: "main",
+    activeReceipt: { action: "steerQueued", threadId: "main", messageId: "m1", receiptState: "pending" },
+  });
+  assert.equal(rowPres(nativeOverridesPending).primaryLabel, "待确认", "原生 outcome-unknown 不能被 pending 遮盖");
+
+  // 8) WorkspaceRootApp 真实接线核对（remoteQueue、queueSendNowSupported、projectQueuedMessages 传 activeReceipt、compaction 拦截与空闲 resume 补刷）
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.doesNotMatch(rootSrc, /supportsRemoteQueue:\s*true\b/, "WorkspaceRootApp 不得硬编码 supportsRemoteQueue: true");
+  assert.match(rootSrc, /supportsRemoteQueue:\s*threadCapsRec\?\.remoteQueue === true/, "WorkspaceRootApp 须读取 threadCapsRec?.remoteQueue");
+  assert.match(rootSrc, /queueSendNowSupported:\s*threadCapsRec\?\.queueSendNow === true/, "WorkspaceRootApp 须透传 queueSendNowSupported");
+  assert.match(
+    rootSrc,
+    /projectQueuedMessages\(displayFallback\.queuedMessages,\s*\{[\s\S]{0,160}activeReceipt:\s*receiptOwner\?\.pending\s*\?\?\s*null/,
+    "WorkspaceRootApp 须向 projectQueuedMessages 传入 activeReceipt",
+  );
+  assert.match(rootSrc, /resolveCompactionSubmitBlockReason\(/, "WorkspaceRootApp 提交路径须接入 compactionQueueSendReason 校验");
+});
+
+test("[LP-0643] 队列写操作确认投影、6 条无障碍描述、手柄防原生拖拽与键盘重排回焦", async () => {
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const server = await getComposerSsrServer();
+  const queueMod = await server.ssrLoadModule("/src/workspace/conversation/QueueSection.tsx");
+  const { projectQueuedMessages } = viewProjectors;
+
+  assert.equal(typeof queueMod.focusReorderedQueueHandle, "function", "QueueSection 须导出 focusReorderedQueueHandle");
+
+  // 1) 6 条主按钮无障碍 aria-label 逐条对齐 queue.js:658-668
+  const cases = [
+    [{ id: "1", text: "a", remoteDeliveryState: "accepted" }, {}, "消息已发送，队列记录待同步"],
+    [{ id: "2", text: "a" }, { activeReceipt: { action: "steerQueued", threadId: "t1", messageId: "2", receiptState: "pending" } }, "正在引导此队列消息"],
+    [{ id: "3", text: "a" }, { activeReceipt: { action: "pauseQueued", threadId: "t1", messageId: "3", receiptState: "pending" } }, "正在暂停此队列消息"],
+    [{ id: "4", text: "a" }, { activeReceipt: { action: "resumeQueued", threadId: "t1", messageId: "4", receiptState: "pending" } }, "正在恢复此队列消息"],
+    [{ id: "5", text: "a" }, { activeReceipt: { action: "steerQueued", threadId: "t1", messageId: "5", receiptState: "unknown" } }, "队列消息结果待确认"],
+    [{ id: "6", text: "a", manualPaused: true }, {}, "重试此队列消息"],
+  ];
+  for (const [raw, projOpts, expectedAria] of cases) {
+    const [item] = projectQueuedMessages([raw], { threadId: "t1", ...projOpts });
+    const html = renderToStaticMarkup(
+      React.createElement(queueMod.QueueSection, {
+        items: [item],
+        threadId: "t1",
+        onSteerQueued: () => {},
+        onResumeQueued: () => {},
+        onPauseQueued: () => {},
+        onDeleteQueued: () => {},
+      }),
+    );
+    assert.ok(html.includes(`aria-label="${expectedAria}"`), `缺失主按钮无障碍文案：${expectedAria}`);
+  }
+
+  // 2) 手柄 aria-label="拖动调整排队顺序" 且整行不开启 HTML5 draggable，手柄阻止 ondragstart
+  const two = projectQueuedMessages([
+    { id: "m1", text: "第一条" },
+    { id: "m2", text: "第二条" },
+  ]);
+  const listHtml = renderToStaticMarkup(
+    React.createElement(queueMod.QueueSection, {
+      items: two,
+      onReorderQueued: () => {},
+      onSteerQueued: () => {},
+    }),
+  );
+  assert.ok(listHtml.includes('aria-label="拖动调整排队顺序"'), "拖动手柄 aria-label 须为「拖动调整排队顺序」");
+  assert.equal(listHtml.includes('draggable="true"'), false, "队列行不得开启 HTML5 draggable 干扰指针拖拽");
+  const queueSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/QueueSection.tsx"), "utf8");
+  assert.match(queueSrc, /onDragStart=\{[^}]*preventDefault\(\)/, "拖动手柄必须阻止原生 dragstart");
+
+  // 3) 键盘重排后回焦原手柄并按可视边界滚动对齐（queue.js:222-233）
+  let focusedOpts = null;
+  const fakeHandle = {
+    focus(opts) {
+      focusedOpts = opts;
+    },
+  };
+  const fakeList = {
+    scrollTop: 50,
+    getBoundingClientRect: () => ({ top: 100, bottom: 200 }),
+    querySelectorAll: () => [
+      {
+        dataset: { messageId: "m2" },
+        querySelector: sel => (sel === ".queued-drag-handle" ? fakeHandle : null),
+        getBoundingClientRect: () => ({ top: 180, bottom: 230 }),
+      },
+    ],
+  };
+  const focused = queueMod.focusReorderedQueueHandle(fakeList, "m2");
+  assert.equal(focused, true);
+  assert.deepEqual(focusedOpts, { preventScroll: true });
+  assert.equal(fakeList.scrollTop, 80, "行底超出容器底 30px 时应向下滚动 30px");
+});
+
+test("[LP-0644] 队列压缩文案、固定「暂停消息」菜单、菜单键盘展开与右键键盘定位", async () => {
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const server = await getComposerSsrServer();
+  const queueMod = await server.ssrLoadModule("/src/workspace/conversation/QueueSection.tsx");
+  const { projectQueuedMessages } = viewProjectors;
+
+  assert.equal(typeof queueMod.isKeyboardContextMenuTrigger, "function", "QueueSection 须导出 isKeyboardContextMenuTrigger");
+
+  // 1) 压缩项执行中/空闲与普通项 3 条主按钮 aria-label
+  const [compactItem, normalItem] = projectQueuedMessages([
+    { id: "c1", action: "compact", text: "压缩上下文" },
+    { id: "n1", text: "普通排队消息" },
+  ]);
+  const activeCompactHtml = renderToStaticMarkup(React.createElement(queueMod.QueueSection, { items: [compactItem], active: true, onSteerQueued: () => {} }));
+  assert.ok(activeCompactHtml.includes('aria-label="等待当前任务结束后压缩"'));
+  const idleCompactHtml = renderToStaticMarkup(React.createElement(queueMod.QueueSection, { items: [compactItem], active: false, onSteerQueued: () => {} }));
+  assert.ok(idleCompactHtml.includes('aria-label="执行排队压缩"'));
+  const normalHtml = renderToStaticMarkup(React.createElement(queueMod.QueueSection, { items: [normalItem], active: true, onSteerQueued: () => {} }));
+  assert.ok(normalHtml.includes('aria-label="引导此队列消息"'));
+
+  // 2) 严禁出现擅自改写的「恢复发送」菜单项；菜单按钮支持 ArrowUp/ArrowDown 展开；键盘 contextmenu 识别准确
+  const queueSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/QueueSection.tsx"), "utf8");
+  assert.equal(queueSrc.includes("恢复发送"), false, "QueueSection 不得把「暂停消息」替换为「恢复发送」");
+  assert.match(queueSrc, /ArrowDown[\s\S]{0,80}ArrowUp|ArrowUp[\s\S]{0,80}ArrowDown/, "菜单触发按钮须支持 ArrowUp/ArrowDown 展开");
+  assert.equal(queueMod.isKeyboardContextMenuTrigger({ clientX: 0, clientY: 0, button: -1, pointerType: "" }), true);
+  assert.equal(queueMod.isKeyboardContextMenuTrigger({ clientX: 120, clientY: 240, button: 2, pointerType: "mouse" }), false);
+  assert.equal(queueMod.isKeyboardContextMenuTrigger({ clientX: 100, clientY: 180, button: 0, pointerType: "touch" }), false);
+});
+
+test("[LP-0598] 目标提交恢复横幅全分支与跨会话隔离核对（搬运 cross-device-recovery-audit.test.mjs:966）", async () => {
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const server = await getComposerSsrServer();
+  const auxMod = await server.ssrLoadModule("/src/workspace/conversation/ComposerAuxBars.tsx");
+
+  assert.equal(typeof auxMod.resolveGoalComposerRecoveryModel, "function", "ComposerAuxBars 须导出 resolveGoalComposerRecoveryModel");
+  assert.equal(typeof auxMod.GoalComposerRecoveryBanner, "function", "ComposerAuxBars 须导出 GoalComposerRecoveryBanner");
+
+  const now = Date.now();
+  const baseUnknown = {
+    id: "g-rec-1",
+    action: "create",
+    deviceId: "dev-1",
+    createdAt: now - 60_000,
+    recoveryState: "unknown",
+    payload: { threadId: "thread-a", projectId: "proj-1", backend: "codex", instanceId: "inst-1", goalMode: true },
+    draft: { text: "目标内容", goalMode: true },
+  };
+  const baseFailed = { ...baseUnknown, id: "g-rec-2", recoveryState: "failed" };
+
+  // 1) 同设备/非活跃 pending/防闪现守卫
+  assert.equal(
+    auxMod.resolveGoalComposerRecoveryModel({
+      recoveries: new Map([["thread-a", baseUnknown]]),
+      selectedThreadId: "thread-a",
+      creating: false,
+      currentDeviceId: "dev-other",
+      activePendingId: null,
+    }),
+    null,
+    "异设备恢复记录不得渲染",
+  );
+  assert.equal(
+    auxMod.resolveGoalComposerRecoveryModel({
+      recoveries: new Map([["thread-a", baseUnknown]]),
+      selectedThreadId: "thread-a",
+      creating: false,
+      currentDeviceId: "dev-1",
+      activePendingId: "g-rec-1",
+    }),
+    null,
+    "与当前活跃 pending 相同 id 时不得重复渲染恢复横幅",
+  );
+
+  // 2) 新建页查看已创建会话恢复记录（failed）：仅展示「打开已创建会话」与「不再恢复」
+  const creatingModel = auxMod.resolveGoalComposerRecoveryModel({
+    recoveries: new Map([["thread-a", baseFailed]]),
+    selectedThreadId: null,
+    creating: true,
+    currentNewDraftKey: "new:proj-1:codex:inst-1",
+    currentDeviceId: "dev-1",
+    activePendingId: null,
+    connected: false,
+  });
+  assert.ok(creatingModel);
+  assert.equal(creatingModel.showOpenCreatedThread, true);
+  assert.equal(creatingModel.openCreatedThreadDisabled, true, "离线时「打开已创建会话」禁用");
+  assert.equal(creatingModel.showDismiss, true);
+  assert.equal(creatingModel.showCheckReceipt, false);
+  const creatingHtml = renderToStaticMarkup(React.createElement(auxMod.GoalComposerRecoveryBanner, { model: creatingModel }));
+  assert.ok(creatingHtml.includes("打开已创建会话"));
+  assert.ok(creatingHtml.includes('aria-label="打开已创建会话中的目标草稿，不会重建或重发首条"'));
+  assert.ok(creatingHtml.includes("不再恢复"));
+  assert.ok(creatingHtml.includes('aria-label="仅关闭本次本地恢复提示，保留当前草稿和已保存目标"'));
+
+  // 3) 同会话 unknown 态 + 跨会话 pending 隔离（搬运 cross-device-recovery-audit.test.mjs:966）
+  const unknownModel = auxMod.resolveGoalComposerRecoveryModel({
+    recoveries: new Map([["thread-a", baseUnknown]]),
+    selectedThreadId: "thread-a",
+    creating: false,
+    currentDeviceId: "dev-1",
+    activePendingId: null,
+    hasUnfinishedGoal: false,
+    connected: true,
+    busy: false,
+    threadPendingReceipt: { id: "other-p", threadId: "thread-b" },
+    isFeedbackReady: () => true,
+  });
+  assert.ok(unknownModel);
+  assert.equal(unknownModel.message, "正在确认目标设置结果。");
+  assert.equal(unknownModel.showDismiss, false, "unknown 态不提供「不再恢复」");
+  assert.equal(unknownModel.showCheckReceipt, true);
+  assert.equal(unknownModel.showManualVerify, true);
+  assert.equal(unknownModel.manualVerifyDisabled, false, "其他会话 thread-b 的 pending 不得禁用 thread-a 的已人工核对按钮");
+  const sameThreadBlocked = auxMod.resolveGoalComposerRecoveryModel({
+    recoveries: new Map([["thread-a", baseUnknown]]),
+    selectedThreadId: "thread-a",
+    creating: false,
+    currentDeviceId: "dev-1",
+    activePendingId: null,
+    connected: true,
+    busy: false,
+    threadPendingReceipt: { id: "other-p", threadId: "thread-a" },
+    isFeedbackReady: () => true,
+  });
+  assert.equal(sameThreadBlocked.manualVerifyDisabled, true, "同会话其他未结案回执必须禁用已人工核对");
+
+  // 4) unfinishedGoal 优先文案与按钮全量 aria-label
+  const unfinishedModel = auxMod.resolveGoalComposerRecoveryModel({
+    recoveries: new Map([["thread-a", baseUnknown]]),
+    selectedThreadId: "thread-a",
+    creating: false,
+    currentDeviceId: "dev-1",
+    activePendingId: null,
+    hasUnfinishedGoal: true,
+    connected: true,
+    isFeedbackReady: () => true,
+  });
+  assert.equal(unfinishedModel.message, "此会话已有未完成目标，请从上方目标栏核对或编辑；本次目标草稿仍保留。");
+  const fullHtml = renderToStaticMarkup(React.createElement(auxMod.GoalComposerRecoveryBanner, { model: unfinishedModel }));
+  for (const text of [
+    "此会话已有未完成目标，请从上方目标栏核对或编辑；本次目标草稿仍保留。",
+    "查原回执",
+    "只查询原目标提交回执，不会重新设置目标",
+    "已人工核对",
+    "在本机核对后解除目标设置锁定",
+    "恢复目标草稿",
+    "将本次保留的目标草稿恢复到输入框",
+  ]) {
+    assert.ok(fullHtml.includes(text), `GoalComposerRecoveryBanner 缺失文案或无障碍标签：${text}`);
+  }
+
+  // 5) WorkspaceRootApp & ConversationDockStage 真实接线核对
+  const dockSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationDockStage.tsx"), "utf8");
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(dockSrc, /GoalComposerRecoveryBanner/, "ConversationDockStage 须渲染 GoalComposerRecoveryBanner");
+  assert.match(rootSrc, /resolveGoalComposerRecoveryModel\(/, "WorkspaceRootApp 须接入 resolveGoalComposerRecoveryModel");
+  assert.match(rootSrc, /原目标回执尚未确认：/, "WorkspaceRootApp 查原回执失败须提示「原目标回执尚未确认：」");
+  assert.match(rootSrc, /请先核对当前提交回执/, "WorkspaceRootApp 点击已人工核对须实时二检并提示「请先核对当前提交回执」");
+});
+
+test("[LP-0575] 切会话光标定位末尾、空编辑区跨端焦点与延迟取消守卫（搬运 10-workspace-metrics-prosemirror.case.mjs:3040-3135）", async () => {
+  const server = await getComposerSsrServer();
+  const pmBridgeMod = await server.ssrLoadModule("/src/workspace/conversation/prosemirrorPromptBridge.ts");
+  const rootMod = await server.ssrLoadModule("/src/workspace/WorkspaceRootApp.tsx");
+
+  assert.equal(typeof pmBridgeMod.shouldAutoFocusEmptyPrompt, "function", "prosemirrorPromptBridge 须导出 shouldAutoFocusEmptyPrompt");
+  assert.equal(typeof pmBridgeMod.canAutoFocusPrompt, "function", "prosemirrorPromptBridge 须导出 canAutoFocusPrompt");
+  assert.equal(typeof pmBridgeMod.focusPromptEditorAtEnd, "function", "prosemirrorPromptBridge 须导出 focusPromptEditorAtEnd");
+  assert.equal(typeof pmBridgeMod.createPromptEndFocusController, "function", "prosemirrorPromptBridge 须导出 createPromptEndFocusController");
+
+  // 1) 跨端空编辑区自动聚焦判定
+  assert.equal(pmBridgeMod.shouldAutoFocusEmptyPrompt({ isAndroidContainer: false, isDesktopClient: false, matchMedia: () => ({ matches: false }) }), true);
+  assert.equal(
+    pmBridgeMod.shouldAutoFocusEmptyPrompt({ isAndroidContainer: false, isDesktopClient: true, matchMedia: () => ({ matches: true }) }),
+    true,
+    "Elves 客户端含粗指针仍自动聚焦空编辑区",
+  );
+  assert.equal(
+    pmBridgeMod.shouldAutoFocusEmptyPrompt({ isAndroidContainer: true, isDesktopClient: false, matchMedia: () => ({ matches: false }) }),
+    false,
+    "Android 容器空编辑区不自动聚焦",
+  );
+  assert.equal(
+    pmBridgeMod.shouldAutoFocusEmptyPrompt({ isAndroidContainer: false, isDesktopClient: false, matchMedia: () => ({ matches: true }) }),
+    false,
+    "纯触屏移动网页空编辑区不自动聚焦",
+  );
+
+  // 2) 有内容全端定位末尾；空编辑区仅 PC/Elves 聚焦
+  assert.equal(pmBridgeMod.canAutoFocusPrompt({ text: "", hasInlineTokens: false }, { allowEmpty: false }), false);
+  assert.equal(
+    pmBridgeMod.canAutoFocusPrompt({ text: "", hasInlineTokens: true }, { allowEmpty: true, isAndroidContainer: true, isDesktopClient: false }),
+    true,
+    "Android/纯触屏仅含行内标签时仍自动聚焦末尾",
+  );
+
+  // 3) 延迟聚焦控制器：立即定位一次并释放监听、disabled 等待解禁后定位、14 种交互/归属/环境取消条件
+  const makeFocusHarness = (opts = {}) => {
+    const listeners = new Map();
+    const doc = {
+      hidden: false,
+      activeElement: null,
+      hasFocus: () => true,
+      querySelector: sel => (sel === "dialog[open]" && state.dialog ? {} : null),
+      addEventListener(name, fn) {
+        if (!listeners.has(name)) listeners.set(name, new Set());
+        listeners.get(name).add(fn);
+      },
+      removeEventListener(name, fn) {
+        listeners.get(name)?.delete(fn);
+      },
+    };
+    const win = {
+      addEventListener: (name, fn) => doc.addEventListener(name, fn),
+      removeEventListener: (name, fn) => doc.removeEventListener(name, fn),
+    };
+    const state = {
+      text: opts.text ?? "保留的多行草稿\n接着编辑",
+      hasInlineTokens: Boolean(opts.hasInlineTokens),
+      disabled: Boolean(opts.disabled),
+      threadId: "thread-a",
+      version: 1,
+      scope: "scope-1",
+      pageLeaving: false,
+      dialog: false,
+      inert: false,
+      compactApproval: false,
+      focusCalls: 0,
+      scrollTop: 0,
+      focusedOffsets: [],
+    };
+    const ctrl = pmBridgeMod.createPromptEndFocusController({
+      doc,
+      win,
+      isAndroidContainer: Boolean(opts.android),
+      isDesktopClient: Boolean(opts.elvesClient),
+      matchMedia: () => ({ matches: Boolean(opts.coarseTouch) }),
+      getContext: () => ({
+        isConnected: true,
+        disabled: state.disabled,
+        threadId: state.threadId,
+        selectionVersion: state.version,
+        scope: state.scope,
+        pageLeaving: state.pageLeaving,
+        inCompactApproval: state.compactApproval,
+        inHiddenOrInert: state.inert,
+        canTakeFocus: true,
+        text: state.text,
+        hasInlineTokens: state.hasInlineTokens,
+      }),
+      focusEnd: () => {
+        state.focusCalls += 1;
+        state.focusedOffsets.push(state.text.length);
+        state.scrollTop = 240;
+        return true;
+      },
+    });
+    return {
+      ctrl,
+      state,
+      doc,
+      listeners,
+      emit(name) {
+        for (const fn of [...(listeners.get(name) ?? [])]) fn();
+      },
+    };
+  };
+
+  const h = makeFocusHarness();
+  h.ctrl.request();
+  assert.equal(h.state.focusCalls, 1);
+  assert.equal(h.state.focusedOffsets[0], h.state.text.length);
+  assert.equal(h.state.scrollTop, 240);
+  h.ctrl.sync();
+  assert.equal(h.state.focusCalls, 1, "只定位末尾一次");
+  assert.equal(
+    [...h.listeners.values()].every(s => s.size === 0),
+    true,
+    "成功定位后释放全部监听",
+  );
+
+  // disabled 等待解禁后再定位
+  for (const initText of ["保留的多行草稿\n接着编辑", ""]) {
+    const delayed = makeFocusHarness({ text: initText, disabled: true });
+    delayed.ctrl.request();
+    assert.equal(delayed.state.focusCalls, 0);
+    delayed.state.disabled = false;
+    delayed.ctrl.sync();
+    assert.equal(delayed.state.focusCalls, 1);
+    assert.equal(delayed.state.focusedOffsets[0], initText.length);
+  }
+
+  // Android / 纯触屏空编辑区不聚焦，有行内芯片时聚焦末尾
+  for (const env of [{ android: true }, { coarseTouch: true }]) {
+    const m = makeFocusHarness({ ...env, text: "" });
+    m.ctrl.request();
+    assert.equal(m.state.focusCalls, 0);
+    m.state.hasInlineTokens = true;
+    m.ctrl.request();
+    assert.equal(m.state.focusCalls, 1);
+    assert.equal(m.state.focusedOffsets[0], 0);
+  }
+
+  // 14 种等待期取消条件
+  const cancels = [
+    x => x.emit("pointerdown"),
+    x => x.emit("keydown"),
+    x => x.emit("beforeinput"),
+    x => x.emit("compositionstart"),
+    x => x.emit("visibilitychange"),
+    x => x.emit("blur"),
+    x => x.emit("pagehide"),
+    x => {
+      x.state.threadId = "thread-c";
+    },
+    x => {
+      x.state.version += 1;
+    },
+    x => {
+      x.state.scope = "scope-2";
+    },
+    x => {
+      x.state.pageLeaving = true;
+    },
+    x => {
+      x.state.dialog = true;
+    },
+    x => {
+      x.state.inert = true;
+    },
+    x => {
+      x.doc.hidden = true;
+    },
+  ];
+  for (const cancel of cancels) {
+    const c = makeFocusHarness({ text: "", disabled: true });
+    c.ctrl.request();
+    cancel(c);
+    c.state.disabled = false;
+    c.ctrl.sync();
+    assert.equal(c.state.focusCalls, 0, "取消条件触发后不得迟到抢回焦点");
+    assert.equal(
+      [...c.listeners.values()].every(s => s.size === 0),
+      true,
+    );
+  }
+
+  // 4) WorkspaceRootApp 切换会话草稿恢复后调用 requestPromptEndFocus（同会话刷新不重置选区）
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(rootSrc, /createPromptEndFocusController\(/, "WorkspaceRootApp 须接入 createPromptEndFocusController");
+  assert.match(rootSrc, /promptEndFocus\.request\(/, "WorkspaceRootApp 切会话草稿恢复后须触发 promptEndFocus.request()");
+  assert.ok(typeof rootMod.shouldAutoFocusComposerOnSessionSwitch === "function", "保留现有 shouldAutoFocusComposerOnSessionSwitch 导出");
+});
+
+/* ---------- LPK-pane-subagent-p1-01（LP-0565 / LP-0616 / LP-0634 / LP-0639 / LP-0623） ---------- */
+
+// LP-0565：对照旧位置 assets/harness/features/conversation/history-view.js:557-585 与旧用例 15-streaming-scheduler-worker.case.mjs:3068
+test("[LP-0565] 单轮较早过程记录补载接线与 AGY 被动唤醒完整守卫（compacting / subagent viewKind / paneMode）", async () => {
+  const server = await getComposerSsrServer();
+  const rowMod = await server.ssrLoadModule("/src/workspace/conversation/ConversationMessageRow.tsx");
+  const paneSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPane.tsx"), "utf8");
+
+  // 1) AGY 被动唤醒完整守卫（输入对齐旧用例 15-streaming-scheduler-worker.case.mjs:3092-3107）：
+  // 仅末轮、antigravity、非 subagent 视图/面板、passiveActiveTurnId 命中、threadRunning=true、非 inProgress、非压缩锁定才启用
+  const agyTurn = {
+    id: "agy-turn-passive",
+    status: "completed",
+    turnStartedAtMs: 1_000,
+    turnCompletedAtMs: 13_000,
+    items: [
+      { id: "u1", type: "userMessage", content: [{ type: "text", text: "跑一下测试" }] },
+      { id: "m1", type: "agentMessage", status: "completed", text: "旧输出" },
+      { id: "c1", type: "commandExecution", status: "completed", command: "cargo test" },
+    ],
+  };
+  const now = 7_200_000;
+  const passiveActiveItems = viewProjectors.projectTurnsToTranscript([agyTurn], {
+    backend: "antigravity",
+    threadId: "t-agy-1",
+    threadRunning: true,
+    passiveActiveTurnId: "agy-turn-passive",
+    passiveStartedAtMs: now - 5_000,
+    nowMs: now,
+  });
+  const passiveAct = passiveActiveItems.find(it => it.role === "activity");
+  assert.equal(passiveAct?.activityRunning, true, "满足全部守卫条件时必须启用 passiveAgyRunning");
+  assert.equal(passiveAct?.activityStartedAtMs, now - 5_000, "被动唤醒须透传 passiveStartedAtMs");
+
+  // 1a) compacting=true / forkGate.compacting=true / retryGate.compacting=true 必须抑制 passiveAgyRunning
+  for (const extraOpts of [
+    { compacting: true },
+    { forkGate: { thread: { id: "t-agy-1", viewKind: "thread" }, compacting: true } },
+    { retryGate: { compacting: true } },
+  ]) {
+    const blocked = viewProjectors.projectTurnsToTranscript([agyTurn], {
+      backend: "antigravity",
+      threadId: "t-agy-1",
+      threadRunning: true,
+      passiveActiveTurnId: "agy-turn-passive",
+      passiveStartedAtMs: now - 5_000,
+      nowMs: now,
+      ...extraOpts,
+    });
+    const act = blocked.find(it => it.role === "activity");
+    assert.equal(act?.activityRunning, false, `压缩锁定时必须抑制 passiveAgyRunning (${JSON.stringify(extraOpts)})`);
+    assert.equal(act?.activityStartedAtMs, null, "抑制 passiveAgyRunning 时不得透传 passiveStartedAtMs");
+  }
+
+  // 1b) viewKind==="subagent"（直接传参或经 forkGate.thread.viewKind）与 paneMode==="subagent" 必须隔离抑制
+  for (const extraOpts of [{ viewKind: "subagent" }, { forkGate: { thread: { id: "t-agy-sub", viewKind: "subagent" } } }, { paneMode: "subagent" }]) {
+    const blocked = viewProjectors.projectTurnsToTranscript([agyTurn], {
+      backend: "antigravity",
+      threadId: "t-agy-sub",
+      threadRunning: true,
+      passiveActiveTurnId: "agy-turn-passive",
+      passiveStartedAtMs: now - 5_000,
+      nowMs: now,
+      ...extraOpts,
+    });
+    const act = blocked.find(it => it.role === "activity");
+    assert.equal(act?.activityRunning, false, `子代理视图/面板必须隔离抑制 passiveAgyRunning (${JSON.stringify(extraOpts)})`);
+  }
+
+  // 2) 单轮 itemsNextCursor：投影出 activityHistoryLoad，并经 buildMessageRowProps / ConversationPane 完整接线到 handleLoadTurnOlderItems
+  const gapTurn = {
+    id: "turn-gap-1",
+    status: "completed",
+    itemsNextCursor: "cursor-turn-gap-1",
+    items: [
+      { id: "u-gap", type: "userMessage", content: [{ type: "text", text: "展开更早过程" }] },
+      { id: "a-gap", type: "agentMessage", status: "completed", text: "最终答复" },
+    ],
+  };
+  const gapItems = viewProjectors.projectTurnsToTranscript([gapTurn], { backend: "codex", threadId: "t-gap" });
+  const gapAct = gapItems.find(it => it.role === "activity");
+  assert.deepEqual(gapAct?.activityHistoryLoad, { turnId: "turn-gap-1", cursor: "cursor-turn-gap-1" }, "缺口轮次须生成承载 activityHistoryLoad 的活动占位");
+
+  const loadedCalls = [];
+  const rowProps = rowMod.buildMessageRowProps({
+    props: {
+      pane: createConversationPaneIdentity({ paneId: "pane-gap-main", paneKind: "main", threadId: "t-gap", backend: "codex" }),
+      items: gapItems,
+    },
+    item: gapAct,
+    isLastItem: false,
+    isRunning: false,
+    hasActiveDock: false,
+    collapsedRetryCount: 0,
+    interactions: {
+      highlightedMessageId: null,
+      handleJumpToQuoteSource: () => {},
+      handleOpenMediaImage: () => {},
+      handleOpenMediaVideo: () => {},
+      handlePreviewMarkdownMedia: () => {},
+      handlePreviewVideo: () => {},
+    },
+    onToggleActivity: () => {},
+    onLoadOlderTurnItems: (tid, cur) => loadedCalls.push([tid, cur]),
+  });
+  assert.equal(typeof rowProps.onLoadOlderTurnItems, "function", "buildMessageRowProps 须支持传入解析后的 onLoadOlderTurnItems 覆盖回退");
+  rowProps.onLoadOlderTurnItems("turn-gap-1", "cursor-turn-gap-1");
+  assert.deepEqual(loadedCalls, [["turn-gap-1", "cursor-turn-gap-1"]], "活动组加载更早过程记录回调须透传 turnId 与 cursor");
+  assert.match(paneSrc, /onLoadOlderTurnItems:\s*handleLoadTurnOlderItems/, "ConversationPane 须将 handleLoadTurnOlderItems 透传至 MessageRow/ActivityGroup");
+});
+
+// LP-0616：对照旧位置 assets/harness/features/messages/activity.js:109-112, 324-345
+test("[LP-0616] CommandGroupBlock 无冗余 title、带 aria-busy 与较早过程记录占位行展开按需补载", async () => {
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const server = await getComposerSsrServer();
+  const { ActivityGroup } = await server.ssrLoadModule("/src/workspace/conversation/ActivityGroup.tsx");
+  const activitySrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ActivityGroup.tsx"), "utf8");
+
+  // 1) 空步骤 + historyLoad（默认收起）：展示「较早的过程记录」、aria-label、无原生 title、aria-busy="false"、不渲染面板子节点
+  const collapsedHtml = renderToStaticMarkup(
+    React.createElement(ActivityGroup, {
+      groupId: "lp0616-collapsed",
+      steps: [],
+      running: false,
+      collapsible: false,
+      showSummary: false,
+      defaultOpen: false,
+      historyLoad: { turnId: "t-hist-616", cursor: "cur-616" },
+      onLoadTurnHistory: () => {},
+    }),
+  );
+  assert.match(collapsedHtml, /class="command-group[^"]*"/, "须渲染 command-group 折叠行");
+  assert.match(
+    collapsedHtml,
+    /<details[^>]*class="command-group[^"]*"[^>]*aria-busy="false"|<details[^>]*aria-busy="false"[^>]*class="command-group[^"]*"/,
+    '非运行态 command-group <details> 自身须声明 aria-busy="false"',
+  );
+  assert.match(collapsedHtml, /aria-label="较早的过程记录，展开后加载较早的过程记录"/, "空步骤 historyLoad 须保留完整 aria-label");
+  assert.match(collapsedHtml, />较早的过程记录<\/span>/, "空步骤 historyLoad 摘要须显示「较早的过程记录」");
+  assert.doesNotMatch(collapsedHtml, /<summary[^>]*\btitle=/, "过程/思考汇总行严禁设置冗余原生 title");
+  assert.doesNotMatch(collapsedHtml, /data-role="activity-group-panel"/, "收起态不得保留面板子节点");
+
+  // 2) 展开态：渲染「加载更早的过程记录」按钮（带 data-turn-id 与 data-history-page="older"）且不显示「暂无详细步骤记录」
+  const expandedHtml = renderToStaticMarkup(
+    React.createElement(ActivityGroup, {
+      groupId: "lp0616-expanded",
+      steps: [],
+      running: false,
+      collapsible: false,
+      showSummary: false,
+      defaultOpen: true,
+      historyLoad: { turnId: "t-hist-616", cursor: "cur-616" },
+      onLoadTurnHistory: () => {},
+    }),
+  );
+  assert.match(expandedHtml, /data-role="activity-group-panel"/, "展开态须挂载 command-group-panel");
+  assert.match(expandedHtml, /data-history-page="older"[^>]*data-turn-id="t-hist-616"/, "展开态按钮须携带 historyPage 与 turnId");
+  assert.match(expandedHtml, />加载更早的过程记录<\/button>/, "展开态须渲染「加载更早的过程记录」按钮");
+  assert.doesNotMatch(expandedHtml, /暂无详细步骤记录/, "存在 historyLoad 时不得显示空步骤占位文案");
+
+  // 3) 展开触发补载回调须在事件处理外层执行而非嵌套于 React setOpen updater 内，避免 StrictMode 重复触发
+  assert.match(
+    activitySrc,
+    /用户要求减少会话正文鼠标悬停时弹出的冗余浏览器默认 title，过程\/思考汇总行仅保留 aria-label。/,
+    "ActivityGroup 须保留 LP-0616 原始需求注释",
+  );
+  assert.doesNotMatch(
+    activitySrc,
+    /setOpen\(prev\s*=>\s*\{[\s\S]{0,300}onLoadTurnHistory/,
+    "CommandGroupBlock 不得在 setOpen updater 内部调用 onLoadTurnHistory 副作用",
+  );
+});
+
+// LP-0634：对照旧位置 assets/harness/features/messages/subagents.js:189-245
+test("[LP-0634] 主会话子智能体卡片按 subagentsEnabled 置灰与 aria-disabled，非主面板与关联整页禁嵌套不误置灰", async () => {
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const server = await getComposerSsrServer();
+  const rowMod = await server.ssrLoadModule("/src/workspace/conversation/ConversationMessageRow.tsx");
+  const { SubagentCard } = await server.ssrLoadModule("/src/workspace/conversation/MessageItemViews.tsx");
+
+  assert.equal(typeof rowMod.resolveSubagentCardState, "function", "ConversationMessageRow 须导出 resolveSubagentCardState");
+
+  // 1) projectTurnsToTranscript 透传 subagentsEnabled=false -> 主面板 subagent.disabled=true；子代理面板不设 disabled
+  const subTurn = {
+    id: "turn-sub-1",
+    status: "completed",
+    items: [
+      { id: "u-sub", type: "userMessage", content: [{ type: "text", text: "派发子代理" }] },
+      {
+        id: "sa-1",
+        type: "collabAgentToolCall",
+        tool: "spawn_agent",
+        agentThreadId: "sub-thread-99",
+        receiverThreads: [{ threadId: "sub-thread-99", name: "代码审查员" }],
+        status: "completed",
+      },
+      { id: "a-sub", type: "agentMessage", status: "completed", text: "已完成" },
+    ],
+  };
+  const disabledProjected = viewProjectors.projectTurnsToTranscript([subTurn], {
+    backend: "claude",
+    threadId: "main-thread-1",
+    subagentsEnabled: false,
+  });
+  const actEntryDisabled = disabledProjected.find(it => it.role === "activity")?.activityEntries?.find(e => e.kind === "subagent");
+  assert.equal(actEntryDisabled?.subagent?.disabled, true, "主面板 subagentsEnabled=false 时投影出的子智能体须标记 disabled=true");
+
+  const sideProjected = viewProjectors.projectTurnsToTranscript([subTurn], {
+    backend: "claude",
+    threadId: "sub-thread-self",
+    paneMode: "subagent",
+    subagentsEnabled: false,
+  });
+  const actEntrySide = sideProjected.find(it => it.role === "activity")?.activityEntries?.find(e => e.kind === "subagent");
+  assert.notEqual(actEntrySide?.subagent?.disabled, true, "非主面板（paneMode=subagent）不得读取主会话能力误置灰");
+
+  // 2) resolveSubagentCardState + SubagentCard DOM 断言
+  const baseSubagent = { subagentId: "sub-thread-99", name: "代码审查员", status: "completed", statusLabel: "已完成", running: false };
+  const mainPane = createConversationPaneIdentity({ paneId: "pane-main-sub", paneKind: "main", threadId: "main-thread-1", backend: "claude" });
+  const sidePane = createConversationPaneIdentity({ paneId: "pane-side-sub", paneKind: "subagent", threadId: "sub-thread-1", backend: "claude" });
+
+  // 2a) 主面板能力不支持（claude threadCapabilities.subagents=false）→ 置灰 + aria-disabled="true" + 不可点击 + 无 title
+  const mainDisabledState = rowMod.resolveSubagentCardState({
+    subagent: baseSubagent,
+    pane: mainPane,
+    threadCapabilities: { subagents: false },
+    threadRecord: { id: "main-thread-1", viewKind: "thread", capabilities: { subagents: false } },
+    sessionCapabilities: { serviceSubagents: false },
+  });
+  assert.equal(mainDisabledState.canOpenInSidePanel, true);
+  assert.equal(mainDisabledState.subagent.disabled, true);
+  const disabledHtml = renderToStaticMarkup(
+    React.createElement(SubagentCard, {
+      subagent: mainDisabledState.subagent,
+      canOpenInSidePanel: mainDisabledState.canOpenInSidePanel,
+      onOpenSubagent: () => {},
+    }),
+  );
+  assert.match(disabledHtml, /subagent-item-disabled/, "禁用态子智能体卡片须带 subagent-item-disabled 样式类");
+  assert.match(disabledHtml, /aria-disabled="true"/, '禁用态子智能体卡片须设 aria-disabled="true"');
+  assert.match(disabledHtml, /\bdisabled=""/, "禁用态子智能体卡片按钮须不可点击");
+  assert.match(disabledHtml, /aria-label="代码审查员，已完成"/, "禁用态 aria-label 不得带“查看会话”");
+  assert.doesNotMatch(disabledHtml, /\btitle=/, "子智能体卡片不得设置原生 title");
+
+  // 2b) 主面板能力支持 → 正常可点击、无置灰、aria-label 含“查看会话”
+  const mainEnabledState = rowMod.resolveSubagentCardState({
+    subagent: baseSubagent,
+    pane: mainPane,
+    threadCapabilities: { subagents: true },
+    threadRecord: { id: "main-thread-1", viewKind: "thread", capabilities: { subagents: true } },
+    sessionCapabilities: { serviceSubagents: true },
+  });
+  assert.equal(mainEnabledState.canOpenInSidePanel, true);
+  assert.notEqual(mainEnabledState.subagent.disabled, true);
+  const enabledHtml = renderToStaticMarkup(
+    React.createElement(SubagentCard, {
+      subagent: mainEnabledState.subagent,
+      canOpenInSidePanel: mainEnabledState.canOpenInSidePanel,
+      onOpenSubagent: () => {},
+    }),
+  );
+  assert.doesNotMatch(enabledHtml, /subagent-item-disabled/);
+  assert.doesNotMatch(enabledHtml, /aria-disabled=/);
+  assert.match(enabledHtml, /aria-label="代码审查员，已完成，查看会话"/);
+
+  // 2c) 非主面板与关联整页（viewKind="subagent"）→ 禁嵌套但绝不置灰、不设 aria-disabled
+  for (const [label, state] of [
+    [
+      "侧边子代理面板",
+      rowMod.resolveSubagentCardState({
+        subagent: { ...baseSubagent, disabled: true },
+        pane: sidePane,
+        threadCapabilities: { subagents: false },
+        threadRecord: { id: "sub-thread-1", viewKind: "subagent" },
+        sessionCapabilities: { serviceSubagents: false },
+      }),
+    ],
+    [
+      "关联整页主容器",
+      rowMod.resolveSubagentCardState({
+        subagent: baseSubagent,
+        pane: mainPane,
+        threadCapabilities: { subagents: false },
+        threadRecord: { id: "main-thread-1", viewKind: "subagent" },
+        sessionCapabilities: { serviceSubagents: false },
+      }),
+    ],
+  ]) {
+    assert.equal(state.canOpenInSidePanel, false, `${label} 必须禁止嵌套打开`);
+    const html = renderToStaticMarkup(
+      React.createElement(SubagentCard, {
+        subagent: state.subagent,
+        canOpenInSidePanel: state.canOpenInSidePanel,
+        onOpenSubagent: () => {},
+      }),
+    );
+    assert.match(html, /\bdisabled=""/, `${label} 卡片必须不可点击`);
+    assert.doesNotMatch(html, /subagent-item-disabled/, `${label} 卡片不得误置灰`);
+    assert.doesNotMatch(html, /aria-disabled=/, `${label} 卡片不得设 aria-disabled`);
+  }
+});
+
+// LP-0639：搬自旧用例 18-skills-effort-approval-deck.case.mjs:565-610 与 20-theme-session-isolation-mobile.case.mjs:685-745
+test("[LP-0639] userMessageSkillOptions 三端隔离解析与向 MarkdownView 透传（搬自 18-skills:565 与 20-theme:685）", async () => {
+  assert.equal(typeof viewProjectors.resolveUserMessageSkillOptions, "function", "workspaceViewProjectors 须导出 resolveUserMessageSkillOptions");
+  assert.equal(typeof viewProjectors.userMessageHasSkills, "function", "workspaceViewProjectors 须导出 userMessageHasSkills");
+
+  // 1) 搬自 18-skills-effort-approval-deck.case.mjs:586-606：原生 skill.path 保留字面 %20，skillLink 解码 %20 并剥离 file://localhost/
+  const codexOpts = viewProjectors.resolveUserMessageSkillOptions(
+    {
+      type: "userMessage",
+      content: [
+        { type: "text", text: "run $demo" },
+        { type: "skill", name: "demo", path: "/workspace/100%20dir/demo/SKILL.md" },
+      ],
+    },
+    "t-uc",
+    { backend: "codex" },
+    { skillCatalogs: new Map(), skillChoices: [], globalSkillChoices: [], skillScope: "" },
+  );
+  assert.equal(codexOpts.skills?.[0]?.path, "/workspace/100%20dir/demo/SKILL.md", "原生 skill.path 不得误解码字面 %20");
+  assert.equal(
+    codexOpts.skillLink("/workspace/100%20dir/demo/SKILL.md", "$demo")?.path,
+    "/workspace/100 dir/demo/SKILL.md",
+    "Markdown 链接经 skillLink 应以 decodeUri=true 解码 %20",
+  );
+  assert.equal(
+    codexOpts.skillLink("file://localhost/workspace/demo/SKILL.md", "$demo")?.path,
+    "/workspace/demo/SKILL.md",
+    "skillLink 应经单源 resolveMessageSkillPath 剥离 file://localhost/",
+  );
+
+  // 2) 搬自 20-theme-session-isolation-mobile.case.mjs:685-745：Claude/Antigravity 无 threadId 返回 {}，有 threadId 严格隔离不混入 globalSkillChoices
+  const claudeScope = "claude:claude:local:thread:t-cl";
+  const agyScope = "antigravity:antigravity:local:thread:t-agy";
+  const catalogMap = new Map([
+    [claudeScope, { data: [{ name: "cl-only", command: "cl-only", backend: "claude", path: "claude-skill:cl-only" }] }],
+    [agyScope, { data: [{ name: "agy-only", command: "agy-only", backend: "antigravity", path: "antigravity-skill:agy-only" }] }],
+    ["thread:null", { data: [{ name: "bad-null", command: "bad-null", backend: "claude", path: "claude-skill:bad-null" }] }],
+  ]);
+  const isoDeps = {
+    skillCatalogs: catalogMap,
+    skillChoices: [],
+    skillScope: "",
+    globalSkillChoices: [
+      { name: "codex-global", command: "codex-global", backend: "codex", path: "E:/codex/SKILL.md" },
+      { name: "leak-claude", command: "leak-claude", backend: "claude", path: "claude-skill:leak-claude" },
+    ],
+    resolveTarget: ({ threadId, backend, instanceId }) => (threadId ? { scope: `${backend}:${instanceId || `${backend}:local`}:thread:${threadId}` } : null),
+    skillScopeKey: value => value,
+  };
+  const claudeMsg = { type: "userMessage", content: [{ type: "text", text: "/cl-only /leak-claude" }] };
+  const agyMsg = { type: "userMessage", content: [{ type: "text", text: "/agy-only" }] };
+
+  assert.deepEqual(
+    viewProjectors.resolveUserMessageSkillOptions(claudeMsg, "", { backend: "claude", instanceId: "claude:local" }, isoDeps),
+    {},
+    "Claude 无 threadId 时必须直接返回 {}，不得构造 thread:null 或回退 Codex 全局目录",
+  );
+  assert.deepEqual(
+    viewProjectors.resolveUserMessageSkillOptions(agyMsg, "", { backend: "antigravity", instanceId: "antigravity:local" }, isoDeps),
+    {},
+    "Antigravity 无 threadId 时必须直接返回 {}",
+  );
+  const clOpts = viewProjectors.resolveUserMessageSkillOptions(claudeMsg, "t-cl", { backend: "claude", instanceId: "claude:local" }, isoDeps);
+  assert.deepEqual(
+    (clOpts.slashSkills || []).map(s => s.command),
+    ["cl-only"],
+    "Claude 历史消息仅从自身隔离作用域读取，绝不混入 globalSkillChoices",
+  );
+  const agyOpts = viewProjectors.resolveUserMessageSkillOptions(agyMsg, "t-agy", { backend: "antigravity", instanceId: "antigravity:local" }, isoDeps);
+  assert.deepEqual(
+    (agyOpts.slashSkills || []).map(s => s.command),
+    ["agy-only"],
+    "Antigravity 历史消息仅从自身隔离作用域读取",
+  );
+
+  // 3) projectTurnsToTranscript 从 content 提取原生 skill 项，ConversationPane 向 MarkdownView 透传 skills / slashSkills / skillLink
+  const projected = viewProjectors.projectTurnsToTranscript(
+    [
+      {
+        id: "t-skill-proj",
+        status: "completed",
+        items: [
+          {
+            id: "u-skill-1",
+            type: "userMessage",
+            content: [
+              { type: "text", text: "run $demo" },
+              { type: "skill", name: "demo", path: "/workspace/100%20dir/demo/SKILL.md" },
+            ],
+          },
+        ],
+      },
+    ],
+    { backend: "codex", threadId: "t-uc" },
+  );
+  assert.equal(projected[0]?.skills?.[0]?.path, "/workspace/100%20dir/demo/SKILL.md", "projectUserMessageItem 须从 content 提取原生 skill 项并保留字面 %20");
+  const paneSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPane.tsx"), "utf8");
+  assert.match(paneSrc, /resolveUserMessageSkillOptions/, "ConversationPane 须调用 resolveUserMessageSkillOptions");
+  assert.match(paneSrc, /slashSkills=\{/, "ConversationPane 须向 MarkdownView 透传 slashSkills");
+  assert.match(paneSrc, /skillLink=\{/, "ConversationPane 须向 MarkdownView 透传 skillLink");
+});
+
+// LP-0623：对照旧位置 assets/harness/features/messages/media.js:615-772 与旧用例 16-ws-binary-media-collapsed.case.mjs:2112-2126
+test("[LP-0623] MarkdownView 正文文件提及增强与未解析提示、行内短引用守卫交互与 Skill 胶囊替换点击（搬自 16-ws-binary:2112）", async () => {
+  const server = await getComposerSsrServer();
+  const mdViewMod = await server.ssrLoadModule("/src/engines/markdown/MarkdownView.tsx");
+  assert.equal(typeof mdViewMod.bindGuardedClick, "function", "MarkdownView 须导出 bindGuardedClick");
+  assert.equal(typeof mdViewMod.enhanceMessageFileMentions, "function", "MarkdownView 须导出 enhanceMessageFileMentions");
+  assert.equal(typeof mdViewMod.enhanceMessageInlineQuotes, "function", "MarkdownView 须导出 enhanceMessageInlineQuotes");
+  assert.equal(typeof mdViewMod.enhanceMessageSkillReferences, "function", "MarkdownView 须导出 enhanceMessageSkillReferences");
+
+  // 轻 DOM 夹具（复刻旧单测节点接口）
+  const createEl = (tag, className = "", text = "") => {
+    const attrs = new Map();
+    const listeners = new Map();
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      className,
+      children: [],
+      dataset: {},
+      tabIndex: -1,
+      contentEditable: "",
+      _text: text,
+      parentNode: null,
+      get textContent() {
+        return this.children.length ? this.children.map(c => c.textContent || "").join("") : this._text;
+      },
+      set textContent(v) {
+        this._text = String(v ?? "");
+        this.children = [];
+      },
+      get title() {
+        return attrs.get("title") || "";
+      },
+      set title(v) {
+        attrs.set("title", String(v));
+      },
+      classList: {
+        add: (...cls) => {
+          const set = new Set((el.className || "").split(/\s+/).filter(Boolean));
+          for (const c of cls) set.add(c);
+          el.className = [...set].join(" ");
+        },
+        contains: c => (el.className || "").split(/\s+/).includes(c),
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: k => (attrs.has(k) ? attrs.get(k) : null),
+      hasAttribute: k => attrs.has(k),
+      removeAttribute: k => attrs.delete(k),
+      append: (...nodes) => {
+        for (const n of nodes) {
+          if (n && typeof n === "object") n.parentNode = el;
+          el.children.push(n);
+        }
+      },
+      prepend: (...nodes) => {
+        for (const n of nodes.reverse()) {
+          if (n && typeof n === "object") n.parentNode = el;
+          el.children.unshift(n);
+        }
+      },
+      replaceWith: next => {
+        el._replacedBy = next;
+      },
+      remove: () => {
+        if (el.parentNode) {
+          const i = el.parentNode.children.indexOf(el);
+          if (i >= 0) el.parentNode.children.splice(i, 1);
+        }
+      },
+      querySelector: sel => el.querySelectorAll(sel)[0] || null,
+      querySelectorAll: sel => {
+        const cls = sel.startsWith(".") ? sel.slice(1).split("[")[0] : "";
+        const out = [];
+        const walk = node => {
+          for (const ch of node.children || []) {
+            if (!ch || typeof ch !== "object") continue;
+            if (cls && ch.classList?.contains?.(cls)) out.push(ch);
+            walk(ch);
+          }
+        };
+        walk(el);
+        return out;
+      },
+      addEventListener: (type, fn) => {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      removeEventListener: (type, fn) => {
+        const list = listeners.get(type);
+        if (!list) return;
+        const idx = list.indexOf(fn);
+        if (idx >= 0) list.splice(idx, 1);
+      },
+      dispatch: (type, event = {}) => {
+        const ev = {
+          button: 0,
+          isPrimary: true,
+          clientX: 0,
+          clientY: 0,
+          preventDefault() {
+            this.defaultPrevented = true;
+          },
+          stopPropagation() {
+            this.stopped = true;
+          },
+          ...event,
+        };
+        for (const fn of [...(listeners.get(type) || [])]) fn(ev);
+        return ev;
+      },
+    };
+    return el;
+  };
+
+  const prevDocument = globalThis.document;
+  const prevWindow = globalThis.window;
+  let selectionCollapsed = true;
+  globalThis.document = {
+    createElement: tag => createEl(tag),
+    createElementNS: (_ns, tag) => createEl(tag),
+    createTextNode: text => ({ textContent: String(text) }),
+  };
+  globalThis.window = {
+    getSelection: () => ({ isCollapsed: selectionCollapsed }),
+  };
+
+  try {
+    // 1) 行内文件提及增强：14px 线性图标 + 重名消歧前缀 + 未解析节点点击温和提示（划词非折叠选区不误触）
+    const mentionRoot = createEl("div");
+    const mA = createEl("a", "inline-file message-file-mention");
+    mA.dataset = { fileMentionPath: "src/a/index.ts", fileMentionDir: "false" };
+    const mB = createEl("a", "inline-file message-file-mention");
+    mB.dataset = { fileMentionPath: "src/b/index.ts", fileMentionDir: "false" };
+    const mMissing = createEl("span", "inline-file message-file-mention");
+    mMissing.dataset = { fileMentionPath: "docs/missing", fileMentionDir: "true", fileMentionUnresolved: "true" };
+    mentionRoot.append(mA, mB, mMissing);
+
+    const notices = [];
+    mdViewMod.enhanceMessageFileMentions(mentionRoot, msg => notices.push(msg));
+    assert.equal(mA.querySelector(".inline-file-icon")?.dataset?.fileMentionIcon, "document", "文件提及须前置 document 图标");
+    assert.equal(mMissing.querySelector(".inline-file-icon")?.dataset?.fileMentionIcon, "folderClosed", "目录提及须前置 folderClosed 图标");
+    assert.match(mA.querySelector(".inline-file-name")?.textContent || "", /a\/index\.ts/, "同消息重名文件须展示消歧前缀");
+    assert.match(mB.querySelector(".inline-file-name")?.textContent || "", /b\/index\.ts/, "同消息重名文件须展示消歧前缀");
+
+    selectionCollapsed = false;
+    mMissing.dispatch("click", { button: 0 });
+    assert.equal(notices.length, 0, "划词非折叠选区点击未解析文件提及不得误触发提示");
+    selectionCollapsed = true;
+    mMissing.dispatch("click", { button: 0 });
+    assert.deepEqual(notices, ["文件当前不存在于工作区：docs/missing/"], "点击未解析目录提及须弹温和提示");
+
+    // 2) 行内短引用芯片增强：图标、aria-label（空 text 兜底“内容”）、6px 位移/选区防误触守卫、Enter/Space 键盘定位
+    const quoteRoot = createEl("div");
+    const qNode = createEl("span", "inline-quote message-inline-quote");
+    qNode.dataset = { inlineQuoteIndex: "0" };
+    const qEmpty = createEl("span", "inline-quote message-inline-quote");
+    qEmpty.dataset = { inlineQuoteIndex: "1" };
+    quoteRoot.append(qNode, qEmpty);
+
+    const located = [];
+    const quotes = [
+      { id: "q1", kind: "code", role: "assistant", text: "const x = 1;", sourceMessageId: "m-1", sourceThreadId: "t-1", language: "ts" },
+      { id: "q2", kind: "message", role: "user", text: "", sourceMessageId: "m-2" },
+    ];
+    mdViewMod.enhanceMessageInlineQuotes(quoteRoot, quotes, q => located.push(q.id));
+    assert.equal(qNode.getAttribute("role"), "button");
+    assert.equal(qNode.tabIndex, 0);
+    assert.equal(qNode.getAttribute("aria-label"), "定位引用 const x = 1;");
+    assert.equal(qEmpty.getAttribute("aria-label"), "定位引用 内容", "空引用文案须兜底为“内容”");
+    assert.equal(qNode.querySelector(".inline-quote-icon")?.dataset?.quoteIcon, "code", "代码引用须前置 code 图标");
+
+    // 超过 6px 拖拽阻断
+    qNode.dispatch("pointerdown", { clientX: 10, clientY: 10, button: 0, isPrimary: true });
+    qNode.dispatch("click", { clientX: 20, clientY: 10, button: 0 });
+    assert.deepEqual(located, [], "指针位移 > 6px 不得触发行内短引用定位");
+    // 正常点击 <= 6px 触发
+    qNode.dispatch("pointerdown", { clientX: 10, clientY: 10, button: 0, isPrimary: true });
+    qNode.dispatch("click", { clientX: 12, clientY: 11, button: 0 });
+    // 键盘 Enter / Space 触发
+    qNode.dispatch("keydown", { key: "Enter" });
+    qEmpty.dispatch("keydown", { key: " " });
+    assert.deepEqual(located, ["q1", "q1", "q2"], "点击与 Enter/Space 均须定位原引用消息");
+
+    // 3) 正文 Skill 标签替换：搬自 16-ws-binary-media-collapsed.case.mjs:2112-2126 + 有效 SKILL.md 守卫点击打开
+    const skillRoot = createEl("div");
+    const skillRef = createEl("span", "message-skill-reference", "My Skill");
+    skillRef.dataset = { skillName: "my-skill" };
+    skillRef.title = "\\\\?\\C:\\100%20skills\\my-skill\\SKILL.md";
+    const badSkillRef = createEl("span", "message-skill-reference", "Bad Skill");
+    badSkillRef.dataset = { skillName: "bad-skill" };
+    badSkillRef.title = "C:\\100%20skills\\bad-skill\\auth.json";
+    skillRoot.append(skillRef, badSkillRef);
+
+    const openedSkills = [];
+    mdViewMod.enhanceMessageSkillReferences(skillRoot, p => openedSkills.push(p));
+    const replaced = skillRef._replacedBy;
+    assert.ok(replaced, "正文 .message-skill-reference 必须被替换为 .message-skill 节点");
+    assert.equal(replaced.classList.contains("message-skill"), true);
+    assert.equal(replaced.dataset.skillPath, "\\\\?\\C:\\100%20skills\\my-skill\\SKILL.md", "正文 Skill 须先读取原 reference.title 路径");
+    assert.equal(replaced.hasAttribute("title"), false, "正文 .message-skill 胶囊不得保留原生 title");
+    assert.equal(replaced.getAttribute("aria-label"), "Skill：My Skill");
+    assert.equal(replaced.dataset.skillOpenable, "true");
+    assert.equal(replaced.dataset.skillInteractive, "true");
+
+    // 位移 > 6px 不触发打开
+    replaced.dispatch("pointerdown", { clientX: 0, clientY: 0, button: 0, isPrimary: true });
+    replaced.dispatch("click", { clientX: 12, clientY: 0, button: 0 });
+    assert.deepEqual(openedSkills, [], "划词位移超过 6px 不得误打开 SKILL.md");
+    // 正常点击剥离 \\?\ 前缀并保留字面 %20
+    replaced.dispatch("pointerdown", { clientX: 0, clientY: 0, button: 0, isPrimary: true });
+    replaced.dispatch("click", { clientX: 2, clientY: 1, button: 0 });
+    assert.deepEqual(openedSkills, ["C:\\100%20skills\\my-skill\\SKILL.md"], "点击有效 Skill 胶囊须经 normalizeSkillFilePath 打开 SKILL.md");
+
+    // 非 SKILL.md 路径不标 openable 且不可点击
+    const replacedBad = badSkillRef._replacedBy;
+    assert.ok(replacedBad);
+    assert.notEqual(replacedBad.dataset.skillOpenable, "true", "非 SKILL.md 路径不得标记为可打开");
+    replacedBad.dispatch("click", { button: 0 });
+    assert.equal(openedSkills.length, 1, "点击非 SKILL.md Skill 标签不得触发文件打开");
+  } finally {
+    globalThis.document = prevDocument;
+    globalThis.window = prevWindow;
+  }
+});
+
+/* ---------- LPK-pane-edit-p0-01：LP-0287 / LP-0606 / LP-0393 / LP-0533 ---------- */
+
+// 旧用例搬迁：scripts/harness-ui-state/02-attachments-fast-usage.case.mjs:791, 871, 1048
+test("[LP-0287] Codex/Claude 历史消息逐条开放编辑、AGY 末条门控与 /goal 预拦截、按钮行回退提示及 pending 锁宽进度态", async () => {
+  const React = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const server = await getComposerSsrServer();
+  const [paneMod, editMod] = await Promise.all([
+    server.ssrLoadModule("/src/workspace/conversation/ConversationPane.tsx"),
+    server.ssrLoadModule("/src/workspace/conversation/MessageEditInline.tsx"),
+  ]);
+
+  // 1) Codex / Claude：messageEditHistory=true 下较早历史用户消息均开放编辑，messageEditReady=false 或运行/待审批时禁开
+  for (const backend of ["claude", "codex"]) {
+    const pane = {
+      paneId: `main-${backend}`,
+      paneKind: "main",
+      backend,
+      threadId: `${backend}-t1`,
+      bindingEpoch: 1,
+      capabilities: {
+        canSend: true,
+        canApprove: true,
+        canEditMessages: true,
+        canSwitchModel: true,
+        canSwitchReasoningEffort: true,
+        canSwitchPermissionMode: true,
+        canUseGoalAndSchedule: true,
+        canQuote: true,
+        readOnly: false,
+      },
+    };
+    const earlierItem = {
+      id: "first-message",
+      role: "user",
+      turnId: "first-turn",
+      text: "较早问题",
+      messageMetadata: { turnId: "first-turn", messageId: "first-message", editable: true },
+    };
+    const caps = { messageEdit: true, messageEditHistory: true };
+    const earlierAct = paneMod.resolvePaneMessageActions({
+      item: earlierItem,
+      pane,
+      isLastUserMessage: false,
+      threadCapabilities: caps,
+      messageEditReady: true,
+      hasEditHandler: true,
+    });
+    assert.equal(earlierAct.canEdit, true, `${backend} 历史编辑必须保留较早原生用户消息的编辑能力`);
+
+    const notReadyAct = paneMod.resolvePaneMessageActions({
+      item: earlierItem,
+      pane,
+      isLastUserMessage: false,
+      threadCapabilities: caps,
+      messageEditReady: false,
+      hasEditHandler: true,
+    });
+    assert.equal(notReadyAct.canEdit, false, `${backend} messageEditReady=false 时必须禁开编辑`);
+
+    const activeAct = paneMod.resolvePaneMessageActions({
+      item: earlierItem,
+      pane,
+      isLastUserMessage: false,
+      isRunning: true,
+      threadCapabilities: caps,
+      messageEditReady: true,
+      hasEditHandler: true,
+    });
+    assert.equal(activeAct.canEdit, false, `${backend} 会话执行中必须禁开编辑`);
+
+    const reqAct = paneMod.resolvePaneMessageActions({
+      item: earlierItem,
+      pane,
+      isLastUserMessage: false,
+      threadCapabilities: caps,
+      messageEditReady: true,
+      threadRequestsCount: 1,
+      hasEditHandler: true,
+    });
+    assert.equal(reqAct.canEdit, false, `${backend} 存在待处理审批/问答请求时必须禁开编辑`);
+  }
+
+  // 2) Antigravity：仅最后一条空闲且无待审批用户消息可编辑；revertsFiles 提示、aria-describedby 与非法 /goal 预拦截
+  const agyPane = {
+    paneId: "main-agy",
+    paneKind: "main",
+    backend: "antigravity",
+    threadId: "antigravity-t1",
+    bindingEpoch: 1,
+    capabilities: {
+      canSend: true,
+      canApprove: true,
+      canEditMessages: true,
+      canSwitchModel: true,
+      canSwitchReasoningEffort: true,
+      canSwitchPermissionMode: true,
+      canUseGoalAndSchedule: true,
+      canQuote: true,
+      readOnly: false,
+    },
+  };
+  const agyCaps = { messageEdit: true, messageEditHistory: false, messageEditRevertsFiles: true, messageEditModelSettings: true };
+  const agyEarlier = {
+    id: "first-message",
+    role: "user",
+    turnId: "first-turn",
+    text: "旧问题",
+    messageMetadata: { turnId: "first-turn", messageId: "first-message", editable: false },
+  };
+  const agyLatest = {
+    id: "last-message",
+    role: "user",
+    turnId: "last-turn",
+    text: "最后问题",
+    messageMetadata: { turnId: "last-turn", messageId: "last-message", editable: true },
+  };
+  const editableTarget = { turnId: "last-turn", messageId: "last-message" };
+  assert.equal(
+    paneMod.resolvePaneMessageActions({
+      item: agyEarlier,
+      pane: agyPane,
+      isLastUserMessage: false,
+      threadCapabilities: agyCaps,
+      messageEditReady: true,
+      editableMessage: editableTarget,
+      hasEditHandler: true,
+    }).canEdit,
+    false,
+    "Antigravity 较早轮次不可进入编辑",
+  );
+  assert.equal(
+    paneMod.resolvePaneMessageActions({
+      item: agyLatest,
+      pane: agyPane,
+      isLastUserMessage: true,
+      threadCapabilities: agyCaps,
+      messageEditReady: true,
+      editableMessage: editableTarget,
+      hasEditHandler: true,
+    }).canEdit,
+    true,
+    "Antigravity 仅最后一条空闲用户消息可编辑",
+  );
+  assert.equal(
+    paneMod.resolvePaneMessageActions({
+      item: agyLatest,
+      pane: agyPane,
+      isLastUserMessage: true,
+      threadCapabilities: agyCaps,
+      messageEditReady: true,
+      editableMessage: editableTarget,
+      threadRequestsCount: 1,
+      hasEditHandler: true,
+    }).canEdit,
+    false,
+    "Antigravity 存在待处理审批/问答请求时禁止编辑",
+  );
+  assert.equal(
+    paneMod.resolvePaneMessageActions({
+      item: agyLatest,
+      pane: agyPane,
+      isLastUserMessage: true,
+      threadCapabilities: agyCaps,
+      messageEditReady: false,
+      editableMessage: editableTarget,
+      hasEditHandler: true,
+    }).canEdit,
+    false,
+    "Antigravity messageEditReady=false 时禁止编辑",
+  );
+
+  // 非法 /goal 控制子命令前端预拦截
+  assert.equal(typeof editMod.resolveMessageEditSubmitValidationError, "function", "MessageEditInline 须导出 resolveMessageEditSubmitValidationError");
+  const goalErr = editMod.resolveMessageEditSubmitValidationError({ backend: "antigravity", text: "/goal clear" });
+  assert.match(goalErr, /不支持/, "Antigravity 非法 /goal clear 必须在前端预拦截");
+  assert.equal(editMod.resolveMessageEditSubmitValidationError({ backend: "antigravity", text: "/goal 实现新功能" }), "");
+  assert.equal(editMod.resolveMessageEditSubmitValidationError({ backend: "codex", text: "/goal clear" }), "");
+
+  // 回退提示与 aria-describedby 切换
+  const hintHtml = renderToStaticMarkup(
+    React.createElement(editMod.MessageEditInline, {
+      item: agyLatest,
+      backend: "antigravity",
+      revertsFiles: true,
+      onSave: () => {},
+      onCancel: () => {},
+    }),
+  );
+  assert.match(hintHtml, /提交会回退本轮已修改的文件/, "revertsFiles=true 时必须在按钮行左侧展示回退文件提示");
+  assert.match(hintHtml, /aria-describedby="message-editor-hint-/, "textarea 与发送按钮须通过 aria-describedby 关联回退提示");
+
+  const errHtml = renderToStaticMarkup(
+    React.createElement(editMod.MessageEditInline, {
+      item: agyLatest,
+      backend: "antigravity",
+      revertsFiles: true,
+      statusMessage: "回退失败",
+      isErrorStatus: true,
+      onSave: () => {},
+      onCancel: () => {},
+    }),
+  );
+  assert.doesNotMatch(errHtml, /提交会回退本轮已修改的文件/, "存在状态/错误提示时左侧回退提示必须隐藏");
+  assert.match(errHtml, /aria-describedby="message-editor-status-/, "存在错误时 aria-describedby 须切换至 status 节点");
+
+  const noRevertHtml = renderToStaticMarkup(
+    React.createElement(editMod.MessageEditInline, {
+      item: agyLatest,
+      backend: "codex",
+      revertsFiles: false,
+      onSave: () => {},
+      onCancel: () => {},
+    }),
+  );
+  assert.doesNotMatch(noRevertHtml, /提交会回退本轮已修改的文件/);
+  assert.doesNotMatch(noRevertHtml, /aria-describedby=/);
+
+  // 3) pending/submitting 锁宽按钮加载态（aria-busy + sessionActive）与非红字分阶段进度文案
+  const pendingHtml = renderToStaticMarkup(
+    React.createElement(editMod.MessageEditInline, {
+      item: agyLatest,
+      backend: "antigravity",
+      submitting: false,
+      pending: true,
+      progressStage: "",
+      onSave: () => {},
+      onCancel: () => {},
+    }),
+  );
+  assert.match(pendingHtml, /message-editor-send[^>]*aria-busy="true"|aria-busy="true"[^>]*message-editor-send/, "pending 态发送按钮必须置 aria-busy=true");
+  assert.match(pendingHtml, /data-icon="sessionActive"/, "进行态发送按钮须渲染 sessionActive 星轨彗星");
+  assert.match(pendingHtml, /正在确认送达，请勿重复发送。/);
+  assert.doesNotMatch(pendingHtml, /message-editor-status[^"]*error-text/, "进行态提示不得标红为 error-text");
+
+  for (const [stage, expectedText] of [
+    ["rewinding", "正在回退本轮，请勿重复发送。"],
+    ["reconnecting", "正在重新连接，请勿重复发送。"],
+    ["sending", "正在发送并确认送达，请勿重复发送。"],
+  ]) {
+    const stageHtml = renderToStaticMarkup(
+      React.createElement(editMod.MessageEditInline, {
+        item: agyLatest,
+        backend: "antigravity",
+        submitting: true,
+        progressStage: stage,
+        onSave: () => {},
+        onCancel: () => {},
+      }),
+    );
+    assert.ok(stageHtml.includes(expectedText), `阶段 ${stage} 须展示 ${expectedText}`);
+  }
+});
+
+// 旧位置：assets/harness/features/goal/status.js:883-962
+test("[LP-0606] 主会话目标卡空目标核对恢复行、查看目标详情标题、Claude reason / AGY 说明、5 项指标与能力开关按钮", async () => {
+  const React = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const server = await getComposerSsrServer();
+  const goalCardMod = await server.ssrLoadModule("/src/workspace/conversation/GoalBannerCard.tsx");
+  const { GoalBannerCard, resolveGoalBannerControlState } = goalCardMod;
+
+  // 1) 主会话无活跃目标但存在待确认回执：渲染 .goal-recovery-row + 「正在确认目标操作结果。」 + 「核对」按钮
+  const emptyRecoveryHtml = renderToStaticMarkup(
+    React.createElement(GoalBannerCard, {
+      paneId: "main-lp0606-recovery",
+      goal: null,
+      backend: "codex",
+      pendingRecord: { id: "g-rec-1", deviceId: "d1", payload: { threadId: "t1", objective: "目标" }, state: "pending" },
+      onEdit: () => {},
+    }),
+  );
+  assert.match(emptyRecoveryHtml, /goal-recovery-row/, "无目标存在待确认回执时必须渲染 .goal-recovery-row");
+  assert.ok(emptyRecoveryHtml.includes("正在确认目标操作结果。"));
+  assert.match(emptyRecoveryHtml, /aria-label="核对目标操作回执"/);
+  assert.match(emptyRecoveryHtml, />核对</, "主会话空目标待确认回执按钮文案必须为「核对」");
+
+  // 2) 主会话 Claude 目标：summary title="查看目标详情"、展示 goal.reason 与全部 5 项指标，且隐藏暂停/开始按钮
+  const claudeHtml = renderToStaticMarkup(
+    React.createElement(GoalBannerCard, {
+      paneId: "main-lp0606-claude",
+      backend: "claude",
+      online: true,
+      goal: {
+        objective: "完成回归检查",
+        status: "active",
+        source: "claude",
+        reason: "正在评估第 2 轮进度",
+        tokensUsed: 1200,
+        tokenBudget: 5000,
+        timeUsedSeconds: 45,
+        iterations: 2,
+      },
+      threadCapabilities: { goalEdit: true, goalPause: true, goalResume: true, goalClear: true },
+      onEdit: () => {},
+      onPause: () => {},
+      onCancel: () => {},
+    }),
+  );
+  assert.match(claudeHtml, /<summary[^>]*title="查看目标详情"/, "主会话目标卡 summary 必须带 title='查看目标详情'");
+  assert.ok(claudeHtml.includes("正在评估第 2 轮进度"), "主会话 Claude 目标展开体必须展示 goal.reason");
+  for (const metricLabel of ["已用 Token", "Token 预算", "剩余 Token", "运行时间", "执行轮次"]) {
+    assert.ok(claudeHtml.includes(metricLabel), `目标详情须包含指标「${metricLabel}」`);
+  }
+  assert.doesNotMatch(claudeHtml, /aria-label="暂停目标"|aria-label="开始目标"/, "Claude 目标不得渲染暂停/开始按钮");
+
+  // 3) 主会话 Antigravity 目标：展示原生 /goal 提示说明并隐藏全部控制按钮
+  const agyHtml = renderToStaticMarkup(
+    React.createElement(GoalBannerCard, {
+      paneId: "main-lp0606-agy",
+      backend: "antigravity",
+      online: true,
+      goal: { objective: "AGY 原生目标", status: "active", source: "antigravity" },
+      onEdit: () => {},
+      onPause: () => {},
+      onCancel: () => {},
+    }),
+  );
+  assert.ok(
+    agyHtml.includes("当前轮次由 Antigravity 原生 /goal 执行。如需停止，请先点击停止中断本轮，再发消息告知停止追求该目标。"),
+    "Antigravity 主目标卡展开体必须展示原生 /goal 停止说明",
+  );
+  assert.doesNotMatch(agyHtml, /data-role="goal-controls"/, "Antigravity 目标必须隐藏全部控制按钮");
+
+  // 4) 能力开关 goalEdit/goalPause/goalResume 与编辑/待确认回执文案
+  const noCaps = resolveGoalBannerControlState({
+    goal: { status: "active", source: "codex" },
+    threadCapabilities: { goalEdit: false, goalPause: false, goalResume: false, goalClear: false },
+  });
+  assert.equal(noCaps.showControls, false);
+  const editingCtrl = resolveGoalBannerControlState({ goal: { status: "active", source: "codex" }, editing: true });
+  assert.equal(editingCtrl.editLabel, "继续编辑目标");
+  const pendingCtrl = resolveGoalBannerControlState({
+    goal: { status: "active", source: "codex" },
+    pendingRecord: { id: "p1", deviceId: "d1", payload: { threadId: "t1" }, state: "pending" },
+  });
+  assert.equal(pendingCtrl.editTitle, "目标操作待确认，点击核对回执");
+});
+
+// 旧位置：assets/harness/attachments.js:1717, 1749, 1837-2095
+test("[LP-0393] 编辑区图片/视频缩略图预览、禁用/锁定态原因提示、批量图片部分失败汇总与长文本超限/失败回退", async () => {
+  const React = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const server = await getComposerSsrServer();
+  const [barMod, attMod, handlersMod] = await Promise.all([
+    server.ssrLoadModule("/src/workspace/conversation/ComposerAttachmentsBar.tsx"),
+    server.ssrLoadModule("/src/workspace/conversation/composerAttachments.ts"),
+    server.ssrLoadModule("/src/workspace/conversation/usePromptComposerHandlers.ts"),
+  ]);
+
+  // 1) 编辑区 dataUrl 图片与已暂存视频缩略图均可点击预览
+  const barHtml = renderToStaticMarkup(
+    React.createElement(barMod.ComposerAttachmentsBar, {
+      attachments: [
+        { id: "img-data", kind: "image", name: "clip.png", mime: "image/png", dataUrl: "data:image/png;base64,iVBORw0KGgo=" },
+        { id: "vid-staged", kind: "file", name: "demo.mp4", staged: { id: "00000000-0000-4000-8000-000000000393", index: 0, entries: 1 } },
+      ],
+      allowStagedVideoPreview: true,
+      onPreviewImage: () => {},
+      onPreviewVideo: () => {},
+    }),
+  );
+  assert.match(barHtml, /aria-label="预览图片 clip\.png"/);
+  assert.match(barHtml, /aria-label="预览视频 demo\.mp4"/);
+  assert.doesNotMatch(barHtml, /disabled=""[^>]*aria-label="预览图片 clip\.png"/);
+  assert.doesNotMatch(barHtml, /disabled=""[^>]*aria-label="预览视频 demo\.mp4"/);
+
+  // 2) 禁用/锁定/读取态拖放、本机选文件与编辑排队粘贴图片须给明确提示，不得静默忽略
+  const dropBlockedNotices = [];
+  await attMod.dispatchDropAttachments({
+    dataTransfer: { types: ["Files"], files: [{ name: "a.txt" }] },
+    isDisabled: false,
+    isLocked: true,
+    canManageAttachments: true,
+    existingCount: 0,
+    onAddAttachments: (_next, msg) => dropBlockedNotices.push(msg),
+  });
+  assert.equal(dropBlockedNotices.at(-1), "当前不能添加附件，请先完成读取或退出编辑", "锁定态拖放文件不得静默忽略");
+
+  const dropReadErrNotices = [];
+  await attMod.dispatchDropAttachments({
+    dataTransfer: null,
+    captured: { hasFiles: true, entries: [{ entry: { isFile: true, file: (_ok, err) => err(new Error("")) } }], files: [] },
+    isDisabled: false,
+    canManageAttachments: true,
+    existingCount: 0,
+    onAddAttachments: (_next, msg) => dropReadErrNotices.push(msg),
+  });
+  assert.equal(dropReadErrNotices.at(-1), "无法读取附件，请重新拖入或粘贴", "拖放读取无消息异常须回退旧版提示");
+
+  const localBlockedNotices = [];
+  await handlersMod.runVersionedDesktopAttach({
+    bridge: { pick: async () => [], paste: async () => [] },
+    version: 1,
+    isCurrent: () => true,
+    isLocked: true,
+    onAddAttachments: (_next, msg) => localBlockedNotices.push(msg),
+  });
+  assert.equal(localBlockedNotices.at(-1), "当前不能添加文件和文件夹", "锁定态触发本机选择须明确提示");
+
+  const queuedPasteNotices = [];
+  const coordinator = handlersMod.createLocalPasteCoordinator({
+    getBridge: () => null,
+    getAttachments: () => [],
+    isDisabled: () => false,
+    isLocked: () => true,
+    isReading: () => false,
+    setReading: () => {},
+    getVersion: () => 1,
+    getEditingQueued: () => true,
+    onAddAttachments: (_next, msg) => queuedPasteNotices.push(msg),
+  });
+  const fakePng = Object.assign(new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])], { type: "image/png" }), {
+    name: "p.png",
+  });
+  let prevented = false;
+  coordinator.handlePaste({
+    clipboardData: { types: ["Files"], files: [fakePng], items: [], getData: () => "" },
+    preventDefault: () => {
+      prevented = true;
+    },
+  });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(prevented, true);
+  assert.equal(queuedPasteNotices.at(-1), "编辑排队消息时只能删除原图片，不能添加图片", "编辑排队消息粘贴图片须提示只能删除原图片");
+
+  const lockedMsgBatch = await attMod.readImageFilesBatch([fakePng], { isLocked: true, removableRemote: false });
+  assert.equal(lockedMsgBatch.errors[0], "编辑时保留原附件，不能增删图片");
+  const disabledBatch = await attMod.readImageFilesBatch([fakePng], { isDisabled: true });
+  assert.equal(disabledBatch.errors[0], "当前不能添加图片");
+
+  // 3) 批量添加多张图片部分成功、部分失败汇总提示
+  const goodFile = Object.assign(new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])], { type: "image/png" }), {
+    name: "ok.png",
+  });
+  const badFile = Object.assign(new Blob([], { type: "image/png" }), { name: "empty.png" });
+  const partialRes = await attMod.readImageFilesBatch([goodFile, badFile], {
+    unifiedStagedInputs: true,
+    stageTransferredInputsImpl: async () => [
+      { kind: "file", name: "ok.png", size: 8, staged: { id: "00000000-0000-4000-8000-000000000393", index: 0, entries: 1 } },
+    ],
+    fetchImpl: async () => ({ ok: true, status: 200, headers: { get: () => "image/png" } }),
+  });
+  assert.equal(partialRes.attachments.length, 1);
+  assert.match(partialRes.errors[0] || "", /^已添加 1 张图片；empty\.png：/, "部分失败须汇总提示「已添加 N 张图片；…」");
+
+  // 4) 超长文本折叠：超 12 MiB 内联上限与暂存上传失败回退文案
+  const over12MiB = "a".repeat(12 * 1024 * 1024 + 16);
+  const overRes = await attMod.foldPastedTextAsync(over12MiB, {
+    allowFileInputs: true,
+    unifiedStagedInputs: false,
+    desktopStagedSupported: false,
+  });
+  assert.equal(overRes.handled, true);
+  assert.equal(overRes.error, "粘贴文本超过 12 MiB 内联附件上限，未能折叠为附件");
+
+  const failFoldRes = await attMod.foldPastedTextAsync("x".repeat(16 * 1024 + 32), {
+    allowFileInputs: true,
+    unifiedStagedInputs: true,
+    stageTransferredInputsImpl: async () => {
+      throw new Error("");
+    },
+  });
+  assert.equal(failFoldRes.handled, true);
+  assert.equal(failFoldRes.error, "无法折叠长文本为文件附件，请重试");
+});
+
+// 旧位置：assets/harness/features/composer/session-menu-controller.js:1024-1076
+test("[LP-0533] 斜杠菜单 promptOptimize 仅移除 /query 保留其余内容，三端 Skill 严格校验后端/命令名与 16 项上限", async () => {
+  const server = await getComposerSsrServer();
+  const handlersMod = await server.ssrLoadModule("/src/workspace/conversation/usePromptComposerHandlers.ts");
+
+  // 1) promptOptimize：仅移除 /query，保留前后正文与已选 Skill/附件，再触发独立优化流程
+  let textAfterOptimize = "先查日志 /opt 再修 bug";
+  let executedCmd = null;
+  const optRes = handlersMod.executeSlashCommandItem(
+    { id: "promptOptimize", kind: "command", name: "promptOptimize", label: "优化提示词" },
+    { trigger: "/", query: "opt", raw: "/opt", start: 5, end: 9 },
+    {
+      text: textAfterOptimize,
+      onTextChange: next => {
+        textAfterOptimize = next;
+      },
+      onExecuteSlashCommand: item => {
+        executedCmd = item;
+      },
+    },
+  );
+  assert.equal(optRes.executed, true);
+  assert.equal(textAfterOptimize, "先查日志  再修 bug", "仅移除 /query 触发文本并保留其余提示词");
+  assert.equal(executedCmd?.id, "promptOptimize");
+
+  // 2) Claude / Antigravity 严格校验 skill.backend === backend（缺失 backend 或跨端 Skill 必须拦截）
+  const missingBackendClaude = handlersMod.selectSlashSkillItem(
+    { id: "s-no-backend", kind: "skill", name: "review", path: "claude-skill:review" },
+    { trigger: "/", query: "rev", raw: "rev", start: 0, end: 4 },
+    {
+      backend: "claude",
+      text: "/rev",
+      slashScope: "main:claude",
+      existingSkills: [],
+      onTextChange: () => {},
+      onCaretChange: () => {},
+    },
+  );
+  assert.equal(missingBackendClaude.blocked, true, "Claude 选中缺失 backend 标识的 Skill 必须拦截");
+
+  const crossBackendAgy = handlersMod.selectSlashSkillItem(
+    { id: "s-cross", kind: "skill", name: "review", backend: "claude", path: "claude-skill:review" },
+    { trigger: "/", query: "rev", raw: "rev", start: 0, end: 4 },
+    {
+      backend: "antigravity",
+      text: "/rev",
+      slashScope: "main:antigravity",
+      existingSkills: [],
+      onTextChange: () => {},
+      onCaretChange: () => {},
+    },
+  );
+  assert.equal(crossBackendAgy.blocked, true, "Antigravity 选中其他后端 Skill 必须拦截");
+
+  // 3) Claude 无 ProseMirror 回退时仅插 `/command ` 并记录 committed 抑制，不把命令误塞入 Codex skills 列表
+  let claudeText = "请执行 /rev";
+  let committedEntry = null;
+  const claudeSelectedSkills = [];
+  const claudeOk = handlersMod.selectSlashSkillItem(
+    { id: "c-ok", kind: "skill", name: "review", backend: "claude", path: "claude-skill:review" },
+    { trigger: "/", query: "rev", raw: "rev", start: 4, end: 8 },
+    {
+      backend: "claude",
+      text: claudeText,
+      slashScope: "main:claude",
+      existingSkills: [],
+      onTextChange: next => {
+        claudeText = next;
+      },
+      onCaretChange: () => {},
+      onRecordCommittedSlash: entry => {
+        committedEntry = entry;
+      },
+      onSelectSkillItem: skill => {
+        claudeSelectedSkills.push(skill);
+      },
+    },
+  );
+  assert.equal(claudeOk.blocked, false);
+  assert.equal(claudeText, "请执行 /review ");
+  assert.equal(committedEntry?.prefix, "/review ");
+  assert.equal(claudeSelectedSkills.length, 0, "Claude 无 PM 回退不得调用 Codex onSelectSkillItem");
+
+  // 4) Codex 超过 16 项 Skill 上限拦截提示
+  const notices = [];
+  const overLimit = handlersMod.selectSlashSkillItem(
+    { id: "c-17", kind: "skill", name: "extra", backend: "codex", path: "/skills/extra/SKILL.md" },
+    { trigger: "/", query: "ex", raw: "ex", start: 0, end: 3 },
+    {
+      backend: "codex",
+      text: "/ex",
+      slashScope: "main:codex",
+      existingSkills: Array.from({ length: 16 }, (_, i) => ({ name: `s-${i}`, path: `/s/${i}/SKILL.md` })),
+      onTextChange: () => {},
+      onCaretChange: () => {},
+      onNotice: (msg, isError) => notices.push({ msg, isError }),
+    },
+  );
+  assert.equal(overLimit.blocked, true);
+  assert.deepEqual(notices.at(-1), { msg: "最多选择 16 项 Skill", isError: true });
+});
+
+// LP-0097：搬自旧用例 scripts/harness-ui-state/09-claude-codex-history-models.case.mjs:3029-3211,3531-3741
+// 覆盖 C2-0780(第5-6段)/C2-0781/C2-0782/C2-0783（AGY 错误去重、历史过程错误、尾部报错独占行、过程错误展开去重）及 C2-0789~0793 轮末压缩/任务清单顺序核验
+test("[LP-0097] AGY 原生正文与 turn.error 去重、历史过程错误保序及尾部报错独占主会话流渲染", async () => {
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const server = await getComposerSsrServer();
+  const { TurnErrorNotice, ActivityErrorRow } = await server.ssrLoadModule("/src/workspace/conversation/MessageItemViews.tsx");
+
+  // 1) 旧用例 :3043-3068 — AGY 尾部重复错误 agentMessage 被跳过时，前序真实回复与 edited-files-card 仍须正常保留
+  const dupText = "RESOURCE_EXHAUSTED: Weekly quota exhausted.";
+  const partialTurn = {
+    id: "agy-partial-then-error",
+    status: "failed",
+    items: [
+      { id: "fc-1", type: "fileChange", status: "completed", changes: [{ path: "src/app.ts", kind: "update", diff: "+ok" }] },
+      { id: "real-reply", type: "agentMessage", text: "前半段真实回复", phase: "final_answer" },
+      { id: "dup-err", type: "agentMessage", text: dupText },
+    ],
+    error: { source: "antigravity", nativeMessage: dupText },
+  };
+  const partialProjected = viewProjectors.projectTurnsToTranscript([partialTurn], { backend: "antigravity", threadId: "antigravity-t1" });
+  const partialAssistants = partialProjected.filter(item => item.role === "assistant").map(item => item.id);
+  assert.deepEqual(partialAssistants, ["real-reply"], "跳过尾部重复 AGY 错误后仍须保留前序真实回复");
+  assert.equal(partialProjected.filter(item => item.role === "edited_files").length, 1, "前序真实 finalIndex 不应丢失，edited-files-card 正常渲染");
+  assert.equal(partialProjected.filter(item => item.role === "error").length, 1, "尾部仅保留 1 份 turn.error");
+
+  // 2) 旧用例 :3070-3099 — AGY 原生正文已包含相同提示时不再作为普通助手回复重复渲染，统一以轮次无边框错误展示
+  const original = "Quota exhausted · resets 2:40pm (America/Los_Angeles)";
+  const dupReplyTurn = {
+    id: "agy-turn-fixture",
+    status: "failed",
+    items: [{ id: "native-reply", type: "agentMessage", text: original, phase: "final_answer" }],
+    error: { source: "antigravity", nativeMessage: original },
+  };
+  const proj1 = viewProjectors.projectTurnsToTranscript([dupReplyTurn], { backend: "antigravity", threadId: "antigravity-t2" });
+  assert.deepEqual(
+    proj1.filter(item => item.role === "assistant").map(item => item.id),
+    [],
+    "与 AGY turn.error 相同的 agentMessage 不再按普通回复渲染",
+  );
+  const noticeItems1 = proj1.filter(item => item.role === "error");
+  assert.equal(noticeItems1.length, 1, "统一在轮次尾部渲染一份无边框错误");
+  assert.equal(noticeItems1[0].errorPayload?.nativeMessage, original);
+
+  dupReplyTurn.error.nativeDetails = ["  Additional native details\r\n"];
+  const proj2 = viewProjectors.projectTurnsToTranscript([dupReplyTurn], { backend: "antigravity", threadId: "antigravity-t2" });
+  const noticeItem2 = proj2.find(item => item.role === "error");
+  assert.deepEqual(noticeItem2?.errorPayload?.nativeDetails, ["  Additional native details\r\n"], "合并去重后的扩展详情原样透传");
+  const noticeHtml2 = renderToStaticMarkup(React.createElement(TurnErrorNotice, { error: noticeItem2.errorPayload, backend: "antigravity" }));
+  assert.match(noticeHtml2, /turn-error-notice/, "轮次错误必须使用 turn-error-notice");
+  assert.match(noticeHtml2, /turn-error-subdetail/, "扩展详情必须渲染在 turn-error-subdetail 中");
+  assert.ok(noticeHtml2.includes("  Additional native details"), "逐字保留扩展详情内容与空白");
+
+  dupReplyTurn.items[0].text = "本轮已执行的部分输出";
+  const proj3 = viewProjectors.projectTurnsToTranscript([dupReplyTurn], { backend: "antigravity", threadId: "antigravity-t2" });
+  assert.deepEqual(
+    proj3.filter(item => item.role === "assistant").map(item => item.id),
+    ["native-reply"],
+    "不同的正常部分输出必须保留",
+  );
+  assert.deepEqual(proj3.find(item => item.role === "error")?.errorPayload?.nativeDetails, ["  Additional native details\r\n"]);
+
+  // 3) 旧用例 :3101-3143 — AGY 历史错误按紧凑无边框过程记录展示，不改变整轮终态且保留先后顺序
+  const rawWarn = " \tQuota exceeded\r\n(America/Los_Angeles)  ";
+  for (const afterReply of [false, true]) {
+    const record = {
+      id: "native-error",
+      type: "error",
+      source: "antigravity",
+      message: rawWarn,
+      nativeMessage: rawWarn,
+      recordedAtMs: 2000,
+    };
+    const reply = { id: "reply", type: "agentMessage", text: "随后恢复的回复" };
+    const histTurn = {
+      id: "agy-local-turn",
+      status: "completed",
+      turnCompletedAtMs: 9000,
+      items: afterReply ? [reply, record] : [record, reply],
+    };
+    const histProjected = viewProjectors.projectTurnsToTranscript([histTurn], { backend: "antigravity", threadId: "antigravity-t3" });
+    assert.equal(histTurn.error, undefined);
+    assert.equal(histTurn.status, "completed", "展示历史过程记录不得更改整轮结果");
+    if (afterReply) {
+      const replyIdx = histProjected.findIndex(item => item.id === "reply");
+      const errIdx = histProjected.findIndex(item => item.id === "native-error");
+      assert.ok(replyIdx >= 0 && errIdx > replyIdx, "回复后过程错误必须保留在回复之后");
+      const errItem = histProjected[errIdx];
+      assert.equal(errItem.errorPayload?.source, "antigravity", "行内错误必须保留 source=antigravity");
+      assert.equal(errItem.errorPayload?.nativeMessage, rawWarn, "行内错误必须逐字保留 nativeMessage");
+      const html = renderToStaticMarkup(React.createElement(TurnErrorNotice, { error: errItem.errorPayload, backend: "antigravity" }));
+      assert.match(html, /activity-error-row/, "行内过程错误必须渲染为 activity-error-row");
+      assert.match(html, /tone-warning/, "限额历史错误必须为 tone-warning");
+      assert.ok(html.includes(" \tQuota exceeded"), "必须逐字保留原始前导空白与换行文本");
+    } else {
+      const actIdx = histProjected.findIndex(item => item.role === "activity");
+      const replyIdx = histProjected.findIndex(item => item.id === "reply");
+      assert.ok(actIdx >= 0 && replyIdx > actIdx, "回复前过程错误必须位于回复之前的活动组中");
+      const errEntry = histProjected[actIdx].activityEntries?.find(entry => entry.kind === "error");
+      assert.ok(errEntry, "活动组中必须包含过程错误条目");
+      assert.equal(errEntry.errorPayload?.source, "antigravity", "活动组内错误必须保留 source=antigravity");
+      assert.equal(errEntry.errorPayload?.nativeMessage, rawWarn, "活动组内错误必须逐字保留 nativeMessage");
+      assert.equal(typeof ActivityErrorRow, "function", "MessageItemViews 必须导出 ActivityErrorRow");
+      const html = renderToStaticMarkup(React.createElement(ActivityErrorRow, { error: errEntry.errorPayload, itemId: errEntry.id }));
+      assert.match(html, /activity-error-row/, "活动组内无额外详情错误必须渲染为 activity-error-row");
+      assert.match(html, /tone-warning/, "限额历史错误必须为 tone-warning");
+      assert.ok(html.includes(" \tQuota exceeded"), "必须逐字保留原始前导空白与换行文本");
+    }
+  }
+
+  // 4) 旧用例 :3029-3041 — 过程错误去重 additionalDetails 与 nativeDetails，普通过程错误归 tone-danger
+  assert.equal(typeof ActivityErrorRow, "function");
+  const detailsHtml = renderToStaticMarkup(
+    React.createElement(ActivityErrorRow, {
+      error: { source: "antigravity", nativeMessage: "Boom", nativeDetails: ["Detail A"], additionalDetails: "Detail A" },
+      itemId: "act-dedup",
+    }),
+  );
+  assert.match(
+    detailsHtml,
+    /<details[^>]*class="[^"]*activity-error-details[^"]*tone-danger/,
+    "带扩展详情的普通过程错误须渲染可展开 activity-error-details tone-danger",
+  );
+  assert.equal((detailsHtml.match(/activity-error-detail-line/g) ?? []).length, 1, "重复扩展详情应去重为 1 行");
+
+  // 5) 旧用例 :3145-3211 — 最终助手回复后的尾部报错独占主会话流一行以红字呈现，不降级前序回复、不并入折叠活动且与 turn.error 去重
+  const errMsg = "FAILED_PRECONDITION (code 400): User location is not supported for the API use.";
+  const replyText = "第 1 轮后端与前端双路对抗审查 subagent 已并行启动，等待审查结果返回。";
+  const trailingTurn = {
+    id: "agy-turn-trailing-error",
+    status: "completed",
+    turnStartedAtMs: 1_000,
+    turnCompletedAtMs: 460_000,
+    items: [
+      { id: "u1", type: "userMessage", content: [{ type: "text", text: "启动多轮subagent" }] },
+      { id: "t1", type: "reasoning", status: "completed", content: ["分析中"] },
+      { id: "m1", type: "agentMessage", status: "completed", text: replyText },
+      { id: "agy-error-4", type: "error", source: "antigravity", message: errMsg, nativeMessage: errMsg },
+    ],
+  };
+  const trailingProjected = viewProjectors.projectTurnsToTranscript([trailingTurn], { backend: "antigravity", threadId: "antigravity-t4" });
+  const trailingActivities = trailingProjected.filter(item => item.role === "activity");
+  assert.equal(trailingActivities.length, 1);
+  assert.equal(trailingActivities[0].activityCollapsible, true, "前序思考/工具仍须保持可折叠活动摘要");
+  assert.deepEqual(
+    trailingActivities[0].activityEntries?.map(entry => (entry.kind === "step" ? entry.step.id : entry.id)),
+    ["t1"],
+    "尾部 error 不得并入前置折叠活动抽屉",
+  );
+  assert.deepEqual(
+    trailingProjected.filter(item => item.role !== "activity").map(item => item.id),
+    ["u1", "m1", "agy-error-4"],
+    "尾部报错必须紧随最终回复在主会话流独占一行渲染",
+  );
+  const trailingErrItem = trailingProjected.find(item => item.id === "agy-error-4");
+  const trailingErrHtml = renderToStaticMarkup(React.createElement(TurnErrorNotice, { error: trailingErrItem.errorPayload, backend: "antigravity" }));
+  assert.match(trailingErrHtml, /activity-error-row/, "尾部报错行须具备 activity-error-row 语义类名");
+  assert.match(trailingErrHtml, /tone-danger/, "400 地区限制错误必须归 danger 红色报错行");
+  assert.match(trailingErrHtml, /text-danger-text/, "danger 报错行必须使用 text-danger-text 语义色");
+  assert.ok(
+    trailingProjected.findIndex(item => item.id === "agy-error-4") > trailingProjected.findIndex(item => item.id === "m1"),
+    "报错必须出现在助手回复之后",
+  );
+
+  // 同轮同时存在原文一致的 Antigravity turn.error 时自动跳过重复 agy-error-*，保留 u1、折叠活动与 m1 并仅展示 1 份 turn-error-notice
+  trailingTurn.error = { source: "antigravity", nativeMessage: errMsg };
+  const dedupProjected = viewProjectors.projectTurnsToTranscript([trailingTurn], { backend: "antigravity", threadId: "antigravity-t4" });
+  assert.deepEqual(
+    dedupProjected.map(item => (item.role === "activity" ? "activity" : item.id)),
+    ["u1", "activity", "m1", "turn-error-agy-turn-trailing-error"],
+    "与 turn.error 原文一致的 agy-error-* 必须自动去重，保留 u1、折叠活动与 m1 并在尾部仅展示一份 turn-error-notice",
+  );
+  const dedupNoticeHtml = renderToStaticMarkup(React.createElement(TurnErrorNotice, { error: dedupProjected.at(-1).errorPayload, backend: "antigravity" }));
+  assert.match(dedupNoticeHtml, /turn-error-notice/, "去重后尾部唯一错误使用 turn-error-notice");
+
+  // 6) 旧用例 :3531-3741 核验 — Claude 轮末压缩 5 状态锚点位于 edited_files < turn_plan < compact 且会话级最新任务清单不重复
+  for (const status of ["inProgress", "unknown", "completed", "failed", "interrupted"]) {
+    const claudeTailTurn = {
+      id: "render-tail",
+      _nativeUserId: "native-render-tail",
+      status: "failed",
+      plan: [{ step: "保留任务清单", status: "completed" }],
+      items: [
+        { id: "input", type: "userMessage", text: "hi" },
+        { id: "fc", type: "fileChange", status: "completed", changes: [{ path: "a.ts", kind: "update", diff: "+1" }] },
+        { id: "reply", type: "agentMessage", text: "You've hit your 5-hour limit", phase: "final_answer" },
+        {
+          id: "compact",
+          type: "contextCompaction",
+          backend: "claude",
+          source: "manual",
+          status,
+          compactionAnchor: { afterItemId: "reply", afterTurn: true },
+          completed: ["completed", "failed", "interrupted"].includes(status),
+          remoteInlineEvent: true,
+          remoteCompactionLifecycle: true,
+        },
+      ],
+    };
+    const res = viewProjectors.projectTurnsToTranscript([claudeTailTurn], { backend: "claude", threadId: "claude-t1" });
+    const efIdx = res.findIndex(item => item.role === "edited_files");
+    const planIdx = res.findIndex(item => item.role === "turn_plan");
+    const cmpIdx = res.findIndex(item => item.id === "compact");
+    assert.ok(efIdx >= 0 && planIdx > efIdx && cmpIdx > planIdx, `${status} 状态均须满足 edited_files < turn_plan < compact`);
+  }
+});
+
+// LP-0236：搬自旧用例 scripts/harness-ui-state/09-claude-codex-history-models.case.mjs:4687-4746（C2-0812）
+// 生产实时事件桥 eventsBridge.ts 接收 Antigravity ask_question item/completed 与 turn/completed 按题干双向精准去重
+test("[LP-0236] eventsBridge 实时事件流 Antigravity 问答按题干双向精准去重：不误删不同单题、原位替换保序且防反序双气泡", async () => {
+  const { createWorkspaceEventsBridge } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/eventsBridge.ts");
+  const { createReceiptStore, createSidebarStore, createThreadLiveStore, useSessionStore } = await importWorkspaceModule(
+    "apps/elves-workspace/src/stores/index.ts",
+  );
+  const threadLiveStore = createThreadLiveStore();
+  const receiptStore = createReceiptStore();
+  const sidebarStore = createSidebarStore();
+  const initialTurn = {
+    id: "t1",
+    status: "inProgress",
+    items: [
+      {
+        id: "agy-question-reply-1",
+        type: "dynamicToolCall",
+        source: "antigravity",
+        tool: "ask_question",
+        status: "completed",
+        questionAnswers: [{ question: "选择方案？", answer: "方案 A" }],
+      },
+      { id: "agy-msg-1", type: "agentMessage", text: "收到方案 A" },
+      {
+        id: "agy-question-reply-2",
+        type: "dynamicToolCall",
+        source: "antigravity",
+        tool: "ask_question",
+        status: "completed",
+        questionAnswers: [{ question: "确认发布？", answer: "立即发布" }],
+      },
+    ],
+  };
+  threadLiveStore.getState().ingestTurnsPatch("main", {
+    mode: "replace",
+    turns: [initialTurn],
+    thread: { id: "main", backend: "antigravity", status: { type: "active" } },
+  });
+  const bridge = createWorkspaceEventsBridge({
+    sessionStore: useSessionStore,
+    threadLiveStore,
+    receiptStore,
+    sidebarStore,
+  });
+  const receiveAskQuestion = (id, question, answer) =>
+    bridge.receive({
+      method: "item/completed",
+      params: {
+        threadId: "main",
+        turnId: "t1",
+        item: {
+          id,
+          type: "dynamicToolCall",
+          source: "antigravity",
+          tool: "ask_question",
+          status: "completed",
+          questionAnswers: [{ question, answer }],
+        },
+      },
+    });
+  const itemIds = () => (threadLiveStore.getState().byThreadId.main?.turns.find(t => t.id === "t1")?.items ?? []).map(i => i.id);
+
+  // 1) 第二题原生完成到达：仅原位替换 reply-2，绝不误删同样为 1 题的 reply-1，且保持 reply-1 -> msg-1 -> tc-2 顺序。
+  receiveAskQuestion("agy-tool-tc-2", "确认发布？", "立即发布");
+  assert.deepEqual(itemIds(), ["agy-question-reply-1", "agy-msg-1", "agy-tool-tc-2"]);
+
+  // 2) 第一题原生完成乱序后到：跨过 msg-1 与 tc-2 原位替换 reply-1，维持气泡在模型回复之前不跳动。
+  receiveAskQuestion("agy-tool-tc-1", "选择方案？", "方案 A");
+  assert.deepEqual(itemIds(), ["agy-tool-tc-1", "agy-msg-1", "agy-tool-tc-2"]);
+
+  // 3) 反序竞态：原生 tc-2 已在列表中，迟到的 agy-question-reply-late 被直接忽略不产生双气泡。
+  receiveAskQuestion("agy-question-reply-late", "确认发布？", "立即发布");
+  assert.deepEqual(itemIds(), ["agy-tool-tc-1", "agy-msg-1", "agy-tool-tc-2"]);
+
+  // 4) turn/completed 快照同时含同题 fallback 与原生项时，清理同题 fallback 且不误删不同题 fallback。
+  bridge.receive({
+    method: "turn/completed",
+    params: {
+      threadId: "main",
+      turnId: "t1",
+      turn: {
+        id: "t1",
+        status: "completed",
+        items: [
+          {
+            id: "agy-question-reply-dup",
+            type: "dynamicToolCall",
+            source: "antigravity",
+            tool: "ask_question",
+            status: "completed",
+            questionAnswers: [{ question: "选择方案？", answer: "方案 A" }],
+          },
+          {
+            id: "agy-tool-tc-1",
+            type: "dynamicToolCall",
+            source: "antigravity",
+            tool: "ask_question",
+            status: "completed",
+            questionAnswers: [{ question: "选择方案？", answer: "方案 A" }],
+          },
+          {
+            id: "agy-question-reply-other",
+            type: "dynamicToolCall",
+            source: "antigravity",
+            tool: "ask_question",
+            status: "completed",
+            questionAnswers: [{ question: "其他题目？", answer: "保留" }],
+          },
+        ],
+      },
+    },
+  });
+  assert.deepEqual(itemIds(), ["agy-tool-tc-1", "agy-question-reply-other"], "turn/completed 须清理同题 fallback 且不误删不同题目");
+});
+
+/* ---------- LPK-p0-composer-root-01: LP-0061 / LP-0087 / LP-0405 ---------- */
+
+test("[LP-0061] Claude 队列图片能力按会话判定不借用 Codex，新会话权限保留在本实例草稿，Claude 命令目录与未知压缩不强制排队", async () => {
+  // 旧用例映射：
+  // 1) scripts/harness-ui-state/04-permissions-composer-theme.case.mjs:2417（C2-0360，6 条断言）
+  // 2) scripts/harness-ui-state/04-permissions-composer-theme.case.mjs:4160（C2-0400，6 条断言）
+  // 3) scripts/harness-ui-state/04-permissions-composer-theme.case.mjs:7068（C2-0448，7 条断言）
+  const server = await getComposerSsrServer();
+  const vmMod = await server.ssrLoadModule("/src/workspace/conversation/composerViewModel.ts");
+  const auxMod = await server.ssrLoadModule("/src/workspace/useWorkspaceRootAux.ts");
+  const composerRulesMod = await server.ssrLoadModule("/src/protocol/composer/composer-rules.ts");
+  const capsMod = await server.ssrLoadModule("/src/protocol/session/capabilities.ts");
+  const actionCapsMod = await server.ssrLoadModule("/src/protocol/session/action-capabilities.ts");
+  const compactionMod = await server.ssrLoadModule("/src/protocol/conversation/compaction.ts");
+  const optStateMod = await server.ssrLoadModule("/src/protocol/composer/options-state.ts");
+  const paneRegMod = await server.ssrLoadModule("/src/protocol/core/pane-registry.ts");
+  const coreStateMod = await server.ssrLoadModule("/src/protocol/core/state.ts");
+  const promptComposerMod = await server.ssrLoadModule("/src/workspace/conversation/PromptComposer.tsx");
+  const rootMod = await server.ssrLoadModule("/src/workspace/WorkspaceRootApp.tsx");
+
+  const prevSession = coreStateMod.session;
+  const prevMainPane = paneRegMod.getMainConversationPane();
+  const prevModelsScope = optStateMod.modelsScope;
+  const prevModelDefaults = optStateMod.modelDefaults;
+
+  try {
+    // 1) C2-0360：Claude 队列编辑使用会话图片能力，桌面离线不禁用保存且不借用其他会话能力
+    const claudeId = "claude-01234567-89ab-4cde-8fab-0123456789ab";
+    const claudeThread = { id: claudeId, backend: "claude", capabilities: { queuedImageEditing: true, queueEditRecovery: true } };
+    paneRegMod.registerMainConversationPane({
+      id: "main-lp0061-c2-0360",
+      mode: "main",
+      primaryMain: true,
+      visible: true,
+      disposed: false,
+      get threadId() {
+        return claudeId;
+      },
+      state: { selectedId: claudeId, threadId: claudeId, thread: claudeThread, creating: false, turns: new Map() },
+    });
+    coreStateMod.setSession({ device: { id: "dev-lp0061" }, capabilities: { queuedImageEditing: false, queueEditRecovery: false } });
+
+    const baseCaps = {
+      readOnly: false,
+      canSend: true,
+      canApprove: true,
+      canEditMessages: true,
+      canManageAttachments: true,
+      canSwitchModel: true,
+      canSwitchReasoningEffort: true,
+      canSwitchPermissionMode: true,
+      canUseGoalAndSchedule: true,
+      canQuote: true,
+    };
+    const supportedView = vmMod.buildPromptComposerRuntimeView(
+      {
+        backend: "claude",
+        capabilities: baseCaps,
+        text: "编辑队列图片",
+        onTextChange: () => {},
+        creating: false,
+        editingQueued: true,
+        editingQueuedRecord: { state: "editing", imageEditing: true },
+        attachments: [{ id: "att-1", kind: "image", name: "new.png" }],
+      },
+      {
+        selectedThreadId: claudeId,
+        sessionCapabilities: { queuedImageEditing: false, queueEditRecovery: false },
+        threadMeta: claudeThread,
+        hasSubmittableContent: true,
+      },
+    );
+    assert.notEqual(supportedView.viewModel.blockedBy, "images-unsupported");
+    assert.equal(supportedView.viewModel.attachmentNoteHidden, true);
+    assert.equal(capsMod.queueCapability("queueEditRecovery"), true);
+    assert.equal(capsMod.queueCapability("queueEditRecovery", "claude-11111111-1111-4111-8111-111111111111"), false);
+
+    claudeThread.capabilities.queuedImageEditing = false;
+    coreStateMod.setSession({ device: { id: "dev-lp0061" }, capabilities: { queuedImageEditing: true, queueEditRecovery: false } });
+    const blockedView = vmMod.buildPromptComposerRuntimeView(
+      {
+        backend: "claude",
+        capabilities: baseCaps,
+        text: "编辑队列图片",
+        onTextChange: () => {},
+        creating: false,
+        editingQueued: true,
+        editingQueuedRecord: { state: "editing", imageEditing: true },
+        attachments: [{ id: "att-1", kind: "image", name: "new.png" }],
+      },
+      {
+        selectedThreadId: claudeId,
+        sessionCapabilities: { queuedImageEditing: true, queueEditRecovery: false },
+        threadMeta: claudeThread,
+        hasSubmittableContent: true,
+      },
+    );
+    assert.equal(blockedView.viewModel.blockedBy, "images-unsupported", "Codex 的能力不能冒充 Claude 支持");
+    assert.match(blockedView.viewModel.attachmentNoteText, /尚不支持编辑队列图片/);
+    const blockedSendControls = promptComposerMod.resolvePromptComposerSendControls({
+      isDisabled: false,
+      isPromptDisabled: false,
+      sending: false,
+      showStopButton: false,
+      hasSubmittableContent: true,
+      editingQueued: true,
+      blockedBy: blockedView.viewModel.blockedBy,
+      unsupportedImages: blockedView.viewModel.unsupportedImages,
+    });
+    assert.equal(blockedSendControls.sendDisabled, true, "不支持编辑队列图片时必须禁用发送保存按钮");
+    assert.equal(blockedSendControls.blockedBy, "images-unsupported");
+
+    // 2) C2-0400：新会话权限保留在本实例草稿中，执行与已有队列均允许保存后续权限
+    const draftPermissionChoices = new Map();
+    const permissionRequests = [];
+    assert.equal(typeof auxMod.resolveDraftPermissionChoiceKey, "function", "useWorkspaceRootAux 须导出按实例隔离的权限草稿键函数");
+    const newInstKey = auxMod.resolveDraftPermissionChoiceKey({ scope: "dev-lp0061", backend: "codex", instanceId: "fixture" });
+    const otherInstKey = auxMod.resolveDraftPermissionChoiceKey({ scope: "dev-lp0061", backend: "codex", instanceId: "other" });
+    assert.notEqual(newInstKey, otherInstKey, "不同实例的新建权限草稿必须独立存储不互相覆盖");
+    const initialMode = auxMod.resolveNewChatPermissionMode("codex", false, null, undefined, null, [], "");
+    assert.equal(initialMode, "configured");
+    const permCtrl = auxMod.createPermissionModeController({
+      getContext: () => ({
+        authScope: "dev-lp0061",
+        backend: "codex",
+        instanceId: "fixture",
+        creating: true,
+        threadId: null,
+        currentMode: initialMode,
+      }),
+      persistNewChatDraftPermission: patch => {
+        draftPermissionChoices.set(newInstKey, patch.permissionMode);
+      },
+      rememberNewChat: () => {},
+      setThreadPermissionMode: async (...args) => {
+        permissionRequests.push(args);
+        return { appliesTo: "next_turn" };
+      },
+      onConfirmedThreadPermission: () => {},
+      showNotice: () => {},
+    });
+    await permCtrl.change("guardian-approvals");
+    assert.equal(draftPermissionChoices.get(newInstKey), "guardian-approvals");
+    assert.equal(permissionRequests.length, 0, "新建草稿选择不能提前写入全局配置或原生会话");
+
+    const activePermProps = promptComposerMod.resolvePromptComposerPermissionSelectProps(
+      {
+        backend: "codex",
+        capabilities: baseCaps,
+        creating: false,
+        confirmedRunning: true,
+        connected: true,
+        pendingReceipts: [{ id: "rec-failed", kind: "failed_recovery", text: "失败恢复横幅", status: "failed" }],
+        text: "",
+        onTextChange: () => {},
+      },
+      {
+        selectedThreadId: "thread-perm-1",
+        threadMeta: { id: "thread-perm-1", queuedMessages: [] },
+        isDisabled: false,
+        sending: false,
+        permissionsSaving: false,
+      },
+    );
+    assert.equal(
+      composerRulesMod.resolveComposerPermissionControlState({ backend: "codex", ...activePermProps, buttonLabel: "权限", supportedCount: 4 }).disabled,
+      false,
+      "已有会话执行中且仅存在 failed_recovery 横幅时仍允许操作权限",
+    );
+    const queuedPermProps = promptComposerMod.resolvePromptComposerPermissionSelectProps(
+      {
+        backend: "codex",
+        capabilities: baseCaps,
+        creating: false,
+        confirmedRunning: false,
+        connected: true,
+        pendingReceipts: [],
+        text: "",
+        onTextChange: () => {},
+      },
+      {
+        selectedThreadId: "thread-perm-1",
+        threadMeta: { id: "thread-perm-1", queuedMessages: [{ id: "awaiting" }] },
+        isDisabled: false,
+        sending: false,
+        permissionsSaving: false,
+      },
+    );
+    assert.equal(
+      composerRulesMod.resolveComposerPermissionControlState({ backend: "codex", ...queuedPermProps, buttonLabel: "权限", supportedCount: 4 }).disabled,
+      false,
+      "已有会话存在队列消息时仍允许操作权限",
+    );
+    const pendingPermProps = promptComposerMod.resolvePromptComposerPermissionSelectProps(
+      {
+        backend: "codex",
+        capabilities: baseCaps,
+        creating: false,
+        confirmedRunning: false,
+        connected: true,
+        pendingReceipts: [{ id: "rcpt-1", kind: "pending_send", text: "待核对", status: "unknown" }],
+        text: "",
+        onTextChange: () => {},
+      },
+      {
+        selectedThreadId: "thread-perm-1",
+        threadMeta: { id: "thread-perm-1", queuedMessages: [] },
+        isDisabled: false,
+        sending: false,
+        permissionsSaving: false,
+      },
+    );
+    assert.equal(
+      composerRulesMod.resolveComposerPermissionControlState({ backend: "codex", ...pendingPermProps, buttonLabel: "权限", supportedCount: 4 }).disabled,
+      true,
+      "存在待确认回执（unknown）时必须禁用权限选择",
+    );
+
+    // 3) C2-0448：Claude 原生命令能力按实例目录读取，压缩回执未知也不强制排队普通消息
+    const claudeCmdThread = {
+      id: "claude-fixture",
+      backend: "claude",
+      instanceId: "claude:wsl:test",
+      capabilities: { goalComposer: true, compact: true, queue: true },
+      compaction: { state: "unknown" },
+    };
+    paneRegMod.registerMainConversationPane({
+      id: "main-claude-cmd-lp0061",
+      mode: "main",
+      primaryMain: true,
+      visible: true,
+      disposed: false,
+      get threadId() {
+        return "claude-fixture";
+      },
+      state: { selectedId: "claude-fixture", threadId: "claude-fixture", thread: claudeCmdThread, creating: false, turns: new Map() },
+    });
+    optStateMod.setModelsScope("claude:wsl:test");
+    optStateMod.setModelDefaults({ nativeCapabilities: { goal: true, compact: false } });
+
+    assert.equal(actionCapsMod.claudeCommandSupported("goal"), true);
+    assert.equal(actionCapsMod.claudeCommandSupported("compact"), false, "新目录明确不支持时不借用历史能力");
+    // 生产链路：WorkspaceRootApp.resolveThreadCompactionControlState 对 Claude 须遵循实例目录判定 canCompact，且压缩回执 unknown 不判为 compacting=true
+    const unknownClaudeCompaction = rootMod.resolveThreadCompactionControlState({
+      capabilities: { compact: true },
+      thread: claudeCmdThread,
+      compaction: { state: "unknown", receiptId: "r-unk" },
+      activeBackend: "claude",
+      instanceId: "claude:wsl:test",
+      creating: false,
+      selectedThreadId: "claude-fixture",
+      readOnly: false,
+      activeConnected: true,
+      isRunning: false,
+      sendingOrBusy: false,
+      hasPendingReceipts: false,
+      editingMessage: false,
+      editingQueued: false,
+    });
+    assert.equal(unknownClaudeCompaction.canCompact, false, "WorkspaceRootApp 须按当前 Claude 实例目录禁用/隐藏不支持的 compact 入口");
+    assert.equal(unknownClaudeCompaction.compacting, false, "压缩回执 unknown 不得误判为 compacting=true 进行中");
+    assert.equal(unknownClaudeCompaction.compactionState?.state, "unknown", "unknown 恢复横幅状态须继续保留");
+    assert.equal(unknownClaudeCompaction.compactionDisabled, true, "unknown 压缩锁定态仍禁止重复触发 /compact");
+
+    const ackPendingClaudeCompaction = rootMod.resolveThreadCompactionControlState({
+      capabilities: { compact: true },
+      thread: claudeCmdThread,
+      compaction: { state: "pending", acknowledged: true },
+      activeBackend: "claude",
+      instanceId: "claude:wsl:test",
+      creating: false,
+      selectedThreadId: "claude-fixture",
+      readOnly: false,
+      activeConnected: true,
+      isRunning: false,
+      sendingOrBusy: false,
+      hasPendingReceipts: false,
+      editingMessage: false,
+      editingQueued: false,
+    });
+    assert.equal(ackPendingClaudeCompaction.compacting, false, "Claude pending+acknowledged 不算压缩进行中");
+
+    const runningClaudeCompaction = rootMod.resolveThreadCompactionControlState({
+      capabilities: { compact: true },
+      thread: claudeCmdThread,
+      compaction: { state: "running" },
+      activeBackend: "claude",
+      instanceId: "claude:wsl:test",
+      creating: false,
+      selectedThreadId: "claude-fixture",
+      readOnly: false,
+      activeConnected: true,
+      isRunning: false,
+      sendingOrBusy: false,
+      hasPendingReceipts: false,
+      editingMessage: false,
+      editingQueued: false,
+    });
+    assert.equal(runningClaudeCompaction.compacting, true, "Claude state=running 必须识别为压缩进行中");
+
+    optStateMod.setModelsScope("codex");
+    assert.equal(actionCapsMod.claudeCommandSupported("compact"), true, "其他实例目录不能覆盖此会话");
+    assert.equal(compactionMod.compactionQueueSendReason(), "");
+    assert.equal(compactionMod.compactionInProgress({ state: "pending", acknowledged: true }), false);
+    assert.equal(compactionMod.compactionInProgress({ state: "running" }), true);
+    claudeCmdThread.capabilities.queue = false;
+    assert.equal(actionCapsMod.claudeCommandSupported("goal"), false, "旧 print 会话不能借用目录能力开放控制入口");
+
+    const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+    assert.match(
+      rootSrc,
+      /claudeCommandSupported\("goal",\s*\{[^}]*creating[^}]*instanceId/,
+      "WorkspaceRootApp 调用 claudeCommandSupported('goal') 时必须透传 creating 与 instanceId",
+    );
+  } finally {
+    coreStateMod.setSession(prevSession);
+    paneRegMod.registerMainConversationPane(prevMainPane);
+    optStateMod.setModelsScope(prevModelsScope);
+    optStateMod.setModelDefaults(prevModelDefaults);
+  }
+});
+
+test("[LP-0087] 发送失败恢复草稿不插正文、IME 保留、活跃空输入停止、/goal 禁目标原发与已有目标阻断、切走不污染草稿", async () => {
+  // 旧用例映射（scripts/conversation-pane-parity-composer.test.mjs）：
+  // C2-0038 Suite6-failure (:139) / C2-0039 Suite6-ime (:151) / C2-0040 Suite6-stop (:164)
+  // C2-0043 Suite6-no-goal (:246) / C2-0044 Suite6-active-goal (:276) / C2-0045 Suite6-switch (:324)
+  const server = await getComposerSsrServer();
+  const vmMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerViewModel.ts");
+  const promptComposerMod = await server.ssrLoadModule("/src/workspace/conversation/PromptComposer.tsx");
+  const rootMod = await server.ssrLoadModule("/src/workspace/WorkspaceRootApp.tsx");
+  const handlersMod = await server.ssrLoadModule("/src/workspace/conversation/usePromptComposerHandlers.ts");
+
+  const baseCaps = {
+    readOnly: false,
+    canSend: true,
+    canApprove: true,
+    canEditMessages: true,
+    canManageAttachments: true,
+    canSwitchModel: true,
+    canSwitchReasoningEffort: true,
+    canSwitchPermissionMode: true,
+    canUseGoalAndSchedule: true,
+    canQuote: true,
+  };
+
+  // 1) Suite6-failure：发送被服务端 400 拒绝后退出发送中，恢复草稿且不插正文
+  const failFx = await createSendAuxTestFixture({
+    callImpl: async reqPath => {
+      if (reqPath === "/api/action/send") {
+        throw Object.assign(new Error("模拟上游发送失败"), { status: 400, code: 400 });
+      }
+      return { state: "completed", result: { ok: true } };
+    },
+  });
+  failFx.liveStore.getState().putLiveSnapshot("codex-s6", {
+    turns: [],
+    thread: { id: "codex-s6", backend: "codex", capabilities: { goalComposer: true, queue: true } },
+  });
+  const failOutcome = await failFx.composer.submitMessage({
+    creating: false,
+    threadId: "codex-s6",
+    backend: "codex",
+    draft: { text: "失败待恢复草稿文本" },
+  });
+  assert.equal(failOutcome.status, "failed");
+  assert.equal(failFx.receiptStore.getState().owners.main?.activities.sending, false, "发送被拒后必须退出发送中状态");
+  assert.equal(failFx.receiptStore.getState().owners.main?.activities.busy, false, "发送被拒后 busy 必须归零");
+  assert.deepEqual(failFx.receiptStore.getState().owners.main?.confirmedMessages ?? [], [], "发送失败绝不得把消息写入正文");
+  assert.equal(typeof rootMod.reconcileSubmitOutcomeDraftUpdate, "function", "WorkspaceRootApp 须导出提交后草稿收敛纯函数");
+  const sentTarget = { creating: false, threadId: "codex-s6", authEpoch: 1, authScope: "s1", projectId: null, backend: "codex", instanceId: "codex:local" };
+  const afterFailDraft = rootMod.reconcileSubmitOutcomeDraftUpdate({
+    sentTarget,
+    currentTarget: sentTarget,
+    outcome: failOutcome,
+    currentDraft: { text: "", fileMentions: [], skills: [], inlineQuotes: [], quotes: [], attachments: [], goalMode: false, scheduledAtMs: null },
+    submittedDraft: {
+      text: "失败待恢复草稿文本",
+      fileMentions: [],
+      skills: [],
+      inlineQuotes: [],
+      quotes: [],
+      attachments: [],
+      goalMode: false,
+      scheduledAtMs: null,
+    },
+  });
+  assert.equal(afterFailDraft.action, "restore");
+  assert.equal(afterFailDraft.draft.text, "失败待恢复草稿文本", "[R2-BUG04/11] 同线程失败后必须恢复原草稿文本");
+
+  // 2) Suite6-ime：IME 组词期间 Enter 不提交且不拦截输入法，组词结束保留完整文本 `"初始词中文"`
+  let imeSubmitCount = 0;
+  let imePrevented = false;
+  const composingHandled = handlersMod.handleNonMenuComposerKeyDown(
+    {
+      key: "Enter",
+      isComposing: true,
+      keyCode: 229,
+      preventDefault: () => {
+        imePrevented = true;
+      },
+    },
+    "textarea",
+    {
+      text: "初始词中文",
+      editingQueued: false,
+      queuedEditBaseline: null,
+      sendShortcut: "enter",
+      touchOnly: false,
+      isAppleTouch: false,
+      hasActivePopup: false,
+      onSubmit: () => {
+        imeSubmitCount += 1;
+      },
+    },
+  );
+  assert.equal(composingHandled, false, "[R3-BUG5] IME 组词中 Enter 必须放行给输入法不拦截");
+  assert.equal(imePrevented, false);
+  assert.equal(imeSubmitCount, 0, "[R3-BUG5] IME 组词中 Enter 不得误提交");
+  let committedText = "";
+  const afterImeHandled = handlersMod.handleNonMenuComposerKeyDown(
+    {
+      key: "Enter",
+      isComposing: false,
+      keyCode: 13,
+      preventDefault: () => {},
+    },
+    "textarea",
+    {
+      text: "初始词中文",
+      editingQueued: false,
+      queuedEditBaseline: null,
+      sendShortcut: "enter",
+      touchOnly: false,
+      isAppleTouch: false,
+      hasActivePopup: false,
+      onSubmit: () => {
+        committedText = "初始词中文";
+      },
+    },
+  );
+  assert.equal(afterImeHandled, true);
+  assert.equal(committedText, "初始词中文", "[R3-BUG5] IME 结束必须完整保留规范文本");
+
+  // 3) Suite6-stop：活跃态空输入切换为停止按钮且点击触发 /api/action/stop
+  const stopView = vmMod.buildPromptComposerRuntimeView(
+    {
+      backend: "codex",
+      capabilities: baseCaps,
+      text: "",
+      onTextChange: () => {},
+      creating: false,
+      confirmedRunning: true,
+    },
+    {
+      selectedThreadId: "codex-s6",
+      sessionCapabilities: { sessionSendMode: true },
+      threadMeta: { id: "codex-s6", backend: "codex" },
+      hasSubmittableContent: false,
+    },
+  );
+  assert.equal(stopView.primaryAction, "stop");
+  assert.match(stopView.viewModel.sendAriaLabel, /停止/);
+  const stopControls = promptComposerMod.resolvePromptComposerSendControls({
+    isDisabled: false,
+    isPromptDisabled: false,
+    sending: false,
+    showStopButton: stopView.showStopButton,
+    hasSubmittableContent: false,
+    blockedBy: stopView.viewModel.blockedBy,
+  });
+  assert.equal(stopControls.sendDisabled, false, "[R3-BUG1] 活跃态空输入停止按钮必须可点击");
+  let stopCalls = 0;
+  const stopFx = await createSendAuxTestFixture({
+    callImpl: async reqPath => {
+      if (reqPath === "/api/action/stop" || reqPath === "/api/action/interrupt") {
+        stopCalls += 1;
+        return { state: "completed", result: { ok: true } };
+      }
+      return { state: "completed", result: { ok: true } };
+    },
+  });
+  const stopped = await stopFx.composer.stopGeneration("main", "codex-s6", { backend: "codex" });
+  assert.equal(stopped, true);
+  assert.equal(stopCalls, 1, "[R3-BUG1] 活跃态空输入点击停止必须触发中断接口");
+
+  // 4) Suite6-no-goal：不支持目标的线程将 /goal 按原文发送（不剥离前缀，不调 /api/action/setGoal）
+  const noGoalFx = await createSendAuxTestFixture({
+    callImpl: async () => ({ state: "completed", result: { ok: true, threadId: "nogoal-s6", deliveryState: "accepted" } }),
+  });
+  noGoalFx.liveStore.getState().putLiveSnapshot("nogoal-s6", {
+    turns: [],
+    thread: { id: "nogoal-s6", backend: "codex", capabilities: { goalComposer: false, queue: true } },
+  });
+  const noGoalOutcome = await noGoalFx.composer.submitMessage({
+    creating: false,
+    threadId: "nogoal-s6",
+    backend: "codex",
+    capabilities: { goalComposer: true },
+    draft: { text: "/goal 目标校验", goalMode: false },
+  });
+  assert.equal(noGoalOutcome.status, "completed");
+  const noGoalSendCalls = noGoalFx.calls.filter(c => c.reqPath === "/api/action/send");
+  const noGoalSetGoalCalls = noGoalFx.calls.filter(c => c.reqPath === "/api/action/setGoal");
+  assert.equal(noGoalSendCalls.length, 1, "[R3-BUG7] 禁目标线程应按普通消息完整发送");
+  assert.equal(noGoalSendCalls[0].payload.prompt, "/goal 目标校验", "[R3-BUG7] 禁目标线程不得静默剥离 /goal 前缀");
+  assert.deepEqual(noGoalSetGoalCalls, [], "[R3-BUG7] 禁目标线程不得调用 /api/action/setGoal");
+
+  // 5) Suite6-active-goal：已有目标时保留 /goal 输入并阻止重复提交，清除目标后恢复 /goal 提交
+  const activeGoalThread = {
+    id: "goal-s6",
+    backend: "codex",
+    capabilities: { goalComposer: true, queue: true },
+    goal: { objective: "进行中目标", status: "active" },
+  };
+  const blockedGoalView = vmMod.buildPromptComposerRuntimeView(
+    {
+      backend: "codex",
+      capabilities: baseCaps,
+      text: "/goal 目标校验",
+      onTextChange: () => {},
+      creating: false,
+      goalMode: false,
+      goalDisabledReason: "当前会话已有未完成的目标，请先完成或取消当前目标。",
+    },
+    {
+      selectedThreadId: "goal-s6",
+      sessionCapabilities: { goalComposer: true },
+      threadMeta: activeGoalThread,
+      hasSubmittableContent: true,
+    },
+  );
+  assert.equal(blockedGoalView.viewModel.goalMode, true, "[R3-BUG7] 已有目标时输入 /goal 仍须识别为目标模式以便阻断，不得误当普通消息");
+  assert.equal(blockedGoalView.viewModel.blockedBy, "goal", "[R3-BUG7] 已有目标时 /goal 输入必须进入 goal 阻断态");
+
+  const activeGoalFx = await createSendAuxTestFixture({
+    callImpl: async () => ({ state: "completed", result: { ok: true, threadId: "goal-s6" } }),
+  });
+  activeGoalFx.liveStore.getState().putLiveSnapshot("goal-s6", { turns: [], thread: activeGoalThread });
+  const blockedDraft = { text: "/goal 目标校验", goalMode: false };
+  const blockedGoalOutcome = await activeGoalFx.composer.submitMessage({
+    creating: false,
+    threadId: "goal-s6",
+    backend: "codex",
+    capabilities: { goalComposer: true },
+    draft: blockedDraft,
+  });
+  assert.equal(blockedGoalOutcome.status, "cancelled", "[R3-BUG7] 已有未完成目标时必须阻止 /goal 重复提交");
+  assert.match(blockedGoalOutcome.error || activeGoalFx.notices.at(-1)?.message || "", /目标/);
+  assert.equal(blockedDraft.text, "/goal 目标校验", "[R3-BUG7] /goal 被阻断时不得静默剥离 /goal 前缀");
+  assert.equal(activeGoalFx.calls.filter(c => c.reqPath === "/api/action/send").length, 0, "[R3-BUG7] /goal 被阻断时不得调用 /api/action/send");
+  assert.deepEqual(
+    activeGoalFx.calls.filter(c => c.reqPath === "/api/action/send" || c.reqPath === "/api/action/setGoal"),
+    [],
+    "[R3-BUG7] /goal 被阻断时不得产生 /api/action/send 或 /api/action/setGoal 请求",
+  );
+
+  // 目标清除（thread/goal/cleared）后，手打 /goal 前缀应剥离前缀并走 /api/action/setGoal
+  activeGoalFx.liveStore.getState().putLiveSnapshot("goal-s6", {
+    turns: [],
+    thread: { ...activeGoalThread, goal: null },
+  });
+  const allowedGoalOutcome = await activeGoalFx.composer.submitMessage({
+    creating: false,
+    threadId: "goal-s6",
+    backend: "codex",
+    capabilities: { goalComposer: true },
+    draft: { text: "/goal 目标校验", goalMode: false },
+  });
+  assert.equal(allowedGoalOutcome.status, "completed");
+  const setGoalCalls = activeGoalFx.calls.filter(c => c.reqPath === "/api/action/setGoal");
+  assert.equal(setGoalCalls.length, 1, "目标清除后手打 /goal 应调用 /api/action/setGoal");
+  assert.equal(setGoalCalls[0].payload.prompt, "目标校验", "正常提交目标时须剥离 /goal 前缀");
+
+  // 6) Suite6-switch：切走后旧请求失败或成功绝不覆写/清空当前线程草稿
+  const gate = createDeferredBox();
+  const started = createDeferredBox();
+  const switchFx = await createSendAuxTestFixture({
+    callImpl: async reqPath => {
+      if (reqPath === "/api/action/send") {
+        started.resolve();
+        await gate.promise;
+        throw Object.assign(new Error("切走后失败"), { status: 400, code: 400 });
+      }
+      return { state: "completed", result: { ok: true } };
+    },
+  });
+  switchFx.liveStore.getState().putLiveSnapshot("codex-s6", {
+    turns: [],
+    thread: { id: "codex-s6", backend: "codex" },
+  });
+  const pendingSend = switchFx.composer.submitMessage({
+    creating: false,
+    threadId: "codex-s6",
+    backend: "codex",
+    draft: { text: "旧线程失败草稿" },
+  });
+  await started.promise;
+  // 切到父会话并在父会话输入框写入内容
+  const parentTarget = { ...sentTarget, threadId: "parent-s6" };
+  const parentDraft = {
+    text: "父会话当前输入",
+    fileMentions: [],
+    skills: [],
+    inlineQuotes: [],
+    quotes: [],
+    attachments: [],
+    goalMode: false,
+    scheduledAtMs: null,
+  };
+  gate.resolve();
+  const switchOutcome = await pendingSend;
+  assert.equal(switchOutcome.status, "failed");
+  assert.equal(switchFx.receiptStore.getState().owners.main?.activities.busy, false);
+  assert.equal(switchFx.receiptStore.getState().owners.main?.activities.sending, false);
+  const afterSwitchFail = rootMod.reconcileSubmitOutcomeDraftUpdate({
+    sentTarget,
+    currentTarget: parentTarget,
+    outcome: switchOutcome,
+    currentDraft: parentDraft,
+    submittedDraft: { ...parentDraft, text: "旧线程失败草稿" },
+  });
+  assert.equal(afterSwitchFail.action, "keep", "[R3-BUG8] 旧线程失败恢复绝不得污染当前线程输入框");
+  assert.equal(afterSwitchFail.draft.text, "父会话当前输入");
+  const afterSwitchComplete = rootMod.reconcileSubmitOutcomeDraftUpdate({
+    sentTarget,
+    currentTarget: parentTarget,
+    outcome: { status: "completed" },
+    currentDraft: parentDraft,
+    submittedDraft: { ...parentDraft, text: "旧线程成功草稿" },
+  });
+  assert.equal(afterSwitchComplete.action, "keep", "旧线程成功返回绝不得清空切换后新线程草稿");
+  assert.equal(afterSwitchComplete.draft.text, "父会话当前输入");
+});
+
+test("[LP-0405] 主/侧边输入区与消息操作统一经 core/action-guards.js 集中门禁判定（排除 W1 定时发送）", async () => {
+  // 旧位置：assets/harness/core/action-guards.js:935-1010 (C8-0013，C8-0014 属 W1 不恢复)
+  const server = await getComposerSsrServer();
+  const vmMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerViewModel.ts");
+  const promptComposerMod = await server.ssrLoadModule("/src/workspace/conversation/PromptComposer.tsx");
+  const dockStageMod = await server.ssrLoadModule("/src/workspace/conversation/ConversationDockStage.tsx");
+
+  const baseCaps = {
+    readOnly: false,
+    canSend: true,
+    canApprove: true,
+    canEditMessages: true,
+    canManageAttachments: true,
+    canSwitchModel: true,
+    canSwitchReasoningEffort: true,
+    canSwitchPermissionMode: true,
+    canUseGoalAndSchedule: true,
+    canQuote: true,
+  };
+
+  // 1) evaluateComposerThreadActionGuards 必须完整透出 core/action-guards.js::evaluateComposerGuards 的 7 项核心门禁（含 stop 与 startGoal）
+  const guardsEval = vmMod.evaluateComposerThreadActionGuards({
+    connected: true,
+    creating: false,
+    hasThread: true,
+    backend: "codex",
+    hasDraft: true,
+    running: true,
+    quotaLimited: true,
+    hasQueuedMessages: true,
+    hasUnfinishedGoal: true,
+    supportsGoal: true,
+    supportsEdit: true,
+    supportsFork: true,
+    isLastUserMessageEditable: true,
+    hasForkTarget: true,
+  });
+  assert.equal(guardsEval.send.allowed, false, "额度受限+排队消息复合边界必须经 canSendMessage 拒绝即时发送");
+  assert.equal(guardsEval.send.code, "quota_limited");
+  assert.equal(guardsEval.queue.allowed, true, "额度受限且支持队列时经 canQueueMessage 仍允许入队等待恢复");
+  assert.equal(guardsEval.stop?.allowed, true, "额度受限运行中仍必须经 canStopTurn 允许停止");
+  assert.equal(guardsEval.startGoal?.allowed, false, "存在未完成目标时必须经 canStartGoal 拦截目标");
+  assert.equal(guardsEval.editLastMessage.allowed, false, "运行中必须经 canEditLastMessage 拦截编辑末条消息");
+  assert.equal(guardsEval.forkOrRewind.allowed, false, "运行中必须经 canForkOrRewind 拦截分支/回溯");
+
+  // 2) deriveComposerSnapshot / buildPromptComposerRuntimeView 经 resolveComposerBlockedState 裁决复合边界（不再手写漏判）
+  const editConflictView = vmMod.buildPromptComposerRuntimeView(
+    {
+      backend: "codex",
+      capabilities: baseCaps,
+      text: "发送文本",
+      onTextChange: () => {},
+      creating: false,
+      editingMessage: true,
+    },
+    { selectedThreadId: "t-guard-1", sessionCapabilities: {}, threadMeta: { id: "t-guard-1" }, hasSubmittableContent: true },
+  );
+  assert.equal(editConflictView.viewModel.blockedBy, "message-edit", "消息编辑态冲突必须由 resolveComposerBlockedState 裁决为 message-edit");
+
+  const permSavingView = vmMod.buildPromptComposerRuntimeView(
+    {
+      backend: "codex",
+      capabilities: baseCaps,
+      text: "发送文本",
+      onTextChange: () => {},
+      creating: false,
+      permissionsSaving: true,
+    },
+    { selectedThreadId: "t-guard-1", sessionCapabilities: {}, threadMeta: { id: "t-guard-1" }, hasSubmittableContent: true },
+  );
+  assert.equal(permSavingView.viewModel.blockedBy, "permissions-saving", "permissionsSaving 必须由 resolveComposerBlockedState 裁决为 permissions-saving");
+
+  const fastSavingView = vmMod.buildPromptComposerRuntimeView(
+    {
+      backend: "codex",
+      capabilities: baseCaps,
+      text: "发送文本",
+      onTextChange: () => {},
+      creating: false,
+      fastSaving: true,
+    },
+    { selectedThreadId: "t-guard-1", sessionCapabilities: {}, threadMeta: { id: "t-guard-1" }, hasSubmittableContent: true },
+  );
+  assert.equal(fastSavingView.viewModel.blockedBy, "fast-saving", "fastSaving 必须由 resolveComposerBlockedState 裁决为 fast-saving");
+
+  const filesUnsupportedView = vmMod.buildPromptComposerRuntimeView(
+    {
+      backend: "codex",
+      capabilities: baseCaps,
+      text: "带文件",
+      onTextChange: () => {},
+      creating: false,
+      attachments: [{ id: "f-1", kind: "file", name: "a.txt" }],
+    },
+    { selectedThreadId: "t-guard-1", sessionCapabilities: { localFileInput: false }, threadMeta: { id: "t-guard-1" }, hasSubmittableContent: true },
+  );
+  assert.equal(filesUnsupportedView.viewModel.blockedBy, "files-unsupported");
+
+  // 3) PromptComposer.resolvePromptComposerSendControls 与 evaluatePromptComposerPreSubmitGuard 接入集中门禁
+  const editMsgControls = promptComposerMod.resolvePromptComposerSendControls({
+    isDisabled: false,
+    isPromptDisabled: false,
+    sending: false,
+    showStopButton: false,
+    hasSubmittableContent: true,
+    editingMessage: true,
+  });
+  assert.equal(editMsgControls.sendDisabled, true, "editingMessage=true 必须禁用发送按钮");
+  assert.equal(editMsgControls.blockedBy, "message-edit");
+
+  const editMsgPreGuard = promptComposerMod.evaluatePromptComposerPreSubmitGuard({
+    backend: "codex",
+    text: "hello",
+    editingMessage: true,
+    hasSubmittableContent: true,
+  });
+  assert.equal(editMsgPreGuard.allowed, false, "前置提交门禁必须经集中门禁拦截 editingMessage");
+
+  // 4) ConversationDockStage 导出集中门禁辅助且向 PromptComposer 透传权限保存/编辑态/额度受限状态
+  assert.equal(typeof dockStageMod.resolveDockStageActionGuards, "function", "ConversationDockStage 须导出集中式 action-guards 裁决辅助");
+  const dockGuards = dockStageMod.resolveDockStageActionGuards({
+    pane: { paneId: "main-pane", paneKind: "main", threadId: "t-dock-1", backend: "codex", capabilities: baseCaps },
+    connected: true,
+    deleting: false,
+    creating: false,
+    confirmedRunning: true,
+    compacting: false,
+    sending: false,
+    editingMessage: false,
+    editingQueued: false,
+    permissionsSaving: true,
+    fastSaving: false,
+    quotaLimited: true,
+  });
+  assert.equal(dockGuards.send.allowed, false);
+  assert.equal(dockGuards.stop.allowed, true);
+
+  // 5) composerController.stopGeneration 经 canStopTurn 集中拦截只读/删除锁/离线/编辑态冲突，WorkspaceRootApp 透传 permissionsSaving
+  const stopFx = await createSendAuxTestFixture({
+    callImpl: async () => ({ state: "completed", result: { ok: true } }),
+  });
+  assert.equal(
+    await stopFx.composer.stopGeneration("main", "t-stop-1", { backend: "codex", deleting: true }),
+    false,
+    "deleting=true 必须经 canStopTurn 拦截停止",
+  );
+  assert.equal(
+    await stopFx.composer.stopGeneration("main", "t-stop-1", { backend: "codex", editingMessage: true }),
+    false,
+    "editingMessage=true 必须经 canStopTurn 拦截停止",
+  );
+  assert.equal(stopFx.calls.length, 0);
+
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(rootSrc, /permissionsSaving:\s*aux\.permissionSaving/, "WorkspaceRootApp 必须透传 aux.permissionSaving 至发前门禁与输入区");
+});
+
+/* ---------- LPK-p0-root-queue-perm-01: LP-0070 / LP-0177 / LP-0253 ---------- */
+
+// 对齐旧用例 scripts/harness-ui-state/10-workspace-metrics-prosemirror.case.mjs:3510（C2-0896）
+test("[LP-0070] 会话切换在最终草稿恢复后请求末尾定位，同一会话刷新不新增请求（含新建焦点策略）", async () => {
+  const server = await getComposerSsrServer();
+  const rootMod = await server.ssrLoadModule("/src/workspace/WorkspaceRootApp.tsx");
+  assert.equal(typeof rootMod.orchestrateSessionSwitchPromptFocus, "function", "WorkspaceRootApp 必须导出 orchestrateSessionSwitchPromptFocus");
+
+  const requests = [];
+  let promptValue = "";
+  await rootMod.orchestrateSessionSwitchPromptFocus({
+    switchedThread: true,
+    force: false,
+    isCreating: false,
+    restoreDraft: () => {
+      promptValue = "C 的原有草稿";
+    },
+    restoreQueuedEdit: () => {
+      promptValue = "排队编辑的最新内容";
+    },
+    requestPromptEndFocus: () => {
+      requests.push(promptValue);
+    },
+  });
+  assert.deepEqual(requests, ["排队编辑的最新内容"], "必须在普通草稿被排队编辑接替后取最终内容");
+
+  await rootMod.orchestrateSessionSwitchPromptFocus({
+    switchedThread: false,
+    force: true,
+    isCreating: false,
+    restoreDraft: () => {
+      promptValue = "同会话强制补读不应触发新定位";
+    },
+    restoreQueuedEdit: () => {},
+    requestPromptEndFocus: () => {
+      requests.push(promptValue);
+    },
+  });
+  assert.equal(requests.length, 1, "强制补读当前会话也不能重置光标");
+
+  for (const scenario of [
+    { focus: true, allowFocus: true, expectedCalls: 1 },
+    { focus: true, allowFocus: false, expectedCalls: 0 },
+    { focus: false, allowFocus: true, expectedCalls: 0 },
+  ]) {
+    const focusCalls = [];
+    await rootMod.orchestrateSessionSwitchPromptFocus({
+      switchedThread: true,
+      force: false,
+      isCreating: true,
+      focus: scenario.focus,
+      canTakeFocus: () => scenario.allowFocus,
+      focusNewChatEnd: opts => focusCalls.push(opts),
+    });
+    assert.equal(
+      focusCalls.length,
+      scenario.expectedCalls,
+      `startNewChat({ focus: ${scenario.focus}, allowFocus: ${scenario.allowFocus} }) 焦点调用次数应准确匹配`,
+    );
+    if (scenario.expectedCalls === 1) {
+      assert.deepEqual(focusCalls[0], { allowEmpty: true });
+    }
+  }
+
+  const lifecycleSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/usePromptComposerLifecycle.tsx"), "utf8");
+  assert.match(lifecycleSrc, /notifyPromptEndFocusSync/, "usePromptComposerLifecycle 在 setDoc 同步最终草稿后须通知末尾定位同步");
+});
+
+// 对齐旧用例 scripts/harness-ui-state/10-workspace-metrics-prosemirror.case.mjs:4821（C2-0912）
+test("[LP-0070] Claude 压缩已受理后不按等待时长提示，真实未知仍可重新读取", async () => {
+  const transcriptMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/transcriptFeaturesModel.ts");
+  const convMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/conversationController.ts");
+  const storesMod = await importWorkspaceModule("apps/elves-workspace/src/stores/index.ts");
+
+  let now = 1_000_000;
+  let reloads = 0;
+  const notices = [];
+  const compaction = { state: "pending", receiptId: "receipt", acknowledged: true, time: now };
+  const thread = {
+    id: "claude-fixture",
+    backend: "claude",
+    status: { type: "idle" },
+    requests: [],
+    nativeCommands: [{ name: "compact", state: "pending" }],
+  };
+  const evalBanner = () =>
+    transcriptMod.resolveCompactionBannerState(compaction, {
+      showInProgressBanner: false,
+      isClaude: true,
+      nativeCommands: thread.nativeCommands,
+      pendingFeedbackReady: () => true,
+    });
+
+  assert.equal(evalBanner().visible, false, "刚受理时静默");
+  now += 300_000;
+  assert.equal(evalBanner().visible, false, "空闲五分钟仍未开始也不表示结果未知");
+  thread.status = { type: "active" };
+  assert.equal(evalBanner().visible, false, "执行中排队不提示");
+  thread.status = { type: "idle" };
+  thread.requests = [{ method: "remote/nativeDialog" }];
+  assert.equal(evalBanner().visible, false, "原生弹窗请求中仍保持静默");
+
+  compaction.state = "unknown";
+  const banner = evalBanner();
+  assert.equal(banner.visible, true, "真实未知时显示恢复横幅");
+  assert.equal(banner.showReload, true, "真实未知时提供重新读取按钮");
+
+  const liveStore = storesMod.createThreadLiveStore();
+  const receiptStore = storesMod.createReceiptStore({ initialAuthEpoch: 1 });
+  const sidebarStore = storesMod.createSidebarStore();
+  const sessionStore = storesMod.useSessionStore;
+  sessionStore
+    .getState()
+    .syncFromCoreState({ selectedThreadId: "claude-fixture", connected: true, transportConnected: true, readOnly: false, deviceId: "device" });
+  const conv = convMod.createConversationController({
+    transport: {
+      requestJson: async () => ({ ok: true }),
+      getAuthScope: () => "scope-claude",
+      now: () => now,
+      randomId: () => "rid-1",
+    },
+    threadLiveStore: liveStore,
+    receiptStore,
+    sidebarStore,
+    sessionStore,
+    onNotice: (message, isError = false) => notices.push({ message, isError }),
+  });
+  assert.equal(typeof conv.recoverCompaction, "function", "conversationController 必须提供 recoverCompaction 恢复入口");
+  await conv.recoverCompaction("claude-fixture", {
+    reloadThread: async () => {
+      reloads += 1;
+    },
+  });
+  assert.equal(reloads, 1, "真实未知点击重新读取必须触发 1 次重新读取");
+  assert.equal(notices.at(-1)?.message, "已确认压缩结束，可以继续发送消息。");
+
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(
+    rootSrc,
+    /onReloadCompaction:\s*withThread\(tid\s*=>[\s\S]*?conversation\.recoverCompaction\(tid\)/,
+    "WorkspaceRootApp 的 onReloadCompaction 必须接入 conversation.recoverCompaction",
+  );
+});
+
+// 对齐旧用例 scripts/harness-ui-state/07-ownership-deletion-send-recovery.case.mjs:3389（C2-0655）
+test("[LP-0177] 新建发送保留显式和旧草稿权限，Claude 展示实例默认时仍传配置继承", async () => {
+  for (const [backend, draftMode, displayMode, expected] of [
+    ["claude", null, "plan", "configured"],
+    ["claude", null, "bypassPermissions", "configured"],
+    ["claude", "bypassPermissions", "bypassPermissions", "bypassPermissions"],
+    ["claude", "dontAsk", "", "dontAsk"],
+    ["claude", "configured", "", "configured"],
+    ["codex", "read-only", "auto", "read-only"],
+  ]) {
+    const fx = await createSendAuxTestFixture({
+      callImpl: async () => ({ state: "completed", result: { ok: true, threadId: `new-${backend}` } }),
+    });
+    const out = await fx.composer.submitMessage({
+      ownerKey: "main",
+      creating: true,
+      threadId: null,
+      projectId: "project",
+      backend,
+      instanceId: backend === "claude" ? "claude:wsl:fixture" : "codex:local",
+      capabilities: { sessionPermissions: true },
+      connected: true,
+      draft: {
+        text: "hello",
+        ...(draftMode ? { explicitPermissionMode: draftMode } : {}),
+        ...(displayMode ? { permissionMode: displayMode } : {}),
+      },
+    });
+    assert.equal(out.status, "completed");
+    assert.equal(fx.calls.length, 1, "发送不得额外改写实例全局权限");
+    assert.equal(fx.calls[0].reqPath, "/api/action/create");
+    assert.equal(fx.calls[0].payload.permissionMode, expected, `${backend}/${draftMode}/${displayMode} 应传递 ${expected}`);
+  }
+});
+
+// 对齐旧用例 scripts/harness-ui-state/07-ownership-deletion-send-recovery.case.mjs:3424（C2-0656）
+test("[LP-0177] Claude 新建发送等待完整目录与同一权限读取，恢复 Max 和权限且不误用展示默认值", async () => {
+  for (const scenario of ["remembered", "unsupported-permission", "explicit-draft", "changed-project", "catalog-failure"]) {
+    const catalog = createDeferredBox();
+    const permissionRead = createDeferredBox();
+    const instanceId = "claude:wsl:wsl-elves-us";
+    const permissionRequests = [];
+    const createCalls = [];
+    let projectId = "project";
+
+    const fx = await createSendAuxTestFixture({
+      callImpl: async (reqPath, payload) => {
+        if (reqPath === "/api/settings/permissions") {
+          permissionRequests.push({ reqPath, payload });
+          return await permissionRead.promise;
+        }
+        if (reqPath === "/api/action/create") {
+          createCalls.push({ reqPath, payload });
+          return { state: "completed", result: { ok: true, threadId: "claude-created-1" } };
+        }
+        return { state: "completed", result: { ok: true } };
+      },
+    });
+
+    const readingPermissions = fx.composer.loadPermissions(instanceId);
+    const sending = fx.composer.submitMessage({
+      ownerKey: "main",
+      creating: true,
+      threadId: null,
+      projectId,
+      backend: "claude",
+      instanceId,
+      capabilities: { sessionPermissions: true },
+      connected: true,
+      rememberedNewChat: {
+        model: "gpt-6.1-sol",
+        reasoningEffort: "max",
+        permissionMode: scenario === "unsupported-permission" ? "bypassPermissions" : "plan",
+      },
+      isCreationContextCurrent: () => projectId === "project",
+      loadModelsForCreate: async options => {
+        assert.equal(options.includeAvailable, true, "Claude 新建预读必须携带 includeAvailable: true");
+        await catalog.promise;
+        return {
+          models: [
+            {
+              model: "gpt-6.1-sol",
+              defaultReasoningEffort: "high",
+              supportedReasoningEfforts: [{ reasoningEffort: "high" }, { reasoningEffort: "max" }],
+            },
+          ],
+          loadedAt: Date.now(),
+        };
+      },
+      draft: {
+        text: "claude hello",
+        permissionMode: "acceptEdits",
+        ...(scenario === "explicit-draft" ? { explicitPermissionMode: "acceptEdits" } : {}),
+      },
+    });
+
+    assert.equal(permissionRequests.length, 1, "发送复用已经开始的权限读取");
+    if (scenario === "changed-project") {
+      projectId = "other-project";
+    }
+    if (scenario !== "catalog-failure") catalog.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(createCalls.length, 0, "权限目录未返回时不能提前发送");
+
+    permissionRead.resolve({
+      backend: "claude",
+      instanceId,
+      settings: { permissionMode: "acceptEdits" },
+      supportedModes: ["default", "acceptEdits", "plan"],
+    });
+    await readingPermissions;
+    if (scenario === "catalog-failure") catalog.reject(new Error("隔离模型目录读取失败"));
+    const outcome = await sending;
+
+    if (scenario === "changed-project" || scenario === "catalog-failure") {
+      assert.equal(createCalls.length, 0, `${scenario} 不得发送 create`);
+      if (scenario === "catalog-failure") {
+        assert.match(outcome.error || fx.notices.at(-1)?.message || "", /模型目录读取失败/);
+      }
+      continue;
+    }
+    assert.equal(createCalls.length, 1);
+    assert.equal(createCalls[0].payload.instanceId, instanceId);
+    assert.equal(createCalls[0].payload.model, "gpt-6.1-sol");
+    assert.equal(createCalls[0].payload.reasoningEffort, "max");
+    assert.equal(
+      createCalls[0].payload.permissionMode,
+      scenario === "explicit-draft" ? "acceptEdits" : scenario === "unsupported-permission" ? "configured" : "plan",
+    );
+    assert.deepEqual({ ...permissionRequests[0].payload }, { instanceId });
+    assert.equal(outcome.status, "completed");
+  }
+});
+
+// 对齐旧用例 scripts/harness-ui-state/07-ownership-deletion-send-recovery.case.mjs:3523（C2-0657）
+test("[LP-0177] 继承权限的回执匹配原始草稿，不清除后来显式修改的权限或文字", async () => {
+  const composerMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerController.ts");
+  const server = await getComposerSsrServer();
+  const rootMod = await server.ssrLoadModule("/src/workspace/WorkspaceRootApp.tsx");
+  assert.equal(typeof composerMod.matchingDraft, "function", "composerController 必须导出 matchingDraft");
+  assert.ok(composerMod.submittedDrafts instanceof WeakMap, "composerController 必须导出 submittedDrafts WeakMap");
+
+  for (const backend of ["codex", "claude"]) {
+    const draft = {
+      text: "原始消息正文",
+      skills: [],
+      fileMentions: [],
+      inlineQuotes: [],
+      quotes: [],
+      attachments: [],
+      goalMode: false,
+      scheduledAtMs: null,
+    };
+    const payload = { backend, projectId: "project", prompt: draft.text, permissionMode: "plan" };
+    composerMod.submittedDrafts.set(payload, draft);
+    assert.equal(composerMod.matchingDraft(draft, payload), true);
+    assert.equal(composerMod.matchingDraft({ ...draft, permissionMode: "plan" }, payload), false, "后来显式选择即使与发送时的默认权限相同，也属于新草稿");
+    assert.equal(composerMod.matchingDraft({ ...draft, text: "后来编辑的文字" }, payload), false);
+    composerMod.submittedDrafts.delete(payload);
+    assert.equal(composerMod.matchingDraft(draft, payload), false, "没有原始提交快照时保留原权限匹配约束");
+
+    const target = { creating: true, threadId: null, authEpoch: 1, authScope: "s1", projectId: "project", backend, instanceId: `${backend}:local` };
+    const editedPermResult = rootMod.reconcileSubmitOutcomeDraftUpdate({
+      sentTarget: target,
+      currentTarget: target,
+      outcome: { status: "completed", submittedPayload: payload },
+      currentDraft: { ...draft, permissionMode: "plan" },
+      submittedDraft: draft,
+    });
+    assert.equal(editedPermResult.action, "keep", "发送后用户显式修改权限时回执不得清空新草稿");
+  }
+});
+
+// 对齐旧用例 scripts/harness-ui-state/07-ownership-deletion-send-recovery.case.mjs:3571（C2-0659）
+test("[LP-0177] Codex 新建将已解析的模型、思考深度和权限一并送达，读取期间换项目则取消发送", async () => {
+  for (const changeProject of [false, true]) {
+    const defaults = createDeferredBox();
+    const createCalls = [];
+    let selectionVersion = 1;
+    const fx = await createSendAuxTestFixture({
+      callImpl: async (reqPath, payload) => {
+        if (reqPath === "/api/action/create") {
+          createCalls.push({ reqPath, payload });
+          return { state: "completed", result: { ok: true, threadId: "codex-created-1" } };
+        }
+        return { state: "completed", result: { ok: true } };
+      },
+    });
+    const startVersion = selectionVersion;
+    const sending = fx.composer.submitMessage({
+      ownerKey: "main",
+      creating: true,
+      threadId: null,
+      projectId: "project",
+      backend: "codex",
+      instanceId: "codex:local",
+      capabilities: { codexSessionDefaults: true, sessionPermissions: true },
+      connected: true,
+      loadCodexCreationDefaults: () => defaults.promise,
+      loadModelsForCreate: async () => [],
+      isCreationContextCurrent: () => selectionVersion === startVersion,
+      draft: { text: "codex create" },
+    });
+    assert.equal(createCalls.length, 0);
+    if (changeProject) ++selectionVersion;
+    defaults.resolve({ model: "gpt-default", reasoningEffort: "medium", permissionMode: "full-access" });
+    const outcome = await sending;
+    if (changeProject) {
+      assert.equal(outcome.status, "cancelled");
+      assert.equal(createCalls.length, 0);
+    } else {
+      assert.equal(createCalls.length, 1);
+      assert.equal(createCalls[0].payload.model, "gpt-default");
+      assert.equal(createCalls[0].payload.reasoningEffort, "medium");
+      assert.equal(createCalls[0].payload.permissionMode, "full-access");
+    }
+  }
+});
+
+// 对齐旧用例 scripts/harness-ui-state/07-ownership-deletion-send-recovery.case.mjs:2288（C2-0631）
+test("[LP-0177] 过期侧边阅读后提交已读，清除父会话蓝点并保留其它侧边未读", async () => {
+  const convMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/conversationController.ts");
+  const storesMod = await importWorkspaceModule("apps/elves-workspace/src/stores/index.ts");
+  const liveStore = storesMod.createThreadLiveStore();
+  const receiptStore = storesMod.createReceiptStore({ initialAuthEpoch: 1 });
+  const sidebarStore = storesMod.createSidebarStore();
+  const sessionStore = storesMod.useSessionStore;
+
+  const parent = { id: "parent", title: "父会话", hasUnreadTurn: false, sideThreadAttention: { unread: true } };
+  const otherParent = { id: "other-parent", title: "其它父会话", sideThreadAttention: { unread: true } };
+  sessionStore.getState().syncFromCoreState({
+    selectedThreadId: "side",
+    connected: true,
+    transportConnected: true,
+    readOnly: false,
+    deviceId: "dev-1",
+    sidebar: {
+      threads: [parent, otherParent],
+      pinned: [],
+      projects: [],
+      unreadSideThreads: [
+        { id: "side", parentThreadId: "parent" },
+        { id: "other-side", parentThreadId: "other-parent" },
+      ],
+    },
+  });
+  liveStore.getState().ingestThreadMeta("side", {
+    id: "side",
+    viewKind: "side",
+    readOnly: true,
+    sideThreadExpired: true,
+    hasUnreadTurn: true,
+  });
+
+  const markReadCalls = [];
+  const conv = convMod.createConversationController({
+    transport: {
+      requestJson: async (reqPath, payload) => {
+        markReadCalls.push({ reqPath, payload });
+        return { state: "completed", result: { ok: true } };
+      },
+      getAuthScope: () => "scope-side-read",
+      now: () => 1_000_000,
+      randomId: () => "mr-1",
+    },
+    paneKind: "side",
+    paneIdentity: {
+      paneId: "side:side",
+      paneKind: "side",
+      threadId: "side",
+      backend: "codex",
+      capabilities: { readOnly: true, canSend: false, canStop: false, canEditMessages: false, canUseSkills: false, canAttachFiles: false, canQuote: false },
+    },
+    threadLiveStore: liveStore,
+    receiptStore,
+    sidebarStore,
+    sessionStore,
+  });
+
+  const res = await conv.reportThreadRead("side", { pageHidden: false });
+  assert.equal(res.reported, true, "侧边只读不应禁止已读回执");
+  assert.equal(markReadCalls.length, 1);
+  assert.equal(markReadCalls[0].reqPath, "/api/action/markRead");
+  assert.equal(markReadCalls[0].payload.threadId, "side");
+  assert.equal(liveStore.getState().byThreadId.side?.thread?.hasUnreadTurn, false);
+  const sidebarAfter = sessionStore.getState().sidebar;
+  const parentAfter = sidebarAfter.threads.find(t => t.id === "parent");
+  const otherParentAfter = sidebarAfter.threads.find(t => t.id === "other-parent");
+  assert.equal(parentAfter?.sideThreadAttention?.unread, false, "读完唯一未读侧边后必须清除父会话蓝点");
+  assert.equal(otherParentAfter?.sideThreadAttention?.unread, true, "不能误清其他父会话蓝点");
+  assert.deepEqual(
+    (sidebarAfter.unreadSideThreads || []).map(item => item.id),
+    ["other-side"],
+  );
+
+  // 同父会话仍有其他未读侧边时保留蓝点，全部读完后清除
+  sessionStore.getState().syncFromCoreState({
+    sidebar: {
+      threads: [{ ...parent, sideThreadAttention: { unread: true } }, otherParent],
+      pinned: [],
+      projects: [],
+      unreadSideThreads: [
+        { id: "side", parentThreadId: "parent" },
+        { id: "same-parent-side", parentThreadId: "parent" },
+        { id: "other-side", parentThreadId: "other-parent" },
+      ],
+    },
+  });
+  liveStore.getState().ingestThreadMeta("side", { id: "side", viewKind: "side", readOnly: true, sideThreadExpired: true, hasUnreadTurn: true });
+  liveStore
+    .getState()
+    .ingestThreadMeta("same-parent-side", { id: "same-parent-side", viewKind: "side", readOnly: true, sideThreadExpired: true, hasUnreadTurn: true });
+  await conv.reportThreadRead("side", { pageHidden: false });
+  assert.equal(sessionStore.getState().sidebar.threads.find(t => t.id === "parent")?.sideThreadAttention?.unread, true, "同父会话仍有未读侧边时保留蓝点");
+  await conv.reportThreadRead("same-parent-side", { pageHidden: false });
+  assert.equal(sessionStore.getState().sidebar.threads.find(t => t.id === "parent")?.sideThreadAttention?.unread, false, "同父会话全部侧边读完后清除蓝点");
+
+  // 设备只读授权禁止提交已读
+  sessionStore.getState().syncFromCoreState({ readOnly: true });
+  liveStore.getState().ingestThreadMeta("side", { id: "side", viewKind: "side", readOnly: true, sideThreadExpired: true, hasUnreadTurn: true });
+  const beforeCount = markReadCalls.length;
+  const roRes = await conv.reportThreadRead("side", { pageHidden: false });
+  assert.equal(roRes.suppressed, true, "设备只读授权仍不允许提交已读");
+  assert.equal(markReadCalls.length, beforeCount);
+
+  // 子代理禁止提交已读
+  sessionStore.getState().syncFromCoreState({ readOnly: false });
+  liveStore.getState().ingestThreadMeta("side", { id: "side", viewKind: "subagent", readOnly: true, hasUnreadTurn: true });
+  const subRes = await conv.reportThreadRead("side", { pageHidden: false });
+  assert.equal(subRes.suppressed, true, "子代理仍不允许提交已读");
+  assert.equal(markReadCalls.length, beforeCount);
+});
+
+// 对齐旧用例 scripts/harness-ui-state/08-reconnect-side-drafts.case.mjs:5070 & 5122（C2-0731 / C2-0733）
+test("[LP-0253] 通知切换在侧边创建回执未到时立即解除面板并保留两端草稿和原事务，迟到回执只登记原父关系不覆盖草稿", async () => {
+  const readerMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/readerController.ts");
+  const relatedStateMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/session/related-state.ts");
+  assert.equal(typeof readerMod.createSideCreationTransactionController, "function", "readerController 必须导出 createSideCreationTransactionController");
+
+  const storageMap = new Map();
+  const fakeSessionStorage = {
+    getItem: k => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => storageMap.set(k, String(v)),
+    removeItem: k => storageMap.delete(k),
+  };
+  const creationKey = relatedStateMod.sideCreationHistoryKey;
+  const posKey = relatedStateMod.conversationHistoryKey;
+  const historyEntries = [
+    { state: { keep: { source: "unrelated" }, [posKey]: 3 }, url: "#thread=prev" },
+    { state: { keep: { source: "unrelated" }, [posKey]: 4 }, url: "#thread=main" },
+  ];
+  let historyIdx = 1;
+  let backCalls = 0;
+  const fakeHistory = {
+    get state() {
+      return historyEntries[historyIdx]?.state ?? null;
+    },
+    pushState(state, _title, url) {
+      historyEntries.splice(historyIdx + 1, historyEntries.length, { state, url });
+      historyIdx = historyEntries.length - 1;
+    },
+    replaceState(state, _title, url) {
+      historyEntries[historyIdx] = { state, url };
+    },
+    back() {
+      backCalls += 1;
+      if (historyIdx > 0) historyIdx -= 1;
+    },
+  };
+
+  let selectedId = "main";
+  let selectionToken = "tok-main";
+  let workspaceInert = false;
+  let mobileOverlayOpen = false;
+  const menuChanges = [];
+  const autoOpenedSides = [];
+  const drafts = new Map([
+    ["main", { text: "M 的未发送草稿", skills: [{ name: "M-skill" }], attachments: [{ name: "main.png" }] }],
+    ["other", { text: "C 的原有草稿", skills: [{ name: "C-skill" }], attachments: [{ name: "other.png" }] }],
+  ]);
+  let activeDraft = drafts.get("main");
+
+  const txCtrl = readerMod.createSideCreationTransactionController({
+    storage: fakeSessionStorage,
+    history: fakeHistory,
+    getLocationHref: () => `#thread=${selectedId}`,
+    getScope: () => "scope-1",
+    getSelectedThreadId: () => selectedId,
+    getSelectionToken: () => selectionToken,
+    onOverlayChange: open => {
+      mobileOverlayOpen = open;
+      workspaceInert = open;
+    },
+    onUpdateParentSideMenu: (parentId, item) => menuChanges.push({ parent: parentId, item }),
+    onOpenCreatedSide: created => autoOpenedSides.push(created),
+  });
+
+  // 1) 启动整页侧边创建：锁定 workspace.inert，登记持久化事务并推入 sideCreationHistoryKey
+  const record = txCtrl.beginMobileSideCreation({ requestId: "req-side-1", parentThreadId: "main" });
+  assert.equal(workspaceInert, true);
+  assert.equal(mobileOverlayOpen, true);
+  assert.equal(relatedStateMod.relatedThreadOperations.size, 1);
+  assert.equal(historyEntries.length, 3);
+  assert.equal(historyEntries[2].state[creationKey]?.requestId, "req-side-1");
+
+  // 2) 回执未到期间通过系统通知切换至 other：立即解除面板与 inert，标记 autoOpen=false 并持久化，清理 history 条目且不 history.back()
+  drafts.set("main", activeDraft);
+  txCtrl.dismissForNavigation("other");
+  selectedId = "other";
+  selectionToken = "tok-other";
+  activeDraft = drafts.get("other");
+
+  assert.equal(selectedId, "other");
+  assert.equal(activeDraft.text, "C 的原有草稿");
+  assert.equal(workspaceInert, false, "创建回执未到时 C 就必须解除 inert，不能等收尾才关面板");
+  assert.equal(relatedStateMod.sideCreationView, null);
+  assert.equal(record.autoOpen, false);
+  assert.equal(relatedStateMod.relatedThreadOperations.size, 1, "关闭面板不能取消或丢弃原创建事务");
+  const persisted = JSON.parse(fakeSessionStorage.getItem(relatedStateMod.relatedOperationStorageKey));
+  assert.equal(persisted[0].autoOpen, false);
+  assert.equal(drafts.get("main").text, "M 的未发送草稿");
+  assert.equal(drafts.get("main").skills[0].name, "M-skill");
+  assert.equal(drafts.get("main").attachments[0].name, "main.png");
+  assert.equal(activeDraft.skills[0].name, "C-skill");
+  assert.equal(activeDraft.attachments[0].name, "other.png");
+  for (const entry of historyEntries) {
+    assert.equal(entry.state[creationKey], undefined, "不能把创建标记留在原条目或复制到 C");
+    assert.deepEqual(entry.state.keep, { source: "unrelated" });
+  }
+  assert.equal(backCalls, 0);
+
+  // 3) C 继续编辑草稿后，侧边创建迟到回执完成：仅登记原父子关系并更新菜单，不回退、不切离、不覆盖草稿
+  activeDraft = { text: "C 在等待期间继续编辑", skills: [{ name: "C-skill" }], attachments: [{ name: "C-new.png" }] };
+  drafts.set("other", activeDraft);
+  await txCtrl.completeSideCreation(record, { threadId: "created-side", parentThreadId: "main", title: "侧边", ephemeral: true });
+
+  assert.equal(backCalls, 0, "迟到成功不能借用创建页返回动作回退当前历史");
+  assert.equal(selectedId, "other");
+  assert.equal(activeDraft.text, "C 在等待期间继续编辑");
+  assert.equal(drafts.get("main").text, "M 的未发送草稿");
+  assert.equal(activeDraft.attachments[0].name, "C-new.png");
+  assert.equal(relatedStateMod.sideCreationView, null);
+  assert.equal(relatedStateMod.relatedThreadOperations.size, 0);
+  assert.equal(relatedStateMod.relatedThreadViews.get("created-side")?.parentThreadId, "main");
+  assert.equal(relatedStateMod.relatedThreadViews.get("created-side")?.kind, "side");
+  assert.deepEqual(
+    menuChanges.map(c => [c.parent, c.item.threadId]),
+    [["main", "created-side"]],
+  );
+  assert.equal(autoOpenedSides.length, 0, "通知切走后迟到回执不得自动切入新侧边");
+});
+
+// 对齐旧用例 scripts/harness-ui-state/08-reconnect-side-drafts.case.mjs:5637（C2-0752）
+test("[LP-0253] 快速操作完成不出现额外回执提示，也不留下延时刷新", async () => {
+  const timers = new Map();
+  let timerSeq = 0;
+  let now = 1_000_000;
+  const fx = await createSendAuxTestFixture({
+    now: () => now,
+    callImpl: async () => {
+      now += 100;
+      return { state: "completed", result: { ok: true, threadId: "main" } };
+    },
+  });
+  const composerMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerController.ts");
+  const composer = composerMod.createComposerController({
+    transport: {
+      requestJson: async () => {
+        now += 100;
+        return { state: "completed", result: { ok: true, threadId: "main" } };
+      },
+      getAuthScope: () => "scope-fast",
+      now: () => now,
+      randomId: () => "fast-1",
+    },
+    threadLiveStore: fx.liveStore,
+    receiptStore: fx.receiptStore,
+    sessionStore: fx.sessionStore,
+    recoveryStore: null,
+    onNotice: (message, isError = false) => fx.notices.push({ message, isError }),
+    setTimer: (cb, ms) => {
+      const id = ++timerSeq;
+      timers.set(id, { cb, ms });
+      return id;
+    },
+    clearTimer: id => {
+      timers.delete(id);
+    },
+  });
+  const fastDraft = { text: "保留草稿", skills: [], fileMentions: [], inlineQuotes: [], quotes: [], attachments: [] };
+  const out = await composer.submitMessage({
+    ownerKey: "main",
+    creating: false,
+    threadId: "main",
+    backend: "codex",
+    connected: true,
+    draft: fastDraft,
+  });
+  assert.equal(out.status, "completed");
+  assert.equal(timers.size, 0, "快速操作完成不得遗留延时刷新定时器");
+  assert.equal(fx.receiptStore.getState().owners.main?.pending ?? null, null, "快速完成后不留待确认横幅记录");
+  assert.equal(fastDraft.text, "保留草稿");
+  assert.deepEqual(fx.notices, [], "快速操作完成不弹出多余回执通知");
+});
+
+// 对齐旧用例 scripts/harness-ui-state/08-reconnect-side-drafts.case.mjs:5729（C2-0756）
+test("[LP-0253] 明确失败在五秒内立即提示，已确认压缩不继续显示未确认横幅", async () => {
+  const convMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/conversationController.ts");
+  const transcriptMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/transcriptFeaturesModel.ts");
+  const storesMod = await importWorkspaceModule("apps/elves-workspace/src/stores/index.ts");
+
+  const timers = new Map();
+  let timerSeq = 0;
+  let now = 1_000_000;
+  const notices = [];
+  let reloads = 0;
+  const liveStore = storesMod.createThreadLiveStore();
+  const receiptStore = storesMod.createReceiptStore({ initialAuthEpoch: 1 });
+  const sidebarStore = storesMod.createSidebarStore();
+  const sessionStore = storesMod.useSessionStore;
+  sessionStore.getState().syncFromCoreState({ selectedThreadId: "main", connected: true, transportConnected: true, readOnly: false, deviceId: "dev-1" });
+
+  let nextCompactResponse = { state: "failed", result: { message: "压缩请求明确失败" } };
+  const conv = convMod.createConversationController({
+    transport: {
+      requestJson: async reqPath => {
+        if (reqPath === "/api/action/compact") return nextCompactResponse;
+        return { state: "completed", result: { ok: true } };
+      },
+      getAuthScope: () => "scope-compact-fail",
+      now: () => now,
+      randomId: () => "compact-receipt",
+    },
+    threadLiveStore: liveStore,
+    receiptStore,
+    sidebarStore,
+    sessionStore,
+    onNotice: (message, isError = false) => notices.push({ message, isError }),
+    setTimer: (cb, ms) => {
+      const id = ++timerSeq;
+      timers.set(id, { cb, ms });
+      return id;
+    },
+    clearTimer: id => {
+      timers.delete(id);
+    },
+  });
+
+  await conv.triggerCompaction("main", {
+    reloadThread: async () => {
+      reloads += 1;
+    },
+  });
+  assert.deepEqual(notices, [{ message: "压缩请求明确失败", isError: true }]);
+  assert.equal(timers.size, 0, "明确失败后不得残留定时器");
+  assert.equal(conv.getCompactionRecord("main").state, "idle", "明确失败立即清除压缩锁定");
+  assert.equal(reloads, 1, "明确失败后触发 1 次回读核对");
+
+  // 无 message 字段时回退默认失败文案
+  nextCompactResponse = { state: "failed", result: {} };
+  await conv.triggerCompaction("main");
+  assert.equal(notices.at(-1)?.message, "原生压缩请求未完成");
+  assert.equal(notices.at(-1)?.isError, true);
+
+  // 已确认压缩（acknowledged: true）5000ms 后仍不显示未确认横幅
+  now += 5000;
+  const ackBanner = transcriptMod.resolveCompactionBannerState(
+    { state: "pending", receiptId: "other", time: now - 5000, acknowledged: true },
+    { showInProgressBanner: false },
+  );
+  assert.equal(ackBanner.visible, false, "已确认压缩不继续显示未确认横幅");
+});
+
+// 搬自旧用例 scripts/harness-ui-state/20-theme-session-isolation-mobile.case.mjs:2798-3009,3360-3488（C2-1314）
+test("[LP-0258] 跨会话发送按目标隔离、切回恢复保护不互清，以及慢创建回执切走切回归属切入", async () => {
+  const [receiptMod, composerMod, storesMod] = await Promise.all([
+    importWorkspaceModule("apps/elves-workspace/src/stores/receiptStore.ts"),
+    importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerController.ts"),
+    importWorkspaceModule("apps/elves-workspace/src/stores/index.ts"),
+  ]);
+
+  assert.equal(typeof receiptMod.buildReceiptTargetKey, "function", "receiptStore 必须导出 buildReceiptTargetKey");
+
+  const makeDeferred = () => {
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+
+  const apiCalls = [];
+  const selectedCreated = [];
+  let currentView = { creating: false, threadId: "thread-a", projectId: "", backend: "codex", instanceId: "codex:local" };
+  let seq = 0;
+
+  const liveStore = storesMod.createThreadLiveStore();
+  const receiptStore = receiptMod.createReceiptStore({ initialAuthEpoch: 1, scope: "scope-258" });
+  const sessionStore = storesMod.useSessionStore;
+  sessionStore.getState().syncFromCoreState({ selectedThreadId: "thread-a", connected: true, readOnly: false, deviceId: "dev-258" });
+  for (const tid of ["thread-a", "thread-b"]) {
+    liveStore.getState().putLiveSnapshot(tid, {
+      thread: { id: tid, backend: "codex", instanceId: "codex:local", status: { type: "idle" } },
+      turns: [],
+    });
+  }
+
+  const ctrl = composerMod.createComposerController({
+    transport: {
+      requestJson: (reqPath, payload) => {
+        const d = makeDeferred();
+        apiCalls.push({ reqPath, payload, deferred: d });
+        return d.promise;
+      },
+      getAuthScope: () => "scope-258",
+      randomId: () => `iso-id-${++seq}`,
+      now: () => 2_000_000,
+    },
+    threadLiveStore: liveStore,
+    receiptStore,
+    sessionStore,
+    recoveryStore: null,
+    onSelectCreatedThread: async nextId => {
+      selectedCreated.push(nextId);
+    },
+    isCreationTargetInView: target =>
+      currentView.creating === true &&
+      (target.projectId ?? "") === (currentView.projectId ?? "") &&
+      (target.backend ?? "codex") === (currentView.backend ?? "codex") &&
+      (target.instanceId ?? "") === (currentView.instanceId ?? ""),
+  });
+
+  const targetKeyA = receiptMod.buildReceiptTargetKey({ threadId: "thread-a" });
+  const targetKeyB = receiptMod.buildReceiptTargetKey({ threadId: "thread-b" });
+  const targetKeyNew1 = receiptMod.buildReceiptTargetKey({ creating: true, backend: "codex", instanceId: "codex:local", projectId: "proj-1" });
+  const targetKeyNew2 = receiptMod.buildReceiptTargetKey({ creating: true, backend: "codex", instanceId: "codex:local", projectId: "proj-2" });
+
+  // 1) 会话 A 发起发送并保持在途
+  const sendAPromise = ctrl.submitMessage({
+    ownerKey: "main",
+    creating: false,
+    threadId: "thread-a",
+    backend: "codex",
+    instanceId: "codex:local",
+    connected: true,
+    draft: { text: "会话 A 的消息" },
+  });
+  await Promise.resolve();
+  assert.equal(apiCalls.length, 1);
+  assert.equal(apiCalls[0].reqPath, "/api/action/send");
+  assert.equal(apiCalls[0].payload.threadId, "thread-a");
+  assert.equal(receiptStore.getState().getActivityForTarget("main", targetKeyA).sending, true, "会话 A 自身应处于发送中");
+
+  // 2) A 发送中切到 B：B 不串显发送中，且能并发独立发起发送
+  currentView = { creating: false, threadId: "thread-b", projectId: "", backend: "codex", instanceId: "codex:local" };
+  sessionStore.getState().syncFromCoreState({ selectedThreadId: "thread-b", connected: true, readOnly: false, deviceId: "dev-258" });
+  assert.equal(receiptStore.getState().getActivityForTarget("main", targetKeyB).sending, false, "已有会话 B 不得误显示发送中");
+  assert.equal(receiptStore.getState().getPendingForTarget("main", targetKeyB), null, "已有会话 B 不得串读会话 A 的 pending");
+
+  const sendBPromise = ctrl.submitMessage({
+    ownerKey: "main",
+    creating: false,
+    threadId: "thread-b",
+    backend: "codex",
+    instanceId: "codex:local",
+    connected: true,
+    draft: { text: "会话 B 的独立消息" },
+  });
+  await Promise.resolve();
+  assert.equal(apiCalls.length, 2, "已有会话 B 必须能并发发起独立发送");
+  assert.equal(apiCalls[1].payload.threadId, "thread-b");
+  assert.equal(receiptStore.getState().getActivityForTarget("main", targetKeyB).sending, true);
+
+  // 3) A、B 均在途切到新建会话 proj-1：不串显发送中且可并发发起 create
+  currentView = { creating: true, threadId: null, projectId: "proj-1", backend: "codex", instanceId: "codex:local" };
+  sessionStore.getState().syncFromCoreState({ selectedThreadId: null, connected: true, readOnly: false, deviceId: "dev-258" });
+  assert.equal(receiptStore.getState().getActivityForTarget("main", targetKeyNew1).sending, false, "新建会话 proj-1 不得误显示发送中");
+  const sendNew1Promise = ctrl.submitMessage({
+    ownerKey: "main",
+    creating: true,
+    threadId: null,
+    projectId: "proj-1",
+    backend: "codex",
+    instanceId: "codex:local",
+    connected: true,
+    draft: { text: "新建会话 proj-1 首条消息" },
+  });
+  await Promise.resolve();
+  assert.equal(apiCalls.length, 3, "新建会话 proj-1 必须能独立发起创建请求");
+  assert.equal(apiCalls[2].reqPath, "/api/action/create");
+  assert.equal(apiCalls[2].payload.projectId, "proj-1");
+  assert.equal(receiptStore.getState().getActivityForTarget("main", targetKeyNew1).sending, true);
+
+  // 4) proj-1 在途切到 proj-2：proj-2 不串显发送中
+  currentView = { creating: true, threadId: null, projectId: "proj-2", backend: "codex", instanceId: "codex:local" };
+  assert.equal(receiptStore.getState().getActivityForTarget("main", targetKeyNew2).sending, false, "切到其他项目新建会话不得串显示发送中");
+
+  // 5) 切回仍在途的 proj-1：恢复发送中并拦截重复提交
+  currentView = { creating: true, threadId: null, projectId: "proj-1", backend: "codex", instanceId: "codex:local" };
+  assert.equal(receiptStore.getState().getActivityForTarget("main", targetKeyNew1).sending, true, "切回仍在途的新建会话 proj-1 应恢复发送中");
+  const dupNew1 = await ctrl.submitMessage({
+    ownerKey: "main",
+    creating: true,
+    threadId: null,
+    projectId: "proj-1",
+    backend: "codex",
+    instanceId: "codex:local",
+    connected: true,
+    draft: { text: "重复点击测试" },
+  });
+  assert.equal(dupNew1.status, "cancelled");
+  assert.equal(apiCalls.length, 3, "切回仍在发送中的同一新建会话不得重复发送");
+
+  // 6) 切回仍在途的会话 A：恢复发送中并拦截重复提交
+  currentView = { creating: false, threadId: "thread-a", projectId: "", backend: "codex", instanceId: "codex:local" };
+  assert.equal(receiptStore.getState().getActivityForTarget("main", targetKeyA).sending, true, "切回仍在途的会话 A 应恢复发送中");
+  const dupA = await ctrl.submitMessage({
+    ownerKey: "main",
+    creating: false,
+    threadId: "thread-a",
+    backend: "codex",
+    instanceId: "codex:local",
+    connected: true,
+    draft: { text: "A 重复提交测试" },
+  });
+  assert.equal(dupA.status, "cancelled");
+  assert.equal(apiCalls.length, 3, "切回仍在发送中的会话 A 不得重复提交");
+
+  // 7) 仅结束 A：A 立即恢复可用，B 与 proj-1 仍保持发送中，直到各自结束才释放
+  apiCalls[0].deferred.resolve({ state: "completed", result: { ok: true, threadId: "thread-a", deliveryState: "accepted" } });
+  await sendAPromise;
+  assert.equal(receiptStore.getState().getActivityForTarget("main", targetKeyA).sending, false, "会话 A 完成后应立即解除发送中");
+  assert.equal(receiptStore.getState().getActivityForTarget("main", targetKeyB).sending, true, "会话 A 完成不得误清仍在发送中的会话 B");
+  assert.equal(receiptStore.getState().getActivityForTarget("main", targetKeyNew1).sending, true, "会话 A 完成不得误清仍在发送中的新建会话 proj-1");
+
+  apiCalls[1].deferred.resolve({ state: "completed", result: { ok: true, threadId: "thread-b", deliveryState: "accepted" } });
+  apiCalls[2].deferred.resolve({ state: "completed", result: { ok: true, threadId: "thread-new-1", deliveryState: "accepted" } });
+  await Promise.all([sendBPromise, sendNew1Promise]);
+  assert.equal(receiptStore.getState().getActivityForTarget("main", targetKeyB).sending, false);
+  assert.equal(receiptStore.getState().getActivityForTarget("main", targetKeyNew1).sending, false);
+
+  // 8) 新建会话慢回执（pending / agySending）切走切回不丢失发送中，且不命中其他项目
+  receiptStore.getState().setPending("main", {
+    clientMessageId: "cm-slow-create",
+    receiptId: "rcpt-slow-create",
+    action: "create",
+    state: "sending",
+    agySending: true,
+    deviceId: "dev-258",
+    selectionToken: "tok-old-stale",
+    projectId: "proj-1",
+    backend: "codex",
+    instanceId: "codex:local",
+    scope: "scope-258",
+  });
+  const slowPending1 = receiptStore.getState().getPendingForTarget("main", targetKeyNew1);
+  assert.equal(
+    receiptMod.isReceiptSending(slowPending1, {
+      scope: "scope-258",
+      creating: true,
+      projectId: "proj-1",
+      instanceId: "codex:local",
+      active: false,
+    }),
+    true,
+    "切回同一新建页后慢回执应仍由归属键识别为发送中",
+  );
+  assert.equal(receiptStore.getState().getPendingForTarget("main", targetKeyNew2), null, "其他项目新建页不得命中 proj-1 的慢回执");
+
+  // 9) 慢创建回执 pollPendingReceipt：切走再切回原新建页自动 selectCreatedThread；停在其他项目或会话则不误切
+  // 9a) completed 且切走再切回 proj-1
+  const poll1 = ctrl.pollPendingReceipt("main", "rcpt-slow-create");
+  const pollIdx1 = apiCalls.length - 1;
+  assert.equal(apiCalls[pollIdx1].reqPath, "/api/receipts/rcpt-slow-create");
+  currentView = { creating: false, threadId: "thread-b", projectId: "", backend: "codex", instanceId: "codex:local" };
+  currentView = { creating: true, threadId: null, projectId: "proj-1", backend: "codex", instanceId: "codex:local" };
+  apiCalls[pollIdx1].deferred.resolve({
+    requestId: "rcpt-slow-create",
+    state: "completed",
+    result: { threadId: "created-thread-1", turnId: "turn-1" },
+  });
+  await poll1;
+  assert.deepEqual(selectedCreated, ["created-thread-1"], "慢创建回执在途切走再切回原新建页时，仍应自动切入新建会话");
+
+  // 9b) failed 但已建出 threadId，切走再切回原新建页 proj-1 -> 仍切入
+  receiptStore.getState().setPending("main", {
+    clientMessageId: "cm-slow-fail-1",
+    receiptId: "rcpt-slow-fail-1",
+    action: "create",
+    state: "unknown",
+    deviceId: "dev-258",
+    projectId: "proj-1",
+    backend: "codex",
+    instanceId: "codex:local",
+    scope: "scope-258",
+  });
+  const poll2 = ctrl.pollPendingReceipt("main", "rcpt-slow-fail-1");
+  const pollIdx2 = apiCalls.length - 1;
+  currentView = { creating: false, threadId: "thread-b", projectId: "", backend: "codex", instanceId: "codex:local" };
+  currentView = { creating: true, threadId: null, projectId: "proj-1", backend: "codex", instanceId: "codex:local" };
+  apiCalls[pollIdx2].deferred.resolve({
+    requestId: "rcpt-slow-fail-1",
+    state: "failed",
+    result: { threadId: "created-on-fail-1", message: "首轮失败" },
+  });
+  await poll2;
+  assert.deepEqual(selectedCreated, ["created-thread-1", "created-on-fail-1"], "失败但已建出 threadId 且切回原新建页时仍应切入");
+
+  // 9c) failed/completed 但已切去其他项目 proj-2 -> 绝不得误强切入原项目新建的会话
+  receiptStore.getState().setPending("main", {
+    clientMessageId: "cm-slow-fail-2",
+    receiptId: "rcpt-slow-fail-2",
+    action: "create",
+    state: "unknown",
+    deviceId: "dev-258",
+    projectId: "proj-1",
+    backend: "codex",
+    instanceId: "codex:local",
+    scope: "scope-258",
+  });
+  const poll3 = ctrl.pollPendingReceipt("main", "rcpt-slow-fail-2");
+  const pollIdx3 = apiCalls.length - 1;
+  currentView = { creating: true, threadId: null, projectId: "proj-2", backend: "codex", instanceId: "codex:local" };
+  apiCalls[pollIdx3].deferred.resolve({
+    requestId: "rcpt-slow-fail-2",
+    state: "failed",
+    result: { threadId: "created-on-fail-2", message: "首轮失败2" },
+  });
+  await poll3;
+  assert.deepEqual(selectedCreated, ["created-thread-1", "created-on-fail-1"], "切去其他项目的新建页时不得误强切入原项目新建的会话");
+
+  // 10) WorkspaceRootApp 顶层接线校验：主面板按当前目标隔离 sending/pending 并接入 isCreationTargetInView
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(rootSrc, /buildReceiptTargetKey\(/, "WorkspaceRootApp 必须使用 buildReceiptTargetKey 隔离主面板发送与回执状态");
+  assert.match(rootSrc, /getActivityForTarget\(/, "WorkspaceRootApp 必须经 getActivityForTarget 读取当前目标发送活动态");
+  assert.match(rootSrc, /isCreationTargetInView/, "WorkspaceRootApp 必须注册 isCreationTargetInView 校验慢创建回执切入归属");
+  ctrl.dispose();
+});
+
+// 搬自旧用例 scripts/harness-ui-state/11-compaction-fork-scheduled.case.mjs:3006-3059（C2-0951）
+test("[LP-0145] 输入时提前启动 Claude CLI：90s 节流续期，且其他会话发送在途时不误拦当前空闲 Claude 会话预热", async () => {
+  const receiptMod = await importWorkspaceModule("apps/elves-workspace/src/stores/receiptStore.ts");
+  let nowMs = 1_000_000;
+  let resolveSendA;
+  const sendAPromiseGate = new Promise(res => {
+    resolveSendA = res;
+  });
+  const fx = await createSendAuxTestFixture({
+    now: () => nowMs,
+    callImpl: async reqPath => {
+      if (reqPath === "/api/action/send") return await sendAPromiseGate;
+      return { ok: true };
+    },
+  });
+  fx.liveStore.getState().putLiveSnapshot("thread-a", {
+    thread: { id: "thread-a", backend: "codex", status: { type: "idle" } },
+    turns: [],
+  });
+  fx.liveStore.getState().putLiveSnapshot("claude-thread", {
+    thread: { id: "claude-thread", backend: "claude", status: { type: "idle" } },
+    turns: [],
+  });
+  fx.sessionStore.getState().syncFromCoreState({ selectedThreadId: "thread-a", connected: true, readOnly: false, deviceId: "dev-145" });
+
+  // 会话 A 正在发送中，切到空闲 Claude 会话键入文字：不应被 A 的发送态误挡住 warmSession
+  const sendingA = fx.composer.submitMessage({
+    ownerKey: "main",
+    creating: false,
+    threadId: "thread-a",
+    backend: "codex",
+    connected: true,
+    draft: { text: "A 正在发送" },
+  });
+  await Promise.resolve();
+  fx.sessionStore.getState().syncFromCoreState({ selectedThreadId: "claude-thread", connected: true, readOnly: false, deviceId: "dev-145" });
+
+  const warmCalls = () => fx.calls.filter(c => c.reqPath === "/api/action/warmSession").map(c => ({ action: "warmSession", payload: c.payload }));
+  fx.composer.warmSessionOnInput({ threadId: "claude-thread", backend: "claude", text: "写一半", capabilities: { warmSession: true } });
+  fx.composer.warmSessionOnInput({ threadId: "claude-thread", backend: "claude", text: "写一半2", capabilities: { warmSession: true } });
+  assert.deepEqual(
+    warmCalls(),
+    [{ action: "warmSession", payload: { threadId: "claude-thread" } }],
+    "另一会话发送在途时，空闲 Claude 会话输入仍应触发 1 次 warmSession",
+  );
+
+  nowMs += 89_000;
+  fx.composer.warmSessionOnInput({ threadId: "claude-thread", backend: "claude", text: "继续写", capabilities: { warmSession: true } });
+  assert.equal(warmCalls().length, 1, "90 秒内不重复提交，不是每个按键一次请求");
+
+  nowMs += 2_000;
+  fx.composer.warmSessionOnInput({ threadId: "claude-thread", backend: "claude", text: "持续输入续期", capabilities: { warmSession: true } });
+  assert.equal(warmCalls().length, 2, "服务端 2 分钟收回未使用的预热 CLI，输入持续时续一次");
+
+  // 若 claude-thread 自身存在在途发送活动，则正确拦截预热
+  const releaseSelf = fx.receiptStore.getState().beginTargetActivity?.("main", receiptMod.buildReceiptTargetKey({ threadId: "claude-thread" }), "send");
+  nowMs += 95_000;
+  assert.equal(
+    fx.composer.warmSessionOnInput({ threadId: "claude-thread", backend: "claude", text: "自身发送中", capabilities: { warmSession: true } }),
+    false,
+    "当前 Claude 会话自身发送中不得触发 warmSession",
+  );
+  assert.equal(warmCalls().length, 2);
+  releaseSelf?.();
+
+  resolveSendA({ state: "completed", result: { ok: true, threadId: "thread-a", deliveryState: "accepted" } });
+  await sendingA;
+  fx.composer.dispose();
+});
+
+// 搬自旧实现/修复提交 20db3e3e7 & 89a3acffe（assets/harness/features/composer/composer.js:86-165）
+test("[LP-0488] 主会话输入区 deleting 与 instanceEnabled 同源门禁，以及新建态非 Codex 实例启用态解析", async () => {
+  const server = await getComposerSsrServer();
+  const [rootMod, dockStageMod, toolbarMod, guardsMod, composerMod, storesMod] = await Promise.all([
+    server.ssrLoadModule("/src/workspace/WorkspaceRootApp.tsx"),
+    server.ssrLoadModule("/src/workspace/conversation/ConversationDockStage.tsx"),
+    server.ssrLoadModule("/src/workspace/conversation/ComposerToolbarMenus.tsx"),
+    import("../assets/harness/core/action-guards.js"),
+    importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerController.ts"),
+    importWorkspaceModule("apps/elves-workspace/src/stores/index.ts"),
+  ]);
+  const { ACTION_GUARD_CODES } = guardsMod;
+
+  assert.equal(typeof rootMod.resolveMainComposerInstanceState, "function", "WorkspaceRootApp 必须导出 resolveMainComposerInstanceState");
+  assert.equal(typeof rootMod.evaluateMainComposerGuards, "function", "WorkspaceRootApp 必须导出 evaluateMainComposerGuards");
+
+  const instancesWithCodexDisabled = [
+    { id: "codex:local", backend: "codex", enabled: false, connected: true, label: "Codex" },
+    { id: "claude:local", backend: "claude", enabled: true, connected: true, label: "Claude" },
+    { id: "antigravity:local", backend: "antigravity", enabled: true, connected: true, label: "Antigravity" },
+  ];
+
+  // 1) 新建态选中 Claude / Antigravity（89a3acffe / P1-2）：codex:local 已停用不得误判新建非 Codex 实例禁用
+  for (const target of [
+    { id: "claude:local", backend: "claude" },
+    { id: "antigravity:local", backend: "antigravity" },
+  ]) {
+    const resolved = rootMod.resolveMainComposerInstanceState({
+      creating: true,
+      selectedThreadId: null,
+      thread: null,
+      selectedInstanceId: target.id,
+      instances: instancesWithCodexDisabled,
+    });
+    assert.equal(resolved.backend, target.backend, `新建态 ${target.id} backend 应保持 ${target.backend}`);
+    assert.equal(resolved.instanceId, target.id, `新建态应优先使用目标实例 ${target.id}`);
+    assert.equal(resolved.instanceEnabled, true, `codex:local 停用时新建 ${target.id} 不得误判为实例禁用`);
+    assert.equal(resolved.instanceDisabled, false);
+
+    const guards = rootMod.evaluateMainComposerGuards({
+      creating: true,
+      connected: true,
+      backend: resolved.backend,
+      instanceEnabled: resolved.instanceEnabled,
+      deleting: false,
+      hasDraft: true,
+      supportsGoal: true,
+      claudeModelsReady: true,
+    });
+    assert.equal(guards.snapshot.instanceEnabled, true);
+    assert.equal(guards.send.allowed, true, `新建 ${target.id} 发送门禁应放行`);
+    assert.equal(guards.startGoal.allowed, true, `新建 ${target.id} 目标门禁应放行`);
+    const addItems = toolbarMod.buildComposerAddMenuItems({
+      capabilities: { canUseGoalAndSchedule: true, canManageAttachments: true },
+      creating: true,
+      goalSupported: true,
+      localFilesSupported: true,
+      guards,
+      onToggleGoalMode: () => {},
+      onPickFilesAndFolders: () => {},
+      onPickImages: () => {},
+    });
+    assert.equal(addItems.find(i => i.id === "goal")?.disabled, false, `新建 ${target.id} + 菜单目标项应可用`);
+    assert.equal(addItems.find(i => i.id === "files")?.disabled, false, `新建 ${target.id} + 菜单文件项应可用`);
+    assert.equal(addItems.find(i => i.id === "images")?.disabled, false, `新建 ${target.id} + 菜单图片项应可用`);
+  }
+
+  // 2) 所选实例已禁用（20db3e3e7 / UI-010）：已有会话或新建态选到禁用实例时，发送、+ 菜单、目标与提交流程同步禁用
+  const disabledExisting = rootMod.resolveMainComposerInstanceState({
+    creating: false,
+    selectedThreadId: "thread-disabled-codex",
+    thread: { id: "thread-disabled-codex", backend: "codex", instanceId: "codex:local" },
+    selectedInstanceId: "",
+    instances: instancesWithCodexDisabled,
+  });
+  assert.equal(disabledExisting.instanceEnabled, false);
+  assert.equal(disabledExisting.instanceDisabled, true);
+
+  const disabledNewAllOff = rootMod.resolveMainComposerInstanceState({
+    creating: true,
+    selectedThreadId: null,
+    thread: null,
+    selectedInstanceId: "codex:local",
+    instances: [{ id: "codex:local", backend: "codex", enabled: false, connected: true, label: "Codex" }],
+  });
+  assert.equal(disabledNewAllOff.instanceEnabled, false, "全部实例停用时新建页不得因空 instanceId 误判为启用");
+  assert.equal(disabledNewAllOff.instanceDisabled, true);
+
+  const disabledGuards = rootMod.evaluateMainComposerGuards({
+    creating: false,
+    hasThread: true,
+    threadId: "thread-disabled-codex",
+    connected: true,
+    backend: "codex",
+    instanceEnabled: false,
+    deleting: false,
+    hasDraft: true,
+    supportsGoal: true,
+  });
+  assert.equal(disabledGuards.send.allowed, false);
+  assert.equal(disabledGuards.send.code, ACTION_GUARD_CODES.INSTANCE_DISABLED);
+  assert.equal(disabledGuards.startGoal.allowed, false);
+  assert.equal(disabledGuards.startGoal.code, ACTION_GUARD_CODES.INSTANCE_DISABLED);
+
+  const disabledMenu = toolbarMod.buildComposerAddMenuItems({
+    capabilities: { canUseGoalAndSchedule: true, canManageAttachments: true },
+    creating: false,
+    goalSupported: true,
+    localFilesSupported: true,
+    guards: disabledGuards,
+    onTriggerCompaction: () => {},
+    onToggleGoalMode: () => {},
+    onPickFilesAndFolders: () => {},
+    onPickImages: () => {},
+  });
+  for (const id of ["compact", "goal", "files", "images"]) {
+    assert.equal(disabledMenu.find(i => i.id === id)?.disabled, true, `实例停用时 + 菜单项 ${id} 必须同步禁用`);
+  }
+
+  // 3) 删除中（deleting / deleted）：同源门禁同步禁用发送、目标、+ 菜单与提交流程
+  const deletingGuards = dockStageMod.resolveDockStageActionGuards({
+    pane: {
+      paneId: "main-pane",
+      paneKind: "main",
+      threadId: "thread-del",
+      backend: "codex",
+      capabilities: { readOnly: false, canSend: true, canUseGoalAndSchedule: true },
+    },
+    connected: true,
+    deleting: true,
+    creating: false,
+    hasDraft: true,
+  });
+  assert.equal(deletingGuards.snapshot.deleting, true);
+  assert.equal(deletingGuards.send.allowed, false);
+  assert.equal(deletingGuards.send.code, ACTION_GUARD_CODES.DELETING);
+  assert.equal(deletingGuards.startGoal.allowed, false);
+  assert.equal(deletingGuards.startGoal.code, ACTION_GUARD_CODES.DELETING);
+  const deletingMenu = toolbarMod.buildComposerAddMenuItems({
+    capabilities: { canUseGoalAndSchedule: true, canManageAttachments: true },
+    creating: false,
+    goalSupported: true,
+    localFilesSupported: true,
+    guards: deletingGuards,
+    onTriggerCompaction: () => {},
+    onToggleGoalMode: () => {},
+    onPickFilesAndFolders: () => {},
+    onPickImages: () => {},
+  });
+  for (const id of ["compact", "goal", "files", "images"]) {
+    assert.equal(deletingMenu.find(i => i.id === id)?.disabled, true, `删除中 + 菜单项 ${id} 必须同步禁用`);
+  }
+
+  // 4) buildMainSubmitMessageInput 透传 instanceEnabled 与 deleting，submitMessage 拦截不发请求
+  let submitCalls = 0;
+  const liveStore = storesMod.createThreadLiveStore();
+  const receiptStore = storesMod.createReceiptStore({ initialAuthEpoch: 1 });
+  const sessionStore = storesMod.useSessionStore;
+  sessionStore.getState().syncFromCoreState({ selectedThreadId: "thread-disabled-codex", connected: true, readOnly: false, deviceId: "dev-488" });
+  const ctrl = composerMod.createComposerController({
+    transport: {
+      requestJson: async () => {
+        submitCalls += 1;
+        return { state: "completed", result: { ok: true } };
+      },
+      getAuthScope: () => "scope-488",
+      randomId: () => "req-488",
+      now: () => 1_000_000,
+    },
+    threadLiveStore: liveStore,
+    receiptStore,
+    sessionStore,
+    recoveryStore: null,
+  });
+  const disabledSubmitInput = rootMod.buildMainSubmitMessageInput({
+    ownerKey: "main",
+    creating: false,
+    threadId: "thread-disabled-codex",
+    backend: "codex",
+    instanceId: "codex:local",
+    instanceEnabled: false,
+    capabilities: {},
+    draft: { text: "被禁用实例拦截" },
+    connected: true,
+    deleting: false,
+    editingMessage: false,
+    editingQueued: false,
+    fastSaving: false,
+    hasPendingReceipt: false,
+    attachmentsLoading: false,
+    quotaLimited: false,
+  });
+  assert.equal(disabledSubmitInput.instanceEnabled, false, "buildMainSubmitMessageInput 必须透传 instanceEnabled");
+  const disabledOutcome = await ctrl.submitMessage(disabledSubmitInput);
+  assert.equal(disabledOutcome.status, "cancelled", "实例停用时提交流程必须取消");
+  assert.equal(submitCalls, 0);
+
+  const deletingSubmitInput = rootMod.buildMainSubmitMessageInput({
+    ownerKey: "main",
+    creating: false,
+    threadId: "thread-del",
+    backend: "codex",
+    instanceId: "claude:local",
+    instanceEnabled: true,
+    capabilities: {},
+    draft: { text: "删除中拦截" },
+    connected: true,
+    deleting: true,
+    editingMessage: false,
+    editingQueued: false,
+    fastSaving: false,
+    hasPendingReceipt: false,
+    attachmentsLoading: false,
+    quotaLimited: false,
+  });
+  const deletingOutcome = await ctrl.submitMessage(deletingSubmitInput);
+  assert.equal(deletingOutcome.status, "cancelled", "会话删除中提交流程必须取消");
+  assert.equal(submitCalls, 0);
+  ctrl.dispose();
+
+  // 5) 顶层装配接线校验：WorkspaceRootApp 必须向 conversation 透传 deleting，并向 buildMainSubmitMessageInput 透传 instanceEnabled
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  const dockSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationDockStage.tsx"), "utf8");
+  assert.match(rootSrc, /conversation=\{\{[\s\S]*?deleting:\s*selectedThreadDeleting/, "WorkspaceRootApp 必须向 conversation 透传 deleting");
+  assert.match(rootSrc, /buildMainSubmitMessageInput\(\{[\s\S]*?instanceEnabled:\s*!activeInstanceDisabled/, "WorkspaceRootApp 提交必须透传 instanceEnabled");
+  assert.match(dockSrc, /props\.deleting\s*\|\|\s*props\.instanceDisabled/, "ConversationDockStage composerDisabled 必须包含 instanceDisabled");
+});
+
+/* ---------- LPK-p0-consistent-tests-02：LP-0323 / LP-0195 ---------- */
+
+test("LP-0323：ProseMirror 多段落文档坐标 docTokenPlacements、readPmSlashSnapshot 与斜杠芯片边界抑制完整行为（搬自 17-history-edit-handoff.case.mjs:3539,4071）", async () => {
+  const [pmPrompt, pmVendor] = await Promise.all([
+    import("../assets/harness/features/composer/prosemirror-prompt.js"),
+    import("../assets/harness/vendor/prosemirror.esm.js"),
+  ]);
+  const rules = protocolComposerRules;
+  const promptOf = (value, cursor = value.length) => ({ value, selectionStart: cursor, selectionEnd: cursor });
+
+  // 1) C2-1187：ProseMirror 多段落文档下 docTokenPlacements 与 docToPlainText 坐标系一致，\uFFFC 投影精准截断在芯片与文末内联标签之后
+  const multiDoc = pmPrompt.buildDocFromParts("a\nb\n/op", [{ name: "k1", path: "/skills/k1/SKILL.md", _offset: 6 }]);
+  const placements = pmPrompt.docTokenPlacements(multiDoc);
+  assert.equal(pmPrompt.docToPlainText(multiDoc), "a\nb\n/op");
+  assert.equal(placements.length, 1);
+  assert.equal(placements[0].offset, 6, "docTokenPlacements 必须计入多段落换行，与 docToPlainText 严格同坐标系");
+
+  const multiState = pmVendor.EditorState.create({ doc: multiDoc, selection: pmVendor.TextSelection.atEnd(multiDoc) });
+  const multiSnap = pmPrompt.readPmSlashSnapshot(multiState);
+  assert.equal(multiSnap.minStart, 6, "readPmSlashSnapshot 应通过 \\uFFFC 投影精准截断在芯片之后(6)，防止跨芯片匹配 /o");
+
+  const tailDoc = pmPrompt.buildDocFromParts("/old ", [{ name: "k1", path: "/skills/k1/SKILL.md", _offset: 5 }]);
+  const tailState = pmVendor.EditorState.create({ doc: tailDoc, selection: pmVendor.TextSelection.atEnd(tailDoc) });
+  const tailSnapshot = pmPrompt.readPmSlashSnapshot(tailState);
+  assert.equal(tailSnapshot.minStart, 5, "文末内联标签仍须被 \\uFFFC 投影截断，不得跨芯片匹配前面的 /old");
+
+  // 2) C2-1191 P1-1：非空白正文紧接内联标签后起 `/` 在快照与抑制状态机中识别为合法起界，插字破坏起界后解除抑制
+  const chipDoc = pmPrompt.buildDocFromParts("请用/open", [{ name: "k-chip", path: "/skills/k-chip/SKILL.md", _offset: 2 }]);
+  const chipState = pmVendor.EditorState.create({ doc: chipDoc, selection: pmVendor.TextSelection.atEnd(chipDoc) });
+  const chipSnap = pmPrompt.readPmSlashSnapshot(chipState);
+  assert.equal(chipSnap.value, "请用/open");
+  assert.equal(chipSnap.minStart, 2);
+  assert.equal(chipSnap.tokenOffsets?.has(2), true, "readPmSlashSnapshot 必须暴露内联标签偏移集合 tokenOffsets");
+
+  const chipEsc = { reason: "escaped", start: 2, queryRaw: "open", tailLen: 0, scope: "s1" };
+  let r = rules.evaluateSlashSuppression(chipEsc, rules.readSlashQuery(promptOf("请用/open item"), { minStart: 2 }), {
+    promptText: "请用/open item",
+    boundaryOffsets: chipSnap.tokenOffsets,
+    scope: "s1",
+  });
+  assert.equal(r.blocked, true, "非空白正文紧接芯片后起 /open 按 Esc 追加文本必须保持抑制");
+  assert.ok(r.nextSuppressed, "芯片边界下的 Esc 抑制不得在追加字符时被错误清零");
+  r = rules.evaluateSlashSuppression(chipEsc, null, {
+    promptText: "请用x/open",
+    boundaryOffsets: chipSnap.tokenOffsets,
+    scope: "s1",
+  });
+  assert.equal(r.nextSuppressed, null, "芯片后插入非空白字符破坏原起界时必须解除旧 Esc 抑制");
+
+  // 3) C2-1191 P1-2：多条同名 committed 命令批量粘贴与删除按 1-to-1 保序重定位不碰撞
+  let dupSup = rules.recordSlashSuppression(null, { reason: "committed", start: 0, prefix: "/open-item ", scope: "s1" });
+  dupSup = rules.recordSlashSuppression(dupSup, { reason: "committed", start: 11, prefix: "/open-item ", scope: "s1" });
+  const pastedText = "prefix1 /open-item /open-item ";
+  r = rules.evaluateSlashSuppression(dupSup, rules.readSlashQuery(promptOf(pastedText, 19)), { promptText: pastedText, scope: "s1" });
+  assert.equal(r.blocked, true, "批量粘贴 8 字符后第一条同名命令仍须保持抑制");
+  assert.deepEqual(
+    r.nextSuppressed.committed.map(item => item.start),
+    [8, 19],
+    "两条同名命令必须精确 1-to-1 重定位为 [8, 19] 而非双双碰撞合并到 8",
+  );
+  dupSup = r.nextSuppressed;
+  r = rules.evaluateSlashSuppression(dupSup, rules.readSlashQuery(promptOf(pastedText, pastedText.length)), {
+    promptText: pastedText,
+    scope: "s1",
+  });
+  assert.equal(r.blocked, true, "批量粘贴后第二条同名命令同样必须保持抑制");
+
+  const shrunkText = "/open-item /open-item ";
+  r = rules.evaluateSlashSuppression(dupSup, rules.readSlashQuery(promptOf(shrunkText, shrunkText.length)), {
+    promptText: shrunkText,
+    scope: "s1",
+  });
+  assert.equal(r.blocked, true, "批量删除前文后第二条同名命令仍须保持抑制");
+  assert.deepEqual(
+    r.nextSuppressed.committed.map(item => item.start),
+    [0, 11],
+    "批量删除前文后两条同名命令必须精确还原为 [0, 11] 而非碰撞丢失",
+  );
+  dupSup = r.nextSuppressed;
+  assert.equal(
+    rules.evaluateSlashSuppression(dupSup, rules.readSlashQuery(promptOf(shrunkText, 11)), { promptText: shrunkText, scope: "s1" }).blocked,
+    true,
+    "批量删除前文后第一条同名命令仍须保持抑制",
+  );
+  r = rules.evaluateSlashSuppression(dupSup, rules.readSlashQuery(promptOf("/open-item ", 11)), { promptText: "/open-item ", scope: "s1" });
+  assert.equal(r.nextSuppressed.committed.length, 1);
+  assert.equal(r.nextSuppressed.committed[0].start, 0);
+
+  // 4) C2-1191 P1-3：Esc 抑制尾部锚定 tailLen 防 /open /open 漂移，同时支持空 `/` 前文插字重定位
+  const dupEsc = { reason: "escaped", start: 0, queryRaw: "open", tailLen: 6, scope: "s1" };
+  r = rules.evaluateSlashSuppression(dupEsc, rules.readSlashQuery(promptOf("/ope /open", 4)), { promptText: "/ope /open", scope: "s1" });
+  assert.equal(r.blocked, false, "/open /open 退格第一条为 /ope 后必须解除第一条抑制");
+  assert.equal(r.nextSuppressed, null, "第一条被删改后 Esc 抑制必须清空，绝不能漂移到第二条 /open");
+
+  const emptySlashEsc = { reason: "escaped", start: 6, queryRaw: "", tailLen: 0, scope: "s1" };
+  r = rules.evaluateSlashSuppression(emptySlashEsc, rules.readSlashQuery(promptOf("hello! /")), { promptText: "hello! /", scope: "s1" });
+  assert.equal(r.blocked, true, "空 `/` 在前文插字变成 `hello! /` 后应按 tailLen 重定位保持抑制");
+  assert.equal(r.nextSuppressed.start, 7);
+  r = rules.evaluateSlashSuppression(r.nextSuppressed, rules.readSlashQuery(promptOf("hello! /open")), {
+    promptText: "hello! /open",
+    scope: "s1",
+  });
+  assert.equal(r.blocked, true, "空 `/` 重定位后继续追加字母仍保持抑制");
+
+  const appendEsc = { reason: "escaped", start: 0, queryRaw: "open", tailLen: 0, scope: "s1" };
+  r = rules.evaluateSlashSuppression(appendEsc, rules.readSlashQuery(promptOf("/open item")), { promptText: "/open item", scope: "s1" });
+  assert.equal(r.blocked, true);
+  assert.equal(r.nextSuppressed.tailLen, 5, "同起点追加输入必须刷新 tailLen");
+  r = rules.evaluateSlashSuppression(r.nextSuppressed, rules.readSlashQuery(promptOf("hi /open item")), {
+    promptText: "hi /open item",
+    scope: "s1",
+  });
+  assert.equal(r.blocked, true, "刷新 tailLen 后再在前文插字仍精确保持 Esc 抑制");
+  assert.equal(r.nextSuppressed.start, 3);
+
+  // 5) C2-1191 P1-5 & P2-2：前导/尾部符号走字面匹配、NFD/土耳其 İ 规范化、2000 词迭代 DP 防栈溢出
+  for (const [field, query, msg] of [
+    ["create-readme", "c++", "/c++ 不得退化为 /c 误命中 create-readme"],
+    ["create-readme", "c+", "/c+ 不得退化为 /c 误命中 create-readme"],
+    ["open-item", "-o", "/-o 不得退化为 /o 误命中 open-item"],
+    ["open-item", "+open", "/+open 不得退化为 /open 误命中 open-item"],
+    ["open-item", "o---", "/o--- 不得退化为 /o 误命中 open-item"],
+    ["open-item", "open...", "/open... 不得退化为 /open 误命中 open-item"],
+    ["environment", ".env", "/.env 不得退化为 /env 误命中 environment"],
+  ]) {
+    assert.equal(rules.scoreSlashField(field, query), 0, msg);
+  }
+  assert.ok(rules.scoreSlashField("c++-guide", "c++") >= 44000, "/c++ 必须精确前缀命中 c++-guide");
+  assert.ok(rules.scoreSlashField("learn-c++", "c++") >= 30000, "/c++ 必须命中词首 learn-c++");
+  assert.ok(rules.scoreSlashField(".env-helper", ".env") >= 44000, "/.env 必须精确前缀命中 .env-helper");
+  assert.ok(rules.scoreSlashField("open-item", "open-") >= 42000, "输入中途的单个尾连字符 /open- 仍须匹配 open-item");
+
+  assert.deepEqual(rules.tokenizeSlashText("cafe\u0301Test"), ["café", "test"], "NFD 组合音标规范化后须保持在所属词内并正确按驼峰分词");
+  assert.ok(rules.scoreSlashField("cafe\u0301-helper", "café") >= 44000, "NFD 目标名与 NFC 查询须等价前缀命中");
+  assert.ok(rules.scoreSlashField("İfoo-bar", "bar") > 35000, "toLowerCase() 引起长度变化时不得错位丢失后方词首分");
+  const hugeTarget = `${"a-".repeat(2000)}z`;
+  const hugeT0 = performance.now();
+  assert.ok(rules.scoreSlashField(hugeTarget, "a a") >= 2000, "2000 词目标运行迭代多词 DP 不得栈溢出");
+  assert.ok(rules.scoreSlashField(hugeTarget, "aa") >= 2000, "2000 词目标运行迭代缩写 DP 不得栈溢出");
+  assert.ok(performance.now() - hugeT0 < 200, "2000 词目标迭代 DP 必须快速完成");
+});
+
+test("LP-0195：全局滚动条浅/深色配色、prefers-contrast: more 高对比度回退与侧栏右侧边距槽保护（搬自 conversation-pane-dom.test.mjs:5018-5253）", async () => {
+  const tokensCss = loadHarnessCss();
+  const workspaceCss = loadUiStylesheet("ui-workspace");
+  const themeMod = await import("../assets/harness/features/appearance/theme.js");
+
+  const declOf = (rule, prop) => rule?.declarations.findLast(d => d.prop === prop)?.value;
+  const hasDecl = (rule, prop) => Boolean(rule?.declarations.some(d => d.prop === prop));
+
+  // 1) tokens.css 顶层 @property --line-heavy 与浅/深色级联回退（OS 深色+手动浅色 / OS 浅色+手动深色）
+  const lineHeavyProp = tokensCss.getProperties("--line-heavy")[0];
+  assert.ok(lineHeavyProp, "tokens.css 必须顶层注册 @property --line-heavy");
+  assert.equal(lineHeavyProp.declarations.get("syntax"), '"<color>"');
+  assert.equal(lineHeavyProp.declarations.get("inherits"), "true");
+  assert.equal(lineHeavyProp.declarations.get("initial-value"), "rgba(31, 31, 31, 0.117)");
+
+  const lightRootRule = tokensCss.findRules(":root", { media: null }).find(r => hasDecl(r, "--line-heavy"));
+  assert.ok(lightRootRule, "tokens.css :root 必须声明默认浅色滚动条配色令牌");
+  assert.equal(declOf(lightRootRule, "--line-heavy"), "rgba(31, 31, 31, 0.117)");
+  assert.equal(declOf(lightRootRule, "--scrollbar-thumb"), "var(--line)");
+  assert.equal(declOf(lightRootRule, "--scrollbar-thumb-hover"), "var(--line-heavy)");
+
+  const bareDarkMediaRoot = tokensCss.findRules(":root", { media: /prefers-color-scheme:\s*dark/ }).find(r => hasDecl(r, "--line-heavy"));
+  assert.equal(bareDarkMediaRoot, undefined, "prefers-color-scheme:dark 下的裸 :root 不得写 --line-heavy，避免覆盖手动 data-theme=light");
+
+  const darkOsAutoRule = tokensCss
+    .findRules(':root:not([data-theme="light"])', { media: /prefers-color-scheme:\s*dark/ })
+    .find(r => hasDecl(r, "--line-heavy"));
+  assert.ok(darkOsAutoRule, 'prefers-color-scheme:dark 必须仅在 :root:not([data-theme="light"]) 下覆写深色 --line-heavy');
+  assert.equal(declOf(darkOsAutoRule, "--line-heavy"), "rgba(237, 237, 237, 0.156)");
+
+  const manualDarkRule = tokensCss.findRules(':root[data-theme="dark"]', { media: null }).find(r => hasDecl(r, "--line-heavy"));
+  assert.ok(manualDarkRule, 'OS 浅色 + 手动 data-theme=dark 必须通过 :root[data-theme="dark"] 回落深色 --line-heavy');
+  assert.equal(declOf(manualDarkRule, "--line-heavy"), "rgba(237, 237, 237, 0.156)");
+
+  // 2) workspace.css 全局 0 特指度默认/悬停独立配色与 prefers-contrast: more 系统高对比度回退
+  const defaultScrollRule = workspaceCss.findRules(":where(*)", { media: null }).at(-1);
+  const hoverScrollRule = workspaceCss.findRules(":where(*:hover, *:active)", { media: null }).at(-1);
+  assert.ok(defaultScrollRule, "workspace.css 必须声明 0 特指度 :where(*) 默认滚动条配色");
+  assert.equal(declOf(defaultScrollRule, "scrollbar-color"), "var(--scrollbar-thumb, var(--line)) transparent");
+  assert.ok(hoverScrollRule && hoverScrollRule.order > defaultScrollRule.order, "悬停/激活规则必须位于默认规则之后且不污染未悬停兄弟容器");
+  assert.equal(declOf(hoverScrollRule, "scrollbar-color"), "var(--scrollbar-thumb-hover, var(--line-heavy, var(--line))) transparent");
+
+  const highContrastDefault = workspaceCss.findRules(":where(*)", { media: /prefers-contrast:\s*more/ }).at(-1);
+  const highContrastHover = workspaceCss.findRules(":where(*:hover, *:active)", { media: /prefers-contrast:\s*more/ }).at(-1);
+  assert.ok(highContrastDefault && highContrastHover, "workspace.css 必须在 @media (prefers-contrast: more) 下声明高对比度滚动条规则");
+  assert.ok(highContrastDefault.order > hoverScrollRule.order, "prefers-contrast: more 必须位于普通配色之后以覆盖透明轨道");
+  assert.equal(declOf(highContrastDefault, "scrollbar-color"), "CanvasText Canvas");
+  assert.equal(declOf(highContrastHover, "scrollbar-color"), "CanvasText Canvas");
+
+  const webkitTrackRule = workspaceCss.findRules("::-webkit-scrollbar-track", { media: null }).at(-1);
+  assert.equal(declOf(webkitTrackRule, "background"), "transparent", "滚动条轨道必须保持透明");
+
+  // 3) theme.js 运行时计算浅/深色 --line 与 --line-heavy（对齐 Codex App 悬停加重）
+  const darkPalette = themeMod.appearanceThemeColors("dark", { background: "#171717", foreground: "#ededed", accent: "#ededed", contrast: 60 });
+  const lightPalette = themeMod.appearanceThemeColors("light", { background: "#ffffff", foreground: "#1f1f1f", accent: "#171717", contrast: 60 });
+  assert.ok(darkPalette.line && darkPalette["line-heavy"] && darkPalette["line-heavy"] !== darkPalette.line);
+  assert.ok(lightPalette.line && lightPalette["line-heavy"] && lightPalette["line-heavy"] !== lightPalette.line);
+
+  // 4) 侧栏滚动条落入右侧 12px 边距槽、零横向跳动与桌面折叠态 offsetWidth<=0 保护
+  const sidebarSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/WorkspaceSidebar.tsx"), "utf8");
+  const recentSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/SidebarRecentView.tsx"), "utf8");
+  assert.match(sidebarSrc, /-mr-\[12px\]/, "会话栏滚动容器必须通过 -mr-[12px] 贴合侧栏右内边界");
+  assert.match(sidebarSrc, /\[scrollbar-gutter:stable\]\s+pr-\[max\(0px,calc\(12px-var\(--sidebar-scrollbar-width,0px\)\)\)\]/);
+  assert.match(recentSrc, /\[scrollbar-gutter:stable\]\s+pr-\[max\(0px,calc\(12px-var\(--sidebar-scrollbar-width,0px\)\)\)\]/);
+  assert.match(
+    sidebarSrc,
+    /if\s*\(panel\.offsetWidth\s*<=\s*0\)\s*return;/,
+    "桌面折叠态外层 offsetWidth<=0 必须跳过测量，不得误覆写 --sidebar-scrollbar-width",
+  );
 });

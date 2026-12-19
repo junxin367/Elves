@@ -6,18 +6,9 @@ import { MarkdownView } from "../engines/markdown/index";
 import { workspaceStores } from "../stores/index";
 import type { FilePreviewStandaloneAppProps } from "../workspace/FilePreviewStandaloneApp";
 import type { WorkspaceHostDeps } from "../workspace/runtime/useWorkspaceRuntime";
+import { createDeferredLazyComponent } from "../workspace/lazyModuleLoader";
 import type { WorkspaceRootAppProps } from "../workspace/WorkspaceRootApp";
 import { SmokeProbeIsland } from "./SmokeProbeIsland";
-
-// 独立功能页、核心工作区模块与整壳根应用按需异步拆包，避免拖慢首屏加载。
-const LazyRemoteAccessPage = lazy(() => import("../pages/remote-access/index").then(mod => ({ default: mod.RemoteAccessPage })));
-const LazySettingsPage = lazy(() => import("../pages/settings/index").then(mod => ({ default: mod.SettingsPage })));
-const LazyWorkspaceSidebar = lazy(() => import("../workspace/shell/index").then(mod => ({ default: mod.WorkspaceSidebar })));
-const LazyConversationPane = lazy(() => import("../workspace/conversation/index").then(mod => ({ default: mod.ConversationPane })));
-const LazyWorkspaceReader = lazy(() => import("../workspace/reader/index").then(mod => ({ default: mod.WorkspaceReader })));
-const LazyWorkspaceApp = lazy(() => import("../workspace/WorkspaceApp").then(mod => ({ default: mod.WorkspaceApp })));
-const LazyWorkspaceRootApp = lazy(() => import("../workspace/WorkspaceRootApp").then(mod => ({ default: mod.WorkspaceRootApp })));
-const LazyFilePreviewStandaloneApp = lazy(() => import("../workspace/FilePreviewStandaloneApp").then(mod => ({ default: mod.FilePreviewStandaloneApp })));
 
 function PageIslandFallback() {
   return (
@@ -28,6 +19,27 @@ function PageIslandFallback() {
     </div>
   );
 }
+
+// 按 6072e9be6 恢复（LP-0408）：旧位置 assets/harness/core/lazy-page.js:130-228；
+// 二级功能页（远程会话页、设置页）经 createDeferredLazyComponent 加载，具备 3 次重试上限与错误恢复 UI。
+const LazyRemoteAccessPage = createDeferredLazyComponent({
+  cacheKey: "remote-access",
+  loadModule: () => import("../pages/remote-access/index"),
+  pickComponent: mod => mod.RemoteAccessPage,
+  loadingFallback: <PageIslandFallback />,
+});
+const LazySettingsPage = createDeferredLazyComponent({
+  cacheKey: "settings",
+  loadModule: () => import("../pages/settings/index"),
+  pickComponent: mod => mod.SettingsPage,
+  loadingFallback: <PageIslandFallback />,
+});
+const LazyWorkspaceSidebar = lazy(() => import("../workspace/shell/index").then(mod => ({ default: mod.WorkspaceSidebar })));
+const LazyConversationPane = lazy(() => import("../workspace/conversation/index").then(mod => ({ default: mod.ConversationPane })));
+const LazyWorkspaceReader = lazy(() => import("../workspace/reader/index").then(mod => ({ default: mod.WorkspaceReader })));
+const LazyWorkspaceApp = lazy(() => import("../workspace/WorkspaceApp").then(mod => ({ default: mod.WorkspaceApp })));
+const LazyWorkspaceRootApp = lazy(() => import("../workspace/WorkspaceRootApp").then(mod => ({ default: mod.WorkspaceRootApp })));
+const LazyFilePreviewStandaloneApp = lazy(() => import("../workspace/FilePreviewStandaloneApp").then(mod => ({ default: mod.FilePreviewStandaloneApp })));
 
 export type IslandComponent<P = Record<string, unknown>> = ComponentType<P>;
 

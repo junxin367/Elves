@@ -189,6 +189,7 @@ function GeneralDisplayCard({ bridge, displayValues, sharedWritable, onSync }: G
             />
           }
         />
+        {/* 用户要求（2026-12-09）：常规设置中原“快速切换保留会话数”更名为“会话缓存数”，默认 4 个（范围 1～20 个），仅保存于当前客户端；副标题明确内存中保留最近打开的空闲会话且执行中始终保留。（LP-0432 按 6072e9be6 恢复） */}
         <BoundNumberRow
           id="appearance-live-thread-limit"
           title="会话缓存数"
@@ -200,7 +201,7 @@ function GeneralDisplayCard({ bridge, displayValues, sharedWritable, onSync }: G
           value={displayValues.liveThreadCacheLimit}
           errorMessage={`请输入 ${cacheBounds.min}～${cacheBounds.max} 个的整数。`}
           onCommit={nextValue => {
-            // 用户要求：会话缓存数仅保存于当前客户端，修改后立即落盘并裁剪超出上限的内存空闲会话。
+            // 用户要求：会话缓存数仅保存于当前客户端，修改后立即落盘并裁剪超出上限的内存空闲会话。（LP-0432 按 6072e9be6 恢复）
             bridge.appearance.updateState({ liveThreadCacheLimit: nextValue });
             bridge.appearance.applyAppearance(true);
             bridge.hostActions.pruneLiveThreadStores(bridge.platform.authorizationScope());
@@ -231,8 +232,10 @@ const SEND_SEGMENTED_CLASS =
 
 function GeneralSendCard({ bridge, sendValues, connected, sharedWritable, isMac, sendSectionRef, sendShortcutRef, onSync }: GeneralSendCardProps) {
   const [pending, setPending] = useState<Partial<GeneralSendSettings>>({});
-  const shortcutUnsupported = connected && bridge.platform.capabilities.sendShortcut === false;
-  const modeUnsupported = connected && bridge.platform.capabilities.sessionSendMode === false;
+  // 用户要求（OPT-010 + OPT-003）：常规页「会话发送」分组使用公共分段切换器（36px 等高对齐），修改即保存并存入服务端共享设置；
+  // 连接旧版服务（未声明对应 capabilities）时禁用并显示更新提示；离线/只读态禁用但保留正常副标题说明。（LP-0436 按 6072e9be6 恢复）
+  const shortcutUnsupported = connected && bridge.platform.capabilities.sendShortcut !== true;
+  const modeUnsupported = connected && bridge.platform.capabilities.sessionSendMode !== true;
   const activeShortcut = pending.sendShortcut ?? sendValues.sendShortcut;
   const activeMode = pending.sessionSendMode ?? sendValues.sessionSendMode;
 

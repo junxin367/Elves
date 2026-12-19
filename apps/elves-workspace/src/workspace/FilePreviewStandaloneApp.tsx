@@ -1,7 +1,8 @@
 import { Button, GlobalTextContextMenu, StateBlock, StateStage, cn, copyText as copyClipboardText, showToast } from "@elves/ui";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type Dispatch, type MutableRefObject, type SetStateAction, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { safeInlineImageSource } from "../engines/markdown";
 import { installThemeObserver } from "../stores";
+import { openLocalFileInBrowser } from "./localFileMenuController";
 import {
   DiffDetailView,
   FileDetailView,
@@ -46,6 +47,149 @@ export const PREVIEW_SIZE_TOKENS = new Set([
 export const PREVIEW_FONT_TOKENS = new Set(["ui-font-family", "code-font-family", "ui-font-weight", "code-font-weight"]);
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/u;
 const THREAD_ID_RE = /^[A-Za-z0-9_-]{1,120}$/;
+
+// 按 6072e9be6 恢复（LP-0837）：旧位置 assets/harness/workspace-preview.js:392-458
+export const STANDALONE_PREVIEW_LOADING_TEXT = "正在读取文件预览…";
+export const STANDALONE_PREVIEW_INVALID_AUTH_TEXT = "远程授权响应无效。";
+export const STANDALONE_PREVIEW_TIMEOUT_TEXT = "读取超时，请检查网络后重试。";
+export const STANDALONE_PREVIEW_TIMEOUT_MS = 15_000;
+
+export interface StandalonePreviewCapabilities {
+  readonly workspaceFilePreview: boolean;
+  readonly workspaceHtmlPreview: boolean;
+  readonly workspaceChangesLive: boolean;
+  readonly workspaceFilesLive: boolean;
+}
+
+// 按 6072e9be6 恢复（LP-0837）：旧位置 assets/harness/workspace-preview.js:424-426；
+// 严格按 === true 读取能力开关，防止旧后端省略字段时误判支持新接口。
+export function resolveStandalonePreviewCapabilities(capabilities?: Readonly<Record<string, boolean | undefined>> | null): StandalonePreviewCapabilities {
+  return {
+    workspaceFilePreview: capabilities?.workspaceFilePreview === true,
+    workspaceHtmlPreview: capabilities?.workspaceHtmlPreview === true,
+    workspaceChangesLive: capabilities?.workspaceChangesLive === true,
+    workspaceFilesLive: capabilities?.workspaceFilesLive === true,
+  };
+}
+
+export interface StandalonePreviewLoadState {
+  readonly bootState: "loading" | "ready" | "error" | "permission";
+  readonly bootError: string;
+  readonly retryable: boolean;
+  readonly tabId?: string | null;
+  readonly capabilities?: StandalonePreviewCapabilities;
+}
+
+// 按 6072e9be6 恢复（LP-0837）：旧位置 assets/harness/workspace-preview.js:392-458；
+// 独立预览窗加载代次守卫（generation）、中止前一次在途请求与清理旧会话/通道、15s 超时提示及 desktop/device.id 严格校验。
+export function createStandalonePreviewLoader(deps: {
+  readonly hasDesktop: () => boolean;
+  readonly allowNonDesktop: () => boolean;
+  readonly getTarget: () => StandalonePreviewTarget | null;
+  readonly getScopeKey: () => string | null;
+  readonly requestSession: (signal: AbortSignal) => Promise<PreviewSessionResponse>;
+  readonly activateRemoteChannels: (deviceId: string) => void;
+  readonly clearRemoteChannels: () => void;
+  readonly disposePrevious: () => void;
+  readonly openTarget: (
+    target: StandalonePreviewTarget,
+    scopeKey: string,
+    capabilities: StandalonePreviewCapabilities,
+    signal: AbortSignal,
+  ) => Promise<string | null>;
+  readonly onState: (next: StandalonePreviewLoadState) => void;
+  readonly timeoutMs?: number;
+  readonly setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  readonly clearTimer?: (id: ReturnType<typeof setTimeout>) => void;
+}) {
+  const timeoutMs = deps.timeoutMs ?? STANDALONE_PREVIEW_TIMEOUT_MS;
+  const setTimer = deps.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
+  const clearTimer = deps.clearTimer ?? (id => clearTimeout(id));
+  let generation = 0;
+  let activeController: AbortController | null = null;
+
+  const abort = () => {
+    generation += 1;
+    activeController?.abort();
+    activeController = null;
+  };
+
+  const load = async () => {
+    const version = ++generation;
+    activeController?.abort();
+    activeController = null;
+    deps.disposePrevious();
+    deps.clearRemoteChannels();
+
+    // 旧缓存打开此页时也不允许远程独立读取；本机页面还须由会话接口确认本机授权。（LP-0837 按 6072e9be6 恢复）
+    if (!deps.hasDesktop()) {
+      deps.onState({
+        bootState: "permission",
+        bootError: "独立预览仅可在 Elves 本机客户端使用。",
+        retryable: false,
+      });
+      return;
+    }
+
+    const target = deps.getTarget();
+    const scopeKey = deps.getScopeKey();
+    if (!target || !scopeKey) {
+      deps.onState({
+        bootState: "error",
+        bootError: "文件预览参数无效，请从文件或变更列表重新打开。",
+        retryable: true,
+      });
+      return;
+    }
+
+    deps.onState({ bootState: "loading", bootError: "", retryable: true });
+    const controller = new AbortController();
+    activeController = controller;
+    let timedOut = false;
+    const timeoutId = setTimer(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+
+    try {
+      const session = await deps.requestSession(controller.signal);
+      if (version !== generation || controller.signal.aborted) return;
+      if (!deps.allowNonDesktop() && session?.transport !== "desktop") {
+        deps.onState({
+          bootState: "permission",
+          bootError: "独立预览仅可在 Elves 本机客户端使用。",
+          retryable: false,
+        });
+        return;
+      }
+      if (typeof session?.device?.id !== "string" || !session.device.id) {
+        throw new Error(STANDALONE_PREVIEW_INVALID_AUTH_TEXT);
+      }
+      deps.activateRemoteChannels(session.device.id);
+      const capabilities = resolveStandalonePreviewCapabilities(session.capabilities);
+      const tabId = await deps.openTarget(target, scopeKey, capabilities, controller.signal);
+      if (version !== generation || controller.signal.aborted) return;
+      deps.onState({ bootState: "ready", bootError: "", retryable: true, tabId, capabilities });
+    } catch (error) {
+      if (version !== generation) return;
+      if (timedOut || controller.signal.aborted) {
+        deps.onState({ bootState: "error", bootError: STANDALONE_PREVIEW_TIMEOUT_TEXT, retryable: true });
+        return;
+      }
+      const apiErr = toRuntimeApiError(error, "读取文件预览失败，请重试。");
+      deps.onState({
+        bootState: "error",
+        bootError: apiErr.status === 401 ? "访问授权已失效，请在原会话窗口重新登录后重试。" : apiErr.message,
+        retryable: true,
+      });
+    } finally {
+      clearTimer(timeoutId);
+      if (activeController === controller) activeController = null;
+    }
+  };
+
+  return { load, abort };
+}
 
 /** 校验独立预览窗口图片/视频来源白名单：默认放行安全内联图片（含 ICO、经 XML 净化的安全静态 SVG）或 64 位 hex 的 /api/workspace/media/ 路径。 */
 export function isAllowedStandaloneMediaSource(raw: string | null | undefined, options: { readonly allowSvg?: boolean } = {}): boolean {
@@ -145,6 +289,243 @@ interface PreviewSessionResponse {
   readonly capabilities?: Readonly<Record<string, boolean | undefined>>;
 }
 
+type StandaloneBootState = "loading" | "ready" | "error" | "permission";
+
+function useStandalonePreviewLifecycle(params: {
+  readonly bootState: StandaloneBootState;
+  readonly controller: ReturnType<typeof createReaderController>;
+  readonly store: ReaderStoreHook;
+  readonly hostDepsRef: MutableRefObject<WorkspaceHostDeps>;
+  readonly previewLoaderRef: MutableRefObject<ReturnType<typeof createStandalonePreviewLoader> | null>;
+  readonly loadPreview: () => Promise<void>;
+  readonly setBootState: Dispatch<SetStateAction<StandaloneBootState>>;
+  readonly setBootError: Dispatch<SetStateAction<string>>;
+}) {
+  const { bootState, controller, store, hostDepsRef, previewLoaderRef, loadPreview, setBootState, setBootError } = params;
+
+  useEffect(() => {
+    if (bootState !== "ready") return;
+    let stop = controller.startLiveRefresh();
+    const unsubscribe = hostDepsRef.current.subscribeEvents?.(
+      event => {
+        if (event.method === "remote/disconnected" && event.params?.serviceConnected !== false) stop();
+        else if (event.method === "remote/reconnected" && !event.params?.initial) stop = controller.startLiveRefresh();
+        else if (event.method === "remote/unauthorized" || event.method === "remote/authorizationChanged") {
+          stop();
+          controller.handleAuthChanged();
+          setBootState("error");
+          setBootError("访问授权已失效，请在原会话窗口重新登录后重试。");
+        } else controller.handleReaderEvent(event);
+      },
+      () => {},
+    );
+    return () => {
+      stop();
+      unsubscribe?.();
+    };
+  }, [bootState, controller, hostDepsRef, setBootError, setBootState]);
+
+  useEffect(() => {
+    applyStoredPreviewAppearance();
+    const stopTheme = installThemeObserver();
+    const stopGuards = installWorkspaceInputGuards();
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === PREVIEW_APPEARANCE_KEY && applyStoredPreviewAppearance()) {
+        window.dispatchEvent(new CustomEvent("elves-appearance-changed"));
+      }
+    };
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) void loadPreview();
+    };
+    // 用户要求图片、视频与流程图查看共用同一个顶层媒体预览容器（PC 同文档侧边标签与独立预览窗直接复用），
+    // 页面隐藏、卸载或原生返回时互斥关闭全部在途媒体弹窗并清理通道，避免加载计时器残留。
+    const onPageHide = () => {
+      previewLoaderRef.current?.abort();
+      closeActiveMediaPreviews();
+      hostDepsRef.current.clearRemoteChannels?.();
+      store.getState().disposeAllSessions();
+    };
+    const onNativeBack = (event: Event) => {
+      const hasOpenPreview = Boolean(document.querySelector("dialog#image-preview-dialog[open], dialog#video-preview-dialog[open]"));
+      if (hasOpenPreview) {
+        event.preventDefault();
+        closeActiveMediaPreviews();
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    window.addEventListener("pageshow", onPageShow);
+    window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("elves-native-back", onNativeBack);
+    void loadPreview();
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener("pageshow", onPageShow);
+      window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("elves-native-back", onNativeBack);
+      previewLoaderRef.current?.abort();
+      closeActiveMediaPreviews();
+      stopGuards();
+      stopTheme();
+      hostDepsRef.current.clearRemoteChannels?.();
+      store.getState().disposeAllSessions();
+    };
+  }, [hostDepsRef, loadPreview, previewLoaderRef, store]);
+}
+
+function StandalonePreviewContent({
+  bootState,
+  bootError,
+  retryable,
+  activeTab,
+  activeTabId,
+  identity,
+  store,
+  controller,
+  transport,
+  allowHtmlPreview,
+  isDesktopClient,
+  onRetry,
+  onCopyText,
+  onSetActiveTabId,
+  onSetHtmlPreviewTabId,
+}: {
+  readonly bootState: StandaloneBootState;
+  readonly bootError: string;
+  readonly retryable: boolean;
+  readonly activeTab: ReaderTab | null;
+  readonly activeTabId: string | null;
+  readonly identity: { readonly scopeKey: string; readonly threadId?: string; readonly projectId?: string } | null;
+  readonly store: ReaderStoreHook;
+  readonly controller: ReturnType<typeof createReaderController>;
+  readonly transport: RuntimeTransport;
+  readonly allowHtmlPreview: boolean;
+  readonly isDesktopClient: boolean;
+  readonly onRetry: () => void;
+  readonly onCopyText: (text: string) => void;
+  readonly onSetActiveTabId: Dispatch<SetStateAction<string | null>>;
+  readonly onSetHtmlPreviewTabId: Dispatch<SetStateAction<string | null>>;
+}) {
+  if (bootState === "loading") {
+    return (
+      <StateStage className="flex-1 px-4">
+        <StateBlock kind="loading" title={STANDALONE_PREVIEW_LOADING_TEXT} />
+      </StateStage>
+    );
+  }
+  if (bootState === "permission") {
+    return (
+      <StateStage className="flex-1 px-4">
+        <StateBlock kind="permission" title="无法使用独立文件预览" description={bootError} />
+      </StateStage>
+    );
+  }
+  if (bootState === "error" || !activeTab || !identity) {
+    return (
+      <StateStage className="flex-1 px-4">
+        <StateBlock
+          kind="error"
+          title="文件预览加载失败"
+          description={bootError || "无法读取目标文件内容。"}
+          actions={
+            retryable ? (
+              <Button variant="secondary" size="sm" onClick={onRetry}>
+                重试
+              </Button>
+            ) : undefined
+          }
+        />
+      </StateStage>
+    );
+  }
+  if (activeTab.kind === "html-preview") {
+    return (
+      <HtmlPreviewView
+        tab={activeTab}
+        onOpenSource={() => {
+          if (activeTabId) {
+            store.getState().selectTab(activeTabId, identity.scopeKey);
+            onSetHtmlPreviewTabId(null);
+            return;
+          }
+          void controller.openFileTab(identity, activeTab.path, { preferSource: true }).then(sourceTabId => {
+            if (sourceTabId) {
+              onSetActiveTabId(sourceTabId);
+              onSetHtmlPreviewTabId(null);
+            }
+          });
+        }}
+        // 用户要求（2026-12-19 02:15 裁决，LP-0187）：独立预览窗 HTML 预览降级态「浏览器打开」走 /api/workspace/open-browser。
+        onOpenExternal={filePath => {
+          void openLocalFileInBrowser({
+            path: filePath,
+            isAndroidContainer: false,
+            threadId: identity.threadId ?? null,
+            projectId: identity.projectId ?? null,
+            request: (endpoint, init) => transport.request(endpoint, init),
+            onNotice: (msg, isError) => showToast(msg, { variant: isError ? "error" : "info" }),
+          });
+        }}
+        onReload={() => void controller.openHtmlPreviewTab(identity, activeTab.path, { reloadSeq: (activeTab.htmlPreviewData?.reloadSeq ?? 0) + 1 })}
+        onClose={() => {
+          store.getState().closeTab(activeTab.id, identity.scopeKey);
+          onSetHtmlPreviewTabId(null);
+        }}
+      />
+    );
+  }
+  if (activeTab.kind === "diff") {
+    return (
+      <DiffDetailView
+        tab={activeTab}
+        visible
+        isDesktopClient={isDesktopClient}
+        onToggleWrapLines={() => store.getState().updateTab(activeTab.id, { wrapLines: !activeTab.wrapLines }, identity.scopeKey)}
+        onCopyText={onCopyText}
+        onRefresh={() =>
+          void controller.loadDiff(
+            identity,
+            activeTab.id,
+            { path: activeTab.path, section: (activeTab.section ?? "unstaged") as ReaderDiffSection, repository: activeTab.repository },
+            { fresh: true },
+          )
+        }
+      />
+    );
+  }
+  return (
+    <FileDetailView
+      tab={activeTab}
+      authEpoch={store.getState().authEpoch}
+      visible
+      isDesktopClient={isDesktopClient}
+      allowHtmlPreview={allowHtmlPreview}
+      onChangeViewMode={(mode: ReaderFileViewMode) => store.getState().updateTab(activeTab.id, { viewMode: mode }, identity.scopeKey)}
+      onToggleWrapLines={() => store.getState().updateTab(activeTab.id, { wrapLines: !activeTab.wrapLines }, identity.scopeKey)}
+      onToggleSpreadsheetLayout={() =>
+        store
+          .getState()
+          .updateTab(activeTab.id, { spreadsheetLayout: (activeTab.spreadsheetLayout ?? "compact") === "compact" ? "original" : "compact" }, identity.scopeKey)
+      }
+      onToggleLineNumbers={() => store.getState().updateTab(activeTab.id, { showLineNumbers: activeTab.showLineNumbers === false }, identity.scopeKey)}
+      onLoadTextWindow={(req: ReaderFileWindowRequest) => controller.loadFile(identity, activeTab.id, activeTab.path, { window: req })}
+      onRequestFormat={(req: ReaderFileFormatRequest) => void controller.loadFile(identity, activeTab.id, activeTab.path, { format: req })}
+      // 按 6072e9be6 恢复（LP-0347）：旧位置 assets/harness/session-files.js:1191，未声明 workspaceHtmlPreview 时不暴露 HTML 预览切换回调。
+      onOpenHtmlPreview={
+        allowHtmlPreview
+          ? path => {
+              void controller.openHtmlPreviewTab(identity, path).then(nextId => {
+                if (nextId) onSetHtmlPreviewTabId(nextId);
+              });
+            }
+          : undefined
+      }
+      onCopyText={onCopyText}
+      onRefresh={() => void controller.loadFile(identity, activeTab.id, activeTab.path)}
+      onScrollTopChange={scrollTop => store.getState().setTabScrollTop(activeTab.id, scrollTop, identity.scopeKey)}
+    />
+  );
+}
+
 /**
  * 独立桌面文件/变更预览窗口根应用（供 file-preview.html 挂载）：
  * - 复用 FileDetailView（含 RichFilePreviewers 与 MarkdownView）、DiffDetailView、HtmlPreviewView 与 StateBlock；
@@ -153,13 +534,18 @@ interface PreviewSessionResponse {
 export function FilePreviewStandaloneApp({ hostDeps = {}, initialTarget, className }: FilePreviewStandaloneAppProps) {
   const [store] = useState<ReaderStoreHook>(() => createReaderStore({ storage: null }));
   const target = useMemo(() => parseStandalonePreviewTarget(initialTarget), [initialTarget]);
-  const [bootState, setBootState] = useState<"loading" | "ready" | "error" | "permission">("loading");
+  const [bootState, setBootState] = useState<StandaloneBootState>("loading");
   const [bootError, setBootError] = useState("");
   const [retryable, setRetryable] = useState(true);
-  const [allowHtmlPreview, setAllowHtmlPreview] = useState(true);
+  const [allowHtmlPreview, setAllowHtmlPreview] = useState(false);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
   const [htmlPreviewTabId, setHtmlPreviewTabId] = useState<string | null>(null);
-  const capabilitiesRef = useRef({ workspaceFilePreview: true, workspaceHtmlPreview: true, workspaceChangesLive: false, workspaceFilesLive: false });
+  const capabilitiesRef = useRef<StandalonePreviewCapabilities>({
+    workspaceFilePreview: false,
+    workspaceHtmlPreview: false,
+    workspaceChangesLive: false,
+    workspaceFilesLive: false,
+  });
   const hostDepsRef = useRef(hostDeps);
   hostDepsRef.current = hostDeps;
 
@@ -199,21 +585,80 @@ export function FilePreviewStandaloneApp({ hostDeps = {}, initialTarget, classNa
     return id && sessionTabs ? (sessionTabs.find(t => t.id === id) ?? null) : null;
   }, [activeTabId, htmlPreviewTabId, sessionTabs]);
 
+  const targetRef = useRef(target);
+  targetRef.current = target;
+  const scopeKeyRef = useRef(scopeKey);
+  scopeKeyRef.current = scopeKey;
+
+  const previewLoaderRef = useRef<ReturnType<typeof createStandalonePreviewLoader> | null>(null);
+  if (!previewLoaderRef.current) {
+    previewLoaderRef.current = createStandalonePreviewLoader({
+      hasDesktop: () => {
+        const deps = hostDepsRef.current;
+        return deps.allowNonDesktopPreview === true || isNativeDesktopClient(deps) || typeof readDesktopClientBridge()?.openPreview === "function";
+      },
+      allowNonDesktop: () => hostDepsRef.current.allowNonDesktopPreview === true,
+      getTarget: () => targetRef.current,
+      getScopeKey: () => scopeKeyRef.current,
+      requestSession: signal => transport.request<PreviewSessionResponse>("/api/session", { method: "GET", timeoutMs: STANDALONE_PREVIEW_TIMEOUT_MS, signal }),
+      activateRemoteChannels: deviceId => hostDepsRef.current.activateRemoteChannels?.(deviceId),
+      clearRemoteChannels: () => hostDepsRef.current.clearRemoteChannels?.(),
+      disposePrevious: () => {
+        store.getState().disposeAllSessions();
+        setActiveTabId(null);
+        setHtmlPreviewTabId(null);
+      },
+      openTarget: async (resolvedTarget, resolvedScopeKey, capabilities) => {
+        capabilitiesRef.current = capabilities;
+        setAllowHtmlPreview(capabilities.workspaceHtmlPreview);
+        store.getState().setActiveSessionScope(resolvedScopeKey);
+        const identity = { scopeKey: resolvedScopeKey, threadId: resolvedTarget.threadId, projectId: resolvedTarget.projectId };
+        return resolvedTarget.kind === "change"
+          ? controller.openDiffTab(
+              identity,
+              { path: resolvedTarget.path, section: resolvedTarget.section ?? "unstaged", repository: resolvedTarget.repository },
+              { line: resolvedTarget.line ?? null },
+            )
+          : controller.openFileTab(identity, resolvedTarget.path, { line: resolvedTarget.line ?? null });
+      },
+      onState: next => {
+        setBootState(next.bootState);
+        setBootError(next.bootError);
+        setRetryable(next.retryable);
+        if (next.bootState !== "ready") return;
+        const resolvedScopeKey = scopeKeyRef.current;
+        const resolvedTarget = targetRef.current;
+        const tabId = next.tabId ?? null;
+        // 用户要求（2026-12-18 15:33）：独立预览窗打开 HTML 文件同样默认直接展示隔离预览（超过 4 MiB 自动降级源码、指定行号临时源码）。
+        const openedTab = tabId && resolvedScopeKey ? (store.getState().sessions[resolvedScopeKey]?.tabs.find(t => t.id === tabId) ?? null) : null;
+        if (openedTab?.kind === "html-preview") {
+          setHtmlPreviewTabId(tabId);
+          setActiveTabId(null);
+        } else {
+          setActiveTabId(tabId);
+          setHtmlPreviewTabId(null);
+        }
+        if (resolvedTarget && typeof document !== "undefined") {
+          const baseName = resolvedTarget.path.split(/[\\/]/).at(-1) || resolvedTarget.path;
+          document.title = `${baseName}${resolvedTarget.kind === "change" ? " · 变更" : ""} · Elves`;
+        }
+      },
+    });
+  }
+
   const loadPreview = useCallback(async () => {
-    setBootState("loading");
-    setBootError("");
-    setRetryable(true);
-    setHtmlPreviewTabId(null);
-    const deps = hostDepsRef.current;
-    const allowNonDesktop = deps.allowNonDesktopPreview === true;
-    const hasDesktop = allowNonDesktop || isNativeDesktopClient(deps) || typeof readDesktopClientBridge()?.openPreview === "function";
-    if (!hasDesktop) {
-      setBootState("permission");
-      setBootError("独立预览仅可在 Elves 本机客户端使用。");
-      setRetryable(false);
-      return;
-    }
     if (!target || !scopeKey) {
+      previewLoaderRef.current?.abort();
+      hostDepsRef.current.clearRemoteChannels?.();
+      store.getState().disposeAllSessions();
+      const deps = hostDepsRef.current;
+      const hasDesktop = deps.allowNonDesktopPreview === true || isNativeDesktopClient(deps) || typeof readDesktopClientBridge()?.openPreview === "function";
+      if (!hasDesktop) {
+        setBootState("permission");
+        setBootError("独立预览仅可在 Elves 本机客户端使用。");
+        setRetryable(false);
+        return;
+      }
       setBootState("error");
       setBootError("文件预览参数无效，请从文件或变更列表重新打开。");
       // 按 v0.1.3 基线还原（UIP-0344，对齐 baseline-src/assets/harness/workspace-preview.js:187-206）：
@@ -221,120 +666,19 @@ export function FilePreviewStandaloneApp({ hostDeps = {}, initialTarget, classNa
       setRetryable(true);
       return;
     }
-    try {
-      const session = await transport.request<PreviewSessionResponse>("/api/session", { method: "GET", timeoutMs: 15_000 });
-      if (!allowNonDesktop && session?.transport !== "desktop") {
-        setBootState("permission");
-        setBootError("独立预览仅可在 Elves 本机客户端使用。");
-        setRetryable(false);
-        return;
-      }
-      if (typeof session?.device?.id !== "string" || !session.device.id) throw new Error("本机授权响应无效。");
-      deps.activateRemoteChannels?.(session.device.id);
-      capabilitiesRef.current = {
-        workspaceFilePreview: session.capabilities?.workspaceFilePreview !== false,
-        workspaceHtmlPreview: session.capabilities?.workspaceHtmlPreview !== false,
-        workspaceChangesLive: session.capabilities?.workspaceChangesLive === true,
-        workspaceFilesLive: session.capabilities?.workspaceFilesLive === true,
-      };
-      setAllowHtmlPreview(capabilitiesRef.current.workspaceHtmlPreview);
-      store.getState().setActiveSessionScope(scopeKey);
-      const identity = { scopeKey, threadId: target.threadId, projectId: target.projectId };
-      const tabId =
-        target.kind === "change"
-          ? await controller.openDiffTab(
-              identity,
-              { path: target.path, section: target.section ?? "unstaged", repository: target.repository },
-              { line: target.line ?? null },
-            )
-          : await controller.openFileTab(identity, target.path, { line: target.line ?? null });
-      // 用户要求（2026-12-18 15:33）：独立预览窗打开 HTML 文件同样默认直接展示隔离预览（超过 4 MiB 自动降级源码、指定行号临时源码）。
-      const openedTab = tabId ? (store.getState().sessions[scopeKey]?.tabs.find(t => t.id === tabId) ?? null) : null;
-      if (openedTab?.kind === "html-preview") {
-        setHtmlPreviewTabId(tabId);
-        setActiveTabId(null);
-      } else {
-        setActiveTabId(tabId);
-        setHtmlPreviewTabId(null);
-      }
-      setBootState("ready");
-      if (typeof document !== "undefined") {
-        const baseName = target.path.split(/[\\/]/).at(-1) || target.path;
-        document.title = `${baseName}${target.kind === "change" ? " · 变更" : ""} · Elves`;
-      }
-    } catch (error) {
-      const apiErr = toRuntimeApiError(error, "读取文件预览失败，请重试。");
-      setBootState("error");
-      setBootError(apiErr.status === 401 ? "访问授权已失效，请在原会话窗口重新登录后重试。" : apiErr.message);
-      setRetryable(true);
-    }
-  }, [controller, scopeKey, store, target, transport]);
+    await previewLoaderRef.current?.load();
+  }, [scopeKey, store, target]);
 
-  useEffect(() => {
-    if (bootState !== "ready") return;
-    let stop = controller.startLiveRefresh();
-    const unsubscribe = hostDepsRef.current.subscribeEvents?.(
-      event => {
-        if (event.method === "remote/disconnected" && event.params?.serviceConnected !== false) stop();
-        else if (event.method === "remote/reconnected" && !event.params?.initial) stop = controller.startLiveRefresh();
-        else if (event.method === "remote/unauthorized" || event.method === "remote/authorizationChanged") {
-          stop();
-          controller.handleAuthChanged();
-          setBootState("error");
-          setBootError("访问授权已失效，请在原会话窗口重新登录后重试。");
-        } else controller.handleReaderEvent(event);
-      },
-      () => {},
-    );
-    return () => {
-      stop();
-      unsubscribe?.();
-    };
-  }, [bootState, controller]);
-
-  useEffect(() => {
-    applyStoredPreviewAppearance();
-    const stopTheme = installThemeObserver();
-    const stopGuards = installWorkspaceInputGuards();
-    const onStorage = (event: StorageEvent) => {
-      if (event.key === PREVIEW_APPEARANCE_KEY && applyStoredPreviewAppearance()) {
-        window.dispatchEvent(new CustomEvent("elves-appearance-changed"));
-      }
-    };
-    const onPageShow = (event: PageTransitionEvent) => {
-      if (event.persisted) void loadPreview();
-    };
-    // 用户要求图片、视频与流程图查看共用同一个顶层媒体预览容器（PC 同文档侧边标签与独立预览窗直接复用），
-    // 页面隐藏、卸载或原生返回时互斥关闭全部在途媒体弹窗并清理通道，避免加载计时器残留。
-    const onPageHide = () => {
-      closeActiveMediaPreviews();
-      hostDepsRef.current.clearRemoteChannels?.();
-      store.getState().disposeAllSessions();
-    };
-    const onNativeBack = (event: Event) => {
-      const hasOpenPreview = Boolean(document.querySelector("dialog#image-preview-dialog[open], dialog#video-preview-dialog[open]"));
-      if (hasOpenPreview) {
-        event.preventDefault();
-        closeActiveMediaPreviews();
-      }
-    };
-    window.addEventListener("storage", onStorage);
-    window.addEventListener("pageshow", onPageShow);
-    window.addEventListener("pagehide", onPageHide);
-    window.addEventListener("elves-native-back", onNativeBack);
-    void loadPreview();
-    return () => {
-      window.removeEventListener("storage", onStorage);
-      window.removeEventListener("pageshow", onPageShow);
-      window.removeEventListener("pagehide", onPageHide);
-      window.removeEventListener("elves-native-back", onNativeBack);
-      closeActiveMediaPreviews();
-      stopGuards();
-      stopTheme();
-      hostDepsRef.current.clearRemoteChannels?.();
-      store.getState().disposeAllSessions();
-    };
-  }, [loadPreview, store]);
+  useStandalonePreviewLifecycle({
+    bootState,
+    controller,
+    store,
+    hostDepsRef,
+    previewLoaderRef,
+    loadPreview,
+    setBootState,
+    setBootError,
+  });
 
   const handleCopyText = useCallback(async (text: string) => {
     await copyClipboardText(text, {
@@ -350,98 +694,23 @@ export function FilePreviewStandaloneApp({ hostDeps = {}, initialTarget, classNa
       data-slot="elves-file-preview-standalone"
       className={cn("flex h-full min-h-screen w-full flex-col overflow-hidden bg-[var(--bg)] text-[var(--text)]", className)}
     >
-      {bootState === "loading" ? (
-        <StateStage className="flex-1 px-4">
-          <StateBlock kind="loading" title="正在打开文件预览…" />
-        </StateStage>
-      ) : bootState === "permission" ? (
-        <StateStage className="flex-1 px-4">
-          <StateBlock kind="permission" title="无法使用独立文件预览" description={bootError} />
-        </StateStage>
-      ) : bootState === "error" || !activeTab || !identity ? (
-        <StateStage className="flex-1 px-4">
-          <StateBlock
-            kind="error"
-            title="文件预览加载失败"
-            description={bootError || "无法读取目标文件内容。"}
-            actions={
-              retryable ? (
-                <Button variant="secondary" size="sm" onClick={() => void loadPreview()}>
-                  重试
-                </Button>
-              ) : undefined
-            }
-          />
-        </StateStage>
-      ) : activeTab.kind === "html-preview" ? (
-        <HtmlPreviewView
-          tab={activeTab}
-          onOpenSource={() => {
-            if (activeTabId) {
-              store.getState().selectTab(activeTabId, identity.scopeKey);
-              setHtmlPreviewTabId(null);
-              return;
-            }
-            void controller.openFileTab(identity, activeTab.path, { preferSource: true }).then(sourceTabId => {
-              if (sourceTabId) {
-                setActiveTabId(sourceTabId);
-                setHtmlPreviewTabId(null);
-              }
-            });
-          }}
-          onReload={() => void controller.openHtmlPreviewTab(identity, activeTab.path, { reloadSeq: (activeTab.htmlPreviewData?.reloadSeq ?? 0) + 1 })}
-          onClose={() => {
-            store.getState().closeTab(activeTab.id, identity.scopeKey);
-            setHtmlPreviewTabId(null);
-          }}
-        />
-      ) : activeTab.kind === "diff" ? (
-        <DiffDetailView
-          tab={activeTab}
-          visible
-          isDesktopClient={isNativeDesktopClient(hostDepsRef.current)}
-          onToggleWrapLines={() => store.getState().updateTab(activeTab.id, { wrapLines: !activeTab.wrapLines }, identity.scopeKey)}
-          onCopyText={text => void handleCopyText(text)}
-          onRefresh={() =>
-            void controller.loadDiff(
-              identity,
-              activeTab.id,
-              { path: activeTab.path, section: (activeTab.section ?? "unstaged") as ReaderDiffSection, repository: activeTab.repository },
-              { fresh: true },
-            )
-          }
-        />
-      ) : (
-        <FileDetailView
-          tab={activeTab}
-          authEpoch={store.getState().authEpoch}
-          visible
-          isDesktopClient={isNativeDesktopClient(hostDepsRef.current)}
-          allowHtmlPreview={allowHtmlPreview}
-          onChangeViewMode={(mode: ReaderFileViewMode) => store.getState().updateTab(activeTab.id, { viewMode: mode }, identity.scopeKey)}
-          onToggleWrapLines={() => store.getState().updateTab(activeTab.id, { wrapLines: !activeTab.wrapLines }, identity.scopeKey)}
-          onToggleSpreadsheetLayout={() =>
-            store
-              .getState()
-              .updateTab(
-                activeTab.id,
-                { spreadsheetLayout: (activeTab.spreadsheetLayout ?? "compact") === "compact" ? "original" : "compact" },
-                identity.scopeKey,
-              )
-          }
-          onToggleLineNumbers={() => store.getState().updateTab(activeTab.id, { showLineNumbers: activeTab.showLineNumbers === false }, identity.scopeKey)}
-          onLoadTextWindow={(req: ReaderFileWindowRequest) => controller.loadFile(identity, activeTab.id, activeTab.path, { window: req })}
-          onRequestFormat={(req: ReaderFileFormatRequest) => void controller.loadFile(identity, activeTab.id, activeTab.path, { format: req })}
-          onOpenHtmlPreview={path => {
-            void controller.openHtmlPreviewTab(identity, path).then(nextId => {
-              if (nextId) setHtmlPreviewTabId(nextId);
-            });
-          }}
-          onCopyText={text => void handleCopyText(text)}
-          onRefresh={() => void controller.loadFile(identity, activeTab.id, activeTab.path)}
-          onScrollTopChange={scrollTop => store.getState().setTabScrollTop(activeTab.id, scrollTop, identity.scopeKey)}
-        />
-      )}
+      <StandalonePreviewContent
+        bootState={bootState}
+        bootError={bootError}
+        retryable={retryable}
+        activeTab={activeTab}
+        activeTabId={activeTabId}
+        identity={identity}
+        store={store}
+        controller={controller}
+        transport={transport}
+        allowHtmlPreview={allowHtmlPreview}
+        isDesktopClient={isNativeDesktopClient(hostDepsRef.current)}
+        onRetry={() => void loadPreview()}
+        onCopyText={text => void handleCopyText(text)}
+        onSetActiveTabId={setActiveTabId}
+        onSetHtmlPreviewTabId={setHtmlPreviewTabId}
+      />
       <GlobalTextContextMenu isDesktopClient={() => isNativeDesktopClient(hostDepsRef.current)} />
     </main>
   );

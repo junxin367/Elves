@@ -3,8 +3,32 @@
 // - 将服务端事件单向投影至 useSessionStore、useThreadLiveStore、useReceiptStore、useSidebarStore 与 streamPacerExternalStore；
 // - 完整守住 5s 已读抑制、优先事项回声抑制、OPT-017 手动未读保护、队列单调版本门控与原生证据解锁 pending 回执语义。
 
+import { replaceApprovalRequests } from "../../protocol/approval-state";
+import { setPendingPassiveReadThreadId } from "../../protocol/conversation/event-sync";
+import { completedItem } from "../../protocol/conversation/history-state";
+import { applyAgyAskQuestionDedupe } from "../../protocol/conversation/live-ingest";
 import { acceptedSendItem } from "../../protocol/conversation/pending-state";
-import { visibleQueueMessageKey } from "../../protocol/conversation/session-model";
+import { applySideIdleReleasedToThread, applyThreadSettingsUpdate, visibleQueueMessageKey } from "../../protocol/conversation/session-model";
+import { mergeItemProjection } from "../../protocol/conversation/transcript-events";
+import {
+  clearCompletedLocalEditReverts,
+  consumeLocalEditRevertEcho,
+  editingMessage,
+  isLocalMessageEditInFlight,
+  isMessageEditApplied,
+  markMessageEditApplied,
+  noteLocalEditReverted,
+  setEditingMessage,
+  settleLocalEditRevertAfterApply,
+} from "../../protocol/messages/message-edit";
+import { reconcileConfirmedInputOrder } from "../../protocol/queue/sent-display";
+import { antigravityThreadId, claudeThreadId } from "../../protocol/session/capabilities";
+import { stream as protocolStream } from "../../protocol/session/connection-state";
+import { subscribePageLifecycleResume } from "../../protocol/session/page-lifecycle";
+import { currentThreadDisplay, threadDisplayKey, threadDisplays } from "../../protocol/session/thread-cache";
+import { rememberBackgroundThreadDisplay, rememberThreadDisplay } from "../../protocol/session/thread-display";
+import { notifyThreadDisplayCacheRevision } from "./conversationController";
+import { normalizeTurnOutcome } from "../../protocol/sidebar/list-state";
 import {
   MAIN_RECEIPT_OWNER_KEY,
   type RawProtocolRequest,
@@ -17,6 +41,7 @@ import { type SidebarProjectGroup, type SidebarState, type SidebarThreadSummary,
 import { type SidebarStoreHook, type UnreadBadgeSnapshotInput, useSidebarStore } from "../../stores/sidebarStore";
 import { type StreamPacerExternalStore, bindHostStreamPacer, streamPacerExternalStore } from "../../stores/streamPacerStore";
 import {
+  type AnchoredCompactionEntry,
   type ThreadLiveStoreHook,
   type ThreadQueueEdit,
   type ThreadQueueMessage,
@@ -46,6 +71,7 @@ type TouchedStoreName = "session" | "threadLive" | "receipt" | "sidebar" | "stre
 const RECONNECT_MESSAGE_RE = /^Reconnecting(?:\.{3}|…)?\s+\d+\s*\/\s*\d+$/iu;
 const ACTIVE_STATUS_SET = new Set<string>(["active", "inProgress", "running"]);
 const IDLE_SETTLED_STATUS_SET = new Set<string>(["idle", "completed", "failed", "interrupted"]);
+const VALID_SIDEBAR_STATUS_TYPES = new Set<string>(["active", "inProgress", "running", "idle", "completed", "failed", "interrupted", "waiting", "pending"]);
 const SIDEBAR_REFRESH_METHODS = new Set<string>([
   "thread/started",
   "turn/started",
@@ -75,6 +101,17 @@ export interface EventsBridgeDispatchResult {
   readonly storesTouched: readonly TouchedStoreName[];
 }
 
+// 按 6072e9be6 恢复（LP-0811）：旧位置 assets/harness/ui/icons.js:255-262；
+// 统一判定页面隐藏态（同时检查 document.hidden 与 documentElement[data-page-hidden="true"]），覆盖桌面托盘隐藏与自定义 pageHidden 标记。
+export function isWorkspaceDocumentHidden(doc: Document | null | undefined = typeof document === "undefined" ? null : document): boolean {
+  if (!doc) return false;
+  if (doc.hidden === true) return true;
+  const root = doc.documentElement as (HTMLElement & { readonly dataset?: DOMStringMap }) | null | undefined;
+  if (!root) return false;
+  if (typeof root.getAttribute === "function") return root.getAttribute("data-page-hidden") === "true";
+  return root.dataset?.pageHidden === "true";
+}
+
 export interface WorkspaceEventsBridgeOptions {
   readonly transport?: Pick<RuntimeTransport, "subscribeEvents" | "bindStreamPacer" | "getDeviceId" | "getScope" | "getAuthEpoch"> | null;
   readonly hostStreamPacer?: HostStreamPacerAdapter | null;
@@ -85,22 +122,70 @@ export interface WorkspaceEventsBridgeOptions {
   readonly streamPacerStore?: StreamPacerExternalStore;
   readonly now?: () => number;
   readonly getSelectedThreadId?: () => string | null;
+  // 按 6072e9be6 恢复（LP-0024）：旧位置 assets/harness/features/conversation/events.js & 09-claude-codex-history-models.case.mjs:3470
+  readonly isThreadVisible?: (threadId: string) => boolean;
   readonly isFollowingMessages?: (threadId: string) => boolean;
   readonly isDocumentHidden?: () => boolean;
+  readonly onMarkVisibleThreadRead?: (threadId: string) => void;
+  readonly onSideThreadUnreadChanged?: (threadId: string, unread: boolean, reason: "turn-completed" | "read-state" | "status") => void;
+  // 按 6072e9be6 恢复（LP-0315）：旧位置 assets/harness/features/conversation/history.js:1047-1050 & session-reader.js:2366；
+  // 收到 thread/tokenUsage/updated 后先即时刷新上下文环再执行后续 composer 更新，确保下游异常不阻断用量环刷新。
+  readonly onContextUsageUpdated?: (threadId: string, tokenUsage: unknown) => void;
+  readonly onTokenUsageComposerUpdated?: (threadId: string) => void;
+  // 按 6072e9be6 恢复（LP-0091）：事件投影完成后派发给右侧非主会话面板，按终态与指纹执行轻量重读
+  readonly onSidePaneEvent?: (threadId: string, event: RuntimeServerEvent) => void;
+  readonly onThreadNameUpdated?: (threadId: string, title: string) => void;
+  readonly onSideIdleReleased?: (threadId: string, detail?: { readonly ephemeral: boolean; readonly expired: boolean }) => void;
   readonly resolveOwnerKeysForThread?: (threadId: string) => readonly ReceiptOwnerKey[];
   readonly onUnauthorized?: () => void;
   readonly onScheduleSidebarRefresh?: (reason: string) => void;
   readonly onReaderEvent?: (event: RuntimeServerEvent) => void;
   readonly onWorkspaceChanged?: (watchId?: string) => void;
+  // 按 6072e9be6 恢复（LP-0006）：旧位置 assets/harness/features/conversation/events.js:839 & assets/harness/core/actions.js:253
+  readonly onSkillsChanged?: (params: Readonly<Record<string, unknown>>) => void;
   readonly onSettingsChanged?: (params: Readonly<Record<string, unknown>>) => void;
   readonly onRelatedThreadsChanged?: (parentThreadId: string | null, closedIds: readonly string[], params: Readonly<Record<string, unknown>>) => void;
   readonly onScheduledMessagesChanged?: (threadId: string | null, params: Readonly<Record<string, unknown>>) => void;
   readonly onConversationNaming?: (params: Readonly<Record<string, unknown>>) => void;
-  readonly onThreadDeleted?: (threadId: string) => void;
+  readonly onThreadDeleted?: (threadId: string, context?: { readonly deviceId?: string; readonly thread?: ThreadRecordLike | null }) => void;
   readonly onThreadReverted?: (threadId: string, params: Readonly<Record<string, unknown>>) => void;
+  // 按 6072e9be6 恢复（LP-0626）：旧位置 assets/harness/features/conversation/events.js:569-571
+  readonly onMessageEditProgress?: (threadId: string, stage: string) => void;
+  // 按 6072e9be6 恢复（LP-0286）：旧位置 assets/harness/features/conversation/events.js:576-577,633-634,740-741
+  readonly onAbortIdleMessageEdit?: (threadId: string, options: { readonly reason: string }) => void;
+  // 按 6072e9be6 恢复（LP-0626）：吸收本地历史编辑自己的 remote/threadReverted 回声，防止触发整页清屏
+  readonly shouldAbsorbThreadRevert?: (threadId: string, params: Readonly<Record<string, unknown>>) => boolean;
+  // 按 6072e9be6 恢复（LP-0106）：吸收已确认编辑的晚到回退回声后触发静默补读；cutIndex < 0 退回全量重选；Claude Frame 2 恢复追随态并唤醒回执核对
+  readonly onAbsorbedThreadRevertReload?: (threadId: string) => void;
+  readonly onForceSelectThread?: (threadId: string, params?: Readonly<Record<string, unknown>>) => void;
+  readonly onFollowMessagesChange?: (threadId: string, follow: boolean) => void;
+  readonly onWakeEditReceipt?: (threadId: string, clientMessageId: string) => void;
   readonly onReconnectRefresh?: () => void;
   readonly onResyncAll?: () => void;
   readonly onResyncThread?: (threadId: string) => void;
+  // 按 6072e9be6 恢复（LP-0255）：旧位置 assets/harness/features/conversation/events.js:230-260
+  readonly onAnchoredCompaction?: (payload: {
+    readonly threadId: string;
+    readonly applied: boolean;
+    readonly entries: readonly unknown[];
+    readonly startedEntries: readonly { readonly turnId: string; readonly item: ThreadTurnItem }[];
+  }) => void;
+  readonly onCompactionLifecycle?: (
+    event: { readonly method: string },
+    payload: { readonly threadId: string; readonly turnId?: string | null; readonly item?: ThreadTurnItem; readonly turn?: Readonly<Record<string, unknown>> },
+  ) => void;
+  // 按 6072e9be6 恢复（LP-0454）：旧位置 assets/harness/features/approvals.js:213-264
+  // 用户要求请求出现和处理完成时同步主侧栏与侧边标签，不能仅刷新审批卡片或等待执行状态变化。（LP-0454 按 6072e9be6 恢复）
+  readonly onRequestsChanged?: (
+    threadId: string,
+    requests: readonly RawProtocolRequest[],
+    meta: { readonly method: string; readonly isAntigravity: boolean },
+  ) => void;
+  // 按 6072e9be6 恢复（LP-0148）：旧位置 assets/harness/features/composer/send-state.js:17
+  readonly onLiveTurnActivity?: (threadId: string) => void;
+  // 按 6072e9be6 恢复（LP-0054）：旧位置 assets/harness/features/conversation/live-ingest.js:477 & queue/queue.js:397
+  // 跨 queueEpoch 迟到非权威队列快照触发 needsReload 时，立即补读权威 /api/read/queue。
+  readonly onReloadQueue?: (threadId: string) => void | Promise<unknown>;
   readonly onStreamActivity?: (atMs: number, method: string) => void;
   readonly onConnectionFluctuation?: (reason: string, params: Readonly<Record<string, unknown>>) => boolean | void;
   readonly onDisconnected?: (reason: string, params: Readonly<Record<string, unknown>>) => boolean | void;
@@ -241,13 +326,48 @@ function applyItemDeltaToTurns(
   return { ...currentTurn, items };
 }
 
+// 按 6072e9be6 恢复（LP-0236）：旧位置 assets/harness/features/conversation/live-ingest.js:30-52 & 635；
+// turn/completed 快照同时含同题干原生 ask_question 与 agy-question-reply-* fallback 时，清理同题干 fallback 且不误删不同题目。
+function dedupAgyAskQuestionItemsOnCompleted(items: readonly ThreadTurnItem[]): ThreadTurnItem[] {
+  const agyTitleKey = (entry: ThreadTurnItem): string => {
+    const answers = (entry as Record<string, unknown>).questionAnswers;
+    if (!Array.isArray(answers)) return "[]";
+    return JSON.stringify(answers.map(a => String((a as { question?: unknown } | null)?.question ?? "").trim()).filter(Boolean));
+  };
+  const nativeTitleKeys = new Set<string>(
+    items
+      .filter(entry => {
+        const rec = entry as Record<string, unknown>;
+        return (
+          rec.type === "dynamicToolCall" &&
+          rec.source === "antigravity" &&
+          rec.tool === "ask_question" &&
+          Array.isArray(rec.questionAnswers) &&
+          typeof entry.id === "string" &&
+          !entry.id.startsWith("agy-question-reply-")
+        );
+      })
+      .map(agyTitleKey)
+      .filter(key => key !== "[]"),
+  );
+  if (nativeTitleKeys.size === 0) return [...items];
+  return items.filter(entry => {
+    const rec = entry as Record<string, unknown>;
+    if (typeof entry.id !== "string" || !entry.id.startsWith("agy-question-reply-") || !Array.isArray(rec.questionAnswers)) return true;
+    return !nativeTitleKeys.has(agyTitleKey(entry));
+  });
+}
+
+// 按 6072e9be6 恢复（LP-0301 / LP-0236）：旧位置 assets/harness/features/conversation/live-ingest.js:66-152 & 09-claude-codex-history-models.case.mjs:4687
+// 统一经 mergeItemProjection 合并条目，阻止无 agentThreadId 或迟到 item/started 回退已核对终态，同时允许同 ID item/updated 续跑唤醒；
+// 并经 applyAgyAskQuestionDedupe 对 Antigravity 问答实时事件按题干双向精准去重（原位替换保序、反序忽略迟到 fallback、不误删不同题目）。
 function upsertTurnItem(
   existingTurns: readonly ThreadTurnRecord[],
   turnId: string,
   method: string,
   params: Record<string, unknown>,
   incoming: ThreadTurnItem,
-): ThreadTurnRecord {
+): ThreadTurnRecord | null {
   const currentTurn = getOrCreateTurn(existingTurns, turnId);
   const items = [...currentTurn.items];
   const nextItem: ThreadTurnItem = {
@@ -261,11 +381,39 @@ function upsertTurnItem(
     }),
   };
   let idx = items.findIndex(entry => entry.id === nextItem.id);
-  if (idx < 0 && nextItem.type === "userMessage" && typeof nextItem.clientId === "string") {
-    idx = items.findIndex(entry => entry.remotePendingInput === true && entry.clientId === nextItem.clientId);
+  const nextClientId =
+    typeof nextItem.clientId === "string"
+      ? nextItem.clientId
+      : typeof (nextItem as { readonly clientMessageId?: unknown }).clientMessageId === "string"
+        ? (nextItem as { readonly clientMessageId: string }).clientMessageId
+        : null;
+  if (idx < 0 && nextItem.type === "userMessage" && nextClientId) {
+    // 按 6072e9be6 恢复（LP-0293）：旧位置 assets/harness/features/conversation/live-ingest.js & 17-history-edit-handoff.case.mjs:1871-1891；
+    // 原生 userMessage 到达时同时匹配 remotePendingInput 与 remoteConfirmedInput 占位，按 clientId 无缝去重接替。
+    idx = items.findIndex(
+      entry =>
+        (entry.remotePendingInput === true || entry.remoteConfirmedInput === true) &&
+        (entry.clientId === nextClientId || (entry as { readonly clientMessageId?: unknown }).clientMessageId === nextClientId),
+    );
   }
-  if (idx >= 0) items[idx] = { ...items[idx], ...nextItem };
-  else items.push(nextItem);
+  const previous = idx >= 0 ? items[idx] : null;
+  if (previous && method === "item/started" && completedItem(previous)) return null;
+  const replacingConfirmedPlaceholder = Boolean(
+    previous &&
+      (previous.remotePendingInput === true || previous.remoteConfirmedInput === true) &&
+      nextItem.type === "userMessage" &&
+      nextItem.remotePendingInput !== true &&
+      nextItem.remoteConfirmedInput !== true,
+  );
+  const mergedItem = (replacingConfirmedPlaceholder ? nextItem : previous ? mergeItemProjection(previous, nextItem) : nextItem) as ThreadTurnItem;
+  const agyDedup = applyAgyAskQuestionDedupe(items, mergedItem, idx);
+  if (!agyDedup.skipInsertFallback && !agyDedup.replacedFallbackInPlace) {
+    if (agyDedup.index >= 0) {
+      items[agyDedup.index] = mergedItem;
+    } else {
+      items.push(mergedItem);
+    }
+  }
   return { ...currentTurn, items };
 }
 
@@ -273,6 +421,7 @@ class WorkspaceEventsBridgeImpl {
   private readonly options: WorkspaceEventsBridgeOptions;
   private unsubscribeEvents: (() => void) | null = null;
   private unsubscribePacer: (() => void) | null = null;
+  private unsubscribePageResume: (() => void) | null = null;
   private running = false;
 
   constructor(options: WorkspaceEventsBridgeOptions) {
@@ -296,8 +445,8 @@ class WorkspaceEventsBridgeImpl {
   }
   private now = () => (this.options.now ? this.options.now() : Date.now());
   private getSelectedId = () => this.options.getSelectedThreadId?.() ?? this.sessionStore.getState().selectedThreadId;
-  private isHidden = () =>
-    typeof this.options.isDocumentHidden === "function" ? this.options.isDocumentHidden() : typeof document !== "undefined" && document.hidden === true;
+  private isHidden = () => (typeof this.options.isDocumentHidden === "function" ? this.options.isDocumentHidden() : isWorkspaceDocumentHidden());
+  private isVisibleThread = (threadId: string, selectedId: string | null) => threadId === selectedId || this.options.isThreadVisible?.(threadId) === true;
 
   private resolveOwners(threadId: string): readonly ReceiptOwnerKey[] {
     if (typeof this.options.resolveOwnerKeysForThread === "function") return this.options.resolveOwnerKeysForThread(threadId);
@@ -315,7 +464,7 @@ class WorkspaceEventsBridgeImpl {
       if (!pending || pending.threadId !== threadId) continue;
       if (
         items.some(item => itemMatchesClientId(item, pending.clientMessageId)) ||
-        (queued?.some(msg => queueMessageClientId(msg) === pending.clientMessageId) ?? false)
+        (pending.action !== "editMessage" && (queued?.some(msg => queueMessageClientId(msg) === pending.clientMessageId) ?? false))
       ) {
         if (this.receiptStore.getState().clearPending(ownerKey, pending.clientMessageId)) resolved = true;
       }
@@ -341,7 +490,9 @@ class WorkspaceEventsBridgeImpl {
   ): readonly ThreadQueueMessage[] | undefined {
     const queuedMessages = Array.isArray(source.queuedMessages) ? (source.queuedMessages as ThreadQueueMessage[]) : defaultEmpty ? [] : undefined;
     const queuedEdits = Array.isArray(source.queuedEdits) ? (source.queuedEdits as ThreadQueueEdit[]) : defaultEmpty ? [] : undefined;
-    this.threadLiveStore.getState().ingestQueueSnapshot(threadId, {
+    // 按 6072e9be6 恢复（LP-0054）：旧位置 assets/harness/features/conversation/live-ingest.js:291,477 & queue/queue.js:397
+    // 严格遵守 ingestQueueSnapshot 版本门控裁决：needsReload 或 queueSyncPending 时立即触发权威重读；被拒绝快照绝不覆盖侧栏队列态。
+    const outcome = this.threadLiveStore.getState().ingestQueueSnapshot(threadId, {
       queuedMessages,
       queuedEdits,
       queueEpoch: asString(source.queueEpoch) ?? null,
@@ -349,7 +500,46 @@ class WorkspaceEventsBridgeImpl {
       authoritative: false,
       updatedAt: this.now(),
     });
+    if (outcome.decision === "needsReload" || source.queueSyncPending === true) {
+      touched.add("threadLive");
+      void Promise.resolve(this.options.onReloadQueue?.(threadId)).catch(() => {});
+    }
+    if (outcome.decision !== "apply") {
+      return undefined;
+    }
     touched.add("threadLive");
+    // 按 6072e9be6 恢复（LP-0080）：旧位置 assets/harness/features/sidebar/list-state.js:591-612（applySidebarThreadQueue）
+    // 队列变更时同步更新主会话 hasActiveQueue 及所属父会话 sideThreadAttention.activeQueue，配合 3s 防抖实现排队保位。
+    if (Array.isArray(queuedMessages)) {
+      const { hasActiveQueue, parentThreadId, parentHasActiveQueue } = this.sidebarStore.getState().syncSideActiveQueue(threadId, {
+        queuedMessages,
+        queuePaused: source.queuePaused === true,
+      });
+      if (
+        patchSidebarSummary(this.sessionStore, this.sidebarStore, threadId, item => {
+          const prev = (item as SidebarThreadSummary & { readonly hasActiveQueue?: boolean }).hasActiveQueue === true;
+          if (prev === hasActiveQueue) return null;
+          return { ...item, hasActiveQueue } as SidebarThreadSummary;
+        })
+      ) {
+        addTouched(touched, "session", "sidebar");
+      }
+      if (parentThreadId) {
+        if (
+          patchSidebarSummary(this.sessionStore, this.sidebarStore, parentThreadId, item => {
+            const extended = item as SidebarThreadSummary & { readonly sideThreadAttention?: Readonly<Record<string, unknown>> | null };
+            const prev = extended.sideThreadAttention?.activeQueue === true;
+            if (prev === parentHasActiveQueue) return null;
+            return {
+              ...item,
+              sideThreadAttention: { ...(extended.sideThreadAttention ?? {}), activeQueue: parentHasActiveQueue },
+            } as SidebarThreadSummary;
+          })
+        ) {
+          addTouched(touched, "session", "sidebar");
+        }
+      }
+    }
     return queuedMessages;
   }
 
@@ -361,7 +551,17 @@ class WorkspaceEventsBridgeImpl {
 
   private handleGlobalEvent(method: string, params: Record<string, unknown>, touched: Set<TouchedStoreName>): EventsBridgeDispatchResult | null {
     if (method === "workspace/changed") {
-      this.options.onWorkspaceChanged?.(asOptionalString(params.watchId));
+      // 按 6072e9be6 恢复（LP-0251）：旧位置 assets/harness/features/conversation/events.js:271-274
+      // 仅当携带有效字符串 watchId 时通知工作区变更，无监听身份的通知不得触发全部工作区页面读取。
+      const watchId = asOptionalString(params.watchId);
+      if (watchId) {
+        this.options.onWorkspaceChanged?.(watchId);
+      }
+      return this.result(method, null, touched);
+    }
+    if (method === "skills/changed") {
+      // 按 6072e9be6 恢复（LP-0006）：服务端推送 Skill 目录变更时刷新当前实例/项目的 Skill 补全目录。
+      this.options.onSkillsChanged?.(params);
       return this.result(method, null, touched);
     }
     if (method === "remote/settingsChanged") {
@@ -395,6 +595,9 @@ class WorkspaceEventsBridgeImpl {
         this.options.onUnauthorized?.();
         return this.result(method, null, touched);
       } else if (available) {
+        // 按 6072e9be6 恢复（LP-0106）：旧位置 assets/harness/features/conversation/events.js:387
+        // SSE 重连后立即失效未消费的一次性本地编辑回声凭证，绝不误吞重连后的外部真实回退。
+        clearCompletedLocalEditReverts();
         this.options.onStreamActivity?.(this.now(), method);
         // 若连接生命周期编排层接管重连（由 protocol/session/lifecycle 决定增量游标续接或全量补读），不盲目标脏引起整页闪烁。
         if (this.options.onReconnected?.(params) === true) {
@@ -417,6 +620,42 @@ class WorkspaceEventsBridgeImpl {
     }
     if (method === "remote/resync") {
       const tid = asText(params.threadId);
+      // 按 6072e9be6 恢复（LP-0106）：旧位置 assets/harness/features/conversation/events.js:395
+      clearCompletedLocalEditReverts(tid || null);
+      if (tid && params.reason === "antigravity_checkpoint" && Array.isArray(params.transcriptUpdates)) {
+        // 按 6072e9be6 恢复（LP-0255）：旧位置 assets/harness/features/conversation/events.js:230-260,403-406
+        // 正文压缩小事件按锚点原位合并，无关线程忽略，缺轮次或缺锚点不改正文并标脏通知订阅面板补拉；自动完成不影响执行锁。
+        const selectedId = this.getSelectedId();
+        const existingSlice = this.threadLiveStore.getState().byThreadId[tid];
+        if (!existingSlice && tid !== selectedId) {
+          return this.result(method, tid, touched, false, true);
+        }
+        const entries = params.transcriptUpdates as readonly AnchoredCompactionEntry[];
+        const appliedResult = this.threadLiveStore.getState().applyAnchoredCompactions(tid, entries);
+        if (appliedResult.applied) {
+          touched.add("threadLive");
+          for (const { turnId, item } of appliedResult.startedEntries) {
+            this.options.onCompactionLifecycle?.({ method: "item/started" }, { threadId: tid, turnId, item });
+          }
+          this.options.onAnchoredCompaction?.({
+            threadId: tid,
+            applied: true,
+            entries,
+            startedEntries: appliedResult.startedEntries,
+          });
+          return this.result(method, tid, touched, false);
+        }
+        this.threadLiveStore.getState().markThreadStale(tid);
+        touched.add("threadLive");
+        if (this.options.onAnchoredCompaction) {
+          this.options.onAnchoredCompaction({ threadId: tid, applied: false, entries, startedEntries: [] });
+        } else {
+          this.options.onResyncThread?.(tid);
+        }
+        const shouldRefreshSidebar = tid === selectedId;
+        if (shouldRefreshSidebar) this.options.onScheduleSidebarRefresh?.(method);
+        return this.result(method, tid, touched, shouldRefreshSidebar);
+      }
       if (tid) this.streamPacerStore.clearThreadPacerEntries(tid);
       else this.streamPacerStore.clearAllPacerEntries();
       addTouched(touched, "streamPacer", "threadLive");
@@ -441,33 +680,100 @@ class WorkspaceEventsBridgeImpl {
     touched: Set<TouchedStoreName>,
   ): EventsBridgeDispatchResult | null {
     if (method === "remote/relatedThreadsChanged") {
+      // 按 6072e9be6 恢复（LP-0555）：旧位置 assets/harness/features/conversation/conversation-pane.js:2707-2716
+      const parentId = threadId ?? asText(params.parentThreadId);
       const closedIds = asArray(params.closedThreadIds).filter((id): id is string => typeof id === "string");
-      this.options.onRelatedThreadsChanged?.(threadId, closedIds, params);
+      this.options.onRelatedThreadsChanged?.(parentId, closedIds, params);
       this.options.onScheduleSidebarRefresh?.(method);
-      return this.result(method, threadId, touched, true);
+      return this.result(method, parentId, touched, true);
     }
     if (method === "thread/deleted" && threadId) {
+      // 按 6072e9be6 恢复（LP-0018）：移除实时切片前保留线程快照（含侧边父会话关系），供删除收尾判定手机/Android 侧边退回父会话。
+      const previousThread = this.threadLiveStore.getState().byThreadId[threadId]?.thread ?? null;
+      const deviceId = this.options.transport?.getDeviceId?.() ?? this.sessionStore.getState().deviceId ?? undefined;
       this.clearThreadLiveRuntime(threadId, touched);
       this.receiptStore.getState().removeOwner(sideReceiptOwnerKey(threadId));
       this.receiptStore.getState().removeConfirmedMessages(MAIN_RECEIPT_OWNER_KEY, [threadId]);
       this.sidebarStore.getState().resolveDeletionOutcome(threadId, { ok: true, deleted: true, threadId, receiptState: "completed" });
       touched.add("sidebar");
-      this.options.onThreadDeleted?.(threadId);
+      this.options.onThreadDeleted?.(threadId, { deviceId, thread: previousThread });
       this.options.onScheduleSidebarRefresh?.(method);
       return this.result(method, threadId, touched, true);
     }
     if (threadId && this.sidebarStore.getState().isThreadDeleted(threadId)) return this.result(method, threadId, touched, false, true);
     if (method === "claude/history/updated" && threadId) return this.handleClaudeHistory(threadId, params, touched);
     if (method === "remote/requestsChanged" || method === "serverRequest/resolved" || method === "remote/asyncQuestionsChanged") {
-      if (threadId) this.applyProtocolRequestsEvent(method, threadId, params, touched);
-      this.options.onScheduleSidebarRefresh?.(method);
-      return this.result(method, threadId, touched, true);
+      const changed = threadId ? this.applyProtocolRequestsEvent(method, threadId, params, touched) : false;
+      // 按 6072e9be6 恢复（LP-0238）：旧位置 assets/harness/features/approvals.js & 13-context-menu-live-store.case.mjs:654
+      // 仅当待处理审批/提问内容或归属真实变化时才调度侧栏刷新，避免无审批或重复事件触发冗余侧栏重绘。
+      if (changed) this.options.onScheduleSidebarRefresh?.(method);
+      return this.result(method, threadId, touched, changed);
     }
     if (method === "thread/queue/changed") {
-      if (threadId && this.resolvePendingIfMatched(threadId, [], this.ingestQueue(threadId, params, true, touched))) touched.add("receipt");
+      if (threadId) {
+        const ingestedQueue = this.ingestQueue(threadId, params, true, touched);
+        if (this.resolvePendingIfMatched(threadId, [], ingestedQueue)) touched.add("receipt");
+        // 按 6072e9be6 恢复（LP-0068）：旧位置 assets/harness/features/session/thread-display.js:130-156；
+        // 同步前后台会话队列展示缓存，查看侧边期间后台父会话更新队列后返回即可立即展示。
+        const selectedId = this.sessionStore.getState().selectedThreadId ?? null;
+        if (threadId === selectedId && Array.isArray(params.queuedMessages)) {
+          rememberThreadDisplay({ id: threadId, queuedMessages: params.queuedMessages });
+        } else if (Array.isArray(params.queuedMessages) && threadDisplays.has(threadDisplayKey(threadId))) {
+          rememberBackgroundThreadDisplay({ method: "thread/queue/changed" }, { ...params, threadId });
+          const afterBg = threadDisplays.get(threadDisplayKey(threadId)) as { readonly queuedMessages?: unknown } | undefined;
+          if (afterBg && afterBg.queuedMessages !== params.queuedMessages) {
+            rememberThreadDisplay({ id: threadId, queuedMessages: params.queuedMessages });
+          }
+        }
+        notifyThreadDisplayCacheRevision();
+      }
+      return this.result(method, threadId, touched);
+    }
+    if ((method === "thread/goal/updated" || method === "thread/goal/cleared") && threadId) {
+      // 按 6072e9be6 恢复（LP-0068）：旧位置 assets/harness/features/session/thread-display.js:130-156 & 08-reconnect-side-drafts.case.mjs:5431-5460；
+      // 同步目标实时更新至 liveStore（已加载会话）与前后台展示缓存，查看侧边期间父会话目标变化切回即生效。
+      const nextGoal = method === "thread/goal/cleared" ? null : (params.goal ?? null);
+      const selectedId = this.sessionStore.getState().selectedThreadId ?? null;
+      if (threadId === selectedId || this.threadLiveStore.getState().byThreadId[threadId]?.thread) {
+        if (this.threadLiveStore.getState().ingestThreadMeta(threadId, { goal: nextGoal, updatedAt: this.now() })) {
+          touched.add("threadLive");
+        }
+      }
+      if (threadId === selectedId) {
+        rememberThreadDisplay({ id: threadId, goal: nextGoal });
+      } else if (threadDisplays.has(threadDisplayKey(threadId))) {
+        rememberBackgroundThreadDisplay({ method }, { ...params, threadId, goal: nextGoal });
+        const afterBg = threadDisplays.get(threadDisplayKey(threadId)) as { readonly goal?: unknown } | undefined;
+        if (afterBg && afterBg.goal !== nextGoal) {
+          rememberThreadDisplay({ id: threadId, goal: nextGoal });
+        }
+      }
+      notifyThreadDisplayCacheRevision();
+      return this.result(method, threadId, touched);
+    }
+    if (method === "thread/editProgress" && threadId) {
+      // 按 6072e9be6 恢复（LP-0626）：旧位置 assets/harness/features/conversation/events.js:569-571
+      this.options.onMessageEditProgress?.(threadId, asString(params.stage) ?? "");
       return this.result(method, threadId, touched);
     }
     if (method === "remote/threadReverted" && threadId) {
+      const activeEdit = this.findInFlightEditForThread(threadId);
+      const localEditInFlight = activeEdit !== null || isLocalMessageEditInFlight(threadId);
+      if (localEditInFlight && editingMessage?.threadId === threadId) {
+        editingMessage.reverted = true;
+      }
+      const echo = consumeLocalEditRevertEcho(threadId, {
+        inFlight: localEditInFlight,
+        clientUserMessageId: activeEdit?.clientMessageId ?? null,
+      });
+      if (echo?.matched || this.options.shouldAbsorbThreadRevert?.(threadId, params) === true) {
+        // 按 6072e9be6 恢复（LP-0106）：旧位置 assets/harness/features/conversation/history.js:1207-1211
+        // 本次本地编辑的 remote/threadReverted 回声晚于确认到达时，一次性消费凭证不触发清屏，仅静默补读保持元数据对齐。
+        if (echo?.matched && !echo.inFlight) {
+          (this.options.onAbsorbedThreadRevertReload ?? this.options.onResyncThread)?.(threadId);
+        }
+        return this.result(method, threadId, touched);
+      }
       this.clearThreadLiveRuntime(threadId, touched);
       for (const ownerKey of this.resolveOwners(threadId)) {
         this.receiptStore.getState().clearPending(ownerKey);
@@ -479,31 +785,187 @@ class WorkspaceEventsBridgeImpl {
     return null;
   }
 
-  private applyProtocolRequestsEvent(method: string, threadId: string, params: Record<string, unknown>, touched: Set<TouchedStoreName>): void {
+  private applyProtocolRequestsEvent(method: string, threadId: string, params: Record<string, unknown>, touched: Set<TouchedStoreName>): boolean {
     const authEpoch = this.options.transport?.getAuthEpoch?.();
     const store = this.receiptStore.getState();
-    for (const ownerKey of this.resolveOwners(threadId)) {
-      if (method === "serverRequest/resolved" && params.requestId !== undefined) {
-        if (store.resolveRequest(ownerKey, params.requestId as string | number)) touched.add("receipt");
-      } else if (Array.isArray(params.requests)) {
+    let changed = false;
+
+    if (method === "serverRequest/resolved" && params.requestId !== undefined) {
+      const requestId = params.requestId as string | number;
+      // 按 6072e9be6 恢复（LP-0227）：旧位置 assets/harness/features/approval-requests.js:164-195
+      // 未打开线程（resolveOwners 为空、requests===null）同样零崩溃记录 completedIds 并递增 generation，同时同步清理已挂载 owner。
+      if (store.recordResolvedRequest(threadId, requestId, authEpoch)) {
+        touched.add("receipt");
+        changed = true;
+      }
+      for (const ownerKey of this.resolveOwners(threadId)) {
+        if (store.resolveRequest(ownerKey, requestId, { threadId, authEpoch })) {
+          touched.add("receipt");
+        }
+      }
+    } else if (Array.isArray(params.requests)) {
+      const partition = method === "remote/asyncQuestionsChanged" ? ("async" as const) : ("blocking" as const);
+      for (const ownerKey of this.resolveOwners(threadId)) {
         if (
           store.ingestProtocolRequests(ownerKey, params.requests as RawProtocolRequest[], {
-            partition: method === "remote/asyncQuestionsChanged" ? "async" : "blocking",
+            partition,
             threadId,
             requestsEpoch: asString(params.requestsEpoch) ?? null,
             requestsRevision: asOptionalNumber(params.requestsRevision) ?? null,
             authEpoch,
           })
-        )
+        ) {
           touched.add("receipt");
+          changed = true;
+        }
       }
     }
+
+    const applyRequestsToTarget = (prevRequests: readonly RawProtocolRequest[] | undefined): readonly RawProtocolRequest[] | null => {
+      const current = Array.isArray(prevRequests) ? [...prevRequests] : [];
+      let next: RawProtocolRequest[];
+      if (method === "serverRequest/resolved" && params.requestId !== undefined) {
+        const targetId = String(params.requestId).trim();
+        next = current.filter(req => String(req?.id ?? "").trim() !== targetId);
+      } else if (Array.isArray(params.requests)) {
+        const holder = { requests: current };
+        const partition = method === "remote/asyncQuestionsChanged" ? "async" : "blocking";
+        replaceApprovalRequests(holder, params.requests as RawProtocolRequest[], partition);
+        next = holder.requests as RawProtocolRequest[];
+      } else {
+        return null;
+      }
+      const prevSig = JSON.stringify(current.map(r => [r?.id, r?.method]));
+      const nextSig = JSON.stringify(next.map(r => [r?.id, r?.method]));
+      return prevSig === nextSig ? null : next;
+    };
+
+    // 同步更新 liveStore 已加载线程的 thread.requests，保证主/侧面板读取一致
+    let latestRequests: readonly RawProtocolRequest[] | null = null;
+    const liveSlice = this.threadLiveStore.getState().byThreadId[threadId];
+    if (liveSlice?.thread) {
+      const nextLiveReqs = applyRequestsToTarget((liveSlice.thread as { readonly requests?: readonly RawProtocolRequest[] }).requests);
+      if (nextLiveReqs) {
+        latestRequests = nextLiveReqs;
+        this.threadLiveStore.getState().ingestThreadMeta(threadId, { requests: nextLiveReqs, updatedAt: this.now() });
+        touched.add("threadLive");
+        changed = true;
+      }
+    }
+
+    // 用户要求未打开的主会话同样提醒；更新同一授权下最近、置顶和项目中的同一会话，不新增角标计数。（LP-0233 按 6072e9be6 恢复：旧位置 assets/harness/features/approval-requests.js:36-44）
+    const sidebarUpdated = patchSidebarSummary(this.sessionStore, this.sidebarStore, threadId, item => {
+      const extended = item as SidebarThreadSummary & {
+        readonly requests?: readonly RawProtocolRequest[];
+        readonly priority?: Readonly<Record<string, unknown>> | null;
+      };
+      const nextReqs = applyRequestsToTarget(extended.requests);
+      if (!nextReqs) return null;
+      if (latestRequests === null) latestRequests = nextReqs;
+      const prevPriority = extended.priority && typeof extended.priority === "object" ? extended.priority : null;
+      let nextPriority = prevPriority;
+      if (nextReqs.length === 0 && prevPriority?.attentionState === "waiting") {
+        nextPriority = {
+          ...prevPriority,
+          attentionState: prevPriority.active === true ? "active" : item.hasUnreadTurn === true ? "unread" : "idle",
+        };
+      } else if (prevPriority && Object.hasOwn(prevPriority, "attentionState")) {
+        const { attentionState: _staleAttention, ...restPriority } = prevPriority;
+        nextPriority = restPriority;
+      }
+      return {
+        ...item,
+        requests: nextReqs,
+        ...(nextPriority !== prevPriority ? { priority: nextPriority } : {}),
+      } as SidebarThreadSummary;
+    });
+    if (sidebarUpdated) {
+      addTouched(touched, "session", "sidebar");
+      changed = true;
+    }
+
+    if (changed) {
+      const fallbackRequests =
+        latestRequests ??
+        (Array.isArray(params.requests)
+          ? (params.requests as RawProtocolRequest[])
+          : ((this.threadLiveStore.getState().byThreadId[threadId]?.thread as { readonly requests?: readonly RawProtocolRequest[] } | undefined)?.requests ??
+            []));
+      const threadBackend = this.threadLiveStore.getState().byThreadId[threadId]?.thread?.backend;
+      const isAntigravity = threadBackend === "antigravity" || Boolean(antigravityThreadId(threadId)) || threadId.startsWith("antigravity-");
+      this.options.onRequestsChanged?.(threadId, fallbackRequests, { method, isAntigravity });
+    }
+
+    return changed;
+  }
+
+  private findInFlightEditForThread(threadId: string): {
+    readonly ownerKey: ReceiptOwnerKey | null;
+    readonly clientMessageId: string | null;
+    readonly turnId: string | null;
+    readonly messageId: string | null;
+    readonly hasReceipt: boolean;
+  } | null {
+    for (const ownerKey of this.resolveOwners(threadId)) {
+      const pending = this.receiptStore.getState().owners[ownerKey]?.pending;
+      if (pending && pending.action === "editMessage" && pending.threadId === threadId) {
+        const clientMessageId = pending.clientMessageId || pending.editPayload?.clientUserMessageId || null;
+        const turnId = pending.editPayload?.turnId || (editingMessage?.threadId === threadId ? editingMessage.turnId : null) || null;
+        const messageId = pending.editPayload?.messageId || (editingMessage?.threadId === threadId ? editingMessage.messageId : null) || null;
+        return { ownerKey, clientMessageId, turnId, messageId, hasReceipt: true };
+      }
+    }
+    if (editingMessage?.threadId === threadId && (editingMessage.submitting || isLocalMessageEditInFlight(threadId))) {
+      return {
+        ownerKey: null,
+        clientMessageId: typeof editingMessage.clientUserMessageId === "string" ? editingMessage.clientUserMessageId : null,
+        turnId: typeof editingMessage.turnId === "string" ? editingMessage.turnId : null,
+        messageId: typeof editingMessage.messageId === "string" ? editingMessage.messageId : null,
+        hasReceipt: false,
+      };
+    }
+    return null;
   }
 
   private handleClaudeHistory(threadId: string, params: Record<string, unknown>, touched: Set<TouchedStoreName>): EventsBridgeDispatchResult {
     const threadObj = asRecord(params.thread);
     const turns = asArray<ThreadTurnRecord>(params.turns);
     const turnIds = Array.isArray(params.turnIds) ? params.turnIds.filter((id): id is string => typeof id === "string" && id.length > 0) : undefined;
+    // 用户要求（2026-12-03）：Claude 权威快照已携带本次编辑确认的新消息时，立即在同一帧内原位退出编辑态、清理旧分支并接替正文：
+    // 1) 未带回本次编辑确认的新消息时，暂不写入 liveStore 或刷新主面板，保住行内编辑框与分阶段进度；
+    // 2) 带回确认新消息时，先退出编辑态并在共享 liveStore 上裁剪旧分支，再经单源路径合并与同帧渲染。（LP-0106 按 6072e9be6 恢复）
+    const activeEdit = !params.preview ? this.findInFlightEditForThread(threadId) : null;
+    let confirmedClaudeEditHandoff: { readonly editedTurnId: string | null; readonly clientMessageId: string } | null = null;
+    if (activeEdit) {
+      const confirmedEditTurn = activeEdit.clientMessageId
+        ? (turns.find(turn => Boolean(acceptedSendItem(turn?.items || [], activeEdit.clientMessageId))) ?? null)
+        : null;
+      if (!confirmedEditTurn) {
+        if (activeEdit.turnId) {
+          const snapshotIds = turnIds ?? turns.map(t => t?.id).filter((id): id is string => typeof id === "string" && id.length > 0);
+          if (!snapshotIds.includes(activeEdit.turnId)) {
+            if (editingMessage?.threadId === threadId) editingMessage.reverted = true;
+            noteLocalEditReverted(threadId, activeEdit.clientMessageId);
+          }
+        }
+        this.options.onScheduleSidebarRefresh?.("claude/history/updated");
+        return this.result("claude/history/updated", threadId, touched, true);
+      }
+      if (editingMessage?.threadId === threadId) setEditingMessage(null);
+      if (activeEdit.clientMessageId) {
+        markMessageEditApplied(threadId, activeEdit.clientMessageId);
+        settleLocalEditRevertAfterApply(threadId, activeEdit.clientMessageId);
+        confirmedClaudeEditHandoff = { editedTurnId: activeEdit.turnId, clientMessageId: activeEdit.clientMessageId };
+      }
+      this.options.onFollowMessagesChange?.(threadId, true);
+      if (activeEdit.ownerKey && activeEdit.clientMessageId) {
+        this.receiptStore.getState().clearPending(activeEdit.ownerKey, activeEdit.clientMessageId);
+        touched.add("receipt");
+      }
+      if (activeEdit.hasReceipt && activeEdit.clientMessageId) {
+        this.options.onWakeEditReceipt?.(threadId, activeEdit.clientMessageId);
+      }
+    }
     if (!params.preview && threadObj.id === threadId) {
       const { queuedMessages, queuedEdits, queueEpoch, queueRevision, ...meta } = threadObj;
       const nowMs = this.now();
@@ -553,24 +1015,184 @@ class WorkspaceEventsBridgeImpl {
         }
       }
     }
-    if (turns.length > 0) {
-      if (
-        this.threadLiveStore
-          .getState()
-          .ingestTurnsPatch(threadId, { mode: "upsert", turns, ...(turnIds ? { order: turnIds } : {}), fromLiveTail: true, updatedAt: this.now() })
-      ) {
-        touched.add("threadLive");
+    const isMetadataOnly = params.metadataOnly === true;
+    const existingSlice = this.threadLiveStore.getState().byThreadId[threadId];
+    const isDetached = existingSlice?.windowMode === "detached";
+    let turnsToApply: readonly ThreadTurnRecord[] = turns;
+    let previewTouchItems: string[] | undefined;
+    if (params.preview === true) {
+      // 用户要求 Claude 正文稳定：终端预览只能更新当前临时气泡，不能用其附带的旧快照覆盖正式消息。（LP-0040 按 6072e9be6 恢复）
+      const currentTurnsById = new Map((existingSlice?.turns ?? []).map(t => [t.id, t]));
+      const acceptedPreviewTurns: ThreadTurnRecord[] = [];
+      const touchedPreviewItemKeys: string[] = [];
+      for (const value of turns) {
+        const current = value?.id ? currentTurnsById.get(value.id) : undefined;
+        const basis = typeof value?._nativePreviewBasis === "string" ? value._nativePreviewBasis : "";
+        if (
+          !current ||
+          current.status !== "inProgress" ||
+          !/^[0-9a-f]{64}$/i.test(basis) ||
+          current._nativePreviewBasis !== basis ||
+          !current._process ||
+          current._process !== value._process ||
+          current._nativeUserId !== value._nativeUserId
+        ) {
+          continue;
+        }
+        const previewId = `native-live-${String(current._nativeUserId)}`;
+        const preview = (Array.isArray(value.items) ? value.items : []).find(
+          item =>
+            item?.id === previewId &&
+            item.type === "agentMessage" &&
+            item._nativePreview === true &&
+            typeof item.text === "string" &&
+            item.text.trim().length > 0,
+        );
+        if (!preview) continue;
+        // 与前台 events.js 保持一致的单调前缀校验，防止乱序短预览覆盖较长实时预览。
+        const previous = current.items.find(item => item.id === previewId && item._nativePreview === true);
+        if (previous && typeof previous.text === "string" && typeof preview.text === "string") {
+          const before = previous.text.replace(/\s/gu, "");
+          const after = preview.text.replace(/\s/gu, "");
+          if (before === after || !after.startsWith(before)) continue;
+        }
+        acceptedPreviewTurns.push({
+          ...current,
+          items: [...current.items.filter(item => item.id !== previewId), preview],
+        });
+        touchedPreviewItemKeys.push(`${current.id}:${previewId}`);
+      }
+      turnsToApply = acceptedPreviewTurns;
+      previewTouchItems = touchedPreviewItemKeys;
+    }
+    if (turnsToApply.length > 0 || (isDetached && params.preview === true && !isMetadataOnly)) {
+      if (confirmedClaudeEditHandoff) {
+        const existingTurns = existingSlice?.turns ?? [];
+        const authoritativeIds = new Set(turnIds ?? turnsToApply.map(t => t.id));
+        const cutIndex = confirmedClaudeEditHandoff.editedTurnId ? existingTurns.findIndex(t => t.id === confirmedClaudeEditHandoff.editedTurnId) : -1;
+        const preservedPrefix =
+          cutIndex >= 0
+            ? existingTurns.slice(0, cutIndex).filter(t => !turnsToApply.some(inc => inc.id === t.id))
+            : existingTurns.filter(t => authoritativeIds.has(t.id) && !turnsToApply.some(inc => inc.id === t.id));
+        const orderedIncoming = turnIds
+          ? [...turnsToApply].sort((a, b) => {
+              const ia = turnIds.indexOf(a.id);
+              const ib = turnIds.indexOf(b.id);
+              return (ia < 0 ? Number.MAX_SAFE_INTEGER : ia) - (ib < 0 ? Number.MAX_SAFE_INTEGER : ib);
+            })
+          : [...turnsToApply];
+        const nextTurns = [...preservedPrefix, ...orderedIncoming];
+        const nextOrder = turnIds ?? nextTurns.map(t => t.id);
+        if (
+          this.threadLiveStore.getState().ingestTurnsPatch(threadId, {
+            mode: "replace",
+            turns: nextTurns,
+            order: nextOrder,
+            touchFields: ["$session:claudeOrder"],
+            fromLiveTail: true,
+            metadataOnly: isMetadataOnly,
+            updatedAt: this.now(),
+          })
+        ) {
+          touched.add("threadLive");
+        }
+      } else {
+        // 按 6072e9be6 恢复（LP-0293）：旧位置 17-history-edit-handoff.case.mjs:2015-2050；
+        // Claude 单轮编辑 HTTP 200 先于 Frame 2 完成时，liveStore 中留有 remote-confirmed-turn:* 合成轮；
+        // 后续权威 claude/history/updated 带回同 clientId 原生轮次时，移除被接替的合成轮防止双渲染。
+        const existingTurns = existingSlice?.turns ?? [];
+        const incomingUserClientIds = new Set<string>();
+        if (!params.preview) {
+          for (const turn of turnsToApply) {
+            for (const item of asArray<ThreadTurnItem>(turn.items)) {
+              if (item?.type !== "userMessage") continue;
+              const cid =
+                typeof item.clientId === "string"
+                  ? item.clientId
+                  : typeof (item as { readonly clientMessageId?: unknown }).clientMessageId === "string"
+                    ? (item as { readonly clientMessageId: string }).clientMessageId
+                    : "";
+              if (cid) incomingUserClientIds.add(cid);
+            }
+          }
+        }
+        const hasSupersededSyntheticTurn =
+          !params.preview &&
+          incomingUserClientIds.size > 0 &&
+          existingTurns.some(turn => {
+            if (!turn?.id?.startsWith("remote-confirmed-turn:")) return false;
+            return asArray<ThreadTurnItem>(turn.items).some(item => {
+              const cid =
+                typeof item?.clientId === "string"
+                  ? item.clientId
+                  : typeof (item as { readonly clientMessageId?: unknown } | undefined)?.clientMessageId === "string"
+                    ? (item as { readonly clientMessageId: string }).clientMessageId
+                    : "";
+              return Boolean(cid && incomingUserClientIds.has(cid));
+            });
+          });
+        if (hasSupersededSyntheticTurn) {
+          const incomingById = new Map(turnsToApply.map(t => [t.id, t]));
+          const filteredExisting = existingTurns.filter(turn => {
+            if (!turn?.id?.startsWith("remote-confirmed-turn:")) return !incomingById.has(turn.id);
+            const matched = asArray<ThreadTurnItem>(turn.items).some(item => {
+              const cid =
+                typeof item?.clientId === "string"
+                  ? item.clientId
+                  : typeof (item as { readonly clientMessageId?: unknown } | undefined)?.clientMessageId === "string"
+                    ? (item as { readonly clientMessageId: string }).clientMessageId
+                    : "";
+              return Boolean(cid && incomingUserClientIds.has(cid));
+            });
+            return !matched;
+          });
+          const mergedTurns = [...filteredExisting, ...turnsToApply];
+          const orderedTurns = turnIds
+            ? [...mergedTurns].sort((a, b) => {
+                const ia = turnIds.indexOf(a.id);
+                const ib = turnIds.indexOf(b.id);
+                return (ia < 0 ? Number.MAX_SAFE_INTEGER : ia) - (ib < 0 ? Number.MAX_SAFE_INTEGER : ib);
+              })
+            : mergedTurns;
+          if (
+            this.threadLiveStore.getState().ingestTurnsPatch(threadId, {
+              mode: "replace",
+              turns: orderedTurns,
+              ...(turnIds ? { order: turnIds, touchFields: ["$session:claudeOrder"] } : {}),
+              fromLiveTail: true,
+              metadataOnly: isMetadataOnly,
+              updatedAt: this.now(),
+            })
+          ) {
+            touched.add("threadLive");
+          }
+        } else if (
+          this.threadLiveStore.getState().ingestTurnsPatch(threadId, {
+            mode: "upsert",
+            turns: turnsToApply,
+            ...(!params.preview && turnIds ? { order: turnIds, touchFields: ["$session:claudeOrder"] } : {}),
+            ...(params.preview === true ? { touchTurns: [], touchItems: previewTouchItems } : {}),
+            fromLiveTail: true,
+            metadataOnly: isMetadataOnly,
+            updatedAt: this.now(),
+          })
+        ) {
+          touched.add("threadLive");
+        }
       }
       if (
+        !params.preview &&
+        turnsToApply.length > 0 &&
         this.resolvePendingIfMatched(
           threadId,
-          turns.flatMap(t => asArray<ThreadTurnItem>(t.items)),
+          turnsToApply.flatMap(t => asArray<ThreadTurnItem>(t.items)),
         )
       )
         touched.add("receipt");
     }
     const refresh = !params.preview;
     if (refresh) this.options.onScheduleSidebarRefresh?.("claude/history/updated");
+    if (!params.preview) this.options.onLiveTurnActivity?.(threadId);
     return this.result("claude/history/updated", threadId, touched, refresh);
   }
 
@@ -598,43 +1220,279 @@ class WorkspaceEventsBridgeImpl {
       patchSummary(item => ({ ...item, hasUnreadTurn: true, unread: true }));
     } else if (method === "remote/sidebarChanged" && params.reason === "read" && !ctx.isSuppressedRead) {
       this.sidebarStore.getState().clearManualUnreadHold(targetThreadId, ctx.scope);
-      patchSummary(item => ({ ...item, hasUnreadTurn: false, unread: false }));
+      patchSummary(item => {
+        const extended = item as SidebarThreadSummary & { readonly priority?: Readonly<Record<string, unknown>> | null };
+        const prevPriority = extended.priority && typeof extended.priority === "object" ? extended.priority : null;
+        const nextPriority =
+          prevPriority?.attentionState === "unread" ? { ...prevPriority, attentionState: prevPriority.active === true ? "active" : "idle" } : prevPriority;
+        return { ...item, hasUnreadTurn: false, unread: false, ...(nextPriority !== prevPriority ? { priority: nextPriority } : {}) } as SidebarThreadSummary;
+      });
     } else if ((method === "thread/readState/updated" || method === "thread/readState/changed") && !ctx.suppressHeldRead) {
       const unread = asRecord(params.readState).firstUnread !== null;
-      patchSummary(item => ({ ...item, hasUnreadTurn: unread, unread }));
+      // 按 6072e9be6 恢复（LP-0024 / LP-0035）：其他端已读事件同步更新 liveStore 与外层侧边标签，并同步收敛旧 priority.attentionState。
+      patchMeta({ hasUnreadTurn: unread });
+      patchSummary(item => {
+        const extended = item as SidebarThreadSummary & { readonly priority?: Readonly<Record<string, unknown>> | null };
+        const prevPriority = extended.priority && typeof extended.priority === "object" ? extended.priority : null;
+        const nextPriority =
+          !unread && prevPriority?.attentionState === "unread"
+            ? { ...prevPriority, attentionState: prevPriority.active === true ? "active" : "idle" }
+            : prevPriority;
+        return { ...item, hasUnreadTurn: unread, unread, ...(nextPriority !== prevPriority ? { priority: nextPriority } : {}) } as SidebarThreadSummary;
+      });
+      this.options.onSideThreadUnreadChanged?.(targetThreadId, unread, "read-state");
     } else if (method === "thread/tokenUsage/updated" && Object.hasOwn(params, "tokenUsage")) {
       // 用量事件可以不带 turnId，也可以明确清空；不能等到下一次打开会话才读取。
-      patchMeta({ tokenUsage: params.tokenUsage });
+      // 按 6072e9be6 恢复（LP-0199 / LP-0315）：旧位置 assets/harness/features/conversation/session-reader.js:2367、history.js:1047-1050、thread-display.js:155；
+      // 仅接收 null 或普通对象载荷，拒绝非法原始值与数组；同步更新 liveStore 与前后台展示缓存，并先即时刷新上下文环再通知 composer。
+      const rawUsage = params.tokenUsage;
+      const validUsage = rawUsage === null || (typeof rawUsage === "object" && !Array.isArray(rawUsage));
+      if (!validUsage) return;
+      if (
+        this.threadLiveStore.getState().ingestThreadMeta(targetThreadId, {
+          tokenUsage: rawUsage,
+          bumpTokenUsageVersion: true,
+          updatedAt: this.now(),
+        })
+      ) {
+        touched.add("threadLive");
+      }
+      if (targetThreadId === ctx.selectedId) {
+        const display = currentThreadDisplay();
+        const curThread = this.threadLiveStore.getState().byThreadId[targetThreadId]?.thread;
+        rememberThreadDisplay(
+          { ...(display && display.id === targetThreadId ? display : {}), id: targetThreadId, tokenUsage: rawUsage },
+          { persist: Boolean(curThread || display?.model) },
+        );
+        this.options.onContextUsageUpdated?.(targetThreadId, rawUsage);
+        this.options.onTokenUsageComposerUpdated?.(targetThreadId);
+      } else {
+        rememberBackgroundThreadDisplay({ method: "thread/tokenUsage/updated" }, { threadId: targetThreadId, tokenUsage: rawUsage });
+      }
     } else if (method === "thread/name/updated" && (typeof params.name === "string" || typeof params.title === "string")) {
       const nextTitle = typeof params.name === "string" ? params.name : (params.title as string);
       patchMeta({ title: nextTitle });
       patchSummary(item => ({ ...item, title: nextTitle }));
+      this.options.onThreadNameUpdated?.(targetThreadId, nextTitle);
     } else if (method === "thread/settings/updated") {
+      // 按 6072e9be6 恢复（LP-0578）：旧位置 assets/harness/features/conversation/session-model.js:882-926
+      // 统一经 applyThreadSettingsUpdate 执行 permissionRevision 单调保护、透传 model/reasoningEffort 并联动更新 nativeCapabilities 与 capabilities。
+      const currentThread = this.threadLiveStore.getState().byThreadId[targetThreadId]?.thread ?? { id: targetThreadId };
+      const updated = applyThreadSettingsUpdate(currentThread, params) as Record<string, unknown>;
       patchMeta(
         compactRecord({
-          fastMode: asBoolean(params.fastMode),
-          permissionMode: asString(params.permissionMode),
-          permissionRevision: asOptionalNumber(params.permissionRevision),
+          fastMode: updated.fastMode,
+          permissionMode: updated.permissionMode,
+          permissionRevision: updated.permissionRevision,
+          model: updated.model,
+          reasoningEffort: updated.reasoningEffort,
+          nativeCapabilities: updated.nativeCapabilities,
+          capabilities: updated.capabilities,
         }) as Partial<ThreadRecordLike>,
       );
     } else if (method === "remote/sideIdleReleased") {
-      patchMeta({ sideIdleReleased: true });
+      // 按 6072e9be6 恢复（LP-0162）：旧位置 assets/harness/features/conversation/session-model.js:430 & scripts/conversation-pane-dom.test.mjs:697
+      // 统一经 applySideIdleReleasedToThread 分流：持久侧边（ephemeral === false）保持可写，仅标 notLoaded+stale；临时侧边才切入只读过期终态。
+      const currentThread = this.threadLiveStore.getState().byThreadId[targetThreadId]?.thread ?? { id: targetThreadId };
+      const outcome = applySideIdleReleasedToThread(currentThread, params) as {
+        readonly ephemeral: boolean;
+        readonly expired: boolean;
+      };
+      if (!outcome.expired) {
+        if (
+          this.threadLiveStore.getState().ingestThreadMeta(targetThreadId, {
+            ephemeral: false,
+            status: { type: "notLoaded" },
+            syncState: "stale",
+            updatedAt: this.now(),
+          })
+        ) {
+          touched.add("threadLive");
+        }
+        if (this.threadLiveStore.getState().ingestStatus(targetThreadId, { status: { type: "notLoaded" }, updatedAt: this.now() })) {
+          touched.add("threadLive");
+        }
+      } else {
+        if (
+          this.threadLiveStore.getState().ingestThreadMeta(targetThreadId, {
+            ephemeral: true,
+            sideIdleReleased: true,
+            sideThreadExpired: true,
+            status: { type: "idle" },
+            hasUnreadTurn: false,
+            requests: [],
+            priority: null,
+            passiveActiveTurnId: null,
+            passiveStartedAtMs: null,
+            syncState: "stale",
+            updatedAt: this.now(),
+          })
+        ) {
+          touched.add("threadLive");
+        }
+        if (this.threadLiveStore.getState().ingestStatus(targetThreadId, { status: { type: "idle" }, updatedAt: this.now() })) {
+          touched.add("threadLive");
+        }
+        patchSummary(item => ({ ...item, hasUnreadTurn: false, unread: false }));
+      }
+      this.options.onSideIdleReleased?.(targetThreadId, { ephemeral: outcome.ephemeral, expired: outcome.expired });
     } else if (method === "thread/status/changed") {
+      const currentSlice = this.threadLiveStore.getState().byThreadId[targetThreadId];
+      const isDetached = currentSlice?.windowMode === "detached";
       const unread =
         IDLE_SETTLED_STATUS_SET.has(ctx.statusType) &&
         params.passiveSettled === true &&
-        (targetThreadId !== ctx.selectedId || !(this.options.isFollowingMessages?.(targetThreadId) ?? true) || this.isHidden());
+        (isDetached ||
+          !this.isVisibleThread(targetThreadId, ctx.selectedId) ||
+          !(this.options.isFollowingMessages?.(targetThreadId) ?? true) ||
+          this.isHidden());
       if (this.threadLiveStore.getState().ingestStatus(targetThreadId, { status: (params.status ?? null) as ThreadStatusValue, updatedAt: this.now() }))
         touched.add("threadLive");
+      // 按 6072e9be6 恢复（LP-0292）：旧位置 assets/harness/features/conversation/session-reader.js:2327-2333
+      // 同步被动唤醒 passiveActiveTurnId / passiveStartedAtMs 到 liveStore，并在进入活跃/被动唤醒期撤下历史编辑入口。
+      const hasPassiveField = Object.hasOwn(params, "passiveActiveTurnId");
+      const passiveActiveTurnId = hasPassiveField
+        ? typeof params.passiveActiveTurnId === "string" && params.passiveActiveTurnId
+          ? params.passiveActiveTurnId
+          : null
+        : undefined;
+      const passiveStartedAtMs = hasPassiveField
+        ? typeof params.passiveStartedAtMs === "number" && Number.isFinite(params.passiveStartedAtMs)
+          ? params.passiveStartedAtMs
+          : null
+        : undefined;
+      const enteringActive = ACTIVE_STATUS_SET.has(ctx.statusType) || Boolean(passiveActiveTurnId);
+      if (hasPassiveField || enteringActive) {
+        patchMeta({
+          ...(hasPassiveField ? { passiveActiveTurnId, passiveStartedAtMs } : {}),
+          ...(enteringActive ? { messageEditReady: false, editableMessage: null } : {}),
+        });
+      }
       if (IDLE_SETTLED_STATUS_SET.has(ctx.statusType)) {
         const authEpoch = this.options.transport?.getAuthEpoch?.();
         for (const ownerKey of this.resolveOwners(targetThreadId)) {
           this.receiptStore.getState().setActivity(ownerKey, { busy: false, stopping: false, activeTurnId: null }, authEpoch);
         }
         touched.add("receipt");
+        if (params.passiveSettled === true) {
+          patchMeta({ hasUnreadTurn: unread });
+          // 按 6072e9be6 恢复（LP-0292）：未初始化历史时收到 passiveSettled，登记 pendingPassiveReadThreadId 待历史就绪后补交已读。
+          if (!currentSlice || currentSlice.turns.length === 0) {
+            setPendingPassiveReadThreadId(targetThreadId);
+          }
+          this.options.onSideThreadUnreadChanged?.(targetThreadId, unread, "status");
+        }
       }
-      patchSummary(item => ({ ...item, status: params.status, ...(unread ? { hasUnreadTurn: true, unread: true } : {}) }));
+      // 按 6072e9be6 恢复（LP-0239）：旧位置 assets/harness/features/sidebar/list-state.js:508-538（applySidebarThreadStatus）
+      // 去掉旧 priority.attentionState，由 shellModel::resolveSessionStatus 结合 status.activeFlags、requests、active、lastTurnOutcome 重新投影，
+      // 保护 Codex waitingOnApproval/waitingOnUserInput 不被硬写成 active，并允许 AGY 被动唤醒隐藏红三角、回 idle 按 lastTurnOutcome 恢复错误态。
+      if (VALID_SIDEBAR_STATUS_TYPES.has(ctx.statusType)) {
+        const isActive = ACTIVE_STATUS_SET.has(ctx.statusType);
+        patchSummary(item => {
+          const extended = item as SidebarThreadSummary & { readonly priority?: Readonly<Record<string, unknown>> | null };
+          const prevPriority = extended.priority && typeof extended.priority === "object" ? extended.priority : {};
+          const { attentionState: _staleAttention, ...restPriority } = prevPriority;
+          return {
+            ...item,
+            status: params.status,
+            ...(unread ? { hasUnreadTurn: true, unread: true } : {}),
+            priority: {
+              ...restPriority,
+              status: params.status,
+              active: isActive,
+            },
+          } as SidebarThreadSummary;
+        });
+      }
     }
+  }
+
+  private applySidebarOutcomeProjection(threadId: string, turn: Record<string, unknown>, unread: boolean, touched: Set<TouchedStoreName>): void {
+    // 按 6072e9be6 恢复（LP-0734）：旧位置 assets/harness/features/sidebar/list-state.js:432-460（applySidebarThreadOutcome）
+    // 经 normalizeTurnOutcome 即时区分执行失败/触发流量限制/中断，并确保展示层只得到一个互斥状态。
+    const next = normalizeTurnOutcome(turn) as {
+      readonly turnId: string | null;
+      readonly status: string;
+      readonly kind: string;
+      readonly error: unknown;
+      readonly completedAtMs?: number;
+    };
+    this.threadLiveStore.getState().ingestThreadMeta(threadId, { lastTurnOutcome: next, updatedAt: this.now() });
+    touched.add("threadLive");
+    const updated = patchSidebarSummary(this.sessionStore, this.sidebarStore, threadId, item => {
+      const extended = item as SidebarThreadSummary & {
+        readonly priority?: Readonly<Record<string, unknown>> | null;
+        readonly lastTurnOutcome?: unknown;
+      };
+      const nextStatus = (turn.status ?? item.status) as ThreadStatusValue;
+      // 用户要求完成事件先结束执行态，再按阅读位置决定未读态；展示层只能得到一个互斥状态，
+      // 避免旧的 priority.active 与本次完成产生的蓝点同时落到同一个会话节点。（LP-0734 按 6072e9be6 恢复）
+      const nextUnread = unread && ["completed", "failed", "interrupted"].includes(next.status) ? true : item.hasUnreadTurn === true;
+      const failed = next.status === "failed" || ["failed", "rateLimit"].includes(next.kind);
+      const prevPriority = extended.priority && typeof extended.priority === "object" ? extended.priority : {};
+      const nextPriority = {
+        ...prevPriority,
+        status: nextStatus,
+        active: false,
+        attentionState: failed ? "error" : nextUnread ? "unread" : "idle",
+      };
+      return {
+        ...item,
+        status: nextStatus,
+        lastTurnOutcome: next,
+        hasUnreadTurn: nextUnread,
+        unread: nextUnread,
+        priority: nextPriority,
+      } as SidebarThreadSummary;
+    });
+    if (updated) addTouched(touched, "session", "sidebar");
+  }
+
+  private applySidebarStartedProjection(threadId: string, turn: Record<string, unknown>, touched: Set<TouchedStoreName>): void {
+    // 按 6072e9be6 恢复（LP-0734）：旧位置 assets/harness/features/sidebar/list-state.js:461-480（applySidebarThreadStarted）
+    const turnId = typeof turn.id === "string" && turn.id ? turn.id : null;
+    const liveOutcome = this.threadLiveStore.getState().byThreadId[threadId]?.thread?.lastTurnOutcome as
+      | { readonly turnId?: string | null; readonly status?: string }
+      | null
+      | undefined;
+    const isStaleLiveReplay = Boolean(
+      turnId && liveOutcome?.turnId === turnId && typeof liveOutcome.status === "string" && ["completed", "failed", "interrupted"].includes(liveOutcome.status),
+    );
+    if (!isStaleLiveReplay && liveOutcome != null) {
+      this.threadLiveStore.getState().ingestThreadMeta(threadId, { lastTurnOutcome: null, updatedAt: this.now() });
+      touched.add("threadLive");
+    }
+    const updated = patchSidebarSummary(this.sessionStore, this.sidebarStore, threadId, item => {
+      const extended = item as SidebarThreadSummary & {
+        readonly priority?: Readonly<Record<string, unknown>> | null;
+        readonly lastTurnOutcome?: { readonly turnId?: string | null; readonly status?: string } | null;
+      };
+      // Codex App 的终态投影不能被迟到的同一轮 turn/started 复活；原生事件重放时保留完成结果。（LP-0734 按 6072e9be6 恢复）
+      if (
+        turnId &&
+        extended.lastTurnOutcome?.turnId === turnId &&
+        typeof extended.lastTurnOutcome.status === "string" &&
+        ["completed", "failed", "interrupted"].includes(extended.lastTurnOutcome.status)
+      ) {
+        return null;
+      }
+      const nextStatus = (turn.status ?? { type: "active" }) as ThreadStatusValue;
+      const prevPriority = extended.priority && typeof extended.priority === "object" ? extended.priority : {};
+      return {
+        ...item,
+        lastTurnOutcome: null,
+        hasUnreadTurn: false,
+        unread: false,
+        status: nextStatus,
+        priority: {
+          ...prevPriority,
+          status: nextStatus,
+          active: true,
+          attentionState: "active",
+        },
+      } as SidebarThreadSummary;
+    });
+    if (updated) addTouched(touched, "session", "sidebar");
   }
 
   private commitTurnActivity(
@@ -645,6 +1503,7 @@ class WorkspaceEventsBridgeImpl {
     unread: boolean,
     touched: Set<TouchedStoreName>,
     deferredError?: { readonly turnId: string; readonly message: string; readonly code: number | null },
+    options?: { readonly skipSidebarPatch?: boolean },
   ): void {
     const authEpoch = this.options.transport?.getAuthEpoch?.();
     const nowMs = this.now();
@@ -653,11 +1512,13 @@ class WorkspaceEventsBridgeImpl {
       this.receiptStore.getState().setActivity(ownerKey, { busy, stopping: false, activeTurnId }, authEpoch);
       if (deferredError) this.receiptStore.getState().pushDeferredError(ownerKey, { ...deferredError, threadId, createdAt: nowMs, authEpoch });
     }
-    patchSidebarSummary(this.sessionStore, this.sidebarStore, threadId, item => ({
-      ...item,
-      status,
-      ...(unread ? { hasUnreadTurn: true, unread: true } : {}),
-    }));
+    if (!options?.skipSidebarPatch) {
+      patchSidebarSummary(this.sessionStore, this.sidebarStore, threadId, item => ({
+        ...item,
+        status,
+        ...(unread ? { hasUnreadTurn: true, unread: true } : {}),
+      }));
+    }
     addTouched(touched, "receipt", "sidebar");
   }
 
@@ -676,13 +1537,21 @@ class WorkspaceEventsBridgeImpl {
     const upsertTurn = (
       turn: ThreadTurnRecord,
       compaction?: { readonly active: boolean; readonly completed: boolean; readonly turnId: string; readonly itemId: string; readonly updatedAt: number },
-      extra?: { readonly sessionPlan?: readonly unknown[] | null },
+      extra?: {
+        readonly sessionPlan?: readonly unknown[] | null;
+        readonly touchTurns?: readonly string[];
+        readonly touchFields?: readonly string[];
+        readonly touchItems?: readonly string[];
+      },
     ) => {
       this.threadLiveStore.getState().ingestTurnsPatch(targetThreadId, {
         mode: "upsert",
         turns: [turn],
         ...(compaction ? { compaction } : {}),
         ...(extra?.sessionPlan !== undefined ? { sessionPlan: extra.sessionPlan } : {}),
+        ...(extra?.touchTurns !== undefined ? { touchTurns: extra.touchTurns } : {}),
+        ...(extra?.touchFields?.length ? { touchFields: extra.touchFields } : {}),
+        ...(extra?.touchItems?.length ? { touchItems: extra.touchItems } : {}),
         fromLiveTail: true,
         updatedAt: this.now(),
       });
@@ -690,41 +1559,218 @@ class WorkspaceEventsBridgeImpl {
     };
     if (method === "turn/started" || method === "turn/completed") {
       const started = method === "turn/started";
-      if (started) this.sidebarStore.getState().clearManualUnreadHold(targetThreadId, ctx.scope);
+      if (started) {
+        // Codex App 的终态投影不能被迟到的同一轮 turn/started 复活；原生事件重放时保留完成结果。（LP-0035 / LP-0734 按 6072e9be6 恢复）
+        const liveOutcome = this.threadLiveStore.getState().byThreadId[targetThreadId]?.thread?.lastTurnOutcome as
+          | { readonly turnId?: string | null; readonly status?: string }
+          | null
+          | undefined;
+        const sidebarRows = [...(this.sessionStore.getState().sidebar?.threads ?? []), ...(this.sessionStore.getState().sidebar?.pinned ?? [])];
+        const sidebarOutcome = (
+          sidebarRows.find(item => item?.id === targetThreadId) as
+            | (SidebarThreadSummary & { readonly lastTurnOutcome?: { readonly turnId?: string | null; readonly status?: string } | null })
+            | undefined
+        )?.lastTurnOutcome;
+        const isTerminalOutcome = (outcome: { readonly turnId?: string | null; readonly status?: string } | null | undefined) =>
+          Boolean(outcome?.turnId === turnId && typeof outcome.status === "string" && ["completed", "failed", "interrupted"].includes(outcome.status));
+        if (isTerminalOutcome(liveOutcome) || isTerminalOutcome(sidebarOutcome)) {
+          return;
+        }
+        this.sidebarStore.getState().clearManualUnreadHold(targetThreadId, ctx.scope);
+        // 按 6072e9be6 恢复（LP-0286）：旧位置 assets/harness/features/conversation/events.js:633-634
+        this.options.onAbortIdleMessageEdit?.(targetThreadId, { reason: "会话已开始新轮次" });
+      }
       const existing = existingTurns.find(entry => entry.id === turnId);
       const nextStatus: ThreadStatusValue = started ? "inProgress" : ((turnObj.error ? "failed" : (turnObj.status ?? "completed")) as ThreadStatusValue);
+      let mergedItems: readonly ThreadTurnItem[];
+      if (Array.isArray(turnObj.items)) {
+        const incomingItems = turnObj.items as ThreadTurnItem[];
+        if (!started && existing?.items.length) {
+          // 按 6072e9be6 恢复（LP-0301）：旧位置 assets/harness/features/conversation/live-ingest.js:620
+          // turn/completed 合并携带项时透传 { fromTurnCompleted: true }，防止父轮结束快照回退已核对终态子代理卡片。
+          const prevById = new Map(existing.items.map(it => [it.id, it]));
+          const mutableItems = incomingItems.map(it =>
+            it?.id && prevById.has(it.id) ? (mergeItemProjection(prevById.get(it.id), it, { fromTurnCompleted: true }) as ThreadTurnItem) : it,
+          );
+          // 按 6072e9be6 恢复（LP-0069 / LP-0236）：旧位置 assets/harness/features/conversation/live-ingest.js:635-639
+          // Codex turn/completed 通过 reconcileConfirmedInputOrder 按有序原生快照纠正乱序/连续/逆序引导项位置，并清理同题 AGY fallback。
+          reconcileConfirmedInputOrder({ id: turnId, items: mutableItems }, incomingItems, targetThreadId);
+          mergedItems = dedupAgyAskQuestionItemsOnCompleted(mutableItems);
+        } else {
+          const mutableItems = [...incomingItems];
+          if (!started) reconcileConfirmedInputOrder({ id: turnId, items: mutableItems }, incomingItems, targetThreadId);
+          mergedItems = !started ? dedupAgyAskQuestionItemsOnCompleted(mutableItems) : mutableItems;
+        }
+      } else {
+        mergedItems = existing?.items ?? [];
+      }
       const turnRecord: ThreadTurnRecord = {
         ...(existing ?? { id: turnId, items: [] }),
         ...(turnObj as Partial<ThreadTurnRecord>),
         id: turnId,
         status: nextStatus,
-        items: Array.isArray(turnObj.items) ? (turnObj.items as ThreadTurnItem[]) : (existing?.items ?? []),
+        items: mergedItems,
         ...(started && typeof params.startedAtMs === "number" ? { turnStartedAtMs: params.startedAtMs } : {}),
         ...(!started && typeof params.completedAtMs === "number" ? { turnCompletedAtMs: params.completedAtMs } : {}),
       };
       upsertTurn(turnRecord);
       if (started) this.resolvePendingIfMatched(targetThreadId, turnRecord.items);
-      const unread = !started && (targetThreadId !== ctx.selectedId || !(this.options.isFollowingMessages?.(targetThreadId) ?? true) || this.isHidden());
-      this.commitTurnActivity(targetThreadId, started ? { type: "active" } : nextStatus, started, started ? turnId : null, unread, touched);
+      if (!started) {
+        this.options.onCompactionLifecycle?.({ method }, { threadId: targetThreadId, turnId, turn: turnObj });
+      }
+      // 按 6072e9be6 恢复（LP-0024 / LP-0112）：侧边 turn/completed 与主会话共用可见跟随未读规则，DETACHED 历史窗口绝不误消未读或触发 markRead。
+      const isVisible = this.isVisibleThread(targetThreadId, ctx.selectedId);
+      const isDetached = this.threadLiveStore.getState().byThreadId[targetThreadId]?.windowMode === "detached";
+      const unread = !started && (isDetached || !isVisible || !(this.options.isFollowingMessages?.(targetThreadId) ?? true) || this.isHidden());
+      if (!started) {
+        this.threadLiveStore.getState().ingestThreadMeta(targetThreadId, { hasUnreadTurn: unread, updatedAt: this.now() });
+        touched.add("threadLive");
+      }
+      this.commitTurnActivity(targetThreadId, started ? { type: "active" } : nextStatus, started, started ? turnId : null, unread, touched, undefined, {
+        skipSidebarPatch: true,
+      });
+      this.options.onLiveTurnActivity?.(targetThreadId);
+      if (started) {
+        this.applySidebarStartedProjection(targetThreadId, { ...turnObj, id: turnId, status: turnObj.status ?? { type: "active" } }, touched);
+      } else {
+        this.applySidebarOutcomeProjection(
+          targetThreadId,
+          {
+            ...turnObj,
+            id: turnId,
+            status: nextStatus,
+            ...(typeof params.completedAtMs === "number" ? { completedAtMs: params.completedAtMs } : {}),
+          },
+          unread,
+          touched,
+        );
+      }
+      if (!started) {
+        if (!unread && !isDetached) this.options.onMarkVisibleThreadRead?.(targetThreadId);
+        this.options.onSideThreadUnreadChanged?.(targetThreadId, unread, "turn-completed");
+      }
       return;
     }
-    if ((method === "item/started" || method === "item/completed") && params.item && typeof params.item === "object") {
+    if ((method === "item/started" || method === "item/updated" || method === "item/completed") && params.item && typeof params.item === "object") {
       const incoming = params.item as ThreadTurnItem;
+      // 按 6072e9be6 恢复（LP-0106）：旧位置 assets/harness/features/messages/message-edit.js:467-547 & 17-history-edit-handoff.case.mjs:2689,2883
+      // 在途编辑的新 userMessage 经实时 item/* 到达时：cutIndex < 0 不渲染脏中间帧并触发一次全量重选（登记幂等防二次清屏）；
+      // cutIndex >= 0（含后端复用同 turnId）原地裁剪旧分支并彻底清除旧轮 error/plan/旧项，重建为 inProgress 并进入活跃态。
+      if (incoming.type === "userMessage") {
+        const activeEdit = this.findInFlightEditForThread(targetThreadId);
+        if (activeEdit?.clientMessageId && acceptedSendItem([incoming], activeEdit.clientMessageId)) {
+          const alreadyApplied = isMessageEditApplied(targetThreadId, activeEdit.clientMessageId);
+          if (!alreadyApplied) {
+            if (editingMessage?.threadId === targetThreadId) setEditingMessage(null);
+            markMessageEditApplied(targetThreadId, activeEdit.clientMessageId);
+            settleLocalEditRevertAfterApply(targetThreadId, activeEdit.clientMessageId);
+            if (activeEdit.ownerKey) {
+              this.receiptStore.getState().clearPending(activeEdit.ownerKey, activeEdit.clientMessageId);
+              touched.add("receipt");
+            }
+            const cutIndex = activeEdit.turnId ? existingTurns.findIndex(t => t.id === activeEdit.turnId) : -1;
+            if (cutIndex < 0) {
+              (this.options.onForceSelectThread ?? this.options.onThreadReverted)?.(targetThreadId, params);
+              return;
+            }
+            const nowMs = this.now();
+            const preserved = existingTurns.slice(0, cutIndex).filter(t => t.id !== turnId);
+            const rebuiltTurn: ThreadTurnRecord = {
+              id: turnId,
+              status: "inProgress",
+              items: [incoming],
+              turnStartedAtMs: nowMs,
+            };
+            this.threadLiveStore.getState().ingestTurnsPatch(targetThreadId, {
+              mode: "replace",
+              turns: [...preserved, rebuiltTurn],
+              fromLiveTail: true,
+              updatedAt: nowMs,
+            });
+            this.threadLiveStore.getState().ingestThreadMeta(targetThreadId, {
+              status: { type: "active" },
+              lastTurnOutcome: null,
+              messageEditReady: false,
+              editableMessage: null,
+              passiveActiveTurnId: null,
+              passiveStartedAtMs: null,
+              updatedAt: nowMs,
+            });
+            this.threadLiveStore.getState().ingestStatus(targetThreadId, { status: { type: "active" }, updatedAt: nowMs });
+            touched.add("threadLive");
+            if (activeEdit.hasReceipt) this.options.onWakeEditReceipt?.(targetThreadId, activeEdit.clientMessageId);
+            this.options.onLiveTurnActivity?.(targetThreadId);
+            return;
+          }
+        }
+      }
+      if (method === "item/started" && incoming.type === "contextCompaction") {
+        // 按 6072e9be6 恢复（LP-0286）：旧位置 assets/harness/features/conversation/events.js:740-741
+        this.options.onAbortIdleMessageEdit?.(targetThreadId, { reason: "会话正在压缩上下文" });
+      }
       const compaction =
-        incoming.type === "contextCompaction"
+        incoming.type === "contextCompaction" && (method === "item/started" || method === "item/completed")
           ? { active: method === "item/started", completed: method === "item/completed", turnId, itemId: incoming.id, updatedAt: this.now() }
           : undefined;
-      upsertTurn(upsertTurnItem(existingTurns, turnId, method, params, incoming), compaction);
+      const updatedTurn = upsertTurnItem(existingTurns, turnId, method, params, incoming);
+      // 按 6072e9be6 恢复（LP-0098）：单条目事件（如 contextCompaction）只推进 item touch，不推高整轮 turn touch，
+      // 防止先发起的 Claude HTTP 完整历史读取被整轮旧正文挡掉。
+      if (updatedTurn) {
+        const isExistingTurn = existingTurns.some(t => t.id === turnId);
+        upsertTurn(updatedTurn, compaction, {
+          ...(isExistingTurn ? { touchTurns: [] } : {}),
+          ...(incoming.id ? { touchItems: [`${turnId}:${incoming.id}`] } : {}),
+        });
+      }
+      if (incoming.type === "contextCompaction" && (method === "item/started" || method === "item/completed")) {
+        this.options.onCompactionLifecycle?.({ method }, { threadId: targetThreadId, turnId, item: incoming });
+      }
       if (this.resolvePendingIfMatched(targetThreadId, [incoming])) touched.add("receipt");
+      this.options.onLiveTurnActivity?.(targetThreadId);
       return;
     }
     if ((method === "turn/plan/updated" && Array.isArray(params.plan)) || method === "turn/diff/updated") {
       const base = getOrCreateTurn(existingTurns, turnId);
       if (method === "turn/plan/updated" && Array.isArray(params.plan)) {
-        const isClaudeThread = targetThreadId.startsWith("claude:");
-        upsertTurn({ ...base, plan: params.plan }, undefined, isClaudeThread ? { sessionPlan: params.plan } : undefined);
+        // 按 6072e9be6 恢复（LP-0098）：旧位置 assets/harness/features/conversation/live-ingest.js:693-702 & 09-claude-codex-history-models.case.mjs:3984
+        // 同 remotePlanEpoch 下乱序低修订号任务计划事件不得倒退已确认新状态，并落盘 epoch/revision 与字段 touch 供历史合流防回滚。
+        const baseRecord = base as ThreadTurnRecord & { readonly remotePlanEpoch?: unknown; readonly remotePlanRevision?: unknown };
+        const incomingEpoch = typeof params.remotePlanEpoch === "string" && params.remotePlanEpoch ? params.remotePlanEpoch : undefined;
+        const incomingRevision =
+          typeof params.remotePlanRevision === "number" && Number.isSafeInteger(params.remotePlanRevision) ? params.remotePlanRevision : undefined;
+        const currentEpoch = typeof baseRecord.remotePlanEpoch === "string" && baseRecord.remotePlanEpoch ? baseRecord.remotePlanEpoch : undefined;
+        const currentRevision =
+          typeof baseRecord.remotePlanRevision === "number" && Number.isSafeInteger(baseRecord.remotePlanRevision) ? baseRecord.remotePlanRevision : undefined;
+        if (
+          incomingEpoch &&
+          currentEpoch === incomingEpoch &&
+          incomingRevision !== undefined &&
+          currentRevision !== undefined &&
+          incomingRevision < currentRevision
+        ) {
+          return;
+        }
+        // 按 6072e9be6 恢复（LP-0351）：旧位置 assets/harness/features/conversation/events.js:128
+        // 识别真实 claude- 会话 ID 与 backend === "claude"，Antigravity / Codex 仅更新轮次 plan 绝不写 sessionPlan。
+        const sliceBackend = this.threadLiveStore.getState().byThreadId[targetThreadId]?.thread?.backend;
+        const isClaudeThread =
+          sliceBackend === "claude" || Boolean(claudeThreadId(targetThreadId)) || targetThreadId.startsWith("claude-") || targetThreadId.startsWith("claude:");
+        const nextPlanTurn: ThreadTurnRecord = {
+          ...base,
+          plan: params.plan,
+          ...(incomingEpoch !== undefined ? { remotePlanEpoch: incomingEpoch } : {}),
+          ...(incomingRevision !== undefined ? { remotePlanRevision: incomingRevision } : {}),
+        };
+        upsertTurn(nextPlanTurn, undefined, {
+          ...(isClaudeThread ? { sessionPlan: params.plan } : {}),
+          ...(existingTurns.some(t => t.id === turnId) ? { touchTurns: [] } : {}),
+          touchFields: [`${turnId}:plan`],
+        });
       } else {
-        upsertTurn({ ...base, diff: params.diff });
+        upsertTurn({ ...base, diff: params.diff }, undefined, {
+          ...(existingTurns.some(t => t.id === turnId) ? { touchTurns: [] } : {}),
+          touchFields: [`${turnId}:diff`],
+        });
       }
       return;
     }
@@ -732,9 +1778,20 @@ class WorkspaceEventsBridgeImpl {
       if (nativeError.terminal) {
         const base = existingTurns.find(entry => entry.id === turnId) ?? { id: turnId, items: [] };
         upsertTurn({ ...base, status: "failed", error: nativeError.turnError, turnCompletedAtMs: this.now() });
-        this.commitTurnActivity(targetThreadId, "failed", false, null, true, touched, { turnId, message: nativeError.message, code: nativeError.statusCode });
+        this.commitTurnActivity(
+          targetThreadId,
+          "failed",
+          false,
+          null,
+          true,
+          touched,
+          { turnId, message: nativeError.message, code: nativeError.statusCode },
+          { skipSidebarPatch: true },
+        );
+        this.applySidebarOutcomeProjection(targetThreadId, { id: nativeError.turnId || turnId, status: "failed", error: nativeError.turnError }, true, touched);
       } else if (nativeError.retryItem) {
-        upsertTurn(upsertTurnItem(existingTurns, turnId, "item/started", params, nativeError.retryItem));
+        const updatedRetry = upsertTurnItem(existingTurns, turnId, "item/started", params, nativeError.retryItem);
+        if (updatedRetry) upsertTurn(updatedRetry);
       }
       return;
     }
@@ -796,6 +1853,9 @@ class WorkspaceEventsBridgeImpl {
     if (targetThreadId) {
       this.applySidebarAndMeta(method, targetThreadId, params, { scope, selectedId, isSuppressedRead, suppressHeldRead, statusType }, touched);
       if (!suppressHeldRead) this.applyTurnProjection(method, targetThreadId, params, nativeError, { scope, selectedId }, touched);
+      // 按 6072e9be6 恢复（LP-0091）：旧位置 assets/harness/features/conversation/session-reader.js:2415-2428；
+      // 投影完成后向已注册的非主面板派发事件，由 handlePaneEvent 裁决终态轻量重读与 historyFingerprint 跳过。
+      this.options.onSidePaneEvent?.(targetThreadId, event);
     }
     const shouldRefresh = !(isSuppressedRead || isOwnPriorityEcho) && SIDEBAR_REFRESH_METHODS.has(method);
     if (shouldRefresh) this.options.onScheduleSidebarRefresh?.(method);
@@ -806,6 +1866,17 @@ class WorkspaceEventsBridgeImpl {
     if (this.running) return;
     this.running = true;
     this.unsubscribeEvents = this.options.transport?.subscribeEvents?.(event => this.receive(event)) ?? null;
+    // 按 6072e9be6 恢复（LP-0684）：旧位置 assets/harness/features/session/page-lifecycle.js:186；
+    // pagehide 经 suspendPage 关闭宿主真实事件流后，pageshow 恢复前台时同步重建 transport.subscribeEvents，
+    // 保证事件通道与宿主 Read-Over-WS 桥同时恢复，并同步绑定新 stream 避免旧 ensureStream 重复开流。
+    this.unsubscribePageResume = subscribePageLifecycleResume(detail => {
+      if (!this.running || !detail.online || !detail.hasSession) return;
+      if (typeof document !== "undefined" && document.hidden) return;
+      const closedState = typeof EventSource !== "undefined" ? EventSource.CLOSED : 2;
+      if (protocolStream && protocolStream.readyState !== closedState) return;
+      this.unsubscribeEvents?.();
+      this.unsubscribeEvents = this.options.transport?.subscribeEvents?.(event => this.receive(event)) ?? null;
+    });
     this.unsubscribePacer =
       this.options.transport?.bindStreamPacer?.(this.streamPacerStore) ??
       (this.options.hostStreamPacer?.registerListener
@@ -816,6 +1887,8 @@ class WorkspaceEventsBridgeImpl {
   stop = (): void => {
     if (!this.running) return;
     this.running = false;
+    this.unsubscribePageResume?.();
+    this.unsubscribePageResume = null;
     this.unsubscribeEvents?.();
     this.unsubscribeEvents = null;
     this.unsubscribePacer?.();
@@ -831,4 +1904,199 @@ export type WorkspaceEventsBridge = Pick<WorkspaceEventsBridgeImpl, keyof Worksp
 /** 创建工作区实时事件投影桥，单向投影至 5 大 Store，绝不重写底层 WS / SharedWorker。 */
 export function createWorkspaceEventsBridge(options: WorkspaceEventsBridgeOptions = {}): WorkspaceEventsBridge {
   return new WorkspaceEventsBridgeImpl(options);
+}
+
+export interface WorkspaceStreamLike {
+  readonly readyState?: number;
+  readonly hasContinuousCursor?: boolean;
+}
+
+export interface WorkspaceStreamSupervisorDeps {
+  readonly getStream: () => WorkspaceStreamLike | null | undefined;
+  readonly isTransportConnected: () => boolean;
+  readonly isSoftReconnecting: () => boolean;
+  readonly isForegroundReadsRetired: () => boolean;
+  readonly setForegroundReadsRetired: (value: boolean) => void;
+  readonly isSelectedThreadReadIncomplete: () => boolean;
+  readonly isPageLeaving: () => boolean;
+  readonly isDocumentHidden: () => boolean;
+  readonly isSharedEventsAvailable: () => boolean;
+  readonly isAuthenticated: () => boolean;
+  readonly getRequestSignal: () => AbortSignal | { readonly aborted: boolean };
+  readonly getStreamRetry: () => unknown;
+  readonly setStreamRetry: (handle: unknown) => void;
+  readonly getStreamBackoff: () => number;
+  readonly setStreamBackoff: (delayMs: number) => void;
+  readonly observeStreamOpen: () => boolean;
+  readonly observeBackendAvailability: (available: boolean) => void;
+  readonly superviseStreamLoss: (reason: string, disconnected: boolean) => void;
+  readonly syncConnectionState: (source: unknown, options: { readonly preserveGrace?: boolean; readonly reason: string }) => Promise<boolean>;
+  readonly recoverOperations: () => void;
+  readonly invalidateRecovery: () => void;
+  readonly flushRecovery: () => void;
+  readonly restartStream: () => void;
+  readonly recordDiagnostic: (name: string, fields?: Readonly<Record<string, unknown>>) => void;
+  readonly scheduleTimer?: (callback: () => void, delayMs: number) => unknown;
+  readonly clearTimer?: (handle: unknown) => void;
+}
+
+// 按 6072e9be6 恢复（LP-0670）：旧位置 assets/harness/features/session/lifecycle.js:229-354
+// 统一编排实时事件流 onopen（连续游标软重连不整页标脏重读）、onmessage 消费异常诊断捕获（stream.receiveError）与 CLOSED 外层指数退避重建流（1s~30s）。
+export function createWorkspaceStreamSupervisor(deps: WorkspaceStreamSupervisorDeps) {
+  const scheduleTimer = deps.scheduleTimer ?? ((cb: () => void, ms: number) => setTimeout(cb, ms));
+  const clearTimer = deps.clearTimer ?? ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>));
+
+  const cancelRetry = () => {
+    const existing = deps.getStreamRetry();
+    if (existing != null) {
+      clearTimer(existing);
+      deps.setStreamRetry(null);
+    }
+  };
+
+  const handleReconnected = async (params: Readonly<Record<string, unknown>>): Promise<boolean> => {
+    if (typeof params.initial !== "boolean") {
+      deps.observeBackendAvailability(true);
+      return true;
+    }
+    // 内层线路已经恢复时，撤销外层旧重试并重置退避，避免刚连上的 socket 又被旧定时器关闭。
+    cancelRetry();
+    deps.recordDiagnostic("stream.open", { phase: "open" });
+    deps.setStreamBackoff(1000);
+    // 必须在 observeStreamOpen() 清除 connectionReconnecting 之前采样软重连宽限态。
+    const wasSoftReconnecting = deps.isTransportConnected() && deps.isSoftReconnecting();
+    if (!deps.observeStreamOpen()) return true;
+    const source = deps.getStream();
+    const generation = deps.getRequestSignal();
+    try {
+      const applied = await deps.syncConnectionState(source, { preserveGrace: wasSoftReconnecting, reason: "stream-open" });
+      if (!applied || generation.aborted || source !== deps.getStream()) return true;
+      deps.recoverOperations();
+      const retiredReads = deps.isForegroundReadsRetired();
+      const needsFullRefresh = !wasSoftReconnecting || retiredReads || source?.hasContinuousCursor !== true || deps.isSelectedThreadReadIncomplete();
+      if (params.initial === true || !needsFullRefresh) {
+        deps.flushRecovery();
+      } else {
+        deps.setForegroundReadsRetired(false);
+        deps.invalidateRecovery();
+      }
+    } catch {
+      // syncConnectionState 自身已按连接态规则处理失败与宽限，此处不向事件派发器冒泡未捕获拒绝。
+    }
+    return true;
+  };
+
+  const deliverSafely = (event: RuntimeServerEvent | null | undefined, dispatch: (event: RuntimeServerEvent) => void): void => {
+    if (!event) return;
+    try {
+      dispatch(event);
+    } catch (error) {
+      // 避免单条事件处理异常冒泡中断整个事件流；只记录非敏感方法名与错误类型。（LP-0670 按 6072e9be6 恢复）
+      deps.recordDiagnostic("stream.receiveError", {
+        method: typeof event?.method === "string" ? event.method : "",
+        errorType: error instanceof Error && error.name ? error.name : "Error",
+      });
+    }
+  };
+
+  const handleDisconnected = (reason: string, params: Readonly<Record<string, unknown>>): boolean => {
+    deps.recordDiagnostic("stream.error", { phase: "failure", reason });
+    if (params.serviceConnected === false) {
+      deps.observeBackendAvailability(false);
+    } else {
+      deps.superviseStreamLoss(reason, true);
+    }
+    const closedReadyState = typeof EventSource !== "undefined" ? EventSource.CLOSED : 2;
+    const source = deps.getStream();
+    // 内层 channels.js（readyState !== CLOSED）自带 500ms 退避与增量游标；外层仅在流彻底 CLOSED 时才按 1s~30s 指数退避重建。
+    if (source?.readyState !== closedReadyState || deps.getStreamRetry() != null) return true;
+    if (deps.isPageLeaving() || (deps.isDocumentHidden() && !deps.isSharedEventsAvailable())) return true;
+    const currentBackoff = deps.getStreamBackoff();
+    const delay = typeof currentBackoff === "number" && currentBackoff >= 1000 ? currentBackoff : 1000;
+    deps.setStreamBackoff(Math.min(delay * 2, 30000));
+    deps.recordDiagnostic("stream.retry", { phase: "retry", delayMs: delay });
+    const handle = scheduleTimer(() => {
+      deps.setStreamRetry(null);
+      if (!deps.isAuthenticated() || deps.isPageLeaving() || (deps.isDocumentHidden() && !deps.isSharedEventsAvailable())) return;
+      deps.restartStream();
+    }, delay);
+    deps.setStreamRetry(handle);
+    return true;
+  };
+
+  return {
+    handleReconnected,
+    deliverSafely,
+    handleDisconnected,
+    cancelRetry,
+  };
+}
+
+// 按 6072e9be6 恢复（LP-0192）：旧位置 assets/harness/features/sidebar/list.js:1149-1167,2078-2097 & scripts/session-active-sync.test.mjs:338
+// 隐藏态跳过侧栏 DOM 重排、仅同步过滤与桌面托盘未读角标，切回前台经 flushDeferredSidebarRender 一次性补绘，且纯跨页 storage 投影保持只读不回写 localStorage。
+export const ELVES_FLUSH_DEFERRED_SIDEBAR_EVENT = "elves:flush-deferred-sidebar-render";
+
+export interface DeferredSidebarRootElement {
+  _sidebarHiddenDeferred?: boolean;
+  _sidebarHiddenDeferredProjectionOnly?: boolean;
+}
+
+export interface SidebarHiddenRenderControllerDeps {
+  readonly getDocument?: () => {
+    readonly hidden?: boolean;
+    readonly documentElement?: {
+      readonly getAttribute?: (name: string) => string | null;
+      readonly dataset?: { readonly pageHidden?: string };
+    } | null;
+  } | null;
+  readonly getRoot: () => DeferredSidebarRootElement | null;
+  readonly onHiddenSync?: () => void;
+  readonly onRender: (options: { readonly projectionOnly: boolean }) => void;
+}
+
+function isHiddenDocState(doc: ReturnType<NonNullable<SidebarHiddenRenderControllerDeps["getDocument"]>>): boolean {
+  if (!doc) return false;
+  if (doc.hidden === true) return true;
+  const el = doc.documentElement;
+  if (!el) return false;
+  if (typeof el.getAttribute === "function") return el.getAttribute("data-page-hidden") === "true";
+  return el.dataset?.pageHidden === "true";
+}
+
+export function createSidebarHiddenRenderController(deps: SidebarHiddenRenderControllerDeps) {
+  const resolveDoc = () => (deps.getDocument ? deps.getDocument() : typeof document !== "undefined" ? document : null);
+
+  const requestRender = (options: { readonly projectionOnly?: boolean } = {}): boolean => {
+    const projectionOnly = options.projectionOnly === true;
+    const root = deps.getRoot();
+    if (isHiddenDocState(resolveDoc())) {
+      if (deps.onHiddenSync) deps.onHiddenSync();
+      if (root) {
+        root._sidebarHiddenDeferredProjectionOnly = root._sidebarHiddenDeferred
+          ? root._sidebarHiddenDeferredProjectionOnly === true && projectionOnly
+          : projectionOnly;
+        root._sidebarHiddenDeferred = true;
+      }
+      return false;
+    }
+    if (root) {
+      root._sidebarHiddenDeferred = false;
+      root._sidebarHiddenDeferredProjectionOnly = false;
+    }
+    deps.onRender({ projectionOnly });
+    return true;
+  };
+
+  const flushDeferred = (): boolean => {
+    if (isHiddenDocState(resolveDoc())) return false;
+    const root = deps.getRoot();
+    if (!root || root._sidebarHiddenDeferred !== true) return false;
+    const projectionOnly = root._sidebarHiddenDeferredProjectionOnly === true;
+    root._sidebarHiddenDeferred = false;
+    root._sidebarHiddenDeferredProjectionOnly = false;
+    deps.onRender({ projectionOnly });
+    return true;
+  };
+
+  return { requestRender, flushDeferred };
 }

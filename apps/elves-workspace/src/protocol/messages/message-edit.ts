@@ -1,26 +1,376 @@
+import { isMentionOwnedByInlineFileMentions } from "../../../../../assets/harness/features/composer/file-mentions.js";
+import { isGoalSlashPrompt, isMentionOwnedByWorkspaceQuotes, reconcileInlineQuotesForPlainEdit } from "../../../../../assets/harness/features/quotes/model.js";
 import { scheduleMessages, updateComposer } from "../core/actions";
-import { randomId } from "../core/util";
 import { readMainSessionState } from "../core/pane-registry";
 import { getBusy, session } from "../core/state";
+import { randomId } from "../core/util";
 import { pending } from "../conversation/pending-state";
 import { receiptForPayload } from "../conversation/receipt-registry";
-import { privateInputScope } from "../session/capabilities";
+import { claudeThreadId, privateInputScope } from "../session/capabilities";
 import { notice } from "../ui/host-hooks";
 
-let closeQuotePreviewPopoverHook: any = () => {};
-export function registerMessageEditUiHooks(hooks: any = {}): void {
-  if (typeof hooks.closeQuotePreviewPopover === "function") closeQuotePreviewPopoverHook = hooks.closeQuotePreviewPopover;
+export interface MessageEditOnboardingState {
+  readonly message?: string;
+  readonly command?: string;
+  readonly instanceLabel?: string;
+  readonly launching?: boolean;
+  readonly launched?: boolean;
+  readonly launchError?: string;
+  readonly revealCommand?: boolean;
+}
+
+export interface MessageEditOnboardingView {
+  readonly canLaunchTerminal: boolean;
+  readonly text: string;
+  readonly showCommand: boolean;
+  readonly command: string;
+  readonly showOpenButton: boolean;
+  readonly openDisabled: boolean;
+  readonly openBusy: boolean;
+  readonly openBusyLabel: string;
+  readonly showCopyButton: boolean;
+  readonly copyVariant: "text" | "secondary";
+  readonly showActions: boolean;
+}
+
+export interface MessageEditCapabilities {
+  readonly messageEditHistory?: boolean;
+  readonly messageEditRevertsFiles?: boolean;
+  readonly messageEditModelSettings?: boolean;
+  readonly agyOnboardingTerminal?: boolean;
+}
+
+export interface MessageEditPreservedAttachmentsInput {
+  readonly backend?: string | null;
+  readonly threadId?: string | null;
+  readonly originalText?: string;
+  readonly threadCwd?: string;
+  readonly quotedReferences?: readonly unknown[];
+  readonly content?: readonly { readonly type?: string; readonly path?: string }[];
+  readonly fileAttachments?: readonly { readonly path?: string; readonly kind?: string }[];
+  readonly attachments?: readonly { readonly path?: string; readonly kind?: string }[];
+  readonly media?: readonly unknown[];
+  readonly remoteImages?: readonly unknown[];
+  readonly remoteVideos?: readonly unknown[];
+}
+
+export interface MessageEditInlineQuoteLike {
+  readonly id?: string;
+  readonly kind?: string;
+  readonly text?: string;
+  readonly placement?: string;
+  readonly promptRange?: readonly [number, number];
+}
+
+export interface MessageEditStateInput<TInlineQuote extends MessageEditInlineQuoteLike = MessageEditInlineQuoteLike>
+  extends MessageEditPreservedAttachmentsInput {
+  readonly text: string;
+  readonly quotes?: readonly unknown[];
+  readonly inlineQuotes?: readonly TInlineQuote[];
+  readonly selectedModel?: string | null;
+  readonly selectedEffort?: string | null;
+  readonly threadModel?: string | null;
+  readonly threadReasoningEffort?: string | null;
+  readonly supportsMessageEditModelSettings?: boolean;
+  readonly submitting?: boolean;
+  readonly pending?: boolean;
+  readonly locked?: boolean;
+  readonly unavailable?: boolean;
+  readonly error?: string | null;
+  readonly progressStage?: string | null;
+  readonly revertsFiles?: boolean;
+  readonly onboarding?: MessageEditOnboardingState | null;
+  readonly isDesktopClient?: boolean;
+  readonly supportsAgyOnboardingTerminal?: boolean;
+  readonly localRevealCommand?: boolean;
+}
+
+export interface MessageEditEvaluatedState<TInlineQuote extends MessageEditInlineQuoteLike = MessageEditInlineQuoteLike> {
+  readonly locked: boolean;
+  readonly inProgress: boolean;
+  readonly unavailable: boolean;
+  readonly unsupportedModelSettings: boolean;
+  readonly activeInlineQuotes: readonly TInlineQuote[];
+  readonly hasQuotes: boolean;
+  readonly goalQuoteConflict: boolean;
+  readonly hasPreservedAttachments: boolean;
+  readonly onboardingView: MessageEditOnboardingView | null;
+  readonly sendDisabled: boolean;
+  readonly cancelDisabled: boolean;
+  readonly inputReadOnly: boolean;
+  readonly formAriaBusy: boolean;
+  readonly sendAriaLabel: string;
+  readonly statusText: string;
+  readonly isErrorStatus: boolean;
+  readonly showRevertHint: boolean;
+}
+
+export type MessageEditKeyAction = "ime-ignore" | "cancel" | "send" | "newline-manual" | "newline-blocked" | "newline-native" | "ignore" | "none";
+
+// 按 6072e9be6 恢复（LP-0627）：旧位置 assets/harness/features/messages/message-edit.js:712-723
+export function formatMessageEditProgressText(stage?: string | null): string {
+  switch (stage) {
+    case "rewinding":
+      return "正在回退本轮，请勿重复发送。";
+    case "reconnecting":
+      return "正在重新连接，请勿重复发送。";
+    case "sending":
+      return "正在发送并确认送达，请勿重复发送。";
+    default:
+      return "正在确认送达，请勿重复发送。";
+  }
+}
+
+// 按 6072e9be6 恢复（LP-0629）：旧位置 assets/harness/features/messages/message-edit.js:975
+export function resolveMessageEditTextareaLabel(supportsHistoryEdit?: boolean): string {
+  return supportsHistoryEdit === true ? "编辑历史消息" : "编辑最后一条消息";
+}
+
+// 用户要求（2026-12-09）：纯图片或纯音频/视频/PDF 附件消息（无文字正文）在历史行内编辑时同样允许直接重发；
+// Claude 后端仅通过 retain_history_files 保留文件附件，Antigravity / Codex 可完整保留图片、文件及外部多模态媒体。（LP-0627 按 6072e9be6 恢复）
+export function hasMessageEditPreservedAttachments(input: MessageEditPreservedAttachmentsInput): boolean {
+  const originalText = typeof input.originalText === "string" ? input.originalText : "";
+  const threadCwd = typeof input.threadCwd === "string" ? input.threadCwd : "";
+  const quotedRefs = Array.isArray(input.quotedReferences) ? input.quotedReferences : [];
+
+  const isQuoteOwnedMention = (part: { readonly type?: string; readonly path?: string } | null | undefined): boolean =>
+    Boolean(
+      part?.type === "mention" &&
+        ((quotedRefs.length > 0 && isMentionOwnedByWorkspaceQuotes(part.path || "", quotedRefs, threadCwd)) ||
+          isMentionOwnedByInlineFileMentions(part.path || "", originalText, threadCwd)),
+    );
+
+  const preservedContent = Array.isArray(input.content) ? input.content.filter(part => part && part.type !== "text" && !isQuoteOwnedMention(part)) : [];
+  const rawFileAttachments = [
+    ...(Array.isArray(input.fileAttachments) ? input.fileAttachments : []),
+    ...(Array.isArray(input.attachments) ? input.attachments.filter(att => att && (att.kind === "file" || att.kind === "folder")) : []),
+  ];
+  const preservedFileAttachments = rawFileAttachments.filter(file => !isQuoteOwnedMention({ type: "mention", path: file?.path }));
+  const preservedMediaAttachments = Array.isArray(input.attachments)
+    ? input.attachments.filter(att => att && (att.kind === "image" || att.kind === "staged-image" || att.kind === "video"))
+    : [];
+
+  const isClaude = input.backend === "claude" || Boolean(input.threadId && claudeThreadId(input.threadId));
+  if (isClaude) {
+    return preservedFileAttachments.length > 0;
+  }
+  return (
+    preservedContent.length > 0 ||
+    preservedFileAttachments.length > 0 ||
+    preservedMediaAttachments.length > 0 ||
+    (Array.isArray(input.media) && input.media.length > 0) ||
+    (Array.isArray(input.remoteImages) && input.remoteImages.length > 0) ||
+    (Array.isArray(input.remoteVideos) && input.remoteVideos.length > 0)
+  );
+}
+
+// 用户确认方案 1（2026-12-10）：当 Antigravity 末条消息编辑因实例未完成首次 CLI 引导而失败时，
+// 独立折行渲染引导提示区（不挤压底部取消/发送按钮行，遵循 DESIGN.md 第 31.1 条）；
+// Windows 本机桌面端提供「打开终端完成引导」直启纯 agy 终端（不锁当前会话）+ 备选「复制命令」，
+// 远程 PC 网页、手机网页、PWA 与 Android 屏蔽本机终端入口，改为展示引导命令与「复制命令」。（LP-0627 按 6072e9be6 恢复）
+export function resolveMessageEditOnboardingView(
+  onboarding: MessageEditOnboardingState | null | undefined,
+  options: {
+    readonly isDesktopClient?: boolean;
+    readonly supportsAgyOnboardingTerminal?: boolean;
+    readonly locked?: boolean;
+    readonly unavailable?: boolean;
+    readonly localRevealCommand?: boolean;
+  } = {},
+): MessageEditOnboardingView | null {
+  if (!onboarding) return null;
+  const canLaunchTerminal = Boolean(options.isDesktopClient && options.supportsAgyOnboardingTerminal);
+  const labelText = onboarding.instanceLabel ? `（${onboarding.instanceLabel}）` : "";
+  const command = String(onboarding.command ?? "").trim();
+  const hasCommand = Boolean(command);
+
+  let text = "";
+  if (canLaunchTerminal) {
+    if (onboarding.launchError) {
+      text = hasCommand
+        ? `${onboarding.launchError}；也可复制下方命令在终端手动完成引导。`
+        : `${onboarding.launchError}；请在对应终端手动运行一次 agy 完成首次引导后重试。`;
+    } else if (onboarding.launched) {
+      text = `已在终端启动 Antigravity CLI${labelText}，请完成首次引导并关闭终端后，再点击发送重试。`;
+    } else {
+      text = `当前 Antigravity 实例${labelText}尚未完成首次 CLI 引导，无法执行编辑。请先打开终端完成引导并关闭终端后重试。`;
+    }
+  } else {
+    text = hasCommand
+      ? `当前 Antigravity 实例${labelText}尚未完成首次 CLI 引导，无法执行编辑。请在宿主机终端运行以下命令完成引导并退出后重试：`
+      : onboarding.message || `当前 Antigravity 实例${labelText}尚未完成首次 CLI 引导，请在宿主机终端运行一次 agy 完成引导并退出后重试。`;
+  }
+
+  const showCommand =
+    hasCommand && (!canLaunchTerminal || Boolean(onboarding.launchError) || Boolean(onboarding.revealCommand) || Boolean(options.localRevealCommand));
+  const showOpenButton = canLaunchTerminal;
+  const showCopyButton = hasCommand;
+  return {
+    canLaunchTerminal,
+    text,
+    showCommand,
+    command: showCommand ? command : "",
+    showOpenButton,
+    openDisabled: Boolean(onboarding.launching) || Boolean(options.locked) || Boolean(options.unavailable),
+    openBusy: Boolean(onboarding.launching),
+    openBusyLabel: "正在打开引导终端",
+    showCopyButton,
+    copyVariant: canLaunchTerminal ? "text" : "secondary",
+    showActions: showOpenButton || showCopyButton,
+  };
+}
+
+// 按 6072e9be6 恢复（LP-0627）：旧位置 assets/harness/features/messages/message-edit.js:749-968
+export function evaluateMessageEditState<TInlineQuote extends MessageEditInlineQuoteLike = MessageEditInlineQuoteLike>(
+  input: MessageEditStateInput<TInlineQuote>,
+): MessageEditEvaluatedState<TInlineQuote> {
+  const submitting = Boolean(input.submitting);
+  const inProgress = submitting || Boolean(input.pending);
+  const locked = Boolean(input.locked || inProgress);
+  const unavailable = Boolean(input.unavailable);
+
+  const chosenModel = typeof input.selectedModel === "string" ? input.selectedModel : "";
+  const chosenEffort = typeof input.selectedEffort === "string" ? input.selectedEffort : "";
+  const unsupportedModelSettings =
+    Boolean((chosenModel && chosenModel !== input.threadModel) || (chosenEffort && chosenEffort !== input.threadReasoningEffort)) &&
+    input.supportsMessageEditModelSettings !== true;
+
+  const topQuotes = Array.isArray(input.quotes) ? input.quotes : [];
+  const hasTopQuotes = topQuotes.length > 0;
+  const normalizedInlineQuotes = Array.isArray(input.inlineQuotes) ? input.inlineQuotes.map(iq => ({ ...iq, placement: "inline" })) : [];
+  const activeInlineQuotes = reconcileInlineQuotesForPlainEdit(input.text, input.originalText ?? "", normalizedInlineQuotes) as TInlineQuote[];
+  const hasQuotes = hasTopQuotes || activeInlineQuotes.length > 0;
+  // 用户要求（2026-12-08）：历史消息行内编辑同样拦截 `/goal` + 引用组合，禁用发送并在状态行给出明确提示；（LP-0627 按 6072e9be6 恢复）
+  const goalQuoteConflict = hasQuotes && isGoalSlashPrompt(input.text);
+  const hasPreservedAttachments = hasMessageEditPreservedAttachments(input);
+
+  const activeOnboarding = !inProgress && input.onboarding ? input.onboarding : null;
+  const onboardingView = resolveMessageEditOnboardingView(activeOnboarding, {
+    isDesktopClient: input.isDesktopClient,
+    supportsAgyOnboardingTerminal: input.supportsAgyOnboardingTerminal,
+    locked,
+    unavailable,
+    localRevealCommand: input.localRevealCommand,
+  });
+
+  const sendDisabled =
+    locked ||
+    unavailable ||
+    unsupportedModelSettings ||
+    goalQuoteConflict ||
+    Boolean(activeOnboarding?.launching) ||
+    (!input.text.trim() && !hasQuotes && !hasPreservedAttachments);
+
+  const externalError = typeof input.error === "string" ? input.error : "";
+  const statusText = inProgress
+    ? formatMessageEditProgressText(input.progressStage)
+    : externalError ||
+      (goalQuoteConflict
+        ? "目标模式暂不支持附带引用，请先移除引用或取消目标前缀。"
+        : unsupportedModelSettings
+          ? "当前服务版本不支持编辑消息时切换模型或思考深度，请更新程序后再发送。"
+          : unavailable
+            ? "会话状态已变化，暂不能重新发送。可取消后重新编辑。"
+            : "");
+
+  const isErrorStatus = !inProgress && Boolean(statusText);
+  // 用户要求（2026-12-02）：优先不回退工作区文件，但若对接引擎回退会连带回滚文件（如 Antigravity /rewind，
+  // 服务端声明 messageEditRevertsFiles: true），须在编辑框按钮行左侧明确提示；存在状态/错误提示时让位于状态文本。（LP-0627 按 6072e9be6 恢复）
+  const showRevertHint = input.revertsFiles === true && !statusText && !onboardingView;
+
+  return {
+    locked,
+    inProgress,
+    unavailable,
+    unsupportedModelSettings,
+    activeInlineQuotes,
+    hasQuotes,
+    goalQuoteConflict,
+    hasPreservedAttachments,
+    onboardingView,
+    sendDisabled,
+    cancelDisabled: locked,
+    inputReadOnly: locked || unavailable,
+    formAriaBusy: locked,
+    sendAriaLabel: submitting ? "正在提交修改后的消息" : "发送修改后的消息",
+    statusText,
+    isErrorStatus,
+    showRevertHint,
+  };
+}
+
+export type SendShortcutResolverFn = (
+  event: {
+    readonly key?: string;
+    readonly keyCode?: number;
+    readonly isComposing?: boolean;
+    readonly shiftKey?: boolean;
+    readonly ctrlKey?: boolean;
+    readonly metaKey?: boolean;
+    readonly altKey?: boolean;
+  },
+  options: {
+    readonly mode: "enter" | "ctrl_enter";
+    readonly isComposing: boolean;
+    readonly allowShiftEnterNewline: boolean;
+    readonly touchOnly: boolean;
+    readonly isAppleTouch: boolean;
+  },
+) => "send" | "newline" | "ignore" | "none";
+
+// 用户拍板（OPT-010，2026-12-08）：历史消息行内编辑框同步跟随发送快捷键设置，
+// 避免切换为 Enter 发送后按 Ctrl + Enter 换行却误触发历史提交/文件回退；Enter 模式下同步保留 Shift + Enter 兼容换行。（LP-0629 按 6072e9be6 恢复）
+export function resolveMessageEditKeyAction(
+  event: {
+    readonly key?: string;
+    readonly keyCode?: number;
+    readonly isComposing?: boolean;
+    readonly shiftKey?: boolean;
+    readonly ctrlKey?: boolean;
+    readonly metaKey?: boolean;
+    readonly altKey?: boolean;
+  },
+  options: {
+    readonly sendShortcut?: string;
+    readonly locked?: boolean;
+    readonly isAndroidContainer?: boolean;
+    readonly touchOnly?: boolean;
+    readonly isAppleTouch?: boolean;
+    readonly inputReadOnly?: boolean;
+    readonly inputDisabled?: boolean;
+    readonly resolveSendShortcut: SendShortcutResolverFn;
+  },
+): MessageEditKeyAction {
+  if (event.isComposing || event.keyCode === 229) return "ime-ignore";
+  if (event.key === "Escape") {
+    return options.locked ? "none" : "cancel";
+  }
+  const shortcutMode: "enter" | "ctrl_enter" = options.sendShortcut === "enter" ? "enter" : "ctrl_enter";
+  const enterAction = options.resolveSendShortcut(event, {
+    mode: shortcutMode,
+    isComposing: false,
+    allowShiftEnterNewline: true,
+    touchOnly: Boolean(options.isAndroidContainer || options.touchOnly),
+    isAppleTouch: Boolean(options.isAppleTouch),
+  });
+  if (enterAction === "send") return "send";
+  if (enterAction === "newline") {
+    if (event.ctrlKey || event.metaKey) {
+      return options.inputReadOnly || options.inputDisabled ? "newline-blocked" : "newline-manual";
+    }
+    return "newline-native";
+  }
+  if (enterAction === "ignore") return "ignore";
+  return "none";
 }
 
 export let editingMessage: any = null;
 export function setEditingMessage(value?: any): any {
-  const previous: any = editingMessage;
   editingMessage = value;
+  // 按 6072e9be6 恢复（LP-0012）：旧位置 assets/harness/features/messages/message-edit.js:58-67；
   // 退出历史行内编辑（包括跨端回退、Claude 原位确认与放弃等待等非 cancelMessageEdit 路径）时，
-  // 仅精准关闭归属于当前行内编辑器容器的引用预览 Popover，避免误关同面板主编辑框预览。
-  if (previous && !value && previous.quotesBar) {
-    closeQuotePreviewPopoverHook({ immediate: true, container: previous.quotesBar });
-  }
+  // React 架构下行内编辑顶部引用预览 Popover 由 MessageEditInline 复用的 ComposerQuotesStrip 独立 PopoverRoot 托管，
+  // 随组件卸载或引用清空精准关闭所属预览 Popover，绝不误关同面板主编辑框预览。
   return editingMessage;
 }
 let transcriptPersistCanceler: any = null;

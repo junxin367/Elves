@@ -1,3 +1,6 @@
+// 用户要求文件内视频：1) 读取视频真实尺寸按真实比例（竖屏/横屏等）显示，不再默认写死横屏；
+// 2) 未播放时展示真实封面（优先服务端缩略图，不可用时自动降级解码首帧）并始终显示居中播放按钮；
+// 3) 保留页内直接播放与统一轻量底部控制栏，右下角唯一全屏按钮直连 #video-preview-dialog（不覆盖整个 Harness）。（LP-0747 按 6072e9be6 恢复）
 // 文件阅读器页内视频预览器（对齐 V-07 / V-08 / 6072e9be6:file-preview.js:460-1080）：
 // - ResizeObserver 真实宽高比无 600px 上限铺满视口（四周 12px 留白，隐藏卸载后仍保留已确认比例）；
 // - 底部渐变悬浮 5 控件栏（play/pause -> range -> time -> volume/volumeOff -> fullscreen），无原生 controls；
@@ -7,8 +10,10 @@
 
 import { Icon, Spinner, cn } from "@elves/ui";
 import { type KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { formatMediaTime } from "../../../../../assets/harness/format.js";
 import { MEDIA_LOAD_TIMEOUT_MS, SharedVideoLightbox, VIDEO_PREVIEW_LOADING_DELAY_MS, releaseVideoElement } from "../media";
+import { FileVideoControlsBar, type WorkspaceMediaProbeResult, probeWorkspaceMediaHead, startMediaPlayback } from "./MediaLightboxDialogs";
+
+export { type WorkspaceMediaProbeResult, probeWorkspaceMediaHead, startMediaPlayback };
 
 export interface FileVideoPreviewerProps {
   readonly filePath: string;
@@ -18,28 +23,8 @@ export interface FileVideoPreviewerProps {
   readonly widthHint?: number;
   readonly heightHint?: number;
   readonly visible?: boolean;
+  readonly onInvalidate?: (status: number) => void;
   readonly onOpenVideoPreview?: (payload: { src: string; poster?: string; title: string; initialTime: number; autoplay: boolean }) => void;
-}
-
-async function probeWorkspaceMediaHead(url: string, errorCode: number | undefined, signal: AbortSignal): Promise<string | null> {
-  let reason =
-    errorCode === 4 ? "当前设备不支持这种媒体格式或编码。" : errorCode === 3 ? "媒体解码失败，可能已损坏或编码不受支持。" : "播放中断，请检查线路后重试。";
-  try {
-    const reply = await fetch(url, {
-      method: "HEAD",
-      credentials: "same-origin",
-      cache: "no-store",
-      redirect: "error",
-      signal,
-    });
-    if (signal.aborted) return null;
-    if (reply.status === 401 || reply.status === 403) return "访问授权已失效，请重新登录后重试。";
-    if (reply.status === 404 || reply.status === 409 || reply.status === 410) return "视频文件已变更或不再可用，请刷新文件后重试。";
-    if (reply.status === 429) reason = "当前设备的播放请求过多，请暂停其他媒体后重试。";
-  } catch {
-    if (signal.aborted) return null;
-  }
-  return reason;
 }
 
 function FileVideoOverlays({
@@ -136,105 +121,6 @@ function FileVideoOverlays({
   );
 }
 
-function FileVideoControlsBar({
-  playBtnRef,
-  playing,
-  playLabel,
-  currentTime,
-  effectiveDuration,
-  canSeek,
-  muted,
-  onTogglePlay,
-  onSeekInput,
-  onSeekChange,
-  onSeekPointerUp,
-  onToggleMute,
-  onFullscreen,
-}: {
-  readonly playBtnRef: React.RefObject<HTMLButtonElement | null>;
-  readonly playing: boolean;
-  readonly playLabel: string;
-  readonly currentTime: number;
-  readonly effectiveDuration: number;
-  readonly canSeek: boolean;
-  readonly muted: boolean;
-  readonly onTogglePlay: () => void;
-  readonly onSeekInput: (nextTime: number) => void;
-  readonly onSeekChange: (nextTime: number) => void;
-  readonly onSeekPointerUp: () => void;
-  readonly onToggleMute: () => void;
-  readonly onFullscreen: () => void;
-}) {
-  return (
-    <div
-      style={{ background: "linear-gradient(to top, rgba(0, 0, 0, 0.78) 0%, rgba(0, 0, 0, 0.42) 65%, transparent 100%)" }}
-      className="file-video-controls absolute inset-x-0 bottom-0 z-[3] flex min-w-0 items-center gap-1 px-2 pt-5 pb-1.5 text-[#f3f4f6]"
-    >
-      <button
-        ref={playBtnRef}
-        type="button"
-        aria-label={playLabel}
-        title={playLabel}
-        onClick={event => {
-          event.preventDefault();
-          event.stopPropagation();
-          onTogglePlay();
-        }}
-        className="file-video-btn elves-focus-ring inline-grid h-7 w-7 flex-none cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent p-0 text-inherit hover:bg-white/15"
-      >
-        <Icon name={playing ? "pause" : "play"} size={16} />
-      </button>
-
-      <input
-        type="range"
-        aria-label="播放进度"
-        aria-valuetext={`${formatMediaTime(currentTime)} / ${formatMediaTime(effectiveDuration)}`}
-        min={0}
-        max={effectiveDuration || 1}
-        step={0.1}
-        value={Math.min(currentTime, effectiveDuration || 1)}
-        disabled={!canSeek}
-        onInput={event => onSeekInput(Number(event.currentTarget.value))}
-        onChange={event => onSeekChange(Number(event.currentTarget.value))}
-        onPointerUp={onSeekPointerUp}
-        className="file-video-progress m-0 w-0 min-w-[min(36px,100%)] flex-1 cursor-pointer border-0 bg-transparent p-0 accent-[var(--accent-solid)]"
-      />
-
-      <span className="file-video-time flex-none select-none px-0.5 text-[0.75rem] whitespace-nowrap text-[#e5e7eb] tabular-nums">
-        {formatMediaTime(currentTime)} / {formatMediaTime(effectiveDuration)}
-      </span>
-
-      <button
-        type="button"
-        aria-label={muted ? "取消静音" : "静音"}
-        title={muted ? "取消静音" : "静音"}
-        onClick={event => {
-          event.preventDefault();
-          event.stopPropagation();
-          onToggleMute();
-        }}
-        className="file-video-btn elves-focus-ring inline-grid h-7 w-7 flex-none cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent p-0 text-inherit hover:bg-white/15"
-      >
-        <Icon name={muted ? "volumeOff" : "volume"} size={16} />
-      </button>
-
-      <button
-        type="button"
-        aria-label="全屏查看视频"
-        title="全屏查看视频"
-        onClick={event => {
-          event.preventDefault();
-          event.stopPropagation();
-          onFullscreen();
-        }}
-        className="file-video-btn elves-focus-ring inline-grid h-7 w-7 flex-none cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent p-0 text-inherit hover:bg-white/15"
-      >
-        <Icon name="fullscreen" size={16} />
-      </button>
-    </div>
-  );
-}
-
 function useFileVideoFullscreenBridge({
   filePath,
   mediaUrl,
@@ -315,6 +201,75 @@ function useFileVideoFullscreenBridge({
   return openFullscreenLightbox;
 }
 
+function useFileVideoBufferState(
+  videoRef: React.RefObject<HTMLVideoElement | null>,
+  retiredRef: React.RefObject<boolean>,
+  suspendedRef: React.RefObject<boolean>,
+  setPlaying: (next: boolean) => void,
+) {
+  const loadingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const timeoutTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const loadingVisibleRef = useRef(false);
+  const failedMessageRef = useRef("");
+  const [loadingVisible, setLoadingVisible] = useState(false);
+  const [failedMessage, setFailedMessage] = useState("");
+
+  const setLoadingVisibleState = useCallback((next: boolean) => {
+    loadingVisibleRef.current = next;
+    setLoadingVisible(next);
+  }, []);
+
+  const setFailedMessageState = useCallback((next: string) => {
+    failedMessageRef.current = next;
+    setFailedMessage(next);
+  }, []);
+
+  const hasActiveBufferTimers = useCallback(() => loadingTimerRef.current !== null || timeoutTimerRef.current !== null, []);
+
+  const clearTimers = useCallback(() => {
+    if (loadingTimerRef.current !== null) {
+      clearTimeout(loadingTimerRef.current);
+      loadingTimerRef.current = null;
+    }
+    if (timeoutTimerRef.current !== null) {
+      clearTimeout(timeoutTimerRef.current);
+      timeoutTimerRef.current = null;
+    }
+    setLoadingVisibleState(false);
+  }, [setLoadingVisibleState]);
+
+  // 按 6072e9be6 恢复（LP-0749 / LP-0751）：旧位置 assets/harness/file-preview.js:1072-1082，仅非暂停态启动缓冲与不重置的 15s 超时
+  const onBufferWait = useCallback(
+    (target?: HTMLVideoElement | null) => {
+      const el = target ?? videoRef.current;
+      if (retiredRef.current || suspendedRef.current || !el || el.paused || failedMessageRef.current) return;
+      if (!loadingVisibleRef.current && loadingTimerRef.current === null) {
+        loadingTimerRef.current = setTimeout(() => {
+          loadingTimerRef.current = null;
+          const current = videoRef.current ?? el;
+          if (retiredRef.current || suspendedRef.current || !current || current.paused || failedMessageRef.current || current.readyState >= 3) return;
+          setLoadingVisibleState(true);
+        }, VIDEO_PREVIEW_LOADING_DELAY_MS);
+      }
+      // 与正文播放器相同：15 秒无进度后提供原地重试，避免网络中断永久停在加载中；不因重复 stalled 重置超时起点。
+      if (timeoutTimerRef.current === null) {
+        timeoutTimerRef.current = setTimeout(() => {
+          timeoutTimerRef.current = null;
+          const current = videoRef.current ?? el;
+          if (retiredRef.current || suspendedRef.current || !current || current.paused) return;
+          setLoadingVisibleState(false);
+          setPlaying(false);
+          current.pause();
+          setFailedMessageState("播放暂时中断，请检查线路后重试。");
+        }, MEDIA_LOAD_TIMEOUT_MS);
+      }
+    },
+    [setFailedMessageState, setLoadingVisibleState, videoRef],
+  );
+
+  return { failedMessageRef, loadingVisible, failedMessage, setFailedMessageState, hasActiveBufferTimers, clearTimers, onBufferWait };
+}
+
 function useFileVideoPlaybackState({
   mediaUrl,
   posterUrl,
@@ -324,6 +279,7 @@ function useFileVideoPlaybackState({
   visible,
   videoRef,
   viewportRef,
+  onInvalidate,
   onOpenVideoPreview,
   filePath,
 }: FileVideoPreviewerProps & {
@@ -331,8 +287,6 @@ function useFileVideoPlaybackState({
   readonly viewportRef: React.RefObject<HTMLDivElement | null>;
 }) {
   const probeControllerRef = useRef<AbortController | null>(null);
-  const loadingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const timeoutTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const seekReleaseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const dimsRef = useRef<{ w: number; h: number }>(
@@ -345,6 +299,7 @@ function useFileVideoPlaybackState({
   const previewSeekPendingRef = useRef(false);
   const hasStartedRef = useRef(false);
   const suspendedRef = useRef(false);
+  const retiredRef = useRef(false);
 
   const [boxSize, setBoxSize] = useState<{ w: number; h: number } | null>(null);
   const [playing, setPlaying] = useState(false);
@@ -356,25 +311,28 @@ function useFileVideoPlaybackState({
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(durationHint && durationHint > 0 ? durationHint : 0);
   const [liveDuration, setLiveDuration] = useState(0);
-  const [loadingVisible, setLoadingVisible] = useState(false);
-  const [failedMessage, setFailedMessage] = useState("");
   const [fullscreenState, setFullscreenState] = useState<{ open: boolean; startTime: number; autoplay: boolean }>({
     open: false,
     startTime: 0,
     autoplay: false,
   });
 
-  const clearTimers = useCallback(() => {
-    if (loadingTimerRef.current !== null) {
-      clearTimeout(loadingTimerRef.current);
-      loadingTimerRef.current = null;
-    }
-    if (timeoutTimerRef.current !== null) {
-      clearTimeout(timeoutTimerRef.current);
-      timeoutTimerRef.current = null;
-    }
-    setLoadingVisible(false);
-  }, []);
+  const { failedMessageRef, loadingVisible, failedMessage, setFailedMessageState, hasActiveBufferTimers, clearTimers, onBufferWait } = useFileVideoBufferState(
+    videoRef,
+    retiredRef,
+    suspendedRef,
+    setPlaying,
+  );
+
+  // 按 6072e9be6 恢复（LP-0750）：旧位置 assets/harness/file-preview.js:623-627，pause/timeupdate/error/unload 统一记忆播放进度
+  const remember = useCallback(
+    (target?: HTMLVideoElement | null) => {
+      const el = target ?? videoRef.current;
+      if (!el || previewFrameAtZeroRef.current || previewSeekPendingRef.current || !el.readyState || !Number.isFinite(el.currentTime)) return;
+      rememberedTimeRef.current = el.ended ? 0 : el.currentTime;
+    },
+    [videoRef],
+  );
 
   const recomputeBoxSize = useCallback(() => {
     const vp = viewportRef.current;
@@ -387,6 +345,13 @@ function useFileVideoPlaybackState({
   }, [viewportRef]);
 
   useEffect(() => {
+    retiredRef.current = false;
+    return () => {
+      retiredRef.current = true;
+    };
+  }, []);
+
+  useEffect(() => {
     const vp = viewportRef.current;
     if (!vp) return;
     recomputeBoxSize();
@@ -395,38 +360,6 @@ function useFileVideoPlaybackState({
     observer.observe(vp);
     return () => observer.disconnect();
   }, [recomputeBoxSize, viewportRef]);
-
-  const probeFailure = useCallback(
-    async (errorCode?: number) => {
-      probeControllerRef.current?.abort();
-      const ctrl = new AbortController();
-      probeControllerRef.current = ctrl;
-      return probeWorkspaceMediaHead(mediaUrl, errorCode, ctrl.signal);
-    },
-    [mediaUrl],
-  );
-
-  const scheduleLoading = useCallback(() => {
-    if (loadingTimerRef.current === null) {
-      loadingTimerRef.current = setTimeout(() => {
-        loadingTimerRef.current = null;
-        const el = videoRef.current;
-        if (suspendedRef.current || !el || el.paused || el.readyState >= 3) return;
-        setLoadingVisible(true);
-      }, VIDEO_PREVIEW_LOADING_DELAY_MS);
-    }
-    if (timeoutTimerRef.current === null) {
-      timeoutTimerRef.current = setTimeout(() => {
-        timeoutTimerRef.current = null;
-        setLoadingVisible(false);
-        setPlaying(false);
-        try {
-          videoRef.current?.pause();
-        } catch {}
-        setFailedMessage("视频缓冲超时，请检查线路后重试。");
-      }, MEDIA_LOAD_TIMEOUT_MS);
-    }
-  }, [videoRef]);
 
   const attachSource = useCallback(
     (forceMetadata: boolean) => {
@@ -444,9 +377,7 @@ function useFileVideoPlaybackState({
 
   const suspendSource = useCallback(() => {
     const el = videoRef.current;
-    if (el && !previewFrameAtZeroRef.current && !previewSeekPendingRef.current && el.readyState >= 1 && Number.isFinite(el.currentTime)) {
-      rememberedTimeRef.current = el.ended ? 0 : el.currentTime;
-    }
+    if (!suspendedRef.current) remember(el);
     suspendedRef.current = true;
     hasStartedRef.current = false;
     seekingRef.current = false;
@@ -457,7 +388,28 @@ function useFileVideoPlaybackState({
     setPlaying(false);
     setHasFrame(false);
     releaseVideoElement(el);
-  }, [clearTimers, videoRef]);
+  }, [clearTimers, remember, videoRef]);
+
+  const probeFailure = useCallback(
+    async (errorCode?: number) => {
+      probeControllerRef.current?.abort();
+      const ctrl = new AbortController();
+      probeControllerRef.current = ctrl;
+      const result = await probeWorkspaceMediaHead(mediaUrl, errorCode, ctrl.signal);
+      if (!result || retiredRef.current) return null;
+      if (result.kind === "invalidate") {
+        suspendSource();
+        if (onInvalidate) {
+          onInvalidate(result.status);
+          return null;
+        }
+        // 按 6072e9be6 恢复（LP-0765）：旧位置 assets/harness/session-files.js:1986
+        return result.status === 401 || result.status === 403 ? "文件访问授权已失效" : "文件已变化或不可用，请重新打开";
+      }
+      return result.reason;
+    },
+    [mediaUrl, onInvalidate, suspendSource],
+  );
 
   useEffect(() => {
     dimsRef.current = widthHint && widthHint > 0 && heightHint && heightHint > 0 ? { w: widthHint, h: heightHint } : { w: 16, h: 9 };
@@ -472,12 +424,13 @@ function useFileVideoPlaybackState({
     setCurrentTime(0);
     setDuration(durationHint && durationHint > 0 ? durationHint : 0);
     setLiveDuration(0);
-    setFailedMessage("");
+    setFailedMessageState("");
     recomputeBoxSize();
-  }, [durationHint, heightHint, mediaUrl, posterUrl, recomputeBoxSize, widthHint]);
+  }, [durationHint, heightHint, mediaUrl, posterUrl, widthHint]);
 
   useEffect(() => {
-    if (!visible || fullscreenState.open) {
+    const docHidden = typeof document !== "undefined" && document.hidden;
+    if (!visible || docHidden || fullscreenState.open) {
       suspendSource();
       if (!visible && fullscreenState.open) setFullscreenState(prev => (prev.open ? { ...prev, open: false } : prev));
       return;
@@ -491,9 +444,21 @@ function useFileVideoPlaybackState({
 
   useEffect(() => {
     const onPageHide = () => suspendSource();
+    const onVisibilityChange = () => {
+      if (retiredRef.current) return;
+      if (typeof document !== "undefined" && document.hidden) {
+        suspendSource();
+      } else if (visible && !fullscreenState.open && suspendedRef.current) {
+        attachSource(!posterUrl || posterFailed || !knownDimsRef.current || rememberedTimeRef.current > 0);
+      }
+    };
     window.addEventListener("pagehide", onPageHide);
-    return () => window.removeEventListener("pagehide", onPageHide);
-  }, [suspendSource]);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("pagehide", onPageHide);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [attachSource, fullscreenState.open, posterFailed, posterUrl, suspendSource, visible]);
 
   const handleOpenInlineLightbox = useCallback((startTime: number, autoplay: boolean) => {
     setFullscreenState({ open: true, startTime, autoplay });
@@ -512,44 +477,6 @@ function useFileVideoPlaybackState({
     onOpenInlineLightbox: handleOpenInlineLightbox,
   });
 
-  const togglePlay = useCallback(() => {
-    const el = videoRef.current;
-    if (!el || fullscreenState.open) return;
-    if (failedMessage) {
-      setFailedMessage("");
-      attachSource(false);
-      el.load();
-    } else if (suspendedRef.current) {
-      attachSource(false);
-    }
-    if (!el.paused && !el.ended) {
-      el.pause();
-      clearTimers();
-      setPlaying(false);
-      return;
-    }
-    if (el.ended || previewFrameAtZeroRef.current) {
-      previewFrameAtZeroRef.current = false;
-      previewSeekPendingRef.current = false;
-      if (el.readyState >= 1) {
-        try {
-          el.currentTime = 0;
-        } catch {}
-      }
-    }
-    hasStartedRef.current = true;
-    setEnded(false);
-    scheduleLoading();
-    void el.play().catch(err => {
-      if ((err as { name?: string })?.name === "AbortError") return;
-      clearTimers();
-      setPlaying(false);
-      void probeFailure(el.error?.code).then(reason => {
-        if (reason) setFailedMessage(reason);
-      });
-    });
-  }, [attachSource, clearTimers, failedMessage, fullscreenState.open, probeFailure, scheduleLoading, videoRef]);
-
   return {
     dimsRef,
     knownDimsRef,
@@ -559,6 +486,8 @@ function useFileVideoPlaybackState({
     previewSeekPendingRef,
     hasStartedRef,
     suspendedRef,
+    retiredRef,
+    failedMessageRef,
     seekReleaseTimerRef,
     boxSize,
     playing,
@@ -581,24 +510,62 @@ function useFileVideoPlaybackState({
     setLiveDuration,
     loadingVisible,
     failedMessage,
-    setFailedMessage,
+    setFailedMessage: setFailedMessageState,
     fullscreenState,
     setFullscreenState,
     clearTimers,
+    hasActiveBufferTimers,
+    remember,
+    attachSource,
+    suspendSource,
     recomputeBoxSize,
     probeFailure,
-    scheduleLoading,
+    onBufferWait,
     openFullscreenLightbox,
-    togglePlay,
   };
 }
 
-export function FileVideoPreviewer(props: FileVideoPreviewerProps) {
-  const { filePath, mediaUrl, posterUrl, visible = true } = props;
-  const viewportRef = useRef<HTMLDivElement | null>(null);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const playBtnRef = useRef<HTMLButtonElement | null>(null);
-  const st = useFileVideoPlaybackState({ ...props, visible, videoRef, viewportRef });
+type FileVideoPlaybackState = ReturnType<typeof useFileVideoPlaybackState>;
+
+function createFileVideoHandlers(st: FileVideoPlaybackState, videoRef: React.RefObject<HTMLVideoElement | null>, visible: boolean) {
+  const togglePlay = () => {
+    const el = videoRef.current;
+    if (!el || st.retiredRef.current || st.fullscreenState.open) return;
+    if (st.failedMessageRef.current) {
+      st.setFailedMessage("");
+      st.attachSource(false);
+      el.load();
+    } else if (st.suspendedRef.current) {
+      st.attachSource(false);
+    }
+    if (!el.paused && !el.ended) {
+      el.pause();
+      st.clearTimers();
+      st.setPlaying(false);
+      return;
+    }
+    if (el.ended || st.previewFrameAtZeroRef.current) {
+      st.previewFrameAtZeroRef.current = false;
+      st.previewSeekPendingRef.current = false;
+      if (el.readyState >= 1) {
+        el.currentTime = 0;
+      }
+    }
+    st.hasStartedRef.current = true;
+    st.setEnded(false);
+    st.setFailedMessage("");
+    // 按 6072e9be6 恢复（LP-0746）：旧位置 assets/harness/file-preview.js:368-372,769，策略拦截自动播放时直接提示手动点击播放
+    void startMediaPlayback(el, {
+      isRetired: () => st.retiredRef.current,
+      isSuspended: () => st.suspendedRef.current,
+      onFailure: reason => {
+        st.clearTimers();
+        st.setPlaying(false);
+        if (!el.paused) el.pause();
+        st.setFailedMessage(reason);
+      },
+    });
+  };
 
   const handleVideoKeyDown = (event: KeyboardEvent<HTMLVideoElement>) => {
     if (event.ctrlKey || event.metaKey || event.altKey) return;
@@ -606,7 +573,7 @@ export function FileVideoPreviewer(props: FileVideoPreviewerProps) {
     if (!el) return;
     if (event.key === " " || event.key === "Enter") {
       event.preventDefault();
-      st.togglePlay();
+      togglePlay();
     } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
       const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
       if (!dur) return;
@@ -624,6 +591,184 @@ export function FileVideoPreviewer(props: FileVideoPreviewerProps) {
       st.setMuted(el.muted);
     }
   };
+
+  const clearSeekReleaseTimer = () => {
+    if (st.seekReleaseTimerRef.current !== null) {
+      clearTimeout(st.seekReleaseTimerRef.current);
+      st.seekReleaseTimerRef.current = null;
+    }
+  };
+  const syncTimeAfterSeekAbort = () => {
+    if (!st.seekingRef.current) return;
+    st.seekingRef.current = false;
+    const el = videoRef.current;
+    if (el && !st.previewFrameAtZeroRef.current && Number.isFinite(el.currentTime)) {
+      st.setCurrentTime(el.currentTime);
+    }
+  };
+
+  const videoHandlers = {
+    onContextMenu: (event: React.MouseEvent<HTMLVideoElement>) => event.preventDefault(),
+    onClick: (event: React.MouseEvent<HTMLVideoElement>) => {
+      event.preventDefault();
+      togglePlay();
+    },
+    onKeyDown: handleVideoKeyDown,
+    onPlay: () => {
+      // 按 6072e9be6 恢复（LP-0749）：旧位置 assets/harness/file-preview.js:1061-1071，不可见时原生 play 立即卸载释放连接
+      const isVisible = visible && (typeof document === "undefined" || !document.hidden);
+      if (!isVisible) {
+        st.suspendSource();
+        return;
+      }
+      st.hasStartedRef.current = true;
+      st.previewFrameAtZeroRef.current = false;
+      st.previewSeekPendingRef.current = false;
+      st.setFailedMessage("");
+      st.setPlaying(true);
+    },
+    onLoadedMetadata: (event: React.SyntheticEvent<HTMLVideoElement>) => {
+      const el = event.currentTarget;
+      if (st.suspendedRef.current) return;
+      if (el.videoWidth > 0 && el.videoHeight > 0) {
+        st.dimsRef.current = { w: el.videoWidth, h: el.videoHeight };
+        st.knownDimsRef.current = true;
+        st.recomputeBoxSize();
+      }
+      const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
+      if (dur > 0) {
+        st.setLiveDuration(dur);
+        st.setDuration(dur);
+      }
+      if (st.rememberedTimeRef.current > 0) {
+        st.previewFrameAtZeroRef.current = false;
+        st.previewSeekPendingRef.current = false;
+        const target = dur > 0 ? Math.min(st.rememberedTimeRef.current, dur) : st.rememberedTimeRef.current;
+        el.currentTime = target;
+        st.setCurrentTime(target);
+      } else if (!st.posterLoaded && !st.hasStartedRef.current && el.paused && el.readyState < 2 && dur > 0) {
+        st.previewSeekPendingRef.current = true;
+        st.previewFrameAtZeroRef.current = true;
+        el.currentTime = Math.min(0.05, dur / 10);
+      }
+    },
+    onLoadedData: (event: React.SyntheticEvent<HTMLVideoElement>) => {
+      if (event.currentTarget.readyState >= 2) st.setHasFrame(true);
+    },
+    onSeeked: () => {
+      if (st.previewSeekPendingRef.current) st.previewSeekPendingRef.current = false;
+    },
+    onCanPlay: (event: React.SyntheticEvent<HTMLVideoElement>) => {
+      if (event.currentTarget.readyState >= 2) st.setHasFrame(true);
+      if (event.currentTarget.readyState >= 3) st.clearTimers();
+    },
+    onPlaying: () => {
+      st.clearTimers();
+      st.setPlaying(true);
+      st.setHasFrame(true);
+      st.setFailedMessage("");
+    },
+    onWaiting: (event: React.SyntheticEvent<HTMLVideoElement>) => {
+      st.onBufferWait(event.currentTarget);
+    },
+    onStalled: (event: React.SyntheticEvent<HTMLVideoElement>) => {
+      // 按 6072e9be6 恢复（LP-0749）：旧位置 assets/harness/file-preview.js:1084-1087，readyState >= 3 不误判卡顿
+      if (event.currentTarget.readyState >= 3) return;
+      st.onBufferWait(event.currentTarget);
+    },
+    onTimeUpdate: (event: React.SyntheticEvent<HTMLVideoElement>) => {
+      const el = event.currentTarget;
+      // 按 6072e9be6 恢复（LP-0750）：旧位置 assets/harness/file-preview.js:1106-1113，readyState >= 3 时主动清残留缓冲/超时定时器
+      if ((st.loadingVisible || st.hasActiveBufferTimers()) && el.readyState >= 3) {
+        st.clearTimers();
+      }
+      if (st.seekingRef.current || st.previewFrameAtZeroRef.current) return;
+      const t = Number.isFinite(el.currentTime) ? el.currentTime : 0;
+      st.setCurrentTime(t);
+      st.remember(el);
+    },
+    onDurationChange: (event: React.SyntheticEvent<HTMLVideoElement>) => {
+      const dur = event.currentTarget.duration;
+      if (Number.isFinite(dur) && dur > 0) {
+        st.setLiveDuration(dur);
+        st.setDuration(dur);
+      }
+    },
+    onVolumeChange: (event: React.SyntheticEvent<HTMLVideoElement>) => st.setMuted(event.currentTarget.muted || event.currentTarget.volume === 0),
+    onPause: (event: React.SyntheticEvent<HTMLVideoElement>) => {
+      // 按 6072e9be6 恢复（LP-0750）：旧位置 assets/harness/file-preview.js:1100-1105，暂停立即记住进度
+      st.clearTimers();
+      st.remember(event.currentTarget);
+      st.setPlaying(false);
+    },
+    onEnded: () => {
+      st.clearTimers();
+      st.setPlaying(false);
+      st.setEnded(true);
+      st.rememberedTimeRef.current = 0;
+    },
+    onError: (event: React.SyntheticEvent<HTMLVideoElement>) => {
+      const el = event.currentTarget;
+      if (st.suspendedRef.current || !el.getAttribute("src")) return;
+      // 按 6072e9be6 恢复（LP-0750）：旧位置 assets/harness/file-preview.js:1120-1128，错误先记进度再清定时器并 HEAD 探活
+      st.remember(el);
+      st.clearTimers();
+      st.setPlaying(false);
+      void st.probeFailure(el.error?.code).then(reason => {
+        if (reason) st.setFailedMessage(reason);
+      });
+    },
+  };
+
+  const controlHandlers = {
+    onSeekInput: (next: number) => {
+      clearSeekReleaseTimer();
+      st.seekingRef.current = true;
+      st.setCurrentTime(next);
+    },
+    onSeekChange: (next: number) => {
+      clearSeekReleaseTimer();
+      st.seekingRef.current = false;
+      const el = videoRef.current;
+      if (Number.isFinite(next) && el) {
+        st.previewFrameAtZeroRef.current = false;
+        st.previewSeekPendingRef.current = false;
+        if (el.readyState >= 2) st.hasStartedRef.current = true;
+        el.currentTime = next;
+        st.rememberedTimeRef.current = next;
+        st.setCurrentTime(next);
+      }
+    },
+    onSeekPointerUp: () => {
+      if (!st.seekingRef.current) return;
+      clearSeekReleaseTimer();
+      st.seekReleaseTimerRef.current = setTimeout(() => {
+        st.seekReleaseTimerRef.current = null;
+        syncTimeAfterSeekAbort();
+      }, 0);
+    },
+    onSeekCancel: () => {
+      clearSeekReleaseTimer();
+      syncTimeAfterSeekAbort();
+    },
+    onToggleMute: () => {
+      const el = videoRef.current;
+      if (!el) return;
+      el.muted = !el.muted;
+      st.setMuted(el.muted);
+    },
+  };
+
+  return { togglePlay, videoHandlers, controlHandlers };
+}
+
+export function FileVideoPreviewer(props: FileVideoPreviewerProps) {
+  const { filePath, mediaUrl, posterUrl, visible = true } = props;
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const playBtnRef = useRef<HTMLButtonElement | null>(null);
+  const st = useFileVideoPlaybackState({ ...props, visible, videoRef, viewportRef });
+  const { togglePlay, videoHandlers, controlHandlers } = createFileVideoHandlers(st, videoRef, visible);
 
   const showError = Boolean(st.failedMessage);
   const showLoading = st.loadingVisible && !showError && st.playing;
@@ -665,97 +810,8 @@ export function FileVideoPreviewer(props: FileVideoPreviewerProps) {
           disablePictureInPicture
           disableRemotePlayback
           controlsList="nodownload noremoteplayback nofullscreen"
-          aria-label={`视频预览：${filePath}`}
-          onClick={event => {
-            event.preventDefault();
-            st.togglePlay();
-          }}
-          onKeyDown={handleVideoKeyDown}
-          onLoadedMetadata={event => {
-            const el = event.currentTarget;
-            if (st.suspendedRef.current) return;
-            if (el.videoWidth > 0 && el.videoHeight > 0) {
-              st.dimsRef.current = { w: el.videoWidth, h: el.videoHeight };
-              st.knownDimsRef.current = true;
-              st.recomputeBoxSize();
-            }
-            const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
-            if (dur > 0) {
-              st.setLiveDuration(dur);
-              st.setDuration(dur);
-            }
-            if (st.rememberedTimeRef.current > 0) {
-              st.previewFrameAtZeroRef.current = false;
-              st.previewSeekPendingRef.current = false;
-              const target = dur > 0 ? Math.min(st.rememberedTimeRef.current, dur) : st.rememberedTimeRef.current;
-              try {
-                el.currentTime = target;
-              } catch {}
-              st.setCurrentTime(target);
-            } else if (!st.posterLoaded && !st.hasStartedRef.current && el.paused && el.readyState < 2 && dur > 0) {
-              st.previewSeekPendingRef.current = true;
-              st.previewFrameAtZeroRef.current = true;
-              try {
-                el.currentTime = Math.min(0.05, dur / 10);
-              } catch {}
-            }
-          }}
-          onLoadedData={event => {
-            if (event.currentTarget.readyState >= 2) st.setHasFrame(true);
-          }}
-          onSeeked={() => {
-            if (st.previewSeekPendingRef.current) st.previewSeekPendingRef.current = false;
-          }}
-          onCanPlay={event => {
-            if (event.currentTarget.readyState >= 2) st.setHasFrame(true);
-            if (event.currentTarget.readyState >= 3) st.clearTimers();
-          }}
-          onPlaying={() => {
-            st.clearTimers();
-            st.setPlaying(true);
-            st.setHasFrame(true);
-            st.setFailedMessage("");
-          }}
-          onWaiting={() => {
-            if (!st.suspendedRef.current && !showError) st.scheduleLoading();
-          }}
-          onStalled={() => {
-            if (!st.suspendedRef.current && !showError) st.scheduleLoading();
-          }}
-          onTimeUpdate={event => {
-            const el = event.currentTarget;
-            if (st.seekingRef.current || st.previewFrameAtZeroRef.current) return;
-            const t = Number.isFinite(el.currentTime) ? el.currentTime : 0;
-            st.setCurrentTime(t);
-            if (el.readyState >= 1) st.rememberedTimeRef.current = el.ended ? 0 : t;
-          }}
-          onDurationChange={event => {
-            const dur = event.currentTarget.duration;
-            if (Number.isFinite(dur) && dur > 0) {
-              st.setLiveDuration(dur);
-              st.setDuration(dur);
-            }
-          }}
-          onVolumeChange={event => st.setMuted(event.currentTarget.muted || event.currentTarget.volume === 0)}
-          onPause={() => {
-            st.clearTimers();
-            st.setPlaying(false);
-          }}
-          onEnded={() => {
-            st.clearTimers();
-            st.setPlaying(false);
-            st.setEnded(true);
-            st.rememberedTimeRef.current = 0;
-          }}
-          onError={event => {
-            const el = event.currentTarget;
-            if (st.suspendedRef.current || !el.getAttribute("src")) return;
-            st.clearTimers();
-            st.setPlaying(false);
-            void st.probeFailure(el.error?.code).then(reason => {
-              if (reason) st.setFailedMessage(reason);
-            });
-          }}
+          aria-label={`视频：${filePath}`}
+          {...videoHandlers}
           className="file-video-player block h-full w-full cursor-pointer bg-transparent object-contain outline-none"
         />
 
@@ -795,14 +851,15 @@ export function FileVideoPreviewer(props: FileVideoPreviewerProps) {
           showLoading={showLoading}
           showError={showError}
           failedMessage={st.failedMessage}
-          onTogglePlay={st.togglePlay}
+          onTogglePlay={togglePlay}
           onRetry={() => {
             playBtnRef.current?.focus({ preventScroll: true });
-            st.togglePlay();
+            togglePlay();
           }}
         />
 
         <FileVideoControlsBar
+          filePath={filePath}
           playBtnRef={playBtnRef}
           playing={st.playing}
           playLabel={playLabel}
@@ -810,38 +867,8 @@ export function FileVideoPreviewer(props: FileVideoPreviewerProps) {
           effectiveDuration={st.liveDuration || st.duration}
           canSeek={st.liveDuration > 0}
           muted={st.muted}
-          onTogglePlay={st.togglePlay}
-          onSeekInput={next => {
-            if (st.seekReleaseTimerRef.current !== null) clearTimeout(st.seekReleaseTimerRef.current);
-            st.seekingRef.current = true;
-            st.setCurrentTime(next);
-          }}
-          onSeekChange={next => {
-            if (st.seekReleaseTimerRef.current !== null) clearTimeout(st.seekReleaseTimerRef.current);
-            st.seekingRef.current = false;
-            const el = videoRef.current;
-            if (Number.isFinite(next) && el) {
-              st.previewFrameAtZeroRef.current = false;
-              st.previewSeekPendingRef.current = false;
-              if (el.readyState >= 2) st.hasStartedRef.current = true;
-              el.currentTime = next;
-              st.rememberedTimeRef.current = next;
-              st.setCurrentTime(next);
-            }
-          }}
-          onSeekPointerUp={() => {
-            if (!st.seekingRef.current) return;
-            if (st.seekReleaseTimerRef.current !== null) clearTimeout(st.seekReleaseTimerRef.current);
-            st.seekReleaseTimerRef.current = setTimeout(() => {
-              st.seekingRef.current = false;
-            }, 0);
-          }}
-          onToggleMute={() => {
-            const el = videoRef.current;
-            if (!el) return;
-            el.muted = !el.muted;
-            st.setMuted(el.muted);
-          }}
+          onTogglePlay={togglePlay}
+          {...controlHandlers}
           onFullscreen={st.openFullscreenLightbox}
         />
       </div>

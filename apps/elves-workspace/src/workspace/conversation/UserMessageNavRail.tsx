@@ -1,206 +1,136 @@
-import { Button, cn } from "@elves/ui";
-import { type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { cn } from "@elves/ui";
+import {
+  type FocusEvent as ReactFocusEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MutableRefObject,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   USER_MSG_NAV_FLASH_MS,
   USER_MSG_NAV_HOVER_DELAY_MS as PROTOCOL_MIN_HOVER_DELAY_MS,
   USER_MSG_NAV_TICK_STEP_PX,
   computeProximityLevels,
-  createBookmarkStore,
 } from "../../protocol/conversation/user-message-nav";
-import { formatNavJumpFailureMessage } from "../../protocol/conversation/user-message-nav-status";
+import { notice as protocolNotice } from "../../protocol/ui/host-hooks";
 import { useThemeStore } from "../../stores/themeStore";
-import {
-  type TranscriptItem,
-  USER_MSG_NAV_GROUP_SIZE,
-  type UserMessageNavEntry,
-  extractUserMessageNavEntries,
-  groupUserMessageNavEntries,
-  shouldShowUserMessageNavRail,
-} from "./conversationModel";
 import {
   NavPreviewBubble,
   type NavArtifactChip,
   type NavRemoteEntry,
   type NavRemoteJumpResult,
   type ResolvedNavEntry,
-  deriveItemArtifacts,
-  isNavShortcutBlockedTarget,
   resolveNavScrollBehavior,
 } from "./UserMessageNavPreview";
+import {
+  type NavPreviewState,
+  NavSyncErrorNotice,
+  NavTickGroup,
+  useNavRailRemoteJump,
+  useNavRailTrackScrub,
+  useNavRailTurnIndexEntries,
+} from "./UserMessageNavRailParts";
+import {
+  type NavRailKeyAction,
+  type NavRailTurnIndexDriverOptions,
+  type NavRailTurnIndexDriverState,
+  type NavRailTurnIndexTarget,
+  type NavTurnIndexResponseLike,
+  type RemoteNavJumpOutcome,
+  type StableNavEntryGroup,
+  type UserMessageNavRailProps,
+  computeStableNavGroups,
+  createNavRailTurnIndexDriver,
+  evaluateNavRailKeyAction,
+  mergeLocalAndRemoteNavEntries,
+  resolveGlobalNavShortcutTarget,
+  resolveLiveNavPreviewEntry,
+  resolveNavEntryIndexFromTrackY,
+  resolveTrackPointerEndAction,
+  runRemoteNavEntryJump,
+  scheduleNavIdleTask,
+  shouldCloseNavPreviewOnBlur,
+} from "./userMessageNavRailModel";
 
 export { USER_MSG_NAV_FLASH_MS, USER_MSG_NAV_TICK_STEP_PX, resolveNavScrollBehavior };
 export type { NavArtifactChip, NavRemoteEntry, NavRemoteJumpResult, ResolvedNavEntry };
-
-export interface UserMessageNavRailProps {
-  readonly items: readonly TranscriptItem[];
-  readonly leftGutterPx: number;
-  readonly isDesktopMain: boolean;
-  readonly enabled?: boolean;
-  readonly ownerScope?: string;
-  readonly threadId?: string | null;
-  readonly activeMessageId?: string | null;
-  readonly hoverDelayMs?: number;
-  readonly remoteEntries?: readonly NavRemoteEntry[];
-  readonly syncErrorMessage?: string | null;
-  readonly onRetrySync?: () => void;
-  readonly onBeforeScrollNavigate?: () => void;
-  readonly onJumpToMessage: (messageId: string, entry: UserMessageNavEntry) => void;
-  readonly onJumpToRemoteTurn?: (entry: ResolvedNavEntry, options: { readonly signal: AbortSignal }) => Promise<NavRemoteJumpResult>;
-  readonly onScrollToVirtualTurn?: (entry: ResolvedNavEntry) => void;
-  readonly onNotice?: (message: string, isError?: boolean) => void;
-  readonly storage?: Storage;
-  readonly className?: string;
-}
-
-const PROXIMITY_BAR_WIDTH_CLASS: Readonly<Record<number, string>> = {
-  0: "w-[26px] bg-fg",
-  1: "w-[20px] bg-fg/80",
-  2: "w-[14px] bg-muted/75",
-  3: "w-[10px] bg-muted/60",
+export {
+  type NavRailKeyAction,
+  type NavRailTurnIndexDriverOptions,
+  type NavRailTurnIndexDriverState,
+  type NavRailTurnIndexTarget,
+  type NavTurnIndexResponseLike,
+  type RemoteNavJumpOutcome,
+  type StableNavEntryGroup,
+  type UserMessageNavRailProps,
+  computeStableNavGroups,
+  createNavRailTurnIndexDriver,
+  evaluateNavRailKeyAction,
+  mergeLocalAndRemoteNavEntries,
+  resolveGlobalNavShortcutTarget,
+  resolveLiveNavPreviewEntry,
+  resolveNavEntryIndexFromTrackY,
+  resolveTrackPointerEndAction,
+  runRemoteNavEntryJump,
+  scheduleNavIdleTask,
+  shouldCloseNavPreviewOnBlur,
 };
 
-/**
- * OPT-012 左侧用户消息导览刻度栏（UserMessageNavRail）：
- * - 严格在桌面主会话、已确认用户消息 >= 4 条且左侧留白 >= 48px 时显示；
- * - 强制最小 300ms 悬停延迟（移出取消、已开预览 0ms 连续切项、移入预览卡保活）、邻项 data-proximity 0/1/2/3 波浪梯度；
- * - 64 项分组、书签按 scope+threadId 隔离持久化（复用 protocol/user-message-nav.ts::createBookmarkStore）、点击书签不冒泡不跳转；
- * - 按住拖扫仅即时定位已加载项（扫过未加载项不触发远端补载，松手抑制合成 click）；
- * - 键盘 ArrowUp/Down 漫游、ArrowRight 进书签、Esc 回焦、全局 Alt+ArrowUp/Down 避让输入/模态/右侧栏/隐藏容器。
- */
-export function UserMessageNavRail({
-  items,
-  leftGutterPx,
-  isDesktopMain,
-  enabled = true,
-  ownerScope = "default",
-  threadId = null,
-  activeMessageId = null,
-  hoverDelayMs = PROTOCOL_MIN_HOVER_DELAY_MS,
-  remoteEntries,
-  syncErrorMessage = null,
-  onRetrySync,
-  onBeforeScrollNavigate,
-  onJumpToMessage,
-  onJumpToRemoteTurn,
-  onScrollToVirtualTurn,
-  onNotice,
-  storage,
-  className,
-}: UserMessageNavRailProps) {
-  const reducedMotion = useThemeStore(state => state.reducedMotion);
-  // 强制最小 300ms 悬停延迟，即使外部错误传入更小值也钳位至 300ms
-  const effectiveHoverDelayMs = Math.max(PROTOCOL_MIN_HOVER_DELAY_MS, Number.isFinite(hoverDelayMs) ? hoverDelayMs : PROTOCOL_MIN_HOVER_DELAY_MS);
-
-  const localItemById = useMemo(() => {
-    const map = new Map<string, TranscriptItem>();
-    for (const item of items) map.set(item.id, item);
-    return map;
-  }, [items]);
-
-  const entries = useMemo<readonly ResolvedNavEntry[]>(() => {
-    const localEntries = extractUserMessageNavEntries(items).map<ResolvedNavEntry>(entry => ({
-      ...entry,
-      loaded: true,
-      artifacts: deriveItemArtifacts(localItemById.get(entry.messageId)),
-      bookmarkKey: entry.id || entry.messageId || null,
-    }));
-    if (!remoteEntries || remoteEntries.length === 0) return localEntries;
-
-    const localByTurn = new Map<string, ResolvedNavEntry>();
-    for (const entry of localEntries) {
-      if (entry.turnId) localByTurn.set(entry.turnId, entry);
-      if (entry.messageId) localByTurn.set(entry.messageId, entry);
-    }
-
-    const merged: ResolvedNavEntry[] = [];
-    const consumedLocal = new Set<string>();
-    for (const remote of remoteEntries) {
-      const matched = (remote.turnId && localByTurn.get(remote.turnId)) || (remote.messageId && localByTurn.get(remote.messageId)) || null;
-      if (matched) {
-        consumedLocal.add(matched.id);
-        merged.push({
-          ...matched,
-          ordinal: merged.length + 1,
-          artifacts: matched.artifacts.length > 0 ? matched.artifacts : (remote.artifacts ?? []),
-        });
-      } else {
-        const stableKey =
-          remote.bookmarkKey !== undefined
-            ? remote.bookmarkKey
-            : remote.turnId || remote.messageId || (remote.turnSeq != null ? `seq:${remote.turnSeq}` : null);
-        merged.push({
-          id: remote.id,
-          ordinal: merged.length + 1,
-          messageId: remote.messageId || remote.id,
-          turnId: remote.turnId ?? null,
-          turnSeq: remote.turnSeq ?? null,
-          userPreview: remote.userPreview,
-          replyPreview: remote.replyPreview ?? "",
-          loaded: remote.loaded === true,
-          artifacts: remote.artifacts ?? [],
-          bookmarkKey: stableKey,
-        });
-      }
-    }
-    for (const local of localEntries) {
-      if (!consumedLocal.has(local.id)) {
-        merged.push({ ...local, ordinal: merged.length + 1 });
-      }
-    }
-    return merged;
-  }, [items, localItemById, remoteEntries]);
-
-  const visible = shouldShowUserMessageNavRail(entries.length, leftGutterPx, { isDesktopMain, enabled });
-  const groups = useMemo(() => groupUserMessageNavEntries(entries, USER_MSG_NAV_GROUP_SIZE), [entries]);
-  const [selectedGroupIdx, setSelectedGroupIdx] = useState(0);
-  const safeGroupIdx = groups.length > 0 ? Math.min(selectedGroupIdx, groups.length - 1) : 0;
-  const activeGroup = groups[safeGroupIdx] ?? null;
-  const visibleEntries = (activeGroup?.entries ?? []) as readonly ResolvedNavEntry[];
-
-  const bookmarkStore = useMemo(
-    () =>
-      createBookmarkStore({
-        storage: storage ?? (typeof window !== "undefined" ? window.localStorage : null),
-      }),
-    [storage],
-  );
-  const [bookmarks, setBookmarks] = useState<Set<string>>(() => (threadId ? new Set<string>(bookmarkStore.list(ownerScope, threadId)) : new Set<string>()));
+function useNavRailPreviewAndKeyboard({
+  entries,
+  visible,
+  ownerScope,
+  threadId,
+  resetScopeToken,
+  effectiveHoverDelayMs,
+  scrubbing,
+  asideRef,
+  trackRef,
+}: {
+  readonly entries: readonly ResolvedNavEntry[];
+  readonly visible: boolean;
+  readonly ownerScope: string;
+  readonly threadId: string | null;
+  readonly resetScopeToken: unknown;
+  readonly effectiveHoverDelayMs: number;
+  readonly scrubbing: boolean;
+  readonly asideRef: MutableRefObject<HTMLElement | null>;
+  readonly trackRef: MutableRefObject<HTMLDivElement | null>;
+}) {
   const [hoveredIdx, setHoveredIdx] = useState<number>(-1);
-  const [previewState, setPreviewState] = useState<{ entry: ResolvedNavEntry; topPx: number; index: number } | null>(null);
-  const [loadingEntryId, setLoadingEntryId] = useState<string | null>(null);
-  const [jumpErrorByEntry, setJumpErrorByEntry] = useState<Readonly<Record<string, string>>>({});
-  const [scrubbing, setScrubbing] = useState(false);
-  const suppressNextFocusPreviewRef = useRef(false);
+  const [previewState, setPreviewState] = useState<NavPreviewState | null>(null);
 
-  const asideRef = useRef<HTMLElement | null>(null);
-  const trackRef = useRef<HTMLDivElement | null>(null);
   const tickRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
   const bookmarkBtnRef = useRef<HTMLButtonElement | null>(null);
   const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const previewOpenRef = useRef(false);
-  const scrubbingMovedRef = useRef(false);
-  const scrubbingEntryRef = useRef<ResolvedNavEntry | null>(null);
-  const suppressClickUntilRef = useRef<number>(0);
-  const remoteAbortRef = useRef<AbortController | null>(null);
+  const suppressNextFocusPreviewRef = useRef(false);
+  const pointerInsideRailRef = useRef(false);
+  const pointerInsidePreviewRef = useRef(false);
+  const pendingFocusBookmarkRef = useRef(false);
 
   previewOpenRef.current = previewState !== null;
 
+  // 按 6072e9be6 恢复（LP-0589）：刻度按 ArrowRight 刚打开预览时，待书签按钮挂载后自动聚焦
+  useLayoutEffect(() => {
+    if (!pendingFocusBookmarkRef.current || !previewState) return;
+    pendingFocusBookmarkRef.current = false;
+    const btn = bookmarkBtnRef.current;
+    if (btn && !btn.disabled) btn.focus();
+  }, [previewState]);
+
   useEffect(() => {
-    setBookmarks(threadId ? new Set<string>(bookmarkStore.list(ownerScope, threadId)) : new Set<string>());
     setPreviewState(null);
     setHoveredIdx(-1);
-    setLoadingEntryId(null);
-    setJumpErrorByEntry({});
-    remoteAbortRef.current?.abort();
-    remoteAbortRef.current = null;
-  }, [bookmarkStore, ownerScope, threadId]);
+  }, [resetScopeToken, ownerScope, threadId]);
 
-  // 隐藏时立即中止在途远程加载请求
   useEffect(() => {
     if (!visible) {
-      remoteAbortRef.current?.abort();
-      remoteAbortRef.current = null;
       setPreviewState(null);
       setHoveredIdx(-1);
     }
@@ -217,22 +147,7 @@ export function UserMessageNavRail({
     }
   }, []);
 
-  useEffect(
-    () => () => {
-      clearTimers();
-      remoteAbortRef.current?.abort();
-    },
-    [clearTimers],
-  );
-
-  const toggleBookmark = useCallback(
-    (bookmarkKey: string) => {
-      if (!threadId || !bookmarkKey) return;
-      bookmarkStore.toggle(ownerScope, threadId, bookmarkKey);
-      setBookmarks(new Set<string>(bookmarkStore.list(ownerScope, threadId)));
-    },
-    [bookmarkStore, ownerScope, threadId],
-  );
+  useEffect(() => () => clearTimers(), [clearTimers]);
 
   const schedulePreviewShow = useCallback(
     (entry: ResolvedNavEntry, topPx: number, index: number, immediate = false) => {
@@ -260,179 +175,274 @@ export function UserMessageNavRail({
     }, 180);
   }, [clearTimers, scrubbing]);
 
-  const executeEntryJump = useCallback(
-    async (entry: ResolvedNavEntry) => {
-      onBeforeScrollNavigate?.();
-      if (entry.loaded) {
-        onJumpToMessage(entry.messageId, entry);
-        return;
-      }
-      if (!onJumpToRemoteTurn) return;
-      remoteAbortRef.current?.abort();
-      const abortController = new AbortController();
-      remoteAbortRef.current = abortController;
-      setLoadingEntryId(entry.id);
-      setJumpErrorByEntry(prev => {
-        if (!prev[entry.id]) return prev;
-        const next = { ...prev };
-        delete next[entry.id];
-        return next;
-      });
-      try {
-        const result = await onJumpToRemoteTurn(entry, { signal: abortController.signal });
-        if (abortController.signal.aborted) return;
-        if (!result?.ok) {
-          const msg = formatNavJumpFailureMessage(result);
-          setJumpErrorByEntry(prev => ({ ...prev, [entry.id]: msg }));
-          onNotice?.(msg, true);
-          return;
-        }
-        const resolvedMsgId = result.messageId || result.turnId || entry.messageId;
-        onJumpToMessage(resolvedMsgId, { ...entry, messageId: resolvedMsgId, turnId: result.turnId ?? entry.turnId });
-      } catch (error) {
-        if (abortController.signal.aborted) return;
-        const msg = formatNavJumpFailureMessage(error);
-        setJumpErrorByEntry(prev => ({ ...prev, [entry.id]: msg }));
-        onNotice?.(msg, true);
-      } finally {
-        if (remoteAbortRef.current === abortController) {
-          remoteAbortRef.current = null;
-          setLoadingEntryId(null);
-        }
+  // 按 6072e9be6 恢复（LP-0588）：焦点移出整个导航根节点时关闭预览卡
+  const handleRootBlur = useCallback(
+    (event: ReactFocusEvent<HTMLElement>) => {
+      if (
+        shouldCloseNavPreviewOnBlur({
+          relatedTarget: event.relatedTarget,
+          rootEl: asideRef.current,
+          pointerInsideRail: pointerInsideRailRef.current,
+          pointerInsidePreview: pointerInsidePreviewRef.current,
+        })
+      ) {
+        clearTimers();
+        setPreviewState(null);
+        setHoveredIdx(-1);
       }
     },
-    [onBeforeScrollNavigate, onJumpToMessage, onJumpToRemoteTurn, onNotice],
+    [asideRef, clearTimers],
   );
 
-  // 全局 Alt+ArrowUp / Alt+ArrowDown 快捷键（避让 defaultPrevented / 输入区 / 模态框 / 右侧栏 / 隐藏容器）
-  useEffect(() => {
-    if (!visible || entries.length === 0 || typeof window === "undefined") return;
-    const handleGlobalKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || !event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-      if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
-      if (isNavShortcutBlockedTarget(event.target, asideRef.current)) return;
-      event.preventDefault();
-      const currentIdx = entries.findIndex(e => e.messageId === activeMessageId);
-      const baseIdx = currentIdx >= 0 ? currentIdx : event.key === "ArrowUp" ? entries.length - 1 : 0;
-      const delta = event.key === "ArrowDown" ? 1 : -1;
-      const nextIdx = Math.max(0, Math.min(entries.length - 1, baseIdx + delta));
-      const target = entries[nextIdx];
-      if (target) {
-        void executeEntryJump(target);
-      }
-    };
-    window.addEventListener("keydown", handleGlobalKeyDown);
-    return () => window.removeEventListener("keydown", handleGlobalKeyDown);
-  }, [activeMessageId, entries, executeEntryJump, visible]);
-
-  const resolveEntryFromPointerY = useCallback(
-    (clientY: number): { entry: ResolvedNavEntry; topPx: number; index: number } | null => {
-      const track = trackRef.current;
-      if (!track || visibleEntries.length === 0) return null;
-      const rect = track.getBoundingClientRect();
-      if (rect.height <= 0) return null;
-      const ratio = Math.min(1, Math.max(0, (clientY - rect.top) / rect.height));
-      const idx = Math.min(visibleEntries.length - 1, Math.floor(ratio * visibleEntries.length));
-      const entry = visibleEntries[idx];
-      if (!entry) return null;
-      return { entry, topPx: Math.max(8, Math.min(rect.height - 8, clientY - rect.top)), index: idx };
-    },
-    [visibleEntries],
-  );
-
-  const handleTrackPointerDown = useCallback(
-    (event: ReactPointerEvent<HTMLDivElement>) => {
-      if (event.button !== 0) return;
-      const hit = resolveEntryFromPointerY(event.clientY);
-      if (!hit) return;
-      event.currentTarget.setPointerCapture?.(event.pointerId);
-      setScrubbing(true);
-      scrubbingMovedRef.current = false;
-      scrubbingEntryRef.current = hit.entry;
-      setHoveredIdx(hit.index);
-      schedulePreviewShow(hit.entry, hit.topPx, hit.index, true);
-    },
-    [resolveEntryFromPointerY, schedulePreviewShow],
-  );
-
-  const handleTrackPointerMove = useCallback(
-    (event: ReactPointerEvent<HTMLDivElement>) => {
-      if (!scrubbing) return;
-      const hit = resolveEntryFromPointerY(event.clientY);
-      if (!hit) return;
-      if (scrubbingEntryRef.current?.id !== hit.entry.id) {
-        scrubbingMovedRef.current = true;
-      }
-      scrubbingEntryRef.current = hit.entry;
-      setHoveredIdx(hit.index);
-      setPreviewState(hit);
-      // 拖扫期间仅即时定位已加载项，扫过未加载项绝不触发远程补载
-      if (hit.entry.loaded) {
-        onBeforeScrollNavigate?.();
-        if (onScrollToVirtualTurn) onScrollToVirtualTurn(hit.entry);
-        else onJumpToMessage(hit.entry.messageId, hit.entry);
-      }
-    },
-    [onBeforeScrollNavigate, onJumpToMessage, onScrollToVirtualTurn, resolveEntryFromPointerY, scrubbing],
-  );
-
-  const handleTrackPointerUp = useCallback(
-    (event: ReactPointerEvent<HTMLDivElement>) => {
-      if (!scrubbing) return;
-      event.currentTarget.releasePointerCapture?.(event.pointerId);
-      setScrubbing(false);
-      const target = scrubbingEntryRef.current;
-      const didScrubMove = scrubbingMovedRef.current;
-      scrubbingEntryRef.current = null;
-      scrubbingMovedRef.current = false;
-      if (didScrubMove) {
-        // 拖扫释放后抑制紧随的合成 click，防止对未加载项误触发远程补载或重复跳转
-        suppressClickUntilRef.current = Date.now() + 260;
-      } else if (target && target.loaded) {
-        onBeforeScrollNavigate?.();
-        onJumpToMessage(target.messageId, target);
-      }
-      schedulePreviewHide();
-    },
-    [onBeforeScrollNavigate, onJumpToMessage, schedulePreviewHide, scrubbing],
-  );
-
-  const cancelScrubbing = useCallback(() => {
-    setScrubbing(false);
-    scrubbingMovedRef.current = false;
-    scrubbingEntryRef.current = null;
-    setPreviewState(null);
-    setHoveredIdx(-1);
+  const registerTickRef = useCallback((index: number, node: HTMLButtonElement | null) => {
+    if (node) tickRefs.current.set(index, node);
+    else tickRefs.current.delete(index);
   }, []);
 
-  const proximityLevels = useMemo(
-    () => (hoveredIdx >= 0 ? computeProximityLevels(hoveredIdx, visibleEntries.length) : null),
-    [hoveredIdx, visibleEntries.length],
+  const handleTickFocus = useCallback(
+    (entry: ResolvedNavEntry, idx: number, buttonEl: HTMLButtonElement) => {
+      if (suppressNextFocusPreviewRef.current) {
+        suppressNextFocusPreviewRef.current = false;
+        return;
+      }
+      const trackTop = trackRef.current?.getBoundingClientRect().top ?? 0;
+      const tickRect = buttonEl.getBoundingClientRect();
+      setHoveredIdx(idx);
+      schedulePreviewShow(entry, tickRect.top - trackTop + tickRect.height / 2, idx, true);
+    },
+    [schedulePreviewShow, trackRef],
   );
 
-  if (syncErrorMessage && isDesktopMain && enabled && leftGutterPx >= 48) {
-    return (
-      <aside
-        ref={asideRef}
-        data-role="user-message-nav-rail"
-        data-sync-error="true"
-        aria-label="用户消息导览同步提示"
-        className={cn(
-          "pointer-events-auto absolute top-4 left-2 z-20 flex max-w-[200px] flex-col gap-1 rounded-[8px] border border-line bg-surface p-2 text-[0.78571rem] text-warning-text shadow",
-          className,
-        )}
-      >
-        <span>{syncErrorMessage}</span>
-        {onRetrySync ? (
-          <Button variant="secondary" size="sm" compact onClick={onRetrySync}>
-            重试加载目录
-          </Button>
-        ) : null}
-      </aside>
-    );
-  }
+  const handleTickHover = useCallback(
+    (entry: ResolvedNavEntry, idx: number, buttonEl: HTMLButtonElement) => {
+      const trackTop = trackRef.current?.getBoundingClientRect().top ?? 0;
+      const tickRect = buttonEl.getBoundingClientRect();
+      setHoveredIdx(idx);
+      schedulePreviewShow(entry, tickRect.top - trackTop + tickRect.height / 2, idx);
+    },
+    [schedulePreviewShow, trackRef],
+  );
 
-  if (!visible || visibleEntries.length === 0) return null;
+  // 按 6072e9be6 恢复（LP-0589）：键盘刻度漫游避让 Alt+Arrow、ArrowRight 先开预览并检查书签禁态、Esc 阻断冒泡
+  const handleTickKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLButtonElement>, idx: number) => {
+      const entry = entries[idx];
+      const canBookmark = Boolean(entry?.bookmarkKey && threadId);
+      const action = evaluateNavRailKeyAction({
+        key: event.key,
+        altKey: event.altKey,
+        source: "tick",
+        index: idx,
+        totalEntries: entries.length,
+        previewOpen: previewOpenRef.current,
+        canBookmark,
+      });
+      if (action.kind === "noop") return;
+      if (action.preventDefault) event.preventDefault();
+      if (action.stopPropagation) event.stopPropagation();
+      if (action.kind === "focus-tick") {
+        tickRefs.current.get(action.targetIndex)?.focus();
+      } else if (action.kind === "open-and-focus-bookmark") {
+        if (action.openPreview && entry) {
+          const trackTop = trackRef.current?.getBoundingClientRect().top ?? 0;
+          const tickRect = event.currentTarget.getBoundingClientRect();
+          setHoveredIdx(idx);
+          schedulePreviewShow(entry, tickRect.top - trackTop + tickRect.height / 2, idx, true);
+        }
+        if (action.focusBookmark) {
+          const btn = bookmarkBtnRef.current;
+          if (btn && !btn.disabled) btn.focus();
+          else pendingFocusBookmarkRef.current = true;
+        }
+      } else if (action.kind === "close-preview") {
+        clearTimers();
+        setPreviewState(null);
+        setHoveredIdx(-1);
+        suppressNextFocusPreviewRef.current = true;
+        tickRefs.current.get(action.targetIndex)?.focus();
+      }
+    },
+    [clearTimers, entries, schedulePreviewShow, threadId, trackRef],
+  );
+
+  const handlePreviewKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLElement>) => {
+      if (!previewState) return;
+      const isBookmarkTarget = event.target === bookmarkBtnRef.current;
+      const action = evaluateNavRailKeyAction({
+        key: event.key,
+        altKey: event.altKey,
+        source: isBookmarkTarget ? "bookmark" : "preview",
+        index: previewState.index,
+        totalEntries: entries.length,
+        previewOpen: true,
+        canBookmark: Boolean(previewState.entry.bookmarkKey && threadId),
+      });
+      if (action.kind === "noop") return;
+      if (action.preventDefault) event.preventDefault();
+      if (action.stopPropagation) event.stopPropagation();
+      if (action.kind === "focus-tick") {
+        tickRefs.current.get(action.targetIndex)?.focus();
+      } else if (action.kind === "close-preview") {
+        clearTimers();
+        setPreviewState(null);
+        setHoveredIdx(-1);
+        suppressNextFocusPreviewRef.current = true;
+        tickRefs.current.get(action.targetIndex)?.focus();
+      }
+    },
+    [clearTimers, entries.length, previewState, threadId],
+  );
+
+  return {
+    hoveredIdx,
+    setHoveredIdx,
+    previewState,
+    setPreviewState,
+    bookmarkBtnRef,
+    hideTimerRef,
+    pointerInsideRailRef,
+    pointerInsidePreviewRef,
+    clearTimers,
+    schedulePreviewShow,
+    schedulePreviewHide,
+    handleRootBlur,
+    registerTickRef,
+    handleTickFocus,
+    handleTickHover,
+    handleTickKeyDown,
+    handlePreviewKeyDown,
+  };
+}
+
+/**
+ * OPT-012 左侧用户消息导览刻度栏（UserMessageNavRail）：
+ * - 严格在桌面主会话、已确认用户消息 >= 4 条且左侧留白 >= 48px 时显示；
+ * - 强制最小 300ms 悬停延迟（移出取消、已开预览 0ms 连续切项、移入预览卡保活）、邻项 data-proximity 0/1/2/3 波浪梯度；
+ * - 64 项分组、书签按 scope+threadId 隔离持久化（复用 protocol/user-message-nav.ts::createBookmarkStore）、点击书签不冒泡不跳转；
+ * - 按住拖扫仅即时定位已加载项（扫过未加载项不触发远端补载，松手抑制合成 click）；
+ * - 键盘 ArrowUp/Down 漫游、ArrowRight 进书签、Esc 回焦、全局 Alt+ArrowUp/Down 避让输入/模态/右侧栏/隐藏容器。
+ */
+export function UserMessageNavRail({
+  items,
+  leftGutterPx,
+  isDesktopMain,
+  enabled = true,
+  ownerScope = "default",
+  threadId = null,
+  activeMessageId = null,
+  hoverDelayMs = PROTOCOL_MIN_HOVER_DELAY_MS,
+  remoteEntries,
+  readTurnIndex,
+  onNavGutterEligibleChange,
+  syncErrorMessage = null,
+  syncLoading = false,
+  onRetrySync,
+  onBeforeScrollNavigate,
+  onJumpToMessage,
+  onJumpToRemoteTurn,
+  verifyRemoteTarget,
+  onScrollToVirtualTurn,
+  // 按 6072e9be6 恢复（LP-0593）：旧位置 assets/harness/features/conversation/user-message-nav.js:786；未传回调时默认回落全局 protocolNotice。
+  onNotice = protocolNotice,
+  storage,
+  className,
+}: UserMessageNavRailProps) {
+  const reducedMotion = useThemeStore(state => state.reducedMotion);
+  // 强制最小 300ms 悬停延迟，即使外部错误传入更小值也钳位至 300ms
+  const effectiveHoverDelayMs = Math.max(PROTOCOL_MIN_HOVER_DELAY_MS, Number.isFinite(hoverDelayMs) ? hoverDelayMs : PROTOCOL_MIN_HOVER_DELAY_MS);
+
+  const { entries, groups, visible } = useNavRailTurnIndexEntries({
+    items,
+    leftGutterPx,
+    isDesktopMain,
+    enabled,
+    ownerScope,
+    threadId,
+    remoteEntries,
+    readTurnIndex,
+    onNavGutterEligibleChange,
+  });
+
+  const [scrubbing, setScrubbing] = useState(false);
+  const asideRef = useRef<HTMLElement | null>(null);
+  const trackRef = useRef<HTMLDivElement | null>(null);
+  const suppressClickUntilRef = useRef<number>(0);
+
+  const { bookmarkStore, bookmarks, loadingEntryId, jumpErrorByEntry, toggleBookmark, executeEntryJump } = useNavRailRemoteJump({
+    entries,
+    visible,
+    ownerScope,
+    threadId,
+    activeMessageId,
+    storage,
+    asideRef,
+    onBeforeScrollNavigate,
+    onJumpToMessage,
+    onJumpToRemoteTurn,
+    verifyRemoteTarget,
+    onNotice,
+  });
+
+  const {
+    hoveredIdx,
+    setHoveredIdx,
+    previewState,
+    setPreviewState,
+    bookmarkBtnRef,
+    hideTimerRef,
+    pointerInsideRailRef,
+    pointerInsidePreviewRef,
+    clearTimers,
+    schedulePreviewShow,
+    schedulePreviewHide,
+    handleRootBlur,
+    registerTickRef,
+    handleTickFocus,
+    handleTickHover,
+    handleTickKeyDown,
+    handlePreviewKeyDown,
+  } = useNavRailPreviewAndKeyboard({
+    entries,
+    visible,
+    ownerScope,
+    threadId,
+    resetScopeToken: bookmarkStore,
+    effectiveHoverDelayMs,
+    scrubbing,
+    asideRef,
+    trackRef,
+  });
+
+  const { handleTrackPointerDown, handleTrackPointerMove, handleTrackPointerUp, handleTrackPointerCancelOrLost } = useNavRailTrackScrub({
+    entries,
+    trackRef,
+    scrubbing,
+    setScrubbing,
+    setHoveredIdx,
+    setPreviewState,
+    schedulePreviewShow,
+    schedulePreviewHide,
+    suppressClickUntilRef,
+    onBeforeScrollNavigate,
+    onJumpToMessage,
+    onScrollToVirtualTurn,
+  });
+
+  const proximityLevels = useMemo(() => (hoveredIdx >= 0 ? computeProximityLevels(hoveredIdx, entries.length) : null), [hoveredIdx, entries.length]);
+
+  const handleTickClick = useCallback(
+    (entry: ResolvedNavEntry) => {
+      if (Date.now() < suppressClickUntilRef.current) return;
+      void executeEntryJump(entry);
+    },
+    [executeEntryJump],
+  );
+
+  const livePreviewEntry = useMemo(() => (previewState ? resolveLiveNavPreviewEntry(entries, previewState.entry) : null), [entries, previewState]);
+  const showSyncNotice = Boolean(syncErrorMessage && isDesktopMain && enabled && leftGutterPx >= 48);
+  const showTicks = visible && entries.length > 0;
+  if (!showTicks && !showSyncNotice) return null;
 
   return (
     <aside
@@ -441,156 +451,92 @@ export function UserMessageNavRail({
       data-entry-count={entries.length}
       data-group-count={groups.length}
       data-reduced-motion={reducedMotion ? "true" : "false"}
-      aria-label="用户消息导览刻度栏"
+      data-sync-error={showSyncNotice ? "true" : undefined}
+      // 按 6072e9be6 恢复（LP-0587）：旧位置 assets/harness/features/conversation/user-message-nav.js:2209
+      aria-label="用户消息导航"
+      onBlur={handleRootBlur}
       className={cn(
-        "user-msg-nav pointer-events-none absolute top-4 bottom-4 left-2 z-20 flex w-7 flex-col items-start justify-center gap-1.5 select-none [-webkit-user-select:none]",
+        "user-msg-nav pointer-events-none absolute top-4 bottom-4 left-2 z-20 flex w-7 flex-col items-start justify-center select-none [-webkit-user-select:none]",
         className,
       )}
     >
-      {groups.length > 1 ? (
-        <div data-role="user-msg-nav-groups" className="pointer-events-auto flex flex-col gap-0.5 rounded-[6px] border border-line/70 bg-surface/90 p-0.5">
-          {groups.map((group, idx) => (
-            <button
-              key={group.key}
-              type="button"
-              onClick={() => setSelectedGroupIdx(idx)}
-              aria-label={`切换至第 ${group.label} 条用户消息`}
-              className={cn(
-                "elves-focus-ring cursor-pointer rounded-[4px] border-0 px-1 py-0.5 text-[length:var(--menu-description-font-size,10px)] tabular-nums",
-                idx === safeGroupIdx ? "bg-accent-solid/15 font-medium text-accent-text" : "bg-transparent text-muted hover:bg-hover hover:text-fg",
-              )}
-            >
-              {group.label}
-            </button>
-          ))}
-        </div>
-      ) : null}
+      {/* 按 6072e9be6 恢复（LP-0584）：旧位置 assets/harness/features/conversation/user-message-nav-status.js:75-87；同步失败时保留本地刻度列表且将重试提示置于 DOM 首位（刻度区用 order-first 维持原视觉顺序）。 */}
+      {showSyncNotice ? <NavSyncErrorNotice syncErrorMessage={syncErrorMessage} syncLoading={syncLoading} onRetrySync={onRetrySync} /> : null}
 
-      <div
-        ref={trackRef}
-        data-role="user-msg-nav-track"
-        onPointerDown={handleTrackPointerDown}
-        onPointerMove={handleTrackPointerMove}
-        onPointerUp={handleTrackPointerUp}
-        onPointerCancel={cancelScrubbing}
-        onMouseLeave={schedulePreviewHide}
-        className="pointer-events-auto relative flex max-h-[70%] w-7 flex-col items-start justify-center gap-0.5 py-1"
-      >
-        {visibleEntries.map((entry, idx) => {
-          const isBookmarked = Boolean(entry.bookmarkKey && bookmarks.has(entry.bookmarkKey));
-          const isCurrent = activeMessageId === entry.messageId;
-          const proximity = proximityLevels ? proximityLevels.get(idx) : undefined;
-          const proximityBarClass = proximity !== undefined ? PROXIMITY_BAR_WIDTH_CLASS[proximity] : undefined;
+      {showTicks ? (
+        <div
+          className="relative order-first flex max-h-[70%] w-7 flex-col"
+          onMouseEnter={() => {
+            pointerInsideRailRef.current = true;
+            if (hideTimerRef.current) {
+              clearTimeout(hideTimerRef.current);
+              hideTimerRef.current = null;
+            }
+          }}
+          onMouseLeave={() => {
+            pointerInsideRailRef.current = false;
+            schedulePreviewHide();
+          }}
+        >
+          <div
+            ref={trackRef}
+            role="navigation"
+            // 按 6072e9be6 恢复（LP-0587）：旧位置 assets/harness/features/conversation/user-message-nav.js:2212
+            aria-label="用户消息刻度列表"
+            data-role="user-msg-nav-track"
+            onPointerDown={handleTrackPointerDown}
+            onPointerMove={handleTrackPointerMove}
+            onPointerUp={handleTrackPointerUp}
+            onPointerCancel={handleTrackPointerCancelOrLost}
+            onLostPointerCapture={handleTrackPointerCancelOrLost}
+            className="pointer-events-auto relative flex max-h-full w-7 flex-col items-start overflow-x-hidden overflow-y-auto [scrollbar-width:none]"
+          >
+            {groups.map(group => (
+              <NavTickGroup
+                key={group.key}
+                group={group}
+                bookmarks={bookmarks}
+                activeMessageId={activeMessageId}
+                proximityLevels={proximityLevels}
+                registerTickRef={registerTickRef}
+                onTickClick={handleTickClick}
+                onToggleBookmark={toggleBookmark}
+                onTickFocus={handleTickFocus}
+                onTickKeyDown={handleTickKeyDown}
+                onTickHover={handleTickHover}
+              />
+            ))}
+          </div>
 
-          return (
-            <button
-              key={entry.id}
-              ref={node => {
-                if (node) tickRefs.current.set(idx, node);
-                else tickRefs.current.delete(idx);
-              }}
-              type="button"
-              data-role="user-msg-nav-tick"
-              data-message-id={entry.messageId}
-              data-loaded={entry.loaded ? "true" : "false"}
-              data-bookmarked={isBookmarked ? "true" : "false"}
-              data-proximity={proximity !== undefined ? String(proximity) : undefined}
-              aria-current={isCurrent ? "location" : undefined}
-              aria-label={`第 ${entry.ordinal} 条用户消息：${entry.userPreview}`}
-              onClick={event => {
-                event.stopPropagation();
-                if (Date.now() < suppressClickUntilRef.current) {
-                  event.preventDefault();
-                  return;
-                }
+          {previewState && livePreviewEntry ? (
+            <NavPreviewBubble
+              entry={livePreviewEntry}
+              bookmarked={Boolean(livePreviewEntry.bookmarkKey && bookmarks.has(livePreviewEntry.bookmarkKey))}
+              canBookmark={Boolean(livePreviewEntry.bookmarkKey && threadId)}
+              topOffsetPx={previewState.topPx}
+              loading={loadingEntryId === livePreviewEntry.id || loadingEntryId === previewState.entry.id}
+              errorText={jumpErrorByEntry[livePreviewEntry.id] ?? jumpErrorByEntry[previewState.entry.id] ?? ""}
+              bookmarkBtnRef={bookmarkBtnRef}
+              onToggleBookmark={toggleBookmark}
+              onJump={entry => {
                 void executeEntryJump(entry);
               }}
-              onContextMenu={event => {
-                event.preventDefault();
-                event.stopPropagation();
-                if (entry.bookmarkKey) toggleBookmark(entry.bookmarkKey);
+              onRetryRemote={entry => {
+                void executeEntryJump(entry);
               }}
-              onFocus={event => {
-                if (suppressNextFocusPreviewRef.current) {
-                  suppressNextFocusPreviewRef.current = false;
-                  return;
-                }
-                const trackTop = trackRef.current?.getBoundingClientRect().top ?? 0;
-                const tickRect = event.currentTarget.getBoundingClientRect();
-                setHoveredIdx(idx);
-                schedulePreviewShow(entry, tickRect.top - trackTop + tickRect.height / 2, idx, true);
-              }}
-              onKeyDown={event => {
-                if (event.key === "ArrowDown") {
-                  event.preventDefault();
-                  tickRefs.current.get(Math.min(visibleEntries.length - 1, idx + 1))?.focus();
-                } else if (event.key === "ArrowUp") {
-                  event.preventDefault();
-                  tickRefs.current.get(Math.max(0, idx - 1))?.focus();
-                } else if (event.key === "ArrowRight") {
-                  event.preventDefault();
-                  bookmarkBtnRef.current?.focus();
-                } else if (event.key === "Escape") {
-                  event.preventDefault();
-                  setPreviewState(null);
-                  setHoveredIdx(-1);
-                }
-              }}
-              onMouseEnter={event => {
-                const trackTop = trackRef.current?.getBoundingClientRect().top ?? 0;
-                const tickRect = event.currentTarget.getBoundingClientRect();
-                setHoveredIdx(idx);
-                schedulePreviewShow(entry, tickRect.top - trackTop + tickRect.height / 2, idx);
-              }}
-              className="user-msg-nav-tick elves-focus-ring group flex h-[12px] w-7 cursor-pointer items-center border-0 bg-transparent p-0"
-            >
-              <span
-                className={cn(
-                  "block h-[3px] rounded-full transition-[width,background-color] duration-150 motion-reduce:transition-none",
-                  proximityBarClass
-                    ? proximityBarClass
-                    : isBookmarked
-                      ? "w-4 bg-accent-solid"
-                      : isCurrent
-                        ? "w-3.5 bg-fg"
-                        : "w-[6px] bg-muted/45 group-hover:w-3.5 group-hover:bg-fg",
-                )}
-              />
-            </button>
-          );
-        })}
-
-        {previewState ? (
-          <NavPreviewBubble
-            entry={previewState.entry}
-            bookmarked={Boolean(previewState.entry.bookmarkKey && bookmarks.has(previewState.entry.bookmarkKey))}
-            topOffsetPx={previewState.topPx}
-            loading={loadingEntryId === previewState.entry.id}
-            errorText={jumpErrorByEntry[previewState.entry.id] ?? ""}
-            bookmarkBtnRef={bookmarkBtnRef}
-            onToggleBookmark={toggleBookmark}
-            onJump={entry => {
-              void executeEntryJump(entry);
-            }}
-            onRetryRemote={entry => {
-              void executeEntryJump(entry);
-            }}
-            onKeyDown={event => {
-              if (event.key === "Escape") {
-                event.preventDefault();
-                const restoreIdx = previewState.index;
+              onKeyDown={handlePreviewKeyDown}
+              onMouseEnter={() => {
+                pointerInsidePreviewRef.current = true;
                 clearTimers();
-                setPreviewState(null);
-                setHoveredIdx(-1);
-                suppressNextFocusPreviewRef.current = true;
-                tickRefs.current.get(restoreIdx)?.focus();
-              }
-            }}
-            onMouseEnter={clearTimers}
-            onMouseLeave={schedulePreviewHide}
-          />
-        ) : null}
-      </div>
+              }}
+              onMouseLeave={() => {
+                pointerInsidePreviewRef.current = false;
+                schedulePreviewHide();
+              }}
+            />
+          ) : null}
+        </div>
+      ) : null}
     </aside>
   );
 }

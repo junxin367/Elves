@@ -1,6 +1,6 @@
 import { formatDuration, formatDurationMs, formatExactTokenCount, formatTokenCount, isValidNonNegativeNumber } from "../../../../../assets/harness/format.js";
 import { readMainSessionState } from "../core/pane-registry";
-import { getNativeConnectionVersion, getPageLeaving, session } from "../core/state";
+import { getNativeConnectionVersion, getPageLeaving, session, subscribeCoreState } from "../core/state";
 import { activeBackend, privateInputScope } from "../session/capabilities";
 import { activeInstanceId } from "../session/instances";
 import { currentThreadDisplay } from "../session/thread-cache";
@@ -200,6 +200,20 @@ export function composerMetricsCompact(value?: any): any {
 export function composerMetricsDuration(value?: any): any {
   return formatDurationMs(value);
 }
+// 用户要求（2026-12-09）：删除底栏缓存项悬停气泡弹窗，不再写入 DOM title，估算依据仅保留在无障碍 aria-label 中。（LP-0498 按 6072e9be6 恢复）
+export function composerMetricsCacheBasisLabel(cacheExpirySource?: string | null): string {
+  if (cacheExpirySource === "response") return "响应缓存明细";
+  if (cacheExpirySource === "request") return "请求缓存配置";
+  if (cacheExpirySource === "model-default") return "模型默认规则";
+  return "已有缓存证据";
+}
+export function composerMetricsCacheAccessibleLabel(
+  cacheCountdown: { readonly label?: string } | null | undefined,
+  cacheExpirySource?: string | null,
+): string | null {
+  if (!cacheCountdown?.label) return null;
+  return `${cacheCountdown.label}，按${composerMetricsCacheBasisLabel(cacheExpirySource)}估算`;
+}
 export function composerMetricsCacheCountdown(value?: any, now: any = Date.now()): any {
   if (!Number.isSafeInteger(value?.cacheExpiresAtMs) || value.cacheExpiresAtMs < 0) return null;
   const remaining = value.cacheExpiresAtMs - now;
@@ -216,6 +230,153 @@ export function composerMetricsCacheCountdown(value?: any, now: any = Date.now()
     label: `缓存 ${amount}${unit}`,
     // 分钟展示只在下一次分钟变化时重绘，秒展示按秒更新；不能通过增加统计请求来驱动倒计时。
     nextUpdateMs: Math.max(1, minutes ? remaining - amount * 60_000 + 1 : remaining - (seconds - 1) * 1000),
+  };
+}
+// 按 6072e9be6 恢复（LP-0352）：旧位置 assets/harness/features/composer/metrics.js:774-776
+// 仅在存在有效非负总用量（totalTokens）时展示并计时缓存倒计时；无总用量时隐藏且不创建定时器。
+export function resolveComposerMetricsCacheCountdown(snapshot?: any, now: any = Date.now()): any {
+  if (!snapshot || !isValidNonNegativeNumber(snapshot.totalTokens)) return null;
+  return composerMetricsCacheCountdown(snapshot, now);
+}
+
+export interface ComposerMetricsCacheTimerDeps {
+  readonly setTimer?: (cb: () => void, delayMs: number) => unknown;
+  readonly clearTimer?: (id: unknown) => void;
+  readonly now?: () => number;
+  readonly onTick: () => void;
+  readonly isDocumentHidden?: () => boolean;
+  readonly isPageLeaving?: () => boolean;
+  readonly isOnline?: () => boolean;
+  readonly doc?: {
+    readonly hidden?: boolean;
+    readonly addEventListener?: (type: string, listener: () => void) => void;
+    readonly removeEventListener?: (type: string, listener: () => void) => void;
+  } | null;
+  readonly win?: {
+    readonly addEventListener?: (type: string, listener: () => void) => void;
+    readonly removeEventListener?: (type: string, listener: () => void) => void;
+  } | null;
+  readonly subscribePageLeaving?: (listener: () => void) => (() => void) | void;
+}
+
+export interface ComposerMetricsCacheTimerSnapshotLike {
+  readonly totalTokens?: number | null;
+  readonly cacheExpiresAtMs?: number | null;
+}
+
+export interface ComposerMetricsCacheTimerSyncParams {
+  readonly snapshot: ComposerMetricsCacheTimerSnapshotLike | null | undefined;
+  readonly sessionKey?: string | null;
+  readonly connected?: boolean;
+  readonly now?: number;
+}
+
+// 按 6072e9be6 恢复（LP-0352）：旧位置 assets/harness/features/composer/metrics.js:351-352,375,748-749,775,914-918
+// 缓存倒计时在无总用量、切换会话、页面隐藏（document.hidden）、页面离开（pageLeaving / pagehide）及离线（connected=false）时均立即清理旧计时器并置 null。
+export function createComposerMetricsCacheTimerController(deps: ComposerMetricsCacheTimerDeps) {
+  const setTimer = deps.setTimer ?? ((cb: () => void, ms: number) => globalThis.setTimeout(cb, ms));
+  const clearTimer = deps.clearTimer ?? ((id: unknown) => globalThis.clearTimeout(id as ReturnType<typeof setTimeout>));
+  const now = deps.now ?? (() => Date.now());
+  const doc = deps.doc !== undefined ? deps.doc : typeof document !== "undefined" ? document : null;
+  const win = deps.win !== undefined ? deps.win : typeof window !== "undefined" ? window : null;
+
+  let timerId: unknown = null;
+  let disposed = false;
+  let pageHiddenByEvent = false;
+  let lastParams: ComposerMetricsCacheTimerSyncParams | null = null;
+  let cleanupListeners: (() => void) | null = null;
+
+  const isHidden = () => (deps.isDocumentHidden ? deps.isDocumentHidden() : Boolean(doc?.hidden === true));
+  const isLeaving = () => (deps.isPageLeaving ? deps.isPageLeaving() : Boolean(getPageLeaving())) || pageHiddenByEvent;
+  const isOnline = (params: ComposerMetricsCacheTimerSyncParams | null) => params?.connected !== false && (deps.isOnline ? deps.isOnline() : true);
+
+  const stop = () => {
+    if (timerId !== null && timerId !== undefined) {
+      clearTimer(timerId);
+      timerId = null;
+    }
+  };
+
+  const sync = (params: ComposerMetricsCacheTimerSyncParams) => {
+    stop();
+    lastParams = params;
+    if (disposed) return { cacheCountdown: null, timerId: null };
+    const cacheCountdown = resolveComposerMetricsCacheCountdown(params.snapshot, params.now ?? now());
+    if (isHidden() || isLeaving() || !isOnline(params) || !cacheCountdown?.nextUpdateMs) {
+      return { cacheCountdown, timerId: null };
+    }
+    const expectedKey = params.sessionKey ?? null;
+    timerId = setTimer(() => {
+      timerId = null;
+      if (disposed || isHidden() || isLeaving() || !lastParams || !isOnline(lastParams)) return;
+      if ((lastParams.sessionKey ?? null) !== expectedKey) return;
+      deps.onTick();
+    }, cacheCountdown.nextUpdateMs);
+    return { cacheCountdown, timerId };
+  };
+
+  const handleEnvironmentChange = () => {
+    if (disposed) return;
+    if (isHidden() || isLeaving()) {
+      stop();
+      return;
+    }
+    if (lastParams && isOnline(lastParams)) {
+      sync({ ...lastParams, now: now() });
+      deps.onTick();
+    }
+  };
+
+  const attach = () => {
+    disposed = false;
+    cleanupListeners?.();
+    const onVisibilityChange = () => handleEnvironmentChange();
+    const onPageHide = () => {
+      pageHiddenByEvent = true;
+      stop();
+    };
+    const onPageShow = () => {
+      pageHiddenByEvent = false;
+      handleEnvironmentChange();
+    };
+    doc?.addEventListener?.("visibilitychange", onVisibilityChange);
+    win?.addEventListener?.("pagehide", onPageHide);
+    win?.addEventListener?.("pageshow", onPageShow);
+
+    let lastObservedLeaving = Boolean(deps.isPageLeaving ? deps.isPageLeaving() : getPageLeaving());
+    const unsubLeaving = deps.subscribePageLeaving
+      ? deps.subscribePageLeaving(() => handleEnvironmentChange())
+      : subscribeCoreState((next: { readonly pageLeaving?: boolean }) => {
+          const nextLeaving = Boolean(next?.pageLeaving);
+          if (nextLeaving === lastObservedLeaving) return;
+          lastObservedLeaving = nextLeaving;
+          handleEnvironmentChange();
+        });
+
+    const detach = () => {
+      doc?.removeEventListener?.("visibilitychange", onVisibilityChange);
+      win?.removeEventListener?.("pagehide", onPageHide);
+      win?.removeEventListener?.("pageshow", onPageShow);
+      if (typeof unsubLeaving === "function") unsubLeaving();
+      if (cleanupListeners === detach) cleanupListeners = null;
+      stop();
+    };
+    cleanupListeners = detach;
+    return detach;
+  };
+
+  return {
+    sync,
+    stop,
+    attach,
+    getTimerId: () => timerId,
+    isRunning: () => timerId !== null && timerId !== undefined,
+    dispose: () => {
+      disposed = true;
+      cleanupListeners?.();
+      stop();
+      lastParams = null;
+    },
   };
 }
 // 复用逐位滚动数字组件：供输入区底栏统计、底栏额度百分比与额度预测弹层共用；支持纯数字、$ 金额前缀、k/M/B/T 单位及 " Token" 后缀。
@@ -485,52 +646,146 @@ export function composerMetricsDetailAccessibleLabel(metrics?: any, hasTimings =
     ...totals.map(([label, row]) => composerMetricsFieldAccessibleLabel(label, row?.tokens, row?.costUsd)),
   ].join("。");
 }
-// 按 v0.1.3 基线还原（UIP-0167 / baseline-src metrics.js:653-690）：
-// 按 metrics.turnId 匹配当前会话轮次记录，复用 composerMetricsTurnTimings 推导工具耗时与压缩耗时及计时来源标记，
-// 补齐 /api/read/sessionMetrics 未下发的 toolDurationMs / compactionDurationMs（桌面与手机共用）。
+export interface ComposerMetricsTurnDurationContext {
+  readonly sameTurn: boolean;
+  readonly matchedTurn: Readonly<Record<string, unknown>> | null;
+  readonly running: boolean;
+  readonly passiveActive: boolean;
+  readonly passiveStartedAtMs: number | null;
+}
+
+export interface ComposerMetricsDurationTimerDeps {
+  readonly setTimer?: (cb: () => void, delayMs: number) => unknown;
+  readonly clearTimer?: (id: unknown) => void;
+  readonly onTick: () => void;
+}
+
+// 按 6072e9be6 恢复（LP-0320）：旧位置 assets/harness/features/composer/metrics.js:907-913
+export function composerMetricsDurationNextTickDelayMs(durationMs: number): number {
+  const normalized = Number.isFinite(durationMs) && durationMs >= 0 ? durationMs : 0;
+  return Math.max(50, 1000 - (normalized % 1000) + 1);
+}
+
+// 按 6072e9be6 恢复（LP-0320）：旧位置 assets/harness/features/composer/metrics.js:898-913
+// 仅在弹窗展开且本轮运行中时本地每秒刷新“本轮耗时”，不发起额外统计请求；关闭或终态立即停表。
+export function createComposerMetricsDurationTimerController(deps: ComposerMetricsDurationTimerDeps) {
+  const setTimer = deps.setTimer ?? ((cb: () => void, ms: number) => globalThis.setTimeout(cb, ms));
+  const clearTimer = deps.clearTimer ?? ((id: unknown) => globalThis.clearTimeout(id as ReturnType<typeof setTimeout>));
+  let timerId: unknown = null;
+
+  const stop = () => {
+    if (timerId !== null && timerId !== undefined) {
+      clearTimer(timerId);
+      timerId = null;
+    }
+  };
+
+  return {
+    sync(params: {
+      readonly open: boolean;
+      readonly turnDuration: { readonly durationMs: number; readonly live?: boolean } | null | undefined;
+      readonly isOnline?: boolean;
+      readonly canLiveTick?: boolean;
+    }) {
+      stop();
+      if (!params.open || params.isOnline === false || params.canLiveTick === false || !params.turnDuration?.live) return false;
+      const delayMs = composerMetricsDurationNextTickDelayMs(params.turnDuration.durationMs);
+      timerId = setTimer(() => {
+        timerId = null;
+        deps.onTick();
+      }, delayMs);
+      return true;
+    },
+    isRunning: () => timerId !== null && timerId !== undefined,
+    stop,
+  };
+}
+
+// 按 v0.1.3 基线还原（UIP-0167 / baseline-src metrics.js:653-690）与 6072e9be6 恢复（LP-0320，metrics.js:835-850）：
+// 按 metrics.turnId 匹配当前会话轮次记录，复用 composerMetricsTurnTimings 推导工具耗时与压缩耗时，
+// 并附着本轮墙钟耗时上下文（含 AGY 被动唤醒与 Codex 流式 final_answer 冻结），供底栏与 Token 弹窗共用。
 export function enrichComposerMetricsWithTurnTimings<T extends Record<string, unknown>>(
   snapshot: T | null | undefined,
   turns?: ReadonlyArray<Record<string, unknown>> | null,
+  options?: {
+    readonly isRunning?: boolean;
+    readonly thread?: Readonly<Record<string, unknown>> | null;
+    readonly compactionLocked?: boolean;
+  },
 ):
   | (T & {
       readonly toolDurationMs?: number | null;
       readonly toolObserved?: boolean;
       readonly compactionDurationMs?: number | null;
       readonly compactionObserved?: boolean;
+      readonly turnDurationContext?: ComposerMetricsTurnDurationContext | null;
     })
   | null {
   if (!snapshot) return null;
+  const turnList = Array.isArray(turns) ? turns : [];
   const turnId = typeof snapshot.turnId === "string" && snapshot.turnId ? snapshot.turnId : "";
-  const sourceTurn = turnId && Array.isArray(turns) ? (turns.find(turn => turn && (turn.id === turnId || turn.turnId === turnId)) ?? null) : null;
-  if (!sourceTurn) return snapshot;
-  const derived = composerMetricsTurnTimings(sourceTurn, snapshot.source);
+  const sourceTurn = turnId ? (turnList.find(turn => turn && (turn.id === turnId || turn.turnId === turnId)) ?? null) : null;
+  const latestTurn = turnList.length > 0 ? (turnList[turnList.length - 1] ?? null) : null;
+  const latestTurnId = typeof latestTurn?.id === "string" ? latestTurn.id : typeof latestTurn?.turnId === "string" ? latestTurn.turnId : "";
+  const sameTurn = Boolean(!turnId || (latestTurnId && latestTurnId === turnId));
+  const matchedTurn = sameTurn && latestTurn && (!turnId || latestTurnId === turnId) ? latestTurn : sourceTurn;
+  const matchedTurnId = typeof matchedTurn?.id === "string" ? matchedTurn.id : typeof matchedTurn?.turnId === "string" ? matchedTurn.turnId : "";
+  const thread = options?.thread ?? null;
+  const passiveActive = Boolean(
+    sameTurn &&
+      matchedTurnId &&
+      typeof thread?.passiveActiveTurnId === "string" &&
+      thread.passiveActiveTurnId === matchedTurnId &&
+      options?.compactionLocked !== true,
+  );
+  const passiveStartedAtMs =
+    passiveActive && typeof thread?.passiveStartedAtMs === "number" && Number.isFinite(thread.passiveStartedAtMs) ? thread.passiveStartedAtMs : null;
+  const turnDurationContext: ComposerMetricsTurnDurationContext | null =
+    options !== undefined && matchedTurn
+      ? {
+          sameTurn,
+          matchedTurn,
+          running: Boolean(options.isRunning),
+          passiveActive,
+          passiveStartedAtMs,
+        }
+      : null;
+
+  const derived = sourceTurn ? composerMetricsTurnTimings(sourceTurn, snapshot.source) : null;
   const hasDerivedTool = isValidNonNegativeNumber(derived?.tool);
   const hasDerivedCompaction = isValidNonNegativeNumber(derived?.compaction);
-  if (!hasDerivedTool && !hasDerivedCompaction) return snapshot;
+  if (!hasDerivedTool && !hasDerivedCompaction && !turnDurationContext) return snapshot;
   return {
     ...snapshot,
-    toolDurationMs: hasDerivedTool ? derived.tool : isValidNonNegativeNumber(snapshot.toolDurationMs) ? (snapshot.toolDurationMs as number) : null,
-    toolObserved: hasDerivedTool ? Boolean(derived.toolObserved) : snapshot.toolObserved === true,
-    compactionDurationMs: hasDerivedCompaction
-      ? derived.compaction
-      : isValidNonNegativeNumber(snapshot.compactionDurationMs)
-        ? (snapshot.compactionDurationMs as number)
-        : null,
-    compactionObserved: hasDerivedCompaction ? Boolean(derived.compactionObserved) : snapshot.compactionObserved === true,
+    ...(hasDerivedTool
+      ? {
+          toolDurationMs: derived.tool,
+          toolObserved: Boolean(derived.toolObserved),
+        }
+      : {}),
+    ...(hasDerivedCompaction
+      ? {
+          compactionDurationMs: derived.compaction,
+          compactionObserved: Boolean(derived.compactionObserved),
+        }
+      : {}),
+    ...(turnDurationContext ? { turnDurationContext } : {}),
   };
 }
-// 按 v0.1.3 基线还原（UIP-0168/UIP-0178）：统一派生底栏统计分组、有序 8 项耗时列表与完整触发器无障碍摘要（桌面与手机共用）。
+// 按 v0.1.3 基线还原（UIP-0168/UIP-0178）与 6072e9be6 恢复（LP-0320）：统一派生底栏统计分组、有序 8 项耗时列表、本轮墙钟状态与完整触发器无障碍摘要。
 export function buildComposerMetricsPresentation(
   snapshot: any,
   {
     activeTurnDurationMs = null,
     cacheCountdown = null,
-  }: { readonly activeTurnDurationMs?: number | null; readonly cacheCountdown?: { readonly label: string } | null } = {},
+    now = Date.now(),
+  }: { readonly activeTurnDurationMs?: number | null; readonly cacheCountdown?: { readonly label: string } | null; readonly now?: number } = {},
 ): {
   readonly barParts: string[];
   readonly orderedTimings: Array<[string, string]>;
   readonly modelDurationDetail: string | null;
   readonly summaryAria: string;
+  readonly turnDuration: { readonly durationMs: number; readonly live: boolean } | null;
 } | null {
   if (!snapshot) return null;
   const hasVisibleBarValue =
@@ -541,10 +796,18 @@ export function buildComposerMetricsPresentation(
     snapshot.totalIncomplete === true;
   if (!hasVisibleBarValue) return null;
 
-  const turnDuration =
-    typeof activeTurnDurationMs === "number" && Number.isFinite(activeTurnDurationMs) && activeTurnDurationMs >= 0
+  const durationCtx = snapshot.turnDurationContext as ComposerMetricsTurnDurationContext | null | undefined;
+  const turnDuration: { readonly durationMs: number; readonly live: boolean } | null = durationCtx
+    ? composerMetricsTurnDuration(durationCtx.matchedTurn, snapshot, {
+        // 仅当展示当前轮数据时才随运行态实时读秒；过渡期展示上一轮数据时保持上一轮冻结终态耗时。
+        running: durationCtx.sameTurn && durationCtx.running,
+        passiveActive: durationCtx.passiveActive,
+        passiveStartedAtMs: durationCtx.passiveStartedAtMs,
+        now,
+      })
+    : typeof activeTurnDurationMs === "number" && Number.isFinite(activeTurnDurationMs) && activeTurnDurationMs >= 0
       ? { durationMs: activeTurnDurationMs, live: false }
-      : composerMetricsTurnDuration(null, snapshot, {});
+      : composerMetricsTurnDuration(null, snapshot, { now });
   // 按 v0.1.3 基线还原（UIP-0167）：向 composerMetricsTimingSummary 透传由轮次记录推导的工具/压缩耗时及计时来源标记。
   const timings = {
     tool: isValidNonNegativeNumber(snapshot.toolDurationMs) ? snapshot.toolDurationMs : null,
@@ -567,14 +830,16 @@ export function buildComposerMetricsPresentation(
   if (isValidNonNegativeNumber(snapshot.steps) && snapshot.steps > 0) roundParts.push(`${snapshot.steps}步`);
   if (isValidNonNegativeNumber(snapshot.turnTokens)) roundParts.push(composerMetricsCompact(snapshot.turnTokens));
   if (roundParts.length > 0) barParts.push(`本轮 ${roundParts.join(" ")}`);
-  if (isValidNonNegativeNumber(snapshot.totalTokens)) barParts.push(`总 ${composerMetricsCompact(snapshot.totalTokens)}`);
-  if (cacheCountdown?.label) barParts.push(cacheCountdown.label);
+  const hasTotalTokens = isValidNonNegativeNumber(snapshot.totalTokens);
+  if (hasTotalTokens) barParts.push(`总 ${composerMetricsCompact(snapshot.totalTokens)}`);
+  // 按 6072e9be6 恢复（LP-0352）：旧位置 assets/harness/features/composer/metrics.js:774-776；无总用量时隐藏缓存倒计时。
+  if (hasTotalTokens && cacheCountdown?.label) barParts.push(cacheCountdown.label);
   if (barParts.length === 0) return null;
 
   const detailAccessibleLabel = composerMetricsDetailAccessibleLabel(snapshot, orderedTimings.length > 0);
   const description = details.join(" · ");
   const summaryAria = [barParts.join("，"), detailAccessibleLabel, modelDurationDetail, description].filter(Boolean).join("。");
-  return { barParts, orderedTimings, modelDurationDetail, summaryAria };
+  return { barParts, orderedTimings, modelDurationDetail, summaryAria, turnDuration };
 }
 // 按 v0.1.3 基线还原（UIP-0180）：按右侧额度触发器实测宽度 + 2px 写入 --composer-quota-width，
 // 并在单行真实溢出时切换 data-overflow="true"（对齐 baseline-src metrics.js:300-317，桌面与手机共用）。
@@ -681,4 +946,39 @@ function clearContextUsageHover(): any {
 }
 export function compactUsageDescription(usage?: any): any {
   return usage ? `（已使用${usage.percent}%/${tokenCount(usage.total)}）` : "";
+}
+
+// 统一派生上下文占用圆环文案、无障碍朗读标签与进度百分比（供 ComposerFooterBar.tsx 共用）
+export function buildContextUsageRingPresentation(
+  resolvedInput: {
+    readonly modelContextWindow?: number;
+    readonly compaction?: { readonly windowTokens?: number };
+    readonly last?: { readonly totalTokens?: number };
+  } | null,
+  hasExplicitInput: boolean,
+  initialAriaLabel = "查看上下文用量",
+): {
+  readonly usage: { readonly used: number; readonly total: number; readonly percent: number } | null;
+  readonly singleLineText: string;
+  readonly ariaLabel: string;
+  readonly percent: number;
+} {
+  const usage = resolvedInput ? contextUsage(resolvedInput) : null;
+  const rawLastTokens = resolvedInput?.last?.totalTokens;
+  const hasKnownLastTokens = typeof rawLastTokens === "number" && Number.isFinite(rawLastTokens) && rawLastTokens >= 0;
+  const singleLineText = usage
+    ? `${formatTokenCount(usage.used)} / ${usage.percent}%，${formatTokenCount(usage.total)}`
+    : hasKnownLastTokens
+      ? `${formatTokenCount(rawLastTokens!)} Token，容量尚未提供`
+      : "上下文信息尚未提供";
+  // 按 6072e9be6 恢复（LP-0469）：未传入用量对象时保留初始 aria-label="查看上下文用量"，收到用量后再更新详细朗读串。
+  const ariaLabel = usage
+    ? `${singleLineText}。上次请求占用 ${formatExactTokenCount(usage.used)} / ${formatExactTokenCount(usage.total)} Token。`
+    : hasKnownLastTokens
+      ? `${singleLineText}。上次请求占用 ${formatExactTokenCount(rawLastTokens!)} Token；容量未知。`
+      : hasExplicitInput
+        ? "上下文信息尚未提供。暂无上下文用量数据。"
+        : initialAriaLabel;
+  const percent = usage ? Math.max(0, Math.min(100, Number(usage.percent))) : 0;
+  return { usage, singleLineText, ariaLabel, percent };
 }

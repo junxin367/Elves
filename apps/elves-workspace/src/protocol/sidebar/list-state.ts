@@ -558,15 +558,18 @@ export function applySidebarThreadTitle(id?: any, title?: any): any {
     return true;
   });
 }
+// 按 6072e9be6 恢复（LP-0338）：旧位置 assets/harness/features/sidebar/list-state.js:534-545；
+// 复用 normalizeBackgroundTasks 标准化签名：既过滤 elapsedMs 跳动，又消除 undefined -> [] 的多余全侧栏重绘，
+// 同时确保旧 backgroundTasks 摘要被空列表撤下或任务增减/ambient 变更时准确刷新。
+export function computeBackgroundTasksSignature(list?: any, summary?: any): string {
+  return JSON.stringify(normalizeBackgroundTasks(list, summary).map((task: any) => [task.id, task.count ?? null]));
+}
 export function applySidebarThreadBackgroundTasks(id?: any, items?: any): any {
   if (!Array.isArray(items)) return false;
-  const sigFor = (list?: any, summary?: any) => JSON.stringify(normalizeBackgroundTasks(list, summary).map((task: any) => [task.id, task.count ?? null]));
-  const nextSig: any = sigFor(items, "");
+  const nextSig: any = computeBackgroundTasksSignature(items, "");
   return updateSidebarThread(id, (item: any) => {
-    const previousSig: any = sigFor(item.backgroundTaskItems, item.backgroundTasks);
+    const previousSig: any = computeBackgroundTasksSignature(item.backgroundTaskItems, item.backgroundTasks);
     item.backgroundTaskItems = items;
-    // 复用 normalizeBackgroundTasks 标准化签名：既过滤 elapsedMs 跳动，又消除 undefined -> [] 的多余全侧栏重绘，
-    // 同时确保旧 backgroundTasks 摘要被空列表撤下或任务增减/ambient 变更时准确刷新。
     return previousSig !== nextSig;
   });
 }

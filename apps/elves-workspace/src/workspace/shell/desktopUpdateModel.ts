@@ -31,8 +31,28 @@ export interface DesktopUpdateSnapshot {
 }
 
 export interface DesktopUpdateBridge {
-  getUpdateState: () => DesktopUpdateSnapshot | Promise<DesktopUpdateSnapshot | null> | null;
-  triggerUpdateAction: () => DesktopUpdateSnapshot | Promise<DesktopUpdateSnapshot | null> | null;
+  getUpdateState?: () => DesktopUpdateSnapshot | Promise<DesktopUpdateSnapshot | null> | null;
+  triggerUpdateAction?: () => DesktopUpdateSnapshot | Promise<DesktopUpdateSnapshot | null> | null;
+  getState?: () => DesktopUpdateSnapshot | Promise<DesktopUpdateSnapshot | null> | null;
+  triggerAction?: () => DesktopUpdateSnapshot | Promise<DesktopUpdateSnapshot | null> | null;
+  subscribe?: (listener: (snapshot: DesktopUpdateSnapshot) => void) => () => void;
+}
+
+export interface DesktopUpdateControllerOptions {
+  readonly bridge?: DesktopUpdateBridge | null;
+  readonly onSnapshot?: ((snapshot: DesktopUpdateSnapshot) => void) | null;
+  readonly onNotice?: ((message: string, isError?: boolean) => void) | null;
+  readonly targetWindow?: Pick<Window, "addEventListener" | "removeEventListener"> | null;
+}
+
+export interface DesktopUpdateController {
+  readonly getSnapshot: () => DesktopUpdateSnapshot;
+  readonly applySnapshot: (
+    snapshot: DesktopUpdateSnapshot | null | undefined,
+    options?: { readonly emitNotice?: boolean; readonly initialFetch?: boolean },
+  ) => boolean;
+  readonly triggerAction: () => Promise<DesktopUpdateSnapshot | null>;
+  readonly dispose: () => void;
 }
 
 export interface MountDesktopUpdateControlOptions {
@@ -174,6 +194,116 @@ export function computeRingDashOffset(percent: number | null | undefined): numbe
   return UPDATE_RING_CIRCUMFERENCE * (1 - clamped / 100);
 }
 
+// 按 6072e9be6 恢复（LP-0593）：旧位置 assets/harness/features/desktop-update.js:354-361
+// 用户要求更新逻辑去除正常弹窗信息：下载中左键点击仍不取消（防误触），不再弹顶部正常进度轻提示；
+// checking / verifying / launching 态同样禁止重复触发更新动作。（LP-0593 按 6072e9be6 恢复）
+export function canTriggerDesktopUpdateAction(snapshot: DesktopUpdateSnapshot | null | undefined): boolean {
+  const status = String(snapshot?.status || "idle");
+  return status !== "downloading" && status !== "verifying" && status !== "launching" && status !== "checking";
+}
+
+// 按 6072e9be6 恢复（LP-0593）：旧位置 assets/harness/features/desktop-update.js:262-311,352-391
+// 唯一真源桌面更新状态机：防初始异步拉取回写覆盖已先到达的实时事件、按 stateSeq 屏蔽乱序旧帧、
+// 统一拦截 checking/downloading/verifying/launching 态点击、triggerAction 返回快照经 applySnapshot 同步错误通知。
+export function createDesktopUpdateController({
+  bridge = null,
+  onSnapshot = null,
+  onNotice = null,
+  targetWindow = null,
+}: DesktopUpdateControllerOptions = {}): DesktopUpdateController {
+  let disposed = false;
+  let current: DesktopUpdateSnapshot = { status: "idle", visibleOnError: false };
+  let lastStateSeq = -1;
+  let appliedCount = 0;
+  let lastNoticeSeq = 0;
+  let initializedSeq = false;
+
+  const getStateFn = bridge?.getState ?? bridge?.getUpdateState;
+  const triggerActionFn = bridge?.triggerAction ?? bridge?.triggerUpdateAction;
+
+  const applySnapshot = (
+    snapshot: DesktopUpdateSnapshot | null | undefined,
+    { emitNotice = true, initialFetch = false }: { readonly emitNotice?: boolean; readonly initialFetch?: boolean } = {},
+  ): boolean => {
+    if (disposed || !snapshot || typeof snapshot !== "object") return false;
+    // 防初始异步拉取回写覆盖已先到达的实时事件，并按 stateSeq 屏蔽乱序旧帧。（LP-0593 按 6072e9be6 恢复）
+    if (initialFetch && appliedCount > 0) return false;
+    const rawStateSeq = snapshot.stateSeq;
+    const hasStateSeq = rawStateSeq !== null && rawStateSeq !== undefined && Number.isFinite(Number(rawStateSeq));
+    if (hasStateSeq) {
+      const nextStateSeq = Number(rawStateSeq);
+      if (nextStateSeq < lastStateSeq) return false;
+      lastStateSeq = nextStateSeq;
+    }
+    appliedCount += 1;
+    current = snapshot;
+    onSnapshot?.(snapshot);
+
+    const seq = Number(snapshot.noticeSeq) || 0;
+    // 用户要求更新逻辑去除正常弹窗信息，仅保留异常弹窗：非错误 notice 一律静默忽略（兼顾旧桌面端兼容）。（LP-0593 按 6072e9be6 恢复）
+    const shouldEmitErrorNotice = emitNotice && Boolean(snapshot.noticeMessage) && Boolean(snapshot.noticeIsError);
+    if (!initializedSeq) {
+      initializedSeq = true;
+      lastNoticeSeq = seq;
+      if (shouldEmitErrorNotice && seq > 0 && snapshot.noticeMessage) {
+        onNotice?.(snapshot.noticeMessage, true);
+      }
+      return true;
+    }
+    if (seq > lastNoticeSeq) {
+      lastNoticeSeq = seq;
+      if (shouldEmitErrorNotice && snapshot.noticeMessage) {
+        onNotice?.(snapshot.noticeMessage, true);
+      }
+    }
+    return true;
+  };
+
+  const triggerAction = async (): Promise<DesktopUpdateSnapshot | null> => {
+    if (disposed || !canTriggerDesktopUpdateAction(current) || typeof triggerActionFn !== "function") {
+      return null;
+    }
+    try {
+      const next = await triggerActionFn();
+      if (next) applySnapshot(next, { emitNotice: true });
+      return next ?? null;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error || "更新操作失败，请稍后重试");
+      onNotice?.(msg || "更新操作失败，请稍后重试", true);
+      return null;
+    }
+  };
+
+  const onUpdateEvent = (event: Event) => {
+    const detail = (event as CustomEvent<DesktopUpdateSnapshot>)?.detail;
+    if (detail) applySnapshot(detail, { emitNotice: true });
+  };
+
+  const unsubBridge = typeof bridge?.subscribe === "function" ? bridge.subscribe(snap => applySnapshot(snap, { emitNotice: true })) : null;
+  targetWindow?.addEventListener?.("elves:desktop-update", onUpdateEvent);
+
+  // 初始化拉取原生端当前更新状态（不重复播报刷新前已展示过的旧 notice，且不覆盖已先到的实时事件）。
+  if (typeof getStateFn === "function") {
+    Promise.resolve(getStateFn())
+      .then(initial => {
+        if (!disposed && initial) applySnapshot(initial, { emitNotice: false, initialFetch: true });
+      })
+      .catch(() => {});
+  }
+
+  return {
+    getSnapshot: () => current,
+    applySnapshot,
+    triggerAction,
+    dispose: () => {
+      if (disposed) return;
+      disposed = true;
+      unsubBridge?.();
+      targetWindow?.removeEventListener?.("elves:desktop-update", onUpdateEvent);
+    },
+  };
+}
+
 /**
  * 挂载 PC 独立客户端左侧主导航「设置」上方的自动更新按钮（严格保持单一持久 20×20px SVG 零重建契约）。
  * 返回 dispose 函数，卸载主导航时完整清理 DOM、监听与 Tooltip 定时器。
@@ -185,16 +315,13 @@ export function mountDesktopUpdateControl({
   onNotice = null,
   targetWindow = typeof window !== "undefined" ? window : null,
 }: MountDesktopUpdateControlOptions = {}): () => void {
-  if (!container || typeof bridge?.getUpdateState !== "function" || typeof bridge?.triggerUpdateAction !== "function") {
+  const getStateFn = bridge?.getState ?? bridge?.getUpdateState;
+  const triggerActionFn = bridge?.triggerAction ?? bridge?.triggerUpdateAction;
+  if (!container || typeof getStateFn !== "function" || typeof triggerActionFn !== "function") {
     return () => {};
   }
 
   let disposed = false;
-  let current: DesktopUpdateSnapshot = { status: "idle", visibleOnError: false };
-  let lastStateSeq = -1;
-  let appliedCount = 0;
-  let lastNoticeSeq = 0;
-  let initializedSeq = false;
   let tooltipTimer: ReturnType<typeof setTimeout> | null = null;
   let tooltipNode: HTMLElement | null = null;
   let pointerFocusing = false;
@@ -288,13 +415,40 @@ export function mountDesktopUpdateControl({
     tooltipNode.style.top = `${Math.round(top)}px`;
   }
 
+  const controller = createDesktopUpdateController({
+    bridge,
+    onNotice,
+    targetWindow,
+    onSnapshot: snapshot => {
+      const visible = shouldShowDesktopUpdateButton(snapshot);
+      const status = String(snapshot.status || "idle");
+      const pct = Math.max(0, Math.min(100, Math.round(Number(snapshot.progressPercent) || 0)));
+
+      buttonNode.hidden = !visible;
+      buttonNode.dataset.state = status;
+      ringArc.style.strokeDashoffset = computeRingDashOffset(pct).toFixed(2);
+      // 下载中在 20px 圆环中心显示 0~99 两位数字；100% 校验态由 CSS 平滑切为绿色满环 + 勾选避免三位数拥挤。
+      pctNode.textContent = String(Math.min(99, pct));
+      badgeNode.textContent = formatDesktopUpdateBadge(snapshot);
+
+      const tip = formatDesktopUpdateTooltip(snapshot);
+      buttonNode.setAttribute("aria-label", tip);
+      if (!visible) {
+        hideTooltip();
+      } else if (tooltipNode) {
+        tooltipNode.textContent = tip;
+        positionTooltip();
+      }
+    },
+  });
+
   function showTooltip(): void {
     if (tooltipTimer != null) {
       clearTimeout(tooltipTimer);
       tooltipTimer = null;
     }
     if (disposed || buttonNode.hidden || !buttonNode.isConnected) return;
-    const text = formatDesktopUpdateTooltip(current);
+    const text = formatDesktopUpdateTooltip(controller.getSnapshot());
     if (!text) return;
     if (!tooltipNode) {
       tooltipNode = createHtmlElement("div", "desktop-update-tooltip", text);
@@ -323,60 +477,6 @@ export function mountDesktopUpdateControl({
       return;
     }
     tooltipTimer = setTimeout(showTooltip, UPDATE_TOOLTIP_DELAY_MS);
-  }
-
-  function applySnapshot(
-    snapshot: DesktopUpdateSnapshot | null | undefined,
-    { emitNotice = true, initialFetch = false }: { emitNotice?: boolean; initialFetch?: boolean } = {},
-  ): void {
-    if (disposed || !snapshot || typeof snapshot !== "object") return;
-    // 防初始异步拉取回写覆盖已先到达的实时事件，并按 stateSeq 屏蔽乱序旧帧。
-    if (initialFetch && appliedCount > 0) return;
-    const hasStateSeq = Number.isFinite(Number(snapshot.stateSeq));
-    if (hasStateSeq) {
-      const nextStateSeq = Number(snapshot.stateSeq);
-      if (nextStateSeq < lastStateSeq) return;
-      lastStateSeq = nextStateSeq;
-    }
-    appliedCount += 1;
-    current = snapshot;
-    const visible = shouldShowDesktopUpdateButton(snapshot);
-    const status = String(snapshot.status || "idle");
-    const pct = Math.max(0, Math.min(100, Math.round(Number(snapshot.progressPercent) || 0)));
-
-    buttonNode.hidden = !visible;
-    buttonNode.dataset.state = status;
-    ringArc.style.strokeDashoffset = computeRingDashOffset(pct).toFixed(2);
-    // 下载中在 20px 圆环中心显示 0~99 两位数字；100% 校验态由 CSS 平滑切为绿色满环 + 勾选避免三位数拥挤。
-    pctNode.textContent = String(Math.min(99, pct));
-    badgeNode.textContent = formatDesktopUpdateBadge(snapshot);
-
-    const tip = formatDesktopUpdateTooltip(snapshot);
-    buttonNode.setAttribute("aria-label", tip);
-    if (!visible) {
-      hideTooltip();
-    } else if (tooltipNode) {
-      tooltipNode.textContent = tip;
-      positionTooltip();
-    }
-
-    const seq = Number(snapshot.noticeSeq) || 0;
-    // 用户要求更新逻辑去除正常弹窗信息，仅保留异常弹窗：非错误 notice 一律静默忽略（兼顾旧桌面端兼容）。
-    const shouldEmitErrorNotice = emitNotice && Boolean(snapshot.noticeMessage) && Boolean(snapshot.noticeIsError);
-    if (!initializedSeq) {
-      initializedSeq = true;
-      lastNoticeSeq = seq;
-      if (shouldEmitErrorNotice && seq > 0 && snapshot.noticeMessage) {
-        onNotice?.(snapshot.noticeMessage, true);
-      }
-      return;
-    }
-    if (seq > lastNoticeSeq) {
-      lastNoticeSeq = seq;
-      if (shouldEmitErrorNotice && snapshot.noticeMessage) {
-        onNotice?.(snapshot.noticeMessage, true);
-      }
-    }
   }
 
   const onPointerEnter = (event: Event) => {
@@ -420,26 +520,7 @@ export function mountDesktopUpdateControl({
 
   const onClick = async () => {
     hideTooltip();
-    const status = String(current.status || "idle");
-    if (status === "downloading") {
-      // 用户要求更新逻辑去除正常弹窗信息：下载中左键点击仍不取消（防误触），不再弹顶部正常进度轻提示。
-      return;
-    }
-    if (status === "verifying" || status === "launching" || status === "checking") {
-      return;
-    }
-    try {
-      const next = await bridge.triggerUpdateAction();
-      if (next) applySnapshot(next, { emitNotice: true });
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error || "更新操作失败，请稍后重试");
-      onNotice?.(msg || "更新操作失败，请稍后重试", true);
-    }
-  };
-
-  const onUpdateEvent = (event: Event) => {
-    const detail = (event as CustomEvent<DesktopUpdateSnapshot>)?.detail;
-    if (detail) applySnapshot(detail, { emitNotice: true });
+    await controller.triggerAction();
   };
 
   buttonNode.addEventListener("pointerenter", onPointerEnter);
@@ -449,19 +530,12 @@ export function mountDesktopUpdateControl({
   buttonNode.addEventListener("focus", onFocus);
   buttonNode.addEventListener("blur", onBlur);
   buttonNode.addEventListener("click", onClick);
-  targetWindow?.addEventListener?.("elves:desktop-update", onUpdateEvent);
   targetWindow?.addEventListener?.("blur", onWindowBlur);
   targetWindow?.addEventListener?.("resize", onWindowResize);
 
-  // 初始化拉取原生端当前更新状态（不重复播报刷新前已展示过的旧 notice，且不覆盖已先到的实时事件）。
-  Promise.resolve(bridge.getUpdateState())
-    .then(initial => {
-      if (!disposed && initial) applySnapshot(initial, { emitNotice: false, initialFetch: true });
-    })
-    .catch(() => {});
-
   return () => {
     disposed = true;
+    controller.dispose();
     hideTooltip();
     buttonNode.removeEventListener("pointerenter", onPointerEnter);
     buttonNode.removeEventListener("pointerleave", onPointerLeave);
@@ -470,7 +544,6 @@ export function mountDesktopUpdateControl({
     buttonNode.removeEventListener("focus", onFocus);
     buttonNode.removeEventListener("blur", onBlur);
     buttonNode.removeEventListener("click", onClick);
-    targetWindow?.removeEventListener?.("elves:desktop-update", onUpdateEvent);
     targetWindow?.removeEventListener?.("blur", onWindowBlur);
     targetWindow?.removeEventListener?.("resize", onWindowResize);
     buttonNode.remove();

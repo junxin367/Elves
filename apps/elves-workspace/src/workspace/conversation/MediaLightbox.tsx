@@ -5,7 +5,14 @@
 //   按 v0.1.3 基线还原（UIP-0153、UIP-0154、UIP-0155）保持单行横向滚动（flex-nowrap / justify-start / overflow-x-auto / overflow-y-hidden）+ 加载占位态 + 图片右键「复制图片」。
 
 import { Icon, cn } from "@elves/ui";
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type FocusableElementLike,
+  type ImageWithRecovery,
+  buildImageRecoveryCandidates,
+  formatVideoPreviewAriaLabel,
+  loadVideoPoster,
+} from "../../engines/markdown/mediaActions";
 import { SharedImageLightbox, SharedVideoLightbox, useImageContextMenu } from "../media";
 import { deriveMediaFileName } from "../workspaceViewProjectors";
 import type { TranscriptMediaAsset } from "./conversationCoreModel";
@@ -25,11 +32,13 @@ export interface MediaLightboxProps {
   readonly items?: readonly TranscriptMediaAsset[];
   readonly activeIndex?: number;
   readonly onActiveIndexChange?: (nextIndex: number) => void;
-  readonly isFlowchart?: boolean;
+  // 按 6072e9be6 恢复（LP-0753 / C1b-0067）：旧位置 assets/harness/markdown-renderer.js:1292
+  // 收敛为单字段 isDiagram 标识流程图/Mermaid，同时透传 returnFocusTo 保证关闭后归还触发器焦点。
   readonly isDiagram?: boolean;
   readonly allowSvg?: boolean;
   readonly isDesktopClient?: boolean;
   readonly isAndroidContainer?: boolean;
+  readonly returnFocusTo?: FocusableElementLike | null;
 }
 
 /**
@@ -47,18 +56,17 @@ export function MediaLightbox({
   items,
   activeIndex = 0,
   onActiveIndexChange,
-  isFlowchart = false,
   isDiagram = false,
   allowSvg = false,
   isDesktopClient = false,
   isAndroidContainer = false,
+  returnFocusTo = null,
 }: MediaLightboxProps) {
   const imageItems = (items ?? []).filter(item => item.kind === "image" && Boolean(item.url));
   const currentItem = imageItems[activeIndex] ?? null;
   const effectiveSrc = currentItem?.url || src;
   // 按 v0.1.3 基线还原（UIP-0156、UIP-0294）：灯箱优先透传提取到的文件名，避免退化为硬编码「图片附件」或覆盖下层基线兜底
   const effectiveAlt = resolveImageAssetAlt(currentItem) || alt;
-  const effectiveIsDiagram = isDiagram || isFlowchart;
 
   return (
     <SharedImageLightbox
@@ -66,8 +74,8 @@ export function MediaLightbox({
       onOpenChange={onOpenChange}
       src={effectiveSrc}
       alt={effectiveAlt}
-      isDiagram={effectiveIsDiagram}
-      allowSvg={allowSvg || effectiveIsDiagram}
+      isDiagram={isDiagram}
+      allowSvg={allowSvg || isDiagram}
       canPrev={imageItems.length > 1 && activeIndex > 0}
       canNext={imageItems.length > 1 && activeIndex < imageItems.length - 1}
       onPrev={() => {
@@ -78,6 +86,7 @@ export function MediaLightbox({
       }}
       isDesktopClient={isDesktopClient}
       isAndroidContainer={isAndroidContainer}
+      returnFocusTo={returnFocusTo}
     />
   );
 }
@@ -111,27 +120,220 @@ export function VideoLightbox({ open, src, poster, title, candidates, autoplay =
   );
 }
 
+export type MediaRetryResult = TranscriptMediaAsset | { readonly url?: string; readonly mime?: string } | boolean | null | undefined;
+
 export interface MessageMediaStripProps {
   readonly media: readonly TranscriptMediaAsset[];
   readonly onOpenImage?: (asset: TranscriptMediaAsset, allMedia: readonly TranscriptMediaAsset[]) => void;
   readonly onOpenVideo?: (asset: TranscriptMediaAsset) => void;
-  readonly onRetryMedia?: (asset: TranscriptMediaAsset) => void;
+  readonly onRetryMedia?: (asset: TranscriptMediaAsset) => void | MediaRetryResult | Promise<MediaRetryResult>;
+  /** 绑定当前会话/选择代次/设备授权标识，图片重读在途发生变化时丢弃迟到结果（LP-0266 按 6072e9be6 恢复） */
+  readonly retryOwnerKey?: string;
+  /** 服务端历史刷新推进的媒体版本号，大于失败占位版本时自动清除旧失败态重载（LP-0622 按 6072e9be6 恢复） */
+  readonly mediaReadVersion?: number;
   readonly isDesktopClient?: boolean;
   readonly isAndroidContainer?: boolean;
   readonly className?: string;
 }
 
+const MAX_IMAGE_REFRESH_HISTORY_PAGES = 12;
+let messageImageReadSequence = 0;
+
+/**
+ * 按 6072e9be6 恢复（LP-0622）：旧位置 assets/harness/features/messages/media.js:222-228。
+ * 识别远程图片（/api/images/）、本机暂存图（/api/input-files/）与旧版 Windows 桌面暂存路径（/api/desktop/input-files/）。
+ */
+export function isSupportedMessageImageSource(url: string | null | undefined): boolean {
+  if (typeof url !== "string" || !url) return false;
+  return /^\/api\/(?:images|input-files|desktop\/input-files)\//u.test(url);
+}
+
+/**
+ * 内联图片在服务重启后经内容哈希重新注册仍保留同一 URL；
+ * 只有服务端完成更新一轮历史读取（mediaVersion 推进）时，才放弃旧的“重试图片”失败占位并重新加载，
+ * 避免流式重绘反复触发 404，也避免缓存先 404 后永远卡死在失败按钮。（LP-0622 按 6072e9be6 恢复）
+ */
+export function shouldAutoResetFailedImageOnMediaVersion(currentMediaReadVersion: number, failedAtVersion: number): boolean {
+  return Number.isFinite(currentMediaReadVersion) && currentMediaReadVersion > (Number.isFinite(failedAtVersion) ? failedAtVersion : 0);
+}
+
+export interface TurnImageRefreshOwner {
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly itemId: string;
+  readonly source: string;
+}
+
+export interface TurnImageHistoryPageResult {
+  readonly scope?: string;
+  readonly threadId?: string;
+  readonly turnId?: string;
+  readonly items?: ReadonlyArray<{
+    readonly id?: string;
+    readonly remoteImages?: ReadonlyArray<{ readonly source?: string; readonly url?: string; readonly mime?: string }>;
+  }>;
+  readonly hasMore?: boolean;
+  readonly nextCursor?: string | null;
+}
+
+export interface TurnImageRefreshOutcome {
+  readonly asset: { readonly source?: string; readonly url?: string; readonly mime?: string } | null;
+  readonly mediaReadVersion: number;
+  readonly pagesRead: number;
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0622）：旧位置 assets/harness/features/messages/media.js:54-143。
+ * 用户要求重试旧图片时重读所属真实轮次；最多 12 页，避免服务忽略游标或异常分页拖住页面。（LP-0622 按 6072e9be6 恢复）
+ * 仅校验 scope/threadId/turnId 并提取同消息同 source 的最新 remoteImages 映射，绝不整会话暴力重载。
+ */
+export async function refreshMessageImageAssetByTurn(params: {
+  readonly owner: TurnImageRefreshOwner;
+  readonly turn?: { readonly status?: string; readonly startedAt?: number | null; readonly completedAt?: number | null } | null;
+  readonly isOwnerCurrent: () => boolean;
+  readonly requestHistory: (payload: {
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly itemCursor: string | null;
+    readonly turnStatus?: string;
+    readonly turnStartedAt?: number | null;
+    readonly turnCompletedAt?: number | null;
+  }) => Promise<TurnImageHistoryPageResult | null | undefined>;
+}): Promise<TurnImageRefreshOutcome | null> {
+  const { owner, turn, isOwnerCurrent, requestHistory } = params;
+  if (!owner.threadId || !owner.turnId || !isOwnerCurrent()) return null;
+  const mediaReadVersion = (messageImageReadSequence += 1);
+  const seenCursors = new Set<string>();
+  let cursor: string | null = null;
+  let pagesRead = 0;
+  let matchedAsset: { readonly source?: string; readonly url?: string; readonly mime?: string } | null = null;
+
+  for (let page = 0; page < MAX_IMAGE_REFRESH_HISTORY_PAGES && isOwnerCurrent(); page += 1) {
+    const result = await requestHistory({
+      threadId: owner.threadId,
+      turnId: owner.turnId,
+      itemCursor: cursor,
+      turnStatus: turn?.status,
+      turnStartedAt: turn?.startedAt ?? null,
+      turnCompletedAt: turn?.completedAt ?? null,
+    });
+    pagesRead += 1;
+    if (!isOwnerCurrent()) return null;
+    if (result?.scope !== "items" || result.threadId !== owner.threadId || result.turnId !== owner.turnId) {
+      throw new Error("图片历史返回内容与当前轮次不一致");
+    }
+    for (const item of result.items ?? []) {
+      if (item?.id !== owner.itemId) continue;
+      const found = (item.remoteImages ?? []).find(entry => entry && (entry.source === owner.source || entry.url === owner.source));
+      if (found) {
+        matchedAsset = found;
+        break;
+      }
+    }
+    if (matchedAsset) break;
+    const nextCursor = typeof result.nextCursor === "string" && result.nextCursor ? result.nextCursor : null;
+    if (!result.hasMore || !nextCursor || seenCursors.has(nextCursor)) break;
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
+  }
+
+  return { asset: matchedAsset, mediaReadVersion, pagesRead };
+}
+
+export interface GuardedImageRetryOutcome {
+  readonly status: "skipped" | "recovered" | "discarded" | "not_recovered" | "failed";
+  readonly refreshed?: { readonly url?: string; readonly mime?: string } | null;
+  readonly error?: unknown;
+}
+
+// 按 6072e9be6 恢复（LP-0266）：旧位置 assets/harness/features/messages/media.js:188-205
+// 点击失败图片重试占位期间保持占位并置 disabled/aria-busy；若重读在途切换会话、重新进入或变更授权，彻底丢弃迟到结果。
+export async function executeGuardedImageRetry(params: {
+  readonly asset: TranscriptMediaAsset;
+  readonly readOwnerKey: () => string;
+  readonly isMounted: () => boolean;
+  readonly isRetrying: () => boolean;
+  readonly setRetrying: (retrying: boolean) => void;
+  readonly onRetryMedia?: (asset: TranscriptMediaAsset) => void | MediaRetryResult | Promise<MediaRetryResult>;
+  readonly onRecovered: (refreshed?: { readonly url?: string; readonly mime?: string } | null) => void;
+  readonly onErrorTitle: (title: string) => void;
+}): Promise<GuardedImageRetryOutcome> {
+  if (!params.isMounted() || params.isRetrying()) {
+    return { status: "skipped" };
+  }
+  const capturedOwnerKey = params.readOwnerKey();
+  const isOwnerCurrent = () => params.isMounted() && params.readOwnerKey() === capturedOwnerKey;
+
+  if (!params.onRetryMedia) {
+    params.onRecovered(null);
+    return { status: "recovered", refreshed: null };
+  }
+
+  params.setRetrying(true);
+  try {
+    const raw = params.onRetryMedia(params.asset);
+    const isThenable = Boolean(raw && typeof (raw as PromiseLike<MediaRetryResult>).then === "function");
+    if (!isThenable) {
+      if (!isOwnerCurrent()) return { status: "discarded" };
+      if (raw === false || raw === null) return { status: "not_recovered" };
+      const refreshed = raw && typeof raw === "object" ? (raw as { readonly url?: string; readonly mime?: string }) : null;
+      params.onRecovered(refreshed);
+      return { status: "recovered", refreshed };
+    }
+    const resolved = await (raw as PromiseLike<MediaRetryResult>);
+    if (!isOwnerCurrent()) {
+      return { status: "discarded" };
+    }
+    if (!resolved) {
+      return { status: "not_recovered" };
+    }
+    const refreshed = typeof resolved === "object" ? (resolved as { readonly url?: string; readonly mime?: string }) : null;
+    params.onRecovered(refreshed);
+    return { status: "recovered", refreshed };
+  } catch (error) {
+    if (isOwnerCurrent()) {
+      const errMsg = error instanceof Error && error.message ? error.message : String(error || "请稍后重试");
+      params.onErrorTitle(`图片暂未恢复：${errMsg}，点击重试`);
+    }
+    return { status: "failed", error };
+  } finally {
+    if (isOwnerCurrent()) {
+      params.setRetrying(false);
+    }
+  }
+}
+
 function MessageVideoCard({ asset, onOpen }: { readonly asset: TranscriptMediaAsset; readonly onOpen: (asset: TranscriptMediaAsset) => void }) {
   const [posterFailed, setPosterFailed] = useState(false);
+  const posterImgRef = useRef<HTMLImageElement | null>(null);
   const title = asset.alt || asset.name || "视频附件";
-  const showPoster = Boolean(asset.posterUrl) && !posterFailed;
+  const posterUrl = asset.posterUrl || "";
+  const showPoster = Boolean(posterUrl) && !posterFailed;
+
+  // 按 6072e9be6 恢复（LP-0387）：旧位置 assets/harness/attachments.js:61-97
+  // 视频封面经 loadVideoPoster 走多线路候选回退与 currentSource 竞态校验，全部线路失败才降级暗底占位。
+  useEffect(() => {
+    setPosterFailed(false);
+  }, [posterUrl]);
+
+  useEffect(() => {
+    const img = posterImgRef.current as ImageWithRecovery | null;
+    if (!img || !posterUrl || posterFailed) return;
+    const handle = loadVideoPoster(
+      img,
+      posterUrl,
+      () => setPosterFailed(false),
+      () => setPosterFailed(true),
+    );
+    return () => handle.dispose();
+  }, [posterFailed, posterUrl]);
 
   return (
     <button
       type="button"
       data-role="message-video-card"
       aria-haspopup="dialog"
-      aria-label={`播放视频：${title}`}
+      aria-label={formatVideoPreviewAriaLabel(title)}
       onClick={() => onOpen(asset)}
       className="message-video-preview elves-focus-ring group inline-flex flex-none cursor-pointer flex-col overflow-hidden rounded-[10px] border border-line bg-side p-0 text-fg"
     >
@@ -143,11 +345,10 @@ function MessageVideoCard({ asset, onOpen }: { readonly asset: TranscriptMediaAs
       >
         {showPoster ? (
           <img
-            src={asset.posterUrl}
+            ref={posterImgRef}
             alt={title}
             loading="lazy"
             decoding="async"
-            onError={() => setPosterFailed(true)}
             className="message-video-poster block h-auto w-auto max-h-[150px] max-w-[150px] max-[760px]:max-h-[120px] max-[760px]:max-w-[120px] object-contain"
           />
         ) : null}
@@ -169,6 +370,9 @@ function MessageVideoCard({ asset, onOpen }: { readonly asset: TranscriptMediaAs
 function MessageImageThumb({
   asset,
   failed,
+  retrying,
+  retryErrorTitle,
+  retryNonce,
   onOpen,
   onRetry,
   onMarkFailed,
@@ -176,24 +380,44 @@ function MessageImageThumb({
 }: {
   readonly asset: TranscriptMediaAsset;
   readonly failed: boolean;
+  readonly retrying: boolean;
+  readonly retryErrorTitle?: string;
+  readonly retryNonce: number;
   readonly onOpen: () => void;
   readonly onRetry: () => void;
   readonly onMarkFailed: () => void;
   readonly onContextMenu: (event: React.MouseEvent<HTMLElement>, imgEl: HTMLImageElement | null) => void;
 }) {
   const [loaded, setLoaded] = useState(false);
+  const [candidateIndex, setCandidateIndex] = useState(0);
   const imageLabel = resolveImageAssetAlt(asset) || "图片附件";
+
+  // 按 6072e9be6 恢复（LP-0389）：旧位置 assets/harness/attachments.js:861-919
+  // 每条缩略图线路只尝试一次，再回退原图；显式重试时重新创建尝试列表（LP-0389 按 6072e9be6 恢复）。
+  const candidates = useMemo(() => {
+    const list = buildImageRecoveryCandidates(asset.url, asset.mime);
+    return list.length > 0 ? list : asset.url ? [asset.url] : [];
+  }, [asset.mime, asset.url]);
+  const activeSrc = candidates[candidateIndex] ?? asset.url;
+  const isRemoteMedia = isSupportedMessageImageSource(asset.url);
+
+  useEffect(() => {
+    setCandidateIndex(0);
+    setLoaded(false);
+  }, [asset.url, asset.mime, retryNonce]);
 
   if (failed) {
     return (
       <button
         type="button"
+        disabled={retrying}
+        aria-busy={retrying ? "true" : "false"}
+        title={retryErrorTitle || `图片不可用：${imageLabel}，点击重新加载`}
         aria-label={`重新加载图片：${imageLabel}`}
         onClick={() => {
-          setLoaded(false);
           onRetry();
         }}
-        className="elves-focus-ring inline-flex h-20 w-20 flex-none flex-col items-center justify-center gap-1 rounded-[8px] border border-dashed border-line bg-side px-1.5 text-[0.78571rem] text-muted cursor-pointer hover:bg-hover hover:text-fg max-[760px]:h-[50px] max-[760px]:w-[50px]"
+        className="attachment-placeholder image-load-retry elves-focus-ring inline-flex h-20 w-20 flex-none flex-col items-center justify-center gap-1 rounded-[8px] border border-dashed border-line bg-side px-1.5 text-[0.78571rem] text-muted cursor-pointer hover:bg-hover hover:text-fg disabled:cursor-wait disabled:opacity-60 max-[760px]:h-[50px] max-[760px]:w-[50px]"
       >
         <Icon name="refresh" size={13} />
         <span className="leading-tight">重试图片</span>
@@ -225,7 +449,10 @@ function MessageImageThumb({
         </span>
       ) : null}
       <img
-        src={asset.url}
+        key={`${asset.url}::${retryNonce}::${candidateIndex}`}
+        src={activeSrc}
+        crossOrigin={isRemoteMedia ? "anonymous" : undefined}
+        data-remote-media={isRemoteMedia ? asset.url : undefined}
         data-original-src={asset.url}
         alt={imageLabel}
         loading="lazy"
@@ -233,7 +460,13 @@ function MessageImageThumb({
         onLoad={event => {
           if (event.currentTarget.naturalWidth > 0) setLoaded(true);
         }}
-        onError={onMarkFailed}
+        onError={() => {
+          if (candidateIndex + 1 < candidates.length) {
+            setCandidateIndex(prev => prev + 1);
+            return;
+          }
+          onMarkFailed();
+        }}
         className={cn("h-full w-full object-cover", !loaded && "opacity-0")}
       />
     </button>
@@ -255,13 +488,62 @@ export function MessageMediaStrip({
   onOpenImage,
   onOpenVideo,
   onRetryMedia,
+  retryOwnerKey = "",
+  mediaReadVersion = 0,
   isDesktopClient = false,
   isAndroidContainer = false,
   className,
 }: MessageMediaStripProps) {
   const [failedIds, setFailedIds] = useState<ReadonlySet<string>>(() => new Set());
+  const failedAtVersionsRef = useRef<Map<string, number>>(new Map());
+  const [retryingIds, setRetryingIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [retryErrorTitles, setRetryErrorTitles] = useState<Readonly<Record<string, string>>>(() => ({}));
+  const [recoveredUrls, setRecoveredUrls] = useState<Readonly<Record<string, string>>>(() => ({}));
+  const [retryNonces, setRetryNonces] = useState<Readonly<Record<string, number>>>(() => ({}));
   const [fallbackVideo, setFallbackVideo] = useState<TranscriptMediaAsset | null>(null);
   const [fallbackImage, setFallbackImage] = useState<TranscriptMediaAsset | null>(null);
+  const mountedRef = useRef(true);
+  const ownerKeyRef = useRef(retryOwnerKey);
+  ownerKeyRef.current = retryOwnerKey;
+  const retryingRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    retryingRef.current.clear();
+    failedAtVersionsRef.current.clear();
+    setRetryingIds(new Set());
+    setRetryErrorTitles({});
+    setRecoveredUrls({});
+  }, [retryOwnerKey]);
+
+  // 按 6072e9be6 恢复（LP-0622）：mediaReadVersion 推进后自动放弃旧版本失败占位并重试加载，避免缓存先 404 后永远卡死在失败按钮。
+  useEffect(() => {
+    if (mediaReadVersion <= 0) return;
+    const staleIds: string[] = [];
+    for (const [id, failedVer] of failedAtVersionsRef.current.entries()) {
+      if (shouldAutoResetFailedImageOnMediaVersion(mediaReadVersion, failedVer)) {
+        staleIds.push(id);
+      }
+    }
+    if (staleIds.length === 0) return;
+    for (const id of staleIds) failedAtVersionsRef.current.delete(id);
+    setFailedIds(prev => {
+      const next = new Set(prev);
+      for (const id of staleIds) next.delete(id);
+      return next;
+    });
+    setRetryNonces(prev => {
+      const next = { ...prev };
+      for (const id of staleIds) next[id] = (next[id] ?? 0) + 1;
+      return next;
+    });
+  }, [mediaReadVersion]);
 
   const imageContextMenu = useImageContextMenu({
     isDesktopClient,
@@ -308,29 +590,63 @@ export function MessageMediaStrip({
             return <MessageVideoCard key={asset.id} asset={asset} onOpen={handleOpenVideo} />;
           }
 
-          const failed = asset.unavailable || failedIds.has(asset.id);
+          const overriddenUrl = recoveredUrls[asset.id];
+          const effectiveAsset = overriddenUrl ? { ...asset, url: overriddenUrl, unavailable: false } : asset;
+          const failed = (effectiveAsset.unavailable && !overriddenUrl) || failedIds.has(asset.id);
           return (
             <MessageImageThumb
               key={asset.id}
-              asset={asset}
+              asset={effectiveAsset}
               failed={failed}
-              onOpen={() => handleOpenImage(asset)}
+              retrying={retryingIds.has(asset.id)}
+              retryErrorTitle={retryErrorTitles[asset.id]}
+              retryNonce={retryNonces[asset.id] ?? 0}
+              onOpen={() => handleOpenImage(effectiveAsset)}
               onRetry={() => {
-                setFailedIds(prev => {
-                  const next = new Set(prev);
-                  next.delete(asset.id);
-                  return next;
+                void executeGuardedImageRetry({
+                  asset: effectiveAsset,
+                  readOwnerKey: () => ownerKeyRef.current,
+                  isMounted: () => mountedRef.current,
+                  isRetrying: () => retryingRef.current.has(asset.id),
+                  setRetrying: next => {
+                    if (next) retryingRef.current.add(asset.id);
+                    else retryingRef.current.delete(asset.id);
+                    setRetryingIds(new Set(retryingRef.current));
+                  },
+                  onRetryMedia,
+                  onRecovered: refreshed => {
+                    if (refreshed?.url) {
+                      setRecoveredUrls(prev => ({ ...prev, [asset.id]: refreshed.url! }));
+                    }
+                    setRetryErrorTitles(prev => {
+                      if (!(asset.id in prev)) return prev;
+                      const next = { ...prev };
+                      delete next[asset.id];
+                      return next;
+                    });
+                    setRetryNonces(prev => ({ ...prev, [asset.id]: (prev[asset.id] ?? 0) + 1 }));
+                    setFailedIds(prev => {
+                      const next = new Set(prev);
+                      next.delete(asset.id);
+                      return next;
+                    });
+                  },
+                  onErrorTitle: title => {
+                    setRetryErrorTitles(prev => ({ ...prev, [asset.id]: title }));
+                  },
                 });
-                onRetryMedia?.(asset);
               }}
-              onMarkFailed={() => setFailedIds(prev => new Set(prev).add(asset.id))}
+              onMarkFailed={() => {
+                failedAtVersionsRef.current.set(asset.id, mediaReadVersion);
+                setFailedIds(prev => new Set(prev).add(asset.id));
+              }}
               onContextMenu={(event, imgEl) => {
                 imageContextMenu.openForImage(event, () => {
                   if (imgEl) {
-                    (imgEl as HTMLImageElement & { originalImageSource?: string }).originalImageSource = asset.url;
+                    (imgEl as HTMLImageElement & { originalImageSource?: string }).originalImageSource = effectiveAsset.url;
                     return imgEl;
                   }
-                  return { originalImageSource: asset.url, src: asset.url };
+                  return { originalImageSource: effectiveAsset.url, src: effectiveAsset.url };
                 });
               }}
             />

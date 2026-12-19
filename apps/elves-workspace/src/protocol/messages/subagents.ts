@@ -60,3 +60,105 @@ export function subagentName(item?: any): any {
     )[subagentTool(item)] || "子代理"
   );
 }
+
+// 按 6072e9be6 恢复（LP-0633）：旧位置 assets/harness/features/messages/subagents.js:70-155
+export function subagentPresentation(
+  item?: any,
+  running: any = false,
+): {
+  readonly state: "active" | "updated" | "interrupted" | "completed" | "closed" | "failed" | "unknown";
+  readonly label: string;
+  readonly active: boolean;
+  readonly failed: boolean;
+} {
+  const kind: any = subagentToken(item?.displayStatus || item?.kind);
+  const activity: any = (
+    {
+      active: ["active", "开始工作"],
+      started: ["active", "开始工作"],
+      running: ["active", "执行中"],
+      updated: ["updated", "已更新"],
+      interacted: ["updated", "已更新"],
+      interrupted: ["interrupted", "已中断"],
+      completed: ["completed", "已完成"],
+      closed: ["closed", "已关闭"],
+      failed: ["failed", "执行失败"],
+      errored: ["failed", "执行失败"],
+      error: ["failed", "执行失败"],
+      not_found: ["failed", "执行失败"],
+    } as any
+  )[kind];
+  if (activity) return { state: activity[0], label: activity[1], active: activity[0] === "active", failed: activity[0] === "failed" };
+  const tool: any = subagentTool(item),
+    status: any = subagentToken(item?.status),
+    states: any = subagentStates(item);
+  const has = (...values: any[]) => states.some((value: any) => values.includes(value));
+  const callActive: any = running || ["in_progress", "running", "pending"].includes(status);
+  if (["failed", "errored", "error", "not_found"].includes(status) || has("errored", "not_found", "failed", "error")) {
+    return {
+      state: "failed",
+      label: tool === "wait" || tool === "wait_agent" ? "等待结束 · 有失败" : "执行失败",
+      active: false,
+      failed: true,
+    };
+  }
+  if (tool === "close_agent" && !callActive) return { state: "closed", label: "已关闭", active: false, failed: false };
+  if (tool === "interrupt_agent" && !callActive) return { state: "interrupted", label: "已中断", active: false, failed: false };
+  if (callActive) {
+    return {
+      state: "active",
+      label:
+        (
+          {
+            spawn_agent: "正在启动",
+            send_input: "正在发送",
+            send_message: "正在发送",
+            followup_task: "正在发送",
+            resume_agent: "正在恢复",
+            wait: "正在等待",
+            wait_agent: "正在等待",
+            close_agent: "正在关闭",
+            interrupt_agent: "正在中断",
+            list_agents: "正在刷新",
+          } as any
+        )[tool] || "执行中",
+      active: true,
+      failed: false,
+    };
+  }
+  if (status === "interrupted") {
+    return { state: "interrupted", label: "已中断", active: false, failed: false };
+  }
+  if (has("pending_init", "running")) {
+    return {
+      state: "active",
+      label: tool === "wait" || tool === "wait_agent" ? "等待结束 · 仍在执行" : "已启动 · 执行中",
+      active: true,
+      failed: false,
+    };
+  }
+  if (has("interrupted")) return { state: "interrupted", label: "已中断", active: false, failed: false };
+  if (has("shutdown")) return { state: "closed", label: "已关闭", active: false, failed: false };
+  const completedStates = ["completed", "complete", "done", "success", "succeeded"];
+  if (states.length && states.every((value: any) => completedStates.includes(value))) {
+    return { state: "completed", label: "已完成", active: false, failed: false };
+  }
+  return {
+    state: "unknown",
+    label:
+      (
+        {
+          spawn_agent: "已启动",
+          send_input: "消息已发送",
+          send_message: "消息已发送",
+          followup_task: "任务已发送",
+          resume_agent: "已恢复",
+          wait: "等待结束",
+          wait_agent: "等待结束",
+          list_agents: "状态已刷新",
+        } as any
+      )[tool] || "状态未知",
+    active: false,
+    failed: false,
+  };
+}

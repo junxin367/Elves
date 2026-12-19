@@ -1,73 +1,107 @@
-import { Badge, Button, Icon, type IconName, Spinner, cn } from "@elves/ui";
+import { Badge, Button, Icon, Spinner, cn } from "@elves/ui";
 import { useState } from "react";
+import { describeToolOutputPipeline } from "../../../../../assets/harness/core/object-capabilities.js";
 import { formatByteSize } from "../../../../../assets/harness/format.js";
-import { stripDiffFileHeaders } from "../../engines/diff/pierreDiff";
 import {
-  type ActivityStepItem,
-  type ActivityStepStatus,
-  type ToolPresentationIcon,
-  genericToolPresentation,
-  type normalizeActivityStepKind,
-} from "./conversationModel";
-import type { TranscriptEditedFileEntry, TranscriptErrorPayload, TranscriptSubagentInfo, TranscriptToolCallInfo } from "./conversationCoreModel";
-import { CommandShellBlock, GenericToolOutputBody } from "./ToolOutputViews";
+  TOOL_PRESENTATION_ICON_MAP,
+  buildEditedFilesCardKey,
+  clearEditedFilesOpenStateForTest,
+  editedFileKindLabel,
+  editedFilePathKeyForCard,
+  formatEditedFileRecordsText,
+  readPersistedEditedFilesOpenKeys,
+  resolveToolCallCardPresentation,
+  setEditedFileRowOpenStateForTest,
+  splitEditedFilePath,
+  summarizeEditedFilesTotals,
+  writePersistedEditedFilesOpenKeys,
+} from "../workspaceViewProjectors";
+import type { TranscriptEditedFileEntry, TranscriptSubagentInfo, TranscriptToolCallInfo } from "./conversationCoreModel";
+import {
+  ActivityErrorRow,
+  type ActivityErrorRowProps,
+  ActivityFoldChevron,
+  ActivityStepStateGlyph,
+  CompactionDivider,
+  CompactionStatusBanner,
+  type CompactionStatusBannerProps,
+  ReconnectingStatusNotice,
+  TurnErrorNotice,
+  type TurnErrorNoticeProps,
+} from "./MessageItemViewParts";
 import { SUBAGENT_VARIANT_COLORS, SubagentAvatarIcon, hashSubagentVariant } from "./SubagentAvatarIcon";
-import { TranscriptEventLine } from "./TranscriptEventLine";
-import {
-  type CompactionStateSnapshot,
-  isRetryableTurnError,
-  parseTurnError,
-  resolveCompactionBannerState,
-  splitErrorLinkedSegments,
-} from "./transcriptFeaturesModel";
+import { CommandShellBlock, GenericToolOutputBody, type PendingHydrationLookup, collectDeferredBlobIds, useToolHydrateState } from "./ToolOutputViews";
+import { resolveToolHydrateFailure } from "./toolPresentationModel";
 
-export { SUBAGENT_VARIANT_COLORS, SubagentAvatarIcon, hashSubagentVariant };
-
-function splitEditedFilePath(pathValue: string): { readonly dir: string; readonly name: string } {
-  const normalized = String(pathValue || "").replace(/\\/g, "/");
-  const idx = normalized.lastIndexOf("/");
-  if (idx < 0) return { dir: "", name: normalized };
-  return { dir: normalized.slice(0, idx + 1), name: normalized.slice(idx + 1) };
-}
-
-// 用户要求（2026-12-17）：会话内联 Diff 展示同样去除 diff --git / index / --- / +++ 等文件头信息，仅保留差异块与代码正文。
-function resolveEditedFileInlineDiff(file: TranscriptEditedFileEntry): string {
-  if (typeof file.diff === "string" && file.diff.trim()) return stripDiffFileHeaders(file.diff);
-  if (Array.isArray(file.records) && file.records.length > 0) {
-    return file.records
-      .map(record => (typeof record.diff === "string" ? stripDiffFileHeaders(record.diff) : ""))
-      .filter(text => text.trim().length > 0)
-      .join("\n\n");
-  }
-  return "";
-}
+export {
+  ActivityErrorRow,
+  ActivityFoldChevron,
+  ActivityStepStateGlyph,
+  CompactionDivider,
+  CompactionStatusBanner,
+  ReconnectingStatusNotice,
+  SUBAGENT_VARIANT_COLORS,
+  SubagentAvatarIcon,
+  TOOL_PRESENTATION_ICON_MAP,
+  TurnErrorNotice,
+  clearEditedFilesOpenStateForTest,
+  editedFileKindLabel,
+  editedFilePathKeyForCard,
+  formatEditedFileRecordsText,
+  hashSubagentVariant,
+  setEditedFileRowOpenStateForTest,
+};
+export type { ActivityErrorRowProps, CompactionStatusBannerProps, TurnErrorNoticeProps };
 
 /* ---------- 1. 工具调用详情卡片与延迟工具输出按需水合 ---------- */
 
-/** 基线 v0.1.3 全部 16 种工具/活动语义图标统一映射表（供 ActivityGroup / ActivityStepStateGlyph / ToolCallDetailCard 共用）。 */
-export const TOOL_PRESENTATION_ICON_MAP: Record<ToolPresentationIcon, IconName> = {
-  thinking: "thinking",
-  terminal: "terminal",
-  file: "fileChange",
-  globe: "globe",
-  sparkles: "skillCard",
-  settings: "toolModules",
-  image: "image",
-  eye: "eye",
-  search: "search",
-  folderClosed: "folderClosed",
-  edit: "edit",
-  queue: "queue",
-  chat: "chat",
-  target: "target",
-  recent: "recent",
-  stop: "stop",
-};
+export interface ToolCallPipelineInput extends TranscriptToolCallInfo {
+  readonly rawItem?: Readonly<Record<string, unknown>>;
+}
+
+// 按 6072e9be6 恢复（LP-0413、LP-0157）：旧位置 assets/harness/core/object-capabilities.js:2073-2208 & features/messages/tool-output.js:215；
+// ToolCallDetailCard 统一委托 describeToolOutputPipeline 单一真源计算延迟存根、体积摘要、截断态与补水动作文案，消除视图层双份实现。
+export function resolveToolCallOutputPipeline(
+  toolCall: ToolCallPipelineInput,
+  options: { readonly itemId?: string; readonly streaming?: boolean; readonly canHydrate?: boolean } = {},
+) {
+  const streaming = options.streaming ?? (toolCall.status === "running" || toolCall.status === "inProgress");
+  const canHydrate = options.canHydrate !== false;
+  if (toolCall.rawItem && typeof toolCall.rawItem === "object") {
+    return describeToolOutputPipeline(toolCall.rawItem, { streaming, canHydrate });
+  }
+  const hasOutput = typeof toolCall.output === "string" && toolCall.output.length > 0;
+  const isDeferredStub = Boolean(toolCall.outputDeferred && !hasOutput);
+  const blobId = toolCall.deferredBlobId || (isDeferredStub ? options.itemId || "deferred-output" : undefined);
+  const deferredStub = isDeferredStub
+    ? {
+        deferred: true,
+        blobId,
+        ...(typeof toolCall.deferredByteLen === "number" && Number.isFinite(toolCall.deferredByteLen) ? { byteLen: toolCall.deferredByteLen } : {}),
+        ...(typeof toolCall.outputPreview === "string" ? { preview: toolCall.outputPreview } : {}),
+      }
+    : undefined;
+  const descriptorInput: Record<string, unknown> = toolCall.command
+    ? {
+        type: "commandExecution",
+        command: toolCall.command,
+        aggregatedOutput: deferredStub ?? toolCall.output ?? "",
+        outputTruncated: toolCall.backgroundOutputTruncated === true,
+      }
+    : {
+        type: toolCall.toolName || "toolCall",
+        output: deferredStub ?? toolCall.output ?? "",
+        outputTruncated: toolCall.backgroundOutputTruncated === true,
+      };
+  return describeToolOutputPipeline(descriptorInput, { streaming, canHydrate });
+}
 
 export interface ToolCallDetailCardProps {
   readonly itemId: string;
-  readonly toolCall: TranscriptToolCallInfo;
-  readonly onHydrateToolOutput?: (itemId: string) => void | Promise<void>;
+  readonly toolCall: ToolCallPipelineInput;
+  readonly defaultOpen?: boolean;
+  readonly onHydrateToolOutput?: ((itemId: string) => void | Promise<unknown>) & { readonly getPendingHydration?: PendingHydrationLookup };
+  readonly getPendingHydration?: PendingHydrationLookup;
   readonly className?: string;
 }
 
@@ -79,43 +113,50 @@ export interface ToolCallDetailCardProps {
  *   2) 展开明细区 .tool-body / .tool-output、命令摘要与报错原文严格保持 select-text 可选中复制；
  *   3) 带可见文字的“加载完整输出”按钮同样不设原生 title，仅保留 aria-label。
  */
-export function ToolCallDetailCard({ itemId, toolCall, onHydrateToolOutput, className }: ToolCallDetailCardProps) {
-  const [open, setOpen] = useState(false);
-  const [localHydrating, setLocalHydrating] = useState(false);
-  const [localError, setLocalError] = useState("");
-
+export function ToolCallDetailCard({ itemId, toolCall, defaultOpen = false, onHydrateToolOutput, getPendingHydration, className }: ToolCallDetailCardProps) {
+  const [open, setOpen] = useState(defaultOpen);
   const isRunning = toolCall.status === "running" || toolCall.status === "inProgress";
   const isFailed = toolCall.status === "failed";
   const isInterrupted = toolCall.status === "interrupted";
-  const isHydrating = Boolean(toolCall.hydrating || localHydrating);
-  const hydrateError = toolCall.hydrateError || localError;
-  const needsHydration = Boolean(toolCall.outputDeferred && !toolCall.output);
-  const hasSemanticMeta = !toolCall.command && Boolean(toolCall.source || toolCall.server || toolCall.tool || toolCall.arguments);
-  const presentation = hasSemanticMeta
-    ? genericToolPresentation({
-        kind: toolCall.source === "claude" || toolCall.source === "antigravity" ? "dynamicToolCall" : "tool",
-        title: toolCall.title || toolCall.toolName,
-        server: toolCall.server,
-        tool: toolCall.tool || toolCall.toolName,
-        source: toolCall.source,
-        arguments: toolCall.arguments,
-        argumentsText: toolCall.argumentsText,
-      })
-    : null;
-  const displayTitle = presentation?.description || toolCall.title || toolCall.toolName;
-  const doneIconName: IconName = toolCall.command ? "terminal" : presentation ? TOOL_PRESENTATION_ICON_MAP[presentation.icon] : "toolDone";
+  const pipeline = resolveToolCallOutputPipeline(toolCall, {
+    itemId,
+    streaming: isRunning,
+    canHydrate: Boolean(onHydrateToolOutput),
+  });
+  const defaultHydrateLabel = pipeline.hydrationActionLabel || "加载完整输出";
+  const deferredBlobIds = collectDeferredBlobIds(pipeline);
+  const explicitPendingLookup =
+    typeof getPendingHydration === "function"
+      ? getPendingHydration
+      : typeof onHydrateToolOutput?.getPendingHydration === "function"
+        ? onHydrateToolOutput.getPendingHydration
+        : undefined;
+  // 按 6072e9be6 恢复（LP-0410 / LP-0635 / LP-0636）：旧位置 assets/harness/features/messages/tool-output.js:72-79,148-191,335-341；
+  // 统一复用 useToolHydrateState（并发锁、区分 sessionStoreSyncing 与普通错误、折叠置 disposed 丢弃迟到回包、虚拟列表重挂经 pendingHydrationLookup 恢复禁用加载态）。
+  const hydrate = useToolHydrateState({
+    onHydrate: onHydrateToolOutput ? () => onHydrateToolOutput(itemId) : undefined,
+    defaultLabel: defaultHydrateLabel,
+    deferredBlobIds,
+    fallbackKey: itemId,
+    getPendingHydration: explicitPendingLookup,
+    active: open && pipeline.mode === "deferred" && pipeline.needsHydration,
+  });
 
-  const handleHydrate = async () => {
-    if (!onHydrateToolOutput || isHydrating) return;
-    setLocalHydrating(true);
-    setLocalError("");
-    try {
-      await onHydrateToolOutput(itemId);
-    } catch (error) {
-      setLocalError(error instanceof Error ? error.message : "加载完整输出失败，请重试");
-    } finally {
-      setLocalHydrating(false);
-    }
+  const externalFailure = toolCall.hydrateError ? resolveToolHydrateFailure(toolCall.hydrateError, defaultHydrateLabel) : null;
+  const isHydrating = Boolean(open && (toolCall.hydrating || hydrate.hydrating));
+  const hydrateError = hydrate.errorText || externalFailure?.errorText || "";
+  const hydrateButtonLabel = isHydrating
+    ? "正在加载完整输出..."
+    : hydrate.errorText
+      ? hydrate.buttonLabel
+      : (externalFailure?.buttonLabel ?? defaultHydrateLabel);
+  const needsHydration = pipeline.mode === "deferred" && pipeline.needsHydration;
+  const deferredPreview = pipeline.mode === "deferred" ? pipeline.previewText || toolCall.outputPreview : toolCall.outputPreview;
+  const bodyOutputMode = pipeline.mode === "deferred" ? "deferred" : pipeline.mode === "truncated" ? "truncated" : undefined;
+  const { displayTitle, doneIconName } = resolveToolCallCardPresentation(toolCall);
+
+  const handleToggleOpen = () => {
+    setOpen(prev => !prev);
   };
 
   return (
@@ -134,7 +175,7 @@ export function ToolCallDetailCard({ itemId, toolCall, onHydrateToolOutput, clas
         type="button"
         aria-expanded={open}
         aria-label={`${displayTitle}${isRunning ? "，执行中" : isFailed ? "，失败" : ""}`}
-        onClick={() => setOpen(prev => !prev)}
+        onClick={handleToggleOpen}
         // 用户要求（2026-12-18，对齐 6072e9be6 conversation.css:15,791）：正文工具折叠卡头悬停不叠加灰底背景。
         className="elves-focus-ring flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-[10px] border-0 bg-transparent px-3 py-2 text-left text-[length:var(--control-font-size-md,13px)] select-none [-webkit-user-select:none]"
       >
@@ -165,9 +206,10 @@ export function ToolCallDetailCard({ itemId, toolCall, onHydrateToolOutput, clas
           </Badge>
         ) : needsHydration ? (
           <Badge variant="neutral" size="sm">
-            {typeof toolCall.deferredByteLen === "number" && Number.isFinite(toolCall.deferredByteLen) && toolCall.deferredByteLen > 0
-              ? formatByteSize(toolCall.deferredByteLen)
-              : "延迟输出"}
+            {pipeline.formattedSize ||
+              (typeof toolCall.deferredByteLen === "number" && Number.isFinite(toolCall.deferredByteLen) && toolCall.deferredByteLen > 0
+                ? formatByteSize(toolCall.deferredByteLen)
+                : "延迟输出")}
           </Badge>
         ) : null}
         {/* 对齐 6072e9be6 conversation.css:798,813：工具卡折叠箭头固定 12px。 */}
@@ -177,15 +219,20 @@ export function ToolCallDetailCard({ itemId, toolCall, onHydrateToolOutput, clas
       {open ? (
         <div
           data-role="tool-call-body"
+          data-output-mode={bodyOutputMode}
+          data-blob-id={needsHydration && pipeline.blobId ? pipeline.blobId : undefined}
           className="tool-body flex flex-col gap-2 border-t border-line px-3 py-2.5 text-[length:var(--control-font-size-sm,12px)] text-muted select-text"
         >
           {toolCall.command ? (
             <CommandShellBlock
               commandText={toolCall.command}
               outputText={toolCall.output || ""}
-              outputPreview={toolCall.outputPreview}
+              outputPreview={deferredPreview}
               outputDeferred={needsHydration}
-              outputTruncated={toolCall.backgroundOutputTruncated}
+              outputTruncated={pipeline.backendTruncated || toolCall.backgroundOutputTruncated}
+              outputSummary={pipeline.summaryText || undefined}
+              deferredBlobIds={deferredBlobIds}
+              showDeferredSummary={false}
               backgroundSummary={toolCall.backgroundSummary}
               outputDataRole={toolCall.output ? "tool-call-hydrated-output" : undefined}
               className="my-0"
@@ -203,33 +250,34 @@ export function ToolCallDetailCard({ itemId, toolCall, onHydrateToolOutput, clas
 
           {!toolCall.output && needsHydration ? (
             <div data-role="tool-call-deferred-stub" className="flex flex-col gap-2">
-              {toolCall.outputPreview ? (
+              {!toolCall.command && deferredPreview ? (
                 <pre className="tool-output m-0 max-h-36 overflow-auto rounded-[6px] border border-line bg-bg px-2.5 py-1.5 font-mono text-[length:var(--code-font-size,12px)] text-muted select-text">
-                  <code>{toolCall.outputPreview}</code>
+                  <code>{deferredPreview}</code>
                 </pre>
               ) : null}
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-[length:var(--menu-description-font-size,11px)] text-muted select-text">
-                  完整输出已按需延迟加载
-                  {typeof toolCall.deferredByteLen === "number" && Number.isFinite(toolCall.deferredByteLen) && toolCall.deferredByteLen > 0
-                    ? `（约 ${formatByteSize(toolCall.deferredByteLen)}）`
-                    : ""}
+                <span className="tool-result-empty muted text-[length:var(--menu-description-font-size,11px)] text-muted select-text">
+                  {pipeline.summaryText}
                 </span>
-                {onHydrateToolOutput ? (
+                {onHydrateToolOutput && pipeline.hydrationActionLabel ? (
                   <Button
                     variant="secondary"
                     size="sm"
                     compact
-                    aria-label={isHydrating ? "正在加载完整输出" : hydrateError ? "重试加载完整输出" : "加载完整输出"}
+                    aria-label={hydrateButtonLabel}
                     loading={isHydrating}
                     disabled={isHydrating}
-                    onClick={() => void handleHydrate()}
+                    onClick={() => hydrate.triggerHydrate()}
                   >
-                    {isHydrating ? "正在加载完整输出..." : hydrateError ? "重试加载完整输出" : "加载完整输出"}
+                    {hydrateButtonLabel}
                   </Button>
                 ) : null}
               </div>
-              {hydrateError ? <p className="m-0 text-[length:var(--menu-description-font-size,11px)] text-danger-text select-text">{hydrateError}</p> : null}
+              {hydrateError ? (
+                <p className="tool-result-empty muted tool-hydrate-error m-0 text-[length:var(--menu-description-font-size,11px)] text-danger-text select-text">
+                  {hydrateError}
+                </p>
+              ) : null}
             </div>
           ) : null}
         </div>
@@ -243,27 +291,46 @@ export function ToolCallDetailCard({ itemId, toolCall, onHydrateToolOutput, clas
 export interface EditedFilesSummaryCardProps {
   readonly files: readonly TranscriptEditedFileEntry[];
   readonly incomplete?: boolean;
+  readonly cardKey?: string;
+  /** @deprecated LP-0004 已移除点击文件行打开未暂存 Git 差异的按钮分支，保留可选类型仅兼容尚未清理的透传方 */
   readonly onOpenDiff?: (path: string) => void;
   readonly onToggleOpen?: () => void;
   readonly className?: string;
 }
 
-// 用户要求（edited-files.js:458 & conversation.css:1061-1087）：
+// 用户要求（edited-files.js:458 & conversation.css:1061-1087，LP-0004 按 6072e9be6 恢复）：
 // - 图标尺寸仅按图形规格设置，不承担布局职责：底框尺寸（40×40）与居中由独立容器 .edited-files-icon 承载，内部 fileChange 图标保持 20px；
 // - 文件路径拆分为浅色目录前缀 + 前景色文件名（.edited-files-name），不叠多余标签徽章，右侧展示 +N -M；
+// - 每个文件行统一为 <details class="edited-files-row">，点击在卡片内按操作顺序展开此轮修改记录（绝不冒充 Git 未暂存差异），跨虚拟列表卸载保留展开状态并触发 onToggleOpen 锚定；
 // - 超过 3 个文件时折叠，底部渲染全宽按钮“再显示 N 个文件 / 收起”（select-none 满足 T-D6）；
 // - 文件阅读字号覆盖差异正文（var(--file-reading-font-size, 13px)），文件名与汇总列表继续使用原界面字号。
-export function EditedFilesSummaryCard({ files, incomplete = false, onOpenDiff, onToggleOpen, className }: EditedFilesSummaryCardProps) {
+export function EditedFilesSummaryCard({ files, incomplete = false, cardKey, onToggleOpen, className }: EditedFilesSummaryCardProps) {
   const [expanded, setExpanded] = useState(files.length <= 3);
+  const effectiveCardKey = buildEditedFilesCardKey(files, cardKey);
+  const [openState, setOpenState] = useState<{ readonly cardKey: string; readonly keys: ReadonlySet<string> }>(() => ({
+    cardKey: effectiveCardKey,
+    keys: readPersistedEditedFilesOpenKeys(effectiveCardKey),
+  }));
+  const activeOpenPathKeys = openState.cardKey === effectiveCardKey ? openState.keys : readPersistedEditedFilesOpenKeys(effectiveCardKey);
+
   if (files.length === 0) return null;
 
   const visibleFiles = expanded ? files : files.slice(0, 3);
   const hiddenCount = Math.max(0, files.length - visibleFiles.length);
   const isExpanded = files.length > 3 ? expanded : false;
   // 按 v0.1.3 基线还原（UIP-0130 / edited-files.js:352-368）：所有文件均具备有效增删行统计时，在标题行展示总增删行（+N -M）。
-  const hasAllStats = files.every(f => typeof f.additions === "number" && typeof f.deletions === "number");
-  const totalAdditions = hasAllStats ? files.reduce((sum, f) => sum + (f.additions ?? 0), 0) : null;
-  const totalDeletions = hasAllStats ? files.reduce((sum, f) => sum + (f.deletions ?? 0), 0) : null;
+  const { totalAdditions, totalDeletions } = summarizeEditedFilesTotals(files);
+
+  const handleRowToggle = (pathKey: string, nextOpen: boolean) => {
+    const current = readPersistedEditedFilesOpenKeys(effectiveCardKey);
+    const wasOpen = current.has(pathKey);
+    if (nextOpen === wasOpen) return;
+    if (nextOpen) current.add(pathKey);
+    else current.delete(pathKey);
+    writePersistedEditedFilesOpenKeys(effectiveCardKey, current);
+    setOpenState({ cardKey: effectiveCardKey, keys: new Set(current) });
+    onToggleOpen?.();
+  };
 
   return (
     <section
@@ -297,8 +364,9 @@ export function EditedFilesSummaryCard({ files, incomplete = false, onOpenDiff, 
       <div className="edited-files-list block min-w-0 border-t border-line">
         {visibleFiles.map(file => {
           const label = file.displayPath || file.path;
+          const pathKey = editedFilePathKeyForCard(file.path);
+          const isRowOpen = activeOpenPathKeys.has(pathKey);
           const { dir, name } = splitEditedFilePath(label);
-          const inlineDiff = resolveEditedFileInlineDiff(file);
           const hasFileStats = typeof file.additions === "number" && typeof file.deletions === "number";
           const statsNode = hasFileStats ? (
             <span
@@ -310,54 +378,39 @@ export function EditedFilesSummaryCard({ files, incomplete = false, onOpenDiff, 
             </span>
           ) : null;
           const pathNode = (
-            <span className="edited-files-path min-w-0 flex-1 truncate text-[0.92857rem] text-muted" title={label}>
+            <span className="edited-files-path min-w-0 flex-1 truncate text-[0.92857rem] text-muted">
               {dir ? <span>{dir}</span> : null}
               <span className="edited-files-name text-fg">{name}</span>
             </span>
           );
 
-          if (onOpenDiff) {
-            return (
-              <button
-                key={file.path}
-                type="button"
-                data-role="edited-file-row"
-                data-file-path={file.path}
-                onClick={() => onOpenDiff(file.path)}
-                className="edited-files-summary elves-focus-ring flex w-full min-w-0 cursor-pointer items-center justify-between border-0 bg-transparent px-3.5 max-[760px]:px-3 py-[7px] text-left leading-[1.5] text-fg select-none [-webkit-user-select:none] hover:bg-hover"
+          // 按 6072e9be6 恢复（LP-0004）：旧位置 assets/harness/features/messages/edited-files.js:464-490
+          return (
+            <details
+              key={pathKey}
+              data-role="edited-file-row"
+              data-file-path={file.path}
+              data-path-key={pathKey}
+              open={isRowOpen}
+              onToggle={event => handleRowToggle(pathKey, event.currentTarget.open)}
+              className="edited-files-row min-w-0"
+            >
+              <summary
+                title={label}
+                className="edited-files-summary elves-focus-ring flex w-full min-w-0 cursor-pointer list-none items-center justify-between px-3.5 max-[760px]:px-3 py-[7px] leading-[1.5] text-fg select-none [-webkit-user-select:none] hover:bg-hover [&::-webkit-details-marker]:hidden"
               >
                 {pathNode}
                 {statsNode}
-              </button>
-            );
-          }
-
-          if (inlineDiff) {
-            return (
-              <details key={file.path} data-role="edited-file-row" data-file-path={file.path} className="edited-files-row min-w-0">
-                <summary className="edited-files-summary flex w-full min-w-0 cursor-pointer list-none items-center justify-between px-3.5 max-[760px]:px-3 py-[7px] leading-[1.5] text-fg select-none [-webkit-user-select:none] hover:bg-hover [&::-webkit-details-marker]:hidden">
-                  {pathNode}
-                  {statsNode}
-                </summary>
+              </summary>
+              {isRowOpen ? (
                 <div className="edited-files-detail min-w-0 px-3.5 max-[760px]:px-3 pb-3 select-text">
+                  <div className="edited-files-detail-label pt-1 pb-[7px] text-[0.75rem] text-muted">此轮文件修改记录（按操作顺序）</div>
                   <pre className="edited-files-diff m-0 max-h-[300px] overflow-auto rounded-[8px] bg-code px-3 py-2.5 font-mono text-[length:var(--file-reading-font-size,13px)] leading-[1.65] text-fg-secondary select-text">
-                    <code>{inlineDiff}</code>
+                    <code>{formatEditedFileRecordsText(file)}</code>
                   </pre>
                 </div>
-              </details>
-            );
-          }
-
-          return (
-            <div
-              key={file.path}
-              data-role="edited-file-row"
-              data-file-path={file.path}
-              className="edited-files-summary flex w-full min-w-0 items-center justify-between px-3.5 max-[760px]:px-3 py-[7px] leading-[1.5] text-fg"
-            >
-              {pathNode}
-              {statsNode}
-            </div>
+              ) : null}
+            </details>
           );
         })}
       </div>
@@ -394,10 +447,10 @@ export interface SubagentCardProps {
 /**
  * 子智能体卡片（AGY-011 & subagents.js:157,195,234 & conversation.css:1085-1114）：
  * - 对齐基线极简紧凑行内网格（无外框、无灰底、无右侧箭头，width:fit-content，0.85714rem / 1.5 行高）；
- * - 主会话正文卡片支持点击进入子智能体页面，并提供 hover（变主色）/ active（0.75）/ focus-visible 反馈；
- * - 同文档侧边/子智能体面板（canOpenInSidePanel === false）与关联会话整页内禁止嵌套再打开且本身不可点击；
+ * - 用户要求主会话正文的子智能体卡片保持可点击进入对应子智能体页面；同文档侧边/子智能体面板（canOpenInSidePanel === false）
+ *   与关联会话整页内禁止嵌套再打开，且非主面板本身不可点击，不跨面板读取主会话 subagentsEnabled()，避免切回主会话 rebind 暂态误置灰残留。（LP-0634 按 6072e9be6 恢复）
  * - 运行态保留 12 套彩色图形与 6s 匀速轻缓自旋（由 motion-conversation.css 驱动，无外扩波纹环），完成态立即定格；
- * - 减少正文默认 hover，可点击语义由 aria-label 与光标承载，不设原生 title。
+ * - 用户要求减少会话正文非必要默认 hover，子智能体卡片可点击语义改由 aria-label 与光标承载，不设原生 title。（LP-0634 按 6072e9be6 恢复）
  */
 export function SubagentCard({ subagent, canOpenInSidePanel = true, onOpenSubagent, className }: SubagentCardProps) {
   const rawStatus = String(subagent.status ?? "");
@@ -455,277 +508,5 @@ export function SubagentCard({ subagent, canOpenInSidePanel = true, onOpenSubage
         {statusLabel}
       </span>
     </button>
-  );
-}
-
-/* ---------- 4. 统一无边框双级语义错误与重试链收敛（对齐 turn-error.js） ---------- */
-
-export interface TurnErrorNoticeProps {
-  readonly error: TranscriptErrorPayload | string;
-  readonly backend?: "codex" | "claude" | "antigravity";
-  readonly canRetry?: boolean;
-  readonly retrying?: boolean;
-  readonly collapsedRetryCount?: number;
-  readonly onRetry?: () => void;
-  readonly className?: string;
-}
-
-// 用户要求（turn-error.js:342）：仅用安全节点构造文本与 ^https?:// 外链，绝不使用 innerHTML；
-// 当链接位于整段文案末尾时，链接独立换行显示（不和前面句子挤在同一行尾部）；句中链接保持行内，且不丢弃任何尾随标点。
-function LinkedErrorText({ text }: { readonly text: string }) {
-  const segments = splitErrorLinkedSegments(text);
-  return (
-    <>
-      {segments.map((seg, idx) => {
-        if (seg.type === "tail-link" && seg.href) {
-          return (
-            <span key={idx} className="mt-1 block break-all">
-              <a href={seg.href} target="_blank" rel="noopener noreferrer" className="text-accent-text underline hover:opacity-80">
-                {seg.text}
-              </a>
-              {seg.trailing ?? ""}
-            </span>
-          );
-        }
-        if (seg.type === "link" && seg.href) {
-          return (
-            <a key={idx} href={seg.href} target="_blank" rel="noopener noreferrer" className="break-all text-accent-text underline hover:opacity-80">
-              {seg.text}
-            </a>
-          );
-        }
-        return <span key={idx}>{seg.text}</span>;
-      })}
-    </>
-  );
-}
-
-/**
- * 统一无边框双级语义错误展示（对齐 turn-error.js:1,110,342,432 & conversation.css:716,776 & T-D6）：
- * - 用户要求三实例（Codex、Claude、Antigravity）会话内终态错误及位于回复后的独立过程错误统一采用无边框扁平样式，
- *   方案 A 双级语义直染：限流/过载采用 warning（--warning-text），其余一切失败采用 danger（--danger-text），取消中性灰错误；
- * - 仅显示真实上游 HTTP 错误码（400–599，过滤 AGY 负 JSON-RPC 码与 localFallback 本地伪造码）；
- * - 左侧 16px 图标由独立首行等高容器 .turn-error-icon（h-[1lh] / 回退 1.65em）垂直居中，绝不硬编码 margin-top；
- * - 用户要求重试按钮仅在对应实例支持重试时显示（Codex 限额/过载终态），不支持的实例绝不渲染；
- * - T-D6：错误原文与副详情严格保持 select-text 可选复制，严禁纳入标题禁选规则。
- */
-export function TurnErrorNotice({ error, backend = "codex", canRetry, retrying = false, collapsedRetryCount = 0, onRetry, className }: TurnErrorNoticeProps) {
-  const parsed = parseTurnError(error);
-  const effectiveCanRetry =
-    typeof canRetry === "boolean"
-      ? canRetry
-      : backend === "codex" && typeof error === "object" && error.canRetry === true && isRetryableTurnError(error, parsed);
-  const isWarning = parsed.tone === "warning";
-
-  return (
-    <div
-      role="alert"
-      data-role="transcript-error-item"
-      data-error-tone={parsed.tone}
-      className={cn(
-        "turn-error-notice flex w-full items-start gap-2 border-0 bg-transparent py-1 text-[length:var(--control-font-size-md,13px)] leading-[1.65] select-text",
-        isWarning ? "tone-warning text-warning-text" : "tone-danger text-danger-text",
-        className,
-      )}
-    >
-      <span className="turn-error-icon inline-flex h-[1.65em] shrink-0 items-center justify-center" aria-hidden="true">
-        <Icon name="alertTriangle" size={16} />
-      </span>
-      <div className="min-w-0 flex-1 break-words select-text">
-        <div className={cn("inline", parsed.verbatim && "whitespace-pre-wrap")}>
-          {parsed.displayCode ? (
-            <span className="mr-1.5 inline-block rounded-[4px] bg-current/12 px-1 py-0.5 font-mono text-[length:var(--menu-description-font-size,11px)] font-semibold leading-none">
-              {parsed.displayCode}
-            </span>
-          ) : null}
-          <LinkedErrorText text={parsed.message} />
-
-          {effectiveCanRetry && onRetry ? (
-            <button
-              type="button"
-              data-role="turn-error-retry-button"
-              disabled={retrying}
-              aria-busy={retrying}
-              aria-label={retrying ? "正在重试" : "重试"}
-              onClick={onRetry}
-              className="elves-focus-ring ml-2 inline-flex align-middle cursor-pointer items-center gap-1 rounded-[6px] border border-current/35 bg-transparent px-2 py-0.5 text-[length:var(--menu-description-font-size,11px)] font-medium text-current select-none hover:bg-current/10 disabled:cursor-wait disabled:opacity-60"
-            >
-              {/* 对齐 6072e9be6 conversation.css:749：错误内联重试按钮图标固定 13px。 */}
-              <Icon name="refresh" size={13} className={cn(retrying && "animate-spin")} />
-              <span>{retrying ? "重试中…" : "重试"}</span>
-            </button>
-          ) : null}
-        </div>
-
-        {collapsedRetryCount > 0 ? (
-          <div data-role="retry-chain-collapsed-hint" className="mt-1 text-[length:var(--menu-description-font-size,11px)] text-muted select-text">
-            已自动折叠前置 {collapsedRetryCount} 次相同重试失败记录
-          </div>
-        ) : null}
-
-        {parsed.details.map((detail, idx) => (
-          <div
-            key={idx}
-            className={cn(
-              "turn-error-subdetail mt-1 text-[length:var(--control-font-size-sm,12px)] opacity-80 select-text",
-              parsed.verbatim && "whitespace-pre-wrap",
-            )}
-          >
-            <LinkedErrorText text={detail} />
-          </div>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-/* ---------- 5. 上下文压缩分隔线与压缩状态/手动解锁横幅（对齐 compaction.js） ---------- */
-
-// 按 v0.1.3 基线还原（UIP-0131、UIP-0132、UIP-0133 / item-presentation.js:70,140-175 & style.css:2024-2029）：
-// 压缩事件行去除圆角胶囊、11px 星芒与实色横线，复用 TranscriptEventLine 呈现无外框文字、14px 压缩图标、两侧渐隐横线、“上下文已压缩”默认文案与右侧 ⓘ 详情气泡入口。
-export function CompactionDivider({ label = "上下文已压缩", detail }: { readonly label?: string; readonly detail?: string }) {
-  return (
-    <TranscriptEventLine
-      variantClass="context-compaction"
-      iconKind="compaction"
-      label={label}
-      description={detail || "已缩短较早的会话上下文，以便继续处理后续消息。"}
-      role="note"
-      enableTooltip
-    />
-  );
-}
-
-export interface CompactionStatusBannerProps {
-  readonly compaction: CompactionStateSnapshot | null | undefined;
-  readonly showInProgressBanner?: boolean;
-  readonly onCheckReceipt?: () => void;
-  readonly onReload?: () => void;
-  readonly onManualUnlock?: () => void;
-  readonly className?: string;
-}
-
-/**
- * 上下文压缩恢复横幅（对齐 compaction.js:180,187）：
- * - 用户要求（2026-12-07）：彻底去除输入区正常压缩及与正文/占位符/按钮提示重复的横幅（默认 showInProgressBanner=false），
- *   主会话与侧边会话统一复用；仅在旧设备授权异常或回执结果未知/待确认需要人工核对解锁时渲染恢复横幅；
- * - 用户要求：Claude 已受理、尚未开始不是异常，空闲多久都不提示；真实结果未知或授权异常仍保留恢复入口。
- */
-export function CompactionStatusBanner({
-  compaction,
-  showInProgressBanner = false,
-  onCheckReceipt,
-  onReload,
-  onManualUnlock,
-  className,
-}: CompactionStatusBannerProps) {
-  const model = resolveCompactionBannerState(compaction, { showInProgressBanner });
-  const isRecoveryNeeded =
-    Boolean(compaction?.deviceMismatch) ||
-    compaction?.state === "unknown" ||
-    (compaction?.state === "pending" && !compaction.acknowledged && !compaction.nativeConfirmed);
-  if (!model.visible || (!showInProgressBanner && !isRecoveryNeeded)) return null;
-
-  return (
-    <div
-      role="status"
-      data-role="compaction-status-banner"
-      data-compaction-state={compaction?.state ?? "idle"}
-      className={cn(
-        "flex flex-wrap items-center justify-between gap-2 rounded-[10px] border px-3 py-2 text-[length:var(--control-font-size-sm,12px)] text-fg",
-        model.tone === "warning" ? "border-warning-text/35 bg-warning-text/10" : "border-line bg-side",
-        className,
-      )}
-    >
-      <span className="flex min-w-0 flex-1 items-center gap-2">
-        {compaction?.state === "running" ? (
-          <Spinner size={13} data-icon="sessionActive" />
-        ) : (
-          <Icon name="alertTriangle" size={14} className="shrink-0 text-warning-text" />
-        )}
-        <span className="min-w-0 break-words select-text">{model.text}</span>
-      </span>
-
-      <div className="flex shrink-0 items-center gap-1.5">
-        {model.showCheckReceipt && onCheckReceipt ? (
-          <Button variant="text" size="sm" compact onClick={onCheckReceipt}>
-            查回执
-          </Button>
-        ) : null}
-        {model.showReload && onReload ? (
-          <Button variant="text" size="sm" compact onClick={onReload}>
-            重新读取
-          </Button>
-        ) : null}
-        {model.showManualUnlock && onManualUnlock ? (
-          <Button variant="text" size="sm" compact onClick={onManualUnlock}>
-            已人工确认
-          </Button>
-        ) : null}
-      </div>
-    </div>
-  );
-}
-
-// 用户要求（2026-12-18 15:38，1:1 对齐基线 v0.1.3 items.js:233-236,286-294 & conversation.css:556-563,679）：
-// 1. 通用工具（mcpToolCall / dynamicToolCall）失败用 warning 三角（alertTriangle），中断用 stop，其余按 genericToolPresentation 渲染对应语义图标（eye / search / folderClosed / edit / globe / toolModules 等）；
-// 2. 命令/文件修改成功态用 terminal / fileChange（14px muted），网页搜索成功态用 toolDone（✓ 14px muted），思考非运行态隐藏图标；
-// 3. 非通用工具运行态使用 12px 同源星轨彗星（sessionActive），非运行态终态图标统一 14px。
-export function ActivityStepStateGlyph({
-  step,
-  kind,
-  status,
-  isGenericTool,
-}: {
-  readonly step: ActivityStepItem;
-  readonly kind: ReturnType<typeof normalizeActivityStepKind>;
-  readonly status: ActivityStepStatus;
-  readonly isGenericTool: boolean;
-}) {
-  if (isGenericTool) {
-    if (status === "failed") return <Icon name="alertTriangle" size={14} className="shrink-0 text-danger-text" aria-label="失败" />;
-    if (status === "interrupted") return <Icon name="stop" size={14} className="shrink-0 text-muted" aria-label="已中断" />;
-    const iconName: IconName = TOOL_PRESENTATION_ICON_MAP[genericToolPresentation(step).icon];
-    return <Icon name={iconName} size={14} className="shrink-0 text-muted" aria-hidden="true" />;
-  }
-  if (status === "running" || status === "inProgress") {
-    return <Spinner size={12} data-icon="sessionActive" className="tool-state is-active text-session-active" />;
-  }
-  if (status === "failed") {
-    return <Icon name="toolFailed" size={14} className="tool-state is-failed text-danger-text" aria-label="失败" />;
-  }
-  if (status === "interrupted") {
-    return <Icon name="toolInterrupted" size={14} className="tool-state is-interrupted text-muted opacity-[0.78]" aria-label="已中断" />;
-  }
-  if (status === "unknown") {
-    return <Icon name="toolUnknown" size={14} className="tool-state is-unknown text-warning-text" aria-label="状态未知" />;
-  }
-  if (kind === "command") return <Icon name="terminal" size={14} className="shrink-0 text-muted" aria-hidden="true" />;
-  if (kind === "fileChange") return <Icon name="fileChange" size={14} className="shrink-0 text-muted" aria-hidden="true" />;
-  if (kind === "reasoning") return null;
-  return <Icon name="toolDone" size={14} className="tool-state is-done text-muted" aria-hidden="true" />;
-}
-
-// 按 v0.1.3 基线还原（UIP-0150）：活动组三层折叠箭头统一 12px，使用 transform 旋转（0deg <-> -90deg）与 150ms ease 缓动（桌面与手机共用）。
-export function ActivityFoldChevron({
-  open,
-  withOpacity = false,
-  className,
-}: {
-  readonly open: boolean;
-  readonly withOpacity?: boolean;
-  readonly className?: string;
-}) {
-  return (
-    <Icon
-      name="chevronDown"
-      size={12}
-      className={cn(
-        "shrink-0 duration-150 ease-[ease] motion-reduce:transition-none",
-        withOpacity ? "transition-[transform,opacity]" : "transition-[transform]",
-        open ? "[transform:rotate(0deg)]" : "[transform:rotate(-90deg)]",
-        className,
-      )}
-    />
   );
 }

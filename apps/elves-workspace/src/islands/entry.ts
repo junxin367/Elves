@@ -2,7 +2,6 @@ import "../styles/workspace-app.css";
 import { registerOverlayObserver, setClipboardImageConverter } from "@elves/ui";
 import { convertImage } from "../workers/image/convertImage";
 import { installWorkerLifecycle, workerRuntime } from "../workers/runtime/workerRuntime";
-import * as workspaceEngines from "../engines/index";
 import { installThemeObserver, workspaceStores } from "../stores/index";
 import { createProseMirrorPromptEditor } from "../workspace/conversation/prosemirrorPromptBridge";
 import { getRegisteredIslandIds, mountFilePreviewStandalone, mountIsland, mountWorkspaceRoot, registerIsland } from "./registry";
@@ -39,16 +38,7 @@ if (typeof document !== "undefined" && typeof window !== "undefined") {
   installThemeObserver();
 }
 
-export {
-  createProseMirrorPromptEditor,
-  getRegisteredIslandIds,
-  mountFilePreviewStandalone,
-  mountIsland,
-  mountWorkspaceRoot,
-  registerIsland,
-  workspaceEngines,
-  workspaceStores,
-};
+export { createProseMirrorPromptEditor, getRegisteredIslandIds, mountFilePreviewStandalone, mountIsland, mountWorkspaceRoot, registerIsland, workspaceStores };
 export type { IslandComponent, MountedIslandHandle } from "./registry";
 export type { FilePreviewStandaloneAppProps, StandalonePreviewTarget } from "../workspace/FilePreviewStandaloneApp";
 export type { WorkspaceHostDeps } from "../workspace/runtime/useWorkspaceRuntime";

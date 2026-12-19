@@ -3,7 +3,6 @@ import { Popover as BasePopover } from "@base-ui/react/popover";
 import {
   type ButtonHTMLAttributes,
   type CSSProperties,
-  type CompositionEvent,
   type KeyboardEvent,
   type ReactElement,
   type ReactNode,
@@ -19,7 +18,30 @@ import { cn } from "../lib/cn";
 import { useAutoMenuHorizontalAlign } from "../lib/useAutoMenuAlign";
 import { Icon } from "./Icon";
 import { SearchInput } from "./Input";
-import { useOverlayRegistration, useOverlayZIndex } from "./OverlayLayerContext";
+import { useOverlayZIndex } from "./OverlayLayerContext";
+import {
+  MENU_SEARCH_AUTO_THRESHOLD,
+  MODEL_MENU_MAX_WIDTH,
+  MODEL_MENU_MIN_WIDTH,
+  type MenuDescriptionPlacement,
+  type MenuHelpConfig,
+  type MenuNotePosition,
+  type MenuPopoverControlProps,
+  type MenuSearchMode,
+  type MenuWidthStrategy,
+  type PopupTabNavigationResult,
+  applyPopupTabNavigationResult,
+  buildPopupTabNavInput,
+  findNextEnabledMenuIndex,
+  findTypeaheadOptionIndex,
+  groupMenuEntriesBySection,
+  guardPopupImeKeyDown,
+  isEventInMenuSearchWrap,
+  resolveMenuPopupStyle,
+  resolvePopupTabNavigation,
+  useMenuOverlayDismiss,
+  useMenuSearchSession,
+} from "./menuShared";
 
 /*
  * 公共菜单内容（对齐原 assets/harness/ui/menu-parts.js 与 ui/popup.js）：
@@ -28,30 +50,27 @@ import { useOverlayRegistration, useOverlayZIndex } from "./OverlayLayerContext"
  * 用户要求搜索参数只有关闭/自动/显示三档，默认关闭；自动按搜索前候选数判断，9 项起显示。
  * 本次展开中已显示则保留到关闭，避免筛选或异步刷新减少条目后输入框消失；显式关闭仍优先。
  */
-export const MENU_SEARCH_AUTO_THRESHOLD = 9;
-
-// 用户要求聊天输入区、设置及定时任务中的全部模型菜单统一最小宽度 250px，按内容自适应且不超过 350px；
-// 窄视口仍由定位逻辑按视口宽度减两侧各 8px 安全边距收窄。
-export const MODEL_MENU_MIN_WIDTH = 250;
-export const MODEL_MENU_MAX_WIDTH = 350;
-// 按 v0.1.3 基线还原（UIP-0021 / UIP-0085 / UIP-0112 / UIP-0201 / UIP-0276，baseline-src ui/popup.js:628）：
-// 统一弹出菜单默认最大高度上限 360px（并与 80dvh 视口高度取小，桌面与手机共用）。
-export const DEFAULT_POPUP_MAX_HEIGHT = 360;
-
-export type MenuSearchMode = "off" | "auto" | "on";
-export type MenuDescriptionPlacement = "below" | "inline";
-export type MenuNotePosition = "top" | "bottom";
-export type MenuWidthStrategy = "auto" | "trigger" | "model" | number;
-
-export interface MenuHelpConfig {
-  label: string;
-  href: string;
-  className?: string;
-}
+export {
+  MENU_SEARCH_AUTO_THRESHOLD,
+  MODEL_MENU_MAX_WIDTH,
+  MODEL_MENU_MIN_WIDTH,
+  findTypeaheadOptionIndex,
+  resolvePopupTabNavigation,
+  type MenuDescriptionPlacement,
+  type MenuHelpConfig,
+  type MenuNotePosition,
+  type MenuSearchMode,
+  type MenuWidthStrategy,
+  type PopupTabNavigationResult,
+};
 
 export function shouldShowMenuSearch(mode: MenuSearchMode = "off", candidateCount = 0, wasVisible = false): boolean {
   return mode === "on" || (mode === "auto" && (wasVisible || candidateCount >= MENU_SEARCH_AUTO_THRESHOLD));
 }
+
+// 按 v0.1.3 基线还原（UIP-0021 / UIP-0085 / UIP-0112 / UIP-0201 / UIP-0276，baseline-src ui/popup.js:628）：
+// 统一弹出菜单默认最大高度上限 360px（并与 80dvh 视口高度取小，桌面与手机共用）。
+export const DEFAULT_POPUP_MAX_HEIGHT = 360;
 
 export interface ResolveMenuPopupWidthOptions {
   menuWidth?: MenuWidthStrategy;
@@ -370,6 +389,48 @@ export function MenuPopupNote({ note, className }: { note?: ReactNode; className
   );
 }
 
+/** 菜单分组容器（供 PopoverMenu 与 Select 共用，含分组分隔线与禁选标题）。 */
+export function MenuSectionGroup({ group, showSeparator, children }: { group: string; showSeparator: boolean; children: ReactNode }) {
+  return (
+    <div role="group" aria-label={group || undefined} className="min-w-0">
+      {group ? (
+        <>
+          {showSeparator ? <div role="separator" className="my-[var(--menu-padding,4px)] h-px bg-menu-divider" /> : null}
+          <div className="px-[var(--menu-item-padding-inline,10px)] pt-[5px] pb-[3px] text-[length:var(--menu-description-font-size,11px)] leading-[1.4] text-muted select-none">
+            {group}
+          </div>
+        </>
+      ) : null}
+      {children}
+    </div>
+  );
+}
+
+/** 菜单底部说明、帮助外链与操作区（供 PopoverMenu 与 Select 共用）。 */
+export function MenuPopupTail({
+  note,
+  notePosition,
+  noteClassName,
+  help,
+  popupHelpAfterTitle,
+  footer,
+}: {
+  note?: ReactNode;
+  notePosition: MenuNotePosition;
+  noteClassName?: string;
+  help?: MenuHelpConfig;
+  popupHelpAfterTitle: boolean;
+  footer?: ReactNode;
+}) {
+  return (
+    <>
+      {notePosition !== "top" ? <MenuPopupNote note={note} className={noteClassName} /> : null}
+      {help && !popupHelpAfterTitle ? <MenuHelpLink help={help} /> : null}
+      {footer ? <div className="shrink-0 border-t border-menu-divider pt-[var(--menu-padding,4px)]">{footer}</div> : null}
+    </>
+  );
+}
+
 /* ---------- 底层 Base UI Popover 原语封装（内置 OPT-002 0ms 开 / 120ms 退场动效） ---------- */
 
 export const PopoverRoot = BasePopover.Root;
@@ -467,7 +528,7 @@ export interface PopoverMenuItem {
   onSelect?: () => void;
 }
 
-export interface PopoverMenuProps {
+export interface PopoverMenuProps extends MenuPopoverControlProps {
   /** 触发器元素（ReactElement 将直接通过 render prop 绑定，避免嵌套 button） */
   trigger: ReactElement | string;
   /** 若 trigger 不是原生 <button>，可显式设为 false */
@@ -494,6 +555,8 @@ export interface PopoverMenuProps {
   footer?: ReactNode;
   /** 搜索框模式：off(关闭) | auto(>=9项自动开启且本次展开不消失) | on(始终开启) */
   searchMode?: MenuSearchMode;
+  /** 按 6072e9be6 恢复（LP-0170）：旧位置 assets/harness/ui/popup.js:527；显式提供时允许在强制搜索/空目录下构造自定义菜单项 */
+  selectCustomOption?: (query: string) => PopoverMenuItem | null | undefined;
   /** 仅按主标签匹配（不匹配 description / keywords） */
   searchLabelOnly?: boolean;
   searchPlaceholder?: string;
@@ -507,15 +570,6 @@ export interface PopoverMenuProps {
   popupMaxHeight?: number | string;
   /** 开启按内容自适应宽度（默认 true） */
   popupAutoWidth?: boolean;
-  /** 业务自定义定位（如 Open in 固定向左传 align="end"） */
-  side?: BasePopover.Positioner.Props["side"];
-  align?: BasePopover.Positioner.Props["align"];
-  sideOffset?: number;
-  open?: boolean;
-  defaultOpen?: boolean;
-  onOpenChange?: (open: boolean) => void;
-  actionsRef?: RefObject<BasePopover.Root.Actions | null>;
-  modal?: boolean | "trap-focus";
   widthClassName?: string;
   className?: string;
   menuLabel?: string;
@@ -530,10 +584,21 @@ function matchesMenuQuery(item: PopoverMenuItem, normalizedQuery: string, global
   return false;
 }
 
-interface GroupedMenuSection {
-  group: string;
-  hasBelowDescription: boolean;
-  items: Array<{ item: PopoverMenuItem; flatIndex: number; placement: MenuDescriptionPlacement }>;
+// 按 6072e9be6 恢复（LP-0170）：旧位置 assets/harness/ui/popup.js:518-528；
+// 过滤菜单项并在显式提供 selectCustomOption 时追加目录外自定义项（不与已有项重复）。
+export function resolvePopoverMenuFilteredItems(params: {
+  readonly items: readonly PopoverMenuItem[];
+  readonly appliedQuery: string;
+  readonly searchLabelOnly?: boolean;
+  readonly selectCustomOption?: (query: string) => PopoverMenuItem | null | undefined;
+}): PopoverMenuItem[] {
+  const normalizedQuery = params.appliedQuery.trim().toLowerCase();
+  const filtered = params.items.filter(item => matchesMenuQuery(item, normalizedQuery, Boolean(params.searchLabelOnly)));
+  const custom = params.selectCustomOption?.(params.appliedQuery);
+  if (custom && !params.items.some(item => item.id === custom.id)) {
+    filtered.push(custom);
+  }
+  return filtered;
 }
 
 export function PopoverMenu({
@@ -551,10 +616,11 @@ export function PopoverMenu({
   iconTone = "inherit",
   footer,
   searchMode = "off",
+  selectCustomOption,
   searchLabelOnly = false,
   searchPlaceholder = "搜索选项",
   searchLabel = "搜索菜单项",
-  emptyText = "未找到匹配项",
+  emptyText,
   menuWidth = "auto",
   menuMinWidth,
   menuMaxWidth,
@@ -577,20 +643,14 @@ export function PopoverMenu({
   const [uncontrolledOpen, setUncontrolledOpen] = useState(defaultOpen);
   const currentOpen = isControlled ? open : uncontrolledOpen;
 
-  const [inputValue, setInputValue] = useState("");
-  const [appliedQuery, setAppliedQuery] = useState("");
-  const [stickySearchVisible, setStickySearchVisible] = useState(false);
   const [highlightedIndex, setHighlightedIndex] = useState(0);
   // 对齐 6072e9be6 ui/popup.js：鼠标指针点击打开菜单时不默认给首项刷灰底，仅键盘导航或鼠标滑入项时才呈现悬停高亮。
   const [highlightVisualActive, setHighlightVisualActive] = useState(false);
 
-  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const triggerElRef = useRef<HTMLElement | null>(null);
   const popupRef = useRef<HTMLDivElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const isComposingRef = useRef(false);
-  const lastAppliedQueryRef = useRef("");
   const highlightedIdRef = useRef<string | null>(null);
   const savedScrollTopRef = useRef(0);
   const prevOpenRef = useRef(currentOpen);
@@ -605,51 +665,56 @@ export function PopoverMenu({
   });
 
   const eligibleCount = items.reduce((count, item) => (item.disabled ? count : count + 1), 0);
-  const searchVisible = shouldShowMenuSearch(searchMode, eligibleCount, stickySearchVisible);
 
-  // 自动模式一旦在当前展开周期满足门槛，立即锁存至菜单关闭（防止异步刷新或筛选导致输入框闪没）
-  useEffect(() => {
-    if (searchMode === "off") {
-      if (stickySearchVisible || appliedQuery || inputValue) {
-        isComposingRef.current = false;
-        lastAppliedQueryRef.current = "";
-        setStickySearchVisible(false);
-        setInputValue("");
-        setAppliedQuery("");
+  const {
+    appliedQuery,
+    searchVisible,
+    searchInputRef,
+    isComposingRef,
+    searchSessionIdRef,
+    searchFocusRemovedRef,
+    resetSearch,
+    initSearchOnOpen,
+    searchInputProps,
+  } = useMenuSearchSession({
+    open: currentOpen,
+    searchMode,
+    eligibleCount,
+    popupRef,
+    onQueryCommitted: nextValue => {
+      savedScrollTopRef.current = 0;
+      const nextFiltered = resolvePopoverMenuFilteredItems({
+        items,
+        appliedQuery: nextValue,
+        searchLabelOnly,
+        selectCustomOption,
+      });
+      const firstEnabled = nextFiltered.findIndex(item => !item.disabled);
+      const nextIdx = firstEnabled >= 0 ? firstEnabled : 0;
+      setHighlightedIndex(nextIdx);
+      highlightedIdRef.current = nextFiltered[nextIdx]?.id ?? null;
+      if (listRef.current) {
+        listRef.current.scrollTop = 0;
       }
-      return;
-    }
-    if (currentOpen && searchVisible && !stickySearchVisible) {
-      setStickySearchVisible(true);
-    }
-  }, [appliedQuery, currentOpen, inputValue, searchMode, searchVisible, stickySearchVisible]);
+    },
+  });
+
+  const resetSessionState = () => {
+    resetSearch();
+    highlightedIdRef.current = null;
+    savedScrollTopRef.current = 0;
+    setHighlightedIndex(0);
+  };
 
   // 监听受控/非受控 open 由 true -> false 时统一清理搜索与滚动状态
   useEffect(() => {
     const wasOpen = prevOpenRef.current;
     prevOpenRef.current = currentOpen;
     if (wasOpen && !currentOpen) {
-      isComposingRef.current = false;
-      lastAppliedQueryRef.current = "";
-      highlightedIdRef.current = null;
-      savedScrollTopRef.current = 0;
-      setInputValue("");
-      setAppliedQuery("");
-      setStickySearchVisible(false);
-      setHighlightedIndex(0);
+      resetSessionState();
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentOpen]);
-
-  const resetSessionState = () => {
-    isComposingRef.current = false;
-    lastAppliedQueryRef.current = "";
-    highlightedIdRef.current = null;
-    savedScrollTopRef.current = 0;
-    setInputValue("");
-    setAppliedQuery("");
-    setStickySearchVisible(false);
-    setHighlightedIndex(0);
-  };
 
   const handleOpenChange = (nextOpen: boolean, eventDetails?: BasePopover.Root.ChangeEventDetails) => {
     // 中文输入法组字期间按下 Esc 仅用于取消输入法候选，拦截 Base UI Popover 关闭弹层。
@@ -662,8 +727,7 @@ export function PopoverMenu({
     }
     if (nextOpen) {
       syncAutoAlign();
-      const openWithSearch = shouldShowMenuSearch(searchMode, eligibleCount, false);
-      setStickySearchVisible(openWithSearch);
+      initSearchOnOpen();
       setHighlightVisualActive(false);
       savedScrollTopRef.current = 0;
       const initialIdx = Math.max(
@@ -686,37 +750,21 @@ export function PopoverMenu({
     onOpenChange?.(nextOpen);
   };
 
-  useOverlayRegistration(
-    currentOpen,
-    reason => {
-      if (reason === "escape" && isComposingRef.current) return false;
-      handleOpenChange(false);
-      return true;
-    },
-    {
-      kind: "menu",
-      containsNode: node => Boolean(popupRef.current?.contains(node) || triggerElRef.current?.contains(node)),
-    },
-  );
-
-  const commitQuery = (nextValue: string) => {
-    if (nextValue === lastAppliedQueryRef.current) return;
-    lastAppliedQueryRef.current = nextValue;
-    setAppliedQuery(nextValue);
-    savedScrollTopRef.current = 0;
-    const nextNormalized = nextValue.trim().toLowerCase();
-    const nextFiltered = items.filter(item => matchesMenuQuery(item, nextNormalized, searchLabelOnly));
-    const firstEnabled = nextFiltered.findIndex(item => !item.disabled);
-    const nextIdx = firstEnabled >= 0 ? firstEnabled : 0;
-    setHighlightedIndex(nextIdx);
-    highlightedIdRef.current = nextFiltered[nextIdx]?.id ?? null;
-    if (listRef.current) {
-      listRef.current.scrollTop = 0;
-    }
-  };
+  useMenuOverlayDismiss({
+    open: currentOpen,
+    isComposingRef,
+    onClose: () => handleOpenChange(false),
+    popupRef,
+    triggerRef: triggerElRef,
+  });
 
   const normalizedQuery = appliedQuery.trim().toLowerCase();
-  const filteredItems = items.filter(item => matchesMenuQuery(item, normalizedQuery, searchLabelOnly));
+  const filteredItems = resolvePopoverMenuFilteredItems({
+    items,
+    appliedQuery,
+    searchLabelOnly,
+    selectCustomOption,
+  });
   const showCheckSlot = showCheck ?? items.some(item => item.selected !== undefined);
 
   // 同步当前高亮项的稳定标识，供选项动态重绘时精确恢复焦点与滚动位置（W-22）
@@ -733,6 +781,8 @@ export function PopoverMenu({
     const listEl = listRef.current;
     const activeEl = typeof document !== "undefined" ? document.activeElement : null;
     const focusInList = Boolean(listEl && activeEl && listEl.contains(activeEl));
+    const restoreFocus = searchFocusRemovedRef.current || focusInList;
+    searchFocusRemovedRef.current = false;
     const focusedId = focusInList ? ((activeEl as HTMLElement | null)?.dataset?.itemId ?? null) : null;
     const targetId = focusedId ?? highlightedIdRef.current;
 
@@ -748,7 +798,7 @@ export function PopoverMenu({
       if (nextIdx !== highlightedIndex) {
         setHighlightedIndex(nextIdx);
       }
-      if (focusInList) {
+      if (restoreFocus) {
         const targetBtn = itemRefs.current[nextIdx];
         if (targetBtn && !targetBtn.disabled && targetBtn !== activeEl) {
           targetBtn.focus({ preventScroll: true });
@@ -762,41 +812,13 @@ export function PopoverMenu({
     if (listEl && listEl.scrollTop !== savedScrollTopRef.current) {
       listEl.scrollTop = savedScrollTopRef.current;
     }
-    // 仅在展开态或列表标识结构变化时重对齐，避免干预用户正常按键导航
+    // 仅在展开态、搜索可见性切换或列表标识结构变化时重对齐，避免干预用户正常按键导航
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentOpen, itemsIdentitySignature]);
+  }, [currentOpen, itemsIdentitySignature, searchVisible]);
 
   // 按 group 分组并计算同组描述高度基线（DESIGN.md 第 54.1 条）：
   // 用户要求同一菜单组内菜单项高度保持统一：无描述项不填充假文案、直接留空，仅含 below 描述的组采用等高基线，inline 项不拉高整组。
-  const sections: GroupedMenuSection[] = [];
-  const sectionByKey = new Map<string, GroupedMenuSection>();
-  let flatCounter = 0;
-  for (const item of filteredItems) {
-    const groupKey = item.group ?? "";
-    const placement = item.descriptionPlacement ?? descriptionPlacement;
-    let section = sectionByKey.get(groupKey);
-    if (!section) {
-      section = { group: groupKey, hasBelowDescription: false, items: [] };
-      sectionByKey.set(groupKey, section);
-      sections.push(section);
-    }
-    if (item.description && placement !== "inline") {
-      section.hasBelowDescription = true;
-    }
-    section.items.push({ item, flatIndex: flatCounter, placement });
-    flatCounter += 1;
-  }
-
-  const findEnabledIndex = (start: number, step: 1 | -1): number => {
-    const total = filteredItems.length;
-    if (total === 0) return -1;
-    const base = start < 0 ? (step === 1 ? -1 : 0) : start;
-    for (let offset = 1; offset <= total; offset += 1) {
-      const idx = (base + step * offset + total) % total;
-      if (!filteredItems[idx]?.disabled) return idx;
-    }
-    return -1;
-  };
+  const { sections } = groupMenuEntriesBySection(filteredItems, descriptionPlacement, 0);
 
   const activateItem = (item: PopoverMenuItem) => {
     if (item.disabled) return;
@@ -805,50 +827,32 @@ export function PopoverMenu({
     handleOpenChange(false);
   };
 
+  const highlightItemAt = (index: number) => {
+    setHighlightVisualActive(true);
+    setHighlightedIndex(index);
+    highlightedIdRef.current = filteredItems[index]?.id ?? null;
+    itemRefs.current[index]?.scrollIntoView({ block: "nearest" });
+  };
+
   const handlePopupKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    const isImeComposing = event.nativeEvent.isComposing || event.keyCode === 229 || isComposingRef.current;
-    if (isImeComposing) {
-      // 中文输入法组字期间不触发选项过滤/确认，按 Esc/方向键/Enter 时阻止冒泡避免误关弹层，但不 preventDefault 保留输入法原生交互。
-      if (["Escape", "Enter", "ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
-        event.stopPropagation();
-      }
-      return;
-    }
+    if (guardPopupImeKeyDown(event, isComposingRef.current)) return;
     if (event.key === "ArrowDown") {
       event.preventDefault();
-      const next = findEnabledIndex(highlightedIndex, 1);
-      if (next >= 0) {
-        setHighlightVisualActive(true);
-        setHighlightedIndex(next);
-        highlightedIdRef.current = filteredItems[next]?.id ?? null;
-        itemRefs.current[next]?.scrollIntoView({ block: "nearest" });
-      }
+      const next = findNextEnabledMenuIndex(filteredItems, highlightedIndex, 1);
+      if (next >= 0) highlightItemAt(next);
     } else if (event.key === "ArrowUp") {
       event.preventDefault();
-      const prev = findEnabledIndex(highlightedIndex, -1);
-      if (prev >= 0) {
-        setHighlightVisualActive(true);
-        setHighlightedIndex(prev);
-        highlightedIdRef.current = filteredItems[prev]?.id ?? null;
-        itemRefs.current[prev]?.scrollIntoView({ block: "nearest" });
-      }
+      const prev = findNextEnabledMenuIndex(filteredItems, highlightedIndex, -1);
+      if (prev >= 0) highlightItemAt(prev);
     } else if (event.key === "Home" && document.activeElement !== searchInputRef.current) {
       event.preventDefault();
       const first = filteredItems.findIndex(item => !item.disabled);
-      if (first >= 0) {
-        setHighlightVisualActive(true);
-        setHighlightedIndex(first);
-        highlightedIdRef.current = filteredItems[first]?.id ?? null;
-        itemRefs.current[first]?.scrollIntoView({ block: "nearest" });
-      }
+      if (first >= 0) highlightItemAt(first);
     } else if (event.key === "End" && document.activeElement !== searchInputRef.current) {
       event.preventDefault();
       for (let i = filteredItems.length - 1; i >= 0; i -= 1) {
         if (!filteredItems[i]?.disabled) {
-          setHighlightVisualActive(true);
-          setHighlightedIndex(i);
-          highlightedIdRef.current = filteredItems[i]?.id ?? null;
-          itemRefs.current[i]?.scrollIntoView({ block: "nearest" });
+          highlightItemAt(i);
           break;
         }
       }
@@ -858,27 +862,35 @@ export function PopoverMenu({
         event.preventDefault();
         activateItem(active);
       }
-    }
-  };
-
-  const handleCompositionStart = () => {
-    isComposingRef.current = true;
-  };
-
-  // 用户要求下拉菜单搜索框统一改为公共搜索组件 SearchInput（32px 紧凑高、方案 C 纯净透明无底框清除按钮、clearOnEscape: false），
-  // 并维持中文输入法 compositionend 去重与微任务兜底（兼容微信/搜狗输入法延迟刷入最终值）。
-  const handleCompositionEnd = (event: CompositionEvent<HTMLInputElement>) => {
-    isComposingRef.current = false;
-    const latest = event.currentTarget.value;
-    setInputValue(latest);
-    commitQuery(latest);
-    Promise.resolve().then(() => {
-      const node = searchInputRef.current;
-      if (node?.isConnected) {
-        setInputValue(node.value);
-        commitQuery(node.value);
+    } else if (event.key === "Tab") {
+      // 按 6072e9be6 恢复（LP-0820）：旧位置 assets/harness/ui/popup.js:411-427
+      const tabResult = resolvePopupTabNavigation(buildPopupTabNavInput(event, popupRef.current, searchInputRef.current, filteredItems, itemRefs.current));
+      applyPopupTabNavigationResult(event, tabResult, () => handleOpenChange(false), triggerElRef.current);
+    } else {
+      // 按 6072e9be6 恢复（LP-0820）：旧位置 assets/harness/ui/popup.js:428-446
+      const inSearchWrap = isEventInMenuSearchWrap(popupRef.current, searchInputRef.current, event.target);
+      const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+      const focusedIdx = activeEl ? itemRefs.current.findIndex((el, idx) => idx < filteredItems.length && el === activeEl) : -1;
+      const currentIdx = focusedIdx >= 0 ? focusedIdx : highlightedIndex;
+      const matchedIdx = findTypeaheadOptionIndex(filteredItems, event.key, currentIdx, {
+        ctrlKey: event.ctrlKey,
+        metaKey: event.metaKey,
+        inSearchWrap,
+      });
+      if (matchedIdx >= 0) {
+        if (typeof document !== "undefined" && document.documentElement?.dataset) {
+          document.documentElement.dataset.inputModality = "keyboard";
+        }
+        setHighlightVisualActive(true);
+        setHighlightedIndex(matchedIdx);
+        highlightedIdRef.current = filteredItems[matchedIdx]?.id ?? null;
+        const matchedEl = itemRefs.current[matchedIdx];
+        if (matchedEl) {
+          matchedEl.focus();
+          matchedEl.scrollIntoView({ block: "nearest" });
+        }
       }
-    });
+    }
   };
 
   const popupWidthStyle = widthClassName
@@ -890,17 +902,7 @@ export function PopoverMenu({
         searchMode,
         popupAutoWidth,
       });
-  const popupStyle: CSSProperties | undefined =
-    popupWidthStyle || popupMaxHeight !== undefined
-      ? {
-          ...popupWidthStyle,
-          ...(popupMaxHeight !== undefined
-            ? {
-                maxHeight: typeof popupMaxHeight === "number" ? `min(${popupMaxHeight}px, var(--popup-max-height, 80dvh))` : popupMaxHeight,
-              }
-            : {}),
-        }
-      : undefined;
+  const popupStyle = resolveMenuPopupStyle(popupWidthStyle, popupMaxHeight);
 
   const triggerAriaLabel =
     isValidElement(trigger) && typeof (trigger.props as Record<string, unknown>)["aria-label"] === "string"
@@ -953,35 +955,11 @@ export function PopoverMenu({
               <div className="shrink-0 p-[var(--menu-padding,4px)]">
                 {/* 按 v0.1.3 基线还原（UIP-0114）：下拉菜单搜索框与 ui/menu-parts.js createMenuSearch 对齐，不显示前置放大镜图标。 */}
                 <SearchInput
+                  key={`menu-search-${searchSessionIdRef.current}`}
                   ref={searchInputRef}
-                  size="sm"
-                  showSearchIcon={false}
-                  clearOnEscape={false}
                   aria-label={searchLabel}
                   placeholder={searchPlaceholder}
-                  className="menu-search-wrap w-full bg-composer [--ui-input-pad-x:8px]"
-                  inputClassName="menu-search text-[length:var(--menu-search-font-size,12px)] leading-[1.4]"
-                  value={inputValue}
-                  onChange={event => {
-                    const raw = event.target.value;
-                    setInputValue(raw);
-                    const nativeEvent = event.nativeEvent as InputEvent;
-                    // 若浏览器明确报告 isComposing=false（如 <input type="search"> 在组字期间被 Esc 清空却未派发 compositionend），
-                    // 同步复位 isComposingRef，避免后续正常输入被误判为仍在组字而锁死筛选。
-                    if (typeof nativeEvent.isComposing === "boolean") {
-                      isComposingRef.current = nativeEvent.isComposing;
-                    }
-                    if (!isComposingRef.current) {
-                      commitQuery(raw);
-                    }
-                  }}
-                  onCompositionStart={handleCompositionStart}
-                  onCompositionEnd={handleCompositionEnd}
-                  onClear={() => {
-                    isComposingRef.current = false;
-                    setInputValue("");
-                    commitQuery("");
-                  }}
+                  {...searchInputProps}
                 />
               </div>
             ) : null}
@@ -1001,20 +979,13 @@ export function PopoverMenu({
             >
               {filteredItems.length === 0 ? (
                 <div className="menu-empty px-[var(--menu-item-padding-inline,10px)] py-[var(--menu-item-padding-block,5px)] text-left text-[length:var(--menu-description-font-size,11px)] leading-[1.5] text-muted">
-                  {emptyText}
+                  {/* 按 6072e9be6 恢复（LP-0821）：旧位置 assets/harness/ui/popup.js:608-612 */}
+                  {normalizedQuery.length > 0 ? (emptyText ?? "没有匹配的选项，请修改搜索条件") : (emptyText ?? "暂无可用选项")}
                 </div>
               ) : (
                 sections.map((section, sectionIdx) => (
-                  <div key={section.group || `section-${sectionIdx}`} role="group" aria-label={section.group || undefined} className="min-w-0">
-                    {section.group ? (
-                      <>
-                        {sectionIdx > 0 ? <div role="separator" className="my-[var(--menu-padding,4px)] h-px bg-menu-divider" /> : null}
-                        <div className="px-[var(--menu-item-padding-inline,10px)] pt-[5px] pb-[3px] text-[length:var(--menu-description-font-size,11px)] leading-[1.4] text-muted select-none">
-                          {section.group}
-                        </div>
-                      </>
-                    ) : null}
-                    {section.items.map(({ item, flatIndex, placement }) => {
+                  <MenuSectionGroup key={section.group || `section-${sectionIdx}`} group={section.group} showSeparator={sectionIdx > 0}>
+                    {section.items.map(({ entry: item, flatIndex, placement }) => {
                       const highlighted = highlightVisualActive && flatIndex === highlightedIndex && !item.disabled;
                       const isInlineDesc = placement === "inline";
                       // 按 v0.1.3 基线还原（UIP-0081 / UIP-0086）：复选/单选菜单项暴露 menuitemcheckbox / menuitemradio 及 aria-checked 状态。
@@ -1126,14 +1097,12 @@ export function PopoverMenu({
                         </button>
                       );
                     })}
-                  </div>
+                  </MenuSectionGroup>
                 ))
               )}
             </div>
 
-            {notePosition !== "top" ? <MenuPopupNote note={note} /> : null}
-            {help && !popupHelpAfterTitle ? <MenuHelpLink help={help} /> : null}
-            {footer ? <div className="shrink-0 border-t border-menu-divider pt-[var(--menu-padding,4px)]">{footer}</div> : null}
+            <MenuPopupTail note={note} notePosition={notePosition} help={help} popupHelpAfterTitle={popupHelpAfterTitle} footer={footer} />
           </BasePopover.Popup>
         </BasePopover.Positioner>
       </BasePopover.Portal>

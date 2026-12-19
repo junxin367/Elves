@@ -1,10 +1,21 @@
 // 共享图片右键菜单（底座 C，对齐 6072e9be6:assets/harness/ui/media-menu.js & I-04）：
-// 用户要求全部 6 处图片展示（输入区、用户消息附件、Markdown/Mermaid、文件阅读器、变更对比、全屏灯箱）
-// 统一使用 112px 紧凑右键菜单，唯一项“复制图片” + copy 14px 图标，调用 @elves/ui copyImage 写入原图并自动弹 Toast，
-// 强制阻断冒泡防止被外层 MessageRow 文本菜单吞掉。
+// 用户要求三处图片展示都能复制原图；方案 B 紧凑自适应宽度统一下限 112px，消除 4 字文案右侧空白。（LP-0814 按 6072e9be6 恢复）
+// 允许 image 传入函数，支持 Mermaid 主题切换替换内部 <img> 后仍准确复制当前最新图表。（LP-0814 按 6072e9be6 恢复）
+// 统一经 resolveContextMenuPopupOptions 归一化坐标、focus 与 restoreFocus：指针右键不抢焦点、不回焦；键盘 Shift+F10/ContextMenu 聚焦首项并保留回焦。（LP-0814 按 6072e9be6 恢复）
 
-import { type ClipboardImageTarget, ContextMenu, type ContextMenuPoint, Icon, cn, copyImage, showToast } from "@elves/ui";
+import {
+  type ClipboardImageTarget,
+  ContextMenu,
+  type ContextMenuPoint,
+  Icon,
+  cn,
+  computeContextMenuPosition,
+  copyImage,
+  isKeyboardContextMenuEvent,
+  showToast,
+} from "@elves/ui";
 import { type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { resolveClipboardImageCandidates } from "../../engines/markdown/mediaActions";
 
 export const COMPACT_IMAGE_MENU_MIN_WIDTH = 112;
 
@@ -22,29 +33,161 @@ export interface UseImageContextMenuOptions {
   readonly hostDialogRef?: RefObject<HTMLDialogElement | null>;
 }
 
+export interface ImageContextMenuTriggerResolution {
+  readonly point: ContextMenuPoint;
+  readonly isKeyboard: boolean;
+  readonly restoreFocusTarget: HTMLElement | null;
+}
+
 interface ImageContextMenuState {
   readonly open: boolean;
   readonly point: ContextMenuPoint | null;
   readonly keyboardTriggered: boolean;
+  readonly restoreFocusTarget: HTMLElement | null;
 }
 
-function resolveEventAnchorPoint(event: MouseEvent | ReactMouseEvent, fallbackEl?: Element | null): { point: ContextMenuPoint; isKeyboard: boolean } {
-  const isKeyboard = event.clientX === 0 && event.clientY === 0;
-  if (!isKeyboard && Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) {
-    return { point: { x: event.clientX, y: event.clientY }, isKeyboard: false };
+interface FocusableTargetLike {
+  readonly isConnected?: boolean;
+  readonly disabled?: boolean;
+  readonly hasAttribute?: (name: string) => boolean;
+  readonly focus?: (options?: FocusOptions) => void;
+}
+
+interface ContextEventLike {
+  readonly nativeEvent?: unknown;
+  readonly clientX?: number;
+  readonly clientY?: number;
+  readonly button?: number;
+  readonly pointerType?: string;
+  readonly pointerId?: number;
+  readonly currentTarget?: unknown;
+  readonly target?: unknown;
+}
+
+interface TriggerDocumentLike {
+  readonly body?: unknown;
+  readonly documentElement?: unknown;
+  readonly activeElement?: unknown;
+}
+
+function isFocusableElement(candidate: unknown, doc?: TriggerDocumentLike | null): candidate is HTMLElement {
+  if (!candidate || typeof candidate !== "object") return false;
+  if (doc && (candidate === doc.body || candidate === doc.documentElement)) return false;
+  return typeof (candidate as FocusableTargetLike).focus === "function";
+}
+
+// 按 6072e9be6 恢复（LP-0814）：旧位置 assets/harness/ui/media-menu.js:29-30 & ui/popup.js:197-232
+// 统一归一化图片右键触发坐标、键盘识别（含 (0,0) 与真实 Chromium 非零坐标 button=-1/pointerType=""/pointerId=-1）与回焦目标。
+export function resolveImageContextMenuTrigger(
+  event: MouseEvent | ReactMouseEvent | ContextEventLike,
+  fallbackEl?: Element | FocusableTargetLike | null,
+  doc: TriggerDocumentLike | null = typeof document !== "undefined" ? document : null,
+): ImageContextMenuTriggerResolution {
+  const rawEvent =
+    "nativeEvent" in event && event.nativeEvent && typeof event.nativeEvent === "object"
+      ? (event.nativeEvent as MouseEvent | PointerEvent)
+      : (event as MouseEvent | PointerEvent);
+  const isKeyboard = isKeyboardContextMenuEvent(rawEvent);
+  const restoreFocusTarget = isKeyboard
+    ? isFocusableElement(doc?.activeElement, doc)
+      ? doc.activeElement
+      : isFocusableElement(fallbackEl, doc)
+        ? fallbackEl
+        : isFocusableElement(event.currentTarget, doc)
+          ? event.currentTarget
+          : null
+    : null;
+
+  if (!isKeyboard && Number.isFinite(rawEvent.clientX) && Number.isFinite(rawEvent.clientY)) {
+    return {
+      point: { x: rawEvent.clientX, y: rawEvent.clientY },
+      isKeyboard: false,
+      restoreFocusTarget: null,
+    };
   }
-  const el = fallbackEl ?? (event.currentTarget instanceof Element ? event.currentTarget : event.target instanceof Element ? event.target : null);
-  const rect = el?.getBoundingClientRect();
+
+  const anchorEl =
+    (fallbackEl && typeof (fallbackEl as Element).getBoundingClientRect === "function" ? (fallbackEl as Element) : null) ??
+    (event.currentTarget && typeof (event.currentTarget as Element).getBoundingClientRect === "function" ? (event.currentTarget as Element) : null) ??
+    (event.target && typeof (event.target as Element).getBoundingClientRect === "function" ? (event.target as Element) : null);
+  const rect = anchorEl?.getBoundingClientRect();
   if (rect && (rect.width > 0 || rect.height > 0)) {
-    return { point: { x: Math.round(rect.left + 12), y: Math.round(rect.bottom + 4) }, isKeyboard: true };
+    return {
+      point: { x: Math.round(rect.left + 12), y: Math.round(rect.bottom + 4) },
+      isKeyboard: true,
+      restoreFocusTarget,
+    };
   }
-  return { point: { x: 16, y: 16 }, isKeyboard: true };
+  return {
+    point: { x: 16, y: 16 },
+    isKeyboard: true,
+    restoreFocusTarget,
+  };
 }
 
-interface DialogInlineImageMenuProps {
+// 按 6072e9be6 恢复（LP-0814）：旧位置 assets/harness/ui/popup.js:190,230
+// 仅在键盘触发关闭菜单时归还焦点至触发元素，指针右键关闭不回焦避免误挂焦点框。
+export function restoreImageContextMenuFocus(keyboardTriggered: boolean, target: FocusableTargetLike | null | undefined): boolean {
+  if (!keyboardTriggered || !target || !target.isConnected || typeof target.focus !== "function") return false;
+  const isDisabled = Boolean((typeof target.hasAttribute === "function" && target.hasAttribute("disabled")) || target.disabled);
+  if (isDisabled) return false;
+  target.focus({ preventScroll: true });
+  return true;
+}
+
+export interface DialogInlineMenuKeyEventLike {
+  readonly key: string;
+  readonly isComposing?: boolean;
+  readonly preventDefault: () => void;
+  readonly stopPropagation: () => void;
+  readonly stopImmediatePropagation?: () => void;
+}
+
+// 按 6072e9be6 恢复（LP-0814）：旧位置 assets/harness/ui/media-menu.js:29-30 & ui/popup.js:427,935-946
+// 原生模态 <dialog> 内联图片右键菜单键盘处理：Esc 阻断冒泡防止误关父 dialog 并回焦，Tab 关闭并回焦，方向键聚焦「复制图片」，Enter/Space 激活并关闭。
+export function handleDialogInlineImageMenuKeyDown(
+  event: DialogInlineMenuKeyEventLike,
+  handlers: {
+    readonly menuItemEl: FocusableTargetLike | null;
+    readonly onCopy: () => void;
+    readonly onCloseWithRestore: () => void;
+  },
+): boolean {
+  if (event.isComposing) return false;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    event.stopPropagation();
+    event.stopImmediatePropagation?.();
+    handlers.onCloseWithRestore();
+    return true;
+  }
+  if (event.key === "Tab") {
+    handlers.onCloseWithRestore();
+    return true;
+  }
+  if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Home" || event.key === "End") {
+    event.preventDefault();
+    if (handlers.menuItemEl?.isConnected && typeof handlers.menuItemEl.focus === "function") {
+      handlers.menuItemEl.focus({ preventScroll: true });
+    }
+    return true;
+  }
+  if (event.key === "Enter" || event.key === " ") {
+    event.preventDefault();
+    event.stopPropagation();
+    handlers.onCopy();
+    handlers.onCloseWithRestore();
+    return true;
+  }
+  return false;
+}
+
+export interface DialogInlineImageMenuProps {
   readonly open: boolean;
   readonly point: ContextMenuPoint | null;
   readonly ariaLabel: string;
+  readonly keyboardTriggered: boolean;
+  readonly restoreFocusTarget: HTMLElement | null;
   readonly onClose: () => void;
   readonly onCopy: () => void;
 }
@@ -52,11 +195,18 @@ interface DialogInlineImageMenuProps {
 /**
  * 原生模态 `<dialog>.showModal()` 内的顶层右键菜单：
  * 模态 dialog 会把外部 document.body 节点置为 inert，因此将菜单直接挂在 dialog 内部并经 popover="manual" 提升至 top-layer，
- * 视觉与 @elves/ui ContextMenu（.elves-menu-popup，112px 紧凑宽度）保持 100% 一致且不被 overflow:hidden 裁切。
+ * 视觉与 @elves/ui ContextMenu（.elves-menu-popup，112px 紧凑宽度）保持 100% 一致且不被 overflow:hidden 裁切，
+ * 并同步支持键盘 Shift+F10 / ContextMenu 打开时首项聚焦与关闭回焦（LP-0814 按 6072e9be6 恢复）。
  */
-function DialogInlineImageMenu({ open, point, ariaLabel, onClose, onCopy }: DialogInlineImageMenuProps) {
+export function DialogInlineImageMenu({ open, point, ariaLabel, keyboardTriggered, restoreFocusTarget, onClose, onCopy }: DialogInlineImageMenuProps) {
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const menuItemRef = useRef<HTMLButtonElement | null>(null);
   const [pos, setPos] = useState<{ left: number; top: number }>({ left: point?.x ?? 16, top: point?.y ?? 16 });
+
+  const closeWithFocusRestore = useCallback(() => {
+    onClose();
+    restoreImageContextMenuFocus(keyboardTriggered, restoreFocusTarget);
+  }, [keyboardTriggered, onClose, restoreFocusTarget]);
 
   useLayoutEffect(() => {
     if (!open || !point || typeof window === "undefined") return;
@@ -68,11 +218,19 @@ function DialogInlineImageMenu({ open, point, ariaLabel, onClose, onCopy }: Dial
     }
     const width = node?.getBoundingClientRect().width || COMPACT_IMAGE_MENU_MIN_WIDTH;
     const height = node?.getBoundingClientRect().height || 40;
-    const vw = window.visualViewport?.width || window.innerWidth;
-    const vh = window.visualViewport?.height || window.innerHeight;
-    const left = Math.max(8, Math.min(vw - width - 8, point.x));
-    const top = Math.max(8, Math.min(vh - height - 8, point.y));
-    setPos({ left, top });
+    const computed = computeContextMenuPosition({
+      anchorX: point.x,
+      anchorY: point.y,
+      menuWidth: width,
+      menuHeight: height,
+      viewportWidth: window.visualViewport?.width || window.innerWidth,
+      viewportHeight: window.visualViewport?.height || window.innerHeight,
+    });
+    setPos({ left: computed.left, top: computed.top });
+
+    if (keyboardTriggered && menuItemRef.current?.isConnected && !menuItemRef.current.disabled) {
+      menuItemRef.current.focus({ preventScroll: true });
+    }
 
     return () => {
       if (node && typeof (node as HTMLElement & { hidePopover?: () => void }).hidePopover === "function") {
@@ -81,22 +239,21 @@ function DialogInlineImageMenu({ open, point, ariaLabel, onClose, onCopy }: Dial
         } catch {}
       }
     };
-  }, [open, point]);
+  }, [keyboardTriggered, open, point]);
 
   useEffect(() => {
     if (!open || typeof document === "undefined") return;
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
       if (target && menuRef.current?.contains(target)) return;
-      onClose();
+      closeWithFocusRestore();
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        event.stopImmediatePropagation();
-        onClose();
-      }
+      handleDialogInlineImageMenuKeyDown(event, {
+        menuItemEl: menuItemRef.current,
+        onCopy,
+        onCloseWithRestore: closeWithFocusRestore,
+      });
     };
     document.addEventListener("pointerdown", onPointerDown, true);
     document.addEventListener("keydown", onKeyDown, true);
@@ -104,7 +261,7 @@ function DialogInlineImageMenu({ open, point, ariaLabel, onClose, onCopy }: Dial
       document.removeEventListener("pointerdown", onPointerDown, true);
       document.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [onClose, open]);
+  }, [closeWithFocusRestore, onCopy, open]);
 
   if (!open || !point) return null;
 
@@ -126,19 +283,22 @@ function DialogInlineImageMenu({ open, point, ariaLabel, onClose, onCopy }: Dial
       )}
     >
       <button
+        ref={menuItemRef}
         type="button"
         role="menuitem"
+        data-highlighted={keyboardTriggered ? "true" : undefined}
         onMouseDown={event => event.preventDefault()}
         onClick={event => {
           event.preventDefault();
           event.stopPropagation();
           onCopy();
-          onClose();
+          closeWithFocusRestore();
         }}
         className={cn(
           "elves-focus-ring flex min-h-[var(--menu-item-height,32px)] w-full min-w-0 shrink-0 items-center gap-[var(--menu-item-gap,8px)]",
           "rounded-[var(--radius-control,8px)] border-0 bg-transparent px-[var(--menu-item-padding-inline,10px)] py-[var(--menu-item-padding-block,5px)]",
           "text-left text-[length:var(--menu-font-size,13px)] leading-[1.4] text-fg cursor-pointer select-none outline-none hover:bg-hover",
+          keyboardTriggered && "bg-hover",
         )}
       >
         <span aria-hidden="true" className="inline-flex h-[1em] w-[1em] shrink-0 items-center justify-center text-muted">
@@ -164,8 +324,9 @@ export interface UseImageContextMenuResult {
 /**
  * 统一图片右键菜单 Hook：
  * - 固定 minWidth=112、唯一项“复制图片”+ copy 14px 图标；
- * - 点击调用 @elves/ui copyImage 写原图剪贴板并弹 Toast；
- * - 自动阻断冒泡，防止被外层消息气泡右键菜单覆盖。
+ * - 点击调用 @elves/ui copyImage 写原图剪贴板（透传 resolveClipboardImageCandidates 多通道回退）并弹 Toast；
+ * - 自动阻断冒泡，防止被外层消息气泡右键菜单覆盖；
+ * - 统一处理指针与键盘（Shift+F10 / ContextMenu，含 Chromium 非零坐标事件）首项聚焦与关闭回焦。
  */
 export function useImageContextMenu({
   isDesktopClient = false,
@@ -174,28 +335,39 @@ export function useImageContextMenu({
   onCopyStatus,
   hostDialogRef,
 }: UseImageContextMenuOptions = {}): UseImageContextMenuResult {
-  const [state, setState] = useState<ImageContextMenuState>({ open: false, point: null, keyboardTriggered: false });
+  const [state, setState] = useState<ImageContextMenuState>({
+    open: false,
+    point: null,
+    keyboardTriggered: false,
+    restoreFocusTarget: null,
+  });
   const targetRef = useRef<ClipboardImageTarget | (() => ClipboardImageTarget)>(null);
   const onCopyStatusRef = useRef(onCopyStatus);
   onCopyStatusRef.current = onCopyStatus;
 
   const close = useCallback(() => {
-    setState(prev => (prev.open ? { open: false, point: null, keyboardTriggered: false } : prev));
+    setState(prev => (prev.open ? { open: false, point: null, keyboardTriggered: false, restoreFocusTarget: null } : prev));
   }, []);
 
   const executeCopy = useCallback(() => {
+    const emitStatus = (ok: boolean, message: string) => {
+      if (onCopyStatusRef.current) {
+        onCopyStatusRef.current({ ok, message });
+      } else {
+        showToast(message, { variant: ok ? "info" : "error" });
+      }
+    };
     const rawTarget = targetRef.current;
     const resolved = typeof rawTarget === "function" ? rawTarget() : rawTarget;
     if (!resolved) {
-      const msg = "图片尚未就绪";
-      showToast(msg, { variant: "error" });
-      onCopyStatusRef.current?.({ ok: false, message: msg });
+      emitStatus(false, "图片尚未就绪");
       return;
     }
+    // 按 6072e9be6 恢复（LP-0117 / LP-0362 / LP-0814）：旧位置 assets/harness/ui/media-menu.js:20-23 & ui/clipboard.js:431
     void copyImage(resolved, {
+      resolveImageCandidates: resolveClipboardImageCandidates,
       notify: (message, isError) => {
-        showToast(message, { variant: isError ? "error" : "info" });
-        onCopyStatusRef.current?.({ ok: !isError, message });
+        emitStatus(!isError, message);
       },
     });
   }, []);
@@ -205,8 +377,8 @@ export function useImageContextMenu({
       event.preventDefault();
       event.stopPropagation();
       targetRef.current = targetOrGetter;
-      const { point, isKeyboard } = resolveEventAnchorPoint(event, fallbackEl);
-      setState({ open: true, point, keyboardTriggered: isKeyboard });
+      const { point, isKeyboard, restoreFocusTarget } = resolveImageContextMenuTrigger(event, fallbackEl);
+      setState({ open: true, point, keyboardTriggered: isKeyboard, restoreFocusTarget });
     },
     [],
   );
@@ -214,7 +386,15 @@ export function useImageContextMenu({
   const renderInsideDialog = Boolean(hostDialogRef);
 
   const contextMenuNode = renderInsideDialog ? (
-    <DialogInlineImageMenu open={state.open} point={state.point} ariaLabel={ariaLabel} onClose={close} onCopy={executeCopy} />
+    <DialogInlineImageMenu
+      open={state.open}
+      point={state.point}
+      ariaLabel={ariaLabel}
+      keyboardTriggered={state.keyboardTriggered}
+      restoreFocusTarget={state.restoreFocusTarget}
+      onClose={close}
+      onCopy={executeCopy}
+    />
   ) : (
     <ContextMenu
       open={state.open}
@@ -224,6 +404,7 @@ export function useImageContextMenu({
       }}
       minWidth={COMPACT_IMAGE_MENU_MIN_WIDTH}
       restoreFocusOnClose={state.keyboardTriggered}
+      restoreFocusTarget={state.restoreFocusTarget}
       isDesktopClient={isDesktopClient}
       isAndroidContainer={isAndroidContainer}
       ariaLabel={ariaLabel}

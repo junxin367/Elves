@@ -27,6 +27,34 @@ import {
 } from "./InstanceRuntimeCard";
 import { ModelVisibilityPicker, notifyModelCatalogHardReset, useModelVisibilityQueue } from "./ModelVisibilityPicker";
 
+// 按 6072e9be6 恢复（LP-0665）：旧位置 assets/harness/features/session/instance-catalog.js:116-120、features/sidebar/filters.js:6-31；
+// 关闭实例显示开关时，将 sessionFilter 中已关闭的实例剔除，全部关闭时收敛为 "all"，避免侧栏筛选停留在已关闭实例。
+function reconcileSessionFilterOnDisplayChange(
+  rawFilter: unknown,
+  nextInstances: Readonly<Record<string, boolean>>,
+  knownInstances: readonly SettingsInstanceRecord[],
+): string | string[] | undefined {
+  if (rawFilter === undefined || rawFilter === null) return undefined;
+  const values = Array.isArray(rawFilter) ? rawFilter : [rawFilter];
+  if (values.includes("all")) return undefined;
+  const normalized: string[] = [];
+  for (const value of values) {
+    if (typeof value !== "string" || !/^[a-z][a-z0-9:_-]{0,255}$/.test(value)) continue;
+    if (value.includes(":")) {
+      normalized.push(value);
+      continue;
+    }
+    const matching = knownInstances.filter(item => item.backend === value);
+    const enabled = matching.filter(item => nextInstances[item.id] === true);
+    const picked = enabled.find(item => item.legacyDefault) ?? enabled[0] ?? matching.find(item => item.legacyDefault) ?? matching[0];
+    if (picked) normalized.push(picked.id);
+  }
+  const unique = [...new Set(normalized)];
+  if (!unique.length) return undefined;
+  const remaining = unique.filter(itemId => nextInstances[itemId] === true);
+  return remaining.length ? remaining : "all";
+}
+
 function formatSaveSuccessMessage(patch: Record<string, unknown>, backend: InstanceSettingsPayload["backend"]): string {
   if (Object.prototype.hasOwnProperty.call(patch, "hiddenModelIds")) {
     return "模型显示设置已保存，已有会话继续使用当前模型。";
@@ -209,10 +237,28 @@ function useInstanceMutations(params: {
   currentInstance: SettingsInstanceRecord | null;
   core: InstanceCoreContext;
   visibilityQueue: { consumeQueued: () => string[] | null; resetQueue: () => void };
-  triggerRefresh: (id: string, opts?: { force?: boolean }) => void;
+  triggerRefresh: (id: string, opts?: { force?: boolean; bypassFresh?: boolean }) => void;
 }) {
   const { runtimeBridge, adapters, scope, canWrite, isUninstalled, currentInstance, core, visibilityQueue, triggerRefresh } = params;
   const { refs, patchIo, setRecord, setRecordIdentity, setDisplayOverrides } = core;
+  // 按 6072e9be6 恢复（LP-0071）：旧位置 assets/harness/features/settings/instance-settings.js:2709-2746 & 11-compaction-fork-scheduled.case.mjs:5370
+  // 记录同实例跨端推送的更高 instanceRevision，并在只读/跨端冲突后中止排队的旧隐藏模型保存以防覆盖他端配置。
+  const externalInstanceRevRef = useRef<Map<string, number>>(new Map());
+  useEffect(() => {
+    return runtimeBridge.sharedSettings.subscribe(change => {
+      if (!refs.mountedRef.current) return;
+      if (change.instance && typeof change.instanceRevision === "number" && Number.isFinite(change.instanceRevision)) {
+        const targetId = change.instanceId || refs.selectedIdRef.current;
+        if (targetId) {
+          const prev = externalInstanceRevRef.current.get(targetId) ?? 0;
+          if (change.instanceRevision > prev) externalInstanceRevRef.current.set(targetId, change.instanceRevision);
+          if (targetId === refs.selectedIdRef.current && refs.ioRef.current.saving) {
+            refs.externalRefreshRef.current = true;
+          }
+        }
+      }
+    });
+  }, [refs, runtimeBridge.sharedSettings]);
 
   const saveInstancePatch = useCallback(
     async (patch: Record<string, unknown>, expectedOverride?: { revision: string; preferenceRevision: string }): Promise<string> => {
@@ -221,6 +267,8 @@ function useInstanceMutations(params: {
       const inst = refs.instancesRef.current.find(item => item.id === id) ?? null;
       const isHiddenOnly = Object.keys(patch).length === 1 && Object.prototype.hasOwnProperty.call(patch, "hiddenModelIds");
       if (!before || !inst) return "当前无法保存，请重新读取核对。";
+      // 按 6072e9be6 恢复（LP-0712）：旧位置 assets/harness/features/settings/instance-settings.js:2692
+      const savedScope = runtimeBridge.platform.authorizationScope();
       const expected = expectedOverride ?? { revision: before.revision, preferenceRevision: before.preferenceRevision };
       const identity = adapters.instance.getInstanceSettingsIdentity(id, "general", inst);
 
@@ -236,13 +284,27 @@ function useInstanceMutations(params: {
           expectedPreferenceRevision: expected.preferenceRevision,
           instance: inst,
         });
-        if (!refs.mountedRef.current || refs.selectedIdRef.current !== id) return "保存结果不属于当前实例。";
+        if (!refs.mountedRef.current || refs.selectedIdRef.current !== id || runtimeBridge.platform.authorizationScope() !== savedScope) {
+          return "保存结果不属于当前实例或授权。";
+        }
         if (identity !== adapters.instance.getInstanceSettingsIdentity(id, "general", inst)) {
           throw new Error("实例或服务已变化，请重新读取核对保存结果。");
         }
+        if (isHiddenOnly && JSON.stringify(updated.settings.hiddenModelIds) !== JSON.stringify(patch.hiddenModelIds)) {
+          throw new Error("保存结果与所选设置不一致，请重新读取核对。");
+        }
         setRecord(updated);
         setRecordIdentity(identity);
-        patchIo({ needsRead: false });
+        const cacheBlockedAfterSave = adapters.instance.peekInstanceSettings(id, "general", inst)?.blocked === true;
+        const latestExternalRev = externalInstanceRevRef.current.get(id) ?? 0;
+        const staleByExternalRev = latestExternalRev > 0 && (typeof updated.instanceRevision !== "number" || updated.instanceRevision < latestExternalRev);
+        if (cacheBlockedAfterSave || staleByExternalRev) {
+          if (staleByExternalRev) adapters.instance.invalidateInstanceSettings(id);
+          patchIo({ needsRead: true });
+          refs.externalRefreshRef.current = true;
+        } else {
+          patchIo({ needsRead: false });
+        }
 
         if (["ultraReasoningEnabled", "defaultServiceTier", "hiddenModelIds"].some(k => Object.prototype.hasOwnProperty.call(patch, k))) {
           notifyModelCatalogHardReset(runtimeBridge, scope, id, {
@@ -250,7 +312,15 @@ function useInstanceMutations(params: {
             clearUltra: updated.backend === "codex" && updated.settings.ultraReasoningEnabled === false,
           });
         }
-        if (isHiddenOnly && refs.mountedRef.current && refs.selectedIdRef.current === id) {
+        const canChainHiddenSave =
+          !cacheBlockedAfterSave && !staleByExternalRev && !refs.externalRefreshRef.current && !runtimeBridge.platform.readOnly() && !updated.readOnly;
+        if (
+          isHiddenOnly &&
+          canChainHiddenSave &&
+          refs.mountedRef.current &&
+          refs.selectedIdRef.current === id &&
+          runtimeBridge.platform.authorizationScope() === savedScope
+        ) {
           const followUp = visibilityQueue.consumeQueued();
           if (followUp && JSON.stringify(followUp) !== JSON.stringify(updated.settings.hiddenModelIds)) {
             keepHiddenSaving = true;
@@ -262,7 +332,7 @@ function useInstanceMutations(params: {
         return "";
       } catch (error) {
         const failure = `${toSettingsApiError(error, "保存实例设置失败。").message} 未自动重复保存，请重新读取核对。`;
-        if (refs.mountedRef.current && refs.selectedIdRef.current === id) {
+        if (refs.mountedRef.current && refs.selectedIdRef.current === id && runtimeBridge.platform.authorizationScope() === savedScope) {
           setRecord(before);
           patchIo({ needsRead: true, statusMessage: failure });
         }
@@ -270,11 +340,11 @@ function useInstanceMutations(params: {
       } finally {
         if (!keepHiddenSaving) {
           if (isHiddenOnly) visibilityQueue.resetQueue();
-          if (refs.mountedRef.current && refs.selectedIdRef.current === id) {
+          if (refs.mountedRef.current && refs.selectedIdRef.current === id && runtimeBridge.platform.authorizationScope() === savedScope) {
             patchIo({ saving: false });
             if (refs.externalRefreshRef.current) {
               refs.externalRefreshRef.current = false;
-              triggerRefresh(id);
+              triggerRefresh(id, { bypassFresh: true });
             }
           }
         }
@@ -283,6 +353,7 @@ function useInstanceMutations(params: {
     [adapters.instance, patchIo, refs, runtimeBridge, scope, setRecord, setRecordIdentity, triggerRefresh, visibilityQueue],
   );
 
+  // 用户要求实例显示设置跨端共享；只改显示入口，不停止任一实例的原生任务。（LP-0665 按 6072e9be6 恢复）
   const toggleDisplay = useCallback(
     async (checked: boolean) => {
       const id = refs.selectedIdRef.current;
@@ -297,10 +368,15 @@ function useInstanceMutations(params: {
           const prevMap =
             extractInstanceDisplayPreferences(snap.settings).sessionInstances ??
             Object.fromEntries(refs.instancesRef.current.map(item => [item.id, item.displayed]));
-          await runtimeBridge.sharedSettings.saveSharedSettings(
-            { sessionInstances: { ...prevMap, [id]: checked } },
-            { base: snap.settings, expectedRevision: snap.revision },
-          );
+          const nextMap = { ...prevMap, [id]: checked };
+          const patch: Record<string, unknown> = { sessionInstances: nextMap };
+          const nextFilter = reconcileSessionFilterOnDisplayChange(snap.settings.sessionFilter, nextMap, refs.instancesRef.current);
+          if (nextFilter !== undefined) {
+            patch.sessionFilter = nextFilter;
+          }
+          await runtimeBridge.sharedSettings.saveSharedSettings(patch, { base: snap.settings, expectedRevision: snap.revision });
+          runtimeBridge.hostActions.renderSidebar();
+          runtimeBridge.hostActions.updateComposer();
         }
       } catch (error) {
         setDisplayOverrides(prev => {
@@ -311,14 +387,17 @@ function useInstanceMutations(params: {
         showToast(toSettingsApiError(error, "更新显示状态失败。").message, { variant: "error" });
       }
     },
-    [currentInstance, isUninstalled, refs.selectedIdRef, runtimeBridge, setDisplayOverrides],
+    [currentInstance, isUninstalled, refs.instancesRef, refs.selectedIdRef, runtimeBridge, setDisplayOverrides],
   );
 
+  // 按 6072e9be6 恢复（LP-0710）：旧位置 assets/harness/features/settings/instance-settings.js:2453-2495
   const resetCodexMemories = useCallback(async () => {
     const id = refs.selectedIdRef.current;
     const before = refs.recordRef.current;
     const inst = refs.instancesRef.current.find(item => item.id === id) ?? null;
     if (!canWrite || !before || before.backend !== "codex" || id !== "codex:local") return;
+    const savedScope = runtimeBridge.platform.authorizationScope();
+    const identity = adapters.instance.getInstanceSettingsIdentity(id, "general", inst);
     refs.readGenRef.current += 1;
     patchIo({ resettingMemories: true, statusMessage: "" });
     try {
@@ -328,21 +407,32 @@ function useInstanceMutations(params: {
         expectedPreferenceRevision: before.preferenceRevision,
         instance: inst,
       });
-      if (!refs.mountedRef.current || refs.selectedIdRef.current !== id) return;
+      if (!refs.mountedRef.current || refs.selectedIdRef.current !== id || runtimeBridge.platform.authorizationScope() !== savedScope) return;
+      const latestInst = refs.instancesRef.current.find(item => item.id === id) ?? null;
+      if (identity !== adapters.instance.getInstanceSettingsIdentity(id, "general", latestInst)) {
+        throw new Error("实例或服务已变化，请重新读取核对结果。");
+      }
       setRecord(updated);
+      setRecordIdentity(identity);
       patchIo({ needsRead: false, statusMessage: "已删除本机上的全部 Codex 记忆。" });
       showToast("已删除本机上的全部 Codex 记忆", { variant: "success" });
     } catch (error) {
-      if (refs.mountedRef.current && refs.selectedIdRef.current === id) {
+      if (refs.mountedRef.current && refs.selectedIdRef.current === id && runtimeBridge.platform.authorizationScope() === savedScope) {
         setRecord(before);
         const msg = toSettingsApiError(error, "删除 Codex 记忆失败。").message;
         patchIo({ needsRead: true, statusMessage: msg });
         showToast(msg, { variant: "error" });
       }
     } finally {
-      if (refs.mountedRef.current && refs.selectedIdRef.current === id) patchIo({ resettingMemories: false });
+      if (refs.mountedRef.current && refs.selectedIdRef.current === id && runtimeBridge.platform.authorizationScope() === savedScope) {
+        patchIo({ resettingMemories: false });
+        if (refs.externalRefreshRef.current) {
+          refs.externalRefreshRef.current = false;
+          triggerRefresh(id, { bypassFresh: true });
+        }
+      }
     }
-  }, [adapters.instance, canWrite, patchIo, refs, setRecord]);
+  }, [adapters.instance, canWrite, patchIo, refs, runtimeBridge, setRecord, setRecordIdentity, triggerRefresh]);
 
   return { saveInstancePatch, toggleDisplay, resetCodexMemories };
 }
@@ -364,6 +454,8 @@ function useInstanceLocalState(scope: string, selectedInstanceId?: string, onSel
   const selectedIdRef = useRef(selectedId);
   const instancesRef = useRef(instances);
   const recordRef = useRef(record);
+  const ioRef = useRef(io);
+  const apiSubpageRef = useRef(apiSubpage);
   const userSelectedRef = useRef(false);
   const readGenRef = useRef(0);
   const catalogSyncSeqRef = useRef(0);
@@ -372,6 +464,8 @@ function useInstanceLocalState(scope: string, selectedInstanceId?: string, onSel
   selectedIdRef.current = selectedId;
   instancesRef.current = instances;
   recordRef.current = record;
+  ioRef.current = io;
+  apiSubpageRef.current = apiSubpage;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -402,7 +496,7 @@ function useInstanceLocalState(scope: string, selectedInstanceId?: string, onSel
 
   const core = useMemo(
     () => ({
-      refs: { mountedRef, selectedIdRef, instancesRef, recordRef, userSelectedRef, readGenRef, catalogSyncSeqRef, externalRefreshRef },
+      refs: { mountedRef, selectedIdRef, instancesRef, recordRef, ioRef, apiSubpageRef, userSelectedRef, readGenRef, catalogSyncSeqRef, externalRefreshRef },
       setInstances,
       setRecord,
       setRecordIdentity,
@@ -473,6 +567,21 @@ function useInstancesController(props: InstancesSectionProps) {
     [io.detecting, io.loading, io.resettingMemories, io.saving],
   );
 
+  // 按 6072e9be6 恢复（LP-0712）：旧位置 assets/harness/features/settings/instance-settings.js:412-419
+  const flushExternalRefreshIfIdle = useCallback(() => {
+    if (!core.refs.externalRefreshRef.current || !core.refs.mountedRef.current || !active || Boolean(core.refs.apiSubpageRef.current)) return;
+    const curIo = core.refs.ioRef.current;
+    if (curIo.saving || curIo.resettingMemories || curIo.detecting || curIo.loading) return;
+    const curId = core.refs.selectedIdRef.current;
+    if (!curId) return;
+    const loginOp = authRef.current?.loginOpsRef.current[curId] ?? DEFAULT_LOGIN_OP;
+    if (isLoginOpBusyPhase(loginOp.phase)) return;
+    const runtimePhase = runtimeRef.current?.runtimeOpsRef.current[curId]?.phase ?? "idle";
+    if (runtimePhase === "checking" || runtimePhase === "upgrading" || runtimePhase === "installing") return;
+    core.refs.externalRefreshRef.current = false;
+    triggerRefresh(curId);
+  }, [active, core.refs, triggerRefresh]);
+
   const auth = useInstanceAuthController({
     active,
     suspended: Boolean(s.apiSubpage),
@@ -488,6 +597,11 @@ function useInstancesController(props: InstancesSectionProps) {
     onStatusMessage: msg => core.patchIo({ statusMessage: msg }),
     onResetEmailReveal: () => s.setEmailRevealed(false),
     onRequestRefresh: (id, opts) => triggerRefresh(id, opts),
+    onFlushExternalRefresh: flushExternalRefreshIfIdle,
+    isRuntimeBusy: id => {
+      const phase = runtimeRef.current?.runtimeOpsRef.current[id]?.phase ?? "idle";
+      return phase === "checking" || phase === "upgrading" || phase === "installing";
+    },
   });
   authRef.current = auth;
 
@@ -567,6 +681,19 @@ function useInstancesController(props: InstancesSectionProps) {
     applySelectedId: s.applySelectedId,
     triggerRefresh,
   });
+
+  const onSubpageTitleChangeRef = useRef(onSubpageTitleChange);
+  onSubpageTitleChangeRef.current = onSubpageTitleChange;
+  useEffect(
+    () => () => {
+      // 用户要求按方案 B：从会话实例进入 API 设置子页时，外层顶部主标题原地切为「API 设置」（右侧附当前实例标识）
+      // 并隐藏「按实例管理…」说明块；返回会话实例页、保存完成或销毁页面时同步还原。（LP-0072 按 6072e9be6 恢复）
+      if (core.refs.apiSubpageRef.current && onSubpageTitleChangeRef.current) {
+        onSubpageTitleChangeRef.current(null);
+      }
+    },
+    [core.refs.apiSubpageRef],
+  );
 
   const openApiSubpage = (triggerEl?: HTMLButtonElement | null) => {
     if (!s.record || s.record.backend === "antigravity" || !canOpenDesktopApi || s.record.connection?.canConfigureApi !== true) return;
@@ -788,10 +915,12 @@ export function InstancesSection(props: InstancesSectionProps) {
         }}
       />
       <InstanceGeneralBody ctrl={ctrl} runtimeBridge={runtimeBridge} effectiveHidden={effectiveHidden} showManualReloadSpinner={showManualReloadSpinner} />
+      {/* 按 6072e9be6 恢复（LP-0704）：旧位置 assets/harness/features/settings/instance-settings.js:480-486 */}
       <SettingsPageFooter
         status={footerStatus}
         statusTone="muted"
         onReload={() => void ctrl.handleReloadAll()}
+        reloadAriaLabel="重新读取当前实例设置"
         reloading={showManualReloadSpinner}
         reloadDisabled={controlsLocked || io.loading || runtime.localBusy || !connected}
       />

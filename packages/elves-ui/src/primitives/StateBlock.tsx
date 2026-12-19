@@ -17,80 +17,58 @@ export interface StateBlockProps extends Omit<HTMLAttributes<HTMLDivElement>, "t
   ref?: Ref<HTMLDivElement>;
 }
 
-function DefaultStateIcon({ kind, compact }: { kind: Exclude<StateBlockKind, "loading">; compact: boolean }) {
-  const size = compact ? 15 : 17;
+function renderDefaultStateIconPaths(kind: Exclude<StateBlockKind, "loading">): ReactNode {
   switch (kind) {
     case "error":
       return (
-        <svg
-          viewBox="0 0 20 20"
-          width={size}
-          height={size}
-          fill="none"
-          stroke="currentColor"
-          strokeWidth={1.6}
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          aria-hidden="true"
-        >
+        <>
           <circle cx={10} cy={10} r={7.5} />
           <path d="M10 6.5v4.2" />
           <circle cx={10} cy={13.7} r={0.85} fill="currentColor" stroke="none" />
-        </svg>
+        </>
       );
     case "permission":
       return (
-        <svg
-          viewBox="0 0 20 20"
-          width={size}
-          height={size}
-          fill="none"
-          stroke="currentColor"
-          strokeWidth={1.6}
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          aria-hidden="true"
-        >
+        <>
           <rect x={4.5} y={9} width={11} height={8} rx={2} />
           <path d="M7 9V6.8a3 3 0 0 1 6 0V9" />
-        </svg>
+        </>
       );
     case "no-results":
       return (
-        <svg
-          viewBox="0 0 20 20"
-          width={size}
-          height={size}
-          fill="none"
-          stroke="currentColor"
-          strokeWidth={1.6}
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          aria-hidden="true"
-        >
+        <>
           <circle cx={9} cy={9} r={5.5} />
           <path d="m13.2 13.2 3.3 3.3M7.2 7.2l3.6 3.6m0-3.6-3.6 3.6" />
-        </svg>
+        </>
       );
     case "empty":
     default:
       return (
-        <svg
-          viewBox="0 0 20 20"
-          width={size}
-          height={size}
-          fill="none"
-          stroke="currentColor"
-          strokeWidth={1.6}
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          aria-hidden="true"
-        >
+        <>
           <path d="M3.5 11.5h3.3l1.4 2h3.6l1.4-2h3.3" />
           <rect x={3.5} y={4.5} width={13} height={11} rx={2} />
-        </svg>
+        </>
       );
   }
+}
+
+function DefaultStateIcon({ kind, compact }: { kind: Exclude<StateBlockKind, "loading">; compact: boolean }) {
+  const size = compact ? 15 : 17;
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.6}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      {renderDefaultStateIconPaths(kind)}
+    </svg>
+  );
 }
 
 /*

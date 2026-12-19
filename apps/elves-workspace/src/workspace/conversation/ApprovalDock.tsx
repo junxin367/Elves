@@ -1,12 +1,25 @@
-import { Badge, Button, Icon, MobileScreen, PopoverMenu, type PopoverMenuItem, cn } from "@elves/ui";
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { MarkdownView } from "../../engines/markdown";
+import { Badge, Button, Icon, PopoverMenu, type PopoverMenuItem, cn, showToast } from "@elves/ui";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useThemeStore } from "../../stores/themeStore";
+import {
+  ApprovalCardBodyDetails,
+  ApprovalCardHeaderRow,
+  type ApprovalDecisionExtra,
+  ApprovalPendingConfirmDialog,
+  BlockingReplyStatusRow,
+  type PendingApprovalConfirm,
+  renderSpecialApprovalFooter,
+  resolveApprovalIdentity,
+  stripRedundantQuestionPrefix,
+  summarizeCollapsedDockPill,
+  useIsMobileViewport,
+  useSplitMenuViewportDismiss,
+} from "./ApprovalActionParts";
 import { type ApprovalDecisionPlan, resolveApprovalDecisionPlan } from "./approvalDecisionPlan";
 import {
   APPROVAL_DOCK_COLLAPSED_HEIGHT_PX,
   APPROVAL_DOCK_MOBILE_ACTION_HEIGHT_PX,
-  APPROVAL_DOCK_MOBILE_BREAKPOINT_PX,
   type ApprovalDecision,
   type ApprovalDockMode,
   type ApprovalRequestItem,
@@ -14,14 +27,15 @@ import {
   type ElicitationRequestItem,
   type ElicitationSubmissionPayload,
   type QuestionRequestItem,
+  resolveAcceptForSessionConfirmCopy,
   resolveActiveDockLayer,
-  resolveQuestionFieldPrompt,
 } from "./approvalElicitationModel";
 import { ElicitationFormCard } from "./ElicitationFormCard";
 import { QuestionDeckCard, type QuestionSubmissionPayload } from "./QuestionDeckCard";
-import { formatReasoningEffortLabel } from "./conversationModel";
 
-export type { QuestionSubmissionPayload };
+export type { ApprovalDecisionExtra, QuestionSubmissionPayload };
+
+type ApproveDecisionHandler = (requestId: string, decision: ApprovalDecision, extra?: ApprovalDecisionExtra) => void;
 
 export interface ApprovalDockProps {
   readonly approvals: readonly ApprovalRequestItem[];
@@ -30,64 +44,30 @@ export interface ApprovalDockProps {
   readonly requestOrder?: readonly string[];
   readonly mode: ApprovalDockMode;
   readonly onModeChange: (nextMode: ApprovalDockMode) => void;
-  readonly onApproveDecision?: (requestId: string, decision: ApprovalDecision, extra?: { readonly optionId?: string }) => void;
+  readonly onApproveDecision?: ApproveDecisionHandler;
   readonly onSubmitQuestion?: (payload: QuestionSubmissionPayload) => void;
   readonly onSkipQuestion?: (requestId: string) => void;
   readonly onCancelQuestion?: (requestId: string, kind: "cancel" | "deny") => void;
+  readonly onCheckAsyncReceipt?: (requestId: string) => void;
+  readonly onUnlockAsyncReceipt?: (requestId: string) => void;
   readonly onSubmitElicitation?: (payload: ElicitationSubmissionPayload) => void;
+  /** 按 6072e9be6 恢复（LP-0235）：阻塞审批未知态「核对状态」回调，缺省时复用主会话 reloadThread */
+  readonly onCheckBlockingStatus?: () => void | Promise<void>;
   /** 允许调用方在测试或移动端容器内显式覆写窄屏判定（默认监听 <= 760px） */
   readonly isMobileViewport?: boolean;
   readonly readOnly?: boolean;
+  readonly backendOnline?: boolean;
   readonly className?: string;
 }
 
-function useIsMobileViewport(override?: boolean): boolean {
-  const [detected, setDetected] = useState(() => {
-    if (override !== undefined) return override;
-    if (typeof window === "undefined") return false;
-    return window.innerWidth <= APPROVAL_DOCK_MOBILE_BREAKPOINT_PX;
-  });
-
-  useEffect(() => {
-    if (override !== undefined || typeof window === "undefined") return;
-    const update = () => setDetected(window.innerWidth <= APPROVAL_DOCK_MOBILE_BREAKPOINT_PX);
-    update();
-    window.addEventListener("resize", update);
-    return () => window.removeEventListener("resize", update);
-  }, [override]);
-
-  return override !== undefined ? override : detected;
-}
-
-function stripRedundantQuestionPrefix(raw: string): string {
-  return raw.replace(/^(?:待回答|需要你回答|提问)\s*[:：]\s*/u, "").trim() || raw;
-}
-
-function formatEffortValueIfApplicable(paramName: string, rawValue: unknown): string {
-  const str = typeof rawValue === "string" ? rawValue : JSON.stringify(rawValue, null, 2);
-  // 用户要求（UI-004，approvals.js:346）：思考深度确认卡同步复用共享中文与 Max/Ultra 显示映射，不暴露裸英文 low/xhigh。
-  if (/effort|reasoning/i.test(paramName) && typeof rawValue === "string") {
-    const mapped = formatReasoningEffortLabel(rawValue);
-    if (mapped && mapped !== rawValue) return mapped;
-  }
-  return str;
-}
-
-function CollapsedDockCapsule({
-  mode,
-  layer,
-  title,
-  metaBadge,
-  backgroundApprovalCount,
-  onExpand,
-}: {
+type CollapsedDockCapsuleProps = ReturnType<typeof summarizeCollapsedDockPill> & {
   readonly mode: ApprovalDockMode;
   readonly layer: "question" | "elicitation" | "approval";
-  readonly title: string;
-  readonly metaBadge: string;
   readonly backgroundApprovalCount: number;
   readonly onExpand: () => void;
-}) {
+};
+
+function CollapsedDockCapsule({ mode, layer, prefix, ariaPrefix, title, countBadge, metaBadge, backgroundApprovalCount, onExpand }: CollapsedDockCapsuleProps) {
   const isPromptLike = layer === "question" || layer === "elicitation";
   const displayTitle = isPromptLike ? stripRedundantQuestionPrefix(title) : title;
   return (
@@ -95,82 +75,236 @@ function CollapsedDockCapsule({
     // - 收起态固定高 38px，与下方编辑框/队列保持 3px 间距；
     // - 折叠胶囊入口仅禁选操作按钮标签（select-none），去除冗余“待回答：”前缀，
     //   展示状态圆点 + 题干摘要 + 已答进度/项数 + 右侧「展开」按钮；展开正文、命令摘要与参数保持可选。
-    <button
-      type="button"
+    // 按 6072e9be6 恢复（LP-0442）：旧位置 assets/harness/features/approval-deck-render.js:93-162
+    <div
+      role="button"
+      tabIndex={0}
       data-role="approval-dock-capsule"
       data-dock-mode={mode}
       data-dock-layer={layer}
+      aria-label={`展开${ariaPrefix}${displayTitle}`}
       onClick={onExpand}
+      onKeyDown={event => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          onExpand();
+        }
+      }}
       style={{ height: `${APPROVAL_DOCK_COLLAPSED_HEIGHT_PX}px` }}
       className={cn(
-        "elves-focus-ring flex w-full min-w-0 items-center justify-between gap-2 rounded-[10px] border border-line bg-composer px-3",
+        "approval-collapsed-pill elves-focus-ring flex w-full min-w-0 items-center justify-between gap-2 rounded-[10px] border border-line bg-composer px-3",
         "h-[38px] min-h-[38px] max-h-[38px] text-left text-[length:var(--control-font-size-md,13px)] text-fg",
         "cursor-pointer select-none [-webkit-user-select:none] transition-colors duration-150 hover:bg-composer-hover motion-reduce:transition-none",
       )}
     >
       <span className="flex min-w-0 flex-1 items-center gap-2">
         <span aria-hidden="true" className={cn("h-2 w-2 shrink-0 rounded-full", isPromptLike ? "bg-info" : "bg-warning-text")} />
+        {countBadge ? (
+          <Badge variant="info" size="sm" className="approval-collapsed-count">
+            {countBadge}
+          </Badge>
+        ) : null}
+        <span className="approval-collapsed-text min-w-0 flex-1 truncate font-medium">{`${prefix}${displayTitle}`}</span>
         {metaBadge ? (
-          <Badge variant={isPromptLike ? "info" : "warning"} size="sm">
+          <Badge variant="warning" size="sm" className="approval-collapsed-badge">
             {metaBadge}
           </Badge>
         ) : null}
-        <span className="min-w-0 flex-1 truncate font-medium">{displayTitle}</span>
       </span>
-
       <span className="flex shrink-0 items-center gap-1.5">
         {isPromptLike && backgroundApprovalCount > 0 ? (
           <Badge variant="neutral" size="sm">
             另有 {backgroundApprovalCount} 项审批
           </Badge>
         ) : null}
-        <span className="text-[length:var(--menu-description-font-size,11px)] font-medium text-accent-text">展开</span>
-        {/* 对齐 6072e9be6 conversation.css:1555：收起态展开胶囊箭头固定 13px。 */}
-        <Icon name="chevronDown" size={13} className="rotate-180 text-muted" />
+        <button
+          type="button"
+          aria-label="展开卡片"
+          onClick={event => {
+            event.preventDefault();
+            event.stopPropagation();
+            onExpand();
+          }}
+          className="approval-collapsed-expand inline-flex cursor-pointer items-center gap-1 border-0 bg-transparent p-0 text-[length:var(--menu-description-font-size,11px)] font-medium text-accent-text"
+        >
+          <span>展开</span>
+          {/* 对齐 6072e9be6 conversation.css:1555：收起态展开胶囊箭头固定 13px。 */}
+          <Icon name="chevronDown" size={13} className="rotate-180 text-muted" />
+        </button>
       </span>
-    </button>
+    </div>
   );
 }
 
-function resolveApprovalIdentity(kind: ApprovalRequestItem["kind"]): {
-  readonly icon: "terminal" | "file" | "settings" | "shield";
+interface SecondaryApprovalOption {
+  readonly id: string;
   readonly label: string;
-  readonly ariaLabel: string;
-} {
-  if (kind === "command") return { icon: "terminal", label: "终端", ariaLabel: "终端命令审批" };
-  if (kind === "file") return { icon: "file", label: "文件修改", ariaLabel: "文件修改审批" };
-  if (kind === "mcp") return { icon: "settings", label: "MCP", ariaLabel: "MCP 工具审批" };
-  if (kind === "plan") return { icon: "file", label: "执行计划", ariaLabel: "执行计划审批" };
-  return { icon: "shield", label: "权限", ariaLabel: "权限审批" };
+  readonly description: string;
+  readonly danger?: boolean;
+  readonly onPick: () => void;
 }
 
 function ApprovalActionFooter({
   approval,
-  kindLabel,
   locked,
   isMobile,
   mobileSheetOpen,
   setMobileSheetOpen,
+  splitMenuOpen,
+  setSplitMenuOpen,
   splitMenuItems,
+  secondaryOptions,
   decisionPlan,
   onDecision,
 }: {
   readonly approval: ApprovalRequestItem;
-  readonly kindLabel: string;
   readonly locked: boolean;
   readonly isMobile: boolean;
   readonly mobileSheetOpen: boolean;
   readonly setMobileSheetOpen: (open: boolean) => void;
+  readonly splitMenuOpen: boolean;
+  readonly setSplitMenuOpen: (open: boolean) => void;
   readonly splitMenuItems: PopoverMenuItem[];
+  readonly secondaryOptions: readonly SecondaryApprovalOption[];
   readonly decisionPlan: ApprovalDecisionPlan;
-  readonly onDecision?: (requestId: string, decision: ApprovalDecision, extra?: { readonly optionId?: string }) => void;
+  readonly onDecision?: ApproveDecisionHandler;
 }) {
+  const caretBtnRef = useRef<HTMLButtonElement | null>(null);
+  const mobileMoreBtnRef = useRef<HTMLButtonElement | null>(null);
+
   const triggerDecision = (decision: ApprovalDecision, optionId?: string) => {
     if (optionId) onDecision?.(approval.id, decision, { optionId });
     else onDecision?.(approval.id, decision);
   };
 
+  const closeMobileSheet = useCallback(
+    (restoreFocus: boolean) => {
+      setMobileSheetOpen(false);
+      if (restoreFocus) {
+        requestAnimationFrame(() => {
+          const btn = mobileMoreBtnRef.current;
+          if (btn?.isConnected && !btn.disabled) btn.focus({ preventScroll: true });
+        });
+      }
+    },
+    [setMobileSheetOpen],
+  );
+
+  // 按 6072e9be6 恢复（LP-0446）：旧位置 assets/harness/features/approval-deck-render.js:978-994,1056-1078
+  // PC 拆分菜单在卡片滚动裁切触发器或跨 760px 断点时自动关闭；手机底部操作表兼容 Android elves-native-back 返回键关闭并回焦。
+  useSplitMenuViewportDismiss(splitMenuOpen, isMobile, caretBtnRef, setSplitMenuOpen);
+
+  useEffect(() => {
+    if (!mobileSheetOpen || typeof window === "undefined") return;
+    const onNativeBack = (event: Event) => {
+      if (event.defaultPrevented) return;
+      if (typeof document !== "undefined" && document.querySelector?.("dialog[open]")) return;
+      event.preventDefault();
+      event.stopImmediatePropagation?.();
+      closeMobileSheet(true);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeMobileSheet(true);
+      }
+    };
+    window.addEventListener("elves-native-back", onNativeBack, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("elves-native-back", onNativeBack, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [closeMobileSheet, mobileSheetOpen]);
+
+  // 按 6072e9be6 恢复（LP-0458）：旧位置 assets/harness/features/approvals.js:557
+  const hasAnyCommandDecision = decisionPlan.allowOnce || decisionPlan.allowDeny || decisionPlan.alwaysItems.length > 0 || decisionPlan.allowCancel;
+  if (!hasAnyCommandDecision) {
+    return <small className="muted mt-1 block text-[0.78571rem] text-muted select-text">当前服务暂不支持此请求的审批方式。</small>;
+  }
+
+  // 对齐 6072e9be6 conversation.css:1613-1615：手机端「拒绝」与「允许一次」按 1 : 1.35 弹性比例分布；PC 端拆分按钮在存在更多选项时取消右侧圆角。
+  const denyButton = decisionPlan.allowDeny ? (
+    <Button
+      variant="secondary"
+      size="md"
+      disabled={locked}
+      onClick={() => triggerDecision("deny", decisionPlan.denyOptionId)}
+      className={isMobile ? "approval-split-decline h-[34px] min-h-[34px] min-w-0 flex-[1_1_0]" : undefined}
+    >
+      拒绝
+    </Button>
+  ) : null;
+
+  const allowOnceButton = decisionPlan.allowOnce ? (
+    <Button
+      variant="primary"
+      size="md"
+      disabled={locked}
+      loading={approval.status === "submitting"}
+      onClick={() => triggerDecision("allow_once", decisionPlan.allowOnceOptionId)}
+      className={
+        isMobile
+          ? "approval-split-main h-[34px] min-h-[34px] min-w-0 flex-[1.35_1_0]"
+          : cn("approval-split-main", splitMenuItems.length > 0 && "rounded-r-none border-r border-r-[color-mix(in_srgb,var(--primary-text)_22%,transparent)]")
+      }
+    >
+      允许一次
+    </Button>
+  ) : null;
+
   if (isMobile) {
+    const mobileSheetContent =
+      mobileSheetOpen && typeof document !== "undefined" && document.body
+        ? createPortal(
+            <div
+              data-role="approval-mobile-sheet-backdrop"
+              className="approval-mobile-sheet-backdrop fixed inset-0 z-[240] flex items-end bg-black/45 p-2"
+              onClick={event => {
+                if (event.target === event.currentTarget) closeMobileSheet(false);
+              }}
+            >
+              <div
+                role="dialog"
+                aria-modal="true"
+                aria-label="更多审批选项"
+                className="approval-mobile-sheet flex w-full flex-col gap-2 rounded-[16px] border border-line bg-side p-3 text-fg shadow-xl"
+              >
+                <div className="approval-mobile-sheet-title px-1 text-[0.85714rem] font-semibold text-fg">更多审批选项</div>
+                <div className="approval-mobile-sheet-list flex flex-col gap-1.5">
+                  {secondaryOptions.map(opt => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="menuitem"
+                      disabled={locked}
+                      onClick={() => {
+                        setMobileSheetOpen(false);
+                        opt.onPick();
+                      }}
+                      className={cn(
+                        "approval-mobile-sheet-opt elves-focus-ring flex w-full cursor-pointer flex-col items-start gap-0.5 rounded-[10px] border border-line bg-bg px-3 py-2 text-left transition-colors hover:bg-hover disabled:cursor-not-allowed disabled:opacity-50",
+                        opt.danger && "is-danger text-danger-text",
+                      )}
+                    >
+                      <span className="approval-split-item-title text-[0.89286rem] font-medium">{opt.label}</span>
+                      {opt.description ? <span className="approval-split-item-desc text-[0.75rem] text-muted">{opt.description}</span> : null}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => closeMobileSheet(true)}
+                  className="ui-button ui-button--secondary ui-button--md approval-mobile-sheet-cancel elves-focus-ring mt-1 h-9 w-full cursor-pointer rounded-[10px] border border-line bg-control text-[0.89286rem] font-medium text-fg hover:bg-hover"
+                >
+                  取消
+                </button>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null;
+
     return (
       <>
         <div
@@ -178,168 +312,52 @@ function ApprovalActionFooter({
           style={{ height: `${APPROVAL_DOCK_MOBILE_ACTION_HEIGHT_PX}px` }}
           className="approval-actions approval-actions--split mt-1.5 flex h-[34px] items-center gap-[7px]"
         >
-          {splitMenuItems.length > 0 ? (
+          {secondaryOptions.length > 0 ? (
             <Button
+              ref={mobileMoreBtnRef}
               variant="secondary"
               size="sm"
               compact
-              aria-label="更多审批操作"
+              aria-label="更多审批选项"
               disabled={locked}
               onClick={() => setMobileSheetOpen(true)}
-              className="h-[34px] min-h-[34px] w-[34px] min-w-[34px] px-0 text-muted"
+              className="approval-mobile-more-btn h-[34px] min-h-[34px] w-[34px] min-w-[34px] px-0 text-muted"
             >
               <Icon name="moreHorizontal" size={16} />
             </Button>
           ) : null}
-          {decisionPlan.allowDeny ? (
-            <Button
-              variant="secondary"
-              size="md"
-              disabled={locked}
-              onClick={() => triggerDecision("deny", decisionPlan.denyOptionId)}
-              className="approval-split-decline h-[34px] min-h-[34px] min-w-0 flex-[1_1_0]"
-            >
-              拒绝
-            </Button>
-          ) : null}
-          {/* 对齐 6072e9be6 conversation.css:1613-1615：手机端「拒绝」与「允许一次」按 1 : 1.35 弹性比例分布 */}
-          {decisionPlan.allowOnce ? (
-            <Button
-              variant="primary"
-              size="md"
-              disabled={locked}
-              loading={approval.status === "submitting"}
-              onClick={() => triggerDecision("allow_once", decisionPlan.allowOnceOptionId)}
-              className="approval-split-main h-[34px] min-h-[34px] min-w-0 flex-[1.35_1_0]"
-            >
-              允许一次
-            </Button>
-          ) : null}
+          {denyButton}
+          {allowOnceButton}
         </div>
-
-        <MobileScreen open={mobileSheetOpen} onClose={() => setMobileSheetOpen(false)} title={kindLabel} subtitle={approval.title} ariaLabel="审批操作面板">
-          <div className="flex flex-col gap-3 p-4">
-            {approval.description ? <p className="m-0 text-[0.92857rem] leading-[1.5] text-fg-secondary select-text">{approval.description}</p> : null}
-            {approval.command ? (
-              <pre className="m-0 max-h-48 overflow-auto rounded-[8px] border border-line bg-side p-3 font-mono text-[length:var(--code-font-size,12px)] text-fg select-text">
-                <code>{approval.command}</code>
-              </pre>
-            ) : null}
-            <div className="flex flex-col gap-2 pt-2">
-              {decisionPlan.allowOnce ? (
-                <Button
-                  variant="primary"
-                  size="md"
-                  disabled={locked}
-                  onClick={() => {
-                    setMobileSheetOpen(false);
-                    triggerDecision("allow_once", decisionPlan.allowOnceOptionId);
-                  }}
-                  className="w-full"
-                >
-                  允许一次
-                </Button>
-              ) : null}
-              {decisionPlan.alwaysItems.map(item => (
-                <Button
-                  key={item.id}
-                  variant="secondary"
-                  size="md"
-                  disabled={locked}
-                  onClick={() => {
-                    setMobileSheetOpen(false);
-                    triggerDecision("allow_always", item.optionId);
-                  }}
-                  className="w-full"
-                >
-                  {item.label}
-                </Button>
-              ))}
-              {decisionPlan.allowDeny ? (
-                <Button
-                  variant="secondary"
-                  size="md"
-                  disabled={locked}
-                  onClick={() => {
-                    setMobileSheetOpen(false);
-                    triggerDecision("deny", decisionPlan.denyOptionId);
-                  }}
-                  className="w-full"
-                >
-                  拒绝
-                </Button>
-              ) : null}
-              {decisionPlan.allowCancel ? (
-                <Button
-                  variant="danger"
-                  size="md"
-                  disabled={locked}
-                  onClick={() => {
-                    setMobileSheetOpen(false);
-                    triggerDecision("cancel_turn");
-                  }}
-                  className="w-full"
-                >
-                  取消本轮执行
-                </Button>
-              ) : null}
-            </div>
-          </div>
-        </MobileScreen>
+        {mobileSheetContent}
       </>
     );
   }
 
   return (
     <div data-role="approval-desktop-actions" className="approval-actions approval-actions--split mt-1.5 flex items-center justify-end gap-[7px]">
-      {/* 用户要求（D-Conv ⑦ & 6072e9be6 conversation.css:445,1558-1564）：PC 审批卡操作按钮统一 36px（size="md"）右对齐，
-          更多按钮保持 54px 最小宽并与「拒绝」+「允许一次 | ∨（26px）」紧密排列 */}
-      {splitMenuItems.length > 0 ? (
-        <PopoverMenu
-          items={splitMenuItems}
-          side="top"
-          menuLabel="更多审批操作"
-          trigger={
-            <Button variant="secondary" size="md" data-role="approval-more-button" disabled={locked} aria-label="更多审批操作" className="text-muted">
-              <Icon name="moreHorizontal" size={16} />
-            </Button>
-          }
-        />
-      ) : null}
-
-      {decisionPlan.allowDeny ? (
-        <Button variant="secondary" size="md" disabled={locked} onClick={() => triggerDecision("deny", decisionPlan.denyOptionId)}>
-          拒绝
-        </Button>
-      ) : null}
+      {/* 按 6072e9be6 恢复（LP-0446）：旧位置 assets/harness/features/approval-deck-render.js:893-927
+          PC 端仅渲染「拒绝」+「允许一次 | ▾」拆分主按钮，不重复渲染左侧「⋯」触发器。 */}
+      {denyButton}
       {decisionPlan.allowOnce ? (
         <div data-role="approval-split-button" className="approval-split-wrap inline-flex items-stretch">
-          <Button
-            variant="primary"
-            size="md"
-            disabled={locked}
-            loading={approval.status === "submitting"}
-            onClick={() => triggerDecision("allow_once", decisionPlan.allowOnceOptionId)}
-            className={cn(
-              "approval-split-main",
-              splitMenuItems.length > 0 && "rounded-r-none border-r border-r-[color-mix(in_srgb,var(--primary-text)_22%,transparent)]",
-            )}
-          >
-            允许一次
-          </Button>
+          {allowOnceButton}
           {splitMenuItems.length > 0 ? (
             <PopoverMenu
               items={splitMenuItems}
               side="top"
+              open={splitMenuOpen}
+              onOpenChange={setSplitMenuOpen}
               menuLabel="更多审批选项"
               trigger={
                 <Button
+                  ref={caretBtnRef}
                   variant="primary"
                   size="md"
                   iconOnly
                   disabled={locked}
-                  aria-label="展开更多审批选项"
-                  className="approval-split-caret w-[26px] min-w-[26px] rounded-l-none border-l-0 px-0"
+                  aria-label="更多审批选项"
+                  className="approval-split-caret primary w-[26px] min-w-[26px] rounded-l-none border-l-0 px-0"
                 >
                   {/* 对齐 6072e9be6 conversation.css:1563-1564：PC 审批拆分主按钮下拉区宽固定 26px、箭头固定 14px。 */}
                   <Icon name="chevronDown" size={14} />
@@ -348,6 +366,19 @@ function ApprovalActionFooter({
             />
           ) : null}
         </div>
+      ) : splitMenuItems.length > 0 ? (
+        <PopoverMenu
+          items={splitMenuItems}
+          side="top"
+          open={splitMenuOpen}
+          onOpenChange={setSplitMenuOpen}
+          menuLabel="更多审批选项"
+          trigger={
+            <Button ref={caretBtnRef} variant="secondary" size="md" disabled={locked} aria-label="更多审批选项">
+              更多审批选项
+            </Button>
+          }
+        />
       ) : null}
     </div>
   );
@@ -361,8 +392,10 @@ function ApprovalActionCard({
   totalApprovalCount,
   onCollapse,
   onDecision,
+  onCheckBlockingStatus,
   isMobile,
   readOnly,
+  backendOnline,
 }: {
   readonly approval: ApprovalRequestItem;
   readonly deckEntries: readonly DockDeckEntry[];
@@ -370,192 +403,172 @@ function ApprovalActionCard({
   readonly onSelectDeckRequest: (requestId: string) => void;
   readonly totalApprovalCount: number;
   readonly onCollapse: () => void;
-  readonly onDecision?: (requestId: string, decision: ApprovalDecision, extra?: { readonly optionId?: string }) => void;
+  readonly onDecision?: ApproveDecisionHandler;
+  readonly onCheckBlockingStatus?: () => void | Promise<void>;
   readonly isMobile: boolean;
   readonly readOnly: boolean;
+  readonly backendOnline: boolean;
 }) {
-  const [commandExpanded, setCommandExpanded] = useState(false);
   const [mobileSheetOpen, setMobileSheetOpen] = useState(false);
-  const locked = readOnly || approval.status === "submitting" || approval.status === "confirming";
+  const [splitMenuOpen, setSplitMenuOpen] = useState(false);
+  const [planFeedbackDrafts, setPlanFeedbackDrafts] = useState<Readonly<Record<string, string>>>({});
+  const [pendingConfirm, setPendingConfirm] = useState<PendingApprovalConfirm | null>(null);
+  const locked = readOnly || !backendOnline || approval.status === "submitting" || approval.status === "confirming";
 
   useEffect(() => {
-    if (!isMobile && mobileSheetOpen) setMobileSheetOpen(false);
-  }, [isMobile, mobileSheetOpen]);
+    if (!isMobile || locked) setMobileSheetOpen(false);
+    if (isMobile || locked) setSplitMenuOpen(false);
+  }, [isMobile, locked]);
 
   const decisionPlan = useMemo(() => resolveApprovalDecisionPlan(approval), [approval]);
 
-  const splitMenuItems = useMemo<PopoverMenuItem[]>(() => {
-    const items: PopoverMenuItem[] = [];
-    for (const item of decisionPlan.alwaysItems) {
-      items.push({
-        id: item.id,
-        label: item.label,
-        description: item.description,
-        icon: <Icon name="shield" size={14} />,
-        disabled: locked,
-        onSelect: () => {
-          if (item.optionId) onDecision?.(approval.id, "allow_always", { optionId: item.optionId });
+  // 按 6072e9be6 恢复（LP-0458）：旧位置 assets/harness/features/approvals.js:514-525
+  // 「本会话允许」提交前统一弹出二次确认，确认后复检非只读、在线与未锁定状态再提交。
+  const requestAcceptForSession = useCallback(
+    (optionId?: string, scopeHint?: string) => {
+      if (locked || readOnly || !backendOnline) return;
+      const copy = resolveAcceptForSessionConfirmCopy(scopeHint);
+      setPendingConfirm({
+        title: copy.title,
+        description: copy.description,
+        confirmLabel: copy.confirmLabel,
+        tone: "warning",
+        onConfirm: () => {
+          if (readOnly || !backendOnline) return;
+          if (optionId) onDecision?.(approval.id, "allow_always", { optionId });
           else onDecision?.(approval.id, "allow_always");
         },
       });
-    }
-    if (decisionPlan.allowCancel) {
-      items.push({
-        id: "cancel-turn",
-        label: "取消本轮执行",
-        description: "中断当前待审批轮次",
-        icon: <Icon name="stop" size={14} />,
-        danger: true,
-        disabled: locked,
-        onSelect: () => onDecision?.(approval.id, "cancel_turn"),
+    },
+    [approval.id, backendOnline, locked, onDecision, readOnly],
+  );
+
+  const secondaryOptions = useMemo<SecondaryApprovalOption[]>(() => {
+    const list: SecondaryApprovalOption[] = [];
+    for (const item of decisionPlan.alwaysItems) {
+      const normalizedLabel = item.label === "始终允许（本会话）" ? "本会话允许" : item.label;
+      const rawNativeScope = item.optionId && item.description && item.description !== "本次会话内同类操作自动通过" ? item.description : "";
+      list.push({
+        id: item.id,
+        label: normalizedLabel,
+        description: "允许此会话后续同类操作（提交前需二次确认）",
+        onPick: () => requestAcceptForSession(item.optionId, rawNativeScope),
       });
     }
-    return items;
-  }, [approval.id, decisionPlan.allowCancel, decisionPlan.alwaysItems, locked, onDecision]);
+    if (decisionPlan.allowCancel) {
+      list.push({
+        id: "cancel-turn",
+        label: "取消本轮",
+        description: "拒绝并中止当前执行轮次",
+        danger: true,
+        onPick: () => onDecision?.(approval.id, "cancel_turn"),
+      });
+    }
+    return list;
+  }, [approval.id, decisionPlan.allowCancel, decisionPlan.alwaysItems, onDecision, requestAcceptForSession]);
+
+  const splitMenuItems = useMemo<PopoverMenuItem[]>(() => {
+    return secondaryOptions.map(opt => ({
+      id: opt.id,
+      label: opt.label,
+      description: opt.description,
+      icon: <Icon name={opt.danger ? "stop" : "shield"} size={14} />,
+      danger: opt.danger,
+      disabled: locked,
+      onSelect: opt.onPick,
+    }));
+  }, [locked, secondaryOptions]);
 
   // 用户要求（approvals.js:412,451 & conversation.css:1336）：
   // - 网页处理 Claude 计划审批（kind === "plan"）：计划正文是 Markdown，使用界面字体与正常换行，
   //   正文最高 min(240px, 26dvh) 内部滚动，让操作按钮尽量留在 35dvh 审批区内；每个批准项对应原生编号并保留原生说明，
   //   修改意见对应原生 “Tell Claude what to change”；
   // - 网页可关闭原版终端回退菜单（只取消、不回退，确认回退只能在终端操作，关闭前二次确认避免打断终端选择）。
-  const isPlanApproval = approval.kind === "plan";
-  const detailText = approval.planMarkdown || approval.description || approval.reason || "";
-  const showDetailText = Boolean(detailText) && (isPlanApproval || detailText.trim() !== approval.title.trim());
-  const hasMultiDeck = deckEntries.length > 1;
-  const safeDeckIdx = Math.max(0, Math.min(deckEntries.length - 1, activeDeckIndex));
+  const deckTotal = Math.max(1, deckEntries.length);
+  const safeDeckIdx = Math.max(0, Math.min(deckTotal - 1, activeDeckIndex));
   const identity = resolveApprovalIdentity(approval.kind);
+  // 按 6072e9be6 恢复（LP-0455）：旧位置 assets/harness/features/approvals.js:312,320
+  const cardAriaLabel = `第 ${safeDeckIdx + 1} 项待处理请求，共 ${deckTotal} 项`;
+  const planFeedbackValue = planFeedbackDrafts[approval.id] ?? "";
+  const specialFooter = renderSpecialApprovalFooter({
+    approval,
+    locked,
+    readOnly,
+    backendOnline,
+    planFeedbackValue,
+    onPlanFeedbackChange: nextVal => setPlanFeedbackDrafts(prev => ({ ...prev, [approval.id]: nextVal })),
+    onRequestConfirm: setPendingConfirm,
+    onDecision,
+  });
 
   return (
     <section
       data-role="approval-dock-card"
       data-dock-layer="approval"
       data-approval-kind={approval.kind}
-      aria-label={identity.ariaLabel}
-      className="approval-card flex w-full min-w-0 flex-col overflow-hidden rounded-[20px] max-[760px]:rounded-[18px] border border-line bg-side px-3 py-2.5 max-[760px]:px-2.5 max-[760px]:py-[9px] text-fg"
+      aria-label={cardAriaLabel}
+      className="approval-card flex max-h-[min(360px,46dvh,var(--approval-available-height,46dvh))] w-full min-w-0 flex-col overflow-y-auto rounded-[20px] border border-line bg-side px-3 py-2.5 text-fg max-[760px]:max-h-[min(300px,44dvh,var(--approval-available-height,44dvh))] max-[760px]:rounded-[18px] max-[760px]:px-2.5 max-[760px]:py-[9px]"
     >
-      {/* 对齐 6072e9be6 approval-deck-render.js:394-425 & conversation.css:826,1460-1470：
-          审批卡顶部单行左侧展示精简类型图标+文字，右侧直接内联多请求 1/N 翻页控制与收起按钮，不再叠加独立多请求顶条 */}
-      <div className="approval-deck-top-row approval-deck-identity-row mb-1 flex min-w-0 items-center justify-between gap-2">
-        <div className="approval-identity flex min-w-0 items-center gap-[7px] text-[0.78571rem] leading-[20px] text-muted select-none [-webkit-user-select:none]">
-          <Icon name={identity.icon} size={14} className="shrink-0" />
-          <span className="truncate">{identity.label}</span>
-          {approval.riskLevel === "high" ? <span className="approval-risk-label shrink-0 font-semibold text-warning-text">较高风险</span> : null}
-          {!hasMultiDeck && totalApprovalCount > 1 ? <span className="shrink-0 tabular-nums">· 共 {totalApprovalCount} 项</span> : null}
-        </div>
+      <ApprovalCardHeaderRow
+        approval={approval}
+        identity={identity}
+        deckEntries={deckEntries}
+        safeDeckIdx={safeDeckIdx}
+        totalApprovalCount={totalApprovalCount}
+        onSelectDeckRequest={onSelectDeckRequest}
+        onCollapse={onCollapse}
+      />
 
-        <div className="approval-deck-controls ml-auto flex shrink-0 items-center gap-[2px] text-[0.78571rem] tabular-nums text-muted select-none [-webkit-user-select:none]">
-          {hasMultiDeck ? (
-            <>
-              <button
-                type="button"
-                aria-label="上一项待处理"
-                disabled={safeDeckIdx <= 0}
-                onClick={() => {
-                  const prev = deckEntries[safeDeckIdx - 1];
-                  if (prev) onSelectDeckRequest(prev.id);
-                }}
-                className="approval-deck-icon-btn elves-focus-ring inline-grid h-6 w-6 cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent text-muted hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-[0.32]"
-              >
-                <Icon name="chevronLeft" size={14} />
-              </button>
-              <span className="approval-deck-counter px-[3px] whitespace-nowrap">
-                {safeDeckIdx + 1}/{deckEntries.length}
-              </span>
-              <button
-                type="button"
-                aria-label="下一项待处理"
-                disabled={safeDeckIdx >= deckEntries.length - 1}
-                onClick={() => {
-                  const next = deckEntries[safeDeckIdx + 1];
-                  if (next) onSelectDeckRequest(next.id);
-                }}
-                className="approval-deck-icon-btn elves-focus-ring inline-grid h-6 w-6 cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent text-muted hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-[0.32]"
-              >
-                <Icon name="chevronRight" size={14} />
-              </button>
-              <span aria-hidden="true" className="approval-deck-sep mx-[3px] h-3 w-px bg-line" />
-            </>
-          ) : null}
+      <ApprovalCardBodyDetails approval={approval} />
 
-          <button
-            type="button"
-            aria-label="收起审批卡片"
-            onClick={onCollapse}
-            className="approval-deck-collapse-btn elves-focus-ring inline-grid h-[26px] w-[26px] max-[760px]:h-7 max-[760px]:w-7 shrink-0 cursor-pointer place-items-center rounded-[7px] border-0 bg-transparent text-muted hover:bg-hover hover:text-fg"
-          >
-            <Icon name="chevronDown" size={14} />
-          </button>
-        </div>
-      </div>
+      {specialFooter !== undefined ? (
+        specialFooter
+      ) : (
+        <ApprovalActionFooter
+          approval={approval}
+          locked={locked}
+          isMobile={isMobile}
+          mobileSheetOpen={mobileSheetOpen}
+          setMobileSheetOpen={setMobileSheetOpen}
+          splitMenuOpen={splitMenuOpen}
+          setSplitMenuOpen={setSplitMenuOpen}
+          splitMenuItems={splitMenuItems}
+          secondaryOptions={secondaryOptions}
+          decisionPlan={decisionPlan}
+          onDecision={onDecision}
+        />
+      )}
 
-      {/* T-D6 & 6072e9be6 conversation.css:1458-1459：审批标题 0.92857rem font-medium、说明 0.78571rem 且与标题重复时去重，正文与命令摘要保持可选复制（select-text） */}
-      <strong className="approval-title mb-1 block text-[0.92857rem] font-medium leading-[1.45] text-fg select-text">{approval.title}</strong>
-      {showDetailText ? (
-        isPlanApproval ? (
-          <div
-            data-role="approval-plan-markdown"
-            className="approval-plan-body mb-1.5 max-h-[min(240px,26dvh)] overflow-y-auto rounded-[8px] border border-line bg-bg px-3 py-1.5 text-[0.85714rem] leading-[1.7] text-fg select-text"
-          >
-            <MarkdownView text={detailText} />
+      {/* 按 6072e9be6 恢复（LP-0235）：旧位置 assets/harness/features/approval-state.js:320-342，等待期仅锁控件不显状态条，确实未知（confirming）才增加核对入口 */}
+      {approval.status === "confirming" ? (
+        onCheckBlockingStatus ? (
+          <div data-role="blocking-approval-status" className="remote-approval-reply-status mt-1.5 flex items-center gap-2">
+            <small className="muted text-[0.78571rem] text-muted select-text">正在确认操作结果。</small>
+            <Button
+              variant="text"
+              size="sm"
+              aria-label="重新读取原生待处理状态"
+              disabled={!backendOnline}
+              onClick={() =>
+                void Promise.resolve(onCheckBlockingStatus()).catch((err: unknown) =>
+                  showToast(err instanceof Error && err.message ? err.message : String(err || "核对状态失败"), { variant: "error" }),
+                )
+              }
+            >
+              核对状态
+            </Button>
           </div>
         ) : (
-          <p className="approval-reason mb-1.5 text-[0.78571rem] font-normal leading-[1.45] text-muted select-text">{detailText}</p>
+          <BlockingReplyStatusRow backendOnline={backendOnline} />
         )
       ) : null}
 
-      {approval.command ? (
-        <div className="approval-command-preview mb-1.5 min-w-0 overflow-hidden rounded-[8px] bg-code">
-          <pre
-            className={cn(
-              "approval-command-code m-0 overflow-auto p-2 font-mono text-[0.78571rem] leading-[1.6] text-fg select-text whitespace-pre-wrap break-words",
-              !commandExpanded && "max-h-[calc(4.8em+16px)] overflow-y-hidden",
-            )}
-          >
-            <code>{approval.command}</code>
-          </pre>
-          {approval.command.length > 120 || approval.command.includes("\n") ? (
-            <button
-              type="button"
-              aria-expanded={commandExpanded}
-              onClick={() => setCommandExpanded(prev => !prev)}
-              className="approval-command-toggle elves-focus-ring mr-1 mb-1 ml-auto block cursor-pointer border-0 bg-transparent px-2 py-1 text-[0.78571rem] text-muted select-none [-webkit-user-select:none] hover:text-fg"
-            >
-              {commandExpanded ? "收起" : "展开"}
-            </button>
-          ) : null}
-        </div>
+      {!readOnly && !backendOnline ? (
+        /* 按 6072e9be6 恢复（LP-0460）：旧位置 assets/harness/features/approvals.js:794 */
+        <small className="muted mt-1 block text-[0.78571rem] text-muted select-text">连接恢复后可以处理此请求。</small>
       ) : null}
 
-      {approval.parameters && approval.parameters.length > 0 ? (
-        <details className="approval-tool-details mb-1.5 rounded-[8px] border border-line bg-code px-2.5 py-1.5 text-[length:var(--control-font-size-sm,12px)]">
-          {/* T-D6：仅折叠标题 <summary> 禁选，展开的参数名称与取值正文保持 select-text 可复制 */}
-          <summary className="cursor-pointer select-none [-webkit-user-select:none] font-medium text-fg-secondary">查看工具参数</summary>
-          <div data-role="approval-tool-params" className="mt-1.5 flex flex-col gap-1.5 select-text">
-            {approval.parameters.map(param => (
-              <div key={param.name} className="flex flex-col gap-0.5">
-                <span className="text-[length:var(--menu-description-font-size,11px)] font-medium text-muted select-text">
-                  {param.displayName || param.name}
-                </span>
-                <pre className="m-0 max-h-28 overflow-auto rounded-[6px] bg-bg px-2 py-1 font-mono text-[length:var(--code-font-size,12px)] text-fg select-text">
-                  {formatEffortValueIfApplicable(param.name, param.value)}
-                </pre>
-              </div>
-            ))}
-          </div>
-        </details>
-      ) : null}
-
-      <ApprovalActionFooter
-        approval={approval}
-        kindLabel={identity.ariaLabel}
-        locked={locked}
-        isMobile={isMobile}
-        mobileSheetOpen={mobileSheetOpen}
-        setMobileSheetOpen={setMobileSheetOpen}
-        splitMenuItems={splitMenuItems}
-        decisionPlan={decisionPlan}
-        onDecision={onDecision}
-      />
+      <ApprovalPendingConfirmDialog pendingConfirm={pendingConfirm} onClear={() => setPendingConfirm(null)} />
     </section>
   );
 }
@@ -580,9 +593,13 @@ export function ApprovalDock({
   onSubmitQuestion,
   onSkipQuestion,
   onCancelQuestion,
+  onCheckAsyncReceipt,
+  onUnlockAsyncReceipt,
   onSubmitElicitation,
+  onCheckBlockingStatus,
   isMobileViewport,
   readOnly = false,
+  backendOnline = true,
   className,
 }: ApprovalDockProps) {
   const reducedMotion = useThemeStore(state => state.reducedMotion);
@@ -627,14 +644,16 @@ export function ApprovalDock({
   const questionProgress = activeQuestionId ? questionProgressMap[activeQuestionId] : undefined;
   const questionTotal = questionProgress?.total ?? resolved.activeQuestion?.questions.length ?? 0;
   const questionAnswered = questionProgress?.answered ?? 0;
-  const questionCapsuleBadge =
-    questionTotal > 1
-      ? `已答 ${questionAnswered}/${questionTotal}`
-      : resolved.deck.length > 1
-        ? `${resolved.activeIndex + 1}/${resolved.deck.length}`
-        : questionTotal === 1
-          ? `已答 ${questionAnswered}/1`
-          : "待回答";
+  const collapsedSummary = summarizeCollapsedDockPill({
+    layer: resolved.layer,
+    activeQuestion: resolved.activeQuestion,
+    activeElicitation: resolved.activeElicitation,
+    activeApproval: resolved.activeApproval,
+    questionAnswered,
+    questionTotal,
+    activeIndex: resolved.activeIndex,
+    deckLength: resolved.deck.length,
+  });
 
   return (
     <div
@@ -648,24 +667,11 @@ export function ApprovalDock({
         <CollapsedDockCapsule
           mode={mode}
           layer={resolved.layer}
-          title={
-            resolved.layer === "question"
-              ? resolveQuestionFieldPrompt(resolved.activeQuestion?.questions[0]) || resolved.activeQuestion?.title || "需要你回答"
-              : resolved.layer === "elicitation"
-                ? resolved.activeElicitation?.title || "工具请求补充信息"
-                : resolved.activeApproval?.title || "等待审批确认"
-          }
-          metaBadge={
-            resolved.layer === "question"
-              ? questionCapsuleBadge
-              : resolved.layer === "elicitation"
-                ? resolved.deck.length > 1
-                  ? `${resolved.activeIndex + 1}/${resolved.deck.length}`
-                  : "待填写"
-                : resolved.deck.length > 1
-                  ? `${resolved.activeIndex + 1}/${resolved.deck.length}`
-                  : "待审批"
-          }
+          prefix={collapsedSummary.prefix}
+          ariaPrefix={collapsedSummary.ariaPrefix}
+          title={collapsedSummary.title}
+          countBadge={collapsedSummary.countBadge}
+          metaBadge={collapsedSummary.metaBadge}
           backgroundApprovalCount={resolved.backgroundApprovalCount}
           onExpand={() => onModeChange("card")}
         />
@@ -683,9 +689,12 @@ export function ApprovalDock({
           onSubmit={onSubmitQuestion}
           onSkip={onSkipQuestion}
           onCancel={onCancelQuestion}
+          onCheckAsyncReceipt={onCheckAsyncReceipt}
+          onUnlockAsyncReceipt={onUnlockAsyncReceipt}
           onProgressChange={handleQuestionProgressChange}
           isMobile={isMobile}
           readOnly={readOnly}
+          backendOnline={backendOnline}
           reducedMotion={reducedMotion}
         />
       ) : resolved.layer === "elicitation" && resolved.activeElicitation ? (
@@ -702,6 +711,7 @@ export function ApprovalDock({
           onSubmit={onSubmitElicitation}
           isMobile={isMobile}
           readOnly={readOnly}
+          backendOnline={backendOnline}
         />
       ) : resolved.layer === "approval" && resolved.activeApproval ? (
         <ApprovalActionCard
@@ -712,8 +722,10 @@ export function ApprovalDock({
           totalApprovalCount={approvals.length}
           onCollapse={() => onModeChange("manual-collapse")}
           onDecision={onApproveDecision}
+          onCheckBlockingStatus={onCheckBlockingStatus}
           isMobile={isMobile}
           readOnly={readOnly}
+          backendOnline={backendOnline}
         />
       ) : null}
     </div>

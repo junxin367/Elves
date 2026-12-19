@@ -5,11 +5,21 @@
 // 3. 完整保留 6072e9be6 交互：原始代码复制、图片/Mermaid 右键菜单（@elves/ui ContextMenu）、Mermaid 放大预览（@elves/ui Dialog）与源码切换、
 //    本地文件链接预热与打开、大 Markdown 文件预览（OPT-029 fileDocument:true）分段解析与按视口挂载。
 
-import { ContextMenu, type ContextMenuItem, type ContextMenuPoint, Icon, type IconName, copyImage } from "@elves/ui";
+import { ContextMenu, type ContextMenuItem, type ContextMenuPoint, Icon, type IconName } from "@elves/ui";
 import { memo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { computeFileMentionDisplayMap } from "../../../../../assets/harness/features/composer/file-mentions.js";
+import { quoteIconName, quotePreviewText } from "../../../../../assets/harness/features/quotes/model.js";
+import {
+  commandSkillBackendFromPath,
+  isCommandSkillPath,
+  isOpenableSkillPath,
+  normalizeSkillFilePath,
+  skillVisibleName,
+} from "../../../../../assets/harness/skill-path.js";
+import { notice as protocolNotice } from "../../protocol/ui/host-hooks";
 import { WorkerDocument } from "../../workers/document/WorkerDocument";
 import { type ComputeTarget, workerRuntime } from "../../workers/runtime/workerRuntime";
-import { SharedImageLightbox, SharedVideoLightbox } from "../../workspace/media";
+import { SharedImageLightbox, SharedVideoLightbox, useImageContextMenu } from "../../workspace/media";
 import {
   type ShikiCodeHighlightState,
   type ShikiTokenizedLine,
@@ -19,21 +29,38 @@ import {
   normalizeShikiLanguage,
 } from "../highlight/index";
 import "../highlight/highlight.css";
-import { type RemoteImageAssetLike, type RemoteVideoAssetLike, remoteVideoPattern } from "./attachments";
+import { type RemoteImageAssetLike, type RemoteVideoAssetLike, remoteImagePattern, remoteVideoPattern } from "./attachments";
 import { DEFAULT_FRAME_BUDGET_MS, FrameBudgetScheduler } from "./frameScheduler";
 import { createIncrementalMarkdownEngine } from "./incrementalEngine";
 import {
+  type DeferredLocalFileMenuHost,
+  type ImplicitFileRefProberLike,
   type LocalFileMenuOption,
   type LocalFileReferenceBindOptions,
   bindLocalFileReferences,
+  createImplicitFileRefResolveOptions,
+  createLongPressPointerController,
+  getDeferredLocalFileMenuDriver,
   prepareMessageImage,
   releaseMermaidBlocks,
   renderMermaidBlocks,
+  resolvePendingFileReferencesInRoot,
   settleMessageImage,
+  withStableMessageLayout,
 } from "./markdown";
 import "./markdown.css";
 import type { ImplicitFileVerdict, InlineQuoteInputLike, SkillDescriptorLike } from "./markdownRenderer";
-import { COMPACT_MEDIA_MENU_MIN_WIDTH, type CopyImageResult, type MediaPreviewTarget, resolveImagePreviewTarget } from "./mediaActions";
+import {
+  COMPACT_MEDIA_MENU_MIN_WIDTH,
+  type CopyImageResult,
+  type ImageWithRecovery,
+  type MediaPreviewTarget,
+  formatVideoPreviewAriaLabel,
+  loadAttachmentThumbnail,
+  loadVideoPoster,
+  mountMermaidBlockWithRoot,
+  resolveImagePreviewTarget,
+} from "./mediaActions";
 import type {
   CodeLineBucket,
   CodeMarkdownBlock,
@@ -61,6 +88,10 @@ export interface MarkdownVideoPreviewTarget {
   readonly title: string;
 }
 
+export type MediaPreviewTargetWithTrigger = MediaPreviewTarget & {
+  readonly trigger?: HTMLElement | null;
+};
+
 export interface MarkdownLocalFileContextTarget {
   readonly path: string;
   readonly line: number | null;
@@ -74,8 +105,11 @@ export interface MarkdownViewProps {
   readonly className?: string;
   readonly onCopyCode?: (code: string, language: string) => void;
   readonly onOpenFileLink?: (path: string, line?: number | null) => void;
+  readonly onOpenSkillFile?: (path: string) => void | Promise<void>;
+  readonly onActivateInlineQuote?: (quote: InlineQuoteInputLike) => void | Promise<void>;
+  readonly onNotice?: (message: string, isError?: boolean) => void;
   readonly onOpenBrowser?: (path: string, line?: number | null) => void;
-  readonly getFileMenuOptions?: (path: string, line: number | null) => readonly LocalFileMenuOption[];
+  readonly getFileMenuOptions?: (path: string, line: number | null, trigger?: HTMLAnchorElement | null) => readonly LocalFileMenuOption[];
   readonly openFileContextMenu?: LocalFileReferenceBindOptions["openContextMenu"];
   readonly onLocalFileContextMenu?: (event: MouseEvent, target: MarkdownLocalFileContextTarget) => void;
   readonly prefetchFileContextMenu?: (path: string) => void | Promise<void>;
@@ -85,6 +119,20 @@ export interface MarkdownViewProps {
   readonly onPreviewMedia?: (target: MediaPreviewTarget) => void;
   readonly onPreviewVideo?: (target: MarkdownVideoPreviewTarget) => void;
   readonly onCopyImageStatus?: (result: CopyImageResult) => void;
+  /** 按 6072e9be6 恢复（LP-0610）：直接接收 localFileMenuController 的路径存在性探活器（含 workspacePathsExist 能力门控） */
+  readonly implicitFileRefProber?: ImplicitFileRefProberLike;
+  /** 按 6072e9be6 恢复（LP-0622）：正文图片失败重试占位点击触发单轮异步重读，支持会话归属守卫与 mediaReadVersion 推进自动重载 */
+  readonly onRetryMedia?: (
+    source: string,
+    alt: string,
+  ) =>
+    | void
+    | boolean
+    | { readonly url?: string; readonly mime?: string }
+    | null
+    | Promise<boolean | { readonly url?: string; readonly mime?: string } | null | void>;
+  readonly retryOwnerKey?: string;
+  readonly mediaReadVersion?: number;
   readonly userMessage?: boolean;
   readonly fileDocument?: boolean;
   readonly documentTarget?: ComputeTarget;
@@ -98,7 +146,15 @@ export interface MarkdownViewProps {
   readonly remoteVideos?: readonly RemoteVideoAssetLike[];
   readonly inlineQuotes?: readonly InlineQuoteInputLike[];
   readonly verifyImplicitFileRefs?: boolean;
-  readonly resolveImplicitFileRef?: (path: string) => ImplicitFileVerdict;
+  readonly resolveImplicitFileRef?: (path: string, options?: { readonly includeDirectories?: boolean }) => ImplicitFileVerdict;
+  /** 按 6072e9be6 恢复（LP-0303）：批量校验工作区路径存在性并原位升级待定隐式文件引用节点 */
+  readonly probeImplicitFileRefs?: (
+    paths: readonly string[],
+    options?: { readonly includeKinds?: boolean },
+  ) => Promise<Map<string, ImplicitFileVerdict> | null>;
+  readonly implicitFileRefOwnerKey?: string | null;
+  readonly isImplicitFileRefOwnerReady?: () => boolean;
+  readonly ownsImplicitFileRefOwner?: (ownerKey: string | null) => boolean;
   readonly allowHttpImages?: boolean;
   readonly registeredImages?: ReadonlyMap<string, string>;
   readonly frameBudgetMs?: number;
@@ -106,29 +162,79 @@ export interface MarkdownViewProps {
 }
 
 interface ActiveContextMenuState {
+  readonly sessionId: number;
+  readonly trigger: HTMLElement | null;
   readonly open: boolean;
   readonly anchorPoint: ContextMenuPoint;
   readonly items: readonly ContextMenuItem[];
   readonly ariaLabel: string;
   readonly minWidth: number;
+  readonly keyboardTriggered: boolean;
 }
 
-interface MarkdownInteractionCallbacks {
+type MarkdownSharedCallbackProps = Pick<
+  MarkdownViewProps,
+  | "onCopyCode"
+  | "onOpenFileLink"
+  | "onOpenSkillFile"
+  | "onActivateInlineQuote"
+  | "onNotice"
+  | "inlineQuotes"
+  | "onOpenBrowser"
+  | "getFileMenuOptions"
+  | "openFileContextMenu"
+  | "onLocalFileContextMenu"
+  | "prefetchFileContextMenu"
+  | "resolveImplicitFileRef"
+  | "probeImplicitFileRefs"
+  | "implicitFileRefOwnerKey"
+  | "isImplicitFileRefOwnerReady"
+  | "ownsImplicitFileRefOwner"
+  | "renderMermaidBlock"
+  | "onMermaidModeToggle"
+  | "implicitFileRefProber"
+  | "onRetryMedia"
+  | "retryOwnerKey"
+  | "mediaReadVersion"
+>;
+
+interface MarkdownInteractionCallbacks extends MarkdownSharedCallbackProps {
   readonly fileDocument: boolean;
+  readonly documentVisible: boolean;
+  readonly documentVisibleRef: React.RefObject<boolean>;
   readonly frameBudgetMs: number;
-  readonly onCopyCode?: (code: string, language: string) => void;
-  readonly onOpenFileLink?: (path: string, line?: number | null) => void;
-  readonly onOpenBrowser?: (path: string, line?: number | null) => void;
-  readonly getFileMenuOptions?: (path: string, line: number | null) => readonly LocalFileMenuOption[];
-  readonly openFileContextMenu?: LocalFileReferenceBindOptions["openContextMenu"];
-  readonly onLocalFileContextMenu?: (event: MouseEvent, target: MarkdownLocalFileContextTarget) => void;
-  readonly prefetchFileContextMenu?: (path: string) => void | Promise<void>;
-  readonly renderMermaidBlock?: (props: MermaidBlockRenderProps) => ReactNode;
-  readonly onMermaidModeToggle?: () => void;
-  readonly openManagedContextMenu: (anchor: ContextMenuPoint, items: readonly ContextMenuItem[], ariaLabel: string, minWidth?: number) => () => void;
-  readonly openMediaPreview: (target: MediaPreviewTarget) => void;
+  readonly verifyImplicitFileRefs: boolean;
+  readonly openManagedContextMenu: (
+    anchor: ContextMenuPoint,
+    items: readonly ContextMenuItem[],
+    ariaLabel: string,
+    minWidth?: number,
+    trigger?: HTMLElement | null,
+    keyboardTriggered?: boolean,
+  ) => () => void;
+  readonly deferredFileMenuHost: DeferredLocalFileMenuHost;
+  readonly openMediaPreview: (target: MediaPreviewTargetWithTrigger) => void;
   readonly openVideoPreview: (target: MarkdownVideoPreviewTarget) => void;
-  readonly onCopyImage: (imageOrGetter: HTMLImageElement | (() => HTMLImageElement | null)) => void;
+  readonly openImageContextMenu: (event: MouseEvent, targetOrGetter: HTMLImageElement | (() => HTMLImageElement | null), fallbackEl?: Element | null) => void;
+  readonly latestRef?: React.RefObject<MarkdownInteractionCallbacks | null>;
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0622）：旧位置 assets/harness/features/messages/media.js:213-217。
+ * 仅主鼠标左键且无 Ctrl/Meta/Shift/Alt 修饰键时拦截图片链接打开缩放灯箱，其余修饰键点击放行浏览器默认行为。
+ */
+export function shouldOpenMarkdownImagePreviewClick(event: {
+  readonly defaultPrevented?: boolean;
+  readonly button?: number;
+  readonly metaKey?: boolean;
+  readonly ctrlKey?: boolean;
+  readonly shiftKey?: boolean;
+  readonly altKey?: boolean;
+}): boolean {
+  if (event.defaultPrevented) return false;
+  if (event.button !== undefined && event.button !== 0) return false;
+  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return false;
+  return true;
 }
 
 function toMenuIconNode(iconName: string | undefined): ReactNode {
@@ -193,18 +299,34 @@ function resolveAnchorPointFromElement(element: Element | null, position: { x: n
   return { x: 16, y: 16 };
 }
 
+// 按 6072e9be6 恢复（LP-0152 / LP-0754）：旧位置 assets/harness/markdown.js:1131-1166；
+// 通过动态回调引用确保首次缓存绑定后补齐会话上下文、浏览器回调或异步能力驱动时，已绑定链接始终执行最新菜单回调。
 function createLocalFileBindOptions(callbacks: MarkdownInteractionCallbacks): LocalFileReferenceBindOptions {
+  const current = () => callbacks.latestRef?.current ?? callbacks;
+  const resolveDeferredDriver = () => {
+    const cur = current();
+    return !cur.openFileContextMenu ? getDeferredLocalFileMenuDriver(cur.getFileMenuOptions) : null;
+  };
+  const hasContextMenu = () => Boolean(current().openFileContextMenu || resolveDeferredDriver());
   return {
-    openFile: callbacks.onOpenFileLink ? (path, line) => callbacks.onOpenFileLink?.(path, line) : undefined,
-    openBrowser: callbacks.onOpenBrowser ? (path, line) => callbacks.onOpenBrowser?.(path, line) : undefined,
-    getMenuOptions: callbacks.getFileMenuOptions,
-    openContextMenu: callbacks.openFileContextMenu,
-    prefetchContextMenu: callbacks.prefetchFileContextMenu,
-    allowFilename: callbacks.fileDocument,
+    openFile: current().onOpenFileLink ? (path, line) => current().onOpenFileLink?.(path, line) : undefined,
+    openBrowser: current().onOpenBrowser ? (path, line) => current().onOpenBrowser?.(path, line) : undefined,
+    getMenuOptions: current().getFileMenuOptions ? (path, line, trigger) => current().getFileMenuOptions?.(path, line, trigger) ?? [] : undefined,
+    openContextMenu: hasContextMenu()
+      ? (link, path, line, position, onOpened) => {
+          const cur = current();
+          if (cur.openFileContextMenu) return cur.openFileContextMenu(link, path, line, position, onOpened);
+          const driver = getDeferredLocalFileMenuDriver(cur.getFileMenuOptions);
+          return driver ? driver(link, path, line, position, cur.deferredFileMenuHost, onOpened) : undefined;
+        }
+      : undefined,
+    prefetchContextMenu: current().prefetchFileContextMenu ? path => current().prefetchFileContextMenu?.(path) : undefined,
+    allowFilename: current().fileDocument,
     openPopupMenu: (link, options, position) => {
+      const cur = current();
       const point = resolveAnchorPointFromElement(link, position);
       const items: ContextMenuItem[] = options.map(mapLocalFileOptionToContextItem);
-      return callbacks.openManagedContextMenu(point, items, "文件引用操作", COMPACT_MEDIA_MENU_MIN_WIDTH);
+      return cur.openManagedContextMenu(point, items, "文件引用操作", COMPACT_MEDIA_MENU_MIN_WIDTH, link, position === null);
     },
   };
 }
@@ -280,6 +402,48 @@ function flattenBucketsLines(buckets: readonly CodeLineBucket[]): string[] {
  * - 仅在语言非空且 Shiki 支持时按需加载语法并按每行 grammarState 增量续高亮（单帧 2ms 预算 + rAF）；
  * - 仅重绘发生变更或刚补色的分桶 <span>，流式输出几乎只更新 tail <span>，完好保护前序选区与横向滚动。
  */
+function useFrameBudgetScheduler(frameBudgetMs: number): React.RefObject<FrameBudgetScheduler | null> {
+  const schedulerRef = useRef<FrameBudgetScheduler | null>(null);
+  useEffect(() => {
+    const scheduler = new FrameBudgetScheduler({ frameBudgetMs });
+    schedulerRef.current = scheduler;
+    return () => {
+      scheduler.cancel();
+      if (schedulerRef.current === scheduler) schedulerRef.current = null;
+    };
+  }, [frameBudgetMs]);
+  return schedulerRef;
+}
+
+function resolveImplicitFileRefsInElement(
+  el: HTMLElement,
+  callbacks: MarkdownInteractionCallbacks,
+  bindOptions: LocalFileReferenceBindOptions,
+  isDisposed: () => boolean,
+  extra?: { readonly onSettled?: () => void },
+): void {
+  if (
+    callbacks.fileDocument ||
+    !(callbacks.implicitFileRefProber || (callbacks.verifyImplicitFileRefs && (callbacks.probeImplicitFileRefs || callbacks.resolveImplicitFileRef)))
+  ) {
+    return;
+  }
+  void resolvePendingFileReferencesInRoot(
+    el,
+    createImplicitFileRefResolveOptions(
+      callbacks.implicitFileRefProber ?? {
+        canVerifyPaths: () => callbacks.verifyImplicitFileRefs,
+        isOwnerReady: callbacks.isImplicitFileRefOwnerReady,
+        getOwnerKey: () => callbacks.implicitFileRefOwnerKey ?? null,
+        ownsKey: callbacks.ownsImplicitFileRefOwner,
+        peekPathExists: callbacks.resolveImplicitFileRef,
+        probePaths: callbacks.probeImplicitFileRefs,
+      },
+      { bindOptions, isDisposed, ...(extra?.onSettled ? { onSettled: extra.onSettled } : {}) },
+    ),
+  );
+}
+
 let highlightSequence = 0;
 
 const CodePreBucketsView = memo(function CodePreBucketsView({ block, frameBudgetMs }: { readonly block: CodeMarkdownBlock; readonly frameBudgetMs: number }) {
@@ -294,7 +458,7 @@ const CodePreBucketsView = memo(function CodePreBucketsView({ block, frameBudget
   const tailSpanRef = useRef<HTMLSpanElement | null>(null);
 
   const hlStateRef = useRef<ShikiCodeHighlightState | null>(null);
-  const schedulerRef = useRef<FrameBudgetScheduler | null>(null);
+  const schedulerRef = useFrameBudgetScheduler(frameBudgetMs);
   const majorRenderKeyRef = useRef<{ buckets: readonly CodeLineBucket[] | null; hlCovered: number }>({ buckets: null, hlCovered: -1 });
   const minorRenderKeyRef = useRef<{ buckets: readonly CodeLineBucket[] | null; hasMajor: boolean; hlCovered: number }>({
     buckets: null,
@@ -312,15 +476,6 @@ const CodePreBucketsView = memo(function CodePreBucketsView({ block, frameBudget
     hasPrev: false,
     hlCovered: -1,
   });
-
-  useEffect(() => {
-    const scheduler = new FrameBudgetScheduler({ frameBudgetMs });
-    schedulerRef.current = scheduler;
-    return () => {
-      scheduler.cancel();
-      if (schedulerRef.current === scheduler) schedulerRef.current = null;
-    };
-  }, [frameBudgetMs]);
 
   // 语言按需动态 import()：仅对写了语言且 Shiki 支持的代码块触发，无代码块或不支持语言时零下载。
   useEffect(() => {
@@ -476,6 +631,10 @@ const CodeBlockView = memo(function CodeBlockView({
   readonly callbacks: MarkdownInteractionCallbacks;
 }) {
   const blockRef = useRef<HTMLDivElement | null>(null);
+  const latestCallbacksRef = useRef(callbacks);
+  latestCallbacksRef.current = callbacks;
+  const hasCustomMermaidRenderer = Boolean(callbacks.renderMermaidBlock);
+  const fileDocument = callbacks.fileDocument;
 
   const handleCopy = useCallback(() => {
     const codeText = block.codeText;
@@ -486,56 +645,129 @@ const CodeBlockView = memo(function CodeBlockView({
     }
   }, [block.codeText, block.rawLanguage, callbacks]);
 
-  // 闭合的 Mermaid 块走迁移后的 renderMermaidBlocks（按需动态加载 /vendor/mermaid.esm.js，支持源码切换与放大预览）
+  // 按 6072e9be6 恢复（LP-0342）：闭合的 Mermaid 块按各自滚动容器（消息区/文件预览区）独立复用 IntersectionObserver，
+  // 监听 data-theme / prefers-color-scheme 自动重绘，文件预览使用自身滚动区布局事务（withStableMessageLayout）。
+  // 通过 latestCallbacksRef 读取回调而非依赖整个 callbacks 对象，避免父组件重渲染（如视口切换触发 ResizeObserver 更新 gutter 或开关灯箱）
+  // 反复销毁并重建 Mermaid 监听而中途取消手机端触屏长按计时器（LP-0753）。
   useEffect(() => {
     const el = blockRef.current;
-    if (!el || !block.isMermaid || callbacks.renderMermaidBlock) return;
+    if (!el || !block.isMermaid || hasCustomMermaidRenderer) return;
 
-    const handleMermaidPreview = (_trigger: HTMLElement, image: HTMLImageElement) => {
+    const getLatestCallbacks = () => latestCallbacksRef.current.latestRef?.current ?? latestCallbacksRef.current;
+
+    // 按 6072e9be6 恢复（LP-0753）：旧位置 assets/harness/markdown-renderer.js:1271-1294
+    // 用户要求会话中的 flowchart 渲染图支持点击放大查看，并与图片、视频查看共用同一个媒体预览容器（#image-preview-dialog）；
+    // 使用原生 button 包裹 img 提供键盘访问、焦点归还与右键/长按复制，主题换图时仅替换内部 img 保持触发器稳定。（LP-0753 按 6072e9be6 恢复）
+    const handleMermaidPreview = (trigger: HTMLElement, image: HTMLImageElement) => {
       const target = resolveImagePreviewTarget(image, "mermaid");
-      if (target) callbacks.openMediaPreview(target);
+      if (target) getLatestCallbacks().openMediaPreview({ ...target, trigger });
+    };
+
+    const getCurrentDiagramImgFrom = (trigger: Element | null) => () =>
+      trigger?.querySelector<HTMLImageElement>("img.mermaid-diagram") ?? el.querySelector<HTMLImageElement>("img.mermaid-diagram");
+
+    // 按 6072e9be6 恢复（LP-0753）：手机/触屏端长按 .mermaid-diagram-trigger 弹出「复制图片」菜单并抑制紧随合成 click 防止误开灯箱。
+    const longPress = createLongPressPointerController<PointerEvent>({
+      canTrigger: event =>
+        (event.pointerType === "touch" || event.pointerType === "pen") &&
+        event.isPrimary !== false &&
+        event.button === 0 &&
+        Boolean((event.target instanceof Element ? event.target : null)?.closest(".mermaid-diagram-trigger, .mermaid-diagram")),
+      canOpen: () => Boolean(el.isConnected && el.classList.contains("mermaid-ready")),
+      suppressClickOnCancel: true,
+      onSuppressClick: untilMs => {
+        el.dataset.mermaidClickSuppressedUntil = String(untilMs);
+      },
+      onClearSuppressClick: () => {
+        delete el.dataset.mermaidClickSuppressedUntil;
+      },
+      onLongPress: ({ x, y, event }) => {
+        const targetEl = event.target instanceof Element ? event.target : null;
+        const trigger = targetEl?.closest(".mermaid-diagram-trigger") ?? el.querySelector(".mermaid-diagram-trigger");
+        if (!trigger) return;
+        const syntheticEvent = {
+          clientX: x,
+          clientY: y,
+          button: 0,
+          pointerType: event.pointerType || "touch",
+          pointerId: event.pointerId,
+          target: trigger,
+          currentTarget: trigger,
+          preventDefault: () => event.preventDefault?.(),
+          stopPropagation: () => event.stopPropagation?.(),
+        } as unknown as MouseEvent;
+        getLatestCallbacks().openImageContextMenu(syntheticEvent, getCurrentDiagramImgFrom(trigger), trigger);
+      },
+    });
+
+    const handleSuppressedClick = (event: MouseEvent) => {
+      const suppressedUntil = Number(el.dataset.mermaidClickSuppressedUntil) || 0;
+      if (suppressedUntil > Date.now()) {
+        delete el.dataset.mermaidClickSuppressedUntil;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
     };
 
     const handleContextMenu = (event: MouseEvent) => {
       const targetEl = event.target instanceof Element ? event.target : null;
       const trigger = targetEl?.closest(".mermaid-diagram-trigger, .mermaid-diagram");
       if (!trigger) return;
-      event.preventDefault();
-      event.stopPropagation();
-      const point = { x: event.clientX, y: event.clientY };
-      // 用户要求三处图片展示都能复制原图；方案 B 紧凑自适应宽度统一下限 112px，消除 4 字文案右侧空白。
-      // 允许 image 传入函数，支持 Mermaid 主题切换替换内部 <img> 后仍准确复制当前最新图表。
-      const getCurrentDiagramImg = () => el.querySelector<HTMLImageElement>("img.mermaid-diagram");
-      callbacks.openManagedContextMenu(
-        point,
-        [
-          {
-            id: "copyImage",
-            label: "复制图片",
-            icon: <Icon name="copy" size={14} />,
-            onSelect: () => callbacks.onCopyImage(getCurrentDiagramImg),
-          },
-        ],
-        "Mermaid 图表操作",
-        COMPACT_MEDIA_MENU_MIN_WIDTH,
-      );
+      const alreadyOpened = longPress.wasRecentlyOpened();
+      longPress.cancel(true);
+      if (alreadyOpened) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+      // 用户要求三处图片展示都能复制原图；方案 B 紧凑自适应宽度统一下限 112px，消除 4 字文案右侧空白。（LP-0814 按 6072e9be6 恢复）
+      // 允许 image 传入函数，支持 Mermaid 主题切换替换内部 <img> 后仍准确复制当前最新图表。（LP-0814 按 6072e9be6 恢复）
+      getLatestCallbacks().openImageContextMenu(event, getCurrentDiagramImgFrom(trigger), trigger);
     };
 
-    const handleMermaidLayout = (change: () => void, options?: { allowShrinkAbsorb?: boolean }) => {
+    el.addEventListener("pointerdown", longPress.handlePointerDown);
+    el.addEventListener("pointermove", longPress.handlePointerMove);
+    el.addEventListener("pointerup", longPress.handlePointerUp);
+    el.addEventListener("pointercancel", longPress.handlePointerCancel);
+    el.addEventListener("click", handleSuppressedClick, true);
+    el.addEventListener("contextmenu", handleContextMenu);
+    const handleMermaidLayout = (
+      baseWithLayout: ((change: () => void, options?: { allowShrinkAbsorb?: boolean }) => void) | undefined,
+      change: () => void,
+      options?: { allowShrinkAbsorb?: boolean },
+    ) => {
       if (options?.allowShrinkAbsorb === false) {
+        const callbacks = getLatestCallbacks();
         callbacks.onMermaidModeToggle?.();
+      }
+      if (baseWithLayout) {
+        baseWithLayout(change, options);
+        return;
       }
       change();
     };
-
-    el.addEventListener("contextmenu", handleContextMenu);
-    renderMermaidBlocks(el, undefined, handleMermaidLayout, handleMermaidPreview);
+    const unmountMermaid = mountMermaidBlockWithRoot({
+      blockEl: el,
+      fileDocument,
+      isVisible: () => getLatestCallbacks().documentVisibleRef.current,
+      renderMermaidBlocks: (node, onRender, withLayout, onPreview) =>
+        renderMermaidBlocks(node, onRender, (change, options) => handleMermaidLayout(withLayout, change, options), onPreview),
+      releaseMermaidBlocks,
+      withStableLayout: withStableMessageLayout,
+      onPreview: handleMermaidPreview,
+    });
 
     return () => {
+      longPress.cancel(false);
+      el.removeEventListener("pointerdown", longPress.handlePointerDown);
+      el.removeEventListener("pointermove", longPress.handlePointerMove);
+      el.removeEventListener("pointerup", longPress.handlePointerUp);
+      el.removeEventListener("pointercancel", longPress.handlePointerCancel);
+      el.removeEventListener("click", handleSuppressedClick, true);
       el.removeEventListener("contextmenu", handleContextMenu);
-      releaseMermaidBlocks(el);
+      unmountMermaid();
     };
-  }, [block.codeText, block.isMermaid, callbacks]);
+  }, [block.codeText, block.isMermaid, fileDocument, hasCustomMermaidRenderer]);
 
   const langAttr = block.safeDataCodeLang || undefined;
 
@@ -596,7 +828,13 @@ const TableBlockView = memo(function TableBlockView({
   useEffect(() => {
     const el = rootRef.current;
     if (!el) return;
-    bindLocalFileReferences(el, createLocalFileBindOptions(callbacks));
+    let disposed = false;
+    const bindOptions = createLocalFileBindOptions(callbacks);
+    bindLocalFileReferences(el, bindOptions);
+    resolveImplicitFileRefsInElement(el, callbacks, bindOptions, () => disposed);
+    return () => {
+      disposed = true;
+    };
   }, [block.committedRows.length, block.activeRow?.raw, callbacks]);
 
   const hasBody = block.committedRows.length > 0 || block.activeRow !== null;
@@ -619,6 +857,293 @@ const TableBlockView = memo(function TableBlockView({
   );
 });
 
+// 按 6072e9be6 恢复（LP-0623）：旧位置 assets/harness/features/messages/media.js:615-772；
+// 为已发送用户消息正文内的行内文件提及（@path）、行内短引用芯片与有效 Skill 胶囊提供图标、消歧前缀、无障碍属性与 6px/划词选区防误触交互。
+const INLINE_CHIP_SVG_PATHS: Readonly<Record<string, string>> = {
+  document: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8"/><path d="M8 17h5"/>',
+  folderClosed: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+  code: '<path d="m16 18 6-6-6-6"/><path d="m8 6-6 6 6 6"/>',
+  quote:
+    '<path d="M16 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/><path d="M5 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/>',
+  skill: '<path d="M12 3 4 7.5 12 12l8-4.5Z"/><path d="M4 12l8 4.5 8-4.5"/><path d="M4 16.5 12 21l8-4.5"/>',
+};
+
+const INLINE_CHIP_SVG_ATTRS: ReadonlyArray<readonly [string, string]> = [
+  ["viewBox", "0 0 24 24"],
+  ["width", "14"],
+  ["height", "14"],
+  ["fill", "none"],
+  ["stroke", "currentColor"],
+  ["stroke-width", "1.8"],
+  ["stroke-linecap", "round"],
+  ["stroke-linejoin", "round"],
+  ["aria-hidden", "true"],
+];
+
+function createInlineChipSvgIcon(iconKey: string, className: string, dataAttr: readonly [string, string]): HTMLElement {
+  const pathMarkup = INLINE_CHIP_SVG_PATHS[iconKey] ?? INLINE_CHIP_SVG_PATHS.quote!;
+  const svg =
+    typeof document.createElementNS === "function"
+      ? (document.createElementNS("http://www.w3.org/2000/svg", "svg") as unknown as HTMLElement)
+      : document.createElement("span");
+  svg.className = className;
+  svg.setAttribute("class", className);
+  for (const [attr, value] of INLINE_CHIP_SVG_ATTRS) {
+    svg.setAttribute(attr, value);
+  }
+  if (svg.dataset) {
+    svg.dataset[dataAttr[0]] = dataAttr[1];
+  }
+  if ("innerHTML" in svg) {
+    try {
+      (svg as HTMLElement).innerHTML = pathMarkup;
+    } catch {
+      // 轻 DOM 测试夹具可能无 innerHTML setter
+    }
+  }
+  return svg;
+}
+
+// 为可点击行内标签绑定指针按下与 6px 位移/非折叠选区守卫，避免划词复制气泡文本时误触点击动作。（LP-0623 按 6072e9be6 恢复）
+export function bindGuardedClick(
+  el: Pick<HTMLElement, "addEventListener"> & { readonly removeEventListener?: HTMLElement["removeEventListener"] },
+  onActivate: (event: MouseEvent) => void | Promise<void>,
+): () => void {
+  let pointerDown: { readonly x: number; readonly y: number } | null = null;
+  const handlePointerDown = (event: Event) => {
+    const pe = event as PointerEvent;
+    if (pe.isPrimary === false || pe.button !== 0) return;
+    pointerDown = { x: pe.clientX, y: pe.clientY };
+  };
+  const handleClick = (event: Event) => {
+    const me = event as MouseEvent;
+    if (me.button > 0) return;
+    const down = pointerDown;
+    pointerDown = null;
+    if (down && Math.hypot(me.clientX - down.x, me.clientY - down.y) > 6) return;
+    const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
+    if (sel && !sel.isCollapsed) return;
+    me.preventDefault();
+    me.stopPropagation();
+    void onActivate(me);
+  };
+  el.addEventListener("pointerdown", handlePointerDown);
+  el.addEventListener("click", handleClick);
+  return () => {
+    el.removeEventListener?.("pointerdown", handlePointerDown);
+    el.removeEventListener?.("click", handleClick);
+  };
+}
+
+function renderFileMentionNameInto(nameEl: HTMLElement, display: { readonly prefix?: string; readonly base?: string }): void {
+  const prefix = display.prefix || "";
+  const base = display.base || "";
+  const expectedKey = `${prefix}\0${base}`;
+  if (nameEl.dataset?.displayKey === expectedKey) return;
+  if (nameEl.dataset) nameEl.dataset.displayKey = expectedKey;
+  nameEl.textContent = "";
+  if (prefix) {
+    const prefixEl = document.createElement("span");
+    prefixEl.className = "inline-file-dir-prefix";
+    prefixEl.textContent = prefix;
+    nameEl.append(prefixEl);
+  }
+  if (base) {
+    nameEl.append(document.createTextNode(base));
+  }
+}
+
+function bindUnresolvedFileMentionNode(node: HTMLElement, displayPath = "", onNotice?: (message: string, isError?: boolean) => void): (() => void) | null {
+  if (!node || node.dataset?.unresolvedFileMentionBound === "true" || typeof node.addEventListener !== "function") return null;
+  if (node.dataset) node.dataset.unresolvedFileMentionBound = "true";
+  const pathLabel =
+    displayPath ||
+    (node.dataset?.fileMentionDir === "true" && node.dataset?.fileMentionPath ? `${node.dataset.fileMentionPath}/` : node.dataset?.fileMentionPath || "");
+  const handleClick = (event: Event) => {
+    const me = event as MouseEvent;
+    if (me.button > 0) return;
+    const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
+    if (sel && !sel.isCollapsed) return;
+    me.preventDefault();
+    me.stopPropagation();
+    // 历史已删除/不存在的行内工作区文件提及：点击给予温和提示而非错误红弹窗。
+    const notify = onNotice ?? protocolNotice;
+    notify(`文件当前不存在于工作区：${pathLabel}`);
+  };
+  node.addEventListener("click", handleClick);
+  return () => {
+    node.removeEventListener?.("click", handleClick);
+    if (node.dataset) delete node.dataset.unresolvedFileMentionBound;
+  };
+}
+
+// 用户拍板方案 A1（2026-12-08）：刷新当前气泡子树内全部行内 `@path` 芯片的 14×14px 线性图标与同消息重名消歧前缀，
+// 保持与编辑区 .inline-file 100% 视觉同款；已不存在节点绑定温和点击提示。（LP-0623 按 6072e9be6 恢复）
+export function enhanceMessageFileMentions(
+  container: { readonly querySelectorAll?: (selector: string) => Iterable<HTMLElement> } | null | undefined,
+  onNotice?: (message: string, isError?: boolean) => void,
+): Array<() => void> {
+  const cleanups: Array<() => void> = [];
+  if (!container?.querySelectorAll) return cleanups;
+  const mentionNodes = [...container.querySelectorAll(".message-file-mention[data-file-mention-path]")];
+  if (!mentionNodes.length) return cleanups;
+  const displayMap = computeFileMentionDisplayMap(
+    mentionNodes.map(node => ({
+      path: node.dataset?.fileMentionPath || "",
+      isDir: node.dataset?.fileMentionDir === "true",
+    })),
+  );
+  for (const node of mentionNodes) {
+    const path = node.dataset?.fileMentionPath || "";
+    const isDir = node.dataset?.fileMentionDir === "true";
+    const displayPath = path ? (isDir ? `${path}/` : path) : "";
+    const display = displayMap.get(path);
+    const desiredIcon = isDir ? "folderClosed" : "document";
+    const existingIcons = [...(node.querySelectorAll?.(".inline-file-icon") || [])] as HTMLElement[];
+    const primaryIcon = existingIcons[0] || null;
+    for (let idx = 1; idx < existingIcons.length; idx += 1) existingIcons[idx]?.remove?.();
+    if (!primaryIcon) {
+      node.prepend(createInlineChipSvgIcon(desiredIcon, "inline-file-icon", ["fileMentionIcon", desiredIcon]));
+    } else if (primaryIcon.dataset?.fileMentionIcon !== desiredIcon) {
+      primaryIcon.replaceWith(createInlineChipSvgIcon(desiredIcon, "inline-file-icon", ["fileMentionIcon", desiredIcon]));
+    }
+    let nameEl = node.querySelector?.(".inline-file-name") as HTMLElement | null;
+    if (!nameEl) {
+      nameEl = document.createElement("span");
+      nameEl.className = "inline-file-name";
+      node.append(nameEl);
+    }
+    if (display) renderFileMentionNameInto(nameEl, display);
+    if (node.tagName === "SPAN" && node.dataset?.fileMentionUnresolved === "true") {
+      const cleanup = bindUnresolvedFileMentionNode(node, displayPath, onNotice);
+      if (cleanup) cleanups.push(cleanup);
+    }
+  }
+  return cleanups;
+}
+
+// 用户要求（2026-12-09）：已发送用户消息中的行内短引用芯片与编辑区保持同款视觉，
+// 前置 14×14px 语义图标并支持点击或键盘 Enter/Space 跳转定位原消息（含 6px 位移与划词选区防误触守卫）。（LP-0623 按 6072e9be6 恢复）
+export function enhanceMessageInlineQuotes(
+  container: { readonly querySelectorAll?: (selector: string) => Iterable<HTMLElement> } | null | undefined,
+  inlineQuotes?: readonly InlineQuoteInputLike[],
+  onActivateQuote?: (quote: InlineQuoteInputLike) => void | Promise<void>,
+): Array<() => void> {
+  const cleanups: Array<() => void> = [];
+  if (!container?.querySelectorAll) return cleanups;
+  const quoteNodes = [...container.querySelectorAll(".message-inline-quote[data-inline-quote-index]")];
+  if (!quoteNodes.length) return cleanups;
+  const quotes = Array.isArray(inlineQuotes) ? inlineQuotes : [];
+  for (const node of quoteNodes) {
+    const idx = Number(node.dataset?.inlineQuoteIndex);
+    const quote = Number.isInteger(idx) && idx >= 0 ? quotes[idx] : null;
+    if (!quote) continue;
+    const kind = quote.kind === "code" ? "code" : "message";
+    const role = typeof quote.role === "string" ? quote.role : "";
+    const text = (typeof quote.text === "string" && quote.text.trim()) || quotePreviewText(quote);
+    if (node.dataset) {
+      node.dataset.kind = kind;
+      if (role) node.dataset.role = role;
+      if (text) node.dataset.inlineQuoteText = text;
+      if (quote.sourceMessageId) node.dataset.inlineQuoteSourceMessageId = String(quote.sourceMessageId);
+      if (quote.sourceThreadId) node.dataset.inlineQuoteSourceThreadId = String(quote.sourceThreadId);
+      if (quote.language) node.dataset.inlineQuoteLanguage = String(quote.language);
+    }
+    node.setAttribute("role", "button");
+    node.tabIndex = 0;
+    node.setAttribute("aria-label", `定位引用 ${text || "内容"}`);
+    if (text) node.title = text;
+
+    const desiredIcon = quoteIconName({ kind, role });
+    const svgKey = desiredIcon === "code" ? "code" : "quote";
+    const existingIcons = [...(node.querySelectorAll?.(".inline-quote-icon") || [])] as HTMLElement[];
+    const primaryIcon = existingIcons[0] || null;
+    for (let i = 1; i < existingIcons.length; i += 1) existingIcons[i]?.remove?.();
+    if (!primaryIcon) {
+      node.prepend(createInlineChipSvgIcon(svgKey, "inline-quote-icon", ["quoteIcon", desiredIcon]));
+    } else if (primaryIcon.dataset?.quoteIcon !== desiredIcon) {
+      primaryIcon.replaceWith(createInlineChipSvgIcon(svgKey, "inline-quote-icon", ["quoteIcon", desiredIcon]));
+    }
+
+    if (onActivateQuote && node.dataset?.inlineQuoteBound !== "true" && typeof node.addEventListener === "function") {
+      if (node.dataset) node.dataset.inlineQuoteBound = "true";
+      const unbindClick = bindGuardedClick(node, () => onActivateQuote(quote));
+      const handleKeyDown = (event: Event) => {
+        const ke = event as KeyboardEvent;
+        if (ke.key === "Enter" || ke.key === " ") {
+          ke.preventDefault();
+          ke.stopPropagation();
+          void onActivateQuote(quote);
+        }
+      };
+      node.addEventListener("keydown", handleKeyDown);
+      cleanups.push(() => {
+        unbindClick();
+        node.removeEventListener?.("keydown", handleKeyDown);
+        if (node.dataset) delete node.dataset.inlineQuoteBound;
+      });
+    }
+  }
+  return cleanups;
+}
+
+// 用户要求参考 Codex App：用户气泡中的有效 Codex Skill 标签支持点击打开对应 SKILL.md（PC 打开右侧文件标签，手机打开预览页），
+// 并通过位移与选区折叠守卫避免划词复制气泡文本时误触打开文件；优先走专用 openSkillFile 通道以兼容 UNC/扩展路径与字面 %/#。（LP-0623 按 6072e9be6 恢复）
+export function enhanceMessageSkillReferences(
+  container: { readonly querySelectorAll?: (selector: string) => Iterable<HTMLElement> } | null | undefined,
+  onOpenSkillFile?: (path: string) => void | Promise<void>,
+): Array<() => void> {
+  const cleanups: Array<() => void> = [];
+  if (!container?.querySelectorAll) return cleanups;
+  const refs = [...container.querySelectorAll(".message-skill-reference")];
+  for (const reference of refs) {
+    const rawPath = (reference.getAttribute?.("title") || reference.title || "").trim();
+    const displayName = (reference.textContent || "").trim();
+    const rawName = (reference.dataset?.skillName || displayName).trim();
+    const label = skillVisibleName({ name: rawName, displayName }) || displayName || rawName;
+    const rawBackend = commandSkillBackendFromPath(rawPath);
+    const isCommand = isCommandSkillPath(rawPath);
+
+    const skill = document.createElement("span");
+    skill.className = "inline-skill message-skill";
+    skill.contentEditable = "false";
+    if (skill.dataset) {
+      skill.dataset.elvesSkill = "1";
+      if (rawName) skill.dataset.skillName = rawName;
+      if (rawPath) skill.dataset.skillPath = rawPath;
+      if (rawBackend) skill.dataset.skillBackend = rawBackend;
+      skill.dataset.skillDisplayName = label;
+    }
+    if (rawName) {
+      skill.setAttribute("data-prompt-link-label", isCommand ? `/${rawName}` : `$${rawName}`);
+    }
+    if (rawPath) {
+      skill.setAttribute("data-prompt-link-href", rawPath);
+    }
+    if (isOpenableSkillPath(rawPath)) {
+      if (skill.dataset) skill.dataset.skillOpenable = "true";
+    } else if (!rawPath) {
+      if (skill.dataset) skill.dataset.skillUnresolved = "true";
+    }
+    skill.setAttribute("aria-label", `Skill：${label}`);
+    // 正文 Skill 胶囊已直接展示名称，移除原生 title 避免冗余悬停提示，保留 aria-label。
+    skill.removeAttribute("title");
+
+    const nameEl = document.createElement("span");
+    nameEl.className = "inline-skill-name";
+    nameEl.textContent = label;
+    skill.append(createInlineChipSvgIcon("skill", "inline-skill-icon", ["skillIcon", "skill"]), nameEl);
+
+    if (skill.dataset?.skillOpenable === "true" && typeof onOpenSkillFile === "function" && typeof skill.addEventListener === "function") {
+      const targetPath = normalizeSkillFilePath(rawPath);
+      skill.dataset.skillInteractive = "true";
+      cleanups.push(bindGuardedClick(skill, () => onOpenSkillFile(targetPath)));
+    }
+    reference.replaceWith(skill);
+  }
+  return cleanups;
+}
+
 const HtmlBlockView = memo(function HtmlBlockView({
   block,
   callbacks,
@@ -631,24 +1156,125 @@ const HtmlBlockView = memo(function HtmlBlockView({
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
-    bindLocalFileReferences(el, createLocalFileBindOptions(callbacks));
+    let disposed = false;
+    const bindOptions = createLocalFileBindOptions(callbacks);
+    bindLocalFileReferences(el, bindOptions);
 
-    const cleanups: Array<() => void> = [];
-    for (const img of el.querySelectorAll<HTMLImageElement>("img.message-image")) {
+    const cleanups: Array<() => void> = [
+      () => {
+        disposed = true;
+      },
+    ];
+    // 按 6072e9be6 恢复（LP-0623）：依次增强正文 Skill 标签、行内文件提及与行内短引用芯片。
+    const skillOpener = callbacks.onOpenSkillFile ?? (callbacks.onOpenFileLink ? (path: string) => callbacks.onOpenFileLink?.(path) : undefined);
+    cleanups.push(...enhanceMessageSkillReferences(el, skillOpener));
+    cleanups.push(...enhanceMessageFileMentions(el, callbacks.onNotice));
+    cleanups.push(...enhanceMessageInlineQuotes(el, callbacks.inlineQuotes, callbacks.onActivateInlineQuote));
+    // 按 6072e9be6 恢复（LP-0303 / LP-0610）：对已挂载 DOM 中的待确认隐式文件引用节点执行同步缓存直定与异步双桶批量补探，并在定态后补增强 @path 文件提及。
+    resolveImplicitFileRefsInElement(el, callbacks, bindOptions, () => disposed, {
+      onSettled: () => {
+        if (!disposed) cleanups.push(...enhanceMessageFileMentions(el, callbacks.onNotice));
+      },
+    });
+
+    // 按 6072e9be6 恢复（LP-0389 / LP-0622）：旧位置 assets/harness/attachments.js:861-919 & features/messages/media.js:159-238
+    // 正文图片经 loadAttachmentThumbnail / startImageRecovery 先试多线路缩略图再回退原图，全部失败才进入重试占位。
+    const currentMediaReadVersion = callbacks.mediaReadVersion ?? 0;
+    for (const rawImg of el.querySelectorAll<HTMLImageElement>("img.message-image")) {
+      const img = rawImg as ImageWithRecovery;
+      const imageLink = img.closest("a.message-image-link");
+      if (imageLink) {
+        // 用户要求减少会话正文鼠标悬停时弹出的默认 title，图片链接改由 aria-label 提供无障碍名称。（LP-0622 按 6072e9be6 恢复）
+        imageLink.removeAttribute("title");
+        imageLink.setAttribute("aria-label", img.alt ? `预览图片：${img.alt}` : "预览图片");
+      }
+      const remoteSource = img.getAttribute("data-remote-media") || "";
+      const currentAttrSrc = img.getAttribute("src") || "";
+      const candidateSource = remoteSource || currentAttrSrc;
+      if (
+        candidateSource &&
+        (remoteImagePattern.test(candidateSource) || /^\/api\/(?:desktop\/)?input-files\//u.test(candidateSource)) &&
+        (!currentAttrSrc || remoteSource)
+      ) {
+        loadAttachmentThumbnail(img, candidateSource);
+      }
       prepareMessageImage(img);
-      const onDone = () => settleMessageImage(img);
-      img.addEventListener("load", onDone);
-      img.addEventListener("error", onDone);
+      const onLoad = () => settleMessageImage(img);
+      const onError = () => {
+        if (img.attachmentRecovery && !img.attachmentRecovery.failed) return;
+        settleMessageImage(img);
+        const link = img.closest("a.message-image-link");
+        if (!link || !link.isConnected) return;
+        const retryBtn = document.createElement("button");
+        retryBtn.type = "button";
+        retryBtn.className = "attachment-placeholder image-load-retry";
+        retryBtn.textContent = "重试图片";
+        retryBtn.title = `图片不可用：${img.alt || "附件"}，点击重新加载`;
+        retryBtn.setAttribute("aria-label", `重新加载图片：${img.alt || "附件"}`);
+        retryBtn.dataset.mediaReadVersion = String(currentMediaReadVersion);
+        const reloadIntoLink = (nextSource: string) => {
+          if (!retryBtn.isConnected) return;
+          retryBtn.replaceWith(link);
+          if (nextSource) {
+            if (img.attachmentRecovery) img.attachmentRecovery.failed = true;
+            loadAttachmentThumbnail(img, nextSource);
+          }
+          prepareMessageImage(img);
+        };
+        (retryBtn as HTMLButtonElement & { __elvesRetryReload?: () => void }).__elvesRetryReload = () =>
+          reloadIntoLink(img.originalImageSource || candidateSource);
+        retryBtn.onclick = async () => {
+          if (!retryBtn.isConnected || retryBtn.disabled) return;
+          const capturedOwner = callbacks.latestRef?.current?.retryOwnerKey ?? callbacks.retryOwnerKey ?? "";
+          const isCurrentOwner = () =>
+            !disposed && retryBtn.isConnected && (callbacks.latestRef?.current?.retryOwnerKey ?? callbacks.retryOwnerKey ?? "") === capturedOwner;
+          const retryFn = callbacks.latestRef?.current?.onRetryMedia ?? callbacks.onRetryMedia;
+          const source = img.originalImageSource || candidateSource;
+          if (!retryFn) {
+            reloadIntoLink(source);
+            return;
+          }
+          retryBtn.disabled = true;
+          retryBtn.setAttribute("aria-busy", "true");
+          try {
+            const refreshed = await retryFn(source, img.alt || "附件");
+            if (!isCurrentOwner() || refreshed === false || refreshed === null) return;
+            const nextUrl = typeof refreshed === "object" && refreshed && typeof refreshed.url === "string" && refreshed.url ? refreshed.url : source;
+            reloadIntoLink(nextUrl);
+          } catch (error) {
+            if (isCurrentOwner()) {
+              const errMsg = error instanceof Error && error.message ? error.message : String(error || "请稍后重试");
+              retryBtn.title = `图片暂未恢复：${errMsg}，点击重试`;
+            }
+          } finally {
+            if (isCurrentOwner()) {
+              retryBtn.disabled = false;
+              retryBtn.setAttribute("aria-busy", "false");
+            }
+          }
+        };
+        link.replaceWith(retryBtn);
+      };
+      img.addEventListener("load", onLoad);
+      img.addEventListener("error", onError);
       cleanups.push(() => {
-        img.removeEventListener("load", onDone);
-        img.removeEventListener("error", onDone);
+        img.removeEventListener("load", onLoad);
+        img.removeEventListener("error", onError);
       });
+    }
+    if (currentMediaReadVersion > 0) {
+      for (const retryBtn of el.querySelectorAll<HTMLButtonElement>("button.image-load-retry")) {
+        const failedVer = Number(retryBtn.dataset.mediaReadVersion || "0");
+        if (currentMediaReadVersion > failedVer) {
+          (retryBtn as HTMLButtonElement & { __elvesRetryReload?: () => void }).__elvesRetryReload?.();
+        }
+      }
     }
 
     // 对齐 V-04 & 6072e9be6:attachments.js:842-862（bindMessageVideos）：
-    // DOMPurify 净化后为正文视频卡片补齐 aria-haspopup / aria-label 并激活远程封面加载（失败降级暗底占位）。
+    // 按 6072e9be6 恢复（LP-0118 / LP-0387 / LP-0389）：DOMPurify 净化后补齐 aria-label="预览视频：…" 并经 loadVideoPoster 多线路加载封面。
     for (const button of el.querySelectorAll<HTMLButtonElement>("button.message-video-preview")) {
-      const poster = button.querySelector<HTMLImageElement>("img.message-video-poster");
+      const poster = button.querySelector<HTMLImageElement>("img.message-video-poster") as ImageWithRecovery | null;
       const cover = button.querySelector<HTMLElement>(".message-video-cover");
       const posterUrl = poster?.getAttribute("data-remote-media") || poster?.getAttribute("src") || "";
       const source = posterUrl.replace(/\/poster$/u, "");
@@ -656,37 +1282,45 @@ const HtmlBlockView = memo(function HtmlBlockView({
       const name = button.querySelector(".message-video-name")?.textContent?.trim() || "视频";
       button.removeAttribute("title");
       button.setAttribute("aria-haspopup", "dialog");
-      button.setAttribute("aria-label", `播放视频：${name}`);
+      button.setAttribute("aria-label", formatVideoPreviewAriaLabel(name));
       if (poster) {
-        const onPosterLoad = () => {
-          if (poster.naturalWidth > 0 && poster.naturalHeight > 0) {
-            poster.hidden = false;
-            cover?.classList.remove("message-video-cover-empty");
-          } else {
+        const posterHandle = loadVideoPoster(
+          poster,
+          posterUrl,
+          () => {
+            if (poster.naturalWidth > 0 && poster.naturalHeight > 0) {
+              poster.hidden = false;
+              cover?.classList.remove("message-video-cover-empty");
+            } else {
+              poster.hidden = true;
+              cover?.classList.add("message-video-cover-empty");
+            }
+          },
+          () => {
             poster.hidden = true;
             cover?.classList.add("message-video-cover-empty");
-          }
-        };
-        const onPosterError = () => {
-          poster.hidden = true;
-          cover?.classList.add("message-video-cover-empty");
-        };
-        poster.addEventListener("load", onPosterLoad);
-        poster.addEventListener("error", onPosterError);
-        if (poster.getAttribute("src") !== posterUrl) {
-          poster.src = posterUrl;
-        } else if (poster.complete) {
-          onPosterLoad();
-        }
-        cleanups.push(() => {
-          poster.removeEventListener("load", onPosterLoad);
-          poster.removeEventListener("error", onPosterError);
-        });
+          },
+        );
+        cleanups.push(() => posterHandle.dispose());
       }
     }
 
     const handleClick = (event: MouseEvent) => {
       const targetEl = event.target instanceof Element ? event.target : null;
+      // 兼容异步存在性探活后才降级为 data-file-mention-unresolved="true" 的行内文件提及节点
+      const unresolvedMention = targetEl?.closest<HTMLElement>('span.message-file-mention[data-file-mention-unresolved="true"]');
+      if (unresolvedMention && unresolvedMention.dataset.unresolvedFileMentionBound !== "true") {
+        if (event.button > 0) return;
+        const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
+        if (sel && !sel.isCollapsed) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const path = unresolvedMention.dataset.fileMentionPath || "";
+        const displayPath = unresolvedMention.dataset.fileMentionDir === "true" && path ? `${path}/` : path;
+        (callbacks.onNotice ?? protocolNotice)(`文件当前不存在于工作区：${displayPath}`);
+        return;
+      }
+
       const videoButton = targetEl?.closest<HTMLButtonElement>("button.message-video-preview");
       if (videoButton) {
         const poster = videoButton.querySelector<HTMLImageElement>("img.message-video-poster");
@@ -702,35 +1336,22 @@ const HtmlBlockView = memo(function HtmlBlockView({
 
       const imageLink = targetEl?.closest<HTMLAnchorElement>("a.message-image-link");
       if (!imageLink) return;
+      if (!shouldOpenMarkdownImagePreviewClick(event)) return;
       const img = imageLink.querySelector<HTMLImageElement>("img.message-image");
       const preview = resolveImagePreviewTarget(img, "image");
       if (!preview) return;
       event.preventDefault();
-      callbacks.openMediaPreview(preview);
+      callbacks.openMediaPreview({ ...preview, trigger: imageLink });
     };
 
     const handleContextMenu = (event: MouseEvent) => {
       const targetEl = event.target instanceof Element ? event.target : null;
-      const img =
-        targetEl?.closest<HTMLImageElement>("img.message-image") ||
-        targetEl?.closest("a.message-image-link")?.querySelector<HTMLImageElement>("img.message-image");
+      const imageLink = targetEl?.closest<HTMLAnchorElement>("a.message-image-link");
+      const img = targetEl?.closest<HTMLImageElement>("img.message-image") || imageLink?.querySelector<HTMLImageElement>("img.message-image");
       if (img) {
-        event.preventDefault();
-        event.stopPropagation();
-        const point = { x: event.clientX, y: event.clientY };
-        callbacks.openManagedContextMenu(
-          point,
-          [
-            {
-              id: "copyImage",
-              label: "复制图片",
-              icon: <Icon name="copy" size={14} />,
-              onSelect: () => callbacks.onCopyImage(img),
-            },
-          ],
-          "图片操作",
-          COMPACT_MEDIA_MENU_MIN_WIDTH,
-        );
+        // 按 6072e9be6 恢复（LP-0814）：旧位置 assets/harness/ui/media-menu.js:7-32
+        // 正文图片统一复用 useImageContextMenu，统一键盘触发聚焦/回焦与多通道原图复制。
+        callbacks.openImageContextMenu(event, () => img, imageLink ?? img);
         return;
       }
 
@@ -990,17 +1611,8 @@ function useMarkdownContent({
     [configSignature, createEngine, initialBoot, useDocumentWorker],
   );
   const engineSignatureRef = useRef<string>(initialBoot.signature);
-  const schedulerRef = useRef<FrameBudgetScheduler | null>(null);
+  const schedulerRef = useFrameBudgetScheduler(frameBudgetMs);
   const [snapshot, setSnapshot] = useState<IncrementalMarkdownSnapshot>(initialBoot.snapshot);
-
-  useEffect(() => {
-    const scheduler = new FrameBudgetScheduler({ frameBudgetMs });
-    schedulerRef.current = scheduler;
-    return () => {
-      scheduler.cancel();
-      if (schedulerRef.current === scheduler) schedulerRef.current = null;
-    };
-  }, [frameBudgetMs]);
 
   useEffect(() => {
     if (useDocumentWorker) return;
@@ -1073,43 +1685,104 @@ export function MarkdownView(props: MarkdownViewProps) {
     className,
     onCopyCode,
     onOpenFileLink,
+    onOpenSkillFile,
+    onActivateInlineQuote,
+    onNotice,
+    inlineQuotes,
     onOpenBrowser,
     getFileMenuOptions,
     openFileContextMenu,
     onLocalFileContextMenu,
     prefetchFileContextMenu,
+    verifyImplicitFileRefs = false,
+    resolveImplicitFileRef,
+    probeImplicitFileRefs,
+    implicitFileRefOwnerKey,
+    isImplicitFileRefOwnerReady,
+    ownsImplicitFileRefOwner,
     renderMermaidBlock,
     onMermaidModeToggle,
     onPreviewMedia,
     onPreviewVideo,
     onCopyImageStatus,
+    implicitFileRefProber,
+    onRetryMedia,
+    retryOwnerKey,
+    mediaReadVersion,
     documentTarget,
     documentVisible = true,
     onDocumentReady,
     viewportMount,
   } = props;
   const [contextMenuState, setContextMenuState] = useState<ActiveContextMenuState | null>(null);
-  const [previewTarget, setPreviewTarget] = useState<MediaPreviewTarget | null>(null);
+  const contextMenuStateRef = useRef<ActiveContextMenuState | null>(null);
+  contextMenuStateRef.current = contextMenuState;
+  const contextMenuSessionIdRef = useRef(0);
+  const [previewTarget, setPreviewTarget] = useState<MediaPreviewTargetWithTrigger | null>(null);
   const [videoPreviewTarget, setVideoPreviewTarget] = useState<MarkdownVideoPreviewTarget | null>(null);
 
   const openManagedContextMenu = useCallback(
-    (anchor: ContextMenuPoint, items: readonly ContextMenuItem[], ariaLabel: string, minWidth = COMPACT_MEDIA_MENU_MIN_WIDTH) => {
-      setContextMenuState({
+    (
+      anchor: ContextMenuPoint,
+      items: readonly ContextMenuItem[],
+      ariaLabel: string,
+      minWidth = COMPACT_MEDIA_MENU_MIN_WIDTH,
+      trigger: HTMLElement | null = null,
+      keyboardTriggered = false,
+    ) => {
+      const sessionId = ++contextMenuSessionIdRef.current;
+      const next: ActiveContextMenuState = {
+        sessionId,
+        trigger,
         open: true,
         anchorPoint: anchor,
         items,
         ariaLabel,
         minWidth,
-      });
+        keyboardTriggered,
+      };
+      contextMenuStateRef.current = next;
+      setContextMenuState(next);
       return () => {
-        setContextMenuState(prev => (prev ? { ...prev, open: false } : null));
+        setContextMenuState(prev => (prev && prev.sessionId === sessionId ? { ...prev, open: false } : prev));
       };
     },
     [],
   );
 
+  const deferredFileMenuHost = useMemo<DeferredLocalFileMenuHost>(
+    () => ({
+      isActive: () => Boolean(contextMenuStateRef.current?.open),
+      getActiveTrigger: () => (contextMenuStateRef.current?.open ? contextMenuStateRef.current.trigger : null),
+      isSubmenuOpen: () => typeof document !== "undefined" && Boolean(document.querySelector(".elves-context-submenu, [data-elves-context-submenu='open']")),
+      open: (trigger, options, position) => {
+        const point = resolveAnchorPointFromElement(trigger, position);
+        const items = options.map(mapLocalFileOptionToContextItem);
+        openManagedContextMenu(point, items, "文件引用操作", COMPACT_MEDIA_MENU_MIN_WIDTH, trigger, position === null);
+        return true;
+      },
+      update: (trigger, options) => {
+        const cur = contextMenuStateRef.current;
+        if (!cur?.open || cur.trigger !== trigger) return false;
+        const items = options.map(mapLocalFileOptionToContextItem);
+        const next: ActiveContextMenuState = { ...cur, items };
+        contextMenuStateRef.current = next;
+        setContextMenuState(prev => (prev && prev.sessionId === cur.sessionId && prev.open ? { ...prev, items } : prev));
+        return true;
+      },
+      close: () => {
+        const cur = contextMenuStateRef.current;
+        if (cur?.open) {
+          contextMenuStateRef.current = { ...cur, open: false };
+          setContextMenuState(prev => (prev ? { ...prev, open: false } : null));
+        }
+      },
+    }),
+    [openManagedContextMenu],
+  );
+
   const openMediaPreview = useCallback(
-    (target: MediaPreviewTarget) => {
+    (target: MediaPreviewTargetWithTrigger) => {
       if (onPreviewMedia) {
         onPreviewMedia(target);
       } else {
@@ -1130,57 +1803,88 @@ export function MarkdownView(props: MarkdownViewProps) {
     [onPreviewVideo],
   );
 
-  // 对齐 I-04：统一经 @elves/ui copyImage 写入剪贴板（内置 Toast 反馈），并兼顾外部 onCopyImageStatus 监听
-  const handleCopyImage = useCallback(
-    (imageOrGetter: HTMLImageElement | (() => HTMLImageElement | null)) => {
-      const target = typeof imageOrGetter === "function" ? imageOrGetter() : imageOrGetter;
-      if (!target) {
-        onCopyImageStatus?.({ ok: false, message: "图片不可用，无法复制。" });
-        return;
-      }
-      void copyImage(target).then(ok => {
-        onCopyImageStatus?.({ ok, message: ok ? "图片已复制" : "图片复制失败，请稍后重试。" });
-      });
-    },
-    [onCopyImageStatus],
-  );
+  // 按 6072e9be6 恢复（LP-0814 / LP-0117 / LP-0362）：旧位置 assets/harness/ui/media-menu.js:7-32 & ui/clipboard.js:431
+  // 正文图片与 Mermaid 图表统一复用 useImageContextMenu（112px 紧凑菜单、键盘触发首项聚焦/回焦、多通道原图复制）。
+  const imageContextMenu = useImageContextMenu({
+    ariaLabel: "图片操作",
+    onCopyStatus: onCopyImageStatus,
+  });
+
+  const documentVisibleRef = useRef(documentVisible);
+  documentVisibleRef.current = documentVisible;
+  const callbacksRef = useRef<MarkdownInteractionCallbacks | null>(null);
 
   const callbacks = useMemo<MarkdownInteractionCallbacks>(
     () => ({
       fileDocument,
+      documentVisible,
+      documentVisibleRef,
       frameBudgetMs,
       onCopyCode,
       onOpenFileLink,
+      onOpenSkillFile,
+      onActivateInlineQuote,
+      onNotice,
+      inlineQuotes,
       onOpenBrowser,
       getFileMenuOptions,
       openFileContextMenu,
       onLocalFileContextMenu,
       prefetchFileContextMenu,
+      verifyImplicitFileRefs,
+      resolveImplicitFileRef,
+      probeImplicitFileRefs,
+      implicitFileRefOwnerKey,
+      isImplicitFileRefOwnerReady,
+      ownsImplicitFileRefOwner,
       renderMermaidBlock,
       onMermaidModeToggle,
       openManagedContextMenu,
+      deferredFileMenuHost,
       openMediaPreview,
       openVideoPreview,
-      onCopyImage: handleCopyImage,
+      openImageContextMenu: imageContextMenu.openForImage,
+      implicitFileRefProber,
+      onRetryMedia,
+      retryOwnerKey,
+      mediaReadVersion,
+      latestRef: callbacksRef,
     }),
     [
       fileDocument,
+      documentVisible,
       frameBudgetMs,
       onCopyCode,
       onOpenFileLink,
+      onOpenSkillFile,
+      onActivateInlineQuote,
+      onNotice,
+      inlineQuotes,
       onOpenBrowser,
       getFileMenuOptions,
       openFileContextMenu,
       onLocalFileContextMenu,
       prefetchFileContextMenu,
+      verifyImplicitFileRefs,
+      resolveImplicitFileRef,
+      probeImplicitFileRefs,
+      implicitFileRefOwnerKey,
+      isImplicitFileRefOwnerReady,
+      ownsImplicitFileRefOwner,
       renderMermaidBlock,
       onMermaidModeToggle,
       openManagedContextMenu,
+      deferredFileMenuHost,
       openMediaPreview,
       openVideoPreview,
-      handleCopyImage,
+      imageContextMenu.openForImage,
+      implicitFileRefProber,
+      onRetryMedia,
+      retryOwnerKey,
+      mediaReadVersion,
     ],
   );
+  callbacksRef.current = callbacks;
 
   const useViewportMounting = viewportMount ?? (fileDocument && snapshot.blocks.length > VIEWPORT_EAGER_BLOCKS);
   const rootClassName = className ? `markdown ${className}` : fileDocument ? "markdown session-files-markdown" : "markdown";
@@ -1216,13 +1920,17 @@ export function MarkdownView(props: MarkdownViewProps) {
           items={contextMenuState.items}
           ariaLabel={contextMenuState.ariaLabel}
           minWidth={contextMenuState.minWidth}
+          restoreFocusOnClose={contextMenuState.keyboardTriggered}
+          restoreFocusTarget={contextMenuState.keyboardTriggered ? contextMenuState.trigger : null}
           onOpenChange={open => {
             if (!open) setContextMenuState(prev => (prev ? { ...prev, open: false } : null));
           }}
         />
       ) : null}
 
-      {/* 消灭第三套白框兜底弹窗（I-01 / V-04）：未传外部回调时直接复用全站唯一共享透明图片/视频灯箱 */}
+      {imageContextMenu.contextMenuNode}
+
+      {/* 消灭第三套白框兜底弹窗（I-01 / V-04）：未传外部回调时直接复用全站唯一共享透明图片/视频灯箱；按 6072e9be6 恢复（LP-0753）透传 returnFocusTo 归还触发器焦点 */}
       {previewTarget ? (
         <SharedImageLightbox
           open
@@ -1234,6 +1942,7 @@ export function MarkdownView(props: MarkdownViewProps) {
           alt={previewTarget.alt}
           isDiagram={previewTarget.kind === "mermaid"}
           allowSvg={previewTarget.kind === "mermaid"}
+          returnFocusTo={previewTarget.trigger ?? null}
         />
       ) : null}
 

@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from "react";
-import { Button, ConfirmDialog, ContainerDialog, Textarea, cn } from "@elves/ui";
+import { Button, ContainerDialog, Textarea, cn } from "@elves/ui";
 
 const PROMPT_CONTROL_CHAR_PATTERN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u;
 
@@ -73,7 +73,7 @@ export function SettingsPromptDialog({
   defaultValue,
   defaultPreviewLabel = "查看内置默认提示词",
   maxLength = 10000,
-  placeholder = "输入自定义提示词，或点击下方「恢复默认」使用内置模板",
+  placeholder,
   readOnly = false,
   readOnlyReason = "",
   getBlock,
@@ -89,10 +89,26 @@ export function SettingsPromptDialog({
   const [draftText, setDraftText] = useState<string>(initialText);
   const [errorText, setErrorText] = useState<string>("");
   const [saving, setSaving] = useState<boolean>(false);
-  const [discardConfirmOpen, setDiscardConfirmOpen] = useState<boolean>(false);
   const [prevOpen, setPrevOpen] = useState<boolean>(open);
   const [prevOpenValue, setPrevOpenValue] = useState<string | null>(value);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const viewportCleanupRef = useRef<(() => void) | null>(null);
+
+  const cleanupVisualViewport = () => {
+    viewportCleanupRef.current?.();
+    viewportCleanupRef.current = null;
+  };
+
+  // 按 6072e9be6 恢复（LP-0808）：旧位置 assets/harness/ui/dialog.js:483,490；
+  // 未传自定义 placeholder 且 defaultValue === undefined 时提示「暂未取得默认提示词」，defaultValue === null 时提示原生默认。
+  const resolvedPlaceholder =
+    placeholder !== undefined
+      ? placeholder
+      : defaultValue === undefined
+        ? "暂未取得默认提示词"
+        : defaultValue === null
+          ? "使用原生默认（无附加提示词）"
+          : "输入自定义提示词，或点击下方「恢复默认」使用内置模板";
 
   const liveBlockReason = readOnly ? readOnlyReason || "当前处于只读状态，不可编辑提示词。" : getBlock ? String(getBlock() || "").trim() : "";
 
@@ -103,7 +119,7 @@ export function SettingsPromptDialog({
     defaultValue,
     defaultPreviewLabel,
     maxLength,
-    placeholder,
+    placeholder: resolvedPlaceholder,
     blockReason: liveBlockReason,
     saveLabel,
     cancelLabel,
@@ -114,7 +130,7 @@ export function SettingsPromptDialog({
   // 避免关闭瞬间父组件清空锚点/会话对象导致 textarea 退回空串闪现占位文案（桌面与手机共用）。
   const [frozenSnapshot, setFrozenSnapshot] = useState<PromptDialogDisplaySnapshot>(() => liveSnapshot);
 
-  // 每次弹窗由关闭转为打开或外部已保存值变更时在渲染阶段同步重置本地草稿；关闭时仅收起二次确认框并保留草稿与快照供 165ms 平滑淡出。
+  // 每次弹窗由关闭转为打开或外部已保存值变更时在渲染阶段同步重置本地草稿；关闭时释放 visualViewport 监听并保留草稿与快照供 165ms 平滑淡出。
   if (open && !prevOpen) {
     setPrevOpen(true);
     setPrevOpenValue(value);
@@ -135,7 +151,7 @@ export function SettingsPromptDialog({
     }
   } else if (!open && prevOpen) {
     setPrevOpen(false);
-    setDiscardConfirmOpen(false);
+    cleanupVisualViewport();
   } else if (open && !saving && !isSamePromptDialogSnapshot(frozenSnapshot, liveSnapshot)) {
     setFrozenSnapshot(liveSnapshot);
   }
@@ -168,12 +184,9 @@ export function SettingsPromptDialog({
     return true;
   }, [displaySnapshot.defaultValue, useDefault, draftText]);
 
+  // 用户要求恢复默认只修改弹窗草稿；取消不写入，保存才提交当前文本或移除实例覆盖。（LP-0808 按 6072e9be6 恢复）
   const requestClose = () => {
     if (!open || saving) return;
-    if (isDirty && !blockReason) {
-      setDiscardConfirmOpen(true);
-      return;
-    }
     onOpenChange(false);
   };
 
@@ -187,19 +200,36 @@ export function SettingsPromptDialog({
       eventDetails?.cancel?.();
       return;
     }
-    if (isDirty && !blockReason) {
-      eventDetails?.cancel?.();
-      setDiscardConfirmOpen(true);
-      return;
-    }
     onOpenChange(false);
   };
 
+  const restoreDisabled = isLocked || useDefault || displaySnapshot.defaultValue === undefined;
+
   const handleRestoreDefault = () => {
-    if (!open || isLocked) return;
+    if (!open || restoreDisabled) return;
     setUseDefault(true);
     setDraftText(typeof displaySnapshot.defaultValue === "string" ? displaySnapshot.defaultValue : "");
     setErrorText("");
+  };
+
+  // 按 6072e9be6 恢复（LP-0808）：旧位置 assets/harness/ui/dialog.js:452-457,470-473,565-569；
+  // 手机端/Android 软键盘弹出时监听 window.visualViewport resize/scroll 实时同步 --settings-prompt-viewport-height 与 --settings-prompt-viewport-top。
+  const handleViewportHostRef = (node: HTMLDivElement | null) => {
+    cleanupVisualViewport();
+    if (!node || !open || typeof window === "undefined" || !window.visualViewport) return;
+    const viewport = window.visualViewport;
+    const dialogEl = (node.closest?.('[role="dialog"]') as HTMLElement | null) ?? node;
+    const fit = () => {
+      dialogEl.style.setProperty("--settings-prompt-viewport-height", `${viewport.height}px`);
+      dialogEl.style.setProperty("--settings-prompt-viewport-top", `${viewport.offsetTop}px`);
+    };
+    viewport.addEventListener("resize", fit);
+    viewport.addEventListener("scroll", fit);
+    fit();
+    viewportCleanupRef.current = () => {
+      viewport.removeEventListener("resize", fit);
+      viewport.removeEventListener("scroll", fit);
+    };
   };
 
   // A27 / 按 v0.1.3 基线还原（UIP-0254）：用户要求设置页（含桌面与手机端）表单控件与按钮状态按旧版对齐；
@@ -232,7 +262,12 @@ export function SettingsPromptDialog({
       await onSave(useDefault ? null : draftText);
       onOpenChange(false);
     } catch (error) {
-      setErrorText(error instanceof Error && error.message ? error.message : "保存提示词失败，请重试。");
+      const errMessage =
+        error && typeof error === "object" && "message" in error && typeof (error as { readonly message?: unknown }).message === "string"
+          ? (error as { readonly message: string }).message
+          : "";
+      // 按 6072e9be6 恢复（LP-0808）：旧位置 assets/harness/ui/dialog.js:536
+      setErrorText(errMessage || "保存未能确认，请重新打开设置核对。");
     } finally {
       setSaving(false);
     }
@@ -250,10 +285,11 @@ export function SettingsPromptDialog({
         description={displaySnapshot.description}
         closeIconVariant="baseline"
         closeOnBackdropClick={false}
-        className="w-[min(640px,calc(100vw-32px))]"
+        className="w-[min(640px,calc(100vw-32px))] max-h-[min(84dvh,720px,calc(var(--settings-prompt-viewport-height,100dvh)-24px))]"
         footer={
           <div className="flex w-full flex-wrap items-center justify-between gap-2">
-            <Button variant="text" size="md" disabled={isLocked || useDefault} onClick={handleRestoreDefault}>
+            {/* 按 6072e9be6 恢复（LP-0808）：旧位置 assets/harness/ui/dialog.js:554（defaultValue === undefined 时禁用恢复默认） */}
+            <Button variant="text" size="md" disabled={restoreDisabled} onClick={handleRestoreDefault}>
               {displaySnapshot.resetLabel}
             </Button>
             <div className="flex items-center gap-2">
@@ -276,7 +312,7 @@ export function SettingsPromptDialog({
           </div>
         }
       >
-        <div className="flex flex-col gap-2.5">
+        <div ref={handleViewportHostRef} className="flex flex-col gap-2.5">
           {/* 定稿定制（UIP-0255 / UIP-0293，桌面与手机端共用提示词弹窗）：内置默认态保留新版顶部提示条与底部状态行，
               同时正文编辑区保持 100% 不透明（计算颜色 alpha = 1、opacity = 1，移除 useDefault 下的 opacity-75，对齐 baseline dialog.js:479-538、style.css:688）。 */}
           {useDefault ? (
@@ -322,23 +358,6 @@ export function SettingsPromptDialog({
           ) : null}
         </div>
       </ContainerDialog>
-
-      <ConfirmDialog
-        open={discardConfirmOpen}
-        onOpenChange={setDiscardConfirmOpen}
-        title="放弃未保存的修改？"
-        description="当前提示词草稿尚未保存，关闭弹窗将丢失这些改动。"
-        tone="warning"
-        confirmLabel="放弃并关闭"
-        cancelLabel="继续编辑"
-        onConfirm={() => {
-          setDiscardConfirmOpen(false);
-          onOpenChange(false);
-        }}
-        onCancel={() => {
-          setDiscardConfirmOpen(false);
-        }}
-      />
     </>
   );
 }

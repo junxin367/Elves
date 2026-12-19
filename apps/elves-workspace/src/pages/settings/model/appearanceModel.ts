@@ -5,7 +5,12 @@ import { normalizeFontFamily } from "./appearanceColorFont";
 
 export * from "./appearanceColorFont";
 
-export type ThemeMode = "light" | "dark" | "system";
+// 按 6072e9be6 恢复（LP-0332）：旧位置 assets/harness/features/appearance/theme.js:380,419；
+// themeMode 统一为 manual/auto 单一口径（默认 manual），与 theme.js 及 runtimeBridge.ts 保持一致。
+export type ThemeMode = "auto" | "manual";
+export type StoredAppearanceThemeMode = ThemeMode;
+export type ResolvedThemeSurface = "light" | "dark";
+export type ThemeModeSelection = ThemeMode | ResolvedThemeSurface | "system";
 export type BackgroundFit = "cover" | "contain";
 export type BuiltinBackgroundPresetId = "parity-mist" | "dawn-silk" | "mint-breeze" | "aurora-mist" | "twilight-iris" | "midnight-nebula" | "misty-peaks";
 export type BackgroundPresetId = "none" | "custom" | BuiltinBackgroundPresetId;
@@ -100,7 +105,8 @@ export const APPEARANCE_BOUNDS = Object.freeze({
 });
 
 export const DEFAULT_APPEARANCE_SETTINGS: Readonly<AppearanceSettings> = Object.freeze({
-  themeMode: "system",
+  // 按 6072e9be6 恢复（LP-0332）：旧位置 assets/harness/features/appearance/theme.js:380，默认 manual。
+  themeMode: "manual",
   themePreset: "elver",
   fontSize: APPEARANCE_BOUNDS.fontSize.default,
   codeFontSize: APPEARANCE_BOUNDS.codeFontSize.default,
@@ -200,10 +206,25 @@ function clampInteger(raw: unknown, min: number, max: number, fallback: number):
   return Math.min(max, Math.max(min, Math.round(num)));
 }
 
+// 按 6072e9be6 恢复（LP-0332）：旧位置 assets/harness/features/appearance/theme.js:419；
+// 仅接受 "auto" | "manual"，其余非法值（含旧 "system"/"light"/"dark"）回退基线。
 function normalizeThemeMode(raw: unknown, fallback: ThemeMode): ThemeMode {
-  if (raw === "light" || raw === "dark" || raw === "system") return raw;
-  if (raw === "auto") return "system";
+  if (raw === "auto" || raw === "manual") return raw;
   return fallback;
+}
+
+// 用户要求自动/浅色/深色三个预览选项；浅色和深色仍沿用原有 manual 存储与自动模式切换约束。（LP-0333 按 6072e9be6 恢复：旧位置 assets/harness/features/appearance/apply.js:257-268）
+export function resolveStoredAppearanceThemeSelection(
+  selection: ThemeModeSelection,
+  automaticTheme: ResolvedThemeSurface,
+): { readonly themeMode: StoredAppearanceThemeMode; readonly theme: ResolvedThemeSurface } {
+  if (selection === "auto" || selection === "system") {
+    return { themeMode: "auto", theme: automaticTheme };
+  }
+  if (selection === "manual") {
+    return { themeMode: "manual", theme: automaticTheme };
+  }
+  return { themeMode: "manual", theme: selection };
 }
 
 function normalizeBackgroundFit(raw: unknown, fallback: BackgroundFit): BackgroundFit {

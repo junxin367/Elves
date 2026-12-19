@@ -120,55 +120,21 @@ function toSnapshot(value?: any, shouldFreeze?: any): any {
  */
 
 /**
- * 创建轻量零依赖响应式 Store。
+ * 按注册快照安全分发变更事件（trampoline 队列）：
+ * 遍历中若订阅者重入 setState / patchState / reset，状态与 revision 立即同步提交，
+ * 但后续通知压入 FIFO 队列，待当前轮次结束后按严格递增 revision 顺序依次派发，
+ * 杜绝后续监听器「先收到 rev 2 再收到过时 rev 1」的乱序现象，同时允许回调内退订其他订阅者。
  *
  * @template S
- * @param {S} initialState - 初始状态（普通对象与数组默认生成顶层冻结快照）
- * @param {StoreOptions<S>} [options]
- * @returns {Store<S>}
+ * @param {Set<{ listener: StoreListener<S>, active: boolean, minRevision: number }>} subscribers
  */
-export function createStore(initialState?: any, options: any = {}): any {
-  const equals: any = typeof options?.equals === "function" ? options.equals : shallowEqual;
-  const shouldFreeze = options?.freeze !== false;
-  const onNotificationError: any = typeof options?.onNotificationError === "function" ? options.onNotificationError : null;
-
-  /** @type {S} */
-  const initialSnapshot: any = toSnapshot(initialState, shouldFreeze);
-  /** @type {S} */
-  let currentState: any = initialSnapshot;
-  /** @type {number} */
-  let revision: any = 0;
-
-  /** @type {Set<{ listener: StoreListener<S>, active: boolean, minRevision: number }>} */
-  const subscribers = new Set<any>();
-
-  /** @type {number} */
-  let batchDepth: any = 0;
-  /** @type {boolean} */
-  let batchDirty: any = false;
-  /** @type {S} */
-  let batchStartState: any = currentState;
-  /** @type {number} */
-  let batchStartRevision: any = revision;
-  /** @type {unknown} */
-  let batchLastMeta: any = undefined;
-
+function createStoreNotifier(subscribers: Set<any>): (nextState?: any, prevState?: any, context?: any) => void {
   /** @type {Array<{ nextState: S, prevState: S, context: StoreChangeContext }>} */
   const pendingNotifications: any = [];
   /** @type {boolean} */
   let notifying: any = false;
 
-  /**
-   * 按注册快照安全分发变更事件（trampoline 队列）：
-   * 遍历中若订阅者重入 setState / patchState / reset，状态与 revision 立即同步提交，
-   * 但后续通知压入 FIFO 队列，待当前轮次结束后按严格递增 revision 顺序依次派发，
-   * 杜绝后续监听器「先收到 rev 2 再收到过时 rev 1」的乱序现象，同时允许回调内退订其他订阅者。
-   *
-   * @param {S} nextState
-   * @param {S} prevState
-   * @param {StoreChangeContext} context
-   */
-  function notify(nextState?: any, prevState?: any, context?: any): any {
+  return function notify(nextState?: any, prevState?: any, context?: any): any {
     if (!subscribers.size && !notifying) return;
     pendingNotifications.push({ nextState, prevState, context });
     if (notifying) return;
@@ -207,7 +173,56 @@ export function createStore(initialState?: any, options: any = {}): any {
     if (listenerErrors.length > 1) {
       throw new AggregateError(listenerErrors, `Store 通知期间有 ${listenerErrors.length} 个订阅者抛出异常`);
     }
+  };
+}
+
+function reportBatchNotificationError(notifyError: any, batchError: any, onNotificationError: any): void {
+  if (onNotificationError) {
+    try {
+      onNotificationError(notifyError, batchError);
+    } catch {
+      // 防止诊断回调本身二次抛错覆写事务体原始异常
+    }
+  } else if (typeof console !== "undefined" && typeof console.error === "function") {
+    console.error("[core/store] batch 事务抛错后派发订阅通知失败：", notifyError);
   }
+}
+
+/**
+ * 创建轻量零依赖响应式 Store。
+ *
+ * @template S
+ * @param {S} initialState - 初始状态（普通对象与数组默认生成顶层冻结快照）
+ * @param {StoreOptions<S>} [options]
+ * @returns {Store<S>}
+ */
+export function createStore(initialState?: any, options: any = {}): any {
+  const equals: any = typeof options?.equals === "function" ? options.equals : shallowEqual;
+  const shouldFreeze = options?.freeze !== false;
+  const onNotificationError: any = typeof options?.onNotificationError === "function" ? options.onNotificationError : null;
+
+  /** @type {S} */
+  const initialSnapshot: any = toSnapshot(initialState, shouldFreeze);
+  /** @type {S} */
+  let currentState: any = initialSnapshot;
+  /** @type {number} */
+  let revision: any = 0;
+
+  /** @type {Set<{ listener: StoreListener<S>, active: boolean, minRevision: number }>} */
+  const subscribers = new Set<any>();
+
+  /** @type {number} */
+  let batchDepth: any = 0;
+  /** @type {boolean} */
+  let batchDirty: any = false;
+  /** @type {S} */
+  let batchStartState: any = currentState;
+  /** @type {number} */
+  let batchStartRevision: any = revision;
+  /** @type {unknown} */
+  let batchLastMeta: any = undefined;
+
+  const notify = createStoreNotifier(subscribers);
 
   /**
    * 统一提交已解析的新状态：执行等价性去重、冻结快照、单调推进 revision 并派发或记账批通知。
@@ -406,15 +421,7 @@ export function createStore(initialState?: any, options: any = {}): any {
             try {
               notify(currentState, startState, context);
             } catch (notifyError: any) {
-              if (onNotificationError) {
-                try {
-                  onNotificationError(notifyError, batchError);
-                } catch {
-                  // 防止诊断回调本身二次抛错覆写事务体原始异常
-                }
-              } else if (typeof console !== "undefined" && typeof console.error === "function") {
-                console.error("[core/store] batch 事务抛错后派发订阅通知失败：", notifyError);
-              }
+              reportBatchNotificationError(notifyError, batchError, onNotificationError);
             }
           } else {
             notify(currentState, startState, context);

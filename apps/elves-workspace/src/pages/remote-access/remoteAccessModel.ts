@@ -43,6 +43,10 @@ export interface RemoteAccessSettings {
   port: number;
   zrokSetupValue: string;
   deviceSessionHours: number;
+  // 按 6072e9be6 恢复（LP-0662）：旧位置 assets/harness/features/remote-access.js:21-30
+  // 仅作为后端配置透传字段保留默认值（不在远程会话页渲染开关），防止提交 saveSettings 时重置服务端策略。
+  readOnly: boolean;
+  allowApprovals: boolean;
 }
 
 export interface FrpConfig {
@@ -175,6 +179,8 @@ export const DEFAULT_REMOTE_ACCESS_SETTINGS: Readonly<RemoteAccessSettings> = Ob
   port: DEFAULT_REMOTE_PORT,
   zrokSetupValue: "",
   deviceSessionHours: 0,
+  readOnly: false,
+  allowApprovals: true,
 });
 
 export const DEFAULT_FRP_CONFIG: Readonly<FrpConfig> = Object.freeze({
@@ -223,6 +229,33 @@ export function normalizeFrpServerAddress(value: string | null | undefined): str
   } catch {
     return trimmed;
   }
+}
+
+/**
+ * 主链路 Tab 切换纯判定（按 6072e9be6 恢复（LP-0659）：旧位置 assets/harness/features/remote-access.js:436-457）：
+ * 禁用或重复点击/导航到当前已选中的主链路时忽略变更，不清空当前操作反馈（primaryFeedback）。
+ */
+export function resolvePrimaryTabChange(
+  current: PrimaryProvider,
+  next: PrimaryProvider,
+  disabled = false,
+): { readonly changed: boolean; readonly next: PrimaryProvider; readonly clearFeedback: boolean } {
+  if (disabled || current === next) {
+    return { changed: false, next: current, clearFeedback: false };
+  }
+  return { changed: true, next, clearFeedback: true };
+}
+
+/**
+ * FRP 服务器地址失焦规范化纯判定（按 6072e9be6 恢复（LP-0660）：旧位置 assets/harness/features/remote-access.js:619-626）：
+ * 仅在归一化结果与当前输入不同时写回 serverAddr，且绝不清空已有的 primaryFeedback。
+ */
+export function resolveFrpServerBlur(config: FrpConfig): { readonly changed: boolean; readonly nextConfig: FrpConfig; readonly clearFeedback: false } {
+  const normalized = normalizeFrpServerAddress(config.serverAddr);
+  if (normalized === config.serverAddr) {
+    return { changed: false, nextConfig: config, clearFeedback: false };
+  }
+  return { changed: true, nextConfig: { ...config, serverAddr: normalized }, clearFeedback: false };
 }
 
 /**

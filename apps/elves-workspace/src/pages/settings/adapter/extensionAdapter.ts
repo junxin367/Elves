@@ -305,6 +305,26 @@ function normalizeInstanceDiffs(raw: unknown): McpInstanceDiff[] | undefined {
   return diffs.length > 0 ? diffs : undefined;
 }
 
+function buildExtensionMatrixBaseResponse(
+  root: Record<string, unknown>,
+  instances: McpMatrixResponse["instances"],
+  entries: ExtensionMatrixEntry[],
+): McpMatrixResponse {
+  return {
+    registryRevision: typeof root.registryRevision === "string" ? root.registryRevision : "",
+    desktopManagement: Boolean(root.desktopManagement),
+    remoteMasked: Boolean(root.remoteMasked),
+    readOnly: Boolean(root.readOnly),
+    instances,
+    entries,
+    discovered: Array.isArray(root.discovered) ? root.discovered : [],
+    snapshotSeq: typeof root.snapshotSeq === "number" ? root.snapshotSeq : undefined,
+    batchReport: root.batchReport && typeof root.batchReport === "object" ? (root.batchReport as ExtensionBatchReport) : undefined,
+    syncReport: root.syncReport && typeof root.syncReport === "object" ? (root.syncReport as ExtensionSyncReport) : undefined,
+    importedCount: typeof root.importedCount === "number" ? root.importedCount : undefined,
+  };
+}
+
 export function normalizeMcpMatrixResponse(response: unknown): McpMatrixResponse {
   const root = asRecord(response);
   const instances = normalizeMatrixInstances(root.instances);
@@ -342,19 +362,7 @@ export function normalizeMcpMatrixResponse(response: unknown): McpMatrixResponse
     })
     .filter((entry): entry is ExtensionMatrixEntry => entry !== null);
 
-  return {
-    registryRevision: typeof root.registryRevision === "string" ? root.registryRevision : "",
-    desktopManagement: Boolean(root.desktopManagement),
-    remoteMasked: Boolean(root.remoteMasked),
-    readOnly: Boolean(root.readOnly),
-    instances,
-    entries,
-    discovered: Array.isArray(root.discovered) ? root.discovered : [],
-    snapshotSeq: typeof root.snapshotSeq === "number" ? root.snapshotSeq : undefined,
-    batchReport: root.batchReport && typeof root.batchReport === "object" ? (root.batchReport as ExtensionBatchReport) : undefined,
-    syncReport: root.syncReport && typeof root.syncReport === "object" ? (root.syncReport as ExtensionSyncReport) : undefined,
-    importedCount: typeof root.importedCount === "number" ? root.importedCount : undefined,
-  };
+  return buildExtensionMatrixBaseResponse(root, instances, entries);
 }
 
 export function normalizeSkillsMatrixResponse(response: unknown): SkillsMatrixResponse {
@@ -384,18 +392,8 @@ export function normalizeSkillsMatrixResponse(response: unknown): SkillsMatrixRe
     .filter((entry): entry is ExtensionMatrixEntry => entry !== null);
 
   return {
-    registryRevision: typeof root.registryRevision === "string" ? root.registryRevision : "",
+    ...buildExtensionMatrixBaseResponse(root, instances, entries),
     canonicalDirPath,
-    desktopManagement: Boolean(root.desktopManagement),
-    remoteMasked: Boolean(root.remoteMasked),
-    readOnly: Boolean(root.readOnly),
-    instances,
-    entries,
-    discovered: Array.isArray(root.discovered) ? root.discovered : [],
-    snapshotSeq: typeof root.snapshotSeq === "number" ? root.snapshotSeq : undefined,
-    batchReport: root.batchReport && typeof root.batchReport === "object" ? (root.batchReport as ExtensionBatchReport) : undefined,
-    syncReport: root.syncReport && typeof root.syncReport === "object" ? (root.syncReport as ExtensionSyncReport) : undefined,
-    importedCount: typeof root.importedCount === "number" ? root.importedCount : undefined,
   };
 }
 
@@ -428,16 +426,18 @@ interface HotCacheBucket<T> {
   inflight: { scopeKey: string; epoch: number; promise: Promise<T> } | null;
 }
 
-function createHotCacheBucket<T>(): HotCacheBucket<T> {
-  return { scopeKey: "", loadedAt: 0, epoch: 0, snapshot: null, inflight: null };
+interface MatrixHotCache<T> {
+  readonly read: (force?: boolean, signal?: AbortSignal, readOpts?: ExtensionReadOptions) => Promise<T>;
+  readonly preload: () => Promise<T | null>;
+  readonly peek: () => { snapshot: T; fresh: boolean } | null;
+  readonly clear: () => void;
+  readonly mutate: (payload: Record<string, unknown>, signal?: AbortSignal) => Promise<T>;
 }
 
-export function createExtensionAdapter(client: SettingsHttpClient, options: { getScopeKey?: () => string } = {}): ExtensionAdapter {
-  const getScopeKey = options.getScopeKey ?? (() => "default");
-  const mcpBucket = createHotCacheBucket<McpMatrixResponse>();
-  const skillsBucket = createHotCacheBucket<SkillsMatrixResponse>();
+function createMatrixHotCache<T>(client: SettingsHttpClient, endpoint: string, normalize: (raw: unknown) => T, getScopeKey: () => string): MatrixHotCache<T> {
+  const bucket: HotCacheBucket<T> = { scopeKey: "", loadedAt: 0, epoch: 0, snapshot: null, inflight: null };
 
-  const clearBucket = <T>(bucket: HotCacheBucket<T>) => {
+  const clear = () => {
     bucket.epoch += 1;
     bucket.inflight = null;
     bucket.scopeKey = "";
@@ -445,31 +445,24 @@ export function createExtensionAdapter(client: SettingsHttpClient, options: { ge
     bucket.snapshot = null;
   };
 
-  const peekBucket = <T>(bucket: HotCacheBucket<T>): { snapshot: T; fresh: boolean } | null => {
+  const peek = (): { snapshot: T; fresh: boolean } | null => {
     const key = getScopeKey();
     if (!key || bucket.scopeKey !== key || !bucket.snapshot) return null;
     return { snapshot: bucket.snapshot, fresh: Date.now() - bucket.loadedAt < HOT_CACHE_TTL_MS };
   };
 
-  const writeBucket = <T>(bucket: HotCacheBucket<T>, snapshot: T, expectedScope: string) => {
+  const write = (snapshot: T, expectedScope: string) => {
     if (!expectedScope || getScopeKey() !== expectedScope) return;
     bucket.scopeKey = expectedScope;
     bucket.loadedAt = Date.now();
     bucket.snapshot = snapshot;
   };
 
-  const readMatrixWithCache = async <T>(
-    endpoint: string,
-    bucket: HotCacheBucket<T>,
-    normalize: (raw: unknown) => T,
-    force: boolean,
-    signal?: AbortSignal,
-    readOpts: ExtensionReadOptions = {},
-  ): Promise<T> => {
+  const read = async (force = false, signal?: AbortSignal, readOpts: ExtensionReadOptions = {}): Promise<T> => {
     const scopeKey = getScopeKey();
     const useCache = readOpts.useHotCache === true;
     if (!force && useCache) {
-      const cached = peekBucket(bucket);
+      const cached = peek();
       if (cached?.fresh) return cached.snapshot;
     }
     const resourcePriority = readOpts.background ? "background" : "foreground";
@@ -484,7 +477,7 @@ export function createExtensionAdapter(client: SettingsHttpClient, options: { ge
         .then(raw => {
           const parsed = normalize(raw);
           if (bucket.epoch === startEpoch) {
-            writeBucket(bucket, parsed, scopeKey);
+            write(parsed, scopeKey);
           }
           return parsed;
         })
@@ -499,37 +492,42 @@ export function createExtensionAdapter(client: SettingsHttpClient, options: { ge
     const raw = await client.post(endpoint, { action: "read", force: Boolean(force) }, { signal, resourcePriority });
     const parsed = normalize(raw);
     if (bucket.epoch === startEpoch && scopeKey) {
-      writeBucket(bucket, parsed, scopeKey);
+      write(parsed, scopeKey);
     }
     return parsed;
   };
 
-  const applyMutationSnapshot = <T>(bucket: HotCacheBucket<T>, snapshot: T, scopeKey: string): T => {
+  const preload = async (): Promise<T | null> => {
+    const cached = peek();
+    if (cached?.fresh) return cached.snapshot;
+    try {
+      return await read(false, undefined, { background: true, useHotCache: true });
+    } catch {
+      return null;
+    }
+  };
+
+  const mutate = async (payload: Record<string, unknown>, signal?: AbortSignal): Promise<T> => {
+    const scope = getScopeKey();
+    const raw = await client.post(endpoint, payload, { signal });
+    const snapshot = normalize(raw);
     bucket.epoch += 1;
     bucket.inflight = null;
-    writeBucket(bucket, snapshot, scopeKey);
+    write(snapshot, scope);
     return snapshot;
   };
 
-  return {
-    readMcpMatrix: (force = false, signal, readOpts) =>
-      readMatrixWithCache("/api/settings/mcp", mcpBucket, normalizeMcpMatrixResponse, force, signal, readOpts),
-    preloadMcpMatrix: async () => {
-      const cached = peekBucket(mcpBucket);
-      if (cached?.fresh) return cached.snapshot;
-      try {
-        return await readMatrixWithCache("/api/settings/mcp", mcpBucket, normalizeMcpMatrixResponse, false, undefined, { background: true, useHotCache: true });
-      } catch {
-        return null;
-      }
-    },
-    peekMcpCache: () => peekBucket(mcpBucket),
-    clearMcpCache: () => clearBucket(mcpBucket),
+  return { read, preload, peek, clear, mutate };
+}
 
-    toggleMcp: async (input, signal) => {
-      const scope = getScopeKey();
-      const raw = await client.post(
-        "/api/settings/mcp",
+function createMcpExtensionMethods(client: SettingsHttpClient, mcpCache: MatrixHotCache<McpMatrixResponse>) {
+  return {
+    readMcpMatrix: (force = false, signal?: AbortSignal, readOpts?: ExtensionReadOptions) => mcpCache.read(force, signal, readOpts),
+    preloadMcpMatrix: () => mcpCache.preload(),
+    peekMcpCache: () => mcpCache.peek(),
+    clearMcpCache: () => mcpCache.clear(),
+    toggleMcp: (input: Parameters<ExtensionAdapter["toggleMcp"]>[0], signal?: AbortSignal) =>
+      mcpCache.mutate(
         {
           action: "toggle",
           id: input.id,
@@ -538,15 +536,10 @@ export function createExtensionAdapter(client: SettingsHttpClient, options: { ge
           expectedRegistryRevision: input.expectedRegistryRevision,
           expectedInstanceRevision: input.expectedInstanceRevision,
         },
-        { signal },
-      );
-      return applyMutationSnapshot(mcpBucket, normalizeMcpMatrixResponse(raw), scope);
-    },
-
-    toggleMcpBatch: async (input, signal) => {
-      const scope = getScopeKey();
-      const raw = await client.post(
-        "/api/settings/mcp",
+        signal,
+      ),
+    toggleMcpBatch: (input: Parameters<ExtensionAdapter["toggleMcpBatch"]>[0], signal?: AbortSignal) =>
+      mcpCache.mutate(
         {
           action: "toggleBatch",
           id: input.id,
@@ -554,16 +547,11 @@ export function createExtensionAdapter(client: SettingsHttpClient, options: { ge
           targets: input.targets.map(t => ({ instanceId: t.instanceId, expectedInstanceRevision: t.expectedInstanceRevision })),
           expectedRegistryRevision: input.expectedRegistryRevision,
         },
-        { signal },
-      );
-      return applyMutationSnapshot(mcpBucket, normalizeMcpMatrixResponse(raw), scope);
-    },
-
-    upsertMcp: async (input, signal) => {
-      const scope = getScopeKey();
+        signal,
+      ),
+    upsertMcp: (input: Parameters<ExtensionAdapter["upsertMcp"]>[0], signal?: AbortSignal) => {
       const mode = input.mode === "edit" ? "update" : input.mode;
-      const raw = await client.post(
-        "/api/settings/mcp",
+      return mcpCache.mutate(
         {
           action: "upsert",
           mode,
@@ -572,84 +560,56 @@ export function createExtensionAdapter(client: SettingsHttpClient, options: { ge
           expectedRegistryRevision: input.expectedRegistryRevision,
           expectedInstanceRevisions: input.expectedInstanceRevisions ?? {},
         },
-        { signal },
+        signal,
       );
-      return applyMutationSnapshot(mcpBucket, normalizeMcpMatrixResponse(raw), scope);
     },
-
-    deleteMcp: async (input, signal) => {
-      const scope = getScopeKey();
-      const raw = await client.post(
-        "/api/settings/mcp",
+    deleteMcp: (input: Parameters<ExtensionAdapter["deleteMcp"]>[0], signal?: AbortSignal) =>
+      mcpCache.mutate(
         {
           action: "delete",
           id: input.id,
           expectedRegistryRevision: input.expectedRegistryRevision,
           expectedInstanceRevisions: input.expectedInstanceRevisions ?? {},
         },
-        { signal },
-      );
-      return applyMutationSnapshot(mcpBucket, normalizeMcpMatrixResponse(raw), scope);
-    },
-
-    importMcp: async (input, signal) => {
-      const scope = getScopeKey();
-      const raw = await client.post(
-        "/api/settings/mcp",
+        signal,
+      ),
+    importMcp: (input: Parameters<ExtensionAdapter["importMcp"]>[0], signal?: AbortSignal) =>
+      mcpCache.mutate(
         {
           action: "import",
           items: input.items.map(item => ({ id: item.id, sourceInstanceId: item.sourceInstanceId })),
           expectedRegistryRevision: input.expectedRegistryRevision,
           expectedInstanceRevisions: input.expectedInstanceRevisions ?? {},
         },
-        { signal },
-      );
-      return applyMutationSnapshot(mcpBucket, normalizeMcpMatrixResponse(raw), scope);
-    },
-
-    previewMcp: async (id, wsl = false, signal) => {
+        signal,
+      ),
+    previewMcp: async (id: string, wsl = false, signal?: AbortSignal) => {
       const raw = await client.post("/api/settings/mcp", { action: "preview", id, wsl: Boolean(wsl) }, { signal });
       const root = asRecord(raw);
       const previews = root.previews && typeof root.previews === "object" ? (root.previews as McpPreviewResponse["previews"]) : null;
       return { previews };
     },
-
-    syncMcp: async (input, signal) => {
-      const scope = getScopeKey();
-      const raw = await client.post(
-        "/api/settings/mcp",
+    syncMcp: (input: Parameters<ExtensionAdapter["syncMcp"]>[0], signal?: AbortSignal) =>
+      mcpCache.mutate(
         {
           action: "sync",
           id: input.id,
           expectedRegistryRevision: input.expectedRegistryRevision,
           expectedInstanceRevisions: input.expectedInstanceRevisions ?? {},
         },
-        { signal },
-      );
-      return applyMutationSnapshot(mcpBucket, normalizeMcpMatrixResponse(raw), scope);
-    },
+        signal,
+      ),
+  };
+}
 
-    readSkillsMatrix: (force = false, signal, readOpts) =>
-      readMatrixWithCache("/api/settings/skills", skillsBucket, normalizeSkillsMatrixResponse, force, signal, readOpts),
-    preloadSkillsMatrix: async () => {
-      const cached = peekBucket(skillsBucket);
-      if (cached?.fresh) return cached.snapshot;
-      try {
-        return await readMatrixWithCache("/api/settings/skills", skillsBucket, normalizeSkillsMatrixResponse, false, undefined, {
-          background: true,
-          useHotCache: true,
-        });
-      } catch {
-        return null;
-      }
-    },
-    peekSkillsCache: () => peekBucket(skillsBucket),
-    clearSkillsCache: () => clearBucket(skillsBucket),
-
-    toggleSkill: async (input, signal) => {
-      const scope = getScopeKey();
-      const raw = await client.post(
-        "/api/settings/skills",
+function createSkillExtensionMethods(client: SettingsHttpClient, skillsCache: MatrixHotCache<SkillsMatrixResponse>) {
+  return {
+    readSkillsMatrix: (force = false, signal?: AbortSignal, readOpts?: ExtensionReadOptions) => skillsCache.read(force, signal, readOpts),
+    preloadSkillsMatrix: () => skillsCache.preload(),
+    peekSkillsCache: () => skillsCache.peek(),
+    clearSkillsCache: () => skillsCache.clear(),
+    toggleSkill: (input: Parameters<ExtensionAdapter["toggleSkill"]>[0], signal?: AbortSignal) =>
+      skillsCache.mutate(
         {
           action: "toggle",
           id: input.id,
@@ -658,15 +618,10 @@ export function createExtensionAdapter(client: SettingsHttpClient, options: { ge
           expectedRegistryRevision: input.expectedRegistryRevision,
           expectedInstanceRevision: input.expectedInstanceRevision,
         },
-        { signal },
-      );
-      return applyMutationSnapshot(skillsBucket, normalizeSkillsMatrixResponse(raw), scope);
-    },
-
-    toggleSkillBatch: async (input, signal) => {
-      const scope = getScopeKey();
-      const raw = await client.post(
-        "/api/settings/skills",
+        signal,
+      ),
+    toggleSkillBatch: (input: Parameters<ExtensionAdapter["toggleSkillBatch"]>[0], signal?: AbortSignal) =>
+      skillsCache.mutate(
         {
           action: "toggleBatch",
           id: input.id,
@@ -674,17 +629,12 @@ export function createExtensionAdapter(client: SettingsHttpClient, options: { ge
           targets: input.targets.map(t => ({ instanceId: t.instanceId, expectedInstanceRevision: t.expectedInstanceRevision })),
           expectedRegistryRevision: input.expectedRegistryRevision,
         },
-        { signal },
-      );
-      return applyMutationSnapshot(skillsBucket, normalizeSkillsMatrixResponse(raw), scope);
-    },
-
-    upsertSkill: async (input, signal) => {
-      const scope = getScopeKey();
+        signal,
+      ),
+    upsertSkill: (input: Parameters<ExtensionAdapter["upsertSkill"]>[0], signal?: AbortSignal) => {
       const mode = input.mode === "edit" ? "update" : input.mode;
       const trimmedId = input.draft.id.trim();
-      const raw = await client.post(
-        "/api/settings/skills",
+      return skillsCache.mutate(
         {
           action: "upsert",
           mode,
@@ -698,41 +648,29 @@ export function createExtensionAdapter(client: SettingsHttpClient, options: { ge
           expectedRegistryRevision: input.expectedRegistryRevision,
           expectedInstanceRevisions: input.expectedInstanceRevisions ?? {},
         },
-        { signal },
+        signal,
       );
-      return applyMutationSnapshot(skillsBucket, normalizeSkillsMatrixResponse(raw), scope);
     },
-
-    deleteSkill: async (input, signal) => {
-      const scope = getScopeKey();
-      const raw = await client.post(
-        "/api/settings/skills",
+    deleteSkill: (input: Parameters<ExtensionAdapter["deleteSkill"]>[0], signal?: AbortSignal) =>
+      skillsCache.mutate(
         {
           action: "delete",
           id: input.id,
           expectedRegistryRevision: input.expectedRegistryRevision,
           expectedInstanceRevisions: input.expectedInstanceRevisions ?? {},
         },
-        { signal },
-      );
-      return applyMutationSnapshot(skillsBucket, normalizeSkillsMatrixResponse(raw), scope);
-    },
-
-    importSkills: async (input, signal) => {
-      const scope = getScopeKey();
-      const raw = await client.post(
-        "/api/settings/skills",
+        signal,
+      ),
+    importSkills: (input: Parameters<ExtensionAdapter["importSkills"]>[0], signal?: AbortSignal) =>
+      skillsCache.mutate(
         {
           action: "import",
           items: input.items.map(item => ({ id: item.id, sourceInstanceId: item.sourceInstanceId })),
           expectedRegistryRevision: input.expectedRegistryRevision,
         },
-        { signal },
-      );
-      return applyMutationSnapshot(skillsBucket, normalizeSkillsMatrixResponse(raw), scope);
-    },
-
-    readSkillDetail: async (id, signal) => {
+        signal,
+      ),
+    readSkillDetail: async (id: string, signal?: AbortSignal) => {
       const raw = await client.post("/api/settings/skills", { action: "detail", id }, { signal });
       const root = asRecord(raw);
       const files = Array.isArray(root.files)
@@ -757,5 +695,16 @@ export function createExtensionAdapter(client: SettingsHttpClient, options: { ge
         targetPaths: Array.isArray(root.targetPaths) ? root.targetPaths : [],
       };
     },
+  };
+}
+
+export function createExtensionAdapter(client: SettingsHttpClient, options: { getScopeKey?: () => string } = {}): ExtensionAdapter {
+  const getScopeKey = options.getScopeKey ?? (() => "default");
+  const mcpCache = createMatrixHotCache(client, "/api/settings/mcp", normalizeMcpMatrixResponse, getScopeKey);
+  const skillsCache = createMatrixHotCache(client, "/api/settings/skills", normalizeSkillsMatrixResponse, getScopeKey);
+
+  return {
+    ...createMcpExtensionMethods(client, mcpCache),
+    ...createSkillExtensionMethods(client, skillsCache),
   };
 }

@@ -3,8 +3,32 @@
 //   完整支持注入宿主 channels.js / request-scheduler.js / events-client.js / stream-pacer.js；
 // - 统一封装 Idempotency-Key、超时控制、401 设备授权失效边界与 RemoteReceipt 回执状态裁决。
 
+import {
+  WORKSPACE_READ_ENDPOINT_BY_PATH,
+  isNetworkFailure,
+  measurementsExcludingOrigin,
+  raceRemoteRead,
+  requestRemote,
+  validateRemoteReceipt,
+} from "../../../../../assets/harness/channels.js";
+import { REQUEST_PRIORITY, bumpReadMutationEpoch, getReadMutationEpoch, promoteScheduledSignal } from "../../../../../assets/harness/core/request-scheduler.js";
+import { receiveDiagnosticRequest as defaultReceiveDiagnosticRequest } from "../../../../../assets/harness/diagnostics.js";
 import { operationErrorState, receiptResultState } from "../../protocol/api";
+import { currentChannelMeasurements, markMessageChannelUnavailable } from "../../protocol/session/connection-state";
 import type { BindHostStreamPacerOptions, HostStreamPacerRegisterFn, StreamPacerExternalStore } from "../../stores/streamPacerStore";
+
+// 延迟加载 assets/harness/pwa.js：保留浏览器侧真实 beginPwaForegroundWork，避免无 document 的 Node 环境导入崩溃。（LP-0426 按 6072e9be6 恢复）
+let defaultBeginPwaForegroundWork: (options?: { readonly priority?: RuntimeResourcePriority }) => () => void = () => () => {};
+if (typeof document !== "undefined") {
+  void import("../../../../../assets/harness/pwa.js").then(
+    mod => {
+      if (typeof mod?.beginPwaForegroundWork === "function") {
+        defaultBeginPwaForegroundWork = mod.beginPwaForegroundWork as (options?: { readonly priority?: RuntimeResourcePriority }) => () => void;
+      }
+    },
+    () => undefined,
+  );
+}
 
 export type RuntimeHttpMethod = "GET" | "POST" | "DELETE";
 export type RuntimeResourcePriority = "foreground" | "background";
@@ -59,14 +83,18 @@ export type HostWsReadFn = (params: {
   readonly action: string;
   readonly payload: unknown;
   readonly signal?: AbortSignal;
+  readonly buildError?: (status: number, body: unknown) => RuntimeApiError;
+  readonly onChannelFailure?: (origin: string) => void;
 }) => Promise<{ readonly handled: boolean; readonly value?: unknown }>;
 
 export type HostScheduleRequestFn = <T>(params: {
   readonly path: string;
   readonly priority: RuntimeResourcePriority;
+  readonly dedupeKey?: string | null;
   readonly signal?: AbortSignal;
+  readonly callerSignal?: AbortSignal;
   readonly isSidePanel?: boolean;
-  readonly run: (signal: AbortSignal | undefined) => Promise<T>;
+  readonly run: (signal: AbortSignal | undefined, acquireHttpSlot?: () => Promise<(() => void) | null>) => Promise<T>;
 }) => Promise<T>;
 
 export interface HostStreamPacerAdapter {
@@ -101,6 +129,10 @@ export interface RuntimeTransport extends RuntimeTransportContext {
 export interface RuntimeApiErrorInit {
   readonly status?: number;
   readonly errorCode?: string;
+  // 按 6072e9be6 恢复（LP-0424）：旧位置 assets/harness/features/api.js:155-158
+  readonly onboardingCommand?: string;
+  readonly instanceLabel?: string;
+  readonly conflictInstanceId?: string;
   readonly operationState?: RuntimeOperationState;
   readonly outcomeUnknown?: boolean;
   readonly notSubmitted?: boolean;
@@ -120,6 +152,9 @@ export class RuntimeApiError extends Error {
   /** 兼容宿主 api.js 约定：数字 HTTP 状态码同步挂在 code */
   readonly code?: number;
   readonly errorCode?: string;
+  readonly onboardingCommand?: string;
+  readonly instanceLabel?: string;
+  readonly conflictInstanceId?: string;
   readonly operationState?: RuntimeOperationState;
   readonly outcomeUnknown: boolean;
   readonly notSubmitted: boolean;
@@ -137,6 +172,9 @@ export class RuntimeApiError extends Error {
     this.status = init.status;
     this.code = init.status;
     this.errorCode = init.errorCode;
+    this.onboardingCommand = init.onboardingCommand;
+    this.instanceLabel = init.instanceLabel;
+    this.conflictInstanceId = init.conflictInstanceId;
     this.operationState = init.operationState;
     this.outcomeUnknown = Boolean(init.outcomeUnknown);
     this.notSubmitted = Boolean(init.notSubmitted);
@@ -170,6 +208,46 @@ export function isRuntimeApiError(error: unknown): error is RuntimeApiError {
 
 export function isAbortError(error: unknown): boolean {
   return Boolean(error && typeof error === "object" && (error as { name?: unknown }).name === "AbortError");
+}
+
+/**
+ * 提升在途后台读请求的调度优先级（P3 → P2）并开启 PWA 前台保活。
+ * 按 6072e9be6 恢复（LP-0075）：旧位置 assets/harness/features/api.js:271-278
+ */
+export function promoteReadPriority(
+  request:
+    | {
+        resourcePriority?: RuntimeResourcePriority;
+        apiStarted?: boolean;
+        controller?: AbortController | null;
+        releasePriority?: (() => void) | null;
+      }
+    | null
+    | undefined,
+  resourcePriority: RuntimeResourcePriority,
+): void {
+  if (!request || resourcePriority === "background" || request.resourcePriority !== "background") return;
+  request.resourcePriority = "foreground";
+  if (request.apiStarted) request.releasePriority = defaultBeginPwaForegroundWork({ priority: "foreground" });
+  if (request.controller?.signal) {
+    promoteScheduledSignal(request.controller.signal, typeof REQUEST_PRIORITY === "object" ? REQUEST_PRIORITY.P2 : 2);
+  }
+}
+
+function cloneSharedReadPayload<T>(value: T): T {
+  if (value === null || typeof value !== "object") return value;
+  if (typeof globalThis.structuredClone === "function") {
+    try {
+      return globalThis.structuredClone(value);
+    } catch {
+      // 含不可克隆字段时回退 JSON 拷贝
+    }
+  }
+  try {
+    return JSON.parse(JSON.stringify(value)) as T;
+  } catch {
+    return value;
+  }
 }
 
 /** 生成符合后端校验规则（^[A-Za-z0-9-]{1,100}$）的幂等键 */
@@ -252,16 +330,31 @@ export function compactRecord(obj: Record<string, unknown>): Record<string, unkn
   return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined));
 }
 
-function defaultTimeoutForPath(path: string, bodyBytes: number): number {
+/** 按路径与请求体解析默认超时时间（毫秒）。 */
+export function resolveDefaultRequestTimeoutMs(path: string, body?: unknown, bodyBytes = 0): number {
   if (path === "/api/session" || path.startsWith("/api/receipts/")) return 15_000;
   if (path.startsWith("/api/read/")) return 60_000;
   if (path.startsWith("/api/action/")) return Math.min(20 * 60_000, 90_000 + Math.ceil(bodyBytes / 16_384) * 1_000);
+  // 手动升级与官方一键安装后端上限 10 分钟，前端超时放宽至 11 分钟，避免长下载被 45 秒设置超时误断。（LP-0200 按 6072e9be6 恢复）
+  if (path === "/api/settings/instance" && body && typeof body === "object") {
+    const operation = (body as { readonly operation?: unknown }).operation;
+    if (operation === "upgrade" || operation === "install") return 11 * 60_000;
+  }
   return 45_000;
+}
+
+function defaultTimeoutForPath(path: string, bodyBytes: number, body?: unknown): number {
+  return resolveDefaultRequestTimeoutMs(path, body, bodyBytes);
 }
 
 /** 将任意底层异常归一化为 RuntimeApiError */
 export function toRuntimeApiError(error: unknown, fallbackMessage = "请求失败，请稍后重试。"): RuntimeApiError {
   if (error instanceof RuntimeApiError) return error;
+  // 按 6072e9be6 恢复（LP-0404）：旧位置 assets/harness/channels.js:57、session-files.js:1490，
+  // 经 isNetworkFailure 拦截浏览器 fetch 网络失败（TypeError）转为中文并保留原 TypeError 为 cause，绝不透出英文 Failed to fetch。
+  if (isNetworkFailure(error)) {
+    return new RuntimeApiError("无法连接电脑端服务，请重试。", { cause: error });
+  }
   if (error && typeof error === "object") {
     const rec = error as Record<string, unknown>;
     const rawMsg = error instanceof Error ? error.message : typeof rec.message === "string" ? rec.message : "";
@@ -273,9 +366,24 @@ export function toRuntimeApiError(error: unknown, fallbackMessage = "请求失�
           : undefined;
     const opState =
       typeof rec.operationState === "string" && VALID_RECEIPT_STATES.has(rec.operationState) ? (rec.operationState as RuntimeOperationState) : undefined;
+    const rawDetails =
+      rec.details && typeof rec.details === "object" && !Array.isArray(rec.details)
+        ? (rec.details as Readonly<Record<string, unknown>>)
+        : rec.result && typeof rec.result === "object" && !Array.isArray(rec.result)
+          ? (rec.result as Readonly<Record<string, unknown>>)
+          : undefined;
+    const pickStr = (key: string): string | undefined => {
+      if (typeof rec[key] === "string" && (rec[key] as string).trim()) return (rec[key] as string).trim();
+      if (rawDetails && typeof rawDetails[key] === "string" && (rawDetails[key] as string).trim()) return (rawDetails[key] as string).trim();
+      return undefined;
+    };
+    // 按 6072e9be6 恢复（LP-0424）：旧位置 assets/harness/features/api.js:155-158
     return new RuntimeApiError(rawMsg.trim() || fallbackMessage, {
       status,
-      errorCode: typeof rec.errorCode === "string" && rec.errorCode.trim() ? rec.errorCode.trim() : undefined,
+      errorCode: pickStr("errorCode"),
+      onboardingCommand: pickStr("onboardingCommand"),
+      instanceLabel: pickStr("instanceLabel"),
+      conflictInstanceId: pickStr("conflictInstanceId"),
       operationState: opState,
       outcomeUnknown: rec.outcomeUnknown === true,
       notSubmitted: rec.notSubmitted === true || rec.notSent === true,
@@ -285,6 +393,7 @@ export function toRuntimeApiError(error: unknown, fallbackMessage = "请求失�
       receiptId: typeof rec.receiptId === "string" ? rec.receiptId : undefined,
       actionTimedOut: rec.actionTimedOut === true,
       responseReadFailed: rec.responseReadFailed === true,
+      details: rawDetails,
       cause: error,
     });
   }
@@ -293,11 +402,16 @@ export function toRuntimeApiError(error: unknown, fallbackMessage = "请求失�
 
 function buildErrorFromResponse(path: string, status: number, payload: unknown, contentType: string): RuntimeApiError {
   const rec = asRecord(payload);
-  const message = (typeof rec.message === "string" && rec.message.trim()) || (typeof rec.error === "string" && rec.error.trim()) || `HTTP ${status}`;
+  // 按 6072e9be6 恢复（LP-0426）：旧位置 assets/harness/features/api.js:145（保留服务端错误原文含首尾空白与换行，仅空串时回退 error / HTTP status）
+  const message = (typeof rec.message === "string" && rec.message) || (typeof rec.error === "string" && rec.error) || `HTTP ${status}`;
   const outcomeUnknown = rec.outcomeUnknown === true;
+  // 按 6072e9be6 恢复（LP-0424）：旧位置 assets/harness/features/api.js:155-158
   return new RuntimeApiError(message, {
     status,
     errorCode: typeof rec.errorCode === "string" ? rec.errorCode : undefined,
+    onboardingCommand: typeof rec.onboardingCommand === "string" ? rec.onboardingCommand : undefined,
+    instanceLabel: typeof rec.instanceLabel === "string" ? rec.instanceLabel : undefined,
+    conflictInstanceId: typeof rec.conflictInstanceId === "string" ? rec.conflictInstanceId : undefined,
     outcomeUnknown,
     notSubmitted: path.startsWith("/api/action/") && rec.notSent === true && !outcomeUnknown,
     backendAuthRequired: rec.backendAuthRequired === true || status === 424,
@@ -311,17 +425,54 @@ function isDeviceUnauthorizedError(path: string, error: RuntimeApiError): boolea
   return error.status === 401 && !error.backendAuthRequired && !error.secondaryChannel && !path.endsWith("/connect");
 }
 
-function resolveWsReadAction(path: string, method: RuntimeHttpMethod, idempotencyKey?: string | null): string | null {
+function isReadOnlySettingsPayload(path: string, body: unknown): boolean {
+  if (
+    !["/api/settings/permissions", "/api/settings/instructions", "/api/settings/claude-recap", "/api/settings/instance", "/api/settings/instance-api"].includes(
+      path,
+    )
+  ) {
+    return false;
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) return false;
+  const record = body as Record<string, unknown>;
+  return Object.keys(record).every(
+    k => k === "instanceId" || k === "section" || k === "backend" || k === "scope" || k === "forceReload" || (k === "operation" && record.operation === "read"),
+  );
+}
+
+const WORKSPACE_READ_ENDPOINTS_LOOKUP = WORKSPACE_READ_ENDPOINT_BY_PATH as ReadonlyMap<string, { readonly wsAction: string }>;
+
+function isMutatingApiRequest(path: string, method: RuntimeHttpMethod, body: unknown): boolean {
+  if (method === "GET" || body === undefined) return false;
+  if (path.startsWith("/api/read/")) return false;
+  if (isReadOnlySettingsPayload(path, body)) return false;
+  const record = body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : null;
+  if (path === "/api/settings/mcp" && record && (record.action === "read" || record.action === "preview")) return false;
+  if (path === "/api/settings/skills" && record && (record.action === "read" || record.action === "detail")) return false;
+  if (WORKSPACE_READ_ENDPOINTS_LOOKUP.has(path)) return false;
+  if (["/api/diagnostics", "/api/desktop/remote-access/status", "/api/desktop/remote-access/credentials"].includes(path)) return false;
+  if (path === "/api/settings/environments" && record?.force !== true) return false;
+  return true;
+}
+
+function resolveWsReadAction(path: string, method: RuntimeHttpMethod, idempotencyKey?: string | null, body?: unknown): string | null {
   if (idempotencyKey) return null;
   if (method === "POST" && path.startsWith("/api/read/")) {
     const action = path.slice("/api/read/".length);
     return action && action !== "harnessDiagnostics" ? action : null;
   }
   if (method === "POST" && path.startsWith("/api/workspace/")) {
+    const endpoint = WORKSPACE_READ_ENDPOINTS_LOOKUP.get(path);
+    if (endpoint) return endpoint.wsAction;
     const sub = path.slice("/api/".length);
     return WS_WORKSPACE_ACTIONS.has(sub) ? sub : null;
   }
-  return method === "GET" && path === "/api/settings/shared" ? "settings/shared" : null;
+  if (method === "GET" && ["/api/settings/shared", "/api/settings/conversation-naming", "/api/settings/prompt-optimization"].includes(path)) {
+    return path.slice("/api/".length);
+  }
+  if (method === "POST" && path === "/api/settings/environments") return "settings/environments";
+  if (method === "POST" && isReadOnlySettingsPayload(path, body)) return path.slice("/api/".length);
+  return null;
 }
 
 function unwrapActionReceipt<T>(raw: unknown, receiptId: string, options: RuntimeActionOptions): T {
@@ -354,6 +505,10 @@ function unwrapActionReceipt<T>(raw: unknown, receiptId: string, options: Runtim
   const failedStatus = typeof result.code === "number" && Number.isInteger(result.code) ? result.code : 422;
   throw new RuntimeApiError((typeof result.message === "string" && result.message) || "操作失败，请重试。", {
     status: failedStatus,
+    errorCode: typeof result.errorCode === "string" ? result.errorCode : undefined,
+    onboardingCommand: typeof result.onboardingCommand === "string" ? result.onboardingCommand : undefined,
+    instanceLabel: typeof result.instanceLabel === "string" ? result.instanceLabel : undefined,
+    conflictInstanceId: typeof result.conflictInstanceId === "string" ? result.conflictInstanceId : undefined,
     receiptId,
     operationState: "failed",
     outcomeUnknown: result.outcomeUnknown === true,
@@ -431,6 +586,22 @@ function assembleTransport(send: RuntimeTransport["request"], ctx: RuntimeTransp
   };
 }
 
+export type RemoteTransportRequestFn = (
+  path: string,
+  options: RequestInit,
+  consume: (response: Response) => Promise<unknown>,
+  measurements?: unknown,
+  onUnavailable?: ((origin: string) => void) | null,
+) => Promise<unknown>;
+
+export type RemoteTransportRaceReadFn = (
+  path: string,
+  options: RequestInit,
+  consume: (response: Response) => Promise<unknown>,
+  onLatency?: ((origin: string, latencyMs: number) => void) | null,
+  raceOptions?: { readonly recoveryProbe?: boolean },
+) => Promise<unknown>;
+
 export interface CreateFetchRuntimeTransportOptions extends RuntimeTransportContext {
   readonly baseUrl?: string;
   readonly fetchImpl?: typeof fetch;
@@ -438,23 +609,60 @@ export interface CreateFetchRuntimeTransportOptions extends RuntimeTransportCont
   readonly readOverWs?: HostWsReadFn | null;
   /** 可选注入宿主 request-scheduler.js::runScheduledRequest 实现优先级并发调度复用 */
   readonly scheduleRequest?: HostScheduleRequestFn | null;
+  /** 可选注入双通道请求/竞速函数（默认生产同源走 channels.js::requestRemote / raceRemoteRead，LP-0426） */
+  readonly remoteRequestFn?: RemoteTransportRequestFn | null;
+  readonly remoteRaceReadFn?: RemoteTransportRaceReadFn | null;
+  readonly onChannelLatency?: ((origin: string, latencyMs: number) => void) | null;
+  /** 可选注入 PWA 在途保活（默认走 assets/harness/pwa.js::beginPwaForegroundWork，LP-0426） */
+  readonly beginPwaForegroundWork?: (options?: { readonly priority?: RuntimeResourcePriority }) => () => void;
+  /** 可选注入诊断采样上报（默认走 assets/harness/diagnostics.js::receiveDiagnosticRequest，LP-0426） */
+  readonly receiveDiagnosticRequest?: (request: unknown) => void;
 }
 
-/** 创建默认 fetch 驱动（可无侵入挂接宿主 WS 快车道、请求调度器与事件流）的 RuntimeTransport 实例。 */
+/** 创建默认 fetch/双通道驱动（复用宿主 WS 快车道、并发去重、双通道竞速/故障切换、PWA 保活与诊断采样）的 RuntimeTransport 实例。 */
 export function createFetchRuntimeTransport(options: CreateFetchRuntimeTransportOptions = {}): RuntimeTransport {
   const baseUrl = (options.baseUrl ?? "").replace(/\/+$/, "");
+  // 按 6072e9be6 恢复（LP-0426）：旧位置 assets/harness/features/api.js:128-245
+  // 维护只读请求在途去重表，确保即使外层 scheduleRequest 包装未透传 dedupeKey，并发相同只读请求仍合并为单次底层传输。
+  const inFlightDedupe = new Map<string, Promise<unknown>>();
+  const beginPwaWork = options.beginPwaForegroundWork ?? ((opts?: { readonly priority?: RuntimeResourcePriority }) => defaultBeginPwaForegroundWork(opts));
+  const reportDiagnostics = options.receiveDiagnosticRequest ?? defaultReceiveDiagnosticRequest;
+
   const request: RuntimeTransport["request"] = async <T = unknown>(path: string, reqOpts: RuntimeRequestOptions = {}): Promise<T> => {
     const method: RuntimeHttpMethod = reqOpts.method ?? (reqOpts.body === undefined ? "GET" : "POST");
     const encodedBody = method === "GET" || reqOpts.body === undefined ? undefined : JSON.stringify(reqOpts.body);
     const bodyBytes = encodedBody ? (typeof TextEncoder === "function" ? new TextEncoder().encode(encodedBody).length : encodedBody.length * 2) : 0;
     const isAction = path.startsWith("/api/action/");
-    const timeoutMs = reqOpts.timeoutMs !== undefined ? reqOpts.timeoutMs : defaultTimeoutForPath(path, bodyBytes);
-    const controller = timeoutMs > 0 ? new AbortController() : null;
+    const resourcePriority: RuntimeResourcePriority = reqOpts.resourcePriority ?? "foreground";
+    const isMutating = isMutatingApiRequest(path, method, reqOpts.body);
+    if (isMutating) bumpReadMutationEpoch();
+
+    const readAction = !reqOpts.idempotencyKey && reqOpts.body !== undefined && path.startsWith("/api/read/") ? path.slice("/api/read/".length) : null;
+    const deviceId = typeof options.getDeviceId === "function" ? options.getDeviceId() : "";
+    const mutationEpoch = getReadMutationEpoch();
+    const dedupeKey = readAction && readAction !== "sidePresence" ? JSON.stringify([deviceId || "", mutationEpoch, path, encodedBody || "{}"]) : null;
+    // 按 6072e9be6 恢复（LP-0426 / LP-0075）：旧位置 assets/harness/features/api.js:128-245
+    // 有调度器时仍经 scheduleRequest 保留后台 P3 前台升格，同时在底层 run 入口始终按 dedupeKey 启用 inFlightDedupe，
+    // 确保传入不实现去重的 scheduleRequest 包装或无调度器模式下并发相同只读请求均合并为单次底层传输并隔离副本。
+    const hasScheduler = typeof options.scheduleRequest === "function";
+    const useDedupe = Boolean(dedupeKey);
     const callerSignal = reqOpts.signal;
+
+    if (callerSignal?.aborted) {
+      throw callerSignal.reason ?? new DOMException("Aborted", "AbortError");
+    }
+
+    const timeoutMs = reqOpts.timeoutMs !== undefined ? reqOpts.timeoutMs : defaultTimeoutForPath(path, bodyBytes, reqOpts.body);
+    const controller = timeoutMs > 0 ? new AbortController() : null;
     let timedOut = false;
-    const onCallerAbort = () => controller?.abort(callerSignal?.reason);
-    if (callerSignal?.aborted) onCallerAbort();
-    else if (controller && callerSignal) callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+    const bindCallerAbort = !useDedupe;
+    const onCallerAbort = () => {
+      if (bindCallerAbort) controller?.abort(callerSignal?.reason);
+    };
+    if (bindCallerAbort) {
+      if (callerSignal?.aborted) onCallerAbort();
+      else if (controller && callerSignal) callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+    }
     const timer =
       controller && timeoutMs > 0
         ? setTimeout(() => {
@@ -463,34 +671,18 @@ export function createFetchRuntimeTransport(options: CreateFetchRuntimeTransport
           }, timeoutMs)
         : null;
 
-    const executeFetch = async (transportSignal: AbortSignal | undefined): Promise<T> => {
-      const wsAction = reqOpts.preferWsRead !== false ? resolveWsReadAction(path, method, reqOpts.idempotencyKey) : null;
-      if (wsAction && typeof options.readOverWs === "function") {
-        const wsResult = await options.readOverWs({ action: wsAction, payload: reqOpts.body, signal: transportSignal });
-        if (wsResult.handled) return wsResult.value as T;
-      }
-      const headers: Record<string, string> = { ...(reqOpts.headers ?? {}) };
-      if (encodedBody !== undefined && !Object.keys(headers).some(k => k.toLowerCase() === "content-type")) {
-        headers["Content-Type"] = "application/json";
-      }
-      if (reqOpts.idempotencyKey) headers["Idempotency-Key"] = reqOpts.idempotencyKey;
+    const releaseForeground = !["/api/read/models", "/api/read/skills"].includes(path) ? beginPwaWork({ priority: resourcePriority }) : null;
 
-      const fetchFn = options.fetchImpl ?? globalThis.fetch;
-      if (typeof fetchFn !== "function") throw new RuntimeApiError("当前运行环境缺少 fetch 实现。", { notSubmitted: true });
-      const response = await fetchFn(`${baseUrl}${path}`, {
-        method,
-        credentials: "same-origin",
-        redirect: "error",
-        headers,
-        ...(encodedBody !== undefined ? { body: encodedBody } : {}),
-        ...(transportSignal ? { signal: transportSignal } : {}),
-        ...(reqOpts.keepalive === true ? { keepalive: true } : {}),
-      });
+    const consumeResponse = async (response: Response, transportSignal: AbortSignal | undefined): Promise<T> => {
       const contentType = response.headers?.get?.("Content-Type") ?? "";
       let parsed: unknown = null;
       try {
-        const text = await response.text();
-        if (text) parsed = JSON.parse(text);
+        if (typeof response.text === "function") {
+          const text = await response.text();
+          if (text) parsed = JSON.parse(text);
+        } else {
+          parsed = await response.json();
+        }
       } catch (parseErr) {
         if (transportSignal?.aborted) throw parseErr;
         if (response.ok) {
@@ -505,39 +697,178 @@ export function createFetchRuntimeTransport(options: CreateFetchRuntimeTransport
         parsed = { message: `HTTP ${response.status}` };
       }
       if (!response.ok) throw buildErrorFromResponse(path, response.status, parsed, contentType);
+      if (path.startsWith("/api/receipts/")) {
+        return validateRemoteReceipt(parsed, path.slice("/api/receipts/".length)) as T;
+      }
       return parsed as T;
     };
 
-    try {
-      const effectiveSignal = controller?.signal ?? callerSignal;
-      if (typeof options.scheduleRequest === "function") {
-        return await options.scheduleRequest({
-          path,
-          priority: reqOpts.resourcePriority ?? "foreground",
-          signal: effectiveSignal,
-          isSidePanel: reqOpts.isSidePanel,
-          run: executeFetch,
+    const readChannelMeasurements = () => (typeof location !== "undefined" && typeof location.origin === "string" ? currentChannelMeasurements() : []);
+
+    const executeFetch = async (transportSignal: AbortSignal | undefined, acquireHttpSlot?: () => Promise<(() => void) | null>): Promise<T> => {
+      let httpMeasurements = readChannelMeasurements();
+      let wsMarkedUnavailable = false;
+      const markWsOriginUnavailable = (origin: string) => {
+        if (!origin) return;
+        wsMarkedUnavailable = true;
+        markMessageChannelUnavailable(origin, httpMeasurements);
+        httpMeasurements = measurementsExcludingOrigin(origin, readChannelMeasurements());
+      };
+
+      const wsAction = reqOpts.preferWsRead !== false ? resolveWsReadAction(path, method, reqOpts.idempotencyKey, reqOpts.body) : null;
+      if (wsAction && typeof options.readOverWs === "function") {
+        let wsResult: { readonly handled: boolean; readonly value?: unknown } | null = null;
+        try {
+          wsResult = await options.readOverWs({
+            action: wsAction,
+            payload: reqOpts.body,
+            signal: transportSignal,
+            buildError: (status, rpcBody) => buildErrorFromResponse(path, status, rpcBody, "application/json"),
+            onChannelFailure: markWsOriginUnavailable,
+          });
+        } catch (wsError) {
+          // 仅当对端 WS 明确不支持 settings/* 只读动作（返回 404 Unsupported WS action）时回落原 HTTP 端点，其余业务/鉴权错误原样抛出。
+          const canFallbackUnsupportedSettingsWs =
+            wsAction.startsWith("settings/") && isRuntimeApiError(wsError) && wsError.status === 404 && /unsupported ws action/i.test(wsError.message);
+          if (!canFallbackUnsupportedSettingsWs) throw wsError;
+        }
+        if (wsResult?.handled) return wsResult.value as T;
+        if (!wsMarkedUnavailable) {
+          httpMeasurements = readChannelMeasurements();
+        }
+      }
+
+      const headers: Record<string, string> = { ...(reqOpts.headers ?? {}) };
+      if (encodedBody !== undefined && !Object.keys(headers).some(k => k.toLowerCase() === "content-type")) {
+        headers["Content-Type"] = "application/json";
+      }
+      if (reqOpts.idempotencyKey) headers["Idempotency-Key"] = reqOpts.idempotencyKey;
+      const fetchInit: RequestInit = {
+        method,
+        credentials: "same-origin",
+        redirect: "error",
+        headers,
+        ...(encodedBody !== undefined ? { body: encodedBody } : {}),
+        ...(transportSignal ? { signal: transportSignal } : {}),
+        ...(reqOpts.keepalive === true ? { keepalive: true } : {}),
+      };
+
+      const releaseSlot = typeof acquireHttpSlot === "function" ? await acquireHttpSlot() : null;
+      try {
+        const useInjectedDualChannel = typeof options.remoteRaceReadFn === "function" || typeof options.remoteRequestFn === "function";
+        const useBrowserDualChannel = !options.fetchImpl && baseUrl === "" && reqOpts.keepalive !== true && typeof window !== "undefined";
+        if (useInjectedDualChannel || useBrowserDualChannel) {
+          // 按 6072e9be6 恢复（LP-0671 / LP-0674）：旧位置 assets/harness/features/api.js:95-96；
+          // 显式 recoveryProbe 的 GET /api/session 始终透传给 raceRemoteRead / requestRemote，避免无 onChannelLatency 时丢失恢复探测标记。
+          const preferRace =
+            typeof options.remoteRaceReadFn === "function"
+              ? !isMutating
+              : path === "/api/session" && method === "GET" && (typeof options.onChannelLatency === "function" || reqOpts.recoveryProbe === true);
+          if (preferRace) {
+            const raceFn = options.remoteRaceReadFn ?? (raceRemoteRead as unknown as RemoteTransportRaceReadFn);
+            return (await raceFn(path, fetchInit, res => consumeResponse(res, transportSignal), options.onChannelLatency ?? null, {
+              recoveryProbe: reqOpts.recoveryProbe === true,
+            })) as T;
+          }
+          const reqFn = options.remoteRequestFn ?? (requestRemote as unknown as RemoteTransportRequestFn);
+          const remoteFetchInit = reqOpts.recoveryProbe === true ? ({ ...fetchInit, recoveryProbe: true } as RequestInit) : fetchInit;
+          return (await reqFn(
+            path,
+            remoteFetchInit,
+            res => consumeResponse(res, transportSignal),
+            httpMeasurements,
+            origin => markMessageChannelUnavailable(origin, httpMeasurements),
+          )) as T;
+        }
+
+        const fetchFn = options.fetchImpl ?? globalThis.fetch;
+        if (typeof fetchFn !== "function") throw new RuntimeApiError("当前运行环境缺少 fetch 实现。", { notSubmitted: true });
+        const response = await fetchFn(`${baseUrl}${path}`, fetchInit);
+        return await consumeResponse(response, transportSignal);
+      } finally {
+        if (typeof releaseSlot === "function") releaseSlot();
+      }
+    };
+
+    const runWithDedupe = (transportSignal: AbortSignal | undefined, acquireHttpSlot?: () => Promise<(() => void) | null>): Promise<T> => {
+      if (!dedupeKey) return executeFetch(transportSignal, acquireHttpSlot);
+      const existing = inFlightDedupe.get(dedupeKey) as Promise<T> | undefined;
+      if (existing) {
+        const waitSignal = callerSignal ?? transportSignal;
+        if (waitSignal?.aborted) return Promise.reject(waitSignal.reason ?? new DOMException("Aborted", "AbortError"));
+        if (!waitSignal) return existing.then(val => cloneSharedReadPayload(val));
+        return new Promise<T>((resolve, reject) => {
+          const onAbort = () => reject(waitSignal.reason ?? new DOMException("Aborted", "AbortError"));
+          waitSignal.addEventListener("abort", onAbort, { once: true });
+          existing.then(
+            val => {
+              waitSignal.removeEventListener("abort", onAbort);
+              resolve(cloneSharedReadPayload(val));
+            },
+            err => {
+              waitSignal.removeEventListener("abort", onAbort);
+              reject(err);
+            },
+          );
         });
       }
-      return await executeFetch(effectiveSignal);
-    } catch (rawError) {
-      if (timedOut) {
-        throw new RuntimeApiError(
-          isAction
-            ? "等待上传或回包已超时，正在核对原请求回执；不会自动重发。"
-            : path.startsWith("/api/read/")
-              ? "会话数据读取超时，请检查线路状态后重试。"
-              : "读取超时，请检查网络后重试。",
-          { outcomeUnknown: isAction, operationState: isAction ? "unknown" : undefined, actionTimedOut: isAction, cause: rawError },
-        );
+      let execPromise: Promise<T> | null = null;
+      execPromise = executeFetch(transportSignal, acquireHttpSlot).finally(() => {
+        if (execPromise && inFlightDedupe.get(dedupeKey) === execPromise) {
+          inFlightDedupe.delete(dedupeKey);
+        }
+      });
+      inFlightDedupe.set(dedupeKey, execPromise);
+      return execPromise;
+    };
+
+    return (async (): Promise<T> => {
+      try {
+        const effectiveSignal = controller?.signal ?? (useDedupe ? undefined : callerSignal);
+        const result = hasScheduler
+          ? await options.scheduleRequest!({
+              path,
+              priority: resourcePriority,
+              dedupeKey,
+              signal: effectiveSignal,
+              callerSignal,
+              isSidePanel: reqOpts.isSidePanel,
+              run: runWithDedupe,
+            })
+          : await runWithDedupe(effectiveSignal);
+
+        const receiptState = result && typeof result === "object" ? (result as { readonly state?: unknown }).state : undefined;
+        if (isMutating || (path.startsWith("/api/receipts/") && typeof receiptState === "string" && receiptState !== "pending")) {
+          bumpReadMutationEpoch();
+        }
+        if (path === "/api/session" && !callerSignal?.aborted && result && typeof result === "object") {
+          const diag = (result as { readonly diagnosticsRequest?: unknown }).diagnosticsRequest;
+          if (diag) reportDiagnostics(diag);
+        }
+        return result;
+      } catch (rawError) {
+        const normalizedForEpoch = isRuntimeApiError(rawError) ? rawError : toRuntimeApiError(rawError, `请求 ${path} 失败`);
+        if (isMutating && !normalizedForEpoch.notSubmitted) {
+          bumpReadMutationEpoch();
+        }
+        if (timedOut) {
+          throw new RuntimeApiError(
+            isAction
+              ? "等待上传或回包已超时，正在核对原请求回执；不会自动重发。"
+              : path.startsWith("/api/read/")
+                ? "会话数据读取超时，请检查线路状态后重试。"
+                : "读取超时，请检查网络后重试。",
+            { outcomeUnknown: isAction, operationState: isAction ? "unknown" : undefined, actionTimedOut: isAction, cause: rawError },
+          );
+        }
+        if (isAbortError(rawError)) throw rawError;
+        throw normalizedForEpoch;
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+        if (bindCallerAbort && controller && callerSignal) callerSignal.removeEventListener("abort", onCallerAbort);
+        if (typeof releaseForeground === "function") releaseForeground();
       }
-      if (isAbortError(rawError)) throw rawError;
-      const normalized = toRuntimeApiError(rawError, `请求 ${path} 失败`);
-      throw normalized;
-    } finally {
-      if (timer !== null) clearTimeout(timer);
-      if (controller && callerSignal) callerSignal.removeEventListener("abort", onCallerAbort);
-    }
+    })();
   };
   return assembleTransport(request, options);
 }

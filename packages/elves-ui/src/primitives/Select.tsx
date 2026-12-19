@@ -1,35 +1,32 @@
 import { Popover as BasePopover } from "@base-ui/react/popover";
-import {
-  type CSSProperties,
-  type CompositionEvent,
-  type KeyboardEvent,
-  type ReactNode,
-  type Ref,
-  type RefObject,
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-} from "react";
+import { type CSSProperties, type KeyboardEvent, type ReactNode, type Ref, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { cn } from "../lib/cn";
 import { useAutoMenuHorizontalAlign } from "../lib/useAutoMenuAlign";
 import { Icon } from "./Icon";
 import { SearchInput } from "./Input";
-import { useOverlayRegistration, useOverlayZIndex } from "./OverlayLayerContext";
+import { useOverlayZIndex } from "./OverlayLayerContext";
+import { MenuPopupHeader, MenuPopupNote, MenuPopupTail, MenuSectionGroup, resolveMenuPopupWidthStyle } from "./PopoverMenu";
 import {
   MODEL_MENU_MAX_WIDTH,
   MODEL_MENU_MIN_WIDTH,
   type MenuDescriptionPlacement,
   type MenuHelpConfig,
   type MenuNotePosition,
-  MenuPopupHeader,
-  MenuPopupNote,
+  type MenuPopoverControlProps,
   type MenuSearchMode,
   type MenuWidthStrategy,
-  MenuHelpLink,
-  resolveMenuPopupWidthStyle,
-  shouldShowMenuSearch,
-} from "./PopoverMenu";
+  applyPopupTabNavigationResult,
+  buildPopupTabNavInput,
+  findNextEnabledMenuIndex,
+  findTypeaheadOptionIndex,
+  groupMenuEntriesBySection,
+  guardPopupImeKeyDown,
+  isEventInMenuSearchWrap,
+  resolveMenuPopupStyle,
+  resolvePopupTabNavigation,
+  useMenuOverlayDismiss,
+  useMenuSearchSession,
+} from "./menuShared";
 
 /*
  * DESIGN.md 普通 Select 触发器宽度档位与 Elves 模型菜单宽度约束：
@@ -65,7 +62,7 @@ export interface SelectOption<T extends string = string> {
   labelClassName?: string;
 }
 
-export interface SelectProps<T extends string = string> {
+export interface SelectProps<T extends string = string> extends MenuPopoverControlProps {
   id?: string;
   options: ReadonlyArray<SelectOption<T>>;
   value?: T;
@@ -111,11 +108,17 @@ export interface SelectProps<T extends string = string> {
   footer?: ReactNode;
   /** 搜索模式：默认 "off"，仅在显式配置 "auto"(>=9 项且本次展开锁存) 或 "on" 时开启 */
   searchMode?: MenuSearchMode;
+  /** 按 6072e9be6 恢复（LP-0170）：旧位置 assets/harness/ui/popup.js:527 & ui/select.js:58-62；显式提供时允许在强制搜索/空目录下构造并提交自定义选项 */
+  selectCustomOption?: (query: string) => SelectOption<T> | null | undefined;
   /** 项目选择等场景仅按 label 匹配，不搜索路径 description 或 keywords */
   searchLabelOnly?: boolean;
   searchPlaceholder?: string;
   searchLabel?: string;
   emptyText?: string;
+  /** 搜索无匹配时的专用空态文案（按 6072e9be6 恢复，LP-0821） */
+  noMatchText?: string;
+  /** 未输入搜索词且无候选项时的专用空态文案（按 6072e9be6 恢复，LP-0821） */
+  noOptionsText?: string;
   /** 弹层宽度策略："trigger" 匹配触发器宽度，"model" 应用 250～350px 模型菜单宽度，也可传具体像素 */
   menuWidth?: MenuWidthStrategy;
   menuMinWidth?: number;
@@ -124,14 +127,6 @@ export interface SelectProps<T extends string = string> {
   popupMaxHeight?: number | string;
   /** 开启按内容自适应宽度（未指定固定像素宽度时默认 true，搜索框显隐与弹层宽度分开处理避免跳动） */
   popupAutoWidth?: boolean;
-  side?: BasePopover.Positioner.Props["side"];
-  align?: BasePopover.Positioner.Props["align"];
-  sideOffset?: number;
-  open?: boolean;
-  defaultOpen?: boolean;
-  onOpenChange?: (open: boolean) => void;
-  actionsRef?: RefObject<BasePopover.Root.Actions | null>;
-  modal?: boolean | "trap-focus";
   /** 自定义已选项在触发器内的渲染内容 */
   renderValue?: (selected: SelectOption<T> | null) => ReactNode;
   className?: string;
@@ -146,6 +141,72 @@ const triggerSizeClasses: Record<SelectSize, string> = {
   md: "h-9 min-h-9 text-[length:var(--control-font-size-md,13px)] leading-[1.4]",
   lg: "h-10 min-h-10 text-[length:var(--control-font-size-lg,14px)] leading-[1.4]",
 };
+
+// 按 6072e9be6 恢复（LP-0827）：旧位置 assets/harness/ui/select.js:44-51（Home 首项、End 末项、ArrowDown/ArrowUp 均聚焦当前已选项）
+export function resolveSelectTriggerOpenEdge(key: string): "selected" | "first" | "last" | null {
+  if (key === "Home") return "first";
+  if (key === "End") return "last";
+  if (key === "ArrowDown" || key === "ArrowUp") return "selected";
+  return null;
+}
+
+// 按 6072e9be6 恢复（LP-0170）：旧位置 assets/harness/ui/popup.js:518-539 & ui/select.js:58-62；
+// 过滤常规选项并在显式提供 selectCustomOption 时追加目录外自定义候选项（不与已有选项重复）。
+export function resolveSelectFilteredOptions<T extends string = string>(params: {
+  readonly options: readonly SelectOption<T>[];
+  readonly appliedQuery: string;
+  readonly searchLabelOnly?: boolean;
+  readonly selectCustomOption?: (query: string) => SelectOption<T> | null | undefined;
+}): {
+  readonly pinnedHeaderOptions: readonly SelectOption<T>[];
+  readonly pinnedFooterOptions: readonly SelectOption<T>[];
+  readonly regularOptions: readonly SelectOption<T>[];
+  readonly filteredRegularOptions: readonly SelectOption<T>[];
+  readonly navigableOptions: readonly SelectOption<T>[];
+} {
+  const normalizedQuery = params.appliedQuery.trim().toLowerCase();
+  const pinnedHeaderOptions = params.options.filter(opt => opt.pinned === true || opt.pinned === "header");
+  const pinnedFooterOptions = params.options.filter(opt => opt.pinned === "footer");
+  const regularOptions = params.options.filter(opt => !opt.pinned);
+  const filteredRegularOptions = regularOptions.filter(opt => matchesSelectOption(opt, normalizedQuery, Boolean(params.searchLabelOnly)));
+  const custom = params.selectCustomOption?.(params.appliedQuery);
+  if (custom && !params.options.some(opt => opt.value === custom.value)) {
+    filteredRegularOptions.push(custom);
+  }
+  const navigableOptions = [...pinnedHeaderOptions, ...filteredRegularOptions, ...pinnedFooterOptions];
+  return { pinnedHeaderOptions, pinnedFooterOptions, regularOptions, filteredRegularOptions, navigableOptions };
+}
+
+// 按 6072e9be6 恢复（LP-0820）：旧位置 assets/harness/ui/popup.js:467（项目选择默认搜索无障碍标签「搜索可选项目」）
+export function resolveSelectSearchLabel(searchLabel: string | undefined, searchLabelOnly: boolean): string {
+  return searchLabel ?? (searchLabelOnly ? "搜索可选项目" : "搜索选项");
+}
+
+// 按 6072e9be6 恢复（LP-0821）：旧位置 assets/harness/ui/popup.js:605-615（区分搜索无匹配与本身无可用项目/选项）
+export function resolveSelectEmptyText({
+  normalizedQuery,
+  hasPinned,
+  searchLabelOnly,
+  emptyText,
+  noMatchText,
+  noOptionsText,
+}: {
+  normalizedQuery: string;
+  hasPinned: boolean;
+  searchLabelOnly: boolean;
+  emptyText?: string;
+  noMatchText?: string;
+  noOptionsText?: string;
+}): string {
+  if (normalizedQuery.length > 0) {
+    if (noMatchText) return noMatchText;
+    if (emptyText) return emptyText;
+    return hasPinned || searchLabelOnly ? "没有匹配的项目，请修改搜索条件" : "没有匹配的选项，请修改搜索条件";
+  }
+  if (noOptionsText) return noOptionsText;
+  if (hasPinned) return "本机暂无可用项目";
+  return emptyText ?? "暂无可用选项";
+}
 
 // 用户要求项目选择搜索仅按项目名匹配，不匹配工作区路径（含同名项目用于区分展示的 description 路径）。
 function matchesSelectOption<T extends string>(option: SelectOption<T>, normalizedQuery: string, globalLabelOnly: boolean): boolean {
@@ -177,12 +238,6 @@ function canAutoFocusSearchOnOpen(): boolean {
   return canHoverFinePointer();
 }
 
-interface GroupedSelectSection<T extends string> {
-  group: string;
-  hasBelowDescription: boolean;
-  items: Array<{ option: SelectOption<T>; flatIndex: number; placement: MenuDescriptionPlacement }>;
-}
-
 export function Select<T extends string = string>({
   id,
   options,
@@ -211,10 +266,13 @@ export function Select<T extends string = string>({
   showCheck = true,
   footer,
   searchMode = "off",
+  selectCustomOption,
   searchLabelOnly = false,
   searchPlaceholder,
-  searchLabel = "搜索选项",
-  emptyText = "未找到匹配项",
+  searchLabel,
+  emptyText,
+  noMatchText,
+  noOptionsText,
   menuWidth = "auto",
   menuMinWidth,
   menuMaxWidth,
@@ -246,27 +304,22 @@ export function Select<T extends string = string>({
   const [uncontrolledOpen, setUncontrolledOpen] = useState(defaultOpen);
   const currentOpen = isOpenControlled ? open : uncontrolledOpen;
 
-  const [inputValue, setInputValue] = useState("");
-  const [appliedQuery, setAppliedQuery] = useState("");
-  const [stickySearchVisible, setStickySearchVisible] = useState(false);
   const [highlightedIndex, setHighlightedIndex] = useState(0);
   // 按 v0.1.3 基线还原（UIP-0275）：键盘导航由真实 DOM focus + 1px 内描边表达，不叠加灰底高亮；
   // hoveredIndex 仅记录精细指针鼠标悬停项，避免键盘焦点环与灰底错位及触屏残留悬停色。
   const [hoveredIndex, setHoveredIndex] = useState(-1);
 
-  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const triggerElRef = useRef<HTMLButtonElement | null>(null);
   const popupRef = useRef<HTMLDivElement | null>(null);
   const listboxRef = useRef<HTMLDivElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const isComposingRef = useRef(false);
-  const lastAppliedQueryRef = useRef("");
   const highlightedIndexRef = useRef(0);
   const highlightedValueRef = useRef<string | null>(null);
   const openedByKeyboardRef = useRef(false);
   const savedScrollTopRef = useRef(0);
   const prevOpenRef = useRef(currentOpen);
+  const customSelectedOptionRef = useRef<SelectOption<T> | null>(null);
 
   // 对齐 6072e9be6 ui/position.js 与产品规范 65%/35% 分界规则（含 visualViewport 偏移与缩放/分栏动态重算）。
   const { align: resolvedAlign, syncNow: syncAutoAlign } = useAutoMenuHorizontalAlign({
@@ -283,65 +336,90 @@ export function Select<T extends string = string>({
   };
 
   const currentValue = isValueControlled ? value : uncontrolledValue;
-  const selectedOption = options.find(opt => opt.value === currentValue) ?? (allowEmpty ? null : (options.find(opt => !opt.disabled) ?? options[0] ?? null));
+  const selectedOption =
+    options.find(opt => opt.value === currentValue) ??
+    (customSelectedOptionRef.current && customSelectedOptionRef.current.value === currentValue ? customSelectedOptionRef.current : null) ??
+    (allowEmpty ? null : (options.find(opt => !opt.disabled) ?? options[0] ?? null));
 
   // 自动搜索 9 项阈值仅统计非禁用且未标记 excludeFromSearchThreshold / pinned 的有效业务选项
   const eligibleCount = options.reduce((count, opt) => (opt.disabled || opt.excludeFromSearchThreshold || opt.pinned ? count : count + 1), 0);
-  const searchVisible = shouldShowMenuSearch(searchMode, eligibleCount, stickySearchVisible);
 
-  // 自动模式在本次展开期间一旦满足 >=9 项门槛即锁存，筛选减少条数不消失；若显式切回 off 则清零
-  useEffect(() => {
-    if (searchMode === "off") {
-      if (stickySearchVisible || appliedQuery || inputValue) {
-        isComposingRef.current = false;
-        lastAppliedQueryRef.current = "";
-        setStickySearchVisible(false);
-        setInputValue("");
-        setAppliedQuery("");
+  const {
+    appliedQuery,
+    searchVisible,
+    searchInputRef,
+    isComposingRef,
+    searchSessionIdRef,
+    searchFocusRemovedRef,
+    resetSearch,
+    initSearchOnOpen,
+    handleCompositionStart: handleSearchCompositionStart,
+    searchInputProps,
+  } = useMenuSearchSession({
+    open: currentOpen,
+    searchMode,
+    eligibleCount,
+    popupRef,
+    onQueryCommitted: next => {
+      savedScrollTopRef.current = 0;
+      const nextNormalized = next.trim().toLowerCase();
+      const {
+        pinnedHeaderOptions: nextPinnedHeader,
+        filteredRegularOptions: nextFiltered,
+        navigableOptions: nextNavigable,
+      } = resolveSelectFilteredOptions({
+        options,
+        appliedQuery: next,
+        searchLabelOnly,
+        selectCustomOption,
+      });
+      if (nextNormalized) {
+        // 有搜索词时优先高亮首个匹配的常规选项（含 selectCustomOption），避免回车误选置顶固定项（如「不在项目中工作」）。
+        const firstRegular = nextFiltered.findIndex(opt => !opt.disabled);
+        const nextIdx = firstRegular >= 0 ? nextPinnedHeader.length + firstRegular : -1;
+        highlightedIndexRef.current = nextIdx;
+        setHighlightedIndex(nextIdx);
+        setHoveredIndex(-1);
+        highlightedValueRef.current = firstRegular >= 0 ? (nextFiltered[firstRegular]?.value ?? null) : null;
+      } else {
+        const firstEnabled = nextNavigable.findIndex(opt => !opt.disabled);
+        const nextIdx = firstEnabled >= 0 ? firstEnabled : 0;
+        highlightedIndexRef.current = nextIdx;
+        setHighlightedIndex(nextIdx);
+        setHoveredIndex(-1);
+        highlightedValueRef.current = nextNavigable[nextIdx]?.value ?? null;
       }
-      return;
-    }
-    if (currentOpen && searchVisible && !stickySearchVisible) {
-      setStickySearchVisible(true);
-    }
-  }, [appliedQuery, currentOpen, inputValue, searchMode, searchVisible, stickySearchVisible]);
+      if (listRef.current) {
+        listRef.current.scrollTop = 0;
+      }
+    },
+  });
+
+  const resetSearchState = () => {
+    resetSearch();
+    highlightedValueRef.current = null;
+    openedByKeyboardRef.current = false;
+    savedScrollTopRef.current = 0;
+    setHoveredIndex(-1);
+  };
 
   // 监听受控/非受控 open 由 true -> false 时统一清理搜索与滚动状态，避免父组件受控关闭后残留旧搜索词
   useEffect(() => {
     const wasOpen = prevOpenRef.current;
     prevOpenRef.current = currentOpen;
     if (wasOpen && !currentOpen) {
-      isComposingRef.current = false;
-      lastAppliedQueryRef.current = "";
-      highlightedValueRef.current = null;
-      openedByKeyboardRef.current = false;
-      savedScrollTopRef.current = 0;
-      setInputValue("");
-      setAppliedQuery("");
-      setStickySearchVisible(false);
-      setHoveredIndex(-1);
+      resetSearchState();
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentOpen]);
 
-  const resetSearchState = () => {
-    isComposingRef.current = false;
-    lastAppliedQueryRef.current = "";
-    highlightedValueRef.current = null;
-    openedByKeyboardRef.current = false;
-    savedScrollTopRef.current = 0;
-    setInputValue("");
-    setAppliedQuery("");
-    setStickySearchVisible(false);
-    setHoveredIndex(-1);
-  };
-
   const normalizedQuery = appliedQuery.trim().toLowerCase();
-  const pinnedHeaderOptions = options.filter(opt => opt.pinned === true || opt.pinned === "header");
-  const pinnedFooterOptions = options.filter(opt => opt.pinned === "footer");
-  const regularOptions = options.filter(opt => !opt.pinned);
-  const filteredRegularOptions = regularOptions.filter(opt => matchesSelectOption(opt, normalizedQuery, searchLabelOnly));
-  // 键盘导航与索引统一采用「置顶固定项 + 已过滤常规项 + 置底固定项」的线性视图，保证上下键顺畅穿梭。
-  const navigableOptions = [...pinnedHeaderOptions, ...filteredRegularOptions, ...pinnedFooterOptions];
+  const { pinnedHeaderOptions, pinnedFooterOptions, regularOptions, filteredRegularOptions, navigableOptions } = resolveSelectFilteredOptions({
+    options,
+    appliedQuery,
+    searchLabelOnly,
+    selectCustomOption,
+  });
 
   const computeInitialHighlight = (edge: "selected" | "first" | "last" = "selected"): number => {
     const baseList = [...pinnedHeaderOptions, ...regularOptions, ...pinnedFooterOptions];
@@ -385,8 +463,7 @@ export function Select<T extends string = string>({
       setUncontrolledOpen(nextOpen);
     }
     if (nextOpen) {
-      const openWithSearch = shouldShowMenuSearch(searchMode, eligibleCount, false);
-      setStickySearchVisible(openWithSearch);
+      initSearchOnOpen();
       openedByKeyboardRef.current = Boolean(openOptions?.fromKeyboard);
       setHoveredIndex(-1);
       syncAutoAlign();
@@ -403,47 +480,13 @@ export function Select<T extends string = string>({
   };
 
   // 将展开的 Select 下拉纳入全局浮层协调器，Esc / 外部点击与宿主及其他浮层严格分层仲裁。
-  useOverlayRegistration(
-    currentOpen,
-    reason => {
-      if (reason === "escape" && isComposingRef.current) return false;
-      handleOpenChange(false);
-      return true;
-    },
-    {
-      kind: "menu",
-      containsNode: node => Boolean(popupRef.current?.contains(node) || triggerElRef.current?.contains(node)),
-    },
-  );
-
-  const commitQuery = (next: string) => {
-    if (next === lastAppliedQueryRef.current) return;
-    lastAppliedQueryRef.current = next;
-    setAppliedQuery(next);
-    savedScrollTopRef.current = 0;
-    const nextNormalized = next.trim().toLowerCase();
-    const nextFiltered = regularOptions.filter(opt => matchesSelectOption(opt, nextNormalized, searchLabelOnly));
-    if (nextNormalized) {
-      // 有搜索词时优先高亮首个匹配的常规选项，避免回车误选置顶固定项（如「不在项目中工作」）。
-      const firstRegular = nextFiltered.findIndex(opt => !opt.disabled);
-      const nextIdx = firstRegular >= 0 ? pinnedHeaderOptions.length + firstRegular : -1;
-      highlightedIndexRef.current = nextIdx;
-      setHighlightedIndex(nextIdx);
-      setHoveredIndex(-1);
-      highlightedValueRef.current = firstRegular >= 0 ? (nextFiltered[firstRegular]?.value ?? null) : null;
-    } else {
-      const nextNavigable = [...pinnedHeaderOptions, ...nextFiltered, ...pinnedFooterOptions];
-      const firstEnabled = nextNavigable.findIndex(opt => !opt.disabled);
-      const nextIdx = firstEnabled >= 0 ? firstEnabled : 0;
-      highlightedIndexRef.current = nextIdx;
-      setHighlightedIndex(nextIdx);
-      setHoveredIndex(-1);
-      highlightedValueRef.current = nextNavigable[nextIdx]?.value ?? null;
-    }
-    if (listRef.current) {
-      listRef.current.scrollTop = 0;
-    }
-  };
+  useMenuOverlayDismiss({
+    open: currentOpen,
+    isComposingRef,
+    onClose: () => handleOpenChange(false),
+    popupRef,
+    triggerRef: triggerElRef,
+  });
 
   // 同步当前高亮项的稳定 value，供动态重绘恢复焦点与滚动位置（W-22）
   const activeHighlightedOption = navigableOptions[highlightedIndex];
@@ -460,6 +503,8 @@ export function Select<T extends string = string>({
     const listEl = listRef.current;
     const activeEl = typeof document !== "undefined" ? document.activeElement : null;
     const focusInList = Boolean(boxEl && activeEl && boxEl.contains(activeEl));
+    const restoreFocus = searchFocusRemovedRef.current || focusInList;
+    searchFocusRemovedRef.current = false;
     const focusedVal = focusInList ? ((activeEl as HTMLElement | null)?.dataset?.value ?? null) : null;
     const targetVal = focusedVal ?? highlightedValueRef.current;
 
@@ -476,7 +521,7 @@ export function Select<T extends string = string>({
       if (nextIdx !== highlightedIndex) {
         setHighlightedIndex(nextIdx);
       }
-      if (focusInList) {
+      if (restoreFocus) {
         const targetBtn = optionRefs.current[nextIdx];
         if (targetBtn && !targetBtn.disabled && targetBtn !== activeEl) {
           targetBtn.focus({ preventScroll: true });
@@ -491,12 +536,15 @@ export function Select<T extends string = string>({
     if (listEl && listEl.scrollTop !== savedScrollTopRef.current) {
       listEl.scrollTop = savedScrollTopRef.current;
     }
-    // 仅在展开态或选项标识结构变化时重对齐
+    // 仅在展开态、搜索可见性切换或选项标识结构变化时重对齐
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentOpen, optionIdentitySignature]);
+  }, [currentOpen, optionIdentitySignature, searchVisible]);
 
   const commitOption = (option: SelectOption<T>) => {
     if (disabled || option.disabled) return;
+    if (!options.some(opt => opt.value === option.value)) {
+      customSelectedOptionRef.current = option;
+    }
     const isSame = selectedOption?.value === option.value;
     if (!isSame) {
       if (!isValueControlled) {
@@ -509,24 +557,12 @@ export function Select<T extends string = string>({
 
   const handleTriggerKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
     if (disabled || event.nativeEvent.isComposing || currentOpen) return;
-    if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Home" || event.key === "End") {
+    // 按 6072e9be6 恢复（LP-0827）：旧位置 assets/harness/ui/select.js:44-51
+    const initialEdge = resolveSelectTriggerOpenEdge(event.key);
+    if (initialEdge) {
       event.preventDefault();
-      // 显式传入首焦边缘（Home=首项、End=末项、ArrowUp/ArrowDown=当前已选或首尾），消除陈旧闭包覆盖高亮索引
-      const initialEdge: "selected" | "first" | "last" =
-        event.key === "Home" ? "first" : event.key === "End" ? "last" : event.key === "ArrowUp" ? "last" : "selected";
       handleOpenChange(true, { initialEdge, fromKeyboard: true });
     }
-  };
-
-  const findNextEnabledIndex = (start: number, step: 1 | -1): number => {
-    const total = navigableOptions.length;
-    if (total === 0) return -1;
-    const base = start < 0 ? (step === 1 ? -1 : 0) : start;
-    for (let offset = 1; offset <= total; offset += 1) {
-      const idx = (base + step * offset + total) % total;
-      if (!navigableOptions[idx]?.disabled) return idx;
-    }
-    return -1;
   };
 
   // 按 v0.1.3 基线还原（UIP-0275）：方向键/Home/End 导航同步迁移真实 DOM 焦点到目标选项并显示 1px 内描边，
@@ -548,14 +584,7 @@ export function Select<T extends string = string>({
   };
 
   const handlePopupKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    const isImeComposing = event.nativeEvent.isComposing || event.keyCode === 229 || isComposingRef.current;
-    if (isImeComposing) {
-      // 中文输入法组字期间不提前触发选中或 Esc 关闭弹层，阻止冒泡但保留输入法自身取消/上屏行为。
-      if (["Escape", "Enter", "ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
-        event.stopPropagation();
-      }
-      return;
-    }
+    if (guardPopupImeKeyDown(event, isComposingRef.current)) return;
     const activeEl = typeof document !== "undefined" ? document.activeElement : null;
     const isSearchFocused = Boolean(searchInputRef.current && activeEl === searchInputRef.current);
     const focusedOptionIndex = activeEl ? optionRefs.current.findIndex((el, idx) => idx < navigableOptions.length && el === activeEl) : -1;
@@ -563,14 +592,14 @@ export function Select<T extends string = string>({
     if (event.key === "ArrowDown") {
       event.preventDefault();
       const startIdx = isSearchFocused ? -1 : focusedOptionIndex >= 0 ? focusedOptionIndex : highlightedIndex;
-      const next = findNextEnabledIndex(startIdx, 1);
+      const next = findNextEnabledMenuIndex(navigableOptions, startIdx, 1);
       if (next >= 0) {
         focusOptionAtIndex(next);
       }
     } else if (event.key === "ArrowUp") {
       event.preventDefault();
       const startIdx = isSearchFocused ? -1 : focusedOptionIndex >= 0 ? focusedOptionIndex : highlightedIndex;
-      const prev = findNextEnabledIndex(startIdx, -1);
+      const prev = findNextEnabledMenuIndex(navigableOptions, startIdx, -1);
       if (prev >= 0) {
         focusOptionAtIndex(prev);
       }
@@ -598,56 +627,42 @@ export function Select<T extends string = string>({
           commitOption(active);
         }
       }
+    } else if (event.key === "Tab") {
+      // 按 6072e9be6 恢复（LP-0820）：旧位置 assets/harness/ui/popup.js:411-427
+      const tabResult = resolvePopupTabNavigation(buildPopupTabNavInput(event, popupRef.current, searchInputRef.current, navigableOptions, optionRefs.current));
+      applyPopupTabNavigationResult(event, tabResult, () => handleOpenChange(false), triggerElRef.current);
+    } else {
+      // 按 6072e9be6 恢复（LP-0820）：旧位置 assets/harness/ui/popup.js:428-446
+      const inSearchWrap = isEventInMenuSearchWrap(popupRef.current, searchInputRef.current, event.target, isSearchFocused);
+      const currentIdx = focusedOptionIndex >= 0 ? focusedOptionIndex : highlightedIndex;
+      const matchedIdx = findTypeaheadOptionIndex(navigableOptions, event.key, currentIdx, {
+        ctrlKey: event.ctrlKey,
+        metaKey: event.metaKey,
+        inSearchWrap,
+      });
+      if (matchedIdx >= 0) {
+        focusOptionAtIndex(matchedIdx);
+      }
     }
   };
 
-  const handleCompositionStart = () => {
-    isComposingRef.current = true;
-  };
-
-  const handleCompositionEnd = (event: CompositionEvent<HTMLInputElement>) => {
-    isComposingRef.current = false;
-    const latest = event.currentTarget.value;
-    setInputValue(latest);
-    commitQuery(latest);
-    Promise.resolve().then(() => {
-      const node = searchInputRef.current;
-      if (node?.isConnected) {
-        setInputValue(node.value);
-        commitQuery(node.value);
-      }
-    });
-  };
+  const handleCompositionStart = handleSearchCompositionStart;
 
   // 按 group 分组并计算同组描述高度基线（DESIGN.md 第 54.1 条）；置顶项独占固定头区，常规项从 pinnedHeaderOptions.length 起编址，置底项排在常规项之后
-  const sections: GroupedSelectSection<T>[] = [];
-  const sectionByKey = new Map<string, GroupedSelectSection<T>>();
-  let flatCounter = pinnedHeaderOptions.length;
-  for (const option of filteredRegularOptions) {
-    const key = option.group ?? "";
-    const placement = option.descriptionPlacement ?? descriptionPlacement;
-    let section = sectionByKey.get(key);
-    if (!section) {
-      section = { group: key, hasBelowDescription: false, items: [] };
-      sectionByKey.set(key, section);
-      sections.push(section);
-    }
-    if (option.description && placement !== "inline") {
-      section.hasBelowDescription = true;
-    }
-    section.items.push({ option, flatIndex: flatCounter, placement });
-    flatCounter += 1;
-  }
+  const { sections, nextFlatIndex: pinnedFooterStartIndex } = groupMenuEntriesBySection(
+    filteredRegularOptions,
+    descriptionPlacement,
+    pinnedHeaderOptions.length,
+  );
 
   const hasBelowDesc = (list: ReadonlyArray<SelectOption<T>>) =>
     list.some(item => Boolean(item.description) && (item.descriptionPlacement ?? descriptionPlacement) !== "inline");
   const pinnedHeaderHasBelowDescription = hasBelowDesc(pinnedHeaderOptions);
   const pinnedFooterHasBelowDescription = hasBelowDesc(pinnedFooterOptions);
-  const pinnedFooterStartIndex = flatCounter;
 
   const renderPinnedBlock = (items: ReadonlyArray<SelectOption<T>>, startIndex: number, hasBelowDescBaseline: boolean, placement: "header" | "footer") => {
     if (items.length === 0) return null;
-    const showDivider = filteredRegularOptions.length > 0 || normalizedQuery.length > 0;
+    const showDivider = true;
     return (
       <div
         data-select-pinned={placement === "header" ? "true" : undefined}
@@ -788,14 +803,7 @@ export function Select<T extends string = string>({
     searchMode,
     popupAutoWidth,
   });
-  const popupStyle: CSSProperties = {
-    ...basePopupWidthStyle,
-    ...(popupMaxHeight !== undefined
-      ? {
-          maxHeight: typeof popupMaxHeight === "number" ? `min(${popupMaxHeight}px, var(--popup-max-height, 80dvh))` : popupMaxHeight,
-        }
-      : {}),
-  };
+  const popupStyle = resolveMenuPopupStyle(basePopupWidthStyle, popupMaxHeight);
 
   const displayLabel = selectedOption?.label ?? (allowEmpty ? placeholder : "暂无可用选项");
   const isEmpty = !selectedOption;
@@ -821,6 +829,17 @@ export function Select<T extends string = string>({
     return firstEnabled ?? true;
   };
   const resolvedSearchPlaceholder = searchPlaceholder ?? (searchLabelOnly ? "搜索项目名称" : "搜索选项");
+  // 按 6072e9be6 恢复（LP-0820）：旧位置 assets/harness/ui/popup.js:467
+  const resolvedSearchLabel = resolveSelectSearchLabel(searchLabel, searchLabelOnly);
+  const hasPinnedOptions = pinnedHeaderOptions.length > 0 || pinnedFooterOptions.length > 0;
+  const resolvedEmptyText = resolveSelectEmptyText({
+    normalizedQuery,
+    hasPinned: hasPinnedOptions,
+    searchLabelOnly,
+    emptyText,
+    noMatchText,
+    noOptionsText,
+  });
 
   return (
     <BasePopover.Root
@@ -923,35 +942,12 @@ export function Select<T extends string = string>({
               <div className="shrink-0 p-[var(--menu-padding,4px)]">
                 {/* 按 v0.1.3 基线还原（UIP-0114）：下拉选择菜单搜索框不渲染前置放大镜图标，保持 8px 左右内边距与 12px/1.4 行高。 */}
                 <SearchInput
+                  key={`select-search-${searchSessionIdRef.current}`}
                   ref={searchInputRef}
-                  size="sm"
-                  showSearchIcon={false}
-                  clearOnEscape={false}
-                  aria-label={searchLabel}
+                  aria-label={resolvedSearchLabel}
                   placeholder={resolvedSearchPlaceholder}
-                  className="menu-search-wrap w-full bg-composer [--ui-input-pad-x:8px]"
-                  inputClassName="menu-search text-[length:var(--menu-search-font-size,12px)] leading-[1.4]"
-                  value={inputValue}
-                  onChange={event => {
-                    const raw = event.target.value;
-                    setInputValue(raw);
-                    const nativeEvent = event.nativeEvent as InputEvent;
-                    // 若浏览器明确报告 isComposing=false（如 <input type="search"> 在组字期间被 Esc 清空却未派发 compositionend），
-                    // 同步复位 isComposingRef，避免后续正常输入被误判为仍在组字而锁死筛选。
-                    if (typeof nativeEvent.isComposing === "boolean") {
-                      isComposingRef.current = nativeEvent.isComposing;
-                    }
-                    if (!isComposingRef.current) {
-                      commitQuery(raw);
-                    }
-                  }}
+                  {...searchInputProps}
                   onCompositionStart={handleCompositionStart}
-                  onCompositionEnd={handleCompositionEnd}
-                  onClear={() => {
-                    isComposingRef.current = false;
-                    setInputValue("");
-                    commitQuery("");
-                  }}
                 />
               </div>
             ) : null}
@@ -979,24 +975,14 @@ export function Select<T extends string = string>({
                 className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain"
               >
                 {filteredRegularOptions.length === 0 ? (
-                  (pinnedHeaderOptions.length === 0 && pinnedFooterOptions.length === 0) || normalizedQuery.length > 0 ? (
-                    <div className="menu-empty px-[var(--menu-item-padding-inline,10px)] py-[var(--menu-item-padding-block,5px)] text-left text-[length:var(--menu-description-font-size,11px)] leading-[1.5] text-muted">
-                      {emptyText}
-                    </div>
-                  ) : null
+                  <div className="menu-empty px-[var(--menu-item-padding-inline,10px)] py-[var(--menu-item-padding-block,5px)] text-left text-[length:var(--menu-description-font-size,11px)] leading-[1.5] text-muted">
+                    {resolvedEmptyText}
+                  </div>
                 ) : (
                   sections.map((section, sectionIdx) => (
-                    <div key={section.group || `group-${sectionIdx}`} role="group" aria-label={section.group || undefined} className="min-w-0">
-                      {section.group ? (
-                        <>
-                          {sectionIdx > 0 ? <div role="separator" className="my-[var(--menu-padding,4px)] h-px bg-menu-divider" /> : null}
-                          <div className="px-[var(--menu-item-padding-inline,10px)] pt-[5px] pb-[3px] text-[length:var(--menu-description-font-size,11px)] leading-[1.4] text-muted select-none">
-                            {section.group}
-                          </div>
-                        </>
-                      ) : null}
-                      {section.items.map(({ option, flatIndex }) => renderOptionButton(option, flatIndex, section.hasBelowDescription, false))}
-                    </div>
+                    <MenuSectionGroup key={section.group || `group-${sectionIdx}`} group={section.group} showSeparator={sectionIdx > 0}>
+                      {section.items.map(({ entry: option, flatIndex }) => renderOptionButton(option, flatIndex, section.hasBelowDescription, false))}
+                    </MenuSectionGroup>
                   ))
                 )}
               </div>
@@ -1004,9 +990,14 @@ export function Select<T extends string = string>({
               {renderPinnedBlock(pinnedFooterOptions, pinnedFooterStartIndex, pinnedFooterHasBelowDescription, "footer")}
             </div>
 
-            {notePosition !== "top" ? <MenuPopupNote note={note} className={noteClassName} /> : null}
-            {help && !popupHelpAfterTitle ? <MenuHelpLink help={help} /> : null}
-            {footer ? <div className="shrink-0 border-t border-menu-divider pt-[var(--menu-padding,4px)]">{footer}</div> : null}
+            <MenuPopupTail
+              note={note}
+              notePosition={notePosition}
+              noteClassName={noteClassName}
+              help={help}
+              popupHelpAfterTitle={popupHelpAfterTitle}
+              footer={footer}
+            />
           </BasePopover.Popup>
         </BasePopover.Positioner>
       </BasePopover.Portal>

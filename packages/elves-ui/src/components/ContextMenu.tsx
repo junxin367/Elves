@@ -1,6 +1,7 @@
 import {
   type Dispatch,
   type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
   type RefObject,
   type SetStateAction,
@@ -69,6 +70,10 @@ export interface ContextMenuActionItem {
   type?: "item";
   id: string;
   label: string;
+  /** 可选原生悬停提示（LP-0334 按 6072e9be6 恢复：文件不存在删除提示与 title 一致） */
+  title?: string;
+  /** 可选辅助说明文案（如异步子菜单加载失败的错误原因，按 6072e9be6 恢复 LP-0821） */
+  description?: string;
   icon?: ReactNode;
   /** 右侧快捷键提示（方案 B：说明字号 + 次要文字色） */
   shortcut?: string;
@@ -76,6 +81,8 @@ export interface ContextMenuActionItem {
   danger?: boolean;
   disabled?: boolean;
   selected?: boolean;
+  /** 点击后保持菜单展开（如「重新加载打开方式」，按 6072e9be6 恢复 LP-0822） */
+  keepOpen?: boolean;
   /** 在该项之前插入一条分组线（兼容既有菜单数据结构） */
   separatorBefore?: boolean;
   /** 二级子菜单项列表（静态数组） */
@@ -188,18 +195,128 @@ function findEdgeEnabledActionIndex(actions: ReadonlyArray<ContextMenuActionItem
   return -1;
 }
 
-function hasUsableSubmenu(item: ContextMenuActionItem | undefined): boolean {
-  return Boolean(item && !item.disabled && ((Array.isArray(item.submenu) && item.submenu.length > 0) || typeof item.loadSubmenu === "function"));
+/** 空子菜单公共说明文案（LP-0333 按 6072e9be6 恢复：旧位置 assets/harness/ui/popup.js:1030） */
+export const CONTEXT_MENU_EMPTY_TEXT = "暂无可用选项";
+
+// 按 6072e9be6 恢复（LP-0333）：旧位置 assets/harness/ui/popup.js:559,653,1030（空数组 submenu: [] 仍允许展开并展示公共空态说明，支持键盘 ArrowLeft 归焦父项）
+export function hasUsableSubmenu(item: ContextMenuActionItem | undefined): boolean {
+  return Boolean(item && !item.disabled && (Array.isArray(item.submenu) || typeof item.loadSubmenu === "function"));
 }
 
 function submenuPreloadKey(item: ContextMenuActionItem): string {
   return `${item.id}::${item.submenuKey ?? ""}`;
 }
 
+// 按 6072e9be6 恢复（LP-0821）：旧位置 assets/harness/ui/popup.js:653-664（仅触屏再次点击已展开父项收起子菜单，桌面点击保持展开）
+export function resolveSubmenuParentClickAction({ isCurrentlyOpen, pointerType }: { isCurrentlyOpen: boolean; pointerType: string }): "open" | "close" {
+  if (isCurrentlyOpen && pointerType === "touch") return "close";
+  return "open";
+}
+
+// 按 6072e9be6 恢复（LP-0821）：旧位置 assets/harness/ui/popup.js:876-891（文件不存在显示禁用简短提示，其他错误提供可点击原地重试项）
+export function buildAsyncSubmenuErrorItem(error: unknown, onRetry: () => void): ContextMenuActionItem {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  // 文件已不存在时直接显示简短状态，不再把“重新加载打开方式”与删除提示叠加在同一行。（LP-0334 / LP-0821 按 6072e9be6 恢复：旧位置 ui/popup.js:876-891）
+  if (/文件不存在或已(?:被)?删除/u.test(message)) {
+    return { id: "__submenu-error", label: "文件不存在或已删除", title: "文件不存在或已删除", disabled: true };
+  }
+  return {
+    id: "__submenu-error",
+    label: "重新加载打开方式",
+    title: "重新加载打开方式",
+    description: message || "读取失败，请重试",
+    keepOpen: true,
+    onSelect: onRetry,
+  };
+}
+
+// 按 6072e9be6 恢复（LP-0822）：旧位置 assets/harness/ui/popup.js:1040（keepOpen 项执行后保持整套菜单展开）
+export function shouldCloseMenuAfterLeafActivate(item: Pick<ContextMenuActionItem, "keepOpen">): boolean {
+  return !item.keepOpen;
+}
+
+// 按 6072e9be6 恢复（LP-0822）：旧位置 assets/harness/ui/popup.js:427,935-946（Tab 关闭整套菜单，ArrowLeft 仅收起子菜单，Escape 按 UIP-0096 一次关闭整套菜单）
+export function resolveContextMenuKeyAction({ key, isSubmenuOpen }: { key: string; isSubmenuOpen: boolean }): "close-all" | "close-submenu" | "none" {
+  if (key === "Escape" || key === "Tab") return "close-all";
+  if (key === "ArrowLeft" && isSubmenuOpen) return "close-submenu";
+  return "none";
+}
+
+// 按 6072e9be6 恢复（LP-0814）：旧位置 assets/harness/ui/popup.js:197-213
+// 真实 Chromium / WebView2 按 Shift+F10 或 ContextMenu 键派发的 PointerEvent 常带焦点中心非零坐标，但 button === -1 且 pointerType === "" / pointerId === -1。
+export function isKeyboardContextMenuTrigger(
+  event:
+    | {
+        readonly nativeEvent?: unknown;
+        readonly clientX?: number;
+        readonly clientY?: number;
+        readonly button?: number;
+        readonly pointerType?: string;
+        readonly pointerId?: number;
+      }
+    | null
+    | undefined,
+): boolean {
+  if (!event || typeof event !== "object") return true;
+  const raw = (event.nativeEvent && typeof event.nativeEvent === "object" ? event.nativeEvent : event) as {
+    readonly clientX?: number;
+    readonly clientY?: number;
+    readonly button?: number;
+    readonly pointerType?: string;
+    readonly pointerId?: number;
+  };
+  const x = raw.clientX;
+  const y = raw.clientY;
+  const hasFinitePoint = typeof x === "number" && typeof y === "number" && Number.isFinite(x) && Number.isFinite(y) && x >= 0 && y >= 0 && (x > 0 || y > 0);
+  if ((raw.pointerType === "touch" || raw.pointerType === "pen") && hasFinitePoint) return false;
+  if (raw.button === -1) return true;
+  if (typeof raw.pointerType === "string" && raw.pointerType === "") return true;
+  if (typeof raw.pointerId === "number" && raw.pointerId === -1) return true;
+  return !hasFinitePoint;
+}
+
+// 按 6072e9be6 恢复（LP-0814）：旧位置 assets/harness/ui/popup.js:218-232
+// 统一经 resolveContextMenuPopupOptions 归一化坐标、focus 与 restoreFocus：指针右键不抢焦点、不回焦；键盘 Shift+F10/ContextMenu 聚焦首项并保留回焦。
+export function resolveContextMenuOpenFocusPlan({
+  keyboardTriggered,
+  actions,
+}: {
+  readonly keyboardTriggered: boolean;
+  readonly actions: ReadonlyArray<ContextMenuActionItem>;
+}): { readonly targetIndex: number; readonly shouldFocusFirst: boolean; readonly shouldRestoreFocus: boolean } {
+  if (!keyboardTriggered) {
+    return { targetIndex: -1, shouldFocusFirst: false, shouldRestoreFocus: false };
+  }
+  const targetIndex = findEdgeEnabledActionIndex(actions, "first");
+  return {
+    targetIndex,
+    shouldFocusFirst: targetIndex >= 0,
+    shouldRestoreFocus: true,
+  };
+}
+
+// 按 6072e9be6 恢复（LP-0822）：旧位置 assets/harness/ui/popup.js:898-902,1055-1064（异步子菜单加载就绪后自动聚焦首个可用项）
+export function resolveSubmenuFocusAfterLoad({ focusWhenLoaded, subActions }: { focusWhenLoaded: boolean; subActions: ReadonlyArray<ContextMenuActionItem> }): {
+  targetIndex: number;
+  keepPendingFocus: boolean;
+  focusContainer: boolean;
+} {
+  if (!focusWhenLoaded) {
+    return { targetIndex: -1, keepPendingFocus: false, focusContainer: false };
+  }
+  const firstEnabled = findEdgeEnabledActionIndex(subActions, "first");
+  if (firstEnabled >= 0) {
+    return { targetIndex: firstEnabled, keepPendingFocus: false, focusContainer: false };
+  }
+  return { targetIndex: -1, keepPendingFocus: true, focusContainer: true };
+}
+
 interface AsyncSubmenuState {
   status: "pending" | "resolved" | "rejected";
   items: ReadonlyArray<ContextMenuItem>;
   errorMessage?: string;
+  /** 按 6072e9be6 恢复（LP-0333）：旧位置 assets/harness/ui/popup.js:995（无缓存加载期间子菜单置 aria-busy="true"） */
+  busy?: boolean;
 }
 
 function SubmenuChevron() {
@@ -226,6 +343,8 @@ function ContextMenuPanel({
   openSubmenuIndex = -1,
   onHighlight,
   onHoverSubmenu,
+  onHoverSubmenuLeave,
+  onItemPointerDown,
   onActivate,
   itemRefs,
 }: {
@@ -235,7 +354,9 @@ function ContextMenuPanel({
   openSubmenuIndex?: number;
   onHighlight: (index: number) => void;
   onHoverSubmenu?: (index: number, buttonEl: HTMLButtonElement | null) => void;
-  onActivate: (item: ContextMenuActionItem, actionIndex: number, buttonEl: HTMLButtonElement | null) => void;
+  onHoverSubmenuLeave?: () => void;
+  onItemPointerDown?: (event: ReactPointerEvent<HTMLButtonElement>) => void;
+  onActivate: (item: ContextMenuActionItem, actionIndex: number, buttonEl: HTMLButtonElement | null, event: ReactMouseEvent<HTMLButtonElement>) => void;
   itemRefs: RefObject<Array<HTMLButtonElement | null>>;
 }) {
   return (
@@ -258,25 +379,34 @@ function ContextMenuPanel({
             }}
             type="button"
             role="menuitem"
+            title={item.title}
             disabled={item.disabled}
             aria-haspopup={isSubmenuParent ? "menu" : undefined}
             aria-expanded={isSubmenuParent ? isSubmenuExpanded : undefined}
             aria-keyshortcuts={item.ariaKeyShortcuts}
             data-highlighted={highlighted ? "true" : undefined}
             data-danger={item.danger ? "true" : undefined}
+            // 按 6072e9be6 恢复（LP-0820）：旧位置 assets/harness/ui/popup.js:313-323（同步绑定 pointerdown 与 mousedown 保护正文/输入框选区并记录指针类型）
+            onPointerDown={event => {
+              if (onItemPointerDown) onItemPointerDown(event);
+            }}
             // 保护正文与输入框当前划词选区不因点击右键菜单项而丢失
             onMouseDown={event => event.preventDefault()}
-            onMouseEnter={event => {
-              if (item.disabled) return;
+            // 按 6072e9be6 恢复（LP-0821）：旧位置 assets/harness/ui/popup.js:685-699（悬停展开/关闭忽略 touch 兼容事件，并在离开展项时取消待触发计时器）
+            onPointerEnter={event => {
+              if (event.pointerType === "touch" || item.disabled) return;
               onHighlight(actionIndex);
               if (onHoverSubmenu) {
                 onHoverSubmenu(isSubmenuParent ? actionIndex : -1, isSubmenuParent ? event.currentTarget : null);
               }
             }}
+            onPointerLeave={() => {
+              if (onHoverSubmenuLeave) onHoverSubmenuLeave();
+            }}
             onClick={event => {
               event.preventDefault();
               event.stopPropagation();
-              if (!item.disabled) onActivate(item, actionIndex, event.currentTarget);
+              if (!item.disabled) onActivate(item, actionIndex, event.currentTarget, event);
             }}
             className={cn(
               "elves-focus-ring",
@@ -300,7 +430,22 @@ function ContextMenuPanel({
               </span>
             ) : null}
 
-            <span className="min-w-0 flex-1 truncate whitespace-nowrap">{item.label}</span>
+            {item.description ? (
+              <span className="flex min-w-0 flex-1 flex-col gap-[var(--menu-label-gap,4px)]">
+                <span className="min-w-0 truncate whitespace-nowrap">{item.label}</span>
+                <span
+                  title={item.description}
+                  className={cn(
+                    "menu-description block max-w-full min-w-0 truncate text-[length:var(--menu-description-font-size,11px)] leading-[1.5]",
+                    highlighted ? "text-fg-secondary" : "text-muted",
+                  )}
+                >
+                  {item.description}
+                </span>
+              </span>
+            ) : (
+              <span className="min-w-0 flex-1 truncate whitespace-nowrap">{item.label}</span>
+            )}
 
             {item.shortcut ? (
               <span
@@ -332,6 +477,7 @@ function ContextMenuPanel({
 function useContextMenuInteractions({
   currentOpen,
   isSubmenuOpen,
+  openSubmenuIndex,
   highlightedIndex,
   submenuHighlightedIndex,
   mainActions,
@@ -340,10 +486,11 @@ function useContextMenuInteractions({
   submenuRef,
   mainItemRefs,
   subItemRefs,
-  submenuAnchorElRef,
+  lastPointerTypeRef,
   setHighlightedIndex,
-  setOpenSubmenuIndex,
   setSubmenuHighlightedIndex,
+  openSubmenu,
+  closeSubmenu,
   activateLeaf,
   repositionMainMenu,
   repositionSubmenu,
@@ -351,6 +498,7 @@ function useContextMenuInteractions({
 }: {
   currentOpen: boolean;
   isSubmenuOpen: boolean;
+  openSubmenuIndex: number;
   highlightedIndex: number;
   submenuHighlightedIndex: number;
   mainActions: ReadonlyArray<ContextMenuActionItem>;
@@ -359,10 +507,11 @@ function useContextMenuInteractions({
   submenuRef: RefObject<HTMLDivElement | null>;
   mainItemRefs: RefObject<Array<HTMLButtonElement | null>>;
   subItemRefs: RefObject<Array<HTMLButtonElement | null>>;
-  submenuAnchorElRef: RefObject<HTMLButtonElement | null>;
+  lastPointerTypeRef: RefObject<string>;
   setHighlightedIndex: Dispatch<SetStateAction<number>>;
-  setOpenSubmenuIndex: Dispatch<SetStateAction<number>>;
   setSubmenuHighlightedIndex: Dispatch<SetStateAction<number>>;
+  openSubmenu: (index: number, item: ContextMenuActionItem, buttonEl: HTMLButtonElement | null, focusFirst: boolean) => void;
+  closeSubmenu: (restoreParentFocus?: boolean) => void;
   activateLeaf: (item: ContextMenuActionItem) => void;
   repositionMainMenu: () => void;
   repositionSubmenu: () => void;
@@ -382,21 +531,29 @@ function useContextMenuInteractions({
       repositionSubmenu();
     };
 
-    const openSubmenuAt = (index: number, item: ContextMenuActionItem) => {
-      submenuAnchorElRef.current = mainItemRefs.current[index] ?? null;
-      setOpenSubmenuIndex(index);
-      const normalizedSub = normalizeEntries(item.submenu ?? []).actions;
-      setSubmenuHighlightedIndex(findEdgeEnabledActionIndex(normalizedSub, "first"));
-    };
-
     const handleKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.isComposing) return;
+      lastPointerTypeRef.current = "";
 
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        // 按 v0.1.3 基线还原（UIP-0096）：展开二级子菜单后按 Escape 一次关闭整套右键菜单并播 120ms 退场动效，ArrowLeft 保留仅收起子菜单。
+      const keyAction = resolveContextMenuKeyAction({ key: event.key, isSubmenuOpen });
+      if (keyAction === "close-all") {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+        // 按 v0.1.3 基线还原（UIP-0096 & LP-0822）：Escape（一次关闭并播 120ms 退场）与 Tab（旧 ui/popup.js:427,943-946）均关闭整套右键菜单。
         setOpenState(false);
+        return;
+      }
+
+      if (keyAction === "close-submenu") {
+        event.preventDefault();
+        const prevParentIdx = openSubmenuIndex;
+        closeSubmenu(true);
+        const parentBtn = prevParentIdx >= 0 ? mainItemRefs.current[prevParentIdx] : null;
+        if (parentBtn && parentBtn.isConnected) {
+          parentBtn.focus({ preventScroll: true });
+        }
         return;
       }
 
@@ -428,16 +585,9 @@ function useContextMenuInteractions({
           const candidate = mainActions[highlightedIndex];
           if (candidate && hasUsableSubmenu(candidate)) {
             event.preventDefault();
-            openSubmenuAt(highlightedIndex, candidate);
+            openSubmenu(highlightedIndex, candidate, mainItemRefs.current[highlightedIndex] ?? null, true);
           }
         }
-        return;
-      }
-
-      if (event.key === "ArrowLeft" && isSubmenuOpen) {
-        event.preventDefault();
-        setOpenSubmenuIndex(-1);
-        setSubmenuHighlightedIndex(-1);
         return;
       }
 
@@ -454,7 +604,7 @@ function useContextMenuInteractions({
           const activeMain = mainActions[highlightedIndex];
           if (!activeMain || activeMain.disabled) return;
           event.preventDefault();
-          if (hasUsableSubmenu(activeMain)) openSubmenuAt(highlightedIndex, activeMain);
+          if (hasUsableSubmenu(activeMain)) openSubmenu(highlightedIndex, activeMain, mainItemRefs.current[highlightedIndex] ?? null, true);
           else activateLeaf(activeMain);
         }
       }
@@ -471,6 +621,7 @@ function useContextMenuInteractions({
   }, [
     currentOpen,
     isSubmenuOpen,
+    openSubmenuIndex,
     highlightedIndex,
     submenuHighlightedIndex,
     mainActions,
@@ -479,10 +630,11 @@ function useContextMenuInteractions({
     submenuRef,
     mainItemRefs,
     subItemRefs,
-    submenuAnchorElRef,
+    lastPointerTypeRef,
     setHighlightedIndex,
-    setOpenSubmenuIndex,
     setSubmenuHighlightedIndex,
+    openSubmenu,
+    closeSubmenu,
     activateLeaf,
     repositionMainMenu,
     repositionSubmenu,
@@ -516,7 +668,10 @@ export function ContextMenu({
   const [uncontrolledPoint, setUncontrolledPoint] = useState<ContextMenuPoint>({ x: 16, y: 16 });
   const [openedByKeyboard, setOpenedByKeyboard] = useState(false);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
+  const focusedForCurrentOpenRef = useRef(false);
   const currentOpen = isControlled ? Boolean(open) : uncontrolledOpen;
+  const shouldFocusFirstOnOpen = Boolean(restoreFocusOnClose ?? openedByKeyboard);
   const effectivePoint = anchorPoint ?? uncontrolledPoint;
 
   // 用户要求（OPT-002）：菜单关闭统一呈现 120ms 淡出；逻辑态与焦点恢复立即完成，视觉节点淡出后回收。
@@ -532,6 +687,8 @@ export function ContextMenu({
   const submenuCloseDelayTimerRef = useRef<number | null>(null);
   const submenuExitTimerRef = useRef<number | null>(null);
   const openSubmenuIdRef = useRef<string | null>(null);
+  const lastPointerTypeRef = useRef<string>("");
+  const submenuFocusWhenLoadedRef = useRef<boolean>(false);
   const preloadControllersRef = useRef<Map<string, AbortController>>(new Map());
   const [asyncSubmenus, setAsyncSubmenus] = useState<Record<string, AsyncSubmenuState>>({});
 
@@ -574,6 +731,54 @@ export function ContextMenu({
   const { entries: mainEntries, actions: mainActions } = useMemo(() => normalizeEntries(effectiveItems), [effectiveItems]);
   const mainShowCheck = useMemo(() => mainActions.some(item => item.selected !== undefined), [mainActions]);
 
+  const startAsyncSubmenuLoad = useCallback((action: ContextMenuActionItem, { force = false }: { force?: boolean } = {}) => {
+    if (action.disabled || typeof action.loadSubmenu !== "function") return;
+    const controllers = preloadControllersRef.current;
+    const key = submenuPreloadKey(action);
+    const existing = controllers.get(key);
+    if (existing && !force) return;
+    if (existing) {
+      existing.abort();
+      controllers.delete(key);
+    }
+    const controller = new AbortController();
+    controllers.set(key, controller);
+    const cached = !force && typeof action.peekSubmenu === "function" ? action.peekSubmenu() : null;
+    setAsyncSubmenus(prev => ({
+      ...prev,
+      [key]: {
+        status: "pending",
+        busy: !Array.isArray(cached),
+        items: Array.isArray(cached) ? cached : [{ id: "__submenu-loading", label: "正在加载打开方式…", disabled: true }],
+      },
+    }));
+    void Promise.resolve(action.loadSubmenu({ signal: controller.signal })).then(
+      loaded => {
+        if (controller.signal.aborted || controllers.get(key) !== controller) return;
+        setAsyncSubmenus(prev => ({
+          ...prev,
+          [key]: { status: "resolved", busy: false, items: Array.isArray(loaded) ? loaded : [] },
+        }));
+      },
+      error => {
+        if (controller.signal.aborted || controllers.get(key) !== controller) return;
+        const message = error instanceof Error ? error.message : String(error ?? "");
+        const errorItem = buildAsyncSubmenuErrorItem(error, () => {
+          startAsyncSubmenuLoad(action, { force: true });
+        });
+        setAsyncSubmenus(prev => ({
+          ...prev,
+          [key]: {
+            status: "rejected",
+            busy: false,
+            errorMessage: message,
+            items: [errorItem],
+          },
+        }));
+      },
+    );
+  }, []);
+
   // 用户要求右键菜单的「打开方式」等异步二级菜单在父菜单打开时提前预加载，
   // 避免点开或悬停展开时再临时请求、从“正在加载…”跳变为实际列表；父菜单关闭或项失效时统一取消。
   useEffect(() => {
@@ -590,38 +795,7 @@ export function ContextMenu({
       if (action.disabled || typeof action.loadSubmenu !== "function" || action.preloadSubmenu === false) continue;
       const key = submenuPreloadKey(action);
       activeKeys.add(key);
-      if (controllers.has(key)) continue;
-      const controller = new AbortController();
-      controllers.set(key, controller);
-      const cached = typeof action.peekSubmenu === "function" ? action.peekSubmenu() : null;
-      setAsyncSubmenus(prev => ({
-        ...prev,
-        [key]: {
-          status: "pending",
-          items: Array.isArray(cached) ? cached : [{ id: "__submenu-loading", label: "正在加载打开方式…", disabled: true }],
-        },
-      }));
-      void Promise.resolve(action.loadSubmenu({ signal: controller.signal })).then(
-        loaded => {
-          if (controller.signal.aborted || controllers.get(key) !== controller) return;
-          setAsyncSubmenus(prev => ({
-            ...prev,
-            [key]: { status: "resolved", items: Array.isArray(loaded) ? loaded : [] },
-          }));
-        },
-        error => {
-          if (controller.signal.aborted || controllers.get(key) !== controller) return;
-          const message = error instanceof Error ? error.message : String(error ?? "");
-          setAsyncSubmenus(prev => ({
-            ...prev,
-            [key]: {
-              status: "rejected",
-              errorMessage: message,
-              items: [{ id: "__submenu-error", label: /文件不存在或已(?:被)?删除/u.test(message) ? "文件不存在或已删除" : "读取失败，请重试", disabled: true }],
-            },
-          }));
-        },
-      );
+      startAsyncSubmenuLoad(action);
     }
 
     for (const [key, controller] of Array.from(controllers.entries())) {
@@ -629,7 +803,7 @@ export function ContextMenu({
       controller.abort();
       controllers.delete(key);
     }
-  }, [currentOpen, mainActions]);
+  }, [currentOpen, mainActions, startAsyncSubmenuLoad]);
 
   // 用户要求侧栏刷新不重开弹层；同一父项按稳定 id 保持子菜单绑定、焦点与预加载状态不变。
   useEffect(() => {
@@ -663,9 +837,13 @@ export function ContextMenu({
   const resolvedSubmenuWidth = activeSubmenuParent?.submenuWidth ?? submenuWidth;
   const resolvedSubmenuMinWidth = activeSubmenuParent?.submenuMinWidth ?? submenuMinWidth;
   const resolvedSubmenuAutoWidth = activeSubmenuParent?.submenuAutoWidth ?? resolvedSubmenuWidth === undefined;
-  const isSubmenuOpen = currentOpen && openSubmenuIndex >= 0 && subActions.length > 0;
+  const isSubmenuBusy = Boolean(
+    activeSubmenuParent && typeof activeSubmenuParent.loadSubmenu === "function" && asyncSubmenus[submenuPreloadKey(activeSubmenuParent)]?.busy,
+  );
+  // 按 6072e9be6 恢复（LP-0333）：旧位置 assets/harness/ui/popup.js:1030（允许空子菜单打开渲染公共说明「暂无可用选项」）
+  const isSubmenuOpen = currentOpen && openSubmenuIndex >= 0 && hasUsableSubmenu(activeSubmenuParent);
   // 按 v0.1.3 基线还原（UIP-0096）：父菜单整套关闭时不保留或重建子菜单，仅在父菜单保持展开且子菜单退场时维持挂载以播放 120ms 过渡。
-  const shouldRenderSubmenu = (isSubmenuOpen || (currentOpen && renderedSubmenuIndex >= 0)) && subActions.length > 0;
+  const shouldRenderSubmenu = isSubmenuOpen || (currentOpen && renderedSubmenuIndex >= 0 && hasUsableSubmenu(activeSubmenuParent));
 
   const setOpenState = useCallback(
     (nextOpen: boolean) => {
@@ -676,12 +854,18 @@ export function ContextMenu({
         const shouldRestore = restoreFocusOnClose ?? openedByKeyboard;
         if (shouldRestore) {
           const target = restoreFocusTarget ?? previousFocusRef.current;
-          if (target?.isConnected && !target.hasAttribute("disabled")) {
+          const isDisabled = Boolean(
+            target && ((typeof target.hasAttribute === "function" && target.hasAttribute("disabled")) || (target as HTMLButtonElement).disabled),
+          );
+          if (target?.isConnected && !isDisabled) {
             target.focus({ preventScroll: true });
           }
         }
+        previousFocusRef.current = null;
         setOpenedByKeyboard(false);
         openSubmenuIdRef.current = null;
+        lastPointerTypeRef.current = "";
+        submenuFocusWhenLoadedRef.current = false;
       }
       if (!isControlled) setUncontrolledOpen(nextOpen);
       onOpenChange?.(nextOpen);
@@ -751,7 +935,9 @@ export function ContextMenu({
       clearSubmenuExitTimer();
       setRendered(true);
       setClosing(false);
-      setHighlightedIndex(-1);
+      if (!shouldFocusFirstOnOpen) {
+        setHighlightedIndex(-1);
+      }
       setOpenSubmenuIndex(-1);
       setRenderedSubmenuIndex(-1);
       setSubmenuClosing(false);
@@ -784,7 +970,7 @@ export function ContextMenu({
         closeTimerRef.current = null;
       }
     };
-  }, [clearSubmenuCloseDelay, clearSubmenuExitTimer, currentOpen, rendered]);
+  }, [clearSubmenuCloseDelay, clearSubmenuExitTimer, currentOpen, rendered, shouldFocusFirstOnOpen]);
 
   const repositionMainMenu = useCallback(() => {
     if (typeof window === "undefined") return;
@@ -823,6 +1009,36 @@ export function ContextMenu({
   }, [isSubmenuOpen, openSubmenuIndex, resolvedSubmenuMinWidth, resolvedSubmenuWidth]);
 
   useLayoutEffect(() => {
+    if (!currentOpen) {
+      wasOpenRef.current = false;
+      focusedForCurrentOpenRef.current = false;
+      return;
+    }
+    if (!wasOpenRef.current) {
+      wasOpenRef.current = true;
+      if (isControlled && !restoreFocusTarget && typeof document !== "undefined") {
+        const active = document.activeElement as HTMLElement | null;
+        previousFocusRef.current = active && active !== document.body && active !== document.documentElement ? active : null;
+      }
+    }
+    if (!rendered || focusedForCurrentOpenRef.current) return;
+    focusedForCurrentOpenRef.current = true;
+    // 按 6072e9be6 恢复（LP-0814）：旧位置 assets/harness/ui/popup.js:218-232
+    // 键盘 Shift+F10 / ContextMenu 打开上下文菜单时自动聚焦首个可用菜单项，指针右键不抢焦点。
+    const focusPlan = resolveContextMenuOpenFocusPlan({
+      keyboardTriggered: shouldFocusFirstOnOpen,
+      actions: mainActions,
+    });
+    if (focusPlan.shouldFocusFirst) {
+      setHighlightedIndex(focusPlan.targetIndex);
+      const firstBtn = mainItemRefs.current[focusPlan.targetIndex];
+      if (firstBtn && firstBtn.isConnected && !firstBtn.disabled) {
+        firstBtn.focus({ preventScroll: true });
+      }
+    }
+  }, [currentOpen, isControlled, mainActions, rendered, restoreFocusTarget, shouldFocusFirstOnOpen]);
+
+  useLayoutEffect(() => {
     if (rendered && currentOpen) repositionMainMenu();
   }, [rendered, currentOpen, items, repositionMainMenu]);
 
@@ -830,12 +1046,74 @@ export function ContextMenu({
     if (isSubmenuOpen) repositionSubmenu();
   }, [isSubmenuOpen, subEntries, repositionSubmenu]);
 
+  // 按 6072e9be6 恢复（LP-0822）：旧位置 assets/harness/ui/popup.js:898-902,1055-1064（键盘或点击展开异步子菜单后，在项加载就绪时自动聚焦首项）
+  useLayoutEffect(() => {
+    if (!isSubmenuOpen || !submenuFocusWhenLoadedRef.current) return;
+    const focusPlan = resolveSubmenuFocusAfterLoad({
+      focusWhenLoaded: submenuFocusWhenLoadedRef.current,
+      subActions,
+    });
+    submenuFocusWhenLoadedRef.current = focusPlan.keepPendingFocus;
+    if (focusPlan.targetIndex >= 0) {
+      setSubmenuHighlightedIndex(focusPlan.targetIndex);
+      const targetBtn = subItemRefs.current[focusPlan.targetIndex];
+      if (targetBtn && targetBtn.isConnected && !targetBtn.disabled) {
+        targetBtn.focus({ preventScroll: true });
+        targetBtn.scrollIntoView({ block: "nearest" });
+      }
+    } else if (focusPlan.focusContainer) {
+      const container = submenuRef.current;
+      if (container && container.isConnected) {
+        container.focus({ preventScroll: true });
+      }
+    }
+  }, [isSubmenuOpen, openSubmenuIndex, subActions]);
+
+  const openSubmenu = useCallback(
+    (index: number, item: ContextMenuActionItem, buttonEl: HTMLButtonElement | null, focusFirst: boolean) => {
+      clearSubmenuCloseDelay();
+      if (typeof item.loadSubmenu === "function") {
+        startAsyncSubmenuLoad(item);
+      }
+      submenuAnchorElRef.current = buttonEl ?? mainItemRefs.current[index] ?? null;
+      openSubmenuIdRef.current = item.id;
+      submenuFocusWhenLoadedRef.current = focusFirst;
+      setOpenSubmenuIndex(index);
+      if (focusFirst) {
+        const candidateItems = Array.isArray(item.submenu)
+          ? item.submenu
+          : typeof item.loadSubmenu === "function"
+            ? (asyncSubmenus[submenuPreloadKey(item)]?.items ?? [])
+            : [];
+        const normalizedSub = normalizeEntries(candidateItems).actions;
+        setSubmenuHighlightedIndex(findEdgeEnabledActionIndex(normalizedSub, "first"));
+      } else {
+        setSubmenuHighlightedIndex(-1);
+      }
+    },
+    [asyncSubmenus, clearSubmenuCloseDelay, startAsyncSubmenuLoad],
+  );
+
+  const closeSubmenu = useCallback(
+    (_restoreParentFocus = false) => {
+      clearSubmenuCloseDelay();
+      openSubmenuIdRef.current = null;
+      submenuFocusWhenLoadedRef.current = false;
+      setOpenSubmenuIndex(-1);
+      setSubmenuHighlightedIndex(-1);
+    },
+    [clearSubmenuCloseDelay],
+  );
+
   const activateLeaf = useCallback(
     (item: ContextMenuActionItem) => {
       if (item.disabled) return;
-      item.onSelect?.();
-      onSelect?.(item);
-      setOpenState(false);
+      if (typeof item.onSelect === "function") item.onSelect();
+      if (typeof onSelect === "function") onSelect(item);
+      // 按 6072e9be6 恢复（LP-0822）：旧位置 assets/harness/ui/popup.js:1040（keepOpen 项执行后保持整套菜单展开）
+      if (shouldCloseMenuAfterLeafActivate(item)) {
+        setOpenState(false);
+      }
     },
     [onSelect, setOpenState],
   );
@@ -843,6 +1121,7 @@ export function ContextMenu({
   useContextMenuInteractions({
     currentOpen,
     isSubmenuOpen,
+    openSubmenuIndex,
     highlightedIndex,
     submenuHighlightedIndex,
     mainActions,
@@ -851,10 +1130,11 @@ export function ContextMenu({
     submenuRef,
     mainItemRefs,
     subItemRefs,
-    submenuAnchorElRef,
+    lastPointerTypeRef,
     setHighlightedIndex,
-    setOpenSubmenuIndex,
     setSubmenuHighlightedIndex,
+    openSubmenu,
+    closeSubmenu,
     activateLeaf,
     repositionMainMenu,
     repositionSubmenu,
@@ -869,7 +1149,7 @@ export function ContextMenu({
     if (shouldYieldToNativeTouchMenu({ isAndroidContainer, pointerType, isDesktopClient, coarseNoHover })) return;
 
     event.preventDefault();
-    const isKeyboard = event.clientX === 0 && event.clientY === 0;
+    const isKeyboard = isKeyboardContextMenuTrigger(event);
     previousFocusRef.current = typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null;
     setOpenedByKeyboard(isKeyboard);
     const targetRect = isKeyboard ? resolveKeyboardAnchorRect(event.currentTarget, event.target) : event.currentTarget.getBoundingClientRect();
@@ -880,25 +1160,35 @@ export function ContextMenu({
   const handleHoverSubmenu = useCallback(
     (nextSubIdx: number, buttonEl: HTMLButtonElement | null) => {
       clearSubmenuCloseDelay();
+      // 按 6072e9be6 恢复（LP-0821）：旧位置 assets/harness/ui/popup.js:688-696（子菜单悬停展开与切换统一 120ms 防抖，允许斜向移入子菜单不闪关）
       if (nextSubIdx >= 0) {
-        submenuAnchorElRef.current = buttonEl;
-        openSubmenuIdRef.current = mainActions[nextSubIdx]?.id ?? null;
-        setOpenSubmenuIndex(nextSubIdx);
-        setSubmenuHighlightedIndex(-1);
+        const candidate = mainActions[nextSubIdx];
+        if (!candidate) return;
+        submenuCloseDelayTimerRef.current = window.setTimeout(() => {
+          submenuCloseDelayTimerRef.current = null;
+          openSubmenu(nextSubIdx, candidate, buttonEl, false);
+        }, SUBMENU_CLOSE_DELAY_MS);
         return;
       }
       if (openSubmenuIndex >= 0) {
         // 指针滑过相邻普通项时延迟 120ms 再关闭子菜单，允许斜向移入子菜单面板不闪关
         submenuCloseDelayTimerRef.current = window.setTimeout(() => {
           submenuCloseDelayTimerRef.current = null;
-          openSubmenuIdRef.current = null;
-          setOpenSubmenuIndex(-1);
-          setSubmenuHighlightedIndex(-1);
+          closeSubmenu(false);
         }, SUBMENU_CLOSE_DELAY_MS);
       }
     },
-    [clearSubmenuCloseDelay, mainActions, openSubmenuIndex],
+    [clearSubmenuCloseDelay, closeSubmenu, mainActions, openSubmenu, openSubmenuIndex],
   );
+
+  const handleMenuSurfacePointerDown = useCallback((event: ReactPointerEvent<HTMLElement>) => {
+    // 按 6072e9be6 恢复（LP-0820）：旧位置 assets/harness/ui/popup.js:313-316（记录最近一次指针类型并保护选区）
+    lastPointerTypeRef.current = event.pointerType || "";
+    const targetEl = event.target as HTMLElement | null;
+    if (targetEl?.tagName !== "INPUT") {
+      event.preventDefault();
+    }
+  }, []);
 
   const portalNode =
     rendered && typeof document !== "undefined"
@@ -910,7 +1200,8 @@ export function ContextMenu({
               aria-label={ariaLabel}
               aria-hidden={closing ? "true" : undefined}
               data-ending-style={closing ? "" : undefined}
-              // 弹出右键菜单时保护正文或输入框当前划词选区不丢失
+              // 弹出右键菜单时保护正文或输入框当前划词选区不丢失（同步绑定 pointerdown 与 mousedown，按 6072e9be6 恢复 LP-0820）
+              onPointerDown={handleMenuSurfacePointerDown}
               onMouseDown={event => event.preventDefault()}
               // 用户要求手机端/窄屏进入二级子菜单保留浮层且不再额外显示“返回”按钮；
               // 点击露出的父菜单非按钮区域（如分隔线、边距）或按 ArrowLeft 收起子菜单保留父菜单，按 Escape 一次关闭整套菜单（UIP-0096）。
@@ -947,16 +1238,24 @@ export function ContextMenu({
                 openSubmenuIndex={openSubmenuIndex}
                 onHighlight={setHighlightedIndex}
                 onHoverSubmenu={handleHoverSubmenu}
-                onActivate={(item, actionIndex, buttonEl) => {
+                onHoverSubmenuLeave={clearSubmenuCloseDelay}
+                onItemPointerDown={handleMenuSurfacePointerDown}
+                onActivate={(item, actionIndex, buttonEl, event) => {
                   clearSubmenuCloseDelay();
                   if (hasUsableSubmenu(item)) {
-                    submenuAnchorElRef.current = buttonEl;
-                    setOpenSubmenuIndex(prev => {
-                      const next = prev === actionIndex ? -1 : actionIndex;
-                      openSubmenuIdRef.current = next >= 0 ? item.id : null;
-                      return next;
+                    // 按 6072e9be6 恢复（LP-0821）：旧位置 assets/harness/ui/popup.js:653-664（仅触屏再次点击已展开父项收起子菜单，桌面点击保持展开）
+                    const nativePointerType = (event.nativeEvent as unknown as { pointerType?: string }).pointerType || "";
+                    const pointerType = nativePointerType || lastPointerTypeRef.current;
+                    lastPointerTypeRef.current = "";
+                    const action = resolveSubmenuParentClickAction({
+                      isCurrentlyOpen: openSubmenuIndex === actionIndex,
+                      pointerType,
                     });
-                    setSubmenuHighlightedIndex(-1);
+                    if (action === "close") {
+                      closeSubmenu(false);
+                    } else {
+                      openSubmenu(actionIndex, item, buttonEl, true);
+                    }
                   } else {
                     activateLeaf(item);
                   }
@@ -970,12 +1269,16 @@ export function ContextMenu({
               <div
                 ref={submenuRef}
                 role="menu"
+                tabIndex={-1}
                 aria-label={activeSubmenuParent?.label}
+                aria-busy={isSubmenuBusy ? "true" : undefined}
                 aria-hidden={closing || submenuClosing ? "true" : undefined}
                 data-ending-style={closing || submenuClosing ? "" : undefined}
                 data-direction={submenuPos.direction}
+                onPointerEnter={() => clearSubmenuCloseDelay()}
                 onMouseEnter={() => clearSubmenuCloseDelay()}
                 onMouseLeave={() => setSubmenuHighlightedIndex(-1)}
+                onPointerDown={handleMenuSurfacePointerDown}
                 onMouseDown={event => event.preventDefault()}
                 onContextMenu={event => event.preventDefault()}
                 style={{
@@ -992,14 +1295,21 @@ export function ContextMenu({
                   "font-sans text-[length:var(--menu-font-size,13px)] leading-[1.4]",
                 )}
               >
-                <ContextMenuPanel
-                  entries={subEntries}
-                  showCheckSlot={subShowCheck}
-                  highlightedIndex={submenuHighlightedIndex}
-                  onHighlight={setSubmenuHighlightedIndex}
-                  onActivate={item => activateLeaf(item)}
-                  itemRefs={subItemRefs}
-                />
+                {subEntries.length > 0 ? (
+                  <ContextMenuPanel
+                    entries={subEntries}
+                    showCheckSlot={subShowCheck}
+                    highlightedIndex={submenuHighlightedIndex}
+                    onHighlight={setSubmenuHighlightedIndex}
+                    onItemPointerDown={handleMenuSurfacePointerDown}
+                    onActivate={item => activateLeaf(item)}
+                    itemRefs={subItemRefs}
+                  />
+                ) : (
+                  <div className="menu-description px-[var(--menu-item-padding-inline,10px)] py-[var(--menu-item-padding-block,5px)] text-[length:var(--menu-description-font-size,12px)] leading-[1.4] text-muted select-none">
+                    {CONTEXT_MENU_EMPTY_TEXT}
+                  </div>
+                )}
               </div>
             ) : null}
           </>,

@@ -1,11 +1,14 @@
 import { MOBILE_SCREEN_ROUTE_KEYS, clearMobileScreenRoutes, installSessionActiveAnimationSync, stripRelatedReturnToParent } from "@elves/ui";
 import { useEffect, useRef } from "react";
 import { notifyAllPanesWorkspaceVisibility } from "../../protocol/core/pane-registry";
-import { syncFocusedPaneAndDismissOutsideOverlays } from "../../protocol/global-input";
 import {
   dispatchShellBubbleKeydown,
   dispatchShellCaptureKeydown,
+  dispatchShellFocusIn,
+  dispatchShellFocusOut,
   dispatchShellNativeBack,
+  dispatchShellPointerDown,
+  dispatchShellWindowBlur,
   hasSuspendedSubagentScreenInDom,
   isCreateSideThreadShortcut,
   resolveCaptureKeyModality,
@@ -20,7 +23,11 @@ export {
   MOBILE_SCREEN_ROUTE_KEYS,
   dispatchShellBubbleKeydown,
   dispatchShellCaptureKeydown,
+  dispatchShellFocusIn,
+  dispatchShellFocusOut,
   dispatchShellNativeBack,
+  dispatchShellPointerDown,
+  dispatchShellWindowBlur,
   hasSuspendedSubagentScreenInDom,
   isCreateSideThreadShortcut,
   resolveCaptureKeyModality,
@@ -30,6 +37,95 @@ export {
   type ShellInputModality,
   type ShellNativeBackOutcome,
 };
+
+/**
+ * 按 6072e9be6 恢复（LP-0032）：旧位置 assets/harness/features/global-input.js:46-124。
+ * 安装壳层全局输入监听（捕获/冒泡 Esc、pointerdown 含 skill-menu/file-mention-menu、focusin、focusout、window blur、native-back、popstate、focus），
+ * 返回对称卸载函数。
+ */
+export function installShellGlobalInputListeners(
+  win: Pick<Window, "addEventListener" | "removeEventListener"> & { __ELVES_HANDLE_NATIVE_BACK__?: () => boolean },
+  doc: Pick<Document, "addEventListener" | "removeEventListener" | "documentElement"> & Partial<Document>,
+  getOptions: () => ShellGlobalInputOptions,
+): () => void {
+  const handleCaptureKeydown = (event: KeyboardEvent) => {
+    dispatchShellCaptureKeydown(event, getOptions(), doc as Document);
+  };
+
+  const handleBubbleKeydown = (event: KeyboardEvent) => {
+    dispatchShellBubbleKeydown(event, getOptions());
+  };
+
+  const handlePointerDown = (event: PointerEvent) => {
+    dispatchShellPointerDown(event, doc as Document);
+  };
+
+  const handleFocusIn = (event: FocusEvent) => {
+    dispatchShellFocusIn(event);
+  };
+
+  const handleFocusOut = (event: FocusEvent) => {
+    dispatchShellFocusOut(event);
+  };
+
+  const handleWindowBlur = () => {
+    dispatchShellWindowBlur();
+  };
+
+  const handleNativeBackEvent = (event: Event) => {
+    dispatchShellNativeBack(event, getOptions(), doc as Document);
+  };
+
+  // 用户要求（UI-008）：popstate 在 window 上按注册顺序触发，先同步手机子智能体列表整页的挂起/恢复状态，
+  // 再由 selectThread 切换会话与触发 sessionTools.updateContext()，避免返回 H1 或前进 H2 时误销毁列表页。
+  const handlePopState = (event: PopStateEvent) => {
+    getOptions().onSyncMobileSubagentPopstate?.(event.state);
+  };
+
+  // 用户要求独立客户端切回前台后继续编辑；经单一焦点门面以 passive-restore 恢复焦点与选区，
+  // WebView 尚未拿到原生键盘焦点时 requireActiveAfterFocus 返回 false，保留快照等待后续真实聚焦。
+  const handleWindowFocus = () => {
+    getOptions().onPassiveRestoreFocus?.();
+  };
+
+  const previousBackHandler = win.__ELVES_HANDLE_NATIVE_BACK__;
+  const nativeBackBridge = () => {
+    const event = new CustomEvent("elves-native-back", { cancelable: true });
+    const res = dispatchShellNativeBack(event, getOptions(), doc as Document);
+    if (res.handled) return true;
+    return typeof previousBackHandler === "function" ? Boolean(previousBackHandler()) : false;
+  };
+  win.__ELVES_HANDLE_NATIVE_BACK__ = nativeBackBridge;
+
+  win.addEventListener("keydown", handleCaptureKeydown as EventListener, { capture: true });
+  win.addEventListener("keydown", handleBubbleKeydown as EventListener);
+  doc.addEventListener("pointerdown", handlePointerDown as EventListener, { capture: true, passive: true });
+  doc.addEventListener("focusin", handleFocusIn as EventListener, { capture: true });
+  doc.addEventListener("focusout", handleFocusOut as EventListener);
+  win.addEventListener("blur", handleWindowBlur);
+  win.addEventListener("elves-native-back", handleNativeBackEvent);
+  win.addEventListener("popstate", handlePopState as EventListener);
+  win.addEventListener("focus", handleWindowFocus);
+
+  return () => {
+    win.removeEventListener("keydown", handleCaptureKeydown as EventListener, { capture: true });
+    win.removeEventListener("keydown", handleBubbleKeydown as EventListener);
+    doc.removeEventListener("pointerdown", handlePointerDown as EventListener, { capture: true });
+    doc.removeEventListener("focusin", handleFocusIn as EventListener, { capture: true });
+    doc.removeEventListener("focusout", handleFocusOut as EventListener);
+    win.removeEventListener("blur", handleWindowBlur);
+    win.removeEventListener("elves-native-back", handleNativeBackEvent);
+    win.removeEventListener("popstate", handlePopState as EventListener);
+    win.removeEventListener("focus", handleWindowFocus);
+    if (win.__ELVES_HANDLE_NATIVE_BACK__ === nativeBackBridge) {
+      if (previousBackHandler) {
+        win.__ELVES_HANDLE_NATIVE_BACK__ = previousBackHandler;
+      } else {
+        delete win.__ELVES_HANDLE_NATIVE_BACK__;
+      }
+    }
+  };
+}
 
 /**
  * 壳层全局交互 Hook：挂载 G-1～G-6 键盘/返回键仲裁、focusin/pointerdown 面板同步、W-15 彗星相位同步、
@@ -71,81 +167,10 @@ export function useShellGlobalInput(options: ShellGlobalInputOptions): void {
     notifyAllPanesWorkspaceVisibility(options.isSessionsRoute);
   }, [options.isSessionsRoute]);
 
-  // G-1～G-6 全局键盘、指针模态、focusin 面板同步、elves-native-back 与 Android 返回键桥接。
+  // G-1～G-6 全局键盘、指针模态、focusin/focusout/blur 面板与失焦菜单同步、elves-native-back 与 Android 返回键桥接。
   useEffect(() => {
     if (typeof window === "undefined" || typeof document === "undefined") return;
-
-    const handleCaptureKeydown = (event: KeyboardEvent) => {
-      dispatchShellCaptureKeydown(event, optionsRef.current, document);
-    };
-
-    const handleBubbleKeydown = (event: KeyboardEvent) => {
-      dispatchShellBubbleKeydown(event, optionsRef.current);
-    };
-
-    const handlePointerDown = (event: PointerEvent) => {
-      if (document.documentElement) {
-        document.documentElement.dataset.inputModality = "pointer";
-      }
-      syncFocusedPaneAndDismissOutsideOverlays(event);
-    };
-
-    const handleFocusIn = (event: FocusEvent) => {
-      syncFocusedPaneAndDismissOutsideOverlays(event);
-    };
-
-    const handleNativeBackEvent = (event: Event) => {
-      dispatchShellNativeBack(event, optionsRef.current, document);
-    };
-
-    // 用户要求（UI-008）：popstate 在 window 上按注册顺序触发，先同步手机子智能体列表整页的挂起/恢复状态，
-    // 再由 selectThread 切换会话与触发 sessionTools.updateContext()，避免返回 H1 或前进 H2 时误销毁列表页。
-    const handlePopState = (event: PopStateEvent) => {
-      optionsRef.current.onSyncMobileSubagentPopstate?.(event.state);
-    };
-
-    // 用户要求独立客户端切回前台后继续编辑；经单一焦点门面以 passive-restore 恢复焦点与选区，
-    // WebView 尚未拿到原生键盘焦点时 requireActiveAfterFocus 返回 false，保留快照等待后续真实聚焦。
-    const handleWindowFocus = () => {
-      optionsRef.current.onPassiveRestoreFocus?.();
-    };
-
-    const win = window as Window & {
-      __ELVES_HANDLE_NATIVE_BACK__?: () => boolean;
-    };
-    const previousBackHandler = win.__ELVES_HANDLE_NATIVE_BACK__;
-    const nativeBackBridge = () => {
-      const event = new CustomEvent("elves-native-back", { cancelable: true });
-      const res = dispatchShellNativeBack(event, optionsRef.current, document);
-      if (res.handled) return true;
-      return typeof previousBackHandler === "function" ? Boolean(previousBackHandler()) : false;
-    };
-    win.__ELVES_HANDLE_NATIVE_BACK__ = nativeBackBridge;
-
-    window.addEventListener("keydown", handleCaptureKeydown, { capture: true });
-    window.addEventListener("keydown", handleBubbleKeydown);
-    document.addEventListener("pointerdown", handlePointerDown, { capture: true, passive: true });
-    document.addEventListener("focusin", handleFocusIn, { capture: true });
-    window.addEventListener("elves-native-back", handleNativeBackEvent);
-    window.addEventListener("popstate", handlePopState);
-    window.addEventListener("focus", handleWindowFocus);
-
-    return () => {
-      window.removeEventListener("keydown", handleCaptureKeydown, { capture: true });
-      window.removeEventListener("keydown", handleBubbleKeydown);
-      document.removeEventListener("pointerdown", handlePointerDown, { capture: true });
-      document.removeEventListener("focusin", handleFocusIn, { capture: true });
-      window.removeEventListener("elves-native-back", handleNativeBackEvent);
-      window.removeEventListener("popstate", handlePopState);
-      window.removeEventListener("focus", handleWindowFocus);
-      if (win.__ELVES_HANDLE_NATIVE_BACK__ === nativeBackBridge) {
-        if (previousBackHandler) {
-          win.__ELVES_HANDLE_NATIVE_BACK__ = previousBackHandler;
-        } else {
-          delete win.__ELVES_HANDLE_NATIVE_BACK__;
-        }
-      }
-    };
+    return installShellGlobalInputListeners(window as Window & { __ELVES_HANDLE_NATIVE_BACK__?: () => boolean }, document, () => optionsRef.current);
   }, []);
 
   // 独立会话窗口标题同步（session/side-panel.js:13,19）：

@@ -1,6 +1,5 @@
 import { Badge, Button, Icon, StateBlock, StateStage, cn } from "@elves/ui";
-import { useMemo } from "react";
-import { formatByteSize } from "../../../../../assets/harness/format.js";
+import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type DiffSelectionQuotePayload, VirtualizedDiffView, countPierreDiffStats, parsePierrePatchFiles } from "../../engines/diff";
 import { guardDiffTextLimit, isDiffContentMatchingTab } from "./changesModels";
 import { ImageDiffPreviewer } from "./RichFilePreviewers";
@@ -8,11 +7,15 @@ import {
   type ReaderTab,
   displayWorkspaceName,
   displayWorkspacePath,
+  formatChangeByteSize,
   formatDiffSectionLabel,
   formatGitBranchLabel,
   formatMissingChangeMessage,
   normalizeReaderPath,
 } from "./readerStore";
+import { createPreviewControlsScrollController } from "./sideSessionMenuHooks";
+
+export { createPreviewControlsScrollController };
 
 export interface DiffDetailViewProps {
   tab: ReaderTab;
@@ -25,7 +28,7 @@ export interface DiffDetailViewProps {
   onCopyText?: (value: string) => void;
   /** 透传 @pierre/diffs VirtualizedDiffView 的 OPT-011 Shadow DOM 选区引用回调 */
   onQuoteSelection?: (quote: DiffSelectionQuotePayload | null) => void;
-  onRefresh?: () => void;
+  onRefresh?: () => void | Promise<unknown>;
 }
 
 /**
@@ -108,6 +111,74 @@ function DiffDetailSkeleton() {
   );
 }
 
+function renderDiffNonTextMetadata(data: NonNullable<ReaderTab["diffData"]>) {
+  const sides = [
+    { key: "before", label: "修改前", value: data.before },
+    { key: "after", label: "修改后", value: data.after },
+  ] as const;
+  const available = sides.filter(item => item.value != null);
+  if (available.length === 0) return null;
+  return (
+    <div className="mt-2 flex flex-col gap-1 text-[0.85714rem] text-muted" data-diff-non-text-meta="true">
+      {/* 按 6072e9be6 恢复（LP-0776）：旧位置 assets/harness/session-tools/changes-protocol.js:46-49，非有限字节数展示「大小未知」。 */}
+      {available.map(({ key, label, value }) => (
+        <p key={key} className="m-0">
+          {value?.exists === false ? `${label}：文件不存在` : `${label}：${value?.mime || "二进制文件"} · ${formatChangeByteSize(value?.size)}`}
+        </p>
+      ))}
+    </div>
+  );
+}
+
+interface DiffDetailHeaderArgs {
+  readonly displayDiffBaseName: string;
+  readonly displayDiffPath: string;
+  readonly branchLabel: string | null | undefined;
+  readonly manualRefreshing: boolean;
+  readonly hasRefresh: boolean;
+  readonly onManualRefresh: () => void;
+}
+
+function renderDiffDetailHeader({ displayDiffBaseName, displayDiffPath, branchLabel, manualRefreshing, hasRefresh, onManualRefresh }: DiffDetailHeaderArgs) {
+  return (
+    <div className="session-tools-heading flex min-h-[52px] shrink-0 items-center justify-between gap-2 border-b border-line bg-bg/60 px-3 py-1.5">
+      <div className="flex min-w-0 flex-1 items-center gap-2">
+        <Icon name="fileChange" size={16} className="shrink-0 text-fg-secondary" />
+        <div className="flex min-w-0 flex-1 flex-col">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <strong title={displayDiffBaseName} className="truncate text-[0.92857rem] font-semibold leading-[1.3] text-fg">
+              {displayDiffBaseName}
+            </strong>
+            {branchLabel ? (
+              <Badge variant="neutral" size="sm" className="shrink-0 font-mono">
+                {branchLabel}
+              </Badge>
+            ) : null}
+          </div>
+          <span title={displayDiffPath} className="truncate font-mono text-[0.78571rem] leading-[1.3] text-muted">
+            {displayDiffPath}
+          </span>
+        </div>
+      </div>
+      {hasRefresh ? (
+        <Button
+          variant="plain"
+          size="sm"
+          iconOnly
+          disabled={manualRefreshing}
+          aria-busy={manualRefreshing ? "true" : undefined}
+          aria-label="刷新变更差异"
+          title="刷新"
+          onClick={onManualRefresh}
+          className="h-7 w-7 min-h-7 min-w-7 shrink-0 text-fg-secondary hover:enabled:text-fg"
+        >
+          <Icon name="refresh" size={16} />
+        </Button>
+      ) : null}
+    </div>
+  );
+}
+
 export function DiffDetailView({
   tab,
   visible = true,
@@ -147,25 +218,58 @@ export function DiffDetailView({
     return countPierreDiffStats(files);
   }, [diffData, files, isBinaryOrUnsupported, isImageDiff]);
 
-  const renderNonTextMetadata = (data: NonNullable<typeof diffData>) => {
-    const sides = [
-      { key: "before", label: "修改前", value: data.before },
-      { key: "after", label: "修改后", value: data.after },
-    ] as const;
-    const available = sides.filter(item => item.value != null);
-    if (available.length === 0) return null;
-    return (
-      <div className="mt-2 flex flex-col gap-1 text-[0.85714rem] text-muted" data-diff-non-text-meta="true">
-        {available.map(({ key, label, value }) => (
-          <p key={key} className="m-0">
-            {value?.exists === false
-              ? `${label}：文件不存在`
-              : `${label}：${value?.mime || "二进制文件"}${typeof value?.size === "number" ? ` · ${formatByteSize(value.size)}` : ""}`}
-          </p>
-        ))}
-      </div>
-    );
-  };
+  const controlsShellRef = useRef<HTMLDivElement | null>(null);
+  const controlsBarRef = useRef<HTMLDivElement | null>(null);
+  const detailBodyRef = useRef<HTMLElement | null>(null);
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const controlsScrollRef = useRef<ReturnType<typeof createPreviewControlsScrollController> | null>(null);
+  // 按 6072e9be6 恢复（LP-0271）：旧位置 scripts/harness-ui-state/13-context-menu-live-store.case.mjs:1435，
+  // 仅用户手动点击刷新期间禁用刷新按钮并标记 aria-busy 防重入，后台静默更新不禁用。
+  const [manualRefreshing, setManualRefreshing] = useState(false);
+  const mountedRef = useRef(true);
+  const manualRefreshingRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const handleManualRefresh = useCallback(() => {
+    if (!onRefresh || manualRefreshingRef.current) return;
+    manualRefreshingRef.current = true;
+    setManualRefreshing(true);
+    void Promise.resolve(onRefresh()).finally(() => {
+      manualRefreshingRef.current = false;
+      if (mountedRef.current) setManualRefreshing(false);
+    });
+  }, [onRefresh]);
+
+  // 按 6072e9be6 恢复（LP-0774）：旧位置 assets/harness/session-tools/changes-pages.js:153-157 与 session-files.js:829-902，
+  // 变更详情控制栏随阅读滚动手势渐隐收起、回滑与聚焦恢复展开。
+  useEffect(() => {
+    const shell = controlsShellRef.current;
+    const controls = controlsBarRef.current;
+    const body = detailBodyRef.current;
+    if (!shell || !controls || !body) return;
+    const ctrl = createPreviewControlsScrollController({
+      shell,
+      body,
+      controls,
+      isActive: () => visibleRef.current && !shell.closest("[inert]"),
+    });
+    controlsScrollRef.current = ctrl;
+    return () => {
+      ctrl.dispose();
+      if (controlsScrollRef.current === ctrl) controlsScrollRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    controlsScrollRef.current?.reset();
+  }, [tab.id, visible]);
 
   const displayDiffPath = displayWorkspacePath(effectiveFilePath || tab.title);
   const displayDiffBaseName = displayWorkspaceName((effectiveFilePath || tab.title || "").split(/[\\/]/).filter(Boolean).at(-1) || tab.title || "变更");
@@ -174,78 +278,85 @@ export function DiffDetailView({
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-reader-view="diff" data-file-path={effectiveFilePath} data-diff-section={section}>
       {/* 第 1 层详情页头（D-Read ③）：粗体文件名 + 路径 + 分支胶囊 + 刷新按钮 */}
-      {!hideDetailHeader ? (
-        <div className="session-tools-heading flex min-h-[52px] shrink-0 items-center justify-between gap-2 border-b border-line bg-bg/60 px-3 py-1.5">
-          <div className="flex min-w-0 flex-1 items-center gap-2">
-            <Icon name="fileChange" size={16} className="shrink-0 text-fg-secondary" />
-            <div className="flex min-w-0 flex-1 flex-col">
-              <div className="flex min-w-0 items-center gap-1.5">
-                <strong title={displayDiffBaseName} className="truncate text-[0.92857rem] font-semibold leading-[1.3] text-fg">
-                  {displayDiffBaseName}
-                </strong>
-                {branchLabel ? (
-                  <Badge variant="neutral" size="sm" className="shrink-0 font-mono">
-                    {branchLabel}
-                  </Badge>
-                ) : null}
-              </div>
-              <span title={displayDiffPath} className="truncate font-mono text-[0.78571rem] leading-[1.3] text-muted">
-                {displayDiffPath}
-              </span>
-            </div>
-          </div>
-          {onRefresh ? (
-            <Button
-              variant="plain"
-              size="sm"
-              iconOnly
-              aria-label="刷新变更差异"
-              title="刷新"
-              onClick={onRefresh}
-              className="h-7 w-7 min-h-7 min-w-7 shrink-0 text-fg-secondary hover:enabled:text-fg"
-            >
-              <Icon name="refresh" size={16} />
-            </Button>
-          ) : null}
-        </div>
-      ) : null}
+      {!hideDetailHeader
+        ? renderDiffDetailHeader({
+            displayDiffBaseName,
+            displayDiffPath,
+            branchLabel,
+            manualRefreshing,
+            hasRefresh: Boolean(onRefresh),
+            onManualRefresh: handleManualRefresh,
+          })
+        : null}
 
       {/* 用户要求（2026-12-17）：变更控制栏已有确定的状态徽章，首次加载中不渲染统计或按钮骨架块；
           通过固定 min-h-[37px] 锁定行高，加载完成后平滑补入增删统计与换行按钮，保持 0px 纵向跳动。 */}
-      <div className="session-tools-detail-controls flex min-h-[37px] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-side/40 px-3 py-1">
-        <div className="flex min-w-0 flex-1 items-center gap-1.5">
-          <Badge variant={section === "staged" ? "success" : section === "untracked" ? "info" : "warning"} size="sm">
-            {formatDiffSectionLabel(section)}
-          </Badge>
-          {tab.repository ? (
-            <Badge variant="neutral" size="sm">
-              {tab.repository}
-            </Badge>
-          ) : null}
-          {!isInitialLoading && computedStats ? (
-            <span className="session-tools-diff-stats font-mono text-[0.78571rem] tabular-nums">
-              <span className="session-tools-additions text-success-text">+{computedStats.additions}</span>
-              <span className="session-tools-deletions text-danger-text">−{computedStats.deletions}</span>
-            </span>
-          ) : null}
-        </div>
+      <div
+        ref={controlsShellRef}
+        className="session-preview-controls shrink-0"
+        style={
+          {
+            display: "grid",
+            gridTemplateRows: "minmax(0, var(--preview-controls-rows, 1fr))",
+            opacity: "var(--preview-controls-reveal, 1)",
+            transition: "grid-template-rows .10s ease-out, opacity .10s ease-out",
+          } as CSSProperties
+        }
+      >
+        <div className="session-preview-controls-content min-h-0 overflow-hidden">
+          <div
+            ref={controlsBarRef}
+            className="session-tools-detail-controls flex min-h-[37px] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-side/40 px-3 py-1"
+          >
+            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+              <Badge variant={section === "staged" ? "success" : section === "untracked" ? "info" : "warning"} size="sm">
+                {formatDiffSectionLabel(section)}
+              </Badge>
+              {tab.repository ? (
+                <Badge variant="neutral" size="sm">
+                  {tab.repository}
+                </Badge>
+              ) : null}
+              {!isInitialLoading && computedStats ? (
+                <span className="session-tools-diff-stats font-mono text-[0.78571rem] tabular-nums">
+                  <span className="session-tools-additions text-success-text">+{computedStats.additions}</span>
+                  <span className="session-tools-deletions text-danger-text">−{computedStats.deletions}</span>
+                </span>
+              ) : null}
+            </div>
 
-        {/* 用户要求：标签页打开的文件与变更详情统一去除「复制路径」按钮，变更控制栏右侧仅保留换行按钮（与 v0.1.3 基线一致）。 */}
-        <div className="flex shrink-0 items-center gap-1.5">
-          {!isInitialLoading && !isImageDiff && !isBinaryOrUnsupported ? (
-            <Button
-              variant="secondary"
-              size="sm"
-              compact
-              aria-pressed={tab.wrapLines}
-              onClick={onToggleWrapLines}
-              className={cn("h-7 min-h-7 min-w-0 px-2", tab.wrapLines && "border-line-heavy bg-hover text-fg")}
-            >
-              换行
-            </Button>
-          ) : null}
+            {/* 用户要求：标签页打开的文件与变更详情统一去除「复制路径」按钮，变更控制栏右侧仅保留换行按钮（与 v0.1.3 基线一致）。 */}
+            {/* 按 UIP-0335 保留新版可见文案「换行」，按 6072e9be6 恢复（LP-0774）补齐 aria-label / title="切换差异自动换行"。 */}
+            <div className="flex shrink-0 items-center gap-1.5">
+              {!isInitialLoading && !isImageDiff && !isBinaryOrUnsupported ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  compact
+                  aria-label="切换差异自动换行"
+                  title="切换差异自动换行"
+                  aria-pressed={tab.wrapLines}
+                  onClick={onToggleWrapLines}
+                  className={cn("h-7 min-h-7 min-w-0 px-2", tab.wrapLines && "border-line-heavy bg-hover text-fg")}
+                >
+                  换行
+                </Button>
+              ) : null}
+            </div>
+          </div>
         </div>
       </div>
+
+      {/* 按 6072e9be6 恢复（LP-0778）：旧位置 assets/harness/session-tools/changes-views.js:641,667,688，有缓存失败或目录变化时明确提示。 */}
+      {tab.errorMessage && diffData ? (
+        <p
+          role="status"
+          data-diff-cache-notice="true"
+          className="session-tools-status session-tools-cache-note m-0 shrink-0 border-b border-line bg-side/40 px-3 py-1.5 text-[length:var(--control-font-size-sm,12px)] text-warning-text"
+        >
+          {tab.errorMessage}
+        </p>
+      ) : null}
 
       {/* 用户要求：二进制/不支持类型已在下方 StateBlock 展示完整原因，此处不再渲染重复的顶部描述横幅；仅文本截断与图片差异提示保留顶部告警条。 */}
       {guardedText?.noticeMessage || (isImageDiff && (diffData?.truncated || diffData?.message)) ? (
@@ -259,64 +370,68 @@ export function DiffDetailView({
       ) : null}
 
       {/* 用户要求：变更详情正文区不保留四周外边距，文本 Diff 平铺贴边；骨架屏、图片对比与空态/错误态各自维护自身内边距。 */}
-      <div className="flex min-h-0 flex-1 flex-col">
-        {isInitialLoading ? (
-          <DiffDetailSkeleton />
-        ) : tab.loadState === "error" && !diffData ? (
-          <StateStage className="px-4">
-            <StateBlock
-              kind="error"
-              title="无法读取文件差异"
-              description={tab.errorMessage || formatMissingChangeMessage(tab.changesMeta, { path: tab.path, repository: tab.repository })}
-              actions={
-                onRefresh ? (
-                  <Button variant="secondary" size="sm" onClick={onRefresh}>
-                    重试
-                  </Button>
-                ) : undefined
-              }
+      {/* 按 6072e9be6 恢复（LP-0774）：旧位置 assets/harness/session-tools/changes-pages.js:134-135，正文容器声明 aria-label="文件差异"。 */}
+      <section ref={detailBodyRef} aria-label="文件差异" className="session-tools-detail flex min-h-0 flex-1 flex-col">
+        <div className="flex min-h-0 flex-1 flex-col">
+          {isInitialLoading ? (
+            <DiffDetailSkeleton />
+          ) : tab.loadState === "error" && !diffData ? (
+            <StateStage className="px-4">
+              <StateBlock
+                kind="error"
+                title="无法读取文件差异"
+                description={tab.errorMessage || formatMissingChangeMessage(tab.changesMeta, { path: tab.path, repository: tab.repository })}
+                actions={
+                  onRefresh ? (
+                    // 按 6072e9be6 恢复（LP-0781）：旧位置 assets/harness/session-tools/changes-views.js:693-698
+                    <Button variant="secondary" size="sm" aria-label="重新读取该文件差异" disabled={manualRefreshing} onClick={handleManualRefresh}>
+                      重试
+                    </Button>
+                  ) : undefined
+                }
+              />
+            </StateStage>
+          ) : !diffData ? (
+            <StateStage className="px-4">
+              <StateBlock
+                kind="empty"
+                title="暂无差异数据"
+                description={formatMissingChangeMessage(tab.changesMeta, { path: tab.path, repository: tab.repository })}
+              />
+            </StateStage>
+          ) : isImageDiff ? (
+            <ImageDiffPreviewer
+              filePath={effectiveFilePath}
+              diffData={diffData}
+              visible={visible}
+              isDesktopClient={isDesktopClient}
+              isAndroidContainer={isAndroidContainer}
             />
-          </StateStage>
-        ) : !diffData ? (
-          <StateStage className="px-4">
-            <StateBlock
-              kind="empty"
-              title="暂无差异数据"
-              description={formatMissingChangeMessage(tab.changesMeta, { path: tab.path, repository: tab.repository })}
+          ) : isBinaryOrUnsupported ? (
+            <StateStage className="px-4">
+              <StateBlock
+                kind="empty"
+                title={diffData.kind === "unsupported" ? "该文件类型暂不支持预览。" : "二进制文件，无法进行文本比较。"}
+                description={diffData.message || (diffData.truncated ? "文件较大，差异或预览已截断。" : undefined)}
+              />
+              {renderDiffNonTextMetadata(diffData)}
+            </StateStage>
+          ) : (
+            <VirtualizedDiffView
+              filePath={effectiveFilePath}
+              section={section}
+              repository={tab.repository}
+              sourceThreadId={tab.sourceThreadId}
+              diffText={guardedText?.diffText ?? diffData.diffText}
+              fileDiff={files[0] ?? null}
+              wrapLines={tab.wrapLines}
+              targetLine={tab.line}
+              onQuoteSelection={onQuoteSelection}
+              className="min-h-0 flex-1"
             />
-          </StateStage>
-        ) : isImageDiff ? (
-          <ImageDiffPreviewer
-            filePath={effectiveFilePath}
-            diffData={diffData}
-            visible={visible}
-            isDesktopClient={isDesktopClient}
-            isAndroidContainer={isAndroidContainer}
-          />
-        ) : isBinaryOrUnsupported ? (
-          <StateStage className="px-4">
-            <StateBlock
-              kind="empty"
-              title={diffData.kind === "unsupported" ? "该文件类型暂不支持预览。" : "二进制文件，无法进行文本比较。"}
-              description={diffData.message || (diffData.truncated ? "文件较大，差异或预览已截断。" : undefined)}
-            />
-            {renderNonTextMetadata(diffData)}
-          </StateStage>
-        ) : (
-          <VirtualizedDiffView
-            filePath={effectiveFilePath}
-            section={section}
-            repository={tab.repository}
-            sourceThreadId={tab.sourceThreadId}
-            diffText={guardedText?.diffText ?? diffData.diffText}
-            fileDiff={files[0] ?? null}
-            wrapLines={tab.wrapLines}
-            targetLine={tab.line}
-            onQuoteSelection={onQuoteSelection}
-            className="min-h-0 flex-1"
-          />
-        )}
-      </div>
+          )}
+        </div>
+      </section>
     </div>
   );
 }

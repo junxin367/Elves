@@ -1,5 +1,5 @@
-import { Button, Input, Select, type SelectOption, SkeletonBox, SkeletonLine, Switch, UnitInput, cn } from "@elves/ui";
-import { useEffect, useMemo, useState } from "react";
+import { Button, Icon, Input, PopoverMenu, type PopoverMenuItem, Select, type SelectOption, SkeletonBox, SkeletonLine, Switch, UnitInput, cn } from "@elves/ui";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { InstanceExtraSettingOption, InstanceSettingsPayload } from "../model/instanceSettingsModel";
 import { InstanceBrandIcon } from "../shared/InstanceSelectField";
 import { SettingReadonlyValue, SettingRow, SettingsCard, SettingsSection } from "../shared/SettingRow";
@@ -34,6 +34,179 @@ interface PromptEditorSession {
   expectedPreferenceRevision: string;
   identity: string;
   instanceId: string;
+}
+
+export interface ClaudeRecapInstanceItem {
+  readonly id: string;
+  readonly backend: string;
+  readonly label: string;
+  readonly ready?: boolean;
+  readonly error?: string;
+}
+
+export interface ClaudeRecapRecord {
+  readonly instanceId: string;
+  readonly backend: string;
+  readonly enabled: boolean;
+  readonly revision: string;
+  readonly readOnly?: boolean;
+  readonly explicit?: boolean;
+}
+
+export interface ClaudeRecapControllerDeps {
+  readonly api: (path: string, body: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  readonly getInstances: () => readonly ClaudeRecapInstanceItem[];
+  readonly loadInstances: () => Promise<
+    { readonly claudeRecapDefaults?: readonly { readonly instanceId?: string; readonly error?: string }[] } | null | undefined
+  >;
+  readonly readOnly: () => boolean;
+  readonly authorizationScope: () => string;
+}
+
+export interface ClaudeRecapState {
+  readonly selected: string;
+  readonly checked: boolean;
+  readonly indeterminate: boolean;
+  readonly disabled: boolean;
+  readonly busy: boolean;
+  readonly needsRead: boolean;
+  readonly statusText: string;
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0169）：旧位置 assets/harness/features/settings/remote-settings.js:360-521。
+ * 离开期间回顾开关按实例及授权隔离读写 `/api/settings/claude-recap`：确认回执后才更新开关、
+ * 保存结果未知时锁定防重复写入直至重新读取、读取失败或无可用 Claude 实例保持未知（indeterminate=true）绝不冒用 Codex。
+ */
+export function createClaudeRecapController(deps: ClaudeRecapControllerDeps) {
+  const scope = deps.authorizationScope();
+  let disposed = false;
+  let generation = 0;
+  let selected = "";
+  let current: ClaudeRecapRecord | null = null;
+  let loading = false;
+  let saving = false;
+  let needsRead = false;
+  let statusText = "连接远程服务后可读取 Claude 配置。";
+  let lastChoices: Array<{ value: string; label: string; disabled: boolean }> = [];
+
+  const alive = () => !disposed && deps.authorizationScope() === scope;
+
+  const getState = (): ClaudeRecapState => ({
+    selected,
+    checked: current?.enabled === true,
+    indeterminate: !current,
+    disabled: !alive() || !current || loading || saving || needsRead || deps.readOnly() || current.readOnly === true,
+    busy: loading || saving,
+    needsRead,
+    statusText,
+  });
+
+  const checkedResult = (raw: Record<string, unknown>, id: string): ClaudeRecapRecord => {
+    if (raw?.instanceId !== id || raw.backend !== "claude" || typeof raw.enabled !== "boolean" || typeof raw.revision !== "string" || !raw.revision) {
+      throw new Error("回顾配置返回结果无法确认，请重新读取。");
+    }
+    return raw as unknown as ClaudeRecapRecord;
+  };
+
+  const show = async (preferred = selected): Promise<ClaudeRecapState> => {
+    if (!alive() || saving) return getState();
+    const version = ++generation;
+    loading = true;
+    current = null;
+    needsRead = false;
+    statusText = "正在读取 Claude 回顾配置…";
+    try {
+      const detection = await deps.loadInstances();
+      if (!alive() || generation !== version) return getState();
+      const choices = deps
+        .getInstances()
+        .filter(instance => instance.backend === "claude")
+        .map(instance => ({
+          value: instance.id,
+          label: instance.label,
+          disabled: Boolean(instance.error) || instance.ready === false,
+        }));
+      // 用户要求按实际 Claude 实例控制；保留用户选中的实例，不把失败或迟到结果套用到另一个 WSL 用户。（LP-0169 按 6072e9be6 恢复）
+      if (preferred && (preferred === selected || preferred.startsWith("claude:")) && !choices.some(option => option.value === preferred)) {
+        choices.push({
+          value: preferred,
+          label: lastChoices.find(option => option.value === preferred)?.label || preferred,
+          disabled: true,
+        });
+      }
+      lastChoices = choices;
+      selected = choices.some(option => option.value === preferred) ? preferred : choices.find(option => !option.disabled)?.value || choices[0]?.value || "";
+      if (!selected || choices.find(option => option.value === selected)?.disabled) {
+        statusText = selected ? "所选 Claude 实例暂不可用，请重新检测会话实例。" : "尚未检测到 Claude 会话实例。";
+        return getState();
+      }
+      const id = selected;
+      const result = checkedResult(await deps.api("/api/settings/claude-recap", { instanceId: id }), id);
+      if (!alive() || generation !== version || selected !== id) return getState();
+      current = result;
+      const initializationError = detection?.claudeRecapDefaults?.find(value => value.instanceId === id)?.error;
+      statusText =
+        result.readOnly || deps.readOnly()
+          ? "当前为只读访问"
+          : result.explicit === false
+            ? `默认关闭配置尚未生效，当前仍沿用 Claude CLI 默认开启。${initializationError || "请重新读取后重试。"}`
+            : "";
+    } catch (error) {
+      if (alive() && generation === version) {
+        statusText = `无法读取回顾配置：${error instanceof Error ? error.message : String(error)}`;
+      }
+    } finally {
+      if (alive() && generation === version) {
+        loading = false;
+      }
+    }
+    return getState();
+  };
+
+  const toggle = async (enabled: boolean): Promise<ClaudeRecapState> => {
+    const state = getState();
+    if (state.disabled || !alive() || !current || deps.readOnly()) return getState();
+    const before = current;
+    const id = selected;
+    if (enabled === before.enabled) return getState();
+    saving = true;
+    statusText = "正在保存回顾配置…";
+    try {
+      // 开关写原生 awaySummaryEnabled，不能只隐藏网页事件，也不能删除已经存在的回顾或历史消息。（LP-0169 按 6072e9be6 恢复）
+      const result = checkedResult(
+        await deps.api("/api/settings/claude-recap", {
+          instanceId: id,
+          operation: "save",
+          enabled,
+          expectedRevision: before.revision,
+        }),
+        id,
+      );
+      if (result.enabled !== enabled) throw new Error("保存结果与所选开关不一致");
+      if (!alive() || selected !== id) return getState();
+      current = result;
+      statusText = `已${enabled ? "开启" : "关闭"}离开期间回顾，CLI 重新加载配置后生效。`;
+    } catch (error) {
+      if (alive() && selected === id) {
+        needsRead = true;
+        statusText = `${error instanceof Error ? error.message : String(error)} 请重新读取核对，未自动重复保存。`;
+      }
+    } finally {
+      saving = false;
+    }
+    return getState();
+  };
+
+  return {
+    show,
+    toggle,
+    getState,
+    dispose() {
+      disposed = true;
+      generation += 1;
+    },
+  };
 }
 
 export interface ExtraSettingsCardsProps {
@@ -74,6 +247,8 @@ function ExtraSwitchRow({
 }) {
   const inherited = value == null ? "当前使用原生默认设置。" : "";
   const mergedDesc = [description, inherited].filter(Boolean).join(" ");
+  // 用户要求设置行使用非交互 div 容器，避免点击标题、说明或空白区误触右侧开关。（LP-0705 按 6072e9be6 恢复）
+  // 按 6072e9be6 恢复（LP-0705）：旧位置 assets/harness/features/settings/instance-settings.js:1042-1060
   return (
     <SettingRow
       title={label}
@@ -84,6 +259,7 @@ function ExtraSwitchRow({
           aria-label={value == null ? `${label}，使用原生默认` : label}
           title={title}
           checked={value === true}
+          indeterminate={value == null}
           disabled={disabled}
           onCheckedChange={checked => onToggle(Boolean(checked))}
         />
@@ -117,10 +293,11 @@ function ExtraIntegerRow({
   const max = option.max ?? Number.MAX_SAFE_INTEGER;
   const unit = option.unit || "";
 
-  const commitDraft = () => {
+  // 按 6072e9be6 恢复（LP-0165）：旧位置 assets/harness/features/settings/instance-settings.js:1209-1217
+  const commitDraft = (badInput = false) => {
     const trimmed = draft.trim();
     const parsed = trimmed === "" ? null : Number(trimmed);
-    if (trimmed !== "" && (parsed === null || !Number.isSafeInteger(parsed) || parsed < min || parsed > max)) {
+    if (badInput || (trimmed !== "" && (parsed === null || !Number.isSafeInteger(parsed) || parsed < min || parsed > max))) {
       setDraft(value == null ? "" : String(value));
       setInvalid(true);
       const unitSuffix = unit ? (unit === "%" ? unit : ` ${unit}`) : "";
@@ -145,7 +322,7 @@ function ExtraIntegerRow({
       setDraft(event.target.value);
       if (invalid) setInvalid(false);
     },
-    onBlur: commitDraft,
+    onBlur: (event: React.FocusEvent<HTMLInputElement>) => commitDraft(event.currentTarget.validity?.badInput === true),
     onKeyDown: (event: React.KeyboardEvent<HTMLInputElement>) => {
       if (event.key === "Enter") {
         event.preventDefault();
@@ -154,12 +331,12 @@ function ExtraIntegerRow({
     },
   };
 
-  // 用户要求自动压缩阈值三端统一用百分比输入（50～98%）且不展示输入框左侧预览；
+  // 用户要求自动压缩阈值三端统一用百分比输入（50～98%）且不展示输入框左侧预览；（LP-0165 按 6072e9be6 恢复）
   // 上下文大小三端统一按各自配置回显，未配置时输入框保持留空并显示 placeholder，仅在存在 cliPreview 时于左侧显示当前状态；
   // 设置页全部定宽表单 Input 桌面端统一为 120px，并按 360px～760px 视口连续线性收缩（120px→90px）。
   // 按 v0.1.3 基线还原（UIP-0252）：上下文大小左侧 cliPreview 继承界面无衬线字体（0.85714rem + tabular-nums，移除 font-mono）；
   // 带预览或单位的数值行桌面端使用 10px 间距与 max-w-[65%] 靠右对齐，手机端（<=760px）切纵向堆叠、控件区全宽折行双端对齐且预览允许 anywhere 换行（对齐 baseline style.css:3666-3667,4079-4082）。
-  const showCliPreview = Boolean(option.cliPreview && option.id !== "autoCompactThreshold");
+  const showCliPreview = Boolean(option.cliPreview && option.id !== "autoCompactPercent" && option.id !== "autoCompactThreshold");
   const hasMeta = Boolean(showCliPreview || unit);
   return (
     <SettingRow
@@ -224,58 +401,139 @@ function CompactionModelCompoundRow({
     return base;
   }, [option.options, modelValue]);
 
-  const modeSelectOptions = useMemo<SelectOption<string>[]>(
-    () => modeOptions.map(choice => ({ value: choice.value, label: choice.label, description: choice.description })),
-    [modeOptions],
+  const modeMenuItems = useMemo<PopoverMenuItem[]>(
+    () =>
+      modeOptions.map(choice => ({
+        id: choice.value,
+        label: choice.label,
+        description: choice.description || undefined,
+        role: "menuitemradio",
+        selected: choice.value === modeValue,
+      })),
+    [modeOptions, modeValue],
   );
+  const currentMode = modeOptions.find(choice => choice.value === modeValue) ?? modeOptions[0] ?? null;
+  const [modeOpen, setModeOpen] = useState(false);
+  const pendingModeEdgeRef = useRef<"first" | "last" | null>(null);
+  const modeAriaLabel = `${option.label}使用策略`;
 
-  // 用户要求「手动压缩模型」提供独立开关（默认关闭），关闭时禁用模型与策略选择并保留已选配置。
+  useEffect(() => {
+    if (!modeOpen || !pendingModeEdgeRef.current) return;
+    const edge = pendingModeEdgeRef.current;
+    pendingModeEdgeRef.current = null;
+    const frame = requestAnimationFrame(() => {
+      const menus = document.querySelectorAll<HTMLElement>('[role="menu"]');
+      const menu = Array.from(menus).find(el => el.getAttribute("aria-label") === modeAriaLabel);
+      if (!menu) return;
+      const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('[role^="menuitem"]:not([disabled])'));
+      const target = edge === "last" ? items[items.length - 1] : items[0];
+      target?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [modeAriaLabel, modeOpen]);
+
+  // 用户要求「手动压缩模型」增加独立开关（默认关闭，避免默认就生效）：（LP-0706 按 6072e9be6 恢复）
+  // 关闭时禁用模型与策略选择并保留已选配置；开启后右侧按 [模型 Select] [策略菜单按钮] [开关] 排列（手机端开关置于首行右侧）。
+  // 同步核对 6072e9be6 assets/harness/features/settings/instance-settings.js:1118-1180 与 styles/features.css:1104-1109,1708-1723。
+  const modeDisabled = disabled || !enabled;
   return (
-    <SettingRow
-      title={option.label}
-      description={option.description}
-      control={
-        <div className="flex flex-wrap items-center justify-end gap-2 max-[760px]:w-full max-[760px]:justify-start">
-          {/* 对齐 6072e9be6 features.css:1108-1109：手动压缩模型宽 240px（--settings-model-width），使用策略自适应内容宽度 */}
-          <Select
-            id={`settings-general-${option.id}`}
-            ariaLabel={option.label}
-            options={modelChoices}
-            value={modelValue}
-            width={240}
-            menuWidth="model"
-            searchMode="auto"
-            searchLabel="搜索手动压缩模型"
-            searchPlaceholder="搜索手动压缩模型"
-            disabled={disabled || !enabled}
-            onValueChange={next => onSave({ [option.id]: next })}
+    <div
+      data-compaction-model-row="true"
+      className={cn(
+        "border-t border-line first:border-t-0",
+        "flex min-h-[60px] items-center justify-between gap-4 px-4 py-3",
+        "max-[760px]:grid max-[760px]:grid-cols-[minmax(0,1fr)_auto] max-[760px]:items-center max-[760px]:gap-x-3 max-[760px]:gap-y-2 max-[760px]:p-3",
+      )}
+    >
+      <div className="flex min-w-0 flex-1 flex-col gap-1.5 max-[760px]:col-start-1 max-[760px]:row-start-1">
+        <span data-compaction-model-title="true" className="text-[1rem] font-normal leading-[1.5] text-fg break-words">
+          {option.label}
+        </span>
+        {option.description ? (
+          <span className="text-[0.85714rem] leading-[1.5] text-muted break-words max-[760px]:text-[0.78571rem]">{option.description}</span>
+        ) : null}
+      </div>
+
+      <div
+        className={cn(
+          "order-2 inline-flex min-w-0 max-w-[65%] shrink-0 items-center justify-end gap-2",
+          "max-[760px]:order-none max-[760px]:col-span-full max-[760px]:row-start-2 max-[760px]:flex max-[760px]:w-full max-[760px]:max-w-full max-[760px]:justify-start",
+        )}
+      >
+        {/* 对齐 6072e9be6 features.css:1108-1109：手动压缩模型宽 240px（--settings-model-width），使用策略自适应内容宽度 */}
+        <Select
+          id={`settings-general-${option.id}`}
+          ariaLabel={option.label}
+          options={modelChoices}
+          value={modelValue}
+          width={240}
+          menuWidth="model"
+          searchMode="auto"
+          searchLabel="搜索手动压缩模型"
+          searchPlaceholder="搜索手动压缩模型"
+          disabled={modeDisabled}
+          className="max-[760px]:min-w-0 max-[760px]:w-auto max-[760px]:flex-1"
+          onValueChange={next => onSave({ [option.id]: next })}
+        />
+        {modeKey && modeMenuItems.length > 0 ? (
+          <PopoverMenu
+            open={modeOpen && !modeDisabled}
+            onOpenChange={nextOpen => {
+              if (modeDisabled && nextOpen) return;
+              setModeOpen(nextOpen);
+            }}
+            items={modeMenuItems}
+            menuLabel={modeAriaLabel}
+            menuMinWidth={220}
+            showCheck
+            onSelect={item => {
+              if (item.id !== modeValue) onSave({ [modeKey]: item.id });
+            }}
+            trigger={
+              <button
+                type="button"
+                id={`settings-general-${modeKey}`}
+                disabled={modeDisabled}
+                aria-label={modeAriaLabel}
+                aria-description={`当前策略：${currentMode?.label || ""}`}
+                title={`${option.label}策略：${currentMode?.label || ""}${currentMode?.description ? ` · ${currentMode.description}` : ""}`}
+                onKeyDown={event => {
+                  if (modeDisabled || event.nativeEvent.isComposing) return;
+                  if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Home" || event.key === "End") {
+                    event.preventDefault();
+                    pendingModeEdgeRef.current = event.key === "Home" ? "first" : event.key === "End" ? "last" : null;
+                    setModeOpen(true);
+                  }
+                }}
+                className={cn(
+                  "elves-focus-ring inline-flex h-9 min-h-9 w-auto min-w-max max-w-none shrink-0 items-center justify-between gap-[var(--ui-select-gap,8px)]",
+                  "rounded-[var(--radius-control,8px)] border border-line bg-composer px-[var(--ui-control-pad-x,10px)] py-0",
+                  "text-left text-[length:var(--control-font-size-md,13px)] leading-[1.4] font-normal text-fg whitespace-nowrap cursor-pointer select-none touch-manipulation",
+                  "hover:not-disabled:bg-composer-hover",
+                  "aria-[expanded=true]:outline aria-[expanded=true]:outline-1 aria-[expanded=true]:-outline-offset-1 aria-[expanded=true]:outline-focus-ring aria-[expanded=true]:border-transparent aria-[expanded=true]:bg-composer-hover",
+                  "disabled:opacity-45 disabled:cursor-not-allowed",
+                )}
+              >
+                <span className="min-w-0 truncate">{currentMode?.label || "选择策略"}</span>
+                <Icon name="chevronDown" size={12} className="shrink-0 text-muted" />
+              </button>
+            }
           />
-          {modeKey && modeSelectOptions.length > 0 ? (
-            <Select
-              id={`settings-general-${modeKey}`}
-              ariaLabel={`${option.label}使用策略`}
-              options={modeSelectOptions}
-              value={modeValue}
-              width="auto"
-              menuMinWidth={220}
-              disabled={disabled || !enabled}
-              onValueChange={next => {
-                if (next !== modeValue) onSave({ [modeKey]: next });
-              }}
-            />
-          ) : null}
-          {enabledKey ? (
-            <Switch
-              id={`settings-general-${enabledKey}`}
-              aria-label={`启用${option.label}`}
-              checked={enabled}
-              disabled={disabled}
-              onCheckedChange={checked => onSave({ [enabledKey]: Boolean(checked) })}
-            />
-          ) : null}
+        ) : null}
+      </div>
+
+      {enabledKey ? (
+        <div className="order-3 shrink-0 max-[760px]:order-none max-[760px]:col-start-2 max-[760px]:row-start-1 max-[760px]:justify-self-end">
+          <Switch
+            id={`settings-general-${enabledKey}`}
+            aria-label={`启用${option.label}`}
+            checked={enabled}
+            disabled={disabled}
+            onCheckedChange={checked => onSave({ [enabledKey]: Boolean(checked) })}
+          />
         </div>
-      }
-    />
+      ) : null}
+    </div>
   );
 }
 
@@ -398,6 +656,7 @@ interface SharedCardActions {
   canWrite: boolean;
   canReadPrompt: boolean;
   onSave: (patch: Record<string, unknown>) => void;
+  onSaveAsync: (patch: Record<string, unknown>) => Promise<string>;
   onOpenPrompt: (option: InstanceExtraSettingOption) => void;
   onValidationError: (msg: string) => void;
 }
@@ -476,12 +735,13 @@ function CodexMemoryCard({
           disabled={!actions.canWrite}
           onToggle={c => actions.onSave({ memories: c })}
         />
+        {/* 按 6072e9be6 恢复（LP-0705 / LP-0706）：旧位置 assets/harness/features/settings/instance-settings.js:1319-1329 */}
         <ExtraSwitchRow
           idKey="memoriesAllowTools"
           label="允许从使用工具的聊天中生成记忆"
           description="从使用过 MCP 工具或网页搜索的聊天生成记忆。"
           title={!memoriesEnabled ? "请先开启上方“启用记忆功能”" : undefined}
-          value={memoriesEnabled && allowTools === true}
+          value={memoriesEnabled ? allowTools : false}
           disabled={!actions.canWrite || !memoriesEnabled}
           onToggle={c => actions.onSave({ memoriesAllowTools: c })}
         />
@@ -518,6 +778,28 @@ function SubagentsAndGeneralCards({
 }) {
   const { backend, settings: values } = record;
   const modelErrorAlreadyShown = Array.isArray(values.hiddenModelIds) && !(record.models ?? []).length;
+  // 按 6072e9be6 恢复（LP-0169）：保存离开期间回顾期间禁用防连点，保存结果未知时局部锁定直至重新读取新 revision 解锁。
+  const [recapSaving, setRecapSaving] = useState(false);
+  const [recapNeedsRead, setRecapNeedsRead] = useState(false);
+  useEffect(() => {
+    setRecapNeedsRead(false);
+  }, [record.instanceId, record.revision]);
+
+  const handleToggleAwaySummary = (checked: boolean) => {
+    if (!actions.canWrite || recapSaving || recapNeedsRead) return;
+    setRecapSaving(true);
+    void actions
+      .onSaveAsync({ awaySummaryEnabled: checked })
+      .then(errMsg => {
+        if (errMsg) setRecapNeedsRead(true);
+      })
+      .catch(() => {
+        setRecapNeedsRead(true);
+      })
+      .finally(() => {
+        setRecapSaving(false);
+      });
+  };
 
   return (
     <>
@@ -559,10 +841,10 @@ function SubagentsAndGeneralCards({
             <ExtraSwitchRow
               idKey="awaySummaryEnabled"
               label="离开期间回顾"
-              description="关闭后保留已有回顾。"
+              description={recapNeedsRead ? "保存结果尚未确认，请重新读取核对后再操作。" : "关闭后保留已有回顾。"}
               value={values.awaySummaryEnabled}
-              disabled={!actions.canWrite}
-              onToggle={c => actions.onSave({ awaySummaryEnabled: c })}
+              disabled={!actions.canWrite || recapSaving || recapNeedsRead}
+              onToggle={handleToggleAwaySummary}
             />
             <SettingRow
               title="输入建议"
@@ -713,6 +995,7 @@ export function ExtraSettingsCards({
     canWrite,
     canReadPrompt,
     onSave: patch => void onSaveSetting(patch),
+    onSaveAsync: patch => onSaveSetting(patch),
     onValidationError,
     onOpenPrompt: option => {
       if (!canReadPrompt) return;

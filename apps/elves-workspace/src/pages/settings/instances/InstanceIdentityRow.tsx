@@ -184,6 +184,7 @@ async function runInstanceLogoutFlow(params: {
   onResetEmailReveal: () => void;
   onRecordChange: (next: InstanceSettingsPayload) => void;
   onRequestRefresh: (id: string, opts: { force?: boolean; keepRecord?: InstanceSettingsPayload | null }) => void;
+  onFlushExternalRefresh?: () => void;
 }) {
   const {
     id,
@@ -198,6 +199,7 @@ async function runInstanceLogoutFlow(params: {
     onResetEmailReveal,
     onRecordChange,
     onRequestRefresh,
+    onFlushExternalRefresh,
   } = params;
   setLoginOpFor(id, { phase: "logging_out", command: "", onboarding: false, attempts: 0, emailWatchExhausted: false });
   onStatusMessage("");
@@ -234,6 +236,8 @@ async function runInstanceLogoutFlow(params: {
       const msg = toSettingsApiError(error, "退出登录失败。").message;
       onStatusMessage(msg);
       showToast(msg, { variant: "error" });
+      // 按 6072e9be6 恢复（LP-0712）：旧位置 assets/harness/features/settings/instance-settings.js:768
+      onFlushExternalRefresh?.();
     }
   }
 }
@@ -254,6 +258,9 @@ export function useInstanceAuthController(params: {
   onStatusMessage: (msg: string) => void;
   onResetEmailReveal: () => void;
   onRequestRefresh: (id: string, opts: { force?: boolean; bypassFresh?: boolean; keepRecord?: InstanceSettingsPayload | null }) => void;
+  onFlushExternalRefresh?: () => void;
+  /** 按 6072e9be6 恢复（LP-0702）：旧位置 assets/harness/features/settings/instance-settings.js:594 */
+  isRuntimeBusy?: (id: string) => boolean;
 }) {
   const {
     active,
@@ -270,6 +277,8 @@ export function useInstanceAuthController(params: {
     onStatusMessage,
     onResetEmailReveal,
     onRequestRefresh,
+    onFlushExternalRefresh,
+    isRuntimeBusy,
   } = params;
   const [loginOps, setLoginOps] = useState<Record<string, InstanceLoginOpState>>({});
   const [onboardingDialog, setOnboardingDialog] = useState<{ instanceId: string; label: string } | null>(null);
@@ -279,10 +288,12 @@ export function useInstanceAuthController(params: {
   const selectedIdRef = useRef(selectedId);
   const recordRef = useRef(record);
   const loginOpsRef = useRef(loginOps);
+  const busyFlagsRef = useRef(busyFlags);
 
   selectedIdRef.current = selectedId;
   recordRef.current = record;
   loginOpsRef.current = loginOps;
+  busyFlagsRef.current = busyFlags;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -293,11 +304,16 @@ export function useInstanceAuthController(params: {
 
   const setLoginOpFor = useCallback((id: string, next: InstanceLoginOpState | null) => {
     if (!id) return;
+    // 按 6072e9be6 恢复（LP-0712）：同步推进 loginOpsRef，确保紧随其后的外部刷新补拉检查读取到最新空闲态
+    const updated = { ...loginOpsRef.current };
+    if (!next || (next.phase === "idle" && !next.emailWatchExhausted)) delete updated[id];
+    else updated[id] = next;
+    loginOpsRef.current = updated;
     setLoginOps(prev => {
-      const updated = { ...prev };
-      if (!next || (next.phase === "idle" && !next.emailWatchExhausted)) delete updated[id];
-      else updated[id] = next;
-      return updated;
+      const nextMap = { ...prev };
+      if (!next || (next.phase === "idle" && !next.emailWatchExhausted)) delete nextMap[id];
+      else nextMap[id] = next;
+      return nextMap;
     });
   }, []);
 
@@ -323,8 +339,23 @@ export function useInstanceAuthController(params: {
     onRequestRefresh,
   });
 
+  // 按 6072e9be6 恢复（LP-0702）：旧位置 assets/harness/features/settings/instance-settings.js:593-599
+  const canRunAuthAction = useCallback(
+    (id: string, action: "login" | "logout", { checkLoginBusy = true } = {}) => {
+      const curRec = recordRef.current;
+      const curBusy = busyFlagsRef.current;
+      if (!curRec || curRec.instanceId !== id || curBusy.saving || curBusy.resettingMemories || curBusy.detecting) return false;
+      if (typeof isRuntimeBusy === "function" && isRuntimeBusy(id)) return false;
+      if (checkLoginBusy && isLoginOpBusyPhase(loginOpsRef.current[id]?.phase ?? "idle")) return false;
+      if (!canOpenDesktopApi) return false;
+      if (action === "logout") return curRec.connection?.canLogout === true;
+      return curRec.connection?.canLogin === true;
+    },
+    [canOpenDesktopApi, isRuntimeBusy],
+  );
+
   // 用户要求（2026-12-10）：会话实例触发登录时先判断是否需要首次引导；Antigravity 未完成 CLI 首次引导时由服务端返回 onboardingRequired: true，
-  // 前端复用统一确认弹窗说明原因，仅提供「打开终端完成登录与引导」与「取消」（不提供跳过引导的入口），用户确认后再拉起纯 agy 并开启自动刷新轮询。
+  // 前端复用统一确认弹窗说明原因，仅提供「打开终端完成登录与引导」与「取消」（不提供跳过引导的入口），用户确认后再拉起纯 agy 并开启自动刷新轮询。（LP-0702 按 6072e9be6 恢复）
   const startLogin = useCallback(
     async (id: string, confirmOnboarding = false) => {
       if (!canOpenDesktopApi || !id) return;
@@ -335,6 +366,12 @@ export function useInstanceAuthController(params: {
         if (!mountedRef.current) return;
         if (res.ok === false) throw new Error(res.message || "无法打开终端登录窗口");
         if (!confirmOnboarding && res.onboardingRequired === true) {
+          // 按 6072e9be6 恢复（LP-0702）：旧位置 assets/harness/features/settings/instance-settings.js:632-635；
+          // 请求返回时若已切换选中实例，静默将原实例重置为 idle 而不弹出其他实例确认窗。
+          if (selectedIdRef.current !== id) {
+            setLoginOpFor(id, null);
+            return;
+          }
           const label = (typeof res.instanceLabel === "string" && res.instanceLabel.trim()) || selectedLabel || id;
           setLoginOpFor(id, { phase: "confirming", command: res.command || "", onboarding: true, attempts: 0, emailWatchExhausted: false });
           setOnboardingDialog({ instanceId: id, label });
@@ -348,6 +385,8 @@ export function useInstanceAuthController(params: {
           showToast(res.message || (isOnboarding ? "已在终端启动 agy，请依次完成登录与首次引导。" : cmd ? `已在终端启动 ${cmd}` : "已在终端打开登录流程"), {
             variant: "info",
           });
+          // 按 6072e9be6 恢复（LP-0712）：旧位置 assets/harness/features/settings/instance-settings.js:677
+          onFlushExternalRefresh?.();
         }
       } catch (error) {
         setLoginOpFor(id, null);
@@ -355,10 +394,12 @@ export function useInstanceAuthController(params: {
           const msg = toSettingsApiError(error, "打开终端登录失败。").message;
           onStatusMessage(msg);
           showToast(msg, { variant: "error" });
+          // 按 6072e9be6 恢复（LP-0712）：旧位置 assets/harness/features/settings/instance-settings.js:685
+          onFlushExternalRefresh?.();
         }
       }
     },
-    [canOpenDesktopApi, instanceAdapter, onStatusMessage, selectedLabel, setLoginOpFor],
+    [canOpenDesktopApi, instanceAdapter, onFlushExternalRefresh, onStatusMessage, selectedLabel, setLoginOpFor],
   );
 
   const requestLogout = useCallback(
@@ -369,17 +410,33 @@ export function useInstanceAuthController(params: {
     [setLoginOpFor],
   );
 
-  const confirmOnboarding = () => {
-    if (!onboardingDialog) return;
+  // 按 6072e9be6 恢复（LP-0702）：旧位置 assets/harness/features/settings/instance-settings.js:644-656；
+  // 确认或取消弹窗后先清理 confirming 状态，切走直接退出；取消或不再满足 canRunAuthAction（如外部已登录）时执行 reconcileFor + flushExternalRefresh。
+  const dismissOnboardingDialog = (): string | null => {
+    if (!onboardingDialog) return null;
     const id = onboardingDialog.instanceId;
     setOnboardingDialog(null);
+    if ((loginOpsRef.current[id]?.phase ?? "idle") === "confirming") {
+      setLoginOpFor(id, null);
+    }
+    return mountedRef.current && selectedIdRef.current === id ? id : null;
+  };
+  const confirmOnboarding = () => {
+    const id = dismissOnboardingDialog();
+    if (!id) return;
+    if (!canRunAuthAction(id, "login", { checkLoginBusy: false })) {
+      reconcileFor(id, recordRef.current);
+      if (typeof onFlushExternalRefresh === "function") onFlushExternalRefresh();
+      return;
+    }
     void startLogin(id, true);
   };
   const cancelOnboarding = () => {
-    if (!onboardingDialog) return;
-    const id = onboardingDialog.instanceId;
-    setOnboardingDialog(null);
-    setLoginOpFor(id, null);
+    const id = dismissOnboardingDialog();
+    if (!id) return;
+    reconcileFor(id, recordRef.current);
+    // 按 6072e9be6 恢复（LP-0712 / LP-0702）：旧位置 assets/harness/features/settings/instance-settings.js:649-652
+    if (typeof onFlushExternalRefresh === "function") onFlushExternalRefresh();
   };
   const confirmLogout = () => {
     if (!logoutDialog) return;
@@ -398,6 +455,7 @@ export function useInstanceAuthController(params: {
       onResetEmailReveal,
       onRecordChange,
       onRequestRefresh,
+      onFlushExternalRefresh,
     });
   };
   const cancelLogout = () => {
@@ -405,6 +463,8 @@ export function useInstanceAuthController(params: {
     const id = logoutDialog.instanceId;
     setLogoutDialog(null);
     setLoginOpFor(id, null);
+    // 按 6072e9be6 恢复（LP-0712）：旧位置 assets/harness/features/settings/instance-settings.js:714
+    onFlushExternalRefresh?.();
   };
 
   return {
@@ -499,27 +559,39 @@ export function InstanceAuthDialogs({
   );
 }
 
-function KeyGlyph() {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      width="1em"
-      height="1em"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.6}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      className="block shrink-0 p-0 m-0"
-    >
-      <circle cx={7.5} cy={15.5} r={4.5} />
-      <path d="m11 12 9.5-9.5M17 6l3 3M14.5 8.5l2.5 2.5" />
-    </svg>
-  );
+export type InstanceActionGlyphName = "key" | "login" | "logout" | "arrowUp" | "download";
+
+function renderInstanceActionGlyphPaths(name: InstanceActionGlyphName): ReactNode {
+  switch (name) {
+    case "key":
+      return (
+        <>
+          <circle cx={7.5} cy={15.5} r={4.5} />
+          <path d="m11 12 9.5-9.5M17 6l3 3M14.5 8.5l2.5 2.5" />
+        </>
+      );
+    case "login":
+      return (
+        <>
+          <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4" />
+          <path d="M10 17l5-5-5-5M15 12H3" />
+        </>
+      );
+    case "logout":
+      return (
+        <>
+          <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+          <path d="M16 17l5-5-5-5M21 12H9" />
+        </>
+      );
+    case "arrowUp":
+      return <path d="M12 19V5M6 11l6-6 6 6" />;
+    case "download":
+      return <path d="M12 4v11m0 0-4-4m4 4 4-4M4 18v1a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-1" />;
+  }
 }
 
-function LoginGlyph() {
+export function InstanceActionGlyph({ name }: { name: InstanceActionGlyphName }) {
   return (
     <svg
       viewBox="0 0 24 24"
@@ -533,28 +605,7 @@ function LoginGlyph() {
       aria-hidden="true"
       className="block shrink-0 p-0 m-0"
     >
-      <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4" />
-      <path d="M10 17l5-5-5-5M15 12H3" />
-    </svg>
-  );
-}
-
-function LogoutGlyph() {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      width="1em"
-      height="1em"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.6}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      className="block shrink-0 p-0 m-0"
-    >
-      <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
-      <path d="M16 17l5-5-5-5M21 12H9" />
+      {renderInstanceActionGlyphPaths(name)}
     </svg>
   );
 }
@@ -592,15 +643,18 @@ function resolveIdentityPresentation(
 
   // 用户要求：全部会话实例（Codex、Claude、Antigravity）在已登录账号信息（邮箱/订阅徽章）右侧提供退出按钮；
   // 遵循安全边界：仅 Elves 本机桌面客户端（canOpenDesktopApi）且服务端确认支持退出（connection.canLogout）时展示。
+  // 按 6072e9be6 恢复（LP-0705）：旧位置 assets/harness/features/settings/instance-settings.js:831-836（保留 W6 提交 1fc00bd5d 的三实例退出能力）
+  const logoutBusyAriaLabel = backend === "antigravity" ? "正在退出 Antigravity 账号" : backend === "claude" ? "正在退出 Claude 账号" : "正在退出 Codex 账号";
   const logoutNode =
     connection.canLogout === true && canOpenDesktopApi ? (
       <Button
         id="settings-general-logout-entry"
         variant="secondary"
         size="sm"
+        aria-label={loginOp.phase === "logging_out" ? logoutBusyAriaLabel : "退出登录"}
         disabled={!canOperateIdentity || loginOp.phase === "logging_out" || loginOp.phase === "confirming_logout"}
         aria-busy={loginOp.phase === "logging_out" || undefined}
-        leadingIcon={loginOp.phase === "logging_out" ? <Spinner size={12} /> : <LogoutGlyph />}
+        leadingIcon={loginOp.phase === "logging_out" ? <Spinner size={12} /> : <InstanceActionGlyph name="logout" />}
         onClick={onStartLogout}
       >
         {loginOp.phase === "logging_out" ? "正在退出…" : "退出登录"}
@@ -735,7 +789,7 @@ function resolveIdentityPresentation(
               size="sm"
               aria-label="配置 API 接入"
               disabled={!canOperateIdentity || isLaunching || isConfirming}
-              leadingIcon={<KeyGlyph />}
+              leadingIcon={<InstanceActionGlyph name="key" />}
               onClick={() => onOpenApiSettings(apiEntryBtnRef.current)}
             >
               API 接入
@@ -749,7 +803,7 @@ function resolveIdentityPresentation(
               aria-label={isLaunching ? "正在打开终端登录" : `${supportsApi ? "账号登录" : "登录"}（在终端打开）`}
               aria-busy={isLaunching || undefined}
               disabled={!canOperateIdentity || isLaunching || isConfirming}
-              leadingIcon={isLaunching ? <Spinner size={12} /> : <LoginGlyph />}
+              leadingIcon={isLaunching ? <Spinner size={12} /> : <InstanceActionGlyph name="login" />}
               onClick={onStartLogin}
             >
               {isLaunching ? "正在打开…" : supportsApi ? "账号登录" : "登录"}
@@ -858,6 +912,7 @@ export function InstanceHeaderCard(props: InstanceHeaderCardProps) {
   return (
     <SettingsCard>
       <div className="flex min-h-[61px] flex-col justify-center px-4 py-3 max-[760px]:p-3">
+        {/* 按 6072e9be6 恢复（LP-0711）：旧位置 features/settings/instance-settings.js:1480-1518,2911-2932（允许未安装项可选安装、报错项置禁不可选，缺失/失效的显式选中目标由 InstanceSelectField 保留禁用态展示且不静默切换） */}
         <InstanceSelectField
           id="settings-general-instance"
           label="会话实例"
@@ -871,6 +926,7 @@ export function InstanceHeaderCard(props: InstanceHeaderCardProps) {
           onValueChange={props.onSelectInstance}
         />
       </div>
+      {/* 用户要求设置行标题与说明不通过 <label> 转发点击触发右侧开关或控件；控件本体已具备完整 aria-label。（LP-0704 / LP-0705 按 6072e9be6 恢复） */}
       <SettingRow
         className="border-t border-line"
         title="显示此实例"
@@ -880,6 +936,7 @@ export function InstanceHeaderCard(props: InstanceHeaderCardProps) {
             id="settings-general-display"
             aria-label="显示此实例"
             checked={props.isDisplayed}
+            indeterminate={!props.currentInstance}
             disabled={props.displaySwitchDisabled}
             onCheckedChange={checked => props.onToggleDisplay(Boolean(checked))}
           />

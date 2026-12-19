@@ -1,0 +1,696 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { canForkOrRewind } from "../../../../../assets/harness/core/action-guards.js";
+import { describeMessageObject } from "../../../../../assets/harness/core/object-capabilities.js";
+import type { ScrollAnchorController } from "../../engines/virtual";
+import { BLOCKED_EXPAND_EXTRA_TOLERANCE_PX, BLOCKED_EXPAND_HOLD_MS } from "../../engines/virtual/scrollAnchor";
+import { getMainConversationPane } from "../../protocol/core/pane-registry";
+import { messageActionState } from "../../protocol/messages/message-actions";
+import { useThreadLiveStore } from "../../stores/threadLiveStore";
+import { focusPromptEditorWithGuard, resizePromptEditorInput } from "./ConversationDockStage";
+import {
+  canTriggerPaneReachedBottomRead,
+  isApprovalOutsideClickExempt,
+  scrollTranscriptToVirtualTurn,
+  useConversationDockController,
+} from "./ConversationPaneHelpers";
+import type { ConversationPaneProps, PaneMessageRowProps } from "./ConversationPaneParts";
+import type { TranscriptItem } from "./conversationModel";
+import {
+  type ComposerScrollController,
+  type ResolvePaneMessageActionsInput,
+  buildFirstGapItemIdByTurn,
+  collectConversationPinnedItemIds,
+  collectTurnsWithHistoryGap,
+  computeSettledTranscriptItemIds,
+  createComposerScrollController,
+  detachAutoFollowBeforeScrollNavigate,
+  filterVisibleTranscriptItems,
+  findLastEditableUserMessageId,
+  findLastVisibleTurnId,
+  isPaneAllowForkEnabled,
+  resolveEffectiveEditableTarget,
+  shouldSuppressPaneAutoRead,
+} from "./conversationPaneModel";
+import type { PromptSubmitPayload } from "./PromptComposer";
+import { applyMobileComposerRevealStyle, canMobileComposerCollapseNow } from "./useMobileComposerScroll";
+import type { ConversationMessageActionCapabilities } from "./UserMessageLayers";
+
+export type { ResolvePaneMessageActionsInput };
+
+/**
+ * 按 6072e9be6 恢复（LP-0193）：旧位置 assets/harness/features/conversation/history-view.js:684-733
+ * 向 messageActionState -> describeMessageObject 真实透传完整能力与运行态上下文
+ * （三后端、capabilities、只读、连接态、busy/stopping/pending/compacting、hasPendingRequests、全盘编辑互斥、侧边/子智能体、turnInProgress），
+ * 杜绝视图层手写大布尔架空单源裁决。
+ */
+export function resolvePaneMessageActions(input: ResolvePaneMessageActionsInput): ConversationMessageActionCapabilities {
+  const {
+    item,
+    pane,
+    connected = true,
+    isRunning = false,
+    busy = false,
+    stopping = false,
+    pending = false,
+    compacting = false,
+    hasPendingRequests = false,
+    editingMessage = false,
+    editingQueuedMessage = false,
+    isLastUserMessage,
+    isLastVisibleTurn = true,
+    threadCapabilities = null,
+    messageEditReady,
+    editableMessage,
+    itemEditable,
+    threadRequestsCount = 0,
+    forkHistorySupported,
+    forkSupported: explicitForkSupported,
+    hasEditHandler = false,
+    hasForkHandler = false,
+    describeMessage = describeMessageObject,
+    evaluateForkGuard = canForkOrRewind,
+  } = input;
+
+  const isUser = item.role === "user";
+  const isPendingSteering = isUser && item.pendingSteering === true;
+  const isNativeQuestionToolReply = isUser && (item.questionReplySource === "claude" || item.questionReplySource === "antigravity");
+  const isAntigravity = pane.backend === "antigravity";
+  const hasCopyableContent = Boolean(item.text || (item.questionReplies && item.questionReplies.length > 0) || item.errorMessage || item.errorPayload?.message);
+  // editSupported 仅表达面板/后端级支持，不提前折入 busy/stopping/hasPendingRequests 等运行态，由 describeMessageObject 独立裁决并产出精准禁用原因。
+  // 按 6072e9be6 恢复（LP-0632 / LP-0287）：旧位置 assets/harness/features/conversation/history-view.js:663 & messages/message-edit.js:621-702 & action-capabilities.js:49-64；
+  // Claude/Antigravity dynamicToolCall 问答气泡不支持编辑重发；messageEdit=false 或 messageEditReady=false 禁开编辑。
+  const editSupported =
+    !pane.capabilities.readOnly &&
+    pane.capabilities.canEditMessages &&
+    threadCapabilities?.messageEdit !== false &&
+    messageEditReady !== false &&
+    !item.outcomeUnknown &&
+    item.sendStatus !== "unknown" &&
+    !isPendingSteering &&
+    !isNativeQuestionToolReply;
+  // 按 6072e9be6 恢复（LP-0287）：Codex/Claude 声明 messageEditHistory=true 时保留每条原生可编辑用户消息的编辑能力；
+  // Antigravity 或旧引擎未声明 messageEditHistory 时仅开放 editableMessage 指向的最后一条空闲用户消息，较早轮次禁开。
+  const effectiveEditableTarget = resolveEffectiveEditableTarget({
+    isUser,
+    item,
+    itemEditable,
+    editSupported,
+    historyEditSupported: threadCapabilities?.messageEditHistory === true,
+    editableMessage,
+    isLastUserMessage,
+  });
+  const effectiveHasPendingRequests = hasPendingRequests || (typeof threadRequestsCount === "number" && threadRequestsCount > 0);
+  const allowFork = isPaneAllowForkEnabled(pane);
+  const forkSupported =
+    typeof explicitForkSupported === "boolean"
+      ? explicitForkSupported
+      : allowFork && (pane.backend === "codex" ? item.canForkTurn !== false : isAntigravity && item.canForkTurn === true);
+
+  const normalizedCapabilities = threadCapabilities
+    ? {
+        ...threadCapabilities,
+        ...(typeof threadCapabilities.fork !== "boolean" && typeof threadCapabilities.forkThread === "boolean" ? { fork: threadCapabilities.forkThread } : {}),
+      }
+    : undefined;
+
+  const messageForDescriptor = {
+    ...item,
+    type: isUser ? "userMessage" : item.role === "assistant" ? "agentMessage" : item.role,
+    hasCopyableContent,
+    ...(typeof item.createdAtMs === "number" ? { sentAtMs: item.createdAtMs } : {}),
+  };
+
+  const env = {
+    backend: pane.backend,
+    ...(normalizedCapabilities ? { capabilities: normalizedCapabilities } : {}),
+    readOnly: pane.capabilities.readOnly,
+    connected,
+    sessionAvailable: Boolean(pane.threadId),
+    inActivity: !isUser && item.isCommentary === true,
+    isSideThread: pane.paneKind === "side",
+    isSubagent: pane.paneKind === "subagent",
+    streaming: isUser ? false : item.streaming === true,
+    completed: isUser ? true : item.streaming !== true,
+    turnInProgress: isRunning,
+    busy,
+    stopping,
+    pending,
+    compacting,
+    hasPendingRequests: effectiveHasPendingRequests,
+    editingMessage,
+    editingQueuedMessage,
+    isLastUserMessage: effectiveEditableTarget,
+    isLastVisibleTurn,
+    editSupported,
+    ...(typeof messageEditReady === "boolean" ? { messageEditReady } : {}),
+    ...(typeof forkHistorySupported === "boolean" ? { forkHistorySupported } : {}),
+    forkSupported,
+    quoteSupported: pane.capabilities.canQuote,
+    turnId: item.turnId ?? null,
+  };
+
+  let capturedDisabledReasons: Readonly<Record<string, string>> = {};
+  let capturedCanQuote = false;
+  let capturedCanRewind = false;
+  const wrappedDescribe: typeof describeMessageObject = (msg, descEnv) => {
+    const desc = describeMessage(msg, descEnv);
+    if (desc?.disabledReasons && typeof desc.disabledReasons === "object") {
+      capturedDisabledReasons = desc.disabledReasons;
+    }
+    capturedCanQuote = Boolean(desc?.canQuote);
+    capturedCanRewind = Boolean(desc?.canRewind);
+    return desc;
+  };
+
+  const state = messageActionState({
+    item: messageForDescriptor,
+    ...env,
+    describeMessage: wrappedDescribe,
+  });
+
+  // 按 6072e9be6 恢复（LP-0230）：旧位置 scripts/harness-core-primitives.test.mjs:3468 & core/action-guards.js:1005
+  // 分支可用性真实经由 core/action-guards.js::canForkOrRewind 裁决，AGY 运行/压缩/待审批拦截，Codex 运行中放行终态回复、离线/只读统一拦截。
+  const forkGuard = evaluateForkGuard({
+    threadId: pane.threadId,
+    backend: pane.backend,
+    connected,
+    readOnly: pane.capabilities.readOnly,
+    creating: false,
+    hasThread: Boolean(pane.threadId),
+    isSideThread: pane.paneKind === "side",
+    isSubagent: pane.paneKind === "subagent",
+    supportsFork: forkSupported,
+    hasForkTarget: Boolean(item.turnId),
+    running: isAntigravity ? isRunning : false,
+    compacting: isAntigravity ? compacting : false,
+    hasPendingRequests: isAntigravity ? effectiveHasPendingRequests : false,
+    editingMessage,
+    editingQueued: editingQueuedMessage,
+    busySending: busy,
+    busyStopping: stopping,
+    pendingReceipt: pending,
+  });
+  const forkVisible = Boolean(state.canFork) && hasForkHandler;
+  const forkDisabled = forkVisible ? Boolean(state.forkDisabled) || !forkGuard.allowed : true;
+  return {
+    canCopy: Boolean(state.canCopy),
+    copyDisabledReason: capturedDisabledReasons.copy ?? "",
+    canQuote: capturedCanQuote,
+    canEdit: Boolean(state.canEdit) && hasEditHandler,
+    canFork: forkVisible && !forkDisabled,
+    forkVisible,
+    forkDisabled,
+    forkDisabledReason: capturedDisabledReasons.fork || (!forkGuard.allowed ? forkGuard.reason : ""),
+    canRewind: capturedCanRewind,
+    sentAtMs: typeof state.sentAtMs === "number" && Number.isFinite(state.sentAtMs) ? state.sentAtMs : null,
+    disabledReasons: capturedDisabledReasons,
+  };
+}
+
+export function usePaneMessageActionCaps(
+  props: PaneMessageRowProps,
+  forkSupported: boolean,
+  evaluateForkGuard: typeof canForkOrRewind,
+): ConversationMessageActionCapabilities {
+  const { item, pane, isEditing } = props;
+  return useMemo(
+    () =>
+      resolvePaneMessageActions({
+        item,
+        pane,
+        connected: props.connected !== false,
+        isRunning: props.isRunning,
+        busy: props.busy === true,
+        stopping: props.stopping === true,
+        pending: props.pending === true,
+        compacting: Boolean(props.compacting),
+        hasPendingRequests: Boolean(props.pausedForApproval),
+        editingMessage: Boolean(props.hasAnyEditingMessage || isEditing),
+        editingQueuedMessage: props.editingQueuedMessage === true,
+        isLastUserMessage: props.isLastUserMessage,
+        isLastVisibleTurn: props.isLastVisibleTurn,
+        threadCapabilities: props.threadCapabilities ?? null,
+        messageEditReady: props.messageEditReady,
+        editableMessage: props.editableMessage,
+        itemEditable: props.itemEditable,
+        threadRequestsCount: props.threadRequestsCount,
+        forkHistorySupported: props.forkHistorySupported,
+        forkSupported,
+        hasEditHandler: Boolean(props.onEditAndResend),
+        hasForkHandler: Boolean(props.onForkTurn),
+        evaluateForkGuard,
+      }),
+    [
+      evaluateForkGuard,
+      forkSupported,
+      isEditing,
+      item,
+      pane,
+      props.busy,
+      props.compacting,
+      props.connected,
+      props.editableMessage,
+      props.editingQueuedMessage,
+      props.forkHistorySupported,
+      props.hasAnyEditingMessage,
+      props.isLastUserMessage,
+      props.isLastVisibleTurn,
+      props.isRunning,
+      props.itemEditable,
+      props.messageEditReady,
+      props.onEditAndResend,
+      props.onForkTurn,
+      props.pausedForApproval,
+      props.pending,
+      props.stopping,
+      props.threadCapabilities,
+      props.threadRequestsCount,
+    ],
+  );
+}
+
+export function usePaneComposerScroll({
+  props,
+  sessionKey,
+  hasActiveDock,
+  compactComposerForDock,
+  transcriptHostRef,
+  composerDockRef,
+  localScrollAnchorRef,
+  jumpingToBottomRef,
+}: {
+  readonly props: ConversationPaneProps;
+  readonly sessionKey: string;
+  readonly hasActiveDock: boolean;
+  readonly compactComposerForDock: boolean;
+  readonly transcriptHostRef: React.RefObject<HTMLDivElement | null>;
+  readonly composerDockRef: React.RefObject<HTMLDivElement | null>;
+  readonly localScrollAnchorRef: React.RefObject<ScrollAnchorController | null>;
+  readonly jumpingToBottomRef: React.RefObject<boolean>;
+}) {
+  const { pane } = props;
+  const [internalMobileScrollCollapsed, setInternalMobileScrollCollapsed] = useState(false);
+
+  const composerScrollContextRef = useRef({
+    isMobileViewport: props.isMobileViewport === true,
+    hasThread: Boolean(pane.threadId),
+    creating: props.creating === true,
+    editingMessage: Boolean(props.editingMessageId),
+    editingQueued: props.editingQueued === true,
+    compactForDock: compactComposerForDock,
+    onExpandComposerAtBottom: props.onExpandComposerAtBottom,
+  });
+  composerScrollContextRef.current = {
+    isMobileViewport: props.isMobileViewport === true,
+    hasThread: Boolean(pane.threadId),
+    creating: props.creating === true,
+    editingMessage: Boolean(props.editingMessageId),
+    editingQueued: props.editingQueued === true,
+    compactForDock: compactComposerForDock,
+    onExpandComposerAtBottom: props.onExpandComposerAtBottom,
+  };
+
+  // 按 6072e9be6 恢复（LP-0523）：主会话窄视口（<= 760px）滚动折叠输入区，侧边/子智能体不启用
+  const [composerScrollController] = useState<ComposerScrollController>(() =>
+    createComposerScrollController({
+      enabled: pane.paneKind === "main",
+      isNarrowViewport: () => {
+        if (composerScrollContextRef.current.isMobileViewport) return true;
+        return typeof window !== "undefined" && typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 760px)").matches : false;
+      },
+      canCollapseNow: () => {
+        const ctx = composerScrollContextRef.current;
+        return canMobileComposerCollapseNow({
+          hasThread: ctx.hasThread,
+          creating: ctx.creating,
+          editingMessage: ctx.editingMessage,
+          editingQueued: ctx.editingQueued,
+          compactForDock: ctx.compactForDock,
+          dockEl: composerDockRef.current,
+        });
+      },
+      getInputHeight: () => {
+        const inputEl = composerDockRef.current?.querySelector<HTMLElement>(".composer-input");
+        return inputEl?.firstElementChild?.scrollHeight ?? 80;
+      },
+      onApplyRevealStyle: reveal => {
+        const dockEl = composerDockRef.current;
+        if (!dockEl) return;
+        const formEl = dockEl.querySelector<HTMLElement>("form.composer, [data-role='prompt-composer']");
+        const inputEl = dockEl.querySelector<HTMLElement>(".composer-input");
+        applyMobileComposerRevealStyle(inputEl, formEl, reveal);
+      },
+      onCollapsedChange: collapsed => setInternalMobileScrollCollapsed(collapsed),
+      onRecheckFollowAtBottom: () => {
+        const host = transcriptHostRef.current;
+        const scrollEl = host?.querySelector<HTMLElement>('[role="log"]');
+        if (scrollEl && localScrollAnchorRef.current) {
+          // 按 6072e9be6 恢复（LP-0554）：展开输入区同步增加 --composer-toolbar-gap(6px) 时施加 6px 容差防反推脱附。
+          localScrollAnchorRef.current.armExtraTolerance(BLOCKED_EXPAND_EXTRA_TOLERANCE_PX, BLOCKED_EXPAND_HOLD_MS);
+          localScrollAnchorRef.current.onScroll({
+            scrollTop: scrollEl.scrollTop,
+            scrollHeight: scrollEl.scrollHeight,
+            clientHeight: scrollEl.clientHeight,
+          });
+        }
+      },
+    }),
+  );
+
+  // 切会话、进入审批态或跨越 760px 切回桌面端时同步恢复展开输入区（LP-0523）
+  useEffect(() => {
+    composerScrollController.expand({ recheckFollow: false });
+  }, [composerScrollController, sessionKey]);
+
+  useEffect(() => {
+    if (hasActiveDock) {
+      composerScrollController.expand({ recheckFollow: false });
+    }
+  }, [composerScrollController, hasActiveDock]);
+
+  useEffect(() => {
+    if (props.isMobileViewport === false) {
+      composerScrollController.handleViewportChange(false);
+    }
+  }, [composerScrollController, props.isMobileViewport]);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(max-width: 760px)");
+    const onChange = (event: MediaQueryListEvent) => {
+      composerScrollController.handleViewportChange(event.matches);
+      const promptEl = composerDockRef.current?.querySelector<HTMLElement>('.composer .prompt-editor, .composer [data-role="prompt-textarea"]');
+      resizePromptEditorInput(promptEl as Parameters<typeof resizePromptEditorInput>[0]);
+    };
+    mq.addEventListener?.("change", onChange);
+    return () => {
+      mq.removeEventListener?.("change", onChange);
+    };
+  }, [composerDockRef, composerScrollController]);
+
+  const handleUserScrollDelta = useCallback(
+    (
+      deltaY: number,
+      meta: { readonly scrollTop: number; readonly scrollHeight: number; readonly clientHeight: number; readonly source: "wheel" | "touch" | "taskPlan" },
+    ) => {
+      // 按 6072e9be6 恢复（LP-0487 / LP-0554）：由折叠态向下滑回完全展开（reveal: <1 -> 1）时同步复核贴底跟随并返回 6px 展开容差。
+      const result = composerScrollController.scrollConversation(deltaY, meta, { recheckFollow: true });
+      return {
+        expandedNow: result.expandedNow,
+        extraTolerance: result.expandedNow ? BLOCKED_EXPAND_EXTRA_TOLERANCE_PX : 0,
+      };
+    },
+    [composerScrollController],
+  );
+
+  const handleBeforeJumpToBottom = useCallback(() => {
+    jumpingToBottomRef.current = true;
+    composerScrollController.expand({ recheckFollow: false });
+  }, [composerScrollController, jumpingToBottomRef]);
+
+  const handleExpandComposerAtBottom = useCallback(() => {
+    composerScrollController.expand({ recheckFollow: false });
+    props.onExpandComposerAtBottom?.();
+  }, [composerScrollController, props]);
+
+  const handleExpandComposerForQuote = useCallback(() => {
+    composerScrollController.expand({ recheckFollow: true });
+  }, [composerScrollController]);
+
+  const handleDockStageClick = useCallback(
+    (event: React.MouseEvent<HTMLDivElement>) => {
+      // 按 6072e9be6 恢复（LP-0487）：旧位置 assets/harness/features/composer/composer.js:266-271
+      // 折叠态下点击表单空白区域展开输入区后立即聚焦编辑框。
+      if (composerScrollController.getReveal() < 1 && (event.target === event.currentTarget || (event.target as HTMLElement)?.tagName === "FORM")) {
+        composerScrollController.expand();
+        const promptEl = composerDockRef.current?.querySelector<HTMLElement>('.composer .prompt-editor, .composer [data-role="prompt-textarea"]');
+        focusPromptEditorWithGuard(promptEl as Parameters<typeof focusPromptEditorWithGuard>[0], { intent: "user-edit" });
+      }
+    },
+    [composerDockRef, composerScrollController],
+  );
+
+  return {
+    composerScrollController,
+    internalMobileScrollCollapsed,
+    handleUserScrollDelta,
+    handleBeforeJumpToBottom,
+    handleExpandComposerAtBottom,
+    handleExpandComposerForQuote,
+    handleDockStageClick,
+  };
+}
+
+export function useTranscriptStageHistoryActions({
+  props,
+  visibleItems,
+  isRunning,
+  highlightedMessageId,
+  transcriptHostRef,
+  localScrollAnchorRef,
+}: {
+  readonly props: ConversationPaneProps;
+  readonly visibleItems: readonly TranscriptItem[];
+  readonly isRunning: boolean;
+  readonly highlightedMessageId: string | null;
+  readonly transcriptHostRef: React.RefObject<HTMLDivElement | null>;
+  readonly localScrollAnchorRef: React.RefObject<ScrollAnchorController | null>;
+}) {
+  const { pane, isLoadingOlder = false, onAtTopLoadOlder, onAutoFollowChange, onRetryHistory } = props;
+  const [loadingTurnId, setLoadingTurnId] = useState<string>("");
+  const [retryingTopHistory, setRetryingTopHistory] = useState<boolean>(false);
+
+  const liveSlice = useThreadLiveStore(state => (pane.threadId ? (state.byThreadId[pane.threadId] ?? null) : null));
+  const turnsWithHistoryGap = useMemo(() => collectTurnsWithHistoryGap(liveSlice?.turns), [liveSlice?.turns]);
+  const firstGapItemIdByTurn = useMemo(() => buildFirstGapItemIdByTurn(turnsWithHistoryGap, visibleItems), [turnsWithHistoryGap, visibleItems]);
+
+  // 按 6072e9be6 恢复（LP-0592）：收集编辑中、流式活跃（含 passiveActiveTurnId）与跳转锚点轮次的 Pin 保活集合
+  const pinnedItemIds = useMemo(() => {
+    const threadRec = liveSlice?.thread as { readonly activeTurnId?: string | null; readonly passiveActiveTurnId?: string | null } | null;
+    return collectConversationPinnedItemIds({
+      items: visibleItems,
+      editingMessageId: props.editingMessageId,
+      highlightedMessageId,
+      activeTurnId: threadRec?.activeTurnId ?? null,
+      passiveActiveTurnId: threadRec?.passiveActiveTurnId ?? null,
+    });
+  }, [highlightedMessageId, liveSlice?.thread, props.editingMessageId, visibleItems]);
+
+  // 按 6072e9be6 恢复（LP-0294）：计算历史终态非活跃非编辑无审批条目集合用于精准标注 .is-settled-turn
+  const settledItemIds = useMemo(() => {
+    const threadRec = liveSlice?.thread as {
+      readonly activeTurnId?: string | null;
+      readonly passiveActiveTurnId?: string | null;
+      readonly requests?: readonly { readonly turnId?: string | null }[];
+    } | null;
+    return computeSettledTranscriptItemIds({
+      items: visibleItems,
+      editingMessageId: props.editingMessageId,
+      activeTurnId: threadRec?.activeTurnId ?? null,
+      passiveActiveTurnId: threadRec?.passiveActiveTurnId ?? null,
+      isRunning,
+      approvals: props.approvals,
+      questions: props.questions,
+      elicitations: props.elicitations,
+      turns: (liveSlice?.turns as readonly { readonly id?: string; readonly status?: unknown; readonly _nativeDone?: unknown }[] | undefined) ?? [],
+      threadRequests: Array.isArray(threadRec?.requests) ? threadRec.requests : [],
+    });
+  }, [isRunning, liveSlice?.thread, liveSlice?.turns, props.approvals, props.editingMessageId, props.elicitations, props.questions, visibleItems]);
+
+  const anyHistoryLoading = isLoadingOlder || retryingTopHistory || Boolean(loadingTurnId);
+  const handleRetryTopHistory = useCallback(() => {
+    if (!onRetryHistory || anyHistoryLoading) return;
+    setRetryingTopHistory(true);
+    Promise.resolve(onRetryHistory()).finally(() => setRetryingTopHistory(false));
+  }, [anyHistoryLoading, onRetryHistory]);
+
+  // 按 6072e9be6 恢复（LP-0565 / LP-0616）：旧位置 assets/harness/features/conversation/history-view.js:557-560；
+  // 优先调用上层透传的 onLoadOlderTurnItems，否则经主面板 pane.loadHistory(true, turnId) 或 onAtTopLoadOlder 拉取单轮更早过程记录。
+  const handleLoadTurnOlderItems = useCallback(
+    (turnId: string, cursor?: string) => {
+      if (!turnId || anyHistoryLoading) return;
+      const action = props.onLoadOlderTurnItems
+        ? () => props.onLoadOlderTurnItems!(turnId, cursor ?? "")
+        : (() => {
+            const mainPane = getMainConversationPane() as { readonly loadHistory?: (older?: boolean, targetTurnId?: string) => unknown } | null;
+            if (typeof mainPane?.loadHistory === "function") return () => mainPane.loadHistory!(true, turnId);
+            return onAtTopLoadOlder;
+          })();
+      if (!action) return;
+      setLoadingTurnId(turnId);
+      Promise.resolve(action()).finally(() => {
+        setLoadingTurnId(prev => (prev === turnId ? "" : prev));
+      });
+    },
+    [anyHistoryLoading, onAtTopLoadOlder, props.onLoadOlderTurnItems],
+  );
+
+  // 按 6072e9be6 恢复（LP-0552）：旧位置 assets/harness/features/conversation/conversation-pane.js:924-938
+  // 导航栏拖扫命中本地已加载但 DOM 已被虚拟卸载的轮次时同步估算偏移滚动，严禁触发远程补载。
+  const handleScrollToVirtualTurn = useCallback(
+    (entry: Parameters<NonNullable<ConversationPaneProps["onScrollToVirtualTurn"]>>[0]) => {
+      if (props.onScrollToVirtualTurn) {
+        props.onScrollToVirtualTurn(entry);
+        return;
+      }
+      const host = transcriptHostRef.current;
+      const scroller = host?.querySelector<HTMLElement>('[role="log"]') ?? null;
+      const turnId = entry.turnId || "";
+      if (!turnId || !scroller) return;
+      scrollTranscriptToVirtualTurn({
+        turnId,
+        items: visibleItems,
+        scroller,
+        findRenderedTurnNode: tid => {
+          const escaped = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(tid) : tid.replace(/["\\]/g, "\\$&");
+          return host?.querySelector<HTMLElement>(`[data-turn-id="${escaped}"]`) ?? null;
+        },
+        onDetachAutoFollow: () => detachAutoFollowBeforeScrollNavigate(localScrollAnchorRef.current, onAutoFollowChange),
+        onBeginProgrammaticNav: () => localScrollAnchorRef.current?.beginProgrammaticNavigation({ smooth: false, durationMs: 160 }),
+      });
+    },
+    [localScrollAnchorRef, onAutoFollowChange, props, transcriptHostRef, visibleItems],
+  );
+
+  const lastUserMessageId = useMemo(() => findLastEditableUserMessageId(visibleItems), [visibleItems]);
+  const lastVisibleTurnId = useMemo(() => findLastVisibleTurnId(visibleItems), [visibleItems]);
+
+  return {
+    liveSlice,
+    loadingTurnId,
+    anyHistoryLoading,
+    firstGapItemIdByTurn,
+    pinnedItemIds,
+    settledItemIds,
+    handleRetryTopHistory,
+    handleLoadTurnOlderItems,
+    handleScrollToVirtualTurn,
+    lastUserMessageId,
+    lastVisibleTurnId,
+  };
+}
+
+export function usePaneReadAndDockLifecycle({
+  props,
+  localScrollAnchorRef,
+  jumpingToBottomRef,
+}: {
+  readonly props: ConversationPaneProps;
+  readonly localScrollAnchorRef: React.RefObject<ScrollAnchorController | null>;
+  readonly jumpingToBottomRef: React.RefObject<boolean>;
+}) {
+  const {
+    pane,
+    items,
+    windowMode = "live_tail",
+    onMarkRead,
+    approvals = [],
+    questions = [],
+    elicitations = [],
+    dockRequestOrder,
+    dockMode: controlledDockMode,
+    onDockModeChange,
+    scrollAnchorRef,
+  } = props;
+  const [nonAbsorbingResizeToken, setNonAbsorbingResizeToken] = useState(0);
+  const [userSendSignal, setUserSendSignal] = useState(0);
+  const autoFollowRef = useRef<boolean>(true);
+  const isActiveThread = props.confirmedRunning === true || props.isStreaming === true;
+
+  const handleScrollAnchorRef = useCallback(
+    (controller: ScrollAnchorController | null) => {
+      localScrollAnchorRef.current = controller;
+      if (!scrollAnchorRef) return;
+      if (typeof scrollAnchorRef === "function") scrollAnchorRef(controller);
+      else (scrollAnchorRef as { current: ScrollAnchorController | null }).current = controller;
+    },
+    [localScrollAnchorRef, scrollAnchorRef],
+  );
+
+  useEffect(() => {
+    autoFollowRef.current = localScrollAnchorRef.current ? localScrollAnchorRef.current.getState().autoFollow : true;
+  }, [localScrollAnchorRef, pane.threadId]);
+
+  const guardedMarkRead = useCallback(
+    (threadId: string) => {
+      if (!onMarkRead) return;
+      const autoFollow = localScrollAnchorRef.current ? localScrollAnchorRef.current.getState().autoFollow : autoFollowRef.current;
+      // 按 6072e9be6 恢复（LP-0840 / LP-0554）：滚离底部（autoFollow=false）、无 readReceipts、DETACHED 或活跃执行中均不自动上报已读。
+      if (!canTriggerPaneReachedBottomRead({ pane, windowMode, isActiveThread })) return;
+      if (shouldSuppressPaneAutoRead({ windowMode, isReadOnly: pane.capabilities.readOnly, autoFollow })) return;
+      onMarkRead(threadId);
+    },
+    [isActiveThread, localScrollAnchorRef, onMarkRead, pane, windowMode],
+  );
+
+  const handlePaneAutoFollowChange = useCallback(
+    (nextAutoFollow: boolean) => {
+      const prevAutoFollow = autoFollowRef.current;
+      autoFollowRef.current = nextAutoFollow;
+      props.onAutoFollowChange?.(nextAutoFollow);
+      if (!jumpingToBottomRef.current && !prevAutoFollow && nextAutoFollow && pane.threadId) {
+        guardedMarkRead(pane.threadId);
+      }
+    },
+    [guardedMarkRead, jumpingToBottomRef, pane.threadId, props],
+  );
+
+  const dock = useConversationDockController({
+    pane,
+    windowMode,
+    itemsCount: items.length,
+    isActiveThread,
+    getAutoFollow: () => (localScrollAnchorRef.current ? localScrollAnchorRef.current.getState().autoFollow : autoFollowRef.current),
+    onMarkRead: onMarkRead ? guardedMarkRead : undefined,
+    approvals,
+    questions,
+    elicitations,
+    requestOrder: dockRequestOrder,
+    controlledDockMode,
+    onDockModeChange,
+  });
+
+  // 按 6072e9be6 恢复（LP-0554）：旧位置 assets/harness/features/conversation/conversation-pane.js:1757-1764,1839
+  const handleReachedBottomRead = useCallback(() => {
+    jumpingToBottomRef.current = false;
+    if (!onMarkRead || !pane.threadId) return;
+    if (!canTriggerPaneReachedBottomRead({ pane, windowMode, isActiveThread })) return;
+    onMarkRead(pane.threadId);
+  }, [isActiveThread, jumpingToBottomRef, onMarkRead, pane, windowMode]);
+
+  const { visibleItems, retryChainSummary } = useMemo(() => filterVisibleTranscriptItems(items, pane.backend), [items, pane.backend]);
+
+  const handleToggleActivity = useCallback(() => setNonAbsorbingResizeToken(prev => prev + 1), []);
+  const handleTranscriptAreaClick = useCallback(
+    (event: React.MouseEvent<HTMLDivElement>) => {
+      if (dock.currentDockMode !== "composer-focus") return;
+      if (isApprovalOutsideClickExempt(event.target as Element | null, pane.paneId)) return;
+      const sel = typeof window !== "undefined" && typeof window.getSelection === "function" ? window.getSelection() : null;
+      if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return;
+      dock.dispatchDockEvent("composer-blur-outside");
+    },
+    [dock, pane.paneId],
+  );
+  const handlePromptSubmit = useCallback(
+    (payload: PromptSubmitPayload) => {
+      setUserSendSignal(prev => prev + 1);
+      dock.dispatchDockEvent("composer-submitted");
+      props.onSubmitPrompt?.(payload);
+    },
+    [dock, props],
+  );
+
+  return {
+    dock,
+    nonAbsorbingResizeToken,
+    userSendSignal,
+    visibleItems,
+    retryChainSummary,
+    handleScrollAnchorRef,
+    handlePaneAutoFollowChange,
+    handleReachedBottomRead,
+    handleToggleActivity,
+    handleTranscriptAreaClick,
+    handlePromptSubmit,
+  };
+}

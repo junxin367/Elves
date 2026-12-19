@@ -7,34 +7,25 @@
 // 4. 用户要求设置里 Skills 图标统一为双层技能卡 skillCard（与左侧设置菜单及会话技能行保持一致）；
 // 5. 用户要求（2026-12-10）：操作正常完成不再弹出信息通知，仅失败或目录冲突保留异常通知。
 
-import { Badge, Tooltip, showToast } from "@elves/ui";
-import { useCallback, useMemo, useState } from "react";
+import { Badge, Tooltip } from "@elves/ui";
+import { useCallback, useMemo } from "react";
 import { formatByteSize } from "../../../../../../assets/harness/format.js";
-import type { ExtensionAdapter, ExtensionMatrixInstanceWithRevision, ImportExtensionItem } from "../adapter/extensionAdapter";
-import { type ExtensionMatrixEntry, type SkillDraftInput, formatSyncReportSuffix } from "../model/extensionMatrixModel";
-import type { SettingsRuntimeBridge } from "../runtimeBridge";
-import { type ExtensionMatrixMutationContext, ExtensionMatrixShell, type ExtensionMatrixShellConfig, RichTooltipContent } from "./ExtensionMatrixShell";
+import type { ExtensionMatrixEntry, SkillDraftInput } from "../model/extensionMatrixModel";
+import { type ExtensionMatrixShellConfig, RichTooltipContent } from "./ExtensionMatrixShell";
+import {
+  type ExtensionSectionBaseProps,
+  ExtensionSectionMatrixView,
+  useCopyExtensionContent,
+  useExtensionSaveAndImportHandlers,
+  useExtensionSectionModals,
+} from "./ExtensionSectionShared";
 import { SkillDetailModal, SkillEditModal, SkillImportModal } from "./SkillsModals";
 
-export interface SkillsSectionProps {
-  bridge: SettingsRuntimeBridge;
-  adapter: ExtensionAdapter;
-  active?: boolean;
-  className?: string;
-}
+export interface SkillsSectionProps extends ExtensionSectionBaseProps {}
 
-type ModalState =
-  | { kind: "none" }
-  | {
-      kind: "edit";
-      mode: "create" | "edit";
-      skill: ExtensionMatrixEntry | null;
-      ctx: ExtensionMatrixMutationContext;
-      instances: ExtensionMatrixInstanceWithRevision[];
-      existingIds: Set<string>;
-    }
-  | { kind: "import"; ctx: ExtensionMatrixMutationContext; discovered: unknown[]; instances: ExtensionMatrixInstanceWithRevision[] }
-  | { kind: "detail"; skill: ExtensionMatrixEntry };
+interface SkillInspectState {
+  skill: ExtensionMatrixEntry;
+}
 
 function buildSkillsShellConfig(onAfterMutation: () => void): ExtensionMatrixShellConfig {
   return {
@@ -155,8 +146,8 @@ function buildSkillsShellConfig(onAfterMutation: () => void): ExtensionMatrixShe
 }
 
 export function SkillsSection({ bridge, adapter, active = true, className }: SkillsSectionProps) {
-  const [modal, setModal] = useState<ModalState>({ kind: "none" });
-  const closeModal = useCallback(() => setModal({ kind: "none" }), []);
+  const { modal, closeModal, openCreate, openEdit, openImport, openInspect, editModalCommon, importModalCommon } =
+    useExtensionSectionModals<SkillInspectState>();
 
   const refreshComposerSkills = useCallback(() => {
     try {
@@ -168,99 +159,43 @@ export function SkillsSection({ bridge, adapter, active = true, className }: Ski
 
   const config = useMemo<ExtensionMatrixShellConfig>(() => buildSkillsShellConfig(refreshComposerSkills), [refreshComposerSkills]);
 
-  const handleSave = useCallback(
-    async ({ mode, draft }: { mode: "create" | "edit"; draft: SkillDraftInput }) => {
-      if (modal.kind !== "edit") return;
-      const { ctx } = modal;
-      if (!ctx.canDesktopManage() || ctx.isConflictPending()) {
-        throw new Error(ctx.getConflictMessage() || "当前无法保存，请关闭弹窗并重新读取核对");
-      }
-      await ctx.runGuardedExclusiveMutation({
-        scopeChangedMessage: "当前访问权限或会话状态已变化，请关闭弹窗并重新读取后再保存",
-        execute: async ({ expectedRegistryRevision, expectedInstanceRevisions }) => {
-          const res = await adapter.upsertSkill({ mode, draft, expectedRegistryRevision, expectedInstanceRevisions });
-          ctx.applyAndRender(res);
-          if (res.syncReport?.failed?.length) {
-            const verb = mode === "edit" ? "保存" : "添加";
-            showToast(`已${verb} Skill「${draft.name || draft.id}」${formatSyncReportSuffix(res.syncReport)}`, { variant: "danger" });
-          }
-        },
-      });
-    },
-    [adapter, modal],
+  const importSkillItems = useCallback(
+    ({ items, expectedRegistryRevision }: { items: Parameters<typeof adapter.importSkills>[0]["items"]; expectedRegistryRevision: string }) =>
+      adapter.importSkills({ items, expectedRegistryRevision }),
+    [adapter],
   );
 
-  const handleImport = useCallback(
-    async (items: ImportExtensionItem[]) => {
-      if (modal.kind !== "import") return;
-      const { ctx } = modal;
-      if (!ctx.canDesktopManage() || ctx.isConflictPending()) {
-        throw new Error(ctx.getConflictMessage() || "当前无法导入，请关闭弹窗并重新读取核对");
-      }
-      await ctx.runGuardedExclusiveMutation({
-        scopeChangedMessage: "当前访问权限或会话状态已变化，请关闭弹窗并重新读取后再导入",
-        execute: async ({ expectedRegistryRevision }) => {
-          const res = await adapter.importSkills({ items, expectedRegistryRevision });
-          ctx.applyAndRender(res);
-          if (res.syncReport?.failed?.length) {
-            const count = res.importedCount ?? items.length;
-            showToast(`已导入 ${count} 个 Skill${formatSyncReportSuffix(res.syncReport)}`, { variant: "danger" });
-          }
-        },
-      });
-    },
-    [adapter, modal],
-  );
+  const { handleSave, handleImport } = useExtensionSaveAndImportHandlers<SkillDraftInput, SkillInspectState>({
+    modal,
+    upsert: adapter.upsertSkill,
+    importItems: importSkillItems,
+    formatSavePrefix: (mode, draft) => `已${mode === "edit" ? "保存" : "添加"} Skill「${draft.name || draft.id}」`,
+    formatImportPrefix: count => `已导入 ${count} 个 Skill`,
+  });
 
-  const handleCopySkillMd = useCallback(
-    async (text: string) => {
-      if (!text) return;
-      try {
-        await bridge.hostActions.copyText(text, { silent: true });
-        showToast("已复制 SKILL.md 原文", { variant: "success" });
-      } catch {
-        showToast("复制失败，请手动选中复制", { variant: "danger" });
-      }
-    },
-    [bridge],
-  );
+  const handleCopySkillMd = useCopyExtensionContent(bridge, "已复制 SKILL.md 原文");
 
   return (
     <>
-      <ExtensionMatrixShell
+      <ExtensionSectionMatrixView
         bridge={bridge}
         adapter={adapter}
         config={config}
         active={active}
         className={className}
-        onOpenCreate={(ctx, { instances, existingIds }) => setModal({ kind: "edit", mode: "create", skill: null, ctx, instances, existingIds })}
-        onOpenEdit={(skill, ctx, { instances, existingIds }) => setModal({ kind: "edit", mode: "edit", skill, ctx, instances, existingIds })}
-        onOpenImport={(ctx, { discovered, instances }) => setModal({ kind: "import", ctx, discovered, instances })}
-        onOpenInspect={skill => setModal({ kind: "detail", skill })}
+        onOpenCreate={openCreate}
+        onOpenEdit={openEdit}
+        onOpenImport={openImport}
+        onOpenInspect={skill => openInspect({ skill })}
       />
 
-      <SkillEditModal
-        open={modal.kind === "edit"}
-        mode={modal.kind === "edit" ? modal.mode : "create"}
-        skill={modal.kind === "edit" ? modal.skill : null}
-        instances={modal.kind === "edit" ? modal.instances : []}
-        existingIds={modal.kind === "edit" ? modal.existingIds : new Set()}
-        fetchDetail={adapter.readSkillDetail}
-        onSave={handleSave}
-        onClose={closeModal}
-      />
+      <SkillEditModal {...editModalCommon} skill={modal.kind === "edit" ? modal.entry : null} fetchDetail={adapter.readSkillDetail} onSave={handleSave} />
 
-      <SkillImportModal
-        open={modal.kind === "import"}
-        discovered={modal.kind === "import" ? modal.discovered : []}
-        instances={modal.kind === "import" ? modal.instances : []}
-        onImport={handleImport}
-        onClose={closeModal}
-      />
+      <SkillImportModal {...importModalCommon} onImport={handleImport} />
 
       <SkillDetailModal
-        open={modal.kind === "detail"}
-        skill={modal.kind === "detail" ? modal.skill : null}
+        open={modal.kind === "inspect"}
+        skill={modal.kind === "inspect" ? modal.skill : null}
         fetchDetail={adapter.readSkillDetail}
         onCopy={handleCopySkillMd}
         onClose={closeModal}

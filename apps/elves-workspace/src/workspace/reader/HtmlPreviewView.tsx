@@ -13,7 +13,7 @@ import {
 export interface HtmlPreviewViewProps {
   tab: ReaderTab;
   onOpenSource: (path: string) => void;
-  /** 兼容既有调用签名；用户要求 HTML 预览页不再渲染「浏览器打开」按钮。 */
+  /** 用户要求（2026-12-19 02:15 裁决，LP-0187）：在非法地址拦截、预览加载失败及空态降级卡片中点击「浏览器打开」时触发。 */
   onOpenExternal?: (path: string, previewUrl?: string) => void;
   onReload?: () => void;
   onClose?: () => void;
@@ -26,11 +26,13 @@ export interface HtmlPreviewViewProps {
 /**
  * OPT-018 HTML 隔离预览视图（html-preview）：
  * - 用户要求：HTML 与 Markdown 文件查看保持一致，统一仅提供「预览 / 源码」分段切换，
- *   去除「安全沙盒」徽章、「沙盒预览」文案与「浏览器打开」按钮；
+ *   去除「安全沙盒」徽章、「沙盒预览」文案与顶栏「浏览器打开」按钮；
+ * - 用户要求（2026-12-19 02:15 裁决，LP-0187）：保留新版顶栏与「预览 / 源码」分段切换，
+ *   将非法地址拦截、预览加载失败及空态三处降级卡片的「查看源码」按钮改为「浏览器打开」；
  * - 底层仍严格保留隔离沙盒 <iframe>（内联 allow-scripts / 独立隔离源 allow-scripts allow-same-origin allow-forms + referrerpolicy="no-referrer"）；
  * - 配合 WorkspaceReader 隐藏保活层挂载，切换会话或标签时隐藏不卸载、切回不重载。
  */
-export function HtmlPreviewView({ tab, onOpenSource, onReload, hideDetailHeader = false }: HtmlPreviewViewProps) {
+export function HtmlPreviewView({ tab, onOpenSource, onOpenExternal, onReload, hideDetailHeader = false }: HtmlPreviewViewProps) {
   const [localReloadSeq, setLocalReloadSeq] = useState(0);
   const previewData = tab.htmlPreviewData;
   const hasInlineHtml = typeof previewData?.html === "string" && previewData.html.length > 0;
@@ -45,6 +47,15 @@ export function HtmlPreviewView({ tab, onOpenSource, onReload, hideDetailHeader 
     setLocalReloadSeq(seq => seq + 1);
     onReload?.();
   };
+
+  // 用户要求（2026-12-19 02:15 裁决，LP-0187）：保留新版顶栏与「预览 / 源码」分段切换，
+  // 将非法地址拦截、预览加载失败及空态三处降级卡片的「查看源码」按钮改为「浏览器打开」。
+  // 按 6072e9be6 恢复（LP-0762）：旧位置 assets/harness/session-files.js:1166，补齐无障碍标签。
+  const openBrowserAction = onOpenExternal ? (
+    <Button variant="secondary" size="sm" aria-label="在系统默认浏览器中打开当前 HTML 文件" onClick={() => onOpenExternal(tab.path, safeUrl ?? undefined)}>
+      浏览器打开
+    </Button>
+  ) : null;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-reader-view="html-preview" data-file-path={tab.path}>
@@ -103,11 +114,7 @@ export function HtmlPreviewView({ tab, onOpenSource, onReload, hideDetailHeader 
               kind="permission"
               title="已拦截不受信任的预览地址"
               description="HTML 预览仅允许隔离内联源码或受控本机隔离预览地址。"
-              actions={
-                <Button variant="secondary" size="sm" onClick={() => onOpenSource(tab.path)}>
-                  查看源码
-                </Button>
-              }
+              actions={openBrowserAction}
             />
           </StateStage>
         ) : tab.loadState === "error" && !hasInlineHtml && !safeUrl ? (
@@ -116,15 +123,13 @@ export function HtmlPreviewView({ tab, onOpenSource, onReload, hideDetailHeader 
               <StateBlock
                 kind="error"
                 title="HTML 预览加载失败"
-                description={tab.errorMessage || "请尝试重试或切换查看源码。"}
+                description={tab.errorMessage || "请尝试重试或在浏览器中打开。"}
                 actions={
                   <>
                     <Button variant="secondary" size="sm" onClick={handleReload}>
                       重试
                     </Button>
-                    <Button variant="secondary" size="sm" onClick={() => onOpenSource(tab.path)}>
-                      查看源码
-                    </Button>
+                    {openBrowserAction}
                   </>
                 }
               />
@@ -152,15 +157,7 @@ export function HtmlPreviewView({ tab, onOpenSource, onReload, hideDetailHeader 
           />
         ) : (
           <StateStage className="px-4">
-            <StateBlock
-              kind="empty"
-              title="暂无 HTML 预览内容"
-              actions={
-                <Button variant="secondary" size="sm" onClick={() => onOpenSource(tab.path)}>
-                  查看源码
-                </Button>
-              }
-            />
+            <StateBlock kind="empty" title="暂无 HTML 预览内容" actions={openBrowserAction} />
           </StateStage>
         )}
       </div>

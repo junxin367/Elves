@@ -25,11 +25,38 @@ export interface PermissionsSectionProps {
 
 interface PermissionRecordState {
   result: InstancePermissionsResult;
+  owner: string;
   original: Record<string, string>;
   draft: Record<string, string>;
   revision: string;
   needsRead: boolean;
   message: string;
+}
+
+function readAuthScope(runtimeBridge: SettingsRuntimeBridge): string {
+  return typeof runtimeBridge.platform.authorizationScope === "function" ? runtimeBridge.platform.authorizationScope() : "";
+}
+
+// 按 6072e9be6 恢复（LP-0755 / LP-0756）：旧位置 assets/harness/permissions.js:177-186,387-408
+function buildPermissionOwner(runtimeBridge: SettingsRuntimeBridge, id: string, inst: SettingsInstanceRecord | undefined): string {
+  if (!id) return "";
+  const scope = readAuthScope(runtimeBridge);
+  const epoch = typeof runtimeBridge.sharedSettings.getSnapshot === "function" ? (runtimeBridge.sharedSettings.getSnapshot().epoch ?? "") : "";
+  const connVer = typeof runtimeBridge.platform.nativeConnectionVersion === "function" ? runtimeBridge.platform.nativeConnectionVersion() : 0;
+  const readOnly = runtimeBridge.platform.readOnly();
+  return JSON.stringify([
+    scope,
+    epoch,
+    connVer,
+    readOnly,
+    id,
+    inst?.backend ?? "",
+    inst?.environmentId ?? "",
+    inst?.distribution ?? "",
+    inst?.user ?? "",
+    inst?.home ?? "",
+    inst?.executable ?? "",
+  ]);
 }
 
 function buildOriginalMap(res: InstancePermissionsResult): Record<string, string> {
@@ -99,14 +126,20 @@ function PermissionsSkeletonRows({ backend }: { backend?: ExtensionBackend }) {
   );
 }
 
-function mergePermissionRecord(existing: PermissionRecordState | undefined, res: InstancePermissionsResult, discard: boolean): PermissionRecordState {
+function mergePermissionRecord(
+  existing: PermissionRecordState | undefined,
+  res: InstancePermissionsResult,
+  discard: boolean,
+  owner: string,
+): PermissionRecordState {
   const original = buildOriginalMap(res);
   const hasLocalChanges = Boolean(existing && Object.keys(computeChanges(existing)).length > 0);
   // 后台核对保留未保存权限和原编辑版本；配置已变化时显式重读后合并，不静默覆盖。
-  const preserve = !discard && hasLocalChanges;
+  const preserve = !discard && hasLocalChanges && existing!.owner === owner;
   const revisionChanged = preserve && existing!.revision !== res.revision;
   return {
     result: res,
+    owner,
     original: preserve ? existing!.original : original,
     draft: preserve ? existing!.draft : { ...original },
     revision: preserve ? existing!.revision : res.revision,
@@ -223,9 +256,28 @@ function usePermissionsController(runtimeBridge: SettingsRuntimeBridge, adapters
     };
   }, []);
 
+  const computeOwner = useCallback(
+    (id: string) => {
+      const inst = instancesRef.current.find(item => item.id === id);
+      return buildPermissionOwner(runtimeBridge, id, inst);
+    },
+    [runtimeBridge],
+  );
+
   const applyPermissionResult = useCallback(
-    (id: string, res: InstancePermissionsResult, discard: boolean) => {
-      setRecords(prev => ({ ...prev, [id]: mergePermissionRecord(prev[id], res, discard) }));
+    (id: string, res: InstancePermissionsResult, discard: boolean, owner: string) => {
+      const target = instancesRef.current.find(item => item.id === id);
+      if (
+        res.instanceId !== id ||
+        (target && res.backend !== target.backend) ||
+        typeof res.revision !== "string" ||
+        !res.settings ||
+        typeof res.settings !== "object" ||
+        Array.isArray(res.settings)
+      ) {
+        throw new Error("实例权限读取结果不匹配，请重新读取。");
+      }
+      setRecords(prev => ({ ...prev, [id]: mergePermissionRecord(prev[id], res, discard, owner) }));
       runtimeBridge.hostActions.rememberInstancePermissionCatalog(id, res.raw);
     },
     [runtimeBridge.hostActions],
@@ -237,8 +289,10 @@ function usePermissionsController(runtimeBridge: SettingsRuntimeBridge, adapters
       const inst = instancesRef.current.find(item => item.id === id);
       if (!inst || inst.error || !inst.installed) return;
 
+      const scope = readAuthScope(runtimeBridge);
+      const identity = computeOwner(id);
       const cached = adapters.config.peekPermissions(id);
-      if (cached) applyPermissionResult(id, cached.value, force);
+      if (cached) applyPermissionResult(id, cached.value, force, identity);
       if (!force && cached?.fresh) return;
 
       const nextGen = (readGenRef.current[id] ?? 0) + 1;
@@ -254,10 +308,17 @@ function usePermissionsController(runtimeBridge: SettingsRuntimeBridge, adapters
       }
       try {
         const res = await adapters.config.readPermissions(id, { force, background: Boolean(recordsRef.current[id]) });
-        if (!mountedRef.current || readGenRef.current[id] !== nextGen) return;
-        applyPermissionResult(id, res, force);
+        if (!mountedRef.current || readAuthScope(runtimeBridge) !== scope || computeOwner(id) !== identity || readGenRef.current[id] !== nextGen) return;
+        applyPermissionResult(id, res, force, identity);
       } catch (error) {
-        if (!mountedRef.current || readGenRef.current[id] !== nextGen || isAbortError(error)) return;
+        if (
+          !mountedRef.current ||
+          readAuthScope(runtimeBridge) !== scope ||
+          computeOwner(id) !== identity ||
+          readGenRef.current[id] !== nextGen ||
+          isAbortError(error)
+        )
+          return;
         const msg = toSettingsApiError(error, "读取实例权限失败。").message;
         if (recordsRef.current[id]) setRecords(prev => (prev[id] ? { ...prev, [id]: { ...prev[id], needsRead: true, message: msg } } : prev));
         else setReadErrors(prev => ({ ...prev, [id]: msg }));
@@ -265,7 +326,7 @@ function usePermissionsController(runtimeBridge: SettingsRuntimeBridge, adapters
         if (mountedRef.current && readGenRef.current[id] === nextGen) setReadingIds(prev => ({ ...prev, [id]: false }));
       }
     },
-    [adapters.config, applyPermissionResult],
+    [adapters.config, applyPermissionResult, computeOwner, runtimeBridge],
   );
 
   usePermissionsLifecycleEffects({
@@ -283,39 +344,86 @@ function usePermissionsController(runtimeBridge: SettingsRuntimeBridge, adapters
     loadForInstance,
   });
 
+  // 按 6072e9be6 恢复（LP-0756）：旧位置 assets/harness/permissions.js:382-442；
+  // 保存后严格校验授权 scope、ownerKey、backend 与逐字段回执，并在 finally 若缓存仍处于 blocked 时自动补读。
   const handleSave = async () => {
     const id = selectedIdRef.current;
     const rec = recordsRef.current[id];
     const diff = computeChanges(rec);
-    if (!id || !rec || !Object.keys(diff).length || writingIdsRef.current[id]) return;
+    const savedScope = readAuthScope(runtimeBridge);
+    const identity = computeOwner(id);
+    if (!id || !rec || !Object.keys(diff).length || writingIdsRef.current[id] || rec.owner !== identity) return;
 
     readGenRef.current[id] = (readGenRef.current[id] ?? 0) + 1;
+    adapters.config.invalidateInstance(id);
+    writingIdsRef.current = { ...writingIdsRef.current, [id]: true };
     setWritingIds(prev => ({ ...prev, [id]: true }));
     setRecords(prev => (prev[id] ? { ...prev, [id]: { ...prev[id], message: "" } } : prev));
     try {
-      const saved = await adapters.config.savePermissions({ instanceId: id, expectedRevision: rec.revision, settings: diff });
+      const saved = await adapters.config.savePermissions({
+        instanceId: id,
+        expectedRevision: rec.revision,
+        expectedBackend: rec.result.backend,
+        settings: diff,
+      });
+      if (readAuthScope(runtimeBridge) !== savedScope) return;
+      if (computeOwner(id) !== identity) {
+        adapters.config.invalidateInstance(id);
+        throw new Error("实例或服务已变化，请重新读取核对权限保存结果。");
+      }
+      if (
+        saved?.instanceId !== id ||
+        typeof saved.revision !== "string" ||
+        !saved.settings ||
+        typeof saved.settings !== "object" ||
+        Array.isArray(saved.settings) ||
+        saved.backend !== rec.result.backend
+      ) {
+        throw new Error("保存结果尚未确认，请重新读取实例权限。");
+      }
+      for (const [key, value] of Object.entries(diff)) {
+        const actual = typeof saved.settings[key] === "string" ? saved.settings[key] : "";
+        const aliasMatch = key === "permissionMode" && (actual === "manual" || actual === "default") && (value === "manual" || value === "default");
+        if (actual !== value && !aliasMatch) {
+          throw new Error("权限保存回执与提交不一致，请重新读取核对。");
+        }
+      }
       if (!mountedRef.current) return;
-      const original = buildOriginalMap(saved);
+      const mergedResult: InstancePermissionsResult = {
+        ...saved,
+        supportedModes: saved.supportedModes ?? rec.result.supportedModes,
+      };
+      const original = buildOriginalMap(mergedResult);
       setRecords(prev => ({
         ...prev,
         [id]: {
-          result: saved,
+          result: mergedResult,
+          owner: identity,
           original,
           draft: { ...original },
-          revision: saved.revision,
+          revision: mergedResult.revision,
           needsRead: adapters.config.peekPermissions(id)?.blocked === true,
           message: "已保存至实例全局配置。新会话及后续按实例配置加载的操作使用新设置。",
         },
       }));
-      runtimeBridge.hostActions.rememberInstancePermissionCatalog(id, saved.raw);
+      runtimeBridge.hostActions.rememberInstancePermissionCatalog(id, mergedResult.raw);
       runtimeBridge.hostActions.updateComposer();
     } catch (error) {
-      if (mountedRef.current) {
+      if (mountedRef.current && readAuthScope(runtimeBridge) === savedScope) {
         const msg = toSettingsApiError(error, "保存权限失败。").message;
         setRecords(prev => (prev[id] ? { ...prev, [id]: { ...prev[id], needsRead: true, message: `${msg} 未自动重复保存，可重新读取核对。` } } : prev));
       }
     } finally {
+      writingIdsRef.current = { ...writingIdsRef.current, [id]: false };
       if (mountedRef.current) setWritingIds(prev => ({ ...prev, [id]: false }));
+      if (
+        mountedRef.current &&
+        readAuthScope(runtimeBridge) === savedScope &&
+        selectedIdRef.current === id &&
+        adapters.config.peekPermissions(id)?.blocked === true
+      ) {
+        void loadForInstance(id);
+      }
     }
   };
 
@@ -330,6 +438,7 @@ function usePermissionsController(runtimeBridge: SettingsRuntimeBridge, adapters
     writingIds,
     reloadConfirmOpen,
     setReloadConfirmOpen,
+    computeOwner,
     loadForInstance,
     handleSave,
   };
@@ -458,10 +567,14 @@ export function PermissionsSection({ runtimeBridge, adapters, active = true, pre
   const globalReadOnly = runtimeBridge.platform.readOnly();
   const cacheBlocked = ctrl.selectedId ? adapters.config.peekPermissions(ctrl.selectedId)?.blocked === true : false;
   const hasChanges = Object.keys(computeChanges(currentRecord)).length > 0;
+  // 按 6072e9be6 恢复（LP-0755）：旧位置 assets/harness/permissions.js:178-199；校验 ownerKey 一致性。
+  const currentOwner = ctrl.selectedId ? ctrl.computeOwner(ctrl.selectedId) : "";
 
   const canWrite = Boolean(
-    !globalReadOnly &&
+    runtimeBridge.platform.isConnected() &&
+      !globalReadOnly &&
       currentRecord &&
+      currentRecord.owner === currentOwner &&
       !currentRecord.result.readOnly &&
       currentInstance &&
       currentInstance.installed &&
@@ -514,7 +627,7 @@ export function PermissionsSection({ runtimeBridge, adapters, active = true, pre
               allowUninstalled={false}
               allowUnavailable={false}
               ariaLabel="权限设置的会话实例"
-              disabled={ctrl.instances.length === 0 || isWriting}
+              disabled={ctrl.instances.length === 0}
               onValueChange={nextId => {
                 ctrl.setSelectedId(nextId);
                 void ctrl.loadForInstance(nextId);
@@ -529,7 +642,7 @@ export function PermissionsSection({ runtimeBridge, adapters, active = true, pre
           ) : null}
         </SettingsCard>
 
-        {/* 用户要求全部设置页操作栏统一移至卡片外部底部、采用“左状态 + 右按钮”同行底栏，保存按钮统一文案为「保存」并启用锁宽 Loading。 */}
+        {/* 用户要求全部设置页操作栏统一移至卡片外部底部、采用“左状态 + 右按钮”同行底栏，保存按钮统一文案为「保存」并启用锁宽 Loading（避免改字变宽推挤左侧按钮），保留 aria-label="保存权限"。（LP-0183 / LP-0755 按 6072e9be6 恢复） */}
         <SettingsPageFooter
           status={statusText}
           statusTone={currentRecord?.needsRead || ctrl.readErrors[ctrl.selectedId] ? "warning" : "muted"}
@@ -537,19 +650,23 @@ export function PermissionsSection({ runtimeBridge, adapters, active = true, pre
             if (hasChanges) ctrl.setReloadConfirmOpen(true);
             else void ctrl.loadForInstance(ctrl.selectedId, true);
           }}
+          reloadBusyAriaLabel="正在重新读取"
           reloading={isReading && Boolean(currentRecord)}
           reloadDisabled={reloadDisabled}
           onSave={() => void ctrl.handleSave()}
+          saveAriaLabel="保存权限"
+          saveBusyAriaLabel="正在保存权限"
           saving={isWriting}
           saveDisabled={!canWrite || !hasChanges}
         />
       </div>
 
+      {/* 按 6072e9be6 恢复（LP-0429）：旧位置 assets/harness/features/appearance/dialog.js:1537 */}
       <ConfirmDialog
         open={ctrl.reloadConfirmOpen}
         onOpenChange={ctrl.setReloadConfirmOpen}
-        title="重新读取权限设置"
-        description="当前未保存的修改将被服务端配置替换。"
+        title="重新读取实例权限"
+        description="当前未保存的权限修改将被原生配置替换。"
         tone="warning"
         confirmLabel="重新读取"
         cancelLabel="取消"

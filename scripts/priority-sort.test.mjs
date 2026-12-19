@@ -671,3 +671,1298 @@ test("三端 Rust 后端 markRead / markUnread 事件口径一致：主会话统
     "Claude 与 Antigravity 共享的 metadata_sidebar_reason 必须统一输出 read / unread / metadata",
   );
 });
+
+test("[LP-0190] 离线与共享设置未就绪拒绝改写 prioritySort，多标签页 storage 严格只读投影杜绝乒乓，配额满不回滚且按压期延后 storage 零回写（搬运 priority-sort.test.mjs:1077,1284,1439）", async () => {
+  const sidebarStoreMod = await importWorkspaceModule("apps/elves-workspace/src/stores/sidebarStore.ts");
+  const sidebarControllerMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/sidebarController.ts");
+  const { createSidebarStore, installSidebarPriorityStorageSync } = sidebarStoreMod;
+  const { createSidebarController } = sidebarControllerMod;
+
+  assert.equal(typeof installSidebarPriorityStorageSync, "function", "sidebarStore 须导出 installSidebarPriorityStorageSync 供 WorkspaceSidebar 挂载");
+
+  // 1) C2-1364（priority-sort:1077）：只读、离线及共享设置未就绪时 setPrioritySort 拒绝改写本地排序且零发保存请求
+  const makeControllerEnv = ({ readOnly = false, connected = true, sharedReady = true, sharedError = null, sharedSupported = true }) => {
+    const store = createSidebarStore();
+    store.getState().syncSharedPreferences({
+      scope: "dev-190",
+      epoch: "ep-1",
+      ready: sharedReady,
+      error: sharedError,
+      sidebar: { prioritySort: "default", showPinned: false },
+    });
+    const saves = [];
+    const notices = [];
+    const controller = createSidebarController({
+      sidebarStore: store,
+      getCapabilities: () => ({ sharedSettings: sharedSupported }),
+      isBackendConnected: () => connected,
+      saveSharedSettings: async patch => {
+        saves.push(patch);
+      },
+      onNotice: (msg, isErr) => notices.push({ msg, isErr }),
+      transport: {
+        getDeviceId: () => "dev-190",
+        getScope: () => "dev-190",
+        getReadOnly: () => readOnly,
+        getConnected: () => connected,
+        request: async () => ({ ok: true }),
+        action: async () => ({ ok: true }),
+        readReceipt: async () => ({ state: "completed", result: { ok: true } }),
+      },
+    });
+    return { store, controller, saves, notices };
+  };
+
+  for (const [label, opts, expectedNotice] of [
+    ["只读态", { readOnly: true }, /只读/],
+    ["离线态", { connected: false }, /当前离线，暂不可修改/],
+    ["共享设置未就绪", { sharedReady: false, sharedError: "当前服务不支持共享设置，请更新服务后修改。" }, /当前服务不支持共享设置/],
+    ["共享设置能力关闭", { sharedSupported: false }, /当前服务不支持共享设置/],
+  ]) {
+    const env = makeControllerEnv(opts);
+    await env.controller.setPrioritySort("status");
+    assert.equal(env.saves.length, 0, `${label}调用 setPrioritySort 不得发送保存请求`);
+    assert.equal(env.store.getState().prioritySort, "default", `${label}调用 setPrioritySort 不得改写本地 prioritySort`);
+    assert.equal(env.store.getState().hasPendingPrioritySort(), false, `${label}拒绝后不得残留 pending target`);
+    assert.match(env.notices[0]?.msg ?? "", expectedNotice, `${label}须提示明确禁用原因`);
+    env.controller.dispose();
+    env.store.getState().dispose();
+  }
+
+  // 2) C2-1367（priority-sort:1284）：双标签页真实 storage 广播严格只读投影，杜绝前景/后台/异选中/删键无限乒乓循环
+  const sharedData = new Map();
+  const tabs = [];
+  let storageWriteCount = 0;
+  const makeTab = ownerIndex => {
+    const clock = createFakeClock();
+    const listeners = new Map();
+    const win = {
+      addEventListener: (type, fn) => {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(fn);
+      },
+      removeEventListener: (type, fn) => listeners.get(type)?.delete(fn),
+      emit: (type, ev) => {
+        for (const fn of [...(listeners.get(type) ?? [])]) fn(ev);
+      },
+    };
+    const doc = { hidden: false };
+    const broadcast = (key, oldValue, newValue) => {
+      tabs.forEach((tab, idx) => {
+        if (idx !== ownerIndex) tab.win.emit("storage", { key, oldValue, newValue });
+      });
+    };
+    const storage = {
+      getItem: key => (sharedData.has(key) ? sharedData.get(key) : null),
+      setItem: (key, value) => {
+        storageWriteCount += 1;
+        assert.ok(storageWriteCount < 30, "检测到跨标签页 storage 无限乒乓写循环");
+        const str = String(value);
+        const oldValue = sharedData.has(key) ? sharedData.get(key) : null;
+        sharedData.set(key, str);
+        if (oldValue !== str) broadcast(key, oldValue, str);
+      },
+      removeItem: key => {
+        storageWriteCount += 1;
+        assert.ok(storageWriteCount < 30, "检测到跨标签页 storage 删写无限循环");
+        const oldValue = sharedData.has(key) ? sharedData.get(key) : null;
+        sharedData.delete(key);
+        if (oldValue !== null) broadcast(key, oldValue, null);
+      },
+    };
+    const store = createSidebarStore({ now: () => clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer, localStorage: storage });
+    store.getState().syncSharedPreferences({
+      scope: "dev-tab",
+      epoch: "ep-1",
+      ready: true,
+      sidebar: { prioritySort: "status", showPinned: false },
+    });
+    const disposeSync = installSidebarPriorityStorageSync({ win, doc, sidebarStore: store });
+    const baseIds = ["t1", "t2", "t3", "t4", "t5", "t6"];
+    const pendingMap = new Map([
+      ["t1", false],
+      ["t2", true],
+      ["t3", true],
+      ["t4", true],
+      ["t5", false],
+      ["t6", true],
+    ]);
+    const evalNow = (focusedThreadId = null) => store.getState().evaluatePriorityStatusOrder({ baseIds, pendingById: new Map(pendingMap), focusedThreadId });
+    return {
+      clock,
+      win,
+      doc,
+      storage,
+      store,
+      pendingMap,
+      evalNow,
+      dispose: () => {
+        disposeSync();
+        store.getState().dispose();
+      },
+    };
+  };
+
+  const tabA = makeTab(0);
+  const tabB = makeTab(1);
+  tabs.push(tabA, tabB);
+  assert.deepEqual(tabA.evalNow().order, ["t2", "t3", "t4", "t6", "t1", "t5"]);
+
+  // 场景 1：tabB 在后台且状态陈旧，tabA 激活 t5 写入 1 次，tabB 不得回写
+  tabB.doc.hidden = true;
+  tabB.pendingMap.set("t2", false);
+  const writesBefore1 = storageWriteCount;
+  tabA.pendingMap.set("t5", true);
+  assert.deepEqual(tabA.evalNow().order, ["t5", "t2", "t3", "t4", "t6", "t1"]);
+  assert.equal(storageWriteCount, writesBefore1 + 1, "后台陈旧 tabB 收到 storage 事件不得回写 localStorage");
+
+  // 场景 2：tabB 回到前台但持有异选中与实时待处理态；tabA 宽限期内不写盘，满 3 秒沉降后写 1 次，tabB 仅只读投影零回写
+  tabB.doc.hidden = false;
+  tabB.pendingMap.set("t1", true);
+  const writesBefore2 = storageWriteCount;
+  tabA.pendingMap.set("t2", false);
+  tabA.evalNow();
+  assert.equal(storageWriteCount, writesBefore2, "保护/宽限期内不得提前将 pending:false 写盘触发跨页跳位");
+  tabA.clock.advance(3_000);
+  const orderAfterDemote = tabA.evalNow().order;
+  assert.equal(storageWriteCount, writesBefore2 + 1, "前景 tabB 收到 storage 事件只能只读投影，不得回写");
+  assert.deepEqual(orderAfterDemote, ["t5", "t3", "t4", "t6", "t2", "t1"]);
+  assert.deepEqual(tabB.store.getState().priorityStatusOrder?.order, ["t5", "t3", "t4", "t6", "t2", "t1"]);
+
+  // 场景 3：tabA 切回加入顺序清空存储键，tabB 仍为 status 时不得复活该键
+  const writesBefore3 = storageWriteCount;
+  tabA.store.getState().setPrioritySort("default");
+  assert.equal(storageWriteCount, writesBefore3 + 1, "tabA 清键时 tabB 不得复活该键触发删写循环");
+  assert.equal(sharedData.size, 0, "tabA 切回默认后持久化键必须保持已清空状态");
+  assert.equal(tabB.store.getState().priorityStatusOrder, null);
+  tabA.dispose();
+  tabB.dispose();
+
+  // 3) C2-1369（priority-sort:1439）：隐私模式抛错不崩、配额满不回滚内存序且感知外部更新、分页缺项不伪造已消除、按压期延迟 storage 保持只读零回写
+  const throwingStorage = {
+    getItem: () => {
+      throw new DOMException("blocked", "SecurityError");
+    },
+    setItem: () => {
+      throw new DOMException("blocked", "SecurityError");
+    },
+    removeItem: () => {
+      throw new DOMException("blocked", "SecurityError");
+    },
+  };
+  const privStore = createSidebarStore({ localStorage: throwingStorage });
+  privStore.getState().syncSharedPreferences({ scope: "dev-priv", epoch: "ep-1", ready: true, sidebar: { prioritySort: "status" } });
+  const privRes = privStore.getState().evaluatePriorityStatusOrder({
+    baseIds: ["t1", "t2"],
+    pendingById: new Map([
+      ["t1", false],
+      ["t2", true],
+    ]),
+  });
+  assert.deepEqual(privRes.order, ["t2", "t1"], "隐私模式存储抛错时须在内存中维持正常状态优先序");
+  privStore.getState().dispose();
+
+  // 配额满不回滚陈旧磁盘快照，但外部标签页改写磁盘仍可感知
+  const qClock = createFakeClock();
+  const quotaData = new Map();
+  let quotaFull = false;
+  const quotaStorage = {
+    getItem: key => (quotaData.has(key) ? quotaData.get(key) : null),
+    setItem: (key, value) => {
+      if (quotaFull) throw new DOMException("quota", "QuotaExceededError");
+      quotaData.set(key, String(value));
+    },
+    removeItem: key => quotaData.delete(key),
+  };
+  const qStore = createSidebarStore({ now: () => qClock.now, setTimer: qClock.setTimer, clearTimer: qClock.clearTimer, localStorage: quotaStorage });
+  qStore.getState().syncSharedPreferences({ scope: "dev-quota", epoch: "ep-1", ready: true, sidebar: { prioritySort: "status" } });
+  const qBase = ["t1", "t2", "t3", "t4", "t5", "t6"];
+  const qPending = new Map([
+    ["t1", false],
+    ["t2", true],
+    ["t3", true],
+    ["t4", true],
+    ["t5", false],
+    ["t6", true],
+  ]);
+  assert.deepEqual(qStore.getState().evaluatePriorityStatusOrder({ baseIds: qBase, pendingById: new Map(qPending) }).order, [
+    "t2",
+    "t3",
+    "t4",
+    "t6",
+    "t1",
+    "t5",
+  ]);
+  const staleDiskValue = [...quotaData.values()][0];
+  const storageKey = [...quotaData.keys()][0];
+  quotaFull = true;
+  qPending.set("t2", false);
+  qPending.set("t5", true);
+  qStore.getState().evaluatePriorityStatusOrder({ baseIds: qBase, pendingById: new Map(qPending) });
+  qClock.advance(3_000);
+  assert.deepEqual(qStore.getState().evaluatePriorityStatusOrder({ baseIds: qBase, pendingById: new Map(qPending) }).order, [
+    "t5",
+    "t3",
+    "t4",
+    "t6",
+    "t2",
+    "t1",
+  ]);
+  assert.equal([...quotaData.values()][0], staleDiskValue, "配额满时磁盘仍保留旧快照");
+  qPending.set("t1", true);
+  assert.deepEqual(
+    qStore.getState().evaluatePriorityStatusOrder({ baseIds: qBase, pendingById: new Map(qPending) }).order,
+    ["t1", "t5", "t3", "t4", "t6", "t2"],
+    "配额满后连续渲染必须基于内存最新序继续演进，不得回滚到陈旧磁盘快照",
+  );
+  // 外部标签页更新磁盘快照后仍应被正确感知
+  quotaData.set(storageKey, JSON.stringify({ version: 1, order: ["t6", "t4", "t3", "t5", "t1", "t2"], pending: ["t6", "t4", "t3", "t5", "t1"] }));
+  assert.deepEqual(
+    qStore.getState().evaluatePriorityStatusOrder({ baseIds: qBase, pendingById: new Map(qPending) }).order,
+    ["t6", "t4", "t3", "t5", "t1", "t2"],
+    "外部标签页更新磁盘快照后仍应被正确感知",
+  );
+  qStore.getState().dispose();
+
+  // complete:false 缺项只读投影零落盘；complete:true 未加载 ID 不伪造已消除落盘
+  const partialData = new Map();
+  const partialStorage = {
+    getItem: key => (partialData.has(key) ? partialData.get(key) : null),
+    setItem: (key, value) => partialData.set(key, String(value)),
+    removeItem: key => partialData.delete(key),
+  };
+  const pStore = createSidebarStore({ localStorage: partialStorage });
+  pStore.getState().syncSharedPreferences({ scope: "dev-part", epoch: "ep-1", ready: true, sidebar: { prioritySort: "status" } });
+  const roPartial = pStore.getState().evaluatePriorityStatusOrder({
+    baseIds: ["t-hidden", "t-loaded"],
+    pendingById: new Map([["t-loaded", true]]),
+    complete: false,
+  });
+  assert.equal(partialData.size, 0, "complete:false 且存在缺失优先事项条目时必须保持只读投影，零落盘");
+  assert.deepEqual(roPartial.order, ["t-hidden", "t-loaded"]);
+  pStore.getState().evaluatePriorityStatusOrder({
+    baseIds: ["t-hidden", "t-loaded"],
+    pendingById: new Map([["t-loaded", true]]),
+    complete: true,
+  });
+  assert.equal(partialData.size, 1);
+  const persistedAfterComplete = JSON.parse([...partialData.values()][0]);
+  assert.deepEqual(persistedAfterComplete.order, ["t-loaded"], "未加载 ID 不得伪造为已消除落盘");
+  assert.deepEqual(persistedAfterComplete.pending, ["t-loaded"]);
+  const afterHiddenLoaded = pStore.getState().evaluatePriorityStatusOrder({
+    baseIds: ["t-hidden", "t-loaded"],
+    pendingById: new Map([
+      ["t-hidden", true],
+      ["t-loaded", true],
+    ]),
+    complete: true,
+  });
+  assert.deepEqual(afterHiddenLoaded.order, ["t-hidden", "t-loaded"], "随后 t-hidden 加载为未读应进入待处理层最前面");
+  pStore.getState().dispose();
+
+  // 按压期收到跨页 storage 事件：松手补绘保持只读零回写；混合本页权威刷新则降为权威模式落盘 1 次
+  const pgData = new Map();
+  let pgWrites = 0;
+  const pgStorage = {
+    getItem: key => (pgData.has(key) ? pgData.get(key) : null),
+    setItem: (key, value) => {
+      pgWrites += 1;
+      pgData.set(key, String(value));
+    },
+    removeItem: key => {
+      pgWrites += 1;
+      pgData.delete(key);
+    },
+  };
+  const pgStore = createSidebarStore({ localStorage: pgStorage });
+  pgStore.getState().syncSharedPreferences({ scope: "dev-pg", epoch: "ep-1", ready: true, sidebar: { prioritySort: "status" } });
+  const pgBase = ["t1", "t2", "t3", "t4", "t5", "t6"];
+  pgStore.getState().evaluatePriorityStatusOrder({
+    baseIds: pgBase,
+    pendingById: new Map([
+      ["t1", false],
+      ["t2", true],
+      ["t3", true],
+      ["t4", true],
+      ["t5", false],
+      ["t6", true],
+    ]),
+  });
+  const pgKey = [...pgData.keys()][0];
+  const externalValue = JSON.stringify({ version: 1, order: ["t6", "t4", "t3", "t2", "t5", "t1"], pending: ["t6", "t4", "t3", "t2"] });
+  const writesBeforePress = pgWrites;
+  pgStore.getState().setSidebarPressing(true);
+  pgData.set(pgKey, externalValue);
+  assert.equal(pgStore.getState().handlePriorityOrderStorageEvent({ key: pgKey, newValue: externalValue }, { documentHidden: false }), "deferred");
+  assert.deepEqual(pgStore.getState().priorityStatusOrder?.order, ["t2", "t3", "t4", "t6", "t1", "t5"], "按压期间顺序应冻结不重排");
+  pgStore.getState().setSidebarPressing(false);
+  assert.deepEqual(pgStore.getState().priorityStatusOrder?.order, ["t6", "t4", "t3", "t2", "t5", "t1"], "松手补绘应投影跨页最新序");
+  assert.equal(pgWrites, writesBeforePress, "按压期延后的纯 storage 补绘必须严格只读投影，零回写");
+
+  // 混合 storage 事件与本页权威刷新（t1 持有实时审批请求 -> pending=true）：松手后执行权威演进并落盘 1 次
+  const writesBeforeMixed = pgWrites;
+  pgStore.getState().setSidebarPressing(true);
+  pgStore.getState().handlePriorityOrderStorageEvent({ key: pgKey, newValue: externalValue }, { documentHidden: false });
+  pgStore.getState().evaluatePriorityStatusOrder({
+    baseIds: pgBase,
+    pendingById: new Map([
+      ["t1", true],
+      ["t2", true],
+      ["t3", true],
+      ["t4", true],
+      ["t5", false],
+      ["t6", true],
+    ]),
+  });
+  assert.equal(pgWrites, writesBeforeMixed, "按压期间本页权威刷新也必须延后，不得提前写盘");
+  pgStore.getState().setSidebarPressing(false);
+  assert.deepEqual(
+    pgStore.getState().priorityStatusOrder?.order,
+    ["t1", "t6", "t4", "t3", "t2", "t5"],
+    "混合本页权威刷新后，松手应把重激活的 t1 排入待处理层最前面",
+  );
+  assert.equal(pgWrites, writesBeforeMixed + 1, "混合本页权威刷新后松手应落盘最新权威状态");
+  pgStore.getState().dispose();
+
+  // 校验 WorkspaceSidebar 生产挂载 installSidebarPriorityStorageSync
+  const sidebarSrc = await readFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/WorkspaceSidebar.tsx"), "utf8");
+  assert.match(sidebarSrc, /installSidebarPriorityStorageSync/, "WorkspaceSidebar 必须在生产挂载跨标签页 storage 只读投影监听");
+});
+
+test("[LP-0080] 九态分层边界与焦点保位、冷启动只读投影传参、三端活跃队列 hasActiveQueue 实时同步及侧边队列聚合保位（搬运 priority-sort.test.mjs:989,1121,1695）", async () => {
+  const { createSidebarStore, isRecentPriorityPendingState, prepareRecentSidebarView } = await importWorkspaceModule(
+    "apps/elves-workspace/src/stores/sidebarStore.ts",
+  );
+  const { useSessionStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/sessionStore.ts");
+  const { createThreadLiveStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/threadLiveStore.ts");
+  const { createReceiptStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/receiptStore.ts");
+  const { createWorkspaceEventsBridge } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/eventsBridge.ts");
+  const { createSidebarController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/sidebarController.ts");
+  const { sidebarSnapshot } = await importWorkspaceModule("apps/elves-workspace/src/protocol/session/thread-cache.ts");
+  const { sidebarActiveQueueFromSnapshot } = await importWorkspaceModule("apps/elves-workspace/src/protocol/sidebar/list-state.ts");
+
+  // 1) 九态分层边界 + 当前会话实时请求即时触发待处理层 + 60s 聚焦保位 / 4s 切离下沉（搬运 priority-sort.test.mjs:989）
+  {
+    const clock = createFakeClock();
+    const storage = memoryStorage();
+    const store = createSidebarStore({
+      localStorage: storage,
+      now: clock.now,
+      setTimer: (fn, ms) => clock.setTimeout(fn, ms),
+      clearTimer: id => clock.clearTimeout(id),
+    });
+    store.getState().syncSharedPreferences({ scope: "dev-9state", epoch: "ep-1", ready: true, sidebar: { prioritySort: "status" } });
+    const now = clock.now();
+    const threads = [
+      { id: "bg", title: "仅后台任务", updatedAt: now, backgroundTaskItems: [{ id: "task-1" }] },
+      { id: "occ-idle", title: "占用但底层空闲已读", updatedAt: now, externalWriter: true },
+      { id: "occ-unread", title: "占用且底层未读", updatedAt: now, externalWriter: true, hasUnreadTurn: true, priority: { attentionState: "unread" } },
+      { id: "side-err", title: "侧边异常会话", updatedAt: now, sideThreadAttention: { error: true } },
+      { id: "current", title: "当前选中会话", updatedAt: now },
+    ];
+    const baseIds = threads.map(t => t.id);
+    const evalWith = (focusedId, overrides = {}) => {
+      const pendingById = new Map(threads.map(t => [t.id, isRecentPriorityPendingState(overrides[t.id] ? { ...t, ...overrides[t.id] } : t)]));
+      return store.getState().evaluatePriorityStatusOrder({ baseIds, pendingById, focusedThreadId: focusedId });
+    };
+    assert.deepEqual(evalWith(null).order, ["occ-unread", "side-err", "bg", "occ-idle", "current"]);
+    // 当前选中会话收到实时审批请求 -> 重新激活升入待处理层最前面
+    assert.deepEqual(evalWith("current", { current: { requests: [{ id: "r1", method: "item/commandExecution/requestApproval" }] } }).order, [
+      "current",
+      "occ-unread",
+      "side-err",
+      "bg",
+      "occ-idle",
+    ]);
+    // 审批处理完成但停留在 current 中 -> 焦点保位持续 60s 不下沉
+    evalWith("current", { current: { requests: [] } });
+    clock.advance(60_000);
+    assert.deepEqual(store.getState().priorityStatusOrder?.order, ["current", "occ-unread", "side-err", "bg", "occ-idle"]);
+    // 切离 current 到 occ-idle 并度过 4s 无草稿缓冲 -> 3999ms 仍在原位，满 4000ms 沉入已消除层顶部
+    evalWith("occ-idle", { current: { requests: [] } });
+    clock.advance(3_999);
+    assert.deepEqual(evalWith("occ-idle", { current: { requests: [] } }).order, ["current", "occ-unread", "side-err", "bg", "occ-idle"]);
+    clock.advance(1);
+    assert.deepEqual(evalWith("occ-idle", { current: { requests: [] } }).order, ["occ-unread", "side-err", "current", "bg", "occ-idle"]);
+    // 再激活 bg -> 排入待处理层最前面，current 留在已消除层
+    assert.deepEqual(evalWith("occ-idle", { bg: { hasUnreadTurn: true, priority: { attentionState: "unread", active: false } } }).order, [
+      "bg",
+      "occ-unread",
+      "side-err",
+      "current",
+      "occ-idle",
+    ]);
+    store.getState().dispose();
+  }
+
+  // 2) 冷启动 sidebarSnapshot 剥离状态后首读前实时事件 / complete=false 部分首读不写盘、不插队（搬运 priority-sort.test.mjs:1121）
+  {
+    const storage = memoryStorage();
+    const sessionStore = useSessionStore;
+    sessionStore.getState().syncFromCoreState({ sidebar: null, selectedThreadId: null });
+    const sidebarStore = createSidebarStore({ localStorage: storage });
+    sidebarStore.getState().syncSharedPreferences({ scope: "dev-cold", epoch: "ep-1", ready: true, sidebar: { prioritySort: "status" } });
+    const fullThreads = [
+      { id: "t1", title: "未读1", hasUnreadTurn: true, priority: { attentionState: "unread", active: false }, hasActiveQueue: true },
+      { id: "t2", title: "未读2", hasUnreadTurn: true, priority: { attentionState: "unread", active: false }, hasActiveQueue: true },
+      { id: "t3", title: "未读3", hasUnreadTurn: true, priority: { attentionState: "unread", active: false }, hasActiveQueue: true },
+    ];
+    sidebarStore.getState().evaluatePriorityStatusOrder({
+      baseIds: ["t1", "t2", "t3"],
+      pendingById: new Map([
+        ["t1", true],
+        ["t2", true],
+        ["t3", true],
+      ]),
+    });
+    const persistedBefore = [...storage.data.values()][0];
+    assert.ok(persistedBefore);
+
+    const coldSnapshot = sidebarSnapshot({
+      nativeBridge: "harness",
+      recent: structuredClone(fullThreads),
+      pinnedThreads: [],
+      projects: [],
+      recentPriorityIds: ["t1", "t2", "t3"],
+      recentPriorityClearableIds: ["t1"],
+    });
+    assert.equal(coldSnapshot.statusAuthoritative, false);
+    assert.equal(coldSnapshot.recent[0].statusUnverified, true);
+    assert.equal(coldSnapshot.recent[0].hasActiveQueue, undefined, "冷启动剥离缓存必须同步剥离 hasActiveQueue");
+
+    const coldStore = createSidebarStore({ localStorage: storage });
+    coldStore.getState().syncSharedPreferences({ scope: "dev-cold", epoch: "ep-1", ready: true, sidebar: { prioritySort: "status" } });
+    const controller = createSidebarController({
+      transport: { request: async () => ({}), getDeviceId: () => "dev-cold", getScope: () => "dev-cold" },
+      sidebarStore: coldStore,
+      sessionStore,
+    });
+    assert.equal(typeof controller.applyCachedSidebarSnapshot, "function", "sidebarController 必须提供冷启动展示缓存装载入口");
+    controller.applyCachedSidebarSnapshot(coldSnapshot);
+    assert.equal(coldStore.getState().sidebarStatusAuthoritative, false, "冷启动展示缓存必须将 sidebarStatusAuthoritative 标记为 false");
+    // 首读前单条 SSE 激活 t3：不得插队到 t1/t2 前面，不得覆写 localStorage
+    const resCold = coldStore.getState().evaluatePriorityStatusOrder({
+      baseIds: ["t1", "t2", "t3"],
+      pendingById: new Map([
+        ["t1", false],
+        ["t2", false],
+        ["t3", true],
+      ]),
+      statusAuthoritative: coldStore.getState().sidebarStatusAuthoritative,
+      complete: coldStore.getState().sidebarComplete,
+    });
+    assert.deepEqual(resCold.order, ["t1", "t2", "t3"], "首读前单条 SSE 不得把 t3 顶到未读 t1/t2 之前");
+    assert.equal([...storage.data.values()][0], persistedBefore, "statusAuthoritative=false 期间不得改写 localStorage");
+
+    // 校验 WorkspaceSidebar 生产调用 evaluatePriorityStatusOrder 时透传 statusAuthoritative / complete / hasUnverified
+    const sidebarSrc = await readFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/WorkspaceSidebar.tsx"), "utf8");
+    assert.match(sidebarSrc, /statusAuthoritative\s*:/, "WorkspaceSidebar 调用 evaluatePriorityStatusOrder 必须传入 statusAuthoritative");
+    assert.match(sidebarSrc, /hasUnverified\s*:/, "WorkspaceSidebar 调用 evaluatePriorityStatusOrder 必须传入 hasUnverified");
+    controller.dispose();
+    coldStore.getState().dispose();
+    sidebarStore.getState().dispose();
+  }
+
+  // 3) 排队消息处理保位：eventsBridge 实时同步 hasActiveQueue 与侧边活跃队列聚合至父会话 sideThreadAttention.activeQueue + 3s 防抖（搬运 priority-sort.test.mjs:1695）
+  {
+    assert.equal(sidebarActiveQueueFromSnapshot({ queuedMessages: [] }), false);
+    assert.equal(
+      sidebarActiveQueueFromSnapshot({
+        queuedMessages: [{ id: "q1", paused: false, manualPaused: false, submission: { status: "queued" } }],
+        queuePaused: false,
+      }),
+      true,
+    );
+    assert.equal(
+      sidebarActiveQueueFromSnapshot({
+        queuedMessages: [
+          { id: "q1", paused: true, manualPaused: true, submission: { status: "queued" } },
+          { id: "q2", paused: false, manualPaused: false, submission: { status: "queued" } },
+        ],
+        queuePaused: false,
+      }),
+      false,
+      "队头手动暂停阻塞 FIFO 自动发送时不得视为活跃队列",
+    );
+    assert.equal(
+      sidebarActiveQueueFromSnapshot({
+        queuedMessages: [{ id: "q1", paused: true, submission: { status: "sending" } }],
+        queuePaused: true,
+      }),
+      true,
+      "正在派发（sending）即使整队 paused 也必须视为活跃队列",
+    );
+    assert.equal(
+      sidebarActiveQueueFromSnapshot({
+        queuedMessages: [{ id: "q1", remoteDeliveryState: "outcome-unknown", submission: { status: "outcome-unknown" } }],
+        queuePaused: false,
+      }),
+      false,
+      "送达待核对消息不自动派发，不得视为活跃队列",
+    );
+
+    const clock = createFakeClock();
+    const sessionStore = useSessionStore;
+    sessionStore.getState().syncFromCoreState({ sidebar: null, selectedThreadId: null });
+    const sidebarStore = createSidebarStore({
+      now: clock.now,
+      setTimer: (fn, ms) => clock.setTimeout(fn, ms),
+      clearTimer: id => clock.clearTimeout(id),
+    });
+    const threadLiveStore = createThreadLiveStore({ now: clock.now });
+    const receiptStore = createReceiptStore();
+    sidebarStore.getState().syncSharedPreferences({ scope: "dev-q", epoch: "ep-1", ready: true, sidebar: { prioritySort: "status" } });
+    const initialThreads = [
+      { id: "t1", title: "会话1" },
+      { id: "t2", title: "会话2", hasUnreadTurn: true, priority: { attentionState: "unread" } },
+      { id: "t3", title: "会话3", hasUnreadTurn: true, priority: { attentionState: "unread" } },
+      { id: "t4", title: "会话4", hasUnreadTurn: true, priority: { attentionState: "unread" } },
+      { id: "t5", title: "会话5" },
+      { id: "t6", title: "会话6", status: { type: "active" }, priority: { active: true, attentionState: "active" } },
+    ];
+    sessionStore.getState().syncFromCoreState({
+      sidebar: { projects: [], threads: initialThreads, pinned: [], nextCursor: null, hasMore: false },
+    });
+    sidebarStore.getState().syncPrioritySnapshot({
+      recent: initialThreads,
+      recentPriorityIds: ["t1", "t2", "t3", "t4", "t5", "t6"],
+      sideThreadParents: { "side-1": "t3" },
+    });
+    const bridge = createWorkspaceEventsBridge({
+      sessionStore,
+      sidebarStore,
+      threadLiveStore,
+      receiptStore,
+      now: clock.now,
+    });
+    const renderOrder = () => {
+      const threads = sessionStore.getState().sidebar?.threads ?? [];
+      const pendingById = new Map(threads.map(t => [t.id, isRecentPriorityPendingState(t)]));
+      return sidebarStore.getState().evaluatePriorityStatusOrder({
+        baseIds: ["t1", "t2", "t3", "t4", "t5", "t6"],
+        pendingById,
+      }).order;
+    };
+    assert.deepEqual(renderOrder(), ["t2", "t3", "t4", "t6", "t1", "t5"]);
+
+    // 非当前会话 t2 收到活跃队列事件，随后完成变 idle -> hasActiveQueue=true 保位不跳位
+    bridge.receive({
+      method: "thread/queue/changed",
+      params: { threadId: "t2", queuedMessages: [{ id: "q1", paused: false, submission: { status: "queued" } }], queuePaused: false },
+    });
+    assert.equal(
+      sessionStore.getState().sidebar?.threads.find(t => t.id === "t2")?.hasActiveQueue,
+      true,
+      "eventsBridge 必须将活跃队列同步至侧栏 hasActiveQueue",
+    );
+    sessionStore.getState().syncFromCoreState({
+      sidebar: {
+        ...sessionStore.getState().sidebar,
+        threads: sessionStore
+          .getState()
+          .sidebar.threads.map(t =>
+            t.id === "t2" ? { ...t, hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } } : t,
+          ),
+      },
+    });
+    renderOrder();
+    clock.advance(30_000);
+    assert.deepEqual(renderOrder(), ["t2", "t3", "t4", "t6", "t1", "t5"], "存在活跃排队消息时，两轮切换间隙绝不沉降跳位");
+
+    // 队列出队变空 -> 1500ms 后下一轮启动 -> 3s 防抖吸收空窗，全程原位不动
+    bridge.receive({ method: "thread/queue/changed", params: { threadId: "t2", queuedMessages: [], queuePaused: false } });
+    assert.equal(sessionStore.getState().sidebar?.threads.find(t => t.id === "t2")?.hasActiveQueue, false);
+    renderOrder();
+    clock.advance(1_500);
+    assert.deepEqual(renderOrder(), ["t2", "t3", "t4", "t6", "t1", "t5"]);
+    bridge.receive({ method: "turn/started", params: { threadId: "t2", turn: { id: "turn-next", status: { type: "active" } } } });
+    renderOrder();
+    clock.advance(10_000);
+    assert.deepEqual(renderOrder(), ["t2", "t3", "t4", "t6", "t1", "t5"], "队列出队 1.5s 空窗被 3s 防抖吸收后 t2 须稳居第 1 位");
+
+    // 侧边会话 side-1 存在活跃队列 -> 聚合至父会话 t3.sideThreadAttention.activeQueue 保位不沉降
+    bridge.receive({
+      method: "thread/queue/changed",
+      params: { threadId: "side-1", queuedMessages: [{ id: "sq1", paused: false, submission: { status: "queued" } }], queuePaused: false },
+    });
+    assert.equal(
+      sessionStore.getState().sidebar?.threads.find(t => t.id === "t3")?.sideThreadAttention?.activeQueue,
+      true,
+      "侧边会话活跃队列必须聚合至父会话 sideThreadAttention.activeQueue",
+    );
+    sessionStore.getState().syncFromCoreState({
+      sidebar: {
+        ...sessionStore.getState().sidebar,
+        threads: sessionStore
+          .getState()
+          .sidebar.threads.map(t => (t.id === "t3" ? { ...t, hasUnreadTurn: false, priority: { attentionState: "idle", active: false } } : t)),
+      },
+    });
+    renderOrder();
+    clock.advance(20_000);
+    assert.deepEqual(renderOrder(), ["t2", "t3", "t4", "t6", "t1", "t5"]);
+
+    // 侧边队列手动暂停 -> activeQueue 转 false -> 3s 后 t3 沉降
+    bridge.receive({
+      method: "thread/queue/changed",
+      params: { threadId: "side-1", queuedMessages: [{ id: "sq1", paused: true, manualPaused: true, submission: { status: "queued" } }], queuePaused: false },
+    });
+    assert.equal(sessionStore.getState().sidebar?.threads.find(t => t.id === "t3")?.sideThreadAttention?.activeQueue, false);
+    renderOrder();
+    clock.advance(3_000);
+    assert.deepEqual(renderOrder(), ["t2", "t4", "t6", "t3", "t1", "t5"]);
+    sidebarStore.getState().dispose();
+  }
+});
+
+test("[LP-0049] 优先事项菜单门控、冷启动保护、焦点保位(侧边整页/草稿/离页)与交互防误触（搬运 priority-sort.test.mjs:806,1035,1606,1793）", async () => {
+  const shellModel = await importWorkspaceModule("apps/elves-workspace/src/workspace/shell/shellModel.ts");
+  const { createSidebarStore, isRecentPriorityPendingState, prepareRecentSidebarView } = await importWorkspaceModule(
+    "apps/elves-workspace/src/stores/sidebarStore.ts",
+  );
+
+  // 1) 方案 B 优先事项更多功能菜单结构、互斥单选与离线/只读/未就绪禁用原因（搬运 priority-sort.test.mjs:806）
+  const activeMenu = shellModel.buildPriorityHeaderMenuItems({
+    showPinned: false,
+    prioritySort: "default",
+    disabled: false,
+  });
+  assert.deepEqual(
+    activeMenu.map(item => [item.group, item.label, item.role, item.selected]),
+    [
+      ["分组显示", "置顶", "menuitemcheckbox", false],
+      ["排序规则", "加入顺序", "menuitemradio", true],
+      ["排序规则", "状态优先", "menuitemradio", false],
+    ],
+  );
+  assert.equal(shellModel.shouldTriggerPrioritySortSwitch("default", "default", false), false, "重复点击已选排序不得触发回调");
+  assert.equal(shellModel.shouldTriggerPrioritySortSwitch("status", "default", false), true);
+  assert.equal(activeMenu[1].icon, "sortOrder");
+  assert.equal(activeMenu[2].icon, "sortStatus");
+
+  const roControls = shellModel.resolvePriorityControlsState({
+    scope: "dev-1",
+    online: true,
+    readOnly: true,
+    clearing: false,
+    sharedPreferencesReady: true,
+  });
+  assert.equal(roControls.menuDisabled, true);
+  assert.match(roControls.menuDisabledReason, /只读模式下不可修改/);
+  const offControls = shellModel.resolvePriorityControlsState({
+    scope: "dev-1",
+    online: false,
+    readOnly: false,
+    clearing: false,
+    sharedPreferencesReady: true,
+  });
+  assert.equal(offControls.menuDisabled, true);
+  assert.match(offControls.menuDisabledReason, /当前离线，暂不可修改/);
+  const unreadyControls = shellModel.resolvePriorityControlsState({
+    scope: "dev-1",
+    online: true,
+    readOnly: false,
+    clearing: false,
+    sharedPreferencesReady: false,
+    sharedPreferencesError: "当前服务不支持共享设置，请更新服务后修改。",
+  });
+  assert.equal(unreadyControls.menuDisabled, true);
+  assert.match(unreadyControls.menuDisabledReason, /当前服务不支持共享设置/);
+
+  // 2) 搜索筛选不破坏完整演进序，刷新冷启动 sharedPreferencesReady=false 不擦除 localStorage（搬运 priority-sort.test.mjs:1035）
+  {
+    const clock = createFakeClock();
+    const storage = memoryStorage();
+    const baseIds = ["t1", "t2", "t3", "t4", "t5", "t6"];
+    const mkThreads = () => [
+      makePriorityThread("t1", { title: "会话1", now: clock.now() }),
+      makePriorityThread("t2", { title: "会话2", now: clock.now(), unread: true }),
+      makePriorityThread("t3", { title: "会话3", now: clock.now(), unread: true }),
+      makePriorityThread("t4", { title: "会话4", now: clock.now(), unread: true }),
+      makePriorityThread("t5", { title: "会话5", now: clock.now() }),
+      makePriorityThread("t6", { title: "会话6", now: clock.now(), waiting: true }),
+    ];
+    const threads = mkThreads();
+    const store1 = createSidebarStore({
+      localStorage: storage,
+      now: clock.now,
+      setTimer: (fn, ms) => clock.setTimeout(fn, ms),
+      clearTimer: id => clock.clearTimeout(id),
+    });
+    store1.getState().syncSharedPreferences({ scope: "dev-cold", epoch: "ep-1", ready: true, sidebar: { prioritySort: "status" } });
+    const evalOrder = (st, list, extra = {}) => {
+      const pendingById = new Map(list.map(item => [item.id, isRecentPriorityPendingState(item)]));
+      return st.getState().evaluatePriorityStatusOrder({ baseIds, pendingById, ...extra }).order;
+    };
+    assert.deepEqual(evalOrder(store1, threads), ["t2", "t3", "t4", "t6", "t1", "t5"]);
+    threads[1].hasUnreadTurn = false;
+    threads[1].priority = { attentionState: "idle", active: false };
+    threads[4].status = { type: "active" };
+    threads[4].priority = { attentionState: "active", active: true };
+    assert.deepEqual(evalOrder(store1, threads), ["t5", "t2", "t3", "t4", "t6", "t1"]);
+    clock.advance(3_000);
+    assert.deepEqual(evalOrder(store1, threads), ["t5", "t3", "t4", "t6", "t2", "t1"]);
+
+    // 搜索仅过滤视图，清空后恢复完整演进序
+    const filtered = prepareRecentSidebarView({
+      groups: [],
+      recentThreads: threads,
+      recentPriorityIds: baseIds,
+      orderedPriorityIds: store1.getState().priorityStatusOrder.order,
+      query: "会话3",
+    });
+    assert.deepEqual(
+      filtered.priorityThreads.map(item => item.id),
+      ["t3"],
+    );
+    const unfiltered = prepareRecentSidebarView({
+      groups: [],
+      recentThreads: threads,
+      recentPriorityIds: baseIds,
+      orderedPriorityIds: store1.getState().priorityStatusOrder.order,
+      query: "",
+    });
+    assert.deepEqual(
+      unfiltered.priorityThreads.map(item => item.id),
+      ["t5", "t3", "t4", "t6", "t2", "t1"],
+    );
+
+    // 冷启动首帧 sharedPreferencesReady=false 回落 default，不得擦除 localStorage
+    const store2 = createSidebarStore({
+      localStorage: storage,
+      now: clock.now,
+      setTimer: (fn, ms) => clock.setTimeout(fn, ms),
+      clearTimer: id => clock.clearTimeout(id),
+    });
+    store2.getState().syncSharedPreferences({ scope: "dev-cold", epoch: "ep-1", ready: false, sidebar: { prioritySort: "default" } });
+    assert.equal(storage.data.size > 0, true, "冷启动未就绪时不得擦除已持久化的状态优先序");
+    // 次帧共享设置就绪且为 status -> 精准恢复演进序
+    store2.getState().syncSharedPreferences({ scope: "dev-cold", epoch: "ep-1", ready: true, sidebar: { prioritySort: "status" } });
+    assert.deepEqual(evalOrder(store2, structuredClone(threads)), ["t5", "t3", "t4", "t6", "t2", "t1"]);
+    store1.getState().dispose();
+    store2.getState().dispose();
+  }
+
+  // 3) 焦点会话保位与切离缓冲：整页侧边归属主会话保位、有草稿 10s、无草稿 4s、离开会话页 4s（搬运 priority-sort.test.mjs:1606）
+  {
+    assert.equal(typeof shellModel.resolvePriorityFocusedThreadId, "function", "必须导出 resolvePriorityFocusedThreadId");
+    assert.equal(
+      shellModel.resolvePriorityFocusedThreadId({
+        activeRoute: "sessions",
+        creating: false,
+        selectedThreadId: "side-of-t2",
+        relatedSessionView: { kind: "side", parentThreadId: "t2", openedFromThreadId: "t2" },
+      }),
+      "t2",
+      "手机/整页进入所属侧边会话时须按所属主会话 ID 继续保位",
+    );
+    assert.equal(
+      shellModel.resolvePriorityFocusedThreadId({
+        activeRoute: "settings",
+        creating: false,
+        selectedThreadId: "t3",
+        relatedSessionView: null,
+      }),
+      null,
+      "离开主会话页切往设置页时聚焦主会话 ID 必须为 null",
+    );
+    assert.equal(
+      shellModel.resolvePriorityFocusedThreadId({
+        activeRoute: "sessions",
+        creating: true,
+        selectedThreadId: "t2",
+        relatedSessionView: null,
+      }),
+      null,
+      "新建会话态聚焦主会话 ID 必须为 null",
+    );
+
+    const clock = createFakeClock();
+    const storage = memoryStorage();
+    const unsentDraftIds = new Set();
+    const baseIds = ["t1", "t2", "t3", "t4", "t5", "t6"];
+    const threads = [
+      makePriorityThread("t1", { title: "会话1", now: clock.now() }),
+      makePriorityThread("t2", { title: "会话2", now: clock.now(), unread: true }),
+      makePriorityThread("t3", { title: "会话3", now: clock.now(), unread: true }),
+      makePriorityThread("t4", { title: "会话4", now: clock.now(), unread: true }),
+      makePriorityThread("t5", { title: "会话5", now: clock.now() }),
+      makePriorityThread("t6", { title: "会话6", now: clock.now(), waiting: true }),
+    ];
+    const store = createSidebarStore({
+      localStorage: storage,
+      now: clock.now,
+      setTimer: (fn, ms) => clock.setTimeout(fn, ms),
+      clearTimer: id => clock.clearTimeout(id),
+    });
+    store.getState().syncSharedPreferences({ scope: "dev-focus", epoch: "ep-1", ready: true, sidebar: { prioritySort: "status" } });
+    let focusInput = { activeRoute: "sessions", creating: false, selectedThreadId: null, relatedSessionView: null };
+    const runEval = () => {
+      const pendingById = new Map(threads.map(item => [item.id, isRecentPriorityPendingState(item)]));
+      return store.getState().evaluatePriorityStatusOrder({
+        baseIds,
+        pendingById,
+        focusedThreadId: shellModel.resolvePriorityFocusedThreadId(focusInput),
+        hasUnsentDraft: id => unsentDraftIds.has(id),
+      });
+    };
+    assert.deepEqual(runEval().order, ["t2", "t3", "t4", "t6", "t1", "t5"]);
+
+    // 点进 t2 并标已读 -> 120s 不掉位，且保护期内锁定“移出分组”
+    focusInput = { activeRoute: "sessions", creating: false, selectedThreadId: "t2", relatedSessionView: null };
+    threads[1].hasUnreadTurn = false;
+    threads[1].priority = { attentionState: "idle", active: false };
+    let evalRes = runEval();
+    clock.advance(120_000);
+    evalRes = runEval();
+    assert.deepEqual(evalRes.order, ["t2", "t3", "t4", "t6", "t1", "t5"], "停留当前会话期间须持续原地保位");
+    const t2Remove = shellModel.resolvePriorityRemoveState({
+      scope: "dev-focus",
+      online: true,
+      readOnly: false,
+      clearing: false,
+      protectedPending: evalRes.protectedIds.has("t2"),
+      clearable: false,
+    });
+    assert.equal(t2Remove.disabled, true);
+    assert.equal(t2Remove.disabledReason, "保护期内暂不可移出分组，下沉后可移出");
+
+    // 切入 t2 所属侧边整页 -> 15s 不触发切离下沉
+    focusInput = {
+      activeRoute: "sessions",
+      creating: false,
+      selectedThreadId: "side-of-t2",
+      relatedSessionView: { kind: "side", parentThreadId: "t2", openedFromThreadId: "t2" },
+    };
+    runEval();
+    clock.advance(15_000);
+    assert.deepEqual(runEval().order, ["t2", "t3", "t4", "t6", "t1", "t5"], "查看所属侧边整页时不得触发主会话下沉");
+
+    // t2 存在未发送草稿切离至新建会话 -> 10s 宽限（9999ms 在原位，10000ms 沉降）
+    unsentDraftIds.add("t2");
+    focusInput = { activeRoute: "sessions", creating: true, selectedThreadId: null, relatedSessionView: null };
+    runEval();
+    clock.advance(9_999);
+    assert.deepEqual(runEval().order, ["t2", "t3", "t4", "t6", "t1", "t5"], "有未发送草稿须保留 10 秒宽限");
+    clock.advance(1);
+    assert.deepEqual(runEval().order, ["t3", "t4", "t6", "t2", "t1", "t5"]);
+
+    // 离开主会话页（切往设置）-> t3 已读空闲后走 4s 缓冲下沉
+    unsentDraftIds.delete("t2");
+    focusInput = { activeRoute: "sessions", creating: false, selectedThreadId: "t3", relatedSessionView: null };
+    threads[2].hasUnreadTurn = false;
+    threads[2].priority = { attentionState: "idle", active: false };
+    runEval();
+    clock.advance(30_000);
+    assert.deepEqual(runEval().order, ["t3", "t4", "t6", "t2", "t1", "t5"]);
+    focusInput = { activeRoute: "settings", creating: false, selectedThreadId: "t3", relatedSessionView: null };
+    runEval();
+    clock.advance(3_999);
+    assert.deepEqual(runEval().order, ["t3", "t4", "t6", "t2", "t1", "t5"]);
+    clock.advance(1);
+    assert.deepEqual(runEval().order, ["t4", "t6", "t3", "t2", "t1", "t5"], "离开主会话页后 4 秒须下沉");
+
+    // 4) 交互防误触：mouse 悬停 / touch 不卡死 / 侧栏弹层展开冻结并在关闭后结算（搬运 priority-sort.test.mjs:1793）
+    // 保持 t6 处于待处理层，让 t4（鼠标悬停）与 t1（重激活后再消除，弹层展开期间）先后越过 t6 沉降
+    store.getState().setPriorityHovering(true, "mouse");
+    threads[3].hasUnreadTurn = false;
+    threads[3].priority = { attentionState: "idle", active: false };
+    runEval();
+    clock.advance(10_000);
+    assert.deepEqual(runEval().order, ["t4", "t6", "t3", "t2", "t1", "t5"], "鼠标悬停优先事项区期间不得在指针下跳行");
+    store.getState().setPriorityHovering(false, "mouse");
+    assert.deepEqual(runEval().order, ["t6", "t4", "t3", "t2", "t1", "t5"], "鼠标移出后应立即结算挂起沉降");
+
+    store.getState().setPriorityHovering(true, "touch");
+    assert.equal(store.getState().priorityDemotionState.hoveringPriorityArea, false, "touch 指针不得锁死悬停守卫");
+
+    threads[0].hasUnreadTurn = true;
+    threads[0].priority = { attentionState: "unread", active: false };
+    assert.deepEqual(runEval().order, ["t1", "t6", "t4", "t3", "t2", "t5"]);
+    store.getState().setSidebarPopupOpen(true);
+    threads[0].hasUnreadTurn = false;
+    threads[0].priority = { attentionState: "idle", active: false };
+    runEval();
+    clock.advance(5_000);
+    assert.deepEqual(runEval().order, ["t1", "t6", "t4", "t3", "t2", "t5"], "侧栏弹层展开期间不得重排");
+    const tickBeforeClose = store.getState().priorityDemotionState.demotionTick;
+    store.getState().setSidebarPopupOpen(false);
+    clock.advance(250);
+    assert.ok(store.getState().priorityDemotionState.demotionTick > tickBeforeClose, "侧栏弹层关闭后须推进 demotionTick 唤醒结算");
+    assert.deepEqual(runEval().order, ["t6", "t1", "t4", "t3", "t2", "t5"], "侧栏弹层关闭后须自动结算已到期沉降项");
+
+    // 核对生产接线：WorkspaceSidebar 不再用 sidebarVisible 截断 focusedThreadId，WorkspaceRootApp 透传 focusedThreadId
+    const sidebarSrc = await readFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/WorkspaceSidebar.tsx"), "utf8");
+    const rootSrc = await readFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+    assert.doesNotMatch(sidebarSrc, /focusedThreadId:\s*sidebarVisible\s*\?\s*selectedThreadId\s*:\s*null/, "不得用 sidebarVisible 误判离开会话页");
+    assert.match(rootSrc, /focusedThreadId\s*:\s*resolvePriorityFocusedThreadId/, "WorkspaceRootApp 必须计算并透传 focusedThreadId");
+    store.getState().dispose();
+  }
+});
+
+test("[LP-0733] 侧栏实例筛选共享设置持久化与旧版单选类型字符串迁移（搬运 03-files-subagents-filters.case.mjs:2975,3840）", async () => {
+  const shellModel = await importWorkspaceModule("apps/elves-workspace/src/workspace/shell/shellModel.ts");
+  const { createSidebarStore, isRecentPriorityPendingState, prepareRecentSidebarView } = await importWorkspaceModule(
+    "apps/elves-workspace/src/stores/sidebarStore.ts",
+  );
+  const { createSidebarController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/sidebarController.ts");
+  const { useSessionStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/sessionStore.ts");
+
+  // 1) 旧版单选类型字符串迁移：优先 legacyDefault 启用实例 -> 同类型首个启用实例 -> 全关时保留该类型默认实例不扩大到其他类型
+  const instances = [
+    { id: "codex:local", backend: "codex", label: "Codex", legacyDefault: true, enabled: true },
+    { id: "claude:wsl:a", backend: "claude", label: "Claude · Ubuntu", legacyDefault: true, enabled: true },
+    { id: "claude:wsl:b", backend: "claude", label: "Claude · Debian", enabled: true },
+  ];
+  assert.deepEqual(shellModel.normalizeInstanceFilter("claude:wsl:b", instances), ["claude:wsl:b"]);
+  assert.deepEqual(shellModel.normalizeInstanceFilter("claude", instances), ["claude:wsl:a"], "旧类型 'claude' 须优先迁到启用的 legacyDefault 实例");
+  const aDisabled = instances.map(i => (i.id === "claude:wsl:a" ? { ...i, enabled: false } : i));
+  assert.deepEqual(shellModel.normalizeInstanceFilter("claude", aDisabled), ["claude:wsl:b"], "默认实例关闭后须迁到同类型首个启用实例");
+  const allClaudeDisabled = instances.map(i => (i.backend === "claude" ? { ...i, enabled: false } : i));
+  const migratedAllClosed = shellModel.normalizeInstanceFilter("claude", allClaudeDisabled);
+  assert.deepEqual(migratedAllClosed, ["claude:wsl:a"], "同类型全部关闭时须保留默认实例筛选，绝不意外回退 all 扩大到其他类型");
+  const tree = shellModel.filterAndFlattenSidebar({
+    groups: [],
+    pinnedThreads: [],
+    recentThreads: [{ id: "cx-1", title: "Codex 会话", instanceId: "codex:local", backend: "codex" }],
+    instances: allClaudeDisabled,
+    instanceFilter: migratedAllClosed,
+  });
+  assert.equal(tree.recentThreads.length, 0, "旧 Claude 类型全关迁移后不得放出 codex:local 会话");
+
+  // 2) 去重、混入 all 以 all 为准、非法项剔除
+  assert.equal(shellModel.normalizeInstanceFilter(["codex:local", "all"], instances), "all");
+  assert.deepEqual(shellModel.normalizeInstanceFilter(["codex:local", "codex:local", "BAD ID!"], instances), ["codex:local"]);
+
+  // 3) 持久化到共享设置：成功重置 recentLimit=40 与 expandedProjectLimits，失败弹错误 Toast 且不写本地状态
+  const savedPatches = [];
+  const notices = [];
+  let failSave = false;
+  const sidebarStore = createSidebarStore();
+  sidebarStore.getState().setScope("dev-filter");
+  sidebarStore.getState().expandRecentLimit(40);
+  sidebarStore.getState().expandProjectLimit("p1", 20, 5);
+  const ctrl = createSidebarController({
+    sidebarStore,
+    sessionStore: useSessionStore,
+    transport: {
+      getDeviceId: () => "dev-filter",
+      getScope: () => "dev-filter",
+      getConnected: () => true,
+      getReadOnly: () => false,
+      request: async () => ({ recent: [], pinnedThreads: [], projects: [] }),
+      action: async () => ({ ok: true }),
+      readReceipt: async () => ({ state: "completed", result: { ok: true } }),
+    },
+    saveSharedSettings: async patch => {
+      if (failSave) throw new Error("共享保存冲突");
+      savedPatches.push(patch);
+    },
+    onNotice: (msg, isError) => notices.push({ msg, isError }),
+  });
+
+  assert.equal(typeof ctrl.setSessionFilter, "function", "sidebarController 必须提供 setSessionFilter");
+  const ok = await ctrl.setSessionFilter(["claude:wsl:a"]);
+  assert.equal(ok, true);
+  assert.deepEqual(savedPatches, [{ sessionFilter: ["claude:wsl:a"] }]);
+  assert.deepEqual(sidebarStore.getState().instanceFilter, ["claude:wsl:a"]);
+  assert.equal(sidebarStore.getState().recentLimit, 40, "切换实例筛选成功后须重置 recentLimit=40");
+  assert.deepEqual(sidebarStore.getState().expandedProjectLimits, {}, "切换实例筛选成功后须清空 expandedProjectLimits");
+
+  failSave = true;
+  const failed = await ctrl.setSessionFilter("all");
+  assert.equal(failed, false);
+  assert.deepEqual(sidebarStore.getState().instanceFilter, ["claude:wsl:a"], "共享设置保存失败时不得覆盖本地筛选态");
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].isError, true);
+  assert.match(notices[0].msg, /共享保存冲突/);
+
+  // 4) 核对 WorkspaceRootApp 透传 instanceFilter 与 onInstanceFilterChange
+  const rootSrc = await readFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(rootSrc, /instanceFilter\s*:/, "WorkspaceRootApp 必须向 WorkspaceSidebar 透传受控 instanceFilter");
+  assert.match(rootSrc, /onInstanceFilterChange\s*:/, "WorkspaceRootApp 必须向 WorkspaceSidebar 透传 onInstanceFilterChange");
+  ctrl.dispose();
+  sidebarStore.getState().dispose();
+});
+
+test("[LP-0732] 侧栏重命名自动命名入口门控、刷新失败提示与授权 scope 校验（对齐 features/sidebar/actions.js:671-773）", async () => {
+  const shellModel = await importWorkspaceModule("apps/elves-workspace/src/workspace/shell/shellModel.ts");
+  const { createSidebarStore, isRecentPriorityPendingState, prepareRecentSidebarView } = await importWorkspaceModule(
+    "apps/elves-workspace/src/stores/sidebarStore.ts",
+  );
+  const { createSidebarController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/sidebarController.ts");
+  const { useSessionStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/sessionStore.ts");
+
+  // 1) 自动命名入口门控：必须同时满足 conversationNamingMessages===true 且 sharedSettings.settings.conversationNaming.enabled===true
+  assert.equal(typeof shellModel.canShowThreadAutoNamingActions, "function", "必须导出 canShowThreadAutoNamingActions");
+  assert.equal(
+    shellModel.canShowThreadAutoNamingActions({
+      capabilities: { conversationNaming: true },
+      sharedSettings: { ready: true, scope: "s1", settings: { conversationNaming: { enabled: true } } },
+      currentScope: "s1",
+    }),
+    false,
+    "缺少 conversationNamingMessages===true 时不得展示自动命名入口",
+  );
+  assert.equal(
+    shellModel.canShowThreadAutoNamingActions({
+      capabilities: { conversationNamingMessages: true },
+      sharedSettings: { ready: true, scope: "s1", settings: { conversationNaming: { enabled: false } } },
+      currentScope: "s1",
+    }),
+    false,
+    "共享设置关闭自动命名时不得展示自动命名入口",
+  );
+  assert.equal(
+    shellModel.canShowThreadAutoNamingActions({
+      capabilities: { conversationNamingMessages: true },
+      sharedSettings: { ready: true, scope: "other-scope", settings: { conversationNaming: { enabled: true } } },
+      currentScope: "s1",
+    }),
+    false,
+    "共享设置 scope 不匹配当前授权时不得展示自动命名入口",
+  );
+  assert.equal(
+    shellModel.canShowThreadAutoNamingActions({
+      capabilities: { conversationNamingMessages: true },
+      sharedSettings: { ready: true, scope: "s1", settings: { conversationNaming: { enabled: true } } },
+      currentScope: "s1",
+    }),
+    true,
+  );
+
+  // 2) 重命名保存后刷新侧栏/顶部标题失败时分别弹错误 Toast；授权切换后静默中止不误报
+  const notices = [];
+  let currentScope = "scope-a";
+  let switchScopeDuringAction = false;
+  let reloadCalls = 0;
+  const sidebarStore = createSidebarStore();
+  sidebarStore.getState().setScope("scope-a");
+  useSessionStore.getState().syncFromCoreState({ selectedThreadId: "th-1" });
+
+  const ctrl = createSidebarController({
+    sidebarStore,
+    sessionStore: useSessionStore,
+    transport: {
+      getDeviceId: () => currentScope,
+      getScope: () => currentScope,
+      getConnected: () => true,
+      getReadOnly: () => false,
+      request: async () => {
+        throw new Error("侧栏接口超时");
+      },
+      action: async () => {
+        if (switchScopeDuringAction) currentScope = "scope-b";
+        return { ok: true };
+      },
+      readReceipt: async () => ({ state: "completed", result: { ok: true } }),
+    },
+    onReloadSelectedThread: async () => {
+      reloadCalls += 1;
+      throw new Error("详情接口超时");
+    },
+    onNotice: (msg, isError) => notices.push({ msg, isError }),
+  });
+
+  const saved = await ctrl.renameThread("th-1", "新标题");
+  assert.equal(saved, true);
+  await new Promise(resolve => setTimeout(resolve, 15));
+  assert.equal(reloadCalls, 1);
+  assert.ok(
+    notices.some(n => n.isError && n.msg.includes("名称已保存，列表刷新失败：") && n.msg.includes("侧栏接口超时")),
+    `列表刷新失败须弹错误 Toast，实际: ${JSON.stringify(notices)}`,
+  );
+  assert.ok(
+    notices.some(n => n.isError && n.msg.includes("名称已保存，顶部标题刷新失败：") && n.msg.includes("详情接口超时")),
+    `顶部标题刷新失败须弹错误 Toast，实际: ${JSON.stringify(notices)}`,
+  );
+
+  // 请求返回后授权已切换 -> 静默返回 false，不弹提示不触发刷新
+  notices.length = 0;
+  reloadCalls = 0;
+  switchScopeDuringAction = true;
+  const staleRename = await ctrl.renameThread("th-1", "切号标题");
+  assert.equal(staleRename, false);
+  await new Promise(resolve => setTimeout(resolve, 15));
+  assert.equal(reloadCalls, 0);
+  assert.equal(notices.length, 0);
+
+  currentScope = "scope-a";
+  const staleAutoName = await ctrl.triggerConversationNaming("th-1", "regenerate");
+  assert.equal(staleAutoName, false);
+  assert.equal(notices.length, 0, "自动命名请求期间授权切换后不得弹成功提示");
+
+  const rootSrc = await readFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(rootSrc, /canShowThreadAutoNamingActions\(/, "WorkspaceRootApp 必须使用 canShowThreadAutoNamingActions");
+  assert.doesNotMatch(
+    rootSrc,
+    /onSubmitRenameThread:\s*async\s*\(thread,\s*title\)\s*=>\s*void\s*\(await sidebar\.renameThread/,
+    "不得吞掉 renameThread 返回值导致误关弹窗",
+  );
+  ctrl.dispose();
+  sidebarStore.getState().dispose();
+});
+
+test("[LP-0338] 侧栏后台任务实时同步与三实例持久化异常/等待状态映射一致（搬运 13-context-menu-live-store.case.mjs:2937）", async () => {
+  const shellModel = await importWorkspaceModule("apps/elves-workspace/src/workspace/shell/shellModel.ts");
+  const { createSidebarStore, isRecentPriorityPendingState, prepareRecentSidebarView } = await importWorkspaceModule(
+    "apps/elves-workspace/src/stores/sidebarStore.ts",
+  );
+  const { createSidebarController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/sidebarController.ts");
+  const { useSessionStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/sessionStore.ts");
+  const { normalizeBackgroundTasks } = await import("../assets/harness/background-tasks.js");
+  const { sessionStatusPresentation } = await import("../assets/harness/session-status.js");
+  const { reconcileThreadReadSnapshot } = await importWorkspaceModule("apps/elves-workspace/src/protocol/conversation/session-model.ts");
+
+  // 1) 独立克隆对象跨最近/项目列表同步；undefined -> [] 不触发重绘，elapsedMs 推进不重绘，1->2/撤旧摘要准确重绘
+  const mkRow = (extra = {}) => ({
+    id: "codex-bg-1",
+    title: "后台命令",
+    cwd: "C:/repo",
+    status: { type: "idle" },
+    hasUnreadTurn: false,
+    updatedAt: Date.now(),
+    ...extra,
+  });
+  const sidebarStore = createSidebarStore();
+  sidebarStore.getState().setScope("dev-bg");
+  useSessionStore.getState().syncFromCoreState({
+    sidebar: {
+      threads: [mkRow()],
+      pinned: [],
+      projects: [{ id: "p1", name: "repo", cwd: "C:/repo", threads: [mkRow()] }],
+      nextCursor: null,
+      hasMore: false,
+    },
+  });
+  const ctrl = createSidebarController({
+    sidebarStore,
+    sessionStore: useSessionStore,
+    transport: {
+      getDeviceId: () => "dev-bg",
+      getScope: () => "dev-bg",
+      getConnected: () => true,
+      getReadOnly: () => false,
+      request: async () => ({ recent: [], pinnedThreads: [], projects: [] }),
+      action: async () => ({ ok: true }),
+      readReceipt: async () => ({ state: "completed", result: { ok: true } }),
+    },
+  });
+
+  assert.equal(typeof ctrl.applyThreadBackgroundTasks, "function", "sidebarController 必须提供 applyThreadBackgroundTasks");
+  const getRecentRow = () => useSessionStore.getState().sidebar.threads.find(t => t.id === "codex-bg-1");
+  const getProjectRow = () => useSessionStore.getState().sidebar.projects[0].threads.find(t => t.id === "codex-bg-1");
+
+  assert.equal(shellModel.resolveSessionStatus(getRecentRow()).state, "idle");
+  assert.equal(ctrl.applyThreadBackgroundTasks("codex-bg-1", []), false, "未预热会话首次 undefined -> [] 不得触发多余侧栏重绘");
+  assert.equal(ctrl.applyThreadBackgroundTasks("codex-bg-1", normalizeBackgroundTasks([{ id: "B", status: "running", elapsedMs: 1000 }])), true);
+  assert.equal(shellModel.resolveSessionStatus(getRecentRow()).icon, "terminal");
+  assert.match(shellModel.resolveSessionStatus(getRecentRow()).ariaLabel, /后台任务运行中 · 1 项/);
+  assert.match(shellModel.resolveSessionStatus(getProjectRow()).ariaLabel, /后台任务运行中 · 1 项/);
+  assert.equal(
+    ctrl.applyThreadBackgroundTasks("codex-bg-1", normalizeBackgroundTasks([{ id: "B", status: "running", elapsedMs: 4000 }])),
+    false,
+    "仅 elapsedMs 变化不应触发侧栏重绘",
+  );
+  assert.equal(
+    ctrl.applyThreadBackgroundTasks(
+      "codex-bg-1",
+      normalizeBackgroundTasks([
+        { id: "B", status: "running", elapsedMs: 4000 },
+        { id: "C", status: "running", elapsedMs: 500 },
+      ]),
+    ),
+    true,
+    "后台任务从 1 项增至 2 项须触发侧栏刷新",
+  );
+  assert.match(shellModel.resolveSessionStatus(getRecentRow()).ariaLabel, /后台任务运行中 · 2 项/);
+  assert.equal(ctrl.applyThreadBackgroundTasks("codex-bg-1", []), true);
+  assert.equal(shellModel.resolveSessionStatus(getRecentRow()).state, "idle");
+
+  // 旧字符串摘要被空明细撤下须返回 true
+  useSessionStore.getState().syncFromCoreState({
+    sidebar: {
+      threads: [mkRow({ backgroundTasks: "1 shell" })],
+      pinned: [],
+      projects: [{ id: "p1", name: "repo", cwd: "C:/repo", threads: [mkRow({ backgroundTasks: "1 shell" })] }],
+      nextCursor: null,
+      hasMore: false,
+    },
+  });
+  assert.equal(ctrl.applyThreadBackgroundTasks("codex-bg-1", []), true);
+
+  // 2) PC 侧栏 error 行悬停 title 同步展示「触发流量限制」，已读后仍保留 warning 红三角
+  const failedRow = {
+    id: "claude-1",
+    backend: "claude",
+    title: "限流会话",
+    cwd: "C:/repo",
+    status: { type: "idle" },
+    hasUnreadTurn: false,
+    lastTurnOutcome: { turnId: "t1", status: "failed", kind: "rateLimit" },
+    priority: { active: false, attentionState: "error", error: true },
+    updatedAt: Date.now(),
+  };
+  const errStatus = shellModel.resolveSessionStatus(failedRow);
+  assert.equal(errStatus.icon, "warning");
+  assert.match(shellModel.buildThreadRowTitleTooltip(failedRow, errStatus, null), /触发流量限制/, "PC 鼠标悬停红三角行须能看见限流文案");
+
+  // 3) normalizeTurnOutcome 与后端 service_history::latest_turn_outcome 口径一致
+  assert.equal(listStateMod.normalizeTurnOutcome({ id: "t1", status: "failed", error: { upstreamStatusCode: "429" } }).kind, "rateLimit");
+  assert.equal(listStateMod.normalizeTurnOutcome({ id: "t2", status: "failed", error: { nativeMessage: "RESOURCE_EXHAUSTED" } }).kind, "rateLimit");
+  assert.equal(
+    listStateMod.normalizeTurnOutcome({ id: "t3", status: "failed", error: { statusCode: 429, message: "insufficient_quota" } }).kind,
+    "failed",
+    "计费余额不足不误判为流量限制",
+  );
+  assert.equal(
+    listStateMod.normalizeTurnOutcome({ id: "t4", status: "failed", error: { statusCode: 429, statusCodeSource: "localFallback", message: "boom" } }).kind,
+    "failed",
+  );
+  const interrupted = listStateMod.normalizeTurnOutcome({
+    id: "t5",
+    status: "interrupted",
+    error: { message: "服务曾重启，请核对上下文后继续；未自动重发消息" },
+  });
+  assert.equal(interrupted.status, "interrupted");
+  assert.equal(interrupted.kind, "interrupted");
+
+  // 4) Antigravity 仅凭 status.activeFlags 时准确区分问答回复与未知等待，shellModel 与 session-status.js 单一真源一致
+  const agyReplyInput = {
+    id: "antigravity-2",
+    status: { type: "waiting", activeFlags: ["waitingOnUserInput"] },
+    requests: [],
+    priority: { attentionState: "waiting" },
+  };
+  const agyReply = sessionStatusPresentation(agyReplyInput);
+  assert.equal(agyReply.state, "reply");
+  assert.equal(agyReply.icon, "chatMore");
+  assert.equal(shellModel.resolveSessionStatus(agyReplyInput).ariaLabel, "等待你的回复");
+
+  const agyUnknownInput = {
+    id: "antigravity-3",
+    status: { type: "waiting", activeFlags: [] },
+    requests: [],
+    priority: { attentionState: "waiting" },
+  };
+  const agyUnknown = sessionStatusPresentation(agyUnknownInput);
+  assert.equal(agyUnknown.state, "waiting");
+  assert.equal(agyUnknown.icon, "chatMore");
+  assert.equal(shellModel.resolveSessionStatus(agyUnknownInput).ariaLabel, "等待你的回复或审批");
+
+  // 5) reconcileThreadReadSnapshot：新快照缺少 backgroundTaskItems 时保护既有任务列表不被抹空
+  const merged = reconcileThreadReadSnapshot(
+    { id: "codex-bg-1", status: { type: "active" } },
+    { id: "codex-bg-1", backgroundTaskItems: [{ id: "B", status: "running" }] },
+  );
+  assert.deepEqual(merged.backgroundTaskItems, [{ id: "B", status: "running" }], "快照未携带 backgroundTaskItems 字段时必须保留本地既有后台任务明细");
+
+  // 6) 核对消除双份状态实现及生产调用接入
+  const shellModelSrc = await readFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/shellModel.ts"), "utf8");
+  const rootSrc = await readFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(shellModelSrc, /session-status\.js/, "shellModel.ts 必须直接委托 assets/harness/session-status.js 单一真源");
+  assert.doesNotMatch(shellModelSrc, /function resolveWaitingFlags\(/, "shellModel.ts 不得保留与 session-status.js 重复的 resolveWaitingFlags");
+  assert.match(rootSrc, /applyThreadBackgroundTasks\(/, "WorkspaceRootApp 必须接入 sidebar.applyThreadBackgroundTasks");
+  ctrl.dispose();
+  sidebarStore.getState().dispose();
+});

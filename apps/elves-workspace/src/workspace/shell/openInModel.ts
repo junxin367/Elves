@@ -1,3 +1,4 @@
+import { buildWorkspaceTargetMenuDescriptors } from "../../../../../assets/harness/core/object-capabilities.js";
 import { formatDurationMs, nativePngIconData } from "../../../../../assets/harness/format.js";
 
 // ============================================================================
@@ -11,16 +12,20 @@ import { formatDurationMs, nativePngIconData } from "../../../../../assets/harne
 export interface OpenInTargetSpec {
   readonly id: string;
   readonly label: string;
-  readonly fallbackKind: "explorer" | "editor" | "terminal" | "wsl" | "codex" | "claude" | "antigravity";
+  readonly fallbackKind: "explorer" | "editor" | "terminal" | "wsl" | "codex" | "claude" | "antigravity" | "defaultApp";
   readonly isInstanceCli?: boolean;
   readonly backend?: "codex" | "claude" | "antigravity";
   readonly wslOnly?: boolean;
+  readonly fileOnly?: boolean;
 }
 
 export const OPEN_IN_TARGET_SPECS: readonly OpenInTargetSpec[] = [
   { id: "fileManager", label: "File Explorer", fallbackKind: "explorer" },
   { id: "explorer", label: "File Explorer", fallbackKind: "explorer" },
   { id: "vscode", label: "VS Code", fallbackKind: "editor" },
+  // 按 6072e9be6 恢复（LP-0335）：旧位置 assets/harness/features/session/open-in.js:56-57,178-183；
+  // Default app 只属于正文文件的打开方式，排在 VS Code 之后。
+  { id: "defaultApp", label: "Default app", fallbackKind: "defaultApp", fileOnly: true },
   { id: "visualStudio", label: "Visual Studio", fallbackKind: "editor" },
   { id: "intellij", label: "IntelliJ IDEA", fallbackKind: "editor" },
   { id: "sublimeText", label: "Sublime Text", fallbackKind: "editor" },
@@ -190,19 +195,25 @@ export function filterOpenInTargetsForInstance(
     backend?: string | null;
     instanceId?: string | null;
     wslDistribution?: string | null;
+    isFile?: boolean;
+    path?: string | null;
   },
 ): OpenInTargetItem[] {
   // 用户要求实例相关 Open in 入口按实际执行实例严格区分：WSL 实例同时开放纯 WSL 系统入口（wsl）与对应实例 CLI 入口；
   // 本机实例只开放对应实例 CLI 入口，不能按 cwd 路径格式推断。
+  // 按 6072e9be6 恢复（LP-0335）：旧位置 assets/harness/features/session/open-in.js:178-184；
+  // Default app 只属于正文文件的打开方式；非文件工作区上下文过滤掉 defaultApp。
+  const isFileContext = Boolean(options.isFile || (typeof options.path === "string" && options.path.trim()));
   const isWsl = isWslExecutionInstance(options.instanceId, options.wslDistribution);
   const resolvedBackend = resolveOpenInInstanceBackend(options.backend, options.instanceId);
   const allowedCliId =
     resolvedBackend === "claude" ? "claudeCli" : resolvedBackend === "antigravity" ? "antigravityCli" : resolvedBackend === "codex" ? "codexCli" : "";
 
   return targets.filter(item => {
-    if (item.target === "wsl") return isWsl;
+    if (item.target === "defaultApp") return isFileContext;
+    if (item.target === "wsl") return !isFileContext && isWsl;
     if (OPEN_IN_INSTANCE_CLI_IDS.has(item.target)) {
-      return Boolean(allowedCliId && item.target === allowedCliId);
+      return !isFileContext && Boolean(allowedCliId && item.target === allowedCliId);
     }
     return true;
   });
@@ -353,6 +364,7 @@ export interface OpenInCacheEntry {
 export interface OpenInTargetsCache {
   peek(key: string, now?: number): OpenInCacheEntry | null;
   set(key: string, entry: Omit<OpenInCacheEntry, "at">, now?: number): OpenInCacheEntry;
+  delete(key: string): void;
   getOrFetch(
     key: string,
     fetcher: (signal?: AbortSignal) => Promise<Omit<OpenInCacheEntry, "at">>,
@@ -384,6 +396,10 @@ export function createOpenInTargetsCache(ttlMs = OPEN_IN_SUBMENU_CACHE_TTL_MS): 
       entries.set(key, record);
       return record;
     },
+    delete(key) {
+      entries.delete(key);
+      inFlight.delete(key);
+    },
     async getOrFetch(key, fetcher, options = {}) {
       const now = options.now ?? Date.now();
       if (!options.forceRefresh) {
@@ -396,13 +412,23 @@ export function createOpenInTargetsCache(ttlMs = OPEN_IN_SUBMENU_CACHE_TTL_MS): 
       }
       const runEpoch = epoch;
       const promise = Promise.resolve(fetcher(options.signal))
-        .then(result => {
-          const saved: OpenInCacheEntry = { ...result, at: Date.now() };
-          if (epoch === runEpoch) {
-            entries.set(key, saved);
-          }
-          return saved;
-        })
+        .then(
+          result => {
+            const saved: OpenInCacheEntry = { ...result, at: Date.now() };
+            if (epoch === runEpoch) {
+              entries.set(key, saved);
+            }
+            return saved;
+          },
+          error => {
+            // 按 6072e9be6 恢复（LP-0334）：旧位置 assets/harness/features/session/open-in.js:772-775；
+            // 拉取或强制复核失败（非 AbortError）时立即清除旧缓存，避免残留已失效目标。
+            if (!(error instanceof Error && error.name === "AbortError")) {
+              entries.delete(key);
+            }
+            throw error;
+          },
+        )
         .finally(() => {
           const cur = inFlight.get(key);
           if (cur && cur.promise === promise) {
@@ -443,6 +469,14 @@ export interface LocalFileContextCapabilityInput {
   canQuote?: boolean;
   hasAbsolutePath: boolean;
   hasRelativePath: boolean;
+  /** 可选目标路径/类型/变更态/体积/探活结果；提供时直接委托 core/object-capabilities.js 推导真实能力。 */
+  path?: string;
+  kind?: "file" | "directory" | "change";
+  status?: string;
+  size?: number | null;
+  readOnly?: boolean;
+  outsideWorkspace?: boolean;
+  capabilities?: Record<string, unknown> | null;
   /** 渲染或缓存恢复时须绑定原授权/会话身份，不得借用当前会话身份。 */
   scopeMatchesCurrent?: boolean;
 }
@@ -507,56 +541,110 @@ export function resolveLocalFileContextActions(input: LocalFileContextCapability
   // 用户要求（UI-005）：会话正文文件链接与侧栏文件/变更共用同一右键菜单构造入口，按真实文件能力与场景隐藏不适用项，保持固定顺序；
   // 目录链接禁止误放行「打开文件」或独立文件预览窗口；浏览器打开沿用 Android 内置/其他端系统默认浏览器，复制均不附加行号，旧会话/授权的操作不得借用当前身份。
   // 用户拍板（2026-12-08）：正文文件链接右键「引用此文件/目录到输入框」改为直接向编辑框光标处插入行内 `@path` 芯片，不再塞入顶部引用胶囊栏，保持与侧栏文件树/变更列表右键一致。
-  const openActions: LocalFileContextActionDescriptor[] = [];
+  // 按 6072e9be6 恢复（LP-0414）：旧位置 assets/harness/core/object-capabilities.js:649-860；
+  // 唯一委托 core/object-capabilities.js::buildWorkspaceTargetMenuDescriptors 推导文件/目录/变更动作与裁剪规则，
+  // 避免在 openInModel.ts 另写一套独立能力规则导致漏掉格式白名单、Android 4 MiB、PDF 32 MiB 与只读/工作区外限制。
+  const targetKind = input.kind ?? (input.isDirectory ? "directory" : "file");
+  const hasRealProbeInput = Boolean(input.path || input.capabilities || input.kind === "change" || typeof input.size === "number");
+  const syntheticCapabilities = hasRealProbeInput
+    ? (input.capabilities ?? undefined)
+    : {
+        exists: true,
+        kind: input.isDirectory ? "directory" : "file",
+        outsideWorkspace: input.outsideWorkspace === true,
+        workspaceRelativePath: input.hasRelativePath ? "file" : "",
+        canPreview: !input.isDirectory && input.canOpenFile,
+        canOpenBrowserDesktop: !input.isDirectory && input.canOpenBrowser,
+        canOpenBrowserAndroid: !input.isDirectory && input.canOpenBrowser,
+        canReveal: input.isDesktopClient && input.workspaceOpenIn,
+        canOpenIn: input.isDesktopClient && input.workspaceOpenIn,
+        openInCategory: input.isDesktopClient && input.workspaceOpenIn ? "text" : "none",
+      };
+  const showIndependentWindow = canShowOpenInSeparateWindow({
+    isDesktopClient: input.isDesktopClient,
+    isWideDesktop: input.isWideDesktop,
+    workspaceOpenIn: input.workspaceOpenIn,
+    isDirectory: input.isDirectory,
+  });
+  const descriptors = buildWorkspaceTargetMenuDescriptors(
+    {
+      path: input.path || (input.hasRelativePath ? "file" : input.hasAbsolutePath ? "/file" : ""),
+      fullPath: input.hasAbsolutePath ? input.path || "/file" : "",
+      relativePath: input.hasRelativePath ? input.path || "file" : "",
+      kind: targetKind,
+      status: input.status ?? "",
+      size: typeof input.size === "number" ? input.size : null,
+      outsideWorkspace: input.outsideWorkspace === true,
+      capabilities: syntheticCapabilities,
+    },
+    {
+      valid: true,
+      readOnly: input.readOnly === true,
+      android: input.isAndroid,
+      isDesktop: input.isDesktopClient && !input.isAndroid,
+      isRemote: !input.isDesktopClient && !input.isAndroid,
+      canOpenFile: !input.isDirectory && input.canOpenFile,
+      showIndependentWindow,
+      canOpenIndependentWindow: !input.isDirectory && input.canOpenWindow && showIndependentWindow,
+      canOpenBrowser: !input.isDirectory && input.canOpenBrowser,
+      supportsOpenIn: input.isDesktopClient && input.workspaceOpenIn,
+      supportsRevealInExplorer: input.isDesktopClient && input.workspaceOpenIn,
+      canQuote: Boolean(input.canQuote),
+    },
+    {
+      onOpenFile: () => {},
+      onOpenIndependentWindow: () => {},
+      onOpenBrowser: () => {},
+      onRevealInExplorer: () => {},
+      onOpenInExternal: () => {},
+      onQuote: () => {},
+      onCopyPath: () => {},
+      onCopyRelativePath: () => {},
+    },
+  );
 
-  if (!input.isDirectory && input.canOpenFile) {
-    openActions.push({ id: "open-file", label: "打开文件", section: "open" });
+  const actions: LocalFileContextActionDescriptor[] = [];
+  let showSeparatorBeforeCopy = false;
+  for (const desc of descriptors) {
+    switch (desc.value) {
+      case "openFile":
+        actions.push({ id: "open-file", label: desc.label, section: "open" });
+        break;
+      case "openPreviewWindow":
+        actions.push({ id: "open-window", label: desc.label, section: "open" });
+        break;
+      case "openBrowser":
+        actions.push({
+          id: "open-browser",
+          label: desc.label,
+          section: "open",
+          browserTarget: resolveBrowserOpenStrategy(input.isAndroid),
+        });
+        break;
+      case "revealFile":
+        actions.push({ id: "open-explorer", label: desc.label, section: "open" });
+        break;
+      case "openIn":
+        actions.push({ id: "open-with", label: desc.label, section: "open" });
+        break;
+      case "quoteFile":
+        actions.push({
+          id: "quote-file",
+          label: desc.label,
+          section: "quote",
+          quoteInsertionMode: "inline-mention",
+        });
+        break;
+      case "copyPath":
+        if (desc.separatorBefore === true) showSeparatorBeforeCopy = true;
+        actions.push({ id: "copy-path", label: desc.label, section: "copy" });
+        break;
+      case "copyRelativePath":
+        if (desc.separatorBefore === true) showSeparatorBeforeCopy = true;
+        actions.push({ id: "copy-relative-path", label: desc.label, section: "copy" });
+        break;
+    }
   }
-  if (
-    !input.isDirectory &&
-    input.canOpenWindow &&
-    canShowOpenInSeparateWindow({
-      isDesktopClient: input.isDesktopClient,
-      isWideDesktop: input.isWideDesktop,
-      workspaceOpenIn: input.workspaceOpenIn,
-      isDirectory: input.isDirectory,
-    })
-  ) {
-    openActions.push({ id: "open-window", label: "独立窗口打开", section: "open" });
-  }
-  if (!input.isDirectory && input.canOpenBrowser) {
-    openActions.push({
-      id: "open-browser",
-      label: "浏览器打开",
-      section: "open",
-      browserTarget: resolveBrowserOpenStrategy(input.isAndroid),
-    });
-  }
-  if (input.isDesktopClient && input.workspaceOpenIn) {
-    openActions.push({ id: "open-explorer", label: "在 File Explorer 打开", section: "open" });
-    openActions.push({ id: "open-with", label: "打开方式", section: "open" });
-  }
-
-  const quoteActions: LocalFileContextActionDescriptor[] = [];
-  if (input.canQuote) {
-    quoteActions.push({
-      id: "quote-file",
-      label: input.isDirectory ? "引用此目录到输入框" : "引用此文件到输入框",
-      section: "quote",
-      quoteInsertionMode: "inline-mention",
-    });
-  }
-
-  const copyActions: LocalFileContextActionDescriptor[] = [];
-  if (input.hasAbsolutePath) {
-    copyActions.push({ id: "copy-path", label: "复制路径", section: "copy" });
-  }
-  if (input.hasRelativePath) {
-    copyActions.push({ id: "copy-relative-path", label: "复制相对路径", section: "copy" });
-  }
-
-  const actions = [...openActions, ...quoteActions, ...copyActions];
-  const showSeparatorBeforeCopy = (openActions.length > 0 || quoteActions.length > 0) && copyActions.length > 0;
   return { actions, showSeparatorBeforeCopy };
 }
 

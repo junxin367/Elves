@@ -221,6 +221,65 @@ function reconcileReadingAnchor(
   return { nextAnchor, writtenScrollTop: scrollEl.scrollTop };
 }
 
+function detectNewlyMeasuredRows(entries: readonly ResizeObserverEntry[], measuredRows: WeakSet<Element>): boolean {
+  let hasNewlyMeasuredRows = false;
+  for (let i = 0; i < entries.length; i += 1) {
+    const target = entries[i]?.target;
+    if (!target || !(target instanceof HTMLElement)) continue;
+    if (typeof target.hasAttribute === "function" && target.hasAttribute("data-index") && !measuredRows.has(target)) {
+      hasNewlyMeasuredRows = true;
+      measuredRows.add(target);
+    }
+  }
+  return hasNewlyMeasuredRows;
+}
+
+function syncObservedElement(ro: ResizeObserver | null, prev: HTMLElement | null, next: HTMLElement | null): HTMLElement | null {
+  let current = prev;
+  if (current && current !== next) {
+    ro?.unobserve(current);
+    current = null;
+  }
+  if (next && ro && current !== next) {
+    ro.observe(next);
+    current = next;
+  }
+  return current;
+}
+
+function applyPostResizeAnchorAlignment(params: {
+  readonly mode: TranscriptAnchorMode;
+  readonly scrollEl: HTMLElement;
+  readonly listEl: HTMLElement | null;
+  readonly controller: ScrollAnchorController;
+  readonly motionAnchor: CenterReadingAnchor | null;
+  readonly readingAnchor: ReadingRowAnchor | null;
+}): { readonly nextReadingAnchor: ReadingRowAnchor | null; readonly writtenScrollTop: number | null } {
+  const { mode, scrollEl, listEl, controller, motionAnchor, readingAnchor } = params;
+  // W1：在 ResizeObserver 回调内同步修正 scrollTop（排版之后、绘制之前）
+  if (mode === "motion") {
+    if (motionAnchor) {
+      alignCenterReadingAnchor(scrollEl, motionAnchor, controller);
+      return { nextReadingAnchor: readingAnchor, writtenScrollTop: scrollEl.scrollTop };
+    }
+    return { nextReadingAnchor: readingAnchor, writtenScrollTop: null };
+  }
+
+  if (mode === "follow") {
+    const targetTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+    if (writeControlledScrollTop(scrollEl, controller, targetTop)) {
+      return { nextReadingAnchor: readingAnchor, writtenScrollTop: scrollEl.scrollTop };
+    }
+    return { nextReadingAnchor: readingAnchor, writtenScrollTop: null };
+  }
+
+  if (listEl) {
+    const aligned = reconcileReadingAnchor(scrollEl, listEl, controller, readingAnchor);
+    return { nextReadingAnchor: aligned.nextAnchor, writtenScrollTop: aligned.writtenScrollTop };
+  }
+  return { nextReadingAnchor: readingAnchor, writtenScrollTop: null };
+}
+
 export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutorOptions): TranscriptAnchorExecutor {
   const { controller, getScrollEl, getListEl, getRuntimeContext, onWidthChanged } = options;
   const applyShrinkBuffer = options.onApplyShrinkBuffer ?? defaultApplyShrinkBufferCssVar;
@@ -276,15 +335,7 @@ export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutor
     const listEl = getListEl();
     if (!scrollEl || !scrollEl.isConnected) return;
 
-    let hasNewlyMeasuredRows = false;
-    for (let i = 0; i < entries.length; i += 1) {
-      const target = entries[i]?.target;
-      if (!target || !(target instanceof HTMLElement)) continue;
-      if (typeof target.hasAttribute === "function" && target.hasAttribute("data-index") && !measuredRows.has(target)) {
-        hasNewlyMeasuredRows = true;
-        measuredRows.add(target);
-      }
-    }
+    const hasNewlyMeasuredRows = detectNewlyMeasuredRows(entries, measuredRows);
 
     const { itemCount, isStreamingOrRunning } = getRuntimeContext();
     const containerWidth = scrollEl.clientWidth;
@@ -315,30 +366,17 @@ export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutor
 
     settleShrinkBufferByPolicy(scrollEl, controller, policy, beforeHeight, afterHeight, applyShrinkBuffer);
 
-    // W1：在 ResizeObserver 回调内同步修正 scrollTop（排版之后、绘制之前）
-    const mode = getMode();
-    if (mode === "motion") {
-      if (motionAnchor) {
-        alignCenterReadingAnchor(scrollEl, motionAnchor, controller);
-        lastProgrammaticScrollTop = scrollEl.scrollTop;
-      }
-      return;
-    }
-
-    if (mode === "follow") {
-      const targetTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
-      if (writeControlledScrollTop(scrollEl, controller, targetTop)) {
-        lastProgrammaticScrollTop = scrollEl.scrollTop;
-      }
-      return;
-    }
-
-    if (listEl) {
-      const aligned = reconcileReadingAnchor(scrollEl, listEl, controller, readingAnchor);
-      readingAnchor = aligned.nextAnchor;
-      if (aligned.writtenScrollTop !== null) {
-        lastProgrammaticScrollTop = aligned.writtenScrollTop;
-      }
+    const aligned = applyPostResizeAnchorAlignment({
+      mode: getMode(),
+      scrollEl,
+      listEl,
+      controller,
+      motionAnchor,
+      readingAnchor,
+    });
+    readingAnchor = aligned.nextReadingAnchor;
+    if (aligned.writtenScrollTop !== null) {
+      lastProgrammaticScrollTop = aligned.writtenScrollTop;
     }
   };
 
@@ -358,41 +396,18 @@ export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutor
 
     const topSpacerEl = listEl?.querySelector<HTMLElement>(':scope > [data-role="transcript-spacer"][data-edge="top"]') ?? null;
 
-    if (observedScrollEl && observedScrollEl !== scrollEl) {
-      ro?.unobserve(observedScrollEl);
-      observedScrollEl = null;
-    }
-    if (observedListEl && observedListEl !== listEl) {
-      ro?.unobserve(observedListEl);
-      observedListEl = null;
-    }
-    if (observedTopSpacerEl && observedTopSpacerEl !== topSpacerEl) {
-      ro?.unobserve(observedTopSpacerEl);
-      observedTopSpacerEl = null;
-    }
-
     if (scrollEl) {
       if (scrollEl.clientWidth > 0) prevContainerWidth = scrollEl.clientWidth;
       const { itemCount } = getRuntimeContext();
       prevRealContentHeight = readRealContentHeight(scrollEl, controller.getState().shrinkBufferPx, itemCount);
-      if (ro && observedScrollEl !== scrollEl) {
-        ro.observe(scrollEl);
-        observedScrollEl = scrollEl;
-      }
+    }
+    if (listEl && listEl.clientWidth > 0) {
+      prevListWidth = listEl.clientWidth;
     }
 
-    if (listEl) {
-      if (listEl.clientWidth > 0) prevListWidth = listEl.clientWidth;
-      if (ro && observedListEl !== listEl) {
-        ro.observe(listEl);
-        observedListEl = listEl;
-      }
-    }
-
-    if (topSpacerEl && ro && observedTopSpacerEl !== topSpacerEl) {
-      ro.observe(topSpacerEl);
-      observedTopSpacerEl = topSpacerEl;
-    }
+    observedScrollEl = syncObservedElement(ro, observedScrollEl, scrollEl);
+    observedListEl = syncObservedElement(ro, observedListEl, listEl);
+    observedTopSpacerEl = syncObservedElement(ro, observedTopSpacerEl, topSpacerEl);
 
     for (const rowEl of observedRows) {
       if (rowEl.isConnected) {

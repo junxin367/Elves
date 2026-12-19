@@ -1,5 +1,14 @@
-import { COMPACT_CONTEXT_MENU_MIN_WIDTH, ContextMenu, type ContextMenuItem, type ContextMenuPoint, Icon, copyText as copyClipboardText } from "@elves/ui";
+import {
+  COMPACT_CONTEXT_MENU_MIN_WIDTH,
+  ContextMenu,
+  type ContextMenuItem,
+  type ContextMenuPoint,
+  Icon,
+  type IconName,
+  copyText as copyClipboardText,
+} from "@elves/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { buildWorkspaceTargetMenuDescriptors } from "../../../../../assets/harness/core/object-capabilities.js";
 import { OPEN_IN_SUBMENU_WIDTH } from "../shell/openInModel";
 import { renderOpenInTargetIcon } from "../shell/WorkspaceHeaderControls";
 import { isHtmlFilePath, normalizeReaderPath } from "./readerModels";
@@ -14,6 +23,12 @@ import type { OpenInAppTarget, ReaderFileContextTarget } from "./readerTypes";
  */
 
 const HOVER_PREFETCH_DELAY_MS = 60;
+
+// 用户要求仅 Elves 本机桌面客户端宽屏（>760px）显示“独立窗口打开”；远程 PC、手机、PWA 与 Android 均不展示此项。（LP-0608 按 6072e9be6 恢复）
+function isWideDesktopViewport(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return true;
+  return window.matchMedia("(min-width: 761px)").matches;
+}
 
 export interface OpenInAppsCacheEntry {
   readonly status: "idle" | "loading" | "ready" | "error";
@@ -158,46 +173,237 @@ function renderAppIcon(app: OpenInAppTarget) {
   return renderOpenInTargetIcon(app, "size-[1em]");
 }
 
-export interface ReaderFileContextMenuProps {
-  readonly open: boolean;
-  readonly anchorPoint: ContextMenuPoint | null;
+// 按 6072e9be6 恢复（LP-0731 / LP-0167）：旧位置 assets/harness/features/sidebar/actions.js:540；
+// 文件树与变更列表右键菜单无障碍标签按目标相对路径生成「<相对路径> 文件操作」。
+export function buildReaderFileContextMenuAriaLabel(target: ReaderFileContextTarget | null | undefined): string {
+  if (!target) return "工作区文件操作菜单";
+  const normalizedRel = normalizeReaderPath(target.path);
+  const displayRel = target.repository ? `${normalizeReaderPath(target.repository)}/${normalizedRel}` : normalizedRel;
+  return displayRel ? `${displayRel} 文件操作` : "工作区文件操作菜单";
+}
+
+interface ReaderFileContextMenuSharedOptions {
   readonly target: ReaderFileContextTarget | null;
-  readonly onOpenChange: (open: boolean) => void;
   readonly isDesktopClient?: boolean;
   readonly isAndroidContainer?: boolean;
+  /** 按 6072e9be6 恢复（LP-0167）：显式标明本机桌面原生窗口桥是否就绪；false 时隐藏独立窗口与宿主本地打开项。 */
+  readonly hasNativePreviewBridge?: boolean;
   readonly allowHtmlPreview?: boolean;
+  readonly readOnly?: boolean;
+  readonly canOpenBrowser?: boolean;
+  readonly targetSize?: number | null;
+  readonly targetCapabilities?: Record<string, unknown> | null;
+  readonly outsideWorkspace?: boolean;
+  readonly supportsDelete?: boolean;
   /** 静态或动态预热的本机外部应用/IDE/终端列表 */
   readonly openInApps?: ReadonlyArray<OpenInAppTarget>;
   readonly openInAppsEntry?: OpenInAppsCacheEntry | null;
   readonly resolveAbsolutePath?: (target: ReaderFileContextTarget) => string | null;
   readonly onOpenInRightTab?: (target: ReaderFileContextTarget) => void;
+  readonly onOpenChangeTarget?: (target: ReaderFileContextTarget) => void;
   readonly onOpenHtmlPreview?: (target: ReaderFileContextTarget) => void;
+  readonly onOpenBrowser?: (target: ReaderFileContextTarget) => void;
   readonly onOpenIndependentWindow?: (target: ReaderFileContextTarget) => void;
   readonly onOpenInApp?: (target: ReaderFileContextTarget, app: OpenInAppTarget) => void;
   readonly onRevealInFolder?: (target: ReaderFileContextTarget) => void;
   readonly onQuoteTarget?: (target: ReaderFileContextTarget) => void;
+  readonly onDeleteTarget?: (target: ReaderFileContextTarget) => void;
+}
+
+export interface ReaderFileContextMenuProps extends ReaderFileContextMenuSharedOptions {
+  readonly open: boolean;
+  readonly anchorPoint: ContextMenuPoint | null;
+  readonly onOpenChange: (open: boolean) => void;
   readonly onCopyText?: (text: string) => void;
 }
 
-export function ReaderFileContextMenu({
-  open,
-  anchorPoint,
+export interface BuildReaderFileContextMenuItemsParams extends ReaderFileContextMenuSharedOptions {
+  readonly copyText: (value: string) => void;
+}
+
+function createDescriptorMenuItem(
+  desc: { readonly label: string; readonly separatorBefore?: boolean; readonly action?: () => void },
+  id: string,
+  iconName: IconName,
+  options?: { readonly danger?: boolean; readonly includeSeparator?: boolean },
+): ContextMenuItem {
+  return {
+    id,
+    label: desc.label,
+    icon: <Icon name={iconName} size={14} />,
+    ...(options?.danger ? { danger: true } : {}),
+    ...(options?.includeSeparator && desc.separatorBefore === true ? { separatorBefore: true } : {}),
+    onSelect: () => desc.action?.(),
+  };
+}
+
+// 用户要求（UI-005）：不适用当前文件或场景的菜单项直接隐藏（不置灰占位），复制区上方无打开项时不渲染悬空分隔线。（LP-0186 / LP-0411 / LP-0414 按 6072e9be6 恢复）
+// 按 6072e9be6 恢复（LP-0411 / LP-0414）：旧位置 assets/harness/core/object-capabilities.js:649-1015；
+// 文件树与变更列表右键菜单唯一委托 core/object-capabilities.js::buildWorkspaceTargetMenuDescriptors，直接消费 desc.label 标准文案与分隔线，
+// 覆盖格式白名单、变更删除态（status="D"）、只读远程、工作区外、Android >4MiB、PDF >32MiB 与位图/Office >64MiB。
+export function buildReaderFileContextMenuItems({
   target,
-  onOpenChange,
   isDesktopClient = false,
   isAndroidContainer = false,
-  allowHtmlPreview = true,
+  hasNativePreviewBridge,
+  // 按 6072e9be6 恢复（LP-0347）：旧位置 assets/harness/session-files.js:1191，默认关闭 HTML 隔离预览。
+  allowHtmlPreview = false,
+  readOnly = false,
+  canOpenBrowser = true,
+  targetSize = null,
+  targetCapabilities = null,
+  outsideWorkspace = false,
+  supportsDelete = false,
   openInApps,
   openInAppsEntry,
   resolveAbsolutePath,
   onOpenInRightTab,
+  onOpenChangeTarget,
   onOpenHtmlPreview,
+  onOpenBrowser,
   onOpenIndependentWindow,
   onOpenInApp,
   onRevealInFolder,
   onQuoteTarget,
-  onCopyText,
-}: ReaderFileContextMenuProps) {
+  onDeleteTarget,
+  copyText,
+}: BuildReaderFileContextMenuItemsParams): ReadonlyArray<ContextMenuItem> {
+  if (!target) return [];
+  const normalizedRel = normalizeReaderPath(target.path);
+  const displayRel = target.repository ? `${normalizeReaderPath(target.repository)}/${normalizedRel}` : normalizedRel;
+  const absolutePath = (target.absolutePath ?? resolveAbsolutePath?.(target) ?? "").trim();
+  const isDir = target.kind === "directory";
+  // 按 6072e9be6 恢复（LP-0167）：旧位置 scripts/harness-ui-state/03-files-subagents-filters.case.mjs:1274-1375；
+  // 仅本机桌面端且具备原生桥接（未显式声明 hasNativePreviewBridge=false）时开放独立窗口与本机宿主项。
+  const allowDesktopHostActions = isDesktopClient && !isAndroidContainer && hasNativePreviewBridge !== false;
+  const extTarget = target as ReaderFileContextTarget & {
+    readonly size?: number | null;
+    readonly capabilities?: Record<string, unknown> | null;
+    readonly outsideWorkspace?: boolean;
+  };
+  const resolvedSize = typeof targetSize === "number" ? targetSize : typeof extTarget.size === "number" ? extTarget.size : null;
+  const resolvedCaps = targetCapabilities ?? extTarget.capabilities ?? null;
+  const resolvedOutsideWorkspace = outsideWorkspace || extTarget.outsideWorkspace === true;
+
+  let openInSubmenuItems: ContextMenuItem[] | null = null;
+  if (!isDir && allowDesktopHostActions && onOpenInApp) {
+    const resolvedTargets = openInAppsEntry?.status === "ready" ? openInAppsEntry.targets : (openInApps ?? []);
+    if (openInAppsEntry?.status === "loading" && resolvedTargets.length === 0) {
+      openInSubmenuItems = [{ id: "open-in-loading", label: "正在检测本地应用…", disabled: true }];
+    } else if (openInAppsEntry?.status === "error" && resolvedTargets.length === 0) {
+      openInSubmenuItems = [{ id: "open-in-error", label: openInAppsEntry.errorMessage || "应用列表加载失败", disabled: true }];
+    } else if (resolvedTargets.length === 0) {
+      openInSubmenuItems = [{ id: "open-in-empty", label: "未检测到可用应用", disabled: true }];
+    } else {
+      openInSubmenuItems = resolvedTargets.map(app => ({
+        id: `open-in-app-${app.target}`,
+        label: app.label,
+        icon: renderAppIcon(app),
+        onSelect: () => onOpenInApp(target, app),
+      }));
+    }
+  }
+
+  const descriptors = buildWorkspaceTargetMenuDescriptors(
+    {
+      path: normalizedRel,
+      fullPath: absolutePath,
+      relativePath: displayRel && displayRel !== absolutePath ? displayRel : absolutePath ? "" : displayRel,
+      kind: target.kind,
+      status: target.status ?? target.changeEntry?.status ?? "",
+      size: resolvedSize,
+      outsideWorkspace: resolvedOutsideWorkspace,
+      capabilities: (resolvedCaps ?? undefined) as Record<string, unknown> | undefined,
+    },
+    {
+      valid: true,
+      readOnly,
+      android: isAndroidContainer,
+      isDesktop: allowDesktopHostActions,
+      isRemote: !isDesktopClient && !isAndroidContainer,
+      canOpenFile: !isDir && Boolean(onOpenInRightTab),
+      canOpenChange: target.kind === "change" && Boolean(onOpenChangeTarget || onOpenInRightTab),
+      // 按 6072e9be6 恢复（LP-0608）：旧位置 assets/harness/features/local-files.js:173-177；窄屏（<=760px）不展示独立窗口入口。
+      showIndependentWindow: !isDir && allowDesktopHostActions && isWideDesktopViewport() && Boolean(onOpenIndependentWindow),
+      canOpenIndependentWindow: !isDir && allowDesktopHostActions && isWideDesktopViewport() && Boolean(onOpenIndependentWindow),
+      canOpenBrowser: Boolean(onOpenBrowser) && canOpenBrowser,
+      supportsOpenIn: Boolean(openInSubmenuItems),
+      supportsRevealInExplorer: allowDesktopHostActions && Boolean(onRevealInFolder),
+      supportsDelete: supportsDelete && Boolean(onDeleteTarget),
+      canQuote: !readOnly && Boolean(onQuoteTarget),
+    },
+    {
+      onOpenFile: !isDir && onOpenInRightTab && !(target.kind === "change" && onOpenChangeTarget) ? () => onOpenInRightTab(target) : undefined,
+      onOpenChange: target.kind === "change" && onOpenChangeTarget ? () => onOpenChangeTarget(target) : undefined,
+      onOpenIndependentWindow: !isDir && onOpenIndependentWindow ? () => onOpenIndependentWindow(target) : undefined,
+      onOpenBrowser: onOpenBrowser ? () => onOpenBrowser(target) : undefined,
+      onRevealInExplorer: onRevealInFolder ? () => onRevealInFolder(target) : undefined,
+      onOpenInExternal: openInSubmenuItems ? () => {} : undefined,
+      onQuote: onQuoteTarget ? () => onQuoteTarget(target) : undefined,
+      onCopyPath: value => copyText(value),
+      onCopyRelativePath: value => copyText(value),
+      onDelete: onDeleteTarget ? () => onDeleteTarget(target) : undefined,
+    },
+  );
+
+  const items: ContextMenuItem[] = [];
+
+  for (const desc of descriptors) {
+    switch (desc.value) {
+      case "openFile":
+      case "openChange":
+        items.push(createDescriptorMenuItem(desc, "open-in-right-tab", target.kind === "change" ? "edit" : "file"));
+        if (target.kind === "file" && allowHtmlPreview && isHtmlFilePath(normalizedRel) && onOpenHtmlPreview) {
+          items.push({
+            id: "open-html-preview",
+            label: "在安全沙盒预览",
+            icon: <Icon name="globe" size={14} />,
+            onSelect: () => onOpenHtmlPreview(target),
+          });
+        }
+        break;
+      case "openPreviewWindow":
+        items.push(createDescriptorMenuItem(desc, "open-independent-window", "externalLink"));
+        break;
+      case "openBrowser":
+        items.push(createDescriptorMenuItem(desc, "open-browser", "globe"));
+        break;
+      case "revealFile":
+        items.push(createDescriptorMenuItem(desc, "reveal-in-folder", "folder"));
+        break;
+      case "openIn":
+        if (openInSubmenuItems) {
+          items.push({
+            id: "open-in-apps",
+            label: desc.label,
+            icon: <Icon name="laptop" size={14} />,
+            submenuWidth: OPEN_IN_SUBMENU_WIDTH,
+            submenuAutoWidth: false,
+            submenu: openInSubmenuItems,
+          });
+        }
+        break;
+      case "quoteFile":
+        items.push(createDescriptorMenuItem(desc, "quote-target", "link"));
+        break;
+      case "copyPath":
+        items.push(createDescriptorMenuItem(desc, "copy-absolute-path", "copy", { includeSeparator: true }));
+        break;
+      case "copyRelativePath":
+        items.push(createDescriptorMenuItem(desc, "copy-relative-path", "copy", { includeSeparator: true }));
+        break;
+      case "deleteTarget":
+        items.push(createDescriptorMenuItem(desc, "delete-target", "trash", { danger: true, includeSeparator: true }));
+        break;
+    }
+  }
+
+  return items;
+}
+
+export function ReaderFileContextMenu(props: ReaderFileContextMenuProps) {
+  const { open, anchorPoint, onOpenChange, onCopyText, ...menuOptions } = props;
+  const { target, isDesktopClient = false, isAndroidContainer = false } = menuOptions;
   const copyText = useCallback(
     (value: string) => {
       if (!value) return;
@@ -210,127 +416,40 @@ export function ReaderFileContextMenu({
     [onCopyText],
   );
 
-  const items = useMemo<ReadonlyArray<ContextMenuItem>>(() => {
-    if (!target) return [];
-    const normalizedRel = normalizeReaderPath(target.path);
-    const displayRel = target.repository ? `${normalizeReaderPath(target.repository)}/${normalizedRel}` : normalizedRel;
-    const absolutePath = (target.absolutePath ?? resolveAbsolutePath?.(target) ?? "").trim();
-    const isDir = target.kind === "directory";
-    const allowDesktopHostActions = isDesktopClient && !isAndroidContainer;
-
-    const openItems: ContextMenuItem[] = [];
-
-    if (!isDir && onOpenInRightTab) {
-      openItems.push({
-        id: "open-in-right-tab",
-        label: target.kind === "change" ? "在右侧标签查看差异" : "在右侧新标签打开",
-        icon: <Icon name={target.kind === "change" ? "edit" : "file"} size={14} />,
-        onSelect: () => onOpenInRightTab(target),
-      });
-    }
-
-    if (target.kind === "file" && allowHtmlPreview && isHtmlFilePath(normalizedRel) && onOpenHtmlPreview) {
-      openItems.push({
-        id: "open-html-preview",
-        label: "在安全沙盒预览",
-        icon: <Icon name="globe" size={14} />,
-        onSelect: () => onOpenHtmlPreview(target),
-      });
-    }
-
-    if (!isDir && allowDesktopHostActions && onOpenIndependentWindow) {
-      openItems.push({
-        id: "open-independent-window",
-        label: "在独立窗口打开",
-        icon: <Icon name="externalLink" size={14} />,
-        onSelect: () => onOpenIndependentWindow(target),
-      });
-    }
-
-    if (allowDesktopHostActions && onRevealInFolder) {
-      openItems.push({
-        id: "reveal-in-folder",
-        label: "定位所在文件夹",
-        icon: <Icon name="folder" size={14} />,
-        onSelect: () => onRevealInFolder(target),
-      });
-    }
-
-    if (!isDir && allowDesktopHostActions && onOpenInApp) {
-      const resolvedTargets = openInAppsEntry?.status === "ready" ? openInAppsEntry.targets : (openInApps ?? []);
-      let submenuItems: ContextMenuItem[];
-      if (openInAppsEntry?.status === "loading" && resolvedTargets.length === 0) {
-        submenuItems = [{ id: "open-in-loading", label: "正在检测本地应用…", disabled: true }];
-      } else if (openInAppsEntry?.status === "error" && resolvedTargets.length === 0) {
-        submenuItems = [{ id: "open-in-error", label: openInAppsEntry.errorMessage || "应用列表加载失败", disabled: true }];
-      } else if (resolvedTargets.length === 0) {
-        submenuItems = [{ id: "open-in-empty", label: "未检测到可用应用", disabled: true }];
-      } else {
-        submenuItems = resolvedTargets.map(app => ({
-          id: `open-in-app-${app.target}`,
-          label: app.label,
-          icon: renderAppIcon(app),
-          onSelect: () => onOpenInApp(target, app),
-        }));
-      }
-
-      openItems.push({
-        id: "open-in-apps",
-        label: "在本地应用/IDE/终端打开",
-        icon: <Icon name="laptop" size={14} />,
-        submenuWidth: OPEN_IN_SUBMENU_WIDTH,
-        submenuAutoWidth: false,
-        submenu: submenuItems,
-      });
-    }
-
-    if (onQuoteTarget) {
-      openItems.push({
-        id: "quote-target",
-        label: isDir ? "引用此目录到输入框" : "引用此文件到输入框",
-        icon: <Icon name="link" size={14} />,
-        separatorBefore: openItems.length > 0,
-        onSelect: () => onQuoteTarget(target),
-      });
-    }
-
-    const copyItems: ContextMenuItem[] = [];
-    if (displayRel) {
-      copyItems.push({
-        id: "copy-relative-path",
-        label: "复制相对路径",
-        icon: <Icon name="copy" size={14} />,
-        separatorBefore: openItems.length > 0,
-        onSelect: () => copyText(displayRel),
-      });
-    }
-    if (absolutePath && absolutePath !== displayRel) {
-      copyItems.push({
-        id: "copy-absolute-path",
-        label: "复制绝对路径",
-        icon: <Icon name="copy" size={14} />,
-        separatorBefore: openItems.length > 0 && copyItems.length === 0,
-        onSelect: () => copyText(absolutePath),
-      });
-    }
-
-    return [...openItems, ...copyItems];
-  }, [
-    allowHtmlPreview,
-    copyText,
-    isAndroidContainer,
-    isDesktopClient,
-    onOpenHtmlPreview,
-    onOpenInApp,
-    onOpenInRightTab,
-    onOpenIndependentWindow,
-    onQuoteTarget,
-    onRevealInFolder,
-    openInApps,
-    openInAppsEntry,
-    resolveAbsolutePath,
-    target,
-  ]);
+  // 按 6072e9be6 恢复（LP-0347）：旧位置 assets/harness/session-files.js:1191，默认关闭 HTML 隔离预览（默认值由 buildReaderFileContextMenuItems 兜底）。
+  const items = useMemo<ReadonlyArray<ContextMenuItem>>(
+    () =>
+      buildReaderFileContextMenuItems({
+        ...menuOptions,
+        copyText,
+      }),
+    [
+      copyText,
+      menuOptions.allowHtmlPreview,
+      menuOptions.canOpenBrowser,
+      menuOptions.hasNativePreviewBridge,
+      menuOptions.isAndroidContainer,
+      menuOptions.isDesktopClient,
+      menuOptions.onDeleteTarget,
+      menuOptions.onOpenBrowser,
+      menuOptions.onOpenChangeTarget,
+      menuOptions.onOpenHtmlPreview,
+      menuOptions.onOpenInApp,
+      menuOptions.onOpenInRightTab,
+      menuOptions.onOpenIndependentWindow,
+      menuOptions.onQuoteTarget,
+      menuOptions.onRevealInFolder,
+      menuOptions.openInApps,
+      menuOptions.openInAppsEntry,
+      menuOptions.outsideWorkspace,
+      menuOptions.readOnly,
+      menuOptions.resolveAbsolutePath,
+      menuOptions.supportsDelete,
+      menuOptions.target,
+      menuOptions.targetCapabilities,
+      menuOptions.targetSize,
+    ],
+  );
 
   return (
     <ContextMenu
@@ -341,7 +460,7 @@ export function ReaderFileContextMenu({
       onOpenChange={onOpenChange}
       isDesktopClient={isDesktopClient}
       isAndroidContainer={isAndroidContainer}
-      ariaLabel="工作区文件操作菜单"
+      ariaLabel={buildReaderFileContextMenuAriaLabel(target)}
     />
   );
 }

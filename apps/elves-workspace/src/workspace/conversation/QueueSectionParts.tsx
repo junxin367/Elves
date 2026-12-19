@@ -1,0 +1,421 @@
+import { ContextMenu, type ContextMenuItem, type ContextMenuPoint, Icon, PopoverMenu, type PopoverMenuItem, Spinner, cn, showToast } from "@elves/ui";
+import { observeSendTimingQueue } from "../../protocol/composer/send-timing";
+import type { ExtendedQueuedEditRecoveryState } from "./QueueRowParts";
+import type { ConversationBackend } from "./conversationCoreModel";
+import { type QueuedMessageItem, canReorderQueuedMessages } from "./transcriptFeaturesModel";
+
+/** 队列展示项兼容扩展字段（向后兼容基础 QueuedMessageItem）。 */
+export interface QueueExtendedFields {
+  readonly action?: "compact" | "message";
+  readonly manualPaused?: boolean;
+  readonly paused?: boolean;
+  readonly pausedReason?: string;
+  readonly remoteDeliveryState?: "accepted" | "queued";
+  readonly awaitingReceipt?: boolean;
+  readonly pendingAction?: "steerQueued" | "pauseQueued" | "resumeQueued";
+  readonly submissionStatus?: string;
+  readonly actionBusy?: boolean;
+  readonly canSendNow?: boolean;
+}
+
+export type QueueDisplayItem = QueuedMessageItem & QueueExtendedFields;
+
+export interface QueueSectionProps {
+  readonly items: readonly QueueDisplayItem[];
+  readonly threadId?: string | null;
+  readonly backend?: ConversationBackend;
+  readonly supportsRemoteQueue?: boolean;
+  /** Claude 非 remoteQueue 会话是否开放第 0 行「立即执行全部」 */
+  readonly supportsQueueSendNow?: boolean;
+  readonly active?: boolean;
+  readonly compacting?: boolean;
+  readonly waitingForForm?: boolean;
+  readonly readOnly?: boolean;
+  readonly busy?: boolean;
+  // 按 6072e9be6 恢复（LP-0078 C2-1320）：旧位置 assets/harness/features/queue/queue.js:256-264
+  // 隐藏或已销毁的侧边面板必须禁用拖拽手柄且结束拖拽时绝不提交 reorderQueued。
+  readonly paneVisible?: boolean;
+  readonly paneDisposed?: boolean;
+  readonly recovery?: ExtendedQueuedEditRecoveryState | null;
+  readonly onNotice?: (message: string, isError?: boolean) => void;
+  readonly onReorderQueued?: (nextOrderIds: readonly string[]) => void;
+  readonly onEditQueued?: (item: QueueDisplayItem) => void;
+  readonly onSteerQueued?: (item: QueueDisplayItem) => void;
+  readonly onPauseQueued?: (item: QueueDisplayItem) => void;
+  readonly onResumeQueued?: (item: QueueDisplayItem) => void;
+  readonly onDeleteQueued?: (itemId: string) => void;
+  readonly onCheckQueuedEdit?: (editId: string) => void;
+  readonly onCopyRecoveryDraft?: (draftText: string) => void;
+  readonly onResumeQueuedEdit?: (editId: string) => void;
+  readonly onDismissQueuedEdit?: (editId: string) => void;
+  readonly onManualUnlockQueuedEdit?: (editId: string) => void;
+  readonly className?: string;
+}
+
+export const QUEUE_DRAG_NOTICE_DEFAULT = (message: string, isError = false) => {
+  showToast(message, { variant: isError ? "error" : "info" });
+};
+
+/**
+ * 按 6072e9be6 恢复（LP-0052）：旧位置 assets/harness/features/queue/queue.js:856,881；
+ * 队列 DOM 渲染完成后通知 send-timing 观察排队项挂载与引导移除，严格限定在当前面板已连接节点内。
+ */
+export function observeQueueSectionSendTiming(threadId: string | null | undefined, root: Element | null | undefined, durationMs = 0): void {
+  const resolvedId =
+    (typeof threadId === "string" && threadId.trim()) || root?.closest?.('[data-role="conversation-pane"]')?.getAttribute("data-thread-id")?.trim() || "";
+  if (!resolvedId || !root) return;
+  observeSendTimingQueue(resolvedId, root, Number.isFinite(durationMs) && durationMs >= 0 ? durationMs : 0);
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0078 C2-1320）：旧位置 assets/harness/features/queue/queue.js:256-264。
+ * 已销毁或隐藏侧边面板禁止队列拖拽与排序提交。
+ */
+export function isQueueSectionReorderAllowed(
+  items: readonly QueueDisplayItem[],
+  options: {
+    readonly hasOnReorder?: boolean;
+    readonly readOnly?: boolean;
+    readonly busy?: boolean;
+    readonly backend?: ConversationBackend;
+    readonly supportsRemoteQueue?: boolean;
+    readonly paneVisible?: boolean;
+    readonly paneDisposed?: boolean;
+  } = {},
+): boolean {
+  if (!options.hasOnReorder || options.paneDisposed === true || options.paneVisible === false) {
+    return false;
+  }
+  if (
+    !items.every(
+      item =>
+        item.remoteDeliveryState !== "accepted" &&
+        item.awaitingReceipt !== true &&
+        !item.pendingAction &&
+        item.actionBusy !== true &&
+        (!item.submissionStatus || item.submissionStatus === "queued"),
+    )
+  ) {
+    return false;
+  }
+  return canReorderQueuedMessages(items, {
+    readOnly: options.readOnly,
+    busy: options.busy,
+    backend: options.backend,
+    supportsRemoteQueue: options.supportsRemoteQueue,
+  });
+}
+
+/** 按 6072e9be6 恢复（LP-0643）：旧位置 assets/harness/features/queue/queue.js:222-233，键盘重排后回焦原手柄并滚入可视区域。 */
+export function focusReorderedQueueHandle(
+  listRoot: {
+    scrollTop: number;
+    readonly getBoundingClientRect?: () => { readonly top: number; readonly bottom: number };
+    readonly querySelectorAll?: (selector: string) => Iterable<any>;
+  } | null,
+  messageId: string | null | undefined,
+): boolean {
+  if (!listRoot || !messageId || typeof listRoot.querySelectorAll !== "function") return false;
+  const rows = [...listRoot.querySelectorAll(".queued-message[data-message-id]")];
+  const row = rows.find(entry => entry?.dataset?.messageId === messageId);
+  if (!row) return false;
+  const handle = row.querySelector?.(".queued-drag-handle");
+  handle?.focus?.({ preventScroll: true });
+  const bounds = listRoot.getBoundingClientRect?.();
+  const rowBounds = row.getBoundingClientRect?.();
+  if (bounds && rowBounds) {
+    if (rowBounds.top < bounds.top) listRoot.scrollTop -= bounds.top - rowBounds.top;
+    else if (rowBounds.bottom > bounds.bottom) listRoot.scrollTop += rowBounds.bottom - bounds.bottom;
+  }
+  return true;
+}
+
+/** 按 6072e9be6 恢复（LP-0644）：旧位置 assets/harness/features/queue/queue.js:777-785，区分键盘与指针触发右键菜单。 */
+export function isKeyboardContextMenuTrigger(event: {
+  readonly clientX: number;
+  readonly clientY: number;
+  readonly button?: number;
+  readonly pointerType?: string;
+  readonly pointerId?: number;
+}): boolean {
+  const hasPoint =
+    Number.isFinite(event.clientX) && Number.isFinite(event.clientY) && event.clientX >= 0 && event.clientY >= 0 && (event.clientX > 0 || event.clientY > 0);
+  const touchOrPen = (event.pointerType === "touch" || event.pointerType === "pen") && hasPoint;
+  return !touchOrPen && (event.button === -1 || event.pointerType === "" || event.pointerId === -1 || !hasPoint);
+}
+
+export interface QueuedRowStateInput {
+  readonly item: QueueDisplayItem;
+  readonly index: number;
+  readonly backend: ConversationBackend;
+  readonly supportsRemoteQueue: boolean;
+  readonly supportsQueueSendNow: boolean;
+  readonly active: boolean;
+  readonly compacting: boolean;
+  readonly waitingForForm: boolean;
+  readonly readOnly: boolean;
+  readonly busy: boolean;
+}
+
+export function resolveQueuedRowStates(params: QueuedRowStateInput) {
+  const { item, index, backend, supportsRemoteQueue, supportsQueueSendNow, active, compacting, waitingForForm, readOnly, busy } = params;
+  const compact = item.action === "compact";
+  const accepted = item.status === "accepted" || item.remoteDeliveryState === "accepted";
+  const awaitingReceipt = item.awaitingReceipt === true || item.submissionStatus === "outcome-unknown";
+  const pendingAction = awaitingReceipt ? undefined : item.pendingAction;
+  const steering = !awaitingReceipt && (item.status === "steering" || pendingAction === "steerQueued");
+  const pausing = pendingAction === "pauseQueued";
+  const resuming = pendingAction === "resumeQueued";
+  const pendingInFlight = steering || pausing || resuming;
+  const submissionBusy = Boolean(item.submissionStatus && item.submissionStatus !== "queued");
+  const unavailable = readOnly || busy || item.actionBusy === true || submissionBusy;
+
+  // 用户要求（queue.js:572）：手动暂停单条消息不论是否执行中均变为“重试”并调 resumeQueued；非手动暂停空闲时显示“重试”。
+  const manualPaused = !accepted && !awaitingReceipt && !pendingInFlight && item.manualPaused === true && !submissionBusy;
+  const retryable =
+    manualPaused ||
+    (!active &&
+      !accepted &&
+      !awaitingReceipt &&
+      !pendingInFlight &&
+      typeof item.pausedReason === "string" &&
+      item.pausedReason.trim().length > 0 &&
+      !submissionBusy);
+  const alreadyPaused =
+    typeof item.paused === "boolean" ? item.paused : manualPaused || (typeof item.pausedReason === "string" && item.pausedReason.trim().length > 0);
+
+  const isClaudeNativeOnly = backend === "claude" && !supportsRemoteQueue;
+  const showClaudeSendAll = isClaudeNativeOnly && supportsQueueSendNow && index === 0 && !readOnly;
+  const showPerRowControls = !readOnly && !isClaudeNativeOnly;
+
+  const primaryLabel = accepted
+    ? "已发送"
+    : steering
+      ? compact
+        ? "执行中"
+        : "引导中"
+      : pausing
+        ? "暂停中"
+        : resuming
+          ? "恢复中"
+          : awaitingReceipt
+            ? "待确认"
+            : retryable
+              ? "重试"
+              : compact
+                ? active
+                  ? "等待执行"
+                  : "执行"
+                : "引导";
+
+  // 按 6072e9be6 恢复（LP-0643 / LP-0644）：旧位置 assets/harness/features/queue/queue.js:657-675，补齐全部 9 条主按钮无障碍描述。
+  const primaryAriaLabel = accepted
+    ? "消息已发送，队列记录待同步"
+    : steering
+      ? "正在引导此队列消息"
+      : pausing
+        ? "正在暂停此队列消息"
+        : resuming
+          ? "正在恢复此队列消息"
+          : awaitingReceipt
+            ? "队列消息结果待确认"
+            : manualPaused
+              ? "重试此队列消息"
+              : compact
+                ? active
+                  ? "等待当前任务结束后压缩"
+                  : "执行排队压缩"
+                : retryable
+                  ? "重试此队列消息"
+                  : "引导此队列消息";
+
+  // 用户要求压缩期间仅限制引导；编辑、删除、暂停/恢复及排序继续按各自的队列状态判断。（LP-0644 按 6072e9be6 恢复）
+  const primaryDisabled =
+    accepted ||
+    awaitingReceipt ||
+    pendingInFlight ||
+    unavailable ||
+    item.canSteer === false ||
+    item.canSendNow === false ||
+    (!manualPaused && (waitingForForm || compacting || (compact && active)));
+
+  const primaryTitle = retryable
+    ? item.pausedReason || "已暂停自动发送，点击重试恢复"
+    : waitingForForm && !manualPaused
+      ? "请先回答或取消当前问题表单"
+      : undefined;
+
+  const topQuotesCount = item.quotes?.length ?? 0;
+  const previewText = (item.displayPrompt || item.prompt || "").trim() || (topQuotesCount > 0 ? `含 ${topQuotesCount} 处引用` : "待执行消息");
+  const menuDisabled = unavailable || (backend === "claude" && accepted);
+
+  return {
+    compact,
+    accepted,
+    awaitingReceipt,
+    pendingInFlight,
+    unavailable,
+    manualPaused,
+    retryable,
+    alreadyPaused,
+    isClaudeNativeOnly,
+    showClaudeSendAll,
+    showPerRowControls,
+    primaryLabel,
+    primaryAriaLabel,
+    primaryDisabled,
+    primaryTitle,
+    menuDisabled,
+    topQuotesCount,
+    previewText,
+  };
+}
+
+export interface QueuedRowControlsProps {
+  readonly item: QueueDisplayItem;
+  readonly backend: ConversationBackend;
+  readonly active: boolean;
+  readonly readOnly: boolean;
+  readonly busy: boolean;
+  readonly compacting: boolean;
+  readonly compact: boolean;
+  readonly accepted: boolean;
+  readonly awaitingReceipt: boolean;
+  readonly pendingInFlight: boolean;
+  readonly manualPaused: boolean;
+  readonly retryable: boolean;
+  readonly showClaudeSendAll: boolean;
+  readonly showPerRowControls: boolean;
+  readonly primaryLabel: string;
+  readonly primaryAriaLabel: string;
+  readonly primaryDisabled: boolean;
+  readonly primaryTitle?: string;
+  readonly menuDisabled: boolean;
+  readonly menuItems: readonly PopoverMenuItem[];
+  readonly contextMenuItems: readonly ContextMenuItem[];
+  readonly moreMenuOpen: boolean;
+  readonly setMoreMenuOpen: (open: boolean) => void;
+  readonly contextPoint: ContextMenuPoint | null;
+  readonly setContextPoint: (point: ContextMenuPoint | null) => void;
+  readonly hasPrimaryAction: boolean;
+  readonly onPrimaryClick: () => void;
+  readonly onClaudeSendAll: () => void;
+}
+
+export function QueuedRowControls({
+  backend,
+  active,
+  readOnly,
+  busy,
+  compacting,
+  compact,
+  accepted,
+  awaitingReceipt,
+  pendingInFlight,
+  manualPaused,
+  retryable,
+  showClaudeSendAll,
+  showPerRowControls,
+  primaryLabel,
+  primaryAriaLabel,
+  primaryDisabled,
+  primaryTitle,
+  menuDisabled,
+  menuItems,
+  contextMenuItems,
+  moreMenuOpen,
+  setMoreMenuOpen,
+  contextPoint,
+  setContextPoint,
+  hasPrimaryAction,
+  onPrimaryClick,
+  onClaudeSendAll,
+}: QueuedRowControlsProps) {
+  return (
+    <>
+      {showClaudeSendAll ? (
+        <button
+          type="button"
+          data-role="queued-send-all-btn"
+          aria-label="停止当前回复并执行全部排队消息，保留原版 CLI 未发送草稿"
+          title="停止当前回复并执行全部排队消息，保留原版 CLI 未发送草稿"
+          disabled={!active || readOnly || busy || compacting || awaitingReceipt || accepted}
+          onClick={onClaudeSendAll}
+          className="queued-steer-button elves-focus-ring inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[7px] border-0 bg-transparent px-[7px] text-[length:var(--control-font-size-sm,12px)] text-muted hover:enabled:bg-hover hover:enabled:text-fg disabled:cursor-not-allowed disabled:opacity-45"
+        >
+          <Icon name="play" size={14} />
+          <span>立即执行全部</span>
+        </button>
+      ) : null}
+
+      {showPerRowControls ? (
+        <div className="flex shrink-0 items-center gap-0.5">
+          {hasPrimaryAction ? (
+            <button
+              type="button"
+              data-role="queued-steer-btn"
+              data-action={manualPaused ? "resume" : retryable ? "retry" : compact ? "compact" : "steer"}
+              disabled={primaryDisabled}
+              title={primaryTitle}
+              aria-label={primaryAriaLabel}
+              onClick={onPrimaryClick}
+              className={cn(
+                "queued-steer-button elves-focus-ring inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[7px] border-0 bg-transparent px-[7px] text-[length:var(--control-font-size-sm,12px)] hover:enabled:bg-hover hover:enabled:text-fg disabled:cursor-not-allowed disabled:opacity-45",
+                manualPaused ? "text-warning-text" : "text-muted",
+              )}
+            >
+              {pendingInFlight ? (
+                <Spinner size={12} data-icon="sessionActive" />
+              ) : (
+                <Icon name={retryable ? "retry" : compact ? "compactContext" : "steer"} size={14} />
+              )}
+              <span>{primaryLabel}</span>
+            </button>
+          ) : null}
+
+          {menuItems.length > 0 && !(backend === "claude" && accepted) ? (
+            <PopoverMenu
+              open={moreMenuOpen}
+              onOpenChange={setMoreMenuOpen}
+              items={menuItems}
+              side="top"
+              menuWidth={112}
+              popupAutoWidth
+              trigger={
+                <button
+                  type="button"
+                  data-role="queued-more-btn"
+                  aria-label="排队消息操作"
+                  disabled={menuDisabled}
+                  onKeyDown={event => {
+                    if ((event.key === "ArrowDown" || event.key === "ArrowUp") && !menuDisabled) {
+                      event.preventDefault();
+                      setMoreMenuOpen(true);
+                    }
+                  }}
+                  // 用户要求（2026-12-18，对齐 6072e9be6 tokens.css:142 & conversation.css:1269）：排队行「…」纯图标按钮悬停保持透明无灰底，仅提亮前景并按压降透。
+                  className="queued-menu-button elves-focus-ring inline-grid h-7 w-7 max-[760px]:h-8 max-[760px]:w-8 shrink-0 cursor-pointer place-items-center rounded-[7px] border-0 bg-transparent p-0 text-muted hover:enabled:text-fg active:enabled:opacity-65 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <Icon name="moreHorizontal" size={16} />
+                </button>
+              }
+            />
+          ) : null}
+        </div>
+      ) : null}
+
+      {contextPoint ? (
+        <ContextMenu
+          open
+          anchorPoint={contextPoint}
+          onOpenChange={open => {
+            if (!open) setContextPoint(null);
+          }}
+          items={contextMenuItems}
+          minWidth={112}
+          ariaLabel="排队消息右键菜单"
+        />
+      ) : null}
+    </>
+  );
+}

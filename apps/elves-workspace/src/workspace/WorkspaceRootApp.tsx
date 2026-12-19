@@ -1,50 +1,216 @@
-import { Button, ConfirmDialog, ContainerDialog, Input, copyText as copyTextToClipboard } from "@elves/ui";
+import { Button, ConfirmDialog, ContainerDialog, Input, MobileScreen, Spinner, copyText as copyTextToClipboard } from "@elves/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { creationLocationText, threadLocation } from "../protocol/session/instances";
-import { MAIN_RECEIPT_OWNER_KEY, isThreadSliceActive, workspaceStores } from "../stores";
+import { remoteChannelRoutes } from "../../../../assets/harness/channels.js";
+import { buildComposerGuardSnapshot, evaluateComposerGuards, resolveInstanceEnabledFlag } from "../../../../assets/harness/core/action-guards.js";
+import { openAndroidBrowser } from "../../../../assets/harness/platform.js";
+import type { MarkdownViewProps } from "../engines/markdown";
+import type { ScrollAnchorController } from "../engines/virtual/index";
 import {
+  REMOTE_ACCESS_DESKTOP_ONLY_MESSAGE,
+  type RemoteAccessApiAdapter,
+  RemoteAccessPermissionError,
+  buildLocalRemoteAccessEndpoint,
+  createRemoteAccessApiAdapterFromCommand,
+} from "../pages/remote-access/index";
+import { normalizeSendShortcut, normalizeSessionSendMode, resolveEffectiveSessionSendMode, resolveTypedGoalPrefix } from "../protocol/composer/composer-rules";
+import { pendingFeedbackReady } from "../protocol/composer/send-state";
+import {
+  compactionInProgress as isProtocolCompactionInProgress,
+  compactionLocked as isProtocolCompactionLocked,
+  compactionQueueSendReason,
+} from "../protocol/conversation/compaction";
+import { threadInlineError } from "../protocol/conversation/history-state";
+import {
+  type GoalComposerReasonInput,
+  dismissGoalComposerRecovery,
+  getPendingHostHooks,
+  goalComposerReason,
+  persistGoalComposerRecoveries,
+  syncScheduledMessageDraft,
+} from "../protocol/conversation/pending";
+import { syncReceiptSelection } from "../protocol/conversation/receipt-registry";
+import { closeOverlaysForOwner, handleOverlayEscape } from "../protocol/core/overlay-coordinator";
+import { getMainConversationPane } from "../protocol/core/pane-registry";
+import { setActiveRoute as setCoreActiveRoute } from "../protocol/core/state";
+import {
+  antigravityUnsupportedGoalControl,
+  goalComposerRecoveries,
+  goalEditDraftFor,
+  goalEditPendingFor,
+  goalEditReceiptRequestFor,
+  goalRecordThreadId,
+  setGoalEditDraftFor,
+  unfinishedGoal,
+} from "../protocol/goal/state";
+import {
+  type GoalEditDraft,
+  type GoalEditPendingRecord,
+  type GoalOperationRuntimeDeps,
+  beginGoalEdit,
+  cancelGoalEdit,
+  changeGoalState,
+  confirmUnlockGoalEditPending,
+  maybeResumePendingGoalEditReceipt,
+  resolveGoalEditReceipt,
+  submitGoalEdit,
+} from "../protocol/goal/status";
+import type { MessageEditCapabilities, MessageEditOnboardingState } from "../protocol/messages/message-edit";
+import { queueDrag, queuedActionBusy, setQueueDrag } from "../protocol/queue/state";
+import { claudeCommandSupported, claudeCompactMenuVisible } from "../protocol/session/action-capabilities";
+import { threadDisplayKey, threadDisplays } from "../protocol/session/thread-cache";
+import { threadReadOnly as isProtocolThreadReadOnly, threadReadOnlyMessage } from "../protocol/session/capabilities";
+import { recordRuntimeDiagnostic } from "../protocol/session/connection-state";
+import { threadLocation } from "../protocol/session/instances";
+import { SESSION_STORE_SYNCING_ERROR_CODE, isSessionStoreSyncingError } from "../protocol/core/store";
+import { isMissingThreadError, returnToParentSession as protocolReturnToParentSession } from "../protocol/session/related";
+import { relatedNavigationOwner, relatedSessionView, setRelatedSessionView, setSideCreationView, sideCreationView } from "../protocol/session/related-state";
+import { type RuntimeMainPaneStateSnapshot, applyForkTurnOutcome, registerRuntimeMainPaneAdapter } from "../protocol/session/session-lifecycle-hooks";
+import { hasUnsentDraftPayload, readStoredThreadHasUnsentDraft } from "../protocol/sidebar/list";
+import { resolveConfirmDialogTone, syncNoticeOwner } from "../protocol/ui/host-hooks";
+import { MAIN_RECEIPT_OWNER_KEY, type SidebarStoreHook, isThreadSliceActive, workspaceStores } from "../stores";
+import { buildReceiptTargetKey, isReceiptSending } from "../stores/receiptStore";
+import type { ApprovalDecisionExtra } from "./conversation/ApprovalDock";
+import { ComposerFileMentionStateContext, type FileMentionMenuPhase } from "./conversation/ComposerAutocompleteMenu";
+import { type GoalComposerRecoveryBannerProps, type GoalComposerRecoveryRecord, resolveGoalComposerRecoveryModel } from "./conversation/ComposerAuxBars";
+import type { GoalRecoveryNotice } from "./conversation/GoalBannerCard";
+import { GoalEditDialog } from "./conversation/GoalEditDialog";
+import { type MergeableOrdinaryDraftLike, selectRecallableLastQueuedMessage, withdrawQueuedMessageToOrdinaryDraft } from "./conversation/queuedWithdrawModel";
+import { createPromptEndFocusController, focusPromptEditorAtEnd, registerPromptEndFocusSyncListener } from "./conversation/prosemirrorPromptBridge";
+import { mapTurnIndexResponseToNavEntries, mapTurnJumpOutcomeToNavResult, useUserMessageNavRemote } from "./conversation/useUserMessageNavRemote";
+import { scheduleNavIdleTask } from "./conversation/UserMessageNavRail";
+import {
+  evaluateComposerBusinessReadOnly,
+  resolveComposerHasBackgroundTasks,
+  resolveDockModeOnNavLeave,
+  resolveDockModeOnSessionChange,
+  resolveMainSideThreadsEnabled,
+  resolveMainSubagentsEnabled,
+} from "./conversation/conversationCoreModel";
+import type { ForkSourceInfo } from "./conversation/conversationPaneTypes";
+import { isGoalSlashPrompt, reconcileInlineQuotesForPlainEdit, serializeQuotesPayload } from "./conversation/composerFileMentions";
+import {
+  NEW_CHAT_DRAFT_KEY,
+  type ActiveGoalSnapshot,
+  type ApprovalDecision,
   type ApprovalDockMode,
   type CompactionStateSnapshot,
   type ComposerModelCapability,
   type ContextWindowUsageInput,
   type ConversationBackend,
+  type InlineQuoteChip,
+  type PendingReceiptItem,
   type PromptEditorHandle,
   type PromptSubmitPayload,
   type QueueDisplayItem,
+  type TopQuoteCard,
   type WorkspaceFileCandidate,
   createConversationPaneIdentity,
+  extractEditableQuotesFromMessage,
+  formatReasoningEffortLabel,
   resolveComposerReasoningEffortOptions,
 } from "./conversation/index";
+import {
+  type ComposerSendTarget,
+  areDraftContentsEqual,
+  buildNewChatInstanceSwitchDraftPatch,
+  isSameComposerSendTarget,
+  planNewChatInstanceSwitch,
+  planNewChatProjectSwitch,
+  resolveRememberedNewChatChoice,
+  resolveSelectionHeaderText,
+  shouldAutoSelectCreatedThread,
+  shouldReloadDraftOnSessionSwitch,
+  syncProtocolCreationTarget,
+} from "./conversation/composerModel";
 import { LoginScreen } from "./LoginScreen";
-import { useLocalFileContextMenu } from "./localFileMenuController";
+import { independentWindowAvailable, useLocalFileContextMenu } from "./localFileMenuController";
 import {
   type ReaderBackgroundTaskItem,
   type ReaderSideSessionData,
   type ReaderSubagentItem,
   type SideSessionMenuSnapshot,
+  isValidReaderThreadId,
+  useEffectiveMobile,
   useReaderStore,
 } from "./reader/index";
+import { clearTopQuotesOnlyFromDraft, type SidePaneRuntimeHandle, SideSessionView } from "./reader/SideSessionView";
 import { SubagentSessionView } from "./reader/SubagentSessionView";
-import type { ComposerController, ComposerDraftPayload } from "./runtime/composerController";
-import { syncNewChatHash, syncThreadHash } from "./runtime/conversationController";
+import type { ComposerCatalogController } from "./runtime/composerCatalogController";
+import {
+  type ComposerController,
+  type ComposerDraftPayload,
+  type ExtendedFailedInputRecoveryRecord,
+  type SubmitMessageInput,
+  canEditMessagesForActivity,
+  canRestoreFailedRecovery,
+  clearLocalThreadUnreadAfterSend,
+  decoratePendingReceiptItems,
+  isComposerDraftEmpty,
+  matchingDraft,
+  resolveRevertedEditComposerBackfill,
+} from "./runtime/composerController";
+import {
+  type MessageEditOriginalAttachments,
+  type MessageEditOutcome,
+  isMessageEditStale,
+  subscribeThreadDisplayCacheRevision,
+  syncNewChatHash,
+  syncThreadHash,
+} from "./runtime/conversationController";
+import {
+  type SideCreationOperationRecord,
+  createBackgroundTaskWatcher,
+  createSideCreationTransactionController,
+  executeThreadContextOpenIn,
+  openDesktopSideCreationTab,
+  openDesktopSideThreadTab,
+  openDesktopSubagentTab,
+  openSideMenuAndroidBrowser,
+} from "./runtime/readerController";
+import { type RelatedOperationRecord, createRelatedOperationController } from "./runtime/relatedOperationController";
+import { type RuntimeTransport, generateIdempotencyKey } from "./runtime/runtimeTransport";
+import {
+  type MobileSideCreationState,
+  type SideCreationHandle,
+  createSideCreationHandle,
+  dispatchOpenSideSession,
+  resolveMobileSideCreationViewModel,
+  runRelatedExitAnimationLifecycle,
+} from "./runtime/sidePresenceManager";
 import { type WorkspaceHostDeps, useWorkspaceRuntime } from "./runtime/useWorkspaceRuntime";
-import { OPEN_IN_INSTANCE_CLI_IDS, type MainNavRouteId, type SidebarProjectEntry, type SidebarThreadEntry } from "./shell/index";
+import {
+  OPEN_IN_INSTANCE_CLI_IDS,
+  type MainNavRouteId,
+  type RelatedSessionHeaderState,
+  type ShellGlobalInputOptions,
+  type SidebarProjectEntry,
+  type SidebarThreadEntry,
+  copySessionId,
+} from "./shell/index";
+import { canShowThreadAutoNamingActions, normalizeInstanceFilter, resolvePriorityFocusedThreadId } from "./shell/shellModel";
 import {
   type CodexCreationDefaultsSnapshot,
   type ComposerModelCatalogMeta,
   type RememberedNewChatChoice,
+  canSelectRelatedView,
+  createSideThreadCreationWaitQueue,
+  insertWorkspaceFileMentionFromMenu,
   parseCodexCreationDefaults,
-  readRememberedNewChatChoice,
+  resolveMainThreadSentMessageEditAllowed,
   useExternalOwnershipActions,
   useWorkspaceRootAux,
 } from "./useWorkspaceRootAux";
 import { WorkspaceApp } from "./WorkspaceApp";
 import {
+  type BackendCapabilitySessionSnapshot,
+  type BackendCapabilityTarget,
   EMPTY_COMPOSER_DRAFT,
   buildPreviewWindowTarget,
   buildQuestionAnswerMap,
+  computeAntigravityForkCapabilityPatch,
   createWorkspaceReaderLoaders,
   inferConversationBackend,
+  projectClaudeGoalNoticeBanner,
   projectDockEntries,
   projectPendingReceipts,
   projectQueuedMessages,
@@ -52,9 +218,1368 @@ import {
   projectTurnsToTranscript,
   readNonEmptyString,
   resolveAnyBackendConnected,
+  resolveApprovalsAllowed,
   resolveBackendConnected,
   resolveSessionWindowDocumentTitle,
 } from "./workspaceViewProjectors";
+
+// 按 6072e9be6 恢复（LP-0088）：旧位置 scripts/conversation-pane-parity-lifecycle.test.mjs:484-580 & assets/harness/features/conversation/session-reader.js:1884-2026
+// 手机/Android 整页查看临时侧边会话（ephemeral !== false）过期或空闲释放时向主面板 <ConversationPane> 透传 sideExpiredMode，
+// 隐藏输入表单并展示过期只读横幅；持久侧边（ephemeral === false）遇到 503 notLoaded 或空闲时绝不误判为临时过期。
+export function resolveMainSideExpiredMode(params: {
+  readonly isViewingSideThread: boolean;
+  readonly thread: Readonly<Record<string, unknown>> | null | undefined;
+}): "expired" | "idle_released" | null {
+  if (!params.isViewingSideThread || !params.thread) return null;
+  if (params.thread.ephemeral === false) return null;
+  if (params.thread.sideIdleReleased === true) return "idle_released";
+  if (params.thread.sideThreadExpired === true) return "expired";
+  return null;
+}
+
+// 用户要求当前会话再次点击也能立即清除蓝点（含 OPT-017 手动标记未读的会话）；
+// 同一会话的快速路径不会重新读取详情，因此详情已完整且无历史报错时直接走快路径解除手动未读保护并提交已读。（LP-0576 / LP-0039 按 6072e9be6 恢复）
+export function shouldUseActiveThreadFastPath(params: {
+  readonly isReclickingActiveThread: boolean;
+  readonly sameRelatedView: boolean;
+  readonly threadId: string;
+  readonly slice:
+    | { readonly thread?: { readonly id?: string } | null; readonly turns?: readonly unknown[]; readonly historyError?: string | null }
+    | null
+    | undefined;
+}): boolean {
+  if (!params.isReclickingActiveThread || !params.sameRelatedView || !params.threadId) return false;
+  if (params.slice?.historyError) return false;
+  return params.slice?.thread?.id === params.threadId;
+}
+
+export interface ComposerDiagnosticStateInput {
+  readonly scope: string;
+  readonly threadId: string | null;
+  readonly creating: boolean;
+  readonly threadLoaded: boolean;
+  readonly connected: boolean;
+  readonly readOnly: boolean;
+  readonly deleting: boolean;
+  readonly pendingReceipt: unknown;
+  readonly compactionState?: { readonly state?: string; readonly nativeConfirmed?: boolean } | null;
+  readonly compactionSendReason?: string;
+  readonly backend: ConversationBackend;
+  readonly active: boolean;
+  readonly modelsLoaded: boolean;
+  readonly threadModelKnown: boolean;
+  readonly draftText: string;
+  readonly attachmentCount: number;
+  readonly pageLeaving?: boolean;
+  readonly streamReadyState?: number;
+}
+
+// 按 6072e9be6 恢复（LP-0039 C2-0698）：旧位置 assets/harness/features/composer/composer-view-model.js:799-816 & 08-reconnect-side-drafts.case.mjs:3628-3681
+// 精确区分未读完整（thread-not-loaded）、回执锁定（pending-receipt）、压缩未知（compaction-unknown）与 Claude 目录未就绪（claude-models），
+// 仅在诊断状态变化时记数且绝不泄露用户输入正文。
+export function computeComposerDiagnosticBlockedBy(input: ComposerDiagnosticStateInput): string {
+  if (input.readOnly) return "readonly";
+  if (input.deleting) return "delete";
+  if (!input.connected) return "offline";
+  if (!input.creating && input.threadId && !input.threadLoaded) return "thread-not-loaded";
+  if (input.pendingReceipt) return "pending-receipt";
+  if (input.compactionSendReason || input.compactionState?.state === "unknown") return "compaction-unknown";
+  if (input.backend === "claude" && !input.active && !input.modelsLoaded && !input.threadModelKnown) return "claude-models";
+  return "ready";
+}
+
+export function createComposerDiagnosticTracker(emit: (name: string, fields: Record<string, unknown>) => void) {
+  let lastStateSig = "";
+  return {
+    report(input: ComposerDiagnosticStateInput) {
+      const blockedBy = computeComposerDiagnosticBlockedBy(input);
+      const stateSig = JSON.stringify([
+        input.scope || "",
+        input.threadId || null,
+        blockedBy,
+        Boolean(input.pageLeaving),
+        Boolean(input.connected),
+        input.streamReadyState ?? null,
+      ]);
+      if (stateSig !== lastStateSig) {
+        lastStateSig = stateSig;
+        emit("composer.state", {
+          blockedBy,
+          draftChars: typeof input.draftText === "string" ? input.draftText.length : 0,
+          attachmentCount: Number.isInteger(input.attachmentCount) ? input.attachmentCount : 0,
+        });
+      }
+      return { blockedBy };
+    },
+  };
+}
+
+// 按 6072e9be6 恢复（LP-0242）：旧位置 assets/harness/features/session/capabilities.js:82-93
+// 按目标会话所属后端独立判定审批与问答权限，避免主面板与侧边面板跨后端双开时串用权限标记。
+export function resolvePaneApprovalsAllowed(
+  target: BackendCapabilityTarget,
+  sessionSnapshot: BackendCapabilitySessionSnapshot | null | undefined,
+  readOnly: boolean,
+): boolean {
+  if (readOnly) return false;
+  return resolveApprovalsAllowed(target, { session: sessionSnapshot ?? null });
+}
+
+// 业务只读（不含短暂/持续断网）：用户要求手机端 Wi-Fi 切换和断线波动不能直接踢焦收起软键盘
+// 或将断线误显示为“当前会话仅支持只读查看”；发送、停止、审批及联机写入仍由 isReadOnly() 与 !connected 严格保护。（LP-0525 按 6072e9be6 恢复）
+// 按 6072e9be6 恢复（LP-0228 / LP-0189 / LP-0525）：旧位置 assets/harness/features/composer/session-composer.js:39-66 & features/session/capabilities.js:386
+// 主面板业务只读态统一委托 evaluateComposerBusinessReadOnly 单源裁决（不含 !connected，保证断网不踢焦软键盘）。
+export function resolveMainPaneReadOnly(params: {
+  readonly authenticated?: boolean;
+  readonly authReadOnly: boolean;
+  readonly creating: boolean;
+  readonly selectedThreadId: string | null;
+  readonly thread: Readonly<Record<string, unknown>> | null | undefined;
+  readonly externalWriter: boolean;
+  readonly missingThread: boolean;
+  readonly session?: { readonly readOnly?: boolean } | null;
+  readonly isProtocolThreadReadOnly?: (threadId: string) => boolean;
+}): boolean {
+  const effectiveSession = params.session !== undefined ? params.session : params.authenticated === false ? null : { readOnly: params.authReadOnly };
+  return evaluateComposerBusinessReadOnly({
+    isCreating: () => params.creating,
+    getSession: () => effectiveSession,
+    getThreadId: () => params.selectedThreadId,
+    getActiveThread: () => params.thread,
+    isMissing: () => params.missingThread,
+    isThreadOwnedElsewhere: thread => params.externalWriter || thread?.externalWriter === true || thread?.ownedElsewhere === true,
+    isThreadReadOnly: tid => Boolean(params.isProtocolThreadReadOnly?.(tid)),
+  });
+}
+
+// 按 6072e9be6 恢复（LP-0063）：旧位置 assets/harness/features/queue/queued-edit.js & 05-goal-queue-compaction.case.mjs:2159-2330
+// 清空输入框可见内容、附件、引用、文件提及与技能时，同步清零排队取回位置锚点 queueInsertBeforeIds。
+export function clearQueueAnchorWhenDraftEmpty(draft: ComposerDraftPayload): ComposerDraftPayload {
+  if (!Array.isArray(draft.queueInsertBeforeIds) || draft.queueInsertBeforeIds.length === 0) return draft;
+  if (!isComposerDraftEmpty(draft)) return draft;
+  const { queueInsertBeforeIds: _dropped, ...rest } = draft;
+  return rest;
+}
+
+export interface MainSendPreferencesResult {
+  readonly sendShortcut: "enter" | "ctrl_enter";
+  readonly preferredSendMode: "queue" | "steer";
+  readonly effectiveSendMode: "idle" | "queue" | "steer";
+  readonly sendMode: "queue" | "steer";
+  readonly canSteerOnSend: boolean;
+  readonly restricted: boolean;
+  readonly restrictedReason: string;
+}
+
+// 按 6072e9be6 恢复（LP-0082）：旧位置 scripts/send-preferences.test.mjs:560-760 & features/composer/composer-rules.js:1765
+// 消费共享设置 sendShortcut / sessionSendMode（校验 scope 一致，失配回落默认），执行中经 resolveEffectiveSessionSendMode 单源计算引导与静默降级。
+export function resolveMainSendPreferences(params: {
+  readonly sharedSettingsSnap: {
+    readonly scope?: string | null;
+    readonly ready?: boolean;
+    readonly settings?: { readonly sendShortcut?: unknown; readonly sessionSendMode?: unknown };
+  };
+  readonly currentScope: string;
+  readonly capabilities: Readonly<Record<string, unknown>>;
+  readonly backend: ConversationBackend;
+  readonly thread: Readonly<Record<string, unknown>> | null | undefined;
+  readonly creating: boolean;
+  readonly isRunning: boolean;
+  readonly compacting: boolean;
+  readonly hasPendingRequests: boolean;
+}): MainSendPreferencesResult {
+  const scopeMatched = !params.sharedSettingsSnap.scope || !params.currentScope || params.sharedSettingsSnap.scope === params.currentScope;
+  const sendShortcut = normalizeSendShortcut(scopeMatched ? params.sharedSettingsSnap.settings?.sendShortcut : "ctrl_enter") as "enter" | "ctrl_enter";
+  const preferredSendMode = normalizeSessionSendMode(scopeMatched ? params.sharedSettingsSnap.settings?.sessionSendMode : "queue") as "queue" | "steer";
+  const threadCaps = (params.thread?.capabilities as Readonly<Record<string, unknown>> | null | undefined) ?? null;
+  const evaluated = params.creating
+    ? { preferred: preferredSendMode, effective: "idle" as const, restricted: false, restrictedReason: "" }
+    : (resolveEffectiveSessionSendMode({
+        preference: preferredSendMode,
+        backend: params.backend,
+        thread: params.thread ?? null,
+        active: params.isRunning,
+        compacting: params.compacting,
+        claudeNativeQueue: threadCaps?.claudeNativeQueue !== false,
+        hasPendingRequests: params.hasPendingRequests,
+        serviceSupported: params.capabilities.sessionSendMode === true,
+      }) as {
+        readonly preferred: "queue" | "steer";
+        readonly effective: "idle" | "queue" | "steer";
+        readonly restricted: boolean;
+        readonly restrictedReason: string;
+      });
+  const canSteerOnSend = evaluated.effective === "steer";
+  return {
+    sendShortcut,
+    preferredSendMode,
+    effectiveSendMode: evaluated.effective,
+    sendMode: canSteerOnSend ? "steer" : preferredSendMode,
+    canSteerOnSend,
+    restricted: evaluated.restricted,
+    restrictedReason: evaluated.restrictedReason,
+  };
+}
+
+// 用户拍板（OPT-003，2026-12-08）：仅普通 send（非新建/目标/定时/压缩排队）且服务端宣告能力时显式透传 sendMode；（LP-0082 按 6072e9be6 恢复）
+// 用户要求（2026-12-10）：排队取回的普通草稿在普通发送重新进入队列时按锚点插回原队列位置，
+// 仅对普通 send 生效，不影响空闲直发、目标模式、定时发送或新建会话。（LP-0063 按 6072e9be6 恢复）
+export function buildMainSubmitDraftPayload(params: {
+  readonly payload: PromptSubmitPayload;
+  readonly creating: boolean;
+  readonly activeBackend: ConversationBackend;
+  readonly capabilities: Readonly<Record<string, unknown>>;
+  readonly explicitPermissionMode?: string | null;
+  readonly queueInsertBeforeIds?: readonly string[] | null;
+  readonly preferredSendMode?: "queue" | "steer";
+  readonly fastModeEnabled: boolean;
+  readonly compacting: boolean;
+}): SubmitMessageInput["draft"] {
+  const isGoal = Boolean(params.payload.goalMode);
+  const isScheduled = Boolean(params.payload.scheduledAtMs);
+  const queueOnly = !params.creating && !isGoal && !isScheduled && params.activeBackend === "codex" && params.compacting;
+  const canSpecifySendMode = !params.creating && !isGoal && !isScheduled && !queueOnly && params.capabilities.sessionSendMode === true;
+  const requestedSendMode = canSpecifySendMode ? (params.preferredSendMode === "steer" ? "steer" : "queue") : undefined;
+  const anchors = Array.isArray(params.queueInsertBeforeIds)
+    ? params.queueInsertBeforeIds.filter((id): id is string => typeof id === "string" && id.length > 0)
+    : [];
+  const includeQueueAnchors = !params.creating && !isGoal && !isScheduled && params.capabilities.queueInsertAnchor === true && anchors.length > 0;
+  return {
+    ...params.payload,
+    model: params.payload.modelId,
+    ...(params.creating && params.explicitPermissionMode ? { explicitPermissionMode: params.explicitPermissionMode } : {}),
+    ...(requestedSendMode ? { sendMode: requestedSendMode } : {}),
+    ...(includeQueueAnchors ? { queueInsertBeforeIds: [...anchors] } : {}),
+    ...(params.creating && params.activeBackend === "codex" && params.capabilities.fastMode === true ? { fastMode: params.fastModeEnabled } : {}),
+  };
+}
+
+// 按 6072e9be6 恢复（LP-0070 / C2-0896）：旧位置 assets/harness/features/conversation/selection.js:213,397-399,479,544；
+// 用户要求切换会话后有内容就从末尾续写；普通草稿与排队编辑都恢复完成后再定位，同会话刷新不重置选区。（LP-0070 按 6072e9be6 恢复）
+// 新建会话沿用跨端焦点策略：仅在 focus !== false 且允许主输入区获焦时调用 focusNewChatEnd({ allowEmpty: true })。
+export async function orchestrateSessionSwitchPromptFocus(params: {
+  readonly switchedThread: boolean;
+  readonly force?: boolean;
+  readonly isCreating: boolean;
+  readonly focus?: boolean;
+  readonly canTakeFocus?: () => boolean;
+  readonly restoreDraft?: () => Promise<void> | void;
+  readonly restoreQueuedEdit?: () => Promise<void> | void;
+  readonly requestPromptEndFocus?: () => void;
+  readonly focusNewChatEnd?: (opts: { readonly allowEmpty: true }) => void;
+}): Promise<void> {
+  if (params.isCreating) {
+    await params.restoreDraft?.();
+    if (params.focus !== false && (params.canTakeFocus ? params.canTakeFocus() : true)) {
+      params.focusNewChatEnd?.({ allowEmpty: true });
+    }
+    return;
+  }
+  if (!params.switchedThread) {
+    // 同一会话刷新或 force 强制补读不重置光标，也不新增末尾定位请求。
+    return;
+  }
+  await params.restoreDraft?.();
+  await params.restoreQueuedEdit?.();
+  params.requestPromptEndFocus?.();
+}
+
+// 按 6072e9be6 恢复（LP-0113）：旧位置 assets/harness/features/composer/draft-restore.js:133-174 & scripts/conversation-pane-parity-lifecycle.test.mjs:401-480；
+// 授权失效（authenticated=false）或授权代次（authEpoch）变更时彻底清零主面板草稿（含 draft.attachments），防止重登后残留旧授权私有输入。
+export function shouldResetMainDraftForAuthChange(
+  prev: { readonly authenticated: boolean; readonly authEpoch: number },
+  next: { readonly authenticated: boolean; readonly authEpoch: number },
+): boolean {
+  return !next.authenticated || prev.authEpoch !== next.authEpoch;
+}
+
+// 按 6072e9be6 恢复（LP-0266）：绑定认证态/授权代次/设备 ID/选择代次/当前会话 ID，供 MessageMediaStrip 丢弃迟到图片重读结果。
+export function buildMediaRetryOwnerKey(params: {
+  readonly authenticated: boolean;
+  readonly authEpoch: number;
+  readonly deviceId: string | null | undefined;
+  readonly selectionEpoch: number;
+  readonly threadId: string | null | undefined;
+}): string {
+  return `${params.authenticated ? params.authEpoch : "anon"}:${params.deviceId || ""}:${params.selectionEpoch}:${params.threadId || ""}`;
+}
+
+// 按 6072e9be6 恢复（LP-0303）：旧位置 assets/harness/features/local-files.js & 18-skills-effort-approval-deck.case.mjs:4260-4341
+// 仅在服务端宣告 workspacePathsExist 且非新建会话有选定会话时开启正文隐式文件引用批量校验与原位升级。
+export function buildImplicitFileRefProps(params: {
+  readonly workspacePathsExistSupported: boolean;
+  readonly canVerifyPaths: boolean;
+  readonly creating: boolean;
+  readonly selectedThreadId: string | null;
+  readonly authEpoch: number;
+  readonly scopeKey: string | null;
+  readonly workspaceCwd: string;
+  readonly peekPathExists: MarkdownViewProps["resolveImplicitFileRef"];
+  readonly probePaths: MarkdownViewProps["probeImplicitFileRefs"];
+}): Pick<MarkdownViewProps, "verifyImplicitFileRefs" | "resolveImplicitFileRef" | "probeImplicitFileRefs" | "implicitFileRefOwnerKey"> {
+  const verifyImplicitFileRefs = Boolean(
+    params.workspacePathsExistSupported && params.canVerifyPaths && !params.creating && params.selectedThreadId && params.scopeKey,
+  );
+  return {
+    verifyImplicitFileRefs,
+    resolveImplicitFileRef: params.peekPathExists,
+    probeImplicitFileRefs: params.probePaths,
+    implicitFileRefOwnerKey: params.scopeKey ? `${params.authEpoch}:${params.scopeKey}:${params.workspaceCwd || ""}` : null,
+  };
+}
+
+// 按 6072e9be6 恢复（LP-0838 / LP-0743）：旧位置 assets/harness/features/sidebar/thread-deletion.js:194-216
+// 打开删除确认弹窗前先核对登录态、只读、在线、并发写冲突（hasDeletionConflict）与 nativePermanentDeletion 能力，任一命中直接拦截且绝不残留 confirming 锁。
+export function beginGuardedThreadDeletionConfirm(params: {
+  readonly authenticated: boolean;
+  readonly readOnly: boolean;
+  readonly anyBackendConnected: boolean;
+  readonly nativePermanentDeletionSupported?: boolean;
+  readonly hasDeletionConflict: (threadId: string) => boolean;
+  readonly sidebarStore: SidebarStoreHook;
+  readonly deviceId: string | undefined;
+  readonly thread: { readonly id: string; readonly title?: string | null; readonly backend?: string | null };
+  readonly openConfirm: () => void;
+  readonly onNotice?: (message: string, isError?: boolean) => void;
+}): boolean {
+  const id = typeof params.thread?.id === "string" ? params.thread.id.trim() : "";
+  if (!id || !params.authenticated || params.readOnly || !params.anyBackendConnected) return false;
+  if (params.hasDeletionConflict(id)) return false;
+  const sb = params.sidebarStore.getState();
+  if (sb.getThreadDeletion(id, params.deviceId)) return false;
+  const inferredBackend = inferConversationBackend(params.thread.backend, id);
+  const nativePermanent = inferredBackend === "claude" || inferredBackend === "antigravity";
+  // 用户要求所有实例均永久删除原生历史；旧服务不能把仅移出列表的成功回执冒充永久删除。（LP-0743 按 6072e9be6 恢复）
+  if (nativePermanent && params.nativePermanentDeletionSupported !== true) {
+    params.onNotice?.("当前服务尚不支持该实例的永久删除，请更新 Elves 后重试。", true);
+    return false;
+  }
+  if (!sb.beginDeletionConfirm(id, params.thread.title || "未命名会话", `confirm-${id}`, params.deviceId)) return false;
+  params.openConfirm();
+  return true;
+}
+
+// 按 6072e9be6 恢复（LP-0030）：旧位置 scripts/conversation-pane-dom.test.mjs:1445-1493；
+// 切会话期间捕获当前 selectionEpoch 世代守卫，loadDraft 异步返回或 selectAndLoadThread 失败时若已切至新会话则立即丢弃旧结果，防止慢会话草稿覆盖新会话或二次触发拉取。
+export async function runGuardedSessionSwitch<TDraft>(params: {
+  readonly getEpoch: () => number;
+  readonly switchEpoch: number;
+  readonly loadDraft?: (() => Promise<TDraft | null>) | null;
+  readonly applyDraft?: (draft: TDraft | null) => void;
+  readonly afterDraftFocus?: () => Promise<void> | void;
+  readonly selectAndLoadThread?: (() => Promise<void>) | null;
+  readonly onLoadError?: (err: unknown) => void;
+  readonly onFinally?: () => void;
+}): Promise<boolean> {
+  const isCurrent = () => params.getEpoch() === params.switchEpoch;
+  if (params.loadDraft) {
+    const loaded = await params.loadDraft();
+    if (!isCurrent()) return false;
+    params.applyDraft?.(loaded);
+  }
+  if (!isCurrent()) return false;
+  await params.afterDraftFocus?.();
+  if (!isCurrent()) return false;
+  if (!params.selectAndLoadThread) return true;
+  try {
+    await params.selectAndLoadThread();
+  } catch (err) {
+    if (isCurrent()) params.onLoadError?.(err);
+  } finally {
+    params.onFinally?.();
+  }
+  return isCurrent();
+}
+
+export interface MainMessageEditValidationInput {
+  readonly threadId: string | null;
+  readonly selectedThreadId: string | null;
+  readonly turnId: string | null | undefined;
+  readonly messageId: string;
+  readonly backend: ConversationBackend;
+  readonly text: string;
+  readonly originalText: string;
+  readonly quotes: readonly TopQuoteCard[];
+  readonly inlineQuotes: readonly InlineQuoteChip[];
+  readonly preservedAttachments?: {
+    readonly content?: readonly unknown[];
+    readonly fileAttachments?: readonly unknown[];
+    readonly remoteImages?: readonly unknown[];
+    readonly remoteVideos?: readonly unknown[];
+  } | null;
+  readonly busy: boolean;
+  readonly stopping: boolean;
+  readonly hasPending: boolean;
+  readonly submitting: boolean;
+  readonly onboardingLaunching: boolean;
+  readonly readOnly: boolean;
+  readonly sentMessageEditAllowed: boolean;
+  readonly connected: boolean;
+  readonly compactionLocked: boolean;
+  readonly isActiveThread: boolean;
+  readonly stale: boolean;
+  readonly messageEditHistory: boolean;
+  readonly quotedReferencesSupported: boolean;
+  readonly messageEditModelSettingsSupported: boolean;
+  readonly selectedModelId: string;
+  readonly reasoningEffort: string;
+  readonly threadModelId: string | null | undefined;
+  readonly threadReasoningEffort: string | null | undefined;
+}
+
+export type MainMessageEditValidationResult =
+  | { readonly kind: "blocked" }
+  | { readonly kind: "notice"; readonly message: string }
+  | { readonly kind: "error"; readonly message: string }
+  | {
+      readonly kind: "ok";
+      readonly threadId: string;
+      readonly turnId: string;
+      readonly prompt: string;
+      readonly reconciledInlineQuotes: readonly InlineQuoteChip[];
+      readonly combinedQuotes: readonly (TopQuoteCard | InlineQuoteChip)[];
+      readonly quotesPayload: readonly Record<string, unknown>[];
+      readonly model: string;
+      readonly reasoningEffort: string;
+      readonly modelSettingsSupported: boolean;
+    };
+
+// 按 6072e9be6 恢复（LP-0630）：旧位置 assets/harness/features/messages/message-edit.js:1148-1215
+// 行内历史消息编辑提交前全量校验：并发/离线/只读/权限/压缩/运行中、陈旧目标区分文案、空内容含保留附件判定、
+// /goal+引用互斥、quotedReferences 能力、AGY /goal 子命令与 messageEditModelSettings 保护。
+export function validateMainMessageEditBeforeSubmit(input: MainMessageEditValidationInput): MainMessageEditValidationResult {
+  if (
+    !input.threadId ||
+    !input.turnId ||
+    input.busy ||
+    input.stopping ||
+    input.hasPending ||
+    input.submitting ||
+    input.onboardingLaunching ||
+    input.readOnly ||
+    !input.sentMessageEditAllowed ||
+    !input.connected ||
+    input.threadId !== input.selectedThreadId ||
+    input.compactionLocked ||
+    input.isActiveThread
+  ) {
+    return { kind: "blocked" };
+  }
+  if (input.stale) {
+    return {
+      kind: "error",
+      message: input.messageEditHistory ? "会话历史已变化，请取消后重新编辑。" : "最后一条消息已变化，请取消后重新编辑。",
+    };
+  }
+  const prompt = input.text.trim();
+  const reconciledInlineQuotes = reconcileInlineQuotesForPlainEdit(
+    input.text,
+    input.originalText || "",
+    input.inlineQuotes || [],
+  ) as readonly InlineQuoteChip[];
+  const combinedQuotes: readonly (TopQuoteCard | InlineQuoteChip)[] = [...(input.quotes || []), ...reconciledInlineQuotes];
+  const quotesPayload = serializeQuotesPayload(combinedQuotes) as readonly Record<string, unknown>[];
+  const preserved = input.preservedAttachments;
+  const hasPreservedAttachments = Boolean(
+    preserved &&
+      (input.backend === "claude"
+        ? Array.isArray(preserved.fileAttachments) && preserved.fileAttachments.length > 0
+        : (Array.isArray(preserved.content) && preserved.content.length > 0) ||
+          (Array.isArray(preserved.fileAttachments) && preserved.fileAttachments.length > 0) ||
+          (Array.isArray(preserved.remoteImages) && preserved.remoteImages.length > 0) ||
+          (Array.isArray(preserved.remoteVideos) && preserved.remoteVideos.length > 0)),
+  );
+  if (!prompt && quotesPayload.length === 0 && !hasPreservedAttachments) {
+    return { kind: "notice", message: "请输入修改后的消息" };
+  }
+  if (quotesPayload.length > 0 && isGoalSlashPrompt(prompt)) {
+    return { kind: "error", message: "目标模式暂不支持附带引用，请先移除引用或取消目标前缀。" };
+  }
+  if (quotesPayload.length > 0 && !input.quotedReferencesSupported) {
+    return { kind: "error", message: "当前运行的服务尚不支持编辑包含引用的消息，请更新程序后再发送。" };
+  }
+  const agyGoalControlError = input.backend === "antigravity" ? String(antigravityUnsupportedGoalControl(prompt, { backend: "antigravity" }) ?? "") : "";
+  if (agyGoalControlError) {
+    return { kind: "error", message: agyGoalControlError };
+  }
+  const chosenModel = input.selectedModelId || "";
+  const chosenEffort = input.reasoningEffort || "";
+  const model = chosenModel || (chosenEffort ? input.threadModelId || "" : "");
+  const reasoningEffort = chosenEffort;
+  const modelSettingsSupported = input.messageEditModelSettingsSupported;
+  if (
+    !modelSettingsSupported &&
+    ((chosenModel && chosenModel !== (input.threadModelId || "")) || (chosenEffort && chosenEffort !== (input.threadReasoningEffort || "")))
+  ) {
+    return { kind: "blocked" };
+  }
+  return {
+    kind: "ok",
+    threadId: input.threadId,
+    turnId: input.turnId,
+    prompt,
+    reconciledInlineQuotes,
+    combinedQuotes,
+    quotesPayload,
+    model,
+    reasoningEffort,
+    modelSettingsSupported,
+  };
+}
+
+// 按 6072e9be6 恢复（LP-0630）：旧位置 assets/harness/features/messages/message-edit.js:1301-1350
+// 历史已回退但发送失败时，仅在主输入框为空（无文本/无技能/文件/行内引用/顶部引用/目标/定时）时，
+// 将修改后的正文、顶部引用和行内短引用（按精确 Unicode 码点 promptRange 剥离还原为原子芯片与 _offset）安全回填至主输入框。
+export function restoreRevertedMessageEditToDraft(params: {
+  readonly currentDraft: ComposerDraftPayload;
+  readonly preservedText: string;
+  readonly originalText: string;
+  readonly preservedQuotes: readonly TopQuoteCard[];
+  readonly preservedInlineQuotes: readonly InlineQuoteChip[];
+}): ComposerDraftPayload | null {
+  const cur = params.currentDraft;
+  if (cur.attachments.length > 0) return null;
+  // 按 6072e9be6 恢复（LP-0093 C2-0191 / LP-0630）：旧位置 assets/harness/features/messages/message-edit.js:1301-1351；
+  // 历史已回退但后续发送失败时单源委托 composerController.resolveRevertedEditComposerBackfill 安全回填正文与行内/顶部引用。
+  const backfill = resolveRevertedEditComposerBackfill({
+    editText: params.preservedText,
+    originalText: params.originalText,
+    editQuotes: params.preservedQuotes as unknown as readonly Record<string, unknown>[],
+    editInlineQuotes: params.preservedInlineQuotes as unknown as readonly Record<string, unknown>[],
+    currentDraft: cur,
+  });
+  if (!backfill) return null;
+  return {
+    ...cur,
+    text: backfill.text,
+    quotes: backfill.quotes as unknown as readonly TopQuoteCard[],
+    inlineQuotes: backfill.inlineQuotes as unknown as readonly InlineQuoteChip[],
+  };
+}
+
+// 按 6072e9be6 恢复（LP-0630）：旧位置 assets/harness/features/messages/message-edit.js:1148-1382
+// 主面板历史消息编辑提交流程编排：前置全量校验 -> submitMessageEdit -> 成功清未读/原位静默刷新或强刷/后台侧栏 ->
+// 失败按已回退退出回填主框强刷 / AGY 首次引导区 / 编辑框内错误 / 切走切回已回退强刷分流。
+export async function executeMainMessageEditSubmit(params: {
+  readonly validationInput: MainMessageEditValidationInput;
+  readonly historyHead?: string | null;
+  readonly submitMessageEdit: (payload: {
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly messageId: string;
+    readonly prompt: string;
+    readonly quotes?: readonly Record<string, unknown>[];
+    readonly originalAttachments?: MessageEditOriginalAttachments | null;
+    readonly historyHead?: string;
+    readonly model?: string;
+    readonly reasoningEffort?: string;
+  }) => Promise<MessageEditOutcome>;
+  readonly clearUnread: (threadId: string) => void;
+  readonly reloadThread: (threadId: string) => Promise<unknown>;
+  readonly forceSelectThread: (threadId: string) => Promise<unknown>;
+  readonly loadSidebar: () => Promise<unknown>;
+  readonly isStillSameSelection: () => boolean;
+  readonly isStillSameScope: () => boolean;
+  readonly isStillEditingThis: () => boolean;
+  readonly getCurrentDraft: () => ComposerDraftPayload;
+  readonly applyRestoredDraft: (draft: ComposerDraftPayload) => void;
+  readonly focusPromptEditor?: () => void;
+  readonly onStartSubmitting: () => void;
+  readonly onClearEdit: () => void;
+  readonly onEditError: (message: string | null) => void;
+  readonly onEditOnboarding: (onboarding: MessageEditOnboardingState) => void;
+  readonly onNotice: (message: string, isError?: boolean) => void;
+  readonly onFinishSubmitting: () => void;
+}): Promise<void> {
+  const checked = validateMainMessageEditBeforeSubmit(params.validationInput);
+  if (checked.kind === "blocked") return;
+  if (checked.kind === "notice") {
+    params.onNotice(checked.message, false);
+    return;
+  }
+  if (checked.kind === "error") {
+    params.onEditError(checked.message);
+    return;
+  }
+  params.onStartSubmitting();
+  try {
+    const out = await params.submitMessageEdit({
+      threadId: checked.threadId,
+      turnId: checked.turnId,
+      messageId: params.validationInput.messageId,
+      prompt: checked.prompt,
+      ...(checked.quotesPayload.length > 0 ? { quotes: checked.quotesPayload } : {}),
+      ...(params.historyHead ? { historyHead: params.historyHead } : {}),
+      ...(checked.modelSettingsSupported && checked.model ? { model: checked.model } : {}),
+      ...(checked.modelSettingsSupported && checked.reasoningEffort ? { reasoningEffort: checked.reasoningEffort } : {}),
+    });
+    if (out.status === "completed") {
+      params.clearUnread(checked.threadId);
+      params.onClearEdit();
+      // 用户要求（2026-12-03）：编辑消息确认送达后不走 selectThread(force: true) 清屏，
+      // 而是原位保留编辑前历史与新发送气泡，随后用静默 reloadThread 对齐服务端元数据与分页游标。（LP-0630 按 6072e9be6 恢复）
+      if (params.isStillSameScope()) {
+        if (out.needsFullSelect) {
+          void Promise.resolve(params.forceSelectThread(checked.threadId)).catch(() => {});
+        } else {
+          void Promise.resolve(params.reloadThread(checked.threadId)).catch(() => {});
+        }
+      }
+      // 用户要求（2026-12-03）优化历史消息编辑响应速度：
+      // 主会话详情同步完成后立即结束活动锁与编辑态，侧栏列表改为后台异步刷新，不再阻塞用户继续操作。（LP-0630 按 6072e9be6 恢复）
+      void Promise.resolve(params.loadSidebar()).catch(() => {});
+      return;
+    }
+    const stillEditing = params.isStillEditingThis();
+    if (out.status === "failed" && out.revertedBeforeFail) {
+      if (stillEditing) {
+        params.onClearEdit();
+        if (params.isStillSameSelection()) {
+          const restored = restoreRevertedMessageEditToDraft({
+            currentDraft: params.getCurrentDraft(),
+            preservedText: params.validationInput.text,
+            originalText: params.validationInput.originalText,
+            preservedQuotes: params.validationInput.quotes,
+            preservedInlineQuotes: params.validationInput.inlineQuotes,
+          });
+          if (restored) {
+            params.applyRestoredDraft(restored);
+            // 按 6072e9be6 恢复（LP-0093 C2-0191）：旧位置 scripts/harness-ui-state/02-attachments-fast-usage.case.mjs:1147-1165；
+            // 安全回填正文后聚焦主输入区 #prompt 便于用户直接重新发送。
+            params.focusPromptEditor?.();
+          }
+        }
+      }
+      params.onNotice(out.error || "历史已回退，修改后的消息未发送，可直接重新发送", true);
+      if (params.isStillSameScope()) {
+        void Promise.resolve(params.forceSelectThread(checked.threadId)).catch(() => {});
+      }
+      return;
+    }
+    if (stillEditing && out.status === "failed" && !out.revertedBeforeFail && out.errorCode === "agyOnboardingRequired") {
+      params.onEditOnboarding({
+        message: out.error ?? "",
+        command: out.onboardingCommand ?? "",
+        instanceLabel: out.instanceLabel ?? "",
+        launching: false,
+        launched: false,
+        launchError: "",
+        revealCommand: false,
+      });
+      return;
+    }
+    if (out.error) {
+      if (stillEditing) params.onEditError(out.error);
+      else params.onNotice(out.error, true);
+    }
+  } catch (rawError) {
+    const err = rawError as { readonly message?: string } | null;
+    const msg = err?.message || "编辑重发失败";
+    if (params.isStillEditingThis()) {
+      params.onEditError(msg);
+    } else {
+      params.onNotice(msg, true);
+    }
+  } finally {
+    params.onFinishSubmitting();
+  }
+}
+
+// 按 6072e9be6 恢复（LP-0228）：主面板提交审批/提问/表单前统一核对只读态与按后端独立的审批权限。
+export function canSubmitMainPaneApproval(params: {
+  readonly target: BackendCapabilityTarget;
+  readonly sessionSnapshot: BackendCapabilitySessionSnapshot | null | undefined;
+  readonly readOnly: boolean;
+}): boolean {
+  return resolvePaneApprovalsAllowed(params.target, params.sessionSnapshot, params.readOnly);
+}
+
+// 按 6072e9be6 恢复（LP-0562）：旧位置 assets/harness/features/conversation/history-view.js:736-740
+// 消息复制文本为空时明确提示「这条消息没有可复制的文字」，绝不静默忽略。
+export function dispatchMessageCopyText(
+  value: string,
+  handlers: {
+    readonly copyText: (text: string) => void;
+    readonly showNotice: (message: string, isError?: boolean) => void;
+  },
+): boolean {
+  if (!value || !value.trim()) {
+    handlers.showNotice("这条消息没有可复制的文字");
+    return false;
+  }
+  handlers.copyText(value);
+  return true;
+}
+
+export { type ComposerSendTarget, isSameComposerSendTarget, mapTurnIndexResponseToNavEntries, mapTurnJumpOutcomeToNavResult };
+
+// 按 6072e9be6 恢复（LP-0456）：旧位置 assets/harness/features/approvals.js:398-470
+// 完整透传 optionId / optionIndex / feedback，确保 Claude 计划审批原生批准编号与修改意见送达 approvalController。
+export function buildApprovalSubmitOptions(decision: ApprovalDecision, extra?: ApprovalDecisionExtra) {
+  return {
+    decision,
+    optionId: extra?.optionId,
+    optionIndex: extra?.optionIndex,
+    feedback: extra?.feedback,
+  };
+}
+
+// LP-0845-PURE-START
+// 按 6072e9be6 恢复（LP-0845）：旧位置 assets/harness/features/global-input.js:71-160 与 assets/harness/features/session/related.js:734
+const ACTIVE_COMPUTER_USE_STATUSES = new Set(["active", "inProgress", "running", "pending"]);
+
+function isComputerUseTurnItem(item: Readonly<Record<string, unknown>> | null | undefined): boolean {
+  if (!item || typeof item !== "object") return false;
+  const meta = item._meta as Readonly<Record<string, unknown>> | undefined;
+  const result = item.result as Readonly<Record<string, unknown>> | undefined;
+  const resultMeta = result?._meta as Readonly<Record<string, unknown>> | undefined;
+  const surfaces = [item.toolSurface, meta?.["codex/toolSurface"], resultMeta?.["codex/toolSurface"]];
+  if (
+    surfaces.some(surface => Boolean(surface && typeof surface === "object" && (surface as { readonly kind?: unknown }).kind === "browserUse")) ||
+    item.pluginId === "unified-computer-use@openai-bundled"
+  ) {
+    return true;
+  }
+  const args = item.arguments as Readonly<Record<string, unknown>> | undefined;
+  const names = [item.tool, item.name, item.server, item.pluginId, item.type, args?.name, args?.tool, result?.name]
+    .filter((value): value is string => typeof value === "string")
+    .join(" ");
+  return /(?:computer|browser)[\s_-]*use/i.test(names);
+}
+
+function isTurnsComputerUseActive(turns: readonly Readonly<Record<string, unknown>>[] | null | undefined): boolean {
+  if (!Array.isArray(turns) || turns.length === 0) return false;
+  for (let t = turns.length - 1; t >= 0; t -= 1) {
+    const turn = turns[t];
+    const rawStatus = turn?.status;
+    const turnStatus =
+      typeof rawStatus === "string"
+        ? rawStatus
+        : rawStatus && typeof rawStatus === "object"
+          ? String((rawStatus as { readonly status?: unknown; readonly type?: unknown }).status ?? (rawStatus as { readonly type?: unknown }).type ?? "")
+          : "";
+    if (!ACTIVE_COMPUTER_USE_STATUSES.has(turnStatus)) continue;
+    const items = Array.isArray(turn?.items) ? (turn.items as readonly Readonly<Record<string, unknown>>[]) : [];
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const item = items[i];
+      if (!isComputerUseTurnItem(item)) continue;
+      const rawItemStatus = item?.status;
+      const itemStatus =
+        typeof rawItemStatus === "string"
+          ? rawItemStatus
+          : rawItemStatus && typeof rawItemStatus === "object"
+            ? String((rawItemStatus as { readonly status?: unknown }).status ?? "")
+            : "";
+      if (ACTIVE_COMPUTER_USE_STATUSES.has(itemStatus) || (!itemStatus && i === items.length - 1)) return true;
+    }
+  }
+  return false;
+}
+
+export interface WorkspaceGlobalInputHooksInput {
+  readonly creating: boolean;
+  readonly selectedThreadId: string | null;
+  readonly readOnly: boolean;
+  readonly connected: boolean;
+  readonly sideThreadsEnabled?: boolean;
+  readonly createSidePending: boolean;
+  readonly onCreateSideThread: () => void;
+  readonly turns?: readonly Readonly<Record<string, unknown>>[];
+  readonly isProtocolComputerUseActive?: () => boolean;
+  readonly stopComputerUse: () => Promise<unknown> | void;
+  readonly isQueueDragging: () => boolean;
+  readonly finishQueueDrag: () => void;
+  readonly isRelatedSessionOpen: () => boolean;
+  readonly returnToParentSession: () => Promise<unknown> | void;
+  readonly isSideCreationOpen: () => boolean;
+  readonly requestSideCreationBack: () => void;
+  readonly dismissQuoteSelectionToolbar: () => boolean;
+  readonly onSyncMobileSubagentPopstate: (state: unknown) => void;
+  readonly onPassiveRestoreFocus?: () => void;
+  readonly closeTopReactOverlay: (reason: string) => boolean;
+  readonly onError: (message: string) => void;
+}
+
+export function createWorkspaceGlobalInputHooks(
+  input: WorkspaceGlobalInputHooksInput,
+): Partial<Omit<ShellGlobalInputOptions, "isSessionsRoute" | "mobileSidebarOpen" | "closeMobileSidebar" | "isSessionWindow" | "sessionTitle">> {
+  return {
+    canCreateSideThread: () =>
+      !input.creating &&
+      Boolean(input.selectedThreadId) &&
+      input.sideThreadsEnabled !== false &&
+      !input.readOnly &&
+      input.connected &&
+      !input.createSidePending,
+    onCreateSideThread: input.onCreateSideThread,
+    isComputerUseRunning: () => isTurnsComputerUseActive(input.turns) || input.isProtocolComputerUseActive?.() === true,
+    stopComputerUse: input.stopComputerUse,
+    isQueueDragging: input.isQueueDragging,
+    finishQueueDrag: input.finishQueueDrag,
+    isRelatedSessionOpen: input.isRelatedSessionOpen,
+    returnToParentSession: input.returnToParentSession,
+    isSideCreationOpen: input.isSideCreationOpen,
+    requestSideCreationBack: input.requestSideCreationBack,
+    dismissQuoteSelectionToolbar: input.dismissQuoteSelectionToolbar,
+    onSyncMobileSubagentPopstate: input.onSyncMobileSubagentPopstate,
+    onPassiveRestoreFocus: input.onPassiveRestoreFocus,
+    closeTopReactOverlay: input.closeTopReactOverlay,
+    onError: input.onError,
+  };
+}
+
+export function resolveRelatedSessionHeaderState(params: {
+  readonly creating: boolean;
+  readonly selectedThreadId: string | null;
+  readonly thread: Readonly<Record<string, unknown>> | null | undefined;
+  readonly relatedView?: { readonly kind?: string; readonly threadId?: string; readonly parentThreadId?: string } | null;
+  readonly models: readonly { readonly id: string; readonly model?: string; readonly label?: string; readonly displayName?: string }[];
+  readonly onBack?: () => void;
+}): RelatedSessionHeaderState | null {
+  if (params.creating || !params.selectedThreadId) return null;
+  const viewKindRaw = readNonEmptyString(params.thread?.viewKind);
+  const relatedMatch = params.relatedView && params.relatedView.threadId === params.selectedThreadId ? params.relatedView : null;
+  const kind: "side" | "subagent" | null =
+    viewKindRaw === "side" || viewKindRaw === "subagent"
+      ? viewKindRaw
+      : relatedMatch?.kind === "side" || relatedMatch?.kind === "subagent"
+        ? relatedMatch.kind
+        : null;
+  if (!kind) return null;
+  const rawModel = readNonEmptyString(params.thread?.model);
+  const matchedModel = rawModel ? params.models.find(m => m.id === rawModel || m.model === rawModel) : undefined;
+  const modelLabel = matchedModel?.label || matchedModel?.displayName || rawModel || undefined;
+  const rawEffort = readNonEmptyString(params.thread?.reasoningEffort);
+  const effortLabel = rawEffort ? formatReasoningEffortLabel(rawEffort) : undefined;
+  return {
+    kind,
+    title: readNonEmptyString(params.thread?.title) ?? undefined,
+    modelLabel,
+    effortLabel,
+    readOnly: kind === "subagent" || params.thread?.readOnly === true,
+    onBack: params.onBack,
+  };
+}
+
+// 按 6072e9be6 恢复（LP-0726）：旧位置 assets/harness/features/shell.js:161,181；
+// 透传异步 onReturnToParent Promise 给 WorkspaceApp，不得用 void 吞掉异常，确保返回主会话失败弹出 danger toast。
+export function buildWorkspaceRelatedHeader(params: {
+  readonly creating: boolean;
+  readonly selectedThreadId: string | null;
+  readonly thread: Readonly<Record<string, unknown>> | null | undefined;
+  readonly relatedView?: { readonly kind?: string; readonly threadId?: string; readonly parentThreadId?: string } | null;
+  readonly models: readonly { readonly id: string; readonly model?: string; readonly label?: string; readonly displayName?: string }[];
+  readonly onReturnToParent: () => Promise<unknown> | void;
+}): RelatedSessionHeaderState | null {
+  return resolveRelatedSessionHeaderState({
+    creating: params.creating,
+    selectedThreadId: params.selectedThreadId,
+    thread: params.thread,
+    relatedView: params.relatedView,
+    models: params.models,
+    onBack: () => params.onReturnToParent(),
+  });
+}
+// LP-0845-PURE-END
+
+/**
+ * 按 6072e9be6 恢复（LP-0661）：旧位置 assets/harness/features/remote-access.js:300,951-1006
+ * 远程会话页统一经 RuntimeTransport 发起 /api/desktop/remote-access/* 请求，遇 401 自动走本机授权恢复管道，遇 403 转为权限受阻态。
+ */
+export function createWorkspaceRemoteAccessAdapter(transport: Pick<RuntimeTransport, "request">, isDesktopClient: () => boolean): RemoteAccessApiAdapter {
+  return createRemoteAccessApiAdapterFromCommand(
+    async (action, payload = {}, signal) => {
+      const endpoint = buildLocalRemoteAccessEndpoint(action);
+      try {
+        return await transport.request(endpoint, { method: "POST", body: payload, signal });
+      } catch (error) {
+        const err = error as { readonly status?: number; readonly code?: number; readonly message?: string } | null | undefined;
+        if (err?.status === 403 || err?.code === 403) {
+          throw new RemoteAccessPermissionError(err.message || REMOTE_ACCESS_DESKTOP_ONLY_MESSAGE);
+        }
+        throw error;
+      }
+    },
+    { isDesktopClient },
+  );
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0769）：旧位置 assets/harness/session-menu.js:184,256,869,960
+ * 推导顶栏会话主菜单的授权可读态（驱动「当前授权不可用」提示）与侧边整页视图态（驱动禁用「N 完成」入口）。
+ */
+export function resolveSideSessionMenuAccess(params: {
+  readonly authenticated: boolean;
+  readonly deviceId?: string | null;
+  readonly authScope?: string | null;
+  readonly creating: boolean;
+  readonly selectedThreadId?: string | null;
+  readonly relatedHeader?: RelatedSessionHeaderState | null;
+  readonly threadViewKind?: string | null;
+  readonly relatedViewKind?: string | null;
+}): { readonly canRead: boolean; readonly sideThreadView: boolean } {
+  const hasThread = !params.creating && Boolean(params.selectedThreadId);
+  const canRead = Boolean(params.authenticated && params.deviceId && params.authScope && hasThread);
+  const sideThreadView = Boolean(hasThread && (params.relatedHeader?.kind === "side" || params.threadViewKind === "side" || params.relatedViewKind === "side"));
+  return { canRead, sideThreadView };
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0062 C2-0460）：旧位置 assets/harness/features/composer/session-send-controller.js:1805-1837。
+ * 压缩锁定期间普通提交前经 compactionQueueSendReason 校验未知回执、旧设备授权与服务端排队能力。
+ */
+export function resolveCompactionSubmitBlockReason(params: {
+  readonly creating: boolean;
+  readonly threadId: string | null | undefined;
+  readonly goalMode?: boolean;
+  readonly scheduledAtMs?: number | null;
+  readonly compactionLocked: boolean;
+}): string {
+  if (params.creating || !params.threadId || !params.compactionLocked || params.goalMode || params.scheduledAtMs) return "";
+  return String(compactionQueueSendReason(params.threadId) || "");
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0031）：旧位置 scripts/conversation-pane-parity-lifecycle.test.mjs:584-620 & core/pane-registry.js:427-448；
+ * PC 桌面细指针点击侧栏切换至另一会话时自动聚焦主输入框（M2-P0-5：不拦截侧栏按钮 .thread-row），
+ * 同会话重点击、被动 replaceHistory、外部可编辑控件聚焦以及手机/Android/粗指针环境均不强切焦点。
+ */
+export function shouldAutoFocusComposerOnSessionSwitch(params: {
+  readonly isReclickingActiveThread: boolean;
+  readonly replaceHistory?: boolean;
+  readonly isMobileLayout: boolean;
+  readonly isAndroidContainer: boolean;
+  readonly coarsePointer: boolean;
+  readonly documentHidden: boolean;
+  readonly hasOpenDialog: boolean;
+  readonly activeElementTag: string;
+  readonly activeElementEditable: boolean;
+  readonly activeElementInsideMainPane: boolean;
+  readonly promptDisabled: boolean;
+  readonly promptInertOrHidden: boolean;
+}): boolean {
+  if (params.isReclickingActiveThread || params.replaceHistory === true) return false;
+  if (params.isMobileLayout || params.isAndroidContainer || params.coarsePointer) return false;
+  if (params.documentHidden || params.hasOpenDialog || params.promptDisabled || params.promptInertOrHidden) return false;
+  if (!params.activeElementInsideMainPane) {
+    const tag = params.activeElementTag.toUpperCase();
+    if (params.activeElementEditable || tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0031）：旧位置 scripts/conversation-pane-parity-lifecycle.test.mjs:734-760；
+ * 管理 Ctrl+Alt+S 新建侧边会话的延迟聚焦令牌；加载期间用户点回主区或取消创建即撤销令牌，杜绝迟到抢焦。
+ */
+export function createPendingSideFocusController() {
+  let armedRequestId: string | null = null;
+  return {
+    arm(requestId: string) {
+      armedRequestId = requestId;
+    },
+    cancel(requestId?: string) {
+      if (!requestId || armedRequestId === requestId) armedRequestId = null;
+    },
+    consume(requestId: string, onFocus: () => void): boolean {
+      if (!requestId || armedRequestId !== requestId) return false;
+      armedRequestId = null;
+      onFocus();
+      return true;
+    },
+    getArmedRequestId: () => armedRequestId,
+  };
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0127）：旧位置 scripts/harness-ui-state/08-reconnect-side-drafts.case.mjs:5339-5364；
+ * 统一草稿脏标记对比与 pagehide/visibilitychange(hidden)/切会话同步冲刷：仅实际改动标脏并落盘，未改动离开零写入。
+ */
+export function createDraftFlushController<TDraft extends Parameters<typeof areDraftContentsEqual>[0]>(params: {
+  readonly isAuthenticated: () => boolean;
+  readonly getTargetThreadId: () => string | null;
+  readonly getCurrentDraft: () => TDraft;
+  readonly saveDraft: (threadId: string | null, draft: TDraft) => void;
+}) {
+  let dirty = false;
+  return {
+    isDirty: () => dirty,
+    markDirty() {
+      dirty = true;
+    },
+    clearDirty() {
+      dirty = false;
+    },
+    markIfChanged(prev: TDraft, next: TDraft): boolean {
+      if (areDraftContentsEqual(prev, next)) return false;
+      dirty = true;
+      return true;
+    },
+    flushIfDirty(): boolean {
+      if (!dirty || !params.isAuthenticated()) return false;
+      dirty = false;
+      params.saveDraft(params.getTargetThreadId(), params.getCurrentDraft());
+      return true;
+    },
+    bindLifecycleFlush(
+      win: Pick<Window, "addEventListener" | "removeEventListener"> | null | undefined,
+      doc: (Pick<Document, "addEventListener" | "removeEventListener"> & { readonly hidden?: boolean }) | null | undefined,
+    ): () => void {
+      const onPageHide = () => {
+        if (!dirty || !params.isAuthenticated()) return;
+        dirty = false;
+        params.saveDraft(params.getTargetThreadId(), params.getCurrentDraft());
+      };
+      const onVisibilityChange = () => {
+        if (doc?.hidden) onPageHide();
+      };
+      win?.addEventListener("pagehide", onPageHide);
+      doc?.addEventListener("visibilitychange", onVisibilityChange);
+      return () => {
+        win?.removeEventListener("pagehide", onPageHide);
+        doc?.removeEventListener("visibilitychange", onVisibilityChange);
+      };
+    },
+  };
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0168）：旧位置 scripts/harness-ui-state/04-permissions-composer-theme.case.mjs:1486-1567 & session-menu.js:1102；
+ * 关联整页覆盖或移动端/Android 全屏阅读器/侧边创建覆盖下层会话主菜单时返回 true（PC 三列分栏阅读器不算覆盖）。
+ */
+export function resolveSideSessionMenuCovered(params: {
+  readonly relatedHeader: unknown;
+  readonly hasRelatedSessionView: boolean;
+  readonly isMobileLayout: boolean;
+  readonly isAndroidContainer: boolean;
+  readonly readerOpen: boolean;
+  readonly mobileSideCreationOpen: boolean;
+}): boolean {
+  if (Boolean(params.relatedHeader) || params.hasRelatedSessionView) return true;
+  return Boolean((params.isMobileLayout || params.isAndroidContainer) && (params.readerOpen || params.mobileSideCreationOpen));
+}
+
+export interface WorkspaceFileMentionSearchState {
+  readonly list: readonly WorkspaceFileCandidate[];
+  readonly loading: boolean;
+  readonly phase: FileMentionMenuPhase;
+  readonly errorMessage: string;
+}
+
+export interface WorkspaceFileMentionTarget {
+  readonly threadId?: string;
+  readonly projectId?: string;
+}
+
+function normalizeMentionPath(rawPath: string): { readonly path: string; readonly isDirHint: boolean } {
+  const trimmed = String(rawPath ?? "")
+    .trim()
+    .replace(/\\/g, "/");
+  const isDirHint = trimmed.endsWith("/");
+  const clean = trimmed.replace(/^\/+|\/+$/g, "");
+  return { path: clean, isDirHint };
+}
+
+/** 按 6072e9be6 恢复（LP-0530）：旧位置 session-menu-controller.js:1260-1293，空查询本地已打开文件与缓存变更零延迟兜底列表。 */
+export function buildLocalEmptyQueryMentionItems(
+  openPaths: readonly string[],
+  cachedChanges: readonly { readonly path?: string; readonly status?: string }[],
+): WorkspaceFileCandidate[] {
+  const changeStatusByPath = new Map<string, string>();
+  for (const entry of cachedChanges) {
+    const norm = normalizeMentionPath(entry?.path ?? "").path;
+    if (!norm || changeStatusByPath.has(norm)) continue;
+    changeStatusByPath.set(norm, String(entry?.status || "M").trim() || "M");
+  }
+  const seen = new Set<string>();
+  const list: WorkspaceFileCandidate[] = [];
+  for (const raw of openPaths) {
+    const parsed = normalizeMentionPath(raw);
+    if (!parsed.path || seen.has(parsed.path)) continue;
+    seen.add(parsed.path);
+    const status = changeStatusByPath.get(parsed.path) || "";
+    list.push({
+      path: parsed.path,
+      isDir: parsed.isDirHint,
+      modified: Boolean(status),
+      changeStatus: status || undefined,
+    });
+  }
+  for (const [filePath, status] of changeStatusByPath) {
+    if (seen.has(filePath)) continue;
+    seen.add(filePath);
+    list.push({
+      path: filePath,
+      isDir: false,
+      modified: true,
+      changeStatus: status,
+    });
+  }
+  return list.slice(0, 60);
+}
+
+/** 按 6072e9be6 恢复（LP-0530）：旧位置 session-menu-controller.js:1295-1340，将本地打开文件置顶并合并去重远端工作区文件。 */
+export function mergeEmptyQueryMentionItems(
+  openPaths: readonly string[],
+  cachedChanges: readonly { readonly path?: string; readonly status?: string }[],
+  remoteItems: readonly WorkspaceFileCandidate[],
+): WorkspaceFileCandidate[] {
+  const remoteByPath = new Map<string, WorkspaceFileCandidate>();
+  for (const item of remoteItems) {
+    const norm = normalizeMentionPath(item.path).path;
+    if (norm && !remoteByPath.has(norm)) remoteByPath.set(norm, { ...item, path: norm });
+  }
+  const cachedStatusByPath = new Map<string, string>();
+  for (const entry of cachedChanges) {
+    const norm = normalizeMentionPath(entry?.path ?? "").path;
+    if (norm && !cachedStatusByPath.has(norm)) cachedStatusByPath.set(norm, String(entry?.status || "M").trim() || "M");
+  }
+  const seen = new Set<string>();
+  const merged: WorkspaceFileCandidate[] = [];
+  for (const raw of openPaths) {
+    const parsed = normalizeMentionPath(raw);
+    if (!parsed.path || seen.has(parsed.path)) continue;
+    seen.add(parsed.path);
+    const hit = remoteByPath.get(parsed.path);
+    if (hit) {
+      merged.push(hit);
+    } else {
+      const status = cachedStatusByPath.get(parsed.path) || "";
+      merged.push({ path: parsed.path, isDir: parsed.isDirHint, modified: Boolean(status), changeStatus: status || undefined });
+    }
+  }
+  for (const item of remoteByPath.values()) {
+    if (seen.has(item.path)) continue;
+    seen.add(item.path);
+    merged.push(item);
+  }
+  return merged.slice(0, 60);
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0530）：旧位置 assets/harness/features/composer/session-menu-controller.js:1342-1763；
+ * 统一管理 @ 文件检索的 TTL 缓存、本地空查询兜底、离线错误态、80/100ms 防抖、AbortController 中止与 workspaceMentionSearch 能力降级文案。
+ */
+export function createWorkspaceFileMentionSearchController(params: {
+  readonly isOnline: () => boolean;
+  readonly getSupportsMentionSearch: () => boolean;
+  readonly getScopeKey: () => string;
+  readonly readLocalOpenFilePaths: () => readonly string[];
+  readonly readLocalCachedChanges: () => readonly { readonly path?: string; readonly status?: string }[];
+  readonly searchRemote: (
+    target: WorkspaceFileMentionTarget,
+    query: string,
+    opts: { readonly supportsMentionSearch: boolean; readonly signal: AbortSignal },
+  ) => Promise<
+    readonly { readonly path: string; readonly name?: string; readonly isDir?: boolean; readonly changed?: boolean; readonly changeStatus?: string }[]
+  >;
+  readonly onStateChange: (next: WorkspaceFileMentionSearchState) => void;
+  readonly setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  readonly clearTimer?: (id: ReturnType<typeof setTimeout>) => void;
+  readonly now?: () => number;
+}) {
+  const CACHE_TTL_MS = 15_000;
+  const CACHE_MAX = 40;
+  const setTimer = params.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
+  const clearTimer = params.clearTimer ?? (id => clearTimeout(id));
+  const now = params.now ?? (() => Date.now());
+  const cache = new Map<string, { readonly ts: number; readonly items: readonly WorkspaceFileCandidate[] }>();
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let activeAbort: AbortController | null = null;
+  let reqSeq = 0;
+
+  const cancel = () => {
+    reqSeq += 1;
+    if (debounceTimer !== null) {
+      clearTimer(debounceTimer);
+      debounceTimer = null;
+    }
+    if (activeAbort) {
+      activeAbort.abort();
+      activeAbort = null;
+    }
+  };
+
+  const toCandidate = (raw: {
+    readonly path: string;
+    readonly isDir?: boolean;
+    readonly changed?: boolean;
+    readonly changeStatus?: string;
+  }): WorkspaceFileCandidate => ({
+    path: raw.path,
+    isDir: raw.isDir === true,
+    modified: raw.changed === true || Boolean(raw.changeStatus),
+    changeStatus: raw.changeStatus || undefined,
+  });
+
+  const search = (target: WorkspaceFileMentionTarget | null, rawQuery: string) => {
+    const qStr = String(rawQuery ?? "").trim();
+    if (!target || (!target.threadId && !target.projectId)) {
+      cancel();
+      params.onStateChange({ list: [], loading: false, phase: "no-project", errorMessage: "" });
+      return;
+    }
+    const scope = params.getScopeKey();
+    const cacheKey = JSON.stringify([scope, target.threadId ?? "", target.projectId ?? "", qStr.toLowerCase()]);
+    const hit = cache.get(cacheKey);
+    if (hit && now() - hit.ts <= CACHE_TTL_MS) {
+      cancel();
+      const items = qStr ? hit.items : mergeEmptyQueryMentionItems(params.readLocalOpenFilePaths(), params.readLocalCachedChanges(), hit.items);
+      params.onStateChange({ list: items, loading: false, phase: "ready", errorMessage: "" });
+      return;
+    }
+    if (hit) cache.delete(cacheKey);
+
+    const localItems = qStr ? [] : buildLocalEmptyQueryMentionItems(params.readLocalOpenFilePaths(), params.readLocalCachedChanges());
+    if (!params.isOnline()) {
+      cancel();
+      if (localItems.length > 0) {
+        params.onStateChange({ list: localItems, loading: false, phase: "ready", errorMessage: "" });
+      } else {
+        params.onStateChange({ list: [], loading: false, phase: "error", errorMessage: "连接已中断，暂时无法搜索工作区文件" });
+      }
+      return;
+    }
+
+    if (localItems.length > 0) {
+      params.onStateChange({ list: localItems, loading: false, phase: "ready", errorMessage: "" });
+    } else {
+      params.onStateChange({ list: [], loading: true, phase: "loading", errorMessage: "" });
+    }
+
+    cancel();
+    const currentSeq = ++reqSeq;
+    const delayMs = qStr ? 100 : 80;
+    debounceTimer = setTimer(() => {
+      debounceTimer = null;
+      if (currentSeq !== reqSeq || params.getScopeKey() !== scope) return;
+      const controller = new AbortController();
+      activeAbort = controller;
+      const supportsMentionSearch = params.getSupportsMentionSearch();
+      void params
+        .searchRemote(target, qStr, { supportsMentionSearch, signal: controller.signal })
+        .then(remoteRaw => {
+          if (activeAbort === controller) activeAbort = null;
+          if (controller.signal.aborted || currentSeq !== reqSeq || params.getScopeKey() !== scope) return;
+          const normalized = remoteRaw.map(toCandidate);
+          if (cache.has(cacheKey)) cache.delete(cacheKey);
+          cache.set(cacheKey, { ts: now(), items: normalized });
+          if (cache.size > CACHE_MAX) {
+            const oldest = cache.keys().next().value;
+            if (oldest !== undefined) cache.delete(oldest);
+          }
+          const finalItems = qStr ? normalized : mergeEmptyQueryMentionItems(params.readLocalOpenFilePaths(), params.readLocalCachedChanges(), normalized);
+          params.onStateChange({ list: finalItems, loading: false, phase: "ready", errorMessage: "" });
+        })
+        .catch(error => {
+          if (activeAbort === controller) activeAbort = null;
+          const errObj = error as { readonly name?: string; readonly message?: string } | null | undefined;
+          if (controller.signal.aborted || errObj?.name === "AbortError" || currentSeq !== reqSeq || params.getScopeKey() !== scope) return;
+          if (!qStr && localItems.length > 0) return;
+          const msg =
+            (typeof errObj?.message === "string" && errObj.message.trim()) ||
+            (supportsMentionSearch ? "读取工作区文件失败" : "当前服务暂不支持工作区 @ 文件检索，请更新服务");
+          params.onStateChange({ list: [], loading: false, phase: "error", errorMessage: msg });
+        });
+    }, delayMs);
+  };
+
+  return {
+    search,
+    cancel,
+    clearCache() {
+      cache.clear();
+    },
+  };
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0627）：旧位置 assets/harness/features/messages/message-edit.js:749-759；
+ * 精准分离 submitting / locked / unavailable：仅 busy/pending/submitting 进入 locked 禁用取消按钮并置 aria-busy，
+ * 断线/只读/停止/压缩/运行中/目标陈旧归入 unavailable，允许用户取消退出编辑并在状态行展示“会话状态已变化”提示。
+ */
+export function resolveInlineMessageEditLocks(params: {
+  readonly editBusy: boolean;
+  readonly editThreadId: string | null;
+  readonly pendingAction: string | null;
+  readonly pendingThreadId: string | null;
+  readonly hasAnyPending: boolean;
+  readonly busy: boolean;
+  readonly connected: boolean;
+  readonly threadReadOnly: boolean;
+  readonly sentMessageEditAllowed: boolean;
+  readonly stopping: boolean;
+  readonly compactionLocked: boolean;
+  readonly isActiveThread: boolean;
+  readonly stale: boolean;
+}): {
+  readonly submitting: boolean;
+  readonly locked: boolean;
+  readonly unavailable: boolean;
+} {
+  const submitting = Boolean(
+    params.editBusy || (params.pendingAction === "editMessage" && params.editThreadId && params.pendingThreadId === params.editThreadId),
+  );
+  const locked = Boolean(params.busy || params.hasAnyPending || submitting);
+  const unavailable = Boolean(
+    !params.connected ||
+      params.threadReadOnly ||
+      !params.sentMessageEditAllowed ||
+      params.stopping ||
+      params.compactionLocked ||
+      params.isActiveThread ||
+      params.stale,
+  );
+  return { submitting, locked, unavailable };
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0653）：旧位置 assets/harness/features/quotes/render.js:236-267
+ * 向 ConversationPane 提供 Diff 引用打开变更详情桥接；变更已提交/撤销返回 false 供 locateQuoteTarget 降级打开当前文件。
+ */
+export async function openWorkspaceQuoteChangeLink(params: {
+  readonly hasReaderTarget: boolean;
+  readonly activeScopeKey: string | null;
+  readonly reader: {
+    readonly openChange: (
+      target: { readonly scopeKey?: string; readonly threadId?: string | null; readonly projectId?: string | null },
+      change: { readonly path: string; readonly section: "staged" | "unstaged" | "untracked"; readonly repository?: string },
+      opts?: { readonly line?: number | null; readonly singleInstance?: boolean },
+    ) => Promise<boolean>;
+  };
+  readonly readerIdentity: { readonly scopeKey?: string; readonly threadId?: string | null; readonly projectId?: string | null };
+  readonly isMobile: boolean;
+  readonly path: string;
+  readonly options?: { readonly section?: string; readonly repository?: string; readonly line?: number; readonly projectId?: string | null };
+}): Promise<boolean> {
+  if (!params.hasReaderTarget || !params.activeScopeKey || !params.path) return false;
+  const rawSection = params.options?.section;
+  const section: "staged" | "unstaged" | "untracked" =
+    rawSection === "staged" || rawSection === "untracked" || rawSection === "unstaged" ? rawSection : "unstaged";
+  const targetIdentity =
+    params.options?.projectId && !params.readerIdentity.projectId ? { ...params.readerIdentity, projectId: params.options.projectId } : params.readerIdentity;
+  return params.reader.openChange(
+    targetIdentity,
+    { path: params.path, section, ...(params.options?.repository ? { repository: params.options.repository } : {}) },
+    { line: params.options?.line ?? null, singleInstance: params.isMobile },
+  );
+}
+
+function projectThreadActiveGoal(rawGoal: unknown): ActiveGoalSnapshot | null {
+  if (!rawGoal || typeof rawGoal !== "object" || Array.isArray(rawGoal)) return null;
+  const rec = rawGoal as Record<string, unknown>;
+  const objective = typeof rec.objective === "string" ? rec.objective.trim() : "";
+  const rawStatus = typeof rec.status === "string" ? rec.status.trim() : "";
+  if (!objective || !rawStatus || rawStatus === "complete" || rawStatus === "completed") return null;
+  const mappedStatus = (rawStatus === "active" ? "running" : rawStatus) as ActiveGoalSnapshot["status"];
+  return {
+    ...(rec as unknown as ActiveGoalSnapshot),
+    prompt: objective,
+    status: mappedStatus,
+  };
+}
 
 export interface WorkspaceRootAppProps {
   readonly hostDeps?: WorkspaceHostDeps;
@@ -62,10 +1587,18 @@ export interface WorkspaceRootAppProps {
 }
 
 type ConfirmActionState =
-  | { readonly kind: "delete"; readonly thread: SidebarThreadEntry }
+  | { readonly kind: "delete"; readonly thread: SidebarThreadEntry; readonly expectedDeviceId?: string }
   | { readonly kind: "remove-project"; readonly project: SidebarProjectEntry }
-  | { readonly kind: "logout" }
+  | { readonly kind: "logout"; readonly expectedDeviceId?: string }
   | { readonly kind: "claude-project-trust"; readonly instanceLabel: string; readonly trustPath: string }
+  | {
+      readonly kind: "protocol";
+      readonly title: string;
+      readonly body: string;
+      readonly confirmLabel: string;
+      readonly danger: boolean;
+      readonly className?: string;
+    }
   | null;
 type ModelCatalogState = {
   readonly owner: string;
@@ -118,6 +1651,51 @@ function defaultEffortForModel(model: ComposerModelCapability | undefined, allow
 
 // 按 v0.1.3 基线还原（UIP-0107 / UIP-0108 / new-chat-settings.js:93-138）：
 // 新建 Codex 会话经 POST /api/read/newSessionDefaults 同步生效默认模型、思考深度与权限模式，按授权域/实例/项目/目录版本隔离缓存。
+/**
+ * 按 6072e9be6 恢复（LP-0078 C2-1315）：旧位置 assets/harness/features/composer/new-chat.js。
+ * 新建会话切换项目或后端实例时严格保证顺序：先 bumpBinding 推进绑定代次，再 syncReceiptSelection 并清空旧默认设置。
+ */
+export function runNewChatTargetSwitch(steps: {
+  readonly bumpBinding: () => void;
+  readonly syncReceiptSelection: () => void;
+  readonly clearCreationDefaults: () => void;
+  readonly applyTarget: () => void;
+}): void {
+  steps.bumpBinding();
+  steps.syncReceiptSelection();
+  steps.clearCreationDefaults();
+  steps.applyTarget();
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0065 C2-0588 / LP-0078 C2-1318,C2-1320）：旧位置 features/conversation/receipt-context.js & 06-sidebar:5048。
+ * 按会话归属分发提示：静默忽略 AbortError，已删除/退役会话丢弃旧错误，后台会话错误暂存待切回补显，仅当前会话立即提示。
+ */
+export function dispatchThreadScopedNotice(params: {
+  readonly targetThreadId: string | null | undefined;
+  readonly activeThreadId: string | null | undefined;
+  readonly isRetired?: (threadId: string) => boolean;
+  readonly error?: unknown;
+  readonly message: string;
+  readonly isError?: boolean;
+  readonly showNotice: (message: string, isError?: boolean) => void;
+  readonly pushDeferred: (threadId: string, message: string) => void;
+}): "ignored" | "retired" | "deferred" | "shown" {
+  const errObj = params.error as { readonly name?: string } | null | undefined;
+  if (errObj?.name === "AbortError") return "ignored";
+  const text = params.message.trim();
+  if (!text) return "ignored";
+  const targetId = typeof params.targetThreadId === "string" ? params.targetThreadId.trim() : "";
+  if (targetId && params.isRetired?.(targetId)) return "retired";
+  const activeId = typeof params.activeThreadId === "string" ? params.activeThreadId.trim() : "";
+  if (targetId && activeId && activeId !== targetId) {
+    params.pushDeferred(targetId, text);
+    return "deferred";
+  }
+  params.showNotice(text, params.isError ?? true);
+  return "shown";
+}
+
 function useCodexCreationDefaults(
   activeKey: string,
   connected: boolean,
@@ -130,17 +1708,45 @@ function useCodexCreationDefaults(
     ) => Promise<T>;
   },
   showNotice: (message: string, isError?: boolean) => void,
-): CodexCreationDefaultsSnapshot | null {
+): { readonly defaults: CodexCreationDefaultsSnapshot | null; readonly loadDefaults: (force?: boolean) => Promise<CodexCreationDefaultsSnapshot | null> } {
   const cacheRef = useRef<Map<string, CodexCreationDefaultsSnapshot>>(new Map());
   const [state, setState] = useState<CodexCreationDefaultsSnapshot | null>(null);
 
+  const loadDefaults = useCallback(
+    async (force = false): Promise<CodexCreationDefaultsSnapshot | null> => {
+      if (!activeKey) return null;
+      if (!force) {
+        const cached = cacheRef.current.get(activeKey);
+        if (cached) {
+          setState(cached);
+          return cached;
+        }
+      }
+      const res = await transport.request<Record<string, unknown>>("/api/read/newSessionDefaults", {
+        method: "POST",
+        body: { backend: "codex", instanceId, projectId: projectId ?? "" },
+      });
+      const parsed = parseCodexCreationDefaults(res, activeKey);
+      if (!parsed) throw new Error("Codex 新会话默认设置返回无效，请重新读取");
+      cacheRef.current.set(activeKey, parsed);
+      setState(parsed);
+      return parsed;
+    },
+    [activeKey, instanceId, projectId, transport],
+  );
+
   useEffect(() => {
-    if (!activeKey || !connected) return;
+    if (!activeKey) {
+      setState(null);
+      return;
+    }
+    if (!connected) return;
     const cached = cacheRef.current.get(activeKey);
     if (cached) {
       setState(cached);
       return;
     }
+    setState(null);
     const controller = typeof AbortController === "function" ? new AbortController() : null;
     let cancelled = false;
     void transport
@@ -166,8 +1772,380 @@ function useCodexCreationDefaults(
     };
   }, [activeKey, connected, instanceId, projectId, showNotice, transport]);
 
-  if (!activeKey) return null;
-  return state?.key === activeKey ? state : (cacheRef.current.get(activeKey) ?? null);
+  const defaults = !activeKey ? null : state?.key === activeKey ? state : (cacheRef.current.get(activeKey) ?? null);
+  return { defaults, loadDefaults };
+}
+
+// ARCH-003 / UI-010 主会话输入区集中式操作门禁与实例启用态解析（LP-0488 按 6072e9be6 恢复：旧位置 assets/harness/features/composer/composer.js:86-173）
+// 回归防护（P1-2）：新建会话时 thread 与 selectedId 均为空，须优先按新建态目标实例解析 backend、instanceId 与 instanceEnabled，
+// 避免先回落默认 codex:local 导致停用 codex:local 后新建 Claude/Antigravity 会话被误判为实例停用。
+export interface MainComposerInstanceCatalogEntry {
+  readonly id: string;
+  readonly backend?: string;
+  readonly enabled?: boolean;
+  readonly connected?: boolean;
+  readonly ready?: boolean;
+  readonly label?: string;
+  readonly name?: string;
+  readonly connectionMode?: string;
+}
+
+export interface ResolvedMainComposerInstanceState {
+  readonly backend: ConversationBackend;
+  readonly instanceId: string;
+  readonly instanceEnabled: boolean;
+  readonly instanceDisabled: boolean;
+  readonly creationInstanceReady: boolean;
+}
+
+export function resolveMainComposerInstanceState(input: {
+  readonly creating: boolean;
+  readonly selectedThreadId: string | null;
+  readonly thread?: Readonly<{ readonly id?: string; readonly backend?: string; readonly instanceId?: string }> | null;
+  readonly selectedInstanceId?: string;
+  readonly instances: readonly MainComposerInstanceCatalogEntry[];
+  readonly checkInstanceEnabled?: (instanceId: string) => unknown;
+}): ResolvedMainComposerInstanceState {
+  const allInstances = Array.isArray(input.instances) ? input.instances : [];
+  const enabledList = allInstances.filter(item => item.enabled !== false);
+  const selectedId = typeof input.selectedInstanceId === "string" ? input.selectedInstanceId.trim() : "";
+
+  const isKnownEnabled = (targetId: string): boolean => {
+    if (!targetId) return allInstances.length === 0 || enabledList.length > 0;
+    const matched = allInstances.find(item => item.id === targetId);
+    if (matched) {
+      if (matched.enabled === false) return false;
+      if (typeof input.checkInstanceEnabled === "function") {
+        return resolveInstanceEnabledFlag(targetId, input.checkInstanceEnabled);
+      }
+      return true;
+    }
+    if (typeof input.checkInstanceEnabled === "function") {
+      return resolveInstanceEnabledFlag(targetId, input.checkInstanceEnabled);
+    }
+    return enabledList.some(item => item.id === targetId);
+  };
+
+  if (input.creating) {
+    const exactMatch = selectedId ? allInstances.find(item => item.id === selectedId) : undefined;
+    const fallbackEnabled = enabledList.find(item => item.connected !== false && item.ready !== false) ?? enabledList[0];
+    const targetEntry = exactMatch ?? fallbackEnabled ?? allInstances[0];
+    const backend: ConversationBackend = targetEntry
+      ? inferConversationBackend(targetEntry.backend, targetEntry.id)
+      : selectedId
+        ? inferConversationBackend(undefined, selectedId)
+        : "codex";
+    const instanceId = targetEntry?.id ?? selectedId;
+    const instanceEnabled = instanceId ? isKnownEnabled(instanceId) : enabledList.length > 0 || allInstances.length === 0;
+    return {
+      backend,
+      instanceId,
+      instanceEnabled,
+      instanceDisabled: !instanceEnabled,
+      creationInstanceReady: Boolean(targetEntry && targetEntry.enabled !== false && targetEntry.connected !== false && targetEntry.ready !== false),
+    };
+  }
+
+  const tid = typeof input.selectedThreadId === "string" ? input.selectedThreadId.trim() : "";
+  const threadInst = readNonEmptyString(input.thread?.instanceId);
+  const backend: ConversationBackend = tid ? inferConversationBackend(readNonEmptyString(input.thread?.backend), tid) : "codex";
+  const matchedByBackend =
+    enabledList.find(item => inferConversationBackend(item.backend, item.id) === backend) ??
+    allInstances.find(item => inferConversationBackend(item.backend, item.id) === backend);
+  const instanceId = threadInst ?? matchedByBackend?.id ?? "";
+  const instanceEnabled = instanceId ? isKnownEnabled(instanceId) : true;
+  return {
+    backend,
+    instanceId,
+    instanceEnabled,
+    instanceDisabled: Boolean(instanceId) && !instanceEnabled,
+    creationInstanceReady: true,
+  };
+}
+
+export function evaluateMainComposerGuards(input: Readonly<Record<string, unknown>>) {
+  return evaluateComposerGuards(buildComposerGuardSnapshot(input));
+}
+
+// 按 6072e9be6 恢复（LP-0540 / LP-0488）：旧位置 assets/harness/features/composer/session-send-controller.js:1517-1689 & composer.js:86-165；
+// 统一向 composer.submitMessage 透传发前门禁（含 instanceEnabled/删除锁定/编辑态/排队编辑/Fast与权限保存中/待确认回执/附件读取中/额度受限/在线态）与新建会话预读依赖。
+export function buildMainSubmitMessageInput(params: {
+  readonly ownerKey: SubmitMessageInput["ownerKey"];
+  readonly creating: boolean;
+  readonly threadId: string | null;
+  readonly projectId?: string;
+  readonly backend: ConversationBackend;
+  readonly instanceId: string;
+  readonly instanceEnabled?: boolean;
+  readonly capabilities: Readonly<Record<string, boolean | undefined>>;
+  readonly confirmClaudeProjectTrust?: SubmitMessageInput["confirmClaudeProjectTrust"];
+  readonly draft: SubmitMessageInput["draft"];
+  readonly connected: boolean;
+  readonly deleting: boolean;
+  readonly editingMessage: boolean;
+  readonly editingQueued: boolean;
+  readonly fastSaving: boolean;
+  readonly permissionsSaving?: boolean;
+  readonly hasPendingReceipt: boolean;
+  readonly attachmentsLoading: boolean;
+  readonly quotaLimited: boolean;
+  readonly rememberedNewChat?: SubmitMessageInput["rememberedNewChat"];
+  readonly loadCodexCreationDefaults?: SubmitMessageInput["loadCodexCreationDefaults"];
+  readonly isCreationContextCurrent?: () => boolean;
+  readonly configuredSendMode?: "queue" | "steer";
+  readonly goalSupported?: boolean;
+  readonly goalBlockReason?: string;
+}): SubmitMessageInput {
+  return {
+    ownerKey: params.ownerKey,
+    creating: params.creating,
+    threadId: params.threadId,
+    projectId: params.projectId,
+    backend: params.backend,
+    instanceId: params.instanceId,
+    ...(params.instanceEnabled !== undefined ? { instanceEnabled: params.instanceEnabled } : {}),
+    requireClaudeProjectTrust: params.creating && params.backend === "claude" && params.capabilities.claudeProjectTrust === true,
+    confirmClaudeProjectTrust: params.confirmClaudeProjectTrust,
+    draft: params.draft,
+    capabilities: params.capabilities,
+    connected: params.connected,
+    deleting: params.deleting,
+    editingMessage: params.editingMessage,
+    editingQueued: params.editingQueued,
+    fastSaving: params.fastSaving,
+    ...(params.permissionsSaving !== undefined ? { permissionsSaving: params.permissionsSaving } : {}),
+    hasPendingReceipt: params.hasPendingReceipt,
+    attachmentsLoading: params.attachmentsLoading,
+    quotaLimited: params.quotaLimited,
+    rememberedNewChat: params.rememberedNewChat ?? null,
+    ...(params.loadCodexCreationDefaults ? { loadCodexCreationDefaults: params.loadCodexCreationDefaults } : {}),
+    ...(params.isCreationContextCurrent ? { isCreationContextCurrent: params.isCreationContextCurrent } : {}),
+    ...(params.configuredSendMode ? { configuredSendMode: params.configuredSendMode } : {}),
+    ...(params.goalSupported !== undefined ? { goalSupported: params.goalSupported } : {}),
+    ...(params.goalBlockReason !== undefined ? { goalBlockReason: params.goalBlockReason } : {}),
+  };
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0087 C2-0038 / C2-0045）：旧位置 scripts/conversation-pane-parity-composer.test.mjs:139,324；
+ * 统一提交返包后的草稿收敛判定：
+ * - 切走会话或切换授权（!sameTarget）时，无论旧请求成功、入队还是 400 失败，绝不清空或覆盖当前会话草稿；
+ * - 同目标成功/入队时清空草稿；同目标失败时若输入框已被清空则回填原提交草稿，否则保留当前草稿。
+ */
+export function reconcileSubmitOutcomeDraftUpdate(params: {
+  readonly sentTarget: ComposerSendTarget;
+  readonly currentTarget: ComposerSendTarget;
+  readonly outcome: { readonly status: string; readonly submittedPayload?: Readonly<Record<string, unknown>> };
+  readonly currentDraft: ComposerDraftPayload;
+  readonly submittedDraft: ComposerDraftPayload;
+}): { readonly action: "clear" | "restore" | "keep"; readonly draft: ComposerDraftPayload } {
+  const sameTarget = isSameComposerSendTarget(params.sentTarget, params.currentTarget);
+  if (!sameTarget) {
+    return { action: "keep", draft: params.currentDraft };
+  }
+  if (params.outcome.status === "completed" || params.outcome.status === "queued") {
+    // 按 6072e9be6 恢复（LP-0177 / C2-0657）：旧位置 assets/harness/features/composer/drafts.js:551-607；
+    // 回执结案时通过 matchingDraft 核对当前草稿与原始提交快照，发送后用户显式改权限或改文字绝不误清。
+    if (params.outcome.submittedPayload) {
+      if (
+        !matchingDraft(
+          params.currentDraft as unknown as Record<string, unknown>,
+          params.outcome.submittedPayload,
+          params.submittedDraft as unknown as Record<string, unknown>,
+        )
+      ) {
+        return { action: "keep", draft: params.currentDraft };
+      }
+    }
+    return { action: "clear", draft: EMPTY_COMPOSER_DRAFT };
+  }
+  if (params.outcome.status === "failed" && isComposerDraftEmpty(params.currentDraft) && !isComposerDraftEmpty(params.submittedDraft)) {
+    return { action: "restore", draft: params.submittedDraft };
+  }
+  return { action: "keep", draft: params.currentDraft };
+}
+
+// 按 6072e9be6 恢复（LP-0213）：旧位置 scripts/harness-ui-state/13-context-menu-live-store.case.mjs:2676 & composerCatalogController.ts:564；
+// 通过 composer.catalog.antigravityCommandSupported 按当前会话/项目工作区隔离判定 AGY 原生目标能力，避免静态兜底丢弃 skillRecord。
+export function resolveMainAntigravityGoalSupported(params: {
+  readonly backend: ConversationBackend;
+  readonly catalog: Pick<ComposerCatalogController, "antigravityCommandSupported">;
+  readonly creating: boolean;
+  readonly threadId?: string | null;
+  readonly projectId?: string | null;
+  readonly instanceId: string;
+  readonly cwd?: string | null;
+  readonly thread?: Readonly<Record<string, unknown>> | null;
+}): boolean {
+  if (params.backend !== "antigravity") return true;
+  return Boolean(
+    params.catalog.antigravityCommandSupported("goal", {
+      creating: params.creating,
+      threadId: params.creating ? null : (params.threadId ?? null),
+      projectId: params.creating ? (params.projectId ?? null) : null,
+      instanceId: params.instanceId,
+      cwd: params.cwd ?? undefined,
+      thread: params.creating
+        ? null
+        : ((params.thread ?? null) as {
+            readonly id?: string;
+            readonly ephemeral?: boolean;
+            readonly cwd?: string;
+            readonly nativeCapabilities?: Readonly<Record<string, unknown>> | null;
+          } | null),
+    }),
+  );
+}
+
+// 按 6072e9be6 恢复（LP-0068）：旧位置 assets/harness/features/session/thread-display.js & 08-reconnect-side-drafts.case.mjs:5390-6021；
+// 会话网络尚未返回或详情省略 goal/queuedMessages 字段时回退读取持久化展示缓存，且来自展示缓存时标记只读不伪装实时会话。
+export function resolveMainThreadDisplayFallback(params: {
+  readonly creating: boolean;
+  readonly selectedThreadId: string | null;
+  readonly threadRec: Readonly<Record<string, unknown>> | null | undefined;
+  readonly liveQueueMessages: readonly Record<string, unknown>[];
+  readonly hasLiveThread: boolean;
+}): {
+  readonly goal: unknown;
+  readonly queuedMessages: readonly Record<string, unknown>[];
+  readonly fromDisplayCache: boolean;
+} {
+  if (params.creating || !params.selectedThreadId) {
+    return { goal: null, queuedMessages: [], fromDisplayCache: false };
+  }
+  const cached = threadDisplays.get(threadDisplayKey(params.selectedThreadId)) as
+    | { readonly goal?: unknown; readonly queuedMessages?: readonly Record<string, unknown>[] }
+    | null
+    | undefined;
+  const cachedQueue = Array.isArray(cached?.queuedMessages) ? cached.queuedMessages : [];
+  if (params.hasLiveThread && params.threadRec) {
+    const hasGoalField = Object.hasOwn(params.threadRec, "goal");
+    const hasQueueField = params.liveQueueMessages.length > 0 || Object.hasOwn(params.threadRec, "queuedMessages");
+    return {
+      goal: hasGoalField ? (params.threadRec.goal ?? null) : (cached?.goal ?? null),
+      queuedMessages: hasQueueField ? params.liveQueueMessages : cachedQueue,
+      fromDisplayCache: false,
+    };
+  }
+  const cachedGoal = cached?.goal ?? null;
+  return {
+    goal: cachedGoal,
+    queuedMessages: cachedQueue,
+    fromDisplayCache: Boolean(cachedGoal || cachedQueue.length > 0),
+  };
+}
+
+// 用户要求（OPT-001）：新建会话与切换实例首帧优先同步命中内存热缓存，0ms 展示模型名且不闪现空态。（LP-0257 按 6072e9be6 恢复）
+export function resolveActiveModelCatalogState(params: {
+  readonly catalog: ModelCatalogState;
+  readonly catalogOwner: string;
+  readonly scope: string | null;
+  readonly backend: ConversationBackend;
+  readonly instanceId: string;
+  readonly composerCatalog: Pick<ComposerCatalogController, "peekCachedModels">;
+}): ModelCatalogState {
+  if (params.catalog.owner === params.catalogOwner) return params.catalog;
+  if (params.scope && params.instanceId) {
+    const hot = params.composerCatalog.peekCachedModels(params.instanceId, params.backend, { notifyHydrated: true });
+    if (hot) {
+      return {
+        owner: params.catalogOwner,
+        list: hot.models,
+        defaultModel: hot.defaultModel,
+        defaultReasoningEffort: hot.defaultReasoningEffort,
+        allowUltra: hot.ultraReasoningEnabled,
+        loadedAt: hot.loadedAt,
+        ready: true,
+        fastModeAvailability: hot.fastModeAvailability ?? null,
+        fastModelAliases: hot.fastModelAliases ?? null,
+        error: "",
+      };
+    }
+  }
+  return EMPTY_MODEL_CATALOG;
+}
+
+// 按 6072e9be6 恢复（LP-0096）：旧位置 assets/harness/features/composer/models.js:350-370 & scripts/harness-ui-state/08-reconnect-side-drafts.case.mjs:6146；
+// 普通目录加载失败时若当前实例已有已确认模型目录，保留最后已确认的模型与 Fast 能力（ready/list/fastModeAvailability），仅记录错误信息。
+export function applyModelCatalogLoadError(prev: ModelCatalogState, catalogOwner: string, message: string): ModelCatalogState {
+  if (prev.owner === catalogOwner && prev.loadedAt > 0 && prev.list.length > 0) {
+    return { ...prev, error: message };
+  }
+  return { ...(prev.owner === catalogOwner ? prev : { ...EMPTY_MODEL_CATALOG, owner: catalogOwner }), ready: false, error: message };
+}
+
+// 按 6072e9be6 恢复（LP-0096）：旧位置 assets/harness/features/session/related.js:1223-1226；
+// 创建时冻结当前模型和深度，包括下拉菜单已选但尚未发送的值；不写回主会话或新建会话默认值。
+export function resolveSideCreationModelSettings(params: { readonly selectedModelId?: string | null; readonly selectedEffort?: string | null }): {
+  readonly model?: string;
+  readonly reasoningEffort?: string | null;
+} {
+  const model = typeof params.selectedModelId === "string" ? params.selectedModelId.trim() : "";
+  if (!model) return {};
+  const effort = typeof params.selectedEffort === "string" ? params.selectedEffort.trim() : "";
+  return { model, reasoningEffort: effort || null };
+}
+
+// 用户要求压缩与发送消息、/goal 一样触发所选模型切换：菜单里选的模型和思考深度只是本地选择，
+// 不随压缩请求带上就不会切到 CLI，压缩会沿用旧模型而界面仍显示新选择。
+// Claude 与 Antigravity 均支持服务端压缩前先应用所选模型/思考深度（分别对应 claude_controls.rs 与 antigravity/mod.rs::start_compaction），
+// 仅在选择与会话当前设置不同时带上（同值切换是空操作，不应因模型目录暂不可用而阻断压缩）；
+// 切换了模型时思考深度一并带上，避免服务端按“换模型即清空深度”处理而与界面显示不一致。（LP-0269 按 6072e9be6 恢复）
+export function resolveCompactionModelChoice(params: {
+  readonly backend: ConversationBackend;
+  readonly threadModel?: string | null;
+  readonly threadReasoningEffort?: string | null;
+  readonly selectedModel?: string | null;
+  readonly selectedEffort?: string | null;
+  readonly models?: readonly ComposerModelCapability[];
+}): { readonly model?: string; readonly reasoningEffort?: string } | null {
+  if (params.backend !== "claude" && params.backend !== "antigravity") return null;
+  const selModel = typeof params.selectedModel === "string" ? params.selectedModel.trim() : "";
+  const selEffort = typeof params.selectedEffort === "string" ? params.selectedEffort.trim() : "";
+  const model = selModel && !modelIdsMatch(selModel, params.threadModel ?? undefined, params.models ?? [], params.backend) ? selModel : "";
+  const reasoningEffort = selEffort && (model || selEffort !== (params.threadReasoningEffort || "")) ? selEffort : "";
+  if (!model && !reasoningEffort) return null;
+  return {
+    ...(model ? { model } : {}),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+  };
+}
+
+// 按 6072e9be6 恢复（LP-0269）：旧位置 assets/harness/features/composer/session-send-controller.js:1350-1372；
+// 压缩受理后按 modelChoiceVersion 安全清除本地模型/深度覆盖；Antigravity 空闲受理时同步 thread.model 与深度，入队（queued）不提前改写活跃轮模型。
+export function applyAcceptedCompactionChoice(params: {
+  readonly backend: ConversationBackend;
+  readonly threadId: string;
+  readonly currentThreadId: string | null | undefined;
+  readonly choice: { readonly model?: string; readonly reasoningEffort?: string } | null;
+  readonly choiceModel: string;
+  readonly choiceEffort: string;
+  readonly choiceVersion: number;
+  readonly currentChoiceVersion: number;
+  readonly currentSelectedModel: string;
+  readonly currentSelectedEffort: string;
+  readonly currentThread: Readonly<{ readonly id?: string; readonly model?: string; readonly reasoningEffort?: string }> | null | undefined;
+  readonly receipt: Readonly<{ readonly result?: Readonly<Record<string, unknown>> }> | null | undefined;
+  readonly patchThread: (threadId: string, patch: { readonly model?: string; readonly reasoningEffort?: string }) => void;
+  readonly clearChoice: (opts: { readonly clearModel: boolean; readonly clearEffort: boolean }) => void;
+}): void {
+  if (params.currentThreadId !== params.threadId || params.currentChoiceVersion !== params.choiceVersion) return;
+  if (!params.choice) return;
+  const result = params.receipt?.result;
+  if (result?.deliveryState !== "queued" && params.backend === "antigravity" && params.currentThread?.id === params.threadId) {
+    const nextModel = typeof result?.model === "string" && result.model ? result.model : params.choice.model || params.currentThread.model;
+    const nextEffort =
+      typeof result?.reasoningEffort === "string" ? result.reasoningEffort : params.choice.reasoningEffort || params.currentThread.reasoningEffort;
+    params.patchThread(params.threadId, {
+      ...(nextModel ? { model: nextModel } : {}),
+      ...(nextEffort !== undefined ? { reasoningEffort: nextEffort } : {}),
+    });
+  }
+  const clearModel = Boolean(params.choiceModel && params.currentSelectedModel === params.choiceModel);
+  const clearEffort = Boolean(params.choiceEffort && params.currentSelectedEffort === params.choiceEffort);
+  if (clearModel || clearEffort) {
+    params.clearChoice({ clearModel, clearEffort });
+  }
 }
 
 // 按 v0.1.3 基线还原（UIP-0108 / UIP-0109 / model-choice.js:13-52）：
@@ -207,15 +2185,49 @@ function useComposerModels(params: {
     ? JSON.stringify([scope, "new", instanceId, creationResetToken])
     : JSON.stringify([scope, "thread", instanceId, threadId ?? "", threadModel ?? ""]);
   const [catalog, setCatalog] = useState<ModelCatalogState>(EMPTY_MODEL_CATALOG);
-  const [manualChoice, setManualChoice] = useState<{ readonly owner: string; readonly selectedId: string; readonly effort: string }>({
+  const [manualChoice, setManualChoice] = useState<{ readonly owner: string; readonly selectedId: string; readonly effort: string; readonly version: number }>({
     owner: "",
     selectedId: "",
     effort: "",
+    version: 0,
   });
+  const manualChoiceRef = useRef(manualChoice);
+  manualChoiceRef.current = manualChoice;
 
   useEffect(() => {
     if (!scope || !instanceId) return;
     let generation = 0;
+    let disposed = false;
+    const commitSnapshot = (snap: Awaited<ReturnType<ComposerController["loadModels"]>>) => {
+      if (disposed) return;
+      setCatalog({
+        owner: catalogOwner,
+        list: snap.models,
+        defaultModel: snap.defaultModel,
+        defaultReasoningEffort: snap.defaultReasoningEffort,
+        allowUltra: snap.ultraReasoningEnabled,
+        loadedAt: snap.loadedAt,
+        ready: true,
+        fastModeAvailability: snap.fastModeAvailability ?? null,
+        fastModelAliases: snap.fastModelAliases ?? null,
+        error: "",
+      });
+      // 按 6072e9be6 恢复（LP-0237）：旧位置 assets/harness/features/composer/models.js:168 & capabilities.js:274-305；
+      // 模型目录返回 Antigravity 实例级 nativeCapabilities.fork / forkHistory 时，按实例隔离同步到当前主会话。
+      if (backend === "antigravity" && threadId && snap.nativeCapabilities && typeof snap.nativeCapabilities === "object") {
+        const nc = snap.nativeCapabilities as Record<string, unknown>;
+        const currentThread = workspaceStores.threadLive.getState().byThreadId[threadId]?.thread as Record<string, unknown> | null | undefined;
+        const patch = computeAntigravityForkCapabilityPatch(
+          currentThread,
+          instanceId,
+          typeof nc.fork === "boolean" ? nc.fork : undefined,
+          typeof nc.forkHistory === "boolean" ? nc.forkHistory : undefined,
+        );
+        if (patch) {
+          workspaceStores.threadLive.getState().ingestThreadMeta(threadId, patch);
+        }
+      }
+    };
     const load = (hard: boolean) => {
       const request = ++generation;
       if (hard)
@@ -230,28 +2242,29 @@ function useComposerModels(params: {
           fastModelAliases: null,
           error: "",
         }));
-      void composer
-        .loadModels({ backend, instanceId, threadId })
-        .then(snap => {
-          if (request !== generation) return;
-          setCatalog({
-            owner: catalogOwner,
-            list: snap.models,
-            defaultModel: snap.defaultModel,
-            defaultReasoningEffort: snap.defaultReasoningEffort,
-            allowUltra: snap.ultraReasoningEnabled,
-            loadedAt: snap.loadedAt,
-            ready: true,
-            fastModeAvailability: snap.fastModeAvailability ?? null,
-            fastModelAliases: snap.fastModelAliases ?? null,
-            error: "",
-          });
-        })
-        .catch(error => {
-          if (request !== generation) return;
-          const message = error instanceof Error ? error.message : "读取模型目录失败";
-          setCatalog(prev => ({ ...(prev.owner === catalogOwner ? prev : { ...EMPTY_MODEL_CATALOG, owner: catalogOwner }), ready: false, error: message }));
-        });
+      const applySnapshot = (snap: Awaited<ReturnType<ComposerController["loadModels"]>>) => {
+        if (request !== generation) return;
+        commitSnapshot(snap);
+      };
+      const handleLoadError = (error: unknown) => {
+        if (request !== generation) return;
+        const message = error instanceof Error ? error.message : "读取模型目录失败";
+        setCatalog(prev => applyModelCatalogLoadError(prev, catalogOwner, message));
+      };
+      if (!hard) {
+        // 按 6072e9be6 恢复（LP-0257）：旧位置 scripts/harness-ui-state/19-scroll-install-focus-catalog.case.mjs:3666；
+        // 优先经 syncBackendModels 同步命中内存热缓存并在未命中时同步登记在途占位，避免首帧闪现“模型信息暂不可用”。
+        const synced = composer.catalog.syncBackendModels({ backend, instanceId, threadId, creating });
+        if (synced.snapshot) {
+          applySnapshot(synced.snapshot);
+          return;
+        }
+        if (synced.promise) {
+          void synced.promise.then(applySnapshot).catch(handleLoadError);
+          return;
+        }
+      }
+      void composer.loadModels({ backend, instanceId, threadId }).then(applySnapshot).catch(handleLoadError);
     };
     const unsubscribe = composer.subscribeModelCatalog((id, hard) => {
       if (!id || id === instanceId) {
@@ -259,14 +2272,32 @@ function useComposerModels(params: {
         load(hard);
       }
     });
+    // 按 6072e9be6 恢复（LP-0085 C2-0016/C2-0017）：旧位置 assets/harness/features/composer/models.js:206-215,379-382；
+    // 订阅磁盘水合与超 55 分钟软陈旧后台静默刷新完成事件，确保新目录到达后实时同步至当前实例输入区。
+    const unsubscribeHydrated = composer.catalog.subscribeModelHydrated(event => {
+      if (event.instanceId === instanceId && event.backend === backend) {
+        commitSnapshot(event.snapshot);
+      }
+    });
     load(false);
     return () => {
+      disposed = true;
       generation++;
       unsubscribe();
+      unsubscribeHydrated();
     };
-  }, [backend, catalogOwner, composer, instanceId, onCatalogInvalidated, scope, threadId]);
+  }, [backend, catalogOwner, composer, creating, instanceId, onCatalogInvalidated, scope, threadId]);
 
-  const activeCatalog = catalog.owner === catalogOwner ? catalog : EMPTY_MODEL_CATALOG;
+  // 按 6072e9be6 恢复（LP-0257）：旧位置 assets/harness/features/composer/model-catalog.js:96-105；
+  // 切换实例首帧同步查询 composer.catalog.peekCachedModels，命中热缓存 0ms 展示模型名，绝不先回退 EMPTY_MODEL_CATALOG。
+  const activeCatalog = resolveActiveModelCatalogState({
+    catalog,
+    catalogOwner,
+    scope,
+    backend,
+    instanceId,
+    composerCatalog: composer.catalog,
+  });
   const activeManual = manualChoice.owner === choiceOwner ? manualChoice : null;
 
   const resolved = useMemo(() => {
@@ -351,7 +2382,7 @@ function useComposerModels(params: {
     (nextModelId: string) => {
       const nextEffort = defaultEffortForModel(findModelEntry(activeCatalog.list, nextModelId, backend), activeCatalog.allowUltra, resolved.effort);
       latestSelectedIdRef.current = nextModelId;
-      setManualChoice({ owner: choiceOwner, selectedId: nextModelId, effort: nextEffort });
+      setManualChoice(prev => ({ owner: choiceOwner, selectedId: nextModelId, effort: nextEffort, version: prev.version + 1 }));
       return { modelId: nextModelId, effort: nextEffort };
     },
     [activeCatalog.allowUltra, activeCatalog.list, backend, choiceOwner, resolved.effort],
@@ -363,20 +2394,41 @@ function useComposerModels(params: {
         owner: choiceOwner,
         selectedId: prev.owner === choiceOwner && prev.selectedId ? prev.selectedId : currentModelId,
         effort: nextEffort,
+        version: prev.version + 1,
       }));
       return { modelId: currentModelId, effort: nextEffort };
     },
     [choiceOwner, resolved.selectedId],
   );
+  const clearManualChoice = useCallback(
+    (opts: { readonly expectedOwner: string; readonly expectedVersion: number; readonly clearModel: boolean; readonly clearEffort: boolean }) => {
+      setManualChoice(prev => {
+        if (prev.owner !== opts.expectedOwner || prev.version !== opts.expectedVersion) return prev;
+        return {
+          ...prev,
+          selectedId: opts.clearModel ? "" : prev.selectedId,
+          effort: opts.clearEffort ? "" : prev.effort,
+        };
+      });
+    },
+    [],
+  );
+  const readManualChoiceSnapshot = useCallback(() => manualChoiceRef.current, []);
 
   return {
     list: activeCatalog.list,
     selectedId: resolved.selectedId,
     effort: resolved.effort,
+    choiceOwner,
+    manualSelectedId: activeManual?.selectedId ?? "",
+    manualEffort: activeManual?.effort ?? "",
+    choiceVersion: activeManual?.version ?? manualChoice.version,
     allowUltra: activeCatalog.allowUltra,
     catalogMeta,
     selectModel,
     selectEffort,
+    clearManualChoice,
+    readManualChoiceSnapshot,
   };
 }
 export function resolveThreadCompactionControlState(params: {
@@ -384,6 +2436,7 @@ export function resolveThreadCompactionControlState(params: {
   readonly thread: Readonly<Record<string, unknown>> | null | undefined;
   readonly compaction: Readonly<Record<string, unknown>> | null | undefined;
   readonly activeBackend: ConversationBackend;
+  readonly instanceId?: string;
   readonly creating: boolean;
   readonly selectedThreadId: string | null;
   readonly readOnly: boolean;
@@ -395,6 +2448,7 @@ export function resolveThreadCompactionControlState(params: {
   readonly editingQueued: boolean;
 }): {
   readonly compacting: boolean;
+  readonly compactionLocked: boolean;
   readonly compactionState: CompactionStateSnapshot | null;
   readonly canCompact: boolean;
   readonly compactionDisabled: boolean;
@@ -404,18 +2458,32 @@ export function resolveThreadCompactionControlState(params: {
   const rawState = params.compaction?.state;
   const recordState: CompactionStateSnapshot["state"] =
     rawState === "pending" || rawState === "running" || rawState === "unknown" ? rawState : params.compaction?.active === true ? "running" : "idle";
-  const compacting = recordState !== "idle";
-  const compactionState: CompactionStateSnapshot | null = compacting
+  // 按 6072e9be6 恢复（LP-0061 C2-0448）：旧位置 scripts/harness-ui-state/04-permissions-composer-theme.case.mjs:7068-7140 & features/conversation/compaction.js:58-67；
+  // 区分压缩锁定态（compactionLocked: recordState !== "idle"，驱动恢复横幅与禁用重复压缩）与压缩进行态（compacting: 仅认已确认状态，Claude 仅认 running；unknown 绝不误判为压缩中或强制排队普通消息）。
+  const compactionLocked = recordState !== "idle";
+  const acknowledged = params.compaction?.acknowledged === true;
+  const nativeConfirmed = Boolean(params.compaction?.turnId || params.compaction?.itemId);
+  const compacting =
+    params.activeBackend === "claude"
+      ? recordState === "running"
+      : Boolean(
+          isProtocolCompactionInProgress({ state: recordState, acknowledged, nativeConfirmed, threadId: params.selectedThreadId }, params.selectedThreadId),
+        );
+  const compactionState: CompactionStateSnapshot | null = compactionLocked
     ? {
         state: recordState,
         receiptId: readNonEmptyString(params.compaction?.receiptId) ?? null,
-        acknowledged: params.compaction?.acknowledged === true,
-        nativeConfirmed: Boolean(params.compaction?.turnId || params.compaction?.itemId),
+        acknowledged,
+        nativeConfirmed,
       }
     : null;
-  // 按 v0.1.3 基线还原（UIP-0196 / session-menu-controller.js:773-805）：
-  // 依据服务端与会话 compact 能力计算“＋”菜单压缩项可见性与可用态（桌面与手机共用）。
-  const canCompact = params.capabilities.compact !== false && (params.creating || threadCaps?.compact !== false);
+  // 按 v0.1.3 基线还原（UIP-0196 / session-menu-controller.js:773-805）并按 6072e9be6 恢复（LP-0061 C2-0448）：
+  // Claude 按当前实例目录经 claudeCompactMenuVisible / claudeCommandSupported 判定 compact 能力，不跨实例借用且旧 print 会话禁用。
+  const canCompact =
+    params.capabilities.compact !== false &&
+    (params.activeBackend === "claude"
+      ? Boolean(claudeCompactMenuVisible({ creating: params.creating, instanceId: params.instanceId, thread: params.thread }))
+      : params.creating || threadCaps?.compact !== false);
   const runningCompactAllowed =
     params.activeBackend === "claude"
       ? threadCaps?.remoteQueue === true || threadCaps?.nativeQueue === true
@@ -433,9 +2501,9 @@ export function resolveThreadCompactionControlState(params: {
     (params.isRunning && !runningCompactAllowed) ||
     params.editingMessage ||
     params.editingQueued ||
-    compacting ||
+    compactionLocked ||
     (params.activeBackend === "antigravity" && threadCaps?.compact === false);
-  return { compacting, compactionState, canCompact, compactionDisabled };
+  return { compacting, compactionLocked, compactionState, canCompact, compactionDisabled };
 }
 
 // 按 v0.1.3 基线还原（UIP-0037 / selection-state.js:31-60, page-lifecycle.js:577-595）：
@@ -498,9 +2566,138 @@ function useThreadHashHistorySync(params: {
   }, [active, creating, onSwitchSessionView, selectedProjectId, selectedThreadId, sidebar]);
 }
 
-type InlineOpState = { editId: string | null; editBusy: boolean; retryId: string | null };
+type InlineOpState = {
+  editId: string | null;
+  editTurnId: string | null;
+  editThreadId: string | null;
+  editHistoryHead: string | null;
+  editOriginalText: string;
+  editOriginalQuotes: readonly TopQuoteCard[];
+  editBusy: boolean;
+  editError: string | null;
+  editProgressStage: string;
+  editOnboarding: MessageEditOnboardingState | null;
+  retryId: string | null;
+};
+
+const IDLE_INLINE_EDIT_FIELDS: Omit<InlineOpState, "retryId"> = {
+  editId: null,
+  editTurnId: null,
+  editThreadId: null,
+  editHistoryHead: null,
+  editOriginalText: "",
+  editOriginalQuotes: [],
+  editBusy: false,
+  editError: null,
+  editProgressStage: "",
+  editOnboarding: null,
+};
+
+/**
+ * 按 6072e9be6 恢复（LP-0023 / LP-0684）：手机整页关联/侧边会话退回父会话时，优先读取 threadRec 关系字段，
+ * 缺失时回落 relatedSessionView.openedFromThreadId / parentThreadId，防止原生关闭事件后滞留已关闭侧边页。
+ */
+export function resolveReturnParentThreadId(
+  threadRec: Readonly<Record<string, unknown>> | null | undefined,
+  relatedView: { readonly openedFromThreadId?: string | null; readonly parentThreadId?: string | null } | null | undefined,
+): string | null {
+  return (
+    readNonEmptyString(threadRec?.openedFromThreadId) ??
+    readNonEmptyString(threadRec?.parentThreadId) ??
+    readNonEmptyString(relatedView?.openedFromThreadId) ??
+    readNonEmptyString(relatedView?.parentThreadId) ??
+    null
+  );
+}
 
 const OWNER = MAIN_RECEIPT_OWNER_KEY;
+
+/**
+ * 按 6072e9be6 恢复（LP-0386 / LP-0449）：旧位置 assets/harness/features/goal/status.js:716-749,883-907
+ * 综合目标编辑待核对记录（goalEditPendingFor）与目标创建恢复记录（goalComposerRecoveries），构造 GoalBannerCard 恢复行配置。
+ */
+export function buildActiveGoalRecoveryNotice({
+  pendingRecord,
+  composerRecovery,
+  currentDeviceId,
+  online,
+  hasReceiptRequest,
+}: {
+  readonly pendingRecord: GoalEditPendingRecord | null;
+  readonly composerRecovery: { readonly id?: string; readonly deviceId?: string; readonly state?: string; readonly reason?: string } | null;
+  readonly currentDeviceId: string;
+  readonly online: boolean;
+  readonly hasReceiptRequest: boolean;
+}): GoalRecoveryNotice | null {
+  const record = pendingRecord ?? composerRecovery;
+  if (!record) return null;
+  const unavailable = Boolean(record.deviceId && currentDeviceId && record.deviceId !== currentDeviceId);
+  const feedbackReady = pendingFeedbackReady(record);
+  if (!unavailable && !feedbackReady) return null;
+  const customReason = !pendingRecord && typeof composerRecovery?.reason === "string" && composerRecovery.reason.trim() ? composerRecovery.reason.trim() : "";
+  return {
+    text: unavailable ? "目标操作回执属于旧设备授权，已锁定重复提交。" : customReason || "正在确认目标操作结果。",
+    canCheckReceipt: !unavailable && feedbackReady && online && !hasReceiptRequest,
+    canReload: online,
+    canUnlock: unavailable || feedbackReady,
+  };
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0564）：旧位置 assets/harness/features/conversation/history-view.js:1013-1033
+ * 仅在完整 turns 与可见条目中均确认缺失且并非本地编辑提交在途时才自动退出行内编辑；
+ * 虚拟滚动离屏卸载（仍存于 fullTurns）绝不误中断编辑。
+ */
+export function shouldAbortMissingInlineEdit({
+  editingMessageId,
+  editingTurnId,
+  editingThreadId,
+  selectedThreadId,
+  editBusy,
+  hasInFlightEditPending,
+  historyInitialized,
+  fullTurns,
+  transcriptItems,
+}: {
+  readonly editingMessageId: string | null | undefined;
+  readonly editingTurnId?: string | null;
+  readonly editingThreadId: string | null | undefined;
+  readonly selectedThreadId: string | null | undefined;
+  readonly editBusy: boolean;
+  readonly hasInFlightEditPending: boolean;
+  readonly historyInitialized: boolean;
+  readonly fullTurns: readonly { readonly id?: string; readonly items?: readonly { readonly id?: string }[] }[];
+  readonly transcriptItems: readonly { readonly id?: string }[];
+}): boolean {
+  if (!editingMessageId || !editingThreadId || editBusy || hasInFlightEditPending) return false;
+  if (editingThreadId !== selectedThreadId || !historyInitialized) return false;
+  const stillInFullTurns = fullTurns.some(turn => {
+    const items = Array.isArray(turn?.items) ? turn.items : [];
+    if (items.some(item => item?.id === editingMessageId)) return true;
+    return Boolean(editingTurnId && turn?.id === editingTurnId && items.some(item => item?.id === editingMessageId));
+  });
+  if (stillInFullTurns) return false;
+  if (transcriptItems.some(item => item?.id === editingMessageId)) return false;
+  return true;
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0561）：旧位置 assets/harness/features/conversation/history-view.js:398-413
+ * 从当前线程或侧栏摘要提取有效分支来源元数据（排除自引用）。
+ */
+export function resolveForkSourceInfo(
+  threadRec: Readonly<Record<string, unknown>> | undefined,
+  summary: Readonly<Record<string, unknown>> | null | undefined,
+  selectedThreadId: string | null | undefined,
+): ForkSourceInfo | null {
+  if (!selectedThreadId) return null;
+  const raw = (threadRec?.forkedFrom ?? summary?.forkedFrom) as { readonly threadId?: unknown; readonly title?: unknown } | null | undefined;
+  if (!raw || typeof raw !== "object") return null;
+  const originId = typeof raw.threadId === "string" ? raw.threadId.trim() : "";
+  if (!originId || originId === selectedThreadId) return null;
+  const title = typeof raw.title === "string" && raw.title.trim() ? raw.title.trim() : null;
+  return { threadId: originId, title };
+}
 
 /**
  * Elves 全功能生产根应用：
@@ -515,27 +2712,53 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   const sessionState = workspaceStores.session();
   const priorityClearing = workspaceStores.sidebar(s => s.priorityClearingScope !== null);
   const selectedThreadId = sessionState.selectedThreadId;
+  // 按 6072e9be6 恢复（LP-0488）：旧位置 assets/harness/features/composer/composer.js:105
+  // 同时识别 deletionLocked 与 threadDeleted，且仅在非新建会话时生效。
+  const rawSelectedThreadDeleting = workspaceStores.sidebar(s =>
+    Boolean(selectedThreadId && (s.isThreadDeletionLocked(selectedThreadId, authState.deviceId) || s.isThreadDeleted(selectedThreadId, authState.deviceId))),
+  );
   const threadSlice = workspaceStores.threadLive(s => (selectedThreadId ? s.byThreadId[selectedThreadId] : undefined));
-  const receiptOwner = workspaceStores.receipt(s => s.owners[OWNER]);
+  const rawReceiptOwner = workspaceStores.receipt(s => s.owners[OWNER]);
   const readerAuthEpoch = useReaderStore(s => s.authEpoch);
 
   const [activeRoute, setActiveRoute] = useState<MainNavRouteId>("sessions");
   const [creating, setCreating] = useState(() => !hostDeps.initialThreadId?.trim());
+  const selectedThreadDeleting = !creating && rawSelectedThreadDeleting;
   const [creationResetToken, setCreationResetToken] = useState(0);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [selectedInstanceId, setSelectedInstanceId] = useState("");
   const [sharedSettingsSnap, setSharedSettingsSnap] = useState(() => runtime.settingsRuntimeBridge.sharedSettings.getSnapshot());
   const [draft, setDraft] = useState<ComposerDraftPayload>(EMPTY_COMPOSER_DRAFT);
-  const [fileSearch, setFileSearch] = useState<{ list: readonly WorkspaceFileCandidate[]; loading: boolean }>({ list: [], loading: false });
-  const [inlineOp, setInlineOp] = useState<InlineOpState>({ editId: null, editBusy: false, retryId: null });
+  const effectiveIsMobile = useEffectiveMobile(undefined, isAndroidContainer);
+  const [fileSearch, setFileSearch] = useState<WorkspaceFileMentionSearchState>({ list: [], loading: false, phase: "idle", errorMessage: "" });
+  const [inlineOp, setInlineOp] = useState<InlineOpState>({ ...IDLE_INLINE_EDIT_FIELDS, retryId: null });
+  const [inlineErrorRevision, setInlineErrorRevision] = useState(0);
+  const inlineOpRef = useRef(inlineOp);
+  inlineOpRef.current = inlineOp;
+  const editDraftRef = useRef<{ text: string; quotes: readonly TopQuoteCard[] }>({ text: "", quotes: [] });
   const [dockMode, setDockMode] = useState<ApprovalDockMode>("card");
   const [confirmState, setConfirmState] = useState<ConfirmActionState>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
   const trustConfirmResolveRef = useRef<((confirmed: boolean) => void) | null>(null);
+  const protocolConfirmResolveRef = useRef<((confirmed: boolean) => void) | null>(null);
   const settleTrustConfirm = useCallback((confirmed: boolean) => {
     const resolve = trustConfirmResolveRef.current;
     trustConfirmResolveRef.current = null;
     if (resolve) resolve(confirmed);
+  }, []);
+  const settleProtocolConfirm = useCallback((confirmed: boolean) => {
+    const resolve = protocolConfirmResolveRef.current;
+    protocolConfirmResolveRef.current = null;
+    if (resolve) resolve(confirmed);
+  }, []);
+  // 按 6072e9be6 恢复（LP-0019 / LP-0140）：旧位置 assets/harness/ui/dialog.js:361-420
+  // 承载协议层 confirmAction（如解除压缩锁定、侧边覆盖草稿、Claude 目录信任），采用方案 A ConfirmDialog 区分 danger/info 语义槽。
+  const requestProtocolConfirm = useCallback((title: string, body: string, confirmLabel = "确认", danger = false, kind = "") => {
+    if (protocolConfirmResolveRef.current) return Promise.resolve(false);
+    return new Promise<boolean>(resolve => {
+      protocolConfirmResolveRef.current = resolve;
+      setConfirmState({ kind: "protocol", title, body, confirmLabel, danger, className: kind || undefined });
+    });
   }, []);
   const requestClaudeProjectTrust = useCallback(
     (info: { readonly instanceLabel: string; readonly trustPath: string }) => {
@@ -547,12 +2770,39 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     },
     [settleTrustConfirm],
   );
+  const prevActiveRouteRef = useRef<MainNavRouteId>(activeRoute);
+  const prevDockSessionKeyRef = useRef<string>(creating ? "$new" : (selectedThreadId ?? ""));
+  useEffect(() => {
+    // 按 6072e9be6 恢复（LP-0613 / LP-0077）：旧位置 assets/harness/features/main-navigation.js:67,106,125 & approval-deck.js:188-198
+    // 同步主导航路由，并在主导航切离会话页时统一关闭审批浮层、复位 composer-focus 为 card（保留 manual-collapse）。
+    setCoreActiveRoute(activeRoute, "workspace-root-route");
+    const prevRoute = prevActiveRouteRef.current;
+    prevActiveRouteRef.current = activeRoute;
+    if (prevRoute === "sessions" && activeRoute !== "sessions") {
+      closeOverlaysForOwner("main-pane", "owner-hidden");
+      setDockMode(prev => resolveDockModeOnNavLeave(prev));
+    }
+  }, [activeRoute]);
+  useEffect(() => {
+    // 按 6072e9be6 恢复（LP-0077）：切换会话或切入新建态时关闭旧审批浮层并彻底复位停靠态为 card。
+    const nextKey = creating ? "$new" : (selectedThreadId ?? "");
+    if (prevDockSessionKeyRef.current === nextKey) return;
+    prevDockSessionKeyRef.current = nextKey;
+    closeOverlaysForOwner("main-pane", "owner-hidden");
+    setDockMode(resolveDockModeOnSessionChange());
+  }, [creating, selectedThreadId]);
   useEffect(() => {
     // 切换项目、实例、退出新建页或切换授权域时自动取消未决的 Claude 项目目录信任弹窗，防止旧确认串用于新目标。
     settleTrustConfirm(false);
     setConfirmState(prev => (prev?.kind === "claude-project-trust" ? null : prev));
   }, [authState.authScope, creating, selectedInstanceId, selectedProjectId, settleTrustConfirm]);
-  const [threadLoadError, setThreadLoadError] = useState<{ readonly threadId: string; readonly message: string } | null>(null);
+  const [threadLoadError, setThreadLoadError] = useState<{
+    readonly threadId: string;
+    readonly message: string;
+    readonly errorCode?: string | null;
+  } | null>(null);
+  const [loadingThreadId, setLoadingThreadId] = useState<string | null>(null);
+  const closedSideAutoReturnRef = useRef<string | null>(null);
   const lastSavedNewChatRef = useRef("");
 
   const leaveGuardRef = useRef<(() => boolean | Promise<boolean>) | null>(null);
@@ -560,9 +2810,87 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     leaveGuardRef.current = guard;
   }, []);
   const draftDirtyRef = useRef(false);
+  const draftFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const pendingSideFocusRef = useRef(createPendingSideFocusController());
+  const selectionMetaRef = useRef({ epoch: 0, token: "sel-0" });
+  const activeComposerTargetRef = useRef<ComposerSendTarget>({
+    creating,
+    threadId: creating ? null : selectedThreadId,
+    authEpoch: authState.authEpoch,
+    authScope: authState.authScope,
+    projectId: creating ? selectedProjectId : null,
+  });
+  const draftContextRef = useRef({
+    authenticated: authState.authenticated,
+    creating,
+    selectedThreadId,
+    composer,
+  });
+  draftContextRef.current = { authenticated: authState.authenticated, creating, selectedThreadId, composer };
+
+  const flushDirtyDraftNow = useCallback(() => {
+    if (draftFlushTimerRef.current !== null) {
+      clearTimeout(draftFlushTimerRef.current);
+      draftFlushTimerRef.current = null;
+    }
+    if (!draftDirtyRef.current || !draftContextRef.current.authenticated) return;
+    draftDirtyRef.current = false;
+    const tid = draftContextRef.current.creating ? null : draftContextRef.current.selectedThreadId;
+    const synced = syncScheduledMessageDraft(tid, draftRef.current as unknown as Record<string, unknown>) as unknown as ComposerDraftPayload;
+    draftRef.current = synced;
+    void draftContextRef.current.composer.saveDraft(tid, synced).catch(() => {});
+  }, []);
+
+  const resetMainDraftImmediate = useCallback(() => {
+    if (draftFlushTimerRef.current !== null) {
+      clearTimeout(draftFlushTimerRef.current);
+      draftFlushTimerRef.current = null;
+    }
+    draftDirtyRef.current = false;
+    const emptyDraft: ComposerDraftPayload = {
+      ...EMPTY_COMPOSER_DRAFT,
+      fileMentions: [],
+      skills: [],
+      inlineQuotes: [],
+      quotes: [],
+      attachments: [],
+    };
+    draftRef.current = emptyDraft;
+    setDraft(emptyDraft);
+  }, []);
+
+  const clearMainDraftAttachments = useCallback(() => {
+    if (draftFlushTimerRef.current !== null) {
+      clearTimeout(draftFlushTimerRef.current);
+      draftFlushTimerRef.current = null;
+    }
+    draftDirtyRef.current = false;
+    draftRef.current = { ...draftRef.current, attachments: [] };
+    setDraft(prev => (prev.attachments.length === 0 ? prev : { ...prev, attachments: [] }));
+  }, []);
+
+  const prevAuthDraftGateRef = useRef({ authenticated: authState.authenticated, authEpoch: authState.authEpoch });
+  useEffect(() => {
+    const prev = prevAuthDraftGateRef.current;
+    const next = { authenticated: authState.authenticated, authEpoch: authState.authEpoch };
+    prevAuthDraftGateRef.current = next;
+    if (shouldResetMainDraftForAuthChange(prev, next)) {
+      resetMainDraftImmediate();
+    }
+  }, [authState.authenticated, authState.authEpoch, resetMainDraftImmediate]);
+
+  // 按 6072e9be6 恢复（LP-0127 / LP-0057 / LP-0063）：仅在草稿内容发生真实改动时置脏，清空可见内容自动清除定时撤回残余与队列插队锚点。
   const updateDraft = useCallback((updater: (prev: ComposerDraftPayload) => ComposerDraftPayload) => {
-    draftDirtyRef.current = true;
-    setDraft(updater);
+    setDraft(prev => {
+      const rawNext = clearQueueAnchorWhenDraftEmpty(updater(prev));
+      const tid = draftContextRef.current.creating ? null : draftContextRef.current.selectedThreadId;
+      const next = syncScheduledMessageDraft(tid, rawNext as unknown as Record<string, unknown>) as unknown as ComposerDraftPayload;
+      if (next === prev || areDraftContentsEqual(prev, next)) return prev;
+      draftDirtyRef.current = true;
+      return next;
+    });
   }, []);
 
   const enabledInstances = useMemo(
@@ -588,36 +2916,136 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
 
   useEffect(() => {
     if (!runtime.pendingNativeProjectId) return;
-    setActiveRoute("sessions");
-    workspaceStores.syncFromCoreState({ selectedThreadId: null });
-    setCreating(true);
-    setSelectedProjectId(runtime.pendingNativeProjectId);
-    // 按 v0.1.3 基线还原（UIP-0037 / selection.js:118）：进入新建会话时清理地址栏 #thread 参数。
-    syncNewChatHash();
-    runtime.consumePendingNativeProject();
-  }, [runtime]);
+    const targetProjectId = runtime.pendingNativeProjectId;
+    // 按 6072e9be6 恢复（LP-0042）：旧位置 scripts/harness-ui-state/11-compaction-fork-scheduled.case.mjs:1137 & features/session/native-projects.js:39-46
+    // 原生添加文件夹先切会话页、保留草稿并打开目标项目新建，完成后再释放 consumePendingNativeProject 触发原生确认消费。
+    let cancelled = false;
+    void (async () => {
+      try {
+        setActiveRoute("sessions");
+        flushDirtyDraftNow();
+        selectionMetaRef.current = { epoch: selectionMetaRef.current.epoch + 1, token: `sel-${selectionMetaRef.current.epoch + 1}` };
+        workspaceStores.syncFromCoreState({ selectedThreadId: null });
+        setCreating(true);
+        setSelectedProjectId(targetProjectId);
+        // 按 v0.1.3 基线还原（UIP-0037 / selection.js:118）：进入新建会话时清理地址栏 #thread 参数。
+        syncNewChatHash();
+      } finally {
+        if (!cancelled) runtime.consumePendingNativeProject();
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [flushDirtyDraftNow, runtime]);
 
-  const threadInst = readNonEmptyString(threadSlice?.thread?.instanceId);
-  const activeBackend: ConversationBackend =
-    !creating && selectedThreadId
-      ? inferConversationBackend(readNonEmptyString(threadSlice?.thread?.backend), selectedThreadId)
-      : (creationInstance?.backend ?? "codex");
-  const activeInstanceId = creating ? (creationInstance?.id ?? "") : (threadInst ?? enabledInstances.find(item => item.backend === activeBackend)?.id ?? "");
+  // 按 6072e9be6 恢复（LP-0488）：旧位置 assets/harness/features/composer/composer.js:97-105
+  // 统一经 resolveMainComposerInstanceState 解析新建态/已有会话态的 backend、instanceId 与启用态，防止 codex:local 停用误伤新建 Claude/AGY。
+  const mainInstanceState = useMemo(
+    () =>
+      resolveMainComposerInstanceState({
+        creating,
+        selectedThreadId,
+        thread: threadSlice?.thread ?? null,
+        selectedInstanceId,
+        instances: sessionState.instances,
+      }),
+    [creating, selectedInstanceId, selectedThreadId, sessionState.instances, threadSlice?.thread],
+  );
+  const activeBackend: ConversationBackend = mainInstanceState.backend;
+  const activeInstanceId = mainInstanceState.instanceId;
+  const activeInstanceReady = mainInstanceState.instanceEnabled;
+  const activeInstanceDisabled = mainInstanceState.instanceDisabled;
+  // 按 6072e9be6 恢复（LP-0258）：旧位置 assets/harness/features/conversation/receipt-context.js:45-216
+  // 主面板按当前会话/新建目标归属键隔离发送活动与待确认回执，防止切走后串显“发送中…”或互相覆盖。
+  const mainTargetKey = useMemo(
+    () =>
+      buildReceiptTargetKey(
+        creating ? { creating: true, backend: activeBackend, instanceId: activeInstanceId, projectId: selectedProjectId } : { threadId: selectedThreadId },
+      ),
+    [activeBackend, activeInstanceId, creating, selectedProjectId, selectedThreadId],
+  );
+  const mainTargetActivity = workspaceStores.receipt(s => s.getActivityForTarget(OWNER, mainTargetKey));
+  const mainTargetPending = workspaceStores.receipt(s => s.getPendingForTarget(OWNER, mainTargetKey));
+  const receiptOwner = useMemo(
+    () =>
+      rawReceiptOwner
+        ? { ...rawReceiptOwner, pending: mainTargetPending, activities: mainTargetActivity }
+        : mainTargetPending || mainTargetActivity.busy || mainTargetActivity.sending || mainTargetActivity.stopping
+          ? {
+              ownerKey: OWNER,
+              pending: mainTargetPending,
+              activities: mainTargetActivity,
+              deferredErrors: [],
+              approvals: [],
+              questions: [],
+              confirmedMessages: [],
+              blockingRequestsVersion: null,
+              retiredRequestEpochs: [],
+            }
+          : undefined,
+    [mainTargetActivity, mainTargetPending, rawReceiptOwner],
+  );
   const authScopeKey = authState.authScope || "local";
+  const sharedSettingsScopeKey = authState.authenticated ? authState.authScope || authState.deviceId || "local" : "";
   const transportConnected = sessionState.transportConnected === true;
-  const activeConnected = (!creating || creationInstance?.ready === true) && resolveBackendConnected(activeBackend, { transportConnected });
+  const activeConnected =
+    (!creating || mainInstanceState.creationInstanceReady || creationInstance?.ready === true) &&
+    resolveBackendConnected(activeBackend, { transportConnected });
   const codexSessionDefaultsEnabled = authState.capabilities.codexSessionDefaults === true;
   const [defaultsCatalogVersion, setDefaultsCatalogVersion] = useState(0);
   const bumpDefaultsCatalogVersion = useCallback(() => setDefaultsCatalogVersion(v => v + 1), []);
+  // 按 6072e9be6 恢复（LP-0502）：校验 sharedSettingsSnap.scope 与当前授权服务一致，杜绝授权切换单帧串读旧服务记忆。
   const rememberedNewChat = useMemo<RememberedNewChatChoice>(
-    () => (sharedSettingsSnap.ready ? readRememberedNewChatChoice(sharedSettingsSnap.settings, activeInstanceId) : {}),
-    [activeInstanceId, sharedSettingsSnap],
+    () => resolveRememberedNewChatChoice(sharedSettingsSnap, sharedSettingsScopeKey, activeInstanceId),
+    [activeInstanceId, sharedSettingsScopeKey, sharedSettingsSnap],
   );
+  useEffect(() => {
+    activeComposerTargetRef.current = {
+      creating,
+      threadId: creating ? null : selectedThreadId,
+      authEpoch: authState.authEpoch,
+      authScope: authState.authScope,
+      projectId: creating ? selectedProjectId : null,
+      backend: activeBackend,
+      instanceId: activeInstanceId,
+    };
+  }, [activeBackend, activeInstanceId, authState.authEpoch, authState.authScope, creating, selectedProjectId, selectedThreadId]);
+  useEffect(() => {
+    // 按 6072e9be6 恢复（LP-0258）：旧位置 scripts/harness-ui-state/20-theme-session-isolation-mobile.case.mjs:3373-3488
+    // 注册慢创建回执视图归属检查：仅当仍停留或切回原新建目标（同项目/同后端/同实例）时允许自动切入新建会话。
+    composer.setRuntimeHooks({
+      isCreationTargetInView: target => {
+        const current = activeComposerTargetRef.current;
+        if (!current.creating) return false;
+        const targetProject = typeof target.projectId === "string" ? target.projectId.trim() : "";
+        const curProject = typeof current.projectId === "string" ? current.projectId.trim() : "";
+        if (targetProject !== curProject) return false;
+        const targetBackend = target.backend || "codex";
+        if (current.backend && targetBackend !== current.backend) return false;
+        const targetInstance = typeof target.instanceId === "string" ? target.instanceId.trim() : "";
+        const curInstance = typeof current.instanceId === "string" ? current.instanceId.trim() : "";
+        if (targetInstance && curInstance && targetInstance !== curInstance) return false;
+        return true;
+      },
+    });
+  }, [composer]);
+  useEffect(() => {
+    // 按 6072e9be6 恢复（LP-0324 / LP-0503）：同步 React 新建项目/后端/实例至协议层 creation-state。
+    syncProtocolCreationTarget({ projectId: selectedProjectId, backend: activeBackend, instanceId: activeInstanceId });
+  }, [activeBackend, activeInstanceId, selectedProjectId]);
   const codexDefaultsKey =
     authState.authenticated && creating && activeBackend === "codex" && codexSessionDefaultsEnabled && activeInstanceId
       ? JSON.stringify([authScopeKey, activeInstanceId, selectedProjectId ?? "", defaultsCatalogVersion])
       : "";
-  const codexCreationDefaults = useCodexCreationDefaults(codexDefaultsKey, activeConnected, activeInstanceId, selectedProjectId, transport, showNotice);
+  const { defaults: codexCreationDefaults, loadDefaults: loadCodexCreationDefaults } = useCodexCreationDefaults(
+    codexDefaultsKey,
+    activeConnected,
+    activeInstanceId,
+    selectedProjectId,
+    transport,
+    showNotice,
+  );
   const modelState = useComposerModels({
     composer,
     scope: authState.authenticated ? authScopeKey : null,
@@ -670,12 +3098,172 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   );
   const isRunning = isThreadSliceActive(threadSlice);
   const composerEditorHandleRef = useRef<PromptEditorHandle | null>(null);
+  const compactionLockedRef = useRef(false);
+  const compactionInProgressRef = useRef(false);
+  const goalComposerReasonContextRef = useRef<GoalComposerReasonInput>({});
+  const promptEndFocusRef = useRef<ReturnType<typeof createPromptEndFocusController> | null>(null);
+  const promptEndFocusLatestRef = useRef({
+    threadId: null as string | null,
+    scope: "",
+    text: "",
+    hasInlineTokens: false,
+    isAndroidContainer: false,
+    isDesktopClient: false,
+  });
+  if (!promptEndFocusRef.current) {
+    promptEndFocusRef.current = createPromptEndFocusController({
+      isAndroidContainer,
+      isDesktopClient,
+      getContext: () => {
+        if (typeof document === "undefined") return null;
+        const promptEl = document.querySelector("#prompt, .prompt-editor") as (HTMLElement & { disabled?: boolean }) | null;
+        const activeEl = document.activeElement as HTMLElement | null;
+        const mainRoot = document.querySelector("main.conversation");
+        const activeTag = activeEl?.tagName?.toUpperCase() ?? "";
+        const externalEditableFocused = Boolean(
+          activeEl &&
+            !mainRoot?.contains(activeEl) &&
+            (activeEl.isContentEditable ||
+              activeEl.getAttribute?.("contenteditable") === "true" ||
+              activeTag === "INPUT" ||
+              activeTag === "TEXTAREA" ||
+              activeTag === "SELECT"),
+        );
+        const snap = promptEndFocusLatestRef.current;
+        const hasDomInlineTokens = Boolean(promptEl?.querySelector?.(".inline-skill,.inline-file,.inline-quote,.inline-goal,.inline-scheduled"));
+        return {
+          isConnected: Boolean(promptEl?.isConnected ?? composerEditorHandleRef.current),
+          disabled: Boolean(promptEl?.disabled),
+          threadId: snap.threadId,
+          selectionVersion: selectionMetaRef.current.epoch,
+          scope: snap.scope,
+          pageLeaving: false,
+          inCompactApproval: Boolean(promptEl?.closest?.(".composer.is-compact-for-approval")),
+          inHiddenOrInert: Boolean(promptEl?.closest?.("[hidden],[inert]")),
+          canTakeFocus: !externalEditableFocused,
+          text: snap.text,
+          hasInlineTokens: snap.hasInlineTokens || hasDomInlineTokens,
+        };
+      },
+      focusEnd: () => {
+        const promptEl = typeof document !== "undefined" ? (document.querySelector("#prompt, .prompt-editor") as HTMLElement | null) : null;
+        return focusPromptEditorAtEnd(composerEditorHandleRef.current, { element: promptEl, preventScroll: true, followEnd: true });
+      },
+    });
+  }
+  useEffect(() => {
+    const promptEndFocus = promptEndFocusRef.current;
+    if (!promptEndFocus) return;
+    const unregister = registerPromptEndFocusSyncListener(() => promptEndFocus.sync());
+    return () => {
+      unregister();
+      promptEndFocus.cancel();
+    };
+  }, []);
+  const mainScrollAnchorRef = useRef<ScrollAnchorController | null>(null);
+  const mainPaneLiveRef = useRef<RuntimeMainPaneStateSnapshot>({
+    selectedThreadId: creating ? null : selectedThreadId,
+    creating,
+    thread: (threadSlice?.thread as Record<string, unknown> | null) ?? null,
+    followMessages: true,
+    bindingEpoch: selectionMetaRef.current.epoch,
+    bindingToken: selectionMetaRef.current.token,
+    historyInitialized: false,
+    transcriptChecking: false,
+    threadReadFailed: false,
+    latestHistoryReadFailed: false,
+    historyError: "",
+  });
+  mainPaneLiveRef.current = {
+    selectedThreadId: creating ? null : selectedThreadId,
+    creating,
+    thread: (threadSlice?.thread as Record<string, unknown> | null) ?? null,
+    followMessages: mainScrollAnchorRef.current?.getState().autoFollow ?? true,
+    bindingEpoch: selectionMetaRef.current.epoch,
+    bindingToken: selectionMetaRef.current.token,
+    historyInitialized: Boolean(
+      !creating && selectedThreadId && threadSlice?.thread?.id === selectedThreadId && threadSlice.syncState !== "stale" && !threadLoadError,
+    ),
+    transcriptChecking: Boolean(!creating && selectedThreadId && (!threadSlice?.thread || threadSlice.thread.id !== selectedThreadId)),
+    threadReadFailed: Boolean(!creating && selectedThreadId && threadLoadError?.threadId === selectedThreadId),
+    latestHistoryReadFailed: false,
+    historyError: !creating && selectedThreadId && threadLoadError?.threadId === selectedThreadId ? threadLoadError.message : "",
+  };
+  useEffect(() => {
+    // 按 6072e9be6 恢复（LP-0208 / LP-0324 / LP-0679 / LP-0557 / LP-0113）：向 protocol/core/pane-registry 注册 React 主面板适配器，
+    // 挂载 hasInFlightRead、abortReads、clearAttachments 与 bumpBinding，打通切后台中止读、登出清附件与在线轮询补读。
+    const unregister = registerRuntimeMainPaneAdapter({
+      getState: () => mainPaneLiveRef.current,
+      getPromptRef: () => composerEditorHandleRef.current ?? (typeof document !== "undefined" ? document.querySelector("#prompt, .prompt-editor") : null),
+      hasInFlightRead: () => conversation.hasInFlightRead(),
+      bumpBinding: opts => {
+        const res = conversation.bumpBinding(opts);
+        if (res) {
+          selectionMetaRef.current = { epoch: res.bindingEpoch, token: res.bindingToken };
+          mainPaneLiveRef.current = { ...mainPaneLiveRef.current, bindingEpoch: res.bindingEpoch, bindingToken: res.bindingToken };
+        }
+        return res;
+      },
+    });
+    const registeredMain = getMainConversationPane() as Record<string, unknown> | null;
+    if (registeredMain && !registeredMain.disposed) {
+      registeredMain.abortReads = (reason?: string) => conversation.abortDisplayReads(reason || "页面已进入后台");
+      registeredMain.clearAttachments = () => clearMainDraftAttachments();
+    }
+    return unregister;
+  }, [clearMainDraftAttachments, conversation]);
+  const [queueEditRecoveryTick, setQueueEditRecoveryTick] = useState(0);
+  useEffect(() => approval.subscribeQueueEditRecovery(() => setQueueEditRecoveryTick(v => v + 1)), [approval]);
+  const [failedRecoveries, setFailedRecoveries] = useState<readonly ExtendedFailedInputRecoveryRecord[]>([]);
+  const [restoringRecoveryIds, setRestoringRecoveryIds] = useState<ReadonlySet<string>>(() => new Set());
+  const failedRecoveryTargetKey = creating ? NEW_CHAT_DRAFT_KEY : selectedThreadId;
+  useEffect(() => {
+    if (!authState.authenticated || !failedRecoveryTargetKey) {
+      setFailedRecoveries([]);
+      return;
+    }
+    let cancelled = false;
+    const refreshRecoveries = () => {
+      void composer
+        .listFailedRecoveries(creating ? null : selectedThreadId)
+        .then(list => {
+          if (!cancelled) setFailedRecoveries(list);
+        })
+        .catch(() => {
+          if (!cancelled) setFailedRecoveries([]);
+        });
+    };
+    refreshRecoveries();
+    const unsub = composer.subscribeFailedRecoveries(refreshRecoveries);
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [authScopeKey, authState.authenticated, composer, creating, failedRecoveryTargetKey, selectedThreadId]);
   const rawThreadFastMode = (threadSlice?.thread as Record<string, unknown> | undefined)?.fastMode;
+  // 按 6072e9be6 恢复（LP-0027）：缺失会话状态同步提供给 auxBusinessReadOnly、useWorkspaceRootAux（阻断后台 Skills 预热）与 mainThreadReadOnly。
+  const mainThreadMissing = Boolean(
+    !creating && selectedThreadId && threadLoadError?.threadId === selectedThreadId && isMissingThreadError({ message: threadLoadError.message }),
+  );
+  const auxBusinessReadOnly = useMemo(
+    () =>
+      resolveMainPaneReadOnly({
+        authenticated: authState.authenticated,
+        authReadOnly: authState.readOnly,
+        creating,
+        selectedThreadId,
+        thread: (threadSlice?.thread as Readonly<Record<string, unknown>> | null) ?? null,
+        externalWriter: threadSlice?.externalWriter === true,
+        missingThread: mainThreadMissing,
+        isProtocolThreadReadOnly: tid => isProtocolThreadReadOnly(tid) === true,
+      }),
+    [authState.authenticated, authState.readOnly, creating, mainThreadMissing, selectedThreadId, threadSlice?.externalWriter, threadSlice?.thread],
+  );
   const aux = useWorkspaceRootAux({
     ownerKey: OWNER,
     authenticated: authState.authenticated,
     connected: activeConnected,
-    readOnly: authState.readOnly,
+    readOnly: auxBusinessReadOnly,
     metricsActive: activeRoute === "sessions" && transportConnected,
     isRunning,
     creating,
@@ -706,10 +3294,22 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     threadMeta: (threadSlice?.thread as Record<string, unknown> | undefined) ?? null,
     // 按 v0.1.3 基线还原（UIP-0167）：透传当前会话轮次记录供 useWorkspaceRootAux 推导工具耗时与压缩耗时（桌面与手机共用）。
     threadTurns: creating ? undefined : (threadSlice?.turns as readonly Readonly<Record<string, unknown>>[] | undefined),
+    threadMissing: mainThreadMissing,
+    // 按 6072e9be6 恢复（LP-0251）：旧位置 scripts/harness-ui-state/02-attachments-fast-usage.case.mjs:3827-3838
+    // Fast 开关保存失败时通过 reloadThread 核对服务端会话详情。
+    onReloadThread: threadId => conversation.reloadThread(threadId),
     composerEditorHandleRef,
   });
 
   useEffect(() => useReaderStore.getState().setActiveSessionScope(activeScopeKey), [activeScopeKey]);
+
+  // 按 6072e9be6 恢复（LP-0733）：旧位置 assets/harness/features/sidebar/filters.js:12-32,47-82；
+  // 从当前授权 scope 的共享设置派生侧栏实例筛选，并支持旧版单选类型字符串迁移。
+  const effectiveSessionFilter = useMemo(() => {
+    const scopeMatched = !sharedSettingsSnap.scope || !sharedSettingsScopeKey || sharedSettingsSnap.scope === sharedSettingsScopeKey;
+    const rawFilter = scopeMatched ? (sharedSettingsSnap.settings.sessionFilter as string | readonly string[] | undefined) : "all";
+    return normalizeInstanceFilter(rawFilter, sessionState.instances);
+  }, [sessionState.instances, sharedSettingsScopeKey, sharedSettingsSnap]);
 
   // 按 v0.1.3 基线还原（UIP-0092 / UIP-0107 / UIP-0108）：同步共享设置快照（projectThreadLimit 与 settings.newChat 记忆）。
   useEffect(() => {
@@ -728,50 +3328,285 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     if (!authState.authenticated || !draftDirtyRef.current) return;
     const tid = creating ? null : selectedThreadId;
     const timer = setTimeout(() => {
+      draftFlushTimerRef.current = null;
+      if (!draftDirtyRef.current) return;
       draftDirtyRef.current = false;
-      void composer.saveDraft(tid, draft).catch(() => {});
+      void composer.saveDraft(tid, draftRef.current).catch(() => {});
     }, 300);
-    return () => clearTimeout(timer);
+    draftFlushTimerRef.current = timer;
+    return () => {
+      clearTimeout(timer);
+      if (draftFlushTimerRef.current === timer) draftFlushTimerRef.current = null;
+    };
   }, [authState.authenticated, composer, creating, draft, selectedThreadId]);
+
+  // 按 6072e9be6 恢复（LP-0031）：加载侧边会话期间若用户点击或聚焦回主会话区，立即撤销延迟聚焦令牌防止迟到抢焦。
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const cancelIfMainArea = (event: Event) => {
+      const target = event.target as Node | null;
+      const mainRoot = document.querySelector("main.conversation");
+      if (target && mainRoot?.contains(target)) {
+        pendingSideFocusRef.current.cancel();
+      }
+    };
+    document.addEventListener("pointerdown", cancelIfMainArea, true);
+    document.addEventListener("focusin", cancelIfMainArea, true);
+    return () => {
+      document.removeEventListener("pointerdown", cancelIfMainArea, true);
+      document.removeEventListener("focusin", cancelIfMainArea, true);
+    };
+  }, []);
+
+  // 按 6072e9be6 恢复（LP-0127）：pagehide / visibilitychange(hidden) 挂起前同步冲刷 300ms 防抖窗内脏草稿，未改动零写入。
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof document === "undefined") return;
+    const onPageHide = () => flushDirtyDraftNow();
+    const onVisibilityChange = () => {
+      if (document.hidden) flushDirtyDraftNow();
+    };
+    window.addEventListener("pagehide", onPageHide);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("pagehide", onPageHide);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [flushDirtyDraftNow]);
 
   const { clearQueuedEditMeta, resetNewChatDraftAux } = aux;
 
+  // 按 6072e9be6 恢复（LP-0638）：统一 5 秒延迟侧栏补拉与侧边菜单未读同步回调，供被动与显式已读共用。
+  const handleDeferredSidebarReload = useCallback(() => {
+    void sidebar.loadSidebar({ cursor: null, fresh: true, resourcePriority: "background" }).catch(() => {});
+  }, [sidebar]);
+  const clearSideMenuThreadUnread = useCallback((readId: string) => {
+    setSideMenuSnapshot(prev => {
+      if (!prev || !prev.sideThreads.some(item => item.threadId === readId && item.hasUnreadTurn === true)) return prev;
+      return {
+        ...prev,
+        sideThreads: prev.sideThreads.map(item => (item.threadId === readId ? { ...item, hasUnreadTurn: false } : item)),
+      };
+    });
+  }, []);
+
   const switchSessionView = useCallback(
-    async (opts: { readonly thread?: SidebarThreadEntry; readonly projectId?: string | null; readonly replaceHistory?: boolean }) => {
+    async (opts: {
+      readonly thread?: SidebarThreadEntry;
+      readonly projectId?: string | null;
+      readonly replaceHistory?: boolean;
+      readonly retainDraft?: boolean;
+      readonly force?: boolean;
+      readonly focus?: boolean;
+    }) => {
       setActiveRoute("sessions");
+      // 按 6072e9be6 恢复（LP-0019）：切换会话或新建页时校验通知归属，失效归属通知自动淡出收起。
+      syncNoticeOwner();
       const threadId = opts.thread?.id ?? null;
+      // 按 6072e9be6 恢复（LP-0253 / C2-0731）：整页侧边创建阻断期间通知/侧栏切至其他会话，立即解除等待面板与 workspace.inert，
+      // 将原事务置 autoOpen=false 并持久化，replaceState 剥离 sideCreationHistoryKey 且不调用 history.back()。
+      if (sideCreationTxRef.current) {
+        sideCreationTxRef.current.dismissForNavigation(threadId);
+      }
+      const sameRelatedView = !relatedSessionView || relatedSessionView.threadId === threadId;
+      if (relatedSessionView && relatedSessionView.threadId !== threadId) {
+        setRelatedSessionView(null);
+      }
+      const isReclickingActiveThread = Boolean(threadId && !creating && threadId === selectedThreadId);
+      const activeSliceAtClick = threadId ? workspaceStores.threadLive.getState().byThreadId[threadId] : null;
+      if (
+        !opts.force &&
+        shouldUseActiveThreadFastPath({
+          isReclickingActiveThread,
+          sameRelatedView,
+          threadId: threadId ?? "",
+          slice: activeSliceAtClick,
+        })
+      ) {
+        syncThreadHash(threadId!, { replace: opts.replaceHistory === true });
+        // 用户要求当前会话再次点击也能立即清除蓝点（含 OPT-017 手动标记未读的会话）；
+        // 同一会话的快速路径不会重新读取详情，因此这里显式解除手动未读保护并复用已读提交。（LP-0576 / LP-0039 / LP-0325 按 6072e9be6 恢复）
+        if (!isThreadSliceActive(activeSliceAtClick)) {
+          void conversation.reportThreadRead(threadId!, {
+            opened: true,
+            clearManualUnreadHold: true,
+            onDeferredSidebarReload: handleDeferredSidebarReload,
+            onMarkedRead: clearSideMenuThreadUnread,
+          });
+        }
+        return;
+      }
+      if (!isReclickingActiveThread) {
+        flushDirtyDraftNow();
+        pendingSideFocusRef.current.cancel();
+        const nextEpoch = selectionMetaRef.current.epoch + 1;
+        selectionMetaRef.current = { epoch: nextEpoch, token: `sel-${nextEpoch}` };
+      }
+      activeComposerTargetRef.current = {
+        creating: !threadId,
+        threadId,
+        authEpoch: authState.authEpoch,
+        authScope: authState.authScope,
+        projectId: threadId ? null : (opts.projectId ?? null),
+        backend: activeBackend,
+        instanceId: activeInstanceId,
+      };
       if (threadId) setCreating(false);
       else {
+        // 按 6072e9be6 恢复（LP-0325）：旧位置 assets/harness/features/conversation/selection.js:149；切入新建会话时解除原会话手动未读保护。
+        if (selectedThreadId) {
+          workspaceStores.sidebar.getState().clearManualUnreadHold(selectedThreadId, authState.authScope || undefined);
+        }
         workspaceStores.receipt.getState().resetOwnerRequests(OWNER);
         workspaceStores.syncFromCoreState({ selectedThreadId: null });
         setCreating(true);
         setSelectedProjectId(opts.projectId ?? null);
-        setCreationResetToken(v => v + 1);
-        resetNewChatDraftAux();
+        if (!opts.retainDraft) {
+          setCreationResetToken(v => v + 1);
+          resetNewChatDraftAux();
+        }
         if (!opts.replaceHistory) syncNewChatHash();
       }
-      draftDirtyRef.current = false;
-      const loaded = await composer.loadDraft(threadId).catch(() => null);
-      setDraft(loaded ? { ...EMPTY_COMPOSER_DRAFT, ...loaded } : EMPTY_COMPOSER_DRAFT);
-      if (!opts.thread) {
+      // 按 6072e9be6 恢复（LP-0208 / LP-0042 / LP-0070 / LP-0030）：同会话再次选择补读或原生添加文件夹 retainDraft 已在新建页时保留编辑器未落盘草稿，
+      // 仅在真正切换会话/新建页时从磁盘加载目标草稿，并经 runGuardedSessionSwitch 以 selectionEpoch 世代守卫隔离异步 loadDraft 与后续 selectAndLoadThread，
+      // 防止快速连切 A -> B 时慢会话 A 的草稿或详情覆盖新会话 B。
+      const switchEpoch = selectionMetaRef.current.epoch;
+      let loadedDraftForFocus = draftRef.current;
+      const keepCurrentNewChatDraft = Boolean(opts.retainDraft && !threadId && creating);
+      const shouldLoadDraft = !keepCurrentNewChatDraft && shouldReloadDraftOnSessionSwitch(isReclickingActiveThread);
+      const switchedThread = !isReclickingActiveThread;
+      const stayedCurrent = await runGuardedSessionSwitch({
+        getEpoch: () => selectionMetaRef.current.epoch,
+        switchEpoch,
+        loadDraft: shouldLoadDraft
+          ? async () => {
+              draftDirtyRef.current = false;
+              return composer.loadDraft(threadId).catch(() => null);
+            }
+          : null,
+        applyDraft: loaded => {
+          loadedDraftForFocus = loaded ? { ...EMPTY_COMPOSER_DRAFT, ...loaded } : EMPTY_COMPOSER_DRAFT;
+          setDraft(loadedDraftForFocus);
+        },
+        afterDraftFocus: () =>
+          orchestrateSessionSwitchPromptFocus({
+            switchedThread: switchedThread && opts.replaceHistory !== true,
+            force: opts.force === true,
+            isCreating: !threadId,
+            focus: opts.focus,
+            restoreDraft: async () => {},
+            restoreQueuedEdit: () => {
+              if (!threadId || selectionMetaRef.current.epoch !== switchEpoch) return;
+              const queuedDraft = approval.getQueuedEditRecoveryState(threadId) as { readonly text?: string } | null;
+              if (queuedDraft && typeof queuedDraft.text === "string" && queuedDraft.text.length > 0) {
+                loadedDraftForFocus = { ...loadedDraftForFocus, text: queuedDraft.text };
+              }
+            },
+            requestPromptEndFocus: () => {
+              if (selectionMetaRef.current.epoch !== switchEpoch) return;
+              promptEndFocusLatestRef.current = {
+                threadId,
+                scope: authState.authScope || "",
+                text: loadedDraftForFocus.text || "",
+                hasInlineTokens: Boolean(
+                  loadedDraftForFocus.skills.length ||
+                    loadedDraftForFocus.fileMentions.length ||
+                    loadedDraftForFocus.inlineQuotes.length ||
+                    loadedDraftForFocus.goalMode ||
+                    loadedDraftForFocus.scheduledAtMs,
+                ),
+                isAndroidContainer,
+                isDesktopClient,
+              };
+              const promptEndFocus = promptEndFocusRef.current;
+              if (promptEndFocus) {
+                queueMicrotask(() => {
+                  if (selectionMetaRef.current.epoch === switchEpoch) promptEndFocus.request();
+                });
+              }
+            },
+            canTakeFocus: () => !isAndroidContainer && selectionMetaRef.current.epoch === switchEpoch,
+            focusNewChatEnd: () => {
+              if (opts.replaceHistory === true || selectionMetaRef.current.epoch !== switchEpoch) return;
+              promptEndFocusLatestRef.current = {
+                threadId: null,
+                scope: authState.authScope || "",
+                text: loadedDraftForFocus.text || "",
+                hasInlineTokens: Boolean(
+                  loadedDraftForFocus.skills.length ||
+                    loadedDraftForFocus.fileMentions.length ||
+                    loadedDraftForFocus.inlineQuotes.length ||
+                    loadedDraftForFocus.goalMode ||
+                    loadedDraftForFocus.scheduledAtMs,
+                ),
+                isAndroidContainer,
+                isDesktopClient,
+              };
+              const promptEndFocus = promptEndFocusRef.current;
+              if (promptEndFocus) {
+                queueMicrotask(() => {
+                  if (selectionMetaRef.current.epoch === switchEpoch) promptEndFocus.request();
+                });
+              }
+            },
+          }),
+        selectAndLoadThread: opts.thread
+          ? async () => {
+              const targetThread = opts.thread!;
+              if (isReclickingActiveThread) {
+                // 用户要求当前会话再次点击也能立即清除蓝点（含 OPT-017 手动标记未读的会话）；显式解除手动未读保护并携带 opened: true 提交已读。（LP-0576 / LP-0039 / LP-0325 按 6072e9be6 恢复）
+                const activeSlice = workspaceStores.threadLive.getState().byThreadId[targetThread.id];
+                if (!isThreadSliceActive(activeSlice)) {
+                  void conversation.reportThreadRead(targetThread.id, {
+                    opened: true,
+                    clearManualUnreadHold: true,
+                    onDeferredSidebarReload: handleDeferredSidebarReload,
+                    onMarkedRead: clearSideMenuThreadUnread,
+                  });
+                }
+              }
+              setThreadLoadError(null);
+              setLoadingThreadId(targetThread.id);
+              const backend = inferConversationBackend(targetThread.backend, targetThread.id);
+              await conversation.selectAndLoadThread(targetThread.id, {
+                backend,
+                instanceId: targetThread.instanceId,
+                replaceHistory: opts.replaceHistory,
+              });
+            }
+          : null,
+        onLoadError: err => {
+          if (!opts.thread) return;
+          if (isMissingThreadError(err, opts.thread.id)) {
+            // 按 6072e9be6 恢复（LP-0013）：缺失会话已由 clearMissingThreadSelection 按四分支收口，不残留通用加载失败框。
+            return;
+          }
+          // S5：历史加载失败仅在正文内渲染无框错误状态块，不再弹出多余红色底部 Toast
+          const msg = err instanceof Error ? err.message : "加载会话失败";
+          const errorCode = isSessionStoreSyncingError(err) ? SESSION_STORE_SYNCING_ERROR_CODE : null;
+          setThreadLoadError({ threadId: opts.thread.id, message: msg, errorCode });
+        },
+        onFinally: () => {
+          setLoadingThreadId(prev => (prev === opts.thread?.id ? null : prev));
+        },
+      });
+      if (stayedCurrent && !opts.thread) {
         setThreadLoadError(null);
-        return;
-      }
-      setThreadLoadError(null);
-      try {
-        const backend = inferConversationBackend(opts.thread.backend, opts.thread.id);
-        await conversation.selectAndLoadThread(opts.thread.id, {
-          backend,
-          instanceId: opts.thread.instanceId,
-          replaceHistory: opts.replaceHistory,
-        });
-      } catch (err) {
-        // S5：历史加载失败仅在正文内渲染无框错误状态块，不再弹出多余红色底部 Toast
-        const msg = err instanceof Error ? err.message : "加载会话失败";
-        setThreadLoadError({ threadId: opts.thread.id, message: msg });
       }
     },
-    [composer, conversation, resetNewChatDraftAux],
+    [
+      activeBackend,
+      activeInstanceId,
+      authState.authEpoch,
+      authState.authScope,
+      composer,
+      conversation,
+      creating,
+      effectiveIsMobile,
+      flushDirtyDraftNow,
+      isAndroidContainer,
+      resetNewChatDraftAux,
+      selectedThreadId,
+    ],
   );
 
   useThreadHashHistorySync({
@@ -784,65 +3619,296 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   });
 
   const handleSelectRoute = useCallback(
-    async (nextRoute: MainNavRouteId) => {
-      if (nextRoute === activeRoute) return;
-      if (leaveGuardRef.current && !(await Promise.resolve(leaveGuardRef.current()))) return;
+    async (nextRoute: MainNavRouteId): Promise<boolean> => {
+      if (nextRoute === activeRoute) return true;
+      if (leaveGuardRef.current && !(await Promise.resolve(leaveGuardRef.current()))) return false;
       setActiveRoute(nextRoute);
+      syncNoticeOwner();
+      return true;
     },
     [activeRoute],
   );
 
+  // 按 6072e9be6 恢复（LP-0017）：旧位置 assets/harness/features/composer/drafts.js:286；同步判断指定会话是否存在未发送草稿供侧栏 10s/4s 下沉保护。
+  const checkThreadHasUnsentDraft = useCallback(
+    (threadId: string): boolean => {
+      if (!threadId) return false;
+      if (!creating && selectedThreadId === threadId) return hasUnsentDraftPayload(draftRef.current);
+      return readStoredThreadHasUnsentDraft(threadId, authScopeKey);
+    },
+    [authScopeKey, creating, selectedThreadId],
+  );
+
+  // 按 6072e9be6 恢复（LP-0002 / LP-0014 / LP-0017 / LP-0019 / LP-0844 / LP-0042 / LP-0651）：向运行时总装桥接会话页切换、原生添加文件夹等待、选择版本号、延迟取回草稿刷新、通知跳转打开、草稿保存探测、确认弹窗与底部跟随态。
+  useEffect(() => {
+    runtime.controllers.runtimeUiBridge.setHandlers({
+      showConversationPage: () => handleSelectRoute("sessions"),
+      openNativeProject: async projectId => {
+        await switchSessionView({ projectId, retainDraft: true });
+      },
+      getSelectionVersion: () => selectionMetaRef.current.epoch,
+      onApplyWithdrawnDraft: (threadId, mergedDraft, opts) => {
+        if (creating || selectedThreadId !== threadId) return;
+        updateDraft(prev => ({
+          ...prev,
+          ...(mergedDraft as unknown as Partial<ComposerDraftPayload>),
+        }));
+        clearQueuedEditMeta();
+        if (opts?.interactive) {
+          focusPromptEditorAtEnd(composerEditorHandleRef.current);
+        }
+      },
+      selectNotificationThread: async threadId => {
+        const known =
+          sessionState.sidebar?.threads?.find(item => item.id === threadId) ??
+          sessionState.sidebar?.pinned?.find(item => item.id === threadId) ??
+          sessionState.sidebar?.projects?.flatMap(p => p.threads ?? []).find(item => item.id === threadId);
+        await switchSessionView({
+          thread: known ?? { id: threadId, title: "会话" },
+        });
+      },
+      rememberCurrentDraft: () => {
+        if (!authState.authenticated) return;
+        const tid = creating ? null : selectedThreadId;
+        draftDirtyRef.current = false;
+        void composer.saveDraft(tid, draftRef.current).catch(() => {});
+      },
+      hasUnsentDraft: checkThreadHasUnsentDraft,
+      confirmAction: requestProtocolConfirm,
+      isFollowingMessages: threadId => (selectedThreadId === threadId ? (mainScrollAnchorRef.current?.getState().autoFollow ?? true) : true),
+      focusPromptEditor: () => {
+        composerEditorHandleRef.current?.focus?.();
+      },
+    });
+    return () => {
+      runtime.controllers.runtimeUiBridge.setHandlers({
+        showConversationPage: null,
+        openNativeProject: null,
+        getSelectionVersion: null,
+        onApplyWithdrawnDraft: null,
+        selectNotificationThread: null,
+        rememberCurrentDraft: null,
+        hasUnsentDraft: null,
+        confirmAction: null,
+        isFollowingMessages: null,
+        focusPromptEditor: null,
+      });
+    };
+  }, [
+    authState.authenticated,
+    checkThreadHasUnsentDraft,
+    clearQueuedEditMeta,
+    composer,
+    creating,
+    handleSelectRoute,
+    requestProtocolConfirm,
+    runtime.controllers.runtimeUiBridge,
+    selectedThreadId,
+    sessionState.sidebar,
+    switchSessionView,
+    updateDraft,
+  ]);
+
+  useEffect(() => {
+    if (authState.authenticated && authState.phase === "connected") {
+      runtime.controllers.notificationOpen.drainPending();
+    }
+  }, [authState.authenticated, authState.phase, runtime.controllers.notificationOpen]);
+
   const handleSubmitPrompt = useCallback(
     async (payload: PromptSubmitPayload) => {
       if (!activeConnected || !resolveBackendConnected(activeBackend)) return;
-      const outcome = await composer.submitMessage({
-        ownerKey: OWNER,
+      // 按 6072e9be6 恢复（LP-0062 C2-0460）：压缩锁定期间普通提交前经 compactionQueueSendReason 校验未知回执、旧设备授权与服务端能力。
+      const compactionSubmitReason = resolveCompactionSubmitBlockReason({
         creating,
         threadId: creating ? null : selectedThreadId,
-        projectId: creating ? (selectedProjectId ?? "") : undefined,
+        goalMode: Boolean(payload.goalMode),
+        scheduledAtMs: payload.scheduledAtMs ?? null,
+        compactionLocked: compactionLockedRef.current || Boolean(!creating && selectedThreadId && isProtocolCompactionLocked(selectedThreadId)),
+      });
+      if (compactionSubmitReason) {
+        showNotice(compactionSubmitReason, true);
+        return;
+      }
+      // 按 6072e9be6 恢复（LP-0600 / LP-0128 / LP-0087 C2-0043/C2-0044）：旧位置 assets/harness/features/goal/composer.js:78-101 & session-send-controller.js:1701-1739；
+      // 同步识别显式 goalMode 与正文手打 `/goal` 前缀：不支持目标的线程按原文发送，支持目标但已有活跃目标等阻断时完整保留 `/goal` 原文且零写请求。
+      const goalCtxNow = goalComposerReasonContextRef.current;
+      const threadGoalCaps = (goalCtxNow.thread?.capabilities ?? null) as Readonly<Record<string, unknown>> | null;
+      const goalBackendReady =
+        activeBackend === "claude"
+          ? goalCtxNow.claudeGoalSupported !== false
+          : activeBackend === "antigravity"
+            ? goalCtxNow.antigravityGoalSupported !== false
+            : true;
+      const goalCapabilitySupported =
+        goalBackendReady && authState.capabilities.goalComposer !== false && (creating || threadGoalCaps?.goalComposer !== false) && !goalCtxNow.temporarySide;
+      const typedGoalMatch =
+        !payload.goalMode && !aux.editingQueued
+          ? resolveTypedGoalPrefix(payload.text ?? "", {
+              backend: activeBackend,
+              backendGoalReady: goalCapabilitySupported,
+              selectedSkills: [...(payload.skills ?? []), ...(payload.fileMentions ?? []), ...(payload.inlineQuotes ?? [])],
+            })
+          : null;
+      if (payload.goalMode || typedGoalMatch) {
+        const goalSubmitReason = goalComposerReason({
+          ...goalCtxNow,
+          submitting: true,
+        });
+        if (goalSubmitReason) {
+          showNotice(goalSubmitReason, true);
+          return;
+        }
+      }
+      const sentTarget: ComposerSendTarget = {
+        creating,
+        threadId: creating ? null : selectedThreadId,
+        authEpoch: authState.authEpoch,
+        authScope: authState.authScope,
+        projectId: creating ? selectedProjectId : null,
         backend: activeBackend,
         instanceId: activeInstanceId,
-        requireClaudeProjectTrust: creating && activeBackend === "claude" && authState.capabilities.claudeProjectTrust === true,
-        confirmClaudeProjectTrust: requestClaudeProjectTrust,
-        draft: {
-          ...payload,
-          model: payload.modelId,
-          ...(creating && activeBackend === "codex" && authState.capabilities.fastMode === true
-            ? { fastMode: Boolean(aux.fastMode?.enabled && !aux.fastMode?.disabled) }
-            : {}),
-        },
+      };
+      const activeQueueAnchors =
+        Array.isArray(draftRef.current.queueInsertBeforeIds) && draftRef.current.queueInsertBeforeIds.length > 0
+          ? draftRef.current.queueInsertBeforeIds
+          : aux.queueInsertBeforeIds;
+      const submitScopeMatched = !sharedSettingsSnap.scope || !sharedSettingsScopeKey || sharedSettingsSnap.scope === sharedSettingsScopeKey;
+      const submitPreferredSendMode = normalizeSessionSendMode(submitScopeMatched ? sharedSettingsSnap.settings.sessionSendMode : "queue") as "queue" | "steer";
+      const submitDraft = buildMainSubmitDraftPayload({
+        payload,
+        creating,
+        activeBackend,
+        capabilities: authState.capabilities,
+        explicitPermissionMode: aux.explicitDraftPermissionMode,
+        queueInsertBeforeIds: activeQueueAnchors,
+        preferredSendMode: submitPreferredSendMode,
+        fastModeEnabled: Boolean(aux.fastMode?.enabled && !aux.fastMode?.disabled),
+        compacting: compactionInProgressRef.current,
+      });
+      const livePending = workspaceStores.receipt.getState().getPendingForTarget(OWNER, mainTargetKey);
+      const attachmentsLoadingNow = draftRef.current.attachments.some(att => {
+        const rec = att as { readonly loading?: boolean; readonly status?: string };
+        return rec.loading === true || rec.status === "loading";
+      });
+      // 按 6072e9be6 恢复（LP-0540 / LP-0405 / LP-0087 / LP-0488）：经 buildMainSubmitMessageInput 透传发前门禁（含 instanceEnabled/deleting/permissionsSaving/goalSupported）与新建预读参数。
+      const submittedDraftSnapshot = draftRef.current;
+      const outcome = await composer.submitMessage(
+        buildMainSubmitMessageInput({
+          ownerKey: OWNER,
+          creating,
+          threadId: creating ? null : selectedThreadId,
+          projectId: creating ? (selectedProjectId ?? "") : undefined,
+          backend: activeBackend,
+          instanceId: activeInstanceId,
+          instanceEnabled: !activeInstanceDisabled,
+          capabilities: authState.capabilities,
+          confirmClaudeProjectTrust: requestClaudeProjectTrust,
+          draft: submitDraft,
+          connected: activeConnected && resolveBackendConnected(activeBackend),
+          deleting: selectedThreadDeleting,
+          editingMessage: Boolean(inlineOpRef.current.editId),
+          editingQueued: aux.editingQueued,
+          fastSaving: aux.fastMode?.loading === true,
+          permissionsSaving: aux.permissionSaving,
+          hasPendingReceipt: Boolean(livePending && livePending.state !== "failed"),
+          attachmentsLoading: attachmentsLoadingNow,
+          quotaLimited: (threadSlice?.thread as Record<string, unknown> | undefined)?.quotaLimited === true,
+          rememberedNewChat,
+          loadCodexCreationDefaults: creating && activeBackend === "codex" && codexSessionDefaultsEnabled ? loadCodexCreationDefaults : undefined,
+          isCreationContextCurrent: () => isSameComposerSendTarget(sentTarget, activeComposerTargetRef.current),
+          configuredSendMode: submitPreferredSendMode,
+          goalSupported: goalCapabilitySupported,
+        }),
+      );
+      const currentTarget = activeComposerTargetRef.current;
+      const sameAuth = sentTarget.authEpoch === currentTarget.authEpoch && sentTarget.authScope === currentTarget.authScope;
+      // 按 6072e9be6 恢复（LP-0324）：新建慢回执完成或首轮失败但已建出 threadId 时，若仍在或切回原新建页（同项目/同实例）自动切入，切去其他项目新建页时不误强切。
+      const autoSelectCreated = shouldAutoSelectCreatedThread(sentTarget, currentTarget, outcome);
+      // 按 6072e9be6 恢复（LP-0314 / LP-0087 C2-0038/C2-0045）：经 reconcileSubmitOutcomeDraftUpdate 统一收敛成功清草稿、失败恢复草稿与切走不污染当前草稿。
+      const draftUpdate = reconcileSubmitOutcomeDraftUpdate({
+        sentTarget,
+        currentTarget,
+        outcome,
+        currentDraft: draftRef.current,
+        submittedDraft: submittedDraftSnapshot,
       });
       if (outcome.status === "completed" || outcome.status === "queued") {
-        draftDirtyRef.current = false;
-        setDraft(EMPTY_COMPOSER_DRAFT);
-        clearQueuedEditMeta();
-        if (creating && outcome.threadId) {
+        setInlineErrorRevision(v => v + 1);
+        // 用户要求（OPT-017）：发送新消息确认受理/入队后解除手动未读保护并清除本地未读蓝点。（LP-0545 按 6072e9be6 恢复）
+        if (!sentTarget.creating && sentTarget.threadId) {
+          clearLocalThreadUnreadAfterSend(sentTarget.threadId, {
+            scope: sentTarget.authScope || undefined,
+            sidebarStore: workspaceStores.sidebar,
+            sessionStore: workspaceStores.session,
+            liveStore: workspaceStores.threadLive,
+          });
+        }
+        if (draftUpdate.action === "clear") {
+          draftDirtyRef.current = false;
+          setDraft(draftUpdate.draft);
+          clearQueuedEditMeta();
+        }
+        if (sentTarget.creating && outcome.threadId && sameAuth) {
+          if (autoSelectCreated) {
+            resetNewChatDraftAux();
+            setCreationResetToken(v => v + 1);
+            setCreating(false);
+            void conversation.selectAndLoadThread(outcome.threadId, { backend: activeBackend, instanceId: activeInstanceId }).catch(() => {});
+          }
+          void sidebar.loadSidebar({ fresh: true }).catch(() => {});
+        }
+      } else {
+        if (draftUpdate.action === "restore") {
+          setDraft(draftUpdate.draft);
+        }
+        if (outcome.inlineError) setInlineErrorRevision(v => v + 1);
+        if (autoSelectCreated && outcome.threadId && sameAuth) {
           resetNewChatDraftAux();
           setCreationResetToken(v => v + 1);
           setCreating(false);
           void conversation.selectAndLoadThread(outcome.threadId, { backend: activeBackend, instanceId: activeInstanceId }).catch(() => {});
           void sidebar.loadSidebar({ fresh: true }).catch(() => {});
         }
-      } else if (outcome.error) showNotice(outcome.error, outcome.status === "failed");
+        if (outcome.error && !outcome.suppressNotice && sameAuth) {
+          showNotice(outcome.error, outcome.status === "failed" || outcome.status === "unknown" || outcome.status === "pending");
+        }
+      }
     },
     [
       activeBackend,
       activeConnected,
+      activeInstanceDisabled,
       activeInstanceId,
-      authState.capabilities.claudeProjectTrust,
-      authState.capabilities.fastMode,
+      authState.authEpoch,
+      authState.authScope,
+      authState.capabilities,
+      aux.editingQueued,
+      aux.explicitDraftPermissionMode,
       aux.fastMode?.disabled,
       aux.fastMode?.enabled,
+      aux.fastMode?.loading,
+      aux.permissionSaving,
+      aux.queueInsertBeforeIds,
       clearQueuedEditMeta,
+      codexSessionDefaultsEnabled,
       composer,
       conversation,
       creating,
+      loadCodexCreationDefaults,
+      mainTargetKey,
+      rememberedNewChat,
       requestClaudeProjectTrust,
       resetNewChatDraftAux,
       selectedProjectId,
+      selectedThreadDeleting,
       selectedThreadId,
+      sharedSettingsScopeKey,
+      sharedSettingsSnap.scope,
+      sharedSettingsSnap.settings.sessionSendMode,
       showNotice,
       sidebar,
+      threadSlice?.thread,
     ],
   );
 
@@ -856,6 +3922,13 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     },
     [showNotice],
   );
+  // 按 6072e9be6 恢复（LP-0562）：空文本消息点击复制触发明确中文提示「这条消息没有可复制的文字」。
+  const handleCopyMessageText = useCallback(
+    (value: string) => {
+      dispatchMessageCopyText(value, { copyText, showNotice });
+    },
+    [copyText, showNotice],
+  );
 
   const sidebarData = useMemo(() => projectSidebarData(sessionState.sidebar), [sessionState.sidebar]);
   // 按 v0.1.3 基线还原（UIP-0106 / shell.js:561, selection.js:97, selection-state.js:21-30）：点击「＋ 新建会话」默认继承当前选中会话所属且仍存在的项目（桌面与手机抽屉共用）。
@@ -867,13 +3940,30 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     const candidate = directProjectId ?? summaryProjectId ?? groupProjectId ?? null;
     return candidate && sidebarData.projects.some(project => project.id === candidate) ? candidate : null;
   }, [creating, selectedThreadId, sidebarData.groups, sidebarData.pinned, sidebarData.projects, sidebarData.recent, threadSlice?.thread]);
-  // 按 v0.1.3 基线还原（UIP-0304）：固定 onMarkRead 回调引用，避免父组件重渲染引发 ConversationPane 重复 markRead 请求风暴。
+  // 按 v0.1.3 基线还原（UIP-0304）与 6072e9be6 恢复（LP-0638）：固定 onMarkRead 回调引用，透传实时滚底跟随态、5 秒延迟侧栏补拉与侧边菜单未读同步。
   const handleMarkRead = useCallback(
     (threadId: string) => {
-      void conversation.reportThreadRead(threadId);
+      void conversation.reportThreadRead(threadId, {
+        followMessages: mainScrollAnchorRef.current?.getState().autoFollow ?? true,
+        onDeferredSidebarReload: handleDeferredSidebarReload,
+        onMarkedRead: clearSideMenuThreadUnread,
+      });
+    },
+    [clearSideMenuThreadUnread, conversation, handleDeferredSidebarReload],
+  );
+  const handleMainAutoFollowChange = useCallback(
+    (nextFollow: boolean) => {
+      conversation.setFollowMessages(nextFollow);
     },
     [conversation],
   );
+  useEffect(() => {
+    conversation.setFollowMessages(true);
+  }, [conversation, creating, selectedThreadId]);
+  // 按 6072e9be6 恢复（LP-0622）：旧位置 assets/harness/features/messages/media.js:232-237；订阅会话媒体版本号推进，驱动失败图片占位自动重载。
+  const [mediaReadRevision, setMediaReadRevision] = useState(0);
+  useEffect(() => conversation.subscribeMediaReadVersion(() => setMediaReadRevision(v => v + 1)), [conversation]);
+  const mainMediaReadVersion = creating || !selectedThreadId || mediaReadRevision < 0 ? 0 : conversation.getMediaReadVersion(selectedThreadId);
   // 只在服务明确移除时解除新会话的项目选择，不能因筛选、分页或临时断线清空草稿或退出已打开的会话。
   useEffect(() => {
     if (selectedProjectId && sessionState.sidebar?.removedProjectIds?.includes(selectedProjectId)) setSelectedProjectId(null);
@@ -881,29 +3971,264 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   useEffect(() => {
     setConfirmState(current => (current?.kind === "remove-project" ? null : current));
   }, [authState.authScope]);
+  const [displayCacheRevision, setDisplayCacheRevision] = useState(0);
+  useEffect(() => subscribeThreadDisplayCacheRevision(() => setDisplayCacheRevision(v => v + 1)), []);
+  const [skillCatalogRevision, setSkillCatalogRevision] = useState(0);
+  useEffect(() => composer.catalog.subscribeSkillCatalog(() => setSkillCatalogRevision(v => v + 1)), [composer]);
   const threadRec = threadSlice?.thread as Record<string, unknown> | undefined;
+  const displayFallback = useMemo(
+    () =>
+      resolveMainThreadDisplayFallback({
+        creating,
+        selectedThreadId,
+        threadRec,
+        liveQueueMessages: (threadSlice?.queue.messages ?? []) as readonly Record<string, unknown>[],
+        hasLiveThread: Boolean(threadRec && threadRec.id === selectedThreadId),
+      }),
+    [creating, displayCacheRevision, selectedThreadId, threadRec, threadSlice?.queue.messages],
+  );
+  const rawThreadGoal = displayFallback.goal;
+  const activeGoal = useMemo(() => projectThreadActiveGoal(rawThreadGoal), [rawThreadGoal]);
+  const [goalUiRevision, setGoalUiRevision] = useState(0);
+  const bumpGoalUiRevision = useCallback(() => setGoalUiRevision(v => v + 1), []);
+  // 按 6072e9be6 恢复（LP-0129 / LP-0603）：按 threadId 独立隔离目标编辑草稿与回执操作依赖。
+  const goalDeps = useMemo<GoalOperationRuntimeDeps>(
+    () => ({
+      requestApi: (path, payload, idempotencyKey) =>
+        transport.request(path, {
+          method: payload === undefined ? "GET" : "POST",
+          body: payload,
+          ...(idempotencyKey ? { idempotencyKey } : {}),
+        }),
+      randomId: () => generateIdempotencyKey("goal"),
+      getDeviceId: () => authState.deviceId || "",
+      getThread: tid => {
+        const slice = workspaceStores.threadLive.getState().byThreadId[tid];
+        return (slice?.thread as { readonly id?: string; readonly goal?: unknown } | null) ?? null;
+      },
+      isOnline: tid => (tid === selectedThreadId ? activeConnected : transportConnected),
+      // 按 6072e9be6 恢复（LP-0175 C2-0450）：目标控制需同时识别全局只读、线程只读与外部占用态。
+      isReadOnly: tid => authState.readOnly || isProtocolThreadReadOnly(tid) === true || (tid === selectedThreadId && threadSlice?.externalWriter === true),
+      applyGoalUpdate: (tid, updatedGoal) => {
+        workspaceStores.threadLive.getState().ingestThreadMeta(tid, { goal: updatedGoal, updatedAt: Date.now() });
+      },
+      reloadThread: tid => conversation.reloadThread(tid),
+      confirm: (title, body, confirmLabel, danger) => requestProtocolConfirm(title, body, confirmLabel, danger, "goal"),
+      onNotice: showNotice,
+      onChanged: () => bumpGoalUiRevision(),
+    }),
+    [
+      activeConnected,
+      authState.deviceId,
+      authState.readOnly,
+      bumpGoalUiRevision,
+      conversation,
+      requestProtocolConfirm,
+      selectedThreadId,
+      showNotice,
+      threadSlice?.externalWriter,
+      transport,
+      transportConnected,
+    ],
+  );
+  const activeGoalEditDraft = useMemo(() => {
+    void goalUiRevision;
+    if (creating || !selectedThreadId) return null;
+    return (goalEditDraftFor(selectedThreadId) as GoalEditDraft | null) ?? null;
+  }, [creating, goalUiRevision, selectedThreadId]);
+  const activeGoalPendingRecord = useMemo(() => {
+    void goalUiRevision;
+    if (creating || !selectedThreadId) return null;
+    return (goalEditPendingFor(selectedThreadId) as GoalEditPendingRecord | null) ?? null;
+  }, [creating, goalUiRevision, selectedThreadId]);
+  const activeGoalHasReceiptRequest = useMemo(() => {
+    void goalUiRevision;
+    if (creating || !selectedThreadId) return false;
+    return Boolean(goalEditReceiptRequestFor(selectedThreadId));
+  }, [creating, goalUiRevision, selectedThreadId]);
+  // 按 6072e9be6 恢复（LP-0386 / LP-0449）：推导顶部目标条恢复行（兼容无 activeGoal 与 goalComposerRecoveries）。
+  const activeGoalRecovery = useMemo(() => {
+    void goalUiRevision;
+    if (creating || !selectedThreadId) return null;
+    const composerRecovery =
+      (goalComposerRecoveries.get(selectedThreadId) as {
+        readonly id?: string;
+        readonly deviceId?: string;
+        readonly state?: string;
+        readonly reason?: string;
+      } | null) ?? null;
+    return buildActiveGoalRecoveryNotice({
+      pendingRecord: activeGoalPendingRecord,
+      composerRecovery,
+      currentDeviceId: authState.deviceId || "",
+      online: activeConnected,
+      hasReceiptRequest: activeGoalHasReceiptRequest,
+    });
+  }, [activeConnected, activeGoalHasReceiptRequest, activeGoalPendingRecord, authState.deviceId, creating, goalUiRevision, selectedThreadId]);
+
+  useEffect(() => {
+    if (creating || !selectedThreadId || !activeGoalPendingRecord) return;
+    maybeResumePendingGoalEditReceipt(selectedThreadId, activeGoalPendingRecord, activeConnected, goalDeps);
+  }, [activeConnected, activeGoalPendingRecord, creating, goalDeps, selectedThreadId]);
+
+  // 按 6072e9be6 恢复（LP-0661）：向 RemoteAccessPage 注入经 RuntimeTransport 的 adapter，确保 401 自动触发本机授权恢复。
+  const remoteAccessAdapter = useMemo(() => createWorkspaceRemoteAccessAdapter(transport, () => isDesktopClient), [isDesktopClient, transport]);
+
   const passiveActiveTurnId = readNonEmptyString(threadRec?.passiveActiveTurnId) ?? null;
   const passiveStartedAtMs =
     typeof threadRec?.passiveStartedAtMs === "number" && Number.isFinite(threadRec.passiveStartedAtMs) ? threadRec.passiveStartedAtMs : null;
-  // 按 v0.1.3 基线还原（UIP-0126、UIP-0127、UIP-0128、UIP-0129）：透传 threadId、运行态与 Antigravity 被动唤醒起点，驱动整轮耗时、活动组归并与子智能体目标校验（桌面与手机共用）。
-  const transcriptItems = useMemo(
-    () =>
-      projectTurnsToTranscript(threadSlice?.turns, {
-        backend: activeBackend,
-        sessionPlan: threadSlice?.sessionPlan,
-        threadId: creating ? null : selectedThreadId,
-        threadRunning: isRunning,
-        passiveActiveTurnId,
-        passiveStartedAtMs,
-      }),
-    [activeBackend, creating, isRunning, passiveActiveTurnId, passiveStartedAtMs, selectedThreadId, threadSlice?.sessionPlan, threadSlice?.turns],
-  );
   const { approvals, questions, elicitations, dockRequestOrder } = useMemo(
     () => projectDockEntries(receiptOwner?.approvals ?? [], receiptOwner?.questions ?? []),
     [receiptOwner?.approvals, receiptOwner?.questions],
   );
-  const queuedMessages = useMemo(() => projectQueuedMessages(threadSlice?.queue.messages), [threadSlice?.queue.messages]);
-  const pendingReceipts = useMemo(() => projectPendingReceipts(receiptOwner?.pending), [receiptOwner?.pending]);
+  // 按 6072e9be6 恢复（LP-0062 / LP-0643 / LP-0068 / LP-0258）：向 projectQueuedMessages 透传当前目标隔离的 receiptOwner?.pending（activeReceipt）与 queuedActionBusy。
+  const queuedMessages = useMemo(
+    () =>
+      projectQueuedMessages(displayFallback.queuedMessages, {
+        threadId: selectedThreadId,
+        activeReceipt: receiptOwner?.pending ?? null,
+        queuedActionBusyKeys: queuedActionBusy,
+      }),
+    [displayFallback.queuedMessages, receiptOwner?.pending, selectedThreadId],
+  );
+  // 按 6072e9be6 恢复（LP-0518 / LP-0519 / LP-0258）：按当前目标隔离的 receiptOwner?.pending 投影待确认横幅，透传 currentDeviceId、backend 与 instanceDisabled。
+  const pendingReceipts = useMemo(() => {
+    const projected = projectPendingReceipts(receiptOwner?.pending, {
+      currentDeviceId: authState.deviceId || null,
+      backend: activeBackend,
+      instanceDisabled: activeInstanceDisabled,
+    });
+    const decorated = decoratePendingReceiptItems(projected, receiptOwner?.pending, {
+      allowCreating: true,
+      fullGoalControls: true,
+      currentThreadId: creating ? null : selectedThreadId,
+      connected: activeConnected,
+    });
+    return decorated.map(item =>
+      item.createdGoalThreadId
+        ? {
+            ...item,
+            onOpenCreatedGoalThread: (targetThreadId: string) => {
+              setCreating(false);
+              void conversation.selectAndLoadThread(targetThreadId).catch(() => {});
+            },
+          }
+        : item,
+    );
+  }, [activeBackend, activeConnected, activeInstanceDisabled, authState.deviceId, conversation, creating, receiptOwner?.pending, selectedThreadId]);
+  const hasActivePendingReceipt = useMemo(
+    () => pendingReceipts.some(item => item.kind !== "instance_disabled" && item.kind !== "failed_recovery"),
+    [pendingReceipts],
+  );
+  const isStoppingRun = mainTargetActivity.stopping === true;
+  const mainTargetSending =
+    mainTargetActivity.sending === true ||
+    isReceiptSending(mainTargetPending, {
+      scope: authState.authScope || "default",
+      creating,
+      selectedThreadId,
+      projectId: selectedProjectId,
+      instanceId: activeInstanceId,
+      active: isRunning,
+    });
+  // 用户要求修复 AGY 已有回复/思考中仍持续显示“同步中…”：同步阶段一旦本轮回复/思考到达，或目标会话已加载且进入执行/消息可见，
+  // 必须在计算 busySending / attachments / sendBtn 禁用态之前立即释放，避免本次渲染遗留禁用态。（LP-0486 按 6072e9be6 恢复）
+  useEffect(() => {
+    if (!mainTargetSending || creating || !selectedThreadId) return;
+    composer.tryReleaseSendSync(selectedThreadId, { selectedId: selectedThreadId, creating });
+  }, [composer, creating, isRunning, mainTargetSending, selectedThreadId, threadSlice?.thread, threadSlice?.turns]);
+  const mainTargetBusy = mainTargetActivity.busy === true || mainTargetSending;
+  const isMainComposerEmpty = !Boolean(inlineOp.editId) && !aux.editingQueued && isComposerDraftEmpty(draft);
+  const handleRestoreFailedRecovery = useCallback(
+    async (rec: ExtendedFailedInputRecoveryRecord) => {
+      if (restoringRecoveryIds.has(rec.id)) return;
+      setRestoringRecoveryIds(prev => {
+        const next = new Set(prev);
+        next.add(rec.id);
+        return next;
+      });
+      try {
+        const outcome = await composer.restoreFailedRecoveryToDraft({
+          record: rec,
+          currentDraft: draftRef.current,
+          allowCreating: true,
+          onApplyDraft: nextDraft => {
+            draftDirtyRef.current = true;
+            setDraft({ ...EMPTY_COMPOSER_DRAFT, ...nextDraft });
+          },
+          onError: msg => showNotice(msg, true),
+        });
+        if (outcome.status === "restored") {
+          composerEditorHandleRef.current?.focus?.();
+        }
+      } finally {
+        setRestoringRecoveryIds(prev => {
+          if (!prev.has(rec.id)) return prev;
+          const next = new Set(prev);
+          next.delete(rec.id);
+          return next;
+        });
+      }
+    },
+    [composer, restoringRecoveryIds, showNotice],
+  );
+  const handleDismissFailedRecovery = useCallback(
+    async (rec: ExtendedFailedInputRecoveryRecord) => {
+      await composer.removeFailedRecovery(rec.id);
+      setFailedRecoveries(prev => prev.filter(item => item.id !== rec.id));
+    },
+    [composer],
+  );
+  // 按 6072e9be6 恢复（LP-0289 / LP-0522 / LP-0261）：将当前会话/新建页的失败输入恢复记录拼入 .pending-area，
+  // 保持 hasPendingReceipts 仅统计在途回执、不误锁压缩/重试按钮。
+  const combinedPendingReceipts = useMemo<readonly PendingReceiptItem[]>(() => {
+    if (failedRecoveries.length === 0) return pendingReceipts;
+    const recoveryItems: PendingReceiptItem[] = failedRecoveries.map(rec => {
+      const restoring = restoringRecoveryIds.has(rec.id);
+      const restoreAllowed = canRestoreFailedRecovery({
+        allowCreating: true,
+        isComposerEmpty: isMainComposerEmpty,
+        readOnly: authState.readOnly,
+        sending: mainTargetSending,
+        stopping: isStoppingRun,
+        busy: mainTargetBusy,
+        hasPending: hasActivePendingReceipt,
+        editing: Boolean(inlineOp.editId) || aux.editingQueued,
+        restoring,
+      });
+      return {
+        id: `failed-recovery:${rec.id}`,
+        text: rec.draft.text,
+        status: "unknown",
+        kind: "failed_recovery",
+        failedRecovery: {
+          id: rec.id,
+          action: rec.action,
+          recoveryReason: rec.recoveryReason,
+          isComposerEmpty: isMainComposerEmpty,
+          allowCreating: true,
+          restoreDisabled: !restoreAllowed,
+          restoring,
+          onRestore: () => void handleRestoreFailedRecovery(rec),
+          onDismiss: () => void handleDismissFailedRecovery(rec),
+        },
+      };
+    });
+    return [...pendingReceipts, ...recoveryItems];
+  }, [
+    authState.readOnly,
+    aux.editingQueued,
+    failedRecoveries,
+    handleDismissFailedRecovery,
+    handleRestoreFailedRecovery,
+    inlineOp.editId,
+    isMainComposerEmpty,
+    isStoppingRun,
+    mainTargetBusy,
+    mainTargetSending,
+    pendingReceipts,
+    restoringRecoveryIds,
+  ]);
   const compactionControl = useMemo(
     () =>
       resolveThreadCompactionControlState({
@@ -911,63 +4236,445 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         thread: (threadSlice?.thread as Record<string, unknown> | undefined) ?? null,
         compaction: (threadSlice?.compaction as Record<string, unknown> | undefined) ?? null,
         activeBackend,
+        instanceId: activeInstanceId,
         creating,
         selectedThreadId,
         readOnly: authState.readOnly,
         activeConnected,
         isRunning,
-        sendingOrBusy: receiptOwner?.activities.sending === true || receiptOwner?.activities.busy === true || receiptOwner?.activities.stopping === true,
-        hasPendingReceipts: pendingReceipts.length > 0,
+        sendingOrBusy: mainTargetSending || mainTargetBusy || isStoppingRun,
+        hasPendingReceipts: hasActivePendingReceipt,
         editingMessage: Boolean(inlineOp.editId),
         editingQueued: aux.editingQueued,
       }),
     [
       activeBackend,
       activeConnected,
+      activeInstanceId,
       authState.capabilities,
       authState.readOnly,
       aux.editingQueued,
       creating,
+      hasActivePendingReceipt,
       inlineOp.editId,
       isRunning,
-      pendingReceipts.length,
-      receiptOwner?.activities.busy,
-      receiptOwner?.activities.sending,
-      receiptOwner?.activities.stopping,
+      isStoppingRun,
+      mainTargetBusy,
+      mainTargetSending,
       selectedThreadId,
       threadSlice?.compaction,
       threadSlice?.thread,
     ],
   );
-  const { compacting: compactionLocked, compactionState, canCompact, compactionDisabled } = compactionControl;
+  const { compacting: compactionInProgress, compactionLocked, compactionState, canCompact, compactionDisabled } = compactionControl;
+  compactionLockedRef.current = compactionLocked;
+  compactionInProgressRef.current = compactionInProgress;
+  promptEndFocusLatestRef.current = {
+    threadId: creating ? null : selectedThreadId,
+    scope: authState.authScope || "",
+    text: draft.text || "",
+    hasInlineTokens: Boolean(draft.skills.length || draft.fileMentions.length || draft.inlineQuotes.length || draft.goalMode || draft.scheduledAtMs),
+    isAndroidContainer,
+    isDesktopClient,
+  };
+  const transcriptThreadCwd = readNonEmptyString(threadRec?.cwd) ?? readNonEmptyString(sidebarData.recent.find(t => t.id === selectedThreadId)?.cwd);
+  const hasPendingDockRequests = approvals.length > 0 || questions.length > 0 || elicitations.length > 0;
+  // 按 v0.1.3 基线还原（UIP-0126、UIP-0127、UIP-0128、UIP-0129）：透传 threadId、运行态与 Antigravity 被动唤醒起点，驱动整轮耗时、活动组归并与子智能体目标校验（桌面与手机共用）。
+  // 按 6072e9be6 恢复（LP-0004 / LP-0583 / LP-0230 / LP-0237 / LP-0065）：同步透传 cwd（相对路径）、codexTurnRetry 重试门控、canForkOrRewind/AGY 分支门控，并将已确认引导正文合并进投影防历史空档消失。
+  const transcriptItems = useMemo(() => {
+    const projectOpts = {
+      backend: activeBackend,
+      sessionPlan: threadSlice?.sessionPlan,
+      cwd: transcriptThreadCwd,
+      threadId: creating ? null : selectedThreadId,
+      threadRunning: isRunning,
+      passiveActiveTurnId,
+      passiveStartedAtMs,
+      retryGate: {
+        codexTurnRetrySupported: authState.capabilities.codexTurnRetry === true,
+        connected: activeConnected,
+        instanceReady: activeInstanceReady,
+        readOnly: authState.readOnly,
+        deleting: selectedThreadDeleting,
+        sending: mainTargetSending,
+        stopping: isStoppingRun,
+        fastSaving: aux.fastMode?.loading === true,
+        busy: mainTargetBusy,
+        hasPendingReceipt: hasActivePendingReceipt,
+        compacting: compactionLocked,
+        hasPendingRequests: hasPendingDockRequests,
+        retryingTurnErrorId: inlineOp.retryId,
+      },
+      forkGate: {
+        thread: threadRec ?? null,
+        connected: activeConnected,
+        readOnly: authState.readOnly,
+        creating,
+        compacting: compactionLocked,
+        hasPendingRequests: hasPendingDockRequests,
+        busySending: mainTargetSending || mainTargetBusy,
+        busyStopping: isStoppingRun,
+        pendingReceipt: hasActivePendingReceipt,
+        deleting: selectedThreadDeleting,
+        editingMessage: Boolean(inlineOp.editId),
+        editingQueued: aux.editingQueued,
+      },
+    };
+    const confirmed = !creating && selectedThreadId ? receiptOwner?.confirmedMessages : undefined;
+    // 按 6072e9be6 恢复（LP-0067）：向 projectTurnsToTranscript 统一透传 confirmedMessages 与 cwd，确保历史同步空档期即时展示已确认消息且不丢失工作区路径解析。
+    const baseItems = projectTurnsToTranscript(threadSlice?.turns, {
+      ...projectOpts,
+      cwd: transcriptThreadCwd,
+      confirmedMessages: confirmed,
+    });
+    // 场景 04b：已有会话发送遇到鉴权失效、未登录或 CLI 启动/退出失败时，在会话流末尾展示统一无边框错误提示。（LP-0545 按 6072e9be6 恢复）
+    const inlineErr = inlineErrorRevision >= 0 && !creating && selectedThreadId && !isRunning ? threadInlineError(selectedThreadId) : null;
+    if (!inlineErr) return baseItems;
+    const inlineMsg = typeof inlineErr.message === "string" && inlineErr.message ? inlineErr.message : "发送失败";
+    const inlineItem: (typeof baseItems)[number] = {
+      id: "inline-error",
+      role: "error",
+      text: inlineMsg,
+      errorMessage: inlineMsg,
+      errorPayload: { ...inlineErr, message: inlineMsg, canRetry: false },
+    };
+    return [...baseItems, inlineItem];
+  }, [
+    activeBackend,
+    activeConnected,
+    activeInstanceReady,
+    authState.capabilities.codexTurnRetry,
+    authState.readOnly,
+    aux.editingQueued,
+    aux.fastMode?.loading,
+    compactionLocked,
+    creating,
+    hasActivePendingReceipt,
+    hasPendingDockRequests,
+    inlineErrorRevision,
+    inlineOp.editId,
+    inlineOp.retryId,
+    isRunning,
+    isStoppingRun,
+    mainTargetBusy,
+    mainTargetSending,
+    passiveActiveTurnId,
+    passiveStartedAtMs,
+    receiptOwner?.confirmedMessages,
+    selectedThreadDeleting,
+    selectedThreadId,
+    threadRec,
+    threadSlice?.sessionPlan,
+    threadSlice?.turns,
+    transcriptThreadCwd,
+  ]);
+  const retiredThreadIdsRef = useRef<Set<string>>(new Set());
+  const emitThreadScopedNotice = useCallback(
+    (targetThreadId: string | null | undefined, message: string, isError = true, error?: unknown) => {
+      dispatchThreadScopedNotice({
+        targetThreadId,
+        activeThreadId: activeComposerTargetRef.current.creating ? null : activeComposerTargetRef.current.threadId,
+        isRetired: id => retiredThreadIdsRef.current.has(id),
+        error,
+        message,
+        isError,
+        showNotice,
+        pushDeferred: (tid, msg) => {
+          workspaceStores.receipt.getState().pushDeferredError(OWNER, {
+            turnId: `deferred:${tid}:${msg}`,
+            threadId: tid,
+            message: msg,
+            createdAt: Date.now(),
+            authEpoch: authState.authEpoch,
+          });
+        },
+      });
+    },
+    [authState.authEpoch, showNotice],
+  );
+  // 按 6072e9be6 恢复（LP-0065 C2-0588 / LP-0078 C2-1318,C2-1320）：切回原会话时补显暂存的压缩/队列错误，已退役会话错误直接丢弃。
+  useEffect(() => {
+    if (!authState.authenticated || creating || !selectedThreadId) return;
+    const entries = workspaceStores.receipt.getState().consumeDeferredErrorsForThread(OWNER, selectedThreadId, {
+      isRetired: id => retiredThreadIdsRef.current.has(id),
+    });
+    for (const entry of entries) {
+      showNotice(entry.message, true);
+    }
+  }, [authState.authenticated, creating, selectedThreadId, showNotice]);
+  // 按 6072e9be6 恢复（LP-0175 C2-0506）：前台认证就绪或从后台切回可见时核对本设备异步问答回执，原生断开或只读仍允许只读核对。
+  useEffect(() => {
+    if (!authState.authenticated) return;
+    void approval.recoverAsyncQuestionReceipts().catch(() => {});
+    if (typeof document === "undefined") return;
+    const onVisibility = () => {
+      if (!document.hidden) void approval.recoverAsyncQuestionReceipts().catch(() => {});
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [approval, authState.authenticated, authState.deviceId]);
+  // 按 6072e9be6 恢复（LP-0526 / LP-0528）：主面板模型菜单展开按需触发 composer.loadModels 并把 Promise 回传给菜单展示加载/失败态。
+  useEffect(() => {
+    if (!authState.authenticated || typeof window === "undefined") return;
+    const onModelMenuOpen = (rawEvent: Event) => {
+      const detail = (
+        rawEvent as CustomEvent<{
+          readonly isMainPane?: boolean;
+          readonly backend?: string;
+          readonly cached?: boolean;
+          readonly onPromise?: (p: Promise<unknown>) => void;
+        }>
+      ).detail;
+      if (!detail?.isMainPane) return;
+      const target = activeComposerTargetRef.current;
+      if (!target.instanceId) return;
+      const isIsolated = target.backend === "claude" || target.backend === "antigravity";
+      const promise = composer.loadModels({
+        backend: target.backend ?? "codex",
+        instanceId: target.instanceId,
+        threadId: target.creating ? undefined : (target.threadId ?? undefined),
+        includeAvailable: isIsolated,
+        forceReload: !detail.cached || isIsolated,
+      });
+      detail.onPromise?.(promise);
+    };
+    window.addEventListener("elves:model-menu-open", onModelMenuOpen);
+    return () => {
+      window.removeEventListener("elves:model-menu-open", onModelMenuOpen);
+    };
+  }, [authState.authenticated, composer]);
   const handleTriggerCompaction = useCallback(() => {
     if (creating || !selectedThreadId || compactionDisabled) return;
-    const modelChanged = Boolean(modelState.selectedId && !modelIdsMatch(modelState.selectedId, threadSlice?.thread?.model, modelState.list, activeBackend));
-    const effortChanged = Boolean(modelState.effort && (modelChanged || modelState.effort !== (threadSlice?.thread?.reasoningEffort || "")));
-    const choice =
-      activeBackend === "claude" || activeBackend === "antigravity"
-        ? {
-            ...(modelChanged ? { model: modelState.selectedId } : {}),
-            ...(effortChanged ? { reasoningEffort: modelState.effort } : {}),
-          }
-        : {};
-    void conversation.triggerCompaction(selectedThreadId, choice).catch(error => {
-      showNotice(error instanceof Error ? error.message : "上下文压缩失败", true);
+    const targetThreadId = selectedThreadId;
+    const choiceOwner = modelState.choiceOwner;
+    const choiceVersion = modelState.choiceVersion;
+    const choiceModel = modelState.manualSelectedId;
+    const choiceEffort = modelState.manualEffort;
+    const choice = resolveCompactionModelChoice({
+      backend: activeBackend,
+      threadModel: threadSlice?.thread?.model,
+      threadReasoningEffort: threadSlice?.thread?.reasoningEffort,
+      selectedModel: choiceModel,
+      selectedEffort: choiceEffort,
+      models: modelState.list,
     });
+    void conversation
+      .triggerCompaction(targetThreadId, {
+        ...(choice ?? {}),
+        onAccepted: env => {
+          const latestManual = modelState.readManualChoiceSnapshot();
+          const currentThread = workspaceStores.threadLive.getState().byThreadId[targetThreadId]?.thread as
+            | Readonly<{ readonly id?: string; readonly model?: string; readonly reasoningEffort?: string }>
+            | null
+            | undefined;
+          applyAcceptedCompactionChoice({
+            backend: activeBackend,
+            threadId: targetThreadId,
+            currentThreadId: workspaceStores.session.getState().selectedThreadId,
+            choice,
+            choiceModel,
+            choiceEffort,
+            choiceVersion,
+            currentChoiceVersion: latestManual.owner === choiceOwner ? latestManual.version : -1,
+            currentSelectedModel: latestManual.owner === choiceOwner ? latestManual.selectedId : "",
+            currentSelectedEffort: latestManual.owner === choiceOwner ? latestManual.effort : "",
+            currentThread,
+            receipt: env,
+            patchThread: (tid, patch) => {
+              workspaceStores.threadLive.getState().ingestThreadMeta(tid, patch);
+            },
+            clearChoice: ({ clearModel, clearEffort }) => {
+              modelState.clearManualChoice({
+                expectedOwner: choiceOwner,
+                expectedVersion: choiceVersion,
+                clearModel,
+                clearEffort,
+              });
+            },
+          });
+        },
+      })
+      .catch(error => {
+        emitThreadScopedNotice(targetThreadId, error instanceof Error ? error.message : "上下文压缩失败", true, error);
+      });
   }, [
     activeBackend,
     compactionDisabled,
     conversation,
     creating,
-    modelState.effort,
-    modelState.list,
-    modelState.selectedId,
+    emitThreadScopedNotice,
+    modelState,
     selectedThreadId,
-    showNotice,
     threadSlice?.thread?.model,
     threadSlice?.thread?.reasoningEffort,
   ]);
   const sessionPermissionsSupported = authState.capabilities.sessionPermissions === true;
+  // 按 6072e9be6 恢复（LP-0228 / LP-0525）：主面板业务只读态统一委托 evaluateComposerBusinessReadOnly（含未登录态与空串线程只读，绝不含 !connected）。
+  const mainThreadReadOnly = useMemo(
+    () =>
+      resolveMainPaneReadOnly({
+        authenticated: authState.authenticated,
+        authReadOnly: authState.readOnly,
+        creating,
+        selectedThreadId,
+        thread: (threadRec as Readonly<Record<string, unknown>> | null) ?? null,
+        externalWriter: threadSlice?.externalWriter === true,
+        missingThread: mainThreadMissing,
+        isProtocolThreadReadOnly: tid => isProtocolThreadReadOnly(tid) === true,
+      }),
+    [authState.authenticated, authState.readOnly, creating, mainThreadMissing, selectedThreadId, threadRec, threadSlice?.externalWriter],
+  );
+  const mainCanApprove = useMemo(
+    () =>
+      canSubmitMainPaneApproval({
+        target: creating ? activeBackend : { id: selectedThreadId, backend: activeBackend },
+        sessionSnapshot: authState.sessionSnapshot,
+        readOnly: mainThreadReadOnly,
+      }),
+    [activeBackend, authState.sessionSnapshot, creating, mainThreadReadOnly, selectedThreadId],
+  );
+  // 所有实例的侧边会话均禁止编辑已发送历史消息（优先拦截，防止手机/Android 整页 AGY 侧边漏出编辑入口）。（LP-0291 按 6072e9be6 恢复）
+  const isViewingSideThread = Boolean(
+    !creating &&
+      selectedThreadId &&
+      ((relatedSessionView?.kind === "side" && (!relatedSessionView.threadId || relatedSessionView.threadId === selectedThreadId)) ||
+        threadRec?.viewKind === "side" ||
+        threadRec?.serviceSide === true),
+  );
+  // 按 6072e9be6 恢复（LP-0088）：手机/Android 整页临时侧边会话 404/410 过期或空闲释放时透传 sideExpiredMode 至主面板 <ConversationPane>。
+  const mainSideExpiredMode = useMemo(
+    () =>
+      resolveMainSideExpiredMode({
+        isViewingSideThread,
+        thread: (threadRec as Readonly<Record<string, unknown>> | null) ?? null,
+      }),
+    [isViewingSideThread, threadRec],
+  );
+  // 按 6072e9be6 恢复（LP-0039 C2-0698）：主会话发送状态变化时记录诊断事件（blockedBy / draftChars / attachmentCount），普通编辑不刷日志且绝不泄露正文。
+  const composerDiagnosticTrackerRef = useRef<ReturnType<typeof createComposerDiagnosticTracker> | null>(null);
+  if (!composerDiagnosticTrackerRef.current) {
+    composerDiagnosticTrackerRef.current = createComposerDiagnosticTracker(recordRuntimeDiagnostic);
+  }
+  useEffect(() => {
+    if (!authState.authenticated) return;
+    composerDiagnosticTrackerRef.current?.report({
+      scope: authScopeKey,
+      threadId: creating ? null : selectedThreadId,
+      creating,
+      threadLoaded: Boolean(creating || (selectedThreadId && threadSlice?.thread?.id === selectedThreadId)),
+      connected: activeConnected,
+      readOnly: mainThreadReadOnly,
+      deleting: selectedThreadDeleting,
+      pendingReceipt: mainTargetPending ?? null,
+      compactionState: (threadSlice?.thread?.compaction as { readonly state?: string; readonly nativeConfirmed?: boolean } | null | undefined) ?? null,
+      compactionSendReason: !creating && selectedThreadId ? String(compactionQueueSendReason(selectedThreadId) || "") : "",
+      backend: activeBackend,
+      active: isRunning,
+      modelsLoaded: modelState.list.length > 0,
+      threadModelKnown: Boolean(threadSlice?.thread?.model),
+      draftText: draft.text,
+      attachmentCount: draft.attachments.length,
+    });
+  }, [
+    activeBackend,
+    activeConnected,
+    authScopeKey,
+    authState.authenticated,
+    authState.capabilities,
+    creating,
+    draft.attachments.length,
+    draft.text,
+    isRunning,
+    mainThreadReadOnly,
+    mainTargetPending,
+    modelState.list.length,
+    selectedThreadDeleting,
+    selectedThreadId,
+    threadSlice?.thread,
+  ]);
+  const [mainWithdrawingQueued, setMainWithdrawingQueued] = useState(false);
+  const mainWithdrawingQueuedRef = useRef(false);
+  // 按 6072e9be6 恢复（LP-0651 / LP-0652）：旧位置 assets/harness/features/queue/queued-edit.js:254-687
+  // 主面板排队消息取回：执行 14 项前置门禁与普通草稿合并上限/目标引用互斥校验、按 queuedWithdrawDraft 能力分流、
+  // await 后复核并发锁与版本、传 expectedClientUserMessageId/expectedCreatedAt/recoveryDraft 并安全合并当前普通草稿与锚点。
+  const handleMainWithdrawQueuedToDraft = useCallback(
+    async (item: QueueDisplayItem | Readonly<Record<string, unknown>>) => {
+      const targetThreadId = creating ? null : selectedThreadId;
+      const itemId = typeof item?.id === "string" ? item.id : "";
+      if (!targetThreadId || !itemId || mainWithdrawingQueuedRef.current) return;
+      const liveMessages = workspaceStores.threadLive.getState().byThreadId[targetThreadId]?.queue.messages ?? [];
+      const fullMessage = (liveMessages.find(entry => entry.id === itemId) ?? item) as unknown as Readonly<Record<string, unknown>>;
+      const currentQueueIds = liveMessages.map(entry => entry.id).filter((id): id is string => typeof id === "string" && id.length > 0);
+      const startEpoch = selectionMetaRef.current.epoch;
+      const startAuthEpoch = authState.authEpoch;
+      const threadQueuedBusy = [...queuedActionBusy].some(key => key.startsWith(`${targetThreadId}:`));
+      mainWithdrawingQueuedRef.current = true;
+      setMainWithdrawingQueued(true);
+      try {
+        const outcome = await withdrawQueuedMessageToOrdinaryDraft({
+          supportsQueuedWithdrawDraft: authState.capabilities.queuedWithdrawDraft === true,
+          message: fullMessage,
+          currentDraft: draftRef.current as unknown as MergeableOrdinaryDraftLike,
+          currentQueueIds,
+          guards: {
+            threadId: targetThreadId,
+            activeThreadId: selectedThreadId,
+            message: fullMessage,
+            readOnly: mainThreadReadOnly,
+            online: activeConnected,
+            busy: mainTargetBusy,
+            stopping: isStoppingRun,
+            hasActiveReceipt: hasActivePendingReceipt,
+            threadQueuedBusy,
+            deletionLocked: selectedThreadDeleting,
+            instanceDisabled: activeInstanceDisabled,
+            inlineEditing: Boolean(inlineOp.editId),
+          },
+          isStillCurrent: () =>
+            selectionMetaRef.current.epoch === startEpoch &&
+            activeComposerTargetRef.current.threadId === targetThreadId &&
+            activeComposerTargetRef.current.authEpoch === startAuthEpoch,
+          withdrawFromServer: recoveryDraft => approval.withdrawQueuedMessageToDraft(OWNER, targetThreadId, itemId, { recoveryDraft }),
+          showNotice,
+        });
+        if (!outcome.ok) {
+          if (outcome.focusPrompt) focusPromptEditorAtEnd(composerEditorHandleRef.current);
+          return;
+        }
+        if (outcome.draft) {
+          const nextDraft: ComposerDraftPayload = { ...EMPTY_COMPOSER_DRAFT, ...draftRef.current, ...outcome.draft };
+          updateDraft(() => nextDraft);
+          void composer.saveDraft(targetThreadId, nextDraft).catch(() => {});
+          clearQueuedEditMeta();
+          focusPromptEditorAtEnd(composerEditorHandleRef.current);
+        }
+      } finally {
+        mainWithdrawingQueuedRef.current = false;
+        setMainWithdrawingQueued(false);
+      }
+    },
+    [
+      activeConnected,
+      activeInstanceDisabled,
+      approval,
+      authState.authEpoch,
+      authState.capabilities.queuedWithdrawDraft,
+      clearQueuedEditMeta,
+      composer,
+      creating,
+      hasActivePendingReceipt,
+      inlineOp.editId,
+      isStoppingRun,
+      mainTargetBusy,
+      mainThreadReadOnly,
+      selectedThreadDeleting,
+      selectedThreadId,
+      showNotice,
+      updateDraft,
+    ],
+  );
   const paneIdentity = useMemo(
     () =>
       createConversationPaneIdentity({
@@ -976,9 +4683,259 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         threadId: creating ? null : selectedThreadId,
         backend: activeBackend,
         instanceId: activeInstanceId,
-        capabilityOverrides: { readOnly: authState.readOnly, canSwitchPermissionMode: sessionPermissionsSupported },
+        capabilityOverrides: {
+          readOnly: mainThreadReadOnly,
+          // 按 6072e9be6 恢复（LP-0242 / LP-0228）：按当前会话所属后端与主面板只读态独立裁决审批权限，不默认放行。
+          canApprove: mainCanApprove,
+          canSwitchPermissionMode: sessionPermissionsSupported,
+          // 按 6072e9be6 恢复（LP-0288 / LP-0291）：停止进行中或查看侧边会话（含手机/Android 整页侧边）时禁止消息编辑入口。
+          canEditMessages: !isViewingSideThread && canEditMessagesForActivity({ readOnly: mainThreadReadOnly, stopping: isStoppingRun }),
+        },
       }),
-    [activeBackend, activeInstanceId, authState.readOnly, creating, selectedThreadId, sessionPermissionsSupported],
+    [
+      activeBackend,
+      activeInstanceId,
+      creating,
+      isStoppingRun,
+      isViewingSideThread,
+      mainCanApprove,
+      mainThreadReadOnly,
+      selectedThreadId,
+      sessionPermissionsSupported,
+    ],
+  );
+
+  // 按 6072e9be6 恢复（LP-0001 / LP-0286 / LP-0626 / LP-0628 / LP-0847）：
+  // 统一计算行内编辑能力、锁态、陈旧态并桥接 thread/editProgress、AGY 引导与空闲编辑退出恢复。
+  const threadCapsRec = (threadRec?.capabilities as Record<string, boolean | undefined> | undefined) ?? undefined;
+  const editingCapabilities = useMemo<MessageEditCapabilities>(
+    () => ({
+      messageEditHistory: threadCapsRec?.messageEditHistory === true,
+      // 用户要求（2026-12-02）：优先不回退工作区文件，但若对接引擎回退会连带回滚文件（如 Antigravity /rewind，
+      // 服务端声明 messageEditRevertsFiles: true），须在编辑框按钮行左侧明确提示；存在状态/错误提示时让位于状态文本。（LP-0628 按 6072e9be6 恢复）
+      messageEditRevertsFiles: threadCapsRec?.messageEditRevertsFiles === true,
+      messageEditModelSettings: threadCapsRec?.messageEditModelSettings === true || authState.capabilities.messageEditModelSettings === true,
+      agyOnboardingTerminal: authState.capabilities.agyOnboardingTerminal === true,
+    }),
+    [
+      authState.capabilities.agyOnboardingTerminal,
+      authState.capabilities.messageEditModelSettings,
+      threadCapsRec?.messageEditHistory,
+      threadCapsRec?.messageEditModelSettings,
+      threadCapsRec?.messageEditRevertsFiles,
+    ],
+  );
+  const editingPending = Boolean(mainTargetPending && mainTargetPending.action === "editMessage" && mainTargetPending.threadId === selectedThreadId);
+  const sentMessageEditAllowed = resolveMainThreadSentMessageEditAllowed({
+    threadId: creating ? null : selectedThreadId,
+    backend: activeBackend,
+    thread: (threadRec as Readonly<Record<string, unknown>> | null) ?? null,
+    relatedView: relatedSessionView,
+    readOnly: mainThreadReadOnly,
+    hasPendingRequests: hasPendingDockRequests,
+  });
+  const editTargetStale = Boolean(
+    inlineOp.editId &&
+      inlineOp.editTurnId &&
+      isMessageEditStale(
+        { turnId: inlineOp.editTurnId, messageId: inlineOp.editId, historyHead: inlineOp.editHistoryHead },
+        threadSlice?.thread ?? null,
+        threadSlice?.turns,
+      ),
+  );
+  // 按 6072e9be6 恢复（LP-0627）：旧位置 assets/harness/features/messages/message-edit.js:749-759；精准分离 submitting / locked / unavailable。
+  const editLocks = resolveInlineMessageEditLocks({
+    editBusy: inlineOp.editBusy,
+    editThreadId: inlineOp.editThreadId ?? selectedThreadId,
+    pendingAction: mainTargetPending?.action ?? null,
+    pendingThreadId: mainTargetPending?.threadId ?? null,
+    hasAnyPending: Boolean(mainTargetPending),
+    busy: mainTargetBusy,
+    connected: activeConnected,
+    threadReadOnly: mainThreadReadOnly,
+    sentMessageEditAllowed,
+    stopping: isStoppingRun,
+    compactionLocked,
+    isActiveThread: isRunning,
+    stale: editTargetStale,
+  });
+  const editingSubmitting = editLocks.submitting;
+  const editingLocked = editLocks.locked;
+  const editingUnavailable = editLocks.unavailable;
+
+  const abortIdleInlineEdit = useCallback(
+    async (threadId: string, reason: string): Promise<boolean> => {
+      const cur = inlineOpRef.current;
+      if (!cur.editId || cur.editThreadId !== threadId || cur.editBusy) return false;
+      const activePending = workspaceStores.receipt.getState().owners[OWNER]?.pending;
+      if (activePending && activePending.action === "editMessage" && activePending.threadId === threadId) return false;
+      const latestText = editDraftRef.current.text;
+      const latestQuotes = editDraftRef.current.quotes;
+      setInlineOp(prev => ({ ...IDLE_INLINE_EDIT_FIELDS, retryId: prev.retryId }));
+      const saved = await composer.saveAbortedMessageEditRecovery({
+        threadId,
+        text: latestText,
+        originalText: cur.editOriginalText,
+        quotes: latestQuotes,
+        originalQuotes: cur.editOriginalQuotes,
+        reason,
+      });
+      if (reason) {
+        showNotice(saved ? `${reason}，你未提交的编辑内容已保留。` : `${reason}，已退出历史消息编辑。`, Boolean(saved));
+      }
+      return true;
+    },
+    [composer, showNotice],
+  );
+
+  useEffect(() => {
+    controllers.messageEditBridge.setHandlers({
+      getActiveMessageEdit: () => {
+        const cur = inlineOpRef.current;
+        if (!cur.editId || !cur.editThreadId || !cur.editTurnId) return null;
+        return {
+          threadId: cur.editThreadId,
+          turnId: cur.editTurnId,
+          messageId: cur.editId,
+          text: editDraftRef.current.text,
+          originalText: cur.editOriginalText,
+          quotes: editDraftRef.current.quotes,
+          originalQuotes: cur.editOriginalQuotes,
+          submitting: cur.editBusy,
+          historyHead: cur.editHistoryHead ?? undefined,
+        };
+      },
+      onMessageEditProgress: (threadId, stage) => {
+        const cur = inlineOpRef.current;
+        if (!cur.editId || cur.editThreadId !== threadId) return;
+        setInlineOp(prev => (prev.editProgressStage === stage ? prev : { ...prev, editProgressStage: stage }));
+      },
+      onAgyOnboardingFailure: (threadId, detail) => {
+        const cur = inlineOpRef.current;
+        if (!cur.editId || cur.editThreadId !== threadId) return false;
+        setInlineOp(prev => ({
+          ...prev,
+          editError: null,
+          editOnboarding: {
+            message: detail.message,
+            command: detail.onboardingCommand,
+            instanceLabel: detail.instanceLabel,
+            launching: false,
+            launched: false,
+            launchError: "",
+            revealCommand: false,
+          },
+        }));
+        return true;
+      },
+      onAbortIdleMessageEdit: (threadId, opts) => abortIdleInlineEdit(threadId, opts.reason),
+      onCancelMessageEdit: () => setInlineOp(prev => ({ ...IDLE_INLINE_EDIT_FIELDS, retryId: prev.retryId })),
+    });
+    return () => {
+      controllers.messageEditBridge.setHandlers({
+        getActiveMessageEdit: null,
+        onMessageEditProgress: null,
+        onAgyOnboardingFailure: null,
+        onAbortIdleMessageEdit: null,
+        onCancelMessageEdit: null,
+      });
+    };
+  }, [abortIdleInlineEdit, controllers.messageEditBridge]);
+
+  useEffect(() => {
+    if (!inlineOp.editId || typeof document === "undefined") return;
+    const handleEditInput = (event: Event) => {
+      const target = event.target;
+      if (!(target instanceof HTMLTextAreaElement)) return;
+      const form = target.closest('form[data-role="message-edit-inline"]');
+      if (!form || form.getAttribute("data-message-id") !== inlineOpRef.current.editId) return;
+      editDraftRef.current = { ...editDraftRef.current, text: target.value };
+    };
+    document.addEventListener("input", handleEditInput, true);
+    return () => document.removeEventListener("input", handleEditInput, true);
+  }, [inlineOp.editId]);
+
+  // 按 6072e9be6 恢复（LP-0564）：旧位置 assets/harness/features/conversation/history-view.js:1013-1033
+  // 历史重读或分支变化导致正在行内编辑的消息已不在完整 turns 记录中且非本地提交在途时，
+  // 以精准文案「正在编辑的历史消息已不在当前记录中」自动退出编辑并保留未提交草稿；虚拟离屏卸载绝不误退。
+  useEffect(() => {
+    if (!inlineOp.editId || !inlineOp.editThreadId || inlineOp.editBusy) return;
+    if (inlineOp.editThreadId !== selectedThreadId) {
+      setInlineOp(prev => ({ ...IDLE_INLINE_EDIT_FIELDS, retryId: prev.retryId }));
+      return;
+    }
+    const activePending = mainTargetPending;
+    const hasInFlightEditPending = Boolean(activePending && activePending.action === "editMessage" && activePending.threadId === inlineOp.editThreadId);
+    const historyInitialized = Boolean(threadSlice && loadingThreadId !== selectedThreadId);
+    if (
+      shouldAbortMissingInlineEdit({
+        editingMessageId: inlineOp.editId,
+        editingTurnId: inlineOp.editTurnId,
+        editingThreadId: inlineOp.editThreadId,
+        selectedThreadId,
+        editBusy: inlineOp.editBusy,
+        hasInFlightEditPending,
+        historyInitialized,
+        fullTurns: threadSlice?.turns ?? [],
+        transcriptItems,
+      })
+    ) {
+      void abortIdleInlineEdit(inlineOp.editThreadId, "正在编辑的历史消息已不在当前记录中");
+    }
+  }, [
+    abortIdleInlineEdit,
+    inlineOp.editBusy,
+    inlineOp.editId,
+    inlineOp.editThreadId,
+    inlineOp.editTurnId,
+    loadingThreadId,
+    mainTargetPending,
+    selectedThreadId,
+    threadSlice,
+    transcriptItems,
+  ]);
+
+  const handleLaunchEditingOnboardingTerminal = useCallback(async () => {
+    const cur = inlineOpRef.current;
+    const targetOnboarding = cur.editOnboarding;
+    if (!cur.editId || !cur.editThreadId || !targetOnboarding || targetOnboarding.launching) return;
+    if (!(isDesktopClient && editingCapabilities.agyOnboardingTerminal === true)) return;
+    if (editingLocked || editingUnavailable) return;
+    const targetEditId = cur.editId;
+    const targetThreadId = cur.editThreadId;
+    setInlineOp(prev =>
+      prev.editId === targetEditId && prev.editOnboarding ? { ...prev, editOnboarding: { ...prev.editOnboarding, launching: true, launchError: "" } } : prev,
+    );
+    try {
+      const res = await conversation.openAgyOnboardingTerminal(targetThreadId);
+      setInlineOp(prev =>
+        prev.editId === targetEditId && prev.editOnboarding ? { ...prev, editOnboarding: { ...prev.editOnboarding, launched: true, launchError: "" } } : prev,
+      );
+      showNotice(res.message || "已在终端启动 Antigravity CLI，请完成首次引导并关闭终端后点击发送重试。", false);
+    } catch (error) {
+      const msg = error instanceof Error && error.message ? error.message : "无法打开引导终端";
+      if (inlineOpRef.current.editId === targetEditId && inlineOpRef.current.editOnboarding) {
+        setInlineOp(prev =>
+          prev.editId === targetEditId && prev.editOnboarding ? { ...prev, editOnboarding: { ...prev.editOnboarding, launchError: msg } } : prev,
+        );
+      } else {
+        showNotice(msg, true);
+      }
+    } finally {
+      setInlineOp(prev =>
+        prev.editId === targetEditId && prev.editOnboarding ? { ...prev, editOnboarding: { ...prev.editOnboarding, launching: false } } : prev,
+      );
+    }
+  }, [conversation, editingCapabilities.agyOnboardingTerminal, editingLocked, editingUnavailable, isDesktopClient, showNotice]);
+
+  const handleCopyEditingOnboardingCommand = useCallback(
+    async (command: string): Promise<boolean> => {
+      if (!command) return false;
+      const ok = await copyTextToClipboard(command).catch(() => false);
+      if (ok) showNotice("已复制", false);
+      return Boolean(ok);
+    },
+    [showNotice],
   );
 
   const readerLoaders = useMemo(() => createWorkspaceReaderLoaders(reader), [reader]);
@@ -986,11 +4943,62 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     if (activeRoute === "sessions" && authState.authenticated && transportConnected) return reader.startLiveRefresh();
   }, [activeRoute, authState.authenticated, transportConnected, reader]);
 
+  const selectedSidebarSummary = useMemo(() => {
+    if (creating || !selectedThreadId) return null;
+    return (
+      sidebarData.recent.find(t => t.id === selectedThreadId) ??
+      sidebarData.pinned.find(t => t.id === selectedThreadId) ??
+      sidebarData.groups.flatMap(group => group.threads ?? []).find(t => t.id === selectedThreadId) ??
+      null
+    );
+  }, [creating, selectedThreadId, sidebarData.groups, sidebarData.pinned, sidebarData.recent]);
+
+  const activeThreadMeta = useMemo(() => {
+    if (creating || !selectedThreadId) return null;
+    return threadSlice?.thread ?? selectedSidebarSummary ?? null;
+  }, [creating, selectedSidebarSummary, selectedThreadId, threadSlice?.thread]);
+
+  const fallbackThreadMeta = useMemo(() => {
+    if (creating || !selectedThreadId || !selectedSidebarSummary) return null;
+    return {
+      id: selectedSidebarSummary.id,
+      cwd: readNonEmptyString(selectedSidebarSummary.cwd) ?? null,
+      backend: readNonEmptyString(selectedSidebarSummary.backend) ?? null,
+      instanceId: readNonEmptyString(selectedSidebarSummary.instanceId) ?? null,
+      wslDistribution: readNonEmptyString(selectedSidebarSummary.wslDistribution) ?? null,
+    };
+  }, [creating, selectedSidebarSummary, selectedThreadId]);
+
+  // 按 6072e9be6 恢复（LP-0577 / LP-0503）：旧位置 assets/harness/features/conversation/selection.js:450-456 & new-chat.js:122-124
+  // 切换至无缓存与摘要的会话时立即展示「正在打开会话」与「正在读取会话设置…」，新建态动态展示本机/WSL 创建位置。
+  const selectionHeaderText = useMemo(() => {
+    // 用户要求（2026-12-18 补充 Bug 6 / 对齐 baseline history.js:742 & selection.js:359）：
+    // WSL 实例会话在项目路径前显示所属 WSL 发行版名（如 `wsl-elves-us · E:\code\junes\test`），桌面与手机顶栏共用。
+    const mergedMeta = activeThreadMeta
+      ? {
+          ...(fallbackThreadMeta ?? {}),
+          ...activeThreadMeta,
+          wslDistribution:
+            readNonEmptyString((activeThreadMeta as Record<string, unknown>).wslDistribution) ?? fallbackThreadMeta?.wslDistribution ?? undefined,
+          instanceId: readNonEmptyString((activeThreadMeta as Record<string, unknown>).instanceId) ?? fallbackThreadMeta?.instanceId ?? undefined,
+          cwd: readNonEmptyString(activeThreadMeta.cwd) ?? fallbackThreadMeta?.cwd ?? undefined,
+        }
+      : fallbackThreadMeta;
+    const resolvedLocation = !creating ? threadLocation(mergedMeta, sessionState.instances) || readNonEmptyString(activeThreadMeta?.cwd) || "" : "";
+    return resolveSelectionHeaderText({
+      creating,
+      selectedThreadId,
+      thread: (threadSlice?.thread as unknown as Readonly<Record<string, unknown>> | undefined) ?? null,
+      summary: (selectedSidebarSummary as unknown as Readonly<Record<string, unknown>> | undefined) ?? null,
+      activeInstanceId,
+      instances: sessionState.instances,
+      resolvedLocation,
+    });
+  }, [activeInstanceId, activeThreadMeta, creating, fallbackThreadMeta, selectedSidebarSummary, selectedThreadId, sessionState.instances, threadSlice?.thread]);
   const activeConversationTitle = useMemo(() => {
-    // 按 v0.1.3 基线还原（UIP-0039 / selection.js:149）：新建会话态无论是否已选或继承项目，顶栏主标题固定展示「新建会话」（项目与环境说明由副标题/项目选择器承载）。
     if (creating) return "新建会话";
-    return readNonEmptyString(threadSlice?.thread?.title) ?? sidebarData.recent.find(t => t.id === selectedThreadId)?.title ?? "会话";
-  }, [creating, selectedThreadId, sidebarData.recent, threadSlice?.thread?.title]);
+    return selectionHeaderText.title;
+  }, [creating, selectionHeaderText.title]);
 
   // 用户要求（独立会话窗口任务栏标题同步）：独立会话窗口跟随当前会话标题，非会话窗口与退出登录时保留原标题。
   const defaultTitleRef = useRef(typeof document !== "undefined" ? document.title : "Elves · 远程会话");
@@ -1003,24 +5011,6 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       fallbackTitle: defaultTitleRef.current,
     });
   }, [activeConversationTitle, authState.authenticated, authState.phase, creating, isSessionWindow]);
-
-  const activeThreadMeta = useMemo(() => {
-    if (creating || !selectedThreadId) return null;
-    return threadSlice?.thread ?? sidebarData.recent.find(t => t.id === selectedThreadId) ?? null;
-  }, [creating, selectedThreadId, sidebarData.recent, threadSlice?.thread]);
-
-  const fallbackThreadMeta = useMemo(() => {
-    if (creating || !selectedThreadId) return null;
-    const hit = sidebarData.recent.find(t => t.id === selectedThreadId) ?? sidebarData.pinned.find(t => t.id === selectedThreadId);
-    if (!hit) return null;
-    return {
-      id: hit.id,
-      cwd: readNonEmptyString(hit.cwd) ?? null,
-      backend: readNonEmptyString(hit.backend) ?? null,
-      instanceId: readNonEmptyString(hit.instanceId) ?? null,
-      wslDistribution: readNonEmptyString(hit.wslDistribution) ?? null,
-    };
-  }, [creating, selectedThreadId, sidebarData.pinned, sidebarData.recent]);
 
   // 对齐 6072e9be6 platform.js:232-236：仅 Tauri 原生桌面端且具备 __ELVES_CLIENT__.open 桥接时展示「独立窗口打开」。
   const hasDesktopWindowOpenBridge =
@@ -1036,39 +5026,54 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     readNonEmptyString((authState as unknown as Record<string, unknown>).openInExplorerIcon) ??
     null;
 
+  const authScopeRef = useRef(authState.authScope);
+  authScopeRef.current = authState.authScope;
+
+  const activeThreadRecord = activeThreadMeta as Record<string, unknown> | null;
+  const activeSourceProjectId = readNonEmptyString(activeThreadRecord?.projectId) ?? selectedProjectId;
   const localFileMenu = useLocalFileContextMenu({
     scopeKey: activeScopeKey,
     authEpoch: readerAuthEpoch,
     readerIdentity,
     workspaceCwd: readNonEmptyString(activeThreadMeta?.cwd) ?? sidebarData.projects.find(p => p.id === selectedProjectId)?.path ?? "",
+    workspaceLinuxCwd: readNonEmptyString(activeThreadRecord?.linuxCwd) ?? null,
+    wslDistribution: readNonEmptyString(activeThreadRecord?.wslDistribution) ?? fallbackThreadMeta?.wslDistribution ?? null,
     isDesktopClient,
     isAndroidContainer,
     workspaceOpenIn: workspaceOpenInSupported,
+    // 按 6072e9be6 恢复（LP-0297）：旧位置 assets/harness/features/local-files.js:507,613,634；
+    // 受服务端 capabilities.workspaceFileCapabilities 开关控制。
+    workspaceFileCapabilities: authState.capabilities.workspaceFileCapabilities === true,
+    // 按 6072e9be6 恢复（LP-0303）：受服务端 capabilities.workspacePathsExist 开关控制，开启正文隐式文件引用批量探活。
+    workspacePathsExist: authState.capabilities.workspacePathsExist === true,
     explorerIconFallback,
     readOnly: authState.readOnly,
     creating,
     selectedThreadId,
     selectedProjectId,
+    sourceProjectId: activeSourceProjectId,
     transport,
     reader,
     onOpenFile: (path, line) => {
       if (hasReaderTarget && activeScopeKey) void reader.openFileTab(readerIdentity, path, { line });
     },
-    onOpenIndependentWindow: isDesktopClient
+    onOpenIndependentWindow: independentWindowAvailable({ isDesktopClient })
       ? path => {
           void runtime.openPreviewInWindow(buildPreviewWindowTarget({ kind: "file", path }, { creating, selectedThreadId, selectedProjectId }));
         }
       : undefined,
-    onQuoteFileMention: (quotePath, isDir) => {
-      const editorHandle = composerEditorHandleRef.current;
-      if (editorHandle?.insertFileMention) {
-        editorHandle.insertFileMention({ path: quotePath, isDir });
-        editorHandle.focus?.();
-        return;
-      }
-      updateDraft(prev => {
-        if (prev.fileMentions.some(item => item.path === quotePath)) return prev;
-        return { ...prev, fileMentions: [...prev.fileMentions, { path: quotePath, isDir }] };
+    // 按 6072e9be6 恢复（LP-0297 / LP-0611）：旧位置 assets/harness/features/local-files.js:730-774,948；
+    // 正文文件链接右键引用与侧栏文件树/变更列表统一复用 insertWorkspaceFileMentionFromMenu，透传所属会话 sourceProjectId 与重复/失败轻提示。
+    onQuoteFileMention: (quotePath, isDir, sourceProjectId) => {
+      insertWorkspaceFileMentionFromMenu({
+        relPath: quotePath,
+        isDirectory: isDir,
+        sourceProjectId: sourceProjectId ?? activeSourceProjectId ?? "",
+        inMobileFullScreen: false,
+        readOnly: authState.readOnly,
+        editorHandle: composerEditorHandleRef.current,
+        updateDraft,
+        showNotice,
       });
     },
     onCopyText: copyText,
@@ -1104,25 +5109,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     onReleasedFocus: () => composerEditorHandleRef.current?.focus?.(),
   });
 
-  const activeConversationSubtitle = useMemo(() => {
-    // 按 v0.1.3 基线还原（UIP-0039 / UIP-0104）：新建会话页顶栏副标题统一随当前所选本机/WSL 实例动态展示（本机“在本机创建会话”、WSL“在 WSL（<发行版>）创建会话”或回退“在 WSL 创建会话”），不写死静态文案也不在选项目后改显项目路径。
-    if (creating) {
-      return creationLocationText(activeInstanceId, sessionState.instances);
-    }
-    // 用户要求（2026-12-18 补充 Bug 6 / 对齐 baseline history.js:742 & selection.js:359）：
-    // WSL 实例会话在项目路径前显示所属 WSL 发行版名（如 `wsl-elves-us · E:\code\junes\test`），桌面与手机顶栏共用。
-    const mergedMeta = activeThreadMeta
-      ? {
-          ...(fallbackThreadMeta ?? {}),
-          ...activeThreadMeta,
-          wslDistribution:
-            readNonEmptyString((activeThreadMeta as Record<string, unknown>).wslDistribution) ?? fallbackThreadMeta?.wslDistribution ?? undefined,
-          instanceId: readNonEmptyString((activeThreadMeta as Record<string, unknown>).instanceId) ?? fallbackThreadMeta?.instanceId ?? undefined,
-          cwd: readNonEmptyString(activeThreadMeta.cwd) ?? fallbackThreadMeta?.cwd ?? undefined,
-        }
-      : fallbackThreadMeta;
-    return threadLocation(mergedMeta, sessionState.instances) || readNonEmptyString(activeThreadMeta?.cwd) || "";
-  }, [activeInstanceId, activeThreadMeta, creating, fallbackThreadMeta, sessionState.instances]);
+  const activeConversationSubtitle = selectionHeaderText.subtitle;
 
   const anyBackendConnected = resolveAnyBackendConnected({ transportConnected });
 
@@ -1141,56 +5128,333 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
 
   const [sideMenuSnapshot, setSideMenuSnapshot] = useState<SideSessionMenuSnapshot | null>(null);
   const [sideMenuPrevSnapshot, setSideMenuPrevSnapshot] = useState<SideSessionMenuSnapshot | null>(null);
+  const sideMenuSnapshotRef = useRef<SideSessionMenuSnapshot | null>(null);
+  sideMenuSnapshotRef.current = sideMenuSnapshot;
   const [createSidePending, setCreateSidePending] = useState(false);
+  const [relatedOpRevision, setRelatedOpRevision] = useState(0);
+  const [connectionGeneration, setConnectionGeneration] = useState(1);
+  const prevTransportConnectedRef = useRef(transportConnected);
+  const [syncedMenuBackgroundTasks, setSyncedMenuBackgroundTasks] = useState<readonly ReaderBackgroundTaskItem[] | null>(null);
+  const [backgroundListError, setBackgroundListError] = useState("");
+  const [mobileSideCreation, setMobileSideCreation] = useState<(MobileSideCreationState & { readonly parentThreadId: string }) | null>(null);
   const [renameSideTarget, setRenameSideTarget] = useState<{ readonly item: ReaderSideSessionData; readonly draft: string; readonly busy: boolean } | null>(
     null,
   );
+  // 按 6072e9be6 恢复（LP-0083 / LP-0306 / LP-0280 / LP-0584 / LP-0585 / LP-0587）：抽离远端 /api/read/turnIndex 轻目录缓存（30s TTL / 32 LRU）、
+  // 留白不足隐藏立即 abort（onNavGutterEligibleChange -> navGutterEligible）、经 scheduleNavIdleTask 空闲帧零阻塞调度、503 sessionStoreSyncing 重试与 /api/read/turnsAround 跳转。
+  const [navGutterEligible, setNavGutterEligible] = useState(true);
+  const { navRemoteEntries, navSyncErrorMessage, navSyncLoading, handleNavRetrySync, handleJumpToRemoteTurn } = useUserMessageNavRemote({
+    enabled:
+      !creating && Boolean(selectedThreadId) && authState.authenticated && transportConnected && !effectiveIsMobile && !isAndroidContainer && navGutterEligible,
+    scope: authScopeKey,
+    threadId: creating ? null : selectedThreadId,
+    readTurnIndex: (tid, signal) =>
+      new Promise((resolve, reject) => {
+        if (signal.aborted) {
+          reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+          return;
+        }
+        const onAbort = () => {
+          cancel();
+          reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+        };
+        const cancel = scheduleNavIdleTask(() => {
+          signal.removeEventListener("abort", onAbort);
+          if (signal.aborted) {
+            reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+            return;
+          }
+          conversation.readTurnIndex(tid, signal).then(resolve, reject);
+        });
+        signal.addEventListener("abort", onAbort, { once: true });
+      }),
+    jumpToTurn: (tid, params) => conversation.jumpToTurn(tid, params),
+    onNotice: showNotice,
+  });
+  const sideCreationHandlesRef = useRef<Map<string, { readonly handle: SideCreationHandle; canceled: boolean }>>(new Map());
+  const mobileSideCreationCanceledRef = useRef<Set<string>>(new Set());
+  const sideCreationTxRef = useRef<ReturnType<typeof createSideCreationTransactionController> | null>(null);
+  const sideCreationTxRuntimeRef = useRef({
+    authScopeKey,
+    selectedThreadId,
+    activeScopeKey,
+    refreshSideMenuData: null as
+      | ((threadId: string, scopeKey: string | null, opts?: { readonly force?: boolean; readonly quiet?: boolean }) => Promise<void>)
+      | null,
+    openSideTab: null as ((side: ReaderSideSessionData) => void) | null,
+  });
+  sideCreationTxRuntimeRef.current.authScopeKey = authScopeKey;
+  sideCreationTxRuntimeRef.current.selectedThreadId = selectedThreadId;
+  sideCreationTxRuntimeRef.current.activeScopeKey = activeScopeKey;
+  if (!sideCreationTxRef.current) {
+    sideCreationTxRef.current = createSideCreationTransactionController({
+      getScope: () => sideCreationTxRuntimeRef.current.authScopeKey || "default",
+      getSelectedThreadId: () => workspaceStores.session.getState().selectedThreadId ?? sideCreationTxRuntimeRef.current.selectedThreadId,
+      getSelectionToken: () => selectionMetaRef.current.token,
+      onOverlayChange: (open, rec) => {
+        if (open && rec) {
+          setMobileSideCreation({ requestId: rec.id, parentThreadId: rec.parentThreadId, unknown: false, terminalUnknown: false, message: "" });
+        } else {
+          setMobileSideCreation(null);
+        }
+      },
+      onUpdateParentSideMenu: (parentId, _item) => {
+        const curScopeKey = sideCreationTxRuntimeRef.current.activeScopeKey;
+        if (curScopeKey) {
+          void sideCreationTxRuntimeRef.current.refreshSideMenuData?.(parentId, curScopeKey, { force: true, quiet: true });
+        }
+      },
+      onOpenCreatedSide: created => {
+        sideCreationTxRuntimeRef.current.openSideTab?.(created);
+      },
+    });
+  }
+
+  // 按 6072e9be6 恢复（LP-0022）：追踪重连代次与能力位组合，驱动 relatedScope 退役旧缓存并重新核对后台任务能力。
+  useEffect(() => {
+    if (!prevTransportConnectedRef.current && transportConnected) {
+      setConnectionGeneration(prev => prev + 1);
+    }
+    prevTransportConnectedRef.current = transportConnected;
+  }, [transportConnected]);
+
+  const relatedScopeKey = `${authScopeKey || "local"}:${connectionGeneration}:${authState.capabilities.subagents === false ? 0 : 1}:${authState.capabilities.sideThreads === false ? 0 : 1}`;
+  const backgroundScopeKey = !creating && selectedThreadId ? JSON.stringify([authScopeKey || "local", selectedThreadId, connectionGeneration]) : "";
 
   const refreshSideMenuData = useCallback(
     async (threadId: string, scopeKey: string | null, opts: { readonly force?: boolean; readonly quiet?: boolean } = {}) => {
       const safeId = threadId.trim();
       if (!safeId) return;
+      let tasksLoaded = false;
       const [related, tasks] = await Promise.all([
-        reader.refreshRelatedSnapshot(safeId, { scopeKey: scopeKey ?? undefined, force: opts.force, quiet: opts.quiet ?? true }),
-        reader.refreshBackgroundTasks(safeId).catch(() => [] as readonly ReaderBackgroundTaskItem[]),
+        reader.refreshRelatedSnapshot(safeId, {
+          scopeKey: scopeKey ?? undefined,
+          relatedScope: relatedScopeKey,
+          force: opts.force,
+          quiet: opts.quiet ?? true,
+        }),
+        reader
+          .refreshBackgroundTasks(safeId)
+          .then(items => {
+            tasksLoaded = true;
+            return items;
+          })
+          .catch(() => [] as readonly ReaderBackgroundTaskItem[]),
       ]);
       if (workspaceStores.session.getState().selectedThreadId !== safeId) return;
+      // 按 6072e9be6 恢复（LP-0338 / LP-0331）：旧位置 assets/harness/features/shell.js:772-783 & background-tasks.js:26-53；
+      // 仅在后台任务拉取成功时实时同步至侧栏各列表及 threadLiveStore；明确空列表 [] 必须覆盖旧摘要，单次网络失败保留最后确认态。
+      if (tasksLoaded) {
+        sidebar.applyThreadBackgroundTasks(safeId, tasks);
+        workspaceStores.threadLive.getState().ingestThreadMeta(safeId, { backgroundTaskItems: tasks, backgroundTasks: null });
+      }
       setSideMenuSnapshot(prev => {
         if (prev && prev.threadId === safeId) setSideMenuPrevSnapshot(prev);
         if (!related) {
-          return prev && prev.threadId === safeId ? { ...prev, backgroundTasks: tasks } : prev;
+          return prev && prev.threadId === safeId
+            ? {
+                ...prev,
+                backgroundTasks: tasksLoaded ? tasks : prev.backgroundTasks,
+                ...(tasksLoaded ? { backgroundTasksSummary: undefined } : {}),
+              }
+            : prev;
         }
-        return { ...related, backgroundTasks: tasks.length > 0 ? tasks : related.backgroundTasks };
+        return {
+          ...related,
+          backgroundTasks: tasksLoaded ? tasks : related.backgroundTasks,
+          ...(tasksLoaded ? { backgroundTasksSummary: undefined } : {}),
+        };
       });
     },
-    [reader],
+    [reader, relatedScopeKey, sidebar],
   );
+  sideCreationTxRuntimeRef.current.refreshSideMenuData = refreshSideMenuData;
+
+  // 按 6072e9be6 恢复（LP-0331）：旧位置 assets/harness/features/shell.js:753-786,906-920；
+  // 挂载 Codex 前台当前会话后台任务轮询器（watchTaskList），支持 supported:false 停轮询、切换连接重核与命令/轮次事件即时核实。
+  const bgTaskWatcherDepsRef = useRef({
+    creating,
+    selectedThreadId,
+    transportConnected,
+    activeBackend,
+    authScopeKey,
+    connectionGeneration,
+    threadRec,
+  });
+  bgTaskWatcherDepsRef.current = {
+    creating,
+    selectedThreadId,
+    transportConnected,
+    activeBackend,
+    authScopeKey,
+    connectionGeneration,
+    threadRec,
+  };
+  const bgTaskWatcherRef = useRef<ReturnType<typeof createBackgroundTaskWatcher> | null>(null);
+  if (!bgTaskWatcherRef.current) {
+    const readWatcherCtx = () => {
+      const cur = bgTaskWatcherDepsRef.current;
+      const id = cur.selectedThreadId ?? "";
+      const rec = cur.threadRec;
+      return {
+        id,
+        connected: cur.transportConnected,
+        poll: !cur.creating && rec?.id === id && Boolean(id) && cur.activeBackend === "codex" && rec?.ephemeral !== true && rec?.viewKind !== "subagent",
+        scope: !cur.creating && id ? JSON.stringify([cur.authScopeKey || "local", id, cur.connectionGeneration]) : "",
+      };
+    };
+    bgTaskWatcherRef.current = createBackgroundTaskWatcher({
+      reader,
+      getContext: readWatcherCtx,
+      onChange: probed => {
+        const ctx = readWatcherCtx();
+        const id = ctx.id;
+        // 已确认的能力限制由任务记录页说明，不把它显示为会话菜单的临时连接错误。（LP-0331 按 6072e9be6 恢复）
+        setBackgroundListError(ctx.poll && probed.supported !== false && probed.items === null ? probed.reason : "");
+        if (ctx.poll && Array.isArray(probed.items) && id) {
+          sidebar.applyThreadBackgroundTasks(id, probed.items);
+          workspaceStores.threadLive.getState().ingestThreadMeta(id, { backgroundTaskItems: probed.items, backgroundTasks: null });
+          const nextItems = probed.items;
+          setSideMenuSnapshot(prev => (prev && prev.threadId === id ? { ...prev, backgroundTasks: nextItems, backgroundTasksSummary: undefined } : prev));
+        } else if (!ctx.connected && id) {
+          sidebar.applyThreadBackgroundTasks(id, []);
+          workspaceStores.threadLive.getState().ingestThreadMeta(id, { backgroundTaskItems: [], backgroundTasks: null });
+          setSideMenuSnapshot(prev => (prev && prev.threadId === id ? { ...prev, backgroundTasks: [], backgroundTasksSummary: undefined } : prev));
+        }
+      },
+    });
+  }
+  useEffect(() => {
+    bgTaskWatcherRef.current?.value();
+  }, [
+    activeBackend,
+    authScopeKey,
+    connectionGeneration,
+    creating,
+    selectedThreadId,
+    threadRec?.ephemeral,
+    threadRec?.id,
+    threadRec?.viewKind,
+    transportConnected,
+  ]);
+  useEffect(() => {
+    return reader.subscribeReaderEvent(event => {
+      if (event.method === "remote/reconnected") {
+        setConnectionGeneration(prev => prev + 1);
+        return;
+      }
+      const params = event.params && typeof event.params === "object" ? (event.params as Record<string, unknown>) : null;
+      if (!params) return;
+      const turn = params.turn && typeof params.turn === "object" ? (params.turn as Record<string, unknown>) : null;
+      const thread = params.thread && typeof params.thread === "object" ? (params.thread as Record<string, unknown>) : null;
+      const tid =
+        (typeof params.threadId === "string" && params.threadId) ||
+        (typeof turn?.threadId === "string" && turn.threadId) ||
+        (typeof thread?.id === "string" && thread.id) ||
+        "";
+      if (!tid) return;
+      const item = params.item && typeof params.item === "object" ? (params.item as { readonly type?: string; readonly id?: string }) : null;
+      bgTaskWatcherRef.current?.observe(tid, event.method, item);
+    });
+  }, [reader]);
+  useEffect(() => {
+    return () => {
+      bgTaskWatcherRef.current?.dispose();
+      bgTaskWatcherRef.current = null;
+    };
+  }, []);
+
+  const handleSideMenuBackgroundTasksSync = useCallback((runningTasks: ReadonlyArray<ReaderBackgroundTaskItem>) => {
+    setSyncedMenuBackgroundTasks(runningTasks);
+  }, []);
+
+  // 按 6072e9be6 恢复（LP-0338）：旧位置 assets/harness/features/shell.js:775-780；
+  // 断线时同步清理当前会话过期后台任务态，避免编辑框/菜单已熄灭但侧栏仍保留旧终端图标。
+  useEffect(() => {
+    if (transportConnected || creating || !selectedThreadId) return;
+    setSyncedMenuBackgroundTasks([]);
+    sidebar.applyThreadBackgroundTasks(selectedThreadId, []);
+    workspaceStores.threadLive.getState().ingestThreadMeta(selectedThreadId, { backgroundTaskItems: [] });
+  }, [creating, selectedThreadId, sidebar, transportConnected]);
 
   useEffect(() => {
     if (creating || !selectedThreadId || !authState.authenticated || authState.phase !== "connected") {
       setSideMenuSnapshot(null);
       setSideMenuPrevSnapshot(null);
+      setSyncedMenuBackgroundTasks(null);
+      setBackgroundListError("");
       return;
     }
-    const cached = reader.getCachedRelatedSnapshot(selectedThreadId);
+    setSyncedMenuBackgroundTasks(null);
+    const cached = reader.getCachedRelatedSnapshot(selectedThreadId, { relatedScope: relatedScopeKey });
     setSideMenuPrevSnapshot(cached);
     setSideMenuSnapshot(cached);
     if (transportConnected) {
       void refreshSideMenuData(selectedThreadId, activeScopeKey, { quiet: true });
     }
-  }, [activeScopeKey, authState.authenticated, authState.phase, creating, reader, refreshSideMenuData, selectedThreadId, transportConnected]);
+  }, [activeScopeKey, authState.authenticated, authState.phase, creating, reader, refreshSideMenuData, relatedScopeKey, selectedThreadId, transportConnected]);
 
+  // 按 6072e9be6 恢复（LP-0684）：手机整页或主视图查看服务侧边会话时维持 30s sidePresence 续租，切换/登出时立即释放。
+  useEffect(() => {
+    if (!authState.authenticated || authState.phase !== "connected" || creating || !selectedThreadId) {
+      controllers.sidePresence.syncMainSidePresence({ threadId: null, thread: null });
+      return;
+    }
+    controllers.sidePresence.syncMainSidePresence({
+      threadId: selectedThreadId,
+      thread: (threadRec as Record<string, unknown> | null) ?? null,
+    });
+  }, [
+    authState.authenticated,
+    authState.phase,
+    authState.capabilities.sideIdleRelease,
+    controllers.sidePresence,
+    creating,
+    selectedThreadId,
+    threadRec,
+    transportConnected,
+  ]);
+
+  // 按 6072e9be6 恢复（LP-0023）：收到原生 relatedThreadsChanged 事件时立即刷新当前主会话关联菜单。
+  useEffect(() => {
+    controllers.runtimeUiBridge.setHandlers({
+      onRelatedThreadsInvalidated: parentThreadId => {
+        const currentMain = workspaceStores.session.getState().selectedThreadId;
+        if (!currentMain) return;
+        if (parentThreadId && parentThreadId !== currentMain) return;
+        void refreshSideMenuData(currentMain, `thread:${currentMain}`, { force: true, quiet: true });
+      },
+    });
+    return () => {
+      controllers.runtimeUiBridge.setHandlers({ onRelatedThreadsInvalidated: null });
+    };
+  }, [controllers.runtimeUiBridge, refreshSideMenuData]);
+
+  // 按 6072e9be6 恢复（LP-0667）：桌面宽屏经 openDesktopSubagentTab 同步校验非法/自套目标；手机/Android 走 MobileReaderOverlay 整页（仍拒绝非法/自套目标）。
   const openSubagentTab = useCallback(
     (agent: ReaderSubagentItem) => {
       if (!activeScopeKey) return;
+      const targetId = typeof agent?.id === "string" ? agent.id.trim() : "";
+      if (!targetId || !isValidReaderThreadId(targetId) || targetId === selectedThreadId) return;
+      if (!effectiveIsMobile && !isAndroidContainer) {
+        openDesktopSubagentTab({
+          store: useReaderStore,
+          scopeKey: activeScopeKey,
+          parentThreadId: selectedThreadId,
+          item: agent,
+          isMobileLayout: false,
+          isAndroidContainer: false,
+        });
+        return;
+      }
       const store = useReaderStore.getState();
-      store.openTab(
+      const opened = store.openTab(
         {
           kind: "subagent",
-          threadId: agent.id,
+          threadId: targetId,
           title: agent.name || agent.title || "子智能体",
           subagentData: {
-            threadId: agent.id,
+            threadId: targetId,
             name: agent.name || agent.title,
             status: agent.status,
             outcome: agent.outcome,
@@ -1202,9 +5466,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         },
         activeScopeKey,
       );
-      store.setPanelOpen(true, activeScopeKey);
+      if (opened) store.setPanelOpen(true, activeScopeKey);
     },
-    [activeScopeKey],
+    [activeScopeKey, effectiveIsMobile, isAndroidContainer, selectedThreadId],
   );
 
   // 按 v0.1.3 基线还原（UIP-0129 / subagents.js:163-168）：主会话正文子智能体过程卡片点击后按 ID 在右侧标签页（手机端整页）打开只读子智能体详情。
@@ -1249,50 +5513,470 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     [activeScopeKey],
   );
 
+  // 按 6072e9be6 恢复（LP-0023 / LP-0667）：PC 桌面端经 openDesktopSideThreadTab 打开右侧同文档标签，非法/自套目标同步拒绝且绝不回落至手机整页；
+  // 手机与 Android 容器（即使宽屏平板）同步拒绝桌面分栏，放行走整页关联视图并标已读、聚焦输入框。
   const openSideTab = useCallback(
-    (side: ReaderSideSessionData) => {
-      if (!activeScopeKey || !side.threadId) return;
-      const store = useReaderStore.getState();
-      store.openTab(
-        {
-          kind: "side",
-          threadId: side.threadId,
-          title: side.title || "侧边会话",
-          sideSessionData: side,
+    (side: ReaderSideSessionData, opts?: { readonly onViewReady?: () => void }) => {
+      const targetId = typeof side?.threadId === "string" ? side.threadId.trim() : "";
+      if (!activeScopeKey || !targetId || !isValidReaderThreadId(targetId) || targetId === selectedThreadId) return;
+      const isMobileOrAndroid = effectiveIsMobile || isAndroidContainer;
+      if (!isMobileOrAndroid) {
+        if (
+          openDesktopSideThreadTab({
+            store: useReaderStore,
+            scopeKey: activeScopeKey,
+            parentThreadId: selectedThreadId,
+            item: side,
+            isMobileLayout: false,
+            isAndroidContainer: false,
+          })
+        ) {
+          opts?.onViewReady?.();
+        }
+        return;
+      }
+      void dispatchOpenSideSession(side, {
+        isMobileLayout: true,
+        parentThreadId: selectedThreadId,
+        openPanelTab: () => false,
+        openMobilePage: async item => {
+          const nextRelatedView = {
+            kind: "side" as const,
+            threadId: item.threadId,
+            parentThreadId: selectedThreadId,
+            openedFromThreadId: selectedThreadId,
+          };
+          // 按 6072e9be6 恢复（LP-0291）：旧位置 assets/harness/features/conversation/selection.js:215-248；
+          // 打开关联侧边整页前经 canSelectRelatedView 核验能力与主会话显式 sideThreads 声明。
+          if (
+            !canSelectRelatedView(nextRelatedView, item.threadId, {
+              currentThread: (threadRec as Readonly<Record<string, unknown>> | null) ?? null,
+              sessionCapabilities: authState.capabilities,
+            })
+          ) {
+            return;
+          }
+          setRelatedSessionView({
+            scope: authState.authScope || authState.deviceId || "local",
+            threadId: item.threadId,
+            kind: "side",
+            parentThreadId: selectedThreadId,
+            openedFromThreadId: selectedThreadId,
+            name: item.title || "侧边会话",
+            ephemeral: item.ephemeral,
+            owner: relatedNavigationOwner,
+            returnToParent: true,
+          });
+          await switchSessionView({
+            thread: { id: item.threadId, title: item.title || "侧边会话" },
+          });
+          composerEditorHandleRef.current?.focus?.();
         },
-        activeScopeKey,
-      );
-      store.setPanelOpen(true, activeScopeKey);
+        markRead: tid => conversation.reportThreadRead(tid),
+        onViewReady: opts?.onViewReady,
+      });
     },
-    [activeScopeKey],
+    [
+      activeScopeKey,
+      authState.authScope,
+      authState.capabilities,
+      authState.deviceId,
+      conversation,
+      effectiveIsMobile,
+      isAndroidContainer,
+      selectedThreadId,
+      switchSessionView,
+      threadRec,
+    ],
   );
 
-  const handleCreateSideThread = useCallback(async () => {
-    if (creating || !selectedThreadId || !activeScopeKey || createSidePending) return;
-    setCreateSidePending(true);
-    try {
-      const created = await reader.createSideThread(selectedThreadId, { scopeKey: activeScopeKey });
-      await refreshSideMenuData(selectedThreadId, activeScopeKey, { force: true, quiet: true });
-      if (created?.threadId) openSideTab(created);
-    } catch (error) {
-      showNotice(error instanceof Error ? error.message : "新建侧边会话失败", true);
-    } finally {
+  const handleConfirmClearSideCreation = useCallback(
+    (requestId: string) => {
+      const safeReq = requestId.trim();
+      if (!safeReq) return;
+      const relatedCtrl = relatedOpCtrlRef.current;
+      if (relatedCtrl) {
+        for (const rec of relatedCtrl.getOperations().values()) {
+          if (rec.id === safeReq) relatedCtrl.clearTerminalUnknownRelatedOperation(rec);
+        }
+      }
+      const pcEntry = sideCreationHandlesRef.current.get(safeReq);
+      if (pcEntry) {
+        pcEntry.canceled = true;
+        pcEntry.handle.close();
+        sideCreationHandlesRef.current.delete(safeReq);
+      }
+      if (mobileSideCreation?.requestId === safeReq) {
+        mobileSideCreationCanceledRef.current.add(safeReq);
+        sideCreationTxRef.current?.clearTerminalUnknown(safeReq);
+        setMobileSideCreation(null);
+        setSideCreationView(null);
+      }
       setCreateSidePending(false);
+      if (selectedThreadId && activeScopeKey) {
+        void refreshSideMenuData(selectedThreadId, activeScopeKey, { force: true, quiet: true });
+      }
+    },
+    [activeScopeKey, mobileSideCreation?.requestId, refreshSideMenuData, selectedThreadId],
+  );
+
+  const handleSideCreationTabClose = useCallback((_scopeKey: string, requestId: string) => {
+    const entry = sideCreationHandlesRef.current.get(requestId);
+    if (!entry) return;
+    entry.canceled = true;
+    entry.handle.notifyTabClosed();
+  }, []);
+
+  const handleRequestMobileSideCreationBack = useCallback(() => {
+    if (mobileSideCreation) {
+      mobileSideCreationCanceledRef.current.add(mobileSideCreation.requestId);
+      if (!sideCreationTxRef.current?.requestBack()) {
+        setMobileSideCreation(null);
+        if (sideCreationView) setSideCreationView(null);
+      }
+      return;
     }
-  }, [activeScopeKey, createSidePending, creating, openSideTab, reader, refreshSideMenuData, selectedThreadId, showNotice]);
+    if (sideCreationView) setSideCreationView(null);
+  }, [mobileSideCreation]);
+
+  // 按 6072e9be6 恢复（LP-0178 / LP-0680 / LP-0683）：旧位置 assets/harness/features/session/related.js:1035-1305 & related-state.js:90-110；
+  // 新建/关闭侧边统一走 createRelatedOperationController 回执防重状态机：提交前强制持久化 elves-related-operations、关闭前区分持久/临时二次确认、
+  // 创建等待权限保存并冻结 model/reasoningEffort、严格校验回执载荷、2s 轮询 /api/receipts/:id 与 404/502 锁定横幅。
+  const sideCreateWaitQueueRef = useRef<ReturnType<typeof createSideThreadCreationWaitQueue> | null>(null);
+  if (!sideCreateWaitQueueRef.current) {
+    sideCreateWaitQueueRef.current = createSideThreadCreationWaitQueue();
+  }
+  const sideCreateGuardStateRef = useRef({
+    creating,
+    authScope: authScopeKey,
+    activeScopeKey,
+    connected: transportConnected,
+    readOnly: mainThreadReadOnly,
+    sideThreadsEnabled: true,
+    createSidePending,
+    effectiveIsMobile,
+    readerAuthEpoch,
+    isDesktopClient,
+    workspaceOpenInSupported,
+    sidebarData,
+    selectedModelId: modelState.selectedId,
+    selectedEffort: modelState.effort,
+    openSideTab,
+    refreshSideMenuData,
+    requestProtocolConfirm,
+    showNotice,
+    awaitPermissionWrite: (tid: string, scope: string) => aux.awaitPermissionWrite(tid, scope),
+  });
+  sideCreateGuardStateRef.current = {
+    creating,
+    authScope: authScopeKey,
+    activeScopeKey,
+    connected: transportConnected,
+    readOnly: mainThreadReadOnly,
+    sideThreadsEnabled: sideCreateGuardStateRef.current.sideThreadsEnabled,
+    createSidePending,
+    effectiveIsMobile,
+    readerAuthEpoch,
+    isDesktopClient,
+    workspaceOpenInSupported,
+    sidebarData,
+    selectedModelId: modelState.selectedId,
+    selectedEffort: modelState.effort,
+    openSideTab,
+    refreshSideMenuData,
+    requestProtocolConfirm,
+    showNotice,
+    awaitPermissionWrite: (tid: string, scope: string) => aux.awaitPermissionWrite(tid, scope),
+  };
+
+  const relatedOpCtrlRef = useRef<ReturnType<typeof createRelatedOperationController> | null>(null);
+  if (!relatedOpCtrlRef.current) {
+    const syncRelatedOpState = () => {
+      const ops = relatedOpCtrlRef.current?.getOperations();
+      const hasPendingCreate = Boolean(ops && [...ops.values()].some(rec => rec.action === "createSideThread"));
+      setCreateSidePending(hasPendingCreate);
+      setRelatedOpRevision(prev => prev + 1);
+    };
+    relatedOpCtrlRef.current = createRelatedOperationController({
+      randomId: () => generateIdempotencyKey("side-op"),
+      isEnabled: () => sideCreateGuardStateRef.current.sideThreadsEnabled,
+      isConnected: () => sideCreateGuardStateRef.current.connected,
+      isReadOnly: () => sideCreateGuardStateRef.current.readOnly,
+      isDocumentHidden: () => typeof document !== "undefined" && document.hidden === true,
+      getScope: () => sideCreateGuardStateRef.current.authScope || "default",
+      getMainSession: () => {
+        const curSelected = workspaceStores.session.getState().selectedThreadId ?? "";
+        const curLoaded = curSelected
+          ? (workspaceStores.threadLive.getState().byThreadId[curSelected]?.thread as Record<string, unknown> | undefined)
+          : undefined;
+        return {
+          selectedId: curSelected,
+          threadId: readNonEmptyString(curLoaded?.id) ?? curSelected,
+          selectionToken: selectionMetaRef.current.token,
+        };
+      },
+      getRelatedSessionView: () => relatedSessionView,
+      getRelatedView: threadId => {
+        const safeId = threadId.trim();
+        if (!safeId) return null;
+        const parentId = workspaceStores.session.getState().selectedThreadId ?? "";
+        const fromSnap = sideMenuSnapshotRef.current?.sideThreads.find(item => item.threadId === safeId);
+        if (fromSnap) {
+          return {
+            threadId: safeId,
+            kind: "side",
+            parentThreadId: parentId,
+            ephemeral: fromSnap.ephemeral,
+          };
+        }
+        const curScopeKey = sideCreateGuardStateRef.current.activeScopeKey;
+        const fromTab = curScopeKey
+          ? useReaderStore.getState().sessions[curScopeKey]?.tabs.find(tab => tab.kind === "side" && tab.threadId === safeId)?.sideSessionData
+          : null;
+        if (fromTab) {
+          return {
+            threadId: safeId,
+            kind: "side",
+            parentThreadId: parentId,
+            ephemeral: fromTab.ephemeral,
+          };
+        }
+        return null;
+      },
+      getSelectedModel: () =>
+        resolveSideCreationModelSettings({
+          selectedModelId: sideCreateGuardStateRef.current.selectedModelId,
+          selectedEffort: sideCreateGuardStateRef.current.selectedEffort,
+        }).model ?? "",
+      getSelectedReasoningEffort: () =>
+        resolveSideCreationModelSettings({
+          selectedModelId: sideCreateGuardStateRef.current.selectedModelId,
+          selectedEffort: sideCreateGuardStateRef.current.selectedEffort,
+        }).reasoningEffort ?? null,
+      awaitPermissionWrite: (tid, scope) => sideCreateGuardStateRef.current.awaitPermissionWrite(tid, scope),
+      confirmAction: req => sideCreateGuardStateRef.current.requestProtocolConfirm(req.title, req.message, req.confirmLabel, req.danger),
+      mutate: async (action, payload, opts) => {
+        if (action === "createSideThread") {
+          const raw = await reader.createSideThreadRaw(String(payload.threadId ?? ""), {
+            receiptId: opts.receiptId,
+            ...(typeof payload.model === "string" ? { model: payload.model } : {}),
+            ...(payload.reasoningEffort !== undefined ? { reasoningEffort: payload.reasoningEffort as string | null } : {}),
+          });
+          return (raw?.result && typeof raw.result === "object" ? raw.result : raw) as Record<string, unknown>;
+        }
+        const raw = await reader.closeSideThreadRaw(String(payload.threadId ?? ""), String(payload.parentThreadId ?? ""), {
+          receiptId: opts.receiptId,
+        });
+        return (raw?.result && typeof raw.result === "object" ? raw.result : raw) as Record<string, unknown>;
+      },
+      fetchReceipt: async receiptId => {
+        const received = await transport.readReceipt<Record<string, unknown>>(receiptId);
+        return { state: received.state, result: received.result ?? undefined };
+      },
+      isSideCreationShowingRecord: record => sideCreationHandlesRef.current.has(record.id) || Boolean(sideCreationView?.record?.id === record.id),
+      isSideCreationVisible: record => {
+        const curScopeKey = sideCreateGuardStateRef.current.activeScopeKey;
+        if (!curScopeKey || sideCreateGuardStateRef.current.effectiveIsMobile) return true;
+        if (!sideCreationHandlesRef.current.has(record.id)) return true;
+        const session = useReaderStore.getState().sessions[curScopeKey];
+        return session?.open !== false;
+      },
+      onShowSideCreation: record => {
+        pendingSideFocusRef.current.arm(record.id);
+        const cur = sideCreateGuardStateRef.current;
+        if (!cur.effectiveIsMobile && !isAndroidContainer && cur.activeScopeKey) {
+          if (sideCreationHandlesRef.current.has(record.id)) return;
+          // 按 6072e9be6 恢复（LP-0667）：桌面等待标签经 openDesktopSideCreationTab 守卫，手机/Android 同步返回 null 放行走整页等待。
+          const handle = openDesktopSideCreationTab({
+            store: useReaderStore,
+            scopeKey: cur.activeScopeKey,
+            parentThreadId: record.parentThreadId,
+            requestId: record.id,
+            isMobileLayout: cur.effectiveIsMobile,
+            isAndroidContainer,
+            createHandle: createSideCreationHandle,
+            onClose: () => {
+              const entry = sideCreationHandlesRef.current.get(record.id);
+              if (entry) entry.canceled = true;
+              pendingSideFocusRef.current.cancel(record.id);
+            },
+          });
+          if (handle) {
+            sideCreationHandlesRef.current.set(record.id, { handle, canceled: false });
+            return;
+          }
+        }
+        mobileSideCreationCanceledRef.current.delete(record.id);
+        setMobileSideCreation({
+          requestId: record.id,
+          parentThreadId: record.parentThreadId,
+          unknown: record.state === "unknown",
+          terminalUnknown: record.terminalUnknown === true,
+          message: record.message ?? "",
+        });
+        setSideCreationView({ record: { id: record.id, parentThreadId: record.parentThreadId } });
+      },
+      onUpdateSideCreation: record => {
+        const pcEntry = sideCreationHandlesRef.current.get(record.id);
+        if (pcEntry) {
+          pcEntry.handle.update(record.state === "unknown", {
+            terminalUnknown: record.terminalUnknown === true,
+            message: record.message ?? "",
+          });
+        } else {
+          setMobileSideCreation(prev =>
+            prev?.requestId === record.id
+              ? { ...prev, unknown: record.state === "unknown", terminalUnknown: record.terminalUnknown === true, message: record.message ?? "" }
+              : prev,
+          );
+        }
+      },
+      onDismissSideCreation: record => {
+        const pcEntry = sideCreationHandlesRef.current.get(record.id);
+        if (pcEntry) {
+          sideCreationHandlesRef.current.delete(record.id);
+          pcEntry.handle.close();
+        }
+        mobileSideCreationCanceledRef.current.delete(record.id);
+        setMobileSideCreation(prev => (prev?.requestId === record.id ? null : prev));
+        if (sideCreationView?.record?.id === record.id) setSideCreationView(null);
+      },
+      onOpenSideThread: async payload => {
+        const cur = sideCreateGuardStateRef.current;
+        const created: ReaderSideSessionData = {
+          threadId: payload.threadId,
+          title: payload.title,
+          ephemeral: payload.ephemeral,
+        };
+        const pcEntry = [...sideCreationHandlesRef.current.entries()].find(([, entry]) => !entry.canceled);
+        if (!cur.effectiveIsMobile && !isAndroidContainer && cur.activeScopeKey) {
+          const store = useReaderStore.getState();
+          if (pcEntry) {
+            const [reqId, entry] = pcEntry;
+            sideCreationHandlesRef.current.delete(reqId);
+            const replaced = entry.handle.replaceWithSide(created);
+            if (!replaced) {
+              store.openTab({ kind: "side", threadId: created.threadId, title: created.title || "侧边会话", sideSessionData: created }, cur.activeScopeKey);
+              if (payload.revealSidePanel) store.setPanelOpen(true, cur.activeScopeKey);
+            } else if (!payload.revealSidePanel) {
+              store.setPanelOpen(false, cur.activeScopeKey);
+            }
+            pendingSideFocusRef.current.consume(reqId, () => {
+              if (typeof window === "undefined") return;
+              window.requestAnimationFrame(() => {
+                const target = document.querySelector<HTMLElement>(`[data-side-thread-id="${created.threadId}"] .prompt-editor`);
+                target?.focus?.();
+              });
+            });
+          } else {
+            store.openTab({ kind: "side", threadId: created.threadId, title: created.title || "侧边会话", sideSessionData: created }, cur.activeScopeKey);
+            if (payload.revealSidePanel) store.setPanelOpen(true, cur.activeScopeKey);
+          }
+          return;
+        }
+        if (workspaceStores.session.getState().selectedThreadId === payload.parentThreadId) {
+          cur.openSideTab(created);
+        }
+      },
+      onUpdateSideThreadList: payload => {
+        const cur = sideCreateGuardStateRef.current;
+        if (cur.activeScopeKey) {
+          void cur.refreshSideMenuData(payload.parentThreadId, cur.activeScopeKey, { force: true, quiet: true });
+        }
+      },
+      onCloseSideTab: payload => {
+        const cur = sideCreateGuardStateRef.current;
+        const scopeKey = cur.activeScopeKey || `thread:${payload.parentThreadId}`;
+        useReaderStore.getState().closeThreadTab(payload.threadId, scopeKey, "side", cur.readerAuthEpoch);
+        void cur.refreshSideMenuData(payload.parentThreadId, scopeKey, { force: true, quiet: true });
+      },
+      onRetireSideThreads: async (threadIds, opts) => {
+        await controllers.retireClosedSideThreads(threadIds, opts);
+        const cur = sideCreateGuardStateRef.current;
+        const curMain = workspaceStores.session.getState().selectedThreadId;
+        if (curMain && cur.activeScopeKey) {
+          void cur.refreshSideMenuData(curMain, cur.activeScopeKey, { force: true, quiet: true });
+        }
+      },
+      onNotice: (msg, isErr) => sideCreateGuardStateRef.current.showNotice(msg, isErr),
+      onChange: syncRelatedOpState,
+    });
+  }
+
+  // 按 6072e9be6 恢复（LP-0680 / LP-0683）：认证就绪或切授权域时恢复 sessionStorage["elves-related-operations"] 挂起回执并启动 2s 轮询。
+  useEffect(() => {
+    if (authState.phase !== "connected" || !authState.authenticated) return;
+    relatedOpCtrlRef.current?.restoreRelatedOperations();
+    setRelatedOpRevision(prev => prev + 1);
+  }, [authScopeKey, authState.authenticated, authState.phase]);
+
+  useEffect(() => {
+    if (transportConnected) {
+      relatedOpCtrlRef.current?.scheduleRelatedOperationCheck();
+    }
+  }, [authScopeKey, transportConnected]);
+
+  useEffect(() => {
+    return () => {
+      relatedOpCtrlRef.current?.dispose();
+      relatedOpCtrlRef.current = null;
+    };
+  }, []);
+
+  const handleCreateSideThread = useCallback(async () => {
+    if (creating || !selectedThreadId || !activeScopeKey) return;
+    const ownerParentId = selectedThreadId;
+    const ownerAuthScope = authScopeKey;
+    await sideCreateWaitQueueRef.current?.run({
+      ownerParentId,
+      ownerAuthScope,
+      awaitPermissionWrite: (tid, scope) => aux.awaitPermissionWrite(tid, scope),
+      isStillEligible: () => {
+        const cur = sideCreateGuardStateRef.current;
+        const curSelected = workspaceStores.session.getState().selectedThreadId;
+        const curLoaded = workspaceStores.threadLive.getState().byThreadId[ownerParentId]?.thread as Record<string, unknown> | undefined;
+        return (
+          !cur.creating &&
+          curSelected === ownerParentId &&
+          (!curLoaded || curLoaded.id === ownerParentId) &&
+          !relatedSessionView &&
+          cur.authScope === ownerAuthScope &&
+          cur.connected &&
+          !cur.readOnly
+        );
+      },
+      execute: async () => {
+        try {
+          await relatedOpCtrlRef.current?.runRelatedOperation("createSideThread");
+        } catch (error) {
+          showNotice(error instanceof Error ? error.message : "新建侧边会话失败", true);
+        }
+      },
+    });
+  }, [activeScopeKey, authScopeKey, aux, creating, selectedThreadId, showNotice]);
 
   const handleCloseSideThread = useCallback(
     async (side: ReaderSideSessionData) => {
       if (creating || !selectedThreadId || !activeScopeKey || !side.threadId) return;
       try {
-        await reader.closeSideThread(side.threadId, selectedThreadId, { scopeKey: activeScopeKey });
-        await refreshSideMenuData(selectedThreadId, activeScopeKey, { force: true, quiet: true });
+        await relatedOpCtrlRef.current?.runRelatedOperation("closeSideThread", {
+          id: side.threadId,
+          ephemeral: side.ephemeral,
+        });
       } catch (error) {
         showNotice(error instanceof Error ? error.message : "关闭侧边会话失败", true);
       }
     },
-    [activeScopeKey, creating, reader, refreshSideMenuData, selectedThreadId, showNotice],
+    [activeScopeKey, creating, selectedThreadId, showNotice],
   );
+
+  const handleCheckRelatedOperation = useCallback((record: RelatedOperationRecord) => {
+    void relatedOpCtrlRef.current?.resolveRelatedOperation(record, { allowSelection: true });
+  }, []);
+
+  const handleClearRelatedOperation = useCallback((record: RelatedOperationRecord) => {
+    relatedOpCtrlRef.current?.clearTerminalUnknownRelatedOperation(record);
+  }, []);
 
   const handleSubmitRenameSideThread = useCallback(async () => {
     if (!renameSideTarget || renameSideTarget.busy) return;
@@ -1311,6 +5995,305 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     }
   }, [activeScopeKey, refreshSideMenuData, renameSideTarget, selectedThreadId, showNotice, sidebar]);
 
+  const handleReturnToParentSession = useCallback(async () => {
+    const parentId = resolveReturnParentThreadId(threadRec, relatedSessionView);
+    // 按 6072e9be6 恢复（LP-0023 / LP-0684）：手机整页侧边返回父会话前先释放当前侧边在线租约并清理 relatedSessionView。
+    if (selectedThreadId) {
+      controllers.sidePresence.releaseThreadSidePresences(selectedThreadId);
+    }
+    // 按 6072e9be6 恢复（LP-0682 分支 1）：手机整页关联会话返回时执行退场动画监听 animationend/animationcancel 并在结束后按真实状态恢复 inert。
+    if (effectiveIsMobile && typeof document !== "undefined" && typeof window !== "undefined") {
+      const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches === true;
+      const workspaceEl = document.querySelector<HTMLElement>(".workspace");
+      const convEl = workspaceEl?.querySelector<HTMLElement>(".conversation");
+      if (workspaceEl && convEl && !reducedMotion) {
+        const layer = document.createElement("div");
+        layer.className = "related-session-exit-layer";
+        layer.inert = true;
+        layer.setAttribute("aria-hidden", "true");
+        const snapshot = convEl.cloneNode(true) as HTMLElement;
+        layer.append(snapshot);
+        document.body.append(layer);
+        const exitLifecycle = runRelatedExitAnimationLifecycle({
+          workspace: workspaceEl,
+          snapshot,
+          layer,
+          hasSideCreationOverlay: () => Boolean(mobileSideCreation),
+        });
+        await protocolReturnToParentSession();
+        setRelatedSessionView(null);
+        if (parentId && workspaceStores.session.getState().selectedThreadId === selectedThreadId) {
+          await switchSessionView({ thread: { id: parentId, title: "会话" }, replaceHistory: true });
+        }
+        await exitLifecycle.promise;
+        return;
+      }
+    }
+    await protocolReturnToParentSession();
+    setRelatedSessionView(null);
+    if (parentId && workspaceStores.session.getState().selectedThreadId === selectedThreadId) {
+      await switchSessionView({ thread: { id: parentId, title: "会话" }, replaceHistory: true });
+    }
+  }, [controllers.sidePresence, effectiveIsMobile, mobileSideCreation, selectedThreadId, switchSessionView, threadRec]);
+
+  // 按 6072e9be6 恢复（LP-0023 / LP-0684）：手机整页查看的侧边会话被原生关闭事件标记 sideThreadClosed 后立即释放租约并退回父会话。
+  useEffect(() => {
+    const isSideThreadClosed = threadRec?.sideThreadClosed === true;
+    if (creating || !selectedThreadId || !isSideThreadClosed) {
+      if (closedSideAutoReturnRef.current && closedSideAutoReturnRef.current !== selectedThreadId) {
+        closedSideAutoReturnRef.current = null;
+      }
+      return;
+    }
+    const viewingSide = relatedSessionView?.threadId === selectedThreadId || threadRec?.viewKind === "side";
+    if (!viewingSide || closedSideAutoReturnRef.current === selectedThreadId) return;
+    closedSideAutoReturnRef.current = selectedThreadId;
+    controllers.sidePresence.releaseThreadSidePresences(selectedThreadId);
+    void handleReturnToParentSession();
+  }, [controllers.sidePresence, creating, handleReturnToParentSession, selectedThreadId, threadRec?.sideThreadClosed, threadRec?.viewKind]);
+
+  // 按 6072e9be6 恢复（LP-0023 / LP-0684 / LP-0194）：稳定侧边状态同步与面板注册回调，避免每次渲染生成新引用触发 SideSessionView React #185 死循环，
+  // 并经 reader.subscribeSideThreadState 持续把同文档侧边面板已读/状态确认同步至外层 SideSessionMenu 快照。
+  const handleSyncSideState = useCallback(
+    (tid: string, patch: Partial<ReaderSideSessionData>, source?: "pane" | "related" | "event", scopeKey?: string) => {
+      reader.syncSideThreadState(tid, patch, { scopeKey: scopeKey ?? activeScopeKey ?? undefined, source });
+    },
+    [activeScopeKey, reader],
+  );
+  useEffect(() => {
+    return reader.subscribeSideThreadState((tid, nextState) => {
+      setSideMenuSnapshot(prev => {
+        if (!prev) return prev;
+        const idx = prev.sideThreads.findIndex(item => item.threadId === tid);
+        if (idx < 0) return prev;
+        const nextSideThreads = prev.sideThreads.slice();
+        nextSideThreads[idx] = { ...nextSideThreads[idx], ...nextState };
+        return { ...prev, sideThreads: nextSideThreads };
+      });
+    });
+  }, [reader]);
+  const handleRegisterSidePane = useCallback(
+    (tid: string, handle: SidePaneRuntimeHandle) => controllers.runtimeUiBridge.registerSidePane(tid, handle),
+    [controllers.runtimeUiBridge],
+  );
+  const handleReturnFromMobileSubagent = useCallback(() => {
+    if (activeScopeKey) useReaderStore.getState().setPanelOpen(false, activeScopeKey);
+  }, [activeScopeKey]);
+
+  // 按 6072e9be6 恢复（LP-0845 / LP-0726）：手机端或整页模式进入关联会话时推导顶栏思考深度/只读徽章/返回按钮，透传异步 Promise 以便失败弹 toast。
+  const relatedHeader = useMemo(
+    () =>
+      buildWorkspaceRelatedHeader({
+        creating,
+        selectedThreadId,
+        thread: threadRec ?? null,
+        relatedView: relatedSessionView,
+        models: modelState.list,
+        onReturnToParent: handleReturnToParentSession,
+      }),
+    [creating, handleReturnToParentSession, modelState.list, selectedThreadId, threadRec],
+  );
+
+  // 按 6072e9be6 恢复（LP-0181）：同授权域缓存已确认的 Claude/Antigravity 子智能体与侧边能力，避免切回会话等待详情期间菜单先灰再亮。
+  const relatedCapCacheRef = useRef<Map<string, { subagents?: boolean; sideThreads?: boolean }>>(new Map());
+  const mainRelatedCapCacheKey = !creating && selectedThreadId ? JSON.stringify([authScopeKey, selectedThreadId]) : "";
+  useEffect(() => {
+    if (!mainRelatedCapCacheKey || !threadRec || threadRec.id !== selectedThreadId) return;
+    const caps = threadRec.capabilities as Record<string, unknown> | undefined;
+    const prev = relatedCapCacheRef.current.get(mainRelatedCapCacheKey) ?? {};
+    const next = {
+      subagents: caps?.subagents === true ? true : caps?.subagents === false ? false : prev.subagents,
+      sideThreads:
+        threadRec.viewKind === "side" || threadRec.serviceSide === true || caps?.sideThreads === true
+          ? true
+          : caps?.sideThreads === false
+            ? false
+            : prev.sideThreads,
+    };
+    relatedCapCacheRef.current.set(mainRelatedCapCacheKey, next);
+  }, [mainRelatedCapCacheKey, selectedThreadId, threadRec]);
+
+  const cachedRelatedCaps = mainRelatedCapCacheKey ? relatedCapCacheRef.current.get(mainRelatedCapCacheKey) : undefined;
+  const mainSubagentsEnabled = resolveMainSubagentsEnabled({
+    creating,
+    selectedThreadId,
+    backend: activeBackend,
+    thread: (threadRec as Readonly<Record<string, unknown>> | null) ?? null,
+    sessionCapabilities: authState.capabilities,
+    cachedEnabled: cachedRelatedCaps?.subagents === true,
+  });
+  const mainSideThreadsEnabled = resolveMainSideThreadsEnabled({
+    creating,
+    selectedThreadId,
+    backend: activeBackend,
+    thread: (threadRec as Readonly<Record<string, unknown>> | null) ?? null,
+    sessionCapabilities: authState.capabilities,
+    cachedEnabled: cachedRelatedCaps?.sideThreads === true,
+  });
+  sideCreateGuardStateRef.current.sideThreadsEnabled = mainSideThreadsEnabled;
+
+  // 按 6072e9be6 恢复（LP-0845 / LP-0022）：向 WorkspaceApp 完整透传全局键盘/返回键仲裁钩子及侧边能力门禁。
+  const globalInputHooks = useMemo(
+    () =>
+      createWorkspaceGlobalInputHooks({
+        creating,
+        selectedThreadId,
+        readOnly: authState.readOnly,
+        connected: transportConnected,
+        sideThreadsEnabled: mainSideThreadsEnabled,
+        createSidePending,
+        onCreateSideThread: () => void handleCreateSideThread(),
+        turns: threadSlice?.turns as readonly Readonly<Record<string, unknown>>[] | undefined,
+        stopComputerUse: () => {
+          if (!selectedThreadId) return;
+          return composer.stopGeneration(OWNER, selectedThreadId, {
+            backend: activeBackend,
+            bindingEpoch: conversation.getPaneIdentity().bindingEpoch,
+            getBindingEpoch: () => conversation.getPaneIdentity().bindingEpoch,
+            getCurrentThreadId: () => workspaceStores.session.getState().selectedThreadId,
+            reloadThread: id => conversation.reloadThread(id),
+            onNotice: showNotice,
+          });
+        },
+        isQueueDragging: () => Boolean(queueDrag?.active),
+        finishQueueDrag: () => {
+          if (queueDrag) setQueueDrag(null);
+        },
+        isRelatedSessionOpen: () => Boolean(relatedHeader || relatedSessionView),
+        returnToParentSession: handleReturnToParentSession,
+        isSideCreationOpen: () => {
+          if (mobileSideCreation || sideCreationView) return true;
+          if (!activeScopeKey) return false;
+          const session = useReaderStore.getState().sessions[activeScopeKey];
+          const active = session?.tabs.find(tab => tab.id === session.activeTabId);
+          return Boolean(session?.open && active?.kind === "side-creation");
+        },
+        requestSideCreationBack: () => {
+          if (mobileSideCreation || sideCreationView) handleRequestMobileSideCreationBack();
+          if (!activeScopeKey) return;
+          const store = useReaderStore.getState();
+          const session = store.sessions[activeScopeKey];
+          const active = session?.tabs.find(tab => tab.id === session.activeTabId);
+          if (session?.open && active?.kind === "side-creation") {
+            if (active.requestId) handleSideCreationTabClose(activeScopeKey, active.requestId);
+            store.closeTab(active.id, activeScopeKey);
+          }
+        },
+        dismissQuoteSelectionToolbar: () => {
+          if (typeof document === "undefined") return false;
+          const synthetic = new Event("elves-native-back", { cancelable: true });
+          if (handleOverlayEscape(synthetic, { kinds: ["quote-preview", "quote-toolbar"] })) return true;
+          return workspaceStores.overlay.getState().hasOpenOverlay() && workspaceStores.closeTopReactOverlay("native-back");
+        },
+        onSyncMobileSubagentPopstate: state => {
+          if (!activeScopeKey) return;
+          const rec = state && typeof state === "object" ? (state as Record<string, unknown>) : null;
+          if (!rec || !("elvesSubagent" in rec)) return;
+          const store = useReaderStore.getState();
+          const session = store.sessions[activeScopeKey];
+          const subagentsTab = session?.tabs.find(tab => tab.kind === "subagents");
+          if (subagentsTab) store.selectTab(subagentsTab.id, activeScopeKey);
+        },
+        // 按 6072e9be6 恢复（LP-0317 尾项）：window.focus 不再无条件聚焦输入区，统一交由 PromptComposer 内
+        // createPromptFocusSnapshotController 的 11 条件快照控制器决定是否恢复焦点与选区，避免强抢焦点。
+        closeTopReactOverlay: reason => workspaceStores.closeTopReactOverlay(reason),
+        onError: msg => showNotice(msg, true),
+      }),
+    [
+      activeBackend,
+      activeScopeKey,
+      authState.readOnly,
+      composer,
+      conversation,
+      createSidePending,
+      creating,
+      handleCreateSideThread,
+      handleReturnToParentSession,
+      mainSideThreadsEnabled,
+      relatedHeader,
+      selectedThreadId,
+      showNotice,
+      threadSlice?.turns,
+      transportConnected,
+    ],
+  );
+
+  // 用户要求当前会话存在后台任务时，编辑框显示强调色发光描边，并为编辑区内的所有提示文字添加“后台任务执行中，”前缀。（LP-0486 按 6072e9be6 恢复）
+  // 用户要求仅在当前对应会话存在实时后台任务时点亮编辑框发光描边；切换会话、新建会话、断线或任务归零后立即熄灭。（LP-0486 按 6072e9be6 恢复）
+  const mainHasBackgroundTasks =
+    !relatedHeader &&
+    resolveComposerHasBackgroundTasks({
+      creating,
+      connected: activeConnected,
+      selectedThreadId,
+      thread: (threadRec as Readonly<Record<string, unknown>> | null) ?? null,
+      sessionCapabilities: authState.capabilities,
+      sideMenuBackgroundTasks: syncedMenuBackgroundTasks ?? sideMenuSnapshot?.backgroundTasks ?? null,
+      sideMenuThreadId: sideMenuSnapshot?.threadId ?? (syncedMenuBackgroundTasks !== null ? selectedThreadId : null),
+    });
+  const readerOpen = useReaderStore(s => (activeScopeKey ? s.sessions[activeScopeKey]?.open === true : false));
+  const fileMentionDepsRef = useRef({
+    activeConnected,
+    supportsMentionSearch: authState.capabilities.workspaceMentionSearch === true,
+    scopeKey: `${authScopeKey}:${activeScopeKey ?? ""}`,
+    activeScopeKey,
+    searchRemote: (target: WorkspaceFileMentionTarget, query: string, opts: { readonly supportsMentionSearch: boolean; readonly signal: AbortSignal }) =>
+      composer.searchFileMentions(target, query, { supportsMentionSearch: authState.capabilities.workspaceMentionSearch === true, signal: opts.signal }),
+  });
+  fileMentionDepsRef.current = {
+    activeConnected,
+    supportsMentionSearch: authState.capabilities.workspaceMentionSearch === true,
+    scopeKey: `${authScopeKey}:${activeScopeKey ?? ""}`,
+    activeScopeKey,
+    searchRemote: (target, query, opts) =>
+      composer.searchFileMentions(target, query, { supportsMentionSearch: authState.capabilities.workspaceMentionSearch === true, signal: opts.signal }),
+  };
+  const fileMentionSearchRef = useRef<ReturnType<typeof createWorkspaceFileMentionSearchController> | null>(null);
+  if (!fileMentionSearchRef.current) {
+    fileMentionSearchRef.current = createWorkspaceFileMentionSearchController({
+      isOnline: () => fileMentionDepsRef.current.activeConnected,
+      getSupportsMentionSearch: () => fileMentionDepsRef.current.supportsMentionSearch,
+      getScopeKey: () => fileMentionDepsRef.current.scopeKey,
+      readLocalOpenFilePaths: () => {
+        const key = fileMentionDepsRef.current.activeScopeKey;
+        if (!key) return [];
+        const session = useReaderStore.getState().sessions[key];
+        return (session?.tabs ?? []).filter(tab => tab.kind === "file" && Boolean(tab.path)).map(tab => tab.path as string);
+      },
+      readLocalCachedChanges: () => {
+        const key = fileMentionDepsRef.current.activeScopeKey;
+        if (!key) return [];
+        const session = useReaderStore.getState().sessions[key];
+        const changesTab = session?.tabs.find(tab => tab.kind === "changes" && Array.isArray(tab.changesData));
+        return (changesTab?.changesData ?? []).map(entry => ({ path: entry.path, status: entry.status }));
+      },
+      searchRemote: (target, query, opts) => fileMentionDepsRef.current.searchRemote(target, query, opts),
+      onStateChange: next => setFileSearch(next),
+    });
+  }
+  useEffect(() => {
+    fileMentionSearchRef.current?.cancel();
+    return () => {
+      fileMentionSearchRef.current?.cancel();
+    };
+  }, [activeScopeKey, authScopeKey]);
+  const fileMentionContextValue = useMemo(
+    () => ({ phase: fileSearch.phase, errorMessage: fileSearch.errorMessage }),
+    [fileSearch.errorMessage, fileSearch.phase],
+  );
+
+  // 按 6072e9be6 恢复（LP-0138 尾项）：旧位置 assets/harness/features/claude-notices.js:8,31-53
+  const claudeGoalNotice = useMemo(
+    () =>
+      projectClaudeGoalNoticeBanner({
+        backend: activeBackend,
+        scope: authScopeKey,
+        threadId: creating ? null : selectedThreadId,
+        goalNotice: threadRec?.goalNotice,
+      }),
+    [activeBackend, authScopeKey, creating, selectedThreadId, threadRec?.goalNotice],
+  );
+
   if (!authState.authenticated || authState.phase !== "connected") {
     return (
       <LoginScreen
@@ -1322,13 +6305,14 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         onCheckLoginStatus={auth.checkLoginStatus}
         onRetryNative={auth.recoverNativeAuth}
         onRetryConnection={auth.connectSession}
-        onLogout={isDesktopClient ? undefined : auth.logout}
+        onLogout={isDesktopClient ? undefined : opts => auth.logout(opts)}
         className={className}
       />
     );
   }
 
-  const requestLogout = isDesktopClient ? undefined : () => setConfirmState({ kind: "logout" });
+  // 按 6072e9be6 恢复（LP-0730）：打开退出确认框时快照当前 deviceId，确认期间若设备授权变更则中止登出。
+  const requestLogout = isDesktopClient ? undefined : () => setConfirmState({ kind: "logout", expectedDeviceId: authState.deviceId });
   const loggingOut = confirmBusy && confirmState?.kind === "logout";
   const removeTarget = confirmState?.kind === "remove-project" ? confirmState.project : null;
   const queuedIds = queuedMessages.map(m => m.id);
@@ -1337,24 +6321,206 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     (...args: A) => {
       if (selectedThreadId) void fn(selectedThreadId, ...args);
     };
-  const notifyDockOutcome = (result: unknown) => {
-    void Promise.resolve(result).then(res => {
-      if (!res || typeof res !== "object") return;
-      const rec = res as { readonly status?: string; readonly error?: string };
-      if ((rec.status === "failed" || rec.status === "validation_error") && rec.error) {
-        showNotice(rec.error, true);
-      }
-    });
+  // 订阅 queueEditRecoveryTick / relatedOpRevision 确保核对/解锁后立即重绘；O(1) 映射读取无需 Hook（位于登录早退分支之后）。
+  const queuedEditRecovery = queueEditRecoveryTick >= 0 && !creating && selectedThreadId ? approval.getQueuedEditRecoveryState(selectedThreadId) : null;
+  const relatedOperationBanners =
+    relatedOpRevision >= 0 && !creating && selectedThreadId ? (relatedOpCtrlRef.current?.selectBanners({ parentThreadId: selectedThreadId }) ?? []) : [];
+
+  const notifyDockOutcome = (result: unknown, targetThreadId?: string | null) => {
+    void Promise.resolve(result)
+      .then(res => {
+        if (!res || typeof res !== "object") return;
+        const rec = res as { readonly status?: string; readonly error?: string };
+        if ((rec.status === "failed" || rec.status === "validation_error") && rec.error) {
+          emitThreadScopedNotice(targetThreadId, rec.error, true);
+        }
+      })
+      .catch(err => {
+        if (err instanceof Error && err.message) {
+          emitThreadScopedNotice(targetThreadId, err.message, true, err);
+        }
+      });
   };
   const cancelOrDecline = (tid: string, id: string, kind: string, method?: string) =>
     kind === "cancel" ? approval.cancelElicitation(OWNER, tid, id, method) : approval.declineElicitation(OWNER, tid, id, method);
   const findQuestion = (id: string) => receiptOwner?.questions.find(q => q.id === id);
 
+  // O(1) 侧边菜单访问纯计算，禁止在登录态早退分支后调用 React Hook（防止切入 connected 态触发 React error #310）。
+  const sideMenuAccess = resolveSideSessionMenuAccess({
+    authenticated: authState.authenticated,
+    deviceId: authState.deviceId,
+    authScope: authScopeKey,
+    creating,
+    selectedThreadId,
+    relatedHeader,
+    threadViewKind: readNonEmptyString(threadRec?.viewKind),
+    relatedViewKind: relatedSessionView?.kind ?? null,
+  });
+  const sideMenuCovered = resolveSideSessionMenuCovered({
+    relatedHeader,
+    hasRelatedSessionView: Boolean(relatedSessionView),
+    isMobileLayout: effectiveIsMobile,
+    isAndroidContainer,
+    readerOpen,
+    mobileSideCreationOpen: Boolean(mobileSideCreation),
+  });
+
+  // 按 6072e9be6 恢复（LP-0600 / LP-0128）：旧位置 assets/harness/features/goal/composer.js:78-101；
+  // 推导单源目标模式 13 条阻断原因，驱动 + 菜单/斜杠菜单禁用说明与提交前阻断。
+  const goalComposerReasonContext: GoalComposerReasonInput = {
+    session:
+      authState.sessionSnapshot ??
+      (authState.authenticated ? { device: { id: authState.deviceId }, readOnly: authState.readOnly, capabilities: authState.capabilities } : null),
+    creating,
+    selectedThreadId: creating ? null : selectedThreadId,
+    thread: creating ? null : (threadRec ?? null),
+    backend: activeBackend,
+    connected: activeConnected,
+    busy: mainTargetBusy,
+    stopping: isStoppingRun,
+    readOnly: mainThreadReadOnly,
+    readOnlyMessage: String(threadReadOnlyMessage(threadRec ?? null) || "当前只读"),
+    temporarySide: Boolean(isViewingSideThread && threadRec?.ephemeral === true),
+    editingMessage: Boolean(inlineOp.editId),
+    editingQueued: aux.editingQueued,
+    deletionLocked: selectedThreadDeleting,
+    threadDeleted: Boolean(
+      !creating && selectedThreadId && workspaceStores.sidebar.getState().isThreadDeleted(selectedThreadId, authState.deviceId || undefined),
+    ),
+    compactionLocked: compactionLocked || Boolean(!creating && selectedThreadId && isProtocolCompactionLocked(selectedThreadId)),
+    activeThread: isRunning,
+    hasPending: hasActivePendingReceipt,
+    unknownGoalRecovery: Boolean(!creating && selectedThreadId && goalComposerRecoveries.get(selectedThreadId)?.recoveryState === "unknown"),
+    // 按 6072e9be6 恢复（LP-0061 C2-0448）：透传 creating 与 instanceId，按当前 Claude 实例目录读取原生 goal 能力。
+    claudeGoalSupported:
+      activeBackend !== "claude" ||
+      Boolean(claudeCommandSupported("goal", { creating, instanceId: activeInstanceId, backend: activeBackend, thread: threadRec })),
+    // 按 6072e9be6 恢复（LP-0213）：旧位置 scripts/harness-ui-state/13-context-menu-live-store.case.mjs:2676；
+    // 经 composer.catalog.antigravityCommandSupported 按当前会话/项目工作区隔离判定 AGY 原生目标能力。
+    antigravityGoalSupported:
+      (void skillCatalogRevision,
+      resolveMainAntigravityGoalSupported({
+        backend: activeBackend,
+        catalog: composer.catalog,
+        creating,
+        threadId: creating ? null : selectedThreadId,
+        projectId: creating ? selectedProjectId : null,
+        instanceId: activeInstanceId,
+        cwd: readNonEmptyString(activeThreadMeta?.cwd) ?? sidebarData.projects.find(p => p.id === selectedProjectId)?.path ?? "",
+        thread: creating ? null : threadRec,
+      })),
+  };
+  goalComposerReasonContextRef.current = goalComposerReasonContext;
+  const goalDisabledReason = activeInstanceDisabled ? "当前会话实例已在设置中停用" : goalComposerReason({ ...goalComposerReasonContext, submitting: false });
+
+  // 按 6072e9be6 恢复（LP-0598）：旧位置 assets/harness/features/goal/composer-submission.js:238-346，推导目标输入提交恢复横幅与全套交互回调。
+  void goalUiRevision;
+  const currentGoalNewDraftKey = `new:${selectedProjectId || ""}:${activeBackend || "codex"}:${activeInstanceId || ""}`;
+  const goalComposerRecoveryModel = resolveGoalComposerRecoveryModel({
+    recoveries: goalComposerRecoveries as ReadonlyMap<string, GoalComposerRecoveryRecord>,
+    selectedThreadId: creating ? null : selectedThreadId,
+    creating,
+    currentNewDraftKey: currentGoalNewDraftKey,
+    currentDeviceId: authState.deviceId || "",
+    activePendingId: mainTargetPending?.receiptId ?? mainTargetPending?.clientMessageId ?? null,
+    threadPendingReceipt: mainTargetPending
+      ? {
+          id: mainTargetPending.receiptId ?? mainTargetPending.clientMessageId,
+          receiptId: mainTargetPending.receiptId,
+          threadId: mainTargetPending.threadId,
+        }
+      : null,
+    hasUnfinishedGoal: Boolean(!creating && unfinishedGoal(rawThreadGoal)),
+    connected: activeConnected,
+    busy: mainTargetBusy,
+    editingMessage: Boolean(inlineOp.editId),
+    editingQueued: aux.editingQueued,
+    readOnly: mainThreadReadOnly,
+    deletionLocked: selectedThreadDeleting,
+  });
+  const goalComposerRecoveryProps: GoalComposerRecoveryBannerProps | null = goalComposerRecoveryModel
+    ? {
+        model: goalComposerRecoveryModel,
+        onOpenCreatedThread: targetId => {
+          void switchSessionView({ thread: { id: targetId, title: "会话" } });
+        },
+        onCheckReceipt: async record => {
+          if (!record?.id) return;
+          const livePending = workspaceStores.receipt.getState().owners[OWNER]?.pending;
+          if (livePending && (livePending.receiptId === record.id || livePending.clientMessageId === record.id)) {
+            await composer.pollPendingReceipt(OWNER, record.id, { threadId: selectedThreadId }).finally(() => bumpGoalUiRevision());
+            return;
+          }
+          try {
+            const receipt = await transport.request(`/api/receipts/${record.id}`, { method: "GET" });
+            await getPendingHostHooks().applyGoalComposerReceipt?.(record, receipt);
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error ?? "未知错误");
+            showNotice(`原目标回执尚未确认：${msg}`, true);
+          } finally {
+            bumpGoalUiRevision();
+          }
+        },
+        onManualVerify: async record => {
+          const recoveryThreadId = (goalRecordThreadId(record) as string | null) || null;
+          const livePending = workspaceStores.receipt.getState().owners[OWNER]?.pending;
+          const livePendingId = livePending?.receiptId ?? livePending?.clientMessageId ?? null;
+          const sameThreadOtherPending = Boolean(
+            livePending && (!recoveryThreadId || !livePending.threadId || livePending.threadId === recoveryThreadId) && livePendingId !== record.id,
+          );
+          if (sameThreadOtherPending) {
+            showNotice("请先核对当前提交回执", true);
+            return;
+          }
+          // 不得在确认弹窗前提前写入 savePending(record)，否则用户取消弹窗会污染 elves-pending 并劫持新建会话。（LP-0598 按 6072e9be6 恢复）
+          await controllers.manuallyResolveGoalComposer(record).finally(() => bumpGoalUiRevision());
+        },
+        onRestoreDraft: record => {
+          const busyNow = workspaceStores.receipt.getState().owners[OWNER]?.activities.busy === true;
+          if (busyNow || inlineOp.editId || aux.editingQueued || mainThreadReadOnly || selectedThreadDeleting) return;
+          const cur = draftRef.current;
+          const rawDraft = (record.draft ?? {}) as Record<string, unknown>;
+          const nextDraft = {
+            ...EMPTY_COMPOSER_DRAFT,
+            text: typeof rawDraft.text === "string" ? rawDraft.text : "",
+            skills: Array.isArray(rawDraft.skills) ? rawDraft.skills : [],
+            fileMentions: Array.isArray(rawDraft.fileMentions) ? rawDraft.fileMentions : [],
+            inlineQuotes: Array.isArray(rawDraft.inlineQuotes) ? rawDraft.inlineQuotes : [],
+            quotes: Array.isArray(rawDraft.quotes) ? rawDraft.quotes : [],
+            attachments: Array.isArray(rawDraft.attachments) ? rawDraft.attachments : [],
+            goalMode: true,
+          };
+          const hasOtherDraft = !areDraftContentsEqual(cur, nextDraft) && Boolean(cur.text || cur.skills.length || cur.attachments.length || cur.goalMode);
+          if (hasOtherDraft) {
+            showNotice("当前输入已有其他草稿，请先保留该草稿，再恢复本次目标。", true);
+            return;
+          }
+          draftDirtyRef.current = true;
+          setDraft(nextDraft);
+          if (selectedThreadId) void composer.saveDraft(selectedThreadId, nextDraft).catch(() => {});
+          focusPromptEditorAtEnd(composerEditorHandleRef.current);
+        },
+        onDismiss: record => {
+          // 按 6072e9be6 恢复（LP-0600）：统一走 protocol/conversation/pending.ts 单源 dismissGoalComposerRecovery（含守卫、去重落盘与 recoveryStore 清理）。
+          const activePendingId = mainTargetPending?.receiptId ?? mainTargetPending?.clientMessageId ?? null;
+          dismissGoalComposerRecovery(record, {
+            deviceId: authState.deviceId || "",
+            activePendingId,
+            scope: authState.authScope || authState.deviceId || null,
+            onNotice: showNotice,
+          });
+          bumpGoalUiRevision();
+        },
+      }
+    : null;
+
   return (
-    <>
+    <ComposerFileMentionStateContext.Provider value={fileMentionContextValue}>
       <WorkspaceApp
         className={className}
         activeRoute={activeRoute}
+        relatedHeader={relatedHeader}
+        globalInputHooks={globalInputHooks}
         conversationTitle={activeConversationTitle}
         conversationSubtitle={activeConversationSubtitle}
         conversationBackend={creating ? null : activeBackend}
@@ -1369,29 +6535,49 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           onOpenFiles: () => openReaderTab("files"),
           onOpenBackgroundTasks: !creating && Boolean(selectedThreadId) ? () => openReaderTab("records") : undefined,
           onOpenSubagents: () => openReaderTab("subagents"),
-          subagentsEnabled: !creating && Boolean(selectedThreadId),
-          sideThreadsEnabled: !creating && Boolean(selectedThreadId),
-          canCreateSideThread: !creating && Boolean(selectedThreadId) && !authState.readOnly,
+          subagentsEnabled: mainSubagentsEnabled,
+          sideThreadsEnabled: mainSideThreadsEnabled,
+          canCreateSideThread: mainSideThreadsEnabled && !authState.readOnly,
         }}
         sideSessionMenu={{
           snapshot: sideMenuSnapshot,
           previousSnapshot: sideMenuPrevSnapshot,
+          backgroundScope: backgroundScopeKey,
+          backgroundListError,
           connected: transportConnected,
+          // 按 6072e9be6 恢复（LP-0168）：旧位置 scripts/harness-ui-state/04-permissions-composer-theme.case.mjs:1486-1567 & session-menu.js:1102
+          covered: sideMenuCovered,
+          // 按 6072e9be6 恢复（LP-0769）：旧位置 assets/harness/session-menu.js:184,256,869,960
+          canRead: sideMenuAccess.canRead,
+          sideThreadView: sideMenuAccess.sideThreadView,
           readOnly: authState.readOnly,
           hasSelectedThread: !creating && Boolean(selectedThreadId),
           authEpoch: readerAuthEpoch,
           isDesktopClient,
           isAndroidContainer,
-          subagentsEnabled: !creating && Boolean(selectedThreadId),
-          sideThreadsEnabled: !creating && Boolean(selectedThreadId),
+          subagentsEnabled: mainSubagentsEnabled,
+          sideThreadsEnabled: mainSideThreadsEnabled,
           createSidePending,
+          onBackgroundTasksSync: handleSideMenuBackgroundTasksSync,
           onOpenChange: nextOpen => {
-            if (nextOpen && !creating && selectedThreadId && transportConnected) {
-              void refreshSideMenuData(selectedThreadId, activeScopeKey, { force: true, quiet: true });
+            if (nextOpen && !sideMenuCovered && !creating && selectedThreadId && transportConnected) {
+              // 按 6072e9be6 恢复（LP-0729）：旧位置 assets/harness/features/shell.js:982，用户主动展开会话菜单刷新失败时不得静默吞错。
+              void refreshSideMenuData(selectedThreadId, activeScopeKey, { force: true, quiet: false });
             }
           },
           onOpenChanges: () => openReaderTab("changes"),
           onOpenFiles: () => openReaderTab("files"),
+          // 按 6072e9be6 恢复（LP-0729）：旧位置 assets/harness/features/shell.js:959-968，手机/Android 会话菜单浏览器入口校验 FRP 后拉起内置浏览器。
+          onOpenBrowser: () => {
+            void openSideMenuAndroidBrowser({
+              routes: remoteChannelRoutes(),
+              creating,
+              selectedThreadId,
+              relatedSessionView,
+              onNotice: showNotice,
+              openBrowser: openAndroidBrowser,
+            });
+          },
           onOpenTaskRecords: !creating && Boolean(selectedThreadId) ? () => openReaderTab("records") : undefined,
           onOpenTask: openTaskTab,
           onOpenSubagent: openSubagentTab,
@@ -1423,7 +6609,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
                       running: isRunning,
                     }
                   : null,
-                onFetchTargets: async () => await reader.loadOpenInTargets(readerIdentity),
+                onFetchTargets: async (signal, opts) => await reader.loadOpenInTargets(readerIdentity, undefined, { signal, force: opts?.force === true }),
                 onOpenTarget: async (target, opts) => {
                   const res = await reader.openInApplication(readerIdentity, target.target, {
                     releaseHarness: opts?.releaseElvesOwnership === true,
@@ -1464,6 +6650,17 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           pinnedThreads: sidebarData.pinned,
           instances: sessionState.instances,
           selectedThreadId: creating ? null : selectedThreadId,
+          // 按 6072e9be6 恢复（LP-0049）：旧位置 assets/harness/features/sidebar/list.js:673-688；
+          // 透传所属主会话聚焦 ID，支持手机/整页进入侧边或子智能体时主会话原地保位，切往设置/远程会话或新建态时进入切离缓冲。
+          focusedThreadId: resolvePriorityFocusedThreadId({
+            activeRoute,
+            creating,
+            selectedThreadId,
+            relatedSessionView,
+            threadMeta: threadRec as { readonly parentThreadId?: string | null; readonly openedFromThreadId?: string | null } | null,
+          }),
+          // 按 6072e9be6 恢复（LP-0733）：旧位置 assets/harness/features/sidebar/filters.js:47-82；受控读写共享设置 sessionFilter。
+          instanceFilter: effectiveSessionFilter,
           activeProjectId: selectedProjectId,
           readOnly: authState.readOnly,
           anyBackendConnected,
@@ -1473,9 +6670,17 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           canOpenInExplorer: isDesktopClient && workspaceOpenInSupported,
           explorerIconFallback,
           canOpenInLocalApp: isDesktopClient && workspaceOpenInSupported,
-          canAutoNameThread: authState.capabilities.conversationNaming !== false,
+          // 按 6072e9be6 恢复（LP-0732）：旧位置 assets/harness/features/sidebar/actions.js:671；
+          // 必须同时核对 conversationNamingMessages === true 与共享设置 conversationNaming.enabled。
+          canAutoNameThread: canShowThreadAutoNamingActions({
+            capabilities: authState.capabilities,
+            sharedSettings: sharedSettingsSnap,
+            currentScope: sharedSettingsScopeKey,
+          }),
+          hasUnsentDraft: checkThreadHasUnsentDraft,
           priorityClearing,
           onSelectThread: thread => void switchSessionView({ thread }),
+          onInstanceFilterChange: nextFilter => void sidebar.setSessionFilter(nextFilter, saveSharedSettings),
           onViewModeChange: mode => void sidebar.setViewMode(mode),
           onToggleShowPinnedInRecent: show => void sidebar.setShowPinned(show),
           onPrioritySortChange: sort => void sidebar.setPrioritySort(sort),
@@ -1496,19 +6701,100 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
                 }
               : undefined,
           onToggleReadThread: thread => void sidebar.toggleThreadUnread(thread.id, !thread.hasUnreadTurn),
-          onSubmitRenameThread: async (thread, title) => void (await sidebar.renameThread(thread.id, title)),
-          onAutoNameThread: async (thread, mode) => void (await sidebar.triggerConversationNaming(thread.id, mode)),
+          // 按 6072e9be6 恢复（LP-0732）：旧位置 assets/harness/features/sidebar/actions.js:674-699,738-773；
+          // 不吞 renameThread 返回值：不可修改且授权未变时抛错阻止误关弹窗，顶部标题刷新直连 conversation.reloadThread 以便捕获并提示失败原因。
+          onSubmitRenameThread: async (thread, title) => {
+            const startScope = controllers.auth.getState().authScope || "";
+            const ok = await sidebar.renameThread(thread.id, title, {
+              reloadSelectedThread: () => conversation.reloadThread(thread.id),
+            });
+            if (ok) return true;
+            if ((controllers.auth.getState().authScope || "") !== startScope) return true;
+            throw new Error("当前无法修改此会话名称，请检查连接和授权后重试。");
+          },
+          onAutoNameThread: async (thread, mode) => {
+            const startScope = controllers.auth.getState().authScope || "";
+            const ok = await sidebar.triggerConversationNaming(thread.id, mode);
+            if (ok) return true;
+            if ((controllers.auth.getState().authScope || "") !== startScope) return true;
+            return false;
+          },
           onOpenThreadInWindow: isDesktopClient ? thread => void runtime.openThreadInWindow(thread.id) : undefined,
           onLoadThreadOpenInTargets: isDesktopClient ? async thread => (await reader.loadOpenInTargets({ threadId: thread.id })).targets : undefined,
           onOpenThreadInTarget: isDesktopClient
             ? async (thread, target) => {
-                await reader.openInApplication({ threadId: thread.id }, target.target);
+                // 按 6072e9be6 恢复（LP-0196）：旧位置 features/session/open-in.js:211-265,580-610；
+                // 会话右键「打开方式」经 executeThreadContextOpenIn 执行实时 occupancy 强刷、确认释放、五维归属复核与延时重载。
+                const findThreadInSidebar = (tid: string): SidebarThreadEntry | null => {
+                  const data = sideCreateGuardStateRef.current.sidebarData;
+                  for (const entry of [...data.recent, ...data.pinned]) {
+                    if (entry.id === tid) return entry;
+                  }
+                  for (const group of data.groups) {
+                    const hit = (group.threads ?? []).find(entry => entry.id === tid);
+                    if (hit) return hit;
+                  }
+                  return null;
+                };
+                await executeThreadContextOpenIn({
+                  thread,
+                  target,
+                  getContextSnapshot: () => {
+                    const cur = sideCreateGuardStateRef.current;
+                    const liveEntry = findThreadInSidebar(thread.id);
+                    return {
+                      authScope: cur.authScope,
+                      transport: cur.isDesktopClient ? "desktop" : "remote",
+                      workspaceOpenIn: cur.workspaceOpenInSupported,
+                      isThreadAvailable: () => Boolean(liveEntry),
+                      currentInstanceId: liveEntry?.instanceId ?? "",
+                    };
+                  },
+                  loadFreshTargets: async item => (await reader.loadOpenInTargets({ threadId: item.id }, undefined, { force: true })).targets,
+                  confirmRelease: (title, body, confirmLabel) => requestProtocolConfirm(title, body, confirmLabel, false, "open-in"),
+                  openInApplication: (tid, appTarget, opts) => reader.openInApplication({ threadId: tid }, appTarget, opts),
+                  onNotice: showNotice,
+                  scheduleReload: (tid, delays) => {
+                    for (const delay of delays) {
+                      setTimeout(() => {
+                        if (workspaceStores.session.getState().selectedThreadId === tid) {
+                          void conversation
+                            .selectAndLoadThread(tid, { backend: activeBackend, instanceId: activeInstanceId, replaceHistory: true })
+                            .catch(() => {});
+                        }
+                      }, delay);
+                    }
+                  },
+                });
               }
             : undefined,
           onCopyThreadCwd: thread => copyText(thread.cwd || ""),
-          onCopyThreadSessionId: thread => copyText(thread.nativeId || thread.id),
+          // 按 6072e9be6 恢复（LP-0017）：旧位置 assets/harness/session-id-copy.js:127；经统一封装按后端/WSL 格式化会话 ID 并拒绝不完整 ID。
+          onCopyThreadSessionId: thread =>
+            void copySessionId(thread, {
+              writeText: async text => {
+                const ok = await copyTextToClipboard(text).catch(() => false);
+                showNotice(ok ? "已复制" : "无法复制，请手动选择内容。", !ok);
+                return Boolean(ok);
+              },
+            }),
           onRemoveThreadFromPriority: thread => void sidebar.clearRecentPriority([thread.id], { single: true }),
-          onDeleteThread: thread => setConfirmState({ kind: "delete", thread }),
+          onDeleteThread: thread => {
+            // 按 6072e9be6 恢复（LP-0198 / LP-0838 / LP-0743）：旧位置 assets/harness/features/sidebar/thread-deletion.js:194-216，
+            // 打开删除确认弹窗前先核对登录、只读、在线、并发写冲突（hasDeletionConflict）与 nativePermanentDeletion 能力，再登记 confirming 锁防重入。
+            beginGuardedThreadDeletionConfirm({
+              authenticated: authState.authenticated,
+              readOnly: authState.readOnly,
+              anyBackendConnected,
+              nativePermanentDeletionSupported: authState.capabilities.nativePermanentDeletion === true,
+              hasDeletionConflict: sidebar.hasDeletionConflict,
+              sidebarStore: workspaceStores.sidebar,
+              deviceId: authState.deviceId || undefined,
+              thread,
+              openConfirm: () => setConfirmState({ kind: "delete", thread, expectedDeviceId: authState.deviceId }),
+              onNotice: showNotice,
+            });
+          },
           onCheckThreadDeletion: (_thread, record) => void sidebar.checkThreadDeletion(record),
           onOpenSettings: () => void handleSelectRoute("settings"),
           onLogout: requestLogout,
@@ -1517,40 +6803,79 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         conversation={{
           pane: paneIdentity,
           items: transcriptItems,
+          scrollAnchorRef: mainScrollAnchorRef,
+          onAutoFollowChange: handleMainAutoFollowChange,
           windowMode: threadSlice?.windowMode ?? "live_tail",
           onReturnToLatest: withThread(tid => conversation.returnToLiveTail(tid)),
           onMarkRead: handleMarkRead,
           isStreaming: isRunning,
           confirmedRunning: selectedThreadId ? isRunning : false,
-          sending: receiptOwner?.activities.sending === true,
+          sending: mainTargetSending,
+          deleting: selectedThreadDeleting,
           hasOlderItems: threadSlice?.hasOlder === true,
           onAtTopLoadOlder: () => (selectedThreadId ? conversation.loadOlderHistory(selectedThreadId).then(() => undefined) : undefined),
           queuedMessages,
-          supportsRemoteQueue: true,
-          onReorderQueued: withThread((tid, ids: readonly string[]) => approval.reorderQueuedMessages(OWNER, tid, queuedIds, ids)),
-          onSteerQueued: withThread((tid, item: QueueDisplayItem) => approval.steerQueuedMessage(OWNER, tid, item.id)),
-          onPauseQueued: withThread((tid, item: QueueDisplayItem) => approval.pauseQueuedMessage(OWNER, tid, item.id)),
-          onResumeQueued: withThread((tid, item: QueueDisplayItem) => approval.resumeQueuedMessage(OWNER, tid, item.id)),
-          onEditQueued: item => void aux.handleWithdrawQueuedToDraft(item),
+          queuedEditRecovery,
+          // 按 6072e9be6 恢复（LP-0062 / LP-0644）：真实透传 thread.capabilities.remoteQueue 与 queueSendNow，并同步队列写操作忙锁。
+          supportsRemoteQueue: threadCapsRec?.remoteQueue === true,
+          queueSendNowSupported: threadCapsRec?.queueSendNow === true,
+          queueBusy: Boolean(mainTargetBusy || isStoppingRun || hasActivePendingReceipt || mainWithdrawingQueued || displayFallback.fromDisplayCache),
+          // 按 6072e9be6 恢复（LP-0642 / LP-0645 / LP-0078）：队列写操作异常与失败结果经 notifyDockOutcome 按 threadId 隔离提示，后台不串显。
+          onReorderQueued: withThread((tid, ids: readonly string[]) => notifyDockOutcome(approval.reorderQueuedMessages(OWNER, tid, queuedIds, ids), tid)),
+          onSteerQueued: withThread((tid, item: QueueDisplayItem) => notifyDockOutcome(approval.steerQueuedMessage(OWNER, tid, item.id), tid)),
+          onPauseQueued: withThread((tid, item: QueueDisplayItem) => notifyDockOutcome(approval.pauseQueuedMessage(OWNER, tid, item.id), tid)),
+          onResumeQueued: withThread((tid, item: QueueDisplayItem) => {
+            const wasActive = isThreadSliceActive(workspaceStores.threadLive.getState().byThreadId[tid]);
+            const promise = approval.resumeQueuedMessage(OWNER, tid, item.id);
+            notifyDockOutcome(promise, tid);
+            void promise.then(outcome => {
+              // 按 6072e9be6 恢复（LP-0062 C2-0466）：空闲态单条恢复暂停后安排刷新以同步自动派发。
+              if (outcome.status === "completed" && !wasActive) {
+                void conversation.reloadThread(tid).catch(() => {});
+              }
+            });
+          }),
+          goalComposerRecovery: goalComposerRecoveryProps,
+          relatedOperationBanners,
+          onCheckRelatedOperation: handleCheckRelatedOperation,
+          onClearRelatedOperation: handleClearRelatedOperation,
+          onEditQueued: item => void handleMainWithdrawQueuedToDraft(item),
           onRecallLastQueuedMessage: () => {
-            const last = queuedMessages.at(-1);
-            if (last) void aux.handleWithdrawQueuedToDraft(last);
+            // 按 6072e9be6 恢复（LP-0651）：空框按 ↑ 跳过压缩项、已投递 accepted 项及非 queued 项，直接取回最后一条可取回排队消息。
+            const liveQueue = selectedThreadId ? (workspaceStores.threadLive.getState().byThreadId[selectedThreadId]?.queue.messages ?? []) : [];
+            const last = selectRecallableLastQueuedMessage((liveQueue.length > 0 ? liveQueue : queuedMessages) as readonly Readonly<Record<string, unknown>>[]);
+            if (last) void handleMainWithdrawQueuedToDraft(last);
           },
+          editingMessage: Boolean(inlineOp.editId),
           editingQueued: aux.editingQueued,
+          queuedEditState: aux.queuedEditState,
+          permissionsSaving: aux.permissionSaving,
+          fastSaving: aux.fastMode?.loading === true,
+          quotaLimited: threadRec?.quotaLimited === true,
+          compactionInProgress,
           onUndoQueuedEdit: () => aux.clearQueuedEditMeta(),
-          onDeleteQueued: withThread((tid, itemId: string) => approval.removeQueuedMessage(OWNER, tid, itemId)),
+          onDeleteQueued: withThread((tid, itemId: string) => notifyDockOutcome(approval.removeQueuedMessage(OWNER, tid, itemId), tid)),
+          // 按 6072e9be6 恢复（LP-0646 / LP-0647 / LP-0648 / LP-0649）：接入待确认旧队列编辑核对、复制草稿、继续、结束与人工解锁闭环。
+          onCheckQueuedEdit: withThread((tid, editId: string) => approval.checkQueuedMessageEdit(tid, editId)),
+          onCopyRecoveryDraft: draftText => void copyText(draftText),
+          onResumeQueuedEdit: withThread((tid, editId: string) => approval.resumePendingQueuedMessageEdit(OWNER, tid, editId)),
+          onDismissQueuedEdit: withThread((tid, editId: string) => approval.dismissQueuedMessageEdit(OWNER, tid, editId)),
+          onManualUnlockQueuedEdit: withThread((tid, editId: string) => approval.manualUnlockQueuedMessageEdit(OWNER, tid, editId)),
           approvals,
           questions,
           elicitations,
           dockRequestOrder,
           dockMode,
           onDockModeChange: setDockMode,
-          onApproveDecision: withThread((tid, id: string, decision, extra?: { readonly optionId?: string }) => {
+          // 按 6072e9be6 恢复（LP-0456 / LP-0228）：完整透传 optionId / optionIndex / feedback，并核对主面板只读与审批权限。
+          onApproveDecision: withThread((tid, id: string, decision, extra?: ApprovalDecisionExtra) => {
+            if (mainThreadReadOnly || !mainCanApprove) return;
             const raw = receiptOwner?.approvals.find(a => a.id === id);
             if (!raw) return;
-            notifyDockOutcome(approval.submitApproval(OWNER, tid, raw, { decision, optionId: extra?.optionId }));
+            notifyDockOutcome(approval.submitApproval(OWNER, tid, raw, buildApprovalSubmitOptions(decision, extra)));
           }),
           onSubmitQuestion: withThread((tid, payload) => {
+            if (mainThreadReadOnly || !mainCanApprove) return;
             const raw = findQuestion(payload.requestId);
             if (!raw) return;
             const projected = questions.find(q => q.id === payload.requestId);
@@ -1563,6 +6888,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             );
           }),
           onSkipQuestion: withThread((tid, id: string) => {
+            if (mainThreadReadOnly || !mainCanApprove) return;
             const raw = findQuestion(id);
             if (!raw) return;
             notifyDockOutcome(
@@ -1574,6 +6900,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             );
           }),
           onCancelQuestion: withThread((tid, id: string, kind) => {
+            if (mainThreadReadOnly || !mainCanApprove) return;
             const raw = findQuestion(id);
             if (!raw) return;
             notifyDockOutcome(
@@ -1584,7 +6911,20 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
                   : cancelOrDecline(tid, id, kind, raw.method),
             );
           }),
+          // 按 6072e9be6 恢复（LP-0452 / LP-0175 C2-0506）：旧位置 assets/harness/features/approvals.js:139-186 & approval-requests.js:332
+          // 查询既有异步问答回执不依赖原生连接（原生断开或只读仍允许只读核对），绝不重发；点击「已人工确认」解除锁定并在线刷新会话与侧栏。
+          onCheckAsyncReceipt: withThread(() => {
+            void approval.recoverAsyncQuestionReceipts().catch(() => {});
+          }),
+          onUnlockAsyncReceipt: withThread((tid, id: string) => {
+            approval.dismissAsyncQuestionReceipt(tid, id);
+            if (activeConnected) {
+              void conversation.reloadThread(tid).catch(() => {});
+              void sidebar.loadSidebar({ fresh: true }).catch(() => {});
+            }
+          }),
           onSubmitElicitation: withThread((tid, payload) => {
+            if (mainThreadReadOnly || !mainCanApprove) return;
             const raw = elicitations.find(e => e.id === payload.requestId);
             if (payload.action === "accept" && raw) {
               notifyDockOutcome(approval.submitElicitationForm(OWNER, tid, raw, payload.content ?? {}));
@@ -1593,11 +6933,23 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             notifyDockOutcome(cancelOrDecline(tid, payload.requestId, payload.action, raw?.method));
           }),
           ...draft,
+          goalMode: Boolean(draft.goalMode),
+          goalDisabledReason,
           composerText: draft.text,
-          onComposerTextChange: text => updateDraft(p => ({ ...p, text })),
+          onComposerTextChange: text => {
+            updateDraft(p => ({ ...p, text }));
+            // 输入时提前启动 Claude CLI：用户要求缩短首条消息的等待（CLI 冷启动实测 6–29 秒，带 MCP 服务时更久）。（LP-0547 按 6072e9be6 恢复）
+            composer.warmSessionOnInput({
+              threadId: creating ? null : selectedThreadId,
+              backend: activeBackend,
+              text,
+              creating,
+              capabilities: authState.capabilities,
+            });
+          },
           // 同步 ProseMirror 完整文档快照（含 text/skills/fileMentions/inlineQuotes/hasGoal/scheduledAtMs 及 _offset/_order），
           // 修复退格删除行内引用/芯片后 React 草稿残留导致后续引用或输入时旧胶囊复活（2026-12-18 补充 Bug 2）。
-          onEditorSnapshotSync: snapshot =>
+          onEditorSnapshotSync: snapshot => {
             updateDraft(p => ({
               ...p,
               text: snapshot.text,
@@ -1606,13 +6958,22 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
               inlineQuotes: snapshot.inlineQuotes,
               goalMode: snapshot.hasGoal,
               scheduledAtMs: snapshot.scheduledAtMs,
-            })),
+            }));
+            composer.warmSessionOnInput({
+              threadId: creating ? null : selectedThreadId,
+              backend: activeBackend,
+              text: snapshot.text,
+              creating,
+              capabilities: authState.capabilities,
+            });
+          },
           composerEditorHandleRef,
           onRemoveFileMention: path => updateDraft(p => ({ ...p, fileMentions: p.fileMentions.filter(i => i.path !== path) })),
           onRemoveSkill: t => updateDraft(p => ({ ...p, skills: p.skills.filter(i => i.name !== t.name || i.path !== t.path) })),
           onRemoveInlineQuote: id => updateDraft(p => ({ ...p, inlineQuotes: p.inlineQuotes.filter(i => i.id !== id) })),
           onRemoveQuote: id => updateDraft(p => ({ ...p, quotes: p.quotes.filter(i => i.id !== id) })),
-          onClearAllQuotes: () => updateDraft(p => ({ ...p, quotes: [], inlineQuotes: [] })),
+          // 按 6072e9be6 恢复（LP-0120）：旧位置 scripts/quote-references.test.mjs:855 & product-behavior.md:842；仅清空顶部引用栏，绝不误删上传附件与正文行内短引用（inlineQuotes）。
+          onClearAllQuotes: () => updateDraft(clearTopQuotesOnlyFromDraft),
           onRemoveAttachment: id => updateDraft(p => ({ ...p, attachments: p.attachments.filter(i => i.id !== id) })),
           onAddAttachments: (next, notice) => {
             updateDraft(p => ({ ...p, attachments: [...p.attachments, ...next] }));
@@ -1639,6 +7000,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           // UI-011：三个实例共用当前会话的单次上下文，压缩后的未知值和显式 0 均须立即反映到圆环。
           contextWindowInfo: creating ? null : ((threadSlice?.thread?.tokenUsage as ContextWindowUsageInput | null | undefined) ?? null),
           composerMetrics: aux.composerMetrics,
+          // 按 6072e9be6 恢复（LP-0497）：透传活跃轮次实时耗时，驱动 Token 弹窗「本轮耗时」持续刷新。
+          activeTurnDurationMs: aux.activeTurnDurationMs,
           quotaSummary: aux.quotaSummary,
           onQuotaRefresh: aux.onQuotaRefresh,
           sessionPermissionsSupported,
@@ -1649,12 +7012,49 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             if (opts?.isDir) void reader.openFilesTab(targetId, { path });
             else void reader.openFileTab(targetId, path);
           },
-          onRetryMedia: () => {
-            if (selectedThreadId)
-              void conversation
-                .selectAndLoadThread(selectedThreadId, { backend: activeBackend, instanceId: activeInstanceId, replaceHistory: true })
-                .catch(() => {});
+          // 按 6072e9be6 恢复（LP-0266 / LP-0622）：按所属轮次精准重读并校验 threadId/selectionEpoch/authEpoch/deviceId，并透传 mediaReadVersion 触发版本推进自动重载。
+          ...({ mediaReadVersion: mainMediaReadVersion } as Record<string, unknown>),
+          retryOwnerKey: buildMediaRetryOwnerKey({
+            authenticated: authState.authenticated,
+            authEpoch: authState.authEpoch,
+            deviceId: authState.deviceId,
+            selectionEpoch: conversation.getPaneIdentity().bindingEpoch,
+            threadId: creating ? null : selectedThreadId,
+          }),
+          onRetryMedia: async (asset, item) => {
+            const targetThreadId = creating ? null : selectedThreadId;
+            if (!targetThreadId || !item?.turnId || !item?.id) return null;
+            const source = (asset as { readonly source?: string }).source || asset.url;
+            if (!source) return null;
+            return conversation.refreshTurnMediaAsset({
+              threadId: targetThreadId,
+              turnId: item.turnId,
+              itemId: item.id,
+              source,
+              expectedSelectionEpoch: conversation.getPaneIdentity().bindingEpoch,
+              expectedAuthEpoch: authState.authEpoch,
+              expectedDeviceId: authState.deviceId || null,
+            });
           },
+          // 按 6072e9be6 恢复（LP-0082）：实时消费共享发送快捷键与执行中发送方式，透传至主输入区与行内消息编辑框。
+          ...(() => {
+            const prefs = resolveMainSendPreferences({
+              sharedSettingsSnap,
+              currentScope: sharedSettingsScopeKey,
+              capabilities: authState.capabilities,
+              backend: activeBackend,
+              thread: (threadRec as Readonly<Record<string, unknown>> | null) ?? null,
+              creating,
+              isRunning,
+              compacting: compactionInProgress,
+              hasPendingRequests: hasPendingDockRequests,
+            });
+            return {
+              sendShortcut: prefs.sendShortcut,
+              sendMode: prefs.sendMode,
+              canSteerOnSend: prefs.canSteerOnSend,
+            };
+          })(),
           models: modelState.list,
           selectedModelId: modelState.selectedId,
           onModelChange: selectedId => {
@@ -1672,23 +7072,112 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           allowBypassPermission: aux.allowBypassPermission,
           permissionPendingMode: aux.permissionPendingMode,
           permissionEffectiveMode: aux.permissionEffectiveMode,
+          // 按 6072e9be6 恢复（LP-0171 尾项）：透传权限待生效原因、目录错误与打开权限菜单显式重读回调
+          permissionPendingReason: aux.permissionPendingReason,
+          permissionCatalogError: aux.permissionCatalogError,
+          onPermissionOpenIntent: aux.onPermissionOpenIntent,
           onPermissionModeChange: aux.onPermissionModeChange,
+          // 按 6072e9be6 恢复（LP-0181）：透传当前在线匹配会话的实时后台任务状态以驱动编辑框发光描边与全提示前缀
+          hasBackgroundTasks: mainHasBackgroundTasks,
+          // 按 6072e9be6 恢复（LP-0138 尾项）：透传 Claude 目标暂停/未完成/异常结束折叠横幅模型
+          claudeGoalNotice,
+          instanceDisabled: activeInstanceDisabled,
           onSubmitPrompt: payload => void handleSubmitPrompt(payload),
-          onStopRun: withThread(tid => composer.stopGeneration(OWNER, tid)),
+          onStopRun: withThread(tid =>
+            composer.stopGeneration(OWNER, tid, {
+              backend: activeBackend,
+              connected: activeConnected,
+              readOnly: mainThreadReadOnly,
+              deleting: selectedThreadDeleting,
+              editingMessage: Boolean(inlineOp.editId),
+              editingQueued: aux.editingQueued,
+              bindingEpoch: conversation.getPaneIdentity().bindingEpoch,
+              getBindingEpoch: () => conversation.getPaneIdentity().bindingEpoch,
+              getCurrentThreadId: () => workspaceStores.session.getState().selectedThreadId,
+              reloadThread: id => conversation.reloadThread(id),
+              onNotice: showNotice,
+            }),
+          ),
           createPromptEditor: hostDeps.createPromptEditor,
           creating,
           projects: sidebarData.projects,
           selectedProjectId,
-          onProjectChange: setSelectedProjectId,
+          onProjectChange: nextProjectId => {
+            const plan = planNewChatProjectSwitch({ creating, currentProjectId: selectedProjectId, nextProjectId });
+            if (!plan.shouldSwitch) return;
+            // 用户要求对齐 Codex App（方案 B）：新建会话全局单一草稿 `$new`，切项目时不切草稿槽位、不清空正文、图片、附件、`@file` 与工作区引用；（LP-0503 按 6072e9be6 恢复）
+            if (authState.authenticated) void composer.saveDraft(null, draftRef.current).catch(() => {});
+            if (plan.dismissQuoteOverlays && typeof Event === "function") {
+              handleOverlayEscape(new Event("elves-native-back", { cancelable: true }), { kinds: ["quote-preview", "quote-toolbar"] });
+            }
+            runNewChatTargetSwitch({
+              bumpBinding: () => {
+                const nextEpoch = selectionMetaRef.current.epoch + 1;
+                selectionMetaRef.current = { epoch: nextEpoch, token: `sel-${nextEpoch}` };
+              },
+              syncReceiptSelection: () => {
+                syncReceiptSelection();
+              },
+              clearCreationDefaults: bumpDefaultsCatalogVersion,
+              applyTarget: () => {
+                setSelectedProjectId(plan.nextProjectId);
+                syncProtocolCreationTarget({ projectId: plan.nextProjectId, backend: activeBackend, instanceId: activeInstanceId });
+              },
+            });
+            if (plan.refreshFileMentions && typeof window !== "undefined" && typeof CustomEvent === "function") {
+              window.dispatchEvent(new CustomEvent("elves:refresh-file-mentions", { detail: { projectId: plan.nextProjectId } }));
+            }
+          },
           instances: enabledInstances,
           selectedInstanceId: activeInstanceId,
           onInstanceChange: nextInstanceId => {
-            const nextBackend = enabledInstances.find(item => item.id === nextInstanceId)?.backend ?? "codex";
-            setSelectedInstanceId(nextInstanceId);
-            // N-06：跨后端切换实例共用 $new 单草稿，保留正文/附件/引用，清理异构后端 Skill 与原实例专属目标/定时字段
-            if (creating && nextBackend !== activeBackend) {
-              updateDraft(prev => ({ ...prev, skills: [], goalMode: false, scheduledAtMs: null }));
+            const plan = planNewChatInstanceSwitch({
+              creating,
+              currentInstanceId: activeInstanceId,
+              currentBackend: activeBackend,
+              nextInstanceId,
+              instances: enabledInstances,
+            });
+            if (!plan.shouldSwitch || !plan.target) return;
+            const targetInstance = plan.target;
+            // 用户要求对齐 Codex App（方案 B）：新建会话共用单一草稿 `$new`，切换实例时保留正文、图片/外部文件附件、`@file` 文件提及与工作区引用，（LP-0503 按 6072e9be6 恢复）
+            if (authState.authenticated) void composer.saveDraft(null, draftRef.current).catch(() => {});
+            if (plan.closeOverlays) {
+              workspaceStores.closeTopReactOverlay("instance-switch");
+              if (typeof Event === "function") {
+                handleOverlayEscape(new Event("elves-native-back", { cancelable: true }), { kinds: ["quote-preview", "quote-toolbar"] });
+              }
             }
+            runNewChatTargetSwitch({
+              bumpBinding: () => {
+                const nextEpoch = selectionMetaRef.current.epoch + 1;
+                selectionMetaRef.current = { epoch: nextEpoch, token: `sel-${nextEpoch}` };
+              },
+              syncReceiptSelection: () => {
+                syncReceiptSelection();
+              },
+              clearCreationDefaults: bumpDefaultsCatalogVersion,
+              applyTarget: () => {
+                setSelectedInstanceId(targetInstance.id);
+                syncProtocolCreationTarget({ projectId: selectedProjectId, backend: targetInstance.backend, instanceId: targetInstance.id });
+                // 按 6072e9be6 恢复（LP-0085 C2-0016/C2-0017）：旧位置 assets/harness/features/composer/model-catalog.js:55-105；
+                // 切实例时同步命中热缓存或登记在途 promise，确保首帧渲染前 PromptComposer 已感知加载态、不闪“模型信息暂不可用”。
+                if (authState.authenticated) {
+                  composer.catalog.syncBackendModels({
+                    backend: targetInstance.backend,
+                    instanceId: targetInstance.id,
+                    projectId: selectedProjectId || undefined,
+                    creating: true,
+                  });
+                }
+              },
+            });
+            if (plan.resetPermissionAndFast) resetNewChatDraftAux();
+            if (plan.resetModelChoice) setCreationResetToken(v => v + 1);
+            updateDraft(prev => ({
+              ...prev,
+              ...buildNewChatInstanceSwitchDraftPatch(prev, { previousBackend: activeBackend, nextBackend: targetInstance.backend }),
+            }));
           },
           externalWriter: threadSlice?.externalWriter === true,
           externalWriterDescription: externalOwnership.description,
@@ -1698,50 +7187,264 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           externalWriterReleasing: externalOwnership.releasing,
           onRetryExternalWriter: externalOwnership.onRetry,
           onReleaseExternalWriter: externalOwnership.onRelease,
-          pendingReceipts,
-          onCheckPendingReceipt: r => void composer.pollPendingReceipt(OWNER, r.id, { threadId: selectedThreadId }),
-          onGiveUpPendingReceipt: () => void composer.abandonPendingReceipt(OWNER),
+          pendingReceipts: combinedPendingReceipts,
+          onCheckPendingReceipt: r => {
+            if (!activeConnected) return;
+            void composer.pollPendingReceipt(OWNER, r.id, { threadId: selectedThreadId });
+          },
+          onManualConfirmPendingReceipt: r => {
+            const pendingEntry = mainTargetPending;
+            if (r.useGoalManualResolve && pendingEntry) {
+              // 按 6072e9be6 恢复（LP-0519）：主会话 fullGoalControls 目标提交待确认回执走 manuallyResolveGoalComposer。
+              void controllers.manuallyResolveGoalComposer({
+                ...pendingEntry,
+                id: pendingEntry.receiptId || pendingEntry.clientMessageId,
+                deviceId: pendingEntry.deviceId ?? authState.deviceId,
+                payload: {
+                  threadId: pendingEntry.threadId ?? undefined,
+                  projectId: pendingEntry.projectId ?? undefined,
+                  backend: pendingEntry.backend ?? activeBackend,
+                  instanceId: pendingEntry.instanceId ?? activeInstanceId,
+                  goalMode: true,
+                },
+              });
+              return;
+            }
+            // 按 6072e9be6 恢复（LP-0520）：非 Claude/AGY 不可用/未知/404 回执弹二次确认框并在代次未变时清回执、在线重刷队列/会话。
+            void composer.manualConfirmPendingReceipt(OWNER, {
+              expectedReceiptId: r.id,
+              isOnline: () => activeConnected,
+              getCurrentThreadId: () => workspaceStores.session.getState().selectedThreadId,
+            });
+          },
+          onGiveUpPendingReceipt: r => {
+            // 按 6072e9be6 恢复（LP-0520 / LP-0521）：Claude/AGY 满 180 秒二次确认「放弃并恢复输入」，先恢复原输入草稿再清回执，失败保留回执并还原编辑态。
+            void composer.giveUpPendingReceipt(OWNER, {
+              expectedReceiptId: r.id,
+              allowEdit: true,
+              editingThreadId: inlineOpRef.current.editThreadId,
+              onClearEditingMessage: () => {
+                const prev = inlineOpRef.current;
+                setInlineOp(p => ({ ...IDLE_INLINE_EDIT_FIELDS, retryId: p.retryId }));
+                return prev;
+              },
+              onRestoreEditingMessage: prev => {
+                if (prev && typeof prev === "object") setInlineOp(prev as InlineOpState);
+              },
+              onAfterEditCleared: () => setInlineErrorRevision(v => v + 1),
+            });
+          },
           workspaceFiles: fileSearch.list,
           loadingWorkspaceFiles: fileSearch.loading,
           onSearchWorkspaceFiles: query => {
             const target = creating ? (selectedProjectId ? { projectId: selectedProjectId } : null) : selectedThreadId ? { threadId: selectedThreadId } : null;
-            if (!target) return;
-            setFileSearch(prev => ({ ...prev, loading: true }));
-            void composer.searchFileMentions(target, query).then(
-              items => setFileSearch({ list: items.map(f => ({ path: f.path, name: f.name, isDir: f.isDir })), loading: false }),
-              () => setFileSearch(prev => ({ ...prev, loading: false })),
-            );
+            // 按 6072e9be6 恢复（LP-0530 / LP-0535）：旧位置 assets/harness/features/composer/session-menu-controller.js:1478-1763；
+            // 经统一搜索控制器接管离线错误态、本地空查询兜底、80/100ms 防抖、AbortController 中止与 workspaceMentionSearch 能力降级。
+            fileMentionSearchRef.current?.search(target, query);
           },
-          onCopyMessageText: copyText,
+          // 按 6072e9be6 恢复（LP-0193）：向 ConversationPane 完整透传运行态与会话能力供 describeMessageObject 单源裁决。
+          busy: mainTargetBusy,
+          stopping: isStoppingRun,
+          hasPendingReceipt: hasActivePendingReceipt,
+          threadCapabilities: threadCapsRec ?? null,
+          forkHistorySupported: threadCapsRec?.forkHistory !== false,
+          onCopyMessageText: handleCopyMessageText,
           onCopyCode: copyText,
-          onEditAndResend: item => setInlineOp(prev => ({ ...prev, editId: item.id })),
+          onEditAndResend: item => {
+            const extracted = extractEditableQuotesFromMessage(item);
+            editDraftRef.current = { text: extracted.promptText, quotes: extracted.topQuotes };
+            setInlineOp(prev => ({
+              ...IDLE_INLINE_EDIT_FIELDS,
+              retryId: prev.retryId,
+              editId: item.id,
+              editTurnId: item.turnId ?? null,
+              editThreadId: selectedThreadId,
+              editHistoryHead: readNonEmptyString(threadRec?.editHistoryHead) ?? null,
+              editOriginalText: extracted.promptText,
+              editOriginalQuotes: extracted.topQuotes,
+            }));
+          },
           editingMessageId: inlineOp.editId,
-          editingSubmitting: inlineOp.editBusy,
-          onCancelMessageEdit: () => setInlineOp(prev => ({ ...prev, editId: null })),
-          onSaveMessageEdit: async ({ item, text, quotes }) => {
-            if (!selectedThreadId || !item.turnId) return;
-            setInlineOp(prev => ({ ...prev, editBusy: true }));
-            try {
-              const out = await conversation.submitMessageEdit({ threadId: selectedThreadId, turnId: item.turnId, messageId: item.id, prompt: text, quotes });
-              if (out.status === "completed") setInlineOp(prev => ({ ...prev, editId: null }));
-              else if (out.error) showNotice(out.error, true);
-            } finally {
-              setInlineOp(prev => ({ ...prev, editBusy: false }));
-            }
+          editingSubmitting,
+          threadModelId: threadSlice?.thread?.model ?? null,
+          threadReasoningEffort: threadSlice?.thread?.reasoningEffort ?? null,
+          editingCapabilities,
+          editingLocked,
+          editingPending,
+          editingUnavailable,
+          editingError: inlineOp.editError,
+          editingProgressStage: inlineOp.editProgressStage,
+          editingOnboarding: inlineOp.editOnboarding,
+          onClearEditingError: () => setInlineOp(prev => (prev.editError ? { ...prev, editError: null } : prev)),
+          onLaunchEditingOnboardingTerminal: handleLaunchEditingOnboardingTerminal,
+          onCopyEditingOnboardingCommand: handleCopyEditingOnboardingCommand,
+          onCancelMessageEdit: () => {
+            if (editingLocked) return;
+            setInlineOp(prev => ({ ...IDLE_INLINE_EDIT_FIELDS, retryId: prev.retryId }));
+          },
+          onSaveMessageEdit: async ({ item, text, quotes, inlineQuotes }) => {
+            const targetThreadId = selectedThreadId;
+            const startEpoch = selectionMetaRef.current.epoch;
+            const startBindingEpoch = conversation.getPaneIdentity().bindingEpoch;
+            const startScope = authState.authScope;
+            const itemRec = item as unknown as {
+              readonly content?: readonly unknown[];
+              readonly media?: readonly unknown[];
+              readonly fileAttachments?: readonly unknown[];
+              readonly remoteImages?: readonly unknown[];
+              readonly remoteVideos?: readonly unknown[];
+            };
+            const preservedContent = Array.isArray(itemRec.content)
+              ? itemRec.content.filter(part => part && typeof part === "object" && (part as Record<string, unknown>).type !== "text")
+              : [];
+            const originalAttachments: MessageEditOriginalAttachments | null =
+              preservedContent.length > 0 ||
+              (itemRec.fileAttachments?.length ?? 0) > 0 ||
+              ((itemRec.remoteImages ?? itemRec.media)?.length ?? 0) > 0 ||
+              (itemRec.remoteVideos?.length ?? 0) > 0
+                ? {
+                    ...(preservedContent.length > 0 ? { content: preservedContent } : {}),
+                    ...(itemRec.fileAttachments?.length ? { fileAttachments: itemRec.fileAttachments } : {}),
+                    ...((itemRec.remoteImages ?? itemRec.media)?.length ? { remoteImages: itemRec.remoteImages ?? itemRec.media } : {}),
+                    ...(itemRec.remoteVideos?.length ? { remoteVideos: itemRec.remoteVideos } : {}),
+                  }
+                : null;
+            await executeMainMessageEditSubmit({
+              validationInput: {
+                threadId: targetThreadId,
+                selectedThreadId,
+                turnId: item.turnId,
+                messageId: item.id,
+                backend: activeBackend,
+                text,
+                originalText: inlineOpRef.current.editOriginalText,
+                quotes,
+                inlineQuotes,
+                preservedAttachments: {
+                  fileAttachments: itemRec.fileAttachments,
+                  remoteImages: itemRec.remoteImages ?? itemRec.media,
+                  remoteVideos: itemRec.remoteVideos,
+                },
+                busy: mainTargetBusy,
+                stopping: isStoppingRun,
+                hasPending: hasActivePendingReceipt,
+                submitting: editingSubmitting,
+                onboardingLaunching: inlineOpRef.current.editOnboarding?.launching === true,
+                readOnly: mainThreadReadOnly,
+                sentMessageEditAllowed,
+                connected: activeConnected,
+                compactionLocked,
+                isActiveThread: isRunning,
+                stale: editTargetStale,
+                messageEditHistory: editingCapabilities.messageEditHistory === true,
+                quotedReferencesSupported: authState.capabilities.quotedReferences === true,
+                messageEditModelSettingsSupported: editingCapabilities.messageEditModelSettings === true,
+                selectedModelId: modelState.selectedId,
+                reasoningEffort: modelState.effort,
+                threadModelId: threadSlice?.thread?.model ?? null,
+                threadReasoningEffort: threadSlice?.thread?.reasoningEffort ?? null,
+              },
+              historyHead: inlineOpRef.current.editHistoryHead,
+              submitMessageEdit: payload =>
+                conversation.submitMessageEdit({
+                  ...payload,
+                  ...(originalAttachments ? { originalAttachments } : {}),
+                  expectedSelectionEpoch: startBindingEpoch,
+                  isConnected: () => activeConnected,
+                  isStopping: () => isStoppingRun,
+                  isEditAllowed: () => sentMessageEditAllowed,
+                }),
+              clearUnread: tid =>
+                clearLocalThreadUnreadAfterSend(tid, {
+                  scope: startScope || undefined,
+                  sidebarStore: workspaceStores.sidebar,
+                  sessionStore: workspaceStores.session,
+                  liveStore: workspaceStores.threadLive,
+                }),
+              reloadThread: tid => conversation.reloadThread(tid),
+              forceSelectThread: tid => conversation.selectAndLoadThread(tid, { backend: activeBackend, instanceId: activeInstanceId, replaceHistory: true }),
+              loadSidebar: () => sidebar.loadSidebar({ fresh: true }),
+              isStillSameSelection: () => selectionMetaRef.current.epoch === startEpoch && activeComposerTargetRef.current.threadId === targetThreadId,
+              isStillSameScope: () => authScopeRef.current === startScope && workspaceStores.session.getState().selectedThreadId === targetThreadId,
+              isStillEditingThis: () => inlineOpRef.current.editId === item.id && inlineOpRef.current.editThreadId === targetThreadId,
+              getCurrentDraft: () => draftRef.current,
+              applyRestoredDraft: restored => {
+                updateDraft(() => restored);
+                if (targetThreadId) void composer.saveDraft(targetThreadId, restored).catch(() => {});
+              },
+              // 按 6072e9be6 恢复（LP-0093 C2-0191）：历史已回退发送失败回填主输入区后聚焦 #prompt 编辑器。
+              focusPromptEditor: () => {
+                composerEditorHandleRef.current?.focus?.();
+              },
+              onStartSubmitting: () => setInlineOp(prev => ({ ...prev, editBusy: true, editError: null, editOnboarding: null, editProgressStage: "" })),
+              onClearEdit: () => setInlineOp(prev => ({ ...IDLE_INLINE_EDIT_FIELDS, retryId: prev.retryId })),
+              onEditError: message => setInlineOp(prev => ({ ...prev, editError: message, editOnboarding: null })),
+              onEditOnboarding: onboarding => setInlineOp(prev => ({ ...prev, editError: null, editOnboarding: onboarding })),
+              onNotice: showNotice,
+              onFinishSubmitting: () => setInlineOp(prev => ({ ...prev, editBusy: false, editProgressStage: "" })),
+            });
           },
           onForkTurn: async turnId => {
             if (!selectedThreadId) return;
-            const out = await conversation.forkThreadAtTurn(selectedThreadId, turnId);
-            if (out.status === "created" && out.threadId) {
-              setCreating(false);
-              void conversation.selectAndLoadThread(out.threadId);
-              void sidebar.loadSidebar({ fresh: true });
-            } else if (out.error) showNotice(out.error, true);
+            const sourceThreadId = selectedThreadId;
+            const originScope = authState.authScope;
+            const originSelectionToken = selectionMetaRef.current.token;
+            const out = await conversation.forkThreadAtTurn(sourceThreadId, turnId);
+            // 按 6072e9be6 恢复（LP-0558）：旧位置 assets/harness/features/conversation/fork.js:52-84
+            await applyForkTurnOutcome({
+              sourceThreadId,
+              originScope,
+              originSelectionToken,
+              outcome: out,
+              getCurrentState: () => ({
+                selectedThreadId: workspaceStores.session.getState().selectedThreadId,
+                creating: mainPaneLiveRef.current.creating,
+                selectionToken: selectionMetaRef.current.token,
+                authScope: activeComposerTargetRef.current.authScope,
+              }),
+              loadSidebar: () => sidebar.loadSidebar({ fresh: true }),
+              selectForkedThread: async forkedId => {
+                setCreating(false);
+                await conversation.selectAndLoadThread(forkedId);
+              },
+              focusPromptEditor: () => {
+                composerEditorHandleRef.current?.focus?.();
+              },
+              showNotice,
+            });
           },
           onRetryTurnError: async item => {
-            if (!selectedThreadId || !item.turnId) return;
+            if (!selectedThreadId || !item.turnId || item.errorPayload?.canRetry !== true) return;
+            const retryThreadId = selectedThreadId;
             setInlineOp(prev => ({ ...prev, retryId: item.id }));
-            await composer.retryFailedTurn(selectedThreadId, item.turnId).finally(() => setInlineOp(prev => ({ ...prev, retryId: null })));
+            try {
+              const ok = await composer.retryFailedTurn(retryThreadId, item.turnId, {
+                ownerKey: OWNER,
+                online: activeConnected,
+                instanceReady: activeInstanceReady,
+                readOnly: authState.readOnly,
+                deletionLocked: selectedThreadDeleting,
+                fastSaving: aux.fastMode?.loading === true,
+                compactionLocked,
+                activeThread: isRunning,
+                bindingEpoch: selectionMetaRef.current.epoch,
+                getBindingEpoch: () => selectionMetaRef.current.epoch,
+                getCurrentThreadId: () => workspaceStores.session.getState().selectedThreadId,
+                reloadThread: tid => conversation.reloadThread(tid),
+                onNotice: showNotice,
+                onClearInlineError: () => setInlineErrorRevision(v => v + 1),
+              });
+              if (ok) {
+                clearLocalThreadUnreadAfterSend(retryThreadId, {
+                  scope: authState.authScope || undefined,
+                  sidebarStore: workspaceStores.sidebar,
+                  sessionStore: workspaceStores.session,
+                  liveStore: workspaceStores.threadLive,
+                });
+              }
+            } finally {
+              setInlineOp(prev => ({ ...prev, retryId: null }));
+            }
           },
           onHydrateToolOutput: withThread((tid, itemId: string) => {
             const direct = transcriptItems.find(it => it.id === itemId);
@@ -1759,33 +7462,176 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
               }
             }
           }),
+          historyLoading: !creating && Boolean(selectedThreadId) && transcriptItems.length === 0 && loadingThreadId === selectedThreadId,
+          // 按 6072e9be6 恢复（LP-0561）：已有消息时同样透传 historyError 与 historyErrorCode，供正文顶部渲染重试条并区分同步中状态。
           historyError:
-            !creating && selectedThreadId && threadLoadError?.threadId === selectedThreadId && transcriptItems.length === 0 ? threadLoadError.message : null,
+            !creating && selectedThreadId
+              ? threadLoadError?.threadId === selectedThreadId
+                ? threadLoadError.message
+                : (readNonEmptyString(threadSlice?.historyError) ?? null)
+              : null,
+          historyErrorCode:
+            !creating && selectedThreadId
+              ? threadLoadError?.threadId === selectedThreadId
+                ? (threadLoadError.errorCode ?? null)
+                : (readNonEmptyString(threadSlice?.historyErrorCode) ?? null)
+              : null,
+          // 按 6072e9be6 恢复（LP-0561）：旧位置 assets/harness/features/conversation/history-view.js:398-413，分支来源横幅与安全跳转。
+          forkedFrom: !creating ? resolveForkSourceInfo(threadRec, selectedSidebarSummary as Readonly<Record<string, unknown>> | null, selectedThreadId) : null,
+          onSelectForkSource: originThreadId => {
+            const expectedScope = authState.authScope;
+            const expectedSourceId = selectedThreadId;
+            if (!originThreadId || !expectedSourceId) return;
+            if (authState.authScope !== expectedScope || workspaceStores.session.getState().selectedThreadId !== expectedSourceId) return;
+            const originSummary =
+              sidebarData.recent.find(t => t.id === originThreadId) ??
+              sidebarData.pinned.find(t => t.id === originThreadId) ??
+              sidebarData.groups.flatMap(g => g.threads ?? []).find(t => t.id === originThreadId);
+            void switchSessionView({
+              thread: originSummary ?? {
+                id: originThreadId,
+                title:
+                  resolveForkSourceInfo(threadRec, selectedSidebarSummary as Readonly<Record<string, unknown>> | null, selectedThreadId)?.title || "原会话",
+                backend: activeBackend,
+                instanceId: activeInstanceId,
+              },
+            });
+          },
           onRetryHistory: () => {
             if (!selectedThreadId) return;
             setThreadLoadError(null);
+            setLoadingThreadId(selectedThreadId);
             void conversation
               .selectAndLoadThread(selectedThreadId, { backend: activeBackend, instanceId: activeInstanceId, replaceHistory: true })
               .catch(err => {
-                setThreadLoadError({ threadId: selectedThreadId, message: err instanceof Error ? err.message : "加载会话失败" });
+                const errorCode = isSessionStoreSyncingError(err) ? SESSION_STORE_SYNCING_ERROR_CODE : null;
+                setThreadLoadError({ threadId: selectedThreadId, message: err instanceof Error ? err.message : "加载会话失败", errorCode });
+              })
+              .finally(() => {
+                setLoadingThreadId(prev => (prev === selectedThreadId ? null : prev));
               });
           },
           retryingTurnErrorId: inlineOp.retryId,
           onOpenFileLink: (path, line) => hasReaderTarget && activeScopeKey && void reader.openFileTab(readerIdentity, path, { line }),
+          // 按 6072e9be6 恢复（LP-0653）：透传变更链接与引用定位降级通知回调。
+          onOpenChangeLink: (path, options) =>
+            openWorkspaceQuoteChangeLink({
+              hasReaderTarget,
+              activeScopeKey,
+              reader,
+              readerIdentity,
+              isMobile: effectiveIsMobile,
+              path,
+              options,
+            }),
+          onQuoteNotice: showNotice,
+          // 按 6072e9be6 恢复（LP-0129 / LP-0603 / LP-0386 / LP-0449）：接入会话目标状态条、跨会话隔离操作、恢复行（查回执/重新读取/人工解锁）与独立编辑弹窗。
+          activeGoal,
+          goalRecovery: activeGoalRecovery,
+          onEditGoal: () => {
+            if (!creating && selectedThreadId) beginGoalEdit(selectedThreadId, rawThreadGoal, goalDeps);
+          },
+          onPauseGoal: () => {
+            const st = (rawThreadGoal as { readonly status?: string } | null | undefined)?.status;
+            if (!creating && selectedThreadId && (st === "active" || st === "paused" || st === "blocked")) {
+              void changeGoalState("pause", selectedThreadId, rawThreadGoal, goalDeps);
+            }
+          },
+          onResumeGoal: () => {
+            const st = (rawThreadGoal as { readonly status?: string } | null | undefined)?.status;
+            if (!creating && selectedThreadId && (st === "active" || st === "paused" || st === "blocked")) {
+              void changeGoalState("resume", selectedThreadId, rawThreadGoal, goalDeps);
+            }
+          },
+          onCancelGoal: () => {
+            if (!creating && selectedThreadId) void changeGoalState("delete", selectedThreadId, rawThreadGoal, goalDeps);
+          },
+          onCheckGoalReceipt: () => {
+            if (creating || !selectedThreadId) return;
+            if (activeGoalPendingRecord) {
+              void resolveGoalEditReceipt(selectedThreadId, goalDeps).then(() => bumpGoalUiRevision());
+              return;
+            }
+            const composerRec = goalComposerRecoveries.get(selectedThreadId) as { readonly id?: string } | undefined;
+            if (composerRec?.id) {
+              void composer.pollPendingReceipt(OWNER, composerRec.id, { threadId: selectedThreadId }).finally(() => bumpGoalUiRevision());
+            }
+          },
+          onReloadGoal: () => {
+            if (creating || !selectedThreadId) return;
+            void conversation.reloadThread(selectedThreadId).finally(() => bumpGoalUiRevision());
+          },
+          onManualUnlockGoal: () => {
+            if (creating || !selectedThreadId) return;
+            if (activeGoalPendingRecord) {
+              void confirmUnlockGoalEditPending(selectedThreadId, { onUnlocked: () => bumpGoalUiRevision() });
+              return;
+            }
+            if (goalComposerRecoveries.has(selectedThreadId)) {
+              void requestProtocolConfirm("解除目标操作锁定", "请确认已在桌面核对目标状态，再解除本地待确认记录。", "解除锁定", true, "goal").then(ok => {
+                if (!ok) return;
+                goalComposerRecoveries.delete(selectedThreadId);
+                persistGoalComposerRecoveries(false, { onNotice: showNotice });
+                bumpGoalUiRevision();
+              });
+            }
+          },
+          // 按 6072e9be6 恢复（LP-0306 / LP-0280 / LP-0584 / LP-0585 / LP-0587）：透传远端 /api/read/turnIndex 轻目录、留白可用态回调、加载禁态、跳转与 Toast 通知。
+          navRemoteEntries,
+          onNavGutterEligibleChange: setNavGutterEligible,
+          navSyncErrorMessage,
+          navSyncLoading,
+          onNavRetrySync: handleNavRetrySync,
+          onJumpToRemoteTurn: handleJumpToRemoteTurn,
+          onNavNotice: showNotice,
           onOpenBrowser: path => localFileMenu.openBrowser(path),
           getFileMenuOptions: localFileMenu.getFileMenuOptions,
           prefetchFileContextMenu: localFileMenu.prefetchFileContextMenu,
-          onOpenDiff: path => hasReaderTarget && activeScopeKey && void reader.openDiffTab(readerIdentity, { path, section: "unstaged" }),
-          // 按 v0.1.3 基线还原（UIP-0129）：向主会话正文透传子智能体只读详情打开回调（桌面右侧标签与手机整页共用）。
-          onOpenSubagent: !creating && Boolean(selectedThreadId) ? handleOpenSubagentById : undefined,
+          // 按 6072e9be6 恢复（LP-0303）：向主会话正文透传 workspacePathsExist 批量探活与待确认隐式文件引用原位升级回调。
+          ...buildImplicitFileRefProps({
+            workspacePathsExistSupported: authState.capabilities.workspacePathsExist === true,
+            canVerifyPaths: localFileMenu.canVerifyPaths(),
+            creating,
+            selectedThreadId,
+            authEpoch: readerAuthEpoch,
+            scopeKey: activeScopeKey,
+            workspaceCwd: readNonEmptyString(activeThreadMeta?.cwd) ?? sidebarData.projects.find(p => p.id === selectedProjectId)?.path ?? "",
+            peekPathExists: localFileMenu.peekPathExists,
+            probePaths: localFileMenu.probePaths,
+          }),
+          // 按 v0.1.3 基线还原（UIP-0129）与 6072e9be6 恢复（LP-0181）：仅在当前会话子智能体能力启用时向主会话正文透传子智能体打开回调。
+          onOpenSubagent: mainSubagentsEnabled ? handleOpenSubagentById : undefined,
           // 按 v0.1.3 基线还原（UIP-0196）：向 ConversationPane / PromptComposer / ComposerAddMenuButton 透传压缩状态与触发回调（桌面与手机共用）。
           compacting: compactionLocked,
           compactionState,
+          // 按 6072e9be6 恢复（LP-0549）：旧位置 assets/harness/features/conversation/compaction.js:180-239；
+          // 补齐 onReloadCompaction 及 online/canReload/isClaude/nativeCommands 透传，避免“重新读取”按钮缺失或离线/Claude 抑制失效。
+          compactionOnline: activeConnected,
+          compactionCanReload: Boolean(!creating && selectedThreadId),
+          compactionIsClaude: activeBackend === "claude",
+          compactionNativeCommands: Array.isArray(threadRec?.nativeCommands)
+            ? (threadRec.nativeCommands as readonly { readonly name?: string; readonly state?: string }[])
+            : null,
           canCompact,
           compactionDisabled,
           onTriggerCompaction: handleTriggerCompaction,
           onCheckCompactionReceipt: withThread(tid => conversation.checkCompactionReceipt(tid)),
-          onManualUnlockCompaction: withThread(tid => conversation.manuallyUnlockCompaction(tid)),
+          // 按 6072e9be6 恢复（LP-0070 / C2-0912）：真实未知点击“重新读取”走 conversation.recoverCompaction 完整核对与状态提示，不吞错。
+          onReloadCompaction: withThread(tid => {
+            void conversation.recoverCompaction(tid);
+          }),
+          // 按 6072e9be6 恢复（LP-0276 / LP-0573）：收口至带 confirmAction 确认与引用恒等并发重验的异步手动解除压缩锁定。
+          onManualUnlockCompaction: withThread(tid => {
+            void conversation.manuallyUnlockCompaction(tid, {
+              onUnlocked: () => {
+                workspaceStores.threadLive.getState().touchThread(tid);
+              },
+            });
+          }),
+          // 按 6072e9be6 恢复（LP-0088）：手机/Android 整页临时侧边会话过期或空闲释放时隐藏输入表单并展示只读过期横幅。
+          sideExpiredMode: mainSideExpiredMode,
+          // 按 6072e9be6 恢复（LP-0328）：旧位置 scripts/user-message-nav.test.mjs:992；透传授权域隔离用户消息书签，防止跨设备授权串台。
+          navOwnerScope: authState.authScope || undefined,
           isDesktopClient,
           isAndroidContainer,
         }}
@@ -1795,19 +7641,72 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           authEpoch: readerAuthEpoch,
           isDesktopClient,
           isAndroidContainer,
-          allowHtmlPreview: authState.capabilities.workspaceHtmlPreview !== false,
-          launcherCapabilities: {
-            hasTarget: hasReaderTarget,
-            canCreateSide: !creating && Boolean(selectedThreadId) && !authState.readOnly,
-            subagentsEnabled: !creating && Boolean(selectedThreadId),
-            taskScopeSupported: !creating && Boolean(selectedThreadId),
-            connected: transportConnected,
-          },
+          // 按 6072e9be6 恢复（LP-0347）：旧位置 assets/harness/session-files.js:1191，仅服务端显式声明 workspaceHtmlPreview === true 时启用 HTML 隔离预览。
+          allowHtmlPreview: authState.capabilities.workspaceHtmlPreview === true,
+          // 按 6072e9be6 恢复（LP-0799）：旧位置 assets/harness/features/shell.js:818-852 & task-views.js:395-428；
+          // 补传 hasThread/threadId/projectId/creating/relatedViewKind/subagentsPending/subagentsCapabilityUnknown 与完整 canCreateSide/taskScopeSupported。
+          launcherCapabilities: (() => {
+            const subagentsAwaitingThread = Boolean(
+              !creating &&
+                selectedThreadId &&
+                !relatedSessionView &&
+                (activeBackend === "claude" || activeBackend === "antigravity") &&
+                threadRec?.id !== selectedThreadId,
+            );
+            const mainThreadReadFailed = Boolean(!creating && selectedThreadId && threadLoadError?.threadId === selectedThreadId);
+            return {
+              hasTarget: hasReaderTarget,
+              hasThread: !creating && Boolean(selectedThreadId),
+              threadId: creating ? null : selectedThreadId,
+              projectId: selectedProjectId,
+              creating,
+              relatedViewKind: relatedSessionView?.kind || "",
+              canCreateSide:
+                !creating &&
+                Boolean(selectedThreadId) &&
+                threadRec?.id === selectedThreadId &&
+                !relatedSessionView &&
+                transportConnected &&
+                mainSideThreadsEnabled &&
+                !mainThreadReadOnly &&
+                !createSidePending,
+              subagentsEnabled: mainSubagentsEnabled,
+              subagentsPending: subagentsAwaitingThread && transportConnected && !mainThreadReadFailed,
+              subagentsCapabilityUnknown: subagentsAwaitingThread && (!transportConnected || mainThreadReadFailed),
+              taskScopeSupported: !creating && Boolean(selectedThreadId) && threadRec?.viewKind !== "subagent" && threadRec?.ephemeral !== true,
+              connected: transportConnected,
+            };
+          })(),
           onQuoteFileCode: aux.handleQuoteReaderCode,
           onQuoteDiffSelection: aux.handleQuoteReaderDiff,
           onQuoteFileTarget: aux.handleQuoteReaderFileTarget,
-          onOpenExternalHtml: (_path, previewUrl) => {
-            if (previewUrl && typeof window !== "undefined") window.open(previewUrl, "_blank", "noopener,noreferrer");
+          // 按 6072e9be6 恢复（LP-0191）：手机全屏文件/变更页留页连续收集 dock 透传与返回会话。
+          collectedQuoteCount: draft.quotes.length + draft.inlineQuotes.length,
+          onQuoteSelection: !authState.readOnly
+            ? payload => {
+                aux.handleQuoteMessage({
+                  message: { id: payload.messageId || `reader-${Date.now()}`, role: "assistant", text: payload.text },
+                  selectedText: payload.text,
+                  kind: payload.kind,
+                  role: payload.role,
+                  sourcePath: payload.sourcePath,
+                  sourceProjectId: payload.sourceProjectId,
+                  sourceThreadId: payload.sourceThreadId,
+                  lineStart: payload.lineStart,
+                  lineEnd: payload.lineEnd,
+                  language: payload.language,
+                  inMobileFullScreen: true,
+                });
+              }
+            : undefined,
+          onReturnToConversation: handleReturnFromMobileSubagent,
+          // 按 6072e9be6 恢复（LP-0191 / LP-0187）：previewUrl 为空时回落 localFileMenu.openBrowser(path) 满足「浏览器打开」要求。
+          onOpenExternalHtml: (path, previewUrl) => {
+            if (previewUrl && typeof window !== "undefined") {
+              window.open(previewUrl, "_blank", "noopener,noreferrer");
+              return;
+            }
+            if (path) localFileMenu.openBrowser(path);
           },
           onRevokeHtmlPreviewLease: (leaseId, _url, reason) => void reader.revokeHtmlPreviewLease(leaseId, { keepalive: reason === "page-dispose" }),
           onCopyText: copyText,
@@ -1817,11 +7716,46 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
               showNotice(err instanceof Error ? err.message : "无法打开应用", true);
             });
           },
-          onOpenIndependentWindow: isDesktopClient
+          onOpenIndependentWindow: independentWindowAvailable({ isDesktopClient })
             ? target => void runtime.openPreviewInWindow(buildPreviewWindowTarget(target, { creating, selectedThreadId, selectedProjectId }))
             : undefined,
-          onStopBackgroundTask: withThread((tid, task) => reader.stopBackgroundTask(tid, task.id)),
+          // 按 6072e9be6 恢复（LP-0282）：透传当前会话/授权/cacheScope 身份守卫给 stopBackgroundTask，防止跨授权或切会话误停。
+          onStopBackgroundTask: withThread((tid, task) =>
+            reader.stopBackgroundTask(tid, task.id, {
+              token: task.token,
+              expectedScopeKey: activeScopeKey ?? undefined,
+              expectedAuthEpoch: readerAuthEpoch,
+              expectedCacheScope: authState.authScope || undefined,
+              getCurrentCacheScope: () => authScopeRef.current || null,
+            }),
+          ),
           onCreateSideThread: () => void handleCreateSideThread(),
+          onConfirmClearSideCreation: handleConfirmClearSideCreation,
+          onSideCreationTabClose: handleSideCreationTabClose,
+          renderSideSession: ctx => (
+            <SideSessionView
+              context={ctx}
+              transport={transport}
+              composer={composer}
+              approval={approval}
+              sidePresence={controllers.sidePresence}
+              authState={authState}
+              transportConnected={transportConnected}
+              fallbackBackend={activeBackend}
+              fallbackInstanceId={activeInstanceId}
+              fallbackInstanceLabel={enabledInstances.find(item => item.id === activeInstanceId)?.label || activeBackend}
+              fallbackModelId={modelState.selectedId}
+              fallbackReasoningEffort={modelState.effort}
+              models={modelState.list}
+              isDesktopClient={isDesktopClient}
+              isAndroidContainer={isAndroidContainer}
+              createPromptEditor={hostDeps.createPromptEditor}
+              onCopyText={copyText}
+              onNotice={showNotice}
+              onSyncSideState={handleSyncSideState}
+              onRegisterSidePane={handleRegisterSidePane}
+            />
+          ),
           renderSubagent: ctx => (
             <SubagentSessionView
               context={ctx}
@@ -1834,55 +7768,122 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
               models={modelState.list}
               isDesktopClient={isDesktopClient}
               isAndroidContainer={isAndroidContainer}
+              transportConnected={transportConnected}
               onCopyText={copyText}
+              onQuoteMessage={!authState.readOnly ? aux.handleQuoteMessage : undefined}
+              inMobileFullScreen={effectiveIsMobile}
+              collectedQuoteCount={draft.quotes.length + draft.inlineQuotes.length}
+              onReturnToConversationFromMobileScreen={handleReturnFromMobileSubagent}
             />
           ),
         }}
-        remoteAccessProps={{ isDesktopClient, onNavigateBack: () => void handleSelectRoute("sessions") }}
+        remoteAccessProps={{ isDesktopClient, adapter: remoteAccessAdapter, onNavigateBack: () => void handleSelectRoute("sessions") }}
         settingsProps={{ runtimeBridge: runtime.settingsRuntimeBridge, isMacPlatform: osPlatform === "macos", onRegisterLeaveGuard: registerLeaveGuard }}
       />
 
+      {/* 按 6072e9be6 恢复（LP-0129 / LP-0603）：旧位置 assets/harness/features/goal/status.js:406-547，目标编辑与回执核对独立弹窗 */}
+      {activeGoalEditDraft && selectedThreadId ? (
+        <GoalEditDialog
+          open
+          threadId={activeGoalEditDraft.threadId}
+          value={activeGoalEditDraft.objective}
+          baseline={activeGoalEditDraft.baseline}
+          currentGoal={rawThreadGoal}
+          isClaude={activeBackend === "claude"}
+          online={activeConnected}
+          readOnly={authState.readOnly}
+          pendingRecord={activeGoalPendingRecord}
+          currentDeviceId={authState.deviceId}
+          hasReceiptRequest={activeGoalHasReceiptRequest}
+          onValueChange={nextValue => {
+            const current = goalEditDraftFor(activeGoalEditDraft.threadId) as GoalEditDraft | null;
+            if (current) {
+              setGoalEditDraftFor(activeGoalEditDraft.threadId, { ...current, objective: nextValue });
+              bumpGoalUiRevision();
+            }
+          }}
+          onSubmit={() => submitGoalEdit(activeGoalEditDraft.threadId, goalDeps)}
+          onCancel={() => cancelGoalEdit(activeGoalEditDraft.threadId, goalDeps)}
+          onCheckReceipt={() =>
+            resolveGoalEditReceipt(activeGoalEditDraft.threadId, goalDeps).then(() => {
+              bumpGoalUiRevision();
+            })
+          }
+          onUnlocked={() => bumpGoalUiRevision()}
+          onNotice={showNotice}
+        />
+      ) : null}
+
       <ConfirmDialog
         open={confirmState !== null}
+        className={confirmState?.kind === "protocol" ? confirmState.className : undefined}
         onOpenChange={open => {
           if (!open && !confirmBusy) {
+            if (confirmState?.kind === "delete") {
+              workspaceStores.sidebar.getState().cancelDeletionConfirm(confirmState.thread.id, confirmState.expectedDeviceId || undefined);
+            }
             if (confirmState?.kind === "claude-project-trust") settleTrustConfirm(false);
+            if (confirmState?.kind === "protocol") settleProtocolConfirm(false);
             setConfirmState(null);
           }
         }}
-        tone={confirmState?.kind === "claude-project-trust" ? "warning" : "danger"}
+        tone={
+          confirmState?.kind === "protocol"
+            ? resolveConfirmDialogTone(confirmState.danger)
+            : confirmState?.kind === "claude-project-trust"
+              ? "warning"
+              : "danger"
+        }
         title={
-          removeTarget
-            ? "移除项目"
-            : confirmState?.kind === "delete"
-              ? "删除会话"
-              : confirmState?.kind === "claude-project-trust"
-                ? "信任 Claude 项目目录"
-                : "退出登录"
+          confirmState?.kind === "protocol"
+            ? confirmState.title
+            : removeTarget
+              ? "移除项目"
+              : confirmState?.kind === "delete"
+                ? "删除会话"
+                : confirmState?.kind === "claude-project-trust"
+                  ? "信任 Claude 项目目录"
+                  : "退出"
         }
         description={
-          removeTarget ? (
+          confirmState?.kind === "protocol" ? (
+            <span className="whitespace-pre-line [overflow-wrap:anywhere]">{confirmState.body}</span>
+          ) : removeTarget ? (
             <span className="[overflow-wrap:anywhere]">
               移除「{removeTarget.name || removeTarget.id}」后，所有设备的项目列表和最近会话都会隐藏该项目及关联会话。不删除磁盘文件或会话历史。
               {removeTarget.path ? <span className="mt-2 block">{removeTarget.path}</span> : null}
             </span>
           ) : confirmState?.kind === "delete" ? (
-            `删除「${confirmState.thread.title || "未命名会话"}」后将无法恢复，不影响项目文件。继续？`
+            // 用户要求简化删除说明，同时保留目标名称、永久删除原生会话历史、不可恢复与项目文件不受影响等核心边界。（LP-0198 按 6072e9be6 恢复）
+            `将永久删除「${confirmState.thread.title || "未命名会话"}」及其原生会话历史与草稿，不可恢复；项目文件不受影响。`
           ) : confirmState?.kind === "claude-project-trust" ? (
             <span className="whitespace-pre-line [overflow-wrap:anywhere]">
               {`实例：${confirmState.instanceLabel}\n目录：${confirmState.trustPath}\n允许 Claude 加载此项目的规则和工具配置。仅确认你信任的项目；确认后继续发送当前消息。`}
             </span>
           ) : (
-            "将撤销当前设备授权并清理本地草稿，再次访问需要重新输入访问密钥。继续？"
+            "将撤销当前浏览器的访问授权；再次进入需要重新输入访问密钥。"
           )
         }
         confirmLabel={
-          removeTarget ? "移除" : confirmState?.kind === "delete" ? "删除" : confirmState?.kind === "claude-project-trust" ? "信任并继续" : "退出登录"
+          confirmState?.kind === "protocol"
+            ? confirmState.confirmLabel
+            : removeTarget
+              ? "移除"
+              : confirmState?.kind === "delete"
+                ? "删除会话"
+                : confirmState?.kind === "claude-project-trust"
+                  ? "信任并继续"
+                  : "退出"
         }
         confirmDisabled={Boolean(removeTarget && (authState.readOnly || !transportConnected || !sidebarData.projects.some(p => p.id === removeTarget.id)))}
         confirmLoading={confirmBusy}
         onConfirm={() => {
           if (!confirmState || confirmBusy) return;
+          if (confirmState.kind === "protocol") {
+            setConfirmState(null);
+            settleProtocolConfirm(true);
+            return;
+          }
           if (confirmState.kind === "claude-project-trust") {
             setConfirmState(null);
             settleTrustConfirm(true);
@@ -1898,7 +7899,29 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
               .finally(() => setConfirmBusy(false));
             return;
           }
-          const task = confirmState.kind === "delete" ? sidebar.deleteThread({ id: confirmState.thread.id, title: confirmState.thread.title }) : auth.logout();
+          if (confirmState.kind === "logout") {
+            // 按 6072e9be6 恢复（LP-0730）：旧位置 assets/harness/features/shell.js:687-709
+            // 校验确认期间 deviceId 变更；/api/logout 失败时弹出错误提示并恢复按钮，停留在原工作区不强制登出。
+            void auth
+              .logout({ expectedDeviceId: confirmState.expectedDeviceId })
+              .then(() => setConfirmState(null))
+              .catch(error => {
+                setConfirmState(null);
+                showNotice(error instanceof Error && error.message ? error.message : "退出失败，请重试。", true);
+              })
+              .finally(() => setConfirmBusy(false));
+            return;
+          }
+          // 按 6072e9be6 恢复（LP-0198）：确认后校验设备授权与连接状态，先同帧释放 confirming 占位再由 sidebar.deleteThread 原子转入 submitting。
+          workspaceStores.sidebar.getState().cancelDeletionConfirm(confirmState.thread.id, confirmState.expectedDeviceId || undefined);
+          if ((confirmState.expectedDeviceId && authState.deviceId !== confirmState.expectedDeviceId) || authState.readOnly || !anyBackendConnected) {
+            setConfirmState(null);
+            setConfirmBusy(false);
+            return;
+          }
+          retiredThreadIdsRef.current.add(confirmState.thread.id);
+          workspaceStores.receipt.getState().discardDeferredErrorsForThread(confirmState.thread.id);
+          const task = sidebar.deleteThread({ id: confirmState.thread.id, title: confirmState.thread.title });
           void task.then(() => setConfirmState(null)).finally(() => setConfirmBusy(false));
         }}
       />
@@ -1940,6 +7963,44 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           />
         </form>
       </ContainerDialog>
-    </>
+      {/* 按 6072e9be6 恢复（LP-0682 分支 4）：手机/Android 新建侧边等待整页复用 MobileScreen（220ms/165ms 动效、inert 引用计数锁、Tab 焦点陷阱） */}
+      {effectiveIsMobile && mobileSideCreation
+        ? (() => {
+            const vm = resolveMobileSideCreationViewModel(mobileSideCreation);
+            return (
+              <MobileScreen open onClose={handleRequestMobileSideCreationBack} showBackButton={false} ariaLabel={vm.title} className="side-creation-screen">
+                <header className="session-tools-heading flex min-h-[48px] shrink-0 items-center justify-between gap-[6px] border-b border-line px-3 py-1">
+                  <h1 className="m-0 min-w-0 truncate text-[0.85714rem] font-semibold text-fg">{vm.title}</h1>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    compact
+                    aria-label={vm.backAriaLabel}
+                    onClick={handleRequestMobileSideCreationBack}
+                    className="session-tools-back h-8 min-h-8 min-w-[48px] px-[5px] text-[length:var(--control-font-size-sm,12px)] font-medium text-fg"
+                  >
+                    {vm.backLabel}
+                  </Button>
+                </header>
+                <div role="status" className="side-creation-status flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
+                  {vm.showSpinner ? <Spinner size={18} /> : null}
+                  <p className="m-0 text-[length:var(--control-font-size-md,13px)] text-fg-secondary">{vm.statusText}</p>
+                  {vm.showUnlockButton ? (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      aria-label={vm.unlockAriaLabel}
+                      className="side-creation-clear-btn"
+                      onClick={() => handleConfirmClearSideCreation(mobileSideCreation.requestId)}
+                    >
+                      {vm.unlockLabel}
+                    </Button>
+                  ) : null}
+                </div>
+              </MobileScreen>
+            );
+          })()
+        : null}
+    </ComposerFileMentionStateContext.Provider>
   );
 }

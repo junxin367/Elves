@@ -1,10 +1,16 @@
 // OPT-003（设置中切换会话发送方式）+ OPT-010（发送快捷键切换）单元测试与真实无头 Chromium 端到端验收。
 import assert from "node:assert/strict";
+import { rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createServer as createWorkspaceViteServer } from "vite";
 import "./harness-test-safety.mjs";
 import { canSteerRunningTurn } from "../assets/harness/core/action-guards.js";
 import { mountSettingsIslandInBrowser } from "./extension-settings-test-helper.mjs";
-import { createSharedWorkspaceIslandBrowser, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
+import { REPO_ROOT, createSharedWorkspaceIslandBrowser, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
 const {
   SEND_SHORTCUT_MODES,
@@ -20,13 +26,42 @@ const { defaultSharedSettings } = await importWorkspaceModule("apps/elves-worksp
 const { buildEditorShortcutEntries } = await importWorkspaceModule("apps/elves-workspace/src/pages/settings/model/sharedSettingsModel.ts");
 
 let sharedBrowser = null;
+let workspaceSsrServer = null;
+let workspaceSsrCacheDir = null;
 
-test.before(async () => {
-  sharedBrowser = await createSharedWorkspaceIslandBrowser({ prefix: "elves-opt003-010-" });
-});
+async function ensureSharedBrowser() {
+  if (!sharedBrowser) {
+    sharedBrowser = await createSharedWorkspaceIslandBrowser({ prefix: "elves-opt003-010-" });
+  }
+  return sharedBrowser;
+}
+
+async function loadWorkspaceSsrModule(modulePath) {
+  if (!workspaceSsrServer) {
+    workspaceSsrCacheDir = path.resolve(os.tmpdir(), `elves-vite-send-pref-${process.pid}-${Date.now()}`);
+    workspaceSsrServer = await createWorkspaceViteServer({
+      configFile: path.resolve(REPO_ROOT, "apps/elves-workspace/vite.config.ts"),
+      root: path.resolve(REPO_ROOT, "apps/elves-workspace"),
+      cacheDir: workspaceSsrCacheDir,
+      server: { middlewareMode: true, ws: false },
+      appType: "custom",
+      logLevel: "error",
+      optimizeDeps: { noDiscovery: true },
+    });
+  }
+  return workspaceSsrServer.ssrLoadModule(modulePath);
+}
 
 test.after(async () => {
   await sharedBrowser?.close();
+  if (workspaceSsrServer) {
+    await workspaceSsrServer.close();
+    workspaceSsrServer = null;
+  }
+  if (workspaceSsrCacheDir) {
+    rmSync(workspaceSsrCacheDir, { recursive: true, force: true });
+    workspaceSsrCacheDir = null;
+  }
 });
 
 test("OPT-010 + OPT-003 纯规则矩阵：默认值、按键仲裁、macOS/Windows 标签与受限降级判定", () => {
@@ -210,7 +245,8 @@ test("OPT-010 + OPT-003 扩展快捷键条目与 action-guards 引导能力矩�
 });
 
 test("真实无头 Chromium 端到端验收（OPT-003 + OPT-010）：设置页 36px 分段切换、失败回滚、快捷键页实时联动与跳转回常规页", async () => {
-  await mountSettingsIslandInBrowser(sharedBrowser, {
+  const browser = await ensureSharedBrowser();
+  await mountSettingsIslandInBrowser(browser, {
     initialPage: "general",
     desktop: true,
     capabilities: {
@@ -316,4 +352,1273 @@ test("真实无头 Chromium 端到端验收（OPT-003 + OPT-010）：设置页 3
   assert.deepEqual(health.errors, []);
   assert.deepEqual(health.csp, []);
   assert.deepEqual(health.saves, [{ sendShortcut: "enter" }, { sendShortcut: "enter" }, { sessionSendMode: "steer" }]);
+});
+
+/* ---------- LPK-composer-02：8 个行为单元红绿测试辅助与用例 ---------- */
+
+function createRollingDomHarness({ reducedMotion = false } = {}) {
+  const animations = [];
+  class FakeClassList {
+    constructor(owner) {
+      this.owner = owner;
+      this.set = new Set();
+    }
+    syncFrom(className) {
+      this.set = new Set(
+        String(className || "")
+          .split(/\s+/)
+          .filter(Boolean),
+      );
+    }
+    add(...names) {
+      for (const n of names) if (n) this.set.add(n);
+      this.owner._className = [...this.set].join(" ");
+    }
+    remove(...names) {
+      for (const n of names) this.set.delete(n);
+      this.owner._className = [...this.set].join(" ");
+    }
+    contains(name) {
+      return this.set.has(name);
+    }
+  }
+  class FakeNode {
+    constructor(tagName) {
+      this.tagName = tagName.toUpperCase();
+      this._className = "";
+      this.classList = new FakeClassList(this);
+      this.dataset = {};
+      this.attributes = {};
+      this.children = [];
+      this.parentNode = null;
+      this._text = "";
+    }
+    get className() {
+      return this._className;
+    }
+    set className(val) {
+      this._className = String(val || "");
+      this.classList.syncFrom(this._className);
+    }
+    get textContent() {
+      if (this.children.length === 0) return this._text;
+      return this.children.map(child => child.textContent).join("");
+    }
+    set textContent(val) {
+      this.children = [];
+      this._text = String(val ?? "");
+    }
+    setAttribute(name, val) {
+      this.attributes[name] = String(val);
+    }
+    append(...nodes) {
+      for (const node of nodes) {
+        if (node.parentNode) node.remove();
+        node.parentNode = this;
+        this.children.push(node);
+      }
+    }
+    remove() {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.children.indexOf(this);
+      if (idx >= 0) this.parentNode.children.splice(idx, 1);
+      this.parentNode = null;
+    }
+    animate(frames, options) {
+      let resolveFinished;
+      const finished = new Promise(resolve => {
+        resolveFinished = resolve;
+      });
+      const rec = {
+        target: this,
+        frames,
+        options,
+        cancelled: false,
+        finished,
+        cancel() {
+          rec.cancelled = true;
+          resolveFinished();
+        },
+        finish() {
+          resolveFinished();
+        },
+      };
+      animations.push(rec);
+      return rec;
+    }
+  }
+  const fakeDoc = { createElement: tag => new FakeNode(tag) };
+  const fakeMatchMedia = query => ({ matches: reducedMotion && query === "(prefers-reduced-motion: reduce)" });
+  const flush = async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+    await new Promise(resolve => setTimeout(resolve, 0));
+  };
+  return { animations, document: fakeDoc, matchMedia: fakeMatchMedia, flush };
+}
+
+function createQuotaClockHarness(initialNow = 1_770_000_000_000) {
+  let now = initialNow;
+  let nextTimerId = 1;
+  const timers = new Map();
+  const requests = [];
+  const snapshots = [];
+  let hidden = false;
+
+  const usagePayload = (used5h = 24, used7d = 52, extra = {}) => ({
+    source: "claude-native-usage",
+    observedAtMs: now,
+    accountEmail: "dev@example.com",
+    subscriptionType: "pro",
+    timeZone: "Asia/Shanghai",
+    fiveHour: { usedPercentage: used5h, resetsAt: new Date(now + 3 * 3_600_000).toISOString() },
+    sevenDay: { usedPercentage: used7d, resetsAt: new Date(now + 4 * 86_400_000).toISOString() },
+    ...extra,
+  });
+
+  const withMetrics = (base = usagePayload(), tokens = 684_200, cost = 12.84) => {
+    const out = { ...base };
+    for (const key of ["fiveHour", "sevenDay"]) {
+      const end = Date.parse(out[key].resetsAt);
+      const duration = key === "fiveHour" ? 18_000_000 : 604_800_000;
+      out[key] = {
+        ...out[key],
+        metrics: {
+          source: "claude-wsl-local-journal",
+          observedAtMs: now,
+          windowStartMs: end - duration,
+          windowEndMs: end,
+          usedCostUsd: cost,
+          usedTokens: tokens,
+        },
+      };
+    }
+    return out;
+  };
+
+  const requestRaw = params =>
+    new Promise((resolve, reject) => {
+      const entry = {
+        params,
+        aborted: false,
+        resolve,
+        reject,
+      };
+      params.signal?.addEventListener("abort", () => {
+        entry.aborted = true;
+        reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+      });
+      requests.push(entry);
+    });
+
+  return {
+    now: () => now,
+    advance(ms) {
+      now += ms;
+    },
+    setHidden(val) {
+      hidden = val;
+    },
+    isHidden: () => hidden,
+    timers,
+    requests,
+    snapshots,
+    usagePayload,
+    withMetrics,
+    requestRaw,
+    setTimer(cb, delayMs) {
+      const id = nextTimerId++;
+      timers.set(id, { cb, delayMs, dueAt: now + delayMs });
+      return id;
+    },
+    clearTimer(id) {
+      timers.delete(id);
+    },
+    runDueTimers() {
+      const due = [...timers.entries()].filter(([, item]) => item.dueAt <= now);
+      for (const [id, item] of due) {
+        timers.delete(id);
+        item.cb();
+      }
+    },
+    flush: async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await new Promise(resolve => setTimeout(resolve, 0));
+    },
+  };
+}
+
+const DEFAULT_ADD_MENU_CAPABILITIES = {
+  canSend: true,
+  canApprove: true,
+  canEditMessages: true,
+  canSwitchModel: true,
+  canSwitchReasoningEffort: true,
+  canSwitchPermissionMode: true,
+  canManageAttachments: true,
+  canUseSkills: true,
+  canUseGoalAndSchedule: true,
+  canQuote: true,
+  readOnly: false,
+};
+
+// LP-0496：旧用例搬自 10-workspace-metrics-prosemirror.case.mjs:2774,2804,2829,2850 与 12-instances-ui-components.case.mjs:1803
+test("[LP-0496] 底栏 Token 统计逐位数字滚动、大跳变限圈、跨单位整体过渡、新值取消旧动画与减少动效", async () => {
+  const rollingMod = await loadWorkspaceSsrModule("/src/workspace/conversation/RollingMetricNumber.tsx");
+  const footerMod = await loadWorkspaceSsrModule("/src/workspace/conversation/ComposerFooterBar.tsx");
+  const metricsMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/composer/metrics.ts");
+  assert.equal(typeof rollingMod.syncRollingMetricNumber, "function", "LP-0496：RollingMetricNumber 必须导出 syncRollingMetricNumber");
+  assert.equal(typeof rollingMod.disposeRollingMetricNumbers, "function", "LP-0496：RollingMetricNumber 必须导出 disposeRollingMetricNumbers");
+
+  // 1) 原样搬运 10-workspace-metrics-prosemirror.case.mjs:2774 — 首次不补零、0->11 向上逐位滚动、11->9 向下反向滚动
+  const h = createRollingDomHarness();
+  const state = {};
+  const node = rollingMod.syncRollingMetricNumber(state, "tokens", 0, String, h);
+  assert.equal(node.textContent, "0");
+  assert.equal(h.animations.length, 0, "首次真实值不从虚构的零滚入");
+  rollingMod.syncRollingMetricNumber(state, "tokens", 11, String, h);
+  assert.equal(node.textContent, "11", "动画轨道不污染真实文本、复制或读屏内容");
+  const tracks = h.animations.filter(a => a.target.className === "composer-metric-track");
+  const ones = tracks.find(a => a.options.delay === 0);
+  assert.equal(ones.target.dataset.digits, "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n0\n1");
+  assert.equal(ones.frames[0].transform, "translateY(0em)");
+  assert.equal(ones.frames[1].transform, "translateY(-11em)");
+  assert.ok(
+    tracks.some(a => a.options.delay > 0),
+    "个位先动，高位随后启动",
+  );
+  for (const a of h.animations) a.finish();
+  await h.flush();
+  assert.equal(node.classList.contains("composer-metric-animating"), false);
+  const beforeDown = h.animations.length;
+  rollingMod.syncRollingMetricNumber(state, "tokens", 9, String, h);
+  const down = h.animations.slice(beforeDown).find(a => a.target.className === "composer-metric-track");
+  assert.equal(down.target.dataset.digits, "9\n0\n1");
+  assert.equal(down.frames[0].transform, "translateY(-2em)");
+  assert.equal(down.frames[1].transform, "translateY(0em)");
+  assert.equal(node.textContent, "9");
+
+  // 2) 原样搬运 10-workspace-metrics-prosemirror.case.mjs:2804 — 大跳变圈数与时长上限、跨单位整体过渡、格式化不变不重播
+  const h2 = createRollingDomHarness();
+  const s2 = {};
+  rollingMod.syncRollingMetricNumber(s2, "tokens", 0, String, h2);
+  rollingMod.syncRollingMetricNumber(s2, "tokens", Number.MAX_SAFE_INTEGER, String, h2);
+  for (const a of h2.animations) {
+    assert.ok(a.options.delay + a.options.duration <= 700);
+    if (a.target.className === "composer-metric-track") {
+      assert.ok(a.target.dataset.digits.split("\n").length <= 20);
+    }
+  }
+  const compact = {};
+  const startAnim = h2.animations.length;
+  const compactNode = rollingMod.syncRollingMetricNumber(compact, "total", 999, metricsMod.composerMetricsCompact, h2);
+  rollingMod.syncRollingMetricNumber(compact, "total", 1000, metricsMod.composerMetricsCompact, h2);
+  assert.equal(compactNode.textContent, "1k");
+  assert.equal(h2.animations.length, startAnim + 1);
+  assert.equal(h2.animations.at(-1).target, compactNode, "跨单位时整体过渡，不显示混用单位的中间数");
+  rollingMod.syncRollingMetricNumber(compact, "total", 1001, metricsMod.composerMetricsCompact, h2);
+  assert.equal(h2.animations.length, startAnim + 1, "格式化结果未变化不重复启动动画");
+  rollingMod.syncRollingMetricNumber(compact, "total", 980, metricsMod.composerMetricsCompact, h2);
+  assert.equal(h2.animations.at(-1).frames[0].transform, "translateY(-.4em)");
+
+  // 3) 原样搬运 12-instances-ui-components.case.mjs:1803 — M -> B 跨单位过渡与 B 同单位滚动
+  const rollState = {};
+  const bNode = rollingMod.syncRollingMetricNumber(rollState, "total", 999_900_000, metricsMod.composerMetricsCompact, h2);
+  assert.equal(bNode.textContent, "999.9M");
+  const beforeCross = h2.animations.length;
+  rollingMod.syncRollingMetricNumber(rollState, "total", 1_000_000_000, metricsMod.composerMetricsCompact, h2);
+  assert.equal(bNode.textContent, "1B");
+  assert.equal(h2.animations.length, beforeCross + 1, "M -> B 跨单位应触发整体过渡");
+  const beforeBRoll = h2.animations.length;
+  rollingMod.syncRollingMetricNumber(rollState, "total", 1_200_000_000, metricsMod.composerMetricsCompact, h2);
+  assert.equal(bNode.textContent, "1.2B");
+  assert.ok(
+    h2.animations.slice(beforeBRoll).some(a => a.target.className === "composer-metric-track"),
+    "B 单位内变化应逐位滚动",
+  );
+
+  // 4) 原样搬运 10-workspace-metrics-prosemirror.case.mjs:2829 — 新值取消旧动画、旧 Promise 不清最新、释放清空轨道
+  const h3 = createRollingDomHarness();
+  const s3 = {};
+  rollingMod.syncRollingMetricNumber(s3, "tokens", 0, String, h3);
+  const n3 = rollingMod.syncRollingMetricNumber(s3, "tokens", 11, String, h3);
+  const oldAnims = [...h3.animations];
+  rollingMod.syncRollingMetricNumber(s3, "tokens", 12, String, h3);
+  assert.ok(oldAnims.every(a => a.cancelled));
+  await h3.flush();
+  assert.equal(n3.textContent, "12");
+  assert.equal(n3.classList.contains("composer-metric-animating"), true, "旧 Promise 不能清理最新动画");
+  rollingMod.disposeRollingMetricNumbers(s3);
+  await h3.flush();
+  assert.ok(h3.animations.every(a => a.cancelled));
+  assert.equal(n3.classList.contains("composer-metric-animating"), false);
+  assert.equal(n3.children.length, 1, "释放动画层，只留下真实数值");
+
+  // 5) 原样搬运 10-workspace-metrics-prosemirror.case.mjs:2850 — 减少动态效果直接更新不触发动画
+  const reduced = createRollingDomHarness({ reducedMotion: true });
+  const sReduced = {};
+  rollingMod.syncRollingMetricNumber(sReduced, "tokens", 0, String, reduced);
+  rollingMod.syncRollingMetricNumber(sReduced, "tokens", 11, String, reduced);
+  assert.equal(reduced.animations.length, 0);
+  assert.equal(sReduced.metricNumbers.get("tokens").node.textContent, "11");
+
+  // 6) ComposerMetricsStrip 渲染底栏指标必须挂载 RollingMetricNumber (.composer-metric-number)
+  const stripHtml = renderToStaticMarkup(
+    React.createElement(footerMod.ComposerMetricsStrip, {
+      metrics: { source: "codex-rollout", tokensPerSecond: 48, steps: 21, turnTokens: 1_100_000, totalTokens: 5_000_000 },
+    }),
+  );
+  assert.match(stripHtml, /composer-metric-number/, "底栏 Token 统计必须使用 RollingMetricNumber 组件渲染");
+  assert.match(stripHtml, /composer-metric-value[^>]*>48</);
+  assert.match(stripHtml, /composer-metric-value[^>]*>21</);
+  assert.match(stripHtml, /composer-metric-value[^>]*>1\.1M</);
+  assert.match(stripHtml, /composer-metric-value[^>]*>5M</);
+});
+
+// LP-0462：旧用例搬自 02-attachments-fast-usage.case.mjs:5580,5665
+test("[LP-0462] 编辑底部额度百分比与弹层额度预测复用逐位数字滚动，隔离实例/账号/模型分组且尊重减少动效", async () => {
+  const rollingMod = await loadWorkspaceSsrModule("/src/workspace/conversation/RollingMetricNumber.tsx");
+  const footerMod = await loadWorkspaceSsrModule("/src/workspace/conversation/ComposerFooterBar.tsx");
+  const auxMod = await loadWorkspaceSsrModule("/src/workspace/useWorkspaceRootAux.ts");
+  const { formatTokenCount } = await import("../assets/harness/format.js");
+
+  // 1) 弹层消耗/预测金额与 Token 支持 $ 前缀、k/M/B 单位的向上/向下逐位滚动，关闭弹层仅释放弹层动画不影响底栏
+  const h = createRollingDomHarness();
+  const barState = {};
+  const tipState = {};
+  const bar5h = rollingMod.syncRollingMetricNumber(barState, "fiveHour", 76, String, h);
+  const bar7d = rollingMod.syncRollingMetricNumber(barState, "sevenDay", 48, String, h);
+  const forecastCost = rollingMod.syncRollingMetricNumber(tipState, "fiveHour:forecast:cost", 53.5, auxMod.formatQuotaUsd, h);
+  const forecastTok = rollingMod.syncRollingMetricNumber(tipState, "fiveHour:forecast:tokens", 2_900_000, formatTokenCount, h);
+  assert.equal(bar5h.textContent, "76");
+  assert.equal(bar7d.textContent, "48");
+  assert.equal(forecastCost.textContent, "$53.50");
+  assert.equal(forecastTok.textContent, "2.9M");
+  assert.equal(h.animations.length, 0, "首次显示底栏额度与弹层预测不触发滚动动画");
+
+  // 增长：预测升至 $58.00 / 3.1M，底栏 5h 降至 70%（7d 不变不动画）
+  rollingMod.syncRollingMetricNumber(tipState, "fiveHour:forecast:cost", 58.0, auxMod.formatQuotaUsd, h);
+  rollingMod.syncRollingMetricNumber(tipState, "fiveHour:forecast:tokens", 3_100_000, formatTokenCount, h);
+  const tipUpAnims = h.animations.filter(a => a.target.className === "composer-metric-track");
+  assert.ok(tipUpAnims.length > 0, "金额和 Token 同单位增长应触发逐位滚动轨道动画");
+  assert.ok(
+    tipUpAnims.every(a => a.frames[0].transform === "translateY(0em)"),
+    "增大时向上滚动",
+  );
+
+  const beforeBarDown = h.animations.length;
+  rollingMod.syncRollingMetricNumber(barState, "fiveHour", 70, String, h);
+  rollingMod.syncRollingMetricNumber(barState, "sevenDay", 48, String, h);
+  const barDownAnims = h.animations.slice(beforeBarDown).filter(a => a.target.className === "composer-metric-track");
+  assert.ok(barDownAnims.length > 0, "底栏剩余比例下降应触发逐位滚动");
+  assert.ok(
+    barDownAnims.every(a => a.frames[1].transform === "translateY(0em)" && a.frames[0].transform !== "translateY(0em)"),
+    "剩余比例下降时向下滚动",
+  );
+
+  // 2 位升 3 位（70 -> 100）
+  const beforeBarUp = h.animations.length;
+  rollingMod.syncRollingMetricNumber(barState, "fiveHour", 100, String, h);
+  assert.equal(bar5h.textContent, "100");
+  assert.ok(h.animations.slice(beforeBarUp).some(a => a.target.className === "composer-metric-track" && a.frames[0].transform === "translateY(0em)"));
+
+  // 关闭弹层释放弹层动画，不取消底栏动画
+  const barActiveAnims = h.animations.slice(beforeBarUp);
+  rollingMod.disposeRollingMetricNumbers(tipState);
+  assert.ok(
+    tipUpAnims.every(a => a.cancelled),
+    "关闭弹层应释放弹层内所有未完成的数字动画",
+  );
+  assert.ok(
+    barActiveAnims.every(a => !a.cancelled),
+    "关闭弹层不应取消仍在显示的底栏额度滚动动画",
+  );
+
+  // 2) ExternalQuotaBar 底部按钮百分比与弹层预测 Badge 必须接入 RollingMetricNumber，并保留紧凑格式与脱敏读屏文本
+  const quotaHtml = renderToStaticMarkup(
+    React.createElement(footerMod.ExternalQuotaBar, {
+      quota: {
+        backend: "claude",
+        instanceId: "claude:wsl:dev",
+        accountScope: "acc-1",
+        accountEmail: "developer@example.com",
+        subscriptionType: "pro",
+        windows: [
+          {
+            key: "fiveHour",
+            short: "5h",
+            label: "5 小时",
+            usedPercent: 24,
+            remainingPercent: 76,
+            resetAtMs: Date.now() + 3_600_000,
+            usedCostUsd: 12.84,
+            usedTokens: 684_200,
+            estimatedTotalCostUsd: 53.5,
+            estimatedTotalTokens: 2_850_833,
+          },
+          {
+            key: "sevenDay",
+            short: "7d",
+            label: "7 天",
+            usedPercent: 52,
+            remainingPercent: 48,
+            resetAtMs: Date.now() + 86_400_000,
+          },
+        ],
+      },
+    }),
+  );
+  assert.match(quotaHtml, /composer-metric-number/, "底部额度百分比必须使用 RollingMetricNumber 渲染");
+  assert.match(quotaHtml, /composer-metric-value[^>]*>76</);
+  assert.match(quotaHtml, /composer-metric-value[^>]*>48</);
+  assert.doesNotMatch(quotaHtml, /developer@example\.com/, "默认脱敏必须覆盖底部按钮读屏文本");
+
+  const badgeHtml = renderToStaticMarkup(
+    React.createElement(footerMod.QuotaMetricBadge, {
+      kind: "forecast",
+      cost: 53.5,
+      tokens: 2_900_000,
+      title: "预估总额度",
+      resetKey: "claude:wsl:dev:acc-1::fiveHour:forecast",
+    }),
+  );
+  assert.match(badgeHtml, /composer-metric-number/, "弹层额度预测数字必须复用 RollingMetricNumber");
+  assert.match(badgeHtml, /\$53\.50/);
+  assert.match(badgeHtml, /2\.9M/);
+});
+
+// LP-0463：60s 常态轮询、visibilitychange、错误分支（响应无效/请求失败/401-403-424 清缓存/historical 降级）、pointerdown 焦点保护
+test("[LP-0463] 额度 60 秒周期轮询、visibilitychange 暂停/续查、错误与 401/403/424/historical 分支及 pointerdown 焦点保护", async () => {
+  const auxMod = await loadWorkspaceSsrModule("/src/workspace/useWorkspaceRootAux.ts");
+  const catalogMod = await loadWorkspaceSsrModule("/src/workspace/runtime/composerCatalogController.ts");
+  const footerMod = await loadWorkspaceSsrModule("/src/workspace/conversation/ComposerFooterBar.tsx");
+  assert.equal(typeof auxMod.createInstanceQuotaController, "function", "LP-0463：useWorkspaceRootAux 必须导出 createInstanceQuotaController");
+  assert.equal(typeof footerMod.shouldPreventQuotaTriggerPointerDown, "function", "LP-0463：ComposerFooterBar 必须导出 shouldPreventQuotaTriggerPointerDown");
+
+  // 1) catalog controller 原始请求校验：响应无效抛「额度响应无效」，详情响应无效抛「额度详情响应无效」
+  const badCatalog = catalogMod.createComposerCatalogController({
+    transport: { requestJson: async () => ({ ok: false }) },
+  });
+  assert.equal(typeof badCatalog.fetchQuotaUsageRaw, "function", "LP-0463：composerCatalogController 必须导出 fetchQuotaUsageRaw");
+  await assert.rejects(() => badCatalog.fetchQuotaUsageRaw({ backend: "claude", instanceId: "claude:wsl:1" }), /额度响应无效/);
+  await assert.rejects(() => badCatalog.fetchQuotaUsageRaw({ backend: "claude", instanceId: "claude:wsl:1", includeLocal: true }), /额度详情响应无效/);
+
+  // 2) 60s 周期轮询 + visibilitychange 暂停/切回续查 + 普通失败标 historical & 记录失败供 manualRefresh + 401 清缓存
+  const clk = createQuotaClockHarness();
+  const ctrl = auxMod.createInstanceQuotaController({
+    now: clk.now,
+    setTimer: clk.setTimer,
+    clearTimer: clk.clearTimer,
+    isDocumentHidden: clk.isHidden,
+    requestQuota: clk.requestRaw,
+    onChange: summary => clk.snapshots.push(summary),
+  });
+  const baseInput = {
+    authScope: "local",
+    authenticated: true,
+    connected: true,
+    activeBackend: "claude",
+    activeInstanceId: "claude:wsl:1",
+    creating: false,
+    selectedThreadId: "thread-1",
+    capabilities: { claudeSubscriptionUsage: true },
+    threadMeta: { id: "thread-1", backend: "claude", instanceId: "claude:wsl:1" },
+  };
+  ctrl.sync(baseInput);
+  assert.equal(clk.requests.length, 1);
+  assert.equal(clk.requests[0].params.includeLocal, undefined, "Claude 常态轮询不得携带 includeLocal");
+  clk.requests[0].resolve({ ok: true, backend: "claude", instanceId: "claude:wsl:1", accountScope: "acc-1", usage: clk.usagePayload(24, 52) });
+  await clk.flush();
+  assert.equal(clk.snapshots.at(-1)?.windows?.[0]?.remainingPercent, 76);
+  assert.equal(clk.snapshots.at(-1)?.historical, false);
+  // 必须已注册约 60 秒的常态轮询定时器
+  const scheduled = [...clk.timers.values()];
+  assert.ok(
+    scheduled.some(t => t.delayMs >= 59_000 && t.delayMs <= 61_000),
+    "成功后必须调度 60 秒常态周期轮询",
+  );
+
+  // 页面切后台应暂停定时器
+  clk.setHidden(true);
+  ctrl.sync(baseInput);
+  assert.equal(clk.timers.size, 0, "页面隐藏时必须暂停轮询定时器");
+
+  // 推进 61s 后切回前台应立即续查
+  clk.advance(61_000);
+  clk.setHidden(false);
+  ctrl.sync(baseInput);
+  assert.equal(clk.requests.length, 2, "切回前台超过 60s 必须立即续查");
+
+  // 本次普通网络失败：不得清空旧值，必须保留上次数值并标记 historical: true，记录失败状态「额度请求失败」
+  clk.requests[1].reject(new Error(""));
+  await clk.flush();
+  assert.equal(clk.snapshots.at(-1)?.windows?.[0]?.remainingPercent, 76, "普通网络失败必须保留上次数值");
+  assert.equal(clk.snapshots.at(-1)?.historical, true, "普通网络失败必须标记 historical: true");
+  assert.equal(ctrl.getDebugState()?.failure?.message, "额度请求失败");
+
+  // 上次失败后手动展开弹窗必须携带 manualRefresh: true 触发重试
+  ctrl.refresh({ manual: true, verifyAccount: false, tipOpen: true });
+  const manualReq = clk.requests.find((r, i) => i >= 2 && r.params.manualRefresh === true);
+  assert.ok(manualReq, "上次失败后用户手动展开必须携带 manualRefresh: true");
+
+  // 401 鉴权失效必须立即清空状态与缓存
+  manualReq.reject(Object.assign(new Error("未授权"), { code: 401 }));
+  await clk.flush();
+  assert.equal(clk.snapshots.at(-1), null, "401 认证失效必须清空额度状态与缓存");
+
+  // 3) 响应无效同样进入失败记录
+  clk.advance(61_000);
+  ctrl.sync(baseInput);
+  clk.requests.at(-1).resolve({ ok: false });
+  await clk.flush();
+  assert.equal(ctrl.getDebugState()?.failure?.message, "额度响应无效");
+
+  // 4) pointerdown 焦点保护：主按键且当前焦点在编辑器时阻止抢焦，非主按键或非编辑框不阻止
+  const promptEl = { id: "prompt", closest: sel => (sel.includes("#prompt") ? promptEl : null) };
+  const otherEl = { id: "other", closest: () => null };
+  assert.equal(footerMod.shouldPreventQuotaTriggerPointerDown({ isPrimary: true, button: 0 }, promptEl), true);
+  assert.equal(footerMod.shouldPreventQuotaTriggerPointerDown({ isPrimary: false, button: 0 }, promptEl), false);
+  assert.equal(footerMod.shouldPreventQuotaTriggerPointerDown({ isPrimary: true, button: 2 }, promptEl), false);
+  assert.equal(footerMod.shouldPreventQuotaTriggerPointerDown({ isPrimary: true, button: 0 }, otherEl), false);
+  ctrl.dispose();
+});
+
+// LP-0464：旧用例搬自 02-attachments-fast-usage.case.mjs:4791,4932,4985
+test("[LP-0464] Claude 本地详情仅展开时独立扫描、60s 冷却与失败退避、关闭/切实例丢弃迟到结果且详情失败不影响原生百分比", async () => {
+  const auxMod = await loadWorkspaceSsrModule("/src/workspace/useWorkspaceRootAux.ts");
+
+  // 1) 搬自 02-attachments-fast-usage.case.mjs:4791 — 默认不扫描日志；展开时独立 includeLocal: true，不替换原生百分比
+  const clk1 = createQuotaClockHarness();
+  const ctrl1 = auxMod.createInstanceQuotaController({
+    now: clk1.now,
+    setTimer: clk1.setTimer,
+    clearTimer: clk1.clearTimer,
+    isDocumentHidden: clk1.isHidden,
+    requestQuota: clk1.requestRaw,
+    onChange: summary => clk1.snapshots.push(summary),
+  });
+  const base = {
+    authScope: "local",
+    authenticated: true,
+    connected: true,
+    activeBackend: "claude",
+    activeInstanceId: "claude:wsl:a",
+    creating: false,
+    selectedThreadId: "thread-a",
+    capabilities: { claudeSubscriptionUsage: true },
+    threadMeta: { id: "thread-a", backend: "claude", instanceId: "claude:wsl:a" },
+  };
+  ctrl1.sync(base);
+  clk1.requests[0].resolve({ ok: true, backend: "claude", instanceId: "claude:wsl:a", accountScope: "acc-1", usage: clk1.usagePayload(24, 52) });
+  await clk1.flush();
+  assert.equal(clk1.requests.length, 1, "默认入口不扫描日志");
+
+  ctrl1.refresh({ manual: true, verifyAccount: false, tipOpen: true });
+  assert.equal(clk1.requests.length, 2, "展开弹窗时独立发起本地详情扫描");
+  assert.equal(clk1.requests[1].params.includeLocal, true);
+  // 详情响应故意返回不同的 usedPercentage=99，验证绝不替换原生百分比（仍为 24% -> 剩余 76%）
+  clk1.requests[1].resolve({
+    ok: true,
+    backend: "claude",
+    instanceId: "claude:wsl:a",
+    accountScope: "acc-1",
+    usage: clk1.withMetrics(clk1.usagePayload(99, 52), 684_200, 12.84),
+  });
+  await clk1.flush();
+  const afterDetail = clk1.snapshots.at(-1);
+  assert.equal(afterDetail?.windows?.[0]?.usedPercent, 24, "本地详情不得替换原生百分比");
+  assert.equal(afterDetail?.windows?.[0]?.usedCostUsd, 12.84);
+  assert.equal(afterDetail?.windows?.[0]?.usedTokens, 684_200);
+  assert.ok(Math.abs((afterDetail?.windows?.[0]?.estimatedTotalCostUsd ?? 0) - 53.5) < 0.01);
+  ctrl1.dispose();
+
+  // 2) 搬自 02-attachments-fast-usage.case.mjs:4932 — 关闭弹窗中止并忽略迟到详情；详情失败 1 分钟退避且绝不影响百分比；切换实例清空并隔离
+  const clk2 = createQuotaClockHarness();
+  const ctrl2 = auxMod.createInstanceQuotaController({
+    now: clk2.now,
+    setTimer: clk2.setTimer,
+    clearTimer: clk2.clearTimer,
+    isDocumentHidden: clk2.isHidden,
+    requestQuota: clk2.requestRaw,
+    onChange: summary => clk2.snapshots.push(summary),
+  });
+  ctrl2.sync(base);
+  clk2.requests[0].resolve({ ok: true, backend: "claude", instanceId: "claude:wsl:a", accountScope: "acc-1", usage: clk2.usagePayload(24, 52) });
+  await clk2.flush();
+  ctrl2.refresh({ manual: true, verifyAccount: false, tipOpen: true });
+  ctrl2.refresh({ manual: false, verifyAccount: false, tipOpen: false });
+  assert.equal(clk2.requests[1].aborted, true, "关闭弹窗必须立即中止在途详情请求");
+  clk2.requests[1].resolve({
+    ok: true,
+    backend: "claude",
+    instanceId: "claude:wsl:a",
+    accountScope: "acc-1",
+    usage: clk2.withMetrics(clk2.usagePayload(24, 52), 684_200, 12.84),
+  });
+  await clk2.flush();
+  assert.equal(clk2.snapshots.at(-1)?.windows?.[0]?.usedTokens, null, "已关闭弹窗不得接受迟到详情数字");
+  assert.equal(clk2.snapshots.at(-1)?.windows?.[0]?.remainingPercent, 76);
+
+  // 再次打开，详情返回 ok: false -> 抛「额度详情响应无效」，不影响原生百分比且 1 分钟冷却内不再重扫
+  ctrl2.refresh({ manual: true, verifyAccount: false, tipOpen: true });
+  clk2.requests[2].resolve({ ok: false });
+  await clk2.flush();
+  assert.equal(clk2.snapshots.at(-1)?.windows?.[0]?.usedPercent, 24, "详情失败绝不影响原生百分比");
+  assert.equal(clk2.snapshots.at(-1)?.windows?.[0]?.usedTokens, null);
+  ctrl2.refresh({ manual: false, verifyAccount: false, tipOpen: false });
+  ctrl2.refresh({ manual: true, verifyAccount: false, tipOpen: true });
+  assert.equal(clk2.requests.length, 3, "详情失败同样缓存一分钟，反复点击不重复扫描");
+
+  // 切换实例时隐藏无缓存新实例并清空旧详情
+  ctrl2.sync({
+    ...base,
+    activeInstanceId: "claude:wsl:other",
+    threadMeta: { id: "thread-b", backend: "claude", instanceId: "claude:wsl:other" },
+    selectedThreadId: "thread-b",
+  });
+  assert.equal(clk2.snapshots.at(-1), null, "新实例没有完整记录时先隐藏");
+  ctrl2.dispose();
+
+  // 3) 搬自 02-attachments-fast-usage.case.mjs:4985 — 普通读取已携带新鲜匹配详情时展开不额外扫描
+  const clk3 = createQuotaClockHarness();
+  const ctrl3 = auxMod.createInstanceQuotaController({
+    now: clk3.now,
+    setTimer: clk3.setTimer,
+    clearTimer: clk3.clearTimer,
+    isDocumentHidden: clk3.isHidden,
+    requestQuota: clk3.requestRaw,
+    onChange: summary => clk3.snapshots.push(summary),
+  });
+  ctrl3.sync(base);
+  clk3.requests[0].resolve({
+    ok: true,
+    backend: "claude",
+    instanceId: "claude:wsl:a",
+    accountScope: "acc-1",
+    usage: clk3.withMetrics(clk3.usagePayload(24, 52), 684_200, 12.84),
+  });
+  await clk3.flush();
+  ctrl3.refresh({ manual: true, verifyAccount: false, tipOpen: true });
+  assert.equal(clk3.requests.length, 1, "普通读取已携带新鲜详情时不再发起本地扫描");
+  assert.equal(clk3.snapshots.at(-1)?.windows?.[0]?.usedCostUsd, 12.84);
+  ctrl3.dispose();
+});
+
+// LP-0478：+ 菜单独立能力门控（goalSupported / localFileInput / imagesDisabled / inlineDescriptions 双模式）
+test("[LP-0478] + 菜单独立能力门控：目标独立于定时发送、文件和文件夹受 localFileInput 门控、支持 inlineDescriptions 双模式", async () => {
+  const menusMod = await loadWorkspaceSsrModule("/src/workspace/conversation/ComposerToolbarMenus.tsx");
+  assert.equal(typeof menusMod.buildComposerAddMenuItems, "function", "LP-0478：ComposerToolbarMenus 必须导出 buildComposerAddMenuItems");
+
+  // 1) localFilesSupported=false（服务端未声明 localFileInput）隐藏「文件和文件夹」，仅保留图片
+  const noLocalFiles = menusMod.buildComposerAddMenuItems({
+    capabilities: DEFAULT_ADD_MENU_CAPABILITIES,
+    canCompact: true,
+    goalSupported: true,
+    localFilesSupported: false,
+    imagesDisabled: false,
+    onTriggerCompaction() {},
+    onToggleGoalMode() {},
+    onPickFilesAndFolders() {},
+    onPickImages() {},
+  });
+  assert.equal(
+    noLocalFiles.some(item => item.id === "files"),
+    false,
+    "不支持 localFileInput 时必须隐藏「文件和文件夹」",
+  );
+  assert.equal(
+    noLocalFiles.some(item => item.id === "images"),
+    true,
+  );
+
+  // 2) goalSupported 独立控制目标项，不受 canUseGoalAndSchedule 捆绑；持久侧边按能力开放、临时侧边始终隐藏目标（LP-0085 C2-0035）
+  const goalOnly = menusMod.buildComposerAddMenuItems({
+    capabilities: { ...DEFAULT_ADD_MENU_CAPABILITIES, canUseGoalAndSchedule: false },
+    canCompact: false,
+    goalSupported: true,
+    localFilesSupported: true,
+    localFilesDisabled: true,
+    imagesDisabled: true,
+    onToggleGoalMode() {},
+    onPickFilesAndFolders() {},
+    onPickImages() {},
+  });
+  assert.equal(
+    goalOnly.some(item => item.id === "goal"),
+    true,
+    "goalSupported=true 时即使 canUseGoalAndSchedule=false 也应独立展示目标项",
+  );
+  assert.equal(goalOnly.find(item => item.id === "files")?.disabled, true, "localFilesDisabled=true 必须禁用文件和文件夹");
+  assert.equal(goalOnly.find(item => item.id === "images")?.disabled, true, "imagesDisabled=true 必须禁用图片");
+
+  const persistentSideItems = menusMod.buildComposerAddMenuItems({
+    capabilities: DEFAULT_ADD_MENU_CAPABILITIES,
+    isSidePane: true,
+    goalSupported: true,
+    localFilesSupported: true,
+    onToggleGoalMode() {},
+    onPickFilesAndFolders() {},
+    onPickImages() {},
+  });
+  assert.equal(
+    persistentSideItems.some(item => item.id === "goal"),
+    true,
+    "持久侧边（canUseGoalAndSchedule=true）必须展示目标项",
+  );
+
+  const ephemeralSideItems = menusMod.buildComposerAddMenuItems({
+    capabilities: { ...DEFAULT_ADD_MENU_CAPABILITIES, canUseGoalAndSchedule: false },
+    isSidePane: true,
+    goalSupported: true,
+    localFilesSupported: true,
+    onToggleGoalMode() {},
+    onPickFilesAndFolders() {},
+    onPickImages() {},
+  });
+  assert.equal(
+    ephemeralSideItems.some(item => item.id === "goal"),
+    false,
+    "临时侧边（canUseGoalAndSchedule=false）必须隐藏目标项",
+  );
+
+  // 3) inlineDescriptions=false 完整标题模式对齐旧 buildComposerAddMenuOptions
+  const fullLabels = menusMod.buildComposerAddMenuItems({
+    capabilities: DEFAULT_ADD_MENU_CAPABILITIES,
+    inlineDescriptions: false,
+    canCompact: true,
+    compactUsageText: "（已用 40%）",
+    goalSupported: true,
+    goalMode: true,
+    localFilesSupported: true,
+    onTriggerCompaction() {},
+    onToggleGoalMode() {},
+    onPickFilesAndFolders() {},
+    onPickImages() {},
+  });
+  assert.equal(fullLabels.find(item => item.id === "compact")?.label, "压缩上下文（已用 40%）");
+  assert.equal(fullLabels.find(item => item.id === "goal")?.label, "取消目标模式");
+  assert.equal(fullLabels.find(item => item.id === "files")?.label, "添加文件或文件夹");
+  assert.equal(fullLabels.find(item => item.id === "images")?.label, "添加图片");
+});
+
+// LP-0481：主操作按钮 aria-label、受限降级与 5 种能力阻塞 title（桌面/触屏/Android）
+test("[LP-0481] 主操作按钮 aria-label、受限降级原因、全部 5 种能力阻塞 title 与桌面/触屏/Android 快捷键差异", async () => {
+  const vmMod = await loadWorkspaceSsrModule("/src/workspace/conversation/composerViewModel.ts");
+  const composerMod = await loadWorkspaceSsrModule("/src/workspace/conversation/PromptComposer.tsx");
+  assert.equal(typeof vmMod.deriveComposerSnapshot, "function", "LP-0481：composerViewModel 必须导出 deriveComposerSnapshot");
+
+  // 1) 停止态区分「停止压缩」与「停止生成」，不拼快捷键
+  const stopCompacting = vmMod.deriveComposerSnapshot({
+    backend: "codex",
+    action: "stop",
+    compacting: true,
+    sendShortcut: "enter",
+    touchOnly: false,
+  });
+  assert.equal(stopCompacting.sendAriaLabel, "停止压缩");
+  assert.equal(stopCompacting.sendTitle, "停止压缩");
+  const stopRunning = vmMod.deriveComposerSnapshot({
+    backend: "codex",
+    action: "stop",
+    compacting: false,
+    sendShortcut: "enter",
+    touchOnly: false,
+  });
+  assert.equal(stopRunning.sendAriaLabel, "停止生成");
+  assert.equal(stopRunning.sendTitle, "停止生成");
+
+  // 2) 执行中引导 / 受限降级 / 排队，桌面拼快捷键、触屏/Android 不拼快捷键
+  const steerDesktop = vmMod.deriveComposerSnapshot({
+    backend: "codex",
+    action: "send",
+    active: true,
+    sendMode: "steer",
+    sessionSendModeSupported: true,
+    sendShortcut: "ctrl_enter",
+    touchOnly: false,
+    isMac: false,
+  });
+  assert.equal(steerDesktop.sendAriaLabel, "引导当前任务");
+  assert.equal(steerDesktop.sendTitle, "直接引导当前任务（Ctrl + Enter）");
+  assert.equal(steerDesktop.sendIconKind, "steer");
+
+  const steerTouch = vmMod.deriveComposerSnapshot({
+    backend: "codex",
+    action: "send",
+    active: true,
+    sendMode: "steer",
+    sessionSendModeSupported: true,
+    sendShortcut: "ctrl_enter",
+    touchOnly: true,
+  });
+  assert.equal(steerTouch.sendTitle, "直接引导当前任务", "手机/Android 触屏不得拼接桌面快捷键");
+
+  const restricted = vmMod.deriveComposerSnapshot({
+    backend: "codex",
+    action: "send",
+    active: true,
+    sendMode: "steer",
+    hasPendingRequests: true,
+    sessionSendModeSupported: true,
+    sendShortcut: "enter",
+    touchOnly: false,
+  });
+  assert.equal(restricted.sendAriaLabel, "加入待发送队列");
+  assert.match(restricted.sendTitle, /审批|回答/);
+  assert.match(restricted.sendTitle, /（Enter）$/);
+
+  const queueDesktop = vmMod.deriveComposerSnapshot({
+    backend: "codex",
+    action: "send",
+    active: true,
+    sendMode: "queue",
+    sessionSendModeSupported: true,
+    sendShortcut: "enter",
+    touchOnly: false,
+  });
+  assert.equal(queueDesktop.sendAriaLabel, "加入待发送队列");
+  assert.equal(queueDesktop.sendTitle, "加入待发送队列，当前任务结束后自动发送（Enter）");
+
+  // 3) 目标态与压缩排队态
+  const goalSnap = vmMod.deriveComposerSnapshot({ backend: "codex", action: "send", goalMode: true, sendShortcut: "enter", touchOnly: false });
+  assert.equal(goalSnap.sendAriaLabel, "创建目标");
+  assert.equal(goalSnap.sendTitle, "创建目标（Enter）");
+
+  const queueOnlySnap = vmMod.deriveComposerSnapshot({ backend: "codex", action: "send", compacting: true, queueOnly: true, touchOnly: false });
+  assert.equal(queueOnlySnap.sendAriaLabel, "发送到原生消息队列");
+  assert.equal(queueOnlySnap.sendTitle, "加入原生消息队列，压缩完成后执行");
+
+  // 4) 5 种能力阻塞覆写
+  assert.equal(vmMod.deriveComposerSnapshot({ backend: "codex", action: "send", convertingStagedImages: true }).sendTitle, "正在适配图片，请稍候");
+  assert.equal(
+    vmMod.deriveComposerSnapshot({ backend: "codex", action: "send", unsupportedStagedImages: true }).sendTitle,
+    "原图仅支持在具备此能力的 Elves 本机 Codex 会话发送",
+  );
+  assert.equal(
+    vmMod.deriveComposerSnapshot({ backend: "codex", action: "send", unsupportedImages: true }).sendTitle,
+    "当前服务版本尚不支持图片发送，请先更新程序",
+  );
+  assert.equal(vmMod.deriveComposerSnapshot({ backend: "codex", action: "send", unsupportedFiles: true }).sendTitle, "请更新远程服务后发送文件和文件夹");
+  assert.equal(
+    vmMod.deriveComposerSnapshot({ backend: "codex", action: "send", unsupportedProjectless: true }).sendTitle,
+    "当前服务版本尚不支持无项目会话，请先更新程序或选择已有项目",
+  );
+
+  // 5) PromptComposer 渲染主按钮接入 deriveComposerSnapshot（停止压缩 / 创建目标）
+  const stopHtml = renderToStaticMarkup(
+    React.createElement(composerMod.PromptComposer, {
+      backend: "codex",
+      capabilities: DEFAULT_ADD_MENU_CAPABILITIES,
+      text: "",
+      onTextChange() {},
+      confirmedRunning: true,
+      compacting: true,
+    }),
+  );
+  assert.match(stopHtml, /data-role="composer-send-button"[^>]*aria-label="停止压缩"/, "PromptComposer 停止压缩态必须输出「停止压缩」");
+});
+
+// LP-0483：编辑框 10+ 状态动态 placeholder（含 dynamicSidePlaceholder）与模型按钮不可用/确认中/待生效/思考深度
+test("[LP-0483] 编辑框动态 placeholder 全状态矩阵（含 dynamicSidePlaceholder 与后台任务前缀）与模型按钮不可用/确认中状态", async () => {
+  const vmMod = await loadWorkspaceSsrModule("/src/workspace/conversation/composerViewModel.ts");
+  const menusMod = await loadWorkspaceSsrModule("/src/workspace/conversation/ComposerToolbarMenus.tsx");
+  const composerMod = await loadWorkspaceSsrModule("/src/workspace/conversation/PromptComposer.tsx");
+
+  // 1) 动态 placeholder 严格优先级矩阵
+  assert.equal(vmMod.deriveComposerSnapshot({ backend: "codex", deleting: true }).promptPlaceholder, "此会话正在删除或待核对删除结果，可在侧栏菜单核对…");
+  assert.equal(vmMod.deriveComposerSnapshot({ backend: "codex", connected: false }).promptPlaceholder, "连接已中断，可继续编辑草稿，恢复连接后发送…");
+  assert.equal(vmMod.deriveComposerSnapshot({ backend: "codex", compacting: true, queueOnly: true }).promptPlaceholder, "继续输入，发送后会排队等待压缩完成…");
+  assert.equal(vmMod.deriveComposerSnapshot({ backend: "codex", compacting: true, queueOnly: false }).promptPlaceholder, "可继续编辑草稿，压缩期间暂不能发送…");
+  assert.equal(
+    vmMod.deriveComposerSnapshot({ backend: "codex", active: true, sendMode: "steer", sessionSendModeSupported: true }).promptPlaceholder,
+    "继续输入，发送后将直接引导当前任务…",
+  );
+  assert.equal(
+    vmMod.deriveComposerSnapshot({ backend: "claude", active: true, claudeNativeQueue: true, remoteQueue: true }).promptPlaceholder,
+    "继续输入，消息会排队等待发送…",
+  );
+  assert.equal(
+    vmMod.deriveComposerSnapshot({ backend: "claude", active: true, claudeNativeQueue: true, remoteQueue: false }).promptPlaceholder,
+    "继续输入，消息会进入 Claude 原生队列…",
+  );
+  assert.equal(
+    vmMod.deriveComposerSnapshot({ backend: "claude", active: true, claudeNativeQueue: false }).promptPlaceholder,
+    "Claude 正在执行，可停止后发送新消息…",
+  );
+  assert.equal(vmMod.deriveComposerSnapshot({ backend: "codex", active: true, serviceSide: true }).promptPlaceholder, "继续输入，消息会排队等待当前任务完成…");
+  assert.equal(vmMod.deriveComposerSnapshot({ backend: "codex", active: true, serviceSide: false }).promptPlaceholder, "补充要求，会使用原生消息队列…");
+  // 侧边面板 dynamicSidePlaceholder（桌面 vs 触屏）
+  const sideEnterDesktop = vmMod.deriveComposerSnapshot({
+    backend: "codex",
+    fixedThread: true,
+    dynamicSidePlaceholder: true,
+    sendShortcut: "enter",
+    touchOnly: false,
+    isMac: false,
+  });
+  assert.match(sideEnterDesktop.promptPlaceholder, /Enter 发送/);
+  const sideTouch = vmMod.deriveComposerSnapshot({
+    backend: "codex",
+    fixedThread: true,
+    dynamicSidePlaceholder: true,
+    sendShortcut: "enter",
+    touchOnly: true,
+  });
+  assert.doesNotMatch(sideTouch.promptPlaceholder, /Enter 发送/);
+  // 后台任务前缀覆盖只读/离线/运行/空闲全部提示
+  assert.equal(
+    vmMod.deriveComposerSnapshot({ backend: "codex", connected: false, hasBackgroundTasks: true }).promptPlaceholder,
+    "后台任务执行中，连接已中断，可继续编辑草稿，恢复连接后发送…",
+  );
+
+  // PromptComposer 真实渲染动态 placeholder（如断线态）
+  const offlineHtml = renderToStaticMarkup(
+    React.createElement(composerMod.PromptComposer, {
+      backend: "codex",
+      capabilities: DEFAULT_ADD_MENU_CAPABILITIES,
+      text: "",
+      onTextChange() {},
+      connected: false,
+    }),
+  );
+  assert.match(offlineHtml, /连接已中断，可继续编辑草稿，恢复连接后发送…/, "PromptComposer 必须渲染 deriveComposerSnapshot 的动态 placeholder");
+
+  // 2) 模型按钮：无模型不可用 / 加载中 / 确认中 / 待生效 / · 思考深度：
+  const unavailableHtml = renderToStaticMarkup(
+    React.createElement(menusMod.ComposerModelEffortMenu, {
+      backend: "claude",
+      models: [],
+      selectedModelId: "",
+      reasoningEffort: "",
+      showUnavailable: true,
+    }),
+  );
+  assert.match(unavailableHtml, /模型信息暂不可用/, "无模型目录时必须展示「模型信息暂不可用」");
+
+  const confirmingHtml = renderToStaticMarkup(
+    React.createElement(menusMod.ComposerModelEffortMenu, {
+      backend: "claude",
+      models: [{ id: "claude-opus-4-6", displayName: "Opus 4.6", supportedReasoningEfforts: ["low", "medium", "high"] }],
+      selectedModelId: "claude-opus-4-6",
+      reasoningEffort: "high",
+      nativeChangeState: "确认中",
+    }),
+  );
+  assert.match(confirmingHtml, /确认中/, "待确认模型变更时按钮必须展示「确认中」");
+  assert.match(confirmingHtml, /· 思考深度：高/, "模型按钮 title 必须包含「· 思考深度：」");
+});
+
+// LP-0484：模型按钮待生效悬停 title 追加「，原生确认后生效」与 deriveComposerSnapshot 完整导出 action/blockedBy/model
+test("[LP-0484] 模型按钮待生效悬停 title 追加「，原生确认后生效」与 snapshot 完整导出 action/blockedBy/model", async () => {
+  const vmMod = await loadWorkspaceSsrModule("/src/workspace/conversation/composerViewModel.ts");
+  const menusMod = await loadWorkspaceSsrModule("/src/workspace/conversation/ComposerToolbarMenus.tsx");
+
+  const snapConfirming = vmMod.deriveComposerSnapshot({
+    backend: "claude",
+    action: "send",
+    models: [{ id: "claude-opus-4-6", displayName: "Opus 4.6", supportedReasoningEfforts: ["low", "medium", "high"] }],
+    selectedModelId: "claude-opus-4-6",
+    reasoningEffort: "high",
+    pendingModelChange: { state: "confirming" },
+  });
+  assert.equal(snapConfirming.action, "send");
+  assert.equal(snapConfirming.model.nativeChangeState, "确认中");
+  assert.equal(snapConfirming.model.modelTitle, "模型：Opus 4.6 · 思考深度：高 · 确认中，原生确认后生效");
+
+  const snapPending = vmMod.deriveComposerSnapshot({
+    backend: "claude",
+    action: "send",
+    models: [{ id: "claude-opus-4-6", displayName: "Opus 4.6" }],
+    selectedModelId: "claude-opus-4-6",
+    pendingEffortChange: { state: "pending" },
+  });
+  assert.equal(snapPending.model.nativeChangeState, "待生效");
+  assert.equal(snapPending.model.modelTitle, "模型：Opus 4.6 · 待生效，原生确认后生效");
+
+  const snapBlocked = vmMod.deriveComposerSnapshot({
+    backend: "codex",
+    action: "send",
+    connected: false,
+    blockedBy: "offline",
+  });
+  assert.equal(snapBlocked.blockedBy, "offline");
+  assert.equal(snapBlocked.sendTitle, "连接中断，恢复连接后可发送");
+
+  const pendingHtml = renderToStaticMarkup(
+    React.createElement(menusMod.ComposerModelEffortMenu, {
+      backend: "claude",
+      models: [{ id: "claude-opus-4-6", displayName: "Opus 4.6", supportedReasoningEfforts: ["low", "medium", "high"] }],
+      selectedModelId: "claude-opus-4-6",
+      reasoningEffort: "high",
+      nativeChangeState: "待生效",
+    }),
+  );
+  assert.match(pendingHtml, /title="模型：Opus 4\.6 · 思考深度：高 · 待生效，原生确认后生效"/, "模型按钮悬停 title 必须拼接「，原生确认后生效」");
+});
+
+// LP-0085 (C2-0035)：旧用例 scripts/conversation-pane-dom.test.mjs:539,618-663
+// 「真实浏览器交互回归：侧边 + 弹层点击/收起、持久侧边回收、Esc 隔离、连接去重与缺失重查」
+// 持久侧边（capabilities.canUseGoalAndSchedule === true）允许 + 弹层「目标模式」与 / 菜单目标命令，临时侧边（false）仍屏蔽。
+test("[LP-0085 C2-0035] 持久侧边 + 弹层目标模式与 / 菜单目标命令开放，临时侧边与禁用目标能力的侧边保持屏蔽", async () => {
+  const vmMod = await loadWorkspaceSsrModule("/src/workspace/conversation/composerViewModel.ts");
+  const modelMod = await loadWorkspaceSsrModule("/src/workspace/conversation/promptComposerModel.ts");
+  const rulesMod = await loadWorkspaceSsrModule("/src/protocol/composer/composer-rules.ts");
+  const acMod = await loadWorkspaceSsrModule("/src/workspace/conversation/composerAutocompleteModel.ts");
+  const menusMod = await loadWorkspaceSsrModule("/src/workspace/conversation/ComposerToolbarMenus.tsx");
+
+  const persistentThreadMeta = {
+    id: "side-persistent-1",
+    title: "持久侧边测试",
+    viewKind: "side",
+    ephemeral: false,
+    status: { type: "idle" },
+    capabilities: { compact: true, goalComposer: true },
+  };
+  const ephemeralThreadMeta = {
+    id: "side-ephemeral-1",
+    title: "临时侧边测试",
+    viewKind: "side",
+    ephemeral: true,
+    status: { type: "idle" },
+    capabilities: { compact: true, goalComposer: false },
+  };
+  const persistentCaps = { ...DEFAULT_ADD_MENU_CAPABILITIES, canUseGoalAndSchedule: true };
+  const ephemeralCaps = { ...DEFAULT_ADD_MENU_CAPABILITIES, canUseGoalAndSchedule: false };
+
+  // 1) buildPromptComposerRuntimeView：持久侧边允许目标，临时侧边与显式关闭 goalComposer 的侧边保持关闭
+  const persistentView = vmMod.buildPromptComposerRuntimeView(
+    {
+      backend: "codex",
+      isSidePane: true,
+      paneId: "side-pane-side-persistent-1",
+      threadId: "side-persistent-1",
+      capabilities: persistentCaps,
+      text: "",
+      onTextChange() {},
+      connected: true,
+    },
+    {
+      selectedThreadId: "side-persistent-1",
+      sessionCapabilities: { goalComposer: true, localFileInput: true, imageInput: true },
+      threadMeta: persistentThreadMeta,
+    },
+  );
+  assert.equal(persistentView.goalSupported, true, "持久侧边 capabilities.canUseGoalAndSchedule=true 时 goalSupported 必须为 true");
+  assert.equal(persistentView.guards.snapshot.isTemporarySideThread, false, "持久侧边门禁快照 isTemporarySideThread 必须为 false");
+  assert.equal(persistentView.guards.startGoal.allowed, true, "持久侧边 startGoal 门禁必须放行");
+
+  const ephemeralView = vmMod.buildPromptComposerRuntimeView(
+    {
+      backend: "codex",
+      isSidePane: true,
+      paneId: "side-pane-side-ephemeral-1",
+      threadId: "side-ephemeral-1",
+      capabilities: ephemeralCaps,
+      text: "",
+      onTextChange() {},
+      connected: true,
+    },
+    {
+      selectedThreadId: "side-ephemeral-1",
+      sessionCapabilities: { goalComposer: true, localFileInput: true, imageInput: true },
+      threadMeta: ephemeralThreadMeta,
+    },
+  );
+  assert.equal(ephemeralView.goalSupported, false, "临时侧边 capabilities.canUseGoalAndSchedule=false 时 goalSupported 必须为 false");
+  assert.equal(ephemeralView.guards.snapshot.isTemporarySideThread, true, "临时侧边门禁快照 isTemporarySideThread 必须为 true");
+  assert.equal(ephemeralView.guards.startGoal.allowed, false, "临时侧边 startGoal 门禁必须拦截");
+
+  const persistentDisabledByThread = vmMod.buildPromptComposerRuntimeView(
+    {
+      backend: "codex",
+      isSidePane: true,
+      paneId: "side-pane-side-persistent-1",
+      threadId: "side-persistent-1",
+      capabilities: persistentCaps,
+      text: "",
+      onTextChange() {},
+      connected: true,
+    },
+    {
+      selectedThreadId: "side-persistent-1",
+      sessionCapabilities: { goalComposer: true },
+      threadMeta: { ...persistentThreadMeta, capabilities: { compact: true, goalComposer: false } },
+    },
+  );
+  assert.equal(persistentDisabledByThread.goalSupported, false, "持久侧边但 thread.capabilities.goalComposer=false 时不得开放目标模式");
+
+  // 2) buildPromptComposerAddMenuGuardSnapshot：持久侧边 supportsGoal=true，临时侧边即使外部误传 goalSupported=true 仍为 false
+  const persistentSnap = modelMod.buildPromptComposerAddMenuGuardSnapshot(
+    {
+      backend: "codex",
+      isSidePane: true,
+      capabilities: persistentCaps,
+      text: "",
+      onTextChange() {},
+      connected: true,
+    },
+    {
+      selectedThreadId: "side-persistent-1",
+      threadMeta: persistentThreadMeta,
+      goalSupported: persistentView.goalSupported,
+      sending: false,
+      queuedEditState: "",
+      permissionsSaving: false,
+      fastSaving: false,
+    },
+  );
+  assert.equal(persistentSnap.supportsGoal, true, "持久侧边 + 菜单门禁快照 supportsGoal 必须为 true");
+  assert.equal(persistentSnap.isTemporarySideThread, false, "持久侧边 + 菜单门禁快照 isTemporarySideThread 必须为 false");
+
+  const ephemeralSnap = modelMod.buildPromptComposerAddMenuGuardSnapshot(
+    {
+      backend: "codex",
+      isSidePane: true,
+      capabilities: ephemeralCaps,
+      text: "",
+      onTextChange() {},
+      connected: true,
+    },
+    {
+      selectedThreadId: "side-ephemeral-1",
+      threadMeta: ephemeralThreadMeta,
+      goalSupported: true,
+      sending: false,
+      queuedEditState: "",
+      permissionsSaving: false,
+      fastSaving: false,
+    },
+  );
+  assert.equal(ephemeralSnap.supportsGoal, false, "临时侧边 + 菜单门禁快照 supportsGoal 必须恒为 false");
+  assert.equal(ephemeralSnap.isTemporarySideThread, true, "临时侧边 + 菜单门禁快照 isTemporarySideThread 必须为 true");
+
+  // 3) resolveComposerAddMenuDescriptors & buildComposerAddMenuItems：持久侧边展示并可切换「目标模式」↔「取消目标模式」，临时侧边隐藏
+  let toggledCount = 0;
+  const persistentAddBefore = rulesMod.resolveComposerAddMenuDescriptors({
+    capabilities: persistentCaps,
+    isSidePane: true,
+    inlineDescriptions: false,
+    canCompact: true,
+    goalSupported: persistentView.goalSupported,
+    goalMode: false,
+    guardSnapshot: persistentSnap,
+    onTriggerCompaction() {},
+    onToggleGoalMode() {
+      toggledCount += 1;
+    },
+    onPickFilesAndFolders() {},
+    onPickImages() {},
+  });
+  const compactDescriptor = persistentAddBefore.find(item => item.id === "compact");
+  const goalDescriptorBefore = persistentAddBefore.find(item => item.id === "goal");
+  assert.ok(compactDescriptor, "侧边 + 菜单应包含压缩上下文选项");
+  assert.ok(goalDescriptorBefore, "持久侧边 + 菜单应包含目标模式选项");
+  assert.equal(goalDescriptorBefore.label, "目标模式", "未激活时完整标题应为「目标模式」");
+  assert.equal(goalDescriptorBefore.disabled, false, "持久侧边目标模式菜单项必须可点击");
+  goalDescriptorBefore.action?.();
+  assert.equal(toggledCount, 1, "点击持久侧边目标模式菜单项必须真实触发回调");
+
+  const persistentAddAfter = menusMod.buildComposerAddMenuItems({
+    capabilities: persistentCaps,
+    isSidePane: true,
+    inlineDescriptions: false,
+    canCompact: true,
+    goalSupported: persistentView.goalSupported,
+    goalMode: true,
+    guardSnapshot: { ...persistentSnap, goalMode: true },
+    onTriggerCompaction() {},
+    onToggleGoalMode() {},
+    onPickFilesAndFolders() {},
+    onPickImages() {},
+  });
+  const goalDescriptorAfter = persistentAddAfter.find(item => item.id === "goal");
+  assert.ok(goalDescriptorAfter, "激活目标模式后持久侧边 + 菜单仍应包含目标项");
+  assert.equal(goalDescriptorAfter.label, "取消目标模式", "激活目标模式后菜单文案必须切换为「取消目标模式」");
+  assert.equal(goalDescriptorAfter.disabled, false, "取消目标模式必须保持可点击");
+
+  const persistentInlineItems = rulesMod.resolveComposerAddMenuDescriptors({
+    capabilities: persistentCaps,
+    isSidePane: true,
+    inlineDescriptions: true,
+    goalMode: false,
+    guardSnapshot: persistentSnap,
+    onToggleGoalMode() {},
+    onPickFilesAndFolders() {},
+    onPickImages() {},
+  });
+  assert.equal(
+    persistentInlineItems.some(item => item.id === "goal" && item.disabled === false),
+    true,
+    "持久侧边未显式传 goalSupported 时也应按 canUseGoalAndSchedule=true 展示目标项",
+  );
+
+  const persistentExplicitFalse = rulesMod.resolveComposerAddMenuDescriptors({
+    capabilities: persistentCaps,
+    isSidePane: true,
+    goalSupported: false,
+    onToggleGoalMode() {},
+    onPickFilesAndFolders() {},
+    onPickImages() {},
+  });
+  assert.equal(
+    persistentExplicitFalse.some(item => item.id === "goal"),
+    false,
+    "持久侧边显式传入 goalSupported=false 时必须隐藏目标项",
+  );
+
+  const ephemeralAdd = rulesMod.resolveComposerAddMenuDescriptors({
+    capabilities: ephemeralCaps,
+    isSidePane: true,
+    inlineDescriptions: false,
+    goalSupported: true,
+    guardSnapshot: ephemeralSnap,
+    onToggleGoalMode() {},
+    onPickFilesAndFolders() {},
+    onPickImages() {},
+  });
+  assert.equal(
+    ephemeralAdd.some(item => item.id === "goal"),
+    false,
+    "临时侧边 + 菜单不得包含目标模式选项",
+  );
+
+  // 4) buildBuiltinSlashCommandItems：持久侧边 / 菜单展示目标命令，临时侧边隐藏目标命令
+  const persistentSlash = acMod.buildBuiltinSlashCommandItems({
+    isSidePane: true,
+    canCompact: true,
+    hasCompactHandler: true,
+    goalSupported: persistentView.goalSupported,
+    goalMode: false,
+    hasGoalHandler: true,
+  });
+  const persistentGoalCmd = persistentSlash.find(item => item.id === "goal");
+  assert.ok(persistentGoalCmd, "持久侧边 / 菜单必须包含目标命令");
+  assert.equal(persistentGoalCmd.name, "目标");
+  assert.equal(persistentGoalCmd.disabled, false, "持久侧边 / 菜单目标命令必须可用");
+
+  const persistentSlashActive = acMod.buildBuiltinSlashCommandItems({
+    isSidePane: true,
+    goalSupported: true,
+    goalMode: true,
+    hasGoalHandler: true,
+  });
+  assert.equal(
+    persistentSlashActive.find(item => item.id === "goal")?.description,
+    "点击取消目标模式",
+    "目标模式已激活时持久侧边 / 菜单目标命令应提示「点击取消目标模式」",
+  );
+
+  const ephemeralSlash = acMod.buildBuiltinSlashCommandItems({
+    isSidePane: true,
+    canCompact: true,
+    hasCompactHandler: true,
+    goalSupported: ephemeralView.goalSupported,
+    hasGoalHandler: true,
+  });
+  assert.equal(
+    ephemeralSlash.some(item => item.id === "goal"),
+    false,
+    "临时侧边 / 菜单必须隐藏目标命令",
+  );
 });

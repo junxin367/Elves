@@ -51,6 +51,8 @@ interface SkillEditBodyProps {
   errors: typeof EMPTY_SKILL_ERRORS;
   saving: boolean;
   inputsDisabled: boolean;
+  formBodyRef: RefObject<HTMLDivElement | null>;
+  formErrorRef: RefObject<HTMLDivElement | null>;
   idInputRef: RefObject<HTMLInputElement | null>;
   nameInputRef: RefObject<HTMLInputElement | null>;
   onChangeId: (v: string) => void;
@@ -75,6 +77,8 @@ function SkillEditFormBody({
   errors,
   saving,
   inputsDisabled,
+  formBodyRef,
+  formErrorRef,
   idInputRef,
   nameInputRef,
   onChangeId,
@@ -84,7 +88,7 @@ function SkillEditFormBody({
   onToggleInstance,
 }: SkillEditBodyProps) {
   return (
-    <div className="flex flex-col gap-3">
+    <div ref={formBodyRef} className="flex flex-col gap-3">
       {/* 按 v0.1.3 基线还原（UIP-0269 手机连带）：.skill-modal-meta-grid 在 <=760px 窄屏折为单列，对齐 style.css:4825,4833。 */}
       <div className="grid grid-cols-2 gap-3 max-[760px]:grid-cols-1">
         <ModalFieldSlot label="目录标识（ID）" required hint={isEdit ? "编辑时不可修改" : "同步后的子目录名"} error={errors.id} reserveError>
@@ -141,10 +145,11 @@ function SkillEditFormBody({
           </span>
         </div>
       ) : null}
+      {/* 按 6072e9be6 恢复（LP-0723）：旧位置 assets/harness/features/settings/skills-modals.js:201-206 */}
       <ModalFieldSlot
         label="SKILL.md 正文"
         required
-        hint={`Markdown 正文（${formatByteSize(bodyBytes)} / ${formatByteSize(SKILL_BODY_MAX_BYTES)}）`}
+        hint={`支持 Markdown，保存时自动维护 YAML frontmatter（${formatByteSize(bodyBytes)} / ${formatByteSize(SKILL_BODY_MAX_BYTES)}）`}
         error={errors.body}
       >
         <Textarea
@@ -160,7 +165,7 @@ function SkillEditFormBody({
           className="min-h-[200px]"
         />
       </ModalFieldSlot>
-      {/* 用户要求：即使实例直读 ~/.agents/skills/（Codex / Antigravity），新建时也可自由取消勾选，未勾选时由后端写入禁用项。 */}
+      {/* 用户要求（2026-12-09）：即使实例直读 ~/.agents/skills/（Codex / Antigravity），新建时也可自由取消勾选，未勾选时后端自动写入对应的 config.toml / skills.json 禁用项。（LP-0723 按 6072e9be6 恢复） */}
       {!isEdit && instances.length > 0 ? (
         <TargetInstancesField
           label="创建后为以下实例启用"
@@ -173,7 +178,7 @@ function SkillEditFormBody({
       ) : null}
       {/* 用户要求：去除 MCP 与 Skill 弹窗底部多余的空错误占位元素（正文校验槽与表单提交错误槽），仅在出错时按需挂载显示，清除后立即移除。 */}
       {errors.form ? (
-        <div role="alert" className={ERR_TEXT}>
+        <div ref={formErrorRef} role="alert" className={ERR_TEXT}>
           {errors.form}
         </div>
       ) : null}
@@ -183,10 +188,13 @@ function SkillEditFormBody({
 
 export function SkillEditModal({ open, mode, skill = null, instances, existingIds, fetchDetail, onSave, onClose }: SkillEditModalProps) {
   const isEdit = mode === "edit" && Boolean(skill);
+  const formBodyRef = useRef<HTMLDivElement | null>(null);
+  const formErrorRef = useRef<HTMLDivElement | null>(null);
   const idInputRef = useRef<HTMLInputElement | null>(null);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
   const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
   const pendingEditFocusRef = useRef(false);
+  const [validationFailSeq, setValidationFailSeq] = useState(0);
   const [id, setId] = useState("");
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
@@ -272,6 +280,29 @@ export function SkillEditModal({ open, mode, skill = null, instances, existingId
     else onClose();
   };
 
+  // 按 6072e9be6 恢复（LP-0689）：旧位置 assets/harness/features/settings/extension-modals-common.js:213-244；
+  // 校验失败时自动聚焦首个 [aria-invalid="true"] 输入框或将错误节点滚入视口；提交/详情加载报错滚入视口。
+  useEffect(() => {
+    if (!open || validationFailSeq === 0) return;
+    const bodyEl = formBodyRef.current;
+    if (!bodyEl) return;
+    const firstInvalid = bodyEl.querySelector<HTMLElement>('[aria-invalid="true"]');
+    if (firstInvalid) {
+      firstInvalid.focus();
+      firstInvalid.scrollIntoView?.({ block: "nearest" });
+    } else {
+      bodyEl.querySelector<HTMLElement>('[role="alert"]')?.scrollIntoView?.({ block: "nearest" });
+    }
+    if (errors.body) {
+      const bodySlot = bodyEl.querySelector<HTMLElement>('textarea[aria-label="SKILL.md 正文内容"]')?.parentElement;
+      bodySlot?.querySelector<HTMLElement>('[role="alert"]')?.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [errors.body, open, validationFailSeq]);
+
+  useEffect(() => {
+    if (open && errors.form) formErrorRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [errors.form, open]);
+
   const handleSubmit = async () => {
     if (saving || loadingDetail || detailError) return;
     const draft: SkillDraftInput = {
@@ -284,6 +315,7 @@ export function SkillEditModal({ open, mode, skill = null, instances, existingId
     const check = validateSkillDraft({ ...draft, id }, { mode: isEdit ? "update" : "create", existingIds });
     if (!check.valid) {
       setErrors({ ...check.errors, form: "" });
+      setValidationFailSeq(seq => seq + 1);
       return;
     }
     setSaving(true);
@@ -292,7 +324,7 @@ export function SkillEditModal({ open, mode, skill = null, instances, existingId
       await onSave({ mode: isEdit ? "edit" : "create", draft });
       onClose();
     } catch (err) {
-      setErrors(p => ({ ...p, form: err instanceof Error && err.message ? err.message : "保存失败，请重试" }));
+      setErrors(p => ({ ...p, form: err instanceof Error && err.message ? err.message : "保存失败，请核对后重试" }));
     } finally {
       setSaving(false);
     }
@@ -351,6 +383,8 @@ export function SkillEditModal({ open, mode, skill = null, instances, existingId
           errors={errors}
           saving={saving}
           inputsDisabled={inputsDisabled}
+          formBodyRef={formBodyRef}
+          formErrorRef={formErrorRef}
           idInputRef={idInputRef}
           nameInputRef={nameInputRef}
           onChangeId={v => {
@@ -444,6 +478,11 @@ export function SkillImportModal({ open, discovered, instances, onImport, onClos
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [importing, setImporting] = useState(false);
   const [error, setError] = useState("");
+  const importErrorRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (open && error) importErrorRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [error, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -482,14 +521,13 @@ export function SkillImportModal({ open, discovered, instances, onImport, onClos
       }}
       footer={
         <>
+          {/* 按 6072e9be6 恢复（LP-0690）：旧位置 assets/harness/features/settings/extension-modals-common.js:300-348 */}
           <Button variant="secondary" size="md" disabled={importing} onClick={onClose}>
-            取消
+            关闭
           </Button>
-          {items.length > 0 ? (
-            <Button variant="primary" size="md" loading={importing} disabled={selectedIds.size === 0} onClick={() => void handleConfirm()}>
-              {importing ? "正在导入" : `导入所选（${selectedIds.size}）`}
-            </Button>
-          ) : null}
+          <Button variant="primary" size="md" loading={importing} disabled={items.length === 0 || selectedIds.size === 0} onClick={() => void handleConfirm()}>
+            {importing ? "正在导入" : selectedIds.size > 0 ? `导入所选（${selectedIds.size}）` : "导入所选"}
+          </Button>
         </>
       }
     >
@@ -554,7 +592,7 @@ export function SkillImportModal({ open, discovered, instances, onImport, onClos
             </label>
           ))}
           {error ? (
-            <div role="alert" className={ERR_TEXT}>
+            <div ref={importErrorRef} role="alert" className={ERR_TEXT}>
               {error}
             </div>
           ) : null}

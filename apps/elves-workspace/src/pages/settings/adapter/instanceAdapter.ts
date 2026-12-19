@@ -109,6 +109,8 @@ export interface InstanceSettingsAdapter {
     displayPrefs?: InstanceDisplayPreferences,
     options?: { quietMaxAgeMs?: number },
   ) => Promise<EnvironmentsReadResult>;
+  /** 按 6072e9be6 恢复（LP-0437）：只读读取当前 owner 缓存的实例目录，不发起新的环境扫描。 */
+  peekEnvironments?: () => EnvironmentsReadResult | null;
   readInstanceSettings: (instanceId: string, section: InstanceSettingsSection, options?: ReadInstanceSettingsOptions) => Promise<InstanceSettingsPayload>;
   saveInstanceSettings: (input: SaveInstanceSettingsInput, signal?: AbortSignal) => Promise<InstanceSettingsPayload>;
   resetInstanceMemories: (input: ResetInstanceMemoriesInput, signal?: AbortSignal) => Promise<InstanceSettingsPayload>;
@@ -630,57 +632,84 @@ export function createInstanceSettingsAdapter(client: SettingsHttpClient, ctx: I
     return storeInstanceSettings(instanceId, "general", validated, override);
   };
 
+  const applyDisplayPrefsToResult = (result: EnvironmentsReadResult, displayPrefs?: InstanceDisplayPreferences): EnvironmentsReadResult => {
+    if (!displayPrefs) return result;
+    return {
+      ...result,
+      instances: result.instances.map(inst => ({
+        ...inst,
+        displayed: computeInstanceDisplayed(inst, displayPrefs),
+      })),
+    };
+  };
+
+  // 按 6072e9be6 恢复（LP-0700 / LP-0665）：旧位置 features/settings/instance-settings-cache.js:358-393、features/session/instance-catalog.js:78-107；
+  // 携带 displayPrefs 时同样参与同 owner 在途复用与 force=true 排队等待，等待结束后 owner 变更抛 AbortError('实例检测已失效')。
+  const readEnvironments: InstanceSettingsAdapter["readEnvironments"] = async (force = false, signal, displayPrefs, options = {}) => {
+    const owner = resetOnOwnerChange();
+    const quietMaxAgeMs = options.quietMaxAgeMs ?? 0;
+    if (force && quietMaxAgeMs > 0 && envSnapshot?.owner === owner && envSnapshot.forcedAt > 0 && Date.now() - envSnapshot.forcedAt < quietMaxAgeMs) {
+      return applyDisplayPrefsToResult(envSnapshot.value, displayPrefs);
+    }
+    if (envInflight?.owner === owner) {
+      if (!force || envInflight.force) {
+        return envInflight.promise.then(res => applyDisplayPrefsToResult(res, displayPrefs));
+      }
+      await envInflight.promise.catch(() => {});
+      if (owner !== computeOwner()) {
+        throw new DOMException("实例检测已失效", "AbortError");
+      }
+      return readEnvironments(true, signal, displayPrefs, options);
+    }
+    if (!force && envSnapshot?.owner === owner && Date.now() - envSnapshot.loadedAt < SETTINGS_FRESH_MS) {
+      return applyDisplayPrefsToResult(envSnapshot.value, displayPrefs);
+    }
+    const req = { owner, force, promise: null as unknown as Promise<EnvironmentsReadResult> };
+    req.promise = client
+      .post("/api/settings/environments", { force: Boolean(force) }, { signal })
+      .then(response => {
+        if (owner !== computeOwner()) {
+          throw new DOMException("实例检测结果已失效", "AbortError");
+        }
+        const root = asRecord(response);
+        const environments = Array.isArray(root.environments) ? root.environments : [];
+        const effectivePrefs = displayPrefs ?? (root.shared ? extractInstanceDisplayPreferences(root.shared) : undefined);
+        const instances = normalizeEnvironmentInstances(root.instances, environments, effectivePrefs);
+        for (const inst of instances) {
+          knownInstances.set(inst.id, {
+            id: inst.id,
+            backend: inst.backend,
+            environmentId: inst.environmentId,
+            distribution: inst.distribution,
+            user: inst.user,
+            home: inst.home,
+            executable: inst.executable,
+            installed: inst.installed,
+            error: inst.error,
+          });
+        }
+        const result: EnvironmentsReadResult = {
+          environments,
+          types: Array.isArray(root.types) ? root.types : [],
+          instances,
+        };
+        const now = Date.now();
+        const prevForcedAt = envSnapshot?.owner === owner ? envSnapshot.forcedAt : 0;
+        envSnapshot = { owner, value: result, loadedAt: now, forcedAt: force ? now : prevForcedAt };
+        return result;
+      })
+      .finally(() => {
+        if (envInflight === req) envInflight = null;
+      });
+    envInflight = req;
+    return req.promise;
+  };
+
   return {
-    readEnvironments: async (force = false, signal, displayPrefs, options = {}) => {
+    readEnvironments,
+    peekEnvironments: () => {
       const owner = resetOnOwnerChange();
-      const quietMaxAgeMs = options.quietMaxAgeMs ?? 0;
-      if (force && quietMaxAgeMs > 0 && envSnapshot?.owner === owner && envSnapshot.forcedAt > 0 && Date.now() - envSnapshot.forcedAt < quietMaxAgeMs) {
-        return envSnapshot.value;
-      }
-      if (!force && !displayPrefs && envSnapshot?.owner === owner && Date.now() - envSnapshot.loadedAt < SETTINGS_FRESH_MS) {
-        return envSnapshot.value;
-      }
-      if (!displayPrefs && envInflight?.owner === owner && (!force || envInflight.force)) {
-        return envInflight.promise;
-      }
-      const req = { owner, force, promise: null as unknown as Promise<EnvironmentsReadResult> };
-      req.promise = client
-        .post("/api/settings/environments", { force: Boolean(force) }, { signal })
-        .then(response => {
-          const root = asRecord(response);
-          const environments = Array.isArray(root.environments) ? root.environments : [];
-          const effectivePrefs = displayPrefs ?? (root.shared ? extractInstanceDisplayPreferences(root.shared) : undefined);
-          const instances = normalizeEnvironmentInstances(root.instances, environments, effectivePrefs);
-          for (const inst of instances) {
-            knownInstances.set(inst.id, {
-              id: inst.id,
-              backend: inst.backend,
-              environmentId: inst.environmentId,
-              distribution: inst.distribution,
-              user: inst.user,
-              home: inst.home,
-              executable: inst.executable,
-              installed: inst.installed,
-              error: inst.error,
-            });
-          }
-          const result: EnvironmentsReadResult = {
-            environments,
-            types: Array.isArray(root.types) ? root.types : [],
-            instances,
-          };
-          if (owner === computeOwner()) {
-            const now = Date.now();
-            const prevForcedAt = envSnapshot?.owner === owner ? envSnapshot.forcedAt : 0;
-            envSnapshot = { owner, value: result, loadedAt: now, forcedAt: force ? now : prevForcedAt };
-          }
-          return result;
-        })
-        .finally(() => {
-          if (envInflight === req) envInflight = null;
-        });
-      envInflight = req;
-      return req.promise;
+      return envSnapshot && envSnapshot.owner === owner ? envSnapshot.value : null;
     },
 
     readInstanceSettings: async (instanceId, section, options = {}) => {

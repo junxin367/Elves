@@ -1,30 +1,40 @@
-import { Icon, type IconName, cn } from "@elves/ui";
-import { type RefObject, type TransitionEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { prefersReducedMotion } from "../../../../../packages/elves-ui/src/lib/motion";
+import { Icon, cn } from "@elves/ui";
+import { type RefObject, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { handleOverlayEscape, pathContainsNode, registerOverlay } from "../../protocol/core/overlay-coordinator";
 import {
   type ExtractedSelectionQuoteCandidate,
   extractSelectionQuoteCandidate,
   quoteDisplayLabel,
-  quoteIconName,
   resolveContextMenuQuoteAction,
 } from "./composerFileMentions";
 import type { TopQuoteCard } from "./conversationCoreModel";
+import {
+  DesktopSelectionToolbarView,
+  type FloatingBarPosition,
+  type FloatingSelectionQuotePayload,
+  type MessageQuotePillClickEventLike,
+  clearBrowserSelection,
+  createQuoteSelectionOverlayDescriptor,
+  executeMobileQuoteDockReturn,
+  executeQuoteToolbarCopy,
+  handleMessageQuotePillClick,
+  isTouchOrMobileEnvironment,
+  notifyQuoteAdded,
+  toSelectionQuotePayload,
+  useDesktopSelectionBarTransition,
+} from "./QuoteSelectionToolbarParts";
+import { resolveQuoteIconMeta } from "./UserMessageLayers";
 
-export { resolveContextMenuQuoteAction };
-
-export interface FloatingSelectionQuotePayload {
-  readonly text: string;
-  readonly messageId?: string;
-  readonly kind: TopQuoteCard["kind"];
-  readonly role?: string;
-  readonly sourcePath?: string;
-  readonly sourceProjectId?: string;
-  readonly sourceThreadId?: string;
-  readonly lineStart?: number;
-  readonly lineEnd?: number;
-  readonly language?: string;
-  readonly inMobileFullScreen?: boolean;
-}
+export {
+  type FloatingSelectionQuotePayload,
+  type MessageQuotePillClickEventLike,
+  createQuoteSelectionOverlayDescriptor,
+  executeMobileQuoteDockReturn,
+  executeQuoteToolbarCopy,
+  handleMessageQuotePillClick,
+  notifyQuoteAdded,
+  resolveContextMenuQuoteAction,
+};
 
 export interface QuoteSelectionToolbarProps {
   readonly containerRef: RefObject<HTMLElement | null>;
@@ -34,49 +44,11 @@ export interface QuoteSelectionToolbarProps {
   readonly inMobileFullScreen?: boolean;
   readonly collectedQuoteCount?: number;
   readonly onReturnToConversationFromMobileScreen?: () => void;
-  readonly onQuoteSelection: (payload: FloatingSelectionQuotePayload) => void;
+  readonly onQuoteSelection: (payload: FloatingSelectionQuotePayload) => boolean | { readonly ok?: boolean; readonly count?: number } | void;
   readonly onCopySelection?: (text: string) => void;
 }
 
-interface FloatingBarPosition {
-  readonly left: number;
-  readonly top: number;
-  readonly candidate: ExtractedSelectionQuoteCandidate;
-}
-
 const MOBILE_DEBOUNCE_MS = 220;
-// 按 v0.1.3 基线还原（UIP-0163 / style.css:4987-4989）：PC 划词浮动工具条关闭淡出时长 120ms ease。
-const DESKTOP_EXIT_MS = 120;
-
-function findActiveToolbarTransition(el: HTMLElement | null): Animation | null {
-  if (!el || typeof el.getAnimations !== "function") return null;
-  try {
-    return (
-      el.getAnimations().find(anim => {
-        const prop = (anim as CSSTransition).transitionProperty;
-        return (prop === "opacity" || prop === "transform") && (anim.playState === "running" || anim.playState === "paused");
-      }) ?? null
-    );
-  } catch {
-    return null;
-  }
-}
-
-function isTouchOrMobileEnvironment(isAndroidContainer: boolean): boolean {
-  if (isAndroidContainer) return true;
-  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
-  if (window.matchMedia("(hover: none) and (pointer: coarse)").matches) return true;
-  if (window.matchMedia("(max-width: 760px)").matches && window.matchMedia("(pointer: coarse)").matches) return true;
-  return false;
-}
-
-function clearBrowserSelection(): void {
-  try {
-    window.getSelection?.()?.removeAllRanges?.();
-  } catch {
-    // 忽略清理选区异常
-  }
-}
 
 /**
  * 计算 PC 划词浮动条坐标（D-Quote：支持传入 `getBoundingClientRect()` 真实测量宽高，首次挂载前以兜底初值入场并在 `useLayoutEffect` 中按真实尺寸精准对齐）。
@@ -109,321 +81,90 @@ function computeDesktopBarCoords(
   return { left: Math.round(left), top: Math.round(Math.max(margin, top)) };
 }
 
-function mapQuoteIconName(quote: TopQuoteCard): IconName {
-  const raw = quoteIconName({
-    kind: quote.kind,
-    path: quote.sourcePath,
-    fileKind: quote.fileKind,
-  });
-  if (raw === "folder") return "folderClosed";
-  if (raw === "document" || raw === "fileChange") return "file";
-  if (raw === "code") return "terminal";
-  return "quote";
-}
-
-function toPayload(candidate: ExtractedSelectionQuoteCandidate): FloatingSelectionQuotePayload {
-  const q = candidate.quote;
-  return {
-    text: q.text,
-    kind: q.kind ?? "message",
-    ...(q.sourceMessageId ? { messageId: q.sourceMessageId } : {}),
-    ...(q.role ? { role: q.role } : {}),
-    ...(q.sourcePath ? { sourcePath: q.sourcePath } : {}),
-    ...(q.sourceProjectId ? { sourceProjectId: q.sourceProjectId } : {}),
-    ...(q.sourceThreadId ? { sourceThreadId: q.sourceThreadId } : {}),
-    ...(q.lineStart ? { lineStart: q.lineStart } : {}),
-    ...(q.lineEnd ? { lineEnd: q.lineEnd } : {}),
-    ...(q.language ? { language: q.language } : {}),
-    inMobileFullScreen: candidate.inMobileFullScreen,
-  };
-}
-
-// 按 v0.1.3 基线还原（UIP-0163 / features/quotes/toolbar.js & style.css:4987-4989）：
-// 管理 PC 划词浮动条的显示、立即收起与 .is-closing 120ms ease（opacity 1→0、translateY 0→4px）退场过渡。
-function useDesktopSelectionBarTransition() {
-  const [desktopBar, setDesktopBar] = useState<FloatingBarPosition | null>(null);
-  const [desktopClosing, setDesktopClosing] = useState(false);
-  const desktopToolbarRef = useRef<HTMLDivElement | null>(null);
-  const desktopBarRef = useRef<FloatingBarPosition | null>(null);
-  const desktopClosingRef = useRef(false);
-  const closingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const closingSeqRef = useRef(0);
-
-  const cancelClosingTimer = useCallback(() => {
-    if (closingTimerRef.current !== null) {
-      clearTimeout(closingTimerRef.current);
-      closingTimerRef.current = null;
-    }
-  }, []);
-
-  const hideDesktopBarImmediate = useCallback(() => {
-    closingSeqRef.current += 1;
-    cancelClosingTimer();
-    desktopBarRef.current = null;
-    desktopClosingRef.current = false;
-    setDesktopClosing(false);
-    setDesktopBar(null);
-  }, [cancelClosingTimer]);
-
-  const openDesktopBar = useCallback(
-    (next: FloatingBarPosition) => {
-      closingSeqRef.current += 1;
-      cancelClosingTimer();
-      desktopClosingRef.current = false;
-      desktopBarRef.current = next;
-      setDesktopClosing(false);
-      setDesktopBar(next);
-    },
-    [cancelClosingTimer],
-  );
-
-  const finishCloseDesktopBar = useCallback(
-    (expectedSeq: number) => {
-      if (closingSeqRef.current !== expectedSeq) return;
-      cancelClosingTimer();
-      desktopClosingRef.current = false;
-      desktopBarRef.current = null;
-      setDesktopClosing(false);
-      setDesktopBar(null);
-    },
-    [cancelClosingTimer],
-  );
-
-  const closeDesktopBar = useCallback(() => {
-    if (!desktopBarRef.current || desktopClosingRef.current) return;
-    if (prefersReducedMotion()) {
-      hideDesktopBarImmediate();
-      return;
-    }
-    const seq = closingSeqRef.current + 1;
-    closingSeqRef.current = seq;
-    cancelClosingTimer();
-    desktopClosingRef.current = true;
-    setDesktopClosing(true);
-    closingTimerRef.current = setTimeout(() => {
-      closingTimerRef.current = null;
-      if (closingSeqRef.current !== seq) return;
-      const activeAnim = findActiveToolbarTransition(desktopToolbarRef.current);
-      if (activeAnim?.finished) {
-        void activeAnim.finished.then(
-          () => finishCloseDesktopBar(seq),
-          () => finishCloseDesktopBar(seq),
-        );
-        return;
-      }
-      finishCloseDesktopBar(seq);
-    }, DESKTOP_EXIT_MS);
-  }, [cancelClosingTimer, finishCloseDesktopBar, hideDesktopBarImmediate]);
-
-  const handleDesktopToolbarTransitionEnd = useCallback(
-    (event: TransitionEvent<HTMLDivElement>) => {
-      if (!desktopClosingRef.current) return;
-      if (event.target !== event.currentTarget) return;
-      if (event.propertyName !== "opacity" && event.propertyName !== "transform") return;
-      finishCloseDesktopBar(closingSeqRef.current);
-    },
-    [finishCloseDesktopBar],
-  );
-
-  useEffect(() => () => cancelClosingTimer(), [cancelClosingTimer]);
-
-  return {
-    desktopBar,
-    desktopClosing,
-    desktopToolbarRef,
-    desktopBarRef,
-    openDesktopBar,
-    closeDesktopBar,
-    hideDesktopBarImmediate,
-    handleDesktopToolbarTransitionEnd,
-  };
-}
-
-function DesktopSelectionToolbarView({
-  desktopBar,
-  desktopClosing,
-  desktopToolbarRef,
-  onTransitionEnd,
-  onQuote,
-  onCopy,
-}: {
-  readonly desktopBar: FloatingBarPosition;
-  readonly desktopClosing: boolean;
+interface QuoteSelectionListenersOptions {
+  readonly enabled: boolean;
+  readonly isAndroidContainer: boolean;
+  readonly overlayInstanceId: string;
+  readonly desktopBarRef: RefObject<FloatingBarPosition | null>;
+  readonly desktopClosingRef: RefObject<boolean>;
   readonly desktopToolbarRef: RefObject<HTMLDivElement | null>;
-  readonly onTransitionEnd: (event: TransitionEvent<HTMLDivElement>) => void;
-  readonly onQuote: (candidate: ExtractedSelectionQuoteCandidate) => void;
-  readonly onCopy: (rawText: string) => void;
-}) {
-  return (
-    <div
-      ref={desktopToolbarRef}
-      role="toolbar"
-      aria-label="划词操作"
-      data-role="quote-selection-toolbar"
-      style={{ left: `${desktopBar.left}px`, top: `${desktopBar.top}px` }}
-      onTransitionEnd={onTransitionEnd}
-      className={cn(
-        "quote-selection-toolbar fixed z-[345] inline-flex items-center gap-0.5 rounded-[10px] border border-line bg-control p-[3px] shadow-[0_8px_24px_rgba(0,0,0,0.14)] select-none",
-        desktopClosing && "is-closing",
-      )}
-    >
-      <button
-        type="button"
-        data-role="quote-selection-quote-btn"
-        onPointerDown={event => event.preventDefault()}
-        onClick={event => {
-          event.preventDefault();
-          event.stopPropagation();
-          onQuote(desktopBar.candidate);
-        }}
-        className="quote-toolbar-btn is-primary elves-focus-ring inline-flex min-h-[28px] cursor-pointer items-center gap-[5px] rounded-[7px] border-0 bg-primary-bg px-2.5 text-[length:var(--control-font-size-sm,12px)] font-medium whitespace-nowrap text-primary-fg hover:bg-primary-hover active:bg-primary-active"
-      >
-        <Icon name="quote" size={14} />
-        <span>引用</span>
-      </button>
-
-      <button
-        type="button"
-        data-role="quote-selection-copy-btn"
-        onPointerDown={event => event.preventDefault()}
-        onClick={event => {
-          event.preventDefault();
-          event.stopPropagation();
-          onCopy(desktopBar.candidate.rawText);
-        }}
-        className="quote-toolbar-btn elves-focus-ring inline-flex min-h-[28px] cursor-pointer items-center gap-[5px] rounded-[7px] border-0 bg-transparent px-2.5 text-[length:var(--control-font-size-sm,12px)] font-medium whitespace-nowrap text-fg hover:bg-hover"
-      >
-        <Icon name="copy" size={14} />
-        <span>复制</span>
-      </button>
-    </div>
-  );
+  readonly mobileCandidateRef: RefObject<ExtractedSelectionQuoteCandidate | null>;
+  readonly mobileBarRef: RefObject<HTMLDivElement | null>;
+  readonly activeCandidateRef: { current: ExtractedSelectionQuoteCandidate | null };
+  readonly desktopTimerRef: { current: ReturnType<typeof setTimeout> | null };
+  readonly mobileTimerRef: { current: ReturnType<typeof setTimeout> | null };
+  readonly dismissAllSelectionBars: () => void;
+  readonly updateMobileCandidate: (next: ExtractedSelectionQuoteCandidate | null) => void;
+  readonly closeDesktopBar: () => void;
+  readonly openDesktopBar: (next: FloatingBarPosition) => void;
+  readonly readToolbarSize: () => { readonly width: number; readonly height: number } | null;
+  readonly refreshSelection: (forTouch: boolean) => void;
 }
 
-/**
- * OPT-011 划词引用工具条（D-Quote，PC 实测浮动条 + 触屏/Android 220ms 防抖全宽吸底操作条 + 全屏留页连续收集 dock，
- * 严格对齐 6072e9be6 features/quotes/toolbar.js 与 conversation.css:1701-1720）：
- * - 用户要求（2026-12-08）：引用完成后焦点自动返回编辑区且光标立即可见可用；必须先收起选区浮层并清空原只读区/消息区浏览器选区，
- *   再回调上层执行 addQuote 聚焦编辑框，防止先聚焦再清选区陷入无光标僵尸焦点态；
- * - PC 端使用真实 `getBoundingClientRect()` 测量浮层宽高精准居中定位，并保留 `setTimeout(..., 0)` 防点击折叠闪现与 rAF 滚屏重定位；
- * - 手机/PWA/Android 改回全宽吸底操作条（`left-3 right-3 bottom-[calc(12px+var(--safe-area-bottom,0px))] z-[345]`），不再居中窄药丸遮挡底部 `GPT-5.4` 按钮；
- * - 手机全屏文件/变更页支持留页连续收集（全宽 `quote-mobile-dock` 显示 `已引用 N 处` 与「返回会话」按钮）；划词确认条展示时自动隐藏 dock 防遮挡。
- */
-export function QuoteSelectionToolbar({
-  containerRef,
-  enabled = true,
-  isAndroidContainer = false,
-  inMobileFullScreen = false,
-  collectedQuoteCount = 0,
-  onReturnToConversationFromMobileScreen,
-  onQuoteSelection,
-  onCopySelection,
-}: QuoteSelectionToolbarProps) {
-  const {
-    desktopBar,
-    desktopClosing,
-    desktopToolbarRef,
-    desktopBarRef,
-    openDesktopBar,
-    closeDesktopBar,
-    hideDesktopBarImmediate,
-    handleDesktopToolbarTransitionEnd,
-  } = useDesktopSelectionBarTransition();
-  const [mobileCandidate, setMobileCandidate] = useState<ExtractedSelectionQuoteCandidate | null>(null);
-  const activeCandidateRef = useRef<ExtractedSelectionQuoteCandidate | null>(null);
-
-  const dismissAllSelectionBars = useCallback(() => {
-    activeCandidateRef.current = null;
-    hideDesktopBarImmediate();
-    setMobileCandidate(null);
-  }, [hideDesktopBarImmediate]);
-
+function useQuoteSelectionListeners({
+  enabled,
+  isAndroidContainer,
+  overlayInstanceId,
+  desktopBarRef,
+  desktopClosingRef,
+  desktopToolbarRef,
+  mobileCandidateRef,
+  mobileBarRef,
+  activeCandidateRef,
+  desktopTimerRef,
+  mobileTimerRef,
+  dismissAllSelectionBars,
+  updateMobileCandidate,
+  closeDesktopBar,
+  openDesktopBar,
+  readToolbarSize,
+  refreshSelection,
+}: QuoteSelectionListenersOptions): void {
+  // 按 6072e9be6 恢复（LP-0657）：旧位置 assets/harness/features/quotes/toolbar.js:349-381；
+  // 注册到 core/overlay-coordinator，支持 Esc / Android 返回键单层消费且仅取消当前划词条、保留全屏留页收集 dock。
   useEffect(() => {
-    if (!enabled) dismissAllSelectionBars();
-  }, [dismissAllSelectionBars, enabled]);
-
-  const readToolbarSize = useCallback((): { readonly width: number; readonly height: number } | null => {
-    const el = desktopToolbarRef.current;
-    if (!el || typeof el.getBoundingClientRect !== "function") return null;
-    const rect = el.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0 ? { width: rect.width, height: rect.height } : null;
-  }, [desktopToolbarRef]);
-
-  const refreshSelection = useCallback(
-    (forTouch: boolean) => {
-      if (!enabled) {
+    if (!enabled) return undefined;
+    const isToolbarOpen = () => Boolean((desktopBarRef.current && !desktopClosingRef.current) || mobileCandidateRef.current);
+    const descriptor = createQuoteSelectionOverlayDescriptor({
+      id: `quote-selection-toolbar:${overlayInstanceId}`,
+      isOpen: isToolbarOpen,
+      containsPath: path =>
+        Boolean(
+          (desktopBarRef.current && !desktopClosingRef.current && pathContainsNode(path, desktopToolbarRef.current)) ||
+            (mobileCandidateRef.current && pathContainsNode(path, mobileBarRef.current)),
+        ),
+      onEscapeCloseSelectionOnly: () => {
         dismissAllSelectionBars();
-        return;
-      }
-      const candidate = extractSelectionQuoteCandidate(containerRef.current, { inMobileFullScreen });
-      activeCandidateRef.current = candidate;
-      if (!candidate) {
-        setMobileCandidate(null);
-        closeDesktopBar();
-        return;
-      }
-      if (forTouch || isTouchOrMobileEnvironment(isAndroidContainer)) {
-        closeDesktopBar();
-        setMobileCandidate(candidate);
-        return;
-      }
-      setMobileCandidate(null);
-      const coords = computeDesktopBarCoords(candidate.range, readToolbarSize());
-      if (!coords) {
-        closeDesktopBar();
-        return;
-      }
-      openDesktopBar({ left: coords.left, top: coords.top, candidate });
-    },
-    [closeDesktopBar, containerRef, dismissAllSelectionBars, enabled, inMobileFullScreen, isAndroidContainer, openDesktopBar, readToolbarSize],
-  );
-
-  // D-Quote：PC 浮动条首次挂载或候选项变化后，用真实 DOM `getBoundingClientRect()` 二次校正位置，消除估算尺寸偏移
-  useLayoutEffect(() => {
-    if (!desktopBar || desktopClosing) return;
-    const measured = readToolbarSize();
-    if (!measured) return;
-    const next = computeDesktopBarCoords(desktopBar.candidate.range, measured);
-    if (!next) return;
-    if (Math.abs(next.left - desktopBar.left) >= 1 || Math.abs(next.top - desktopBar.top) >= 1) {
-      openDesktopBar({ ...desktopBar, left: next.left, top: next.top });
-    }
-  }, [desktopBar, desktopClosing, openDesktopBar, readToolbarSize]);
-
-  const applyCandidate = useCallback(
-    (candidate: ExtractedSelectionQuoteCandidate) => {
-      const payload = toPayload(candidate);
-      // 严格顺序：先收起选区浮层 → 清空浏览器旧选区 → 再回调上层入框并回焦，杜绝无光标僵尸焦点态
-      dismissAllSelectionBars();
-      clearBrowserSelection();
-      onQuoteSelection(payload);
-    },
-    [dismissAllSelectionBars, onQuoteSelection],
-  );
+        clearBrowserSelection();
+      },
+      onDismissAll: () => {
+        dismissAllSelectionBars();
+      },
+    });
+    return registerOverlay(descriptor);
+  }, [desktopBarRef, desktopClosingRef, desktopToolbarRef, dismissAllSelectionBars, enabled, mobileBarRef, mobileCandidateRef, overlayInstanceId]);
 
   useEffect(() => {
     if (!enabled || typeof document === "undefined") return;
-    let desktopTimer: ReturnType<typeof setTimeout> | null = null;
-    let mobileTimer: ReturnType<typeof setTimeout> | null = null;
     let scrollRaf = 0;
 
     const cancelDesktopTimer = () => {
-      if (desktopTimer !== null) {
-        clearTimeout(desktopTimer);
-        desktopTimer = null;
+      if (desktopTimerRef.current !== null) {
+        clearTimeout(desktopTimerRef.current);
+        desktopTimerRef.current = null;
       }
     };
     const cancelMobileTimer = () => {
-      if (mobileTimer !== null) {
-        clearTimeout(mobileTimer);
-        mobileTimer = null;
+      if (mobileTimerRef.current !== null) {
+        clearTimeout(mobileTimerRef.current);
+        mobileTimerRef.current = null;
       }
     };
 
     const scheduleDesktopRefresh = () => {
       cancelDesktopTimer();
-      desktopTimer = setTimeout(() => {
-        desktopTimer = null;
+      desktopTimerRef.current = setTimeout(() => {
+        desktopTimerRef.current = null;
         refreshSelection(false);
       }, 0);
     };
@@ -454,10 +195,12 @@ export function QuoteSelectionToolbar({
       if (event.key !== "Escape") return;
       cancelDesktopTimer();
       cancelMobileTimer();
-      if (activeCandidateRef.current || desktopBarRef.current) {
-        activeCandidateRef.current = null;
-        setMobileCandidate(null);
-        closeDesktopBar();
+      // 按 6072e9be6 恢复（LP-0657）：通过 overlay-coordinator 单层消费 Esc（preventDefault + stopPropagation），不穿透关闭外层弹层。
+      if (handleOverlayEscape(event, { kinds: ["quote-toolbar"] })) return;
+      if (activeCandidateRef.current || desktopBarRef.current || mobileCandidateRef.current) {
+        event.preventDefault();
+        event.stopPropagation();
+        dismissAllSelectionBars();
         clearBrowserSelection();
       }
     };
@@ -474,14 +217,14 @@ export function QuoteSelectionToolbar({
         cancelDesktopTimer();
         cancelMobileTimer();
         activeCandidateRef.current = null;
-        setMobileCandidate(null);
+        updateMobileCandidate(null);
         closeDesktopBar();
         return;
       }
       if (isTouchOrMobileEnvironment(isAndroidContainer)) {
         cancelMobileTimer();
-        mobileTimer = setTimeout(() => {
-          mobileTimer = null;
+        mobileTimerRef.current = setTimeout(() => {
+          mobileTimerRef.current = null;
           refreshSelection(true);
         }, MOBILE_DEBOUNCE_MS);
       }
@@ -506,7 +249,7 @@ export function QuoteSelectionToolbar({
     document.addEventListener("pointerup", handlePointerUp);
     document.addEventListener("pointerdown", handlePointerDown, { capture: true });
     document.addEventListener("keyup", handleKeyUp);
-    document.addEventListener("keydown", handleKeyDown);
+    document.addEventListener("keydown", handleKeyDown, { capture: true });
     document.addEventListener("selectionchange", handleSelectionChange);
     document.addEventListener("scroll", scheduleScrollReposition, { capture: true, passive: true });
     window.addEventListener("resize", scheduleScrollReposition, { passive: true });
@@ -517,12 +260,187 @@ export function QuoteSelectionToolbar({
       document.removeEventListener("pointerup", handlePointerUp);
       document.removeEventListener("pointerdown", handlePointerDown, { capture: true });
       document.removeEventListener("keyup", handleKeyUp);
-      document.removeEventListener("keydown", handleKeyDown);
+      document.removeEventListener("keydown", handleKeyDown, { capture: true });
       document.removeEventListener("selectionchange", handleSelectionChange);
       document.removeEventListener("scroll", scheduleScrollReposition, { capture: true });
       window.removeEventListener("resize", scheduleScrollReposition);
     };
-  }, [closeDesktopBar, enabled, isAndroidContainer, openDesktopBar, readToolbarSize, refreshSelection]);
+  }, [
+    activeCandidateRef,
+    closeDesktopBar,
+    desktopBarRef,
+    desktopTimerRef,
+    dismissAllSelectionBars,
+    enabled,
+    isAndroidContainer,
+    mobileCandidateRef,
+    mobileTimerRef,
+    openDesktopBar,
+    readToolbarSize,
+    refreshSelection,
+    updateMobileCandidate,
+  ]);
+}
+
+/**
+ * OPT-011 划词引用工具条（D-Quote，PC 实测浮动条 + 触屏/Android 220ms 防抖全宽吸底操作条 + 全屏留页连续收集 dock，
+ * 严格对齐 6072e9be6 features/quotes/toolbar.js 与 conversation.css:1701-1720）：
+ * - 用户要求（2026-12-08）：引用完成后焦点自动返回编辑区且光标立即可见可用；必须先收起选区浮层并清空原只读区/消息区浏览器选区，
+ *   再回调上层执行 addQuote 聚焦编辑框，防止先聚焦再清选区陷入无光标僵尸焦点态；
+ * - PC 端使用真实 `getBoundingClientRect()` 测量浮层宽高精准居中定位，并保留 `setTimeout(..., 0)` 防点击折叠闪现与 rAF 滚屏重定位；
+ * - 手机/PWA/Android 改回全宽吸底操作条（`left-3 right-3 bottom-[calc(12px+var(--safe-area-bottom,0px))] z-[345]`），不再居中窄药丸遮挡底部 `GPT-5.4` 按钮；
+ * - 手机全屏文件/变更页支持留页连续收集（全宽 `quote-mobile-dock` 显示 `已引用 N 处` 与「返回会话」按钮）；划词确认条展示时自动隐藏 dock 防遮挡。
+ */
+export function QuoteSelectionToolbar({
+  containerRef,
+  enabled = true,
+  isAndroidContainer = false,
+  inMobileFullScreen = false,
+  collectedQuoteCount = 0,
+  onReturnToConversationFromMobileScreen,
+  onQuoteSelection,
+  onCopySelection,
+}: QuoteSelectionToolbarProps) {
+  const {
+    desktopBar,
+    desktopClosing,
+    desktopToolbarRef,
+    desktopBarRef,
+    desktopClosingRef,
+    openDesktopBar,
+    closeDesktopBar,
+    hideDesktopBarImmediate,
+    handleDesktopToolbarTransitionEnd,
+  } = useDesktopSelectionBarTransition();
+  const [mobileCandidate, setMobileCandidate] = useState<ExtractedSelectionQuoteCandidate | null>(null);
+  const mobileCandidateRef = useRef<ExtractedSelectionQuoteCandidate | null>(null);
+  const mobileBarRef = useRef<HTMLDivElement | null>(null);
+  const activeCandidateRef = useRef<ExtractedSelectionQuoteCandidate | null>(null);
+  const desktopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mobileTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const overlayInstanceId = useId();
+
+  const updateMobileCandidate = useCallback((next: ExtractedSelectionQuoteCandidate | null) => {
+    mobileCandidateRef.current = next;
+    setMobileCandidate(next);
+  }, []);
+
+  const cancelPendingTimers = useCallback(() => {
+    if (desktopTimerRef.current !== null) {
+      clearTimeout(desktopTimerRef.current);
+      desktopTimerRef.current = null;
+    }
+    if (mobileTimerRef.current !== null) {
+      clearTimeout(mobileTimerRef.current);
+      mobileTimerRef.current = null;
+    }
+  }, []);
+
+  const dismissAllSelectionBars = useCallback(() => {
+    cancelPendingTimers();
+    activeCandidateRef.current = null;
+    hideDesktopBarImmediate();
+    updateMobileCandidate(null);
+  }, [cancelPendingTimers, hideDesktopBarImmediate, updateMobileCandidate]);
+
+  useEffect(() => {
+    if (!enabled) dismissAllSelectionBars();
+  }, [dismissAllSelectionBars, enabled]);
+
+  const readToolbarSize = useCallback((): { readonly width: number; readonly height: number } | null => {
+    const el = desktopToolbarRef.current;
+    if (!el || typeof el.getBoundingClientRect !== "function") return null;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 ? { width: rect.width, height: rect.height } : null;
+  }, [desktopToolbarRef]);
+
+  const refreshSelection = useCallback(
+    (forTouch: boolean) => {
+      if (!enabled) {
+        dismissAllSelectionBars();
+        return;
+      }
+      const candidate = extractSelectionQuoteCandidate(containerRef.current, { inMobileFullScreen });
+      activeCandidateRef.current = candidate;
+      if (!candidate) {
+        updateMobileCandidate(null);
+        closeDesktopBar();
+        return;
+      }
+      if (forTouch || isTouchOrMobileEnvironment(isAndroidContainer)) {
+        closeDesktopBar();
+        updateMobileCandidate(candidate);
+        return;
+      }
+      updateMobileCandidate(null);
+      const coords = computeDesktopBarCoords(candidate.range, readToolbarSize());
+      if (!coords) {
+        closeDesktopBar();
+        return;
+      }
+      openDesktopBar({ left: coords.left, top: coords.top, candidate });
+    },
+    [
+      closeDesktopBar,
+      containerRef,
+      dismissAllSelectionBars,
+      enabled,
+      inMobileFullScreen,
+      isAndroidContainer,
+      openDesktopBar,
+      readToolbarSize,
+      updateMobileCandidate,
+    ],
+  );
+
+  // D-Quote：PC 浮动条首次挂载或候选项变化后，用真实 DOM `getBoundingClientRect()` 二次校正位置，消除估算尺寸偏移
+  useLayoutEffect(() => {
+    if (!desktopBar || desktopClosing) return;
+    const measured = readToolbarSize();
+    if (!measured) return;
+    const next = computeDesktopBarCoords(desktopBar.candidate.range, measured);
+    if (!next) return;
+    if (Math.abs(next.left - desktopBar.left) >= 1 || Math.abs(next.top - desktopBar.top) >= 1) {
+      openDesktopBar({ ...desktopBar, left: next.left, top: next.top });
+    }
+  }, [desktopBar, desktopClosing, openDesktopBar, readToolbarSize]);
+
+  const applyCandidate = useCallback(
+    (candidate: ExtractedSelectionQuoteCandidate) => {
+      const payload = toSelectionQuotePayload(candidate);
+      // 严格顺序：先收起选区浮层 → 清空浏览器旧选区 → 再回调上层入框并回焦，杜绝无光标僵尸焦点态
+      dismissAllSelectionBars();
+      clearBrowserSelection();
+      const result = onQuoteSelection(payload);
+      const succeeded = result !== false && (typeof result !== "object" || result === null || result.ok !== false);
+      if (succeeded && payload.inMobileFullScreen) {
+        const nextTotal =
+          typeof result === "object" && result !== null && typeof result.count === "number" ? result.count : Math.max(1, collectedQuoteCount + 1);
+        notifyQuoteAdded({ inMobileFullScreen: true, totalCount: nextTotal });
+      }
+    },
+    [collectedQuoteCount, dismissAllSelectionBars, onQuoteSelection],
+  );
+
+  useQuoteSelectionListeners({
+    enabled,
+    isAndroidContainer,
+    overlayInstanceId,
+    desktopBarRef,
+    desktopClosingRef,
+    desktopToolbarRef,
+    mobileCandidateRef,
+    mobileBarRef,
+    activeCandidateRef,
+    desktopTimerRef,
+    mobileTimerRef,
+    dismissAllSelectionBars,
+    updateMobileCandidate,
+    closeDesktopBar,
+    openDesktopBar,
+    readToolbarSize,
+    refreshSelection,
+  });
 
   const showMobileDock = Boolean(
     enabled && isTouchOrMobileEnvironment(isAndroidContainer) && inMobileFullScreen && !mobileCandidate && collectedQuoteCount > 0,
@@ -539,13 +457,9 @@ export function QuoteSelectionToolbar({
           onQuote={applyCandidate}
           onCopy={raw => {
             activeCandidateRef.current = null;
-            setMobileCandidate(null);
+            updateMobileCandidate(null);
             closeDesktopBar();
-            if (onCopySelection) {
-              onCopySelection(raw);
-            } else if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-              void navigator.clipboard.writeText(raw);
-            }
+            void executeQuoteToolbarCopy(raw, { onCopySelection });
           }}
         />
       ) : null}
@@ -553,6 +467,7 @@ export function QuoteSelectionToolbar({
       {/* D-Quote：手机端全宽吸底操作条（left-3 right-3），避免居中悬浮窄条遮挡底部模型按钮 */}
       {mobileCandidate ? (
         <div
+          ref={mobileBarRef}
           role="region"
           aria-label="引用所选内容"
           data-role="quote-mobile-bar"
@@ -587,7 +502,13 @@ export function QuoteSelectionToolbar({
           <button
             type="button"
             data-role="quote-mobile-dock-back"
-            onClick={() => onReturnToConversationFromMobileScreen?.()}
+            onClick={() =>
+              executeMobileQuoteDockReturn({
+                dismissSelectionBars: dismissAllSelectionBars,
+                clearSelection: clearBrowserSelection,
+                closeMobileScreens: onReturnToConversationFromMobileScreen,
+              })
+            }
             className="quote-mobile-dock-back elves-focus-ring inline-flex min-h-[32px] cursor-pointer items-center rounded-[8px] border-0 bg-primary-bg px-3 text-[length:var(--control-font-size-sm,12px)] font-medium text-primary-fg hover:bg-primary-hover active:bg-primary-active"
           >
             返回会话
@@ -601,82 +522,80 @@ export function QuoteSelectionToolbar({
 export interface MessageQuotesBarProps {
   readonly quotes: readonly TopQuoteCard[];
   readonly onJumpToQuoteSource?: (quote: TopQuoteCard) => void;
+  readonly fallbackLocate?: (quote: TopQuoteCard, hostEl: HTMLElement | null) => unknown;
   readonly className?: string;
+  readonly containerRole?: string;
+  readonly pillRole?: string;
 }
 
 /**
- * 渲染已发送消息气泡内的静态紧凑引用胶囊（对齐 features/quotes/render.js:23,617）：
- * - 用户第 3 项拍板：彻底去除展开效果，不允许展开；单条渲染 1 行紧凑微引用条，多条渲染单行紧凑横排微胶囊（单条/多条上限 240px）；
- * - 用户要求（2026-12-08）去除所有引用内容里的来源/角色信息描述（如“AI 回复”“我的消息”）：
- *   带 `sourcePath` 的文件/目录/代码片段/Diff 引用展示 `[语义色图标] + [等宽文件名/行号/位置]`（完整路径放 `title` 与 `aria-label`）；
- *   无路径消息/代码引用直接展示 `[语义色图标] + [单行省略摘录]`，不前置来源描述；
- * - 整块带 `data-no-quote="true"` 禁止递归划词套娃，点击直接跳转定位原内容（无移除按钮、无展开态）。
+ * 渲染已发送消息气泡内的静态紧凑引用胶囊（单一真源，供 StaticUserQuotesBar 与 MessageQuotesBar 共用；LP-0305、LP-0655、LP-0656 按 6072e9be6 恢复）：
+ * - 用户第 3 项拍板：彻底去除展开效果，不允许展开；单条渲染 .message-quote-line，多条渲染 .message-quote-chip；
+ * - 用户要求 2026-12-08：会话中的引用呈现与编辑区 `.quote-pill` 保持视觉与结构一致，单条/多条上限以 6072e9be6 实测 CSS 与单测为准（桌面 200px / 窄屏 <=760px 140px，min-h 28px，rounded 8px），
+ *   并去除所有引用内容里的来源/角色信息描述（如“AI 回复”“我的消息”）（LP-0655、LP-0656 按 6072e9be6 恢复）：
+ *   带 `sourcePath` / `path` 的文件/目录/代码片段/Diff 引用展示 `[语义色图标] + [等宽文件名/行号/位置]`（完整路径放 `title` 与 `aria-label`）；
+ *   无路径消息/代码引用直接展示 `[语义色图标] + [单行摘录]`，`title` 放摘录文本（绝不拼接“来源：摘录”）；
+ * - 整块带 `data-no-quote="true"` 禁止递归划词套娃；每条始终渲染可点击 `<button type="button">`（不降级为静态 `<span>`），点击先 `stopPropagation()` 并直接跳转定位原内容（无移除按钮、无展开态）。
  */
-export function MessageQuotesBar({ quotes, onJumpToQuoteSource, className }: MessageQuotesBarProps) {
+export function MessageQuotesBar({
+  quotes,
+  onJumpToQuoteSource,
+  fallbackLocate,
+  className,
+  containerRole = "message-quotes-list",
+  pillRole = "message-quote-card",
+}: MessageQuotesBarProps) {
   if (quotes.length === 0) return null;
   const isSingle = quotes.length === 1;
 
   return (
     <div
-      data-role="message-quotes-list"
+      data-role={containerRole}
+      data-quote-count={quotes.length}
       data-no-quote="true"
-      className={cn("message-quotes-bar mb-2 flex flex-wrap items-center gap-1.5 select-none", isSingle ? "is-single" : "is-multi", className)}
+      className={cn(
+        "message-quotes-bar flex max-w-full items-center gap-1.5 select-none",
+        isSingle ? "is-single max-w-[200px] max-[760px]:max-w-[140px]!" : "is-multi flex-wrap justify-end max-w-[520px]",
+        className,
+      )}
     >
       {quotes.map(quote => {
         const displayText = quoteDisplayLabel(quote);
-        const hasPath = Boolean(quote.sourcePath);
+        const quotePath = quote.sourcePath || (quote as { readonly path?: string }).path || "";
+        const hasPath = Boolean(quotePath);
         const isMono = hasPath || quote.kind === "code";
-        const iconName = mapQuoteIconName(quote);
-        const ariaSuffix = hasPath && quote.sourcePath && quote.sourcePath !== displayText ? `：${quote.sourcePath}` : "";
+        const iconMeta = resolveQuoteIconMeta(quote);
+        const ariaSuffix = hasPath && quotePath !== displayText ? `：${quotePath}` : "";
         const ariaLabel = `定位引用 ${displayText}${ariaSuffix}`;
-        const hoverTitle = hasPath && quote.sourcePath ? quote.sourcePath : displayText;
-        const clickable = Boolean(onJumpToQuoteSource && (quote.sourceMessageId || quote.sourcePath));
-        const sharedClass = cn(
+        const hoverTitle = hasPath ? quotePath : displayText || undefined;
+        // 窄屏 <=760px 使用 Tailwind v4 尾置 `!`（max-[760px]:max-w-[140px]!）覆盖未分层 workspace-app.css 的 min(100%, 140px)，保持 140px 上限并输出确定像素 maxWidth。
+        const buttonClass = cn(
           isSingle ? "message-quote-line" : "message-quote-chip",
-          "inline-flex max-w-[240px] items-center gap-1.5 rounded-[8px] border border-line bg-side px-2 py-1 text-left text-[length:var(--control-font-size-sm,12px)] text-fg-secondary",
-          clickable && "elves-focus-ring cursor-pointer hover:bg-hover hover:text-fg",
+          "message-quote-pill elves-focus-ring inline-flex min-h-[28px] max-w-[min(100%,200px)] max-[760px]:max-w-[140px]! cursor-pointer items-center gap-1.5 rounded-[8px] border border-line bg-[color-mix(in_srgb,var(--text)_4%,var(--composer-bg,var(--side)))] px-2 py-1 text-left text-[length:var(--control-font-size-sm,12px)] leading-[1.35] text-fg select-none [-webkit-user-select:none] hover:border-[color-mix(in_srgb,var(--text)_24%,var(--line))] hover:bg-[color-mix(in_srgb,var(--text)_7%,var(--composer-bg,var(--side)))]",
         );
-
-        const content = (
-          <>
-            {/* 对齐 6072e9be6 conversation.css:1686：已发送静态引用胶囊图标固定 14px。 */}
-            <Icon name={iconName} size={14} className="shrink-0 text-accent-text" />
-            {/* 用户要求（2026-12-18 15:30）：已发送静态引用胶囊取消 "..." 省略号，统一复用 .message-quote-label 20px 右侧透明度渐隐（短文案实色）。 */}
-            <span
-              className={cn(
-                "message-quote-label min-w-0 overflow-hidden whitespace-nowrap",
-                isMono && "font-mono text-[length:var(--menu-description-font-size,11px)]",
-              )}
-            >
-              {displayText}
-            </span>
-          </>
-        );
-
-        if (clickable) {
-          return (
-            <button
-              key={quote.id}
-              type="button"
-              data-role="message-quote-card"
-              data-quote-kind={quote.kind}
-              aria-label={ariaLabel}
-              title={hoverTitle}
-              onClick={event => {
-                event.stopPropagation();
-                onJumpToQuoteSource?.(quote);
-              }}
-              className={sharedClass}
-            >
-              {content}
-            </button>
-          );
-        }
 
         return (
-          <div key={quote.id} data-role="message-quote-card" data-quote-kind={quote.kind} aria-label={ariaLabel} title={hoverTitle} className={sharedClass}>
-            {content}
-          </div>
+          <button
+            key={quote.id}
+            type="button"
+            data-role={pillRole}
+            data-kind={quote.kind || "message"}
+            data-quote-kind={quote.kind}
+            data-quote-role={quote.role || undefined}
+            aria-label={ariaLabel}
+            title={hoverTitle}
+            onClick={event => {
+              void handleMessageQuotePillClick(event, quote, { onJumpToQuoteSource, fallbackLocate });
+            }}
+            className={buttonClass}
+          >
+            {/* 对齐 6072e9be6 conversation.css:1686：已发送静态引用胶囊图标固定 14px。 */}
+            <Icon name={iconMeta.name} size={14} className={cn("message-quote-icon shrink-0", iconMeta.colorClass)} />
+            {/* 用户要求（2026-12-18 15:30）：已发送静态引用胶囊取消 "..." 省略号，统一复用 .message-quote-label 20px 右侧透明度渐隐（短文案实色）。 */}
+            <span className={cn("message-quote-label min-w-0 overflow-hidden whitespace-nowrap font-medium text-fg", isMono && "is-mono font-mono")}>
+              {displayText}
+            </span>
+          </button>
         );
       })}
     </div>

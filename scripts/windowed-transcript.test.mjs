@@ -854,3 +854,932 @@ test("回归 [ARCH-004 R1 / 项 2 纯算法]：groupNavigationEntries 对 loaded
   assert.notStrictEqual(seqPromoted[0], seqOnlyPrev[0]);
   assert.equal(seqPromoted[0].entries[0].turnId, "srv-0");
 });
+
+// ---------------------------------------------------------------------------
+// 3. LPK-transcript-01：会话正文事件行、工具展示、子代理状态与输出分页/补水回归
+// ---------------------------------------------------------------------------
+
+const { taskNoticeText, visibleTaskTurn } = await import("../assets/harness/background-tasks.js");
+const viewProjectors = await importWorkspaceModule("apps/elves-workspace/src/workspace/workspaceViewProjectors.ts");
+const activityStreamMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/activityStreamModel.ts");
+const toolPresentationMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/toolPresentationModel.ts");
+const subagentsProto = await importWorkspaceModule("apps/elves-workspace/src/protocol/messages/subagents.ts");
+const optionsStateProto = await importWorkspaceModule("apps/elves-workspace/src/protocol/composer/options-state.ts");
+const compactionProto = await importWorkspaceModule("apps/elves-workspace/src/protocol/conversation/compaction.ts");
+const coreStateProto = await importWorkspaceModule("apps/elves-workspace/src/protocol/core/state.ts");
+const coreStoreProto = await importWorkspaceModule("apps/elves-workspace/src/protocol/core/store.ts");
+
+// 原旧用例：scripts/harness-ui-state/09-claude-codex-history-models.case.mjs:2549「后台任务只渲染原生续跑，失败与旧缓存均不切断原回复」
+// 及 scripts/harness-ui-state/05-goal-queue-compaction.case.mjs:4627「Claude 自动续跑提示使用中文，recap 沿用原生前缀，未知写法保留原文」
+test("LP-0337: 后台任务只渲染原生续跑，失败与旧缓存均不切断原回复且不留空轮次", () => {
+  for (const [kind, status, label] of [
+    ["progress", "notified", "后台命令仍在运行"],
+    ["timer", "triggered", "定时器已触发"],
+    ["agentReply", "received", "子代理已回信"],
+  ]) {
+    const item = { id: `agy-${kind}`, type: "backgroundTaskContinuation", source: "antigravity", taskId: "native", kind, status };
+    assert.equal(taskNoticeText(item).label, `${label} · AGY 自动继续`);
+    assert.equal(taskNoticeText({ ...item, status: "completed" }), null);
+    assert.equal(taskNoticeText({ ...item, source: "codex" }), null);
+    const projected = viewProjectors.projectTurnsToTranscript([{ id: `turn-agy-${kind}`, status: "completed", items: [item] }], {
+      backend: "antigravity",
+    });
+    assert.equal(projected.length, 1, `AGY ${kind} 原生续跑必须投影为事件行`);
+    assert.equal(projected[0].role, "system");
+    assert.equal(typeof viewProjectors.buildTranscriptEventPresentation, "function");
+    const pres = viewProjectors.buildTranscriptEventPresentation(projected[0].eventPayload);
+    assert.equal(pres.label, `${label} · AGY 自动继续`);
+    assert.equal(pres.variantClass, "task-notification");
+    assert.equal(pres.iconKind, "play");
+  }
+
+  for (const [source, name] of [
+    ["claude", "Claude"],
+    ["antigravity", "AGY"],
+    ["codex", "Codex"],
+  ]) {
+    const confirmed = {
+      id: "notice",
+      taskId: "task",
+      source,
+      type: "backgroundTaskContinuation",
+      status: "completed",
+      kind: "command",
+      summary: " \t原生摘要\r\n",
+    };
+    assert.deepEqual(taskNoticeText(confirmed), {
+      label: `后台命令已完成 · ${name} 自动继续`,
+      description: " \t原生摘要\r\n",
+    });
+    for (const status of ["running", "failed", "stopped", "killed", "canceled", "cancelled", undefined]) {
+      assert.equal(taskNoticeText({ ...confirmed, status }), null);
+    }
+    assert.equal(taskNoticeText({ ...confirmed, source: "unknown" }), null);
+    assert.equal(taskNoticeText({ ...confirmed, taskId: "" }), null);
+
+    const last = { id: "reply", type: "agentMessage", text: "  真实回复  " };
+    const error = { id: "err", type: "error", message: "  原生错误\r\n" };
+    const hidden = { ...confirmed, id: "hidden-old", type: "claudeTaskNotification" };
+    const turn = { id: `t-${source}`, status: "completed", items: [confirmed, error, last, hidden] };
+    const visible = visibleTaskTurn(turn);
+    assert.deepEqual(visible.items, [confirmed, error, last]);
+    assert.equal(turn.items.length, 4, "不能改写原轮次或原回复");
+    assert.equal(visibleTaskTurn(visible), visible);
+
+    const projected = viewProjectors.projectTurnsToTranscript([turn], { backend: source });
+    assert.equal(turn.items.length, 4, "投影不得原地修改 turn.items");
+    assert.ok(projected.some(entry => entry.role === "assistant" && entry.text === last.text));
+    const notices = projected.filter(entry => entry.role === "system" && entry.eventPayload?.type === "backgroundTaskContinuation");
+    assert.equal(notices.length, 1, "只应渲染 1 条原生续跑通知");
+    assert.equal(viewProjectors.buildTranscriptEventPresentation(notices[0].eventPayload).label, `后台命令已完成 · ${name} 自动继续`);
+    const activities = projected.filter(entry => entry.role === "activity");
+    assert.ok(!activities.some(act => (act.activityEntries || []).some(e => e.id === "notice")));
+  }
+
+  // Claude 监控收到事件渲染，失败/旧缓存及 W1 定时任务（kind="schedule"）不渲染
+  const monitorProjected = viewProjectors.projectTurnsToTranscript(
+    [
+      {
+        id: "t-monitor",
+        status: "completed",
+        items: [
+          { id: "m1", type: "claudeTaskNotification", source: "claude", kind: "monitor", summary: 'Monitor event: "等待"', event: "EXIT=0" },
+          { id: "s1", type: "claudeTaskNotification", source: "claude", kind: "schedule", summary: "定时触发", event: "Running" },
+        ],
+      },
+    ],
+    { backend: "claude" },
+  );
+  assert.equal(monitorProjected.length, 1, "监控事件应渲染，W1 定时任务不应渲染");
+  assert.deepEqual(
+    {
+      label: viewProjectors.buildTranscriptEventPresentation(monitorProjected[0].eventPayload).label,
+      description: viewProjectors.buildTranscriptEventPresentation(monitorProjected[0].eventPayload).description,
+    },
+    { label: "监控收到事件", description: 'Monitor event: "等待"\nEXIT=0' },
+  );
+
+  // 仅含失败旧缓存通知的轮次不留下空轮次或完成分隔线
+  const silentProjected = viewProjectors.projectTurnsToTranscript(
+    [
+      {
+        id: "silent",
+        _claudeAutoTurn: true,
+        status: "completed",
+        items: [{ id: "f1", type: "claudeTaskNotification", status: "failed", source: "claude" }],
+      },
+    ],
+    { backend: "claude" },
+  );
+  assert.equal(silentProjected.length, 0, "不留下空轮次或完成分隔线");
+});
+
+// 原旧用例：scripts/harness-ui-state/09-claude-codex-history-models.case.mjs:4793「Claude 已接收但未启动时显示等待提示，执行与完成后自然接替，不改变真实执行状态」
+test("LP-0615: Claude 已接收待启动按 nativeDialog 区分 5 种等待文案并产出活动占位，非待启动不误显", () => {
+  const baseTurn = {
+    id: "accepted",
+    _nativeUserId: "native-accepted",
+    status: "pending",
+    turnStartedAtMs: Date.now() - 3000,
+    items: [{ id: "input", type: "userMessage", text: "测试消息" }],
+  };
+  const cases = [
+    [null, "已接收，等待 Claude 开始"],
+    [{ kind: "model", state: "waiting" }, "已接收，等待确认模型切换"],
+    [{ kind: "effort", state: "waiting" }, "已接收，等待确认思考深度切换"],
+    [{ kind: "unknown", state: "waiting" }, "已接收，等待 Claude 本机确认"],
+    [{ kind: "model", state: "submitted" }, "已接收，正在确认操作结果"],
+  ];
+  for (const [nativeDialog, expectedLabel] of cases) {
+    const projected = viewProjectors.projectTurnsToTranscript([baseTurn], {
+      backend: "claude",
+      threadRunning: false,
+      nativeDialog,
+    });
+    const act = projected.find(entry => entry.role === "activity");
+    assert.ok(act, `nativeDialog=${JSON.stringify(nativeDialog)} 时应渲染待启动活动占位`);
+    assert.equal(act.activitySummaryLabel, expectedLabel);
+    assert.equal(act.activityRunning, false);
+    assert.equal(act.activityStartedAtMs, null);
+    assert.equal(act.activityDurationMs, null);
+    assert.equal(baseTurn.status, "pending", "等待提示不得改写原轮次状态");
+  }
+
+  // 完成后不再保留待启动占位
+  const doneProjected = viewProjectors.projectTurnsToTranscript(
+    [
+      {
+        ...baseTurn,
+        status: "completed",
+        _nativeDone: true,
+        items: [...baseTurn.items, { id: "reply", type: "agentMessage", text: "已完成", phase: "final_answer" }],
+      },
+    ],
+    { backend: "claude", threadRunning: false },
+  );
+  assert.equal(
+    doneProjected.some(entry => entry.role === "activity"),
+    false,
+    "已完成后不能继续保留待启动占位",
+  );
+
+  // 非待启动轮次不误显
+  for (const invalidTurn of [
+    { ...baseTurn, _nativeUserId: undefined },
+    { ...baseTurn, status: "unknown" },
+    { ...baseTurn, _nativeDone: true },
+    { ...baseTurn, items: [{ id: "input", type: "userMessage", text: "测试", remotePendingInput: true }] },
+  ]) {
+    const projected = viewProjectors.projectTurnsToTranscript([invalidTurn], { backend: "claude", threadRunning: false });
+    assert.equal(
+      projected.some(entry => entry.role === "activity"),
+      false,
+    );
+  }
+
+  // 原旧逻辑：assets/harness/features/messages/activity-state.js:263 workGroupSummary 无路径 fileChange 汇总文案“有文件修改”
+  const withPaths = activityStreamMod.summarizeActivitySteps(
+    [
+      { id: "fc-1", kind: "fileChange", title: "修改文件", status: "completed", paths: ["src/a.ts", "src/b.ts"] },
+      { id: "fc-2", kind: "fileChange", title: "修改文件", status: "completed", paths: ["src/a.ts"] },
+    ],
+    false,
+  );
+  assert.ok(withPaths.description.includes("2 个文件修改"), `有路径时应按去重路径数展示，实测：${withPaths.description}`);
+  const withoutPaths = activityStreamMod.summarizeActivitySteps(
+    [
+      { id: "fc-3", kind: "fileChange", title: "修改文件", status: "completed" },
+      { id: "fc-4", kind: "fileChange", title: "修改文件", status: "completed", paths: [] },
+    ],
+    false,
+  );
+  assert.ok(withoutPaths.description.includes("有文件修改"), `无具体路径的 fileChange 必须汇总为“有文件修改”，实测：${withoutPaths.description}`);
+  assert.equal(withoutPaths.description.includes("2 个文件修改"), false, "无路径时不得以条目数冒充文件数");
+});
+
+// 原旧用例：scripts/harness-ui-state/05-goal-queue-compaction.case.mjs:4653-4675「Claude 自动续跑提示使用中文，recap 沿用原生前缀，未知写法保留原文」
+test("LP-0618: transcriptModelName / claudeEventText 全分支与非压缩事件行投影恢复", () => {
+  assert.equal(typeof viewProjectors.transcriptModelName, "function");
+  assert.equal(typeof viewProjectors.buildTranscriptEventPresentation, "function");
+
+  // 1) transcriptModelName：空值返回“未知模型”，目录查 displayName，未命中回退原 ID
+  const prevModels = optionsStateProto.models;
+  try {
+    optionsStateProto.setModels([{ id: "claude-sonnet-4-5", model: "claude-sonnet-4-5", displayName: "Claude Sonnet 4.5" }]);
+    assert.equal(viewProjectors.transcriptModelName(""), "未知模型");
+    assert.equal(viewProjectors.transcriptModelName(undefined), "未知模型");
+    assert.equal(viewProjectors.transcriptModelName("claude-sonnet-4-5"), "Claude Sonnet 4.5");
+    assert.equal(viewProjectors.transcriptModelName("gpt-5.4"), "gpt-5.4");
+  } finally {
+    optionsStateProto.setModels(prevModels);
+  }
+
+  // 2) claudeLocalCommand & claudeNotice 全分支文案
+  const ev = item => viewProjectors.buildTranscriptEventPresentation(item);
+  assert.deepEqual(
+    {
+      label: ev({ type: "claudeLocalCommand", name: "/resume", args: "", output: "已在后台运行" }).label,
+      description: ev({ type: "claudeLocalCommand", name: "/resume", args: "", output: "已在后台运行" }).description,
+    },
+    { label: "终端执行了 /resume", description: "已在后台运行" },
+  );
+  assert.deepEqual(
+    {
+      label: ev({ type: "claudeLocalCommand", name: "/context", args: "", via: "sdk", output: "## Context Usage" }).label,
+      description: ev({ type: "claudeLocalCommand", name: "/context", args: "", via: "sdk", output: "## Context Usage" }).description,
+    },
+    { label: "执行了 /context", description: "## Context Usage" },
+  );
+  assert.equal(ev({ type: "claudeLocalCommand", name: "/usage", args: "", via: "sdk", output: null }).label, "执行了 /usage");
+  assert.equal(ev({ type: "claudeLocalCommand", name: "/skills", output: null }).description, "尚未收到命令输出。");
+  assert.equal(ev({ type: "claudeLocalCommand", name: "/skills", output: "" }).description, "命令没有输出。");
+  assert.equal(ev({ type: "claudeLocalCommand", name: "", args: "", output: "" }).label, "终端执行了 本地命令");
+
+  assert.equal(ev({ type: "claudeNotice", kind: "awaySummary", text: "已问候" }).label, "※ recap: 已问候");
+  assert.equal(ev({ type: "claudeNotice", kind: "awaySummary", text: "" }).description, "原生回顾没有内容。");
+  assert.deepEqual(
+    {
+      label: ev({ type: "claudeNotice", kind: "stopHook", prevented: true, reason: "测试未通过", errors: ["exit 2"] }).label,
+      description: ev({ type: "claudeNotice", kind: "stopHook", prevented: true, reason: "测试未通过", errors: ["exit 2"] }).description,
+    },
+    { label: "Stop Hook 阻止了继续执行", description: "测试未通过\nexit 2" },
+  );
+  assert.deepEqual(
+    {
+      label: ev({ type: "claudeNotice", kind: "stopHook", prevented: false }).label,
+      description: ev({ type: "claudeNotice", kind: "stopHook", prevented: false }).description,
+    },
+    { label: "Stop Hook 执行出错", description: "原生记录没有提供原因。" },
+  );
+  assert.equal(ev({ type: "claudeNotice", kind: "informational", text: "x".repeat(130) }).label, `Claude 提示：${"x".repeat(120)}…`);
+  assert.equal(ev({ type: "claudeNotice", kind: "informational", text: "" }).description, "原生提示没有内容。");
+
+  // 3) workspaceViewProjectors 不再静默丢弃 claudeLocalCommand / claudeNotice / goalCompleted
+  const projected = viewProjectors.projectTurnsToTranscript(
+    [
+      {
+        id: "t-events",
+        status: "completed",
+        items: [
+          { id: "cmd1", type: "claudeLocalCommand", name: "/resume", args: "", output: "ok" },
+          { id: "n1", type: "claudeNotice", kind: "stopHook", prevented: true, reason: "阻止原因" },
+          { id: "reply", type: "agentMessage", text: "回复正文", phase: "final_answer" },
+          { id: "g1", type: "goalCompleted", outcome: "completed", objective: "目标达成" },
+        ],
+      },
+    ],
+    { backend: "claude" },
+  );
+  const systemEvents = projected.filter(entry => entry.role === "system");
+  assert.deepEqual(
+    systemEvents.map(entry => entry.eventPayload?.type),
+    ["claudeLocalCommand", "claudeNotice", "goalCompleted"],
+    "投影层必须保留全部事件行而不是仅保留 contextCompaction",
+  );
+});
+
+// 原旧用例：scripts/harness-ui-state/05-goal-queue-compaction.case.mjs:1432-1438 & item-presentation.js:199,245-261
+test("LP-0619: 压缩进行中动态读取 compactionQueueSendReason，且 modelChanged / modelRerouted 完整投影", () => {
+  const threadId = "th-lp0619-compact";
+  // 1) modelChanged / modelRerouted 在 projectTurnsToTranscript 中不再被丢弃，且透传 threadId 给 contextCompaction
+  const projected = viewProjectors.projectTurnsToTranscript(
+    [
+      {
+        id: "t-model",
+        status: "completed",
+        items: [
+          {
+            id: "mc1",
+            type: "modelChanged",
+            fromModel: "gpt-5",
+            toModel: "gpt-5",
+            fromEffort: "medium",
+            toEffort: "high",
+            source: "claude",
+            remoteInlineEvent: true,
+          },
+          { id: "mr1", type: "modelRerouted", fromModel: "", toModel: "gpt-5.4", reason: "配额切换" },
+          { id: "cmp-live", type: "contextCompaction", status: "running", completed: false },
+        ],
+      },
+    ],
+    { backend: "codex", threadId },
+  );
+  const modelEvents = projected.filter(entry => entry.role === "system");
+  assert.deepEqual(
+    modelEvents.map(entry => entry.eventPayload?.type),
+    ["modelChanged", "modelRerouted"],
+  );
+  const mcPres = viewProjectors.buildTranscriptEventPresentation(modelEvents[0].eventPayload);
+  assert.equal(mcPres.label, "思考深度已从 中 更改为 高");
+  assert.equal(mcPres.description, "已根据 Claude 原生实际请求确认，从此处开始使用此配置。");
+  assert.equal(mcPres.iconKind, "model");
+  const mrPres = viewProjectors.buildTranscriptEventPresentation(modelEvents[1].eventPayload);
+  assert.equal(mrPres.label, "模型已从 未知模型 重新路由到 gpt-5.4");
+  assert.match(mrPres.description, /原因：配额切换/);
+  const cmpRow = projected.find(entry => entry.role === "compaction");
+  assert.equal(cmpRow?.eventPayload?.threadId, threadId, "压缩事件载荷须透传 threadId 供动态查询队列原因");
+
+  // 2) compactionQueueSendReason 动态影响压缩进行中气泡说明
+  const prevSession = coreStateProto.session;
+  try {
+    coreStateProto.setSession({ device: { id: "dev-new" }, capabilities: { compactionQueueSend: true } });
+    compactionProto.compactions.set(threadId, {
+      state: "running",
+      threadId,
+      deviceId: "dev-old",
+      acknowledged: true,
+      nativeConfirmed: true,
+    });
+    const oldDevicePres = viewProjectors.buildTranscriptEventPresentation({
+      id: "cmp-1",
+      type: "contextCompaction",
+      threadId,
+      status: "running",
+      completed: false,
+    });
+    assert.match(oldDevicePres.description, /旧设备授权/, "旧设备授权的压缩应动态展示真实队列阻止原因");
+
+    compactionProto.compactions.set(threadId, {
+      state: "running",
+      threadId,
+      deviceId: "dev-new",
+      acknowledged: true,
+      nativeConfirmed: true,
+    });
+    coreStateProto.setSession({ device: { id: "dev-new" }, capabilities: { compactionQueueSend: false } });
+    const unsupportedPres = viewProjectors.buildTranscriptEventPresentation({
+      id: "cmp-2",
+      type: "contextCompaction",
+      threadId,
+      status: "running",
+      completed: false,
+    });
+    assert.match(unsupportedPres.description, /尚不支持压缩期间发送排队消息/, "服务不支持压缩期间排队时应展示真实原因");
+
+    coreStateProto.setSession({ device: { id: "dev-new" }, capabilities: { compactionQueueSend: true } });
+    const allowedPres = viewProjectors.buildTranscriptEventPresentation({
+      id: "cmp-3",
+      type: "contextCompaction",
+      threadId,
+      status: "running",
+      completed: false,
+    });
+    assert.match(allowedPres.description, /可继续编辑并发送普通消息，消息会加入原生队列，在压缩完成后执行/);
+  } finally {
+    compactionProto.compactions.delete(threadId);
+    coreStateProto.setSession(prevSession);
+  }
+});
+
+test("LP-0620: 通用工具无名兜底返回“调用工具”（禁止“动态工具”），非子智能体 collabAgentToolCall 兜底“协作任务”", () => {
+  assert.equal(toolPresentationMod.readableToolName({ type: "dynamicToolCall" }), "调用工具");
+  assert.equal(toolPresentationMod.readableToolName({ type: "mcpToolCall" }), "调用工具");
+  assert.equal(toolPresentationMod.genericToolPresentation({ kind: "dynamicToolCall", type: "dynamicToolCall" }).description, "调用工具");
+  assert.equal(toolPresentationMod.genericToolPresentation({ kind: "tool", type: "mcpToolCall" }).description, "调用工具");
+  assert.equal(toolPresentationMod.genericToolPresentation({ type: "collabAgentToolCall" }).description, "协作任务");
+  assert.equal(toolPresentationMod.fallbackItemTitle?.("collabAgentToolCall"), "协作任务");
+  assert.equal(toolPresentationMod.fallbackItemTitle?.("dynamicToolCall"), "调用工具");
+  assert.equal(toolPresentationMod.fallbackItemTitle?.("mcpToolCall"), "调用工具");
+
+  // 投影层无工具名的 dynamicToolCall 不得伪造 tool="动态工具"
+  const projected = viewProjectors.projectTurnsToTranscript([
+    {
+      id: "t-dyn",
+      status: "completed",
+      items: [
+        { id: "d1", type: "dynamicToolCall", source: "claude", status: "completed" },
+        { id: "m1", type: "mcpToolCall", status: "completed" },
+      ],
+    },
+  ]);
+  const steps = projected.find(entry => entry.role === "activity")?.activitySteps ?? [];
+  assert.equal(steps.length, 2);
+  assert.equal(steps[0].title, "调用工具");
+  assert.equal(steps[0].tool, undefined, "不得向无名 dynamicToolCall 硬塞“动态工具”");
+  assert.equal(steps[1].title, "调用工具");
+});
+
+test("LP-0633: subagentPresentation 完整恢复第二层 tool/status/agentsStates/running 状态推导与 14 个细分文案", () => {
+  assert.equal(typeof subagentsProto.subagentPresentation, "function", "protocol/messages/subagents.ts 必须导出 subagentPresentation");
+  const cases = [
+    [
+      { type: "collabAgentToolCall", tool: "wait_agent", status: "completed", agentsStates: { a1: "failed" } },
+      false,
+      "failed",
+      "等待结束 · 有失败",
+      false,
+      true,
+    ],
+    [{ type: "collabAgentToolCall", tool: "spawn_agent", status: "failed" }, false, "failed", "执行失败", false, true],
+    [{ type: "collabAgentToolCall", tool: "close_agent", status: "completed" }, false, "closed", "已关闭", false, false],
+    [{ type: "collabAgentToolCall", tool: "interrupt_agent", status: "completed" }, false, "interrupted", "已中断", false, false],
+    [{ type: "collabAgentToolCall", tool: "spawn_agent", status: "inProgress" }, true, "active", "正在启动", true, false],
+    [{ type: "collabAgentToolCall", tool: "send_input", status: "running" }, true, "active", "正在发送", true, false],
+    [{ type: "collabAgentToolCall", tool: "resume_agent", status: "pending" }, false, "active", "正在恢复", true, false],
+    [{ type: "collabAgentToolCall", tool: "wait", status: "running" }, true, "active", "正在等待", true, false],
+    [{ type: "collabAgentToolCall", tool: "close_agent", status: "running" }, true, "active", "正在关闭", true, false],
+    [{ type: "collabAgentToolCall", tool: "interrupt_agent", status: "running" }, true, "active", "正在中断", true, false],
+    [{ type: "collabAgentToolCall", tool: "list_agents", status: "running" }, true, "active", "正在刷新", true, false],
+    [
+      { type: "collabAgentToolCall", tool: "wait_agent", status: "completed", agentsStates: { a1: { status: "running" } } },
+      false,
+      "active",
+      "等待结束 · 仍在执行",
+      true,
+      false,
+    ],
+    [
+      { type: "collabAgentToolCall", tool: "spawn_agent", status: "completed", agentsStates: { a1: { status: "pending_init" } } },
+      false,
+      "active",
+      "已启动 · 执行中",
+      true,
+      false,
+    ],
+    [{ type: "collabAgentToolCall", tool: "spawn_agent", status: "completed" }, false, "unknown", "已启动", false, false],
+    [{ type: "collabAgentToolCall", tool: "send_message", status: "completed" }, false, "unknown", "消息已发送", false, false],
+    [{ type: "collabAgentToolCall", tool: "followup_task", status: "completed" }, false, "unknown", "任务已发送", false, false],
+    [{ type: "collabAgentToolCall", tool: "resume_agent", status: "completed" }, false, "unknown", "已恢复", false, false],
+    [{ type: "collabAgentToolCall", tool: "wait", status: "completed" }, false, "unknown", "等待结束", false, false],
+    [{ type: "collabAgentToolCall", tool: "list_agents", status: "completed" }, false, "unknown", "状态已刷新", false, false],
+    [{ type: "collabAgentToolCall", tool: "spawn_agent", status: "completed", agentsStates: { a1: "completed" } }, false, "completed", "已完成", false, false],
+    [{ type: "collabAgentToolCall", tool: "spawn_agent", status: "completed", agentsStates: { a1: "shutdown" } }, false, "closed", "已关闭", false, false],
+    [
+      { type: "collabAgentToolCall", tool: "spawn_agent", status: "completed", agentsStates: { a1: "interrupted" } },
+      false,
+      "interrupted",
+      "已中断",
+      false,
+      false,
+    ],
+  ];
+  for (const [item, running, state, label, active, failed] of cases) {
+    assert.deepEqual(subagentsProto.subagentPresentation(item, running), { state, label, active, failed });
+  }
+
+  // 投影层复用 subagentPresentation，不再退化为“状态未知”
+  const projected = viewProjectors.projectTurnsToTranscript(
+    [
+      {
+        id: "t-sub",
+        status: "inProgress",
+        items: [
+          { id: "sa1", type: "collabAgentToolCall", tool: "resume_agent", status: "inProgress", agentThreadId: "sub-1", displayName: "研究员" },
+          { id: "sa2", type: "collabAgentToolCall", tool: "followup_task", status: "completed", agentThreadId: "sub-2", displayName: "测试员" },
+        ],
+      },
+    ],
+    { threadId: "main-1", threadRunning: true },
+  );
+  const entries = projected.find(entry => entry.role === "activity")?.activityEntries ?? [];
+  assert.equal(entries[0]?.kind, "subagent");
+  assert.equal(entries[0]?.subagent.statusLabel, "正在恢复");
+  assert.equal(entries[0]?.subagent.running, true);
+  assert.equal(entries[1]?.kind, "subagent");
+  assert.equal(entries[1]?.subagent.statusLabel, "任务已发送");
+  assert.equal(entries[1]?.subagent.running, false);
+});
+
+test("LP-0635: 延迟输出补水 loading 与失败语义区分 isSessionStoreSyncingError 与普通错误前缀/句号", () => {
+  assert.equal(typeof toolPresentationMod.resolveToolHydrateFailure, "function", "须提供统一补水失败语义裁决函数");
+
+  // 1) 会话存储同步中错误：使用 sessionStoreSyncingMessage，按钮改“重试加载完整输出”
+  const syncErr = Object.assign(new Error("会话索引正在同步"), { errorCode: coreStoreProto.SESSION_STORE_SYNCING_ERROR_CODE });
+  const syncRes = toolPresentationMod.resolveToolHydrateFailure(syncErr, "加载完整输出");
+  assert.equal(syncRes.syncing, true);
+  assert.equal(syncRes.buttonLabel, "重试加载完整输出");
+  assert.equal(syncRes.errorText, coreStoreProto.sessionStoreSyncingMessage(syncErr));
+
+  // 2) 普通 Error 带消息：加“加载完整输出失败：”前缀，按钮恢复原文案
+  const plainRes = toolPresentationMod.resolveToolHydrateFailure(new Error("网络断开"), "加载完整输出");
+  assert.equal(plainRes.syncing, false);
+  assert.equal(plainRes.buttonLabel, "加载完整输出");
+  assert.equal(plainRes.errorText, "加载完整输出失败：网络断开");
+
+  // 3) 空错误：兜底带句号“加载完整输出失败，请重试。”，按钮恢复原文案
+  const emptyRes = toolPresentationMod.resolveToolHydrateFailure(new Error(""), "加载完整输出");
+  assert.equal(emptyRes.syncing, false);
+  assert.equal(emptyRes.buttonLabel, "加载完整输出");
+  assert.equal(emptyRes.errorText, "加载完整输出失败，请重试。");
+
+  // 4) 状态机流转：loading -> .tool-hydrate-loading / disabled / “正在加载完整输出...”，成功恢复原文案
+  assert.equal(typeof toolPresentationMod.reduceToolHydrateState, "function");
+  const init = toolPresentationMod.createInitialToolHydrateState("加载完整输出");
+  const loading = toolPresentationMod.reduceToolHydrateState(init, { type: "start" });
+  assert.equal(loading.hydrating, true);
+  assert.equal(loading.buttonLabel, "正在加载完整输出...");
+  assert.equal(loading.errorText, "");
+  const failed = toolPresentationMod.reduceToolHydrateState(loading, { type: "fail", error: syncErr });
+  assert.equal(failed.hydrating, false);
+  assert.equal(failed.buttonLabel, "重试加载完整输出");
+  assert.equal(failed.errorText, coreStoreProto.sessionStoreSyncingMessage(syncErr));
+  const succeeded = toolPresentationMod.reduceToolHydrateState(loading, { type: "succeed" });
+  assert.equal(succeeded.hydrating, false);
+  assert.equal(succeeded.buttonLabel, "加载完整输出");
+  assert.equal(succeeded.errorText, "");
+});
+
+// 原旧用例：scripts/harness-ui-state/15-streaming-scheduler-worker.case.mjs:143-190 & 16-ws-binary-media-collapsed.case.mjs:1982-2000
+test("LP-0637: 工具输出 20,000 字分页在流式追加时不归零，保留贴底跟随语义并透传服务端截断提示", () => {
+  assert.equal(toolPresentationMod.TOOL_OUTPUT_PAGE_CHARS, 20_000);
+  assert.equal(typeof toolPresentationMod.resolveNextShownChars, "function");
+  assert.equal(typeof toolPresentationMod.resolveOutputScrollFollow, "function");
+  assert.equal(typeof toolPresentationMod.resolveBackendTruncatedNote, "function");
+
+  // 1) 同一步骤流式追加或截断切换时不得把已展开的 40,000 字重置回 20,000；切换步骤/命令才重置
+  assert.equal(toolPresentationMod.resolveNextShownChars(40_000, "c1:cargo test", "c1:cargo test"), 40_000);
+  assert.equal(toolPresentationMod.resolveNextShownChars(40_000, "c1:cargo test", "c2:cargo build"), 20_000);
+
+  // 2) 流式滚底跟随：用户贴底（距底 <= 24px）自动滚底；用户上滑脱附保留原 scrollTop；滑回 <= 8px 重新附着
+  assert.deepEqual(
+    toolPresentationMod.resolveOutputScrollFollow({ scrollTop: 380, scrollHeight: 800, clientHeight: 400, wasFollowing: true, streaming: true }),
+    { shouldScrollToBottom: true, nextFollowing: true },
+  );
+  assert.deepEqual(
+    toolPresentationMod.resolveOutputScrollFollow({ scrollTop: 12, scrollHeight: 800, clientHeight: 400, wasFollowing: false, streaming: true }),
+    { shouldScrollToBottom: false, nextFollowing: false },
+  );
+  assert.deepEqual(
+    toolPresentationMod.resolveOutputScrollFollow({ scrollTop: 396, scrollHeight: 800, clientHeight: 400, wasFollowing: false, streaming: false }),
+    { shouldScrollToBottom: true, nextFollowing: true },
+  );
+
+  // 3) 服务端截断提示兜底
+  assert.equal(toolPresentationMod.resolveBackendTruncatedNote(true, ""), "输出已在服务端截取");
+  assert.equal(toolPresentationMod.resolveBackendTruncatedNote(true, "已截取尾部 128 KB"), "已截取尾部 128 KB");
+  assert.equal(toolPresentationMod.resolveBackendTruncatedNote(false, "任意"), "");
+
+  // 4) 投影层对 fileChange / commandExecution 透传 backendTruncated 与 outputSummary
+  const projected = viewProjectors.projectTurnsToTranscript([
+    {
+      id: "t-trunc",
+      status: "completed",
+      items: [
+        {
+          id: "fc1",
+          type: "fileChange",
+          status: "completed",
+          outputTruncated: true,
+          changes: [{ path: "a.js", diff: "a".repeat(21_000) }],
+        },
+        {
+          id: "cmd1",
+          type: "commandExecution",
+          status: "completed",
+          command: "cat big.log",
+          aggregatedOutput: "b".repeat(25_000),
+          outputTruncated: true,
+        },
+      ],
+    },
+  ]);
+  const steps = projected.find(entry => entry.role === "activity")?.activitySteps ?? [];
+  assert.equal(steps[0]?.backendTruncated, true);
+  assert.equal(steps[1]?.backgroundOutputTruncated, true);
+  assert.equal(steps[1]?.backendTruncated, true);
+});
+
+// ---------------------------------------------------------------------------
+// 4. LPK-transcript-02：LP-0410 / LP-0563 / LP-0051 投影与模型对齐回归
+// ---------------------------------------------------------------------------
+
+// 原旧用例：scripts/object-capabilities.test.mjs:582「describeToolOutputPipeline: deferOutput 存根、空输出、短输出、超长截断与代理对安全裁剪」
+test("LP-0410: workspaceViewProjectors 统一复用 describeToolOutputPipeline 解析 deferOutput 存根并拒绝非法/业务 JSON", () => {
+  const projected = viewProjectors.projectTurnsToTranscript([
+    {
+      id: "t-defer-strict",
+      status: "completed",
+      items: [
+        // 1) snake_case blob_id / byte_len / previewText 与白名单字段 stdout
+        {
+          id: "cmd-snake",
+          type: "commandExecution",
+          status: "completed",
+          command: "ls -la",
+          stdout: { deferred: true, blob_id: "blob-snake-1", byte_len: 4096, previewText: "total 64" },
+        },
+        // 2) 非法存根（负数 byteLen / 非字符串 preview / 空白 blobId）绝不得误标为 deferred
+        {
+          id: "cmd-neg-len",
+          type: "commandExecution",
+          status: "completed",
+          command: "echo neg",
+          aggregatedOutput: { deferred: true, blobId: "blob-bad-1", byteLen: -1, preview: "x" },
+        },
+        {
+          id: "cmd-bad-preview",
+          type: "commandExecution",
+          status: "completed",
+          command: "echo prev",
+          aggregatedOutput: { deferred: true, blobId: "blob-bad-2", byteLen: 100, preview: 123 },
+        },
+        {
+          id: "cmd-blank-blob",
+          type: "commandExecution",
+          status: "completed",
+          command: "echo blank",
+          output: { deferred: true, blobId: "   ", byteLen: 10, preview: "x" },
+        },
+        // 3) 已补水非空 backgroundOutput 优先屏蔽早期 deferred aggregatedOutput；空串不屏蔽
+        {
+          id: "cmd-bg-wins",
+          type: "commandExecution",
+          status: "completed",
+          command: "npm test",
+          backgroundOutput: "PASS all tests",
+          aggregatedOutput: { deferred: true, blobId: "blob-old-agg", byteLen: 8192, preview: "old" },
+        },
+        {
+          id: "cmd-bg-empty",
+          type: "commandExecution",
+          status: "completed",
+          command: "npm test",
+          backgroundOutput: "",
+          aggregatedOutput: { deferred: true, blob_id: "blob-still-deferred", bytes: 2048, previewText: "partial..." },
+        },
+        // 4) fileChange.changes[*].{diff,patch,content} 延迟存根
+        {
+          id: "fc-deferred",
+          type: "fileChange",
+          status: "completed",
+          changes: [
+            { path: "src/a.ts", diff: { deferred: true, blobId: "blob-fc-1", byteLen: 3000, preview: "@@ -1 +1 @@\n+a" } },
+            { path: "src/b.ts", patch: { deferred: true, blob_id: "blob-fc-2", bytes: 2000, previewText: "+b" } },
+          ],
+        },
+        // 5) mcpToolCall / dynamicToolCall 常规业务 result 中含 { deferred: true, blobId } 严禁误吞；白名单 deferredOutput 正常识别
+        {
+          id: "mcp-biz",
+          type: "mcpToolCall",
+          status: "completed",
+          server: "erp",
+          tool: "getOrder",
+          result: { deferred: true, blobId: "biz-order-1", byteLen: 100, preview: "order" },
+        },
+        {
+          id: "dyn-deferred",
+          type: "dynamicToolCall",
+          status: "completed",
+          source: "claude",
+          tool: "Read",
+          deferredOutput: { deferred: true, blob_id: "blob-dyn-1", bytes: 5120, previewText: "line 1" },
+        },
+      ],
+    },
+  ]);
+
+  const byId = new Map((projected.find(entry => entry.role === "activity")?.activitySteps ?? []).map(step => [step.id, step]));
+
+  assert.equal(byId.get("cmd-snake")?.outputDeferred, true);
+  assert.equal(byId.get("cmd-snake")?.deferredBlobId, "blob-snake-1");
+  assert.equal(byId.get("cmd-snake")?.deferredByteLen, 4096);
+  assert.equal(byId.get("cmd-snake")?.outputPreview, "total 64");
+
+  assert.equal(byId.get("cmd-neg-len")?.outputDeferred, false, "负数 byteLen 的伪存根必须被拒绝");
+  assert.equal(byId.get("cmd-bad-preview")?.outputDeferred, false, "非字符串 preview 的伪存根必须被拒绝");
+  assert.equal(byId.get("cmd-blank-blob")?.outputDeferred, false, "纯空白 blobId 的伪存根必须被拒绝");
+
+  assert.equal(byId.get("cmd-bg-wins")?.outputDeferred, false, "已补水非空 backgroundOutput 须屏蔽早期 deferred aggregatedOutput");
+  assert.equal(byId.get("cmd-bg-wins")?.output, "PASS all tests");
+  assert.equal(byId.get("cmd-bg-empty")?.outputDeferred, true, "空串 backgroundOutput 不得屏蔽 aggregatedOutput 延迟存根");
+  assert.equal(byId.get("cmd-bg-empty")?.deferredBlobId, "blob-still-deferred");
+  assert.equal(byId.get("cmd-bg-empty")?.deferredByteLen, 2048);
+
+  assert.equal(byId.get("fc-deferred")?.outputDeferred, true, "fileChange.changes[*].{diff,patch,content} 延迟存根须被识别");
+  assert.equal(byId.get("fc-deferred")?.deferredBlobId, "blob-fc-1");
+  assert.equal(byId.get("fc-deferred")?.deferredByteLen, 5000);
+  assert.ok(byId.get("fc-deferred")?.outputPreview?.includes("src/a.ts"));
+
+  assert.equal(byId.get("mcp-biz")?.outputDeferred, false, "严禁扫描 result 导致业务 JSON 被误吞为 deferOutput 存根");
+  assert.equal(byId.get("dyn-deferred")?.outputDeferred, true, "白名单 deferredOutput 须识别为延迟存根");
+  assert.equal(byId.get("dyn-deferred")?.deferredBlobId, "blob-dyn-1");
+  assert.equal(byId.get("dyn-deferred")?.deferredByteLen, 5120);
+  assert.equal(byId.get("dyn-deferred")?.outputPreview, "line 1");
+});
+
+// 原旧用例：scripts/harness-ui-state/09-claude-codex-history-models.case.mjs & 16-ws-binary-media-collapsed.case.mjs
+test("LP-0563: renderTurnSection#part2 尾部事件区、Claude 原生未回复/撤回提示与轮次中断「已停止」标记", () => {
+  // 1) afterFinalEvents（最终回复后的 error）与 afterTurnEvents（独立压缩与尾部 goalCompleted 置于附属卡片后）
+  const turnFull = viewProjectors.projectTurnsToTranscript(
+    [
+      {
+        id: "t-order",
+        status: "completed",
+        plan: [{ step: "收尾验证", status: "completed" }],
+        items: [
+          { id: "u1", type: "userMessage", text: "执行任务" },
+          { id: "fc1", type: "fileChange", status: "completed", changes: [{ path: "a.ts", diff: "+1" }] },
+          { id: "a1", type: "agentMessage", text: "任务完成", phase: "final_answer" },
+          { id: "err-after-final", type: "error", message: "回复后独立报错" },
+          {
+            id: "cmp-after",
+            type: "contextCompaction",
+            backend: "claude",
+            completed: true,
+            compactionAnchor: { afterTurn: true, afterItemId: "err-after-final" },
+          },
+          { id: "goal-after", type: "goalCompleted", outcome: "completed", objective: "交付上线" },
+        ],
+      },
+    ],
+    { backend: "claude" },
+  );
+  const idxOf = id => turnFull.findIndex(item => item.id === id);
+  assert.ok(idxOf("a1") >= 0);
+  assert.ok(
+    idxOf("err-after-final") > idxOf("a1") && idxOf("err-after-final") < idxOf("t-order-edited-files"),
+    "最终回复后的 error 须紧随回复之后、附属卡片之前",
+  );
+  assert.ok(idxOf("cmp-after") > idxOf("t-order-turn-plan"), "尾部压缩须位于已编辑文件与任务清单之后");
+  assert.ok(idxOf("goal-after") > idxOf("t-order-turn-plan"), "尾部无可见正文/工具的 goalCompleted 须位于附属卡片之后");
+
+  // 1b) Claude 压缩后的续接事件（modelChanged / claudeNotice）归入 afterTurnEvents，置于附属卡片之后
+  const claudeContinuation = viewProjectors.projectTurnsToTranscript(
+    [
+      {
+        id: "t-claude-cmp",
+        status: "completed",
+        plan: [{ step: "计划", status: "completed" }],
+        items: [
+          { id: "u-c1", type: "userMessage", text: "压缩" },
+          { id: "cmp-c1", type: "contextCompaction", backend: "claude", completed: true, compactionAnchor: { afterTurn: true, afterItemId: "u-c1" } },
+          { id: "mc-after-cmp", type: "modelChanged", fromModel: "a", toModel: "b" },
+          { id: "notice-after-cmp", type: "claudeNotice", kind: "info", text: "压缩后续提示" },
+        ],
+      },
+    ],
+    { backend: "claude" },
+  );
+  const planIdxC = claudeContinuation.findIndex(i => i.id === "t-claude-cmp-turn-plan");
+  assert.ok(claudeContinuation.findIndex(i => i.id === "cmp-c1") > planIdxC);
+  assert.ok(claudeContinuation.findIndex(i => i.id === "mc-after-cmp") > claudeContinuation.findIndex(i => i.id === "cmp-c1"));
+  assert.ok(claudeContinuation.findIndex(i => i.id === "notice-after-cmp") > claudeContinuation.findIndex(i => i.id === "mc-after-cmp"));
+
+  // 2) goalCompleted 后仍有可见正文时留在原位，不拖到末尾
+  const turnMidGoal = viewProjectors.projectTurnsToTranscript([
+    {
+      id: "t-mid-goal",
+      status: "completed",
+      items: [
+        { id: "u1", type: "userMessage", text: "继续" },
+        { id: "g1", type: "goalCompleted", outcome: "completed" },
+        { id: "a1", type: "agentMessage", text: "后续回复", phase: "final_answer" },
+      ],
+    },
+  ]);
+  assert.ok(turnMidGoal.findIndex(i => i.id === "g1") < turnMidGoal.findIndex(i => i.id === "a1"), "后续有可见正文时 goalCompleted 不得移到末尾");
+
+  // 3) Claude 原生结束但未生成回复：区分 _nativeWithdrawn 与普通未回复
+  const withdrawnTurn = viewProjectors.projectTurnsToTranscript(
+    [
+      {
+        id: "t-withdrawn",
+        status: "completed",
+        _nativeEndedWithoutReply: true,
+        _nativeWithdrawn: true,
+        items: [{ id: "u1", type: "userMessage", text: "刚发出就被撤回" }],
+      },
+    ],
+    { backend: "claude" },
+  );
+  const withdrawnNote = withdrawnTurn.find(i => i.turnEndNote);
+  assert.ok(withdrawnNote, "_nativeEndedWithoutReply=true 必须产出轮次终态提示");
+  assert.equal(withdrawnNote.turnEndNote.text, "已撤回：Claude 在开始回复前停止，原文已放回原版终端输入框，不会进入对话");
+
+  const noReplyTurn = viewProjectors.projectTurnsToTranscript(
+    [
+      {
+        id: "t-no-reply",
+        status: "completed",
+        _nativeEndedWithoutReply: true,
+        items: [{ id: "u1", type: "userMessage", text: "无回复结束" }],
+      },
+    ],
+    { backend: "claude" },
+  );
+  const noReplyNote = noReplyTurn.find(i => i.turnEndNote);
+  assert.ok(noReplyNote);
+  assert.equal(noReplyNote.turnEndNote.text, "本轮已结束，未生成回复");
+
+  // 4) 轮次中断终态：统一显示「已停止」，Claude 原生中断保留悬浮说明与 data-native-interruption；运行中及空 _claudeAutoTurn 不显示
+  const interruptedClaude = viewProjectors.projectTurnsToTranscript(
+    [
+      {
+        id: "t-int-claude",
+        status: "interrupted",
+        nativeInterruption: { source: "claude", id: "ni-42", text: "[Request interrupted by user]" },
+        items: [{ id: "u1", type: "userMessage", text: "执行构建" }],
+      },
+    ],
+    { backend: "claude", threadRunning: false },
+  );
+  const intNote = interruptedClaude.find(i => i.turnEndNote);
+  assert.ok(intNote, "interrupted 非运行轮次必须产出「已停止」提示");
+  assert.equal(intNote.turnEndNote.text, "已停止");
+  assert.equal(intNote.turnEndNote.nativeInterruptionId, "ni-42");
+  assert.equal(intNote.turnEndNote.nativeInterruptionTitle, "Claude 原生中断记录：[Request interrupted by user]");
+
+  const interruptedCodex = viewProjectors.projectTurnsToTranscript(
+    [
+      {
+        id: "t-int-codex",
+        status: "interrupted",
+        plan: [{ step: "步骤", status: "pending" }],
+        items: [{ id: "u1", type: "userMessage", text: "中断测试" }],
+      },
+    ],
+    { backend: "codex", threadRunning: false },
+  );
+  const codexIntIdx = interruptedCodex.findIndex(i => i.turnEndNote?.text === "已停止");
+  const codexPlanIdx = interruptedCodex.findIndex(i => i.role === "turn_plan");
+  assert.ok(codexIntIdx >= 0 && codexIntIdx < codexPlanIdx, "「已停止」标记须位于 turn_plan 之前");
+  assert.equal(interruptedCodex[codexIntIdx].turnEndNote.nativeInterruptionId, undefined);
+
+  const emptyAutoInterrupted = viewProjectors.projectTurnsToTranscript([{ id: "t-auto-empty", status: "interrupted", _claudeAutoTurn: true, items: [] }], {
+    backend: "claude",
+    threadRunning: false,
+  });
+  assert.equal(emptyAutoInterrupted.length, 0, "空 _claudeAutoTurn 且无 nativeInterruption 时不输出「已停止」");
+});
+
+// 原旧用例：scripts/antigravity-pending-steering.test.mjs:181（投影层与 activityStreamModel 单元测试）
+test("LP-0051: Antigravity 双层引导 deferWorkingBelow、history-load-pending 键隔离、审批/压缩抑制与 pending-thinking 复用", () => {
+  // 1) preferActiveTool=true 时：仅进行中 reasoning 收敛为安静汇总；进行中命令 + 末尾 reasoning 优先显示“正在运行命令”
+  const onlyReasoning = activityStreamMod.summarizeActivitySteps([{ id: "t1", kind: "reasoning", title: "正在思考", status: "inProgress" }], true, {
+    preferActiveTool: true,
+  });
+  assert.equal(onlyReasoning.active, false, "preferActiveTool 下纯思考不得显示活跃流光");
+  assert.equal(onlyReasoning.thinking, false);
+
+  const cmdPlusReasoning = activityStreamMod.summarizeActivitySteps(
+    [
+      { id: "c1", kind: "command", title: "cargo test", command: "cargo test", status: "inProgress" },
+      { id: "t2", kind: "reasoning", title: "等待命令输出", status: "inProgress" },
+    ],
+    true,
+    { preferActiveTool: true },
+  );
+  assert.equal(cmdPlusReasoning.active, true, "上方存在进行中命令时应保留真实命令进度");
+  assert.equal(cmdPlusReasoning.text, "正在运行命令");
+  assert.equal(cmdPlusReasoning.thinking, false);
+
+  const u0 = { id: "u0", type: "userMessage", content: [{ type: "text", text: "原始问题" }] };
+  const steer = pending => ({ id: "turn-1-steer-q1", type: "userMessage", pendingSteering: pending, content: [{ type: "text", text: "新会话也要放到前面" }] });
+
+  // 2) 阶段 1d：带 itemsNextCursor 且无工作项时，上方使用 history-load-pending + deferWorkingBelow，底部保留独立 pending-thinking
+  const phase1d = viewProjectors.projectTurnsToTranscript(
+    [{ id: "turn-1", status: "inProgress", itemsNextCursor: "older-cursor-1", items: [u0, steer(true)] }],
+    { backend: "antigravity", threadRunning: true },
+  );
+  const histAct = phase1d.find(i => i.activityKey === "turn-1:history-load-pending");
+  const tailAct = phase1d.find(i => i.activityKey === "turn-1:pending-thinking");
+  const steerIdx = phase1d.findIndex(i => i.id === "turn-1-steer-q1");
+  const tailIdx = phase1d.findIndex(i => i.activityKey === "turn-1:pending-thinking");
+  assert.ok(histAct, "带 itemsNextCursor 的空占位必须使用独立键 turn-1:history-load-pending");
+  assert.equal(histAct.activityDeferWorkingBelow, true);
+  assert.deepEqual(histAct.activityHistoryLoad, { turnId: "turn-1", cursor: "older-cursor-1" });
+  assert.ok(tailAct, "底部待生效引导下方必须挂载独立 turn-1:pending-thinking 节点");
+  assert.equal(tailIdx, steerIdx + 1);
+
+  // 3) 阶段 3（转正）：移除 pendingSteering 后复用同一 turn-1:pending-thinking 节点
+  const phase3 = viewProjectors.projectTurnsToTranscript(
+    [
+      {
+        id: "turn-1",
+        status: "inProgress",
+        items: [
+          u0,
+          { id: "t1", type: "reasoning", status: "completed", content: ["慢步骤长推理"] },
+          { id: "m1", type: "agentMessage", status: "completed", text: "旧慢步骤迟到正文" },
+          steer(false),
+        ],
+      },
+    ],
+    { backend: "antigravity", threadRunning: true },
+  );
+  const steerIdx3 = phase3.findIndex(i => i.id === "turn-1-steer-q1");
+  const tailIdx3 = phase3.findIndex(i => i.activityKey === "turn-1:pending-thinking");
+  assert.equal(phase3[steerIdx3]?.pendingSteering, undefined, "转正后清除 pendingSteering");
+  assert.equal(tailIdx3, steerIdx3 + 1, "转正后同一 turn-1:pending-thinking 节点继续在引导气泡下方承接");
+
+  // 4) 压缩锁定 / 审批请求 / waitingOnApproval / waitingOnUserInput 时抑制底部 pending-thinking 节点
+  for (const suppressOpts of [
+    { compacting: true },
+    { hasPendingRequests: true },
+    { activeFlags: ["waitingOnApproval"] },
+    { activeFlags: ["waitingOnUserInput"] },
+    { forkGate: { thread: { id: "th", status: { type: "active", activeFlags: ["waitingOnApproval"] } }, compacting: false, hasPendingRequests: false } },
+  ]) {
+    const suppressed = viewProjectors.projectTurnsToTranscript([{ id: "turn-1", status: "inProgress", items: [u0, steer(true)] }], {
+      backend: "antigravity",
+      threadRunning: true,
+      ...suppressOpts,
+    });
+    assert.equal(
+      suppressed.some(i => i.activityKey === "turn-1:pending-thinking"),
+      false,
+      `suppressOpts=${JSON.stringify(suppressOpts)} 时必须抑制底部 pending-thinking 承接节点`,
+    );
+  }
+});

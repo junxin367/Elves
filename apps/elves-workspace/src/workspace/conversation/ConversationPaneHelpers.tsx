@@ -1,62 +1,159 @@
+import { Button, Icon, Spinner, StateStage, cn } from "@elves/ui";
+import { type MouseEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { CopyImageResult } from "../../engines/markdown";
+import { useImageContextMenu } from "../media";
+import { type PromptEditorApprovalElement, blurPromptForApproval, isUserInitiatedCompactFocus } from "./ComposerBanners";
 import {
-  Button,
-  COMPACT_CONTEXT_MENU_MIN_WIDTH,
-  ContextMenu,
-  type ContextMenuItem,
-  type ContextMenuPoint,
-  Icon,
-  Spinner,
-  StateStage,
-  cn,
-  showToast,
-} from "@elves/ui";
-import { type MouseEvent, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { type CopyImageResult, type MediaPreviewTarget, copyImageElementToClipboard } from "../../engines/markdown";
+  APPROVAL_OUTSIDE_EXEMPT_SELECTOR,
+  attachApprovalComposerFocusListeners,
+  createApprovalComposerFocusOverlayDescriptor,
+  focusPromptEditorWithGuard,
+  isApprovalOutsideClickExempt,
+  resizePromptEditorInput,
+  shouldRestoreApprovalFromMessageClick,
+} from "./ConversationDockStage";
+import {
+  type MissingThreadState,
+  buildAttachmentVideoPreviewTarget,
+  canTriggerPaneReachedBottomRead,
+  collectImageViewEntries,
+  estimateVirtualTurnScrollTop,
+  executeMissingThreadRecheck,
+  notifyCopyImageStatus,
+  resolveHistoryErrorTitle,
+  scrollTranscriptToVirtualTurn,
+  shouldAllowSvgInLightbox,
+  useConversationPaneInteractions,
+} from "./ConversationPaneScrollHelpers";
 import {
   type ActivityStepItem,
   type ApprovalDockMode,
   type ApprovalRequestItem,
-  type ComposerAttachmentRef,
   type ConversationBackend,
   type ConversationPaneIdentity,
   type ElicitationRequestItem,
   type QuestionRequestItem,
   REASONING_EFFORT_FIELD_LABEL,
-  type TopQuoteCard,
   type TranscriptItem,
   type TranscriptMediaAsset,
   type TranscriptWindowMode,
-  USER_MSG_NAV_FLASH_MS,
-  type UserMessageNavEntry,
   isApprovalDockComposerCompact,
   resolveActiveDockLayer,
   resolveImageViewSummaryLabel,
-  shouldSuppressReadReport,
   transitionApprovalDockMode,
 } from "./conversationModel";
-import type { VideoPreviewTarget } from "./conversationPaneTypes";
 
-export function notifyCopyImageStatus(res: CopyImageResult) {
-  showToast(res.message, { variant: res.ok ? "default" : "danger" });
+export {
+  APPROVAL_OUTSIDE_EXEMPT_SELECTOR,
+  blurPromptForApproval,
+  buildAttachmentVideoPreviewTarget,
+  canTriggerPaneReachedBottomRead,
+  createApprovalComposerFocusOverlayDescriptor,
+  estimateVirtualTurnScrollTop,
+  executeMissingThreadRecheck,
+  focusPromptEditorWithGuard,
+  isApprovalOutsideClickExempt,
+  isUserInitiatedCompactFocus,
+  notifyCopyImageStatus,
+  resizePromptEditorInput,
+  resolveHistoryErrorTitle,
+  scrollTranscriptToVirtualTurn,
+  shouldAllowSvgInLightbox,
+  shouldRestoreApprovalFromMessageClick,
+  useConversationPaneInteractions,
+};
+export type { MissingThreadState, PromptEditorApprovalElement };
+
+/**
+ * 按 6072e9be6 恢复（LP-0551）：旧位置 assets/harness/features/conversation/conversation-pane.js:267-284
+ * 遵循 DESIGN.md 第 28 / 101 / 102 条：首读无缓存时仅渲染纯结构骨架屏（顶部起排，不放 StateStage 4/6 线），
+ * 绝不叠加“正在加载最新消息…”文字或 Harness 启动过渡提示。
+ */
+export function ConversationSkeletonPlaceholder() {
+  const groups: ReadonlyArray<{ readonly kind: "user" | "assistant"; readonly widths: readonly string[] }> = [
+    { kind: "user", widths: ["56%", "38%"] },
+    { kind: "assistant", widths: ["84%", "92%", "64%"] },
+    { kind: "assistant", widths: ["84%", "92%", "64%"] },
+  ];
+  return (
+    <div role="status" aria-label="正在载入会话内容" className="conversation-pane-skeleton mx-auto flex w-full max-w-[950px] flex-col gap-5 px-4 py-6">
+      {groups.map((group, groupIdx) => (
+        <div
+          key={`${group.kind}-${groupIdx}`}
+          className={cn("conversation-pane-skeleton-group flex flex-col gap-2.5", `is-${group.kind}`, group.kind === "user" ? "items-end" : "items-start")}
+        >
+          {group.widths.map((width, lineIdx) => (
+            <span
+              key={`${groupIdx}-${lineIdx}`}
+              style={{ width }}
+              className="ui-skel elves-skeleton-shimmer conversation-pane-skeleton-line block h-3.5 rounded-full bg-surface-subtle"
+            />
+          ))}
+        </div>
+      ))}
+    </div>
+  );
 }
 
 /**
- * S5 会话区无框默认空态/欢迎页/历史加载失败态（对齐 6072e9be6:selection-state.js & history-view.js & history.js）：
- * - 移除多余带边框居中卡片“开始新的对话”；
- * - 欢迎页（新建/未选会话）、空会话（“此会话暂无消息。”）与加载失败态（无框 errorCircle + 提示 + 重试）均直接无框排版于 StateStage 4/6 线。
+ * S5 会话区无框默认空态/欢迎页/骨架屏/缺失占位/历史加载失败态（对齐 6072e9be6:selection-state.js & history-view.js & conversation-pane.js）：
+ * - 首读无缓存加载期渲染纯结构骨架屏（LP-0551），不误显“此会话暂无消息。”；
+ * - 侧边/子智能体缺失态展示专属标题+说明+“重新检查”按钮（LP-0552）；
+ * - 历史加载失败区分“会话记录同步中”与“最新消息加载失败”+“重试”按钮（LP-0552）。
  */
 export function ConversationDefaultEmptyState({
   pane,
   creating,
+  historyLoading = false,
+  historyInitialized,
   historyError,
+  historyErrorCode,
   onRetryHistory,
+  missingThreadError,
+  missingThreadChecking = false,
+  onRecheckMissingThread,
 }: {
   readonly pane: ConversationPaneIdentity;
   readonly creating: boolean;
+  readonly historyLoading?: boolean;
+  readonly historyInitialized?: boolean;
   readonly historyError?: string | null;
+  readonly historyErrorCode?: string | null;
   readonly onRetryHistory?: () => void;
+  readonly missingThreadError?: string | null;
+  readonly missingThreadChecking?: boolean;
+  readonly onRecheckMissingThread?: () => void;
 }) {
+  if (missingThreadError !== undefined && missingThreadError !== null) {
+    if (missingThreadChecking) {
+      return <ConversationSkeletonPlaceholder />;
+    }
+    const missingTitle = pane.paneKind === "subagent" ? "子智能体记录不可用" : "侧边会话已关闭或不存在";
+    const missingDescription = missingThreadError.trim() || "原生会话已关闭、过期或无法找到，当前标签不会影响主会话。";
+    return (
+      <StateStage data-role="ui-state-stage" className="h-full min-h-[220px] items-center">
+        <div role="alert" data-role="conversation-missing-error" className="mx-auto flex max-w-[440px] flex-col items-center gap-2.5 text-center">
+          <div className="inline-flex max-w-[420px] items-start justify-center gap-2 text-left">
+            <span aria-hidden="true" className="inline-flex h-[1.55em] shrink-0 items-center justify-center text-danger-text">
+              <Icon name="errorCircle" size={18} />
+            </span>
+            <div className="flex flex-col gap-1">
+              <strong className="text-[length:var(--font-size,14px)] font-medium leading-[1.55] text-fg">{missingTitle}</strong>
+              <p className="m-0 text-[length:var(--control-font-size-sm,12px)] leading-[1.55] text-fg-secondary select-text">{missingDescription}</p>
+            </div>
+          </div>
+          {onRecheckMissingThread ? (
+            <Button variant="secondary" size="sm" onClick={onRecheckMissingThread}>
+              重新检查
+            </Button>
+          ) : null}
+        </div>
+      </StateStage>
+    );
+  }
+
   if (historyError) {
+    const errorTitle = resolveHistoryErrorTitle(historyErrorCode);
     return (
       <StateStage data-role="ui-state-stage" className="h-full min-h-[220px] items-center">
         {/* 用户要求错误/缺省图标不再在顶部独占一行，改为与错误文案同行对齐（图标按 1.55em 首行行高垂直居中），重试按钮居中在下方。 */}
@@ -65,16 +162,26 @@ export function ConversationDefaultEmptyState({
             <span aria-hidden="true" className="inline-flex h-[1.55em] shrink-0 items-center justify-center text-danger-text">
               <Icon name="errorCircle" size={18} />
             </span>
-            <p className="m-0 text-[length:var(--font-size,14px)] leading-[1.55] text-fg-secondary select-text">{historyError}</p>
+            <div className="flex flex-col gap-0.5">
+              <strong className="text-[length:var(--font-size,14px)] font-medium leading-[1.55] text-fg">{errorTitle}</strong>
+              <p className="m-0 text-[length:var(--font-size,14px)] leading-[1.55] text-fg-secondary select-text">{historyError}</p>
+            </div>
           </div>
           {onRetryHistory ? (
-            <Button variant="text" size="sm" onClick={onRetryHistory}>
+            // 按 6072e9be6 恢复（LP-0105 C2-1148）：旧位置 assets/harness/features/conversation/history.js:818
+            <Button variant="text" size="sm" aria-label="重试加载最新消息" onClick={onRetryHistory}>
               重试
             </Button>
           ) : null}
         </div>
       </StateStage>
     );
+  }
+
+  // 按 6072e9be6 恢复（LP-0566）：旧位置 assets/harness/features/conversation/history.js:809-832；
+  // 选中会话尚未初始化历史（historyInitialized === false）且无消息时不误显「此会话暂无消息。」。
+  if (historyLoading || (historyInitialized === false && Boolean(pane.threadId) && !creating)) {
+    return <ConversationSkeletonPlaceholder />;
   }
 
   if (pane.paneKind === "subagent") {
@@ -124,38 +231,6 @@ export function ConversationDefaultEmptyState({
   );
 }
 
-interface ImageViewEntry {
-  readonly id: string;
-  readonly url: string;
-  readonly alt: string;
-  readonly pathLabel: string;
-}
-
-function collectImageViewEntries(steps: readonly ActivityStepItem[]): readonly ImageViewEntry[] {
-  const out: ImageViewEntry[] = [];
-  for (const step of steps) {
-    if (Array.isArray(step.remoteImages) && step.remoteImages.length > 0) {
-      step.remoteImages.forEach((raw, idx) => {
-        const rec = raw as Record<string, unknown>;
-        const url = String(rec.url || rec.dataUrl || rec.src || "").trim();
-        const name = String(rec.name || rec.alt || rec.source || step.title || "查看的图像").trim();
-        out.push({ id: `${step.id}-r-${idx}`, url, alt: name, pathLabel: String(rec.source || name) });
-      });
-      continue;
-    }
-    if (step.imageUrl) {
-      out.push({ id: `${step.id}-u`, url: step.imageUrl, alt: step.title || "查看的图像", pathLabel: step.source || step.title || "" });
-      continue;
-    }
-    if (Array.isArray(step.imagePaths) && step.imagePaths.length > 0) {
-      step.imagePaths.forEach((pathItem, idx) => {
-        out.push({ id: `${step.id}-p-${idx}`, url: "", alt: pathItem, pathLabel: pathItem });
-      });
-    }
-  }
-  return out;
-}
-
 /**
  * I-08：活动流内 imageView 图像查看步骤卡片（对齐 6072e9be6:features/messages/activity.js & items.js）：
  * - 默认展开，展示 80×80（手机 50×50）横向缩略图条；
@@ -171,10 +246,11 @@ export function ImageViewGroupBlock({
   readonly onCopyImageStatus?: (result: CopyImageResult) => void;
 }) {
   const [open, setOpen] = useState(true);
-  const [imgMenu, setImgMenu] = useState<{ open: boolean; point: ContextMenuPoint; target: HTMLImageElement | null }>({
-    open: false,
-    point: { x: 0, y: 0 },
-    target: null,
+  // 按 6072e9be6 恢复（LP-0814）：旧位置 assets/harness/ui/media-menu.js:7-32
+  // 活动流 imageView 缩略图统一复用 useImageContextMenu，统一 112px 紧凑宽度、键盘聚焦/回焦与多通道原图复制。
+  const imageContextMenu = useImageContextMenu({
+    ariaLabel: "图片操作菜单",
+    onCopyStatus: onCopyImageStatus,
   });
 
   const running = steps.some(step => step.status === "running" || step.status === "inProgress");
@@ -192,25 +268,6 @@ export function ImageViewGroupBlock({
           source: entry.pathLabel,
         })),
     [entries],
-  );
-
-  const imageMenuItems = useMemo<readonly ContextMenuItem[]>(
-    () => [
-      {
-        id: "copy-image",
-        label: "复制图片",
-        icon: <Icon name="copy" size="1em" />,
-        onSelect: () => {
-          const img = imgMenu.target;
-          if (!img) return;
-          void copyImageElementToClipboard(img).then(res => {
-            if (onCopyImageStatus) onCopyImageStatus(res);
-            else notifyCopyImageStatus(res);
-          });
-        },
-      },
-    ],
-    [imgMenu.target, onCopyImageStatus],
   );
 
   return (
@@ -246,13 +303,13 @@ export function ImageViewGroupBlock({
             entries.map(entry => {
               if (!entry.url) {
                 return (
-                  <span
+                  <div
                     key={entry.id}
-                    className="inline-flex items-center gap-1 rounded-[8px] border border-line bg-side px-2.5 py-1 font-mono text-[length:var(--control-font-size-sm,12px)] text-fg-secondary select-text"
+                    title={entry.pathLabel || undefined}
+                    className="image-view-entry inline-flex items-center rounded-[8px] border border-line bg-side px-2.5 py-1 text-[length:var(--control-font-size-sm,12px)] text-muted select-text"
                   >
-                    <Icon name="image" size={13} className="text-muted" />
-                    <span className="max-w-[220px] truncate">{entry.pathLabel}</span>
-                  </span>
+                    <span className="image-view-placeholder">图片预览不可用</span>
+                  </div>
                 );
               }
               const asset = mediaAssets.find(m => m.id === entry.id);
@@ -261,20 +318,20 @@ export function ImageViewGroupBlock({
                   key={entry.id}
                   type="button"
                   data-role="image-view-thumb"
-                  aria-label={`预览图像：${entry.alt}`}
+                  title={entry.pathLabel || undefined}
+                  aria-label={`预览图像：${entry.pathLabel || entry.alt}`}
                   onClick={() => {
                     if (asset) onOpenMediaImage?.(asset, mediaAssets);
                   }}
                   onContextMenu={(event: MouseEvent<HTMLButtonElement>) => {
-                    const imgEl = event.currentTarget.querySelector("img");
+                    const buttonEl = event.currentTarget;
+                    const imgEl = buttonEl.querySelector("img");
                     if (!imgEl) return;
-                    event.preventDefault();
-                    event.stopPropagation();
-                    setImgMenu({ open: true, point: { x: event.clientX, y: event.clientY }, target: imgEl });
+                    imageContextMenu.openForImage(event, () => buttonEl.querySelector("img") ?? imgEl, buttonEl);
                   }}
                   className="message-image image-view-entry elves-focus-ring block h-20 w-20 flex-none cursor-pointer overflow-hidden rounded-[8px] border border-line bg-side p-0 transition-opacity hover:opacity-90 max-[760px]:h-[50px] max-[760px]:w-[50px]"
                 >
-                  <img src={entry.url} alt={entry.alt} loading="lazy" decoding="async" className="h-full w-full object-cover" />
+                  <img src={entry.url} alt={entry.alt || "已检查的图片"} loading="lazy" decoding="async" className="h-full w-full object-cover" />
                 </button>
               );
             })
@@ -282,14 +339,7 @@ export function ImageViewGroupBlock({
         </div>
       ) : null}
 
-      <ContextMenu
-        open={imgMenu.open}
-        anchorPoint={imgMenu.point}
-        items={imageMenuItems}
-        minWidth={COMPACT_CONTEXT_MENU_MIN_WIDTH}
-        ariaLabel="图片操作菜单"
-        onOpenChange={nextOpen => setImgMenu(prev => ({ ...prev, open: nextOpen }))}
-      />
+      {imageContextMenu.contextMenuNode}
     </details>
   );
 }
@@ -375,187 +425,12 @@ export function PreservedReceiptsFooter({
   );
 }
 
-export function useConversationPaneInteractions({
-  transcriptHostRef,
-  threadId,
-  bindingEpoch,
-  onJumpToMessage,
-  onJumpToQuoteSource,
-  onOpenVideo,
-}: {
-  readonly transcriptHostRef: RefObject<HTMLDivElement | null>;
-  readonly threadId: string | null;
-  readonly bindingEpoch: number;
-  readonly onJumpToMessage?: (messageId: string, entry?: UserMessageNavEntry) => void;
-  readonly onJumpToQuoteSource?: (quote: TopQuoteCard) => void;
-  readonly onOpenVideo?: (target: VideoPreviewTarget) => void;
-}) {
-  const [leftGutterPx, setLeftGutterPx] = useState(0);
-  const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
-  const [lightboxState, setLightboxState] = useState<{
-    open: boolean;
-    src: string;
-    alt: string;
-    items: readonly TranscriptMediaAsset[];
-    activeIndex: number;
-    isFlowchart: boolean;
-  }>({
-    open: false,
-    src: "",
-    alt: "",
-    items: [],
-    activeIndex: 0,
-    isFlowchart: false,
-  });
-  const [videoLightboxState, setVideoLightboxState] = useState<{
-    open: boolean;
-    src: string;
-    poster?: string;
-    title: string;
-  }>({
-    open: false,
-    src: "",
-    poster: undefined,
-    title: "",
-  });
-
-  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  // 用户要求（I-07 / V-02）：切换会话 threadId 或 bindingEpoch 时自动关闭当前打开的图片/视频灯箱，避免跨会话残留预览
-  useEffect(() => {
-    setLightboxState(prev => (prev.open ? { ...prev, open: false } : prev));
-    setVideoLightboxState(prev => (prev.open ? { ...prev, open: false } : prev));
-  }, [threadId, bindingEpoch]);
-
-  useEffect(() => {
-    const host = transcriptHostRef.current;
-    if (!host || typeof ResizeObserver === "undefined") return;
-    const updateGutter = () => {
-      const width = host.clientWidth;
-      setLeftGutterPx(Math.max(0, (width - Math.min(width, 950)) / 2));
-    };
-    updateGutter();
-    const observer = new ResizeObserver(updateGutter);
-    observer.observe(host);
-    return () => observer.disconnect();
-  }, [transcriptHostRef]);
-
-  useEffect(
-    () => () => {
-      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
-    },
-    [],
-  );
-
-  const handleJumpToMessage = useCallback(
-    (messageId: string, entry?: UserMessageNavEntry) => {
-      setHighlightedMessageId(messageId);
-      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
-      highlightTimerRef.current = setTimeout(() => {
-        setHighlightedMessageId(prev => (prev === messageId ? null : prev));
-      }, USER_MSG_NAV_FLASH_MS);
-
-      const host = transcriptHostRef.current;
-      if (host) {
-        const escaped = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(messageId) : messageId.replace(/"/g, '\\"');
-        const targetEl = host.querySelector(`[data-message-id="${escaped}"]`);
-        if (targetEl instanceof HTMLElement) targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
-      }
-      onJumpToMessage?.(messageId, entry);
-    },
-    [onJumpToMessage, transcriptHostRef],
-  );
-
-  const handleJumpToQuoteSource = useCallback(
-    (quote: TopQuoteCard) => {
-      if (quote.sourceMessageId) handleJumpToMessage(quote.sourceMessageId);
-      onJumpToQuoteSource?.(quote);
-    },
-    [handleJumpToMessage, onJumpToQuoteSource],
-  );
-
-  const handleOpenMediaImage = useCallback((asset: TranscriptMediaAsset, allMedia: readonly TranscriptMediaAsset[]) => {
-    const images = allMedia.filter(entry => entry.kind === "image" && Boolean(entry.url));
-    const idx = Math.max(
-      0,
-      images.findIndex(entry => entry.id === asset.id),
-    );
-    setLightboxState({ open: true, src: asset.url, alt: asset.alt || "预览图片", items: images, activeIndex: idx, isFlowchart: false });
-  }, []);
-
-  const handlePreviewMarkdownMedia = useCallback((target: MediaPreviewTarget) => {
-    if (!target.src) return;
-    const item: TranscriptMediaAsset = { id: target.src, kind: "image", url: target.src, alt: target.alt || "预览图片" };
-    setLightboxState({
-      open: true,
-      src: target.src,
-      alt: target.alt || "预览图片",
-      items: [item],
-      activeIndex: 0,
-      isFlowchart: target.kind === "mermaid",
-    });
-  }, []);
-
-  const handlePreviewAttachmentImage = useCallback((attachment: ComposerAttachmentRef) => {
-    if (!attachment.previewUrl) return;
-    const item: TranscriptMediaAsset = { id: attachment.id, kind: "image", url: attachment.previewUrl, alt: attachment.name };
-    setLightboxState({ open: true, src: attachment.previewUrl, alt: attachment.name, items: [item], activeIndex: 0, isFlowchart: false });
-  }, []);
-
-  const handlePreviewVideo = useCallback(
-    (target: VideoPreviewTarget) => {
-      if (!target.src) return;
-      if (onOpenVideo) {
-        onOpenVideo(target);
-        return;
-      }
-      setVideoLightboxState({
-        open: true,
-        src: target.src,
-        poster: target.poster,
-        title: target.title || "视频预览",
-      });
-    },
-    [onOpenVideo],
-  );
-
-  const handleOpenMediaVideo = useCallback(
-    (asset: TranscriptMediaAsset) => {
-      if (!asset.url) return;
-      handlePreviewVideo({
-        src: asset.url,
-        poster: asset.posterUrl,
-        title: asset.name || asset.alt || "视频附件",
-      });
-    },
-    [handlePreviewVideo],
-  );
-
-  const closeVideoLightbox = useCallback(() => {
-    setVideoLightboxState(prev => (prev.open ? { ...prev, open: false } : prev));
-  }, []);
-
-  return {
-    leftGutterPx,
-    highlightedMessageId,
-    lightboxState,
-    setLightboxState,
-    videoLightboxState,
-    closeVideoLightbox,
-    handleJumpToMessage,
-    handleJumpToQuoteSource,
-    handleOpenMediaImage,
-    handlePreviewMarkdownMedia,
-    handlePreviewAttachmentImage,
-    handlePreviewVideo,
-    handleOpenMediaVideo,
-  };
-}
-
 export function useConversationDockController({
   pane,
   windowMode,
   itemsCount,
+  isActiveThread = false,
+  getAutoFollow,
   onMarkRead,
   approvals,
   questions,
@@ -567,6 +442,8 @@ export function useConversationDockController({
   readonly pane: ConversationPaneIdentity;
   readonly windowMode: TranscriptWindowMode;
   readonly itemsCount: number;
+  readonly isActiveThread?: boolean;
+  readonly getAutoFollow?: () => boolean;
   readonly onMarkRead?: (threadId: string) => void;
   readonly approvals: readonly ApprovalRequestItem[];
   readonly questions: readonly QuestionRequestItem[];
@@ -578,16 +455,19 @@ export function useConversationDockController({
   const [uncontrolledDockMode, setUncontrolledDockMode] = useState<ApprovalDockMode>("card");
   const currentDockMode = controlledDockMode ?? uncontrolledDockMode;
 
-  // 窗口化历史双模式约束：DETACHED 模式或只读面板显式抑制自动已读上报；
+  // 窗口化历史双模式约束：DETACHED 模式、只读面板、无 readReceipts、滚离底部（autoFollow=false）或活跃执行中显式抑制自动已读上报；（LP-0638 按 6072e9be6 恢复）
   // 按 v0.1.3 基线还原（UIP-0304）：通过 ref 持有最新回调不列入 effect 依赖，阻断父组件重渲染触发的重复 markRead 循环。
   const onMarkReadRef = useRef(onMarkRead);
   onMarkReadRef.current = onMarkRead;
+  const getAutoFollowRef = useRef(getAutoFollow);
+  getAutoFollowRef.current = getAutoFollow;
   useEffect(() => {
     const report = onMarkReadRef.current;
     if (!report || !pane.threadId) return;
-    if (shouldSuppressReadReport({ windowMode, isReadOnly: pane.capabilities.readOnly })) return;
+    const autoFollow = getAutoFollowRef.current ? getAutoFollowRef.current() : true;
+    if (!canTriggerPaneReachedBottomRead({ pane, windowMode, isActiveThread, autoFollow })) return;
     report(pane.threadId);
-  }, [pane.capabilities.readOnly, pane.threadId, windowMode, itemsCount]);
+  }, [isActiveThread, pane, windowMode, itemsCount]);
 
   const updateDockMode = useCallback(
     (nextMode: ApprovalDockMode) => {
@@ -605,22 +485,47 @@ export function useConversationDockController({
     [currentDockMode, updateDockMode],
   );
 
-  const effectiveApprovals = pane.capabilities.canApprove && !pane.capabilities.readOnly ? approvals : [];
-  const effectiveQuestions = pane.capabilities.canApprove && !pane.capabilities.readOnly ? questions : [];
-  const effectiveElicitations = pane.capabilities.canApprove && !pane.capabilities.readOnly ? elicitations : [];
+  // 按 6072e9be6 恢复（LP-0455）：旧位置 assets/harness/features/approvals.js:376-380
+  // 只读或无远程审批权限的非子智能体面板仍须保留待处理审批/问答以展示内容与无权提示，由 ApprovalDock 以 readOnly 禁止提交并渲染提示文案。
+  const allowDockDisplay = pane.paneKind !== "subagent";
+  const effectiveApprovals = allowDockDisplay ? approvals : [];
+  const effectiveQuestions = allowDockDisplay ? questions : [];
+  const effectiveElicitations = allowDockDisplay ? elicitations : [];
   const activeDock = resolveActiveDockLayer(effectiveApprovals, effectiveQuestions, null, null, effectiveElicitations, null, { requestOrder });
   const hasActiveDock = activeDock.layer !== "none";
   const compactComposerForDock = isApprovalDockComposerCompact(currentDockMode, hasActiveDock);
 
+  const resolvePanePromptEl = useCallback((): PromptEditorApprovalElement | null => {
+    if (typeof document === "undefined") return null;
+    const active = document.activeElement as HTMLElement | null;
+    if (active?.closest?.(".composer")) return active as unknown as PromptEditorApprovalElement;
+    return (
+      (document.querySelector<HTMLElement>('.composer .prompt-editor, .composer [data-role="prompt-textarea"]') as unknown as PromptEditorApprovalElement) ??
+      null
+    );
+  }, []);
+
+  const restoreComposerFocusToCard = useCallback(() => {
+    if (!hasActiveDock || currentDockMode !== "composer-focus") return;
+    blurPromptForApproval(resolvePanePromptEl());
+    updateDockMode("card");
+  }, [currentDockMode, hasActiveDock, resolvePanePromptEl, updateDockMode]);
+
   useEffect(() => {
-    if (currentDockMode !== "composer-focus" || typeof document === "undefined") return;
-    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key !== "Escape" || document.querySelector("dialog[open]")) return;
-      dispatchDockEvent("escape");
-    };
-    document.addEventListener("keydown", handleKeyDown);
-    return () => document.removeEventListener("keydown", handleKeyDown);
-  }, [currentDockMode, dispatchDockEvent]);
+    if (hasActiveDock && currentDockMode === "composer-focus" && pane.capabilities.readOnly) {
+      updateDockMode("card");
+    }
+  }, [currentDockMode, hasActiveDock, pane.capabilities.readOnly, updateDockMode]);
+
+  useEffect(() => {
+    if (!hasActiveDock || currentDockMode !== "composer-focus") return;
+    return attachApprovalComposerFocusListeners({
+      paneId: pane.paneId,
+      isOpen: () => hasActiveDock && currentDockMode === "composer-focus",
+      getPromptElement: resolvePanePromptEl,
+      onRestoreCard: () => updateDockMode("card"),
+    });
+  }, [currentDockMode, hasActiveDock, pane.paneId, resolvePanePromptEl, updateDockMode]);
 
   return {
     currentDockMode,
@@ -631,5 +536,7 @@ export function useConversationDockController({
     effectiveElicitations,
     hasActiveDock,
     compactComposerForDock,
+    onSubmittedCleared: restoreComposerFocusToCard,
+    onHidden: restoreComposerFocusToCard,
   };
 }

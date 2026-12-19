@@ -121,3 +121,179 @@ export function createWorkspaceRecovery(deps: RecoveryDependencies) {
 
   return { deliver, invalidate, flush, reset, progress: () => ({ epoch, received, applied, pending: dirty.size, inFlight: active.size }) };
 }
+
+const QUEUED_EDIT_RECOVERY_ACTIONS = new Set(["startQueuedEdit", "editQueued", "cancelQueuedEdit"]);
+const LEGACY_FAILED_INPUTS_KEY = "elves-failed-inputs";
+
+export interface QueuedEditRecoveryRecord {
+  readonly threadId: string;
+  readonly editId: string;
+  readonly deviceId?: string;
+  readonly completing?: boolean;
+  readonly previousEdit?: QueuedEditRecoveryRecord | null;
+  readonly [key: string]: unknown;
+}
+
+export interface QueuedEditPendingReceiptLike {
+  readonly action?: string;
+  readonly deviceId?: string;
+  readonly payload?: { readonly threadId?: string; readonly editId?: string } | null;
+}
+
+export interface ReconcileQueuedEditRecoveryOptions {
+  readonly threadId: string;
+  readonly edits: readonly ({ readonly editId?: string } | null | undefined)[];
+  readonly queuedEdits: Map<string, QueuedEditRecoveryRecord>;
+  readonly pendingReceipt: QueuedEditPendingReceiptLike | null | undefined;
+  readonly currentDeviceId: string;
+  readonly onFinishEdit: (edit: QueuedEditRecoveryRecord) => void;
+}
+
+// 按 6072e9be6 恢复（LP-0064）：旧位置 assets/harness/features/queue/queue.js:352-370
+// 连续切换编辑时可能存在多层 previousEdit 栈：自底向上核对每条，已结束的条目直接剥离，待确认回执对应条目继续保留；
+// 用户明确要求移除“排队消息已在其他操作中完成”提示，不再为其写入冲突恢复记录。（LP-0064 按 6072e9be6 恢复）
+export function reconcileQueuedEditRecoveryRecords(options: ReconcileQueuedEditRecoveryOptions): void {
+  const { threadId, edits, queuedEdits, pendingReceipt, currentDeviceId, onFinishEdit } = options;
+  if (!threadId || !Array.isArray(edits)) return;
+  const head = queuedEdits.get(threadId);
+  if (!head) return;
+  const activeIds = new Set<string>();
+  for (const item of edits) {
+    if (typeof item?.editId === "string" && item.editId) activeIds.add(item.editId);
+  }
+  const pendingEditId =
+    pendingReceipt &&
+    typeof pendingReceipt.action === "string" &&
+    QUEUED_EDIT_RECOVERY_ACTIONS.has(pendingReceipt.action) &&
+    pendingReceipt.deviceId === currentDeviceId &&
+    pendingReceipt.payload?.threadId === threadId &&
+    typeof pendingReceipt.payload?.editId === "string"
+      ? pendingReceipt.payload.editId
+      : null;
+
+  const chain: QueuedEditRecoveryRecord[] = [];
+  const visited = new Set<QueuedEditRecoveryRecord>();
+  let cursor: QueuedEditRecoveryRecord | null | undefined = head;
+  let steps = 0;
+  while (cursor && !visited.has(cursor) && steps++ < 32) {
+    visited.add(cursor);
+    chain.push(cursor);
+    cursor = cursor.previousEdit;
+  }
+  for (let index = chain.length - 1; index >= 0; index -= 1) {
+    const edit = chain[index]!;
+    if (activeIds.has(edit.editId) || edit.completing || pendingEditId === edit.editId) continue;
+    onFinishEdit(edit);
+  }
+}
+
+export interface LegacyRecoveryEntryLike {
+  readonly id: string;
+  readonly value?: Record<string, unknown> | null;
+}
+
+export interface LegacyRecoveryStoreLike {
+  readonly list: (scope: string, kind: string) => Promise<unknown>;
+  readonly listMany?: (scope: string, kinds: readonly string[]) => Promise<unknown>;
+  readonly remove: (scope: string, kind: string, id: string) => Promise<unknown>;
+}
+
+export interface LegacySessionStorageLike {
+  readonly getItem: (key: string) => string | null;
+  readonly setItem: (key: string, value: string) => void;
+  readonly removeItem?: (key: string) => void;
+}
+
+export interface CleanupLegacyQueuedEditStorageOptions {
+  readonly scope: string;
+  readonly deviceId: string;
+  readonly recoveryStore?: LegacyRecoveryStoreLike | null;
+  readonly sessionStorage?: LegacySessionStorageLike | null;
+}
+
+export interface CleanupLegacyQueuedEditStorageResult {
+  readonly removedQueueEditIds: readonly string[];
+  readonly removedFailedIds: readonly string[];
+  readonly validFailedRecoveries: readonly Record<string, unknown>[];
+}
+
+// 用户要求（2026-12-09）：排队消息取回直接作为普通草稿，不再恢复受限排队编辑态；清理旧版残留 queue-edit 记录。（LP-0064 按 6072e9be6 恢复）
+// 用户已明确移除“排队消息已在其他操作中完成”提示，启动恢复时顺手清理历史遗留记录，
+// 恢复会话存储时只剔除该类历史记录，保留其他作用域的有效记录。（LP-0064 按 6072e9be6 恢复）
+// 旧位置：assets/harness/features/composer/draft-restore.js:216,254-257,375-383 & drafts.js:339-370
+export async function cleanupLegacyQueuedEditStorage(options: CleanupLegacyQueuedEditStorageOptions): Promise<CleanupLegacyQueuedEditStorageResult> {
+  const { scope, deviceId, recoveryStore, sessionStorage } = options;
+  const removedQueueEditIds: string[] = [];
+  const removedFailedIds: string[] = [];
+  const validById = new Map<string, Record<string, unknown>>();
+
+  if (sessionStorage) {
+    const raw = sessionStorage.getItem(LEGACY_FAILED_INPUTS_KEY);
+    if (raw) {
+      let parsed: unknown = null;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        parsed = null;
+      }
+      if (Array.isArray(parsed)) {
+        let droppedLegacy = false;
+        const retained: unknown[] = [];
+        for (const record of parsed) {
+          const rec = record && typeof record === "object" ? (record as Record<string, unknown>) : null;
+          if (rec?.recoveryReason === "queue-edit-ended") {
+            droppedLegacy = true;
+            continue;
+          }
+          retained.push(record);
+          if (
+            rec &&
+            typeof rec.id === "string" &&
+            rec.deviceId === deviceId &&
+            rec.recoveryScope === scope &&
+            typeof (rec.draft as Record<string, unknown> | undefined)?.text === "string"
+          ) {
+            validById.set(rec.id, rec);
+          }
+        }
+        if (droppedLegacy) {
+          if (retained.length > 0) sessionStorage.setItem(LEGACY_FAILED_INPUTS_KEY, JSON.stringify(retained));
+          else sessionStorage.removeItem?.(LEGACY_FAILED_INPUTS_KEY);
+        }
+      }
+    }
+  }
+
+  if (recoveryStore && scope) {
+    const rawLists =
+      typeof recoveryStore.listMany === "function"
+        ? await recoveryStore.listMany(scope, ["queue-edit", "failed"])
+        : await Promise.all([recoveryStore.list(scope, "queue-edit"), recoveryStore.list(scope, "failed")]);
+    const lists = Array.isArray(rawLists) ? rawLists : [];
+    const savedQueueEdits: readonly LegacyRecoveryEntryLike[] = Array.isArray(lists[0]) ? lists[0] : [];
+    const savedFailures: readonly LegacyRecoveryEntryLike[] = Array.isArray(lists[1]) ? lists[1] : [];
+
+    for (const entry of savedQueueEdits) {
+      if (!entry || typeof entry.id !== "string" || !entry.id) continue;
+      removedQueueEditIds.push(entry.id);
+      await recoveryStore.remove(scope, "queue-edit", entry.id);
+    }
+
+    for (const entry of savedFailures) {
+      const rec = entry?.value && typeof entry.value === "object" ? entry.value : null;
+      if (!rec || rec.deviceId !== deviceId || rec.recoveryScope !== scope) continue;
+      if (rec.recoveryReason === "queue-edit-ended") {
+        removedFailedIds.push(entry.id);
+        await recoveryStore.remove(scope, "failed", entry.id);
+        continue;
+      }
+      validById.set(entry.id, rec);
+    }
+  }
+
+  return {
+    removedQueueEditIds,
+    removedFailedIds,
+    validFailedRecoveries: Array.from(validById.values()),
+  };
+}

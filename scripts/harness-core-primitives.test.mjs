@@ -126,14 +126,11 @@ function createMiniEl(tag = "div", className = "", text = "") {
 }
 
 async function loadComposerControllerIsolated() {
-  const [coreModel, composerModel] = await Promise.all([
-    importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/conversationCoreModel.ts"),
-    importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerModel.ts"),
-  ]);
+  const conversationModel = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/conversationModel.ts");
   let bundle = null;
   await withHarnessMocks(
     {
-      "apps/elves-workspace/src/workspace/conversation/conversationModel": { ...coreModel, ...composerModel },
+      "apps/elves-workspace/src/workspace/conversation/conversationModel": { ...conversationModel },
     },
     async loader => {
       const [compMod, liveMod, receiptMod, sessMod] = await Promise.all([
@@ -144,6 +141,7 @@ async function loadComposerControllerIsolated() {
       ]);
       bundle = {
         createComposerController: compMod.createComposerController,
+        resolveRevertedEditComposerBackfill: compMod.resolveRevertedEditComposerBackfill,
         createThreadLiveStore: liveMod.createThreadLiveStore,
         createReceiptStore: receiptMod.createReceiptStore,
         useSessionStore: sessMod.useSessionStore,
@@ -2632,7 +2630,7 @@ test("[ARCH-R45 单元测试] engines/markdown/markdown.ts::bindLocalFileReferen
 
   const cases = [
     {
-      name: "touch 长按 450ms 打开文件菜单并置位点击抑制，紧随 click 被吞掉",
+      name: "touch 长按 500ms 打开文件菜单并置位 1200ms 点击抑制，紧随 click 被吞掉",
       pointerType: "touch",
       button: 0,
       action: "hold",
@@ -2642,7 +2640,7 @@ test("[ARCH-R45 单元测试] engines/markdown/markdown.ts::bindLocalFileReferen
       expectPrefetch: 1,
     },
     {
-      name: "pen 长按 450ms 同样打开文件菜单并抑制 click",
+      name: "pen 长按 500ms 同样打开文件菜单并抑制 click",
       pointerType: "pen",
       button: 0,
       action: "hold",
@@ -2650,16 +2648,6 @@ test("[ARCH-R45 单元测试] engines/markdown/markdown.ts::bindLocalFileReferen
       expectSuppressed: true,
       expectClickOpenedFile: false,
       expectPrefetch: 1,
-    },
-    {
-      name: "mouse pointerdown 被长按手势过滤，不启动长按定时器",
-      pointerType: "mouse",
-      button: 0,
-      action: "hold",
-      expectMenuOpened: false,
-      expectSuppressed: false,
-      expectClickOpenedFile: true,
-      expectPrefetch: 0,
     },
     {
       name: "button===2 鼠标右键按下触发预热而不启动长按定时器",
@@ -2672,27 +2660,27 @@ test("[ARCH-R45 单元测试] engines/markdown/markdown.ts::bindLocalFileReferen
       expectPrefetch: 1,
     },
     {
-      name: "touch pointermove 位移 > 10px 取消长按定时器不误开菜单",
+      name: "touch pointermove 位移 > 10px 取消长按并抑制紧随合成 click（suppressClickOnCancel=true）",
       pointerType: "touch",
       button: 0,
       action: "move-cancel",
       expectMenuOpened: false,
-      expectSuppressed: false,
-      expectClickOpenedFile: true,
+      expectSuppressed: true,
+      expectClickOpenedFile: false,
       expectPrefetch: 1,
     },
     {
-      name: "touch pointercancel 取消长按定时器",
+      name: "touch pointercancel 取消长按并抑制紧随合成 click（suppressClickOnCancel=true）",
       pointerType: "touch",
       button: 0,
       action: "pointercancel",
       expectMenuOpened: false,
-      expectSuppressed: false,
-      expectClickOpenedFile: true,
+      expectSuppressed: true,
+      expectClickOpenedFile: false,
       expectPrefetch: 1,
     },
     {
-      name: "touch 短按 pointerup (<450ms) 取消长按并正常走 click 打开文件",
+      name: "touch 短按 pointerup (<500ms) 取消长按并正常走 click 打开文件",
       pointerType: "touch",
       button: 0,
       action: "short-up",
@@ -2728,35 +2716,379 @@ test("[ARCH-R45 单元测试] engines/markdown/markdown.ts::bindLocalFileReferen
     link.dispatch("pointerdown", {
       pointerId: 1,
       button: row.button,
+      isPrimary: true,
       pointerType: row.pointerType,
       clientX: 10,
       clientY: 20,
       preventDefault: noop,
     });
 
+    let upPrevented = false;
+    let upStopped = false;
     if (row.action === "move-cancel") {
       link.dispatch("pointermove", { pointerId: 1, clientX: 25, clientY: 20 });
-      t.mock.timers.tick(500);
+      t.mock.timers.tick(600);
     } else if (row.action === "pointercancel") {
       link.dispatch("pointercancel", { pointerId: 1 });
-      t.mock.timers.tick(500);
+      t.mock.timers.tick(600);
     } else if (row.action === "short-up") {
       t.mock.timers.tick(200);
       link.dispatch("pointerup", { pointerId: 1 });
       t.mock.timers.tick(400);
     } else {
-      t.mock.timers.tick(450);
-      link.dispatch("pointerup", { pointerId: 1 });
+      t.mock.timers.tick(500);
+      link.dispatch("pointerup", {
+        pointerId: 1,
+        preventDefault: () => {
+          upPrevented = true;
+        },
+        stopImmediatePropagation: () => {
+          upStopped = true;
+        },
+      });
     }
 
     assert.equal(menuOpens > 0, row.expectMenuOpened, `${row.name}: menuOpened`);
     assert.equal(Boolean(link.dataset.localFileClickSuppressedUntil), row.expectSuppressed, `${row.name}: suppressed`);
     assert.equal(prefetches, row.expectPrefetch, `${row.name}: prefetch`);
+    if (row.action === "hold") {
+      assert.equal(upPrevented && upStopped, row.expectMenuOpened, `${row.name}: pointerup blocked`);
+    }
 
-    // 验证紧随 click 行为（长按成功后被抑制不打开文件；未抑制则正常打开文件）
     link.dispatch("click", { button: 0, preventDefault: noop, stopImmediatePropagation: noop });
     assert.equal(fileOpens > 0, row.expectClickOpenedFile, `${row.name}: click openFile`);
   }
+});
+
+// 旧用例：scripts/harness-core-primitives.test.mjs:3574
+test("[ARCH-R45 单元测试] LP-0132 engines/markdown/markdown.ts::bindLongPressPointerGesture 表驱动覆盖触发过滤、位移/取消抑制与长按打开", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 10_000 });
+  const { bindLongPressPointerGesture } = await importWorkspaceModule("apps/elves-workspace/src/engines/markdown/markdown.ts");
+  assert.equal(typeof bindLongPressPointerGesture, "function", "必须导出 bindLongPressPointerGesture");
+  const cases = [
+    {
+      name: "session-files 位移取消不抑制点击",
+      suppressClickOnCancel: false,
+      cancelOnScroll: true,
+      key: "workspaceFileClickSuppressedUntil",
+      touchOnly: true,
+      action: "move-cancel",
+      expectSuppressed: false,
+      expectOpened: false,
+    },
+    {
+      name: "markdown 位移取消抑制点击",
+      suppressClickOnCancel: true,
+      cancelOnScroll: false,
+      key: "localFileClickSuppressedUntil",
+      touchOnly: false,
+      action: "move-cancel",
+      expectSuppressed: true,
+      expectOpened: false,
+    },
+    {
+      name: "session-files pointercancel 不抑制",
+      suppressClickOnCancel: false,
+      cancelOnScroll: true,
+      key: "workspaceFileClickSuppressedUntil",
+      touchOnly: true,
+      action: "pointercancel",
+      expectSuppressed: false,
+      expectOpened: false,
+    },
+    {
+      name: "markdown pointercancel 抑制点击",
+      suppressClickOnCancel: true,
+      cancelOnScroll: false,
+      key: "localFileClickSuppressedUntil",
+      touchOnly: false,
+      action: "pointercancel",
+      expectSuppressed: true,
+      expectOpened: false,
+    },
+    {
+      name: "mouse 被 canTrigger 拦截",
+      suppressClickOnCancel: false,
+      cancelOnScroll: true,
+      key: "workspaceFileClickSuppressedUntil",
+      touchOnly: true,
+      pointerType: "mouse",
+      action: "hold",
+      expectSuppressed: false,
+      expectOpened: false,
+    },
+    {
+      name: "长按 500ms 打开并阻断 pointerup",
+      suppressClickOnCancel: false,
+      cancelOnScroll: true,
+      key: "workspaceFileClickSuppressedUntil",
+      touchOnly: true,
+      action: "hold",
+      expectSuppressed: true,
+      expectOpened: true,
+    },
+    {
+      name: "canOpen=false 到期取消",
+      suppressClickOnCancel: false,
+      cancelOnScroll: true,
+      key: "workspaceFileClickSuppressedUntil",
+      touchOnly: true,
+      canOpen: false,
+      action: "hold",
+      expectSuppressed: false,
+      expectOpened: false,
+    },
+  ];
+  for (const row of cases) {
+    const handlers = new Map();
+    const target = { isConnected: true, dataset: {}, addEventListener: (type, fn) => handlers.set(type, fn) };
+    const activePressCleanups = new Set();
+    let opened = false;
+    let started = 0;
+    const ctrl = bindLongPressPointerGesture(target, {
+      suppressedUntilKey: row.key,
+      suppressClickOnCancel: row.suppressClickOnCancel,
+      cancelOnScroll: row.cancelOnScroll,
+      activePressCleanups,
+      canTrigger: row.touchOnly ? e => e.isPrimary !== false && e.button === 0 && ["touch", "pen"].includes(e.pointerType) : undefined,
+      canOpen: row.canOpen === false ? () => false : undefined,
+      onPressStart: () => started++,
+      onLongPress: () => (opened = true),
+    });
+    handlers.get("pointerdown")({
+      pointerId: 1,
+      button: 0,
+      isPrimary: true,
+      pointerType: row.pointerType || "touch",
+      clientX: 10,
+      clientY: 20,
+      preventDefault() {},
+    });
+    if (row.action === "move-cancel") {
+      handlers.get("pointermove")({ pointerId: 1, clientX: 25, clientY: 20 });
+      t.mock.timers.tick(600);
+    } else if (row.action === "pointercancel") {
+      handlers.get("pointercancel")({ pointerId: 1 });
+      t.mock.timers.tick(600);
+    } else {
+      t.mock.timers.tick(500);
+      let prevented = false;
+      let stopped = false;
+      handlers.get("pointerup")({ pointerId: 1, preventDefault: () => (prevented = true), stopImmediatePropagation: () => (stopped = true) });
+      assert.equal(prevented && stopped, row.expectOpened, row.name);
+    }
+    assert.equal(opened, row.expectOpened, row.name);
+    assert.equal(Boolean(target.dataset[row.key]), row.expectSuppressed, row.name);
+    assert.equal(ctrl.wasRecentlyOpened(), row.expectOpened, row.name);
+    assert.equal(activePressCleanups.size, 0, row.name);
+    if (row.pointerType === "mouse" && row.touchOnly) assert.equal(started, 0, row.name);
+  }
+});
+
+// 旧用例：scripts/harness-ui-state/01-navigation-settings.case.mjs:2655 & :2681 + 18-skills-effort-approval-deck.case.mjs:2687
+test("LP-0135 & LP-0152：正文文件长按/拖动防误开、下一次主动左键立即生效、阅读模式与 800ms 长按 contextmenu 去重", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 20_000 });
+  const { bindLocalFileReferences } = await importWorkspaceModule("apps/elves-workspace/src/engines/markdown/markdown.ts");
+
+  const makeLink = (filePath, bindOpts = {}) => {
+    const link = createMiniEl("a", "message-file-reference", filePath);
+    link.dataset.localFilePath = filePath;
+    const menus = [];
+    const opened = [];
+    bindLocalFileReferences(
+      { querySelectorAll: () => [link] },
+      {
+        openFile: (p, l) => opened.push(["fallback", p, l]),
+        openContextMenu: (_el, p, l, pos) => {
+          menus.push({ p, l, pos });
+          return null;
+        },
+        ...bindOpts,
+      },
+    );
+    const fire = (name, extra = {}) =>
+      link.dispatch(name, {
+        pointerId: 1,
+        button: 0,
+        isPrimary: true,
+        clientX: 10,
+        clientY: 20,
+        preventDefault: noop,
+        stopPropagation: noop,
+        stopImmediatePropagation: noop,
+        ...extra,
+      });
+    return { link, menus, opened, fire };
+  };
+
+  // 1) 旧用例 C2-0169：长按和拖动不误打开，下一次主动左键立即生效
+  const h = makeLink("src/app.ts");
+  h.fire("pointerdown");
+  t.mock.timers.tick(500);
+  h.fire("pointerup");
+  h.fire("click");
+  assert.equal(h.menus.length, 1);
+  assert.equal(h.opened.length, 0, "长按后的合成 click 不能打开文件");
+  h.fire("pointerdown");
+  t.mock.timers.tick(500);
+  h.fire("pointerup");
+  h.fire("pointerdown");
+  h.fire("pointerup");
+  h.fire("click");
+  assert.equal(h.opened.length, 1, "新的主动点击不等待上次长按抑制超时");
+  h.fire("pointerdown");
+  h.fire("pointermove", { clientX: 40 });
+  h.fire("pointerup");
+  h.fire("click");
+  assert.equal(h.opened.length, 1, "拖动不打开文件");
+  h.fire("pointerdown");
+  h.fire("pointerup");
+  h.fire("click");
+  assert.equal(h.opened.length, 2);
+
+  // 2) 旧用例 C2-0170：文件阅读链接保留原打开回调，正文纯文件名不新增点击行为
+  const docLink = makeLink("README.md#L8", { allowFilename: true });
+  docLink.fire("click");
+  assert.deepEqual(docLink.opened, [["fallback", "README.md", 8]]);
+  const plainLink = makeLink("README.md");
+  plainLink.fire("click");
+  assert.equal(plainLink.link.listeners.size, 0);
+  assert.equal(plainLink.opened.length, 0);
+
+  // 3) 旧用例 C2-1217：触屏长按 500ms 后 800ms 内（例如 600ms）补发合成 contextmenu 不重开菜单
+  const touchLink = makeLink("src/touch.ts");
+  touchLink.fire("pointerdown", { pointerType: "touch" });
+  t.mock.timers.tick(500);
+  assert.equal(touchLink.menus.length, 1);
+  touchLink.fire("pointerup", { pointerType: "touch" });
+  t.mock.timers.tick(600);
+  touchLink.fire("contextmenu", { pointerType: "touch" });
+  assert.equal(touchLink.menus.length, 1, "长按后 800ms 内补发的 contextmenu 不得中断重开菜单");
+});
+
+// 旧用例：scripts/conversation-pane-dom.test.mjs:6426 & 18-skills-effort-approval-deck.case.mjs:4388,4425,4443,4455
+test("LP-0086：隐式文件路径定态保持原长与类名，且 .messages 收缩缓冲吸收 2 行→1 行与 HiDPI 裁减", async () => {
+  const {
+    clearScrollShrinkBuffer,
+    createWidthScrollAnchor,
+    decayScrollShrinkBufferOnUserScroll,
+    getScrollShrinkBufferPx,
+    noteScrollShrinkBaseline,
+    settlePendingFileReference,
+    settleScrollAfterContentChange,
+  } = await importWorkspaceModule("apps/elves-workspace/src/engines/markdown/markdown.ts");
+
+  // 1) settlePendingFileReference 保留完整原路径文本与 implicit/code 类名，不升级目录
+  const prevDoc = globalThis.document;
+  let replacedNode = null;
+  globalThis.document = {
+    createElement: tag => {
+      const el = createMiniEl(tag, "", "");
+      el.href = "";
+      el.title = "";
+      el.append = (...nodes) => el.children.push(...nodes);
+      el.querySelector = sel => (sel === ".message-file-label" ? el.children.find(c => c.className === "message-file-label") || null : null);
+      return el;
+    },
+    createTextNode: text => ({ textContent: text }),
+  };
+  try {
+    const pendingCode = createMiniEl("code", "pending-file-reference", "crates/elves-harness/src/remote_access/history_projection.rs:128");
+    pendingCode.tagName = "CODE";
+    pendingCode.dataset.pendingFilePath = "crates/elves-harness/src/remote_access/history_projection.rs";
+    pendingCode.dataset.pendingFileLine = "128";
+    pendingCode.hasAttribute = name => name === "data-pending-file-path";
+    pendingCode.replaceWith = node => {
+      replacedNode = node;
+    };
+    assert.equal(settlePendingFileReference(pendingCode, true, { openFile: noop }), true);
+    assert.ok(replacedNode, "隐式代码路径定态后应替换为链接节点");
+    assert.equal(replacedNode.className, "local-file-reference message-file-reference message-file-reference--implicit message-file-reference--code");
+    assert.equal(
+      replacedNode.querySelector(".message-file-label")?.textContent,
+      "crates/elves-harness/src/remote_access/history_projection.rs:128",
+      "隐式文件链接必须保留完整原路径文本不缩短为基名",
+    );
+    assert.equal(replacedNode.dataset.localFileLine, "128");
+  } finally {
+    globalThis.document = prevDoc;
+  }
+
+  // 2) 收缩缓冲吸收 2 行→1 行、回涨消费、allowAbsorb:false 清零、HiDPI 向下取整、短会话不生缓冲、160px 上限
+  // 注：markdown.css 的 .message-file-reference--implicit / --code 样式缺失不在本包租约内，已列入 needLease/blockers。
+  const makeScrollRoot = (contentHeight, clientHeight, scrollTop) => {
+    const props = new Map();
+    let baseContent = contentHeight;
+    let curTop = scrollTop;
+    const root = {
+      isConnected: true,
+      clientHeight,
+      clientWidth: 420,
+      classList: { contains: () => false },
+      style: {
+        setProperty: (k, v) => props.set(k, v),
+        removeProperty: k => props.delete(k),
+      },
+      get scrollHeight() {
+        return baseContent + getScrollShrinkBufferPx(root);
+      },
+      get scrollTop() {
+        return curTop;
+      },
+      set scrollTop(v) {
+        curTop = Math.min(Math.max(0, v), Math.max(0, this.scrollHeight - clientHeight));
+      },
+      setContentHeight(next) {
+        baseContent = next;
+        const maxTop = Math.max(0, this.scrollHeight - clientHeight);
+        if (curTop > maxTop) curTop = maxTop;
+      },
+      cssProp: k => props.get(k),
+    };
+    return root;
+  };
+  const root = makeScrollRoot(800, 400, 400);
+  const anchor = createWidthScrollAnchor({ getRoot: () => root, isFollowing: () => true });
+  const base1 = noteScrollShrinkBaseline(root);
+  root.setContentHeight(772);
+  const mutated1 = settleScrollAfterContentChange(root, base1, { follow: true, allowAbsorb: true });
+  assert.equal(mutated1, true);
+  anchor.noteProgrammaticScroll(root, 400, { force: mutated1 });
+  assert.equal(getScrollShrinkBufferPx(root), 28);
+  assert.equal(root.cssProp("--messages-shrink-buffer"), "28px");
+  assert.equal(root.scrollTop, 400);
+  assert.equal(anchor.consumeProgrammaticScroll(root), true, "收缩 clamp 排队的异步 scroll 必须被抑制");
+
+  const baseGrow = noteScrollShrinkBaseline(root);
+  root.setContentHeight(800);
+  settleScrollAfterContentChange(root, baseGrow, { follow: true, allowAbsorb: true });
+  assert.equal(getScrollShrinkBufferPx(root), 0);
+
+  const base2 = noteScrollShrinkBaseline(root);
+  root.setContentHeight(740);
+  settleScrollAfterContentChange(root, base2, { follow: true, allowAbsorb: true });
+  assert.equal(getScrollShrinkBufferPx(root), 60);
+  root.scrollTop = 359.4;
+  assert.equal(decayScrollShrinkBufferOnUserScroll(root), 20, "HiDPI 小数位移向下取整裁减 40px 剩 20px");
+  assert.equal(root.scrollTop, 359.4);
+
+  const baseClear = noteScrollShrinkBaseline(root);
+  settleScrollAfterContentChange(root, baseClear, { follow: true, allowAbsorb: false });
+  assert.equal(getScrollShrinkBufferPx(root), 0);
+  anchor.dispose();
+
+  const shortRoot = makeScrollRoot(280, 400, 0);
+  const shortBase = noteScrollShrinkBaseline(shortRoot);
+  shortRoot.setContentHeight(220);
+  settleScrollAfterContentChange(shortRoot, shortBase, { follow: true, allowAbsorb: true });
+  assert.equal(getScrollShrinkBufferPx(shortRoot), 0);
+
+  const capped = makeScrollRoot(1200, 600, 600);
+  const capBase = noteScrollShrinkBaseline(capped);
+  capped.setContentHeight(700);
+  settleScrollAfterContentChange(capped, capBase, { follow: true, allowAbsorb: true });
+  assert.equal(getScrollShrinkBufferPx(capped), 160);
+  assert.equal(clearScrollShrinkBuffer(capped), 0);
 });
 
 // ---------------------------------------------------------------------------
@@ -3016,4 +3348,2794 @@ test("[R1-P1] ARCH-007：#notice 与 Toast 桌面/移动端安全区回退及代
   const mgmtStylesParsed = parseCss(mgmtStylesSrc, { source: "apps/elves-management/src/styles.css" });
   const firstLayer = mgmtStylesParsed.getAtRules("layer")[0];
   assert.equal(firstLayer?.prelude, "tokens, theme, base, components, utilities");
+});
+
+test("LP-0092：[P1-2] 生产发送入口 composerController.submitMessage 与 usePromptComposerSubmission 接入 action-guards 实例停用拦截（搬自 harness-core-primitives.test.mjs:2279）", async () => {
+  const [composerCtrlMod, storesMod, instMod, themeMod] = await Promise.all([
+    importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerController.ts"),
+    importWorkspaceModule("apps/elves-workspace/src/stores/index.ts"),
+    importWorkspaceModule("apps/elves-workspace/src/protocol/session/instances.ts"),
+    import(pathToFileURL(resolve(REPO_ROOT, "assets/harness/features/appearance/theme.js")).href),
+  ]);
+  const prevSessionInstances = themeMod.appearance.sessionInstances;
+  const prevCatalog = [...instMod.sessionInstances];
+
+  try {
+    themeMod.appearance.sessionInstances = {
+      "codex:local": false,
+      "claude:local": true,
+      "antigravity:local": true,
+    };
+    instMod.setSessionInstances([
+      { id: "codex:local", backend: "codex", label: "Codex", ready: true, installed: true, legacyDefault: true },
+      { id: "claude:local", backend: "claude", label: "Claude", ready: true, installed: true, legacyDefault: true },
+      { id: "antigravity:local", backend: "antigravity", label: "Antigravity", ready: true, installed: true, legacyDefault: false },
+    ]);
+
+    const live = storesMod.createThreadLiveStore();
+    const receipt = storesMod.createReceiptStore();
+    const sb = storesMod.createSidebarStore();
+    const sessionStore = storesMod.useSessionStore;
+    sessionStore.getState().reset();
+    sessionStore.setState({ authenticated: true, connected: true, readOnly: false, deviceId: "dev-92" });
+
+    const apiCalls = [];
+    const notices = [];
+    let seq = 0;
+    const composer = composerCtrlMod.createComposerController({
+      transport: {
+        requestJson: async (reqPath, body) => {
+          apiCalls.push({ reqPath, body });
+          return { state: "completed", result: { ok: true, threadId: `${body.backend}-created-${++seq}` } };
+        },
+        getAuthScope: () => "scope-92",
+        getAuthEpoch: () => receipt.getState().authEpoch,
+        randomId: () => `id-92-${++seq}`,
+        isReadOnly: () => false,
+      },
+      threadLiveStore: live,
+      receiptStore: receipt,
+      sidebarStore: sb,
+      sessionStore,
+      onNotice: (msg, isErr) => notices.push({ msg, isErr }),
+    });
+
+    // 1) 停用 codex:local，启用 claude:local / antigravity:local -> 新建 Claude 与 Antigravity 正确放行
+    const claudeOk = await composer.submitMessage({
+      creating: true,
+      projectId: "proj-1",
+      backend: "claude",
+      instanceId: "claude:local",
+      draft: { text: "新建已启用 Claude" },
+    });
+    assert.equal(claudeOk.status, "completed", "停用 codex:local 时新建已启用 Claude 必须放行发送");
+    const agyOk = await composer.submitMessage({
+      creating: true,
+      projectId: "proj-1",
+      backend: "antigravity",
+      instanceId: "antigravity:local",
+      draft: { text: "新建已启用 Antigravity" },
+    });
+    assert.equal(agyOk.status, "completed", "停用 codex:local 时新建已启用 Antigravity 必须放行发送");
+    assert.equal(apiCalls.length, 2);
+
+    // 2) 新建已停用的 codex:local -> 必须被 action-guards 精确拦截（0 新增请求 + 提示停用原因）
+    const codexBlocked = await composer.submitMessage({
+      creating: true,
+      projectId: "proj-1",
+      backend: "codex",
+      instanceId: "codex:local",
+      draft: { text: "新建已停用 Codex" },
+    });
+    assert.equal(codexBlocked.status, "cancelled", "新建已停用 codex:local 必须被拦截");
+    assert.equal(apiCalls.length, 2, "已停用实例拦截不得发起 /api/action/create 请求");
+    assert.ok(
+      notices.some(n => n.isErr && /已.*停用/.test(n.msg)),
+      "已停用实例拦截必须给出停用原因提示",
+    );
+
+    // 3) 反向：启用 codex:local、停用 claude:local -> 新建 Claude 被精确拦截，新建 Codex 放行
+    notices.length = 0;
+    themeMod.appearance.sessionInstances["codex:local"] = true;
+    themeMod.appearance.sessionInstances["claude:local"] = false;
+    const claudeBlocked = await composer.submitMessage({
+      creating: true,
+      projectId: "proj-1",
+      backend: "claude",
+      instanceId: "claude:local",
+      draft: { text: "新建已停用 Claude" },
+    });
+    assert.equal(claudeBlocked.status, "cancelled", "反向停用 claude:local 后新建 Claude 必须被拦截");
+    assert.equal(apiCalls.length, 2, "反向停用 claude:local 后不得发起 /api/action/create 请求");
+    assert.ok(notices.some(n => n.isErr && /已.*停用/.test(n.msg)));
+
+    const codexAllowed = await composer.submitMessage({
+      creating: true,
+      projectId: "proj-1",
+      backend: "codex",
+      instanceId: "codex:local",
+      draft: { text: "新建已启用 Codex" },
+    });
+    assert.equal(codexAllowed.status, "completed", "重新启用 codex:local 后新建 Codex 必须放行");
+    assert.equal(apiCalls.length, 3);
+    composer.dispose();
+
+    // 4) usePromptComposerSubmission（React 提交入口）同样接入实例停用拦截
+    const [{ createServer }, React, { renderToStaticMarkup }] = await Promise.all([import("vite"), import("react"), import("react-dom/server")]);
+    const viteServer = await createServer({
+      configFile: resolve(REPO_ROOT, "apps/elves-workspace/vite.config.ts"),
+      root: resolve(REPO_ROOT, "apps/elves-workspace"),
+      server: { middlewareMode: true, ws: false },
+      appType: "custom",
+      logLevel: "error",
+      optimizeDeps: { noDiscovery: true },
+    });
+    try {
+      const lifecycleMod = await viteServer.ssrLoadModule("/src/workspace/conversation/usePromptComposerLifecycle.tsx");
+      let submitted = 0;
+      let captured = null;
+      function ProbeInstSub({ props }) {
+        captured = lifecycleMod.usePromptComposerSubmission(props);
+        return null;
+      }
+      renderToStaticMarkup(
+        React.createElement(ProbeInstSub, {
+          props: {
+            backend: "claude",
+            creating: true,
+            selectedInstanceId: "claude:local",
+            instanceDisabled: true,
+            capabilities: { readOnly: false, canSend: true, canUseSkills: true },
+            text: "已停用实例 UI 提交",
+            onTextChange: () => {},
+            connected: true,
+            onSubmit: () => {
+              submitted += 1;
+            },
+          },
+        }),
+      );
+      captured.submitCurrentPrompt();
+      assert.equal(submitted, 0, "instanceDisabled=true 时 usePromptComposerSubmission 必须拦截提交");
+    } finally {
+      await viteServer.close();
+    }
+  } finally {
+    themeMod.appearance.sessionInstances = prevSessionInstances;
+    instMod.setSessionInstances(prevCatalog);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// LPK-composer-send-p0-03：LP-0059 / LP-0060 / LP-0093 / LP-0540 / LP-0541
+// ---------------------------------------------------------------------------
+
+// 旧用例来源：scripts/harness-core-primitives.test.mjs:1744, 1894, 3145 (C2-0112, C2-0113, C2-0119)
+test("LP-0059：composerController 真实 quotaLimited 拦截即时发送并放行合法定时消息、拦截过期定时时间、队列编辑态环境门禁及运行中 canQueueMessage 终审", async () => {
+  const { createComposerController, createThreadLiveStore, createReceiptStore, useSessionStore } = await loadComposerControllerIsolated();
+  useSessionStore.getState().reset();
+  const liveStore = createThreadLiveStore();
+  const receiptStore = createReceiptStore();
+  const requests = [];
+  const notices = [];
+  const nowMs = 1_800_000_000_000;
+
+  liveStore.getState().ingestThreadMeta("t-lp59", {
+    id: "t-lp59",
+    backend: "antigravity",
+    quotaLimited: true,
+    status: { type: "idle" },
+    capabilities: { queue: false, supportsSteering: false, goalComposer: true },
+  });
+
+  const ctrl = createComposerController({
+    threadLiveStore: liveStore,
+    receiptStore,
+    sessionStore: useSessionStore,
+    onNotice: (msg, isErr) => notices.push({ msg, isErr: Boolean(isErr) }),
+    transport: {
+      now: () => nowMs,
+      randomId: () => `lp59-${requests.length + 1}`,
+      getAuthScope: () => "scope-lp59",
+      requestJson: async (path, body) => {
+        requests.push({ path, body });
+        return { state: "completed", result: { ok: true, threadId: body?.threadId, deliveryState: body?.sendMode === "queue" ? "queued" : "accepted" } };
+      },
+    },
+  });
+
+  // 1) quotaLimited=true 拦截普通即时发送并提示额度受限，0 次请求
+  const blockedImmediate = await ctrl.submitMessage({
+    creating: false,
+    threadId: "t-lp59",
+    backend: "antigravity",
+    capabilities: { scheduledMessages: true, sessionSendMode: true },
+    draft: { text: "普通即时消息" },
+  });
+  assert.equal(blockedImmediate.status, "cancelled", "quotaLimited=true 必须拦截普通即时发送");
+  assert.equal(requests.length, 0, "quotaLimited=true 不得向后端发起 /api/action/send");
+  assert.match(notices.at(-1)?.msg || "", /额度/, "必须提示额度受限原因");
+
+  // 2) quotaLimited=true 下合法未来定时发送放行，过期定时时间拦截
+  const expiredSched = await ctrl.submitMessage({
+    creating: false,
+    threadId: "t-lp59",
+    backend: "antigravity",
+    capabilities: { scheduledMessages: true, sessionSendMode: true },
+    draft: { text: "过期定时消息", scheduledAtMs: nowMs - 5_000 },
+  });
+  assert.equal(expiredSched.status, "cancelled", "过期定时时间不得穿透提交");
+  assert.equal(requests.length, 0);
+  assert.equal(notices.at(-1)?.msg, "请选择未来 24 小时内的时间");
+
+  const validSched = await ctrl.submitMessage({
+    creating: false,
+    threadId: "t-lp59",
+    backend: "antigravity",
+    capabilities: { scheduledMessages: true, sessionSendMode: true },
+    draft: { text: "未来定时消息", scheduledAtMs: nowMs + 20 * 60_000 },
+  });
+  assert.equal(validSched.status, "completed", "quotaLimited=true 下合法未来定时发送必须放行");
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].path, "/api/action/createScheduledMessage");
+
+  // 3) 队列编辑态下断线禁止跳过环境门禁；在线可写时正常放行
+  notices.length = 0;
+  const offlineQueuedEdit = await ctrl.submitMessage({
+    creating: false,
+    threadId: "t-lp59",
+    backend: "antigravity",
+    connected: false,
+    editingQueued: true,
+    capabilities: { scheduledMessages: true, sessionSendMode: true },
+    draft: { text: "离线队列编辑" },
+  });
+  assert.equal(offlineQueuedEdit.status, "cancelled", "队列编辑态断线禁止跳过环境门禁");
+  assert.equal(requests.length, 1);
+
+  // 4) 运行中入队经 canQueueMessage 终审：supportsQueue=false 拦截并提示，supportsQueue=true 放行
+  liveStore.getState().ingestThreadMeta("t-lp59", {
+    id: "t-lp59",
+    backend: "antigravity",
+    quotaLimited: false,
+    status: { type: "running" },
+    capabilities: { queue: false, supportsSteering: false, goalComposer: true },
+  });
+  notices.length = 0;
+  const blockedQueue = await ctrl.submitMessage({
+    creating: false,
+    threadId: "t-lp59",
+    backend: "antigravity",
+    readLiveRunningState: () => true,
+    capabilities: { sessionSendMode: true },
+    draft: { text: "运行中入队", sendMode: "queue" },
+  });
+  assert.equal(blockedQueue.status, "cancelled", "supportsQueue=false 时运行中入队必须经 canQueueMessage 拦截");
+  assert.equal(requests.length, 1);
+  assert.match(notices.at(-1)?.msg || "", /暂不支持消息排队/);
+
+  liveStore.getState().ingestThreadMeta("t-lp59", {
+    id: "t-lp59",
+    backend: "antigravity",
+    quotaLimited: false,
+    status: { type: "running" },
+    capabilities: { queue: true, supportsSteering: false, goalComposer: true },
+  });
+  const allowedQueue = await ctrl.submitMessage({
+    creating: false,
+    threadId: "t-lp59",
+    backend: "antigravity",
+    readLiveRunningState: () => true,
+    capabilities: { sessionSendMode: true },
+    draft: { text: "运行中入队放行", sendMode: "queue" },
+  });
+  assert.equal(allowedQueue.status, "queued");
+  assert.equal(requests.length, 2);
+  ctrl.dispose();
+});
+
+// 旧用例来源：scripts/harness-ui-state/02-attachments-fast-usage.case.mjs:832, 2535, 3453, 3478 (C2-0188, C2-0208, C2-0223, C2-0224)
+test("LP-0060：editMessage 404 sendState 排除 queued、unifiedStagedInputs 跨实例暂存图门控、编辑/队列草稿态 Fast 与模型锁定规则", async () => {
+  const { createComposerController, createThreadLiveStore, createReceiptStore, useSessionStore } = await loadComposerControllerIsolated();
+  const [auxMod, viewModelMod] = await Promise.all([
+    importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts"),
+    importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerViewModel.ts"),
+  ]);
+
+  // 1) C2-0188：Claude & Codex 双后端历史编辑未知回执 404 后经 /api/read/sendState 核对，queued 返回 unknown，accepted 才确认成功
+  for (const backend of ["claude", "codex"]) {
+    const tid = backend === "claude" ? "claude-11111111-2222-4333-8444-555555555555" : "11111111-2222-4333-8444-555555555555";
+    const liveStore = createThreadLiveStore();
+    const receiptStore = createReceiptStore();
+    let sendStateDelivery = "queued";
+    const sendStateCalls = [];
+    const ctrl = createComposerController({
+      threadLiveStore: liveStore,
+      receiptStore,
+      sessionStore: useSessionStore,
+      transport: {
+        getAuthScope: () => "scope-c2-0188",
+        requestJson: async (path, body) => {
+          if (path === "/api/read/operation") {
+            throw Object.assign(new Error("not found"), { code: 404 });
+          }
+          if (path === "/api/read/sendState") {
+            sendStateCalls.push(body);
+            return { confirmed: true, threadId: tid, clientUserMessageId: body.clientUserMessageId, deliveryState: sendStateDelivery };
+          }
+          return {};
+        },
+      },
+    });
+    const coreStateMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/core/state.ts");
+    const prevSess = coreStateMod.session;
+    coreStateMod.setSession({ device: { id: "dev-188" }, capabilities: { queueSendRecovery: true } });
+    try {
+      receiptStore.getState().setPending("main", {
+        clientMessageId: "edit-client-188",
+        receiptId: "rcpt-188",
+        threadId: tid,
+        action: "editMessage",
+        state: "unknown",
+        scope: "scope-c2-0188",
+        authEpoch: receiptStore.getState().authEpoch,
+      });
+      const rQueued = await ctrl.pollPendingReceipt("main", "rcpt-188", { threadId: tid, clientUserMessageId: "edit-client-188" });
+      assert.equal(rQueued.state, "unknown", `${backend} editMessage 仅 queued 证据不得确认成功`);
+      sendStateDelivery = "accepted";
+      const rAccepted = await ctrl.pollPendingReceipt("main", "rcpt-188", { threadId: tid, clientUserMessageId: "edit-client-188" });
+      assert.equal(rAccepted.state, "completed", `${backend} editMessage deliveryState=accepted 必须确认成功`);
+      assert.equal(sendStateCalls.length, backend === "claude" ? 3 : 2);
+    } finally {
+      coreStateMod.setSession(prevSess);
+      ctrl.dispose();
+    }
+  }
+
+  // 2) C2-0208：unifiedStagedInputs=true 三端新建带暂存图放行，false 时关闭旧门控拦截
+  const stagedImg = { name: "screenshot.png", mime: "image/png", size: 128, staged: { id: "00000000-0000-4000-8000-000000000011", index: 0, entries: 1 } };
+  for (const [backend, instanceId] of [
+    ["antigravity", "antigravity:local"],
+    ["codex", "codex:local"],
+    ["claude", "claude:local"],
+  ]) {
+    for (const unifiedStagedInputs of [true, false]) {
+      const liveStore = createThreadLiveStore();
+      const receiptStore = createReceiptStore();
+      const calls = [];
+      const notices = [];
+      const ctrl = createComposerController({
+        threadLiveStore: liveStore,
+        receiptStore,
+        sessionStore: useSessionStore,
+        onNotice: (msg, isErr) => notices.push({ msg, isErr: Boolean(isErr) }),
+        transport: {
+          requestJson: async (path, body) => {
+            calls.push({ path, body });
+            return { state: "completed", result: { ok: true, threadId: `${backend}-created` } };
+          },
+        },
+      });
+      const caps = {
+        unifiedStagedInputs,
+        desktopCodexImageInput: false,
+        imageInput: true,
+        claudeSessions: true,
+        antigravitySessions: true,
+      };
+      const outcome = await ctrl.submitMessage({
+        creating: true,
+        projectId: "proj-1",
+        backend,
+        instanceId,
+        capabilities: caps,
+        draft: { text: "带暂存图", images: [stagedImg] },
+      });
+      if (unifiedStagedInputs) {
+        assert.equal(outcome.status, "completed", `unifiedStagedInputs=true 时 ${backend} 新建暂存图必须放行`);
+        assert.equal(calls.length, 1);
+      } else {
+        assert.notEqual(outcome.status, "completed", `unifiedStagedInputs=false 时 ${backend} 暂存图必须拦截`);
+        assert.equal(calls.length, 0);
+        assert.match(notices.at(-1)?.msg || outcome.error || "", /原图/);
+      }
+      ctrl.dispose();
+    }
+  }
+
+  // 3) C2-0223：消息编辑与队列草稿态不禁用 Fast，实际提交(busySending)、回执待确认(hasPendingReceipt)或断连仍锁定
+  const fastBaseInput = {
+    capabilities: { fastMode: true, serviceFastMode: true },
+    backend: "codex",
+    creating: false,
+    selectedThreadId: "t-fast-60",
+    selectedModelId: "gpt-6.1-sol",
+    modelCatalog: {
+      models: [{ id: "gpt-6.1-sol" }],
+      loadedAt: Date.now(),
+      ready: true,
+      fastModeAvailability: { available: true },
+      fastModeOwner: "owner-1",
+    },
+    fastOwner: "owner-1",
+    preference: false,
+    writing: false,
+    connected: true,
+    readOnly: false,
+  };
+  for (const patch of [{ editingMessage: true }, { editingQueued: true }]) {
+    const view = auxMod.resolveComposerFastModeView({ ...fastBaseInput, ...patch });
+    assert.equal(view.state?.disabled, false, `编辑/队列草稿标记 (${JSON.stringify(patch)}) 不能禁用 Fast`);
+  }
+  for (const patch of [{ busySending: true }, { hasPendingReceipt: true }, { connected: false }]) {
+    const view = auxMod.resolveComposerFastModeView({ ...fastBaseInput, ...patch });
+    assert.equal(view.state?.disabled, true, `提交中/回执待确认/断连 (${JSON.stringify(patch)}) 必须锁定 Fast`);
+  }
+
+  // 4) C2-0224：buildPromptComposerRuntimeView 正确透传 editingMessage 与 busyStopping 给 resolveModelButtonDisabled
+  const modelIdleEdit = viewModelMod.buildPromptComposerRuntimeView(
+    {
+      backend: "codex",
+      capabilities: { readOnly: false, canSend: true, canUseSkills: true },
+      text: "hello",
+      onTextChange: noop,
+      connected: true,
+      sending: false,
+      editingMessage: true,
+    },
+    { selectedThreadId: "t-m1", sessionCapabilities: {}, threadMeta: { id: "t-m1", backend: "codex" } },
+  );
+  assert.equal(modelIdleEdit.modelBtnDisabled, false, "消息编辑空闲态仍可选择后续模型");
+  const modelBusyEdit = viewModelMod.buildPromptComposerRuntimeView(
+    {
+      backend: "codex",
+      capabilities: { readOnly: false, canSend: true, canUseSkills: true },
+      text: "hello",
+      onTextChange: noop,
+      connected: true,
+      sending: true,
+      editingMessage: true,
+    },
+    { selectedThreadId: "t-m1", sessionCapabilities: {}, threadMeta: { id: "t-m1", backend: "codex" } },
+  );
+  assert.equal(modelBusyEdit.modelBtnDisabled, true, "消息编辑提交中必须锁定模型按钮");
+  const modelPendingEdit = viewModelMod.buildPromptComposerRuntimeView(
+    {
+      backend: "codex",
+      capabilities: { readOnly: false, canSend: true, canUseSkills: true },
+      text: "hello",
+      onTextChange: noop,
+      connected: true,
+      sending: false,
+      editingMessage: true,
+      pendingReceipts: [{ id: "r1", kind: "pending", title: "待确认" }],
+    },
+    { selectedThreadId: "t-m1", sessionCapabilities: {}, threadMeta: { id: "t-m1", backend: "codex" } },
+  );
+  assert.equal(modelPendingEdit.modelBtnDisabled, true, "消息编辑回执待确认时必须锁定模型按钮");
+});
+
+// 旧用例来源：scripts/harness-ui-state/02-attachments-fast-usage.case.mjs:1147, 3614, 3632, 3660, 3719, 4244, 5082, 5964, 5994
+test("LP-0093：历史回退失败安全回填主输入区(C2-0191)、Fast 全状态机、AGY 关闭弹层恢复 5s 复查与退避、Claude 断连留缓存与容量计算", async () => {
+  const { resolveRevertedEditComposerBackfill } = await loadComposerControllerIsolated();
+  const [auxMod, metricsMod] = await Promise.all([
+    importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts"),
+    importWorkspaceModule("apps/elves-workspace/src/protocol/composer/metrics.ts"),
+  ]);
+
+  // 1) C2-0191：历史已回退但后续发送失败时安全回填主输入框（含 Unicode 码点行内短引用剥离与非空/内联胶囊防覆盖）
+  assert.equal(typeof resolveRevertedEditComposerBackfill, "function", "composerController 必须导出 resolveRevertedEditComposerBackfill");
+  const restored = resolveRevertedEditComposerBackfill({
+    editText: "请解释「旧代码」细节",
+    originalText: "请解释「旧代码」",
+    editQuotes: [{ id: "tq-1", kind: "file", text: "const a = 1;" }],
+    editInlineQuotes: [{ id: "iq-1", kind: "message", text: "旧代码", placement: "inline", promptRange: [3, 8] }],
+    currentDraft: { text: "", skills: [], fileMentions: [], inlineQuotes: [], quotes: [], attachments: [] },
+  });
+  assert.ok(restored, "主输入区为空时必须返回回填草稿");
+  assert.equal(restored.text, "请解释细节");
+  assert.equal(restored.inlineQuotes.length, 1);
+  assert.equal(restored.inlineQuotes[0]._offset, 3);
+  assert.equal(restored.quotes.length, 1);
+  const blockedByInline = resolveRevertedEditComposerBackfill({
+    editText: "修改后待重发内容",
+    originalText: "旧问题",
+    currentDraft: { text: "", skills: [{ name: "s", path: "/a", _offset: 0, _order: 0 }], fileMentions: [], inlineQuotes: [], quotes: [] },
+  });
+  assert.equal(blockedByInline, null, "主输入区已有内联胶囊时绝不得覆盖");
+
+  // 2) C2-0226..0231：Fast 管理员禁用可关不可开、防连点与切会话隔离、新建草稿不发写请求、不支持模型零写请求
+  const fastWrites = [];
+  let fastCtx = {
+    authScope: "scope-f",
+    backend: "codex",
+    instanceId: "codex:local",
+    creating: false,
+    threadId: "thread-fast-a",
+    modelId: "gpt-6.1-sol",
+    nativeConnectionVersion: 1,
+    busySending: false,
+    hasPendingReceipt: false,
+  };
+  const appliedFast = [];
+  let draftFastSaved = null;
+  const fastCtrl = auxMod.createFastModeController({
+    getContext: () => fastCtx,
+    setFastMode: (threadId, enabled, extra) =>
+      new Promise(resolve => {
+        fastWrites.push({ threadId, enabled, extra, resolve });
+      }),
+    onPersistDraftFast: enabled => {
+      draftFastSaved = enabled;
+    },
+    onApplyThreadFast: (threadId, enabled) => appliedFast.push({ threadId, enabled }),
+    onReloadModels: async () => {},
+    onReloadThread: async () => {},
+    showNotice: noop,
+  });
+  // 2a) 防连点 + 切会话迟到回执不改变新会话
+  const firstOp = fastCtrl.toggle({ nextEnabled: true, supported: true, canDisable: false });
+  await fastCtrl.toggle({ nextEnabled: true, supported: true, canDisable: false });
+  assert.equal(fastWrites.length, 1, "在途期间连点不得发出第二次 setFast");
+  fastCtx = { ...fastCtx, threadId: "thread-fast-b" };
+  fastWrites[0].resolve({ threadId: "thread-fast-a", model: "gpt-6.1-sol", supported: true, enabled: true });
+  await firstOp;
+  assert.equal(appliedFast.at(-1)?.threadId, "thread-fast-a");
+  // 2b) 管理员禁用后可关闭旧偏好，不可再开启
+  const disableOp = fastCtrl.toggle({ nextEnabled: false, supported: false, canDisable: true });
+  assert.equal(fastWrites.length, 2);
+  fastWrites[1].resolve({ threadId: "thread-fast-b", model: "gpt-6.1-sol", supported: true, enabled: false });
+  await disableOp;
+  await fastCtrl.toggle({ nextEnabled: true, supported: false, canDisable: false });
+  assert.equal(fastWrites.length, 2, "管理员禁用后不得再次开启");
+  // 2c) 提交中/回执待确认时 toggle 必须被拦截
+  fastCtx = { ...fastCtx, busySending: true };
+  await fastCtrl.toggle({ nextEnabled: true, supported: true, canDisable: false });
+  assert.equal(fastWrites.length, 2, "busySending=true 时不得提交 setFast");
+  fastCtx = { ...fastCtx, busySending: false, hasPendingReceipt: true };
+  await fastCtrl.toggle({ nextEnabled: true, supported: true, canDisable: false });
+  assert.equal(fastWrites.length, 2, "hasPendingReceipt=true 时不得提交 setFast");
+  // 2d) 新建草稿仅持久化本地草稿，不发 setFast
+  fastCtx = { ...fastCtx, creating: true, threadId: null, hasPendingReceipt: false };
+  await fastCtrl.toggle({ nextEnabled: true, supported: true, canDisable: false });
+  assert.equal(draftFastSaved, true);
+  assert.equal(fastWrites.length, 2);
+
+  // 3) C2-0238 & C2-0252：AGY 额度 1.5s->关闭弹层恢复 5s 复查、退避期不顺延与在途点击补读本地明细；Claude 断连留缓存与取消防覆盖
+  let now = 1_800_000_000_000;
+  let timerSeq = 0;
+  const timers = new Map();
+  const quotaReqs = [];
+  const emitted = [];
+  const quotaCtrl = auxMod.createInstanceQuotaController({
+    now: () => now,
+    setTimer: (cb, delay) => {
+      const id = ++timerSeq;
+      timers.set(id, { cb, delay });
+      return id;
+    },
+    clearTimer: id => timers.delete(id),
+    isDocumentHidden: () => false,
+    requestQuota: params =>
+      new Promise((resolve, reject) => {
+        quotaReqs.push({ params, resolve, reject });
+      }),
+    onChange: summary => emitted.push(summary),
+  });
+  const agyInput = {
+    authenticated: true,
+    connected: true,
+    creating: false,
+    selectedThreadId: "antigravity-session",
+    activeBackend: "antigravity",
+    activeInstanceId: "antigravity:local",
+    capabilities: { antigravityUsage: true, claudeSubscriptionUsage: true },
+    authScope: "scope-q",
+  };
+  const mkAgyUsage = used5h => ({
+    source: "antigravity-native-usage",
+    observedAtMs: now,
+    hostLocal: true,
+    groups: [
+      {
+        id: "gemini",
+        label: "Gemini",
+        observedAtMs: now,
+        fiveHour: { usedPercentage: used5h, resetsAt: new Date(now + 7_200_000).toISOString() },
+        sevenDay: { usedPercentage: 23, resetsAt: new Date(now + 500_000_000).toISOString() },
+      },
+    ],
+    fiveHour: { usedPercentage: used5h, resetsAt: new Date(now + 7_200_000).toISOString() },
+  });
+  const flushMicro = () => new Promise(r => setImmediate(r));
+  quotaCtrl.sync(agyInput);
+  quotaReqs[0].resolve({
+    ok: true,
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    accountScope: "agy-s1",
+    usage: mkAgyUsage(87),
+    refreshing: false,
+    cacheStatus: { state: "fresh", error: null, retryAfterMs: 60_000 },
+  });
+  await flushMicro();
+  // 弹层打开且无预测 + refreshing=true -> 1.5s 快速复查；关闭弹层后必须立即重排恢复 5s 常规复查
+  now += 60_005;
+  quotaCtrl.sync(agyInput);
+  quotaCtrl.refresh({ manual: true, verifyAccount: true, tipOpen: true });
+  assert.equal(quotaReqs.length, 2, "在途期间点开弹层不并发第二请求");
+  quotaReqs[1].resolve({
+    ok: true,
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    accountScope: "agy-s1",
+    usage: mkAgyUsage(87),
+    refreshing: true,
+    cacheStatus: { state: "fresh", refreshing: true, error: null },
+  });
+  await flushMicro();
+  assert.equal(quotaReqs.length, 3, "在途普通轮询返回后须立即补发 includeLocal 刷新");
+  assert.equal(quotaReqs[2].params.includeLocal, true);
+  quotaReqs[2].resolve({
+    ok: true,
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    accountScope: "agy-s1",
+    usage: mkAgyUsage(87),
+    refreshing: true,
+    cacheStatus: { state: "fresh", refreshing: true, error: null },
+  });
+  await flushMicro();
+  assert.equal([...timers.values()].at(-1)?.delay, 1505, "弹层打开且无预测时 refreshing=true 按 1.5s 快速复查");
+  quotaCtrl.refresh({ tipOpen: false });
+  assert.equal([...timers.values()].at(-1)?.delay, 5005, "关闭弹层后 refreshing=true 必须立即重排恢复 5s 常规复查");
+
+  // 3b) C2-0252：Claude 断连暂停中止在途请求但保留缓存，重连补读且取消的旧请求迟到不能覆盖
+  const claudeInput = { ...agyInput, selectedThreadId: "claude-s1", activeBackend: "claude", activeInstanceId: "claude:local" };
+  const mkClaudeUsage = used5h => ({
+    source: "claude-native-usage",
+    observedAtMs: now,
+    fiveHour: { usedPercentage: used5h, resetsAt: new Date(now + 7_200_000).toISOString() },
+    sevenDay: { usedPercentage: 12, resetsAt: new Date(now + 500_000_000).toISOString() },
+  });
+  quotaCtrl.sync(claudeInput);
+  const cReq0 = quotaReqs.at(-1);
+  cReq0.resolve({
+    ok: true,
+    backend: "claude",
+    instanceId: "claude:local",
+    usage: mkClaudeUsage(24),
+  });
+  await flushMicro();
+  now += 61_000;
+  quotaCtrl.sync(claudeInput);
+  const cReqAborted = quotaReqs.at(-1);
+  quotaCtrl.sync({ ...claudeInput, connected: false });
+  assert.equal(cReqAborted.params.signal.aborted, true, "断连暂停必须中止在途 Claude 额度请求");
+  assert.notEqual(emitted.at(-1), null, "断连暂停必须保留缓存展示不隐藏");
+  quotaCtrl.sync({ ...claudeInput, connected: true });
+  const cReqNew = quotaReqs.at(-1);
+  cReqAborted.resolve({
+    ok: true,
+    backend: "claude",
+    instanceId: "claude:local",
+    usage: mkClaudeUsage(99),
+  });
+  await flushMicro();
+  assert.equal(emitted.at(-1)?.windows?.[0]?.remainingPercent, 76, "已取消的旧请求迟到不得覆盖缓存");
+  cReqNew.resolve({
+    ok: true,
+    backend: "claude",
+    instanceId: "claude:local",
+    usage: mkClaudeUsage(30),
+  });
+  await flushMicro();
+  assert.equal(emitted.at(-1)?.windows?.[0]?.remainingPercent, 70);
+  quotaCtrl.dispose();
+
+  // 4) C2-0267 / C2-0268：模型容量优先于配置窗口，Codex 原生 475k 优先，提前压缩比例不改分母
+  assert.equal(
+    metricsMod.buildContextUsageRingPresentation(
+      { modelContextWindow: 1_000_000, compaction: { windowTokens: 600_000, triggerPercent: 90 }, last: { totalTokens: 215_496 } },
+      true,
+    ).singleLineText,
+    "215.5k / 22%，1M",
+  );
+  assert.equal(
+    metricsMod.buildContextUsageRingPresentation(
+      { modelContextWindow: undefined, compaction: { windowTokens: 600_000, triggerPercent: 50 }, last: { totalTokens: 215_496 } },
+      true,
+    ).singleLineText,
+    "215.5k / 36%，600k",
+  );
+  assert.equal(
+    metricsMod.buildContextUsageRingPresentation({ modelContextWindow: 475_000, compaction: { windowTokens: 900_000 }, last: { totalTokens: 194_100 } }, true)
+      .singleLineText,
+    "194.1k / 41%，475k",
+  );
+});
+
+// 旧实现来源：assets/harness/features/composer/session-send-controller.js:1517-1689 (sendSessionMessage#part1 / notifyPreSendBlock)
+test("LP-0540：发前安全门禁（删除锁定/编辑态/5类notifyPreSendBlock精确文案）与新建会话 Codex/Claude/AGY 三项记忆预读及二次核对", async () => {
+  const { createComposerController, createThreadLiveStore, createReceiptStore, useSessionStore } = await loadComposerControllerIsolated();
+  useSessionStore.getState().reset();
+  const liveStore = createThreadLiveStore();
+  const receiptStore = createReceiptStore();
+  const calls = [];
+  const notices = [];
+  const ctrl = createComposerController({
+    threadLiveStore: liveStore,
+    receiptStore,
+    sessionStore: useSessionStore,
+    onNotice: (msg, isErr) => notices.push({ msg, isErr: Boolean(isErr) }),
+    transport: {
+      getAuthScope: () => "scope-540",
+      requestJson: async (path, body) => {
+        calls.push({ path, body });
+        return { state: "completed", result: { ok: true, threadId: body?.threadId || "created-540" } };
+      },
+    },
+  });
+
+  // 1) 删除锁定与消息编辑态拦截
+  const delOut = await ctrl.submitMessage({ creating: false, threadId: "t-540", backend: "codex", deleting: true, draft: { text: "hi" } });
+  assert.equal(delOut.status, "cancelled");
+  const editOut = await ctrl.submitMessage({ creating: false, threadId: "t-540", backend: "codex", editingMessage: true, draft: { text: "hi" } });
+  assert.equal(editOut.status, "cancelled");
+  assert.equal(calls.length, 0);
+
+  // 2) notifyPreSendBlock 精确提示：待确认回执 / 附件读取中 / Fast 保存中 / 权限保存中 / 额度受限
+  const cases = [
+    { input: { hasPendingReceipt: true }, expectMsg: "上次操作结果尚未确认，请先核对回执后再发送。", expectErr: true },
+    { input: { attachmentsLoading: true }, expectMsg: "附件正在读取，请稍候再发送", expectErr: false },
+    { input: { fastSaving: true }, expectMsg: "正在保存 Fast 设置，请稍后再发送", expectErr: false },
+    { input: { permissionsSaving: true }, expectMsg: "正在保存权限，请稍后发送", expectErr: false },
+    { input: { quotaLimited: true }, expectMsg: /额度/, expectErr: true },
+  ];
+  for (const c of cases) {
+    notices.length = 0;
+    const out = await ctrl.submitMessage({ creating: false, threadId: "t-540", backend: "codex", ...c.input, draft: { text: "hi" } });
+    assert.equal(out.status, "cancelled", `预期拦截: ${JSON.stringify(c.input)}`);
+    assert.equal(calls.length, 0);
+    if (typeof c.expectMsg === "string") {
+      assert.equal(notices.at(-1)?.msg, c.expectMsg);
+    } else {
+      assert.match(notices.at(-1)?.msg || "", c.expectMsg);
+    }
+    assert.equal(notices.at(-1)?.isErr, c.expectErr);
+  }
+
+  // 3) 新建 Codex（codexSessionDefaults=true）：失败提示「无法确认新会话模型：…」且不提交
+  notices.length = 0;
+  const codexDefaultFail = await ctrl.submitMessage({
+    creating: true,
+    projectId: "p-1",
+    backend: "codex",
+    instanceId: "codex:local",
+    capabilities: { codexSessionDefaults: true },
+    loadCodexCreationDefaults: async () => {
+      throw new Error("默认模型超时");
+    },
+    loadModelsForCreate: async () => ({ models: [], loadedAt: 1 }),
+    draft: { text: "新建 Codex" },
+  });
+  assert.equal(codexDefaultFail.status, "cancelled");
+  assert.equal(calls.length, 0);
+  assert.equal(notices.at(-1)?.msg, "无法确认新会话模型：默认模型超时");
+  assert.equal(notices.at(-1)?.isErr, true);
+
+  // 4) 新建 Claude/AGY 记忆三项设置：allowStaleCache=true 预读、失败提示与空目录提示、等待后二次状态核对
+  for (const [backend, label] of [
+    ["claude", "Claude"],
+    ["antigravity", "Antigravity"],
+  ]) {
+    const seenOpts = [];
+    notices.length = 0;
+    const emptyModelsOut = await ctrl.submitMessage({
+      creating: true,
+      projectId: "p-1",
+      backend,
+      instanceId: `${backend}:local`,
+      capabilities: { sessionPermissions: true, claudeSessions: true, antigravitySessions: true },
+      rememberedNewChat: { model: "m-1", permissionMode: "default" },
+      loadModelsForCreate: async opts => {
+        seenOpts.push(opts);
+        return { models: [], loadedAt: 0 };
+      },
+      loadPermissionsForCreate: async () => ({ ok: true }),
+      draft: { text: `新建 ${label}` },
+    });
+    assert.equal(emptyModelsOut.status, "cancelled");
+    assert.equal(calls.length, 0);
+    assert.equal(seenOpts[0]?.allowStaleCache, true, "OPT-001 必须携带 allowStaleCache: true 复用 7 天内快照");
+    assert.equal(notices.at(-1)?.msg, `无法确认 ${label} 新会话设置：模型目录尚未就绪，请稍后重试`);
+
+    notices.length = 0;
+    const permFailOut = await ctrl.submitMessage({
+      creating: true,
+      projectId: "p-1",
+      backend,
+      instanceId: `${backend}:local`,
+      capabilities: { sessionPermissions: true, claudeSessions: true, antigravitySessions: true },
+      rememberedNewChat: { permissionMode: "default" },
+      loadPermissionsForCreate: async () => {
+        throw new Error("权限接口失败");
+      },
+      draft: { text: `新建 ${label}` },
+    });
+    assert.equal(permFailOut.status, "cancelled");
+    assert.equal(calls.length, 0);
+    assert.equal(notices.at(-1)?.msg, `无法确认 ${label} 新会话设置：权限接口失败`);
+  }
+  ctrl.dispose();
+});
+
+// 旧实现来源：assets/harness/features/composer/session-send-controller.js:1760-1912 (sendSessionMessage#part2)
+test("LP-0541：发送前 8 项能力与互斥校验、canSendMessage/canQueueMessage 单源门禁及 queueInsertAnchor 能力门控", async () => {
+  const { createComposerController, createThreadLiveStore, createReceiptStore, useSessionStore } = await loadComposerControllerIsolated();
+  useSessionStore.getState().reset();
+  const liveStore = createThreadLiveStore();
+  const receiptStore = createReceiptStore();
+  const calls = [];
+  const notices = [];
+  const ctrl = createComposerController({
+    threadLiveStore: liveStore,
+    receiptStore,
+    sessionStore: useSessionStore,
+    onNotice: (msg, isErr) => notices.push({ msg, isErr: Boolean(isErr) }),
+    transport: {
+      getAuthScope: () => "scope-541",
+      requestJson: async (path, body) => {
+        calls.push({ path, body });
+        return { state: "completed", result: { ok: true, threadId: body?.threadId || "created-541" } };
+      },
+    },
+  });
+
+  const fullCaps = {
+    quotedReferences: true,
+    localFileInput: true,
+    imageInput: true,
+    unifiedStagedInputs: true,
+    projectlessCreation: true,
+    queueInsertAnchor: true,
+    claudeSessions: true,
+    antigravitySessions: true,
+  };
+
+  // 1) 8 项能力与互斥校验逐项拦截并报精确文案，0 次请求
+  const blockCases = [
+    {
+      name: "目标模式与引用互斥",
+      input: {
+        creating: false,
+        threadId: "t-541",
+        backend: "codex",
+        capabilities: fullCaps,
+        draft: { text: "执行目标", goalMode: true, quotes: [{ id: "q1", kind: "message", text: "引用" }] },
+      },
+      expect: "目标模式暂不支持附带引用，请先清空引用或取消目标模式。",
+    },
+    {
+      name: "非 goalMode 但正文精确命中 /goal 且带引用",
+      input: {
+        creating: false,
+        threadId: "t-541",
+        backend: "codex",
+        capabilities: fullCaps,
+        draft: { text: "/goal 完成测试", quotes: [{ id: "q1", kind: "message", text: "引用" }] },
+      },
+      expect: "目标模式暂不支持附带引用，请先清空引用或取消目标模式。",
+    },
+    {
+      name: "服务端不支持 quotedReferences",
+      input: {
+        creating: false,
+        threadId: "t-541",
+        backend: "codex",
+        capabilities: { ...fullCaps, quotedReferences: false },
+        draft: { text: "说明", quotes: [{ id: "q1", kind: "message", text: "引用" }] },
+      },
+      expect: "当前运行的服务尚不支持内容引用，请更新程序后再发送；引用已保留。",
+    },
+    {
+      name: "草稿含原排队消息远程附件",
+      input: {
+        creating: false,
+        threadId: "t-541",
+        backend: "codex",
+        capabilities: fullCaps,
+        draft: { text: "带旧附件", attachments: [{ id: "a1", kind: "remote-file", name: "old.txt" }] },
+      },
+      expect: "草稿含原排队消息的附件，请重新添加或移除这些附件后发送；修改已保留。",
+    },
+    {
+      name: "原图 staged 不支持（非统一暂存 + 非本机 Codex）",
+      input: {
+        creating: false,
+        threadId: "t-541",
+        backend: "claude",
+        capabilities: { ...fullCaps, unifiedStagedInputs: false, desktopCodexImageInput: true },
+        draft: { text: "发原图", images: [{ name: "a.png", staged: { id: "s1", index: 0, entries: 1 } }] },
+      },
+      expect: "草稿中的原图只能在支持原图发送的本机 Codex 会话使用，附件已保留。",
+    },
+    {
+      name: "服务端不支持 localFileInput",
+      input: {
+        creating: false,
+        threadId: "t-541",
+        backend: "codex",
+        capabilities: { ...fullCaps, localFileInput: false },
+        draft: { text: "发文件", files: [{ path: "/tmp/a.txt", name: "a.txt" }] },
+      },
+      expect: "当前远程服务尚不支持文件和文件夹发送，请更新服务；附件已保留。",
+    },
+    {
+      name: "服务端不支持 imageInput",
+      input: {
+        creating: false,
+        threadId: "t-541",
+        backend: "codex",
+        capabilities: { ...fullCaps, imageInput: false },
+        draft: { text: "发图片", images: [{ name: "a.png", dataUrl: "data:image/png;base64,AA==" }] },
+      },
+      expect: "当前服务版本尚不支持图片发送，附件已保留，请先更新程序。",
+    },
+    {
+      name: "Antigravity 原生目标需填写目标描述",
+      input: {
+        creating: false,
+        threadId: "t-541",
+        backend: "antigravity",
+        capabilities: fullCaps,
+        draft: { text: "   ", goalMode: true },
+      },
+      expect: "Antigravity 原生目标需要填写目标描述",
+    },
+    {
+      name: "服务端不支持 projectlessCreation",
+      input: {
+        creating: true,
+        projectId: "",
+        backend: "codex",
+        capabilities: { ...fullCaps, projectlessCreation: false },
+        draft: { text: "无项目新建" },
+      },
+      expect: "当前服务版本尚不支持无项目会话，草稿已保留，请先更新程序或选择已有项目。",
+    },
+  ];
+  for (const tc of blockCases) {
+    notices.length = 0;
+    const out = await ctrl.submitMessage(tc.input);
+    assert.notEqual(out.status, "completed", `${tc.name} 必须拦截提交`);
+    assert.equal(calls.length, 0, `${tc.name} 不得发起后端请求`);
+    assert.equal(notices.at(-1)?.msg || out.error, tc.expect, `${tc.name} 提示文案必须精确一致`);
+  }
+
+  // 2) queueInsertAnchor 能力门控（附录 B.3）：仅普通 send 且 capabilities.queueInsertAnchor === true 时附带 queueInsertBeforeIds
+  const withoutAnchorCap = await ctrl.submitMessage({
+    creating: false,
+    threadId: "t-541",
+    backend: "codex",
+    capabilities: { ...fullCaps, queueInsertAnchor: false },
+    draft: { text: "无锚点能力重发", queueInsertBeforeIds: ["q-2", "q-3"] },
+  });
+  assert.equal(withoutAnchorCap.status, "completed");
+  assert.equal(Object.hasOwn(calls.at(-1).body, "queueInsertBeforeIds"), false, "queueInsertAnchor !== true 时不得向旧服务端发送 queueInsertBeforeIds");
+
+  const withAnchorCap = await ctrl.submitMessage({
+    creating: false,
+    threadId: "t-541",
+    backend: "codex",
+    capabilities: { ...fullCaps, queueInsertAnchor: true },
+    draft: { text: "有锚点能力重发", queueInsertBeforeIds: ["q-2", "q-3"] },
+  });
+  assert.equal(withAnchorCap.status, "completed");
+  assert.deepEqual(calls.at(-1).body.queueInsertBeforeIds, ["q-2", "q-3"], "queueInsertAnchor === true 且普通 send 时必须附带 queueInsertBeforeIds");
+
+  const goalWithAnchor = await ctrl.submitMessage({
+    creating: false,
+    threadId: "t-541",
+    backend: "codex",
+    capabilities: { ...fullCaps, queueInsertAnchor: true },
+    draft: { text: "目标模式不带锚点", goalMode: true, queueInsertBeforeIds: ["q-2"] },
+  });
+  assert.equal(goalWithAnchor.status, "completed");
+  assert.equal(Object.hasOwn(calls.at(-1).body, "queueInsertBeforeIds"), false, "目标模式不得携带 queueInsertBeforeIds");
+  ctrl.dispose();
+});
+
+// ---------------------------------------------------------------------------
+// LPK-composer-aux-p0-01 回归：LP-0246 / LP-0095 / LP-0207 / LP-0485
+// ---------------------------------------------------------------------------
+
+test("[LP-0246] 提示词优化：recentContext、写入受限、切授权不携新凭据取消且不串写、并发 token 隔离与隐藏侧边多宿主隔离", async () => {
+  // 对应旧用例：scripts/harness-ui-state/06-sidebar-prompt-queue-receipts.case.mjs:4061,4098,4409,4589,4590
+  const optMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/promptOptimizationState.ts");
+  optMod.clearPromptOptimizations({ notifyServer: false });
+
+  // 1) recentContext 提取：逆序找最近一轮同时有非空 userMessage 与去重 agentMessage 文本
+  assert.equal(typeof optMod.extractRecentPromptOptimizationContext, "function", "必须导出 extractRecentPromptOptimizationContext");
+  const recent = optMod.extractRecentPromptOptimizationContext([
+    {
+      id: "turn-1",
+      items: [
+        { type: "userMessage", content: [{ type: "text", text: "旧问题" }] },
+        { type: "agentMessage", text: "旧回答" },
+      ],
+    },
+    {
+      id: "turn-2",
+      items: [
+        { type: "userMessage", content: [{ type: "text", text: "最近问题" }] },
+        { type: "agentMessage", text: "第一段" },
+        { type: "agentMessage", text: "第一段" },
+        { type: "agentMessage", text: "第二段" },
+      ],
+    },
+    {
+      id: "turn-3",
+      items: [{ type: "userMessage", content: [{ type: "text", text: "未回复问题" }] }],
+    },
+  ]);
+  assert.deepEqual(recent, { user: "最近问题", assistant: "第一段\n\n第二段" });
+
+  // 2) 写入受限（只读/无能力/忙碌）时不发请求
+  let optCalls = [];
+  let cancelCalls = [];
+  const persistedBg = new Map();
+  const appliedNotices = [];
+  const focusCalls = [];
+  let currentScope = "scope-a";
+  let currentDevice = "dev-a";
+  let currentDraftKey = "thread-a";
+  let canOpt = false;
+  let blocked = false;
+  let fgDraft = {
+    text: "原提示词长一点",
+    skills: [{ name: "s1", path: "/skills/s1", _offset: 7 }],
+    fileMentions: [],
+    inlineQuotes: [],
+  };
+  const pendingResolvers = [];
+
+  const mainRunner = optMod.createPromptOptimizationRunner({
+    getOwnerScope: () => currentScope,
+    getDeviceId: () => currentDevice,
+    getActiveDraftKey: () => currentDraftKey,
+    getActiveQueuedEditId: () => null,
+    getActiveDraft: () => fgDraft,
+    applyActiveDraft: next => {
+      fgDraft = { ...fgDraft, ...next };
+    },
+    persistActiveDraft: async () => {
+      persistedBg.set(currentDraftKey, structuredClone(fgDraft));
+    },
+    loadBackgroundDraft: async key => persistedBg.get(key) ?? null,
+    saveBackgroundDraft: async (key, next) => {
+      persistedBg.set(key, structuredClone(next));
+    },
+    getRecentContext: () => recent,
+    canOptimize: () => canOpt,
+    isBlocked: () => blocked,
+    isPaneVisible: () => true,
+    isSurfaceVisible: () => true,
+    onApplied: info => appliedNotices.push(info),
+    onAfterApplied: info => focusCalls.push({ host: "main", ...info }),
+    optimizePrompt: params =>
+      new Promise(resolve => {
+        optCalls.push(params);
+        pendingResolvers.push(resolve);
+      }),
+    cancelPromptOptimization: async reqId => {
+      cancelCalls.push({ reqId, device: currentDevice, scope: currentScope });
+    },
+    onModelRequired: () => {},
+    showNotice: () => {},
+  });
+
+  await mainRunner.trigger();
+  assert.equal(optCalls.length, 0, "写入受限时点击优化不得发起请求");
+
+  // 3) 允许优化：携带 recentContext、触发前落盘草稿、隐藏侧边陈旧 DOM 不误取消、完成后同步多宿主且隐藏侧边不抢焦
+  canOpt = true;
+  let hiddenSideDraft = { text: "陈旧隐藏内容", skills: [], fileMentions: [], inlineQuotes: [] };
+  const hiddenSideRunner = optMod.createPromptOptimizationRunner({
+    getOwnerScope: () => currentScope,
+    getDeviceId: () => currentDevice,
+    getActiveDraftKey: () => "thread-a",
+    getActiveQueuedEditId: () => null,
+    getActiveDraft: () => hiddenSideDraft,
+    applyActiveDraft: next => {
+      hiddenSideDraft = { ...hiddenSideDraft, ...next };
+    },
+    loadBackgroundDraft: async key => persistedBg.get(key) ?? null,
+    saveBackgroundDraft: async (key, next) => {
+      persistedBg.set(key, structuredClone(next));
+    },
+    isPaneVisible: () => false,
+    isSurfaceVisible: () => false,
+    onAfterApplied: info => focusCalls.push({ host: "hidden-side", ...info }),
+    optimizePrompt: async () => ({ status: "cancelled", requestId: "unused" }),
+    cancelPromptOptimization: async reqId => {
+      cancelCalls.push({ reqId, device: currentDevice, scope: currentScope });
+    },
+    onModelRequired: () => {},
+    showNotice: () => {},
+  });
+
+  const runA = mainRunner.trigger();
+  await Promise.resolve();
+  assert.equal(optCalls.length, 1);
+  assert.deepEqual(optCalls[0].recentContext, recent, "优化请求必须携带 recentContext");
+  assert.equal(persistedBg.get("thread-a")?.text, "原提示词长一点", "发起优化前必须先落盘当前草稿");
+
+  // 隐藏侧边面板同步视图不得取消主面板在途优化
+  hiddenSideRunner.syncView();
+  assert.equal(cancelCalls.length, 0, "隐藏侧边陈旧 DOM 不得误取消主面板优化");
+  assert.equal(mainRunner.getViewState().status, "loading");
+
+  // 切换到会话 B 并发发起优化 B（不取消 A）
+  currentDraftKey = "thread-b";
+  fgDraft = { text: "会话 B 原文", skills: [], fileMentions: [], inlineQuotes: [] };
+  mainRunner.syncView();
+  assert.equal(mainRunner.getViewState().status, "idle", "切到会话 B 后按钮应独立恢复 idle");
+  const runB = mainRunner.trigger();
+  await Promise.resolve();
+  assert.equal(optCalls.length, 2);
+  assert.equal(cancelCalls.length, 0, "切会话不得发送取消请求");
+
+  // 会话 A 后台完成（携带 totalTokens=321），会话 B 前台完成（携带 totalTokens=654），各自独立不串稿不串 token
+  pendingResolvers[0]({ status: "completed", requestId: optCalls[0].requestId, text: "A 优化后", totalTokens: 321 });
+  await runA;
+  assert.equal(fgDraft.text, "会话 B 原文", "A 后台完成绝不能覆盖当前前景 B");
+  assert.equal(persistedBg.get("thread-a")?.text, "A 优化后");
+  assert.equal(persistedBg.get("thread-a")?.skills?.[0]?._offset, 5, "后台写回必须钳位 Skill 偏移");
+  assert.deepEqual(appliedNotices.at(-1), { mode: "draft-background", totalTokens: 321, focus: false });
+
+  pendingResolvers[1]({ status: "completed", requestId: optCalls[1].requestId, text: "B 优化后", totalTokens: 654 });
+  await runB;
+  assert.equal(fgDraft.text, "B 优化后");
+  assert.deepEqual(appliedNotices.at(-1), { mode: "foreground", totalTokens: 654, focus: true });
+  assert.equal(
+    focusCalls.some(c => c.host === "hidden-side" && c.focus === true),
+    false,
+    "隐藏侧边绝不能抢焦",
+  );
+
+  // 切回 A 保留淡绿撤销态，点击撤销恢复原文与原始 Skill 偏移
+  currentDraftKey = "thread-a";
+  fgDraft = structuredClone(persistedBg.get("thread-a"));
+  mainRunner.syncView();
+  assert.equal(mainRunner.getViewState().status, "applied");
+  mainRunner.undo();
+  assert.equal(fgDraft.text, "原提示词长一点");
+  assert.equal(fgDraft.skills[0]._offset, 7);
+
+  // 4) 切授权域后：迟到结果绝不写回新授权后台草稿，且取消绝不携带新凭据发送 cancelPromptOptimize
+  const runAuth = mainRunner.trigger();
+  await Promise.resolve();
+  assert.equal(optCalls.length, 3);
+  currentScope = "scope-b";
+  currentDevice = "dev-b";
+  persistedBg.set("thread-a", { text: "新授权草稿", skills: [], fileMentions: [], inlineQuotes: [] });
+  pendingResolvers[2]({ status: "completed", requestId: optCalls[2].requestId, text: "旧授权迟到结果", totalTokens: 99 });
+  await runAuth;
+  assert.equal(persistedBg.get("thread-a")?.text, "新授权草稿", "切授权后迟到结果绝不能写回后台草稿");
+  assert.equal(cancelCalls.length, 0, "切授权后绝不能携带新凭据发送 cancelPromptOptimize");
+
+  // 5) 排队编辑后台完成同样回调 queued-background 与 totalTokens
+  let activeQueuedEditId = "q-edit-1";
+  const queuedStore = new Map([
+    ["thread-q:q-edit-1", { threadId: "thread-q", editId: "q-edit-1", text: "排队原文", skills: [], fileMentions: [], inlineQuotes: [] }],
+  ]);
+  let qKey = "thread-q";
+  let qDraft = { text: "排队原文", skills: [], fileMentions: [], inlineQuotes: [] };
+  const qNotices = [];
+  const qRunner = optMod.createPromptOptimizationRunner({
+    getOwnerScope: () => "scope-q",
+    getDeviceId: () => "dev-q",
+    getActiveDraftKey: () => qKey,
+    getActiveQueuedEditId: () => activeQueuedEditId,
+    getActiveDraft: () => qDraft,
+    applyActiveDraft: next => {
+      qDraft = { ...qDraft, ...next };
+    },
+    loadBackgroundDraft: async () => null,
+    saveBackgroundDraft: async () => {},
+    loadQueuedEdit: (tid, eid) => queuedStore.get(`${tid}:${eid}`) ?? null,
+    saveQueuedEdit: async (tid, nextEdit) => {
+      queuedStore.set(`${tid}:${nextEdit.editId}`, nextEdit);
+    },
+    onApplied: info => qNotices.push(info),
+    optimizePrompt: params =>
+      new Promise(resolve => {
+        pendingResolvers.push(resolve);
+        optCalls.push(params);
+      }),
+    cancelPromptOptimization: async () => {},
+    onModelRequired: () => {},
+    showNotice: () => {},
+  });
+  const runQ = qRunner.trigger();
+  await Promise.resolve();
+  qKey = "thread-other";
+  activeQueuedEditId = null;
+  pendingResolvers.at(-1)({ status: "completed", requestId: optCalls.at(-1).requestId, text: "排队优化后", totalTokens: 88 });
+  await runQ;
+  assert.equal(queuedStore.get("thread-q:q-edit-1")?.text, "排队优化后");
+  assert.deepEqual(qNotices.at(-1), { mode: "queued-background", totalTokens: 88, focus: false });
+
+  mainRunner.dispose();
+  hiddenSideRunner.dispose();
+  qRunner.dispose();
+  optMod.clearPromptOptimizations({ notifyServer: false });
+});
+
+test("[LP-0095] 删除 unknown 跨设备隔离、Fast 写锁与默认模型、Claude 信任确认期切走阻断", async () => {
+  // 对应旧用例：scripts/harness-ui-state/07-ownership-deletion-send-recovery.case.mjs:2773,2811,2985,3537,3612,3690,3715
+  const [sidebarCtrlMod, sidebarStoreMod, compBundle] = await Promise.all([
+    importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/sidebarController.ts"),
+    importWorkspaceModule("apps/elves-workspace/src/stores/sidebarStore.ts"),
+    loadComposerControllerIsolated(),
+  ]);
+
+  // 1) 删除 unknown 迟到网络错误、旧版删除提示、跨设备同 ID 已删除不得清除当前设备状态
+  {
+    const sbStore = sidebarStoreMod.createSidebarStore();
+    const liveStore = compBundle.createThreadLiveStore();
+    const receiptStore = compBundle.createReceiptStore();
+    const sessionStore = compBundle.useSessionStore;
+    sessionStore.setState({ deviceId: "device-a", selectedThreadId: "delete-target", readOnly: false, connected: true });
+    liveStore.getState().ingestThreadMeta("delete-target", { id: "delete-target", backend: "codex", title: "目标" });
+    const notices = [];
+    const actions = [];
+    const reads = [];
+    let rejectDelete = null;
+    const legacyMsg = "送达状态未知，请查看原生会话，不要重复发送";
+    const expectedMsg = "删除结果尚未确认，请在原生客户端核对，勿重复删除。";
+    const sbCtrl = sidebarCtrlMod.createSidebarController({
+      sidebarStore: sbStore,
+      sessionStore,
+      threadLiveStore: liveStore,
+      receiptStore,
+      transport: {
+        isOnline: () => true,
+        isReadOnly: () => false,
+        getAuthScope: () => "scope-a",
+        requestJson: async () => ({ recent: [], pinnedThreads: [], projects: [] }),
+        action: (name, body, opts) => {
+          actions.push({ name, body, receiptId: opts?.receiptId });
+          return new Promise((_resolve, reject) => {
+            rejectDelete = reject;
+          });
+        },
+        readReceipt: async id => {
+          reads.push(id);
+          return { requestId: id, state: "unknown", result: { message: legacyMsg } };
+        },
+      },
+      onNotice: (message, isError) => notices.push({ message, isError }),
+    });
+
+    // 1a) 删除期间其他设备同 ID（device-b）完成删除 -> 不得清除 device-a 的 liveStore 与 unknown 回执
+    const delPromise = sbCtrl.deleteThread({ id: "delete-target", title: "目标" }, { requireStorage: false });
+    await Promise.resolve();
+    assert.equal(actions.length, 1);
+    const origReceiptId = actions[0].receiptId;
+    // 模拟另一设备 device-b 收到 deleted 决策：其他设备删除同 ID 绝不能移除当前设备 device-a 的 liveStore 会话与未确认回执
+    assert.equal(typeof sbCtrl.applyExternalThreadDeletion, "function", "sidebarController 必须提供按设备隔离的 applyExternalThreadDeletion");
+    sbCtrl.applyExternalThreadDeletion("delete-target", "device-b");
+    assert.ok(liveStore.getState().byThreadId["delete-target"], "其他设备删除同 ID 绝不能移除当前设备 device-a 的 liveStore 会话");
+    rejectDelete(Object.assign(new Error(legacyMsg), { operationState: "unknown", outcomeUnknown: true }));
+    await delPromise;
+    const rec = sbStore.getState().getThreadDeletion("delete-target", "device-a");
+    assert.equal(rec?.id, origReceiptId);
+    assert.equal(rec?.state, "unknown");
+    assert.equal(notices.at(-1)?.message, expectedMsg);
+    assert.equal(notices.at(-1)?.isError, true);
+
+    // 1b) 手动核对仍未知 -> 再次弹删除专属提示，绝不重发 deleteThread
+    await sbCtrl.checkThreadDeletion(rec);
+    assert.deepEqual(reads, [origReceiptId]);
+    assert.equal(sbStore.getState().getThreadDeletion("delete-target", "device-a")?.state, "unknown");
+    assert.equal(notices.at(-1)?.message, expectedMsg);
+    assert.equal(actions.length, 1, "核对删除结果绝不能重发 deleteThread");
+    sbCtrl.dispose();
+  }
+
+  // 2) 远程新建首条携带 Fast 布尔值，开启时明确默认模型且不额外查能力；仅当前会话保存 Fast 期间阻止抢先发送，其他会话不阻塞
+  {
+    const calls = [];
+    const notices = [];
+    let resolveFast = null;
+    const ctrl = compBundle.createComposerController({
+      transport: {
+        requestJson: async (path, body, opts) => {
+          calls.push({ path, body });
+          if (path === "/api/read/models") {
+            return {
+              data: [
+                { id: "gpt-default", model: "gpt-default" },
+                { id: "gpt-5.4", model: "gpt-5.4" },
+              ],
+              defaultModel: "gpt-default",
+              fastModeAvailability: { available: true },
+              fastModelAliases: { "gpt-default": "gpt-5.4" },
+            };
+          }
+          if (path === "/api/action/setFast") {
+            return new Promise(resolve => {
+              resolveFast = () => resolve({ requestId: opts?.idempotencyKey || "fast-1", state: "completed", result: { ok: true } });
+            });
+          }
+          return {
+            requestId: opts?.idempotencyKey || "req-1",
+            state: "completed",
+            result: { ok: true, threadId: body?.threadId || "created-1", deliveryState: "accepted" },
+          };
+        },
+        getAuthScope: () => "scope-fast",
+      },
+      liveStore: compBundle.createThreadLiveStore(),
+      receiptStore: compBundle.createReceiptStore(),
+      sessionStore: compBundle.useSessionStore,
+      onNotice: (msg, isError) => notices.push({ msg, isError }),
+    });
+
+    await ctrl.loadModels({ backend: "codex", instanceId: "codex:local" });
+    calls.length = 0;
+
+    // 2a) 新建开启 Fast 且未显式选模型 -> 明确携带 fastMode: true 和默认模型 gpt-default，且不额外查能力
+    const createOn = await ctrl.submitMessage({
+      creating: true,
+      projectId: "proj-1",
+      backend: "codex",
+      instanceId: "codex:local",
+      capabilities: { fastMode: true, serviceFastMode: true },
+      draft: { text: "开启 Fast 新建", fastMode: true },
+    });
+    assert.equal(createOn.status, "completed");
+    assert.equal(calls.length, 1, "发送不得额外查询 Fast 能力");
+    assert.equal(calls[0].path, "/api/action/create");
+    assert.equal(calls[0].body.fastMode, true);
+    assert.equal(calls[0].body.model, "gpt-default", "开启 Fast 新建首条必须明确默认模型");
+
+    // 2b) 新建关闭 Fast -> fastMode: false
+    calls.length = 0;
+    const createOff = await ctrl.submitMessage({
+      creating: true,
+      projectId: "proj-1",
+      backend: "codex",
+      instanceId: "codex:local",
+      capabilities: { fastMode: true, serviceFastMode: true },
+      draft: { text: "关闭 Fast 新建", fastMode: false },
+    });
+    assert.equal(createOff.status, "completed");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].body.fastMode, false);
+
+    // 2c) 仅当前会话保存 Fast 期间阻止抢先发送，其他会话不阻塞且旧会话不带 fastMode
+    calls.length = 0;
+    const savingMain = ctrl.setFastMode("main", true);
+    await Promise.resolve();
+    const blockedMain = await ctrl.submitMessage({
+      creating: false,
+      threadId: "main",
+      backend: "codex",
+      instanceId: "codex:local",
+      draft: { text: "主会话发消息" },
+    });
+    assert.equal(blockedMain.status, "cancelled");
+    assert.match(notices.at(-1)?.msg || "", /正在保存 Fast/);
+    assert.equal(calls.filter(c => c.path === "/api/action/send").length, 0);
+
+    const allowedOther = await ctrl.submitMessage({
+      creating: false,
+      threadId: "other",
+      backend: "codex",
+      instanceId: "codex:local",
+      draft: { text: "他会话发消息" },
+    });
+    assert.equal(allowedOther.status, "completed");
+    const otherSend = calls.find(c => c.path === "/api/action/send");
+    assert.ok(otherSend);
+    assert.equal(Object.hasOwn(otherSend.body, "fastMode"), false, "旧会话直接复用原生偏好不附多余 fastMode");
+    resolveFast();
+    await savingMain;
+    ctrl.dispose();
+
+    // 3) Claude 信任确认期间切换选择必须取消发送，不得置 trustProject 或发 create；实例不匹配抛出「检查结果不匹配」
+    const trustCalls = [];
+    let stillSelected = true;
+    let trustMode = "switch";
+    const trustReceiptStore = compBundle.createReceiptStore();
+    const trustCtrl = compBundle.createComposerController({
+      transport: {
+        requestJson: async (path, body, opts) => {
+          trustCalls.push({ path, body });
+          if (path === "/api/read/projectTrust") {
+            return {
+              ok: true,
+              instanceId: trustMode === "mismatch" ? "claude:other" : "claude:wsl:test",
+              instanceLabel: "Claude · 测试",
+              trusted: false,
+              trustPath: "/project",
+            };
+          }
+          return { requestId: opts?.idempotencyKey || "c-1", state: "completed", result: { ok: true, threadId: "created-claude" } };
+        },
+        getAuthScope: () => "scope-trust",
+      },
+      liveStore: compBundle.createThreadLiveStore(),
+      receiptStore: trustReceiptStore,
+      sessionStore: compBundle.useSessionStore,
+    });
+
+    const outSwitch = await trustCtrl.submitMessage({
+      creating: true,
+      projectId: "proj-1",
+      backend: "claude",
+      instanceId: "claude:wsl:test",
+      requireClaudeProjectTrust: true,
+      isCreationContextCurrent: () => stillSelected,
+      confirmClaudeProjectTrust: async () => {
+        stillSelected = false;
+        return true;
+      },
+      draft: { text: "切走测试" },
+    });
+    assert.equal(outSwitch.status, "cancelled", "确认期间切换选择必须取消发送");
+    assert.equal(trustCalls.filter(c => c.path === "/api/action/create").length, 0, "确认期间切走绝不能派发 create");
+    assert.equal(trustReceiptStore.getState().owners.main?.activities.busy ?? false, false);
+
+    // 实例不匹配
+    trustCalls.length = 0;
+    stillSelected = true;
+    trustMode = "mismatch";
+    const outMismatch = await trustCtrl.submitMessage({
+      creating: true,
+      projectId: "proj-1",
+      backend: "claude",
+      instanceId: "claude:wsl:test",
+      requireClaudeProjectTrust: true,
+      isCreationContextCurrent: () => true,
+      draft: { text: "实例不匹配" },
+    });
+    assert.equal(outMismatch.status, "failed");
+    assert.match(outMismatch.error || "", /检查结果不匹配/);
+    assert.equal(trustCalls.filter(c => c.path === "/api/action/create").length, 0);
+
+    // 取消确认 -> 0 次 create；同意确认 -> 仅 1 次 create 且带 trustProject & expectedProjectPath
+    trustCalls.length = 0;
+    trustMode = "ok";
+    const outCancel = await trustCtrl.submitMessage({
+      creating: true,
+      projectId: "proj-1",
+      backend: "claude",
+      instanceId: "claude:wsl:test",
+      requireClaudeProjectTrust: true,
+      isCreationContextCurrent: () => true,
+      confirmClaudeProjectTrust: async () => false,
+      draft: { text: "取消信任" },
+    });
+    assert.equal(outCancel.status, "cancelled");
+    assert.equal(trustCalls.filter(c => c.path === "/api/action/create").length, 0);
+
+    trustCalls.length = 0;
+    const outAccept = await trustCtrl.submitMessage({
+      creating: true,
+      projectId: "proj-1",
+      backend: "claude",
+      instanceId: "claude:wsl:test",
+      requireClaudeProjectTrust: true,
+      isCreationContextCurrent: () => true,
+      confirmClaudeProjectTrust: async () => true,
+      draft: { text: "确认信任" },
+    });
+    assert.equal(outAccept.status, "completed");
+    const createCall = trustCalls.find(c => c.path === "/api/action/create");
+    assert.ok(createCall);
+    assert.equal(createCall.body.trustProject, true);
+    assert.equal(createCall.body.expectedProjectPath, "/project");
+    assert.equal(trustReceiptStore.getState().owners.main?.activities.busy ?? false, false);
+    trustCtrl.dispose();
+  }
+});
+
+test("[LP-0207] Codex 新建等待模型目录保留记住的模型与深度；发送成功保留图片与技能且原生身份先到不闪空", async () => {
+  // 对应旧用例：scripts/harness-ui-state/07-ownership-deletion-send-recovery.case.mjs:3348,3833
+  const [compBundle, receiptMod] = await Promise.all([
+    loadComposerControllerIsolated(),
+    importWorkspaceModule("apps/elves-workspace/src/stores/receiptStore.ts"),
+  ]);
+
+  // 1) C2-0654: 默认设置先于模型目录返回，目录未就绪前不抢先发默认模型，目录返回后按记住的 model/high/full-access 发 1 次 create
+  {
+    const actions = [];
+    let resolveDefaults = null;
+    let resolveCatalog = null;
+    let catalogReady = false;
+    const ctrl = compBundle.createComposerController({
+      transport: {
+        requestJson: async (path, body, opts) => {
+          actions.push({ path, body });
+          return { requestId: opts?.idempotencyKey || "c-207", state: "completed", result: { ok: true, threadId: "created-207" } };
+        },
+        getAuthScope: () => "scope-207",
+      },
+      liveStore: compBundle.createThreadLiveStore(),
+      receiptStore: compBundle.createReceiptStore(),
+      sessionStore: compBundle.useSessionStore,
+    });
+
+    const sending = ctrl.submitMessage({
+      creating: true,
+      projectId: "project",
+      backend: "codex",
+      instanceId: "codex:local",
+      capabilities: { codexSessionDefaults: true, sessionPermissions: true },
+      loadCodexCreationDefaults: () =>
+        new Promise(resolve => {
+          resolveDefaults = resolve;
+        }),
+      loadModelsForCreate: () =>
+        new Promise(resolve => {
+          resolveCatalog = () => {
+            catalogReady = true;
+            resolve({
+              models: [
+                { model: "native-model", supportedReasoningEfforts: [{ reasoningEffort: "xhigh" }] },
+                { model: "remembered-model", supportedReasoningEfforts: [{ reasoningEffort: "high" }, { reasoningEffort: "xhigh" }] },
+              ],
+              defaultModel: "native-model",
+              loadedAt: Date.now(),
+            });
+          };
+        }),
+      rememberedNewChat: { model: "remembered-model", reasoningEffort: "high", permissionMode: "full-access" },
+      draft: { text: "新建发送", model: "native-model", reasoningEffort: "xhigh", permissionMode: "full-access" },
+    });
+
+    resolveDefaults({ model: "native-model", reasoningEffort: "xhigh" });
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal(actions.length, 0, "目录尚未返回时不能发送原生默认模型");
+    resolveCatalog();
+    const out = await sending;
+    assert.equal(out.status, "completed");
+    assert.equal(actions.length, 1);
+    assert.equal(actions[0].path, "/api/action/create");
+    assert.equal(actions[0].body.model, "remembered-model");
+    assert.equal(actions[0].body.reasoningEffort, "high");
+    assert.equal(actions[0].body.permissionMode, "full-access");
+    assert.equal(catalogReady, true);
+
+    // 1b) 无 loadCodexCreationDefaults 但 catalog 已有在途 loadModels 时同样等待目录返回后再发出记住的模型和深度
+    let resolveInFlightModels = null;
+    const actions2 = [];
+    const ctrl2 = compBundle.createComposerController({
+      transport: {
+        requestJson: async (path, body, opts) => {
+          if (path === "/api/read/models") {
+            return new Promise(resolve => {
+              resolveInFlightModels = () =>
+                resolve({
+                  data: [{ id: "remembered-model", model: "remembered-model", supportedReasoningEfforts: [{ reasoningEffort: "high" }] }],
+                  defaultModel: "native-model",
+                });
+            });
+          }
+          actions2.push({ path, body });
+          return { requestId: opts?.idempotencyKey || "c-207-b", state: "completed", result: { ok: true, threadId: "created-207-b" } };
+        },
+        getAuthScope: () => "scope-207-b",
+      },
+      liveStore: compBundle.createThreadLiveStore(),
+      receiptStore: compBundle.createReceiptStore(),
+      sessionStore: compBundle.useSessionStore,
+    });
+    const bgLoad = ctrl2.loadModels({ backend: "codex", instanceId: "codex:local" });
+    await Promise.resolve();
+    const sending2 = ctrl2.submitMessage({
+      creating: true,
+      projectId: "project",
+      backend: "codex",
+      instanceId: "codex:local",
+      rememberedNewChat: { model: "remembered-model", reasoningEffort: "high", permissionMode: "full-access" },
+      draft: { text: "等待在途目录" },
+    });
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal(actions2.length, 0, "存在在途 Codex 模型目录加载时不得抢先发送");
+    resolveInFlightModels();
+    await bgLoad;
+    const out2 = await sending2;
+    assert.equal(out2.status, "completed");
+    assert.equal(actions2.length, 1);
+    assert.equal(actions2[0].body.model, "remembered-model");
+    assert.equal(actions2[0].body.reasoningEffort, "high");
+    assert.equal(actions2[0].body.permissionMode, "full-access");
+    ctrl.dispose();
+    ctrl2.dispose();
+  }
+
+  // 2) C2-0666: 发送成功完整保留图片 dataUrl 与技能项，原生身份先到（content: []）正文后到时不闪空
+  {
+    const image = { id: "image-1", name: "附件.png", dataUrl: "data:image/png;base64,AA==" };
+    const receiptStore = compBundle.createReceiptStore();
+    const sendActions = [];
+    let resolveSend = null;
+    const ctrl = compBundle.createComposerController({
+      transport: {
+        requestJson: (path, body, opts) => {
+          sendActions.push({ path, body, idempotencyKey: opts?.idempotencyKey });
+          return new Promise(resolve => {
+            resolveSend = result => resolve({ requestId: opts?.idempotencyKey || "send-207", ...result });
+          });
+        },
+        getAuthScope: () => "scope-img",
+      },
+      liveStore: compBundle.createThreadLiveStore(),
+      receiptStore,
+      sessionStore: compBundle.useSessionStore,
+    });
+
+    const sending = ctrl.submitMessage({
+      creating: false,
+      threadId: "main",
+      backend: "codex",
+      capabilities: { imageInput: true },
+      draft: {
+        text: "带图片和技能",
+        images: [image],
+        skills: [{ name: "示例", path: "/skills/example" }],
+      },
+    });
+    await Promise.resolve();
+    assert.equal(sendActions.length, 1);
+    assert.equal(receiptStore.getState().owners.main?.confirmedMessages?.length ?? 0, 0, "发送确认前不得插入正文");
+
+    const clientUserMessageId = sendActions[0].body.clientUserMessageId;
+    resolveSend({
+      state: "completed",
+      result: { ok: true, threadId: "main", deliveryState: "accepted", turnId: "native-turn" },
+    });
+    await sending;
+
+    const confirmedList = receiptStore.getState().owners.main?.confirmedMessages ?? [];
+    assert.equal(confirmedList.length, 1);
+    const confirmed = confirmedList[0];
+    assert.equal(confirmed.content?.find(part => part.type === "image")?.url, image.dataUrl, "已确认消息必须保留图片 dataUrl");
+    assert.equal(confirmed.content?.find(part => part.type === "skill")?.name, "示例", "已确认消息必须保留技能项");
+
+    // 原生身份先到但 content 为空数组 -> 接替后保留图片和技能不闪空
+    const reconciled = receiptMod.reconcileConfirmedMessages(
+      confirmedList,
+      [
+        {
+          id: "native-turn",
+          items: [{ id: "native-input", type: "userMessage", clientId: clientUserMessageId, content: [] }],
+        },
+      ],
+      { threadId: "main" },
+    );
+    const adoptedUsers = reconciled.turns.flatMap(turn => (turn.items || []).filter(item => item.type === "userMessage"));
+    assert.equal(adoptedUsers.length, 1);
+    assert.equal(adoptedUsers[0].id, "native-input");
+    assert.equal(adoptedUsers[0].content.find(part => part.type === "image")?.url, image.dataUrl, "原生空正文接替过程图片不得闪空");
+    assert.equal(adoptedUsers[0].content.find(part => part.type === "skill")?.name, "示例", "原生空正文接替过程技能不得闪空");
+    assert.equal(sendActions.length, 1);
+    ctrl.dispose();
+  }
+});
+
+test("[LP-0485] 切实例自动转内联前先同步附件禁用态，禁用时不触发 fetch，启用时正常转内联并保留超限图提示", async () => {
+  // 对应旧用例：scripts/harness-ui-state/02-attachments-fast-usage.case.mjs:1996 & composer-view-model.js:753-760
+  const attMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerAttachments.ts");
+  const validStaged = {
+    id: "staged-485",
+    kind: "staged-image",
+    name: "截图.png",
+    mime: "image/png",
+    sizeBytes: 68,
+    staged: { id: "00000000-0000-4000-8000-000000000485", index: 0, entries: 1 },
+  };
+  let fetchCount = 0;
+  const mockFetch = async () => {
+    fetchCount += 1;
+    return { ok: true, headers: new Headers({ "Content-Type": "image/png" }), blob: async () => new Blob([new Uint8Array([1, 2, 3])], { type: "image/png" }) };
+  };
+
+  // 先同步附件禁用态：isDisabled === true 时不允许自动转内联，也不得发起任何 fetch
+  assert.equal(
+    attMod.canInlineStagedImages({
+      attachments: [validStaged],
+      unifiedStagedInputs: false,
+      isDisabled: true,
+      canStageImages: false,
+      canReadDesktopImages: true,
+    }),
+    false,
+    "附件禁用态下 canInlineStagedImages 必须返回 false",
+  );
+  const disabledRes = await attMod.inlineStagedImages([validStaged], { isDisabled: true, fetchImpl: mockFetch });
+  assert.equal(disabledRes.changed, false);
+  assert.equal(disabledRes.note, "");
+  assert.equal(fetchCount, 0, "附件禁用态下 inlineStagedImages 不得发起网络读取");
+});
+
+// ---------------------------------------------------------------------------
+// LPK-p0-consistent-tests-01：P0 一致单元补齐长期行为测试
+// 覆盖 LP-0149, LP-0321, LP-0322, LP-0759, LP-0760, LP-0185, LP-0796
+// ---------------------------------------------------------------------------
+
+function createP0FakeIndexedDb(stores, beforeCommit = null, hooks = {}) {
+  const db = {
+    onversionchange: null,
+    objectStoreNames: {
+      contains: name => Object.hasOwn(stores, name),
+    },
+    createObjectStore(name) {
+      if (!Object.hasOwn(stores, name)) stores[name] = new Map();
+      hooks.onCreateObjectStore?.(name);
+      return stores[name];
+    },
+    close() {
+      hooks.onClose?.();
+    },
+    transaction(_names, mode = "readwrite") {
+      hooks.onTransaction?.(mode);
+      const gate = typeof beforeCommit === "function" ? beforeCommit(mode) : null;
+      let settled = false;
+      let pendingReqs = 0;
+      const finish = () => {
+        if (settled || pendingReqs > 0) return;
+        settled = true;
+        tx.oncomplete?.();
+      };
+      const tryComplete = () => {
+        if (settled || pendingReqs > 0) return;
+        if (!beforeCommit) {
+          settled = true;
+          queueMicrotask(() => tx.oncomplete?.());
+        } else if (gate) {
+          gate.then(() => queueMicrotask(finish));
+        } else {
+          queueMicrotask(finish);
+        }
+      };
+      const scheduleRead = result => {
+        const req = { result, onsuccess: null };
+        pendingReqs++;
+        queueMicrotask(() => {
+          req.onsuccess?.();
+          pendingReqs--;
+          tryComplete();
+        });
+        return req;
+      };
+      const tx = {
+        oncomplete: null,
+        onerror: null,
+        onabort: null,
+        error: null,
+        abort() {
+          if (settled) return;
+          settled = true;
+          queueMicrotask(() => tx.onabort?.());
+        },
+        objectStore(name) {
+          const map = stores[name];
+          return {
+            get(key) {
+              return scheduleRead(map.get(key));
+            },
+            getAll() {
+              return scheduleRead([...map.values()]);
+            },
+            put(value, key) {
+              map.set(key, value);
+              return {};
+            },
+            delete(key) {
+              map.delete(key);
+              return {};
+            },
+            clear() {
+              map.clear();
+              return {};
+            },
+          };
+        },
+      };
+      queueMicrotask(tryComplete);
+      return tx;
+    },
+  };
+  return {
+    open() {
+      hooks.onOpen?.(db);
+      const req = { result: db, error: null, onsuccess: null, onerror: null, onupgradeneeded: null };
+      queueMicrotask(() => {
+        const openError = typeof hooks.nextOpenError === "function" ? hooks.nextOpenError() : null;
+        if (openError) {
+          req.error = openError;
+          req.onerror?.();
+          return;
+        }
+        if (hooks.upgradeNeeded) req.onupgradeneeded?.();
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  };
+}
+
+test("[LP-0149] recovery-store.js::deleteOwnedReadCacheEntries 精准清理孤儿/单键/批量归属只读缓存且不误删其他 scope 或会话", async () => {
+  // 对应旧用例：scripts/harness-ui-state/14-skeleton-scheduled-redesign.case.mjs:4410（[ARCH-R45 r45-16-3]）
+  const { createReadCache, deleteOwnedReadCacheEntries } = await import("../assets/harness/recovery-store.js");
+  const cases = [
+    {
+      name: "单键命中索引时删除记录并过滤索引（不重复删孤儿键）",
+      index: [
+        { key: "k1", kind: "thread" },
+        { key: "k2", kind: "models" },
+      ],
+      matchEntry: entry => entry.key === "k1",
+      orphanKeys: ["k1"],
+      expectDeleted: ["k1"],
+      expectNextKeys: ["k2"],
+      expectReturned: ["k1"],
+    },
+    {
+      name: "单键孤儿记录不在索引中时仍删除 records 并返回孤儿键",
+      index: [{ key: "k2", kind: "models" }],
+      matchEntry: entry => entry.key === "k-orphan",
+      orphanKeys: ["k-orphan"],
+      expectDeleted: ["k-orphan"],
+      expectNextKeys: ["k2"],
+      expectReturned: ["k-orphan"],
+    },
+    {
+      name: "按 kind 谓词批量删除并返回全部已删键",
+      index: [
+        { key: "m1", kind: "models" },
+        { key: "t1", kind: "thread" },
+        { key: "m2", kind: "models" },
+      ],
+      matchEntry: entry => entry.kind === "models",
+      orphanKeys: [],
+      expectDeleted: ["m1", "m2"],
+      expectNextKeys: ["t1"],
+      expectReturned: ["m1", "m2"],
+    },
+  ];
+  for (const entry of cases) {
+    const deleted = [];
+    let writtenIndex = null;
+    const tx = {
+      objectStore(name) {
+        if (name === "records") {
+          return {
+            delete(key) {
+              deleted.push(key);
+            },
+          };
+        }
+        return {
+          put(value, key) {
+            if (key === "index") writtenIndex = value;
+          },
+        };
+      },
+    };
+    const returned = await deleteOwnedReadCacheEntries({
+      enqueue: work => Promise.resolve().then(work),
+      owned: (_scope, _revision, work) => new Promise(resolve => work(tx, entry.index, resolve)),
+      scope: "scope-1",
+      revision: 1,
+      matchEntry: entry.matchEntry,
+      orphanKeys: entry.orphanKeys,
+    });
+    assert.deepEqual(deleted, entry.expectDeleted, entry.name);
+    assert.deepEqual(
+      writtenIndex.map(item => item.key),
+      entry.expectNextKeys,
+      entry.name,
+    );
+    assert.deepEqual(returned, entry.expectReturned, entry.name);
+  }
+
+  // 跨会话与跨 scope 隔离：按 threadId/kind 清理不误删其他会话与其他 scope
+  const stores = { records: new Map(), meta: new Map() };
+  const rc = createReadCache({ indexedDB: createP0FakeIndexedDb(stores), now: () => 50_000 });
+  await rc.activate("scope-a");
+  await rc.put("scope-a", "thread", "t-1", { id: "t-1", title: "A1" });
+  await rc.put("scope-a", "thread", "t-2", { id: "t-2", title: "A2" });
+  await rc.put("scope-a", "models", "codex:local", { items: ["gpt-5"] });
+  await rc.remove("scope-a", "thread", "t-1");
+  assert.equal(await rc.get("scope-a", "thread", "t-1"), null);
+  assert.deepEqual(await rc.get("scope-a", "thread", "t-2"), { id: "t-2", title: "A2" });
+  assert.deepEqual(await rc.get("scope-a", "models", "codex:local"), { items: ["gpt-5"] });
+  await rc.invalidate("scope-a", "models");
+  assert.equal(await rc.get("scope-a", "models", "codex:local"), null);
+  assert.deepEqual(await rc.get("scope-a", "thread", "t-2"), { id: "t-2", title: "A2" });
+
+  await rc.activate("scope-b");
+  await rc.put("scope-b", "thread", "t-2", { id: "t-2", title: "B2" });
+  await assert.rejects(() => rc.remove("scope-a", "thread", "t-2"), /所属授权已变化/);
+  await assert.rejects(() => rc.invalidate("scope-a", "thread"), /所属授权已变化/);
+  assert.deepEqual(await rc.get("scope-b", "thread", "t-2"), { id: "t-2", title: "B2" });
+});
+
+test("[LP-0321] recoveryStore.list 与 listMany 在未授权或已更换 scope 时于 indexedDB.open 前即抛 RecoveryAuthorizationError", async () => {
+  // 对应旧用例：scripts/harness-ui-state/13-context-menu-live-store.case.mjs:4709
+  const { createRecoveryStore } = await import("../assets/harness/recovery-store.js");
+  let coldOpenCount = 0;
+  let coldTxCount = 0;
+  const coldIdb = createP0FakeIndexedDb({ records: new Map(), images: new Map(), meta: new Map() }, null, {
+    onOpen: () => {
+      coldOpenCount++;
+    },
+    onTransaction: () => {
+      coldTxCount++;
+    },
+  });
+  const coldStore = createRecoveryStore({ indexedDB: coldIdb });
+  const isAuthError = error => error?.name === "RecoveryAuthorizationError";
+  await assert.rejects(() => coldStore.list("scope-unauth", "draft"), isAuthError);
+  await assert.rejects(() => coldStore.listMany("scope-unauth", ["draft", "receipt"]), isAuthError);
+  await assert.rejects(() => coldStore.list("", "draft"), isAuthError);
+  await assert.rejects(() => coldStore.listMany(null, ["draft"]), isAuthError);
+  assert.equal(coldOpenCount, 0, "未授权作用域调用 list/listMany 不得触发 indexedDB.open()");
+  assert.equal(coldTxCount, 0, "未授权作用域调用 list/listMany 不得开启任何 IndexedDB 事务");
+
+  // 授权已更换：即便底层连接已断开需要重新 open()，以旧 scope 调用 list/listMany 仍须在 open() 前即拒绝
+  let openedDb = null;
+  let openCount = 0;
+  let txCount = 0;
+  const activeIdb = createP0FakeIndexedDb({ records: new Map(), images: new Map(), meta: new Map() }, null, {
+    onOpen: db => {
+      openedDb = db;
+      openCount++;
+    },
+    onTransaction: () => {
+      txCount++;
+    },
+  });
+  const store = createRecoveryStore({ indexedDB: activeIdb });
+  await store.activate("scope-a");
+  await store.activate("scope-b");
+  const sampleImage = "data:image/png;base64,AAAA";
+  await store.put("scope-b", [
+    { kind: "draft", id: "t-1", value: { text: "hello", image: sampleImage } },
+    { kind: "receipt", id: "r-1", value: { ok: true } },
+  ]);
+  openedDb.onversionchange?.();
+  openCount = 0;
+  txCount = 0;
+  await assert.rejects(() => store.list("scope-a", "draft"), isAuthError);
+  await assert.rejects(() => store.listMany("scope-a", ["draft", "receipt"]), isAuthError);
+  assert.equal(openCount, 0, "已更换授权后以旧 scope 调用 list/listMany 不得触发 indexedDB.open()");
+  assert.equal(txCount, 0, "已更换授权后以旧 scope 调用 list/listMany 不得开启任何 IndexedDB 事务");
+
+  // 当前合法授权仍可正常读取（含图片解包路径）
+  const drafts = await store.list("scope-b", "draft");
+  assert.deepEqual(drafts, [{ id: "t-1", value: { text: "hello", image: sampleImage } }]);
+  const [manyDrafts, manyReceipts] = await store.listMany("scope-b", ["draft", "receipt"]);
+  assert.deepEqual(manyDrafts, [{ id: "t-1", value: { text: "hello", image: sampleImage } }]);
+  assert.deepEqual(manyReceipts, [{ id: "r-1", value: { ok: true } }]);
+});
+
+test("[LP-0322] createReadCache 拦截未知 kind 且对合法 instance-settings 仍严格校验授权 scope", async () => {
+  // 对应旧用例：scripts/harness-ui-state/14-skeleton-scheduled-redesign.case.mjs:1181
+  const { createReadCache } = await import("../assets/harness/recovery-store.js");
+  const rc = createReadCache({ indexedDB: null });
+  await assert.rejects(() => rc.list("scope-a", "unknown-kind"), /缓存类型无效/);
+  await assert.rejects(() => rc.invalidate("scope-a", "unknown-kind"), /缓存类型无效/);
+  assert.throws(() => rc.get("scope-a", "unknown-kind", "inst-1"), /只读快照缓存键无效/);
+  await assert.rejects(() => rc.list("scope-a", "instance-settings"), /所属授权已变化/, "instance-settings 须通过 readCacheKinds 校验并执行授权检查");
+
+  // 激活后合法读取，切 scope 后旧授权再次被拦截
+  const stores = { records: new Map(), meta: new Map() };
+  const liveCache = createReadCache({ indexedDB: createP0FakeIndexedDb(stores), now: () => 20_000 });
+  await liveCache.activate("scope-a");
+  assert.equal(await liveCache.put("scope-a", "instance-settings", "codex:local", { fast: true }), true);
+  assert.deepEqual(await liveCache.list("scope-a", "instance-settings"), [{ id: "codex:local", value: { fast: true } }]);
+  await liveCache.activate("scope-b");
+  await assert.rejects(() => liveCache.list("scope-a", "instance-settings"), /所属授权已变化/);
+});
+
+test("[LP-0759] recovery-store.js open/transaction/ownedTransaction 与 readRecordsSnapshot assertOwner 归属校验", async () => {
+  // 对应旧源码：assets/harness/recovery-store.js:56-295,682
+  const { createRecoveryStore } = await import("../assets/harness/recovery-store.js");
+
+  // 1) 无 IndexedDB 时报错拒绝
+  const unsupportedStore = createRecoveryStore({ indexedDB: null });
+  await assert.rejects(() => unsupportedStore.observe(), /不支持 IndexedDB 恢复存储/);
+
+  // 2) onupgradeneeded 建表、onerror 失败后允许重试、onsuccess 缓存句柄、onversionchange 关闭句柄并重开
+  const stores = {};
+  const createdStores = [];
+  let openCount = 0;
+  let closeCount = 0;
+  let failOnce = new Error("transient-open-fail");
+  let openedDb = null;
+  const txModes = [];
+  const idb = createP0FakeIndexedDb(stores, null, {
+    upgradeNeeded: true,
+    nextOpenError: () => {
+      const err = failOnce;
+      failOnce = null;
+      return err;
+    },
+    onOpen: db => {
+      openedDb = db;
+      openCount++;
+    },
+    onCreateObjectStore: name => createdStores.push(name),
+    onClose: () => {
+      closeCount++;
+    },
+    onTransaction: mode => txModes.push(mode),
+  });
+  const store = createRecoveryStore({ indexedDB: idb });
+  await assert.rejects(() => store.observe(), /transient-open-fail/);
+  assert.equal(openCount, 1);
+
+  const initial = await store.observe();
+  assert.deepEqual(initial, { owner: null, generation: null });
+  assert.deepEqual(createdStores, ["records", "images", "meta"]);
+  assert.equal(txModes.at(-1), "readonly");
+
+  // 第二次调用复用缓存句柄不重复 open
+  const activated = await store.activate("scope-a");
+  assert.equal(activated.owner, "scope-a");
+  assert.ok(typeof activated.generation === "string" && activated.generation.length > 0);
+  assert.equal(openCount, 2);
+
+  // onversionchange 关闭句柄，下次事务自动重新 open
+  openedDb.onversionchange();
+  assert.equal(closeCount, 1);
+  assert.deepEqual(await store.observe(), activated);
+  assert.equal(openCount, 3);
+
+  // 3) activate expected 代次不匹配与 replace=false 防覆盖
+  await assert.rejects(
+    () => store.activate("scope-b", { expected: { owner: "scope-a", generation: "stale-gen" } }),
+    err => err?.name === "RecoveryAuthorizationError" && err?.staleSession === true,
+  );
+  await assert.rejects(
+    () => store.activate("scope-b", { replace: false }),
+    err => err?.name === "RecoveryAuthorizationError",
+  );
+
+  // 4) ownedTransaction 事务内二次校验 meta.owner === scope（模拟其他页面篡改 owner）
+  stores.meta.set("owner", "scope-other-tab");
+  await assert.rejects(
+    () => store.put("scope-a", [{ kind: "draft", id: "t-1", value: { text: "hi" } }]),
+    err => err?.name === "RecoveryAuthorizationError" && /其他页面更换/.test(err.message),
+  );
+  await assert.rejects(
+    () => store.list("scope-a", "draft"),
+    err => err?.name === "RecoveryAuthorizationError" && /其他页面更换/.test(err.message),
+  );
+});
+
+test("[LP-0760] recovery-store.js clear/owned/removeIfStaleOrCorrupt 过期、损坏与跨授权清理保护", async () => {
+  // 对应旧源码与用例：assets/harness/recovery-store.js:352,558,621,720,824,958 & 13-context-menu-live-store.case.mjs:4768-4842
+  const { createReadCache, createRecoveryStore } = await import("../assets/harness/recovery-store.js");
+
+  // 1) recoveryStore.clear 仅当 meta.owner === expectedScope 时清理，绝不误删其他页面新授权数据
+  const recStores = { records: new Map(), images: new Map(), meta: new Map() };
+  const recStore = createRecoveryStore({ indexedDB: createP0FakeIndexedDb(recStores) });
+  const actA = await recStore.activate("scope-a");
+  await recStore.put("scope-a", [{ kind: "draft", id: "d1", value: { text: "keep", img: "data:image/png;base64,BBBB" } }]);
+  recStores.meta.set("owner", "scope-newer");
+  await recStore.clear("scope-a");
+  assert.equal(recStores.records.size, 1, "meta.owner 已变更为新授权时 clear(旧 scope) 不得抹除记录");
+  assert.equal(recStores.images.size, 1);
+  assert.equal(recStores.meta.get("owner"), "scope-newer");
+
+  await recStore.activate("scope-newer");
+  const prevGen = recStores.meta.get("generation");
+  await recStore.clear("scope-newer");
+  assert.equal(recStores.records.size, 0, "匹配 scope 的 clear 必须清空 records");
+  assert.equal(recStores.images.size, 0, "匹配 scope 的 clear 必须清空 images");
+  assert.equal(recStores.meta.has("owner"), false, "匹配 scope 的 clear 必须删除 owner");
+  assert.notEqual(recStores.meta.get("generation"), prevGen, "匹配 scope 的 clear 必须轮换 generation");
+  assert.ok(actA.generation);
+
+  // 2) createReadCache readonly 并发读 + Read-Your-Own-Writes + removeIfStaleOrCorrupt 条件过期/损坏/孤儿清理 + clear 保护
+  const rcStores = { records: new Map(), meta: new Map() };
+  const modes = [];
+  let holdPutFinish = null;
+  let fakeNow = 1_000_000;
+  const rcIdb = createP0FakeIndexedDb(rcStores, mode => {
+    modes.push(mode);
+    if (mode !== "readwrite") return null;
+    const gate = holdPutFinish;
+    holdPutFinish = null;
+    return gate;
+  });
+  const cache = createReadCache({ indexedDB: rcIdb, now: () => fakeNow });
+  await cache.activate("scope-a");
+  await cache.put("scope-a", "thread", "t-1", { id: "t-1", title: "缓存标题" });
+
+  const putGate = Promise.withResolvers();
+  holdPutFinish = putGate.promise;
+  const slowPut = cache.put("scope-a", "transcript", "t-big", { turns: [{ id: "1" }] });
+  assert.deepEqual(await cache.get("scope-a", "thread", "t-1"), { id: "t-1", title: "缓存标题" });
+  assert.equal(modes.at(-1), "readonly", "get() 必须使用 readonly 事务");
+  assert.deepEqual(await cache.get("scope-a", "transcript", "t-big"), { turns: [{ id: "1" }] });
+  const pendingDelete = cache.remove("scope-a", "thread", "t-1");
+  assert.equal(await cache.get("scope-a", "thread", "t-1"), null, "在途 remove 期间不得复活旧缓存");
+  putGate.resolve();
+  await slowPut;
+  await pendingDelete;
+
+  // 过期条目清理不得误删并发新写入的新鲜数据
+  await cache.put("scope-a", "thread", "t-exp", { id: "t-exp", v: 1 }, { maxAge: 100 });
+  fakeNow += 200;
+  assert.equal(await cache.get("scope-a", "thread", "t-exp"), null);
+  await cache.put("scope-a", "thread", "t-exp", { id: "t-exp", v: 2 }, { maxAge: 10_000 });
+  assert.deepEqual(await cache.get("scope-a", "thread", "t-exp"), { id: "t-exp", v: 2 });
+
+  // 损坏 JSON 与缺失记录（孤儿索引）在 get()/list() 时返回空并由 removeIfStaleOrCorrupt 异步清理
+  await cache.put("scope-a", "thread", "t-corrupt", { ok: true }, { maxAge: 60_000 });
+  await cache.put("scope-a", "thread", "t-orphan", { ok: true }, { maxAge: 60_000 });
+  await cache.put("scope-a", "thread", "t-list-bad", { ok: true }, { maxAge: 60_000 });
+  const corruptKey = JSON.stringify(["thread", "t-corrupt"]);
+  const orphanKey = JSON.stringify(["thread", "t-orphan"]);
+  const listBadKey = JSON.stringify(["thread", "t-list-bad"]);
+  rcStores.records.set(corruptKey, "{not-valid-json");
+  rcStores.records.delete(orphanKey);
+  rcStores.records.set(listBadKey, "{broken-list-json");
+
+  assert.equal(await cache.get("scope-a", "thread", "t-corrupt"), null);
+  assert.equal(await cache.get("scope-a", "thread", "t-orphan"), null);
+  const listed = await cache.list("scope-a", "thread");
+  assert.deepEqual(
+    listed.map(item => item.id),
+    ["t-exp"],
+  );
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const remainingIndexKeys = (rcStores.meta.get("index") || []).map(entry => entry.key);
+  assert.equal(remainingIndexKeys.includes(corruptKey), false, "损坏 JSON 条目须被 removeIfStaleOrCorrupt 清理出索引");
+  assert.equal(remainingIndexKeys.includes(orphanKey), false, "孤儿索引条目须被 removeIfStaleOrCorrupt 清理出索引");
+  assert.equal(remainingIndexKeys.includes(listBadKey), false, "list 发现的损坏条目须被异步清理出索引");
+
+  // readCache.clear(scope) 仅清理匹配 owner
+  rcStores.meta.set("owner", "scope-other");
+  await cache.clear("scope-a");
+  assert.equal(rcStores.meta.get("owner"), "scope-other", "owner 不匹配时 clear 不得清空其他授权 meta");
+  await cache.activate("scope-other");
+  await cache.clear("scope-other");
+  assert.equal(rcStores.records.size, 0);
+  assert.equal(rcStores.meta.size, 0);
+});
+
+test("[LP-0185] channels.js WebSocket 二进制 gzip 解码、Zip Bomb、FIFO 保序与次通道权限白名单", async () => {
+  // 对应旧用例：scripts/harness-ui-state/16-ws-binary-media-collapsed.case.mjs:683
+  const { gzipSync } = await import("node:zlib");
+  const channelsMod = await import(`../assets/harness/channels.js?lp0185=${Date.now()}`);
+  const buildBinaryGzipFrame = (payloadBytes, declaredLen = payloadBytes.byteLength, magic = 0x7a, kind = 0x01) => {
+    const gz = gzipSync(payloadBytes);
+    const out = new Uint8Array(6 + gz.byteLength);
+    out[0] = magic;
+    out[1] = kind;
+    new DataView(out.buffer).setUint32(2, declaredLen, true);
+    out.set(gz, 6);
+    return out.buffer;
+  };
+
+  // 1) 正常 6 字节头 gzip 二进制帧解码还原
+  const sampleObj = {
+    method: "remote/rpcResult",
+    id: "bin-1",
+    status: 200,
+    body: { ok: true, items: "中文数据".repeat(400) },
+  };
+  const sampleBytes = new TextEncoder().encode(JSON.stringify(sampleObj));
+  assert.deepEqual(await channelsMod.decodeWsBinaryJsonFrame(buildBinaryGzipFrame(sampleBytes)), sampleObj, "6 字节头 gzip 二进制帧必须完整解码还原");
+
+  // 2) Zip Bomb 与帧头/长度边界拒绝
+  await assert.rejects(
+    () => channelsMod.decodeWsBinaryJsonFrame(buildBinaryGzipFrame(sampleBytes, 16)),
+    /ws-binary-frame-overflow/,
+    "实际解压超过声明长度时必须触发 Zip Bomb 拦截",
+  );
+  await assert.rejects(
+    () => channelsMod.decodeWsBinaryJsonFrame(buildBinaryGzipFrame(sampleBytes, 8 * 1024 * 1024 + 1)),
+    /ws-binary-frame-invalid-length/,
+    "超过 8 MiB 硬上限必须拒绝",
+  );
+  await assert.rejects(
+    () => channelsMod.decodeWsBinaryJsonFrame(buildBinaryGzipFrame(sampleBytes, sampleBytes.byteLength, 0x79, 0x01)),
+    /ws-binary-frame-invalid-header/,
+  );
+  await assert.rejects(
+    () => channelsMod.decodeWsBinaryJsonFrame(buildBinaryGzipFrame(sampleBytes, sampleBytes.byteLength + 10)),
+    /ws-binary-frame-length-mismatch/,
+  );
+
+  // 3) WS ?bin=1 协商 + binaryType=arraybuffer + FIFO 保序 + 畸形帧断链回落 + 次通道白名单
+  const origWs = globalThis.WebSocket;
+  const origDoc = globalThis.document;
+  const origLoc = globalThis.location;
+  const origNav = globalThis.navigator;
+  const sockets = [];
+  const streams = [];
+  class FakeWs {
+    constructor(url, protocols) {
+      this.url = String(url);
+      this.protocols = protocols;
+      this.readyState = 0;
+      this.binaryType = "blob";
+      this.sent = [];
+      sockets.push(this);
+    }
+    send(data) {
+      this.sent.push(data);
+    }
+    close() {
+      this.readyState = 3;
+    }
+    addEventListener() {}
+  }
+  globalThis.WebSocket = FakeWs;
+  globalThis.document = { hidden: false, addEventListener() {}, removeEventListener() {} };
+  globalThis.location = { origin: "http://127.0.0.1:45223", pathname: "/" };
+  Object.defineProperty(globalThis, "navigator", { value: { onLine: true }, configurable: true });
+  try {
+    channelsMod.clearRemoteChannels();
+    const stream = channelsMod.createChannelEventStream();
+    streams.push(stream);
+    const received = [];
+    const twoReceived = Promise.withResolvers();
+    stream.onmessage = ev => {
+      received.push(JSON.parse(ev.data));
+      if (received.length >= 2) twoReceived.resolve();
+    };
+    await Promise.resolve();
+    const ws = sockets[0];
+    assert.ok(ws, "应建立 /api/events/ws 连接");
+    assert.ok(ws.url.includes("bin=1"), "支持 DecompressionStream 时必须协商 bin=1");
+    assert.equal(ws.binaryType, "arraybuffer", "WS 必须设置 binaryType='arraybuffer'");
+    ws.readyState = 1;
+    ws.onopen();
+    ws.onmessage({ data: JSON.stringify({ method: "remote/streamReady", channelEpoch: "epoch-primary", cursor: 0, events: [] }) });
+    received.length = 0;
+
+    const ev1 = { method: "remote/settingsChanged", seqMarker: 1, pad: "x".repeat(5000) };
+    const ev2 = { method: "remote/heartbeat", seqMarker: 2 };
+    ws.onmessage({ data: buildBinaryGzipFrame(new TextEncoder().encode(JSON.stringify(ev1))) });
+    ws.onmessage({ data: JSON.stringify(ev2) });
+    await twoReceived.promise;
+    assert.deepEqual(
+      received.map(item => item.method),
+      ["remote/settingsChanged", "remote/heartbeat"],
+      "异步解压二进制帧后紧跟的明文帧必须排队 FIFO，不得乱序超车",
+    );
+
+    const hangingRpc = channelsMod.requestReadOverWs("workspace/context", { projectId: "p1" });
+    ws.onmessage({ data: new Uint8Array([0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xff]).buffer });
+    await assert.rejects(
+      () => hangingRpc,
+      err => err?.wsTransportUnavailable === true,
+      "畸形二进制帧必须触发断链并将待定 RPC 回落 HTTP",
+    );
+    stream.close();
+
+    // 次通道权限白名单：未放行设置动作返回 null 且 0 帧发出，放行 workspace/files 正常走次通道 WS
+    sockets.length = 0;
+    channelsMod.applyChannelConfiguration({
+      serverId: "44444444-4444-4444-4444-444444444444",
+      token: "a".repeat(64),
+      origins: ["http://127.0.0.1:45223", "https://secondary.shares.zrok.io"],
+      expiresAtMs: Date.now() + 60_000,
+      requestRoutingVersion: 2,
+      channelRequestVersion: 2,
+      measurements: [
+        { origin: "http://127.0.0.1:45223", status: "ready", milliseconds: 400 },
+        { origin: "https://secondary.shares.zrok.io", status: "ready", milliseconds: 30 },
+      ],
+    });
+    const secStream = channelsMod.createChannelEventStream();
+    streams.push(secStream);
+    await Promise.resolve();
+    const secWs = sockets[0];
+    assert.ok(secWs, "应建立次通道 WS 连接");
+    assert.ok(secWs.url.startsWith("wss://secondary.shares.zrok.io/"), "应优先选择延迟更低的次通道 WS");
+    secWs.readyState = 1;
+    secWs.onopen();
+    secWs.onmessage({
+      data: JSON.stringify({ method: "remote/streamReady", channelEpoch: "44444444-4444-4444-4444-444444444444", cursor: 0, events: [] }),
+    });
+    assert.equal(await channelsMod.requestReadOverWs("settings/permissions", { instanceId: "codex:local" }), null);
+    assert.equal(await channelsMod.requestReadOverWs("settings/instance-api", { instanceId: "codex:local" }), null);
+    assert.equal(secWs.sent.length, 0, "被次通道门禁跳过的动作不得发出无意义的 WS 帧");
+    const allowedSecRpc = channelsMod.requestReadOverWs("workspace/files", { threadId: "t1", path: "" });
+    assert.equal(secWs.sent.length, 1, "放行的 workspace/files 应走次通道 WS");
+    const sentSecFrame = JSON.parse(secWs.sent[0]);
+    secWs.onmessage({ data: JSON.stringify({ method: "remote/rpcResult", id: sentSecFrame.id, status: 200, body: { ok: true, files: [] } }) });
+    assert.equal((await allowedSecRpc).status, 200);
+    secStream.close();
+
+    // requestRoutingVersion=1 时次通道禁止带斜杠动作（如 workspace/files）
+    sockets.length = 0;
+    channelsMod.applyChannelConfiguration({
+      serverId: "66666666-6666-6666-6666-666666666666",
+      token: "e".repeat(64),
+      origins: ["http://127.0.0.1:45223", "https://secondary.shares.zrok.io"],
+      expiresAtMs: Date.now() + 60_000,
+      requestRoutingVersion: 1,
+      channelRequestVersion: 2,
+      measurements: [
+        { origin: "http://127.0.0.1:45223", status: "ready", milliseconds: 400 },
+        { origin: "https://secondary.shares.zrok.io", status: "ready", milliseconds: 30 },
+      ],
+    });
+    const v1Stream = channelsMod.createChannelEventStream();
+    streams.push(v1Stream);
+    await Promise.resolve();
+    const v1Ws = sockets[0];
+    v1Ws.readyState = 1;
+    v1Ws.onopen();
+    v1Ws.onmessage({
+      data: JSON.stringify({ method: "remote/streamReady", channelEpoch: "66666666-6666-6666-6666-666666666666", cursor: 0, events: [] }),
+    });
+    assert.equal(await channelsMod.requestReadOverWs("workspace/files", { threadId: "t1", path: "" }), null);
+    v1Stream.close();
+  } finally {
+    for (const s of streams) s?.close?.();
+    channelsMod.clearRemoteChannels();
+    globalThis.WebSocket = origWs;
+    globalThis.document = origDoc;
+    globalThis.location = origLoc;
+    Object.defineProperty(globalThis, "navigator", { value: origNav, configurable: true });
+  }
+});
+
+test("[LP-0796] sw.js 预缓存资源排序 rank() 确保 /styles/ 优先于 JS 与其他资源并保持确定性顺序", async () => {
+  // 对应旧源码：assets/harness/sw.js:507-517（现位于 assets/harness/sw.js:487-499）
+  const { createHash } = await import("node:crypto");
+  const sha256Hex = bytes => createHash("sha256").update(bytes).digest("hex");
+  const rawEntries = [
+    { path: "/misc/other.svg", contentType: "image/svg+xml", body: "<svg/>" },
+    { path: "/features/appearance/theme.js", contentType: "application/javascript; charset=utf-8", body: "// theme" },
+    { path: "/styles/features.css", contentType: "text/css; charset=utf-8", body: "/* features */" },
+    { path: "/app.js", contentType: "application/javascript; charset=utf-8", body: "// app" },
+    { path: "/styles/tokens.css", contentType: "text/css; charset=utf-8", body: "/* tokens */" },
+    { path: "/style.css", contentType: "text/css; charset=utf-8", body: "/* style */" },
+    { path: "/themes/elver.json", contentType: "application/json; charset=utf-8", body: "{}" },
+    { path: "/", contentType: "text/html; charset=utf-8", body: "<!doctype html>" },
+    { path: "/platform.js", contentType: "application/javascript; charset=utf-8", body: "// platform" },
+    { path: "/core/action-guards.js", contentType: "application/javascript; charset=utf-8", body: "// guards" },
+    { path: "/styles/layout.css", contentType: "text/css; charset=utf-8", body: "/* layout */" },
+    { path: "/app/workspace-islands.js", contentType: "application/javascript; charset=utf-8", body: "// deferred island" },
+    { path: "/vendor/mermaid.esm.js", contentType: "application/javascript; charset=utf-8", body: "// deferred mermaid" },
+  ];
+  const fileMap = new Map();
+  const manifestFiles = [...rawEntries]
+    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+    .map(entry => {
+      const bytes = new TextEncoder().encode(entry.body);
+      const record = { path: entry.path, contentType: entry.contentType, size: bytes.byteLength, sha256: sha256Hex(bytes) };
+      fileMap.set(entry.path, { ...record, bytes });
+      return record;
+    });
+
+  // 按 sw.js::manifestVersion 规则计算有效摘要，驱动真实 install 事件端到端排序验证
+  const versionParts = [];
+  const pushU64 = n => {
+    const buf = new Uint8Array(8);
+    new DataView(buf.buffer).setBigUint64(0, BigInt(n), false);
+    versionParts.push(buf);
+  };
+  const pushStr = s => {
+    const b = new TextEncoder().encode(s);
+    pushU64(b.byteLength);
+    versionParts.push(b);
+  };
+  for (const file of manifestFiles) {
+    pushStr(file.path);
+    pushStr(file.contentType);
+    pushU64(file.size);
+    pushStr(file.sha256);
+  }
+  const version = sha256Hex(Buffer.concat(versionParts));
+  const manifest = { schemaVersion: 1, minShellVersion: 1, version, files: manifestFiles };
+
+  const runInstall = async () => {
+    const listeners = new Map();
+    const cacheStorage = new Map();
+    const fetchedPaths = [];
+    const openCache = name => {
+      if (!cacheStorage.has(name)) cacheStorage.set(name, new Map());
+      const store = cacheStorage.get(name);
+      return {
+        async match(key) {
+          const resp = store.get(typeof key === "string" ? key : key.url);
+          return resp ? resp.clone() : undefined;
+        },
+        async put(key, resp) {
+          store.set(typeof key === "string" ? key : key.url, resp.clone());
+        },
+        async delete(key) {
+          return store.delete(typeof key === "string" ? key : key.url);
+        },
+      };
+    };
+    const swGlobals = {
+      self: {
+        location: new URL(`https://elves.test/sw.js?resources=${version}`),
+        clients: { matchAll: async () => [], claim: async () => {} },
+        skipWaiting: async () => {},
+        addEventListener(type, fn) {
+          listeners.set(type, fn);
+        },
+      },
+      caches: {
+        open: async name => openCache(name),
+        keys: async () => [...cacheStorage.keys()],
+        delete: async name => cacheStorage.delete(name),
+      },
+      fetch: async input => {
+        const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        const path = new URL(rawUrl, "https://elves.test").pathname;
+        if (path === "/app-resources.json") {
+          const resp = new Response(JSON.stringify(manifest), {
+            status: 200,
+            headers: { "Content-Type": "application/json; charset=utf-8" },
+          });
+          Object.defineProperty(resp, "url", { value: "https://elves.test/app-resources.json" });
+          return resp;
+        }
+        fetchedPaths.push(path);
+        const item = fileMap.get(path);
+        const resp = new Response(item.bytes, {
+          status: 200,
+          headers: { "Content-Type": item.contentType, "Content-Length": String(item.size) },
+        });
+        Object.defineProperty(resp, "url", { value: `https://elves.test${path}` });
+        return resp;
+      },
+    };
+    await withHarnessMocks(
+      {},
+      async loader => {
+        await loader.importModule("assets/harness/sw.js");
+        let installPromise = null;
+        listeners.get("install")({
+          waitUntil(promise) {
+            installPromise = promise;
+          },
+        });
+        await installPromise;
+      },
+      { assetRoot: REPO_ROOT, globals: swGlobals },
+    );
+    return fetchedPaths;
+  };
+
+  // 两次独立安装验证确定性排序：/styles/* 紧跟 /style.css（早于 /platform.js、/app.js 与核心模块目录），延迟资源排除
+  const firstOrder = await runInstall();
+  const secondOrder = await runInstall();
+  const expectedOrder = [
+    "/",
+    "/style.css",
+    "/styles/features.css",
+    "/styles/layout.css",
+    "/styles/tokens.css",
+    "/platform.js",
+    "/app.js",
+    "/core/action-guards.js",
+    "/features/appearance/theme.js",
+    "/themes/elver.json",
+    "/misc/other.svg",
+  ];
+  assert.deepEqual(firstOrder, expectedOrder);
+  assert.deepEqual(secondOrder, expectedOrder, "多次安装必须保持确定性排序");
+  assert.equal(firstOrder.includes("/app/workspace-islands.js"), false, "/app/* 延迟资源不得进入必需预缓存");
+  assert.equal(firstOrder.includes("/vendor/mermaid.esm.js"), false, "deferredResourcePaths 不得进入必需预缓存");
+});
+
+test("[LP-0397] cache-recovery.js 前端交互：waitForVersion 状态流转、30s 超时中止、MessageChannel warmup 与 #recovery-retry 重试节流", async () => {
+  // 对应旧源码：assets/harness/cache-recovery.js:137-248（C10-0033~0038）
+  const { sha256Hex } = await import("../assets/harness/sha256.js");
+  const encodeU64 = value => {
+    const out = new Uint8Array(8);
+    new DataView(out.buffer).setBigUint64(0, BigInt(value));
+    return out;
+  };
+  const rootBytes = new TextEncoder().encode("<!doctype html>");
+  const manifestFiles = [{ path: "/", contentType: "text/html; charset=utf-8", size: rootBytes.byteLength, sha256: await sha256Hex(rootBytes) }];
+  const digestChunks = [];
+  for (const item of manifestFiles) {
+    for (const part of [item.path, item.contentType]) {
+      const encoded = new TextEncoder().encode(part);
+      digestChunks.push(encodeU64(encoded.byteLength), encoded);
+    }
+    digestChunks.push(encodeU64(item.size));
+    const shaEncoded = new TextEncoder().encode(item.sha256);
+    digestChunks.push(encodeU64(shaEncoded.byteLength), shaEncoded);
+  }
+  const version = await sha256Hex(Buffer.concat(digestChunks));
+  const manifest = { schemaVersion: 1, minShellVersion: 1, version, files: manifestFiles };
+  const origin = "https://demo.shares.zrok.io";
+  const swUrl = `${origin}/sw.js?resources=${encodeURIComponent(version)}`;
+
+  const makeTarget = (extra = {}) => {
+    const map = new Map();
+    return Object.assign(extra, {
+      listeners: map,
+      addEventListener(type, fn) {
+        if (!map.has(type)) map.set(type, new Set());
+        map.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        map.get(type)?.delete(fn);
+      },
+      emit(type, evt = {}) {
+        for (const fn of [...(map.get(type) ?? [])]) fn(evt);
+      },
+    });
+  };
+  const nativeSetTimeout = globalThis.setTimeout;
+  const flush = async (n = 3) => {
+    for (let i = 0; i < n; i += 1) {
+      await new Promise(resolve => nativeSetTimeout(resolve, 2));
+    }
+  };
+
+  async function runRecoveryScenario({ isSecure = true, onRegister, fetchManifest }, run) {
+    const els = {
+      "recovery-status": { textContent: "" },
+      "recovery-next-step": { textContent: "" },
+      "recovery-retry": makeTarget({ disabled: false }),
+      "recovery-return": { hidden: true },
+      "recovery-address": { textContent: "" },
+    };
+    const cookies = [];
+    const docStub = {
+      getElementById: id => els[id] ?? null,
+      set cookie(v) {
+        cookies.push(String(v));
+      },
+      get cookie() {
+        return cookies.at(-1) ?? "";
+      },
+    };
+    const timers = new Map();
+    let nextTimerId = 1;
+    let nowMs = 1_700_000_000_000;
+    const origDateNow = Date.now;
+    const channels = [];
+    class FakeMessageChannel {
+      constructor() {
+        this.port1 = {
+          onmessage: null,
+          closed: false,
+          close() {
+            this.closed = true;
+          },
+        };
+        this.port2 = {
+          closed: false,
+          close() {
+            this.closed = true;
+          },
+        };
+        channels.push(this);
+      }
+    }
+    const winStub = makeTarget();
+    let manifestCalls = 0;
+    let registerCalls = 0;
+    const globals = {
+      window: winStub,
+      document: docStub,
+      location: { origin, protocol: "https:", hostname: "demo.shares.zrok.io" },
+      isSecureContext: isSecure,
+      navigator: {
+        serviceWorker: {
+          register: async (scriptPath, opts) => {
+            registerCalls += 1;
+            return onRegister(scriptPath, opts, registerCalls);
+          },
+        },
+      },
+      MessageChannel: FakeMessageChannel,
+      setTimeout: (fn, delay) => {
+        const id = nextTimerId++;
+        timers.set(id, { fn, delay });
+        return id;
+      },
+      clearTimeout: id => {
+        timers.delete(id);
+      },
+      fetch: async input => {
+        manifestCalls += 1;
+        if (fetchManifest) return fetchManifest(input, manifestCalls);
+        const resp = new Response(JSON.stringify(manifest), {
+          status: 200,
+          headers: { "Content-Type": "application/json; charset=utf-8" },
+        });
+        Object.defineProperty(resp, "url", { value: `${origin}/app-resources.json` });
+        return resp;
+      },
+    };
+    Date.now = () => nowMs;
+    try {
+      await withHarnessMocks(
+        {},
+        async loader => {
+          await loader.importModule("assets/harness/cache-recovery.js");
+          await flush();
+          await run({
+            els,
+            cookies,
+            channels,
+            timers,
+            getManifestCalls: () => manifestCalls,
+            getRegisterCalls: () => registerCalls,
+            advanceNow: ms => {
+              nowMs += ms;
+            },
+            fireTimers: (minDelay = 0) => {
+              for (const [id, entry] of [...timers.entries()]) {
+                if (entry.delay >= minDelay) {
+                  timers.delete(id);
+                  entry.fn();
+                }
+              }
+            },
+            clickRetry: async () => {
+              els["recovery-retry"].emit("click");
+              await flush();
+            },
+          });
+        },
+        { assetRoot: REPO_ROOT, globals },
+      );
+    } finally {
+      Date.now = origDateNow;
+    }
+  }
+
+  // 1) waitForVersion：installing -> updatefound/statechange -> redundant 报安装失败；waiting(installed) 提示关闭旧页
+  {
+    let reg;
+    await runRecoveryScenario(
+      {
+        onRegister: () => {
+          reg = makeTarget({ installing: makeTarget({ scriptURL: swUrl, state: "installing" }), waiting: null, active: null });
+          return reg;
+        },
+      },
+      async s => {
+        assert.equal(s.els["recovery-address"].textContent, `${origin}/`);
+        assert.ok(
+          s.cookies.some(c => c.includes("zrok_interstitial=1")),
+          "zrok HTTPS 恢复页须自动设置 zrok_interstitial Cookie",
+        );
+        assert.equal(reg.listeners.get("updatefound")?.size, 1, "waitForVersion 须监听 registration updatefound");
+        assert.equal(reg.installing.listeners.get("statechange")?.size, 1, "waitForVersion 须监听 worker statechange");
+        // 1a) redundant 触发安装失败并清理全部订阅
+        reg.installing.state = "redundant";
+        reg.installing.emit("statechange", { target: reg.installing });
+        await flush();
+        assert.equal(s.els["recovery-status"].textContent, "网页资源安装失败，请稍后重新检查");
+        assert.equal(reg.listeners.get("updatefound")?.size ?? 0, 0, "失败后须解除 updatefound 监听");
+        assert.equal(reg.installing.listeners.get("statechange")?.size ?? 0, 0, "失败后须解除 statechange 监听");
+        // 1b) 超过 10s 后点击重试，waiting installed 返回 waiting 提示关闭旧页面
+        s.advanceNow(10_000);
+        await s.clickRetry();
+        const waitingWorker = reg.installing;
+        reg.waiting = waitingWorker;
+        reg.installing = null;
+        waitingWorker.state = "installed";
+        waitingWorker.emit("statechange", { target: waitingWorker });
+        await flush();
+        assert.equal(s.els["recovery-status"].textContent, "新版网页资源已准备好。");
+        assert.match(s.els["recovery-next-step"].textContent, /关闭此网站的所有旧页面/);
+        assert.equal(s.els["recovery-return"].hidden, true);
+      },
+    );
+  }
+
+  // 2) waitForVersion 30s 超时中止（signal abort）并解除监听
+  {
+    let reg;
+    await runRecoveryScenario(
+      {
+        onRegister: () => {
+          reg = makeTarget({ installing: makeTarget({ scriptURL: swUrl, state: "installing" }), waiting: null, active: null });
+          return reg;
+        },
+      },
+      async s => {
+        assert.equal(s.els["recovery-retry"].disabled, true, "恢复进行中应禁用重试按钮");
+        // 并发点击重试在 busy=true 期间必须被拦截
+        await s.clickRetry();
+        assert.equal(s.getManifestCalls(), 1, "busy 期间点击 #recovery-retry 不得重入 recover");
+        s.fireTimers(30_000);
+        await flush();
+        assert.match(s.els["recovery-status"].textContent, /超过30秒/);
+        assert.equal(s.els["recovery-retry"].disabled, false);
+        assert.equal(reg.listeners.get("updatefound")?.size ?? 0, 0, "超时中止后必须清理 updatefound 监听");
+        assert.equal(reg.installing.listeners.get("statechange")?.size ?? 0, 0, "超时中止后必须清理 statechange 监听");
+      },
+    );
+  }
+
+  // 3) MessageChannel warmup：忽略无关/错版本消息、30s 超时关闭端口、失败展示原因、成功后展示返回链接，以及 #recovery-retry 10s 节流与节流后重跑
+  {
+    const posted = [];
+    const activeWorker = makeTarget({
+      scriptURL: swUrl,
+      state: "activated",
+      postMessage(msg, transfer) {
+        posted.push({ msg, transfer });
+      },
+    });
+    await runRecoveryScenario(
+      {
+        onRegister: () => makeTarget({ installing: null, waiting: null, active: activeWorker }),
+      },
+      async s => {
+        assert.equal(posted.length, 1);
+        assert.deepEqual(posted[0].msg, { type: "elves-cache-warmup", version });
+        // 3a) 无关类型和错版本消息不得提前结束 warmup
+        const ch1 = s.channels[0];
+        ch1.port1.onmessage({ data: { type: "other", version, ok: true } });
+        ch1.port1.onmessage({ data: { type: "elves-cache-warmup-result", version: "0".repeat(64), ok: true } });
+        await flush();
+        assert.equal(s.els["recovery-return"].hidden, true);
+        // 3b) warmup 30s 超时中止并关闭 MessageChannel 双端口
+        s.fireTimers(30_000);
+        await flush();
+        assert.match(s.els["recovery-status"].textContent, /校验网页资源超过30秒/);
+        assert.equal(ch1.port1.closed, true, "warmup 超时必须关闭 port1");
+        assert.equal(ch1.port2.closed, true, "warmup 超时必须关闭 port2");
+
+        // 3c) 10s 内点击 #recovery-retry 触发节流提示且不发新请求
+        s.advanceNow(5_000);
+        await s.clickRetry();
+        assert.equal(s.els["recovery-status"].textContent, "刚刚已检查，请稍候再试。");
+        assert.equal(s.getRegisterCalls(), 1, "10s 节流期内点击 #recovery-retry 不得重新执行 recover");
+
+        // 3d) 满 10s 后点击重试 -> warmup ok:false 展示失败消息
+        s.advanceNow(5_000);
+        await s.clickRetry();
+        assert.equal(s.getRegisterCalls(), 2);
+        const ch2 = s.channels[1];
+        ch2.port1.onmessage({ data: { type: "elves-cache-warmup-result", version, ok: false, message: "缺少必需脚本" } });
+        await flush();
+        assert.equal(s.els["recovery-status"].textContent, "缺少必需脚本");
+        assert.equal(s.els["recovery-return"].hidden, true);
+        assert.equal(ch2.port1.closed, true);
+
+        // 3e) 再次满 10s 点击重试 -> warmup ok:true 修复成功并显示返回链接
+        s.advanceNow(10_000);
+        await s.clickRetry();
+        const ch3 = s.channels[2];
+        ch3.port1.onmessage({ data: { type: "elves-cache-warmup-result", version, ok: true } });
+        await flush();
+        assert.equal(s.els["recovery-status"].textContent, "网页缓存已修复，可以重新打开远程会话。");
+        assert.equal(s.els["recovery-return"].hidden, false, "warmup 成功后须显示返回远程会话链接");
+        assert.equal(ch3.port1.closed, true);
+        assert.equal(ch3.port2.closed, true);
+      },
+    );
+  }
+
+  // 4) 非安全上下文提示需 HTTPS 或本机安全访问环境
+  {
+    await runRecoveryScenario({ isSecure: false, onRegister: () => makeTarget({}) }, async s => {
+      assert.equal(s.els["recovery-status"].textContent, "网页缓存恢复需要 HTTPS 或本机安全访问环境");
+      assert.equal(s.getManifestCalls(), 0);
+    });
+  }
 });

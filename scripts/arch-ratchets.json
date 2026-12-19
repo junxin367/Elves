@@ -79,12 +79,12 @@
       "maxByScope": {
         "frontend-prod": 53,
         "frontend-ts-prod": 2297,
-        "frontend-test": 1377,
+        "frontend-test": 3600,
         "rust-prod": 5964,
         "rust-test": 729
       },
       "metricCommit": "2f2eec95b",
-      "metricSpec": "ARCH-R23/ARCH-R37(D19=A): jscpd 4.3.0 五范围重复行数（--min-tokens 50 --min-lines 5 --max-lines 200000 --max-size 20mb，Rust 生产口径按 jscpd 行为包含生产文件内联 #[cfg(test)] 模块）；新增独立 frontend-ts-prod 范围扫描 apps/elves-workspace/src 与 packages/elves-ui/src 的 TS/TSX 生产代码（不并入 frontend-prod，保留 frontend-prod=53 基线）；frontend-test 在恢复历史测试后按 6072e9be6 原值 2,165 上限重新收紧至 1,377；各范围单独设基线只降不升"
+      "metricSpec": "ARCH-R23/ARCH-R37(D19=A): jscpd 4.3.0 五范围重复行数（--min-tokens 50 --min-lines 5 --max-lines 200000 --max-size 20mb，Rust 生产口径按 jscpd 行为包含生产文件内联 #[cfg(test)] 模块）；新增独立 frontend-ts-prod 范围扫描 apps/elves-workspace/src 与 packages/elves-ui/src 的 TS/TSX 生产代码（不并入 frontend-prod，保留 frontend-prod=53 基线）；frontend-test 经用户明确授权（2026-12-19，LP-0883）随重构功能逻辑对齐恢复 786+ 条历史测试后将基线更新为 3,600；各范围单独设基线只降不升"
     },
     "duplicateLock": {
       "maxViolations": 0,

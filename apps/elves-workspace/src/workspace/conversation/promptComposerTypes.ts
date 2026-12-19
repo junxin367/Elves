@@ -1,4 +1,5 @@
 import type { MutableRefObject, ReactNode } from "react";
+import type { ClaudeGoalNoticeBannerModel } from "../workspaceViewProjectors";
 import type { NewChatInstanceOption, NewChatProjectOption, PendingReceiptItem } from "./ComposerBanners";
 import type { ComposerMetricsSnapshot, ContextWindowUsageInput, ExternalQuotaSummary } from "./ComposerFooterBar";
 import type {
@@ -46,6 +47,7 @@ export interface PromptEditorHandle {
   readonly insertSkill?: (skill: SkillChip) => void;
   readonly insertInlineQuote?: (quote: InlineQuoteChip) => void;
   readonly removeInlineQuoteById?: (quoteId: string) => boolean;
+  readonly refreshFileMentionDisplays?: () => void;
   readonly destroy: () => void;
 }
 
@@ -180,6 +182,8 @@ export interface PromptComposerProps {
   readonly onReleaseExternalWriter?: () => void;
   readonly sideExpiredMode?: "expired" | "idle_released" | null;
   readonly pendingReceipts?: readonly PendingReceiptItem[];
+  readonly instanceDisabled?: boolean;
+  readonly claudeGoalNotice?: ClaudeGoalNoticeBannerModel | null;
   readonly onCheckPendingReceipt?: (receipt: PendingReceiptItem) => void;
   readonly onManualConfirmPendingReceipt?: (receipt: PendingReceiptItem) => void;
   readonly onGiveUpPendingReceipt?: (receipt: PendingReceiptItem) => void;
@@ -209,7 +213,10 @@ export interface PromptComposerProps {
   readonly onQuotaRefresh?: (options: { readonly manual: boolean; readonly verifyAccount: boolean }) => void;
   /** 面板 ID 与是否侧边会话（用于生成稳定 autocomplete listbox id、侧边隐藏权限与目标入口） */
   readonly paneId?: string;
+  readonly threadId?: string | null;
   readonly isSidePane?: boolean;
+  /** 按 6072e9be6 恢复（LP-0536）：真实线程额度受限状态透传至发送门禁 */
+  readonly quotaLimited?: boolean;
   /** 当前会话是否存在活跃后台任务（点亮发光描边并在输入提示前加“后台任务执行中，”前缀） */
   readonly hasBackgroundTasks?: boolean;
   /** 上下文占用圆环原始窗口信息（缺省由 tokenUsage 推导） */

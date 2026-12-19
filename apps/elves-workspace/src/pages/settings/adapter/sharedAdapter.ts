@@ -157,10 +157,14 @@ export function buildSharedSettingsPatch(base: SharedWorkspaceSettings, next: Sh
 
 function normalizeModelCatalog(response: unknown): InstanceModelsReadResult {
   const root = asRecord(response);
+  // 按 6072e9be6 恢复（LP-0687）：旧位置 assets/harness/features/settings/conversation-naming.js:316；
+  // 命名模型目录返回非数组 data 或存在 model 非字符串的条目时必须报错，不得静默回退为空数组误报无可用模型。
+  if (!Array.isArray(root.data) || root.data.some(item => !item || typeof item !== "object" || typeof (item as Record<string, unknown>).model !== "string")) {
+    throw new Error("命名模型目录返回无效。");
+  }
   const catalogComplete = root.catalogComplete !== false;
-  const rawList = Array.isArray(root.data) ? root.data : [];
   const data: InstanceModelCatalogItem[] = [];
-  for (const item of rawList) {
+  for (const item of root.data) {
     const rec = asRecord(item);
     const model = typeof rec.model === "string" ? rec.model.trim() : "";
     if (!model) continue;

@@ -575,7 +575,7 @@ test("Skills 设置页全链路 UI：双页悬停预读去重与中止隔离、r
   assert.equal(afterSkillImportFail.cbEnabled, true, "Skill 导入失败后复选框必须解除禁用");
   assert.equal(afterSkillImportFail.btnEnabled, true, "Skill 导入失败后导入按钮必须解除禁用");
   await sharedBrowser.cdp.eval(`(() => {
-    const btn = [...document.querySelectorAll('[role="dialog"] button')].find(b => (b.textContent || "").trim() === "取消");
+    const btn = [...document.querySelectorAll('[role="dialog"] button')].find(b => (b.textContent || "").trim() === "关闭");
     btn.click();
   })()`);
   await sharedBrowser.waitFor("!document.querySelector('[role=\"dialog\"]')");
@@ -902,4 +902,711 @@ test("Skills 行级更多菜单、toggleBatch、静默成功策略、异常通�
 
   const allToasts = await sharedBrowser.cdp.eval("window.__SETTINGS_TEST__.getToasts()");
   assert.ok(allToasts.length >= 7 && allToasts.every(t => t.variant === "danger"), "Skills 设置页弹出的通知必须全部为异常通知");
+});
+
+const authControllerMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/authController.ts");
+const { createAuthController } = authControllerMod;
+const { createReceiptStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/receiptStore.ts");
+const { createThreadLiveStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/threadLiveStore.ts");
+
+async function mountWorkspaceLoginInBrowser(browser, { android = false, apiHandlerSource }) {
+  await browser.reset();
+  await browser.cdp.eval(`(async () => {
+    // 清理共享浏览器标签页前序 401/登出残留的 sessionStorage（如 elves-auth-required），确保独立登录与恢复场景隔离启动。
+    sessionStorage.clear();
+    const preExisting = new Set([...document.querySelectorAll("[data-toast-id]")].map(el => (el.getAttribute("data-toast-id") || "") + "|" + (el.textContent || "").trim()));
+    const apiHandler = (${apiHandlerSource});
+    const requests = [];
+    const platformMessages = [];
+    const recordedToasts = [];
+    const captureToasts = () => {
+      for (const el of document.querySelectorAll("[data-toast-id]")) {
+        const text = (el.textContent || "").trim();
+        const variant = el.getAttribute("data-variant") || "";
+        const id = el.getAttribute("data-toast-id") || "";
+        if (!text || preExisting.has(id + "|" + text)) continue;
+        if (!recordedToasts.some(t => t.id === id && t.text === text)) recordedToasts.push({ id, variant, text });
+      }
+    };
+    new MutationObserver(captureToasts).observe(document.body, { childList: true, subtree: true, characterData: true });
+    window.__LOGIN_TEST__ = {
+      requests,
+      platformMessages,
+      pendingResolvers: {},
+      getToasts: () => {
+        captureToasts();
+        return recordedToasts.slice();
+      },
+    };
+    await window.__ISLAND__.mount("workspace-root", {
+      hostDeps: {
+        hostApi: async (path, body, _method, signal) => {
+          requests.push({ path, body: body ? structuredClone(body) : null });
+          return apiHandler(path, body, signal);
+        },
+        platform: {
+          isElvesClient: () => false,
+          isAndroidContainer: () => ${Boolean(android)},
+          postPlatformMessage: event => platformMessages.push(event),
+        },
+      },
+    });
+  })()`);
+}
+
+// LP-0672（旧位置 assets/harness/features/session/login.js:186,191-226；旧用例 01-navigation-settings.case.mjs）
+test("[LP-0672] 远程登录页副标题与显示/隐藏密钥按钮切换后保留原光标选区", async () => {
+  await mountWorkspaceLoginInBrowser(sharedBrowser, {
+    apiHandlerSource: `async path => {
+      if (path === "/api/session") throw Object.assign(new Error("未授权"), { code: 401 });
+      if (path === "/api/login-status") return { loginLocked: false };
+      return { ok: true };
+    }`,
+  });
+  await sharedBrowser.waitFor("Boolean(document.getElementById('elves-access-key'))");
+
+  const subtitle = await sharedBrowser.cdp.eval(`document.querySelector('header p')?.textContent?.trim() || ""`);
+  assert.equal(subtitle, "输入访问密钥，继续使用你的 Codex 会话。", "登录页副标题必须与 6072e9be6 login.js:186 一致");
+
+  await sharedBrowser.cdp.eval(`(() => {
+    const input = document.getElementById("elves-access-key");
+    window.__ISLAND__.setReactInputValue(input, "abcdefgh123456");
+    input.focus();
+    input.setSelectionRange(2, 6);
+  })()`);
+  await sharedBrowser.waitFor(`!document.querySelector('button[aria-label="显示密钥"]')?.disabled`);
+  await sharedBrowser.cdp.eval(`document.querySelector('button[aria-label="显示密钥"]').click()`);
+  await sharedBrowser.waitFor(`document.getElementById("elves-access-key")?.type === "text"`);
+  const afterShow = await sharedBrowser.cdp.eval(`(() => {
+    const input = document.getElementById("elves-access-key");
+    const btn = document.querySelector('button[aria-controls="elves-access-key"]');
+    return {
+      type: input.type,
+      focused: document.activeElement === input,
+      start: input.selectionStart,
+      end: input.selectionEnd,
+      ariaLabel: btn?.getAttribute("aria-label"),
+      title: btn?.getAttribute("title"),
+    };
+  })()`);
+  assert.equal(afterShow.type, "text");
+  assert.equal(afterShow.focused, true, "切换显示密钥后输入框应保持聚焦");
+  assert.equal(afterShow.start, 2, "切换为明文后 selectionStart 必须保留原值 2");
+  assert.equal(afterShow.end, 6, "切换为明文后 selectionEnd 必须保留原值 6");
+  assert.equal(afterShow.ariaLabel, "隐藏密钥");
+  assert.equal(afterShow.title, "隐藏密钥");
+
+  await sharedBrowser.cdp.eval(`(() => {
+    const input = document.getElementById("elves-access-key");
+    input.setSelectionRange(3, 8);
+    document.querySelector('button[aria-label="隐藏密钥"]').click();
+  })()`);
+  await sharedBrowser.waitFor(`document.getElementById("elves-access-key")?.type === "password"`);
+  const afterHide = await sharedBrowser.cdp.eval(`(() => {
+    const input = document.getElementById("elves-access-key");
+    const btn = document.querySelector('button[aria-controls="elves-access-key"]');
+    return {
+      start: input.selectionStart,
+      end: input.selectionEnd,
+      ariaLabel: btn?.getAttribute("aria-label"),
+      title: btn?.getAttribute("title"),
+    };
+  })()`);
+  assert.equal(afterHide.start, 3, "切回密文后 selectionStart 必须保留原值 3");
+  assert.equal(afterHide.end, 8, "切回密文后 selectionEnd 必须保留原值 8");
+  assert.equal(afterHide.ariaLabel, "显示密钥");
+  assert.equal(afterHide.title, "显示密钥");
+});
+
+// LP-0673（旧位置 assets/harness/features/session/login.js:246-248,305-463；旧用例 01-navigation-settings.case.mjs / cross-device-recovery-audit.test.mjs）
+test("[LP-0673] 粘贴原位替换、#pair-status 分阶段状态、已验证但会话读取失败停留表单与 pagehide/pageshow 轮询", async () => {
+  // 1) authController：/api/connect 成功但 /api/session 失败时保持 unauthenticated + authenticated=true + statusMessage，再次提交跳过 /api/connect
+  let connectCalls = 0;
+  let sessionCalls = 0;
+  const auth = createAuthController({
+    receiptStore: createReceiptStore(),
+    threadLiveStore: createThreadLiveStore(),
+    transport: {
+      isElvesClient: () => false,
+      requestJson: async path => {
+        if (path === "/api/connect") {
+          connectCalls += 1;
+          return { ok: true };
+        }
+        if (path === "/api/session") {
+          sessionCalls += 1;
+          if (sessionCalls === 1) throw Object.assign(new Error("会话加载失败"), { code: 503 });
+          return { device: { id: "remote-1", createdAtMs: 100 }, capabilities: {} };
+        }
+        return { ok: true };
+      },
+    },
+  });
+  const phases = [];
+  auth.subscribe(st => phases.push({ phase: st.phase, authenticated: st.authenticated, statusMessage: st.statusMessage, errorMessage: st.errorMessage }));
+  await assert.rejects(() => auth.loginWithAccessKey("valid-access-key-123"), /会话加载失败/);
+  assert.equal(connectCalls, 1);
+  assert.equal(auth.getState().authenticated, true, "/api/connect 成功后 authenticated 必须保持 true");
+  assert.equal(auth.getState().phase, "unauthenticated", "/api/connect 成功但 /api/session 失败须停留在登录表单，不得跳转 connection_error");
+  assert.equal(auth.getState().statusMessage, "密钥已验证，可重新加载，无需再次输入。", "须展示已验证可重载状态文案");
+  assert.ok(
+    phases.some(p => p.statusMessage === "正在验证访问密钥…"),
+    "提交期间应先展示「正在验证访问密钥…」",
+  );
+  assert.ok(
+    phases.some(p => p.statusMessage === "密钥已验证，正在加载会话…"),
+    "验证通过后应展示「密钥已验证，正在加载会话…」",
+  );
+
+  await auth.loginWithAccessKey("");
+  assert.equal(connectCalls, 1, "已验证后重新加载会话必须跳过 /api/connect");
+  assert.equal(auth.getState().phase, "connected");
+  auth.dispose();
+
+  // 2) 真实浏览器：粘贴原位替换、空粘贴/多行粘贴、#pair-status、/api/login-status 首次检查与 pagehide/pageshow
+  await mountWorkspaceLoginInBrowser(sharedBrowser, {
+    apiHandlerSource: `async (path, body) => {
+      const s = window.__LOGIN_TEST__;
+      s.statusCalls = (s.statusCalls || 0) + (path === "/api/login-status" ? 1 : 0);
+      if (path === "/api/session") {
+        if (s.sessionGate) return new Promise((resolve, reject) => { s.pendingResolvers.session = { resolve, reject }; });
+        throw Object.assign(new Error("未授权"), { code: 401 });
+      }
+      if (path === "/api/login-status") return { loginLocked: Boolean(s.mockLocked) };
+      if (path === "/api/connect") {
+        s.connectCount = (s.connectCount || 0) + 1;
+        return new Promise((resolve, reject) => { s.pendingResolvers.connect = { resolve, reject }; });
+      }
+      return { ok: true };
+    }`,
+  });
+  await sharedBrowser.waitFor("Boolean(document.getElementById('elves-access-key'))");
+  await sharedBrowser.waitFor("window.__LOGIN_TEST__.statusCalls >= 1");
+
+  // 粘贴选区原位替换 + 空粘贴阻止默认 + 多行报错
+  const pasteResult = await sharedBrowser.cdp.eval(`(() => {
+    const input = document.getElementById("elves-access-key");
+    window.__ISLAND__.setReactInputValue(input, "ab--efgh1234");
+    input.focus();
+    input.setSelectionRange(2, 4);
+    const makePaste = text => {
+      const ev = new Event("paste", { bubbles: true, cancelable: true });
+      Object.defineProperty(ev, "clipboardData", { value: { getData: () => text } });
+      input.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    };
+    const replacedPrevented = makePaste("CD");
+    return { replacedPrevented };
+  })()`);
+  assert.equal(pasteResult.replacedPrevented, true);
+  await sharedBrowser.waitFor(`document.getElementById("elves-access-key")?.value === "abCDefgh1234"`);
+  assert.equal(await sharedBrowser.cdp.eval(`document.getElementById("elves-access-key").value`), "abCDefgh1234", "粘贴必须按当前选区原位替换而非整框覆盖");
+
+  const blankAndMultiline = await sharedBrowser.cdp.eval(`(() => {
+    const input = document.getElementById("elves-access-key");
+    const blankEv = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(blankEv, "clipboardData", { value: { getData: () => "   " } });
+    input.dispatchEvent(blankEv);
+    const multiEv = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(multiEv, "clipboardData", { value: { getData: () => "line1\\nline2" } });
+    input.dispatchEvent(multiEv);
+    return { blankPrevented: blankEv.defaultPrevented, multiPrevented: multiEv.defaultPrevented };
+  })()`);
+  assert.equal(blankAndMultiline.blankPrevented, true, "空粘贴也须阻止默认行为");
+  assert.equal(blankAndMultiline.multiPrevented, true);
+  await sharedBrowser.waitFor(`(document.getElementById("elves-login-hint")?.textContent || "").includes("访问密钥错误，请重试。")`);
+
+  // 提交并核对 #pair-status 三阶段文案
+  await sharedBrowser.cdp.eval(`(() => {
+    const input = document.getElementById("elves-access-key");
+    window.__ISLAND__.setReactInputValue(input, "valid-key-123456");
+    window.__LOGIN_TEST__.sessionGate = true;
+    document.getElementById("elves-login-submit").click();
+  })()`);
+  await sharedBrowser.waitFor("Boolean(window.__LOGIN_TEST__.pendingResolvers.connect)");
+  assert.equal(await sharedBrowser.cdp.eval(`document.getElementById("pair-status")?.textContent?.trim()`), "正在验证访问密钥…");
+
+  await sharedBrowser.cdp.eval(`window.__LOGIN_TEST__.pendingResolvers.connect.resolve({ ok: true })`);
+  await sharedBrowser.waitFor("Boolean(window.__LOGIN_TEST__.pendingResolvers.session)");
+  assert.equal(await sharedBrowser.cdp.eval(`document.getElementById("pair-status")?.textContent?.trim()`), "密钥已验证，正在加载会话…");
+  assert.equal(await sharedBrowser.cdp.eval(`document.getElementById("elves-access-key")?.value`), "", "/api/connect 成功后须立即清空输入框");
+
+  await sharedBrowser.cdp.eval(`window.__LOGIN_TEST__.pendingResolvers.session.reject(Object.assign(new Error("会话暂不可用"), { code: 503 }))`);
+  await sharedBrowser.waitFor(`document.getElementById("pair-status")?.textContent?.includes("无需再次输入")`);
+  assert.equal(await sharedBrowser.cdp.eval(`document.getElementById("pair-status")?.textContent?.trim()`), "密钥已验证，可重新加载，无需再次输入。");
+  assert.equal(await sharedBrowser.cdp.eval(`document.getElementById("elves-login-submit")?.textContent?.trim()`), "重新加载会话");
+
+  // pagehide/pageshow 恢复检查（重新挂载未登录页并模拟锁定态切回前台）
+  await mountWorkspaceLoginInBrowser(sharedBrowser, {
+    apiHandlerSource: `async path => {
+      const s = window.__LOGIN_TEST__;
+      if (path === "/api/session") throw Object.assign(new Error("未授权"), { code: 401 });
+      if (path === "/api/login-status") {
+        s.statusCalls = (s.statusCalls || 0) + 1;
+        return { loginLocked: true };
+      }
+      return { ok: true };
+    }`,
+  });
+  await sharedBrowser.waitFor(`document.getElementById("elves-login-submit")?.textContent?.includes("登录已锁定")`);
+  const callsBeforePageShow = await sharedBrowser.cdp.eval("window.__LOGIN_TEST__.statusCalls");
+  await sharedBrowser.cdp.eval(`(() => {
+    window.dispatchEvent(new Event("pagehide"));
+    window.dispatchEvent(new Event("pageshow"));
+  })()`);
+  await sharedBrowser.waitFor(`window.__LOGIN_TEST__.statusCalls > ${callsBeforePageShow}`);
+});
+
+// LP-0674（旧位置 assets/harness/features/session/login.js:695-753；旧用例 08-reconnect-side-drafts.case.mjs / cross-device-recovery-audit.test.mjs）
+test("[LP-0674] 连接恢复页重试状态切换、401 跳登录页与断网离线退出容错及提示", async () => {
+  // 1) authController：allowOfflineFallback=true 时 /api/logout 失败仍完成本地清理并返回 revoked=false；默认在线登出失败仍抛错（保留 LP-0730）
+  const platformEvents = [];
+  const receiptStore = createReceiptStore();
+  const auth = createAuthController({
+    receiptStore,
+    threadLiveStore: createThreadLiveStore(),
+    transport: {
+      isElvesClient: () => false,
+      postPlatformMessage: ev => platformEvents.push(ev),
+      requestJson: async path => {
+        if (path === "/api/session") return { device: { id: "dev-offline", createdAtMs: 1 } };
+        if (path === "/api/logout") throw new TypeError("Failed to fetch");
+        return { ok: true };
+      },
+    },
+  });
+  await auth.connectSession();
+  await assert.rejects(() => auth.logout(), /Failed to fetch/, "在线登出默认失败时仍必须抛错（保留 LP-0730）");
+  const offlineRes = await auth.logout({ allowOfflineFallback: true });
+  assert.deepEqual(offlineRes, { revoked: false }, "断线恢复页离线退出失败时应返回 { revoked: false } 并继续本地退出");
+  assert.equal(auth.getState().phase, "unauthenticated");
+  assert.equal(auth.getState().authenticated, false);
+  assert.ok(platformEvents.includes("logged-out"), "离线退出也必须派发 logged-out 事件");
+  auth.dispose();
+
+  // 2) 真实浏览器：首屏断网进入连接恢复页 → 先测 Android 离线退出不弹提示，再测非 Android 端重试状态切换与离线退出提示
+  for (const android of [true, false]) {
+    await mountWorkspaceLoginInBrowser(sharedBrowser, {
+      android,
+      apiHandlerSource: `async path => {
+        const s = window.__LOGIN_TEST__;
+        if (path === "/api/session") {
+          s.sessionCalls = (s.sessionCalls || 0) + 1;
+          if (s.sessionCalls === 1) throw new TypeError("Failed to fetch");
+          return new Promise((resolve, reject) => { s.pendingResolvers.retry = { resolve, reject }; });
+        }
+        if (path === "/api/logout") throw new TypeError("Failed to fetch");
+        if (path === "/api/login-status") return { loginLocked: false };
+        return { ok: true };
+      }`,
+    });
+    await sharedBrowser.waitFor(`(document.body.textContent || "").includes("当前无法连接远程服务。")`);
+
+    if (!android) {
+      await sharedBrowser.cdp.eval(`(() => {
+        const btn = [...document.querySelectorAll("button")].find(b => (b.textContent || "").trim() === "重新连接");
+        btn.click();
+      })()`);
+      await sharedBrowser.waitFor("Boolean(window.__LOGIN_TEST__.pendingResolvers.retry)");
+      assert.equal(
+        await sharedBrowser.cdp.eval(`document.querySelector('p[role="status"]')?.textContent?.trim()`),
+        "正在连接远程服务…",
+        "连接恢复页点击重试期间状态行必须切为「正在连接远程服务…」",
+      );
+      await sharedBrowser.cdp.eval(`window.__LOGIN_TEST__.pendingResolvers.retry.reject(new TypeError("Still offline"))`);
+      await sharedBrowser.waitFor(`document.querySelector('p[role="status"]')?.textContent?.includes("设备授权仍保留")`);
+    }
+
+    await sharedBrowser.cdp.eval(`(() => {
+      const btn = [...document.querySelectorAll("button")].find(b => (b.textContent || "").trim() === "退出");
+      btn.click();
+    })()`);
+    await sharedBrowser.waitFor(
+      `Boolean([...document.querySelectorAll('[role="alertdialog"] button, [role="dialog"] button')].find(b => (b.textContent || "").trim() === "退出"))`,
+    );
+    await sharedBrowser.cdp.eval(`(() => {
+      const btn = [...document.querySelectorAll('[role="alertdialog"] button, [role="dialog"] button')].find(b => (b.textContent || "").trim() === "退出");
+      btn.click();
+    })()`);
+    await sharedBrowser.waitFor("Boolean(document.getElementById('elves-access-key'))");
+    assert.ok(await sharedBrowser.cdp.eval(`window.__LOGIN_TEST__.platformMessages.includes("logged-out")`));
+    if (!android) {
+      await sharedBrowser.waitFor(`window.__LOGIN_TEST__.getToasts().some(t => t.text.includes("已退出本地会话；设备授权可在电脑端撤销。"))`, 2000);
+    } else {
+      await new Promise(r => setTimeout(r, 60));
+    }
+    const hasOfflineNotice = await sharedBrowser.cdp.eval(
+      `window.__LOGIN_TEST__.getToasts().some(t => t.text.includes("已退出本地会话；设备授权可在电脑端撤销。"))`,
+    );
+    assert.equal(
+      hasOfflineNotice,
+      !android,
+      android ? "Android 端离线退出不弹撤销提示" : "非 Android 端离线退出失败须提示「已退出本地会话；设备授权可在电脑端撤销。」",
+    );
+  }
+});
+
+// LP-0210（旧位置 assets/harness/ui/tooltip.js:42-69,265-386,418-423；旧用例 10-workspace-metrics-prosemirror.case.mjs:1470,1649）
+test("[LP-0210] Tooltip 固定展开：滚动仍在可见区保留、滚出关闭、window.blur 不关闭、Esc 拦截传播与侧边悬停点定位", async () => {
+  await mountSettingsIslandInBrowser(sharedBrowser, {
+    initialPage: "skills",
+    apiHandlerSource: `async () => ({
+      ok: true,
+      snapshotSeq: 1,
+      desktopManagement: true,
+      remoteMasked: false,
+      readOnly: false,
+      instances: ${JSON.stringify(LOCAL_3)},
+      skills: [{ id: "root-cause", name: "Root Cause", description: "排查根因", enabled: { "codex:local": true } }],
+      discovered: [],
+    })`,
+  });
+  await sharedBrowser.waitFor(`Boolean(document.querySelector('[data-tooltip-pin-trigger]'))`);
+  await sharedBrowser.cdp.eval(`document.querySelector('[data-tooltip-pin-trigger]').click()`);
+  await sharedBrowser.waitFor(`Boolean(document.querySelector('[data-tooltip-pinned="true"]'))`);
+
+  // 1) window.blur 不关闭固定提示
+  await sharedBrowser.cdp.eval(`window.dispatchEvent(new Event("blur"))`);
+  await new Promise(r => setTimeout(r, 40));
+  assert.equal(
+    await sharedBrowser.cdp.eval(`Boolean(document.querySelector('[data-tooltip-pinned="true"]'))`),
+    true,
+    "固定展开的 pinOnClick 提示不得因 window.blur 关闭",
+  );
+
+  // 2) 触发器仍在可见区时滚动不关闭固定提示
+  await sharedBrowser.cdp.eval(`document.dispatchEvent(new Event("scroll"))`);
+  await new Promise(r => setTimeout(r, 40));
+  assert.equal(await sharedBrowser.cdp.eval(`Boolean(document.querySelector('[data-tooltip-pinned="true"]'))`), true, "触发器仍在可见区时滚动不得关闭固定提示");
+
+  // 3) 按 Escape 关闭并 preventDefault + stopPropagation（不冒泡到 document 冒泡监听）
+  const escCheck = await sharedBrowser.cdp.eval(`(() => {
+    let bubbleReceived = false;
+    const onBubble = () => { bubbleReceived = true; };
+    document.addEventListener("keydown", onBubble);
+    const ev = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    document.body.dispatchEvent(ev);
+    document.removeEventListener("keydown", onBubble);
+    return { defaultPrevented: ev.defaultPrevented, bubbleReceived };
+  })()`);
+  await sharedBrowser.waitFor(`!document.querySelector('[data-tooltip-pinned="true"]')`);
+  assert.equal(escCheck.defaultPrevented, true, "pinOnClick 按 Escape 必须调用 preventDefault()");
+  assert.equal(escCheck.bubbleReceived, false, "pinOnClick 按 Escape 必须调用 stopPropagation() 阻止穿透到侧边会话");
+
+  // 4) 再次固定后模拟触发器滚出视口再触发滚动，必须关闭且 aria-expanded="false"
+  await sharedBrowser.cdp.eval(`document.querySelector('[data-tooltip-pin-trigger]').click()`);
+  await sharedBrowser.waitFor(`Boolean(document.querySelector('[data-tooltip-pinned="true"]'))`);
+  await sharedBrowser.cdp.eval(`(() => {
+    const trigger = document.querySelector('[data-tooltip-pin-trigger]');
+    trigger.getBoundingClientRect = () => ({ top: -100, bottom: -76, left: 10, right: 34, width: 24, height: 24 });
+    document.dispatchEvent(new Event("scroll"));
+  })()`);
+  await sharedBrowser.waitFor(`!document.querySelector('[data-tooltip-pinned="true"]')`);
+  assert.equal(await sharedBrowser.cdp.eval(`document.querySelector('[data-tooltip-pin-trigger]')?.getAttribute("aria-expanded")`), "false");
+
+  // 5) 非统计侧边悬停（.conversation-pane--side）：鼠标在宽触发器右侧悬停，气泡必须按鼠标悬停点上方 6px 定位而非触发器几何中心
+  const hoverTarget = await sharedBrowser.cdp.eval(`(() => {
+    const host = document.getElementById("island-host");
+    host.classList.add("conversation-pane--side");
+    const desc = [...document.querySelectorAll('[data-testid="settings-section-skill"] tbody td div')].find(
+      d => (d.textContent || "").trim() === "排查根因",
+    );
+    const r = desc?.getBoundingClientRect();
+    return r ? { x: Math.round(r.right - 12), y: Math.round(r.top + r.height / 2), centerX: Math.round(r.left + r.width / 2), top: Math.round(r.top) } : null;
+  })()`);
+  assert.ok(hoverTarget, "应找到带悬停 Tooltip 的文本触发器");
+  await sharedBrowser.cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: hoverTarget.x, y: hoverTarget.y });
+  await sharedBrowser.waitFor(`Boolean(document.querySelector('[role="tooltip"]'))`, 2500);
+  const sideTipRect = await sharedBrowser.cdp.eval(`(() => {
+    const tip = document.querySelector('[role="tooltip"]');
+    const r = tip?.getBoundingClientRect();
+    return r ? { bottom: Math.round(r.bottom), centerX: Math.round(r.left + r.width / 2) } : null;
+  })()`);
+  assert.ok(sideTipRect, "侧边悬停 350ms 后应显示 Tooltip");
+  assert.ok(
+    Math.abs(sideTipRect.bottom - (hoverTarget.y - 6)) <= 3,
+    `非统计侧边悬停气泡底边应位于鼠标上方 6px（期望 ${hoverTarget.y - 6}，实际 ${sideTipRect.bottom}）`,
+  );
+  // 窗口失焦时普通悬停气泡应自动关闭
+  await sharedBrowser.cdp.eval(`window.dispatchEvent(new Event("blur"))`);
+  await sharedBrowser.waitFor(`!document.querySelector('[role="tooltip"]')`, 1000);
+  await sharedBrowser.cdp.eval(`document.getElementById("island-host")?.classList.remove("conversation-pane--side")`);
+});
+
+// LP-0689（旧位置 assets/harness/features/settings/extension-modals-common.js:213-244；旧用例 skills-settings.test.mjs）
+test("[LP-0689] SkillEditModal 校验失败聚焦首个非法输入框、错误区 scrollIntoView 与保存失败兜底文案", async () => {
+  await mountSettingsIslandInBrowser(sharedBrowser, {
+    initialPage: "skills",
+    apiHandlerSource: `async (_path, body) => {
+      if (body?.action === "upsert") throw new Error("保存失败测试");
+      return {
+        ok: true,
+        snapshotSeq: 1,
+        desktopManagement: true,
+        remoteMasked: false,
+        readOnly: false,
+        instances: ${JSON.stringify(LOCAL_3)},
+        skills: [],
+        discovered: [],
+      };
+    }`,
+  });
+  await sharedBrowser.waitFor(`Boolean([...document.querySelectorAll("button")].find(b => (b.textContent || "").trim() === "添加 Skill"))`);
+  await sharedBrowser.cdp.eval(`(() => {
+    window.__SCROLL_CALLS__ = [];
+    const orig = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = function(opts) {
+      window.__SCROLL_CALLS__.push({ role: this.getAttribute("role"), text: (this.textContent || "").trim(), opts });
+      return orig?.call(this, opts);
+    };
+    [...document.querySelectorAll("button")].find(b => (b.textContent || "").trim() === "添加 Skill").click();
+  })()`);
+  await sharedBrowser.waitFor(`Boolean(document.querySelector('[role="dialog"] input[aria-label="Skill 目录标识"]'))`);
+
+  // 先把焦点移到取消按钮，点击「添加 Skill」触发校验失败，应自动聚焦首个 [aria-invalid="true"]（目录标识输入框）
+  await sharedBrowser.cdp.eval(`(() => {
+    const cancelBtn = [...document.querySelectorAll('[role="dialog"] button')].find(b => (b.textContent || "").trim() === "取消");
+    cancelBtn.focus();
+    const saveBtn = [...document.querySelectorAll('[role="dialog"] button')].find(b => (b.textContent || "").trim() === "添加 Skill");
+    saveBtn.click();
+  })()`);
+  await sharedBrowser.waitFor(`Boolean(document.querySelector('[role="dialog"] [aria-invalid="true"]'))`);
+  await new Promise(r => setTimeout(r, 30));
+  assert.equal(
+    await sharedBrowser.cdp.eval(`document.activeElement?.getAttribute("aria-label")`),
+    "Skill 目录标识",
+    "校验失败必须自动聚焦首个 [aria-invalid='true'] 输入框",
+  );
+
+  // 填好目录标识与正文，等 React 状态提交后再提交触发空 message 后端报错：验证兜底文案与 scrollIntoView
+  await sharedBrowser.cdp.eval(`(() => {
+    window.__SCROLL_CALLS__.length = 0;
+    const idInput = document.querySelector('[role="dialog"] input[aria-label="Skill 目录标识"]');
+    const bodyTa = document.querySelector('[role="dialog"] textarea[aria-label="SKILL.md 正文内容"]');
+    window.__ISLAND__.setReactInputValue(idInput, "demo-skill");
+    window.__ISLAND__.setReactInputValue(bodyTa, "# Demo");
+  })()`);
+  await sharedBrowser.waitFor(
+    `document.querySelector('[role="dialog"] input[aria-label="Skill 目录标识"]')?.value === "demo-skill" && document.querySelector('[role="dialog"] textarea[aria-label="SKILL.md 正文内容"]')?.value === "# Demo"`,
+  );
+  await sharedBrowser.cdp.eval(`(() => {
+    const saveBtn = [...document.querySelectorAll('[role="dialog"] button')].find(b => (b.textContent || "").trim() === "添加 Skill");
+    saveBtn.click();
+  })()`);
+  await sharedBrowser.waitFor(`(document.querySelector('[role="dialog"] [role="alert"]')?.textContent || "").includes("保存失败测试")`);
+  const submitErr = await sharedBrowser.cdp.eval(`(() => ({
+    text: (document.querySelector('[role="dialog"] [role="alert"]')?.textContent || "").trim(),
+    scrolled: window.__SCROLL_CALLS__.some(c => c.text.includes("保存失败测试")),
+  }))()`);
+  assert.equal(submitErr.text, "保存失败测试");
+  assert.equal(submitErr.scrolled, true, "提交错误挂载后必须调用 scrollIntoView({ block: 'nearest' })");
+  const { readFileSync } = await import("node:fs");
+  const skillsModalsSrc = readFileSync("apps/elves-workspace/src/pages/settings/extensions/SkillsModals.tsx", "utf8");
+  assert.match(skillsModalsSrc, /保存失败，请核对后重试/, "SkillEditModal 保存失败兜底文案必须为「保存失败，请核对后重试」");
+});
+
+// LP-0690（旧位置 assets/harness/features/settings/extension-modals-common.js:300-348,421-434；旧用例 extension-settings-shared.test.mjs）
+test("[LP-0690] SkillImportModal 关闭/0选中按钮文案与 MCP/Skills 详情复制失败检查布尔返回值", async () => {
+  // 拦截 window.__ISLAND__.mount 捕获 runtimeBridge 以控制 copyText 返回值
+  await sharedBrowser.reset();
+  await sharedBrowser.cdp.eval(`(() => {
+    const origMount = window.__ISLAND__.mount.bind(window.__ISLAND__);
+    window.__ISLAND__.mount = async (id, props, hostClass) => {
+      if (props?.runtimeBridge) window.__CAPTURED_BRIDGE__ = props.runtimeBridge;
+      return origMount(id, props, hostClass);
+    };
+  })()`);
+
+  await mountSettingsIslandInBrowser(sharedBrowser, {
+    initialPage: "skills",
+    apiHandlerSource: `async (path, body) => {
+      if (path === "/api/settings/skills" && body?.action === "detail") {
+        return { ok: true, id: "root-cause", name: "Root Cause", skillMd: "---\\nname: Root Cause\\n---\\n# Body" };
+      }
+      if (path === "/api/settings/mcp" && body?.action === "preview") {
+        return { ok: true, id: "ctx", previews: { codexToml: "[mcp_servers.ctx]" } };
+      }
+      if (path === "/api/settings/mcp") {
+        return {
+          ok: true, snapshotSeq: 1, desktopManagement: true, remoteMasked: false, readOnly: false,
+          instances: ${JSON.stringify(LOCAL_3)},
+          servers: [{ id: "ctx", transport: "stdio", command: "npx", enabled: { "codex:local": true } }],
+          discovered: [],
+        };
+      }
+      return {
+        ok: true, snapshotSeq: 1, desktopManagement: true, remoteMasked: false, readOnly: false,
+        instances: ${JSON.stringify(LOCAL_3)},
+        skills: [{ id: "root-cause", name: "Root Cause", enabled: { "codex:local": true } }],
+        discovered: [{ id: "imp-1", name: "imp-1", sources: ["codex:local"], sourceInstanceId: "codex:local" }],
+      };
+    }`,
+  });
+  await sharedBrowser.waitFor(`Boolean(document.querySelector('button[aria-label="Root Cause 更多操作"]'))`);
+
+  // 1) SkillImportModal：关闭按钮为「关闭」，0 选中主按钮为「导入所选」
+  await sharedBrowser.cdp.eval(`[...document.querySelectorAll("button")].find(b => (b.textContent || "").trim() === "从实例导入").click()`);
+  await sharedBrowser.waitFor(`Boolean(document.querySelector('[role="dialog"] [role="checkbox"][aria-label="选择导入 imp-1"]'))`);
+  const importInitial = await sharedBrowser.cdp.eval(`(() => {
+    const btns = [...document.querySelectorAll('[role="dialog"] button')].map(b => (b.textContent || "").trim());
+    return { btns };
+  })()`);
+  assert.ok(importInitial.btns.includes("关闭"), `导入弹窗次按钮必须为「关闭」，实际=${JSON.stringify(importInitial.btns)}`);
+  await sharedBrowser.cdp.eval(`document.querySelector('[role="dialog"] [role="checkbox"][aria-label="选择导入 imp-1"]').click()`);
+  await sharedBrowser.waitFor(`[...document.querySelectorAll('[role="dialog"] button')].some(b => b.disabled && (b.textContent || "").includes("导入所选"))`);
+  const zeroBtnText = await sharedBrowser.cdp.eval(
+    `[...document.querySelectorAll('[role="dialog"] button')].find(b => (b.textContent || "").includes("导入所选"))?.textContent?.trim()`,
+  );
+  assert.equal(zeroBtnText, "导入所选", "0 选中时主按钮文案必须为「导入所选」（不带（0））");
+  await sharedBrowser.cdp.eval(`[...document.querySelectorAll('[role="dialog"] button')].find(b => (b.textContent || "").trim() === "关闭").click()`);
+  await sharedBrowser.waitFor(`!document.querySelector('[role="dialog"]')`);
+
+  // 2) Skill 详情弹窗：copyText 返回 false 时必须弹出危险提示，不得误报成功
+  await browserClickRowMenuAction(sharedBrowser, "Root Cause", "查看 SKILL.md 与文件");
+  await sharedBrowser.waitFor(
+    `!([...document.querySelectorAll('[role="dialog"] button')].find(b => (b.textContent || "").includes("复制 SKILL.md"))?.disabled)`,
+  );
+  await sharedBrowser.cdp.eval(`(() => {
+    window.__SETTINGS_TEST__.clearToasts();
+    window.__CAPTURED_BRIDGE__.hostActions.copyText = async () => false;
+    [...document.querySelectorAll('[role="dialog"] button')].find(b => (b.textContent || "").includes("复制 SKILL.md")).click();
+  })()`);
+  await sharedBrowser.waitFor(`window.__SETTINGS_TEST__.getToasts().length > 0`);
+  const skillCopyFail = await sharedBrowser.cdp.eval(`window.__SETTINGS_TEST__.getToasts()`);
+  assert.ok(
+    skillCopyFail.some(t => t.variant === "danger" && t.text.includes("复制失败，请手动选中复制")),
+    "Skills copyText 返回 false 必须弹错误提示",
+  );
+  assert.equal(
+    skillCopyFail.some(t => t.text.includes("已复制 SKILL.md 原文")),
+    false,
+    "Skills copyText 返回 false 不得误报成功提示",
+  );
+  await sharedBrowser.cdp.eval(`[...document.querySelectorAll('[role="dialog"] button')].find(b => (b.textContent || "").trim() === "关闭").click()`);
+  await sharedBrowser.waitFor(`!document.querySelector('[role="dialog"]')`);
+
+  // 3) MCP 原生配置预览弹窗：copyText 返回 false 时同样必须弹出危险提示
+  await sharedBrowser.cdp.eval(`document.querySelector('[data-testid="settings-nav-mcp"]').click()`);
+  await sharedBrowser.waitFor(`Boolean(document.querySelector('button[aria-label="ctx 更多操作"]'))`);
+  await browserClickRowMenuAction(sharedBrowser, "ctx", "查看原生配置映射");
+  await sharedBrowser.waitFor(`!([...document.querySelectorAll('[role="dialog"] button')].find(b => (b.textContent || "").includes("复制"))?.disabled)`);
+  await sharedBrowser.cdp.eval(`(() => {
+    window.__SETTINGS_TEST__.clearToasts();
+    window.__CAPTURED_BRIDGE__.hostActions.copyText = async () => false;
+    [...document.querySelectorAll('[role="dialog"] button')].find(b => (b.textContent || "").includes("复制")).click();
+  })()`);
+  await sharedBrowser.waitFor(`window.__SETTINGS_TEST__.getToasts().length > 0`);
+  const mcpCopyFail = await sharedBrowser.cdp.eval(`window.__SETTINGS_TEST__.getToasts()`);
+  assert.ok(
+    mcpCopyFail.some(t => t.variant === "danger" && t.text.includes("复制失败，请手动选中复制")),
+    "MCP copyText 返回 false 必须弹错误提示",
+  );
+  assert.equal(
+    mcpCopyFail.some(t => t.text.includes("已复制原生配置片段")),
+    false,
+    "MCP copyText 返回 false 不得误报成功提示",
+  );
+});
+
+// LP-0723（旧位置 assets/harness/features/settings/skills-modals.js:201-206,220-231）
+test("[LP-0723] SkillEditModal 正文辅助提示包含自动维护 YAML frontmatter 且直读实例可自由取消勾选", async () => {
+  await mountSettingsIslandInBrowser(sharedBrowser, {
+    initialPage: "skills",
+    apiHandlerSource: `async () => ({
+      ok: true, snapshotSeq: 1, desktopManagement: true, remoteMasked: false, readOnly: false,
+      instances: ${JSON.stringify(LOCAL_3.map(i => ({ ...i, readsAgentsSkills: i.backend !== "claude" })))},
+      skills: [], discovered: [],
+    })`,
+  });
+  await sharedBrowser.waitFor(`Boolean([...document.querySelectorAll("button")].find(b => (b.textContent || "").trim() === "添加 Skill"))`);
+  await sharedBrowser.cdp.eval(`[...document.querySelectorAll("button")].find(b => (b.textContent || "").trim() === "添加 Skill").click()`);
+  await sharedBrowser.waitFor(`Boolean(document.querySelector('[role="dialog"] textarea[aria-label="SKILL.md 正文内容"]'))`);
+  const dialogText = await sharedBrowser.cdp.eval(`document.querySelector('[role="dialog"]')?.textContent || ""`);
+  assert.ok(
+    dialogText.includes("支持 Markdown，保存时自动维护 YAML frontmatter"),
+    "SKILL.md 正文辅助提示必须包含「支持 Markdown，保存时自动维护 YAML frontmatter」",
+  );
+  // 取消勾选直读 Codex 实例
+  await sharedBrowser.cdp.eval(`document.querySelector('[role="dialog"] [role="checkbox"][aria-label*="Codex"]').click()`);
+  assert.equal(
+    await sharedBrowser.cdp.eval(`document.querySelector('[role="dialog"] [role="checkbox"][aria-label*="Codex"]')?.getAttribute("aria-checked")`),
+    "false",
+  );
+});
+
+// LP-0724（旧位置 assets/harness/features/settings/skills-settings.js:46-83）
+test("[LP-0724] Skills 页头规则说明 aria-label、只读导入/添加区分提示、冲突编辑提示与忙碌态 spinner 标签", async () => {
+  // 1) 正常态 + 忙碌态 + 冲突态
+  await mountSettingsIslandInBrowser(sharedBrowser, {
+    initialPage: "skills",
+    apiHandlerSource: `async (_path, body) => {
+      const s = window.__SETTINGS_TEST__;
+      if (body?.action === "toggle") {
+        if (s.conflictNext) throw Object.assign(new Error("目录已在外部变化"), { errorCode: "revisionConflict", conflictInstanceId: body.instanceId });
+        return new Promise(resolve => { s.pendingResolvers.toggle = () => resolve({ ok: true, snapshotSeq: 2, desktopManagement: true, remoteMasked: false, readOnly: false, instances: ${JSON.stringify(LOCAL_3)}, skills: [{ id: "root-cause", name: "Root Cause", enabled: { "codex:local": false } }], discovered: [{ id: "imp-1", name: "imp-1", sources: ["codex:local"] }] }); });
+      }
+      return {
+        ok: true, snapshotSeq: 1, desktopManagement: true, remoteMasked: false, readOnly: false,
+        instances: ${JSON.stringify(LOCAL_3)},
+        skills: [{ id: "root-cause", name: "Root Cause", enabled: { "codex:local": true } }],
+        discovered: [{ id: "imp-1", name: "imp-1", sources: ["codex:local"] }],
+      };
+    }`,
+  });
+  await sharedBrowser.waitFor(`Boolean(document.querySelector('[data-testid="settings-section-skill"] table'))`);
+
+  const headerLabels = await sharedBrowser.cdp.eval(`(() => {
+    const infoBtn = document.querySelector('[data-testid="settings-section-skill"] header button[aria-label*="规则说明"]');
+    const dot = document.querySelector('[data-testid="settings-section-skill"] header span[aria-label*="发现"]');
+    return { infoAria: infoBtn?.getAttribute("aria-label"), dotAria: dot?.getAttribute("aria-label") };
+  })()`);
+  assert.equal(headerLabels.infoAria, "Skills 统一管理规则说明");
+  assert.equal(headerLabels.dotAria, "发现 1 个未纳管或存在差异的 Skill");
+
+  // 触发挂起 toggle，校验忙碌态 spinner aria-label="正在更新开关状态"
+  await browserClickMatrixCheckbox(sharedBrowser, ["Codex", "关闭 Root Cause"]);
+  await sharedBrowser.waitFor("Boolean(window.__SETTINGS_TEST__.pendingResolvers.toggle)");
+  const spinnerAria = await sharedBrowser.cdp.eval(
+    `document.querySelector('[data-testid="settings-section-skill"] tbody svg[aria-label]')?.getAttribute("aria-label")`,
+  );
+  assert.equal(spinnerAria, "正在更新开关状态", "Skills 单元格忙碌态 spinner 必须使用 aria-label='正在更新开关状态'");
+  await sharedBrowser.cdp.eval(`window.__SETTINGS_TEST__.pendingResolvers.toggle()`);
+  await sharedBrowser.waitFor(`Boolean(document.querySelector('[role="checkbox"][aria-label*="Codex"][aria-label*="开启 Root Cause"]'))`);
+
+  // 触发目录冲突，校验编辑按钮 Tooltip 文案为「请先重新读取核对目录」
+  await sharedBrowser.cdp.eval(`window.__SETTINGS_TEST__.conflictNext = true`);
+  await browserClickMatrixCheckbox(sharedBrowser, ["Codex", "开启 Root Cause"]);
+  await sharedBrowser.waitFor(`document.querySelector('button[aria-label="编辑 Root Cause"]')?.disabled === true`);
+  const editCenter = await sharedBrowser.cdp.eval(`(() => {
+    const wrap = document.querySelector('button[aria-label="编辑 Root Cause"]')?.parentElement;
+    const r = wrap?.getBoundingClientRect();
+    return r ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } : null;
+  })()`);
+  assert.ok(editCenter, "应找到禁用态编辑按钮坐标");
+  await sharedBrowser.cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: editCenter.x, y: editCenter.y });
+  await sharedBrowser.waitFor(`(document.querySelector('[role="tooltip"]')?.textContent || "").includes("请先重新读取核对目录")`, 2500);
+  assert.equal(await sharedBrowser.cdp.eval(`(document.querySelector('[role="tooltip"]')?.textContent || "").trim()`), "请先重新读取核对目录");
+  await sharedBrowser.cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 1, y: 1 });
+
+  // 2) 只读态：导入/添加按钮分别提示「只读访问无法导入」/「只读访问无法添加」
+  await mountSettingsIslandInBrowser(sharedBrowser, {
+    initialPage: "skills",
+    readOnly: true,
+    apiHandlerSource: `async () => ({
+      ok: true, snapshotSeq: 1, desktopManagement: true, remoteMasked: false, readOnly: true,
+      instances: ${JSON.stringify(LOCAL_3)},
+      skills: [{ id: "root-cause", name: "Root Cause", enabled: { "codex:local": true } }],
+      discovered: [],
+    })`,
+  });
+  await sharedBrowser.waitFor(`Boolean(document.querySelector('[data-testid="settings-section-skill"] header'))`);
+  const roTitles = await sharedBrowser.cdp.eval(`(() => {
+    const btns = [...document.querySelectorAll('[data-testid="settings-section-skill"] header button')];
+    return {
+      importTitle: btns.find(b => (b.textContent || "").includes("从实例导入"))?.getAttribute("title"),
+      addTitle: btns.find(b => (b.textContent || "").includes("添加 Skill"))?.getAttribute("title"),
+    };
+  })()`);
+  assert.equal(roTitles.importTitle, "只读访问无法导入");
+  assert.equal(roTitles.addTitle, "只读访问无法添加");
 });

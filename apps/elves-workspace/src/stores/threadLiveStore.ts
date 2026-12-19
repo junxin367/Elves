@@ -7,11 +7,15 @@
 // - `protocol/core/pane-registry.ts`（isProtectedLiveThread）
 
 import { create, type StoreApi, type UseBoundStore } from "zustand";
+import { preserveBackgroundTaskSnapshot } from "../../../../assets/harness/background-tasks.js";
 import { isActiveStatusType, statusTypeOf } from "../../../../assets/harness/session-status.js";
+import { completedItem, legacySentDisplayTurn } from "../protocol/conversation/history-state";
 import { isLiveStoreActive, isVirtualSentTurn, selectPrunableLiveThreadKeys } from "../protocol/conversation/live-store";
 import { evaluateQueueSnapshot, reconcileThreadReadSnapshot, subscribeSessionStore } from "../protocol/conversation/session-model";
+import { mergeItemProjection } from "../protocol/conversation/transcript-events";
 import { WINDOW_MODES, createWindowedTranscriptController, reconcileLiveTailTurns } from "../protocol/conversation/windowed-transcript";
 import { isProtectedLiveThread } from "../protocol/core/pane-registry";
+import { claudeThreadId } from "../protocol/session/capabilities";
 
 export const DEFAULT_MAX_CACHED_THREADS = 4;
 
@@ -158,6 +162,11 @@ export interface ThreadLiveSlice {
   readonly turns: readonly ThreadTurnRecord[];
   /** 仅 Claude 会话维护会话级最新任务清单；Codex / Antigravity 按轮次保存在各自 turn.plan */
   readonly sessionPlan: readonly unknown[] | null;
+  // 按 6072e9be6 恢复（LP-0069）：旧位置 scripts/harness-ui-state/09-claude-codex-history-models.case.mjs:4893
+  readonly notifiedQueueEdits: readonly ThreadQueueEdit[];
+  // 按 6072e9be6 恢复（LP-0354）：旧位置 assets/harness/features/conversation/session-reader.js:2097-2102
+  readonly transcriptEvents: readonly Readonly<Record<string, unknown>>[];
+  readonly savedView: Readonly<{ readonly followMessages?: boolean; readonly scrollTop?: number; readonly anchor?: unknown }> | null;
   readonly queue: ThreadQueueState;
   readonly status: ThreadStatusValue;
   readonly externalWriter: boolean;
@@ -175,7 +184,60 @@ export interface ThreadLiveSlice {
   readonly metaRev: number;
   readonly queueRev: number;
   readonly statusRev: number;
+  // 按 6072e9be6 恢复（LP-0091）：记录最近一次历史加载错误与错误码（如 503 sessionStoreSyncing），供空态与顶部重试展示。
+  readonly historyError: string;
+  readonly historyErrorCode: string;
+  // 按 6072e9be6 恢复（LP-0300）：旧位置 assets/harness/features/conversation/session-reader.js:2158-2163；
+  // 切会话指纹失配或 stale 补拉期间置 true，锁定旧页分页请求以防跨页历史断层与游标冻结。
+  readonly transcriptChecking: boolean;
+  // 按 6072e9be6 恢复（LP-0307）：旧位置 assets/harness/features/conversation/live-store.js:235-293；
+  // 单调 touchEpoch 谱系与 touchRevision 细粒度水位追踪，避免同谱系对象替换导致假阳性倒插陈旧轮次。
+  readonly touchEpoch: number;
+  readonly touchRevision: number;
+  readonly touchedTurns: ReadonlySet<string>;
+  readonly touchedTurnSeq: ReadonlyMap<string, number>;
+  readonly touchedItems: ReadonlySet<string>;
+  readonly touchedItemSeq: ReadonlyMap<string, number>;
+  readonly touchedFields: ReadonlySet<string>;
+  readonly touchedFieldSeq: ReadonlyMap<string, number>;
+  readonly detachedTouchEpoch: number | null;
+  readonly detachedTouchRevision: number;
+  // 按 6072e9be6 恢复（LP-0199）：旧位置 assets/harness/features/conversation/session-reader.js:2367
+  readonly tokenUsageVersion: number;
   readonly revisions: ThreadLiveRevisions;
+}
+
+export interface AnchoredCompactionEntry {
+  readonly turnId: string;
+  readonly afterItemId?: string | null;
+  readonly item: ThreadTurnItem & { readonly beforeItemId?: string | null };
+}
+
+export interface AnchoredCompactionsResult {
+  readonly applied: boolean;
+  readonly startedEntries: readonly { readonly turnId: string; readonly item: ThreadTurnItem }[];
+}
+
+export interface PutLiveSnapshotInput {
+  readonly thread?: ThreadRecordLike | null;
+  readonly turns?: readonly ThreadTurnRecord[];
+  readonly sessionPlan?: readonly unknown[] | null;
+  readonly notifiedQueueEdits?: readonly ThreadQueueEdit[];
+  readonly transcriptEvents?: readonly Readonly<Record<string, unknown>>[];
+  readonly savedView?: Readonly<{ readonly followMessages?: boolean; readonly scrollTop?: number; readonly anchor?: unknown }> | null;
+  readonly syncState?: ThreadSyncState;
+  readonly olderCursor?: string | null;
+  readonly hasOlder?: boolean;
+  readonly hasNewer?: boolean;
+  readonly totalTurns?: number | null;
+  readonly updatedAt?: number;
+}
+
+export interface PutLiveSnapshotOptions {
+  readonly resetTouches?: boolean;
+  readonly touchTurns?: readonly string[];
+  readonly touchItems?: readonly string[];
+  readonly touchFields?: readonly string[];
 }
 
 export interface IngestTurnsPatchInput {
@@ -183,18 +245,30 @@ export interface IngestTurnsPatchInput {
   readonly mode?: "replace" | "upsert";
   readonly turns?: readonly ThreadTurnRecord[];
   readonly removeTurnIds?: readonly string[];
-  /** 权威轮次排序（如 Claude / AGY claudeOrder） */
+  /** 权威轮次排序（如 Claude / AGY claudeOrder 或 Codex 窗口顺序） */
   readonly order?: readonly string[];
+  /** 按 6072e9be6 恢复（LP-0591）：LIVE_TAIL 默认 true 按权威 order 收敛连续尾部并清理空洞前孤立旧轮；加载更早历史等场景可显式传 false */
+  readonly enforceContiguousTail?: boolean;
   /** 标记来自实时尾部流事件：当切片处于 detached 模式时不破坏历史阅读窗口，仅标记 hasNewer=true */
   readonly fromLiveTail?: boolean;
+  /** 按 6072e9be6 恢复（LP-0112）：纯元数据更新（如 claude/history/updated metadataOnly:true）在 detached 模式下绝不误置 hasNewer */
+  readonly metadataOnly?: boolean;
   /** 过滤前端 sent-display 虚拟承接轮（默认 false，宿主 live-store 投影时可置 true） */
   readonly stripVirtualTurns?: boolean;
   readonly compaction?: ThreadCompactionState | null;
   readonly sessionPlan?: readonly unknown[] | null;
+  readonly transcriptEvents?: readonly Readonly<Record<string, unknown>>[];
+  readonly savedView?: Readonly<{ readonly followMessages?: boolean; readonly scrollTop?: number; readonly anchor?: unknown }> | null;
   readonly olderCursor?: string | null;
   readonly hasOlder?: boolean;
   readonly hasNewer?: boolean;
   readonly totalTurns?: number | null;
+  readonly historyError?: string;
+  readonly historyErrorCode?: string;
+  readonly transcriptChecking?: boolean;
+  readonly touchTurns?: readonly string[];
+  readonly touchItems?: readonly string[];
+  readonly touchFields?: readonly string[];
   readonly syncState?: ThreadSyncState;
   readonly updatedAt?: number;
 }
@@ -203,6 +277,9 @@ export interface IngestThreadMetaInput extends Partial<ThreadRecordLike> {
   readonly compaction?: ThreadCompactionState | null;
   readonly syncState?: ThreadSyncState;
   readonly updatedAt?: number;
+  readonly bumpTokenUsageVersion?: boolean;
+  /** 按 6072e9be6 恢复（LP-0292）：透传给 reconcileThreadReadSnapshot 第 3 参数（runtimeChanged / notifiedStatus / notifiedPassiveTurnId 等） */
+  readonly reconcileOptions?: Readonly<Record<string, unknown>>;
 }
 
 export interface IngestQueueSnapshotInput {
@@ -253,8 +330,16 @@ export interface ThreadLiveStoreState {
   readonly ingestQueueSnapshot: (threadId: string, snapshot: IngestQueueSnapshotInput) => IngestQueueSnapshotResult;
   readonly ingestStatus: (threadId: string, input: ThreadStatusValue | IngestStatusInput) => boolean;
   readonly setWindowMode: (threadId: string, input: SetWindowModeInput) => boolean;
+  readonly setTranscriptChecking: (threadId: string, checking: boolean) => boolean;
+  readonly applyAnchoredCompactions: (threadId: string, entries: readonly AnchoredCompactionEntry[]) => AnchoredCompactionsResult;
+  readonly putLiveSnapshot: (threadId: string, snapshot: PutLiveSnapshotInput, options?: PutLiveSnapshotOptions) => ThreadLiveSlice | null;
   readonly touchThread: (threadId: string) => void;
   readonly markThreadStale: (threadId?: string | null) => number;
+  // 按 6072e9be6 恢复（LP-0296）：旧位置 assets/harness/features/conversation/live-store.js:180-220 & conversation-pane.test.mjs:1632
+  readonly acquireSessionLease: (threadId: string, leaseOwner: string) => number;
+  readonly releaseSessionLease: (threadId: string, leaseOwner: string, opts?: { readonly maxCached?: number }) => number;
+  readonly getSessionLeaseCount: (threadId: string) => number;
+  readonly hasSessionLease: (threadId: string) => boolean;
   readonly evictStaleThreads: (maxCached?: number, protectedThreadIds?: Iterable<string> | null) => readonly string[];
   readonly removeThread: (threadId: string) => boolean;
   readonly reset: () => void;
@@ -265,6 +350,7 @@ export type ThreadLiveStoreHook = UseBoundStore<StoreApi<ThreadLiveStoreState>>;
 const EMPTY_TURNS: readonly ThreadTurnRecord[] = Object.freeze([]);
 const EMPTY_QUEUE_MESSAGES: readonly ThreadQueueMessage[] = Object.freeze([]);
 const EMPTY_QUEUE_EDITS: readonly ThreadQueueEdit[] = Object.freeze([]);
+const EMPTY_TRANSCRIPT_EVENTS: readonly Readonly<Record<string, unknown>>[] = Object.freeze([]);
 const EMPTY_RETIRED_EPOCHS: readonly string[] = Object.freeze([]);
 
 export const EMPTY_THREAD_QUEUE: ThreadQueueState = Object.freeze({
@@ -357,6 +443,92 @@ function isIngestStatusObject(input: ThreadStatusValue | IngestStatusInput): inp
   );
 }
 
+let nextGlobalTouchEpoch = 1;
+
+interface TouchTrackerSnapshot {
+  readonly touchEpoch: number;
+  readonly touchRevision: number;
+  readonly touchedTurns: ReadonlySet<string>;
+  readonly touchedTurnSeq: ReadonlyMap<string, number>;
+  readonly touchedItems: ReadonlySet<string>;
+  readonly touchedItemSeq: ReadonlyMap<string, number>;
+  readonly touchedFields: ReadonlySet<string>;
+  readonly touchedFieldSeq: ReadonlyMap<string, number>;
+}
+
+function createInitialTouchTracker(): TouchTrackerSnapshot {
+  return {
+    touchEpoch: nextGlobalTouchEpoch++,
+    touchRevision: 0,
+    touchedTurns: new Set<string>(),
+    touchedTurnSeq: new Map<string, number>(),
+    touchedItems: new Set<string>(),
+    touchedItemSeq: new Map<string, number>(),
+    touchedFields: new Set<string>(),
+    touchedFieldSeq: new Map<string, number>(),
+  };
+}
+
+function advanceTouchTracker(
+  base: TouchTrackerSnapshot,
+  delta: {
+    readonly resetTouches?: boolean;
+    readonly touchTurns?: readonly string[];
+    readonly touchItems?: readonly string[];
+    readonly touchFields?: readonly string[];
+  },
+): TouchTrackerSnapshot {
+  const reset = delta.resetTouches === true;
+  const touchEpoch = reset ? nextGlobalTouchEpoch++ : Number.isInteger(base.touchEpoch) && base.touchEpoch > 0 ? base.touchEpoch : nextGlobalTouchEpoch++;
+  let touchRevision = reset ? 0 : Number.isFinite(base.touchRevision) ? base.touchRevision : 0;
+  const turnsDelta = (delta.touchTurns ?? []).filter((id): id is string => typeof id === "string" && id.length > 0);
+  const itemsDelta = (delta.touchItems ?? []).filter((id): id is string => typeof id === "string" && id.length > 0);
+  const fieldsDelta = (delta.touchFields ?? []).filter((id): id is string => typeof id === "string" && id.length > 0);
+  if (!reset && turnsDelta.length === 0 && itemsDelta.length === 0 && fieldsDelta.length === 0) {
+    return {
+      touchEpoch,
+      touchRevision,
+      touchedTurns: base.touchedTurns,
+      touchedTurnSeq: base.touchedTurnSeq,
+      touchedItems: base.touchedItems,
+      touchedItemSeq: base.touchedItemSeq,
+      touchedFields: base.touchedFields,
+      touchedFieldSeq: base.touchedFieldSeq,
+    };
+  }
+  const touchedTurns = reset ? new Set<string>() : new Set<string>(base.touchedTurns);
+  const touchedTurnSeq = reset ? new Map<string, number>() : new Map<string, number>(base.touchedTurnSeq);
+  const touchedItems = reset ? new Set<string>() : new Set<string>(base.touchedItems);
+  const touchedItemSeq = reset ? new Map<string, number>() : new Map<string, number>(base.touchedItemSeq);
+  const touchedFields = reset ? new Set<string>() : new Set<string>(base.touchedFields);
+  const touchedFieldSeq = reset ? new Map<string, number>() : new Map<string, number>(base.touchedFieldSeq);
+  for (const id of turnsDelta) {
+    touchRevision += 1;
+    touchedTurns.add(id);
+    touchedTurnSeq.set(id, touchRevision);
+  }
+  for (const key of itemsDelta) {
+    touchRevision += 1;
+    touchedItems.add(key);
+    touchedItemSeq.set(key, touchRevision);
+  }
+  for (const key of fieldsDelta) {
+    touchRevision += 1;
+    touchedFields.add(key);
+    touchedFieldSeq.set(key, touchRevision);
+  }
+  return {
+    touchEpoch,
+    touchRevision,
+    touchedTurns,
+    touchedTurnSeq,
+    touchedItems,
+    touchedItemSeq,
+    touchedFields,
+    touchedFieldSeq,
+  };
+}
+
 function createInitialThreadSlice(threadId: string, nowMs: number): ThreadLiveSlice {
   const revisions: ThreadLiveRevisions = Object.freeze({
     turnsRev: 0,
@@ -364,11 +536,15 @@ function createInitialThreadSlice(threadId: string, nowMs: number): ThreadLiveSl
     queueRev: 0,
     statusRev: 0,
   });
+  const tracker = createInitialTouchTracker();
   return {
     threadId,
     thread: null,
     turns: EMPTY_TURNS,
     sessionPlan: null,
+    notifiedQueueEdits: EMPTY_QUEUE_EDITS,
+    transcriptEvents: EMPTY_TRANSCRIPT_EVENTS,
+    savedView: null,
     queue: EMPTY_THREAD_QUEUE,
     status: null,
     externalWriter: false,
@@ -386,6 +562,13 @@ function createInitialThreadSlice(threadId: string, nowMs: number): ThreadLiveSl
     metaRev: 0,
     queueRev: 0,
     statusRev: 0,
+    historyError: "",
+    historyErrorCode: "",
+    transcriptChecking: false,
+    ...tracker,
+    detachedTouchEpoch: null,
+    detachedTouchRevision: 0,
+    tokenUsageVersion: 0,
     revisions,
   };
 }
@@ -394,17 +577,28 @@ function buildRevisions(turnsRev: number, metaRev: number, queueRev: number, sta
   return Object.freeze({ turnsRev, metaRev, queueRev, statusRev });
 }
 
+function isClaudeSessionPlanThread(threadId: string, thread: ThreadRecordLike | null | undefined): boolean {
+  // 按 6072e9be6 恢复（LP-0351）：旧位置 assets/harness/features/conversation/history-view.js:1311-1316,1356-1361
+  // 仅 Claude 会话（claude- 前缀或 backend === "claude"）维护会话级 sessionPlan；Antigravity / Codex 始终按轮次独立展示。
+  return thread?.backend === "claude" || Boolean(claudeThreadId(threadId)) || threadId.startsWith("claude-") || threadId.startsWith("claude:");
+}
+
 function applyTurnsPatchToList(
   currentTurns: readonly ThreadTurnRecord[],
   patch: IngestTurnsPatchInput,
+  defaultEnforceContiguousTail: boolean,
 ): { readonly nextTurns: readonly ThreadTurnRecord[]; readonly changed: boolean } {
   const mode = patch.mode ?? "upsert";
   const stripVirtual = patch.stripVirtualTurns === true;
+  const enforceContiguousTail = patch.enforceContiguousTail ?? defaultEnforceContiguousTail;
 
   const filterIncoming = (list: readonly ThreadTurnRecord[]): ThreadTurnRecord[] => {
     const out: ThreadTurnRecord[] = [];
     for (const turn of list) {
       if (!turn || typeof turn.id !== "string" || !turn.id) continue;
+      // 按 6072e9be6 恢复（LP-0234）：旧位置 assets/harness/features/conversation/history-view.js:1268,1343
+      // 升级/重启恢复旧缓存时自动剔除旧版补插的提问轮次，真实轮次与仍未同步的 remote-confirmed-turn:* 保留。
+      if (legacySentDisplayTurn(turn)) continue;
       if (stripVirtual && isVirtualConfirmedTurn(turn)) continue;
       out.push(turn);
     }
@@ -413,7 +607,7 @@ function applyTurnsPatchToList(
 
   if (mode === "replace") {
     const incoming = Array.isArray(patch.turns) ? filterIncoming(patch.turns) : [];
-    const ordered = reorderTurnsIfNeeded(incoming, patch.order);
+    const ordered = reorderTurnsIfNeeded(incoming, patch.order, enforceContiguousTail);
     if (ordered.length === currentTurns.length && ordered.every((turn, index) => Object.is(turn, currentTurns[index]))) {
       return { nextTurns: currentTurns, changed: false };
     }
@@ -460,7 +654,7 @@ function applyTurnsPatchToList(
 
   let assembled = orderedIds.map(id => byId.get(id)).filter((turn): turn is ThreadTurnRecord => turn !== undefined);
   if (Array.isArray(patch.order) && patch.order.length > 0) {
-    const reordered = reorderTurnsIfNeeded(assembled, patch.order);
+    const reordered = reorderTurnsIfNeeded(assembled, patch.order, enforceContiguousTail);
     if (reordered.length !== assembled.length || reordered.some((turn, idx) => !Object.is(turn, assembled[idx]))) {
       assembled = reordered;
       changed = true;
@@ -473,16 +667,17 @@ function applyTurnsPatchToList(
   return { nextTurns: assembled, changed: true };
 }
 
-function reorderTurnsIfNeeded(turns: ThreadTurnRecord[], order: readonly string[] | undefined): ThreadTurnRecord[] {
-  if (!Array.isArray(order) || order.length === 0 || turns.length <= 1) {
+function reorderTurnsIfNeeded(turns: ThreadTurnRecord[], order: readonly string[] | undefined, enforceContiguousTail = true): ThreadTurnRecord[] {
+  if (!Array.isArray(order) || order.length === 0 || turns.length === 0) {
     return turns;
   }
-  // 协议规则以旧模块为准：直接委托 `protocol/conversation/windowed-transcript.ts::reconcileLiveTailTurns` 按权威顺序重排。
+  // 按 6072e9be6 恢复（LP-0591）：旧位置 assets/harness/features/conversation/windowed-transcript.js:343-380
+  // LIVE_TAIL 下默认 enforceContiguousTail=true，按权威 order 重排并清理空洞前孤立旧轮次、保留末尾连续实时新轮。
   const turnsMap = new Map<string, ThreadTurnRecord>();
   for (const turn of turns) {
     turnsMap.set(turn.id, turn);
   }
-  reconcileLiveTailTurns([...order], turnsMap, { enforceContiguousTail: false });
+  reconcileLiveTailTurns([...order], turnsMap, { enforceContiguousTail });
   return [...turnsMap.values()];
 }
 
@@ -505,6 +700,8 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
   const now = options.now ?? (() => Date.now());
   // 独立 LRU 访问表与窗口控制器池置于 Zustand state 外，使访问序更新与窗口状态机推进只按需触发切片投影。
   const lruOrder = new Map<string, number>();
+  // 按 6072e9be6 恢复（LP-0296）：多面板共享同一会话的活跃租约引用计数，租约 > 0 保护 live-store 不被 LRU 淘汰。
+  const sessionLeases = new Map<string, Set<string>>();
   const windowControllers = new Map<string, ReturnType<typeof createWindowedTranscriptController>>();
   let accessSeq = 0;
 
@@ -538,33 +735,56 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
       const controller = getOrCreateWindowController(threadId);
 
       // 分离历史窗口保护：委托 `windowed-transcript.ts` 窗口控制器判定 DETACHED 态，
-      // 处于 detached 模式时来自实时尾部的流事件不得覆盖或污染当前阅读窗口，仅将 hasNewer 标为 true。
+      // 处于 detached 模式时来自实时尾部的流事件不得覆盖或污染当前阅读窗口，仅在非 metadataOnly 时将 hasNewer 标为 true。
+      const allowSessionPlan = isClaudeSessionPlanThread(threadId, base.thread);
       if (controller.isDetached() && patch.fromLiveTail === true) {
         const nextCompaction = patch.compaction !== undefined ? patch.compaction : base.compaction;
-        const nextSessionPlan = patch.sessionPlan !== undefined ? patch.sessionPlan : base.sessionPlan;
+        const nextSessionPlan = allowSessionPlan ? (patch.sessionPlan !== undefined ? patch.sessionPlan : base.sessionPlan) : null;
+        const nextHistoryError = patch.historyError !== undefined ? patch.historyError : base.historyError;
+        const nextHistoryErrorCode = patch.historyErrorCode !== undefined ? patch.historyErrorCode : base.historyErrorCode;
         const compactionChanged = !compactionEqual(base.compaction, nextCompaction);
         const sessionPlanChanged = !sessionPlanEqual(base.sessionPlan, nextSessionPlan);
         const totalTurnsChanged = patch.totalTurns !== undefined && patch.totalTurns !== base.totalTurns;
         const syncStateChanged = patch.syncState !== undefined && patch.syncState !== base.syncState;
-        const hasNewerChanged = base.hasNewer !== true;
+        const historyErrChanged = nextHistoryError !== base.historyError || nextHistoryErrorCode !== base.historyErrorCode;
+        // 按 6072e9be6 恢复（LP-0112）：旧位置 assets/harness/features/conversation/session-reader.js:2250-2280
+        // metadataOnly: true 绝不得误置 hasNewer。
+        const shouldMarkHasNewer = patch.metadataOnly !== true;
+        const hasNewerChanged = shouldMarkHasNewer && base.hasNewer !== true;
 
-        if (existing && !hasNewerChanged && !compactionChanged && !sessionPlanChanged && !totalTurnsChanged && !syncStateChanged) {
+        if (existing && !hasNewerChanged && !compactionChanged && !sessionPlanChanged && !totalTurnsChanged && !syncStateChanged && !historyErrChanged) {
           markLru(threadId);
           return false;
         }
 
-        controller.updateWindowMeta({
-          hasNewer: true,
-          ...(patch.totalTurns !== undefined ? { totalTurns: patch.totalTurns } : {}),
-        });
+        if (shouldMarkHasNewer || patch.totalTurns !== undefined) {
+          controller.updateWindowMeta({
+            ...(shouldMarkHasNewer ? { hasNewer: true } : {}),
+            ...(patch.totalTurns !== undefined ? { totalTurns: patch.totalTurns } : {}),
+          });
+        }
         const snap = controller.getSnapshot();
         const nextTurnsRev = base.turnsRev + 1;
+        const autoTouchTurns =
+          patch.touchTurns ??
+          (patch.metadataOnly !== true && Array.isArray(patch.turns)
+            ? patch.turns.map(t => t?.id).filter((id): id is string => typeof id === "string" && id.length > 0)
+            : []);
+        const nextTracker = advanceTouchTracker(base, {
+          touchTurns: autoTouchTurns,
+          touchItems: patch.touchItems,
+          touchFields: [...(patch.touchFields ?? []), ...(allowSessionPlan && patch.sessionPlan !== undefined && sessionPlanChanged ? ["$session:plan"] : [])],
+        });
         const nextSlice: ThreadLiveSlice = {
           ...base,
+          ...nextTracker,
           sessionPlan: nextSessionPlan,
           hasNewer: Boolean(snap.hasNewer),
           compaction: nextCompaction,
           totalTurns: patch.totalTurns !== undefined ? patch.totalTurns : base.totalTurns,
+          historyError: nextHistoryError,
+          historyErrorCode: nextHistoryErrorCode,
+          transcriptChecking: patch.transcriptChecking !== undefined ? patch.transcriptChecking : base.transcriptChecking,
           syncState: patch.syncState ?? base.syncState,
           updatedAt: typeof patch.updatedAt === "number" && Number.isFinite(patch.updatedAt) ? patch.updatedAt : now(),
           turnsRev: nextTurnsRev,
@@ -575,7 +795,7 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
         return true;
       }
 
-      const { nextTurns, changed: turnsChanged } = applyTurnsPatchToList(base.turns, patch);
+      const { nextTurns, changed: turnsChanged } = applyTurnsPatchToList(base.turns, patch, !controller.isDetached());
       // 窗口元数据更新委托 `protocol/conversation/windowed-transcript.ts::updateWindowMeta`
       const metaUpdate: Record<string, unknown> = {};
       if (patch.olderCursor !== undefined) metaUpdate.olderCursor = normalizeOptionalId(patch.olderCursor);
@@ -591,15 +811,27 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
       const nextHasNewer = Boolean(snap.hasNewer);
       const nextTotalTurns = patch.totalTurns !== undefined ? patch.totalTurns : base.totalTurns;
       const nextCompaction = patch.compaction !== undefined ? patch.compaction : base.compaction;
-      const nextSessionPlan = patch.sessionPlan !== undefined ? patch.sessionPlan : base.sessionPlan;
+      // 按 6072e9be6 恢复（LP-0351）：仅 Claude 会话保留 sessionPlan，Antigravity / Codex 忽略旧缓存或外部传入的 sessionPlan。
+      const nextSessionPlan = allowSessionPlan ? (patch.sessionPlan !== undefined ? patch.sessionPlan : base.sessionPlan) : null;
+      const nextHistoryError = patch.historyError !== undefined ? patch.historyError : base.historyError;
+      const nextHistoryErrorCode = patch.historyErrorCode !== undefined ? patch.historyErrorCode : base.historyErrorCode;
+      const nextTranscriptChecking = patch.transcriptChecking !== undefined ? patch.transcriptChecking : base.transcriptChecking;
       const nextSyncState = patch.syncState ?? base.syncState;
+
+      const nextTranscriptEvents = Array.isArray(patch.transcriptEvents) ? [...patch.transcriptEvents] : base.transcriptEvents;
+      const nextSavedView = patch.savedView !== undefined ? patch.savedView : base.savedView;
 
       const metaFieldChanged =
         nextOlderCursor !== base.olderCursor ||
         nextHasOlder !== base.hasOlder ||
         nextHasNewer !== base.hasNewer ||
         nextTotalTurns !== base.totalTurns ||
+        nextHistoryError !== base.historyError ||
+        nextHistoryErrorCode !== base.historyErrorCode ||
+        nextTranscriptChecking !== base.transcriptChecking ||
         nextSyncState !== base.syncState ||
+        Array.isArray(patch.transcriptEvents) ||
+        patch.savedView !== undefined ||
         !compactionEqual(base.compaction, nextCompaction) ||
         !sessionPlanEqual(base.sessionPlan, nextSessionPlan);
 
@@ -609,15 +841,36 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
       }
 
       const nextTurnsRev = base.turnsRev + 1;
+      const autoTouchTurns =
+        patch.touchTurns ??
+        (patch.fromLiveTail === true && patch.metadataOnly !== true && Array.isArray(patch.turns)
+          ? patch.turns.map(t => t?.id).filter((id): id is string => typeof id === "string" && id.length > 0)
+          : []);
+      const nextTracker = advanceTouchTracker(base, {
+        touchTurns: autoTouchTurns,
+        touchItems: patch.touchItems,
+        touchFields: [
+          ...(patch.touchFields ?? []),
+          ...(patch.fromLiveTail === true && allowSessionPlan && patch.sessionPlan !== undefined && !sessionPlanEqual(base.sessionPlan, nextSessionPlan)
+            ? ["$session:plan"]
+            : []),
+        ],
+      });
       const nextSlice: ThreadLiveSlice = {
         ...base,
+        ...nextTracker,
         turns: nextTurns,
         sessionPlan: nextSessionPlan,
+        transcriptEvents: nextTranscriptEvents,
+        savedView: nextSavedView,
         compaction: nextCompaction,
         olderCursor: nextOlderCursor,
         hasOlder: nextHasOlder,
         hasNewer: nextHasNewer,
         totalTurns: nextTotalTurns,
+        historyError: nextHistoryError,
+        historyErrorCode: nextHistoryErrorCode,
+        transcriptChecking: nextTranscriptChecking,
         syncState: nextSyncState,
         updatedAt: typeof patch.updatedAt === "number" && Number.isFinite(patch.updatedAt) ? patch.updatedAt : now(),
         // 严格只递增 turnsRev，保持 metaRev / queueRev / statusRev 与 thread / queue / status 引用不动
@@ -637,7 +890,14 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
       const existing = currentMap[threadId];
       const base = existing ?? createInitialThreadSlice(threadId, patch.updatedAt ?? now());
 
-      const { compaction: incomingCompaction, syncState: incomingSyncState, updatedAt: incomingUpdatedAt, ...rawThreadPatch } = patch;
+      const {
+        compaction: incomingCompaction,
+        syncState: incomingSyncState,
+        updatedAt: incomingUpdatedAt,
+        bumpTokenUsageVersion,
+        reconcileOptions,
+        ...rawThreadPatch
+      } = patch;
       const prevThread = base.thread;
       const candidateThread: Record<string, unknown> = {
         ...(prevThread ?? { id: threadId }),
@@ -657,17 +917,30 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
       candidateThread.id = threadId;
 
       // 用户要求：对齐线上效果，协议规则以旧模块为准；
-      // 单调保护（禁止旧 permissionRevision / scheduledMessageRevision 回退及保留 sessionMetrics）直接委托 `protocol/conversation/session-model.ts::reconcileThreadReadSnapshot`。
-      const reconciledThread = (prevThread ? reconcileThreadReadSnapshot(candidateThread, prevThread) : candidateThread) as Record<string, unknown>;
+      // 单调保护与被动唤醒防复活（LP-0292 按 6072e9be6 恢复：旧位置 assets/harness/features/conversation/session-reader.js:2041）
+      // 直接委托 `protocol/conversation/session-model.ts::reconcileThreadReadSnapshot` 并透传第 3 参数 reconcileOptions。
+      const reconciledThread = (
+        prevThread || reconcileOptions ? reconcileThreadReadSnapshot(candidateThread, prevThread, reconcileOptions) : candidateThread
+      ) as Record<string, unknown>;
+      // 按 6072e9be6 恢复（LP-0331）：旧位置 assets/harness/features/conversation/history.js:925 & background-tasks.js:119-125；
+      // 较慢的 HTTP 读取（runtimeChanged=true）不得覆盖当前同会话已收到的实时后台任务结束快照，也不得跨会话覆盖。
+      if (reconcileOptions?.runtimeChanged && prevThread) {
+        preserveBackgroundTaskSnapshot(reconciledThread, prevThread);
+      }
       const threadChanged = prevThread === null || !shallowRecordsEqual(prevThread as Record<string, unknown>, reconciledThread);
 
       const nextThread: ThreadRecordLike = threadChanged ? (reconciledThread as unknown as ThreadRecordLike) : (prevThread as ThreadRecordLike);
       const nextExternalWriter = typeof rawThreadPatch.externalWriter === "boolean" ? rawThreadPatch.externalWriter : base.externalWriter;
       const nextCompaction = incomingCompaction !== undefined ? incomingCompaction : base.compaction;
       const nextSyncState = incomingSyncState ?? base.syncState;
+      const nextTokenUsageVersion = bumpTokenUsageVersion === true ? base.tokenUsageVersion + 1 : base.tokenUsageVersion;
 
       const sliceFieldChanged =
-        threadChanged || nextExternalWriter !== base.externalWriter || !compactionEqual(base.compaction, nextCompaction) || nextSyncState !== base.syncState;
+        threadChanged ||
+        nextExternalWriter !== base.externalWriter ||
+        !compactionEqual(base.compaction, nextCompaction) ||
+        nextSyncState !== base.syncState ||
+        nextTokenUsageVersion !== base.tokenUsageVersion;
 
       if (existing && !sliceFieldChanged) {
         markLru(threadId);
@@ -684,6 +957,7 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
         updatedAt: typeof incomingUpdatedAt === "number" && Number.isFinite(incomingUpdatedAt) ? incomingUpdatedAt : now(),
         // 严格只递增 metaRev，保持 turns / queue / status 引用与 turnsRev / queueRev / statusRev 不变
         metaRev: nextMetaRev,
+        tokenUsageVersion: nextTokenUsageVersion,
         revisions: buildRevisions(base.turnsRev, nextMetaRev, base.queueRev, base.statusRev),
       };
       markLru(threadId);
@@ -772,9 +1046,12 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
         needsReload: false,
       };
       const nextQueueRev = base.queueRev + 1;
+      // 按 6072e9be6 恢复（LP-0069）：实时队列快照保留 notifiedQueueEdits 供迟到读取合并。
+      const nextNotifiedQueueEdits = Array.isArray(incomingEdits) ? [...incomingEdits] : base.notifiedQueueEdits;
       const nextSlice: ThreadLiveSlice = {
         ...base,
         queue: nextQueue,
+        notifiedQueueEdits: nextNotifiedQueueEdits,
         updatedAt: typeof snapshot.updatedAt === "number" && Number.isFinite(snapshot.updatedAt) ? snapshot.updatedAt : now(),
         // 严格只递增 queueRev，保持 turns / thread / status 引用与 turnsRev / metaRev / statusRev 不变
         queueRev: nextQueueRev,
@@ -885,6 +1162,12 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
         return false;
       }
 
+      // 按 6072e9be6 恢复（LP-0307）：旧位置 assets/harness/features/conversation/session-reader.js:2764-2770；
+      // 进入 DETACHED 历史窗口时强制锚定当前 touchEpoch 与 touchRevision 水位，防止回尾或跳定位误判历史 touchedTurns 倒插。
+      const enteringDetached = nextWindowMode === "detached" && base.windowMode !== "detached";
+      const nextDetachedTouchEpoch = enteringDetached ? base.touchEpoch : nextWindowMode === "live_tail" ? null : base.detachedTouchEpoch;
+      const nextDetachedTouchRevision = enteringDetached ? base.touchRevision : nextWindowMode === "live_tail" ? 0 : base.detachedTouchRevision;
+
       const nextTurnsRev = base.turnsRev + 1;
       const nextSlice: ThreadLiveSlice = {
         ...base,
@@ -895,6 +1178,8 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
         hasOlder: nextHasOlder,
         hasNewer: nextHasNewer,
         totalTurns: nextTotalTurns,
+        detachedTouchEpoch: nextDetachedTouchEpoch,
+        detachedTouchRevision: nextDetachedTouchRevision,
         updatedAt: typeof input.updatedAt === "number" && Number.isFinite(input.updatedAt) ? input.updatedAt : now(),
         // 窗口态归属轮次展示维度，仅递增 turnsRev，不牵动 meta / queue / status 引用
         turnsRev: nextTurnsRev,
@@ -903,6 +1188,139 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
       markLru(threadId);
       set({ byThreadId: { ...currentMap, [threadId]: nextSlice } });
       return true;
+    },
+
+    // 按 6072e9be6 恢复（LP-0300）：旧位置 assets/harness/features/conversation/session-reader.js:2158-2163
+    setTranscriptChecking: (rawThreadId, checking) => {
+      const threadId = normalizeOptionalId(rawThreadId);
+      if (!threadId) return false;
+      const currentMap = get().byThreadId;
+      const existing = currentMap[threadId];
+      const base = existing ?? createInitialThreadSlice(threadId, now());
+      const nextChecking = checking === true;
+      if (existing && base.transcriptChecking === nextChecking) return false;
+      const nextStatusRev = base.statusRev + 1;
+      const nextSlice: ThreadLiveSlice = {
+        ...base,
+        transcriptChecking: nextChecking,
+        statusRev: nextStatusRev,
+        revisions: buildRevisions(base.turnsRev, base.metaRev, base.queueRev, nextStatusRev),
+      };
+      markLru(threadId);
+      set({ byThreadId: { ...currentMap, [threadId]: nextSlice } });
+      return true;
+    },
+
+    // 按 6072e9be6 恢复（LP-0255）：旧位置 assets/harness/features/conversation/live-ingest.js:754-790
+    // 整批预检轮次与 afterItemId/beforeItemId 锚点，全部命中后原位合并去重并仅返回手动开始条目；缺轮次或缺锚点不改正文。
+    applyAnchoredCompactions: (rawThreadId, entries) => {
+      const threadId = normalizeOptionalId(rawThreadId);
+      if (!threadId || !Array.isArray(entries) || entries.length === 0) {
+        return { applied: false, startedEntries: [] };
+      }
+      const currentMap = get().byThreadId;
+      const existing = currentMap[threadId];
+      if (!existing || existing.turns.length === 0) {
+        return { applied: false, startedEntries: [] };
+      }
+      const turnById = new Map<string, ThreadTurnRecord>(existing.turns.map(t => [t.id, t]));
+      for (const entry of entries) {
+        if (!entry || typeof entry.turnId !== "string") return { applied: false, startedEntries: [] };
+        const { turnId, item, afterItemId } = entry;
+        const row = turnById.get(turnId);
+        const anchor = afterItemId || item?.beforeItemId;
+        if (!row || !Array.isArray(row.items) || item?.type !== "contextCompaction" || !item.id || (anchor && !row.items.some(i => i.id === anchor))) {
+          return { applied: false, startedEntries: [] };
+        }
+      }
+      const startedEntries: Array<{ readonly turnId: string; readonly item: ThreadTurnItem }> = [];
+      const touchedItems: string[] = [];
+      const updatedTurnById = new Map<string, ThreadTurnRecord>(turnById);
+      for (const { turnId, item, afterItemId } of entries) {
+        const turn = updatedTurnById.get(turnId)!;
+        const items = [...turn.items];
+        const idx = items.findIndex(v => v.id === item.id);
+        const previous = idx >= 0 ? items[idx] : undefined;
+        if (afterItemId && completedItem(previous)) continue;
+        if (idx >= 0) items.splice(idx, 1);
+        const at = afterItemId
+          ? items.findIndex(v => v.id === afterItemId) + 1
+          : item.beforeItemId
+            ? items.findIndex(v => v.id === item.beforeItemId)
+            : items.length;
+        items.splice(at, 0, mergeItemProjection(previous, item) as ThreadTurnItem);
+        updatedTurnById.set(turnId, { ...turn, items });
+        touchedItems.push(`${turnId}:${item.id}`);
+        if (afterItemId) startedEntries.push({ turnId, item });
+      }
+      const nextTurns = existing.turns.map(t => updatedTurnById.get(t.id) ?? t);
+      const nextTurnsRev = existing.turnsRev + 1;
+      const nextTracker = advanceTouchTracker(existing, { touchItems: touchedItems });
+      const nextSlice: ThreadLiveSlice = {
+        ...existing,
+        ...nextTracker,
+        turns: nextTurns,
+        updatedAt: now(),
+        turnsRev: nextTurnsRev,
+        revisions: buildRevisions(nextTurnsRev, existing.metaRev, existing.queueRev, existing.statusRev),
+      };
+      markLru(threadId);
+      set({ byThreadId: { ...currentMap, [threadId]: nextSlice } });
+      return { applied: true, startedEntries };
+    },
+
+    // 按 6072e9be6 恢复（LP-0307）：旧位置 assets/harness/features/conversation/live-store.js:255-293（putLiveThreadStore）
+    // 常规替换切片对象引用继承同一 touchEpoch / touchRevision 及既有 touched* 水位；仅 resetTouches: true 递增分配新谱系。
+    putLiveSnapshot: (rawThreadId, snapshot, options = {}) => {
+      const threadId = normalizeOptionalId(rawThreadId);
+      if (!threadId || !snapshot || typeof snapshot !== "object") return null;
+      const currentMap = get().byThreadId;
+      const existing = currentMap[threadId];
+      const nowMs = typeof snapshot.updatedAt === "number" && Number.isFinite(snapshot.updatedAt) ? snapshot.updatedAt : now();
+      const base = existing ?? createInitialThreadSlice(threadId, nowMs);
+      const nextThread = snapshot.thread !== undefined ? snapshot.thread : base.thread;
+      const nextTurns = Array.isArray(snapshot.turns) ? [...snapshot.turns] : base.turns;
+      const allowSessionPlan = isClaudeSessionPlanThread(threadId, nextThread);
+      const nextSessionPlan = allowSessionPlan ? (snapshot.sessionPlan !== undefined ? snapshot.sessionPlan : base.sessionPlan) : null;
+      const nextTracker = advanceTouchTracker(base, {
+        resetTouches: options.resetTouches === true,
+        touchTurns: options.touchTurns,
+        touchItems: options.touchItems,
+        touchFields: options.touchFields,
+      });
+      const nextOlderCursor = snapshot.olderCursor !== undefined ? normalizeOptionalId(snapshot.olderCursor) : base.olderCursor;
+      const nextHasOlder = typeof snapshot.hasOlder === "boolean" ? snapshot.hasOlder : base.hasOlder;
+      const nextHasNewer = typeof snapshot.hasNewer === "boolean" ? snapshot.hasNewer : base.hasNewer;
+      const nextTotalTurns = snapshot.totalTurns !== undefined ? snapshot.totalTurns : base.totalTurns;
+      // 按 6072e9be6 恢复（LP-0354）：putLiveSnapshot 须同步窗口控制器元数据，防止后续 ingestTurnsPatch 用空游标覆写 olderCursor。
+      getOrCreateWindowController(threadId).updateWindowMeta({
+        olderCursor: nextOlderCursor,
+        hasOlder: nextHasOlder,
+        hasNewer: nextHasNewer,
+        totalTurns: nextTotalTurns,
+      });
+      const nextTurnsRev = base.turnsRev + 1;
+      const nextSlice: ThreadLiveSlice = {
+        ...base,
+        ...nextTracker,
+        thread: nextThread,
+        turns: nextTurns,
+        sessionPlan: nextSessionPlan,
+        notifiedQueueEdits: Array.isArray(snapshot.notifiedQueueEdits) ? [...snapshot.notifiedQueueEdits] : base.notifiedQueueEdits,
+        transcriptEvents: Array.isArray(snapshot.transcriptEvents) ? [...snapshot.transcriptEvents] : base.transcriptEvents,
+        savedView: snapshot.savedView !== undefined ? snapshot.savedView : base.savedView,
+        syncState: snapshot.syncState ?? base.syncState,
+        olderCursor: nextOlderCursor,
+        hasOlder: nextHasOlder,
+        hasNewer: nextHasNewer,
+        totalTurns: nextTotalTurns,
+        updatedAt: nowMs,
+        turnsRev: nextTurnsRev,
+        revisions: buildRevisions(nextTurnsRev, base.metaRev, base.queueRev, base.statusRev),
+      };
+      markLru(threadId);
+      set({ byThreadId: { ...currentMap, [threadId]: nextSlice } });
+      return nextSlice;
     },
 
     touchThread: rawThreadId => {
@@ -951,6 +1369,49 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
       return count;
     },
 
+    acquireSessionLease: (rawThreadId, rawOwner) => {
+      const threadId = normalizeOptionalId(rawThreadId);
+      const owner = normalizeOptionalId(rawOwner);
+      if (!threadId || !owner) return 0;
+      let holders = sessionLeases.get(threadId);
+      if (!holders) {
+        holders = new Set<string>();
+        sessionLeases.set(threadId, holders);
+      }
+      holders.add(owner);
+      return holders.size;
+    },
+
+    releaseSessionLease: (rawThreadId, rawOwner, opts) => {
+      const threadId = normalizeOptionalId(rawThreadId);
+      const owner = normalizeOptionalId(rawOwner);
+      if (!threadId || !owner) return 0;
+      const holders = sessionLeases.get(threadId);
+      if (!holders) return 0;
+      holders.delete(owner);
+      const remaining = holders.size;
+      if (remaining === 0) {
+        sessionLeases.delete(threadId);
+        // 按 6072e9be6 恢复（LP-0296）：所有面板租约归零后立即驱动零租约 LRU 回收。
+        if (typeof opts?.maxCached === "number" && Number.isFinite(opts.maxCached)) {
+          get().evictStaleThreads(opts.maxCached);
+        }
+      }
+      return remaining;
+    },
+
+    getSessionLeaseCount: rawThreadId => {
+      const threadId = normalizeOptionalId(rawThreadId);
+      if (!threadId) return 0;
+      return sessionLeases.get(threadId)?.size ?? 0;
+    },
+
+    hasSessionLease: rawThreadId => {
+      const threadId = normalizeOptionalId(rawThreadId);
+      if (!threadId) return false;
+      return (sessionLeases.get(threadId)?.size ?? 0) > 0;
+    },
+
     evictStaleThreads: (maxCached = DEFAULT_MAX_CACHED_THREADS, protectedThreadIds = null) => {
       const limit = typeof maxCached === "number" && Number.isFinite(maxCached) ? Math.max(0, Math.floor(maxCached)) : DEFAULT_MAX_CACHED_THREADS;
       const protectedSet = new Set<string>();
@@ -997,7 +1458,7 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
       const evicted = selectPrunableLiveThreadKeys(
         orderedEntries,
         limit,
-        (_store: unknown, id: string) => protectedSet.has(id) || isProtectedLiveThread(id),
+        (_store: unknown, id: string) => protectedSet.has(id) || (sessionLeases.get(id)?.size ?? 0) > 0 || isProtectedLiveThread(id),
       ) as string[];
       if (evicted.length === 0) {
         return [];
@@ -1028,6 +1489,7 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
 
     reset: () => {
       lruOrder.clear();
+      sessionLeases.clear();
       windowControllers.clear();
       accessSeq = 0;
       if (Object.keys(get().byThreadId).length === 0) return;
@@ -1075,4 +1537,8 @@ export function selectThreadQueue(threadId: string | null | undefined) {
 
 export function selectThreadStatus(threadId: string | null | undefined) {
   return (state: ThreadLiveStoreState): ThreadStatusValue => (threadId ? (state.byThreadId[threadId]?.status ?? null) : null);
+}
+
+export function selectThreadTokenUsageVersion(threadId: string | null | undefined) {
+  return (state: ThreadLiveStoreState): number => (threadId ? (state.byThreadId[threadId]?.tokenUsageVersion ?? 0) : 0);
 }

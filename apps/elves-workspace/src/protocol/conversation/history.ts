@@ -32,8 +32,11 @@ import {
   cancelPendingTranscriptPersist,
   editingMessage,
   isLocalMessageEditInFlight,
+  isMessageEditApplied,
+  markMessageEditApplied,
   noteLocalEditReverted,
   setEditingMessage,
+  settleLocalEditRevertAfterApply,
 } from "../messages/message-edit";
 import { reconcileConfirmedInputOrder, reconcileSentMessageDisplays } from "../queue/sent-display";
 import { pendingSteer, setPendingSteer, syncEditableMessageMetadata } from "../queue/state";
@@ -47,10 +50,261 @@ import { rememberThreadDisplay } from "../session/thread-display";
 import { threadDeleted } from "../sidebar/deletion-state";
 import { sessionMenu, sessionTools } from "../session/shell-hooks";
 
+// 按 6072e9be6 恢复（LP-0007）：旧位置 assets/harness/features/composer/draft-restore.js:385 & metrics.js:1044 & history.js:809 & selection-state.js:34 & transcript.js:34,82 & message-edit.js:279,385 & user-content.js:339 & queue.js:352
+export const HISTORY_REQUIRED_HOST_HOOKS = Object.freeze([
+  "recoverFailedInput",
+  "updateContextUsage",
+  "syncThreadHash",
+  "rememberTranscript",
+  "resetMessages",
+  "applyAcceptedMessageEdit",
+  "prepareHistoryPageEditHandoff",
+  "markVisibleThreadRead",
+  "reconcileQueuedEditRecovery",
+  "historyPlaceholder",
+] as const);
+
 let historyHostHooks: any = {};
 export function registerHistoryHostHooks(hooks: any = {}): void {
   historyHostHooks = { ...historyHostHooks, ...hooks };
 }
+export function getHistoryHostHooks(): Readonly<Record<string, any>> {
+  return historyHostHooks;
+}
+
+export function createWorkspaceHistoryHostHooks(deps: {
+  readonly recoverFailedInput: (record: any) => Promise<unknown>;
+  readonly applyAcceptedMessageEdit: (params: any) => any;
+  readonly syncThreadHash: (id: string, opts?: { readonly replace?: boolean }) => void;
+  readonly markVisibleThreadRead: (threadId?: string | null, opts?: { readonly opened?: boolean; readonly force?: boolean }) => Promise<unknown>;
+  readonly finishQueuedMessageEdit: (edit: any) => void;
+  readonly getSelectedThreadId: () => string | null;
+  readonly clearSentMessageDisplays?: (threadId: string, opts?: any) => void;
+  readonly clearThreadInlineError?: (threadId: string) => void;
+  readonly queuedEdits?: Map<any, any>;
+  readonly queuedEditChain?: (edit?: any) => any[];
+  readonly stores: {
+    readonly threadLive: { getState: () => any };
+    readonly receipt: { getState: () => any };
+    readonly streamPacer: { clearThreadPacerEntries: (id: string) => number; clearAllPacerEntries: () => void };
+  };
+}) {
+  return {
+    recoverFailedInput: (record: any) => deps.recoverFailedInput(record),
+    updateContextUsage: () => {
+      const selectedId = deps.getSelectedThreadId() || readMainSessionState().selectedId;
+      const display = currentThreadDisplay();
+      const tokenUsage = display?.tokenUsage;
+      if (selectedId && tokenUsage !== undefined) {
+        const live = deps.stores.threadLive.getState();
+        const existing = live.byThreadId?.[selectedId]?.thread?.tokenUsage;
+        if (existing !== tokenUsage) {
+          live.ingestThreadMeta?.(selectedId, { tokenUsage, updatedAt: Date.now() });
+        }
+      }
+    },
+    syncThreadHash: (id: string, opts?: { readonly replace?: boolean }) => deps.syncThreadHash(id, opts),
+    rememberTranscript: ({ markFresh = false }: any = {}) => {
+      const mainPane: any = getMainConversationPane();
+      if (mainPane?.windowController?.mode === WINDOW_MODES.DETACHED) return;
+      const mainState: any = readMainSessionState();
+      const selectedId = mainState.selectedId || deps.getSelectedThreadId();
+      if (!selectedId || threadDeleted(selectedId)) return;
+      const live = deps.stores.threadLive.getState();
+      const slice = live.byThreadId?.[selectedId];
+      if (slice?.windowMode === "detached") return;
+      live.touchThread?.(selectedId);
+      if (markFresh && slice) {
+        live.ingestThreadMeta?.(selectedId, { syncState: "live", updatedAt: Date.now() });
+      }
+      if (session?.device?.id && mainState.historyInitialized && mainState.turns instanceof Map) {
+        transcriptCache.put(session.device.id, selectedId, {
+          turns: [...mainState.turns.values()],
+          olderCursor: mainState.olderCursor ?? null,
+          sessionPlan: mainState.sessionPlan ?? null,
+          transcriptEvents: mainState.transcriptEvents instanceof Map ? [...mainState.transcriptEvents.values()] : [],
+        });
+      }
+    },
+    resetMessages: () => {
+      if (typeof refreshTimer !== "undefined" && refreshTimer != null) {
+        clearTimeout(refreshTimer);
+        setRefreshTimer(null);
+      }
+      const mainPane: any = getMainConversationPane();
+      const selectedId = mainPane?.threadId || deps.getSelectedThreadId();
+      if (mainPane?.resetTranscriptState) mainPane.resetTranscriptState();
+      setRecentHistoryPage(null);
+      if (selectedId) deps.stores.streamPacer.clearThreadPacerEntries(selectedId);
+      else deps.stores.streamPacer.clearAllPacerEntries();
+    },
+    applyAcceptedMessageEdit: (params: any) => deps.applyAcceptedMessageEdit(params),
+    prepareHistoryPageEditHandoff: ({
+      threadId,
+      turnId = null,
+      clientUserMessageId = null,
+      authoritativeTurnIds = null,
+      pageTurnIds = null,
+      confirmedTurnId = null,
+      confirmedTurnStatus = null,
+    }: any = {}) => {
+      // 按 6072e9be6 恢复（LP-0007）：旧位置 assets/harness/features/messages/message-edit.js:279-378
+      const mainState: any = readMainSessionState();
+      const mainPane: any = getMainConversationPane();
+      const selectedId = mainState.selectedId || deps.getSelectedThreadId();
+      if (!threadId || selectedId !== threadId) return { handedOff: false };
+      const edit: any = editingMessage?.threadId === threadId ? editingMessage : null;
+      const editedTurnId = turnId || edit?.turnId || null;
+      const effectiveClientId = clientUserMessageId || edit?.clientUserMessageId || null;
+      if (!effectiveClientId) return { handedOff: false };
+      if (isMessageEditApplied(threadId, effectiveClientId)) {
+        if (editingMessage?.threadId === threadId) setEditingMessage(null);
+        return { handedOff: true, alreadyApplied: true };
+      }
+      if (editingMessage?.threadId === threadId) setEditingMessage(null);
+      deps.clearSentMessageDisplays?.(threadId, { retire: true });
+      setRecentHistoryPage(null);
+      deps.clearThreadInlineError?.(threadId);
+      const keepIds = new Set<any>([...(Array.isArray(authoritativeTurnIds) ? authoritativeTurnIds : []), ...(Array.isArray(pageTurnIds) ? pageTurnIds : [])]);
+      if (confirmedTurnId) keepIds.add(confirmedTurnId);
+      const paneState: any = mainPane?.state;
+      if (paneState?.turns instanceof Map) {
+        const { turns, turnVersions, thread } = paneState;
+        const entries = [...turns.entries()];
+        const cutIndex = editedTurnId ? entries.findIndex(([id]: any) => id === editedTurnId) : -1;
+        const toRemove =
+          cutIndex >= 0
+            ? entries
+                .slice(cutIndex)
+                .map(([id]: any) => id)
+                .filter((id: any) => !keepIds.has(id))
+            : editedTurnId
+              ? entries.map(([id]: any) => id).filter((id: any) => !keepIds.has(id))
+              : [];
+        if (toRemove.length) {
+          const pruneVersion = mainPane ? mainPane.bumpMessageVersion() : (mainState.messageVersion || 0) + 1;
+          for (const rid of toRemove) {
+            turns.delete(rid);
+            turnVersions?.set?.(rid, pruneVersion);
+          }
+        }
+        if (confirmedTurnId && confirmedTurnId === editedTurnId && turns.has(editedTurnId)) {
+          const oldTurn = turns.get(editedTurnId);
+          const hasOldOtherUser = (oldTurn?.items || []).some((item: any) => item?.type === "userMessage" && item.clientId !== effectiveClientId);
+          if (!acceptedSendItem(oldTurn?.items || [], effectiveClientId) || hasOldOtherUser) {
+            turns.delete(editedTurnId);
+          }
+        }
+        mainPane?.syncLiveStore?.({ broadcast: false });
+        if (thread?.id === threadId) {
+          mainPane?.patchThread?.(
+            {
+              messageEditReady: false,
+              editableMessage: null,
+              ...(confirmedTurnStatus === "inProgress"
+                ? { status: { type: "active" }, lastTurnOutcome: null, passiveActiveTurnId: null, passiveStartedAtMs: null }
+                : {}),
+            },
+            { threadId },
+          );
+          syncEditableMessageMetadata();
+        }
+        mainPane?.setFollowMessages?.(true);
+      }
+      const live = deps.stores.threadLive.getState();
+      const slice = live.byThreadId?.[threadId];
+      if (slice) {
+        const turns = slice.turns ?? [];
+        const cutIndex = editedTurnId ? turns.findIndex((t: any) => t.id === editedTurnId) : -1;
+        const keptTurns =
+          cutIndex >= 0
+            ? [...turns.slice(0, cutIndex), ...turns.slice(cutIndex).filter((t: any) => keepIds.has(t.id))]
+            : editedTurnId
+              ? turns.filter((t: any) => keepIds.has(t.id))
+              : turns;
+        const nowMs = Date.now();
+        live.ingestTurnsPatch?.(threadId, { mode: "replace", turns: keptTurns, updatedAt: nowMs });
+        live.ingestThreadMeta?.(threadId, {
+          messageEditReady: false,
+          editableMessage: null,
+          ...(confirmedTurnStatus === "inProgress"
+            ? { status: { type: "active" }, lastTurnOutcome: null, passiveActiveTurnId: null, passiveStartedAtMs: null }
+            : {}),
+          updatedAt: nowMs,
+        });
+      }
+      markMessageEditApplied(threadId, effectiveClientId);
+      settleLocalEditRevertAfterApply(threadId, effectiveClientId);
+      updateComposer();
+      return { handedOff: true, alreadyApplied: false };
+    },
+    markVisibleThreadRead: (threadId?: string | null, opts?: { readonly opened?: boolean; readonly force?: boolean }) => {
+      const targetId = typeof threadId === "string" && threadId ? threadId : deps.getSelectedThreadId() || readMainSessionState().selectedId;
+      if (!targetId) return Promise.resolve({ reported: false, suppressed: true });
+      return deps.markVisibleThreadRead(targetId, opts?.opened === true ? { force: true } : opts);
+    },
+    reconcileQueuedEditRecovery: (threadId?: string, edits?: any[]) => {
+      // 按 6072e9be6 恢复（LP-0007）：旧位置 assets/harness/features/queue/queue.js:352-370
+      if (!threadId || !Array.isArray(edits) || !deps.queuedEdits || !deps.queuedEditChain) return;
+      const head = deps.queuedEdits.get(threadId);
+      if (!head) return;
+      const activeIds = new Set<any>(edits.map((item: any) => item?.editId).filter((id: any) => typeof id === "string" && id));
+      const activeReceipt = receiptForPayload({ threadId });
+      const pendingEditId = activeReceipt?.payload?.editId || null;
+      const chain = deps.queuedEditChain(head);
+      for (let index = chain.length - 1; index >= 0; index -= 1) {
+        const edit = chain[index];
+        if (activeIds.has(edit.editId) || edit.completing || pendingEditId === edit.editId) continue;
+        deps.finishQueuedMessageEdit(edit);
+      }
+    },
+    historyPlaceholder: () => {
+      // 按 6072e9be6 恢复（LP-0007 / LP-0566）：旧位置 assets/harness/features/conversation/history.js:809-832
+      const { historyError } = readMainSessionState();
+      if (typeof document === "undefined") {
+        if (historyError) {
+          return {
+            kind: "empty-conversation",
+            error: historyError,
+            retryLabel: "重试",
+            retryAriaLabel: "重试加载最新消息",
+            retryTitle: false,
+            retry: () => void loadHistory(),
+          };
+        }
+        return {
+          kind: "empty-conversation",
+          role: "status",
+          text: "正在加载最新消息…",
+          error: null,
+          retry: () => void loadHistory(),
+        };
+      }
+      const node = document.createElement("div");
+      node.className = "empty-conversation";
+      if (historyError) {
+        const p = document.createElement("p");
+        p.className = "error-text";
+        p.textContent = String(historyError);
+        // 带可见文字的重试按钮不设原生 title，仅保留 aria-label。（LP-0566 按 6072e9be6 恢复）
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = "重试";
+        btn.setAttribute("aria-label", "重试加载最新消息");
+        btn.onclick = () => void loadHistory();
+        node.append(p, btn);
+      } else {
+        node.setAttribute("role", "status");
+        const spin = document.createElement("span");
+        spin.className = "spinner";
+        spin.setAttribute("aria-hidden", "true");
+        node.append(spin, document.createTextNode(" 正在加载最新消息…"));
+      }
+      return node;
+    },
+  };
+}
+
 const recoverFailedInput = (...args: any[]) => historyHostHooks.recoverFailedInput?.(...args) ?? Promise.resolve();
 const updateContextUsage = (...args: any[]) => historyHostHooks.updateContextUsage?.(...args);
 const reloadScheduledMessages = (...args: any[]) => historyHostHooks.reloadScheduledMessages?.(...args) ?? Promise.resolve();
