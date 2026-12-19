@@ -6580,6 +6580,21 @@ test("[LP-0319] 原生添加文件夹切会话取消并消费/换授权保留 + 
   assert.equal(legacyDisk.getItem("elves-pending"), null);
   assert.equal(legacyDisk.getItem("elves-pending:side:legacy-a"), null, "显式清理授权必须连带清除历史 :side: 残留键");
 
+  // 3b) 第二轮回归（LP-0319）：fork 等单条回执结案调用 clearPending 时，必须同步移除历史 elves-pending:side:* 中的同 ID 记录
+  const settleLegacyDisk = createMemoryWebStorage({
+    "elves-pending": JSON.stringify([
+      { id: "lpv-fork-rec-319", action: "forkThread", deviceId: "device-a", operationScope: '["device-a",1]', payload: { threadId: "src-a" } },
+    ]),
+    "elves-pending:side:lpv-old-319": JSON.stringify([
+      { id: "lpv-fork-rec-319", action: "forkThread", deviceId: "device-a", operationScope: '["device-a",1]', payload: { threadId: "src-a" } },
+    ]),
+  });
+  const settleReceiptStore = receiptStoreMod.createReceiptStore({ storage: settleLegacyDisk, scope: '["device-a",1]' });
+  settleReceiptStore.getState().hydratePersistedPending('["device-a",1]');
+  settleReceiptStore.getState().clearPending(receiptStoreMod.MAIN_RECEIPT_OWNER_KEY, "lpv-fork-rec-319");
+  assert.equal(settleLegacyDisk.getItem("elves-pending"), null, "结案 clearPending 必须移除 elves-pending");
+  assert.equal(settleLegacyDisk.getItem("elves-pending:side:lpv-old-319"), null, "结案 clearPending 必须同步移除历史 elves-pending:side:* 中同 ID 记录");
+
   // 4) C2-0948 + C2-0950：新建首条按项目/实例/授权隔离 + 三种实例 isReceiptSending 判定
   assert.equal(typeof receiptStoreMod.isReceiptSending, "function", "receiptStore 必须导出 isReceiptSending");
   for (const tid of ["codex-a", "claude-a", "antigravity-a"]) {
@@ -7024,7 +7039,7 @@ test("[LP-0064] 压缩期间队列编辑与停止按钮、取回409刷新队列�
           onTextChange: () => {},
           confirmedRunning: false,
           compacting: true,
-          fastMode: { enabled: true, loading: true, disabled: false, visible: true },
+          fastMode: { enabled: true, loading: true, saving: true, disabled: false, visible: true },
         }),
       );
       assert.match(stopWhileCompactingHtml, /data-role="composer-send-button"[^>]*data-action="stop"/);
@@ -8687,6 +8702,42 @@ test("[LP-0652] beginQueuedMessageEdit 按 queuedWithdrawDraft 能力分流、�
   assert.equal(pendingSnapshotDuringCall?.returnDraft, true, "LP-0652：撤回请求期间必须在 receiptStore 标记 returnDraft=true");
   assert.deepEqual(pendingSnapshotDuringCall?.draft, recoveryDraft, "LP-0652：撤回请求期间必须在 receiptStore 持久化 recoveryDraft 供断网延迟回执恢复");
   assert.equal(reloadQueueCount, 1, "LP-0652：撤回明确失败（非 notSubmitted/401）后必须重载队列");
+
+  // 第二轮回归（LP-0652）：离线时排队行「编辑消息」菜单项必须置 unavailable=true（禁用）
+  await withShellBodySsrServer(async server => {
+    const queuePartsMod = await server.ssrLoadModule("/src/workspace/conversation/QueueSectionParts.tsx");
+    const offlineState = queuePartsMod.resolveQueuedRowStates({
+      item: { id: "q-off-1", prompt: "离线排队项", status: "queued" },
+      index: 0,
+      backend: "codex",
+      supportsRemoteQueue: true,
+      supportsQueueSendNow: false,
+      active: true,
+      compacting: false,
+      waitingForForm: false,
+      readOnly: false,
+      busy: false,
+      connected: false,
+    });
+    assert.equal(offlineState.unavailable, true, "LP-0652：离线状态必须将排队行标记为 unavailable 禁用编辑/操作菜单");
+  });
+
+  // 第二轮回归（LP-0652）：await withdrawFromServer 期间切会话后返回迟到回执，须标记 stale=true 且不混入原会话草稿快照
+  let lateVersion = 1;
+  const lateSwitchRes = await withdrawMod.withdrawQueuedMessageToOrdinaryDraft({
+    supportsQueuedWithdrawDraft: true,
+    currentDraft: { text: "A原草稿" },
+    message: { id: "q-late", prompt: "迟到取回项", submission: { status: "queued" } },
+    isStillCurrent: () => lateVersion === 1,
+    withdrawFromServer: async () => {
+      lateVersion = 2;
+      return { status: "completed", withdrawnDraft: { prompt: "迟到取回项" } };
+    },
+    showNotice: () => {},
+  });
+  assert.equal(lateSwitchRes.ok, true);
+  assert.equal(lateSwitchRes.stale, true, "LP-0652：removeQueued 在途期间切会话后必须标记 stale=true，交由调用方仅写入原会话磁盘草稿");
+  assert.equal(lateSwitchRes.draft?.text, "迟到取回项", "LP-0652：stale 迟到回执不得混入发起时的旧草稿快照");
 });
 
 // ==================== LPK-shell-body-p1-01：LP-0143 / LP-0599 / LP-0681 ====================

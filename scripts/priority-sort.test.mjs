@@ -3,13 +3,11 @@
 // 注：原基线中依赖已删除旧 Vanilla DOM 渲染与弹窗组件（sidebar/list.js::renderSidebar、ui/popup.js、ui/icons.js、goal/status.js）的纯 DOM 渲染用例已记录于 temp/protocol-migration-report.md。
 
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { registerHooks } from "node:module";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
 import { createSidebarPreferenceStore } from "../assets/harness/recovery-store.js";
+import { addDualMock, ensureProtocolTsHook } from "./fixtures/logic-parity-test-helpers.mjs";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
 import { ensureWorkspaceTsHooks, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
@@ -21,36 +19,6 @@ const HARNESS_ROOT = path.join(REPO_ROOT, "assets/harness");
 
 const noop = () => {};
 const asyncNoop = async () => {};
-
-let protocolTsHookReady = false;
-function ensureProtocolTsHook() {
-  if (protocolTsHookReady) return;
-  protocolTsHookReady = true;
-  registerHooks({
-    resolve(specifier, context, nextResolve) {
-      try {
-        return nextResolve(specifier, context);
-      } catch (err) {
-        if (specifier.startsWith("file:")) {
-          const u = new URL(specifier);
-          const cleanPath = fileURLToPath(u);
-          if (!cleanPath.endsWith(".ts") && !cleanPath.endsWith(".js") && existsSync(cleanPath + ".ts")) {
-            const nextUrl = pathToFileURL(cleanPath + ".ts");
-            nextUrl.search = u.search;
-            nextUrl.hash = u.hash;
-            return nextResolve(nextUrl.href, context);
-          }
-        }
-        throw err;
-      }
-    },
-  });
-}
-
-function addDualMock(mocks, relNoExt, value) {
-  mocks[relNoExt] = value;
-  mocks[relNoExt + ".ts"] = value;
-}
 
 function memoryStorage(initial = {}) {
   const data = new Map(Object.entries(initial));

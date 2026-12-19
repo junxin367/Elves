@@ -1930,7 +1930,10 @@ export interface WorkspaceStreamSupervisorDeps {
   readonly observeStreamOpen: () => boolean;
   readonly observeBackendAvailability: (available: boolean) => void;
   readonly superviseStreamLoss: (reason: string, disconnected: boolean) => void;
-  readonly syncConnectionState: (source: unknown, options: { readonly preserveGrace?: boolean; readonly reason: string }) => Promise<boolean>;
+  readonly syncConnectionState: (
+    source: unknown,
+    options: { readonly preserveGrace?: boolean; readonly recoveryProbe?: boolean; readonly reason: string },
+  ) => Promise<boolean>;
   readonly recoverOperations: () => void;
   readonly invalidateRecovery: () => void;
   readonly flushRecovery: () => void;
@@ -1969,7 +1972,9 @@ export function createWorkspaceStreamSupervisor(deps: WorkspaceStreamSupervisorD
     const source = deps.getStream();
     const generation = deps.getRequestSignal();
     try {
-      const applied = await deps.syncConnectionState(source, { preserveGrace: wasSoftReconnecting, reason: "stream-open" });
+      // 按 6072e9be6 恢复（LP-0095 / LP-0519 / LP-0652）：WS 重连已证实服务端可达，stream-open 探测须携带 recoveryProbe: true，
+      // 避免替换掉 online 刚发出的恢复探测后被离线 15s 退避挡回并吞错，导致顶栏停在「连接中…」且写操作/查回执失败。
+      const applied = await deps.syncConnectionState(source, { preserveGrace: wasSoftReconnecting, recoveryProbe: true, reason: "stream-open" });
       if (!applied || generation.aborted || source !== deps.getStream()) return true;
       deps.recoverOperations();
       const retiredReads = deps.isForegroundReadsRetired();

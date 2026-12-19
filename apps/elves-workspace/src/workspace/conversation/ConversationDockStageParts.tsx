@@ -398,6 +398,8 @@ export interface ConversationDockStageOptionalExtras {
   readonly mobileScrollCollapsed?: boolean;
   readonly hasProject?: boolean;
   readonly loadingSkills?: boolean;
+  /** 按 6072e9be6 恢复（LP-0210）：透传 Skill 目录读取失败错误文案至斜杠菜单 */
+  readonly slashErrorMessage?: string;
   readonly permissionPendingMode?: string | null;
   readonly permissionEffectiveMode?: string | null;
   /** 按 6072e9be6 恢复（LP-0171 尾项）：透传权限待生效原因、目录加载错误与打开权限菜单显式重读回调 */
@@ -578,6 +580,8 @@ export function DockComposerContextBar({
             waitingForForm={waitingForForm}
             readOnly={pane.capabilities.readOnly}
             busy={props.queueBusy}
+            connected={props.connected}
+            queuedEditRecoveryBusy={props.queuedEditRecoveryBusy}
             recovery={props.queuedEditRecovery}
             onReorderQueued={props.onReorderQueued}
             onEditQueued={props.onEditQueued}

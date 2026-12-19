@@ -4495,7 +4495,7 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
       const uncollapsibleOpen = await cdp.eval(`document.querySelector('#lp0617-uncollapsible details.activity-group').open`);
       assert.equal(uncollapsibleOpen, true, "不可折叠活动组点击摘要不得折叠");
 
-      // 2) 可折叠活动组展开 -> 展开命令组 -> 展开步骤 -> 滚动 .tool-output -> 收起外层再展开 -> 滚动位恢复
+      // 2a) LP-0617：直接设置 scrollTop 不派发 scroll 事件，收起再展开第 2 层 CommandGroupBlock 后 .tool-output 滚动位仍必须恢复
       await cdp.eval(`document.querySelector('#lp0617-scroll-restore summary.activity-summary').click()`);
       await waitForPageCondition(cdp, `Boolean(document.querySelector('#lp0617-scroll-restore summary.command-group-summary'))`, { timeoutMs: 2000 });
       await cdp.eval(`document.querySelector('#lp0617-scroll-restore summary.command-group-summary').click()`);
@@ -4503,6 +4503,25 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
       await cdp.eval(`document.querySelector('#lp0617-scroll-restore details.tool-item > summary').click()`);
       await waitForPageCondition(cdp, `Boolean(document.querySelector('#lp0617-scroll-restore .tool-output'))`, { timeoutMs: 2000 });
 
+      const scrolledCmdBefore = await cdp.eval(`(() => {
+        const out = document.querySelector('#lp0617-scroll-restore .tool-output');
+        out.scrollTop = 180;
+        return { scrollTop: Math.round(out.scrollTop), scrollHeight: out.scrollHeight, clientHeight: out.clientHeight };
+      })()`);
+      assert.ok(scrolledCmdBefore.scrollTop >= 120, `测试前提：.tool-output 应可滚动，实测 ${JSON.stringify(scrolledCmdBefore)}`);
+
+      await cdp.eval(`document.querySelector('#lp0617-scroll-restore summary.command-group-summary').click()`);
+      await waitForPageCondition(cdp, `!document.querySelector('#lp0617-scroll-restore details.command-group').open`, { timeoutMs: 2000 });
+      await cdp.eval(`document.querySelector('#lp0617-scroll-restore summary.command-group-summary').click()`);
+      await waitForPageCondition(cdp, `Boolean(document.querySelector('#lp0617-scroll-restore .tool-output'))`, { timeoutMs: 2000 });
+      await cdp.eval(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+      const restoredCmdTop = await cdp.eval(`Math.round(document.querySelector('#lp0617-scroll-restore .tool-output').scrollTop)`);
+      assert.ok(
+        Math.abs(restoredCmdTop - scrolledCmdBefore.scrollTop) <= 4,
+        `第 2 层命令组收起再展开后 .tool-output 滚动位置必须恢复：before=${scrolledCmdBefore.scrollTop}, after=${restoredCmdTop}`,
+      );
+
+      // 2b) 收起外层活动组再重新展开
       const scrolledBefore = await cdp.eval(`(() => {
         const out = document.querySelector('#lp0617-scroll-restore .tool-output');
         out.scrollTop = 120;
@@ -4511,7 +4530,6 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
       })()`);
       assert.ok(scrolledBefore.scrollTop >= 80, `测试前提：.tool-output 应可滚动，实测 ${JSON.stringify(scrolledBefore)}`);
 
-      // 收起外层活动组再重新展开
       await cdp.eval(`document.querySelector('#lp0617-scroll-restore summary.activity-summary').click()`);
       await waitForPageCondition(cdp, `!document.querySelector('#lp0617-scroll-restore details.activity-group').open`, { timeoutMs: 2000 });
       await cdp.eval(`document.querySelector('#lp0617-scroll-restore summary.activity-summary').click()`);

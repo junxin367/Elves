@@ -42,6 +42,7 @@ interface QueuedMessageRowProps {
   readonly reorderAllowed: boolean;
   readonly readOnly: boolean;
   readonly busy: boolean;
+  readonly connected?: boolean;
   readonly isDragging: boolean;
   readonly isDragTarget: boolean;
   readonly onPointerDragStart: (event: ReactPointerEvent<HTMLElement>, itemId: string, fromHandle: boolean) => void;
@@ -64,6 +65,7 @@ export function resolveQueuedRowPresentation(params: {
   readonly waitingForForm: boolean;
   readonly readOnly: boolean;
   readonly busy: boolean;
+  readonly connected?: boolean;
   readonly onPauseQueued?: (item: QueueDisplayItem) => void;
   readonly onResumeQueued?: (item: QueueDisplayItem) => void;
   readonly onEditQueued?: (item: QueueDisplayItem) => void;
@@ -157,6 +159,7 @@ function QueuedMessageRow({
   reorderAllowed,
   readOnly,
   busy,
+  connected,
   isDragging,
   isDragTarget,
   onPointerDragStart,
@@ -201,6 +204,7 @@ function QueuedMessageRow({
     waitingForForm,
     readOnly,
     busy,
+    connected,
     onPauseQueued,
     onResumeQueued,
     onEditQueued,
@@ -374,6 +378,7 @@ export function QueueSection({
   waitingForForm = false,
   readOnly = false,
   busy = false,
+  connected = true,
   paneVisible = true,
   paneDisposed = false,
   recovery = null,
@@ -389,6 +394,7 @@ export function QueueSection({
   onResumeQueuedEdit,
   onDismissQueuedEdit,
   onManualUnlockQueuedEdit,
+  queuedEditRecoveryBusy,
   className,
 }: QueueSectionProps) {
   const [draggingId, setDraggingId] = useState<string | null>(null);
@@ -529,7 +535,7 @@ export function QueueSection({
         <QueuedEditRecoveryBanner
           recovery={recovery}
           readOnly={readOnly}
-          busy={busy}
+          busy={queuedEditRecoveryBusy ?? busy}
           onCheck={onCheckQueuedEdit}
           onCopyDraft={onCopyRecoveryDraft}
           onResume={onResumeQueuedEdit}
@@ -559,6 +565,7 @@ export function QueueSection({
               reorderAllowed={reorderAllowed}
               readOnly={readOnly}
               busy={busy}
+              connected={connected}
               isDragging={draggingId === item.id}
               isDragTarget={dragOverId === item.id && draggingId !== item.id}
               onPointerDragStart={handlePointerDragStart}

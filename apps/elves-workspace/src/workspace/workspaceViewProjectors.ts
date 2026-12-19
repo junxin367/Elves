@@ -4589,6 +4589,9 @@ export function syncActivityGroupLifecycleCache(
       void onLoadTurnHistory?.(historyLoad.turnId, historyLoad.cursor);
     }
   } else if (wasOpen) {
+    // 按 6072e9be6 恢复（LP-0617）：旧位置 assets/harness/features/messages/activity.js:394-397
+    // 外层收起时统一标记已有 .tool-output 滚动位需在下次展开恢复（覆盖受控或程序化收起）。
+    captureTrackedToolScrollers(body, groupId, true);
     flushActivityGroupPendingTransitions(groupId, nowMs, reducedMotion);
   }
   if (locked) {
@@ -4621,23 +4624,25 @@ function resolveToolOutputScrollKey(el: Element, fallbackIndex: number): string 
 }
 
 export function captureTrackedToolScrollers(body: HTMLElement | null, groupId: string, markHidden: boolean): void {
-  if (!body) return;
-  const cache = readActivityGroupUiCache(groupId, true)!;
-  const nodes = body.querySelectorAll(".tool-output");
-  nodes.forEach((node, idx) => {
-    const el = node as HTMLElement;
-    const key = resolveToolOutputScrollKey(el, idx);
-    const existing = cache.trackedScrolls.get(key);
-    const visible = el.clientHeight > 0;
-    const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
-    const currentTop = visible ? Math.max(0, Math.min(maxTop, el.scrollTop)) : (existing?.lastTop ?? 0);
-    const follow = visible ? maxTop - currentTop <= 8 : (existing?.follow ?? false);
-    cache.trackedScrolls.set(key, {
-      lastTop: currentTop,
-      follow,
-      needsRestore: markHidden ? true : (existing?.needsRestore ?? false),
+  const cache = readActivityGroupUiCache(groupId, Boolean(body));
+  if (!cache) return;
+  if (body) {
+    const nodes = body.querySelectorAll(".tool-output");
+    nodes.forEach((node, idx) => {
+      const el = node as HTMLElement;
+      const key = resolveToolOutputScrollKey(el, idx);
+      const existing = cache.trackedScrolls.get(key);
+      const visible = el.clientHeight > 0;
+      const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+      const currentTop = visible ? Math.max(0, Math.min(maxTop, el.scrollTop)) : (existing?.lastTop ?? 0);
+      const follow = visible ? maxTop - currentTop <= 8 : (existing?.follow ?? false);
+      cache.trackedScrolls.set(key, {
+        lastTop: currentTop,
+        follow,
+        needsRestore: markHidden ? true : (existing?.needsRestore ?? false),
+      });
     });
-  });
+  }
   if (markHidden) {
     for (const record of cache.trackedScrolls.values()) {
       record.needsRestore = true;

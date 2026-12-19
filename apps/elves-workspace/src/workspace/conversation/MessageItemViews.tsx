@@ -1,5 +1,5 @@
-import { Badge, Button, Icon, Spinner, cn } from "@elves/ui";
-import { useState } from "react";
+import { Badge, Button, Icon, type IconName, Spinner, cn } from "@elves/ui";
+import { useEffect, useState } from "react";
 import { describeToolOutputPipeline } from "../../../../../assets/harness/core/object-capabilities.js";
 import { formatByteSize } from "../../../../../assets/harness/format.js";
 import {
@@ -508,5 +508,31 @@ export function SubagentCard({ subagent, canOpenInSidePanel = true, onOpenSubage
         {statusLabel}
       </span>
     </button>
+  );
+}
+
+// 用户确认方案 A（折叠过程行渐缓与柔和过渡，6072e9be6 activity.js COMMAND_GROUP_ICON_CLEANUP_MS=160）：
+// 摘要行图标变化时，旧图标以 command-group-icon-out（130ms 缩小淡出）退场，新图标以 command-group-icon-in（170ms 放大淡入）入场，
+// 两者叠放在同一 16px 槽位；160ms 后清理旧图标。减少动态效果或页面在后台时直接替换，不播放过渡（与标题交叉淡入的降级条件一致）。
+const COMMAND_GROUP_ICON_CLEANUP_MS = 160;
+
+export function CommandGroupStateIcon({ name, reducedMotion }: { readonly name: IconName; readonly reducedMotion: boolean }) {
+  const [state, setState] = useState<{ readonly current: IconName; readonly ghost: IconName | null }>({ current: name, ghost: null });
+  if (state.current !== name) {
+    // 渲染期同步派生：新旧图标在同一帧并存，避免先出现新图标、再补播放动画造成闪一下。
+    const animate = !reducedMotion && !(typeof document !== "undefined" && document.hidden);
+    setState({ current: name, ghost: animate ? state.current : null });
+  }
+  const ghost = state.current === name ? state.ghost : null;
+  useEffect(() => {
+    if (!ghost) return undefined;
+    const timer = setTimeout(() => setState(prev => (prev.ghost ? { current: prev.current, ghost: null } : prev)), COMMAND_GROUP_ICON_CLEANUP_MS);
+    return () => clearTimeout(timer);
+  }, [ghost]);
+  return (
+    <>
+      {ghost ? <Icon key={`ghost:${ghost}`} name={ghost} size={16} className="is-exiting pointer-events-none" /> : null}
+      <Icon key={`current:${name}`} name={name} size={16} className={ghost ? "is-entering" : undefined} />
+    </>
   );
 }

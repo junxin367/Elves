@@ -2,11 +2,10 @@
 // 注：原基线中依赖已删除旧 Vanilla 视图辅助（user-content.js::markVisibleThreadRead 与 ui/icons.js::icon SVG）的少量断言已记录于 temp/protocol-migration-report.md。
 
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
-import { registerHooks } from "node:module";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { addDualMock, ensureProtocolTsHook } from "./fixtures/logic-parity-test-helpers.mjs";
 import { createHarnessModuleLoader } from "./harness-esm-loader.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
@@ -15,36 +14,6 @@ const HARNESS_ROOT = path.join(REPO_ROOT, "assets/harness");
 
 const noop = () => {};
 const asyncNoop = async () => {};
-
-let protocolTsHookReady = false;
-function ensureProtocolTsHook() {
-  if (protocolTsHookReady) return;
-  protocolTsHookReady = true;
-  registerHooks({
-    resolve(specifier, context, nextResolve) {
-      try {
-        return nextResolve(specifier, context);
-      } catch (err) {
-        if (specifier.startsWith("file:")) {
-          const u = new URL(specifier);
-          const cleanPath = fileURLToPath(u);
-          if (!cleanPath.endsWith(".ts") && !cleanPath.endsWith(".js") && existsSync(cleanPath + ".ts")) {
-            const nextUrl = pathToFileURL(cleanPath + ".ts");
-            nextUrl.search = u.search;
-            nextUrl.hash = u.hash;
-            return nextResolve(nextUrl.href, context);
-          }
-        }
-        throw err;
-      }
-    },
-  });
-}
-
-function addDualMock(mocks, relNoExt, value) {
-  mocks[relNoExt] = value;
-  mocks[relNoExt + ".ts"] = value;
-}
 
 function createProtocolLoader(mocks, globals = {}) {
   ensureProtocolTsHook();

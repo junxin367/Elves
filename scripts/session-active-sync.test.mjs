@@ -743,6 +743,12 @@ test("[LP-0679] beforeunload 经已注册主面板立即冲刷 300ms 防抖内�
 
   const runtimeSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"), "utf8");
   assert.match(runtimeSrc, /setReadScope\(/, "useWorkspaceRuntime.onSessionConnected 必须同步设置协议层 readScope 使阅读位置落盘生效");
+  const rootSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(
+    rootSrc,
+    /initialDraftRestoredKeyRef[\s\S]*composer\s*\.\s*loadDraft\(selectedThreadId\)/,
+    "WorkspaceRootApp 冷加载 initialThreadId 必须主动调用 composer.loadDraft 恢复草稿（否则 beforeunload 写盘后刷新输入框仍为空）",
+  );
 
   const fakeWin = createSimpleEventTarget({ location: { search: "", pathname: "/", hash: "#thread=t-draft" } });
   const fakeDoc = createSimpleEventTarget({

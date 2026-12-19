@@ -179,7 +179,8 @@ export function usePromptComposerSubmitAction(params: {
   const [, setSavingTick] = useState(0);
   useEffect(() => subscribeComposerSavingState(() => setSavingTick(v => v + 1)), []);
   const activeSavingThreadId = props.creating ? null : viewState.selectedThreadId;
-  const effectiveFastSaving = Boolean(props.fastSaving === true || props.fastMode?.loading === true || isThreadFastSaving(activeSavingThreadId));
+  // 按 6072e9be6 修复（LP-0207）：仅实际写入保存 Fast（saving）阻塞发送，避免模型目录冷启动 loading 态误锁发送按钮。
+  const effectiveFastSaving = Boolean(props.fastSaving === true || props.fastMode?.saving === true || isThreadFastSaving(activeSavingThreadId));
   const effectivePermissionsSaving = Boolean(
     props.permissionsSaving === true || props.permissionSaving === true || isThreadPermissionsSaving(activeSavingThreadId),
   );

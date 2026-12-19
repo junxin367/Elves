@@ -2991,6 +2991,18 @@ class ConversationControllerRuntime {
         if (isStale() || this.sidebarStore.getState().isThreadDeleted(threadId)) return { ok: false, stale: true };
         const handled = await this.handleThreadReadError(error, threadId);
         if (handled) return handled;
+        // 按 6072e9be6 恢复（LP-0566）：普通 500/网络失败同样写入 liveStore.historyError 并清除 transcriptChecking，
+        // 避免冷启动 swallow() 等调用方吞错后退回「此会话暂无消息。」且缺失重试入口。
+        const errMessage = error instanceof Error && error.message ? error.message : "加载会话失败";
+        const errCode = isSessionStoreSyncingError(error) ? SESSION_STORE_SYNCING_ERROR_CODE : "";
+        this.deps.liveStore.getState().ingestTurnsPatch(threadId, {
+          mode: "upsert",
+          turns: [],
+          historyError: errMessage,
+          historyErrorCode: errCode,
+          transcriptChecking: false,
+          updatedAt: this.deps.now(),
+        });
         throw error;
       }
     });

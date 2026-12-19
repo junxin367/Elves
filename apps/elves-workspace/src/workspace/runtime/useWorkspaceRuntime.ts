@@ -211,6 +211,7 @@ import {
   type SidebarController,
   consumeNativeProjectBridge,
   createSidebarController,
+  toProtocolSidebarMirror,
 } from "./sidebarController";
 
 export { type RetireNativeSideThreadsOptions, consumeNativeProjectBridge, retireNativeSideThreadsInRuntime };
@@ -1344,6 +1345,13 @@ function createRuntimeAssembly(
     onRelatedThreadsInvalidated: ((parentThreadId: string | null) => void) | null;
     focusPromptEditor: (() => void) | null;
     onApplyWithdrawnDraft: ((threadId: string, draft: Readonly<Record<string, unknown>>, opts?: { readonly interactive?: boolean }) => void) | null;
+    onAutoRestoreDraft:
+      | ((
+          threadId: string | null,
+          draft: Readonly<Record<string, unknown>>,
+          record: Readonly<Record<string, unknown>>,
+        ) => Promise<boolean | "applied" | "inactive" | "blocked"> | boolean | "applied" | "inactive" | "blocked")
+      | null;
   } = {
     showConversationPage: null,
     openNativeProject: null,
@@ -1356,6 +1364,7 @@ function createRuntimeAssembly(
     onRelatedThreadsInvalidated: null,
     focusPromptEditor: null,
     onApplyWithdrawnDraft: null,
+    onAutoRestoreDraft: null,
   };
   const runtimeUiBridge = {
     setHandlers: (next: {
@@ -1370,6 +1379,13 @@ function createRuntimeAssembly(
       readonly onRelatedThreadsInvalidated?: ((parentThreadId: string | null) => void) | null;
       readonly focusPromptEditor?: (() => void) | null;
       readonly onApplyWithdrawnDraft?: ((threadId: string, draft: Readonly<Record<string, unknown>>, opts?: { readonly interactive?: boolean }) => void) | null;
+      readonly onAutoRestoreDraft?:
+        | ((
+            threadId: string | null,
+            draft: Readonly<Record<string, unknown>>,
+            record: Readonly<Record<string, unknown>>,
+          ) => Promise<boolean | "applied" | "inactive" | "blocked"> | boolean | "applied" | "inactive" | "blocked")
+        | null;
     }) => {
       if (next.showConversationPage !== undefined) uiBridgeHandlers.showConversationPage = next.showConversationPage;
       if (next.openNativeProject !== undefined) uiBridgeHandlers.openNativeProject = next.openNativeProject;
@@ -1382,6 +1398,7 @@ function createRuntimeAssembly(
       if (next.onRelatedThreadsInvalidated !== undefined) uiBridgeHandlers.onRelatedThreadsInvalidated = next.onRelatedThreadsInvalidated;
       if (next.focusPromptEditor !== undefined) uiBridgeHandlers.focusPromptEditor = next.focusPromptEditor;
       if (next.onApplyWithdrawnDraft !== undefined) uiBridgeHandlers.onApplyWithdrawnDraft = next.onApplyWithdrawnDraft;
+      if (next.onAutoRestoreDraft !== undefined) uiBridgeHandlers.onAutoRestoreDraft = next.onAutoRestoreDraft;
     },
     registerSidePane: (threadId: string, handle: SidePaneRuntimeHandle): (() => void) => {
       const safeId = threadId.trim();
@@ -2217,6 +2234,12 @@ function createRuntimeAssembly(
     onApplyAcceptedMessageEdit: params => pendingHooks.applyAcceptedMessageEdit(params),
     onCancelMessageEdit: () => pendingHooks.cancelMessageEdit(),
     onApplyGoalComposerReceipt: (record, receipt, opts) => goalSubmissionController.applyGoalComposerReceipt(record, receipt, opts),
+    onAutoRestoreDraft: (tid, nextDraft, record) =>
+      uiBridgeHandlers.onAutoRestoreDraft?.(
+        tid,
+        nextDraft as unknown as Readonly<Record<string, unknown>>,
+        record as unknown as Readonly<Record<string, unknown>>,
+      ) ?? "inactive",
     queueHooks: {
       confirmQueuedSteerDisplay: (tid, mid, res) => pendingHooks.confirmQueuedSteerDisplay(tid, mid, res),
       applyWithdrawnQueuedMessageDraft: (tid, res, opts) =>
@@ -2661,7 +2684,8 @@ function useWorkspaceRuntimeSubscriptions(
       controllers.auth.syncSessionSnapshot(latest);
     });
     const unsubSidebarMirror = workspaceStores.session.subscribe(state => {
-      if (state.sidebar) setCoreSidebar(state.sidebar);
+      // 按 6072e9be6 恢复（LP-0089）：镜像前转换 threads/pinned -> recent/pinnedThreads，保持协议层 sidebar 结构一致。
+      if (state.sidebar) setCoreSidebar(toProtocolSidebarMirror(state.sidebar));
     });
     const stopTheme = workspaceStores.installThemeObserver();
     // 按 6072e9be6 恢复（LP-0580）：旧位置 assets/harness/features/conversation/stream-pacer.js:149-166

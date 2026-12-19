@@ -3433,6 +3433,39 @@ test("[LP-0057][b7] 跨刷新旧待确认 editQueued 回执恢复：启动恢复
     assert.equal(fakeStorage.getItem("elves-pending"), null, "人工解锁后必须清除旧版 elves-pending 防刷新复燃");
     const rehydrated = receiptStoreMod.createReceiptStore({ storage: fakeStorage, scope: realScope }).getState().hydratePersistedPending(realScope);
     assert.equal(rehydrated, 0, "人工解锁后再次冷重载不得复活已解除的 editQueued 回执");
+
+    // 5) 第二轮回归（LP-0057）：主工作区在有 editQueued 待确认回执时 queueBusy=true，但 QueuedEditRecoveryBanner「已人工确认」不得因此被禁用死锁
+    const { readFileSync: readLocalFile } = await import("node:fs");
+    const rootSrc = readLocalFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+    assert.match(rootSrc, /queuedEditRecoveryBusy:/, "WorkspaceRootApp 必须向 ConversationPane 单独透传排除 hasActivePendingReceipt 的 queuedEditRecoveryBusy");
+    const React = (await import("react")).default;
+    const { renderToStaticMarkup } = await import("react-dom/server");
+    const server = await getQueueSsrServer();
+    const queueMod = await server.ssrLoadModule("/src/workspace/conversation/QueueSection.tsx");
+    const bannerHtml = renderToStaticMarkup(
+      React.createElement(queueMod.QueueSection, {
+        items: [],
+        threadId,
+        backend: "claude",
+        busy: true,
+        queuedEditRecoveryBusy: false,
+        readOnly: false,
+        recovery: {
+          editId,
+          supported: true,
+          loading: false,
+          notFound: true,
+          error: "未找到队列编辑记录",
+          result: null,
+          targetOnline: true,
+          draftText: "已修改队列文案",
+        },
+        onManualUnlockQueuedEdit: () => {},
+      }),
+    );
+    const manualBtnMatch = bannerHtml.match(/<button[^>]*aria-label="确认会话和队列状态后解除待确认队列编辑锁定"[^>]*>/);
+    assert.ok(manualBtnMatch, "必须渲染「已人工确认」按钮");
+    assert.equal(/disabled=""/.test(manualBtnMatch[0]), false, "仅有待确认 editQueued 回执时「已人工确认」按钮不得禁用死锁");
   } finally {
     unsub();
     approval.dispose();

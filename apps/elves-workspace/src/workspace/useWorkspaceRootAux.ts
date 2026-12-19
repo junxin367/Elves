@@ -251,6 +251,8 @@ export interface WorkspaceRootAuxState {
   readonly gitBranch: string | null;
   readonly slashItems: readonly SlashAutocompleteItem[];
   readonly loadingSkills: boolean;
+  /** 按 6072e9be6 恢复（LP-0210）：Skill 目录读取失败错误文案，供斜杠菜单顶部提示且保留底部命令组 */
+  readonly slashErrorMessage: string;
   readonly fastMode: PromptComposerFastModeState | null;
   readonly onToggleFastMode: (nextEnabled: boolean) => void;
   readonly promptOptimization: PromptOptimizationStateWithConfig | null;
@@ -1029,7 +1031,8 @@ export function resolveComposerFastModeView(input: {
         ? `${policy.reason ? `${policy.reason}；` : ""}点击关闭本会话 Fast`
         : policy.reason || label;
   return {
-    state: { visible: true, enabled: pressed, loading: busy, disabled, reason },
+    // 按 6072e9be6 修复（LP-0207）：区分目录加载中（loading）与实际写入保存中（saving），防止冷启动目录加载态锁死新建发送按钮。
+    state: { visible: true, enabled: pressed, loading: busy, saving: input.writing, disabled, reason },
     supported: policy.supported === true,
     canDisable: policy.canDisable === true,
   };
@@ -3757,6 +3760,7 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
   const [gitBranch, setGitBranch] = useState<string | null>(null);
   const [slashItems, setSlashItems] = useState<readonly SlashAutocompleteItem[]>([]);
   const [loadingSkills, setLoadingSkills] = useState(false);
+  const [slashErrorMessage, setSlashErrorMessage] = useState("");
   const [draftFastEnabled, setDraftFastEnabled] = useState(false);
   const [threadFastOverride, setThreadFastOverride] = useState<{ readonly threadId: string; readonly enabled: boolean } | null>(null);
   const [fastWriteTick, setFastWriteTick] = useState(0);
@@ -4207,6 +4211,7 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     });
     if (!target) {
       setLoadingSkills(false);
+      setSlashErrorMessage("");
       const isCodexProjectlessCreate = authenticated && creating && !readNonEmptyString(selectedProjectId) && activeBackend === "codex";
       if (isCodexProjectlessCreate && codexGlobalSkillsRef.current.scope === authScope) {
         setSlashItems(codexGlobalSkillsRef.current.items);
@@ -4217,6 +4222,7 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     }
     let cancelled = false;
     setLoadingSkills(true);
+    setSlashErrorMessage("");
     void composer
       .loadSkills(target)
       .then(snap => {
@@ -4226,9 +4232,14 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
           codexGlobalSkillsRef.current = { scope: authScope, items: mapSkillCatalogToSlashItems(extractCodexGlobalSkills(rawSkills), "codex") };
         }
         setSlashItems(mapSkillCatalogToSlashItems(rawSkills, target.backend));
+        setSlashErrorMessage("");
       })
-      .catch(() => {
-        if (!cancelled) setSlashItems([]);
+      .catch(error => {
+        if (!cancelled) {
+          // 按 6072e9be6 恢复（LP-0210）：旧位置 session-menu-controller.js:1839，Skill 读取失败时保留错误文案供斜杠菜单顶部提示，不隐藏底部内置命令。
+          setSlashItems([]);
+          setSlashErrorMessage(error instanceof Error && error.message ? error.message : "读取 Skill 列表失败");
+        }
       })
       .finally(() => {
         if (!cancelled) setLoadingSkills(false);
@@ -4951,6 +4962,7 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     gitBranch,
     slashItems,
     loadingSkills,
+    slashErrorMessage,
     fastMode,
     onToggleFastMode,
     promptOptimization,

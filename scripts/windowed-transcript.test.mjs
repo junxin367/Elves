@@ -5,11 +5,9 @@
 // 注：原基线中依赖已删除旧 Vanilla DOM 视图（conversation-pane.js / history-view.js / items.js / tool-output.js）的 25 个集成用例已记录于 temp/protocol-migration-report.md。
 
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
-import { registerHooks } from "node:module";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { addDualMock, ensureProtocolTsHook } from "./fixtures/logic-parity-test-helpers.mjs";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
 import { makeMockDomLinksNonEnumerable } from "./harness-test-safety.mjs";
 import { ensureWorkspaceTsHooks, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
@@ -21,36 +19,6 @@ ensureWorkspaceTsHooks();
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 const PROTOCOL_ROOT = path.join(REPO_ROOT, "apps/elves-workspace/src/protocol");
 const HARNESS_ROOT = path.join(REPO_ROOT, "assets/harness");
-
-let protocolTsHookReady = false;
-function ensureProtocolTsHook() {
-  if (protocolTsHookReady) return;
-  protocolTsHookReady = true;
-  registerHooks({
-    resolve(specifier, context, nextResolve) {
-      try {
-        return nextResolve(specifier, context);
-      } catch (err) {
-        if (specifier.startsWith("file:")) {
-          const u = new URL(specifier);
-          const cleanPath = fileURLToPath(u);
-          if (!cleanPath.endsWith(".ts") && !cleanPath.endsWith(".js") && existsSync(cleanPath + ".ts")) {
-            const nextUrl = pathToFileURL(cleanPath + ".ts");
-            nextUrl.search = u.search;
-            nextUrl.hash = u.hash;
-            return nextResolve(nextUrl.href, context);
-          }
-        }
-        throw err;
-      }
-    },
-  });
-}
-
-function addDualMock(mocks, relNoExt, value) {
-  mocks[relNoExt] = value;
-  mocks[relNoExt + ".ts"] = value;
-}
 
 const {
   WINDOW_MODES,

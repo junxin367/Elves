@@ -74,7 +74,12 @@ import { ComposerFileMentionStateContext, type FileMentionMenuPhase } from "./co
 import { type GoalComposerRecoveryBannerProps, type GoalComposerRecoveryRecord, resolveGoalComposerRecoveryModel } from "./conversation/ComposerAuxBars";
 import type { GoalRecoveryNotice } from "./conversation/GoalBannerCard";
 import { GoalEditDialog } from "./conversation/GoalEditDialog";
-import { type MergeableOrdinaryDraftLike, selectRecallableLastQueuedMessage, withdrawQueuedMessageToOrdinaryDraft } from "./conversation/queuedWithdrawModel";
+import {
+  type MergeableOrdinaryDraftLike,
+  mergeOrdinaryDrafts,
+  selectRecallableLastQueuedMessage,
+  withdrawQueuedMessageToOrdinaryDraft,
+} from "./conversation/queuedWithdrawModel";
 import { createPromptEndFocusController, focusPromptEditorAtEnd, registerPromptEndFocusSyncListener } from "./conversation/prosemirrorPromptBridge";
 import { mapTurnIndexResponseToNavEntries, mapTurnJumpOutcomeToNavResult, useUserMessageNavRemote } from "./conversation/useUserMessageNavRemote";
 import { scheduleNavIdleTask } from "./conversation/UserMessageNavRail";
@@ -3174,6 +3179,12 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     latestHistoryReadFailed: false,
     historyError: "",
   });
+  const activeMainHistoryError =
+    !creating && selectedThreadId
+      ? threadLoadError?.threadId === selectedThreadId
+        ? threadLoadError.message
+        : (readNonEmptyString(threadSlice?.historyError) ?? "")
+      : "";
   mainPaneLiveRef.current = {
     selectedThreadId: creating ? null : selectedThreadId,
     creating,
@@ -3182,12 +3193,13 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     bindingEpoch: selectionMetaRef.current.epoch,
     bindingToken: selectionMetaRef.current.token,
     historyInitialized: Boolean(
-      !creating && selectedThreadId && threadSlice?.thread?.id === selectedThreadId && threadSlice.syncState !== "stale" && !threadLoadError,
+      !creating && selectedThreadId && threadSlice?.thread?.id === selectedThreadId && threadSlice.syncState !== "stale" && !activeMainHistoryError,
     ),
     transcriptChecking: Boolean(!creating && selectedThreadId && (!threadSlice?.thread || threadSlice.thread.id !== selectedThreadId)),
     threadReadFailed: Boolean(!creating && selectedThreadId && threadLoadError?.threadId === selectedThreadId),
-    latestHistoryReadFailed: false,
-    historyError: !creating && selectedThreadId && threadLoadError?.threadId === selectedThreadId ? threadLoadError.message : "",
+    // 按 6072e9be6 恢复（LP-0566）：同步反映真实历史读取失败态，不再写死 false。
+    latestHistoryReadFailed: Boolean(activeMainHistoryError),
+    historyError: activeMainHistoryError,
   };
   useEffect(() => {
     // 按 6072e9be6 恢复（LP-0208 / LP-0324 / LP-0679 / LP-0557 / LP-0113）：向 protocol/core/pane-registry 注册 React 主面板适配器，
@@ -3339,6 +3351,31 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       if (draftFlushTimerRef.current === timer) draftFlushTimerRef.current = null;
     };
   }, [authState.authenticated, composer, creating, draft, selectedThreadId]);
+
+  const initialDraftRestoredKeyRef = useRef<string | null>(null);
+  // 按 6072e9be6 恢复（LP-0679 / LP-0572）：冷加载或刷新回到 #thread=<id> 时主动恢复已落盘草稿，避免 beforeunload 写盘后刷新输入框仍为空。
+  useEffect(() => {
+    if (!authState.authenticated || creating || !selectedThreadId || !authScopeKey) return;
+    const restoreKey = `${authScopeKey}:${selectedThreadId}`;
+    if (initialDraftRestoredKeyRef.current === restoreKey) return;
+    initialDraftRestoredKeyRef.current = restoreKey;
+    const startScope = authScopeRef.current;
+    const startEpoch = selectionMetaRef.current.epoch;
+    let cancelled = false;
+    void composer
+      .loadDraft(selectedThreadId)
+      .then(loaded => {
+        if (cancelled || !loaded || isComposerDraftEmpty(loaded)) return;
+        if (authScopeRef.current !== startScope || selectionMetaRef.current.epoch !== startEpoch) return;
+        if (workspaceStores.session.getState().selectedThreadId !== selectedThreadId) return;
+        if (draftDirtyRef.current || !isComposerDraftEmpty(draftRef.current) || inlineOpRef.current.editId || aux.editingQueued) return;
+        setDraft({ ...EMPTY_COMPOSER_DRAFT, ...loaded });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [authScopeKey, authState.authenticated, aux.editingQueued, composer, creating, selectedThreadId]);
 
   // 按 6072e9be6 恢复（LP-0031）：加载侧边会话期间若用户点击或聚焦回主会话区，立即撤销延迟聚焦令牌防止迟到抢焦。
   useEffect(() => {
@@ -3658,6 +3695,19 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           focusPromptEditorAtEnd(composerEditorHandleRef.current);
         }
       },
+      // 按 6072e9be6 恢复（LP-0521 / LP-0572）：旧位置 assets/harness/features/composer/draft-restore.js:440-486
+      // 放弃等待或 404 确认失败后，仅当当前槽位匹配、不在编辑态且当前草稿为空或同内容时直接恢复到输入框。
+      onAutoRestoreDraft: (threadId, nextDraft) => {
+        const matchesView = threadId === null ? creating : !creating && selectedThreadId === threadId;
+        if (!matchesView) return "inactive";
+        if (inlineOpRef.current.editId || aux.editingQueued) return "blocked";
+        const incoming = nextDraft as unknown as ComposerDraftPayload;
+        const existing = draftRef.current;
+        if (!isComposerDraftEmpty(existing) && !matchingDraft(existing, incoming as unknown as Record<string, unknown>)) return "blocked";
+        draftDirtyRef.current = true;
+        setDraft({ ...EMPTY_COMPOSER_DRAFT, ...incoming });
+        return "applied";
+      },
       selectNotificationThread: async threadId => {
         const known =
           sessionState.sidebar?.threads?.find(item => item.id === threadId) ??
@@ -3686,6 +3736,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         openNativeProject: null,
         getSelectionVersion: null,
         onApplyWithdrawnDraft: null,
+        onAutoRestoreDraft: null,
         selectNotificationThread: null,
         rememberCurrentDraft: null,
         hasUnsentDraft: null,
@@ -3696,6 +3747,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     };
   }, [
     authState.authenticated,
+    aux.editingQueued,
     checkThreadHasUnsentDraft,
     clearQueuedEditMeta,
     composer,
@@ -3809,7 +3861,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           deleting: selectedThreadDeleting,
           editingMessage: Boolean(inlineOpRef.current.editId),
           editingQueued: aux.editingQueued,
-          fastSaving: aux.fastMode?.loading === true,
+          fastSaving: aux.fastMode?.saving === true,
           permissionsSaving: aux.permissionSaving,
           hasPendingReceipt: Boolean(livePending && livePending.state !== "failed"),
           attachmentsLoading: attachmentsLoadingNow,
@@ -3887,7 +3939,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       aux.explicitDraftPermissionMode,
       aux.fastMode?.disabled,
       aux.fastMode?.enabled,
-      aux.fastMode?.loading,
+      aux.fastMode?.saving,
       aux.permissionSaving,
       aux.queueInsertBeforeIds,
       clearQueuedEditMeta,
@@ -4298,7 +4350,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         deleting: selectedThreadDeleting,
         sending: mainTargetSending,
         stopping: isStoppingRun,
-        fastSaving: aux.fastMode?.loading === true,
+        fastSaving: aux.fastMode?.saving === true,
         busy: mainTargetBusy,
         hasPendingReceipt: hasActivePendingReceipt,
         compacting: compactionLocked,
@@ -4346,7 +4398,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     authState.capabilities.codexTurnRetry,
     authState.readOnly,
     aux.editingQueued,
-    aux.fastMode?.loading,
+    aux.fastMode?.saving,
     compactionLocked,
     creating,
     hasActivePendingReceipt,
@@ -4612,6 +4664,10 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       const threadQueuedBusy = [...queuedActionBusy].some(key => key.startsWith(`${targetThreadId}:`));
       mainWithdrawingQueuedRef.current = true;
       setMainWithdrawingQueued(true);
+      const isStillCurrent = () =>
+        selectionMetaRef.current.epoch === startEpoch &&
+        activeComposerTargetRef.current.threadId === targetThreadId &&
+        activeComposerTargetRef.current.authEpoch === startAuthEpoch;
       try {
         const outcome = await withdrawQueuedMessageToOrdinaryDraft({
           supportsQueuedWithdrawDraft: authState.capabilities.queuedWithdrawDraft === true,
@@ -4632,10 +4688,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             instanceDisabled: activeInstanceDisabled,
             inlineEditing: Boolean(inlineOp.editId),
           },
-          isStillCurrent: () =>
-            selectionMetaRef.current.epoch === startEpoch &&
-            activeComposerTargetRef.current.threadId === targetThreadId &&
-            activeComposerTargetRef.current.authEpoch === startAuthEpoch,
+          isStillCurrent,
           withdrawFromServer: recoveryDraft => approval.withdrawQueuedMessageToDraft(OWNER, targetThreadId, itemId, { recoveryDraft }),
           showNotice,
         });
@@ -4644,6 +4697,20 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           return;
         }
         if (outcome.draft) {
+          // 按 6072e9be6 恢复（LP-0652）：旧位置 assets/harness/features/queue/queued-edit.js:465-486,663-674
+          // 若 removeQueued 返回时已切离原会话，仅按授权世代一致将取回草稿合入原会话磁盘草稿，绝不覆写当前会话输入框。
+          if (outcome.stale || !isStillCurrent()) {
+            if (activeComposerTargetRef.current.authEpoch === startAuthEpoch) {
+              const existing = (await composer.loadDraft(targetThreadId).catch(() => null)) as MergeableOrdinaryDraftLike | null;
+              const merged = mergeOrdinaryDrafts(existing, outcome.draft as unknown as MergeableOrdinaryDraftLike, {
+                removedId: itemId,
+                currentQueueIds,
+              });
+              const nextDiskDraft: ComposerDraftPayload = { ...EMPTY_COMPOSER_DRAFT, ...(merged as unknown as Partial<ComposerDraftPayload>) };
+              void composer.saveDraft(targetThreadId, nextDiskDraft).catch(() => {});
+            }
+            return;
+          }
           const nextDraft: ComposerDraftPayload = { ...EMPTY_COMPOSER_DRAFT, ...draftRef.current, ...outcome.draft };
           updateDraft(() => nextDraft);
           void composer.saveDraft(targetThreadId, nextDraft).catch(() => {});
@@ -6820,6 +6887,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           supportsRemoteQueue: threadCapsRec?.remoteQueue === true,
           queueSendNowSupported: threadCapsRec?.queueSendNow === true,
           queueBusy: Boolean(mainTargetBusy || isStoppingRun || hasActivePendingReceipt || mainWithdrawingQueued || displayFallback.fromDisplayCache),
+          // 按 6072e9be6 恢复（LP-0057）：旧位置 queued-edit-recovery.js:122，仅反映在途写活动，排除待确认回执本身以避免「已人工确认」死锁。
+          queuedEditRecoveryBusy: Boolean(mainTargetBusy || isStoppingRun || mainWithdrawingQueued || displayFallback.fromDisplayCache),
           // 按 6072e9be6 恢复（LP-0642 / LP-0645 / LP-0078）：队列写操作异常与失败结果经 notifyDockOutcome 按 threadId 隔离提示，后台不串显。
           onReorderQueued: withThread((tid, ids: readonly string[]) => notifyDockOutcome(approval.reorderQueuedMessages(OWNER, tid, queuedIds, ids), tid)),
           onSteerQueued: withThread((tid, item: QueueDisplayItem) => notifyDockOutcome(approval.steerQueuedMessage(OWNER, tid, item.id), tid)),
@@ -6850,7 +6919,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           editingQueued: aux.editingQueued,
           queuedEditState: aux.queuedEditState,
           permissionsSaving: aux.permissionSaving,
-          fastSaving: aux.fastMode?.loading === true,
+          fastSaving: aux.fastMode?.saving === true,
           quotaLimited: threadRec?.quotaLimited === true,
           compactionInProgress,
           onUndoQueuedEdit: () => aux.clearQueuedEditMeta(),
@@ -6988,6 +7057,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           hasProject: Boolean(creating ? selectedProjectId : activeThreadMeta?.cwd),
           slashItems: aux.slashItems,
           loadingSkills: aux.loadingSkills,
+          slashErrorMessage: aux.slashErrorMessage,
           gitBranch: aux.gitBranch,
           fastMode: aux.fastMode,
           onToggleFastMode: aux.onToggleFastMode,
@@ -7424,7 +7494,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
                 instanceReady: activeInstanceReady,
                 readOnly: authState.readOnly,
                 deletionLocked: selectedThreadDeleting,
-                fastSaving: aux.fastMode?.loading === true,
+                fastSaving: aux.fastMode?.saving === true,
                 compactionLocked,
                 activeThread: isRunning,
                 bindingEpoch: selectionMetaRef.current.epoch,
@@ -7462,7 +7532,11 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
               }
             }
           }),
-          historyLoading: !creating && Boolean(selectedThreadId) && transcriptItems.length === 0 && loadingThreadId === selectedThreadId,
+          historyLoading:
+            !creating &&
+            Boolean(selectedThreadId) &&
+            transcriptItems.length === 0 &&
+            (loadingThreadId === selectedThreadId || threadSlice?.transcriptChecking === true),
           // 按 6072e9be6 恢复（LP-0561）：已有消息时同样透传 historyError 与 historyErrorCode，供正文顶部渲染重试条并区分同步中状态。
           historyError:
             !creating && selectedThreadId

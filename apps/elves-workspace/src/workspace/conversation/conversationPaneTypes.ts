@@ -101,6 +101,8 @@ export interface ConversationPaneProps extends Partial<ConversationDockStageOpti
   readonly queuedMessages?: readonly QueuedMessageItem[];
   readonly supportsRemoteQueue?: boolean;
   readonly queueBusy?: boolean;
+  /** 按 6072e9be6 恢复（LP-0057）：仅反映在途写活动，排除待确认回执本身以避免「已人工确认」死锁 */
+  readonly queuedEditRecoveryBusy?: boolean;
   readonly queuedEditRecovery?: QueuedEditRecoveryState | null;
   readonly onReorderQueued?: (nextOrderIds: readonly string[]) => void;
   readonly onEditQueued?: (item: QueuedMessageItem) => void;

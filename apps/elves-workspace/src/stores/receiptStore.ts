@@ -1030,35 +1030,48 @@ function removeLegacyRecordsFromSingleStorage(
   clearedIds: ReadonlySet<string>,
 ): void {
   if (!storage || clearedIds.size === 0) return;
-  const raw = storage.getItem(LEGACY_PENDING_STORAGE_KEY);
-  if (!raw) return;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return;
-  }
-  const list = Array.isArray(parsed) ? parsed : parsed && typeof parsed === "object" ? [parsed] : [];
-  let changed = false;
-  const kept = list.filter(item => {
-    if (!item || typeof item !== "object" || Array.isArray(item)) return true;
-    const rec = item as Record<string, unknown>;
-    const recScope = legacyRecordScope(rec);
-    if (targetScope && recScope && recScope !== targetScope) return true;
-    const recId = typeof rec.id === "string" ? rec.id.trim() : "";
-    const payload = rec.payload && typeof rec.payload === "object" && !Array.isArray(rec.payload) ? (rec.payload as Record<string, unknown>) : null;
-    const recClientId = typeof payload?.clientUserMessageId === "string" ? payload.clientUserMessageId.trim() : "";
-    if ((recId && clearedIds.has(recId)) || (recClientId && clearedIds.has(recClientId))) {
-      changed = true;
-      return false;
+  // 按 6072e9be6 恢复（LP-0319）：旧位置 assets/harness/features/conversation/receipt-context.js:13-40
+  // 单条回执结案时同步清理 elves-pending 与历史 elves-pending:side:* 中匹配作用域与 ID 的残留记录。
+  const keys = new Set<string>([LEGACY_PENDING_STORAGE_KEY]);
+  const sidePrefix = `${LEGACY_PENDING_STORAGE_KEY}:side:`;
+  const len = typeof storage.length === "number" ? storage.length : 0;
+  if (typeof storage.key === "function") {
+    for (let i = 0; i < len; i += 1) {
+      const k = storage.key(i);
+      if (k && k.startsWith(sidePrefix)) keys.add(k);
     }
-    return true;
-  });
-  if (!changed) return;
-  if (kept.length === 0) {
-    storage.removeItem?.(LEGACY_PENDING_STORAGE_KEY);
-  } else {
-    storage.setItem(LEGACY_PENDING_STORAGE_KEY, JSON.stringify(Array.isArray(parsed) ? kept : kept[0]));
+  }
+  for (const key of keys) {
+    const raw = storage.getItem(key);
+    if (!raw) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      continue;
+    }
+    const list = Array.isArray(parsed) ? parsed : parsed && typeof parsed === "object" ? [parsed] : [];
+    let changed = false;
+    const kept = list.filter(item => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return true;
+      const rec = item as Record<string, unknown>;
+      const recScope = legacyRecordScope(rec);
+      if (targetScope && recScope && recScope !== targetScope) return true;
+      const recId = typeof rec.id === "string" ? rec.id.trim() : "";
+      const payload = rec.payload && typeof rec.payload === "object" && !Array.isArray(rec.payload) ? (rec.payload as Record<string, unknown>) : null;
+      const recClientId = typeof payload?.clientUserMessageId === "string" ? payload.clientUserMessageId.trim() : "";
+      if ((recId && clearedIds.has(recId)) || (recClientId && clearedIds.has(recClientId))) {
+        changed = true;
+        return false;
+      }
+      return true;
+    });
+    if (!changed) continue;
+    if (kept.length === 0) {
+      storage.removeItem?.(key);
+    } else {
+      storage.setItem(key, JSON.stringify(Array.isArray(parsed) ? kept : kept[0]));
+    }
   }
 }
 

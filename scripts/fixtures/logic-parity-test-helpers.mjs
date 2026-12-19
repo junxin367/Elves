@@ -1,12 +1,15 @@
 // 逻辑对齐回归测试共享夹具与准备辅助函数：
 // 统一收敛 html-preview / workspace-tabs / phase3-settings 之间的重复虚拟构建、SSR 服务器与测试桩构造，
 // 仅承载准备代码，不含任何测试断言。
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { registerHooks } from "node:module";
 import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { build, createServer as createViteServer } from "vite";
 import { DEFAULT_HARNESS_MIME_TYPES } from "../harness-browser-static-server.mjs";
+import { withHarnessMocks } from "../harness-esm-loader.mjs";
 
 export async function buildVirtualWorkspaceFixtureRoutes({ repoRoot, pluginName, virtualEntryId, virtualEntryCode }) {
   const uiSrcRoot = path.join(repoRoot, "packages", "elves-ui", "src");
@@ -509,4 +512,79 @@ export async function triggerOnboardingDialog(drv, authHarness, findTreeNodes) {
   findTreeNodes(initialTree, n => n.type === authHarness.env.Button && n.props.id === "settings-general-login-entry")[0].props.onClick();
   await new Promise(r => setImmediate(r));
   return drv.render();
+}
+
+let protocolTsHookReady = false;
+export function ensureProtocolTsHook() {
+  if (protocolTsHookReady) return;
+  protocolTsHookReady = true;
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      try {
+        return nextResolve(specifier, context);
+      } catch (err) {
+        if (specifier.startsWith("file:")) {
+          const u = new URL(specifier);
+          const cleanPath = fileURLToPath(u);
+          if (!cleanPath.endsWith(".ts") && !cleanPath.endsWith(".js") && existsSync(cleanPath + ".ts")) {
+            const nextUrl = pathToFileURL(cleanPath + ".ts");
+            nextUrl.search = u.search;
+            nextUrl.hash = u.hash;
+            return nextResolve(nextUrl.href, context);
+          }
+        }
+        if ((specifier.startsWith("./") || specifier.startsWith("../")) && context.parentURL?.startsWith("file:")) {
+          const parentPath = fileURLToPath(context.parentURL);
+          const cleanPath = path.resolve(path.dirname(parentPath), specifier);
+          if (!cleanPath.endsWith(".ts") && !cleanPath.endsWith(".js")) {
+            if (existsSync(cleanPath + ".ts")) {
+              return nextResolve(pathToFileURL(cleanPath + ".ts").href, context);
+            }
+            const indexTs = path.join(cleanPath, "index.ts");
+            if (existsSync(indexTs)) {
+              return nextResolve(pathToFileURL(indexTs).href, context);
+            }
+          }
+        }
+        throw err;
+      }
+    },
+  });
+}
+
+export function addDualMock(mocks, relNoExt, value) {
+  mocks[relNoExt] = value;
+  mocks[relNoExt + ".ts"] = value;
+}
+
+// apps/elves/web/*.js 是无 import/export 的浏览器传统脚本；按 harnessLoader 查询串强制以 ESM 格式加载，
+// 使每次测试实例按 URL 隔离执行而不落入 CJS require.cache，零 vm / 源码切片依赖。
+export async function withWebScript(webRoot, relPath, globals, fn) {
+  const hook = registerHooks({
+    load(url, context, nextLoad) {
+      if (url.startsWith("file:") && url.includes("harnessLoader=")) {
+        const clean = new URL(url);
+        clean.search = "";
+        const filePath = path.resolve(fileURLToPath(clean));
+        const normalizedRoot = process.platform === "win32" ? webRoot.toLowerCase() : webRoot;
+        const normalizedFile = process.platform === "win32" ? filePath.toLowerCase() : filePath;
+        if (normalizedFile.startsWith(normalizedRoot)) {
+          return { format: "module", source: readFileSync(filePath, "utf8"), shortCircuit: true };
+        }
+      }
+      return nextLoad(url, context);
+    },
+  });
+  try {
+    return await withHarnessMocks(
+      {},
+      async loader => {
+        await loader.importModule(relPath);
+        return fn(loader);
+      },
+      { assetRoot: webRoot, globals },
+    );
+  } finally {
+    hook.deregister();
+  }
 }

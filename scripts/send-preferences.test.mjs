@@ -1100,6 +1100,36 @@ test("[LP-0478] + 菜单独立能力门控：目标独立于定时发送、文�
   assert.equal(fullLabels.find(item => item.id === "goal")?.label, "取消目标模式");
   assert.equal(fullLabels.find(item => item.id === "files")?.label, "添加文件或文件夹");
   assert.equal(fullLabels.find(item => item.id === "images")?.label, "添加图片");
+
+  // 4) LP-0478 第二轮回归：走 PromptComposerControls.buildComposerAddMenuBaseProps 生产路径，即便上游传入 onSetScheduledAt 也不得在「+」菜单残留「定时发送」
+  const controlsMod = await loadWorkspaceSsrModule("/src/workspace/conversation/PromptComposerControls.tsx");
+  const prodAddProps = controlsMod.buildComposerAddMenuBaseProps(
+    {
+      props: {
+        backend: "codex",
+        capabilities: DEFAULT_ADD_MENU_CAPABILITIES,
+        onSetScheduledAt() {},
+        onTriggerCompaction() {},
+        onToggleGoalMode() {},
+        onAddAttachments() {},
+      },
+      isDisabled: false,
+      selectedThreadId: "lpv-t478-full",
+      threadMeta: null,
+      goalSupported: true,
+      localFilesSupported: true,
+      imagesDisabled: false,
+      onOpenScheduleDialog() {},
+      onTriggerAttach() {},
+    },
+    null,
+  );
+  const prodItems = menusMod.buildComposerAddMenuItems(prodAddProps);
+  assert.equal(
+    prodItems.some(item => item.id === "schedule" || String(item.label).includes("定时发送")),
+    false,
+    "生产「+」菜单不得残留 W1 已删除的「定时发送」项",
+  );
 });
 
 // LP-0481：主操作按钮 aria-label、受限降级与 5 种能力阻塞 title（桌面/触屏/Android）

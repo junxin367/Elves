@@ -271,7 +271,7 @@ function TranscriptInvariantsApp() {
   );
 
   const waitTrackTransitionEnd = useCallback(
-    (propertyName: string, fallbackMs: number, onDone: () => void) => {
+    (propertyName: string, fallbackMs: number, onDone: () => void, isSettled?: () => boolean) => {
       const ws = workspaceRef.current;
       let finished = false;
       const finish = () => {
@@ -286,11 +286,24 @@ function TranscriptInvariantsApp() {
       };
       const onEnd = (ev: TransitionEvent) => {
         if (ev.target === ws && ev.propertyName === propertyName) {
+          // 反向打断（如展开中途立即收起）时，忽略上一阶段过渡抵达终点派发的陈旧 transitionend，待目标轨道真实收敛后再解锁锚点。
+          if (isSettled && !isSettled()) return;
           finish();
         }
       };
       if (ws) ws.addEventListener("transitionend", onEnd);
-      transitionTimerRef.current = window.setTimeout(finish, fallbackMs);
+      // 8 槽高并发 + 4x CPU 节流下兜底定时器可能早于 CSS 轨道过渡完成，若目标仍未收敛则按 120ms 步长最多顺延 6 次。
+      let retries = 0;
+      const onFallback = () => {
+        if (finished) return;
+        if (isSettled && !isSettled() && retries < 6) {
+          retries += 1;
+          transitionTimerRef.current = window.setTimeout(onFallback, 120);
+          return;
+        }
+        finish();
+      };
+      transitionTimerRef.current = window.setTimeout(onFallback, fallbackMs);
     },
     [],
   );
@@ -345,11 +358,19 @@ function TranscriptInvariantsApp() {
         transitionTimerRef.current = window.setTimeout(() => {
           setReaderEntering(false);
           setReaderClosing(true);
-          waitTrackTransitionEnd("--workspace-reader-track", 520, () => {
-            setReaderOpen(false);
-            setReaderClosing(false);
-            orchestratorRef.current?.onUnlockAnchor(token);
-          });
+          waitTrackTransitionEnd(
+            "--workspace-reader-track",
+            520,
+            () => {
+              setReaderOpen(false);
+              setReaderClosing(false);
+              orchestratorRef.current?.onUnlockAnchor(token);
+            },
+            () => {
+              const raw = workspaceRef.current ? window.getComputedStyle(workspaceRef.current).getPropertyValue("--workspace-reader-track") : "";
+              return (parseFloat(raw) || 0) <= 0.5;
+            },
+          );
         }, 80);
       });
     },

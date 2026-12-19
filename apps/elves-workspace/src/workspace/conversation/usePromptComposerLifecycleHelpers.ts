@@ -351,7 +351,8 @@ export function validatePromptComposerSubmission(props: PromptComposerProps): Pr
   }
   // 按 6072e9be6 恢复（LP-0540）：旧位置 assets/harness/features/composer/session-send-controller.js:1520-1543
   // Fast/权限保存中、待确认回执与附件读取中在 UI 提交入口即刻提示并拦截，与 composerController 双层对齐。
-  if (props.fastMode?.loading === true) {
+  // 按 6072e9be6 修复（LP-0207）：仅实际写入保存 Fast（saving）时拦截提交，模型目录冷启动 loading 不得阻断发送。
+  if (props.fastMode?.saving === true) {
     return { message: "正在保存 Fast 设置，请稍后再发送" };
   }
   const extProps = props as PromptComposerProps & {

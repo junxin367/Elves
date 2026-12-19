@@ -206,6 +206,27 @@ const toSessionSidebarState = (snapshot: RawSidebarResponse): SidebarState => ({
   hasMore: Boolean(snapshot.hasMore || snapshot.nextCursor),
 });
 
+/**
+ * 按 6072e9be6 恢复（LP-0089）：将 Zustand `sessionStore.sidebar`（threads/pinned/projects）
+ * 转换回协议层 `core/state.ts` 预期的 `{ recent, pinnedThreads, projects }` 结构，避免
+ * `markSidebarThreadReadLocally` 等协议函数读取 `value.recent.forEach` 抛出 TypeError。
+ */
+export function toProtocolSidebarMirror(sidebar: SidebarState): Record<string, unknown> {
+  const raw = sidebar as SidebarState & {
+    readonly recent?: readonly SidebarThreadSummary[];
+    readonly pinnedThreads?: readonly SidebarThreadSummary[];
+  };
+  return {
+    ...sidebar,
+    recent: Array.isArray(raw.recent) ? [...raw.recent] : Array.isArray(sidebar.threads) ? [...sidebar.threads] : [],
+    pinnedThreads: Array.isArray(raw.pinnedThreads) ? [...raw.pinnedThreads] : Array.isArray(sidebar.pinned) ? [...sidebar.pinned] : [],
+    projects: (sidebar.projects ?? []).map(project => ({
+      ...project,
+      threads: Array.isArray(project.threads) ? [...project.threads] : [],
+    })),
+  };
+}
+
 const findThreadInSnapshot = (snapshot: RawSidebarResponse | null, threadId: string | null): SidebarThreadEntry | null =>
   snapshot && threadId
     ? ([snapshot.recent, snapshot.pinnedThreads, ...(snapshot.projects ?? []).map(p => p.threads)].flatMap(l => l ?? []).find(item => item.id === threadId) ??

@@ -551,7 +551,8 @@ export function buildPromptComposerRuntimeView(
 
   const isQuotaLimited = !props.creating && !props.editingQueued && (props.quotaLimited === true || threadMetaRec?.quotaLimited === true);
   const resolvedPermissionsSaving = Boolean(extendedProps.permissionsSaving === true || extendedProps.permissionSaving === true);
-  const resolvedFastSaving = Boolean(extendedProps.fastSaving === true || props.fastMode?.loading === true);
+  // 按 6072e9be6 修复（LP-0207）：旧位置 composer-view-model.js:577；仅实际写入保存（saving）阻塞发送，不得因目录加载（loading）误置 fast-saving。
+  const resolvedFastSaving = Boolean(extendedProps.fastSaving === true || props.fastMode?.saving === true);
   const resolvedEditingQueuedLoading = Boolean(
     extendedProps.queuedEditState === "starting" || extendedProps.editingQueuedRecord?.state === "starting" || extendedProps.editingQueuedRecord?.hydrating,
   );

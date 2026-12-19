@@ -5027,6 +5027,53 @@ test("[LP-0207] Codex 新建等待模型目录保留记住的模型与深度；�
     assert.equal(sendActions.length, 1);
     ctrl.dispose();
   }
+
+  // 3) 第二轮回归（LP-0207）：无缓存冷启动模型目录加载期间，Fast 按钮自身可显示 loading，但不得误置 saving=true 以“正在保存 Fast 设置”锁死发送按钮
+  {
+    const auxMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
+    const vmMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerViewModel.ts");
+    const fastPending = auxMod.resolveComposerFastModeView({
+      capabilities: { fastMode: true, serviceFastMode: true },
+      backend: "codex",
+      creating: true,
+      selectedThreadId: null,
+      selectedModelId: "gpt-6.3-astra",
+      modelCatalog: { models: [], loadedAt: 0, ready: false },
+      preference: undefined,
+      writing: false,
+      connected: true,
+      readOnly: false,
+    });
+    assert.equal(fastPending.state?.loading, true, "目录加载期间 Fast 按钮本身保持 loading");
+    assert.equal(fastPending.state?.saving, false, "目录加载期间 writing=false 时不得将 fastMode.saving 标为 true");
+
+    const runtimeView = vmMod.buildPromptComposerRuntimeView(
+      {
+        backend: "codex",
+        creating: true,
+        capabilities: {
+          readOnly: false,
+          canSend: true,
+          canAttachImages: true,
+          canAttachFiles: true,
+          canUseSkills: true,
+          canQuote: true,
+          canEditMessages: true,
+        },
+        text: "LPV_WAIT_MODELS_207",
+        onTextChange: () => {},
+        connected: true,
+        fastMode: fastPending.state,
+      },
+      {
+        selectedThreadId: null,
+        sessionCapabilities: { fastMode: true, serviceFastMode: true, codexSessionDefaults: true },
+        threadMeta: null,
+      },
+    );
+    assert.notEqual(runtimeView.viewModel.blockedBy, "fast-saving", "目录加载期间不得以 fast-saving 拦截新建发送");
+    assert.equal(runtimeView.viewModel.sendDisabled, false, "目录加载期间 Codex 新建发送按钮不得被 Fast 加载态禁用");
+  }
 });
 
 test("[LP-0485] 切实例自动转内联前先同步附件禁用态，禁用时不触发 fetch，启用时正常转内联并保留超限图提示", async () => {

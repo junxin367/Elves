@@ -389,6 +389,12 @@ export interface ComposerRuntimeHooks {
     receipt: { readonly state: string; readonly result?: unknown },
     opts?: { readonly allowSelection?: boolean },
   ) => Promise<"pending" | "succeeded" | "failed" | "unknown" | void> | "pending" | "succeeded" | "failed" | "unknown" | void;
+  /** 按 6072e9be6 恢复（LP-0521 / LP-0572）：旧位置 draft-restore.js:440-486，槽位可安全回填时直接恢复草稿至输入框并清掉冗余恢复条 */
+  readonly onAutoRestoreDraft?: (
+    threadId: string | null,
+    draft: ComposerDraftPayload,
+    record: ExtendedFailedInputRecoveryRecord,
+  ) => Promise<boolean | "applied" | "inactive" | "blocked"> | boolean | "applied" | "inactive" | "blocked";
   readonly queueHooks?: ComposerQueueReceiptHooks;
 }
 
@@ -2152,7 +2158,15 @@ class ComposerControllerRuntime {
       const oldest = this.warmedAt.keys().next().value;
       if (oldest !== undefined) this.warmedAt.delete(oldest);
     }
-    void Promise.resolve(this.deps.callJson("/api/action/warmSession", { threadId: id }, { resourcePriority: "background" })).catch(() => {});
+    // 按 6072e9be6 恢复（LP-0547 / LP-0180）：旧位置 assets/harness/features/composer/warm.js:34 经 mutate 提交；
+    // 真实通道 requestRemote（channels.js:301）要求所有 /api/action/* 携带合法 Idempotency-Key 头，缺省会在发送前被拒绝且被静默吞错。
+    void Promise.resolve(
+      this.deps.callJson(
+        "/api/action/warmSession",
+        { threadId: id },
+        { idempotencyKey: createIdempotencyKey(this.deps.transport), resourcePriority: "background" },
+      ),
+    ).catch(() => {});
     return true;
   };
 
@@ -3094,14 +3108,50 @@ class ComposerControllerRuntime {
     }
     const recoveryDraft = normalizeDraft(pending.draft as ComposerSubmitDraft);
     if (!isComposerDraftEmpty(recoveryDraft)) {
-      await this.persistFailedRecovery({
+      const targetKey = action === "create" ? NEW_CHAT_DRAFT_KEY : (threadId ?? NEW_CHAT_DRAFT_KEY);
+      const effectiveScope = this.scope();
+      const saved = await this.persistFailedRecovery({
         id: receiptId,
-        key: action === "create" ? NEW_CHAT_DRAFT_KEY : (threadId ?? NEW_CHAT_DRAFT_KEY),
-        scope: this.scope(),
+        key: targetKey,
+        scope: effectiveScope,
         action: "sendMessage",
         reason,
         draft: recoveryDraft,
       });
+      // 按 6072e9be6 恢复（LP-0521 / LP-0572）：旧位置 assets/harness/features/composer/draft-restore.js:440-486
+      // 若宿主允许直接回填当前空/同内容输入框且非编辑态，或宿主尚未挂载/未打开该会话且磁盘槽位为空或同内容，
+      // 均同步落盘草稿并移除冗余失败恢复条（sessionRecovery 保留到成功发送）；仅当前会话编辑态或已有不同草稿时保留恢复条。
+      const targetThreadId = action === "create" ? null : threadId;
+      let shouldPersistAndClean = false;
+      if (typeof this.runtimeHooks.onAutoRestoreDraft === "function") {
+        const result = await this.runtimeHooks.onAutoRestoreDraft(targetThreadId, recoveryDraft, saved);
+        if (result === true || result === "applied") {
+          shouldPersistAndClean = true;
+        } else if (result === "inactive") {
+          const existingDisk = await this.draftAdapter.loadDraft(effectiveScope, targetThreadId).catch(() => null);
+          shouldPersistAndClean =
+            !existingDisk ||
+            isComposerDraftEmpty(existingDisk) ||
+            matchingDraft(existingDisk as unknown as Record<string, unknown>, recoveryDraft as unknown as Record<string, unknown>);
+        }
+      } else {
+        const existingDisk = await this.draftAdapter.loadDraft(effectiveScope, targetThreadId).catch(() => null);
+        shouldPersistAndClean =
+          !existingDisk ||
+          isComposerDraftEmpty(existingDisk) ||
+          matchingDraft(existingDisk as unknown as Record<string, unknown>, recoveryDraft as unknown as Record<string, unknown>);
+      }
+      if (shouldPersistAndClean) {
+        await this.draftAdapter.saveDraft(effectiveScope, targetThreadId, recoveryDraft);
+        if (!saved.sessionRecovery) {
+          await this.draftAdapter.removeFailedRecovery(effectiveScope, saved.id).catch(() => {});
+          const recoveryStore = this.resolveRecoveryStore();
+          if (recoveryStore) {
+            void Promise.resolve(recoveryStore.remove(effectiveScope, "failed", saved.id)).catch(() => {});
+          }
+          this.notifyFailedRecoveries();
+        }
+      }
     }
   }
 

@@ -683,3 +683,22 @@ export function resolveActivityStepDisplayMeta(step: ActivityStepItem, backgroun
     summaryAriaLabel,
   };
 }
+
+export interface ExitingTitleGhost {
+  readonly text: string;
+  readonly widthPx: number | null;
+  readonly fading: boolean;
+}
+
+export const nowTimestampMs = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
+
+export interface ActivitySmoothedDisplayOptions {
+  readonly groupId: string;
+  readonly blockId: string;
+  readonly steps: readonly ActivityStepItem[];
+  readonly running: boolean;
+  readonly preferActiveTool: boolean;
+  readonly pausedForApproval: boolean;
+  readonly reducedMotion: boolean;
+  readonly titleMeasureRef: { readonly current: HTMLSpanElement | null };
+}

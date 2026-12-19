@@ -2086,6 +2086,45 @@ test("LP-0531：focus/selectionchange 无需补空格恢复 / 与 @ 候选，且
     }),
   );
   assert.equal(/data-role="composer-attach-btn"[^>]*disabled=""/.test(partialEnabledHtml), false, "存在可用菜单项时 + 触发按钮不得置灰");
+
+  // 3) LP-0531 第二轮回归：走生产路径 buildComposerAddMenuBaseProps，即使上游传入 onSetScheduledAt 与 canUseGoalAndSchedule，也不得残留「定时发送」
+  const controlsMod = await loadComposerSsrModule("/src/workspace/conversation/PromptComposerControls.tsx");
+  const prodBaseProps = controlsMod.buildComposerAddMenuBaseProps(
+    {
+      props: {
+        backend: "codex",
+        capabilities: {
+          canUseGoalAndSchedule: true,
+          canManageAttachments: true,
+          canSwitchModel: true,
+          canSwitchReasoningEffort: true,
+          canSwitchPermissionMode: true,
+          canUseSkills: true,
+          canSend: true,
+          readOnly: false,
+        },
+        onSetScheduledAt() {},
+        onTriggerCompaction() {},
+        onToggleGoalMode() {},
+        onAddAttachments() {},
+      },
+      isDisabled: false,
+      selectedThreadId: "lpv-t531",
+      threadMeta: null,
+      goalSupported: true,
+      localFilesSupported: true,
+      imagesDisabled: false,
+      onOpenScheduleDialog() {},
+      onTriggerAttach() {},
+    },
+    null,
+  );
+  const prodItems = menusMod.buildComposerAddMenuItems(prodBaseProps);
+  assert.equal(
+    prodItems.some(item => item.id === "schedule" || String(item.label).includes("定时发送")),
+    false,
+    "LP-0531：生产「+」菜单不得残留 W1 已删除的「定时发送」项",
+  );
 });
 
 test("[LP-0528] ComposerToolbarMenus 与 ComposerToolbarMenusParts 拆解行数门禁（<=750 行）与全量导出完整性", async () => {

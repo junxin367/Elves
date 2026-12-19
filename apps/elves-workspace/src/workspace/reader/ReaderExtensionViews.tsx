@@ -678,7 +678,8 @@ export function TaskDetailView({
                 disabled={Boolean(stopAction.disabled)}
                 onClick={() => !stopAction.disabled && stopAction.action?.()}
               >
-                {stopAction.label}
+                {/* 按 6072e9be6 恢复（LP-0282）：停止请求在途保持「停止任务」锁宽文案，避免按钮随「正在请求停止」变宽推挤布局；无障碍名仍由 stopAccessibleLabel 表达。 */}
+                {stopAction.loading ? "停止任务" : stopAction.label}
               </Button>
             ) : null}
             {ended && Number.isInteger(task.exitCode) ? (

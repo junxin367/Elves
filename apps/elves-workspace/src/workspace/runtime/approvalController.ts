@@ -1159,6 +1159,10 @@ class ApprovalControllerRuntime {
         return { status: "unknown", requestId: request.id };
       }
       return this.settleAsyncErrorOrState(mapKey, record, classifyOperationErrorState(err), err.message);
+    } finally {
+      // 按 6072e9be6 恢复（LP-0229）：旧位置 assets/harness/features/approval-requests.js:411
+      // 异步回答提交结束后立即触发回执核对，确保 202 pending 遇 404 时及时转为 unknown + receiptMissing 并开放「查回执 / 已人工确认」。
+      void this.recoverAsyncQuestionReceipts();
     }
   };
 

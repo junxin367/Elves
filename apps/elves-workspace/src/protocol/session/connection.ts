@@ -155,7 +155,10 @@ export function readConnectionSession(
           connectionVersion !== connectionCycleVersion
         )
           return;
-        if ((channelRtts.get(measurement.origin)?.latencyVersion ?? 0) > latencyVersion) return;
+        const prevEntry: any = channelRtts.get(measurement.origin);
+        // 第二轮回归（LP-0095 / LP-0519）：同代次新鲜 ready 测速结果必须允许覆盖离线期间遗留的 unavailable 标记，
+        // 避免 latencyVersion 被失败递增压制导致 channels.js:220 orderedRoutes 永久锁死在不可用态。
+        if ((prevEntry?.latencyVersion ?? 0) > latencyVersion && !(measurement.status === "ready" && prevEntry?.status === "unavailable")) return;
         channelRtts.set(measurement.origin, { ...measurement, deviceId, nativeVersion, connectionVersion, latencyVersion });
         renderConnectionIndicator();
       },
@@ -362,13 +365,22 @@ export function setConnection(value?: any, { transport = undefined }: any = {}):
   if (!nextTransport) {
     setConnectionRtt(null);
     channelRtts.clear();
-  } else if (
-    connectionRtt &&
-    (connectionRtt.deviceId !== session?.device.id ||
-      connectionRtt.nativeVersion !== getNativeConnectionVersion() ||
-      connectionRtt.connectionVersion !== connectionCycleVersion)
-  )
-    setConnectionRtt(null);
+  } else {
+    // 第二轮回归（LP-0095 / LP-0519 / LP-0652）：传输层恢复在线后清理残留的 unavailable 通道测量，
+    // 防止 channels.js:220 orderedRoutes 持续拦截恢复后的写操作与回执查询（新故障仍会重新写入 unavailable）。
+    if (restored || transportChanged) {
+      for (const [origin, entry] of channelRtts) {
+        if (entry?.status === "unavailable") channelRtts.delete(origin);
+      }
+    }
+    if (
+      connectionRtt &&
+      (connectionRtt.deviceId !== session?.device.id ||
+        connectionRtt.nativeVersion !== getNativeConnectionVersion() ||
+        connectionRtt.connectionVersion !== connectionCycleVersion)
+    )
+      setConnectionRtt(null);
+  }
   renderConnectionIndicator();
   updateComposer();
   syncGoalLiveTimer();

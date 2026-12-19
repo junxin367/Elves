@@ -2185,6 +2185,33 @@ test("[LP-0091] 非主面板仅对明确终态/空闲状态触发轻量重读、
     assert.equal(live.getState().byThreadId[threadId]?.historyErrorCode, "");
     assert.ok(live.getState().byThreadId[threadId]?.turns.some(t => t.id === "t-hist-1"));
 
+    // 3a-2) LP-0566：/api/read/history 普通 500 失败即使调用方吞错（如冷启动 swallow），也须写入 liveStore.historyError 与 transcriptChecking=false
+    const err500Msg = "模拟首屏历史失败566";
+    const err500Ctrl = createConversationController({
+      paneId: "main-566",
+      paneKind: "main",
+      initialThreadId: "t-566-500",
+      threadLiveStore: live,
+      receiptStore: receipt,
+      sidebarStore: sb,
+      transport: {
+        getAuthScope: () => "r02-sync-dev",
+        requestJson: async reqPath => {
+          if (reqPath === "/api/read/thread") return { thread: { id: "t-566-500", title: "首屏失败" } };
+          if (reqPath === "/api/read/history") throw Object.assign(new Error(err500Msg), { status: 500, code: 500 });
+          return { ok: true };
+        },
+      },
+    });
+    await err500Ctrl.reloadThread("t-566-500").catch(() => {});
+    assert.equal(
+      live.getState().byThreadId["t-566-500"]?.historyError,
+      err500Msg,
+      "reloadThread 遇 /api/read/history 500 失败须写入 liveStore.historyError，避免冷启动 swallow 后退回「此会话暂无消息。」",
+    );
+    assert.equal(live.getState().byThreadId["t-566-500"]?.transcriptChecking, false, "历史 500 失败后须清除 transcriptChecking");
+    err500Ctrl.dispose();
+
     // 3b) /api/read/turnsAround 503 sessionStoreSyncing → 结构化同步中结果，重试后成功
     const jumpFail = await ctrl.jumpToTurn(threadId, { turnSeq: 2 });
     assert.equal(aroundCalls, 1);

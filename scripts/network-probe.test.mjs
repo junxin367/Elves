@@ -1717,6 +1717,24 @@ test("第 1 轮回归：在线直接切网首探失败自动入宽限态、宽�
       await clock.advance(4500);
       assert.equal(expiredCalled, 1, "后传入的 onExpire 与更短截止时间必须生效");
       assert.equal(coreState.getConnected(), false);
+
+      // 第二轮回归（LP-0095 / LP-0519 / LP-0652）：断线前/恢复期遗留在 channelRtts 中的 unavailable 标记，
+      // 在 setConnection(true, { transport: true }) 恢复在线后必须清理，否则 channels.js:220 orderedRoutes 持续拦截所有写操作与回执查询。
+      connState.channelRtts.set("http://127.0.0.1:46223", {
+        origin: "http://127.0.0.1:46223",
+        name: "127.0.0.1",
+        status: "unavailable",
+        deviceId: "dev-dual",
+        nativeVersion: 1,
+        connectionVersion: connState.connectionCycleVersion,
+        latencyVersion: connState.connectionLatencyVersion + 1,
+      });
+      connection.setConnection(true, { transport: true });
+      assert.equal(
+        connState.channelRtts.get("http://127.0.0.1:46223")?.status,
+        undefined,
+        "恢复在线后 setConnection(true, { transport: true }) 必须清除陈旧 unavailable 通道测量",
+      );
     },
   );
 

@@ -1,11 +1,10 @@
+import "./harness-test-safety.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { registerHooks } from "node:module";
 import { resolve } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
+import { withWebScript as withWebScriptAtRoot } from "./fixtures/logic-parity-test-helpers.mjs";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
 import { importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
@@ -30,37 +29,7 @@ function createDeferredTauriHost(extra = {}) {
   return { host, requests, completions };
 }
 
-// apps/elves/web/*.js 是无 import/export 的浏览器传统脚本；按 harnessLoader 查询串强制以 ESM 格式加载，
-// 使每次测试实例按 URL 隔离执行而不落入 CJS require.cache，零 vm / 源码切片依赖。
-async function withWebScript(relPath, globals, fn) {
-  const hook = registerHooks({
-    load(url, context, nextLoad) {
-      if (url.startsWith("file:") && url.includes("harnessLoader=")) {
-        const clean = new URL(url);
-        clean.search = "";
-        const filePath = resolve(fileURLToPath(clean));
-        const normalizedRoot = process.platform === "win32" ? WEB_ROOT.toLowerCase() : WEB_ROOT;
-        const normalizedFile = process.platform === "win32" ? filePath.toLowerCase() : filePath;
-        if (normalizedFile.startsWith(normalizedRoot)) {
-          return { format: "module", source: readFileSync(filePath, "utf8"), shortCircuit: true };
-        }
-      }
-      return nextLoad(url, context);
-    },
-  });
-  try {
-    return await withHarnessMocks(
-      {},
-      async loader => {
-        await loader.importModule(relPath);
-        return fn(loader);
-      },
-      { assetRoot: WEB_ROOT, globals },
-    );
-  } finally {
-    hook.deregister();
-  }
-}
+const withWebScript = (relPath, globals, fn) => withWebScriptAtRoot(WEB_ROOT, relPath, globals, fn);
 
 test("独立窗口复用主 WebView2 环境且不重复清理共享 profile，且主窗口等原生缓存防 SW 初始化完成后再加载工作区", async () => {
   const desktop = await readFile(new URL("src-tauri/src/desktop.rs", base), "utf8");

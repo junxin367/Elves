@@ -4898,6 +4898,15 @@ test("LP-0210：固定 Tooltip 不被其他悬停抢占、Slash 菜单错误态�
   assert.equal(errWithFooter.showTopError, true, "有底部命令时 Skill 读取失败仍须展示顶部错误提示");
   assert.equal(errWithFooter.showFooter, true, "Skill 读取失败不得隐藏底部命令");
 
+  // 2b) 第二轮回归（LP-0210）：核对生产链路 useWorkspaceRootAux -> WorkspaceRootApp -> PromptComposerControls -> ComposerAutocompleteMenu 传递 slashErrorMessage
+  const { readFileSync } = await import("node:fs");
+  const auxSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts"), "utf8");
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  const ctrlSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/PromptComposerControls.tsx"), "utf8");
+  assert.match(auxSrc, /setSlashErrorMessage\(/, "useWorkspaceRootAux.loadSkills 失败时必须写入 slashErrorMessage，不得静默吞错");
+  assert.match(rootSrc, /slashErrorMessage:\s*aux\.slashErrorMessage/, "WorkspaceRootApp 必须向输入区透传 aux.slashErrorMessage");
+  assert.match(ctrlSrc, /slashErrorMessage:\s*props\.slashErrorMessage/, "PromptComposerControls 必须向 ComposerAutocompleteMenu 透传 slashErrorMessage");
+
   // 3) Claude Skill 目录按同实例同目录共用缓存、与 Codex 隔离、无项目刷新保持同键，连续失败 [60..1800]s 指数退避
   const nowBox = { value: 1_000_000 };
   const calls = [];

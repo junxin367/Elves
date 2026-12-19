@@ -24,6 +24,7 @@ export function ComposerTopBanners({ props, isDisabled }: { readonly props: Prom
       <PendingReceiptsBanner
         receipts={props.pendingReceipts ?? []}
         backend={props.backend}
+        connected={props.connected}
         onCheckReceipt={props.onCheckPendingReceipt}
         onManualConfirm={props.onManualConfirmPendingReceipt}
         onGiveUpWaiting={props.onGiveUpPendingReceipt}

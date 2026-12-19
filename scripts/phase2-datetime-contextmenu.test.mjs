@@ -1649,6 +1649,46 @@ test("LP-0103：日期格式午夜补零/时区/消息时间/额度重置、Butt
     "无时间子下拉展开时按 Escape 应恢复快照并关闭日期时间浮层",
   );
   assert.equal(dtMod.resolveDateTimeOverlayDismiss({ reason: "superseded", openTimePopupCount: 0 }), "close", "外部其他浮层打开时应正常关闭日期时间浮层");
+
+  // 4) LP-0103 第二轮回归：生产「+」菜单构造器不得因 onSetScheduledAt 残留 W1 已删除的「定时发送」项
+  const controlsMod = await loadUi("apps/elves-workspace/src/workspace/conversation/PromptComposerControls.tsx");
+  const menusMod = await loadUi("apps/elves-workspace/src/workspace/conversation/ComposerToolbarMenus.tsx");
+  const addMenuProps = controlsMod.buildComposerAddMenuBaseProps(
+    {
+      props: {
+        backend: "codex",
+        capabilities: {
+          canUseGoalAndSchedule: true,
+          canManageAttachments: true,
+          canSwitchModel: true,
+          canSwitchReasoningEffort: true,
+          canSwitchPermissionMode: true,
+          canUseSkills: true,
+          canSend: true,
+          readOnly: false,
+        },
+        onSetScheduledAt() {},
+        onTriggerCompaction() {},
+        onToggleGoalMode() {},
+        onAddAttachments() {},
+      },
+      isDisabled: false,
+      selectedThreadId: "lpv-t103",
+      threadMeta: null,
+      goalSupported: true,
+      localFilesSupported: true,
+      imagesDisabled: false,
+      onOpenScheduleDialog() {},
+      onTriggerAttach() {},
+    },
+    null,
+  );
+  const prodAddItems = menusMod.buildComposerAddMenuItems(addMenuProps);
+  assert.equal(
+    prodAddItems.some(item => item.id === "schedule" || String(item.label).includes("定时发送")),
+    false,
+    "生产「+」菜单不得残留 W1 已删除的「定时发送」项",
+  );
 });
 
 // LP-0260：搬运旧用例 scripts/conversation-pane-dom.test.mjs:5313,5336（非法日期置空保留原文、icon 根容器透传 aria-invalid、disabled 关闭浮层）

@@ -3597,6 +3597,11 @@ test("LP-0297：WSL/mnt 路径展开首帧引用、workspaceFileCapabilities 开
     "WorkspaceRootApp 须透传 workspaceFileCapabilities",
   );
   assert.match(rootSrc, /onQuoteFileMention:\s*\(quotePath,\s*isDir,\s*sourceProjectId\)/, "WorkspaceRootApp onQuoteFileMention 须接收并透传 sourceProjectId");
+  // 第二轮回归（LP-0297）：MarkdownView createInlineChipSvgIcon 不得对 SVGElement 写入只读 className（真实浏览器抛 TypeError 导致渲染目录芯片整页白屏）
+  const mdViewSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/engines/markdown/MarkdownView.tsx"), "utf8");
+  const svgIconFnMatch = mdViewSrc.match(/function createInlineChipSvgIcon[\s\S]*?\n\}/);
+  assert.ok(svgIconFnMatch, "MarkdownView.tsx 须包含 createInlineChipSvgIcon");
+  assert.doesNotMatch(svgIconFnMatch[0], /svg\.className\s*=/, "LP-0297：SVGElement.className 为只读 getter，须仅使用 setAttribute('class', className)");
 });
 
 // LP-0608（搬自 6072e9be6 assets/harness/features/local-files.js:24-62, 170-180, 906-930）：

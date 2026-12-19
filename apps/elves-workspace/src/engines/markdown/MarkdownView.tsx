@@ -886,7 +886,7 @@ function createInlineChipSvgIcon(iconKey: string, className: string, dataAttr: r
     typeof document.createElementNS === "function"
       ? (document.createElementNS("http://www.w3.org/2000/svg", "svg") as unknown as HTMLElement)
       : document.createElement("span");
-  svg.className = className;
+  // 按 6072e9be6 修复（LP-0297）：SVGElement.className 为只读 getter（SVGAnimatedString），赋值会抛 TypeError 致渲染目录芯片整页白屏，仅用 setAttribute("class", ...)。
   svg.setAttribute("class", className);
   for (const [attr, value] of INLINE_CHIP_SVG_ATTRS) {
     svg.setAttribute(attr, value);

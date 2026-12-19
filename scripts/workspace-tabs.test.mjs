@@ -1384,7 +1384,10 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
         },
       }, "thread:tasks");
       await new Promise(r => setTimeout(r, 30));
-      const stopBtnRequesting = [...document.querySelectorAll('[data-reader-view="task"] button')].find(b => b.textContent?.includes("正在请求停止"));
+      // LP-0282：停止在途按钮保持「停止任务」锁宽可见文案，进度语义由 aria-label="正在请求停止" 与 aria-busy="true" 承载。
+      const stopBtnRequesting = [...document.querySelectorAll('[data-reader-view="task"] button')].find(b =>
+        b.getAttribute("aria-label")?.includes("正在请求停止"),
+      );
       const requestingBusy = stopBtnRequesting?.getAttribute("aria-busy");
       const requestingDisabled = stopBtnRequesting?.disabled;
       const detailMetaText = document.querySelector('[aria-label="任务元信息"]')?.textContent || "";

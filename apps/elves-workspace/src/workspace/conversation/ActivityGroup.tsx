@@ -1,9 +1,15 @@
-import { Icon, type IconName, cn } from "@elves/ui";
+import { Icon, cn } from "@elves/ui";
 import { Fragment, type UIEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { formatDurationMs } from "../../../../../assets/harness/format.js";
 import { MarkdownView } from "../../engines/markdown";
 import { useThemeStore } from "../../stores/themeStore";
-import { activityGroupCacheApi, captureTrackedToolScrollers, readActivityGroupUiCache, splitMixedActivityBlocks } from "../workspaceViewProjectors";
+import {
+  activityGroupCacheApi,
+  captureTrackedToolScrollers,
+  readActivityGroupUiCache,
+  restoreTrackedToolScrollers,
+  splitMixedActivityBlocks,
+} from "../workspaceViewProjectors";
 import type { ActivityGroupProps, ActivityHistoryLoadMeta } from "./conversationPaneTypes";
 import { ImageViewGroupBlock } from "./ConversationPaneHelpers";
 import { CommandShellBlock, GenericToolOutputBody, PaginatedMarkdownOutputBody, ReasoningOutputBody, SkillReadRow } from "./ToolOutputViews";
@@ -18,8 +24,15 @@ import {
   resolveActivityCrossfadeMs,
   summarizeActivitySteps,
 } from "./conversationModel";
-import { resolveActivityStepDisplayMeta, resolveCommandGroupBlockRunning, resolveCommandGroupHistoryPresentation } from "./activityStreamModel";
-import { ActivityFoldChevron, ActivityStepStateGlyph, TOOL_PRESENTATION_ICON_MAP } from "./MessageItemViews";
+import {
+  type ActivitySmoothedDisplayOptions,
+  type ExitingTitleGhost,
+  nowTimestampMs,
+  resolveActivityStepDisplayMeta,
+  resolveCommandGroupBlockRunning,
+  resolveCommandGroupHistoryPresentation,
+} from "./activityStreamModel";
+import { ActivityFoldChevron, ActivityStepStateGlyph, CommandGroupStateIcon, TOOL_PRESENTATION_ICON_MAP } from "./MessageItemViews";
 
 export {
   clearActivityGroupUiStateForTest,
@@ -31,20 +44,12 @@ export type { ActivityGroupProps, ActivityHistoryLoadMeta };
 
 type ActivityStepHandlers = Pick<ActivityGroupProps, "onOpenFileLink" | "onCopyCode" | "onHydrateToolOutput" | "onOpenMediaImage">;
 
-interface ExitingTitleGhost {
-  readonly text: string;
-  readonly widthPx: number | null;
-  readonly fading: boolean;
-}
-
 // 用户要求会话活动耗时从 1 秒开始显示，并通过统一耗时工具显式使用中文格式（如“已处理 3分35秒”“用时 1秒”）；（LP-0615 按 6072e9be6 恢复）
 function formatActivityDuration(durationMs: number | null | undefined, running: boolean): string {
   if (typeof durationMs !== "number" || !Number.isFinite(durationMs) || durationMs < 0) return "";
   const formatted = formatDurationMs(durationMs, { precision: "seconds", minSeconds: 1, locale: "zh", fallback: "" });
   return formatted ? `${running ? "已处理" : "用时"} ${formatted}` : "";
 }
-
-const nowTimestampMs = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
 
 /** 第 3 层单步工具/思考折叠项（<details class="tool-item" data-command-group-item>，对齐基线 v0.1.3 items.js & tool-output.js）。 */
 function ActivityStepItemDetails({
@@ -57,10 +62,21 @@ function ActivityStepItemDetails({
   readonly handlers: ActivityStepHandlers;
 }) {
   const [open, setOpen] = useState(() => readActivityGroupUiCache(groupId)?.openSteps.has(step.id) === true);
+  const detailsRef = useRef<HTMLDetailsElement | null>(null);
+  const prevOpenRef = useRef(open);
+  useLayoutEffect(() => {
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = open;
+    // 按 6072e9be6 恢复（LP-0617）：第 3 层命令/工具明细重新展开时同步恢复内部 .tool-output 滚动位。
+    if (open && !wasOpen) {
+      restoreTrackedToolScrollers(detailsRef.current, groupId);
+    }
+  }, [groupId, open]);
   const meta = useMemo(() => resolveActivityStepDisplayMeta(step, formatBackgroundCommandLabel(step.backgroundStatus)), [step]);
 
   return (
     <details
+      ref={detailsRef}
       open={open}
       data-command-group-item={step.id}
       data-step-id={step.id}
@@ -85,6 +101,10 @@ function ActivityStepItemDetails({
           event.preventDefault();
           setOpen(prev => {
             const next = !prev;
+            if (!next) {
+              // 按 6072e9be6 恢复（LP-0617）：第 3 层明细收起卸载前立即采集当前 .tool-output 滚动位。
+              captureTrackedToolScrollers(detailsRef.current, groupId, true);
+            }
             const cache = readActivityGroupUiCache(groupId, true)!;
             if (next) cache.openSteps.add(step.id);
             else cache.openSteps.delete(step.id);
@@ -217,16 +237,7 @@ function useActivitySmoothedDisplay({
   pausedForApproval,
   reducedMotion,
   titleMeasureRef,
-}: {
-  readonly groupId: string;
-  readonly blockId: string;
-  readonly steps: readonly ActivityStepItem[];
-  readonly running: boolean;
-  readonly preferActiveTool: boolean;
-  readonly pausedForApproval: boolean;
-  readonly reducedMotion: boolean;
-  readonly titleMeasureRef: React.RefObject<HTMLSpanElement | null>;
-}) {
+}: ActivitySmoothedDisplayOptions) {
   const [pageHidden, setPageHidden] = useState(() => (typeof document !== "undefined" ? document.hidden === true : false));
   const targetPresentation = useMemo(() => summarizeActivitySteps(steps, running, { preferActiveTool }), [steps, running, preferActiveTool]);
   const [displayState, setDisplayState] = useState<ActivityDisplayState>(() =>
@@ -346,32 +357,6 @@ function useActivitySmoothedDisplay({
   return { committed: displayState.committed ?? targetPresentation, exitingGhost, enteringActive };
 }
 
-// 用户确认方案 A（折叠过程行渐缓与柔和过渡，6072e9be6 activity.js COMMAND_GROUP_ICON_CLEANUP_MS=160）：
-// 摘要行图标变化时，旧图标以 command-group-icon-out（130ms 缩小淡出）退场，新图标以 command-group-icon-in（170ms 放大淡入）入场，
-// 两者叠放在同一 16px 槽位；160ms 后清理旧图标。减少动态效果或页面在后台时直接替换，不播放过渡（与标题交叉淡入的降级条件一致）。
-const COMMAND_GROUP_ICON_CLEANUP_MS = 160;
-
-function CommandGroupStateIcon({ name, reducedMotion }: { readonly name: IconName; readonly reducedMotion: boolean }) {
-  const [state, setState] = useState<{ readonly current: IconName; readonly ghost: IconName | null }>({ current: name, ghost: null });
-  if (state.current !== name) {
-    // 渲染期同步派生：新旧图标在同一帧并存，避免先出现新图标、再补播放动画造成闪一下。
-    const animate = !reducedMotion && !(typeof document !== "undefined" && document.hidden);
-    setState({ current: name, ghost: animate ? state.current : null });
-  }
-  const ghost = state.current === name ? state.ghost : null;
-  useEffect(() => {
-    if (!ghost) return undefined;
-    const timer = setTimeout(() => setState(prev => (prev.ghost ? { current: prev.current, ghost: null } : prev)), COMMAND_GROUP_ICON_CLEANUP_MS);
-    return () => clearTimeout(timer);
-  }, [ghost]);
-  return (
-    <>
-      {ghost ? <Icon key={`ghost:${ghost}`} name={ghost} size={16} className="is-exiting pointer-events-none" /> : null}
-      <Icon key={`current:${name}`} name={name} size={16} className={ghost ? "is-entering" : undefined} />
-    </>
-  );
-}
-
 interface CommandGroupBlockProps {
   readonly groupId: string;
   readonly blockId: string;
@@ -403,7 +388,17 @@ function CommandGroupBlock({
   handlers,
 }: CommandGroupBlockProps) {
   const [open, setOpen] = useState(() => defaultOpen || readActivityGroupUiCache(groupId)?.openCommandGroups.has(blockId) === true);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const prevOpenRef = useRef(open);
   const titleMeasureRef = useRef<HTMLSpanElement | null>(null);
+  useLayoutEffect(() => {
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = open;
+    // 按 6072e9be6 恢复（LP-0617）：第 2 层命令组重新展开时恢复面板内已记录的 .tool-output 滚动位。
+    if (open && !wasOpen) {
+      restoreTrackedToolScrollers(panelRef.current, groupId);
+    }
+  }, [groupId, open]);
   const { committed, exitingGhost, enteringActive } = useActivitySmoothedDisplay({
     groupId,
     blockId,
@@ -441,6 +436,11 @@ function CommandGroupBlock({
         onClick={event => {
           event.preventDefault();
           const next = !open;
+          if (!next) {
+            // 按 6072e9be6 恢复（LP-0617）：命令组收起卸载面板前立即读取并保存内部 .tool-output 当前 scrollTop，
+            // 防止未触发异步 scroll 事件或面板卸载导致展开后滚动位归零。
+            captureTrackedToolScrollers(panelRef.current, groupId, true);
+          }
           const cache = readActivityGroupUiCache(groupId, true)!;
           if (next) cache.openCommandGroups.add(blockId);
           else cache.openCommandGroups.delete(blockId);
@@ -509,6 +509,7 @@ function CommandGroupBlock({
 
       {open ? (
         <div
+          ref={panelRef}
           data-role="activity-group-panel"
           // 用户确认（2026-12-18）：工具展开子项列表左缩进 22px（对齐第 2 层 16px 图标 + 6px 间距的标题文字左缘），无层级参考竖线；
           // 第 3 层展开卡片 .tool-body 二级缩进统一保持 0px（桌面与手机共用）。

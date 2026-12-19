@@ -2425,7 +2425,10 @@ test("2026-12-18 回归：全部 4 类引用标签取消 ... 省略改为 20px �
       scrollWidth,
       getAttribute: k => attrs.get(k) ?? null,
       hasAttribute: k => attrs.has(k),
-      setAttribute: (k, v) => attrs.set(k, String(v)),
+      setAttribute: (k, v) => {
+        attrs.set(k, String(v));
+        if (k === "class") el.className = String(v);
+      },
       removeAttribute: k => attrs.delete(k),
     };
   };
@@ -11161,9 +11164,32 @@ test("[LP-0521] 放弃等待送达结果：二次确认「放弃并恢复输入�
   assert.equal(dialogs[0].label, "放弃并恢复输入");
   assert.equal(dialogs[0].danger, true);
   assert.equal(fx.receiptStore.getState().owners.main?.pending, null, "恢复成功后才清除回执");
-  const savedRecoveries = await fx.composer.listFailedRecoveries("claude-1");
-  assert.equal(savedRecoveries.length, 1, "放弃等待后必须把原输入恢复到失败恢复区供恢复至输入框");
-  assert.equal(savedRecoveries[0].draft.text, "需要安全恢复的文本");
+  const savedDraft = await fx.composer.loadDraft("claude-1");
+  assert.equal(savedDraft?.text, "需要安全恢复的文本", "放弃等待在空槽位下须直接落盘保留原输入草稿（对齐 draft-restore.js:474-482）");
+  assert.equal((await fx.composer.listFailedRecoveries("claude-1")).length, 0, "直接落盘保留后不得残留冗余失败恢复条");
+
+  // 2b) 第二轮回归（LP-0521）：接入生产 onAutoRestoreDraft 钩子且当前槽位可恢复时，「放弃并恢复输入」必须直接将草稿落回输入框并清掉冗余恢复条
+  const autoRestored = [];
+  fx.composer.setRuntimeHooks({
+    onAutoRestoreDraft: async (tid, nextDraft) => {
+      autoRestored.push({ tid, text: nextDraft.text });
+      return true;
+    },
+  });
+  fx.receiptStore.getState().setPending("main", {
+    clientMessageId: "cl-g1-auto",
+    receiptId: "r-cl-g1-auto",
+    threadId: "claude-auto-521",
+    action: "send",
+    backend: "claude",
+    state: "unknown",
+    createdAt: nowMs - 200_000,
+    draft: { text: "LPV_RECOVER_521" },
+  });
+  assert.equal(await fx.composer.giveUpPendingReceipt("main", { confirm: async () => true }), true);
+  assert.deepEqual(autoRestored, [{ tid: "claude-auto-521", text: "LPV_RECOVER_521" }], "放弃等待后必须自动恢复草稿到当前空输入框");
+  assert.equal((await fx.composer.listFailedRecoveries("claude-auto-521")).length, 0, "已自动恢复至输入框后不得残留冗余失败恢复条");
+  fx.composer.setRuntimeHooks({ onAutoRestoreDraft: undefined });
 
   // 3) 历史编辑回执：恢复失败时必须还原 editingMessage、保留原回执并提示「输入恢复失败，原请求回执已保留，请勿重新发送。」
   fx.receiptStore.getState().setPending("main", {
@@ -11431,6 +11457,10 @@ test("[LP-0547] warmSessionOnInput：90 秒节流续期、10 项前置门控（�
     h1.calls.map(c => ({ reqPath: c.reqPath, payload: c.payload })),
     [{ reqPath: "/api/action/warmSession", payload: { threadId: "claude-thread" } }],
   );
+  // 真实通道 requestRemote（channels.js:301）要求所有 /api/action/* 必须带合法 Idempotency-Key 头，否则直接拒绝且被静默吞错。
+  const warmKey = h1.calls[0]?.opts?.idempotencyKey;
+  assert.equal(typeof warmKey, "string", "warmSession 必须携带字符串 idempotencyKey，避免被 channels.js:301 拒绝");
+  assert.match(warmKey, /^[a-zA-Z0-9-]{1,100}$/, "warmSession idempotencyKey 必须匹配 channels.js:301 格式约束");
   h1.advance(89_000);
   h1.warmSessionOnInput();
   assert.equal(h1.calls.length, 1, "90 秒内不重复提交，不是每个按键一次请求");
@@ -12693,7 +12723,10 @@ test("[LP-0623] MarkdownView 正文文件提及增强与未解析提示、行内
         },
         contains: c => (el.className || "").split(/\s+/).includes(c),
       },
-      setAttribute: (k, v) => attrs.set(k, String(v)),
+      setAttribute: (k, v) => {
+        attrs.set(k, String(v));
+        if (k === "class") el.className = String(v);
+      },
       getAttribute: k => (attrs.has(k) ? attrs.get(k) : null),
       hasAttribute: k => attrs.has(k),
       removeAttribute: k => attrs.delete(k),

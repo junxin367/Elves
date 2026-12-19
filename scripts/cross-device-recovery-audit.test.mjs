@@ -5,11 +5,10 @@
 // 注：原基线中依赖已删除旧 Vanilla 视图控制器（approvals.js、session-aux-controller.js、history-view.js、goal/composer-submission.js、composer/drafts.js）的 DOM 用例已记录于 temp/protocol-migration-report.md。
 
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
-import { registerHooks } from "node:module";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
+import { addDualMock, ensureProtocolTsHook } from "./fixtures/logic-parity-test-helpers.mjs";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
@@ -18,49 +17,6 @@ const HARNESS_ROOT = path.join(REPO_ROOT, "assets/harness");
 
 const noop = () => {};
 const asyncNoop = async () => {};
-
-let protocolTsHookReady = false;
-function ensureProtocolTsHook() {
-  if (protocolTsHookReady) return;
-  protocolTsHookReady = true;
-  registerHooks({
-    resolve(specifier, context, nextResolve) {
-      try {
-        return nextResolve(specifier, context);
-      } catch (err) {
-        if (specifier.startsWith("file:")) {
-          const u = new URL(specifier);
-          const cleanPath = fileURLToPath(u);
-          if (!cleanPath.endsWith(".ts") && !cleanPath.endsWith(".js") && existsSync(cleanPath + ".ts")) {
-            const nextUrl = pathToFileURL(cleanPath + ".ts");
-            nextUrl.search = u.search;
-            nextUrl.hash = u.hash;
-            return nextResolve(nextUrl.href, context);
-          }
-        }
-        if ((specifier.startsWith("./") || specifier.startsWith("../")) && context.parentURL?.startsWith("file:")) {
-          const parentPath = fileURLToPath(context.parentURL);
-          const cleanPath = path.resolve(path.dirname(parentPath), specifier);
-          if (!cleanPath.endsWith(".ts") && !cleanPath.endsWith(".js")) {
-            if (existsSync(cleanPath + ".ts")) {
-              return nextResolve(pathToFileURL(cleanPath + ".ts").href, context);
-            }
-            const indexTs = path.join(cleanPath, "index.ts");
-            if (existsSync(indexTs)) {
-              return nextResolve(pathToFileURL(indexTs).href, context);
-            }
-          }
-        }
-        throw err;
-      }
-    },
-  });
-}
-
-function addDualMock(mocks, relNoExt, value) {
-  mocks[relNoExt] = value;
-  mocks[relNoExt + ".ts"] = value;
-}
 
 function createBrowserGlobals() {
   return {
@@ -3322,6 +3278,61 @@ test("[LP-0229] 异步问答同版本读取不复活已答问题，快照消失�
       /createSideDockActionHandlers\(\{[\s\S]*?paneOnline[\s\S]*?onReloadSide/,
       "SideSessionView 须传入 paneOnline 与 onReloadSide 给 createSideDockActionHandlers",
     );
+
+    // 5) LP-0229 第二轮回归：submitAsyncQuestion 收到 202 pending 后须立即自动调用 recoverAsyncQuestionReceipts()
+    // 查询 /api/receipts/*，遇 404 须转为 unknown + receiptMissing=true，避免卡片永久停在「提交中…」
+    const autoCalls = [];
+    const autoReceiptStore = createReceiptStore();
+    const autoLiveStore = createThreadLiveStore();
+    const autoStorageMap = new Map();
+    const autoCtrl = createApprovalController({
+      sessionStore: useSessionStore,
+      threadLiveStore: autoLiveStore,
+      receiptStore: autoReceiptStore,
+      storage: {
+        getItem: k => (autoStorageMap.has(k) ? autoStorageMap.get(k) : null),
+        setItem: (k, v) => autoStorageMap.set(k, String(v)),
+        removeItem: k => autoStorageMap.delete(k),
+      },
+      queueHooks: {
+        getDeviceId: () => "dev-1",
+        getSelectedThreadId: () => threadId,
+        isBackendOnline: () => true,
+        onRequestsChanged: () => {},
+      },
+      transport: {
+        requestJson: async reqPath => {
+          autoCalls.push(reqPath);
+          if (reqPath === "/api/action/answer") return { requestId: "auto-rec-229", state: "pending" };
+          if (reqPath.startsWith("/api/receipts/")) {
+            throw Object.assign(new Error("receipt not found"), { status: 404, code: 404 });
+          }
+          return { ok: true };
+        },
+      },
+    });
+    try {
+      const qAuto = {
+        id: "q-auto-229",
+        method: "remote/requestUserInputAsync",
+        params: { threadId, questions: [{ id: "f1", question: "是否自动核对？", options: [{ label: "是" }] }] },
+      };
+      autoReceiptStore
+        .getState()
+        .ingestProtocolRequests("main", [qAuto], { partition: "all", threadId, requestsEpoch: "ep-1", requestsRevision: 12, requestsKnown: true });
+      const rawAuto = autoReceiptStore.getState().owners.main.questions[0];
+      await autoCtrl.submitAsyncQuestion("main", threadId, rawAuto, { f1: { answers: ["是"] } });
+      await new Promise(resolve => setTimeout(resolve, 20));
+      assert.ok(
+        autoCalls.some(u => u.startsWith("/api/receipts/")),
+        `submitAsyncQuestion 返回 pending 后必须自动发起 /api/receipts/* 核对，实测请求：${JSON.stringify(autoCalls)}`,
+      );
+      const autoRec = autoCtrl.listAsyncQuestionReceipts().find(r => r.threadId === threadId && r.requestId === "q-auto-229");
+      assert.equal(autoRec?.state, "unknown", "自动核对遇 404 后须转为 unknown");
+      assert.equal(autoRec?.receiptMissing, true, "自动核对遇 404 后须标记 receiptMissing=true");
+    } finally {
+      autoCtrl.dispose();
+    }
   } finally {
     controller.dispose();
   }

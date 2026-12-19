@@ -32,6 +32,10 @@ export interface QueueSectionProps {
   readonly waitingForForm?: boolean;
   readonly readOnly?: boolean;
   readonly busy?: boolean;
+  /** 按 6072e9be6 恢复（LP-0652）：离线时禁用排队行「编辑消息」等写操作菜单 */
+  readonly connected?: boolean;
+  /** 按 6072e9be6 恢复（LP-0057）：旧位置 queued-edit-recovery.js:122，仅在真实 busy（不含待确认回执本身）时禁用恢复横幅按钮 */
+  readonly queuedEditRecoveryBusy?: boolean;
   // 按 6072e9be6 恢复（LP-0078 C2-1320）：旧位置 assets/harness/features/queue/queue.js:256-264
   // 隐藏或已销毁的侧边面板必须禁用拖拽手柄且结束拖拽时绝不提交 reorderQueued。
   readonly paneVisible?: boolean;
@@ -155,10 +159,11 @@ export interface QueuedRowStateInput {
   readonly waitingForForm: boolean;
   readonly readOnly: boolean;
   readonly busy: boolean;
+  readonly connected?: boolean;
 }
 
 export function resolveQueuedRowStates(params: QueuedRowStateInput) {
-  const { item, index, backend, supportsRemoteQueue, supportsQueueSendNow, active, compacting, waitingForForm, readOnly, busy } = params;
+  const { item, index, backend, supportsRemoteQueue, supportsQueueSendNow, active, compacting, waitingForForm, readOnly, busy, connected } = params;
   const compact = item.action === "compact";
   const accepted = item.status === "accepted" || item.remoteDeliveryState === "accepted";
   const awaitingReceipt = item.awaitingReceipt === true || item.submissionStatus === "outcome-unknown";
@@ -168,7 +173,7 @@ export function resolveQueuedRowStates(params: QueuedRowStateInput) {
   const resuming = pendingAction === "resumeQueued";
   const pendingInFlight = steering || pausing || resuming;
   const submissionBusy = Boolean(item.submissionStatus && item.submissionStatus !== "queued");
-  const unavailable = readOnly || busy || item.actionBusy === true || submissionBusy;
+  const unavailable = readOnly || busy || connected === false || item.actionBusy === true || submissionBusy;
 
   // 用户要求（queue.js:572）：手动暂停单条消息不论是否执行中均变为“重试”并调 resumeQueued；非手动暂停空闲时显示“重试”。
   const manualPaused = !accepted && !awaitingReceipt && !pendingInFlight && item.manualPaused === true && !submissionBusy;

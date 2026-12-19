@@ -96,7 +96,10 @@ export interface PromptSubmitPayload {
 export interface PromptComposerFastModeState {
   readonly visible?: boolean;
   readonly enabled: boolean;
+  /** Fast 按钮自身加载/禁用态（含模型目录加载中） */
   readonly loading?: boolean;
+  /** 按 6072e9be6 修复（LP-0207）：仅当用户实际提交保存 Fast 设置时为 true，避免模型目录冷启动加载态误锁死发送按钮。 */
+  readonly saving?: boolean;
   readonly disabled?: boolean;
   readonly reason?: string;
 }
@@ -256,6 +259,8 @@ export interface PromptComposerProps {
   readonly hasProject?: boolean;
   /** `/` 技能目录冷加载态 */
   readonly loadingSkills?: boolean;
+  /** `/` 技能目录读取失败错误文案（LP-0210） */
+  readonly slashErrorMessage?: string;
   /** 提示词优化 600px 设置 Dialog 扩展数据与保存回调 */
   readonly promptOptimizationInstances?: readonly NewChatInstanceOption[];
   readonly promptOptimizationModels?: readonly ComposerModelCapability[];

@@ -455,6 +455,7 @@ export interface WithdrawQueuedToOrdinaryDraftParams {
 
 export interface WithdrawQueuedToOrdinaryDraftResult {
   readonly ok: boolean;
+  readonly stale?: boolean;
   readonly notSubmitted?: boolean;
   readonly focusPrompt?: boolean;
   readonly error?: string;
@@ -538,6 +539,20 @@ export async function withdrawQueuedMessageToOrdinaryDraft(params: WithdrawQueue
       removedId: messageId,
       currentQueueIds: params.currentQueueIds,
     }) ?? [];
+
+  // 按 6072e9be6 恢复（LP-0652）：旧位置 assets/harness/features/queue/queued-edit.js:465-486,663-674
+  // removeQueued 在途期间若用户已切换会话或授权世代，绝不混入发起时的旧草稿快照，标记 stale=true 交由调用方仅写入原会话磁盘草稿。
+  if (params.isStillCurrent && !params.isStillCurrent()) {
+    return {
+      ok: true,
+      stale: true,
+      draft: {
+        ...hydrated,
+        ...(resolvedAnchors.length > 0 ? { queueInsertBeforeIds: resolvedAnchors } : {}),
+      },
+      queueInsertBeforeIds: resolvedAnchors,
+    };
+  }
 
   if (params.currentDraft) {
     const merged = mergeOrdinaryDrafts(

@@ -117,8 +117,7 @@ export function buildComposerToolbarRowProps(input: {
 }
 
 export function buildComposerAddMenuBaseProps(toolbar: ComposerToolbarRowProps, addMenuGuardSnapshot: unknown) {
-  const { props, isDisabled, selectedThreadId, threadMeta, goalSupported, localFilesSupported, imagesDisabled, onOpenScheduleDialog, onTriggerAttach } =
-    toolbar;
+  const { props, isDisabled, selectedThreadId, threadMeta, goalSupported, localFilesSupported, imagesDisabled, onTriggerAttach } = toolbar;
   const { backend, capabilities, contextWindowInfo = null, creating = false, isSidePane = false, goalMode = false, scheduledAtMs = null } = props;
   return {
     backend,
@@ -142,7 +141,8 @@ export function buildComposerAddMenuBaseProps(toolbar: ComposerToolbarRowProps, 
     imagesDisabled,
     guards: props.guards,
     guardSnapshot: addMenuGuardSnapshot,
-    onOpenScheduleDialog: props.onSetScheduledAt ? onOpenScheduleDialog : undefined,
+    // 按 6072e9be6 与白名单 W1 对齐（LP-0103 / LP-0478 / LP-0531）：定时消息已整体删除，与 ConversationDockStage.tsx:168（supportsScheduled: false）一致，
+    // 生产「+」菜单不再传入 onOpenScheduleDialog（桌面、手机、Windows 客户端与 Android 共用），避免残留禁用态「定时发送」。
     onTriggerCompaction: props.onTriggerCompaction,
     onToggleGoalMode: props.onToggleGoalMode ?? (goalMode ? props.onClearGoalMode : undefined),
     onPickFilesAndFolders: props.onAddAttachments ? onTriggerAttach : undefined,
@@ -234,6 +234,7 @@ export function buildComposerFormSurfaceProps(params: {
       onSelectFileMention: handlers.handleSelectFileMention,
       loadingFiles: props.loadingWorkspaceFiles,
       loadingSkills: props.loadingSkills,
+      slashErrorMessage: props.slashErrorMessage,
       hasProject: props.hasProject ?? (props.creating ? Boolean(props.selectedProjectId) : true),
     },
     attachments: {

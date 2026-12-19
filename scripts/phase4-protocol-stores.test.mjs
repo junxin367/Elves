@@ -3397,17 +3397,19 @@ test("LP-0094：停止压缩防重与回读恢复、目标未知回执不覆写�
       },
     });
     approvalCtrl.setQuestionDraft("thread-a", "question-a", { "question-field": "未提交的私密答案" });
+    calls.length = 0;
     await approvalCtrl.submitAsyncQuestion(
       "main",
       "thread-a",
       { id: "question-a", method: "remote/requestUserInputAsync", status: "pending", params: {} },
       { "question-field": { answers: ["未提交的私密答案"] } },
     );
-    calls.length = 0;
     await approvalCtrl.recoverAsyncQuestionReceipts();
-    assert.equal(calls.length, 1);
-    assert.match(calls[0].path, /^\/api\/receipts\//);
-    assert.equal(calls[0].body, undefined);
+    // LP-0229：submitAsyncQuestion 的 finally 已自动启动回执核对；紧随其后的手动 recoverAsyncQuestionReceipts 复用同一在途核对，/api/receipts/* 合计仅请求 1 次。
+    const receiptCalls = calls.filter(c => /^\/api\/receipts\//.test(c.path));
+    assert.equal(receiptCalls.length, 1);
+    assert.match(receiptCalls[0].path, /^\/api\/receipts\//);
+    assert.equal(receiptCalls[0].body, undefined);
     const hasLock = approvalCtrl.listAsyncQuestionReceipts().some(r => r.threadId === "thread-a" && r.requestId === "question-a");
     assert.equal(hasLock, outcome !== "failed", `问答回执 outcome=${outcome} 锁定状态不符`);
     assert.equal(approvalCtrl.getQuestionDraft("thread-a", "question-a")?.["question-field"], "未提交的私密答案", "失败/未知均不得丢弃答案草稿");
@@ -3428,13 +3430,18 @@ test("LP-0094：停止压缩防重与回读恢复、目标未知回执不覆写�
         requestJson: async reqPath => {
           calls.push(reqPath);
           if (reqPath === "/api/action/answer") return { state: "pending", result: null };
-          return new Promise(resolve => {
-            finishCheck = resolve;
-          });
+          // LP-0229：仅挂起首次核对（firstReceiptId），避免第二次 submitAsyncQuestion 的 finally 自动核对覆盖 finishCheck 导致悬空 Promise。
+          if (!finishCheck) {
+            return new Promise(resolve => {
+              finishCheck = resolve;
+            });
+          }
+          return { requestId: reqPath.slice("/api/receipts/".length), state: "pending", result: null };
         },
       },
     });
     approvalCtrl.setQuestionDraft("thread-a", "question-a", { "question-field": "私密草稿" });
+    calls.length = 0;
     await approvalCtrl.submitAsyncQuestion(
       "main",
       "thread-a",
@@ -3442,11 +3449,11 @@ test("LP-0094：停止压缩防重与回读恢复、目标未知回执不覆写�
       { "question-field": { answers: ["私密草稿"] } },
     );
     firstReceiptId = approvalCtrl.listAsyncQuestionReceipts()[0].receiptId;
-    calls.length = 0;
 
     const first = approvalCtrl.recoverAsyncQuestionReceipts();
     const second = approvalCtrl.recoverAsyncQuestionReceipts();
-    assert.equal(calls.length, 1, "并发问答回执核对必须共用一次读取");
+    // LP-0229：submitAsyncQuestion 的 finally 已自动启动回执核对；紧随其后的两次手动调用复用同一在途核对，/api/receipts/* 合计仅请求 1 次。
+    assert.equal(calls.filter(c => /^\/api\/receipts\//.test(c)).length, 1, "并发问答回执核对必须共用一次读取");
     // 模拟核对在途同键写入新锁
     approvalCtrl.dismissAsyncQuestionReceipt("thread-a", "question-a");
     await approvalCtrl.submitAsyncQuestion(
@@ -4778,7 +4785,12 @@ test("LP-0572：send 与 editMessage 回执 404 经 /api/read/sendState 完整�
   sendStateResp = { threadId: claudeId, clientUserMessageId: "cid-not-deliv", deliveryState: "notDelivered", notSent: true, confirmed: false };
   const notDelivOut = await fx.composer.pollPendingReceipt("main", "rcpt-not-deliv");
   assert.equal(notDelivOut.state, "failed");
-  assert.equal((await fx.composer.listFailedRecoveries(claudeId)).length, 1, "notDelivered 必须保留失败恢复草稿");
+  assert.equal(
+    (await fx.composer.loadDraft(claudeId))?.text,
+    "未送达草稿",
+    "notDelivered 在空槽位下须直接落盘保留草稿并清掉冗余恢复条（对齐 draft-restore.js:474-482）",
+  );
+  assert.equal((await fx.composer.listFailedRecoveries(claudeId)).length, 0, "直接落盘保留后不得残留冗余失败恢复条");
   assert.ok(
     fx.notices.some(n => n.isErr && n.msg === "消息没有送达，内容已保留，可以恢复后重新发送。"),
     "notDelivered 结案必须提示固定文案",
@@ -4801,6 +4813,72 @@ test("LP-0572：send 与 editMessage 回执 404 经 /api/read/sendState 完整�
   assert.ok(
     fx.timers.some(t => !t.cleared && t.ms === 5000),
     "404 未确认必须预约 5 秒自动重试",
+  );
+
+  // 6) 第二轮回归（LP-0572）：AGY send 404 经 /api/read/sendState 返回明确失败时，接入 onAutoRestoreDraft 后直接把草稿恢复到输入框并清掉冗余恢复条
+  fx.receipt.getState().clearPending("main");
+  const autoRestoredAgy = [];
+  fx.composer.setRuntimeHooks({
+    onAutoRestoreDraft: async (tid, nextDraft) => {
+      autoRestoredAgy.push({ tid, text: nextDraft.text });
+      return true;
+    },
+  });
+  fx.receipt.getState().setPending("main", {
+    clientMessageId: "cid-agy-572",
+    receiptId: "rcpt-agy-572",
+    threadId: agyId,
+    action: "send",
+    backend: "antigravity",
+    draft: { text: "LPV_AGY_FAIL_DRAFT_572" },
+    state: "unknown",
+  });
+  sendStateResp = {
+    ok: true,
+    threadId: agyId,
+    clientUserMessageId: "cid-agy-572",
+    deliveryState: "failed",
+    confirmed: false,
+    message: "AGY上游拒绝572",
+  };
+  const agySendFail = await fx.composer.pollPendingReceipt("main", "rcpt-agy-572");
+  assert.equal(agySendFail.state, "failed");
+  assert.equal(fx.receipt.getState().owners.main?.pending, null);
+  assert.deepEqual(autoRestoredAgy, [{ tid: agyId, text: "LPV_AGY_FAIL_DRAFT_572" }], "AGY 404 确认失败后必须自动恢复草稿到空输入框");
+  assert.equal(
+    (await fx.composer.listFailedRecoveries(agyId)).some(r => r.draft.text === "LPV_AGY_FAIL_DRAFT_572"),
+    false,
+    "自动恢复至输入框后不得残留冗余失败恢复条",
+  );
+  // 6b) 第二轮回归（LP-0572）：冷加载时宿主尚未注册 onAutoRestoreDraft 或尚未切入该会话（返回 inactive），仍须落盘草稿并清掉冗余恢复条
+  fx.receipt.getState().clearPending("main");
+  await fx.composer.deleteDraft(agyId);
+  fx.composer.setRuntimeHooks({ onAutoRestoreDraft: undefined });
+  fx.receipt.getState().setPending("main", {
+    clientMessageId: "cid-agy-572-cold",
+    receiptId: "rcpt-agy-572-cold",
+    threadId: agyId,
+    action: "send",
+    backend: "antigravity",
+    draft: { text: "LPV_AGY_COLD_DRAFT_572" },
+    state: "unknown",
+  });
+  sendStateResp = {
+    ok: true,
+    threadId: agyId,
+    clientUserMessageId: "cid-agy-572-cold",
+    deliveryState: "failed",
+    confirmed: false,
+    message: "AGY上游拒绝572冷加载",
+  };
+  const agyColdFail = await fx.composer.pollPendingReceipt("main", "rcpt-agy-572-cold");
+  assert.equal(agyColdFail.state, "failed");
+  const coldDraft = await fx.composer.loadDraft(agyId);
+  assert.equal(coldDraft?.text, "LPV_AGY_COLD_DRAFT_572", "冷加载尚未注册 onAutoRestoreDraft 时仍须直接落盘草稿供切入/启动恢复");
+  assert.equal(
+    (await fx.composer.listFailedRecoveries(agyId)).some(r => r.draft.text === "LPV_AGY_COLD_DRAFT_572"),
+    false,
+    "冷加载落盘草稿后不得残留冗余失败恢复条",
   );
   fx.composer.dispose();
 });
@@ -6477,6 +6555,7 @@ test("LP-0670：事件流 openStream 软重连连续游标不整页重读、onme
   let currentStream = { readyState: 1, hasContinuousCursor: true };
   const scheduled = [];
 
+  let syncConnCalls = [];
   const sup = eventsBridgeMod.createWorkspaceStreamSupervisor({
     getStream: () => currentStream,
     isTransportConnected: () => true,
@@ -6505,7 +6584,10 @@ test("LP-0670：事件流 openStream 软重连连续游标不整页重读、onme
     },
     observeBackendAvailability: () => {},
     superviseStreamLoss: () => {},
-    syncConnectionState: async () => true,
+    syncConnectionState: async (_source, opts) => {
+      syncConnCalls.push(opts ?? null);
+      return true;
+    },
     recoverOperations: () => {
       recoverOpsCount += 1;
     },
@@ -6537,6 +6619,8 @@ test("LP-0670：事件流 openStream 软重连连续游标不整页重读、onme
   assert.equal(prevRetry.cleared, true, "onopen 必须清除外层旧 streamRetry");
   assert.equal(streamBackoffVal, 1000, "onopen 必须重置 streamBackoff 为 1000");
   assert.equal(recoverOpsCount, 1, "onopen 必须触发待确认回执恢复");
+  // LP-0095 / LP-0519 / LP-0652：重连 stream-open 必须携带 recoveryProbe: true，避免被离线退避拦截导致连接卡在“连接中…”且后续写操作/查回执失败
+  assert.equal(syncConnCalls[0]?.recoveryProbe, true, "handleReconnected 调用 syncConnectionState 必须传 recoveryProbe: true");
   assert.equal(invalidateCount, 0, "软重连宽限期内且有连续游标时不得盲目全量 invalidate");
   assert.equal(flushCount, 1, "软重连宽限期内且有连续游标时应仅 flush 增量续接");
 
@@ -9174,8 +9258,8 @@ test("[LP-0180] 分支回执 openForkResult 校验 selectionToken 并聚焦新�
     let nowMs = 100_000;
     const warmCalls = [];
     const fx = createPendingSend02Fixture(
-      async (path, body) => {
-        warmCalls.push({ path, body });
+      async (path, body, reqOpts) => {
+        warmCalls.push({ path, body, reqOpts });
         if (overrides.fail) throw new Error("服务端暂时不可用");
         return { ok: true };
       },
@@ -9239,6 +9323,10 @@ test("[LP-0180] 分支回执 openForkResult 校验 selectionToken 并聚焦新�
   assert.equal(hFail.trigger(), true);
   await Promise.resolve();
   assert.equal(hFail.warmCalls.length, 1);
+  // 真实通道 requestRemote（channels.js:301）要求 /api/action/* 必须带合法 Idempotency-Key 头，否则直接拒绝且静默无感。
+  const warmKey = hFail.warmCalls[0]?.reqOpts?.idempotencyKey;
+  assert.equal(typeof warmKey, "string", "warmSession 必须携带字符串 idempotencyKey，避免被 channels.js:301 拒绝");
+  assert.match(warmKey, /^[a-zA-Z0-9-]{1,100}$/, "warmSession idempotencyKey 必须匹配 channels.js:301 格式约束");
   hFail.advance(89_000);
   assert.equal(hFail.trigger(), false, "失败后 90s 内仍按间隔限频");
   hFail.advance(2_000);
@@ -9462,6 +9550,26 @@ test("LP-0089：[M4-10C] send_404_confirmed 主/侧一致：send 回执 404 经 
     "[M4-10C] 主面板 send_404_confirmed 结果不符",
   );
   assert.deepEqual(sideOutcome, mainOutcome, "[M4-10C] send_404_confirmed 主侧结果必须完全一致");
+
+  // 回归（LP-0089 第二轮）：模拟 useWorkspaceRuntime.ts:2664 将 sessionStore.sidebar（threads/pinned/projects）镜像进 protocol/core/state，
+  // 验证 404 sendState 确认受理后 clearThreadUnreadOnSend -> markSidebarThreadReadLocally 不因缺少 recent/pinnedThreads 抛出 TypeError。
+  const coreStateMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/core/state.ts");
+  const sidebarCtrlMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/sidebarController.ts");
+  const sessionSidebar = {
+    threads: [{ id: "codex-m4-404", hasUnreadTurn: true }],
+    pinned: [],
+    projects: [{ id: "proj-1", threads: [{ id: "codex-m4-404", hasUnreadTurn: true }] }],
+  };
+  const mirrorFn = sidebarCtrlMod.toProtocolSidebarMirror;
+  coreStateMod.setSidebar(typeof mirrorFn === "function" ? mirrorFn(sessionSidebar) : sessionSidebar);
+  try {
+    const mirroredOutcome = await runSend404ForOwner("main");
+    assert.equal(mirroredOutcome.pendingCleared, true, "镜像 sidebar 后 404 补证必须清除 pending");
+    assert.equal(mirroredOutcome.occurrences, 1, "镜像 sidebar 后正文必须精确显示 1 次");
+    assert.equal(typeof mirrorFn, "function", "sidebarController 必须导出 toProtocolSidebarMirror 转换 sessionStore.sidebar");
+  } finally {
+    coreStateMod.setSidebar(null);
+  }
 });
 
 /* ============================================================================
@@ -9881,7 +9989,12 @@ test("LP-0290：Claude/AGY send 与 editMessage 未知/pending/404 回执自动�
       ["/api/receipts/send-receipt-1", "/api/read/sendState", "/api/read/sendState"],
       `${action}：须依次查回执与两次 /api/read/sendState`,
     );
-    assert.equal((await fx.composer.listFailedRecoveries(claudeTid)).length, 1, `${action}：输入必须恢复`);
+    if (action === "editMessage") {
+      assert.equal((await fx.composer.listFailedRecoveries(claudeTid)).length, 1, "editMessage：行内编辑未送达稿须保留在失败恢复条");
+    } else {
+      assert.equal((await fx.composer.loadDraft(claudeTid))?.text, `未送达稿-${action}`, `${action}：输入必须自动恢复至空草稿槽位（LP-0572）`);
+      assert.equal((await fx.composer.listFailedRecoveries(claudeTid)).length, 0, `${action}：自动落盘后不得残留冗余失败恢复条`);
+    }
     assert.equal(fx.receipt.getState().owners.main?.pending, null, `${action}：锁定必须解除`);
     assert.match(fx.notices.at(-1)?.msg ?? "", /消息没有送达/);
     assert.equal(fx.notices.at(-1)?.isErr, true);
@@ -10038,7 +10151,8 @@ test("LP-0290：Claude/AGY send 与 editMessage 未知/pending/404 回执自动�
     const failOut = await fx.composer.pollPendingReceipt("main", "agy-rcpt-fail");
     assert.equal(failOut.state, "failed");
     assert.equal(fx.receipt.getState().owners.main?.pending, null);
-    assert.equal((await fx.composer.listFailedRecoveries(agyTid)).length, 1);
+    assert.equal((await fx.composer.loadDraft(agyTid))?.text, "agy 拒绝恢复", "AGY send 失败输入须自动恢复至空草稿槽位（LP-0572）");
+    assert.equal((await fx.composer.listFailedRecoveries(agyTid)).length, 0, "自动落盘后不得残留冗余失败恢复条");
     assert.deepEqual(fx.notices, [{ msg: raw, isErr: true }], "AGY 迟到原生拒绝只提示原文一次");
     assert.deepEqual(reqs, ["/api/receipts/agy-rcpt-fail", "/api/read/sendState"]);
     fx.composer.dispose();
