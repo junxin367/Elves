@@ -394,37 +394,6 @@ export function SubagentMetaHeader({
   );
 }
 
-export function PreservedReceiptsFooter({
-  preservedReceipts,
-  onCheckReceiptStatus,
-}: {
-  readonly preservedReceipts: readonly TranscriptItem[];
-  readonly onCheckReceiptStatus?: (receipt: TranscriptItem) => void;
-}) {
-  if (preservedReceipts.length === 0) return null;
-  return (
-    <div data-role="unknown-receipts-banner" className="flex w-full flex-col gap-1.5 py-2">
-      {preservedReceipts.map(receipt => (
-        <div
-          key={receipt.clientReceiptId || receipt.id}
-          role="status"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-warning-text/35 bg-warning-text/10 px-3 py-2 text-[length:var(--control-font-size-sm,12px)] text-fg"
-        >
-          <span className="flex min-w-0 flex-1 items-center gap-2">
-            <Icon name="alertTriangle" size={14} className="shrink-0 text-warning-text" />
-            <span className="truncate">消息发送结果待核对（不会自动重发）：{receipt.text}</span>
-          </span>
-          {onCheckReceiptStatus ? (
-            <Button variant="text" size="sm" compact onClick={() => onCheckReceiptStatus(receipt)}>
-              核对状态
-            </Button>
-          ) : null}
-        </div>
-      ))}
-    </div>
-  );
-}
-
 export function useConversationDockController({
   pane,
   windowMode,

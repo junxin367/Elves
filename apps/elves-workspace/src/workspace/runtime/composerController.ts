@@ -468,7 +468,6 @@ export interface PendingReceiptBannerViewOptions {
 }
 
 export interface PendingReceiptBannerView {
-  readonly isUnknown: boolean;
   readonly autoSettledByHarness: boolean;
   readonly showCheck: boolean;
   readonly checkDisabled: boolean;
@@ -482,26 +481,24 @@ export interface PendingReceiptBannerView {
 
 // 按 6072e9be6 恢复（LP-0519 / LP-0520）：旧位置 assets/harness/features/composer/session-aux-controller.js:439-570
 // 统一计算待确认回执横幅的按钮显隐、离线禁用、无障碍文案及 Claude/AGY 3 分钟（180s）放弃等待门槛，防止非 Claude/AGY 或未满 180s 误显「放弃等待」。
+// 进入此横幅的发送回执仅包含 status === "unknown"（正常在途 sending/pending 已由 projectPendingReceipts 拦截不展示横幅）。
 export function resolvePendingReceiptBannerView(item: PendingReceiptItem, options: PendingReceiptBannerViewOptions = {}): PendingReceiptBannerView {
-  const isUnknown = item.status === "unknown";
   const effectiveBackend = item.backend ?? options.backend;
   // 用户要求（2026-11-25、2026-12-02 扩展）：Claude 与 Antigravity 的发送/编辑由 Harness 自动结案，不显示“查回执”或“已人工确认”。（LP-0518 按 6072e9be6 恢复）
   const autoSettledByHarness = item.autoSettledByHarness ?? (!item.unavailable && (effectiveBackend === "claude" || effectiveBackend === "antigravity"));
   const showCheck = item.showCheckButton ?? (!item.unavailable && !autoSettledByHarness);
   const checkDisabled = item.checkDisabled === true || options.connected === false;
-  const showManual = item.showManualConfirmButton ?? (!autoSettledByHarness && (isUnknown || item.unavailable === true));
+  const showManual = item.showManualConfirmButton ?? !autoSettledByHarness;
   const manualConfirmAriaLabel = item.manualConfirmAriaLabel ?? (item.useGoalManualResolve ? "在本机核对后解除目标提交锁定" : "确认检查会话后解除锁定");
   const thresholdMs = options.giveUpTimeoutMs ?? CLAUDE_GIVE_UP_DELAY_MS;
   const nowMs = options.nowMs ?? Date.now();
-  // 按 6072e9be6 恢复（LP-0290 / LP-0519 / LP-0520）：仅 unknown 态且等待满 180s 时开放「放弃等待」
+  // 按 6072e9be6 恢复（LP-0290 / LP-0519 / LP-0520）：等待满 180s 时向 Claude/AGY 开放「放弃等待」
   const canGiveUp =
-    isUnknown && autoSettledByHarness && typeof item.createdAtMs === "number" && Number.isFinite(item.createdAtMs) && nowMs - item.createdAtMs >= thresholdMs;
+    autoSettledByHarness && typeof item.createdAtMs === "number" && Number.isFinite(item.createdAtMs) && nowMs - item.createdAtMs >= thresholdMs;
   const createdGoalThreadId =
     !item.unavailable && typeof item.createdGoalThreadId === "string" && item.createdGoalThreadId.trim() ? item.createdGoalThreadId.trim() : null;
-  const label = isUnknown ? "消息发送结果待核对（不会自动重发）" : item.status === "guiding" ? "正在引导发送消息" : "正在发送并确认送达回执";
-  const displayCopy = item.bannerText ? item.bannerText : `${label}：${item.text}`;
+  const displayCopy = item.bannerText ? item.bannerText : `消息发送结果待核对（不会自动重发）：${item.text}`;
   return {
-    isUnknown,
     autoSettledByHarness,
     showCheck,
     checkDisabled,

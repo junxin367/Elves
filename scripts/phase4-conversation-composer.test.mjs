@@ -82,7 +82,6 @@ const {
   readAtQuery,
   readSlashQuery,
   rebindConversationPane,
-  reconcileTranscriptItems,
   resolveActiveDockLayer,
   resolveActivityCrossfadeMs,
   resolveApprovalDockCollapsedHeightPx,
@@ -232,90 +231,7 @@ test("shouldShowOptimisticMessageInTranscript：sending / guiding / queued / unk
   assert.equal(shouldShowOptimisticMessageInTranscript("native_received"), true);
 });
 
-/* ---------- 4. 已确认消息防消失、原生接替去重与未知回执保留 ---------- */
-
-test("reconcileTranscriptItems：已确认消息不因空快照/迟到快照消失，原生到达稳定接替去重，未知回执不冒充成功也不自动重发", () => {
-  const confirmedLocal = {
-    id: "remote-confirmed:c-101",
-    role: "user",
-    text: "帮我检查构建脚本",
-    clientReceiptId: "c-101",
-    sendStatus: "confirmed",
-    attachments: [{ id: "att-1", kind: "image", name: "screen.png" }],
-    fileMentions: [{ path: "scripts/build.ps1" }],
-  };
-  const prevReply = {
-    id: "native-a-100",
-    nativeId: "native-a-100",
-    role: "assistant",
-    text: "上一轮回复",
-    sendStatus: "native_received",
-  };
-  const unknownReceipt = {
-    id: "remote-pending:c-unknown",
-    role: "user",
-    text: "断网时发送的未知消息",
-    clientReceiptId: "c-unknown",
-    sendStatus: "unknown",
-    outcomeUnknown: true,
-    autoRetryAllowed: true, // 对账器必须强制归零为 false
-  };
-
-  // 场景 A：迟到空快照（或空队列）到达 -> 已确认消息与原消息不得消失，未知回执留在 preservedReceipts 且严禁自动重发
-  const afterEmptySnapshot = reconcileTranscriptItems([prevReply, confirmedLocal, unknownReceipt], []);
-  assert.deepEqual(
-    afterEmptySnapshot.items.map(i => i.id),
-    ["native-a-100", "remote-confirmed:c-101"],
-  );
-  assert.equal(afterEmptySnapshot.preservedReceipts.length, 1);
-  assert.equal(afterEmptySnapshot.preservedReceipts[0].clientReceiptId, "c-unknown");
-  assert.equal(afterEmptySnapshot.preservedReceipts[0].outcomeUnknown, true);
-  assert.equal(afterEmptySnapshot.preservedReceipts[0].autoRetryAllowed, false, "结果未知回执严禁自动重发");
-
-  // 场景 B：快照里混入 sending / guiding / queued 乐观项 -> 严禁进入正文
-  const afterOptimisticSnapshot = reconcileTranscriptItems(
-    [prevReply, confirmedLocal],
-    [
-      prevReply,
-      { id: "opt-sending", role: "user", text: "发送中", sendStatus: "sending" },
-      { id: "opt-guiding", role: "user", text: "引导中", sendStatus: "guiding" },
-      { id: "opt-queued", role: "user", text: "排队中", sendStatus: "queued" },
-    ],
-  );
-  assert.deepEqual(
-    afterOptimisticSnapshot.items.map(i => i.id),
-    ["native-a-100", "remote-confirmed:c-101"],
-  );
-
-  // 场景 C：原生消息到达并携带相同 clientReceiptId -> 接替临时 confirmed 投影并去重，同时保留原有附件与 @file
-  const nativeArrival = {
-    id: "native-u-101",
-    nativeId: "native-u-101",
-    clientReceiptId: "c-101",
-    role: "user",
-    text: "帮我检查构建脚本",
-    sendStatus: "native_received",
-  };
-  const afterNative = reconcileTranscriptItems([prevReply, confirmedLocal], [prevReply, nativeArrival]);
-  assert.equal(afterNative.items.length, 2, "原生消息接替后必须去重，不能出现重复气泡");
-  assert.equal(afterNative.items[1].id, "native-u-101");
-  assert.equal(afterNative.items[1].sendStatus, "native_received");
-  assert.equal(afterNative.items[1].attachments?.length, 1, "接替时保留原已确认附件防闪烁");
-  assert.equal(afterNative.items[1].fileMentions?.[0]?.path, "scripts/build.ps1");
-  assert.deepEqual(afterNative.replacedByNativeIds, ["remote-confirmed:c-101"]);
-
-  // 场景 D：只有 explicitRemovalIds（编辑回退 / 删除）可以移除已确认条目
-  const afterExplicitRemove = reconcileTranscriptItems(afterNative.items, afterNative.items, {
-    explicitRemovalIds: ["native-u-101"],
-  });
-  assert.deepEqual(
-    afterExplicitRemove.items.map(i => i.id),
-    ["native-a-100"],
-  );
-  assert.deepEqual(afterExplicitRemove.removedIds, ["native-u-101"]);
-});
-
-/* ---------- 5. 过程摘要 / 活动分组流式平滑（420ms / 320ms / 180ms） ---------- */
+/* ---------- 4. 过程摘要 / 活动分组流式平滑（420ms / 320ms / 180ms） ---------- */
 
 test("过程摘要流式平滑：420ms dwell 尾帧合并、320ms 空窗思考回退、180ms 淡换与 reducedMotion 归零", () => {
   assert.equal(ACTIVITY_DWELL_MS, 420);

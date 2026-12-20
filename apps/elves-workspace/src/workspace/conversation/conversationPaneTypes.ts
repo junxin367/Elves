@@ -73,8 +73,6 @@ export interface ConversationPaneProps extends Partial<ConversationDockStageOpti
   readonly pane: ConversationPaneIdentity;
   /** 已对账的会话正文消息列表 */
   readonly items: readonly TranscriptItem[];
-  /** 结果未知的在途回执列表（严禁冒充成功正文或自动重发） */
-  readonly preservedReceipts?: readonly TranscriptItem[];
   /** 窗口化历史双模式（LIVE_TAIL / DETACHED），DETACHED 下显式抑制自动已读并展示「返回最新消息」浮条 */
   readonly windowMode?: TranscriptWindowMode;
   readonly onReturnToLatest?: () => void;
@@ -282,7 +280,6 @@ export interface ConversationPaneProps extends Partial<ConversationDockStageOpti
   readonly onRetryMedia?: (asset: TranscriptMediaAsset, item?: TranscriptItem) => void | MediaRetryResult | Promise<MediaRetryResult>;
   readonly onOpenVideo?: (target: VideoPreviewTarget) => void;
   readonly onCopyCode?: (code: string, language: string) => void;
-  readonly onCheckReceiptStatus?: (receipt: TranscriptItem) => void;
   readonly renderMermaidBlock?: (props: MermaidBlockRenderProps) => ReactNode;
   readonly scrollAnchorRef?: RefObject<ScrollAnchorController | null> | ((controller: ScrollAnchorController | null) => void);
   readonly onAutoFollowChange?: (autoFollow: boolean) => void;

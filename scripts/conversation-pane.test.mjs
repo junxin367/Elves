@@ -258,7 +258,7 @@ test("pane-registry、live-store 与 stream-pacer 多面板隔离、LRU 保护�
 
 /* ==================== 3. AGENTS.md 远程会话发送与显示硬约束 + AGY-010 ==================== */
 
-test("AGENTS.md 远程会话发送与显示硬约束：路由判定、正文准入、原生接替去重与空快照保底", () => {
+test("AGENTS.md 远程会话发送与显示硬约束：路由判定与正文准入", () => {
   // 1) 路由判定：仅确认运行且非自身占位才入队
   assert.equal(coreModel.decideSendDisposition({ confirmedRunning: false }), "direct");
   assert.equal(coreModel.decideSendDisposition({ confirmedRunning: "unknown" }), "direct");
@@ -274,49 +274,6 @@ test("AGENTS.md 远程会话发送与显示硬约束：路由判定、正文准�
   }
   assert.equal(coreModel.shouldShowOptimisticMessageInTranscript("confirmed"), true);
   assert.equal(coreModel.shouldShowOptimisticMessageInTranscript("native_received"), true);
-
-  // 3) 对账器：已确认消息不被空快照/迟到快照抹除；原生到达按稳定身份接替去重并保留附件；unknown 进 preservedReceipts 且禁自动重发
-  const confirmedLocal = {
-    id: "local-1",
-    role: "user",
-    text: "已确认直发正文",
-    clientReceiptId: "rcpt-1",
-    sendStatus: "confirmed",
-    media: [{ id: "img-1", kind: "image", url: "/img/1.png", alt: "图1" }],
-  };
-  const unknownReceipt = {
-    id: "local-unknown",
-    role: "user",
-    text: "结果未知草稿",
-    clientReceiptId: "rcpt-unknown",
-    sendStatus: "unknown",
-    outcomeUnknown: true,
-  };
-  const stepEmpty = coreModel.reconcileTranscriptItems([confirmedLocal, unknownReceipt], []);
-  assert.equal(stepEmpty.items.length, 1);
-  assert.equal(stepEmpty.items[0].id, "local-1");
-  assert.equal(stepEmpty.preservedReceipts.length, 1);
-  assert.equal(stepEmpty.preservedReceipts[0].autoRetryAllowed, false);
-
-  // 原生到达接替去重，保留附件不闪烁
-  const nativeMsg = {
-    id: "native-1",
-    nativeId: "srv-msg-1",
-    clientReceiptId: "rcpt-1",
-    role: "user",
-    text: "已确认直发正文",
-    sendStatus: "native_received",
-  };
-  const stepNative = coreModel.reconcileTranscriptItems(stepEmpty.items, [nativeMsg]);
-  assert.equal(stepNative.items.length, 1);
-  assert.equal(stepNative.items[0].nativeId, "srv-msg-1");
-  assert.equal(stepNative.items[0].media?.length, 1);
-  assert.deepEqual(stepNative.replacedByNativeIds, ["local-1"]);
-
-  // 仅 explicitRemovalIds 可移除已确认条目
-  const stepRemoved = coreModel.reconcileTranscriptItems(stepNative.items, stepNative.items, { explicitRemovalIds: ["srv-msg-1"] });
-  assert.equal(stepRemoved.items.length, 0);
-  assert.equal(stepRemoved.removedIds.length, 1);
 });
 
 test("AGY-010：原生轮次退出历史窗口后，已被原生接替的发送副本不得单独补回孤立旧提问", () => {

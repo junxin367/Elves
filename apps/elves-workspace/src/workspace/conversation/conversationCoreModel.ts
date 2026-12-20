@@ -29,7 +29,6 @@ export {
 
 export {
   evaluateComposerBusinessReadOnly,
-  reconcileTranscriptItems,
   resolveComposerHasBackgroundTasks,
   resolveDockModeOnNavLeave,
   resolveDockModeOnSessionChange,
@@ -41,8 +40,6 @@ export {
   type EvaluateComposerBusinessReadOnlyInput,
   type MainRelatedCapabilityInput,
   type MessageSendStatus,
-  type ReconcileTranscriptOptions,
-  type ReconcileTranscriptResult,
 } from "./conversationCoreModelHelpers";
 
 /* ---------- 1. 多实例会话面板内核模型（main / side / subagent + bindingEpoch） ---------- */

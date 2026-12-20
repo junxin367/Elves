@@ -1,4 +1,4 @@
-import { Button, ConfirmDialog, Icon, Select, type SelectOption, Spinner, cn } from "@elves/ui";
+import { Button, ConfirmDialog, Icon, Select, type SelectOption, cn } from "@elves/ui";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { buildWorkspaceProjectOptions } from "../../protocol/composer/creation-state";
 import { getMainConversationPane } from "../../protocol/core/pane-registry";
@@ -526,7 +526,7 @@ export interface FailedRecoveryBannerItem {
 export interface PendingReceiptItem {
   readonly id: string;
   readonly text: string;
-  readonly status: "sending" | "guiding" | "unknown";
+  readonly status: "unknown";
   readonly backend?: ConversationBackend;
   readonly createdAtMs?: number;
   readonly allowGiveUp?: boolean;
@@ -600,7 +600,7 @@ export function ClaudeGoalNoticeBanner({ notice }: { readonly notice: ClaudeGoal
 
 /**
  * 待确认回执区（AGENTS.md 远程会话发送与显示硬约束 + 对齐 session-aux-controller.js:439,602 & composer-dom.js:21）：
- * - 承载发送中（sending）、引导中（guiding）及结果未知（unknown）的在途回执；
+ * - 承载结果待核对（unknown）的在途回执，以及失败输入恢复与实例未启用提示（正常发送/引导中不展示此横幅）；
  * - 绝不冒充正文成功、绝不自动重发；Claude/AGY 满 3 分钟（180s）提供「放弃等待」将原文恢复至输入框；
  * - 用户要求 Claude 与 Antigravity 的发送/编辑由 Harness 自动结案，不显示“查回执”或“已人工确认”；
  * - 用户明确要求移除“排队消息已在其他操作中完成”提示，不再渲染任何 queue-edit-ended 恢复横幅。
@@ -691,17 +691,10 @@ export function PendingReceiptsBanner({
             role="status"
             data-role="pending-receipt-row"
             data-receipt-status={item.status}
-            className={cn(
-              "pending-banner flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-l-[3px] px-3 py-2 text-[0.78571rem] leading-[1.8] text-fg",
-              view.isUnknown ? "border-warning-text/45 border-l-warning-text bg-warning-text/10" : "border-line border-l-accent-solid bg-side",
-            )}
+            className="pending-banner flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-l-[3px] border-warning-text/45 border-l-warning-text bg-warning-text/10 px-3 py-2 text-[0.78571rem] leading-[1.8] text-fg"
           >
             <span className="flex min-w-0 flex-1 items-center gap-2">
-              {view.isUnknown ? (
-                <Icon name="alertTriangle" size={14} className="shrink-0 text-warning-text" />
-              ) : (
-                <Spinner size={13} data-icon="sessionActive" />
-              )}
+              <Icon name="alertTriangle" size={14} className="shrink-0 text-warning-text" />
               <span className="truncate">{view.displayCopy}</span>
             </span>
 

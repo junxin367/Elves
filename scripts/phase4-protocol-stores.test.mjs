@@ -10318,11 +10318,6 @@ test("LP-0290：Claude/AGY send 与 editMessage 未知/pending/404 回执自动�
     assert.equal(viewEarly.canGiveUp, false, "未满 3 分钟无任何按钮");
     const viewAfter3Min = composerCtrlMod.resolvePendingReceiptBannerView(unknownItem, { backend: "claude", connected: true, nowMs: nowMs + 175_000 });
     assert.equal(viewAfter3Min.canGiveUp, true, "满 3 分钟显示放弃等待");
-    const viewSendingLate = composerCtrlMod.resolvePendingReceiptBannerView(
-      { ...unknownItem, status: "sending" },
-      { backend: "claude", connected: true, nowMs: nowMs + 200_000 },
-    );
-    assert.equal(viewSendingLate.canGiveUp, false, "非 unknown 的 sending 状态不显示放弃等待");
     const codexUnknown = viewProjMod.projectPendingReceipts(
       { ...afterPend, threadId: "codex-thread", backend: "codex", state: "unknown" },
       { backend: "codex" },

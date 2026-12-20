@@ -17,13 +17,7 @@ import {
   renderSpecialRoleRow,
 } from "./ConversationMessageRow";
 import { usePaneComposerScroll, usePaneMessageActionCaps, usePaneReadAndDockLifecycle, useTranscriptStageHistoryActions } from "./ConversationPaneActions";
-import {
-  ConversationDefaultEmptyState,
-  PreservedReceiptsFooter,
-  SubagentMetaHeader,
-  notifyCopyImageStatus,
-  useConversationPaneInteractions,
-} from "./ConversationPaneHelpers";
+import { ConversationDefaultEmptyState, SubagentMetaHeader, notifyCopyImageStatus, useConversationPaneInteractions } from "./ConversationPaneHelpers";
 import {
   type ConversationPaneProps,
   type ConversationTranscriptStageProps,
@@ -278,7 +272,7 @@ export function MessageRow(props: PaneMessageRowProps) {
 }
 
 function ConversationTranscriptStage({ props, refs, state, handlers }: ConversationTranscriptStageProps) {
-  const { pane, preservedReceipts = [], windowMode = "live_tail", isStreaming = false, confirmedRunning = false } = props;
+  const { pane, windowMode = "live_tail", isStreaming = false, confirmedRunning = false } = props;
   const { isLoadingOlder = false, isAndroidContainer = false, isMobileViewport = false, creating = false } = props;
   const isRunning = confirmedRunning === true || isStreaming;
   const isCompacting = props.compacting === true || ["pending", "running", "unknown"].includes(props.compactionState?.state ?? "");
@@ -401,7 +395,6 @@ function ConversationTranscriptStage({ props, refs, state, handlers }: Conversat
             onRetryTopHistory={history.handleRetryTopHistory}
           />
         }
-        footer={<PreservedReceiptsFooter preservedReceipts={preservedReceipts} onCheckReceiptStatus={props.onCheckReceiptStatus} />}
         emptyState={
           /* 用户要求（S5 & history-view.js:289 & conversation.css:471 & LP-0551 / LP-0552）：首读纯结构骨架屏、缺失态重新检查与历史同步中错误标题 */
           props.emptyState ?? (
