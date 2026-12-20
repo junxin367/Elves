@@ -76,10 +76,11 @@ export interface WorkspaceReaderProps extends ReaderTabLoaders {
   onQuoteSelection?: (payload: FloatingSelectionQuotePayload) => void;
   onReturnToConversation?: () => void;
   onOpenExternalHtml?: (path: string, previewUrl?: string) => void;
+  onOpenBrowser?: (target: ReaderFileContextTarget) => void;
   onOpenInDefaultApp?: (path: string) => void;
   onDownloadFile?: (path: string) => void;
   openInApps?: ReadonlyArray<OpenInAppTarget>;
-  onLoadOpenInApps?: (target: ReaderFileContextTarget, signal: AbortSignal) => Promise<ReadonlyArray<OpenInAppTarget>>;
+  onLoadOpenInApps?: (target: ReaderFileContextTarget, signal: AbortSignal, opts?: { readonly force?: boolean }) => Promise<ReadonlyArray<OpenInAppTarget>>;
   onPeekOpenInApps?: (target: ReaderFileContextTarget) => ReadonlyArray<OpenInAppTarget> | null;
   onOpenInApp?: (target: ReaderFileContextTarget, app: OpenInAppTarget) => void;
   onOpenIndependentWindow?: (target: ReaderFileContextTarget) => void;
@@ -147,6 +148,7 @@ export function WorkspaceReader({
   onQuoteSelection,
   onReturnToConversation,
   onOpenExternalHtml,
+  onOpenBrowser,
   onOpenInDefaultApp,
   onDownloadFile,
   openInApps,
@@ -789,13 +791,17 @@ export function WorkspaceReader({
                     {isKeptAlive ? (
                       <HtmlPreviewView
                         tab={tab}
-                        onOpenSource={filePath =>
+                        onOpenSource={filePath => {
+                          // 按 6072e9be6 恢复（LP-0187）：从桌面 HTML 隔离预览切到「源码」时同步撤销当前标签持有的预览隔离源租约，并重置为 idle 供切回「预览」重新签发。
+                          if (tab.htmlPreviewData?.leaseId) {
+                            store.getState().updateTab(tab.id, { htmlPreviewData: null, loadState: "idle" }, ownerScopeKey);
+                          }
                           openFileInScope(ownerScopeKey, filePath, null, {
                             sourceThreadId: tab.sourceThreadId,
                             sourceProjectId: tab.sourceProjectId,
                             preferSource: true,
-                          })
-                        }
+                          });
+                        }}
                         onOpenExternal={onOpenExternalHtml}
                         onReload={onLoadHtmlPreview ? () => void loadTabData(ownerScopeKey, tab, { force: true }) : undefined}
                         onClose={() => store.getState().closeTab(tab.id, ownerScopeKey)}
@@ -833,9 +839,12 @@ export function WorkspaceReader({
               tab={tab}
               hideDetailHeader
               showCloseButton={false}
-              onOpenSource={filePath =>
-                openFileInScope(sKey, filePath, null, { sourceThreadId: tab.sourceThreadId, sourceProjectId: tab.sourceProjectId, preferSource: true })
-              }
+              onOpenSource={filePath => {
+                if (tab.htmlPreviewData?.leaseId) {
+                  store.getState().updateTab(tab.id, { htmlPreviewData: null, loadState: "idle" }, sKey);
+                }
+                openFileInScope(sKey, filePath, null, { sourceThreadId: tab.sourceThreadId, sourceProjectId: tab.sourceProjectId, preferSource: true });
+              }}
               onOpenExternal={onOpenExternalHtml}
               onReload={onLoadHtmlPreview ? () => void loadTabData(sKey, tab, { force: true }) : undefined}
               onClose={() => store.getState().closeTab(tab.id, sKey)}
@@ -868,8 +877,10 @@ export function WorkspaceReader({
           if (!activeScopeKey) return;
           openHtmlPreviewInScope(activeScopeKey, target.path, { sourceThreadId: target.sourceThreadId, sourceProjectId: target.sourceProjectId });
         }}
+        onOpenBrowser={onOpenBrowser}
         onOpenIndependentWindow={onOpenIndependentWindow}
         onOpenInApp={onOpenInApp}
+        onRetryOpenInApps={target => openInPrefetch.loadNow(target, { force: true })}
         onRevealInFolder={onRevealInFolder}
         // 按 6072e9be6 恢复（LP-0611）：透传移动端全屏覆盖态标记，确保手机文件/变更整页插入行内 @path 时不抢焦并弹出「已插入 @...」轻提示。
         onQuoteTarget={onQuoteFileTarget ? target => onQuoteFileTarget({ ...target, inMobileFullScreen: isMobileScreenOpen }) : undefined}

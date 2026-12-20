@@ -39,6 +39,21 @@ test("文档行偏移索引兼容各种换行、末尾空行、中文和最长�
   }
 });
 
+test("[LP-0744] 超长单行按 4096 字符切片并保留行号映射，超多行虚拟源码总高度受限于 8,000,000px", async () => {
+  const docMod = await importWorkspaceModule(`${workers}/document/documentModel.ts`);
+  const layoutMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/virtualSourceLayout.ts");
+  const longText = "A".repeat(20000);
+  const indexed = docMod.indexText(longText);
+  assert.equal(indexed.offsets.length, 5, "20000 字符单行须切分为 5 个 <=4096 显示行");
+  for (let i = 0; i < indexed.offsets.length; i += 1) {
+    const seg = docMod.lineAt(longText, indexed.offsets, i);
+    assert.ok(seg.length > 0 && seg.length <= 4096, `切片长度超限: ${seg.length}`);
+    assert.equal(indexed.lineNumbers?.[i], 1, "同逻辑行切片须保留原行号 1");
+  }
+  assert.equal(layoutMod.computeVirtualSourceHeightPx(450000 * 21, 16), 8_000_000);
+  assert.equal(layoutMod.computeVirtualSourceHeightPx(200, 16), 216);
+});
+
 function fixture(t) {
   const requests = [];
   const runtime = new WorkerRuntime(new WorkerBudget(true), () => ({

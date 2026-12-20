@@ -1160,7 +1160,8 @@ class SidebarRuntimeController {
       if (prevSig !== nextSig) {
         changed = true;
       }
-      return { ...item, backgroundTaskItems: [...items] };
+      // 按 6072e9be6 恢复（LP-0340）：空明细 [] 覆盖并撤下旧 backgroundTasks 字符串摘要，防止侧栏滞留后台图标。
+      return items.length === 0 ? { ...item, backgroundTaskItems: [], backgroundTasks: undefined } : { ...item, backgroundTaskItems: [...items] };
     };
 
     if (this.latestSnapshot) {

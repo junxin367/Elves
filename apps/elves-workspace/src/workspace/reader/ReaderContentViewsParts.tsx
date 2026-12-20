@@ -1,15 +1,29 @@
+import { FileIcon, StateBlock, StateStage, cn } from "@elves/ui";
 import type { Virtualizer } from "@tanstack/react-virtual";
 import type { MutableRefObject, RefObject } from "react";
 import { type FileWindowLocalError, parseFileWindowRequestError } from "../runtime/readerController";
-import type { ReaderFileFormatRequest, ReaderFileViewMode, ReaderFileWindowRequest, ReaderTab, TextWindowNavigationState } from "./readerStore";
+import type { ReaderCodeQuotePayload } from "./MediaLightboxDialogs";
+import { FileEntryTrailingMeta } from "./ReaderListViews";
+import {
+  type ReaderFileContent,
+  type ReaderFileFormatRequest,
+  type ReaderFileViewMode,
+  type ReaderFileWindowRequest,
+  type ReaderTab,
+  type TextWindowNavigationState,
+  displayWorkspaceName,
+  displayWorkspacePath,
+} from "./readerStore";
 import {
   type PendingTextWindowScrollComp,
   advanceShortViewportAutofill,
   computeTextWindowScrollCompensation,
   createPendingWindowScrollComp,
+  getParentDirectoryPath,
+  resolveDirectoryPreviewTarget,
   shouldAutoPositionTextWindowTail,
+  sortDirectoryPreviewEntries,
 } from "./readerStoreHelpers";
-import type { ReaderCodeQuotePayload } from "./MediaLightboxDialogs";
 
 // 用户要求：超过 4 MiB 大文本（含超大 HTML 源码与大日志）改为滚动自动加载，去掉分窗按钮条与 4 MiB 提示条；
 // 距上下边界 240px 内自动请求相邻 256 KiB 分段，并与 2 MiB 滑动窗口配合执行顶部滚动位置补偿。
@@ -222,4 +236,70 @@ export function maybeAutofillShortTextViewport(params: {
   if (!nextState) return;
   autofillCountRef.current = nextState;
   triggerNext();
+}
+
+// 用户要求直接预览目录路径（含符号链接目录）时展示目录列表；沿用文件树排序、图标与条目样式，
+// 子目录在当前预览区进入，文件沿用既有打开入口，并按当前响应真实根目录解析以兼容引擎目录。（LP-0765 按 6072e9be6 恢复）
+export function DirectoryPreviewBody({
+  fileData,
+  tabPath,
+  onOpenFileLink,
+}: {
+  readonly fileData: ReaderFileContent;
+  readonly tabPath: string;
+  readonly onOpenFileLink?: (path: string, line?: number | null) => void;
+}) {
+  const directoryPath = fileData.path || tabPath || "";
+  const parentDir = getParentDirectoryPath(directoryPath);
+  const sortedEntries = sortDirectoryPreviewEntries(fileData.directoryEntries);
+  return (
+    <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain py-1.5" data-reader-preview="directory">
+      <div role="group" aria-label={`目录列表：${directoryPath || fileData.root || ""}`} className="session-files-directory-preview flex flex-col">
+        {parentDir ? (
+          <button
+            type="button"
+            title={displayWorkspacePath(parentDir)}
+            onClick={() => onOpenFileLink?.(resolveDirectoryPreviewTarget(parentDir, fileData.root))}
+            className="session-files-directory-parent elves-focus-ring flex h-8 w-full cursor-pointer items-center gap-2 border-0 bg-transparent px-3 text-left text-[length:var(--control-font-size-md,13px)] text-fg hover:bg-hover"
+          >
+            <FileIcon path={parentDir} folder />
+            <span className="min-w-0 flex-1 truncate font-semibold">..</span>
+            <span className="session-files-metadata shrink-0 text-[length:var(--control-font-size-sm,12px)] text-muted">上级目录</span>
+          </button>
+        ) : null}
+        {sortedEntries.length === 0 ? (
+          <StateStage className="px-4">
+            <StateBlock kind="empty" title="此目录为空。" />
+          </StateStage>
+        ) : (
+          sortedEntries.map(entry => {
+            const targetPath = resolveDirectoryPreviewTarget(entry.path || entry.name, fileData.root);
+            const isUnsupported = entry.kind === "unsupported";
+            return (
+              <button
+                key={entry.path}
+                type="button"
+                title={displayWorkspacePath(entry.path)}
+                disabled={isUnsupported}
+                onClick={() => onOpenFileLink?.(targetPath)}
+                className={cn(
+                  "elves-focus-ring flex h-8 w-full items-center gap-2 border-0 bg-transparent px-3 text-left text-[length:var(--control-font-size-md,13px)] text-fg hover:bg-hover",
+                  isUnsupported ? "cursor-not-allowed opacity-60" : "cursor-pointer",
+                )}
+              >
+                <FileIcon path={entry.path} folder={entry.isDirectory} />
+                <span className="min-w-0 flex-1 truncate">{displayWorkspaceName(entry.name || entry.path)}</span>
+                <FileEntryTrailingMeta entry={entry} />
+              </button>
+            );
+          })
+        )}
+        {fileData.truncated ? (
+          <p className="session-tools-status m-0 px-3 py-2 text-[length:var(--control-font-size-sm,12px)] text-muted" data-directory-truncated="true">
+            目录条目较多，仅展示前 2000 项。
+          </p>
+        ) : null}
+      </div>
+    </div>
+  );
 }

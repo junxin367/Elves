@@ -80,6 +80,7 @@ import {
   splitActivityBlocks,
   summarizeActivitySteps,
 } from "./conversation/conversationModel";
+import { CONTROLLER_HANDLED_LOAD } from "./reader/readerTypes";
 import { splitQuestionOptionDisplay } from "../protocol/elicitation-form";
 import type { QuestionOptionDisplay } from "./conversation/ConversationDockStage";
 import { isRetryableTurnError } from "./conversation/turnErrorModel";
@@ -1633,6 +1634,9 @@ function projectUserQuotes(raw: ThreadTurnItem): { quotes: TopQuoteCard[]; inlin
     const kind: TopQuoteCard["kind"] =
       q.kind === "diff" || q.kind === "file" || q.kind === "code" || q.kind === "doc" || q.kind === "workspaceFile" ? q.kind : "message";
     const resolvedPath = readNonEmptyString(q.resolvedPath);
+    const section = readNonEmptyString(q.section);
+    const repository = readNonEmptyString(q.repository);
+    const sourceProjectId = readNonEmptyString(q.sourceProjectId);
     quotes.push({
       id,
       kind,
@@ -1641,6 +1645,9 @@ function projectUserQuotes(raw: ThreadTurnItem): { quotes: TopQuoteCard[]; inlin
       role: readNonEmptyString(q.role),
       sourcePath: readNonEmptyString(q.sourcePath) ?? readNonEmptyString(q.path),
       ...(resolvedPath ? { resolvedPath } : {}),
+      ...(section ? { section } : {}),
+      ...(repository ? { repository } : {}),
+      ...(sourceProjectId ? { sourceProjectId } : {}),
       sourceMessageId: readNonEmptyString(q.sourceMessageId),
       sourceThreadId: readNonEmptyString(q.sourceThreadId),
       lineRange,
@@ -4179,12 +4186,18 @@ function requireLoaded<T>(value: T | null | undefined, message: string): T {
 
 export function createWorkspaceReaderLoaders(reader: ReaderController): ReaderTabLoaders {
   return {
-    // 按 v0.1.3 基线还原（UIP-0324）：透传包含 root 与 git 元数据的 ReaderFilesPayload 供文件树 52px 页头渲染。
-    onLoadFiles: async ctx => requireLoaded(await reader.loadDirectory(ctxIdentity(ctx), ctx.tab.id, ctx.tab.path), "读取工作区文件列表失败。"),
-    onLoadChanges: async ctx => requireLoaded(await reader.loadChanges(ctxIdentity(ctx), ctx.tab.id, { fresh: ctx.force }), "读取变更列表失败。"),
+    // 按 v0.1.3 基线还原（UIP-0324）并按 6072e9be6 恢复（LP-0268 / LP-0404 / LP-0763 / LP-0764 / LP-0778 / LP-0779）：
+    // reader.loadDirectory / loadChanges / loadFile / loadDiff 失败或选区暂缓重绘时已把精确错误文案与缓存保留警告写入 readerStore，
+    // 返回 CONTROLLER_HANDLED_LOAD 通知外层 useScopedTabLoader 不再用通用兜底文案覆盖。
+    onLoadFiles: async ctx => (await reader.loadDirectory(ctxIdentity(ctx), ctx.tab.id, ctx.tab.path)) ?? CONTROLLER_HANDLED_LOAD,
+    onLoadChanges: async ctx => {
+      const res = await reader.loadChanges(ctxIdentity(ctx), ctx.tab.id, { fresh: ctx.force });
+      if (res == null || reader.hasDeferredChangesList?.(ctx.tab.id)) return CONTROLLER_HANDLED_LOAD;
+      return res;
+    },
     onLoadFile: async ctx => {
       const res = await reader.loadFile(ctxIdentity(ctx), ctx.tab.id, ctx.path, { window: ctx.window, format: ctx.format });
-      return requireLoaded(res, "无法读取文件内容");
+      return res ?? CONTROLLER_HANDLED_LOAD;
     },
     onLoadDiff: async ctx => {
       const res = await reader.loadDiff(
@@ -4193,7 +4206,7 @@ export function createWorkspaceReaderLoaders(reader: ReaderController): ReaderTa
         { path: ctx.path, section: ctx.section, repository: ctx.repository },
         { fresh: ctx.force },
       );
-      return requireLoaded(res, "无法读取文件差异");
+      return res ?? CONTROLLER_HANDLED_LOAD;
     },
     onLoadHtmlPreview: async ctx => {
       const id = await reader.openHtmlPreviewTab(ctxIdentity(ctx), ctx.path);

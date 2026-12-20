@@ -44,6 +44,8 @@ export interface VirtualizedDiffViewProps {
   readonly className?: string;
   /** 用户在 Diff 视图内划词（PC 鼠标抬起或键盘选区）时触发的 OPT-011 引用回调 */
   readonly onQuoteSelection?: (quote: DiffSelectionQuotePayload | null) => void;
+  /** 可选导出实际内部滚动容器节点供 DiffDetailView 绑定滚动收起控制栏（LP-0774） */
+  readonly onScrollerRef?: (element: HTMLDivElement | null) => void;
 }
 
 function readDocumentThemeType(): "light" | "dark" {
@@ -120,8 +122,16 @@ export function VirtualizedDiffView({
   targetLine,
   className = "",
   onQuoteSelection,
+  onScrollerRef,
 }: VirtualizedDiffViewProps) {
   const scrollerRef = useRef<HTMLDivElement | null>(null);
+  const assignScrollerRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      scrollerRef.current = node;
+      onScrollerRef?.(node);
+    },
+    [onScrollerRef],
+  );
   const contentRef = useRef<HTMLDivElement | null>(null);
   const diffsHostRef = useRef<HTMLElement | null>(null);
   const virtualizerRef = useRef<Virtualizer | null>(null);
@@ -330,7 +340,7 @@ export function VirtualizedDiffView({
 
   return (
     <div
-      ref={scrollerRef}
+      ref={assignScrollerRef}
       role="region"
       tabIndex={0}
       aria-label="文本差异，可横向滚动"

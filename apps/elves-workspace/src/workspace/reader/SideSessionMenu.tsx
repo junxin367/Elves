@@ -138,6 +138,7 @@ export function SideSessionMenu({
     source: unknown;
     scope: string;
     summary: string;
+    runningSig: string;
     connected: boolean;
     sampledAtMs: number;
   }>({
@@ -145,6 +146,7 @@ export function SideSessionMenu({
     source: null,
     scope: "",
     summary: "",
+    runningSig: "",
     connected: false,
     sampledAtMs: readClock(),
   });
@@ -229,15 +231,26 @@ export function SideSessionMenu({
   const rawBgSummary = bgLive ? (effectiveSnapshot?.backgroundTasksSummary ?? "") : "";
   const bgSource: unknown = bgLive ? (Array.isArray(rawBgTasks) ? rawBgTasks : rawBgSummary ? effectiveSnapshot : null) : null;
   const bgSync = bgSyncRef.current;
+  const runningSig = Array.isArray(rawBgTasks)
+    ? rawBgTasks
+        .filter(item => item?.status === "running")
+        .map(item => `${item.id}:${typeof item.elapsedMs === "number" ? item.elapsedMs : ""}:${typeof item.startedAtMs === "number" ? item.startedAtMs : ""}`)
+        .join("|")
+    : "";
   if ((!bgLive || bgSync.scope !== currentBgScope) && bgSync.source && typeof bgSync.source === "object") {
     bgSync.retiredSources.add(bgSync.source as object);
   }
-  if (bgSync.source !== bgSource || bgSync.scope !== currentBgScope || bgSync.summary !== rawBgSummary || bgSync.connected !== bgLive) {
+  const bgBasisChanged = bgSync.scope !== currentBgScope || bgSync.summary !== rawBgSummary || bgSync.connected !== bgLive || bgSync.runningSig !== runningSig;
+  if (bgSync.source !== bgSource || bgBasisChanged) {
     bgSync.source = bgSource;
     bgSync.scope = currentBgScope;
     bgSync.summary = rawBgSummary;
     bgSync.connected = bgLive;
-    bgSync.sampledAtMs = readClock();
+    bgSync.runningSig = runningSig;
+    // 按 6072e9be6 恢复（LP-0021）：轮询返回相同运行任务签名的新数组对象时不重置 sampledAtMs，保证耗时持续推进。
+    if (bgBasisChanged) {
+      bgSync.sampledAtMs = readClock();
+    }
   }
   const bgFresh = !bgSource || typeof bgSource !== "object" || !bgSync.retiredSources.has(bgSource as object);
   const effectiveBgTasksInput = bgLive && bgFresh ? (rawBgTasks ?? undefined) : undefined;

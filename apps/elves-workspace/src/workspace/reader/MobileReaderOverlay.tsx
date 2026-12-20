@@ -1,5 +1,5 @@
 import { Button, Icon, MOBILE_SCREEN_EXIT_MS, MobileScreen, cn, copyText } from "@elves/ui";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type ReactNode, type RefObject, useEffect, useRef, useState } from "react";
 import { type FloatingSelectionQuotePayload, QuoteSelectionToolbar } from "../conversation/QuoteSelectionToolbar";
 import {
   type MobileOverlayBaseContext,
@@ -30,6 +30,7 @@ function MobileReaderScreenPane({
   backPending = false,
   flushSignal,
   restoreFocusTo = null,
+  backButtonRef,
   isAndroidContainer = false,
   collectedQuoteCount = 0,
   onQuoteSelection,
@@ -50,6 +51,7 @@ function MobileReaderScreenPane({
   readonly backPending?: boolean;
   readonly flushSignal?: number;
   readonly restoreFocusTo?: HTMLElement | null;
+  readonly backButtonRef?: RefObject<HTMLButtonElement | null>;
   readonly isAndroidContainer?: boolean;
   readonly collectedQuoteCount?: number;
   readonly onQuoteSelection?: (payload: FloatingSelectionQuotePayload) => void;
@@ -220,6 +222,7 @@ function MobileReaderScreenPane({
               })()
             : null}
           <Button
+            ref={backButtonRef}
             variant="ghost"
             size="sm"
             compact
@@ -426,6 +429,26 @@ export function MobileReaderOverlay({
   const hasDetailLayer = Boolean(open && parentListTab && activeTab);
   const baseTab = hasDetailLayer ? parentListTab : activeTab;
   const detailTab = hasDetailLayer ? activeTab : null;
+  // 按 6072e9be6 恢复（LP-0800）：旧位置 assets/harness/task-views.js:972；
+  // 手机端从二级详情层退回一级列表层后，待列表层解除 inert 立即将焦点归还给列表返回按钮。
+  const listBackButtonRef = useRef<HTMLButtonElement | null>(null);
+  const prevHasDetailLayerRef = useRef(hasDetailLayer);
+  useEffect(() => {
+    const wasDetail = prevHasDetailLayerRef.current;
+    prevHasDetailLayerRef.current = hasDetailLayer;
+    if (!wasDetail || hasDetailLayer || !open) return;
+    const focusListBack = () => {
+      const btn = listBackButtonRef.current;
+      if (!btn || btn.disabled || btn.closest("[inert]")) return;
+      btn.focus({ preventScroll: true });
+    };
+    const raf = typeof requestAnimationFrame === "function" ? requestAnimationFrame(focusListBack) : null;
+    const timer = setTimeout(focusListBack, 40);
+    return () => {
+      if (raf !== null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf);
+      clearTimeout(timer);
+    };
+  }, [hasDetailLayer, open]);
 
   return (
     <>
@@ -438,6 +461,7 @@ export function MobileReaderOverlay({
         backPending={backPending && !hasDetailLayer}
         flushSignal={flushSeq}
         restoreFocusTo={restoreFocusTo}
+        backButtonRef={listBackButtonRef}
         isAndroidContainer={isAndroidContainer}
         collectedQuoteCount={collectedQuoteCount}
         onQuoteSelection={onQuoteSelection}
@@ -456,6 +480,7 @@ export function MobileReaderOverlay({
         parentTabKind={baseTab?.kind ?? null}
         backPending={backPending}
         flushSignal={flushSeq}
+        restoreFocusTo={listBackButtonRef.current}
         isAndroidContainer={isAndroidContainer}
         collectedQuoteCount={collectedQuoteCount}
         onQuoteSelection={onQuoteSelection}

@@ -56,6 +56,7 @@ import {
   useSideSessionMeta,
   useSideThreadLoader,
 } from "./SideSessionViewParts";
+import { resolveSideActiveGoalSnapshot, useSideLocalFileMenu } from "./useSideLocalFileMenu";
 
 export {
   type SideSessionViewProps,
@@ -71,7 +72,10 @@ export {
 export interface SidePaneRuntimeHandle {
   readonly isVisible: () => boolean;
   readonly isFollowing: () => boolean;
-  readonly reportRead: () => Promise<{ readonly reported: boolean; readonly suppressed: boolean }>;
+  readonly reportRead: (opts?: {
+    readonly opened?: boolean;
+    readonly force?: boolean;
+  }) => Promise<{ readonly reported: boolean; readonly suppressed: boolean }>;
   /** 按 6072e9be6 恢复（LP-0091）：接收运行时派发事件，对非主面板终态/空闲事件执行轻量重读与指纹核对 */
   readonly handleEvent?: (event: RuntimeServerEvent) => Promise<unknown> | null;
 }
@@ -262,9 +266,10 @@ function useSideSessionRuntime(params: {
   });
 
   const reportSideRead = useCallback(
-    (opts?: { readonly opened?: boolean }) =>
+    (opts?: { readonly opened?: boolean; readonly force?: boolean }) =>
       sideController.reportThreadRead(threadId, {
         opened: opts?.opened,
+        force: opts?.force,
         backendOnline: paneOnlineRef.current,
         onMarkedRead: tid => onSyncSideStateRef.current?.(tid, { unread: false, hasUnreadTurn: false }, "pane", scopeKeyRef.current),
       }),
@@ -758,6 +763,13 @@ export function SideSessionView(props: SideSessionViewProps) {
     onNotice,
     onOpenFile,
   });
+  const sideLocalFileMenu = useSideLocalFileMenu({
+    props,
+    threadId,
+    rawThread,
+    isReadOnly: meta.isReadOnly,
+    onOpenFile,
+  });
 
   const sideFailedRecoveryItems = useSideFailedRecoveries({
     composer,
@@ -779,20 +791,7 @@ export function SideSessionView(props: SideSessionViewProps) {
   const resolvedHistoryErrorCode = runtime.errorCode || (threadSlice?.historyErrorCode ? threadSlice.historyErrorCode : null);
 
   // 按 6072e9be6 恢复（LP-0122 / LP-0605）：解析侧边会话目标与线程级能力，供顶部紧凑目标条展示 AGY 只读卡与 Codex/Claude 停止按钮。
-  const sideActiveGoal = useMemo<ActiveGoalSnapshot | null>(() => {
-    const rawGoal = rawThread?.goal;
-    if (!rawGoal || typeof rawGoal !== "object" || Array.isArray(rawGoal)) return null;
-    const rec = rawGoal as Record<string, unknown>;
-    const objective = typeof rec.objective === "string" ? rec.objective.trim() : "";
-    const rawStatus = typeof rec.status === "string" ? rec.status.trim() : "";
-    if (!objective || !rawStatus || rawStatus === "complete" || rawStatus === "completed") return null;
-    const mappedStatus = (rawStatus === "active" ? "running" : rawStatus) as ActiveGoalSnapshot["status"];
-    return {
-      ...(rec as unknown as ActiveGoalSnapshot),
-      prompt: objective,
-      status: mappedStatus,
-    };
-  }, [rawThread?.goal]);
+  const sideActiveGoal = useMemo<ActiveGoalSnapshot | null>(() => resolveSideActiveGoalSnapshot(rawThread?.goal), [rawThread?.goal]);
   const sideThreadCapabilities = useMemo<Readonly<Record<string, boolean | undefined>> | null>(() => {
     const caps = rawThread?.capabilities;
     if (!caps || typeof caps !== "object" || Array.isArray(caps)) return null;
@@ -843,6 +842,9 @@ export function SideSessionView(props: SideSessionViewProps) {
       {...dockActionHandlers}
       {...runtime.draft}
       {...draftAndFileHandlers}
+      onOpenBrowser={path => sideLocalFileMenu.openBrowser(path)}
+      getFileMenuOptions={sideLocalFileMenu.getFileMenuOptions}
+      prefetchFileContextMenu={sideLocalFileMenu.prefetchFileContextMenu}
       composerText={runtime.draft.text}
       composerEditorHandleRef={editorHandleRef}
       promptOptimization={sidePromptOpt.promptOptimization}

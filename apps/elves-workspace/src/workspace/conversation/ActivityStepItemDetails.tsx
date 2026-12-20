@@ -39,6 +39,7 @@ export function ActivityStepItemDetails({
       ref={detailsRef}
       open={open}
       data-command-group-item={step.id}
+      data-item-id={step.id}
       data-step-id={step.id}
       data-step-kind={meta.kind}
       data-running={meta.isRunning ? "true" : "false"}

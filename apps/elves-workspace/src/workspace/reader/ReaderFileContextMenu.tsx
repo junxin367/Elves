@@ -58,7 +58,11 @@ export function useOpenInAppsPrefetch({
   authEpoch,
 }: {
   readonly enabled: boolean;
-  readonly onLoadOpenInApps?: (target: ReaderFileContextTarget, signal: AbortSignal) => Promise<ReadonlyArray<OpenInAppTarget>>;
+  readonly onLoadOpenInApps?: (
+    target: ReaderFileContextTarget,
+    signal: AbortSignal,
+    opts?: { readonly force?: boolean },
+  ) => Promise<ReadonlyArray<OpenInAppTarget>>;
   readonly onPeekOpenInApps?: (target: ReaderFileContextTarget) => ReadonlyArray<OpenInAppTarget> | null;
   readonly authEpoch?: number;
 }) {
@@ -93,23 +97,27 @@ export function useOpenInAppsPrefetch({
   useEffect(() => () => cancelAllInFlight(), [cancelAllInFlight]);
 
   const loadNow = useCallback(
-    (target: ReaderFileContextTarget) => {
+    (target: ReaderFileContextTarget, opts?: { readonly force?: boolean }) => {
       // 对齐 v0.1.3 基线 local-files.js:225-233 与后端 fs_policy.rs:182：目录不支持文件级 /api/workspace/open-in-targets，禁止对目录发起预热避免无意义 422。
       if (!enabled || !onLoadOpenInApps || target.kind === "directory") return;
       const key = buildOpenInTargetCacheKey(target);
       const existing = cacheRef.current[key];
-      if (existing && (existing.status === "ready" || existing.status === "loading")) return;
-      if (inFlightRef.current.has(key)) return;
+      if (!opts?.force && existing && (existing.status === "ready" || existing.status === "loading")) return;
+      if (inFlightRef.current.has(key)) {
+        if (!opts?.force) return;
+        inFlightRef.current.get(key)?.abort();
+        inFlightRef.current.delete(key);
+      }
 
       const controller = new AbortController();
       inFlightRef.current.set(key, controller);
-      const peekedTargets = onPeekOpenInApps?.(target);
+      const peekedTargets = opts?.force ? null : onPeekOpenInApps?.(target);
       setCache(prev => ({
         ...prev,
-        [key]: { status: "loading", targets: prev[key]?.targets?.length ? prev[key].targets : (peekedTargets ?? []) },
+        [key]: { status: "loading", targets: opts?.force ? [] : prev[key]?.targets?.length ? prev[key].targets : (peekedTargets ?? []) },
       }));
 
-      void Promise.resolve(onLoadOpenInApps(target, controller.signal))
+      void Promise.resolve(onLoadOpenInApps(target, controller.signal, opts))
         .then(targets => {
           if (controller.signal.aborted) return;
           const valid = (Array.isArray(targets) ? targets : []).filter(
@@ -214,6 +222,7 @@ interface ReaderFileContextMenuSharedOptions {
   readonly onOpenBrowser?: (target: ReaderFileContextTarget) => void;
   readonly onOpenIndependentWindow?: (target: ReaderFileContextTarget) => void;
   readonly onOpenInApp?: (target: ReaderFileContextTarget, app: OpenInAppTarget) => void;
+  readonly onRetryOpenInApps?: (target: ReaderFileContextTarget) => void;
   readonly onRevealInFolder?: (target: ReaderFileContextTarget) => void;
   readonly onQuoteTarget?: (target: ReaderFileContextTarget) => void;
   readonly onDeleteTarget?: (target: ReaderFileContextTarget) => void;
@@ -272,6 +281,7 @@ export function buildReaderFileContextMenuItems({
   onOpenBrowser,
   onOpenIndependentWindow,
   onOpenInApp,
+  onRetryOpenInApps,
   onRevealInFolder,
   onQuoteTarget,
   onDeleteTarget,
@@ -306,7 +316,22 @@ export function buildReaderFileContextMenuItems({
     if (openInAppsEntry?.status === "loading" && resolvedTargets.length === 0) {
       openInSubmenuItems = [{ id: "open-in-loading", label: "正在检测本地应用…", disabled: true }];
     } else if (openInAppsEntry?.status === "error" && resolvedTargets.length === 0) {
-      openInSubmenuItems = [{ id: "open-in-error", label: openInAppsEntry.errorMessage || "应用列表加载失败", disabled: true }];
+      // 按 6072e9be6 恢复（LP-0821）：旧位置 assets/harness/ui/popup.js:876-891；
+      // 文件已不存在时渲染禁用态「文件不存在或已删除」，其余错误渲染可点击「重新加载打开方式」（keepOpen: true）并重发请求。
+      const errMsg = openInAppsEntry.errorMessage || "";
+      if (/文件不存在或已(?:被)?删除/u.test(errMsg)) {
+        openInSubmenuItems = [{ id: "open-in-missing", label: "文件不存在或已删除", disabled: true }];
+      } else {
+        openInSubmenuItems = [
+          {
+            id: "open-in-retry",
+            label: "重新加载打开方式",
+            description: errMsg || "读取失败，请重试",
+            keepOpen: true,
+            onSelect: () => onRetryOpenInApps?.(target),
+          },
+        ];
+      }
     } else if (resolvedTargets.length === 0) {
       openInSubmenuItems = [{ id: "open-in-empty", label: "未检测到可用应用", disabled: true }];
     } else {
@@ -367,15 +392,8 @@ export function buildReaderFileContextMenuItems({
     switch (desc.value) {
       case "openFile":
       case "openChange":
+        // 按 6072e9be6 恢复（LP-0304）：严格保持 object-capabilities.js 的 8 项顺序，不插入冗余「在安全沙盒预览」项（点击「打开文件」对 HTML 已自动按 allowHtmlPreview 进入隔离预览）。
         items.push(createDescriptorMenuItem(desc, "open-in-right-tab", target.kind === "change" ? "edit" : "file"));
-        if (target.kind === "file" && allowHtmlPreview && isHtmlFilePath(normalizedRel) && onOpenHtmlPreview) {
-          items.push({
-            id: "open-html-preview",
-            label: "在安全沙盒预览",
-            icon: <Icon name="globe" size={14} />,
-            onSelect: () => onOpenHtmlPreview(target),
-          });
-        }
         break;
       case "openPreviewWindow":
         items.push(createDescriptorMenuItem(desc, "open-independent-window", "externalLink"));
@@ -450,6 +468,7 @@ export function ReaderFileContextMenu(props: ReaderFileContextMenuProps) {
       menuOptions.onOpenChangeTarget,
       menuOptions.onOpenHtmlPreview,
       menuOptions.onOpenInApp,
+      menuOptions.onRetryOpenInApps,
       menuOptions.onOpenInRightTab,
       menuOptions.onOpenIndependentWindow,
       menuOptions.onQuoteTarget,

@@ -58,6 +58,9 @@ export const OPEN_IN_TARGET_SPECS: readonly OpenInTargetSpec[] = [
 
 export const OPEN_IN_INSTANCE_CLI_IDS = new Set(["codexCli", "claudeCli", "antigravityCli"]);
 
+// 按 6072e9be6 恢复（LP-0676）：旧位置 assets/harness/features/session/open-in.js:22-37，Open in 目标白名单（不含仅文件级使用的 defaultApp）。
+export const OPEN_IN_APPLICATION_IDS = new Set(OPEN_IN_TARGET_SPECS.filter(spec => !spec.fileOnly).map(spec => spec.id));
+
 // 用户要求 Open in 固定向左；首次打开、列表刷新和全局重定位均使用自身定位，保留 178px 宽度及 6px 垂直间隔。
 export const OPEN_IN_SUBMENU_WIDTH = 178;
 export const OPEN_IN_SUBMENU_GAP = 6;

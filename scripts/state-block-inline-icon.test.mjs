@@ -21,11 +21,11 @@ test("StateBlock default 密度将无底框图标与标题同行排布，compact
   assert.match(source, /h-\[30px\] w-\[30px\] shrink-0 place-items-center rounded-\[8px\]/);
 });
 
-test("UnavailableFileCard 与主会话历史失败态均将图标与文字同行对齐", () => {
+test("UnavailableFileCard 保留 48x56 独立格式图标盒，主会话历史失败态与视频错误保持图标同行对齐", () => {
   const unavailableSource = readRepoFile("apps/elves-workspace/src/workspace/reader/MediaLightboxDialogs.tsx");
-  assert.doesNotMatch(unavailableSource, /h-\[72px\] w-\[72px\]/, "UnavailableFileCard 不得保留顶部独占一行的 72x72 大图标盒");
-  assert.match(unavailableSource, /data-slot="file-unavailable-head" className="inline-flex min-w-0 items-center justify-center gap-\[7px\]"/);
-  assert.match(unavailableSource, /file-unavailable-icon[\s\S]*?<h2[\s\S]*?暂不支持预览此文件/);
+  assert.doesNotMatch(unavailableSource, /h-\[72px\] w-\[72px\]/, "UnavailableFileCard 不得保留 72x72 图标盒");
+  assert.match(unavailableSource, /viewBox="0 0 48 56"/, "UnavailableFileCard 须在标题上方展示 48x56 独立文件图标盒（LP-0364）");
+  assert.match(unavailableSource, /file-unavailable-icon[\s\S]*?<text[\s\S]*?format \|\| "FILE"[\s\S]*?<h2[\s\S]*?暂不支持预览此文件/);
 
   const historyErrorSource = readRepoFile("apps/elves-workspace/src/workspace/conversation/ConversationPaneHelpers.tsx");
   assert.match(historyErrorSource, /data-slot="history-error-head" className="inline-flex max-w-\[420px\] items-start justify-center gap-2 text-left"/);

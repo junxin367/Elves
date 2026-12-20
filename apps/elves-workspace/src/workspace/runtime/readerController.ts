@@ -47,7 +47,7 @@ import {
 } from "../reader/readerModels";
 import { useReaderStore } from "../reader/readerStore";
 import { revokeHtmlLeasesFromTabs } from "../reader/readerStoreHelpers";
-import { OPEN_IN_INSTANCE_CLI_IDS, type OpenInTargetItem, resolveOpenInCliOccupancyDecision } from "../shell/openInModel";
+import { OPEN_IN_APPLICATION_IDS, OPEN_IN_INSTANCE_CLI_IDS, type OpenInTargetItem, resolveOpenInCliOccupancyDecision } from "../shell/openInModel";
 import { type SimpleStorageLike, resolveBrowserStorage } from "./authController";
 import { createReaderLiveRefresh } from "./readerLiveRefresh";
 import { type SideCreationHandle, createSideCreationHandle } from "./sidePresenceManager";
@@ -180,7 +180,13 @@ export function formatChangesRequestError(error: unknown, opts: { readonly timed
   const rec = error && typeof error === "object" ? (error as Record<string, unknown>) : null;
   const status = typeof rec?.status === "number" ? rec.status : typeof rec?.code === "number" ? rec.code : undefined;
   const rawMessage = typeof rec?.message === "string" ? rec.message : "";
-  if ((rec?.responseReadFailed === true || rawMessage.includes("响应读取失败")) && typeof status === "number" && Number.isInteger(status) && status > 0) {
+  const detailsRec = rec?.details && typeof rec.details === "object" ? (rec.details as Record<string, unknown>) : null;
+  if (
+    (rec?.responseReadFailed === true || detailsRec?.nonJsonResponse === true || rawMessage.includes("响应读取失败")) &&
+    typeof status === "number" &&
+    Number.isInteger(status) &&
+    status > 0
+  ) {
     return `无法读取服务响应（HTTP ${status}）`;
   }
   if (isChangesNetworkFailure(error)) {
@@ -200,13 +206,15 @@ export function formatWorkspaceFileRequestError(
   if (isChangesNetworkFailure(error)) return FILES_NETWORK_ERROR_MESSAGE;
   const status = typeof rec?.status === "number" ? rec.status : typeof rec?.code === "number" ? rec.code : undefined;
   const rawMessage = extractRawErrorMessage(error);
-  if (status === 409 && !opts.isIncrementalWindow && !rawMessage) {
+  // 按 6072e9be6 恢复（LP-0763）：旧位置 assets/harness/session-files.js:1456，transport.request 对空 body 抛出的裸 "HTTP <status>" 视为无服务端自定义消息，交由下方 409 / 读取失败（HTTP N）兜底。
+  const meaningfulMessage = typeof status === "number" && rawMessage === `HTTP ${status}` ? "" : rawMessage;
+  if (status === 409 && !opts.isIncrementalWindow && !meaningfulMessage) {
     return FILES_CACHE_INVALIDATED_MESSAGE;
   }
-  if (typeof status === "number" && Number.isInteger(status) && status > 0 && !rawMessage) {
+  if (typeof status === "number" && Number.isInteger(status) && status > 0 && !meaningfulMessage) {
     return `读取失败（HTTP ${status}）`;
   }
-  if (rawMessage) return rawMessage;
+  if (meaningfulMessage) return meaningfulMessage;
   return toRuntimeApiError(error, opts.fallback).message;
 }
 
@@ -1540,9 +1548,10 @@ export function createMobileOverlayCoordinator(): MobileOverlayCoordinator {
       }
     },
     onOverlayReenter(matchBaseContext) {
-      if (!mobileOverride || mobileSwitchDepth) return "none";
-      // 165ms 退场动画尚未完成时经 popstate 重进：仅当目标路由匹配基础主会话上下文时清零过期覆写并放行；
-      // 若指向已过期跨项目路由则拒绝复活，保持退场动画自然结束再清理。
+      if (mobileSwitchDepth) return "none";
+      // 按 6072e9be6 恢复（LP-0773）：165ms 退场动画尚未完成时经 popstate 重进，无论此前是否存在跨项目 mobileOverride（主会话退场时为 null），
+      // 只要目标路由匹配基础主会话上下文，即取消退场、推进打开代次防止迟到空列表反杀并触发恢复打开。
+      if (!exiting && !mobileOverride) return "none";
       if (typeof matchBaseContext === "function" && !matchBaseContext({ ...baseContext })) {
         return "rejected";
       }
@@ -1653,7 +1662,8 @@ class ReaderRuntimeController {
   readonly mobileOverlay: MobileOverlayCoordinator = createMobileOverlayCoordinator();
   private readonly options: ReaderControllerOptions;
   private readonly live: ReturnType<typeof createReaderLiveRefresh>;
-  private readonly changesCache: ChangesLruCache;
+  readonly changesCache: ChangesLruCache;
+  private lastOpenChangeOutcome: "opened" | "missing" | "aborted" = "opened";
   private disposed = false;
   private legacyChangesUntil = 0;
   private openInCacheEpoch = 0;
@@ -2847,6 +2857,8 @@ class ReaderRuntimeController {
     });
   };
 
+  hasDeferredChangesList = (tabId: string): boolean => this.deferredChangesList.has(tabId);
+
   openChangesTab = (target: ReaderTargetIdentity, opts: { readonly fresh?: boolean } = {}): Promise<string | null> =>
     this.openScopedTab(target, { kind: "changes" }, (_r, tabId) => this.loadChanges(target, tabId, opts), { includeSourceThread: true });
 
@@ -2861,6 +2873,7 @@ class ReaderRuntimeController {
     const detailKey = buildChangeKey(change);
     this.changesCache.pinActiveDetail(resolved.projectCacheKey, detailKey);
     const cached = this.changesCache.getDetail(resolved.projectCacheKey, detailKey);
+    const hadConfirmedDiff = Boolean(cached || this.store.sessions[resolved.scopeKey]?.tabs.find(t => t.id === tabId)?.diffData);
     return this.runScopedTabLoad(resolved.scopeKey, tabId, {
       quiet: opts.quiet,
       initialPatch: cached ? { diffData: cached, errorMessage: null } : { loadState: "loading", errorMessage: null },
@@ -2870,6 +2883,12 @@ class ReaderRuntimeController {
         const apiErr = toRuntimeApiError(error, "读取文件差异失败。");
         const message = formatChangesRequestError(error, { fallback: "读取文件差异失败。" });
         if (message.includes("变更详情响应无效") || message.includes("文件差异响应无效")) {
+          return { loadState: "error", diffData: null, errorMessage: message };
+        }
+        // 按 6072e9be6 恢复（LP-0284）：首次新开的临时变更标签（从未确认过差异）遇 409/无差异自动关闭不残留空标签；曾确认过差异的既有标签保留不误关。
+        if (!hadConfirmedDiff && apiErr.status === 409) {
+          this.changesCache.invalidateProject(resolved.projectCacheKey);
+          this.store.closeTab(tabId, resolved.scopeKey);
           return { loadState: "error", diffData: null, errorMessage: message };
         }
         // 按 6072e9be6 恢复（LP-0781）：旧位置 assets/harness/session-tools/changes-views.js:681-686，
@@ -2975,6 +2994,8 @@ class ReaderRuntimeController {
   // 外部直达文件变更：多仓自动剥离 repository/ 前缀，先刷新列表，精确匹配 (repository, section, path)，未命中则回退同 (repository, path) 跨分区匹配；
   // 清理旧分区缓存时保护跨分区回退不被误杀；桌面端维护 provisionalDiffTabIds 防止并发双击无差异新文件残留空标签且不误关已确认既有标签；
   // 移动端经 mobileOverlay 协调跨项目 mobileOverride（仅包裹同步切页前缀绝不跨 await）与 mobileOpenChangeEpoch 防迟到回包反杀退场动画或新页。
+  getLastOpenChangeOutcome = (): "opened" | "missing" | "aborted" => this.lastOpenChangeOutcome;
+
   openChange = async (
     target: ReaderTargetIdentity,
     change: ReaderDiffTarget,
@@ -2985,6 +3006,7 @@ class ReaderRuntimeController {
       readonly singleInstance?: boolean;
     } = {},
   ): Promise<boolean> => {
+    this.lastOpenChangeOutcome = "missing";
     const resolved = resolveScopeTarget(target);
     if (!resolved || this.disposed || !change.path) return false;
     const singleInstance = opts.singleInstance === true;
@@ -3094,19 +3116,28 @@ class ReaderRuntimeController {
             controller.signal,
             scopedToken,
           );
-          if (!isStillCurrent()) return false;
+          if (!isStillCurrent()) {
+            this.lastOpenChangeOutcome = "aborted";
+            return false;
+          }
           if (raw?.notModified === true && cachedList) {
             list = cachedList;
           } else {
             list = validateChangesListResponse(raw);
           }
         } catch (error) {
-          if (isAbortError(error) || !isStillCurrent()) return false;
+          if (isAbortError(error) || !isStillCurrent()) {
+            this.lastOpenChangeOutcome = "aborted";
+            return false;
+          }
           list = null;
         }
       }
 
-      if (!isStillCurrent()) return false;
+      if (!isStillCurrent()) {
+        this.lastOpenChangeOutcome = "aborted";
+        return false;
+      }
 
       if (list) {
         const nextIds = new Set(list.files.map(buildChangeKey));
@@ -3191,11 +3222,18 @@ class ReaderRuntimeController {
       }
 
       const detail = await this.loadDiff(target, targetTabId, matched, { fresh: opts.fresh !== false });
-      if (this.disposed || this.activeDiffOpens.get(openSlotKey)?.seq !== openSeq) return false;
-      if (singleInstance && !this.mobileOverlay.isEpochCurrent(mobileOpenEpoch)) return false;
+      if (this.disposed || this.activeDiffOpens.get(openSlotKey)?.seq !== openSeq) {
+        this.lastOpenChangeOutcome = "aborted";
+        return false;
+      }
+      if (singleInstance && !this.mobileOverlay.isEpochCurrent(mobileOpenEpoch)) {
+        this.lastOpenChangeOutcome = "aborted";
+        return false;
+      }
       if (detail !== null) {
         this.provisionalDiffTabIds.delete(`${resolved.scopeKey}::${initialTabId}`);
         this.provisionalDiffTabIds.delete(`${resolved.scopeKey}::${targetTabId}`);
+        this.lastOpenChangeOutcome = "opened";
         return true;
       }
       // 按 6072e9be6 恢复（LP-0284）：旧位置 scripts/workspace-tabs.test.mjs:9843，
@@ -3404,10 +3442,10 @@ class ReaderRuntimeController {
             const rec = asRecord(entry);
             const id = asString(rec.target) ?? asString(rec.id) ?? "";
             const label = asOptionalString(rec.label);
-            // 按 6072e9be6 恢复（LP-0676）：旧位置 assets/harness/features/session/open-in.js:185，严格要求 available === true。
+            // 按 6072e9be6 恢复（LP-0676）：旧位置 assets/harness/features/session/open-in.js:179-185，严格校验 applicationIds 白名单与 available === true。
             if (!id || !label || label.length > 80 || rec.available !== true || seen.has(id)) continue;
             // Default app 只属于正文文件的打开方式（按 6072e9be6 恢复 LP-0335：旧位置 open-in.js:178-183）。
-            if (id === "defaultApp" && !cleanPath) continue;
+            if (id === "defaultApp" ? !cleanPath : !OPEN_IN_APPLICATION_IDS.has(id)) continue;
             seen.add(id);
             // 仅实例 CLI 会话入口带会话占用状态；纯 WSL 入口只进入系统终端，不参与会话占用锁定。（LP-0196 按 6072e9be6 恢复：旧位置 features/session/open-in.js:189）
             const occupancy =
@@ -3643,7 +3681,7 @@ class ReaderRuntimeController {
         const hasValidSideThreads = isPlainRecord(raw) && Array.isArray(raw.sideThreads);
         if (
           !isPlainRecord(raw) ||
-          (raw.threadId !== undefined && raw.threadId !== safeId) ||
+          raw.threadId !== safeId ||
           (!hasValidSubagents && !hasValidSideThreads) ||
           (raw.subagents !== undefined && !hasValidSubagents) ||
           (raw.sideThreads !== undefined && !hasValidSideThreads)

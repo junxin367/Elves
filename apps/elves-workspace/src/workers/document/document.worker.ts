@@ -14,7 +14,7 @@ self.onmessage = ({ data }) => {
     }
     if (input.kind === "text") {
       const result = indexText(input.text);
-      self.postMessage({ taskId, result }, { transfer: [result.offsets.buffer] });
+      self.postMessage({ taskId, result }, { transfer: [result.offsets.buffer, result.lineNumbers.buffer] });
       return;
     }
     const { id, text, start, size } = input;

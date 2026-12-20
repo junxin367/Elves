@@ -1001,7 +1001,11 @@ export function mergeHistoryItemsWithLive(
     } else if (keepLiveNewer) {
       next = mergeItemProjection(item, live) as ThreadTurnItem;
     } else {
-      next = mergeItemProjection(live, item) as ThreadTurnItem;
+      // 按 6072e9be6 恢复（LP-0339）：冷却期重连/resync 快照同为 inProgress 且正文/思考长度严格短于本地已展示流式内容时，绝不截断。
+      const liveTextLen = measureCompletedItemTextLength(live);
+      const snapshotTextLen = measureCompletedItemTextLength(item);
+      const keepLongerStream = liveTextLen >= 0 && snapshotTextLen >= 0 && liveTextLen > snapshotTextLen;
+      next = (keepLongerStream ? mergeItemProjection(item, live) : mergeItemProjection(live, item)) as ThreadTurnItem;
     }
     if (next !== item) mutated = true;
     return next;
@@ -2920,7 +2924,21 @@ class ConversationControllerRuntime {
               notifiedPassiveStartedAtMs: currentSliceNow.thread?.passiveStartedAtMs ?? null,
             }
           : undefined;
-        const effectiveLatest = usageNow === usageAtStart ? latest : { ...latest, tokenUsage: usageNow };
+        const serverTurnIds = new Set(
+          Array.isArray(latest.turns) ? latest.turns.map(t => (t && typeof t === "object" ? (t as { readonly id?: unknown }).id : null)).filter(Boolean) : [],
+        );
+        const preserveLiveUnread =
+          currentSliceNow?.thread?.hasUnreadTurn === true &&
+          latest.hasUnreadTurn === false &&
+          currentSliceNow.turns.some(t => t?.id && !serverTurnIds.has(t.id) && (t.status === "completed" || t.status === "failed"));
+        const effectiveLatest =
+          usageNow === usageAtStart && !preserveLiveUnread
+            ? latest
+            : {
+                ...latest,
+                ...(usageNow !== usageAtStart ? { tokenUsage: usageNow } : {}),
+                ...(preserveLiveUnread ? { hasUnreadTurn: true } : {}),
+              };
         this.applyThreadMetadata(threadId, effectiveLatest, {
           reconcileOptions,
           requestsReadGeneration,

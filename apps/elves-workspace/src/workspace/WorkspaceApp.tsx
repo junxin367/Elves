@@ -1010,6 +1010,19 @@ export function WorkspaceApp({
   // 静态打开归属右侧阅读器工具栏、静态关闭归属主会话顶栏（含无项目新建会话页 `new:`）、推栏过渡期间由工作区右上角固定钉住零漂移；移动端保持隐藏。
   const showPinnedReaderToggle = Boolean(reader && activeScopeKey) && isDesktopReaderTransitioning;
   const showHeaderReaderToggle = Boolean(reader && activeScopeKey) && isDesktopReaderMode && !readerOpen && !showPinnedReaderToggle;
+  // 按 6072e9be6 恢复（LP-0789）：Esc 收起右侧阅读面板后，过渡期临时 pinned 按钮在 165ms 退场结束卸载时会把焦点跌回 BODY；
+  // 过渡收尾恢复常驻顶栏显隐开关时若焦点已落回 BODY，立即交还焦点给常驻开关按钮。
+  const prevShowPinnedReaderToggleRef = useRef(showPinnedReaderToggle);
+  useLayoutEffect(() => {
+    const wasPinned = prevShowPinnedReaderToggleRef.current;
+    prevShowPinnedReaderToggleRef.current = showPinnedReaderToggle;
+    if (!wasPinned || showPinnedReaderToggle || !showHeaderReaderToggle) return;
+    if (typeof document === "undefined") return;
+    const active = document.activeElement;
+    if (!active || active === document.body || active === document.documentElement) {
+      focusWorkspaceReaderToggle(document);
+    }
+  }, [showPinnedReaderToggle, showHeaderReaderToggle]);
 
   const handleWorkspaceGridTransitionEnd = useCallback(
     (event: TransitionEvent<HTMLDivElement>) => {

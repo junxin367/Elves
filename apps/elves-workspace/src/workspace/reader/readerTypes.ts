@@ -706,3 +706,21 @@ export interface ReaderStoreState {
 }
 
 export type ReaderStoreHook = UseBoundStore<StoreApi<ReaderStoreState>>;
+
+/**
+ * 标记本次阅读器标签加载已由 ReaderController 写入 store（含精确错误文案、缓存保留警告或选区暂缓重绘），
+ * 外层 useScopedTabLoader 收到此哨兵后不得再覆盖 tab 的 loadState / errorMessage / data。（LP-0268 / LP-0404 / LP-0763 / LP-0764 / LP-0778 / LP-0779）
+ */
+export const CONTROLLER_HANDLED_LOAD_TAG = Symbol.for("elves.reader.controllerHandledLoad");
+
+export interface ControllerHandledLoadResult {
+  readonly [CONTROLLER_HANDLED_LOAD_TAG]: true;
+}
+
+export const CONTROLLER_HANDLED_LOAD: ControllerHandledLoadResult = Object.freeze({
+  [CONTROLLER_HANDLED_LOAD_TAG]: true as const,
+});
+
+export function isControllerHandledLoadResult(value: unknown): value is ControllerHandledLoadResult {
+  return Boolean(value && typeof value === "object" && (value as Record<PropertyKey, unknown>)[CONTROLLER_HANDLED_LOAD_TAG] === true);
+}

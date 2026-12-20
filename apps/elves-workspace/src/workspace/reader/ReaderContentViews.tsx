@@ -18,6 +18,7 @@ import {
 } from "../runtime/readerController";
 import { type ReaderCodeQuotePayload, extractCodeSelectionQuote } from "./MediaLightboxDialogs";
 import {
+  DirectoryPreviewBody,
   type FileDetailViewProps,
   type InFlightTextWindowState,
   type ShortViewportAutofillState,
@@ -26,7 +27,7 @@ import {
   executeTextWindowAutoLoad,
   maybeAutofillShortTextViewport,
 } from "./ReaderContentViewsParts";
-import { FileEntryTrailingMeta, useRestoredScrollTop } from "./ReaderListViews";
+import { useRestoredScrollTop } from "./ReaderListViews";
 import {
   ArchiveHeaderActions,
   ArchiveHeaderMeta,
@@ -42,25 +43,16 @@ import {
   computeArchiveHeaderState,
   computeRichDocumentHeaderState,
 } from "./RichFilePreviewers";
-import {
-  type ReaderFileFormatRequest,
-  type ReaderFileViewMode,
-  computeTextWindowNavigation,
-  displayWorkspaceName,
-  displayWorkspacePath,
-  resolveRelativeFileLink,
-} from "./readerStore";
+import { type ReaderFileFormatRequest, type ReaderFileViewMode, computeTextWindowNavigation, resolveRelativeFileLink } from "./readerStore";
 import {
   type PendingTextWindowScrollComp,
   computeTextWindowAutoLoadDirection,
   deriveFileDetailViewMeta,
-  getParentDirectoryPath,
   markTabManualViewModePreference,
-  resolveDirectoryPreviewTarget,
-  sortDirectoryPreviewEntries,
 } from "./readerStoreHelpers";
 import { createPreviewControlsScrollController } from "./sideSessionMenuHooks";
 import { useFileLineHeight } from "./useReaderHooks";
+import { computeVirtualSourceHeightPx, computeVirtualSourceRowTranslateY, isVirtualSourceHeightCapped, mapDomScrollTopToVirtual } from "./virtualSourceLayout";
 
 export { DiffDetailView, type DiffDetailViewProps } from "./DiffDetailView";
 export { HtmlPreviewView, type HtmlPreviewViewProps } from "./HtmlPreviewView";
@@ -76,7 +68,13 @@ export {
 
 export type { FileDetailViewProps, ReaderCodeQuotePayload };
 
-const INITIAL_MARKDOWN_LIGHTBOX = { open: false, src: "", alt: "", isDiagram: false };
+const INITIAL_MARKDOWN_LIGHTBOX: {
+  readonly open: boolean;
+  readonly src: string;
+  readonly alt: string;
+  readonly isDiagram: boolean;
+  readonly trigger: HTMLElement | null;
+} = { open: false, src: "", alt: "", isDiagram: false, trigger: null };
 
 /**
  * 全格式文件只读详情视图（file）：
@@ -129,6 +127,7 @@ export function FileDetailView({
   const [localDocumentPage, setLocalDocumentPage] = useState(0);
   const [localStatusNotice, setLocalStatusNotice] = useState<string | null>(null);
   const [markdownLightbox, setMarkdownLightbox] = useState(INITIAL_MARKDOWN_LIGHTBOX);
+  const [cappedDomScrollTop, setCappedDomScrollTop] = useState(0);
 
   const fileData = tab.fileData;
   const { effectivePath, previewKind, isMarkdown, isHtml, isOversizedHtml, isTextLike, showMarkdownPreview, displayPath, displayBaseName, fileSizeLabel } =
@@ -284,6 +283,7 @@ export function FileDetailView({
     handleScroll();
     const el = scrollRef.current;
     if (!el) return;
+    setCappedDomScrollTop(prev => (prev === el.scrollTop ? prev : el.scrollTop));
     if (!suppressAutoLoadRef.current && isTextLike && !showMarkdownPreview) {
       const nextDir = computeTextWindowAutoLoadDirection(el, windowNav, TEXT_WINDOW_AUTOLOAD_THRESHOLD_PX);
       if (nextDir) triggerWindowAutoLoad(nextDir);
@@ -331,12 +331,27 @@ export function FileDetailView({
   const widestLineText = tab.wrapLines ? "" : lines.get(lines.widest);
 
   const lineHeight = useFileLineHeight();
-  const codeLineVirtualizer = useVirtualizer({
+  const estimatedRawHeight = (!isTextLike || showMarkdownPreview ? 0 : lines.length) * lineHeight;
+  const isHeightCapped = isVirtualSourceHeightCapped(estimatedRawHeight, 16);
+  const codeLineVirtualizer = useVirtualizer<HTMLDivElement, Element>({
     count: !isTextLike || showMarkdownPreview ? 0 : lines.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => lineHeight,
     getItemKey: idx => `${tab.id}:L${idx + 1}`,
     overscan: 20,
+    ...(isHeightCapped
+      ? {
+          observeElementOffset: (instance, cb) => {
+            const el = instance.scrollElement;
+            if (!el) return;
+            const emit = (isScrolling: boolean) => cb(mapDomScrollTopToVirtual(el.scrollTop, estimatedRawHeight, el.clientHeight, 16), isScrolling);
+            emit(false);
+            const onScroll = () => emit(true);
+            el.addEventListener("scroll", onScroll, { passive: true });
+            return () => el.removeEventListener("scroll", onScroll);
+          },
+        }
+      : {}),
   });
 
   const virtualCodeRows = codeLineVirtualizer.getVirtualItems();
@@ -415,9 +430,10 @@ export function FileDetailView({
 
   useEffect(() => {
     if (lines.pending || !tab.line || !isTextLike || showMarkdownPreview || lines.length === 0) return;
-    const targetIdx = Math.max(0, Math.min(lines.length - 1, tab.line - 1));
+    const rawIdx = lines.rowForLine ? lines.rowForLine(tab.line) : tab.line - 1;
+    const targetIdx = Math.max(0, Math.min(lines.length - 1, rawIdx));
     codeLineVirtualizer.scrollToIndex(targetIdx, { align: "center" });
-  }, [codeLineVirtualizer, isTextLike, lines.length, lines.pending, tab.id, tab.line, showMarkdownPreview, fileData?.text]);
+  }, [codeLineVirtualizer, isTextLike, lines, lines.length, lines.pending, tab.id, tab.line, showMarkdownPreview, fileData?.text]);
 
   const inspectCodeSelection = useCallback(() => {
     if (!onQuoteCode) return;
@@ -651,63 +667,7 @@ export function FileDetailView({
           <StateBlock kind="empty" title="暂无可预览的文件内容" />
         </StateStage>
       ) : previewKind === "directory" ? (
-        // 用户要求直接预览目录路径（含符号链接目录）时展示目录列表；沿用文件树排序、图标与条目样式，
-        // 子目录在当前预览区进入，文件沿用既有打开入口，并按当前响应真实根目录解析以兼容引擎目录。（LP-0765 按 6072e9be6 恢复）
-        (() => {
-          const directoryPath = fileData.path || tab.path || "";
-          const parentDir = getParentDirectoryPath(directoryPath);
-          const sortedEntries = sortDirectoryPreviewEntries(fileData.directoryEntries);
-          return (
-            <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain py-1.5" data-reader-preview="directory">
-              <div role="group" aria-label={`目录列表：${directoryPath || fileData.root || ""}`} className="session-files-directory-preview flex flex-col">
-                {parentDir ? (
-                  <button
-                    type="button"
-                    title={displayWorkspacePath(parentDir)}
-                    onClick={() => onOpenFileLink?.(resolveDirectoryPreviewTarget(parentDir, fileData.root))}
-                    className="session-files-directory-parent elves-focus-ring flex h-8 w-full cursor-pointer items-center gap-2 border-0 bg-transparent px-3 text-left text-[length:var(--control-font-size-md,13px)] text-fg hover:bg-hover"
-                  >
-                    <FileIcon path={parentDir} folder />
-                    <span className="min-w-0 flex-1 truncate font-semibold">..</span>
-                    <span className="session-files-metadata shrink-0 text-[length:var(--control-font-size-sm,12px)] text-muted">上级目录</span>
-                  </button>
-                ) : null}
-                {sortedEntries.length === 0 ? (
-                  <StateStage className="px-4">
-                    <StateBlock kind="empty" title="此目录为空。" />
-                  </StateStage>
-                ) : (
-                  sortedEntries.map(entry => {
-                    const targetPath = resolveDirectoryPreviewTarget(entry.path || entry.name, fileData.root);
-                    const isUnsupported = entry.kind === "unsupported";
-                    return (
-                      <button
-                        key={entry.path}
-                        type="button"
-                        title={displayWorkspacePath(entry.path)}
-                        disabled={isUnsupported}
-                        onClick={() => onOpenFileLink?.(targetPath)}
-                        className={cn(
-                          "elves-focus-ring flex h-8 w-full items-center gap-2 border-0 bg-transparent px-3 text-left text-[length:var(--control-font-size-md,13px)] text-fg hover:bg-hover",
-                          isUnsupported ? "cursor-not-allowed opacity-60" : "cursor-pointer",
-                        )}
-                      >
-                        <FileIcon path={entry.path} folder={entry.isDirectory} />
-                        <span className="min-w-0 flex-1 truncate">{displayWorkspaceName(entry.name || entry.path)}</span>
-                        <FileEntryTrailingMeta entry={entry} />
-                      </button>
-                    );
-                  })
-                )}
-                {fileData.truncated ? (
-                  <p className="session-tools-status m-0 px-3 py-2 text-[length:var(--control-font-size-sm,12px)] text-muted" data-directory-truncated="true">
-                    目录条目较多，仅展示前 2000 项。
-                  </p>
-                ) : null}
-              </div>
-            </div>
-          );
-        })()
+        <DirectoryPreviewBody fileData={fileData} tabPath={tab.path} onOpenFileLink={onOpenFileLink} />
       ) : previewKind === "image" ? (
         <ImageFilePreviewer
           filePath={tab.path}
@@ -769,7 +729,15 @@ export function FileDetailView({
               onDocumentReady={restoreReadingPosition}
               onOpenFileLink={(href, line) => handleOpenMarkdownLink("file", href, line)}
               onOpenBrowser={href => handleOpenMarkdownLink("browser", href)}
-              onPreviewMedia={target => setMarkdownLightbox({ open: true, src: target.src, alt: target.alt || tab.path, isDiagram: target.kind === "mermaid" })}
+              onPreviewMedia={target =>
+                setMarkdownLightbox({
+                  open: true,
+                  src: target.src,
+                  alt: target.alt || tab.path,
+                  isDiagram: target.kind === "mermaid",
+                  trigger: (target as { readonly trigger?: HTMLElement | null }).trigger ?? null,
+                })
+              }
               onCopyCode={code => (onCopyText ? onCopyText(code) : void copyClipboardText(code))}
             />
           ) : (
@@ -781,7 +749,8 @@ export function FileDetailView({
               onMouseUp={inspectCodeSelection}
               onKeyUp={inspectCodeSelection}
               style={{
-                height: `${codeLineVirtualizer.getTotalSize() + 16}px`,
+                // 按 6072e9be6 恢复（LP-0744）：旧位置 assets/harness/file-preview.js:72，限制海量短行虚拟源码总高度 <= 8,000,000px。
+                height: `${computeVirtualSourceHeightPx(codeLineVirtualizer.getTotalSize(), 16)}px`,
                 minHeight: "100%",
                 minWidth: "100%",
                 width: !tab.wrapLines ? "max-content" : "100%",
@@ -818,11 +787,19 @@ export function FileDetailView({
                 </div>
               ) : null}
               {virtualCodeRows.map(virtualRow => {
-                const lineNo = virtualRow.index + 1;
+                const lineNo = lines.lineNumber ? lines.lineNumber(virtualRow.index) : virtualRow.index + 1;
+                const prevLineNo = virtualRow.index > 0 ? (lines.lineNumber ? lines.lineNumber(virtualRow.index - 1) : virtualRow.index) : 0;
+                const isLineHead = virtualRow.index === 0 || prevLineNo !== lineNo;
                 const lineText = lines.get(virtualRow.index);
                 const renderTokens = getHighlightedLineTokens(highlightSnapshot, codeHighlightKey, virtualRow.index, lineText);
                 const isTargetLine = tab.line === lineNo && windowNav.isAtStart;
-                const linePrefix = windowNav.enabled && !windowNav.isAtStart ? `+${lineNo}` : String(lineNo);
+                const linePrefix = isLineHead ? (windowNav.enabled && !windowNav.isAtStart ? `+${lineNo}` : String(lineNo)) : "";
+                const rowTranslateY = computeVirtualSourceRowTranslateY({
+                  rowStart: virtualRow.start,
+                  rawContentHeight: codeLineVirtualizer.getTotalSize(),
+                  domScrollTop: cappedDomScrollTop,
+                  viewportHeight: scrollRef.current?.clientHeight ?? 600,
+                });
                 return (
                   <div
                     key={virtualRow.key}
@@ -835,7 +812,7 @@ export function FileDetailView({
                       left: 0,
                       minWidth: "100%",
                       width: !tab.wrapLines ? "max-content" : "100%",
-                      transform: `translateY(${virtualRow.start}px)`,
+                      transform: `translateY(${rowTranslateY}px)`,
                     }}
                     className={cn("flex items-stretch", isTargetLine && "bg-[color-mix(in_srgb,var(--accent-solid,var(--primary-bg))_14%,transparent)]")}
                   >
@@ -891,6 +868,7 @@ export function FileDetailView({
         sourceOwner={tab.id}
         allowSvg={markdownLightbox.isDiagram}
         isDiagram={markdownLightbox.isDiagram}
+        returnFocusTo={markdownLightbox.trigger}
         isDesktopClient={isDesktopClient}
         isAndroidContainer={isAndroidContainer}
       />

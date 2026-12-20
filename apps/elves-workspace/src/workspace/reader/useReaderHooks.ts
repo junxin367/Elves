@@ -1,6 +1,7 @@
 import { type KeyboardEvent, type PointerEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { type PanelPushController, type PanelSideSnapshot, createPanelPushController } from "../../engines/panel/panelPushController";
 import { type MobileReaderRouteItemPayload, type ReaderResizeSessionController, createReaderResizeSessionController } from "./readerInteractionModels";
+import { type ControllerHandledLoadResult, isControllerHandledLoadResult } from "./readerTypes";
 import { useMobileReaderHistoryBack } from "./useMobileReaderHistory";
 export { useMobileReaderHistoryBack };
 import {
@@ -71,8 +72,8 @@ export type ReaderFilesLoaderResult = ReadonlyArray<ReaderFileEntry> | ReaderFil
 export type ReaderChangesLoaderResult = ReadonlyArray<ReaderChangeEntry> | ReaderChangesPayload;
 
 export interface ReaderTabLoaders {
-  onLoadFiles?: (ctx: ReaderScopedLoadContext) => Promise<ReaderFilesLoaderResult>;
-  onLoadChanges?: (ctx: ReaderScopedLoadContext) => Promise<ReaderChangesLoaderResult>;
+  onLoadFiles?: (ctx: ReaderScopedLoadContext) => Promise<ReaderFilesLoaderResult | ControllerHandledLoadResult>;
+  onLoadChanges?: (ctx: ReaderScopedLoadContext) => Promise<ReaderChangesLoaderResult | ControllerHandledLoadResult>;
   onLoadFile?: (
     ctx: ReaderScopedLoadContext & {
       path: string;
@@ -80,8 +81,10 @@ export interface ReaderTabLoaders {
       window?: ReaderFileWindowRequest;
       format?: ReaderFileFormatRequest;
     },
-  ) => Promise<ReaderFileContent>;
-  onLoadDiff?: (ctx: ReaderScopedLoadContext & { path: string; section: ReaderDiffSection; repository?: string }) => Promise<ReaderDiffContent>;
+  ) => Promise<ReaderFileContent | ControllerHandledLoadResult>;
+  onLoadDiff?: (
+    ctx: ReaderScopedLoadContext & { path: string; section: ReaderDiffSection; repository?: string },
+  ) => Promise<ReaderDiffContent | ControllerHandledLoadResult>;
   onLoadHtmlPreview?: (ctx: ReaderScopedLoadContext & { path: string }) => Promise<ReaderHtmlPreviewContent>;
   onLoadSubagents?: (ctx: ReaderScopedLoadContext) => Promise<ReaderSubagentsSnapshot>;
   onLoadTaskRecords?: (ctx: ReaderScopedLoadContext) => Promise<ReaderTaskRecordsSnapshot>;
@@ -264,7 +267,7 @@ export function useScopedTabLoader({
       try {
         if (tab.kind === "files" && onLoadFiles) {
           const rawResult = await onLoadFiles(loadCtx);
-          if (store.getState().isScopedRequestValid(token)) {
+          if (!isControllerHandledLoadResult(rawResult) && store.getState().isScopedRequestValid(token)) {
             const { files, meta } = normalizeFilesLoaderResult(rawResult);
             store
               .getState()
@@ -272,7 +275,7 @@ export function useScopedTabLoader({
           }
         } else if (tab.kind === "changes" && onLoadChanges) {
           const rawResult = await onLoadChanges(loadCtx);
-          if (store.getState().isScopedRequestValid(token)) {
+          if (!isControllerHandledLoadResult(rawResult) && store.getState().isScopedRequestValid(token)) {
             const { files, meta, payload } = normalizeChangesLoaderResult(rawResult);
             cache.setList(projectKey, payload);
             store.getState().updateTab(tab.id, { changesData: files, changesMeta: meta, loadState: "ready", errorMessage: null }, token.scopeKey, token);
@@ -285,7 +288,7 @@ export function useScopedTabLoader({
             ...(options?.window ? { window: options.window } : {}),
             ...(options?.format ? { format: options.format } : {}),
           });
-          if (store.getState().isScopedRequestValid(token)) {
+          if (!isControllerHandledLoadResult(rawFileData) && store.getState().isScopedRequestValid(token)) {
             const latestPrev = store.getState().sessions[token.scopeKey]?.tabs.find(t => t.id === tab.id)?.fileData ?? tab.fileData;
             const fileData =
               isIncrementalWindowLoad && options?.window ? mergeTextWindowSegment(latestPrev, rawFileData, options.window.direction) : rawFileData;
@@ -293,7 +296,7 @@ export function useScopedTabLoader({
           }
         } else if (tab.kind === "diff" && onLoadDiff) {
           const diffData = await onLoadDiff({ ...loadCtx, path: tab.path, section: tab.section ?? "unstaged", repository: tab.repository });
-          if (store.getState().isScopedRequestValid(token)) {
+          if (!isControllerHandledLoadResult(diffData) && store.getState().isScopedRequestValid(token)) {
             const dKey = buildChangesCacheDetailKey(tab);
             cache.setDetail(projectKey, dKey, diffData);
             store.getState().updateTab(tab.id, { diffData, loadState: "ready", errorMessage: null }, token.scopeKey, token);

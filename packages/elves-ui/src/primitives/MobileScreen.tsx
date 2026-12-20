@@ -95,7 +95,9 @@ function collectWorkspaceLockTargets(workspace: HTMLElement | null | undefined, 
   for (const child of Array.from(workspace.children)) {
     addTarget(child);
   }
-  const mainNav = workspace.parentElement?.querySelector?.(":scope > .main-navigation");
+  // 按 6072e9be6 恢复（LP-0340 / LP-0800）：兼容 .main-navigation 与 [data-slot="main-navigation"]，手机全屏打开时可靠锁定主导航 inert。
+  const mainNav =
+    workspace.parentElement?.querySelector?.(":scope > .main-navigation") ?? workspace.parentElement?.querySelector?.(':scope > [data-slot="main-navigation"]');
   if (mainNav) addTarget(mainNav);
   return targets;
 }

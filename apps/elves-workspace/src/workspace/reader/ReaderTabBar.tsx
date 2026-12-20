@@ -584,24 +584,31 @@ export function ReaderTabBar({
         </button>
       ) : null}
 
-      <ContextMenu
-        items={contextMenuItems}
-        open={contextMenu.open}
-        anchorPoint={contextMenu.point}
-        minWidth={112}
-        onOpenChange={open => {
-          if (!open) {
-            setContextMenu({ open: false, tabId: null, point: null });
-            const idx = contextTriggerIdxRef.current;
-            if (idx >= 0) {
-              tabButtonRefs.current[idx]?.focus({ preventScroll: true });
-            }
-          }
-        }}
-        isDesktopClient={isDesktopClient}
-        isAndroidContainer={isAndroidContainer}
-        ariaLabel="标签页操作菜单"
-      />
+      {(() => {
+        const contextTab = contextMenu.tabId ? (tabs.find(t => t.id === contextMenu.tabId) ?? null) : null;
+        const contextTabLabel = contextTab ? (contextTab.kind === "task" ? "任务详情" : contextTab.title) : "";
+        return (
+          <ContextMenu
+            items={contextMenuItems}
+            open={contextMenu.open}
+            anchorPoint={contextMenu.point}
+            minWidth={112}
+            onOpenChange={open => {
+              if (!open) {
+                setContextMenu({ open: false, tabId: null, point: null });
+                const idx = contextTriggerIdxRef.current;
+                if (idx >= 0) {
+                  tabButtonRefs.current[idx]?.focus({ preventScroll: true });
+                }
+              }
+            }}
+            isDesktopClient={isDesktopClient}
+            isAndroidContainer={isAndroidContainer}
+            // 按 6072e9be6 恢复（LP-0788）：旧位置 assets/harness/session-tools/reader-tabs.js:408-410，右键菜单无障碍名严格为「<标签名>标签页操作」（无多余空格）。
+            ariaLabel={contextTabLabel ? `${contextTabLabel}标签页操作` : "标签页操作菜单"}
+          />
+        );
+      })()}
     </header>
   );
 }

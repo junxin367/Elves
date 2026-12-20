@@ -1969,7 +1969,8 @@ function createRuntimeAssembly(
     onMarkVisibleThreadRead: threadId => {
       const sideHandle = resolveSidePaneHandle(threadId, { visibleOnly: true });
       if (sideHandle) {
-        swallow(sideHandle.reportRead());
+        // 按 6072e9be6 恢复（LP-0024）：turn/completed 刚将本地 hasUnreadTurn 置为 false，贴底自动已读须传 force: true 才不跳过 /api/action/markRead。
+        swallow(sideHandle.reportRead({ force: true }));
         return;
       }
       if (getSession().selectedThreadId === threadId) {

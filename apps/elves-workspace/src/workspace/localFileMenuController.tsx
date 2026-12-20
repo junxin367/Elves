@@ -63,6 +63,7 @@ export interface UseLocalFileContextMenuParams {
   readonly sourceProjectId?: string | null;
   readonly parentThreadId?: string | null;
   readonly viewKind?: string | null;
+  readonly skipGlobalOpenListener?: boolean;
   readonly transport: RuntimeTransport;
   readonly reader: ReaderController;
   readonly onOpenFile: (path: string, line?: number | null) => void;
@@ -446,7 +447,8 @@ export function installLocalFileOpenListener(params: {
   if (typeof window === "undefined" || typeof window.addEventListener !== "function") return () => {};
   const listener = (event: Event) => {
     const detail = (event as CustomEvent<{ path?: string; threadId?: string | null; projectId?: string | null }>).detail;
-    if (!detail || typeof detail.path !== "string" || !detail.path.trim()) return;
+    // 按 6072e9be6 恢复（LP-0608）：旧位置 assets/harness/features/local-files.js:24-28,60-64，空路径不得静默吞掉，交由 openLocalFileInBrowser 提示「当前会话没有可用的工作区文件」。
+    if (!detail || typeof detail.path !== "string") return;
     const creating = params.isCreating();
     void openLocalFileInBrowser({
       path: detail.path,
@@ -1988,6 +1990,7 @@ export function useLocalFileContextMenu(params: UseLocalFileContextMenuParams) {
     sourceProjectId = null,
     parentThreadId = null,
     viewKind = null,
+    skipGlobalOpenListener = false,
     transport,
     reader,
     onOpenFile,
@@ -2046,6 +2049,7 @@ export function useLocalFileContextMenu(params: UseLocalFileContextMenuParams) {
   };
 
   useEffect(() => {
+    if (skipGlobalOpenListener) return;
     return installLocalFileOpenListener({
       isAndroidContainer: () => openListenerCtxRef.current.isAndroidContainer,
       getSelectedThreadId: () => openListenerCtxRef.current.selectedThreadId,
@@ -2056,7 +2060,7 @@ export function useLocalFileContextMenu(params: UseLocalFileContextMenuParams) {
       request: (endpoint, init) => transportRef.current.request(endpoint, init),
       onNotice: (message, isError) => openListenerCtxRef.current.onShowNotice(message, isError),
     });
-  }, []);
+  }, [skipGlobalOpenListener]);
 
   const deferredControllerRef = useRef<ReturnType<typeof createDeferredFileMenuController<HTMLElement, LocalFileMenuOption>> | null>(null);
   if (!deferredControllerRef.current) {

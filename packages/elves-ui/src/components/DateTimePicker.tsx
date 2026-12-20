@@ -1033,14 +1033,16 @@ export function DateTimePicker({
     const wasOpen = prevOpenRef.current;
     prevOpenRef.current = currentOpen;
     if (!wasOpen && currentOpen) {
-      const syncedInputText = inputFocused ? inputText : formatDisplayValue(currentValueMs, safeMode);
+      // 按 6072e9be6 恢复（LP-0260）：输入非法日期置空值后点击日历图标展开浮层时，仍须保留用户输入原文与非法态不被受控空值覆盖。
+      const preserveInvalid = preserveInvalidInputRef.current && currentValueMs === null;
+      const syncedInputText = inputFocused || preserveInvalid ? inputText : formatDisplayValue(currentValueMs, safeMode);
       snapshotRef.current = {
         valueMs: currentValueMs,
         startMs: currentStartMs,
         endMs: currentEndMs,
         inputText: syncedInputText,
       };
-      if (!inputFocused) {
+      if (!inputFocused && !preserveInvalid) {
         setInputText(syncedInputText);
         setTextParseInvalid(false);
       }

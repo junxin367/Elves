@@ -221,6 +221,7 @@ export function DiffDetailView({
   const controlsShellRef = useRef<HTMLDivElement | null>(null);
   const controlsBarRef = useRef<HTMLDivElement | null>(null);
   const detailBodyRef = useRef<HTMLElement | null>(null);
+  const [diffScrollerEl, setDiffScrollerEl] = useState<HTMLDivElement | null>(null);
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
   const controlsScrollRef = useRef<ReturnType<typeof createPreviewControlsScrollController> | null>(null);
@@ -248,11 +249,11 @@ export function DiffDetailView({
   }, [onRefresh]);
 
   // 按 6072e9be6 恢复（LP-0774）：旧位置 assets/harness/session-tools/changes-pages.js:153-157 与 session-files.js:829-902，
-  // 变更详情控制栏随阅读滚动手势渐隐收起、回滑与聚焦恢复展开。
+  // 变更详情控制栏直接绑定内部真实滚动容器（diffScrollerEl），避免外层 section 被 hasInnerScrollable 误判拦截。
   useEffect(() => {
     const shell = controlsShellRef.current;
     const controls = controlsBarRef.current;
-    const body = detailBodyRef.current;
+    const body = diffScrollerEl ?? detailBodyRef.current;
     if (!shell || !controls || !body) return;
     const ctrl = createPreviewControlsScrollController({
       shell,
@@ -265,7 +266,7 @@ export function DiffDetailView({
       ctrl.dispose();
       if (controlsScrollRef.current === ctrl) controlsScrollRef.current = null;
     };
-  }, []);
+  }, [diffScrollerEl]);
 
   useEffect(() => {
     controlsScrollRef.current?.reset();
@@ -427,6 +428,7 @@ export function DiffDetailView({
               wrapLines={tab.wrapLines}
               targetLine={tab.line}
               onQuoteSelection={onQuoteSelection}
+              onScrollerRef={setDiffScrollerEl}
               className="min-h-0 flex-1"
             />
           )}

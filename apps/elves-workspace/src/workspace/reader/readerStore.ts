@@ -484,6 +484,13 @@ export function createReaderStore(storeOptions: CreateReaderStoreOptions = {}): 
               }
             } else if (source === "related" && patch.externalWriter === false && prevData.displayStatus?.state === "occupied") {
               sanitizedPatch.displayStatus = null;
+            } else if (
+              source === "event" &&
+              typeof sanitizedPatch.unread === "boolean" &&
+              ((sanitizedPatch.unread && prevData.displayStatus?.state === "idle") || (!sanitizedPatch.unread && prevData.displayStatus?.state === "unread"))
+            ) {
+              // 按 6072e9be6 恢复（LP-0024）：事件更新侧边未读态时清除过时的 idle/unread 静态 displayStatus，让标签图标即时切换未读蓝点。
+              sanitizedPatch.displayStatus = null;
             }
             const nextTitle = resolveEffectiveSideTitle(threadId, prev.title, sanitizedPatch.title, source);
             const nextSideData: ReaderSideSessionData = {

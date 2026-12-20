@@ -245,12 +245,35 @@ export function beginPaneProgrammaticNavigationToMessage(
   });
 }
 
+function findCollapsedActivityDetailsForItem(container: HTMLElement, itemId: string): HTMLDetailsElement[] {
+  const matched: HTMLDetailsElement[] = [];
+  for (const details of container.querySelectorAll<HTMLDetailsElement>("details[data-activity-item-ids]")) {
+    const tokens = (details.getAttribute("data-activity-item-ids") || "").split(/\s+/u);
+    if (tokens.includes(itemId)) matched.push(details);
+  }
+  return matched;
+}
+
 function buildDomLocatePane(paneEl: HTMLElement, controller: ScrollAnchorController | null, hostOverride?: HTMLElement | null): LocateQuotePaneLike {
   const container = hostOverride ?? paneEl;
   return {
     threadId: paneEl.dataset.threadId || null,
     isVisible: () => isDomElementVisible(paneEl),
     container: container as unknown as LocateQuoteDomElement,
+    // 按 6072e9be6 恢复（LP-0653）：支持折叠态活动组与命令组内命令引用自动展开定位并高亮 quote-locate-pulse。
+    hasActivityForItem: itemId => findCollapsedActivityDetailsForItem(container, itemId).length > 0,
+    revealActivityItem: itemId => {
+      let touched = false;
+      for (const details of findCollapsedActivityDetailsForItem(container, itemId)) {
+        if (!details.open) {
+          const summary = details.querySelector<HTMLElement>(":scope > summary");
+          if (summary) summary.click();
+          else details.open = true;
+          touched = true;
+        }
+      }
+      return touched;
+    },
     onBeforeLocateScroll: ({ targetEl }) => {
       beginPaneProgrammaticNavigationToMessage(controller, container, targetEl, { smooth: true });
     },
@@ -377,14 +400,16 @@ export async function locateQuoteTarget(quote: LocateQuoteTargetInput | null | u
       }
 
       if (quote.sourceMessageId && typeof targetPane.revealActivityItem === "function") {
-        const touched = targetPane.revealActivityItem(quote.sourceMessageId, targetEl);
-        if (!targetEl && touched) {
+        // 活动组与内层命令组可能存在两层折叠 <details>，逐层展开并等待 React 提交后查找目标命令节点（LP-0653）
+        for (let pass = 0; pass < 3; pass++) {
+          const touched = targetPane.revealActivityItem(quote.sourceMessageId, targetEl);
           targetEl = findMessageElementById(container, quote.sourceMessageId);
-          if (!targetEl && typeof requestAnimationFrame === "function") {
+          if (targetEl || !touched) break;
+          if (typeof requestAnimationFrame === "function") {
             await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
-            targetPane.revealActivityItem(quote.sourceMessageId, targetEl);
-            targetEl = findMessageElementById(container, quote.sourceMessageId);
           }
+          targetEl = findMessageElementById(container, quote.sourceMessageId);
+          if (targetEl) break;
         }
       }
 

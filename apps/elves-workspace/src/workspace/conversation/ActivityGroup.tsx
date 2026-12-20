@@ -255,6 +255,12 @@ function CommandGroupBlock({
       data-running={displayPresentation.active ? "true" : "false"}
       data-thinking={displayPresentation.thinking ? "true" : "false"}
       data-reduced-motion={reducedMotion ? "true" : "false"}
+      data-activity-item-ids={
+        steps
+          .map(step => step.id)
+          .filter(Boolean)
+          .join(" ") || undefined
+      }
       className={cn(
         "command-group min-w-0 mt-[2px] mb-2 text-muted [overflow-x:clip]",
         displayPresentation.active && "running",
@@ -492,11 +498,26 @@ export function ActivityGroup({
     />
   );
 
+  const allActivityItemIds = useMemo(() => {
+    const ids: string[] = [];
+    for (const s of steps) {
+      if (s?.id) ids.push(s.id);
+    }
+    if (entries) {
+      for (const entry of entries) {
+        const entryId = entry.kind === "step" ? entry.step?.id : entry.id;
+        if (entryId) ids.push(entryId);
+      }
+    }
+    return ids.join(" ");
+  }, [entries, steps]);
+
   return (
     <details
       open={outerOpen}
       data-activity-group-id={groupId}
       data-activity-key={activityKey || groupId}
+      data-activity-item-ids={allActivityItemIds || undefined}
       /* 按 6072e9be6 恢复（LP-0240）：压缩锁或审批锁生效时收敛外层活动组为静止态，不保留运行中/转圈标识。 */
       data-running={effectiveWorking ? "true" : "false"}
       aria-busy={effectiveWorking || undefined}

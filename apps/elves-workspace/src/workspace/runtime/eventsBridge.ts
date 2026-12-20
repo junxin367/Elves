@@ -1397,6 +1397,12 @@ class WorkspaceEventsBridgeImpl {
             ...item,
             status: params.status,
             ...(unread ? { hasUnreadTurn: true, unread: true } : {}),
+            ...(Array.isArray(params.backgroundTaskItems)
+              ? {
+                  backgroundTaskItems: params.backgroundTaskItems,
+                  ...(params.backgroundTaskItems.length === 0 ? { backgroundTasks: undefined } : {}),
+                }
+              : {}),
             priority: {
               ...restPriority,
               status: params.status,

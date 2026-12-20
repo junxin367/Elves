@@ -230,7 +230,9 @@ export function createRelatedOperationController(deps: RelatedOperationControlle
       pollTimer = null;
       for (const record of [...operations.values()]) {
         if (ownsRelatedOperation(record) && record.state === "pending" && !record.request) {
-          void resolveRelatedOperation(record, { allowSelection: false });
+          // 按 6072e9be6 恢复（LP-0029）：pending 轮询期间若桌面等待标签仍在（含面板隐藏态），允许完成时静默原位替换标签（是否展开由 revealSidePanel 决定）。
+          const allowSelection = record.action === "createSideThread" && deps.isSideCreationShowingRecord?.(record) === true;
+          void resolveRelatedOperation(record, { allowSelection });
         }
       }
     }, RELATED_OPERATION_POLL_MS);

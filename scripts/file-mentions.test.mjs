@@ -3112,6 +3112,11 @@ test("LP-0754：Markdown 正文前置图标、异步能力探测关闭与文件�
       sortDirectoryPreviewEntries: readerHelpersMod.sortDirectoryPreviewEntries,
       createPreviewControlsScrollController: () => ({ reset() {}, dispose() {} }),
       useFileLineHeight: () => 20,
+      DirectoryPreviewBody: tag("DirectoryPreviewBody"),
+      computeVirtualSourceHeightPx: h => h + 16,
+      computeVirtualSourceRowTranslateY: ({ rowStart }) => rowStart,
+      isVirtualSourceHeightCapped: () => false,
+      mapDomScrollTopToVirtual: top => top,
     },
     ["FileDetailView"],
   );
@@ -5701,4 +5706,92 @@ test("[LP-0799] 新标签页 3×2 入口禁用态区分 hasThread/creating/relat
     /launcherCapabilities:[\s\S]{0,900}relatedViewKind[\s\S]{0,600}subagentsPending[\s\S]{0,200}subagentsCapabilityUnknown/,
     "WorkspaceRootApp 必须向 launcherCapabilities 补传 relatedViewKind/subagentsPending/subagentsCapabilityUnknown",
   );
+});
+
+test("[LP-0608] Android 空路径派发 elves-open-local-file 提示「当前会话没有可用的工作区文件」", async () => {
+  const localMod = await loadLpSsrModule("/src/workspace/localFileMenuController.tsx");
+  const notices = [];
+  const prevWin = globalThis.window;
+  const listeners = new Map();
+  globalThis.window = {
+    addEventListener: (t, fn) => listeners.set(t, fn),
+    removeEventListener: t => listeners.delete(t),
+  };
+  try {
+    const dispose = localMod.installLocalFileOpenListener({
+      isAndroidContainer: () => true,
+      getSelectedThreadId: () => "t-608",
+      getSelectedProjectId: () => null,
+      isCreating: () => false,
+      request: async () => ({ ok: true }),
+      onNotice: msg => notices.push(msg),
+    });
+    listeners.get("elves-open-local-file")?.({ detail: { path: "", threadId: "t-608" } });
+    await Promise.resolve();
+    dispose();
+  } finally {
+    globalThis.window = prevWin;
+  }
+  assert.ok(notices.includes("当前会话没有可用的工作区文件"), `空路径应提示工作区文件不可用，实际: ${JSON.stringify(notices)}`);
+});
+
+test("[LP-0186/0304/0767/0821] 文件树右键菜单 8 项顺序、目录路径复制与异步打开方式重试", async () => {
+  const menuMod = await loadLpSsrModule("/src/workspace/reader/ReaderFileContextMenu.tsx");
+  const htmlItems = menuMod.buildReaderFileContextMenuItems({
+    target: { kind: "file", path: "docs/guide.html", size: 1024 },
+    isDesktopClient: true,
+    allowHtmlPreview: true,
+    resolveAbsolutePath: t => `E:\\code\\junes\\test\\${t.path}`,
+    onOpenInRightTab: () => {},
+    onOpenHtmlPreview: () => {},
+    onOpenIndependentWindow: () => {},
+    onOpenBrowser: () => {},
+    onRevealInFolder: () => {},
+    onOpenInApp: () => {},
+    onQuoteTarget: () => {},
+    copyText: () => {},
+  });
+  assert.deepEqual(
+    htmlItems.map(i => i.label),
+    ["打开文件", "独立窗口打开", "浏览器打开", "在 File Explorer 打开", "打开方式", "引用此文件到输入框", "复制路径", "复制相对路径"],
+  );
+  assert.deepEqual(
+    htmlItems.filter(i => i.separatorBefore).map(i => i.label),
+    ["复制路径"],
+  );
+  const dirItems = menuMod.buildReaderFileContextMenuItems({
+    target: { kind: "directory", path: "src" },
+    isDesktopClient: true,
+    resolveAbsolutePath: t => `E:\\code\\junes\\test\\${t.path}`,
+    onQuoteTarget: () => {},
+    copyText: () => {},
+  });
+  assert.ok(dirItems.some(i => i.label === "引用此目录到输入框") && dirItems.some(i => i.label === "复制路径") && !dirItems.some(i => i.label === "打开文件"));
+  let retried = 0;
+  const errItems = menuMod.buildReaderFileContextMenuItems({
+    target: { kind: "file", path: "src/fail.ts" },
+    isDesktopClient: true,
+    onOpenInApp: () => {},
+    onRetryOpenInApps: () => {
+      retried += 1;
+    },
+    openInAppsEntry: { status: "error", targets: [], errorMessage: "模拟读取异常" },
+    copyText: () => {},
+  });
+  const retryEntry = errItems.find(i => i.id === "open-in-apps")?.submenu?.[0];
+  assert.equal(retryEntry?.label, "重新加载打开方式");
+  assert.equal(retryEntry?.keepOpen, true);
+  assert.notEqual(retryEntry?.disabled, true);
+  retryEntry?.onSelect?.();
+  assert.equal(retried, 1);
+  const missingItems = menuMod.buildReaderFileContextMenuItems({
+    target: { kind: "file", path: "src/missing.ts" },
+    isDesktopClient: true,
+    onOpenInApp: () => {},
+    openInAppsEntry: { status: "error", targets: [], errorMessage: "文件不存在或已删除" },
+    copyText: () => {},
+  });
+  const missingEntry = missingItems.find(i => i.id === "open-in-apps")?.submenu?.[0];
+  assert.equal(missingEntry?.label, "文件不存在或已删除");
+  assert.equal(missingEntry?.disabled, true);
 });

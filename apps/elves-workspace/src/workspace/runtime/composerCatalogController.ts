@@ -343,6 +343,8 @@ export function resolveWorkspaceSkillsLoadParams(input: WorkspaceSkillsLoadConte
   }
 
   if (!instanceId) return null;
+  // 按 6072e9be6 恢复（LP-0027）：Codex 已有会话须等 /api/read/thread 确认归属元数据（metaMatches）后再预热 Skills，防止冷启动缺失/410 会话抢先发 /api/read/skills。
+  if (!metaMatches) return null;
   return { backend: "codex", instanceId, threadId };
 }
 

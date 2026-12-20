@@ -205,7 +205,7 @@ test("阅读器静默复核：只刷新当前 Diff，在途事件只追加一次
 
 test("阅读器静默复核：关联通知更新子智能体，任务详情跟进原生输出，结束后降频", async t => {
   const { reader, api, calls, tick, tab } = liveFixture(t, (url, body, n) => {
-    if (url.endsWith("relatedThreads")) return { subagents: [], completedSubagents: [{ id: "child", status: "completed" }] };
+    if (url.endsWith("relatedThreads")) return { threadId: body.threadId, subagents: [], completedSubagents: [{ id: "child", status: "completed" }] };
     if (url.endsWith("backgroundTaskRecords")) return { threadId: "a", records: [{ id: "cmd", status: "completed" }] };
     return { threadId: body.threadId, task: { id: body.taskId, status: n === 4 ? "completed" : "running", output: `result-${n}` } };
   });
@@ -1333,7 +1333,10 @@ test("文件页与目录预览右侧元信息：文件夹、大小（KiB 一位�
   assert.equal(resolveFileEntryRepositoryBranch({ isDirectory: false, repository: { name: "sub-repo", git: { branch: "main" } } }), null);
 
   const listViewsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/ReaderListViews.tsx"), "utf8");
-  const contentViewsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/ReaderContentViews.tsx"), "utf8");
+  const contentViewsSrc =
+    readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/ReaderContentViews.tsx"), "utf8") +
+    "\n" +
+    readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/ReaderContentViewsParts.tsx"), "utf8");
   assert.match(listViewsSrc, /export function FileEntryTrailingMeta/, "ReaderListViews 必须导出共享的 FileEntryTrailingMeta");
   assert.match(listViewsSrc, /<FileEntryTrailingMeta\b/, "FilesTreeView 文件夹与文件行必须渲染右侧元信息");
   assert.match(contentViewsSrc, /<FileEntryTrailingMeta\b/, "FileDetailView 目录预览行必须复用右侧元信息");
@@ -5720,6 +5723,11 @@ test("[LP-0609] 文件预览 Markdown 链接浏览器打开解析 new: 新建项
     sortDirectoryPreviewEntries: readerHelpersMod.sortDirectoryPreviewEntries,
     createPreviewControlsScrollController: () => ({ reset() {}, dispose() {} }),
     useFileLineHeight: () => 20,
+    DirectoryPreviewBody: stub("DirectoryPreviewBody"),
+    computeVirtualSourceHeightPx: h => h + 16,
+    computeVirtualSourceRowTranslateY: ({ rowStart }) => rowStart,
+    isVirtualSourceHeightCapped: () => false,
+    mapDomScrollTopToVirtual: top => top,
   });
   const baseTab = {
     id: "tab-md-lp0609",
@@ -6822,4 +6830,312 @@ test("[LP-0068] 审批无变化去重与侧边隔离、侧边九状态原生执�
     globalThis.window = prevWin;
     dockH.unmount();
   }
+});
+
+test("[LP-0186/0304/0767/0821/0187/0676/0268/0404/0763/0764/0364/0753/0194] Wave4 G4-A 租约撤销、错误透传、白名单、图标盒与断线联动", async () => {
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  const readerSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/WorkspaceReader.tsx"), "utf8");
+  const contentSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/ReaderContentViews.tsx"), "utf8");
+
+  // 1) LP-0186 / LP-0304 / LP-0767: WorkspaceReader 与 WorkspaceRootApp 透传 onOpenBrowser / onRevealInFolder / resolveAbsolutePath
+  assert.match(readerSrc, /onOpenBrowser=\{onOpenBrowser\}/, "WorkspaceReader 须向 ReaderFileContextMenu 透传 onOpenBrowser");
+  assert.match(rootSrc, /onOpenBrowser:\s*target\s*=>/, "WorkspaceRootApp 须向 WorkspaceReader 透传 onOpenBrowser");
+  assert.match(rootSrc, /onRevealInFolder:\s*target\s*=>/, "WorkspaceRootApp 须向 WorkspaceReader 透传 onRevealInFolder");
+  assert.match(rootSrc, /resolveAbsolutePath:\s*target\s*=>/, "WorkspaceRootApp 须向 WorkspaceReader 透传 resolveAbsolutePath");
+
+  // 2) LP-0187: HtmlPreviewView 切换「源码」时须同步撤销当前标签 HTML 隔离预览租约
+  assert.match(readerSrc, /onOpenSource=[\s\S]{0,420}htmlPreviewData:\s*null/, "WorkspaceReader onOpenSource 须清空 htmlPreviewData 触发撤销预览租约");
+
+  // 4) LP-0676: loadOpenInTargets 须按 applicationIds 白名单过滤未知目标并去重
+  const store676 = createReaderStore({ storage: null });
+  const ctrl676 = createReaderController({
+    readerStore: store676,
+    transport: {
+      request: async () => ({
+        ok: true,
+        root: "E:\\code\\junes\\test",
+        targets: [
+          { target: "vscode", label: "VS Code", available: true },
+          { target: "evilUnknownApp", label: "Evil App", available: true },
+          { target: "vscode", label: "VS Code Dup", available: true },
+        ],
+      }),
+    },
+  });
+  const res676 = await ctrl676.loadOpenInTargets({ scopeKey: "thread:t1", threadId: "t1" });
+  assert.deepEqual(
+    res676.targets.map(t => t.target),
+    ["vscode"],
+  );
+
+  // 5) LP-0268 / LP-0404 / LP-0763 / LP-0764: createWorkspaceReaderLoaders 失败返回 null 时不得用 requireLoaded 覆盖 readerController 已写入的精确错误与缓存提示
+  const projMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/workspaceViewProjectors.ts");
+  const { isControllerHandledLoadResult } = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/readerTypes.ts");
+  const fakeReader = {
+    loadDirectory: async () => null,
+    loadChanges: async () => null,
+    loadFile: async () => null,
+    loadDiff: async () => null,
+  };
+  const loaders = projMod.createWorkspaceReaderLoaders(fakeReader);
+  const ctxBase = { scopeKey: "thread:t1", tab: { id: "tab-1", path: "a.txt" }, signal: new AbortController().signal, path: "a.txt", section: "unstaged" };
+  assert.equal(isControllerHandledLoadResult(await loaders.onLoadFiles(ctxBase)), true);
+  assert.equal(isControllerHandledLoadResult(await loaders.onLoadChanges(ctxBase)), true);
+  assert.equal(isControllerHandledLoadResult(await loaders.onLoadFile(ctxBase)), true);
+  assert.equal(isControllerHandledLoadResult(await loaders.onLoadDiff(ctxBase)), true);
+
+  // 6) LP-0364: UnavailableFileCard 渲染 48x56 图标盒与短格式名
+  const dialogH = await createTsxHarness("MediaLightboxDialogs.tsx", ["UnavailableFileCard"]);
+  const unavailTree = dialogH.render("UnavailableFileCard", {
+    filePath: "report.bin",
+    fileData: { path: "report.bin", text: "", format: "BIN", unavailableReason: "不支持预览 BIN 文件" },
+  });
+  const svgNode = dialogH.find(unavailTree, n => n.type === "svg");
+  assert.equal(svgNode?.props?.viewBox, "0 0 48 56");
+  const textNode = dialogH.find(unavailTree, n => n.type === "text");
+  assert.equal(dialogH.textOf(textNode), "BIN");
+
+  // 7) LP-0753: FileDetailView Markdown 灯箱须透传 returnFocusTo={markdownLightbox.trigger}
+  assert.match(contentSrc, /returnFocusTo=\{markdownLightbox\.trigger\}/, "FileDetailView SharedImageLightbox 须透传 returnFocusTo 归还焦点");
+
+  // 8) LP-0194: WorkspaceRootApp 须向 WorkspaceReader 透传 sideMenuConnected: transportConnected
+  assert.match(rootSrc, /sideMenuConnected:\s*transportConnected/, "WorkspaceRootApp 须透传 sideMenuConnected 以在断线时隐藏停止按钮并切换最近输出");
+});
+
+test("[LP-0763/0284/0653/0773/0774/0778/0779/0788/0789/0260] Wave4 G4-B 变更差异、标签栏、引用定位与日期选择器边界", async () => {
+  const readerCtrlMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/readerController.ts");
+  const interactionMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/readerInteractionModels.ts");
+  const projMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/workspaceViewProjectors.ts");
+  const tabBarSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/ReaderTabBar.tsx"), "utf8");
+  const diffViewSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/DiffDetailView.tsx"), "utf8");
+  const dtSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/components/DateTimePicker.tsx"), "utf8");
+  const actSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ActivityGroup.tsx"), "utf8");
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+
+  // 1) LP-0763: formatWorkspaceFileRequestError 将裸 HTTP 500 / 409 映射为旧版中文契约文案
+  assert.equal(readerCtrlMod.formatWorkspaceFileRequestError(Object.assign(new Error("HTTP 500"), { status: 500 })), "读取失败（HTTP 500）");
+  assert.equal(readerCtrlMod.formatWorkspaceFileRequestError(Object.assign(new Error("HTTP 409"), { status: 409 })), "文件缓存已失效，请重新打开");
+
+  // 2) LP-0284: 首次新开临时变更标签遇 409 自动关闭不残留，已确认差异标签遇 409 保留不误关
+  const store284 = createReaderStore({ storage: null });
+  store284.getState().setActiveSessionScope("thread:t284");
+  const ctrl284 = createReaderController({
+    readerStore: store284,
+    transport: {
+      request: async () => {
+        throw Object.assign(new Error("当前范围已无差异。"), { status: 409 });
+      },
+    },
+  });
+  const tmpOpened = store284.getState().openTab({ kind: "diff", path: "src/new-temp.ts", section: "unstaged" }, "thread:t284");
+  await ctrl284.loadDiff({ scopeKey: "thread:t284", threadId: "t284" }, tmpOpened.tab.id, { path: "src/new-temp.ts", section: "unstaged" });
+  assert.equal(
+    store284.getState().sessions["thread:t284"].tabs.some(t => t.id === tmpOpened.tab.id),
+    false,
+    "首次新开的临时变更标签遇 409 须自动关闭",
+  );
+
+  // 3) LP-0773: projectUserQuotes 保留 section / repository / sourceProjectId；退场期内主会话 popstate 重进放行；跨项目 openChange 丢弃 threadId
+  const projected = projMod.projectTurnsToTranscript(
+    [
+      {
+        id: "t-773",
+        status: "completed",
+        items: [
+          {
+            id: "u-773",
+            type: "userMessage",
+            text: "hi",
+            quotedReferences: [
+              { id: "q1", kind: "diff", path: "packages/sub/src/app.js", section: "staged", repository: "packages/sub/", sourceProjectId: "proj-x" },
+            ],
+          },
+        ],
+      },
+    ],
+    {},
+  );
+  const userItem = projected.find(it => it?.role === "user");
+  const q1 = userItem?.quotes?.[0];
+  assert.equal(q1?.section, "staged");
+  assert.equal(q1?.repository, "packages/sub/");
+  assert.equal(q1?.sourceProjectId, "proj-x");
+
+  const coord = readerCtrlMod.createMobileOverlayCoordinator();
+  coord.setBaseContext({ threadId: "t-main" });
+  coord.onOverlayChange(true);
+  coord.onOverlayExitStart();
+  assert.equal(
+    coord.onOverlayReenter(base => base.threadId === "t-main"),
+    "cleared",
+    "主会话退场期内 popstate 重进即使无 mobileOverride 也须返回 cleared",
+  );
+
+  // 4) LP-0774: DiffDetailView 绑定内层实际滚动容器而非外层 section
+  assert.match(diffViewSrc, /onScrollerRef=\{setDiffScrollerEl\}/, "DiffDetailView 须将 VirtualizedDiffView 内层滚动容器接入控制栏收起控制器");
+
+  // 5) LP-0778/0779: WorkspaceRootApp 透传 reader.changesCache 共享同一缓存实例
+  assert.match(rootSrc, /changesCache:\s*reader\.changesCache/, "WorkspaceRootApp 须向 WorkspaceReader 透传共享 changesCache");
+
+  // 6) LP-0788: ReaderTabBar 右键菜单 aria-label 为 `<文件名>标签页操作`
+  assert.match(tabBarSrc, /`\$\{contextTabLabel\}标签页操作`/, "ReaderTabBar 右键菜单 ariaLabel 须按目标标签名生成「<标签名>标签页操作」");
+
+  // 7) LP-0789: focusWorkspaceReaderToggle 跳过过渡期临时 pinned 按钮，避免退场后焦点落回 BODY
+  const focused = [];
+  const fakeDoc = {
+    querySelectorAll: () => [
+      {
+        hidden: false,
+        getAttribute: k => (k === "data-slot" ? "workspace-reader-toggle-pinned" : null),
+        closest: () => null,
+        focus: () => focused.push("pinned"),
+      },
+      {
+        hidden: false,
+        getAttribute: () => null,
+        closest: () => null,
+        focus: () => focused.push("permanent"),
+      },
+    ],
+  };
+  interactionMod.focusWorkspaceReaderToggle(fakeDoc);
+  assert.deepEqual(focused, ["permanent"]);
+
+  // 8) LP-0653: ActivityGroup 标注 data-activity-item-ids 供折叠命令引用展开定位
+  assert.match(actSrc, /data-activity-item-ids=/, "ActivityGroup/CommandGroupBlock 须标注 data-activity-item-ids");
+
+  // 9) LP-0260: DateTimePicker 展开浮层时若存在 preserveInvalidInputRef 且值为空则保留用户原文
+  assert.match(
+    dtSrc,
+    /preserveInvalidInputRef\.current\s*&&\s*currentValueMs\s*===\s*null[\s\S]{0,160}syncedInputText/,
+    "DateTimePicker 打开浮层须保留非法原文",
+  );
+
+  // 10) LP-0778 补强: 非 2xx 非 JSON 响应映射为「无法读取服务响应（HTTP 502）」
+  assert.equal(
+    readerCtrlMod.formatChangesRequestError(Object.assign(new Error("HTTP 502"), { status: 502, details: { nonJsonResponse: true } })),
+    "无法读取服务响应（HTTP 502）",
+  );
+});
+
+test("[LP-0021/0024/0027/0029/0135/0339/0340/0682/0683/0794/0800] Wave4 G4-C 侧边会话、子代理与手机端阅读器导航层级", async () => {
+  const convMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/conversationController.ts");
+  const relMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/relatedOperationController.ts");
+  const readerCtrlMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/readerController.ts");
+  const sideMenuSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionMenu.tsx"), "utf8");
+  const runtimeSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"), "utf8");
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  const sideViewSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionView.tsx"), "utf8");
+  const sidebarCtrlSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime/sidebarController.ts"), "utf8");
+  const mobileScreenSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/MobileScreen.tsx"), "utf8");
+  const overlaySrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/MobileReaderOverlay.tsx"), "utf8");
+
+  // 1) LP-0021: SideSessionMenu 后台任务轮询返回同任务签名新数组时不得重置 sampledAtMs
+  assert.match(sideMenuSrc, /runningSig/, "SideSessionMenu 须按运行任务签名判定是否重置 sampledAtMs");
+
+  // 2) LP-0024: 可见跟底侧边会话完成时强制提交 markRead（force: true）
+  assert.match(runtimeSrc, /sideHandle\.reportRead\(\{\s*force:\s*true\s*\}\)/, "useWorkspaceRuntime onMarkVisibleThreadRead 须传 force: true");
+
+  // 3) LP-0027: WorkspaceRootApp 透传 threadMissingChecking 阻断缺失会话后台预热 Skills
+  assert.match(rootSrc, /threadMissingChecking:/, "WorkspaceRootApp 须向 useWorkspaceRootAux 透传 threadMissingChecking");
+
+  // 4) LP-0029: relatedOperationController 2s 轮询 pending 创建完成时若等待标签存在须允许 allowSelection 原位替换
+  let openedPayload = null;
+  let scheduledFn = null;
+  const relCtrl = relMod.createRelatedOperationController({
+    randomId: () => "req-0029",
+    storage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    isEnabled: () => true,
+    isConnected: () => true,
+    isReadOnly: () => false,
+    getScope: () => "scope-29",
+    getMainSession: () => ({ selectedId: "m-29", threadId: "m-29", selectionToken: 1 }),
+    getRelatedSessionView: () => null,
+    getRelatedView: () => null,
+    confirmAction: async () => true,
+    mutate: async () => {
+      throw Object.assign(new Error("pending"), { operationState: "pending", outcomeUnknown: true });
+    },
+    fetchReceipt: async () => ({
+      state: "completed",
+      result: { ok: true, status: "created", parentThreadId: "m-29", threadId: "s-29", thread: { id: "s-29", title: "新建侧边B", ephemeral: true } },
+    }),
+    isSideCreationShowingRecord: () => true,
+    isSideCreationVisible: () => false,
+    onOpenSideThread: payload => {
+      openedPayload = payload;
+    },
+    scheduleTimer: fn => {
+      scheduledFn = fn;
+      return 1;
+    },
+    clearTimer: () => {},
+  });
+  await relCtrl.runRelatedOperation("createSideThread");
+  assert.equal(typeof scheduledFn, "function");
+  await scheduledFn();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(openedPayload?.threadId, "s-29", "隐藏面板等待创建完成须静默替换标签");
+  assert.equal(openedPayload?.revealSidePanel, false, "隐藏面板等待创建完成不得自动强弹面板");
+
+  // 5) LP-0135: SideSessionView 接入按父会话身份绑定的本地文件右键菜单
+  assert.match(sideViewSrc, /useSideLocalFileMenu/, "SideSessionView 须接入父会话身份本地文件右键菜单");
+
+  // 6) LP-0339: 冷却期 inProgress 短快照合并不得截断本地更长的流式内容
+  const merged339 = convMod.mergeHistoryItemsWithLive(
+    { id: "t339", status: "inProgress", items: [{ id: "a1", type: "agentMessage", status: "inProgress", text: "初始正文-流式更长内容ABC" }] },
+    { id: "t339", status: "inProgress", items: [{ id: "a1", type: "agentMessage", status: "inProgress", text: "初始" }] },
+    new Set(),
+    {},
+  );
+  assert.equal(merged339.items[0].text, "初始正文-流式更长内容ABC", "inProgress 短快照不得截断本地流式正文");
+
+  // 7) LP-0340 / LP-0800: 空明细 [] 清空旧 backgroundTasks 摘要；MobileScreen inert 覆盖 [data-slot="main-navigation"]；详情退回列表归还焦点
+  assert.match(sidebarCtrlSrc, /items\.length === 0[\s\S]{0,80}backgroundTasks:\s*undefined/, "applyThreadBackgroundTasks 空明细须清空旧 backgroundTasks 摘要");
+  assert.match(mobileScreenSrc, /\[data-slot="main-navigation"\]/, 'MobileScreen inert 锁须匹配 [data-slot="main-navigation"]');
+  assert.match(overlaySrc, /listBackButtonRef/, "MobileReaderOverlay 详情层退回列表层须归还焦点到列表返回按钮");
+
+  // 8) LP-0682: relatedThreads 缺失 threadId 须提示「关联会话返回内容无效」
+  const store682 = createReaderStore({ storage: null });
+  store682.getState().setActiveSessionScope("thread:t682");
+  const notices682 = [];
+  const ctrl682 = createReaderController({
+    readerStore: store682,
+    onNotice: msg => notices682.push(msg),
+    transport: {
+      request: async () => ({ ok: true, subagents: [], sideThreads: [] }),
+    },
+  });
+  await ctrl682.refreshRelatedSnapshot("t682", { scopeKey: "thread:t682" });
+  assert.ok(
+    notices682.some(m => m.includes("关联会话返回内容无效")),
+    `缺失 threadId 须提示无效：${JSON.stringify(notices682)}`,
+  );
+
+  // 9) LP-0683: 关闭等待标签须从 sideCreationHandlesRef 移除并刷新关联操作横幅状态
+  assert.match(
+    rootSrc,
+    /handleSideCreationTabClose[\s\S]{0,360}sideCreationHandlesRef\.current\.delete\(requestId\)/,
+    "关闭等待标签须删除句柄以放行主会话横幅",
+  );
+
+  // 10) LP-0794: 离线态有缓存/无缓存均产出精确文案
+  const offCached = readerCtrlMod.resolveSubagentsViewState({
+    tab: {
+      id: "t1",
+      kind: "subagents",
+      title: "子智能体",
+      scopeKey: "thread:t794",
+      loadState: "ready",
+      subagentsData: { threadId: "t794", subagents: [{ id: "s1", name: "a", status: "active" }], completedSubagents: [], completedSubagentCount: 0 },
+    },
+    connected: false,
+    visible: true,
+    sortedActiveItems: [{ id: "s1", name: "a", status: "active" }],
+    sortedCompletedItems: [],
+    liveNowMs: 1000,
+    frozenNowRef: { current: null },
+    hadSnapshotRef: { current: true },
+  });
+  assert.ok(offCached.statusNotes.some(n => n.includes("连接已断开，当前显示上次记录")));
 });

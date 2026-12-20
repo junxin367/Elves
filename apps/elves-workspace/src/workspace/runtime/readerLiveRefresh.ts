@@ -49,8 +49,13 @@ export function createReaderLiveRefresh(store: ReaderStoreHook, read: ReadVisibl
     active = undefined;
   }
 
+  function isInvalidatedDiffError(tab: ReaderTab | undefined): boolean {
+    // 按 6072e9be6 恢复（LP-0778）：工作目录变化或列表失效清空 diffData 后，切回该 Diff 标签不得由后台静默复核自动重读覆写失效提示。
+    return Boolean(tab && tab.kind === "diff" && tab.loadState === "error" && !tab.diffData);
+  }
+
   function schedule() {
-    if (!current || active || timer !== undefined || current.loadState === "loading" || current.loadState === "idle") return;
+    if (!current || active || timer !== undefined || current.loadState === "loading" || current.loadState === "idle" || isInvalidatedDiffError(current)) return;
     timer = setTimeout(
       () => {
         timer = undefined;
@@ -92,7 +97,7 @@ export function createReaderLiveRefresh(store: ReaderStoreHook, read: ReadVisibl
     const expanded = next?.kind === "files" && current?.expandedDirs !== next.expandedDirs;
     if (changed || (next?.loadState === "loading" && current?.loadState !== "loading")) {
       cancel();
-      pending = changed && (next?.loadState === "ready" || next?.loadState === "error");
+      pending = changed && (next?.loadState === "ready" || (next?.loadState === "error" && !isInvalidatedDiffError(next)));
       watchId = "";
       interval = FALLBACK_MS;
     }

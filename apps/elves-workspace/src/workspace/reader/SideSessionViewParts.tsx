@@ -36,6 +36,7 @@ import {
   canRestoreFailedRecovery,
   isComposerDraftEmpty,
 } from "../runtime/composerController";
+import type { ReaderController } from "../runtime/readerController";
 import type { RuntimeTransport } from "../runtime/runtimeTransport";
 import type { SidePresenceManager } from "../runtime/sidePresenceManager";
 import {
@@ -53,6 +54,13 @@ import type { SidePaneRuntimeHandle } from "./SideSessionView";
 export interface SideSessionViewProps {
   readonly context: ReaderSessionSlotContext;
   readonly transport: RuntimeTransport;
+  readonly reader?: ReaderController;
+  readonly authEpoch?: number;
+  readonly workspaceOpenInSupported?: boolean;
+  readonly workspaceFileCapabilities?: boolean;
+  readonly explorerIconFallback?: string | null;
+  readonly parentThreadId?: string | null;
+  readonly workspaceCwd?: string;
   readonly composer: ComposerController;
   readonly approval: ApprovalController;
   readonly sidePresence: SidePresenceManager;
@@ -143,6 +151,9 @@ export function buildSideTabStateSyncPayload(params: {
 }): { readonly signature: string; readonly patch: Partial<ReaderSideSessionData> } {
   const { threadId, rawThread, tabTitle, paneOnline, missing, externalWriter, composerReady = false } = params;
   const effectiveThread: Record<string, unknown> = missing ? stripMissingSideLiveFields(rawThread) : { ...(rawThread ?? {}), externalWriter };
+  if (!missing && effectiveThread.hasUnreadTurn === true && (effectiveThread.displayStatus as { readonly state?: unknown } | null)?.state === "idle") {
+    delete effectiveThread.displayStatus;
+  }
   const rawStatus = effectiveThread.status as string | { readonly status?: string | { readonly type?: string }; readonly type?: string } | undefined;
   const nestedStatus = typeof rawStatus === "object" && rawStatus !== null ? (rawStatus.status ?? rawStatus) : rawStatus;
   const statusType = typeof nestedStatus === "string" ? nestedStatus : typeof nestedStatus === "object" && nestedStatus !== null ? nestedStatus.type : "";

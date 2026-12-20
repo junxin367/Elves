@@ -698,7 +698,8 @@ export function createFetchRuntimeTransport(options: CreateFetchRuntimeTransport
             cause: parseErr,
           });
         }
-        parsed = { message: `HTTP ${response.status}` };
+        // 标记非 2xx 响应体无法按 JSON 解析，供变更页等按 6072e9be6 格式化「无法读取服务响应（HTTP <status>）」，同时保持 message 为 HTTP <status> 不影响既有端点（LP-0778）
+        parsed = { message: `HTTP ${response.status}`, nonJsonResponse: true };
       }
       if (!response.ok) throw buildErrorFromResponse(path, response.status, parsed, contentType);
       if (path.startsWith("/api/receipts/")) {

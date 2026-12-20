@@ -361,8 +361,8 @@ export function MainNavigation({
         paddingBottom: "max(12px, var(--safe-area-bottom, 0px))",
       }}
       className={cn(
-        // 按 v0.1.3 基线还原（UIP-0012，style.css:115）：左侧主导航容器 z-index 为 21，高于窄窗侧栏抽屉 z-20。
-        "z-[21] flex h-full shrink-0 flex-col items-center justify-between bg-side shadow-[inset_-1px_0_var(--line)] select-none [-webkit-user-select:none]",
+        // 按 v0.1.3 基线还原（UIP-0012，style.css:115）与 LP-0340 / LP-0800 恢复：保留 .main-navigation 类名供手机全屏 inert 锁匹配，z-index 为 21。
+        "main-navigation z-[21] flex h-full shrink-0 flex-col items-center justify-between bg-side shadow-[inset_-1px_0_var(--line)] select-none [-webkit-user-select:none]",
         className,
       )}
     >

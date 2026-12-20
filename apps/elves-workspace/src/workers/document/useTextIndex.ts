@@ -42,7 +42,21 @@ export function useTextIndex(text: string | undefined, target: ComputeTarget, vi
   return {
     pending: asyncIndex && !index,
     length: displayedIndex?.offsets.length ?? 0,
+    maxLineNumber: displayedIndex?.maxLineNumber ?? displayedIndex?.offsets.length ?? 0,
     get: (row: number) => (displayedIndex && displayedText !== undefined ? lineAt(displayedText, displayedIndex.offsets, row) : ""),
+    lineNumber: (row: number) => displayedIndex?.lineNumbers?.[row] ?? row + 1,
+    rowForLine: (targetLine: number): number => {
+      const nums = displayedIndex?.lineNumbers;
+      if (!nums || nums.length === 0) return Math.max(0, targetLine - 1);
+      let lo = 0;
+      let hi = nums.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if ((nums[mid] ?? 0) < targetLine) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo;
+    },
     widest: displayedIndex?.widest ?? 0,
   };
 }

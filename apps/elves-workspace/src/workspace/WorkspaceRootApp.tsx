@@ -1550,10 +1550,11 @@ export async function openWorkspaceQuoteChangeLink(params: {
   readonly activeScopeKey: string | null;
   readonly reader: {
     readonly openChange: (
-      target: { readonly scopeKey?: string; readonly threadId?: string | null; readonly projectId?: string | null },
+      target: { readonly scopeKey?: string; readonly threadId?: string | null; readonly projectId?: string | null; readonly sourceProjectId?: string | null },
       change: { readonly path: string; readonly section: "staged" | "unstaged" | "untracked"; readonly repository?: string },
       opts?: { readonly line?: number | null; readonly singleInstance?: boolean },
     ) => Promise<boolean>;
+    readonly getLastOpenChangeOutcome?: () => "opened" | "missing" | "aborted";
   };
   readonly readerIdentity: { readonly scopeKey?: string; readonly threadId?: string | null; readonly projectId?: string | null };
   readonly isMobile: boolean;
@@ -1564,13 +1565,19 @@ export async function openWorkspaceQuoteChangeLink(params: {
   const rawSection = params.options?.section;
   const section: "staged" | "unstaged" | "untracked" =
     rawSection === "staged" || rawSection === "untracked" || rawSection === "unstaged" ? rawSection : "unstaged";
-  const targetIdentity =
-    params.options?.projectId && !params.readerIdentity.projectId ? { ...params.readerIdentity, projectId: params.options.projectId } : params.readerIdentity;
-  return params.reader.openChange(
+  // 按 6072e9be6 恢复（LP-0773）：跨项目 diff 引用显式携带 sourceProjectId/projectId 并剥离主会话 threadId，确保后端按跨项目读取变更。
+  const crossProjectId = params.options?.projectId?.trim() || "";
+  const targetIdentity = crossProjectId
+    ? { scopeKey: params.readerIdentity.scopeKey, projectId: crossProjectId, sourceProjectId: crossProjectId }
+    : params.readerIdentity;
+  const opened = await params.reader.openChange(
     targetIdentity,
     { path: params.path, section, ...(params.options?.repository ? { repository: params.options.repository } : {}) },
     { line: params.options?.line ?? null, singleInstance: params.isMobile },
   );
+  // 退场/并发切换主动中止本次 openChange 时返回 true，防止 locateQuoteTarget 误把用户返回当成变更消失而降级重开文件页。
+  if (!opened && params.reader.getLastOpenChangeOutcome?.() === "aborted") return true;
+  return opened;
 }
 
 function projectThreadActiveGoal(rawGoal: unknown): ActiveGoalSnapshot | null {
@@ -2826,6 +2833,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     readonly message: string;
     readonly errorCode?: string | null;
   } | null>(null);
+  const [missingThreadId, setMissingThreadId] = useState<string | null>(null);
   const [loadingThreadId, setLoadingThreadId] = useState<string | null>(null);
   const closedSideAutoReturnRef = useRef<string | null>(null);
   const lastSavedNewChatRef = useRef("");
@@ -3129,8 +3137,12 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   // 稳定透传给 WorkspaceReader / useOpenInAppsPrefetch 的打开方式查询回调，避免每次根组件渲染重建下游预热句柄（UIP-0003 / UIP-0237 / UIP-0299 / UIP-0305）。
   // 按 6072e9be6 恢复（LP-0263）：透传 signal 与 reuseInFlight: true 实现悬停预热与右键展开去重，并提供 onPeekOpenInApps 共享同工作区通用编辑器缓存。
   const handleLoadOpenInApps = useCallback(
-    async (target: { readonly path: string }, signal?: AbortSignal) =>
-      (await reader.loadOpenInTargets(readerIdentity, target.path, { signal, reuseInFlight: true })).targets,
+    async (target: { readonly path: string }, signal?: AbortSignal, opts?: { readonly force?: boolean }) => {
+      if (opts?.force) {
+        return (await reader.loadOpenInTargets(readerIdentity, target.path, { force: true, signal, reuseInFlight: false })).targets;
+      }
+      return (await reader.loadOpenInTargets(readerIdentity, target.path, { signal, reuseInFlight: true })).targets;
+    },
     [reader, readerIdentity],
   );
   const handlePeekOpenInApps = useCallback(
@@ -3300,8 +3312,11 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   const rawThreadFastMode = (threadSlice?.thread as Record<string, unknown> | undefined)?.fastMode;
   // 按 6072e9be6 恢复（LP-0027）：缺失会话状态同步提供给 auxBusinessReadOnly、useWorkspaceRootAux（阻断后台 Skills 预热）与 mainThreadReadOnly。
   const mainThreadMissing = Boolean(
-    !creating && selectedThreadId && threadLoadError?.threadId === selectedThreadId && isMissingThreadError({ message: threadLoadError.message }),
+    !creating &&
+      selectedThreadId &&
+      (missingThreadId === selectedThreadId || (threadLoadError?.threadId === selectedThreadId && isMissingThreadError({ message: threadLoadError.message }))),
   );
+  const mainThreadMissingChecking = Boolean(!creating && selectedThreadId && loadingThreadId === selectedThreadId && !threadSlice?.thread);
   const auxBusinessReadOnly = useMemo(
     () =>
       resolveMainPaneReadOnly({
@@ -3352,6 +3367,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     // 按 v0.1.3 基线还原（UIP-0167）：透传当前会话轮次记录供 useWorkspaceRootAux 推导工具耗时与压缩耗时（桌面与手机共用）。
     threadTurns: creating ? undefined : (threadSlice?.turns as readonly Readonly<Record<string, unknown>>[] | undefined),
     threadMissing: mainThreadMissing,
+    threadMissingChecking: mainThreadMissingChecking,
     // 按 6072e9be6 恢复（LP-0251）：旧位置 scripts/harness-ui-state/02-attachments-fast-usage.case.mjs:3827-3838
     // Fast 开关保存失败时通过 reloadThread 核对服务端会话详情。
     onReloadThread: threadId => conversation.reloadThread(threadId),
@@ -3659,6 +3675,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
                 }
               }
               setThreadLoadError(null);
+              setMissingThreadId(null);
               setLoadingThreadId(targetThread.id);
               const backend = inferConversationBackend(targetThread.backend, targetThread.id);
               await conversation.selectAndLoadThread(targetThread.id, {
@@ -3671,7 +3688,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         onLoadError: err => {
           if (!opts.thread) return;
           if (isMissingThreadError(err, opts.thread.id)) {
-            // 按 6072e9be6 恢复（LP-0013）：缺失会话已由 clearMissingThreadSelection 按四分支收口，不残留通用加载失败框。
+            // 按 6072e9be6 恢复（LP-0013 / LP-0027）：缺失会话记录 missingThreadId 阻断后台 Skills 预热，不残留通用加载失败框。
+            setMissingThreadId(opts.thread.id);
             return;
           }
           // S5：历史加载失败仅在正文内渲染无框错误状态块，不再弹出多余红色底部 Toast
@@ -5753,7 +5771,10 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     const entry = sideCreationHandlesRef.current.get(requestId);
     if (!entry) return;
     entry.canceled = true;
+    // 按 6072e9be6 恢复（LP-0683）：关闭右侧新建侧边等待标签后立即移除句柄并刷新主会话待确认横幅状态。
+    sideCreationHandlesRef.current.delete(requestId);
     entry.handle.notifyTabClosed();
+    setRelatedOpRevision(prev => prev + 1);
   }, []);
 
   const handleRequestMobileSideCreationBack = useCallback(() => {
@@ -5927,7 +5948,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             onClose: () => {
               const entry = sideCreationHandlesRef.current.get(record.id);
               if (entry) entry.canceled = true;
+              sideCreationHandlesRef.current.delete(record.id);
               pendingSideFocusRef.current.cancel(record.id);
+              setRelatedOpRevision(prev => prev + 1);
             },
           });
           if (handle) {
@@ -6009,9 +6032,30 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       },
       onUpdateSideThreadList: payload => {
         const cur = sideCreateGuardStateRef.current;
-        if (cur.activeScopeKey) {
-          void cur.refreshSideMenuData(payload.parentThreadId, cur.activeScopeKey, { force: true, quiet: true });
+        if (payload.remove) {
+          if (cur.activeScopeKey) {
+            void cur.refreshSideMenuData(payload.parentThreadId, cur.activeScopeKey, { force: true, quiet: true });
+          }
+          return;
         }
+        // 按 6072e9be6 恢复（LP-0029）：新建侧边完成时先原位合入本地快照，避免立刻强制重拉 /api/read/relatedThreads
+        // 时因列表尚未含新会话而误触发 closeThreadTab 删掉刚刚静默替换好的侧边标签。
+        const nextTitle = payload.title?.trim() || "新建侧边会话";
+        setSideMenuSnapshot(prev => {
+          if (!prev || prev.threadId !== payload.parentThreadId) return prev;
+          const exists = prev.sideThreads.some(item => item.threadId === payload.threadId);
+          const nextItem: ReaderSideSessionData = {
+            threadId: payload.threadId,
+            title: nextTitle,
+            ephemeral: payload.ephemeral,
+          };
+          return {
+            ...prev,
+            sideThreads: exists
+              ? prev.sideThreads.map(item => (item.threadId === payload.threadId ? { ...item, ...nextItem } : item))
+              : [nextItem, ...prev.sideThreads],
+          };
+        });
       },
       onCloseSideTab: payload => {
         const cur = sideCreateGuardStateRef.current;
@@ -7752,7 +7796,16 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
               });
           },
           retryingTurnErrorId: inlineOp.retryId,
-          onOpenFileLink: (path, line) => hasReaderTarget && activeScopeKey && void reader.openFileTab(readerIdentity, path, { line }),
+          // 按 6072e9be6 恢复（LP-0653）：等待 reader.openFileTab 完成并核验文件确实加载成功，失败时抛出错误让 locateQuoteTarget 弹出对应中文失败提示。
+          onOpenFileLink: async (path, line) => {
+            if (!hasReaderTarget || !activeScopeKey) throw new Error("");
+            const tabId = await reader.openFileTab(readerIdentity, path, { line });
+            if (!tabId) throw new Error("");
+            const tab = useReaderStore.getState().sessions[activeScopeKey]?.tabs.find(t => t.id === tabId);
+            if (!tab || tab.loadState === "error" || (tab.kind === "file" && !tab.fileData)) {
+              throw new Error("");
+            }
+          },
           // 按 6072e9be6 恢复（LP-0653）：透传变更链接与引用定位降级通知回调。
           onOpenChangeLink: (path, options) =>
             openWorkspaceQuoteChangeLink({
@@ -7878,11 +7931,13 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         }}
         reader={{
           ...readerLoaders,
+          changesCache: reader.changesCache,
           sessionScopeKey: activeScopeKey,
           authEpoch: readerAuthEpoch,
           isDesktopClient,
           isAndroidContainer,
-          // 按 6072e9be6 恢复（LP-0475 / LP-0194）：向右侧阅读器与文件上下文菜单透传当前会话只读状态，禁用/隐藏只读会话下的文件提及引用与写操作。
+          // 按 6072e9be6 恢复（LP-0475 / LP-0194）：向右侧阅读器与文件上下文菜单透传当前会话连接态与只读状态，断线时隐藏停止按钮并切「最近输出」、只读时隐藏写操作。
+          sideMenuConnected: transportConnected,
           sideMenuReadOnly: mainThreadReadOnly,
           // 按 6072e9be6 恢复（LP-0347）：旧位置 assets/harness/session-files.js:1191，仅服务端显式声明 workspaceHtmlPreview === true 时启用 HTML 隔离预览。
           allowHtmlPreview: authState.capabilities.workspaceHtmlPreview === true,
@@ -7951,6 +8006,30 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             }
             if (path) localFileMenu.openBrowser(path);
           },
+          // 按 6072e9be6 恢复（LP-0186 / LP-0304 / LP-0767）：向文件树/变更列表右键菜单补传浏览器打开、资源管理器定位与工作区绝对路径解析。
+          onOpenBrowser: target => {
+            const rel = target.repository ? `${target.repository}/${target.path}` : target.path;
+            localFileMenu.openBrowser(target.absolutePath || rel);
+          },
+          onRevealInFolder: target => {
+            const rel = target.repository ? `${target.repository}/${target.path}` : target.path;
+            void reader.openInApplication(readerIdentity, "fileManager", { path: rel }).catch(err => {
+              showNotice(err instanceof Error ? err.message : "无法在 File Explorer 中打开", true);
+            });
+          },
+          resolveAbsolutePath: target => {
+            const rawPath = String(target.path ?? "").trim();
+            if (!rawPath) return null;
+            if (/^(?:\/|[a-z]:[\\/]|\\\\)/iu.test(rawPath)) return rawPath;
+            const rel = (target.repository ? `${target.repository}/${rawPath}` : rawPath).replaceAll("\\", "/").replace(/^\/+/, "");
+            const activeSession = activeScopeKey ? useReaderStore.getState().sessions[activeScopeKey] : undefined;
+            const tabRoot = activeSession?.tabs.find(t => t.filesMeta?.root || t.changesMeta?.root);
+            const fallbackCwd = readNonEmptyString(activeThreadMeta?.cwd) ?? sidebarData.projects.find(p => p.id === selectedProjectId)?.path ?? "";
+            const root = (tabRoot?.filesMeta?.root || tabRoot?.changesMeta?.root || fallbackCwd).trim().replace(/[\\/]+$/, "");
+            if (!root) return null;
+            const useBackslash = root.includes("\\");
+            return `${root}${useBackslash ? "\\" : "/"}${useBackslash ? rel.replaceAll("/", "\\") : rel}`;
+          },
           onRevokeHtmlPreviewLease: (leaseId, _url, reason) => void reader.revokeHtmlPreviewLease(leaseId, { keepalive: reason === "page-dispose" }),
           onCopyText: copyText,
           onLoadOpenInApps: handleLoadOpenInApps,
@@ -7980,6 +8059,13 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             <SideSessionView
               context={ctx}
               transport={transport}
+              reader={reader}
+              authEpoch={readerAuthEpoch}
+              workspaceOpenInSupported={workspaceOpenInSupported}
+              workspaceFileCapabilities={authState.capabilities.workspaceFileCapabilities === true}
+              explorerIconFallback={explorerIconFallback}
+              parentThreadId={selectedThreadId}
+              workspaceCwd={readNonEmptyString(activeThreadMeta?.cwd) ?? sidebarData.projects.find(p => p.id === selectedProjectId)?.path ?? ""}
               composer={composer}
               approval={approval}
               sidePresence={controllers.sidePresence}

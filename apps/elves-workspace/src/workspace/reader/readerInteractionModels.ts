@@ -443,8 +443,12 @@ export function focusWorkspaceReaderToggle(doc?: Document | null): boolean {
   const targetDoc = doc ?? (typeof document !== "undefined" ? document : null);
   if (!targetDoc || typeof targetDoc.querySelectorAll !== "function") return false;
   const candidates = Array.from(targetDoc.querySelectorAll<HTMLElement>("button.workspace-reader-toggle"));
-  const outsideVisible = candidates.find(el => !el.closest(".workspace-reader") && !el.hidden && !el.closest("[hidden],[inert]"));
-  const chosen = outsideVisible ?? candidates.find(el => !el.hidden && !el.closest("[hidden],[inert]")) ?? candidates[0] ?? null;
+  const isUsable = (el: HTMLElement) => !el.hidden && !el.closest("[hidden],[inert]");
+  const isPinned = (el: HTMLElement) => el.getAttribute?.("data-slot") === "workspace-reader-toggle-pinned";
+  // 按 6072e9be6 恢复（LP-0789）：优先聚焦常驻主会话顶栏显隐开关，跳过过渡期临时 pinned 按钮，防止 165ms 退场结束卸载 pinned 按钮导致焦点跌回 BODY。
+  const outsidePermanent = candidates.find(el => !el.closest(".workspace-reader") && !isPinned(el) && isUsable(el));
+  const outsideVisible = outsidePermanent ?? candidates.find(el => !el.closest(".workspace-reader") && isUsable(el));
+  const chosen = outsideVisible ?? candidates.find(el => !isPinned(el) && isUsable(el)) ?? candidates.find(isUsable) ?? candidates[0] ?? null;
   if (!chosen || typeof chosen.focus !== "function") return false;
   chosen.focus({ preventScroll: true });
   return true;
