@@ -234,6 +234,8 @@ export function buildComposerFormSurfaceProps(params: {
       menuId: handlers.autocompleteMenuId,
       activeQuery: handlers.activeTriggerQuery,
       slashItems: props.slashItems,
+      // 按 6072e9be6 恢复（LP-0534）：透传已选 Skill 列表以精确排除已选 Skill 且保留带命名空间前缀的同名项。
+      selectedSkills: skills,
       workspaceFiles: props.workspaceFiles,
       activeIndex: handlers.autocompleteIndex,
       onActiveIndexChange: handlers.setAutocompleteIndex,

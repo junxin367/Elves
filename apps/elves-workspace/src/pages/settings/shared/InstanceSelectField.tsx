@@ -126,12 +126,12 @@ export function InstanceSelectField({
       };
     });
 
-    // 若外部传入的当前实例已不在目录中，保留原值禁用选项，避免静默切换目标实例。
+    // 若外部传入的当前实例已不在目录中，保留原值禁用选项（含「暂不可用」说明），避免静默切换目标实例。（LP-0711 按 6072e9be6 恢复）
     if (value && !mapped.some(opt => opt.value === value)) {
       mapped.unshift({
         value,
         label: value,
-        description: "当前实例不可用",
+        description: "当前实例暂不可用",
         disabled: true,
       });
     }

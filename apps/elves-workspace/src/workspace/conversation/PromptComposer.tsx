@@ -1,6 +1,7 @@
 import { cn, showToast } from "@elves/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { readModelCatalogForInstance } from "../../protocol/composer/model-catalog";
+import { resolvePromptComposerModelsLoading } from "./composerViewModelHelpers";
 import { ComposerAttachmentNote, ComposerAttachmentsBar } from "./ComposerAttachmentsBar";
 import { ComposerAutocompleteMenu } from "./ComposerAutocompleteMenu";
 import { shouldResetSlashSuppressionForOptimization } from "./ComposerBanners";
@@ -422,6 +423,26 @@ function usePromptComposerHostEffects(params: {
  * - 接入 `has-background-tasks` 光晕、`composer-image-dragover` 内缩虚线框、`is-compact-for-approval` 紧凑态与 `is-mobile-scroll-collapsed`；
  * - 外置底栏（ComposerFooterBar）绝对定位在 `.composer-anchor` 底部外侧 `top-full h-[20px]`，复用 `.composer-area` 既有 20px 底边距。
  */
+/**
+ * 汇总输入区附件提示行文案（LP-0114 / LP-0394 / LP-0485）：
+ * 当处于非统一暂存的不支持原图态且 useStagedImageAutoInline 已产出详细失败/降级原因时，
+ * 必须以详细降级说明覆盖 composerViewModel 的通用兜底提示。
+ */
+export function resolveEffectiveComposerAttachmentNote(params: {
+  readonly unsupportedFiles: boolean;
+  readonly adaptingStagedImages: boolean;
+  readonly unsupportedStagedImages: boolean;
+  readonly viewModelAttachmentNote: string;
+  readonly stagedDowngradeNote: string;
+}): string {
+  if (!params.unsupportedFiles && !params.adaptingStagedImages && params.unsupportedStagedImages && params.stagedDowngradeNote) {
+    return params.stagedDowngradeNote;
+  }
+  return params.viewModelAttachmentNote || params.stagedDowngradeNote;
+}
+
+export { resolvePromptComposerModelsLoading };
+
 export function PromptComposer(props: PromptComposerExtendedProps) {
   const {
     paneId,
@@ -461,8 +482,13 @@ export function PromptComposer(props: PromptComposerExtendedProps) {
   const viewState = usePromptComposerViewState(props, hasSubmittableContent);
   const { placeholder, projectNameById } = viewState;
   const paneCatalog = readModelCatalogForInstance(props.selectedInstanceId || null);
-  const modelsLoading = Boolean(paneCatalog?.promise);
   const modelLoadError = typeof paneCatalog?.error === "string" ? paneCatalog.error : "";
+  const modelsLoading = resolvePromptComposerModelsLoading({
+    modelsCount: props.models?.length ?? 0,
+    paneCatalog,
+    modelLoadError,
+    hasTarget: Boolean(props.selectedInstanceId || props.backend),
+  });
 
   const { effectiveFastSaving, effectivePermissionsSaving, quoteConflictReason, sendControls, handleSubmitCurrentPrompt } = usePromptComposerSubmitAction({
     props,
@@ -477,8 +503,10 @@ export function PromptComposer(props: PromptComposerExtendedProps) {
   const isAttachmentLocked = sendControls.attachmentsLocked;
   // 按 6072e9be6 恢复（LP-0474）：旧位置 assets/harness/features/composer/composer-editor-bindings.js:142-172，将提示回调接入粘贴与右键粘贴链路。
   const effectiveOnNotice = resolvePromptComposerNoticeHandler(props);
+  const effectiveDraftTargetKey = props.isSidePane ? (props.paneId ?? "side") : props.creating ? "$new" : (viewState.selectedThreadId ?? "");
   const handlers = usePromptComposerHandlers({
     paneId,
+    draftTargetKey: effectiveDraftTargetKey,
     backend,
     text,
     onTextChange,
@@ -647,7 +675,15 @@ export function PromptComposer(props: PromptComposerExtendedProps) {
         {/* 用户拍板（2026-12-08，方案 B）：图片/文件附件固定排在引用胶囊上方，提示行紧贴引用栏下方与正文上方。（LP-0120 按 6072e9be6 恢复） */}
         <ComposerAttachmentsBar {...surfaceProps.attachments} />
         <ComposerChipsBar {...surfaceProps.chips} />
-        <ComposerAttachmentNote note={viewState.viewModel.attachmentNoteText || stagedImageDowngradeNote || handlers.stagedImageDowngradeNote} />
+        <ComposerAttachmentNote
+          note={resolveEffectiveComposerAttachmentNote({
+            unsupportedFiles: viewState.viewModel.unsupportedFiles,
+            adaptingStagedImages: viewState.viewModel.adaptingStagedImages,
+            unsupportedStagedImages: viewState.viewModel.unsupportedStagedImages,
+            viewModelAttachmentNote: viewState.viewModel.attachmentNoteText,
+            stagedDowngradeNote: stagedImageDowngradeNote || handlers.stagedImageDowngradeNote,
+          })}
+        />
         <ComposerEditorSurface {...surfaceProps.editor} createPromptEditor={props.createPromptEditor} />
         <ComposerHiddenFileInput
           fileInputRef={fileInputRef}

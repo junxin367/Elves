@@ -75,6 +75,7 @@ export type {
 
 export interface UsePromptComposerHandlersOptions {
   readonly paneId?: string;
+  readonly draftTargetKey?: string;
   readonly backend: ConversationBackend;
   readonly text: string;
   readonly onTextChange: (nextText: string) => void;
@@ -413,6 +414,7 @@ export function createLocalPasteCoordinator(params: LocalPasteCoordinatorParams)
 export function usePromptComposerHandlers(options: UsePromptComposerHandlersOptions) {
   const {
     paneId,
+    draftTargetKey,
     backend,
     text,
     isDisabled,
@@ -478,6 +480,8 @@ export function usePromptComposerHandlers(options: UsePromptComposerHandlersOpti
     setIsReadingAttachmentsState(next);
   }, []);
 
+  // 按 6072e9be6 恢复（LP-0114 C2-0215 / LP-0394）：切换主会话或新建页时同步推进 attachmentVersionRef，拦截迟到的本机选择与在途暂存图转内联。
+  const effectiveTargetKey = draftTargetKey ?? paneId ?? "main";
   useEffect(() => {
     mountedRef.current = true;
     attachmentVersionRef.current += 1;
@@ -486,9 +490,10 @@ export function usePromptComposerHandlers(options: UsePromptComposerHandlersOpti
       mountedRef.current = false;
       attachmentVersionRef.current += 1;
     };
-  }, [paneId, setReading]);
+  }, [effectiveTargetKey, setReading]);
 
   const stagedImageDowngradeNote = useStagedImageAutoInline({
+    targetKey: effectiveTargetKey,
     attachments,
     unifiedStagedInputs,
     allowDesktopImages,

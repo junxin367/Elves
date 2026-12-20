@@ -341,6 +341,8 @@ export function createSettingsPageHarnessGlobals(navMod, overrides = {}) {
     PermissionsSection: Symbol.for("elves.test.PermissionsSection"),
     AndroidDiagnosticsSection: Symbol.for("elves.test.AndroidDiagnosticsSection"),
     AndroidNotificationsSection: Symbol.for("elves.test.AndroidNotificationsSection"),
+    getAndroidNotificationOpsCount: () => 0,
+    subscribeAndroidNotificationBusy: () => () => {},
     AppearanceSection: Symbol.for("elves.test.AppearanceSection"),
     HooksSection: Symbol.for("elves.test.HooksSection"),
     McpSection: Symbol.for("elves.test.McpSection"),

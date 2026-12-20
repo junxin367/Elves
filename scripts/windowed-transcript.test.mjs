@@ -5,6 +5,7 @@
 // 注：原基线中依赖已删除旧 Vanilla DOM 视图（conversation-pane.js / history-view.js / items.js / tool-output.js）的 25 个集成用例已记录于 temp/protocol-migration-report.md。
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { addDualMock, ensureProtocolTsHook } from "./fixtures/logic-parity-test-helpers.mjs";
@@ -1194,6 +1195,37 @@ test("LP-0619: 压缩进行中动态读取 compactionQueueSendReason，且 model
       completed: false,
     });
     assert.match(allowedPres.description, /可继续编辑并发送普通消息，消息会加入原生队列，在压缩完成后执行/);
+
+    // 3) 回归（LP-0618 / LP-0619）：projectTurnsToTranscript 透传 models 与 compactionQueueSendReason，
+    //    不依赖旧协议层全局 compactions Map 即可在不支持队列的压缩进行中气泡展示动态原因，并按目录映射模型 displayName 且保持非压缩事件 enableTooltip=false。
+    compactionProto.compactions.delete(threadId);
+    const dynamicProjected = viewProjectors.projectTurnsToTranscript(
+      [
+        {
+          id: "t-dyn-619",
+          status: "inProgress",
+          items: [
+            { id: "cmp-nq", type: "contextCompaction", status: "inProgress", completed: false, backend: "codex" },
+            { id: "mr-mapped", type: "modelRerouted", fromModel: "claude-sonnet-4-5", toModel: "claude-opus-4-1", source: "claude", remoteInlineEvent: true },
+          ],
+        },
+      ],
+      {
+        backend: "codex",
+        threadId: "th-no-proto-map",
+        models: [
+          { id: "claude-sonnet-4-5", displayName: "Sonnet 4.5" },
+          { id: "claude-opus-4-1", displayName: "Opus 4.1" },
+        ],
+        compactionQueueSendReason: "当前服务尚不支持压缩期间发送排队消息，可继续编辑草稿；请更新远程服务或等待压缩完成。",
+      },
+    );
+    const nqPres = viewProjectors.buildTranscriptEventPresentation(dynamicProjected.find(e => e.id === "cmp-nq")?.eventPayload);
+    assert.match(nqPres.description, /尚不支持压缩期间发送排队消息/, "不支持队列的压缩进行中气泡须透传动态不可排队原因");
+    assert.equal(nqPres.enableTooltip, true, "压缩事件保持启用详情气泡");
+    const mrMappedPres = viewProjectors.buildTranscriptEventPresentation(dynamicProjected.find(e => e.id === "mr-mapped")?.eventPayload);
+    assert.equal(mrMappedPres.label, "模型已从 Sonnet 4.5 重新路由到 Opus 4.1", "modelRerouted 须按 models 目录映射 displayName");
+    assert.equal(mrMappedPres.enableTooltip, false, "非压缩事件行必须保持 enableTooltip: false");
   } finally {
     compactionProto.compactions.delete(threadId);
     coreStateProto.setSession(prevSession);
@@ -1346,6 +1378,10 @@ test("LP-0635: 延迟输出补水 loading 与失败语义区分 isSessionStoreSy
   assert.equal(succeeded.hydrating, false);
   assert.equal(succeeded.buttonLabel, "加载完整输出");
   assert.equal(succeeded.errorText, "");
+
+  // 5) 回归（LP-0635）：WorkspaceRootApp 透传 onHydrateToolOutput 不得经吞掉返回 Promise 的 withThread 包装
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.doesNotMatch(rootSrc, /onHydrateToolOutput:\s*withThread\(/, "onHydrateToolOutput 必须返回补水 Promise，严禁经 void withThread 吞掉");
 });
 
 // 原旧用例：scripts/harness-ui-state/15-streaming-scheduler-worker.case.mjs:143-190 & 16-ws-binary-media-collapsed.case.mjs:1982-2000

@@ -3,7 +3,7 @@ import { type RefObject, useEffect, useMemo, useRef, useState } from "react";
 import { resolveClipboardImageCandidates } from "../../engines/markdown/mediaActions";
 import { useImageContextMenu } from "../media";
 import { ComposerHoverTooltip } from "./ComposerToolbarMenus";
-import { canInlineStagedImages, inlineStagedImages, resolveAttachmentTileSpec } from "./composerAttachments";
+import { type AttachmentFetchFn, canInlineStagedImages, inlineStagedImages, resolveAttachmentTileSpec } from "./composerAttachments";
 import type { ComposerAttachmentRef } from "./conversationCoreModel";
 import {
   type ExtendedComposerAttachmentRef,
@@ -29,8 +29,150 @@ export interface ComposerAttachmentsBarProps {
   readonly className?: string;
 }
 
-/** 按 6072e9be6 恢复（LP-0114 C2-0204 & LP-0394）：旧版无 unifiedStagedInputs 后端下，本机 Codex 暂存原图切至 Claude/AGY 时自动转内联并维护降级提示。 */
+export interface StagedImageAutoInlineSyncInput {
+  readonly targetKey: string;
+  readonly version: number;
+  readonly attachments: readonly ComposerAttachmentRef[];
+  readonly unifiedStagedInputs: boolean;
+  readonly allowDesktopImages: boolean;
+  readonly canReadDesktopImages: boolean;
+  readonly isDisabled: boolean;
+  readonly editingLocked: boolean;
+  readonly isReading?: boolean;
+}
+
+/**
+ * 暂存图自动转内联受控状态机（LP-0114 C2-0204 / LP-0394 / LP-0485 / LP-0503）：
+ * 同目标下仅因 setIsReading(true) 或回调引用更新引起重渲染时绝不中止在途 fetch；
+ * 仅在切换会话目标、版本号推进、实例恢复暂存能力、附件清空或组件卸载时中止在途请求。
+ */
+export function createStagedImageAutoInlineRunner(callbacks: {
+  readonly onNote: (note: string) => void;
+  readonly onReadingChange: (reading: boolean) => void;
+  readonly onRemoveAttachment?: (id: string) => void;
+  readonly onAddAttachments?: (next: readonly ComposerAttachmentRef[], notice?: string) => void;
+  readonly fetchImpl?: AttachmentFetchFn;
+}) {
+  let latestCallbacks = callbacks;
+  let activeController: AbortController | null = null;
+  let activeRunKey = "";
+  let attemptedKey = "";
+  let lastTargetKey = "";
+  let lastVersion = -1;
+  let lastNote = "";
+  let disposed = false;
+
+  const setNote = (next: string) => {
+    if (lastNote === next) return;
+    lastNote = next;
+    latestCallbacks.onNote(next);
+  };
+
+  const abortInFlight = (clearReading: boolean) => {
+    if (!activeController) return;
+    const ctrl = activeController;
+    activeController = null;
+    activeRunKey = "";
+    ctrl.abort();
+    if (clearReading) latestCallbacks.onReadingChange(false);
+  };
+
+  return {
+    updateCallbacks(next: typeof callbacks) {
+      latestCallbacks = next;
+    },
+    sync(input: StagedImageAutoInlineSyncInput) {
+      if (disposed) return;
+      const targetChanged = lastTargetKey !== "" && (lastTargetKey !== input.targetKey || lastVersion !== input.version);
+      if (targetChanged) {
+        abortInFlight(true);
+        attemptedKey = "";
+        setNote("");
+      }
+      lastTargetKey = input.targetKey;
+      lastVersion = input.version;
+
+      const hasStaged = input.attachments.some(a => a.kind === "staged-image");
+      if (!hasStaged || input.unifiedStagedInputs || input.allowDesktopImages) {
+        abortInFlight(true);
+        attemptedKey = "";
+        setNote("");
+        return;
+      }
+      const stagedIds = input.attachments
+        .filter(a => a.kind === "staged-image")
+        .map(a => a.id)
+        .join(",");
+      const sig = `${input.targetKey}:${input.version}:${stagedIds}`;
+      if (activeController && activeRunKey === sig) {
+        if (input.isDisabled || input.editingLocked || !input.canReadDesktopImages) {
+          abortInFlight(true);
+        }
+        return;
+      }
+      const shouldRun = canInlineStagedImages({
+        attachments: input.attachments,
+        unifiedStagedInputs: input.unifiedStagedInputs,
+        isDisabled: input.isDisabled,
+        isLocked: input.editingLocked,
+        isReading: Boolean(input.isReading || activeController),
+        canStageImages: input.unifiedStagedInputs || input.allowDesktopImages,
+        canReadDesktopImages: input.canReadDesktopImages,
+        attemptedForVersion: attemptedKey === sig,
+      });
+      if (!shouldRun) return;
+
+      abortInFlight(false);
+      attemptedKey = sig;
+      activeRunKey = sig;
+      const controller = new AbortController();
+      activeController = controller;
+      const snapshotAttachments = input.attachments;
+      const capturedTarget = input.targetKey;
+      const capturedVersion = input.version;
+      latestCallbacks.onReadingChange(true);
+      void inlineStagedImages(snapshotAttachments, {
+        signal: controller.signal,
+        fetchImpl: latestCallbacks.fetchImpl,
+        isCurrent: () =>
+          !disposed && activeController === controller && !controller.signal.aborted && lastTargetKey === capturedTarget && lastVersion === capturedVersion,
+      })
+        .then(res => {
+          if (disposed || activeController !== controller || res.aborted || lastTargetKey !== capturedTarget || lastVersion !== capturedVersion) {
+            return;
+          }
+          setNote(res.note);
+          if (res.changed && latestCallbacks.onRemoveAttachment && latestCallbacks.onAddAttachments) {
+            for (let i = 0; i < snapshotAttachments.length; i += 1) {
+              const prev = snapshotAttachments[i];
+              const next = res.nextAttachments[i];
+              if (prev && next && prev.kind === "staged-image" && next.kind === "image") {
+                latestCallbacks.onRemoveAttachment(prev.id);
+                latestCallbacks.onAddAttachments([next]);
+              }
+            }
+          }
+        })
+        .finally(() => {
+          if (activeController === controller) {
+            activeController = null;
+            activeRunKey = "";
+            if (!disposed && lastTargetKey === capturedTarget && lastVersion === capturedVersion) {
+              latestCallbacks.onReadingChange(false);
+            }
+          }
+        });
+    },
+    dispose() {
+      disposed = true;
+      abortInFlight(false);
+    },
+  };
+}
+
+/** 按 6072e9be6 恢复（LP-0114 C2-0204 & LP-0394 & LP-0485 & LP-0503）：旧版无 unifiedStagedInputs 后端下，本机 Codex 暂存原图切至 Claude/AGY 时自动转内联并维护降级提示。 */
 export function useStagedImageAutoInline(params: {
+  readonly targetKey: string;
   readonly attachments: readonly ComposerAttachmentRef[];
   readonly unifiedStagedInputs: boolean;
   readonly allowDesktopImages: boolean;
@@ -44,65 +186,47 @@ export function useStagedImageAutoInline(params: {
   readonly onAddAttachments?: (next: readonly ComposerAttachmentRef[], notice?: string) => void;
 }): string {
   const [downgradeNote, setDowngradeNote] = useState("");
-  const attemptedKeyRef = useRef("");
+  const runnerRef = useRef<ReturnType<typeof createStagedImageAutoInlineRunner> | null>(null);
+  if (!runnerRef.current) {
+    runnerRef.current = createStagedImageAutoInlineRunner({
+      onNote: setDowngradeNote,
+      onReadingChange: params.setIsReading,
+      onRemoveAttachment: params.onRemoveAttachment,
+      onAddAttachments: params.onAddAttachments,
+    });
+  }
+  runnerRef.current.updateCallbacks({
+    onNote: setDowngradeNote,
+    onReadingChange: params.setIsReading,
+    onRemoveAttachment: params.onRemoveAttachment,
+    onAddAttachments: params.onAddAttachments,
+  });
 
   useEffect(() => {
-    const hasStaged = params.attachments.some(a => a.kind === "staged-image");
-    if (!hasStaged || params.unifiedStagedInputs || params.allowDesktopImages) {
-      if (downgradeNote) setDowngradeNote("");
-      return;
-    }
-    const sig = `${params.versionRef.current}:${params.attachments.map(a => a.id).join(",")}`;
-    const shouldRun = canInlineStagedImages({
+    runnerRef.current?.sync({
+      targetKey: params.targetKey,
+      version: params.versionRef.current,
       attachments: params.attachments,
       unifiedStagedInputs: params.unifiedStagedInputs,
-      isLocked: params.editingLocked,
-      isReading: params.isReadingRef.current,
-      canStageImages: params.unifiedStagedInputs || params.allowDesktopImages,
+      allowDesktopImages: params.allowDesktopImages,
       canReadDesktopImages: params.canReadDesktopImages,
-      attemptedForVersion: attemptedKeyRef.current === sig,
+      isDisabled: params.isDisabled,
+      editingLocked: params.editingLocked,
+      isReading: params.isReadingRef.current,
     });
-    if (params.isDisabled || !shouldRun) return;
-    attemptedKeyRef.current = sig;
-    const version = params.versionRef.current;
-    const controller = new AbortController();
-    params.setIsReading(true);
-    void inlineStagedImages(params.attachments, {
-      signal: controller.signal,
-      isCurrent: () => params.versionRef.current === version && !controller.signal.aborted,
-    })
-      .then(res => {
-        if (res.aborted || params.versionRef.current !== version) return;
-        setDowngradeNote(res.note);
-        if (res.changed && params.onRemoveAttachment && params.onAddAttachments) {
-          for (let i = 0; i < params.attachments.length; i += 1) {
-            const prev = params.attachments[i];
-            const next = res.nextAttachments[i];
-            if (prev && next && prev.kind === "staged-image" && next.kind === "image") {
-              params.onRemoveAttachment(prev.id);
-              params.onAddAttachments([next]);
-            }
-          }
-        }
-      })
-      .finally(() => {
-        if (params.versionRef.current === version) params.setIsReading(false);
-      });
-    return () => controller.abort();
   }, [
-    downgradeNote,
     params.allowDesktopImages,
     params.attachments,
     params.canReadDesktopImages,
     params.editingLocked,
     params.isDisabled,
     params.isReadingRef,
-    params.onAddAttachments,
-    params.onRemoveAttachment,
-    params.setIsReading,
+    params.targetKey,
     params.unifiedStagedInputs,
     params.versionRef,
   ]);
+
+  useEffect(() => () => runnerRef.current?.dispose(), []);
 
   return downgradeNote;
 }

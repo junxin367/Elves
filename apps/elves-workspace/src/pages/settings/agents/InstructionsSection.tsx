@@ -26,6 +26,9 @@ export interface InstructionsSectionProps {
 // 用户要求只选择会话实例，编辑其用户级全局指令；实例身份同时隔离各环境的未保存草稿。
 // 用户要求正常读取后不显示“已读取”；检测、读取及撤销编辑恢复原文时显示基线默认说明文案（对齐 dialog.js:647）。
 const DEFAULT_DESCRIPTION = "保存至所选实例的用户级全局指令文件，重新加载后生效。";
+// 按 6072e9be6 恢复（LP-0719）：跨设置子页切走再返回时按 scope 记忆上次选中实例及已知实例指纹，确保暂不可用实例的草稿与禁选项不丢失。
+const lastSelectedInstructionByScope = new Map<string, string>();
+const lastKnownInstructionInstances = new Map<string, SettingsInstanceRecord>();
 
 interface ActiveInstructionRecord {
   instanceId: string;
@@ -64,7 +67,7 @@ function buildDisplayInstances(
   knownInstances: ReadonlyMap<string, SettingsInstanceRecord>,
 ): SettingsInstanceRecord[] {
   if (!selectedId || instances.some(item => item.id === selectedId)) return instances;
-  const prev = knownInstances.get(selectedId);
+  const prev = knownInstances.get(selectedId) ?? lastKnownInstructionInstances.get(selectedId);
   const unavailableItem: SettingsInstanceRecord = {
     ...(prev ?? {
       id: selectedId,
@@ -226,6 +229,7 @@ function useInstructionsLifecycleEffects(params: {
     setEntering: (v: boolean) => void;
     setInstances: (list: SettingsInstanceRecord[]) => void;
     setSelectedId: (id: string) => void;
+    setEditorValue: (v: string) => void;
     setNeedsRead: (v: boolean) => void;
     setStatusMessage: (msg: string) => void;
   };
@@ -248,25 +252,33 @@ function useInstructionsLifecycleEffects(params: {
         const envRes = await adapters.instance.readEnvironments(false);
         if (cancelled || !refs.mountedRef.current || runtimeBridge.platform.authorizationScope() !== scope) return;
         const sorted = sortInstancesForSettings(envRes.instances);
-        for (const item of sorted) refs.knownInstancesRef.current.set(item.id, item);
+        for (const item of sorted) {
+          refs.knownInstancesRef.current.set(item.id, item);
+          lastKnownInstructionInstances.set(item.id, item);
+        }
         setters.setInstances(sorted);
         refs.instancesRef.current = sorted;
 
-        const cur = refs.selectedIdRef.current;
+        const cur = refs.selectedIdRef.current || (scope ? lastSelectedInstructionByScope.get(scope) || "" : "");
         const curFingerprint = resolveFingerprint(cur, sorted);
         // 用户要求按实际实例身份控制（含不同 WSL 用户的 Claude/Codex）；保留用户选中的实例，
         // 不把失败或迟到结果套用到另一个 WSL 用户；离线但持有加载记录或未保存草稿时保留原选中项禁选态以防草稿串台。（LP-0719 按 6072e9be6 恢复）
+        const curDraft = cur ? getInstructionDraft(scope, cur, curFingerprint) : null;
         const keepOld = Boolean(
-          cur && (isAvailable(cur, sorted) || refs.currentRef.current?.instanceId === cur || hasInstructionDraft(scope, cur, curFingerprint)),
+          cur &&
+            (isAvailable(cur, sorted) || refs.currentRef.current?.instanceId === cur || Boolean(curDraft) || hasInstructionDraft(scope, cur, curFingerprint)),
         );
         const validPref = preferredInstanceId && isAvailable(preferredInstanceId, sorted);
         const fallback = sorted.find(item => item.installed && !item.error)?.id ?? "";
         const nextId = (keepOld ? cur : "") || (validPref ? preferredInstanceId! : "") || fallback;
         setters.setSelectedId(nextId);
         refs.selectedIdRef.current = nextId;
+        if (scope && nextId) lastSelectedInstructionByScope.set(scope, nextId);
         const activeRecord = refs.currentRef.current;
-        if (nextId && activeRecord?.instanceId === nextId && !isAvailable(nextId, sorted)) {
+        const nextDraft = nextId ? getInstructionDraft(scope, nextId, resolveFingerprint(nextId, sorted)) : null;
+        if (nextId && !isAvailable(nextId, sorted) && (activeRecord?.instanceId === nextId || Boolean(nextDraft))) {
           // 按 6072e9be6 恢复（LP-0719）：旧位置 features/settings/remote-settings.js:131
+          if (nextDraft) setters.setEditorValue(nextDraft.content);
           setters.setNeedsRead(true);
           setters.setStatusMessage("所选实例暂不可用，草稿已保留。");
           return;
@@ -312,7 +324,8 @@ function useInstructionsLifecycleEffects(params: {
 function useInstructionsController(runtimeBridge: SettingsRuntimeBridge, adapters: WorkspaceSettingsAdapters, active: boolean, preferredInstanceId?: string) {
   const scope = runtimeBridge.platform.authorizationScope();
   const [instances, setInstances] = useState<SettingsInstanceRecord[]>([]);
-  const [selectedId, setSelectedId] = useState<string>(preferredInstanceId || "");
+  // 按 6072e9be6 恢复（LP-0719）：优先恢复本页按 scope 记忆的实例，避免被旧 preferredInstanceId 覆盖而丢弃暂不可用实例与草稿。
+  const [selectedId, setSelectedId] = useState<string>(() => (scope ? lastSelectedInstructionByScope.get(scope) || "" : "") || preferredInstanceId || "");
   const [current, setCurrent] = useState<ActiveInstructionRecord | null>(null);
   const [editorValue, setEditorValue] = useState<string>("");
   const [reading, setReading] = useState<boolean>(false);
@@ -325,7 +338,7 @@ function useInstructionsController(runtimeBridge: SettingsRuntimeBridge, adapter
   const mountedRef = useRef(true);
   const selectedIdRef = useRef(selectedId);
   const instancesRef = useRef(instances);
-  const knownInstancesRef = useRef<Map<string, SettingsInstanceRecord>>(new Map());
+  const knownInstancesRef = useRef<Map<string, SettingsInstanceRecord>>(new Map(lastKnownInstructionInstances));
   const currentRef = useRef(current);
   const editorValueRef = useRef(editorValue);
   const savingRef = useRef(saving);
@@ -357,7 +370,7 @@ function useInstructionsController(runtimeBridge: SettingsRuntimeBridge, adapter
 
   const resolveFingerprint = useCallback((id: string, list: readonly SettingsInstanceRecord[] = instancesRef.current) => {
     if (!id) return "";
-    const found = list.find(item => item.id === id) ?? knownInstancesRef.current.get(id);
+    const found = list.find(item => item.id === id) ?? knownInstancesRef.current.get(id) ?? lastKnownInstructionInstances.get(id);
     if (found) return buildInstanceFingerprint(found);
     if (currentRef.current?.instanceId === id) return currentRef.current.fingerprint;
     return "";
@@ -411,7 +424,9 @@ function useInstructionsController(runtimeBridge: SettingsRuntimeBridge, adapter
       if (!isAvailable(id, list)) {
         setNeedsRead(true);
         setReading(false);
-        if (currentRef.current?.instanceId === id) {
+        const savedDraft = getInstructionDraft(scope, id, fingerprint);
+        if (currentRef.current?.instanceId === id || savedDraft) {
+          if (savedDraft) setEditorValue(savedDraft.content);
           setStatusMessage("所选实例暂不可用，草稿已保留。");
           return;
         }
@@ -468,7 +483,7 @@ function useInstructionsController(runtimeBridge: SettingsRuntimeBridge, adapter
     () => ({ mountedRef, selectedIdRef, instancesRef, knownInstancesRef, currentRef, editorValueRef, savingRef, readingRef, refreshPendingRef }),
     [],
   );
-  const lifecycleSetters = useMemo(() => ({ setEntering, setInstances, setSelectedId, setNeedsRead, setStatusMessage }), []);
+  const lifecycleSetters = useMemo(() => ({ setEntering, setInstances, setSelectedId, setEditorValue, setNeedsRead, setStatusMessage }), []);
   useInstructionsLifecycleEffects({
     runtimeBridge,
     adapters,
@@ -622,6 +637,7 @@ export function InstructionsSection({ runtimeBridge, adapters, active = true, pr
           ariaLabel="自定义指令的会话实例"
           disabled={ctrl.saving}
           onValueChange={nextId => {
+            if (ctrl.scope && nextId) lastSelectedInstructionByScope.set(ctrl.scope, nextId);
             ctrl.setSelectedId(nextId);
             void ctrl.readForInstance(nextId);
           }}

@@ -469,8 +469,18 @@ export function getAndroidAppInfo() {
   return pending;
 }
 
+let inFlightAndroidNotificationSettingsRead = null;
+
+// 按 6072e9be6 恢复（LP-0434）：在途 notification-settings-get 共享单飞 Promise，避免冷启动同步与进入通知事件页并发发出重复读请求。
 export function getAndroidNotificationSettings() {
-  return requestAndroidNotificationBridge("notification-settings-get");
+  if (inFlightAndroidNotificationSettingsRead) return inFlightAndroidNotificationSettingsRead;
+  const pending = Promise.resolve(requestAndroidNotificationBridge("notification-settings-get")).finally(() => {
+    if (inFlightAndroidNotificationSettingsRead === pending) {
+      inFlightAndroidNotificationSettingsRead = null;
+    }
+  });
+  inFlightAndroidNotificationSettingsRead = pending;
+  return pending;
 }
 
 function parseHexRgb(hex) {

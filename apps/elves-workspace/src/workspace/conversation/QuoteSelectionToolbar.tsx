@@ -545,11 +545,41 @@ export function MessageQuotesBar({
   containerRole = "message-quotes-list",
   pillRole = "message-quote-card",
 }: MessageQuotesBarProps) {
+  const barRef = useRef<HTMLDivElement | null>(null);
+  const latestClickCtxRef = useRef({ quotes, onJumpToQuoteSource, fallbackLocate });
+  latestClickCtxRef.current = { quotes, onJumpToQuoteSource, fallbackLocate };
+
+  // 按 6072e9be6 恢复（LP-0656）：旧位置 assets/harness/features/quotes/render.js:653-656；
+  // 在原生 DOM 节点监听 click 并同步 stopPropagation()，防止 React 18 根委派晚于 bar.parentElement 原生冒泡监听触发。
+  useEffect(() => {
+    const bar = barRef.current;
+    if (!bar) return;
+    const onNativeClick = (event: MouseEvent) => {
+      const target = event.target instanceof Element ? event.target.closest<HTMLButtonElement>("button[data-quote-index]") : null;
+      if (!target || !bar.contains(target)) return;
+      const idx = Number(target.dataset.quoteIndex);
+      const { quotes: list, onJumpToQuoteSource: onJump, fallbackLocate: fallback } = latestClickCtxRef.current;
+      const quote = Number.isInteger(idx) && idx >= 0 ? list[idx] : undefined;
+      if (!quote) return;
+      void handleMessageQuotePillClick(
+        {
+          stopPropagation: () => event.stopPropagation(),
+          currentTarget: target,
+        },
+        quote,
+        { onJumpToQuoteSource: onJump, fallbackLocate: fallback },
+      );
+    };
+    bar.addEventListener("click", onNativeClick);
+    return () => bar.removeEventListener("click", onNativeClick);
+  }, []);
+
   if (quotes.length === 0) return null;
   const isSingle = quotes.length === 1;
 
   return (
     <div
+      ref={barRef}
       data-role={containerRole}
       data-quote-count={quotes.length}
       data-no-quote="true"
@@ -559,7 +589,7 @@ export function MessageQuotesBar({
         className,
       )}
     >
-      {quotes.map(quote => {
+      {quotes.map((quote, index) => {
         const displayText = quoteDisplayLabel(quote);
         const quotePath = quote.sourcePath || (quote as { readonly path?: string }).path || "";
         const hasPath = Boolean(quotePath);
@@ -579,14 +609,12 @@ export function MessageQuotesBar({
             key={quote.id}
             type="button"
             data-role={pillRole}
+            data-quote-index={index}
             data-kind={quote.kind || "message"}
             data-quote-kind={quote.kind}
             data-quote-role={quote.role || undefined}
             aria-label={ariaLabel}
             title={hoverTitle}
-            onClick={event => {
-              void handleMessageQuotePillClick(event, quote, { onJumpToQuoteSource, fallbackLocate });
-            }}
             className={buttonClass}
           >
             {/* 对齐 6072e9be6 conversation.css:1686：已发送静态引用胶囊图标固定 14px。 */}

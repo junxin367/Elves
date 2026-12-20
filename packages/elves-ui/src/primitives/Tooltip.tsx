@@ -51,7 +51,8 @@ export interface TooltipProviderProps {
   timeout?: number;
 }
 
-export function TooltipProvider({ children, delay = HOVER_POPUP_DELAY_MS, closeDelay = 0, timeout = 400 }: TooltipProviderProps) {
+// 按 6072e9be6 恢复（LP-0833）：默认 timeout = 0，避免在输入区相邻按钮间移动时跳过 300ms 悬停延迟提前闪现。
+export function TooltipProvider({ children, delay = HOVER_POPUP_DELAY_MS, closeDelay = 0, timeout = 0 }: TooltipProviderProps) {
   return (
     <BaseTooltip.Provider delay={normalizeTooltipDelay(delay)} closeDelay={closeDelay} timeout={timeout}>
       {children}
@@ -73,6 +74,8 @@ export interface TooltipProps {
   triggerMode?: TooltipTriggerMode;
   /** hover 模式下是否允许点击固定当前提示层（如会话事件行压缩/切换模型等，支持点击固定与再次点击/Esc 收起） */
   pinOnClick?: boolean;
+  /** 按 6072e9be6 恢复（LP-0834）：固定富文本说明提示在 document scroll / window resize / window blur 时无条件关闭（默认 false 保护 LP-0210 事件行固定提示）。 */
+  dismissOnViewportChange?: boolean;
   /** 是否允许移入浮层阅读、选择和复制文本（开启时默认保留 150ms 跨越 6px 间隙延迟） */
   interactive?: boolean;
   /** 悬停触发延迟（毫秒），强制 >= 300ms（DESIGN.md 第 57 条） */
@@ -301,7 +304,13 @@ function ClickPinnedTooltip({
  * 按 6072e9be6 恢复（LP-0210）：旧位置 assets/harness/ui/tooltip.js:42-69,225-228,324-386；
  * 管理 pinOnClick 固定提示的外部点击、Esc 拦截传播、滚动/视口可见性检查与隐藏/卸载关闭，不因 window.blur 关闭。
  */
-function usePinnedTooltipLifecycle(pinned: boolean, pinId: string, triggerRef: { readonly current: HTMLElement | null }, onDismiss: () => void) {
+function usePinnedTooltipLifecycle(
+  pinned: boolean,
+  pinId: string,
+  triggerRef: { readonly current: HTMLElement | null },
+  onDismiss: () => void,
+  dismissOnViewportChange = false,
+) {
   const onDismissRef = useRef(onDismiss);
   onDismissRef.current = onDismiss;
   useEffect(() => {
@@ -327,7 +336,15 @@ function usePinnedTooltipLifecycle(pinned: boolean, pinId: string, triggerRef: {
     const onScroll = (event: Event) => {
       const target = event.target as HTMLElement | null;
       if (target?.closest?.(`[data-tooltip-pin-id="${pinId}"]`)) return;
-      checkPinnedVisibility();
+      if (dismissOnViewportChange) dismiss();
+      else checkPinnedVisibility();
+    };
+    const onResize = () => {
+      if (dismissOnViewportChange) dismiss();
+      else checkPinnedVisibility();
+    };
+    const onWindowBlur = () => {
+      if (dismissOnViewportChange) dismiss();
     };
     const observer =
       typeof MutationObserver === "function"
@@ -339,19 +356,21 @@ function usePinnedTooltipLifecycle(pinned: boolean, pinId: string, triggerRef: {
     document.addEventListener("keydown", onKeyDown, true);
     document.addEventListener("pointerdown", onPointerDown, true);
     document.addEventListener("scroll", onScroll, true);
-    window.addEventListener("resize", checkPinnedVisibility);
-    window.visualViewport?.addEventListener("resize", checkPinnedVisibility);
-    window.visualViewport?.addEventListener("scroll", checkPinnedVisibility);
+    window.addEventListener("resize", onResize);
+    window.visualViewport?.addEventListener("resize", onResize);
+    window.visualViewport?.addEventListener("scroll", onResize);
+    if (dismissOnViewportChange) window.addEventListener("blur", onWindowBlur);
     return () => {
       observer?.disconnect();
       document.removeEventListener("keydown", onKeyDown, true);
       document.removeEventListener("pointerdown", onPointerDown, true);
       document.removeEventListener("scroll", onScroll, true);
-      window.removeEventListener("resize", checkPinnedVisibility);
-      window.visualViewport?.removeEventListener("resize", checkPinnedVisibility);
-      window.visualViewport?.removeEventListener("scroll", checkPinnedVisibility);
+      window.removeEventListener("resize", onResize);
+      window.visualViewport?.removeEventListener("resize", onResize);
+      window.visualViewport?.removeEventListener("scroll", onResize);
+      if (dismissOnViewportChange) window.removeEventListener("blur", onWindowBlur);
     };
-  }, [pinId, pinned, triggerRef]);
+  }, [dismissOnViewportChange, pinId, pinned, triggerRef]);
 }
 
 /*
@@ -364,6 +383,7 @@ export function Tooltip({
   children,
   triggerMode = "hover",
   pinOnClick = false,
+  dismissOnViewportChange = false,
   interactive = false,
   delay = HOVER_POPUP_DELAY_MS,
   closeDelay,
@@ -434,7 +454,7 @@ export function Tooltip({
     return () => window.removeEventListener("blur", onWindowBlur);
   }, [hoverOpen, open, pinned]);
 
-  usePinnedTooltipLifecycle(pinned, pinId, triggerRef, dismissPinnedState);
+  usePinnedTooltipLifecycle(pinned, pinId, triggerRef, dismissPinnedState, dismissOnViewportChange);
 
   useEffect(() => {
     if (!pinned) return;

@@ -33,6 +33,7 @@ export interface LocateQuotePaneLike {
   readonly isVisible?: () => boolean;
   readonly hasActivityForItem?: (messageId: string) => boolean;
   readonly revealActivityItem?: (messageId: string, existingEl?: LocateQuoteDomElement | null) => boolean;
+  readonly scrollToItem?: (messageId: string) => boolean | Promise<boolean>;
   readonly onBeforeLocateScroll?: (info: { readonly targetEl: LocateQuoteDomElement; readonly container: LocateQuoteDomElement }) => void;
 }
 
@@ -254,12 +255,18 @@ function findCollapsedActivityDetailsForItem(container: HTMLElement, itemId: str
   return matched;
 }
 
-function buildDomLocatePane(paneEl: HTMLElement, controller: ScrollAnchorController | null, hostOverride?: HTMLElement | null): LocateQuotePaneLike {
+function buildDomLocatePane(
+  paneEl: HTMLElement,
+  controller: ScrollAnchorController | null,
+  hostOverride?: HTMLElement | null,
+  scrollToItem?: ((messageId: string) => boolean) | null,
+): LocateQuotePaneLike {
   const container = hostOverride ?? paneEl;
   return {
     threadId: paneEl.dataset.threadId || null,
     isVisible: () => isDomElementVisible(paneEl),
     container: container as unknown as LocateQuoteDomElement,
+    scrollToItem: scrollToItem ?? undefined,
     // 按 6072e9be6 恢复（LP-0653）：支持折叠态活动组与命令组内命令引用自动展开定位并高亮 quote-locate-pulse。
     hasActivityForItem: itemId => findCollapsedActivityDetailsForItem(container, itemId).length > 0,
     revealActivityItem: itemId => {
@@ -285,6 +292,7 @@ export function locateQuoteFromConversationPane(
   ctx: {
     readonly hostEl: HTMLElement | null;
     readonly controller: ScrollAnchorController | null;
+    readonly scrollToItem?: ((messageId: string) => boolean) | null;
     readonly openChange?: LocateQuoteTargetOptions["openChange"];
     readonly openFile?: (path: string, line?: number | null) => void;
     readonly onNotice?: (message: string, isError?: boolean) => void;
@@ -292,7 +300,7 @@ export function locateQuoteFromConversationPane(
 ): Promise<boolean> {
   const paneEl = ctx.hostEl?.closest<HTMLElement>('[data-role="conversation-pane"]') ?? null;
   const allPaneEls = typeof document !== "undefined" ? [...document.querySelectorAll<HTMLElement>('[data-role="conversation-pane"]')] : [];
-  const currentPaneLike = paneEl ? buildDomLocatePane(paneEl, ctx.controller, ctx.hostEl) : null;
+  const currentPaneLike = paneEl ? buildDomLocatePane(paneEl, ctx.controller, ctx.hostEl, ctx.scrollToItem) : null;
   const mainPaneEl = allPaneEls.find(el => el.dataset.paneKind === "main") ?? null;
   const mainPaneLike = mainPaneEl ? (mainPaneEl === paneEl ? currentPaneLike : buildDomLocatePane(mainPaneEl, null)) : null;
   return locateQuoteTarget(quote, {
@@ -386,6 +394,17 @@ export async function locateQuoteTarget(quote: LocateQuoteTargetInput | null | u
       if (!container) continue;
       let targetEl = quote.sourceMessageId ? findMessageElementById(container, quote.sourceMessageId) : null;
       const hasCollapsedMatch = Boolean(!targetEl && quote.sourceMessageId && targetPane.hasActivityForItem?.(quote.sourceMessageId));
+      // 按 6072e9be6 恢复（LP-0656）：目标消息位于虚拟滚动窗口外时，先通过 scrollToItem 将其滚入视口等待挂载再定位。
+      let scrolledVirtual = false;
+      if (!targetEl && !hasCollapsedMatch && quote.sourceMessageId && typeof targetPane.scrollToItem === "function") {
+        scrolledVirtual = Boolean(await targetPane.scrollToItem(quote.sourceMessageId));
+        if (scrolledVirtual) {
+          if (typeof requestAnimationFrame === "function") {
+            await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+          }
+          targetEl = findMessageElementById(container, quote.sourceMessageId);
+        }
+      }
       if (!targetEl && !hasCollapsedMatch) continue;
 
       // 若命中的来源面板处于隐藏态右侧标签页，必须先尝试激活并严格核验 visible === true；

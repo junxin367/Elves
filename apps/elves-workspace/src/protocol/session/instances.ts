@@ -205,9 +205,13 @@ export function creationLocationText(instanceId: any = creationInstanceId, insta
   // 按 v0.1.3 基线还原（UIP-0039 / UIP-0104）：兼容 React sessionStore 实例目录（wslDistribution）与协议层目录（distribution / environmentId），
   // 与 WorkspaceRootApp 顶栏副标题及 startNewChat、setCreationBackend 保持同步联动。
   const id = typeof instanceId === "string" ? instanceId : "";
-  const catalog = Array.isArray(instances) ? instances : availableSessionInstances();
+  // 按 6072e9be6 恢复（LP-0155 C2-1297）：实例目录为空数组时回退 availableSessionInstances() 及 session.claudeWslDistribution，保持项目下拉长名换行不变。
+  const catalog = Array.isArray(instances) && instances.length > 0 ? instances : availableSessionInstances();
   const instance = id ? catalog.find((item: any) => item?.id === id) : null;
-  const rawDistribution = typeof instance?.distribution === "string" && instance.distribution.trim() ? instance.distribution : instance?.wslDistribution;
+  const rawDistribution =
+    (typeof instance?.distribution === "string" && instance.distribution.trim()) ||
+    (typeof instance?.wslDistribution === "string" && instance.wslDistribution.trim()) ||
+    (id.startsWith("claude:wsl:") && typeof session?.claudeWslDistribution === "string" ? session.claudeWslDistribution.trim() : "");
   const distribution = typeof rawDistribution === "string" ? rawDistribution.trim() : "";
   const isWsl = Boolean(distribution) || (typeof instance?.environmentId === "string" && instance.environmentId.startsWith("wsl:")) || id.includes(":wsl:");
   if (!isWsl) return "在本机创建会话";

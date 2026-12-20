@@ -1144,6 +1144,11 @@ export function enhanceMessageSkillReferences(
   return cleanups;
 }
 
+/** 读取最新的 Markdown 交互回调对象，避免 HtmlBlockView 因父组件重渲染触发 DOM 增强 effect teardown（LP-0622 / LP-0623）。 */
+export function resolveLatestMarkdownCallbacks<T extends { readonly latestRef?: { readonly current: T | null } }>(callbacks: T): T {
+  return callbacks.latestRef?.current ?? callbacks;
+}
+
 const HtmlBlockView = memo(function HtmlBlockView({
   block,
   callbacks,
@@ -1152,12 +1157,16 @@ const HtmlBlockView = memo(function HtmlBlockView({
   readonly callbacks: MarkdownInteractionCallbacks;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const latestCallbacksRef = useRef<MarkdownInteractionCallbacks>(callbacks);
+  latestCallbacksRef.current = callbacks;
 
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
     let disposed = false;
-    const bindOptions = createLocalFileBindOptions(callbacks);
+    const getLatestCallbacks = () => resolveLatestMarkdownCallbacks(latestCallbacksRef.current);
+    const initialCallbacks = getLatestCallbacks();
+    const bindOptions = createLocalFileBindOptions(initialCallbacks);
     bindLocalFileReferences(el, bindOptions);
 
     const cleanups: Array<() => void> = [
@@ -1165,21 +1174,36 @@ const HtmlBlockView = memo(function HtmlBlockView({
         disposed = true;
       },
     ];
-    // 按 6072e9be6 恢复（LP-0623）：依次增强正文 Skill 标签、行内文件提及与行内短引用芯片。
-    const skillOpener = callbacks.onOpenSkillFile ?? (callbacks.onOpenFileLink ? (path: string) => callbacks.onOpenFileLink?.(path) : undefined);
+    // 按 6072e9be6 恢复（LP-0623）：依次增强正文 Skill 标签、行内文件提及与行内短引用芯片；
+    // 点击/提示回调动态读取 getLatestCallbacks()，确保父组件重渲染更新 callbacks 时不卸载已替换的 .message-skill 监听。
+    const hasSkillOpener = Boolean(initialCallbacks.onOpenSkillFile || initialCallbacks.onOpenFileLink);
+    const skillOpener = hasSkillOpener
+      ? (path: string) => {
+          const cb = getLatestCallbacks();
+          if (cb.onOpenSkillFile) return cb.onOpenSkillFile(path);
+          cb.onOpenFileLink?.(path);
+        }
+      : undefined;
+    const dynamicNotice = (message: string, isError?: boolean) => {
+      const cb = getLatestCallbacks();
+      if (cb.onNotice) cb.onNotice(message, isError);
+      else protocolNotice(message, isError);
+    };
+    const dynamicQuoteActivator = initialCallbacks.onActivateInlineQuote
+      ? (quote: InlineQuoteInputLike) => getLatestCallbacks().onActivateInlineQuote?.(quote)
+      : undefined;
     cleanups.push(...enhanceMessageSkillReferences(el, skillOpener));
-    cleanups.push(...enhanceMessageFileMentions(el, callbacks.onNotice));
-    cleanups.push(...enhanceMessageInlineQuotes(el, callbacks.inlineQuotes, callbacks.onActivateInlineQuote));
+    cleanups.push(...enhanceMessageFileMentions(el, dynamicNotice));
+    cleanups.push(...enhanceMessageInlineQuotes(el, initialCallbacks.inlineQuotes, dynamicQuoteActivator));
     // 按 6072e9be6 恢复（LP-0303 / LP-0610）：对已挂载 DOM 中的待确认隐式文件引用节点执行同步缓存直定与异步双桶批量补探，并在定态后补增强 @path 文件提及。
-    resolveImplicitFileRefsInElement(el, callbacks, bindOptions, () => disposed, {
+    resolveImplicitFileRefsInElement(el, initialCallbacks, bindOptions, () => disposed, {
       onSettled: () => {
-        if (!disposed) cleanups.push(...enhanceMessageFileMentions(el, callbacks.onNotice));
+        if (!disposed) cleanups.push(...enhanceMessageFileMentions(el, dynamicNotice));
       },
     });
 
     // 按 6072e9be6 恢复（LP-0389 / LP-0622）：旧位置 assets/harness/attachments.js:861-919 & features/messages/media.js:159-238
     // 正文图片经 loadAttachmentThumbnail / startImageRecovery 先试多线路缩略图再回退原图，全部失败才进入重试占位。
-    const currentMediaReadVersion = callbacks.mediaReadVersion ?? 0;
     for (const rawImg of el.querySelectorAll<HTMLImageElement>("img.message-image")) {
       const img = rawImg as ImageWithRecovery;
       const imageLink = img.closest("a.message-image-link");
@@ -1211,7 +1235,7 @@ const HtmlBlockView = memo(function HtmlBlockView({
         retryBtn.textContent = "重试图片";
         retryBtn.title = `图片不可用：${img.alt || "附件"}，点击重新加载`;
         retryBtn.setAttribute("aria-label", `重新加载图片：${img.alt || "附件"}`);
-        retryBtn.dataset.mediaReadVersion = String(currentMediaReadVersion);
+        retryBtn.dataset.mediaReadVersion = String(getLatestCallbacks().mediaReadVersion ?? 0);
         const reloadIntoLink = (nextSource: string) => {
           if (!retryBtn.isConnected) return;
           retryBtn.replaceWith(link);
@@ -1225,10 +1249,9 @@ const HtmlBlockView = memo(function HtmlBlockView({
           reloadIntoLink(img.originalImageSource || candidateSource);
         retryBtn.onclick = async () => {
           if (!retryBtn.isConnected || retryBtn.disabled) return;
-          const capturedOwner = callbacks.latestRef?.current?.retryOwnerKey ?? callbacks.retryOwnerKey ?? "";
-          const isCurrentOwner = () =>
-            !disposed && retryBtn.isConnected && (callbacks.latestRef?.current?.retryOwnerKey ?? callbacks.retryOwnerKey ?? "") === capturedOwner;
-          const retryFn = callbacks.latestRef?.current?.onRetryMedia ?? callbacks.onRetryMedia;
+          const capturedOwner = getLatestCallbacks().retryOwnerKey ?? "";
+          const isCurrentOwner = () => !disposed && retryBtn.isConnected && (getLatestCallbacks().retryOwnerKey ?? "") === capturedOwner;
+          const retryFn = getLatestCallbacks().onRetryMedia;
           const source = img.originalImageSource || candidateSource;
           if (!retryFn) {
             reloadIntoLink(source);
@@ -1261,14 +1284,6 @@ const HtmlBlockView = memo(function HtmlBlockView({
         img.removeEventListener("load", onLoad);
         img.removeEventListener("error", onError);
       });
-    }
-    if (currentMediaReadVersion > 0) {
-      for (const retryBtn of el.querySelectorAll<HTMLButtonElement>("button.image-load-retry")) {
-        const failedVer = Number(retryBtn.dataset.mediaReadVersion || "0");
-        if (currentMediaReadVersion > failedVer) {
-          (retryBtn as HTMLButtonElement & { __elvesRetryReload?: () => void }).__elvesRetryReload?.();
-        }
-      }
     }
 
     // 对齐 V-04 & 6072e9be6:attachments.js:842-862（bindMessageVideos）：
@@ -1317,7 +1332,7 @@ const HtmlBlockView = memo(function HtmlBlockView({
         event.stopPropagation();
         const path = unresolvedMention.dataset.fileMentionPath || "";
         const displayPath = unresolvedMention.dataset.fileMentionDir === "true" && path ? `${path}/` : path;
-        (callbacks.onNotice ?? protocolNotice)(`文件当前不存在于工作区：${displayPath}`);
+        (getLatestCallbacks().onNotice ?? protocolNotice)(`文件当前不存在于工作区：${displayPath}`);
         return;
       }
 
@@ -1330,7 +1345,7 @@ const HtmlBlockView = memo(function HtmlBlockView({
         const title = videoButton.querySelector(".message-video-name")?.textContent?.trim() || "视频";
         event.preventDefault();
         event.stopPropagation();
-        callbacks.openVideoPreview({ src: source, poster: poster && !poster.hidden ? posterUrl : undefined, title });
+        getLatestCallbacks().openVideoPreview({ src: source, poster: poster && !poster.hidden ? posterUrl : undefined, title });
         return;
       }
 
@@ -1341,7 +1356,7 @@ const HtmlBlockView = memo(function HtmlBlockView({
       const preview = resolveImagePreviewTarget(img, "image");
       if (!preview) return;
       event.preventDefault();
-      callbacks.openMediaPreview({ ...preview, trigger: imageLink });
+      getLatestCallbacks().openMediaPreview({ ...preview, trigger: imageLink });
     };
 
     const handleContextMenu = (event: MouseEvent) => {
@@ -1351,11 +1366,12 @@ const HtmlBlockView = memo(function HtmlBlockView({
       if (img) {
         // 按 6072e9be6 恢复（LP-0814）：旧位置 assets/harness/ui/media-menu.js:7-32
         // 正文图片统一复用 useImageContextMenu，统一键盘触发聚焦/回焦与多通道原图复制。
-        callbacks.openImageContextMenu(event, () => img, imageLink ?? img);
+        getLatestCallbacks().openImageContextMenu(event, () => img, imageLink ?? img);
         return;
       }
 
-      if (callbacks.onLocalFileContextMenu) {
+      const onLocalFileContextMenu = getLatestCallbacks().onLocalFileContextMenu;
+      if (onLocalFileContextMenu) {
         const fileAnchor = targetEl?.closest<HTMLAnchorElement>("a.local-file-reference, a.message-file-reference");
         if (fileAnchor) {
           const path = fileAnchor.getAttribute("data-file-path") || fileAnchor.dataset.filePath || "";
@@ -1364,7 +1380,7 @@ const HtmlBlockView = memo(function HtmlBlockView({
             const parsedLine = /^\d+$/.test(rawLine) ? Number(rawLine) : null;
             event.preventDefault();
             event.stopPropagation();
-            callbacks.onLocalFileContextMenu(event, { path, line: parsedLine, element: fileAnchor });
+            onLocalFileContextMenu(event, { path, line: parsedLine, element: fileAnchor });
           }
         }
       }
@@ -1377,7 +1393,38 @@ const HtmlBlockView = memo(function HtmlBlockView({
       el.removeEventListener("contextmenu", handleContextMenu);
       for (const cleanup of cleanups) cleanup();
     };
-  }, [block.html, callbacks]);
+  }, [block.html]);
+
+  // 独立监听 mediaReadVersion 推进以自动重载失败图片占位，避免重渲染 teardown 已替换的 DOM 监听。（LP-0622 / LP-0623）
+  useEffect(() => {
+    const el = containerRef.current;
+    const currentMediaReadVersion = callbacks.mediaReadVersion ?? 0;
+    if (!el || currentMediaReadVersion <= 0) return;
+    for (const retryBtn of el.querySelectorAll<HTMLButtonElement>("button.image-load-retry")) {
+      const failedVer = Number(retryBtn.dataset.mediaReadVersion || "0");
+      if (currentMediaReadVersion > failedVer) {
+        (retryBtn as HTMLButtonElement & { __elvesRetryReload?: () => void }).__elvesRetryReload?.();
+      }
+    }
+  }, [block.html, callbacks.mediaReadVersion]);
+
+  // 隐式文件引用 owner 就绪后补探未定态节点（不卸载已有 .message-skill / .image-load-retry 监听）。
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || !callbacks.implicitFileRefOwnerKey) return;
+    if (!el.querySelector(".pending-file-reference, [data-pending-file-path]")) return;
+    let cancelled = false;
+    const currentCb = resolveLatestMarkdownCallbacks(latestCallbacksRef.current);
+    const bindOptions = createLocalFileBindOptions(currentCb);
+    resolveImplicitFileRefsInElement(el, currentCb, bindOptions, () => cancelled, {
+      onSettled: () => {
+        if (!cancelled) enhanceMessageFileMentions(el, resolveLatestMarkdownCallbacks(latestCallbacksRef.current).onNotice);
+      },
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [block.html, callbacks.implicitFileRefOwnerKey]);
 
   // 仅允许来自 markdownRenderer.ts DOMPurify 净化后的块级 HTML
   return <div ref={containerRef} className="md-block" dangerouslySetInnerHTML={{ __html: block.html }} />;

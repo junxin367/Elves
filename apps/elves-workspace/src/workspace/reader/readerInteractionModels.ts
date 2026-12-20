@@ -445,10 +445,11 @@ export function focusWorkspaceReaderToggle(doc?: Document | null): boolean {
   const candidates = Array.from(targetDoc.querySelectorAll<HTMLElement>("button.workspace-reader-toggle"));
   const isUsable = (el: HTMLElement) => !el.hidden && !el.closest("[hidden],[inert]");
   const isPinned = (el: HTMLElement) => el.getAttribute?.("data-slot") === "workspace-reader-toggle-pinned";
-  // 按 6072e9be6 恢复（LP-0789）：优先聚焦常驻主会话顶栏显隐开关，跳过过渡期临时 pinned 按钮，防止 165ms 退场结束卸载 pinned 按钮导致焦点跌回 BODY。
+  // 按 6072e9be6 恢复（LP-0789 / LP-0772）：优先聚焦常驻主会话顶栏显隐开关，其次聚焦面板内常驻显隐开关，
+  // 跳过过渡期临时 pinned 按钮，防止 165ms 退场结束卸载 pinned 按钮导致焦点跌回 BODY。
   const outsidePermanent = candidates.find(el => !el.closest(".workspace-reader") && !isPinned(el) && isUsable(el));
-  const outsideVisible = outsidePermanent ?? candidates.find(el => !el.closest(".workspace-reader") && isUsable(el));
-  const chosen = outsideVisible ?? candidates.find(el => !isPinned(el) && isUsable(el)) ?? candidates.find(isUsable) ?? candidates[0] ?? null;
+  const anyPermanent = outsidePermanent ?? candidates.find(el => !isPinned(el) && isUsable(el));
+  const chosen = anyPermanent ?? candidates.find(el => !el.closest(".workspace-reader") && isUsable(el)) ?? candidates.find(isUsable) ?? candidates[0] ?? null;
   if (!chosen || typeof chosen.focus !== "function") return false;
   chosen.focus({ preventScroll: true });
   return true;

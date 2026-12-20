@@ -5,7 +5,7 @@ import { ConversationNamingSection } from "./agents/ConversationNamingSection";
 import { InstructionsSection } from "./agents/InstructionsSection";
 import { PermissionsSection } from "./agents/PermissionsSection";
 import { AndroidDiagnosticsSection } from "./android/AndroidDiagnosticsSection";
-import { AndroidNotificationsSection } from "./android/AndroidNotificationsSection";
+import { AndroidNotificationsSection, getAndroidNotificationOpsCount, subscribeAndroidNotificationBusy } from "./android/AndroidNotificationsSection";
 import { AppearanceSection } from "./appearance/AppearanceSection";
 import { HooksSection } from "./extensions/HooksSection";
 import { McpSection } from "./extensions/McpSection";
@@ -314,6 +314,12 @@ export function SettingsPage({
   const [selectedInstanceId, setSelectedInstanceId] = useState<string>(() => readRememberedSettingsInstance(bridge.platform.authorizationScope()));
   const [apiSubpageHeader, setApiSubpageHeader] = useState<InstanceApiSubpageHeaderInfo | null>(null);
   const [focusSendShortcutToken, setFocusSendShortcutToken] = useState<number>(0);
+  // 按 6072e9be6 恢复（LP-0434）：Android 通知页存在在途操作时禁用左侧通知入口并拦截重入。
+  const [notificationsBusy, setNotificationsBusy] = useState<boolean>(() => getAndroidNotificationOpsCount() > 0);
+  useEffect(() => {
+    setNotificationsBusy(getAndroidNotificationOpsCount() > 0);
+    return subscribeAndroidNotificationBusy(() => setNotificationsBusy(getAndroidNotificationOpsCount() > 0));
+  }, []);
 
   const rootRef = useRef<HTMLDivElement | null>(null);
   const contentScrollRef = useRef<HTMLDivElement | null>(null);
@@ -395,6 +401,7 @@ export function SettingsPage({
   const handleSelectPage = useCallback(
     (pageId: SettingsPageId) => {
       const normalized = normalizeSettingsPageId(pageId, currentPage);
+      if (normalized === "notifications" && getAndroidNotificationOpsCount() > 0) return;
       if (normalized === currentPage && !apiSubpageHeader) return;
       void guardApiSubpageLeave(() => commitPageChange(normalized));
     },
@@ -533,6 +540,7 @@ export function SettingsPage({
           fromLogin={fromLogin}
           showBackAction={fromLogin || Boolean(effectiveOnBack)}
           mobileOverlay={mobileOverlay}
+          notificationsBusy={notificationsBusy}
           onSelectPage={handleSelectPage}
           onPreloadPage={preloadPageOnIntent}
           onRequestBack={requestBack}

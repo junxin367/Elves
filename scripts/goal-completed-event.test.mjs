@@ -634,6 +634,8 @@ test("[LP-0728] 侧栏搜索栏 Esc 无条件关闭（含清除按钮焦点）�
   assert.doesNotMatch(searchBlock, /query\.length === 0/, "Esc 关闭侧栏搜索不得限制为仅空内容");
   assert.match(src, /用户要求会话搜索有内容时始终显示右侧清除按钮/, "必须保留 C3-0250 需求注释");
   assert.match(src, /resolveInstanceFilterTriggerKeyAction/, "实例筛选触发按钮必须绑定 ArrowDown/ArrowUp 键盘处理");
+  assert.equal(typeof sidebarCtrlMod.INSTANCE_FILTER_MENU_ITEM_SELECTOR, "string", "LP-0728：sidebarController 须导出 INSTANCE_FILTER_MENU_ITEM_SELECTOR");
+  assert.match(sidebarCtrlMod.INSTANCE_FILTER_MENU_ITEM_SELECTOR, /menuitemcheckbox/, "LP-0728：实例筛选弹窗聚焦选择器必须匹配 role=menuitemcheckbox 菜单项");
 });
 
 /* ---------- LP-0206（侧栏视图共享设置分支）：旧用例 06-sidebar-prompt-queue-receipts.case.mjs:782-826 ---------- */

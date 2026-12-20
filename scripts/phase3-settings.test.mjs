@@ -6211,3 +6211,73 @@ test("LP-0701：Antigravity 退出登录（含退出期间切换其他实例）�
     globalThis.document = origDocument;
   }
 });
+
+test("[LP-0434] Android 通知操作在途时禁用左侧通知导航入口并拦截切走重入并发读取", () => {
+  const notifSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/android/AndroidNotificationsSection.tsx"), "utf8");
+  const navSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/shared/SettingsNavSidebar.tsx"), "utf8");
+  assert.match(notifSrc, /subscribeAndroidNotificationBusy|getAndroidNotificationOpsCount/, "LP-0434：通知页须暴露模块级在途操作计数与订阅");
+  assert.match(navSrc, /notificationsBusy/, "LP-0434：SettingsNavSidebar 须在通知操作在途时禁用通知导航项");
+});
+
+test("[LP-0435] 通知未知错误统一回退「请稍后重试。」不透传原 message，推送摘要覆盖陈旧错误态", () => {
+  const notifSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/android/AndroidNotificationsSection.tsx"), "utf8");
+  const fnIdx = notifSrc.indexOf("function formatNotificationError");
+  const fnBlock = notifSrc.slice(fnIdx, fnIdx + 420);
+  assert.doesNotMatch(fnBlock, /error\.message/, "LP-0435：未知错误不得透传原始 error.message");
+  const subIdx = notifSrc.indexOf("bridge.platform.androidNotifications.subscribe");
+  assert.match(notifSrc.slice(subIdx, subIdx + 360), /setFeedback\(\{\s*text:\s*""/, "LP-0435：收到原生推送摘要须清空陈旧错误反馈");
+});
+
+test("[LP-0665] 「显示此实例」开关 aria-label 有当前实例时包含实例名", () => {
+  const rowSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/instances/InstanceIdentityRow.tsx"), "utf8");
+  assert.match(rowSrc, /显示此实例：\$\{/, "LP-0665：显示此实例开关 aria-label 须拼接当前实例名");
+});
+
+test("[LP-0686] ConversationNamingSection 底栏按钮补传空闲与忙碌态 aria-label", () => {
+  const namingSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/agents/ConversationNamingSection.tsx"), "utf8");
+  assert.match(namingSrc, /reloadAriaLabel="重新读取会话命名设置"/);
+  assert.match(namingSrc, /reloadBusyAriaLabel="正在重新读取"/);
+  assert.match(namingSrc, /saveAriaLabel="保存会话命名设置"/);
+  assert.match(namingSrc, /saveBusyAriaLabel="正在保存会话命名设置"/);
+});
+
+test("[LP-0711] InstanceSelectField 不可用占位选项描述须包含「暂不可用」", () => {
+  const fieldSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/shared/InstanceSelectField.tsx"), "utf8");
+  assert.match(fieldSrc, /description:\s*"当前实例暂不可用"/, "LP-0711：不可用占位项须含「暂不可用」描述");
+});
+
+test("[LP-0719] InstructionsSection 切页重进后保留含草稿的不可用原实例并恢复草稿与提示", () => {
+  const instrSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/agents/InstructionsSection.tsx"), "utf8");
+  assert.match(instrSrc, /lastSelectedInstructionByScope/, "LP-0719：InstructionsSection 须按 scope 记忆选中实例防止切页重进丢失原实例与草稿");
+});
+
+test("[LP-0809] SettingsPromptDialog 校验文案、常态空状态行与 saving 态「正在保存…」对齐旧版", () => {
+  const dlgSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/shared/SettingsPromptDialog.tsx"), "utf8");
+  assert.match(dlgSrc, /请输入 1～\$\{displaySnapshot\.maxLength\} 个字符，不包含控制字符。/);
+  assert.match(dlgSrc, /正在保存…/);
+  assert.doesNotMatch(dlgSrc, /支持多行纯文本，保存后立即写入/);
+});
+
+test("[LP-0725] normalizeSkillsMatrixResponse 收到 HTTP 200 { ok: false } 时抛错并包含「读取统一 Skills 配置失败」", async () => {
+  const mod = await importWorkspaceModule("apps/elves-workspace/src/pages/settings/adapter/extensionAdapter.ts");
+  assert.throws(
+    () => mod.normalizeSkillsMatrixResponse({ ok: false }),
+    /读取统一 Skills 配置失败/,
+    "LP-0725：HTTP 200 返回 ok:false 必须抛错进入错误态而非空实例态",
+  );
+  assert.throws(() => mod.normalizeSkillsMatrixResponse({ ok: false, error: "磁盘不可读" }), /读取统一 Skills 配置失败|磁盘不可读/);
+});
+
+test("[LP-0833] TooltipProvider 默认 timeout=0 防止相邻按钮跳过 300ms 延迟，且 Tooltip.tsx 保持稳定 ref 与 Hook 顺序", () => {
+  const tipSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Tooltip.tsx"), "utf8");
+  assert.match(tipSrc, /timeout\s*=\s*0/, "LP-0833：TooltipProvider 默认 timeout 须为 0 以防相邻按钮跳过 300ms 延迟");
+  assert.match(tipSrc, /assignTooltipTriggerRef\s*=\s*useCallback/, "红线保护：必须保留 useCallback 稳定 trigger ref");
+});
+
+test("[LP-0834] 富文本固定说明在 scroll/resize/blur 无条件关闭且编辑 Skill 按钮 Tooltip 延迟 >= 350ms", () => {
+  const tipSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Tooltip.tsx"), "utf8");
+  const matrixSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/extensions/ExtensionMatrixShell.tsx"), "utf8");
+  assert.match(tipSrc, /dismissOnViewportChange\?:\s*boolean/, "LP-0834：TooltipProps 须支持 dismissOnViewportChange 控制富文本固定提示在视口变化/失焦时关闭");
+  assert.match(matrixSrc, /pinOnClick\s+dismissOnViewportChange/, "LP-0834：ExtensionMatrixShell 富文本说明须开启 dismissOnViewportChange");
+  assert.match(matrixSrc, /<Tooltip\s+delay=\{350\}\s+content=\{tip\}>/, "LP-0834：编辑 Skill 按钮 Tooltip 须显式设置 delay={350}");
+});

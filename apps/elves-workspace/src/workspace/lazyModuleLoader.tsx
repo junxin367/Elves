@@ -164,6 +164,17 @@ export function createDeferredModuleLoaderRegistry(options: DeferredModuleRegist
       } catch (error) {
         // 仅在真正触碰 import() 且失败时递增 retry 计数，同时清除已标可达缓存以防陈旧。（LP-0408 按 6072e9be6 恢复）
         for (const depPath of preloadDeps) reachableDepPaths.delete(depPath);
+        // 按 6072e9be6 恢复（LP-0409）：动态 chunk 未显式传 preloadDeps 时，对同源失败模块 URL 补做一次 fetch 预检分类（断网 / HTTP 状态 / 非 JS MIME）。
+        if (preloadDeps.length === 0) {
+          const rawMsg = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+          const urlMatch = rawMsg.match(/https?:\/\/[^\s'"]+/i);
+          const loc = resolveLocation();
+          const failedUrl = urlMatch?.[0] ?? "";
+          if (failedUrl && loc && isSameOriginUrl(failedUrl, loc)) {
+            reachableDepPaths.delete(failedUrl);
+            await ensureDepsReachable([failedUrl]);
+          }
+        }
         moduleRetryCounts.set(cacheKey, retryCount + 1);
         throw error;
       }

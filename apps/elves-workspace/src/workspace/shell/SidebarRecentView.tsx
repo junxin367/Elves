@@ -214,6 +214,7 @@ export function SidebarRecentView({
           status={status}
           badges={badges}
           disabled={rowMenuDisabled}
+          hideMenuButton={readOnly}
           hideMenuOnTouch={showRowMenuAlways}
           menuOpen={isMenuOpen}
           onOpenMenu={openMenuAt}

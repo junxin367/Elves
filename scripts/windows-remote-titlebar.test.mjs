@@ -112,6 +112,13 @@ test("会话窗口页面标题同步顶部会话标题，重命名、切换和�
   const rootAppSrc = await readFile(new URL("../apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx", import.meta.url), "utf8");
   assert.match(rootAppSrc, /resolveSessionWindowDocumentTitle\(/);
   assert.match(rootAppSrc, /document\.title\s*=\s*resolveSessionWindowDocumentTitle\(/);
+  // 回归（LP-0685）：独立会话窗口必须监听 #thread-title 动态文本变化同步 document.title
+  const projectorsMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/workspaceViewProjectors.ts");
+  assert.equal(
+    typeof projectorsMod.installSessionWindowTitleObserver,
+    "function",
+    "LP-0685：workspaceViewProjectors 必须导出 installSessionWindowTitleObserver",
+  );
 
   let mountedDeps = null;
   const nativeSetTimeout = globalThis.setTimeout;

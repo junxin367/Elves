@@ -898,7 +898,8 @@ export function applyThreadSettingsUpdate(thread?: any, params?: any): any {
   if (params.nativeCapabilities && typeof params.nativeCapabilities === "object") {
     const isMainThread: any = next.viewKind !== "side" && next.viewKind !== "subagent" && next.serviceSide !== true;
     const isEphemeralSide = next.ephemeral === true;
-    const hasNativeId: any = typeof next.nativeId === "string" && next.nativeId !== "";
+    const hasNativeId: any =
+      typeof next.nativeId === "string" ? next.nativeId !== "" : next.capabilities?.forkThread === true || next.capabilities?.fork === true;
     next.nativeCapabilities = {
       ...(next.nativeCapabilities || {}),
       ...params.nativeCapabilities,

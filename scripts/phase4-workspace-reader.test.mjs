@@ -1845,8 +1845,12 @@ test("UIP-0308：图片预览加载态 .file-image-viewport 互斥隐藏不与 f
       if (!(i in refs)) refs[i] = { current: initial };
       return refs[i];
     },
-    useCallback(fn) {
-      return fn;
+    useCallback(fn, deps) {
+      const i = memoIdx++;
+      const prev = memos[i];
+      const changed = !prev || !deps || prev.deps.length !== deps.length || deps.some((d, k) => !Object.is(d, prev.deps[k]));
+      if (changed) memos[i] = { deps: deps ? [...deps] : [], value: fn };
+      return memos[i].value;
     },
     useEffect(fn, deps) {
       const i = effectIdx++;
@@ -3400,8 +3404,12 @@ async function createTsxHarness(fileName, exportNames, extraScope = {}) {
       if (!(i in refs)) refs[i] = { current: initial };
       return refs[i];
     },
-    useCallback(fn) {
-      return fn;
+    useCallback(fn, deps) {
+      const i = memoIdx++;
+      const prev = memos[i];
+      const changed = !prev || !deps || prev.deps.length !== deps.length || deps.some((d, k) => !Object.is(d, prev.deps[k]));
+      if (changed) memos[i] = { deps: deps ? [...deps] : [], value: fn };
+      return memos[i].value;
     },
     useMemo(fn, deps) {
       const i = memoIdx++;
@@ -4956,16 +4964,25 @@ test("[LP-0677] 顶栏 Open in 主按钮文案、菜单加载失败提示、启�
       emptyH.unmount();
     }
 
-    // 2) 打开下拉菜单加载失败时，必须提供「重新加载应用列表」并弹出 toast「无法读取工作区应用」
+    // 2) 打开下拉菜单加载失败时，必须清空旧列表、提供「重新加载应用列表」并弹出 toast「无法读取工作区应用」
     fetchMode = "fail";
     const popMenu = h.find(tree, n => n.type === "PopoverMenu");
     assert.ok(popMenu, "必须渲染 PopoverMenu");
     popMenu.props.onOpenChange(true);
     await new Promise(r => setImmediate(r));
+    tree = h.render("WorkspaceOpenInControl", { state: baseState() });
+    const failItems = h.find(tree, n => n.type === "PopoverMenu")?.props?.items ?? [];
+    assert.equal(
+      failItems.some(item => item.id === "open-in-retry" && item.label === "重新加载应用列表"),
+      true,
+      `LP-0677：加载失败后下拉菜单必须提供「重新加载应用列表」，实际=${JSON.stringify(failItems.map(i => i.label))}`,
+    );
     assert.ok(notices.includes("无法读取工作区应用"), `下拉菜单加载失败必须 toast「无法读取工作区应用」，实际=${JSON.stringify(notices)}`);
 
-    // 3) 点击首选主按钮（非 CLI 目标 vscode）时也必须先强制刷新再启动，且启动期间禁用 primary/arrow 防连点
+    // 3) 点击「重新加载应用列表」恢复后，点击首选主按钮（非 CLI 目标 vscode）也必须先强制刷新再启动，且启动期间禁用 primary/arrow 防连点
     fetchMode = "initial";
+    await failItems.find(item => item.id === "open-in-retry").onSelect();
+    await new Promise(r => setImmediate(r));
     notices.length = 0;
     fetchCalls.length = 0;
     resolveSlowOpen = "hold";
@@ -4986,7 +5003,7 @@ test("[LP-0677] 顶栏 Open in 主按钮文案、菜单加载失败提示、启�
     resolveSlowOpen();
     await primaryClickPromise;
 
-    // 4) 菜单选中项在强刷后已消失须提示「该应用已不可用，请重新选择打开方式。」且不得启动
+    // 4) 菜单选中项在强刷后已消失须提示「该应用已不可用，请重新选择打开方式。」且不得启动（期间父级新 state 重渲染不得中止强刷）
     fetchMode = "initial";
     tree = h.render("WorkspaceOpenInControl", { state: baseState() });
     h.find(tree, n => n.type === "PopoverMenu").props.onOpenChange(true);
@@ -4997,7 +5014,10 @@ test("[LP-0677] 顶栏 Open in 主按钮文案、菜单加载失败提示、启�
     fetchMode = "only-explorer";
     notices.length = 0;
     openCalls.length = 0;
-    await vscodeMenuItem.onSelect();
+    const selectPromise = vscodeMenuItem.onSelect();
+    tree = h.render("WorkspaceOpenInControl", { state: baseState() });
+    h.flushEffects();
+    await selectPromise;
     assert.ok(
       notices.includes("该应用已不可用，请重新选择打开方式。"),
       `选中项消失时必须提示「该应用已不可用，请重新选择打开方式。」，实际=${JSON.stringify(notices)}`,
@@ -7138,4 +7158,108 @@ test("[LP-0021/0024/0027/0029/0135/0339/0340/0682/0683/0794/0800] Wave4 G4-C 侧
     hadSnapshotRef: { current: true },
   });
   assert.ok(offCached.statusNotes.some(n => n.includes("连接已断开，当前显示上次记录")));
+});
+
+test("[LP-0150] 切主会话 B 时立即中止主会话 A 在途 relatedThreads 请求，切回 A 重新发起拉取", async () => {
+  const store150 = createReaderStore({ storage: null });
+  const calls = [];
+  const ctrl150 = createReaderController({
+    readerStore: store150,
+    transport: {
+      request: (_path, opts) => {
+        const tid = opts?.body?.threadId;
+        const entry = { tid, aborted: false };
+        calls.push(entry);
+        return new Promise((resolve, reject) => {
+          opts?.signal?.addEventListener("abort", () => {
+            entry.aborted = true;
+            reject(new DOMException("aborted", "AbortError"));
+          });
+          if (tid === "t-b") resolve({ ok: true, threadId: "t-b", subagents: [], sideThreads: [], subagentsComplete: true, sideThreadsComplete: true });
+        });
+      },
+    },
+  });
+  const pA1 = ctrl150.refreshRelatedSnapshot("t-a", { scopeKey: "thread:t-a" });
+  await ctrl150.refreshRelatedSnapshot("t-b", { scopeKey: "thread:t-b" });
+  await pA1.catch(() => null);
+  assert.equal(calls[0].aborted, true, "LP-0150：切到主会话 B 必须立即中止主会话 A 的在途 relatedThreads");
+  const pA2 = ctrl150.refreshRelatedSnapshot("t-a", { scopeKey: "thread:t-a" });
+  assert.equal(calls.filter(c => c.tid === "t-a").length, 2, "LP-0150：切回主会话 A 必须重新发起 relatedThreads");
+  ctrl150.dispose();
+  await pA2.catch(() => null);
+});
+
+test("[LP-0726] 手机端关联会话返回父主会话失败时向上抛错并保留关联视图供顶栏弹出错误 Toast", () => {
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  const fnIdx = rootSrc.indexOf("const handleReturnToParentSession");
+  assert.ok(
+    fnIdx > 0 && rootSrc.slice(fnIdx, fnIdx + 2600).includes("throwOnLoadError: true"),
+    "LP-0726：返回父主会话须启用 throwOnLoadError 向 WorkspaceApp 抛错弹 Toast",
+  );
+  assert.match(rootSrc, /if\s*\(params\.throwOnLoadError\s*===\s*true\)\s*throw\s+err/, "LP-0726：runGuardedSessionSwitch 开启 throwOnLoadError 时须重新抛错");
+});
+
+test("[LP-0772] 展开已有侧边会话聚焦宿主自身 contenteditable 且空面板打开 launcher 后聚焦常驻显隐开关而非临时 pinned 按钮", async () => {
+  const appSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceApp.tsx"), "utf8");
+  assert.equal(
+    appSrc.includes('\'[data-role="prosemirror-host"][contenteditable="true"]\''),
+    true,
+    "LP-0772：focusActiveSideTabComposer 须匹配宿主自身 contenteditable=true",
+  );
+  assert.match(appSrc, /const scheduleToggleFocus\s*=\s*\(\)/, "LP-0772：空面板打开 launcher 后须经下一帧补聚焦开关按钮");
+  const { focusWorkspaceReaderToggle } = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/readerInteractionModels.ts");
+  let focused = "";
+  const makeBtn = (id, { pinned = false, inReader = false, hidden = false } = {}) => ({
+    hidden,
+    closest: sel => (sel === ".workspace-reader" ? (inReader ? {} : null) : null),
+    getAttribute: name => (name === "data-slot" && pinned ? "workspace-reader-toggle-pinned" : null),
+    focus: () => {
+      focused = id;
+    },
+  });
+  const ok = focusWorkspaceReaderToggle({
+    querySelectorAll: () => [
+      makeBtn("outside-hidden", { hidden: true }),
+      makeBtn("outside-pinned", { pinned: true }),
+      makeBtn("reader-permanent", { inReader: true }),
+    ],
+  });
+  assert.equal(ok, true);
+  assert.equal(focused, "reader-permanent", "LP-0772：空面板打开过渡期须优先聚焦面板内常驻开关，严禁聚焦即将卸载的 pinned 按钮");
+});
+
+test("[LP-0781] Diff 有缓存遇 500 保留缓存并标「正在显示上次缓存：」，遇任意 409 冲突均 350ms 自动刷新变更列表", async () => {
+  const store781 = createReaderStore({ storage: null });
+  let phase = "ok";
+  let listCalls = 0;
+  const ctrl781 = createReaderController({
+    readerStore: store781,
+    changesConflictRefreshDelayMs: 5,
+    transport: {
+      request: async apiPath => {
+        if (apiPath === "/api/workspace/changes") {
+          listCalls += 1;
+          return { ok: true, root: "E:\\code\\junes\\test", files: [{ path: "a.txt", section: "unstaged", status: "M" }] };
+        }
+        if (phase === "ok") return { ok: true, root: "E:\\code\\junes\\test", path: "a.txt", section: "unstaged", kind: "text", revision: "r1", diff: "+x" };
+        if (phase === "500") throw Object.assign(new Error("boom500"), { status: 500 });
+        throw Object.assign(new Error("自定义冲突提示"), { status: 409 });
+      },
+    },
+  });
+  store781.getState().openTab({ kind: "changes", title: "变更" }, "thread:t781");
+  const opened = store781.getState().openTab({ kind: "diff", title: "a.txt", path: "a.txt", diffSection: "unstaged" }, "thread:t781");
+  const tabId = typeof opened === "string" ? opened : opened.tab.id;
+  await ctrl781.loadDiff({ scopeKey: "thread:t781", threadId: "t781" }, tabId, { path: "a.txt", section: "unstaged" });
+  phase = "500";
+  await ctrl781.loadDiff({ scopeKey: "thread:t781", threadId: "t781" }, tabId, { path: "a.txt", section: "unstaged" }, { fresh: true });
+  const after500 = store781.getState().sessions["thread:t781"].tabs.find(t => t.id === tabId);
+  assert.match(after500.errorMessage || "", /正在显示上次缓存：/);
+  assert.ok(after500.diffData, "500 时须保留旧 diffData");
+  phase = "409";
+  await ctrl781.loadDiff({ scopeKey: "thread:t781", threadId: "t781" }, tabId, { path: "a.txt", section: "unstaged" }, { fresh: true });
+  await new Promise(r => setTimeout(r, 30));
+  assert.ok(listCalls >= 1, "LP-0781：409 冲突后须自动刷新变更列表");
+  ctrl781.dispose();
 });

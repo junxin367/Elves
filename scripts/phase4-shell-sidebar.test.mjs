@@ -2696,7 +2696,7 @@ test("UIP-0282~0289 / UIP-0318~0320 / UIP-0323 富文本 Tooltip 与会话菜单
   assert.doesNotMatch(richContentSlice, /leading-\[1\.35\]/, "RichTooltipContent 标题须继承外层 1.45 行高以确保 85.2px 总高（UIP-0282）");
   assert.match(
     matrixSource,
-    /<Tooltip\s+delay=\{350\}\s+pinOnClick\s+content=\{<RichTooltipContent\s+title=\{config\.infoTipTitle\}/,
+    /<Tooltip\s+delay=\{350\}\s+pinOnClick(?:\s+dismissOnViewportChange)?\s+content=\{<RichTooltipContent\s+title=\{config\.infoTipTitle\}/,
     "MCP/Skills 页头同步规则说明须开启 pinOnClick 以支持手机点按打开（UIP-0282 手机连带）",
   );
 
@@ -4456,6 +4456,38 @@ test("LP-0741：优先事项按钮方向键展开、离线/未就绪菜单禁用
   );
   const sidebarSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/WorkspaceSidebar.tsx"), "utf8");
   assert.match(sidebarSrc, /ariaLabel:\s*desc\.accessibleLabel/, "优先事项菜单项须透传 accessibleLabel 至 PopoverMenuItem.ariaLabel");
+
+  // 5) LP-0741：共享设置未就绪时 setViewMode 禁止发 POST /api/settings/shared，且权威同步的 mode 须落盘供同 scope 重载恢复
+  let postCount741 = 0;
+  const store741 = createSidebarStore();
+  store741.getState().setScope("dev-741-unready");
+  const ctrl741 = sidebarControllerMod.createSidebarController({
+    sidebarStore: store741,
+    transport: {
+      getDeviceId: () => "dev-741-unready",
+      getScope: () => "dev-741-unready",
+      getReadOnly: () => false,
+      getConnected: () => true,
+      request: async (_p, opts) => {
+        if (opts?.method === "POST") postCount741 += 1;
+        return { ok: true, snapshot: { epoch: "e1", revision: 1, settings: { sidebar: { mode: "list" } } } };
+      },
+      action: async () => ({ ok: true }),
+      readReceipt: async () => ({ state: "completed", result: { ok: true } }),
+    },
+  });
+  await ctrl741.setViewMode("recent");
+  assert.equal(postCount741, 0, "LP-0741：sharedPreferencesReady=false 时 setViewMode 严禁发 POST /api/settings/shared");
+  assert.equal(store741.getState().sharedPreferencesReady, false, "LP-0741：未就绪切视图后 sharedPreferencesReady 须保持 false");
+  ctrl741.dispose();
+  store741.getState().dispose();
+});
+
+test("[LP-0182] 设备级 readOnly=true 时侧栏会话行与项目行 DOM 不渲染行菜单按钮", () => {
+  const badgesSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/SidebarRowBadges.tsx"), "utf8");
+  const sidebarSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/WorkspaceSidebar.tsx"), "utf8");
+  assert.match(badgesSrc, /hideMenuButton/, "LP-0182：SidebarThreadActionSlot 须支持 hideMenuButton 不渲染按钮 DOM");
+  assert.match(sidebarSrc, /!readOnly\s*\?\s*\(\s*<button[\s\S]{0,120}data-row-menu-button="true"/, "LP-0182：项目行设备级 readOnly 时须不渲染行菜单按钮");
 });
 
 const sidebarTreeMod = await importWorkspaceModule("apps/elves-workspace/src/engines/virtual/sidebarTree.ts");
@@ -7490,6 +7522,15 @@ test("[LP-0197] 最近会话优先事项分组右键菜单在删除上方提供�
   assert.equal(remotePriority.find(o => o.id === "delete").separatorBefore, true);
   assert.equal(remoteRemove.disabled, true);
   assert.equal(remoteRemove.accessibleLabel, "移出分组：仅空闲且已读的会话可移出分组");
+  // LP-0197：ContextMenu 必须透传 item.ariaLabel 至 aria-label，WorkspaceSidebar 须向 ContextMenu 传 ariaLabel: desc.accessibleLabel
+  const ctxMenuSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/components/ContextMenu.tsx"), "utf8");
+  assert.match(ctxMenuSrc, /aria-label=\{item\.ariaLabel\}/, "LP-0197：ContextMenu 菜单项必须渲染 aria-label={item.ariaLabel}");
+  const wsSidebarSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/WorkspaceSidebar.tsx"), "utf8");
+  assert.match(
+    wsSidebarSrc,
+    /title:\s*desc\.accessibleLabel,\s*\n\s*ariaLabel:\s*desc\.accessibleLabel,/,
+    "LP-0197：侧栏右键菜单须同时透传 title 与 ariaLabel",
+  );
 
   const deletingPriority = buildThreadContextMenuItems({
     thread: { id: "t-1" },

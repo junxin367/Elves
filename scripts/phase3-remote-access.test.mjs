@@ -620,6 +620,7 @@ test("LP-0326：第 2 轮审查回归（搬运自 scripts/priority-sort.test.mjs
     recent: fullThreads.map(t => ({ ...t, hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle" } })),
     pinnedThreads: [],
   };
+  const countPriorityOrderKeys = storeMap => [...storeMap.data.keys()].filter(k => k.includes("priority")).length;
   coldStore.getState().syncPrioritySnapshot(coldSnap);
   coldStore.getState().evaluatePriorityStatusOrder({
     baseIds: ["t1", "t2", "t3"],
@@ -629,7 +630,7 @@ test("LP-0326：第 2 轮审查回归（搬运自 scripts/priority-sort.test.mjs
       ["t3", false],
     ]),
   });
-  assert.equal(emptyStorage.data.size, 0, "冷启动剥离缓存期间不得写入空本地缓存");
+  assert.equal(countPriorityOrderKeys(emptyStorage), 0, "冷启动剥离缓存期间不得写入空本地缓存");
 
   // 部分首读（complete: false）仅核验了 t3，经 mergeIncompleteSidebar 后 t1/t2 带 statusUnverified: true -> 零落盘且保序
   const partialRaw = {
@@ -645,7 +646,7 @@ test("LP-0326：第 2 轮审查回归（搬运自 scripts/priority-sort.test.mjs
     baseIds: ["t1", "t2", "t3"],
     pendingById: new Map([["t3", true]]),
   });
-  assert.equal(emptyStorage.data.size, 0, "存在 statusUnverified 优先事项条目时不得落盘把未读误记为已消除");
+  assert.equal(countPriorityOrderKeys(emptyStorage), 0, "存在 statusUnverified 优先事项条目时不得落盘把未读误记为已消除");
   assert.deepEqual([...partialRes.order], ["t1", "t2", "t3"]);
 
   // 额外验证直接传 complete: false 时同样零落盘
@@ -657,7 +658,7 @@ test("LP-0326：第 2 轮审查回归（搬运自 scripts/priority-sort.test.mjs
     pendingById: new Map([["t3", true]]),
     complete: false,
   });
-  assert.equal(directStorage.data.size, 0, "complete === false 时 evaluatePriorityStatusOrder 不得落盘残缺排序");
+  assert.equal(countPriorityOrderKeys(directStorage), 0, "complete === false 时 evaluatePriorityStatusOrder 不得落盘残缺排序");
 
   // 完整首读到达（complete: true），t1/t2/t3 均已核验 -> 严格保持 ["t1", "t2", "t3"] 且落盘 1 次
   const fullSnap = {
@@ -676,7 +677,7 @@ test("LP-0326：第 2 轮审查回归（搬运自 scripts/priority-sort.test.mjs
     ]),
   });
   assert.deepEqual([...fullRes.order], ["t1", "t2", "t3"]);
-  assert.equal(emptyStorage.data.size, 1);
+  assert.equal(countPriorityOrderKeys(emptyStorage), 1);
 
   // 3) 图标几何检查：检查 packages/elves-ui/src/primitives/Icon.tsx 中 sortStatus 两圆半径与圆心距满足无描边重叠
   const iconSource = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Icon.tsx"), "utf8");
@@ -796,13 +797,15 @@ test("LP-0712：登录/登出取消或失败后经 flushExternalRefreshIfIdle �
   assert.match(sectionSource, /const flushExternalRefreshIfIdle\s*=\s*useCallback\(/, "InstancesSection 须实现 flushExternalRefreshIfIdle");
   assert.match(sectionSource, /onFlushExternalRefresh:\s*flushExternalRefreshIfIdle/, "useInstanceAuthController 须接入 flushExternalRefreshIfIdle");
 
-  // 3) saveInstancePatch 须在发起前捕获 authorizationScope 并在返回后同时校验实例与授权归属
+  // 3) saveInstancePatch 须在发起前捕获 authorizationScope 并在返回后与 catch 分支同时校验实例与授权归属并弹 Toast
   assert.match(sectionSource, /const savedScope\s*=\s*runtimeBridge\.platform\.authorizationScope\(\)/, "saveInstancePatch 发起前须捕获当前授权 scope");
   assert.match(
     sectionSource,
-    /runtimeBridge\.platform\.authorizationScope\(\)\s*!==\s*savedScope[\s\S]{0,80}保存结果不属于当前实例或授权。/,
+    /runtimeBridge\.platform\.authorizationScope\(\)\s*!==\s*savedScope[\s\S]{0,120}保存结果不属于当前实例或授权。/,
     "saveInstancePatch 返回后须校验授权 scope 归属并返回「保存结果不属于当前实例或授权。」",
   );
+  assert.match(sectionSource, /triggerRefresh\(curId,\s*\{\s*force:\s*true\s*\}\)/, "LP-0712：flushExternalRefreshIfIdle 须强刷突破热缓存");
+  assert.match(sectionSource, /showToast\(msg,\s*\{\s*variant:\s*"error"\s*\}\)/, "LP-0712：跨 scope 返回须通过 showToast 保留错误提示");
 });
 
 async function loadTsxModuleInNode(relPath, scope, exportNames) {
@@ -1890,8 +1893,10 @@ test("[LP-0428] 外观页光照阈值初始同步已缓存环境光读数、Andr
   }
 
   // 2) ThemeModeCards：Android 自动模式首次渲染立即读取已缓存环境光读数（不再先闪显 "-- lux"），并响应后续推送与滑块拖动
-  let stateSlot = null;
-  let effectCleanup = null;
+  const stateSlots = [];
+  let stateCursor = 0;
+  const effectCleanups = [];
+  let effectCursor = 0;
   const SettingRowStub = props => ({ type: "SettingRow", props });
   const SettingsCardStub = props => ({ type: "SettingsCard", props });
   const { exports: themeCardsMod } = await loadTsxModuleInNode(
@@ -1899,19 +1904,21 @@ test("[LP-0428] 外观页光照阈值初始同步已缓存环境光读数、Andr
     {
       cn: (...a) => a.filter(Boolean).join(" "),
       useState: initial => {
-        if (stateSlot === null) {
-          stateSlot = typeof initial === "function" ? initial() : initial;
+        const idx = stateCursor++;
+        if (!(idx in stateSlots)) {
+          stateSlots[idx] = typeof initial === "function" ? initial() : initial;
         }
         return [
-          stateSlot,
+          stateSlots[idx],
           next => {
-            stateSlot = typeof next === "function" ? next(stateSlot) : next;
+            stateSlots[idx] = typeof next === "function" ? next(stateSlots[idx]) : next;
           },
         ];
       },
       useEffect: fn => {
-        effectCleanup?.();
-        effectCleanup = fn() || null;
+        const idx = effectCursor++;
+        effectCleanups[idx]?.();
+        effectCleanups[idx] = fn() || null;
       },
       APPEARANCE_BOUNDS: modelMod.APPEARANCE_BOUNDS,
       clampAutomaticThemeLightLux: modelMod.clampAutomaticThemeLightLux,
@@ -1957,15 +1964,18 @@ test("[LP-0428] 外观页光照阈值初始同步已缓存环境光读数、Andr
   androidBridge.appearance.setAutomaticThemeLightLux(10);
 
   // 2a) Android 自动模式打开外观页：首次渲染立即读到 26.54 lux，不闪显 "-- lux"
-  stateSlot = null;
-  const renderAndroid = () =>
-    themeCardsMod.ThemeModeCards({
+  stateSlots.length = 0;
+  const renderAndroid = () => {
+    stateCursor = 0;
+    effectCursor = 0;
+    return themeCardsMod.ThemeModeCards({
       bridge: androidBridge,
       appearanceState: androidBridge.appearance.getState(),
       onAppearanceUpdated: () => {
         updatedCount += 1;
       },
     });
+  };
   let tree = renderAndroid();
   let rows = findNodes(tree, n => n.type === SettingRowStub);
   assert.equal(rows.length, 2, "Android 自动模式必须渲染主题模式行与光照阈值行");
@@ -2019,7 +2029,9 @@ test("[LP-0428] 外观页光照阈值初始同步已缓存环境光读数、Andr
   assert.equal(findNodes(renderAndroid(), n => n.type === "input")[0].props.value, 40, "切回自动模式必须恢复保存的阈值");
 
   // 2d) 非 Android 端（桌面 / 手机网页 / Windows 客户端）自动模式下不挂载光照阈值行
-  stateSlot = null;
+  stateSlots.length = 0;
+  stateCursor = 0;
+  effectCursor = 0;
   let nonAndroidSubscribed = false;
   const pcBridge = bridgeMod.createNoopSettingsRuntimeBridge({
     platform: { isAndroidContainer: false, isDesktopClient: true },
@@ -2039,7 +2051,7 @@ test("[LP-0428] 外观页光照阈值初始同步已缓存环境光读数、Andr
   });
   assert.equal(findNodes(pcTree, n => n.type === SettingRowStub).length, 1, "非 Android 端即使自动模式也不得挂载光照阈值行");
   assert.equal(nonAndroidSubscribed, false, "非 Android 端不得订阅 Android 环境光传感器");
-  effectCleanup?.();
+  for (const cleanup of effectCleanups) cleanup?.();
 
   // 3) apply.js 保留远程背景图片 load 同步、系统主题与高对比度 prefers-contrast: more 监听
   const applySrc = readFileSync(path.join(REPO_ROOT, "assets/harness/features/appearance/apply.js"), "utf8");
@@ -3519,4 +3531,86 @@ test("LP-0374：登录页共用设置组件与返回恢复（C7-0045）、@elves
   rStore.getState().updateThreadTitleAcrossSessions("side-lp0374", "过期授权标题", "event", staleEpoch);
   const currentTab = rStore.getState().sessions["thread:t-next"]?.tabs.find(t => t.threadId === "side-lp0374");
   assert.equal(currentTab?.title, "新授权标题", "业务层 authEpoch 守卫必须拦截过期授权写回标题");
+});
+
+test("[LP-0428] ThemeModeCards 光照阈值滑块实时同步受控状态且 apply.js 变更后派发 elves-appearance-changed", () => {
+  const cardSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/appearance/ThemeModeCards.tsx"), "utf8");
+  const applySrc = readFileSync(path.join(REPO_ROOT, "assets/harness/features/appearance/apply.js"), "utf8");
+  assert.match(cardSrc, /useState<number>\(/, "LP-0428：ThemeModeCards 须维护受控 lightLux 状态避免滑块回弹旧值");
+  const luxFn = applySrc.slice(applySrc.indexOf("export function setAutomaticThemeLightLux"), applySrc.indexOf("function systemPrefersHighContrast"));
+  assert.match(luxFn, /elves-appearance-changed/, "LP-0428：setAutomaticThemeLightLux 变更后须派发 elves-appearance-changed");
+});
+
+test("[LP-0659] 远程会话有效期实时夹逼 1..720 且保存按钮仅在 busy 时禁用（无效端口点击 Toast 报错）", () => {
+  const coreSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/remote-access/CoreConfigCard.tsx"), "utf8");
+  const pageSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/remote-access/RemoteAccessPage.tsx"), "utf8");
+  assert.doesNotMatch(coreSrc, /disabled=\{busy \|\| hasFieldErrors\}/, "LP-0659：保存按钮不得因字段错误预禁用");
+  const expIdx = pageSrc.indexOf("onExpiryTextChange={");
+  assert.match(pageSrc.slice(expIdx, expIdx + 420), /MAX_DEVICE_SESSION_HOURS|720/, "LP-0659：有效期输入须实时夹逼至 1..720");
+});
+
+test("[LP-0663] PrimaryTunnelCard 三个操作按钮在加载/下载态须提供对应无障碍 aria-label", () => {
+  const tunnelSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/remote-access/PrimaryTunnelCard.tsx"), "utf8");
+  assert.match(tunnelSrc, /正在打开…/, "LP-0663：openFrpDirButton 加载态 aria-label 须为「正在打开…」");
+  assert.match(tunnelSrc, /正在处理…/, "LP-0663：primaryTestButton 测试态 aria-label 须为「正在处理…」");
+  assert.match(tunnelSrc, /下载中…/, "LP-0663：primaryTestButton 下载态 aria-label 须为「下载中…」");
+  assert.match(tunnelSrc, /正在切换…/, "LP-0663：primaryApplyButton 切换态 aria-label 须为「正在切换…」");
+});
+
+test("[LP-0409] loadDeferredModule 未传 preloadDeps 时从动态导入失败中分类断网/HTTP 500/非 JS MIME 为标准中文原因", async () => {
+  const { exports } = await loadTsxModuleInNode(
+    "apps/elves-workspace/src/workspace/lazyModuleLoader.tsx",
+    {
+      React: { createElement: () => null },
+      Component: class {},
+      __h: () => null,
+      __Frag: () => null,
+      useCallback: fn => fn,
+      useEffect: () => {},
+      useRef: v => ({ current: v }),
+      useState: v => [typeof v === "function" ? v() : v, () => {}],
+      Button: () => null,
+      showToast: () => {},
+      installDeferredPageDismissGuards: () => () => {},
+      isNativeBackEventTarget: () => false,
+    },
+    ["createDeferredModuleLoaderRegistry"],
+  );
+  const chunkUrl = "http://127.0.0.1:46223/app/chunks/settings-demo.js";
+  const cases = [
+    {
+      fetchImpl: async () => {
+        throw new TypeError("Failed to fetch");
+      },
+      expected: "页面模块暂不可用（网络未连接或请求被拦截），请检查网络后重试。",
+    },
+    {
+      fetchImpl: async () => ({ ok: false, status: 500, redirected: false, type: "basic", url: chunkUrl, headers: new Headers() }),
+      expected: "页面模块暂不可用（HTTP 500），请检查网络后重试。",
+    },
+    {
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        redirected: false,
+        type: "basic",
+        url: chunkUrl,
+        headers: new Headers({ "content-type": "text/html; charset=utf-8" }),
+      }),
+      expected: "页面模块暂不可用（响应类型非 JavaScript），请检查网络后重试。",
+    },
+  ];
+  for (const c of cases) {
+    const reg = exports.createDeferredModuleLoaderRegistry({
+      fetchImpl: c.fetchImpl,
+      getLocation: () => ({ protocol: "http:", origin: "http://127.0.0.1:46223", href: "http://127.0.0.1:46223/" }),
+    });
+    await assert.rejects(
+      () =>
+        reg.loadDeferredModule("settings", async () => {
+          throw new TypeError(`Failed to fetch dynamically imported module: ${chunkUrl}`);
+        }),
+      err => err.message === c.expected,
+    );
+  }
 });

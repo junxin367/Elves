@@ -442,10 +442,10 @@ export function WorkspaceOpenInControl({ state, className }: { state: WorkspaceO
   });
 
   const effectiveThread = state.thread ?? state.fallbackThreadMeta ?? null;
+  const stateRef = useRef(state);
+  stateRef.current = state;
   const fetchTargetsRef = useRef(state.onFetchTargets);
-  useEffect(() => {
-    fetchTargetsRef.current = state.onFetchTargets;
-  }, [state.onFetchTargets]);
+  fetchTargetsRef.current = state.onFetchTargets;
 
   const activeRoot = fetchedResult?.root || effectiveThread?.cwd || "";
 
@@ -505,10 +505,12 @@ export function WorkspaceOpenInControl({ state, className }: { state: WorkspaceO
       } catch (err) {
         if (effectiveSignal?.aborted || (err instanceof Error && err.name === "AbortError")) return null;
         const msg = err instanceof Error && err.message.trim() ? err.message.trim() : "无法读取工作区应用";
+        // 按 6072e9be6 恢复（LP-0677）：加载失败时清空过期目标列表，使菜单立即展示「重新加载应用列表」重试项。
+        setFetchedResult(null);
         setFetchError(msg);
         // 按 6072e9be6 恢复（LP-0677）：旧位置 assets/harness/features/session/open-in.js:488-494，主动展开菜单/重试失败时弹出 toast。
         if (opts?.notifyError) {
-          state.onNoticeError?.(msg);
+          stateRef.current.onNoticeError?.(msg);
         }
         if (opts?.rethrow) throw new Error(msg);
         return null;
@@ -520,10 +522,15 @@ export function WorkspaceOpenInControl({ state, className }: { state: WorkspaceO
         if (!effectiveSignal?.aborted) setFetchLoading(false);
       }
     },
-    [authScope, cancelActiveFetch, effectiveThread?.cwd, state, state.preferredTargetId, state.targets],
+    // 按 6072e9be6 恢复（LP-0677）：通过 stateRef 读取宿主回调，避免父级内联 state 对象重渲染触发预拉 useEffect 误中止启动前强刷。
+    [authScope, cancelActiveFetch, effectiveThread?.cwd, state.preferredTargetId, state.targets],
   );
 
+  const loadTargetsNowRef = useRef(loadTargetsNow);
+  loadTargetsNowRef.current = loadTargetsNow;
+
   // 当宿主仅传 onFetchTargets 而未预传 targets 时，按会话上下文静默预拉可用打开目标；加载中保留上次可用图标避免切换会话时按钮闪隐。
+  // 按 6072e9be6 恢复（LP-0677）：仅在 visible / threadContextKey / state.targets 变化时重拉，避免父级重渲染误中止启动前强刷。
   useEffect(() => {
     if (!visible || state.targets !== undefined || !fetchTargetsRef.current) {
       if (!visible) {
@@ -534,11 +541,11 @@ export function WorkspaceOpenInControl({ state, className }: { state: WorkspaceO
       return;
     }
     const controller = new AbortController();
-    void loadTargetsNow(controller.signal);
+    void loadTargetsNowRef.current(controller.signal);
     return () => {
       controller.abort();
     };
-  }, [loadTargetsNow, state.targets, threadContextKey, visible]);
+  }, [state.targets, threadContextKey, visible]);
 
   const rawTargets = fetchedResult?.targets ?? state.targets ?? [];
   const filteredTargets = useMemo(

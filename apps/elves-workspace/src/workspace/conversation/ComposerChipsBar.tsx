@@ -166,31 +166,35 @@ function TopQuotePill({
           "max-[760px]:min-h-[32px] max-[760px]:max-w-[min(100%,140px)] motion-reduce:transition-none",
         )}
       >
-        {/* 按 6072e9be6 恢复（LP-0835）：旧位置 assets/harness/ui/tooltip.js:5-160；引用胶囊与降级芯片统一使用主题化 300ms 提示层。 */}
-        <ComposerHoverTooltip content={quote.sourcePath || label} disabled={effectiveOpen} className="min-w-0 flex-[0_1_auto]">
-          <PopoverTrigger
-            disabled={disabled}
-            render={
-              <button
-                type="button"
-                disabled={disabled}
-                title={quote.sourcePath || label}
-                aria-expanded={effectiveOpen ? "true" : "false"}
-                aria-label={`预览引用：${label}`}
-                className={cn(
-                  "quote-pill-main elves-focus-ring inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-l-[7px] border-0 bg-transparent py-1 pr-1.5 pl-2 text-left text-inherit disabled:cursor-not-allowed disabled:opacity-60 max-[760px]:min-h-[32px]",
-                  effectiveOpen && "is-previewing bg-hover",
-                )}
+        {/* 按 6072e9be6 恢复（LP-0654 / LP-0835）：PopoverTrigger 须位于 ComposerHoverTooltip 外侧，防止打开后 disabled={effectiveOpen} 卸载重建触发器导致再点不关或 Esc 焦点丢失。 */}
+        <PopoverTrigger
+          disabled={disabled}
+          render={
+            <button
+              type="button"
+              disabled={disabled}
+              title={quote.sourcePath || label}
+              aria-expanded={effectiveOpen ? "true" : "false"}
+              aria-label={`预览引用：${label}`}
+              className={cn(
+                "quote-pill-main elves-focus-ring inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-l-[7px] border-0 bg-transparent py-1 pr-1.5 pl-2 text-left text-inherit disabled:cursor-not-allowed disabled:opacity-60 max-[760px]:min-h-[32px]",
+                effectiveOpen && "is-previewing bg-hover",
+              )}
+            >
+              <ComposerHoverTooltip
+                content={quote.sourcePath || label}
+                disabled={effectiveOpen}
+                className="min-w-0 max-w-full flex-[0_1_auto] items-center gap-1.5"
               >
                 <Icon name={iconName} size={14} className={cn("quote-pill-icon shrink-0", iconTone)} />
                 {/* 用户要求（2026-12-18 15:30）：引用标签取消 "..." 省略号，改为 .quote-pill-label 20px 右侧透明度渐隐（溢出时生效，不淡化右侧 × 按钮）。 */}
                 <span className={cn("quote-pill-label min-w-0 flex-[0_1_auto] overflow-hidden whitespace-nowrap font-medium", isMono && "is-mono font-mono")}>
                   {label}
                 </span>
-              </button>
-            }
-          />
-        </ComposerHoverTooltip>
+              </ComposerHoverTooltip>
+            </button>
+          }
+        />
 
         {onRemoveQuote ? (
           <button

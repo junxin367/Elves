@@ -97,7 +97,10 @@ export function resolveSidebarSearchKeyAction(event: SidebarSearchKeyEventLike):
 }
 
 // 按 6072e9be6 恢复（LP-0728）：旧位置 assets/harness/features/shell.js:555-560
-// 侧栏实例筛选按钮按 ArrowDown 打开并聚焦首项，按 ArrowUp 打开并聚焦末项。
+// 侧栏实例筛选按钮按 ArrowDown 打开并聚焦首项，按 ArrowUp 打开并聚焦末项（同时匹配 menuitem / menuitemcheckbox / menuitemradio）。
+export const INSTANCE_FILTER_MENU_ITEM_SELECTOR =
+  '.sidebar-instance-filter-popup [role="menuitem"]:not([disabled]), .sidebar-instance-filter-popup [role="menuitemcheckbox"]:not([disabled]), .sidebar-instance-filter-popup [role="menuitemradio"]:not([disabled])';
+
 export function resolveInstanceFilterTriggerKeyAction(event: { readonly key: string }): "first" | "last" | null {
   if (event.key === "ArrowDown") return "first";
   if (event.key === "ArrowUp") return "last";
@@ -786,6 +789,12 @@ class SidebarRuntimeController {
       this.emitNotice("当前服务不支持共享设置，请更新服务后修改。", true);
       return;
     }
+    // 按 6072e9be6 恢复（LP-0741）：旧位置 assets/harness/features/settings/shared.js:393；
+    // 共享设置未就绪时禁止发 POST /api/settings/shared，防止旧缓存覆写将 sharedPreferencesReady 误置为 true。
+    if (!this.sb.sharedPreferencesReady) {
+      this.emitNotice(this.sb.sharedPreferencesError || "共享设置尚未就绪，暂不可修改", true);
+      return;
+    }
     const previousConfirmed = this.confirmedViewMode ?? this.sb.viewMode;
     const writeToken = ++this.viewModeWriteToken;
     this.sb.setViewMode(mode);
@@ -1397,7 +1406,7 @@ class SidebarRuntimeController {
       )
         return null;
       const apiErr = toRuntimeApiError(error, "删除回执核对失败。");
-      if (apiErr.message.includes("与原请求不匹配")) {
+      if (apiErr.message.includes("与原请求不匹配") || apiErr.message.includes("与原请求不一致")) {
         return this.handleDeletionDecision(
           threadId,
           deviceId,

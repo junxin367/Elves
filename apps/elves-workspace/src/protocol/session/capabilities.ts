@@ -277,7 +277,8 @@ export function syncAntigravityForkCapability(instanceId?: any, supported?: any,
   if (!hasFork && !hasForkHistory) return false;
   const thread: any = resolveMainAntigravityThread(instanceId);
   if (!thread) return false;
-  const hasNativeId: any = typeof thread.nativeId === "string" && thread.nativeId !== "";
+  const hasNativeId: any =
+    typeof thread.nativeId === "string" ? thread.nativeId !== "" : thread.capabilities?.forkThread === true || thread.capabilities?.fork === true;
   const effectiveForkRaw: any = hasFork ? supported : thread.nativeCapabilities?.fork === true;
   const effectiveForkHistoryRaw: any = hasForkHistory
     ? forkHistorySupported
@@ -308,7 +309,8 @@ export function syncAntigravitySideCapability(instanceId?: any, supported?: any)
   if (typeof supported !== "boolean") return false;
   const thread: any = resolveMainAntigravityThread(instanceId);
   if (!thread) return false;
-  const hasNativeId: any = typeof thread.nativeId === "string" && thread.nativeId !== "";
+  const hasNativeId: any =
+    typeof thread.nativeId === "string" ? thread.nativeId !== "" : thread.capabilities?.forkThread === true || thread.capabilities?.fork === true;
   const nextSide: any = supported && hasNativeId;
   if (thread.nativeCapabilities?.side === supported && thread.capabilities?.sideThreads === nextSide) return false;
   const updated: any = patchMainAntigravityThread(thread, {

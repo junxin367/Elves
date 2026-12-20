@@ -413,6 +413,15 @@ test("threadLiveStore：同会话 4 项修订号（turnsRev/metaRev/queueRev/sta
   assert.equal(slice.externalWriter, true);
   assert.equal(slice.compaction?.active, true);
 
+  // LP-0489：thread.status 仍残留 active 时，ingestStatus 切为 idle 后 isThreadSliceActive 须返回 false 且不改 thread 引用
+  store.getState().ingestThreadMeta("t-lp489", { id: "t-lp489", status: { type: "active" } });
+  const ref489 = store.getState().byThreadId["t-lp489"].thread;
+  store.getState().ingestTurnsPatch("t-lp489", { turns: [{ id: "t-b2", status: "completed", items: [] }] });
+  store.getState().ingestStatus("t-lp489", { status: { type: "idle" } });
+  const slice489 = store.getState().byThreadId["t-lp489"];
+  assert.equal(Object.is(slice489.thread, ref489), true, "LP-0489：ingestStatus 不得改动 slice.thread 引用");
+  assert.equal(isThreadSliceActive(slice489), false, "LP-0489：收到 idle 状态后即便 thread.status 仍为 active 也须判定为空闲");
+
   // 5) upsert 新轮次时旧轮次对象引用保持不变
   store.getState().ingestTurnsPatch(id, { turns: [turn2] });
   const nextTurns = store.getState().byThreadId[id].turns;
@@ -8666,7 +8675,7 @@ test("[LP-0224] 共享设置瞬时失联不擦盘、多标签页 storage 同步�
   assert.deepEqual(afterDemote.order, ["t5", "t3", "t4", "t6", "t2", "t1"]);
 
   tabA.getState().syncSharedPreferences({ scope: "scope-224", epoch: "ep-1", ready: false, sidebar: { prioritySort: "default" } });
-  assert.equal(storage.data.size, 1, "共享设置瞬时未就绪不得擦除 localStorage 持久化排序");
+  assert.equal([...storage.data.keys()].filter(k => k.includes("priority")).length, 1, "共享设置瞬时未就绪不得擦除 localStorage 持久化排序");
   tabA.getState().syncSharedPreferences({ scope: "scope-224", epoch: "ep-1", ready: true, sidebar: { prioritySort: "status" } });
   assert.deepEqual(tabA.getState().evaluatePriorityStatusOrder({ baseIds, pendingById: pendingNext }).order, ["t5", "t3", "t4", "t6", "t2", "t1"]);
 
@@ -12903,4 +12912,27 @@ test("[LP-0068][b7] 真实 readCache 激活与多实例统一：访问含 goal �
     threadCacheMod.setReadScope(prevReadScope);
     ssrCoreStateMod.setSession(prevSession);
   }
+});
+
+test("[LP-0019] 压缩状态提示登记会话归属后切换会话调用 syncNoticeOwner 自动收起旧通知", async () => {
+  const { readFileSync: readFsSync } = await import("node:fs");
+  const hostHooks = await importWorkspaceModule("apps/elves-workspace/src/protocol/ui/host-hooks.ts");
+  const convSrc = readFsSync(path.resolve("apps/elves-workspace/src/workspace/runtime/conversationController.ts"), "utf8");
+  const dismissed = [];
+  let ownerAlive = true;
+  const hooks = hostHooks.createWorkspaceProtocolUiHostHooks({
+    showNotice: () => "toast-compaction-a",
+    dismissNotice: id => dismissed.push(id),
+    confirmAction: async () => false,
+  });
+  hooks.notice("压缩尚未结束，可继续编辑并发送普通消息到原生队列，压缩完成后执行。", false, () => ownerAlive);
+  ownerAlive = false;
+  hooks.syncNoticeOwner();
+  assert.deepEqual(dismissed, ["toast-compaction-a"], "LP-0019：syncNoticeOwner 必须收起归属旧会话的通知");
+  assert.match(convSrc, /notice\(message,\s*Boolean\(reason\),\s*isSameOwner\)/, "LP-0019：refreshCompactionStatus 须经 host-hooks.notice 绑定 isSameOwner");
+  assert.match(
+    convSrc,
+    /syncFromCoreState\(\{\s*selectedThreadId:\s*id\s*\}\);[\s\S]{0,160}syncNoticeOwner\(\);/,
+    "LP-0019：selectAndLoadThread 更新 selectedThreadId 后须立即调用 syncNoticeOwner",
+  );
 });

@@ -37,11 +37,37 @@ const DELIVERY_META: Readonly<Record<string, StatusMeta>> = {
   unsupported: { text: "当前客户端不支持通知连接", badge: "不支持", variant: "neutral" },
 };
 
+// 按 6072e9be6 恢复（LP-0434）：旧位置 assets/harness/features/appearance/dialog.js:751-759,810-818；
+// 模块级在途通知操作计数，供左侧设置导航禁用 #appearance-notifications-entry 并拦截切走重入触发并发 read()。
+let activeAndroidNotificationOps = 0;
+const androidNotificationBusyListeners = new Set<() => void>();
+
+export function getAndroidNotificationOpsCount(): number {
+  return activeAndroidNotificationOps;
+}
+
+export function subscribeAndroidNotificationBusy(listener: () => void): () => void {
+  androidNotificationBusyListeners.add(listener);
+  return () => {
+    androidNotificationBusyListeners.delete(listener);
+  };
+}
+
+function notifyAndroidNotificationBusy(): void {
+  for (const listener of androidNotificationBusyListeners) {
+    try {
+      listener();
+    } catch {}
+  }
+}
+
 function formatNotificationError(error: unknown): string {
   const code = typeof error === "object" && error !== null && "code" in error ? String((error as { code?: unknown }).code ?? "") : "";
+  // 按 6072e9be6 恢复（LP-0435）：旧位置 assets/harness/features/appearance/dialog.js:805-809；
+  // 未知错误统一使用通用中文兜底「请稍后重试。」，不得裸露原生异常 message。
   if (code === "unsupported" || code === "timeout") return "当前 Android App 版本不支持或未响应通知设置，请更新 App 后重试。";
   if (code === "permission-denied") return "尚未获得系统通知权限，可前往系统通知设置开启。";
-  return error instanceof Error && error.message.trim() ? error.message : "请稍后重试。";
+  return "请稍后重试。";
 }
 
 function getPermissionMeta(permission: string): StatusMeta {
@@ -213,6 +239,7 @@ function useAndroidNotificationsController(bridge: SettingsRuntimeBridge) {
   const isAndroid = bridge.platform.isAndroidContainer;
   const [sharedState, setSharedState] = useState<SettingsSharedRuntimeState>(() => bridge.sharedSettings.getSnapshot());
   const [androidState, setAndroidState] = useState<AndroidNotificationSettingsState | null>(null);
+  const [preferNativeSettings, setPreferNativeSettings] = useState<boolean>(false);
   const [loading, setLoading] = useState<boolean>(isAndroid);
   const [readError, setReadError] = useState<string>("");
   const [feedback, setFeedback] = useState<{ text: string; isError: boolean }>({ text: "", isError: false });
@@ -226,22 +253,29 @@ function useAndroidNotificationsController(bridge: SettingsRuntimeBridge) {
 
   const beginOp = useCallback(() => {
     opsCountRef.current += 1;
+    activeAndroidNotificationOps += 1;
+    notifyAndroidNotificationBusy();
     setBusy(true);
   }, []);
 
   const endOp = useCallback(() => {
     opsCountRef.current = Math.max(0, opsCountRef.current - 1);
+    activeAndroidNotificationOps = Math.max(0, activeAndroidNotificationOps - 1);
+    notifyAndroidNotificationBusy();
     if (opsCountRef.current > 0) return;
     setBusy(false);
     if (queuedStateRef.current && mountedRef.current) {
       const latest = queuedStateRef.current;
       queuedStateRef.current = null;
       setAndroidState(latest);
+      if (latest.settings) setPreferNativeSettings(true);
+      setReadError("");
+      setFeedback({ text: "", isError: false });
     }
   }, []);
 
   const loadNativeState = useCallback(async () => {
-    if (!isAndroid) return;
+    if (!isAndroid || activeAndroidNotificationOps > 0) return;
     const versionAtStart = changedVersionRef.current;
     setLoading(true);
     setReadError("");
@@ -276,7 +310,11 @@ function useAndroidNotificationsController(bridge: SettingsRuntimeBridge) {
         queuedStateRef.current = nextState;
       } else {
         setAndroidState(nextState);
+        if (nextState.settings) setPreferNativeSettings(true);
         setLoading(false);
+        // 按 6072e9be6 恢复（LP-0435）：收到原生通知推送摘要后立即清除陈旧的读取或打开系统设置错误，恢复展示最新摘要。
+        setReadError("");
+        setFeedback({ text: "", isError: false });
       }
     });
     void loadNativeState();
@@ -296,6 +334,7 @@ function useAndroidNotificationsController(bridge: SettingsRuntimeBridge) {
         if (!mountedRef.current) return;
         setSharedState({ ...bridge.sharedSettings.getSnapshot() });
         queuedStateRef.current = null;
+        setPreferNativeSettings(false);
         setAndroidState(nextState);
         setFeedback({ text: warning, isError: Boolean(warning) });
       } catch (error) {
@@ -343,7 +382,19 @@ function useAndroidNotificationsController(bridge: SettingsRuntimeBridge) {
     [androidState?.supported, bridge, beginOp, endOp],
   );
 
-  return { sharedState, androidState, loading, readError, feedback, busy, pendingAction, loadNativeState, handleToggle, handlePermissionAction };
+  return {
+    sharedState,
+    androidState,
+    preferNativeSettings,
+    loading,
+    readError,
+    feedback,
+    busy,
+    pendingAction,
+    loadNativeState,
+    handleToggle,
+    handlePermissionAction,
+  };
 }
 
 /**
@@ -353,15 +404,30 @@ function useAndroidNotificationsController(bridge: SettingsRuntimeBridge) {
  * - 实时读取并订阅 bridge.platform.androidNotifications，展示本机系统通知权限、投递连接状态及权限操作入口。
  */
 export function AndroidNotificationsSection({ bridge, fromLogin = false, className }: AndroidNotificationsSectionProps) {
-  const { sharedState, androidState, loading, readError, feedback, busy, pendingAction, loadNativeState, handleToggle, handlePermissionAction } =
-    useAndroidNotificationsController(bridge);
+  const {
+    sharedState,
+    androidState,
+    preferNativeSettings,
+    loading,
+    readError,
+    feedback,
+    busy,
+    pendingAction,
+    loadNativeState,
+    handleToggle,
+    handlePermissionAction,
+  } = useAndroidNotificationsController(bridge);
 
   const effectiveSettings = useMemo<SharedNotificationSettings>(() => {
+    // 按 6072e9be6 恢复（LP-0435）：原生推送携带最新 settings 时优先用于状态摘要，避免被旧共享快照覆盖。
+    if (preferNativeSettings && androidState?.settings) {
+      return normalizeSharedNotifications(androidState.settings);
+    }
     if (sharedState.ready && sharedState.settings.notifications !== undefined) {
       return normalizeSharedNotifications(sharedState.settings.notifications);
     }
     return normalizeSharedNotifications(androidState?.settings);
-  }, [sharedState, androidState]);
+  }, [preferNativeSettings, sharedState, androidState]);
 
   if (!bridge.platform.isAndroidContainer) return null;
 

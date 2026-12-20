@@ -1379,7 +1379,12 @@ export function buildTranscriptEventPresentation(item: TranscriptEventPayload): 
 }
 
 // 按 v0.1.3 基线还原（UIP-0131、UIP-0132、UIP-0133 / item-presentation.js:140-208）：构建完整 contextCompaction 事件载荷，驱动 TranscriptEventLine 呈现“上下文已压缩”与 ⓘ 详情气泡。
-function projectCompactionEventPayload(raw: ThreadTurnItem, backend?: ConversationBackend, threadId?: string | null): TranscriptEventPayload {
+function projectCompactionEventPayload(
+  raw: ThreadTurnItem,
+  backend?: ConversationBackend,
+  threadId?: string | null,
+  compactionQueueSendReason?: string,
+): TranscriptEventPayload {
   const rec = raw as Record<string, unknown>;
   const statusVal =
     typeof rec.status === "string"
@@ -1391,6 +1396,7 @@ function projectCompactionEventPayload(raw: ThreadTurnItem, backend?: Conversati
     id: raw.id,
     type: "contextCompaction",
     ...(threadId ? { threadId } : {}),
+    ...(typeof compactionQueueSendReason === "string" ? { compactionQueueSendReason } : {}),
     backend: readNonEmptyString(rec.backend) ?? backend,
     status: statusVal,
     completed: typeof rec.completed === "boolean" ? rec.completed : undefined,
@@ -1430,9 +1436,13 @@ function projectTranscriptEventItem(
   turnId: string,
   backend?: ConversationBackend,
   threadId?: string | null,
+  eventOptions?: {
+    readonly models?: readonly TranscriptEventModelEntry[];
+    readonly compactionQueueSendReason?: string;
+  },
 ): ExtendedTranscriptItem | null {
   if (raw.type === "contextCompaction") {
-    return projectCompactionTranscriptItem(raw, turnId, backend, threadId);
+    return projectCompactionTranscriptItem(raw, turnId, backend, threadId, eventOptions?.compactionQueueSendReason);
   }
   const rec = raw as Record<string, unknown>;
   const createdAtMs = resolveProjectedMessageSentAtMs(raw);
@@ -1531,6 +1541,7 @@ function projectTranscriptEventItem(
     const eventPayload: TranscriptEventPayload = {
       id: raw.id,
       type: raw.type,
+      ...(eventOptions?.models && eventOptions.models.length > 0 ? { models: eventOptions.models } : {}),
       fromModel: typeof rec.fromModel === "string" ? rec.fromModel : undefined,
       toModel: typeof rec.toModel === "string" ? rec.toModel : undefined,
       fromEffort: typeof rec.fromEffort === "string" ? rec.fromEffort : undefined,
@@ -1743,11 +1754,12 @@ function projectActivityStep(raw: ThreadTurnItem, stepIndex = 0): ActivityStepIt
       status,
     );
     const hasFinalBackground = typeof rec.backgroundOutput === "string";
+    // 按 6072e9be6 恢复（LP-0157）：backgroundOutput 为空串 "" 时不得屏蔽补水后的 aggregatedOutput/output，
+    // 仅在无已补水输出时回退空串。
+    const hydratedOutput = readNonEmptyString(raw.aggregatedOutput) ?? readNonEmptyString(raw.output);
     const output = hasHydratedBackground
       ? (rec.backgroundOutput as string)
-      : hasFinalBackground && !isDeferredPipeline
-        ? (rec.backgroundOutput as string)
-        : (readNonEmptyString(raw.aggregatedOutput) ?? readNonEmptyString(raw.output));
+      : (hydratedOutput ?? (hasFinalBackground && !isDeferredPipeline ? (rec.backgroundOutput as string) : undefined));
     const backendTruncated = !isDeferredPipeline && (pipeline.backendTruncated === true || (hasFinalBackground && rec.backgroundOutputTruncated === true));
     return {
       id: raw.id,
@@ -2017,7 +2029,7 @@ export function computeAntigravityForkCapabilityPatch(
   const nativeCaps =
     thread.nativeCapabilities && typeof thread.nativeCapabilities === "object" ? (thread.nativeCapabilities as Record<string, boolean | undefined>) : {};
   const caps = thread.capabilities && typeof thread.capabilities === "object" ? (thread.capabilities as Record<string, boolean | undefined>) : {};
-  const hasNativeId = typeof thread.nativeId === "string" && thread.nativeId !== "";
+  const hasNativeId = typeof thread.nativeId === "string" ? thread.nativeId !== "" : caps.forkThread === true || caps.fork === true;
   const effectiveForkRaw = hasFork ? supported : nativeCaps.fork === true;
   const effectiveForkHistoryRaw = hasForkHistory
     ? forkHistorySupported
@@ -2079,8 +2091,8 @@ function resolveThreadForkCapabilities(
   }
   const caps = thread.capabilities && typeof thread.capabilities === "object" ? (thread.capabilities as Record<string, unknown>) : null;
   if (isAntigravity) {
-    const hasNativeId = typeof thread.nativeId === "string" && thread.nativeId !== "";
-    const allowed = hasNativeId && caps?.forkThread === true;
+    const hasNativeId = thread.nativeId === undefined || (typeof thread.nativeId === "string" && thread.nativeId !== "");
+    const allowed = hasNativeId && (caps?.forkThread === true || caps?.fork === true);
     const forkHistory = allowed && caps?.forkHistory === true;
     return { allowed, forkHistory, isAntigravity: true };
   }
@@ -2157,6 +2169,9 @@ export interface ProjectTurnsOptions {
   readonly nowMs?: number;
   readonly retryGate?: TurnRetryGateOptions;
   readonly forkGate?: ThreadForkGateOptions;
+  /** 按 6072e9be6 恢复（LP-0618 / LP-0619）：透传模型目录以将事件行模型 ID 映射为 displayName，并透传动态压缩不可排队原因。 */
+  readonly models?: readonly TranscriptEventModelEntry[];
+  readonly compactionQueueSendReason?: string;
   readonly transcriptEvents?: ReadonlyMap<string, unknown>;
   // 按 6072e9be6 恢复（LP-0067）：旧位置 assets/harness/features/queue/sent-display.js；历史同步空档合并已确认消息并按 confirmationOrder 保序。
   readonly confirmedMessages?: readonly ConfirmedMessageRecord[];
@@ -2855,10 +2870,16 @@ function projectAssistantMessageItem(raw: ThreadTurnItem, turnId: string, turnRu
   };
 }
 
-function projectCompactionTranscriptItem(raw: ThreadTurnItem, turnId: string, backend?: ConversationBackend, threadId?: string | null): ExtendedTranscriptItem {
+function projectCompactionTranscriptItem(
+  raw: ThreadTurnItem,
+  turnId: string,
+  backend?: ConversationBackend,
+  threadId?: string | null,
+  compactionQueueSendReason?: string,
+): ExtendedTranscriptItem {
   const createdAtMs = resolveProjectedMessageSentAtMs(raw);
   // 按 v0.1.3 基线还原（UIP-0131、UIP-0132、UIP-0133）：透传压缩事件载荷以渲染“上下文已压缩”、14px 图标、渐隐横线与 ⓘ 详情气泡。
-  const eventPayload = projectCompactionEventPayload(raw, backend, threadId);
+  const eventPayload = projectCompactionEventPayload(raw, backend, threadId, compactionQueueSendReason);
   return {
     id: raw.id,
     text: readItemText(raw),
@@ -3193,7 +3214,7 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
       }
       if (PROTOCOL_TRANSCRIPT_EVENT_TYPES.has(raw.type)) {
         flushActivity();
-        const eventItem = projectTranscriptEventItem(raw, turn.id, options?.backend, options?.threadId);
+        const eventItem = projectTranscriptEventItem(raw, turn.id, options?.backend, options?.threadId, options);
         if (eventItem) content.push({ kind: "item", item: eventItem });
         continue;
       }
@@ -3334,13 +3355,15 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
         const finalStreaming = (turnRunning || finalRaw.status === "inProgress") && finalRaw.status === "inProgress" && finalRaw.remoteItemCompleted !== true;
         const turnTerminal = !finalStreaming && ["completed", "failed", "interrupted"].includes(turnStatus);
         const agyHistoryBlocked = Boolean(threadForkCaps?.isAntigravity && !threadForkCaps.forkHistory && (!isLastRealTurn || turnRunning));
-        canForkTurn = Boolean(threadForkAllowedNow && turnTerminal && !agyHistoryBlocked);
+        // 按 6072e9be6 恢复（LP-0412 / LP-0625）：canForkTurn 仅表达该轮次的结构化可分支能力，
+        // 运行态/压缩态/待审批等临时门禁由操作栏 resolvePaneMessageActions 裁决为 forkVisible=true && forkDisabled=true 并展示中文原因，严禁提前隐藏 ⋯ 按钮。
+        canForkTurn = Boolean((threadForkCaps?.allowed || threadForkAllowedNow) && turnTerminal && !agyHistoryBlocked);
       }
       items.push(projectAssistantMessageItem(finalRaw, turn.id, turnRunning, canForkTurn));
       for (const trailing of afterFinalEvents) {
         if (trailing.type === "error") items.push(projectInlineErrorItem(trailing, turn.id));
         else {
-          const trailingEvent = projectTranscriptEventItem(trailing, turn.id, options?.backend, options?.threadId);
+          const trailingEvent = projectTranscriptEventItem(trailing, turn.id, options?.backend, options?.threadId, options);
           if (trailingEvent) items.push(trailingEvent);
         }
       }
@@ -3439,7 +3462,7 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
     }
 
     for (const trailing of afterTurnEvents) {
-      const trailingEvent = projectTranscriptEventItem(trailing, turn.id, options?.backend, options?.threadId);
+      const trailingEvent = projectTranscriptEventItem(trailing, turn.id, options?.backend, options?.threadId, options);
       if (trailingEvent) items.push(trailingEvent);
     }
     if (pendingSteerings.length > 0) {
@@ -3854,16 +3877,58 @@ export function projectQueuedMessages(list: readonly ThreadQueueMessage[] | unde
     const rec = msg as Record<string, unknown>;
     const itemId = msg.id || `queued-${idx}`;
     const rawAttachments: ComposerAttachmentRef[] = [];
-    const imgs = readRecordArray(rec.images);
-    for (let i = 0; i < imgs.length; i++) {
-      const img = imgs[i]!;
-      const url = readNonEmptyString(img.url) ?? readNonEmptyString(img.dataUrl) ?? readNonEmptyString(img.src);
-      rawAttachments.push({
-        id: readNonEmptyString(img.id) ?? `${msg.id || idx}-img-${i}`,
-        kind: "image",
-        name: readNonEmptyString(img.name) ?? "图片",
-        previewUrl: url,
+    // 按 6072e9be6 恢复（LP-0391）：旧位置 assets/harness/attachments.js:1420-1518；
+    // 同时兼容服务端 context.imageAttachments / remoteImages / context.fileAttachments 与已归一化字段，
+    // 校验缩略图 URL 安全性，无有效缩略图 URL 的图片保留 image 项（previewUrl 留空）以渲染「图片：…」降级芯片。
+    const isSafeQueueImageUrl = (raw: string | undefined): raw is string =>
+      Boolean(
+        raw &&
+          (/^\/api\/images\/[A-Za-z0-9_-]{20,128}$/u.test(raw) ||
+            /^\/api\/(?:desktop\/)?input-files\//u.test(raw) ||
+            /^data:image\/(?:png|jpeg|jpg|gif|webp);base64,/iu.test(raw) ||
+            /^blob:/iu.test(raw)),
+      );
+    const registeredRemoteImages = readRecordArray(rec.remoteImages)
+      .map(img => ({
+        source: readNonEmptyString(img.source) ?? "",
+        url: readNonEmptyString(img.url) ?? "",
+        name: readNonEmptyString(img.filename) ?? readNonEmptyString(img.name) ?? "图片附件",
         mime: readNonEmptyString(img.mime),
+      }))
+      .filter(img => isSafeQueueImageUrl(img.url));
+    const ctxObj = rec.context && typeof rec.context === "object" ? (rec.context as Record<string, unknown>) : null;
+    const contextImages = readRecordArray(ctxObj?.imageAttachments);
+    const legacyImages = readRecordArray(rec.images);
+    const seenImgSources = new Set<string>();
+    const seenImgUrls = new Set<string>();
+    const pushQueueImage = (img: Record<string, unknown>, idPrefix: string, index: number) => {
+      const rawSrc = readNonEmptyString(img.src) ?? readNonEmptyString(img.source) ?? "";
+      if (rawSrc && seenImgSources.has(rawSrc)) return;
+      if (rawSrc) seenImgSources.add(rawSrc);
+      const registered = rawSrc ? registeredRemoteImages.find(entry => entry.source === rawSrc) : undefined;
+      const directUrl = readNonEmptyString(img.url) ?? readNonEmptyString(img.dataUrl) ?? rawSrc;
+      const resolvedUrl = registered ? registered.url : isSafeQueueImageUrl(directUrl) ? directUrl : undefined;
+      if (resolvedUrl) seenImgUrls.add(resolvedUrl);
+      rawAttachments.push({
+        id: readNonEmptyString(img.id) ?? `${msg.id || idx}-${idPrefix}-${index}`,
+        kind: "image",
+        name: readNonEmptyString(img.filename) ?? readNonEmptyString(img.name) ?? registered?.name ?? "图片附件",
+        previewUrl: resolvedUrl,
+        mime: readNonEmptyString(img.mime) ?? registered?.mime,
+      });
+    };
+    for (let i = 0; i < contextImages.length; i++) pushQueueImage(contextImages[i]!, "ctx-img", i);
+    for (let i = 0; i < legacyImages.length; i++) pushQueueImage(legacyImages[i]!, "img", i);
+    for (let i = 0; i < registeredRemoteImages.length; i++) {
+      const reg = registeredRemoteImages[i]!;
+      if (seenImgUrls.has(reg.url)) continue;
+      seenImgUrls.add(reg.url);
+      rawAttachments.push({
+        id: `${msg.id || idx}-remote-img-${i}`,
+        kind: "image",
+        name: reg.name,
+        previewUrl: reg.url,
+        mime: reg.mime,
       });
     }
     const vids = readRecordArray(rec.videos);
@@ -3877,7 +3942,8 @@ export function projectQueuedMessages(list: readonly ThreadQueueMessage[] | unde
         mime: readNonEmptyString(vid.mime),
       });
     }
-    const files = readRecordArray(rec.fileAttachments ?? rec.attachments);
+    const rawFilesSource = rec.fileAttachments ?? rec.attachments ?? ctxObj?.fileAttachments;
+    const files = readRecordArray(rawFilesSource);
     for (let i = 0; i < files.length; i++) {
       const f = files[i]!;
       const kind = f.kind === "folder" || f.isDir === true ? "folder" : f.kind === "image" ? "image" : f.kind === "video" ? "video" : "file";
@@ -4247,6 +4313,32 @@ export function resolveSessionWindowDocumentTitle(input: {
   const text = String(input.title ?? "").trim();
   if (!text || text === "远程会话" || text === "会话" || text === "新建会话") return input.fallbackTitle;
   return `${text} · Elves`;
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0685 / LP-0016）：旧位置 assets/harness/features/session/side-panel.js:24-48；
+ * 独立会话窗口监听 #thread-title 文本变化，实时将 document.title 同步为「<标题> · Elves」，默认「远程会话」回退原标题。
+ */
+export function installSessionWindowTitleObserver(input: {
+  readonly doc: Document;
+  readonly fallbackTitle: string;
+  readonly isAuthenticated: () => boolean;
+}): () => void {
+  const host = input.doc.getElementById("root") || input.doc.getElementById("app") || input.doc.body;
+  if (!host || typeof MutationObserver !== "function") return () => {};
+  const sync = () => {
+    const heading = input.doc.getElementById("thread-title");
+    const next = resolveSessionWindowDocumentTitle({
+      isSessionWindow: true,
+      authenticated: input.isAuthenticated(),
+      title: heading?.textContent ?? null,
+      fallbackTitle: input.fallbackTitle,
+    });
+    if (input.doc.title !== next) input.doc.title = next;
+  };
+  const observer = new MutationObserver(sync);
+  observer.observe(host, { childList: true, subtree: true, characterData: true });
+  return () => observer.disconnect();
 }
 
 // ============================================================================
@@ -4881,6 +4973,8 @@ export interface UserMessageSkillContext {
   readonly backend?: ConversationBackend | string;
   readonly thread?: Readonly<Record<string, unknown>> | null;
   readonly instanceId?: string | null;
+  /** 仅作响应式目录修订号入参，避免 React Compiler 将未消费的版本号从自动记忆依赖中裁剪（LP-0639）。 */
+  readonly catalogRevision?: number;
 }
 
 export interface UserMessageSkillCatalogDeps {

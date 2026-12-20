@@ -29,7 +29,11 @@ import {
   catalogRefreshAheadMs,
   catalogRetryMs,
   catalogWithinMaxAge,
+  setSkillCatalogRevision,
+  skillCatalogRevision,
+  skillCatalogs as protocolSkillCatalogs,
   skillCwdKey,
+  skillScopeAliases as protocolSkillScopeAliases,
   validCachedSkill,
 } from "../../protocol/composer/skill-catalog";
 import { awaitWithAbort } from "../../protocol/core/util";
@@ -549,6 +553,34 @@ class ComposerCatalogControllerRuntime {
       this.skillListeners.delete(listener);
     };
   };
+
+  private syncProtocolSkillCatalog(
+    cacheKey: string,
+    record: CachedSkillCatalogRecord,
+    ctx: { readonly backend: ConversationBackend; readonly instanceId: string; readonly fallbackInstanceId?: string; readonly threadId?: string },
+  ): void {
+    // 按 6072e9be6 恢复（LP-0639）：将已加载或磁盘水合的实例 Skill 目录镜像写入共享 protocolSkillCatalogs 并推进版本号，
+    // 确保 Claude / Antigravity / Codex 用户气泡正文渲染行内 Skill 标签实时感知目录且按后端严格隔离不串味。
+    protocolSkillCatalogs.set(cacheKey, {
+      backend: ctx.backend,
+      data: [...record.data],
+      loadedAt: record.loadedAt,
+      cwd: record.cwd,
+      epoch: record.epoch,
+      nativeCapabilities: record.nativeCapabilities,
+    });
+    if (ctx.threadId) {
+      const registerAlias = (instId: string) => {
+        const alias = ctx.backend === "claude" || ctx.backend === "antigravity" ? `${ctx.backend}:${instId}:thread:${ctx.threadId}` : `thread:${ctx.threadId}`;
+        protocolSkillScopeAliases.set(alias, cacheKey);
+      };
+      registerAlias(ctx.instanceId);
+      if (ctx.fallbackInstanceId && ctx.fallbackInstanceId !== ctx.instanceId) {
+        registerAlias(ctx.fallbackInstanceId);
+      }
+    }
+    setSkillCatalogRevision((Number(skillCatalogRevision) || 0) + 1);
+  }
 
   private notifySkillListeners(scopeKey: string, snapshot: SkillCatalogSnapshot, paneScope: boolean): void {
     for (const listener of this.skillListeners) {
@@ -1379,6 +1411,7 @@ class ComposerCatalogControllerRuntime {
       const withinFallback = Number.isFinite(cached.loadedAt) && cached.loadedAt > 0 && ageMs >= 0 && ageMs < catalogFallbackMs;
       if (withinFallback) {
         const snap = this.toSkillSnapshot(cacheKey, cached);
+        this.syncProtocolSkillCatalog(cacheKey, cached, { backend, instanceId, threadId });
         this.syncAntigravitySkillCapabilities(backend, instanceId, cached.nativeCapabilities, threadId);
         const epochMatches = (cached.epoch || "") === this.globalSkillEpoch;
         const isFresh = ageMs < freshTtlMs && epochMatches;
@@ -1484,6 +1517,7 @@ class ComposerCatalogControllerRuntime {
         }
         this.skillBackoff.clear([cacheKey, rawKey, latestKey]);
         this.skillMemoryCache.put(latestKey, record, { force: true });
+        this.syncProtocolSkillCatalog(latestKey, record, { backend, instanceId: effectiveInstanceId, fallbackInstanceId: instanceId, threadId });
         if (backend === "codex") {
           this.codexGlobalSkills = extractCodexGlobalSkills(skills);
         }

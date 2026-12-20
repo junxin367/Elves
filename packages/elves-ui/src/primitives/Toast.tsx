@@ -30,6 +30,7 @@ export interface ShowToastOptions {
 
 export interface ToastItem {
   id: string;
+  revision: number;
   message: ReactNode;
   title?: ReactNode;
   variant: NormalizedToastVariant;
@@ -216,6 +217,8 @@ export function showToast(message: ReactNode, options: ShowToastOptions = {}): s
       item.id === id
         ? {
             ...item,
+            // 按 6072e9be6 恢复（LP-0677）：同槽位替换新文案时递增 revision 触发新元素挂载，确保无障碍实时区与观测器捕获后续新提示且仍维持单条槽位。
+            revision: item.message !== message || item.title !== options.title || item.variant !== variant ? item.revision + 1 : item.revision,
             message,
             title: options.title,
             variant,
@@ -232,6 +235,7 @@ export function showToast(message: ReactNode, options: ShowToastOptions = {}): s
 
   const nextItem: ToastItem = {
     id,
+    revision: 0,
     message,
     title: options.title,
     variant,
@@ -326,7 +330,7 @@ export function ToastViewport({ portal = true, className }: ToastViewportProps) 
         const isAlert = item.variant === "danger" || item.variant === "warning";
         return (
           <div
-            key={item.id}
+            key={`${item.id}:${item.revision}`}
             role={isAlert ? "alert" : "status"}
             aria-live={isAlert ? "assertive" : "polite"}
             data-toast-id={item.id}

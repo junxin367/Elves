@@ -285,7 +285,10 @@ function useInstanceMutations(params: {
           instance: inst,
         });
         if (!refs.mountedRef.current || refs.selectedIdRef.current !== id || runtimeBridge.platform.authorizationScope() !== savedScope) {
-          return "保存结果不属于当前实例或授权。";
+          // 按 6072e9be6 恢复（LP-0712）：授权 scope 变更导致弹窗随页卸载时，仍通过全局 Toast 显式告知归属不匹配。
+          const mismatchMsg = "保存结果不属于当前实例或授权。";
+          showToast(mismatchMsg, { variant: "error" });
+          return mismatchMsg;
         }
         if (identity !== adapters.instance.getInstanceSettingsIdentity(id, "general", inst)) {
           throw new Error("实例或服务已变化，请重新读取核对保存结果。");
@@ -331,6 +334,11 @@ function useInstanceMutations(params: {
         patchIo({ statusMessage: formatSaveSuccessMessage(patch, updated.backend) });
         return "";
       } catch (error) {
+        if (runtimeBridge.platform.authorizationScope() !== savedScope) {
+          const msg = "保存结果不属于当前实例或授权。";
+          showToast(msg, { variant: "error" });
+          return msg;
+        }
         const failure = `${toSettingsApiError(error, "保存实例设置失败。").message} 未自动重复保存，请重新读取核对。`;
         if (refs.mountedRef.current && refs.selectedIdRef.current === id && runtimeBridge.platform.authorizationScope() === savedScope) {
           setRecord(before);
@@ -579,7 +587,7 @@ function useInstancesController(props: InstancesSectionProps) {
     const runtimePhase = runtimeRef.current?.runtimeOpsRef.current[curId]?.phase ?? "idle";
     if (runtimePhase === "checking" || runtimePhase === "upgrading" || runtimePhase === "installing") return;
     core.refs.externalRefreshRef.current = false;
-    triggerRefresh(curId);
+    triggerRefresh(curId, { force: true });
   }, [active, core.refs, triggerRefresh]);
 
   const auth = useInstanceAuthController({

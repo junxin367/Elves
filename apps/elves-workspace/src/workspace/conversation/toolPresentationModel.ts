@@ -531,7 +531,9 @@ export type ToolHydrateAction = { readonly type: "start" } | { readonly type: "s
 export function resolveToolHydrateFailure(error: unknown, defaultLabel = "加载完整输出"): ToolHydrateFailureResult {
   const syncing = isSessionStoreSyncingError(error);
   const buttonLabel = syncing ? "重试加载完整输出" : defaultLabel || "加载完整输出";
-  const reason = error instanceof Error && error.message ? error.message : typeof error === "string" && error.trim() ? error.trim() : "";
+  const rawReason = error instanceof Error && error.message ? error.message.trim() : typeof error === "string" && error.trim() ? error.trim() : "";
+  // 当服务端返回空 error（HTTP 500 { ok: false, error: "" }）时，传输层合成的裸 "HTTP 500" 按空原因处理以输出带句号兜底文案。（LP-0635）
+  const reason = /^HTTP\s+\d{3}$/iu.test(rawReason) ? "" : rawReason;
   const errorText = syncing ? sessionStoreSyncingMessage(error) : reason ? `加载完整输出失败：${reason}` : "加载完整输出失败，请重试。";
   return { syncing, buttonLabel, errorText };
 }

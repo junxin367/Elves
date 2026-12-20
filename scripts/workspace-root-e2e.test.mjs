@@ -1380,7 +1380,7 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
         const instancesTab = `Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === "会话实例")`;
         await waitFor(cdp, `Boolean(${instancesTab})`);
         await cdp.eval(`(${instancesTab}).click()`);
-        const toggle = '[aria-label="显示此实例"]';
+        const toggle = "#settings-general-display";
         await waitFor(
           cdp,
           `document.querySelector('[data-testid="settings-section-instances"]')?.innerText.includes("Antigravity 本机") && document.querySelector('${toggle}')?.getAttribute("aria-checked") === "false"`,

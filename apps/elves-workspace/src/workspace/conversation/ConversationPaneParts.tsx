@@ -66,6 +66,7 @@ export interface ConversationTranscriptStageProps {
     readonly transcriptHostRef: React.RefObject<HTMLDivElement | null>;
     readonly localScrollAnchorRef: React.RefObject<ScrollAnchorController | null>;
     readonly handleScrollAnchorRef: (controller: ScrollAnchorController | null) => void;
+    readonly handleRegisterScrollToItem: (fn: ((itemId: string) => boolean) | null) => void;
   };
   readonly state: {
     readonly visibleItems: readonly TranscriptItem[];
@@ -540,12 +541,14 @@ export function usePaneMediaAndJumpActions({
   interactions,
   transcriptHostRef,
   localScrollAnchorRef,
+  scrollToItemRef,
   lightboxTriggerRef,
 }: {
   readonly props: ConversationPaneProps;
   readonly interactions: ReturnType<typeof useConversationPaneInteractions>;
   readonly transcriptHostRef: React.RefObject<HTMLDivElement | null>;
   readonly localScrollAnchorRef: React.RefObject<ScrollAnchorController | null>;
+  readonly scrollToItemRef: React.RefObject<((itemId: string) => boolean) | null>;
   readonly lightboxTriggerRef: React.RefObject<HTMLElement | null>;
 }) {
   // 按 6072e9be6 恢复（LP-0753）：旧位置 assets/harness/markdown-renderer.js:1285 & workspace-preview.js:299-301
@@ -590,12 +593,13 @@ export function usePaneMediaAndJumpActions({
       void locateQuoteFromConversationPane(quote, {
         hostEl: transcriptHostRef.current,
         controller: localScrollAnchorRef.current,
+        scrollToItem: itemId => scrollToItemRef.current?.(itemId) ?? false,
         openChange: propOnOpenChangeLink,
         openFile: propOnOpenFileLink,
         onNotice: propOnQuoteNotice,
       });
     },
-    [localScrollAnchorRef, propOnJumpToQuoteSource, propOnOpenChangeLink, propOnOpenFileLink, propOnQuoteNotice, transcriptHostRef],
+    [localScrollAnchorRef, propOnJumpToQuoteSource, propOnOpenChangeLink, propOnOpenFileLink, propOnQuoteNotice, scrollToItemRef, transcriptHostRef],
   );
 
   const paneInteractions = useMemo(

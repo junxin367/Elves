@@ -15,6 +15,8 @@ export interface SettingsNavSidebarProps {
   showBackAction: boolean;
   /** 手机独立覆盖层（对齐 6072e9be6 `.appearance-screen[data-settings-mobile=true]`），决定是否显示顶部关闭按钮。 */
   mobileOverlay: boolean;
+  /** Android 通知页在途操作期间禁用通知导航入口防重入并发读（LP-0434 按 6072e9be6 恢复）。 */
+  notificationsBusy?: boolean;
   onSelectPage: (pageId: SettingsPageId) => void;
   onPreloadPage: (pageId: SettingsPageId) => void;
   onRequestBack: () => void;
@@ -39,6 +41,7 @@ export function SettingsNavSidebar({
   fromLogin,
   showBackAction,
   mobileOverlay,
+  notificationsBusy = false,
   onSelectPage,
   onPreloadPage,
   onRequestBack,
@@ -91,7 +94,7 @@ export function SettingsNavSidebar({
             {group.items.map(item => {
               const active = item.id === currentPage;
               const availability = getSettingsPageAvailability(item.id, navContext);
-              const navDisabled = fromLogin && Boolean(item.requiresConnection);
+              const navDisabled = (fromLogin && Boolean(item.requiresConnection)) || (item.id === "notifications" && notificationsBusy);
               return (
                 <button
                   key={item.id}

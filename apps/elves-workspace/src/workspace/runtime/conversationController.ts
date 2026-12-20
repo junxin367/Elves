@@ -31,7 +31,7 @@ import { session as coreSession } from "../../protocol/core/state";
 import { SESSION_STORE_SYNCING_ERROR_CODE, isSessionStoreSyncingError, sessionStoreSyncingMessage } from "../../protocol/core/store";
 import { transcriptCache } from "../../protocol/core/stores";
 import { randomId } from "../../protocol/core/util";
-import { confirmAction as protocolConfirmAction } from "../../protocol/ui/host-hooks";
+import { notice, confirmAction as protocolConfirmAction, syncNoticeOwner } from "../../protocol/ui/host-hooks";
 import {
   editingMessage,
   isLocalMessageEditInFlight,
@@ -1676,7 +1676,10 @@ class ConversationControllerRuntime {
         const receiptId = str(e.receiptId);
         const turnId = str(e.turnId);
         const itemId = str(e.itemId);
-        this.compactions.set(threadId, { threadId, state, receiptId, turnId, itemId, acknowledged: e.acknowledged === true, updatedAt });
+        const restored: CompactionRecord = { threadId, state, receiptId, turnId, itemId, acknowledged: e.acknowledged === true, updatedAt };
+        this.compactions.set(threadId, restored);
+        // 按 6072e9be6 恢复（LP-0573）：恢复持久化未结压缩回执时同步写入 liveStore，确保冷启动首屏渲染待核对恢复横幅。
+        this.deps.liveStore.getState().ingestStatus(threadId, { compaction: toStoreCompaction(restored, updatedAt), updatedAt });
       }
     } catch {}
   }
@@ -2542,7 +2545,16 @@ class ConversationControllerRuntime {
   ): void {
     const { compaction: rawComp, ...restThread } = thread;
     const updatedAt = this.deps.now();
-    const compPatch = rawComp ? { compaction: toStoreCompaction(rawComp, updatedAt) } : {};
+    // 按 6072e9be6 恢复（LP-0573）：若本地存在未结压缩锁定记录（unknown/pending/running），
+    // 服务端快照返回 idle 不得静默抹除本地恢复横幅，须保留至回执核对或人工确认解锁。
+    const localComp = this.compactions.get(threadId);
+    const localLocked = Boolean(localComp && localComp.state !== "idle");
+    const rawCompState =
+      rawComp && typeof rawComp === "object" && typeof (rawComp as { readonly state?: unknown }).state === "string"
+        ? (rawComp as { readonly state: string }).state
+        : "idle";
+    const effectiveComp = localLocked && rawCompState === "idle" ? localComp : rawComp;
+    const compPatch = effectiveComp ? { compaction: toStoreCompaction(effectiveComp, updatedAt) } : {};
     const live = this.deps.liveStore.getState();
     live.ingestThreadMeta(threadId, {
       ...restThread,
@@ -2564,14 +2576,17 @@ class ConversationControllerRuntime {
     if (hasExplicitExternalWriter) {
       this.syncSidebarExternalWriter(threadId, thread.externalWriter as boolean);
     }
-    // 按 6072e9be6 恢复（LP-0094）：服务端回读确认压缩状态（尤其复位 idle）时同步本地 compactions 记录，确保停止压缩回读后恢复发送状态。
+    // 按 6072e9be6 恢复（LP-0094 / LP-0573）：服务端回读确认压缩状态（尤其 running 停止后复位 idle）时同步本地 compactions 记录；
+    // 但本地处于未结 unknown 锁定时，服务端 idle 快照不得静默清除本地恢复横幅，须留待回执核对或人工确认解锁。
     if (rawComp && typeof rawComp.state === "string" && ["idle", "pending", "running", "unknown"].includes(rawComp.state)) {
-      this.setCompactionRecord(threadId, {
-        state: rawComp.state as CompactionRecord["state"],
-        turnId: rawComp.turnId ?? null,
-        itemId: rawComp.itemId ?? null,
-        ...(rawComp.state === "running" ? { nativeConfirmed: true } : {}),
-      });
+      if (!(rawComp.state === "idle" && localComp?.state === "unknown")) {
+        this.setCompactionRecord(threadId, {
+          state: rawComp.state as CompactionRecord["state"],
+          turnId: rawComp.turnId ?? null,
+          itemId: rawComp.itemId ?? null,
+          ...(rawComp.state === "running" ? { nativeConfirmed: true } : {}),
+        });
+      }
     }
     syncQueueSnapshot(this.deps.liveStore, threadId, thread, { authoritative: true, updatedAt });
     this.syncSidebarActiveQueue(threadId, thread);
@@ -2649,6 +2664,8 @@ class ConversationControllerRuntime {
         setPendingOpenReadVersion(this.paneIdentity.bindingEpoch);
       }
       this.deps.sessionStore.getState().syncFromCoreState({ selectedThreadId: id });
+      // 按 6072e9be6 恢复（LP-0019）：主会话切换写入新 selectedThreadId 后立即校验通知归属，收起归属旧会话的失效提示。
+      syncNoticeOwner();
       // 按 v0.1.3 基线还原（UIP-0037 / selection-state.js:40）：主面板选中或切换会话时立即同步地址栏为 #thread=<id>。
       syncThreadHash(id, { replace: opts.replaceHistory === true });
     }
@@ -4742,13 +4759,14 @@ class ConversationControllerRuntime {
       const locked = this.getCompactionRecord(id).state !== "idle";
       const reason = locked ? String(compactionQueueSendReason(id) || "") : "";
       const message = locked ? reason || "压缩尚未结束，可继续编辑并发送普通消息到原生队列，压缩完成后执行。" : "已确认压缩结束，可以继续发送消息。";
-      this.onNoticeFn?.(message, Boolean(reason));
+      // 按 6072e9be6 恢复（LP-0019）：经 host-hooks.notice 绑定会话归属 isSameOwner，切换会话时 syncNoticeOwner 自动收起旧归属通知。
+      notice(message, Boolean(reason), isSameOwner);
       return true;
     } catch (error) {
       const errObj = error as { readonly name?: string; readonly message?: string } | null;
       if (errObj?.name === "AbortError" || !isSameOwner()) return false;
       const msg = error instanceof Error && error.message ? error.message : String(errObj?.message || "读取失败");
-      this.onNoticeFn?.(`重新读取压缩状态失败：${msg}`, true);
+      notice(`重新读取压缩状态失败：${msg}`, true, isSameOwner);
       return false;
     }
   };

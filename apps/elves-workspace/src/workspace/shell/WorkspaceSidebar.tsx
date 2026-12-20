@@ -45,7 +45,7 @@ import {
   VirtualizedSidebarList,
 } from "../../engines/virtual/index";
 import { type PressFreezeGate, createPressFreezeGate } from "../../engines/virtual/sidebarTree";
-import type { WorkspaceInstanceSummary } from "../../stores/sessionStore";
+import { type WorkspaceInstanceSummary, useSessionStore } from "../../stores/sessionStore";
 import { validRelatedThreadId } from "../../protocol/session/capabilities";
 import { MAIN_RECEIPT_OWNER_KEY, type ReceiptStoreHook, sideReceiptOwnerKey, useReceiptStore } from "../../stores/receiptStore";
 import { useThreadLiveStore } from "../../stores/threadLiveStore";
@@ -66,7 +66,7 @@ import {
   createSidebarHiddenRenderController,
   isWorkspaceDocumentHidden,
 } from "../runtime/eventsBridge";
-import { resolveInstanceFilterTriggerKeyAction, resolveSidebarSearchKeyAction } from "../runtime/sidebarController";
+import { INSTANCE_FILTER_MENU_ITEM_SELECTOR, resolveInstanceFilterTriggerKeyAction, resolveSidebarSearchKeyAction } from "../runtime/sidebarController";
 import { MobileBottomNav } from "./MobileBottomNav";
 import {
   FolderClosedIcon,
@@ -332,6 +332,7 @@ export interface LiveThreadDeletionConflictSnapshot {
       string,
       | {
           readonly status?: string | { readonly type?: string | null } | null;
+          readonly turns?: readonly { readonly status?: string | { readonly type?: string | null } | null }[] | null;
           readonly compaction?: { readonly state?: string | null; readonly active?: boolean | null } | null;
         }
       | undefined
@@ -351,8 +352,8 @@ export interface LiveThreadDeletionConflictSnapshot {
   >;
 }
 
-// 按 6072e9be6 恢复（LP-0735）：旧位置 assets/harness/features/sidebar/list.js:194 & thread-deletion.js:167-183；
-// 当调用方未显式传入 deletionConflictIds 时，按目标会话实时执行/停止/待确认回执/压缩/审批/侧栏忙判定删除冲突，绝不误伤其他空闲会话。
+// 按 6072e9be6 恢复（LP-0735 / LP-0838）：旧位置 assets/harness/features/sidebar/list.js:194 & thread-deletion.js:167-183；
+// 当调用方未显式传入 deletionConflictIds 时，按目标会话实时执行（active/running/inProgress 及运行中轮次）/停止/待确认回执/压缩/审批/侧栏忙判定删除冲突，绝不误伤其他空闲会话。
 export function hasLiveThreadDeletionConflict(threadId: string, snapshot: LiveThreadDeletionConflictSnapshot): boolean {
   const id = typeof threadId === "string" ? threadId.trim() : "";
   if (!id) return false;
@@ -362,8 +363,18 @@ export function hasLiveThreadDeletionConflict(threadId: string, snapshot: LiveTh
   const sideOwner = snapshot.receiptOwners[sideReceiptOwnerKey(id)];
   const selectedIsTarget = snapshot.selectedThreadId === id;
   const liveStatusType = typeof liveSlice?.status === "string" ? liveSlice.status : liveSlice?.status?.type;
+  const liveStatusActive =
+    liveStatusType === "inProgress" ||
+    liveStatusType === "active" ||
+    liveStatusType === "running" ||
+    Boolean(
+      liveSlice?.turns?.some(turn => {
+        const ts = typeof turn?.status === "string" ? turn.status : turn?.status?.type;
+        return ts === "inProgress";
+      }),
+    );
   if (
-    (selectedIsTarget && (liveStatusType === "inProgress" || mainOwner?.activities?.busy === true || mainOwner?.activities?.stopping === true)) ||
+    (selectedIsTarget && (liveStatusActive || mainOwner?.activities?.busy === true || mainOwner?.activities?.stopping === true)) ||
     sideOwner?.activities?.busy === true ||
     sideOwner?.activities?.stopping === true
   ) {
@@ -379,6 +390,22 @@ export function hasLiveThreadDeletionConflict(threadId: string, snapshot: LiveTh
     if (owner.questions?.some(item => item.threadId === id && (item.status === "submitting" || item.status === "confirming"))) return true;
   }
   return false;
+}
+
+// 按 6072e9be6 恢复（LP-0743）：删除记录以 deviceId 为键落盘，而 sidebarStore.scope 为 JSON 数组 '["<deviceId>", <time>]'；
+// 统一解析真实 deviceId，避免右键菜单查不到 unknown 删除记录而漏显「核对删除结果」。
+export function resolveDeletionDeviceId(sessionDeviceId: string | null | undefined, scope: string | null | undefined): string {
+  const direct = typeof sessionDeviceId === "string" ? sessionDeviceId.trim() : "";
+  if (direct) return direct;
+  const rawScope = typeof scope === "string" ? scope.trim() : "";
+  if (!rawScope) return "";
+  if (rawScope.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(rawScope);
+      if (Array.isArray(parsed) && typeof parsed[0] === "string" && parsed[0].trim()) return parsed[0].trim();
+    } catch {}
+  }
+  return rawScope;
 }
 
 /** 侧栏首次加载态纯骨架：遵循 DESIGN.md 第 28 / 102 条，整行纯骨架且不叠放冗余文字。 */
@@ -1051,16 +1078,24 @@ function SidebarToolbar({
     if (!instanceMenuOpen || pendingInstanceFocusEdgeRef.current === null || typeof document === "undefined") return undefined;
     const edge = pendingInstanceFocusEdgeRef.current;
     pendingInstanceFocusEdgeRef.current = null;
-    const frame = requestAnimationFrame(() => {
-      const items = document.querySelectorAll<HTMLElement>('.sidebar-instance-filter-popup [role="menuitem"]:not([disabled])');
+    let frame2 = 0;
+    const applyFocus = () => {
+      const items = document.querySelectorAll<HTMLElement>(INSTANCE_FILTER_MENU_ITEM_SELECTOR);
       if (items.length === 0) return;
       const target = edge === "last" ? items[items.length - 1] : items[0];
       if (target) {
         target.focus();
         target.scrollIntoView({ block: "nearest" });
       }
+    };
+    const frame1 = requestAnimationFrame(() => {
+      applyFocus();
+      frame2 = requestAnimationFrame(applyFocus);
     });
-    return () => cancelAnimationFrame(frame);
+    return () => {
+      cancelAnimationFrame(frame1);
+      if (frame2) cancelAnimationFrame(frame2);
+    };
   }, [instanceMenuOpen]);
   useLayoutEffect(() => {
     if (!searchSwapMountedRef.current) {
@@ -1409,6 +1444,8 @@ export function WorkspaceSidebar({
   const storeSidebarComplete = sidebarStore(state => state.sidebarComplete);
   const storeDeletions = sidebarStore(state => state.deletions);
   const storeScope = sidebarStore(state => state.scope);
+  const sessionDeviceId = useSessionStore(state => state.deviceId);
+  const deletionDeviceId = useMemo(() => resolveDeletionDeviceId(sessionDeviceId, storeScope), [sessionDeviceId, storeScope]);
   const storeUnreadPendingIds = sidebarStore(state => state.unreadPendingIds);
   const storeDemotionTick = sidebarStore(state => state.priorityDemotionState.demotionTick);
   const storePressingSidebar = sidebarStore(state => state.priorityDemotionState.pressingSidebar);
@@ -1602,9 +1639,11 @@ export function WorkspaceSidebar({
       if (controlledThreadDeletions && Object.hasOwn(controlledThreadDeletions, threadId)) {
         return controlledThreadDeletions[threadId] ?? null;
       }
-      return sidebarStore.getState().getThreadDeletion(threadId, storeScope);
+      // 显式依赖 storeDeletions 并在 LP-0743 中以真实 deletionDeviceId 查询，确保矛盾删除写入 unknown 后菜单立即切换「核对删除结果」。
+      void storeDeletions;
+      return sidebarStore.getState().getThreadDeletion(threadId, deletionDeviceId);
     },
-    [controlledThreadDeletions, sidebarStore, storeScope],
+    [controlledThreadDeletions, deletionDeviceId, sidebarStore, storeDeletions],
   );
 
   const deletedThreadIdSet = useMemo(() => {
@@ -1615,10 +1654,10 @@ export function WorkspaceSidebar({
       }
     }
     for (const rec of Object.values(storeDeletions)) {
-      if (rec.deviceId === storeScope && rec.state === "deleted") ids.add(rec.threadId);
+      if ((rec.deviceId === deletionDeviceId || rec.deviceId === storeScope) && rec.state === "deleted") ids.add(rec.threadId);
     }
     return ids;
-  }, [controlledThreadDeletions, storeDeletions, storeScope]);
+  }, [controlledThreadDeletions, deletionDeviceId, storeDeletions, storeScope]);
 
   const searchControlRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -2344,11 +2383,12 @@ export function WorkspaceSidebar({
           ...openInSubmenu,
         };
       }
-      // 按 6072e9be6 恢复（LP-0197）：旧位置 assets/harness/features/sidebar/list.js:2002-2016；透传禁用原因至菜单项 title。
+      // 按 6072e9be6 恢复（LP-0197 / LP-0741）：旧位置 assets/harness/features/sidebar/list.js:2002-2016；透传禁用原因至菜单项 title 与 aria-label。
       return {
         id: desc.id,
         label: desc.label,
         title: desc.accessibleLabel,
+        ariaLabel: desc.accessibleLabel,
         icon: mapActionIcon(desc.icon),
         danger: desc.danger,
         disabled: desc.disabled,
@@ -2524,39 +2564,42 @@ export function WorkspaceSidebar({
             <span className="min-w-0 truncate">{row.label}</span>
           </span>
 
-          <button
-            type="button"
-            data-row-menu-button="true"
-            disabled={rowMenuDisabled}
-            aria-haspopup="menu"
-            aria-expanded={isProjectMenuOpen}
-            aria-label={`项目「${row.label}」更多操作`}
-            onClick={event => {
-              event.preventDefault();
-              event.stopPropagation();
-              if (rowMenuDisabled) return;
-              const rect = event.currentTarget.getBoundingClientRect();
-              openMenuAt({ x: Math.round(rect.right), y: Math.round(rect.bottom) }, { restoreFocusOnClose: true, restoreFocusTarget: event.currentTarget });
-            }}
-            onKeyDown={event => {
-              handleRowMenuButtonKeyDown(event, { disabled: rowMenuDisabled, onOpenMenu: openMenuAt });
-            }}
-            className={cn(
-              // 按 v0.1.3 基线还原（UIP-0074 / UIP-0123，tokens.css:142 & layout.css:273）：项目分组标题行“…”图标继承主前景色 text-fg（深色 rgb(212, 212, 212)）、悬停保持透明无灰底，
-              // 右外边距还原为 2px（mr-[2px]，桌面 16px 图标 x=293px），移动端常显分支（showRowMenuAlways / max-[760px] / hover:none）同步对齐。
-              "elves-focus-ring mr-[2px] inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--radius-control,8px)] border-0 bg-transparent p-0 text-fg transition-opacity duration-150 active:enabled:opacity-65 focus-visible:opacity-100 disabled:cursor-not-allowed disabled:opacity-45",
-              showRowMenuAlways || isProjectMenuOpen
-                ? "opacity-100"
-                : "opacity-0 group-hover/project:opacity-100 max-[760px]:opacity-100 [@media(hover:none)]:opacity-100",
-            )}
-          >
-            {/* 对齐 6072e9be6 shared-ui.css:352：侧栏项目行「…」操作按钮图标保持 16px。 */}
-            <Icon name="moreHorizontal" size={16} />
-          </button>
+          {/* 按 6072e9be6 恢复（LP-0182）：设备级 session.readOnly === true 时 DOM 不渲染项目行菜单按钮。 */}
+          {!readOnly ? (
+            <button
+              type="button"
+              data-row-menu-button="true"
+              disabled={rowMenuDisabled}
+              aria-haspopup="menu"
+              aria-expanded={isProjectMenuOpen}
+              aria-label={`项目「${row.label}」更多操作`}
+              onClick={event => {
+                event.preventDefault();
+                event.stopPropagation();
+                if (rowMenuDisabled) return;
+                const rect = event.currentTarget.getBoundingClientRect();
+                openMenuAt({ x: Math.round(rect.right), y: Math.round(rect.bottom) }, { restoreFocusOnClose: true, restoreFocusTarget: event.currentTarget });
+              }}
+              onKeyDown={event => {
+                handleRowMenuButtonKeyDown(event, { disabled: rowMenuDisabled, onOpenMenu: openMenuAt });
+              }}
+              className={cn(
+                // 按 v0.1.3 基线还原（UIP-0074 / UIP-0123，tokens.css:142 & layout.css:273）：项目分组标题行“…”图标继承主前景色 text-fg（深色 rgb(212, 212, 212)）、悬停保持透明无灰底，
+                // 右外边距还原为 2px（mr-[2px]，桌面 16px 图标 x=293px），移动端常显分支（showRowMenuAlways / max-[760px] / hover:none）同步对齐。
+                "elves-focus-ring mr-[2px] inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--radius-control,8px)] border-0 bg-transparent p-0 text-fg transition-opacity duration-150 active:enabled:opacity-65 focus-visible:opacity-100 disabled:cursor-not-allowed disabled:opacity-45",
+                showRowMenuAlways || isProjectMenuOpen
+                  ? "opacity-100"
+                  : "opacity-0 group-hover/project:opacity-100 max-[760px]:opacity-100 [@media(hover:none)]:opacity-100",
+              )}
+            >
+              {/* 对齐 6072e9be6 shared-ui.css:352：侧栏项目行「…」操作按钮图标保持 16px。 */}
+              <Icon name="moreHorizontal" size={16} />
+            </button>
+          ) : null}
         </div>
       );
     },
-    [buildRowContextMenuHandlers, contextMenuOpen, contextMenuTarget, rowMenuDisabled, showRowMenuAlways],
+    [buildRowContextMenuHandlers, contextMenuOpen, contextMenuTarget, readOnly, rowMenuDisabled, showRowMenuAlways],
   );
 
   const renderThreadRow = useCallback(
@@ -2586,6 +2629,7 @@ export function WorkspaceSidebar({
             status={status}
             badges={badges}
             disabled={rowMenuDisabled}
+            hideMenuButton={readOnly}
             hideMenuOnTouch={showRowMenuAlways}
             menuOpen={contextMenuOpen && contextMenuTarget?.kind === "thread" && contextMenuTarget.thread.id === thread.id}
             onOpenMenu={openMenuAt}
@@ -2600,6 +2644,7 @@ export function WorkspaceSidebar({
       getThreadDeletion,
       openThreadContextMenu,
       prefetchThreadOpenInTargets,
+      readOnly,
       rowMenuDisabled,
       showMultiInstanceBadge,
       showRowMenuAlways,

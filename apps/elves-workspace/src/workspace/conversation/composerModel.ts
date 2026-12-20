@@ -459,6 +459,7 @@ export function createDraftPersistenceAdapter(
       }
     },
     async deleteDraft(scope, threadId) {
+      if (!isOwnedScope(scope)) return;
       const key = resolveDraftKey(threadId);
       const storageKey = draftStorageKey(scope, key);
       await backing.remove(storageKey);

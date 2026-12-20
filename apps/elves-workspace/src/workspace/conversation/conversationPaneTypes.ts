@@ -294,6 +294,8 @@ export interface ConversationPaneProps extends Partial<ConversationDockStageOpti
   readonly onRetryHistory?: () => void;
   /** 按 6072e9be6 恢复（LP-0566）：旧位置 assets/harness/features/conversation/history.js:809-832；历史未初始化时不误显空会话 */
   readonly historyInitialized?: boolean;
+  /** 按 6072e9be6 恢复（LP-0476）：向宿主注册展开折叠输入区/审批紧凑态回调，供右侧 Reader 代码引用成功后联动展开。 */
+  readonly onRegisterExpandComposerForQuote?: (fn: ((opts?: { readonly expandApproval?: boolean }) => void) | null) => void;
   /** 按 6072e9be6 恢复（LP-0657 / LP-0848）：旧位置 assets/harness/features/quotes/toolbar.js:239-246；划词工具条复制回调 */
   readonly onCopySelection?: (text: string) => void;
   /** 按 6072e9be6 恢复（LP-0561）：分支来源会话横幅（「继续自聊天：<原会话>」）及点击跳转回调 */

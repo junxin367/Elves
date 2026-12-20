@@ -375,9 +375,12 @@ export function normalizeThreadStatusType(status: ThreadStatusValue | undefined)
 export function isThreadSliceActive(slice: ThreadLiveSlice | null | undefined): boolean {
   if (!slice) return false;
   if (isActiveStatusType(normalizeThreadStatusType(slice.status))) return true;
+  // 按 6072e9be6 恢复（LP-0489）：ingestStatus 仅更新 slice.status 以保持 slice.thread 对象引用不变；
+  // 判定活跃态时以实时权威 slice.status 覆盖快照残留的 thread.status，避免 thread/status/changed(idle) 后仍误判执行中。
+  const effectiveThread = slice.thread && slice.status !== null && slice.status !== undefined ? { ...slice.thread, status: slice.status } : slice.thread;
   return Boolean(
     isLiveStoreActive({
-      thread: slice.thread,
+      thread: effectiveThread,
       turns: new Map(slice.turns.map(turn => [turn.id, turn])),
     }),
   );

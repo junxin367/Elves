@@ -741,10 +741,15 @@ export function ConversationNamingSection({ runtimeBridge, adapters, active = tr
           </RevalidatingContainer>
 
           {/* 用户要求全部设置页操作栏统一置于卡片外部底部、采用“左状态 + 右按钮”同行底栏（margin-top: 14px），「重新读取」统一使用 secondary 描边按钮；移除设置页“上次自动命名失败”提示条。 */}
+          {/* 按 6072e9be6 恢复（LP-0686）：补齐底栏重新读取与保存按钮空闲/忙碌态无障碍名称。 */}
           <SettingsPageFooter
             className="mt-3.5"
             status={showInitialSkeleton ? "" : ctrl.statusMessage}
             statusTone={showInitialSkeleton ? "muted" : ctrl.statusTone}
+            reloadAriaLabel="重新读取会话命名设置"
+            reloadBusyAriaLabel="正在重新读取"
+            saveAriaLabel="保存会话命名设置"
+            saveBusyAriaLabel="正在保存会话命名设置"
             onReload={() => {
               if (dirty) ctrl.setReloadConfirmOpen(true);
               else void ctrl.loadPageData(true);

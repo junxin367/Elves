@@ -73,7 +73,13 @@ export function ThemeModeCards({ bridge, appearanceState, onAppearanceUpdated, c
   const selectedMode: ThemeModeCardId = appearanceState.themeMode === "auto" ? "auto" : appearanceState.theme;
   const showAndroidLuxRow = isAndroid && appearanceState.themeMode === "auto";
   const luxBounds = APPEARANCE_BOUNDS.automaticThemeLightLux;
-  const currentLightLux = clampAutomaticThemeLightLux(bridge.appearance.currentAutomaticThemeLightLux());
+  const syncedLightLux = clampAutomaticThemeLightLux(appearanceState.automaticThemeLightLux ?? bridge.appearance.currentAutomaticThemeLightLux());
+  // 按 6072e9be6 恢复（LP-0428）：维护受控光照阈值状态并与外部 appearanceState 同步，确保拖动滑块当帧更新 value 与 output 不回弹旧值。
+  const [lightLux, setLightLux] = useState<number>(syncedLightLux);
+  useEffect(() => {
+    setLightLux(syncedLightLux);
+  }, [syncedLightLux]);
+  const currentLightLux = lightLux;
 
   const handleSelectMode = (mode: ThemeModeCardId) => {
     bridge.appearance.setAppearanceThemeMode(mode === "auto" ? "auto" : "manual", {
@@ -86,6 +92,7 @@ export function ThemeModeCards({ bridge, appearanceState, onAppearanceUpdated, c
     const parsed = Number(rawValue);
     if (!Number.isInteger(parsed)) return;
     if (bridge.appearance.setAutomaticThemeLightLux(parsed)) {
+      setLightLux(clampAutomaticThemeLightLux(parsed));
       onAppearanceUpdated();
     }
   };

@@ -1302,6 +1302,13 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
           clearDemotionTimers();
           clearPersistedPriorityOrder(scope);
         }
+        // 按 6072e9be6 恢复（LP-0741 / LP-0310）：服务端权威确认共享侧栏偏好后同步落盘，
+        // 供同 scope 重载冷启动或后续共享设置读取失败（如 GET 500）时保留上次已确认视图而不修改 sharedPreferencesReady。
+        if (ready && scope && sidebar && getLocalStorage()) {
+          try {
+            getPreferenceStore().write(scope, sidebar as Readonly<Record<string, unknown>>);
+          } catch {}
+        }
 
         set(state => ({
           scope,

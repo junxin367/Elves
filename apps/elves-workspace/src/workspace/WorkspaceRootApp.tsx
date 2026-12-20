@@ -226,6 +226,7 @@ import {
   resolveAnyBackendConnected,
   resolveApprovalsAllowed,
   resolveBackendConnected,
+  installSessionWindowTitleObserver,
   resolveSessionWindowDocumentTitle,
 } from "./workspaceViewProjectors";
 
@@ -575,6 +576,7 @@ export async function runGuardedSessionSwitch<TDraft>(params: {
   readonly afterDraftFocus?: () => Promise<void> | void;
   readonly selectAndLoadThread?: (() => Promise<void>) | null;
   readonly onLoadError?: (err: unknown) => void;
+  readonly throwOnLoadError?: boolean;
   readonly onFinally?: () => void;
 }): Promise<boolean> {
   const isCurrent = () => params.getEpoch() === params.switchEpoch;
@@ -590,7 +592,10 @@ export async function runGuardedSessionSwitch<TDraft>(params: {
   try {
     await params.selectAndLoadThread();
   } catch (err) {
-    if (isCurrent()) params.onLoadError?.(err);
+    if (isCurrent()) {
+      params.onLoadError?.(err);
+      if (params.throwOnLoadError === true) throw err;
+    }
   } finally {
     params.onFinally?.();
   }
@@ -3331,6 +3336,10 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       }),
     [authState.authenticated, authState.readOnly, creating, mainThreadMissing, selectedThreadId, threadSlice?.externalWriter, threadSlice?.thread],
   );
+  const expandComposerForQuoteRef = useRef<((opts?: { readonly expandApproval?: boolean }) => void) | null>(null);
+  const handleRegisterExpandComposerForQuote = useCallback((fn: ((opts?: { readonly expandApproval?: boolean }) => void) | null) => {
+    expandComposerForQuoteRef.current = fn;
+  }, []);
   const aux = useWorkspaceRootAux({
     ownerKey: OWNER,
     authenticated: authState.authenticated,
@@ -3372,6 +3381,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     // Fast 开关保存失败时通过 reloadThread 核对服务端会话详情。
     onReloadThread: threadId => conversation.reloadThread(threadId),
     composerEditorHandleRef,
+    // 按 6072e9be6 恢复（LP-0476）：Reader 代码/Diff/文件引用成功后展开审批紧凑态与折叠输入区。
+    onExpandComposerForQuote: opts => expandComposerForQuoteRef.current?.(opts),
     isDraftRebinding: () => draftRebindingRef.current,
     draftRebindSeq,
   });
@@ -3497,6 +3508,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       readonly retainDraft?: boolean;
       readonly force?: boolean;
       readonly focus?: boolean;
+      readonly throwOnLoadError?: boolean;
     }) => {
       setActiveRoute("sessions");
       // 按 6072e9be6 恢复（LP-0019）：切换会话或新建页时校验通知归属，失效归属通知自动淡出收起。
@@ -3558,6 +3570,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         }
         workspaceStores.receipt.getState().resetOwnerRequests(OWNER);
         workspaceStores.syncFromCoreState({ selectedThreadId: null });
+        syncNoticeOwner();
         setCreating(true);
         setSelectedProjectId(opts.projectId ?? null);
         if (!opts.retainDraft) {
@@ -3697,6 +3710,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           const errorCode = isSessionStoreSyncingError(err) ? SESSION_STORE_SYNCING_ERROR_CODE : null;
           setThreadLoadError({ threadId: opts.thread.id, message: msg, errorCode });
         },
+        throwOnLoadError: opts.throwOnLoadError,
         onFinally: () => {
           setLoadingThreadId(prev => (prev === opts.thread?.id ? null : prev));
         },
@@ -3729,6 +3743,11 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     sidebar: sessionState.sidebar,
     onSwitchSessionView: switchSessionView,
   });
+
+  // 按 6072e9be6 恢复（LP-0019）：会话、路由或授权域变更落地后再校验一次通知归属，避免切换前旧 selectedThreadId 尚未更新时漏收起。
+  useEffect(() => {
+    syncNoticeOwner();
+  }, [activeRoute, authState.authEpoch, authState.authScope, creating, selectedThreadId]);
 
   const handleSelectRoute = useCallback(
     async (nextRoute: MainNavRouteId): Promise<boolean> => {
@@ -4451,11 +4470,28 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       },
     };
     const confirmed = !creating && selectedThreadId ? receiptOwner?.confirmedMessages : undefined;
+    // 按 6072e9be6 恢复（LP-0618 / LP-0619）：按当前会话能力动态计算压缩期间不可排队原因，并透传模型目录供 modelChanged/modelRerouted 映射 displayName。
+    const memoThreadCaps =
+      threadRec?.capabilities && typeof threadRec.capabilities === "object" && !Array.isArray(threadRec.capabilities)
+        ? (threadRec.capabilities as Record<string, unknown>)
+        : null;
+    const resolvedCompactionQueueReason =
+      activeBackend === "claude" && memoThreadCaps?.queue === true
+        ? ""
+        : compactionState?.state === "unknown"
+          ? "压缩结果仍待确认，可继续编辑草稿；不会自动重发压缩请求，请查回执、重新读取或在本机核对后再发送。"
+          : compactionState?.state === "pending" && !compactionState.acknowledged && !compactionState.nativeConfirmed
+            ? "正在提交压缩请求，可继续编辑草稿。"
+            : authState.capabilities?.compactionQueueSend !== true
+              ? "当前服务尚不支持压缩期间发送排队消息，可继续编辑草稿；请更新远程服务或等待压缩完成。"
+              : "";
     // 按 6072e9be6 恢复（LP-0067）：向 projectTurnsToTranscript 统一透传 confirmedMessages 与 cwd，确保历史同步空档期即时展示已确认消息且不丢失工作区路径解析。
     const baseItems = projectTurnsToTranscript(threadSlice?.turns, {
       ...projectOpts,
       cwd: transcriptThreadCwd,
       confirmedMessages: confirmed,
+      models: modelState.list,
+      compactionQueueSendReason: resolvedCompactionQueueReason,
     });
     // 场景 04b：已有会话发送遇到鉴权失效、未登录或 CLI 启动/退出失败时，在会话流末尾展示统一无边框错误提示。（LP-0545 按 6072e9be6 恢复）
     const inlineErr = inlineErrorRevision >= 0 && !creating && selectedThreadId && !isRunning ? threadInlineError(selectedThreadId) : null;
@@ -4834,7 +4870,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           readOnly: mainThreadReadOnly,
           // 按 6072e9be6 恢复（LP-0242 / LP-0228）：按当前会话所属后端与主面板只读态独立裁决审批权限，不默认放行。
           canApprove: mainCanApprove,
-          canSwitchPermissionMode: sessionPermissionsSupported,
+          // 按 6072e9be6 恢复（LP-0170）：手机端整页查看侧边会话时关闭权限切换能力以隐藏工具栏权限按钮，返回主会话自动恢复。
+          canSwitchPermissionMode: sessionPermissionsSupported && !isViewingSideThread,
           // 按 6072e9be6 恢复（LP-0288 / LP-0291）：停止进行中或查看侧边会话（含手机/Android 整页侧边）时禁止消息编辑入口。
           canEditMessages: !isViewingSideThread && canEditMessagesForActivity({ readOnly: mainThreadReadOnly, stopping: isStoppingRun }),
         },
@@ -5147,17 +5184,29 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     return selectionHeaderText.title;
   }, [creating, selectionHeaderText.title]);
 
-  // 用户要求（独立会话窗口任务栏标题同步）：独立会话窗口跟随当前会话标题，非会话窗口与退出登录时保留原标题。
+  // 用户要求（独立会话窗口任务栏标题同步）：独立会话窗口跟随当前会话标题，非会话窗口与退出登录时保留原标题；
+  // 并经 installSessionWindowTitleObserver 监听 #thread-title 动态文本变更（LP-0016 / LP-0685）。
   const defaultTitleRef = useRef(typeof document !== "undefined" ? document.title : "Elves · 远程会话");
+  const isSessionAuthed = authState.authenticated && authState.phase === "connected";
+  const isSessionAuthedRef = useRef(isSessionAuthed);
+  isSessionAuthedRef.current = isSessionAuthed;
   useEffect(() => {
     if (!isSessionWindow || typeof document === "undefined") return;
     document.title = resolveSessionWindowDocumentTitle({
       isSessionWindow,
-      authenticated: authState.authenticated && authState.phase === "connected",
+      authenticated: isSessionAuthed,
       title: creating ? null : activeConversationTitle,
       fallbackTitle: defaultTitleRef.current,
     });
-  }, [activeConversationTitle, authState.authenticated, authState.phase, creating, isSessionWindow]);
+  }, [activeConversationTitle, creating, isSessionAuthed, isSessionWindow]);
+  useEffect(() => {
+    if (!isSessionWindow || typeof document === "undefined") return;
+    return installSessionWindowTitleObserver({
+      doc: document,
+      fallbackTitle: defaultTitleRef.current,
+      isAuthenticated: () => isSessionAuthedRef.current,
+    });
+  }, [isSessionWindow]);
 
   // 对齐 6072e9be6 platform.js:232-236：仅 Tauri 原生桌面端且具备 __ELVES_CLIENT__.open 桥接时展示「独立窗口打开」。
   const hasDesktopWindowOpenBridge =
@@ -6193,20 +6242,35 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           layer,
           hasSideCreationOverlay: () => Boolean(mobileSideCreation),
         });
+        const prevRelated = relatedSessionView;
         await protocolReturnToParentSession();
-        setRelatedSessionView(null);
         if (parentId && workspaceStores.session.getState().selectedThreadId === selectedThreadId) {
-          await switchSessionView({ thread: { id: parentId, title: "会话" }, replaceHistory: true });
+          try {
+            // 按 6072e9be6 恢复（LP-0726）：返回父主会话失败时恢复原关联视图并向上抛错，由顶栏弹出错误 Toast。
+            await switchSessionView({ thread: { id: parentId, title: "会话" }, replaceHistory: true, throwOnLoadError: true });
+          } catch (error) {
+            if (prevRelated) setRelatedSessionView(prevRelated);
+            await exitLifecycle.promise;
+            throw error;
+          }
         }
+        setRelatedSessionView(null);
         await exitLifecycle.promise;
         return;
       }
     }
+    const prevRelated = relatedSessionView;
     await protocolReturnToParentSession();
-    setRelatedSessionView(null);
     if (parentId && workspaceStores.session.getState().selectedThreadId === selectedThreadId) {
-      await switchSessionView({ thread: { id: parentId, title: "会话" }, replaceHistory: true });
+      try {
+        // 按 6072e9be6 恢复（LP-0726）：返回父主会话失败时恢复原关联视图并向上抛错，由顶栏弹出错误 Toast。
+        await switchSessionView({ thread: { id: parentId, title: "会话" }, replaceHistory: true, throwOnLoadError: true });
+      } catch (error) {
+        if (prevRelated) setRelatedSessionView(prevRelated);
+        throw error;
+      }
     }
+    setRelatedSessionView(null);
   }, [controllers.sidePresence, effectiveIsMobile, mobileSideCreation, selectedThreadId, switchSessionView, threadRec]);
 
   // 按 6072e9be6 恢复（LP-0023 / LP-0684）：手机整页查看的侧边会话被原生关闭事件标记 sideThreadClosed 后立即释放租约并退回父会话。
@@ -7203,6 +7267,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             });
           },
           composerEditorHandleRef,
+          onRegisterExpandComposerForQuote: handleRegisterExpandComposerForQuote,
           onRemoveFileMention: path => updateDraft(p => ({ ...p, fileMentions: p.fileMentions.filter(i => i.path !== path) })),
           onRemoveSkill: t => updateDraft(p => ({ ...p, skills: p.skills.filter(i => i.name !== t.name || i.path !== t.path) })),
           onRemoveInlineQuote: id => updateDraft(p => ({ ...p, inlineQuotes: p.inlineQuotes.filter(i => i.id !== id) })),
@@ -7270,7 +7335,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           activeTurnDurationMs: aux.activeTurnDurationMs,
           quotaSummary: aux.quotaSummary,
           onQuotaRefresh: aux.onQuotaRefresh,
-          sessionPermissionsSupported,
+          // 按 6072e9be6 恢复（LP-0170）：手机端整页查看侧边会话时隐藏主面板权限按钮，切回主会话恢复展示。
+          sessionPermissionsSupported: sessionPermissionsSupported && !isViewingSideThread,
           onCopyImageNotice: (message, isError) => showNotice(message, isError),
           onOpenFileMention: (path, opts) => {
             const targetId = opts?.projectId ? { scopeKey: `new:${opts.projectId}`, projectId: opts.projectId } : readerIdentity;
@@ -7726,22 +7792,32 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
               setInlineOp(prev => ({ ...prev, retryId: null }));
             }
           },
-          onHydrateToolOutput: withThread((tid, itemId: string) => {
+          // 按 6072e9be6 恢复（LP-0635）：返回补水 Promise，严禁经 void withThread 吞掉返回值导致 .tool-hydrate-loading 与 503/500 错误态失效。
+          onHydrateToolOutput: (itemId: string) => {
+            if (!selectedThreadId) return;
+            const tid = selectedThreadId;
             const direct = transcriptItems.find(it => it.id === itemId);
             if (direct?.toolCall?.deferredBlobId) {
-              return conversation.hydrateToolOutput(tid, { blobId: direct.toolCall.deferredBlobId, itemId, turnId: direct.turnId ?? undefined });
+              return conversation
+                .hydrateToolOutput(tid, { blobId: direct.toolCall.deferredBlobId, itemId, turnId: direct.turnId ?? undefined })
+                .then(() => undefined);
             }
             for (const it of transcriptItems) {
               const stepFromList = it.activitySteps?.find(s => s.id === itemId && s.deferredBlobId);
               if (stepFromList?.deferredBlobId) {
-                return conversation.hydrateToolOutput(tid, { blobId: stepFromList.deferredBlobId, itemId, turnId: it.turnId ?? undefined });
+                return conversation
+                  .hydrateToolOutput(tid, { blobId: stepFromList.deferredBlobId, itemId, turnId: it.turnId ?? undefined })
+                  .then(() => undefined);
               }
               const entryMatch = it.activityEntries?.find(e => e.kind === "step" && e.step.id === itemId && e.step.deferredBlobId);
               if (entryMatch && entryMatch.kind === "step" && entryMatch.step.deferredBlobId) {
-                return conversation.hydrateToolOutput(tid, { blobId: entryMatch.step.deferredBlobId, itemId, turnId: it.turnId ?? undefined });
+                return conversation
+                  .hydrateToolOutput(tid, { blobId: entryMatch.step.deferredBlobId, itemId, turnId: it.turnId ?? undefined })
+                  .then(() => undefined);
               }
             }
-          }),
+            return undefined;
+          },
           historyLoading:
             !creating &&
             Boolean(selectedThreadId) &&

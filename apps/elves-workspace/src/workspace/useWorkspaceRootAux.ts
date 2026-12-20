@@ -4878,7 +4878,15 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
         updateDraft,
         insertInlineQuote: insertInline ? quote => insertInline(quote) : undefined,
         expandComposer: () => params.onExpandComposerForQuote?.({ expandApproval: true }),
-        focusEditor: () => editorHandle?.focus?.(),
+        focusEditor: () => {
+          editorHandle?.focus?.();
+          // 当审批紧凑态刚展开（is-compact-for-approval -> false）时，同步补一帧聚焦确保 React 提交后编辑框真实获得焦点。（LP-0476）
+          if (typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(() => {
+              composerEditorHandleRef?.current?.focus?.();
+            });
+          }
+        },
         showNotice,
       });
     },

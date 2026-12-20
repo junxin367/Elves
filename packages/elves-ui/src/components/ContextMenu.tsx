@@ -72,6 +72,8 @@ export interface ContextMenuActionItem {
   label: string;
   /** 可选原生悬停提示（LP-0334 按 6072e9be6 恢复：文件不存在删除提示与 title 一致） */
   title?: string;
+  /** 可选无障碍说明（LP-0197 / LP-0741 按 6072e9be6 恢复：透传禁用完整原因至 aria-label） */
+  ariaLabel?: string;
   /** 可选辅助说明文案（如异步子菜单加载失败的错误原因，按 6072e9be6 恢复 LP-0821） */
   description?: string;
   icon?: ReactNode;
@@ -380,6 +382,7 @@ function ContextMenuPanel({
             type="button"
             role="menuitem"
             title={item.title}
+            aria-label={item.ariaLabel}
             disabled={item.disabled}
             aria-haspopup={isSubmenuParent ? "menu" : undefined}
             aria-expanded={isSubmenuParent ? isSubmenuExpanded : undefined}

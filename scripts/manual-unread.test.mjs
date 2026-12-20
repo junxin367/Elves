@@ -1944,6 +1944,29 @@ test("[LP-0735] reconcileSelectedThread 保留 AGY-008 注释与诊断日志、b
     "目标会话正在执行时删除菜单项必须禁用",
   );
   assert.equal(
+    sidebarMod.hasLiveThreadDeletionConflict("t-active", {
+      sidebarBusy: false,
+      selectedThreadId: "t-active",
+      threadLiveById: { "t-active": { status: { type: "active" } } },
+      receiptOwners: {},
+    }),
+    true,
+    "LP-0838：目标会话 status.type=active 时删除菜单项必须禁用",
+  );
+  assert.equal(
+    sidebarMod.hasLiveThreadDeletionConflict("t-running", {
+      sidebarBusy: false,
+      selectedThreadId: "t-running",
+      threadLiveById: { "t-running": { status: "running" } },
+      receiptOwners: {},
+    }),
+    true,
+    "LP-0838：目标会话 status=running 时删除菜单项必须禁用",
+  );
+  assert.equal(typeof sidebarMod.resolveDeletionDeviceId, "function", "LP-0743：WorkspaceSidebar 须导出 resolveDeletionDeviceId");
+  assert.equal(sidebarMod.resolveDeletionDeviceId("dev-743", '["dev-743",1797]'), "dev-743");
+  assert.equal(sidebarMod.resolveDeletionDeviceId("", '["dev-743",1797]'), "dev-743");
+  assert.equal(
     sidebarMod.hasLiveThreadDeletionConflict("t-idle", {
       sidebarBusy: false,
       selectedThreadId: "t-busy",

@@ -631,6 +631,8 @@ function PrimaryRouteFooter({
             leadingIcon={<Icon name="folderClosed" size="1em" />}
             loading={openingDirectory}
             disabled={openingDirectory}
+            // 按 6072e9be6 恢复（LP-0663）：加载态提供无障碍名称「正在打开…」。
+            aria-label={openingDirectory ? "正在打开…" : undefined}
             onClick={onOpenFrpDirectory}
           >
             打开服务端目录
@@ -642,6 +644,8 @@ function PrimaryRouteFooter({
           size="md"
           loading={primaryOperation === "test" || (frpDownloading && primaryOperation !== "apply")}
           disabled={primaryPending || (!settingsEnabled && editingPrimary !== "frp")}
+          // 按 6072e9be6 恢复（LP-0663）：下载态为「下载中…」，测试加载态为「正在处理…」。
+          aria-label={frpDownloading && primaryOperation !== "apply" ? "下载中…" : primaryOperation === "test" ? "正在处理…" : undefined}
           onClick={() => onExecutePrimary("test")}
         >
           {settingsEnabled ? "保存并测试" : "保存配置"}
@@ -652,6 +656,8 @@ function PrimaryRouteFooter({
           size="md"
           loading={primaryOperation === "apply"}
           disabled={primaryPending || !webReady || currentApplied || (editingPrimary === "frp" && !computedOrigin)}
+          // 按 6072e9be6 恢复（LP-0663）：主链路切换加载态提供无障碍名称「正在切换…」。
+          aria-label={primaryOperation === "apply" ? "正在切换…" : undefined}
           onClick={() => onExecutePrimary("apply")}
         >
           {currentApplied ? "当前主链路" : settingsEnabled ? "应用为主链路" : "保存为主链路"}

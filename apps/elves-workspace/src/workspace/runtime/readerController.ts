@@ -2892,14 +2892,15 @@ class ReaderRuntimeController {
           return { loadState: "error", diffData: null, errorMessage: message };
         }
         // 按 6072e9be6 恢复（LP-0781）：旧位置 assets/harness/session-tools/changes-views.js:681-686，
-        // 409 状态变更时非选区清空当前详情并 350ms 后自动刷新变更列表；403/404/409/422 立即失效项目缓存并提示「读取差异失败：...」。
-        if (apiErr.status === 409 && apiErr.message === CHANGES_CONFLICT_MESSAGE) {
+        // 409 状态变更时非选区清空当前详情并 350ms 后自动刷新变更列表；403/404/422 立即失效项目缓存并提示「读取差异失败：...」。
+        if (apiErr.status === 409) {
+          const conflictText = apiErr.message && apiErr.message !== "HTTP 409" ? apiErr.message : CHANGES_CONFLICT_MESSAGE;
           this.scheduleChangesConflictRefresh(target, resolved.scopeKey);
           if (this.isReadingChangesSelection("diff") && cached) {
-            return { loadState: "ready", errorMessage: CHANGES_CONFLICT_MESSAGE };
+            return { loadState: "ready", errorMessage: conflictText };
           }
           this.changesCache.invalidateProject(resolved.projectCacheKey);
-          return { loadState: "error", diffData: null, errorMessage: CHANGES_CONFLICT_MESSAGE };
+          return { loadState: "error", diffData: null, errorMessage: conflictText };
         }
         if (apiErr.status !== undefined && [403, 404, 409, 422].includes(apiErr.status)) {
           this.changesCache.invalidateProject(resolved.projectCacheKey);
@@ -3637,6 +3638,13 @@ class ReaderRuntimeController {
     const scopeKey = opts.scopeKey?.trim() || `thread:${safeId}`;
     const authEpoch = this.store.authEpoch;
     const startAuthScope = this.options.getAuthScope?.() ?? "";
+    // 按 6072e9be6 恢复（LP-0150）：切往新主会话拉取 relatedThreads 时立即中止其他主会话的在途请求，确保切回原会话时重新发起拉取。
+    for (const [key, entry] of this.relatedInFlight) {
+      if (key !== safeId) {
+        entry.controller.abort(new DOMException("切换主会话", "AbortError"));
+        this.relatedInFlight.delete(key);
+      }
+    }
     // 同会话 relatedThreads 在途请求复用与去重：短时间并发刷新或能力位收敛时直接复用健康在途 Promise，
     // 绝不自取消也不发出重复 /api/read/relatedThreads 请求；仅 force=true、连接代次变化、作用域销毁或换授权时才中止重发。
     const existing = this.relatedInFlight.get(safeId);

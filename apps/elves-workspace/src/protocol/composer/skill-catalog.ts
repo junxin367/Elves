@@ -29,8 +29,20 @@ export function setGlobalSkillsLoadedAt(value?: any): any {
 export let skillCatalogRevision: any = 0,
   globalSkillEpoch: any = "",
   globalSkillsInvalidated: any = false;
+const skillCatalogRevisionListeners = new Set<() => void>();
+export function subscribeProtocolSkillCatalogRevision(listener: () => void): () => void {
+  skillCatalogRevisionListeners.add(listener);
+  return () => {
+    skillCatalogRevisionListeners.delete(listener);
+  };
+}
+export function getProtocolSkillCatalogRevision(): number {
+  return Number(skillCatalogRevision) || 0;
+}
 export function setSkillCatalogRevision(value?: any): any {
-  return (skillCatalogRevision = value);
+  skillCatalogRevision = value;
+  for (const listener of skillCatalogRevisionListeners) listener();
+  return skillCatalogRevision;
 }
 export function setGlobalSkillEpoch(value?: any): any {
   return (globalSkillEpoch = value);

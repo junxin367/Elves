@@ -614,7 +614,8 @@ function RowActions({ row, view }: { row: PreparedRow; view: MatrixViewProps }) 
   ];
   return (
     <div className="inline-flex items-center justify-end gap-[2px]">
-      <Tooltip content={tip}>
+      {/* 按 6072e9be6 恢复（LP-0834）：编辑操作按钮悬停延迟须至少 350ms。 */}
+      <Tooltip delay={350} content={tip}>
         <span className="inline-flex">
           <Button
             variant="plain"
@@ -1531,7 +1532,8 @@ export function ExtensionMatrixShell({
             {/* 用户要求：MCP 与 Skills 页面主标题沿用 1.65rem（手机 1.4rem）统一层级，与常规/外观/会话实例对齐。 */}
             <h2 className="m-0 text-[1.65rem] font-semibold leading-[1.35] text-fg max-[760px]:text-[1.4rem]">{spec.title}</h2>
             {/* 按 v0.1.3 基线还原（UIP-0282 手机连带 / mcp-settings.js:175 & skills-settings.js:192）：同步规则说明按钮开启 pinOnClick，手机端点按可打开固定富文本 Tooltip，桌面端悬停保持 350ms 延迟。 */}
-            <Tooltip delay={350} pinOnClick content={<RichTooltipContent title={config.infoTipTitle} text={config.infoTipText} />}>
+            {/* 按 6072e9be6 恢复（LP-0834）：富文本说明固定提示在 document scroll / window resize / window blur 时无条件关闭。 */}
+            <Tooltip delay={350} pinOnClick dismissOnViewportChange content={<RichTooltipContent title={config.infoTipTitle} text={config.infoTipText} />}>
               <button
                 type="button"
                 aria-label={spec.infoAriaLabel}

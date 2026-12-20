@@ -1840,6 +1840,50 @@ test("LP-0573：settleFailedPendingReceipt 引用恒等与生产主路径 manual
     paneRegistry.unregisterConversationPane(mockSide);
     ctrl.dispose();
   }
+
+  // 2) 回归（LP-0573）：从 sessionStorage['elves-compact-pending'] 恢复 unknown 压缩锁定时必须同步至 liveStore，
+  //    且服务端 /api/read/thread 返回 compaction: { state: "idle" } 时不得静默抹除本地未结 unknown 锁定横幅。
+  const storageMap = new Map();
+  const preSeededStorage = {
+    getItem: k => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => {
+      storageMap.set(k, String(v));
+    },
+    removeItem: k => {
+      storageMap.delete(k);
+    },
+  };
+  preSeededStorage.setItem(
+    "elves-compact-pending",
+    JSON.stringify([{ state: "unknown", threadId: "t-573-restore", receiptId: "rcpt-573", acknowledged: false, turnId: null, itemId: null }]),
+  );
+  const { ctrl: restoreCtrl, liveStore: restoreLive } = await createMinimalMainConvController({
+    storage: preSeededStorage,
+    transport: {
+      getAuthScope: () => "lp0573-dev",
+      requestJson: async endpoint => {
+        if (endpoint === "/api/read/thread") {
+          return { thread: { id: "t-573-restore", title: "恢复测试", backend: "codex", status: { type: "idle" }, compaction: { state: "idle" } } };
+        }
+        return { threadId: "t-573-restore", data: [], turnsComplete: true };
+      },
+    },
+  });
+  try {
+    assert.equal(
+      restoreLive.getState().byThreadId["t-573-restore"]?.compaction?.state,
+      "unknown",
+      "restoreCompactions 恢复的 unknown 记录必须立即同步写入 liveStore 以驱动横幅渲染",
+    );
+    await restoreCtrl.reloadThread("t-573-restore");
+    assert.equal(
+      restoreLive.getState().byThreadId["t-573-restore"]?.compaction?.state,
+      "unknown",
+      "服务端返回 compaction.state=idle 时不得抹除本地未结 unknown 压缩锁定",
+    );
+  } finally {
+    restoreCtrl.dispose();
+  }
 });
 
 test("LP-0557：registerRuntimeMainPaneAdapter 与 conversationController.bumpBinding 中止旧读、递增代次、同步 dataset 与 onRebind", async () => {

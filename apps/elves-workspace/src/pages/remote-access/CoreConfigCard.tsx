@@ -39,7 +39,6 @@ export function CoreConfigCard({
   onExpiryEnabledChange,
   onExpiryTextChange,
 }: CoreConfigCardProps) {
-  const hasFieldErrors = Boolean(fieldErrors.bindHost || fieldErrors.port || fieldErrors.deviceSessionHours);
   const expiryEnabled = settings.deviceSessionHours > 0;
 
   return (
@@ -62,12 +61,12 @@ export function CoreConfigCard({
             onCheckedChange={onToggleWebService}
           />
 
-          {/* 遵循 DESIGN.md 第 30/49 条：锁宽 Loading 防止保存期同行开关横向抖动 */}
+          {/* 遵循 DESIGN.md 第 30/49 条：锁宽 Loading 防止保存期同行开关横向抖动；按 6072e9be6 恢复（LP-0659）仅在 busy 时禁用，无效端口点击后经 Toast 报错。 */}
           <Button
             variant="primary"
             size="md"
             loading={activeAction === "saveService"}
-            disabled={busy || hasFieldErrors}
+            disabled={busy}
             aria-label="保存并应用远程会话设置"
             onClick={onSaveServiceSettings}
           >

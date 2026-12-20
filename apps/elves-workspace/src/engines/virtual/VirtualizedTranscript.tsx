@@ -166,6 +166,8 @@ export interface VirtualizedTranscriptProps<T extends TranscriptRowItem = Transc
   readonly onReturnToLatest?: () => void;
   /** 按 6072e9be6 恢复（LP-0554）：LIVE_TAIL 模式下点击悬浮回底按钮滚底完成后触发的到达底部已读上报回调 */
   readonly onReachedBottomRead?: () => void;
+  /** 按 6072e9be6 恢复（LP-0656）：注册按条目 ID 滚动进虚拟视口的回调，支撑静态引用胶囊定位虚拟窗口外历史消息 */
+  readonly onRegisterScrollToItem?: (fn: ((itemId: string) => boolean) | null) => void;
   /** 回到底部按钮常规无障碍文案 */
   readonly jumpToBottomLabel?: string;
   /** 回到底部按钮执行中无障碍文案 */
@@ -1007,6 +1009,7 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
   isDetached = false,
   onReturnToLatest,
   onReachedBottomRead,
+  onRegisterScrollToItem,
   jumpToBottomLabel = "跳转到最新消息",
   runningJumpToBottomLabel = "会话正在执行，跳转到最新消息",
   // 按 v0.1.3 基线还原（UIP-0138）：正文滚动容器默认无障碍名称恢复为「会话消息」（桌面与手机共用）
@@ -1170,6 +1173,22 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
 
   const latestSnapshotCtxRef = useRef({ sessionKey, items, scopedItemKeys, virtualizer, scrollSnapshotStore });
   latestSnapshotCtxRef.current = { sessionKey, items, scopedItemKeys, virtualizer, scrollSnapshotStore };
+
+  // 按 6072e9be6 恢复（LP-0656）：暴露按条目 ID 滚入虚拟视口的回调，使静态引用胶囊能定位已加载但被虚拟卸载的历史消息。
+  useEffect(() => {
+    if (!onRegisterScrollToItem) return;
+    const scrollToItem = (itemId: string): boolean => {
+      if (!itemId) return false;
+      const cur = latestSnapshotCtxRef.current;
+      const idx = cur.items.findIndex(entry => entry.id === itemId);
+      if (idx < 0) return false;
+      controller.beginProgrammaticNavigation({ smooth: false, durationMs: 320 });
+      cur.virtualizer.scrollToIndex(idx, { align: "center" });
+      return true;
+    };
+    onRegisterScrollToItem(scrollToItem);
+    return () => onRegisterScrollToItem(null);
+  }, [controller, onRegisterScrollToItem]);
 
   const persistCurrentSnapshot = useCallback(
     (targetSessionKey: string | null, el: HTMLElement | null) => {

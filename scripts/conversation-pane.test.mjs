@@ -2784,6 +2784,43 @@ test("[LP-0412] 消息操作栏统一走 describeMessageObject / messageActionSt
     }),
   );
   assertNotMatches(standaloneStreamingHtml, /data-action="copy"/, "独立渲染流式助手消息不得显示复制按钮");
+
+  // 6) 回归（LP-0412 / LP-0625）：AGY 运行中且支持 forkHistory 时，已完成历史轮次的 canForkTurn 仍须为 true，
+  //    由操作栏裁决为 forkVisible=true && forkDisabled=true 保留 ⋯ 按钮并附中文禁用原因。
+  const agyRunningProjected = viewProjectors.projectTurnsToTranscript(
+    [
+      {
+        id: "t-agy-done",
+        status: "completed",
+        items: [
+          { id: "u-1", type: "userMessage", text: "历史问题" },
+          { id: "a-1", type: "agentMessage", text: "已完成回复" },
+        ],
+      },
+      {
+        id: "t-agy-live",
+        status: "inProgress",
+        items: [{ id: "u-2", type: "userMessage", text: "执行中" }],
+      },
+    ],
+    {
+      backend: "antigravity",
+      threadId: "agy-t-1",
+      threadRunning: true,
+      forkGate: {
+        thread: {
+          id: "agy-t-1",
+          backend: "antigravity",
+          nativeId: "nat-1",
+          status: { type: "active" },
+          capabilities: { forkThread: true, forkHistory: true },
+        },
+        connected: true,
+      },
+    },
+  );
+  const doneReply = agyRunningProjected.find(it => it.id === "a-1");
+  assert.equal(doneReply?.canForkTurn, true, "AGY 运行中且支持 forkHistory 时，已完成历史回复须保持 canForkTurn=true 以保留 ⋯ 禁用入口");
 });
 
 test("[LP-0625] MessageActionBar 统一委托 messageActionState：forkDisabled 菜单禁用态、侧边隐藏与相对时间戳跨日刷新", async () => {
@@ -3061,6 +3098,26 @@ test("[LP-0157] ARCH-005 生产接入联动：describeToolOutputPipeline 与 des
   assert.equal(stepEmptyBg?.deferredBlobId, "b-agg-after-empty-bg");
   assert.equal(stepNonEmptyBg?.outputDeferred, false, "非空有效 backgroundOutput 应优先内联展示");
   assert.equal(stepNonEmptyBg?.output, "all 42 tests passed");
+
+  // 回归（LP-0157）：backgroundOutput 为空串 "" 且 aggregatedOutput 已补水为字符串时，不得返回空串屏蔽补水结果
+  const hydratedAfterEmptyBg = viewProjectors.projectTurnsToTranscript([
+    {
+      id: "t-hydrated-empty-bg",
+      status: "completed",
+      items: [
+        {
+          id: "cmd-hydrated-1",
+          type: "commandExecution",
+          command: "echo stub-0157",
+          status: "completed",
+          backgroundOutput: "",
+          aggregatedOutput: "HYDRATED_FULL_OUTPUT_0157",
+        },
+      ],
+    },
+  ]);
+  const hydratedStep = hydratedAfterEmptyBg.find(it => it.role === "activity")?.activitySteps?.find(s => s.id === "cmd-hydrated-1");
+  assert.equal(hydratedStep?.output, "HYDRATED_FULL_OUTPUT_0157", "backgroundOutput 空串不得覆盖补水后的 aggregatedOutput");
 
   const pendingForkCaps = layersMod.resolveConversationMessageActions({
     item: { id: "a-req", role: "assistant", text: "阶段结论", streaming: false, turnId: "t-req-1", canForkTurn: true },
@@ -8324,4 +8381,63 @@ test("LP-0164：isPersistentSideThread 完整分支判定、多面板独立 ID �
   } finally {
     paneRegistry.unregisterConversationPane(subRegistryPane);
   }
+});
+
+test("[LP-0170] 手机整页查看侧边会话时主面板透传 sessionPermissionsSupported 须排除 isViewingSideThread", () => {
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(
+    rootSrc,
+    /sessionPermissionsSupported:\s*sessionPermissionsSupported\s*&&\s*!isViewingSideThread/,
+    "LP-0170：手机端整页侧边会话必须对主面板隐藏权限触发器",
+  );
+  assert.match(
+    rootSrc,
+    /canSwitchPermissionMode:\s*sessionPermissionsSupported\s*&&\s*!isViewingSideThread/,
+    "LP-0170：手机端整页侧边会话能力投影必须同步关闭 canSwitchPermissionMode",
+  );
+});
+
+test("[LP-0639] composerCatalogController 加载 Claude Skills 同步写入 protocolSkillCatalogs 并驱动用户气泡解析 /cl-only 且不串味 Codex", async () => {
+  const { createComposerCatalogController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerCatalogController.ts");
+  const { createThreadLiveStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/index.ts");
+  const skillCatalogMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/composer/skill-catalog.ts");
+  const projMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/workspaceViewProjectors.ts");
+  const cat = createComposerCatalogController({
+    threadLiveStore: createThreadLiveStore(),
+    transport: {
+      getScope: () => "scope-639",
+      getAuthEpoch: () => 1,
+      randomId: () => "r-639",
+      requestJson: async () => ({
+        ok: true,
+        backend: "claude",
+        instanceId: "claude:wsl-elves-us",
+        data: [{ name: "cl-only", command: "cl-only", displayName: "cl-only", backend: "claude", path: "claude-skill:cl-only" }],
+      }),
+    },
+  });
+  await cat.loadSkills({ backend: "claude", instanceId: "claude:wsl-elves-us", threadId: "claude-t-639", cwd: "E:\\code\\junes\\test" });
+  const resolved = projMod.resolveUserMessageSkillOptions({ role: "user", text: "执行 /cl-only 不要串味 /codex-global" }, "claude-t-639", {
+    backend: "claude",
+    instanceId: "claude:wsl-elves-us",
+    thread: { id: "claude-t-639", backend: "claude", instanceId: "claude:wsl-elves-us", cwd: "E:\\code\\junes\\test" },
+  });
+  assert.equal(
+    resolved.slashSkills?.some(s => s.command === "cl-only"),
+    true,
+    "LP-0639：Claude 用户消息必须解析出 /cl-only 行内 Skill",
+  );
+  assert.equal(
+    resolved.slashSkills?.some(s => s.command === "codex-global"),
+    false,
+    "LP-0639：不得串味 Codex 全局 Skill",
+  );
+  assert.ok(skillCatalogMod.skillCatalogs.size > 0);
+  const paneSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPane.tsx"), "utf8");
+  assert.match(
+    paneSrc,
+    /catalogRevision:\s*skillCatalogRev/,
+    "LP-0639：ConversationPane 须将 skillCatalogRev 显式传入 resolveUserMessageSkillOptions 防止 React Compiler 裁剪依赖",
+  );
+  cat.dispose();
 });

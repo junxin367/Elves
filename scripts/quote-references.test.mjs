@@ -2581,6 +2581,12 @@ test("[LP-0654] 引用内容预览浮层无障碍标签、跨项目名、workspa
   assert.match(chipsSrc, /aria-label="定位到原内容位置"/, 'TopQuotePill 定位按钮必须带 aria-label="定位到原内容位置"');
   assert.match(chipsSrc, /name="locate"/, "定位原内容按钮必须带 locate 图标");
   assert.match(chipsSrc, /移除此引用/, "TopQuotePill 移除按钮文案必须为「移除此引用」");
+  // 回归（LP-0654）：PopoverTrigger 必须位于 ComposerHoverTooltip 外侧，防止打开浮层后 disabled={effectiveOpen} 卸载重建触发器导致再点不关、Esc 不还焦
+  assert.doesNotMatch(
+    chipsSrc,
+    /<ComposerHoverTooltip[^>]*disabled=\{effectiveOpen\}[\s\S]{0,200}<PopoverTrigger/,
+    "LP-0654：不得将 PopoverTrigger 嵌套在 disabled={effectiveOpen} 的 ComposerHoverTooltip 内部",
+  );
 
   // 4) 滚屏裁切交集可见性判定（对齐 features/quotes/render.js:381-418）
   assert.equal(typeof lifecycleMod.computeClippedTriggerVisibility, "function", "usePromptComposerLifecycle 必须导出 computeClippedTriggerVisibility");
@@ -3057,6 +3063,10 @@ test("[LP-0476] 引用添加守卫 canAddQuote、行内+顶部共享 12000 总�
   assert.equal(rDup.ok, false);
   assert.equal(rDup.duplicate, true);
   assert.equal(draftState.quotes.length, 1, "重复 Reader 引用不得重复写入草稿");
+
+  // 回归（LP-0476）：WorkspaceRootApp 必须向 useWorkspaceRootAux 透传 onExpandComposerForQuote 以展开审批紧凑态
+  const rootSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(rootSrc, /onExpandComposerForQuote:/, "WorkspaceRootApp 必须向 useWorkspaceRootAux 透传 onExpandComposerForQuote");
 
   // 行内短引用成功后同样展开并回焦
   const rInline = runQuote({ kind: "message", text: "行内引用" });
@@ -4017,6 +4027,31 @@ test("[LP-0656] 已发送静态引用胶囊 buildItem 始终为可点击 button�
     assert.equal(fallbackStopped, 1, "未传外部回调时点击也必须调用 event.stopPropagation()");
     assert.equal(aiArticle.scrollCalls.length, 1, "默认定位必须平滑滚动至原消息节点");
     assert.equal(aiArticle.classList.contains("quote-locate-pulse"), true, "默认定位必须触发 .quote-locate-pulse 脉冲高亮");
+
+    // 4) 回归（LP-0656）：目标消息位于虚拟滚动窗口外时，locateQuoteTarget 须先调用 scrollToItem 滚入视口再定位脉冲高亮
+    const virtualPaneEl = createFakeDomEl("section", { dataset: { paneKind: "main", threadId: "t-virt" } });
+    virtualPaneEl.isConnected = true;
+    const virtualTarget = createFakeDomEl("article", { dataset: { itemId: "virt-msg-1", messageId: "virt-msg-1" } });
+    const scrolledIds = [];
+    const locatedVirt = await staticMod.locateQuoteTarget(
+      { id: "q-v1", kind: "message", role: "assistant", sourceMessageId: "virt-msg-1", sourceThreadId: "t-virt", text: "虚拟窗口外目标" },
+      {
+        pane: {
+          threadId: "t-virt",
+          isVisible: () => true,
+          container: virtualPaneEl,
+          scrollToItem: id => {
+            scrolledIds.push(id);
+            virtualPaneEl.append(virtualTarget);
+            return true;
+          },
+        },
+        onNotice: () => {},
+      },
+    );
+    assert.deepEqual(scrolledIds, ["virt-msg-1"], "虚拟滚动窗口外目标必须触发 scrollToItem 滚入视口");
+    assert.equal(locatedVirt, true, "滚入虚拟视口后必须成功定位目标消息");
+    assert.equal(virtualTarget.classList.contains("quote-locate-pulse"), true, "虚拟滚动滚入目标后必须触发脉冲高亮");
   } finally {
     globalThis.document = prevDoc;
   }
@@ -4672,6 +4707,42 @@ test("[LP-0848] QuoteSelectionToolbar 统一 copyText 降级与提示、Conversa
     ["closeMobileScreens", "expandComposer", "scheduleFocus", "focusComposer"],
     "WorkspaceApp 返回会话处理器必须先关闭全屏阅读器解除 inert，再展开输入区并聚焦编辑框",
   );
+
+  // 回归（LP-0848）：当首帧 .conversation 仍带 inert 时，默认聚焦调度必须等待 inert 解除后的后续帧再聚焦成功
+  let inertFramesRemaining = 2;
+  let focusedAfterInert = 0;
+  const scheduledRafs = [];
+  const prevRaf = globalThis.requestAnimationFrame;
+  globalThis.requestAnimationFrame = fn => {
+    scheduledRafs.push(fn);
+    return scheduledRafs.length;
+  };
+  try {
+    const onReturnWithInert = wsMod.createMobileQuoteReturnHandler({
+      closeMobileScreens: () => {},
+      expandComposer: () => {},
+      isComposerStillInert: () => {
+        if (inertFramesRemaining > 0) {
+          inertFramesRemaining -= 1;
+          return true;
+        }
+        return false;
+      },
+      focusComposer: () => {
+        focusedAfterInert += 1;
+        return true;
+      },
+    });
+    onReturnWithInert();
+    while (scheduledRafs.length > 0) {
+      const fn = scheduledRafs.shift();
+      fn();
+    }
+    assert.equal(inertFramesRemaining, 0, "必须等待 inert 解除后才调用 focusComposer");
+    assert.equal(focusedAfterInert, 1, "inert 解除后必须在后续帧成功调用 focusComposer");
+  } finally {
+    globalThis.requestAnimationFrame = prevRaf;
+  }
 
   // 4) 生产 JSX 接线核验：ConversationPane、MobileReaderOverlay、WorkspaceApp 均不再漏传 3 个可选参数
   const paneSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/ConversationPane.tsx"), "utf8");

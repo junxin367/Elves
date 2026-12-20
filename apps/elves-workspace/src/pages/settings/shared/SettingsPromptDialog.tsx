@@ -171,9 +171,10 @@ export function SettingsPromptDialog({
 
   const validationError = useMemo(() => {
     if (useDefault) return "";
-    if (!draftText.trim()) return "请输入提示词内容，或点击「恢复默认」。";
-    if (PROMPT_CONTROL_CHAR_PATTERN.test(draftText)) return "提示词包含不受支持的控制字符，请检查后重试。";
-    if (charCount > displaySnapshot.maxLength) return `提示词不能超过 ${displaySnapshot.maxLength} 个字符（当前 ${charCount} 个）。`;
+    // 按 6072e9be6 恢复（LP-0809）：旧位置 assets/harness/ui/dialog.js:495；非法或空草稿统一提示范围与控制字符限制。
+    if (!draftText.trim() || PROMPT_CONTROL_CHAR_PATTERN.test(draftText) || charCount > displaySnapshot.maxLength) {
+      return `请输入 1～${displaySnapshot.maxLength} 个字符，不包含控制字符。`;
+    }
     return "";
   }, [useDefault, draftText, charCount, displaySnapshot.maxLength]);
 
@@ -334,11 +335,12 @@ export function SettingsPromptDialog({
               className="min-h-[200px] max-h-[380px]"
             />
             <div className="flex items-center justify-between gap-2 text-[length:var(--menu-description-font-size,11px)] leading-[1.4]">
+              {/* 按 6072e9be6 恢复（LP-0809）：旧位置 assets/harness/ui/dialog.js:492-510；saving 态显示「正在保存…」，错误/阻塞/dirty 非法态显示对应文案，常态为空。 */}
               <span
-                role={displayError ? "alert" : undefined}
-                className={cn("min-h-[16px] min-w-0 flex-1 break-words", displayError ? "text-danger-text" : "text-muted")}
+                role={!saving && displayError ? "alert" : undefined}
+                className={cn("min-h-[16px] min-w-0 flex-1 break-words", !saving && displayError ? "text-danger-text" : "text-muted")}
               >
-                {displayError || (useDefault ? "状态：使用内置默认" : "支持多行纯文本，保存后立即写入")}
+                {saving ? "正在保存…" : displayError || ""}
               </span>
               {!useDefault ? (
                 <span className={cn("shrink-0 tabular-nums", charCount > displaySnapshot.maxLength ? "text-danger-text" : "text-muted")}>

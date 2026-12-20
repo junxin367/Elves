@@ -327,6 +327,11 @@ function buildExtensionMatrixBaseResponse(
 
 export function normalizeMcpMatrixResponse(response: unknown): McpMatrixResponse {
   const root = asRecord(response);
+  // 按 6072e9be6 恢复（LP-0725）：HTTP 200 返回 { ok: false } 时必须抛错进入错误态，不得吞错渲染空实例态。
+  if (root.ok === false) {
+    const rawMsg = typeof root.error === "string" && root.error.trim() ? root.error.trim() : typeof root.message === "string" ? root.message.trim() : "";
+    throw new Error(rawMsg ? `读取统一 MCP 配置失败：${rawMsg}` : "读取统一 MCP 配置失败");
+  }
   const instances = normalizeMatrixInstances(root.instances);
   const rawServers = Array.isArray(root.servers) ? root.servers : [];
   const entries: ExtensionMatrixEntry[] = rawServers
@@ -367,6 +372,11 @@ export function normalizeMcpMatrixResponse(response: unknown): McpMatrixResponse
 
 export function normalizeSkillsMatrixResponse(response: unknown): SkillsMatrixResponse {
   const root = asRecord(response);
+  // 按 6072e9be6 恢复（LP-0725）：HTTP 200 返回 { ok: false } 时必须抛错进入错误态，展示「读取统一 Skills 配置失败」与计数「读取失败」，不得误显空实例态。
+  if (root.ok === false) {
+    const rawMsg = typeof root.error === "string" && root.error.trim() ? root.error.trim() : typeof root.message === "string" ? root.message.trim() : "";
+    throw new Error(rawMsg ? `读取统一 Skills 配置失败：${rawMsg}` : "读取统一 Skills 配置失败");
+  }
   const instances = normalizeMatrixInstances(root.instances);
   const canonicalDirPath = typeof root.canonicalDirPath === "string" ? root.canonicalDirPath : undefined;
   const rawSkills = Array.isArray(root.skills) ? root.skills : [];

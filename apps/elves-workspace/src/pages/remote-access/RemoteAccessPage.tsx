@@ -223,9 +223,23 @@ export function RemoteAccessPage({
                   state.setSettings(prev => ({ ...prev, deviceSessionHours: nextHours }));
                 }}
                 onExpiryTextChange={value => {
+                  // 按 6072e9be6 恢复（LP-0659）：旧位置 assets/harness/features/remote-access.js；设备授权有效期输入实时夹逼至 1..720。
                   state.refs.settingsDirtyRef.current = true;
+                  const trimmed = value.trim();
+                  if (trimmed === "") {
+                    state.setExpiryText("");
+                    state.setSettings(prev => ({ ...prev, deviceSessionHours: Number.NaN }));
+                    return;
+                  }
+                  const parsed = Number(trimmed);
+                  if (Number.isFinite(parsed)) {
+                    const clamped = Math.min(720, Math.max(1, Math.trunc(parsed)));
+                    state.setExpiryText(String(clamped));
+                    state.setSettings(prev => ({ ...prev, deviceSessionHours: clamped }));
+                    return;
+                  }
                   state.setExpiryText(value);
-                  state.setSettings(prev => ({ ...prev, deviceSessionHours: value.trim() === "" ? Number.NaN : Number(value) }));
+                  state.setSettings(prev => ({ ...prev, deviceSessionHours: Number.NaN }));
                 }}
               />
 

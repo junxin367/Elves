@@ -9,7 +9,6 @@ import {
   measurementsExcludingOrigin,
   raceRemoteRead,
   requestRemote,
-  validateRemoteReceipt,
 } from "../../../../../assets/harness/channels.js";
 import { REQUEST_PRIORITY, bumpReadMutationEpoch, getReadMutationEpoch, promoteScheduledSignal } from "../../../../../assets/harness/core/request-scheduler.js";
 import { receiveDiagnosticRequest as defaultReceiveDiagnosticRequest } from "../../../../../assets/harness/diagnostics.js";
@@ -567,6 +566,17 @@ function assembleTransport(send: RuntimeTransport["request"], ctx: RuntimeTransp
       method: "GET",
       preferWsRead: false,
     });
+    // 按 6072e9be6 恢复（LP-0743）：旧位置 features/sidebar/thread-deletion.js:276-280；
+    // 严格核对回执显式携带的 requestId 与原请求一致，缺失或不匹配一律判不匹配并保持通道健康不被误标离线。
+    const record = asRecord(raw);
+    const rawRequestId = typeof record.requestId === "string" ? record.requestId : "";
+    if (!rawRequestId || rawRequestId !== safeId) {
+      throw new RuntimeApiError("操作回执与原请求不匹配，请核对原请求结果，勿重复提交。", {
+        outcomeUnknown: true,
+        operationState: "unknown",
+        receiptId: safeId,
+      });
+    }
     return validateReceiptEnvelope<TResult>(raw, safeId);
   };
 
@@ -702,9 +712,7 @@ export function createFetchRuntimeTransport(options: CreateFetchRuntimeTransport
         parsed = { message: `HTTP ${response.status}`, nonJsonResponse: true };
       }
       if (!response.ok) throw buildErrorFromResponse(path, response.status, parsed, contentType);
-      if (path.startsWith("/api/receipts/")) {
-        return validateRemoteReceipt(parsed, path.slice("/api/receipts/".length)) as T;
-      }
+      // 按 6072e9be6 恢复（LP-0743）：/api/receipts/ 回执身份一致性由 readReceipt 校验，避免在通道 consume 阶段抛出 responseReadFailed 误把健康主线路标为离线。
       return parsed as T;
     };
 

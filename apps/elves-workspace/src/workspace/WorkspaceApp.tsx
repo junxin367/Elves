@@ -227,25 +227,44 @@ function isSelectionInDiffScope(range: Range | null | undefined): boolean {
 }
 
 // 按 6072e9be6 恢复（LP-0657 / LP-0848）：旧位置 assets/harness/features/quotes/toolbar.js:151-164；
-// 手机全屏引用 dock 点击「返回会话」先同步关闭全屏覆盖层解除 .conversation.inert，再展开输入区并聚焦编辑框。
+// 手机全屏引用 dock 点击「返回会话」先同步关闭全屏覆盖层解除 .conversation.inert，再展开输入区并等待 inert 解除后聚焦编辑框。
 export function createMobileQuoteReturnHandler(deps: {
   readonly closeMobileScreens?: () => void;
   readonly expandComposer?: () => void;
   readonly focusComposer?: () => void;
+  readonly isComposerStillInert?: () => boolean;
   readonly scheduleFocus?: (fn: () => void) => void;
 }): () => void {
+  const defaultCheckInert = () => {
+    if (typeof document === "undefined") return false;
+    const pm = document.querySelector<HTMLElement>('.ProseMirror, [data-role="prompt-textarea"]');
+    if (!pm) return true;
+    return Boolean(pm.closest("[inert], [hidden]"));
+  };
   return () => {
     deps.closeMobileScreens?.();
     deps.expandComposer?.();
-    const runFocus = () => {
+    if (typeof deps.scheduleFocus === "function") {
+      deps.scheduleFocus(() => {
+        deps.focusComposer?.();
+      });
+      return;
+    }
+    const checkInert = deps.isComposerStillInert ?? defaultCheckInert;
+    const attemptFocus = (remainingFrames: number) => {
+      if (remainingFrames > 0 && checkInert()) {
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(() => attemptFocus(remainingFrames - 1));
+          return;
+        }
+      }
       deps.focusComposer?.();
     };
-    if (typeof deps.scheduleFocus === "function") {
-      deps.scheduleFocus(runFocus);
-    } else if (typeof requestAnimationFrame === "function") {
-      requestAnimationFrame(runFocus);
+    if (typeof requestAnimationFrame === "function") {
+      // 手机全屏覆盖层退场动效约 165~220ms，期间主面板保持 inert；持续轮询至 inert 解除后聚焦，最多 45 帧（~750ms）。（LP-0848）
+      requestAnimationFrame(() => attemptFocus(45));
     } else {
-      runFocus();
+      deps.focusComposer?.();
     }
   };
 }
@@ -522,7 +541,11 @@ export function focusActiveSideTabComposer(doc: SideComposerFocusDocumentLike | 
   const esc = (value: string) => value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
   const slot = doc.querySelector(`[data-session-keepalive-scope="${esc(scopeKey)}"][data-session-keepalive-tab="${esc(tabId)}"]`);
   if (!slot || slot.hidden || slot.inert || slot.getAttribute?.("aria-hidden") === "true") return false;
-  const selectors = ['[data-role="prosemirror-host"] [contenteditable="true"]', '[data-role="prompt-textarea"]'];
+  const selectors = [
+    '[data-role="prosemirror-host"][contenteditable="true"]',
+    '[data-role="prosemirror-host"] [contenteditable="true"]',
+    '[data-role="prompt-textarea"]',
+  ];
   for (const selector of selectors) {
     const target = slot.querySelector?.(selector);
     if (!target || typeof target.focus !== "function") continue;
@@ -550,34 +573,44 @@ export function toggleWorkspaceReaderPanel(params: {
   const doc = params.doc !== undefined ? params.doc : typeof document !== "undefined" ? document : null;
   const state = store.getState();
   const session = state.sessions[activeScopeKey];
+  const scheduleToggleFocus = () => {
+    focusWorkspaceReaderToggle(doc as Document | null);
+    const refocus = () => focusWorkspaceReaderToggle(doc as Document | null);
+    if (typeof params.scheduleFrame === "function") {
+      params.scheduleFrame(refocus);
+    } else if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => requestAnimationFrame(refocus));
+    }
+  };
   if (!session?.open && (!session || session.tabs.length === 0)) {
     // 用户要求打开空标签面板时默认展示“新建标签”功能入口，不再显示“暂无打开的标签页”空占位；（LP-0772 按 6072e9be6 恢复）
     state.openTab({ kind: "launcher", launcherData: launcherCapabilities }, activeScopeKey);
-    focusWorkspaceReaderToggle(doc as Document | null);
+    scheduleToggleFocus();
     return { action: "open-launcher" };
   }
   if (session?.open) {
     state.setPanelOpen(false, activeScopeKey);
-    focusWorkspaceReaderToggle(doc as Document | null);
+    scheduleToggleFocus();
     return { action: "collapse" };
   }
   beforeOpen?.();
   state.setPanelOpen(true, activeScopeKey);
-  focusWorkspaceReaderToggle(doc as Document | null);
   const activeTab = session.tabs.find(tab => tab.id === session.activeTabId) ?? session.tabs[0] ?? null;
   if (activeTab?.kind === "side") {
+    focusWorkspaceReaderToggle(doc as Document | null);
     const runFocus = () => {
       focusActiveSideTabComposer(doc, activeScopeKey, activeTab.id);
     };
     if (typeof params.scheduleFrame === "function") {
       params.scheduleFrame(runFocus);
     } else if (typeof requestAnimationFrame === "function") {
-      requestAnimationFrame(runFocus);
+      requestAnimationFrame(() => requestAnimationFrame(runFocus));
     } else {
       runFocus();
     }
     return { action: "expand", focusedSideTabId: activeTab.id };
   }
+  scheduleToggleFocus();
   return { action: "expand", focusedSideTabId: null };
 }
 

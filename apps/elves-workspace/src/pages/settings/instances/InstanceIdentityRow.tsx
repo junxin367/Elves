@@ -462,8 +462,8 @@ export function useInstanceAuthController(params: {
     if (!logoutDialog) return;
     const id = logoutDialog.instanceId;
     setLogoutDialog(null);
+    // LP-0712：setLoginOpFor 同步清空 loginOpsRef.current 后补拉外部刷新。
     setLoginOpFor(id, null);
-    // 按 6072e9be6 恢复（LP-0712）：旧位置 assets/harness/features/settings/instance-settings.js:714
     onFlushExternalRefresh?.();
   };
 
@@ -934,7 +934,10 @@ export function InstanceHeaderCard(props: InstanceHeaderCardProps) {
         control={
           <Switch
             id="settings-general-display"
-            aria-label="显示此实例"
+            // 按 6072e9be6 恢复（LP-0665）：有当前实例时「显示此实例」开关无障碍名称包含实例名（如「显示此实例：Codex」），无实例时保持「显示此实例」。
+            aria-label={
+              props.currentInstance ? `显示此实例：${props.currentInstance.label || props.currentInstance.name || props.currentInstance.id}` : "显示此实例"
+            }
             checked={props.isDisplayed}
             indeterminate={!props.currentInstance}
             disabled={props.displaySwitchDisabled}

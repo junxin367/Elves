@@ -5580,6 +5580,32 @@ test("[LP-0391] convertInputImage/validateSvgBytes/readImageFile 与队列单行
   assert.equal(html.includes("queued-message-image-fallback"), true, "无缩略图 URL 时应渲染 .queued-message-image-fallback 芯片");
   assert.equal(html.includes("图片：截图1.png"), true, "单张无缩略图图片芯片 title/aria-label 应包含「图片：…」");
   assert.equal(html.includes("共 2 个文件附件：报告.md、设计稿"), true, "多文件芯片 title/aria-label 应包含「共 N 个文件附件：…」");
+
+  // 3) projectQueuedMessages 端到端投影 context.imageAttachments（无效 src 走无缩略图降级）与 context.fileAttachments
+  const projMod = await server.ssrLoadModule("/src/workspace/workspaceViewProjectors.ts");
+  const projected = projMod.projectQueuedMessages([
+    {
+      id: "q-dual-391",
+      status: "queued",
+      text: "双附件排队消息",
+      prompt: "双附件排队消息",
+      context: {
+        imageAttachments: [
+          { name: "old-pic-1.png", filename: "old-pic-1.png", src: "invalid-no-url-1" },
+          { name: "old-pic-2.png", filename: "old-pic-2.png", src: "invalid-no-url-2" },
+        ],
+        fileAttachments: [
+          { kind: "file", name: "a.txt", path: "docs/a.txt", size: 12 },
+          { kind: "file", name: "b.txt", path: "docs/b.txt", size: 24 },
+        ],
+      },
+      remoteImages: [],
+    },
+  ]);
+  const projectedHtml = renderToStaticMarkup(React.createElement(QueuedInlineAttachments, { attachments: projected[0]?.attachments }));
+  assert.equal(projectedHtml.includes("queued-message-image-fallback"), true, "projectQueuedMessages 须投影 context.imageAttachments 无效 URL 为降级芯片");
+  assert.equal(projectedHtml.includes("共 2 个文件附件：a.txt、b.txt"), true, "projectQueuedMessages 须投影 context.fileAttachments 多文件说明");
+  assert.equal(projectedHtml.includes("+1"), true, "多图片与多文件须输出 +1 计数");
 });
 
 test("[LP-0392] verifyStagedImage HEAD校验与旧桌面回退、12MiB内联总量、待发送附件 aria-label 与编辑锁定态移除控制", async () => {
@@ -5759,6 +5785,88 @@ test("[LP-0394] inlineStagedImages 全部错误与降级提示，拖入/粘贴/�
   readingFlag = false;
   await coordinator.pasteFromClipboardBridge();
   assert.equal(pasteNotices.at(-1), "无法读取剪贴板附件");
+
+  // 3) 真实入口回归（LP-0114 / LP-0394 / LP-0485 / LP-0503）：
+  //    (a) 详细降级说明优先于通用兜底文案；(b) 自动转内联控制器在回调引用变动/reading 切换时不自杀 abort，切目标键时立即 abort
+  const promptMod = await server.ssrLoadModule("/src/workspace/conversation/PromptComposer.tsx");
+  assert.equal(typeof promptMod.resolveEffectiveComposerAttachmentNote, "function", "PromptComposer 须导出 resolveEffectiveComposerAttachmentNote");
+  const detailedNote =
+    "超大.png：单张图片不能超过 5 MiB。当前实例仅支持单张不超过 5 MiB、总计不超过 12 MiB 的内联图片，原图已保留，可移除后发送或切回本机 Codex。";
+  assert.equal(
+    promptMod.resolveEffectiveComposerAttachmentNote({
+      unsupportedFiles: false,
+      adaptingStagedImages: false,
+      unsupportedStagedImages: true,
+      viewModelAttachmentNote: "原图仅支持在具备此能力的 Elves 本机 Codex 会话发送，图片已保留。",
+      stagedDowngradeNote: detailedNote,
+    }),
+    detailedNote,
+    "详细暂存图转内联失败说明必须覆盖默认通用文案",
+  );
+  const attBarMod = await server.ssrLoadModule("/src/workspace/conversation/ComposerAttachmentsBar.tsx");
+  assert.equal(typeof attBarMod.createStagedImageAutoInlineRunner, "function", "ComposerAttachmentsBar 须导出 createStagedImageAutoInlineRunner");
+  const runnerNotes = [];
+  const addedAtts = [];
+  const removedIds = [];
+  let pendingFetchResolve = null;
+  let abortedSignals = 0;
+  const runner = attBarMod.createStagedImageAutoInlineRunner({
+    onNote: n => runnerNotes.push(n),
+    onReadingChange: () => {},
+    onRemoveAttachment: id => removedIds.push(id),
+    onAddAttachments: list => addedAtts.push(...list),
+    fetchImpl: (_url, init) =>
+      new Promise(resolve => {
+        init?.signal?.addEventListener("abort", () => {
+          abortedSignals += 1;
+        });
+        pendingFetchResolve = resolve;
+      }),
+  });
+  const stagedAtt = {
+    id: "st-1",
+    kind: "staged-image",
+    name: "ok.png",
+    mime: "image/png",
+    sizeBytes: LP_ATT_PNG_BYTES.length,
+    staged: { id: "00000000-0000-4000-8000-000000000391", index: 0, entries: 1 },
+  };
+  runner.sync({
+    targetKey: "main:$new",
+    version: 1,
+    attachments: [stagedAtt],
+    unifiedStagedInputs: false,
+    allowDesktopImages: false,
+    canReadDesktopImages: true,
+    isDisabled: false,
+    editingLocked: false,
+  });
+  // 模拟 setIsReading(true) 引起父组件重渲染，传入新数组引用与同 targetKey —— 严禁中止在途请求
+  runner.sync({
+    targetKey: "main:$new",
+    version: 1,
+    attachments: [{ ...stagedAtt }],
+    unifiedStagedInputs: false,
+    allowDesktopImages: false,
+    canReadDesktopImages: true,
+    isDisabled: false,
+    editingLocked: false,
+  });
+  assert.equal(abortedSignals, 0, "同目标重渲染不得中止在途暂存图自动内联请求");
+  // 模拟切走会话（targetKey 变化）—— 必须立即中止在途请求
+  runner.sync({
+    targetKey: "main:thread-b",
+    version: 2,
+    attachments: [],
+    unifiedStagedInputs: false,
+    allowDesktopImages: true,
+    canReadDesktopImages: true,
+    isDisabled: false,
+    editingLocked: false,
+  });
+  assert.equal(abortedSignals, 1, "切换会话目标时必须立即中止在途暂存图内联请求");
+  pendingFetchResolve?.({ ok: false, status: 404, headers: new Headers() });
+  runner.dispose();
 });
 
 test("[LP-0524] capabilities.stagedVideoPreview 控制暂存视频封面请求、播放角标、降级文件图标与视频灯箱目标构造", async () => {
@@ -9144,7 +9252,7 @@ test("[LP-0835] 编辑区与底栏提示统一接入主题化 300ms Tooltip 并�
   assert.match(sources["ComposerBanners.tsx"], /<ComposerHoverTooltip[\s\S]*?data-role="new-chat-git-branch"/, "Git 分支徽章必须包裹 ComposerHoverTooltip");
   assert.match(
     sources["ComposerChipsBar.tsx"],
-    /<ComposerHoverTooltip[\s\S]*?disabled=\{effectiveOpen\}[\s\S]*?quote-pill-main/,
+    /quote-pill-main[\s\S]*?<ComposerHoverTooltip[\s\S]*?disabled=\{effectiveOpen\}/,
     "引用胶囊必须包裹 ComposerHoverTooltip 且预览展开时禁用悬停",
   );
   assert.match(sources["ComposerChipsBar.tsx"], /<ComposerHoverTooltip[\s\S]*?data-file-mention-path=/, "文件引用芯片必须包裹 ComposerHoverTooltip");
@@ -12997,6 +13105,21 @@ test("[LP-0623] MarkdownView 正文文件提及增强与未解析提示、行内
     assert.notEqual(replacedBad.dataset.skillOpenable, "true", "非 SKILL.md 路径不得标记为可打开");
     replacedBad.dispatch("click", { button: 0 });
     assert.equal(openedSkills.length, 1, "点击非 SKILL.md Skill 标签不得触发文件打开");
+
+    // 4) 回归（LP-0622 / LP-0623）：HtmlBlockView DOM 增强依赖必须仅绑定 block.html 变更，
+    //    父组件重渲染更新 callbacks 时通过 latestRef 调用最新回调，不得 teardown 已替换节点监听或置 disposed=true 卡死图片重试。
+    assert.equal(typeof mdViewMod.resolveLatestMarkdownCallbacks, "function", "MarkdownView 须导出 resolveLatestMarkdownCallbacks");
+    const dynamicOpened = [];
+    const latestHolder = { current: { onOpenSkillFile: p => dynamicOpened.push(`v1:${p}`) } };
+    const dynRoot = createEl("div");
+    const dynRef = createEl("span", "message-skill-reference", "Demo");
+    dynRef.dataset = { skillName: "demo" };
+    dynRef.title = "E:\\code\\junes\\test\\skills\\demo\\SKILL.md";
+    dynRoot.append(dynRef);
+    mdViewMod.enhanceMessageSkillReferences(dynRoot, p => mdViewMod.resolveLatestMarkdownCallbacks({ latestRef: latestHolder }).onOpenSkillFile?.(p));
+    latestHolder.current = { onOpenSkillFile: p => dynamicOpened.push(`v2:${p}`) };
+    dynRef._replacedBy.dispatch("click", { button: 0 });
+    assert.deepEqual(dynamicOpened, ["v2:E:\\code\\junes\\test\\skills\\demo\\SKILL.md"], "重渲染更新 callbacks 后点击 .message-skill 须走最新回调");
   } finally {
     globalThis.document = prevDocument;
     globalThis.window = prevWindow;
@@ -14858,14 +14981,25 @@ test("[LP-0070] Claude 压缩已受理后不按等待时长提示，真实未知
     sessionStore,
     onNotice: (message, isError = false) => notices.push({ message, isError }),
   });
-  assert.equal(typeof conv.recoverCompaction, "function", "conversationController 必须提供 recoverCompaction 恢复入口");
-  await conv.recoverCompaction("claude-fixture", {
-    reloadThread: async () => {
-      reloads += 1;
+  const hostHooksMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/ui/host-hooks.ts");
+  hostHooksMod.registerProtocolUiHooks({
+    notice: (message, isError = false, canShow) => {
+      if (typeof canShow === "function" && !canShow()) return;
+      notices.push({ message, isError });
     },
   });
-  assert.equal(reloads, 1, "真实未知点击重新读取必须触发 1 次重新读取");
-  assert.equal(notices.at(-1)?.message, "已确认压缩结束，可以继续发送消息。");
+  try {
+    assert.equal(typeof conv.recoverCompaction, "function", "conversationController 必须提供 recoverCompaction 恢复入口");
+    await conv.recoverCompaction("claude-fixture", {
+      reloadThread: async () => {
+        reloads += 1;
+      },
+    });
+    assert.equal(reloads, 1, "真实未知点击重新读取必须触发 1 次重新读取");
+    assert.equal(notices.at(-1)?.message, "已确认压缩结束，可以继续发送消息。");
+  } finally {
+    hostHooksMod.registerProtocolUiHooks({ notice: undefined });
+  }
 
   const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
   assert.match(
@@ -16247,5 +16381,65 @@ test("LP-0195：全局滚动条浅/深色配色、prefers-contrast: more 高对�
     sidebarSrc,
     /if\s*\(panel\.offsetWidth\s*<=\s*0\)\s*return;/,
     "桌面折叠态外层 offsetWidth<=0 必须跳过测量，不得误覆写 --sidebar-scrollbar-width",
+  );
+});
+
+test("[LP-0155] creationLocationText 实例目录为空数组时回退 session.claudeWslDistribution 显示「在 WSL（<distro>）创建会话」", async () => {
+  const stateMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/core/state.ts");
+  const instMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/session/instances.ts");
+  const prevSession = stateMod.session;
+  try {
+    stateMod.setSession({ ...(prevSession || {}), claudeWslDistribution: "Ubuntu-24.04", claudeInstanceId: "claude:wsl:default" });
+    assert.equal(instMod.creationLocationText("claude:wsl:default", []), "在 WSL（Ubuntu-24.04）创建会话");
+  } finally {
+    stateMod.setSession(prevSession);
+  }
+});
+
+test("[LP-0534] buildComposerFormSurfaceProps 须向 autocomplete 透传 selectedSkills 以排除已选 Skill", () => {
+  const controlsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/PromptComposerControls.tsx"), "utf8");
+  const acStart = controlsSrc.indexOf("autocomplete: {");
+  const acEnd = controlsSrc.indexOf("attachments: {", acStart);
+  assert.ok(acStart > 0 && acEnd > acStart);
+  const acBlock = controlsSrc.slice(acStart, acEnd);
+  assert.equal(acBlock.includes("selectedSkills: skills"), true, "LP-0534：PromptComposerControls 必须向 ComposerAutocompleteMenu 透传 selectedSkills: skills");
+});
+
+test("[LP-0141] sessionStorage['elves-input-owner'] 不匹配时 saveDraft 与 deleteDraft 均拦截禁止覆盖或删除他页草稿", async () => {
+  const { createDraftPersistenceAdapter } = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerModel.ts");
+  const store = new Map();
+  const backing = {
+    get: async k => store.get(k) ?? null,
+    set: async (k, v) => {
+      store.set(k, v);
+    },
+    remove: async k => {
+      store.delete(k);
+    },
+  };
+  let owner = "scope-a";
+  const adapter = createDraftPersistenceAdapter(backing, "elves:drafts:v2", {
+    sessionStorage: { getItem: k => (k === "elves-input-owner" ? owner : null) },
+  });
+  await adapter.saveDraft("scope-a", "t-141", { text: "KEEP_ME" });
+  owner = "lpv-foreign-owner";
+  await adapter.saveDraft("scope-a", "t-141", { text: "SHOULD_NOT_OVERWRITE" });
+  await adapter.deleteDraft("scope-a", "t-141");
+  const saved = JSON.parse(store.get("elves:drafts:v2:draft:scope-a:t-141") || "{}");
+  assert.equal(saved.text, "KEEP_ME", "LP-0141：owner 不匹配时 saveDraft 与 deleteDraft 均不得覆写或删除原草稿");
+});
+
+test("[LP-0257] 冷切实例无内存缓存时 modelsLoading 判定为 true 避免首帧闪现「模型信息暂不可用」，热缓存命中直接返回 false", async () => {
+  const helperMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerViewModelHelpers.ts");
+  assert.equal(typeof helperMod.resolvePromptComposerModelsLoading, "function", "LP-0257：须导出 resolvePromptComposerModelsLoading");
+  assert.equal(
+    helperMod.resolvePromptComposerModelsLoading({ modelsCount: 0, paneCatalog: null, modelLoadError: "", hasTarget: true }),
+    true,
+    "无内存缓存且无错误首帧须判定加载中，避免闪现模型信息暂不可用",
+  );
+  assert.equal(
+    helperMod.resolvePromptComposerModelsLoading({ modelsCount: 2, paneCatalog: null, modelLoadError: "", hasTarget: true }),
+    false,
+    "已有内存热缓存目录时 0ms 展示模型名且不闪加载态",
   );
 });

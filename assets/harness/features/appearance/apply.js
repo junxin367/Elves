@@ -283,6 +283,14 @@ export function setAutomaticThemeLightLux(value) {
   applyAppearance(true);
   appearanceRuntime.syncAppearanceThemeControls?.();
   recordThemeDiagnostic("theme.snapshot", { reason: "manual" });
+  // 按 6072e9be6 恢复（LP-0428）：仅修改光照阈值未改 CSS 变量时 applyAppearance 不派发外观事件，此处显式通知外观页刷新受控状态。
+  if (typeof globalThis.dispatchEvent === "function" && typeof CustomEvent === "function") {
+    globalThis.dispatchEvent(
+      new CustomEvent("elves-appearance-changed", {
+        detail: { theme: appearance.theme, themeMode: appearance.themeMode, automaticThemeLightLux: appearance.automaticThemeLightLux },
+      }),
+    );
+  }
   return true;
 }
 function systemPrefersHighContrast() {

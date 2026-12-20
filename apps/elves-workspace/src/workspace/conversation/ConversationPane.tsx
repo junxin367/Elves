@@ -1,8 +1,9 @@
 import { type ContextMenuItem, Icon, cn, copyText } from "@elves/ui";
-import { useCallback, useEffect, useMemo, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { canForkOrRewind } from "../../../../../assets/harness/core/action-guards.js";
 import { MarkdownView } from "../../engines/markdown";
 import { type ScrollAnchorController, VirtualizedTranscript } from "../../engines/virtual";
+import { getProtocolSkillCatalogRevision, subscribeProtocolSkillCatalogRevision } from "../../protocol/composer/skill-catalog";
 import { notice as protocolNotice } from "../../protocol/ui/host-hooks";
 import { useStreamPacedText } from "../../stores/streamPacerStore";
 import { resolveUserMessageSkillOptions } from "../workspaceViewProjectors";
@@ -95,18 +96,21 @@ function MessageTextBubble({ rowProps, isUser }: { readonly rowProps: MessageRow
     handleActivateInlineQuote,
   } = useMessageBubbleBindings(rowProps, isUser);
   // 按 6072e9be6 恢复（LP-0639）：旧位置 assets/harness/features/messages/user-content.js:209-298；
-  // 统一解析三端（Codex / Claude / Antigravity）用户消息正文行内 Skill 选项并透传给 MarkdownView。
-  const userSkillOpts = useMemo(
-    () =>
-      isUser && item.text && questionReplies.length === 0
-        ? resolveUserMessageSkillOptions(item, rowProps.pane.threadId, {
-            backend: rowProps.pane.backend,
-            thread: (threadRecord as Readonly<Record<string, unknown>> | null) ?? null,
-            instanceId: typeof threadRecord?.instanceId === "string" ? threadRecord.instanceId : null,
-          })
-        : {},
-    [isUser, item, questionReplies.length, rowProps.pane.backend, rowProps.pane.threadId, threadRecord],
-  );
+  // 订阅共享 protocolSkillCatalogs 版本号并经 catalogRevision 显式传入解析函数（防止 React Compiler 裁剪未使用变量导致目录加载后仍命中空缓存），
+  // 确保异步读取 Claude / Antigravity / Codex Skill 目录完成后立即重算用户消息行内 Skill 标签。
+  const skillCatalogRev = useSyncExternalStore(subscribeProtocolSkillCatalogRevision, getProtocolSkillCatalogRevision, getProtocolSkillCatalogRevision);
+  const effectiveSkillInstanceId =
+    typeof threadRecord?.instanceId === "string" && threadRecord.instanceId.trim() ? threadRecord.instanceId : rowProps.pane.instanceId || undefined;
+  const userSkillOpts = useMemo(() => {
+    return isUser && item.text && questionReplies.length === 0
+      ? resolveUserMessageSkillOptions(item, rowProps.pane.threadId, {
+          backend: rowProps.pane.backend,
+          thread: (threadRecord as Readonly<Record<string, unknown>> | null) ?? null,
+          instanceId: effectiveSkillInstanceId,
+          catalogRevision: skillCatalogRev,
+        })
+      : {};
+  }, [effectiveSkillInstanceId, isUser, item, questionReplies.length, rowProps.pane.backend, rowProps.pane.threadId, skillCatalogRev, threadRecord]);
   const stripSkillItem = useMemo(() => {
     if (!isUser || !item.skills?.length || !item.text || (!userSkillOpts.skills?.length && !userSkillOpts.slashSkills?.length)) return item;
     const inlineNames = new Set((userSkillOpts.skills ?? []).map(s => s.name));
@@ -373,6 +377,7 @@ function ConversationTranscriptStage({ props, refs, state, handlers }: Conversat
         userSendSignal={state.userSendSignal}
         isBlockedFromReengage={isBlockedFromReengage}
         onBottomScrollWhileBlocked={handleBottomScrollWhileBlocked}
+        onRegisterScrollToItem={refs.handleRegisterScrollToItem}
         onUserScrollDelta={handlers.onUserScrollDelta}
         onBeforeJumpToBottom={handlers.onBeforeJumpToBottom}
         isDetached={windowMode === "detached"}
@@ -488,6 +493,10 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
   const transcriptHostRef = useRef<HTMLDivElement | null>(null);
   const composerDockRef = useRef<HTMLDivElement | null>(null);
   const localScrollAnchorRef = useRef<ScrollAnchorController | null>(null);
+  const scrollToItemRef = useRef<((itemId: string) => boolean) | null>(null);
+  const handleRegisterScrollToItem = useCallback((fn: ((itemId: string) => boolean) | null) => {
+    scrollToItemRef.current = fn;
+  }, []);
   const jumpingToBottomRef = useRef<boolean>(false);
 
   const interactions = useConversationPaneInteractions({
@@ -503,6 +512,7 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
     interactions,
     transcriptHostRef,
     localScrollAnchorRef,
+    scrollToItemRef,
     lightboxTriggerRef,
   });
   const goalCtrl = usePaneGoalController(props);
@@ -545,6 +555,23 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
     visibleItems: lifecycle.visibleItems,
     queuedMessages: props.queuedMessages,
   });
+
+  // 按 6072e9be6 恢复（LP-0476）：向宿主注册展开输入区与审批紧凑态回调，供右侧 Reader 代码/Diff/文件引用成功后联动展开。
+  const { onRegisterExpandComposerForQuote } = props;
+  const dockRef = useRef(dock);
+  dockRef.current = dock;
+  const expandForQuoteRef = useRef(scrollCtrl.handleExpandComposerForQuote);
+  expandForQuoteRef.current = scrollCtrl.handleExpandComposerForQuote;
+  useEffect(() => {
+    if (!onRegisterExpandComposerForQuote) return;
+    onRegisterExpandComposerForQuote(opts => {
+      expandForQuoteRef.current();
+      if (opts?.expandApproval !== false && dockRef.current.hasActiveDock) {
+        dockRef.current.dispatchDockEvent("composer-focus");
+      }
+    });
+    return () => onRegisterExpandComposerForQuote(null);
+  }, [onRegisterExpandComposerForQuote]);
 
   // 按 6072e9be6 恢复（LP-0555）：旧位置 assets/harness/features/conversation/conversation-pane.js:1986-1999
   // 在会话面板根节点以 capture 阶段跟踪 pointerdown / focusin，实时同步当前焦点会话面板。
@@ -609,7 +636,7 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
 
       <ConversationTranscriptStage
         props={effectiveStageProps}
-        refs={{ transcriptHostRef, localScrollAnchorRef, handleScrollAnchorRef: lifecycle.handleScrollAnchorRef }}
+        refs={{ transcriptHostRef, localScrollAnchorRef, handleScrollAnchorRef: lifecycle.handleScrollAnchorRef, handleRegisterScrollToItem }}
         state={{
           visibleItems: lifecycle.visibleItems,
           retryChainSummary: lifecycle.retryChainSummary,
