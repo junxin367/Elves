@@ -12936,3 +12936,24 @@ test("[LP-0019] 压缩状态提示登记会话归属后切换会话调用 syncNo
     "LP-0019：selectAndLoadThread 更新 selectedThreadId 后须立即调用 syncNoticeOwner",
   );
 });
+
+test("[LP-0712][LP-0808][LP-0557] 鉴权恢复等待、空 Error 保留及 disconnect 先升代次再中止只读", async () => {
+  const transportMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/runtimeTransport.ts");
+  const lifecycleSrc = readWorkspaceRuntimeFile("apps/elves-workspace/src/protocol/session/lifecycle.ts");
+  const authSrc = readWorkspaceRuntimeFile("apps/elves-workspace/src/workspace/runtime/authController.ts");
+  const transport = transportMod.createFetchRuntimeTransport({
+    fetchImpl: async () => {
+      throw new Error("");
+    },
+    resolveEndpoint: () => ({ url: "http://127.0.0.1:45223/api/settings/shared", channel: "local" }),
+  });
+  await assert.rejects(
+    () => transport.request("/api/settings/shared"),
+    err => err instanceof Error && err.message === "",
+    "LP-0808：显式空 Error('') 不得被 runtimeTransport 覆写为「请求 … 失败」",
+  );
+  assert.match(authSrc, /waitForRecovery\s*=\s*async/, "LP-0712：authController 须提供 waitForRecovery 等待在途鉴权恢复");
+  const bumpIdx = lifecycleSrc.indexOf("bumpBinding?.({ resetToken: false })");
+  const abortIdx = lifecycleSrc.indexOf('abortAllPaneReads("连接已断开")');
+  assert.ok(bumpIdx > 0 && abortIdx > bumpIdx, "LP-0557：disconnect 必须先推进主面板 bindingEpoch 再中止只读请求");
+});

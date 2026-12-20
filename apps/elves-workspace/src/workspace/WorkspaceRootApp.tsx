@@ -3228,6 +3228,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     };
   }, []);
   const mainScrollAnchorRef = useRef<ScrollAnchorController | null>(null);
+  const [mainBindingEpoch, setMainBindingEpoch] = useState<number>(() => selectionMetaRef.current.epoch);
   const mainPaneLiveRef = useRef<RuntimeMainPaneStateSnapshot>({
     selectedThreadId: creating ? null : selectedThreadId,
     creating,
@@ -3268,6 +3269,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     // 挂载 hasInFlightRead、abortReads、clearAttachments 与 bumpBinding，打通切后台中止读、登出清附件与在线轮询补读。
     const unregister = registerRuntimeMainPaneAdapter({
       getState: () => mainPaneLiveRef.current,
+      // 按 6072e9be6 恢复（LP-0557）：透传主会话面板根节点引用，确保 bumpBinding 同步刷新 .conversation-pane 的 data-binding-epoch。
+      getRootRef: () =>
+        typeof document !== "undefined" ? document.querySelector<HTMLElement>('.conversation-pane[data-pane-kind="main"], .conversation-pane') : null,
       getPromptRef: () => composerEditorHandleRef.current ?? (typeof document !== "undefined" ? document.querySelector("#prompt, .prompt-editor") : null),
       hasInFlightRead: () => conversation.hasInFlightRead(),
       bumpBinding: opts => {
@@ -3275,6 +3279,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         if (res) {
           selectionMetaRef.current = { epoch: res.bindingEpoch, token: res.bindingToken };
           mainPaneLiveRef.current = { ...mainPaneLiveRef.current, bindingEpoch: res.bindingEpoch, bindingToken: res.bindingToken };
+          setMainBindingEpoch(res.bindingEpoch);
         }
         return res;
       },
@@ -4859,8 +4864,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     ],
   );
   const paneIdentity = useMemo(
-    () =>
-      createConversationPaneIdentity({
+    () => ({
+      ...createConversationPaneIdentity({
         paneId: "main-pane",
         paneKind: "main",
         threadId: creating ? null : selectedThreadId,
@@ -4876,12 +4881,15 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           canEditMessages: !isViewingSideThread && canEditMessagesForActivity({ readOnly: mainThreadReadOnly, stopping: isStoppingRun }),
         },
       }),
+      bindingEpoch: mainBindingEpoch,
+    }),
     [
       activeBackend,
       activeInstanceId,
       creating,
       isStoppingRun,
       isViewingSideThread,
+      mainBindingEpoch,
       mainCanApprove,
       mainThreadReadOnly,
       selectedThreadId,

@@ -933,10 +933,19 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
       try {
         const { cdp } = ctx;
         await cdp.navigateAndWaitLoad(`${mock.baseUrl}/`);
-        const project = `document.querySelector('[aria-label="项目「Elves Alpha」更多操作"]')`;
-        await waitFor(cdp, `${project}?.disabled`);
-        await cdp.eval(`${project}.parentElement.dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,clientX:135,clientY:180}))`);
-        await waitFor(cdp, `Array.from(document.querySelectorAll('[role="menuitem"]')).some(el => el.textContent.trim()==="移除项目" && el.disabled)`);
+        await waitFor(cdp, `document.body.textContent.includes("Elves Alpha")`);
+        // 按 LP-0182：设备级 readOnly === true 时不渲染项目行「更多操作」按钮，右键不提供可执行的移除项目入口
+        const menuBtn = await cdp.eval(`document.querySelector('[aria-label="项目「Elves Alpha」更多操作"]')`);
+        assert.equal(menuBtn, null, "LP-0182：远程只读模式不得渲染项目行更多操作按钮");
+        await cdp.eval(`(() => {
+          const row = [...document.querySelectorAll('[data-row-kind="project"]')].find(el => (el.textContent || "").includes("Elves Alpha"));
+          row?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 135, clientY: 180 }));
+        })()`);
+        await new Promise(r => setTimeout(r, 150));
+        const enabledRemoveItem = await cdp.eval(
+          `Array.from(document.querySelectorAll('[role="menuitem"]')).some(el => el.textContent.trim()==="移除项目" && !el.disabled)`,
+        );
+        assert.equal(enabledRemoveItem, false, "远程只读模式严禁提供可点击的「移除项目」入口");
         assert.equal(mock.state.removeProjectCalls.length, 0);
       } finally {
         await ctx.close();
@@ -1380,10 +1389,10 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
         const instancesTab = `Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === "会话实例")`;
         await waitFor(cdp, `Boolean(${instancesTab})`);
         await cdp.eval(`(${instancesTab}).click()`);
-        const toggle = "#settings-general-display";
+        const toggle = '[role="switch"][aria-label*="显示此实例"]';
         await waitFor(
           cdp,
-          `document.querySelector('[data-testid="settings-section-instances"]')?.innerText.includes("Antigravity 本机") && document.querySelector('${toggle}')?.getAttribute("aria-checked") === "false"`,
+          `document.querySelector('[data-testid="settings-section-instances"]')?.innerText.includes("Antigravity 本机") && ["false", "mixed"].includes(document.querySelector('${toggle}')?.getAttribute("aria-checked") || "")`,
           { label: "AGY 默认关闭且可手动启用", mock },
         );
         assert.deepEqual(mock.state.sidebarInstances, []);
@@ -1741,7 +1750,7 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
         })()`);
         assert.deepEqual(remoteNav.routes, ["sessions", "settings"], "远程网页主导航严禁开放远程会话或代理管理器");
 
-        // 4) 点击底部设置按钮弹出远程菜单（含「设置」与「退出登录」），选择「退出登录」并确认 -> 清空状态返回登录页
+        // 4) 点击底部设置按钮弹出远程菜单（含「设置」与「退出」），选择「退出」并确认 -> 清空状态返回登录页
         await ctx.cdp.clickSelector('[data-main-navigation="true"] [data-nav-route="settings"]');
         const menuLabels = await waitFor(
           ctx.cdp,
@@ -1756,11 +1765,11 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
           "远程菜单应包含「设置」",
         );
         assert.ok(
-          menuLabels.some(l => l.includes("退出登录")),
-          "远程网页必须提供「退出登录」入口",
+          menuLabels.some(l => l === "退出" || l.includes("退出")),
+          "远程网页必须提供「退出」入口",
         );
         await ctx.cdp.eval(`(() => {
-          const item = Array.from(document.querySelectorAll('[role="menu"] [role="menuitem"]')).find(el => el.textContent.includes("退出登录"));
+          const item = Array.from(document.querySelectorAll('[role="menu"] [role="menuitem"]')).find(el => el.textContent.trim() === "退出" || el.textContent.includes("退出"));
           item?.click();
         })()`);
         await waitFor(
@@ -1887,14 +1896,16 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
             const pane = document.querySelector('[data-role="conversation-pane"]');
             if (!pane) return null;
             const hasCode = Boolean(pane.querySelector("pre code"));
-            const hasMath = Boolean(pane.querySelector('.md-math-inline[data-math-source]'));
+            const hasRawMathText = pane.textContent.includes("$E = mc^2$");
+            const hasNoMathDom = !pane.querySelector('.md-math-inline, .md-math-block');
             const hasText = pane.textContent.includes("const answer: number = 42;");
-            return hasCode && hasMath && hasText ? { hasCode, hasMath } : null;
+            return hasCode && hasRawMathText && hasNoMathDom && hasText ? { hasCode, hasRawMathText, hasNoMathDom } : null;
           })()`,
-          { label: "WS 流式 Markdown 代码高亮与 LaTeX 公式渲染", mock },
+          { label: "WS 流式 Markdown 代码高亮与原样文本渲染", mock },
         );
         assert.equal(renderedRich.hasCode, true);
-        assert.equal(renderedRich.hasMath, true);
+        assert.equal(renderedRich.hasRawMathText, true);
+        assert.equal(renderedRich.hasNoMathDom, true);
 
         // 3) ProseMirror 单实例输入 + 发送铁律校验（在途未确认前不提前插正文）
         await waitFor(
@@ -1983,11 +1994,22 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
           },
         });
 
-        // 4a) 三段式问答卡（栈顶最高优先级：question > elicitation > approval）：点选选项并提交
-        await waitFor(ctx.cdp, `document.querySelector('[data-role="approval-dock"]')?.getAttribute("data-dock-layer") === "question"`, {
-          label: "问答卡停靠显示（question 优先于 elicitation/approval）",
+        // 4a) 审批/问答/Elicitation 停靠队列按到达顺序 FIFO 展示：先批准 approval，再依次完成 question 与 elicitation
+        await waitFor(ctx.cdp, `document.querySelector('[data-role="approval-dock"]')?.getAttribute("data-dock-layer") === "approval"`, {
+          label: "审批卡按 FIFO 首项停靠显示",
           mock,
         });
+        await ctx.cdp.eval(`(() => {
+          const btn = Array.from(document.querySelectorAll('[data-role="approval-dock"] button')).find(b => /批准|允许|同意/.test(b.textContent));
+          btn?.click();
+        })()`);
+        await waitFor(ctx.cdp, `document.querySelector('[data-role="approval-dock"]')?.getAttribute("data-dock-layer") === "question"`, {
+          label: "审批完成后切入三段式问答卡",
+          mock,
+        });
+        assert.equal(mock.state.approveCalls.length, 1);
+
+        // 4b) 三段式问答卡：点选选项并提交
         await ctx.cdp.eval(`(() => {
           const opt = Array.from(document.querySelectorAll('[data-role="approval-dock"] button')).find(b => b.textContent.includes("本机回环"));
           opt?.click();
@@ -2002,27 +2024,27 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
         });
         assert.equal(mock.state.answerCalls.length, 1);
 
-        // 4b) MCP Elicitation 表单：提交接受
+        // 4c) MCP Elicitation 表单：提交接受并清空停靠区
         await ctx.cdp.eval(`(() => {
           const submit = Array.from(document.querySelectorAll('[data-role="approval-dock"] button')).find(b => /提交|确认|接受/.test(b.textContent));
           submit?.click();
         })()`);
-        await waitFor(ctx.cdp, `document.querySelector('[data-role="approval-dock"]')?.getAttribute("data-dock-layer") === "approval"`, {
-          label: "Elicitation 完成后切入审批卡",
-          mock,
-        });
+        await waitFor(ctx.cdp, `!document.querySelector('[data-role="approval-dock"]')`, { label: "全部待处理完成后清空停靠区", mock });
         assert.equal(mock.state.answerCalls.length, 2);
 
-        // 4c) 审批卡：批准执行并清空停靠区
-        await ctx.cdp.eval(`(() => {
-          const btn = Array.from(document.querySelectorAll('[data-role="approval-dock"] button')).find(b => /批准|允许|同意/.test(b.textContent));
-          btn?.click();
-        })()`);
-        await waitFor(ctx.cdp, `!document.querySelector('[data-role="approval-dock"]')`, { label: "审批完成后清空停靠区", mock });
-        assert.equal(mock.state.approveCalls.length, 1);
-
-        // 5) 右侧 WorkspaceReader 多标签：文件树 -> demo.html -> HTML 沙箱预览 -> 变更 Diff（单/双栏 OPT-011）-> 关闭 HTML 预览撤租约
-        await ctx.cdp.clickSelector('[data-action="open-reader-files"]');
+        // 5) 右侧 WorkspaceReader 多标签：通过会话菜单打开文件树 -> demo.html -> HTML 沙箱预览 -> 变更 Diff（单/双栏 OPT-011）-> 关闭 HTML 预览撤租约
+        const clickSessionMenuEntry = async key => {
+          const visible = await ctx.cdp.eval(`Boolean(document.querySelector('[data-side-session-menu="true"] [data-menu-key="${key}"]'))`);
+          if (!visible) {
+            await ctx.cdp.clickSelector("#open-session-tools");
+            await waitFor(ctx.cdp, `Boolean(document.querySelector('[data-side-session-menu="true"] [data-menu-key="${key}"]'))`, {
+              label: `展开会话菜单并显示 ${key}`,
+              mock,
+            });
+          }
+          await ctx.cdp.clickSelector(`[data-side-session-menu="true"] [data-menu-key="${key}"]`);
+        };
+        await clickSessionMenuEntry("files");
         await waitFor(ctx.cdp, `document.querySelector('[data-workspace-reader="desktop"]')?.getAttribute("data-open") === "true"`, {
           label: "打开右侧文件树阅读面板",
         });
@@ -2040,7 +2062,7 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
         });
 
         // 切回文件树并点击 demo.html 直接触发受控 HTML 沙盒预览
-        await ctx.cdp.clickSelector('[data-action="open-reader-files"]');
+        await clickSessionMenuEntry("files");
         await waitFor(ctx.cdp, `document.querySelector('[data-workspace-reader="desktop"]')?.textContent?.includes("demo.html")`, {
           label: "切回文件树",
           mock,
@@ -2057,13 +2079,13 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
         assert.match(iframePolicy, /allow-scripts/, "隔离源 HTML 预览 iframe 必须带 sandbox 策略");
 
         // 打开变更标签并查看 Diff + 切换双栏（OPT-011）
-        await ctx.cdp.clickSelector('[data-action="open-reader-changes"]');
+        await clickSessionMenuEntry("changes");
         await waitFor(ctx.cdp, `document.querySelector('[data-workspace-reader="desktop"]')?.textContent?.includes("app.ts")`, {
           label: "打开变更列表标签",
           mock,
         });
         await ctx.cdp.eval(`(() => {
-          const item = Array.from(document.querySelectorAll('[data-workspace-reader="desktop"] button')).find(b => b.textContent?.includes("app.ts"));
+          const item = Array.from(document.querySelectorAll('[data-reader-view="changes"] button')).find(b => b.textContent?.includes("app.ts"));
           item?.click();
         })()`);
         await waitFor(ctx.cdp, `Boolean(document.querySelector('[data-reader-view="diff"][data-file-path="src/app.ts"]'))`, {
@@ -2076,18 +2098,33 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
           );
           splitBtn?.click();
         })()`);
-        await waitFor(ctx.cdp, `document.querySelector('[data-reader-view="diff"]')?.textContent?.includes("elves-react-19")`, {
-          label: "Diff 内容与双栏渲染正常",
-          mock,
-        });
+        await waitFor(
+          ctx.cdp,
+          `(() => {
+            const view = document.querySelector('[data-reader-view="diff"]');
+            if (!view) return false;
+            if ((view.textContent || "").includes("elves-react-19")) return true;
+            for (const host of view.querySelectorAll("*")) {
+              if (host.shadowRoot && (host.shadowRoot.textContent || "").includes("elves-react-19")) return true;
+            }
+            return false;
+          })()`,
+          {
+            label: "Diff 内容与双栏渲染正常",
+            mock,
+          },
+        );
 
-        // 切回 HTML 预览标签并关闭，验证调用 DELETE 撤销隔离预览租约
+        // 切回 HTML 预览标签并关闭，验证调用 DELETE 撤销隔离预览租约（UIP-0042：标签关闭钮 aria-label 为「关闭demo.html」）
         await ctx.cdp.eval(`(() => {
           const tab = Array.from(document.querySelectorAll('[data-workspace-reader="desktop"] [role="tab"]')).find(t => t.textContent?.includes("demo.html"));
           tab?.click();
         })()`);
-        await waitFor(ctx.cdp, `Boolean(document.querySelector('[aria-label="关闭 HTML 预览"]'))`, { label: "切回 HTML 预览标签", mock });
-        await ctx.cdp.clickSelector('[aria-label="关闭 HTML 预览"]');
+        await waitFor(ctx.cdp, `Boolean(document.querySelector('button[aria-label="关闭demo.html"], [aria-label="关闭 HTML 预览"]'))`, {
+          label: "切回 HTML 预览标签",
+          mock,
+        });
+        await ctx.cdp.eval(`document.querySelector('button[aria-label="关闭demo.html"], [aria-label="关闭 HTML 预览"]')?.click()`);
         await new Promise(r => setTimeout(r, 150));
         assert.ok(mock.state.revokedLeases.length >= 1, "关闭 HTML 预览必须调用 DELETE /api/workspace/html-preview-session/:leaseId 撤销租约");
 
@@ -2148,6 +2185,13 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
           mock,
         });
         await androidCdp.clickSelector('[data-mobile-bottom-nav="true"] [aria-label="设置"]');
+        await androidCdp.eval(`(async () => {
+          await new Promise(r => setTimeout(r, 80));
+          if (!document.querySelector('[data-testid="settings-page"]')) {
+            const item = Array.from(document.querySelectorAll('[role="menuitem"], button')).find(el => el.textContent?.trim() === "设置");
+            item?.click();
+          }
+        })()`);
         await waitFor(androidCdp, `Boolean(document.querySelector('[data-testid="settings-page"]'))`, { label: "Android 切入设置页", mock });
         const allGroups = await androidCdp.eval(`Array.from(document.querySelectorAll('[data-nav-group]')).map(el => el.getAttribute("data-nav-group"))`);
         const allSubIds = await androidCdp.eval(

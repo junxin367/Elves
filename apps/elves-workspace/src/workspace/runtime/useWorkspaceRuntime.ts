@@ -2976,9 +2976,11 @@ function buildWorkspaceSettingsRuntimeBridge(params: {
       isDesktopClient,
       isAndroidContainer,
       isMobileViewport: () => !isDesktopClient && (isAndroidContainer || (typeof window !== "undefined" && window.innerWidth <= 760)),
-      isConnected: () => authState.authenticated && isTransportConnected(),
-      readOnly: () => authState.readOnly,
-      authorizationScope: () => authState.authScope || "local",
+      isConnected: () => controllers.auth.getState().authenticated && isTransportConnected(),
+      readOnly: () => controllers.auth.getState().readOnly,
+      // 按 6072e9be6 恢复（LP-0712）：实时读取 authController 当前 authScope，避免设置页保存飞行中收到 remote/unauthorized 切授权后闭包含旧值误判同 scope。
+      authorizationScope: () => controllers.auth.getState().authScope || "local",
+      waitForAuthSettled: () => controllers.auth.waitForRecovery(),
       // 按 v0.1.3 基线还原（UIP-0265）：透传 /api/session 返回的原生 WSL 彩色企鹅 PNG（同时覆盖桌面矩阵表头与手机端卡片分组）。
       wslIcon:
         authState.wslIcon ??

@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { addDualMock, ensureProtocolTsHook } from "./fixtures/logic-parity-test-helpers.mjs";
+import { addDualMock, ensureProtocolTsHook, loadWorkspaceTsxInNode } from "./fixtures/logic-parity-test-helpers.mjs";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
 import { makeMockDomLinksNonEnumerable } from "./harness-test-safety.mjs";
 import { ensureWorkspaceTsHooks, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
@@ -1786,4 +1786,83 @@ test("LP-0051: Antigravity 双层引导 deferWorkingBelow、history-load-pending
       `suppressOpts=${JSON.stringify(suppressOpts)} 时必须抑制底部 pending-thinking 承接节点`,
     );
   }
+});
+
+function loadVirtualizedTranscriptExports(exportNames) {
+  return loadWorkspaceTsxInNode(
+    "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx",
+    {
+      cn: (...a) => a.filter(Boolean).join(" "),
+      defaultRangeExtractor: r => r,
+      elementScroll: noop,
+      useVirtualizer: () => ({}),
+      useCallback: fn => fn,
+      useEffect: noop,
+      useLayoutEffect: noop,
+      useMemo: fn => fn(),
+      useRef: v => ({ current: v }),
+      useState: v => [typeof v === "function" ? v() : v, noop],
+      LAYOUT_MOTION_FREEZE_CLASS: "",
+      LAYOUT_MOTION_FROZEN_ATTR: "",
+      LAYOUT_MOTION_VISIBLE_CLASS: "",
+      isElementOffscreenFrozen: () => false,
+      useThemeStore: () => ({}),
+      mountTaskPlanScroll: () => ({ dispose: noop }),
+      taskPlanScrollHandled: () => false,
+      BLOCKED_EXPAND_EXTRA_TOLERANCE_PX: 0,
+      BLOCKED_EXPAND_HOLD_MS: 0,
+      BOTTOM_SNAP_THRESHOLD_PX: 24,
+      canNestedVerticalScrollConsume: () => false,
+      createScrollAnchorController: () => ({}),
+      createWheelScrollLayerTracker: () => ({}),
+      createTranscriptAnchorExecutor: () => ({}),
+      readRealContentHeight: () => 0,
+      __h: (type, props, ...children) => ({ type, props: { ...(props || {}), children } }),
+      __Frag: "Fragment",
+    },
+    exportNames,
+  );
+}
+
+test("[LP-0161] VirtualizedTranscript 生产入口超矮轮次 maxRenderTurns=80 对称裁剪且保活远端 Pin 行", async () => {
+  const { exports: vtMod } = await loadVirtualizedTranscriptExports([
+    "DEFAULT_MAX_RENDER_TURNS",
+    "clampTranscriptVisibleIndices",
+    "mergePinnedTranscriptIndices",
+  ]);
+  assert.equal(vtMod.DEFAULT_MAX_RENDER_TURNS, 80, "VirtualizedTranscript 默认基础窗口软上限须为 80 轮");
+  const ultraShort200 = Array.from({ length: 200 }, (_, i) => i);
+  const clamped = vtMod.clampTranscriptVisibleIndices(ultraShort200);
+  assert.equal(clamped.length, 80, "200 条超矮轮次基础视口窗口必须被裁剪至 80 轮");
+  assert.equal(clamped[0], 60, "裁剪须围绕窗口中心对称保留 [60..139]");
+  assert.equal(clamped.at(-1), 139);
+  assert.deepEqual(vtMod.clampTranscriptVisibleIndices([0, 1, 2, 3, 4]), [0, 1, 2, 3, 4], "未超上限时原样保留");
+
+  // 叠加编辑/流式/锚点 Pin 保护：远端 Pin 轮次绝不被软上限卸载
+  const withPins = vtMod.mergePinnedTranscriptIndices(clamped, {
+    pinnedIndices: [2, 198],
+    selectionRange: null,
+    totalCount: 200,
+  });
+  assert.equal(withPins.length, 82);
+  assert.equal(withPins[0], 2);
+  assert.equal(withPins.at(-1), 198);
+});
+
+test("[LP-0559] 轮次内过程补载不锁死顶部翻页按钮，且含步骤活动组展开不抢发 itemCursor", async () => {
+  const { exports: vtMod } = await loadVirtualizedTranscriptExports(["resolveHistoryLoadButtonState"]);
+  // 顶部「加载更早的消息」使用独立顶部锁，轮次内 loadingTurnId 不锁死顶部翻页
+  assert.deepEqual(
+    vtMod.resolveHistoryLoadButtonState({ label: "加载更早的消息", historyPage: "older" }, { loading: false, loadingOlder: false, loadingTurnId: "" }),
+    { disabled: false, text: "加载更早的消息", ariaLabel: "加载更早的消息" },
+  );
+  assert.deepEqual(
+    vtMod.resolveHistoryLoadButtonState(
+      { label: "查看更早的过程记录", historyPage: "older", turnId: "t-1" },
+      { loading: true, loadingOlder: false, loadingTurnId: "t-1" },
+    ),
+    { disabled: true, text: "加载中…", ariaLabel: "查看更早的过程记录" },
+  );
+  const projectorSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/workspaceViewProjectors.ts"), "utf8");
+  assert.match(projectorSrc, /!wasOpen\s*&&\s*historyLoad\s*&&\s*renderBlocks\.length\s*===\s*0/, "LP-0559：仅空占位活动组展开时自动补载 itemCursor");
 });

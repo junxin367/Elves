@@ -34,6 +34,31 @@ export function notifyCopyImageStatus(res: CopyImageResult) {
   showToast(res.message, { variant: res.ok ? "default" : "danger" });
 }
 
+/**
+ * 按 6072e9be6 恢复（LP-0159 / LP-0587）：仅在正文消息区查找真实消息节点，严格排除挂载于同一宿主容器内的
+ * UserMessageNavRail 刻度按钮（亦带 data-message-id），避免 turnsAround 返回空轮次 items:[] 时误命中刻度按钮吞掉缺失提示。
+ */
+export function findTranscriptMessageNode(host: HTMLElement | null, messageId: string, turnId?: string | null): HTMLElement | null {
+  if (!host) return null;
+  const escapeCss = (val: string) => (typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(val) : val.replace(/"/g, '\\"'));
+  const scope: ParentNode = host.querySelector('[role="log"]') ?? host;
+  const isNavRailDescendant = (el: Element) => Boolean(el.closest('[data-role="user-message-nav-rail"]'));
+  if (messageId) {
+    const matches = scope.querySelectorAll(`[data-message-id="${escapeCss(messageId)}"]`);
+    for (const el of matches) {
+      if (el instanceof HTMLElement && !isNavRailDescendant(el)) return el;
+    }
+  }
+  if (turnId) {
+    const escapedTurn = escapeCss(turnId);
+    const turnMatches = scope.querySelectorAll(`[data-turn-id="${escapedTurn}"][data-message-id], [data-turn-id="${escapedTurn}"] [data-message-id]`);
+    for (const el of turnMatches) {
+      if (el instanceof HTMLElement && !isNavRailDescendant(el)) return el;
+    }
+  }
+  return null;
+}
+
 /** 按 6072e9be6 恢复（LP-0552）：旧位置 assets/harness/features/conversation/conversation-pane.js:1374-1378，区分会话记录同步中与普通加载失败标题。 */
 export function resolveHistoryErrorTitle(errorCode?: string | null): string {
   const normalized = typeof errorCode === "string" ? errorCode.trim() : "";
@@ -255,19 +280,8 @@ export function useConversationPaneInteractions({
 
   const handleJumpToMessage = useCallback(
     (messageId: string, entry?: UserMessageNavEntry): boolean => {
-      const host = transcriptHostRef.current;
-      const escapeCss = (val: string) => (typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(val) : val.replace(/"/g, '\\"'));
-      let targetEl: Element | null = messageId ? (host?.querySelector(`[data-message-id="${escapeCss(messageId)}"]`) ?? null) : null;
-      // 按 6072e9be6 恢复（LP-0159 / LP-0587）：远端 turnSeq-only 补载返回的 outcome 仅含 turnId（不含前端占位 messageId），
-      // 若按 messageId 未命中则按 entry.turnId 定位该轮已挂载的用户消息节点；仍缺失则返回 false 触发「目标消息已被删除或回退，无法定位」。
-      if (!targetEl && entry?.turnId && host) {
-        const escapedTurn = escapeCss(entry.turnId);
-        targetEl =
-          host.querySelector(`[data-turn-id="${escapedTurn}"][data-message-id]`) ??
-          host.querySelector(`[data-turn-id="${escapedTurn}"] [data-message-id]`) ??
-          null;
-      }
-      if (!(targetEl instanceof HTMLElement)) {
+      const targetEl = findTranscriptMessageNode(transcriptHostRef.current, messageId, entry?.turnId);
+      if (!targetEl) {
         onJumpToMessage?.(messageId, entry);
         return false;
       }

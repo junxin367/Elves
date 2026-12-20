@@ -962,7 +962,7 @@ test("check-harness-assets CSS 分层门禁：严格校验 style.css 前导层�
   const fullHarnessSheet = loadHarnessCss(ASSET_ROOT);
   const islandLayeredRules = fullHarnessSheet.allRules.filter(rule => rule.source === "app/workspace-islands.css" && rule.layer.length > 0);
   assert.ok(islandLayeredRules.length > 500, `app/workspace-islands.css 应包含 Tailwind v4 分层规则，实得 ${islandLayeredRules.length}`);
-  const tailwindAllowedLayers = ["properties", "tokens", "theme", "base", "components", "utilities"];
+  const tailwindAllowedLayers = ["reset", "properties", "tokens", "theme", "base", "components", "features", "utilities", "overrides"];
   assert.deepEqual(validateLayeredCssRules(islandLayeredRules, tailwindAllowedLayers), []);
 });
 

@@ -590,3 +590,22 @@ export async function withWebScript(webRoot, relPath, globals, fn) {
     hook.deregister();
   }
 }
+
+export async function loadWorkspaceTsxInNode(relPath, scope, exportNames, repoRoot = path.resolve(import.meta.dirname, "../..")) {
+  const { readFile } = await import("node:fs/promises");
+  const { transformWithOxc } = await import("vite");
+  const fullPath = path.resolve(repoRoot, relPath);
+  const src = await readFile(fullPath, "utf8");
+  const transformed = await transformWithOxc(src, fullPath, {
+    lang: "tsx",
+    jsx: { runtime: "classic", pragma: "__h", pragmaFrag: "__Frag" },
+  });
+  const bodyCode = transformed.code
+    .replace(/^\s*import\s+[\s\S]*?;\s*$/gm, "")
+    .replace(/^\s*export\s*\{[\s\S]*?\};\s*$/gm, "")
+    .replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)\b/g, "");
+  const returnExpr = `{ ${exportNames.map(name => `${name}: typeof ${name} !== "undefined" ? ${name} : undefined`).join(", ")} }`;
+  const keys = Object.keys(scope);
+  const factory = new Function(...keys, `${bodyCode}\nreturn ${returnExpr};`);
+  return { src, exports: factory(...keys.map(k => scope[k])) };
+}

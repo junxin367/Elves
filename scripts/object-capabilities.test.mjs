@@ -6,6 +6,7 @@ import { resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import "./harness-test-safety.mjs";
+import { loadWorkspaceTsxInNode } from "./fixtures/logic-parity-test-helpers.mjs";
 import { ensureWorkspaceTsHooks, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
 import { ACTION_GUARD_CODES, canSendMessage, normalizeActionGuardSnapshot } from "../assets/harness/core/action-guards.js";
@@ -1040,10 +1041,14 @@ test("生产接入联动 2：describeToolOutputPipeline 与 workspaceViewProject
       },
     ],
   });
+  const firstActivityStep = items =>
+    items.flatMap(item => (Array.isArray(item.activitySteps) ? item.activitySteps : [])).find(step => step && typeof step === "object");
+
   const projectedBefore = projectTurnsToTranscript(liveStore.getState().byThreadId["t-tool-1"]?.turns);
   assert.equal(projectedBefore.length, 1);
-  assert.equal(projectedBefore[0].toolCall?.outputDeferred, true);
-  assert.equal(projectedBefore[0].toolCall?.deferredBlobId, "blob-xyz-789");
+  const stepBefore = firstActivityStep(projectedBefore);
+  assert.equal(stepBefore?.outputDeferred, true);
+  assert.equal(stepBefore?.deferredBlobId, "blob-xyz-789");
 
   const controller = createConversationController({
     initialThreadId: "t-tool-1",
@@ -1067,8 +1072,9 @@ test("生产接入联动 2：describeToolOutputPipeline 与 workspaceViewProject
   assert.equal(hydrateRequests[0].path, "/api/read/hydrateOutput");
   assert.deepEqual(hydrateRequests[0].body, { threadId: "t-tool-1", blobId: "blob-xyz-789" });
   const projectedAfter = projectTurnsToTranscript(liveStore.getState().byThreadId["t-tool-1"]?.turns);
-  assert.equal(projectedAfter[0].toolCall?.outputDeferred, false);
-  assert.equal(projectedAfter[0].toolCall?.output, "full hydrated output\n120 passed");
+  const stepAfter = firstActivityStep(projectedAfter);
+  assert.equal(Boolean(stepAfter?.outputDeferred), false);
+  assert.equal(stepAfter?.output, "full hydrated output\n120 passed");
 
   // 3) 常规命令输出保持内联展示与 `$ <cmd>\n<output>` 文本保真
   const normalItem = {
@@ -1083,8 +1089,9 @@ test("生产接入联动 2：describeToolOutputPipeline 与 workspaceViewProject
   assert.equal(normalDesc.fullText, "hi\n");
   assert.equal(`$ ${normalItem.command}\n${normalDesc.fullText}`, "$ echo hi\nhi\n");
   const projectedNormal = projectTurnsToTranscript([{ id: "turn-2", status: "completed", items: [normalItem] }]);
-  assert.equal(projectedNormal[0].toolCall?.outputDeferred, false);
-  assert.equal(projectedNormal[0].toolCall?.output, "hi\n");
+  const normalStep = firstActivityStep(projectedNormal);
+  assert.equal(Boolean(normalStep?.outputDeferred), false);
+  assert.equal(normalStep?.output, "hi\n");
 });
 
 test("生产接入联动 2b：业务 JSON 豁免、canHydrate 无→有→无切换、conversationController 并发锁与异常恢复、fileChange 延迟存根", async () => {
@@ -1262,8 +1269,9 @@ test("生产接入联动 2c：无 onHydrate 场景下连续 3 次描述与投影
   const p3 = projectTurnsToTranscript(rawTurn);
   assert.deepEqual(p2, p1);
   assert.deepEqual(p3, p1);
-  assert.equal(p1[0].toolCall?.outputDeferred, true);
-  assert.equal(p1[0].toolCall?.deferredBlobId, "blob-no-hydrate-1");
+  const noHydrateStep = p1.flatMap(item => (Array.isArray(item.activitySteps) ? item.activitySteps : [])).find(step => step && typeof step === "object");
+  assert.equal(noHydrateStep?.outputDeferred, true);
+  assert.equal(noHydrateStep?.deferredBlobId, "blob-no-hydrate-1");
 });
 
 test("生产接入联动 3a：protocol/messages/message-actions.ts 直接静态使用 describeMessageObject（含三后端/只读/分支禁用联动）", async () => {
@@ -1983,26 +1991,6 @@ test("ARCH-R45 业务只读边界矩阵：protocol/session/capabilities.ts + ses
 // ---------------------------------------------------------------------------
 // 6. LPK-ui-misc-01 功能逻辑对齐回归（LP-0304 / LP-0641 / LP-0808 / LP-0837 / LP-0727）
 // ---------------------------------------------------------------------------
-
-async function loadWorkspaceTsxInNode(relPath, scope, exportNames) {
-  const { readFile } = await import("node:fs/promises");
-  const { transformWithOxc } = await import("vite");
-  const fullPath = resolve(REPO_ROOT, relPath);
-  const src = await readFile(fullPath, "utf8");
-  const transformed = await transformWithOxc(src, fullPath, {
-    lang: "tsx",
-    jsx: { runtime: "classic", pragma: "__h", pragmaFrag: "__Frag" },
-  });
-  const bodyCode = transformed.code
-    .replace(/^\s*import\s+[\s\S]*?;\s*$/gm, "")
-    .replace(/^\s*export\s*\{[\s\S]*?\};\s*$/gm, "")
-    .replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)\b/g, "");
-  const returnExpr = `{ ${exportNames.map(name => `${name}: typeof ${name} !== "undefined" ? ${name} : undefined`).join(", ")} }`;
-  const keys = Object.keys(scope);
-  const factory = new Function(...keys, `${bodyCode}\nreturn ${returnExpr};`);
-  return { src, exports: factory(...keys.map(k => scope[k])) };
-}
-
 // 旧用例：scripts/object-capabilities.test.mjs:919（生产接入联动 1）
 test("LP-0304：生产文件菜单控制器、ReaderFileContextMenu 与 openInModel 统一经 core/object-capabilities.js 驱动兜底推断与 8 项顺序", async () => {
   const fileRef = await import("../assets/harness/file-reference.js");
@@ -2533,6 +2521,53 @@ test("LP-0837：FilePreviewStandaloneApp 恢复代次竞态守卫、中止旧请
   await runTimeout;
   assert.equal(statesLog.at(-1)?.bootState, "error");
   assert.equal(statesLog.at(-1)?.bootError, "读取超时，请检查网络后重试。");
+
+  // 4) 非桌面端无桌面桥接（hasDesktop=false）与非 desktop transport 均拒绝独立预览且不发起远端读取
+  let nonDesktopSessionCalls = 0;
+  const nonDesktopStates = [];
+  const nonDesktopLoader = previewMod.createStandalonePreviewLoader({
+    hasDesktop: () => false,
+    allowNonDesktop: () => false,
+    getTarget: () => ({ kind: "file", path: "src/app.ts", threadId: "t1" }),
+    getScopeKey: () => "thread:t1",
+    requestSession: async () => {
+      nonDesktopSessionCalls += 1;
+      return { transport: "remote", device: { id: "dev-r" } };
+    },
+    activateRemoteChannels: noop,
+    clearRemoteChannels: noop,
+    disposePrevious: noop,
+    openTarget: async () => "tab-1",
+    onState: s => nonDesktopStates.push(s),
+  });
+  await nonDesktopLoader.load();
+  assert.equal(nonDesktopSessionCalls, 0, "无桌面桥接时不得发起 /api/session 请求");
+  assert.deepEqual(nonDesktopStates.at(-1), {
+    bootState: "permission",
+    bootError: "独立预览仅可在 Elves 本机客户端使用。",
+    retryable: false,
+  });
+
+  // 即使桌面外壳存在，session.transport !== "desktop" 也须被权限拦截
+  const remoteTransportStates = [];
+  const remoteTransportLoader = previewMod.createStandalonePreviewLoader({
+    hasDesktop: () => true,
+    allowNonDesktop: () => false,
+    getTarget: () => ({ kind: "file", path: "src/app.ts", threadId: "t1" }),
+    getScopeKey: () => "thread:t1",
+    requestSession: async () => ({ transport: "remote", device: { id: "dev-r" } }),
+    activateRemoteChannels: noop,
+    clearRemoteChannels: noop,
+    disposePrevious: noop,
+    openTarget: async () => "tab-1",
+    onState: s => remoteTransportStates.push(s),
+  });
+  await remoteTransportLoader.load();
+  assert.deepEqual(remoteTransportStates.at(-1), {
+    bootState: "permission",
+    bootError: "独立预览仅可在 Elves 本机客户端使用。",
+    retryable: false,
+  });
 });
 
 test("LP-0727：移动端侧栏遮罩完整指针配对（保护期 timeStamp、主指针左键、pointerId、pointercancel、防穿透）", async () => {

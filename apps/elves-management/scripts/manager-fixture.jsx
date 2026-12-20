@@ -245,10 +245,10 @@ function mountButtonVariantsPreview() {
         幽灵
       </Button>
       <Button aria-label="图标删除" className="text-[16px]" data-testid="variant-icon-sm" iconOnly size="sm" variant="ghost">
-        <Trash2 aria-hidden="true" />
+        <Trash2 aria-hidden="true" size={16} />
       </Button>
       <Button aria-label="图标切换" className="text-[16px]" data-testid="variant-icon-md" iconOnly size="md" variant="secondary">
-        <Trash2 aria-hidden="true" />
+        <Trash2 aria-hidden="true" size={16} />
       </Button>
     </div>,
     { container: host },

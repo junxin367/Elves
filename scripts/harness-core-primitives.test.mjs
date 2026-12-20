@@ -1610,7 +1610,12 @@ test("UIP-0067/0238/0301 composerCatalogController：/api/read/skills 契约守�
     instanceId: "codex:local",
     projectId: "proj-1",
   });
-  assert.deepEqual(resolveWorkspaceSkillsLoadParams({ ...baseCtx, creating: false, selectedThreadId: "01a27c8b" }), {
+  assert.equal(
+    resolveWorkspaceSkillsLoadParams({ ...baseCtx, creating: false, selectedThreadId: "01a27c8b" }),
+    null,
+    "LP-0027：未确认 threadMeta 归属前不得抢先发 /api/read/skills",
+  );
+  assert.deepEqual(resolveWorkspaceSkillsLoadParams({ ...baseCtx, creating: false, selectedThreadId: "01a27c8b", threadMeta: { id: "01a27c8b" } }), {
     backend: "codex",
     instanceId: "codex:local",
     threadId: "01a27c8b",
@@ -3347,7 +3352,7 @@ test("[R1-P1] ARCH-007：#notice 与 Toast 桌面/移动端安全区回退及代
   const mgmtStylesSrc = await readFile(resolve(REPO_ROOT, "apps/elves-management/src/styles.css"), "utf8");
   const mgmtStylesParsed = parseCss(mgmtStylesSrc, { source: "apps/elves-management/src/styles.css" });
   const firstLayer = mgmtStylesParsed.getAtRules("layer")[0];
-  assert.equal(firstLayer?.prelude, "tokens, theme, base, components, utilities");
+  assert.equal(firstLayer?.prelude, "reset, tokens, theme, base, components, utilities");
 });
 
 test("LP-0092：[P1-2] 生产发送入口 composerController.submitMessage 与 usePromptComposerSubmission 接入 action-guards 实例停用拦截（搬自 harness-core-primitives.test.mjs:2279）", async () => {

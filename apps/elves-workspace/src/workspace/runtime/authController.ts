@@ -505,6 +505,13 @@ class AuthControllerRuntime {
   getState = (): AuthControllerState => this.state;
   getRequestSignal = (): AbortSignal => this.requests.signal;
   isRenewing = (): boolean => this.renewing;
+  // 按 6072e9be6 恢复（LP-0712）：供设置页保存被 401/换授权中止后等待本机鉴权恢复或重连落定再核对授权归属。
+  waitForRecovery = async (): Promise<void> => {
+    const pending = this.inFlightNativeRecovery ?? this.inFlightConnect;
+    if (pending) {
+      await pending.catch(() => {});
+    }
+  };
   subscribe = (listener: (state: AuthControllerState) => void): (() => void) => {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);

@@ -801,7 +801,7 @@ test("[LP-0190] 离线与共享设置未就绪拒绝改写 prioritySort，多标
   const writesBefore3 = storageWriteCount;
   tabA.store.getState().setPrioritySort("default");
   assert.equal(storageWriteCount, writesBefore3 + 1, "tabA 清键时 tabB 不得复活该键触发删写循环");
-  assert.equal(sharedData.size, 0, "tabA 切回默认后持久化键必须保持已清空状态");
+  assert.equal(sharedData.has("elves-priority-status-order-v1:dev-tab"), false, "tabA 切回默认后持久化键必须保持已清空状态");
   assert.equal(tabB.store.getState().priorityStatusOrder, null);
   tabA.dispose();
   tabB.dispose();
@@ -861,8 +861,9 @@ test("[LP-0190] 离线与共享设置未就绪拒绝改写 prioritySort，多标
     "t1",
     "t5",
   ]);
-  const staleDiskValue = [...quotaData.values()][0];
-  const storageKey = [...quotaData.keys()][0];
+  const storageKey = [...quotaData.keys()].find(k => k.includes("priority-status-order"));
+  assert.ok(storageKey, "必须已持久化 priority-status-order 键");
+  const staleDiskValue = quotaData.get(storageKey);
   quotaFull = true;
   qPending.set("t2", false);
   qPending.set("t5", true);
@@ -876,7 +877,7 @@ test("[LP-0190] 离线与共享设置未就绪拒绝改写 prioritySort，多标
     "t2",
     "t1",
   ]);
-  assert.equal([...quotaData.values()][0], staleDiskValue, "配额满时磁盘仍保留旧快照");
+  assert.equal(quotaData.get(storageKey), staleDiskValue, "配额满时磁盘仍保留旧快照");
   qPending.set("t1", true);
   assert.deepEqual(
     qStore.getState().evaluatePriorityStatusOrder({ baseIds: qBase, pendingById: new Map(qPending) }).order,
@@ -901,20 +902,21 @@ test("[LP-0190] 离线与共享设置未就绪拒绝改写 prioritySort，多标
   };
   const pStore = createSidebarStore({ localStorage: partialStorage });
   pStore.getState().syncSharedPreferences({ scope: "dev-part", epoch: "ep-1", ready: true, sidebar: { prioritySort: "status" } });
+  const partialPriorityKey = "elves-priority-status-order-v1:dev-part";
   const roPartial = pStore.getState().evaluatePriorityStatusOrder({
     baseIds: ["t-hidden", "t-loaded"],
     pendingById: new Map([["t-loaded", true]]),
     complete: false,
   });
-  assert.equal(partialData.size, 0, "complete:false 且存在缺失优先事项条目时必须保持只读投影，零落盘");
+  assert.equal(partialData.has(partialPriorityKey), false, "complete:false 且存在缺失优先事项条目时必须保持只读投影，零落盘");
   assert.deepEqual(roPartial.order, ["t-hidden", "t-loaded"]);
   pStore.getState().evaluatePriorityStatusOrder({
     baseIds: ["t-hidden", "t-loaded"],
     pendingById: new Map([["t-loaded", true]]),
     complete: true,
   });
-  assert.equal(partialData.size, 1);
-  const persistedAfterComplete = JSON.parse([...partialData.values()][0]);
+  assert.equal(partialData.has(partialPriorityKey), true);
+  const persistedAfterComplete = JSON.parse(partialData.get(partialPriorityKey));
   assert.deepEqual(persistedAfterComplete.order, ["t-loaded"], "未加载 ID 不得伪造为已消除落盘");
   assert.deepEqual(persistedAfterComplete.pending, ["t-loaded"]);
   const afterHiddenLoaded = pStore.getState().evaluatePriorityStatusOrder({
@@ -956,7 +958,8 @@ test("[LP-0190] 离线与共享设置未就绪拒绝改写 prioritySort，多标
       ["t6", true],
     ]),
   });
-  const pgKey = [...pgData.keys()][0];
+  const pgKey = [...pgData.keys()].find(k => k.includes("priority-status-order"));
+  assert.ok(pgKey, "必须已持久化 priority-status-order 键");
   const externalValue = JSON.stringify({ version: 1, order: ["t6", "t4", "t3", "t2", "t5", "t1"], pending: ["t6", "t4", "t3", "t2"] });
   const writesBeforePress = pgWrites;
   pgStore.getState().setSidebarPressing(true);

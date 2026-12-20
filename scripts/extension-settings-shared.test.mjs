@@ -177,10 +177,12 @@ test("React 扩展设置页远程脱敏隐藏操作与 52px 手机端骨架屏�
       const loadingCheck = await sharedBrowser.cdp.eval(`(() => {
         const buttons = [...document.querySelectorAll("button")].map(b => (b.textContent || "").trim());
         const text = document.body.textContent || "";
-        const skelPills = [...document.querySelectorAll('[aria-hidden="true"] [class*="w-[52px]"]')].map(el => {
-          const r = el.getBoundingClientRect();
-          return { w: Math.round(r.width), h: Math.round(r.height) };
-        });
+        const skelPills = [...document.querySelectorAll('[aria-hidden="true"] span, [aria-hidden="true"] div')]
+          .map(el => {
+            const r = el.getBoundingClientRect();
+            return { w: Math.round(r.width), h: Math.round(r.height) };
+          })
+          .filter(p => p.w === 52 && p.h === 32);
         return {
           hasImportBtn: buttons.some(t => t.includes("从实例导入")),
           hasAddBtn: buttons.some(t => t.includes(${JSON.stringify(cfg.addLabel)})),

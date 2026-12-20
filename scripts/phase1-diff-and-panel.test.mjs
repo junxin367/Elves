@@ -1,4 +1,5 @@
 import "./harness-test-safety.mjs";
+import { loadWorkspaceTsxInNode } from "./fixtures/logic-parity-test-helpers.mjs";
 import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
@@ -1242,6 +1243,29 @@ async function mountTsxComponent(fileName, exportName, extraBindings = {}) {
     UnavailableFileCard: tag("UnavailableFileCard"),
     computeArchiveHeaderState: () => null,
     computeRichDocumentHeaderState: () => null,
+    isVirtualSourceHeightCapped: () => false,
+    computeVirtualSourceHeightPx: (count, lineH, pad = 16) => Math.max(0, count * lineH + pad),
+    computeVirtualSourceRowTranslateY: rowStart => rowStart,
+    mapDomScrollTopToVirtual: top => top,
+    DirectoryPreviewBody: (
+      await loadWorkspaceTsxInNode(
+        "apps/elves-workspace/src/workspace/reader/ReaderContentViewsParts.tsx",
+        {
+          Button: tag("Button"),
+          FileIcon: tag("FileIcon"),
+          Icon: tag("Icon"),
+          StateBlock: tag("StateBlock"),
+          StateStage: tag("StateStage"),
+          cn: (...a) => a.filter(Boolean).join(" "),
+          FileEntryTrailingMeta: tag("FileEntryTrailingMeta"),
+          ...readerStoreMod,
+          ...readerStoreHelpersMod,
+          __h: (type, props, ...children) => ({ type, props: { ...(props || {}), children } }),
+          __Frag: Symbol("Fr"),
+        },
+        ["DirectoryPreviewBody"],
+      )
+    ).exports.DirectoryPreviewBody,
     useFileLineHeight: () => 20,
     VirtualizedDiffView: tag("VirtualizedDiffView"),
     countPierreDiffStats,

@@ -125,12 +125,13 @@ test("Claude 实例图标采用官方满幅 12 瓣星芒实心填充，与 Codex
   await sharedBrowser.waitFor(`Boolean(document.querySelector('svg[data-backend="claude"]'))`);
   const claudeIcon = await sharedBrowser.cdp.eval(`(() => {
     const svg = document.querySelector('svg[data-backend="claude"]');
+    const pathEl = svg?.querySelector("path");
     return svg
       ? {
           backend: svg.dataset.backend,
           viewBox: svg.getAttribute("viewBox"),
-          fill: svg.getAttribute("fill"),
-          path: svg.querySelector("path")?.getAttribute("d") || "",
+          fill: pathEl?.getAttribute("fill") || svg.getAttribute("fill"),
+          path: pathEl?.getAttribute("d") || "",
         }
       : null;
   })()`);

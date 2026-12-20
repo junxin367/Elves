@@ -908,6 +908,8 @@ export function WorkspaceApp({
     [activeScopeKey, readerStoreHook],
   );
 
+  const readerToggleFocusHandoffUntilRef = useRef(0);
+
   const handleToggleReader = useCallback(() => {
     toggleWorkspaceReaderPanel({
       isDesktopReaderMode,
@@ -915,6 +917,16 @@ export function WorkspaceApp({
       store: readerStoreHook,
       launcherCapabilities: reader?.launcherCapabilities ?? null,
     });
+    // 按 6072e9be6 恢复（LP-0772）：点击显隐开关打开空面板（自动开 launcher）或收起面板时，
+    // 开关按钮会在主顶栏/过渡期 pinned/面板顶栏三态间卸载移交；设置覆盖 165ms 推栏过渡的焦点移交时间窗，避免焦点跌回 BODY；
+    // 展开已有侧边/子智能体会话标签时不抢焦，交由 SideSessionView 自动聚焦输入框。
+    if (isDesktopReaderMode && activeScopeKey) {
+      const nextSession = readerStoreHook.getState().sessions[activeScopeKey];
+      const activeTab = nextSession?.tabs.find(t => t.id === nextSession.activeTabId) ?? null;
+      const openingSessionTab =
+        nextSession?.open === true && (activeTab?.kind === "side" || activeTab?.kind === "subagent" || activeTab?.kind === "side-creation");
+      readerToggleFocusHandoffUntilRef.current = openingSessionTab ? 0 : Date.now() + 400;
+    }
   }, [activeScopeKey, isDesktopReaderMode, reader?.launcherCapabilities, readerStoreHook]);
 
   // 挂载壳层全局输入仲裁（G-1～G-6 / W-15 / W-19 / UI-008 / 独立窗口标题同步 / F5 拦截 / Ctrl+Alt+S 新建侧边）
@@ -1043,19 +1055,27 @@ export function WorkspaceApp({
   // 静态打开归属右侧阅读器工具栏、静态关闭归属主会话顶栏（含无项目新建会话页 `new:`）、推栏过渡期间由工作区右上角固定钉住零漂移；移动端保持隐藏。
   const showPinnedReaderToggle = Boolean(reader && activeScopeKey) && isDesktopReaderTransitioning;
   const showHeaderReaderToggle = Boolean(reader && activeScopeKey) && isDesktopReaderMode && !readerOpen && !showPinnedReaderToggle;
-  // 按 6072e9be6 恢复（LP-0789）：Esc 收起右侧阅读面板后，过渡期临时 pinned 按钮在 165ms 退场结束卸载时会把焦点跌回 BODY；
-  // 过渡收尾恢复常驻顶栏显隐开关时若焦点已落回 BODY，立即交还焦点给常驻开关按钮。
+  // 按 6072e9be6 恢复（LP-0789 / LP-0772）：Esc 收起右侧阅读面板或点击空面板显隐开关打开 launcher 时，
+  // 开关按钮在主顶栏 / 过渡期 pinned / 面板顶栏间卸载移交会把焦点跌回 BODY；
+  // 过渡进入/收尾及常驻开关就位时若焦点已落回 BODY 或仍在旧显隐开关，立即交还焦点给当前可见显隐开关。
   const prevShowPinnedReaderToggleRef = useRef(showPinnedReaderToggle);
   useLayoutEffect(() => {
     const wasPinned = prevShowPinnedReaderToggleRef.current;
     prevShowPinnedReaderToggleRef.current = showPinnedReaderToggle;
-    if (!wasPinned || showPinnedReaderToggle || !showHeaderReaderToggle) return;
+    const escCloseSettled = wasPinned && !showPinnedReaderToggle && showHeaderReaderToggle;
+    const toggleHandoffActive = readerToggleFocusHandoffUntilRef.current > Date.now();
+    if (!escCloseSettled && !toggleHandoffActive) return;
     if (typeof document === "undefined") return;
     const active = document.activeElement;
-    if (!active || active === document.body || active === document.documentElement) {
+    const lostToBody = !active || active === document.body || active === document.documentElement;
+    const onToggle = active instanceof HTMLElement && active.classList.contains("workspace-reader-toggle");
+    if (lostToBody || (toggleHandoffActive && onToggle)) {
       focusWorkspaceReaderToggle(document);
     }
-  }, [showPinnedReaderToggle, showHeaderReaderToggle]);
+    if (toggleHandoffActive && wasPinned && !showPinnedReaderToggle) {
+      readerToggleFocusHandoffUntilRef.current = 0;
+    }
+  }, [readerOpen, showPinnedReaderToggle, showHeaderReaderToggle]);
 
   const handleWorkspaceGridTransitionEnd = useCallback(
     (event: TransitionEvent<HTMLDivElement>) => {

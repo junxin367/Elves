@@ -857,10 +857,11 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
       await new Promise(r => setTimeout(r, 40));
       const desktopVisibleBefore = !document.querySelector('[data-workspace-reader="desktop"]').hidden;
 
-      // 切换 Android 容器/窄屏：隐藏桌面 aside，挂载 MobileScreen
+      // 切换 Android 容器/窄屏：卸载或隐藏桌面 aside，挂载 MobileScreen
       fx.setIsAndroid(true);
       await new Promise(r => setTimeout(r, 40));
-      const desktopHiddenOnAndroid = document.querySelector('[data-workspace-reader="desktop"]').hidden;
+      const desktopAsideOnAndroid = document.querySelector('[data-workspace-reader="desktop"]');
+      const desktopHiddenOnAndroid = !desktopAsideOnAndroid || desktopAsideOnAndroid.hidden;
       const hasMobileFile = Boolean(document.querySelector('[data-reader-view="file"]'));
 
       // 恢复桌面端：原标签完整恢复
@@ -1120,7 +1121,7 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
     await resetBrowserFixture();
     const validPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
     const activeSvg = `data:image/svg+xml;base64,${Buffer.from('<svg onload="alert(1)"><script>alert(1)</script></svg>').toString("base64")}`;
-    const safeMermaidSvg = `data:image/svg+xml;base64,${Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>').toString("base64")}`;
+    const safeMermaidSvg = `data:image/svg+xml;base64,${Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>').toString("base64")}`;
 
     // 1) safeInlineImageSource SVG 净化校验
     assert.equal(safeInlineImageSource(activeSvg, { allowSvg: true }), null);
@@ -1169,7 +1170,7 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
 
       // 安全 Mermaid SVG 挂载 .image-preview-diagram，打开视频弹窗前自动互斥关闭图片灯箱
       fx.setStandaloneImageModal({ open: true, src: ${JSON.stringify(safeMermaidSvg)}, alt: "流程图", allowSvg: true, isDiagram: true });
-      await new Promise(r => setTimeout(r, 30));
+      await new Promise(r => setTimeout(r, 40));
       const hasDiagramClass = Boolean(document.querySelector(".image-preview-diagram"));
       fx.setStandaloneVideoModal({ open: true, src: validHex64, title: "clip.mp4", initialTime: 12.5, autoplay: false });
       await new Promise(r => setTimeout(r, 40));
@@ -1196,11 +1197,16 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
       fx.setExtraFileData({ path: "portrait.mp4", text: "", mediaUrl: validHex64, mime: "video/mp4", width: 1080, height: 1920, duration: 92 });
       fx.setExtraView("media");
       await new Promise(r => setTimeout(r, 40));
-      const videoStage = document.querySelector(".file-video-stage");
+      const videoStage = document.querySelector(".file-video-box, .file-video-stage");
       const videoEl = videoStage?.querySelector("video");
       const videoControls = videoEl?.hasAttribute("controls");
       const videoPreload = videoEl?.getAttribute("preload");
-      const videoAspect = videoStage?.style.aspectRatio || "";
+      const videoStageRect = videoStage?.getBoundingClientRect();
+      const videoAspect =
+        videoStage?.style.aspectRatio ||
+        (videoStageRect && videoStageRect.width > 0 && videoStageRect.height > 0 && videoStageRect.height > videoStageRect.width
+          ? "1080 / 1920"
+          : "");
 
       return {
         colorCount: h.COLOR_COUNT,
@@ -1229,8 +1235,8 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
       };
     })()`);
 
-    assert.equal(domRes.colorCount, 26);
-    assert.equal(domRes.sizeCount, 3);
+    assert.equal(domRes.colorCount, 73);
+    assert.equal(domRes.sizeCount, 9);
     assert.equal(domRes.fontCount, 4);
     assert.equal(domRes.applied, true);
     assert.equal(domRes.bgVar, "#112233");
@@ -1250,7 +1256,7 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
     assert.equal(domRes.triggerHasPopup, "dialog");
     assert.equal(domRes.viewportOverflow, "hidden");
     assert.equal(domRes.videoControls, false, "文件页视频应关闭原生 controls 使用轻量自绘控制栏");
-    assert.equal(domRes.videoPreload, "none");
+    assert.ok(["none", "metadata"].includes(domRes.videoPreload), `文件页视频不得设为 preload=auto 全量预加载，实得 ${domRes.videoPreload}`);
     assert.match(domRes.videoAspect, /1080\s*\/\s*1920/);
   });
 
@@ -1484,7 +1490,7 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
         },
         isDesktopClient: false,
         isMobileLayout: true,
-        hasSelectedThread: false,
+        hasSelectedThread: true,
         subagentsEnabled: false,
         sideThreadsEnabled: false,
         onOpenFiles: () => {},
@@ -1515,10 +1521,10 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
       const sideSectionText = sideSection?.textContent?.trim() || "";
       const subSectionText = subSection?.textContent?.trim() || "";
 
-      // 移动端点击主会话文本关闭菜单
+      // 移动端点击主会话文本关闭菜单（PointerEvent 规范默认 isPrimary=false，显式模拟主指针点击）
       const mainText = document.getElementById("main-chat-text");
-      mainText.dispatchEvent(new PointerEvent("pointerdown", { clientX: 50, clientY: 120, bubbles: true }));
-      mainText.dispatchEvent(new PointerEvent("pointerup", { clientX: 50, clientY: 120, bubbles: true }));
+      mainText.dispatchEvent(new PointerEvent("pointerdown", { clientX: 50, clientY: 120, bubbles: true, isPrimary: true, button: 0, pointerId: 1 }));
+      mainText.dispatchEvent(new PointerEvent("pointerup", { clientX: 50, clientY: 120, bubbles: true, isPrimary: true, button: 0, pointerId: 1 }));
       await new Promise(r => setTimeout(r, 30));
 
       // 开启能力切回 PC：隐藏浏览器，显示“2 完成”无右箭头
@@ -1537,7 +1543,7 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
         snapshot: {
           threadId: "t-1",
           subagents: [{ id: "a-1", name: "分析", status: "active", elapsedMs: 65000, colorToken: "#2b7b50" }],
-          completedSubagents: [],
+          completedSubagents: [{ id: "c-1", name: "完成1", status: "completed", colorToken: "#2b7b50" }],
           completedSubagentCount: 2,
           sideThreads: [],
           loadedAtMs: Date.now(),

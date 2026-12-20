@@ -889,7 +889,10 @@ export function createFetchRuntimeTransport(options: CreateFetchRuntimeTransport
         }
         return result;
       } catch (rawError) {
-        const normalizedForEpoch = isRuntimeApiError(rawError) ? rawError : toRuntimeApiError(rawError, `请求 ${path} 失败`);
+        // 按 6072e9be6 恢复（LP-0808）：底层显式抛出空 message 的 Error("")（非网络异常）时保留空文案，
+        // 避免覆盖为「请求 ${path} 失败」吞掉对话框/表单自身的空错误兜底提示。
+        const emptyExplicitError = rawError instanceof Error && rawError.message === "" && !isNetworkFailure(rawError);
+        const normalizedForEpoch = isRuntimeApiError(rawError) ? rawError : toRuntimeApiError(rawError, emptyExplicitError ? "" : `请求 ${path} 失败`);
         if (isMutating && !normalizedForEpoch.notSubmitted) {
           bumpReadMutationEpoch();
         }
@@ -945,7 +948,9 @@ export function createHostBridgedTransport(options: HostBridgedTransportOptions)
       })) as T;
     } catch (error) {
       if (isAbortError(error)) throw error;
-      const normalized = toRuntimeApiError(error, `请求 ${path} 失败`);
+      // 按 6072e9be6 恢复（LP-0808）：保留显式空 message Error("")，让调用方按 6072e9be6 约定回落自身兜底文案。
+      const emptyExplicitError = error instanceof Error && error.message === "" && !isNetworkFailure(error);
+      const normalized = toRuntimeApiError(error, emptyExplicitError ? "" : `请求 ${path} 失败`);
       throw normalized;
     }
   };

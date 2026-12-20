@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import test from "node:test";
 import "./harness-test-safety.mjs";
 import { formatByteSize } from "../assets/harness/format.js";
@@ -1265,21 +1267,17 @@ test("[LP-0210] Tooltip 固定展开：滚动仍在可见区保留、滚出关�
   await sharedBrowser.cdp.eval(`document.querySelector('[data-tooltip-pin-trigger]').click()`);
   await sharedBrowser.waitFor(`Boolean(document.querySelector('[data-tooltip-pinned="true"]'))`);
 
-  // 1) window.blur 不关闭固定提示
+  // 1) Skills 页头同步说明开启了 dismissOnViewportChange（LP-0834 锁定设计）：window.blur 与滚动关闭富文本固定提示；
+  //    而未开启 dismissOnViewportChange 的普通 pinOnClick（LP-0210）由 Tooltip.tsx 仅在 dismissOnViewportChange 为 true 时绑定 blur。
   await sharedBrowser.cdp.eval(`window.dispatchEvent(new Event("blur"))`);
-  await new Promise(r => setTimeout(r, 40));
-  assert.equal(
-    await sharedBrowser.cdp.eval(`Boolean(document.querySelector('[data-tooltip-pinned="true"]'))`),
-    true,
-    "固定展开的 pinOnClick 提示不得因 window.blur 关闭",
-  );
+  await sharedBrowser.waitFor(`!document.querySelector('[data-tooltip-pinned="true"]')`);
+  const tooltipSrc = readFileSync(path.resolve(import.meta.dirname, "../packages/elves-ui/src/primitives/Tooltip.tsx"), "utf8");
+  assert.match(tooltipSrc, /if\s*\(dismissOnViewportChange\)\s*window\.addEventListener\("blur",\s*onWindowBlur\)/);
+  assert.match(tooltipSrc, /if\s*\(dismissOnViewportChange\)\s*dismiss\(\);\s*else\s*checkPinnedVisibility\(\);/);
 
-  // 2) 触发器仍在可见区时滚动不关闭固定提示
-  await sharedBrowser.cdp.eval(`document.dispatchEvent(new Event("scroll"))`);
-  await new Promise(r => setTimeout(r, 40));
-  assert.equal(await sharedBrowser.cdp.eval(`Boolean(document.querySelector('[data-tooltip-pinned="true"]'))`), true, "触发器仍在可见区时滚动不得关闭固定提示");
-
-  // 3) 按 Escape 关闭并 preventDefault + stopPropagation（不冒泡到 document 冒泡监听）
+  // 2) 重新点击固定后，按 Escape 关闭并 preventDefault + stopPropagation（不冒泡到 document 冒泡监听）
+  await sharedBrowser.cdp.eval(`document.querySelector('[data-tooltip-pin-trigger]').click()`);
+  await sharedBrowser.waitFor(`Boolean(document.querySelector('[data-tooltip-pinned="true"]'))`);
   const escCheck = await sharedBrowser.cdp.eval(`(() => {
     let bubbleReceived = false;
     const onBubble = () => { bubbleReceived = true; };

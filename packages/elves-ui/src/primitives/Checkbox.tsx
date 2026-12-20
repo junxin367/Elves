@@ -12,11 +12,16 @@ export interface CheckboxProps extends Omit<BaseCheckbox.Root.Props, "className"
  * Checkbox 固定 16×16px 圆角 4px，支持已选 / 未选 / 半选（indeterminate）与单圈 1px 内描边；
  * 遵循 prefers-reduced-motion 降级与 UI-003 指针模态焦点抑制。
  */
-export function Checkbox({ indeterminate = false, className, ref, ...props }: CheckboxProps) {
+export function Checkbox({ checked, indeterminate = false, className, ref, ...props }: CheckboxProps) {
+  const isMixed = Boolean(indeterminate);
+  // 按 LP-0802 与 Switch.tsx 保持一致：同时传入 { checked: true, indeterminate: true } 时半选态优先并将底层 checked 归零，
+  // 保证半选点击切换向 onCheckedChange 报告 true，同时完整保留非受控双态（checked === undefined && !indeterminate）默认行为。
+  const checkedProps = isMixed ? { checked: false as const } : checked !== undefined ? { checked } : {};
+
   return (
     <BaseCheckbox.Root
       ref={ref}
-      indeterminate={indeterminate}
+      indeterminate={isMixed}
       className={cn(
         "elves-focus-ring",
         "relative inline-grid h-4 w-4 min-w-4 shrink-0 place-items-center rounded-[4px] border p-0",
@@ -29,10 +34,11 @@ export function Checkbox({ indeterminate = false, className, ref, ...props }: Ch
         "data-[disabled]:opacity-45 data-[disabled]:cursor-not-allowed",
         className,
       )}
+      {...checkedProps}
       {...props}
     >
       <BaseCheckbox.Indicator className="inline-flex items-center justify-center text-current">
-        {indeterminate ? (
+        {isMixed ? (
           <svg viewBox="0 0 12 12" width={10} height={10} fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" aria-hidden="true">
             <path d="M2.5 6h7" />
           </svg>

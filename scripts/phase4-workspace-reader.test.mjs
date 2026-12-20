@@ -1821,10 +1821,12 @@ test("UIP-0308：图片预览加载态 .file-image-viewport 互斥隐藏不与 f
 
   const states = [];
   const refs = [];
+  const memos = [];
   const effects = [];
   const pendingEffects = [];
   let stateIdx = 0;
   let refIdx = 0;
+  let memoIdx = 0;
   let effectIdx = 0;
   let dirtyState = false;
   const hooks = {
@@ -1844,6 +1846,13 @@ test("UIP-0308：图片预览加载态 .file-image-viewport 互斥隐藏不与 f
       const i = refIdx++;
       if (!(i in refs)) refs[i] = { current: initial };
       return refs[i];
+    },
+    useMemo(fn, deps) {
+      const i = memoIdx++;
+      const prev = memos[i];
+      const changed = !prev || !deps || prev.deps.length !== deps.length || deps.some((d, k) => !Object.is(d, prev.deps[k]));
+      if (changed) memos[i] = { deps: deps ? [...deps] : [], value: fn() };
+      return memos[i].value;
     },
     useCallback(fn, deps) {
       const i = memoIdx++;
@@ -1937,6 +1946,7 @@ test("UIP-0308：图片预览加载态 .file-image-viewport 互斥隐藏不与 f
   const renderOnce = props => {
     stateIdx = 0;
     refIdx = 0;
+    memoIdx = 0;
     effectIdx = 0;
     dirtyState = false;
     return ImageFilePreviewer(props);
@@ -3403,6 +3413,13 @@ async function createTsxHarness(fileName, exportNames, extraScope = {}) {
       const i = refIdx++;
       if (!(i in refs)) refs[i] = { current: initial };
       return refs[i];
+    },
+    useMemo(fn, deps) {
+      const i = memoIdx++;
+      const prev = memos[i];
+      const changed = !prev || !deps || prev.deps.length !== deps.length || deps.some((d, k) => !Object.is(d, prev.deps[k]));
+      if (changed) memos[i] = { deps: deps ? [...deps] : [], value: fn() };
+      return memos[i].value;
     },
     useCallback(fn, deps) {
       const i = memoIdx++;

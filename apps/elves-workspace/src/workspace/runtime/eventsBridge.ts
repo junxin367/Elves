@@ -588,11 +588,12 @@ class WorkspaceEventsBridgeImpl {
       this.options.onConnectionFluctuation?.(asText(params.reason) ?? "offline", params);
       return this.result(method, null, touched);
     }
-    if (method === "remote/unauthorized" || method === "remote/disconnected" || method === "remote/reconnected") {
+    if (method === "remote/unauthorized" || method === "remote/authorizationChanged" || method === "remote/disconnected" || method === "remote/reconnected") {
       const available = method === "remote/reconnected";
-      const serviceConnected = method === "remote/unauthorized" ? false : (asBoolean(params.serviceConnected) ?? available);
-      if (method === "remote/unauthorized") {
-        // 设备 401 也可能只是本机 Cookie 续签，只有鉴权控制器核对身份后才可清除现场。
+      const isAuthInvalidated = method === "remote/unauthorized" || method === "remote/authorizationChanged";
+      const serviceConnected = isAuthInvalidated ? false : (asBoolean(params.serviceConnected) ?? available);
+      if (isAuthInvalidated) {
+        // 设备 401 或授权变更事件也可能是本机 Cookie 续签，统一交由鉴权控制器核对身份并推进绑定代次（LP-0557）。
         this.options.onUnauthorized?.();
         return this.result(method, null, touched);
       } else if (available) {

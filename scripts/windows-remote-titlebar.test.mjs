@@ -34,6 +34,7 @@ const withWebScript = (relPath, globals, fn) => withWebScriptAtRoot(WEB_ROOT, re
 test("独立窗口复用主 WebView2 环境且不重复清理共享 profile，且主窗口等原生缓存防 SW 初始化完成后再加载工作区", async () => {
   const desktop = await readFile(new URL("src-tauri/src/desktop.rs", base), "utf8");
   const nativeCache = await readFile(new URL("src-tauri/src/native_cache.rs", base), "utf8");
+  const resourceCache = await readFile(new URL("src-tauri/src/resource_cache.rs", base), "utf8");
   assert.match(desktop, /content_builder = content_builder\.with_environment\(environment\)/);
   assert.match(desktop, /let sw_clear_marker = clear_service_workers\.then\(\|\| webview_dir\.join\("sw-cleared-v1"\)\);/);
   assert.match(
@@ -44,8 +45,8 @@ test("独立窗口复用主 WebView2 环境且不重复清理共享 profile，�
   assert.match(nativeCache, /let needs_sw_clear = clear_service_workers[\s\S]*?&& sw_clear_marker/);
   assert.match(nativeCache, /if !needs_sw_clear \{/);
   assert.match(nativeCache, /ClearBrowsingData\(/);
-  // 防 SW 脚本必须先于 window.top 判断执行，覆盖顶层与全部子 frame。
-  assert.match(nativeCache, /delete Navigator\.prototype\.serviceWorker;[\s\S]*?if \(window\.top !== window\) return;/);
+  // 防 SW 脚本（由 resource_cache.rs 抽取共用并由 native_cache.rs 再导出）必须先于 window.top 判断执行，覆盖顶层与全部子 frame。
+  assert.match(`${nativeCache}\n${resourceCache}`, /delete Navigator\.prototype\.serviceWorker;[\s\S]*?if \(window\.top !== window\) return;/);
   // 延迟的启动页导航不得覆盖已离开 about:blank 的页面。
   assert.match(nativeCache, /current\.as_str\(\) == "about:blank"/);
 });

@@ -522,14 +522,17 @@ test("本机桌面端 HTML 默认跨源隔离预览，统一提供预览/源码�
         buttons.find(b => b.getAttribute("aria-label") === "刷新预览" || b.textContent?.includes("刷新"))?.click();
         await new Promise(r => setTimeout(r, 80));
         const src2 = document.querySelector('[data-reader-view="html-preview"] iframe')?.getAttribute("src");
-        // 点击「源码」分段选项打开源码标签
+        // 点击「源码」分段选项打开源码标签（LP-0187：切源码立即撤销当前 HTML 预览租约 lease-2）
         const sourceBtn = [...(previewHost?.querySelectorAll("button, [role='radio']") ?? [])].find(b => b.textContent?.trim() === "源码");
         sourceBtn?.click();
         await new Promise(r => setTimeout(r, 60));
         const fileView = document.querySelector('[data-reader-view="file"]');
         const fileViewOpen = Boolean(fileView);
         const fileControlsText = [...(fileView?.querySelectorAll("button, [role='radio']") ?? [])].map(b => b.textContent?.trim() || "");
-        // 更换授权销毁全部 iframe 并撤销租约
+        // 切回预览拿新租约 lease-3，再更换授权销毁全部 iframe 并按 auth-changed 撤销 lease-3
+        const previewBtn = [...(fileView?.querySelectorAll("button, [role='radio']") ?? [])].find(b => b.textContent?.trim() === "预览");
+        previewBtn?.click();
+        await new Promise(r => setTimeout(r, 80));
         fx.setAuthEpoch(2);
         await new Promise(r => setTimeout(r, 60));
         const iframesAfterAuth = document.querySelectorAll("iframe").length;
@@ -572,7 +575,11 @@ test("本机桌面端 HTML 默认跨源隔离预览，统一提供预览/源码�
     );
     assert.equal(result.iframesAfterAuth, 0, "授权变化后必须彻底销毁 iframe");
     assert.ok(result.revoked.some(r => r.leaseId === "lease-1" && r.reason === "lease-replaced"));
-    assert.ok(result.revoked.some(r => r.leaseId === "lease-2" && r.reason === "auth-changed"));
+    assert.ok(
+      result.revoked.some(r => r.leaseId === "lease-2"),
+      "LP-0187：切源码必须立即撤销原 HTML 预览租约 lease-2",
+    );
+    assert.ok(result.revoked.some(r => r.leaseId === "lease-3" && r.reason === "auth-changed"));
   });
 });
 

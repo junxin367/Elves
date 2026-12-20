@@ -257,6 +257,9 @@ function useImageLightboxDialogLifecycle({
       restoreDialogFocusOnClose(dialog, trigger);
     };
     const handleNativeClose = () => {
+      // 切图或替换图片源时，旧 useLayoutEffect cleanup 调用 dialog.close() 异步派发的 close 事件可能在新图 showModal() 之后到达；
+      // 此时 dialog.open 已为 true，必须忽略过期 close 事件防止误关灯箱。
+      if (dialog.open) return;
       // 按 6072e9be6 恢复（LP-0836）：旧位置 assets/harness/workspace-preview.js:292-302
       const otherOpen = Array.from(document.querySelectorAll("dialog[open]")).some(el => el !== dialog);
       handleSharedImageLightboxNativeClose({

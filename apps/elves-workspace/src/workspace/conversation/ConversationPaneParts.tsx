@@ -19,6 +19,7 @@ import { notice as protocolNotice } from "../../protocol/ui/host-hooks";
 import { useThreadLiveStore } from "../../stores/threadLiveStore";
 import { MessageRowContentLayers, type MessageRowProps } from "./ConversationMessageRow";
 import type { useConversationPaneInteractions } from "./ConversationPaneHelpers";
+import { findTranscriptMessageNode } from "./ConversationPaneScrollHelpers";
 import type {
   ConversationPaneIdentity,
   TopQuoteCard,
@@ -616,8 +617,7 @@ export function usePaneMediaAndJumpActions({
   const handleJumpToMessageWithLock = useCallback(
     (messageId: string, entry?: UserMessageNavEntry): boolean => {
       const host = transcriptHostRef.current;
-      const escaped = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(messageId) : messageId.replace(/"/g, '\\"');
-      const targetEl = host?.querySelector(`[data-message-id="${escaped}"]`) as HTMLElement | null;
+      const targetEl = findTranscriptMessageNode(host, messageId, entry?.turnId);
       const isRemoteImmediate = (entry as { readonly loaded?: boolean } | undefined)?.loaded === false;
       const reducedMotion =
         typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;

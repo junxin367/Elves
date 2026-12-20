@@ -4714,7 +4714,9 @@ export function syncActivityGroupLifecycleCache(
 ): void {
   if (outerOpen) {
     restoreTrackedToolScrollers(body, groupId);
-    if (!wasOpen && historyLoad) {
+    // 按 6072e9be6 恢复（LP-0559 / LP-0616）：仅无实际步骤的空历史占位活动组展开时自动补载；
+    // 含步骤的活动组内已渲染手动「加载更早的过程记录」按钮，展开时不得抢先发 itemCursor 请求将其置为「加载中…」。
+    if (!wasOpen && historyLoad && renderBlocks.length === 0) {
       void onLoadTurnHistory?.(historyLoad.turnId, historyLoad.cursor);
     }
   } else if (wasOpen) {

@@ -334,7 +334,13 @@ function useInstanceMutations(params: {
         patchIo({ statusMessage: formatSaveSuccessMessage(patch, updated.backend) });
         return "";
       } catch (error) {
-        if (runtimeBridge.platform.authorizationScope() !== savedScope) {
+        if (isAbortError(error)) {
+          await runtimeBridge.platform.waitForAuthSettled?.();
+        }
+        if (
+          runtimeBridge.platform.authorizationScope() !== savedScope ||
+          (isAbortError(error) && (!refs.mountedRef.current || refs.selectedIdRef.current !== id))
+        ) {
           const msg = "保存结果不属于当前实例或授权。";
           showToast(msg, { variant: "error" });
           return msg;

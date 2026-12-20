@@ -166,7 +166,8 @@ function createFetchRequester(fetchFn: typeof fetch): SettingsHttpRequestFn {
       return parsed;
     } catch (error) {
       if (isAbortError(error) || isSettingsApiError(error)) throw error;
-      throw toSettingsApiError(error, `请求 ${path} 失败`);
+      const fallback = error instanceof Error && error.message === "" ? "" : `请求 ${path} 失败`;
+      throw toSettingsApiError(error, fallback);
     }
   };
 }
@@ -201,7 +202,8 @@ export function createSettingsHttpClient(options: CreateSettingsHttpClientOption
         });
       } catch (error) {
         if (isAbortError(error) || isSettingsApiError(error)) throw error;
-        throw toSettingsApiError(error, `请求 ${path} 失败`);
+        const fallback = error instanceof Error && error.message === "" ? "" : `请求 ${path} 失败`;
+        throw toSettingsApiError(error, fallback);
       }
     };
   } else if (typeof options.request === "function") {
@@ -211,7 +213,8 @@ export function createSettingsHttpClient(options: CreateSettingsHttpClientOption
         return await customRequest(path, reqOpts);
       } catch (error) {
         if (isAbortError(error) || isSettingsApiError(error)) throw error;
-        throw toSettingsApiError(error, `请求 ${path} 失败`);
+        const fallback = error instanceof Error && error.message === "" ? "" : `请求 ${path} 失败`;
+        throw toSettingsApiError(error, fallback);
       }
     };
   } else {

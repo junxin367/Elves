@@ -188,8 +188,21 @@ export function shouldShowJumpToBottomButton(input: {
 
 const DEFAULT_OVERSCAN = 6;
 const DEFAULT_ESTIMATED_ITEM_HEIGHT_PX = 120;
+// 按 6072e9be6 恢复（LP-0161）：单帧基础视口窗口软上限 80 轮，超矮轮次或超高视口围绕中心对称裁剪，避免一次挂载数百条 DOM。
+export const DEFAULT_MAX_RENDER_TURNS = 80;
 // 按 6072e9be6 恢复（LP-0561）：旧位置 assets/harness/features/conversation/history-view.js:538-544 & display-cache-and-recovery.md:20；顶部触发加载更早历史阈值为 120px。
 const DEFAULT_TOP_LOAD_THRESHOLD_PX = 120;
+
+/** 按 LP-0161 对虚拟列表基础视口索引施加 maxRenderTurns 软上限（围绕窗口中心对称保留）。 */
+export function clampTranscriptVisibleIndices(indices: readonly number[], maxRenderTurns: number = DEFAULT_MAX_RENDER_TURNS): number[] {
+  if (!Number.isFinite(maxRenderTurns) || maxRenderTurns <= 0 || indices.length <= maxRenderTurns) {
+    return [...indices];
+  }
+  const limit = Math.max(1, Math.floor(maxRenderTurns));
+  const excess = indices.length - limit;
+  const trimStart = Math.floor(excess / 2);
+  return indices.slice(trimStart, trimStart + limit);
+}
 
 export interface SelectionPinnedIndexRange {
   readonly start: number;
@@ -623,6 +636,8 @@ function useTranscriptScrollListeners({
     };
 
     const handleScroll = () => {
+      // 按 LP-0149：非切页容器高度缩至 0 时浏览器可能把 scrollTop 归零并触发 scroll，忽略零高度事件防误切 autoFollow 或清零 lastScrollTop。
+      if (el.clientHeight <= 0) return;
       const result = controller.onScroll({
         scrollTop: el.scrollTop,
         scrollHeight: el.scrollHeight,
@@ -746,7 +761,7 @@ function useTranscriptVirtualizer<T extends TranscriptRowItem>({
   const rangeExtractor = useCallback(
     (range: Parameters<typeof defaultRangeExtractor>[0]) => {
       void selectionPinTick;
-      const indices = defaultRangeExtractor(range);
+      const indices = clampTranscriptVisibleIndices(defaultRangeExtractor(range), DEFAULT_MAX_RENDER_TURNS);
       const currentItems = runtimeItemsRef.current;
       const pinnedIndices: number[] = [];
       if (indices.length > 0 && !controller.getState().autoFollow) {
@@ -1292,20 +1307,20 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
   }, [anchorExecutor, controller, persistCurrentSnapshot, pinContainerToBottom, sessionKey]);
 
   const effectiveOlderLoading = isLoadingOlder || localLoadingOlder;
-  const anyHistoryLoading = effectiveOlderLoading || Boolean(historyLoadingTurnId);
+  // 按 6072e9be6 恢复（LP-0559）：拆分会话顶部翻页与单轮过程记录补载锁，单轮 itemCursor 在途时不锁死顶部「加载更早的消息」按钮。
   const olderButtonState = resolveHistoryLoadButtonState(
     { label: "加载更早的消息", historyPage: "older", turnId: "" },
-    { loading: anyHistoryLoading, loadingOlder: effectiveOlderLoading, loadingTurnId: historyLoadingTurnId },
+    { loading: effectiveOlderLoading, loadingOlder: effectiveOlderLoading, loadingTurnId: "" },
   );
   const handleManualLoadOlderClick = useCallback(() => {
-    if (!onAtTopLoadOlder || anyHistoryLoading || olderLoadInFlightRef.current) return;
+    if (!onAtTopLoadOlder || effectiveOlderLoading || olderLoadInFlightRef.current) return;
     olderLoadInFlightRef.current = true;
     setLocalLoadingOlder(true);
     Promise.resolve(onAtTopLoadOlder()).finally(() => {
       olderLoadInFlightRef.current = false;
       setLocalLoadingOlder(false);
     });
-  }, [anyHistoryLoading, onAtTopLoadOlder]);
+  }, [effectiveOlderLoading, onAtTopLoadOlder]);
 
   // 直接消费容器上的 CSS 变量 --messages-shrink-buffer，与 applyShrinkBufferCssVar 同帧生效，消除 1 帧渲染脱节
   const spacerStyle: CSSProperties = {

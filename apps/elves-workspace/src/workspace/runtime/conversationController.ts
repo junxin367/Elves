@@ -2629,8 +2629,9 @@ class ConversationControllerRuntime {
   ) => {
     const prevId = this.paneIdentity.threadId;
     if (this.paneKind === "main" && prevId && prevId !== id) {
-      // 按 6072e9be6 恢复（LP-0582）：切离原会话前写入终态轮次展示缓存（容量 > 1 延迟 60ms 写盘）并记录阅读位置。
+      // 按 6072e9be6 恢复（LP-0582 / LP-0557）：切离原会话前写入终态轮次展示缓存，并以「会话绑定代次变更」中止旧会话在途读请求。
       this.rememberTranscriptSnapshot(prevId, { deferPersist: true });
+      this.abortDisplayReads("会话绑定代次变更");
     }
     this.paneIdentity = rebindConversationPane(this.paneIdentity, id, { backend: opts.backend, instanceId: opts.instanceId });
     this.syncSessionLease(id);

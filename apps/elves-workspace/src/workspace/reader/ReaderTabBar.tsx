@@ -573,6 +573,7 @@ export function ReaderTabBar({
       {!toggleDetached ? (
         <button
           type="button"
+          data-action="toggle-reader"
           aria-label="隐藏标签页"
           aria-expanded={panelOpen}
           title="隐藏标签页"

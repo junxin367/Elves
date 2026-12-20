@@ -825,3 +825,95 @@ test("T2 锚定执行器：模拟 ResizeObserver 下跟随贴底、阅读锚点�
     else globalThis.ResizeObserver = prevResizeObserver;
   }
 });
+
+test("[LP-0149] 非切页 ResizeObserver 容器高度缩至 0 再恢复正常高度时保持原 scrollTop 与阅读锚点", () => {
+  const prevHtmlElement = globalThis.HTMLElement;
+  const prevResizeObserver = globalThis.ResizeObserver;
+  let roCallback = null;
+  globalThis.HTMLElement = Object;
+  globalThis.ResizeObserver = class {
+    constructor(cb) {
+      roCallback = cb;
+    }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
+
+  try {
+    let clientHeight = 500;
+    let scrollHeight = 2400;
+    let scrollTop = 640;
+    const scrollEl = {
+      isConnected: true,
+      clientWidth: 680,
+      get clientHeight() {
+        return clientHeight;
+      },
+      get scrollHeight() {
+        return scrollHeight;
+      },
+      get scrollTop() {
+        return scrollTop;
+      },
+      set scrollTop(v) {
+        scrollTop = Math.max(0, Math.min(Math.max(0, scrollHeight - clientHeight), v));
+      },
+      style: { setProperty() {}, removeProperty() {} },
+      getBoundingClientRect: () => ({ top: 0, bottom: clientHeight, left: 0, right: 680, width: 680, height: clientHeight }),
+    };
+    const row1 = {
+      isConnected: true,
+      hasAttribute: name => name === "data-index",
+      getAttribute: name => (name === "data-index" ? "1" : name === "data-row-id" ? "row-mid" : null),
+      getBoundingClientRect: () => ({
+        top: clientHeight > 0 ? 700 - scrollTop : 0,
+        bottom: clientHeight > 0 ? 900 - scrollTop : 0,
+        left: 0,
+        right: 680,
+        width: 680,
+        height: clientHeight > 0 ? 200 : 0,
+      }),
+    };
+    const listEl = { isConnected: true, clientWidth: 680, children: [row1], querySelector: () => null };
+    const controller = createScrollAnchorController({ initialAutoFollow: false });
+    const executor = createTranscriptAnchorExecutor({
+      controller,
+      getScrollEl: () => scrollEl,
+      getListEl: () => listEl,
+      getRuntimeContext: () => ({ itemCount: 10, isStreamingOrRunning: false }),
+    });
+
+    executor.attach();
+    executor.onUserScrollSettled();
+    assert.deepEqual(executor.getReadingAnchor(), { rowId: "row-mid", topOffsetPx: 60 });
+
+    // 非切页隐藏：容器高度缩至 0 且浏览器强制归零 scrollTop
+    clientHeight = 0;
+    scrollHeight = 0;
+    scrollTop = 0;
+    roCallback([{ target: scrollEl }]);
+    executor.onUserScrollSettled();
+    assert.equal(controller.getState().autoFollow, false, "高度归零期间不得误切回跟底模式");
+    assert.deepEqual(executor.getReadingAnchor(), { rowId: "row-mid", topOffsetPx: 60 }, "高度归零期间不得清除阅读锚点");
+
+    // 恢复正常高度：必须还原原 scrollTop=640 并保持阅读态
+    clientHeight = 500;
+    scrollHeight = 2400;
+    roCallback([{ target: scrollEl }]);
+    assert.equal(scrollTop, 640, "容器从 0 高度恢复正常高度后必须保持原 scrollTop=640");
+    assert.equal(controller.getState().autoFollow, false, "恢复后仍保持阅读态");
+    assert.deepEqual(executor.getReadingAnchor(), { rowId: "row-mid", topOffsetPx: 60 });
+
+    // 源码守卫：VirtualizedTranscript handleScroll 同步拦截 clientHeight <= 0
+    const vtSrc = readFileSync(path.resolve(import.meta.dirname, "..", "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
+    assert.match(vtSrc, /if\s*\(\s*el\.clientHeight\s*<=\s*0\s*\)\s*return;/, "VirtualizedTranscript handleScroll 须忽略零高度触发的归零滚动");
+
+    executor.dispose();
+  } finally {
+    if (prevHtmlElement === undefined) delete globalThis.HTMLElement;
+    else globalThis.HTMLElement = prevHtmlElement;
+    if (prevResizeObserver === undefined) delete globalThis.ResizeObserver;
+    else globalThis.ResizeObserver = prevResizeObserver;
+  }
+});

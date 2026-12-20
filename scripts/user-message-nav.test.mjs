@@ -271,12 +271,16 @@ test("ARCH-R22: formatNavJumpFailureMessage 对内部原因码/网络失败/非�
 // ---------------------------------------------------------------------------
 
 let sharedViteServer = null;
+let sharedViteCacheDir = null;
 async function getPaneScrollSsrServer() {
   if (!sharedViteServer) {
+    const os = await import("node:os");
     const { createServer } = await import("vite");
+    sharedViteCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), `elves-vite-nav-${process.pid}-`));
     sharedViteServer = await createServer({
       configFile: path.join(REPO_ROOT, "apps/elves-workspace/vite.config.ts"),
       root: path.join(REPO_ROOT, "apps/elves-workspace"),
+      cacheDir: sharedViteCacheDir,
       server: { middlewareMode: true, ws: false },
       appType: "custom",
       logLevel: "error",
@@ -290,6 +294,12 @@ test.after(async () => {
   if (sharedViteServer) {
     await sharedViteServer.close();
     sharedViteServer = null;
+  }
+  if (sharedViteCacheDir) {
+    try {
+      fs.rmSync(sharedViteCacheDir, { recursive: true, force: true });
+    } catch {}
+    sharedViteCacheDir = null;
   }
 });
 
@@ -3404,4 +3414,22 @@ test("[LP-0280] WorkspaceRootApp 绑定 onNavGutterEligibleChange 至 useUserMes
     /useUserMessageNavRemote\s*\(\{[\s\S]{0,420}navGutterEligible/,
     "WorkspaceRootApp 必须将 navGutterEligible 合入 useUserMessageNavRemote.enabled",
   );
+});
+
+test("[LP-0587] findTranscriptMessageNode 排除右侧导览轨刻度按钮，避免远端缺失消息误命中刻度", async () => {
+  const server = await getPaneScrollSsrServer();
+  const { findTranscriptMessageNode } = await server.ssrLoadModule("/src/workspace/conversation/ConversationPaneScrollHelpers.ts");
+  const prevHtmlEl = globalThis.HTMLElement;
+  globalThis.HTMLElement = Object;
+  try {
+    const navTick = { closest: sel => (sel === '[data-role="user-message-nav-rail"]' ? {} : null) };
+    const realMsg = { closest: () => null };
+    const logOnlyTick = { querySelector: () => null, querySelectorAll: () => [navTick] };
+    const logWithBoth = { querySelector: () => null, querySelectorAll: () => [navTick, realMsg] };
+    assert.equal(findTranscriptMessageNode(logOnlyTick, "msg-deleted"), null, "仅导览轨存在该 messageId 时必须返回 null 触发缺失态");
+    assert.equal(findTranscriptMessageNode(logWithBoth, "msg-alive"), realMsg, "正文存在该 messageId 时必须返回正文消息节点");
+  } finally {
+    if (prevHtmlEl === undefined) delete globalThis.HTMLElement;
+    else globalThis.HTMLElement = prevHtmlEl;
+  }
 });

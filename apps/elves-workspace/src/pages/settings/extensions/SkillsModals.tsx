@@ -324,7 +324,9 @@ export function SkillEditModal({ open, mode, skill = null, instances, existingId
       await onSave({ mode: isEdit ? "edit" : "create", draft });
       onClose();
     } catch (err) {
-      setErrors(p => ({ ...p, form: err instanceof Error && err.message ? err.message : "保存失败，请核对后重试" }));
+      // 按 6072e9be6 恢复（LP-0689）：与 McpModals 一致剥离默认请求包装文案，空错误时回落「保存失败，请核对后重试」。
+      const msg = err instanceof Error ? err.message.trim() : "";
+      setErrors(p => ({ ...p, form: msg && msg !== "请求 /api/settings/skills 失败" ? msg : "保存失败，请核对后重试" }));
     } finally {
       setSaving(false);
     }

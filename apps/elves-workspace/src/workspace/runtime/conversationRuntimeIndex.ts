@@ -55,8 +55,10 @@ export function createConversationRuntimeBundle(options: ConversationRuntimeBund
       composerRef?.clearCaches();
       recovery = null;
       approval.dispose();
-      conversation.resetForAuthChange();
+      // 按 6072e9be6 恢复（LP-0557）：先触发宿主 onAfterAuthReset（经 disconnect() -> bumpBinding() 以「会话绑定代次变更」中止主面板在途读并推进代次），
+      // 再执行 conversation.resetForAuthChange() 清理其余计时器与压缩状态。
       options.auth?.onAfterAuthReset?.(context);
+      conversation.resetForAuthChange();
     },
   });
   authRef = auth;

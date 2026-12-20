@@ -185,6 +185,8 @@ export function disconnect(): any {
   stopGoalLiveTimer();
   closeContextUsageTip();
   syncSideThreadPresence(true);
+  // 按 6072e9be6 恢复（LP-0557）：先推进主面板绑定代次并以「会话绑定代次变更」中止主面板旧在途读，再统一中止其余面板读。
+  getMainConversationPane()?.bumpBinding?.({ resetToken: false });
   abortAllPaneReads("连接已断开");
   disconnectApprovalResizeObserver();
   stream?.close();
@@ -202,7 +204,6 @@ export function disconnect(): any {
   setRefreshTimer(null);
   clearTimeout(streamRetry);
   setStreamRetry(null);
-  getMainConversationPane()?.bumpBinding?.({ resetToken: false });
   setSidebarVersion(sidebarVersion + 1);
   setConnected(false);
   setTransportConnected(false);

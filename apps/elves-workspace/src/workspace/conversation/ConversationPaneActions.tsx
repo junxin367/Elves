@@ -505,18 +505,20 @@ export function useTranscriptStageHistoryActions({
   }, [isRunning, liveSlice?.thread, liveSlice?.turns, props.approvals, props.editingMessageId, props.elicitations, props.questions, visibleItems]);
 
   const effectiveLoadingOlder = isLoadingOlder || localLoadingOlder;
-  const anyHistoryLoading = effectiveLoadingOlder || retryingTopHistory || Boolean(loadingTurnId);
-  // 按 6072e9be6 恢复（LP-0559）：统一包装顶部「加载更早的消息」回调，加载期间同步驱动顶部「加载中…」与全部轮次断层按钮禁用态。
+  const topHistoryLoading = effectiveLoadingOlder || retryingTopHistory;
+  const anyHistoryLoading = topHistoryLoading || Boolean(loadingTurnId);
+  // 按 6072e9be6 恢复（LP-0559）：拆分顶部翻页与轮次内过程记录补载锁——单轮补载在途时不锁死顶部「加载更早的消息」，
+  // 而顶部翻页在途时同步驱动顶部「加载中…」并禁用全部轮次断层按钮。
   const handleAtTopLoadOlder = useCallback(() => {
-    if (!onAtTopLoadOlder || anyHistoryLoading) return;
+    if (!onAtTopLoadOlder || topHistoryLoading) return;
     setLocalLoadingOlder(true);
     return Promise.resolve(onAtTopLoadOlder()).finally(() => setLocalLoadingOlder(false));
-  }, [anyHistoryLoading, onAtTopLoadOlder]);
+  }, [onAtTopLoadOlder, topHistoryLoading]);
   const handleRetryTopHistory = useCallback(() => {
-    if (!onRetryHistory || anyHistoryLoading) return;
+    if (!onRetryHistory || topHistoryLoading) return;
     setRetryingTopHistory(true);
     Promise.resolve(onRetryHistory()).finally(() => setRetryingTopHistory(false));
-  }, [anyHistoryLoading, onRetryHistory]);
+  }, [onRetryHistory, topHistoryLoading]);
 
   // 按 6072e9be6 恢复（LP-0565 / LP-0616）：旧位置 assets/harness/features/conversation/history-view.js:557-560；
   // 优先调用上层透传的 onLoadOlderTurnItems，否则经主面板 pane.loadHistory(true, turnId) 或 onAtTopLoadOlder 拉取单轮更早过程记录。

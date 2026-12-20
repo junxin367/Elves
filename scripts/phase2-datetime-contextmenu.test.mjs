@@ -2049,3 +2049,27 @@ test("LP-0711：设置页实例记忆恢复、目录刷新/切页显式目标失
   assert.equal(hooksSrc.includes("rememberSettingsInstance"), true, "HooksSection 切换实例必须写入记忆");
   assert.equal(hooksSrc.includes("allowUnavailable={false}"), true, "HooksSection 下拉必须禁用不可用/报错实例");
 });
+
+test("[LP-0802] Checkbox 半选 indeterminate={true} 归零受控 checked 并保留非受控双态与 Switch 对齐", async () => {
+  const { loadUi } = await uiPrimitivesLoader.load();
+  const { Checkbox } = await loadUi("packages/elves-ui/src/primitives/Checkbox.tsx");
+  const { Switch } = await loadUi("packages/elves-ui/src/primitives/Switch.tsx");
+
+  // 1) 同时传 checked=true 与 indeterminate=true：Checkbox 与 Switch 均优先半选并归零底层 checked=false
+  const mixedCheckbox = Checkbox({ checked: true, indeterminate: true, onCheckedChange() {} });
+  const mixedSwitch = Switch({ checked: true, indeterminate: true, onCheckedChange() {} });
+  assert.equal(mixedCheckbox.props.indeterminate, true);
+  assert.equal(mixedCheckbox.props.checked, false, "Checkbox 半选态必须归零底层 checked=false，保证点击回调传 true");
+  assert.equal(mixedSwitch.props.checked, false);
+  assert.equal(mixedSwitch.props["aria-checked"], "mixed");
+
+  // 2) 非受控双态（checked 未传且 indeterminate=false）：不注入 checked 属性
+  const uncontrolledCheckbox = Checkbox({ defaultChecked: true });
+  assert.equal(Object.hasOwn(uncontrolledCheckbox.props, "checked"), false, "非受控 Checkbox 不得注入 checked");
+  assert.equal(uncontrolledCheckbox.props.indeterminate, false);
+
+  // 3) 受控双态透传 checked 与 disabled
+  const controlledChecked = Checkbox({ checked: true, disabled: true });
+  assert.equal(controlledChecked.props.checked, true);
+  assert.equal(controlledChecked.props.disabled, true);
+});

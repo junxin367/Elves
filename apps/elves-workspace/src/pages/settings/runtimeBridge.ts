@@ -161,6 +161,7 @@ export interface SettingsPlatformBridge {
   isConnected: () => boolean;
   readOnly: () => boolean;
   authorizationScope: () => string;
+  waitForAuthSettled?: () => Promise<void>;
   nativeConnectionVersion?: () => number;
   wslIcon?: string | null;
   capabilities: SettingsCapabilities;

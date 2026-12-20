@@ -3418,25 +3418,30 @@ test("WS 活跃期 /api/session 降频至 45s、单通道 /api/channels 降频�
   assert.equal(relatedRequests.length, 1, "同会话短时间并发加载不得发出重复 /api/read/relatedThreads 请求");
   assert.equal(relatedRequests[0].signal.aborted, false, "同会话在途 relatedThreads 绝不得因重复刷新自取消");
 
-  // 另一会话 t-cancel 并行发起请求互不干扰
+  // 按 6072e9be6 恢复（LP-0150）：切往另一主会话 t-cancel 发起 relatedThreads 时立即中止旧主会话 t-keep 的在途请求
   const relCancelP = readerCtrl.refreshRelatedSnapshot("t-cancel");
   assert.equal(relatedRequests.length, 2);
   assert.equal(relatedRequests[1].threadId, "t-cancel");
-  assert.equal(relatedRequests[0].signal.aborted, false);
+  assert.equal(relatedRequests[0].signal.aborted, true, "LP-0150：切往新主会话拉取 relatedThreads 时必须立即中止其他主会话在途请求");
+  await relP1;
 
-  // 销毁 t-cancel 会话作用域：立即 abort t-cancel 在途请求，不影响 t-keep
+  // 销毁 t-cancel 会话作用域：立即 abort t-cancel 在途请求
   readerCtrl.disposeSession("thread:t-cancel");
   assert.equal(relatedRequests[1].aborted, true, "销毁/切离原会话作用域必须立即 abort 在途 relatedThreads 请求");
-  assert.equal(relatedRequests[0].aborted, false, "销毁会话 B 不得误取消会话 A 的在途请求");
   await relCancelP;
 
-  // t-keep 在途请求返回后合并快照并释放槽位，后续刷新可发新一轮请求
-  relatedRequests[0].resolve({
+  // 切回 t-keep 后可重新发起拉取并合并快照，后续刷新可发新一轮请求
+  const relKeepAgainP = readerCtrl.refreshRelatedSnapshot("t-keep");
+  assert.equal(relatedRequests.length, 3);
+  assert.equal(relatedRequests[2].threadId, "t-keep");
+  relatedRequests[2].resolve({
+    ok: true,
+    threadId: "t-keep",
     subagents: [{ id: "sub-1", name: "worker-1", status: "running" }],
     completedSubagents: [],
     sideThreads: [{ id: "side-1", parentThreadId: "t-keep", title: "侧边排查", running: false, hasUnreadTurn: true }],
   });
-  const snapKeep = await relP1;
+  const snapKeep = await relKeepAgainP;
   assert.equal(snapKeep?.threadId, "t-keep");
   assert.equal(snapKeep?.sideThreads.length, 1);
   assert.equal(snapKeep?.sideThreads[0].unread, true);
@@ -3444,9 +3449,9 @@ test("WS 活跃期 /api/session 降频至 45s、单通道 /api/channels 降频�
 
   // 换授权必须立即取消全部在途 relatedThreads 并清空缓存
   const relAfterAuth = readerCtrl.refreshRelatedSnapshot("t-keep");
-  assert.equal(relatedRequests.length, 3, "上一轮完成后再次刷新应发起新一轮请求");
+  assert.equal(relatedRequests.length, 4, "上一轮完成后再次刷新应发起新一轮请求");
   readerCtrl.handleAuthChanged(2);
-  assert.equal(relatedRequests[2].aborted, true, "换授权必须立即取消全部旧会话在途请求");
+  assert.equal(relatedRequests[3].aborted, true, "换授权必须立即取消全部旧会话在途请求");
   assert.equal(readerCtrl.getCachedRelatedSnapshot("t-keep"), null);
   await relAfterAuth;
   readerCtrl.dispose();
