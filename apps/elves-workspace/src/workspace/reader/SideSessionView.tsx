@@ -525,7 +525,12 @@ function useSideAuxiliaryControllers(params: {
     turns: threadSlice?.turns,
     applyDraft: next =>
       runtime.updateDraft(p => ({ ...p, text: next.text, skills: next.skills, fileMentions: next.fileMentions, inlineQuotes: next.inlineQuotes })),
-    loadDraft: tid => composer.loadDraft(tid).then(d => (d ? { ...EMPTY_COMPOSER_DRAFT, ...d } : null)),
+    loadDraft: tid =>
+      composer.loadDraft(tid).then(d => {
+        if (!d) return null;
+        const { key: _k, scope: _s, updatedAtMs: _u, ...clean } = d as unknown as Record<string, unknown>;
+        return { ...EMPTY_COMPOSER_DRAFT, ...clean } as typeof EMPTY_COMPOSER_DRAFT;
+      }),
     saveDraft: (tid, next) => composer.saveDraft(tid, { ...EMPTY_COMPOSER_DRAFT, ...next } as ComposerDraftPayload),
     optimizePrompt: p => composer.optimizePrompt(p),
     cancelPromptOptimization: id => composer.cancelPromptOptimization(id),

@@ -137,6 +137,7 @@ export function ScheduledMessagesListBar({
             key={item.id}
             role="listitem"
             data-role="scheduled-message-row"
+            data-scheduled-id={item.id}
             className={cn(
               "scheduled-message-row flex min-h-[34px] max-[760px]:min-h-[36px] min-w-0 items-center justify-between gap-2 pr-[7px] pl-[10px] py-1 text-[length:var(--font-size,14px)]",
               (idx > 0 || embedded) && "shadow-[inset_0_1px_var(--line)]",
@@ -146,9 +147,15 @@ export function ScheduledMessagesListBar({
               {/* 对齐 6072e9be6 conversation.css:1123：定时消息列表时钟图标固定 16px。 */}
               <Icon name="clock" size={16} className="shrink-0 text-muted" />
               <span className="scheduled-message-time shrink-0 text-[0.78571rem] font-medium tabular-nums whitespace-nowrap text-fg">
-                {formatAuxCompactDateTime(item.scheduledAtMs)}
+                {formatAuxCompactDateTime(item.sendAtMs ?? item.scheduledAtMs)}
               </span>
-              <span className="min-w-0 flex-1 truncate text-muted">{item.prompt}</span>
+              {typeof item.quoteCount === "number" && item.quoteCount > 0 ? (
+                <span className="scheduled-message-quotes shrink-0 rounded-full border border-line bg-side px-1.5 py-[1px] text-[0.71429rem] text-muted">
+                  {item.quoteCount} 条引用
+                </span>
+              ) : null}
+              {/* 按 6072e9be6 恢复（LP-0517）：仅附件定时消息无正文时展示「（仅附件）」占位 */}
+              <span className="min-w-0 flex-1 truncate text-muted">{item.prompt && item.prompt.trim() ? item.prompt : "（仅附件）"}</span>
               {statusLabel ? (
                 <span
                   className={cn(

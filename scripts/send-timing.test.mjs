@@ -1403,6 +1403,12 @@ test("LP-0469：工具栏与补全弹层 7 处无障碍 aria-label 与 modelButt
   // 5) metricsNode / claudeUsageBtn 初始 aria-label 常量与兜底
   assert.equal(footerMod.COMPOSER_METRICS_INITIAL_ARIA_LABEL, "会话 Token 统计", "必须提供「会话 Token 统计」初始无障碍名");
   assert.equal(footerMod.CLAUDE_USAGE_INITIAL_ARIA_LABEL, "查看 Claude 账号信息", "必须提供「查看 Claude 账号信息」初始无障碍名");
+
+  // 6) fix4 G1-A：输入 @ 展开文件补全菜单时不得因不稳定回调依赖触发 React #185 白屏
+  const keyHandlersSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/usePromptComposerKeyHandlers.ts"), "utf8");
+  const vtSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
+  assert.doesNotMatch(keyHandlersSrc, /\[activeAtQuerySegment,\s*activeAtQueryValue,\s*params\.onSearchWorkspaceFiles\]/);
+  assert.doesNotMatch(vtSrc, /\},\s*\[controller,\s*onAutoFollowChange\]\);/);
 });
 
 // 搬运旧用例 scripts/harness-ui-state/10-workspace-metrics-prosemirror.case.mjs:3963-3986 + 行内粘贴/上限提示 + 异步折叠回退守卫
@@ -2087,43 +2093,44 @@ test("LP-0531：focus/selectionchange 无需补空格恢复 / 与 @ 候选，且
   );
   assert.equal(/data-role="composer-attach-btn"[^>]*disabled=""/.test(partialEnabledHtml), false, "存在可用菜单项时 + 触发按钮不得置灰");
 
-  // 3) LP-0531 第二轮回归：走生产路径 buildComposerAddMenuBaseProps，即使上游传入 onSetScheduledAt 与 canUseGoalAndSchedule，也不得残留「定时发送」
+  // 3) LP-0531 Wave 2 恢复：走生产路径 buildComposerAddMenuBaseProps，按 supportsScheduled 精确控制「定时发送」显隐与首位排序
   const controlsMod = await loadComposerSsrModule("/src/workspace/conversation/PromptComposerControls.tsx");
-  const prodBaseProps = controlsMod.buildComposerAddMenuBaseProps(
-    {
-      props: {
-        backend: "codex",
-        capabilities: {
-          canUseGoalAndSchedule: true,
-          canManageAttachments: true,
-          canSwitchModel: true,
-          canSwitchReasoningEffort: true,
-          canSwitchPermissionMode: true,
-          canUseSkills: true,
-          canSend: true,
-          readOnly: false,
-        },
-        onSetScheduledAt() {},
-        onTriggerCompaction() {},
-        onToggleGoalMode() {},
-        onAddAttachments() {},
+  const makeBaseToolbar = supportsScheduled => ({
+    props: {
+      backend: "codex",
+      capabilities: {
+        canUseGoalAndSchedule: true,
+        canManageAttachments: true,
+        canSwitchModel: true,
+        canSwitchReasoningEffort: true,
+        canSwitchPermissionMode: true,
+        canUseSkills: true,
+        canSend: true,
+        readOnly: false,
       },
-      isDisabled: false,
-      selectedThreadId: "lpv-t531",
-      threadMeta: null,
-      goalSupported: true,
-      localFilesSupported: true,
-      imagesDisabled: false,
-      onOpenScheduleDialog() {},
-      onTriggerAttach() {},
+      supportsScheduled,
+      onSetScheduledAt() {},
+      onTriggerCompaction() {},
+      onToggleGoalMode() {},
+      onAddAttachments() {},
     },
-    null,
-  );
-  const prodItems = menusMod.buildComposerAddMenuItems(prodBaseProps);
+    isDisabled: false,
+    selectedThreadId: "lpv-t531",
+    threadMeta: null,
+    goalSupported: true,
+    localFilesSupported: true,
+    imagesDisabled: false,
+    onOpenScheduleDialog() {},
+    onTriggerAttach() {},
+  });
+  const enabledItems = menusMod.buildComposerAddMenuItems(controlsMod.buildComposerAddMenuBaseProps(makeBaseToolbar(true), null));
+  assert.equal(enabledItems[0]?.id, "schedule", "LP-0531：服务端支持 scheduledMessages 时，生产「+」菜单首项必须为「定时发送」");
+  assert.equal(enabledItems[0]?.disabled, false);
+  const disabledCapItems = menusMod.buildComposerAddMenuItems(controlsMod.buildComposerAddMenuBaseProps(makeBaseToolbar(false), null));
   assert.equal(
-    prodItems.some(item => item.id === "schedule" || String(item.label).includes("定时发送")),
+    disabledCapItems.some(item => item.id === "schedule"),
     false,
-    "LP-0531：生产「+」菜单不得残留 W1 已删除的「定时发送」项",
+    "LP-0531：服务端未声明 scheduledMessages 时，生产「+」菜单必须隐藏「定时发送」",
   );
 });
 

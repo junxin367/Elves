@@ -2537,6 +2537,13 @@ test("[LP-0487] 手机端 <=760px mountMobileComposerScroll 8 类手势绑定、
   assert.equal(formEl.listenerCount("focusin"), 0);
   assert.equal(formEl.listenerCount("click"), 0);
   assert.equal(mediaQuery.listenerCount("change"), 0);
+
+  // 7) fix4 G1-D：MOBILE_COMPOSER_POPUP_SELECTOR 不得包含裸 [role="listbox"]，以免误命中常驻侧栏「最近会话列表」阻断手机端滚动折叠
+  assert.equal(
+    /(^|,\s*)\[role="listbox"\]/.test(mobileScrollMod.MOBILE_COMPOSER_POPUP_SELECTOR),
+    false,
+    'MOBILE_COMPOSER_POPUP_SELECTOR 不得包含裸 [role="listbox"]（会误命中常驻侧栏会话列表）',
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -3077,6 +3084,49 @@ test("[LP-0530] @ 工作区文件补全：变更 aria-label/无 hover title、�
   await Promise.resolve();
   assert.equal(snapshots.at(-1).phase, "error");
   assert.equal(snapshots.at(-1).errorMessage, "读取工作区文件失败");
+
+  // 3f) fix4 G1-A：supportsMentionSearch=false 遇纯 HTTP 500 兜底文案时仍展示能力降级提示
+  supportsMentionSearch = false;
+  ctrl.search({ threadId: "t-1" }, "http500");
+  timers.at(-1).fn();
+  calls.at(-1).reject(new Error("HTTP 500"));
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(snapshots.at(-1).phase, "error");
+  assert.equal(snapshots.at(-1).errorMessage, "当前服务暂不支持工作区 @ 文件检索，请更新服务");
+
+  // 4) fix4 G1-A：composerCatalogController.searchFileMentions 必须保留 changed/changeStatus，且输入 @ 不得因不稳定回调依赖触发 React #185
+  const catalogMod = await server.ssrLoadModule("/src/workspace/runtime/composerCatalogController.ts");
+  const mentionCatalog = catalogMod.createComposerCatalogController({
+    transport: {
+      requestJson: async () => ({
+        items: [{ path: "src/app.ts", name: "app.ts", kind: "file", changed: true, changeStatus: "M" }],
+      }),
+    },
+  });
+  const mentionRows = await mentionCatalog.searchFileMentions({ threadId: "t-1" }, "", { supportsMentionSearch: true });
+  assert.equal(mentionRows[0]?.changed, true, "normalizeMentionRow 必须保留 changed 字段");
+  assert.equal(mentionRows[0]?.changeStatus, "M", "normalizeMentionRow 必须保留 changeStatus 字段");
+  mentionCatalog.dispose();
+
+  const keyHandlersSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/usePromptComposerKeyHandlers.ts"), "utf8");
+  assert.doesNotMatch(
+    keyHandlersSrc,
+    /\[activeAtQuerySegment,\s*activeAtQueryValue,\s*params\.onSearchWorkspaceFiles\]/,
+    "usePromptComposerKeyHandlers 不得将 params.onSearchWorkspaceFiles 放入 @ 搜索 useEffect 依赖数组（防 React #185）",
+  );
+  const vtSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
+  assert.doesNotMatch(
+    vtSrc,
+    /\},\s*\[controller,\s*onAutoFollowChange\]\);/,
+    "VirtualizedTranscript 订阅 useLayoutEffect 不得将 onAutoFollowChange 放入依赖数组（防 React #185）",
+  );
+  const promptComposerSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/PromptComposer.tsx"), "utf8");
+  assert.match(
+    promptComposerSrc,
+    /usePromptComposerHandlers\(\{[\s\S]*?isPromptDisabled,/,
+    "PromptComposer 须将 isPromptDisabled 透传给 usePromptComposerHandlers，保证硬离线时仍可触发 @ 显示离线错误态",
+  );
 });
 
 // LP-0627：旧用例搬自 ref/scripts/harness-ui-state/02-attachments-fast-usage.case.mjs:871,1048 & features/messages/message-edit.js:749-960

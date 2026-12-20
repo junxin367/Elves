@@ -622,9 +622,15 @@ export interface CreateFetchRuntimeTransportOptions extends RuntimeTransportCont
 /** 创建默认 fetch/双通道驱动（复用宿主 WS 快车道、并发去重、双通道竞速/故障切换、PWA 保活与诊断采样）的 RuntimeTransport 实例。 */
 export function createFetchRuntimeTransport(options: CreateFetchRuntimeTransportOptions = {}): RuntimeTransport {
   const baseUrl = (options.baseUrl ?? "").replace(/\/+$/, "");
-  // 按 6072e9be6 恢复（LP-0426）：旧位置 assets/harness/features/api.js:128-245
-  // 维护只读请求在途去重表，确保即使外层 scheduleRequest 包装未透传 dedupeKey，并发相同只读请求仍合并为单次底层传输。
-  const inFlightDedupe = new Map<string, Promise<unknown>>();
+  // 按 6072e9be6 恢复（LP-0426 / fix4 G1-E）：旧位置 assets/harness/features/api.js:128-245
+  // 维护带调用方引用计数的只读在途去重槽位：并发同键请求合并为单次底层传输，全部调用方都中止时立即中止底层 fetch signal。
+  interface InFlightDedupeSlot {
+    readonly promise: Promise<unknown>;
+    readonly controller: AbortController;
+    readonly callers: Set<symbol>;
+    settled: boolean;
+  }
+  const inFlightDedupe = new Map<string, InFlightDedupeSlot>();
   const beginPwaWork = options.beginPwaForegroundWork ?? ((opts?: { readonly priority?: RuntimeResourcePriority }) => defaultBeginPwaForegroundWork(opts));
   const reportDiagnostics = options.receiveDiagnosticRequest ?? defaultReceiveDiagnosticRequest;
 
@@ -644,8 +650,8 @@ export function createFetchRuntimeTransport(options: CreateFetchRuntimeTransport
     // 按 6072e9be6 恢复（LP-0426 / LP-0075）：旧位置 assets/harness/features/api.js:128-245
     // 有调度器时仍经 scheduleRequest 保留后台 P3 前台升格，同时在底层 run 入口始终按 dedupeKey 启用 inFlightDedupe，
     // 确保传入不实现去重的 scheduleRequest 包装或无调度器模式下并发相同只读请求均合并为单次底层传输并隔离副本。
-    const hasScheduler = typeof options.scheduleRequest === "function";
-    const useDedupe = Boolean(dedupeKey);
+    // 仅在非 keepalive 请求时启用调度器；pagehide 期间的 keepalive 租约撤销必须绕过 request-scheduler 的窗口卸载守卫。（fix4 G1-E：LP-0347）
+    const hasScheduler = typeof options.scheduleRequest === "function" && reqOpts.keepalive !== true;
     const callerSignal = reqOpts.signal;
 
     if (callerSignal?.aborted) {
@@ -655,14 +661,12 @@ export function createFetchRuntimeTransport(options: CreateFetchRuntimeTransport
     const timeoutMs = reqOpts.timeoutMs !== undefined ? reqOpts.timeoutMs : defaultTimeoutForPath(path, bodyBytes, reqOpts.body);
     const controller = timeoutMs > 0 ? new AbortController() : null;
     let timedOut = false;
-    const bindCallerAbort = !useDedupe;
+    // 每个调用方持有独立的 controller，始终绑定 callerSignal；并发去重由 request-scheduler 与 inFlightDedupe 按引用计数协同中止底层 fetch。（fix4 G1-E）
     const onCallerAbort = () => {
-      if (bindCallerAbort) controller?.abort(callerSignal?.reason);
+      controller?.abort(callerSignal?.reason);
     };
-    if (bindCallerAbort) {
-      if (callerSignal?.aborted) onCallerAbort();
-      else if (controller && callerSignal) callerSignal.addEventListener("abort", onCallerAbort, { once: true });
-    }
+    if (callerSignal?.aborted) onCallerAbort();
+    else if (controller && callerSignal) callerSignal.addEventListener("abort", onCallerAbort, { once: true });
     const timer =
       controller && timeoutMs > 0
         ? setTimeout(() => {
@@ -790,41 +794,70 @@ export function createFetchRuntimeTransport(options: CreateFetchRuntimeTransport
       }
     };
 
+    const attachSlotCaller = (slot: InFlightDedupeSlot, waitSignal: AbortSignal | undefined, cloneResult: boolean): Promise<T> => {
+      const callerToken = Symbol("dedupe-caller");
+      slot.callers.add(callerToken);
+      const releaseCaller = (reason?: unknown, aborted = false) => {
+        if (!slot.callers.delete(callerToken)) return;
+        if (aborted && slot.callers.size === 0 && !slot.settled) {
+          if (dedupeKey && inFlightDedupe.get(dedupeKey) === slot) {
+            inFlightDedupe.delete(dedupeKey);
+          }
+          slot.controller.abort(reason);
+        }
+      };
+      if (waitSignal?.aborted) {
+        releaseCaller(waitSignal.reason, true);
+        return Promise.reject(waitSignal.reason ?? new DOMException("Aborted", "AbortError"));
+      }
+      return new Promise<T>((resolve, reject) => {
+        const onAbort = () => {
+          releaseCaller(waitSignal?.reason, true);
+          reject(waitSignal?.reason ?? new DOMException("Aborted", "AbortError"));
+        };
+        waitSignal?.addEventListener("abort", onAbort, { once: true });
+        slot.promise.then(
+          val => {
+            waitSignal?.removeEventListener("abort", onAbort);
+            releaseCaller();
+            resolve((cloneResult ? cloneSharedReadPayload(val) : val) as T);
+          },
+          err => {
+            waitSignal?.removeEventListener("abort", onAbort);
+            releaseCaller();
+            reject(err);
+          },
+        );
+      });
+    };
+
     const runWithDedupe = (transportSignal: AbortSignal | undefined, acquireHttpSlot?: () => Promise<(() => void) | null>): Promise<T> => {
       if (!dedupeKey) return executeFetch(transportSignal, acquireHttpSlot);
-      const existing = inFlightDedupe.get(dedupeKey) as Promise<T> | undefined;
-      if (existing) {
-        const waitSignal = callerSignal ?? transportSignal;
-        if (waitSignal?.aborted) return Promise.reject(waitSignal.reason ?? new DOMException("Aborted", "AbortError"));
-        if (!waitSignal) return existing.then(val => cloneSharedReadPayload(val));
-        return new Promise<T>((resolve, reject) => {
-          const onAbort = () => reject(waitSignal.reason ?? new DOMException("Aborted", "AbortError"));
-          waitSignal.addEventListener("abort", onAbort, { once: true });
-          existing.then(
-            val => {
-              waitSignal.removeEventListener("abort", onAbort);
-              resolve(cloneSharedReadPayload(val));
-            },
-            err => {
-              waitSignal.removeEventListener("abort", onAbort);
-              reject(err);
-            },
-          );
-        });
+      const existing = inFlightDedupe.get(dedupeKey);
+      if (existing && !existing.settled) {
+        return attachSlotCaller(existing, transportSignal, true);
       }
-      let execPromise: Promise<T> | null = null;
-      execPromise = executeFetch(transportSignal, acquireHttpSlot).finally(() => {
-        if (execPromise && inFlightDedupe.get(dedupeKey) === execPromise) {
+      const sharedController = new AbortController();
+      let slot!: InFlightDedupeSlot;
+      const execPromise = executeFetch(sharedController.signal, acquireHttpSlot).finally(() => {
+        slot.settled = true;
+        if (inFlightDedupe.get(dedupeKey) === slot) {
           inFlightDedupe.delete(dedupeKey);
         }
       });
-      inFlightDedupe.set(dedupeKey, execPromise);
-      return execPromise;
+      slot = {
+        promise: execPromise,
+        controller: sharedController,
+        callers: new Set(),
+        settled: false,
+      };
+      inFlightDedupe.set(dedupeKey, slot);
+      return attachSlotCaller(slot, transportSignal, false);
     };
 
     return (async (): Promise<T> => {
       try {
-        const effectiveSignal = controller?.signal ?? (useDedupe ? undefined : callerSignal);
+        const effectiveSignal = controller?.signal ?? callerSignal;
         const result = hasScheduler
           ? await options.scheduleRequest!({
               path,
@@ -865,7 +898,7 @@ export function createFetchRuntimeTransport(options: CreateFetchRuntimeTransport
         throw normalizedForEpoch;
       } finally {
         if (timer !== null) clearTimeout(timer);
-        if (bindCallerAbort && controller && callerSignal) callerSignal.removeEventListener("abort", onCallerAbort);
+        if (controller && callerSignal) callerSignal.removeEventListener("abort", onCallerAbort);
         if (typeof releaseForeground === "function") releaseForeground();
       }
     })();

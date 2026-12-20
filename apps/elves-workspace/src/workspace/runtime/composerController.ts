@@ -16,6 +16,7 @@ import {
   resolveInstanceEnabledFlag,
 } from "../../../../../assets/harness/core/action-guards.js";
 import { appearance } from "../../../../../assets/harness/features/appearance/theme.js";
+import { formatScheduledTime } from "../../../../../assets/harness/format.js";
 import { isGoalSlashPrompt, reconcileInlineQuotesForPlainEdit } from "../../../../../assets/harness/features/quotes/model.js";
 import { permissionModeKnown } from "../../../../../assets/harness/permissions.js";
 import { recoveryStorageMessage } from "../../../../../assets/harness/recovery-store.js";
@@ -764,11 +765,12 @@ function createDefaultDraftBacking(): DefaultDraftBackingWithKeys {
         () => (st ? st.getItem(k) : (mem.get(k) ?? null)),
         () => mem.get(k) ?? null,
       ),
-    set: (k, v) =>
-      safe(
-        () => (st ? st.setItem(k, v) : void mem.set(k, v)),
-        () => void mem.set(k, v),
-      ),
+    set: (k, v) => {
+      // 保留真实存储异常（如磁盘满/隐私模式/失败恢复故障注入），使 saveFailedRecovery 能正常降级 sessionStorage
+      // 并在两层持久化均失败时抛给调用方维持 failed 态，绝不静默吞错写入内存 Map。（fix4 G1-E：LP-0037）
+      if (st) st.setItem(k, v);
+      else mem.set(k, v);
+    },
     remove: k =>
       safe(
         () => (st?.removeItem ? st.removeItem(k) : void mem.delete(k)),
@@ -2103,6 +2105,12 @@ class ComposerControllerRuntime {
       // 用户要求（OPT-017）：发送新消息确认受理/入队后解除手动未读保护并清除本地未读蓝点。（LP-0545 / LP-0048 按 6072e9be6 恢复）
       this.clearThreadUnreadOnSend(tid, ctx.scope);
     }
+    if (ctx.action === "createScheduledMessage") {
+      // 按 6072e9be6 恢复（LP-0542 C4-0420 / LP-0851）：定时发送创建成功后提示目标发送时间。
+      const sendAtMs = validScheduledAt(ctx.input.draft.scheduledAtMs);
+      const label = sendAtMs ? formatScheduledTime(sendAtMs) : "";
+      this.reportNotice(label ? `已设置定时发送 · ${label}` : "已设置定时发送", false);
+    }
     await this.emitReceiptEvent(tid, { kind: "post_settled", action: ctx.action, completed: true, queued: isQueued, result: res });
     const extra = {
       turnId: res?.turnId ?? null,
@@ -2381,14 +2389,17 @@ class ComposerControllerRuntime {
       if (!preSendGuard.allowed) return preSendNotify(preSendGuard);
     }
 
-    // UI-010 单源收口（LP-0059）：已选定时芯片提交前统一经 canScheduleMessage 校验未来时间窗口。
+    // UI-010 单源收口（LP-0059 / LP-0092 / LP-0541 C4-0413）：已选定时芯片提交前统一经 canScheduleMessage 校验实例启用、只读与未来 24 小时时间窗口。
     if (hasScheduledChip) {
+      const preInstanceEnabled = input.instanceEnabled !== false;
       const scheduleGuard = canScheduleMessage(
         buildComposerGuardSnapshot({
           connected: connectedNow,
           creating: input.creating,
           hasThread: !input.creating && Boolean(threadId),
           backend: input.backend,
+          instanceEnabled: preInstanceEnabled,
+          readOnly: !input.creating && threadId !== null && this.deps.transport.isReadOnly?.(threadId) === true,
           goalMode: false,
           scheduling: true,
           scheduledAtMs: rawScheduledAt,
@@ -3705,6 +3716,8 @@ class ComposerControllerRuntime {
           await this.recoverPendingDraftOrThrow(pending, receiptId, threadId, message);
         } catch (restoreError) {
           const errMsg = restoreError instanceof Error && restoreError.message ? restoreError.message : "输入恢复失败，原请求回执已保留，请勿重新发送。";
+          // 按 6072e9be6 恢复（LP-0037 C2-0603）：发送已明确失败后恢复草稿出错时，须立即将回执状态推进为 failed，避免 UI 残留送达未知横幅。
+          this.deps.receiptStore.getState().updatePendingState(ownerKey, clientMessageId, { state: "failed", error: errMsg });
           this.reportNotice(errMsg, true);
           this.schedulePendingRetry(ownerKey, receiptId, 5000, context);
           return { state: "failed", confirmed: false, message: errMsg };

@@ -1119,7 +1119,11 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
     );
   }, []);
 
+  const onAutoFollowChangeRef = useRef(onAutoFollowChange);
+  onAutoFollowChangeRef.current = onAutoFollowChange;
+
   // 订阅纯状态机变更（使用 useLayoutEffect 确保早于下方会话切回恢复钩子注册，防止首帧 restore 触发的 showJumpToBottom 更新被订阅前丢失）
+  // 仅依赖 controller，通过 ref 调用最新 onAutoFollowChange，避免父组件重渲染（如输入 @ 触发搜索状态变化）引起反复退订重订与 React #185。
   useLayoutEffect(() => {
     const syncState = (nextState: ScrollAnchorState) => {
       applyShrinkBufferCssVar(scrollContainerRef.current, nextState.shrinkBufferPx);
@@ -1130,13 +1134,13 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
       );
       if (prevAutoFollowRef.current !== nextState.autoFollow) {
         prevAutoFollowRef.current = nextState.autoFollow;
-        onAutoFollowChange?.(nextState.autoFollow);
+        onAutoFollowChangeRef.current?.(nextState.autoFollow);
       }
     };
     const unsubscribe = controller.subscribe(syncState);
     syncState(controller.getState());
     return unsubscribe;
-  }, [controller, onAutoFollowChange]);
+  }, [controller]);
 
   const { scopedItemKeys, virtualizer, handleMeasureVirtualRow } = useTranscriptVirtualizer({
     items,

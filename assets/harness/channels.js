@@ -331,7 +331,7 @@ export async function requestRemote(path, options, consume, measurements = chann
     const now = Date.now();
     const fallbackEligible = eligible.filter(route => !excludedByCaller.has(route.origin));
     candidates =
-      pathname === "/api/session" && options.method === "GET" && recoveryProbe === true
+      (pathname === "/api/session" && options.method === "GET" && recoveryProbe === true) || (pathname.startsWith("/api/receipts/") && options.method === "GET")
         ? fallbackEligible.filter(route => health(route).retryAfterUntil <= now)
         : orderedRoutes(fallbackEligible, measurements, { allowCooldownProbe: true });
   }

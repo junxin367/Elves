@@ -249,7 +249,10 @@ export function handleSessionProbeFailure(source: any, error: any, reason: strin
   if (!isTransportConnected()) return false;
   if (isNetworkOnline() && !connectionOfflinePending && source?.readyState === EventSource.OPEN) {
     if (reason !== "grace-expired") source.noteNetworkChange?.({ reason: "poll", online: true });
-    if (hasRecentStreamActivity(source)) {
+    // 回环地址下真实 HTTP 探活失败且浏览器已处于 navigator.onLine===false（断网仿真或底层网络全断）时，
+    // 不得用旧流活跃时间掩盖真实探活失败，宽限到期后必须切入离线禁用态。（fix4 G1-E：LP-0049 / LP-0176）
+    const browserExplicitlyOffline = globalThis.navigator?.onLine === false;
+    if (!(reason === "grace-expired" && browserExplicitlyOffline) && !(reason === "offline" && browserExplicitlyOffline) && hasRecentStreamActivity(source)) {
       if (connectionReconnecting && reason === "grace-expired") clearConnectionGrace();
       return false;
     }
@@ -258,7 +261,11 @@ export function handleSessionProbeFailure(source: any, error: any, reason: strin
     setConnection(false);
     return false;
   }
-  return beginConnectionGrace({ reason });
+  const graceMs =
+    reason === "offline" || (reason === "backend-change" && globalThis.navigator?.onLine === false)
+      ? CONNECTION_OFFLINE_GRACE_MS
+      : CONNECTION_FLUCTUATION_GRACE_MS;
+  return beginConnectionGrace({ reason, graceMs });
 }
 
 // HTTP 成功只更新会话；WS 仍在握手时，既不能提前结束宽限，也不能把已断开的通道恢复成在线。

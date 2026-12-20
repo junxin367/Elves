@@ -245,6 +245,7 @@ export interface InlineChipClickContext {
   readonly downX: number;
   readonly downY: number;
   readonly isDisabled: boolean;
+  readonly isPromptDisabled?: boolean;
   readonly connected: boolean;
   readonly inlineQuotes: readonly InlineQuoteChip[];
   readonly onOpenScheduleDialog: () => void;
@@ -254,13 +255,11 @@ export interface InlineChipClickContext {
   readonly onToggleQuotePreview: (quote: InlineQuoteChip, quoteChip: HTMLElement) => void;
 }
 
-/** 按 6072e9be6 恢复（LP-0188）：旧位置 assets/harness/features/composer/composer-editor-bindings.js:482-545。 */
+/** 按 6072e9be6 恢复（LP-0188 / LP-0472 C4-0204）：旧位置 assets/harness/features/composer/composer-editor-bindings.js:482-545。 */
 export function handleProseMirrorInlineChipClick(
   event: Pick<MouseEvent, "clientX" | "clientY" | "preventDefault"> & { readonly target: EventTarget | null },
   ctx: InlineChipClickContext,
 ): void {
-  // 禁用态编辑框不响应点击修改定时时间、打开 Skill 或打开工作区文件；硬离线但非业务只读时放行至下方定时标签分支提示离线原因。
-  if (ctx.isDisabled || ctx.host.getAttribute("aria-disabled") === "true") return;
   if (Math.hypot(event.clientX - ctx.downX, event.clientY - ctx.downY) > 6) return;
   const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
   if (sel && !sel.isCollapsed) return;
@@ -269,6 +268,11 @@ export function handleProseMirrorInlineChipClick(
 
   const scheduledChip = target.closest<HTMLElement>(".inline-scheduled");
   if (scheduledChip) {
+    // 按 6072e9be6 恢复（LP-0188 / LP-0472 C4-0204）：旧位置 assets/harness/features/composer/composer-editor-bindings.js:483-490；
+    // 禁用态/业务只读编辑框不响应点击修改定时时间且静默拦截（与 not-allowed 光标一致），非只读时硬离线才提示断线原因。
+    if (ctx.isPromptDisabled || ctx.isDisabled || ctx.host.getAttribute("aria-disabled") === "true") {
+      return;
+    }
     event.preventDefault();
     if (!ctx.connected) {
       ctx.onNotice("连接已中断，恢复连接后可修改定时发送", true);
@@ -277,6 +281,9 @@ export function handleProseMirrorInlineChipClick(
     ctx.onOpenScheduleDialog();
     return;
   }
+
+  // 禁用态编辑框不响应点击打开 Skill 或打开工作区文件。
+  if (ctx.isDisabled || ctx.host.getAttribute("aria-disabled") === "true") return;
 
   const skillChip = target.closest<HTMLElement>('.inline-skill[data-skill-openable="true"]');
   if (skillChip) {

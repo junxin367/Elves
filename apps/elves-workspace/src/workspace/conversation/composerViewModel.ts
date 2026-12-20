@@ -281,8 +281,12 @@ export function deriveComposerSnapshot(input: DeriveComposerSnapshotInput): Deri
         : true;
   const resolvedCompactionBlockedState = (input.compactionBlockedState ?? "") || (input.compactionSendReason ? "compaction-unsupported" : "");
   const hasThread = input.hasThread ?? true;
-  // ARCH-003 / LP-0405 / LP-0061 / LP-0087：发送禁用态（blockedBy）统一交由 core/action-guards.js::resolveComposerBlockedState 单源裁决，
-  // 消除分散手写条件带来的 quotaLimited、editingMessage、images-unsupported、permissions-saving、fast-saving 与已有目标 /goal 阻断漂移。
+  const validScheduledAt =
+    typeof input.scheduledAtMs === "number" && Number.isFinite(input.scheduledAtMs) && input.scheduledAtMs > 0 ? input.scheduledAtMs : null;
+  const resolvedSupportsScheduled =
+    input.supportsScheduled !== undefined ? input.supportsScheduled === true : input.sessionCapabilities?.scheduledMessages === true;
+  // ARCH-003 / LP-0405 / LP-0061 / LP-0087 / Wave 2：发送禁用态（blockedBy）统一交由 core/action-guards.js::resolveComposerBlockedState 单源裁决，
+  // 消除分散手写条件带来的 quotaLimited、editingMessage、images-unsupported、permissions-saving、fast-saving、定时发送与已有目标 /goal 阻断漂移。
   const blockedGuardSnapshot = buildComposerGuardSnapshot({
     thread,
     threadId: threadId || null,
@@ -302,8 +306,8 @@ export function deriveComposerSnapshot(input: DeriveComposerSnapshotInput): Deri
     pendingReceipt: Boolean(input.hasPendingReceipt),
     quotaLimited: Boolean(effectiveQuotaLimited),
     goalMode: false,
-    scheduling: false,
-    scheduledAtMs: null,
+    scheduling: validScheduledAt !== null,
+    scheduledAtMs: validScheduledAt,
     editingMessage: Boolean(editingMessage),
     editingQueued: Boolean(editingQueued),
     editingQueuedLoading: isEditingQueuedLoading,
@@ -311,7 +315,7 @@ export function deriveComposerSnapshot(input: DeriveComposerSnapshotInput): Deri
     hasQuoteGoalConflict: Boolean(quoteConflictReason),
     claudeModelsReady: Boolean(input.claudeModelsReady ?? true),
     supportsQueue: resolvedSupportsQueue,
-    supportsScheduled: false,
+    supportsScheduled: resolvedSupportsScheduled || validScheduledAt !== null,
     supportsSendMode: Boolean(input.sessionSendModeSupported),
     attachmentsLoading: Boolean(input.attachmentsLoading),
     permissionsSaving: Boolean(input.permissionsSaving),
@@ -333,7 +337,7 @@ export function deriveComposerSnapshot(input: DeriveComposerSnapshotInput): Deri
   // 用户拍板（OPT-003 + OPT-010，2026-12-08）：执行中可引导态将发送按钮图标切换为 steer 以便一眼区分「引导 vs 排队」，
   // 桌面可发送态的 Tooltip 同步拼接当前发送快捷键，手机/触屏与停止态保持无快捷键精简文案；受限态静默自动降级为排队。（LP-0481 按 6072e9be6 恢复）
   const effectiveSendMode =
-    !creating && !resolvedGoalMode && !editing && !input.queueOnly
+    !creating && !resolvedGoalMode && !validScheduledAt && !editing && !input.queueOnly
       ? resolveEffectiveSessionSendMode({
           preference: input.sendMode ?? "queue",
           backend,
@@ -527,6 +531,7 @@ export function buildPromptComposerRuntimeView(
           sending,
           editingQueued: props.editingQueued === true,
           goalMode,
+          scheduledAtMs: props.scheduledAtMs ?? null,
           active: confirmedRunning === true,
           compacting: compactingActive,
           hasSendableInput: runtime.hasSubmittableContent === true,
@@ -563,6 +568,11 @@ export function buildPromptComposerRuntimeView(
     thread: threadMetaRec,
     sessionCapabilities: sessionCaps,
   });
+  const validPropScheduledAt =
+    typeof props.scheduledAtMs === "number" && Number.isFinite(props.scheduledAtMs) && props.scheduledAtMs > 0 ? props.scheduledAtMs : null;
+  const resolvedPropSupportsScheduled =
+    !(props.isSidePane === true && !capabilities.canUseGoalAndSchedule) &&
+    (props.supportsScheduled !== undefined ? props.supportsScheduled === true : sessionCaps?.scheduledMessages === true);
   const runtimeGuardSnapshot = buildComposerGuardSnapshot({
     thread: threadMetaRec,
     threadId: props.creating ? null : runtime.selectedThreadId,
@@ -582,8 +592,8 @@ export function buildPromptComposerRuntimeView(
     pendingReceipt: hasPendingReceipt,
     quotaLimited: isQuotaLimited,
     goalMode,
-    scheduling: false,
-    scheduledAtMs: null,
+    scheduling: validPropScheduledAt !== null,
+    scheduledAtMs: validPropScheduledAt,
     editingMessage: extendedProps.editingMessage === true,
     editingQueued: props.editingQueued === true,
     editingQueuedLoading: resolvedEditingQueuedLoading,
@@ -592,6 +602,7 @@ export function buildPromptComposerRuntimeView(
     isSideThread: props.isSidePane === true,
     isTemporarySideThread: props.isSidePane === true && !capabilities.canUseGoalAndSchedule,
     supportsGoal: goalSupported,
+    supportsScheduled: resolvedPropSupportsScheduled,
     supportsSendMode: props.canSteerOnSend === true || sessionCaps?.sessionSendMode === true,
     attachmentsLoading: extendedProps.attachmentsLoading === true,
     permissionsSaving: resolvedPermissionsSaving,
@@ -643,8 +654,11 @@ export function buildPromptComposerRuntimeView(
     receiptSending: extendedProps.receiptSending === true,
     queuedEditAction,
     hasPendingReceipt,
+    hasPendingRequests: props.hasPendingRequests === true,
+    scheduledAtMs: validPropScheduledAt,
+    supportsScheduled: resolvedPropSupportsScheduled,
     sendMode: props.canSteerOnSend ? "steer" : (props.sendMode ?? "queue"),
-    sessionSendModeSupported: props.canSteerOnSend === true || sessionCaps?.sessionSendMode === true,
+    sessionSendModeSupported: props.canSteerOnSend === true || props.hasPendingRequests === true || sessionCaps?.sessionSendMode === true,
     sendShortcut,
     touchOnly: detectTouchShortcutEnvironment(),
     claudeNativeQueue,

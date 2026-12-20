@@ -544,8 +544,8 @@ export function filterSlashAutocompleteItems(
   return { skills: rank("skill"), commands: rank("command") };
 }
 
-/** 过滤并排序 `@` 工作区文件候选项（优先文件名精确/前缀命中，再回退路径包含）。 */
-export function filterFileMentionCandidates(files: readonly WorkspaceFileCandidate[], rawQuery: string, limit = 40): WorkspaceFileCandidate[] {
+/** 过滤并排序 `@` 工作区文件候选项（优先文件名精确/前缀命中，再回退路径包含；对齐旧版 60 条上限）。 */
+export function filterFileMentionCandidates(files: readonly WorkspaceFileCandidate[], rawQuery: string, limit = 60): WorkspaceFileCandidate[] {
   const q = rawQuery.trim().toLowerCase();
   if (!q) return files.slice(0, limit);
   return files
@@ -620,12 +620,17 @@ export function buildSchedulePresets(): ReadonlyArray<{ readonly id: string; rea
 
 export interface ScheduledMessageItem {
   readonly id: string;
+  readonly threadId?: string;
   readonly prompt: string;
   readonly scheduledAtMs: number;
+  readonly sendAtMs?: number;
   readonly status?: "pending" | "running" | "error" | "unknown";
   readonly canEdit?: boolean;
+  readonly canCancel?: boolean;
   readonly editDisabledReason?: string;
   readonly errorMessage?: string;
+  readonly quoteCount?: number;
+  readonly updatedAtMs?: number;
 }
 
 export interface ActiveGoalSnapshot {

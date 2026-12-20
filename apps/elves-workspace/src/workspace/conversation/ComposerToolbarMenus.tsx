@@ -118,6 +118,7 @@ export function ComposerAddMenuButton(props: ComposerAddMenuButtonExtendedProps)
     instanceId = "",
     projectId = null,
     onCloseAutocompleteMenus,
+    onRefreshAntigravityCatalog,
     onOpenIntent,
   } = props;
   const [menuOpen, setMenuOpen] = useState(false);
@@ -133,10 +134,12 @@ export function ComposerAddMenuButton(props: ComposerAddMenuButtonExtendedProps)
       isSidePane,
       connected,
       readOnly: capabilities.readOnly,
+      hasSession: true,
       threadId,
       thread,
       instanceId,
       projectId,
+      onRefreshAntigravityCatalog,
     });
     onCloseAutocompleteMenus?.();
     onOpenIntent?.();

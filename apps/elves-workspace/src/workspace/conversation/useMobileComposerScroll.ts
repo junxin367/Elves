@@ -5,8 +5,9 @@
 import { canNestedVerticalScrollConsume } from "../../engines/virtual/scrollAnchor";
 import { taskPlanScrollHandled } from "./taskPlanScroll";
 
+// 仅拦截真正打开的浮层/弹框列表，排除常驻侧栏「最近会话列表」自带的裸 [role="listbox"]（fix4 G1-D：LP-0487 / LP-0523 / LP-0824）。
 export const MOBILE_COMPOSER_POPUP_SELECTOR =
-  '.composer-popover, .elves-menu-popup, [role="menu"], [role="listbox"], #model-settings, .model-settings, .ui-popup, [data-role="slash-menu"], [data-role="mention-menu"], [data-role="skill-menu"], dialog[open], .workspace.sidebar-open';
+  '.composer-popover, .elves-menu-popup, [role="menu"], [data-base-ui-portal] [role="listbox"], #model-settings, .model-settings, .ui-popup, [data-role="slash-menu"], [data-role="mention-menu"], [data-role="skill-menu"], dialog[open], .workspace.sidebar-open';
 
 export interface MobileComposerCollapseGuardInput {
   readonly hasThread: boolean;

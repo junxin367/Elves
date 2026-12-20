@@ -4460,11 +4460,13 @@ test("LP-0757：platform.js 三项原生桥接监听与 app.js 透传 openAndroi
     };
     const platformMod = await import(`../assets/harness/platform.js?lp0757=${Date.now()}`);
 
-    // 1) getAndroidAppInfo 并发复用同一桥接请求
-    const [infoA, infoB] = await Promise.all([platformMod.getAndroidAppInfo(), platformMod.getAndroidAppInfo()]);
+    // 1) getAndroidAppInfo 并发复用同一桥接请求，且跨原生 ESM 与 Vite 打包双模块副本共享单例状态（fix4 G1-F）
+    const platformModCopy = await import(`../assets/harness/platform.js?lp0757copy=${Date.now()}`);
+    const [infoA, infoB, infoC] = await Promise.all([platformMod.getAndroidAppInfo(), platformMod.getAndroidAppInfo(), platformModCopy.getAndroidAppInfo()]);
     assert.equal(infoA.browserVersion, 1);
     assert.equal(infoB.diagnosticsVersion, 1);
-    assert.equal(posted.filter(m => m.type === "app-info").length, 1, "并发调用 getAndroidAppInfo 须复用同一请求");
+    assert.equal(infoC.browserVersion, 1);
+    assert.equal(posted.filter(m => m.type === "app-info").length, 1, "并发及跨双模块副本调用 getAndroidAppInfo 须共享单例缓存，仅发 1 次 app-info");
 
     // 2) openAndroidBrowser 拒绝跨域/逃出路由/含 query 的 URL，放行同源 /api/workspace/view/ 并收到原生回执
     await assert.rejects(() => platformMod.openAndroidBrowser("http://evil.example/api/workspace/view/t/a.html"), /本地文件地址无效/);
@@ -4664,6 +4666,34 @@ test("LP-0263：[全站右键菜单提速 & @mention 能力降级] 打开方式�
     readerSource,
     /onItemImmediatePrefetch=\{openInPrefetch\.loadNow\}/,
     "WorkspaceReader 必须将 openInPrefetch.loadNow 作为 onItemImmediatePrefetch 透传",
+  );
+
+  // 4) fix4 G1-A：文件树右键「打开方式」loading 态有同工作区共享通用编辑器缓存时必须零闪现渲染通用编辑器，且 WorkspaceRootApp 透传 onPeekOpenInApps 与 signal/reuseInFlight
+  const menuMod = await loadLpSsrModule("/src/workspace/reader/ReaderFileContextMenu.tsx");
+  const loadingSharedItems = menuMod.buildReaderFileContextMenuItems({
+    target: { kind: "file", path: "b.ts" },
+    isDesktopClient: true,
+    isAndroidContainer: false,
+    hasNativePreviewBridge: true,
+    onOpenInApp: () => {},
+    openInAppsEntry: {
+      status: "loading",
+      targets: [{ target: "vscode", label: "VS Code", available: true }],
+    },
+    copyText: () => {},
+  });
+  const openInMenu = loadingSharedItems.find(it => it.id === "open-in-apps");
+  assert.deepEqual(
+    openInMenu?.submenu?.map(it => it.label),
+    ["VS Code"],
+    "loading 态已命中同工作区通用编辑器缓存时须零闪现展示通用编辑器而非「正在检测本地应用…」",
+  );
+  const rootSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(rootSrc, /onPeekOpenInApps/, "WorkspaceRootApp 必须向 WorkspaceReader 透传 onPeekOpenInApps 以共享文本编辑器缓存");
+  assert.match(
+    rootSrc,
+    /reader\.loadOpenInTargets\(readerIdentity,\s*target\.path,\s*\{[^}]*reuseInFlight:\s*true/,
+    "WorkspaceRootApp.handleLoadOpenInApps 必须透传 signal 与 reuseInFlight: true",
   );
 });
 

@@ -979,6 +979,16 @@ test("LP-0006：events.ts 与 eventsBridge.ts 接通 refreshSkillCatalog、apply
   assert.deepEqual(protoEditStages, [["t-proto", "sending"]]);
   assert.equal(connUpdates.length, 1);
   assert.equal(reconnectedRefreshes, 2);
+
+  // fix4 G1-C：生产链路 skills/changed 必须走 invalidateSkillCatalog() 并通过订阅驱动重拉，而非仅调 clearCaches()
+  const runtimeSrc = fs.readFileSync(path.resolve("apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"), "utf8");
+  assert.match(
+    runtimeSrc,
+    /onSkillsChanged:\s*\(\)\s*=>\s*\{[\s\S]*?invalidateSkillCatalog\(\)/,
+    "useWorkspaceRuntime.onSkillsChanged 必须调用 invalidateSkillCatalog()",
+  );
+  const auxSrc = fs.readFileSync(path.resolve("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts"), "utf8");
+  assert.match(auxSrc, /__invalidated__/, "useWorkspaceRootAux 必须订阅 __invalidated__ 失效通知并重拉 /api/read/skills");
 });
 
 test("LP-0007：registerHistoryHostHooks 生产全量登记，且编辑提交在途历史分页按 17-history-edit-handoff.case.mjs 护框与原位裁剪", async () => {
@@ -8713,6 +8723,16 @@ test("[LP-0722] 共享设置快照严格校验、Android 通知迁移与原生�
     /createSharedSettingsController\(\{[\s\S]*?\bonNotice\s*:/,
     "useWorkspaceRuntime 必须给 createSharedSettingsController 注入 onNotice",
   );
+  // fix4 G1-C：invalidateSkillCatalog() 必须通知 subscribeSkillCatalog 监听方触发重拉
+  const catalogMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerCatalogController.ts");
+  const cat = catalogMod.createComposerCatalogController({
+    transport: { getAuthScope: () => "s-722", getAuthEpoch: () => 1, randomId: () => "r-1", requestJson: async () => ({}) },
+  });
+  const events = [];
+  cat.subscribeSkillCatalog(ev => events.push(ev.scopeKey));
+  await cat.invalidateSkillCatalog();
+  assert.ok(events.includes("__invalidated__"), "invalidateSkillCatalog 必须广播 __invalidated__ 事件以驱动重拉 /api/read/skills");
+  cat.dispose();
 });
 
 test("[LP-0811] WorkspaceEventsBridge 与 SidebarController 接入统一 isDocumentHidden（同时判定 document.hidden 与 data-page-hidden=true）", async () => {

@@ -3605,6 +3605,11 @@ test("[LP-0532] ComposerAddMenuButton 打开前刷新 Antigravity 命令/Skill �
     /onCloseAutocompleteMenus=/,
     "PromptComposer 必须向 ComposerAddMenuButton 传入 onCloseAutocompleteMenus 以互斥关闭 Slash/@ 补全浮层",
   );
+  // fix4 G1-C：Tooltip.tsx 不得向 Base UI Trigger 传内联 ref 回调（防 React 19 #185），且生产链路须接通 onRefreshAntigravityCatalog 调用 composer.loadSkills
+  const tooltipSrc = await readFile(path.join(rootDir, "packages/elves-ui/src/primitives/Tooltip.tsx"), "utf8");
+  assert.equal(/ref=\{\(\s*node/.test(tooltipSrc), false, "Tooltip.tsx 禁止向 Base UI Trigger 传内联 ref 回调（会导致 React 19 triggerCount #185 循环）");
+  const rootSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(rootSrc, /onRefreshAntigravityCatalog/, "WorkspaceRootApp 必须透传 onRefreshAntigravityCatalog 触发真实 /api/read/skills 刷新");
 });
 
 // LP-0352：旧用例搬自 scripts/harness-ui-state/10-workspace-metrics-prosemirror.case.mjs:1999「缓存倒计时无总用量时隐藏，切换会话、隐藏页面及离线均清理旧计时器」

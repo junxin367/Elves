@@ -9,6 +9,7 @@
 import { copyText as copyTextToClipboard, dismissToast, showToast } from "@elves/ui";
 import { type Dispatch, type MutableRefObject, type SetStateAction, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { clearRemoteChannels } from "../../../../../assets/harness/channels.js";
+import { createScheduledMessageController } from "./scheduledMessageController";
 import { sharedEventsAvailable } from "../../../../../assets/harness/events-client.js";
 import { appearance as legacyAppearance } from "../../../../../assets/harness/features/appearance/theme.js";
 import { registerActions } from "../../protocol/core/actions";
@@ -50,6 +51,7 @@ import { readCache as protocolReadCache, recoveryStore as protocolRecoveryStore 
 import {
   coreStateStore,
   getBusy,
+  getNativeConnectionVersion,
   getPageLeaving,
   getStopping,
   session,
@@ -273,15 +275,17 @@ export interface WorkspaceVisibilityChangeDeps {
     readonly syncUnreadBadge: () => void;
   };
   readonly recovery: { readonly flush: () => void };
+  readonly scheduledMessages?: { readonly retireScheduledMessageRead: () => void };
 }
 
-// 按 6072e9be6 恢复（LP-0037 / LP-0034 / LP-0113）：旧位置 assets/harness/features/session/page-lifecycle.js:454-494 & lifecycle.js:491-515；
-// 页面 visibilitychange(hidden) 时统一中止侧栏、主面板与全部侧边面板的在途历史/显示读取，联动 abortAllPaneReads 与 notifySidePanesVisibilityChanged(false)，
+// 按 6072e9be6 恢复（LP-0037 / LP-0034 / LP-0113 / LP-0353）：旧位置 assets/harness/features/session/page-lifecycle.js:454-494 & lifecycle.js:491-515；
+// 页面 visibilitychange(hidden) 时统一中止侧栏、主面板、定时消息读取与全部侧边面板的在途历史/显示读取，联动 abortAllPaneReads 与 notifySidePanesVisibilityChanged(false)，
 // 回前台对称通知侧边面板恢复并冲刷在途恢复任务。
 export function handleWorkspaceVisibilityChange(hidden: boolean, deps: WorkspaceVisibilityChangeDeps): void {
   setPageVisible(!hidden);
   if (hidden) {
     deps.sidebar.retireForegroundReads("页面已进入后台");
+    deps.scheduledMessages?.retireScheduledMessageRead();
     deps.conversation.abortDisplayReads("页面已进入后台");
     abortAllConversationControllerReads("页面已进入后台");
     abortAllPaneReads("页面已进入后台");
@@ -1501,8 +1505,41 @@ function createRuntimeAssembly(
     }
   };
 
+  // 按 6072e9be6 恢复（LP-0217 / LP-0219 / LP-0220）：统一复用已激活的 elves-read-cache-v1 "skills" 分区作为 SkillCatalogStore，
+  // 并经 resolveThreadCwd / resolveProjectCwd 提前读取侧栏目录，保证同实例盘符大小写归一化目录在切会话首帧即命中共享缓存。
+  const boundReadCache = bindReadCache(hostDepsRef.current.readCache ?? protocolReadCache) as unknown as {
+    readonly activate?: (scope: string) => Promise<unknown>;
+    readonly get: (scope: string, kind: string, id: string) => Promise<unknown>;
+    readonly put?: (scope: string, kind: string, id: string, value: unknown, options?: { readonly maxAge?: number }) => Promise<unknown>;
+    readonly remove?: (scope: string, kind: string, id: string) => Promise<unknown>;
+  };
+  const skillStore = {
+    get: (owner: string, key: string) => boundReadCache.get(owner, "skills", key) as Promise<any>,
+    set: (owner: string, key: string, value: unknown) =>
+      typeof boundReadCache.put === "function"
+        ? boundReadCache.put(owner, "skills", key, value, { maxAge: 7 * 24 * 60 * 60 * 1000 }).then(() => undefined)
+        : Promise.resolve(),
+    delete: (owner: string, key: string) =>
+      typeof boundReadCache.remove === "function" ? boundReadCache.remove(owner, "skills", key).then(() => undefined) : Promise.resolve(),
+  };
+
   const bundle = createConversationRuntimeBundle({
     transport: conversationTransport,
+    composer: {
+      skillStore,
+      isOnline: () => isTransportConnected(),
+      resolveThreadCwd: (threadId: string) => {
+        const sb = getSession().sidebar;
+        const fromList = sb?.threads?.find(item => item.id === threadId)?.cwd;
+        if (typeof fromList === "string" && fromList.trim()) return fromList;
+        const fromProj = sb?.projects?.flatMap(p => p.threads ?? []).find(item => item.id === threadId)?.cwd;
+        return typeof fromProj === "string" && fromProj.trim() ? fromProj : undefined;
+      },
+      resolveProjectCwd: (projectId: string) => {
+        const proj = getSession().sidebar?.projects?.find(p => p.id === projectId);
+        return typeof proj?.cwd === "string" && proj.cwd.trim() ? proj.cwd : undefined;
+      },
+    },
     conversation: {
       paneId: "main-pane",
       paneKind: "main",
@@ -1533,12 +1570,7 @@ function createRuntimeAssembly(
       onForceSelectThread: threadId => swallow(late.bundle?.conversation.selectAndLoadThread(threadId, { replaceHistory: true })),
       onWakeEditReceipt: () => swallow(late.bundle?.recoverReceipts()),
       // 按 6072e9be6 恢复（LP-0354 / LP-0068）：注入并统一绑定真实 IndexedDB readCache 与 SSE 退避状态。
-      readCache: bindReadCache(hostDepsRef.current.readCache ?? protocolReadCache) as unknown as {
-        readonly activate?: (scope: string) => Promise<unknown>;
-        readonly get: (scope: string, kind: string, id: string) => Promise<unknown>;
-        readonly put?: (scope: string, kind: string, id: string, value: unknown, options?: { readonly maxAge?: number }) => Promise<unknown>;
-        readonly remove?: (scope: string, kind: string, id: string) => Promise<unknown>;
-      },
+      readCache: boundReadCache,
       getStreamState: () => ({
         connected: isTransportConnected(),
         readyState: typeof stream?.readyState === "number" ? stream.readyState : null,
@@ -1985,9 +2017,14 @@ function createRuntimeAssembly(
     },
     onReaderEvent: reader.handleReaderEvent,
     onWorkspaceChanged: reader.handleWorkspaceChanged,
-    // 按 6072e9be6 恢复（LP-0006）：服务端推送 skills/changed 时清空并刷新 Skill 补全目录。
+    // 按 6072e9be6 恢复（LP-0006）：服务端推送 skills/changed 时失效并通知重拉 Skill 补全目录，不误清模型缓存。
     onSkillsChanged: () => {
-      bundle.composer.clearCaches();
+      swallow(bundle.composer.catalog.invalidateSkillCatalog());
+    },
+    // 按 6072e9be6 恢复（Wave 2：LP-0566 / LP-0851）：服务端推送 remote/scheduledMessagesChanged 时刷新当前会话定时消息列表。
+    onScheduledMessagesChanged: threadId => {
+      const targetId = threadId || getSession().selectedThreadId;
+      if (targetId) swallow(scheduledMessages.reloadScheduledMessages(targetId));
     },
     onSettingsChanged: params => {
       late.sharedSettings?.handleSettingsEvent(params);
@@ -2598,6 +2635,49 @@ function createRuntimeAssembly(
     },
   });
 
+  const scheduledMessages = createScheduledMessageController({
+    callJson: (apiPath, body, opts) =>
+      conversationTransport.requestJson(apiPath, body, {
+        ...(opts?.signal ? { signal: opts.signal } : {}),
+        ...(opts?.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : {}),
+        ...(opts?.resourcePriority ? { resourcePriority: opts.resourcePriority } : {}),
+      }),
+    randomId: conversationTransport.randomId,
+    isConnected: () => isTransportConnected() && getSession().connected !== false,
+    isHidden: () => isWorkspaceDocumentHidden(),
+    isPageLeaving: () => Boolean(getPageLeaving()),
+    isSupported: () => caps().scheduledMessages === true,
+    isWithdrawalSupported: () => caps().scheduledMessageWithdrawal === true,
+    // 按 6072e9be6 恢复（LP-0866 C5-0030）：前端同步读取服务端声明的 scheduledMessageEditing 能力位。
+    isEditingSupported: () => caps().scheduledMessageEditing === true,
+    isReadOnly: tid => bundle.auth.getState().readOnly === true || getSession().readOnly === true || (tid ? threadReadOnly(tid) : false),
+    isBusyOrLocked: () => {
+      const mainOwner = workspaceStores.receipt.getState().owners.main;
+      return Boolean(mainOwner?.pending && mainOwner.pending.state !== "failed");
+    },
+    getSelectedThreadId: () => getSession().selectedThreadId,
+    getScopeKey: () =>
+      JSON.stringify([
+        bundle.auth.getState().authScope || bundle.auth.getState().deviceId || "",
+        getNativeConnectionVersion(),
+        getSession().selectedThreadId ?? null,
+        Number(readMainSessionState().selectionVersion ?? 0),
+      ]),
+    getThreadRevision: tid => {
+      const raw = (workspaceStores.threadLive.getState().byThreadId[tid]?.thread as { readonly scheduledMessageRevision?: unknown } | undefined)
+        ?.scheduledMessageRevision;
+      return typeof raw === "number" && Number.isSafeInteger(raw) ? raw : -1;
+    },
+    onNotice: showNotice,
+    onSummaryUpdated: (tid, summary, revision) => {
+      workspaceStores.threadLive.getState().ingestThreadMeta(tid, {
+        scheduledMessageSummary: summary,
+        scheduledMessageRevision: revision,
+        updatedAt: Date.now(),
+      });
+    },
+  });
+
   const connectionLifecycle = {
     probeConnectionRecovery,
     refreshConnectionFromIndicator,
@@ -2616,6 +2696,7 @@ function createRuntimeAssembly(
     transport,
     ...bundle,
     sidebar,
+    scheduledMessages,
     reader,
     sharedSettings,
     instanceCatalog,
@@ -2707,6 +2788,7 @@ function useWorkspaceRuntimeSubscriptions(
           conversation: controllers.conversation,
           sidebar: controllers.sidebar,
           recovery: controllers.recovery,
+          scheduledMessages: controllers.scheduledMessages,
         });
       },
     });

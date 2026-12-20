@@ -6124,6 +6124,46 @@ test("[LP-0037] 侧栏并发读合并与置顶补读、后台刷新退役放行�
   assert.match(runtimeSrc, /retireForegroundReads/, "useWorkspaceRuntime.ts 退后台可见性回调必须调用 sidebar.retireForegroundReads");
   assert.match(runtimeSrc, /abortDisplayReads/, "useWorkspaceRuntime.ts 退后台可见性回调必须调用 conversation.abortDisplayReads");
 
+  // 6) fix4 G1-E：runtimeTransport 去重请求须按调用方引用计数透传 callerAbort 至底层 fetch signal，且单调用方 abort 立即中止底层请求；多调用方仅在全部 abort 后才中止底层请求
+  const transportMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/runtimeTransport.ts");
+  const capturedSignals = [];
+  const transport = transportMod.createFetchRuntimeTransport({
+    fetchImpl: (_url, init = {}) => {
+      capturedSignals.push(init.signal);
+      return new Promise((_resolve, reject) => {
+        init.signal?.addEventListener("abort", () => reject(init.signal.reason ?? new DOMException("Aborted", "AbortError")), { once: true });
+      });
+    },
+  });
+  const ac1 = new AbortController();
+  const req1 = transport.request("/api/read/sidebar", { body: { fresh: false }, signal: ac1.signal });
+  await Promise.resolve();
+  assert.equal(capturedSignals.length, 1);
+  ac1.abort("页面退入后台");
+  await assert.rejects(() => req1);
+  assert.equal(capturedSignals[0]?.aborted, true, "单调用方去重 /api/read/* 中止时必须中止底层 fetch signal");
+
+  const acA = new AbortController();
+  const acB = new AbortController();
+  const reqA = transport.request("/api/read/history", { body: { threadId: "t-dedupe" }, signal: acA.signal });
+  const reqB = transport.request("/api/read/history", { body: { threadId: "t-dedupe" }, signal: acB.signal });
+  await Promise.resolve();
+  assert.equal(capturedSignals.length, 2, "同键并发只读请求仍应合并为单次底层 fetch");
+  acA.abort("caller-a");
+  await assert.rejects(() => reqA);
+  assert.equal(capturedSignals[1]?.aborted, false, "尚有其他活跃调用方时不得中止共享底层 fetch");
+  acB.abort("caller-b");
+  await assert.rejects(() => reqB);
+  assert.equal(capturedSignals[1]?.aborted, true, "全部调用方都已中止后必须立即中止共享底层 fetch");
+
+  // 7) fix4 G1-E：composerController 收到明确 failed 回执但恢复草稿抛错时，须先将 receiptStore 中 pending.state 更新为 failed（防止 UI 残留送达未知横幅）
+  const composerCtrlSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime/composerController.ts"), "utf8");
+  assert.match(
+    composerCtrlSrc,
+    /catch\s*\(restoreError\)\s*\{[\s\S]*?updatePendingState\(ownerKey,\s*clientMessageId,\s*\{\s*state:\s*"failed"/,
+    "明确失败回执恢复草稿抛错时必须将 receiptStore pending.state 更新为 failed，避免 UI 残留送达未知横幅",
+  );
+
   convCtrl.dispose();
   sidebarCtrl.dispose();
   sidebarStore.getState().dispose();
@@ -7368,6 +7408,33 @@ test("[LP-0176] 侧栏视图与最近置顶分组只读离线保护及失败回�
     err => err?.pendingFeedback === true && err?.operationState === "unknown",
   );
   assert.equal(receiptStore.getState().owners.main?.pending?.state, "unknown", "断线/未知失败必须保留 unknown 原回执阻止后续误发");
+
+  // 4) fix4 G1-E：保留本机回环 window.offline 防断网保护（与 network-probe.test.mjs:916 一致），同时确认非回环断网进入 4500ms 宽限、
+  // 且 connection.ts 在 grace-expired 遇到真实探活失败+浏览器离线时置 setConnection(false)
+  const lifecycleSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/protocol/session/page-lifecycle.ts"), "utf8");
+  assert.match(
+    lifecycleSrc,
+    /bindLifecycleListener\(window,\s*"offline",\s*\(\)\s*=>\s*\{\s*\n\s*if\s*\(usesLoopbackTransport\(\)\)\s*return;/,
+    "page-lifecycle.ts 在 loopback 下收到 window.offline 时须保持本机回环在线保护，避免断 Wi-Fi 锁死本地客户端",
+  );
+  assert.match(
+    lifecycleSrc,
+    /beginOfflineConnectionGrace\(\{\s*explicit:\s*false\s*\}\)/,
+    "page-lifecycle.ts 在非回环下收到 window.offline 时须进入 4500ms 软重连宽限期",
+  );
+  const connSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/protocol/session/connection.ts"), "utf8");
+  assert.match(
+    connSrc,
+    /reason\s*===\s*"grace-expired"[\s\S]*?navigator\?\.onLine\s*===\s*false/,
+    "connection.ts handleSessionProbeFailure 在 grace-expired 且真实探活失败并伴随 navigator.onLine===false 时须切入离线而非被 hasRecentStreamActivity 拦截",
+  );
+  // 5) fix4 G1-E（LP-0037）：503 后用户主动点击「查回执」(GET /api/receipts/*) 须允许突破冷却探测同源路由，且默认草稿存储透传写入失败
+  const channelsSrc = readFileSync(path.join(REPO_ROOT, "assets/harness/channels.js"), "utf8");
+  assert.match(
+    channelsSrc,
+    /pathname\.startsWith\("\/api\/receipts\/"\)\s*&&\s*options\.method\s*===\s*"GET"/,
+    "channels.js 在 503 冷却后须放行 GET /api/receipts/* 探测同源路由，避免点击查回执被锁死",
+  );
 });
 
 // 搬自 06-sidebar-prompt-queue-receipts.case.mjs:2136（LP-0197：最近会话优先事项分组右键菜单「移出分组」）

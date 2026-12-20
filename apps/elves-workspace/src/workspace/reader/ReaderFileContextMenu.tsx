@@ -54,10 +54,12 @@ export function buildOpenInTargetCacheKey(target: ReaderFileContextTarget): stri
 export function useOpenInAppsPrefetch({
   enabled,
   onLoadOpenInApps,
+  onPeekOpenInApps,
   authEpoch,
 }: {
   readonly enabled: boolean;
   readonly onLoadOpenInApps?: (target: ReaderFileContextTarget, signal: AbortSignal) => Promise<ReadonlyArray<OpenInAppTarget>>;
+  readonly onPeekOpenInApps?: (target: ReaderFileContextTarget) => ReadonlyArray<OpenInAppTarget> | null;
   readonly authEpoch?: number;
 }) {
   const [cache, setCache] = useState<Readonly<Record<string, OpenInAppsCacheEntry>>>({});
@@ -101,9 +103,10 @@ export function useOpenInAppsPrefetch({
 
       const controller = new AbortController();
       inFlightRef.current.set(key, controller);
+      const peekedTargets = onPeekOpenInApps?.(target);
       setCache(prev => ({
         ...prev,
-        [key]: { status: "loading", targets: prev[key]?.targets ?? [] },
+        [key]: { status: "loading", targets: prev[key]?.targets?.length ? prev[key].targets : (peekedTargets ?? []) },
       }));
 
       void Promise.resolve(onLoadOpenInApps(target, controller.signal))
@@ -131,7 +134,7 @@ export function useOpenInAppsPrefetch({
           }
         });
     },
-    [enabled, onLoadOpenInApps],
+    [enabled, onLoadOpenInApps, onPeekOpenInApps],
   );
 
   const scheduleHoverPrefetch = useCallback(
@@ -156,9 +159,15 @@ export function useOpenInAppsPrefetch({
   const getEntry = useCallback(
     (target: ReaderFileContextTarget | null): OpenInAppsCacheEntry | null => {
       if (!target) return null;
-      return cache[buildOpenInTargetCacheKey(target)] ?? null;
+      const hit = cache[buildOpenInTargetCacheKey(target)];
+      if (hit) return hit;
+      const peeked = onPeekOpenInApps?.(target);
+      if (peeked && peeked.length > 0) {
+        return { status: "loading", targets: peeked };
+      }
+      return null;
     },
-    [cache],
+    [cache, onPeekOpenInApps],
   );
 
   return {
@@ -287,7 +296,13 @@ export function buildReaderFileContextMenuItems({
 
   let openInSubmenuItems: ContextMenuItem[] | null = null;
   if (!isDir && allowDesktopHostActions && onOpenInApp) {
-    const resolvedTargets = openInAppsEntry?.status === "ready" ? openInAppsEntry.targets : (openInApps ?? []);
+    // 按 6072e9be6 恢复（LP-0263）：loading 态命中同工作区通用编辑器共享缓存（排除 defaultApp）时直接零闪现展示通用编辑器，后台返回后再补齐完整目标。
+    const resolvedTargets =
+      openInAppsEntry?.status === "ready"
+        ? openInAppsEntry.targets
+        : openInAppsEntry?.status === "loading" && openInAppsEntry.targets.length > 0
+          ? openInAppsEntry.targets
+          : (openInApps ?? []);
     if (openInAppsEntry?.status === "loading" && resolvedTargets.length === 0) {
       openInSubmenuItems = [{ id: "open-in-loading", label: "正在检测本地应用…", disabled: true }];
     } else if (openInAppsEntry?.status === "error" && resolvedTargets.length === 0) {

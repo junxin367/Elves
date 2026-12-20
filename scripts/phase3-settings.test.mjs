@@ -5034,6 +5034,9 @@ test("LP-0217：冷启动命中新鲜 Skill 磁盘缓存通知已打开菜单，
     autocompleteMod.shouldAcceptAsyncSkillError({ startOwner: "a", currentOwner: "a", startEpoch: 1, currentEpoch: 1, catalogUsableNow: true }),
     false,
   );
+  // fix4 G1-C：useWorkspaceRuntime 必须向 createConversationRuntimeBundle 注入持久化 skillStore
+  const runtimeSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"), "utf8");
+  assert.match(runtimeSrc, /composer:\s*\{[\s\S]*?\bskillStore\b/, "useWorkspaceRuntime 必须向 composer 注入真实 skillStore 以持久化 Skill 目录至 IDB");
 });
 
 // 搬自 19-scroll-install-focus-catalog.case.mjs:4569,4644,4672,4719,4742,4793,4816,4916,4927,4976
@@ -5124,6 +5127,10 @@ test("LP-0219：Skill 持久化缓存 SWR、盘符归一化、projectless 别名
     commandCount: 3,
   });
   assert.equal(warmWithSkills.showColdLoading, false, "已有 Skill 缓存时静默更新不得显示加载占位");
+  // fix4 G1-C：composerCatalogController 的 skillStore owner 须优先读取 transport.getAuthScope() 并支持 resolveThreadCwd 回退侧栏目录
+  const catalogSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime/composerCatalogController.ts"), "utf8");
+  assert.match(catalogSrc, /getAuthScope/, "composerCatalogController.authOwnerKey 须优先读取 transport.getAuthScope() 对齐 readCache 授权域");
+  assert.match(catalogSrc, /resolveThreadCwd/, "composerCatalogController 须支持 resolveThreadCwd 以在切会话首帧命中盘符归一化缓存");
 });
 
 // 搬自 19-scroll-install-focus-catalog.case.mjs:5019,5033,5081,5131,5190,5251,5270,5326,5373,5402,5457
@@ -5226,6 +5233,26 @@ test("LP-0220：前景提权、纯 Claude 失效代次落盘、慢盘防覆写�
   await controller.loadSkills({ backend: "antigravity", instanceId: "agy:1", projectId: "p-agy", cwd: "/repo/agy" });
   await settleMacro();
   assert.equal(netCalls.length, countAfterProbe, "旧服务端缺 fork 时标记 forkProbed=true 后不得反复强刷");
+
+  // fix4 G1-C：/api/read/skills 失败记录退避时同步落盘退避元数据到 skillStore
+  const failStore = createMemorySkillStore();
+  const failCtrl = catalogCtrlMod.createComposerCatalogController({
+    transport: {
+      getAuthScope: () => "scope-fail-220",
+      getAuthEpoch: () => 1,
+      randomId: () => "r-fail",
+      requestJson: async () => {
+        throw new Error("模拟 500");
+      },
+    },
+    skillStore: failStore,
+    now: () => nowBox.value,
+    isOnline: () => true,
+  });
+  await assert.rejects(() => failCtrl.loadSkills({ backend: "codex", threadId: "t-fail", cwd: "E:\\repo", interactive: true }));
+  const backoffKeys = [...failStore.data.keys()].filter(k => k.includes("__meta__:backoff:"));
+  assert.ok(backoffKeys.length > 0, "Skill 拉取失败记录退避时须向 skillStore 持久化退避元数据");
+  failCtrl.dispose();
 });
 
 // 搬自 20-theme-session-isolation-mobile.case.mjs:938-949

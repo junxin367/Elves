@@ -132,11 +132,19 @@ export function resolveDockStageActionGuards(input: {
   readonly sideExpiredMode?: boolean | string | null;
   readonly pendingReceipts?: readonly { readonly kind?: string }[];
   readonly goalMode?: boolean;
+  readonly scheduledAtMs?: number | null;
+  readonly supportsScheduled?: boolean;
   readonly hasDraft?: boolean;
   readonly queuedCount?: number;
 }) {
   const isSidePane = input.pane.paneKind === "side";
+  const isTemporarySideThread = isSidePane && !input.pane.capabilities.canUseGoalAndSchedule;
   const hasRealPending = (input.pendingReceipts ?? []).some(item => item.kind !== "failed_recovery" && item.kind !== "instance_disabled");
+  const validScheduledAt =
+    typeof input.scheduledAtMs === "number" && Number.isFinite(input.scheduledAtMs) && input.scheduledAtMs > 0 ? input.scheduledAtMs : null;
+  const effectiveSupportsScheduled =
+    !isTemporarySideThread &&
+    (input.supportsScheduled !== undefined ? input.supportsScheduled === true : input.pane.capabilities.canUseGoalAndSchedule && !isSidePane);
   const snapshot = buildComposerGuardSnapshot({
     threadId: input.creating ? null : input.pane.threadId,
     connected: input.connected !== false,
@@ -156,16 +164,17 @@ export function resolveDockStageActionGuards(input: {
     hasQueuedMessages: (input.queuedCount ?? 0) > 0,
     queuedCount: input.queuedCount ?? 0,
     goalMode: input.goalMode === true,
-    scheduling: false,
-    scheduledAtMs: null,
+    scheduling: validScheduledAt !== null,
+    scheduledAtMs: validScheduledAt,
     editingMessage: input.editingMessage === true,
     editingQueued: input.editingQueued === true,
     editingQueuedLoading: input.queuedEditState === "starting",
     isSideThread: isSidePane,
-    isTemporarySideThread: isSidePane && !input.pane.capabilities.canUseGoalAndSchedule,
+    isTemporarySideThread,
     // 按 6072e9be6 恢复（LP-0085 C2-0035）：旧位置 scripts/conversation-pane-dom.test.mjs:618-659；仅对临时侧边屏蔽目标模式，持久侧边放行。
-    supportsGoal: !(isSidePane && !input.pane.capabilities.canUseGoalAndSchedule) && input.pane.capabilities.canUseGoalAndSchedule,
-    supportsScheduled: false,
+    supportsGoal: !isTemporarySideThread && input.pane.capabilities.canUseGoalAndSchedule,
+    // 按 6072e9be6 恢复（Wave 2：LP-0103 / LP-0123 / LP-0126 / LP-0478 / LP-0531）：聊天定时发送按服务端真实能力门控，不再硬编码关闭。
+    supportsScheduled: effectiveSupportsScheduled,
     hasDraft: input.hasDraft !== false,
     permissionsSaving: input.permissionsSaving === true,
     fastSaving: input.fastSaving === true,
@@ -382,10 +391,13 @@ function buildDockPromptComposerBaseProps(params: {
     workspaceFiles: props.workspaceFiles,
     loadingWorkspaceFiles: props.loadingWorkspaceFiles,
     onSearchWorkspaceFiles: props.onSearchWorkspaceFiles,
+    onRefreshAntigravityCatalog: props.onRefreshAntigravityCatalog,
     onExecuteSlashCommand: handleExecuteSlashCommand,
     onSelectSkillItem: props.onSelectSkillItem,
     onSelectFileMentionItem: props.onSelectFileMentionItem,
     scheduledMessages: props.scheduledMessages,
+    supportsScheduled: props.supportsScheduled,
+    hasPendingRequests: props.hasPendingRequests ?? hasActiveDock,
     onEditScheduledMessage: props.onEditScheduledMessage,
     onCancelScheduledMessage: props.onCancelScheduledMessage,
     activeGoal: props.activeGoal,
@@ -482,6 +494,8 @@ export function ConversationDockStage({
     sideExpiredMode: props.sideExpiredMode,
     pendingReceipts: props.pendingReceipts,
     goalMode: props.goalMode,
+    scheduledAtMs: props.scheduledAtMs,
+    supportsScheduled: props.supportsScheduled,
     queuedCount: queuedItems.length,
   });
   // 按 6072e9be6 恢复（LP-0488）：旧位置 assets/harness/features/composer/composer.js:86-165；

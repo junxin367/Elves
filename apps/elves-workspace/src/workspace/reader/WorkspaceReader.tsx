@@ -80,6 +80,7 @@ export interface WorkspaceReaderProps extends ReaderTabLoaders {
   onDownloadFile?: (path: string) => void;
   openInApps?: ReadonlyArray<OpenInAppTarget>;
   onLoadOpenInApps?: (target: ReaderFileContextTarget, signal: AbortSignal) => Promise<ReadonlyArray<OpenInAppTarget>>;
+  onPeekOpenInApps?: (target: ReaderFileContextTarget) => ReadonlyArray<OpenInAppTarget> | null;
   onOpenInApp?: (target: ReaderFileContextTarget, app: OpenInAppTarget) => void;
   onOpenIndependentWindow?: (target: ReaderFileContextTarget) => void;
   onRevealInFolder?: (target: ReaderFileContextTarget) => void;
@@ -150,6 +151,7 @@ export function WorkspaceReader({
   onDownloadFile,
   openInApps,
   onLoadOpenInApps,
+  onPeekOpenInApps,
   onOpenInApp,
   onOpenIndependentWindow,
   onRevealInFolder,
@@ -208,6 +210,7 @@ export function WorkspaceReader({
   const openInPrefetch = useOpenInAppsPrefetch({
     enabled: isDesktopClient && !isAndroidContainer && Boolean(onLoadOpenInApps),
     onLoadOpenInApps,
+    onPeekOpenInApps,
     authEpoch,
   });
 

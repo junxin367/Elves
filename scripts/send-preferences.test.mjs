@@ -1,6 +1,6 @@
 // OPT-003（设置中切换会话发送方式）+ OPT-010（发送快捷键切换）单元测试与真实无头 Chromium 端到端验收。
 import assert from "node:assert/strict";
-import { rmSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -1101,34 +1101,38 @@ test("[LP-0478] + 菜单独立能力门控：目标独立于定时发送、文�
   assert.equal(fullLabels.find(item => item.id === "files")?.label, "添加文件或文件夹");
   assert.equal(fullLabels.find(item => item.id === "images")?.label, "添加图片");
 
-  // 4) LP-0478 第二轮回归：走 PromptComposerControls.buildComposerAddMenuBaseProps 生产路径，即便上游传入 onSetScheduledAt 也不得在「+」菜单残留「定时发送」
+  // 4) LP-0478 Wave 2 恢复：生产路径 buildComposerAddMenuBaseProps 按 supportsScheduled 显隐并排序「定时发送、压缩、目标、文件和文件夹、图片」
   const controlsMod = await loadWorkspaceSsrModule("/src/workspace/conversation/PromptComposerControls.tsx");
-  const prodAddProps = controlsMod.buildComposerAddMenuBaseProps(
-    {
-      props: {
-        backend: "codex",
-        capabilities: DEFAULT_ADD_MENU_CAPABILITIES,
-        onSetScheduledAt() {},
-        onTriggerCompaction() {},
-        onToggleGoalMode() {},
-        onAddAttachments() {},
-      },
-      isDisabled: false,
-      selectedThreadId: "lpv-t478-full",
-      threadMeta: null,
-      goalSupported: true,
-      localFilesSupported: true,
-      imagesDisabled: false,
-      onOpenScheduleDialog() {},
-      onTriggerAttach() {},
+  const makeProdToolbar = supportsScheduled => ({
+    props: {
+      backend: "codex",
+      capabilities: DEFAULT_ADD_MENU_CAPABILITIES,
+      supportsScheduled,
+      onSetScheduledAt() {},
+      onTriggerCompaction() {},
+      onToggleGoalMode() {},
+      onAddAttachments() {},
     },
-    null,
+    isDisabled: false,
+    selectedThreadId: "lpv-t478-full",
+    threadMeta: null,
+    goalSupported: true,
+    localFilesSupported: true,
+    imagesDisabled: false,
+    onOpenScheduleDialog() {},
+    onTriggerAttach() {},
+  });
+  const prodItemsOn = menusMod.buildComposerAddMenuItems(controlsMod.buildComposerAddMenuBaseProps(makeProdToolbar(true), null));
+  assert.deepEqual(
+    prodItemsOn.map(item => item.id),
+    ["schedule", "compact", "goal", "files", "images"],
+    "支持定时发送时生产「+」菜单必须按定时发送、压缩、目标、文件和文件夹、图片排序",
   );
-  const prodItems = menusMod.buildComposerAddMenuItems(prodAddProps);
-  assert.equal(
-    prodItems.some(item => item.id === "schedule" || String(item.label).includes("定时发送")),
-    false,
-    "生产「+」菜单不得残留 W1 已删除的「定时发送」项",
+  const prodItemsOff = menusMod.buildComposerAddMenuItems(controlsMod.buildComposerAddMenuBaseProps(makeProdToolbar(false), null));
+  assert.deepEqual(
+    prodItemsOff.map(item => item.id),
+    ["compact", "goal", "files", "images"],
+    "不支持定时发送时生产「+」菜单必须隐藏定时发送项",
   );
 });
 
@@ -1235,7 +1239,7 @@ test("[LP-0481] 主操作按钮 aria-label、受限降级原因、全部 5 种�
     "当前服务版本尚不支持无项目会话，请先更新程序或选择已有项目",
   );
 
-  // 5) PromptComposer 渲染主按钮接入 deriveComposerSnapshot（停止压缩 / 创建目标）
+  // 5) PromptComposer 渲染主按钮接入 deriveComposerSnapshot（停止压缩 / 受限引导降级排队 / 定时发送 C4-0230/0232 / 空定时仍可停止 LP-0205）
   const stopHtml = renderToStaticMarkup(
     React.createElement(composerMod.PromptComposer, {
       backend: "codex",
@@ -1247,6 +1251,62 @@ test("[LP-0481] 主操作按钮 aria-label、受限降级原因、全部 5 种�
     }),
   );
   assert.match(stopHtml, /data-role="composer-send-button"[^>]*aria-label="停止压缩"/, "PromptComposer 停止压缩态必须输出「停止压缩」");
+
+  const restrictedHtml = renderToStaticMarkup(
+    React.createElement(composerMod.PromptComposer, {
+      backend: "codex",
+      capabilities: DEFAULT_ADD_MENU_CAPABILITIES,
+      text: "等待审批降级",
+      onTextChange() {},
+      confirmedRunning: true,
+      sendMode: "steer",
+      canSteerOnSend: false,
+      hasPendingRequests: true,
+      sendShortcut: "enter",
+    }),
+  );
+  assert.match(restrictedHtml, /aria-label="加入待发送队列"/, "LP-0481：存在待审批/回答请求时 PromptComposer 必须静默降级为「加入待发送队列」");
+  assert.match(restrictedHtml, /title="[^"]*(?:审批|回答)[^"]*"/, "LP-0481：受限降级 title 必须包含审批/回答原因");
+
+  const schedAt = Date.now() + 30 * 60_000;
+  const schedSnap = vmMod.deriveComposerSnapshot({
+    backend: "codex",
+    action: "send",
+    active: true,
+    scheduledAtMs: schedAt,
+    supportsScheduled: true,
+    text: "定时内容",
+    sendShortcut: "enter",
+    touchOnly: false,
+  });
+  assert.equal(schedSnap.sendAriaLabel, "定时发送", "LP-0481 C4-0230：定时发送态主按钮 aria-label 必须为「定时发送」");
+  assert.match(schedSnap.sendTitle, /^定时发送（Enter）$/, "LP-0481 C4-0232：桌面定时发送态主按钮 title 必须拼接快捷键");
+
+  // LP-0205：仅设置定时标记无正文时运行中仍显示停止生成；有正文可在旧 Claude 执行中保存定时消息
+  const schedOnlyRunningHtml = renderToStaticMarkup(
+    React.createElement(composerMod.PromptComposer, {
+      backend: "claude",
+      capabilities: DEFAULT_ADD_MENU_CAPABILITIES,
+      text: "",
+      onTextChange() {},
+      confirmedRunning: true,
+      scheduledAtMs: schedAt,
+      supportsScheduled: true,
+    }),
+  );
+  assert.match(schedOnlyRunningHtml, /aria-label="停止生成"/, "LP-0205：仅有定时标记空正文时运行中仍须显示「停止生成」");
+  const schedWithTextRunningHtml = renderToStaticMarkup(
+    React.createElement(composerMod.PromptComposer, {
+      backend: "claude",
+      capabilities: DEFAULT_ADD_MENU_CAPABILITIES,
+      text: "定时发给旧 Claude",
+      onTextChange() {},
+      confirmedRunning: true,
+      scheduledAtMs: schedAt,
+      supportsScheduled: true,
+    }),
+  );
+  assert.match(schedWithTextRunningHtml, /aria-label="定时发送"/, "LP-0205：定时发送有正文时须切换为定时发送主按钮且不受旧 Claude 执行限制");
 });
 
 // LP-0483：编辑框 10+ 状态动态 placeholder（含 dynamicSidePlaceholder）与模型按钮不可用/确认中/待生效/思考深度
@@ -1650,5 +1710,191 @@ test("[LP-0085 C2-0035] 持久侧边 + 弹层目标模式与 / 菜单目标命�
     ephemeralSlash.some(item => item.id === "goal"),
     false,
     "临时侧边 / 菜单必须隐藏目标命令",
+  );
+});
+
+// Wave 2 聊天定时发送全链路行为单测（LP-0353 / LP-0472 / LP-0477 / LP-0514 / LP-0517 / LP-0101 / LP-0102 / LP-0145 / LP-0541 / LP-0542 / LP-0566 / LP-0849 / LP-0850 / LP-0851 / LP-0866 C5-0030 / LP-0885 / LP-0888 / LP-0080 / LP-0092 / LP-0405）
+test("[Wave2] 聊天定时发送全链路：控制器前台合流/撤回/取消拒绝、仅附件渲染、芯片断线只读提示与 C5-0030 能力接线", async () => {
+  // 1) scheduledMessageController 前台合流、离线/隐藏/离页跳过、错误仅前台提示一次、取消拒绝提示原因、撤回编辑与幂等恢复
+  const schedCtrlMod = await loadWorkspaceSsrModule("/src/workspace/runtime/scheduledMessageController.ts");
+  assert.equal(typeof schedCtrlMod.createScheduledMessageController, "function");
+
+  let hidden = false;
+  let pageLeaving = false;
+  let connected = true;
+  let supportsScheduled = true;
+  let selectedThreadId = "t-sched-1";
+  let authScope = "scope-a";
+  let readCalls = 0;
+  const notices = [];
+  const summaryPatches = [];
+  const pendingReads = [];
+
+  const ctrl = schedCtrlMod.createScheduledMessageController({
+    callJson: async (apiPath, body) => {
+      if (apiPath === "/api/read/scheduledMessages") {
+        readCalls += 1;
+        return await new Promise((resolve, reject) => pendingReads.push({ body, resolve, reject }));
+      }
+      if (apiPath === "/api/action/cancelScheduledMessage") {
+        return { state: "failed", result: { ok: false, message: "定时消息已进入发送中，无法取消" } };
+      }
+      if (apiPath === "/api/read/scheduledMessage") {
+        return {
+          ok: true,
+          threadId: body.threadId,
+          messageId: body.messageId,
+          sendAtMs: Date.now() + 3600_000,
+          draft: { threadId: body.threadId, prompt: "撤回后正文", quotes: [], images: [], files: [] },
+        };
+      }
+      if (apiPath === "/api/action/withdrawScheduledMessage") {
+        return {
+          state: "completed",
+          result: {
+            ok: true,
+            threadId: body.threadId,
+            messageId: body.messageId,
+            sendAtMs: Date.now() + 3600_000,
+            draft: { threadId: body.threadId, prompt: "撤回后正文", quotes: [], images: [], files: [] },
+          },
+        };
+      }
+      return { ok: true };
+    },
+    isConnected: () => connected,
+    isHidden: () => hidden,
+    isPageLeaving: () => pageLeaving,
+    isSupported: () => supportsScheduled,
+    isWithdrawalSupported: () => true,
+    isEditingSupported: () => true,
+    isReadOnly: () => false,
+    getSelectedThreadId: () => selectedThreadId,
+    getScopeKey: () => JSON.stringify([authScope, 1, selectedThreadId, 1]),
+    onNotice: (msg, isError) => notices.push({ msg, isError }),
+    onSummaryUpdated: (tid, summary, rev) => summaryPatches.push({ tid, summary, rev }),
+  });
+
+  // LP-0353：离线 / 隐藏 / 离页 / 不支持时不发 /api/read/scheduledMessages
+  connected = false;
+  await ctrl.reloadScheduledMessages("t-sched-1");
+  connected = true;
+  hidden = true;
+  await ctrl.reloadScheduledMessages("t-sched-1");
+  hidden = false;
+  pageLeaving = true;
+  await ctrl.reloadScheduledMessages("t-sched-1");
+  pageLeaving = false;
+  supportsScheduled = false;
+  await ctrl.reloadScheduledMessages("t-sched-1");
+  supportsScheduled = true;
+  assert.equal(readCalls, 0, "LP-0353：离线/隐藏/离页/无能力时严禁发起 /api/read/scheduledMessages");
+
+  // LP-0353：同 scope 并发 onlyIfNeeded 合并为 1 次，失败仅提示 1 次，再次 onlyIfNeeded 不重复读
+  const p1 = ctrl.reloadScheduledMessages("t-sched-1", { onlyIfNeeded: true });
+  const p2 = ctrl.reloadScheduledMessages("t-sched-1", { onlyIfNeeded: true });
+  assert.equal(readCalls, 1, "LP-0353：并发 onlyIfNeeded 须合并为 1 次读取");
+  pendingReads.shift().reject(new Error("网络波动"));
+  await Promise.all([p1, p2]);
+  assert.equal(notices.filter(n => n.msg.includes("定时消息读取失败：网络波动")).length, 1, "LP-0353：前台真实读取失败须仅提示 1 次");
+  await ctrl.reloadScheduledMessages("t-sched-1", { onlyIfNeeded: true });
+  assert.equal(readCalls, 1, "LP-0353：同 scope 未变更时 onlyIfNeeded 不重复发起请求");
+
+  // LP-0102：取消定时消息被服务端拒绝时必须提示原因并刷新列表
+  const cancelPromise = ctrl.cancelScheduledMessage({ id: "sm-1", threadId: "t-sched-1" });
+  await new Promise(r => setTimeout(r, 0));
+  if (pendingReads.length > 0) {
+    pendingReads.shift().resolve({ ok: true, revision: 2, messages: [], summary: { count: 0, nextSendAtMs: null } });
+  }
+  const cancelRes = await cancelPromise;
+  assert.equal(cancelRes.ok, false);
+  assert.ok(
+    notices.some(n => n.msg.includes("定时消息已进入发送中，无法取消") && n.isError),
+    "LP-0102：服务端拒绝取消定时消息须提示明确原因",
+  );
+  assert.equal(summaryPatches.length, 1, "LP-0851：列表刷新后须同步 summary 与 revision");
+
+  // LP-0145 / LP-0850：撤回编辑返回规范化前置空格草稿与 withdrawalId，且既有不同草稿不被覆盖
+  const withdrawRes = await ctrl.withdrawScheduledMessageForEdit(
+    { id: "sm-2", threadId: "t-sched-1", canEdit: true, updatedAtMs: 100 },
+    { currentDraftEmpty: true, withdrawalId: "wd-1" },
+  );
+  assert.equal(withdrawRes.ok, true);
+  assert.equal(withdrawRes.draft?.text, " 撤回后正文", "LP-0145：撤回恢复草稿首部须补 1 空格避免紧贴定时芯片");
+  assert.equal(withdrawRes.draft?.scheduledMessage?.withdrawalId, "wd-1");
+
+  // 2) LP-0517：ScheduledMessagesListBar 空正文显示「（仅附件）」且保留引用角标与状态文案
+  const auxPartsMod = await loadWorkspaceSsrModule("/src/workspace/conversation/ComposerAuxBarsParts.tsx");
+  const listHtml = renderToStaticMarkup(
+    React.createElement(auxPartsMod.ScheduledMessagesListBar, {
+      items: [{ id: "sm-att", prompt: "", scheduledAtMs: new Date(2026, 4, 20, 0, 5, 0, 0).getTime(), quoteCount: 2, status: "running", canEdit: false }],
+      embedded: true,
+      onEditScheduled() {},
+      onCancelScheduled() {},
+    }),
+  );
+  assert.match(listHtml, /（仅附件）/, "LP-0517：空正文定时消息须展示「（仅附件）」占位");
+  assert.match(listHtml, /2\s*条引用|引用/, "LP-0517：带引用的定时消息须展示引用角标");
+  assert.match(listHtml, /发送中/, "LP-0851：running 状态须展示「发送中」");
+
+  // 3) LP-0472 C4-0204 / LP-0188：非只读硬离线点击 .inline-scheduled 提示离线原因，业务只读静默拦截不误弹离线提示
+  const chipHelperMod = await loadWorkspaceSsrModule("/src/workspace/conversation/usePromptComposerLifecycleHelpers.ts");
+  const chipNotices = [];
+  let openedDialog = 0;
+  const fakeChip = { closest: sel => (sel === ".inline-scheduled" ? {} : null) };
+  chipHelperMod.handleProseMirrorInlineChipClick(
+    { clientX: 10, clientY: 10, target: fakeChip, preventDefault() {} },
+    {
+      host: { getAttribute: () => "false" },
+      downX: 10,
+      downY: 10,
+      isDisabled: false,
+      isPromptDisabled: false,
+      connected: false,
+      inlineQuotes: [],
+      onOpenScheduleDialog: () => {
+        openedDialog += 1;
+      },
+      onNotice: (msg, err) => chipNotices.push({ msg, err }),
+      onToggleQuotePreview() {},
+    },
+  );
+  assert.equal(openedDialog, 0, "LP-0472：断线点击 .inline-scheduled 不可打开弹窗");
+  assert.ok(
+    chipNotices.some(n => n.msg.includes("连接已中断")),
+    "LP-0472：断线点击 .inline-scheduled 须提示离线原因",
+  );
+
+  const noticesBeforeReadOnly = chipNotices.length;
+  chipHelperMod.handleProseMirrorInlineChipClick(
+    { clientX: 10, clientY: 10, target: fakeChip, preventDefault() {} },
+    {
+      host: { getAttribute: () => "true" },
+      downX: 10,
+      downY: 10,
+      isDisabled: true,
+      isPromptDisabled: true,
+      connected: false,
+      inlineQuotes: [],
+      onOpenScheduleDialog: () => {
+        openedDialog += 1;
+      },
+      onNotice: (msg, err) => chipNotices.push({ msg, err }),
+      onToggleQuotePreview() {},
+    },
+  );
+  assert.equal(openedDialog, 0, "LP-0472：业务只读点击 .inline-scheduled 不可打开弹窗");
+  assert.equal(chipNotices.length, noticesBeforeReadOnly, "LP-0188：业务只读点击 .inline-scheduled 须静默拦截不误弹离线提示");
+
+  // 4) LP-0866 C5-0030 & WorkspaceRootApp / ConversationDockStage 接线检查
+  const dockSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationDockStage.tsx"), "utf8");
+  assert.doesNotMatch(dockSrc, /supportsScheduled:\s*false\s*,/, "LP-0103/LP-0478/LP-0531：ConversationDockStage 不得硬编码 supportsScheduled: false");
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(rootSrc, /scheduledMessageEditing/, "LP-0866 C5-0030：前端须读取 capabilities.scheduledMessageEditing 能力");
+  assert.match(rootSrc, /scheduledMessageWithdrawal/, "LP-0850：前端须读取 capabilities.scheduledMessageWithdrawal 能力");
+  assert.match(
+    rootSrc,
+    /scheduledMessages:\s*scheduledMsgState\.items|scheduledMessages:\s*aux\.scheduledMessages|scheduledMessages:/,
+    "LP-0851：WorkspaceRootApp 须向主面板透传当前会话 scheduledMessages 列表",
   );
 });

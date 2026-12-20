@@ -125,6 +125,7 @@ import {
   resolveSelectionHeaderText,
   shouldAutoSelectCreatedThread,
   shouldReloadDraftOnSessionSwitch,
+  stripPersistedDraftMeta,
   syncProtocolCreationTarget,
 } from "./conversation/composerModel";
 import { LoginScreen } from "./LoginScreen";
@@ -1483,9 +1484,9 @@ export function createWorkspaceFileMentionSearchController(params: {
           const errObj = error as { readonly name?: string; readonly message?: string } | null | undefined;
           if (controller.signal.aborted || errObj?.name === "AbortError" || currentSeq !== reqSeq || params.getScopeKey() !== scope) return;
           if (!qStr && localItems.length > 0) return;
-          const msg =
-            (typeof errObj?.message === "string" && errObj.message.trim()) ||
-            (supportsMentionSearch ? "读取工作区文件失败" : "当前服务暂不支持工作区 @ 文件检索，请更新服务");
+          const rawMsg = typeof errObj?.message === "string" ? errObj.message.trim() : "";
+          const isGenericHttpFallback = !rawMsg || /^HTTP\s+\d+$/i.test(rawMsg) || /^请求\s+\/api\/workspace\/files\s+失败$/i.test(rawMsg);
+          const msg = supportsMentionSearch ? rawMsg || "读取工作区文件失败" : isGenericHttpFallback ? "当前服务暂不支持工作区 @ 文件检索，请更新服务" : rawMsg;
           params.onStateChange({ list: [], loading: false, phase: "error", errorMessage: msg });
         });
     }, delayMs);
@@ -2712,7 +2713,16 @@ export function resolveForkSourceInfo(
 export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppProps) {
   const runtime = useWorkspaceRuntime(hostDeps);
   const { controllers, authState, isDesktopClient, isAndroidContainer, platform, osPlatform, isSessionWindow, showNotice } = runtime;
-  const { auth, sidebar, conversation, composer, approval, reader, transport } = controllers;
+  const { auth, sidebar, scheduledMessages: scheduledMsgCtrl, conversation, composer, approval, reader, transport } = controllers;
+  const [scheduledMsgState, setScheduledMsgState] = useState(() => scheduledMsgCtrl.getSnapshot());
+  useEffect(() => {
+    setScheduledMsgState(scheduledMsgCtrl.getSnapshot());
+    return scheduledMsgCtrl.subscribe(() => setScheduledMsgState(scheduledMsgCtrl.getSnapshot()));
+  }, [scheduledMsgCtrl]);
+  // 按 6072e9be6 恢复（Wave 2：LP-0103 / LP-0123 / LP-0126 / LP-0478 / LP-0531 / LP-0850 / LP-0866 C5-0030）：
+  // 聊天定时发送完整读取服务端 capabilities.{scheduledMessages, scheduledMessageEditing, scheduledMessageWithdrawal}。
+  const supportsScheduledMessages = authState.capabilities.scheduledMessages === true;
+  const supportsScheduledWithdrawal = authState.capabilities.scheduledMessageWithdrawal === true || authState.capabilities.scheduledMessageEditing === true;
 
   const sessionState = workspaceStores.session();
   const priorityClearing = workspaceStores.sidebar(s => s.priorityClearingScope !== null);
@@ -3016,6 +3026,22 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       instanceId: activeInstanceId,
     };
   }, [activeBackend, activeInstanceId, authState.authEpoch, authState.authScope, creating, selectedProjectId, selectedThreadId]);
+  // 按 6072e9be6 恢复（Wave 2：LP-0353 / LP-0851）：当前会话/连接/能力就绪时按 onlyIfNeeded 补读定时消息列表；断线退役在途读。
+  useEffect(() => {
+    if (!authState.authenticated) {
+      scheduledMsgCtrl.resetForAuthChange();
+      return;
+    }
+    if (creating || !selectedThreadId || !supportsScheduledMessages) {
+      void scheduledMsgCtrl.reloadScheduledMessages(null);
+      return;
+    }
+    if (!activeConnected) {
+      scheduledMsgCtrl.retireScheduledMessageRead();
+      return;
+    }
+    void scheduledMsgCtrl.reloadScheduledMessages(selectedThreadId, { onlyIfNeeded: true });
+  }, [activeConnected, authState.authEpoch, authState.authenticated, creating, scheduledMsgCtrl, selectedThreadId, supportsScheduledMessages]);
   useEffect(() => {
     // 按 6072e9be6 恢复（LP-0258）：旧位置 scripts/harness-ui-state/20-theme-session-isolation-mobile.case.mjs:3373-3488
     // 注册慢创建回执视图归属检查：仅当仍停留或切回原新建目标（同项目/同后端/同实例）时允许自动切入新建会话。
@@ -3088,8 +3114,14 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     [activeScopeKey, selectedProjectId, selectedThreadId],
   );
   // 稳定透传给 WorkspaceReader / useOpenInAppsPrefetch 的打开方式查询回调，避免每次根组件渲染重建下游预热句柄（UIP-0003 / UIP-0237 / UIP-0299 / UIP-0305）。
+  // 按 6072e9be6 恢复（LP-0263）：透传 signal 与 reuseInFlight: true 实现悬停预热与右键展开去重，并提供 onPeekOpenInApps 共享同工作区通用编辑器缓存。
   const handleLoadOpenInApps = useCallback(
-    async (target: { readonly path: string }) => (await reader.loadOpenInTargets(readerIdentity, target.path)).targets,
+    async (target: { readonly path: string }, signal?: AbortSignal) =>
+      (await reader.loadOpenInTargets(readerIdentity, target.path, { signal, reuseInFlight: true })).targets,
+    [reader, readerIdentity],
+  );
+  const handlePeekOpenInApps = useCallback(
+    (target: { readonly path: string }) => reader.peekOpenInTargets(readerIdentity, target.path)?.targets ?? null,
     [reader, readerIdentity],
   );
 
@@ -3369,7 +3401,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         if (authScopeRef.current !== startScope || selectionMetaRef.current.epoch !== startEpoch) return;
         if (workspaceStores.session.getState().selectedThreadId !== selectedThreadId) return;
         if (draftDirtyRef.current || !isComposerDraftEmpty(draftRef.current) || inlineOpRef.current.editId || aux.editingQueued) return;
-        setDraft({ ...EMPTY_COMPOSER_DRAFT, ...loaded });
+        setDraft({ ...EMPTY_COMPOSER_DRAFT, ...stripPersistedDraftMeta(loaded as unknown as Record<string, unknown>) });
       })
       .catch(() => {});
     return () => {
@@ -3521,7 +3553,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             }
           : null,
         applyDraft: loaded => {
-          loadedDraftForFocus = loaded ? { ...EMPTY_COMPOSER_DRAFT, ...loaded } : EMPTY_COMPOSER_DRAFT;
+          loadedDraftForFocus = loaded
+            ? { ...EMPTY_COMPOSER_DRAFT, ...stripPersistedDraftMeta(loaded as unknown as Record<string, unknown>) }
+            : EMPTY_COMPOSER_DRAFT;
           setDraft(loadedDraftForFocus);
         },
         afterDraftFocus: () =>
@@ -3887,6 +3921,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       });
       if (outcome.status === "completed" || outcome.status === "queued") {
         setInlineErrorRevision(v => v + 1);
+        if (outcome.action === "createScheduledMessage" && !sentTarget.creating && sentTarget.threadId) {
+          void scheduledMsgCtrl.reloadScheduledMessages(sentTarget.threadId).catch(() => {});
+        }
         // 用户要求（OPT-017）：发送新消息确认受理/入队后解除手动未读保护并清除本地未读蓝点。（LP-0545 按 6072e9be6 恢复）
         if (!sentTarget.creating && sentTarget.threadId) {
           clearLocalThreadUnreadAfterSend(sentTarget.threadId, {
@@ -6335,9 +6372,27 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         return (changesTab?.changesData ?? []).map(entry => ({ path: entry.path, status: entry.status }));
       },
       searchRemote: (target, query, opts) => fileMentionDepsRef.current.searchRemote(target, query, opts),
-      onStateChange: next => setFileSearch(next),
+      onStateChange: next =>
+        setFileSearch(prev =>
+          prev.phase === next.phase &&
+          prev.loading === next.loading &&
+          prev.errorMessage === next.errorMessage &&
+          prev.list.length === 0 &&
+          next.list.length === 0
+            ? prev
+            : next,
+        ),
     });
   }
+  const handleSearchWorkspaceFiles = useCallback(
+    (query: string) => {
+      const target = creating ? (selectedProjectId ? { projectId: selectedProjectId } : null) : selectedThreadId ? { threadId: selectedThreadId } : null;
+      // 按 6072e9be6 恢复（LP-0530 / LP-0535）：旧位置 assets/harness/features/composer/session-menu-controller.js:1478-1763；
+      // 经统一搜索控制器接管离线错误态、本地空查询兜底、80/100ms 防抖、AbortController 中止与 workspaceMentionSearch 能力降级。
+      fileMentionSearchRef.current?.search(target, query);
+    },
+    [creating, selectedProjectId, selectedThreadId],
+  );
   useEffect(() => {
     fileMentionSearchRef.current?.cancel();
     return () => {
@@ -7001,7 +7056,12 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             }
             notifyDockOutcome(cancelOrDecline(tid, payload.requestId, payload.action, raw?.method));
           }),
-          ...draft,
+          fileMentions: draft.fileMentions,
+          skills: draft.skills,
+          inlineQuotes: draft.inlineQuotes,
+          quotes: draft.quotes,
+          attachments: draft.attachments,
+          scheduledAtMs: draft.scheduledAtMs,
           goalMode: Boolean(draft.goalMode),
           goalDisabledReason,
           composerText: draft.text,
@@ -7053,6 +7113,36 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           onToggleGoalMode: () => updateDraft(p => ({ ...p, goalMode: !p.goalMode })),
           onClearScheduledAt: () => updateDraft(p => ({ ...p, scheduledAtMs: null })),
           onSetScheduledAt: scheduledAtMs => updateDraft(p => ({ ...p, scheduledAtMs })),
+          supportsScheduled: supportsScheduledMessages,
+          scheduledMessages: creating ? [] : scheduledMsgCtrl.getItemsForThread(selectedThreadId),
+          onEditScheduledMessage: supportsScheduledWithdrawal
+            ? item => {
+                void scheduledMsgCtrl.withdrawScheduledMessageForEdit(item, { currentDraftEmpty: isComposerDraftEmpty(draftRef.current) }).then(res => {
+                  if (!res.ok || !res.draft) return;
+                  if (res.replacedCurrent) {
+                    draftDirtyRef.current = true;
+                    const nextDraft: ComposerDraftPayload = {
+                      ...EMPTY_COMPOSER_DRAFT,
+                      text: res.draft.text,
+                      skills: res.draft.skills as unknown as ComposerDraftPayload["skills"],
+                      fileMentions: res.draft.fileMentions as unknown as ComposerDraftPayload["fileMentions"],
+                      inlineQuotes: res.draft.inlineQuotes as unknown as ComposerDraftPayload["inlineQuotes"],
+                      attachments: res.draft.attachments as unknown as ComposerDraftPayload["attachments"],
+                      quotes: res.draft.quotes as unknown as ComposerDraftPayload["quotes"],
+                      goalMode: false,
+                      scheduledAtMs: res.draft.scheduledAtMs,
+                    };
+                    setDraft(nextDraft);
+                    if (selectedThreadId) void composer.saveDraft(selectedThreadId, nextDraft).catch(() => {});
+                    composerEditorHandleRef.current?.focus?.();
+                  }
+                });
+              }
+            : undefined,
+          onCancelScheduledMessage: itemId => {
+            const target = scheduledMsgState.items.find(entry => entry.id === itemId);
+            void scheduledMsgCtrl.cancelScheduledMessage(target ?? { id: itemId, threadId: selectedThreadId ?? undefined });
+          },
           connected: activeConnected,
           hasProject: Boolean(creating ? selectedProjectId : activeThreadMeta?.cwd),
           slashItems: aux.slashItems,
@@ -7123,6 +7213,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
               sendShortcut: prefs.sendShortcut,
               sendMode: prefs.sendMode,
               canSteerOnSend: prefs.canSteerOnSend,
+              hasPendingRequests: hasPendingDockRequests,
             };
           })(),
           models: modelState.list,
@@ -7306,11 +7397,24 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           },
           workspaceFiles: fileSearch.list,
           loadingWorkspaceFiles: fileSearch.loading,
-          onSearchWorkspaceFiles: query => {
-            const target = creating ? (selectedProjectId ? { projectId: selectedProjectId } : null) : selectedThreadId ? { threadId: selectedThreadId } : null;
-            // 按 6072e9be6 恢复（LP-0530 / LP-0535）：旧位置 assets/harness/features/composer/session-menu-controller.js:1478-1763；
-            // 经统一搜索控制器接管离线错误态、本地空查询兜底、80/100ms 防抖、AbortController 中止与 workspaceMentionSearch 能力降级。
-            fileMentionSearchRef.current?.search(target, query);
+          onSearchWorkspaceFiles: handleSearchWorkspaceFiles,
+          onRefreshAntigravityCatalog: () => {
+            if (activeBackend !== "antigravity" || !activeConnected || mainThreadReadOnly) return;
+            const targetThreadId = creating ? undefined : (selectedThreadId ?? undefined);
+            const targetProjectId = creating ? (selectedProjectId ?? undefined) : undefined;
+            if (!targetThreadId && !targetProjectId) return;
+            void composer
+              .loadSkills({
+                backend: "antigravity",
+                instanceId: activeInstanceId,
+                threadId: targetThreadId,
+                projectId: targetProjectId,
+                cwd: readNonEmptyString(threadRec?.cwd),
+                interactive: true,
+                background: false,
+                forceReload: true,
+              })
+              .catch(() => {});
           },
           // 按 6072e9be6 恢复（LP-0193）：向 ConversationPane 完整透传运行态与会话能力供 describeMessageObject 单源裁决。
           busy: mainTargetBusy,
@@ -7785,6 +7889,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           onRevokeHtmlPreviewLease: (leaseId, _url, reason) => void reader.revokeHtmlPreviewLease(leaseId, { keepalive: reason === "page-dispose" }),
           onCopyText: copyText,
           onLoadOpenInApps: handleLoadOpenInApps,
+          onPeekOpenInApps: handlePeekOpenInApps,
           onOpenInApp: (target, app) => {
             void reader.openInApplication(readerIdentity, app.target, { path: target.path }).catch(err => {
               showNotice(err instanceof Error ? err.message : "无法打开应用", true);

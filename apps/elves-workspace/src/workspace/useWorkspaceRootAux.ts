@@ -4176,6 +4176,7 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
   // 仅在目标上下文满足后端契约且归属实例确认后请求 Skills 目录；Codex 无项目新建态复用同授权域已缓存全局 Skills。
   const threadMetaId = readNonEmptyString(threadMeta?.id) ?? "";
   const threadMetaInstanceId = readNonEmptyString(threadMeta?.instanceId) ?? "";
+  const threadMetaCwd = readNonEmptyString(threadMeta?.cwd) ?? "";
   const threadMetaViewKind = readNonEmptyString(threadMeta?.viewKind) ?? "";
   const threadMetaSideClosed = threadMeta?.sideThreadClosed === true;
   const threadMetaSideExpired = threadMeta?.sideThreadExpired === true;
@@ -4185,8 +4186,21 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
   const claudeSessionsCap = capabilities.claudeSessions === true;
   const antigravitySessionsCap = capabilities.antigravitySessions === true;
 
+  // 按 6072e9be6 恢复（LP-0006 / LP-0722）：订阅 __invalidated__ 失效通知，触发当前会话强制重拉 /api/read/skills。
+  const [skillInvalidationRev, setSkillInvalidationRev] = useState(0);
+  const lastLoadedInvalidationRevRef = useRef(0);
+  useEffect(
+    () =>
+      composer.catalog.subscribeSkillCatalog(event => {
+        if (event.scopeKey === "__invalidated__") {
+          setSkillInvalidationRev(v => v + 1);
+        }
+      }),
+    [composer],
+  );
+
   useEffect(() => {
-    const target = resolveWorkspaceSkillsLoadParams({
+    const baseTarget = resolveWorkspaceSkillsLoadParams({
       authenticated,
       creating,
       selectedThreadId,
@@ -4209,7 +4223,7 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
           }
         : null,
     });
-    if (!target) {
+    if (!baseTarget) {
       setLoadingSkills(false);
       setSlashErrorMessage("");
       const isCodexProjectlessCreate = authenticated && creating && !readNonEmptyString(selectedProjectId) && activeBackend === "codex";
@@ -4220,6 +4234,13 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
       }
       return;
     }
+    const forceFromInvalidation = skillInvalidationRev !== lastLoadedInvalidationRevRef.current;
+    lastLoadedInvalidationRevRef.current = skillInvalidationRev;
+    const target = {
+      ...baseTarget,
+      ...(threadMetaCwd ? { cwd: threadMetaCwd } : {}),
+      ...(forceFromInvalidation ? { forceReload: true, background: false } : {}),
+    };
     let cancelled = false;
     setLoadingSkills(true);
     setSlashErrorMessage("");
@@ -4258,6 +4279,8 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     creating,
     selectedProjectId,
     selectedThreadId,
+    skillInvalidationRev,
+    threadMetaCwd,
     threadMetaId,
     threadMetaInstanceId,
     threadMetaSideClosed,

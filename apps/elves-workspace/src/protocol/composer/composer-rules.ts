@@ -1967,6 +1967,7 @@ export function resolveComposerAddMenuDescriptors(params: {
   readonly isSidePane?: boolean;
   readonly disabled?: boolean;
   readonly inlineDescriptions?: boolean;
+  readonly scheduledSupported?: boolean;
   readonly scheduledAtMs?: number | null;
   readonly scheduledLabel?: string;
   readonly goalSupported?: boolean;
@@ -1992,6 +1993,7 @@ export function resolveComposerAddMenuDescriptors(params: {
     isSidePane = false,
     disabled = false,
     inlineDescriptions = true,
+    scheduledSupported,
     scheduledAtMs = null,
     scheduledLabel = "",
     goalSupported,
@@ -2011,7 +2013,11 @@ export function resolveComposerAddMenuDescriptors(params: {
     onPickFilesAndFolders,
     onPickImages,
   } = params;
-  const showSchedule = Boolean(capabilities.canUseGoalAndSchedule && !isSidePane && onOpenScheduleDialog);
+  // 按 6072e9be6 恢复（LP-0123 / LP-0126 / LP-0478 / LP-0531）：当显式传入 scheduledSupported（由服务端 capabilities.scheduledMessages 决定）时严格服从，
+  // 未声明该能力时不显示「定时发送」入口；未显式传入时按 capabilities.canUseGoalAndSchedule 与非临时侧边回退。
+  const showSchedule = Boolean(
+    (scheduledSupported !== undefined ? scheduledSupported : capabilities.canUseGoalAndSchedule) && !isSidePane && onOpenScheduleDialog,
+  );
   // 用户明确要求：临时侧边会话不包含目标模式，仅能力显式开启的持久侧边支持。（LP-0085 按 6072e9be6 恢复）
   const showGoal = Boolean(
     (!isSidePane || capabilities.canUseGoalAndSchedule) && (goalSupported !== undefined ? goalSupported : capabilities.canUseGoalAndSchedule),

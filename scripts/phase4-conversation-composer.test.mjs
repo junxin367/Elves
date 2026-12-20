@@ -4620,6 +4620,14 @@ test("[LP-0535] 输入框 @ 提及搜索按 capabilities.workspaceMentionSearch 
     /searchFileMentions\(\s*target\s*,\s*query\s*,\s*\{[\s\S]*?supportsMentionSearch\s*:\s*authState\.capabilities\.workspaceMentionSearch\s*===\s*true/,
     "WorkspaceRootApp 必须读取 authState.capabilities.workspaceMentionSearch === true 并传给 composer.searchFileMentions",
   );
+  const keyHandlersSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/usePromptComposerKeyHandlers.ts"), "utf8");
+  const vtSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
+  assert.doesNotMatch(keyHandlersSrc, /\[activeAtQuerySegment,\s*activeAtQueryValue,\s*params\.onSearchWorkspaceFiles\]/);
+  assert.doesNotMatch(vtSrc, /\},\s*\[controller,\s*onAutoFollowChange\]\);/);
+  // fix4 G1-A 尾项：filterFileMentionCandidates 默认上限须对齐旧版 60 条（而非 40 条）
+  const acModelMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerAutocompleteModel.ts");
+  const seventyFiles = Array.from({ length: 70 }, (_, i) => ({ path: `src/needle-${i + 1}.ts`, isDir: false }));
+  assert.equal(acModelMod.filterFileMentionCandidates(seventyFiles, "needle").length, 60, "filterFileMentionCandidates 默认上限须为 60 条");
 });
 
 // LP-0230：搬自旧用例 temp/logic-parity/ref/scripts/harness-core-primitives.test.mjs:3468
@@ -14655,6 +14663,32 @@ test("[LP-0070] 会话切换在最终草稿恢复后请求末尾定位，同一�
 
   const lifecycleSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/usePromptComposerLifecycle.tsx"), "utf8");
   assert.match(lifecycleSrc, /notifyPromptEndFocusSync/, "usePromptComposerLifecycle 在 setDoc 同步最终草稿后须通知末尾定位同步");
+
+  // fix4 G1-B：loadDraft() 返回的持久化元数据 key/scope/updatedAtMs 必须剥离，绝不得经 ...draft 泄漏为 ConversationPane 的 React key 导致整页卸载丢焦点
+  const composerModelMod = await server.ssrLoadModule("/src/workspace/conversation/composerModel.ts");
+  assert.equal(typeof composerModelMod.stripPersistedDraftMeta, "function", "composerModel 必须导出 stripPersistedDraftMeta");
+  const cleanDraft = composerModelMod.stripPersistedDraftMeta({
+    key: "lpv-t70-a",
+    scope: "scope-1",
+    updatedAtMs: 12345,
+    text: "LPV70_DRAFT_A",
+    skills: [],
+    fileMentions: [],
+    attachments: [],
+    quotes: [],
+    inlineQuotes: [],
+    goalMode: false,
+  });
+  assert.equal("key" in cleanDraft, false, "剥离后的草稿不得包含持久化元数据 key");
+  assert.equal("scope" in cleanDraft, false, "剥离后的草稿不得包含持久化元数据 scope");
+  assert.equal("updatedAtMs" in cleanDraft, false, "剥离后的草稿不得包含持久化元数据 updatedAtMs");
+  assert.equal(cleanDraft.text, "LPV70_DRAFT_A");
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.doesNotMatch(
+    rootSrc,
+    /\n\s*\.\.\.draft,\s*\n\s*goalMode:/,
+    "WorkspaceRootApp 禁止将 ...draft 裸展开进 conversation props（防止 draft.key 覆盖 React key）",
+  );
 });
 
 // 对齐旧用例 scripts/harness-ui-state/10-workspace-metrics-prosemirror.case.mjs:4821（C2-0912）

@@ -1177,6 +1177,24 @@ test("跨标签 LRU 最多保活 3 个活跃 HTML iframe，切回被淘汰标签
   assert.deepEqual(revoked.map(r => r.leaseId).sort(), ["lru-lease-1", "lru-lease-2", "lru-lease-3", "lru-lease-4"]);
   assert.ok(revoked.every(r => r.reason === "page-dispose"));
 
+  // fix4 G1-E（LP-0347）：runtimeTransport 收到 keepalive: true（如 pagehide DELETE 撤销租约）必须绕过 scheduleRequest 直发 fetch，避免被 request-scheduler 窗口卸载守卫拒收
+  const { createFetchRuntimeTransport } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/runtimeTransport.ts");
+  let schedulerCalled = 0;
+  const keepaliveFetches = [];
+  const transport = createFetchRuntimeTransport({
+    scheduleRequest: async () => {
+      schedulerCalled += 1;
+      throw Object.assign(new Error("窗口已卸载"), { name: "AbortError" });
+    },
+    fetchImpl: async (url, init = {}) => {
+      keepaliveFetches.push({ url, method: init.method, keepalive: Boolean(init.keepalive) });
+      return new Response(JSON.stringify({ ok: true, removed: true }), { status: 200, headers: { "Content-Type": "application/json" } });
+    },
+  });
+  await transport.request("/api/workspace/html-preview-session/lru-lease-1", { method: "DELETE", keepalive: true, preferWsRead: false });
+  assert.equal(schedulerCalled, 0, "keepalive: true 请求必须绕过 scheduleRequest 防止 pagehide 期间被卸载守卫拒收");
+  assert.deepEqual(keepaliveFetches, [{ url: "/api/workspace/html-preview-session/lru-lease-1", method: "DELETE", keepalive: true }]);
+
   // 搬自 6072e9be6 scripts/html-preview.test.mjs:492-616（LP-0347）：
   // 真实 React DOM 验证 3 槽 LRU 淘汰挂起占位（/挂起/）、切回自动重建并淘汰次老标签、pagehide 触发 keepalive DELETE 与单标签关闭销毁 iframe。
   await withHtmlFixtureBrowser(async ({ cdp }) => {

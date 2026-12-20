@@ -357,6 +357,15 @@ export function formatTokenUsageSummary(metrics: SessionTokenUsageMetrics | null
 
 /* ---------- 2. 草稿与失败输入持久化适配器（IndexedDB / LocalStorage 抽象 + $new 单槽） ---------- */
 
+/**
+ * 剥离 PersistedDraftRecord 的持久化元数据（key / scope / updatedAtMs），仅保留草稿业务字段。
+ * 防止 loadDraft() 返回的 key: threadId 混入 React state 或经 props 展开覆盖 ConversationPane 的 React key 导致切会话卸载丢焦点。（fix4 G1-B）
+ */
+export function stripPersistedDraftMeta<T extends Readonly<Record<string, unknown>>>(loaded: T): Omit<T, "key" | "scope" | "updatedAtMs"> {
+  const { key: _key, scope: _scope, updatedAtMs: _updatedAtMs, ...rest } = loaded;
+  return rest;
+}
+
 /** 创建支持异步 IndexedDB / 同步 localStorage 后端的草稿与失败输入持久化适配器（新建会话强制归并至单一 $new 槽）。 */
 export function createDraftPersistenceAdapter(
   backing: DraftPersistenceBacking,

@@ -483,6 +483,7 @@ export function PromptComposer(props: PromptComposerExtendedProps) {
     text,
     onTextChange,
     isDisabled,
+    isPromptDisabled,
     canManageAttachments: capabilities.canManageAttachments,
     unifiedStagedInputs: viewState.effectiveUnifiedStagedInputs,
     allowFileInputs: viewState.allowFileInputs,

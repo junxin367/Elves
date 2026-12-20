@@ -142,8 +142,15 @@ export interface CachedSkillCatalogRecord {
 }
 
 export interface SkillCatalogStore {
-  readonly get: (owner: string, key: string) => Promise<CachedSkillCatalogRecord | { readonly epoch?: string } | null>;
-  readonly set: (owner: string, key: string, value: CachedSkillCatalogRecord | { readonly epoch: string }) => Promise<void>;
+  readonly get: (
+    owner: string,
+    key: string,
+  ) => Promise<CachedSkillCatalogRecord | { readonly epoch?: string; readonly retryAt?: number; readonly failedAt?: number } | null>;
+  readonly set: (
+    owner: string,
+    key: string,
+    value: CachedSkillCatalogRecord | { readonly epoch: string } | { readonly retryAt: number; readonly failedAt: number },
+  ) => Promise<void>;
   readonly delete?: (owner: string, key: string) => Promise<void>;
 }
 
@@ -157,6 +164,8 @@ export interface FileMentionCandidate {
   readonly path: string;
   readonly name: string;
   readonly isDir: boolean;
+  readonly changed?: boolean;
+  readonly changeStatus?: string;
 }
 
 export interface ScheduledMessageItem {
@@ -246,6 +255,7 @@ export interface ComposerCatalogControllerOptions extends BaseRuntimeControllerO
   readonly isInstanceEnabled?: (instanceId: string) => boolean;
   readonly promotePriority?: (request: unknown, priority: string) => void;
   readonly resolveProjectCwd?: (projectId: string) => string | undefined;
+  readonly resolveThreadCwd?: (threadId: string) => string | undefined;
 }
 
 export interface WorkspaceSkillsLoadTarget {
@@ -440,7 +450,15 @@ function normalizeMentionRow(raw: unknown): FileMentionCandidate | null {
   const path = typeof o.path === "string" ? o.path.trim() : "";
   if (!path) return null;
   const name = typeof o.name === "string" && o.name.trim() ? o.name.trim() : (path.split(/[\\/]/).filter(Boolean).pop() ?? path);
-  return { path, name, isDir: o.isDir === true || o.kind === "directory" || o.kind === "dir" };
+  const changeStatus = typeof o.changeStatus === "string" ? o.changeStatus.trim() : "";
+  const changed = o.changed === true || Boolean(changeStatus);
+  return {
+    path,
+    name,
+    isDir: o.isDir === true || o.kind === "directory" || o.kind === "dir",
+    ...(changed ? { changed: true } : {}),
+    ...(changeStatus ? { changeStatus } : {}),
+  };
 }
 
 function waitPollDelay(ms: number, signal?: AbortSignal): Promise<void> {
@@ -502,6 +520,10 @@ class ComposerCatalogControllerRuntime {
   }
 
   private authOwnerKey(): string {
+    // 优先使用授权域 scope（JSON.stringify([deviceId, createdAtMs])）对齐 elves-read-cache-v1 的 owner 校验，缺省回退 authEpoch。（fix4 G1-C）
+    const transportLike = this.deps.transport as { readonly getAuthScope?: () => string; readonly getScope?: () => string };
+    const scope = transportLike.getAuthScope?.() || transportLike.getScope?.();
+    if (typeof scope === "string" && scope.trim()) return scope.trim();
     const epoch = this.deps.transport.getAuthEpoch?.();
     return epoch !== undefined && epoch !== null ? String(epoch) : "default";
   }
@@ -597,6 +619,7 @@ class ComposerCatalogControllerRuntime {
     if (this.opts.skillStore) {
       await this.opts.skillStore.set(this.authOwnerKey(), "__meta__:epoch", { epoch: this.globalSkillEpoch }).catch(() => {});
     }
+    this.notifySkillListeners("__invalidated__", { scopeKey: "__invalidated__", skills: [], loadedAt: 0, epoch: this.globalSkillEpoch }, false);
   };
 
   subscribeModelCatalog = (listener: (instanceId: string | null, hard: boolean) => void) => {
@@ -1237,6 +1260,10 @@ class ComposerCatalogControllerRuntime {
     if (threadId) {
       const threadCwd = normalizeOptionalToken(this.deps.liveStore.getState().byThreadId[threadId]?.thread?.cwd);
       if (threadCwd) return threadCwd;
+      if (typeof this.opts.resolveThreadCwd === "function") {
+        const resolved = normalizeOptionalToken(this.opts.resolveThreadCwd(threadId));
+        if (resolved) return resolved;
+      }
     }
     const projectId = normalizeOptionalToken(params.projectId);
     if (projectId && typeof this.opts.resolveProjectCwd === "function") {
@@ -1469,7 +1496,12 @@ class ComposerCatalogControllerRuntime {
           if (currentCwd) {
             latestKey = resolveSkillCatalogCacheKey({ backend, instanceId, threadId, projectId, cwd: currentCwd });
           }
-          this.skillBackoff.recordFailure([cacheKey, rawKey, latestKey], this.now());
+          const failedAt = this.now();
+          this.skillBackoff.recordFailure([cacheKey, rawKey, latestKey], failedAt);
+          if (this.opts.skillStore) {
+            const retryAt = this.skillBackoff.nextRetryAt(latestKey);
+            void this.opts.skillStore.set(startOwner, `__meta__:backoff:${latestKey}`, { retryAt, failedAt }).catch(() => {});
+          }
         }
         throw error;
       } finally {

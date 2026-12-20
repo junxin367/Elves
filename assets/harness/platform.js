@@ -11,12 +11,40 @@ const messageTypes = new Set([
   "ambient-light-unsubscribe",
 ]);
 const appInfoTimeoutMs = 3000;
-let androidAppInfo = null;
-let androidAppInfoPending = null;
-let browserOpenPending = null;
-let browserRequestSequence = 0;
-const ambientLightListeners = new Set();
-let ambientLightListenerInstalled = false;
+// 按 fix4 G1-F（LP-0757）：将跨原生 ESM `/platform.js` 与 Vite 打包副本的状态收口至 globalThis 私有单例槽位，
+// 防止通知桥监听集合与 androidAppInfo 缓存跨模块实例分裂导致重复请求 app-info 或监听泄漏。
+const PLATFORM_SINGLETON_KEY = Symbol.for("elves.platform.runtimeState.v1");
+function getPlatformState() {
+  let state = globalThis[PLATFORM_SINGLETON_KEY];
+  if (!state) {
+    state = {
+      androidAppInfo: null,
+      androidAppInfoBridge: null,
+      androidAppInfoPending: null,
+      androidAppInfoPendingBridge: null,
+      browserOpenPending: null,
+      browserRequestSequence: 0,
+      ambientLightListeners: new Set(),
+      ambientLightListenerInstalled: false,
+      ambientLightHandler: null,
+      ambientLightTarget: null,
+      notificationRequests: new Map(),
+      notificationSettingsListeners: new Set(),
+      notificationBridge: null,
+      notificationBridgeListenerInstalled: false,
+      notificationMessageHandler: null,
+      notificationRequestSequence: 0,
+      lastAndroidHapticAt: -Infinity,
+      lastAndroidDragTickAt: -Infinity,
+      androidClickHapticFeedbackInstalled: false,
+      lastAndroidSystemBarsColor: "",
+      lastAndroidSystemBarsBridge: null,
+    };
+    globalThis[PLATFORM_SINGLETON_KEY] = state;
+  }
+  return state;
+}
+const platformState = getPlatformState();
 const notificationRequestTypes = new Set([
   "notification-settings-get",
   "notification-settings-set",
@@ -32,11 +60,6 @@ const notificationRequestTimeouts = {
   "notification-permission-request": 60000,
   "notification-open-system-settings": 15000,
 };
-const notificationRequests = new Map();
-const notificationSettingsListeners = new Set();
-let notificationBridge = null;
-let notificationBridgeListenerInstalled = false;
-let notificationRequestSequence = 0;
 const androidHapticTypes = Object.freeze({
   click: "haptic-click",
   "drag-start": "haptic-drag-start",
@@ -68,10 +91,6 @@ const androidClickableSelector = [
   "[role~='option']",
   "[role~='treeitem']",
 ].join(",");
-let lastAndroidHapticAt = -Infinity;
-let lastAndroidDragTickAt = -Infinity;
-let androidClickHapticFeedbackInstalled = false;
-let lastAndroidSystemBarsColor = "";
 
 function hasExactKeys(value, expected) {
   if (!isPlainObject(value)) return false;
@@ -118,25 +137,26 @@ function notificationBridgeError(code, message) {
 function notificationRequestId() {
   let requestId;
   do {
-    notificationRequestSequence = (notificationRequestSequence + 1) % Number.MAX_SAFE_INTEGER;
-    requestId = `notification-${Date.now().toString(36)}-${notificationRequestSequence.toString(36)}`;
-  } while (notificationRequests.has(requestId));
+    platformState.notificationRequestSequence = (platformState.notificationRequestSequence + 1) % Number.MAX_SAFE_INTEGER;
+    requestId = `notification-${Date.now().toString(36)}-${platformState.notificationRequestSequence.toString(36)}`;
+  } while (platformState.notificationRequests.has(requestId));
   return requestId;
 }
 
 function stopNotificationBridgeListenerIfIdle() {
-  if (notificationRequests.size || notificationSettingsListeners.size || !notificationBridgeListenerInstalled) return;
+  if (platformState.notificationRequests.size || platformState.notificationSettingsListeners.size || !platformState.notificationBridgeListenerInstalled) return;
   try {
-    notificationBridge.removeEventListener("message", onNotificationBridgeMessage);
+    platformState.notificationBridge.removeEventListener("message", platformState.notificationMessageHandler || onNotificationBridgeMessage);
   } catch {}
-  notificationBridge = null;
-  notificationBridgeListenerInstalled = false;
+  platformState.notificationBridge = null;
+  platformState.notificationBridgeListenerInstalled = false;
+  platformState.notificationMessageHandler = null;
 }
 
 function finishNotificationRequest(requestId, result, error = null) {
-  const pending = notificationRequests.get(requestId);
+  const pending = platformState.notificationRequests.get(requestId);
   if (!pending) return;
-  notificationRequests.delete(requestId);
+  platformState.notificationRequests.delete(requestId);
   clearTimeout(pending.timeout);
   stopNotificationBridgeListenerIfIdle();
   if (error) pending.reject(error);
@@ -156,7 +176,7 @@ function onNotificationBridgeMessage(event) {
   if (data.type === "notification-settings-changed") {
     const status = notificationStatus({ ...data, type: "notification-settings" });
     if (!status || Object.hasOwn(data, "requestId")) return;
-    for (const listener of notificationSettingsListeners) {
+    for (const listener of platformState.notificationSettingsListeners) {
       try {
         listener(status);
       } catch {}
@@ -165,7 +185,7 @@ function onNotificationBridgeMessage(event) {
   }
 
   if (data.type !== "notification-settings" || typeof data.requestId !== "string" || !/^[A-Za-z0-9_-]{1,80}$/.test(data.requestId)) return;
-  const pending = notificationRequests.get(data.requestId);
+  const pending = platformState.notificationRequests.get(data.requestId);
   if (!pending) return;
 
   if (Object.hasOwn(data, "error")) {
@@ -181,20 +201,22 @@ function ensureNotificationBridgeListener() {
   if (!isAndroidContainer()) return false;
   const bridge = globalThis.ElvesAndroid;
   if (typeof bridge.addEventListener !== "function" || typeof bridge.removeEventListener !== "function") return false;
-  if (notificationBridgeListenerInstalled && notificationBridge === bridge) return true;
-  if (notificationBridgeListenerInstalled) {
+  if (platformState.notificationBridgeListenerInstalled && platformState.notificationBridge === bridge) return true;
+  if (platformState.notificationBridgeListenerInstalled) {
     try {
-      notificationBridge.removeEventListener("message", onNotificationBridgeMessage);
+      platformState.notificationBridge.removeEventListener("message", platformState.notificationMessageHandler || onNotificationBridgeMessage);
     } catch {}
   }
-  notificationBridge = bridge;
+  platformState.notificationBridge = bridge;
+  platformState.notificationMessageHandler = onNotificationBridgeMessage;
   try {
     bridge.addEventListener("message", onNotificationBridgeMessage);
-    notificationBridgeListenerInstalled = true;
+    platformState.notificationBridgeListenerInstalled = true;
     return true;
   } catch {
-    notificationBridge = null;
-    notificationBridgeListenerInstalled = false;
+    platformState.notificationBridge = null;
+    platformState.notificationBridgeListenerInstalled = false;
+    platformState.notificationMessageHandler = null;
     return false;
   }
 }
@@ -214,7 +236,7 @@ function requestAndroidNotificationBridge(type, fields = {}) {
       () => finishNotificationRequest(requestId, null, notificationBridgeError("timeout", "当前 Android App 未响应通知设置，请更新 App 后重试。")),
       notificationRequestTimeouts[type],
     );
-    notificationRequests.set(requestId, { resolve, reject, timeout });
+    platformState.notificationRequests.set(requestId, { resolve, reject, timeout });
     try {
       const result = globalThis.ElvesAndroid.postMessage(serialized);
       if (result === false)
@@ -242,10 +264,11 @@ export function performAndroidHapticFeedback(kind) {
     const bridge = globalThis.ElvesAndroid;
     if (typeof bridge?.postMessage !== "function" || typeof document === "undefined" || document.visibilityState !== "visible") return false;
     const now = globalThis.performance.now();
-    if (!Number.isFinite(now) || now - lastAndroidHapticAt < 50 || (kind === "drag-tick" && now - lastAndroidDragTickAt < 80)) return false;
+    if (!Number.isFinite(now) || now - platformState.lastAndroidHapticAt < 50 || (kind === "drag-tick" && now - platformState.lastAndroidDragTickAt < 80))
+      return false;
     bridge.postMessage(JSON.stringify({ type }));
-    lastAndroidHapticAt = now;
-    if (kind === "drag-tick") lastAndroidDragTickAt = now;
+    platformState.lastAndroidHapticAt = now;
+    if (kind === "drag-tick") platformState.lastAndroidDragTickAt = now;
     return true;
   } catch {
     return false;
@@ -267,11 +290,11 @@ function onAndroidClickableClick(event) {
 }
 
 export function installAndroidClickHapticFeedback() {
-  if (androidClickHapticFeedbackInstalled || typeof document === "undefined" || typeof document.addEventListener !== "function") return false;
+  if (platformState.androidClickHapticFeedbackInstalled || typeof document === "undefined" || typeof document.addEventListener !== "function") return false;
   try {
     if (!isAndroidContainer()) return false;
     document.addEventListener("click", onAndroidClickableClick, true);
-    androidClickHapticFeedbackInstalled = true;
+    platformState.androidClickHapticFeedbackInstalled = true;
     return true;
   } catch {
     return false;
@@ -294,17 +317,19 @@ export function syncAndroidSystemBars(background, options = null) {
   if (!isAndroidContainer() || typeof background !== "string") return false;
   const color = background.trim().toLowerCase();
   if (!/^#[0-9a-f]{6}$/.test(color)) return false;
-  const supportsV2 = globalThis.__ELVES_ANDROID_SYSTEM_BARS_V2__ === true || (androidAppInfo?.systemBarsVersion ?? 0) >= 2;
+  const supportsV2 = globalThis.__ELVES_ANDROID_SYSTEM_BARS_V2__ === true || (platformState.androidAppInfo?.systemBarsVersion ?? 0) >= 2;
   const payload = { type: "system-bars", background: color };
   if (supportsV2 && options && typeof options === "object") {
     if (typeof options.statusBarLight === "boolean") payload.statusBarLight = options.statusBarLight;
     if (typeof options.navigationBarLight === "boolean") payload.navigationBarLight = options.navigationBarLight;
   }
   const signature = JSON.stringify(payload);
-  if (lastAndroidSystemBarsColor === signature) return true;
+  const bridge = globalThis.ElvesAndroid;
+  if (platformState.lastAndroidSystemBarsColor === signature && platformState.lastAndroidSystemBarsBridge === bridge) return true;
   try {
-    globalThis.ElvesAndroid.postMessage(signature);
-    lastAndroidSystemBarsColor = signature;
+    bridge.postMessage(signature);
+    platformState.lastAndroidSystemBarsColor = signature;
+    platformState.lastAndroidSystemBarsBridge = bridge;
     return true;
   } catch {
     return false;
@@ -319,7 +344,7 @@ function onAmbientLight(event) {
   // 原生新版本可附真实采样年龄；旧版本缺失时保持未知，不影响原有光照选择。
   const sampleAgeMs = Number.isSafeInteger(detail.sampleAgeMs) && detail.sampleAgeMs >= 0 ? detail.sampleAgeMs : null;
   const status = Object.freeze({ supported: detail.supported, lux, sampleAgeMs });
-  for (const listener of ambientLightListeners) {
+  for (const listener of platformState.ambientLightListeners) {
     try {
       listener(status);
     } catch {}
@@ -328,16 +353,27 @@ function onAmbientLight(event) {
 export function subscribeAndroidAmbientLight(listener) {
   if (typeof listener !== "function") throw new TypeError("listener 必须是函数。");
   if (!isAndroidContainer()) return () => {};
-  ambientLightListeners.add(listener);
-  if (!ambientLightListenerInstalled) {
+  const addTarget = globalThis.addEventListener;
+  if (platformState.ambientLightListenerInstalled && platformState.ambientLightTarget !== addTarget) {
+    platformState.ambientLightListeners.clear();
+    platformState.ambientLightListenerInstalled = false;
+    platformState.ambientLightHandler = null;
+    platformState.ambientLightTarget = null;
+  }
+  platformState.ambientLightListeners.add(listener);
+  if (!platformState.ambientLightListenerInstalled) {
+    platformState.ambientLightHandler = onAmbientLight;
+    platformState.ambientLightTarget = addTarget;
     globalThis.addEventListener("elves-ambient-light", onAmbientLight);
-    ambientLightListenerInstalled = true;
+    platformState.ambientLightListenerInstalled = true;
   }
   if (!postPlatformMessage("ambient-light-subscribe")) {
-    ambientLightListeners.delete(listener);
-    if (!ambientLightListeners.size && ambientLightListenerInstalled) {
-      globalThis.removeEventListener("elves-ambient-light", onAmbientLight);
-      ambientLightListenerInstalled = false;
+    platformState.ambientLightListeners.delete(listener);
+    if (!platformState.ambientLightListeners.size && platformState.ambientLightListenerInstalled) {
+      globalThis.removeEventListener("elves-ambient-light", platformState.ambientLightHandler || onAmbientLight);
+      platformState.ambientLightListenerInstalled = false;
+      platformState.ambientLightHandler = null;
+      platformState.ambientLightTarget = null;
     }
     return () => {};
   }
@@ -345,21 +381,23 @@ export function subscribeAndroidAmbientLight(listener) {
   return () => {
     if (!subscribed) return;
     subscribed = false;
-    ambientLightListeners.delete(listener);
-    if (ambientLightListeners.size) return;
-    if (ambientLightListenerInstalled) {
-      globalThis.removeEventListener("elves-ambient-light", onAmbientLight);
-      ambientLightListenerInstalled = false;
+    platformState.ambientLightListeners.delete(listener);
+    if (platformState.ambientLightListeners.size) return;
+    if (platformState.ambientLightListenerInstalled) {
+      globalThis.removeEventListener("elves-ambient-light", platformState.ambientLightHandler || onAmbientLight);
+      platformState.ambientLightListenerInstalled = false;
+      platformState.ambientLightHandler = null;
+      platformState.ambientLightTarget = null;
     }
     postPlatformMessage("ambient-light-unsubscribe");
   };
 }
 export function getAndroidAppInfo() {
   if (!isAndroidContainer()) return Promise.resolve(null);
-  if (androidAppInfo) return Promise.resolve(androidAppInfo);
-  if (androidAppInfoPending) return androidAppInfoPending;
-
   const bridge = globalThis.ElvesAndroid;
+  if (platformState.androidAppInfo && platformState.androidAppInfoBridge === bridge) return Promise.resolve(platformState.androidAppInfo);
+  if (platformState.androidAppInfoPending && platformState.androidAppInfoPendingBridge === bridge) return platformState.androidAppInfoPending;
+
   if (typeof bridge.addEventListener !== "function" || typeof bridge.removeEventListener !== "function") {
     return Promise.resolve(null);
   }
@@ -370,7 +408,8 @@ export function getAndroidAppInfo() {
   const pending = new Promise(resolve => {
     resolvePending = resolve;
   });
-  androidAppInfoPending = pending;
+  platformState.androidAppInfoPending = pending;
+  platformState.androidAppInfoPendingBridge = bridge;
   const finish = info => {
     if (settled) return;
     settled = true;
@@ -378,8 +417,14 @@ export function getAndroidAppInfo() {
     try {
       bridge.removeEventListener("message", onMessage);
     } catch {}
-    if (androidAppInfoPending === pending) androidAppInfoPending = null;
-    if (info) androidAppInfo = info;
+    if (platformState.androidAppInfoPending === pending) {
+      platformState.androidAppInfoPending = null;
+      platformState.androidAppInfoPendingBridge = null;
+    }
+    if (info) {
+      platformState.androidAppInfo = info;
+      platformState.androidAppInfoBridge = bridge;
+    }
     resolvePending(info);
   };
   const onMessage = event => {
@@ -530,7 +575,7 @@ function browserAppearance() {
 
 export function openAndroidBrowser(initialUrl = "", { threadId = "" } = {}) {
   if (!isAndroidContainer()) return Promise.reject(new Error("请在 Android App 中使用浏览器。"));
-  if (browserOpenPending) return browserOpenPending;
+  if (platformState.browserOpenPending) return platformState.browserOpenPending;
   const pending = (async () => {
     const info = await getAndroidAppInfo();
     if (info?.browserVersion !== 1) throw new Error("当前 App 不支持浏览器，请更新 Android App 后重试。");
@@ -557,7 +602,7 @@ export function openAndroidBrowser(initialUrl = "", { threadId = "" } = {}) {
     const bridge = globalThis.ElvesAndroid;
     if (typeof bridge?.addEventListener !== "function" || typeof bridge?.removeEventListener !== "function")
       throw new Error("无法连接 Android 浏览器，请重新打开 App。");
-    const requestId = `browser-${Date.now().toString(36)}-${++browserRequestSequence}`;
+    const requestId = `browser-${Date.now().toString(36)}-${++platformState.browserRequestSequence}`;
     return new Promise((resolve, reject) => {
       let settled = false;
       const finish = error => {
@@ -596,9 +641,9 @@ export function openAndroidBrowser(initialUrl = "", { threadId = "" } = {}) {
       }
     });
   })().finally(() => {
-    if (browserOpenPending === pending) browserOpenPending = null;
+    if (platformState.browserOpenPending === pending) platformState.browserOpenPending = null;
   });
-  browserOpenPending = pending;
+  platformState.browserOpenPending = pending;
   return pending;
 }
 
@@ -621,12 +666,12 @@ export function openAndroidNotificationSystemSettings() {
 export function subscribeAndroidNotificationSettings(listener) {
   if (typeof listener !== "function") throw new TypeError("listener 必须是函数。");
   if (!isAndroidContainer() || !ensureNotificationBridgeListener()) return () => {};
-  notificationSettingsListeners.add(listener);
+  platformState.notificationSettingsListeners.add(listener);
   let subscribed = true;
   return () => {
     if (!subscribed) return;
     subscribed = false;
-    notificationSettingsListeners.delete(listener);
+    platformState.notificationSettingsListeners.delete(listener);
     stopNotificationBridgeListenerIfIdle();
   };
 }

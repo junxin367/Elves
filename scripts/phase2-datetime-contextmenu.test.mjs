@@ -1650,44 +1650,47 @@ test("LP-0103：日期格式午夜补零/时区/消息时间/额度重置、Butt
   );
   assert.equal(dtMod.resolveDateTimeOverlayDismiss({ reason: "superseded", openTimePopupCount: 0 }), "close", "外部其他浮层打开时应正常关闭日期时间浮层");
 
-  // 4) LP-0103 第二轮回归：生产「+」菜单构造器不得因 onSetScheduledAt 残留 W1 已删除的「定时发送」项
+  // 4) LP-0103 Wave 2 恢复：生产「+」菜单构造器按 supportsScheduled 显隐「定时发送」，并展示 24 小时制已选定时文案（绝不使用原生 datetime-local）
   const controlsMod = await loadUi("apps/elves-workspace/src/workspace/conversation/PromptComposerControls.tsx");
   const menusMod = await loadUi("apps/elves-workspace/src/workspace/conversation/ComposerToolbarMenus.tsx");
-  const addMenuProps = controlsMod.buildComposerAddMenuBaseProps(
-    {
-      props: {
-        backend: "codex",
-        capabilities: {
-          canUseGoalAndSchedule: true,
-          canManageAttachments: true,
-          canSwitchModel: true,
-          canSwitchReasoningEffort: true,
-          canSwitchPermissionMode: true,
-          canUseSkills: true,
-          canSend: true,
-          readOnly: false,
-        },
-        onSetScheduledAt() {},
-        onTriggerCompaction() {},
-        onToggleGoalMode() {},
-        onAddAttachments() {},
+  const scheduledAtMs = new Date(2026, 4, 20, 0, 5, 0, 0).getTime();
+  const makeToolbar = supportsScheduled => ({
+    props: {
+      backend: "codex",
+      capabilities: {
+        canUseGoalAndSchedule: true,
+        canManageAttachments: true,
+        canSwitchModel: true,
+        canSwitchReasoningEffort: true,
+        canSwitchPermissionMode: true,
+        canUseSkills: true,
+        canSend: true,
+        readOnly: false,
       },
-      isDisabled: false,
-      selectedThreadId: "lpv-t103",
-      threadMeta: null,
-      goalSupported: true,
-      localFilesSupported: true,
-      imagesDisabled: false,
-      onOpenScheduleDialog() {},
-      onTriggerAttach() {},
+      supportsScheduled,
+      scheduledAtMs,
+      onSetScheduledAt() {},
+      onTriggerCompaction() {},
+      onToggleGoalMode() {},
+      onAddAttachments() {},
     },
-    null,
-  );
-  const prodAddItems = menusMod.buildComposerAddMenuItems(addMenuProps);
+    isDisabled: false,
+    selectedThreadId: "lpv-t103",
+    threadMeta: null,
+    goalSupported: true,
+    localFilesSupported: true,
+    imagesDisabled: false,
+    onOpenScheduleDialog() {},
+    onTriggerAttach() {},
+  });
+  const withSched = menusMod.buildComposerAddMenuItems(controlsMod.buildComposerAddMenuBaseProps(makeToolbar(true), null));
+  assert.equal(withSched[0]?.id, "schedule", "支持 scheduledMessages 时「定时发送」须排在 + 菜单首位");
+  assert.match(String(withSched[0]?.description || ""), /00:05/, "LP-0103/LP-0477：已选午夜定时须以 24 小时补零 00:05 展示同行说明");
+  const withoutSched = menusMod.buildComposerAddMenuItems(controlsMod.buildComposerAddMenuBaseProps(makeToolbar(false), null));
   assert.equal(
-    prodAddItems.some(item => item.id === "schedule" || String(item.label).includes("定时发送")),
+    withoutSched.some(item => item.id === "schedule"),
     false,
-    "生产「+」菜单不得残留 W1 已删除的「定时发送」项",
+    "不支持 scheduledMessages 时必须隐藏定时发送项",
   );
 });
 

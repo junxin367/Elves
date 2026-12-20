@@ -57,6 +57,8 @@ export interface DeriveComposerSnapshotInput {
   readonly goalAllowed?: boolean;
   readonly goalReason?: string;
   readonly goalComposerPlaceholder?: string;
+  readonly scheduledAtMs?: number | null;
+  readonly supportsScheduled?: boolean;
   readonly editingMessage?: boolean;
   readonly editingQueued?: boolean;
   readonly editingQueuedLoading?: boolean;
@@ -294,6 +296,7 @@ export function resolveComposerPrimaryAction(params: {
   readonly editingQueued?: boolean;
   readonly editingMessage?: boolean;
   readonly goalMode?: boolean;
+  readonly scheduledAtMs?: number | null;
   readonly active?: boolean;
   readonly compacting?: boolean;
   readonly hasSendableInput?: boolean;
@@ -304,8 +307,11 @@ export function resolveComposerPrimaryAction(params: {
   if (params.sending || params.receiptSending) return "sending";
   if (params.editingQueued) return "send";
   const hasThread = params.hasThread !== false;
+  const hasScheduled = typeof params.scheduledAtMs === "number" && Number.isFinite(params.scheduledAtMs) && params.scheduledAtMs > 0;
   const claudeNativeQ = params.backend === "claude" ? params.claudeNativeQueue !== false : true;
-  if (params.backend === "claude" && !claudeNativeQ && params.active && hasThread) return "stop";
+  // 按 6072e9be6 恢复（LP-0205 C2-0494）：设置了定时发送且有正文时可在旧 Claude 执行中直接保存，不受旧会话执行限制；
+  // 仅有定时标记无正文时仍显示「停止生成」。
+  if (params.backend === "claude" && !claudeNativeQ && params.active && hasThread && !(hasScheduled && params.hasSendableInput)) return "stop";
   const editing = Boolean(params.editingMessage || params.editingQueued);
   if (!params.goalMode && !editing && (params.active || params.compacting) && (!params.hasSendableInput || params.hasPendingReceipt) && hasThread) {
     return "stop";
@@ -375,6 +381,7 @@ export function resolveComposerUiCopy(
   readonly promptPlaceholder: string;
 } {
   const action = input.action ?? "send";
+  const isScheduled = typeof input.scheduledAtMs === "number" && Number.isFinite(input.scheduledAtMs) && input.scheduledAtMs > 0;
   const withShortcutHint = (label: string) => (!ctx.touchOnly && label ? `${label}（${ctx.shortcutLabels.sendKey}）` : label);
   const stopLabel = input.compacting ? "停止压缩" : "停止生成";
   const sendLoading = action === "sending" || Boolean(input.queuedEditAction);
@@ -382,7 +389,7 @@ export function resolveComposerUiCopy(
     ? "loading"
     : action === "stop"
       ? "stop"
-      : action === "send" && ctx.effectiveSendMode.effective === "steer"
+      : action === "send" && !isScheduled && ctx.effectiveSendMode.effective === "steer"
         ? "steer"
         : "arrowUp";
 
@@ -396,6 +403,7 @@ export function resolveComposerUiCopy(
           ? withShortcutHint("加入待发送队列，当前任务结束后自动发送")
           : withShortcutHint("发送消息");
 
+  // 按 6072e9be6 恢复（LP-0481 C4-0230/0232 / LP-0205）：设置定时发送且为发送态时主按钮文案显示「定时发送」并按桌面/触屏拼接快捷键。
   const sendAriaLabel =
     ctx.resolvedSendingLabel ||
     (input.editingQueued
@@ -404,9 +412,11 @@ export function resolveComposerUiCopy(
         ? "创建目标"
         : action === "stop"
           ? stopLabel
-          : input.queueOnly
-            ? "发送到原生消息队列"
-            : activeSendAriaLabel);
+          : isScheduled
+            ? "定时发送"
+            : input.queueOnly
+              ? "发送到原生消息队列"
+              : activeSendAriaLabel);
 
   let sendTitle =
     ctx.resolvedSendingLabel ||
@@ -418,9 +428,11 @@ export function resolveComposerUiCopy(
           ? input.goalReason || withShortcutHint("创建目标")
           : action === "stop"
             ? stopLabel
-            : input.queueOnly
-              ? "加入原生消息队列，压缩完成后执行"
-              : input.compactionSendReason || activeSendTitle);
+            : isScheduled
+              ? withShortcutHint("定时发送")
+              : input.queueOnly
+                ? "加入原生消息队列，压缩完成后执行"
+                : input.compactionSendReason || activeSendTitle);
 
   const { adaptingStagedImages, unsupportedStagedImages, resolvedStagedConversionNote, unsupportedImages, unsupportedFiles } = ctx.attachmentState;
   if (adaptingStagedImages) sendTitle = "正在适配图片，请稍候";

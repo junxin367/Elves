@@ -8,6 +8,7 @@ import {
   type ReactNode,
   cloneElement,
   isValidElement,
+  useCallback,
   useEffect,
   useId,
   useMemo,
@@ -257,6 +258,10 @@ function ClickPinnedTooltip({
 
   // 去除触发元素上的原生 title，防止悬停时弹出浏览器原生提示。
   const rawElement = isValidElement(children) ? (children as ReactElement<Record<string, unknown>>) : undefined;
+  const assignTriggerRef = useCallback((node: HTMLElement | null) => {
+    triggerRef.current = node;
+  }, []);
+
   const triggerElement = rawElement ? cloneElement(rawElement, { title: undefined }) : undefined;
 
   return (
@@ -268,19 +273,9 @@ function ClickPinnedTooltip({
       modal={false}
     >
       {triggerElement ? (
-        <BasePopover.Trigger
-          ref={(node: HTMLElement | null) => {
-            triggerRef.current = node;
-          }}
-          render={triggerElement}
-        />
+        <BasePopover.Trigger ref={assignTriggerRef} render={triggerElement} />
       ) : (
-        <BasePopover.Trigger
-          ref={(node: HTMLElement | null) => {
-            triggerRef.current = node;
-          }}
-          render={<span tabIndex={0} className="inline-flex items-center" />}
-        >
+        <BasePopover.Trigger ref={assignTriggerRef} render={<span tabIndex={0} className="inline-flex items-center" />}>
           {children}
         </BasePopover.Trigger>
       )}
@@ -557,22 +552,17 @@ export function Tooltip({
 
   const pinnedAsDialog = pinned && Boolean(ariaLabel);
 
+  const assignTooltipTriggerRef = useCallback((node: HTMLElement | null) => {
+    triggerRef.current = node;
+  }, []);
+
   return (
     <BaseTooltip.Root open={effectiveOpen} defaultOpen={undefined} onOpenChange={handleOpenChange} disableHoverablePopup={!allowPointerInteraction}>
       {triggerElement ? (
-        <BaseTooltip.Trigger
-          ref={(node: HTMLElement | null) => {
-            triggerRef.current = node;
-          }}
-          delay={effectiveDelay}
-          closeDelay={effectiveCloseDelay}
-          render={triggerElement}
-        />
+        <BaseTooltip.Trigger ref={assignTooltipTriggerRef} delay={effectiveDelay} closeDelay={effectiveCloseDelay} render={triggerElement} />
       ) : (
         <BaseTooltip.Trigger
-          ref={(node: HTMLElement | null) => {
-            triggerRef.current = node;
-          }}
+          ref={assignTooltipTriggerRef}
           delay={effectiveDelay}
           closeDelay={effectiveCloseDelay}
           render={

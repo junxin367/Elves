@@ -78,7 +78,6 @@ import {
 } from "./session-lifecycle-hooks";
 import { rememberReadingPosition } from "./thread-cache";
 import { sessionTools } from "./shell-hooks";
-import { startClientUnreadBadgePolling, stopClientUnreadBadgePolling, syncClientUnreadBadge } from "../sidebar/list";
 
 let pageLifecycleCleanups: Array<() => void> = [];
 function bindLifecycleListener(target: any, type: string, listener: any, capture?: any): void {
@@ -567,11 +566,10 @@ export function installPageLifecycle(): () => void {
       setStreamRetry(null);
       cancelAllQuestionAutoAdvance();
       notifySidePanesVisibilityChanged(false);
-      startClientUnreadBadgePolling();
+      // 托盘后台未读角标轮询已由 useWorkspaceRuntime.ts -> sidebarController.startUnreadBadgePolling 唯一负责，
+      // 协议层不再重复触发，避免切后台时并发发出双份 /api/read/sidebar (lightweight:true)。（fix4 G1-E：LP-0037）
       return;
     }
-    stopClientUnreadBadgePolling();
-    syncClientUnreadBadge();
     recordRuntimeDiagnostic("page.visible");
     restorePromptFocus();
     if (getPageLeaving()) {

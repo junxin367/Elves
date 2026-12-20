@@ -9,6 +9,7 @@ import {
   useEffect,
   useId,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import {
@@ -310,6 +311,7 @@ export function useComposerAutocomplete(params: {
   readonly backend: ConversationBackend;
   readonly text: string;
   readonly isDisabled: boolean;
+  readonly isPromptDisabled?: boolean;
   readonly editingQueued?: boolean;
   readonly isComposing?: boolean;
   readonly pmHostRef?: RefObject<HTMLDivElement | null>;
@@ -354,9 +356,12 @@ export function useComposerAutocomplete(params: {
     () => (!slashBlockedByQueued && params.slashItems.length > 0 ? readSlashQuery(params.text, caretPos, caretPos) : null),
     [caretPos, params.slashItems.length, params.text, slashBlockedByQueued],
   );
+  const hasWorkspaceFileSearch = Boolean(params.onSearchWorkspaceFiles);
+  const onSearchWorkspaceFilesRef = useRef(params.onSearchWorkspaceFiles);
+  onSearchWorkspaceFilesRef.current = params.onSearchWorkspaceFiles;
   const rawAtQuery = useMemo(
-    () => (params.workspaceFiles.length > 0 || params.onSearchWorkspaceFiles ? readAtQuery(params.text, caretPos, caretPos) : null),
-    [caretPos, params.onSearchWorkspaceFiles, params.text, params.workspaceFiles.length],
+    () => (params.workspaceFiles.length > 0 || hasWorkspaceFileSearch ? readAtQuery(params.text, caretPos, caretPos) : null),
+    [caretPos, hasWorkspaceFileSearch, params.text, params.workspaceFiles.length],
   );
   const boundaryOffsets = useMemo(
     () => collectSlashBoundaryOffsets(params.skills, params.fileMentions, params.inlineQuotes),
@@ -378,12 +383,13 @@ export function useComposerAutocomplete(params: {
       setSuppressedSlash(slashResolution.nextSuppressed);
     }
   }, [params.isComposing, slashResolution.nextSuppressed, suppressedSlash]);
+  const autocompleteDisabled = params.isPromptDisabled ?? params.isDisabled;
   const activeTriggerQuery = useMemo<ActiveTriggerQuery | null>(() => {
-    if (params.isDisabled) return null;
+    if (autocompleteDisabled) return null;
     if (slashResolution.query) return slashResolution.query;
     if (rawAtQuery && !evaluateEscapedMenuSuppression(escapedAt, "@", rawAtQuery, params.text, params.backend).blocked) return rawAtQuery;
     return null;
-  }, [escapedAt, params.backend, params.isDisabled, params.text, rawAtQuery, slashResolution.query]);
+  }, [autocompleteDisabled, escapedAt, params.backend, params.text, rawAtQuery, slashResolution.query]);
 
   const autocompleteEntries = useMemo(
     () => buildFlattenedAutocompleteEntries(activeTriggerQuery, params.slashItems, params.workspaceFiles, params.skills),
@@ -403,12 +409,12 @@ export function useComposerAutocomplete(params: {
   const activeAtQuerySegment = activeTriggerQuery?.trigger === "@" ? `${activeTriggerQuery.start}:${activeTriggerQuery.query}` : null;
   const activeAtQueryValue = activeTriggerQuery?.trigger === "@" ? activeTriggerQuery.query : null;
   // 按 6072e9be6 恢复（LP-0530）：旧位置 assets/harness/features/composer/session-menu-controller.js:1645-1652；
-  // 仅当 @ 查询起止或词条变化时触发远端检索，避免光标 selectionchange 或渲染引用变动反复重发同键请求。
+  // 仅当 @ 查询起止或词条变化时经 ref 触发远端检索，避免回调函数引用变化引起 setState 重渲染循环（React #185）。
   useEffect(() => {
     if (activeAtQuerySegment !== null && activeAtQueryValue !== null) {
-      params.onSearchWorkspaceFiles?.(activeAtQueryValue);
+      onSearchWorkspaceFilesRef.current?.(activeAtQueryValue);
     }
-  }, [activeAtQuerySegment, activeAtQueryValue, params.onSearchWorkspaceFiles]);
+  }, [activeAtQuerySegment, activeAtQueryValue]);
 
   const handleSelectSlashItem = useCallback(
     (item: SlashAutocompleteItem, query: ActiveTriggerQuery) => {

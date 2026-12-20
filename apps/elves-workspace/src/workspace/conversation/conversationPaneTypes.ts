@@ -202,10 +202,13 @@ export interface ConversationPaneProps extends Partial<ConversationDockStageOpti
   readonly workspaceFiles?: readonly WorkspaceFileCandidate[];
   readonly loadingWorkspaceFiles?: boolean;
   readonly onSearchWorkspaceFiles?: (query: string) => void;
+  readonly onRefreshAntigravityCatalog?: () => void;
   readonly onExecuteSlashCommand?: (item: SlashAutocompleteItem) => void;
   readonly onSelectSkillItem?: (skill: SkillChip) => void;
   readonly onSelectFileMentionItem?: (mention: FileMentionChip) => void;
   readonly scheduledMessages?: readonly ScheduledMessageItem[];
+  readonly supportsScheduled?: boolean;
+  readonly hasPendingRequests?: boolean;
   readonly onEditScheduledMessage?: (item: ScheduledMessageItem) => void;
   readonly onCancelScheduledMessage?: (itemId: string) => void;
   readonly activeGoal?: ActiveGoalSnapshot | null;

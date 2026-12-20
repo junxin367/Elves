@@ -1,5 +1,6 @@
 import { Icon, Spinner } from "@elves/ui";
 import { useEffect, useRef } from "react";
+import { formatScheduledTime } from "../../../../../assets/harness/format.js";
 import { FastModeToggle, PromptOptimizationControls, ScheduledSendDialog } from "./ComposerAuxBars";
 import { shouldResetSlashSuppressionForOptimization } from "./ComposerBanners";
 import { ComposerPermissionSelect } from "./ComposerToolbarMenus";
@@ -119,6 +120,8 @@ export function buildComposerToolbarRowProps(input: {
 export function buildComposerAddMenuBaseProps(toolbar: ComposerToolbarRowProps, addMenuGuardSnapshot: unknown) {
   const { props, isDisabled, selectedThreadId, threadMeta, goalSupported, localFilesSupported, imagesDisabled, onTriggerAttach } = toolbar;
   const { backend, capabilities, contextWindowInfo = null, creating = false, isSidePane = false, goalMode = false, scheduledAtMs = null } = props;
+  const scheduledSupported = props.supportsScheduled !== undefined ? props.supportsScheduled === true : capabilities.canUseGoalAndSchedule && !isSidePane;
+  const scheduledLabel = typeof scheduledAtMs === "number" && Number.isFinite(scheduledAtMs) && scheduledAtMs > 0 ? formatScheduledTime(scheduledAtMs) : "";
   return {
     backend,
     capabilities,
@@ -130,7 +133,9 @@ export function buildComposerAddMenuBaseProps(toolbar: ComposerToolbarRowProps, 
     thread: threadMeta,
     instanceId: props.selectedInstanceId,
     projectId: props.selectedProjectId,
+    scheduledSupported,
     scheduledAtMs,
+    scheduledLabel,
     goalSupported,
     goalMode,
     goalDisabledReason: props.goalDisabledReason,
@@ -141,12 +146,14 @@ export function buildComposerAddMenuBaseProps(toolbar: ComposerToolbarRowProps, 
     imagesDisabled,
     guards: props.guards,
     guardSnapshot: addMenuGuardSnapshot,
-    // 按 6072e9be6 与白名单 W1 对齐（LP-0103 / LP-0478 / LP-0531）：定时消息已整体删除，与 ConversationDockStage.tsx:168（supportsScheduled: false）一致，
-    // 生产「+」菜单不再传入 onOpenScheduleDialog（桌面、手机、Windows 客户端与 Android 共用），避免残留禁用态「定时发送」。
+    // 按 6072e9be6 恢复（Wave 2：LP-0103 / LP-0123 / LP-0126 / LP-0477 / LP-0478 / LP-0531）：
+    // 聊天定时发送（scheduled_messages）随服务端 capabilities.scheduledMessages 真实能力位显隐并排在「+」菜单首位（严禁与已删除的主导航 scheduled_tasks 混淆）。
+    onOpenScheduleDialog: scheduledSupported && props.onSetScheduledAt ? toolbar.onOpenScheduleDialog : undefined,
     onTriggerCompaction: props.onTriggerCompaction,
     onToggleGoalMode: props.onToggleGoalMode ?? (goalMode ? props.onClearGoalMode : undefined),
     onPickFilesAndFolders: props.onAddAttachments ? onTriggerAttach : undefined,
     onPickImages: props.onPickImages ?? (props.onAddAttachments ? onTriggerAttach : undefined),
+    onRefreshAntigravityCatalog: props.onRefreshAntigravityCatalog,
     onOpenIntent: props.onComposerFocusIntent,
   };
 }

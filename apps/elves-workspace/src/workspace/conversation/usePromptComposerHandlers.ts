@@ -79,6 +79,7 @@ export interface UsePromptComposerHandlersOptions {
   readonly text: string;
   readonly onTextChange: (nextText: string) => void;
   readonly isDisabled: boolean;
+  readonly isPromptDisabled?: boolean;
   readonly canManageAttachments: boolean;
   readonly unifiedStagedInputs?: boolean;
   readonly allowFileInputs?: boolean;
